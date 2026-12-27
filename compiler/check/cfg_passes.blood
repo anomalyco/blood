@@ -138,7 +138,245 @@ priv fn cfg_pass_index_with_source(g: blood.cfg.Cfg, d: blood.Def, dot_mode: Sou
     cfg_pass_index_core(g, d.exprs, writes, counted_law)
 }
 
+priv const CFG_DEF_NONE: u32 = std.u32.MAX
+priv const CFG_DEF_INVALID: u32 = std.u32.MAX - 1
+priv const CFG_DEF_WALK_FACTOR: u64 = 4
+
+@derive(Copy, Eq)
+priv enum CfgDefKind {
+    Bind,
+    Fill { place: blood.cfg.PlaceId },
+}
+
+priv struct CfgMultiDef {
+    priv local: blood.LocalId
+    priv blocks: Vec<blood.cfg.BlockId>
+}
+
+priv struct CfgDefTracker {
+    priv first_def: Vec<u32>
+    priv first_kind: Vec<CfgDefKind>
+    priv multi_idx: Vec<u32>
+    priv multi_defs: Vec<CfgMultiDef>
+}
+
+priv struct CfgDefOrder {
+    priv succs: Vec<Vec<blood.cfg.BlockId>>
+    priv rpo: Vec<u32>
+    priv root_of: Vec<u32>
+}
+
+priv struct CfgDefScratch {
+    priv def_stamp: Vec<u32>
+    priv seen_stamp: Vec<u32>
+    priv queue: Vec<u32>
+    priv stamp: u32
+    priv budget: u64
+}
+
+priv fn cfg_def_block_tag(bb: blood.cfg.BlockId, placed: u8) -> u32 {
+    let bi = blood.Ordinal.index(bb)
+    if placed == 1 && bi < CFG_DEF_INVALID.to_u64() { bi.to_u32() } else { CFG_DEF_INVALID }
+}
+
+/// Record one definition of a non-parameter `local` at `block` (or `CFG_DEF_INVALID` when
+/// unplaced, partial, a `for` fill, or an assignment). Single-def locals stay untouched; locals
+/// with two or more defs are collected for `cfg_mark_overlapping_defs` only when every def shares
+/// the same `CfgDefKind` (so `ix.fills[p].len() == 1` never mistakes a mixed `Bind`+`Fill` or
+/// distinct-place `Fill` for a unique initializer).
+priv fn cfg_record_local_def(
+    mut tracker: CfgDefTracker,
+    local: blood.LocalId,
+    block: u32,
+    kind: CfgDefKind,
+    mut written: Set<blood.LocalId>,
+) {
+    let li = blood.Ordinal.index(local)
+    let prev = tracker.first_def[li]
+    if prev == CFG_DEF_NONE {
+        tracker.first_def[li] = block
+        tracker.first_kind[li] = kind
+        return
+    }
+    if prev == CFG_DEF_INVALID || block == CFG_DEF_INVALID || prev == block
+        || tracker.first_kind[li] != kind
+    {
+        let _ = written.insert(local)
+        return
+    }
+    let bb: blood.cfg.BlockId = blood.Ordinal.of(block.to_u64())
+    let mi = tracker.multi_idx[li]
+    if mi == CFG_DEF_NONE {
+        tracker.multi_idx[li] = tracker.multi_defs.len().to_u32()
+        tracker.multi_defs.push(CfgMultiDef { local, blocks: [blood.Ordinal.of(prev.to_u64()), bb] })
+    } else {
+        tracker.multi_defs[mi.to_u64()].blocks.push(bb)
+    }
+}
+
+/// Reverse postorder of `g` ignoring back-edges into `loop_head` blocks (where `cfg_range` resets
+/// path facts), paired with the zero-predecessor root that discovered each block. Returns `None`
+/// when any back-edge targets a non-`loop_head` block so callers fail closed.
+priv fn cfg_acyclic_rpo(
+    g: blood.cfg.Cfg,
+    predecessors: Vec<Vec<blood.cfg.BlockId>>,
+) -> Option<CfgDefOrder> {
+    let nb = g.blocks.rows.len()
+    let succs = [blood.cfg.term_targets(b.term) for b in g.blocks.rows]
+    let color = Vec.filled(nb, 0u8)
+    let root_of = Vec.filled(nb, std.u32.MAX)
+    let post: Vec<u32> = Vec.with_capacity(nb)
+    let stack: Vec<(u32, u64)> = []
+    let entry = blood.Ordinal.index(g.entry)
+    for pass in 0..(nb + 1) {
+        let start = if pass == 0 { entry } else { pass - 1 }
+        if start >= nb || color[start] != 0 { continue }
+        if pass != 0 && predecessors[start].len() != 0 { continue }
+        let root = start.to_u32()
+        color[start] = 1
+        root_of[start] = root
+        stack.push((root, 0))
+        while stack.len() != 0 {
+            let top = stack.len() - 1
+            let (u, ei) = stack[top]
+            let ui = u.to_u64()
+            if ei >= succs[ui].len() {
+                let _ = stack.pop() ?? break
+                color[ui] = 2
+                post.push(u)
+                continue
+            }
+            stack[top] = (u, ei + 1)
+            let vi = blood.Ordinal.index(succs[ui][ei])
+            if vi >= nb { return .None }
+            match color[vi] {
+                0 => {
+                    color[vi] = 1
+                    root_of[vi] = root
+                    stack.push((vi.to_u32(), 0))
+                }
+                1 => if g.blocks.rows[vi].loop_head is .None { return .None }
+                _ => ()
+            }
+        }
+    }
+    let rpo = Vec.filled(nb, std.u32.MAX)
+    let total = post.len()
+    for k in 0..total {
+        rpo[post[k].to_u64()] = (total - 1 - k).to_u32()
+    }
+    .Some(CfgDefOrder { succs, rpo, root_of })
+}
+
+/// True when `blocks` are distinct, terminated, reached from one root, and pairwise unreachable in
+/// the DAG obtained by dropping `loop_head` back-edges. Fails closed when any visited intermediate
+/// block is still `Term.Open` or when the shared `scratch.budget` is exhausted.
+priv fn cfg_defs_exclusive(
+    g: blood.cfg.Cfg,
+    order: CfgDefOrder,
+    blocks: Vec<blood.cfg.BlockId>,
+    mut scratch: CfgDefScratch,
+) -> bool {
+    if scratch.budget == 0 { return false }
+    scratch.stamp += 1
+    let stamp = scratch.stamp
+    let root = order.root_of[blood.Ordinal.index(blocks[0])]
+    if root == std.u32.MAX { return false }
+    let max_rpo = 0u32
+    scratch.queue.clear()
+    for bb in blocks {
+        let bi = blood.Ordinal.index(bb)
+        let rank = order.rpo[bi]
+        if rank == std.u32.MAX || order.root_of[bi] != root || g.blocks.rows[bi].term is .Open
+            || scratch.def_stamp[bi] == stamp
+        {
+            return false
+        }
+        if rank > max_rpo { max_rpo = rank }
+        scratch.def_stamp[bi] = stamp
+        scratch.queue.push(bi.to_u32())
+    }
+    while scratch.queue.len() != 0 {
+        if scratch.budget == 0 { return false }
+        scratch.budget -= 1
+        let u = scratch.queue.pop() ?? break
+        let ui = u.to_u64()
+        if g.blocks.rows[ui].term is .Open { return false }
+        let u_rpo = order.rpo[ui]
+        for to in order.succs[ui] {
+            if scratch.budget == 0 { return false }
+            scratch.budget -= 1
+            let vi = blood.Ordinal.index(to)
+            let v_rpo = order.rpo[vi]
+            if v_rpo <= u_rpo || v_rpo > max_rpo { continue }
+            if scratch.def_stamp[vi] == stamp { return false }
+            if scratch.seen_stamp[vi] != stamp {
+                scratch.seen_stamp[vi] = stamp
+                scratch.queue.push(vi.to_u32())
+            }
+        }
+    }
+    true
+}
+
+/// Mark every multi-def local in `multi_defs` as written unless its definitions sit on mutually
+/// exclusive branches (such as disjoint or-pattern alternatives).
+priv fn cfg_mark_overlapping_defs(
+    g: blood.cfg.Cfg,
+    predecessors: Vec<Vec<blood.cfg.BlockId>>,
+    multi_defs: Vec<CfgMultiDef>,
+    mut written: Set<blood.LocalId>,
+) {
+    let pending: Vec<u64> = []
+    for i in 0..multi_defs.len() {
+        let local = multi_defs[i].local
+        if written.contains(local) { continue }
+        if !(g.locals.rows[blood.Ordinal.index(local)].role is .User) {
+            let _ = written.insert(local)
+            continue
+        }
+        pending.push(i)
+    }
+    if pending.len() == 0 { return }
+    let .Some(order) = cfg_acyclic_rpo(g, predecessors) else {
+        for i in pending { let _ = written.insert(multi_defs[i].local) }
+        return
+    }
+    let nb = g.blocks.rows.len()
+    let edges = 0u64
+    for targets in order.succs { edges += targets.len() }
+    let size = if nb < PAT_VIEW_WALK_BUDGET && edges < PAT_VIEW_WALK_BUDGET - nb {
+        nb + edges
+    } else {
+        PAT_VIEW_WALK_BUDGET
+    }
+    let linear = size * CFG_DEF_WALK_FACTOR
+    let budget = if linear < PAT_VIEW_WALK_BUDGET { linear } else { PAT_VIEW_WALK_BUDGET }
+    let scratch = CfgDefScratch {
+        def_stamp: Vec.filled(nb, 0u32),
+        seen_stamp: Vec.filled(nb, 0u32),
+        queue: [],
+        stamp: 0,
+        budget,
+    }
+    let prev_idx = std.u64.MAX
+    let prev_ok = false
+    for i in pending {
+        let ok = if prev_idx != std.u64.MAX && multi_defs[prev_idx].blocks == multi_defs[i].blocks {
+            prev_ok
+        } else {
+            let res = cfg_defs_exclusive(g, order, multi_defs[i].blocks, mut scratch)
+            prev_idx = i
+            prev_ok = res
+            res
+        }
+        if !ok { let _ = written.insert(multi_defs[i].local) }
+    }
+}
+
 priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, writes: CfgSourceWrites, counted_law: bool) -> CfgPassIndex {
+    let n_locals = g.locals.rows.len()
+    let param_count = g.header.param_count.to_u64()
     let out = CfgPassIndex {
         joins: Vec.filled(g.temps.rows.len(), Vec.new<(blood.cfg.BlockId, blood.cfg.TempId)>()),
         temp_blocks: Vec.filled(g.temps.rows.len(), g.entry),
@@ -148,15 +386,26 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
         fills: Vec.filled(g.places.rows.len(), Vec.new<blood.cfg.OpId>()),
         written_locals: []
     }
+    let op_placed = Vec.filled(g.ops.rows.len(), 0u8)
+    let tracker = CfgDefTracker {
+        first_def: Vec.filled(n_locals, CFG_DEF_NONE),
+        first_kind: Vec.filled(n_locals, CfgDefKind.Bind),
+        multi_idx: Vec.filled(n_locals, CFG_DEF_NONE),
+        multi_defs: [],
+    }
     let initialized: Set<blood.LocalId> = []
     if writes.unknown {
-        for i in 0..g.locals.rows.len() { let _ = out.written_locals.insert(blood.Ordinal.of(i)) }
+        for i in 0..n_locals { let _ = out.written_locals.insert(blood.Ordinal.of(i)) }
     }
-    for i in 0..g.header.param_count.to_u64() {
+    for i in 0..param_count {
         if writes.params.contains(i.to_u32()) { let _ = out.written_locals.insert(blood.Ordinal.of(i)) }
     }
     for bi in 0..g.blocks.rows.len() {
-        for id in g.blocks.rows[bi].ops { out.blocks[blood.Ordinal.index(id)] = blood.Ordinal.of(bi) }
+        for id in g.blocks.rows[bi].ops {
+            let oi = blood.Ordinal.index(id)
+            out.blocks[oi] = blood.Ordinal.of(bi)
+            if op_placed[oi] < 2 { op_placed[oi] += 1 }
+        }
         let block = g.blocks.rows[bi]
         for param in block.params { out.temp_blocks[blood.Ordinal.index(param.temp)] = blood.Ordinal.of(bi) }
         let targets = blood.cfg.term_targets(block.term)
@@ -177,8 +426,12 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
             out.temp_blocks[blood.Ordinal.index(value)] = out.blocks[oi]
         }
         if op is blood.cfg.Op.Bind { local } {
-            if !initialized.insert(local) || blood.Ordinal.index(local) < g.header.param_count.to_u64() {
+            let _ = initialized.insert(local)
+            let li = blood.Ordinal.index(local)
+            if li < param_count || li >= n_locals {
                 let _ = out.written_locals.insert(local)
+            } else if !out.written_locals.contains(local) {
+                cfg_record_local_def(mut tracker, local, cfg_def_block_tag(out.blocks[oi], op_placed[oi]), .Bind, mut out.written_locals)
             }
         }
         if op is blood.cfg.Op.Fill { dst } {
@@ -191,15 +444,25 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
                 // reasons about the steps itself, may treat it as written once.
                 let for_fill = false
                 let scaffold = false
+                let is_assign = false
                 if exprs.len() != 0 && g.op_span(id) is .Some(e) && e.to_u64() < exprs.len() {
                     match exprs[e.to_u64()] {
                         std.meta.ExprNode.For => { for_fill = true; scaffold = counted_law }
                         std.meta.ExprNode.Recur { args } => scaffold = counted_law && args.len() == 0
+                        std.meta.ExprNode.Assign => is_assign = true
                         _ => ()
                     }
                 }
-                if blood.Ordinal.index(local) < g.header.param_count.to_u64() || (for_fill && !counted_law) || (!first && !scaffold) {
+                let li = blood.Ordinal.index(local)
+                if li < param_count || li >= n_locals || (for_fill && !counted_law) {
                     let _ = out.written_locals.insert(local)
+                } else if (first || !scaffold) && !out.written_locals.contains(local) {
+                    let tag = if for_fill || is_assign || p.steps.len() != 0 {
+                        CFG_DEF_INVALID
+                    } else {
+                        cfg_def_block_tag(out.blocks[oi], op_placed[oi])
+                    }
+                    cfg_record_local_def(mut tracker, local, tag, .Fill { place: dst }, mut out.written_locals)
                 }
             }
         }
@@ -224,8 +487,11 @@ priv fn cfg_pass_index_core(g: blood.cfg.Cfg, exprs: Vec<std.meta.ExprNode>, wri
     }
     blood.cfg.collect_body_mutations(g, g.uses.rows, out.defs, mut out.written_locals)
     if g.closures.rows.len() != 0 {
-        for li in 0..g.locals.rows.len() { let _ = initialized.insert(blood.Ordinal.of(li)) }
+        for li in 0..n_locals { let _ = initialized.insert(blood.Ordinal.of(li)) }
         blood.cfg.collect_closures_writes(g, initialized, mut out.written_locals)
+    }
+    if tracker.multi_defs.len() != 0 {
+        cfg_mark_overlapping_defs(g, out.predecessors, tracker.multi_defs, mut out.written_locals)
     }
     out
 }
