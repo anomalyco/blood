@@ -12,9 +12,12 @@
 #     (dir/foo.blood -> dir/<basename>_{tests,test,spec}.blood and dir/tests.blood), plus
 #     folded prefix-family suites along plain-subfolder ancestors (stopping before a nested
 #     `package.blood`/`workspace.blood` manifest or a non-package root `pkg`/`apps`).
+#   - Prefix-family selection (`<dir>/<stem>_*_{tests,test,spec}.blood` and plain-subfolder
+#     ancestor `<parent>/<folded|leaf>_*_{tests,test,spec}.blood`, excluding `parse_repo_tests.blood`
+#     so parser edits do not force full-repo checkout) so split topic suites are never skipped.
 #   - Full-package expansion for any .blood edit under std/crypto/, pkg/tls/,
 #     pkg/http/tls/, compiler/own/, or compiler/prove/, and for any non-test .blood edit
-#     under pkg/verify/.
+#     under pkg/verify/, compiler/ingest/, or pkg/ui/terminal/.
 #   - Named test exceptions for std/os/ktls* (std/os/ktls_tests.blood), std/sys/*tls_roots*
 #     (std/sys/tls_roots_tests.blood, std/sys/darwin_tls_roots_tests.blood, std/sys/pal/win/tls_roots_tests.blood), non-test
 #     .blood edits under std/sync/ (pkg/verify/sync_linear_tests.blood), and
@@ -545,6 +548,7 @@ ws_manifest_dirs=$(awk '/\/workspace\.blood$/ { sub(/\/workspace\.blood$/, ""); 
 : > "$tmp/cand_pick"
 : > "$tmp/cand_direct"
 : > "$tmp/std_pfx"
+: > "$tmp/stem_pfx"
 : > "$tmp/prefixes"
 
 pick() {
@@ -564,6 +568,13 @@ pick_dir_stem() {
 }
 pick_std_tests_prefix() {
   printf '%s\n' "$1" >> "$tmp/std_pfx"
+}
+pick_stem_prefix() {
+  printf '%s\n' "$1" >> "$tmp/stem_pfx"
+}
+pick_dir_stem_prefix() {
+  pick_stem_prefix "$1/$2"
+  pick_stem_prefix "$1/tests/$2"
 }
 
 while IFS= read -r f; do
@@ -617,6 +628,18 @@ while IFS= read -r f; do
       ;;
     compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
+    compiler/ingest/*)
+      if ! is_test_file "$f"; then
+        printf 'compiler/ingest/\n' >> "$tmp/prefixes"
+        expanded=1
+      fi
+      ;;
+    pkg/ui/terminal/*)
+      if ! is_test_file "$f"; then
+        printf 'pkg/ui/terminal/\n' >> "$tmp/prefixes"
+        expanded=1
+      fi
+      ;;
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
     compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
     compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood|compiler/drive/lint/config.blood)
@@ -710,6 +733,7 @@ while IFS= read -r f; do
       if ! is_test_file "$f"; then
         pick "compiler/find/find_tests.blood"
         pick "compiler/find/gt_index_tests.blood"
+        pick "compiler/find/replace/paste_tail_tests.blood"
       fi
       ;;
     compiler/bir/symbol_id.blood) pick "compiler/llvm/llvm_preamble_tests.blood" ;;
@@ -856,6 +880,13 @@ while IFS= read -r f; do
       if [ "$expanded" -eq 0 ] && [ "$dir" != "$f" ]; then
         base=${dir##*/}
         leaf=${stem##*/}
+        case $leaf in
+          package|workspace) ;;
+          *)
+            pick_stem_prefix "$stem"
+            pick_stem_prefix "$dir/tests/$leaf"
+            ;;
+        esac
         pick_stem "$dir/tests/$leaf"
         if [ "$dir/$base" != "$stem" ]; then
           pick_dir_stem "$dir" "$base"
@@ -895,11 +926,16 @@ while IFS= read -r f; do
             dir_folded="$cur_base"
           fi
           pick_dir_stem "$parent" "$folded"
+          pick_dir_stem_prefix "$parent" "$folded"
           if [ "$dir_folded" != "$cur_base" ]; then
             pick_dir_stem "$parent" "$dir_folded"
           fi
           pick_dir_stem "$parent" "$cur_base"
           pick_dir_stem "$parent" "$leaf"
+          case $leaf in
+            package|workspace) ;;
+            *) pick_dir_stem_prefix "$parent" "$leaf" ;;
+          esac
           pick_dir_stem "$parent" "${base}_${leaf}"
           pick_dir_stem "$parent" "${parent_base}_${folded}"
           if [ "$dir_folded" != "$cur_base" ]; then
@@ -1004,12 +1040,92 @@ while IFS= read -r cf; do
     compiler/emit/native/probe/*)
       pick "compiler/drive/build/product_tests.blood"
       ;;
-    std/meta/derive.blood|std/meta/derive/*|std/meta/json.blood|std/meta/json/*)
+    std/meta/derive.blood|std/meta/derive/*)
       pick "compiler/std_tests/derived_refined_tests.blood"
       pick "compiler/std_tests/f32_derive_tests.blood"
+      pick "std/derive_generic_tests.blood"
+      pick "std/derived_chain_walk_tests.blood"
+      ;;
+    std/meta/json.blood|std/meta/json/*)
+      pick "compiler/std_tests/derived_refined_tests.blood"
+      pick "compiler/std_tests/f32_derive_tests.blood"
+      pick "std/json/derive_fields_tests.blood"
+      pick "std/json/rename_all_fields_tests.blood"
+      ;;
+    std/json.blood)
+      pick "std/json/derive_fields_tests.blood"
+      pick "std/json/map_tests.blood"
+      pick "std/json/rename_all_fields_tests.blood"
+      ;;
+    std/map/secure.blood)
+      pick "std/hof_extra_tests.blood"
+      pick "std/json/map_tests.blood"
+      ;;
+    std/core.blood|std/option.blood|std/option_ops.blood|std/map.blood|std/map/*|std/slice.blood)
+      pick "std/hof_extra_tests.blood"
       ;;
     std/bind/pack_derive.blood)
       pick "compiler/std_tests/derived_refined_tests.blood"
+      pick "std/bind/tuple_tests.blood"
+      ;;
+    std/bind/tuples.blood)
+      pick "std/bind/tuple_tests.blood"
+      ;;
+    std/cli/parse.blood|std/cli/spec.blood)
+      pick "std/cli/cli_f32_tests.blood"
+      ;;
+    std/test.blood|std/test/layers.blood)
+      pick "std/memdb_layer_tests.blood"
+      ;;
+    std/os/fd.blood|std/os/fd/*)
+      pick "std/os/sys_abi_tests.blood"
+      pick "std/sys/remove_all_tests.blood"
+      ;;
+    std/os.blood|std/os/*)
+      pick "std/os/sys_abi_tests.blood"
+      ;;
+    std/sys/process.blood|std/sys/process/*)
+      pick "std/process_batch_tests.blood"
+      pick "std/sys/process/io_tests.blood"
+      pick "std/sys/sys_ops_tests.blood"
+      ;;
+    std/sys/fs.blood|std/sys/fs/*)
+      pick "std/sys/mmap_fd_tests.blood"
+      pick "std/sys/remove_all_tests.blood"
+      pick "std/sys/sys_ops_tests.blood"
+      ;;
+    std/sys/shared_map.blood|std/sys/shared_rw_map.blood)
+      pick "std/sys/mmap_fd_tests.blood"
+      ;;
+    std/sys/host.blood|std/io.blood)
+      pick "std/sys/stdio_tests.blood"
+      ;;
+    std/sys/env.blood)
+      pick "std/sys/sys_ops_tests.blood"
+      ;;
+    std/sim/net.blood)
+      pick "std/sim/env_tests.blood"
+      pick "std/sys/net_tests.blood"
+      pick "std/sys/net_vectored_sendfile_tests.blood"
+      pick "std/sys/poll_tests.blood"
+      pick "std/sys/timer_heap_tests.blood"
+      ;;
+    std/rt/mem.blood|std/hot/rt.blood)
+      pick "std/rt/interrupt_tests.blood"
+      ;;
+    std/rt/blocking.blood)
+      pick "std/rt/lent_token_tests.blood"
+      ;;
+    std/vec.blood|std/vec/*)
+      pick "std/vec/try_push_tests.blood"
+      ;;
+    std/text.blood|std/text/*)
+      pick "compiler/std_tests/cluster_in_tests.blood"
+      pick "compiler/std_tests/lines_cr_tests.blood"
+      pick "compiler/std_tests/u64_pad_tests.blood"
+      ;;
+    std/bytes.blood)
+      pick "compiler/std_tests/lines_cr_tests.blood"
       ;;
     std/rand.blood)
       pick "compiler/std_tests/random_tests.blood"
@@ -1018,14 +1134,24 @@ while IFS= read -r cf; do
     std/hash.blood)
       pick "compiler/std_tests/blake3_speed_tests.blood"
       ;;
-    pkg/ui/terminal/workspaces.blood)
-      pick "pkg/ui/terminal/workspace_tests.blood"
+    compiler/drive_core/workspace/native_link.blood)
+      pick "compiler/drive_core/workspace/pkg_manifest_tests.blood"
+      ;;
+    compiler/ingest/bind.blood|compiler/ingest/frozen_bind.blood)
+      pick "compiler/std_tests/dot_member_key_tests.blood"
+      ;;
+    compiler/llvm/ffi/cargs.blood|compiler/llvm/body/place_ops.blood)
+      for _cw in carg deep field guard nested nonfirst pair receiver recvcall; do
+        pick "compiler/std_tests/repro-cow-${_cw}_tests.blood"
+      done
       ;;
     std/rt/buf.blood|compiler/codegen/sites.blood|compiler/llvm/runtime/trap_sites.blood)
       pick "std/rt/io_tests.blood"
       ;;
     std/rt/sync.blood)
       pick "std/rt/inj_grow_tests.blood"
+      pick "std/rt/interrupt_tests.blood"
+      pick "std/rt/lent_token_tests.blood"
       ;;
     compiler/llvm/llvm_unit_rt.blood)
       pick "compiler/llvm/llvm_preamble_tests.blood"
@@ -1116,6 +1242,39 @@ if [ -s "$tmp/std_pfx" ]; then
       }
     }
   ' "$tmp/std_pfx" "$tmp/tree" >> "$tmp/cand_pick"
+fi
+if [ -s "$tmp/stem_pfx" ]; then
+  awk -v pfx_file="$tmp/stem_pfx" '
+    FILENAME == pfx_file {
+      if ($0 != "") pfx[$0] = 1
+      next
+    }
+    {
+      u = $0
+      if (substr(u, 1, 1) == "\"" && substr(u, length(u), 1) == "\"") {
+        u = substr(u, 2, length(u) - 2)
+      }
+      if (u == "compiler/syntax/parse_repo_tests.blood" || u == "compiler/syntax/parse_repo_support_tests.blood") next
+      if (u ~ /_tests\.blood$/) t = substr(u, 1, length(u) - 12)
+      else if (u ~ /_test\.blood$/) t = substr(u, 1, length(u) - 11)
+      else if (u ~ /_spec\.blood$/) t = substr(u, 1, length(u) - 11)
+      else next
+      slash = 0
+      n = length(t)
+      for (i = n; i >= 1; i--) {
+        if (substr(t, i, 1) == "/") { slash = i; break }
+      }
+      for (i = slash + 1; i <= n; i++) {
+        if (substr(t, i, 1) == "_") {
+          cand = substr(t, 1, i - 1)
+          if (cand in pfx) {
+            print $0
+            next
+          }
+        }
+      }
+    }
+  ' "$tmp/stem_pfx" "$tmp/tree" >> "$tmp/cand_pick"
 fi
 if [ -s "$tmp/cand_pick" ]; then
   awk -v tree_file="$tmp/tree" 'FILENAME == tree_file { tree[$0] = 1; next } tree[$0] && !seen[$0]++ { print }' "$tmp/tree" "$tmp/cand_pick" > "$tmp/cand_pick.hit"

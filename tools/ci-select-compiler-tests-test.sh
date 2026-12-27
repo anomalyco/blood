@@ -1493,10 +1493,16 @@ compiler/eval/vm_exec_tests.blood
 EOF
 put_file r35 compiler/eval/interp.blood 'fn interp() -> u32 { 2 }'
 commit_all r35 edit-interp
-check_select r35 "compiler/eval/interp.blood selects budget, interp_edges, interp_rt_cells, interp and value_gc tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r35 "compiler/eval/interp.blood selects budget, interp_* family, and value_gc tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
+compiler/eval/interp_host_tests.blood
+compiler/eval/interp_place_tests.blood
 compiler/eval/interp_rt_cells_tests.blood
+compiler/eval/interp_scalar_tests.blood
+compiler/eval/interp_seq_bytes_tests.blood
+compiler/eval/interp_seq_place_tests.blood
+compiler/eval/interp_seq_tests.blood
 compiler/eval/interp_tests.blood
 compiler/eval/value_gc_tests.blood
 EOF
@@ -3688,9 +3694,13 @@ put_file r49 compiler/drive/derive_phantom_discard_e2e_tests.blood 'test "dp" {}
 commit_all r49 base
 put_file r49 compiler/eval/plan.blood 'fn changed() -> u32 { 2 }'
 commit_all r49 edit-plan
-check_select r49 "compiler/eval/plan.blood selects plan_tests and derive_phantom_discard_e2e_tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r49 "compiler/eval/plan.blood selects plan_* family and derive_phantom_discard_e2e_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/derive_phantom_discard_e2e_tests.blood
+compiler/eval/plan_effect_tests.blood
+compiler/eval/plan_nodes_more_tests.blood
+compiler/eval/plan_nodes_tests.blood
 compiler/eval/plan_tests.blood
+compiler/eval/plan_type_tests.blood
 EOF
 put_file r49 compiler/eval/plan/types.blood 'fn changed() -> u32 { 2 }'
 commit_all r49 edit-plan-types
@@ -3950,7 +3960,9 @@ EOF
 
 put_file r53 pkg/ui/terminal/workspaces.blood 'fn w() -> u32 { 2 }'
 commit_all r53 edit-terminal-workspaces
-check_select r53 "pkg/ui/terminal/workspaces.blood selects pkg/ui/terminal/workspace_tests.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r53 "pkg/ui/terminal/workspaces.blood expands all pkg/ui/terminal/ suites" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/terminal/kitty_transfer_tests.blood
+pkg/ui/terminal/orphan_tests.blood
 pkg/ui/terminal/workspace_tests.blood
 EOF
 
@@ -4180,7 +4192,7 @@ compiler/check/types/generic.blood|compiler/check/aggregate_tests.blood
 compiler/check/types/infer.blood|compiler/check/aggregate_tests.blood
 compiler/check/types/traits/evidence.blood|compiler/check/aggregate_tests.blood compiler/check/traits_tests.blood
 compiler/resolve/pat.blood|compiler/check/pattern_bare_tests.blood compiler/resolve/pat_bare_tests.blood
-compiler/check/pattern.blood|compiler/check/pattern_bare_tests.blood
+compiler/check/pattern.blood|compiler/check/pattern_bare_tests.blood compiler/check/pattern_guard_tests.blood
 compiler/syntax/parse/control.blood|compiler/resolve/pat_bare_tests.blood compiler/syntax/parse_empty_body_tests.blood compiler/syntax/parse_if_chain_tests.blood compiler/syntax/parse_let_mut_tests.blood compiler/syntax/parse_pat_tests.blood compiler/syntax/parse_while_tests.blood compiler/syntax/parse_words_tests.blood
 compiler/find/replace/template.blood|compiler/find/find_tests.blood compiler/find/gt_index_tests.blood
 compiler/find/replace/extra_tests.blood|compiler/find/replace/extra_tests.blood
@@ -4310,24 +4322,135 @@ else
       done < "$tmp/r54.not_sel"
     ) > "$tmp/r54.unmapped"
 
-    _r54_c=$(awk '/^compiler\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
-    _r54_s=$(awk '/^std\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
-    _r54_t=$(awk '/^pkg\/ui\/terminal\// { n++ } END { print n + 0 }' "$tmp/r54.unmapped")
-    # Ratchet ceilings (lower as more suites gain source mappings; never raise).
-    _r54_max_c=377
-    _r54_max_s=45
-    _r54_max_t=3
-    if [ "$_r54_c" -le "$_r54_max_c" ] && [ "$_r54_s" -le "$_r54_max_s" ] && [ "$_r54_t" -le "$_r54_max_t" ]; then
-      printf 'ok   live unmapped-test ratchet (compiler=%d<=%d std=%d<=%d pkg/ui/terminal=%d<=%d)\n' \
-        "$_r54_c" "$_r54_max_c" "$_r54_s" "$_r54_max_s" "$_r54_t" "$_r54_max_t"
+    # Validate an unmapped-test allowlist against actual unmapped test files:
+    # - std/ and pkg/ui/terminal/ must have 0 unmapped tests
+    # - allowlist must be well-formed, LC_ALL=C sorted, unique, compiler/-only, and <= cap
+    # - every unmapped compiler/ test must appear in allowlist (blocks any newly added unmapped test,
+    #   even when an older unmapped test is deleted in the same change)
+    check_unmapped_ratchet() {
+      _cur_allow=$1
+      _cur_unmapped=$2
+      _cur_cap=$3
+      _cur_out=$4
+      awk -v cap="$_cur_cap" -v allow_file="$_cur_allow" '
+        BEGIN { prev = ""; n_allow = 0; bad = 0; n_unexp = 0; n_stale = 0; n_c = 0; n_s = 0; n_t = 0 }
+        FILENAME == allow_file {
+          if (index($0, "\r") > 0) {
+            printf "allowlist:%d: CR byte (CRLF) is not allowed\n", FNR > "/dev/stderr"
+            bad = 1; next
+          }
+          if ($0 ~ /^[ \t]*$/ || $0 ~ /^#/) next
+          if (($0 !~ /^compiler\/[A-Za-z0-9._\/-]+(_tests|_test|_spec)\.blood$/ && $0 !~ /^compiler\/[A-Za-z0-9._\/-]+\/tests\.blood$/) || index($0, "..") > 0 || index($0, "//") > 0) {
+            printf "allowlist:%d: invalid or non-compiler test entry: %s\n", FNR, $0 > "/dev/stderr"
+            bad = 1; next
+          }
+          if (prev != "" && $0 <= prev) {
+            printf "allowlist:%d: not strictly LC_ALL=C sorted or duplicate: %s (prev %s)\n", FNR, $0, prev > "/dev/stderr"
+            bad = 1; next
+          }
+          prev = $0
+          allow[$0] = 1
+          n_allow++
+          next
+        }
+        {
+          if ($0 == "") next
+          actual[$0] = 1
+          if ($0 ~ /^compiler\//) {
+            n_c++
+            if (!($0 in allow)) {
+              unexp[++n_unexp] = $0
+            }
+          } else if ($0 ~ /^std\//) {
+            n_s++
+            unexp[++n_unexp] = $0
+          } else if ($0 ~ /^pkg\/ui\/terminal\//) {
+            n_t++
+            unexp[++n_unexp] = $0
+          }
+        }
+        END {
+          if (n_allow > cap) {
+            printf "allowlist has %d entries (shrink-only cap %d)\n", n_allow, cap > "/dev/stderr"
+            bad = 1
+          }
+          if (n_s > 0 || n_t > 0) {
+            printf "unmapped tests found in zero-tolerance roots (std=%d pkg/ui/terminal=%d)\n", n_s, n_t > "/dev/stderr"
+            bad = 1
+          }
+          if (n_unexp > 0) {
+            printf "new unmapped test file(s) not in tools/ci-unmapped-tests-ratchet.txt (%d):\n", n_unexp > "/dev/stderr"
+            lim = (n_unexp < 20 ? n_unexp : 20)
+            for (i = 1; i <= lim; i++) printf "  %s\n", unexp[i] > "/dev/stderr"
+            bad = 1
+          }
+          for (a in allow) {
+            if (!(a in actual)) n_stale++
+          }
+          printf "compiler=%d allowlist=%d<=%d std=%d pkg/ui/terminal=%d stale=%d\n", n_c, n_allow, cap, n_s, n_t, n_stale
+          exit(bad ? 1 : 0)
+        }
+      ' "$_cur_allow" "$_cur_unmapped" > "$_cur_out"
+    }
+
+    _r54_allow="$repo/tools/ci-unmapped-tests-ratchet.txt"
+    _r54_cap=231
+    if [ ! -f "$_r54_allow" ] || [ -L "$_r54_allow" ]; then
+      printf 'FAIL: live unmapped-test ratchet missing regular allowlist %s\n' "$_r54_allow" >&2
+      fail=$((fail + 1))
+    else
+      _r54_chk_rc=0
+      check_unmapped_ratchet "$_r54_allow" "$tmp/r54.unmapped" "$_r54_cap" "$tmp/r54.summary" 2> "$tmp/r54.err" || _r54_chk_rc=$?
+      if [ "$_r54_chk_rc" -eq 0 ]; then
+        printf 'ok   live unmapped-test ratchet (%s)\n' "$(cat "$tmp/r54.summary")"
+        pass=$((pass + 1))
+      else
+        printf 'FAIL: live unmapped-test ratchet failed (%s):\n' "$(cat "$tmp/r54.summary")" >&2
+        sed 's/^/  /' "$tmp/r54.err" >&2
+        fail=$((fail + 1))
+      fi
+    fi
+
+    # 57b. Self-test the exact-set allowlist ratchet: swapping a deleted legacy entry for a brand-new
+    #      unmapped test must fail, as must unsorted/duplicate, std/-scoped, or over-cap allowlists.
+    _r54_st_ok=1
+    printf '# allowlist\ncompiler/a_tests.blood\ncompiler/b_tests.blood\n' > "$tmp/r54.st_allow"
+    printf 'compiler/a_tests.blood\ncompiler/new_unmapped_tests.blood\n' > "$tmp/r54.st_swap"
+    if check_unmapped_ratchet "$tmp/r54.st_allow" "$tmp/r54.st_swap" 2 "$tmp/r54.st_out" 2> "$tmp/r54.st_err"; then
+      printf 'FAIL: unmapped-test ratchet self-test accepted swap-in of new unmapped test\n' >&2
+      _r54_st_ok=0
+    elif ! grep -q 'compiler/new_unmapped_tests.blood' "$tmp/r54.st_err"; then
+      printf 'FAIL: unmapped-test ratchet self-test omitted new unmapped path\n' >&2
+      _r54_st_ok=0
+    fi
+    printf 'compiler/a_tests.blood\n' > "$tmp/r54.st_shrink"
+    if ! check_unmapped_ratchet "$tmp/r54.st_allow" "$tmp/r54.st_shrink" 2 "$tmp/r54.st_out" 2> "$tmp/r54.st_err" || ! grep -q 'stale=1' "$tmp/r54.st_out"; then
+      printf 'FAIL: unmapped-test ratchet self-test rejected shrink/stale allowlist\n' >&2
+      _r54_st_ok=0
+    fi
+    printf 'compiler/b_tests.blood\ncompiler/a_tests.blood\n' > "$tmp/r54.st_unsorted"
+    if check_unmapped_ratchet "$tmp/r54.st_unsorted" "$tmp/r54.st_shrink" 2 "$tmp/r54.st_out" 2> "$tmp/r54.st_err"; then
+      printf 'FAIL: unmapped-test ratchet self-test accepted unsorted allowlist\n' >&2
+      _r54_st_ok=0
+    fi
+    printf 'std/foo_tests.blood\n' > "$tmp/r54.st_std"
+    if check_unmapped_ratchet "$tmp/r54.st_std" "$tmp/r54.st_std" 2 "$tmp/r54.st_out" 2> "$tmp/r54.st_err"; then
+      printf 'FAIL: unmapped-test ratchet self-test accepted std/ entry\n' >&2
+      _r54_st_ok=0
+    fi
+    if check_unmapped_ratchet "$tmp/r54.st_allow" "$tmp/r54.st_shrink" 1 "$tmp/r54.st_out" 2> "$tmp/r54.st_err"; then
+      printf 'FAIL: unmapped-test ratchet self-test accepted allowlist over shrink-only cap\n' >&2
+      _r54_st_ok=0
+    fi
+    : > "$tmp/r54.st_empty"
+    if check_unmapped_ratchet "$tmp/r54.st_empty" "$tmp/r54.st_shrink" 0 "$tmp/r54.st_out" 2> "$tmp/r54.st_err"; then
+      printf 'FAIL: unmapped-test ratchet self-test accepted unmapped file under 0-byte allowlist\n' >&2
+      _r54_st_ok=0
+    fi
+    if [ "$_r54_st_ok" -eq 1 ]; then
+      printf 'ok   unmapped-test allowlist ratchet self-test blocks swap-in, empty allowlist, unsorted, std/, and cap growth\n'
       pass=$((pass + 1))
     else
-      printf 'FAIL: live unmapped-test ratchet exceeded (compiler=%d/%d std=%d/%d pkg/ui/terminal=%d/%d)\n' \
-        "$_r54_c" "$_r54_max_c" "$_r54_s" "$_r54_max_s" "$_r54_t" "$_r54_max_t" >&2
-      for _r54_pfx in 'compiler/' 'std/' 'pkg/ui/terminal/'; do
-        printf '  unmapped under %s (first 20):\n' "$_r54_pfx" >&2
-        grep "^$_r54_pfx" "$tmp/r54.unmapped" | head -n 20 | sed 's/^/    /' >&2 || true
-      done
       fail=$((fail + 1))
     fi
   fi
@@ -4492,6 +4615,146 @@ commit_all r_cfg_place_overlap edit-other
 check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_tests" \
   HEAD~1 HEAD 0 <<'EOF'
 compiler/cfg/cfg_tests.blood
+EOF
+
+# 58. Structural prefix-family selection (without cross-sibling leakage or parse_repo_tests trigger),
+#     full-package expansion for compiler/ingest/ and pkg/ui/terminal/, and logged escape edges.
+init_repo r58
+put_file r58 std/tasks.blood 'fn t() -> u32 { 1 }'
+put_file r58 std/tasks_tests.blood 'test "t" {}'
+put_file r58 std/tasks_timeout_tests.blood 'test "tt" {}'
+put_file r58 std/tasks_det_tests.blood 'test "td" {}'
+put_file r58 compiler/check/expr/for.blood 'fn f() -> u32 { 1 }'
+put_file r58 compiler/check/for_tests.blood 'test "f" {}'
+put_file r58 compiler/check/for_view_tests.blood 'test "fv" {}'
+put_file r58 compiler/check/expr/if.blood 'fn i() -> u32 { 1 }'
+put_file r58 compiler/check/if_refine_tests.blood 'test "ir" {}'
+put_file r58 compiler/syntax/parse.blood 'fn p() -> u32 { 1 }'
+put_file r58 compiler/syntax/parse_pat_tests.blood 'test "pp" {}'
+put_file r58 compiler/syntax/parse_repo_tests.blood 'test "pr" {}'
+put_file r58 compiler/syntax/parse_repo_support_tests.blood 'test "prs" {}'
+put_file r58 compiler/ingest/frozen_names.blood 'fn fn1() -> u32 { 1 }'
+put_file r58 compiler/ingest/frozen_names_tests.blood 'test "fn" {}'
+put_file r58 compiler/ingest/derive_claims_tests.blood 'test "dc" {}'
+put_file r58 compiler/ingest/stage_v3_tests.blood 'test "s3" {}'
+put_file r58 pkg/ui/terminal/render.blood 'fn r() -> u32 { 1 }'
+put_file r58 pkg/ui/terminal/next_tick_tests.blood 'test "nt" {}'
+put_file r58 pkg/ui/terminal/sync_scan_tests.blood 'test "ss" {}'
+put_file r58 std/sim/net.blood 'fn sn() -> u32 { 1 }'
+put_file r58 std/sim/net_tests.blood 'test "sn" {}'
+put_file r58 std/sim/env_tests.blood 'test "se" {}'
+put_file r58 std/sys/net_tests.blood 'test "yn" {}'
+put_file r58 std/sys/net_vectored_sendfile_tests.blood 'test "yv" {}'
+put_file r58 std/sys/poll_tests.blood 'test "yp" {}'
+put_file r58 std/sys/timer_heap_tests.blood 'test "yt" {}'
+put_file r58 compiler/find/replace/template_fill.blood 'fn tf() -> u32 { 1 }'
+put_file r58 compiler/find/find_tests.blood 'test "fi" {}'
+put_file r58 compiler/find/gt_index_tests.blood 'test "gt" {}'
+put_file r58 compiler/find/replace/paste_tail_tests.blood 'test "pt" {}'
+put_file r58 compiler/drive_core/workspace/native_link.blood 'fn nl() -> u32 { 1 }'
+put_file r58 compiler/drive_core/workspace/native_link_tests.blood 'test "nl" {}'
+put_file r58 compiler/drive_core/workspace/pkg_manifest_tests.blood 'test "pm" {}'
+put_file r58 std/rt/mem.blood 'fn rm() -> u32 { 1 }'
+put_file r58 std/rt/interrupt_tests.blood 'test "ir" {}'
+put_file r58 std/rt/sync.blood 'fn rs() -> u32 { 1 }'
+put_file r58 std/rt/inj_grow_tests.blood 'test "ig" {}'
+put_file r58 std/rt/lent_token_tests.blood 'test "lt" {}'
+put_file r58 compiler/llvm/ffi/cargs.blood 'fn ca() -> u32 { 1 }'
+put_file r58 compiler/std_tests/repro-cow-carg_tests.blood 'test "cc" {}'
+commit_all r58 base
+
+put_file r58 std/tasks.blood 'fn t() -> u32 { 2 }'
+commit_all r58 edit-tasks
+check_select r58 "std/tasks.blood selects prefix-family tasks_* suites" HEAD~1 HEAD 0 <<'EOF'
+std/tasks_det_tests.blood
+std/tasks_tests.blood
+std/tasks_timeout_tests.blood
+EOF
+
+put_file r58 compiler/check/expr/for.blood 'fn f() -> u32 { 2 }'
+commit_all r58 edit-check-for
+check_select r58 "compiler/check/expr/for.blood selects ancestor for_* suites without leaking to sibling if_*" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/for_tests.blood
+compiler/check/for_view_tests.blood
+EOF
+
+put_file r58 compiler/syntax/parse.blood 'fn p() -> u32 { 2 }'
+commit_all r58 edit-syntax-parse
+check_select r58 "compiler/syntax/parse.blood selects parse_* suites but excludes parse_repo_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/syntax/parse_pat_tests.blood
+EOF
+
+put_file r58 compiler/ingest/frozen_names.blood 'fn fn1() -> u32 { 2 }'
+commit_all r58 edit-ingest-src
+check_select r58 "compiler/ingest/ non-test edit expands all compiler/ingest/ suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/ingest/derive_claims_tests.blood
+compiler/ingest/frozen_names_tests.blood
+compiler/ingest/stage_v3_tests.blood
+EOF
+
+put_file r58 compiler/ingest/frozen_names_tests.blood 'test "fn2" {}'
+commit_all r58 edit-ingest-test
+check_select r58 "compiler/ingest/ test-only edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+compiler/ingest/frozen_names_tests.blood
+EOF
+
+put_file r58 pkg/ui/terminal/render.blood 'fn r() -> u32 { 2 }'
+commit_all r58 edit-terminal-src
+check_select r58 "pkg/ui/terminal/ non-test edit expands all pkg/ui/terminal/ suites" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/terminal/next_tick_tests.blood
+pkg/ui/terminal/sync_scan_tests.blood
+EOF
+
+put_file r58 pkg/ui/terminal/next_tick_tests.blood 'test "nt2" {}'
+commit_all r58 edit-terminal-test
+check_select r58 "pkg/ui/terminal/ test-only edit stays direct-only" HEAD~1 HEAD 0 <<'EOF'
+pkg/ui/terminal/next_tick_tests.blood
+EOF
+
+put_file r58 std/sim/net.blood 'fn sn() -> u32 { 2 }'
+commit_all r58 edit-sim-net
+check_select r58 "std/sim/net.blood selects sim/net, sim/env, and sys net/poll/timer_heap suites" HEAD~1 HEAD 0 <<'EOF'
+std/sim/env_tests.blood
+std/sim/net_tests.blood
+std/sys/net_tests.blood
+std/sys/net_vectored_sendfile_tests.blood
+std/sys/poll_tests.blood
+std/sys/timer_heap_tests.blood
+EOF
+
+put_file r58 compiler/find/replace/template_fill.blood 'fn tf() -> u32 { 2 }'
+commit_all r58 edit-find-replace
+check_select r58 "compiler/find/replace/ non-test edit selects paste_tail_tests alongside find and gt_index" HEAD~1 HEAD 0 <<'EOF'
+compiler/find/find_tests.blood
+compiler/find/gt_index_tests.blood
+compiler/find/replace/paste_tail_tests.blood
+EOF
+
+put_file r58 compiler/drive_core/workspace/native_link.blood 'fn nl() -> u32 { 2 }'
+commit_all r58 edit-native-link
+check_select r58 "compiler/drive_core/workspace/native_link.blood selects native_link_tests and pkg_manifest_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive_core/workspace/native_link_tests.blood
+compiler/drive_core/workspace/pkg_manifest_tests.blood
+EOF
+
+put_file r58 std/rt/mem.blood 'fn rm() -> u32 { 2 }'
+commit_all r58 edit-rt-mem
+check_select r58 "std/rt/mem.blood selects std/rt/interrupt_tests" HEAD~1 HEAD 0 <<'EOF'
+std/rt/interrupt_tests.blood
+EOF
+
+put_file r58 std/rt/sync.blood 'fn rs() -> u32 { 2 }'
+commit_all r58 edit-rt-sync
+check_select r58 "std/rt/sync.blood selects inj_grow, interrupt, and lent_token suites" HEAD~1 HEAD 0 <<'EOF'
+std/rt/inj_grow_tests.blood
+std/rt/interrupt_tests.blood
+std/rt/lent_token_tests.blood
+EOF
+
+put_file r58 compiler/llvm/ffi/cargs.blood 'fn ca() -> u32 { 2 }'
+commit_all r58 edit-llvm-cargs
+check_select r58 "compiler/llvm/ffi/cargs.blood selects repro-cow-carg_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/std_tests/repro-cow-carg_tests.blood
 EOF
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
