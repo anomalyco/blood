@@ -133,7 +133,7 @@ static int fc_weight(uint32_t w) {
 }
 
 static bool fc_find_family(const char *name, int weight, bool exact, FaceFile *out) {
-    if (!ui_fc_find_family(name, weight, FC_SLANT_ROMAN, exact,
+    if (!ui_fc_find_family(name, weight, exact,
                            out->path, sizeof(out->path), &out->index, NULL)) {
         return false;
     }

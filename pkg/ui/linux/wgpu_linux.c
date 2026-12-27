@@ -2298,7 +2298,7 @@ static int ui_measure_fc_weight(uint32_t w) {
 
 static bool ui_measure_fc_find(const char *name, int weight, bool exact, MeasureFaceFile *out) {
     size_t n = 0u;
-    if (!ui_fc_find_family(name, weight, FC_SLANT_ROMAN, exact,
+    if (!ui_fc_find_family(name, weight, exact,
                            out->path, sizeof(out->path), &out->face_ix, &n)) {
         return false;
     }
