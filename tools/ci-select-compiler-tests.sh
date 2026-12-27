@@ -622,8 +622,7 @@ while IFS= read -r f; do
       ;;
     compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
-    compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
-    compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
+    compiler/drive/session/execute.blood) pick "compiler/drive/build/targets_tests.blood"; pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
     compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood|compiler/drive/lint/config.blood)
       pick "compiler/drive/session/prepare_readonly_tests.blood"
       ;;
@@ -797,6 +796,7 @@ while IFS= read -r f; do
       pick "compiler/llvm/llvm_buf_emplace_tests.blood"
       pick "compiler/llvm/llvm_buf_fill_tests.blood"
       pick "compiler/llvm/buf_separate_storage_tests.blood"
+      pick "compiler/llvm/non_empty_buf_tests.blood"
       ;;
     compiler/llvm/objc/block.blood) pick "compiler/llvm/objc_ir_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/objc/*) pick "compiler/llvm/objc_ir_tests.blood" ;;
@@ -814,6 +814,7 @@ while IFS= read -r f; do
     # Cross-package paths verified by compiler/llvm/llvm_frame_bounds_tests.blood (expanded stays 0;
     # enums_closures_runtime.blood also picks it above).
     compiler/codegen/layout.blood|compiler/check/sig/type.blood|compiler/asm/native/abi.blood|compiler/asm/native/frame.blood|compiler/asm/native/ffi.blood|compiler/llvm/body/fn_emit.blood|compiler/llvm/body/values.blood) pick "compiler/llvm/llvm_frame_bounds_tests.blood" ;;
+    compiler/llvm/ir/consts.blood) pick "compiler/llvm/non_empty_buf_tests.blood" ;;
     compiler/llvm/ir/unit_consts.blood) pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood" ;;
     compiler/llvm/llvm_rt_prelude.blood|compiler/llvm/runtime/trap_sites.blood) pick "compiler/llvm/llvm_traps_tests.blood"; pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/runtime/sigs.blood|compiler/llvm/runtime/needs.blood) pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
@@ -997,7 +998,6 @@ while IFS= read -r cf; do
       pick "compiler/drive/build/incremental_diff_tests.blood"
       ;;
     compiler/drive/env_knobs.blood)
-      pick "compiler/drive/daemon/daemon_tests.blood"
       pick "compiler/drive/test_run/verdicts_tests.blood"
       pick "compiler/drive/build/ref_swap_tests.blood"
       pick "compiler/drive/build/incremental_diff_tests.blood"
@@ -1066,6 +1066,15 @@ while IFS= read -r cf; do
     compiler/drive_core/toolchain/link_toolchain.blood)
       pick "compiler/drive_core/toolchain/clang_config_tests.blood"
       pick "compiler/drive_core/toolchain/win_lld_tests.blood"
+      ;;
+    compiler/own/*)
+      pick "compiler/check/call_closure_infer_tests.blood"
+      pick "compiler/drive/trait_defaults_tests.blood"
+      pick "compiler/eval/vm_native_cleanup_tests.blood"
+      ;;
+    compiler/query/stage/sig.blood|compiler/query/stage/types.blood|compiler/query/stage/types/*|\
+    compiler/check/types/generic.blood|compiler/check/types/traits.blood|compiler/check/types/traits/*)
+      pick "compiler/drive/trait_defaults_tests.blood"
       ;;
   esac
 done < "$tmp/changed"
