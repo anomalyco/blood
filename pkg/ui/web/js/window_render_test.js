@@ -4262,6 +4262,81 @@ function makeMockWindow() {
     assert.equal(sent.length, 0)
     inp.oncompositionend()
 
+    // Enter inside #access/#access-overlay <input> forwards EV.key(13); Shift sets shift bit (2).
+    // Repeats prevent default without emitting 13; IME (isComposing, keyCode 229, editor state),
+    // modifiers, defaultPrevented, <textarea>, contenteditable, <select>, and external inputs pass.
+    const innerCe = makeEl('div')
+    innerCe.isContentEditable = true
+    access.appendChild(innerCe)
+    ptrMode = true
+    access.classList.add('pointer-focus')
+    sent.length = 0
+    const entInp = mkKey(inp, { key: 'Enter' })
+    const entShift = mkKey(inp, { key: 'Enter', shiftKey: true })
+    const entOvInp = mkKey(ovInp, { key: 'Enter' })
+    const entRep = mkKey(inp, { key: 'Enter', repeat: true })
+    const entComp = mkKey(inp, { key: 'Enter', isComposing: true })
+    const ent229 = mkKey(inp, { key: 'Enter', keyCode: 229 })
+    const esc229 = mkKey(inp, { key: 'Escape', keyCode: 229 })
+    const entCtrl = mkKey(inp, { key: 'Enter', ctrlKey: true })
+    const entMeta = mkKey(inp, { key: 'Enter', metaKey: true })
+    const entAlt = mkKey(inp, { key: 'Enter', altKey: true })
+    const entPrev = mkKey(inp, { key: 'Enter', defaultPrevented: true })
+    const entArea = mkKey(ovArea, { key: 'Enter' })
+    const entShiftArea = mkKey(ovArea, { key: 'Enter', shiftKey: true })
+    const entCe = mkKey(innerCe, { key: 'Enter' })
+    const entSel = mkKey(innerSel, { key: 'Enter' })
+    const entExt = mkKey(extInp, { key: 'Enter' })
+    access.onkeydown(entInp)
+    assert.equal(access.classList.contains('pointer-focus'), false)
+    access.onkeydown(entShift)
+    accessOverlay.onkeydown(entOvInp)
+    access.onkeydown(entRep)
+    ptrMode = true
+    access.classList.add('pointer-focus')
+    const entRepPtr = mkKey(inp, { key: 'Enter', repeat: true })
+    access.onkeydown(entRepPtr)
+    assert.equal(access.classList.contains('pointer-focus'), false)
+    access.onkeydown(entComp)
+    access.onkeydown(ent229)
+    access.onkeydown(esc229)
+    access.onkeydown(entCtrl)
+    access.onkeydown(entMeta)
+    access.onkeydown(entAlt)
+    access.onkeydown(entPrev)
+    accessOverlay.onkeydown(entArea)
+    accessOverlay.onkeydown(entShiftArea)
+    access.onkeydown(entCe)
+    access.onkeydown(entSel)
+    access.onkeydown(entExt)
+    assert.equal(entInp.prevented, true)
+    assert.equal(entShift.prevented, true)
+    assert.equal(entOvInp.prevented, true)
+    assert.equal(entRep.prevented, true)
+    assert.equal(entRepPtr.prevented, true)
+    assert.equal(entComp.prevented, false)
+    assert.equal(ent229.prevented, false)
+    assert.equal(esc229.prevented, false)
+    assert.equal(entCtrl.prevented, false)
+    assert.equal(entMeta.prevented, false)
+    assert.equal(entAlt.prevented, false)
+    assert.equal(entPrev.prevented, false)
+    assert.equal(entArea.prevented, false)
+    assert.equal(entShiftArea.prevented, false)
+    assert.equal(entCe.prevented, false)
+    assert.equal(entSel.prevented, false)
+    assert.equal(entExt.prevented, false)
+    assert.deepEqual(sent, [[EV.key, 0, 13], [EV.key, 2, 13], [EV.key, 0, 13], [EV.key, 0, 0]])
+
+    sent.length = 0
+    inp.oncompositionstart()
+    const entIme = mkKey(inp, { key: 'Enter' })
+    access.onkeydown(entIme)
+    assert.equal(entIme.prevented, false)
+    assert.equal(sent.length, 0)
+    inp.oncompositionend()
+    innerCe.remove()
+
     ovArea.remove()
     innerSel.remove()
     sync.destroy()
@@ -5804,18 +5879,27 @@ function makeMockWindow() {
     assert.equal(s4.getAttribute('aria-expanded'), null)
     assert.equal(s4.ariaPressed, undefined)
     assert.equal(i2.readOnly, false)
+    assert.equal(i2.placeholder, 'Search')
     assert.equal(b1.readOnly, false)
+    assert.equal('placeholder' in b1, false)
 
-    // READ_ONLY sets native readOnly on inputs without disabling them, and never touches buttons.
+    // READ_ONLY sets native readOnly on inputs without disabling them, clears placeholder,
+    // and never touches buttons. Disabled editable inputs keep their label placeholder.
     sync(frame([
       btn(1n, A11Y_FLAG.readOnly, 'Menu'),
       inp(2n, A11Y_FLAG.readOnly, 'Locked'),
+      inp(5n, A11Y_FLAG.disabled, 'Muted'),
+      inp(6n, 0, undefined),
     ], 0n), false)
-    const [rb1, ri2] = access.children
+    const [rb1, ri2, di5, ui6] = access.children
     assert.equal(rb1.readOnly, false)
     assert.equal(rb1.disabled, false)
     assert.equal(ri2.readOnly, true)
+    assert.equal(ri2.placeholder, '')
+    assert.equal(ri2.ariaLabel, 'Locked')
     assert.equal(ri2.disabled, false)
+    assert.equal(di5.placeholder, 'Muted')
+    assert.equal(ui6.placeholder, '')
     // Focusing, selecting, or issuing edit events on a readOnly input emits no EDIT_OP and keeps native selection.
     roCommits.length = 0
     sync(frame([inp(2n, A11Y_FLAG.readOnly, 'Locked', 'hello')], 0n), false)
@@ -5839,6 +5923,7 @@ function makeMockWindow() {
     // Locking mid-composition immediately reverts provisional text and discards late compositionend even after unlock.
     sync(frame([inp(2n, 0, 'Unlocked', 'hello')], 2n), false)
     assert.equal(roInp.readOnly, false)
+    assert.equal(roInp.placeholder, 'Unlocked')
     roInp.oncompositionstart()
     roInp.value = 'hello-ime'
     sync(frame([inp(2n, A11Y_FLAG.readOnly, 'Locked', 'hello')], 2n), false)
