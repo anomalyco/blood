@@ -119,6 +119,8 @@ typedef struct LinuxShell {
     char          png_buf[1024];
     int           script_step;
     int           script_len;
+    // Finite poll limit from --frames N in silent headless mode (0 = unlimited).
+    int           max_frames;
     // Live windowed --frames N limit (0 = unlimited).
     int           live_frame_limit;
     uint32_t      live_frames_presented;
@@ -214,6 +216,8 @@ typedef struct LinuxShell {
     bool              x11_xkb_shifted_caps_only;
     uint8_t           x11_xkb_ev;
     uint8_t           x11_xkb_core_dev;
+    uint8_t           x11_xkb_raw_mods;
+    uint32_t          x11_last_mods;
     xcb_atom_t        xkb_rules_names;
     xcb_keysym_t     *x11_syms;
     uint8_t           x11_min_kc;
