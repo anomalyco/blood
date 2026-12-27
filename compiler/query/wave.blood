@@ -80,8 +80,6 @@ pub struct Wave {
     // Stays false on seeded waves (even after `install_log` attaches a new seal) so `reads_hold`
     // never skips validation on an unmarked `affected` set.
     priv selection_from_parent: bool = false
-    // Active only while `settle_selection_cutoff` runs one candidate via `attempt_task`.
-    priv cutoff_scope: Option<CutoffScope> = .None
     // Frozen reverse closure, including peers. Only providers outside it
     // can be served straight from an earlier read trace.
     affected: Set<blood_core.Product> = Set.new()
@@ -313,11 +311,6 @@ priv fn has_lazy_facet(wave: Wave, product: blood_core.Product) -> bool {
 /// Supply a settled observation, or name the child group that must finish first.
 priv fn supply(mut cache: Cache, mut wave: Wave, mut recorder: WaveRecorder, key: blood_core.OutputKey, active: Set<blood_core.Product>) -> Option<Vec<blood_core.Product>> needs { std.sys.Fs } fails { QueryFault, RingDemand } {
     let needed = key.provider
-    if wave.cutoff_scope is .Some(_) {
-        let step = try { cutoff_supply(mut cache, mut wave, mut recorder, key)? }
-            catch { fault => fail QueryFault.Cache(fault) }
-        return match step { .Settled => .None, .Bail => .Some([needed]) }
-    }
     if wave.facets_only && cache.parent is .Some(_) && !active.contains(needed) &&
         !wave.computed.contains(needed) && !wave.scheduled.contains(needed) &&
         needed.phase is .Access | .Contract && !wave.invalidated.contains(needed) {
@@ -963,7 +956,18 @@ priv fn start_task(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave
 /// recorded against old inputs and are stale: replaying them could admit or fetch rows
 /// (or replay a refusal) the new fence no longer justifies, so the task restarts with a
 /// fresh recorder and its producer re-records only the demands it still has.
-priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, probe: blood_core.Probe, active: Set<blood_core.Product>, mut state: SolveState) -> (WaveRecorder, Vec<blood_core.Output>) needs { std.sys.Fs } fails { QueryFault, RingDemand, Descend } {
+priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    mut wave: Wave,
+    stage: S,
+    probe: blood_core.Probe,
+    active: Set<blood_core.Product>,
+    mut state: SolveState,
+    cutoff: Option<CutoffScope> = .None,
+) -> (WaveRecorder, Vec<blood_core.Output>)
+    needs { std.sys.Fs } fails { QueryFault, RingDemand, Descend }
+{
     let product = probe.product
     let fence = owner.view().fence()
     let fence_changed = wave.admitted_fence != .Some(fence)
@@ -1008,7 +1012,19 @@ priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut ow
                         preadmitted_floor = .None
                         pending_fault = .None
                         if !r.outputs.contains(key) {
-                            if supply(mut cache, mut wave, mut r, key, active)? is .Some(child) {
+                            let missing: Option<Vec<blood_core.Product>> = match cutoff {
+                                .Some(scope) => {
+                                    let step = try {
+                                        cutoff_serve_output(mut cache, mut wave, mut r, scope, key)?
+                                    } catch { fault => fail QueryFault.Cache(fault) }
+                                    match step {
+                                        .Settled => .None
+                                        .Bail => .Some([key.provider])
+                                    }
+                                }
+                                .None => supply(mut cache, mut wave, mut r, key, active)?
+                            }
+                            if missing is .Some(child) {
                                 state.paused = .Some(PausedRecorder { recorder: move r, fence })
                                 fail Descend { members: move child }
                             }
@@ -2576,11 +2592,21 @@ priv fn prepare_library(mut cache: Cache, mut owner: blood.store_v2.Session, req
 
 priv fn library_changed(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryRequest, view: blood_core.SnapshotView) -> bool needs { std.sys.Fs } fails { QueryFault } {
     let .Changes { touched, .. } = view.delta else { return true }
+    library_keys_changed(mut cache, mut owner, request, view.fence, touched.view_of())?
+}
+
+priv fn library_keys_changed(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    request: QueryRequest,
+    fence: blood_core.PublishFence,
+    touched: [blood_core.InputKey],
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
     for key in touched {
         if key.subject is .Member(id) {
             if is_library(mut cache, id) ?? true { return true }
             if key.kind is .Binding {
-                let value = fetch_input(mut owner, view.fence, key)?
+                let value = fetch_input(mut owner, fence, key)?
                 if value.bytes is .Some(bytes) {
                     let name = decode_answer<blood_core.DefName>(bytes) ?? fail QueryFault.Invalid
                     if request.durable.contains(name.pkg) { return true }
@@ -2797,13 +2823,27 @@ priv fn retire_member(mut cache: Cache, mut wave: Wave, id: blood_core.DefId) ne
     }
 }
 
-/// A selection demands only the current graph. Mark its previous reverse
-/// closure, including peer sites and negative reads, without running any
-/// reader. Outside this set the committed proof still holds. Inside, normal
-/// observation comparison is the only cut, even when the graph changes.
-priv fn mark_readers(mut cache: Cache, mut wave: Wave) needs { std.sys.Fs } fails { CacheFault } {
-    let todo: Vec<u64> = []
-    for key in wave.changed.items_view() { todo.append_move(readers(mut cache, .Input(key))?) }
+/// A selection demands only the current graph. Mark its remaining previous
+/// reverse closure, including peer sites and negative reads, without running
+/// any reader. When `settle_selection_cutoff` already scanned `wave.changed`,
+/// `direct` supplies those input-reader words so each key is scanned once, and
+/// tasks already placed in `wave.affected` are skipped. Outside this set the
+/// committed proof still holds; inside, observation comparison is the only cut.
+priv fn mark_readers(
+    mut cache: Cache,
+    mut wave: Wave,
+    move direct: Option<Vec<u64>>,
+) needs { std.sys.Fs } fails { CacheFault } {
+    let todo: Vec<u64> = match move direct {
+        .Some(words) => move words
+        .None => {
+            let found: Vec<u64> = []
+            for key in wave.changed.items_view() {
+                found.append_move(readers(mut cache, .Input(key))?)
+            }
+            move found
+        }
+    }
     for p in wave.invalidated.items_view() { todo.push(cache.ordinals.task(p)?) }
     loop {
         let task = todo.pop() ?? break
@@ -3209,10 +3249,9 @@ fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cach
         return wave
     }
     if wave.selection && cache.parent is .Some {
-        if !target_dirty {
-            settle_selection_cutoff(mut cache, mut owner, mut wave, stage, request)?
-        }
-        try { mark_readers(mut cache, mut wave)? } catch { fault => fail QueryFault.Cache(fault) }
+        let direct = settle_selection_cutoff(mut cache, mut owner, mut wave, stage, request)?
+        try { mark_readers(mut cache, mut wave, move direct)? }
+            catch { fault => fail QueryFault.Cache(fault) }
         wave.selection_from_parent = true
     }
     let target_transitive = seed_target_dirty || workspace_roots(request.scope)
