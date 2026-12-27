@@ -358,16 +358,16 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         if (gcol.a <= 0.0005) { discard; }
         return vec4<f32>(ign_dither_srgb(in.pos.xy, gcol), gcol.a);
     }
-    // 1. Wallace analytical Gaussian box shadow (drawn outside and behind the box).
+    // 1. Wallace analytical Gaussian box shadow (exterior only; box covers its own shadow).
     var out_col = vec4<f32>(0.0);
     let shadow = f16x4(q.shadow);
-    let has_shadow = shadow.x > 0.01 && shadow.w > 0.001;
+    let has_shadow = shadow.x > 0.01 && shadow.w > 0.001 && fill_cov < 1.0;
     if (has_shadow) {
         let sp = p - vec2<f32>(0.0, shadow.y);
         out_col = vec4<f32>(0.0, 0.0, 0.0, shadow_rounded_box(sp, half_sz, shadow_corner_radius(sp, r4, shadow.x), shadow.x, max_rad <= 0.01) * shadow.w);
     }
-    // 2. Partition the shared outer SDF coverage between inner border ring and interior fill
-    //    so outer AA is never double-counted, then composite once over the shadow.
+    // 2. Partition the shared outer SDF coverage between border ring, interior fill, and exterior
+    //    shadow so outer AA is never double-counted and translucent fills stay unshadowed.
     var bc = vec4<f32>(0.0);
     let bw = f16x4(q.border).x;
     let ink = f16x4(q.second_ink);
@@ -376,11 +376,11 @@ fn quad_fs(in: QuadVOut) -> @location(0) vec4<f32> {
         bc = ink * clamp(fill_cov - inner_cov, 0.0, 1.0);
     }
     let quad_col = bc + fill * max(fill_cov - bc.a, 0.0);
-    out_col = quad_col + out_col * (1.0 - clamp(quad_col.a, 0.0, 1.0));
+    out_col = quad_col + out_col * (1.0 - fill_cov);
     out_col = out_col * clip_cov;
     if (out_col.a <= 0.0005) { discard; }
     // A constant fill has no ramp to band; dither only where the shadow ramp is visible.
-    if (has_shadow && quad_col.a < 1.0) {
+    if (has_shadow) {
         out_col = vec4<f32>(ign_dither_srgb(in.pos.xy, out_col), out_col.a);
     }
     return out_col;
