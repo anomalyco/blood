@@ -46,10 +46,22 @@ struct StdProof {
     programs: Vec<StdProgram>
     summaries: blood_core.ContentDigest
     summary_size: u64
+    /// Packed 32-byte-per-chunk `ChunkAuth` digest table for the trailing hint slab.
     hints: Vec<u8>
 }
 
-priv const STD_PROOF_DOMAIN: str = "b2.query.std-proof.v5"
+priv const STD_PROOF_DOMAIN: str = "blood.query.std-proof.v6"
+priv const STD_PROOF_ENV_MAX: u64 = 4 * 1024 * 1024
+priv const STD_PROOF_HEAD_READ: u64 = 8192u64
+priv const STD_HINTS_CHUNK_LEN: u64 = blood.ingest.CHUNK_AUTH_MAX_BYTES
+
+/// Whether `open_std_hints_fd` may lazily map the trailing hint slab of a sealed toolchain
+/// `std.proof` or must read and verify every chunk eagerly.
+@derive(Copy, Eq)
+priv enum StdHintsOpen {
+    Eager
+    TrustedInstall
+}
 
 priv fn std_target_differs(
     target: CloseTarget,
@@ -244,11 +256,9 @@ fn StdPrefix.check(p: StdPrefix, dir: str) needs { std.sys.Fs } fails { CacheFau
 }
 
 priv fn StdSource.read_proof(s: StdSource) -> StdProof needs { std.sys.Fs } fails { CacheFault } {
-    let (_, raw) = blood.store_v2.read_bounded("${s.dir}/std.proof", 4 * 1024 * 1024) ?? fail CacheFault.Missing
-    let proof = blood.store_v2.open_envelope<StdProof>(STD_PROOF_DOMAIN, raw) ?? fail CacheFault.Damaged
-    let p = proof.prefix
-    if s.key != proof.key || !p.valid() || proof.library.to_u64() != 2 * p.members.to_u64() + 1 || proof.library > p.intern_len { fail CacheFault.Stale }
-    if proof.root != p.memo_root { fail CacheFault.Damaged }
+    let (fd, st) = std_proof_open_fd("${s.dir}/std.proof")?
+    defer std.sys.close_quiet(move fd)
+    let (proof, _, _) = read_std_proof_header(fd, st, s.key)?
     proof
 }
 
@@ -471,7 +481,11 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
         fail QueryFault.Unsettled
     }
     if cache.library.to_u64() != 2 * members + 1 || !certifiable(mut cache, wave) { fail QueryFault.Cache(.Invariant) }
-    let hints = std_hints(cache.ordinals)
+    // `cache.certifying` keeps `wave.defer_cold_ranks` false, preserving zeroed ranks.
+    cache.ordinals.seed_base = cache.library
+    canonicalize_cache(mut cache, wave, workers)
+    let (hints_data, hints_table) = try { std_hints(cache.ordinals, members.to_u32())? }
+        catch { fault => fail QueryFault.Cache(fault) }
     let summaries = summary_table(wave, members)
     // Stage `behavior-*` and `std.front` inside `$work` until commit, fence,
     // install, and seal checks succeed so failures never clobber a prior proof.
@@ -522,10 +536,11 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
         intern_size: st.len, memo_size: seal.image.length, memo_root: seal.image.root
     }
     let proof = StdProof {
-        key: s.key, tree: base.id(), prefix, library: seal.library, root: seal.image.root, hints, programs,
-        summaries: blood_core.digest(SUMMARY_DOMAIN, summaries), summary_size: stat.len
+        key: s.key, tree: base.id(), prefix, library: seal.library, root: seal.image.root,
+        programs, summaries: blood_core.digest(SUMMARY_DOMAIN, summaries), summary_size: stat.len,
+        hints: hints_table,
     }
-    let body = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof))
+    let body = std_proof_frame(proof, hints_data.view_of())
     try { std_require_dir(s.dir)? } catch { fault => fail QueryFault.Cache(fault) }
     // Rename atomically so concurrent readers of prior packs are never mutated in place.
     for name in staged.view_of() {
@@ -567,7 +582,7 @@ priv fn seed_std_prepare(
             let out = blood_core.Output { facet: .Behavior, answer: .Ready(move raw) }
             if blood_core.projection(out).digest != d.digest { return .None }
             let .Ready(bytes) = out.answer else { return .None }
-            let slot = 8 + ((d.lo - 1) * FRONT_COLUMNS + 7) * 8
+            let slot = 8 + ((d.lo - 1) * FRONT_COLUMNS + FRONT_COL_BEHAVIOR) * 8
             if slot + 8 > summaries.len() { return .None }
             let at = summaries.len()
             summaries.push_bytes(bytes.view_of())
@@ -729,9 +744,11 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
     let start = std.rt.monotonic_ns()
     let lease_guard = (try std_proof_lease_acquire(.Some(source.dir.clone()))).ok() ?? return .None
     defer std_proof_lease_release(mut lease_guard)
-    let proof = source.read_proof() ?? return .None
+    let (proof_fd, proof_st) = std_proof_open_fd("${source.dir}/std.proof") ?? return .None
+    defer std.sys.close_quiet(move proof_fd)
+    let (proof, hints_off, hints_slots) =
+        read_std_proof_header(proof_fd, proof_st, source.key) ?? return .None
     let p = proof.prefix
-    if proof.hints.len() != (p.intern_len.to_u64() * 2 + 1) * 8 { return .None }
     let upstream = request.upstream ?? return .None
     let (base, delta) = if request.staged_genesis is .Some(sg) {
         if !(owner.owner().generation.value <= 1 && sg.upstream == upstream && sg.target == owner.current().id()) {
@@ -765,7 +782,16 @@ fn seed_std(mut cache: Cache, mut owner: blood.store_v2.Session, request: QueryR
         owner.clear_backing_genesis_table()
         return .None
     }
-    ordinals.lookup = move proof.hints
+    let hints_mode = std_hints_open_mode(owner.std_backing_dir(), source.dir)
+    let hint_digests = std.mem.replace<Vec<u8>>(mut proof.hints, [])
+    let .Some(hints) = open_std_hints_fd(
+        proof_fd, proof_st, hints_off, hints_slots, move hint_digests, hints_mode,
+    ) else {
+        owner.clear_backing_genesis_table()
+        ordinals.close()
+        return .None
+    }
+    ordinals.lookup = move hints
     ordinals.members = p.members
     let .Some(roots) = seed_std_prepare(mut ordinals, mut owner, cache.pin.fence, request, source, proof.summaries, proof.programs, delta) else {
         owner.clear_backing_genesis_table()
@@ -923,37 +949,221 @@ needs { std.sys.Fs } fails { CacheFault } {
     }
 }
 
-/// One cold lookup per observation must not scan an entire hint bucket
-/// from the library. Pack a direct rehash of the sole immutable frame.
-/// A hint hit is still checked against the authenticated subject page.
-priv fn std_hints(ix: OrdinalInterner) -> Vec<u8> {
-    let size = ix.from_ord.len() * 2 + 1
-    let table = Vec.filled(size * 8, 0u8)
-    for i in 0..ix.from_ord.len() {
+/// Exact `(slots, data_len, table_len)` for the trailing hint slab in `std.proof`. Dense `.Member`
+/// and `.Durable` entries occupy the first `2 * members` ordinals and are resolved directly in
+/// `std_find`, so only the remaining `intern_len - 2 * members` subjects are hashed.
+priv fn std_hints_layout(intern_len: u32, members: u32) -> Option<(u64, u64, u64)> {
+    let dense = members.to_u64() * 2u64
+    if intern_len.to_u64() <= dense { return .None }
+    let non_dense = intern_len.to_u64() - dense
+    let slots = non_dense * 2u64 + 1u64
+    if slots > blood.codec.DERIVED_FRAME_MAX / 8u64 { return .None }
+    let data_len = slots * 8u64
+    let chunks = (data_len - 1u64) / STD_HINTS_CHUNK_LEN + 1u64
+    let table_len = chunks * 32u64
+    if table_len > blood.codec.DERIVED_FRAME_MAX - data_len { return .None }
+    .Some((slots, data_len, table_len))
+}
+
+/// One cold lookup per observation must not scan an entire hint bucket from the library. Pack a
+/// direct rehash of the sole immutable frame's non-dense subjects and return `(slab, digests)`
+/// where `digests` is its 8 KiB `ChunkAuth` table stored inside `StdProof.hints`. Every probed
+/// chunk is authenticated so a tampered zero slot cannot hide an existing ordinal, and hits are
+/// still checked via `resolve`.
+priv fn std_hints(
+    ix: OrdinalInterner,
+    members: u32,
+) -> (Vec<u8>, Vec<u8>) fails { CacheFault } {
+    if ix.from_ord.len() > std.u32.MAX.to_u64() { fail CacheFault.Exhausted }
+    let total = ix.from_ord.len()
+    let (slots, data_len, _) = std_hints_layout(total.to_u32(), members)
+        ?? fail CacheFault.Invariant
+    let max_entries = total - members.to_u64() * 2u64
+    let table = Vec.filled(data_len, 0u8)
+    let inserted = 0u64
+    for i in 0..total {
+        if ix.from_ord[i] is .Member(_) | .Durable(_) { continue }
+        inserted += 1u64
+        if inserted > max_entries { fail CacheFault.Invariant }
         let h = std.Hash.hash(ix.from_ord[i])
-        let slot = h % size
-        while std.bytes.load_u32_le(table, slot * 8 + 4) != 0 { slot = (slot + 1) % size }
+        let slot = h % slots
+        while std.bytes.load_u32_le(table, slot * 8 + 4) != 0 { slot = (slot + 1) % slots }
         std.bytes.store_u32_le(mut table.items, slot * 8, (h >> 32).to_u32())
         std.bytes.store_u32_le(mut table.items, slot * 8 + 4, (i + 1).to_u32())
     }
-    table
+    let digests = blood.ingest.ChunkAuth.table(
+        blood.STD_HINTS_CHUNK_DOMAIN, table.view_of(), STD_HINTS_CHUNK_LEN,
+    ) ?? fail CacheFault.Invariant
+    (move table, move digests)
 }
 
-fn OrdinalInterner.std_find(mut ix: OrdinalInterner, subject: InternSubject) -> u32 needs { std.sys.Fs } fails { CacheFault } {
-    let dense: Option<blood_core.DefId> = match subject { .Member(id) => .Some(id), .Durable(id) => .Some(id), _ => .None }
+/// Encode `std.proof` as `[envelope(STD_PROOF_DOMAIN, packed(proof))][hints_data]` so the header
+/// (including the `ChunkAuth` digest table) and trailing hint slab publish in one atomic write.
+priv fn std_proof_frame(proof: StdProof, hints_data: [u8]) -> Vec<u8> {
+    let body = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof))
+    body.push_bytes(hints_data)
+    body
+}
+
+priv fn std_proof_read_at(fd: std.os.Fd, off: u64, len: u64) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+{
+    try {
+        .Some(blood.store_v2.read_range(fd, off, len)?)
+    } catch {
+        blood.store_v2.DiskFault.Corrupt | blood.store_v2.DiskFault.Superseded
+        | blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit
+        | blood.store_v2.DiskFault.Unavailable => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn std_proof_open_fd(path: str) -> (std.os.Fd, std.sys.Stat)
+    needs { std.sys.Fs } fails { CacheFault }
+{
+    let st = std.sys.Fs.lstat(path) ?? fail CacheFault.Missing
+    if !(st.kind is .File) || st.len < blood.store_v2.ENVELOPE_OVERHEAD ||
+        st.len > STD_PROOF_ENV_MAX + blood.codec.DERIVED_FRAME_MAX
+    {
+        fail CacheFault.Missing
+    }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail CacheFault.Missing
+    (move fd, st)
+}
+
+/// Read and authenticate only the leading `StdProof` envelope (including `proof.hints`, the
+/// chunk-digest table) from an already-opened `std.proof` descriptor, returning
+/// `(proof, hints_off, hints_slots)` after verifying `st` before and after the read and checking
+/// that the trailing hint slab has the exact expected length.
+priv fn read_std_proof_header(
+    fd: std.os.Fd,
+    st: std.sys.Stat,
+    key: blood_core.ContentDigest,
+) -> (StdProof, u64, u64) needs { std.sys.Fs } fails { CacheFault } {
+    let before = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Missing
+    if !blood.store_v2.same_stat_stamp(st, before) { fail CacheFault.Damaged }
+    let head_len = std.num.min<u64>(before.len, STD_PROOF_HEAD_READ)
+    let head = std_proof_read_at(fd, 0u64, head_len) ?? fail CacheFault.Missing
+    if head.len() < blood.store_v2.ENVELOPE_OVERHEAD { fail CacheFault.Damaged }
+    let raw_len = std.bytes.load_u64_le(head, 0u64)
+    if raw_len > STD_PROOF_ENV_MAX - blood.store_v2.ENVELOPE_OVERHEAD { fail CacheFault.Damaged }
+    let env_len = raw_len + blood.store_v2.ENVELOPE_OVERHEAD
+    if env_len > before.len { fail CacheFault.Damaged }
+    let env = if env_len <= head.len() {
+        head.truncate(env_len)
+        move head
+    } else {
+        std_proof_read_at(fd, 0u64, env_len) ?? fail CacheFault.Missing
+    }
+    let proof = blood.store_v2.open_envelope<StdProof>(STD_PROOF_DOMAIN, env)
+        ?? fail CacheFault.Damaged
+    let p = proof.prefix
+    if key != proof.key || !p.valid() ||
+        proof.library.to_u64() != 2 * p.members.to_u64() + 1 ||
+        proof.library > p.intern_len
+    {
+        fail CacheFault.Stale
+    }
+    if proof.root != p.memo_root { fail CacheFault.Damaged }
+    let (slots, data_len, table_len) = std_hints_layout(p.intern_len, p.members)
+        ?? fail CacheFault.Damaged
+    if proof.hints.len() != table_len || before.len - env_len != data_len {
+        fail CacheFault.Damaged
+    }
+    let after = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Damaged
+    if !blood.store_v2.same_stat_stamp(before, after) { fail CacheFault.Damaged }
+    (move proof, env_len, slots)
+}
+
+priv fn std_hints_open_mode(backing_dir: Option<str>, source_dir: str) -> StdHintsOpen {
+    if backing_dir is .Some(bd) && std_source_root(source_dir) is .Some(sr) && sr == bd {
+        .TrustedInstall
+    } else {
+        .Eager
+    }
+}
+
+/// Open the trailing `[data_lo, st.len)` hint slab from an already-validated `std.proof`
+/// descriptor against the envelope-authenticated `digests` table. On Linux/macOS, when `mode` is
+/// `.TrustedInstall` and the file has a valid `file_id`, a non-zero mode, no group/other write bits
+/// (`blood.host.GROUP_OTHER_WRITE_MASK`), and `BLOOD_VERIFY` does not request an audit, map it
+/// read-only via [[pack_try_mmap_fd]] and verify each 8 KiB chunk lazily through
+/// [[blood.ingest.ChunkAuth]]. Otherwise read and verify every chunk eagerly from the same `fd`.
+priv fn open_std_hints_fd(
+    fd: std.os.Fd,
+    st: std.sys.Stat,
+    data_lo: u64,
+    slots: u64,
+    move digests: Vec<u8>,
+    mode: StdHintsOpen,
+) -> Option<StdHints> needs { std.sys.Fs } {
+    if !(st.kind is .File) || slots == 0u64 || data_lo >= st.len ||
+        slots > (st.len - data_lo) / 8u64
+    {
+        return .None
+    }
+    let data_len = slots * 8u64
+    if st.len - data_lo != data_len { return .None }
+    let can_map = mode is .TrustedInstall && (std.os.target() is .Linux | .MacOs) &&
+        st.file_id() is .Some(_) &&
+        st.mode != 0u16 && (st.mode & blood.host.GROUP_OTHER_WRITE_MASK) == 0u16 &&
+        !query_verify_audit()
+    if can_map {
+        let .Ok(mapped) = try pack_try_mmap_fd(fd, st.len) else { return .None }
+        if move mapped is .Some(map) {
+            if std.MmapTableBacking.from_map(move map) is .Mapped { rv } {
+                let keep = false
+                defer { if !keep { let _ = try std.rt.ReadView.close(rv) } }
+                if rv.len() != st.len { return .None }
+                let post = (try std.sys.Fs.stat_fd(fd)).ok()?
+                if !blood.store_v2.same_stat_stamp(st, post) ||
+                    post.file_id() != st.file_id() ||
+                    (post.mode & blood.host.GROUP_OTHER_WRITE_MASK) != 0u16
+                {
+                    return .None
+                }
+                let auth = blood.ingest.ChunkAuth.new(
+                    blood.STD_HINTS_CHUNK_DOMAIN, data_lo, st.len,
+                    STD_HINTS_CHUNK_LEN, std.bytes.Bytes.from_vec(move digests),
+                )?
+                keep = true
+                return .Some(StdHints { rv, auth: move auth, base: data_lo, slots })
+            }
+        }
+    }
+    let raw = std_proof_read_at(fd, data_lo, data_len)?
+    let post = (try std.sys.Fs.stat_fd(fd)).ok()?
+    if !blood.store_v2.same_stat_stamp(st, post) || raw.len() != data_len { return .None }
+    if !blood.ingest.ChunkAuth.verify_all(
+        blood.STD_HINTS_CHUNK_DOMAIN, raw.view_of(), STD_HINTS_CHUNK_LEN, digests.view_of(),
+    ) {
+        return .None
+    }
+    .Some(StdHints { owned: move raw, slots })
+}
+
+fn OrdinalInterner.std_find(
+    mut ix: OrdinalInterner,
+    subject: InternSubject,
+    hash: u64,
+) -> u32 needs { std.sys.Fs } fails { CacheFault } {
+    let dense: Option<blood_core.DefId> = match subject {
+        .Member(id) | .Durable(id) => .Some(id)
+        _ => .None
+    }
     if dense is .Some(id) {
         if id.hi != LIBRARY_WRITER || id.lo == 0 || id.lo > ix.members.to_u64() { return 0 }
         if subject is .Member(_) { return id.lo.to_u32() }
         return ix.members + id.lo.to_u32()
     }
-    let h = std.Hash.hash(subject)
-    let size = ix.lookup.len() / 8
-    let slot = h % size
+    let size = ix.lookup.slots
+    let want_hi = (hash >> 32).to_u32()
+    let slot = hash % size
     for _ in 0..size {
-        let id = std.bytes.load_u32_le(ix.lookup, slot * 8 + 4)
+        let (hi, id) = std_hints_slot(ix.lookup, slot)?
         if id == 0 { return 0 }
         if id > ix.prefix { fail CacheFault.Damaged }
-        if std.bytes.load_u32_le(ix.lookup, slot * 8) == (h >> 32).to_u32() && ix.resolve(id)? == .Some(subject) {
+        if hi == want_hi && ix.resolve(id)? == .Some(subject) {
             ix.to_ord.insert(subject, id)
             return id
         }
@@ -962,20 +1172,27 @@ fn OrdinalInterner.std_find(mut ix: OrdinalInterner, subject: InternSubject) -> 
     fail CacheFault.Damaged
 }
 
-priv const SUMMARY_DOMAIN: str = "b2.query.std-front.v2"
-priv const FRONT_COLUMNS: u64 = 9
+priv const SUMMARY_DOMAIN: str = "blood.query.std-front.v3"
+priv const FRONT_COL_SIGNATURE: u64 = 0
+priv const FRONT_COL_EFFECTS: u64 = 1
+priv const FRONT_COL_ABI: u64 = 2
+priv const FRONT_COL_LOAN: u64 = 3
+priv const FRONT_COL_BAKE: u64 = 4
+priv const FRONT_COL_EMIT_BEHAVIOR: u64 = 5
+priv const FRONT_COL_BEHAVIOR: u64 = 6
+priv const FRONT_COL_FIELDS: u64 = 7
+priv const FRONT_COLUMNS: u64 = 8
 
 priv fn front_column(phase: blood_core.Phase, facet: blood_core.Facet) -> Option<u64> {
     match (phase, facet) {
-        (.Contract, .Signature) => .Some(0)
-        (.Contract, .Effects) => .Some(1)
-        (.Contract, .Abi) => .Some(2)
-        (.Access, .ControlFlowLoan) => .Some(3)
-        (.Access, .EmbeddedBody) => .Some(4)
-        (.Bake, .BakedValue) => .Some(5)
-        (.Emit, .Behavior) => .Some(6)
-        (.Behavior, .Behavior) => .Some(7)
-        (.Contract, .Fields) => .Some(8)
+        (.Contract, .Signature) => .Some(FRONT_COL_SIGNATURE)
+        (.Contract, .Effects) => .Some(FRONT_COL_EFFECTS)
+        (.Contract, .Abi) => .Some(FRONT_COL_ABI)
+        (.Access, .ControlFlowLoan) => .Some(FRONT_COL_LOAN)
+        (.Bake, .BakedValue) => .Some(FRONT_COL_BAKE)
+        (.Emit, .Behavior) => .Some(FRONT_COL_EMIT_BEHAVIOR)
+        (.Behavior, .Behavior) => .Some(FRONT_COL_BEHAVIOR)
+        (.Contract, .Fields) => .Some(FRONT_COL_FIELDS)
         _ => .None
     }
 }
@@ -986,23 +1203,30 @@ priv fn front_column(phase: blood_core.Phase, facet: blood_core.Facet) -> Option
 priv fn summary_table(wave: Wave, members: u64) -> Vec<u8> {
     let table = Vec.filled(8 + members * FRONT_COLUMNS * 8, 0u8)
     std.bytes.store_u64_le(mut table.items, 0, members)
-    for i in 0..wave.computed.len() {
-        let p = wave.computed.keys.get(i)
-        let .Member(id) = p.subject else { continue }
-        if p.specialization is .Some(_) || id.hi != LIBRARY_WRITER || id.lo == 0 || id.lo > members { continue }
-        if p.phase is .Behavior { continue }
-        if p.phase is .Access {
-            let slot = 8 + ((id.lo - 1) * FRONT_COLUMNS + 4) * 8
-            std.bytes.store_u32_le(mut table.items, slot, 1u32)
-        }
-        for out in wave.computed.values.get(i) {
-            let col = front_column(p.phase, out.facet) ?? continue
-            let .Ready(raw) = out.answer else { continue }
-            let slot = 8 + ((id.lo - 1) * FRONT_COLUMNS + col) * 8
-            let at = table.len()
-            table.push_bytes(raw.view_of())
-            std.bytes.store_u32_le(mut table.items, slot, at.to_u32())
-            std.bytes.store_u32_le(mut table.items, slot + 4, raw.len().to_u32())
+    let pick = Vec.filled<u64>(FRONT_COLUMNS, 0)
+    for lo in 1..members + 1 {
+        let id = blood_core.DefId { hi: LIBRARY_WRITER, lo }
+        let base = 8 + (lo - 1) * FRONT_COLUMNS * 8
+        for phase in TASK_PHASES {
+            if phase is .Behavior { continue }
+            let .Some(outs) = wave.computed.get_view(member_product(id, phase)) else {
+                continue
+            }
+            for j in 0..outs.len() {
+                let col = front_column(phase, outs[j].facet) ?? continue
+                if outs[j].answer is .Ready { pick[col] = j + 1 }
+            }
+            for col in 0..FRONT_COLUMNS {
+                let chosen = pick[col]
+                if chosen == 0 { continue }
+                pick[col] = 0
+                let .Ready(raw) = outs[chosen - 1].answer else { continue }
+                let slot = base + col * 8
+                let at = table.len()
+                table.push_bytes(raw.view_of())
+                std.bytes.store_u32_le(mut table.items, slot, at.to_u32())
+                std.bytes.store_u32_le(mut table.items, slot + 4, raw.len().to_u32())
+            }
         }
     }
     table
@@ -1028,27 +1252,22 @@ priv fn mask_std_front(mut table: Vec<u8>, affected: Set<blood_core.Product>) {
         let base = 8 + (id.lo - 1) * FRONT_COLUMNS * 8
         match p.phase {
             .Contract => {
-                clear_front_slot(mut table, base, 0)
-                clear_front_slot(mut table, base, 1)
-                clear_front_slot(mut table, base, 2)
-                clear_front_slot(mut table, base, 8)
+                clear_front_slot(mut table, base, FRONT_COL_SIGNATURE)
+                clear_front_slot(mut table, base, FRONT_COL_EFFECTS)
+                clear_front_slot(mut table, base, FRONT_COL_ABI)
+                clear_front_slot(mut table, base, FRONT_COL_FIELDS)
             }
-            .Access => {
-                clear_front_slot(mut table, base, 3)
-                clear_front_slot(mut table, base, 4)
-            }
-            .Bake => clear_front_slot(mut table, base, 5)
-            .Emit => clear_front_slot(mut table, base, 6)
-            .Behavior => clear_front_slot(mut table, base, 7)
+            .Access => clear_front_slot(mut table, base, FRONT_COL_LOAN)
+            .Bake => clear_front_slot(mut table, base, FRONT_COL_BAKE)
+            .Emit => clear_front_slot(mut table, base, FRONT_COL_EMIT_BEHAVIOR)
+            .Behavior => clear_front_slot(mut table, base, FRONT_COL_BEHAVIOR)
             _ => ()
         }
     }
 }
 
 priv fn std_summary(table: [u8], key: blood_core.OutputKey) -> Option<SettledRead> {
-    let .Some((pos, end)) = std_summary_span(table, key)? else {
-        return .Some(SettledRead { seen: .Absent, answer: .None })
-    }
+    let (pos, end) = std_summary_span(table, key)?
     let out = blood_core.Output { facet: key.facet, answer: .Ready(table[pos..end].to_vec()) }
     let seen = blood_core.Presence.Present(blood_core.projection(out).digest)
     .Some(SettledRead { seen, answer: .Some(move out.answer) })

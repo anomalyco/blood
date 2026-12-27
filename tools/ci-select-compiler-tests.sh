@@ -606,7 +606,9 @@ while IFS= read -r f; do
       fi
       ;;
     std/sys/process.blood) pick "std/sys_host_tests.blood" ;;
+    std/sys/process/spawn.blood) pick "std/rt/args_tests.blood" ;;
     std/json/schema.blood) pick "std/json/derive_runtime_tests.blood" ;;
+    std/sim/net.blood) pick "std/sim/net_edge_tests.blood" ;;
     std/meta.blood) pick "compiler/eval/derive_meta_tests.blood"; pick "compiler/eval/reflect_tests.blood" ;;
     std/meta/builder.blood) pick "compiler/eval/interp_host_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
@@ -648,10 +650,14 @@ while IFS= read -r f; do
       ;;
     compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/*.blood)
       if ! is_test_file "$f"; then
+        pick "compiler/drive/cli/rewrite/drop_batches_tests.blood"
         pick "compiler/drive/cli/rewrite/hints_tests.blood"
         pick "compiler/drive/cli/rewrite/release_tests.blood"
         pick "compiler/drive/rewrite_tests.blood"
       fi
+      ;;
+    compiler/drive_core/workspace/manifest/drop_batches.blood)
+      pick "compiler/drive/cli/rewrite/drop_batches_tests.blood"
       ;;
     compiler/drive_core/toolchain/clang_config.blood)
       for _tt in direct_ld link_toolchain lld win_lld link_exec; do
@@ -730,6 +736,7 @@ while IFS= read -r f; do
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;
     compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
+    compiler/diag/render/fault.blood) pick "compiler/diag/causal_notes_tests.blood"; pick "compiler/drive/qv2/evidence_tests.blood" ;;
     compiler/ir/codes.blood|compiler/ir/diag.blood) pick "compiler/derive/ir_tests.blood" ;;
     compiler/ir/intrinsics.blood) pick "compiler/cfg/cfg_tests.blood" ;;
     compiler/derive/walk.blood)
@@ -1035,7 +1042,8 @@ while IFS= read -r cf; do
     compiler/llvm/runtime/sigs.blood|compiler/codegen/unit_input.blood)
       pick "compiler/llvm/ffi_callback_tests.blood"
       ;;
-    compiler/lint/types.blood|compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
+    compiler/lint/types.blood|compiler/lint/copy_rules.blood|compiler/lint/copy_rules/*|\
+    compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
       pick "compiler/lint/fixable_tests.blood"
       ;;
     compiler/drive/lint/graph.blood|compiler/drive/cli/views.blood|compiler/drive/cli.blood)
