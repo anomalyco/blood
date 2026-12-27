@@ -141,43 +141,297 @@ priv fn win_query_reparse_tag_strict(h: u64) -> u32 fails { std.os.Errno } {
     }
 }
 
-/// Queries the normalized `\\?\...` wide path of an open directory handle via
-/// `GetFinalPathNameByHandleW` (used only by fallback `..` resolution and `linkat`).
-priv fn win_final_path_wide(h: u64) -> Vec<u16> fails { std.os.Errno } {
+priv const WIN_VOLUME_NAME_DOS: u32 = 0
+priv const WIN_VOLUME_NAME_GUID: u32 = 1
+
+/// Queries `GetFinalPathNameByHandleW(h, ..., flags)` and returns the normalized `\\?\...` wide
+/// path without a trailing NUL, or `.Err(gle)` when the Win32 call returns `0`.
+priv fn win_final_path_wide_flags(
+    h: u64,
+    flags: u32,
+) -> Result<Vec<u16>, u32> fails { std.os.Errno } {
     if std.os.target() is .Windows {
-        let buf: Vec<u16> = win_u16_zeroed(512u64)
+        let buf: Vec<u16> = win_u16_zeroed(512)
         let got: u32 = provide { std.rt.WinKernelSys } {
-            std.rt.WinKernelSys.get_final_path_name_by_handle_w(h, std.rt.win_opt_ptr(win_fs_u16_ptr(buf.view_of())), 512u32, 0u32)
+            std.rt.WinKernelSys.get_final_path_name_by_handle_w(
+                h, std.rt.win_opt_ptr(win_fs_u16_ptr(buf.view_of())), 512, flags,
+            )
         }
-        if got == 0u32 {
+        if got == 0 {
             let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
-            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+            return .Err(gle)
         }
-        if got < 512u32 {
+        if got < 512 {
             buf.truncate(got.to_u64())
-            return buf
+            return .Ok(buf)
         }
-        if got > 32768u32 { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
-        let cap: u64 = got.to_u64() + 1u64
+        if got > 32768 { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+        let cap: u64 = got.to_u64() + 1
         let big: Vec<u16> = win_u16_zeroed(cap)
         let got2: u32 = provide { std.rt.WinKernelSys } {
-            std.rt.WinKernelSys.get_final_path_name_by_handle_w(h, std.rt.win_opt_ptr(win_fs_u16_ptr(big.view_of())), cap.to_u32(), 0u32)
+            std.rt.WinKernelSys.get_final_path_name_by_handle_w(
+                h, std.rt.win_opt_ptr(win_fs_u16_ptr(big.view_of())), cap.to_u32(), flags,
+            )
         }
-        if got2 == 0u32 || got2 >= cap.to_u32() {
+        if got2 == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            return .Err(gle)
+        }
+        if got2 >= cap.to_u32() {
             let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
             fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
         }
         big.truncate(got2.to_u64())
-        big
+        .Ok(big)
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
 }
 
+/// Queries the normalized `\\?\...` wide path of an open handle via `GetFinalPathNameByHandleW`
+/// with `VOLUME_NAME_DOS` only (used by `physical_path` and `rename`). Does not fall back to
+/// `VOLUME_NAME_GUID`; that fallback lives only in [[win_final_path_wide_traverse]].
+priv fn win_final_path_wide(h: u64) -> Vec<u16> fails { std.os.Errno } {
+    match win_final_path_wide_flags(h, WIN_VOLUME_NAME_DOS)? {
+        .Ok(wide) => wide,
+        .Err(gle) => fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) },
+    }
+}
+
+/// Resolves a `VOLUME_NAME_DOS` query outcome for `h`, retrying with `VOLUME_NAME_GUID` when
+/// `VOLUME_NAME_DOS` fails with `ERROR_PATH_NOT_FOUND` (such as a volume without a drive letter).
+priv fn win_final_path_wide_or_guid(
+    h: u64,
+    move dos: Result<Vec<u16>, u32>,
+) -> Vec<u16> fails { std.os.Errno } {
+    match move dos {
+        .Ok(wide) => wide,
+        .Err(gle) => {
+            if gle == WIN_ERR_PATH_NOT_FOUND {
+                match win_final_path_wide_flags(h, WIN_VOLUME_NAME_GUID)? {
+                    .Ok(guid_wide) => return guid_wide,
+                    .Err(guid_gle) => {
+                        let guid_code = std.sys.win32_error_to_errno(guid_gle)
+                        if win_is_open_resource_error(guid_code) {
+                            fail std.os.Errno { code: guid_code }
+                        }
+                    },
+                }
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        },
+    }
+}
+
+/// Queries the normalized `\\?\...` wide path of an open directory handle for `DirFd` path
+/// resolution, falling back to `VOLUME_NAME_GUID` on `ERROR_PATH_NOT_FOUND`.
+priv fn win_final_path_wide_traverse(h: u64) -> Vec<u16> fails { std.os.Errno } {
+    let dos = win_final_path_wide_flags(h, WIN_VOLUME_NAME_DOS)?
+    win_final_path_wide_or_guid(h, move dos)?
+}
+
+/// Outcome of opening and checking a disk directory handle for `..` traversal: `Dir` transfers
+/// ownership of the open handle, `OpenFailed` means `CreateFileW` itself failed, and `Rejected`
+/// means invalid input, unsupported target, or a failed post-open check (handle already closed).
+@derive(Copy)
+priv enum WinTraverseOpen {
+    Dir(u64),
+    OpenFailed(i32),
+    Rejected(i32),
+}
+
+/// Opens NUL-terminated `wide` following symlinks and junctions without requesting
+/// `FILE_LIST_DIRECTORY` and verifies it is a disk directory, distinguishing a `CreateFileW`
+/// failure from a post-open rejection so callers only probe prefixes when opening itself failed.
+priv fn win_open_traverse_dir(wide: [u16]) -> WinTraverseOpen {
+    if std.os.target() is .Windows {
+        let nul_ok = wide.len() > 0 && wide[wide.len() - 1] == 0
+        if !nul_ok { return .Rejected(std.os.EINVAL) }
+        // Omit FILE_LIST_DIRECTORY so traverse-only directories succeed, and omit FILE_TRAVERSE
+        // (FILE_EXECUTE on files) so non-executable regular files report ENOTDIR, not EACCES.
+        let (h, gle): (u64, u32) = provide { std.rt.WinKernelSys } {
+            let raw_h = std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(wide)),
+                WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS,
+                0,
+            )
+            let err: u32 = if raw_h == std.os.WIN_INVALID_HANDLE {
+                std.rt.WinKernelSys.get_last_error()
+            } else {
+                0
+            }
+            (raw_h, err)
+        }
+        if h == std.os.WIN_INVALID_HANDLE {
+            return .OpenFailed(std.sys.win32_error_to_errno(gle))
+        }
+        let info = win_zero_bhfi()
+        let reject: Option<i32> = provide { std.rt.WinKernelSys } {
+            if std.rt.WinKernelSys.get_file_type(h) != WIN_FILE_TYPE_DISK {
+                .Some(std.os.ENOTDIR)
+            } else if std.rt.WinKernelSys.get_file_information_by_handle(h, mut info) == 0 {
+                .Some(std.sys.win32_error_to_errno(std.rt.WinKernelSys.get_last_error()))
+            } else if (info.attrs & WIN_ATTR_DIRECTORY) == 0 {
+                .Some(std.os.ENOTDIR)
+            } else {
+                .None
+            }
+        }
+        if reject is .Some(code) {
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            return .Rejected(code)
+        }
+        .Dir(h)
+    } else {
+        .Rejected(std.os.ENOSYS)
+    }
+}
+
+/// Binary-searches `\` separators in the normalized appended chunk `cand[chunk_off..len - 1]` in
+/// place (temporarily writing NUL and always restoring `\`) for the earliest failing prefix after
+/// `CreateFileW(cand)` failed with `ENOENT` or `ENOTDIR`. Never calls `GetFinalPathNameByHandleW`
+/// and performs zero heap allocations.
+priv fn win_probe_dotdot_prefix(mut cand: Vec<u16>, chunk_off: u64, code: i32) -> i32 {
+    if std.os.target() is .Windows {
+        if cand.len() == 0 { return code }
+        let lo = chunk_off
+        let hi = cand.len() - 1
+        let best = code
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let sep = mid
+            while sep < hi && cand[sep] != 92 { sep += 1 }
+            if sep == hi {
+                hi = mid
+                continue
+            }
+            cand[sep] = 0
+            let probed = win_open_traverse_dir(cand.view_of()[0..sep + 1])
+            cand[sep] = 92
+            match probed {
+                .Dir(h) => {
+                    let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+                    lo = sep + 1
+                },
+                .Rejected(pc) if pc == std.os.ENOTDIR || win_is_open_resource_error(pc) => {
+                    return pc
+                },
+                .OpenFailed(pc) if win_is_open_resource_error(pc) => return pc,
+                .OpenFailed(pc) if pc == std.os.ENOENT || pc == std.os.ENOTDIR
+                    || pc == std.os.ELOOP =>
+                {
+                    best = pc
+                    // No `\` exists in `cand[mid..sep]`, so shrink directly to `mid`.
+                    hi = mid
+                },
+                .Rejected | .OpenFailed => lo = sep + 1,
+            }
+        }
+        best
+    } else {
+        code
+    }
+}
+
+/// Resolves a `..`-free relative `chunk` beneath canonical `\\?\...` `cur` to its physical
+/// directory path. Opens the full chunk in one call and, only when `CreateFileW` itself fails
+/// with `ENOENT`/`ENOTDIR`, binary-searches proper prefixes in place so `file\child\..` reports
+/// `ENOTDIR`, `loop\child\..` reports `ELOOP`, and dangling `sym\child\..` reports `ENOENT`.
+priv fn win_traverse_dotdot_chunk(cur: [u16], chunk: str) -> Vec<u16> fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let cand = win_join_wide_rel(cur, chunk)
+        match win_open_traverse_dir(cand.view_of()) {
+            .Dir(h) => {
+                defer {
+                    let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+                }
+                win_final_path_wide_traverse(h)?
+            },
+            .Rejected(code) => fail std.os.Errno { code },
+            .OpenFailed(code) if code == std.os.ENOENT || code == std.os.ENOTDIR => {
+                let path_len = if cand.len() > 0 { cand.len() - 1 } else { 0 }
+                let root_len = win_wide_slice_root_len(cand.view_of(), path_len)
+                let base_end: u64 = 0
+                while base_end < cur.len() && cur[base_end] != 0 { base_end += 1 }
+                while base_end > root_len && win_u16_is_sep(cur[base_end - 1]) { base_end -= 1 }
+                let off = if base_end < root_len { root_len } else { base_end }
+                let chunk_off = if off < path_len && cand[off] == 92 { off + 1 } else { off }
+                fail std.os.Errno { code: win_probe_dotdot_prefix(mut cand, chunk_off, code) }
+            },
+            .OpenFailed(code) => fail std.os.Errno { code },
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Resolves a base-relative `rel` (`.Relative` or single-separator `.Rooted`) containing `..`
+/// against a `DirFd`'s canonical `\\?\...` `base` path: opens each directory run before `..` to
+/// expand symlinks and junctions physically, pops `..` (clamping at the resolved target's volume
+/// root, so a junction or mounted folder resolving to a volume root stays on that root), and
+/// appends any `..`-free tail untouched so `O_CREAT`, `mkdirat`, `O_NOFOLLOW`, and `unlinkat`
+/// still inspect the leaf itself.
+priv fn win_resolve_dotdot_wide(
+    rel: str,
+    wp: std.path.WinPrefix,
+    base: [u16],
+) -> Vec<u16> fails { std.os.Errno } {
+    let cur: Vec<u16> = if wp.kind is .Rooted {
+        let root_len = win_wide_slice_root_len(base, base.len())
+        std.slice.to_vec(base[0..root_len])
+    } else {
+        std.slice.to_vec(base)
+    }
+    let n = rel.len()
+    let pos = wp.root_end
+    let chunk_start = pos
+    let chunk_end = pos
+    let has_chunk = false
+    while pos < n {
+        while pos < n && std.path.is_sep_in(.Windows, rel.byte(pos)) { pos += 1 }
+        if pos >= n { break }
+        let seg_start = pos
+        while pos < n && !std.path.is_sep_in(.Windows, rel.byte(pos)) { pos += 1 }
+        let seg_len = pos - seg_start
+        if seg_len == 1 && rel.byte(seg_start) == '.' {
+            continue
+        }
+        if seg_len == 2 && rel.byte(seg_start) == '.' && rel.byte(seg_start + 1) == '.' {
+            if has_chunk {
+                cur = win_traverse_dotdot_chunk(cur.view_of(), rel[chunk_start..chunk_end])?
+                has_chunk = false
+            }
+            let cur_root = win_wide_slice_root_len(cur.view_of(), cur.len())
+            win_wide_pop_component(mut cur, cur_root)
+        } else {
+            if !has_chunk {
+                chunk_start = seg_start
+                has_chunk = true
+            }
+            chunk_end = pos
+        }
+    }
+    if has_chunk {
+        return win_join_wide_rel(cur.view_of(), rel[chunk_start..n])
+    }
+    let root_len = win_wide_slice_root_len(cur.view_of(), cur.len())
+    if cur.len() > root_len && cur[cur.len() - 1] != 92 {
+        cur.push(92)
+    }
+    cur.push(0)
+    cur
+}
+
 /// Resolves `(raw_dir, rel_bytes)` to a NUL-terminated Win32 wide path for APIs that take paths
-/// (`CreateHardLinkW`, or `..`/absolute fallback), keeping a trailing `\` past the root on
-/// non-verbatim paths ending in `.` or `..` (strict `\\?\` paths stay literal). Fails `EINVAL`
-/// on non-verbatim aliases and on drive-relative paths when `raw_dir != AT_FDCWD`.
+/// (`CreateHardLinkW`, or `..`/absolute fallback). Base-relative paths under a real `DirFd` expand
+/// symlinks and junctions before `..` without requiring `FILE_LIST_DIRECTORY`; `AT_FDCWD` and
+/// standalone paths keep Win32 encoding so sibling path-based operations agree. Keeps a trailing
+/// `\` past the root on non-verbatim paths ending in `.` or `..` (strict `\\?\` stays literal).
+/// Fails `EINVAL` on non-verbatim aliases and on drive-relative paths when `raw_dir != AT_FDCWD`.
 priv fn win_resolve_at_wide_path(raw_dir: i32, rel_bytes: [u8]) -> Vec<u16> fails { std.os.Errno } {
     let rel: str = win_rel_bytes_to_str(rel_bytes)?
     win_require_literal_path(rel)?
@@ -192,20 +446,25 @@ priv fn win_resolve_at_wide_path(raw_dir: i32, rel_bytes: [u8]) -> Vec<u16> fail
     if rel_base is .DriveRel {
         fail std.os.Errno { code: std.os.EINVAL }
     }
-    let pin: WinFdPin = win_fd_pin(raw_dir)?
-    defer win_fd_unpin(move pin)
-    if !(pin.kind is std.os.WinFdKind.Dir) {
-        fail std.os.Errno { code: std.os.ENOTDIR }
+    let standalone = rel_base is .Standalone
+    let base: Vec<u16> = {
+        let pin: WinFdPin = win_fd_pin(raw_dir)?
+        defer win_fd_unpin(move pin)
+        if !(pin.kind is std.os.WinFdKind.Dir) {
+            fail std.os.Errno { code: std.os.ENOTDIR }
+        }
+        if standalone { Vec.new() } else { win_final_path_wide_traverse(pin.handle)? }
     }
-    if rel_base is .Standalone {
+    if standalone {
         let wide = std.sys.to_win32_wide_path(rel)
         win_mark_dot_leaf_trailing_dir(mut wide)
         return wide
     }
-    let base: Vec<u16> = win_final_path_wide(pin.handle)?
-    let wide = std.sys.win_join_wide_path(base.view_of(), rel)
-    win_mark_dotdot_trailing_dir(mut wide, rel_bytes)
-    wide
+    let wp = std.path.parse_win_prefix(rel)
+    if std.path.win_has_parent_segment(rel, wp) {
+        return win_resolve_dotdot_wide(rel, wp, base.view_of())?
+    }
+    win_join_wide_rel(base.view_of(), rel)
 }
 
 /// Translates an `NTSTATUS` code using `win_ntstatus_to_errno`, falling back to
@@ -388,24 +647,6 @@ priv fn win_nt_probe_trailing_dir(
         let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
-    }
-}
-
-/// Appends a trailing `\` (before NUL) to a joined `wide` path when non-standalone `rel_bytes`
-/// ended in a `..` segment, preserving directory-only intent without altering
-/// [[std.sys.win_join_wide_path]]'s output for bare `..`.
-priv fn win_mark_dotdot_trailing_dir(mut wide: Vec<u16>, rel_bytes: [u8]) {
-    let n = rel_bytes.len()
-    let ends_dotdot = n >= 2 && rel_bytes[n - 1] == '.' && rel_bytes[n - 2] == '.'
-        && (n == 2 || rel_bytes[n - 3] == '/' || rel_bytes[n - 3] == '\\')
-    if !ends_dotdot || wide.len() < 2 || wide[wide.len() - 1] != 0 {
-        return
-    }
-    let path_len = wide.len() - 1
-    let root_len = win_wide_slice_root_len(wide.view_of(), path_len)
-    if path_len > root_len && wide[path_len - 1] != 92 {
-        wide[path_len] = 92
-        wide.push(0)
     }
 }
 
