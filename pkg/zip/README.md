@@ -89,8 +89,9 @@ Refused explicitly instead of being misparsed:
 - Overlapping local-header/payload regions: `Overlap`; inconsistent headers (including a local
   header CRC-32 or size that disagrees with the central directory), a gap between the central
   directory and EOCD, trailing directory bytes, non-zero trailing bytes after the EOCD comment,
-  trailing compressed bytes inside a deflated stream, or missing EOCD: `Malformed`; buffers too
-  short for the EOCD: `Truncated`.
+  multiple exact EOCD candidates ending in the trailing-zero region, trailing compressed bytes
+  inside a deflated stream, or missing EOCD: `Malformed`; buffers too short for the EOCD:
+  `Truncated`.
 - Payload length or CRC-32 mismatch on access: `SizeMismatch`, `CrcMismatch`.
 
 Foreign local/central metadata (timestamps, internal attributes, extra fields, comments) is not
