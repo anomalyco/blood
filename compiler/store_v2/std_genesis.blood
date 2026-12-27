@@ -98,9 +98,9 @@ pub fn same_stat_stamp(a: std.sys.Stat, b: std.sys.Stat) -> bool {
 
 priv fn read_bounded_checked(path: str, st: std.sys.Stat) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if !(st.kind is .File) { fail DiskFault.Corrupt }
-    let fd = open_regular_read(path)?
+    let .Some((fd, before)) = open_regular_stat(path, .ReadNonBlockNoFollow, .None, .Normalize)?
+        else { fail DiskFault.Corrupt }
     defer std.sys.close_quiet(move fd)
-    let before = std.sys.Fs.stat_fd(fd)?
     if !same_stat_stamp(st, before) { fail DiskFault.Corrupt }
     let bytes = read_range(fd, 0, st.len)?
     if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, before) { fail DiskFault.Corrupt }
@@ -239,10 +239,68 @@ pub fn Session.save_genesis(s: Session, dir: str, key: blood_core.ContentDigest,
     std.sys.Fs.write_durable("$dir/genesis.k2", meta_env.view_of(), std.os.SyncMode.Stable)?
 }
 
-priv fn decode_std_directory(meta: [u8], key: blood_core.ContentDigest, writer: u64) -> StdDirectory fails { DiskFault } {
-    let d = open_envelope<StdDirectory>(STD_DIRECTORY_DOMAIN, meta)?
-    if d.key != key || d.writer != writer || d.tree.parents != .One(genesis().id()) || d.tree.image.definitions.is_zero() ||
-        !std_slots_has_vacancy(d.slots.view_of()) { fail DiskFault.Corrupt }
+/// Inline `enter_record` cost of [[StdDirectory]]'s derived `bind.Pack` impl
+/// (pinned against `bind.Pack.unpack` in `wal_tests.blood`).
+priv const STD_DIRECTORY_COST: u64 = 62
+
+/// Unpack [[StdDirectory]] without allocating `slots`, returning the directory with an empty
+/// `slots` placeholder and the `(at, len)` byte span of `slots` inside `raw`. Matches
+/// `StdDirectory`'s derived `bind.Pack` field order, depth, and budget charges.
+priv fn unpack_std_directory_span(
+    raw: [u8],
+    mut r: bind.Reader,
+) -> (StdDirectory, u64, u64) fails { std.Malformed } {
+    bind.enter_record(mut r, STD_DIRECTORY_COST)?
+    defer bind.leave(mut r)
+    let key: blood_core.ContentDigest = bind.Pack.unpack(raw, mut r)?
+    let writer: u64 = bind.Pack.unpack(raw, mut r)?
+    let tree: blood_core.Snapshot = bind.Pack.unpack(raw, mut r)?
+    let pack: blood_core.ContentDigest = bind.Pack.unpack(raw, mut r)?
+    let catalog: blood_core.ContentDigest = bind.Pack.unpack(raw, mut r)?
+    let (slots_at, slots_len) = {
+        let count = bind.open_vec_header<u8>(raw, mut r)?
+        defer bind.leave(mut r)
+        let start = r.at
+        if start > raw.len || count > raw.len - start {
+            r.at = raw.len
+            fail std.Malformed { at: raw.len }
+        }
+        r.at = start + count
+        (start, count)
+    }
+    let parts: Vec<StdPart> = bind.Pack.unpack(raw, mut r)?
+    (StdDirectory { key, writer, tree, pack, catalog, slots: [], parts }, slots_at, slots_len)
+}
+
+/// Authenticate and decode a `STD_DIRECTORY_DOMAIN` envelope, shifting `slots` down inside `meta`
+/// in place so the slot table is not double-buffered alongside the raw envelope.
+priv fn decode_std_directory(
+    move meta: Vec<u8>,
+    key: blood_core.ContentDigest,
+    writer: u64,
+) -> StdDirectory fails { DiskFault } {
+    let (d, slots_at, slots_len) = {
+        let raw = payload(STD_DIRECTORY_DOMAIN, meta.view_of())?
+        let r = bind.reader_with_limit(raw, bind.MAX_PACK_BYTES) ?? fail DiskFault.Corrupt
+        let (parsed, sat, slen) = try {
+            let out = unpack_std_directory_span(raw, mut r)?
+            bind.finished(raw, r)?
+            out
+        } catch {
+            std.Malformed { .. } => fail DiskFault.Corrupt
+        }
+        if parsed.key != key || parsed.writer != writer
+            || parsed.tree.parents != .One(genesis().id())
+            || parsed.tree.image.definitions.is_zero()
+            || !std_slots_has_vacancy(raw[sat..sat + slen])
+        {
+            fail DiskFault.Corrupt
+        }
+        (move parsed, sat, slen)
+    }
+    meta.copy_within(0, ENVELOPE_HEADER + slots_at, slots_len)
+    meta.truncate(slots_len)
+    d.slots = move meta
     move d
 }
 
@@ -277,9 +335,9 @@ priv fn read_std_pack_meta(
     path: str, st: std.sys.Stat,
 ) -> BackingPackMeta needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if !(st.kind is .File) { fail DiskFault.Corrupt }
-    let fd = open_regular_read(path)?
+    let .Some((fd, before)) = open_regular_stat(path, .ReadNonBlockNoFollow, .None, .Normalize)?
+        else { fail DiskFault.Corrupt }
     defer std.sys.close_quiet(move fd)
-    let before = std.sys.Fs.stat_fd(fd)?
     if !same_stat_stamp(st, before) { fail DiskFault.Corrupt }
     let meta = read_backing_meta(fd, st.len)?
     if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, before) { fail DiskFault.Corrupt }
@@ -342,7 +400,7 @@ priv fn open_std_directory(
     dir: str, key: blood_core.ContentDigest, writer: u64,
 ) -> (StdDirectory, str, std.sys.Stat) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let (_, meta_bytes) = read_bounded("$dir/genesis.k2", MAX_FRAME + ENVELOPE_OVERHEAD)?
-    let d = decode_std_directory(meta_bytes.view_of(), key, writer)?
+    let d = decode_std_directory(move meta_bytes, key, writer)?
     let path = backing_pack_path(dir)
     let stamp = std.sys.Fs.lstat(path)?
     check_std_stamp(d, stamp)?
@@ -387,7 +445,7 @@ pub fn StdGenesis.open_lazy(
 /// [[pin_genesis]] persists the verified in-memory buffer without dereferencing any directory path.
 pub fn StdGenesis.open_at(dir: std.os.DirFd, key: blood_core.ContentDigest, writer: u64) -> StdGenesis needs { std.os.Libc } fails { DiskFault, std.sys.IoError } {
     let (_, meta) = read_bounded_at(dir, "genesis.k2", MAX_FRAME + ENVELOPE_OVERHEAD)?
-    let d = decode_std_directory(meta.view_of(), key, writer)?
+    let d = decode_std_directory(move meta, key, writer)?
     let (stamp, raw) = read_bounded_at(dir, "backing.pack", MAX_OBJECT)?
     check_std_stamp(d, stamp)?
     finish_std_genesis(move d, move raw, "", stamp, key)?
@@ -781,7 +839,7 @@ needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if !same_stat_stamp(std.sys.Fs.stat_fd(bfd)?, bst) { fail DiskFault.Corrupt }
     if meta.seal != key { fail DiskFault.Corrupt }
     let (_, meta_bytes) = read_bounded("$std_root/genesis.k2", MAX_FRAME + ENVELOPE_OVERHEAD)?
-    let d = decode_std_directory(meta_bytes.view_of(), key, writer)?
+    let d = decode_std_directory(move meta_bytes, key, writer)?
     if d.pack != meta.pack_digest || d.tree.id() != want_tree { fail DiskFault.Corrupt }
     let .Some(table_bytes) = std_table_bytes(meta.count) else { fail DiskFault.Corrupt }
     if d.slots.len() != table_bytes { fail DiskFault.Corrupt }
