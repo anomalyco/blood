@@ -53,6 +53,7 @@ static void view_release_window(BloodAndroidHost *s) {
     s->has_renderer = false;
     s->configured = false;
     s->retry = false;
+    s->view_presented = false;
 }
 
 static void view_close(JNIEnv *env, jclass cls, jlong token) {
@@ -117,6 +118,10 @@ static jint view_event(JNIEnv *env, jclass cls, jlong token, jint kind, jint mod
         s->event_in_flight = true;
         s->view_env = env;
         s->surface_live = live;
+        if (kind == BLOOD_ANDROID_EV_TICK) {
+            s->view_presented = false;
+            (void)blood_android_vulkan_take_wait_ns(s->renderer);
+        }
         if (kind == BLOOD_ANDROID_EV_TICK && s->retry) {
             s->retry = false;
             blood_android_event(s->handle, BLOOD_ANDROID_EV_RESIZE, 0,
@@ -161,6 +166,19 @@ static jbyteArray view_bytes(JNIEnv *env, jlong token, uint64_t (*read)(uint64_t
     return state;
 }
 
+// Returns accumulated blocking Vulkan wait ns for the last TICK that presented,
+// or -1 if the last TICK did not present a frame.
+static jlong view_last_frame_wait_ns(JNIEnv *env, jclass cls, jlong token) {
+    (void)env;
+    (void)cls;
+    BloodAndroidHost *s = blood_android_host_from_token(token);
+    if (!s || !s->renderer || !s->view_presented) return -1;
+    s->view_presented = false;
+    uint64_t wait_ns = blood_android_vulkan_take_wait_ns(s->renderer);
+    if (wait_ns > (uint64_t)INT64_MAX) return (jlong)INT64_MAX;
+    return (jlong)wait_ns;
+}
+
 static jbyteArray view_save(JNIEnv *env, jclass cls, jlong token) {
     (void)cls;
     return view_bytes(env, token, blood_android_snapshot);
@@ -198,6 +216,7 @@ int32_t blood_android_register_view(uint64_t java_vm) {
         {"readerState", "(J)[B", view_reader},
         {"editorState", "(J)[B", view_editor},
         {"save", "(J)[B", view_save},
+        {"lastFrameWaitNs", "(J)J", view_last_frame_wait_ns},
     };
     if ((*env)->RegisterNatives(env, cls, methods, sizeof(methods) / sizeof(methods[0])) != JNI_OK)
         return JNI_ERR;
