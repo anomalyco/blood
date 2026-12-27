@@ -26,7 +26,7 @@
 Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a signature.
 
 - `package.blood` — deps, caps, `ffi`, batches.
-- `color.blood`, `id.blood` — 4-byte packed `Color`; hierarchical `Id` (`NO_ID`, `ROOT_ID`).
+- `color.blood`, `id.blood` — `to_term_style` over `ui.tokens.PackedColor`; hierarchical `Id` (`NO_ID`, `ROOT_ID`).
 - `style.blood`, `theme.blood` — typed sizing (`Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`), `Style`/`Box`/`Scroll`/`Overlay`, leaf `*Options`, `InkPen`, and pre-resolved non-`Copy` `Theme`.
 - `view.blood` — `View<Msg>` builder; linear `Group`/`RichGroup`/`IdScope`; transparent unkeyed `box`/`row`/`col` and explicit `box_keyed`/`row_keyed`/`col_keyed`, `scroll`, `overlay`, `rich`, `push_key`/`push_index`/`pop_scope`, `keyed`, `indexed`, `with_theme`, plus matching `open_*`/`open_*_keyed` and `end`/`end_rich` closers.
 - `leaves.blood` — `()`-returning leaves with trailing defaulted options: `text`, `text_with_suffix`, `text_untrusted`, `span`, `link_span`, `spacer`, `divider`, `button`, `badge`, `progress`, `canvas`, `input_box`, `input_span`; handlers `on_click`, `on_hover`, `on_backdrop_click`.
