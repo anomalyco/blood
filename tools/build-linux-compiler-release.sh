@@ -1013,6 +1013,14 @@ share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
     if [ -n "$host_bdev" ]; then
         share_bdev=$host_bdev
+    elif [ -n "$host_blood" ]; then
+        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging'
+        if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
+            tail -n 40 "$work/logs/host-bdev-build.log" >&2
+            die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
+        fi
+        chmod 0755 "$work/bin/host-blood-dev"
+        share_bdev=$work/bin/host-blood-dev
     else
         share_bdev=$work/cc/run-bdev
         cat > "$share_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"

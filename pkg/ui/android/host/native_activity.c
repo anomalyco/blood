@@ -158,6 +158,7 @@ typedef struct BloodAndroidHost {
     bool                        back_captured;
 #ifdef BLOOD_ANDROID_VIEW
     bool                        encoded, translucent;
+    bool                        view_presented;
     // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;
@@ -1448,6 +1449,9 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         clips_ptr,
         (uint32_t)clips_len,
         offscreen);
+#ifdef BLOOD_ANDROID_VIEW
+    if (us > 0uLL && !offscreen) s->view_presented = true;
+#endif
     if (!s->destroyed && !s->stopped && !s->trapped && s->configured &&
         s->window_gen == wgen && s->renderer == r &&
         r_ops.dropped_frames != NULL) {

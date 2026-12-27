@@ -43,16 +43,18 @@ priv enum KeyProj { None, Replace(ExprId), Append(ExprId) }
 priv struct Run {
     priv destination: Destination,
     priv header: bool = false,
-    priv depth: u64 = 0,
     priv pull: bool = false,
     priv exists_only: bool = false,
+    /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
+    priv trusted_indexes: bool = false,
+    priv depth: u64 = 0,
     /// For decorrelated subqueries, replace (`Exists`/`SelfIn`) or append
     /// (`Scalar`/`RowScalar`) the correlation key column after `bind_query` so star
     /// expansion, projection aliases, and `ORDER BY` ordinals validate against the
     /// original projection width first.
     priv key_proj: KeyProj = .None,
-    /// Caller-vouched secondary-index consistency (only from trusted writer sessions).
-    priv trusted_indexes: bool = false,
+    /// Outer equality predicates forwarded into a `UNION ALL` compound source.
+    priv pushed: PushedRef = .Absent,
 }
 
 priv fn column_label(c: ProjCol) -> str {
@@ -344,13 +346,6 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         q.filter = .None
     }
     let index: Option<IndexPlan> = choose_index(s, q, t)?
-    // Drop an unforced order-only secondary scan whose LIMIT + OFFSET exceeds
-    // probe_budget so we neither waste index probes nor bypass fast_topk.
-    if index is .Some(ix) && ix.access is .All && !(ix.tail is .Clustered) &&
-        !(q.sources[0].hint is .Force) &&
-        trim_index_order(s, q, t, ix, probe_budget(p)) is .None {
-        index = .None
-    }
     let last_vr: u64 = q.value_rows.len()
     let tail_row: u64 = 0
     if mode.destination is .Typed {
@@ -403,6 +398,27 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             }
         }
     }
+    dispatch_bound(mut p, mut q, t, s, mut env, ids, index, mode, .Compute, mut rel, mut out)?
+}
+
+/// Whether `dispatch_bound` computes slot demand or reuses a prepared pass.
+@derive(Copy)
+priv enum DemandMode { Compute, Ready }
+
+/// Shared post-bind dispatch for `run_bound` and `start_bound_select`.
+priv fn dispatch_bound(
+    mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64],
+    picked: Option<IndexPlan>, mode: Run, demand: DemandMode,
+    mut rel: Relation, mut out: Output,
+) -> Outcome needs { std.sys.Fs } fails { Error } {
+    let index = picked
+    // Drop an unforced order-only secondary scan whose LIMIT + OFFSET exceeds
+    // probe_budget so we neither waste index probes nor bypass fast_topk.
+    if index is .Some(ix) && ix.access is .All && !(ix.tail is .Clustered) &&
+        !(q.sources[0].hint is .Force) &&
+        trim_index_order(s, q, t, ix, probe_budget(p)) is .None {
+        index = .None
+    }
     // `open_scan` skips unforced secondary indexes when `row_order` is set and
     // cannot reorder index entries by rowid, so keep rowid-ordered indexed reads
     // off the direct pull path and let `probe_physical_index` hand sorted,
@@ -412,7 +428,8 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
     let can_pull = want_pull && !(q.row_order is .Some && index is .Some)
     // A prepared read binds its cursor source once. Nested results still
     // need the execution scope, so they describe only.
-    if env.pass is .Describe && (!can_pull || q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0) {
+    if env.pass is .Describe &&
+        (!can_pull || q.subqueries.len() > 0 || q.ctes.len() > 0 || q.arms.len() > 0) {
         return ss_none()
     }
     q.stepped = env.pass is .Execute
@@ -433,7 +450,7 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
         rel.pull = .Some(ScanSpec { root: t.root, table, index })
         q.stream = false
         q.need_cmp = q.need
-        apply_slot_demand(mut q, t)
+        if demand is .Compute { apply_slot_demand(mut q, t) }
         return Outcome { rows: 0, plan: if t.root == 0 { .NoTable } else { .TableScan }, peak_rows: 0 }
     }
     if mode.destination is .Typed {
@@ -446,17 +463,24 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             return emit_count_star(q, mode, n, mut rel, mut out)?
         }
     }
-    if p.fast_paths && t.root != 0 && !t.without_rowid && index is .None && !q.has_per_row_sub && is_count_star(q) {
+    if p.fast_paths && t.root != 0 && (!t.without_rowid || t.root >= 2) &&
+        index is .None && !q.has_per_row_sub && is_count_star(q) {
         let ix_root: u32 = if mode.trusted_indexes && mode.depth == 0 && t.root >= 2 &&
             q.defer_filter is .None && !q.defer_key_err && !(q.sources[0].hint is .Table) {
             pick_count_index(s, q, t)
         } else {
             0
         }
-        let n: u64 = if ix_root >= 2 { count_index_cells(mut p, ix_root)? } else { count_cells(mut p, t.root)? }
+        let n: u64 = if ix_root >= 2 {
+            count_index_cells(mut p, ix_root)?
+        } else if t.without_rowid {
+            count_index_cells(mut p, t.root)?
+        } else {
+            count_cells(mut p, t.root)?
+        }
         return emit_count_star(q, mode, n, mut rel, mut out)?
     }
-    apply_slot_demand(mut q, t)
+    if demand is .Compute { apply_slot_demand(mut q, t) }
     if want_pull && !can_pull && t.root != 0 && !t.without_rowid {
         let table: Option<u64> = if t.root > 1 { s.table_index(q.sources[0].name) } else { .None }
         let probed = probe_physical_index(mut p, q, t, s, index)?
@@ -600,6 +624,7 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
     env.statements += 1
     if mode.depth == 0 && !(env.pass is .Describe) { stamp_sql_clock(mut p) }
     q.sql = live_sql(p)
+    q.lexical_probe = env.lexical_probe is .Active
     let start: u64 = env.tables.len()
     let first_cte = env.bindings.len()
     let saved_vis = env.visible
@@ -655,7 +680,7 @@ priv fn run_query(mut p: Pager, mut q: Query, s: Schema, mut env: Scope, mode: R
         }
     } else {
         if s.fts.len() != 0 { env.fts_plans = fts_prepare_query(mut p, mut q, s, mut env, mode.depth + 1)? }
-        prepare_sources(mut p, mut q, s, mut env, mode.depth + 1, mode.exists_only, mut cols, mut ids)?
+        prepare_sources(mut p, mut q, s, mut env, mode.depth + 1, mode.exists_only, mode.pushed, mut cols, mut ids)?
         if env.fts_plans.len() != 0 { fts_bind_bm25_slots(mut q, cols.view_of(), env.fts_plans.view_of())? }
         TableRef { cols: cols.view_of(), rowid_alias: .None, root: 0 }
     }
