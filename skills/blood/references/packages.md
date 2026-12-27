@@ -88,6 +88,8 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
 | `mcp` (early) | MCP server and stdio | pure |
 | `mcp.stdio` (early) | MCP server and stdio | `Stdio` |
+| `mux` (early) | stream mux, relay, Bao CAS | pure |
+| `mux.io` (early) | stream mux, relay, Bao CAS | `Fs`, `Net` |
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
 | `tls` | TLS 1.3 and certificate checks; only `tls.io` uses sockets | `Fs` |
 | `tls.io` | TLS 1.3 and certificate checks; only `tls.io` uses sockets | `Fs`, `Net` |

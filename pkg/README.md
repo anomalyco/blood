@@ -51,6 +51,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.stdio` (early): MCP server and stdio
+- `mux`, `mux.io` (early): stream mux, relay, Bao CAS
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets
 
