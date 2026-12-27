@@ -2243,6 +2243,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_FREETYPE_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "hb_linux.h"
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -2333,13 +2334,6 @@ static bool ui_measure_resolve_spec(FT_Library ft, const char *name, size_t len,
     }
     return false;
 }
-
-// Fixed-width fonts such as Nimbus Mono PS fold "fi" into a single-cell glyph under liga/clig.
-// Disable both for fixed-width faces while keeping rlig, calt, and proportional faces intact.
-static const hb_feature_t k_fixed_width_features[2] = {
-    { HB_TAG('l', 'i', 'g', 'a'), 0u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
-    { HB_TAG('c', 'l', 'i', 'g'), 0u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
-};
 
 static bool ui_measure_ensure_init_locked(void) {
     if (g_measure.inited) return !g_measure.failed;
@@ -2580,12 +2574,7 @@ float ui_text_measure(
     }
     if (fb == f) fb = NULL;
 
-    hb_buffer_clear_contents(g_measure.buf);
-    hb_buffer_set_cluster_level(g_measure.buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
-    hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
-    hb_buffer_guess_segment_properties(g_measure.buf);
-    bool fixed = f->ft && FT_IS_FIXED_WIDTH(f->ft);
-    hb_shape(f->hb, g_measure.buf, fixed ? k_fixed_width_features : NULL, fixed ? 2u : 0u);
+    ui_hb_shape_utf8(f->hb, f->ft, g_measure.buf, text, (uint32_t)text_len);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);

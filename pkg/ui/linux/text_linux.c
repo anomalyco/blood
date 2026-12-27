@@ -23,6 +23,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_TRUETYPE_TABLES_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "hb_linux.h"
 
 #define FONT_CACHE   96u
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
@@ -420,13 +421,6 @@ static uint32_t ensure_shaped(UiText *t, uint32_t need) {
     return need;
 }
 
-// Fixed-width fonts such as Nimbus Mono PS fold "fi" into a single-cell glyph under liga/clig.
-// Disable both for fixed-width faces while keeping rlig, calt, and proportional faces intact.
-static const hb_feature_t k_fixed_width_features[2] = {
-    { HB_TAG('l', 'i', 'g', 'a'), 0u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
-    { HB_TAG('c', 'l', 'i', 'g'), 0u, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END },
-};
-
 // Shapes 'len' bytes; a glyph 'f' lacks comes from the fallback face. Answers the glyph count
 // and, through width_px, their whole advance, and returns the glyphs in *out_glyphs.
 static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px, const Shaped **out_glyphs) {
@@ -458,16 +452,7 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             }
         }
     }
-    hb_buffer_clear_contents(t->buf);
-    // Keep control bytes in their own clusters so a following combining mark (including in RTL)
-    // is never mistaken for the control byte when suppressing tabs, CR, and LF.
-    hb_buffer_set_cluster_level(t->buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
-    // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
-    int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
-    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
-    hb_buffer_guess_segment_properties(t->buf);
-    bool fixed = f->ft && FT_IS_FIXED_WIDTH(f->ft);
-    hb_shape(f->hb, t->buf, fixed ? k_fixed_width_features : NULL, fixed ? 2u : 0u);
+    ui_hb_shape_utf8(f->hb, f->ft, t->buf, s, len);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
