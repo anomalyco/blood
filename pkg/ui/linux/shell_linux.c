@@ -42,6 +42,21 @@ static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
 #define BORROW_SHELL(var, host) UI_HOST_BORROW(LinuxShell, var, &g_shells, (host))
 
+static bool match_shell_ptr(void *cand, void *ctx) { return cand == ctx; }
+
+// Pins a live, non-closing shell by pointer (caller keeps target unfreed, e.g. under
+// g_wl_clip_mu) and returns its borrow handle, or 0 if already closing or absent.
+UI_LINUX_INTERNAL uint64_t ui_linux_borrow_shell_ptr(LinuxShell *target) {
+    if (!target) return 0uLL;
+    uint64_t handle = 0uLL;
+    return ui_host_table_borrow_matching(&g_shells, match_shell_ptr, target, &handle)
+        ? handle : 0uLL;
+}
+
+UI_LINUX_INTERNAL void ui_linux_end_borrow_shell(uint64_t handle) {
+    if (handle != 0uLL) ui_host_table_end_borrow(&g_shells, handle);
+}
+
 static _Thread_local bool tl_linux_in_live_cb = false;
 
 // Leaf lock guarding the per-slot generation handle, shell pointer and synthetic resize flag, so a
@@ -649,6 +664,138 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
     return s->compose_held;
 }
 
+static bool linux_is_chord_scalar(uint32_t u) {
+    return u >= 32u && u != 127u && (u < 0xD800u || u > 0xDFFFu) && u < 0xF700u;
+}
+
+static bool linux_is_ascii_letter(xkb_keysym_t sym) {
+    return (sym >= 'a' && sym <= 'z') || (sym >= 'A' && sym <= 'Z');
+}
+
+static bool linux_xkb_sym_is_dead(xkb_keysym_t sym) {
+    // Include XKB's second dead-key block (dead_a..dead_hamza); keep 0xFE70..0xFE78 AccessX_* out.
+    return (sym >= 0xFE50u && sym <= 0xFE6Fu) || (sym >= 0xFE80u && sym <= 0xFE8Du);
+}
+
+static bool linux_xkb_sym_is_chord_target(xkb_keysym_t sym) {
+    if (sym == XKB_KEY_NoSymbol || sym == XKB_KEY_VoidSymbol || named_key_code(sym) != 0) {
+        return false;
+    }
+    if (sym >= 0x10000000u || (sym >= 0xFF00u && sym <= 0xFFFFu)) return false;
+    if (linux_xkb_sym_is_dead(sym)) return false;
+    return linux_is_chord_scalar(xkb_keysym_to_utf32(sym));
+}
+
+static bool linux_xkb_sym_is_chord_source(xkb_keysym_t sym) {
+    if (sym == XKB_KEY_NoSymbol || sym == XKB_KEY_VoidSymbol) return true;
+    if (named_key_code(sym) != 0) return false;
+    if (sym >= 0x10000000u || (sym >= 0xFF00u && sym <= 0xFFFFu)) return false;
+    if (linux_xkb_sym_is_dead(sym)) return true;
+    uint32_t u = xkb_keysym_to_utf32(sym);
+    return u >= 32u && u != 127u && (u < 0xD800u || u > 0xDFFFu)
+        && (u < 0xF700u || u > 0xF8FFu) && u <= 0x10FFFFu;
+}
+
+typedef struct LinuxLatinScan {
+    xkb_layout_index_t lay;
+    uint32_t           mask;
+    uint32_t           count;
+} LinuxLatinScan;
+
+static void linux_xkb_latin_iter(struct xkb_keymap *map, xkb_keycode_t kc, void *data) {
+    LinuxLatinScan *scan = (LinuxLatinScan *)data;
+    if (scan->count >= 20u || scan->lay >= xkb_keymap_num_layouts_for_key(map, kc)) return;
+    const xkb_keysym_t *syms = NULL;
+    if (xkb_keymap_key_get_syms_by_level(map, kc, scan->lay, 0u, &syms) != 1 || !syms) return;
+    xkb_keysym_t ls = syms[0];
+    uint32_t idx = 26u;
+    if (ls >= 'a' && ls <= 'z') idx = (uint32_t)(ls - 'a');
+    else if (ls >= 'A' && ls <= 'Z') idx = (uint32_t)(ls - 'A');
+    if (idx < 26u) {
+        uint32_t bit = 1u << idx;
+        if ((scan->mask & bit) == 0u) {
+            scan->mask |= bit;
+            scan->count++;
+        }
+    }
+}
+
+static bool linux_xkb_layout_is_latin(struct xkb_keymap *map, xkb_layout_index_t lay) {
+    if (!map || lay >= xkb_keymap_num_layouts(map)) return false;
+    LinuxLatinScan scan = { .lay = lay, .mask = 0u, .count = 0u };
+    xkb_keymap_key_for_each(map, linux_xkb_latin_iter, &scan);
+    return scan.count >= 20u;
+}
+
+// Unshifted US QWERTY keysym for an XKB keycode (evdev + 8), used only when the active
+// keymap defines no Latin layout at all (e.g. a single ru, gr, or il layout).
+static xkb_keysym_t linux_evdev_us_sym(uint32_t key) {
+    static const char map[54] = {
+        [2]  = '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=',
+        [16] = 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']',
+        [30] = 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+        [43] = '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/',
+    };
+    if (key < 8u) return XKB_KEY_NoSymbol;
+    uint32_t ev = key - 8u;
+    if (ev >= sizeof(map) || map[ev] == '\0') return XKB_KEY_NoSymbol;
+    return (xkb_keysym_t)(unsigned char)map[ev];
+}
+
+// Resolves Ctrl/Super chords (including Ctrl+Shift and Ctrl+Alt at level < 2): unshifts
+// Shift-consumed level-1 keys to the active layout's level 0 (matching macOS; Windows differs
+// on AZERTY VK 0..9, yielding '1' vs '&' here), then maps non-Latin active layouts to level 0
+// of the keymap's first Latin layout (preserving AZERTY/QWERTZ/Dvorak), or US QWERTY when none
+// is loaded. Plain typing, bare Shift/Alt, level >= 2 (AltGr), and Latin layouts stay untouched;
+// x11_linux.c's core_override (xmodmap) path calls key_down_sym_repeat directly and skips this.
+static xkb_keysym_t linux_chord_sym(struct xkb_state *st, uint32_t key, xkb_keysym_t sym) {
+    if (!st) return sym;
+    uint32_t mods = xkb_mods(st);
+    if ((mods & (MOD_PRIMARY | MOD_SUPER)) == 0u || named_key_code(sym) != 0) return sym;
+    struct xkb_keymap *map = xkb_state_get_keymap(st);
+    if (!map) return sym;
+    xkb_layout_index_t key_lay = xkb_state_key_get_layout(st, key);
+    xkb_level_index_t lvl = key_lay != XKB_LAYOUT_INVALID
+        ? xkb_state_key_get_level(st, key, key_lay)
+        : XKB_LEVEL_INVALID;
+    if (lvl != XKB_LEVEL_INVALID && lvl >= 2u) return sym;
+    // Require Shift to be consumed at level 1 so non-Shift level-2 types (such as
+    // grp:ctrl_space_toggle) stay intact; keep non-printable level 0.
+    if ((mods & MOD_SHIFT) != 0u && sym != XKB_KEY_NoSymbol && lvl == 1u) {
+        xkb_mod_index_t shift = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_SHIFT);
+        if (shift != XKB_MOD_INVALID
+            && xkb_state_mod_index_is_consumed(st, key, shift) == 1) {
+            const xkb_keysym_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(map, key, key_lay, 0u, &syms) == 1
+                && syms && syms[0] != XKB_KEY_NoSymbol
+                && linux_is_chord_scalar(xkb_keysym_to_utf32(syms[0]))) {
+                sym = syms[0];
+            }
+        }
+    }
+    if (!linux_xkb_sym_is_chord_source(sym)) return sym;
+    xkb_layout_index_t n_lay = xkb_keymap_num_layouts(map);
+    xkb_layout_index_t active = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
+    if (active == XKB_LAYOUT_INVALID || active >= n_lay) active = key_lay;
+    if (active == XKB_LAYOUT_INVALID || active >= n_lay) return sym;
+    if (linux_xkb_layout_is_latin(map, active)) return sym;
+    for (xkb_layout_index_t lay = 0u; lay < n_lay; lay++) {
+        if (lay == active || !linux_xkb_layout_is_latin(map, lay)) continue;
+        if (lay < xkb_keymap_num_layouts_for_key(map, key)) {
+            const xkb_keysym_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(map, key, lay, 0u, &syms) == 1 && syms
+                && linux_xkb_sym_is_chord_target(syms[0])) {
+                bool keep_ascii = sym >= 0x20u && sym <= 0x7Eu
+                    && !linux_is_ascii_letter(sym) && !linux_is_ascii_letter(syms[0]);
+                return keep_ascii ? sym : syms[0];
+            }
+        }
+        return sym;
+    }
+    xkb_keysym_t us = linux_evdev_us_sym(key);
+    return us != XKB_KEY_NoSymbol ? us : sym;
+}
+
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
@@ -678,10 +825,13 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
+        // Ctrl or Super chords emit the given keysym lowercased (key_down_repeat already resolves
+        // Shift-consumed level-1 keys and non-Latin layouts; X11 core_override skips both).
         uint32_t ch = xkb_keysym_to_utf32(sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
-        if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
+        if (linux_is_chord_scalar(ch)) {
+            push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
+        }
     } else {
         // The character with Shift and Alt applied; a key that types nothing is not text.
         push_text(s, text_ch, ev_mods, ts);
@@ -691,7 +841,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 // One pressed key (an xkb keycode) as the HostEvent the Mac host would send for it.
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
-    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    xkb_keysym_t sym = linux_chord_sym(s->xkb_st, key, xkb_state_key_get_one_sym(s->xkb_st, key));
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
@@ -749,33 +899,66 @@ static bool linux_live_drive_ticks(bool animating, int limit, bool quit_sent, bo
 static void read_cmdline(LinuxShell *s) {
     FILE *f = fopen("/proc/self/cmdline", "rb");
     if (!f) return;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    const char *argv[256];
-    int argc = 0;
-    for (size_t i = 0; i < n && argc < 256; i++) {
-        argv[argc++] = buf + i;
-        while (i < n && buf[i]) i++;
+    size_t cap = 4096u;
+    size_t n = 0u;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fclose(f);
+        return;
     }
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--headless-render") == 0 && i + 1 < argc) {
-            const char *arg = argv[++i];
-            int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
-            if (wn > 0 && (size_t)wn < sizeof(s->png_buf) && n < sizeof(buf) - 1u) {
-                s->png_path = s->png_buf;
+    bool truncated = false;
+    for (;;) {
+        size_t want = cap - 1u - n;
+        size_t got = fread(buf + n, 1, want, f);
+        n += got;
+        if (got < want) {
+            if (ferror(f)) truncated = true;
+            break;
+        }
+        if (cap > SIZE_MAX / 2u) {
+            truncated = true;
+            break;
+        }
+        char *grown = realloc(buf, cap * 2u);
+        if (!grown) {
+            truncated = true;
+            break;
+        }
+        buf = grown;
+        cap *= 2u;
+    }
+    fclose(f);
+    buf[n] = '\0';
+    size_t eff_cap = truncated ? (n + 1u) : cap;
+    // Walk NUL-separated argv directly without a fixed argument-count cap; skip argv[0].
+    size_t i = 0u;
+    if (i < n) i += strlen(buf + i) + 1u;
+    while (i < n) {
+        const char *tok = buf + i;
+        i += strlen(tok) + 1u;
+        if (strcmp(tok, "--headless-render") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
+                int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
+                if (wn > 0 && (size_t)wn < sizeof(s->png_buf)) {
+                    s->png_path = s->png_buf;
+                }
             }
-        } else if (strcmp(argv[i], "--headless-daemon") == 0) {
-            s->headless_daemon = true;
-            s->custom_headless = true;
-        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            const char *arg = argv[++i];
-            if (linux_cmdline_arg_complete(buf, n, sizeof(buf), arg)) {
+        } else if (strcmp(tok, "--headless-daemon") == 0) {
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, tok)) {
+                s->headless_daemon = true;
+                s->custom_headless = true;
+            }
+        } else if (strcmp(tok, "--frames") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
                 parse_frames_arg(arg, &s->script_len, &s->live_frame_limit);
             }
         }
     }
+    free(buf);
 }
 
 static void destroy_shell(LinuxShell *s, bool save_png);

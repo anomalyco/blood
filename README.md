@@ -37,8 +37,7 @@ Blood is a general-purpose programming language. It compiles to native code and 
 Run these commands in a terminal:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
-  sh install.sh
+curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood new hello && cd hello

@@ -26,4 +26,5 @@ closed form for every damping regime; a `Pose` is a pure function of elapsed sec
 retarget starts a new segment from the exact current position and velocity. `ease.blood` mirrors
 the standalone `ease.blood` kernel with a local `clamp01` and `ramp` so it has no dependency on
 `ui` or the rest of `motion`. `flow.blood` mirrors the standalone `flow.blood` kernel with a local
-one-variant `FlowError.Timeline`. Tests live in `motion_tests.blood`.
+one-variant `FlowError.Timeline`. Tests live in `motion_tests.blood`, `ease_slope_tests.blood`,
+`flow_interp_tests.blood`, and `odometer_tests.blood`.

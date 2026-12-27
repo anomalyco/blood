@@ -58,6 +58,9 @@ esac
 if [ "$initial_release" = true ] && [ "$publish" = true ]; then
   die "INITIAL_RELEASE=true is only valid when publish=false."
 fi
+if [ "$publish" = true ] && [ "$open_seed_pr" = true ] && [ "$include_windows" = false ]; then
+  die "open_seed_pr=true requires include_windows=true because Windows CI requires sha256.windows-x86_64 in seed.json (pass open_seed_pr=false to publish without Windows)."
+fi
 
 if [ -n "$input_release_sha" ]; then
   [ "$event" = workflow_dispatch ] ||

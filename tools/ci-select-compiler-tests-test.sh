@@ -1166,39 +1166,25 @@ else
   printf 'FAIL workspace-manifest.sh streaming guard (rc=%s)\n' "$wm_rc" >&2
 fi
 
-# 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
-init_repo r29
-put_file r29 compiler/drive/session/resident.blood 'fn resident() -> u32 { 1 }'
-put_file r29 compiler/drive/daemon/daemon_tests.blood 'test "d" {}'
-put_file r29 compiler/drive/daemon/state_tests.blood 'test "s" {}'
-commit_all r29 base
-put_file r29 compiler/drive/session/resident.blood 'fn resident() -> u32 { 2 }'
-commit_all r29 edit
-check_select r29 "resident.blood selects daemon_tests and state_tests" HEAD~1 HEAD 0 <<'EOF'
-compiler/drive/daemon/daemon_tests.blood
-compiler/drive/daemon/state_tests.blood
-EOF
-
-# 29b. Editing only compiler/drive/env_knobs.blood selects daemon, verdict, and differential suites.
+# 29b. Editing only compiler/drive/env_knobs.blood selects verdict and differential suites.
 init_repo r29_env_knobs
 put_file r29_env_knobs compiler/drive/env_knobs.blood 'fn env_knobs() -> u32 { 1 }'
-put_file r29_env_knobs compiler/drive/daemon/daemon_tests.blood 'test "d" {}'
 put_file r29_env_knobs compiler/drive/test_run/verdicts_tests.blood 'test "v" {}'
 put_file r29_env_knobs compiler/drive/build/ref_swap_tests.blood 'test "rs" {}'
 put_file r29_env_knobs compiler/drive/build/incremental_diff_tests.blood 'test "id" {}'
 commit_all r29_env_knobs base
 put_file r29_env_knobs compiler/drive/env_knobs.blood 'fn env_knobs() -> u32 { 2 }'
 commit_all r29_env_knobs edit
-check_select r29_env_knobs "env_knobs.blood selects daemon, verdicts, ref_swap, and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
+check_select r29_env_knobs "env_knobs.blood selects verdicts, ref_swap, and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/build/incremental_diff_tests.blood
 compiler/drive/build/ref_swap_tests.blood
-compiler/drive/daemon/daemon_tests.blood
 compiler/drive/test_run/verdicts_tests.blood
 EOF
 
 # 30. Editing only compiler/drive/session/execute.blood selects the drive test suites.
 init_repo r30
 put_file r30 compiler/drive/session/execute.blood 'fn execute() -> u32 { 1 }'
+put_file r30 compiler/drive/build/targets_tests.blood 'test "t" {}'
 put_file r30 compiler/drive/run_tests.blood 'test "r" {}'
 put_file r30 compiler/drive/qv2/frozen_ordinary_tests.blood 'test "f" {}'
 put_file r30 compiler/drive/qv2/scoped_borrow_tests.blood 'test "b" {}'
@@ -1207,6 +1193,7 @@ commit_all r30 base
 put_file r30 compiler/drive/session/execute.blood 'fn execute() -> u32 { 2 }'
 commit_all r30 edit
 check_select r30 "execute.blood selects drive test suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/build/targets_tests.blood
 compiler/drive/qv2/frozen_ordinary_tests.blood
 compiler/drive/qv2/scoped_borrow_tests.blood
 compiler/drive/qv2/staged_tests.blood
@@ -4213,6 +4200,9 @@ done
 put_file r56 compiler/lint/copy_rules.blood 'fn f() -> u32 { 1 }'
 put_file r56 compiler/lint/copy_rules/borrow_arg.blood 'fn f() -> u32 { 1 }'
 put_file r56 compiler/lint/copy_rules/extra_tests.blood 'test "t" {}'
+put_file r56 compiler/drive/derive_phantom_discard_e2e_tests.blood 'test "t" {}'
+put_file r56 compiler/drive/trait_defaults_tests.blood 'test "t" {}'
+for _f in compiler/check/types/traits.blood compiler/query/stage/sig.blood compiler/query/stage/types.blood compiler/query/stage/types/closure.blood; do put_file r56 "$_f" 'fn f() -> u32 { 1 }'; done
 commit_all r56 base
 
 _r56_seq=0
@@ -4236,9 +4226,13 @@ compiler/check/pattern/refutable.blood|compiler/check/pattern_guard_tests.blood
 compiler/check/provide/assert.blood|compiler/check/pattern_guard_tests.blood
 compiler/check/types/obligations/finish.blood|compiler/check/obligations_tests.blood compiler/check/pattern_guard_tests.blood
 compiler/check/call/materialize.blood|compiler/check/aggregate_tests.blood
-compiler/check/types/generic.blood|compiler/check/aggregate_tests.blood
+compiler/check/types/generic.blood|compiler/check/aggregate_tests.blood compiler/drive/trait_defaults_tests.blood
 compiler/check/types/infer.blood|compiler/check/aggregate_tests.blood
-compiler/check/types/traits/evidence.blood|compiler/check/aggregate_tests.blood compiler/check/traits_tests.blood
+compiler/check/types/traits.blood|compiler/check/traits_tests.blood compiler/drive/trait_defaults_tests.blood
+compiler/check/types/traits/evidence.blood|compiler/check/aggregate_tests.blood compiler/check/traits_tests.blood compiler/drive/trait_defaults_tests.blood
+compiler/query/stage/sig.blood|compiler/drive/derive_phantom_discard_e2e_tests.blood compiler/drive/trait_defaults_tests.blood
+compiler/query/stage/types.blood|compiler/drive/trait_defaults_tests.blood
+compiler/query/stage/types/closure.blood|compiler/drive/trait_defaults_tests.blood
 compiler/resolve/pat.blood|compiler/check/pattern_bare_tests.blood compiler/resolve/pat_bare_tests.blood
 compiler/check/pattern.blood|compiler/check/pattern_bare_tests.blood
 compiler/syntax/parse/control.blood|compiler/resolve/pat_bare_tests.blood compiler/syntax/parse_empty_body_tests.blood compiler/syntax/parse_if_chain_tests.blood compiler/syntax/parse_let_mut_tests.blood compiler/syntax/parse_pat_tests.blood compiler/syntax/parse_while_tests.blood compiler/syntax/parse_words_tests.blood
@@ -4477,6 +4471,7 @@ put_file r_own_placement compiler/own/own_tests.blood 'test "o" {}'
 put_file r_own_placement compiler/cfg/emit_bir_lendable_tests.blood 'test "l" {}'
 put_file r_own_placement compiler/check/call_tests.blood 'test "c" {}'
 put_file r_own_placement compiler/check/sig_node_tests.blood 'test "s" {}'
+for _tf in compiler/check/call_closure_infer_tests.blood compiler/drive/trait_defaults_tests.blood compiler/eval/vm_native_cleanup_tests.blood; do put_file r_own_placement "$_tf" 'test "x" {}'; done
 commit_all r_own_placement base
 
 put_file r_own_placement compiler/own/types/placement.blood 'fn p() -> u32 { 2 }'
@@ -4484,14 +4479,27 @@ commit_all r_own_placement edit-placement
 check_select r_own_placement "compiler/own/types/placement.blood selects own and callers" \
   HEAD~1 HEAD 0 <<'EOF'
 compiler/cfg/emit_bir_lendable_tests.blood
+compiler/check/call_closure_infer_tests.blood
 compiler/check/call_tests.blood
 compiler/check/sig_node_tests.blood
+compiler/drive/trait_defaults_tests.blood
+compiler/eval/vm_native_cleanup_tests.blood
 compiler/own/own_tests.blood
 EOF
 
 put_file r_own_placement compiler/own/types/other.blood 'fn o() -> u32 { 2 }'
 commit_all r_own_placement edit-other
-check_select r_own_placement "compiler/own/types/other.blood selects only own_tests" \
+check_select r_own_placement "compiler/own/types/other.blood selects own and cross-module suites" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/check/call_closure_infer_tests.blood
+compiler/drive/trait_defaults_tests.blood
+compiler/eval/vm_native_cleanup_tests.blood
+compiler/own/own_tests.blood
+EOF
+
+put_file r_own_placement compiler/own/own_tests.blood 'test "o2" {}'
+commit_all r_own_placement edit-own-test
+check_select r_own_placement "compiler/own/ test-only edit skips cross-module suites" \
   HEAD~1 HEAD 0 <<'EOF'
 compiler/own/own_tests.blood
 EOF
@@ -4561,5 +4569,25 @@ check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_test
 compiler/cfg/cfg_tests.blood
 EOF
 
+init_repo r_fork_suites
+put_file r_fork_suites compiler/link/rt.blood 'fn r() -> u32 { 1 }'
+put_file r_fork_suites compiler/link/fork_rt_tests.blood 'test "fr" {}'
+put_file r_fork_suites compiler/emit/direct/leaves.blood 'fn l() -> u32 { 1 }'
+put_file r_fork_suites compiler/emit/fork_opt_tests.blood 'test "fo" {}'
+put_file r_fork_suites compiler/emit/cache_key_prop_tests.blood 'test "ck" {}'
+commit_all r_fork_suites base
+
+put_file r_fork_suites compiler/link/rt.blood 'fn r() -> u32 { 2 }'
+commit_all r_fork_suites edit-rt
+check_select r_fork_suites "compiler/link/rt.blood selects fork_rt_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/link/fork_rt_tests.blood
+EOF
+
+put_file r_fork_suites compiler/emit/direct/leaves.blood 'fn l() -> u32 { 2 }'
+commit_all r_fork_suites edit-leaves
+check_select r_fork_suites "compiler/emit/direct/leaves.blood selects cache_key_prop and fork_opt tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/emit/cache_key_prop_tests.blood
+compiler/emit/fork_opt_tests.blood
+EOF
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

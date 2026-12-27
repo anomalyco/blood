@@ -137,9 +137,7 @@ priv fn plain_init_own(own: Option<OwnershipOp>) -> bool {
 /// Byte size of `%areg_r` matching `reg_alloca_ty_align` (including the 16-byte
 /// `{ i64, i64 }` carrier used for compact `WordPair` enums).
 priv fn reg_alloca_bytes(m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
-    if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Enum { def } {
-        if enum_abi_kind(m, mut memo, def) is .Some(EnumAbiKind.WordPair { .. }) { return 16 }
-    }
+    if ty.to_u64() < m.types.len() && word_pair(m, mut memo, ty) is .Some { return 16 }
     type_size_align(m, mut memo, ty).size
 }
 
@@ -225,7 +223,6 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
         let .One { site: k1 } = lf.defs[r] else { continue }
         let .One { site: k2 } = lf.uses[r] else { continue }
         let b1 = lf.blk.get(k1); let b2 = lf.blk.get(k2)
-        if !reg_init_ok(m, mut memo, ops[k1], f.blocks[b1].insts[k1 - lf.start.get(b1)].ownership, ty, sret_init) { continue }
         let ch = lf.chains.head.get(b1)
         if lf.chains.head.get(b2) != ch { continue }
         let o1 = chain_ord(lf.chains, lf.start, b1, k1)
@@ -234,7 +231,8 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
         if !(f.blocks[b2].insts[k2 - lf.start.get(b2)].ownership is .None) { continue }
         if !(ops[k2] is .Call { .. }) { continue }
         let bytes = reg_alloca_bytes(m, mut memo, ty)
-        if bytes == 0 { continue }
+        if bytes < LIFETIME_MIN_BYTES { continue }
+        if !reg_init_ok(m, mut memo, ops[k1], f.blocks[b1].insts[k1 - lf.start.get(b1)].ownership, ty, sret_init) { continue }
         rwin[r] = .Local { chain: ch, first_ord: o1, first_k: k1, last_k: k2, bytes }
         cands.push(r)
         call_sites.push(k2)
@@ -281,6 +279,22 @@ priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec
     }
     rwin
 }
+
+/// Minimum alloca size ever bracketed with `llvm.lifetime`: smaller 1-2 word
+/// aggregates (including 16 B `WordPair` carriers) are register-sized and rarely
+/// survive as stack slots, while LLVM's ThinLTO summary counts every marker as
+/// an instruction.
+priv const LIFETIME_MIN_BYTES: u64 = 24
+/// Allocas of at least this size are always bracketed when eligible.
+priv const LIFETIME_ALWAYS_BYTES: u64 = 32
+/// Allocas in `LIFETIME_MIN_BYTES..LIFETIME_ALWAYS_BYTES` (notably 24 B `Result`
+/// `sret` cells) are bracketed only when their per-function `Start` sizes sum to
+/// at least this threshold, preserving stack coloring on sequential `?` chains
+/// without inflating ThinLTO summary `insts` in small functions.
+priv const LIFETIME_SMALL_FRAME_BYTES: u64 = 128
+/// Maximum BIR instruction distance to scan when deferring a `lifetime.end`
+/// past a same-block single-use `ExtractEnumField`/`ExtractField` scratch copy.
+priv const EXTRACT_DEFER_MAX_GAP: u64 = 16
 
 priv const SRET_MAX_ARMS: u64 = 32
 
@@ -418,6 +432,56 @@ priv fn local_sret_use_ok(homes: FrameHomes, op: BirOp, own: Option<OwnershipOp>
     }
 }
 
+/// Whether `op` (with solved `own`) consumes extracted scratch register `dst`
+/// by copying or packing its bytes, where delaying the source's `lifetime.end`
+/// past `op` lets LLVM `MemCpyOpt` forward directly from the source cell.
+priv fn sret_copy_consumer(op: BirOp, own: Option<OwnershipOp>, dst: u32) -> bool {
+    match own {
+        .None => match op {
+            .MakeStruct { .. } | .MakeTuple { .. } | .MakeEnum { .. }
+            | .Copy { .. } | .ExtractField { .. } | .ExtractEnumField { .. } => true
+            .StorePlace { src, .. } => src == dst
+            _ => false
+        }
+        .Some(.CopyReg { src, .. }) | .Some(.Fill { src, .. }) | .Some(.Replace { src, .. }) =>
+            operand_reg(src) == dst
+        _ => false
+    }
+}
+
+/// If `ops[k]` extracts a field into a single-def, single-use `ScratchAlloca`
+/// consumed by a nearby copy/pack op in the same block `b` with no intervening
+/// call, return that consumer's flat index so `lifetime.end` does not split the
+/// two `memcpy`s (e.g. `Err` re-wrapping in `?` arms). Otherwise return `k`.
+priv fn sret_extract_copy_end(
+    m: BirModule,
+    mut memo: AbiMemo,
+    f: BirFunction,
+    ops: Vec<BirOp>,
+    homes: FrameHomes,
+    lf: LifetimeFacts,
+    b: u64,
+    k: u64,
+) -> u64 {
+    let dst: u32 = match ops[k] {
+        .ExtractEnumField { dst, .. } | .ExtractField { dst, .. } => dst
+        _ => return k
+    }
+    let du = dst.to_u64()
+    if du >= homes.regs.len() || !(homes.regs[du] is .ScratchAlloca) { return k }
+    if !uses_reg_cell(m, mut memo, f.reg_types[du]) { return k }
+    if !(lf.defs[du] is .One { site: dk } && dk == k) { return k }
+    let .One { site: uk } = lf.uses[du] else { return k }
+    if uk <= k || uk >= ops.len() || uk - k > EXTRACT_DEFER_MAX_GAP { return k }
+    if lf.blk.get(uk) != b { return k }
+    let uown = f.blocks[b].insts[uk - lf.start.get(b)].ownership
+    if !sret_copy_consumer(ops[uk], uown, dst) { return k }
+    for idx in (k + 1)..uk {
+        if ops[idx] is .Call | .CCall | .CallFn { return k }
+    }
+    uk
+}
+
 /// Check a direct `BirOp.Call` (with `ownership: .None`) in `O(args.len())`, fetching
 /// `callee_abi` lazily at most once on the first active `ByValue` candidate so a call
 /// taking `A` `sret` arguments never clones `FnAbi` or rescans `args` per argument.
@@ -520,10 +584,12 @@ priv fn push_scratch_sret_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: 
             && uses_reg_cell(m, mut memo, ty) && is_aggregate_ty(m, mut memo, ty)
             && !interior_mut(m, mut memo, ty)
             && reg_unborrowed_no_zero(c, r) && !lf.val_escaped.get(r)
-            && reg_init_ok(m, mut memo, ops[k_def], iown, ty, .Allow)
-            && !(own_def_reg(iown) is .Some(od) && od != r.to_u32())
         {
-            reg_alloca_bytes(m, mut memo, ty)
+            let sz = reg_alloca_bytes(m, mut memo, ty)
+            if sz >= LIFETIME_MIN_BYTES
+                && reg_init_ok(m, mut memo, ops[k_def], iown, ty, .Allow)
+                && !(own_def_reg(iown) is .Some(od) && od != r.to_u32())
+            { sz } else { 0 }
         } else { 0 }
         let emit: SretEmit = match (bytes > 0, dslot) {
             (true, .None) => .RegOnly
@@ -570,8 +636,15 @@ priv fn push_scratch_sret_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: 
                 BirIds.push_reads(ops[k], mut sc_reads)
                 for r in sc_reads {
                     let .Some(cu) = sret_active_cand(cands, cand_of, r) else { continue }
-                    if !local_sret_use_ok(homes, ops[k], iown, r) { cands[cu].state = .Rejected }
-                    else { sret_note_touch(mut cands[cu], b, k) }
+                    if !local_sret_use_ok(homes, ops[k], iown, r) {
+                        cands[cu].state = .Rejected
+                    } else {
+                        sret_note_touch(mut cands[cu], b, k)
+                        if iown is .None && !(cands[cu].state is .Rejected) {
+                            let end_k = sret_extract_copy_end(m, mut memo, f, ops, homes, lf, b, k)
+                            if end_k > k { sret_note_touch(mut cands[cu], b, end_k) }
+                        }
+                    }
                 }
             }
             if own_read_reg(iown) is .Some(r) && sret_active_cand(cands, cand_of, r) is .Some(cu) {
@@ -606,6 +679,23 @@ priv fn push_scratch_sret_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: 
             push_sret_ends(f, lf, cand, rtarget, cand.bytes, mut marks, mut block_ends)
         }
     }
+}
+
+/// Drop `LIFETIME_MIN_BYTES..LIFETIME_ALWAYS_BYTES` brackets when their total
+/// per-function `Start` size is below `LIFETIME_SMALL_FRAME_BYTES`. Every
+/// `Start`, `End`, and `BlockLifetimeEnd` for one target carries the same
+/// `bytes`, so filtering by `bytes` keeps all remaining brackets balanced.
+priv fn drop_small_frame_marks(mut marks: Vec<LifetimeMark>, mut block_ends: Vec<BlockLifetimeEnd>) {
+    let small_bytes: u64 = 0
+    for mk in marks {
+        if mk.edge is .Start && mk.bytes < LIFETIME_ALWAYS_BYTES {
+            small_bytes += mk.bytes
+            if small_bytes >= LIFETIME_SMALL_FRAME_BYTES { return }
+        }
+    }
+    if small_bytes == 0 { return }
+    marks.retain { mk => mk.bytes >= LIFETIME_ALWAYS_BYTES }
+    block_ends.retain { be => be.bytes >= LIFETIME_ALWAYS_BYTES }
 }
 
 /// Mark physical allocas only (`SlotHome.Own`, single-use `ScratchAlloca` call
@@ -735,7 +825,7 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
         // Owners can have implicit zeroing and drops at block entry or return.
         if !is_aggregate_ty(m, mut memo, slot.ty) || owns_buf(m, slot.ty, mut memo) { continue }
         let bytes = type_size_align(m, mut memo, slot.ty).size
-        if bytes == 0 { continue }
+        if bytes < LIFETIME_MIN_BYTES { continue }
         let end_k = last_k
         let b_last = lf.blk.get(last_k)
         let inst_last = f.blocks[b_last].insts[last_k - lf.start.get(b_last)]
@@ -773,6 +863,7 @@ priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp
     if own_full {
         push_scratch_sret_marks(m, mut memo, c, ops, homes, lf, sret_blocked, deferred_of, deferred, mut marks, mut block_ends)
     }
+    drop_small_frame_marks(mut marks, mut block_ends)
     marks.sort()
     block_ends.sort()
     (marks, block_ends)
