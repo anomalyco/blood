@@ -2689,6 +2689,13 @@ case "$endpoint" in
                 ;;
         esac
         ;;
+    */releases*)
+        if [ -n "${STUB_RELEASES_FAIL:-}" ]; then
+            printf '%s\n' "$STUB_RELEASES_FAIL" >&2
+            exit 1
+        fi
+        printf '%s\n' "${STUB_RELEASES_JSON:-[]}"
+        ;;
     *)
         printf 'unexpected gh api endpoint: %s\n' "$endpoint" >&2
         exit 1
@@ -2773,6 +2780,61 @@ EOF_GH
         STUB_TREE_FAIL_SHA=4444444444444444444444444444444444444444 \
         STUB_TREE_FAIL_MSG='gh: Not Found (HTTP 404)'
     assert_ok "HTTP 404 tree error reports Could not read archived notes with HTTP 404 stderr" grep -q 'Could not read releases/v0.0.20.md.*HTTP 404' "$last_err"
+
+    # prev_tag resolution: picks highest published non-draft, non-prerelease stable vX.Y.Z < version
+    # independently from seed_tag (keeping releases/$seed_tag.md parity), falls back to seed_tag when
+    # offline / initial_release / no older stable release exists, and fails closed on API/JSON error.
+    printf '# Release v0.0.20\n\nNotes.\n' > "$p_root/releases/v0.0.20.md" || exit 2
+    printf 'pub const BLOOD_VERSION_MAJOR: u16 = 0u16\npub const BLOOD_VERSION_MINOR: u16 = 0u16\npub const BLOOD_VERSION_PATCH: u16 = 25u16\n' > "$p_root/compiler/ir/version.blood" || exit 2
+    p_out_file=$work/plan-prev-tag.out
+    : > "$p_out_file"
+    p_rel_pages='[{"tag_name":"v0.0.26","draft":false,"prerelease":false},{"tag_name":"v0.0.25","draft":false,"prerelease":false},{"tag_name":"v0.0.25-dev.20261226.1","draft":false,"prerelease":true},{"tag_name":"v0.0.24","draft":true,"prerelease":false},{"tag_name":"v0.0.23","draft":false,"prerelease":true},{"tag_name":"v0.0.22","draft":false,"prerelease":false}]
+[{"tag_name":"v0.0.24","draft":false,"prerelease":false},{"tag_name":"v0.0.9","draft":false,"prerelease":false},{"tag_name":"not-a-tag","draft":false,"prerelease":false}]'
+    run_ok "compiler-plan.sh resolves prev_tag to highest published stable release < version across pages" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        GITHUB_OUTPUT="$p_out_file" STUB_RELEASES_JSON="$p_rel_pages"
+    assert_ok "prev_tag output is v0.0.24 (not seed v0.0.20)" grep -qx 'prev_tag=v0.0.24' "$p_out_file"
+    assert_ok "plan output reports seed_tag=v0.0.20 and prev_tag=v0.0.24" grep -q 'seed_tag=v0.0.20 prev_tag=v0.0.24' "$last_out"
+
+    : > "$p_out_file"
+    run_ok "compiler-plan.sh falls back to seed_tag when offline (no GH_TOKEN)" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        GITHUB_OUTPUT="$p_out_file" STUB_RELEASES_FAIL="must not be called offline"
+    assert_ok "offline prev_tag falls back to seed v0.0.20" grep -qx 'prev_tag=v0.0.20' "$p_out_file"
+
+    : > "$p_out_file"
+    run_ok "compiler-plan.sh skips releases query when INITIAL_RELEASE=true" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        INITIAL_RELEASE=true GITHUB_OUTPUT="$p_out_file" STUB_RELEASES_FAIL="must not be called on initial_release"
+    assert_ok "initial_release prev_tag falls back to seed v0.0.20" grep -qx 'prev_tag=v0.0.20' "$p_out_file"
+
+    : > "$p_out_file"
+    run_ok "compiler-plan.sh falls back to seed_tag when no published stable release < version exists" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        GITHUB_OUTPUT="$p_out_file" STUB_RELEASES_JSON='[{"tag_name":"v0.0.25","draft":false,"prerelease":false},{"tag_name":"v0.0.24","draft":true,"prerelease":false}]'
+    assert_ok "no-older-stable prev_tag falls back to seed v0.0.20" grep -qx 'prev_tag=v0.0.20' "$p_out_file"
+
+    run_bad "compiler-plan.sh fails closed when releases API errors with GH_TOKEN set" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        STUB_RELEASES_FAIL="gh: HTTP 500 Internal Server Error"
+    assert_ok "releases API error names HTTP 500" grep -q 'Could not query releases for anomalyco/blood.*HTTP 500' "$last_err"
+
+    run_bad "compiler-plan.sh fails closed on non-array releases JSON payload" \
+        run_plan_env \
+        PATH="$p_gh_bin:$PATH" GH_TOKEN=stub-token \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        STUB_RELEASES_JSON='{"message":"API rate limit exceeded"}'
+    assert_ok "malformed releases payload reports parse failure" grep -q 'Could not parse releases response for anomalyco/blood' "$last_err"
 else
     printf 'skip  release metadata parity and compiler-plan checks (jq not installed)\n'
 fi
