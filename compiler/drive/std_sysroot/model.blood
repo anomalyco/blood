@@ -357,8 +357,9 @@ priv fn query_std_collision_faults(
 /// Under `StageMeta.Projection`, returns early without cloning mounted `std` `checkout_files`,
 /// `moves`, `projections`, or `records`, and without reporting `std` name collisions;
 /// callers must inspect `first_collision` and must not commit the returned `Candidate`.
-/// The returned `Candidate.index` omits partial-restage tables (`RestageTables.Skip`) and cannot
-/// be fed back into `stage_mounted` or `stage_profiled`.
+/// The returned `Candidate` uses `RestageTables.Skip`: `Candidate.diff` is empty, and
+/// `Candidate.index` omits partial-restage tables and cannot be fed back into `stage_mounted`
+/// or `stage_profiled`.
 fn QueryStd.stage(lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, workers: u64, meta: blood.ingest.StageMeta = .Skip) -> blood.ingest.Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
     let off = blood.drive_core.RunProfile.off()
     query_std_stage_profiled(lib, delta, rule, workers, mut off, meta)?
@@ -461,16 +462,30 @@ fn query_slot(local: Map<blood.ingest.Lineage, blood_core.DraftTarget>, frozen: 
     .Some(.Bound(blood_core.DefId { hi: blood.query.LIBRARY_WRITER, lo }))
 }
 
-/// The frozen index is the immutable half of the same binder as std.pack.
-/// `groups` are the pre-encoded declaration runs of CheckoutCatalog, sorted
-/// by package, so a checkout can persist the complete table without decoding
-/// those declarations. The much wider source map is needed only by emit.
+/// One contiguous package run inside a flat `std.catalog` frame's body (`lo..hi` are byte offsets
+/// into `catalog_frame_body(frame)`). Used for both selector gating and zero-decode `.Flat`
+/// catalog splicing.
 @derive(bind.Pack)
-struct StdGroup { pkg: str, count: u64 = 0, declarations: Vec<u8> = [] }
+struct StdPkgSpan {
+    pkg: str
+    count: u64 = 0u64
+    lo: u32 = 0u32
+    hi: u32 = 0u32
+}
 
+/// The frozen index is the immutable half of the same binder as std.pack.
+/// Sealed toolchain sysroots store only the `std.catalog` (v10 `B2CP` header)
+/// and `std.catalog.index` (v4 trailer) digests here (`inline_catalog` empty).
+/// Mutable user-cache capsules keep the packed flat v10 frame inline inside
+/// `std.names` (`catalog_index` zero) with no catalog or index sidecars.
+/// The much wider source map (`std.sources`) is needed only by emit.
 @derive(bind.Pack)
 struct StdSummary {
-    groups: Vec<StdGroup> = []
+    pkgs: Vec<StdPkgSpan> = []
+    catalog: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    catalog_index: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    catalog_count: u64 = 0u64
+    inline_catalog: Vec<u8> = []
     runtime: Vec<blood.query.RuntimeRoot>
     sources: blood_core.ContentDigest
 }
@@ -523,10 +538,22 @@ priv enum OverlayOrigin {
     Backed
 }
 
+/// Where a mounted `StdOverlay`'s declarations live when persisting or merging a checkout catalog.
+priv enum StdCatalogSource {
+    /// No mounted catalog payload (empty overlay or metadata-only test fixture).
+    Empty
+    /// Borrowable `std.catalog` + `std.catalog.index` in a sealed toolchain sysroot.
+    Shared { dir: str, base: CatalogBase }
+    /// Authenticated raw `std.catalog` v10 frame kept packed for zero-decode flat splicing
+    /// (user cache, group/other-writable sysroot, or non-Linux/macOS target).
+    Flat { frame: Vec<u8>, spans: Vec<StdPkgSpan>, count: u64 }
+}
+
 struct StdOverlay {
     prefetch: Set<u64> = Set.new()
     prefix: Option<blood.store_v2.StdGenesis> = .None
     catalog: Option<StdSummary> = .None
+    priv catalog_source: StdCatalogSource = .Empty
     priv origin: OverlayOrigin = .Genesis
     sources: blood.ingest.FrozenLookup<blood_core.DefName, ItemSource> = blood.ingest.FrozenLookup.empty()
     /// Authenticated `std.sources` buffer kept packed (O(1) framing check at open, probed
@@ -542,56 +569,123 @@ fn StdOverlay.source(s: StdOverlay, name: blood_core.DefName, request: blood.emi
     .Some(ItemSource.at(move held, request))
 }
 
-const STD_NAMES_DOMAIN: str = "blood.drive.std-names.v5"
+const STD_NAMES_DOMAIN: str = "blood.drive.std-names.v6"
 const STD_SOURCES_DOMAIN: str = "b2.drive.std-sources.v3"
 
 fn StdOverlay.records(s: StdOverlay) -> u64 {
-    let n = 0u64
-    if s.catalog is .Some(c) { for group in c.groups { n += group.count } }
-    n
+    if s.catalog is .Some(c) { c.catalog_count } else { 0u64 }
 }
 
-fn StdOverlay.pack_estimate(s: StdOverlay, decls_len: u64, runtime_len: u64) -> u64 {
-    let est = catalog_pack_estimate(decls_len, runtime_len)
-    if s.catalog is .Some(c) {
-        for group in c.groups { est += group.declarations.len() }
+/// Verify that `spans` exactly partition `body[decls_start..body_len]` in strictly ascending
+/// `pkg` order and sum to `expected_count`.
+priv fn std_catalog_spans_ok(
+    spans: [StdPkgSpan],
+    decls_start: u64,
+    body_len: u64,
+    expected_count: u64,
+) -> bool {
+    if decls_start > body_len { return false }
+    let cur = decls_start
+    let total = 0u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.count == 0u64 || sp.count > expected_count - total { return false }
+        if i > 0u64 && !(spans[i - 1u64].pkg.cmp(sp.pkg) is .Less) { return false }
+        let lo = sp.lo.to_u64()
+        let hi = sp.hi.to_u64()
+        if lo != cur || hi <= lo || hi > body_len { return false }
+        cur = hi
+        total += sp.count
     }
-    est
+    cur == body_len && total == expected_count
 }
 
-/// Append the packed `CheckoutCatalog` body (runtime roots followed by merged
-/// declarations) to `out` and return the byte offset in `out` immediately after
-/// the packed runtime roots.
-fn StdOverlay.pack_into(s: StdOverlay, move declarations: Vec<V2Decl>, runtime: Vec<blood.query.RuntimeRoot>, mut out: Vec<u8>) -> u64 {
-    bind.Pack.pack(runtime, mut out.items)
-    let rt_end = out.len()
-    let .Some(c) = s.catalog else {
-        bind.Pack.pack(declarations, mut out.items)
-        return rt_end
+/// Merge `local` and `std_decls` (each already grouped/sorted by `name.pkg`) into one flat
+/// declaration list in ascending `name.pkg` order, moving elements without cloning.
+priv fn merge_catalog_decls_by_pkg(
+    move local: Vec<V2Decl>,
+    move std_decls: Vec<V2Decl>,
+) -> Vec<V2Decl> {
+    if std_decls.len() == 0u64 { return local }
+    if local.len() == 0u64 { return std_decls }
+    if local[local.len() - 1u64].name.pkg.cmp(std_decls[0u64].name.pkg) is .Less {
+        local.append_move(move std_decls)
+        return local
     }
-    bind.Pack.pack(declarations.len() + s.records(), mut out.items)
+    if !(local[0u64].name.pkg.cmp(std_decls[std_decls.len() - 1u64].name.pkg) is .Less) {
+        std_decls.append_move(move local)
+        return std_decls
+    }
+    let out = Vec.with_capacity<V2Decl>(local.len() + std_decls.len())
+    let pending: Vec<Option<V2Decl>> = Vec.with_capacity<Option<V2Decl>>(local.len())
+    for ld in move local { pending.push(.Some(move ld)) }
     let i = 0u64
-    for group in c.groups {
-        while i < declarations.len() && declarations[i].name.pkg.cmp(group.pkg) is .Less {
-            bind.Pack.pack(declarations[i], mut out.items)
-            i += 1
+    for sd in move std_decls {
+        while i < pending.len() {
+            let take_local = pending[i] is .Some(ld) && ld.name.pkg.cmp(sd.name.pkg) is .Less
+            if !take_local { break }
+            let slot: Option<V2Decl> = pending.take(i) ?? .None
+            if move slot is .Some(ld) { out.push(move ld) }
+            i += 1u64
         }
-        out.push_bytes(group.declarations.view_of())
+        out.push(move sd)
     }
-    while i < declarations.len() {
-        bind.Pack.pack(declarations[i], mut out.items)
-        i += 1
+    while i < pending.len() {
+        let slot: Option<V2Decl> = pending.take(i) ?? .None
+        if move slot is .Some(ld) { out.push(move ld) }
+        i += 1u64
     }
-    rt_end
+    out
 }
 
-fn StdOverlay.pack(s: StdOverlay, move declarations: Vec<V2Decl>, runtime: Vec<blood.query.RuntimeRoot>) -> Vec<u8> {
-    let body: Vec<u8> = Vec.with_capacity<u8>(s.pack_estimate(declarations.len(), runtime.len()))
-    let _ = s.pack_into(move declarations, runtime, mut body)
-    body
+/// Return `local` merged with this overlay's authenticated `std.catalog` declarations in
+/// ascending `name.pkg` order (used by callers that need the full declaration list in memory,
+/// such as the test planner and `k2_prepared_decls`).
+fn StdOverlay.merge_decls(
+    s: StdOverlay,
+    move local: Vec<V2Decl>,
+) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+    match s.catalog_source {
+        .Empty => if s.records() == 0u64 { .Some(move local) } else { .None }
+        .Flat { frame, count, .. } => {
+            let std_decls = std_catalog_unpack_frame(frame.view_of(), .Some(count))?
+            .Some(merge_catalog_decls_by_pkg(move local, move std_decls))
+        }
+        .Shared { dir, base } => {
+            let want: Option<u64> = if s.catalog is .Some(c) {
+                .Some(c.catalog_count)
+            } else {
+                .None
+            }
+            let std_decls = std_catalog_read_decls(dir, base.catalog, want)?
+            .Some(merge_catalog_decls_by_pkg(move local, move std_decls))
+        }
+    }
 }
 
-priv fn std_names_bytes(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, index: blood.query.MethodIndex, sites: ImportSites) -> Option<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } {
+/// Where `std_names_bytes` places the packed flat v10 catalog frame.
+@derive(Copy)
+priv enum StdCatalogLayout {
+    /// Mutable user-cache capsule: embed the frame inside `std.names` with no sidecars.
+    Inline
+    /// Sealed toolchain sysroot: emit `std.catalog` and `std.catalog.index` sidecars.
+    Sealed
+}
+
+priv struct StdNamesPack {
+    names: Vec<u8>
+    sources: Vec<u8>
+    catalog: Vec<u8>
+    catalog_index: Vec<u8>
+}
+
+priv fn std_names_bytes(
+    mut owner: blood.store_v2.Session,
+    decls: Vec<V2Decl>,
+    index: blood.query.MethodIndex,
+    sites: ImportSites,
+    layout: StdCatalogLayout,
+) -> Option<StdNamesPack> needs { std.sys.Fs } {
     let rows = owner.admit_catalog() ?? return .None
     if rows.len() != decls.len() { return .None }
     let keys: Map<blood.ingest.BindKey, blood.ingest.Lineage> = []
@@ -601,46 +695,98 @@ priv fn std_names_bytes(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, i
     let selects: Map<str, bool> = []
     let sources: Map<blood_core.DefName, ItemSource> = []
     let trait_outputs: Vec<(blood.ingest.Lineage, blood.ingest.TraitDeriveOutputs)> = []
-    let groups: Vec<StdGroup> = []
-    let group = StdGroup { pkg: "" }
+    let pkg_runs: Vec<(str, u64, u64)> = []
+    let last_pkg = ""
+    let run_start = 0u64
+    let has_pkg = false
     for i in 0..decls.len() {
         let d = decls[i]
         let row = rows[i]
-        if d.name != row.name || row.id.hi != blood.query.LIBRARY_WRITER || row.id.lo != i + 1 { return .None }
+        if d.name != row.name || row.id.hi != blood.query.LIBRARY_WRITER || row.id.lo != i + 1 {
+            return .None
+        }
         keys.insert(d.key.clone(), d.lineage)
         if qv2_decl_file_only(d) { let _ = file_only.insert(d.key.clone()) }
         if d.key is .Impl && d.store_name != "" && !blood.ingest.vis_is_private(d.store_name) {
             extra_exports.push(d.store_name.clone())
         }
         ordinals.insert(d.lineage, row.id.lo)
-        for k in [d.name.ns.clone(), d.name.label.clone(), d.path.clone(), blood.declared_join(d.name.ns, d.name.label)] { selects.insert_str_view(k, true) }
-        if sites.context(d.name) is .Some(ctx) { sources.insert(d.name.clone(), item_source(ctx)) }
-        if sites.trait_outputs.get_cloned(d.lineage) is .Some(tout) { trait_outputs.push((d.lineage, move tout)) }
-        if d.name.pkg != group.pkg {
-            if group.count != 0 { groups.push(move group) }
-            group = StdGroup { pkg: d.name.pkg.clone() }
+        let joined = blood.declared_join(d.name.ns, d.name.label)
+        for k in [d.name.ns.clone(), d.name.label.clone(), d.path.clone(), joined] {
+            selects.insert_str_view(k, true)
         }
-        bind.Pack.pack(d, mut group.declarations.items)
-        group.count += 1
+        if sites.context(d.name) is .Some(ctx) { sources.insert(d.name.clone(), item_source(ctx)) }
+        if sites.trait_outputs.get_cloned(d.lineage) is .Some(tout) {
+            trait_outputs.push((d.lineage, move tout))
+        }
+        if !has_pkg || d.name.pkg != last_pkg {
+            if has_pkg { pkg_runs.push((move last_pkg, run_start, i - run_start)) }
+            last_pkg = d.name.pkg.clone()
+            run_start = i
+            has_pkg = true
+        }
     }
-    if group.count != 0 { groups.push(move group) }
+    if has_pkg { pkg_runs.push((move last_pkg, run_start, decls.len() - run_start)) }
     if keys.len() != rows.len() || ordinals.len() != rows.len() { return .None }
     let runtime = qv2_runtime(mut owner, decls, blood.query.CloseTarget { triple: "" }).runtime
     let raw = blood_core.packed(blood.ingest.freeze_lookup(sources))
     if raw.len() > STD_PACK_LIMIT { return .None }
-    let summary = StdSummary { groups, runtime, sources: blood_core.digest(STD_SOURCES_DOMAIN, raw) }
+    let catalog_count = decls.len()
+    let cat_table = CheckoutCatalog { runtime: [], declarations: decls.clone() }
+    let (cat_key, cat_raw, cat_offsets) = pack_local_catalog(cat_table, .None)
+    let offsets = cat_offsets?
+    if cat_raw.len() > STD_PACK_LIMIT || cat_key.is_zero() { return .None }
+    let pkgs: Vec<StdPkgSpan> = Vec.with_capacity<StdPkgSpan>(pkg_runs.len())
+    for (pkg, start, count) in move pkg_runs {
+        pkgs.push(StdPkgSpan { pkg, count, lo: offsets[start], hi: offsets[start + count] })
+    }
+    let (idx_key, idx_raw, inline_catalog, sidecar_catalog):
+        (blood_core.ContentDigest, Vec<u8>, Vec<u8>, Vec<u8>) = match layout {
+        .Inline => (blood_core.ContentDigest.zero(), [], move cat_raw, [])
+        .Sealed => {
+            let frozen_idx = catalog_index_build_from_decls(move cat_table.declarations)?
+            let idx = catalog_index_frame(cat_key, frozen_idx, offsets.view_of())?
+            if idx.len() > STD_PACK_LIMIT { return .None }
+            let key = catalog_index_frame_trailer(idx.view_of())?
+            if key.is_zero() { return .None }
+            (key, move idx, [], move cat_raw)
+        }
+    }
+    let summary = StdSummary {
+        pkgs,
+        catalog: cat_key,
+        catalog_index: idx_key,
+        catalog_count,
+        inline_catalog,
+        runtime,
+        sources: blood_core.digest(STD_SOURCES_DOMAIN, raw),
+    }
     let frozen_names = blood.ingest.freeze_names(keys, ordinals, file_only, extra_exports)
     frozen_names.trait_outputs = move trait_outputs
     let table = StdNames {
-        names: move frozen_names, methods: index.freeze(), selects: blood.ingest.freeze_lookup(selects), summary
+        names: move frozen_names,
+        methods: index.freeze(),
+        selects: blood.ingest.freeze_lookup(selects),
+        summary,
     }
-    .Some((blood_core.packed(table), move raw))
+    .Some(StdNamesPack {
+        names: blood_core.packed(table),
+        sources: move raw,
+        catalog: move sidecar_catalog,
+        catalog_index: move idx_raw,
+    })
 }
 
-fn std_names(mut owner: blood.store_v2.Session, dir: str, decls: Vec<V2Decl>, index: blood.query.MethodIndex, sites: ImportSites) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let (names_raw, sources_raw) = std_names_bytes(mut owner, decls, index, sites) ?? return .None
-    std.sys.Fs.write("$dir/std.sources", sources_raw) ?? return .None
-    .Some(move names_raw)
+fn std_names(
+    mut owner: blood.store_v2.Session,
+    dir: str,
+    decls: Vec<V2Decl>,
+    index: blood.query.MethodIndex,
+    sites: ImportSites,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let pack = std_names_bytes(mut owner, decls, index, sites, .Inline) ?? return .None
+    std.sys.Fs.write("$dir/std.sources", pack.sources) ?? return .None
+    .Some(move pack.names)
 }
 
 /// The cache writer owns a disposable store. Not even its initial fence is
@@ -692,7 +838,7 @@ fn open_genesis(dir: str, key: blood_core.ContentDigest, emit: bool, disk: blood
 }
 
 @derive(Copy)
-priv enum GenesisOpen { Eager, Lazy }
+priv enum GenesisOpen { Eager, Lazy, Shared }
 
 priv fn open_genesis_pack(
     dir: str, key: blood_core.ContentDigest, mode: GenesisOpen,
@@ -700,8 +846,44 @@ priv fn open_genesis_pack(
     let writer = blood.query.LIBRARY_WRITER
     match mode {
         .Eager => try blood.store_v2.StdGenesis.open(dir, key, writer)
-        .Lazy => try blood.store_v2.StdGenesis.open_lazy(dir, key, writer)
+        .Lazy | .Shared => try blood.store_v2.StdGenesis.open_lazy(dir, key, writer)
     }
+}
+
+priv fn open_std_catalog_source(
+    dir: str,
+    summary: StdSummary,
+    move inline_catalog: Vec<u8>,
+    mode: GenesisOpen,
+) -> Option<StdCatalogSource> needs { std.sys.Fs } {
+    if inline_catalog.len() != 0u64 {
+        if !summary.catalog_index.is_zero() { return .None }
+        let (count, decls_start, body_len) = std_catalog_frame_meta(
+            inline_catalog.view_of(), summary.catalog, .Some(summary.catalog_count),
+        )?
+        if !std_catalog_spans_ok(summary.pkgs.view_of(), decls_start, body_len, count) {
+            return .None
+        }
+        return .Some(.Flat { frame: move inline_catalog, spans: summary.pkgs.clone(), count })
+    }
+    if summary.catalog.is_zero() || summary.catalog_index.is_zero() { return .None }
+    if mode is .Shared && std_catalog_borrowable(dir, summary) {
+        let base = CatalogBase { catalog: summary.catalog, index: summary.catalog_index }
+        return .Some(.Shared { dir: dir.clone(), base })
+    }
+    let (frame, count, decls_start, body_len) =
+        std_catalog_read_frame(dir, summary.catalog, .Some(summary.catalog_count))?
+    if !std_catalog_spans_ok(summary.pkgs.view_of(), decls_start, body_len, count) {
+        return .None
+    }
+    // Eager opens of a sealed sidecar capsule verify `std.catalog.index` too so `open_genesis`
+    // rejects a damaged sealed sysroot; mutable user-cache capsules take the inline branch above.
+    if mode is .Eager &&
+        !std_catalog_verify_index(dir, summary.catalog, summary.catalog_index, count)
+    {
+        return .None
+    }
+    .Some(.Flat { frame: move frame, spans: summary.pkgs.clone(), count })
 }
 
 priv fn open_genesis_with(
@@ -726,7 +908,11 @@ priv fn open_genesis_with(
     let tables = raw ?? return .None
     if tables.catalog != g.catalog() { return .None }
     let table = blood_core.unpacked_within<StdNames>(tables.names, STD_PACK_LIMIT) ?? return .None
-    let overlay = StdOverlay { prefix: .Some(move g) }
+    let inline_catalog = std.mem.replace(mut table.summary.inline_catalog, [])
+    let catalog_source = open_std_catalog_source(
+        dir, table.summary, move inline_catalog, mode,
+    ) ?? return .None
+    let overlay = StdOverlay { prefix: .Some(move g), catalog_source: move catalog_source }
     if emit {
         let src_digest = tables.sources_digest ?? blood_core.digest(STD_SOURCES_DOMAIN, tables.sources)
         if src_digest != table.summary.sources { return .None }
@@ -1215,7 +1401,11 @@ priv fn QueryStd.genesis_at(mut lib: QueryStd, mut disk: blood.drive_core.Disk, 
         // `BLOOD_VERIFY=1|full` also bypasses cached genesis). Mutable user-cache capsules stay
         // eager so mid-pack damage self-heals and pruning cannot race.
         let mode = if query_std_is_sealed(lib) {
-            GenesisOpen.Lazy
+            if query_std_backing(lib).dir() is .Some(sd) && sd == bundle {
+                GenesisOpen.Shared
+            } else {
+                GenesisOpen.Lazy
+            }
         } else {
             GenesisOpen.Eager
         }
@@ -1346,6 +1536,19 @@ priv struct StdNamesMemo {
     priv sources: blood_core.ContentDigest
     priv tree: Option<blood_core.SnapshotId> = .None
     priv table: StdNames
+    priv catalog_source: StdCatalogSource = .Empty
+}
+
+priv fn std_memo_source_matches(
+    src: StdCatalogSource,
+    count: u64,
+    lib: QueryStd,
+) -> bool needs { std.os.Libc } {
+    match src {
+        .Empty => count == 0u64
+        .Flat { .. } => true
+        .Shared { dir, .. } => query_std_backing(lib).dir() is .Some(sd) && sd == dir
+    }
 }
 
 /// Validate one `profile --prove` or `profile --cdylib` target before mounting the frozen library
@@ -1393,8 +1596,8 @@ priv fn query_std_selects_blocked(
             let norm = normalize_raw_ident_path(arg)
             if norm != arg && table.selects.probe(norm) is .Some { return true }
             if checks_pkgs {
-                for g in table.summary.groups {
-                    if g.pkg == arg || g.pkg == norm { return true }
+                for sp in table.summary.pkgs {
+                    if sp.pkg == arg || sp.pkg == norm { return true }
                 }
             }
         }
@@ -1402,8 +1605,8 @@ priv fn query_std_selects_blocked(
         for arg in selectors {
             if blood.host.has_blood_source_ext(arg) { continue }
             let norm = normalize_raw_ident_path(arg)
-            for g in table.summary.groups {
-                if g.pkg == arg || g.pkg == norm { return true }
+            for sp in table.summary.pkgs {
+                if sp.pkg == arg || sp.pkg == norm { return true }
             }
         }
     }
@@ -1503,7 +1706,13 @@ priv fn query_std_overlay_with(
         && !lib.key.is_zero() && !lib.catalog.is_zero() && !lib.sources.is_zero()
     let memo_tree: Option<blood_core.SnapshotId> = match memo {
         .Some(m) if can_memo && m.key == lib.key
-            && m.catalog == lib.catalog && m.sources == lib.sources => m.tree
+            && m.catalog == lib.catalog && m.sources == lib.sources => {
+            if std_memo_source_matches(m.catalog_source, m.table.summary.catalog_count, lib) {
+                m.tree
+            } else {
+                .None
+            }
+        }
         .Some | .None => .None
     }
     let (overlay, table) = match memo_tree {
@@ -1511,7 +1720,8 @@ priv fn query_std_overlay_with(
             let .Some(m) = memo else { return .None }
             if query_std_selects_blocked(cmd, selectors, m.table) { return .None }
             if !query_std_backing_matches(mut owner, lib, dir, want_tree) { return .None }
-            (StdOverlay { origin: .Backed }, m.table.clone())
+            let src = m.catalog_source.clone()
+            (StdOverlay { origin: .Backed, catalog_source: move src }, m.table.clone())
         }
         .None => {
             let (ov, tbl) = lib.genesis(mut disk, dir, location, emit) ?? return .None
@@ -1532,6 +1742,7 @@ priv fn query_std_overlay_with(
                     memo = .Some(StdNamesMemo {
                         key: lib.key, catalog: lib.catalog, sources: lib.sources,
                         tree: .Some(want_tree), table: tbl.clone(),
+                        catalog_source: ov.catalog_source.clone(),
                     })
                 }
             }
