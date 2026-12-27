@@ -311,6 +311,8 @@ UI_LINUX_INTERNAL void     ui_linux_wayland_gpu_dims(LinuxShell *s, float es, ui
 UI_LINUX_INTERNAL void     resize_gpu_for_shell(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_size(LinuxShell *s, uint32_t w, uint32_t h);
 UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
+UI_LINUX_INTERNAL uint64_t ui_linux_borrow_shell_ptr(LinuxShell *target);
+UI_LINUX_INTERNAL void     ui_linux_end_borrow_shell(uint64_t handle);
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
 UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);

@@ -97,9 +97,9 @@ blood build --dev bterm.main -o /tmp/bterm
   On Windows, `bterm` links with `/SUBSYSTEM:WINDOWS` (attaching to the parent console only for
   `--help`, `--version`, parse and fatal startup errors, and `--screenshot` when stdio is not redirected), reserves a
   40 pt unified titlebar clear of the 138 pt host caption buttons with `HTCLIENT` cutouts for tabs
-  and actions, and registers global Quick Terminal hotkeys via Win32 virtual key codes. A multi-size
-  icon is staged at `assets/bterm.ico` for `Package.windows` once the pinned seed compiler advances
-  past `v0.0.23`.
+  and actions, and registers global Quick Terminal hotkeys via Win32 virtual key codes.
+  `package.blood` embeds the multi-size `assets/bterm.ico` icon and `VERSIONINFO` metadata
+  (`Blood Terminal`, `Anomaly`) via `Package.windows`.
 - **Exit behavior:** in the multi-pane host, a pane whose child exits with status `0` closes
   automatically (closing its tab if last, its window if last, and exiting when no windows remain).
   Non-zero exits keep the pane open with an inline status banner until `Enter`, `Space`, or the
