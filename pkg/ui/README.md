@@ -266,8 +266,9 @@ test "clicking Add counts up" {
   `v.on_key(.Backspace, ui.Mods {}, msg)` guarded by `if query.is_empty()` for a scope chip).
 - `v.key` matches modifiers exactly. On Linux and Windows, Ctrl maps to `cmd` and Super or the Windows key maps to `ctrl`.
 - On the desktop (macOS, X11, Wayland, and Windows), left, right, and middle mouse buttons reach
-  `v.on_input`; built-in controls and text fields act only on the left button, and extra buttons
-  beyond middle are not delivered.
+  `v.on_input` and `v.on_input_masked`, and right-button presses also reach `v.on_right_click`;
+  built-in controls and text fields act only on the left button, and extra buttons beyond middle
+  are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
 - On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.

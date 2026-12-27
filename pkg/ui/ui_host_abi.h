@@ -135,11 +135,6 @@
 #define UI_A11Y_FLAG_SELECTABLE 16u
 #define UI_A11Y_FLAG_READ_ONLY 32u
 
-// Per-window UTF-8 IME preedit/commit staging buffer capacity in bytes (matches pkg/ui/ui_ime.h).
-#ifndef UI_IME_BUF_CAP
-#define UI_IME_BUF_CAP        1024u
-#endif
-
 // Modifier bits blood_ui_register_hotkey and HostEvent.mods share (bits 0..3).
 // EV_RESIZE (kind == 2) carries logical client width/height in 1/16 pt in a/b (width = a / 16.0,
 // height = b / 16.0).

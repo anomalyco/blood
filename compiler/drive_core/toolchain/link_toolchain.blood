@@ -7,7 +7,7 @@ namespace blood.drive_core;
 priv fn path_first_candidate_in_dir(dir: str, cands: [str], style: PathStyle) -> Option<str> needs { std.os.Libc } {
     if dir == "" { return .None }
     for cn in cands {
-        let cand = path_join_sep(dir, cn)
+        let cand = if style is .Windows { path_join_sep(dir, cn) } else { std.path.join(dir, cn) }
         if host_tool_candidate_executable(cand, style) { return .Some(cand) }
     }
     .None
@@ -293,7 +293,7 @@ priv enum VersionedClangProbe {
 }
 
 /// Outcome of scanning a single `PATH` directory for `clang-NN`; `FdExhausted` flags `EMFILE` /
-/// `ENFILE` during a parallel `list_dir` sweep so the caller retries that directory serially after
+/// `ENFILE` during a parallel directory sweep so the caller retries that directory serially after
 /// worker descriptors are released.
 @derive(Copy)
 priv enum DirClangScan {
@@ -301,55 +301,93 @@ priv enum DirClangScan {
     FdExhausted
 }
 
-/// Scan `dir` for the highest executable `clang-NN` major version under `probe`, returning
-/// `Major { ver: 0 }` when absent and `FdExhausted` on `EMFILE` / `ENFILE` so parallel callers can
-/// retry serially.
-priv fn path_dir_newest_clang(dir: str, probe: VersionedClangProbe) -> DirClangScan needs { std.os.Libc } {
-    let entries: Vec<std.sys.DirEntry> = match (try std.os.list_dir(dir)) {
-        .Ok(es) => es
+/// Scratch chunk size for streaming `PATH` directory scans with `std.os.DirCursor`.
+priv const CLANG_DIR_SCAN_CHUNK: u64 = 32768
+
+/// Stream `dir` with `std.os.DirCursor` into caller-owned `buf` for the highest executable
+/// `clang-NN` major version strictly above `floor` under `probe`, avoiding per-entry `str`
+/// allocations and `DT_UNKNOWN` stats. Returns `Major { ver: 0 }` when absent (or on non-fd
+/// errors) and `FdExhausted` on `EMFILE` / `ENFILE` so parallel callers can retry serially.
+priv fn path_dir_newest_clang_in(
+    dir: str,
+    probe: VersionedClangProbe,
+    mut buf: std.bytes.Bytes,
+    floor: u64,
+) -> DirClangScan needs { std.os.Libc } {
+    let opened = try std.os.DirFd.open_dir(dir)
+    let dir_fd: std.os.DirFd = match move opened {
+        .Ok(fd) => fd
         .Err(std.os.Errno { code }) => {
             if code == std.os.EMFILE || code == std.os.ENFILE { return .FdExhausted }
             return .Major { ver: 0 }
         }
     }
-    let best = 0u64
-    for e in entries {
-        let major = match probe {
-            .WinPathext { .. } => clang_major_from_stem(win_native_basename_stem(e.name)) ?? 0
-            .Direct { .. } => clang_major(e.name) ?? 0
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let suffix_mode: ClangMajorSuffix = match probe {
+        .WinPathext { .. } => .ExeOrCom
+        .Direct { .. } => .ExeOnly
+    }
+    let cur = std.os.DirCursor.new()
+    let best = floor
+    loop {
+        let dent = match (try cur.next(dir_fd, mut buf, CLANG_DIR_SCAN_CHUNK)) {
+            .Ok(.Some(d)) => d
+            .Ok(.None) => break
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EMFILE || code == std.os.ENFILE { return .FdExhausted }
+                return .Major { ver: 0 }
+            }
         }
+        let name = buf.view_of()[dent.name_off..(dent.name_off + dent.name_len)]
+        let major = clang_major_bytes(name, suffix_mode) ?? 0
         if major <= best { continue }
         let ok = match probe {
             .WinPathext { pathext } => {
                 host_tool_find_in_path_with("clang-$major", "", pathext, [dir.clone()], .Windows) is .Some(_)
             }
             .Direct { style } => {
-                let suffix = if style is .Windows { ".exe" } else { "" }
-                host_tool_candidate_executable(path_join_sep(dir, "clang-$major$suffix"), style)
+                let cand = if style is .Windows { path_join_sep(dir, "clang-$major.exe") } else { std.path.join(dir, "clang-$major") }
+                host_tool_candidate_executable(cand, style)
             }
         }
         if ok { best = major }
     }
-    .Major { ver: best }
+    .Major { ver: if best > floor { best } else { 0 } }
+}
+
+priv fn path_dir_newest_clang(dir: str, probe: VersionedClangProbe) -> DirClangScan needs { std.os.Libc } {
+    let buf = std.bytes.Bytes.new()
+    path_dir_newest_clang_in(dir, probe, mut buf, 0)
 }
 
 /// Highest `NN` for an executable `clang-NN` across `dirs`. Shared by [[cc_wasm_windows_for]]
 /// (using trusted [[host_tool_win_path_dirs]] and `PATHEXT`) and [[newest_versioned_clang_for]].
-/// Deduplicates `dirs`, dispatches via [[path_map_dirs]], and retries `EMFILE`/`ENFILE` hits
-/// serially after joining.
+/// Deduplicates `dirs` by spelling only (distinct mount points sharing `(dev, ino)`, such as a
+/// `noexec` bind mount, can differ in `X_OK` or relative-symlink resolution), reuses one scratch
+/// buffer below [[PATH_PAR_MIN_DIRS]], and otherwise dispatches via [[path_map_dirs]] and retries
+/// `EMFILE`/`ENFILE` hits serially after joining.
 priv fn highest_versioned_clang_in_dirs(
     move dirs: Vec<str>,
     probe: VersionedClangProbe,
 ) -> u64 needs { std.os.Libc } {
     let unique = path_unique_dirs(move dirs)
-    let parallel = unique.len() >= PATH_PAR_MIN_DIRS
-    let scans = path_map_dirs(unique.view_of(), { d => path_dir_newest_clang(d, probe) })
     let best = 0u64
+    if unique.len() < PATH_PAR_MIN_DIRS {
+        let buf = std.bytes.Bytes.new()
+        for d in unique {
+            if path_dir_newest_clang_in(d, probe, mut buf, best) is .Major { ver } && ver > best {
+                best = ver
+            }
+        }
+        return best
+    }
+    let scans = path_map_dirs(unique.view_of(), { d => path_dir_newest_clang(d, probe) })
+    let retry_buf = std.bytes.Bytes.new()
     for i in 0..scans.len() {
         match scans[i] {
             .Major { ver } => if ver > best { best = ver }
-            .FdExhausted => if parallel {
-                if path_dir_newest_clang(unique[i], probe) is .Major { ver } && ver > best {
+            .FdExhausted => {
+                if path_dir_newest_clang_in(unique[i], probe, mut retry_buf, best) is .Major { ver } && ver > best {
                     best = ver
                 }
             }
@@ -427,7 +465,7 @@ priv fn cc_wasm_posix_for_major(path_env: str, major: u64) -> Option<str> needs 
     let skip_gpu = std.os.linux()
     for dir in split_path_list(path_env, .Posix) {
         if dir == "" || (skip_gpu && gpu_llvm_dir(dir)) { continue }
-        let cand = path_join_sep(dir, name)
+        let cand = std.path.join(dir, name)
         if host_tool_candidate_executable(cand, .Posix) { return .Some(cand) }
     }
     for p in cc_wasm_posix_major_candidates(major) {
@@ -525,20 +563,37 @@ pub fn newest_versioned_clang(path: str) -> Option<str> needs { std.os.Libc } {
     newest_versioned_clang_for(path, host_path_style())
 }
 
-/// `NN` when already-lowercased, already-stripped `stem` is `clang-` followed by ASCII digits only.
-priv fn clang_major_from_stem(stem: str) -> Option<u64> {
-    if !stem.starts_with("clang-") || stem.len() == 6 { return .None }
-    for i in 6..stem.len() {
-        let c = stem.byte(i)
-        if c < '0' || c > '9' { return .None }
+/// Optional trailing executable suffix stripped once by [[clang_major_bytes]].
+@derive(Copy)
+priv enum ClangMajorSuffix {
+    ExeOnly
+    ExeOrCom
+}
+
+/// Zero-allocation [[clang_major]] over raw directory-entry bytes, stripping at most one ASCII
+/// case-insensitive suffix allowed by `suffix`.
+priv fn clang_major_bytes(name: [u8], suffix: ClangMajorSuffix) -> Option<u64> {
+    if name.len() < 7 || std.text.ascii_lower(name[0]) != 'c' { return .None }
+    if !std.bytes.eq_ignore_ascii_case(name, 0, 6, "clang-") { return .None }
+    let end = name.len()
+    if end >= 11 && (std.bytes.eq_ignore_ascii_case(name, end - 4, end, ".exe")
+        || (suffix is .ExeOrCom && std.bytes.eq_ignore_ascii_case(name, end - 4, end, ".com")))
+    {
+        end = end - 4
     }
-    try { .Some(std.num.parse_u64(stem[6..stem.len()])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    let digits = name[6..end]
+    let at = 0u64
+    let ver = try { std.bytes.parse_u64(digits, 10, mut at)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if at == digits.len() { .Some(ver) } else { .None }
 }
 
 /// `NN` when `name` is `clang-` and decimal digits only (allowing optional `.exe` suffix):
 /// `clang-cl-23`, `clang-cpp-18` and `clang-format-21` are not the compiler.
 pub fn clang_major(name: str) -> Option<u64> {
-    clang_major_from_stem(ascii_lower(strip_exe_suffix(name)))
+    clang_major_bytes(name, .ExeOnly)
 }
 
 /// Parse the major version number from `clang --version` output (e.g.
@@ -1086,9 +1141,9 @@ priv fn cc_prereq_hint_for(
             }
             if os is .Windows && (stderr_is_missing_windows_sdk(stderr) || ascii_lower(stderr).contains("conflicts with target machine type")) {
                 if win_target_or_stderr_is_arm64(target, stderr) {
-                    return .Some("hint: Windows ARM64 SDK or MSVC CRT libraries were not found for `aarch64-pc-windows-msvc`. Install the Visual Studio ARM64 C++ build tools component (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`) and Windows SDK via Visual Studio Installer or `winget install Microsoft.VisualStudio.2022.BuildTools`, or run from an ARM64 Visual Studio Developer Prompt.")
+                    return .Some("hint: Windows ARM64 SDK or MSVC CRT libraries were not found for `aarch64-pc-windows-msvc`. Install the Visual Studio ARM64 C++ build tools component (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`) and Windows SDK via Visual Studio Installer or `$WINDOWS_BUILD_TOOLS_ARM64_WINGET`, or run from an ARM64 Visual Studio Developer Prompt.")
                 }
-                return .Some("hint: Windows SDK or MSVC CRT libraries were not found. Install Visual Studio Build Tools with the C++ desktop workload (`winget install Microsoft.VisualStudio.2022.BuildTools`) or run from the `x64 Native Tools Command Prompt`.")
+                return .Some("hint: Windows SDK or MSVC CRT libraries were not found. Install Visual Studio Build Tools with the C++ desktop workload (`$WINDOWS_BUILD_TOOLS_WINGET`) or run from the `x64 Native Tools Command Prompt`.")
             }
             if !is_wasm_ld_invocation(cc_prog, target) && clang_major is .Some(major) && major < MIN_CLANG_MAJOR {
                 let how = clang_install_how(os, false)
@@ -1631,6 +1686,13 @@ priv fn link_print_prog_name(
     .Some(found)
 }
 
+/// The program a Clang driver `cc_prog` with `target_flag` runs for `ov` (using `style` for
+/// `-fuse-ld=` absoluteness): a `--ld-path=` path or an absolute `-fuse-ld=` as written, else what
+/// Clang's own program search finds for the name (`-print-prog-name=`: `-B`, `COMPILER_PATH`, the
+/// driver's own directory, then `PATH`), the same lookup the link makes. An empty value,
+/// `-fuse-ld=ld` (the default GNU linker), a relative `-fuse-ld=` path (including
+/// backslash-separated, drive-relative, or bare-rooted Windows paths), and a name Clang cannot
+/// find answer `None`.
 priv fn link_linker_program_with_flag(
     cc_prog: str, target_flag: str, ov: LinkerOverride, style: PathStyle,
 ) -> Option<str> needs { std.os.Libc } {
@@ -1646,23 +1708,6 @@ priv fn link_linker_program_with_flag(
     if name == "" { return .None }
     if path_has_sep_or_drive(name) { return .Some(name) }
     link_print_prog_name(cc_prog, target_flag, name, style, .Allow)
-}
-
-/// [[link_linker_program]] using explicit path syntax `style` for `-fuse-ld=` absoluteness.
-priv fn link_linker_program_for(
-    cc_prog: str, target: Target, ov: LinkerOverride, style: PathStyle,
-) -> Option<str> needs { std.os.Libc } {
-    link_linker_program_with_flag(cc_prog, link_effective_target_flag(target), ov, style)
-}
-
-/// The program a Clang driver `cc_prog` linking `target` runs for `ov`: a `--ld-path=` path or an
-/// absolute `-fuse-ld=` as written, else what Clang's own program search finds for the name
-/// (`-print-prog-name=`: `-B`, `COMPILER_PATH`, the driver's own directory, then `PATH`), the same
-/// lookup the link makes. An empty value, `-fuse-ld=ld` (the default GNU linker), a relative
-/// `-fuse-ld=` path (including backslash-separated, drive-relative, or bare-rooted Windows paths)
-/// and a name Clang cannot find answer `None`.
-priv fn link_linker_program(cc_prog: str, target: Target, ov: LinkerOverride) -> Option<str> needs { std.os.Libc } {
-    link_linker_program_for(cc_prog, target, ov, host_path_style())
 }
 
 /// Outcome of probing `exe --version` for an LLD major: `Failed` covers spawn errors, timeouts,
