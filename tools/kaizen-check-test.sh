@@ -3051,7 +3051,7 @@ else
 fi
 
 # Check #16: compiler/ parity (shipped compiler modules, excluded test/manifest paths, and
-# Check #10's two reserved `*_test.blood` runner paths).
+# Check #10's reserved `*_test.blood` runner path).
 new_repo
 expect_ok_grep "Check #16 passes cleanly with no compiler files" \
     "ok   no inline test declarations in shipped compiler/ (0 file(s))" --strict

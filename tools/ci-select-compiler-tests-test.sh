@@ -2018,7 +2018,7 @@ EOF
   fi
 fi
 
-# 39. Exempt production test_runner.blood is not treated as a test or host caller;
+# 39. Production test_runner.blood is not treated as a test or host caller;
 # editing it selects its *_tests sibling.
 init_repo r39
 put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 1 }'
@@ -2037,7 +2037,7 @@ compiler/eval/test_runner_tests.blood
 EOF
 put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 2 }'
 commit_all r39 edit-interp
-check_select r39 "interp.blood edit never emits exempt test_runner.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r39 "interp.blood edit never emits test_runner.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_tests.blood
@@ -2046,7 +2046,7 @@ put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 3 }'
 put_file r39 compiler/eval/test_runner.blood 'priv fn drive_copy_std(dir: str) {}
 fn interp_test() -> u32 { drive_copy_std("d")? 3 }'
 commit_all r39 edit-interp-with-test
-check_select r39 "interp.blood with test_runner.blood edit never emits exempt test_runner.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r39 "interp.blood with test_runner.blood edit never emits test_runner.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_tests.blood
