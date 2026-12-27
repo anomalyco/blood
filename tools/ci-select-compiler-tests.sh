@@ -608,6 +608,7 @@ while IFS= read -r f; do
     std/sys/process.blood) pick "std/sys_host_tests.blood" ;;
     std/sys/process/spawn.blood) pick "std/rt/args_tests.blood" ;;
     std/json/schema.blood) pick "std/json/derive_runtime_tests.blood" ;;
+    std/sim/net.blood) pick "std/sim/net_edge_tests.blood" ;;
     std/meta.blood) pick "compiler/eval/derive_meta_tests.blood"; pick "compiler/eval/reflect_tests.blood" ;;
     std/meta/builder.blood) pick "compiler/eval/interp_host_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
@@ -1040,7 +1041,8 @@ while IFS= read -r cf; do
     compiler/llvm/runtime/sigs.blood|compiler/codegen/unit_input.blood)
       pick "compiler/llvm/ffi_callback_tests.blood"
       ;;
-    compiler/lint/types.blood|compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
+    compiler/lint/types.blood|compiler/lint/copy_rules.blood|compiler/lint/copy_rules/*|\
+    compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
       pick "compiler/lint/fixable_tests.blood"
       ;;
     compiler/drive/lint/graph.blood|compiler/drive/cli/views.blood|compiler/drive/cli.blood)
