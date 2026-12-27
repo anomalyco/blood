@@ -261,9 +261,11 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 
 // -----------------------------------------------------------------------------
 // Windows capability mask & internal Win32 shell / UIA / IME / Clipboard hooks
-// (UI_CAP_GLASS stays unset until D3D12 implements per-quad QUAD_FROST blur.)
+// (UI_CAP_GLASS is OR'd in at runtime by blood_ui_capabilities() on Windows 11 22H2+
+// when DWMWA_SYSTEMBACKDROP_TYPE accepts DWMSBT_TRANSIENTWINDOW; UI_CAP_QUAD_FROST
+// stays unset until D3D12 implements per-quad QUAD_FROST blur.)
 // -----------------------------------------------------------------------------
-#define UI_CAP_WIN_ALL (        \
+#define UI_CAP_WIN_BASE (       \
     UI_CAP_TRIS               | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \
@@ -400,6 +402,12 @@ void    *ui_win_hwnd_for_host(uint64_t host);
 // -----------------------------------------------------------------------------
 // C23 UI Automation provider (uia_win.c)
 // -----------------------------------------------------------------------------
+// Shared window-title buffer capacity (255 UTF-8 bytes plus NUL; at most 255 UTF-16 units plus NUL).
+#define UI_WIN_TITLE_CAP 256
+// Converts a NUL-terminated UTF-8 title into dst (including its trailing NUL), or copies fallback
+// when title_utf8 is NULL/empty or conversion fails. Defined in uia_win.c.
+void       ui_win_title_to_wide(const char *title_utf8, wchar_t dst[UI_WIN_TITLE_CAP], const wchar_t *fallback);
+
 typedef struct UiWinA11y UiWinA11y;
 // Invoked while holding UiWinA11y's shared SRWLock so ui_win_a11y_destroy drains in-flight
 // callbacks before teardown frees ctx. Must be non-blocking and never re-enter ui_win_a11y_*.
