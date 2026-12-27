@@ -1057,6 +1057,15 @@ while IFS= read -r cf; do
       pick "compiler/drive_core/toolchain/clang_config_tests.blood"
       pick "compiler/drive_core/toolchain/win_lld_tests.blood"
       ;;
+    compiler/own/*)
+      pick "compiler/check/call_closure_infer_tests.blood"
+      pick "compiler/drive/trait_defaults_tests.blood"
+      pick "compiler/eval/vm_native_cleanup_tests.blood"
+      ;;
+    compiler/query/stage/sig.blood|compiler/query/stage/types.blood|compiler/query/stage/types/*|\
+    compiler/check/types/generic.blood|compiler/check/types/traits.blood|compiler/check/types/traits/*)
+      pick "compiler/drive/trait_defaults_tests.blood"
+      ;;
   esac
 done < "$tmp/changed"
 

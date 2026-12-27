@@ -4548,5 +4548,71 @@ check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_test
 compiler/cfg/cfg_tests.blood
 EOF
 
+init_repo r_own_cross
+put_file r_own_cross compiler/own/sig/summary.blood 'fn s() -> u32 { 1 }'
+put_file r_own_cross compiler/own/types/placement.blood 'fn p() -> u32 { 1 }'
+put_file r_own_cross compiler/own/own_tests.blood 'test "o" {}'
+put_file r_own_cross compiler/check/call_tests.blood 'test "ct" {}'
+put_file r_own_cross compiler/check/call_closure_infer_tests.blood 'test "cci" {}'
+put_file r_own_cross compiler/check/aggregate_tests.blood 'test "ag" {}'
+put_file r_own_cross compiler/check/types/generic.blood 'fn g() -> u32 { 1 }'
+put_file r_own_cross compiler/check/types/traits/evidence.blood 'fn e() -> u32 { 1 }'
+put_file r_own_cross compiler/query/stage/sig.blood 'fn sg() -> u32 { 1 }'
+put_file r_own_cross compiler/query/stage/types.blood 'fn ty() -> u32 { 1 }'
+put_file r_own_cross compiler/query/stage/types/closure.blood 'fn cl() -> u32 { 1 }'
+put_file r_own_cross compiler/drive/derive_phantom_discard_e2e_tests.blood 'test "dp" {}'
+put_file r_own_cross compiler/drive/trait_defaults_tests.blood 'test "td" {}'
+put_file r_own_cross compiler/eval/vm_native_cleanup_tests.blood 'test "vc" {}'
+commit_all r_own_cross base
+
+put_file r_own_cross compiler/own/sig/summary.blood 'fn s() -> u32 { 2 }'
+commit_all r_own_cross edit-own-summary
+check_select r_own_cross "compiler/own/ prod edit selects cross-module suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/call_closure_infer_tests.blood
+compiler/drive/trait_defaults_tests.blood
+compiler/eval/vm_native_cleanup_tests.blood
+compiler/own/own_tests.blood
+EOF
+
+put_file r_own_cross compiler/own/types/placement.blood 'fn p() -> u32 { 2 }'
+commit_all r_own_cross edit-own-placement
+check_select r_own_cross "compiler/own/types/placement.blood keeps first-pass and cross-module suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/call_closure_infer_tests.blood
+compiler/check/call_tests.blood
+compiler/drive/trait_defaults_tests.blood
+compiler/eval/vm_native_cleanup_tests.blood
+compiler/own/own_tests.blood
+EOF
+
+put_file r_own_cross compiler/own/own_tests.blood 'test "o2" {}'
+commit_all r_own_cross edit-own-test
+check_select r_own_cross "compiler/own/ test-only edit skips cross-module suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/own/own_tests.blood
+EOF
+
+put_file r_own_cross compiler/query/stage/sig.blood 'fn sg() -> u32 { 2 }'
+commit_all r_own_cross edit-qs-sig
+check_select r_own_cross "compiler/query/stage/sig.blood keeps first-pass and picks trait_defaults_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/derive_phantom_discard_e2e_tests.blood
+compiler/drive/trait_defaults_tests.blood
+EOF
+
+for td_src in compiler/query/stage/types.blood compiler/query/stage/types/closure.blood; do
+  put_file r_own_cross "$td_src" 'fn x() -> u32 { 2 }'
+  commit_all r_own_cross "edit-$td_src"
+  check_select r_own_cross "$td_src picks trait_defaults_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/trait_defaults_tests.blood
+EOF
+done
+
+for gb_src in compiler/check/types/generic.blood compiler/check/types/traits/evidence.blood; do
+  put_file r_own_cross "$gb_src" 'fn x() -> u32 { 2 }'
+  commit_all r_own_cross "edit-$gb_src"
+  check_select r_own_cross "$gb_src keeps aggregate_tests and picks trait_defaults_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/aggregate_tests.blood
+compiler/drive/trait_defaults_tests.blood
+EOF
+done
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
