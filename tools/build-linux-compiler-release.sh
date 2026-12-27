@@ -20,7 +20,7 @@
 #   - package the flat layout blood + blood-dev + std-store/ + share/ (0755 directories, 0644 files) +
 #     LICENSE + README.md + THIRD-PARTY-NOTICES.md + UNICODE-LICENSE.txt into blood-<version>-<target>.tar.gz (sorted members, 0/0 owners,
 #     pax timestamps, gzip -n);
-#   - gate the archive with tools/check-release-tarball.sh --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
+#   - gate the archive with blood-dev release-check --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
 #     source for the numeric GLIBC ceiling, DT_RELR/GLIBC_ABI_DT_RELR rejection and fail-closed
 #     dynamic-ELF version checks on both blood and blood-dev;
 #   - write SHA256SUMS.txt and smoke-run the extracted blood and blood-dev.
@@ -44,7 +44,7 @@
 #                      needs addchdir_np for llvm-ar cwd and must not shadow host /bin/sh or clang).
 #   BLOOD_HOST_BLOOD   optional same-version host x86_64 blood binary used to cross-compile
 #                      blood-dev natively for linux-arm64 instead of running under qemu-aarch64.
-#   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary passed to stage-compiler-share.sh
+#   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary used for stage-compiler-share.sh and release-check
 #                      for linux-arm64 instead of running the aarch64 blood-dev under qemu-aarch64.
 #   SOURCE_DATE_EPOCH  mtime of every file: canonical decimal integer in 0..8589934591
 #                      (ustar mtime limit enforced by stage-compiler-share.sh; default: 0).
@@ -286,7 +286,7 @@ fi
 
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd) || die "cannot locate the repository root"
 version_file=$root/compiler/ir/version.blood
-for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/check-release-tarball.sh tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
+for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
     [ -f "$root/$f" ] || die "missing $f"
 done
 for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh; do
@@ -1014,7 +1014,7 @@ if [ "$cross" = 1 ]; then
     if [ -n "$host_bdev" ]; then
         share_bdev=$host_bdev
     elif [ -n "$host_blood" ]; then
-        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging'
+        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging and release-check'
         if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
             tail -n 40 "$work/logs/host-bdev-build.log" >&2
             die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
@@ -1064,15 +1064,17 @@ gzip -n -9 -c "$work/archive.tar" > "$archive_tmp" || die "gzip failed on the re
 rm -f "$work/archive.tar"
 
 if [ "$cross" = 1 ]; then
-    printf '%s\n' "  gate       tools/check-release-tarball.sh --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
-    if ! sh "$root/tools/check-release-tarball.sh" --strict --name blood --target "$target" \
+    printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
+    if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
+        BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
+        "$share_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" --aarch64-sysroot "$run_sysroot" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
     fi
 else
-    printf '%s\n' "  gate       tools/check-release-tarball.sh --strict --max-glibc $max_glibc"
-    if ! sh "$root/tools/check-release-tarball.sh" --strict --name blood --target "$target" \
+    printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc"
+    if ! "$share_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
@@ -1082,7 +1084,7 @@ cat "$work/logs/gate.log"
 if grep -q '^skip ' "$work/logs/gate.log"; then
     die "the release gate skipped a check; --strict must inspect every asset"
 fi
-grep -q '^check-release-tarball: ok: 1 asset(s), 0 check(s) skipped$' "$work/logs/gate.log" ||
+grep -q '^blood-dev release-check: ok: 1 asset(s), 0 check(s) skipped$' "$work/logs/gate.log" ||
     die "the release gate did not report one clean asset (log: $work/logs/gate.log)"
 glibc_check=$(awk '/\[glibc\] max GLIBC/ { sub(/^.*\[glibc\] /, ""); print; exit }' "$work/logs/gate.log")
 [ -n "$glibc_check" ] || die "the release gate did not report the GLIBC ceiling"
