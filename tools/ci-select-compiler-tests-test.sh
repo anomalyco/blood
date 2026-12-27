@@ -4525,5 +4525,36 @@ check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_test
 compiler/cfg/cfg_tests.blood
 EOF
 
+init_repo r_lint_copy_rules
+put_file r_lint_copy_rules compiler/lint/copy_rules.blood 'fn c() -> u32 { 1 }'
+put_file r_lint_copy_rules compiler/lint/copy_rules/borrow_arg.blood 'fn b() -> u32 { 1 }'
+put_file r_lint_copy_rules compiler/lint/copy_rules/extra_tests.blood 'test "e" {}'
+put_file r_lint_copy_rules compiler/lint/fixable_tests.blood 'test "fx" {}'
+put_file r_lint_copy_rules compiler/drive/cli/eval_dx_tests.blood 'test "dx" {}'
+commit_all r_lint_copy_rules base
+
+put_file r_lint_copy_rules compiler/lint/copy_rules.blood 'fn c() -> u32 { 2 }'
+commit_all r_lint_copy_rules edit-copy-rules
+check_select r_lint_copy_rules "compiler/lint/copy_rules.blood selects fixable_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli/eval_dx_tests.blood
+compiler/lint/fixable_tests.blood
+EOF
+
+put_file r_lint_copy_rules compiler/lint/copy_rules/borrow_arg.blood 'fn b() -> u32 { 2 }'
+commit_all r_lint_copy_rules edit-borrow-arg
+check_select r_lint_copy_rules "compiler/lint/copy_rules/* selects fixable_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli/eval_dx_tests.blood
+compiler/lint/fixable_tests.blood
+EOF
+
+put_file r_lint_copy_rules compiler/lint/copy_rules/extra_tests.blood 'test "e" { let _ = 1 }'
+commit_all r_lint_copy_rules edit-copy-rules-test
+check_select r_lint_copy_rules "compiler/lint/copy_rules/*_tests.blood stays test-only" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/lint/copy_rules/extra_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
