@@ -604,6 +604,10 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         const readOnly = !!(c.flags & A11Y_FLAG.readOnly)
         if (input) {
           if (b.readOnly !== readOnly) b.readOnly = readOnly
+          // Match View.field: empty editable fields show their label as hint;
+          // read-only fields stay blank. A11yNode carries field_label only.
+          const placeholder = readOnly ? '' : (c.name ?? '')
+          if (b.placeholder !== placeholder) b.placeholder = placeholder
         }
         if (b.ariaLabel !== c.name) b.ariaLabel = c.name
         if (input) b.syncEditor(c, frame)

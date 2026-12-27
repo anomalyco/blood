@@ -442,6 +442,99 @@ priv fn pkg_fetch_locked_with(cache: str, root: blood.drive_core.PackageManifest
     }
 }
 
+/// Whether checkout discovery may fetch strictly missing `package.lock` entries on a miss.
+@derive(Copy, Eq)
+priv enum PkgAutoFetch { Off, MissingLocked }
+
+/// Raised when a resident daemon encounters a strict-`ENOENT` locked-dependency miss so the
+/// caller falls back in-process with its own proxy, CA, and credential environment.
+priv struct PkgFetchNeedsClient { priv text: str }
+
+/// Result of running checkout discovery with optional on-miss locked-dependency fetching.
+priv enum RunDiscover {
+    Ready { value: DiscoveredCheckout },
+    NeedsClientFetch { text: str },
+    Refused { text: str },
+}
+
+/// Effective offline setting combining a CLI `--offline` switch with `BLOOD_OFFLINE`.
+priv fn pkg_offline_effective(offline_flag: bool) -> bool needs { std.os.Libc } {
+    offline_flag || blood.drive_core.env_switch_on(blood.drive_core.env_text(blood.drive_core.TOOLCHAIN_OFFLINE_ENV))
+}
+
+/// Auto-fetch policy for `inv`. Restricted to direct `check`, `build` (including workspace
+/// `blood run`, which forwards `verb: "build"`), and `test` invocations so synthetic
+/// `Command.Check` wrappers (such as `blood lint`) never trigger fetches.
+priv fn pkg_auto_fetch_policy(inv: CliInvocation, store_frozen: bool) -> PkgAutoFetch needs { std.os.Libc } {
+    let verb_ok = match inv.cmd {
+        .Check { .. } => inv.verb == "check",
+        .Build { .. } => inv.verb == "build",
+        .Test { .. } => inv.verb == "test",
+        _ => false,
+    }
+    if !verb_ok || inv.frozen || inv.read_only_store || store_frozen || pkg_offline_effective(inv.offline) {
+        return .Off
+    }
+    .MissingLocked
+}
+
+/// Fetch missing entries of `root_dir/package.lock` after discovery has already reported a
+/// strict-`ENOENT` `PkgCacheMiss`. Callers must re-run full discovery afterward.
+priv fn pkg_auto_fetch_locked(root_dir: str) -> Result<bool, str> needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return .Ok(false) }
+    let clean_root = pkg_cli_clean_root(root_dir)
+    let lock_path = pkg_cli_join(clean_root, "package.lock")
+    let .Ok(ws) = (provide { blood.drive_core.SystemManifestWorkspaceReader } {
+        try blood.drive_core.manifest_workspace_snapshot_with(clean_root, "", .None)
+    }) else { return .Ok(false) }
+    let .Ok(lock) = (try pkg_read_lock(lock_path, ws.grant)) else { return .Ok(false) }
+    if lock.deps.is_empty() { return .Ok(false) }
+    let rw_cache = match (try pkg_cache_root_for_op(clean_root, .ReadWrite)) {
+        .Ok(c) => c,
+        .Err(PkgFault { why }) => return .Err(why),
+    }
+    match (try pkg_fetch_locked(rw_cache, ws.grant, lock)) {
+        .Ok(_) => .Ok(true),
+        .Err(PkgFault { why }) => .Err(why),
+    }
+}
+
+/// Run checkout discovery, fetching once and re-running full uncached discovery only on a typed
+/// `DiscoverError.MissingLocked` miss when `policy` permits. Inside a resident daemon, returns
+/// `.NeedsClientFetch` instead of invoking Git with the daemon's spawning environment.
+priv fn pkg_discover_checkout_for_run(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    mut stats: StatCacheV3,
+    reuse: bool,
+    include_tests: bool,
+    need_manifest: bool,
+    policy: PkgAutoFetch,
+    in_daemon: bool,
+) -> RunDiscover needs { std.os.Libc } {
+    match checkout_discover_with_manifest_typed(mut disk, root, mut stats, reuse, include_tests, need_manifest) {
+        .Ok(value) => .Ready { value }
+        .Err(.Refused { text }) => .Refused { text }
+        .Err(.MissingLocked { text }) => {
+            if !(policy is .MissingLocked) || !disk.is_system() {
+                return .Refused { text }
+            }
+            if in_daemon {
+                return .NeedsClientFetch { text }
+            }
+            match pkg_auto_fetch_locked(root) {
+                .Ok(true) => ()
+                .Ok(false) => return .Refused { text }
+                .Err(why) => return .Refused { text: "package.lock: $why" }
+            }
+            match checkout_discover_with_manifest_typed(mut disk, root, mut stats, false, include_tests, need_manifest) {
+                .Ok(value) => .Ready { value }
+                .Err(.MissingLocked { text: again } | .Refused { text: again }) => .Refused { text: again }
+            }
+        }
+    }
+}
+
 priv fn pkg_dep_ffi_summary(lock: blood.drive_core.PackageLock, found: Vec<blood.drive_core.PkgFound>, index: u64) -> str {
     if index >= found.len() { return "" }
     if found[index].manifest.ffi is .Some(ffi) {
@@ -505,6 +598,7 @@ priv fn pkg_req_name(req: PkgRequest) -> str {
         PkgRequest.Update { .. } => "update"
         PkgRequest.Why { .. } => "why"
         PkgRequest.Info { .. } => "info"
+        PkgRequest.Search { .. } => "search"
     }
 }
 
@@ -736,7 +830,7 @@ priv fn pkg_lock_authority_why(
 }
 
 priv fn exec_pkg_in_with_opts(root_dir: str, req: PkgRequest, frozen: bool, offline_flag: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
-    let offline = offline_flag || blood.drive_core.env_switch_on(blood.drive_core.env_text(blood.drive_core.TOOLCHAIN_OFFLINE_ENV))
+    let offline = pkg_offline_effective(offline_flag)
     if !(req is (PkgRequest.Lock | PkgRequest.Fetch)) {
         return exec_pkg_cli_from(root_dir, req, frozen, offline, fmt)
     }
@@ -851,7 +945,7 @@ priv fn exec_pkg_from_with(start_dir: str, req: PkgRequest, frozen: bool, fmt: b
 }
 
 priv fn exec_pkg_from_with_opts(start_dir: str, req: PkgRequest, frozen: bool, offline_flag: bool, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.os.Libc } {
-    let offline = offline_flag || blood.drive_core.env_switch_on(blood.drive_core.env_text(blood.drive_core.TOOLCHAIN_OFFLINE_ENV))
+    let offline = pkg_offline_effective(offline_flag)
     if !(req is (PkgRequest.Lock | PkgRequest.Fetch)) {
         return exec_pkg_cli_from(start_dir, req, frozen, offline, fmt)
     }

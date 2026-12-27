@@ -189,7 +189,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
     if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256 || exit 1
     else shasum -a 256 -c archive.sha256 || exit 1; fi
   ) || exit 1
-  mkdir "$tmp/install" || exit 1
+  mkdir -m 0755 "$tmp/install" || exit 1
   tar -xzf "$tmp/$archive" -C "$tmp/install" || exit 1
   if [ ! -x "$tmp/install/blood" ] ||
      [ ! -s "$tmp/install/std-store/sysroot.k2" ]; then
