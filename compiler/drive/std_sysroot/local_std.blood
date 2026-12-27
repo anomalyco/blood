@@ -1,0 +1,487 @@
+/// Content-digest matching and workspace mounting for a shipped `std-store` when a checkout also
+/// contains a local `std/` package.
+namespace blood.drive;
+
+priv const LOCAL_STD_MAX_DEPTH: u64 = 32u64
+priv const LOCAL_STD_MAX_ENTRIES: u64 = 16384u64
+priv const LOCAL_STD_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq)
+priv enum LocalStdStoreState {
+    Cold
+    Backed
+    Unbacked
+}
+
+/// Digest of `std/package.blood` and sorted `(rel_path, content_digest)` pairs of shipped `std/`
+/// sources, reusing `K2_KEY_DOMAIN` with leading tag `2u8` (`k2_std_key` uses `1u8`).
+priv fn std_source_tree_digest(
+    pkg_manifest: blood_core.ContentDigest,
+    move entries: Vec<(str, blood_core.ContentDigest)>,
+) -> blood_core.ContentDigest {
+    let sorted = move entries
+    // cache-key: order-independent: shipped std/ sources are keyed by unique relative path
+    sorted.sort_by(|a: (str, blood_core.ContentDigest), b: (str, blood_core.ContentDigest)| -> Ordering {
+        a.0.cmp(b.0)
+    })
+    let raw: Vec<u8> = []
+    bind.Pack.pack(2u8, mut raw.items)
+    bind.Pack.pack(pkg_manifest, mut raw.items)
+    bind.Pack.pack(sorted, mut raw.items)
+    blood_core.digest(K2_KEY_DOMAIN, raw.view_of())
+}
+
+/// Read one regular file directly beneath `parent` without following symbolic links.
+priv fn local_std_read_regular_at(
+    parent: std.os.BorrowedDirFd,
+    name: str,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let name_bytes = std.bytes.of_str(name)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(fd) = (try parent.open_at_bytes(name_bytes.view_of(), flags, 0u32)) else {
+        return .None
+    }
+    match read_regular_fd(move fd, .Some(blood.drive_core.PKG_MANIFEST_MAX_BYTES)) {
+        .Bytes { bytes } => .Some(move bytes)
+        _ => .None
+    }
+}
+
+/// True when `std/package.blood` uses the default `std` layout with no custom batches, exclusions,
+/// source root, entry, FFI block, capabilities, or dependencies.
+priv fn local_std_manifest_compatible(bytes: [u8]) -> bool {
+    let .Ok(text) = (try std.bytes.to_str(bytes)) else { return false }
+    let decoded: Option<blood.drive_core.PackageManifest> = try blood.drive_core.pkg_decode(text)
+    let .Some(m) = decoded else { return false }
+    m.name == "std"
+        && m.trust is blood.PackageTrust.Std
+        && (m.src == "" || m.src == ".")
+        && m.entry == ""
+        && m.caps is .None
+        && m.test_caps is .None
+        && m.ffi is .None
+        && m.batches.len() == 0u64
+        && m.unloaded.len() == 0u64
+        && m.deps.len() == 0u64
+        && m.test_deps.len() == 0u64
+        && m.grants.len() == 0u64
+        && m.toolchain == ""
+}
+
+/// Walk `dir` relative to its descriptor without following symbolic links, appending digests for
+/// every file selected by [[std_store_ships]]. Returns `false` on any symbolic link, non-regular
+/// entry, non-UTF-8 name, nested manifest, limit breach, or read error.
+priv fn local_std_walk_dir(
+    dir: std.os.DirFd,
+    dir_rel: str,
+    depth: u64,
+    mut seen_entries: u64,
+    mut total_bytes: u64,
+    mut dent_buf: std.bytes.Bytes,
+    mut entries: Vec<(str, blood_core.ContentDigest)>,
+) -> bool needs { std.os.Libc } {
+    if depth >= LOCAL_STD_MAX_DEPTH { return false }
+    let subdirs: Vec<str> = []
+    let files: Vec<str> = []
+    let cursor = std.os.DirCursor.new()
+    loop {
+        let .Ok(next_opt) = (try cursor.next(dir, mut dent_buf, 8192u64)) else { return false }
+        let .Some(d) = next_opt else { break }
+        let .Ok(name) = (try std.bytes.to_str(dent_buf.view_range(d.name_off, d.name_off + d.name_len))) else {
+            return false
+        }
+        if name == "." || name == ".." { continue }
+        if seen_entries >= LOCAL_STD_MAX_ENTRIES { return false }
+        seen_entries += 1u64
+        let .Ok(raw_st) = (try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)) else { return false }
+        let st = std.sys.stat_meta(raw_st)
+        match st.kind {
+            std.sys.FileKind.Dir => {
+                if blood.drive_core.is_dot_segment(name) { continue }
+                subdirs.push(move name)
+            }
+            std.sys.FileKind.File => {
+                if blood.drive_core.is_dot_segment(name) { continue }
+                if name == "package.blood" {
+                    if depth == 0u64 { continue }
+                    return false
+                }
+                if name == "workspace.blood" { return false }
+                if !blood.host.has_blood_source_ext(name) { continue }
+                let rel = "$dir_rel/$name"
+                if checkout_rel_fault(rel) is .Some { return false }
+                if !std_store_ships(rel) { continue }
+                if st.len > blood.drive_core.PKG_MANIFEST_MAX_BYTES
+                    || st.len > LOCAL_STD_MAX_BYTES - total_bytes
+                {
+                    return false
+                }
+                files.push(move name)
+            }
+            _ => return false
+        }
+    }
+    for name in files {
+        let rel = "$dir_rel/$name"
+        let .Some(bytes) = local_std_read_regular_at(dir.borrow_dir(), name) else { return false }
+        if bytes.len() > LOCAL_STD_MAX_BYTES - total_bytes { return false }
+        total_bytes += bytes.len()
+        entries.push((move rel, blood_core.input_digest(bytes.view_of())))
+    }
+    for name in subdirs {
+        let .Ok(child) = (try dir.open_dir_at_nofollow(name)) else { return false }
+        defer std.os.DirFd.close_quiet(move child)
+        let .Ok(cst) = (try child.borrow().fstat()) else { return false }
+        if !(std.sys.stat_meta(cst).kind is std.sys.FileKind.Dir) { return false }
+        let child_rel = "$dir_rel/$name"
+        if !local_std_walk_dir(
+            child, child_rel, depth + 1u64, mut seen_entries, mut total_bytes,
+            mut dent_buf, mut entries,
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+/// Compute the `source_tree` digest for `<root>/std`, or `.None` when the tree should be staged
+/// directly (unsupported host, incompatible manifest, symbolic link, non-regular entry, or error).
+priv fn local_std_source_tree(root: str) -> Option<blood_core.ContentDigest> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .None }
+    let .Ok(root_fd) = (try std.os.DirFd.open_dir(root)) else { return .None }
+    defer std.os.DirFd.close_quiet(move root_fd)
+    let .Ok(std_fd) = (try root_fd.open_dir_at_nofollow("std")) else { return .None }
+    defer std.os.DirFd.close_quiet(move std_fd)
+    let .Ok(std_st) = (try std_fd.borrow().fstat()) else { return .None }
+    if !(std.sys.stat_meta(std_st).kind is std.sys.FileKind.Dir) { return .None }
+    let .Some(pkg_bytes) = local_std_read_regular_at(std_fd.borrow_dir(), "package.blood") else {
+        return .None
+    }
+    if !local_std_manifest_compatible(pkg_bytes.view_of()) { return .None }
+    let pkg_digest = blood_core.input_digest(pkg_bytes.view_of())
+    let seen_entries: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let dent_buf = std.bytes.Bytes.zeroed(8192u64)
+    let entries: Vec<(str, blood_core.ContentDigest)> = []
+    if !local_std_walk_dir(
+        std_fd, "std", 0u64, mut seen_entries, mut total_bytes, mut dent_buf, mut entries,
+    ) {
+        return .None
+    }
+    if entries.len() == 0u64 { return .None }
+    .Some(std_source_tree_digest(pkg_digest, move entries))
+}
+
+priv fn local_std_rel_overlaps(rel: str) -> bool {
+    let folded = std.text.lower(rel)
+    folded == "std" || folded.starts_with("std/")
+}
+
+/// True when `rel_raw` is an existing checkout-relative directory or `.blood` file strictly outside
+/// `std/` whose canonical path matches `rel`.
+priv fn local_std_rel_is_non_std_entry(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    rel_raw: str,
+) -> bool needs { std.os.Libc } {
+    let want_dir = rel_raw.ends_with("/")
+    let rel = if want_dir {
+        std.text.strip_suffix(rel_raw, "/") ?? return false
+    } else {
+        rel_raw.clone()
+    }
+    if rel == "" || rel == "." || checkout_rel_fault(rel) is .Some { return false }
+    if local_std_rel_overlaps(rel) { return false }
+    let probe = cli_disk_for_rel(root, rel)
+    if want_dir || qv2_is_dir(mut disk, probe) {
+        return qv2_is_dir(mut disk, probe) && qv2_dir_rel_under_root(disk, root, probe) == .Some(rel)
+    }
+    if !blood.host.has_blood_source_ext(rel) { return false }
+    cli_disk_is_regular_file(disk, probe) && qv2_dir_rel_under_root(disk, root, probe) == .Some(rel)
+}
+
+priv fn local_std_targets_all_non_std(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    targets: [str],
+) -> bool needs { std.os.Libc } {
+    if targets.len() == 0u64 { return false }
+    let cwd = blood.drive_core.call_cwd() ?? "."
+    let base = k2_checkout_root_base(disk, root, cwd)
+    for raw in targets {
+        let key = k2_checkout_key(disk, root, base, cwd, raw)
+        if !local_std_rel_is_non_std_entry(mut disk, root, key) { return false }
+    }
+    true
+}
+
+/// Whether `cmd` may mount a matching shipped `std-store` in a workspace with local `std/`.
+/// Whole-workspace commands and commands selecting `std/` or its test files stay unmounted.
+priv fn local_std_can_mount_cmd(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    cmd: Command,
+) -> bool needs { std.os.Libc } {
+    match cmd {
+        .Build { entry, .. } => {
+            if entry == "" || entry == "." || entry.ends_with("/") || entry.ends_with("\\") {
+                return false
+            }
+            if blood.host.has_blood_source_ext(entry)
+                || entry.contains("/")
+                || entry.contains("\\")
+            {
+                return local_std_targets_all_non_std(mut disk, root, [entry.clone()])
+            }
+            let norm = normalize_raw_ident_path(entry)
+            let folded = std.text.lower(norm)
+            !(folded == "std" || norm.starts_with("std."))
+        }
+        .Check { names } => {
+            if names.len() == 0u64 { return false }
+            let .Ok(norm_cmd) = qv2_normalize_cmd(mut disk, root, cmd) else { return false }
+            let .Check { names: norm_names } = norm_cmd else { return false }
+            if norm_names.len() == 0u64 { return false }
+            for arg in norm_names {
+                let rel = qv2_target_for_disk(disk, root, arg)
+                if !local_std_rel_is_non_std_entry(mut disk, root, rel) { return false }
+            }
+            true
+        }
+        .Test { req } => {
+            if req.targets.len() == 0u64 || req.exact_targets.len() != 0u64 || req.failed {
+                return false
+            }
+            local_std_targets_all_non_std(mut disk, root, req.targets.view_of())
+        }
+        .Bench { req } => {
+            local_std_targets_all_non_std(mut disk, root, req.targets.view_of())
+        }
+        .Lint { targets, fix, dead, entries } => {
+            if dead || entries.len() != 0u64 || fix is .Some { return false }
+            local_std_targets_all_non_std(mut disk, root, targets.view_of())
+        }
+        _ => false
+    }
+}
+
+priv fn local_std_entry_present(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        .Some(true)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Some(false) } else { .None }
+    }
+}
+
+/// Classify `store_dir` as cold (absent or generation 0), backed (has a backing pin entry), or
+/// unbacked (generation > 0 without a backing pin, or unreadable so normal open handles it).
+priv fn local_std_store_state(store_dir: str) -> LocalStdStoreState needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        let anchor = try { blood.store_v2.disk_anchor(store_dir)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .NotFound { return .Cold }
+                return .Unbacked
+            }
+            blood.store_v2.DiskFault.Corrupt | blood.store_v2.DiskFault.Superseded
+            | blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit
+            | blood.store_v2.DiskFault.Unavailable => return .Unbacked
+        }
+        if anchor.fence.generation.value == 0u64 { return .Cold }
+        let .Some(has_seal) = local_std_entry_present("$store_dir/backing.seal") else {
+            return .Unbacked
+        }
+        let .Some(has_local) = local_std_entry_present("$store_dir/backing") else {
+            return .Unbacked
+        }
+        if has_seal || has_local { .Backed } else { .Unbacked }
+    }
+}
+
+/// Backing state of the store `cmd` opens under `db`, keeping existing unbacked stores at
+/// generation > 0 unmounted instead of replacing local `std/` rows.
+priv fn local_std_target_store_state(
+    db: str,
+    cmd: Command,
+    read_only: bool,
+) -> LocalStdStoreState needs { std.os.Libc } {
+    if db == "" { return .Cold }
+    let ws_store = k2_store_dir(db)
+    if !read_only && cmd is .Build { emit_ir: false, .. } && qv2_cache_mode() is .Incremental {
+        let triple = qv2_target_triple(cmd)
+        let target_root = qv2_target_cache_root(k2_cache_dir(db), triple)
+        let (_, use_image) = qv2_select_image_lane(
+            false, .Incremental, qv2_native(cmd, triple), Qv2RunOpts { build_resolved: true },
+        )
+        let sel_store = if use_image {
+            "$target_root/image/cursor"
+        } else {
+            "$target_root/build/cursor"
+        }
+        return match local_std_store_state(sel_store) {
+            .Unbacked => .Unbacked
+            .Backed => .Backed
+            .Cold => if !use_image && local_std_store_state(ws_store) is .Unbacked { .Unbacked } else { .Cold }
+        }
+    }
+    local_std_store_state(ws_store)
+}
+
+/// Resolve a candidate shipped `std-store` directory for a checkout that owns a local `std/`.
+/// Returns `.None` whenever the caller should stage local `std/` directly.
+priv fn local_std_candidate_dir(
+    mut disk: blood.drive_core.Disk,
+    db: str,
+    checkout_root: str,
+    std_root: str,
+    cmd: Command,
+    read_only: bool,
+) -> Option<str> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .None }
+    let env_override = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_STD_STORE") }
+    if env_override is .Some(value) {
+        let trimmed = value.trim()
+        if trimmed == "" || blood.drive_core.env_value_disabled(trimmed) { return .None }
+    }
+    let start = if checkout_root == "" { "." } else { checkout_root }
+    let .Some(root_key) = checkout_dir_key(disk, start) else { return .None }
+    let .Some(std_root_key) = checkout_dir_key(disk, std_root) else { return .None }
+    if root_key != std_root_key { return .None }
+    if !local_std_can_mount_cmd(mut disk, std_root, cmd) { return .None }
+    let state = local_std_target_store_state(db, cmd, read_only)
+    if state is .Unbacked { return .None }
+    // On a cold store, mount only when incremental snapshot pinning and stale-backing reset apply;
+    // already-backed stores still resolve `lib` so matching reads work and edits fail closed.
+    if state is .Cold && !admit_reset_env_allows() { return .None }
+    let std_dir = std.path.join_in(std.path.host_flavor(), std_root, "std")
+    let .Some(owner_root) = blood.drive_core.pkg_root_above(mut disk, std_dir) else { return .None }
+    let .Some(owner_key) = checkout_dir_key(disk, owner_root) else { return .None }
+    if owner_key != std_root_key { return .None }
+    let exe = if env_override is .Some {
+        Option<str>.None
+    } else {
+        blood.drive_core.self_image_path()
+    }
+    match (try resolve_std_store_with(mut disk, db, env_override, exe)) {
+        .Ok(found) => found
+        .Err(_) => .None
+    }
+}
+
+priv fn local_std_lib_pkg_ok(lib: QueryStd) -> bool {
+    if lib.packages.len() != 1u64 { return false }
+    let p = lib.packages[0]
+    p.id == blood.PackageId.of_root("std")
+        && p.trust is blood.PackageTrust.Std
+        && p.root == "std"
+        && p.name == "std"
+        && !p.allow_ffi
+        && !p.is_external
+        && p.entry == ""
+        && p.allow_ffi_deps.len() == 0u64
+        && p.deps.len() == 0u64
+        && p.test_deps.len() == 0u64
+}
+
+/// True when `lib` is a sealed, non-user-cache-aliased `std-store` whose `source_tree` matches
+/// `<std_root>/std`.
+priv fn local_std_lib_matches(lib: QueryStd, std_root: str) -> bool needs { std.os.Libc } {
+    if lib.source_tree.is_zero() || !local_std_lib_pkg_ok(lib) { return false }
+    if query_std_backing(lib).dir() is .None { return false }
+    let .Some(got) = local_std_source_tree(std_root) else { return false }
+    got == lib.source_tree
+}
+
+/// Load the backing `QueryStd` for `checkout_root` and `cmd`. Checkouts without a local
+/// `std/package.blood` keep the exact `resolve_std_store` contract; checkouts with a local `std/`
+/// mount a shipped `std-store` only when eligible and its `source_tree` matches, falling back to
+/// an empty `QueryStd` otherwise.
+priv fn load_std_for_checkout(
+    mut disk: blood.drive_core.Disk,
+    db: str,
+    checkout_root: str,
+    image: blood.Hash,
+    cmd: Command,
+    read_only: bool,
+) -> QueryStd needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    if !disk.is_system() { return QueryStd {} }
+    let .Some(std_root) = checkout_local_std_root(mut disk, checkout_root) else {
+        return match resolve_std_store(mut disk, db, checkout_root)? {
+            .Some(dir) => query_std(mut disk, dir, image)?
+            .None => QueryStd {}
+        }
+    }
+    let .Some(dir) = local_std_candidate_dir(mut disk, db, checkout_root, std_root, cmd, read_only) else {
+        return QueryStd {}
+    }
+    let loaded: Option<QueryStd> = try query_std(mut disk, dir, image)
+    let .Some(lib) = loaded else { return QueryStd {} }
+    if !local_std_lib_matches(lib, std_root) { return QueryStd {} }
+    lib.local_std_matched = true
+    lib
+}
+
+priv fn local_std_pkg_meta_compatible(p: blood.PkgMeta, std_pkg: blood.PkgMeta) -> bool {
+    p.id == std_pkg.id
+        && p.trust is blood.PackageTrust.Std
+        && p.root == "std"
+        && p.name == "std"
+        && !p.is_external
+        && !p.allow_ffi
+        && p.entry == ""
+        && (p.caps == 0u32 || p.caps == blood.drive_core.pkg_derived_caps())
+        && p.test_caps == 0u32
+        && p.allow_ffi_deps.len() == 0u64
+        && p.deps.len() == 0u64
+        && p.test_deps.len() == 0u64
+}
+
+/// Remove the verified local `std` package entry and its `std/` files (including `std/` test files,
+/// which are excluded when `local_std_can_mount_cmd` admits a command) from `program` so
+/// [[QueryStd.mount]] can install `lib.packages`. Leaves `program` untouched if any package or
+/// path under `std` does not match, so `QueryStd.mount` reports the collision.
+priv fn strip_matched_local_std(lib: QueryStd, mut program: blood.drive_core.PkgProgram) {
+    if !lib.local_std_matched || lib.source_tree.is_zero() || !local_std_lib_pkg_ok(lib) { return }
+    let std_pkg = lib.packages[0]
+    let saw_std = false
+    for p in program.pkgs {
+        if p.id == std_pkg.id {
+            if saw_std || !local_std_pkg_meta_compatible(p, std_pkg) { return }
+            saw_std = true
+        } else {
+            let folded = std.text.lower(p.root)
+            if p.name == "std"
+                || p.trust is blood.PackageTrust.Std
+                || folded == "std"
+                || blood.pkg_root_holds("std", folded)
+            {
+                return
+            }
+        }
+    }
+    if !saw_std { return }
+    match program.names.get_view(std_pkg.id) {
+        .Some(name) if name == "std" => ()
+        _ => return
+    }
+    let roots = ing_norm_pkg_roots(lib.packages)
+    for f in program.files {
+        if ing_pkg_holding_norm(roots, f.path) is .Some(_) {
+            if !f.path.starts_with("std/") || checkout_rel_fault(f.path) is .Some { return }
+            if std_store_ships(f.path) && f.is_test { return }
+        }
+    }
+    let old_files = std.mem.replace<Vec<blood.drive_core.ManifestFile>>(mut program.files, [])
+    let kept_files: Vec<blood.drive_core.ManifestFile> = Vec.with_capacity(old_files.len())
+    for f in move old_files {
+        if !f.path.starts_with("std/") { kept_files.push(move f) }
+    }
+    program.files = move kept_files
+    let old_pkgs = std.mem.replace<Vec<blood.PkgMeta>>(mut program.pkgs, [])
+    let kept_pkgs: Vec<blood.PkgMeta> = Vec.with_capacity(old_pkgs.len())
+    for p in move old_pkgs {
+        if p.id != std_pkg.id { kept_pkgs.push(move p) }
+    }
+    program.pkgs = move kept_pkgs
+    let _ = program.names.remove(std_pkg.id)
+}
