@@ -1166,33 +1166,18 @@ else
   printf 'FAIL workspace-manifest.sh streaming guard (rc=%s)\n' "$wm_rc" >&2
 fi
 
-# 29. Editing only compiler/drive/session/resident.blood selects daemon_tests and state_tests.
-init_repo r29
-put_file r29 compiler/drive/session/resident.blood 'fn resident() -> u32 { 1 }'
-put_file r29 compiler/drive/daemon/daemon_tests.blood 'test "d" {}'
-put_file r29 compiler/drive/daemon/state_tests.blood 'test "s" {}'
-commit_all r29 base
-put_file r29 compiler/drive/session/resident.blood 'fn resident() -> u32 { 2 }'
-commit_all r29 edit
-check_select r29 "resident.blood selects daemon_tests and state_tests" HEAD~1 HEAD 0 <<'EOF'
-compiler/drive/daemon/daemon_tests.blood
-compiler/drive/daemon/state_tests.blood
-EOF
-
-# 29b. Editing only compiler/drive/env_knobs.blood selects daemon, verdict, and differential suites.
+# 29b. Editing only compiler/drive/env_knobs.blood selects verdict and differential suites.
 init_repo r29_env_knobs
 put_file r29_env_knobs compiler/drive/env_knobs.blood 'fn env_knobs() -> u32 { 1 }'
-put_file r29_env_knobs compiler/drive/daemon/daemon_tests.blood 'test "d" {}'
 put_file r29_env_knobs compiler/drive/test_run/verdicts_tests.blood 'test "v" {}'
 put_file r29_env_knobs compiler/drive/build/ref_swap_tests.blood 'test "rs" {}'
 put_file r29_env_knobs compiler/drive/build/incremental_diff_tests.blood 'test "id" {}'
 commit_all r29_env_knobs base
 put_file r29_env_knobs compiler/drive/env_knobs.blood 'fn env_knobs() -> u32 { 2 }'
 commit_all r29_env_knobs edit
-check_select r29_env_knobs "env_knobs.blood selects daemon, verdicts, ref_swap, and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
+check_select r29_env_knobs "env_knobs.blood selects verdicts, ref_swap, and incremental_diff" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/build/incremental_diff_tests.blood
 compiler/drive/build/ref_swap_tests.blood
-compiler/drive/daemon/daemon_tests.blood
 compiler/drive/test_run/verdicts_tests.blood
 EOF
 
