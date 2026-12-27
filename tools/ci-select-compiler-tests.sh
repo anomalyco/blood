@@ -607,6 +607,7 @@ while IFS= read -r f; do
       ;;
     std/sys/process.blood) pick "std/sys_host_tests.blood" ;;
     std/json/schema.blood) pick "std/json/derive_runtime_tests.blood" ;;
+    std/sim/net.blood) pick "std/sim/net_edge_tests.blood" ;;
     std/meta.blood) pick "compiler/eval/derive_meta_tests.blood"; pick "compiler/eval/reflect_tests.blood" ;;
     std/meta/builder.blood) pick "compiler/eval/interp_host_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
