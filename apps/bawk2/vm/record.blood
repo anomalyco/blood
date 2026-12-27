@@ -5,12 +5,21 @@ namespace bawk2;
 // Record & Field Mutation + Special Variables
 // ============================================================================
 
+/// Returns `true` when `Vm.before_record_clobber(false)` and `vm_set_field`'s
+/// eager regex-`FS` split are both no-ops for an in-bounds field mutation.
+@inline
+priv fn field_clobber_ready(vm: Vm) -> bool {
+    vm.live_rec_spans == 0 && vm.streams.stdout.pending_len == 0 && !vm_fs_is_regex(vm.rec.saved_fs)
+}
+
 /// Single pre-clobber barrier executed before any record backing-byte or field mutation:
 /// 1. Ensures regex lazy splitting finishes if `rec0_dirty` and `saved_fs` is a regex.
 /// 2. Pins every `RecSpan` across all active `v_regs` (O(1) skip when `live_rec_spans == 0`).
 /// 3. Flushes any pending borrowed stdout slice from `reader.buf`.
 /// 4. If `detach_rec0` and `!rec.is_owned`, copies `$0` into `rec.owned_rec`.
+/// Keep `field_clobber_ready` in sync when adding any step that runs with `detach_rec0 == false`.
 pub fn Vm.before_record_clobber(mut vm: Vm, detach_rec0: bool) fails { RuntimeError } {
+    if !detach_rec0 && field_clobber_ready(vm) { return }
     vm_ensure_regex_split_if_dirty(mut vm)
     if vm.live_rec_spans > 0 {
         vm_pin_all_vregs(mut vm)?
@@ -52,6 +61,40 @@ priv fn vm_finish_owned_rec(mut vm: Vm, old_fs: FsSnap, is_empty: bool, is_strnu
     vm_finish_rec_replace(mut vm, old_fs)
 }
 
+/// Stores an already-owned non-`RecSpan` `Val` into existing 0-based field slot `fidx`
+/// and marks `$0` dirty. Caller must ensure `fidx < vm.rec.fields.len()`, satisfy
+/// `before_record_clobber(false)` and any regex-`FS` split, and clear `nf_ov` if set.
+@inline
+priv fn store_field_owned(mut vm: Vm, fidx: u64, owned: Val) {
+    let fr: FieldRef = vm.rec.fields[fidx]
+    if fr.is_modified() {
+        replace_slot(mut vm.str_pool, mut vm.rec.mod_fields[fr.mod_idx().to_u64()], owned)
+    } else {
+        let midx: u32 = vm.rec.mod_fields.len().to_u32()
+        vm.rec.mod_fields.push(owned)
+        vm.rec.mod_count += 1
+        vm.rec.fields[fidx] = FieldRef.modified(midx)
+    }
+    vm.rec.rec0_dirty = true
+    vm.rec.last_hash_val = 0
+    vm.rec.rec0_strnum = false
+    vm.rec.rec0_val = .None
+}
+
+/// Runs `Vm.before_record_clobber(false)`, stores `owned` into field `k` (`0` = `$0`),
+/// and always releases the caller's ownership of `owned` (including on failure).
+priv fn commit_field_owned(mut vm: Vm, k: u32, owned: Val) fails { RuntimeError } {
+    let res: Result<(), RuntimeError> = try {
+        vm.before_record_clobber(false)?
+        vm_set_field(mut vm, k, owned)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    vm_clear_val_slot(mut vm.str_pool, owned)
+    if res is .Err(e) { fail e }
+}
+
 /// Assigns field `k` (`0` = `$0`, `1..=MAX_FIELD_INDEX`) from a non-`RecSpan` `Val` (borrows `val`).
 priv fn vm_set_field(mut vm: Vm, k: u32, val: Val) fails { RuntimeError } {
     if k == 0u32 {
@@ -83,19 +126,7 @@ priv fn vm_set_field(mut vm: Vm, k: u32, val: Val) fails { RuntimeError } {
     }
     let fidx: u64 = need - 1
     let copied: Val = copy_slot(mut vm.str_pool, val)
-    let fr: FieldRef = vm.rec.fields[fidx]
-    if fr.is_modified() {
-        replace_slot(mut vm.str_pool, mut vm.rec.mod_fields[fr.mod_idx().to_u64()], copied)
-    } else {
-        let midx: u32 = vm.rec.mod_fields.len().to_u32()
-        vm.rec.mod_fields.push(copied)
-        vm.rec.mod_count += 1
-        vm.rec.fields[fidx] = FieldRef.modified(midx)
-    }
-    vm.rec.rec0_dirty = true
-    vm.rec.last_hash_val = 0u64
-    vm.rec.rec0_strnum = false
-    vm.rec.rec0_val = Option.None
+    store_field_owned(mut vm, fidx, copied)
     if (vm.ov_mask & 4u8) != 0u8 {
         vm_drop_opt_val(mut vm.str_pool, mut vm.nf_ov)
         vm.ov_mask = vm.ov_mask & 0xfbu8
@@ -162,28 +193,74 @@ priv fn vm_get_special_i64(mut vm: Vm, sv: SpecialVar) -> i64 fails { RuntimeErr
     }
 }
 
+@inline
+priv fn require_special_var(tag: u32) -> SpecialVar fails { RuntimeError } {
+    match SpecialVar.from_u8_tag(tag.to_u8()) {
+        .Some(sv) => sv,
+        .None => fail RuntimeError { msg: "invalid special variable tag" },
+    }
+}
+
+/// Stores `owned` into special variable `sv` and always releases the caller's ownership of `owned`.
+priv fn commit_special_owned(mut vm: Vm, sv: SpecialVar, owned: Val) fails { RuntimeError } {
+    let res: Result<(), RuntimeError> = try vm_set_special_val(mut vm, sv, owned)
+    vm_clear_val_slot(mut vm.str_pool, owned)
+    if res is .Err(e) { fail e }
+}
+
+@inline
+priv fn replace_bytes_from(mut dst: std.bytes.Bytes, src: [u8]) {
+    dst.clear()
+    if src.len() > 0 { dst.push_bytes(src) }
+}
+
 /// Assigns a special variable from a materialized (non-`RecSpan`) `Val` (borrows `val`).
 priv fn vm_set_special_val(mut vm: Vm, sv: SpecialVar, val: Val) fails { RuntimeError } {
-    let is_num_only: bool = val.is_numeric_only()
-    let ov_new: Option<Val> = if is_num_only { .None } else { .Some(copy_slot(mut vm.str_pool, val)) }
+    if sv is .Filename | .Fs | .Rs | .Ofs | .Ors | .Ofmt | .Convfmt | .Subsep {
+        if (sv is .Ofs | .Convfmt) && vm.rec.rec0_dirty { vm_ensure_rec0_ready(mut vm) }
+        let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
+        vm_val_to_bytes_into(mut vm, val, mut tmp)
+        if sv is .Filename {
+            let id_res: Result<StrId, RuntimeError> = try vm.str_pool.alloc_bytes(tmp.view_of())
+            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
+            match move id_res {
+                .Ok(id) => replace_slot(mut vm.str_pool, mut vm.filename, Val.str_val(id)),
+                .Err(e) => fail e,
+            }
+            return
+        }
+        let src: [u8] = tmp.view_of()
+        match sv {
+            .Fs => vm.set_fs(src),
+            .Rs => {
+                let was_empty: bool = vm.rs.is_empty()
+                replace_bytes_from(mut vm.rs, src)
+                if was_empty != vm.rs.is_empty() { vm.fs_dirty = true }
+            },
+            .Ofs => replace_bytes_from(mut vm.ofs, src),
+            .Ors => replace_bytes_from(mut vm.ors, src),
+            .Ofmt => replace_bytes_from(mut vm.ofmt, src),
+            .Convfmt => replace_bytes_from(mut vm.convfmt, src),
+            .Subsep => replace_bytes_from(mut vm.subsep, src),
+            .Filename | .Nf | .Nr | .Fnr | .Rstart | .Rlength | .Argc => (),
+        }
+        let _ = std.mem.replace(mut vm.scratch_a, move tmp)
+        return
+    }
+    let num: f64 = val_to_num(val, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+    let fnf: f64 = if sv is .Nf {
+        let t: f64 = num.trunc()
+        if num.is_nan() || !num.is_finite() || t < 0.0 || t > MAX_FIELD_INDEX.to_f64() {
+            fail RuntimeError { msg: "NF set to negative or out of range value" }
+        }
+        vm.before_record_clobber(false)?
+        t
+    } else {
+        0.0
+    }
+    let ov_new: Option<Val> = if val.is_numeric_only() { .None } else { .Some(copy_slot(mut vm.str_pool, val)) }
     match sv {
         .Nf => {
-            let raw_n: f64 = val_to_num(val, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
-            let fnf: f64 = raw_n.trunc()
-            if raw_n.is_nan() || !raw_n.is_finite() || fnf < 0.0 || fnf > MAX_FIELD_INDEX.to_f64() {
-                vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-                fail RuntimeError { msg: "NF set to negative or out of range value" }
-            }
-            let brc_res: Result<(), RuntimeError> = try {
-                vm.before_record_clobber(false)?
-                .Ok(())
-            } catch {
-                e => .Err(e),
-            }
-            if brc_res is .Err(e) {
-                vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-                fail e
-            }
             vm.rec.ensure_field(std.u32.MAX, vm.reader.buf.view_of(), mut vm.re_cache, vm.enc)
             let target: u64 = fnf.to_u64()
             let cur: u64 = vm.rec.fields.len()
@@ -209,103 +286,28 @@ priv fn vm_set_special_val(mut vm: Vm, sv: SpecialVar, val: Val) fails { Runtime
             if vm.nf_ov is .Some(_) { vm.ov_mask = vm.ov_mask | 4u8 } else { vm.ov_mask = vm.ov_mask & 0xfbu8 }
         },
         .Nr => {
-            vm.nr = vm_f64_to_i64(val_to_num(val, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of()))
+            vm.nr = vm_f64_to_i64(num)
             vm_set_opt_val(mut vm.str_pool, mut vm.nr_ov, ov_new)
-            if vm.nr_ov is .Some(_) { vm.ov_mask = vm.ov_mask | 1u8 } else { vm.ov_mask = vm.ov_mask & 0xfeu8 }
+            if vm.nr_ov is .Some(_) { vm.ov_mask = vm.ov_mask | 1 } else { vm.ov_mask = vm.ov_mask & 0xfe }
         },
         .Fnr => {
-            vm.fnr = vm_f64_to_i64(val_to_num(val, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of()))
+            vm.fnr = vm_f64_to_i64(num)
             vm_set_opt_val(mut vm.str_pool, mut vm.fnr_ov, ov_new)
-            if vm.fnr_ov is .Some(_) { vm.ov_mask = vm.ov_mask | 2u8 } else { vm.ov_mask = vm.ov_mask & 0xfdu8 }
+            if vm.fnr_ov is .Some(_) { vm.ov_mask = vm.ov_mask | 2 } else { vm.ov_mask = vm.ov_mask & 0xfd }
         },
         .Rstart => {
-            vm.rstart = val_to_num(val, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+            vm.rstart = num
             vm_set_opt_val(mut vm.str_pool, mut vm.rstart_ov, ov_new)
         },
         .Rlength => {
-            vm.rlength = val_to_num(val, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+            vm.rlength = num
             vm_set_opt_val(mut vm.str_pool, mut vm.rlength_ov, ov_new)
         },
         .Argc => {
-            vm.argc = val_to_num(val, vm.str_pool, vm.prog.str_blob.view_of(), vm.prog.str_spans.view_of())
+            vm.argc = num
             vm_set_opt_val(mut vm.str_pool, mut vm.argc_ov, ov_new)
         },
-        .Filename => {
-            vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-            let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
-            vm_val_to_bytes_into(mut vm, val, mut tmp)
-            let id_res: Result<StrId, RuntimeError> = try {
-                .Ok(vm.str_pool.alloc_bytes(tmp.view_of())?)
-            } catch {
-                e => .Err(e),
-            }
-            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
-            match id_res {
-                .Ok(id) => replace_slot(mut vm.str_pool, mut vm.filename, Val.str_val(id)),
-                .Err(e) => fail e,
-            }
-        },
-        .Fs => {
-            vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-            let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
-            vm_val_to_bytes_into(mut vm, val, mut tmp)
-            vm.fs.clear()
-            if !tmp.is_empty() { vm.fs.push_bytes(tmp.view_of()) }
-            vm.fs_dirty = true
-            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
-        },
-        .Rs => {
-            vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-            let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
-            vm_val_to_bytes_into(mut vm, val, mut tmp)
-            let was_empty: bool = vm.rs.len() == 0
-            vm.rs.clear()
-            if !tmp.is_empty() { vm.rs.push_bytes(tmp.view_of()) }
-            if was_empty != (vm.rs.len() == 0) { vm.fs_dirty = true }
-            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
-        },
-        .Ofs => {
-            vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-            if vm.rec.rec0_dirty { vm_ensure_rec0_ready(mut vm) }
-            let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
-            vm_val_to_bytes_into(mut vm, val, mut tmp)
-            vm.ofs.clear()
-            if !tmp.is_empty() { vm.ofs.push_bytes(tmp.view_of()) }
-            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
-        },
-        .Ors => {
-            vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-            let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
-            vm_val_to_bytes_into(mut vm, val, mut tmp)
-            vm.ors.clear()
-            if !tmp.is_empty() { vm.ors.push_bytes(tmp.view_of()) }
-            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
-        },
-        .Ofmt => {
-            vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-            let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
-            vm_val_to_bytes_into(mut vm, val, mut tmp)
-            vm.ofmt.clear()
-            if !tmp.is_empty() { vm.ofmt.push_bytes(tmp.view_of()) }
-            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
-        },
-        .Convfmt => {
-            vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-            if vm.rec.rec0_dirty { vm_ensure_rec0_ready(mut vm) }
-            let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
-            vm_val_to_bytes_into(mut vm, val, mut tmp)
-            vm.convfmt.clear()
-            if !tmp.is_empty() { vm.convfmt.push_bytes(tmp.view_of()) }
-            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
-        },
-        .Subsep => {
-            vm_drop_opt_val(mut vm.str_pool, mut ov_new)
-            let tmp: std.bytes.Bytes = std.mem.replace(mut vm.scratch_a, std.bytes.Bytes.new())
-            vm_val_to_bytes_into(mut vm, val, mut tmp)
-            vm.subsep.clear()
-            if !tmp.is_empty() { vm.subsep.push_bytes(tmp.view_of()) }
-            let _ = std.mem.replace(mut vm.scratch_a, move tmp)
-        },
+        .Filename | .Fs | .Rs | .Ofs | .Ors | .Ofmt | .Convfmt | .Subsep => (),
     }
 }
 
@@ -342,8 +344,7 @@ pub fn Vm.init_cli_args(mut vm: Vm, prog_name: [u8], move operands: Vec<std.byte
 
 /// Sets `FS` directly (used by CLI `-F` before `-v` and `BEGIN`).
 pub fn Vm.set_fs(mut vm: Vm, fs_bytes: [u8]) {
-    vm.fs.clear()
-    if fs_bytes.len > 0 { vm.fs.push_bytes(fs_bytes) }
+    replace_bytes_from(mut vm.fs, fs_bytes)
     vm.fs_dirty = true
 }
 
@@ -364,17 +365,8 @@ pub fn Vm.assign_named_var(mut vm: Vm, name_bytes: [u8], raw_val: [u8]) fails { 
     let unesc: std.bytes.Bytes = unescape_awk_bytes(raw_val, true)
     let val: Val = materialize_bytes(mut vm.str_pool, unesc.view_of(), true)?
     if classify_special_var(name) is .Some(sv) {
-        let res: Result<(), RuntimeError> = try {
-            vm_set_special_val(mut vm, sv, val)?;
-            .Ok(())
-        } catch {
-            e => .Err(e),
-        }
-        vm_clear_val_slot(mut vm.str_pool, val)
-        match res {
-            .Ok(_) => return,
-            .Err(e) => fail e,
-        }
+        commit_special_owned(mut vm, sv, val)?
+        return
     }
     for gi in 0..vm.prog.global_names.len() {
         if vm.prog.global_names[gi] == name {

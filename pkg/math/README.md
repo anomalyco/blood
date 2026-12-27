@@ -1,8 +1,8 @@
 # math
 
 Pure-Blood 2D/3D vectors, column-major matrices, Hamilton quaternions, affine transforms, and 3D geometry primitives.
-`caps: []`, zero dependencies beyond `std`, zero FFI, zero `unsafe`, and every function carries
-`@budget(max_heap_allocs: 0)`.
+`caps: []`, zero dependencies beyond `std`, zero FFI, zero `unsafe`, and allocation-free
+(verified with `@budget(max_heap_allocs: 0)` test wrappers in `math_tests.blood` and `geom_tests.blood`).
 
 ## Conventions
 
@@ -24,10 +24,10 @@ Pure-Blood 2D/3D vectors, column-major matrices, Hamilton quaternions, affine tr
   `mul(rhs)` for component-wise vector, matrix, quaternion or transform multiply.
 - **Layout:** Every struct is tightly packed `@repr(C)` (`Vec3` is 12 bytes) and `@derive(Eq, Copy)`.
 - **Normalization stability:** `try_normalize` and `normalize_or_zero` (plus `Quat.normalize_or_identity`
-  and quaternion rotation/matrix conversions) use max-component scaling and full-component finiteness
+  and quaternion matrix conversions) use max-component scaling and full-component finiteness
   checks so extreme finite magnitudes (down to subnormals and up to float max) normalize without
   overflow or underflow, while zero and non-finite inputs (including mixed NaN and finite lanes)
-  return `.None` / zero / identity cleanly.
+  return `.None` / zero / identity cleanly (`Quat.mul_vec3` uses `sqrt`-free `f64` intermediates).
 - **Clip-space projections:** Always named explicitly:
   - `perspective_rh_zo`, `orthographic_rh_zo`: depth `[0, 1]` (Metal, Vulkan, WebGPU, DX12).
   - `perspective_rh_no`, `orthographic_rh_no`: depth `[-1, 1]` (OpenGL).
