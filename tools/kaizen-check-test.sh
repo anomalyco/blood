@@ -102,30 +102,20 @@ expect_fail_grep_not() { # name present absent [extra-args...]
 
 # 1. Clean empty repo without ratchet file passes.
 new_repo
-expect_ok_grep "empty repo passes" "ok   folder shape (0 dir(s) >60, 0 prefix family(s) pinned)" --strict
+expect_ok_grep "empty repo passes" "ok   folder shape (0 prefix family(s) pinned)" --strict
 
-# 2. Exactly 40 loose files (no underscores) passes with no warning.
+# 2. >60 loose files (no underscores) passes with no warning or failure (no folder breadth cap).
 new_repo
-add_files "$repo" "pkg/foo" 40 "item"
-expect_ok "40 files passes without error" --strict
+add_files "$repo" "pkg/wide" 65 "item"
+expect_ok "65 distinct loose files passes without error" --strict
 if grep -qF "warn folder breadth" "$out"; then
-    no "40 files should not warn"
+    no "65 files should not emit breadth warning"
 else
-    ok "40 files prints no breadth warning"
+    ok "65 files prints no breadth warning"
 fi
 
-# 3. 41-60 files prints a non-fatal warning and still passes --strict.
+# 3. Excluded test/manifest/subdir files do not create prefix families.
 new_repo
-add_files "$repo" "pkg/foo" 41 "item"
-expect_ok_grep "41 files warns and passes --strict" "warn folder breadth 41-60 (1 dir(s)): pkg/foo (41)" --strict
-
-new_repo
-add_files "$repo" "pkg/foo" 60 "item"
-expect_ok_grep "60 files warns and passes --strict" "pkg/foo (60)" --strict
-
-# 4. Excluded test/manifest/subdir files do not inflate breadth or create prefix families.
-new_repo
-add_files "$repo" "pkg/foo" 40 "item"
 mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples" "$repo/pkg/foo/refusals"
 : > "$repo/workspace.blood"
 : > "$repo/pkg/foo/package.blood"
@@ -138,39 +128,7 @@ mkdir -p "$repo/pkg/foo/tests" "$repo/pkg/foo/std_tests" "$repo/pkg/foo/examples
 : > "$repo/pkg/foo/examples/x_3.blood"
 : > "$repo/pkg/foo/refusals/x_4.blood"
 git -C "$repo" add pkg/foo
-expect_ok "excluded files do not trigger breadth or prefix" --strict
-if grep -qF "warn folder breadth" "$out"; then
-    no "excluded files should not trigger breadth warning"
-else
-    ok "excluded files stay out of 41-60 warning"
-fi
-
-# 5. 61 files without ratchet fails; pinned at 61 passes; growing to 62 fails; shrinking to 60 warns stale.
-new_repo
-add_files "$repo" "pkg/big" 61 "item"
-expect_fail_grep "61 files unlisted fails" "breadth  pkg/big: 61 loose non-test .blood files (cap 60, unlisted)" --strict
-mkdir -p "$repo/tools"
-printf 'breadth\tpkg/big\t-\t61\t# expires: 2027-01-10\n' > "$repo/tools/folder-shape-ratchet.tsv"
-git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_ok "61 files pinned with inline comment passes" --strict
-: > "$repo/pkg/big/item62.blood"
-git -C "$repo" add pkg/big/item62.blood
-expect_fail_grep "62 files exceeds cap 61" "breadth  pkg/big: 62 loose non-test .blood files (cap 61, +1)" --strict
-git -C "$repo" rm -qf pkg/big/item62.blood pkg/big/item61.blood
-expect_ok_grep "60 files with cap 61 warns stale" "breadth  pkg/big: now 60 (<= 60; delete cap 61)" --strict
-if grep -qF "warn stale folder-shape ratchet (1 entry(s))" "$out"; then
-    ok "60 files with cap 61 prints stale warn heading"
-else
-    no "60 files with cap 61 missing stale warn heading"
-fi
-
-# 6. Shrinking 63 -> 62 with cap 63 warns stale and asks to lower to 62.
-new_repo
-add_files "$repo" "pkg/big" 62 "item"
-mkdir -p "$repo/tools"
-printf 'breadth\tpkg/big\t-\t63\n' > "$repo/tools/folder-shape-ratchet.tsv"
-git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_ok_grep "62 files with cap 63 warns stale" "breadth  pkg/big: 62 loose non-test .blood files (cap 63 -> lower to 62)" --strict
+expect_ok "excluded files do not trigger prefix family" --strict
 
 # 7. Prefix family: 2 p_* passes; 3 p_* fails; single-char prefix ignored; trailing underscore ignored.
 new_repo
@@ -250,9 +208,9 @@ printf 'prefix\tpkg/b\tfoo\t3\nprefix\tpkg/a\tfoo\t3\n' > "$repo/tools/folder-sh
 git -C "$repo" add tools/folder-shape-ratchet.tsv
 expect_fail_grep "unsorted rows rejected" "out of LC_ALL=C sort order" --strict
 
-printf 'breadth\tpkg/a\t-\t60\n' > "$repo/tools/folder-shape-ratchet.tsv"
+printf 'breadth\tpkg/a\t-\t65\n' > "$repo/tools/folder-shape-ratchet.tsv"
 git -C "$repo" add tools/folder-shape-ratchet.tsv
-expect_fail_grep "breadth cap <= 60 rejected" "breadth cap must be > 60" --strict
+expect_fail_grep "breadth kind rejected" "unknown kind 'breadth' (want prefix)" --strict
 
 printf 'prefix\tpkg/a\tfoo_bar\t3\n' > "$repo/tools/folder-shape-ratchet.tsv"
 git -C "$repo" add tools/folder-shape-ratchet.tsv
