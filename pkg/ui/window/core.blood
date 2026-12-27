@@ -154,6 +154,18 @@ priv struct RunMotion {
     auto_loose: bool = false
 }
 
+/// Sentinel stored in `ShellCore.image_invalid_seq` / `image_invalid_overflow` until the next
+/// observed `Shown.commit_seq` resolves the invalidation cutoff.
+priv const IMAGE_INVALID_PENDING: u64 = std.u64.MAX - 1
+
+/// Sentinel stored in `ShellCore.image_invalid_seq` for a released tracked slot until a later
+/// `Window.upload_image` or `Window.replace_image` reuses it.
+priv const IMAGE_INVALID_RELEASED: u64 = std.u64.MAX
+
+/// Upper bound on per-slot tracking in `ShellCore.image_invalid_seq` (covers all native backends
+/// and grows lazily on upload; larger synthetic slot IDs fall back to `image_invalid_overflow`).
+priv const MAX_TRACKED_IMAGE_SLOTS: u64 = 65_536
+
 pub struct ShellCore {
     priv handle: u64
     theme: ui.tokens.Theme
@@ -189,6 +201,21 @@ pub struct ShellCore {
     priv has_auto_loose: bool = false
     /// True while `sync_moving_run_loose` has stamped `1.0` into `fb.runs` awaiting `restore_auto_loose`.
     priv loose_applied: bool = false
+    /// `Shown.scene_id` owning `last_commit_seq` and the current invalidation watermarks
+    /// (`.None` before the first observed frame; `.Some(0)` for standalone `Shown` buffers).
+    priv last_scene_id: Option<u64> = .None
+    /// Highest `Shown.commit_seq` observed for `last_scene_id`.
+    priv last_commit_seq: u64 = 0
+    /// Per-slot (`ImageId.raw - 1`) ghost-image invalidation watermark; snapshots with
+    /// `commit_seq <= entry` are skipped when `entry > 0`.
+    priv image_invalid_seq: Vec<u64> = []
+    /// Conservative invalidation watermark for slots at or beyond `image_invalid_seq.len()`.
+    priv image_invalid_overflow: u64 = 0
+    /// True while any entry in `image_invalid_seq` or `image_invalid_overflow` is pending.
+    priv image_invalid_pending: bool = false
+    /// Sticky once any image write, release, or host adoption occurs so scene switches without
+    /// invalidations keep valid ghosts while `A -> 0 -> A` after an invalidation cannot resurrect.
+    priv any_image_invalidated: bool = false
 }
 
 /// Constructs a headless `ShellCore` (`handle == 0`). Live non-zero handles are only minted
@@ -231,6 +258,7 @@ pub fn ShellCore.adopt_host(handle: u64, theme: ui.tokens.Theme) -> ui.engine.Sh
     let core = ui.engine.ShellCore.new(0u64, theme)
     core.handle = adopted
     if adopted != 0u64 { core.gpu.plan.device_gen = adopted }
+    if adopted != 0 { core_note_host_adopted(mut core) }
     core
 }
 
@@ -276,8 +304,11 @@ pub fn ShellCore.encode(mut c: ui.engine.ShellCore, decl: ui.engine.Decl, shown:
         c.ime_cursor = shown.ime_cursor
         c.ime_dirty = true
     }
+    resolve_image_invalidations(mut c, shown.scene_id, shown.commit_seq, true)
     c.fb.ensure_for(decl, shown)
-    ui.engine.encode_gpu(decl, shown, c.theme, mut c.fb)
+    encode_gpu_filtered(
+        decl, shown, c.theme, c.image_invalid_seq.view_of(), c.image_invalid_overflow, mut c.fb,
+    )
     ui.engine.grow_vec(mut c.last_runs, c.fb.runs.cap())
     c.runs_fresh = true
     c.loose_applied = false
@@ -309,7 +340,175 @@ pub fn ShellCore.has_pending_submit(c: ui.engine.ShellCore) -> bool { c.pending_
 @budget(max_heap_allocs: 0)
 pub fn ShellCore.has_pending_offscreen(c: ui.engine.ShellCore) -> bool { c.pending_offscreen.pending }
 
+/// Drops already-encoded ghost `ImageInst` entries naming `id` from `c.fb.images` in place without
+/// allocating, leaving live images (`0..ghost_images_from`) and any caller-appended tail intact.
+priv fn scrub_encoded_ghost_image(mut c: ShellCore, id: ui.ImageId) {
+    let total = c.fb.images.len()
+    let start = std.num.min<u64>(c.fb.ghost_images_from, total)
+    let end = std.num.min<u64>(c.fb.ghost_images_end, total)
+    if start >= end {
+        c.fb.ghost_images_from = 0
+        c.fb.ghost_images_end = 0
+        return
+    }
+    let raw = id.raw
+    let dst = start
+    for src in start..end {
+        let inst = c.fb.images[src]
+        if inst.image != raw {
+            if dst != src { c.fb.images[dst] = inst }
+            dst += 1
+        }
+    }
+    if dst == end {
+        c.fb.ghost_images_end = end
+        return
+    }
+    let new_end = dst
+    for src in end..total {
+        c.fb.images[dst] = c.fb.images[src]
+        dst += 1
+    }
+    c.fb.images.truncate(dst)
+    if new_end <= start {
+        c.fb.ghost_images_from = 0
+        c.fb.ghost_images_end = 0
+    } else {
+        c.fb.ghost_images_end = new_end
+    }
+}
+
+/// Conservatively invalidates all pre-adoption ghost image snapshots on a freshly adopted host,
+/// since prior release/replace watermarks belonged to the detached `ShellCore`.
+priv fn core_note_host_adopted(mut c: ShellCore) {
+    c.image_invalid_overflow = IMAGE_INVALID_PENDING
+    c.image_invalid_pending = true
+    c.any_image_invalidated = true
+}
+
+/// Marks tracked slot `id` released (pinned until reused) and scrubs queued ghosts without
+/// allocating; untracked slots (bypassing `Window.upload_image` or beyond
+/// `MAX_TRACKED_IMAGE_SLOTS`) mark `image_invalid_overflow` pending.
+priv fn core_note_image_release(mut c: ShellCore, id: ui.ImageId) {
+    if id.is_none() || id.is_external() { return }
+    let idx = id.raw.to_u64() - 1
+    if idx < c.image_invalid_seq.len() {
+        c.image_invalid_seq[idx] = IMAGE_INVALID_RELEASED
+    } else {
+        c.image_invalid_overflow = IMAGE_INVALID_PENDING
+        c.image_invalid_pending = true
+    }
+    c.any_image_invalidated = true
+    scrub_encoded_ghost_image(mut c, id)
+}
+
+/// Grows per-slot tracking up to `id` (bounded by `MAX_TRACKED_IMAGE_SLOTS`, seeding new entries
+/// from `image_invalid_overflow`), marks `id` pending invalidation, and scrubs queued ghosts.
+priv fn core_track_and_invalidate_image(mut c: ShellCore, id: ui.ImageId) {
+    let idx = id.raw.to_u64() - 1
+    if idx < MAX_TRACKED_IMAGE_SLOTS {
+        if idx >= c.image_invalid_seq.len() {
+            let fill = c.image_invalid_overflow
+            c.image_invalid_seq.reserve(idx + 1 - c.image_invalid_seq.len())
+            while c.image_invalid_seq.len() <= idx {
+                c.image_invalid_seq.push(fill)
+            }
+        }
+        c.image_invalid_seq[idx] = IMAGE_INVALID_PENDING
+    } else {
+        c.image_invalid_overflow = IMAGE_INVALID_PENDING
+    }
+    c.image_invalid_pending = true
+    c.any_image_invalidated = true
+    scrub_encoded_ghost_image(mut c, id)
+}
+
+/// Records a completed `Window.upload_image` / `Window.replace_image` call; failed writes
+/// (`out.is_none()`) leave existing ghost image snapshots and queued frames intact.
+priv fn core_note_image_write(mut c: ShellCore, prev_id: ui.ImageId, out: ui.ImageId) {
+    if out.is_none() { return }
+    if !prev_id.is_none() && !prev_id.is_external() {
+        core_track_and_invalidate_image(mut c, prev_id)
+    }
+    if !out.is_external() && out != prev_id {
+        core_track_and_invalidate_image(mut c, out)
+    }
+}
+
+/// Resolves pending slot invalidations for `scene_id` and advances `last_commit_seq`.
+/// `Backend.present` passes `include_current = false` (the commit just ran after any pending
+/// release/replace/upload, so its live images stay valid); direct `ShellCore.encode` passes `true`
+/// so marks recorded after an already-committed frame (including host adoption) invalidate it too.
+priv fn resolve_image_invalidations(
+    mut c: ShellCore,
+    scene_id: u64,
+    commit_seq: u64,
+    include_current: bool,
+) {
+    let switched = match c.last_scene_id {
+        .None => false
+        .Some(prev) => prev != scene_id || scene_id == 0
+    }
+    if c.last_scene_id is .None || switched {
+        c.last_scene_id = .Some(scene_id)
+        c.last_commit_seq = 0
+        if switched && c.any_image_invalidated {
+            // Each Scene has its own commit_seq clock (and standalone `scene_id == 0` buffers
+            // cannot be told apart); drop ghosts predating the handoff while keeping released
+            // tracked slots pinned until reused.
+            for i in 0..c.image_invalid_seq.len() {
+                if c.image_invalid_seq[i] != IMAGE_INVALID_RELEASED {
+                    c.image_invalid_seq[i] = IMAGE_INVALID_PENDING
+                }
+            }
+            c.image_invalid_overflow = IMAGE_INVALID_PENDING
+            c.image_invalid_pending = true
+        }
+    }
+    if c.image_invalid_pending {
+        let bound = if include_current {
+            commit_seq
+        } else if commit_seq > 0 {
+            commit_seq - 1
+        } else {
+            0
+        }
+        let cutoff = std.num.min<u64>(std.num.max<u64>(c.last_commit_seq, bound), MAX_COMMIT_SEQ)
+        for i in 0..c.image_invalid_seq.len() {
+            if c.image_invalid_seq[i] == IMAGE_INVALID_PENDING {
+                c.image_invalid_seq[i] = cutoff
+            }
+        }
+        if c.image_invalid_overflow == IMAGE_INVALID_PENDING {
+            c.image_invalid_overflow = cutoff
+        }
+        c.image_invalid_pending = false
+    }
+    if commit_seq > c.last_commit_seq {
+        c.last_commit_seq = std.num.min<u64>(commit_seq, MAX_COMMIT_SEQ)
+    }
+}
+
+priv fn core_note_image_commit(mut c: ShellCore, shown: ui.engine.Shown) {
+    resolve_image_invalidations(mut c, shown.scene_id, shown.commit_seq, false)
+}
+
 namespace ui
+
+/// Bridge for `Window.upload_image` / `Window.replace_image` without adding `ui.engine` exports.
+priv fn note_window_image_write(mut c: ui.engine.ShellCore, prev_id: ui.ImageId, out: ui.ImageId) {
+    ui.engine.core_note_image_write(mut c, prev_id, out)
+}
+
+/// Zero-alloc bridge for `Window.release_image` without adding `ui.engine` exports.
+priv fn note_window_image_release(mut c: ui.engine.ShellCore, id: ui.ImageId) {
+    ui.engine.core_note_image_release(mut c, id)
+}
+
+/// Bridge for `Backend.present` so pending marks resolve before a fresh commit's live images.
+priv fn note_window_image_commit(mut c: ui.engine.ShellCore, shown: ui.engine.Shown) {
+    ui.engine.core_note_image_commit(mut c, shown)
+}
 
 /// Whether an encoded onscreen frame is waiting to be presented to the host.
 @budget(max_heap_allocs: 0)
