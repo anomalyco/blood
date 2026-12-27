@@ -875,7 +875,12 @@ priv fn simnet_accept_op(
         move role, nonblocking, nonblocking_client, inject_eagain, mut accepted, mut err,
     )
     st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
-    if err is .Some(e) { fail e }
+    if err is .Some(e) {
+        if inject_eagain && (nonblocking || nonblocking_client) {
+            simnet_rearm_edge_on_eagain(mut st, listener, gen, e, .Readable)
+        }
+        fail e
+    }
     let .Some(acc) = accepted else { fail std.sys.io_of(std.os.EAGAIN, "") };
     if !simnet_slot_matches(st, acc.fd, acc.gen) { fail simnet_badf() }
     if nonblocking_client { simnet_set_nonblocking_op(mut st, acc.fd, true)? }
@@ -1412,7 +1417,12 @@ priv fn simnet_recv_from_core(
         move role, nonblocking, max_len, fit, dec, mut info, mut out, mut err,
     )
     st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
-    if err is .Some(e) { fail e }
+    if err is .Some(e) {
+        if dec.inject_eagain && nonblocking {
+            simnet_rearm_edge_on_eagain(mut st, fd, gen, e, .Readable)
+        }
+        fail e
+    }
     out
 }
 
@@ -1497,7 +1507,19 @@ priv fn simnet_send_to_target(
     } else {
         std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(src4), src_port)
     }
-    simnet_send_to_dispatch(mut st, ok_role, nonblocking, dec, bytes, drop_wire, target, src, from_wildcard, dst4, port, now_ns)?
+    try {
+        simnet_send_to_dispatch(
+            mut st, ok_role, nonblocking, dec, bytes, drop_wire, target, src,
+            from_wildcard, dst4, port, now_ns,
+        )?
+    } catch {
+        e => {
+            if dec.inject_eagain && nonblocking {
+                simnet_rearm_edge_on_eagain(mut st, fd, gen, e, .Writable)
+            }
+            fail e
+        }
+    }
 }
 
 @derive(Copy)
@@ -1797,6 +1819,7 @@ priv fn simnet_enqueue_or_deliver_tagged(
     is_v6: bool,
     move kind: InFlightKind,
 ) {
+    if !simnet_slot_matches(st, dst_fd, dst_gen) { return }
     let seq: u64 = st.next_seq;
     st.next_seq += 1;
     if deliver_at_ns < st.min_deliver_at_ns { st.min_deliver_at_ns = deliver_at_ns }
@@ -1861,7 +1884,6 @@ priv fn simnet_empty_plan() -> SendPlan {
 
 priv fn simnet_emit_reset(mut st: NetState, plan: SendPlan, now_ns: u64) {
     if plan.dst_fd < 0
-        || !simnet_slot_matches(st, plan.dst_fd, plan.dst_gen)
         || (!plan.is_v6 && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port))
     {
         return
@@ -1923,12 +1945,23 @@ priv fn simnet_send_chunk_op(
     st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
     if err is .Some(e) {
         simnet_emit_reset(mut st, plan, now_ns);
+        if dec.inject_eagain && nonblocking {
+            simnet_rearm_edge_on_eagain(mut st, fd, gen, e, .Writable)
+        }
         fail e
     }
     let drop_wire = !plan.is_v6
         && simnet_is_partitioned(st, plan.src_addr, plan.src_port, plan.dst_addr, plan.dst_port)
     if plan.moved > 0 && !drop_wire && plan.dst_fd >= 0 {
-        if plan.deliver_at <= now_ns {
+        if !simnet_slot_matches(st, plan.dst_fd, plan.dst_gen) {
+            // Peer closed while partitioned; detach only once a reply can return.
+            let reply_blocked = !plan.is_v6
+                && simnet_is_partitioned(st, plan.dst_addr, plan.dst_port, plan.src_addr, plan.src_port)
+            if !reply_blocked {
+                simnet_detach_peer(mut st, SimPeer { fd, gen }, SimPeer { fd: plan.dst_fd, gen: plan.dst_gen }, false)
+                fail std.sys.io(.BrokenPipe, "")
+            }
+        } else if plan.deliver_at <= now_ns {
             // `simnet_deliver_due` already drained every chunk <= `now_ns` above, and
             // `plan.deliver_at` is clamped to `conn.last_tx_deliver_ns`, so a due chunk
             // can copy straight from the borrowed buffer without cloning or touching `in_flight`.
@@ -1988,6 +2021,9 @@ priv fn simnet_recv_chunk_op(
     st.sockets[idx] = .Some(SimSocket { gen, role: move next_role, nonblocking, read_rev })
     if err is .Some(e) {
         simnet_emit_reset(mut st, plan, now_ns);
+        if dec.inject_eagain && nonblocking {
+            simnet_rearm_edge_on_eagain(mut st, fd, gen, e, .Readable)
+        }
         fail e
     }
     out
@@ -2054,7 +2090,11 @@ priv fn simnet_close_pending_peers(mut st: NetState, pending: std.VecDeque<SimPe
                     if simnet_take_slot(mut st, pidx) is .Some(ps) {
                         simnet_untrack_closed_fd_op(mut st, p.fd, ps.gen)
                         if ps.role is .Connected { conn } {
-                            if conn.peer is .Some(cp) { simnet_detach_peer(mut st, cp, p, true) }
+                            if conn.peer is .Some(cp) {
+                                let tx_blocked = !conn.is_v6
+                                    && simnet_is_partitioned(st, conn.local_addr, conn.local_port, conn.peer_addr, conn.peer_port)
+                                if !tx_blocked { simnet_detach_peer(mut st, cp, p, true) }
+                            }
                         }
                     }
                 }
@@ -2075,9 +2115,15 @@ priv fn simnet_close_op(mut st: NetState, fd: i32, now_ns: u64) fails { std.sys.
         .Connected { conn } => {
             if conn.peer is .Some(p) {
                 let self_peer: SimPeer = SimPeer { fd, gen: sock.gen };
-                simnet_detach_peer(mut st, p, self_peer, false);
-                let partitioned: bool = !conn.is_v6
-                    && simnet_is_partitioned(st, conn.local_addr, conn.local_port, conn.peer_addr, conn.peer_port);
+                // FIN travels local -> peer, while observing a closed receive half needs a round
+                // trip. Keep the stale generational peer handle until a send runs with both open.
+                let partitioned = !conn.is_v6
+                    && simnet_is_partitioned(st, conn.local_addr, conn.local_port, conn.peer_addr, conn.peer_port)
+                let pair_blocked = partitioned
+                    || (!conn.is_v6 && simnet_is_partitioned(st, conn.peer_addr, conn.peer_port, conn.local_addr, conn.local_port))
+                if !pair_blocked {
+                    simnet_detach_peer(mut st, p, self_peer, false)
+                }
                 if !conn.write_shut && !conn.reset && !partitioned {
                     let deliver_at: u64 = if conn.last_tx_deliver_ns > now_ns {
                         conn.last_tx_deliver_ns
@@ -2234,6 +2280,37 @@ priv fn simnet_untrack_edge_op(mut st: NetState, poller_id: u64, fd: i32) {
         if !(m.poller_id == poller_id && m.fd == fd) { keep.push(m) }
     }
     st.edge_marks = move keep
+}
+
+/// Clears `flag` from existing `(fd, gen)` edge marks when a synthetic `EAGAIN` leaves the socket
+/// ready in that direction, so the next `SimPoll.wait` observes a fresh edge.
+priv fn simnet_rearm_edge_on_eagain(
+    mut st: NetState,
+    fd: i32,
+    gen: u64,
+    err: std.sys.IoError,
+    flag: std.sys.Ready,
+) {
+    if err.kind != .WouldBlock || st.edge_marks.is_empty() { return }
+    let (interest, keep) = match flag {
+        .Readable => (
+            std.sys.Interest.of(.Readable),
+            std.sys.ReadySet.of(.Writable).with(.Hangup).with(.Failed),
+        ),
+        .Writable => (
+            std.sys.Interest.of(.Writable),
+            std.sys.ReadySet.of(.Readable).with(.Hangup).with(.Failed),
+        ),
+        .Hangup | .Failed => return,
+    }
+    let (ready, _, cur_gen) = simnet_raw_ready(st, fd, interest)
+    if cur_gen != gen || !ready.contains(flag) { return }
+    for i in 0..st.edge_marks.len() {
+        let m = st.edge_marks[i]
+        if m.fd == fd && m.gen == gen {
+            st.edge_marks[i].ready = m.ready.intersection(keep)
+        }
+    }
 }
 
 priv fn simnet_raw_ready(st: NetState, fd: i32, interest: std.sys.Interest) -> (std.sys.ReadySet, u64, u64) {

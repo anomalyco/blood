@@ -250,6 +250,31 @@ static uint64_t x11_clip_copy_out(const uint8_t *src, size_t slen, uint8_t *out,
     return (uint64_t)slen;
 }
 
+// Copies CLIPBOARD directly from another window in this process that owns owner_win, avoiding a
+// self-deadlock while polling for SelectionNotify on the thread that would serve SelectionRequest.
+static bool x11_clip_copy_peer(
+    const LinuxShell *s, xcb_window_t owner_win, xcb_atom_t atom_clipboard,
+    uint8_t *out, uint64_t cap, uint64_t *copied_out
+) {
+    if (owner_win == XCB_WINDOW_NONE) return false;
+    bool hit = false;
+    uint64_t copied = 0uLL;
+    pthread_mutex_lock(&g_x11_clip_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        const X11ClipState *pcs = &g_x11_clip[i];
+        const LinuxShell *peer = pcs->owner;
+        if (peer && peer != s && !atomic_load_explicit(&peer->dead, memory_order_acquire) &&
+            peer->xwin == owner_win && pcs->atom_clipboard == atom_clipboard && pcs->owns_sel) {
+            copied = x11_clip_copy_out(pcs->buf, pcs->len, out, cap);
+            hit = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_x11_clip_mu);
+    if (hit && copied_out) *copied_out = copied;
+    return hit;
+}
+
 static bool x11_clip_append(X11ClipState *cs, const uint8_t *src, size_t n) {
     if (n == 0u) return true;
     if (n > X11_CLIP_MAX - cs->read_len) return false;
@@ -664,17 +689,30 @@ typedef struct {
     uint8_t  min_key_code, max_key_code, first_type, n_types, first_key_sym, n_key_syms;
 } XkbMapNotifyWire;
 
+typedef struct {
+    uint8_t  response_type, xkb_type;
+    uint16_t sequence;
+    uint32_t time;
+    uint8_t  device_id, mods, base_mods, latched_mods, locked_mods, group;
+    int16_t  base_group, latched_group;
+    uint8_t  locked_group, compat_state, grab_mods, compat_grab_mods, lookup_mods, compat_lookup_mods;
+    uint16_t ptr_btn_state, changed;
+    uint8_t  keycode, event_type, req_major, req_minor;
+} XkbStateNotifyWire;
+
 _Static_assert(sizeof(XkbNewKbdNotifyWire) <= 32u && sizeof(XkbMapNotifyWire) <= 32u, "xkb event fits 32B");
+_Static_assert(sizeof(XkbStateNotifyWire) == 32u, "XkbStateNotify size");
 enum {
     X11_XKB_KEY_SYMS_MASK = 0x0002u,
     X11_XKB_MOD_MAP_MASK = 0x0004u,
     X11_XKB_NKN_KEYCODES_MASK = 0x0001u,
     X11_XKB_NKN_DEVICE_ID_MASK = 0x0004u,
+    X11_XKB_STATE_MOD_MASK = 0x0001u,
 };
 
 // Negotiate XKB 1.0 on this connection so KeyPress.state carries real group bits [14:13] instead
-// of core compatibility modifiers, then select NewKeyboardNotify + MapNotify (KeySyms | ModMap)
-// because Xorg suppresses core MappingNotify for layout changes on XKB-aware clients.
+// of core compatibility modifiers, then select NewKeyboardNotify, MapNotify (KeySyms | ModMap),
+// and StateNotify (ModifierState) before reading initial state with XkbGetState.
 static void x11_init_xkb_ext(LinuxShell *s) {
     static xcb_extension_t xkb_ext = { "XKEYBOARD", 0 };
     if (!s || !s->xcb) return;
@@ -693,27 +731,37 @@ static void x11_init_xkb_ext(LinuxShell *s) {
     if (!ok) return;
     s->x11_has_xkb = true;
     if (s->no_key) return;
-    struct { uint8_t major, minor; uint16_t len, dev, pad; } st_req = { qr->major_opcode, 4u, 2u, 0x0100u, 0u };
-    _Static_assert(sizeof(st_req) == 8u, "XkbGetState size");
-    const xcb_protocol_request_t stmeta = { .count = 1u, .ext = &xkb_ext, .opcode = 4u, .isvoid = 0u };
-    struct iovec stp[3] = { { 0 }, { 0 }, { &st_req, sizeof(st_req) } };
-    xcb_generic_error_t *sterr = NULL;
-    uint8_t *strep = (uint8_t *)xcb_wait_for_reply(s->xcb, xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &stp[2], &stmeta), &sterr);
-    if (!sterr && strep && strep[0] == 1u) s->x11_xkb_core_dev = strep[1];
-    free(strep);
-    free(sterr);
-    // affectWhich: NewKeyboard(1<<0) | MapNotify(1<<1); affectMap/map: KeySyms(1<<1) | ModifierMap(1<<2).
+    // affectWhich: NewKeyboard(1<<0) | MapNotify(1<<1) | StateNotify(1<<2);
+    // selectAll: NewKeyboard; affectMap/map: KeySyms | ModifierMap; affectState/stateDetails: ModifierState.
+    // Subscribe before XkbGetState so transitions around startup buffer in order instead of being missed.
     uint16_t map_mask = (uint16_t)(X11_XKB_KEY_SYMS_MASK | X11_XKB_MOD_MAP_MASK);
-    struct { uint8_t major, minor; uint16_t len, dev, affect_which, clear, select_all, affect_map, map; } sel_req = {
-        qr->major_opcode, 1u, 4u, 0x0100u, 3u, 0u, 1u, map_mask, map_mask
+    struct {
+        uint8_t major, minor;
+        uint16_t len, dev, affect_which, clear, select_all, affect_map, map, affect_state, state_details;
+    } sel_req = {
+        qr->major_opcode, 1u, 5u, 0x0100u, 7u, 0u, 1u, map_mask, map_mask,
+        X11_XKB_STATE_MOD_MASK, X11_XKB_STATE_MOD_MASK
     };
-    _Static_assert(sizeof(sel_req) == 16u, "XkbSelectEvents size");
+    _Static_assert(sizeof(sel_req) == 20u, "XkbSelectEvents size");
     const xcb_protocol_request_t smeta = { .count = 1u, .ext = &xkb_ext, .opcode = 1u, .isvoid = 1u };
     struct iovec sp[3] = { { 0 }, { 0 }, { &sel_req, sizeof(sel_req) } };
     xcb_void_cookie_t sc = { xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &sp[2], &smeta) };
     xcb_generic_error_t *serr = xcb_request_check(s->xcb, sc);
     if (!serr && !xcb_connection_has_error(s->xcb) && qr->first_event >= 64u && qr->first_event < 128u) s->x11_xkb_ev = qr->first_event;
     free(serr);
+    if (s->x11_xkb_ev == 0u) return;
+    struct { uint8_t major, minor; uint16_t len, dev, pad; } st_req = { qr->major_opcode, 4u, 2u, 0x0100u, 0u };
+    _Static_assert(sizeof(st_req) == 8u, "XkbGetState size");
+    const xcb_protocol_request_t stmeta = { .count = 1u, .ext = &xkb_ext, .opcode = 4u, .isvoid = 0u };
+    struct iovec stp[3] = { { 0 }, { 0 }, { &st_req, sizeof(st_req) } };
+    xcb_generic_error_t *sterr = NULL;
+    uint8_t *strep = (uint8_t *)xcb_wait_for_reply(s->xcb, xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &stp[2], &stmeta), &sterr);
+    if (!sterr && strep && strep[0] == 1u) {
+        s->x11_xkb_core_dev = strep[1];
+        s->x11_xkb_raw_mods = strep[8];
+    }
+    free(strep);
+    free(sterr);
 }
 
 static uint8_t x11_xkb_mod_bit(struct xkb_keymap *map, const char *name) {
@@ -1360,7 +1408,10 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->wm_state = intern(s->xcb, "WM_STATE");
     X11ClipState *cs = x11_clip_acquire(s);
     if (cs) {
-        cs->atom_clipboard = intern(s->xcb, "CLIPBOARD");
+        xcb_atom_t clip_atom = intern(s->xcb, "CLIPBOARD");
+        pthread_mutex_lock(&g_x11_clip_mu);
+        cs->atom_clipboard = clip_atom;
+        pthread_mutex_unlock(&g_x11_clip_mu);
         cs->atom_targets = intern(s->xcb, "TARGETS");
         cs->atom_utf8 = utf8_str;
         cs->atom_text_plain_utf8 = intern(s->xcb, "text/plain;charset=utf-8");
@@ -1415,6 +1466,12 @@ static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
          | ((mods & XCB_MOD_MASK_SHIFT) ? MOD_SHIFT : 0u)
          | ((mods & XCB_MOD_MASK_1) ? MOD_ALT : 0u)
          | ((mods & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
+}
+
+static void x11_emit_mods(LinuxShell *s, uint32_t mods) {
+    if (mods == s->x11_last_mods) return;
+    s->x11_last_mods = mods;
+    ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .mods = mods, .t_ns = mono_ns() });
 }
 
 static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
@@ -1480,7 +1537,14 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             if (!s->no_key
                 && (fe->mode == XCB_NOTIFY_MODE_NORMAL || fe->mode == XCB_NOTIFY_MODE_WHILE_GRABBED)
                 && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
+                bool was_focused = s->focused;
+                if (was_focused && type == XCB_FOCUS_OUT) {
+                    x11_emit_mods(s, 0u);
+                }
                 set_focus(s, type == XCB_FOCUS_IN);
+                if (!was_focused && s->focused && s->x11_xkb_ev != 0u) {
+                    x11_emit_mods(s, x11_pointer_mods(s, s->x11_xkb_raw_mods));
+                }
             }
         } else if (type == XCB_MOTION_NOTIFY) {
             if (!s->ignores_mouse) {
@@ -1524,11 +1588,13 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_SELECTION_CLEAR) {
             const xcb_selection_clear_event_t *sc = (const xcb_selection_clear_event_t *)ev;
             if (cs && cs->atom_clipboard != XCB_ATOM_NONE && sc->selection == cs->atom_clipboard) {
+                pthread_mutex_lock(&g_x11_clip_mu);
                 cs->owns_sel = false;
                 cs->has_local = false;
                 free(cs->buf);
                 cs->buf = NULL;
                 cs->len = 0u;
+                pthread_mutex_unlock(&g_x11_clip_mu);
                 x11_clip_clear_pend(cs);
             }
         } else if (type == XCB_SELECTION_REQUEST) {
@@ -1619,6 +1685,14 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                         x11_keymap_refresh_mods(s);
                     }
                 }
+            } else if (sub == 2u) {
+                XkbStateNotifyWire sn;
+                memcpy(&sn, ev, sizeof(sn));
+                if ((s->x11_xkb_core_dev == 0u || sn.device_id == s->x11_xkb_core_dev)
+                    && (sn.changed & X11_XKB_STATE_MOD_MASK) != 0u) {
+                    s->x11_xkb_raw_mods = sn.mods;
+                    if (s->focused) x11_emit_mods(s, x11_pointer_mods(s, sn.mods));
+                }
             }
         } else if (type == XCB_MAPPING_NOTIFY && !s->no_key) {
             const xcb_mapping_notify_event_t *mp = (const xcb_mapping_notify_event_t *)ev;
@@ -1644,12 +1718,14 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
     X11ClipState *cs = x11_clip_find(s);
     if (!cs) return 0uLL;
     if (len == 0u) {
+        pthread_mutex_lock(&g_x11_clip_mu);
         ui_linux_scrub(cs->buf, cs->len);
         free(cs->buf);
         cs->buf = NULL;
         cs->len = 0u;
         cs->has_local = false;
         cs->owns_sel = false;
+        pthread_mutex_unlock(&g_x11_clip_mu);
         x11_clip_clear_pend(cs);
         if (cs->atom_clipboard == XCB_ATOM_NONE) return 0uLL;
         xcb_set_selection_owner(s->xcb, XCB_WINDOW_NONE, cs->atom_clipboard, XCB_CURRENT_TIME);
@@ -1657,16 +1733,27 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
             shell_die(s);
             return 0uLL;
         }
+        // Sync with the X server so a subsequent read on a sibling connection observes the clear.
+        xcb_get_selection_owner_reply_t *clr = xcb_get_selection_owner_reply(
+            s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
+        );
+        if (!clr && xcb_connection_has_error(s->xcb)) {
+            shell_die(s);
+            return 0uLL;
+        }
+        free(clr);
         return 1uLL;
     }
     uint8_t *dup = malloc(len);
     if (!dup) return 0uLL;
     memcpy(dup, text, len);
+    pthread_mutex_lock(&g_x11_clip_mu);
     free(cs->buf);
     cs->buf = dup;
     cs->len = len;
     cs->has_local = true;
     cs->owns_sel = false;
+    pthread_mutex_unlock(&g_x11_clip_mu);
     x11_clip_clear_pend(cs);
     if (cs->atom_clipboard != XCB_ATOM_NONE) {
         xcb_set_selection_owner(s->xcb, s->xwin, cs->atom_clipboard, XCB_CURRENT_TIME);
@@ -1674,8 +1761,11 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_write(LinuxShell *s, const uint8_t *tex
         xcb_get_selection_owner_reply_t *own = xcb_get_selection_owner_reply(
             s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
         );
-        cs->owns_sel = (own != NULL && own->owner == s->xwin);
+        bool owns = (own != NULL && own->owner == s->xwin);
         free(own);
+        pthread_mutex_lock(&g_x11_clip_mu);
+        cs->owns_sel = owns;
+        pthread_mutex_unlock(&g_x11_clip_mu);
     }
     return 1uLL;
 }
@@ -1687,7 +1777,6 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
     if (!cs || cs->reading) return 0uLL;
     pump_x11(s);
     if (s->dead || xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
-    if (cs->owns_sel) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
     if (out && cap > 0uLL && cs->pend && cs->pend_len > 0u) {
         bool fresh = (mono_ns() - cs->pend_ns) <= X11_CLIP_PEND_TTL_NS;
         uint64_t ret = fresh ? x11_clip_copy_out(cs->pend, cs->pend_len, out, cap) : 0uLL;
@@ -1696,25 +1785,42 @@ UI_LINUX_INTERNAL uint64_t x11_clipboard_read(LinuxShell *s, uint8_t *out, uint6
     } else if (cs->pend) {
         x11_clip_clear_pend(cs);
     }
-    if (cs->atom_clipboard == XCB_ATOM_NONE || cs->atom_prop == XCB_ATOM_NONE) {
+    if (cs->atom_clipboard == XCB_ATOM_NONE) {
         return cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
     xcb_get_selection_owner_reply_t *own = xcb_get_selection_owner_reply(
         s->xcb, xcb_get_selection_owner(s->xcb, cs->atom_clipboard), NULL
     );
+    bool have_own = (own != NULL);
     xcb_window_t owner_win = own ? own->owner : XCB_WINDOW_NONE;
     free(own);
+    if (have_own && owner_win != s->xwin && cs->owns_sel) {
+        pthread_mutex_lock(&g_x11_clip_mu);
+        cs->owns_sel = false;
+        cs->has_local = false;
+        free(cs->buf);
+        cs->buf = NULL;
+        cs->len = 0u;
+        pthread_mutex_unlock(&g_x11_clip_mu);
+    }
     if (owner_win == s->xwin) return x11_clip_copy_out(cs->buf, cs->len, out, cap);
     if (owner_win == XCB_WINDOW_NONE) {
         return cs->has_local ? x11_clip_copy_out(cs->buf, cs->len, out, cap) : 0uLL;
     }
     // Another client owns CLIPBOARD; discard any local fallback so stale text is never pasted.
-    if (cs->has_local) {
+    if (cs->has_local || cs->buf) {
+        pthread_mutex_lock(&g_x11_clip_mu);
         cs->has_local = false;
         free(cs->buf);
         cs->buf = NULL;
         cs->len = 0u;
+        pthread_mutex_unlock(&g_x11_clip_mu);
     }
+    uint64_t peer_copied = 0uLL;
+    if (x11_clip_copy_peer(s, owner_win, cs->atom_clipboard, out, cap, &peer_copied)) {
+        return peer_copied;
+    }
+    if (cs->atom_prop == XCB_ATOM_NONE) return 0uLL;
     xcb_atom_t targets[3] = { cs->atom_utf8, cs->atom_text_plain_utf8, XCB_ATOM_STRING };
     int xfd = xcb_get_file_descriptor(s->xcb);
     for (uint32_t ti = 0u; ti < 3u; ti++) {
@@ -1792,6 +1898,8 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     s->x11_mods_dirty = false;
     s->x11_xkb_ev = 0u;
     s->x11_xkb_core_dev = 0u;
+    s->x11_xkb_raw_mods = 0u;
+    s->x11_last_mods = 0u;
     s->xkb_rules_names = XCB_ATOM_NONE;
     s->x11_min_kc = 0u;
     s->x11_max_kc = 0u;

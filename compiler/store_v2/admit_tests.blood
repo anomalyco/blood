@@ -1000,3 +1000,204 @@ test "admit_inputs keeps backing order on one pinned fd and preserves one-shot r
         }
     }
 }
+
+priv layer ShortReadOnceOutsideFs(skip_at: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        cnt_bump("/cnt-read-at")?
+        let overlaps = at <= skip_at && skip_at - at < len
+        if len > 0 && !overlaps && cnt_read_u64("/cnt-short-read-at")? > 0 {
+            cnt_write_u64("/cnt-short-read-at", 0)?
+            return 0
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "admit_inputs admits and indexes requested names slots for wide candidate batches" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/cnt", 29, "main", mut cuts)?
+            let seed = recover_tip("/cnt")?
+            // Publish `n0` in frame 0 and `n1..n64` in frame 1 so `n0`'s leaf lives in a distinct
+            // earlier segment/block from the remaining 63 leaves for the short-read check below.
+            let first_ops: Vec<blood_core.EditOp> = [.CreateDef {
+                birth: .Fresh(blood_core.DraftId { index: 0 }),
+                name: named("main", "m", "n0"),
+                body: blood_core.DefDraft { form: std.bytes.of_str("wide_form_0"), slots: [] },
+            }]
+            let .Ok(_) = seed.prepare(seed.current(), move first_ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+            let obj_path = part_path("/cnt", seed.anchor.format, "objects")
+            let frame0_end = std.sys.Fs.read(obj_path)?.len()
+
+            let ops: Vec<blood_core.EditOp> = []
+            for i in 1..64 {
+                ops.push(.CreateDef {
+                    birth: .Fresh(blood_core.DraftId { index: i.to_u32() }),
+                    name: named("main", "m", "n$i"),
+                    body: blood_core.DefDraft { form: std.bytes.of_str("wide_form_$i"), slots: [] },
+                })
+            }
+            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+            let tip = seed.current()
+            let head = tip.id()
+            let ix = seed.store.pages.indexes(tip)?
+
+            // 1. Wide pure `ix.names` batch (all 64 present + 4,096 extra keys) opens `objects`
+            //    once, admits the requested `names` slots, and indexes their resident leaves.
+            let wide: Vec<blood_core.InputKey> = Vec.with_capacity(4160)
+            for i in 0..64 { wide.push(candidate(named("main", "m", "n$i"))) }
+            for b in 0..ADMIT_NAMES_BUCKETS {
+                wide.push(blood_core.InputKey {
+                    subject: .Bucket(blood_core.ContentDigest { a: b, b: 1, c: 2, d: 3 }),
+                    kind: .Candidates,
+                })
+            }
+            assert is_pure_wide_names_batch(wide.view_of())
+            let wide_seen: [u64; 64] = [0; 64]
+            assert collect_names_routes(wide.view_of(), mut wide_seen) >= ADMIT_BATCH_MIN
+            let cold = recover_tip("/cnt")?
+            cnt_reset()?
+            provide { CountOpenFs } { cold.admit_inputs(wide.view_of())? }
+            assert cnt_read_u64("/cnt-obj-opens")? == 1
+            assert cnt_read_u64("/cnt-all-opens")? == cnt_read_u64("/cnt-all-closes")?
+            assert names_route_valid_for(cold.store.pages.route.names, ix.names, wide_seen)
+            let pages_after = cold.reads().pages
+            for i in 0..64 {
+                let got = blood_core.SnapshotSource.fetch(cold.view(), head, wide[i])?
+                let bytes = got.bytes ?? fail DiskFault.Corrupt
+                let id = blood_core.unpacked<blood_core.DefId>(bytes) ?? fail DiskFault.Corrupt
+                assert id == blood_core.DefId { hi: 29, lo: i + 1 }
+            }
+            let miss = blood_core.SnapshotSource.fetch(cold.view(), head, wide[64])?
+            assert miss.bytes is .None
+            assert cold.reads().pages == pages_after
+
+            // 2. Duplicate-heavy batch of the same length stays off the batch/indexing path.
+            let dups: Vec<blood_core.InputKey> = [wide[0] for _ in 0..ADMIT_NAMES_BUCKETS]
+            let dup_seen: [u64; 64] = [0; 64]
+            assert collect_names_routes(dups.view_of(), mut dup_seen) == 1
+            let dup_s = recover_tip("/cnt")?
+            dup_s.admit_inputs(dups.view_of())?
+            assert !names_route_valid_for(dup_s.store.pages.route.names, ix.names, dup_seen)
+            assert dup_s.reads().pages < pages_after
+
+            // 3. Mixed batch with a trailing `.Form` key rejects the fast path and admits `.Form`.
+            let mixed = wide.clone()
+            let form_key = member(blood_core.DefId { hi: 29, lo: 1 }, .Form)
+            mixed.push(form_key)
+            assert !is_pure_wide_names_batch(mixed.view_of())
+            let mix_s = recover_tip("/cnt")?
+            mix_s.admit_inputs(mixed.view_of())?
+            assert (try blood_core.SnapshotSource.fetch(mix_s.view(), head, form_key)).is_ok()
+
+            // 4. With `head.indexes` and `ix.names` already resident and their children cold, a
+            //    one-shot `read_at` timeout in the wide batch is re-raised after ordered replay.
+            let mids = canonical_level_children(cold.store.pages, [ix.names])?
+            assert mids.len() >= ADMIT_BATCH_MIN
+            let io_s = recover_tip("/cnt")?
+            {
+                let io_fd = read_part("/cnt", io_s.anchor.format, "objects")?
+                defer std.sys.close_quiet(move io_fd)
+                let io_bfd: Option<std.os.Fd> = .None
+                defer close_backing_fd(move io_bfd)
+                io_s.load_page(io_fd, mut io_bfd, tip.indexes)?
+                io_s.load_page(io_fd, mut io_bfd, ix.names)?
+            }
+            assert io_s.store.pages.has(tip.indexes) && io_s.store.pages.has(ix.names)
+            assert !io_s.store.pages.has(mids[0])
+            cnt_write_u64("/cnt-read-at", 0)?
+            cnt_write_u64("/cnt-fail-read-at", 1)?
+            let wide_timeout = provide { FailOnceReadAtFs } {
+                try { io_s.admit_inputs(wide.view_of())?; false } catch {
+                    std.sys.IoError { kind: .TimedOut, .. } => true
+                    _ => ?
+                }
+            }
+            assert wide_timeout
+            assert cnt_read_u64("/cnt-read-at")? > 1
+
+            // 5. Corrupting an unrequested `names` leaf (`n0`, in frame 0) is never read by a wide
+            //    batch that avoids its exact `route()` slot, while a batch containing it fails
+            //    with `DiskFault.Corrupt`.
+            let victim_key = wide[0]
+            let .Bucket(vh) = victim_key.subject else { fail DiskFault.Corrupt }
+            let vbuf: [u8; 40] = [0u8; 40]
+            let vklen = pack_digest(vh, mut vbuf)
+            let vrk = route(vbuf[0..vklen])
+            let vleaf = cold.store.pages.route_leaf(.Names, ix.names, vrk)? ?? fail DiskFault.Corrupt
+            let vraw = cold.store.pages.bytes(vleaf)?
+            let obj_bytes = std.sys.Fs.read(obj_path)?
+            let vat = std.bytes.rfind(obj_bytes.view_of(), vraw) ?? fail DiskFault.Corrupt
+            assert vat < frame0_end
+            obj_bytes[vat] ^= 1u8
+            std.sys.Fs.write(obj_path, obj_bytes)?
+
+            let avoid: Vec<blood_core.InputKey> = Vec.with_capacity(ADMIT_NAMES_BUCKETS)
+            for i in 1..64 {
+                let .Bucket(d) = wide[i].subject else { fail DiskFault.Corrupt }
+                let dbuf: [u8; 40] = [0u8; 40]
+                let dlen = pack_digest(d, mut dbuf)
+                if route(dbuf[0..dlen]) != vrk { avoid.push(wide[i]) }
+            }
+            assert avoid.len() >= ADMIT_BATCH_MIN
+            let k: u64 = 0
+            while avoid.len() < ADMIT_NAMES_BUCKETS {
+                let d = blood_core.ContentDigest { a: k, b: 9, c: 8, d: 7 }
+                k += 1
+                let dbuf: [u8; 40] = [0u8; 40]
+                let dlen = pack_digest(d, mut dbuf)
+                if route(dbuf[0..dlen]) != vrk {
+                    avoid.push(blood_core.InputKey { subject: .Bucket(d), kind: .Candidates })
+                }
+            }
+            let avoid_seen: [u64; 64] = [0; 64]
+            assert collect_names_routes(avoid.view_of(), mut avoid_seen) >= ADMIT_BATCH_MIN
+            assert (avoid_seen[vrk >> 6] & (1u64 << (vrk & 63))) == 0
+            let ok_s = recover_tip("/cnt")?
+            ok_s.admit_inputs(avoid.view_of())?
+            assert !ok_s.store.pages.has(vleaf)
+            assert names_route_valid_for(ok_s.store.pages.route.names, ix.names, avoid_seen)
+
+            // 6. With `vleaf` (frame 0) permanently corrupt and `head.indexes`, `ix.names`, and all
+            //    `mid` pages resident, a one-shot short `read_at` on a disjoint requested leaf
+            //    block (mapped to `DiskFault.Corrupt` by `read_range`) is re-raised after ordered
+            //    replay instead of being masked by `vleaf`'s unrelated corruption.
+            let short_s = recover_tip("/cnt")?
+            {
+                let s_fd = read_part("/cnt", short_s.anchor.format, "objects")?
+                defer std.sys.close_quiet(move s_fd)
+                let s_bfd: Option<std.os.Fd> = .None
+                defer close_backing_fd(move s_bfd)
+                short_s.load_page(s_fd, mut s_bfd, tip.indexes)?
+                short_s.load_page(s_fd, mut s_bfd, ix.names)?
+                for mh in mids.view_of() { short_s.load_page(s_fd, mut s_bfd, mh)? }
+            }
+            cnt_write_u64("/cnt-read-at", 0)?
+            cnt_write_u64("/cnt-short-read-at", 1)?
+            let saw_short_corrupt = provide { ShortReadOnceOutsideFs(vat) } {
+                try { short_s.admit_inputs(avoid.view_of())?; false } catch {
+                    DiskFault.Corrupt => true
+                    _ => ?
+                }
+            }
+            assert saw_short_corrupt
+            assert cnt_read_u64("/cnt-short-read-at")? == 0
+            assert cnt_read_u64("/cnt-read-at")? > 1
+            assert !short_s.store.pages.has(vleaf)
+
+            let hit = avoid.clone()
+            hit.push(victim_key)
+            let bad_s = recover_tip("/cnt")?
+            let saw_corrupt = try { bad_s.admit_inputs(hit.view_of())?; false } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert saw_corrupt
+        }
+    }
+}

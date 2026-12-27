@@ -28,7 +28,7 @@
 # Environment:
 #   BLOOD_CLANG        clang to use (default: clang); needs ld.bfd for native non-LTO (or ld.lld for ThinLTO or linux-arm64 cross builds).
 #   BLOOD_RELEASE_LTO  'off' (default) or 'thin' (links via ld.lld; emits x86-64-v3 note on native linux-x86_64 only).
-#   BLOOD_RELEASE_PGO  '0' (default) or '1' (instrument, train on staged check ., rebuild;
+#   BLOOD_RELEASE_PGO  '0' (default) or '1' (instrument, train on staged check/show/map/lint/emit-ir/test/lsp, rebuild;
 #                      needs llvm-profdata and clang's libclang_rt.profile runtime; unsupported on linux-arm64 cross builds).
 #   BLOOD_RELEASE_PROFDATA  optional pre-recorded merged .profdata file to reuse when BLOOD_RELEASE_PGO=1,
 #                      skipping instrumented training.
@@ -462,6 +462,9 @@ if [ "$release_pgo" = 1 ]; then
 fi
 need readlink "install coreutils"
 need mktemp "install coreutils"
+if [ "$release_pgo" = 1 ] && [ -z "$profdata_in" ]; then
+    need timeout "install coreutils"
+fi
 if command -v sha256sum >/dev/null 2>&1; then
     sha256=sha256sum
 elif command -v shasum >/dev/null 2>&1; then
@@ -837,11 +840,44 @@ elif [ "$release_pgo" = 1 ]; then
         [ -e "$work/logs/cc-flags/lto-thin" ] || die "BLOOD_LTO=thin did not reach the compiler wrapper during PGO-generate"
     fi
 
-    printf '%s\n' '  pgo-train  blood-pgo-gen check . on staged workspace'
+    printf '%s\n' '  pgo-train  blood-pgo-gen check/show/map/lint/emit-ir/test/lsp on staged workspace'
+    # Note: POSIX sh ignores `set -e` inside an `if ! ( ... )` condition, so every
+    # step exits explicitly on failure via `|| exit $?`.
     if ! (
         unset BLOOD_LTO BLOOD_NO_LTO BLOOD_PGO_GENERATE BLOOD_PGO_USE 2>/dev/null || true
         export LLVM_PROFILE_FILE="$work/profraw/blood-%p-%m.profraw"
-        exec "$work/bin/blood-pgo-gen" --db "$work/train-db" check .
+        _gen="$work/bin/blood-pgo-gen"
+        _tdb="$work/train-db"
+        _ir="$work/tmp/pgo-train-ir"
+        _step() {
+            _lbl=$1; shift
+            printf '== pgo-train: %s ==\n' "$_lbl" >&2
+            "$@" || exit $?
+        }
+        _lsp_msg() {
+            _len=$(printf '%s' "$1" | wc -c | tr -d ' ')
+            printf 'Content-Length: %s\r\n\r\n%s' "$_len" "$1"
+        }
+        # Keep $work/src strictly read-only: the PGO-use build below reuses it.
+        _step "check ." "$_gen" --db "$_tdb" check .
+        _step "show --sig --docs" "$_gen" --db "$_tdb" --frozen show --sig --docs blood.drive.main >/dev/null
+        _step "show --callers" "$_gen" --db "$_tdb" --frozen show --callers --kind all blood.cfg.Cfg >/dev/null
+        _step "show --expanded" "$_gen" --db "$_tdb" --frozen show --expanded blood.cfg.Cfg >/dev/null
+        _step "map compiler/cfg" "$_gen" --db "$_tdb" --frozen map --sig --deps --hotspots compiler/cfg/ >/dev/null
+        _step "lint compiler/cfg" "$_gen" --db "$_tdb" --frozen lint compiler/cfg/ >/dev/null
+        rm -rf "$_ir" || exit $?
+        _step "build --emit ir" "$_gen" --db "$_tdb" --frozen build --emit ir blood.drive.main -o "$_ir"
+        rm -rf "$_ir" || exit $?
+        _step "test array_eq_tests" "$_gen" --db "$_tdb" --frozen test compiler/cfg/array_eq_tests.blood
+        # `blood lsp` does not accept --frozen; run a minimal stdio handshake (no edits).
+        printf '== pgo-train: lsp handshake ==\n' >&2
+        _root_uri=$(printf 'file://%s' "$work/src" | sed 's/\\/\\\\/g; s/"/\\"/g') || exit $?
+        {
+            _lsp_msg "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"$_root_uri\",\"capabilities\":{}}}"
+            _lsp_msg '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+            _lsp_msg '{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}'
+            _lsp_msg '{"jsonrpc":"2.0","method":"exit","params":null}'
+        } | timeout 60 "$_gen" --db "$_tdb" lsp --stdio >/dev/null || exit $?
     ) > "$work/logs/pgo-train.log" 2>&1; then
         tail -n 40 "$work/logs/pgo-train.log" >&2
         die "PGO training workload failed (log: $work/logs/pgo-train.log)"
@@ -894,7 +930,7 @@ if [ "$release_pgo" = 1 ]; then
         [ -e "$work/logs/cc-flags/lto-thin" ] || die "BLOOD_LTO=thin did not reach the compiler wrapper"
     fi
     chmod -R u+rwX "$work/train-db" "$work/profraw" 2>/dev/null || :
-    rm -rf "$work/bin/blood-pgo-gen" "$work/train-db" "$work/profraw" "$work/blood.profdata" "$work/home/.cache/blood/toolchain/pgo"
+    rm -rf "$work/bin/blood-pgo-gen" "$work/train-db" "$work/profraw" "$work/blood.profdata" "$work/tmp/pgo-train-ir" "$work/home/.cache/blood/toolchain/pgo"
 else
     printf '%s\n' '  build      seed builds Release blood.drive.main'
     if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/blood" off ""; then

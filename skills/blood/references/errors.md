@@ -114,3 +114,4 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `privacy_violation` | code outside a type's package, namespace or realm constructs, matches or calls a `priv` or `linear` sealed member | use a `pub` constructor or helper in the type's own home namespace |
 | `sealed_field_read` | a private field read without the declaring package's authority or the std/compiler bridge | read it through a `pub` method in the type's namespace |
 | `dbg_in_external` | an external dependency calls `dbg` or `std.dbg` | remove the debug call, or accept `needs { std.Log }` and log through `std.Log` |
+| `undeclared_dep` | a direct reference names a package missing from `deps` (or `test_deps` for tests), or `std` names another package | add `Dep { name: "..." }` to `deps` or `test_deps` in `package.blood` (include `source`/`caps` for external deps; remove any prior `Grant` when promoting a transitive dep) |

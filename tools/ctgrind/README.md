@@ -128,7 +128,7 @@ a violation. Floating-point division (`divsd`/`vdivpd`) is not integer division 
 
 With `--arm64-div` (enabled in `.github/workflows/crypto-ctgrind.yml`) or `--arm64-div-only`,
 the driver also emits `aarch64-unknown-linux-gnu` release LLVM IR shards via `blood build
---release --symbols --target aarch64-unknown-linux-gnu --emit-ir`, validates `MANIFEST.txt`
+--release --target aarch64-unknown-linux-gnu --emit-ir`, validates `MANIFEST.txt`
 (target, `--target=` flag, LTO off, shard names), compiles each shard with `clang -c` using the
 manifest's compiler flags (no ARM64 sysroot or linker required), disassembles every `.o` with
 `llvm-objdump -d --no-show-raw-insn` (falling back to `aarch64-linux-gnu-objdump`), verifies an

@@ -1,6 +1,6 @@
 # Blood guides
 
-Short reference cards built into the `blood` binary. They work offline and outside a project.
+Short reference cards shipped with `blood` in `share/guide/` (`share/blood/guide/` on Windows). They work offline and outside a project.
 
 `blood guide` prints a one-screen start, `blood guide std` the everyday `std` signatures, and `blood guide <topic>` one of these cards:
 
@@ -23,8 +23,8 @@ Short reference cards built into the `blood` binary. They work offline and outsi
 
 ## Changing a card
 
-1. Edit the card here, never `compiler/drive/guide_data.blood`. [`topics.tsv`](topics.tsv) holds each card's title, summary and size limit; copy a changed summary into the table above.
+1. Edit the card here. [`topics.tsv`](topics.tsv) holds each card's title, summary and size limit; copy a changed summary into the table above.
 2. Put its `blood` code in [`examples_tests.blood`](examples_tests.blood) too, so CI compiles it. Code that needs `pkg/ui` goes in [`guide_tests.blood`](../../pkg/ui/app/guide_tests.blood).
-3. Run `bdev gen-guide --out compiler/drive/guide_data.blood`.
+3. Run `bdev gen-guide --check` (releases stage expanded cards into `share/guide/`).
 
 `<!-- include: path -->` on its own line pulls in a whole file. `packages.md` uses it for the package list.

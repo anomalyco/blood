@@ -89,9 +89,12 @@ effort.
   system math library rounded value. `localtime` and `strflocaltime` read TZif
   data from `TZ` or `/etc/localtime`, falling back to UTC. `strptime` uses a
   portable POSIX C locale parser across platforms: `%V` accepts `1..=53`, `%Y`
-  overrides an earlier `%C`, `%j` and `%U`/`%W` derive missing month and day
-  (even when a weekday is also parsed) and normalize out-of-year rollovers into
-  the adjacent year, `%s` interprets seconds in UTC, and embedded NUL bytes do
+  overrides an earlier `%C`, `%j` derives missing month and day when another
+  date directive (such as a year) is also parsed (even when a weekday is also
+  parsed), `%U`/`%W` derive missing month and day when a weekday is also
+  parsed, and out-of-year rollovers normalize into the adjacent year only when
+  neither month nor day was explicitly parsed; `%s` interprets seconds in UTC,
+  and embedded NUL bytes do
   not truncate the input or format.
 - Some long options also accept an attached value, such as `--indent=2`. Use
   `--indent 2` in scripts shared with jq.
