@@ -494,16 +494,29 @@ priv fn reactor_waiter_valid(h: ReactorHub, wid: WaitId) -> bool {
     i < h.waiters.len_linear() && h.waiters[i].live && h.waiters[i].gen == wid.gen
 }
 
+@inline
+priv fn reactor_is_idle_timeout(err: ClientError) -> bool {
+    err is ClientError.Request { kind: RequestError.Timeout { phase: TimeoutPhase.Idle }, .. }
+}
+
+/// Whether a completed read outcome can still hold a live `BodyIdle` transport that cancellation
+/// must abort (a chunk, or a resumable `TimeoutPhase.Idle` error).
+@inline
+priv fn reactor_read_outcome_live(outcome: WaitOutcome) -> bool {
+    match outcome {
+        WaitOutcome.ReadDone { .. } => true,
+        WaitOutcome.ReadFailed { err } => reactor_is_idle_timeout(err),
+        _ => false,
+    }
+}
+
 priv fn reactor_slot_needs_progress(h: ReactorHub, idx: u64) -> bool {
     if idx >= h.waiters.len_linear() || !h.waiters[idx].live { return false }
-    match h.waiters[idx].outcome {
-        WaitOutcome.Pending => true,
-        WaitOutcome.Opened { .. } | WaitOutcome.ReadDone { .. } => h.waiters[idx].cancel_requested,
-        WaitOutcome.OpenFailed { .. }
-            | WaitOutcome.ReadFailed { .. }
-            | WaitOutcome.CloseFailed { .. }
-            | WaitOutcome.Closed => false,
+    if h.waiters[idx].outcome is WaitOutcome.Pending { return true }
+    if h.waiters[idx].outcome is WaitOutcome.Opened { .. } || reactor_read_outcome_live(h.waiters[idx].outcome) {
+        return h.waiters[idx].cancel_requested
     }
+    false
 }
 
 priv fn reactor_slot_desired_track(h: ReactorHub, idx: u64) -> WaitTrack {
@@ -701,13 +714,9 @@ priv fn reactor_waiter_is_done(h: ReactorHub, wid: WaitId) -> bool {
 priv fn reactor_waiter_needs_cancel_cmd(h: ReactorHub, wid: WaitId) -> bool {
     if !reactor_waiter_valid(h, wid) { return false }
     let i: u64 = wid.idx.to_u64()
-    match h.waiters[i].outcome {
-        WaitOutcome.Pending | WaitOutcome.Opened { .. } | WaitOutcome.ReadDone { .. } => true,
-        WaitOutcome.OpenFailed { .. }
-            | WaitOutcome.ReadFailed { .. }
-            | WaitOutcome.CloseFailed { .. }
-            | WaitOutcome.Closed => false,
-    }
+    h.waiters[i].outcome is WaitOutcome.Pending
+        || h.waiters[i].outcome is WaitOutcome.Opened { .. }
+        || reactor_read_outcome_live(h.waiters[i].outcome)
 }
 
 priv fn reactor_take_and_free_waiter(
@@ -861,7 +870,7 @@ priv fn reactor_flush_events_tls(
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, ClientTls } {
     let issuer: BodyMintCap = h.issuer
     // Each entry is (slot, gen, close_handle): true for uncollected Opened (we unpacked BodyHandle),
-    // false for cancelled ReadDone (the caller still owns the linear BodyHandle).
+    // false for cancelled ReadDone or idle ReadFailed (caller still owns the linear BodyHandle).
     let late_aborts: Vec<(u32, u32, bool)> = []
     let evs: Vec<ReactorEvent> = core.take_events()
     Vec.drain_with<ReactorEvent>(move evs, |move ev: ReactorEvent| {
@@ -929,7 +938,12 @@ priv fn reactor_flush_events_tls(
             ReactorEvent.ReadFailed { slot, gen, err } => {
                 if reactor_lookup_slot(h, slot, gen, WaitKind.Read) is .Some(wid) {
                     let i: u64 = wid.idx.to_u64()
-                    if h.waiters[i].outcome is WaitOutcome.Pending {
+                    if h.waiters[i].cancel_requested && reactor_is_idle_timeout(err) {
+                        client_error_zeroize(move err)
+                        late_aborts.push((slot, gen, false))
+                        let out: WaitOutcome = reactor_cancel_outcome(WaitKind.Read, h.waiters[i].method, h.waiters[i].url)
+                        reactor_resolve_waiter(mut h, wid, move out, mut wakes)
+                    } else if h.waiters[i].outcome is WaitOutcome.Pending {
                         reactor_resolve_waiter(mut h, wid, WaitOutcome.ReadFailed { err }, mut wakes)
                     } else {
                         client_error_zeroize(move err)
@@ -1001,7 +1015,7 @@ priv fn reactor_apply_cancel_waiter_tls(
                 reactor_resolve_waiter(mut h, wid, reactor_cancel_outcome(kind, method, url), mut wakes)
                 return
             }
-            if h.waiters[i].outcome is WaitOutcome.ReadDone { .. } {
+            if reactor_read_outcome_live(h.waiters[i].outcome) {
                 let _ = client_state_submit_cancel_with_poll_tls(mut core.inner, mut core.poll, ticket, now_ns)
                 reactor_flush_events_tls(mut h, mut core, now_ns, Option.None, mut wakes)
                 reactor_resolve_waiter(mut h, wid, reactor_cancel_outcome(kind, method, url), mut wakes)
@@ -1053,7 +1067,7 @@ priv fn reactor_apply_cancel_all_tls(
                 closed_any = true
             }
             reactor_resolve_waiter(mut h, wid, reactor_cancel_outcome(WaitKind.Open, method, url), mut wakes)
-        } else if h.waiters[i].outcome is WaitOutcome.ReadDone { .. } {
+        } else if reactor_read_outcome_live(h.waiters[i].outcome) {
             let wid: WaitId = WaitId { idx: i.to_u32(), gen: h.waiters[i].gen }
             let method: Method = h.waiters[i].method
             let url: str = h.waiters[i].url.clone()
@@ -3421,7 +3435,9 @@ priv fn reactor_execute_all_with_caps_tls(
 /// Each `provide { Client.Reactor(config) }` creates an isolated reactor with a unique non-zero
 /// issuer ID and fixed transport policy (`ClientReactorConfig.default()` fails closed with
 /// `allow_http: false` and `allow_private_ips: false`). Exiting the `provide` scope shuts down
-/// all active, idle, and closing sockets and closes the underlying `Poller`.
+/// all active, idle, and closing sockets and closes the underlying `Poller`. On `read_body`,
+/// `TimeoutPhase.Idle` (before `total_ms` expires) leaves the body open so callers can poll again
+/// or call `close_body`, matching [[HttpStream.next_chunk]]; `execute_all` still closes on it.
 pub layer http.Client.Reactor(config: ClientReactorConfig): Client, ClientReactorCtrl
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
     let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
