@@ -17,7 +17,7 @@ selection (`--db` absent and `$BLOOD_DB` unset or empty; an existing `.blood/` i
 store-opening verbs except `load` and standalone `--profdata` profiles emit
 `{"ok":false,"error":"no_project","message":"..."}`. The same shape reports `no_store` (a
 read-only command such as `--read-only-store` with no workspace store slot) and workspace-store errors
-`cache_inside_checkout`, `invalid_slot`, `invalid_lock_name`, `unusable_cache`, and `cache_io`.
+`cache_inside_checkout`, `invalid_slot`, `invalid_lock_name`, `not_a_dir`, `unusable_cache`, and `cache_io`.
 Past that, `blood --json build` without `ENTRY` reads the nearest `package.blood` and returns
 `{"ok":false,"error":"..."}` if it is missing, unreadable, malformed, or lacks `entry:`;
 `blood --json load` requires a directory. CLI parse errors and
