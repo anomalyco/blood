@@ -85,6 +85,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Cryptography
 
 - `bls` (early): BLS12-381 signatures, through the native `blst` library
+- `crypto` (early): swappable `Provider` service
 - `kzg` (early): KZG polynomial commitments, through `blst`
 - `merkle` (early): Merkle trees and inclusion proofs
 - `secp256k1` (early): ECDSA verification and key recovery, through `libsecp256k1`
