@@ -1,6 +1,6 @@
 # Blood docs
 
-For people working on Blood itself. To learn or use the language, start with [`blood guide`](guide/README.md) or the [Blood skill](../skills/blood/SKILL.md).
+For people working on Blood itself. To learn or use the language, start with [`blood guide`](guide/README.md) or the [Blood skill](../skills/blood/SKILL.md). To set up your editor, see [`editors/`](../editors/README.md).
 
 | Page | Covers |
 | --- | --- |
