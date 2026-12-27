@@ -5,6 +5,7 @@ import { join, resolve } from "node:path"
 import {
   compareSemverDesc,
   loadReleases,
+  overlayGitHubReleases,
   parseRelease,
   renderChangelogPage,
   renderMarkdown,
@@ -78,7 +79,7 @@ describe("loadReleases", () => {
     }
   })
 
-  test("loads every published release in repo releases/ including v0.0.19..v0.0.23", async () => {
+  test("loads every published release in repo releases/ including v0.0.19..v0.0.25", async () => {
     const files = (await readdir(RELEASES_DIR, { withFileTypes: true }))
       .filter(e => e.isFile() && /^v\d+\.\d+\.\d+.*\.md$/.test(e.name))
       .map(e => e.name.slice(0, -3))
@@ -86,9 +87,19 @@ describe("loadReleases", () => {
 
     const releases = await loadReleases(RELEASES_DIR)
     expect(releases.map(r => r.tag)).toEqual(files)
-    for (const tag of ["v0.0.19", "v0.0.20", "v0.0.21", "v0.0.22", "v0.0.23"]) {
+    for (const tag of ["v0.0.19", "v0.0.20", "v0.0.21", "v0.0.22", "v0.0.23", "v0.0.24", "v0.0.25"]) {
       expect(files).toContain(tag)
     }
+
+    const v24 = releases.find(r => r.tag === "v0.0.24")!
+    expect(v24.hasBreaking).toBe(true)
+    expect(v24.hasChecksums).toBe(true)
+    expect(v24.assets.length).toBe(8)
+
+    const v25 = releases.find(r => r.tag === "v0.0.25")!
+    expect(v25.hasBreaking).toBe(false)
+    expect(v25.hasChecksums).toBe(true)
+    expect(v25.assets.length).toBe(8)
 
     const v21 = releases.find(r => r.tag === "v0.0.21")!
     expect(v21.hasBreaking).toBe(true)
@@ -96,6 +107,99 @@ describe("loadReleases", () => {
     expect(v21.platforms).toEqual(["macOS arm64", "Linux x86-64", "Linux arm64", "Windows x86-64"])
     expect(v21.assets.length).toBe(8)
     expect(v21.commitSha).toBe("37743b769c9addf5c6ed0357caede6d6e8979992")
+  })
+})
+
+describe("overlayGitHubReleases", () => {
+  const local = [
+    parseRelease("v0.0.23", "# Blood 0.0.23\n\nChecked-in 23.\n"),
+    parseRelease("v0.0.22", "# Blood 0.0.22\n\nChecked-in 22.\n"),
+  ]
+  const stub = (handler: (url: string, init?: RequestInit) => Response | Promise<Response>) =>
+    ((url: string | URL | Request, init?: RequestInit) => Promise.resolve(handler(String(url), init))) as typeof fetch
+
+  test("prefers checked-in files and overlays only newer published stable releases", async () => {
+    let seenAuth: string | null = null
+    let seenRedirect: RequestRedirect | undefined
+    const merged = await overlayGitHubReleases(local, {
+      token: "tok-123",
+      expectedTag: "v0.0.25",
+      fetchImpl: stub((_url, init) => {
+        seenAuth = new Headers(init?.headers).get("Authorization")
+        seenRedirect = init?.redirect
+        return Response.json([
+          { tag_name: "v0.0.26", draft: true, prerelease: false, body: "# Blood 0.0.26\n\nDraft.\n" },
+          { tag_name: "v0.0.26-rc.1", draft: false, prerelease: true, body: "# Blood 0.0.26-rc.1\n\nRC.\n" },
+          { tag_name: "v0.0.26-rc.2", draft: false, prerelease: false, body: "# Blood 0.0.26-rc.2\n\nUntagged RC.\n" },
+          { tag_name: "v0.0.27", draft: false, prerelease: false, body: "   " },
+          { tag_name: "v0.0.25", draft: false, prerelease: false, body: "# Blood 0.0.25\n\nFrom GitHub 25.\n" },
+          { tag_name: "v0.0.24", draft: false, prerelease: false, body: "# Blood 0.0.24\n\nFrom GitHub 24.\n" },
+          { tag_name: "v0.0.23", draft: false, prerelease: false, body: "# Blood 0.0.23\n\nStale GitHub 23.\n" },
+          { tag_name: "v0.0.21", draft: false, prerelease: false, body: "# Blood 0.0.21\n\nOlder.\n" },
+        ])
+      }),
+    })
+
+    expect(seenAuth).toBe("Bearer tok-123")
+    expect(seenRedirect).toBe("error")
+    expect(merged.map(r => r.tag)).toEqual(["v0.0.25", "v0.0.24", "v0.0.23", "v0.0.22"])
+    expect(merged.find(r => r.tag === "v0.0.23")!.leadHtml).toBe("Checked-in 23.")
+    expect(merged.find(r => r.tag === "v0.0.25")!.leadHtml).toBe("From GitHub 25.")
+  })
+
+  test("includes an explicitly expected older backport tag and omits Authorization without a token", async () => {
+    let seenAuth: string | null = "unset"
+    const merged = await overlayGitHubReleases(local, {
+      expectedTag: "v0.0.21",
+      fetchImpl: stub((_url, init) => {
+        seenAuth = new Headers(init?.headers).get("Authorization")
+        return Response.json([
+          { tag_name: "v0.0.21", draft: false, prerelease: false, body: "# Blood 0.0.21\n\nBackport.\n" },
+        ])
+      }),
+    })
+    expect(seenAuth).toBeNull()
+    expect(merged.map(r => r.tag)).toEqual(["v0.0.23", "v0.0.22", "v0.0.21"])
+  })
+
+  test("fails closed on invalid expectedTag, non-200 status, network error, bad JSON, or missing expectedTag", async () => {
+    let called = false
+    await expect(
+      overlayGitHubReleases(local, {
+        expectedTag: "v0.0.25-rc.1",
+        fetchImpl: stub(() => { called = true; return Response.json([]) }),
+      }),
+    ).rejects.toThrow("Invalid expected release tag")
+    expect(called).toBe(false)
+
+    for (const status of [302, 403, 429, 500]) {
+      await expect(
+        overlayGitHubReleases(local, {
+          fetchImpl: stub(() => new Response("[]", { status })),
+        }),
+      ).rejects.toThrow(`HTTP ${status}`)
+    }
+
+    await expect(
+      overlayGitHubReleases(local, {
+        fetchImpl: stub(() => Promise.reject(new Error("offline"))),
+      }),
+    ).rejects.toThrow("offline")
+
+    await expect(
+      overlayGitHubReleases(local, {
+        fetchImpl: stub(() => Response.json({ message: "unexpected" })),
+      }),
+    ).rejects.toThrow("expected an array")
+
+    await expect(
+      overlayGitHubReleases(local, {
+        expectedTag: "v0.0.26",
+        fetchImpl: stub(() => Response.json([
+          { tag_name: "v0.0.26", draft: true, prerelease: false, body: "# Blood 0.0.26\n\nDraft.\n" },
+        ])),
+      }),
+    ).rejects.toThrow("Expected release v0.0.26 is missing")
   })
 })
 

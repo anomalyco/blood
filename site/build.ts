@@ -1,5 +1,5 @@
 import {benchmarks} from "./timings"
-import {loadReleases, renderChangelogPage} from "./changelog"
+import {loadReleases, overlayGitHubReleases, renderChangelogPage} from "./changelog"
 import {cp,mkdir,rm} from "node:fs/promises"
 import {resolve} from "node:path"
 import { githubStars, seed } from "./stars"
@@ -314,7 +314,11 @@ const changelogCss = await Bun.file("./changelog.css").text()
 const changelogJs = await Bun.file("./changelog.js").text()
 await Bun.write(out+"/changelog.css", changelogCss)
 await Bun.write(out+"/changelog.js", changelogJs)
-const releases = await loadReleases(resolve("../releases"))
+const localReleases = await loadReleases(resolve("../releases"))
+const expectedTag = Bun.env.EXPECTED_RELEASE_TAG?.trim() || undefined
+const releases = Bun.env.CHANGELOG_GITHUB === "1" || expectedTag
+  ? await overlayGitHubReleases(localReleases, { token: Bun.env.GITHUB_TOKEN || Bun.env.GH_TOKEN, expectedTag })
+  : localReleases
 await Bun.write(out+"/changelog.html", renderChangelogPage(releases, {
   cssHref: "./changelog.css?v=" + hash(changelogCss),
   jsHref: "./changelog.js?v=" + hash(changelogJs),

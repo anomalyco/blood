@@ -3,11 +3,13 @@ import { join } from "node:path"
 import { highlightBlood, highlightShell } from "./vendor/landing-base/src/highlight"
 
 const REPO_URL = "https://github.com/anomalyco/blood"
+const RELEASES_API_URL = "https://api.github.com/repos/anomalyco/blood/releases?per_page=100"
 const WORKFLOW_RUN_PREFIX = `${REPO_URL}/actions/runs/`
 const DISCORD_URL = "https://discord.gg/blood-lang"
 const SITE_URL = "https://blood-lang.org"
 
 const RELEASE_FILE_RE = /^(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.md$/
+const STABLE_TAG_RE = /^v\d+\.\d+\.\d+$/
 const ASSET_NAME_RE = /^(?!\.\.?$)[A-Za-z0-9._-]+$/
 const ISSUE_REF_RE = /^#([1-9]\d{0,6})$/
 const BARE_ISSUE_RE = /(^|[\s(\[])#([1-9]\d{0,6})(?![A-Za-z0-9_])/g
@@ -394,6 +396,74 @@ export async function loadReleases(releasesDir: string): Promise<Release[]> {
   return releases
 }
 
+export interface OverlayOptions {
+  token?: string
+  expectedTag?: string
+  fetchImpl?: typeof fetch
+}
+
+/**
+ * Overlay newer published, non-draft, non-prerelease GitHub Releases onto checked-in
+ * `releases/v*.md` entries. Checked-in files always win on matching tags so post-release
+ * edits in the repository are preserved. Fails closed if the GitHub fetch fails, returns
+ * an invalid payload, or if `expectedTag` is missing from the merged result.
+ */
+export async function overlayGitHubReleases(
+  local: Release[],
+  options: OverlayOptions = {},
+): Promise<Release[]> {
+  const expectedTag = options.expectedTag?.trim() || undefined
+  if (expectedTag && !STABLE_TAG_RE.test(expectedTag)) {
+    throw new Error(`Invalid expected release tag: ${expectedTag}`)
+  }
+
+  const headers = new Headers({
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "blood-lang.org",
+  })
+  if (options.token) headers.set("Authorization", `Bearer ${options.token}`)
+
+  const doFetch = options.fetchImpl ?? fetch
+  const res = await doFetch(RELEASES_API_URL, {
+    headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(10_000),
+  })
+  if (res.status !== 200) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`Failed to fetch GitHub releases: HTTP ${res.status}`)
+  }
+
+  const payload: unknown = await res.json()
+  if (!Array.isArray(payload)) {
+    throw new Error("Invalid GitHub releases response: expected an array")
+  }
+
+  const byTag = new Map<string, Release>(local.map(r => [r.tag, r]))
+  const newestLocal = local.length > 0
+    ? [...local].map(r => r.tag).sort(compareSemverDesc)[0]!
+    : null
+
+  for (const item of payload) {
+    if (!item || typeof item !== "object") continue
+    const rec = item as { tag_name?: unknown; draft?: unknown; prerelease?: unknown; body?: unknown }
+    if (rec.draft !== false || rec.prerelease !== false) continue
+    if (typeof rec.tag_name !== "string" || !STABLE_TAG_RE.test(rec.tag_name)) continue
+    if (typeof rec.body !== "string" || rec.body.trim().length === 0) continue
+    if (byTag.has(rec.tag_name)) continue
+    const isNewer = newestLocal === null || compareSemverDesc(rec.tag_name, newestLocal) < 0
+    if (!isNewer && rec.tag_name !== expectedTag) continue
+    byTag.set(rec.tag_name, parseRelease(rec.tag_name, rec.body))
+  }
+
+  if (expectedTag && !byTag.has(expectedTag)) {
+    throw new Error(`Expected release ${expectedTag} is missing from releases/ and published GitHub releases`)
+  }
+
+  return [...byTag.values()].sort((a, b) => compareSemverDesc(a.tag, b.tag))
+}
+
 function renderAssets(release: Release): string {
   if (release.assets.length === 0 && !release.workflowUrl && !release.assetsNoteHtml) return ""
   const rows = release.assets.map(asset => {
@@ -561,7 +631,7 @@ export function renderChangelogPage(
           </div>
           <p class="cl-intro">
             Compiler releases, breaking changes, and SHA-256 checksums.
-            <span class="cl-intro-sub">Every entry is generated directly from the archived release notes in <a href="${REPO_URL}/tree/HEAD/releases" target="_blank" rel="noopener">releases/</a>.</span>
+            <span class="cl-intro-sub">Generated from the archived release notes in <a href="${REPO_URL}/tree/HEAD/releases" target="_blank" rel="noopener">releases/</a> and published GitHub releases.</span>
           </p>
           <p class="cl-warning">
             <strong>early pre-alpha.</strong> no backward compatibility before 1.0. cryptography and TLS are unaudited; do not use them in production.
