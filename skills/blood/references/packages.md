@@ -130,7 +130,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | Package | Purpose | Authority |
 |---|---|---|
 | `bls` (early) | BLS12-381 signatures, through the native `blst` library | `ffi` |
-| `crypto` (early) | swappable `Provider` service | pure |
+| `crypto` (early) | swappable `Crypto` service | pure |
 | `kzg` (early) | KZG polynomial commitments, through `blst` | `ffi` |
 | `merkle` (early) | Merkle trees and inclusion proofs | pure |
 | `secp256k1` (early) | ECDSA verification and key recovery, through `libsecp256k1` | `ffi` |
