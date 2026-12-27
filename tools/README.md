@@ -24,7 +24,6 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 ## CI, hygiene & ratchet baselines
 
 - `kaizen-check` (`kaizen-check-test.sh`) — repository hygiene, folder-shape, silent-clone, symbol, and zero-compatibility gates
-- `lint-ratchet.sh` — compiler lint regression check
 - `ci-select-compiler-tests.sh` (`ci-select-compiler-tests-test.sh`), `ci-host-test-inputs.tsv` — scoped CI compiler test selection
 - `dual-accept-ratchet.tsv`, `folder-shape-ratchet.tsv`, `std-silent-clone-ratchet.tsv`, `symbol-ratchet.tsv` — pinned monotonic baseline tables
 - `bootstrap-members.txt` — expected compiler bootstrap package closure
