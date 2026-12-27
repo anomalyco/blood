@@ -608,6 +608,13 @@ while IFS= read -r f; do
     std/meta/builder.blood) pick "compiler/eval/interp_host_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     pkg/http/tls/*) printf 'pkg/http/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
+    compiler/own/types/placement.blood)
+      printf 'compiler/own/\n' >> "$tmp/prefixes"
+      expanded=1
+      pick "compiler/cfg/emit_bir_lendable_tests.blood"
+      pick "compiler/check/call_tests.blood"
+      pick "compiler/check/sig_node_tests.blood"
+      ;;
     compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
