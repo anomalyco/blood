@@ -566,9 +566,12 @@ pick_std_tests_prefix() {
   printf '%s\n' "$1" >> "$tmp/std_pfx"
 }
 
+# Match U+1FA78 alias paths (raw and core.quotePath=true octal) so they fall through to the
+# unsupported-character refusal below instead of being skipped as non-Blood files.
+alias_ext=$(printf '.\360\237\251\270')
 while IFS= read -r f; do
   case $f in
-    *.blood|*.blood\") ;;
+    *.blood|*.blood\"|*"$alias_ext"|*"$alias_ext"\"|*'.\360\237\251\270"') ;;
     *) continue ;;
   esac
   case $f in
@@ -603,7 +606,9 @@ while IFS= read -r f; do
       fi
       ;;
     std/sys/process.blood) pick "std/sys_host_tests.blood" ;;
+    std/sys/process/spawn.blood) pick "std/rt/args_tests.blood" ;;
     std/json/schema.blood) pick "std/json/derive_runtime_tests.blood" ;;
+    std/sim/net.blood) pick "std/sim/net_edge_tests.blood" ;;
     std/meta.blood) pick "compiler/eval/derive_meta_tests.blood"; pick "compiler/eval/reflect_tests.blood" ;;
     std/meta/builder.blood) pick "compiler/eval/interp_host_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
@@ -628,7 +633,6 @@ while IFS= read -r f; do
     compiler/drive/test_run/exec/core.blood) pick "compiler/drive/scalpel_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood" ;;
     compiler/drive/test_run/replay.blood) pick "compiler/drive/qv2/staged_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood"; pick "compiler/drive/test_run/verdicts_tests.blood" ;;
     compiler/drive/cli_guide.blood) pick "compiler/drive/cli/eval_dx_tests.blood"; pick "compiler/drive/cli/new_tests.blood"; pick "compiler/drive/cli_tests.blood"; pick "compiler/drive/read/query_tests.blood"; pick "compiler/drive/scalpel_tests.blood" ;;
-    compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/packages/catalog_data.blood) pick "compiler/drive/packages/search_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/cli/views.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/drive/lint/select.blood) pick "compiler/lint/text_push_tests.blood" ;;
@@ -646,10 +650,14 @@ while IFS= read -r f; do
       ;;
     compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/*.blood)
       if ! is_test_file "$f"; then
+        pick "compiler/drive/cli/rewrite/drop_batches_tests.blood"
         pick "compiler/drive/cli/rewrite/hints_tests.blood"
         pick "compiler/drive/cli/rewrite/release_tests.blood"
         pick "compiler/drive/rewrite_tests.blood"
       fi
+      ;;
+    compiler/drive_core/workspace/manifest/drop_batches.blood)
+      pick "compiler/drive/cli/rewrite/drop_batches_tests.blood"
       ;;
     compiler/drive_core/toolchain/clang_config.blood)
       for _tt in direct_ld link_toolchain lld win_lld link_exec; do
@@ -728,6 +736,7 @@ while IFS= read -r f; do
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;
     compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
+    compiler/diag/render/fault.blood) pick "compiler/diag/causal_notes_tests.blood"; pick "compiler/drive/qv2/evidence_tests.blood" ;;
     compiler/ir/codes.blood|compiler/ir/diag.blood) pick "compiler/derive/ir_tests.blood" ;;
     compiler/ir/intrinsics.blood) pick "compiler/cfg/cfg_tests.blood" ;;
     compiler/derive/walk.blood)
@@ -743,17 +752,19 @@ while IFS= read -r f; do
     # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
     compiler/eval/value.blood|compiler/eval/value/*.blood)
       if ! is_test_file "$f"; then
-        for _et in audit_soundness_vm budget buf_write derive_meta interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_view vm_fibers; do
+        for _et in audit_soundness_vm budget buf_write derive_meta interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_str value_view vm_fibers; do
           pick "compiler/eval/${_et}_tests.blood"
         done
         pick "compiler/eval/value/clone_tests.blood"
+        pick "compiler/drive/vm_chars_const_e2e_tests.blood"
       fi
       ;;
     compiler/eval/interp_seq.blood)
-      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc vm_exec; do
+      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc value_str vm_exec; do
         pick "compiler/eval/${_et}_tests.blood"
       done
       pick "compiler/eval/value/clone_tests.blood"
+      pick "compiler/drive/vm_chars_const_e2e_tests.blood"
       ;;
     compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood"; pick "compiler/eval/interp_rt_cells_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
     compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
@@ -1031,7 +1042,8 @@ while IFS= read -r cf; do
     compiler/llvm/runtime/sigs.blood|compiler/codegen/unit_input.blood)
       pick "compiler/llvm/ffi_callback_tests.blood"
       ;;
-    compiler/lint/types.blood|compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
+    compiler/lint/types.blood|compiler/lint/copy_rules.blood|compiler/lint/copy_rules/*|\
+    compiler/drive/lint/fix_plan.blood|compiler/drive/lint/run.blood)
       pick "compiler/lint/fixable_tests.blood"
       ;;
     compiler/drive/lint/graph.blood|compiler/drive/cli/views.blood|compiler/drive/cli.blood)

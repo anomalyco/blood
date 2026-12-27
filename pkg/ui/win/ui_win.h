@@ -189,6 +189,7 @@ typedef struct UiWinSurface {
     void            *hwnd;        // HWND when kind == UI_WIN_SURFACE_HWND
     bool             prefer_warp; // Force WARP software rasterizer (deterministic headless CI)
     bool             is_overlay;  // Overlay HUD surface (disables ClearType; 0 B companion atlas)
+    bool             theme_light; // Initial opaque clear theme (false = dark, true = light)
 } UiWinSurface;
 
 typedef struct UiGpu UiGpu;
@@ -198,6 +199,8 @@ typedef struct UiGpu UiGpu;
 void     ui_gpu_refresh_cleartype(void);
 UiGpu   *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
 void     ui_gpu_destroy(UiGpu *g);
+// Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
+void     ui_gpu_set_theme(UiGpu *g, bool light);
 bool     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
 uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token);
 // Renders one full frame (quads, vibrancy, tris, images, strokes, text) and returns encode+submit us.
@@ -261,9 +264,11 @@ uint64_t ui_gpu_debug_error_count(const UiGpu *g);
 
 // -----------------------------------------------------------------------------
 // Windows capability mask & internal Win32 shell / UIA / IME / Clipboard hooks
-// (UI_CAP_GLASS stays unset until D3D12 implements per-quad QUAD_FROST blur.)
+// (UI_CAP_GLASS is OR'd in at runtime by blood_ui_capabilities() on Windows 11 22H2+
+// when DWMWA_SYSTEMBACKDROP_TYPE accepts DWMSBT_TRANSIENTWINDOW; UI_CAP_QUAD_FROST
+// stays unset until D3D12 implements per-quad QUAD_FROST blur.)
 // -----------------------------------------------------------------------------
-#define UI_CAP_WIN_ALL (        \
+#define UI_CAP_WIN_BASE (       \
     UI_CAP_TRIS               | \
     UI_CAP_HOTKEYS            | \
     UI_CAP_EXTERNAL_TEX       | \

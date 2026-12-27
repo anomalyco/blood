@@ -357,8 +357,9 @@ priv fn query_std_collision_faults(
 /// Under `StageMeta.Projection`, returns early without cloning mounted `std` `checkout_files`,
 /// `moves`, `projections`, or `records`, and without reporting `std` name collisions;
 /// callers must inspect `first_collision` and must not commit the returned `Candidate`.
-/// The returned `Candidate.index` omits partial-restage tables (`RestageTables.Skip`) and cannot
-/// be fed back into `stage_mounted` or `stage_profiled`.
+/// The returned `Candidate` uses `RestageTables.Skip`: `Candidate.diff` is empty, and
+/// `Candidate.index` omits partial-restage tables and cannot be fed back into `stage_mounted`
+/// or `stage_profiled`.
 fn QueryStd.stage(lib: QueryStd, delta: blood.ingest.IngestDelta, rule: blood.ingest.CommitRule, workers: u64, meta: blood.ingest.StageMeta = .Skip) -> blood.ingest.Candidate fails { blood.drive_core.Corrupt, blood.Unsupported } {
     let off = blood.drive_core.RunProfile.off()
     query_std_stage_profiled(lib, delta, rule, workers, mut off, meta)?
@@ -461,16 +462,30 @@ fn query_slot(local: Map<blood.ingest.Lineage, blood_core.DraftTarget>, frozen: 
     .Some(.Bound(blood_core.DefId { hi: blood.query.LIBRARY_WRITER, lo }))
 }
 
-/// The frozen index is the immutable half of the same binder as std.pack.
-/// `groups` are the pre-encoded declaration runs of CheckoutCatalog, sorted
-/// by package, so a checkout can persist the complete table without decoding
-/// those declarations. The much wider source map is needed only by emit.
+/// One contiguous package run inside a flat `std.catalog` frame's body (`lo..hi` are byte offsets
+/// into `catalog_frame_body(frame)`). Used for both selector gating and zero-decode `.Flat`
+/// catalog splicing.
 @derive(bind.Pack)
-struct StdGroup { pkg: str, count: u64 = 0, declarations: Vec<u8> = [] }
+struct StdPkgSpan {
+    pkg: str
+    count: u64 = 0u64
+    lo: u32 = 0u32
+    hi: u32 = 0u32
+}
 
+/// The frozen index is the immutable half of the same binder as std.pack.
+/// Sealed toolchain sysroots store only the `std.catalog` (v10 `B2CP` header)
+/// and `std.catalog.index` (v4 trailer) digests here (`inline_catalog` empty).
+/// Mutable user-cache capsules keep the packed flat v10 frame inline inside
+/// `std.names` (`catalog_index` zero) with no catalog or index sidecars.
+/// The much wider source map (`std.sources`) is needed only by emit.
 @derive(bind.Pack)
 struct StdSummary {
-    groups: Vec<StdGroup> = []
+    pkgs: Vec<StdPkgSpan> = []
+    catalog: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    catalog_index: blood_core.ContentDigest = blood_core.ContentDigest.zero()
+    catalog_count: u64 = 0u64
+    inline_catalog: Vec<u8> = []
     runtime: Vec<blood.query.RuntimeRoot>
     sources: blood_core.ContentDigest
 }
@@ -523,10 +538,22 @@ priv enum OverlayOrigin {
     Backed
 }
 
+/// Where a mounted `StdOverlay`'s declarations live when persisting or merging a checkout catalog.
+priv enum StdCatalogSource {
+    /// No mounted catalog payload (empty overlay or metadata-only test fixture).
+    Empty
+    /// Borrowable `std.catalog` + `std.catalog.index` in a sealed toolchain sysroot.
+    Shared { dir: str, base: CatalogBase }
+    /// Authenticated raw `std.catalog` v10 frame kept packed for zero-decode flat splicing
+    /// (user cache, group/other-writable sysroot, or non-Linux/macOS target).
+    Flat { frame: Vec<u8>, spans: Vec<StdPkgSpan>, count: u64 }
+}
+
 struct StdOverlay {
     prefetch: Set<u64> = Set.new()
     prefix: Option<blood.store_v2.StdGenesis> = .None
     catalog: Option<StdSummary> = .None
+    priv catalog_source: StdCatalogSource = .Empty
     priv origin: OverlayOrigin = .Genesis
     sources: blood.ingest.FrozenLookup<blood_core.DefName, ItemSource> = blood.ingest.FrozenLookup.empty()
     /// Authenticated `std.sources` buffer kept packed (O(1) framing check at open, probed
@@ -542,56 +569,123 @@ fn StdOverlay.source(s: StdOverlay, name: blood_core.DefName, request: blood.emi
     .Some(ItemSource.at(move held, request))
 }
 
-const STD_NAMES_DOMAIN: str = "blood.drive.std-names.v5"
+const STD_NAMES_DOMAIN: str = "blood.drive.std-names.v6"
 const STD_SOURCES_DOMAIN: str = "b2.drive.std-sources.v3"
 
 fn StdOverlay.records(s: StdOverlay) -> u64 {
-    let n = 0u64
-    if s.catalog is .Some(c) { for group in c.groups { n += group.count } }
-    n
+    if s.catalog is .Some(c) { c.catalog_count } else { 0u64 }
 }
 
-fn StdOverlay.pack_estimate(s: StdOverlay, decls_len: u64, runtime_len: u64) -> u64 {
-    let est = runtime_len * 64u64 + decls_len * 96u64 + 64u64
-    if s.catalog is .Some(c) {
-        for group in c.groups { est += group.declarations.len() }
+/// Verify that `spans` exactly partition `body[decls_start..body_len]` in strictly ascending
+/// `pkg` order and sum to `expected_count`.
+priv fn std_catalog_spans_ok(
+    spans: [StdPkgSpan],
+    decls_start: u64,
+    body_len: u64,
+    expected_count: u64,
+) -> bool {
+    if decls_start > body_len { return false }
+    let cur = decls_start
+    let total = 0u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.count == 0u64 || sp.count > expected_count - total { return false }
+        if i > 0u64 && !(spans[i - 1u64].pkg.cmp(sp.pkg) is .Less) { return false }
+        let lo = sp.lo.to_u64()
+        let hi = sp.hi.to_u64()
+        if lo != cur || hi <= lo || hi > body_len { return false }
+        cur = hi
+        total += sp.count
     }
-    est
+    cur == body_len && total == expected_count
 }
 
-/// Append the packed `CheckoutCatalog` body (runtime roots followed by merged
-/// declarations) to `out` and return the byte offset in `out` immediately after
-/// the packed runtime roots.
-fn StdOverlay.pack_into(s: StdOverlay, move declarations: Vec<V2Decl>, runtime: Vec<blood.query.RuntimeRoot>, mut out: Vec<u8>) -> u64 {
-    bind.Pack.pack(runtime, mut out.items)
-    let rt_end = out.len()
-    let .Some(c) = s.catalog else {
-        bind.Pack.pack(declarations, mut out.items)
-        return rt_end
+/// Merge `local` and `std_decls` (each already grouped/sorted by `name.pkg`) into one flat
+/// declaration list in ascending `name.pkg` order, moving elements without cloning.
+priv fn merge_catalog_decls_by_pkg(
+    move local: Vec<V2Decl>,
+    move std_decls: Vec<V2Decl>,
+) -> Vec<V2Decl> {
+    if std_decls.len() == 0u64 { return local }
+    if local.len() == 0u64 { return std_decls }
+    if local[local.len() - 1u64].name.pkg.cmp(std_decls[0u64].name.pkg) is .Less {
+        local.append_move(move std_decls)
+        return local
     }
-    bind.Pack.pack(declarations.len() + s.records(), mut out.items)
+    if !(local[0u64].name.pkg.cmp(std_decls[std_decls.len() - 1u64].name.pkg) is .Less) {
+        std_decls.append_move(move local)
+        return std_decls
+    }
+    let out = Vec.with_capacity<V2Decl>(local.len() + std_decls.len())
+    let pending: Vec<Option<V2Decl>> = Vec.with_capacity<Option<V2Decl>>(local.len())
+    for ld in move local { pending.push(.Some(move ld)) }
     let i = 0u64
-    for group in c.groups {
-        while i < declarations.len() && declarations[i].name.pkg.cmp(group.pkg) is .Less {
-            bind.Pack.pack(declarations[i], mut out.items)
-            i += 1
+    for sd in move std_decls {
+        while i < pending.len() {
+            let take_local = pending[i] is .Some(ld) && ld.name.pkg.cmp(sd.name.pkg) is .Less
+            if !take_local { break }
+            let slot: Option<V2Decl> = pending.take(i) ?? .None
+            if move slot is .Some(ld) { out.push(move ld) }
+            i += 1u64
         }
-        out.push_bytes(group.declarations.view_of())
+        out.push(move sd)
     }
-    while i < declarations.len() {
-        bind.Pack.pack(declarations[i], mut out.items)
-        i += 1
+    while i < pending.len() {
+        let slot: Option<V2Decl> = pending.take(i) ?? .None
+        if move slot is .Some(ld) { out.push(move ld) }
+        i += 1u64
     }
-    rt_end
+    out
 }
 
-fn StdOverlay.pack(s: StdOverlay, move declarations: Vec<V2Decl>, runtime: Vec<blood.query.RuntimeRoot>) -> Vec<u8> {
-    let body: Vec<u8> = Vec.with_capacity<u8>(s.pack_estimate(declarations.len(), runtime.len()))
-    let _ = s.pack_into(move declarations, runtime, mut body)
-    body
+/// Return `local` merged with this overlay's authenticated `std.catalog` declarations in
+/// ascending `name.pkg` order (used by callers that need the full declaration list in memory,
+/// such as the test planner and `k2_prepared_decls`).
+fn StdOverlay.merge_decls(
+    s: StdOverlay,
+    move local: Vec<V2Decl>,
+) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+    match s.catalog_source {
+        .Empty => if s.records() == 0u64 { .Some(move local) } else { .None }
+        .Flat { frame, count, .. } => {
+            let std_decls = std_catalog_unpack_frame(frame.view_of(), .Some(count))?
+            .Some(merge_catalog_decls_by_pkg(move local, move std_decls))
+        }
+        .Shared { dir, base } => {
+            let want: Option<u64> = if s.catalog is .Some(c) {
+                .Some(c.catalog_count)
+            } else {
+                .None
+            }
+            let std_decls = std_catalog_read_decls(dir, base.catalog, want)?
+            .Some(merge_catalog_decls_by_pkg(move local, move std_decls))
+        }
+    }
 }
 
-priv fn std_names_bytes(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, index: blood.query.MethodIndex, sites: ImportSites) -> Option<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } {
+/// Where `std_names_bytes` places the packed flat v10 catalog frame.
+@derive(Copy)
+priv enum StdCatalogLayout {
+    /// Mutable user-cache capsule: embed the frame inside `std.names` with no sidecars.
+    Inline
+    /// Sealed toolchain sysroot: emit `std.catalog` and `std.catalog.index` sidecars.
+    Sealed
+}
+
+priv struct StdNamesPack {
+    names: Vec<u8>
+    sources: Vec<u8>
+    catalog: Vec<u8>
+    catalog_index: Vec<u8>
+}
+
+priv fn std_names_bytes(
+    mut owner: blood.store_v2.Session,
+    decls: Vec<V2Decl>,
+    index: blood.query.MethodIndex,
+    sites: ImportSites,
+    layout: StdCatalogLayout,
+) -> Option<StdNamesPack> needs { std.sys.Fs } {
     let rows = owner.admit_catalog() ?? return .None
     if rows.len() != decls.len() { return .None }
     let keys: Map<blood.ingest.BindKey, blood.ingest.Lineage> = []
@@ -601,46 +695,98 @@ priv fn std_names_bytes(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, i
     let selects: Map<str, bool> = []
     let sources: Map<blood_core.DefName, ItemSource> = []
     let trait_outputs: Vec<(blood.ingest.Lineage, blood.ingest.TraitDeriveOutputs)> = []
-    let groups: Vec<StdGroup> = []
-    let group = StdGroup { pkg: "" }
+    let pkg_runs: Vec<(str, u64, u64)> = []
+    let last_pkg = ""
+    let run_start = 0u64
+    let has_pkg = false
     for i in 0..decls.len() {
         let d = decls[i]
         let row = rows[i]
-        if d.name != row.name || row.id.hi != blood.query.LIBRARY_WRITER || row.id.lo != i + 1 { return .None }
+        if d.name != row.name || row.id.hi != blood.query.LIBRARY_WRITER || row.id.lo != i + 1 {
+            return .None
+        }
         keys.insert(d.key.clone(), d.lineage)
         if qv2_decl_file_only(d) { let _ = file_only.insert(d.key.clone()) }
         if d.key is .Impl && d.store_name != "" && !blood.ingest.vis_is_private(d.store_name) {
             extra_exports.push(d.store_name.clone())
         }
         ordinals.insert(d.lineage, row.id.lo)
-        for k in [d.name.ns.clone(), d.name.label.clone(), d.path.clone(), blood.declared_join(d.name.ns, d.name.label)] { selects.insert_str_view(k, true) }
-        if sites.context(d.name) is .Some(ctx) { sources.insert(d.name.clone(), item_source(ctx)) }
-        if sites.trait_outputs.get_cloned(d.lineage) is .Some(tout) { trait_outputs.push((d.lineage, move tout)) }
-        if d.name.pkg != group.pkg {
-            if group.count != 0 { groups.push(move group) }
-            group = StdGroup { pkg: d.name.pkg.clone() }
+        let joined = blood.declared_join(d.name.ns, d.name.label)
+        for k in [d.name.ns.clone(), d.name.label.clone(), d.path.clone(), joined] {
+            selects.insert_str_view(k, true)
         }
-        bind.Pack.pack(d, mut group.declarations.items)
-        group.count += 1
+        if sites.context(d.name) is .Some(ctx) { sources.insert(d.name.clone(), item_source(ctx)) }
+        if sites.trait_outputs.get_cloned(d.lineage) is .Some(tout) {
+            trait_outputs.push((d.lineage, move tout))
+        }
+        if !has_pkg || d.name.pkg != last_pkg {
+            if has_pkg { pkg_runs.push((move last_pkg, run_start, i - run_start)) }
+            last_pkg = d.name.pkg.clone()
+            run_start = i
+            has_pkg = true
+        }
     }
-    if group.count != 0 { groups.push(move group) }
+    if has_pkg { pkg_runs.push((move last_pkg, run_start, decls.len() - run_start)) }
     if keys.len() != rows.len() || ordinals.len() != rows.len() { return .None }
     let runtime = qv2_runtime(mut owner, decls, blood.query.CloseTarget { triple: "" }).runtime
     let raw = blood_core.packed(blood.ingest.freeze_lookup(sources))
     if raw.len() > STD_PACK_LIMIT { return .None }
-    let summary = StdSummary { groups, runtime, sources: blood_core.digest(STD_SOURCES_DOMAIN, raw) }
+    let catalog_count = decls.len()
+    let cat_table = CheckoutCatalog { runtime: [], declarations: decls.clone() }
+    let (cat_key, cat_raw, cat_offsets) = pack_local_catalog(cat_table, .None)
+    let offsets = cat_offsets?
+    if cat_raw.len() > STD_PACK_LIMIT || cat_key.is_zero() { return .None }
+    let pkgs: Vec<StdPkgSpan> = Vec.with_capacity<StdPkgSpan>(pkg_runs.len())
+    for (pkg, start, count) in move pkg_runs {
+        pkgs.push(StdPkgSpan { pkg, count, lo: offsets[start], hi: offsets[start + count] })
+    }
+    let (idx_key, idx_raw, inline_catalog, sidecar_catalog):
+        (blood_core.ContentDigest, Vec<u8>, Vec<u8>, Vec<u8>) = match layout {
+        .Inline => (blood_core.ContentDigest.zero(), [], move cat_raw, [])
+        .Sealed => {
+            let frozen_idx = catalog_index_build_from_decls(move cat_table.declarations)?
+            let idx = catalog_index_frame(cat_key, frozen_idx, offsets.view_of())?
+            if idx.len() > STD_PACK_LIMIT { return .None }
+            let key = catalog_index_frame_trailer(idx.view_of())?
+            if key.is_zero() { return .None }
+            (key, move idx, [], move cat_raw)
+        }
+    }
+    let summary = StdSummary {
+        pkgs,
+        catalog: cat_key,
+        catalog_index: idx_key,
+        catalog_count,
+        inline_catalog,
+        runtime,
+        sources: blood_core.digest(STD_SOURCES_DOMAIN, raw),
+    }
     let frozen_names = blood.ingest.freeze_names(keys, ordinals, file_only, extra_exports)
     frozen_names.trait_outputs = move trait_outputs
     let table = StdNames {
-        names: move frozen_names, methods: index.freeze(), selects: blood.ingest.freeze_lookup(selects), summary
+        names: move frozen_names,
+        methods: index.freeze(),
+        selects: blood.ingest.freeze_lookup(selects),
+        summary,
     }
-    .Some((blood_core.packed(table), move raw))
+    .Some(StdNamesPack {
+        names: blood_core.packed(table),
+        sources: move raw,
+        catalog: move sidecar_catalog,
+        catalog_index: move idx_raw,
+    })
 }
 
-fn std_names(mut owner: blood.store_v2.Session, dir: str, decls: Vec<V2Decl>, index: blood.query.MethodIndex, sites: ImportSites) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let (names_raw, sources_raw) = std_names_bytes(mut owner, decls, index, sites) ?? return .None
-    std.sys.Fs.write("$dir/std.sources", sources_raw) ?? return .None
-    .Some(move names_raw)
+fn std_names(
+    mut owner: blood.store_v2.Session,
+    dir: str,
+    decls: Vec<V2Decl>,
+    index: blood.query.MethodIndex,
+    sites: ImportSites,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let pack = std_names_bytes(mut owner, decls, index, sites, .Inline) ?? return .None
+    std.sys.Fs.write("$dir/std.sources", pack.sources) ?? return .None
+    .Some(move pack.names)
 }
 
 /// The cache writer owns a disposable store. Not even its initial fence is
@@ -692,7 +838,7 @@ fn open_genesis(dir: str, key: blood_core.ContentDigest, emit: bool, disk: blood
 }
 
 @derive(Copy)
-priv enum GenesisOpen { Eager, Lazy }
+priv enum GenesisOpen { Eager, Lazy, Shared }
 
 priv fn open_genesis_pack(
     dir: str, key: blood_core.ContentDigest, mode: GenesisOpen,
@@ -700,8 +846,44 @@ priv fn open_genesis_pack(
     let writer = blood.query.LIBRARY_WRITER
     match mode {
         .Eager => try blood.store_v2.StdGenesis.open(dir, key, writer)
-        .Lazy => try blood.store_v2.StdGenesis.open_lazy(dir, key, writer)
+        .Lazy | .Shared => try blood.store_v2.StdGenesis.open_lazy(dir, key, writer)
     }
+}
+
+priv fn open_std_catalog_source(
+    dir: str,
+    summary: StdSummary,
+    move inline_catalog: Vec<u8>,
+    mode: GenesisOpen,
+) -> Option<StdCatalogSource> needs { std.sys.Fs } {
+    if inline_catalog.len() != 0u64 {
+        if !summary.catalog_index.is_zero() { return .None }
+        let (count, decls_start, body_len) = std_catalog_frame_meta(
+            inline_catalog.view_of(), summary.catalog, .Some(summary.catalog_count),
+        )?
+        if !std_catalog_spans_ok(summary.pkgs.view_of(), decls_start, body_len, count) {
+            return .None
+        }
+        return .Some(.Flat { frame: move inline_catalog, spans: summary.pkgs.clone(), count })
+    }
+    if summary.catalog.is_zero() || summary.catalog_index.is_zero() { return .None }
+    if mode is .Shared && std_catalog_borrowable(dir, summary) {
+        let base = CatalogBase { catalog: summary.catalog, index: summary.catalog_index }
+        return .Some(.Shared { dir: dir.clone(), base })
+    }
+    let (frame, count, decls_start, body_len) =
+        std_catalog_read_frame(dir, summary.catalog, .Some(summary.catalog_count))?
+    if !std_catalog_spans_ok(summary.pkgs.view_of(), decls_start, body_len, count) {
+        return .None
+    }
+    // Eager opens of a sealed sidecar capsule verify `std.catalog.index` too so `open_genesis`
+    // rejects a damaged sealed sysroot; mutable user-cache capsules take the inline branch above.
+    if mode is .Eager &&
+        !std_catalog_verify_index(dir, summary.catalog, summary.catalog_index, count)
+    {
+        return .None
+    }
+    .Some(.Flat { frame: move frame, spans: summary.pkgs.clone(), count })
 }
 
 priv fn open_genesis_with(
@@ -726,7 +908,11 @@ priv fn open_genesis_with(
     let tables = raw ?? return .None
     if tables.catalog != g.catalog() { return .None }
     let table = blood_core.unpacked_within<StdNames>(tables.names, STD_PACK_LIMIT) ?? return .None
-    let overlay = StdOverlay { prefix: .Some(move g) }
+    let inline_catalog = std.mem.replace(mut table.summary.inline_catalog, [])
+    let catalog_source = open_std_catalog_source(
+        dir, table.summary, move inline_catalog, mode,
+    ) ?? return .None
+    let overlay = StdOverlay { prefix: .Some(move g), catalog_source: move catalog_source }
     if emit {
         let src_digest = tables.sources_digest ?? blood_core.digest(STD_SOURCES_DOMAIN, tables.sources)
         if src_digest != table.summary.sources { return .None }
@@ -858,247 +1044,13 @@ priv fn std_tables_memo_now() -> Option<i64> needs { std.os.Libc } {
     .Some(std.rt.wall_ns() / NS_PER_SEC)
 }
 
-/// Validates and normalizes `cache_dir` into an absolute POSIX path whose segments are single
-/// leaves other than `.` and `..`, rewriting macOS `/tmp` and `/var` to their `/private` targets.
-priv fn k2_clean_cache_dir(cache_dir: str) -> Option<str> {
-    if !(std.os.target() is .Linux | .MacOs) { return Option<str>.None }
-    let trimmed = std.path.trim_dir_in(std.path.host_flavor(), cache_dir)
-    let clean: str = if std.os.target() is .MacOs {
-        if trimmed == "/tmp" || trimmed.starts_with("/tmp/") {
-            "/private$trimmed"
-        } else if trimmed == "/var" || trimmed.starts_with("/var/") {
-            "/private$trimmed"
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    }
-    if clean == "" || clean == "/" || !clean.starts_with("/") || clean.contains("//") {
-        return Option<str>.None
-    }
-    let rest: str = clean[1u64..clean.len()]
-    if rest.len() == 0u64 { return Option<str>.None }
-    let seg_start = 0u64
-    let ok = true
-    for i in 0u64..(rest.len() + 1u64) {
-        if i == rest.len() || rest.byte(i) == '/' {
-            let seg = rest[seg_start..i]
-            let seg_len = i - seg_start
-            if seg_len == 0u64 || (seg_len == 1u64 && seg.byte(0u64) == '.') || (seg_len == 2u64 && seg.byte(0u64) == '.' && seg.byte(1u64) == '.') {
-                ok = false
-            } else {
-                let seg_bytes = std.bytes.of_str(seg)
-                if !(try std.os.validate_single_leaf_bytes_in(false, seg_bytes.view_of())).is_ok() {
-                    ok = false
-                }
-            }
-            seg_start = i + 1u64
-        }
-    }
-    if !ok { return Option<str>.None }
-    Option<str>.Some(clean)
-}
-
-/// Opens one validated ancestor segment `seg` under `cur` with `O_NOFOLLOW | O_DIRECTORY`,
-/// creating a missing `0700` directory when `create` is true and `cur` is `euid`-owned or sticky.
-priv fn k2_open_ancestor_seg(cur: std.os.DirFd, seg: str, create: bool, euid: u32) -> Option<std.os.DirFd> needs { std.os.Libc } {
-    let seg_bytes = std.bytes.of_str(seg)
-    let child: std.os.DirFd = try {
-        cur.open_dir_at_nofollow_bytes(seg_bytes.view_of())?
-    } catch {
-        std.os.Errno { code } => {
-            if !create || code != std.os.ENOENT { return Option<std.os.DirFd>.None }
-            let parent_stat = (try cur.borrow().fstat()).ok()
-            let Option.Some(pst) = parent_stat else { return Option<std.os.DirFd>.None }
-            if !(std.sys.stat_uid(pst) == euid || (std.sys.stat_mode(pst) & blood.drive_core.STICKY_BIT) != 0) {
-                return Option<std.os.DirFd>.None
-            }
-            let made: bool = try {
-                cur.mkdir_at_bytes(seg_bytes.view_of(), 448u32)?
-                true
-            } catch {
-                std.os.Errno { code } => if code == std.os.EEXIST { false } else { return Option<std.os.DirFd>.None }
-            }
-            let opened_child = (try cur.open_dir_at_nofollow_bytes(seg_bytes.view_of())).ok()
-            let Option.Some(opened_fd) = opened_child else { return Option<std.os.DirFd>.None }
-            if made {
-                let st0 = (try opened_fd.borrow().fstat()).ok()
-                let Option.Some(cst0) = st0 else {
-                    std.os.DirFd.close_quiet(move opened_fd)
-                    return Option<std.os.DirFd>.None
-                }
-                if std.sys.stat_uid(cst0) == euid {
-                    if (try std.os.fchmod(opened_fd.raw_fd(), 448u32)).is_err() {
-                        std.os.DirFd.close_quiet(move opened_fd)
-                        return Option<std.os.DirFd>.None
-                    }
-                    let st1 = (try opened_fd.borrow().fstat()).ok()
-                    if st1 is Option.None {
-                        std.os.DirFd.close_quiet(move opened_fd)
-                        return Option<std.os.DirFd>.None
-                    }
-                }
-            }
-            opened_fd
-        }
-    }
-    let st = (try child.borrow().fstat()).ok()
-    let Option.Some(cst) = st else {
-        std.os.DirFd.close_quiet(move child)
-        return Option<std.os.DirFd>.None
-    }
-    if blood.drive_core.is_safe_cache_ancestor(cst, euid) { return .Some(move child) }
-    std.os.DirFd.close_quiet(move child)
-    Option<std.os.DirFd>.None
-}
-
-/// Opens the `0700` `euid`-owned `k2-tables` cache subdirectory under `cur` via pinned
-/// `open_dir_at_nofollow_bytes`, optionally creating it with `mkdir_at_bytes` when `create`.
-priv fn k2_open_tables_subdir(cur: std.os.DirFd, create: bool, euid: u32) -> Option<std.os.DirFd> needs { std.os.Libc } {
-    let leaf_bytes = std.bytes.of_str(K2_TABLES_CACHE_SUBDIR)
-    let created = false
-    let dir: std.os.DirFd = try {
-        cur.open_dir_at_nofollow_bytes(leaf_bytes.view_of())?
-    } catch {
-        std.os.Errno { code } => {
-            if !create || code != std.os.ENOENT { return Option<std.os.DirFd>.None }
-            let made: bool = try {
-                cur.mkdir_at_bytes(leaf_bytes.view_of(), 448u32)?
-                true
-            } catch {
-                std.os.Errno { code } => if code == std.os.EEXIST { false } else { return Option<std.os.DirFd>.None }
-            }
-            created = made
-            let opened = (try cur.open_dir_at_nofollow_bytes(leaf_bytes.view_of())).ok()
-            let Option.Some(opened_fd) = opened else { return Option<std.os.DirFd>.None }
-            opened_fd
-        }
-    }
-    let st = (try dir.borrow().fstat()).ok()
-    let Option.Some(cst) = st else {
-        std.os.DirFd.close_quiet(move dir)
-        return Option<std.os.DirFd>.None
-    }
-    if !(std.sys.stat_meta(cst).kind is std.sys.FileKind.Dir) || std.sys.stat_uid(cst) != euid {
-        std.os.DirFd.close_quiet(move dir)
-        return Option<std.os.DirFd>.None
-    }
-    let mode = std.sys.stat_mode(cst) & 0x0fffu16
-    if created && mode != 0x01c0u16 {
-        if (try std.os.fchmod(dir.raw_fd(), 448u32)).is_err() {
-            std.os.DirFd.close_quiet(move dir)
-            return Option<std.os.DirFd>.None
-        }
-        let st2 = (try dir.borrow().fstat()).ok()
-        let Option.Some(cst2) = st2 else {
-            std.os.DirFd.close_quiet(move dir)
-            return Option<std.os.DirFd>.None
-        }
-        if !(std.sys.stat_meta(cst2).kind is std.sys.FileKind.Dir) || std.sys.stat_uid(cst2) != euid ||
-            (std.sys.stat_mode(cst2) & 0x0fffu16) != 0x01c0u16 {
-            std.os.DirFd.close_quiet(move dir)
-            return Option<std.os.DirFd>.None
-        }
-        return Option<std.os.DirFd>.Some(move dir)
-    }
-    if mode != 0x01c0u16 {
-        std.os.DirFd.close_quiet(move dir)
-        return Option<std.os.DirFd>.None
-    }
-    Option<std.os.DirFd>.Some(move dir)
-}
-
-/// Opens the pinned `0700` `euid`-owned `k2-tables` directory under `cache_dir`, walking every
-/// ancestor with `O_NOFOLLOW` as `euid`/root-owned dirs with no group/other write unless sticky.
-/// With `create`, missing segments and the leaf are created `0700`; read paths pass `false`.
-priv fn k2_open_private_cache_dir(cache_dir: str, create: bool) -> Option<(std.os.DirFd, u32)> needs { std.os.Libc } {
-    let clean = k2_clean_cache_dir(cache_dir)
-    let Option.Some(clean_path) = clean else { return Option<(std.os.DirFd, u32)>.None }
-    let Option.Some(euid) = std.os.current_euid() else { return Option<(std.os.DirFd, u32)>.None }
-    let cur: std.os.DirFd = try {
-        std.os.DirFd.open_dir_nofollow("/")?
-    } catch {
-        std.os.Errno { .. } => return Option<(std.os.DirFd, u32)>.None
-    }
-    let root_st = (try cur.borrow().fstat()).ok()
-    let Option.Some(root_cst) = root_st else {
-        std.os.DirFd.close_quiet(move cur)
-        return Option<(std.os.DirFd, u32)>.None
-    }
-    if !blood.drive_core.is_safe_cache_ancestor(root_cst, euid) {
-        std.os.DirFd.close_quiet(move cur)
-        return Option<(std.os.DirFd, u32)>.None
-    }
-    let rest: str = clean_path[1u64..clean_path.len()]
-    let seg_start = 0u64
-    for i in 0u64..(rest.len() + 1u64) {
-        if i == rest.len() || rest.byte(i) == '/' {
-            let seg = rest[seg_start..i]
-            let child_opt = k2_open_ancestor_seg(cur, seg, create, euid)
-            let Option.Some(child) = child_opt else {
-                std.os.DirFd.close_quiet(move cur)
-                return Option<(std.os.DirFd, u32)>.None
-            }
-            std.os.DirFd.close_quiet(move cur)
-            cur = child
-            seg_start = i + 1u64
-        }
-    }
-    let tables_opt = k2_open_tables_subdir(cur, create, euid)
-    std.os.DirFd.close_quiet(move cur)
-    let Option.Some(tables_fd) = tables_opt else { return Option<(std.os.DirFd, u32)>.None }
-    Option<(std.os.DirFd, u32)>.Some((move tables_fd, euid))
-}
-
 /// Reads and unpacks one `K2TablesMemo` leaf directly inside the pinned `k2-tables` directory
 /// with nonblocking `O_NOFOLLOW`, bounded to `K2_TABLES_MEMO_MAX_BYTES` and `0400`/`0600` owned
 /// single-link regular files.
 priv fn k2_read_memo_at(dir_fd: std.os.DirFd, leaf: str, euid: u32) -> Option<K2TablesMemo> needs { std.os.Libc } {
-    let leaf_bytes = std.bytes.of_str(leaf)
-    if !(try std.os.validate_single_leaf_bytes_in(false, leaf_bytes.view_of())).is_ok() {
-        return Option<K2TablesMemo>.None
-    }
-    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
-    let opened = (try dir_fd.open_at_bytes(leaf_bytes.view_of(), flags, 0u32)).ok()
-    let Option.Some(fd) = opened else { return Option<K2TablesMemo>.None }
-    defer std.os.close_quiet(move fd)
-    let st_opt = (try fd.borrow().fstat()).ok()
-    let Option.Some(st) = st_opt else { return Option<K2TablesMemo>.None }
-    let meta = std.sys.stat_meta(st)
-    if !(meta.kind is .File) || meta.len == 0u64 || meta.len > K2_TABLES_MEMO_MAX_BYTES {
-        return Option<K2TablesMemo>.None
-    }
-    if std.sys.stat_uid(st) != euid || std.sys.stat_nlink(st) != 1u64 {
-        return Option<K2TablesMemo>.None
-    }
-    let mode = std.sys.stat_mode(st) & 0x0fffu16
-    if mode != 0x0100u16 && mode != 0x0180u16 { return Option<K2TablesMemo>.None }
-    let limit = meta.len + 1u64
-    let buf = std.bytes.Bytes.zeroed(limit)
-    let total = 0u64
-    let failed = false
-    while total < limit {
-        let slice: [u8] = buf.slice_mut(total, limit)
-        let read_res: Option<u64> = try {
-            Option.Some(std.os.read(fd, mut slice)?)
-        } catch {
-            std.os.Errno { .. } => Option<u64>.None
-        }
-        match read_res {
-            Option.Some(n) => {
-                if n == 0u64 { break }
-                total += n
-            }
-            Option.None => {
-                failed = true
-                break
-            }
-        }
-    }
-    if failed || total != meta.len { return Option<K2TablesMemo>.None }
-    let exact = buf.view_of()[0u64..total]
-    (try blood.codec.unpack_bytes<K2TablesMemo>(exact)).ok()
+    let raw = blood.host.read_private_memo_at(dir_fd, leaf, euid, K2_TABLES_MEMO_MAX_BYTES)
+        ?? return .None
+    (try blood.codec.unpack_bytes<K2TablesMemo>(raw.view_of())).ok()
 }
 
 /// Packs `memo` and writes it atomically to `leaf` inside the pinned `k2-tables` directory via
@@ -1133,15 +1085,13 @@ priv fn verify_k2_tables_at_in(lib: QueryStd, bundle_fd: std.os.DirFd, cache_dir
     let in_proc_hit = reusable && lib.verified_tables is .Some(memo) && memo == expected
     if in_proc_hit && lib.frozen { return true }
     if reusable {
-        let cache_opt = k2_open_private_cache_dir(cache_dir.clone(), false)
-        match move cache_opt {
-            Option.Some(pair) => {
-                let (tables_fd, euid) = pair
+        match blood.host.open_private_cache_dir(cache_dir, K2_TABLES_CACHE_SUBDIR) {
+            .Open { dir: tables_fd, euid, .. } => {
                 defer std.os.DirFd.close_quiet(move tables_fd)
                 let cached = k2_read_memo_at(tables_fd, memo_leaf.clone(), euid)
                 if cached is Option.Some(memo) && memo == expected { return true }
             }
-            Option.None => {}
+            .Missing | .Invalid => {}
         }
     }
     if !in_proc_hit {
@@ -1166,14 +1116,12 @@ priv fn verify_k2_tables_at_in(lib: QueryStd, bundle_fd: std.os.DirFd, cache_dir
         if names_digest != lib.catalog || sources_digest != lib.sources { return false }
     }
     if reusable && !lib.frozen {
-        let cache_opt = k2_open_private_cache_dir(cache_dir, true)
-        match move cache_opt {
-            Option.Some(pair) => {
-                let (tables_fd, _euid) = pair
+        match blood.host.open_private_cache_dir(cache_dir, K2_TABLES_CACHE_SUBDIR, .CreateMissing) {
+            .Open { dir: tables_fd, .. } => {
                 defer std.os.DirFd.close_quiet(move tables_fd)
                 let _ = k2_write_memo_at(tables_fd, memo_leaf, expected)
             }
-            Option.None => {}
+            .Missing | .Invalid => {}
         }
     }
     true
@@ -1449,10 +1397,15 @@ priv fn QueryStd.genesis_at(mut lib: QueryStd, mut disk: blood.drive_core.Disk, 
     } else { .None }
     if read_cache && lib.dir != "" && bundle != dir {
         // Only a sealed, immutable toolchain sysroot opens lazily (mid-pack damage fails closed
-        // on demand/publish like std.names/std.sources; BLOOD_VERIFY=1 bypasses). Mutable
-        // user-cache capsules stay eager so mid-pack damage self-heals and pruning cannot race.
-        let mode = if lib.k2 && !lib.catalog.is_zero() && !lib.sources.is_zero() {
-            GenesisOpen.Lazy
+        // on demand, `BLOOD_VERIFY=1|full`, `Session.audit`, `Session.admit_image`, and compaction;
+        // `BLOOD_VERIFY=1|full` also bypasses cached genesis). Mutable user-cache capsules stay
+        // eager so mid-pack damage self-heals and pruning cannot race.
+        let mode = if query_std_is_sealed(lib) {
+            if query_std_backing(lib).dir() is .Some(sd) && sd == bundle {
+                GenesisOpen.Shared
+            } else {
+                GenesisOpen.Lazy
+            }
         } else {
             GenesisOpen.Eager
         }
@@ -1506,7 +1459,7 @@ priv fn query_std_path_overlaps(rel: str, paths: Vec<str>) -> bool {
 /// against `table.selects` below.
 priv fn query_std_check_arg_pre(root: str, arg: str, paths: Vec<str>) -> bool needs { std.sys.Fs } {
     if arg == "" || arg == "." || arg.ends_with("/") || arg.ends_with("\\") { return false }
-    if !arg.ends_with(".blood") { return true }
+    if !blood.host.has_blood_source_ext(arg) { return true }
     if blood.drive.checkout_rel_fault(arg) is .Some(_) || blood.drive_core.path_is_drive_prefix(arg) { return false }
     let target = qv2_target(root, arg)
     if target == "" || target == "." || target.ends_with("/") || target.ends_with("\\") { return false }
@@ -1555,7 +1508,7 @@ priv fn query_std_check_dir(mut disk: blood.drive_core.Disk, root: str, arg: str
 priv fn query_std_check_selects_hit(names: Vec<str>, selects: blood.ingest.FrozenLookup<str, bool>) -> bool {
     for arg in names {
         if selects.probe(arg) is .Some(_) { return true }
-        if arg.ends_with(".blood") {
+        if blood.host.has_blood_source_ext(arg) {
             let base = query_std_path_basename(arg)
             if base != arg && selects.probe(base) is .Some(_) { return true }
         } else {
@@ -1583,6 +1536,19 @@ priv struct StdNamesMemo {
     priv sources: blood_core.ContentDigest
     priv tree: Option<blood_core.SnapshotId> = .None
     priv table: StdNames
+    priv catalog_source: StdCatalogSource = .Empty
+}
+
+priv fn std_memo_source_matches(
+    src: StdCatalogSource,
+    count: u64,
+    lib: QueryStd,
+) -> bool needs { std.os.Libc } {
+    match src {
+        .Empty => count == 0u64
+        .Flat { .. } => true
+        .Shared { dir, .. } => query_std_backing(lib).dir() is .Some(sd) && sd == dir
+    }
 }
 
 /// Validate one `profile --prove` or `profile --cdylib` target before mounting the frozen library
@@ -1594,7 +1560,7 @@ priv fn query_std_profile_selector(
     if arg == "." || arg.ends_with("/") {
         return query_std_check_dir(mut disk, root, arg, lib)
     }
-    if arg.ends_with(".blood") {
+    if blood.host.has_blood_source_ext(arg) {
         return if query_std_check_arg_pre(root, arg, lib.paths) { .Some(arg.clone()) } else { .None }
     }
     if arg == "" || arg == ".." || arg.contains("\\") || arg.contains(":") {
@@ -1619,7 +1585,7 @@ priv fn query_std_selects_blocked(
 ) -> bool {
     if cmd is .Build { entry, .. } {
         if table.selects.probe(entry) is .Some { return true }
-        if !entry.ends_with(".blood") && table.selects.probe(normalize_raw_ident_path(entry)) is .Some {
+        if !blood.host.has_blood_source_ext(entry) && table.selects.probe(normalize_raw_ident_path(entry)) is .Some {
             return true
         }
     }
@@ -1630,17 +1596,17 @@ priv fn query_std_selects_blocked(
             let norm = normalize_raw_ident_path(arg)
             if norm != arg && table.selects.probe(norm) is .Some { return true }
             if checks_pkgs {
-                for g in table.summary.groups {
-                    if g.pkg == arg || g.pkg == norm { return true }
+                for sp in table.summary.pkgs {
+                    if sp.pkg == arg || sp.pkg == norm { return true }
                 }
             }
         }
     } else if cmd is .Check {
         for arg in selectors {
-            if arg.ends_with(".blood") { continue }
+            if blood.host.has_blood_source_ext(arg) { continue }
             let norm = normalize_raw_ident_path(arg)
-            for g in table.summary.groups {
-                if g.pkg == arg || g.pkg == norm { return true }
+            for sp in table.summary.pkgs {
+                if sp.pkg == arg || sp.pkg == norm { return true }
             }
         }
     }
@@ -1740,7 +1706,13 @@ priv fn query_std_overlay_with(
         && !lib.key.is_zero() && !lib.catalog.is_zero() && !lib.sources.is_zero()
     let memo_tree: Option<blood_core.SnapshotId> = match memo {
         .Some(m) if can_memo && m.key == lib.key
-            && m.catalog == lib.catalog && m.sources == lib.sources => m.tree
+            && m.catalog == lib.catalog && m.sources == lib.sources => {
+            if std_memo_source_matches(m.catalog_source, m.table.summary.catalog_count, lib) {
+                m.tree
+            } else {
+                .None
+            }
+        }
         .Some | .None => .None
     }
     let (overlay, table) = match memo_tree {
@@ -1748,7 +1720,8 @@ priv fn query_std_overlay_with(
             let .Some(m) = memo else { return .None }
             if query_std_selects_blocked(cmd, selectors, m.table) { return .None }
             if !query_std_backing_matches(mut owner, lib, dir, want_tree) { return .None }
-            (StdOverlay { origin: .Backed }, m.table.clone())
+            let src = m.catalog_source.clone()
+            (StdOverlay { origin: .Backed, catalog_source: move src }, m.table.clone())
         }
         .None => {
             let (ov, tbl) = lib.genesis(mut disk, dir, location, emit) ?? return .None
@@ -1769,6 +1742,7 @@ priv fn query_std_overlay_with(
                     memo = .Some(StdNamesMemo {
                         key: lib.key, catalog: lib.catalog, sources: lib.sources,
                         tree: .Some(want_tree), table: tbl.clone(),
+                        catalog_source: ov.catalog_source.clone(),
                     })
                 }
             }
@@ -1809,6 +1783,60 @@ priv fn std_proof_packs_present(dir: str) -> bool needs { std.sys.Fs } {
         if !(st.kind is .File) { return false }
     }
     true
+}
+
+/// True when `lib` carries a sealed sysroot manifest with non-zero table digests.
+priv fn query_std_is_sealed(lib: QueryStd) -> bool {
+    lib.k2 && !lib.catalog.is_zero() && !lib.sources.is_zero()
+}
+
+/// Upstream `std` seal digest for `lib`, or `.None` when no `std` sysroot is mounted.
+priv fn query_std_upstream(lib: QueryStd) -> Option<blood_core.ContentDigest> {
+    if lib.paths.len() != 0 { .Some(lib.key) } else { .None }
+}
+
+/// Side-effect-free check for whether `dir` names the same directory as the
+/// configured user cache root (`blood.host.CacheEnv.root()`), matching normalized
+/// separators/case and resolved physical paths (symlinked ancestors) without
+/// probing writability or creating a fallback temporary directory.
+priv fn query_std_aliases_user_cache(dir: str) -> bool needs { std.os.Libc } {
+    let env = hc_current_env()
+    let .Some(cache_base) = hc_xdg_base_dir_for(env) else { return false }
+    let norm_dir = std.path.normalize_in(env.flavor, dir)
+    let norm_cache = std.path.normalize_in(env.flavor, cache_base)
+    if norm_dir != "" && norm_cache != "" && hc_path_eq_for(env, norm_dir, norm_cache) {
+        return true
+    }
+    let .Some(real_dir) = resolve_local_abs(env.flavor, dir) else { return false }
+    let .Some(real_cache) = resolve_local_abs(env.flavor, cache_base) else { return false }
+    hc_path_eq_for(env, real_dir, real_cache)
+}
+
+/// Builds the caller-supplied [[blood.store_v2.StdBacking]] for `lib`, reading
+/// `BLOOD_VERIFY=1|full` once. Only a sealed, immutable toolchain sysroot whose
+/// root does not alias the prunable user cache ([[query_std_aliases_user_cache]])
+/// supplies a shared directory (never read from `.blood/`); unsealed, empty, or
+/// user-cache-aliased sysroots leave `dir` as `.None` and keep a private workspace
+/// `backing` copy.
+///
+/// Trust boundary: a shared `backing.seal` assumes the toolchain sysroot is immutable
+/// and trusted. Normal runs verify the pack stamp, header/footer, and slot-table
+/// metadata at pin time and each demanded frame's `blob_id` on read; undemanded frames
+/// are verified in full under `BLOOD_VERIFY=1|full` (`BackingVerify.Audit`),
+/// `Session.audit`, `Session.admit_image`, and compaction.
+priv fn query_std_backing(lib: QueryStd) -> blood.store_v2.StdBacking needs { std.os.Libc } {
+    let verify = if query_std_verify_full() {
+        blood.store_v2.BackingVerify.Audit
+    } else {
+        blood.store_v2.BackingVerify.OnDemand
+    }
+    if lib.dir == "" || !query_std_is_sealed(lib) || lib.key.is_zero() {
+        return blood.store_v2.StdBacking.new(.None, verify)
+    }
+    if query_std_aliases_user_cache(lib.dir) {
+        return blood.store_v2.StdBacking.new(.None, verify)
+    }
+    blood.store_v2.StdBacking.new(.Some(std_bundle(lib.dir, lib.key)), verify)
 }
 
 /// Resolves the running toolchain's read-only `proofs/<id>` directory for an

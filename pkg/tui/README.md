@@ -88,8 +88,9 @@ test "the button adds one" {
 ## Key files
 
 - `color.blood`, `id.blood` — 4-byte packed `Color` and SplitMix64 hierarchical `Id` (`NO_ID`, `ROOT_ID`)
-- `style.blood`, `theme.blood` — typed whole-cell `Sizing`, `Align`, `Justify`, `TextAlign`, `Anchor`, `Axis`, `Border`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, leaf `*Options`, and pre-resolved non-`Copy` `Theme` (`InkPen`)
+- `style.blood`, `theme.blood` — typed whole-cell `Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, leaf `*Options`, and pre-resolved non-`Copy` `Theme` (`InkPen`)
 - `view.blood`, `leaves.blood` — declarative `View<Msg>` builder with `defer`-scoped trailing-brace containers (transparent unkeyed `box`, `row`, `col`, explicit `box_keyed`, `row_keyed`, `col_keyed`, `scroll`, `overlay`, `rich`, `keyed`, `indexed`, `with_theme`), flat labeled options with full domain field names (`width`, `height`, `foreground`, `background`, `padding`, `border_color`), linear `Group`/`IdScope`, `RichGroup`, and `()`-returning leaves (including `canvas` and `input_box`; read `v.last_id()` when needed)
+- `canvas.blood` - public visible-rect queries and clipped canvas paint helpers
 - `runtime.blood` — headless and hosted `Runtime<Msg>`, getters/setters, and retained-frame query helpers
 - `commands.blood` — `KeyChord` matching and command-palette fuzzy filtering
 - `input.blood` — `ui.doc`-backed `TextInputState`, `TextInputOptions`, `text_input`, and `text_input_themed`
@@ -100,10 +101,11 @@ test "the button adds one" {
   - `dialog.blood` — `ConfirmOptions` (`modal` takes `tui.Overlay` directly), `modal`, `confirm_dialog`
   - `feedback.blood` — `ToastKind`, `SpinnerStyle`, `spinner_glyph`, `toast`
   - `table.blood` — `TableCol`, `TableSort`, `TableState`, width resolution, `table_header`, `table_row`, `table_cell`
-- `engine/` (`namespace tui.engine`, plus `namespace tui` canvas helpers & `Runtime` host/settle methods):
+- `engine/` (`namespace tui.engine`, plus `namespace tui` `Runtime` host/settle methods):
   - `packed.blood`, `slab.blood` — 16-byte packed `TuiStyle`, SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `NodeKind`, `RichSpan`, `Hit`, and slot tables
   - `metrics.blood`, `measure.blood`, `flex.blood`, `place.blood`, `hit.blood` — whole-cell integer layout and overlay-aware hit testing
-  - `scratch.blood`, `text.blood`, `widgets.blood`, `raster.blood`, `surface.blood` — `terminal.Grid` rasterizer (allocation-free on warm frames with reused `PaintScratch`) and public canvas helpers
+  - `scratch.blood`, `text.blood`, `widgets.blood`, `raster.blood`, `surface.blood` -
+    `terminal.Grid` rasterizer (allocation-free on warm frames with reused `PaintScratch`)
   - `focus.blood` — `FocusState`, traversal, collapsed-focus sync, and overlay focus traps
   - `host.blood` — terminal host open, flush state machine, rx decode, and resize/ground probes
   - `settle.blood` — focus/hover settlement, render loop, canvas layering, event routing, and `run`
