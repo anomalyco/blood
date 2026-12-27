@@ -566,9 +566,12 @@ pick_std_tests_prefix() {
   printf '%s\n' "$1" >> "$tmp/std_pfx"
 }
 
+# Match U+1FA78 alias paths (raw and core.quotePath=true octal) so they fall through to the
+# unsupported-character refusal below instead of being skipped as non-Blood files.
+alias_ext=$(printf '.\360\237\251\270')
 while IFS= read -r f; do
   case $f in
-    *.blood|*.blood\") ;;
+    *.blood|*.blood\"|*"$alias_ext"|*"$alias_ext"\"|*'.\360\237\251\270"') ;;
     *) continue ;;
   esac
   case $f in
@@ -628,7 +631,6 @@ while IFS= read -r f; do
     compiler/drive/test_run/exec/core.blood) pick "compiler/drive/scalpel_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood" ;;
     compiler/drive/test_run/replay.blood) pick "compiler/drive/qv2/staged_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood"; pick "compiler/drive/test_run/verdicts_tests.blood" ;;
     compiler/drive/cli_guide.blood) pick "compiler/drive/cli/eval_dx_tests.blood"; pick "compiler/drive/cli/new_tests.blood"; pick "compiler/drive/cli_tests.blood"; pick "compiler/drive/read/query_tests.blood"; pick "compiler/drive/scalpel_tests.blood" ;;
-    compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
     compiler/drive/packages/catalog_data.blood) pick "compiler/drive/packages/search_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/cli/views.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/drive/lint/select.blood) pick "compiler/lint/text_push_tests.blood" ;;
@@ -646,10 +648,14 @@ while IFS= read -r f; do
       ;;
     compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/*.blood)
       if ! is_test_file "$f"; then
+        pick "compiler/drive/cli/rewrite/drop_batches_tests.blood"
         pick "compiler/drive/cli/rewrite/hints_tests.blood"
         pick "compiler/drive/cli/rewrite/release_tests.blood"
         pick "compiler/drive/rewrite_tests.blood"
       fi
+      ;;
+    compiler/drive_core/workspace/manifest/drop_batches.blood)
+      pick "compiler/drive/cli/rewrite/drop_batches_tests.blood"
       ;;
     compiler/drive_core/toolchain/clang_config.blood)
       for _tt in direct_ld link_toolchain lld win_lld link_exec; do
