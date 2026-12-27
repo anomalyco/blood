@@ -3,6 +3,20 @@ namespace std
 
 /// `PIPE_TYPE_MESSAGE (0x4) | PIPE_READMODE_MESSAGE (0x2)` for `ERROR_MORE_DATA` coverage.
 priv const WIN_STDIO_TEST_PIPE_MESSAGE: u32 = 6
+/// `FILE_FLAG_NO_BUFFERING (0x2000_0000) | FILE_FLAG_DELETE_ON_CLOSE (0x0400_0000)`.
+priv const WIN_STDIO_TEST_NO_BUF_TEMP: u32 = 0x2400_0000
+/// `FILE_SHARE_READ` for opening mailslot writer handles.
+priv const WIN_STDIO_TEST_SHARE_READ: u32 = 1
+
+@target(os: "windows")
+priv shareable extern service WinMailslotTestSys {
+    fn create_mailslot_w(
+        name: Option<std.rt.WinPtr>,
+        max_msg: u32,
+        read_timeout: u32,
+        sa: Option<std.rt.WinPtr>,
+    ) -> u64 = "CreateMailslotW"
+}
 
 @derive(Copy)
 priv struct OverlappedPipe {
@@ -62,6 +76,120 @@ priv fn win_stdio_test_wait_event_reset(ev: u64) -> bool {
         provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(1)) }
     }
     false
+}
+
+priv fn win_stdio_test_io_errno(
+    handle: u64,
+    dir: WinIoDir,
+    buf_addr: u64,
+    chunk: u32,
+    kind: WinStdioHandleKind,
+    mut accepted: u64,
+) -> i32 {
+    match try win_stdio_io_once(handle, dir, buf_addr, chunk, kind, mut accepted) {
+        .Ok => 0,
+        .Err(err) => err.code,
+    }
+}
+
+test "Windows stdio skips overlapped retry on sync handles and maps sync unknown to Other" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "b2_win_sync_stdio")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+
+        // Synchronous FILE_FLAG_NO_BUFFERING unaligned I/O must return EINVAL without retrying
+        // overlapped (no SIG_TBL or FLS event allocation).
+        let nb_wide = std.sys.utf8_to_utf16_nul(std.path.join(dir, "nobuf.bin"))
+        let rw = WINP_GENERIC_READ | WINP_GENERIC_WRITE
+        let nb = winp_create_file(
+            winp_slice_u16_ptr(nb_wide.view_of()), rw, std.sys.WIN_SHARE_ALL, 0,
+            WIN_CREATE_ALWAYS, WIN_STDIO_TEST_NO_BUF_TEMP,
+        )
+        let _ = std.u64.black_box(nb_wide.len())
+        assert nb != 0
+        assert nb != WINP_INVALID_HANDLE
+        defer winp_close_handle(nb)
+
+        assert win_handle_is_synchronous(nb)
+        assert !win_handle_is_synchronous(0)
+        assert !win_handle_is_synchronous(WIN_INVALID_HANDLE)
+        let nt_slot = std.rt.root_at(std.rt.ROOT_WIN_NT_STATE)
+        assert std.rt.atomic_load_at<u32>(nt_slot, .Acquire) == 2
+
+        let tbl_before = win_console_table_peek()
+        let fls_slot = std.rt.root_at(std.rt.ROOT_WIN_FLS_IDX)
+        let fls_before = std.rt.atomic_load_at<u32>(fls_slot, .Acquire)
+        let unaligned: [u8; 3] = [1, 2, 3]
+        let uptr = win_fs_u8_ptr(unaligned)
+        let accepted: u64 = 0
+        assert win_stdio_test_io_errno(nb, .Write, uptr, 3, .Disk, mut accepted) == std.os.EINVAL
+        assert accepted == 0
+        assert win_stdio_test_io_errno(nb, .Read, uptr, 3, .Disk, mut accepted) == std.os.EINVAL
+        assert accepted == 0
+        assert win_stdio_test_io_errno(nb, .Write, uptr, 3, .Other, mut accepted) == std.os.EINVAL
+        assert accepted == 0
+        let _ = std.u64.black_box(uptr)
+        assert win_console_table_peek() == tbl_before
+        assert std.rt.atomic_load_at<u32>(fls_slot, .Acquire) == fls_before
+
+        // FILE_BEGIN cursor advance must not double-advance a handle whose kernel write already
+        // moved CurrentByteOffset (0 -> 4, not 0 -> 4 -> 8).
+        let sync_wide = std.sys.utf8_to_utf16_nul(std.path.join(dir, "sync.bin"))
+        let sh = winp_create_file(
+            winp_slice_u16_ptr(sync_wide.view_of()), rw, std.sys.WIN_SHARE_ALL, 0,
+            WIN_CREATE_ALWAYS, WINP_FILE_ATTRIBUTE_NORMAL,
+        )
+        let _ = std.u64.black_box(sync_wide.len())
+        assert sh != 0
+        assert sh != WINP_INVALID_HANDLE
+        defer winp_close_handle(sh)
+        let raw_ev = std.rt.win_fls_io_event()
+        assert raw_ev != 0
+        let lock_word: [u64; 1] = [0]
+        let lock_a = win_fs_u64_ptr(lock_word)
+        let payload = b"abcd"
+        let wrote = win_stdio_test_disk_write_locked(
+            lock_a, sh, win_fs_u8_ptr(payload), 4, raw_ev | WIN_OVERLAPPED_EVENT_NO_IOCP,
+            mut accepted,
+        )?
+        let _ = std.u64.black_box(lock_a)
+        assert wrote == 4
+        assert accepted == 4
+        let cur: i64 = -1
+        assert provide { WinFsSys } { WinFsSys.set_file_pointer_ex(sh, 0, mut cur, 1) } != 0
+        assert cur == 4
+
+        // Valid FILE_TYPE_UNKNOWN mailslots map to .Pipe only when non-synchronous.
+        let pid = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_current_process_id() }
+        let uid = std.sync.next_unique_id()
+        let ms_wide = std.sys.utf8_to_utf16_nul("\\\\.\\mailslot\\b2_stdio_${pid}_${uid}")
+        let ms_ptr = winp_slice_u16_ptr(ms_wide.view_of())
+        let ms_srv = provide { WinMailslotTestSys } {
+            WinMailslotTestSys.create_mailslot_w(std.rt.win_opt_ptr(ms_ptr), 0, 0, .None)
+        }
+        assert ms_srv != 0
+        assert ms_srv != WINP_INVALID_HANDLE
+        defer winp_close_handle(ms_srv)
+        let ms_sync = winp_create_file(
+            ms_ptr, WINP_GENERIC_WRITE, WIN_STDIO_TEST_SHARE_READ, 0, WINP_OPEN_EXISTING,
+            WINP_FILE_ATTRIBUTE_NORMAL,
+        )
+        assert ms_sync != 0
+        assert ms_sync != WINP_INVALID_HANDLE
+        defer winp_close_handle(ms_sync)
+        let ms_ov = winp_create_file(
+            ms_ptr, WINP_GENERIC_WRITE, WIN_STDIO_TEST_SHARE_READ, 0, WINP_OPEN_EXISTING,
+            WINP_FILE_FLAG_OVERLAPPED,
+        )
+        let _ = std.u64.black_box(ms_wide.len())
+        assert ms_ov != 0
+        assert ms_ov != WINP_INVALID_HANDLE
+        defer winp_close_handle(ms_ov)
+        assert win_stdio_handle_kind(ms_sync) is .Other
+        assert win_stdio_handle_kind(ms_ov) is .Pipe
+        assert win_stdio_handle_kind(ms_srv) is .Pipe
+    }
 }
 
 test "Windows stdio paths handle overlapped null devices and disk files" {
@@ -296,4 +424,18 @@ test "Windows stdio paths handle overlapped duplex, message-mode, and sync pipes
         sync_srv_open = false
         assert win_read_stdin_file(syncp.client, .Pipe, mut got, 4)? == 0
     }
+}
+
+namespace std.rt
+
+/// Forwards to [[win_overlapped_disk_io_locked]] for the `FILE_BEGIN` cursor-advance test.
+priv fn std.win_stdio_test_disk_write_locked(
+    lock_a: u64,
+    handle: u64,
+    buf_addr: u64,
+    chunk: u32,
+    ev: u64,
+    mut accepted: u64,
+) -> u64 fails { std.os.Errno } {
+    win_overlapped_disk_io_locked(lock_a, handle, .Write, buf_addr, chunk, ev, mut accepted)?
 }
