@@ -277,10 +277,27 @@ priv fn render_no_project(root: str, fmt: blood.diag.RenderFormat) -> blood.diag
     }
 }
 
-/// Refuse a store path under a lexical `.blood/` directory when `.blood` itself is a symlink,
-/// when the resolved store escapes that lexical parent, or when an uncreated path under `.blood/`
-/// crosses a symlink. Parent-directory symlinks above `.blood` (such as `alias_a -> a`) still match
-/// because both sides canonicalize that parent identically.
+/// Verifies an already-resolved store directory and its optional `k2-cache` child via pinned
+/// `O_DIRECTORY | O_NOFOLLOW` handles without listing contents. Driver consumers wired through
+/// [[open_store_subdir]] or [[open_store_child_path]] check their own subdirectories no-follow
+/// (emitter-owned subdirectories beneath `k2-objects` are outside this check).
+priv fn store_root_and_cache_ok(real_db: str) -> bool needs { std.sys.Fs } {
+    let opts = blood.host.StageDir.OpenOptions {}
+    let .Ok(root) = move (try blood.host.StageDir.open(real_db, opts)) else { return false }
+    defer blood.host.StageDir.close(move root)
+    match move (try root.open_child(K2_CACHE_LEAF, opts)) {
+        .Ok(cache) => { blood.host.StageDir.close(move cache); true }
+        .Err(err) => err.kind is .NotFound,
+    }
+}
+
+/// Refuse a store path under a lexical `.blood/` directory when `.blood` itself is a symlink or
+/// non-directory, when the resolved store escapes that lexical parent, when an uncreated path under
+/// `.blood/` crosses a symlink or non-directory, or when the resolved store or its `k2-cache` child
+/// is a symlink, non-directory, or unreadable. Fails closed on non-`NotFound` `lstat` and
+/// directory-open errors without enumerating cache contents. Parent-directory symlinks above
+/// `.blood` (such as `alias_a -> a`) still match because both sides canonicalize that parent
+/// identically.
 priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> needs { std.os.Libc } {
     if !disk.is_system() { return Option<blood.diag.Rendered>.None }
     let flavor = std.path.host_flavor()
@@ -288,7 +305,8 @@ priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: b
     let dot_blood_seg = if tail_segs.len() > 0 { tail_segs[0].clone() } else { ".blood" }
     let dot_blood = cli_join_rel_in(flavor, lex_raw, dot_blood_seg)
     let escaped = false
-    if ws_kind_at(dot_blood) is .Some(std.sys.FileKind.Symlink) {
+    let dot_state = provide { std.sys.SystemFs } { k2_run_dir_state(dot_blood) }
+    if dot_state is .Invalid {
         escaped = true
     } else if checkout_resolve(db) is .Some(real_db) {
         let lex_owner = checkout_dir_key(disk, lex_raw)
@@ -297,20 +315,23 @@ priv fn cli_symlinked_store_refusal(disk: blood.drive_core.Disk, db: str, fmt: b
             Option.Some(lo) => cli_same_owner_in(flavor, lo, real_owner)
             Option.None => false
         }
-        if !same { escaped = true }
+        // Pin resolved `real_db` so an internal `.blood/store -> store-main` link still validates
+        // the target store's `k2-cache` without tripping on the link itself.
+        if !same || !provide { std.sys.SystemFs } { store_root_and_cache_ok(real_db) } {
+            escaped = true
+        }
     } else {
         let dot_key = cli_collapse_path_key_for(flavor, dot_blood)
-        let cur = cli_collapse_path_key_for(flavor, db)
+        let db_key = cli_collapse_path_key_for(flavor, db)
+        let cur = db_key.clone()
         loop {
-            if ws_kind_at(cur) is .Some(std.sys.FileKind.Symlink) { escaped = true; break }
+            let state = provide { std.sys.SystemFs } { k2_run_dir_state(cur) }
+            // An existing directory whose `checkout_resolve` returned `None` cannot be verified.
+            if state is .Invalid || (cur == db_key && state is .Dir) { escaped = true; break }
             let next = cli_dir_of_in(flavor, cur)
             if cur == dot_key || next == cur { break }
             cur = next
         }
-    }
-    // The cache sits one folder below the store, and a checkout can bring a link under that name.
-    if ws_kind_at(cli_join_rel_in(flavor, db, K2_CACHE_LEAF)) is .Some(.Symlink) {
-        escaped = true
     }
     if !escaped { return Option<blood.diag.Rendered>.None }
     let message = "refusing symlinked .blood/ store at $db; pass the target store path with --db DIR instead"
@@ -601,6 +622,59 @@ priv fn cli_check_cache_dir_override_in(
     }
 }
 
+priv fn cli_cache_candidates_outside(
+    cands: [str],
+    boundaries: [str],
+    scope: blood.drive_core.CheckoutScope,
+) -> bool needs { std.os.Libc } {
+    for boundary in boundaries {
+        for cand in cands {
+            let chk = try blood.drive_core.check_cache_outside_checkout(cand, boundary, scope)
+            if chk is .Err(_) { return false }
+        }
+    }
+    true
+}
+
+/// Resolves the `toolchain` directory holding `k2-tables/` without warning, creating a fallback
+/// directory, or exiting when the cache root or `toolchain` child is absent or unusable. Returns
+/// `""` when the physical `cwd` cannot be determined or when the cache root or
+/// `toolchain/k2-tables` lies inside `checkout_root` (or its enclosing checkout) or the current
+/// working directory's enclosing checkout (`.GitWorktree` for explicit `BLOOD_CACHE_DIR`,
+/// `.Project` for default roots, matching [[guarded_host_obj_cache_dir]]).
+priv fn guarded_std_tables_memo_dir(
+    checkout_root: Option<str>,
+    access: blood.host.CacheAccess,
+) -> str needs { std.os.Libc } {
+    let env = provide { std.sys.SystemEnv } { blood.host.CacheEnv.from_env() }
+    let .Some(base) = env.root() else { return "" }
+    let leaf = blood.drive_core.TOOLCHAIN_CACHE_LEAF
+    if !blood.drive_core.is_cache_dir_usable(base, [leaf.clone()], access) { return "" }
+    let .Some(cwd_start) = cli_physical_cwd_start(blood.drive_core.call_cwd()) else { return "" }
+    let tc_dir = std.path.join_in(env.flavor, base, leaf)
+    let tables_dir = std.path.join_in(env.flavor, tc_dir, K2_TABLES_CACHE_SUBDIR)
+    let scope: blood.drive_core.CheckoutScope =
+        if env.cache_dir != "" { .GitWorktree } else { .Project }
+    let disk = blood.drive_core.system_disk()
+    let boundaries: Vec<str> = []
+    if checkout_root is .Some(root) && root != "" {
+        boundaries.push(root.clone())
+        if (try std.os.physical_path(root)) is .Ok(phys)
+            && cli_checkout_boundary_for(mut disk, phys, scope) is .Some(br)
+            && !boundaries.contains(br)
+        {
+            boundaries.push(br)
+        }
+    }
+    if cli_checkout_boundary_for(mut disk, cwd_start, scope) is .Some(cb)
+        && !boundaries.contains(cb)
+    {
+        boundaries.push(cb)
+    }
+    if !cli_cache_candidates_outside([base, tables_dir], boundaries.view_of(), scope) { return "" }
+    tc_dir
+}
+
 /// Permitted `v1/bin-id` cache access after store preflight succeeds. Explicit `BLOOD_CACHE_DIR`
 /// (including `v1/bin-id`) was already rejected when inside any checked boundary; for a default
 /// `CacheEnv` root (which remains allowed with `--db` when `BLOOD_OBJ_CACHE` is disabled or
@@ -617,14 +691,11 @@ priv fn cli_resolved_identity_access(
     if env.cache_dir != "" { return .ReadWrite }
     let .Some(root) = env.root() else { return .ReadOnly }
     let bin_id = join_cache_subdirs(env.flavor, root, blood.emit.IDENTITY_CACHE_SUBDIRS)
-    for boundary in boundaries {
-        for cand in [root.clone(), bin_id.clone()] {
-            if (try blood.drive_core.check_cache_outside_checkout(cand, boundary, .Project)) is .Err(_) {
-                return .ReadOnly
-            }
-        }
+    if cli_cache_candidates_outside([root, bin_id], boundaries, .Project) {
+        .ReadWrite
+    } else {
+        .ReadOnly
     }
-    .ReadWrite
 }
 
 priv fn cli_check_env_db_boundary(
@@ -1054,6 +1125,24 @@ priv fn has_std_manifest_at(mut disk: blood.drive_core.Disk, dir: str) -> bool {
     cli_read_text_opt(mut disk, path) is .Some
 }
 
+/// Return `checkout_root` (or the enclosing workspace or package root returned by
+/// [[blood.drive_core.pkg_root_above]]) when it carries its own `std/package.blood`. An empty
+/// `checkout_root` probes `"."`, matching `ing_read_checkout`.
+priv fn checkout_local_std_root(
+    mut disk: blood.drive_core.Disk,
+    checkout_root: str,
+    boundary: blood.drive_core.PkgRootBoundary = .Unbounded,
+) -> Option<str> needs { std.os.Libc } {
+    let start = if checkout_root == "" { "." } else { checkout_root }
+    if has_std_manifest_at(mut disk, start) { return .Some(start.clone()) }
+    if blood.drive_core.pkg_root_above(mut disk, start, boundary) is .Some(root)
+        && has_std_manifest_at(mut disk, root)
+    {
+        return .Some(move root)
+    }
+    .None
+}
+
 /// True when `checkout_root` (or the enclosing workspace or package root returned by
 /// [[blood.drive_core.pkg_root_above]]) carries its own `std/package.blood`. An empty
 /// `checkout_root` probes `"."`, matching `ing_read_checkout`.
@@ -1062,10 +1151,7 @@ priv fn checkout_has_local_std(
     checkout_root: str,
     boundary: blood.drive_core.PkgRootBoundary = .Unbounded,
 ) -> bool needs { std.os.Libc } {
-    let start = if checkout_root == "" { "." } else { checkout_root }
-    if has_std_manifest_at(mut disk, start) { return true }
-    blood.drive_core.pkg_root_above(mut disk, start, boundary) is .Some(root)
-        && has_std_manifest_at(mut disk, root)
+    checkout_local_std_root(mut disk, checkout_root, boundary) is .Some
 }
 
 /// Resolve the backing `std-store` for `checkout_root`, returning `.None` on non-system disks or

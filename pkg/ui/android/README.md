@@ -7,7 +7,10 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 - `package.blood` - package manifest (no `ffi:` block; depends on `ui`, `ui.doc`, and `ui.tokens`)
 - `android.blood` — `Surface<Msg>`, `Insets`, `route`, `cancel`, `visible`, `frame`, and `requests`
 - `AndroidApp.h` — C23 ABI contract exported by a Blood app `cdylib` (opaque generational handles, wire event kinds, request bits, and trap helpers)
-- `android_tests.blood` — pure unit tests
+- `access.blood` - opt-in accessibility projection (`Surface.reader_enabled`, `Surface.project_reader`, `Surface.scroll_page`, `ReaderAction`) and `EV_ACCESS` / `EV_ACCESS_ACTION` constants
+- `editor.blood` - native text editor overlay protocol (`Editor`, `ImeFollow`, `EV_EDIT`, `EV_SUBMIT`, `EV_EDITOR_HEIGHT`, `EV_EDITOR_READY`)
+- `view.blood` - `BloodView` wire events, request bits (`REQ_BACK`, `REQ_BACK_PREVIEW`, `REQ_CAPTURE`, `REQ_STOP_FLING`), and `scroll_velocity`
+- `android_tests.blood`, `access_tests.blood`, `editor_tests.blood`, `display_scale_tests.blood` - unit and regression tests
 - `host/android_renderer.h` — pluggable C23 renderer vtable (`BloodAndroidRendererOps`) and `blood_android_set_renderer_ops` registration hook (defaults to an inert headless fallback when unset)
 - `host/native_activity.c` — C23 `ANativeActivity` host shell (`ALooper`, `AInputQueue`, `AChoreographer`, soft keyboard toggles, Back, instance-state snapshot round-trip, and handle-keyed synchronous `WindowHost` ABI bridge)
 - `host/bootstrap_android.c` — opt-in `__attribute__((constructor))` translation unit that auto-registers `blood_android_vulkan_renderer_ops()` during `dlopen` for zero-Java `android:hasCode="false"` `NativeActivity` APKs (list it in `c_sources` so `.init_array` is retained; omit for headless or custom registration)
@@ -406,7 +409,11 @@ action on a node, setting `kind` to `.LongClick` for its hold action (or
 Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
 `ui.engine.a11y_event_id(ev)` identifies the target and `ev.mods` the action:
 
-- `SCROLL_FORWARD` and `SCROLL_BACKWARD`: call `surface.scroll_page(ev)`.
+- `SCROLL_FORWARD` and `SCROLL_BACKWARD`: call `surface.scroll_page(ev)` for
+  scrollable viewports. Enabled adjustable range and slider nodes also advertise
+  these actions while their value can move toward max or min; `scroll_page`
+  returns `false` for non-scroll nodes, so step the range value in the app when
+  the target is one.
 - `SET_TEXT`: apply the UTF-8 payload to the matching editable model with
   `Editor.set`, then invalidate the scene.
 - `LONG_CLICK`, `CUSTOM`, `EXPAND`, `COLLAPSE`, and `DISMISS`: dispatch the

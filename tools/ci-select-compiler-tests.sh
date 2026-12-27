@@ -622,8 +622,7 @@ while IFS= read -r f; do
       ;;
     compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
-    compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
-    compiler/drive/session/execute.blood) pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
+    compiler/drive/session/execute.blood) pick "compiler/drive/build/targets_tests.blood"; pick "compiler/drive/run_tests.blood"; pick "compiler/drive/qv2/frozen_ordinary_tests.blood"; pick "compiler/drive/qv2/scoped_borrow_tests.blood"; pick "compiler/drive/qv2/staged_tests.blood" ;;
     compiler/query/stage/entry_needs.blood|compiler/drive/profile/query_prove.blood|compiler/drive/lint/config.blood)
       pick "compiler/drive/session/prepare_readonly_tests.blood"
       ;;
@@ -690,10 +689,12 @@ while IFS= read -r f; do
     compiler/emit/native/probe/paths.blood)
       pick "compiler/emit/darwin_shim_tests.blood"
       ;;
+    compiler/emit/inline_opt.blood|compiler/emit/inline_opt/rewrite.blood|compiler/emit/check_bir_rewrite.blood|compiler/emit/check_bir_rewrite/analysis.blood|compiler/emit/direct/leaves.blood|compiler/emit/unit_ir_cache/scan.blood) pick "compiler/emit/fork_opt_tests.blood" ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
     compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/plan_unit/refs_types.blood) pick "compiler/link/plan_unit_tests.blood"; pick "compiler/link/plan_nominal_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/types.blood) pick "compiler/link/types_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/link/const_handoff_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
+    compiler/link/rt.blood|compiler/link/reloc.blood|compiler/link/link.blood|compiler/link/prepare_direct.blood|compiler/link/prepare_direct/finish.blood|compiler/link/prepare_direct/leaves.blood|std/rt/task_box.blood) pick "compiler/link/fork_rt_tests.blood" ;;
     compiler/eval/plan.blood|compiler/query/stage/sig.blood|compiler/query/stage/expand.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood" ;;
     compiler/eval/plan/types.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood"; pick "compiler/eval/plan_type_tests.blood" ;;
     compiler/eval/plan/effects.blood) pick "compiler/eval/plan_effect_tests.blood" ;;
@@ -795,6 +796,7 @@ while IFS= read -r f; do
       pick "compiler/llvm/llvm_buf_emplace_tests.blood"
       pick "compiler/llvm/llvm_buf_fill_tests.blood"
       pick "compiler/llvm/buf_separate_storage_tests.blood"
+      pick "compiler/llvm/non_empty_buf_tests.blood"
       ;;
     compiler/llvm/objc/block.blood) pick "compiler/llvm/objc_ir_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/objc/*) pick "compiler/llvm/objc_ir_tests.blood" ;;
@@ -806,12 +808,14 @@ while IFS= read -r f; do
     compiler/llvm/ffi/trampoline_emit.blood|compiler/codegen/c_ffi.blood) pick "compiler/llvm/llvm_trampoline_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/ffi/trampoline.blood|compiler/llvm/unit/export.blood) pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/ffi/cdylib_embed.blood) pick "compiler/llvm/cdylib_trap_abi_tests.blood"; pick "compiler/llvm/library_trap_firewall_tests.blood" ;;
-    compiler/llvm/body/ops.blood) pick "compiler/llvm/llvm_fn_emit_tests.blood" ;;
+    compiler/llvm/body/ops.blood) pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/bit_permute_crc32c_tests.blood" ;;
+    compiler/codegen/simd_target.blood|compiler/llvm/ir/preamble.blood) pick "compiler/llvm/bit_permute_crc32c_tests.blood" ;;
     compiler/llvm/body/place_ops.blood) pick "compiler/llvm/cp2_backend_tests.blood" ;;
     compiler/llvm/body/wide_mul.blood) pick "compiler/llvm/mul_wide_tests.blood" ;;
     # Cross-package paths verified by compiler/llvm/llvm_frame_bounds_tests.blood (expanded stays 0;
     # enums_closures_runtime.blood also picks it above).
     compiler/codegen/layout.blood|compiler/check/sig/type.blood|compiler/asm/native/abi.blood|compiler/asm/native/frame.blood|compiler/asm/native/ffi.blood|compiler/llvm/body/fn_emit.blood|compiler/llvm/body/values.blood) pick "compiler/llvm/llvm_frame_bounds_tests.blood" ;;
+    compiler/llvm/ir/consts.blood) pick "compiler/llvm/non_empty_buf_tests.blood" ;;
     compiler/llvm/ir/unit_consts.blood) pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood" ;;
     compiler/llvm/llvm_rt_prelude.blood|compiler/llvm/runtime/trap_sites.blood) pick "compiler/llvm/llvm_traps_tests.blood"; pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/runtime/sigs.blood|compiler/llvm/runtime/needs.blood) pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
@@ -995,7 +999,6 @@ while IFS= read -r cf; do
       pick "compiler/drive/build/incremental_diff_tests.blood"
       ;;
     compiler/drive/env_knobs.blood)
-      pick "compiler/drive/daemon/daemon_tests.blood"
       pick "compiler/drive/test_run/verdicts_tests.blood"
       pick "compiler/drive/build/ref_swap_tests.blood"
       pick "compiler/drive/build/incremental_diff_tests.blood"
@@ -1056,6 +1059,15 @@ while IFS= read -r cf; do
     compiler/drive_core/toolchain/link_toolchain.blood)
       pick "compiler/drive_core/toolchain/clang_config_tests.blood"
       pick "compiler/drive_core/toolchain/win_lld_tests.blood"
+      ;;
+    compiler/own/*)
+      pick "compiler/check/call_closure_infer_tests.blood"
+      pick "compiler/drive/trait_defaults_tests.blood"
+      pick "compiler/eval/vm_native_cleanup_tests.blood"
+      ;;
+    compiler/query/stage/sig.blood|compiler/query/stage/types.blood|compiler/query/stage/types/*|\
+    compiler/check/types/generic.blood|compiler/check/types/traits.blood|compiler/check/types/traits/*)
+      pick "compiler/drive/trait_defaults_tests.blood"
       ;;
   esac
 done < "$tmp/changed"

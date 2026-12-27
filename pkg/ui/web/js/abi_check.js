@@ -61,13 +61,15 @@ function parsePackedStruct(src, name) {
 
 export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..')) {
   const read = rel => readFile(resolve(repoRoot, rel), 'utf8')
-  const [uiTypes, gpuAbi, gpuEncode, canvas, shellCore, a11y, textFieldInput, wgsl, surface, previewFrame] = await Promise.all([
+  const [uiTypes, gpuAbi, uiAbi, gpuEncode, canvas, shellCore, a11y, sem, textFieldInput, wgsl, surface, previewFrame] = await Promise.all([
     read('pkg/ui/mac/ui_types.h'),
     read('pkg/ui/gpu/abi.blood'),
+    read('pkg/ui/abi.blood'),
     read('pkg/ui/gpu/encode.blood'),
     read('pkg/ui/canvas.blood'),
     read('pkg/ui/window/core.blood'),
     read('pkg/ui/a11y.blood'),
+    read('pkg/ui/sem.blood'),
     read('pkg/ui/field/input.blood'),
     read('pkg/ui/linux/shaders.wgsl.inc'),
     read('pkg/ui/web/surface.blood'),
@@ -211,7 +213,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
   assert.equal(slots.get(17), '(deadline_ns >> 32u64).to_u32()')
   assert.equal(slots.get(23), '(h.focus_rev >> 32u64).to_u32()')
 
-  const gpuConsts = parseBloodConsts(gpuAbi)
+  const gpuConsts = parseBloodConsts(`${gpuAbi}\n${uiAbi}`)
   for (const [k, c] of [
     ['rect', 'QUAD_RECT'], ['vibrancy', 'QUAD_VIBRANCY'], ['glass', 'QUAD_GLASS'],
     ['glassPill', 'QUAD_GLASS_PILL'], ['glow', 'QUAD_GLOW'], ['gradient', 'QUAD_GRADIENT'],
@@ -259,7 +261,7 @@ export async function assertAbiSync(repoRoot = resolve(dirname(fileURLToPath(imp
     ['tabularMono', 'FACE_TABULAR_MONO'], ['user', 'FACE_USER'],
   ]) assert.equal(abi.FACE[k], gpuConsts.get(c), `${c} drift`)
 
-  const a11yConsts = parseBloodConsts(a11y)
+  const a11yConsts = parseBloodConsts(`${a11y}\n${sem}`)
   for (const [k, c] of [
     ['checked', 'CHECKED'], ['expanded', 'EXPANDED'], ['selected', 'SELECTED'],
     ['disabled', 'DISABLED'], ['selectable', 'SELECTABLE'], ['readOnly', 'READ_ONLY'],
