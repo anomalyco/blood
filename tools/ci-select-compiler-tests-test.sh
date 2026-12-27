@@ -4319,5 +4319,38 @@ commit_all r_ir_derive edit-other
 check_select r_ir_derive "compiler/ir/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
+init_repo r_walk_intrinsics
+put_file r_walk_intrinsics compiler/ir/intrinsics.blood 'fn i() -> u32 { 1 }'
+put_file r_walk_intrinsics compiler/ir/intrinsics_tests.blood 'test "i" {}'
+put_file r_walk_intrinsics compiler/cfg/cfg_tests.blood 'test "c" {}'
+put_file r_walk_intrinsics compiler/derive/walk.blood 'fn w() -> u32 { 1 }'
+put_file r_walk_intrinsics compiler/derive/other.blood 'fn o() -> u32 { 1 }'
+put_file r_walk_intrinsics compiler/lint/landmines_tests.blood 'test "lm" {}'
+put_file r_walk_intrinsics compiler/lint/lint_tests.blood 'test "lt" {}'
+put_file r_walk_intrinsics compiler/lint/test_quality_tests.blood 'test "tq" {}'
+commit_all r_walk_intrinsics base
+
+put_file r_walk_intrinsics compiler/ir/intrinsics.blood 'fn i() -> u32 { 2 }'
+commit_all r_walk_intrinsics edit-intrinsics
+check_select r_walk_intrinsics "compiler/ir/intrinsics.blood selects cfg and intrinsics tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/cfg_tests.blood
+compiler/ir/intrinsics_tests.blood
+EOF
+
+put_file r_walk_intrinsics compiler/derive/walk.blood 'fn w() -> u32 { 2 }'
+commit_all r_walk_intrinsics edit-walk
+check_select r_walk_intrinsics "compiler/derive/walk.blood selects mapped lint tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/lint/landmines_tests.blood
+compiler/lint/lint_tests.blood
+compiler/lint/test_quality_tests.blood
+EOF
+
+put_file r_walk_intrinsics compiler/derive/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_walk_intrinsics edit-other
+check_select r_walk_intrinsics "compiler/derive/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
