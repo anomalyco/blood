@@ -5595,11 +5595,22 @@ uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, floa
     return 4uLL;
 }
 
+static void win_invalidate_cap_frame_for_image(WinShell *s, uint32_t img) {
+    WinCaptionFrame *cf = &s->cap_frame;
+    if (!cf->valid || cf->in_n == 0u) return;
+    if (!cf->images || cf->in_n > cf->images_cap) { cf->valid = false; return; }
+    for (uint32_t i = 0u; i < cf->in_n; i++) {
+        if (cf->images[i].image == img) { cf->valid = false; return; }
+    }
+}
+
 // 15. blood_ui_image
 uint64_t blood_ui_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h) {
     BORROW_SHELL(s, host);
     if (!s || !s->gpu || image > UINT32_MAX || w > UINT32_MAX || h > UINT32_MAX) return 0uLL;
-    return (uint64_t)ui_gpu_upload_image(s->gpu, (uint32_t)image, rgba, rgba_len, (uint32_t)w, (uint32_t)h);
+    uint32_t slot = ui_gpu_upload_image(s->gpu, (uint32_t)image, rgba, rgba_len, (uint32_t)w, (uint32_t)h);
+    if (slot != 0u) win_invalidate_cap_frame_for_image(s, slot);
+    return (uint64_t)slot;
 }
 
 // 16. blood_ui_image_release
@@ -5775,10 +5786,12 @@ uint64_t blood_ui_upload_external_pixels(
         || w > UINT32_MAX || h > UINT32_MAX || row_bytes > UINT32_MAX || order > UINT32_MAX) {
         return 0uLL;
     }
-    return ui_gpu_upload_external_pixels(
+    bool ok = ui_gpu_upload_external_pixels(
         s->gpu, (uint32_t)slot, pixels, pixels_len,
         (uint32_t)w, (uint32_t)h, (uint32_t)row_bytes, (uint32_t)order
-    ) ? 1uLL : 0uLL;
+    );
+    if (ok) win_invalidate_cap_frame_for_image(s, UI_IMAGE_EXTERNAL | (uint32_t)slot);
+    return ok ? 1uLL : 0uLL;
 }
 
 // 27. blood_ui_clear_external_texture
