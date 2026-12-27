@@ -657,6 +657,46 @@ static bool verify_shader_fixes(void) {
         }
     }
 
+    // 5. Scaled fractional-motion glyphs (zoom=0.25, including sub-pixel sz.x in (0.5, 1.0))
+    //    must clamp taps to their own UV rect and not bleed from the adjacent atlas slot.
+    {
+        const struct { uint8_t ch, nb; uint16_t pt; } cs[2] = {
+            { 'H', 'E', 24 }, { 'I', 'F', 20 }, // w=15 (sz.x=3.75), w=3 (sz.x=0.75)
+        };
+        uint8_t after[64][128][4] = {0};
+        const uint32_t no_clip = UI_NO_CLIP;
+        for (int i = 0; i < 2; i++) {
+            uint64_t up0 = ui_metal_test_glyph_uploads(m);
+            TextRun tr = run(16, 8, 96, 48, 0, 1, cs[i].pt, 0);
+            tr.align = UI_RUN_BANDED | UI_RUN_CLIP_INDEX;
+            memcpy(&tr.clip, &no_clip, sizeof(no_clip));
+            tr.clip[2] = 0.25f;
+            tr.shift = (blood_f32x2){ 0.375f, 0.0f }; // fractional for any integer bearing
+            TextRun nb = run(16, 8, 96, 48, 0, 1, 24, 1);
+            bool r0 = ui_metal_render(m, NULL, 0, &tr, 1, &cs[i].ch, 1, NULL, 0, NULL, 0, false, 0)
+                   && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+            uint64_t up1 = ui_metal_test_glyph_uploads(m);
+            bool r1 = ui_metal_render(m, NULL, 0, &nb, 1, &cs[i].nb, 1, NULL, 0, NULL, 0, false, 0);
+            uint64_t up2 = ui_metal_test_glyph_uploads(m);
+            bool r2 = ui_metal_render(m, NULL, 0, &tr, 1, &cs[i].ch, 1, NULL, 0, NULL, 0, false, 0)
+                   && ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after);
+            uint32_t lit = 0;
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 128; x++) lit += px[y][x][3] > 0;
+            bool same = memcmp(px, after, sizeof(px)) == 0;
+            bool packed = up0 == (uint64_t)(2 * i) && up1 == up0 + 1u && up2 == up0 + 2u
+                       && ui_metal_test_glyph_uploads(m) == up2
+                       && ui_metal_test_atlas_size(m) == 512u
+                       && !ui_metal_test_atlas_overflowed(m)
+                       && ui_metal_test_last_atlas_reset_ns(m) == 0u;
+            if (!(r0 && r1 && r2 && lit > 0 && same && packed)) {
+                printf("shader_fixes glyph_bleed[%d] fail: r=%d%d%d lit=%u same=%d packed=%d\n",
+                    i, r0, r1, r2, lit, same, packed);
+                ok = false;
+            }
+        }
+    }
+
     ui_metal_destroy(m);
     return ok;
 }
