@@ -7,8 +7,9 @@ namespace git.diff
 priv const MAX_ATTR_BYTES: u64 = 4_194_304
 
 /// Approximate ceiling on retained per-directory `filter` rules in one
-/// [[git.internal.WorktreeCheck]] (excludes the single `info/attributes` rule list, bounded by
-/// `MAX_ATTR_BYTES`).
+/// [[git.internal.WorktreeCheck]] (excludes `Vec` spare capacity and the single `info/attributes`
+/// rule set, bounded by `MAX_ATTR_BYTES`). An active ancestor chain exceeding this budget fails
+/// closed with `git.Error.ObjectTooLarge`.
 priv const MAX_RETAINED_ATTR_BYTES: u64 = 16_777_216
 
 /// Maximum logical `.gitattributes` line length accepted by Git (`ATTR_MAX_LINE_LENGTH - 1`),
@@ -68,11 +69,22 @@ priv enum LfsFileCheck {
     TooLarge
 }
 
-/// One parsed `filter` rule from a `.gitattributes` or `info/attributes` file.
+/// One parsed `filter` rule indexing into its owning [[FilterRuleSet]]'s `patterns` byte slab.
+/// `pat_off` fits in `u32` because attribute files are capped at `MAX_ATTR_BYTES` (4 MiB);
+/// `pat_len` fits in `u16` because logical lines are capped at `MAX_ATTR_LINE_BYTES` (2047).
+@derive(Copy)
 priv struct FilterRule {
-    priv pattern: str
+    priv pat_off: u32
+    priv pat_len: u16
     priv anchored: bool
     priv attr: FilterAttr
+}
+
+/// Parsed `filter` rules from one `.gitattributes` or `info/attributes` file, backed by a single
+/// contiguous raw-byte pattern slab (zero per-rule heap allocations, non-UTF-8 safe).
+priv struct FilterRuleSet {
+    priv patterns: Vec<u8> = []
+    priv rules: Vec<FilterRule> = []
 }
 
 /// Canonical extension-free Git LFS v1 pointer decoded from an index blob (`size >= 1`).
@@ -87,9 +99,10 @@ priv struct FilterAttrs {
     priv root: str = ""
     priv common_dir: str = ""
     priv info_loaded: bool = false
-    priv info_rules: Vec<FilterRule> = []
-    priv dirs: std.BTreeMap<str, Vec<FilterRule>> = std.BTreeMap.new()
+    priv info_rules: FilterRuleSet = FilterRuleSet {}
+    priv dirs: std.BTreeMap<str, FilterRuleSet> = std.BTreeMap.new()
     priv retained_bytes: u64 = 0
+    priv max_retained_bytes: u64 = MAX_RETAINED_ATTR_BYTES
 }
 
 priv fn new_filter_attrs(root: str, common_dir: str) -> FilterAttrs {
@@ -129,7 +142,9 @@ pub fn git.internal.WorktreeCheck.new(
     }
 }
 
-priv fn git.internal.WorktreeCheck.standalone() -> git.internal.WorktreeCheck {
+/// Builds a repo-less [[git.internal.WorktreeCheck]] for [[check_worktree_entry_at]].
+/// Package-internal; not public API.
+pub fn git.internal.WorktreeCheck.standalone() -> git.internal.WorktreeCheck {
     git.internal.WorktreeCheck {
         file_mode: git.internal.default_file_mode(),
         repo: .None,
@@ -138,14 +153,9 @@ priv fn git.internal.WorktreeCheck.standalone() -> git.internal.WorktreeCheck {
     }
 }
 
-/// Builds a repo-less [[git.internal.WorktreeCheck]] for [[check_worktree_entry_at]].
-priv fn standalone_worktree_check() -> git.internal.WorktreeCheck {
-    git.internal.WorktreeCheck.standalone()
-}
-
 priv fn git.internal.WorktreeCheck.is_lfs(
     mut check: git.internal.WorktreeCheck, rel: [u8],
-) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     if check.repo is .None { return false }
     is_lfs_filtered(mut check.attrs, rel)?
 }
@@ -160,6 +170,9 @@ priv fn check_lfs_worktree(
     st_len: u64,
     expected: git.Oid,
 ) -> LfsMatch needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    // Callers build `abs_path: str` with lossy UTF-8 decoding, so skip LFS matching when `rel` is
+    // not valid UTF-8 to avoid matching a distinct literal `U+FFFD` file as clean.
+    if !std.bytes.is_valid_utf8(rel) { return .NotLfs }
     if !check.is_lfs(rel)? { return .NotLfs }
     let .Some((ptr, ptr_bytes)) = check.read_lfs_pointer(expected)? else {
         return .NotLfs
@@ -332,7 +345,7 @@ priv fn compare_lfs_fd(
 /// index-only `.gitattributes` are not evaluated.
 priv fn is_lfs_filtered(
     mut attrs: FilterAttrs, rel: [u8],
-) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let leaf_start = match std.bytes.rfind_byte(rel, '/') { .Some(i) => i + 1, .None => 0 }
     let leaf = rel[leaf_start..rel.len()]
 
@@ -343,16 +356,17 @@ priv fn is_lfs_filtered(
         attrs.info_rules = load_filter_rules(info_path, .Follow)?
         attrs.info_loaded = true
     }
-    if match_filter_rules(attrs.info_rules.view_of(), rel, leaf) is .Some(attr) {
+    if match_filter_rules(attrs.info_rules, rel, leaf) is .Some(attr) {
         return attr is .Lfs
     }
 
     let has_parent = leaf_start > 0
     let dir_end = if has_parent { leaf_start - 1 } else { 0 }
+    let active_dir = if has_parent { rel[0..dir_end] } else { rel[0..0] }
     loop {
         let rel_dir = if has_parent { rel[0..dir_end] } else { rel[0..0] }
         let sub_rel = if has_parent { rel[dir_end + 1..rel.len()] } else { rel }
-        if match_dir_filter_rules(mut attrs, rel_dir, sub_rel, leaf)? is .Some(attr) {
+        if match_dir_filter_rules(mut attrs, active_dir, rel_dir, sub_rel, leaf)? is .Some(attr) {
             return attr is .Lfs
         }
         if !has_parent { break }
@@ -364,52 +378,112 @@ priv fn is_lfs_filtered(
     false
 }
 
+/// Joins `<root>/<rel_dir>/.gitattributes` under `flavor`, converting interior `'/'` separators in
+/// `rel_dir` to `'\\'` on Windows so verbatim `\\?\` roots (`\\?\C:\...`, `\\?\Volume{...}`,
+/// `\\?\UNC\...`) never receive literal `'/'` bytes that `CreateFileW` rejects.
+priv fn dir_attr_path_in(flavor: std.path.PathFlavor, root: str, rel_dir: str) -> str {
+    let dir_path = if rel_dir.is_empty() {
+        root.clone()
+    } else if flavor is .Windows {
+        let win_rel = std.text.replace_ascii_byte(rel_dir, '/', '\\')
+        std.path.join_in(flavor, root, win_rel)
+    } else {
+        std.path.join_in(flavor, root, rel_dir)
+    }
+    std.path.join_in(flavor, dir_path, ".gitattributes")
+}
+
 /// Loads (if not yet retained) and matches `<root>/<rel_dir>/.gitattributes`. Non-UTF-8 directory
 /// segments are skipped rather than lossy-decoded so they cannot alias a literal `U+FFFD` directory.
 priv fn match_dir_filter_rules(
-    mut attrs: FilterAttrs, rel_dir_bytes: [u8], sub_rel: [u8], leaf: [u8],
-) -> Option<FilterAttr> needs { std.sys.Fs } fails { std.sys.IoError } {
+    mut attrs: FilterAttrs, active_dir: [u8], rel_dir_bytes: [u8], sub_rel: [u8], leaf: [u8],
+) -> Option<FilterAttr> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let rel_dir = try {
         std.bytes.to_str(rel_dir_bytes)?
     } catch {
         std.Malformed { .. } => return .None,
     }
     if attrs.dirs.get_view(rel_dir) is .Some(rules) {
-        return match_filter_rules(rules.view_of(), sub_rel, leaf)
+        return match_filter_rules(rules, sub_rel, leaf)
     }
-    let flavor = std.path.host_flavor()
-    let dir_path = if rel_dir.is_empty() { attrs.root.clone() } else { std.path.join_in(flavor, attrs.root, rel_dir) }
-    let attr_path = std.path.join_in(flavor, dir_path, ".gitattributes")
+    let attr_path = dir_attr_path_in(std.path.host_flavor(), attrs.root, rel_dir)
     let rules = load_filter_rules(attr_path, .NoFollow)?
-    let hit = match_filter_rules(rules.view_of(), sub_rel, leaf)
-    let cost = filter_rules_cost(rel_dir.len(), rules.view_of())
-    if cost <= MAX_RETAINED_ATTR_BYTES {
-        if cost > MAX_RETAINED_ATTR_BYTES - attrs.retained_bytes {
-            attrs.dirs.clear()
-            attrs.retained_bytes = 0
-        }
-        attrs.dirs.insert(rel_dir, move rules)
-        attrs.retained_bytes += cost
-    }
+    let hit = match_filter_rules(rules, sub_rel, leaf)
+    retain_dir_filter_rules(mut attrs, active_dir, move rel_dir, move rules)?
     hit
 }
 
-priv fn filter_rules_cost(key_len: u64, rules: [FilterRule]) -> u64 {
-    let total = key_len.saturating_add(128)
-    for r in rules {
-        total = total.saturating_add(r.pattern.len()).saturating_add(64)
+/// Retains `rules` for absent key `rel_dir` within `attrs.max_retained_bytes`, evicting only
+/// entries outside `active_dir`'s ancestor stack first. Fails closed with
+/// `git.Error.ObjectTooLarge` when `rel_dir` alone or the active ancestor chain exceeds the budget,
+/// bounding both retained memory and repeated re-reads of uncached ancestors.
+priv fn retain_dir_filter_rules(
+    mut attrs: FilterAttrs, active_dir: [u8], move rel_dir: str, move rules: FilterRuleSet,
+) fails { git.Error } {
+    let cost = filter_rules_cost(rel_dir.len(), rules)
+    if cost > attrs.max_retained_bytes {
+        fail .ObjectTooLarge { size: cost }
     }
-    total
+    if cost > attrs.max_retained_bytes.saturating_sub(attrs.retained_bytes) {
+        evict_non_ancestors(mut attrs, active_dir)
+    }
+    if cost > attrs.max_retained_bytes.saturating_sub(attrs.retained_bytes) {
+        fail .ObjectTooLarge { size: attrs.retained_bytes.saturating_add(cost) }
+    }
+    attrs.dirs.insert(move rel_dir, move rules)
+    attrs.retained_bytes += cost
 }
 
-/// Evaluates `rules` from last to first so the last matching line in a file wins.
-priv fn match_filter_rules(rules: [FilterRule], sub_rel: [u8], leaf: [u8]) -> Option<FilterAttr> {
-    let i = rules.len()
+/// Evicts every cached directory that is not `active_dir` or one of its `'/'`-bounded ancestors
+/// in one full scan of the cached keys (cloning keys and removing each non-ancestor from the map).
+priv fn evict_non_ancestors(mut attrs: FilterAttrs, active_dir: [u8]) {
+    let keys = attrs.dirs.keys_cloned()
+    for k in keys {
+        if is_dir_ancestor_or_eq(k, active_dir) { continue }
+        if attrs.dirs.remove(k) is .Some(evicted) {
+            let freed = filter_rules_cost(k.len(), evicted)
+            attrs.retained_bytes = attrs.retained_bytes.saturating_sub(freed)
+        }
+    }
+}
+
+/// Whether `dir` is `active_dir` itself or a `'/'`-bounded ancestor directory of `active_dir`
+/// (`""` is the repository root and is an ancestor of every directory).
+@inline
+priv fn is_dir_ancestor_or_eq(dir: [u8], active_dir: [u8]) -> bool {
+    let dn = dir.len()
+    if dn == 0 { return true }
+    let an = active_dir.len()
+    if dn > an { return false }
+    if dn < an && active_dir[dn] != '/' { return false }
+    std.bytes.eq(dir, active_dir[0..dn])
+}
+
+/// Approximate retained byte footprint of one cached directory entry (excluding `Vec` spare
+/// capacity). Because every parsed rule line consumes at least 8 bytes beyond its pattern
+/// (`" filter\n"`, or 7 bytes at EOF without a trailing newline) and `FilterRule` is compact,
+/// every accepted file (`<= MAX_ATTR_BYTES`) fits inside `MAX_RETAINED_ATTR_BYTES`.
+priv fn filter_rules_cost(key_len: u64, set: FilterRuleSet) -> u64 {
+    let rule_bytes = set.rules.len().saturating_mul(std.mem.size_of<FilterRule>())
+    key_len
+        .saturating_add(std.mem.size_of<FilterRuleSet>())
+        .saturating_add(64)
+        .saturating_add(set.patterns.len())
+        .saturating_add(rule_bytes)
+}
+
+/// Evaluates `set` from last to first so the last matching line in a file wins.
+priv fn match_filter_rules(set: FilterRuleSet, sub_rel: [u8], leaf: [u8]) -> Option<FilterAttr> {
+    let slab = set.patterns.view_of()
+    let i = set.rules.len()
     while i > 0 {
         i -= 1
-        let target = if rules[i].anchored { sub_rel } else { leaf }
-        if walk.glob_at_bytes(rules[i].pattern, target, .Sensitive) {
-            return .Some(rules[i].attr)
+        let rule = set.rules[i]
+        let off = rule.pat_off.to_u64()
+        let pat = slab[off..off + rule.pat_len.to_u64()]
+        let target = if rule.anchored { sub_rel } else { leaf }
+        if walk.glob_at_plain_bytes(pat, target, .Sensitive, .MultiStar) {
+            return .Some(rule.attr)
         }
     }
     .None
@@ -420,15 +494,15 @@ priv fn match_filter_rules(rules: [FilterRule], sub_rel: [u8], leaf: [u8]) -> Op
 /// `Follow`), while propagating permission and I/O errors.
 priv fn load_filter_rules(
     path: str, links: AttrLinks,
-) -> Vec<FilterRule> needs { std.sys.Fs } fails { std.sys.IoError } {
+) -> FilterRuleSet needs { std.sys.Fs } fails { std.sys.IoError } {
     let raw = try {
         match links {
             .Follow => std.sys.Fs.read_regular_bounded(path, MAX_ATTR_BYTES)?,
             .NoFollow => std.sys.Fs.read_regular_bounded_nofollow(path, MAX_ATTR_BYTES)?,
         }
     } catch {
-        std.sys.IoError { kind: .NotFound | .NotDir | .IsDir | .Invalid, .. } => return [],
-        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => return [],
+        std.sys.IoError { kind: .NotFound | .NotDir | .IsDir | .Invalid, .. } => return FilterRuleSet {},
+        std.sys.IoError { kind: .Other { code }, .. } if code == std.os.ELOOP => return FilterRuleSet {},
         _ => ?,
     }
     parse_filter_rules(raw.view_of())
@@ -437,17 +511,15 @@ priv fn load_filter_rules(
 /// Parses all lines in a `.gitattributes` buffer that assign, unset, or unspecify `filter`,
 /// skipping a single leading UTF-8 BOM (line 1 only) and ignoring logical lines longer than
 /// `MAX_ATTR_LINE_BYTES` (excluding LF or CRLF), matching Git.
-priv fn parse_filter_rules(raw: [u8]) -> Vec<FilterRule> {
-    let out: Vec<FilterRule> = []
+priv fn parse_filter_rules(raw: [u8]) -> FilterRuleSet {
+    let out = FilterRuleSet {}
     let n = raw.len()
     let pos: u64 = if n >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { 3 } else { 0 }
     while pos < n {
         let nl = std.bytes.find_byte(raw, pos, n, '\n')
         let end = if nl < n && nl > pos && raw[nl - 1] == '\r' { nl - 1 } else { nl }
         if end - pos <= MAX_ATTR_LINE_BYTES {
-            if parse_filter_line(raw[pos..end]) is .Some(rule) {
-                out.push(rule)
-            }
+            parse_filter_line(raw[pos..end], mut out)
         }
         pos = if nl < n { nl + 1 } else { n }
     }
@@ -460,76 +532,43 @@ priv fn is_git_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-/// Parses one `.gitattributes` line, returning `.None` for blank/comment/macro/invalid lines,
+/// Parses one `.gitattributes` line into `out`, skipping blank/comment/macro/invalid lines,
 /// forbidden negative (`!...`) or trailing-slash patterns, and lines that do not touch `filter`.
-priv fn parse_filter_line(line: [u8]) -> Option<FilterRule> {
+priv fn parse_filter_line(line: [u8], mut out: FilterRuleSet) {
     let n = line.len()
-    if std.bytes.find_byte(line, 0, n, 0) < n { return .None }
+    if std.bytes.find_byte(line, 0, n, 0) < n { return }
     let i: u64 = 0
     while i < n && is_git_space(line[i]) { i += 1 }
-    if i >= n || line[i] == '#' { return .None }
+    if i >= n || line[i] == '#' { return }
 
     if line[i] == '"' {
-        let .Some((unquoted, after)) = unquote_c_pattern(line, i) else { return .None }
-        let .Some(attr) = parse_filter_tokens(line, after) else { return .None }
-        return build_filter_rule(unquoted.view_of(), attr)
+        let .Some((unquoted, after)) = unquote_c_pattern(line, i) else { return }
+        let .Some(attr) = parse_filter_tokens(line, after) else { return }
+        push_filter_rule(unquoted.view_of(), attr, mut out)
+        return
     }
     let pat_start = i
     while i < n && !is_git_space(line[i]) { i += 1 }
-    let .Some(attr) = parse_filter_tokens(line, i) else { return .None }
-    build_filter_rule(line[pat_start..i], attr)
+    let .Some(attr) = parse_filter_tokens(line, i) else { return }
+    push_filter_rule(line[pat_start..i], attr, mut out)
 }
 
-/// Validates a `gitattributes(5)` pattern and adapts it for `walk.glob_at_bytes` so braces stay
-/// literal and whole-segment `***` runs match recursively like Git's `wildmatch`.
-priv fn build_filter_rule(pat: [u8], attr: FilterAttr) -> Option<FilterRule> {
+/// Validates a `gitattributes(5)` pattern and appends its raw bytes to `out` for matching via
+/// `walk.glob_at_plain_bytes` (literal braces, non-UTF-8 bytes, and `.MultiStar` globstars).
+priv fn push_filter_rule(pat: [u8], attr: FilterAttr, mut out: FilterRuleSet) {
     let n = pat.len()
-    if n == 0 || pat[0] == '!' || pat[n - 1] == '/' { return .None }
+    if n == 0 || pat[0] == '!' || pat[n - 1] == '/' { return }
     // Checked after unquoting so quoted `"[attr]name"` macro lines are skipped too; bare `[attr]`
     // (length 6) remains a character-class pattern, matching Git.
-    if n > 6 && std.bytes.starts_with(pat, b"[attr]") { return .None }
+    if n > 6 && std.bytes.starts_with(pat, b"[attr]") { return }
     let lead_slash = pat[0] == '/'
     let body = if lead_slash { pat[1..n] } else { pat }
-    let anchored = lead_slash || std.bytes.find_byte(body, 0, body.len(), '/') < body.len()
-    let .Some(pattern) = adapt_glob_pattern(body) else { return .None }
-    .Some(FilterRule { pattern, anchored, attr })
-}
-
-/// Decodes a UTF-8 glob pattern (returning `.None` on non-UTF-8 bytes because
-/// `walk.glob_at_bytes` takes `pat: str`), collapses unescaped whole-segment runs of three or
-/// more `'*'` to `"**"` (matching Git's `wildmatch`), and prefixes every unescaped `'{'` with
-/// `'\\'` because `walk.GlobOptions` has no option to disable brace expansion
-/// (`walk.glob_at_bytes` also treats `\{` as literal inside `[...]`).
-priv fn adapt_glob_pattern(pat: [u8]) -> Option<str> {
-    let n = pat.len()
-    let buf = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        let b = pat[i]
-        if b == '*' && (i == 0 || pat[i - 1] == '/') {
-            let j = i
-            while j < n && pat[j] == '*' { j += 1 }
-            if j - i >= 3 && (j == n || pat[j] == '/') {
-                buf.push_byte('*')
-                buf.push_byte('*')
-                i = j
-                continue
-            }
-        }
-        if b == '\\' && i + 1 < n {
-            buf.push_byte(b)
-            buf.push_byte(pat[i + 1])
-            i += 2
-        } else if b == '{' {
-            buf.push_byte('\\')
-            buf.push_byte('{')
-            i += 1
-        } else {
-            buf.push_byte(b)
-            i += 1
-        }
-    }
-    try { .Some(std.bytes.to_str(buf.view_of())?) } catch { std.Malformed { .. } => .None }
+    let off = out.patterns.len()
+    let len = body.len()
+    if len > MAX_ATTR_LINE_BYTES || off > MAX_ATTR_BYTES || len > MAX_ATTR_BYTES - off { return }
+    let anchored = lead_slash || std.bytes.find_byte(body, 0, len, '/') < len
+    out.patterns.push_bytes(body)
+    out.rules.push(FilterRule { pat_off: off.to_u32(), pat_len: len.to_u16(), anchored, attr })
 }
 
 /// Decodes a Git C-style double-quoted pattern starting at `line[start] == '"'`, returning the
