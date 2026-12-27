@@ -1,6 +1,6 @@
 # Blood packages
 
-Blood's own packages. With a released compiler, `blood pkg add csv` fetches the matching version, and `blood map 'csv.*' --docs` then lists what it offers. Most have a README. Packages marked *early* have had the least testing and use, so expect more bugs and changes there.
+Blood's own packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. Packages marked *early* have had the least testing and use, so expect more bugs and changes there.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -25,7 +25,7 @@ Blood's own packages. With a released compiler, `blood pkg add csv` fetches the 
 
 ## Compression and archives
 
-- `brotli`: decodes Brotli
+- `brotli`: Brotli codec
 - `lz4` (early): LZ4 blocks and frames
 - `snappy` (early): Snappy blocks and frames
 - `tar`: tar archives (USTAR, PAX and GNU)
@@ -66,7 +66,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 ## Collections and numbers
 
-- `bitmap` (early): dense and Roaring bitmaps
+- `bitmap` (early): Roaring bitmaps
 - `blas`, `blas.cblas` (early): vector and matrix routines, in Blood or on Accelerate and OpenBLAS
 - `cache` (early): bounded LRU/TinyLFU caches with TTL/TTI and single-flight loading
 - `decimal` (early): exact decimal arithmetic for money
@@ -131,6 +131,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `metrics` (early): Prometheus counters, gauges and histograms
 - `objc`: Objective-C interop
 - `otel` (early): OpenTelemetry tracing and codecs
+- `otel.grpc` (early): OTLP/gRPC export for traces, metrics and logs
 - `otel.http` (early): OTLP/HTTP export and `std.Log` sink
 - `verify`: property tests, model checking and simulation
 - `walk`: walks directories, following `.gitignore`
