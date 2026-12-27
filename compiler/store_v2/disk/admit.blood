@@ -522,23 +522,16 @@ priv enum AdmitBatchFault {
     Io(std.sys.IoError)
 }
 
-@derive(Copy, Eq)
-priv enum AdmitReplayPolicy {
-    Strict
-    IgnoreUnrequestedCorrupt
-}
-
-@derive(Copy, Eq)
-priv enum AdmitBatchOutcome {
-    Complete
-    MissingBacking
-    Replayed
-}
-
-priv fn try_admit_objects_batch(
-    mut s: Session, fd: std.os.Fd, digests: [blood_core.ContentDigest],
-) -> Result<bool, AdmitBatchFault> needs { std.sys.Fs } {
-    try {
+/// Run [[Session.admit_objects_batch]] without touching `bfd` or backing state;
+/// on any fault, replay `keys[start..]` in caller order so the first failing key
+/// and its exact fault win, re-raising the original fault if replay does not
+/// reproduce it (for example, a transient read error or a batch-only tied-prefix
+/// boundary check).
+priv fn admit_objects_or_replay(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    keys: [blood_core.InputKey], start: u64, digests: [blood_core.ContentDigest],
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let outcome: Result<bool, AdmitBatchFault> = try {
         Result<bool, AdmitBatchFault>.Ok(s.admit_objects_batch(fd, digests)?)
     } catch {
         DiskFault.Corrupt => .Err(.Disk(.Corrupt))
@@ -548,34 +541,12 @@ priv fn try_admit_objects_batch(
         DiskFault.Unavailable => .Err(.Disk(.Unavailable))
         std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
     }
-}
-
-/// Run [[Session.admit_objects_batch]] without touching `bfd` or backing state;
-/// on any fault, replay `keys[start..]` in caller order so the first failing key
-/// and its exact fault win, re-raising the original fault if replay does not
-/// reproduce it (for example, a transient read error or a batch-only tied-prefix
-/// boundary check). Under `.IgnoreUnrequestedCorrupt`, a `DiskFault.Corrupt` is
-/// treated as `.Replayed` only when a digest in `digests` still absent after
-/// replaying every requested key reproduces `DiskFault.Corrupt`.
-priv fn admit_objects_or_replay(
-    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
-    keys: [blood_core.InputKey], start: u64, digests: [blood_core.ContentDigest],
-    policy: AdmitReplayPolicy,
-) -> AdmitBatchOutcome needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
-    let outcome = try_admit_objects_batch(mut s, fd, digests)
     match move outcome {
-        .Ok(all_found) => if all_found { .Complete } else { .MissingBacking }
+        .Ok(all_found) => all_found
         .Err(orig) => {
             for j in start..keys.len() { admit_input_with(mut s, fd, mut bfd, keys[j])? }
             match move orig {
-                .Disk(d) => {
-                    if policy is .IgnoreUnrequestedCorrupt && d is .Corrupt &&
-                        try_admit_objects_batch(mut s, fd, digests) is .Err(.Disk(.Corrupt))
-                    {
-                        return .Replayed
-                    }
-                    fail d
-                }
+                .Disk(d) => fail d
                 .Io(e) => fail e
             }
         }
@@ -605,7 +576,7 @@ pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs {
             }
             return
         }
-        if try_admit_full_names(mut s, fd, mut bfd, keys, i)? { return }
+        if try_admit_names_batch(mut s, fd, mut bfd, keys, i)? { return }
         let pending: Vec<u64> = Vec.with_capacity(rem)
         for j in i..keys.len() { pending.push(j) }
         let next: Vec<(u64, blood_core.ContentDigest)> = []
@@ -666,7 +637,7 @@ pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs {
                 s.store.prepare_routing()
                 continue
             }
-            let all_found = admit_objects_or_replay(mut s, fd, mut bfd, keys, i, level.view_of(), .Strict)? is .Complete
+            let all_found = admit_objects_or_replay(mut s, fd, mut bfd, keys, i, level.view_of())?
             pending.clear()
             if all_found {
                 for (idx, _) in next.view_of() { pending.push(idx) }
@@ -691,62 +662,84 @@ pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs {
     }
 }
 
-/// Slot count (`64 * 64`) and distinct-slot threshold (3/4 of the 12-bit space) before
-/// [[Session.admit_inputs]] admits the whole `ix.names` tree level-by-level instead of probing
-/// `input_demand` (and re-hashing `route`) per key at every tree level. [[is_wide_names_batch]]
-/// counts distinct low 12 bits of the candidate digest `h.a` as a cheap diversity proxy (not
-/// `route()`'s own radix bucket); for uniform digests, reaching 3,072 of 4,096 slots takes roughly
-/// 5,700 distinct keys.
-priv const ADMIT_FULL_NAMES_BUCKETS: u64 = 4096
-priv const ADMIT_FULL_NAMES_MIN_BUCKETS: u64 = 3072
+/// Radix slot count (`DIR_FANOUT * DIR_FANOUT = 4096`) and minimum remaining key count before
+/// [[Session.admit_inputs]] routes a pure `ix.names` batch once into an exact 4,096-bit slot mask
+/// instead of re-probing `input_demand` (and re-hashing `route`) per key at every tree level.
+priv const ADMIT_NAMES_BUCKETS: u64 = DIR_FANOUT * DIR_FANOUT
 
-priv fn is_wide_names_batch(keys: [blood_core.InputKey]) -> bool {
-    if keys.len() < ADMIT_FULL_NAMES_BUCKETS { return false }
-    let seen: [u64; 64] = [0; 64]
-    let distinct: u64 = 0
+/// Whether `keys` has at least `ADMIT_NAMES_BUCKETS` entries and every entry is a pure `ix.names`
+/// candidate lookup (`.Bucket(_)`, `.Candidates`, `argument: .None`).
+priv fn is_pure_wide_names_batch(keys: [blood_core.InputKey]) -> bool {
+    if keys.len() < ADMIT_NAMES_BUCKETS { return false }
     for k in keys {
-        if !(k.kind is .Candidates) || !(k.argument is .None) { return false }
-        let .Bucket(h) = k.subject else { return false }
-        if distinct < ADMIT_FULL_NAMES_MIN_BUCKETS {
-            let slot = h.a & (ADMIT_FULL_NAMES_BUCKETS - 1)
-            let word = slot >> 6
-            let bit = 1u64 << (slot & 63)
-            if (seen[word] & bit) == 0 {
-                seen[word] = seen[word] | bit
-                distinct += 1
-            }
+        if !(k.kind is .Candidates) || !(k.argument is .None) || !(k.subject is .Bucket(_)) {
+            return false
         }
-    }
-    distinct >= ADMIT_FULL_NAMES_MIN_BUCKETS
-}
-
-priv fn names_route_all_valid(rr: RootRoute, root: blood_core.ContentDigest) -> bool {
-    if rr.root != root || !(rr.top is .Ready) || rr.pending_mids != 0 { return false }
-    if rr.leaf_states.len() != rr.leaves.len() { return false }
-    for m in rr.mids {
-        if !(m is .Empty | .Ready(_)) { return false }
-    }
-    for st in rr.leaf_states {
-        if !(st is .Empty | .Ready { .. }) { return false }
     }
     true
 }
 
-/// Admit `head.indexes` and the full `ix.names` radix tree from `objects` for a wide
-/// `ix.names`-only batch, then index its resident leaves once via
-/// [[store_prepare_routing_for_wave]] so subsequent lookups binary-search instead of scanning and
-/// re-validating every leaf cell. `head.indexes` and `ix.names` are required by `keys[start]`, so
-/// faults on them propagate directly. Deeper levels run through [[admit_objects_or_replay]] with
-/// `.IgnoreUnrequestedCorrupt` (only when at least `ADMIT_BATCH_MIN` digests are missing, keeping
-/// smaller levels on the unretried caller-order scalar path): batch faults replay `keys[start..]`
-/// in caller order and re-raise any fault not reproduced by a still-unrequested corrupt page,
-/// while backing misses or unindexed/malformed resident pages return `false` for the caller-order
-/// loop.
-priv fn try_admit_full_names(
+/// Record the exact 12-bit [[route]] slot of every key in a pure `ix.names` batch into `seen`
+/// (word `r >> 6` is the mid slot, bit `r & 63` is the leaf slot), returning the distinct slot
+/// count. Stops hashing once all 4,096 slots are set.
+priv fn collect_names_routes(keys: [blood_core.InputKey], mut seen: [u64; 64]) -> u64 {
+    let distinct: u64 = 0
+    let buf: [u8; 40] = [0u8; 40]
+    for k in keys {
+        if distinct == ADMIT_NAMES_BUCKETS { break }
+        let .Bucket(h) = k.subject else { continue }
+        let klen = pack_digest(h, mut buf)
+        let r = route(buf[0..klen])
+        let word = r >> 6
+        let bit = 1u64 << (r & 63)
+        if (seen[word] & bit) == 0 {
+            seen[word] = seen[word] | bit
+            distinct += 1
+        }
+    }
+    distinct
+}
+
+/// Whether every mid and leaf slot marked in `seen` is decoded and either empty or indexed in `rr`
+/// (so [[Forest.read]] serves every key in those slots via [[leaf_range_indexed]] without failing).
+priv fn names_route_valid_for(
+    rr: RootRoute, root: blood_core.ContentDigest, seen: [u64; 64],
+) -> bool {
+    if rr.root != root || !(rr.top is .Ready) { return false }
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match rr.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let idx = base + l
+                    if idx >= rr.leaf_states.len() { return false }
+                    if !(rr.leaf_states[idx] is .Empty | .Ready { .. }) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Admit `head.indexes`, `ix.names`, and strictly the `mid` and `leaf` pages requested by
+/// `keys[start..]` from `objects` (never reading unrequested slots), then index resident leaves
+/// once via [[store_prepare_routing_for_wave]] so subsequent lookups binary-search validated leaf
+/// spans instead of scanning every cell. Because every batched digest is required by at least one
+/// key in `keys[start..]`, both levels reuse [[admit_objects_or_replay]] unchanged: faults on
+/// `head.indexes` and `ix.names` propagate directly (both are required by `keys[start]`), batch
+/// faults replay `keys[start..]` in caller order and re-raise if replay does not reproduce them,
+/// and levels with fewer than `ADMIT_BATCH_MIN` distinct missing digests, backing misses, or
+/// unindexed/damaged requested slots return `false` for the caller-order loop.
+priv fn try_admit_names_batch(
     mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
     keys: [blood_core.InputKey], start: u64,
 ) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
-    if !is_wide_names_batch(keys[start..keys.len()]) { return false }
+    let tail = keys[start..keys.len()]
+    if !is_pure_wide_names_batch(tail) { return false }
     let head = s.current()
     if head.indexes.is_zero() { return false }
     if !s.store.pages.has(head.indexes) && !load_objects_page_into(
@@ -767,37 +760,61 @@ priv fn try_admit_full_names(
     )? {
         return false
     }
-    let level: Vec<blood_core.ContentDigest> = [ix.names]
-    for _ in 0..TREE_DEPTH {
-        if level.len() == 0 { break }
-        let children: Option<Vec<blood_core.ContentDigest>> =
-            try canonical_level_children(s.store.pages, level.view_of())
-        let .Some(next) = move children else { return false }
-        if next.len() == 0 { break }
-        let missing: u64 = 0
-        for h in next.view_of() {
-            if !h.is_zero() && !s.store.pages.has(h) {
-                missing += 1
-                if missing >= ADMIT_BATCH_MIN { break }
-            }
-        }
-        if missing != 0 {
-            if missing < ADMIT_BATCH_MIN { return false }
-            match admit_objects_or_replay(
-                mut s, fd, mut bfd, keys, start, next.view_of(), .IgnoreUnrequestedCorrupt,
-            )? {
-                .Complete => ()
-                .MissingBacking => return false
-                .Replayed => {
-                    s.store.prepare_routing()
-                    return true
+    s.store.prepare_routing()
+    if s.store.pages.route.names.root != ix.names || !(s.store.pages.route.names.top is .Ready) {
+        return false
+    }
+    let seen: [u64; 64] = [0; 64]
+    if collect_names_routes(tail, mut seen) < ADMIT_BATCH_MIN { return false }
+    let need_mids: Vec<blood_core.ContentDigest> = []
+    for m in 0..DIR_FANOUT {
+        if seen[m] == 0 { continue }
+        match s.store.pages.route.names.mids[m] {
+            .Empty | .Ready(_) => ()
+            .Damaged(_) => return false
+            .Pending(mid_h) => {
+                if !s.store.pages.has(mid_h) {
+                    let dup = for h in need_mids.view_of() { if h == mid_h { break true } } else { false }
+                    if !dup { need_mids.push(mid_h) }
                 }
             }
         }
-        level = move next
+    }
+    if need_mids.len() != 0 {
+        if need_mids.len() < ADMIT_BATCH_MIN { return false }
+        if !admit_objects_or_replay(mut s, fd, mut bfd, keys, start, need_mids.view_of())? {
+            return false
+        }
+        s.store.prepare_routing()
+    }
+    let need_leaves: Vec<blood_core.ContentDigest> = []
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match s.store.pages.route.names.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let leaf_h = s.store.pages.route.names.leaves[base + l]
+                    if !leaf_h.is_zero() && !s.store.pages.has(leaf_h) {
+                        need_leaves.push(leaf_h)
+                    }
+                }
+            }
+        }
+    }
+    if need_leaves.len() != 0 {
+        need_leaves.sort_unstable_by { a, b => digest_order(a, b) }
+        need_leaves.dedup()
+        if need_leaves.len() < ADMIT_BATCH_MIN { return false }
+        if !admit_objects_or_replay(mut s, fd, mut bfd, keys, start, need_leaves.view_of())? {
+            return false
+        }
     }
     store_prepare_routing_for_wave(mut s.store)
-    names_route_all_valid(s.store.pages.route.names, ix.names)
+    names_route_valid_for(s.store.pages.route.names, ix.names, seen)
 }
 
 /// Minimum missing digests before `admit_batch` switches from per-page loads to sorted
