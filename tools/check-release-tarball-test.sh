@@ -2565,6 +2565,44 @@ EOF_RE
     PATH="$work/re-so-glibc:$PATH"
     expect_fail "a compiler tarball whose std-store .so exceeds --max-glibc fails" "compstoreso_ok/$compiler_tar" glibc --max-glibc 2.34
     PATH=$_old_path
+    # Versioned regular-file SONAMEs (*.so.[0-9]*) under std-store must also be gated.
+    for _vcase in leak bad; do
+        _vdir="$work/compstoreso_ver_$_vcase"
+        stage_compiler_store "$_vdir"
+        mkdir -p "$_vdir/std-store/k2-std/0123/dev-runtime"
+        chmod 0755 "$_vdir/std-store/k2-std/0123/dev-runtime"
+        if [ "$_vcase" = leak ]; then
+            cp "$work/rt-leak.so" "$_vdir/std-store/k2-std/0123/dev-runtime/libfoo.so.1"
+            chmod 0644 "$_vdir/std-store/k2-std/0123/dev-runtime/libfoo.so.1"
+        else
+            printf 'not an elf\n' > "$_vdir/std-store/k2-std/0123/dev-runtime/libfoo.so.1.2"
+            chmod 0644 "$_vdir/std-store/k2-std/0123/dev-runtime/libfoo.so.1.2"
+        fi
+        pack_compiler_store "compstoreso_ver_$_vcase/$compiler_tar" "$_vdir"
+    done
+    expect_fail "a compiler tarball with a private string in std-store .so.1 fails" "compstoreso_ver_leak/$compiler_tar" leak --max-glibc 2.34
+    expect_fail "a compiler tarball with a non-ELF std-store .so.1.2 fails" "compstoreso_ver_bad/$compiler_tar" elf --max-glibc 2.34
+    # A PT_INTERP-less std-store .so with no GLIBC versions fails closed on any DT_NEEDED other than
+    # non-glibc libgcc_s.so.1 (including libm.so.6 and libmvec.so.1).
+    mkdir -p "$work/re-so-needed"
+    for _dso in libm.so.6 libmvec.so.1 libgcc_s.so.1; do
+        cat > "$work/re-so-needed/readelf" <<EOF_RE_NEEDED
+#!/bin/sh
+case " \$* " in
+    *" -d "*"libblood_rt_dev.so "*) printf ' 0x0000000000000001 (NEEDED) Shared library: [$_dso]\\n'; exit 0 ;;
+    *" -V "*"libblood_rt_dev.so "*) printf 'No version information found in this file.\\n'; exit 0 ;;
+esac
+exec "$_real_re" "\$@"
+EOF_RE_NEEDED
+        chmod 0755 "$work/re-so-needed/readelf"
+        PATH="$work/re-so-needed:$PATH"
+        if [ "$_dso" = libgcc_s.so.1 ]; then
+            expect_ok "a compiler tarball whose std-store .so needs only libgcc_s.so.1 without GLIBC versions passes" "compstoreso_ok/$compiler_tar" --max-glibc 2.34
+        else
+            expect_fail "a compiler tarball whose std-store .so needs $_dso without GLIBC versions fails" "compstoreso_ok/$compiler_tar" glibc --max-glibc 2.34
+        fi
+        PATH=$_old_path
+    done
 else
     no "could not compile std-store .so test fixtures"
 fi

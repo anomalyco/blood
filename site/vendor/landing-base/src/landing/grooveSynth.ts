@@ -1,7 +1,7 @@
 /**
  * The instruments and the songs of the arrow-key groove (bloodGroove.ts), on plain Web Audio.
  *
- * The kit: a Reese lead and a Reese sub-bass voiced like `blood_sfx.wasm`'s "reese sub" (two
+ * The kit: a Reese lead and a Reese sub-bass voiced like the former `blood_sfx.wasm` "reese sub" (two
  * saws 14 cents either side of the note over a sine, a low-pass that snaps shut, a soft clip),
  * analog drums, a glass whisper, a dub chord, and one warm compressor that glues them. Every
  * stem passes its own analyser, so the page can meter the kick, the sub, the snare, the lead,
@@ -24,7 +24,7 @@ export const GROOVE_BPM = 122
 
 /* ------------------------------------------------------------------ levels */
 
-// Calibrated against bloodSfx's reese-sub clicks (a tab is a 0.29 peak, a copy 0.42) by rendering
+// Calibrated against the former reese-sub clicks (a tab was a 0.29 peak, a copy 0.42) by rendering
 // each held song offline: one riff note peaks near 0.21, and full bloom stays under 0.4 (about
 // -19 dBFS RMS) after the compressor, so nothing clips and nothing startles.
 const MASTER_GAIN = 0.46
@@ -77,7 +77,7 @@ function master(ac: BaseAudioContext): Master {
     x ^= x << 13; x ^= x >>> 17; x ^= x << 5
     data[i] = ((x >>> 0) / 0xffffffff) * 2 - 1
   }
-  // The wasm bank's soft clip, as a curve: the Reese growls a little when both saws line up.
+  // The former wasm bank's soft clip, as a curve: the Reese growls a little when both saws line up.
   const clip = new Float32Array(1025)
   for (let i = 0; i < clip.length; i++) clip[i] = Math.tanh((i / 512 - 1) * 1.65)
 
@@ -283,7 +283,7 @@ export class GrooveSynth {
 
   /**
    * One note of the riff, the reader's own: step `idx` of the song's riff over bar `bar`. Alone
-   * (stage 0) it is the reese-sub bank's dark pluck, and `lean` (0..1) opens it as a hold nears
+   * (stage 0) it is the former reese-sub bank's dark pluck, and `lean` (0..1) opens it as a hold nears
    * the drop; in the kit it sits an octave up and resonates.
    */
   leadNote(t: number, idx: number, bar: number, stage: 0 | 1 | 2, sinceBloom: number, lean = 0): void {
