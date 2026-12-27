@@ -106,6 +106,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 - `audio`, `audio.sfx`: sound synthesis, scores and ready-made effects
 - `color`: color spaces, corrections and `.cube` LUTs
+- `csg` (early): manifold 3D boolean CSG on meshes
 - `ffv1` (early): reads and writes FFV1 lossless video frames
 - `flac` (early): reads and writes FLAC audio
 - `gpu`: building blocks for GPU hosts, with a simulator for tests
