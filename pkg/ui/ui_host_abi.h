@@ -124,7 +124,9 @@
 #define UI_A11Y_ROLE_TEXT_FIELD  8u
 #define UI_A11Y_ROLE_SWITCH      9u
 #define UI_A11Y_ROLE_DIALOG      10u
-#define UI_A11Y_ROLE_EMBED       11u
+#define UI_A11Y_ROLE_EMBED        11u
+#define UI_A11Y_ROLE_RADIO_BUTTON 12u
+#define UI_A11Y_ROLE_IMAGE        13u
 // UiA11yNode.flags bits matching pkg/ui/a11y.blood's CHECKED/EXPANDED/SELECTED/DISABLED/SELECTABLE/READ_ONLY.
 #define UI_A11Y_FLAG_CHECKED  1u
 #define UI_A11Y_FLAG_EXPANDED 2u
@@ -133,12 +135,9 @@
 #define UI_A11Y_FLAG_SELECTABLE 16u
 #define UI_A11Y_FLAG_READ_ONLY 32u
 
-// Per-window UTF-8 IME preedit/commit staging buffer capacity in bytes (matches pkg/ui/ui_ime.h).
-#ifndef UI_IME_BUF_CAP
-#define UI_IME_BUF_CAP        1024u
-#endif
-
 // Modifier bits blood_ui_register_hotkey and HostEvent.mods share (bits 0..3).
+// EV_RESIZE (kind == 2) carries logical client width/height in 1/16 pt in a/b (width = a / 16.0,
+// height = b / 16.0).
 // EV_SCROLL (kind == 6) carries 1/16 pt content-motion deltas in a/b (+a content right / viewport
 // left, +b content down / viewport up, matching AppKit scrollingDelta{X,Y}) and also packs
 // UI_WHEEL_* in bits 16..22; bits 0..3 stay unchanged.
