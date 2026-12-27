@@ -550,24 +550,47 @@ priv fn read_std_prefix_frame(
 /// Returns `true` when `h` is resident (or newly admitted into `backing_admitted`), `false`
 /// when `h` is absent from the directory, and fails `DiskFault.Corrupt` on any damage or
 /// stamp drift without modifying `pages`.
+priv fn load_std_index_page(
+    g: StdIndex,
+    mut pages: Forest,
+    mut bfd: Option<std.os.Fd>,
+    h: blood_core.ContentDigest,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if h.is_zero() || pages.objects.contains(h) || pages.ranges.contains(h) { return true }
+    let hit = std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt
+    let .Some((frame_at, part_end)) = hit else { return false }
+    ensure_std_prefix_fd(g.path, g.stamp, mut bfd)?
+    let .Some(raw_fd) = bfd else { fail DiskFault.Corrupt }
+    let payload = read_std_prefix_frame(raw_fd, frame_at, part_end, g.stamp)?
+    pages.admit(h, move payload) ?? fail DiskFault.Corrupt
+    let _ = pages.backing_admitted.insert(h)
+    true
+}
+
 priv fn load_std_prefix_page(
     mut pages: Forest, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest,
 ) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if h.is_zero() || pages.objects.contains(h) || pages.ranges.contains(h) { return true }
     if pages.std_raw is .Resident(_) { return pages.has(h) }
-    let payload: Vec<u8> = match pages.std_prefix {
-        .Some(g) => {
-            let hit = std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt
-            let .Some((frame_at, part_end)) = hit else { return false }
-            ensure_std_prefix_fd(g.path, g.stamp, mut bfd)?
-            let .Some(raw_fd) = bfd else { fail DiskFault.Corrupt }
-            read_std_prefix_frame(raw_fd, frame_at, part_end, g.stamp)?
-        }
-        .None => return false
+    let .Some(g) = std.mem.replace<Option<StdIndex>>(mut pages.std_prefix, .None) else {
+        return false
     }
-    pages.admit(h, move payload) ?? fail DiskFault.Corrupt
-    let _ = pages.backing_admitted.insert(h)
-    true
+    let outcome: Result<bool, AdmitBatchFault> = try {
+        .Ok(load_std_index_page(g, mut pages, mut bfd, h)?)
+    } catch {
+        DiskFault.Corrupt => .Err(.Disk(.Corrupt))
+        DiskFault.Superseded => .Err(.Disk(.Superseded))
+        DiskFault.Interrupted => .Err(.Disk(.Interrupted))
+        DiskFault.Limit => .Err(.Disk(.Limit))
+        DiskFault.Unavailable => .Err(.Disk(.Unavailable))
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
+    }
+    pages.std_prefix = .Some(move g)
+    match move outcome {
+        .Ok(hit) => hit
+        .Err(.Disk(f)) => fail f
+        .Err(.Io(e)) => fail e
+    }
 }
 
 priv fn admit_genesis_roots(
@@ -730,12 +753,27 @@ pub fn Session.clear_backing_genesis_table(mut s: Session) {
     let _ = s.store.swap_table([])
 }
 
-/// Verify `$dir/backing` and `$std_root/genesis.k2` against `key`, `writer` and
-/// `want_tree`, returning the decoded directory, the pinned backing descriptor
-/// and its parsed pack metadata. Loads `s.backing_index` only when `load_index`
-/// is true and no backing pack is already mounted. On failure `errdefer` closes
-/// `bfd`; the caller owns the returned descriptor.
-priv fn Session.verify_backing_genesis_checked(mut s: Session, move bfd: std.os.Fd, bst: std.sys.Stat, key: blood_core.ContentDigest, writer: u64, std_root: str, want_tree: blood_core.SnapshotId, load_index: bool) -> (StdDirectory, std.os.Fd, BackingPackMeta) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+@derive(Copy)
+priv enum BackingGenesisSource { Local, Sealed }
+
+/// Verify the workspace's backing pack (private `$dir/backing` or shared toolchain pack for
+/// `$dir/backing.seal`) and `$std_root/genesis.k2` against `key`, `writer`, and `want_tree`,
+/// returning the genesis snapshot, pinned backing descriptor, and parsed pack metadata. When
+/// `load_index` is true and no pack is mounted, caches `s.backing_index` (for `.Local`) or
+/// `s.std_backing_index` (for `.Sealed`, so `load_backing_page` treats `bfd` as the shared pack).
+/// On failure `errdefer` closes `bfd`; the caller owns the returned descriptor.
+priv fn verify_backing_genesis_checked(
+    mut s: Session,
+    source: BackingGenesisSource,
+    move bfd: std.os.Fd,
+    bst: std.sys.Stat,
+    key: blood_core.ContentDigest,
+    writer: u64,
+    std_root: str,
+    want_tree: blood_core.SnapshotId,
+    load_index: bool,
+) -> (blood_core.Snapshot, std.os.Fd, BackingPackMeta)
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     errdefer std.sys.close_quiet(move bfd)
     let meta = read_backing_meta(bfd, bst.len)?
     if !same_stat_stamp(std.sys.Fs.stat_fd(bfd)?, bst) { fail DiskFault.Corrupt }
@@ -746,44 +784,83 @@ priv fn Session.verify_backing_genesis_checked(mut s: Session, move bfd: std.os.
     let .Some(table_bytes) = std_table_bytes(meta.count) else { fail DiskFault.Corrupt }
     if d.slots.len() != table_bytes { fail DiskFault.Corrupt }
     check_std_stamp(d, bst)?
-    let stale_index = match s.backing_index {
-        .Some(idx) => !same_stat_stamp(bst, idx.stamp)
-        .None => false
-    }
-    if stale_index { s.backing_index = .None }
-    if load_index && !s.store.pages.mounted() && s.backing_index is .None && !s.backing_index_disabled {
-        let loaded = try_load_backing_index(s.dir, meta, bst.len, bst)?
-        if loaded is .Some(idx) {
-            s.backing_index = .Some(move idx)
+    let tree = d.tree
+    match source {
+        .Local => {
+            s.std_backing_index = .None
+            let stale_index = match s.backing_index {
+                .Some(idx) => !same_stat_stamp(bst, idx.stamp)
+                .None => false
+            }
+            if stale_index { s.backing_index = .None }
+            if load_index && !s.store.pages.mounted()
+                && s.backing_index is .None && !s.backing_index_disabled
+            {
+                let loaded = try_load_backing_index(s.dir, meta, bst.len, bst)?
+                if loaded is .Some(idx) {
+                    s.backing_index = .Some(move idx)
+                }
+            }
+        }
+        .Sealed => {
+            check_std_meta(d, meta, key)?
+            s.backing_index = .None
+            if load_index && !s.store.pages.mounted() {
+                s.std_backing_index = .Some(StdIndex {
+                    directory: move d, path: backing_pack_path(std_root), stamp: bst,
+                })
+            }
         }
     }
-    (move d, move bfd, meta)
+    (tree, move bfd, meta)
 }
 
-/// Verify `$dir/backing` and `$std_root/genesis.k2` against `key`, `writer` and
-/// `want_tree`, returning the decoded directory, the pinned backing descriptor,
-/// its stat stamp and parsed pack metadata. The caller owns `bfd` and must close
-/// it on every path. Any read, parse, or mismatch failure returns `.None`
-/// without leaking `bfd`.
-priv fn Session.verify_backing_genesis_dir(mut s: Session, key: blood_core.ContentDigest, writer: u64, std_root: str, want_tree: blood_core.SnapshotId, load_index: bool) -> Option<(StdDirectory, std.os.Fd, std.sys.Stat, BackingPackMeta)> needs { std.sys.Fs } {
-    if s.owner().generation.value == 0 || s.durable_count == 0 || s.dir == "" || std_root == "" || s.store.writer == writer || s.store.serial == 0 {
+/// Verify the workspace's backing pin and `$std_root/genesis.k2` against `key`, `writer`, and
+/// `want_tree`, returning the genesis snapshot, pinned backing descriptor, stat stamp, and
+/// parsed pack metadata. For `$dir/backing.seal`, `std_root` must match `s.std_backing_dir`.
+/// Any read, parse, or mismatch failure returns `.None` without leaking `bfd`.
+priv fn verify_backing_genesis_dir(
+    mut s: Session,
+    key: blood_core.ContentDigest,
+    writer: u64,
+    std_root: str,
+    want_tree: blood_core.SnapshotId,
+    load_index: bool,
+) -> Option<(blood_core.Snapshot, std.os.Fd, std.sys.Stat, BackingPackMeta)>
+needs { std.sys.Fs } {
+    if s.owner().generation.value == 0 || s.durable_count == 0 || s.dir == ""
+        || std_root == "" || s.store.writer == writer || s.store.serial == 0
+    {
         return .None
     }
-    let opened = try {
-        open_backing_if_present("${s.dir}/backing")?
+    let opened: Option<(BackingGenesisSource, std.os.Fd, std.sys.Stat)> = try {
+        match open_backing_pin(s.dir)? {
+            .Absent => .None
+            .Local(fd, st) => .Some((.Local, move fd, st))
+            .Sealed(rec) => {
+                if rec.seal != key || rec.writer != writer { return .None }
+                let .Some(bd) = s.std_backing_dir else { return .None }
+                if bd != std_root { return .None }
+                let (fd, st, _) = open_sealed_backing_pack(rec, .Some(bd.clone()))?
+                .Some((.Sealed, move fd, st))
+            }
+        }
     } catch {
-        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => return .None
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted
+        | DiskFault.Limit | DiskFault.Unavailable => return .None
         std.sys.IoError { .. } => return .None
     }
-    let .Some((bfd, bst)) = opened else { return .None }
-    let checked: Option<(StdDirectory, std.os.Fd, std.sys.Stat, BackingPackMeta)> = try {
-        let (d, fd, meta) = s.verify_backing_genesis_checked(move bfd, bst, key, writer, std_root, want_tree, load_index)?
-        Option<(StdDirectory, std.os.Fd, std.sys.Stat, BackingPackMeta)>.Some((move d, move fd, bst, meta))
+    let .Some((source, bfd, bst)) = opened else { return .None }
+    try {
+        let (tree, fd, meta) = verify_backing_genesis_checked(
+            mut s, source, move bfd, bst, key, writer, std_root, want_tree, load_index,
+        )?
+        .Some((tree, move fd, bst, meta))
     } catch {
-        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => Option<(StdDirectory, std.os.Fd, std.sys.Stat, BackingPackMeta)>.None
-        std.sys.IoError { .. } => Option<(StdDirectory, std.os.Fd, std.sys.Stat, BackingPackMeta)>.None
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted
+        | DiskFault.Limit | DiskFault.Unavailable => .None
+        std.sys.IoError { .. } => .None
     }
-    checked
 }
 
 priv fn Session.admit_backing_genesis_delta(mut s: Session, base: blood_core.Snapshot, mut bfd: Option<std.os.Fd>) -> Changes needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -799,11 +876,12 @@ priv fn Session.admit_backing_genesis_delta(mut s: Session, base: blood_core.Sna
 /// authorization and returns `.None`.
 pub fn Session.backing_genesis_delta(mut s: Session, key: blood_core.ContentDigest, writer: u64, std_root: str, want_tree: blood_core.SnapshotId) -> Option<(blood_core.Snapshot, Changes)> needs { std.sys.Fs } {
     s.clear_backing_genesis_table()
-    let .Some((d, raw_bfd, bst, meta)) = s.verify_backing_genesis_dir(key, writer, std_root, want_tree, true) else { return .None }
+    let .Some((base, raw_bfd, bst, meta)) = verify_backing_genesis_dir(
+        mut s, key, writer, std_root, want_tree, true,
+    ) else { return .None }
     let bfd: Option<std.os.Fd> = .Some(move raw_bfd)
     defer close_backing_fd(move bfd)
     if !mounted_backing_matches(s.store.pages, key, bst.len, meta) { return .None }
-    let base = d.tree
     let outcome: Option<Changes> = try {
         Option<Changes>.Some(s.admit_backing_genesis_delta(base, mut bfd)?)
     } catch {
@@ -834,7 +912,9 @@ pub fn Session.backing_genesis_delta(mut s: Session, key: blood_core.ContentDige
 /// on any mismatch or I/O failure.
 pub fn Session.verify_backing_genesis_table(mut s: Session, key: blood_core.ContentDigest, writer: u64, std_root: str, want_tree: blood_core.SnapshotId) -> bool needs { std.sys.Fs } {
     s.clear_backing_genesis_table()
-    let .Some((_, bfd, bst, meta)) = s.verify_backing_genesis_dir(key, writer, std_root, want_tree, false) else { return false }
+    let .Some((_, bfd, bst, meta)) = verify_backing_genesis_dir(
+        mut s, key, writer, std_root, want_tree, false,
+    ) else { return false }
     let stamp_ok = match (try std.sys.Fs.stat_fd(bfd)).ok() {
         .Some(after) => same_stat_stamp(after, bst)
         .None => false
@@ -857,26 +937,55 @@ priv fn write_genesis_pin_fallback(
     if !identical_private_pack(pin, raw)? { fail DiskFault.Corrupt }
 }
 
-/// Under the owner's exclusive lock, after the exact anchor recheck. Stages a
-/// private-inode copy (CoW clone/reflink where supported, never a hard link to
-/// the shared `std-store` or cache pack) through [[stage_private_pack_copy]].
-/// For `StdPack.Resident`, [[identical_private_pack]] verifies exact bytes and
-/// single-link ownership, and copy refusal falls back to [[write_genesis_pin_fallback]]
-/// without a second path read. For `StdPack.Lazy`, [[read_private_pack]] reads the
-/// landed pin once under the same 4-point single-link protocol and [[std_index_verify]]
-/// checks `BACKING_DOMAIN`, frame tiling, and every slot-to-`blob_id` bijection before
-/// committing or writing `backing.idx`; copy refusal (such as a zero-inode filesystem)
-/// re-reads and verifies `g.path` strictly against `g.stamp` so any replacement, symlink,
-/// or drift fails closed. No failure leaves `$dir/backing` behind for a later audit.
+@derive(Copy)
+priv enum GenesisPin { Unchanged, Private, SharedSeal }
+
+/// Write a digest-only `$dir/backing.seal` referencing `g` after confirming `g.path` still
+/// matches `g.stamp` and `g.directory`'s header/footer and slot-table metadata.
+priv fn pin_genesis_seal(
+    dir: str,
+    g: StdIndex,
+    mode: std.os.SyncMode,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if g.path == "" || !(g.stamp.kind is .File) { fail DiskFault.Corrupt }
+    let meta = read_std_pack_meta(g.path, g.stamp)?
+    check_std_meta(g.directory, meta, g.directory.key)?
+    let rec = BackingSeal {
+        seal: g.directory.key,
+        pack_digest: g.directory.pack,
+        len: g.stamp.len,
+        count: meta.count,
+        writer: g.directory.writer,
+    }
+    let raw = backing_seal_bytes(rec)?
+    let quiet = Cuts { mode: mode }
+    replace_durable(backing_seal_path(dir), raw.view_of(), mut quiet)?
+    sync_directory(dir, mut quiet)?
+}
+
+/// Under the owner's exclusive lock, after the exact anchor recheck. When `std_backing_dir`
+/// matches `g.path`, writes a digest-only `$dir/backing.seal` (zero paths or links) and returns
+/// `.SharedSeal`. Otherwise stages a private-inode `$dir/backing` copy (never a hard link to
+/// the shared `std-store` or cache pack) through [[stage_private_pack_copy]] and returns
+/// `.Private`: for `StdPack.Resident`, [[identical_private_pack]] verifies exact bytes and
+/// single-link ownership; for `StdPack.Lazy`, [[read_private_pack]] reads the landed pin once
+/// and [[std_index_verify]] checks `BACKING_DOMAIN`, frame tiling, and every slot-to-`blob_id`
+/// bijection before committing or writing `backing.idx`. No failure leaves `$dir/backing` or
+/// `$dir/backing.seal` behind for a later audit.
 priv fn pin_genesis(
     dir: str,
     g: StdIndex,
     pack: StdPack,
     mode: std.os.SyncMode,
-) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    std_backing_dir: Option<str> = .None,
+) -> GenesisPin needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let pin = "$dir/backing"
     discard_backing(dir)?
     errdefer { discard_backing(dir) ?? () }
+    if std_backing_dir is .Some(root) && root != "" && g.path == backing_pack_path(root) {
+        pin_genesis_seal(dir, g, mode)?
+        return .SharedSeal
+    }
     let size_ok = match pack {
         .Lazy => {
             if g.path == "" || !(g.stamp.kind is .File) { fail DiskFault.Corrupt }
@@ -932,6 +1041,7 @@ priv fn pin_genesis(
     if idx_bytes is .Some(encoded) {
         try_write_backing_index(dir, encoded.view_of())
     }
+    .Private
 }
 
 /// Carry a query's immutable side table across a worker horizon without making
