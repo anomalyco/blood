@@ -577,6 +577,7 @@ priv fn join_next_step(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, 
     }
 }
 
+@inline
 priv fn dispatch_outer_matched(
     mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64],
     scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>,
@@ -800,15 +801,59 @@ priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: S
     .Done
 }
 
+/// Loads one required rowid from the small-int `.IndexScan` fast path and
+/// applies `on_f`/`post_f`. Builds `split` lazily (at most once per scan) only
+/// when filters are present and the memoized inline `load_local_fast` path
+/// misses, preserving `bsqlite_fast_paths = 1` vs `0` parity on rejected rows.
+@inline
+priv fn load_outer_rowid_hit(
+    mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan,
+    cached_split: SplitCache, on_f: [ExprId], post_f: [ExprId], rowid: i64, start: u64,
+    mut split_built: bool, mut split: Option<FilterSplit>,
+    mut ps: ProbeState, mut tuple: Tuple, mut tmp: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if on_f.len() == 0 && post_f.len() == 0 {
+        return load_rowid_fast(mut p, table, sscan, rowid, start, true, mut ps, mut tuple)?
+    }
+    if try_load_rowid_inline(mut p, table, sscan, rowid, start, mut ps, mut tuple)? is .Some(ok) {
+        if !ok { fail Error.Corrupt }
+        return filters_pass(q, t, on_f, post_f, tuple, mut tmp)?
+    }
+    ps.cpage.pgno = 0
+    if cached_split is .Built(sp) {
+        return load_rowid_filtered(
+            mut p, q, t, table, sscan, sp, on_f, post_f,
+            rowid, start, .Required, mut ps.buf, mut tuple, mut ps.cell_tmp, mut tmp,
+        )?
+    }
+    if !split_built {
+        split = build_filter_split(q, table, sscan, start, sscan.width, on_f, post_f)?
+        split_built = true
+    }
+    load_rowid_filtered(
+        mut p, q, t, table, sscan, split, on_f, post_f,
+        rowid, start, .Required, mut ps.buf, mut tuple, mut ps.cell_tmp, mut tmp,
+    )?
+}
+
 /// Streams the driving base table (`steps[0]`) without materializing it, using
 /// its narrowed rowid or index access and copying only demanded columns into
 /// the reusable tuple at `steps[0].start`.
-priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, access: SourceAccess, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>, mut walk: TableCursor, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+priv fn join_outer(
+    mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table,
+    sscan: SourceScan, cached_split: SplitCache, access: SourceAccess,
+    env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan],
+    mut tuple: Tuple, mut probes: Vec<ProbeState>, mut walk: TableCursor,
+    mut acc: Acc, mut out: Output,
+) needs { std.sys.Fs } fails { Error } {
     let cur_access: SourceAccess = access
     if cur_access is .Empty { return }
     let resume_emit: i64 = std.i64.MIN
     let resume_last: Option<i64> = .None
-    let start: u64 = steps[0].start
+    let sp0 = steps[0]
+    let start: u64 = sp0.start
+    let on_f = sp0.on_filters.view_of()
+    let post_f = sp0.post_filters.view_of()
     // `join_next` indexes `probes` starting at `k = 1`, so slot 0 holds reusable outer cursor scratch.
     let has_ps0: bool = probes.len() > 0
     if has_ps0 && p.fast_paths {
@@ -843,11 +888,21 @@ priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, tabl
                             let hit_n: i64 = scan_index_int_leaf_fast(mut p, plan.root, smode, lv, hv, tuple, mut rowids)?
                             if hit_n >= 0 {
                                 let n_hits: u64 = hit_n.to_u64()
+                                let split_built = false
+                                let lazy_split: Option<FilterSplit> = .None
                                 for j in 0..n_hits {
                                     if acc.stopped { break }
                                     tuple.bytes.clear()
-                                    let _ = load_rowid_fast(mut p, table, sscan, rowids[j], start, true, mut probes[0], mut tuple)?
-                                    emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+                                    if load_outer_rowid_hit(
+                                        mut p, q, t, table, sscan, cached_split, on_f, post_f,
+                                        rowids[j], start, mut split_built, mut lazy_split,
+                                        mut probes[0], mut tuple, mut acc.tmp,
+                                    )? {
+                                        dispatch_outer_matched(
+                                            mut p, mut q, t, schema, env, ids, scans, steps,
+                                            mut tuple, mut probes, mut acc, mut out,
+                                        )?
+                                    }
                                 }
                                 return
                             }
@@ -859,16 +914,14 @@ priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, tabl
         }
     }
     // Build `FilterSplit` after the fast-path block so cached point, narrow
-    // bounded-rowid (<= 4 inline cols), and small-index hits allocate nothing.
-    let sp0 = steps[0]
-    let on_f = sp0.on_filters.view_of()
-    let post_f = sp0.post_filters.view_of()
-    let split: Option<FilterSplit> = match cur_access {
-        .Empty | .Materialized | .RowidPoint => .None,
-        .RowidRange | .FullTable | .IndexScan => {
-            build_filter_split(q, table, sscan, start, sscan.width, on_f, post_f)?
-        }
+    // bounded-rowid (<= 4 inline cols), and inline small-index hits allocate nothing.
+    let owned_split: Option<FilterSplit> = if cached_split is .Unbuilt &&
+        (cur_access is .RowidRange | .FullTable | .IndexScan) {
+        build_filter_split(q, table, sscan, start, sscan.width, on_f, post_f)?
+    } else {
+        .None
     }
+    let split = if cached_split is .Built(sp) { sp } else { owned_split }
     let ps0: ProbeState = if has_ps0 { std.mem.replace(mut probes[0], empty_probe_state()) } else { empty_probe_state() }
     defer {
         ps0.ic.park()
