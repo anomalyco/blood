@@ -47,8 +47,11 @@ setContentView(view);
 
 Each View serializes `AndroidApp.h` callbacks on its own render thread. Keep
 state there. Route inputs as usual, then call `surface.frame` only on `EV_TICK`.
-Return `surface.requests` after every event. Use `blood_android_snapshot` to
-save app state for activity recreation. Losing the Surface alone keeps the
+Return `surface.view_requests(handle, ...)` (providing `ui.AndroidViewHost`)
+so `BloodView` sleeps via `Handler.postAtTime` until the next `Cmds.after` /
+`Scene.later` timer (`>= 1 ms`) instead of spinning `Choreographer`, or return
+`surface.requests` to keep immediate frame polling. Use `blood_android_snapshot`
+to save app state for activity recreation. Losing the Surface alone keeps the
 same app and images.
 
 BloodView asks Android for the highest seamless refresh rate during touch,
@@ -64,10 +67,19 @@ thresholds otherwise). On API 37+ it disables `Surface` producer throttling on
 each new surface so `Choreographer` and Vulkan fences pace presents without
 extra queue stalls. It clears the request after 3 s without input (including a
 stationary finger) or 750 ms after the last active animation or fling. Android
-still applies battery saver and display preferences. When only a spinner or
-other decorative animation is running, call `view.setBoostAnimations(false)`
-(safe from any thread). Touch, scroll, fling and keyboard animations still
-request high refresh. Set it back to `true` for other animations.
+still applies battery saver and display preferences. Call
+`scene.set_frame_rate(ui.FrameRate.*)` (forwarded by `surface.view_requests`) to
+choose `.High` (peak, with the 750 ms hold), `.Normal`
+(`Display.getSuggestedFrameRate(FRAME_RATE_CATEGORY_NORMAL)` on API 36+ ARR, or
+`min(60, peak)` otherwise), `.Low` (`min(30, normal)`), or `.Fixed { hz }`
+(`FRAME_RATE_COMPATIBILITY_FIXED_SOURCE`) while animating; `.Normal`, `.Low` and
+`.Fixed` never arm the 750 ms peak hold and never lower active touch, scroll,
+fling, keyboard animation or hold votes. `BloodView` also reports deduplicated
+`EV_DISPLAY_RATE` (`272`) updates (`a` = current milli-Hz, `b` = peak milli-Hz)
+without requesting a frame so `ui.android.route` / `route_with` keep
+`scene.display_hz()` and `scene.peak_display_hz()` current. When the hint is
+`.Auto` (the default), `view.setBoostAnimations(false)` (safe from any thread)
+still disables high-refresh boosting for decorative animations.
 
 The View refreshes the `reduce_motion` argument at attachment and whenever
 the window regains focus. When it is true, use instant transitions.

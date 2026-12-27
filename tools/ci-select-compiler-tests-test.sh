@@ -1310,6 +1310,8 @@ put_file r34 compiler/drive/cli/new_tests.blood 'test "n" {}'
 put_file r34 compiler/drive/cli_tests.blood 'test "c" {}'
 put_file r34 compiler/drive/read/query_tests.blood 'test "q" {}'
 put_file r34 compiler/drive/guide_data.blood 'fn guide_data() -> u32 { 1 }'
+put_file r34 compiler/drive/packages/catalog_data.blood 'fn catalog_data() -> u32 { 1 }'
+put_file r34 compiler/drive/packages/search_tests.blood 'test "s" {}'
 put_file r34 compiler/drive/cli_parse_tests.blood 'test "cp" {}'
 put_file r34 compiler/lint/rules/unused/fails.blood 'fn fails() -> u32 { 1 }'
 put_file r34 compiler/lint/types.blood 'fn types() -> u32 { 1 }'
@@ -1330,6 +1332,11 @@ commit_all r34 edit-guide-data
 check_select r34 "guide_data.blood selects cli_parse_tests and cli_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/cli_parse_tests.blood
 compiler/drive/cli_tests.blood
+EOF
+put_file r34 compiler/drive/packages/catalog_data.blood 'fn catalog_data() -> u32 { 2 }'
+commit_all r34 edit-catalog-data
+check_select r34 "catalog_data.blood selects search_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/packages/search_tests.blood
 EOF
 put_file r34 compiler/lint/rules/unused/fails.blood 'fn fails() -> u32 { 2 }'
 commit_all r34 edit-lint-rule
@@ -1915,7 +1922,7 @@ else
     fail=$((fail + 1))
   else
     r38_rc=0
-    find "$repo/compiler/eval" -type f \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) ! -name 'interp_test.blood' > "$tmp/r38.files.raw" || r38_rc=$?
+    find "$repo/compiler/eval" -type f \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) > "$tmp/r38.files.raw" || r38_rc=$?
     if [ "$r38_rc" -ne 0 ]; then
       printf 'FAIL: live drift guard find failed under compiler/eval (exit %s)\n' "$r38_rc" >&2
       fail=$((fail + 1))
@@ -1927,7 +1934,7 @@ else
       fail=$((fail + 1))
     else
       r38_rc=0
-      R38_PREFIX="$repo/" find "$repo/compiler/eval" -type f \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) ! -name 'interp_test.blood' -exec awk '
+      R38_PREFIX="$repo/" find "$repo/compiler/eval" -type f \( -name '*_tests.blood' -o -name '*_test.blood' -o -name '*_spec.blood' -o -name 'tests.blood' \) -exec awk '
         BEGIN { prefix = ENVIRON["R38_PREFIX"] }
         FNR == NR { syms[$0] = 1; next }
         {
@@ -2025,39 +2032,39 @@ EOF
   fi
 fi
 
-# 39. Exempt production interp_test.blood is not treated as a test or host caller;
+# 39. Production test_runner.blood is not treated as a test or host caller;
 # editing it selects its *_tests sibling.
 init_repo r39
 put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 1 }'
 put_file r39 compiler/eval/interp_tests.blood 'test "i" {}'
 put_file r39 compiler/eval/budget_tests.blood 'test "b" {}'
 put_file r39 compiler/eval/interp_edges_tests.blood 'test "e" {}'
-put_file r39 compiler/eval/interp_test.blood 'priv fn drive_copy_std(dir: str) {}
+put_file r39 compiler/eval/test_runner.blood 'priv fn drive_copy_std(dir: str) {}
 fn interp_test() -> u32 { drive_copy_std("d")? 1 }'
-put_file r39 compiler/eval/interp_test_tests.blood 'test "t" {}'
+put_file r39 compiler/eval/test_runner_tests.blood 'test "t" {}'
 commit_all r39 base
-put_file r39 compiler/eval/interp_test.blood 'priv fn drive_copy_std(dir: str) {}
+put_file r39 compiler/eval/test_runner.blood 'priv fn drive_copy_std(dir: str) {}
 fn interp_test() -> u32 { drive_copy_std("d")? 2 }'
 commit_all r39 edit
-check_select r39 "interp_test.blood edit selects interp_test_tests.blood only" HEAD~1 HEAD 0 <<'EOF'
-compiler/eval/interp_test_tests.blood
+check_select r39 "test_runner.blood edit selects test_runner_tests.blood only" HEAD~1 HEAD 0 <<'EOF'
+compiler/eval/test_runner_tests.blood
 EOF
 put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 2 }'
 commit_all r39 edit-interp
-check_select r39 "interp.blood edit never emits exempt interp_test.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r39 "interp.blood edit never emits test_runner.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
 compiler/eval/interp_tests.blood
 EOF
 put_file r39 compiler/eval/interp.blood 'fn interp() -> u32 { 3 }'
-put_file r39 compiler/eval/interp_test.blood 'priv fn drive_copy_std(dir: str) {}
+put_file r39 compiler/eval/test_runner.blood 'priv fn drive_copy_std(dir: str) {}
 fn interp_test() -> u32 { drive_copy_std("d")? 3 }'
 commit_all r39 edit-interp-with-test
-check_select r39 "interp.blood with interp_test.blood edit never emits exempt interp_test.blood" HEAD~1 HEAD 0 <<'EOF'
+check_select r39 "interp.blood with test_runner.blood edit never emits test_runner.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/eval/budget_tests.blood
 compiler/eval/interp_edges_tests.blood
-compiler/eval/interp_test_tests.blood
 compiler/eval/interp_tests.blood
+compiler/eval/test_runner_tests.blood
 EOF
 
 # 40. Live manifest maps compiler/lint/rules/landmines.blood and pkg/verify/**/*.blood
@@ -3362,7 +3369,7 @@ put_file r45 compiler/bir/types.blood 'fn t() -> u32 { 1 }'
 put_file r45 compiler/bir/bir_tests.blood 'test "bir" {}'
 put_file r45 compiler/bir/README.md 'doc 1'
 put_file r45 compiler/eval/value.blood 'fn v() -> u32 { 1 }'
-put_file r45 compiler/eval/interp_test.blood 'fn it() -> u32 { 1 }'
+put_file r45 compiler/eval/test_runner.blood 'fn it() -> u32 { 1 }'
 put_file r45 compiler/eval/interp_tests.blood 'test "interp" {}'
 put_file r45 compiler/query/schema.blood 'fn q() -> u32 { 1 }'
 put_file r45 compiler/query/schema_tests.blood 'test "q" {}'
@@ -3395,9 +3402,9 @@ compiler/codegen/hot_sizes_tests.blood
 compiler/eval/interp_tests.blood
 EOF
 
-put_file r45 compiler/eval/interp_test.blood 'fn it() -> u32 { 2 }'
+put_file r45 compiler/eval/test_runner.blood 'fn it() -> u32 { 2 }'
 commit_all r45 edit-eval-interp-test-src
-check_select r45 "non-test compiler/eval/interp_test.blood selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
+check_select r45 "non-test compiler/eval/test_runner.blood selects hot_sizes_tests" HEAD~1 HEAD 0 <<'EOF'
 compiler/codegen/hot_sizes_tests.blood
 EOF
 
@@ -4363,6 +4370,32 @@ commit_all r_ir_derive edit-other
 check_select r_ir_derive "compiler/ir/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
+init_repo r_own_placement
+put_file r_own_placement compiler/own/types/placement.blood 'fn p() -> u32 { 1 }'
+put_file r_own_placement compiler/own/types/other.blood 'fn o() -> u32 { 1 }'
+put_file r_own_placement compiler/own/own_tests.blood 'test "o" {}'
+put_file r_own_placement compiler/cfg/emit_bir_lendable_tests.blood 'test "l" {}'
+put_file r_own_placement compiler/check/call_tests.blood 'test "c" {}'
+put_file r_own_placement compiler/check/sig_node_tests.blood 'test "s" {}'
+commit_all r_own_placement base
+
+put_file r_own_placement compiler/own/types/placement.blood 'fn p() -> u32 { 2 }'
+commit_all r_own_placement edit-placement
+check_select r_own_placement "compiler/own/types/placement.blood selects own and callers" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/emit_bir_lendable_tests.blood
+compiler/check/call_tests.blood
+compiler/check/sig_node_tests.blood
+compiler/own/own_tests.blood
+EOF
+
+put_file r_own_placement compiler/own/types/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_own_placement edit-other
+check_select r_own_placement "compiler/own/types/other.blood selects only own_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/own/own_tests.blood
+EOF
+
 init_repo r_walk_intrinsics
 put_file r_walk_intrinsics compiler/ir/intrinsics.blood 'fn i() -> u32 { 1 }'
 put_file r_walk_intrinsics compiler/ir/intrinsics_tests.blood 'test "i" {}'
@@ -4398,6 +4431,34 @@ EOF
 put_file r_walk_intrinsics compiler/derive/other.blood 'fn o() -> u32 { 2 }'
 commit_all r_walk_intrinsics edit-other
 check_select r_walk_intrinsics "compiler/derive/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
+init_repo r_cfg_place_overlap
+put_file r_cfg_place_overlap compiler/cfg/place_overlap.blood 'fn p() -> u32 { 1 }'
+put_file r_cfg_place_overlap compiler/cfg/other.blood 'fn o() -> u32 { 1 }'
+put_file r_cfg_place_overlap compiler/cfg/cfg_tests.blood 'test "c" {}'
+put_file r_cfg_place_overlap compiler/lint/perf_rules_tests.blood 'test "pr" {}'
+put_file r_cfg_place_overlap compiler/own/place_overlap_tests.blood 'test "po" {}'
+put_file r_cfg_place_overlap compiler/own/plan_hole_tests.blood 'test "ph" {}'
+put_file r_cfg_place_overlap compiler/own/plan_tests.blood 'test "pl" {}'
+commit_all r_cfg_place_overlap base
+
+put_file r_cfg_place_overlap compiler/cfg/place_overlap.blood 'fn p() -> u32 { 2 }'
+commit_all r_cfg_place_overlap edit-place-overlap
+check_select r_cfg_place_overlap "compiler/cfg/place_overlap.blood selects cfg and caller tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/cfg_tests.blood
+compiler/lint/perf_rules_tests.blood
+compiler/own/place_overlap_tests.blood
+compiler/own/plan_hole_tests.blood
+compiler/own/plan_tests.blood
+EOF
+
+put_file r_cfg_place_overlap compiler/cfg/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_cfg_place_overlap edit-other
+check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/cfg_tests.blood
 EOF
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
