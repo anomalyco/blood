@@ -23,6 +23,7 @@
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <mach/mach_time.h>
+#include <float.h>
 #include <math.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -5420,12 +5421,30 @@ static void shape_icons_to_insts(
     }
 }
 
+#define OFFSCREEN_MAX_TEX_DIM 16384u
+
 static uint32_t clamp_tex_dim(uint32_t pt, float scale) {
     if (!isfinite(scale) || scale <= 0.0f) return 1u;
     double px = round((double)pt * (double)scale);
     if (!(px >= 1.0)) return 1u;
-    if (px > 16384.0) return 16384u;
+    if (px > (double)OFFSCREEN_MAX_TEX_DIM) return OFFSCREEN_MAX_TEX_DIM;
     return (uint32_t)px;
+}
+
+// Per-axis projection extent (in pixels) for glyph_vs. Uses the active render target's pixel size
+// so glyph atlas texels stay 1:1 across integer-point rounding in sync_metal_scale (<= 0.5 pt from
+// lround, or <= 1 backing pt for panels, plus <= 0.5 px drawableSize rounding). Falls back to
+// viewport_pt * scale when clamp_tex_dim caps the axis or target_px diverges beyond rounding (e.g.
+// a stale mid-resize drawable), keeping glyphs and icons aligned with quads and frag_pt clips.
+static inline float glyph_proj_dim(float target_px, float vp_pt, float scale) {
+    if (!isfinite(vp_pt) || !isfinite(scale) || scale <= 0.0f) return target_px;
+    double sc = (double)scale;
+    double vp_px = (double)fmaxf(vp_pt, 1.0f) * sc;
+    double tol = fmax(2.0, ceil(sc) + 1.0);
+    if (round(vp_px) > (double)OFFSCREEN_MAX_TEX_DIM || fabs((double)target_px - vp_px) > tol) {
+        return (float)fmin(fmax(vp_px, 1.0), (double)FLT_MAX);
+    }
+    return target_px;
 }
 
 static inline void offscreen_target_dims(UiMetal *m, uint32_t *out_w, uint32_t *out_h) {
@@ -6313,11 +6332,16 @@ static void draw_layer(
     }
 }
 
-// Bind the active render-target pixel dimensions for glyph_vs and frag_pt, since live CAMetalLayer
-// drawableSize can differ by 1-2 px from round(viewport_pt * scale) under sync_metal_scale.
-static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex) {
+// Bind the active render-target pixel dimensions for frag_pt (fragment buffer 4) and the
+// per-axis glyph_vs projection extent (vertex buffer 4).
+static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex,
+                                  const FrameUniforms *u) {
     float px[2] = { (float)(tex ? tex.width : 1u), (float)(tex ? tex.height : 1u) };
-    [enc setVertexBytes:px length:sizeof(px) atIndex:4];
+    float proj_px[2] = {
+        u ? glyph_proj_dim(px[0], u->viewport_pt[0], u->scale) : px[0],
+        u ? glyph_proj_dim(px[1], u->viewport_pt[1], u->scale) : px[1],
+    };
+    [enc setVertexBytes:proj_px length:sizeof(proj_px) atIndex:4];
     [enc setFragmentBytes:px length:sizeof(px) atIndex:4];
 }
 
@@ -6355,7 +6379,7 @@ static bool encode_frame_passes(
 
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
     if (!enc) return false;
-    bind_target_px(enc, target_tex);
+    bind_target_px(enc, target_tex, &u);
 
     draw_layer(
         m, enc, ri, &u, &psos, &mats,
@@ -6386,7 +6410,7 @@ static bool encode_frame_passes(
         op.colorAttachments[0].storeAction = MTLStoreActionStore;
         enc = [cb renderCommandEncoderWithDescriptor:op];
         if (!enc) return false;
-        bind_target_px(enc, target_tex);
+        bind_target_px(enc, target_tex, &u);
         if (blurred && m->slots[ri].quads.buffer && m->slots[ri].clips.buffer) {
             [enc setRenderPipelineState:psos.state[PIPE_FROST]];
             [enc setFragmentTexture:m->blur_tex_b atIndex:0];
@@ -6411,7 +6435,7 @@ static bool encode_frame_passes(
         orpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
         enc = [cb renderCommandEncoderWithDescriptor:orpd];
         if (!enc) return false;
-        bind_target_px(enc, overlay_tex);
+        bind_target_px(enc, overlay_tex, &u);
     }
     if (!skip_overlay) {
         draw_layer(
