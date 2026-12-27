@@ -1006,10 +1006,6 @@ if find "$stage/std-store" \( -name '.blood-tmp-*' -o -name '*.pdb' \) -print | 
 fi
 store_files=$(find "$stage/std-store" -type f | wc -l | tr -d ' ')
 [ "$store_files" -gt 0 ] || die "std-store is empty"
-# Ship 0444/0555 read-only files inside 0755 directories so the K2 table-stat memo sees zero
-# writable bits while plain rm -rf still removes an unpacked release.
-find -P "$stage/std-store" -type d -exec chmod 0755 {} + && \
-    find -P "$stage/std-store" -type f -exec chmod a=rX {} + || die "cannot normalize std-store modes"
 
 bdev_src=$work/bdev-src
 mkdir -p "$bdev_src/pkg" "$bdev_src/apps" || die "cannot create blood-dev staging workspace"

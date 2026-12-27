@@ -67,11 +67,6 @@ if [ -d std-store ] && [ ! -L std-store ]; then
 fi
 rm -rf std-store blood blood-dev
 tar -xzf "$archive"
-# Ensure owner write/traverse on std-store directories so re-extraction and cleanup succeed,
-# while keeping regular files read-only (0444/0555) for the K2 table-stat memo.
-if [ -d std-store ] && [ ! -L std-store ]; then
-  find -P std-store -type d -exec chmod u+rwx {} +
-fi
 [ -f blood ] && [ ! -L blood ] || die "$archive did not unpack a regular blood binary."
 chmod +x blood
 if [ -f blood-dev ] && [ ! -L blood-dev ]; then
