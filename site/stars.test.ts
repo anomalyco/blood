@@ -44,9 +44,15 @@ test("a cold failure uses the seed, then GET and HEAD share one validated readin
   const get = await isolate()
   const now = Date.parse(seed.updatedAt) + 1000
   setSystemTime(now)
-  const upstream = spyOn(globalThis, "fetch").mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"))
+  const upstream = spyOn(globalThis, "fetch")
+    .mockRejectedValue(Error("unexpected upstream fetch"))
+    .mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"))
   expect(await (await get()).json()).toEqual({...seed, stale:true})
-  setSystemTime(now + 61_000)
+  expect(upstream).toHaveBeenCalledTimes(1)
+  setSystemTime(now + 59_999)
+  expect(await (await get()).json()).toEqual({...seed, stale:true})
+  expect(upstream).toHaveBeenCalledTimes(1)
+  setSystemTime(now + 60_000)
   upstream.mockResolvedValueOnce(Response.json({stargazers_count:12000}, {headers:{ETag:'"one"'}}))
   const inbound = new Request(url, {headers:{Authorization:crypto.randomUUID()}})
   const [a, b] = await Promise.all([get(inbound), get()])
@@ -63,12 +69,29 @@ test("a cold failure uses the seed, then GET and HEAD share one validated readin
   expect(upstream).toHaveBeenCalledTimes(2)
   expect(new Headers(upstream.mock.calls[1]![1]?.headers).has("Authorization")).toBe(false)
 
-  for (const failure of [302, 403, 429, 503, 200]) {
-    setSystemTime(Date.now() + 61_000)
-    upstream.mockResolvedValueOnce(Response.json({stargazers_count:-1}, {status:failure}))
+  // Non-OK responses carry a valid count so only the !res.ok guard rejects them.
+  const failures = [
+    ...[302, 403, 429, 503].map(status => Response.json({stargazers_count:99999}, {status})),
+    Response.json({stargazers_count:-1}, {status:200}),
+    new Response("not json", {status:200, headers:{"Content-Type":"text/plain"}}),
+  ]
+  let calls = 2
+  let at = now + 60_000
+  for (const response of failures) {
+    at += 60_000
+    setSystemTime(at)
+    upstream.mockResolvedValueOnce(response)
     expect(await (await get()).json()).toEqual({...live, stale:true})
+    calls += 1
+    expect(upstream).toHaveBeenCalledTimes(calls)
+    setSystemTime(at + 59_999)
+    expect(await (await get()).json()).toEqual({...live, stale:true})
+    expect(upstream).toHaveBeenCalledTimes(calls)
   }
-  expect(upstream).toHaveBeenCalledTimes(7)
+  setSystemTime(at + 60_000)
+  upstream.mockResolvedValueOnce(Response.json({stargazers_count:12001}))
+  expect(await (await get()).json()).toEqual({stars:12001, updatedAt:new Date(at + 60_000).toISOString()})
+  expect(upstream).toHaveBeenCalledTimes(calls + 1)
   expect([0, -1, 1.5, 2**53, "5", null].filter(validCount)).toEqual([0])
 })
 

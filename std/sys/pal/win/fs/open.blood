@@ -179,7 +179,8 @@ priv fn win_final_path_wide(h: u64) -> Vec<u16> fails { std.os.Errno } {
 /// wide path (without trailing NUL).
 priv fn win_open_traverse_final_wide(wide: [u16]) -> Vec<u16> fails { std.os.Errno } {
     if std.os.target() is .Windows {
-        if wide.len() == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+        let nul_ok = wide.len() > 0 && wide[wide.len() - 1] == 0
+        if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
         // Omit FILE_LIST_DIRECTORY so traverse-only directories succeed, and omit FILE_TRAVERSE
         // (FILE_EXECUTE on files) so non-executable regular files report ENOTDIR, not EACCES.
         let (h, gle): (u64, u32) = provide { std.rt.WinKernelSys } {
@@ -199,13 +200,10 @@ priv fn win_open_traverse_final_wide(wide: [u16]) -> Vec<u16> fails { std.os.Err
             }
             (raw_h, err)
         }
-        let nul_ok = wide[wide.len() - 1] == 0
         if h == std.os.WIN_INVALID_HANDLE {
-            if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
             fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
         }
         defer { let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) } }
-        if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
         let ftype = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_file_type(h) }
         if ftype != WIN_FILE_TYPE_DISK {
             fail std.os.Errno { code: std.os.ENOTDIR }
@@ -319,14 +317,22 @@ priv fn win_resolve_dotdot_wide(
 /// symlinks and junctions before `..` without requiring `FILE_LIST_DIRECTORY`; `AT_FDCWD` and
 /// standalone paths keep Win32 encoding so sibling path-based operations agree. Keeps a trailing
 /// `\` past the root on non-verbatim paths ending in `.` or `..` (strict `\\?\` stays literal).
+/// Fails `EINVAL` on non-verbatim aliases and on drive-relative paths when `raw_dir != AT_FDCWD`.
 priv fn win_resolve_at_wide_path(raw_dir: i32, rel_bytes: [u8]) -> Vec<u16> fails { std.os.Errno } {
     let rel: str = win_rel_bytes_to_str(rel_bytes)?
+    win_require_literal_path(rel)?
     if raw_dir == std.os.AT_FDCWD {
         let wide = std.sys.to_win32_wide_path(rel)
         win_mark_dot_leaf_trailing_dir(mut wide)
         return wide
     }
-    let standalone = win_rel_ignores_base(rel)
+    let rel_base = win_classify_rel_base(rel)
+    // Drive-relative paths (such as `C:foo`) depend on the per-drive working directory rather
+    // than `raw_dir`, so reject them before pinning the directory descriptor.
+    if rel_base is .DriveRel {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let standalone = rel_base is .Standalone
     let base: Vec<u16> = {
         let pin: WinFdPin = win_fd_pin(raw_dir)?
         defer win_fd_unpin(move pin)
@@ -529,7 +535,6 @@ priv fn win_nt_probe_trailing_dir(
         fail std.os.Errno { code: std.os.ENOSYS }
     }
 }
-
 
 /// Appends a trailing `\` (before NUL) to a standalone non-verbatim `wide` path whose final
 /// component is `.` or `..`, keeping strict `\\?\` paths literal.
@@ -865,6 +870,30 @@ priv fn win_open_post_action(flags: i32, outcome: WinOpenOutcome) -> WinOpenPost
     }
 }
 
+/// Resolves the errno for a non-directory `O_NOFOLLOW` open that hit `ERROR_ACCESS_DENIED` on a
+/// directory reparse point (because non-directory `CreateFileW` omits `FILE_FLAG_BACKUP_SEMANTICS`
+/// or an ACL denies data access). Probes with `FILE_READ_ATTRIBUTES` only so ordinary file opens
+/// stay unprivileged, name-surrogate links report `ELOOP`, non-surrogate directory reparse points
+/// report `EISDIR`, and unreadable ACLs keep `EACCES`.
+priv fn win_open_denied_dir_reparse_errno(path_ptr: u64, fallback_gle: u32) -> i32 {
+    let (ph, pgle) = win_rename_open_nofollow(path_ptr, WIN_FILE_READ_ATTRIBUTES)
+    if ph == std.os.WIN_INVALID_HANDLE {
+        let mapped = std.sys.win32_error_to_errno(pgle)
+        return if pgle == WIN_ERR_ACCESS_DENIED { mapped } else { win_nofollow_errno(mapped) }
+    }
+    defer win_rename_close(ph)
+    match try win_rename_query_meta(ph) {
+        .Ok(meta) => match meta.kind {
+            .ReparseNonDir => std.os.ELOOP,
+            .Dir => std.os.EISDIR,
+            .File => std.sys.win32_error_to_errno(fallback_gle),
+        },
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EACCES { code } else { win_nofollow_errno(code) }
+        },
+    }
+}
+
 /// Core Win32 `CreateFileW` open over a caller-pinned NUL-terminated UTF-16 pointer. Always
 /// passes `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`7`) and
 /// `lpSecurityAttributes = 0` (`bInheritHandle = FALSE` -> race-free `O_CLOEXEC`). Enforces
@@ -930,7 +959,16 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
                     WinFsSys.get_file_attributes_ex_w(std.rt.win_opt_ptr(path_ptr), 0u32, mut attr)
                 }
                 if aok != 0 && (attr.attrs & WIN_ATTR_DIRECTORY) != 0u32 {
-                    fail std.os.Errno { code: std.os.EISDIR }
+                    let code = if is_creat && is_excl {
+                        std.os.EEXIST
+                    } else if (flags & std.os.o_nofollow()) != 0
+                        && (attr.attrs & WIN_ATTR_REPARSE_POINT) != 0
+                    {
+                        win_open_denied_dir_reparse_errno(path_ptr, gle)
+                    } else {
+                        std.os.EISDIR
+                    }
+                    fail std.os.Errno { code }
                 }
             }
             fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }

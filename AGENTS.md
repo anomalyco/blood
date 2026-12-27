@@ -1,6 +1,6 @@
 # Blood
 
-Self-hosting systems language written in Blood (native host bindings where needed). **Goal:** seconds from edit to complete verdict (types, ownership, reaching tests), through Blood only.
+Self-hosting programming language written in Blood (native host bindings where needed). **Goal:** seconds from edit to complete verdict (types, ownership, reaching tests), through Blood only.
 
 ## Route
 
