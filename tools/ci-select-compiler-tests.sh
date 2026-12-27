@@ -712,6 +712,8 @@ while IFS= read -r f; do
     compiler/ir/codes.blood|compiler/ir/diag.blood) pick "compiler/derive/ir_tests.blood" ;;
     compiler/ir/intrinsics.blood) pick "compiler/cfg/cfg_tests.blood" ;;
     compiler/derive/walk.blood)
+      pick "compiler/check/cfg_passes_tests.blood"
+      pick "compiler/drive/cli/eval_dx_tests.blood"
       pick "compiler/lint/landmines_tests.blood"
       pick "compiler/lint/lint_tests.blood"
       pick "compiler/lint/test_quality_tests.blood"

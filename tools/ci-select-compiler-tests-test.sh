@@ -4325,6 +4325,8 @@ put_file r_walk_intrinsics compiler/ir/intrinsics_tests.blood 'test "i" {}'
 put_file r_walk_intrinsics compiler/cfg/cfg_tests.blood 'test "c" {}'
 put_file r_walk_intrinsics compiler/derive/walk.blood 'fn w() -> u32 { 1 }'
 put_file r_walk_intrinsics compiler/derive/other.blood 'fn o() -> u32 { 1 }'
+put_file r_walk_intrinsics compiler/check/cfg_passes_tests.blood 'test "cp" {}'
+put_file r_walk_intrinsics compiler/drive/cli/eval_dx_tests.blood 'test "ed" {}'
 put_file r_walk_intrinsics compiler/lint/landmines_tests.blood 'test "lm" {}'
 put_file r_walk_intrinsics compiler/lint/lint_tests.blood 'test "lt" {}'
 put_file r_walk_intrinsics compiler/lint/test_quality_tests.blood 'test "tq" {}'
@@ -4340,8 +4342,10 @@ EOF
 
 put_file r_walk_intrinsics compiler/derive/walk.blood 'fn w() -> u32 { 2 }'
 commit_all r_walk_intrinsics edit-walk
-check_select r_walk_intrinsics "compiler/derive/walk.blood selects mapped lint tests" \
+check_select r_walk_intrinsics "compiler/derive/walk.blood selects mapped caller tests" \
   HEAD~1 HEAD 0 <<'EOF'
+compiler/check/cfg_passes_tests.blood
+compiler/drive/cli/eval_dx_tests.blood
 compiler/lint/landmines_tests.blood
 compiler/lint/lint_tests.blood
 compiler/lint/test_quality_tests.blood
