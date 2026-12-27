@@ -241,7 +241,9 @@ priv fn find_bir_block(blocks: Vec<BirBlock>, id: u32) -> Option<u64> {
     Option<u64>.None
 }
 
-priv fn block_enum_tag_def(insts: Vec<BirInst>, reg: u32) -> Option<u32> {
+priv fn block_enum_tag_def(
+    insts: Vec<BirInst>, reg: u32, allow_place: bool = false,
+) -> Option<u32> {
     let n = insts.len()
     for i in 0u64..n {
         let idx = n - 1u64 - i
@@ -255,7 +257,10 @@ priv fn block_enum_tag_def(insts: Vec<BirInst>, reg: u32) -> Option<u32> {
                 let (d0, d1) = op_defs(insts[idx].op)
                 if (d0 is Option.Some(r) && r == reg) || (d1 is Option.Some(r) && r == reg) {
                     return match insts[idx].op {
-                        BirOp.ExtractEnumTag { dst, enum_hash, .. } if dst == reg => Option<u32>.Some(enum_hash),
+                        BirOp.ExtractEnumTag { dst, enum_hash, .. } if dst == reg =>
+                            Option<u32>.Some(enum_hash)
+                        BirOp.ReadRecTag { dst, enum_hash, .. } if allow_place && dst == reg =>
+                            Option<u32>.Some(enum_hash)
                         _ => Option<u32>.None
                     }
                 }
@@ -263,6 +268,100 @@ priv fn block_enum_tag_def(insts: Vec<BirInst>, reg: u32) -> Option<u32> {
         }
     }
     Option<u32>.None
+}
+
+priv fn switch_case_target(cases: Vec<BirSwitchCase>, vi: u64, default_bb: u32) -> u32 {
+    for i in 0u64..cases.len() {
+        if cases[i].case == vi { return cases[i].block }
+    }
+    default_bb
+}
+
+/// Emit `switch` directly on the raw niche word of an in-block multi-unit (`3..=64` variant)
+/// `Default`-repr niche enum tag read, with `dataful_variant`'s target as the default edge. LLVM
+/// fails to fold `switch` over a 2+ `icmp eq`+`select` chain from [[push_niche_tag]], leaving
+/// `cmov`s and dead guarded `__blood_drop` calls on plain arms; switching on the raw word exposes
+/// the exact sentinel equality to both the branch and dominated drop guards.
+priv fn try_push_niche_switch(
+    mut out: str, fe: FnEmitter, mut memo: EmitMemo, ctx: TermEmitCtx,
+    discr: u32, discr_ty: BirScalar, cases: Vec<BirSwitchCase>, default_bb: u32,
+) -> bool {
+    let nt_len = fe.block_niche_tags.len()
+    if nt_len == 0u64 { return false }
+    let Option.Some(b) = ctx.block else { return false }
+    if b >= ctx.c.f.blocks.len() { return false }
+    let has_prof = ctx.prof.len() > 0u64
+    let is_fallible = has_prof && is_fallible_result_switch(memo, ctx.c.f.blocks[b])
+    if has_prof && !is_fallible { return false }
+    let Option.Some(enum_hash) = block_enum_tag_def(ctx.c.f.blocks[b].insts, discr, true) else {
+        return false
+    }
+    let raw_opt: Option<str> = Option<str>.None
+    for i in 0u64..nt_len {
+        let entry = fe.block_niche_tags[nt_len - 1u64 - i]
+        if entry.reg == discr {
+            if entry.enum_hash == enum_hash { raw_opt = Option<str>.Some(entry.raw.clone()) }
+            break
+        }
+    }
+    let Option.Some(raw) = raw_opt else { return false }
+    let Option.Some(row) = memo_enum_row(memo.abi, enum_hash) else { return false }
+    let row_i = row.to_u64()
+    if row_i >= ctx.m.enums.len() { return false }
+    let e = ctx.m.enums[row_i]
+    if !(e.repr is BirRepr.Default) { return false }
+    let nv = e.variants.len()
+    if nv < 3u64 || nv > 64u64 || discr_ty != enum_tag_scalar(e) { return false }
+    let Option.Some(layout) = enum_layout(ctx.m, mut memo.abi, enum_hash) else { return false }
+    let EnumEncoding.Niche { niche } = layout.encoding else { return false }
+    if niche.is_ptr || is_cell_niche(ctx.m, memo.abi, enum_hash, layout) { return false }
+    if !(layout.tag == niche.scalar) || !is_int(layout.tag) || scalar_layout(layout.tag).size > 8u64
+    {
+        return false
+    }
+    let dv = niche.dataful_variant.to_u64()
+    if dv >= nv || niche.unit_count.to_u64() + 1u64 != nv { return false }
+    let def_target = switch_case_target(cases, dv, default_bb)
+    let arm_count: u64 = 0u64
+    for vi in 0u64..nv {
+        if vi != dv && switch_case_target(cases, vi, default_bb) != def_target {
+            arm_count = arm_count + 1u64
+        }
+    }
+    if arm_count == 0u64 { return false }
+    let rty = llvm_scalar(layout.tag)
+    out.push("  switch "); out.push(rty); out.push(" "); out.push(raw); out.push(", label ")
+    push_term_target(mut out, ctx.targets, def_target)
+    out.push(" [\n")
+    for vi in 0u64..nv {
+        if vi == dv { continue }
+        let t = switch_case_target(cases, vi, default_bb)
+        if t == def_target { continue }
+        let val = encoded_unit(layout, vi.to_u32()) ?? 0u64
+        out.push("    "); out.push(rty); out.push(" ")
+        push_int_literal(mut out, layout.tag, val)
+        out.push(", label ")
+        push_term_target(mut out, ctx.targets, t)
+        out.push("\n")
+    }
+    out.push("  ]")
+    if is_fallible {
+        let ok_in_def = dv == 0u64 || switch_case_target(cases, 0u64, default_bb) == def_target
+        if arm_count == 1u64 {
+            out.push(cold_branch_prof(if ok_in_def { ColdEdge.Else } else { ColdEdge.Then }))
+        } else {
+            out.push(", !prof !{!\"branch_weights\", i32 ")
+            out.push(if ok_in_def { "10000" } else { "1" })
+            for vi in 0u64..nv {
+                if vi != dv && switch_case_target(cases, vi, default_bb) != def_target {
+                    out.push(if vi == 0u64 { ", i32 10000" } else { ", i32 1" })
+                }
+            }
+            out.push("}")
+        }
+    }
+    push_inst_end(mut out, fe)
+    true
 }
 
 /// Whether a switch on `discr` (an in-block `ExtractEnumTag` of a `BirRepr.Default` enum whose
@@ -329,6 +428,10 @@ priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx:
             push_inst_end(mut out, fe)
         }
         BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
+            if try_push_niche_switch(mut out, fe, mut memo, ctx, discr, discr_ty, cases, default_bb)
+            {
+                return
+            }
             let unreach_default: Option<u64> = if exhaustive_enum_switch_default(ctx, memo.abi, discr, discr_ty, cases, default_bb) {
                 Option<u64>.Some(fresh_tmp(mut fe))
             } else {
