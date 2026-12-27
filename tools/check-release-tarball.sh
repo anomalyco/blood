@@ -1442,7 +1442,10 @@ check_elf() {
             pass) _glibc_result=ok; _glibc_detail="max GLIBC $_max <= $max_glibc" ;;
             fail) _glibc_result=bad; _glibc_detail="max GLIBC $_max > $max_glibc; link against an older glibc or ship a static binary" ;;
             none)
-                if grep -Eq 'Shared library: \[(libc\.so|libm\.so\.6\]|libdl\.so\.2\]|libpthread\.so\.0\]|librt\.so\.1\]|libresolv\.so\.2\]|libutil\.so\.1\]|ld-linux-x86-64\.so\.2\]|ld-linux-aarch64\.so\.1\])' "$tb_work/ed" 2>/dev/null || [ -n "$_interp" ]; then
+                # Unlike bdev release-check, this shell gate has no separate DT_NEEDED allowlist, so
+                # fail closed on any DT_NEEDED entry other than non-glibc libgcc_s.so.1 (covering
+                # libm.so.6, libmvec.so.1, path-qualified libc.so.6, and any other glibc DSO).
+                if grep -F 'Shared library: [' "$tb_work/ed" 2>/dev/null | grep -qvE '^[^[]*Shared library: \[libgcc_s\.so\.1][[:space:]]*$' || [ -n "$_interp" ]; then
                     _glibc_result=bad; _glibc_detail="$_re -V listed no GLIBC symbol versions for a dynamically linked ELF"
                 else
                     _glibc_result=ok; _glibc_detail="no GLIBC symbol versions (nothing links the C library)"
