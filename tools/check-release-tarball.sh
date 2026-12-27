@@ -1772,7 +1772,7 @@ tool_re="$org/[a-z0-9]"
 bench_re="bbe""nch([^a-z]|$)"
 
 # The text docs an archive carries: *.md, *.txt, README* and CHANGELOG* at any depth, plus the
-# shipped share/ text assets (*.sig, *.json, *.blood and the two skill .version pins). A release
+# shipped share/ text assets (*.sig, *.json, *.tsv, *.blood and the two skill .version pins). A release
 # archive's README is generated from the tool's own manifest, but a doc the build copies in still
 # has to pass the sweep, so the rule reads whatever the archive holds. Directory entries are skipped.
 doc_members() {
@@ -1784,7 +1784,7 @@ doc_members() {
             n = split(c, a, "/")
             b = a[n]
             if (b ~ /\.(md|txt)$/ || b ~ /^README/ || b ~ /^CHANGELOG/) { print p; next }
-            if (c ~ /^share\/.*\.(sig|json|blood)$/ || c == "share/skill/.version" || c == "share/blood/skill/.version") print p
+            if (c ~ /^share\/.*\.(sig|json|tsv|blood)$/ || c == "share/skill/.version" || c == "share/blood/skill/.version") print p
         }
     ' "$1"
 }
@@ -1809,7 +1809,7 @@ check_docs_leak() {
             *.md | *.txt | README* | CHANGELOG*) ;;
             *)
                 case $_rel in
-                    share/*.sig | share/*.json | share/*.blood | share/skill/.version | share/blood/skill/.version) ;;
+                    share/*.sig | share/*.json | share/*.tsv | share/*.blood | share/skill/.version | share/blood/skill/.version) ;;
                     *) continue ;;
                 esac
                 ;;
