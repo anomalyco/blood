@@ -84,7 +84,7 @@ Name a declaration belonging to one type `Owner.Companion` (one dot per level), 
 
 ### Service layer names
 
-Use dotted `Service.Impl` (both `UpperCamel`): `std.sys.Clock.Fixed`, `std.sys.Stdio.Null`, `std.sys.Dns.Memory`, `http.Client.Live`; wrappers use `S.Wrap`. Keep layers flat in single-service or dedicated backend packages to avoid stutter (`blas.Ref`, `blas.cblas.Live`, `sql.sqlite.Memory`, `tls.Unaudited`). Standard suffixes: `.Live` (real resources), `.Memory` (in-memory), `.None` (no-op default), `.Denied` (actively refuses, e.g. `std.sys.Caps.Denied`), `.TestControl` (test hook), `.Fixed`, `.Test`, `.Sim`, `.Null`, `.Empty`, `.Stub`, `.Retry`. Composite layers (`layer Name = { ... }`, like `std.sys.Host`) group layers; provide a single-service layer bare.
+Use dotted `Service.Impl` (both `UpperCamel`): `std.sys.Clock.Fixed`, `std.sys.Stdio.Null`, `std.sys.Dns.Memory`, `http.Client.Live`; wrappers use `S.Wrap`. Standard suffixes: `.Live` (real resources), `.Memory` (in-memory), `.None` (no-op default), `.Denied` (actively refuses, e.g. `std.sys.Caps.Denied`), `.TestControl` (test hook), `.Fixed`, `.Test`, `.Sim`, `.Null`, `.Empty`, `.Stub`, `.Retry`. Composite layers (`layer Name = { ... }`, like `std.sys.Host`) group layers; provide a single-service layer bare.
 
 ### Derive and attribute naming
 
