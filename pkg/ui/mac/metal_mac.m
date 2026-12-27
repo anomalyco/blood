@@ -3280,15 +3280,17 @@ miss:;
     CGContextSaveGState(ctx);
     CGContextSetAllowsAntialiasing(ctx, true);
     CGContextSetShouldAntialias(ctx, true);
+    // The atlas keys 4 explicit quarter-pixel bins (sub_off); disable CoreGraphics' own subpixel
+    // quantization so it does not collapse distinct bins at 2x and fractional Retina scales.
+    CGContextSetAllowsFontSubpixelPositioning(ctx, true);
+    CGContextSetShouldSubpixelPositionFonts(ctx, true);
+    CGContextSetAllowsFontSubpixelQuantization(ctx, false);
+    CGContextSetShouldSubpixelQuantizeFonts(ctx, false);
     if (is_color) {
         CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
-        CGContextSetShouldSubpixelPositionFonts(ctx, true);
-        CGContextSetAllowsFontSubpixelPositioning(ctx, true);
         CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
     } else {
         CGContextSetAllowsFontSmoothing(ctx, false);
-        CGContextSetShouldSubpixelPositionFonts(ctx, true);
-        CGContextSetAllowsFontSubpixelPositioning(ctx, true);
         CGContextSetGrayFillColor(ctx, 1.0, 1.0);
     }
     // The persistent bitmap can be taller than this glyph. Translate the glyph into its top
@@ -3438,11 +3440,21 @@ static bool emit_glyph_inst(
     uint32_t *out_count
 ) {
     if (!isfinite(gx_px) || !isfinite(gy_px)) return true;
-    float floor_x = floorf(gx_px);
-    uint8_t subbin = (uint8_t)floorf((gx_px - floor_x) * 4.0f) & 3u;
+    float floor_x;
+    uint8_t subbin;
     if (single_bin) {
-        subbin = 0;
         floor_x = roundf(gx_px); // Integer placement matches the unshifted raster.
+        subbin = 0u;
+    } else {
+        // Round the [0, 1] fractional offset to the nearest quarter pixel (ties toward +inf for
+        // translation invariance) without multiplying huge finite gx_px by 4 or casting to long.
+        floor_x = floorf(gx_px);
+        uint32_t q = (uint32_t)floorf((gx_px - floor_x) * 4.0f + 0.5f);
+        if (q >= 4u) {
+            floor_x += 1.0f;
+            q = 0u;
+        }
+        subbin = (uint8_t)q;
     }
     uint32_t prev_size = is_color ? m->color_atlas_size : m->atlas_size;
     const AtlasEntry *e = atlas_lookup_or_raster(m, rf, font_id, glyph, subbin, is_color);
@@ -6301,10 +6313,11 @@ static void draw_layer(
     }
 }
 
-// Bind the active render-target pixel dimensions for frag_pt, since live CAMetalLayer
+// Bind the active render-target pixel dimensions for glyph_vs and frag_pt, since live CAMetalLayer
 // drawableSize can differ by 1-2 px from round(viewport_pt * scale) under sync_metal_scale.
 static inline void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> tex) {
     float px[2] = { (float)(tex ? tex.width : 1u), (float)(tex ? tex.height : 1u) };
+    [enc setVertexBytes:px length:sizeof(px) atIndex:4];
     [enc setFragmentBytes:px length:sizeof(px) atIndex:4];
 }
 
