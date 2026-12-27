@@ -118,7 +118,7 @@ priv fn uring_sync_stream_rx(mut ring: std.sys.Uring, mut st: UringState, idx: u
 }
 
 priv fn uring_arm_stream_close(mut st: UringState, idx: u64, s: SseSlot, finish: StreamFinish) -> SseSlot {
-    let next = arm_sse_close(mut st.slots[idx].conn, s, finish)
+    let next = arm_sse_close(mut st.rx_pool, mut st.slots[idx].conn, s, finish)
     st.slots[idx].kind = .Stream(next)
     next
 }
@@ -211,7 +211,7 @@ priv fn uring_drain_stream(mut ring: std.sys.Uring, mut st: UringState, idx: u64
             std.num.min<u64>(SERVE_READ, budget)
         }
         if cap > IDLE_CAP {
-            ur_pop_rx(mut st.rx_pool, mut st.slots[idx].conn.rx)
+            rx_pool_pop(mut st.rx_pool, mut st.slots[idx].conn.rx)
         }
         if wipe_discarded {
             conn_reserve_rx_wipe(mut st.slots[idx].conn, cap)
@@ -223,11 +223,8 @@ priv fn uring_drain_stream(mut ring: std.sys.Uring, mut st: UringState, idx: u64
                     st.slots[idx].poll_ready = true
                     break
                 }
-                if wipe_discarded {
-                    conn_zeroize_rx(mut st.slots[idx].conn)
-                } else {
-                    st.slots[idx].conn.rx.clear()
-                }
+                // Keep capacity across reads; wipe runs once after the loop (or on close/realloc).
+                st.slots[idx].conn.rx.clear()
                 st.slots[idx].conn.at = 0u64
                 if n >= budget {
                     hit_cap = true
@@ -256,11 +253,8 @@ priv fn uring_drain_stream(mut ring: std.sys.Uring, mut st: UringState, idx: u64
             }
         }
     }
-    if wipe_discarded && !st.slots[idx].conn.owed() {
-        conn_zeroize_rx(mut st.slots[idx].conn)
-        st.slots[idx].conn.at = 0u64
-    }
-    ur_recycle_rx_if_drained(mut st.rx_pool, mut st.slots[idx])
+    let wipe_mode: WipeMode = if wipe_discarded { .AlwaysKeep } else { .IfMarkedKeep }
+    rx_pool_recycle_drained(mut st.rx_pool, mut st.slots[idx].conn, wipe_mode)
     if hit_cap {
         ur_queue_drain(mut st.slots[idx], mut st.pending_drain, idx)
     }
@@ -484,12 +478,12 @@ priv fn uring_queue_stream_bytes(
     true
 }
 
-priv fn uring_finish_stream(mut ring: std.sys.Uring, mut st: UringState, id: ConnId) -> bool needs { std.sys.Net } {
+priv fn uring_finish_stream(mut ring: std.sys.Uring, mut st: UringState, id: ConnId, reason: StreamCloseReason) -> bool needs { std.sys.Net } {
     let .Some((idx, s)) = uring_resolve_stream(st, id) else { return false }
-    if s.finish is .Close | .ClosePeer { return true }
-    let _ = uring_arm_stream_close(mut st, idx, s, .Close)
+    if s.finish is .Close { return true }
+    let _ = uring_arm_stream_close(mut st, idx, s, .Close(reason))
     if uring_slot_pending(st.slots[idx]) == 0u64 {
-        begin_uring_close(mut ring, mut st, idx, .Closed)
+        begin_uring_close(mut ring, mut st, idx, reason)
     }
     true
 }
@@ -532,14 +526,14 @@ priv fn uring_push_stream_raw(
     let pending = uring_slot_pending(st.slots[idx])
     if bytes.len() == 0u64 {
         return match finish {
-            .Close => if uring_finish_stream(mut ring, mut st, id) { .Closed } else { .Stale }
+            .Close => if uring_finish_stream(mut ring, mut st, id, .Closed) { .Closed } else { .Stale }
             .Open => if pending == 0u64 { .Sent } else { .Queued }
         }
     }
     if !uring_queue_stream_bytes(mut ring, mut st, idx, s.max_queue_bytes, bytes, .Body) {
         return .Overflow
     }
-    let cur_s = if finish is .Close { uring_arm_stream_close(mut st, idx, s, .Close) } else { s }
+    let cur_s = if finish is .Close { uring_arm_stream_close(mut st, idx, s, .Close(.Closed)) } else { s }
     if pending > 0u64 {
         return .Queued
     }
@@ -563,7 +557,7 @@ priv fn uring_push_stream_head(
     let pending = uring_slot_pending(st.slots[idx])
     if head.len() == 0u64 {
         return match finish {
-            .Close => if uring_finish_stream(mut ring, mut st, id) { .Closed } else { .Stale }
+            .Close => if uring_finish_stream(mut ring, mut st, id, .Closed) { .Closed } else { .Stale }
             .Open => if pending == 0u64 { .Sent } else { .Queued }
         }
     }
@@ -573,7 +567,7 @@ priv fn uring_push_stream_head(
     } else if !uring_queue_stream_bytes(mut ring, mut st, idx, s.max_queue_bytes, head, .Full) {
         return .Overflow
     }
-    let cur_s = if finish is .Close { uring_arm_stream_close(mut st, idx, s, .Close) } else { s }
+    let cur_s = if finish is .Close { uring_arm_stream_close(mut st, idx, s, .Close(.Closed)) } else { s }
     if pending > 0u64 {
         return .Queued
     }
@@ -593,8 +587,7 @@ priv fn uring_update_stream_config(
     let has_pending = uring_slot_pending(st.slots[idx]) > 0
     if role is .Sse && prev.peer_read is .Ended {
         if has_pending {
-            let _ = uring_arm_stream_close(mut st, idx, prev, .ClosePeer)
-            ur_recycle_rx_if_drained(mut st.rx_pool, mut st.slots[idx])
+            let _ = uring_arm_stream_close(mut st, idx, prev, .Close(.PeerClosed))
             uring_settle_stream(mut ring, mut st, idx, now_ms)
         } else {
             begin_uring_close(mut ring, mut st, idx, .PeerClosed)
@@ -686,6 +679,7 @@ priv fn uring_stream_op(
         }
         .PushHead { id, finish } => .Push(uring_push_stream_head(mut ring, mut st, id, bytes, now_ms, finish))
         .FinishWorkerKeepalive(id) => .Push(uring_finish_worker_keepalive(mut ring, mut st, id, bytes, now_ms))
+        .Finish { id, reason } => .Flag(uring_finish_stream(mut ring, mut st, id, reason))
         .Close { id, reason } => match uring_resolve_stream(st, id) {
             .Some((idx, _)) => {
                 begin_uring_close(mut ring, mut st, idx, reason)

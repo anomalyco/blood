@@ -286,6 +286,16 @@ priv fn prepare_admit(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
         let chain = ancestors(s.store, tip) ?? return
         if !chain.contains(base.id()) { return }
     }
+    prepare_admit_at(mut s, fd, mut bfd, base, tip, edits)?
+}
+
+/// Shared radix-page and body pre-admission walk for [[prepare_admit]] and lazy
+/// [[Session.prepare_genesis]] (which passes `tip = base` at `serial == 0`, `issued == 0`).
+priv fn prepare_admit_at(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    base: blood_core.Snapshot, tip: blood_core.Snapshot, edits: [blood_core.EditOp],
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let rebasing = base != tip
     if !(admit_page_soft(mut s, fd, mut bfd, tip.indexes)?) { return }
     let ix = s.store.pages.indexes(tip) ?? return
     let pa = prepare_admit_new()
@@ -566,6 +576,7 @@ pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs {
             }
             return
         }
+        if try_admit_names_batch(mut s, fd, mut bfd, keys, i)? { return }
         let pending: Vec<u64> = Vec.with_capacity(rem)
         for j in i..keys.len() { pending.push(j) }
         let next: Vec<(u64, blood_core.ContentDigest)> = []
@@ -649,6 +660,161 @@ pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs {
         }
         return
     }
+}
+
+/// Radix slot count (`DIR_FANOUT * DIR_FANOUT = 4096`) and minimum remaining key count before
+/// [[Session.admit_inputs]] routes a pure `ix.names` batch once into an exact 4,096-bit slot mask
+/// instead of re-probing `input_demand` (and re-hashing `route`) per key at every tree level.
+priv const ADMIT_NAMES_BUCKETS: u64 = DIR_FANOUT * DIR_FANOUT
+
+/// Whether `keys` has at least `ADMIT_NAMES_BUCKETS` entries and every entry is a pure `ix.names`
+/// candidate lookup (`.Bucket(_)`, `.Candidates`, `argument: .None`).
+priv fn is_pure_wide_names_batch(keys: [blood_core.InputKey]) -> bool {
+    if keys.len() < ADMIT_NAMES_BUCKETS { return false }
+    for k in keys {
+        if !(k.kind is .Candidates) || !(k.argument is .None) || !(k.subject is .Bucket(_)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Record the exact 12-bit [[route]] slot of every key in a pure `ix.names` batch into `seen`
+/// (word `r >> 6` is the mid slot, bit `r & 63` is the leaf slot), returning the distinct slot
+/// count. Stops hashing once all 4,096 slots are set.
+priv fn collect_names_routes(keys: [blood_core.InputKey], mut seen: [u64; 64]) -> u64 {
+    let distinct: u64 = 0
+    let buf: [u8; 40] = [0u8; 40]
+    for k in keys {
+        if distinct == ADMIT_NAMES_BUCKETS { break }
+        let .Bucket(h) = k.subject else { continue }
+        let klen = pack_digest(h, mut buf)
+        let r = route(buf[0..klen])
+        let word = r >> 6
+        let bit = 1u64 << (r & 63)
+        if (seen[word] & bit) == 0 {
+            seen[word] = seen[word] | bit
+            distinct += 1
+        }
+    }
+    distinct
+}
+
+/// Whether every mid and leaf slot marked in `seen` is decoded and either empty or indexed in `rr`
+/// (so [[Forest.read]] serves every key in those slots via [[leaf_range_indexed]] without failing).
+priv fn names_route_valid_for(
+    rr: RootRoute, root: blood_core.ContentDigest, seen: [u64; 64],
+) -> bool {
+    if rr.root != root || !(rr.top is .Ready) { return false }
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match rr.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let idx = base + l
+                    if idx >= rr.leaf_states.len() { return false }
+                    if !(rr.leaf_states[idx] is .Empty | .Ready { .. }) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Admit `head.indexes`, `ix.names`, and strictly the `mid` and `leaf` pages requested by
+/// `keys[start..]` from `objects` (never reading unrequested slots), then index resident leaves
+/// once via [[store_prepare_routing_for_wave]] so subsequent lookups binary-search validated leaf
+/// spans instead of scanning every cell. Because every batched digest is required by at least one
+/// key in `keys[start..]`, both levels reuse [[admit_objects_or_replay]] unchanged: faults on
+/// `head.indexes` and `ix.names` propagate directly (both are required by `keys[start]`), batch
+/// faults replay `keys[start..]` in caller order and re-raise if replay does not reproduce them,
+/// and levels with fewer than `ADMIT_BATCH_MIN` distinct missing digests, backing misses, or
+/// unindexed/damaged requested slots return `false` for the caller-order loop.
+priv fn try_admit_names_batch(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    keys: [blood_core.InputKey], start: u64,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let tail = keys[start..keys.len()]
+    if !is_pure_wide_names_batch(tail) { return false }
+    let head = s.current()
+    if head.indexes.is_zero() { return false }
+    if !s.store.pages.has(head.indexes) && !load_objects_page_into(
+        s.frames.view_of(), s.base, fd, head.indexes,
+        mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+    )? {
+        return false
+    }
+    let ix_opt: Option<Indexes> = try s.store.pages.indexes(head)
+    let .Some(ix) = ix_opt else { return false }
+    if ix.names.is_zero() {
+        s.store.prepare_routing()
+        return true
+    }
+    if !s.store.pages.has(ix.names) && !load_objects_page_into(
+        s.frames.view_of(), s.base, fd, ix.names,
+        mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+    )? {
+        return false
+    }
+    s.store.prepare_routing()
+    if s.store.pages.route.names.root != ix.names || !(s.store.pages.route.names.top is .Ready) {
+        return false
+    }
+    let seen: [u64; 64] = [0; 64]
+    if collect_names_routes(tail, mut seen) < ADMIT_BATCH_MIN { return false }
+    let need_mids: Vec<blood_core.ContentDigest> = []
+    for m in 0..DIR_FANOUT {
+        if seen[m] == 0 { continue }
+        match s.store.pages.route.names.mids[m] {
+            .Empty | .Ready(_) => ()
+            .Damaged(_) => return false
+            .Pending(mid_h) => {
+                if !s.store.pages.has(mid_h) {
+                    let dup = for h in need_mids.view_of() { if h == mid_h { break true } } else { false }
+                    if !dup { need_mids.push(mid_h) }
+                }
+            }
+        }
+    }
+    if need_mids.len() != 0 {
+        if need_mids.len() < ADMIT_BATCH_MIN { return false }
+        if !admit_objects_or_replay(mut s, fd, mut bfd, keys, start, need_mids.view_of())? {
+            return false
+        }
+        s.store.prepare_routing()
+    }
+    let need_leaves: Vec<blood_core.ContentDigest> = []
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match s.store.pages.route.names.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let leaf_h = s.store.pages.route.names.leaves[base + l]
+                    if !leaf_h.is_zero() && !s.store.pages.has(leaf_h) {
+                        need_leaves.push(leaf_h)
+                    }
+                }
+            }
+        }
+    }
+    if need_leaves.len() != 0 {
+        need_leaves.sort_unstable_by { a, b => digest_order(a, b) }
+        need_leaves.dedup()
+        if need_leaves.len() < ADMIT_BATCH_MIN { return false }
+        if !admit_objects_or_replay(mut s, fd, mut bfd, keys, start, need_leaves.view_of())? {
+            return false
+        }
+    }
+    store_prepare_routing_for_wave(mut s.store)
+    names_route_valid_for(s.store.pages.route.names, ix.names, seen)
 }
 
 /// Minimum missing digests before `admit_batch` switches from per-page loads to sorted
@@ -1052,9 +1218,14 @@ priv fn admit_image_inner(mut s: Session) needs { std.sys.Fs } fails { DiskFault
 
 /// Best-effort cold image pre-admission: loads the head's index and the radix trees a cold DAG
 /// wave needs, plus every definition form blob, returning `false` on the first unreadable or
-/// damaged page instead of raising. Genesis (`durable_count <= 1`, `gen == 0`) and empty-dir
-/// sessions are already resident and return `true` without opening `objects`.
+/// damaged page instead of raising. A mounted lazy genesis prefix is read and verified in one
+/// pass; other genesis (`durable_count <= 1`, `gen == 0`) and empty-dir sessions are already
+/// resident and return `true` without opening `objects`.
 pub fn Session.admit_image(mut s: Session) -> bool needs { std.sys.Fs } {
+    if has_lazy_std_prefix(s.store.pages) {
+        let loaded: Option<()> = try admit_std_prefix_full(mut s.store.pages)
+        if loaded is .None { return false }
+    }
     if s.durable_count <= 1 || s.anchor.fence.generation.value == 0 || s.dir == "" { return true }
     let ok: Option<()> = try admit_image_inner(mut s)
     ok is .Some(_)
