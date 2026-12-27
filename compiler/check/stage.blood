@@ -253,19 +253,56 @@ pub struct CheckOut {
     lookups: CheckLookups = CheckLookups {}
     priv demands: Vec<ImplDemand> = []
     priv retry: Option<(blood.Draft, blood.Sigs)> = .None
+    priv had_deferred: bool = false
 }
 
-/// Outcome of `check_subject_with_sig`. Under `ImplDemandMode.Record`, `demands` holds every
-/// closing-impl query (including negative and rolled-back probes), and on failure before sealing
-/// `retry` returns the unsealed draft and signature table without cloning.
+/// A body check paused before sealing and finishing, waiting for missing closing impls to be
+/// appended to `sigs` and handed back to `PausedCheck.resume`.
+pub struct PausedCheck {
+    priv env: Env
+    priv state: State
+    priv ops: OpBodies
+    priv bodied: bool
+    priv op_bare: Vec<blood.BareUse>
+    priv witness_seen: Set<u32>
+    priv witness_rows: Vec<u32>
+    priv filled: Option<blood.Def>
+    priv want_fill: bool
+    priv is_open: bool
+    priv impl_demand_mode: ImplDemandMode
+    priv prev_rows: u64 = 0
+    priv prev_slots: u64 = 0
+}
+
+/// Extract the unsealed draft without cloning when the caller chooses to rerun from scratch.
+pub fn PausedCheck.into_draft(move p: PausedCheck) -> blood.Draft {
+    let PausedCheck { env, .. } = move p
+    let def = env.d
+    let open = env.open.entries
+    let dots = env.open.dots
+    blood.Draft { def, open, dots }
+}
+
+/// Outcome of `check_subject_with_sig` and `PausedCheck.resume`. Under `ImplDemandMode.Record`
+/// and `.Defer`, `demands` holds every closing-impl query (including negative and rolled-back
+/// probes), and on failure before sealing `retry` returns the unsealed draft and signature table
+/// without cloning.
 pub enum CheckSubjectOutcome {
     Checked { checked: blood.Checked, sigs: blood.Sigs, demands: Vec<ImplDemand> }
+    NeedsImpls { paused: PausedCheck, sigs: blood.Sigs, settled: Vec<ImplDemand>, deferred: Vec<ImplDemand> }
+    Rerun { draft: blood.Draft, sigs: blood.Sigs, demands: Vec<ImplDemand> }
     Rejected { diags: Vec<blood.Diag>, demands: Vec<ImplDemand>, retry: Option<(blood.Draft, blood.Sigs)> }
     Unsupported { err: blood.Unsupported, demands: Vec<ImplDemand>, retry: Option<(blood.Draft, blood.Sigs)> }
 }
 
+priv enum PendingStep {
+    Done(blood.Checked, blood.Sigs)
+    Paused { paused: PausedCheck, sigs: blood.Sigs, settled: Vec<ImplDemand>, deferred: Vec<ImplDemand> }
+    Rerun { draft: blood.Draft, sigs: blood.Sigs, demands: Vec<ImplDemand> }
+}
+
 priv fn check_take_retry(mode: ImplDemandMode, mut ctx: Env) -> Option<(blood.Draft, blood.Sigs)> {
-    if !(mode is .Record) { return .None }
+    if mode is .Off { return .None }
     let def = std.mem.replace(mut ctx.d, blood.codec.empty_def())
     let open = std.mem.take(mut ctx.open.entries)
     let dots = std.mem.take(mut ctx.open.dots)
@@ -274,8 +311,135 @@ priv fn check_take_retry(mode: ImplDemandMode, mut ctx: Env) -> Option<(blood.Dr
 }
 
 priv fn check_save_failure(mode: ImplDemandMode, mut ctx: Env, mut s: State, mut out: CheckOut) {
+    out.had_deferred = out.had_deferred || s.index.had_deferred
     out.demands = take_impl_demands(mut s.index)
     out.retry = check_take_retry(mode, mut ctx)
+}
+
+priv fn check_subject_seal(is_open: bool, move checked: blood.Checked, move sigs: blood.Sigs, mut out: CheckOut) -> CheckSubjectOutcome fails { blood.Rejected, blood.Unsupported } {
+    if is_open {
+        let filled = match std.mem.take(mut out.filled) { Option.Some(value) => value, Option.None => checked.def.clone() }
+        if filled.group is Option.Some {
+            checked = blood.Checked { def: filled, ..checked }
+        } else {
+            let before = checked.def
+            checked.def = blood.codec.empty_def()
+            let lookups = std.mem.replace(mut out.lookups, CheckLookups {})
+            let (sealed, sigs_back) = seal_checked_owned(before, move filled, move checked, move lookups, move sigs)?
+            checked = sealed
+            sigs = sigs_back
+        }
+    }
+    .Checked { checked, sigs, demands: std.mem.take(mut out.demands) }
+}
+
+priv fn check_subject_fail_rejected(move diags: Vec<blood.Diag>, mut out: CheckOut) -> CheckSubjectOutcome {
+    let demands = std.mem.take(mut out.demands)
+    let retry = std.mem.take(mut out.retry)
+    if out.had_deferred && retry is .Some {
+        let .Some((draft, sigs)) = move retry else { return .Rejected { diags, demands, retry: .None } }
+        return .Rerun { draft, sigs, demands }
+    }
+    .Rejected { diags, demands, retry }
+}
+
+priv fn check_subject_fail_unsupported(move err: blood.Unsupported, mut out: CheckOut) -> CheckSubjectOutcome {
+    let demands = std.mem.take(mut out.demands)
+    let retry = std.mem.take(mut out.retry)
+    if out.had_deferred && retry is .Some {
+        let .Some((draft, sigs)) = move retry else { return .Unsupported { err, demands, retry: .None } }
+        return .Rerun { draft, sigs, demands }
+    }
+    .Unsupported { err, demands, retry }
+}
+
+priv fn check_subject_from_step(is_open: bool, move step: PendingStep, mut out: CheckOut) -> CheckSubjectOutcome fails { blood.Rejected, blood.Unsupported } {
+    match move step {
+        .Done(checked, sigs) => check_subject_seal(is_open, move checked, move sigs, mut out)?
+        .Paused { paused, sigs, settled, deferred } => .NeedsImpls { paused, sigs, settled, deferred }
+        .Rerun { draft, sigs, demands } => .Rerun { draft, sigs, demands }
+    }
+}
+
+priv fn row_tail_ok(cur: u64, add: u64, total: u64) -> bool {
+    (cur == 0 && add == 0) || cur + add == total
+}
+
+priv fn pause_or_finish(move p: PausedCheck, owns_methods: bool, mut out: CheckOut) -> PendingStep fails { blood.Rejected, blood.Unsupported } {
+    if p.state.index.deferred_ev.len() != 0 {
+        let (settled, deferred) = take_split_impl_demands(mut p.state.index)
+        let back_sigs = std.mem.replace(mut p.env.sigs, blood.Sigs.empty())
+        p.prev_rows = back_sigs.sig_count()
+        p.prev_slots = back_sigs.slot.len()
+        return .Paused { paused: p, sigs: back_sigs, settled, deferred }
+    }
+    let (checked, back_sigs) = check_pending_finish(move p, owns_methods, mut out)?
+    .Done(checked, back_sigs)
+}
+
+/// Resume a paused check after appending newly loaded rows and closing impl slots to `sigs`
+/// (preserving every prior slot index, including any added by `ensure_tasks_slot` or
+/// `ensure_option_slot`). Each `new_row_*` slice supplies metadata for the appended rows only
+/// (or stays empty when that column was left empty/untracked); a shrunk `sigs` or mismatched slice
+/// length returns `.Unsupported` (`Malformed`).
+pub fn PausedCheck.resume(
+    move p: PausedCheck,
+    move sigs: blood.Sigs,
+    new_row_pkgs: [blood.PackageId],
+    new_row_trusts: [blood.PackageTrust],
+    new_row_ns: [Option<str>],
+    new_row_vis: [blood.Vis],
+) -> CheckSubjectOutcome {
+    let is_open = p.is_open
+    let out = CheckOut { had_deferred: true }
+    try {
+        let step = resume_pending_step(move p, move sigs, new_row_pkgs, new_row_trusts, new_row_ns, new_row_vis, mut out)?
+        check_subject_from_step(is_open, move step, mut out)?
+    } catch {
+        blood.Rejected { diags } => check_subject_fail_rejected(move diags, mut out)
+        blood.Unsupported { feature, site, rule } =>
+            check_subject_fail_unsupported(blood.Unsupported { feature, site, rule }, mut out)
+    }
+}
+
+priv fn resume_pending_step(
+    move p: PausedCheck,
+    move sigs: blood.Sigs,
+    new_row_pkgs: [blood.PackageId],
+    new_row_trusts: [blood.PackageTrust],
+    new_row_ns: [Option<str>],
+    new_row_vis: [blood.Vis],
+    mut out: CheckOut,
+) -> PendingStep fails { blood.Rejected, blood.Unsupported } {
+    let total = sigs.sig_count()
+    if total < p.prev_rows || sigs.slot.len() < p.prev_slots
+        || !row_tail_ok(p.env.row_pkgs.len(), new_row_pkgs.len(), total)
+        || !row_tail_ok(p.env.row_trusts.len(), new_row_trusts.len(), total)
+        || !row_tail_ok(p.env.row_ns.len(), new_row_ns.len(), total)
+        || !row_tail_ok(p.env.row_vis.len(), new_row_vis.len(), total)
+    {
+        fail missing(blood.Site.Whole, blood.Construct.Malformed)
+    }
+    ensure_pending_slot_index(mut sigs)
+    p.env.sigs = move sigs
+    for pkg in new_row_pkgs { p.env.row_pkgs.push(pkg) }
+    for t in new_row_trusts { p.env.row_trusts.push(t) }
+    for ns in new_row_ns { p.env.row_ns.push(ns.clone()) }
+    for vis in new_row_vis { p.env.row_vis.push(vis) }
+    reset_sig_index_for_resume(mut p.state.index)
+    let mode = p.impl_demand_mode
+    let ok = {
+        errdefer check_save_failure(mode, mut p.env, mut p.state, mut out)
+        resolve_deferred_evidence(p.env, mut p.state)?
+    }
+    if !ok {
+        let demands = take_impl_demands(mut p.state.index)
+        let .Some((draft, back_sigs)) = check_take_retry(mode, mut p.env) else {
+            fail missing(blood.Site.Whole, blood.Construct.Malformed)
+        }
+        return .Rerun { draft, sigs: back_sigs, demands }
+    }
+    pause_or_finish(move p, false, mut out)?
 }
 /// The impl lookups a check made, after its closing compaction: the definition's and each op's.
 /// A rebase compacts again and keeps the slots they reach.
@@ -328,26 +492,12 @@ pub fn check_subject_with_sig(
         impl_demand_mode,
     }
     try {
-        let (checked, sigs) = check_pending_with_sig(move d, move env, move opts, mut out)?
-        if is_open {
-            let filled = match std.mem.take(mut out.filled) { Option.Some(value) => value, Option.None => checked.def.clone() }
-            if filled.group is Option.Some {
-                checked = blood.Checked { def: filled, ..checked }
-            } else {
-                let before = checked.def
-                checked.def = blood.codec.empty_def()
-                let lookups = std.mem.replace(mut out.lookups, CheckLookups {})
-                let (sealed, sigs_back) = seal_checked_owned(before, move filled, move checked, move lookups, move sigs)?
-                checked = sealed
-                sigs = sigs_back
-            }
-        }
-        .Checked { checked, sigs, demands: std.mem.take(mut out.demands) }
+        let step = check_pending_step(move d, move env, move opts, is_open, mut out)?
+        check_subject_from_step(is_open, move step, mut out)?
     } catch {
-        blood.Rejected { diags } =>
-            .Rejected { diags, demands: std.mem.take(mut out.demands), retry: std.mem.take(mut out.retry) }
+        blood.Rejected { diags } => check_subject_fail_rejected(move diags, mut out)
         blood.Unsupported { feature, site, rule } =>
-            .Unsupported { err: blood.Unsupported { feature, site, rule }, demands: std.mem.take(mut out.demands), retry: std.mem.take(mut out.retry) }
+            check_subject_fail_unsupported(blood.Unsupported { feature, site, rule }, mut out)
     }
 }
 
@@ -364,8 +514,15 @@ priv fn ensure_pending_slot_index(mut sigs: blood.Sigs) {
 }
 
 priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move opts: CheckOpts, mut out: CheckOut) -> (blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    match check_pending_step(move d, move env, move opts, false, mut out)? {
+        .Done(checked, sigs) => (checked, sigs)
+        .Paused | .Rerun => fail missing(blood.Site.Whole, blood.Construct.Malformed)
+    }
+}
+
+priv fn check_pending_step(move d: blood.Draft, move env: blood.Sigs, move opts: CheckOpts, is_open: bool, mut out: CheckOut) -> PendingStep fails { blood.Rejected, blood.Unsupported } {
     let impl_demand_mode = opts.impl_demand_mode
-    if impl_demand_mode is .Record && d.def.kind.owns_method_bodies() {
+    if !(impl_demand_mode is .Off) && d.def.kind.owns_method_bodies() {
         fail missing(stage_root_site(d.def), blood.Construct.Malformed)
     }
     let check_const_closed = opts.check_const_closed
@@ -400,11 +557,17 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
         stage_open(ctx, ctx.open.entries[oi], dot_dups)?
     }
     let s: State = state_for(ctx)
-    s.index.impl_demand_mode = impl_demand_mode
+    s.index.impl_demand_mode = if impl_demand_mode is .Off { .Off } else { .Record }
+    // Contracts and refined rules inspect resolved evidence purity during the body walk.
+    let can_defer = impl_demand_mode is .Defer
+        && !contract_has_clauses(ctx.d)
+        && !(ctx.d.kind is .Refined)
+    if can_defer { s.index.defer_phase = .Header }
     s.b.g.header.group = ctx.d.group
     {
         errdefer check_save_failure(impl_demand_mode, mut ctx, mut s, mut out)
         check_header_bounds(ctx, mut s)?
+        if can_defer { s.index.defer_phase = .Body }
         structural_grants(ctx, mut s)?
         provide_unsafe_needs_ok(ctx, stage_root_site(ctx.d))?
     }
@@ -441,6 +604,26 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
                 if !s.seen[i] { fail reject(blood.Site.Expr { id: i.to_u32() }, blood.Code.InternalError, [blood.DiagArg.Num { n: i }]) }
             }
         }
+    }
+    s.index.defer_phase = .Off
+    let paused = PausedCheck {
+        env: ctx, state: s, ops, bodied, op_bare, witness_seen, witness_rows,
+        filled, want_fill, is_open, impl_demand_mode,
+    }
+    pause_or_finish(move paused, owns_methods, mut out)?
+}
+
+priv fn check_pending_finish(
+    move p: PausedCheck,
+    owns_methods: bool,
+    mut out: CheckOut,
+) -> (blood.Checked, blood.Sigs) fails { blood.Rejected, blood.Unsupported } {
+    let PausedCheck {
+        env: ctx, state: s, ops, bodied, op_bare, witness_seen, witness_rows,
+        filled, want_fill, impl_demand_mode, ..
+    } = move p
+    {
+        errdefer check_save_failure(impl_demand_mode, mut ctx, mut s, mut out)
         for cfg in mut ops.cfgs {
             cfg.header.group = ctx.d.group
         }
@@ -457,6 +640,7 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
         }
     }
     // `state_finish`/`state_bodyless` and `seal_checked_owned` never query closing impls.
+    let had_deferred = s.index.had_deferred
     out.demands = take_impl_demands(mut s.index)
     let bare: Vec<blood.BareUse> = std.mem.take(mut s.bare_uses)
     if op_bare.len() != 0 { bare.append_move(move op_bare) }
@@ -470,7 +654,10 @@ priv fn check_pending_with_sig(move d: blood.Draft, move env: blood.Sigs, move o
     }
     let lookups = std.mem.take(mut s.impl_lookups)
     let (g, clauses, closing) = {
-        errdefer { out.retry = check_take_retry(impl_demand_mode, mut ctx) }
+        errdefer {
+            out.had_deferred = out.had_deferred || had_deferred
+            out.retry = check_take_retry(impl_demand_mode, mut ctx)
+        }
         let (g, clauses): (blood.cfg.Cfg, Vec<blood.cfg.OpId>) = if bodied { state_finish(ctx, move s)? } else { (state_bodyless(ctx, move s)?, []) }
         checked_witness_rows_into(ctx.sigs, lookups.view_of(), g, ops, mut witness_seen, mut witness_rows)?
         let closing: Vec<u16> = compact_closing_cfg(ctx, mut g, mut lookups, mut ops.cfgs, mut ops.lookups, mut provides, mut ops.step_cfg, mut ops.step_lookups)?
