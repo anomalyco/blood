@@ -566,9 +566,10 @@ pick_std_tests_prefix() {
   printf '%s\n' "$1" >> "$tmp/std_pfx"
 }
 
+alias_ext=$(printf '.\360\237\251\270')
 while IFS= read -r f; do
   case $f in
-    *.blood|*.blood\") ;;
+    *.blood|*.blood\"|*"$alias_ext"|*"$alias_ext"\"|*'.\360\237\251\270"') ;;
     *) continue ;;
   esac
   case $f in
