@@ -12,15 +12,8 @@
 UI_LINUX_DEP_LIB("wayland-client");
 UI_LINUX_DEP_LIB("xkbcommon");
 UI_LINUX_DEP_LIB("xcb");
-#if defined(__has_include)
-#  if __has_include(<xcb/randr.h>)
-#    define UI_LINUX_HAS_XRANDR 1
-#    include <xcb/randr.h>
+#if UI_LINUX_HAS_XRANDR
 UI_LINUX_DEP_LIB("xcb-randr");
-#  endif
-#endif
-#ifndef UI_LINUX_HAS_XRANDR
-#  define UI_LINUX_HAS_XRANDR 0
 #endif
 #ifndef UI_LINUX_A11Y_ENABLED
 #define UI_LINUX_A11Y_ENABLED 0
@@ -681,7 +674,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
         push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
     } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
-        (void)toggle_fullscreen(s);
+        if (!is_repeat) (void)toggle_fullscreen(s);
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
@@ -915,7 +908,7 @@ static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
     return 1;
 }
 
-static int ms_until(uint64_t when, uint64_t now) {
+UI_LINUX_INTERNAL int ms_until(uint64_t when, uint64_t now) {
     if (when <= now) return 0;
     uint64_t ms = (when - now + 999999uLL) / 1000000uLL;
     return ms > 2000u ? 2000 : (int)ms;
@@ -1998,6 +1991,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, saved_mods, saved_ns);
     }
     s->tail = s->head;
+    s->x11_last_mods = 0u;
     drop_posts_locked(s);
     linux_set_resize_synthetic(host, s, false);
     (void)flush_quit_locked(s);
