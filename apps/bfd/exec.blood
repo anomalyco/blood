@@ -195,6 +195,11 @@ priv fn argv_one(words: [Word], path: [u8]) -> Vec<std.bytes.Bytes> {
 /// between windows, few enough that a whole tree's captured output is never held at once.
 priv const EXEC_WINDOW_WAVES: u64 = 8
 
+/// Descriptors reserved beside the 2 captured read-pipe ends per active child in
+/// `std.sys.run_bytes_batch`: 3 stdio, 1 poller, 2 transient stdout/stderr write ends during
+/// spawn, plus 1 `/dev/null` stdin fd and 2 error-pipe ends on the Linux `fork`+`chdir` fallback.
+priv const EXEC_FD_RESERVE: u64 = 9
+
 /// The most argv bytes one `-X` child may carry. Windows builds the whole command line into
 /// `CreateProcessW`'s 32,767-character buffer, so the batch stays far under it; POSIX hosts allow
 /// much more (`ARG_MAX` is 256 KiB on macOS and 2 MiB on Linux), and this conservative budget keeps
@@ -341,21 +346,18 @@ priv fn report_unrunnable(err: std.sys.IoError) needs { std.sys.Stdio } {
     }
 }
 
-/// Splits `blob` into captured paths and resolves the working directory, worker width (`0` falls
-/// back to the host CPU count, clamped to `1`), and wave-window size. Returns `None` when empty.
+/// Splits `blob` into captured paths and resolves the working directory, worker width (`0` uses
+/// the host CPU count, clamped to `1..=walk.MAX_WORKERS` and the `RLIMIT_NOFILE` budget via
+/// [[walk.compute_fd_plan_reserved]]), and saturating wave-window size. Returns `None` when empty.
 priv fn exec_setup(
     blob: [u8], threads: u64, cwd: Option<str>,
 ) -> Option<(str, Vec<std.bytes.Bytes>, u64, u64)> needs { std.os.Libc } {
     let paths: Vec<std.bytes.Bytes> = split_nul_raw(blob)
     if paths.len() == 0 { return .None }
     let run_in: str = match cwd { .Some(d) => d.clone(), .None => "" }
-    let width: u64 = if threads == 0u64 {
-        let cpus: u64 = std.os.cpu_count()
-        if cpus < 1u64 { 1u64 } else { cpus }
-    } else {
-        threads
-    }
-    .Some((run_in, move paths, width, width * EXEC_WINDOW_WAVES))
+    let width: u64 = walk.compute_fd_plan_reserved(threads, EXEC_FD_RESERVE).workers
+    let window: u64 = std.u64.saturating_mul(width, EXEC_WINDOW_WAVES)
+    .Some((run_in, move paths, width, window))
 }
 
 pub fn Exec.run(spec: Exec, blob: [u8], threads: u64, cwd: Option<str>, batch_size: u64) -> u8 needs { std.sys.Process, std.sys.Stdio, std.os.Libc } {
@@ -364,29 +366,28 @@ pub fn Exec.run(spec: Exec, blob: [u8], threads: u64, cwd: Option<str>, batch_si
         .None => return 0,
     }
     let view: [std.bytes.Bytes] = paths.view_of()
-    let cmds: Vec<std.sys.RawCommand> = []
-    if spec.batch {
-        // `fd` batches too: one child cannot carry a command line the OS refuses, so the walk's
-        // whole result set runs as many children as its argv budget needs, in order.
-        let start: u64 = 0
-        let max_args: u64 = if batch_size > 0u64 { batch_size } else { BATCH_MAX_ARGS }
-        while start < view.len {
-            let last: u64 = batch_end(spec.words.view_of(), view, start, max_args)
-            cmds.push(command_of(argv_batch(spec.words.view_of(), view, start, last), run_in))
-            start = last
-        }
-    } else {
-        for i in 0..view.len {
-            cmds.push(command_of(argv_one(spec.words.view_of(), view[i].view_of()), run_in))
-        }
-    }
-    let total: u64 = cmds.len()
+    let max_args: u64 = if batch_size > 0u64 { batch_size } else { BATCH_MAX_ARGS }
     let failed: bool = false
     let start: u64 = 0
-    while start < total {
-        let last: u64 = if start + window > total { total } else { start + window }
+    while start < view.len {
         let chunk: Vec<std.sys.RawCommand> = []
-        for i in start..last { chunk.push(cmds[i].clone()) }
+        if spec.batch {
+            // `fd` batches too: one child cannot carry a command line the OS refuses, so the walk's
+            // whole result set runs as many children as its argv budget needs, in order.
+            while start < view.len && chunk.len() < window {
+                let last: u64 = batch_end(spec.words.view_of(), view, start, max_args)
+                chunk.push(command_of(argv_batch(spec.words.view_of(), view, start, last), run_in))
+                start = last
+            }
+        } else {
+            let rem: u64 = view.len - start
+            let take: u64 = if window < rem { window } else { rem }
+            chunk.reserve(take)
+            for i in start..(start + take) {
+                chunk.push(command_of(argv_one(spec.words.view_of(), view[i].view_of()), run_in))
+            }
+            start += take
+        }
         let outs: Vec<std.sys.BytesOutput> = try {
             std.sys.run_bytes_batch(chunk, width)?
         } catch {
@@ -415,7 +416,6 @@ pub fn Exec.run(spec: Exec, blob: [u8], threads: u64, cwd: Option<str>, batch_si
                 },
             }
         }
-        start = last
     }
     if failed { 1 } else { 0 }
 }
@@ -449,11 +449,14 @@ pub fn Exec.run_many(specs: [Exec], blob: [u8], threads: u64, cwd: Option<str>, 
     let view: [std.bytes.Bytes] = paths.view_of()
     let total: u64 = view.len
     let per: u64 = specs.len
+    let max_n: u64 = std.u64.MAX / per
+    let step: u64 = if window < max_n { window } else { max_n }
     let failed: bool = false
     let start: u64 = 0
     while start < total {
-        let last: u64 = if start + window > total { total } else { start + window }
-        let n: u64 = last - start
+        let rem: u64 = total - start
+        let n: u64 = if step < rem { step } else { rem }
+        let last: u64 = start + n
         // One stage per written command: cmd_0 runs for every live result, then cmd_1 for every
         // result cmd_0 did not fail, and so on. Commands of one result therefore never race each
         // other, while different results still run across the whole worker pool.

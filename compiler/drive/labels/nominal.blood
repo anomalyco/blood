@@ -100,9 +100,24 @@ const PROF_NOMINAL_PAR_MIN: u64 = 512
 /// Rows each pool chunk claims while hashing nominal keys.
 const PROF_NOMINAL_PAR_CHUNK: u64 = 128
 
-/// Key `at` of one unit's `nominals` lands on the closed nominal `lh`.
+/// Two-way set-associative key-dedup cache sizes (powers of two, `>= 2`) per unit span.
+priv const NOMINAL_CACHE_SLOTS: u64 = 16384
+priv const NOMINAL_CACHE_SMALL: u64 = 1024
+priv const NOMINAL_SLOT_EMPTY: u64 = std.u64.MAX
+
+/// First non-empty raw label seen for `lh` within one contiguous unit span, tagged with its unit
+/// index so merging stops on the exact unit boundary where `raw_by_key.len() >= want`.
+priv struct NominalLabel { priv ui: u64, priv lh: blood.link.LayoutId, priv label: str }
+
+/// Cached position of an earlier `CanonInstKey` in the same span. `pos` packs
+/// `(unit_idx << 32) | nominal_idx` with both indices strictly below `u32.MAX`;
+/// `NOMINAL_SLOT_EMPTY` (`u64.MAX`) marks an unoccupied slot.
 @derive(Copy)
-struct ProfNomHit { at: u32, lh: blood.link.LayoutId }
+priv struct NominalKeySlot { priv fp: u64, priv pos: u64 }
+
+/// Half-open unit range `[from, to)` assigned to one worker.
+@derive(Copy)
+priv struct NominalUnitSpan { priv from: u64, priv to: u64 }
 
 /// A nominal field key and the closed nominal it lands on.
 struct ProfNomKey { key: blood.link.CanonInstKey, lh: blood.link.LayoutId }
@@ -112,41 +127,171 @@ priv fn prof_nominal_key_layout(nk: blood.link.CanonInstKey) -> blood.link.Layou
     blood.link.layout_id_content((try blood.link.inst_hash(nk)).ok() ?? blood.link.inst_hash_canonical(nk))
 }
 
-/// The keys of `cu` that land on a closed nominal, in key order.
-priv fn prof_unit_nominal_hits(cu: blood.query.FinalUnit, nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>) -> Vec<ProfNomHit> {
-    let hits: Vec<ProfNomHit> = []
-    for i in 0..cu.unit.nominals.len() {
-        let lh = prof_nominal_key_layout(cu.unit.nominals[i])
-        if nominals.contains(lh) { hits.push(ProfNomHit { at: i.to_u32(), lh }) }
-    }
-    hits
+
+@inline
+priv fn nominal_fp_mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(std.hash.FNV_PRIME)
 }
 
-/// Fill `slots[j]` with unit `lo + j`'s hits.
-priv fn prof_unit_hits_run(lo: u64, mut slots: [Vec<ProfNomHit>], units: Vec<blood.query.FinalUnit>, nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>) {
-    for j in 0..slots.len() { slots[j] = prof_unit_nominal_hits(units[lo + j], nominals) }
+/// Fast in-memory fingerprint for the per-span dedup table, reusing [[blood.ty_node_hash]] and
+/// [[std.hash.mix64]]; hits are always verified by [[nominal_key_eq]], so collisions only reduce
+/// reuse and never alter labels.
+priv fn nominal_key_fp(nk: blood.link.CanonInstKey) -> u64 {
+    let h = std.Hash.hash(nk.def)
+    if nk.op is .Some(op) { h = nominal_fp_mix(h, op.to_u64() + 1) }
+    h = nominal_fp_mix(h, nk.args.len())
+    h = nominal_fp_mix(h, nk.defs.len())
+    h = nominal_fp_mix(h, nk.types.nodes.len())
+    for d in nk.defs { h = nominal_fp_mix(h, std.Hash.hash(d)) }
+    for a in nk.args { h = nominal_fp_mix(h, blood.Ordinal.index(a)) }
+    for node in nk.types.nodes { h = nominal_fp_mix(h, blood.ty_node_hash(node)) }
+    if nk.impls.len() > 0 || nk.bounds.len() > 0 {
+        h = nominal_fp_mix(h, nk.impls.len())
+        h = nominal_fp_mix(h, nk.bounds.len())
+    }
+    std.hash.mix64(h)
 }
 
-/// Every unit's hits, `out[i]` for `units[i]`. Hashing is pure per key, so many units hash on the
-/// pool; every worker reads `units` and `nominals` in place and writes only its own slots.
-priv fn prof_nominal_unit_hits(units: Vec<blood.query.FinalUnit>, nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>) -> Vec<Vec<ProfNomHit>> {
-    let n = units.len()
-    let slots: Vec<Vec<ProfNomHit>> = Vec.with_capacity(n)
-    for _ in 0..n {
-        let none: Vec<ProfNomHit> = []
-        slots.push(move none)
-    }
-    let all: [Vec<ProfNomHit>] = slots.view_of_mut()
-    if n < PROF_NOMINAL_PAR_MIN {
-        prof_unit_hits_run(0, mut all, units, nominals)
-    } else {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            std.tasks.par_for_chunks_mut<Vec<ProfNomHit>>(mut all, PROF_NOMINAL_PAR_CHUNK, |c: u64, mut part: [Vec<ProfNomHit>]| -> () {
-                prof_unit_hits_run(c * PROF_NOMINAL_PAR_CHUNK, mut part, units, nominals)
-            })
+/// Exact structural equality over all 8 fields of `CanonInstKey` (kept local to the dedup filter
+/// because `blood.Types` and `CanonInstKey` do not derive `Eq`, and `key_bytes` omits `sigs`).
+priv fn nominal_key_eq(a: blood.link.CanonInstKey, b: blood.link.CanonInstKey) -> bool {
+    let blood.link.CanonInstKey { def, op, types: blood.Types { nodes }, defs, sigs, args, impls, bounds } = a
+    def == b.def && op == b.op
+        && args.len() == b.args.len() && defs.len() == b.defs.len()
+        && nodes.len() == b.types.nodes.len() && sigs.len() == b.sigs.len()
+        && impls.len() == b.impls.len() && bounds.len() == b.bounds.len()
+        && args == b.args && defs == b.defs
+        && nodes == b.types.nodes && sigs == b.sigs
+        && impls == b.impls && bounds == b.bounds
+}
+
+/// Return `true` when an identical `CanonInstKey` was already visited earlier in this span;
+/// otherwise record `(ui, ni)` in a two-way LRU set and return `false`.
+priv fn nominal_key_seen(
+    mut cache: Vec<NominalKeySlot>,
+    set_mask: u64,
+    units: Vec<blood.query.FinalUnit>,
+    ui: u64,
+    ni: u64,
+    nk: blood.link.CanonInstKey,
+) -> bool {
+    let fp = nominal_key_fp(nk)
+    let base = (fp & set_mask) << 1
+    let s0 = cache[base]
+    if s0.pos != NOMINAL_SLOT_EMPTY && s0.fp == fp {
+        if nominal_key_eq(nk, units[s0.pos >> 32].unit.nominals[s0.pos & 0xFFFF_FFFF]) {
+            return true
         }
     }
-    slots
+    let s1 = cache[base + 1]
+    if s1.pos != NOMINAL_SLOT_EMPTY && s1.fp == fp {
+        if nominal_key_eq(nk, units[s1.pos >> 32].unit.nominals[s1.pos & 0xFFFF_FFFF]) {
+            cache[base] = s1
+            cache[base + 1] = s0
+            return true
+        }
+    }
+    if ui < std.u32.MAX.to_u64() && ni < std.u32.MAX.to_u64() {
+        cache[base + 1] = s0
+        cache[base] = NominalKeySlot { fp, pos: (ui << 32) | ni }
+    }
+    false
+}
+
+/// First non-empty label per unlabeled closed nominal encountered in `span`, in `(ui, ni)` order.
+/// Blank keys whose subject is in `known_defs` skip `DefSubject.id` hashing altogether; repeated
+/// keys hit the two-way span cache and skip `inst_hash` and its packing buffer.
+priv fn nominal_unit_labels_span(
+    span: NominalUnitSpan,
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    prog: blood.query.ClosedBundle,
+    known: Map<blood.link.LayoutId, str>,
+    known_defs: Set<blood.DefSubject>,
+    want: u64,
+) -> Vec<NominalLabel> {
+    let out: Vec<NominalLabel> = []
+    if known.len() >= want { return out }
+    let remaining = want - known.len()
+    let cap = if span.to - span.from >= PROF_NOMINAL_PAR_MIN { NOMINAL_CACHE_SLOTS } else { NOMINAL_CACHE_SMALL }
+    let cache = Vec.filled(cap, NominalKeySlot { fp: 0, pos: NOMINAL_SLOT_EMPTY })
+    let set_mask = (cap >> 1) - 1
+    let seen = Set.new<blood.link.LayoutId>()
+    for ui in span.from..span.to {
+        // Stop only on a unit boundary to preserve exact parity with the sequential merge loop.
+        if seen.len() >= remaining { break }
+        let n_keys = prog.units[ui].unit.nominals.len()
+        for ni in 0..n_keys {
+            let nk = prog.units[ui].unit.nominals[ni]
+            if nk.is_plain() && known_defs.contains(nk.def) { continue }
+            if nominal_key_seen(mut cache, set_mask, prog.units, ui, ni, nk) { continue }
+            let lh = prof_nominal_key_layout(nk)
+            if known.contains(lh) || !prog.nominals.contains(lh) || seen.contains(lh) { continue }
+            let label = prof_canon_key_label(def_by_id, prog, nk)
+            if label.len() > 0 {
+                let _ = seen.insert(lh)
+                out.push(NominalLabel { ui, lh, label: move label })
+            }
+        }
+    }
+    out
+}
+
+/// Split `0..units.len()` into at most `workers` disjoint ascending spans covering every unit with
+/// at least one nominal key, balanced by `unit.nominals.len()` so each worker keeps one warm dedup
+/// table with low skew (returns `[]` when no unit has nominal keys, and drops trailing empty
+/// units once all keys are assigned).
+priv fn nominal_unit_spans(units: Vec<blood.query.FinalUnit>, workers: u64) -> Vec<NominalUnitSpan> {
+    let n = units.len()
+    if n == 0 { return [] }
+    let total: u64 = 0
+    for cu in units { total += cu.unit.nominals.len() }
+    if total == 0 { return [] }
+    let max_parts = std.num.min<u64>(workers, (n + PROF_NOMINAL_PAR_MIN - 1) / PROF_NOMINAL_PAR_MIN)
+    if max_parts <= 1 { return [NominalUnitSpan { from: 0, to: n }] }
+    let spans: Vec<NominalUnitSpan> = Vec.with_capacity(max_parts)
+    let rem = total
+    let lo: u64 = 0
+    let acc: u64 = 0
+    for i in 0..n {
+        acc += units[i].unit.nominals.len()
+        let left_parts = max_parts - spans.len()
+        if left_parts > 1 && acc > 0 && acc >= (rem + left_parts - 1) / left_parts {
+            spans.push(NominalUnitSpan { from: lo, to: i + 1 })
+            lo = i + 1
+            rem -= acc
+            acc = 0
+            if rem == 0 { break }
+        }
+    }
+    if lo < n && rem > 0 { spans.push(NominalUnitSpan { from: lo, to: n }) }
+    spans
+}
+
+/// First non-empty unit-key labels per contiguous span, ordered by ascending span and `(ui, ni)`.
+priv fn nominal_unit_labels(
+    def_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    prog: blood.query.ClosedBundle,
+    known: Map<blood.link.LayoutId, str>,
+    known_defs: Set<blood.DefSubject>,
+    want: u64,
+) -> Vec<Vec<NominalLabel>> {
+    let n = prog.units.len()
+    if n == 0 { return [] }
+    if n <= PROF_NOMINAL_PAR_MIN {
+        let spans = nominal_unit_spans(prog.units, 1)
+        if spans.len() == 0 { return [] }
+        return [nominal_unit_labels_span(spans[0], def_by_id, prog, known, known_defs, want)]
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let spans = nominal_unit_spans(prog.units, std.tasks.Tasks.width())
+        if spans.len() == 0 { return [] }
+        if spans.len() == 1 {
+            return [nominal_unit_labels_span(spans[0], def_by_id, prog, known, known_defs, want)]
+        }
+        std.tasks.par_map(spans.view_of(), |span: NominalUnitSpan| -> Vec<NominalLabel> {
+            nominal_unit_labels_span(span, def_by_id, prog, known, known_defs, want)
+        })
+    }
 }
 
 /// The keys of nominal `lh`'s field types that land on a closed nominal, in field order.
@@ -182,8 +327,7 @@ priv fn prof_field_hits_run(lo: u64, mut slots: [Vec<ProfNomKey>], order: Vec<bl
     for j in 0..slots.len() { slots[j] = prof_nominal_field_hits(order[lo + j], nominals, def_rows, sigs) }
 }
 
-/// Every nominal's field hits, `out[i]` for `order[i]`, hashed on the pool as
-/// `prof_nominal_unit_hits` does.
+/// Every nominal's field hits, `out[i]` for `order[i]`, hashed on the pool in fixed chunks.
 priv fn prof_nominal_field_keys(order: Vec<blood.link.LayoutId>, nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>, def_rows: Map<blood.Hash, u32>, sigs: blood.Sigs) -> Vec<Vec<ProfNomKey>> {
     let n = order.len()
     let slots: Vec<Vec<ProfNomKey>> = Vec.with_capacity(n)
@@ -211,23 +355,36 @@ priv fn prof_nominal_field_keys(order: Vec<blood.link.LayoutId>, nominals: Map<b
 priv fn prof_nominal_raw(def_by_id: Map<blood_core.DefId, blood_core.DefName>, prog: blood.query.ClosedBundle) -> Map<blood.link.LayoutId, str> {
     let want = prog.nominal_order.len()
     let raw_by_key = Map.with_capacity<blood.link.LayoutId, str>(want)
+    let known_defs = Set.with_capacity<blood.DefSubject>(want)
     for lh in prog.nominal_order {
         if prog.def_rows.lookup(blood.link.layout_id_hash(lh)) is .Some(r) {
             let ru = r.to_u64()
             if ru < prog.sigs.lineages.len() {
-                let lbl = compiler.sanitize_glue_label(prof_def_leaf(def_by_id, prog, prog.sigs.lineages[ru]))
-                if lbl.len() > 0 { raw_by_key.insert(lh, lbl) }
+                let subj = prog.sigs.lineages[ru]
+                let lbl = compiler.sanitize_glue_label(prof_def_leaf(def_by_id, prog, subj))
+                if lbl.len() > 0 {
+                    raw_by_key.insert(lh, lbl)
+                    if blood.link.layout_id_content(blood.DefSubject.id(subj)) == lh {
+                        let _ = known_defs.insert(subj)
+                    }
+                }
             }
         }
     }
     if raw_by_key.len() >= want { return raw_by_key }
-    let unit_hits = prof_nominal_unit_hits(prog.units, prog.nominals)
-    for ui in 0..unit_hits.len() {
-        if raw_by_key.len() >= want { break }
-        for h in unit_hits[ui] {
-            if raw_by_key.contains(h.lh) { continue }
-            let lbl = prof_canon_key_label(def_by_id, prog, prog.units[ui].unit.nominals[h.at.to_u64()])
-            if lbl.len() > 0 { raw_by_key.insert(h.lh, lbl) }
+    let unit_parts = nominal_unit_labels(def_by_id, prog, raw_by_key, known_defs, want)
+    let cur_ui: Option<u64> = .None
+    let done = false
+    for part in move unit_parts {
+        if done { break }
+        for item in move part {
+            if cur_ui != .Some(item.ui) {
+                if raw_by_key.len() >= want { done = true; break }
+                cur_ui = .Some(item.ui)
+            }
+            if !raw_by_key.contains(item.lh) {
+                raw_by_key.insert(item.lh, move item.label)
+            }
         }
     }
     if raw_by_key.len() >= want { return raw_by_key }
@@ -358,7 +515,7 @@ priv fn prof_unit_defs_run(lo: u64, mut slots: [Vec<blood_core.DefId>], units: V
 }
 
 /// Every unit's nominal-key definitions outside `known`, `out[i]` for `units[i]`, read on the
-/// pool as `prof_nominal_unit_hits` does.
+/// pool in fixed chunks.
 priv fn prof_nominal_unit_defs(units: Vec<blood.query.FinalUnit>, known: Set<blood_core.DefId>) -> Vec<Vec<blood_core.DefId>> {
     let n = units.len()
     let slots: Vec<Vec<blood_core.DefId>> = Vec.with_capacity(n)
