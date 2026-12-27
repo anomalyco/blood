@@ -706,6 +706,12 @@ while IFS= read -r f; do
         pick "compiler/cfg/lower_bir_bounds_tests.blood"
       fi
       ;;
+    compiler/cfg/place_overlap.blood)
+      pick "compiler/lint/perf_rules_tests.blood"
+      pick "compiler/own/place_overlap_tests.blood"
+      pick "compiler/own/plan_hole_tests.blood"
+      pick "compiler/own/plan_tests.blood"
+      ;;
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;
     compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;

@@ -4395,5 +4395,33 @@ commit_all r_walk_intrinsics edit-other
 check_select r_walk_intrinsics "compiler/derive/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
+init_repo r_cfg_place_overlap
+put_file r_cfg_place_overlap compiler/cfg/place_overlap.blood 'fn p() -> u32 { 1 }'
+put_file r_cfg_place_overlap compiler/cfg/other.blood 'fn o() -> u32 { 1 }'
+put_file r_cfg_place_overlap compiler/cfg/cfg_tests.blood 'test "c" {}'
+put_file r_cfg_place_overlap compiler/lint/perf_rules_tests.blood 'test "pr" {}'
+put_file r_cfg_place_overlap compiler/own/place_overlap_tests.blood 'test "po" {}'
+put_file r_cfg_place_overlap compiler/own/plan_hole_tests.blood 'test "ph" {}'
+put_file r_cfg_place_overlap compiler/own/plan_tests.blood 'test "pl" {}'
+commit_all r_cfg_place_overlap base
+
+put_file r_cfg_place_overlap compiler/cfg/place_overlap.blood 'fn p() -> u32 { 2 }'
+commit_all r_cfg_place_overlap edit-place-overlap
+check_select r_cfg_place_overlap "compiler/cfg/place_overlap.blood selects cfg and caller tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/cfg_tests.blood
+compiler/lint/perf_rules_tests.blood
+compiler/own/place_overlap_tests.blood
+compiler/own/plan_hole_tests.blood
+compiler/own/plan_tests.blood
+EOF
+
+put_file r_cfg_place_overlap compiler/cfg/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_cfg_place_overlap edit-other
+check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/cfg_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
