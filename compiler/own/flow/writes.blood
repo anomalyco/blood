@@ -955,6 +955,255 @@ priv fn flow_cached_suffix_crosses(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDom
         }
     }
 }
+/// Outer aggregate identity for checking whether a field-rooted `suffix` belongs to `origin`.
+@derive(Copy, Eq)
+priv enum AggHead { Nominal { row: u32 }, Tuple { arity: u64 }, Other }
+
+/// Coarse handle-reach class of an unwrapped `TyNode` before `check_type_reaches_handle_in`.
+@derive(Copy, Eq)
+priv enum OriginReach { Leaf, Aggregate, Handle }
+
+/// How `flow_note_level_from` applies a `level`-rooted `suffix` onto a resolved loan `origin`.
+@derive(Copy, Eq)
+priv enum SuffixFit {
+    /// Append `suffix` unchanged (valid projection, or untyped/unprojectable `origin`).
+    Keep
+    /// Drop the hop: mismatched `suffix` on an uncut, unfolded, non-truncated `origin` that holds
+    /// no writable handle, or an owned-storage write against a non-in-place `Entry` loan.
+    Skip
+    /// Replace `suffix` with canonical handle-crossing steps rooted at `origin` (`Deep`).
+    Collapse
+    /// Replace `suffix` with `flow_append_trunc_deref` so a cut/folded/truncated `Contents`
+    /// `origin` fails closed through `check_subtree_handles_writable`.
+    TruncDeref
+}
+
+/// Lazy per-call caches shared across all loans visited by one `flow_note_level_from` call.
+priv struct LevelSuffixCache {
+    priv suffix_crosses: Option<bool> = .None
+    priv level_head: Option<AggHead> = .None
+    priv memo: Option<TypeMemo> = .None
+}
+
+/// Loan properties governing whether a mismatched `suffix` may be skipped or must fail closed.
+@derive(Copy)
+priv struct SuffixLoan {
+    priv is_entry: bool
+    priv in_place_storage: bool
+    priv lender_truncated: bool
+}
+
+priv fn flow_agg_head(dh: blood.Hash, env: blood.Sigs, m: TypeMemo, base: ArgKey, node: blood.TyNode) -> Option<AggHead> {
+    match node {
+        .Named { slot, .. } | .Variant { slot, .. } => {
+            let home = m.keys[base.home.to_u64()].table
+            try { .Some(.Nominal { row: tm_row(dh, env, 0, home, slot)? }) }
+                catch { blood.Unsupported => .None }
+        }
+        .Tuple { items } => .Some(.Tuple { arity: items.len() })
+        _ => .Some(.Other)
+    }
+}
+
+/// Resolves `(ty, steps)` to its unwrapped `(ArgKey, TyNode)`, uncollapsing omitted `Element`
+/// steps via `check_collapsed_steps_status` (returned when expanded). Returns `.None` on
+/// out-of-range, unprojectable, `.Exhausted`, or unsupported types.
+priv fn flow_resolve_unwrapped(
+    g: blood.cfg.Cfg, env: blood.Sigs, mut m: TypeMemo, ty: blood.TyId, steps: Vec<blood.PathStep>,
+) -> Option<(ArgKey, blood.TyNode, Option<Vec<blood.PathStep>>)> {
+    if blood.Ordinal.index(ty) >= g.types.nodes.len() { return .None }
+    let dh = g.header.hash
+    let collapsed: Option<Vec<blood.PathStep>> = .None
+    let raw = match own_project_key(dh, g.types, env, mut m, ty, steps) {
+        .Some(k) => k
+        .None => match check_collapsed_steps_status(g, env, ty, steps) {
+            .Exact { steps: past } => {
+                let k = own_project_key(dh, g.types, env, mut m, ty, past) ?? return .None
+                collapsed = .Some(move past)
+                k
+            }
+            .Exhausted | .None => return .None
+        }
+    }
+    let base = own_unwrap_refined(dh, g.types, env, mut m, raw) ?? return .None
+    let node = try { tm_node(dh, g.types, env, 0, m, base.home, base.ty)? }
+        catch { blood.Unsupported => return .None }
+    .Some((base, node, collapsed))
+}
+
+priv fn flow_level_agg_head(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut m: TypeMemo,
+    level: OwnPathId, steps: Vec<blood.PathStep>, from: u64,
+) -> AggHead {
+    let ty = flow_root_ty(g, d.tree.paths[blood.Ordinal.index(level)].root) ?? return .Other
+    let pref = [steps[i] for i in 0..from]
+    let (base, node, _) = flow_resolve_unwrapped(g, env, mut m, ty, pref) ?? return .Other
+    flow_agg_head(g.header.hash, env, m, base, node) ?? .Other
+}
+
+/// Checks whether `suffix` (rooted at `level`) is a valid projection of `(origin, out)`.
+/// Reassigning a container from a call returning `out_steps: []` can deposit inner-slot loans
+/// (such as `v.items[]` or a pushed `T`) onto `v`'s root; appending `v`'s field-rooted suffix
+/// onto that inner slot would fabricate ill-typed paths that grow until `Feature.Budget`.
+/// Fails closed (`.Keep`, never `.Skip`) on untyped, `.None`, or `.Exhausted` origins.
+priv fn flow_suffix_fit_in(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mut m: TypeMemo,
+    level: OwnPathId, steps: Vec<blood.PathStep>, from: u64, suffix: Vec<blood.PathStep>,
+    through: bool, suffix_through: bool, loan: SuffixLoan,
+    origin: OwnPathId, out: Vec<blood.PathStep>, at_origin: bool,
+    mut level_head: Option<AggHead>, mut suffix_crosses: Option<bool>,
+) -> SuffixFit {
+    let ox = blood.Ordinal.index(origin)
+    let ty = flow_root_ty(g, d.tree.paths[ox].root) ?? return .Keep
+    let (origin_base, origin_node, collapsed) = flow_resolve_unwrapped(g, env, mut m, ty, out) ?? return .Keep
+    let dh = g.header.hash
+    let origin_reach: OriginReach = match origin_node {
+        .Slice | .Mut | .Param | .Infer => .Handle
+        .Named | .Tuple | .Variant | .Array | .Buf => .Aggregate
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Simd | .Fn | .Closure | .View => .Leaf
+    }
+    let mismatch = false
+    if !through {
+        let lh = match level_head {
+            .Some(h) => h
+            .None => {
+                let h = flow_level_agg_head(g, env, d, mut m, level, steps, from)
+                level_head = .Some(h)
+                h
+            }
+        }
+        if !(lh is .Other) && flow_agg_head(dh, env, m, origin_base, origin_node) is .Some(oh) && oh != lh {
+            mismatch = true
+        }
+    }
+    if !mismatch {
+        let cur = origin_base
+        let last = suffix.len() - 1
+        let first_node: Option<blood.TyNode> = .Some(move origin_node)
+        for si in 0..suffix.len() {
+            let base = if si == 0 { origin_base } else { own_unwrap_refined(dh, g.types, env, mut m, cur) ?? return .Keep }
+            let node = match std.mem.take(mut first_node) {
+                .Some(n) => n
+                .None => try { tm_node(dh, g.types, env, 0, m, base.home, base.ty)? }
+                    catch { blood.Unsupported => return .Keep }
+            }
+            let step = suffix[si]
+            match step {
+                .Field | .VariantField | .UnionField => {
+                    let .Some(nxt) = own_project_step(dh, g.types, env, mut m, base, step) else {
+                        mismatch = true
+                        break
+                    }
+                    cur = nxt
+                }
+                .Element => match node {
+                    .Slice | .Buf | .Array => {
+                        let .Some(nxt) = own_project_step(dh, g.types, env, mut m, base, step) else {
+                            mismatch = true
+                            break
+                        }
+                        cur = nxt
+                    }
+                    // Open `Element` on a generic or aggregate position: `flow_first_open_elem`
+                    // truncates any trailing steps on the next pop.
+                    .Param | .Named | .Tuple | .Variant | .Infer => break
+                    .Mut => { mismatch = true; break }
+                    // A trailing open `Element` past a valid field (e.g. `feed<u64>(mut s.a, cb)`)
+                    // stays scoped to that field rather than collapsing onto sibling handles.
+                    .Unit | .Never | .Bool | .Int | .Float | .Str | .Simd | .Fn | .Closure | .View => {
+                        if si == 0 || si < last { mismatch = true }
+                        break
+                    }
+                }
+                .Deref => match node {
+                    .Mut | .View => {
+                        let .Some(nxt) = own_project_step(dh, g.types, env, mut m, base, step) else {
+                            mismatch = true
+                            break
+                        }
+                        cur = nxt
+                    }
+                    // A `mut`/`view` handle at `level` sits one `Deref` above its pointee lender.
+                    _ => if si == 0 { cur = base } else { mismatch = true; break }
+                }
+            }
+        }
+    }
+    if !mismatch { return .Keep }
+    let is_cut = loan.lender_truncated || flow_slot_folded(d, origin) || flow_path_is_cut(d, origin)
+    let level_storage = path_handle(d, level) == HandleKind.Storage
+    if !suffix_through {
+        if !is_cut && !through && loan.is_entry && !loan.in_place_storage && level_storage {
+            return .Skip
+        }
+        return .Keep
+    }
+    let is_contents = !(at_origin && (path_handle(d, origin) is HandleKind.Slice | HandleKind.Mut))
+        && match origin_reach {
+            .Leaf => true
+            .Handle => false
+            .Aggregate => match collapsed {
+                .Some(past) => !check_type_reaches_handle_in(g, env, mut m, ty, past)
+                .None => !check_type_reaches_handle_in(g, env, mut m, ty, out)
+            }
+        }
+    if is_contents {
+        if is_cut { return .TruncDeref }
+        if !through || (loan.is_entry && level_storage) { return .Skip }
+        return .Collapse
+    }
+    if !is_cut && !through && loan.is_entry && !loan.in_place_storage
+        && !flow_cached_suffix_crosses(g, env, d, level, suffix, mut suffix_crosses) {
+        return .Skip
+    }
+    .Collapse
+}
+
+/// Appends `suffix` (or its collapsed replacement) to `out` rooted at `origin`.
+/// Returns `.Some(rewritten)` when the caller should push `out`, or `.None` to skip the hop.
+priv fn flow_append_level_suffix(
+    g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains,
+    level: OwnPathId, steps: Vec<blood.PathStep>, from: u64, suffix: Vec<blood.PathStep>,
+    through: bool, suffix_through: bool, trunc: WriteTrunc, loan: SuffixLoan,
+    origin: OwnPathId, mut out: Vec<blood.PathStep>, site: u32, mut cache: LevelSuffixCache,
+) -> Option<bool> fails { blood.Unsupported } {
+    if !(trunc is WriteTrunc.Exact) || suffix.len() == 0 {
+        for step in suffix { out.push(step) }
+        return .Some(false)
+    }
+    if !suffix_through && !(loan.is_entry && !loan.in_place_storage && path_handle(d, level) == HandleKind.Storage) {
+        for step in suffix { out.push(step) }
+        return .Some(false)
+    }
+    let ox = blood.Ordinal.index(origin)
+    let at_origin = out.len() == d.tree.paths[ox].steps.len()
+    if suffix.len() == 1 && (suffix[0] is .Deref || (suffix[0] is .Element && at_origin && path_handle(d, origin) == HandleKind.Slice)) {
+        out.push(suffix[0])
+        return .Some(false)
+    }
+    let m = std.mem.take(mut cache.memo) ?? type_memo_new()
+    let fit = flow_suffix_fit_in(
+        g, env, d, mut m, level, steps, from, suffix, through, suffix_through, loan,
+        origin, out, at_origin, mut cache.level_head, mut cache.suffix_crosses,
+    )
+    cache.memo = .Some(move m)
+    match fit {
+        .Keep => {
+            for step in suffix { out.push(step) }
+            .Some(false)
+        }
+        .Skip => .None
+        .Collapse => {
+            flow_append_handle_write_steps(g, env, d, origin, mut out, site, .Deep)?
+            .Some(true)
+        }
+        .TruncDeref => {
+            flow_append_trunc_deref(g, env, d, origin, mut out)
+            .Some(true)
+        }
+    }
+}
+
 /// Follows the loans `bits` holds at `level` for a write of `steps` (`flow_note_write`): each
 /// pending place is where the write lands one hop back toward the parameter it reaches.
 priv fn flow_note_level(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, loans: LoanTable, site: u32, bits: Vec<u64>, level: OwnPathId, steps: Vec<blood.PathStep>, target: WriteTarget, trunc: WriteTrunc, seen: Vec<(OwnPathId, Vec<blood.PathStep>)>, mut pending: Vec<(OwnPathId, Vec<blood.PathStep>, bool)>) fails { blood.Unsupported } {
@@ -968,11 +1217,12 @@ priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
     // Whether the write goes *through* the value at `level` (into what it holds or looks
     // at), not into the value's own storage.
     let through = suffix.len() > 0 && (suffix[0] is blood.PathStep.Element || suffix[0] is blood.PathStep.Deref)
+    let suffix_through = through || flow_steps_through(suffix)
     let pad_elem = suffix.len() > 0 && suffix[0] is blood.PathStep.Element
     let level_slot = flow_read_path(d, level)
     let want_cache: Option<OpenDepth> = Option<OpenDepth>.None
-    let has_handle_step = loans.spliced_captures > 0u32 && (through || suffix.any(|s| s is blood.PathStep.Element || s is blood.PathStep.Deref))
-    let suffix_crosses_cache: Option<bool> = Option.None
+    let has_handle_step = loans.spliced_captures > 0u32 && suffix_through
+    let cache = LevelSuffixCache {}
     let n = loans.metas.len()
     let expanded: Vec<u64> = []
     let use_exp = flow_has_handed_out(loans, bits, .None)
@@ -999,7 +1249,7 @@ priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
                 if through {
                     let slot_steps = d.tree.paths[blood.Ordinal.index(slot)].steps.clone()
                     let slot_depth = pad_elem && flow_target_needs_depth(d, slot, slot_steps)
-                    let suffix_crosses = if slot_depth { flow_cached_suffix_crosses(g, env, d, level, suffix, mut suffix_crosses_cache) } else { true }
+                    let suffix_crosses = if slot_depth { flow_cached_suffix_crosses(g, env, d, level, suffix, mut cache.suffix_crosses) } else { true }
                     let want = if slot_depth {
                         if want_cache is Option.None { want_cache = Option.Some { value: flow_level_want(g, env, d, level, steps, from) } }
                         want_cache ?? OpenDepth.Unknown
@@ -1008,13 +1258,15 @@ priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
                     }
                     let (origin, next) = flow_uncollapse_target(g, env, d, slot, slot_steps, want, pad_elem, suffix_crosses, site)?
                     let out = next
-                    for step in suffix { out.push(step) }
-                    flow_push_write(seen, mut pending, origin, out, false)
+                    let sl = SuffixLoan { is_entry: true, in_place_storage: false, lender_truncated: loan.lender_truncated }
+                    if flow_append_level_suffix(g, env, d, level, steps, from, suffix, through, suffix_through, trunc, sl, origin, mut out, site, mut cache)? is .Some(_) {
+                        flow_push_write(seen, mut pending, origin, out, false)
+                    }
                 }
                 continue
             }
             // Nor does a write into the copy's own fields go through what a folded slot stands for.
-            if loan.role is .Entry && (trunc is .Exact) && !flow_steps_through(suffix)
+            if loan.role is .Entry && (trunc is .Exact) && !suffix_through
                 && loan.lender_len == 1u16
                 && flow_entry_is_folded(d, loans.lender_pool[loan.lender_off.to_u64()]) {
                 continue
@@ -1025,9 +1277,10 @@ priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
             let in_place_storage = (suffix.len() > 0 || (target is WriteTarget.WholePlaceMut)) && path_handle(d, level) == HandleKind.Storage && flow_closure_own_in_place(g, d, loans, li)
             if loan.kind != blood.LoanKind.Mut && !flow_entry_move_formal(g, d, loans, li) && !(through && flow_in_place_loan(g, loans, li)) && !in_place_storage {
                 if !has_handle_step || !flow_entry_spliced_capture(g, d, loans, li) { continue }
-                let crosses = flow_cached_suffix_crosses(g, env, d, level, suffix, mut suffix_crosses_cache)
+                let crosses = flow_cached_suffix_crosses(g, env, d, level, suffix, mut cache.suffix_crosses)
                 if !crosses { continue }
             }
+            let sl = SuffixLoan { is_entry: loan.role is .Entry, in_place_storage, lender_truncated: loan.lender_truncated }
             for k in 0..loan.lender_len.to_u64() {
                 let lender = loans.lender_pool[loan.lender_off.to_u64() + k]
                 if flow_skip_self_lender(d, lender, level)
@@ -1036,7 +1289,7 @@ priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
                 }
                 let (lender_origin, next) = flow_lender_write_origin(g, d, loans, li, lender)
                 let lender_depth = pad_elem && flow_target_needs_depth(d, lender_origin, next)
-                let suffix_crosses = if lender_depth { flow_cached_suffix_crosses(g, env, d, level, suffix, mut suffix_crosses_cache) } else { true }
+                let suffix_crosses = if lender_depth { flow_cached_suffix_crosses(g, env, d, level, suffix, mut cache.suffix_crosses) } else { true }
                 let want = if lender_depth {
                     if want_cache is Option.None { want_cache = Option.Some { value: flow_level_want(g, env, d, level, steps, from) } }
                     want_cache ?? OpenDepth.Unknown
@@ -1044,20 +1297,20 @@ priv fn flow_note_level_from(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, 
                     OpenDepth.Unknown
                 }
                 let (origin, next_steps) = flow_uncollapse_target(g, env, d, lender_origin, next, want, pad_elem, suffix_crosses, site)?
-                let out = next_steps
-                for step in suffix { out.push(step) }
                 let skip_trunc = flow_skip_self_lender(d, lender_origin, level)
                     || (level_slot != level
                         && flow_skip_self_lender(d, lender_origin, level_slot))
                 if !loan.lender_truncated || !skip_trunc {
+                    let out = next_steps
+                    let .Some(rewritten) = flow_append_level_suffix(g, env, d, level, steps, from, suffix, through, suffix_through, trunc, sl, origin, mut out, site, mut cache)? else { continue }
                     let ox = blood.Ordinal.index(origin)
                     // An `Entry` loan is terminal only when the write steps once through a single
                     // value-copied slice/`mut` header (e.g. `let t = h.y; h.y = h.x; t[0] = 2`).
-                    // Slots behind a shared handle (`v[].xs`), multi-step suffixes, truncated
-                    // paths (`SynthDeref`/cut), and generic/storage roots stay live (`false`) so
-                    // stores through a shared outer handle (`let t = v; v[0].xs = a2; t[0].xs[0] = 2`)
-                    // still walk the slot's updated loans.
-                    let entry_terminal = (trunc is WriteTrunc.Exact)
+                    // Slots behind a shared handle (`v[].xs`), multi-step or rewritten suffixes,
+                    // truncated paths (`SynthDeref`/cut), and generic/storage roots stay live
+                    // (`false`) so stores through a shared outer handle still walk updated loans.
+                    let entry_terminal = !rewritten
+                        && (trunc is WriteTrunc.Exact)
                         && (loan.role is LoanRole.Entry)
                         && !loan.lender_truncated
                         && suffix.len() == 1
@@ -1143,12 +1396,17 @@ priv fn flow_uncollapse_target(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains
     }
     (out_origin, out_steps)
 }
-/// Appends the handle-crossing steps for a write through `path`'s value: `Deref` for a `mut`,
-/// element layers for a storage slot down to the handle (or open aggregate) it reaches, and a
-/// closing `Element` for an open position. The steps past `path`'s own start with `Element` or `Deref`.
-priv fn flow_append_handle_write_steps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, path: OwnPathId, mut steps: Vec<blood.PathStep>, site: u32) fails { blood.Unsupported } {
+/// Whether `flow_append_handle_write_steps` stops at the first `mut` layer or peels through nested
+/// `mut` and collection handles (matching `callee_instance_paths`).
+@derive(Copy, Eq)
+priv enum HandleWriteDepth { OuterMut, Deep }
+
+/// Appends the handle-crossing steps for a write through `path`'s value: `Deref` for a `mut`
+/// (continuing past nested `mut` and collection layers under `.Deep`), element layers down to the
+/// handle or open aggregate it reaches, and a closing `Element` for an open position.
+priv fn flow_append_handle_write_steps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, path: OwnPathId, mut steps: Vec<blood.PathStep>, site: u32, depth: HandleWriteDepth = .OuterMut) fails { blood.Unsupported } {
     let hk = path_handle(d, path)
-    if hk == HandleKind.Mut { steps.push(blood.PathStep.Deref); return }
+    if hk == HandleKind.Mut && depth is .OuterMut { steps.push(blood.PathStep.Deref); return }
     let ix = blood.Ordinal.index(path)
     let pushed = false
     let stop_open = true
@@ -1169,7 +1427,12 @@ priv fn flow_append_handle_write_steps(g: blood.cfg.Cfg, env: blood.Sigs, d: Bod
                     steps.push(blood.PathStep.Element)
                     pushed = true
                 }
-                Option.Some { value: blood.TyNode.Mut { .. } } => { steps.push(blood.PathStep.Deref); return }
+                Option.Some { value: blood.TyNode.Mut { .. } } => {
+                    steps.push(blood.PathStep.Deref)
+                    if depth is .OuterMut { return }
+                    probe.push(blood.PathStep.Deref)
+                    pushed = true
+                }
                 Option.Some { value: blood.TyNode.Named { .. } } | Option.Some { value: blood.TyNode.Tuple { .. } } | Option.Some { value: blood.TyNode.Variant { .. } } | Option.Some { value: blood.TyNode.Param { .. } } | Option.Some { value: blood.TyNode.Infer { .. } } | Option.None => {
                     stop_open = true
                     break true
@@ -1181,6 +1444,9 @@ priv fn flow_append_handle_write_steps(g: blood.cfg.Cfg, env: blood.Sigs, d: Bod
             }
         } else { false }
         if !done { fail sg_gap(site, blood.Feature.Budget) }
+    } else if hk == HandleKind.Mut {
+        steps.push(blood.PathStep.Deref)
+        return
     }
     if !pushed || stop_open { steps.push(blood.PathStep.Element) }
 }
