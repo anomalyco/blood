@@ -576,19 +576,6 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const S
     }
 }
 
-// Decodes Font.run_style() line pitch (points) and untrimmed flag from indexed, banded lane 1
-// (pkg/ui/slab/slab.blood). Returns 0 when the run uses the font's natural line height.
-static float run_line_pitch(const TextRun *tr, bool *untrimmed) {
-    *untrimmed = false;
-    uint8_t mask = UI_RUN_BANDED | UI_RUN_CLIP_INDEX;
-    if (!tr || (tr->align & mask) != mask) return 0.0f;
-    uint32_t lane1 = 0u;
-    memcpy(&lane1, (const uint8_t *)&tr->clip + sizeof(uint32_t), sizeof(lane1));
-    float pitch = (float)((lane1 >> 19u) & 4095u) / 16.0f;
-    if (pitch > 0.0f && (lane1 & 0x80000000u) != 0u) *untrimmed = true;
-    return pitch;
-}
-
 // Matches ui_text_font_metrics and FontMetrics.{line_h,base} (pkg/ui/text/metrics.blood).
 static void norm_line_metrics(const SizedFont *f, float *nat_px, float *nat_base) {
     float desc = f->descent_px > 0.0f ? f->descent_px : 0.0f;
@@ -596,15 +583,6 @@ static void norm_line_metrics(const SizedFont *f, float *nat_px, float *nat_base
     float line = f->line_px > sum ? f->line_px : sum;
     *nat_px = line;
     *nat_base = (line + f->ascent_px - desc) * 0.5f;
-}
-
-// Matches ui.line_inset (pkg/ui/slab/slab.blood): extra leading follows the ascent ratio;
-// contracting a line reverses the split.
-static float line_inset_px(float pitch_px, float natural_px, float base_px) {
-    if (!(natural_px > 0.0f)) return 0.0f;
-    float ratio = base_px / natural_px;
-    float extra = pitch_px - natural_px;
-    return extra * (extra >= 0.0f ? ratio : (1.0f - ratio));
 }
 
 static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, const TextRun *tr) {
@@ -630,7 +608,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     if (al == 1 && tw < box_w) ox += (box_w - tw) * 0.5f;
     else if (al == 2 && tw < box_w) ox += box_w - tw;
     bool untrimmed = false;
-    float pitch_pt = run_line_pitch(tr, &untrimmed);
+    float pitch_pt = ui_run_line_pitch(tr, &untrimmed);
     float base;
     if ((tr->align & UI_RUN_TRIM_CAP) != 0u && f->cap_px > 0.0f) {
         base = tr->rect[1] * sc + (tr->rect[3] * sc + f->cap_px) * 0.5f;
@@ -639,7 +617,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
         float nat_px = 0.0f, nat_base = 0.0f;
         norm_line_metrics(f, &nat_px, &nat_base);
         float line_y = tr->rect[1] * sc + (tr->rect[3] * sc - pitch_px) * 0.5f
-            + line_inset_px(pitch_px, nat_px, nat_base);
+            + ui_line_inset(pitch_px, nat_px, nat_base);
         base = line_y + nat_base;
     } else {
         base = tr->rect[1] * sc + (tr->rect[3] * sc + f->ascent_px - f->descent_px) * 0.5f;
@@ -659,12 +637,12 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
     float top = tr->rect[1] * sc;
     float bottom = (tr->rect[1] + tr->rect[3]) * sc;
     bool untrimmed = false;
-    float pitch_pt = run_line_pitch(tr, &untrimmed);
+    float pitch_pt = ui_run_line_pitch(tr, &untrimmed);
     bool explicit_pitch = pitch_pt > 0.0f;
     float pitch = explicit_pitch ? pitch_pt * sc : f->line_px;
     float nat_px = 0.0f, nat_base = 0.0f;
     norm_line_metrics(f, &nat_px, &nat_base);
-    float inset = untrimmed ? line_inset_px(pitch, nat_px, nat_base) : 0.0f;
+    float inset = untrimmed ? ui_line_inset(pitch, nat_px, nat_base) : 0.0f;
     float base0 = explicit_pitch
         ? (top + inset + nat_base)
         : (top + f->line_px - f->descent_px);
