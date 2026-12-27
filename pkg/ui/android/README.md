@@ -120,8 +120,9 @@ directly.
 
 The Android Vulkan host caches up to four disjoint offscreen card subtrees per frame (shared with
 stretch, scroll-fade, and group-opacity cards; up to four disjoint nonzero rotations in declaration
-order take priority; the four slots share a 2^24-pixel `VK_CARD_MAX_PIXELS` budget allocated in
-marker order). Keep each card's contents in one layer and place it outside scrolling or
+order take priority; the four slots share a 2^24-pixel `VK_CARD_MAX_PIXELS` budget checked in
+marker order against retained textures in other matched slots). Keep each card's contents in one
+layer and place it outside scrolling or
 clipping parents: inherited clips rotate with the card. The card, border, shadow and children rotate
 together. Taps use the inverse transform. At zero the ordinary path draws directly. Other hosts
 ignore rotation. If texture allocation fails Android draws the card unrotated.
@@ -361,8 +362,8 @@ the focused editor, then `surface.show(handle)`. Pass a non-zero editor budget
 `Editor.hold_ime` is set (even if `overlay` returns `false`), so
 `REQ_WANTS_KEYBOARD` stays set. Skip `surface.overlay` while `hold_ime` is set
 if a focused field's painted text should remain visible (skipping it also
-leaves `QUAD_FIELD_MARK` caret and selection quads in the frame; call
-`invalidate()` if `hold_ime` is toggled outside `on`). Export
+leaves `QUAD_FIELD_MARK` caret and selection quads on single-line fields; call
+`surface.inner.window.invalidate()` if `hold_ime` is toggled outside `on`). Export
 `blood_android_editor(handle: u64, mut out: [u8]) -> u64` like the snapshot
 callback, returning `model.entry.write(surface, id, mut out)`. The host
 queries the size first. Return zero if there is no active field.
@@ -384,12 +385,17 @@ On this event store the flag returned by `surface.reader_enabled(ev)`.
 This skips the default WindowHost projection and invalidates on enable.
 While enabled (`ev.a != 0`), `ev.b != 0` defers per-frame `Access.sync`
 without disabling the reader; `ev.b == 0` resumes and immediately rebuilds
-the tree when it was deferred and the live frame matches `decl`. `ev.mods != 0`
-marks an internal toggle before sampling or an action so resuming skips an
-extra redraw unless the immediate sync had to be skipped. Discard the previous
-projection when enabling or disabling, and leave the tree empty when disabled.
+the tree when it was deferred and the live frame is complete. `ev.mods != 0`
+marks an internal toggle (including entering deferral before a tick, or
+resuming before sampling or an action) so resuming skips an extra redraw unless
+the immediate sync had to be skipped. Discard the previous projection and leave
+the tree empty when disabled. Because `BloodView` calls `blood_android_reader`
+immediately after an internal resume (`ev.a != 0`, `ev.b == 0`, `ev.mods != 0`)
+without running `step`, skip `project_reader` while deferred and refresh the
+cached projection after resuming (or lazily on the `blood_android_reader` size
+query, keeping it for the copy call).
 
-After `step`, while enabled, keep the result of
+After `step`, while enabled and not deferred, keep the result of
 `surface.project_reader(actions.view_of())` in the app state. Export
 `blood_android_reader(handle: u64, mut out: [u8]) -> u64` like the editor:
 return the byte count and copy the projection when the buffer fits. An empty
