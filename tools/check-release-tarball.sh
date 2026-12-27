@@ -1285,7 +1285,7 @@ check_store() {
     # Stage any bundled std-store shared libraries before removing the unpacked store so
     # check_store_shared_libs can gate them once tb_target is resolved without re-extracting.
     : > "$tb_work/store-so.list"
-    if ! find "$tb_work/store-x/std-store" -type f -name '*.so' > "$tb_work/store-so.unsorted" 2>"$tb_work/store.err"; then
+    if ! LC_ALL=C find "$tb_work/store-x/std-store" -type f \( -name '*.so' -o -name '*.so.[0-9]*' \) > "$tb_work/store-so.unsorted" 2>"$tb_work/store.err"; then
         bad store "cannot scan unpacked std-store for shared libraries: $(head -n 1 "$tb_work/store.err")"
         return 0
     fi
@@ -1442,7 +1442,10 @@ check_elf() {
             pass) _glibc_result=ok; _glibc_detail="max GLIBC $_max <= $max_glibc" ;;
             fail) _glibc_result=bad; _glibc_detail="max GLIBC $_max > $max_glibc; link against an older glibc or ship a static binary" ;;
             none)
-                if grep -q 'Shared library: \[libc\.so' "$tb_work/ed" 2>/dev/null || [ -n "$_interp" ]; then
+                # Unlike bdev release-check, this shell gate has no separate DT_NEEDED allowlist, so
+                # fail closed on any DT_NEEDED entry other than non-glibc libgcc_s.so.1 (covering
+                # libm.so.6, libmvec.so.1, path-qualified libc.so.6, and any other glibc DSO).
+                if grep -F 'Shared library: [' "$tb_work/ed" 2>/dev/null | grep -qvE '^[^[]*Shared library: \[libgcc_s\.so\.1][[:space:]]*$' || [ -n "$_interp" ]; then
                     _glibc_result=bad; _glibc_detail="$_re -V listed no GLIBC symbol versions for a dynamically linked ELF"
                 else
                     _glibc_result=ok; _glibc_detail="no GLIBC symbol versions (nothing links the C library)"
@@ -1769,7 +1772,7 @@ tool_re="$org/[a-z0-9]"
 bench_re="bbe""nch([^a-z]|$)"
 
 # The text docs an archive carries: *.md, *.txt, README* and CHANGELOG* at any depth, plus the
-# shipped share/ text assets (*.sig, *.json, *.blood and the two skill .version pins). A release
+# shipped share/ text assets (*.sig, *.json, *.tsv, *.blood and the two skill .version pins). A release
 # archive's README is generated from the tool's own manifest, but a doc the build copies in still
 # has to pass the sweep, so the rule reads whatever the archive holds. Directory entries are skipped.
 doc_members() {
@@ -1781,7 +1784,7 @@ doc_members() {
             n = split(c, a, "/")
             b = a[n]
             if (b ~ /\.(md|txt)$/ || b ~ /^README/ || b ~ /^CHANGELOG/) { print p; next }
-            if (c ~ /^share\/.*\.(sig|json|blood)$/ || c == "share/skill/.version" || c == "share/blood/skill/.version") print p
+            if (c ~ /^share\/.*\.(sig|json|tsv|blood)$/ || c == "share/skill/.version" || c == "share/blood/skill/.version") print p
         }
     ' "$1"
 }
@@ -1806,7 +1809,7 @@ check_docs_leak() {
             *.md | *.txt | README* | CHANGELOG*) ;;
             *)
                 case $_rel in
-                    share/*.sig | share/*.json | share/*.blood | share/skill/.version | share/blood/skill/.version) ;;
+                    share/*.sig | share/*.json | share/*.tsv | share/*.blood | share/skill/.version | share/blood/skill/.version) ;;
                     *) continue ;;
                 esac
                 ;;
