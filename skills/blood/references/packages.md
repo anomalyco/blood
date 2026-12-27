@@ -56,7 +56,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 
 | Package | Purpose | Authority |
 |---|---|---|
-| `brotli` | decodes Brotli | pure |
+| `brotli` | Brotli codec | pure |
 | `lz4` (early) | LZ4 blocks and frames | pure |
 | `snappy` (early) | Snappy blocks and frames | pure |
 | `tar` | tar archives (USTAR, PAX and GNU) | pure |
@@ -189,6 +189,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `metrics` (early) | Prometheus counters, gauges and histograms | pure |
 | `objc` (workspace-only) | Objective-C interop | `ffi` |
 | `otel` (early) | OpenTelemetry tracing and codecs | `Clock`, `Env`, `Random` |
+| `otel.grpc` (early) | OTLP/gRPC export for traces, metrics and logs | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `otel.http` (early) | OTLP/HTTP export and `std.Log` sink | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
 | `verify` | property tests, model checking and simulation | pure |
 | `walk` | walks directories, following `.gitignore` | `Env`, `Fs`, `ffi` |
