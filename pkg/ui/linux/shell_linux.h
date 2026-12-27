@@ -170,12 +170,11 @@ typedef struct LinuxShell {
     struct zwp_text_input_v3         *ti;
     bool                              ti_pending_preedit;
     bool                              ti_pending_commit;
-    char                              ti_preedit_pend[UI_IME_BUF_CAP];
-    uint32_t                          ti_preedit_pend_len;
+    bool                              ti_commit_failed;
+    UiImeBuf                          ti_preedit_pend;
     int32_t                           ti_preedit_pend_begin;
     int32_t                           ti_preedit_pend_end;
-    char                              ti_commit_pend[UI_IME_BUF_CAP];
-    uint32_t                          ti_commit_pend_len;
+    UiImeBuf                          ti_commit_pend;
 #endif
     struct wl_callback   *frame_cb;
     bool                  frame_skipped;
@@ -241,6 +240,15 @@ typedef struct LinuxShell {
     xcb_font_t        x11_cursor_font;
     bool              x11_cursor_font_failed;
     xcb_cursor_t      x11_cursors[UI_CURSOR_RESIZE_NS + 1u];
+    xcb_atom_t        wm_state;
+    xcb_atom_t        net_sticky;
+    uint64_t          x11_withdraw_deadline_ns;
+    uint32_t          x11_withdraw_seq;
+    uint32_t          x11_map_seq;
+    uint8_t           x11_above_mode;     // 0 = default (panel/override-redirect), 1 = off, 2 = on
+    uint8_t           x11_withdraw_state; // 0 = idle, 1 = pending, 2 = show pending
+    bool              x11_mapped;         // non-synthetic MapNotify seen since open or last hide
+    bool              x11_acked_full;     // last WM-observed _NET_WM_STATE_FULLSCREEN while mapped
 
     pthread_mutex_t mu;
     bool            mu_init;
@@ -259,8 +267,7 @@ typedef struct LinuxShell {
     UiLinuxA11y *a11y;
 #endif
 #if UI_LINUX_HAS_TEXT_INPUT
-    char         ime_preedit[UI_IME_BUF_CAP];
-    uint32_t     ime_preedit_len;
+    UiImeBuf         ime_preedit;
     UiImeCommitQueue ime_commits;
 #endif
 
@@ -289,6 +296,7 @@ static inline void ui_linux_scrub(uint8_t *buf, size_t len) {
 
 // Core dispatcher helpers (shell_linux.c).
 UI_LINUX_INTERNAL uint64_t mono_ns(void);
+UI_LINUX_INTERNAL int      ms_until(uint64_t when, uint64_t now);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif
@@ -311,7 +319,10 @@ UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
 #if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts);
+UI_LINUX_INTERNAL bool     ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes,
+                                                            uint32_t len, bool composed,
+                                                            uint64_t ts);
+UI_LINUX_INTERNAL void     ui_linux_ti_clear_pending_locked(LinuxShell *s);
 #endif
 
 // Wayland backend (wayland_linux.c).

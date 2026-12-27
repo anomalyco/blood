@@ -1,4 +1,7 @@
 import {test,expect} from "bun:test"
+import {cpSync,mkdtempSync,rmSync,writeFileSync} from "node:fs"
+import {tmpdir} from "node:os"
+import {join} from "node:path"
 import {advance} from "./Spring"
 import type {BloodSpringPool} from "./vendor/landing-base/src/landing/bloodMotion"
 import {SITE_MOTION, Ticker} from "./vendor/landing-base/src/landing/rollModel"
@@ -51,4 +54,87 @@ test("Ticker.moving tracks both the reel on sign changes and digit wheels",()=>{
   expect(ticker.moving()).toBe(false)
   ticker.dispose()
   expect(freed.has(ticker.reel)).toBe(true)
+})
+
+test("Kawaii Mode cancels a queued lockup frame on synchronous swap before teardown",async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"blood-kawaii-"))
+  cpSync(join(import.meta.dir,"vendor/landing-base/src/landing/hemoKawaiiMode.ts"),join(dir,"hemoKawaiiMode.ts"))
+  writeFileSync(join(dir,"hemoCharacter.ts"),"export const stats={mounts:0};export const mountHemoCharacter=()=>{stats.mounts++;return{dispose(){}}}\n")
+  writeFileSync(join(dir,"bloodSfx.ts"),"export const playSfx=()=>{};export const sfxAudible=()=>false;export const sfxContext=()=>null\n")
+  writeFileSync(join(dir,"hemoCaptives.ts"),"export const mountHemoCaptives=()=>{};export const disposeHemoCaptives=()=>{}\n")
+  writeFileSync(join(dir,"hemoCloudSky.ts"),"export const mountCloudSky=()=>()=>{}\n")
+
+  const byId=new Map<string,ReturnType<typeof makeEl>>()
+  function makeEl(){
+    const classes=new Set<string>(), listeners=new Map<string,(()=>void)[]>()
+    const el={
+      id:"", className:"", title:"", tabIndex:0, textContent:"", innerHTML:"", isConnected:true, classes,
+      classList:{add:(c:string)=>{classes.add(c)},remove:(c:string)=>{classes.delete(c)}},
+      style:{setProperty(){}}, setAttribute(){}, appendChild(){}, getAnimations:()=>[], querySelector:()=>null,
+      addEventListener:(ev:string,fn:()=>void)=>{listeners.set(ev,[...(listeners.get(ev)??[]),fn])},
+      dispatchEvent:(ev:{type:string})=>{for(const fn of listeners.get(ev.type)??[])fn();return true},
+      remove:()=>{el.isConnected=false;if(el.id)byId.delete(el.id)},
+    }
+    return el
+  }
+  const body={}, host1=makeEl(), host2=makeEl()
+  let primary=host1, nextId=1
+  const pending=new Map<number,()=>void>(), cancelled:number[]=[], bodyObservers:(()=>void)[]=[]
+  const flush=()=>{const cbs=[...pending.values()];pending.clear();for(const cb of cbs)cb()}
+  const keys=["window","document","MutationObserver","requestAnimationFrame","cancelAnimationFrame","matchMedia"] as const
+  const prev=keys.map(k=>[k,Object.getOwnPropertyDescriptor(globalThis,k)] as const)
+  Object.assign(globalThis,{
+    window:{location:{pathname:"/"},addEventListener(){},removeEventListener(){}},
+    document:{
+      body, documentElement:{dataset:{} as Record<string,string|undefined>,hasAttribute:()=>false},
+      fonts:{add(){},delete(){}}, head:{appendChild:(el:ReturnType<typeof makeEl>)=>{if(el.id)byId.set(el.id,el)}},
+      createElement:makeEl, getElementById:(id:string)=>byId.get(id)??null, addEventListener(){},
+      querySelector:(sel:string)=>sel===".bs-lockup"?primary:null, querySelectorAll:()=>[],
+    },
+    MutationObserver:class{
+      constructor(private cb:()=>void){}
+      observe(target:unknown){if(target===body)bodyObservers.push(this.cb)}
+      disconnect(){}
+    },
+    requestAnimationFrame:(cb:()=>void)=>{const id=nextId++;pending.set(id,cb);return id},
+    cancelAnimationFrame:(id:number)=>{cancelled.push(id);pending.delete(id)},
+    matchMedia:()=>({matches:true}),
+  })
+  try{
+    await import(join(dir,"hemoCloudSky.ts"))
+    const char=await import(join(dir,"hemoCharacter.ts")) as {stats:{mounts:number}}
+    const mode=await import(join(dir,"hemoKawaiiMode.ts")) as {activateHemoKawaiiMode():void,deactivateHemoKawaiiMode():void}
+    mode.activateHemoKawaiiMode()
+    expect(char.stats.mounts).toBe(1)
+    expect(host1.classes.has("hemo-lockup-host")).toBe(true)
+
+    // Normal frame flush clears the handle without cancelling an already-firing frame.
+    for(const cb of bodyObservers)cb()
+    expect(pending.size).toBe(2)
+    flush()
+    expect(cancelled).toEqual([])
+    expect(char.stats.mounts).toBe(1)
+
+    // Queue a frame, then swap the lockup so the observer remounts synchronously before teardown.
+    for(const cb of bodyObservers)cb()
+    expect(pending.size).toBe(2)
+    primary=host2
+    for(const cb of bodyObservers)cb()
+    expect(char.stats.mounts).toBe(2)
+    expect(host1.classes.has("hemo-lockup-host")).toBe(false)
+    expect(host2.classes.has("hemo-lockup-host")).toBe(true)
+    expect(pending.size).toBe(1)
+
+    mode.deactivateHemoKawaiiMode()
+    expect(pending.size).toBe(0)
+    flush()
+    expect(char.stats.mounts).toBe(2)
+    expect(host2.classes.has("hemo-lockup-host")).toBe(false)
+  }finally{
+    for(const [k,desc] of prev){
+      if(desc)Object.defineProperty(globalThis,k,desc)
+      else Reflect.deleteProperty(globalThis,k)
+    }
+    rmSync(dir,{recursive:true,force:true})
+  }
 })
