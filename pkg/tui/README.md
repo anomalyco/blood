@@ -88,7 +88,7 @@ test "the button adds one" {
 ## Key files
 
 - `color.blood`, `id.blood` — 4-byte packed `Color` and SplitMix64 hierarchical `Id` (`NO_ID`, `ROOT_ID`)
-- `style.blood`, `theme.blood` — typed whole-cell `Sizing`, `Align`, `Justify`, `TextAlign`, `Anchor`, `Axis`, `Border`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, leaf `*Options`, and pre-resolved non-`Copy` `Theme` (`InkPen`)
+- `style.blood`, `theme.blood` — typed whole-cell `Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, leaf `*Options`, and pre-resolved non-`Copy` `Theme` (`InkPen`)
 - `view.blood`, `leaves.blood` — declarative `View<Msg>` builder with `defer`-scoped trailing-brace containers (transparent unkeyed `box`, `row`, `col`, explicit `box_keyed`, `row_keyed`, `col_keyed`, `scroll`, `overlay`, `rich`, `keyed`, `indexed`, `with_theme`), flat labeled options with full domain field names (`width`, `height`, `foreground`, `background`, `padding`, `border_color`), linear `Group`/`IdScope`, `RichGroup`, and `()`-returning leaves (including `canvas` and `input_box`; read `v.last_id()` when needed)
 - `canvas.blood` - public visible-rect queries and clipped canvas paint helpers
 - `runtime.blood` — headless and hosted `Runtime<Msg>`, getters/setters, and retained-frame query helpers
