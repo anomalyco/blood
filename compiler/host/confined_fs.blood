@@ -29,10 +29,23 @@ pub const PRIVATE_DIR_CREATE_MODE: u32 = 0o700
 pub const PRIVATE_DIR_MODE: u32 = 0x4000u32 | PRIVATE_DIR_CREATE_MODE
 /// POSIX group/other write permission bits (`0o022`) rejected on private regular files.
 pub const GROUP_OTHER_WRITE_MASK: u16 = 0o022
+/// POSIX sticky bit (`0o1000`), permitting shared writable cache ancestors such as `/tmp`.
+pub const STICKY_BIT: u16 = 0o1000
 
 /// Whether POSIX `mode`/`uid` is a `0o700` directory (`S_IFDIR | 0o700`) owned by `want_uid`.
 pub fn is_private_dir_mode_uid(mode: u16, uid: u32, want_uid: u32) -> bool {
     mode.to_u32() == PRIVATE_DIR_MODE && uid == want_uid
+}
+
+/// Whether `stat` describes a directory usable as an ancestor of a private `owner_uid`-owned cache:
+/// a directory owned by `owner_uid` or root (`0`), and either not group/other-writable or carrying
+/// [[STICKY_BIT]].
+pub fn is_safe_cache_ancestor(stat: std.sys.CStat, owner_uid: u32) -> bool {
+    if !(std.sys.stat_meta(stat).kind is .Dir) { return false }
+    let uid = std.sys.stat_uid(stat)
+    if uid != owner_uid && uid != 0 { return false }
+    let mode = std.sys.stat_mode(stat)
+    (mode & GROUP_OTHER_WRITE_MASK) == 0 || (mode & STICKY_BIT) != 0
 }
 
 /// Whether POSIX `mode`/`uid` is a regular file (`S_IFREG`) with no `0o022` write bits owned by
@@ -90,7 +103,7 @@ pub struct StageDir.OpenOptions {
     pub mode: u32 = PRIVATE_DIR_CREATE_MODE,
 }
 
-/// Options controlling `StageDir.write`.
+/// Options controlling `StageDir.write` and `write_atomic_at`.
 @derive(Copy)
 pub struct StageDir.WriteOptions {
     pub mode: u32 = 0o600,
@@ -561,44 +574,115 @@ pub fn StageDir.read_bounded(dir: StageDir, leaf: str, max_bytes: u64) -> Vec<u8
     }
 }
 
+priv fn create_temp_seeded_at(
+    dir: std.os.DirFd,
+    tag: str,
+    pid: i32,
+    nonce: u64,
+) -> (str, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+        | std.os.O_CLOEXEC | std.os.o_nofollow()
+    for attempt in 0..STAGE_TEMP_ATTEMPTS {
+        let tmp = std.os.temp_name_in(.Posix, "", tag, pid, nonce.wrapping_add(attempt))
+        let opened: Result<std.os.Fd, std.os.Errno> = try dir.open_at_bytes(tmp, flags, 0o600)
+        match move opened {
+            .Ok(fd) => return (tmp, move fd),
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EEXIST { fail std.os.Errno { code } }
+            }
+        }
+    }
+    fail std.os.Errno { code: std.os.EEXIST }
+}
+
+priv fn write_atomic_seeded_at(
+    dir: std.os.DirFd,
+    leaf: str,
+    bytes: [u8],
+    options: StageDir.WriteOptions,
+    pid: i32,
+    nonce: u64,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let mode = options.mode & STAGE_PERM_MASK
+    let (tmp, fd) = create_temp_seeded_at(dir, leaf, pid, nonce)?
+    let werr: Option<i32> = try {
+        std.os.write_all(fd, bytes)?
+        if mode != 0o600 { std.os.fchmod(fd.borrow().raw_fd(), mode)? }
+        if options.durability is .File(sync_mode) { std.os.sync_as(fd, sync_mode)? }
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    let cerr: Option<i32> = try {
+        std.os.close(move fd)?
+        .None
+    } catch { std.os.Errno { code } => .Some(code) }
+    let first = if werr is .Some { werr } else { cerr }
+    if first is .Some(code) {
+        dir.unlink_at(tmp, 0) ?? ()
+        fail std.os.Errno { code }
+    }
+    try { dir.rename_at_bytes(tmp, dir, leaf)? } catch {
+        std.os.Errno { code } => {
+            dir.unlink_at(tmp, 0) ?? ()
+            fail std.os.Errno { code }
+        }
+    }
+}
+
+/// Creates an exclusive temporary file `.<tag>.blood-tmp-<pid>-<n>` beneath `dir` via
+/// `std.os.temp_name_in` (UTF-8-safe `NAME_MAX` 255-byte trimming) with mode `0o600` (masked by
+/// `umask`) and `O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW`, making up to 64 attempts
+/// on `EEXIST`. Fails with `ENOSYS` on Windows/Wasm, `EINVAL` when
+/// `!StageDir.is_valid_leaf_in(.Posix, tag)`, `EEXIST` after 64 collisions, or the raw `openat`
+/// `std.os.Errno`.
+pub fn create_temp_at(
+    dir: std.os.DirFd,
+    tag: str,
+) -> (str, std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+    if !StageDir.is_valid_leaf_in(.Posix, tag) { fail std.os.Errno { code: std.os.EINVAL } }
+    let pid = std.os.current_pid().to_i32()
+    let nonce = std.rt.temp_nonce(pid, tag)
+    create_temp_seeded_at(dir, tag, pid, nonce)?
+}
+
+/// Atomically writes `bytes` to `leaf` beneath `dir` by staging an exclusive `0o600` temp sibling,
+/// writing all bytes, calling `fchmod` only when `options.mode & 0o7777 != 0o600` (when `== 0o600`,
+/// `fchmod` is skipped so `umask` still applies), syncing only the staged fd (not the parent
+/// directory) on `StageDir.Durability.File`, closing, and renaming via `rename_at_bytes`. Unlinks
+/// the temp file on any failure; the first of write/`fchmod`/sync versus close errno wins. Fails
+/// with `ENOSYS` on Windows/Wasm, `EINVAL` when `!StageDir.is_valid_leaf_in(.Posix, leaf)`,
+/// `EEXIST` after 64 collisions, or the raw `std.os.Errno`.
+pub fn write_atomic_at(
+    dir: std.os.DirFd,
+    leaf: str,
+    bytes: [u8],
+    options: StageDir.WriteOptions = StageDir.WriteOptions {},
+) needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows | .Wasm { fail std.os.Errno { code: std.os.ENOSYS } }
+    if !StageDir.is_valid_leaf_in(.Posix, leaf) { fail std.os.Errno { code: std.os.EINVAL } }
+    let pid = std.os.current_pid().to_i32()
+    let nonce = std.rt.temp_nonce(pid, leaf)
+    write_atomic_seeded_at(dir, leaf, bytes, options, pid, nonce)?
+}
+
 /// Atomically writes `bytes` to `leaf` beneath `dir` via an exclusive `.blood-tmp-` sibling and
 /// atomic rename (`Pinned` stages at `0o600` then calls `fchmod` if `mode != 0o600`; `Virtual`
 /// delegates to `std.sys.AtomicFile` with `mode` masked to `0o7777`).
 pub fn StageDir.write(dir: StageDir, leaf: str, bytes: [u8], options: StageDir.WriteOptions) needs { std.sys.Fs } fails { FsError } {
     check_leaf(leaf, dir.label)?
     let label = child_label(dir.label, leaf)
-    let mode = options.mode & STAGE_PERM_MASK
     match dir.backing {
         .Pinned(dfd) => {
             require_native_dir(dfd, label)?
             let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
             provide { std.os.Libc } {
-            let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC | std.os.o_nofollow()
-            for attempt in 0..STAGE_TEMP_ATTEMPTS {
-                let tmp = std.os.temp_name_in(.Posix, "", leaf, pid, nonce.wrapping_add(attempt))
-                let opened: Result<std.os.Fd, std.os.Errno> = try dfd.open_at_bytes(tmp, flags, 0o600)
-                let fd = match move opened {
-                    .Ok(f) => f,
-                    .Err(std.os.Errno { code }) => { if code == std.os.EEXIST { continue }; fail map_errno(code, label) }
+                try { write_atomic_seeded_at(dfd, leaf, bytes, options, pid, nonce)? } catch {
+                    std.os.Errno { code } => fail map_errno(code, label)
                 }
-                let werr: Option<i32> = try {
-                    std.os.write_all(fd, bytes)?
-                    if mode != 0o600 { std.os.fchmod(fd.borrow().raw_fd(), mode)? }
-                    if options.durability is .File(mode) { std.os.sync_as(fd, mode)? }
-                    .None
-                } catch { std.os.Errno { code } => .Some(code) }
-                let cerr: Option<i32> = try { std.os.close(move fd)?; .None } catch { std.os.Errno { code } => .Some(code) }
-                let first = if werr is .Some { werr } else { cerr }
-                if first is .Some(code) { dfd.unlink_at(tmp, 0) ?? (); fail map_errno(code, label) }
-                try { dfd.rename_at_bytes(tmp, dfd, leaf)? } catch {
-                    std.os.Errno { code } => { dfd.unlink_at(tmp, 0) ?? (); fail map_errno(code, label) }
-                }
-                return
-            }
-            fail fs_err(.Exists, label)
             }
         }
         .Virtual(base) => {
+            let mode = options.mode & STAGE_PERM_MASK
             let dst = std.path.join_in(std.path.host_flavor(), base, leaf)
             let staged = try { std.sys.AtomicFile.create(dst, mode)? } catch { e => fail map_io_err(e, label) }
             if (try std.sys.AtomicFile.write_all(staged, bytes)) is .Err(err) {

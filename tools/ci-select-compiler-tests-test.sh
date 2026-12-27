@@ -241,6 +241,22 @@ else
   printf 'ok   unsupported character stderr mentions refusal\n'
 fi
 
+# U+1FA78 source-file alias is rejected in-repo (git core.quotePath=true emits .\360\237\251\270").
+init_repo r10_alias
+put_file r10_alias std/crypto/ok.blood "fn a() -> u32 { 0 }"
+commit_all r10_alias init
+alias_drop=$(printf '\360\237\251\270')
+put_file r10_alias "std/crypto/x.${alias_drop}" "fn b() -> u32 { 1 }"
+commit_all r10_alias alias
+check_select r10_alias "U+1FA78 alias path exits 2" HEAD~1 HEAD 2 <<'EOF'
+EOF
+if ! grep -q 'unsupported characters' "$err"; then
+  fail=$((fail + 1))
+  printf 'FAIL U+1FA78 alias stderr: missing expected message\n' >&2
+else
+  pass=$((pass + 1))
+fi
+
 check_select_os() {
   d=$tmp/$1
   label=$2
