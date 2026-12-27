@@ -4363,6 +4363,27 @@ commit_all r_ir_derive edit-other
 check_select r_ir_derive "compiler/ir/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
+init_repo r_ir_ty_place
+put_file r_ir_ty_place compiler/ir/ty_place.blood 'fn p() -> u32 { 1 }'
+put_file r_ir_ty_place compiler/ir/other.blood 'fn o() -> u32 { 1 }'
+put_file r_ir_ty_place compiler/cfg/emit_bir_lendable_tests.blood 'test "l" {}'
+put_file r_ir_ty_place compiler/check/call_tests.blood 'test "c" {}'
+put_file r_ir_ty_place compiler/check/sig_node_tests.blood 'test "s" {}'
+commit_all r_ir_ty_place base
+
+put_file r_ir_ty_place compiler/ir/ty_place.blood 'fn p() -> u32 { 2 }'
+commit_all r_ir_ty_place edit-ty-place
+check_select r_ir_ty_place "compiler/ir/ty_place.blood selects callers" HEAD~1 HEAD 0 <<'EOF'
+compiler/cfg/emit_bir_lendable_tests.blood
+compiler/check/call_tests.blood
+compiler/check/sig_node_tests.blood
+EOF
+
+put_file r_ir_ty_place compiler/ir/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_ir_ty_place edit-other
+check_select r_ir_ty_place "compiler/ir/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
+EOF
+
 init_repo r_walk_intrinsics
 put_file r_walk_intrinsics compiler/ir/intrinsics.blood 'fn i() -> u32 { 1 }'
 put_file r_walk_intrinsics compiler/ir/intrinsics_tests.blood 'test "i" {}'

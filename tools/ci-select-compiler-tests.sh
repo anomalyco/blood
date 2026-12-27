@@ -717,6 +717,11 @@ while IFS= read -r f; do
     compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
     compiler/ir/codes.blood|compiler/ir/diag.blood) pick "compiler/derive/ir_tests.blood" ;;
     compiler/ir/intrinsics.blood) pick "compiler/cfg/cfg_tests.blood" ;;
+    compiler/ir/ty_place.blood)
+      pick "compiler/cfg/emit_bir_lendable_tests.blood"
+      pick "compiler/check/call_tests.blood"
+      pick "compiler/check/sig_node_tests.blood"
+      ;;
     compiler/derive/walk.blood)
       pick "compiler/check/cfg_passes_tests.blood"
       pick "compiler/drive/cli/eval_dx_tests.blood"
