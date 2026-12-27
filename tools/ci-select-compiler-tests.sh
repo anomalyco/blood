@@ -606,6 +606,7 @@ while IFS= read -r f; do
       fi
       ;;
     std/sys/process.blood) pick "std/sys_host_tests.blood" ;;
+    std/sys/process/spawn.blood) pick "std/rt/args_tests.blood" ;;
     std/json/schema.blood) pick "std/json/derive_runtime_tests.blood" ;;
     std/meta.blood) pick "compiler/eval/derive_meta_tests.blood"; pick "compiler/eval/reflect_tests.blood" ;;
     std/meta/builder.blood) pick "compiler/eval/interp_host_tests.blood" ;;
@@ -648,10 +649,14 @@ while IFS= read -r f; do
       ;;
     compiler/drive/cli/rewrite.blood|compiler/drive/cli/rewrite/*.blood)
       if ! is_test_file "$f"; then
+        pick "compiler/drive/cli/rewrite/drop_batches_tests.blood"
         pick "compiler/drive/cli/rewrite/hints_tests.blood"
         pick "compiler/drive/cli/rewrite/release_tests.blood"
         pick "compiler/drive/rewrite_tests.blood"
       fi
+      ;;
+    compiler/drive_core/workspace/manifest/drop_batches.blood)
+      pick "compiler/drive/cli/rewrite/drop_batches_tests.blood"
       ;;
     compiler/drive_core/toolchain/clang_config.blood)
       for _tt in direct_ld link_toolchain lld win_lld link_exec; do

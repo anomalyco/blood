@@ -77,6 +77,7 @@ typedef struct {
     uint32_t cluster;
     float    adv, dx, dy;
     bool     fb;
+    bool     blank;
 } Shaped;
 
 // One cached shaped run: keyed by (font_key, fb_key, byte_len, bytes[0..byte_len]).
@@ -477,6 +478,9 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         }
     }
     hb_buffer_clear_contents(t->buf);
+    // Keep control bytes in their own clusters so a following combining mark (including in RTL)
+    // is never mistaken for the control byte when suppressing tabs, CR, and LF.
+    hb_buffer_set_cluster_level(t->buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
     // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
     int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
     hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
@@ -494,7 +498,21 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
             .fb = false,
         };
-        if (g.gid == 0 && fb) {
+        uint8_t ch = g.cluster < len ? s[g.cluster] : 0u;
+        if (ch == '\t' || ch == '\r' || ch == '\n') {
+            // Render tabs as a single blank space and suppress CR/LF so they never draw .notdef.
+            float adv = 0.0f;
+            if (ch == '\t') {
+                hb_font_t *shb = f->hb;
+                hb_codepoint_t sg = 0;
+                if (!hb_font_get_nominal_glyph(shb, ' ', &sg) && fb) {
+                    shb = fb->hb;
+                    if (!hb_font_get_nominal_glyph(shb, ' ', &sg)) sg = 0;
+                }
+                if (sg != 0) adv = (float)hb_font_get_glyph_h_advance(shb, sg) / 64.0f;
+            }
+            g = (Shaped){ .cluster = g.cluster, .adv = adv, .blank = true };
+        } else if (g.gid == 0 && fb) {
             FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(s, len, g.cluster));
             if (fg && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
                 g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
@@ -571,7 +589,7 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const S
     float pen = x_px;
     for (uint32_t i = i0; i < i1; i++) {
         const Shaped *g = &shaped[i];
-        emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
+        if (!g->blank) emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
         pen += g->adv;
     }
 }
@@ -619,7 +637,7 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
     uint32_t p0 = 0;
     while (p0 <= len) {
         uint32_t p1 = p0;
-        while (p1 < len && s[p1] != '\n') p1++;
+        while (p1 < len && s[p1] != '\n' && s[p1] != '\r') p1++;
         float pw = 0.0f;
         const Shaped *shaped = NULL;
         uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
@@ -647,7 +665,7 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
             start = next;
         } while (start < n);
         if (p1 >= len) break;
-        p0 = p1 + 1;
+        p0 = p1 + ((s[p1] == '\r' && p1 + 1u < len && s[p1 + 1u] == '\n') ? 2u : 1u);
     }
 }
 

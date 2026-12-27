@@ -108,7 +108,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 
 | Package | Purpose | Authority |
 |---|---|---|
-| `bitmap` (early) | dense and Roaring bitmaps | pure |
+| `bitmap` (early) | Roaring bitmaps | pure |
 | `blas` (early) | vector and matrix routines, in Blood or on Accelerate and OpenBLAS | pure |
 | `blas.cblas` (early) | vector and matrix routines, in Blood or on Accelerate and OpenBLAS | `ffi` |
 | `cache` (early) | bounded LRU/TinyLFU caches with TTL/TTI and single-flight loading | pure |
