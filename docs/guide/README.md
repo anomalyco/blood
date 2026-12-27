@@ -19,11 +19,12 @@ Short reference cards built into the `blood` binary. They work offline and outsi
 | [`style`](style.md) | Everyday Prefer/Avoid idioms, package/file layout, visibility, fluent config, build DSLs |
 | [`naming`](naming.md) | Canonical vocabulary, lookup/ownership suffixes, predicates, avoiding stutter |
 | [`traps`](traps.md) | Common compiler/runtime traps, CLI refusals, and what Blood does not have yet |
+| [`upgrading`](upgrading.md) | blood update, toolchain use, UPGRADE.md, api-diff.txt, pkg update, rewrite, lint --fix |
 
 ## Changing a card
 
 1. Edit the card here, never `compiler/drive/guide_data.blood`. [`topics.tsv`](topics.tsv) holds each card's title, summary and size limit; copy a changed summary into the table above.
-2. Put its `blood` code in [`examples.blood`](examples.blood) too, so CI compiles it. Code that needs `pkg/ui` goes in [`guide_tests.blood`](../../pkg/ui/app/guide_tests.blood).
+2. Put its `blood` code in [`examples_tests.blood`](examples_tests.blood) too, so CI compiles it. Code that needs `pkg/ui` goes in [`guide_tests.blood`](../../pkg/ui/app/guide_tests.blood).
 3. Run `bdev gen-guide --out compiler/drive/guide_data.blood`.
 
 `<!-- include: path -->` on its own line pulls in a whole file. `packages.md` uses it for the package list.

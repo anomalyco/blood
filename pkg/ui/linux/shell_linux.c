@@ -43,6 +43,7 @@ _Static_assert(EV_SCROLL == UI_INBOX_EV_SCROLL, "EV_SCROLL must match UI_INBOX_E
 _Static_assert(EV_KEY == UI_INBOX_EV_KEY, "EV_KEY must match UI_INBOX_EV_KEY");
 _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT");
 _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
+_Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER | MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/MOD_* overlap");
 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
@@ -495,21 +496,33 @@ UI_LINUX_INTERNAL void ui_linux_wayland_gpu_dims(LinuxShell *s, float es, uint32
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
-UI_LINUX_INTERNAL void ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes, uint32_t len, bool composed, uint64_t ts) {
+UI_LINUX_INTERNAL bool ui_linux_ime_queue_commit_locked(LinuxShell *s, const uint8_t *bytes,
+                                                       uint32_t len, bool composed, uint64_t ts) {
     UiImeCommitQueue *q = &s->ime_commits;
     uint32_t queued = ui_ime_commit_queue_push(q, bytes, len);
-    if (queued > 0u) {
-        int32_t first = (int32_t)ui_utf8_first_scalar(bytes, queued);
-        if (!push_locked(s, (HostEvent){
-            .kind = UI_EV_COMMIT,
-            .mods = composed ? UI_COMMIT_COMPOSED : 0u,
-            .a = (int32_t)queued,
-            .b = first,
-            .t_ns = ts,
-        })) {
-            ui_ime_commit_queue_unpush(q);
-        }
+    if (queued == 0u) return false;
+    int32_t first = (int32_t)ui_utf8_first_scalar(bytes, queued);
+    if (!push_locked(s, (HostEvent){
+        .kind = UI_EV_COMMIT,
+        .mods = composed ? UI_COMMIT_COMPOSED : 0u,
+        .a = (int32_t)queued,
+        .b = first,
+        .t_ns = ts,
+    })) {
+        ui_ime_commit_queue_unpush(q);
+        return false;
     }
+    return true;
+}
+
+UI_LINUX_INTERNAL void ui_linux_ti_clear_pending_locked(LinuxShell *s) {
+    s->ti_pending_preedit = false;
+    s->ti_preedit_pend_begin = 0;
+    s->ti_preedit_pend_end = 0;
+    ui_ime_buf_clear(&s->ti_preedit_pend);
+    s->ti_pending_commit = false;
+    s->ti_commit_failed = false;
+    ui_ime_buf_clear(&s->ti_commit_pend);
 }
 #endif
 
@@ -539,8 +552,8 @@ UI_LINUX_INTERNAL void shell_die(LinuxShell *s) {
 
 // The HostEvent key code of a named key (pkg/ui/shell_core.blood's mac_key reads the same table):
 // Tab 9, Enter 13, Escape 27, Backspace 127, Space 32, arrows 0xF700..0xF703, function keys
-// 0xF704..0xF70F (F1..F12), and navigation/edit keys 0xF728..0xF72D (Delete, Home, End, PageUp,
-// PageDown); 0 for any other key.
+// 0xF704..0xF70F (F1..F12), and navigation/edit keys 0xF727..0xF72D (Insert, Delete, Home, End,
+// PageUp, PageDown; 0xF72A unused); 0 for any other key.
 static int32_t named_key_code(xkb_keysym_t sym) {
     switch (sym) {
         case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return 9;
@@ -548,10 +561,10 @@ static int32_t named_key_code(xkb_keysym_t sym) {
         case XKB_KEY_Escape: return 27;
         case XKB_KEY_BackSpace: return 127;
         case XKB_KEY_space: return 32;
-        case XKB_KEY_Up: return 0xF700;
-        case XKB_KEY_Down: return 0xF701;
-        case XKB_KEY_Left: return 0xF702;
-        case XKB_KEY_Right: return 0xF703;
+        case XKB_KEY_Up: case XKB_KEY_KP_Up: return UI_KEY_UP;
+        case XKB_KEY_Down: case XKB_KEY_KP_Down: return UI_KEY_DOWN;
+        case XKB_KEY_Left: case XKB_KEY_KP_Left: return UI_KEY_LEFT;
+        case XKB_KEY_Right: case XKB_KEY_KP_Right: return UI_KEY_RIGHT;
         case XKB_KEY_F1:  return UI_KEY_F1;
         case XKB_KEY_F2:  return UI_KEY_F2;
         case XKB_KEY_F3:  return UI_KEY_F3;
@@ -564,6 +577,7 @@ static int32_t named_key_code(xkb_keysym_t sym) {
         case XKB_KEY_F10: return UI_KEY_F10;
         case XKB_KEY_F11: return UI_KEY_F11;
         case XKB_KEY_F12: return UI_KEY_F12;
+        case XKB_KEY_Insert: case XKB_KEY_KP_Insert: return UI_KEY_INSERT;
         case XKB_KEY_Delete: case XKB_KEY_KP_Delete: return 0xF728;
         case XKB_KEY_Home: case XKB_KEY_KP_Home: return 0xF729;
         case XKB_KEY_End: case XKB_KEY_KP_End: return 0xF72B;
@@ -667,7 +681,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     if (primary && (mods & MOD_SUPER) == 0 && (sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
         push(s, (HostEvent){ .kind = EV_QUIT, .t_ns = ts });
     } else if ((sym == XKB_KEY_F11 && mods == 0u) || ((mods & (MOD_PRIMARY | MOD_SUPER)) == (MOD_PRIMARY | MOD_SUPER) && (sym == XKB_KEY_f || sym == XKB_KEY_F))) {
-        (void)toggle_fullscreen(s);
+        if (!is_repeat) (void)toggle_fullscreen(s);
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
@@ -901,7 +915,7 @@ static uint64_t headless_next_event(LinuxShell *s, HostEvent *ev_buf) {
     return 1;
 }
 
-static int ms_until(uint64_t when, uint64_t now) {
+UI_LINUX_INTERNAL int ms_until(uint64_t when, uint64_t now) {
     if (when <= now) return 0;
     uint64_t ms = (when - now + 999999uLL) / 1000000uLL;
     return ms > 2000u ? 2000 : (int)ms;
@@ -1293,8 +1307,8 @@ static bool linux_caller_run_valid(const TextRun *tr, const uint8_t *text_bytes,
 
 static uint16_t linux_pack_size_milli(float pt) {
     if (!(pt >= 1.0f)) pt = 1.0f;
-    if (pt > 4095.9375f) pt = 4095.9375f;
-    long sm = lroundf(pt * 16.0f);
+    if (pt > 1023.984375f) pt = 1023.984375f;
+    long sm = lroundf(pt * 64.0f);
     if (sm < 1L) sm = 1L;
     if (sm > (long)UINT16_MAX) sm = (long)UINT16_MAX;
     return (uint16_t)sm;
@@ -1521,7 +1535,7 @@ static void linux_lower_icons(
         float pt;
         if (base_kind == UI_ICON_SYMBOL && ic->size_milli != 0u) {
             float cap_pt = fmaxf(side * 0.95f, 1.0f);
-            float req_pt = (float)ic->size_milli / 16.0f;
+            float req_pt = (float)ic->size_milli / 64.0f;
             pt = req_pt < cap_pt ? req_pt : cap_pt;
         } else {
             pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
@@ -1529,7 +1543,7 @@ static void linux_lower_icons(
         if (txt && side > 1.0f) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;
             uint64_t gl_m = glyph ? (uint64_t)strlen(glyph) : (uint64_t)ic->byte_len;
-            float fit_pt = pt < 1.0f ? 1.0f : (pt > 4095.9375f ? 4095.9375f : pt);
+            float fit_pt = pt < 1.0f ? 1.0f : (pt > 1023.984375f ? 1023.984375f : pt);
             float adv = ui_text_measure(txt, scale, gb, gl_m, fit_pt, 0u, NULL, 0u);
             if (isfinite(adv) && adv > side) pt = fit_pt * (side * 0.96f) / adv;
         }
@@ -1864,6 +1878,12 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
     free(s->icon_runs);
     free(s->icon_text);
     free(s->icon_clips);
+#if UI_LINUX_HAS_TEXT_INPUT
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_buf_free(&s->ti_preedit_pend);
+    ui_ime_buf_free(&s->ti_commit_pend);
+    ui_ime_commit_queue_free(&s->ime_commits);
+#endif
     if (s->mu_init) pthread_mutex_destroy(&s->mu);
     free(s);
 }
@@ -1925,6 +1945,10 @@ uint64_t blood_ui_adopt(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) return 0uLL;
     if (linux_live_is_active(host, s)) return 0uLL;
+    if (s->kind == UI_SURFACE_XCB) {
+        if (!s->xcb || !s->xwin) return 0uLL;
+        if (xcb_connection_has_error(s->xcb)) { shell_die(s); return 0uLL; }
+    }
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     UiLinuxA11y *old_a11y = NULL;
     pthread_mutex_lock(&g_linux_a11y_mu);
@@ -1951,13 +1975,11 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->rep_active = false;
     compose_reset(s);
 #if UI_LINUX_HAS_TEXT_INPUT
-    s->ime_preedit_len = 0u;
-    s->ime_preedit[0] = '\0';
-    s->ime_commits = (UiImeCommitQueue){ 0 };
-    s->ti_pending_preedit = false;
-    s->ti_pending_commit = false;
-    s->ti_preedit_pend_len = 0u;
-    s->ti_commit_pend_len = 0u;
+    ui_ime_buf_free(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
+    ui_linux_ti_clear_pending_locked(s);
+    ui_ime_buf_free(&s->ti_preedit_pend);
+    ui_ime_buf_free(&s->ti_commit_pend);
 #endif
     bool had_pending = s->quit_pending;
     uint32_t saved_mods = s->quit_pending_mods;
@@ -2003,9 +2025,12 @@ uint64_t blood_ui_adopt(uint64_t host) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
 #endif
+    bool cursor_ok = true;
+    if (s->kind == UI_SURFACE_XCB) cursor_ok = x11_set_cursor(s, UI_CURSOR_DEFAULT) != 0uLL;
+    if (!cursor_ok) shell_die(s);
     reset_fd_watches(host);
     signal_wake(s);
-    return host;
+    return cursor_ok ? host : 0uLL;
 }
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
 
@@ -2087,6 +2112,7 @@ uint64_t blood_ui_set_cursor(uint64_t host, uint32_t kind) {
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0u;
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_cursor(s, kind);
+    if (s->kind == UI_SURFACE_XCB) return x11_set_cursor(s, kind);
     return s->kind == UI_SURFACE_HEADLESS ? 1u : 0u;
 }
 
@@ -2193,10 +2219,12 @@ float blood_ui_measure_text(
     const uint8_t *family, uint64_t family_len
 ) {
     BORROW_SHELL(s, host);
-    if (!s || !s->gpu) return 0.0f;
+    if (!s || !s->gpu || weight > (uint64_t)UINT32_MAX) return 0.0f;
+    // Font.measure_key() packs feature bits (0x7ff00) above the 8-bit face slot.
+    _Static_assert(UI_FACE_SLOTS == 256u, "8-bit face slot mask requires 256 slots");
     return ui_text_measure(
         ui_gpu_text(s->gpu), effective_scale(s), text, text_len, size_pt,
-        (uint32_t)(weight < UI_FACE_SLOTS ? weight : 0u), family, family_len
+        (uint32_t)(weight & 255u), family, family_len
     );
 }
 uint64_t blood_ui_font_metrics(uint64_t host, float size_pt, uint64_t face, float *out, uint64_t out_cap) {
@@ -2348,8 +2376,8 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
     UiImeCursor next = cursor[0];
     if (next.active == 0u) {
         pthread_mutex_lock(&s->mu);
-        s->ime_preedit_len = 0u;
-        s->ime_preedit[0] = '\0';
+        ui_ime_buf_clear(&s->ime_preedit);
+        ui_linux_ti_clear_pending_locked(s);
         pthread_mutex_unlock(&s->mu);
     }
     if (s->kind == UI_SURFACE_WAYLAND) return wayland_sync_ime_cursor(s, next);
@@ -2362,15 +2390,10 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const UiImeCursor *cursor, uint6
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 #if UI_LINUX_HAS_TEXT_INPUT
     BORROW_SHELL(s, host);
-    if (!s || s->dead || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
+    if (!s || s->dead || (!out && out_cap > 0u)) return 0u;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     pthread_mutex_lock(&s->mu);
-    if (s->ime_preedit_len > 0u) {
-        n = (uint64_t)ui_utf8_clamp((const uint8_t *)s->ime_preedit, s->ime_preedit_len, cap);
-        if (n > 0u) memcpy(out, s->ime_preedit, (size_t)n);
-        if (n < cap) out[n] = 0u;
-    }
+    uint64_t n = (uint64_t)ui_ime_buf_read(&s->ime_preedit, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
 #endif
@@ -2382,11 +2405,10 @@ uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 #if UI_LINUX_HAS_TEXT_INPUT
     BORROW_SHELL(s, host);
-    if (!s || s->dead || !out || out_cap == 0u) return 0u;
-    size_t cap = out_cap > (uint64_t)UI_IME_BUF_CAP ? (size_t)UI_IME_BUF_CAP : (size_t)out_cap;
-    uint64_t n = 0u;
+    if (!s || s->dead || (!out && out_cap > 0u)) return 0u;
+    size_t cap = out_cap > (uint64_t)SIZE_MAX ? SIZE_MAX : (size_t)out_cap;
     pthread_mutex_lock(&s->mu);
-    n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
+    uint64_t n = (uint64_t)ui_ime_commit_queue_pop(&s->ime_commits, out, cap);
     pthread_mutex_unlock(&s->mu);
     return n;
 #endif

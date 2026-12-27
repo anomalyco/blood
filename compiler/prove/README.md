@@ -35,7 +35,7 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   `buf<T>` (`str` uses `STR_NICHE_FIRST`; `PtrWidth.B32` disables capacity niches), and `vb_len_of`
   mints `str`, `[T]`, and `buf<T>` lengths as `[0, CAP_LIMIT - 1]`. Raw-part constructors and foreign
   slice ingress enforce this across LLVM 64-bit, Wasm 32-bit (`PtrWidth.B32`, adding tighter 32-bit
-  pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, comptime wire, and the BIR VM
+  pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, and the BIR VM
   (`compiler/eval/value/rt.blood` caps `RtBufFromParts`; `compiler/eval/interp.blood` rejects raw
   slice/string builders). Writable `Bytes`/`Vec` pointers passed to `extern` C callees are trusted to
   keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for non-empty static buffers);
@@ -50,9 +50,14 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   wrapping ops even when proved in `0..bits`; only their abstract transfer uses `ShlInRange` /
   `ShrInRange` semantics (masking by `bits - 1` agrees only there). Unproved binary wrapping ops stay
   wrapping and yield a fresh register. `uspan_cmp_bound` returns `None` when empty,
-  when `other` is inverted, or on `CmpOp.Ne`: `compiler/check/cfg_passes/range.blood` skips `Ne`
-  and maps `None` to `range_empty_span()`, while `compiler/check/sig/law.blood` yields
-  `SigLawClause.Unread`.
+  when `other` is inverted, or on `CmpOp.Ne`: both callers handle `Ne` before calling it.
+  `cfg_range_compare_now` in `compiler/check/cfg_passes/range.blood` handles `CmpOp.Ne` for a
+  singleton `other` (emitting `range_empty_span()` when `whole == [k, k]`, trimming a matching
+  endpoint when `whole.lo < whole.hi`, and leaving other spans unchanged) and maps `None` to
+  `range_empty_span()` only for the remaining comparisons. `law_compare` in
+  `compiler/check/sig/law.blood` trims a matching `domain` endpoint for `BinOp.Ne` when
+  `domain.hi > domain.lo` and otherwise returns `None`, which `law_clauses_into` records as
+  `SigLawClause.Unread` (along with `None` from `uspan_cmp_bound`).
 
 ## Code the prover can follow
 
