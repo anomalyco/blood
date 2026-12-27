@@ -4,7 +4,7 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 
 ## Files
 
-- `package.blood` — package manifest (no `ffi:` block; depends on `ui` and `ui.tokens`)
+- `package.blood` - package manifest (no `ffi:` block; depends on `ui`, `ui.doc`, and `ui.tokens`)
 - `android.blood` — `Surface<Msg>`, `Insets`, `route`, `cancel`, `visible`, `frame`, and `requests`
 - `AndroidApp.h` — C23 ABI contract exported by a Blood app `cdylib` (opaque generational handles, wire event kinds, request bits, and trap helpers)
 - `android_tests.blood` — pure unit tests
@@ -409,7 +409,10 @@ Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
 - `SCROLL_FORWARD` and `SCROLL_BACKWARD`: call `surface.scroll_page(ev)`.
 - `SET_TEXT`: apply the UTF-8 payload to the matching editable model with
   `Editor.set`, then invalidate the scene.
-- `LONG_CLICK` and `CUSTOM`: dispatch the UTF-8 action name for that id.
+- `LONG_CLICK`, `CUSTOM`, `EXPAND`, `COLLAPSE`, and `DISMISS`: dispatch the
+  UTF-8 action label for that id.
+- `SET_PROGRESS`: parse the UTF-8 float string payload (from `Float.toString`)
+  for an adjustable range or slider node.
 
 Check that the action is still allowed in the current screen before applying
 it. Use a blocking overlay container for a modal sheet so only its contents
