@@ -17,7 +17,7 @@
 #   - build the sealed std-store with the new compiler (blood build --std-store);
 #   - build Release bdev.main (blood-dev) with the new compiler in a minimal workspace and separate
 #     store using the same AlmaLinux 8 sysroot wrapper, and strip it;
-#   - package the flat layout blood + blood-dev + std-store/ + share/ (0755 directories, 0644 files) +
+#   - package the flat layout blood + blood-dev + std-store/ (0755 dirs, 0444/0555 files) + share/ (0755 dirs, 0644 files) +
 #     LICENSE + README.md + THIRD-PARTY-NOTICES.md + UNICODE-LICENSE.txt into blood-<version>-<target>.tar.gz (sorted members, 0/0 owners,
 #     pax timestamps, gzip -n);
 #   - gate the archive with blood-dev release-check --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
@@ -1006,9 +1006,10 @@ if find "$stage/std-store" \( -name '.blood-tmp-*' -o -name '*.pdb' \) -print | 
 fi
 store_files=$(find "$stage/std-store" -type f | wc -l | tr -d ' ')
 [ "$store_files" -gt 0 ] || die "std-store is empty"
-# The seal leaves std-store files read-only; ship them user-writable (0755 directories, 0644
-# files) so an unpacked release is removed with plain rm -rf. The K2 seal binds bytes, not modes.
-chmod -R u+rwX,go+rX,go-w "$stage/std-store" || die "cannot normalize std-store modes"
+# Ship 0444/0555 read-only files inside 0755 directories so the K2 table-stat memo sees zero
+# writable bits while plain rm -rf still removes an unpacked release.
+find -P "$stage/std-store" -type d -exec chmod 0755 {} + && \
+    find -P "$stage/std-store" -type f -exec chmod a=rX {} + || die "cannot normalize std-store modes"
 
 bdev_src=$work/bdev-src
 mkdir -p "$bdev_src/pkg" "$bdev_src/apps" || die "cannot create blood-dev staging workspace"

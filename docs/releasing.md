@@ -107,7 +107,7 @@ it.
 - The compiler trusts the bundled proof of `std` by its file times; if those are lost, a user's first check
   verifies `std` again. Tar archives keep them with the pax format, and the Windows ZIP lists them in
   `.blood-proof-mtimes`. `tools/check-packaged-std.sh` tests this in an empty home directory.
-- Keep an installed `std-store/` read-only. To delete one, run `chmod -R u+rwX` on it first.
+- Linux and macOS archives ship `std-store/` with `0444`/`0555` files inside `0755` directories, keeping files read-only for the compiler's table-stat memo while letting plain `rm -rf` remove them.
 - The compiler pinned in `.github/release/seed.json` builds the new one from only the packages in
   `tools/bootstrap-members.txt`, so other packages can't break that step. The archive and its checks also
   use `apps/bdev`, `pkg/tar`, `pkg/toml` and `pkg/tls`, so those four can still stop a release.
