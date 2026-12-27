@@ -8,7 +8,7 @@
 |---|---|
 | `untyped_literal` | Annotate/suffix: `let x: u64 = 5`, `5u64`. |
 | `unbound_name`, `dot_call` | Check spelling. Use `.Some(x)`/`.None` for values. |
-| `syntax_error` | No `/* */`; use `//`/`///`. `region`/`recur` are keywords: use `r#region`. Parenthesize `{ .. }` values and closures in `if`/`while`/`for`/`match` headers. |
+| `syntax_error` | No `/* */`; use `//`/`///`. `region`/`recur`/`test` are keywords: use `r#region`. Parenthesize `{ .. }` values and closures in `if`/`while`/`for`/`match` headers. |
 | `loop_arity_mismatch`, `infinite_loop_without_type` | `continue(..)` passes all state; `loop` needs `break`/`return`, or use `while true { .. }`. |
 | `moved_read_param`, `region_escape_return` | Read params need `move`/clone; views cannot outlive `provide { std.mem.Arena }`. |
 | `totality_violation` | `requires a < b` on `K: Ord`: `check` reads the trait's signature; `build`/`run`/`test` prove that the concrete method ends and has no effects. |

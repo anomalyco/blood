@@ -128,7 +128,7 @@ The `ui` library draws native windows on the GPU and includes controls, layout, 
 
 <img src="docs/assets/ui.png" alt="A release checklist app with four switches, a progress bar and a Publish button" width="400">
 
-This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 64 lines.
+This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 59 lines.
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>

@@ -109,7 +109,6 @@ Package {
         Dep { name: "audio.sfx", source: .Path { path: "../audio/sfx" } },
     ]
     ffi: Ffi { symbols: ["open_surface", "close_surface", "step_surface", "edit_surface", "read_surface_*", "beat_voice_frames", "render_beat_voice"] }
-    batches: [Batch { name: "preview", include: ["pkg/preview/*.blood"] }]
 }
 EOF
   # Qualify the message type in the generic preview exports. Leave the app intact.

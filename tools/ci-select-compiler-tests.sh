@@ -61,7 +61,6 @@ usage() { awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "$0";
 die() { printf 'tools/ci-select-compiler-tests.sh: %s\n' "$*" >&2; exit 2; }
 is_test_file() {
   case $1 in
-    compiler/eval/interp_test.blood) return 1 ;;
     *_tests.blood|*_test.blood|*_spec.blood|*/tests.blood|*_tests.blood\"|*_test.blood\"|*_spec.blood\"|*/tests.blood\") return 0 ;;
     *) return 1 ;;
   esac
@@ -567,9 +566,12 @@ pick_std_tests_prefix() {
   printf '%s\n' "$1" >> "$tmp/std_pfx"
 }
 
+# Match U+1FA78 alias paths (raw and core.quotePath=true octal) so they fall through to the
+# unsupported-character refusal below instead of being skipped as non-Blood files.
+alias_ext=$(printf '.\360\237\251\270')
 while IFS= read -r f; do
   case $f in
-    *.blood|*.blood\") ;;
+    *.blood|*.blood\"|*"$alias_ext"|*"$alias_ext"\"|*'.\360\237\251\270"') ;;
     *) continue ;;
   esac
   case $f in
@@ -609,6 +611,13 @@ while IFS= read -r f; do
     std/meta/builder.blood) pick "compiler/eval/interp_host_tests.blood" ;;
     pkg/tls/*) printf 'pkg/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
     pkg/http/tls/*) printf 'pkg/http/tls/\n' >> "$tmp/prefixes"; expanded=1 ;;
+    compiler/own/types/placement.blood)
+      printf 'compiler/own/\n' >> "$tmp/prefixes"
+      expanded=1
+      pick "compiler/cfg/emit_bir_lendable_tests.blood"
+      pick "compiler/check/call_tests.blood"
+      pick "compiler/check/sig_node_tests.blood"
+      ;;
     compiler/own/*) printf 'compiler/own/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/prove/*) printf 'compiler/prove/\n' >> "$tmp/prefixes"; expanded=1 ;;
     compiler/drive/session/resident.blood) pick "compiler/drive/daemon/state_tests.blood"; pick "compiler/drive/daemon/daemon_tests.blood" ;;
@@ -623,6 +632,7 @@ while IFS= read -r f; do
     compiler/drive/test_run/replay.blood) pick "compiler/drive/qv2/staged_tests.blood"; pick "compiler/drive/test_run/concurrent_tests.blood"; pick "compiler/drive/test_run/verdicts_tests.blood" ;;
     compiler/drive/cli_guide.blood) pick "compiler/drive/cli/eval_dx_tests.blood"; pick "compiler/drive/cli/new_tests.blood"; pick "compiler/drive/cli_tests.blood"; pick "compiler/drive/read/query_tests.blood"; pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/drive/guide_data.blood) pick "compiler/drive/cli_parse_tests.blood"; pick "compiler/drive/cli_tests.blood" ;;
+    compiler/drive/packages/catalog_data.blood) pick "compiler/drive/packages/search_tests.blood" ;;
     compiler/drive/scalpel_cli.blood|compiler/drive/terminal.blood|compiler/drive/cli/views.blood|compiler/drive/test_run/receipt.blood|compiler/drive/packages/cli/authority.blood|compiler/drive/lint/cache.blood|compiler/drive/qv2/evidence.blood) pick "compiler/drive/scalpel_tests.blood" ;;
     compiler/drive/lint/select.blood) pick "compiler/lint/text_push_tests.blood" ;;
     # link_exec_tests.blood exercises link_objects_with end-to-end across direct_ld, musl,
@@ -712,6 +722,12 @@ while IFS= read -r f; do
         pick "compiler/cfg/lower_bir_bounds_tests.blood"
       fi
       ;;
+    compiler/cfg/place_overlap.blood)
+      pick "compiler/lint/perf_rules_tests.blood"
+      pick "compiler/own/place_overlap_tests.blood"
+      pick "compiler/own/plan_hole_tests.blood"
+      pick "compiler/own/plan_tests.blood"
+      ;;
     compiler/dev/worker.blood) pick "compiler/dev/channel_tests.blood"; pick "compiler/dev/cases_tests.blood" ;;
     compiler/dev/cases.blood) pick "compiler/dev/channel_tests.blood" ;;
     compiler/diag/render/highlight.blood|compiler/diag/render/human.blood|compiler/diag/render/human_views.blood) pick "compiler/diag/scalpel_tests.blood" ;;
@@ -730,17 +746,19 @@ while IFS= read -r f; do
     # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
     compiler/eval/value.blood|compiler/eval/value/*.blood)
       if ! is_test_file "$f"; then
-        for _et in audit_soundness_vm budget buf_write derive_meta interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_view vm_fibers; do
+        for _et in audit_soundness_vm budget buf_write derive_meta interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_str value_view vm_fibers; do
           pick "compiler/eval/${_et}_tests.blood"
         done
         pick "compiler/eval/value/clone_tests.blood"
+        pick "compiler/drive/vm_chars_const_e2e_tests.blood"
       fi
       ;;
     compiler/eval/interp_seq.blood)
-      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc vm_exec; do
+      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc value_str vm_exec; do
         pick "compiler/eval/${_et}_tests.blood"
       done
       pick "compiler/eval/value/clone_tests.blood"
+      pick "compiler/drive/vm_chars_const_e2e_tests.blood"
       ;;
     compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood"; pick "compiler/eval/interp_rt_cells_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
     compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
@@ -791,6 +809,15 @@ while IFS= read -r f; do
     compiler/llvm/ir/unit_consts.blood) pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood" ;;
     compiler/llvm/llvm_rt_prelude.blood|compiler/llvm/runtime/trap_sites.blood) pick "compiler/llvm/llvm_traps_tests.blood"; pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/runtime/sigs.blood|compiler/llvm/runtime/needs.blood) pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/codegen/runtime_sigs.blood)
+      pick "compiler/check/sig_node_tests.blood"
+      pick "compiler/llvm/ffi_callback_tests.blood"
+      pick "compiler/llvm/llvm_r2_ssot_tests.blood"
+      pick "compiler/llvm/llvm_rt_sigs_tests.blood"
+      pick "compiler/llvm/llvm_sanitizer_tests.blood"
+      pick "compiler/llvm/llvm_unit_tests.blood"
+      pick "compiler/resolve/items_more_tests.blood"
+      ;;
     compiler/bir/layout_hash.blood|compiler/bir/layout_hash/*)
       if ! is_test_file "$f"; then
         pick "compiler/bir/symbol_id_tests.blood"
@@ -999,6 +1026,9 @@ while IFS= read -r cf; do
       ;;
     std/rt/buf.blood|compiler/codegen/sites.blood|compiler/llvm/runtime/trap_sites.blood)
       pick "std/rt/io_tests.blood"
+      ;;
+    std/rt/sync.blood)
+      pick "std/rt/inj_grow_tests.blood"
       ;;
     compiler/llvm/llvm_unit_rt.blood)
       pick "compiler/llvm/llvm_preamble_tests.blood"

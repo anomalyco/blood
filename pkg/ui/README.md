@@ -266,7 +266,9 @@ test "clicking Add counts up" {
   `v.on_key(.Backspace, ui.Mods {}, msg)` guarded by `if query.is_empty()` for a scope chip).
 - `v.key` matches modifiers exactly. On Linux and Windows, Ctrl maps to `cmd` and Super or the Windows key maps to `ctrl`.
 - On the desktop (macOS, X11, Wayland, and Windows), left, right, and middle mouse buttons reach
-  `v.on_input` and `v.on_input_masked`, and right-button presses also reach `v.on_right_click`;
+  `v.on_input` and `v.on_input_masked`, and right-button presses also reach a reachable
+  `v.on_right_click` when no covering `v.on_input` or `v.on_input_masked` claims `.Down` with
+  `.Send` or `.Take`;
   built-in controls and text fields act only on the left button, and extra buttons beyond middle
   are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
