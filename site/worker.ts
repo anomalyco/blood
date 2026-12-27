@@ -1,12 +1,21 @@
-type Env = {
+import { starResponse, type ExecutionContext, type StarSource } from "./stars"
+
+type Env = StarSource & {
   ASSETS: { fetch(request: Request): Promise<Response> }
-  CANONICAL_HOST: string
   ANY_HOST?: string
 }
 
 const INSTALL_SCRIPTS: Record<string, string> = {
   "/install.sh": "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh",
   "/install.ps1": "https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1",
+}
+
+const TOOL_REDIRECTS: Record<string, string> = {
+  "/bgrep": "https://github.com/anomalyco/blood/tree/dev/apps/bgrep",
+  "/bfd": "https://github.com/anomalyco/blood/tree/dev/apps/bfd",
+  "/bdu": "https://github.com/anomalyco/blood/tree/dev/apps/bdu",
+  "/bjq": "https://github.com/anomalyco/blood/tree/dev/apps/bjq",
+  "/bawk": "https://github.com/anomalyco/blood/tree/dev/apps/bawk2",
 }
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -43,12 +52,25 @@ function redirectToCanonical(url: URL, host: string): Response {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
 
     if (!env.ANY_HOST && (url.hostname !== env.CANONICAL_HOST || url.protocol !== "https:")) {
       return redirectToCanonical(url, env.CANONICAL_HOST)
     }
+
+    const normalizedPath = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname
+    const toolTarget = TOOL_REDIRECTS[normalizedPath]
+    if (toolTarget) {
+      return Response.redirect(toolTarget, 301)
+    }
+
+    if (normalizedPath === "/changelog" && url.pathname !== "/changelog") {
+      const next = new URL(url.toString())
+      next.pathname = "/changelog"
+      return Response.redirect(next.toString(), 301)
+    }
+    if (url.pathname === "/api/stars") return starResponse(request, env, ctx)
 
     const upstream = INSTALL_SCRIPTS[url.pathname]
     if (upstream && (request.method === "GET" || request.method === "HEAD")) {
