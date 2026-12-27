@@ -4363,25 +4363,30 @@ commit_all r_ir_derive edit-other
 check_select r_ir_derive "compiler/ir/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
 EOF
 
-init_repo r_ir_ty_place
-put_file r_ir_ty_place compiler/ir/ty_place.blood 'fn p() -> u32 { 1 }'
-put_file r_ir_ty_place compiler/ir/other.blood 'fn o() -> u32 { 1 }'
-put_file r_ir_ty_place compiler/cfg/emit_bir_lendable_tests.blood 'test "l" {}'
-put_file r_ir_ty_place compiler/check/call_tests.blood 'test "c" {}'
-put_file r_ir_ty_place compiler/check/sig_node_tests.blood 'test "s" {}'
-commit_all r_ir_ty_place base
+init_repo r_own_placement
+put_file r_own_placement compiler/own/types/placement.blood 'fn p() -> u32 { 1 }'
+put_file r_own_placement compiler/own/types/other.blood 'fn o() -> u32 { 1 }'
+put_file r_own_placement compiler/own/own_tests.blood 'test "o" {}'
+put_file r_own_placement compiler/cfg/emit_bir_lendable_tests.blood 'test "l" {}'
+put_file r_own_placement compiler/check/call_tests.blood 'test "c" {}'
+put_file r_own_placement compiler/check/sig_node_tests.blood 'test "s" {}'
+commit_all r_own_placement base
 
-put_file r_ir_ty_place compiler/ir/ty_place.blood 'fn p() -> u32 { 2 }'
-commit_all r_ir_ty_place edit-ty-place
-check_select r_ir_ty_place "compiler/ir/ty_place.blood selects callers" HEAD~1 HEAD 0 <<'EOF'
+put_file r_own_placement compiler/own/types/placement.blood 'fn p() -> u32 { 2 }'
+commit_all r_own_placement edit-placement
+check_select r_own_placement "compiler/own/types/placement.blood selects own and callers" \
+  HEAD~1 HEAD 0 <<'EOF'
 compiler/cfg/emit_bir_lendable_tests.blood
 compiler/check/call_tests.blood
 compiler/check/sig_node_tests.blood
+compiler/own/own_tests.blood
 EOF
 
-put_file r_ir_ty_place compiler/ir/other.blood 'fn o() -> u32 { 2 }'
-commit_all r_ir_ty_place edit-other
-check_select r_ir_ty_place "compiler/ir/other.blood selects nothing" HEAD~1 HEAD 0 <<'EOF'
+put_file r_own_placement compiler/own/types/other.blood 'fn o() -> u32 { 2 }'
+commit_all r_own_placement edit-other
+check_select r_own_placement "compiler/own/types/other.blood selects only own_tests" \
+  HEAD~1 HEAD 0 <<'EOF'
+compiler/own/own_tests.blood
 EOF
 
 init_repo r_walk_intrinsics
