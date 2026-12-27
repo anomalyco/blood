@@ -20,7 +20,7 @@
 #   - package the flat layout blood + blood-dev + std-store/ + share/ (0755 directories, 0644 files) +
 #     LICENSE + README.md + THIRD-PARTY-NOTICES.md + UNICODE-LICENSE.txt into blood-<version>-<target>.tar.gz (sorted members, 0/0 owners,
 #     pax timestamps, gzip -n);
-#   - gate the archive with tools/check-release-tarball.sh --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
+#   - gate the archive with blood-dev release-check --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
 #     source for the numeric GLIBC ceiling, DT_RELR/GLIBC_ABI_DT_RELR rejection and fail-closed
 #     dynamic-ELF version checks on both blood and blood-dev;
 #   - write SHA256SUMS.txt and smoke-run the extracted blood and blood-dev.
@@ -28,7 +28,7 @@
 # Environment:
 #   BLOOD_CLANG        clang to use (default: clang); needs ld.bfd for native non-LTO (or ld.lld for ThinLTO or linux-arm64 cross builds).
 #   BLOOD_RELEASE_LTO  'off' (default) or 'thin' (links via ld.lld; emits x86-64-v3 note on native linux-x86_64 only).
-#   BLOOD_RELEASE_PGO  '0' (default) or '1' (instrument, train on staged check ., rebuild;
+#   BLOOD_RELEASE_PGO  '0' (default) or '1' (instrument, train on staged check/show/map/lint/emit-ir/test/lsp, rebuild;
 #                      needs llvm-profdata and clang's libclang_rt.profile runtime; unsupported on linux-arm64 cross builds).
 #   BLOOD_RELEASE_PROFDATA  optional pre-recorded merged .profdata file to reuse when BLOOD_RELEASE_PGO=1,
 #                      skipping instrumented training.
@@ -286,7 +286,7 @@ fi
 
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd) || die "cannot locate the repository root"
 version_file=$root/compiler/ir/version.blood
-for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/check-release-tarball.sh tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
+for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
     [ -f "$root/$f" ] || die "missing $f"
 done
 for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh; do
@@ -462,6 +462,9 @@ if [ "$release_pgo" = 1 ]; then
 fi
 need readlink "install coreutils"
 need mktemp "install coreutils"
+if [ "$release_pgo" = 1 ] && [ -z "$profdata_in" ]; then
+    need timeout "install coreutils"
+fi
 if command -v sha256sum >/dev/null 2>&1; then
     sha256=sha256sum
 elif command -v shasum >/dev/null 2>&1; then
@@ -616,6 +619,11 @@ if [ -n "${BLOOD_RELEASE_TARGET:-}" ]; then
 fi
 if [ "$compile" = 1 ]; then
   exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" "$@"
+fi
+# Emit a deterministic NT_GNU_BUILD_ID on executables (overriding -Wl,--build-id=none) so
+# compiler image identity survives patchelf and strip without breaking B2 == B3 determinism.
+if [ "$shared" = 0 ]; then
+  set -- "$@" -Wl,--build-id=sha1
 fi
 if [ "${BLOOD_RELEASE_USE_LLD:-0}" = 1 ]; then
   n=$#; i=0
@@ -832,11 +840,44 @@ elif [ "$release_pgo" = 1 ]; then
         [ -e "$work/logs/cc-flags/lto-thin" ] || die "BLOOD_LTO=thin did not reach the compiler wrapper during PGO-generate"
     fi
 
-    printf '%s\n' '  pgo-train  blood-pgo-gen check . on staged workspace'
+    printf '%s\n' '  pgo-train  blood-pgo-gen check/show/map/lint/emit-ir/test/lsp on staged workspace'
+    # Note: POSIX sh ignores `set -e` inside an `if ! ( ... )` condition, so every
+    # step exits explicitly on failure via `|| exit $?`.
     if ! (
         unset BLOOD_LTO BLOOD_NO_LTO BLOOD_PGO_GENERATE BLOOD_PGO_USE 2>/dev/null || true
         export LLVM_PROFILE_FILE="$work/profraw/blood-%p-%m.profraw"
-        exec "$work/bin/blood-pgo-gen" --db "$work/train-db" check .
+        _gen="$work/bin/blood-pgo-gen"
+        _tdb="$work/train-db"
+        _ir="$work/tmp/pgo-train-ir"
+        _step() {
+            _lbl=$1; shift
+            printf '== pgo-train: %s ==\n' "$_lbl" >&2
+            "$@" || exit $?
+        }
+        _lsp_msg() {
+            _len=$(printf '%s' "$1" | wc -c | tr -d ' ')
+            printf 'Content-Length: %s\r\n\r\n%s' "$_len" "$1"
+        }
+        # Keep $work/src strictly read-only: the PGO-use build below reuses it.
+        _step "check ." "$_gen" --db "$_tdb" check .
+        _step "show --sig --docs" "$_gen" --db "$_tdb" --frozen show --sig --docs blood.drive.main >/dev/null
+        _step "show --callers" "$_gen" --db "$_tdb" --frozen show --callers --kind all blood.cfg.Cfg >/dev/null
+        _step "show --expanded" "$_gen" --db "$_tdb" --frozen show --expanded blood.cfg.Cfg >/dev/null
+        _step "map compiler/cfg" "$_gen" --db "$_tdb" --frozen map --sig --deps --hotspots compiler/cfg/ >/dev/null
+        _step "lint compiler/cfg" "$_gen" --db "$_tdb" --frozen lint compiler/cfg/ >/dev/null
+        rm -rf "$_ir" || exit $?
+        _step "build --emit ir" "$_gen" --db "$_tdb" --frozen build --emit ir blood.drive.main -o "$_ir"
+        rm -rf "$_ir" || exit $?
+        _step "test array_eq_tests" "$_gen" --db "$_tdb" --frozen test compiler/cfg/array_eq_tests.blood
+        # `blood lsp` does not accept --frozen; run a minimal stdio handshake (no edits).
+        printf '== pgo-train: lsp handshake ==\n' >&2
+        _root_uri=$(printf 'file://%s' "$work/src" | sed 's/\\/\\\\/g; s/"/\\"/g') || exit $?
+        {
+            _lsp_msg "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"$_root_uri\",\"capabilities\":{}}}"
+            _lsp_msg '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+            _lsp_msg '{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}'
+            _lsp_msg '{"jsonrpc":"2.0","method":"exit","params":null}'
+        } | timeout 60 "$_gen" --db "$_tdb" lsp --stdio >/dev/null || exit $?
     ) > "$work/logs/pgo-train.log" 2>&1; then
         tail -n 40 "$work/logs/pgo-train.log" >&2
         die "PGO training workload failed (log: $work/logs/pgo-train.log)"
@@ -889,7 +930,7 @@ if [ "$release_pgo" = 1 ]; then
         [ -e "$work/logs/cc-flags/lto-thin" ] || die "BLOOD_LTO=thin did not reach the compiler wrapper"
     fi
     chmod -R u+rwX "$work/train-db" "$work/profraw" 2>/dev/null || :
-    rm -rf "$work/bin/blood-pgo-gen" "$work/train-db" "$work/profraw" "$work/blood.profdata" "$work/home/.cache/blood/toolchain/pgo"
+    rm -rf "$work/bin/blood-pgo-gen" "$work/train-db" "$work/profraw" "$work/blood.profdata" "$work/tmp/pgo-train-ir" "$work/home/.cache/blood/toolchain/pgo"
 else
     printf '%s\n' '  build      seed builds Release blood.drive.main'
     if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/blood" off ""; then
@@ -925,6 +966,15 @@ if ! "$strip_cmd" --strip-all "$stage/blood" > "$work/logs/strip.log" 2>&1; then
     cat "$work/logs/strip.log" >&2
     die "strip failed on the built compiler"
 fi
+if ! readelf -n "$stage/blood" > "$work/logs/blood-notes.log" 2>&1; then
+    cat "$work/logs/blood-notes.log" >&2
+    die "readelf -n failed on stripped compiler"
+fi
+build_id_count=$(awk '/Build ID:/ { n++ } END { print n + 0 }' "$work/logs/blood-notes.log")
+[ "$build_id_count" -eq 1 ] || die "stripped compiler expected 1 NT_GNU_BUILD_ID, found $build_id_count"
+build_id=$(awk '/Build ID:/ { print $3; exit }' "$work/logs/blood-notes.log")
+[ -n "$build_id" ] || die "stripped compiler is missing NT_GNU_BUILD_ID"
+printf '  build-id   %s\n' "$build_id"
 blood_bytes=$(wc -c < "$stage/blood" | tr -d ' ')
 readelf -SW "$stage/blood" > "$work/tmp/blood.sects" 2>/dev/null || :
 blood_text_hex=$(awk '{ for (i = 1; i <= NF; i++) if ($i == ".text") { print $(i + 4); exit } }' "$work/tmp/blood.sects")
@@ -995,18 +1045,32 @@ printf '  blood-dev  %s\n' "$bdev_first"
 cp "$root/LICENSE" "$root/UNICODE-LICENSE.txt" "$root/THIRD-PARTY-NOTICES.md" "$stage/" || die "cannot stage release docs"
 chmod 0644 "$stage/LICENSE" "$stage/UNICODE-LICENSE.txt" "$stage/THIRD-PARTY-NOTICES.md"
 
+# gate_bdev is always built from this checkout's apps/bdev (never an externally supplied
+# BLOOD_HOST_BDEV, whose version is only prefix-checked and could omit newer gate checks).
+gate_bdev=$stage/blood-dev
 share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
-    if [ -n "$host_bdev" ]; then
-        share_bdev=$host_bdev
+    if [ -n "$host_blood" ]; then
+        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging and release-check'
+        if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
+            tail -n 40 "$work/logs/host-bdev-build.log" >&2
+            die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
+        fi
+        chmod 0755 "$work/bin/host-blood-dev"
+        gate_bdev=$work/bin/host-blood-dev
     else
-        share_bdev=$work/cc/run-bdev
-        cat > "$share_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"
+        gate_bdev=$work/cc/run-bdev
+        cat > "$gate_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"
 #!/bin/sh
 set -eu
 exec "$BLOOD_RELEASE_QEMU" -L "$BLOOD_RELEASE_RUN_SYSROOT" "$BLOOD_RELEASE_STAGE_BDEV" "$@"
 RUN_BDEV
-        chmod 0755 "$share_bdev"
+        chmod 0755 "$gate_bdev"
+    fi
+    if [ -n "$host_bdev" ]; then
+        share_bdev=$host_bdev
+    else
+        share_bdev=$gate_bdev
     fi
 fi
 set -- --stage --root "$root" --version "$version" --bdev "$share_bdev" \
@@ -1042,15 +1106,17 @@ gzip -n -9 -c "$work/archive.tar" > "$archive_tmp" || die "gzip failed on the re
 rm -f "$work/archive.tar"
 
 if [ "$cross" = 1 ]; then
-    printf '%s\n' "  gate       tools/check-release-tarball.sh --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
-    if ! sh "$root/tools/check-release-tarball.sh" --strict --name blood --target "$target" \
+    printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
+    if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
+        BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
+        "$gate_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" --aarch64-sysroot "$run_sysroot" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
     fi
 else
-    printf '%s\n' "  gate       tools/check-release-tarball.sh --strict --max-glibc $max_glibc"
-    if ! sh "$root/tools/check-release-tarball.sh" --strict --name blood --target "$target" \
+    printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc"
+    if ! "$gate_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
@@ -1060,7 +1126,7 @@ cat "$work/logs/gate.log"
 if grep -q '^skip ' "$work/logs/gate.log"; then
     die "the release gate skipped a check; --strict must inspect every asset"
 fi
-grep -q '^check-release-tarball: ok: 1 asset(s), 0 check(s) skipped$' "$work/logs/gate.log" ||
+grep -q '^blood-dev release-check: ok: 1 asset(s), 0 check(s) skipped$' "$work/logs/gate.log" ||
     die "the release gate did not report one clean asset (log: $work/logs/gate.log)"
 glibc_check=$(awk '/\[glibc\] max GLIBC/ { sub(/^.*\[glibc\] /, ""); print; exit }' "$work/logs/gate.log")
 [ -n "$glibc_check" ] || die "the release gate did not report the GLIBC ceiling"
