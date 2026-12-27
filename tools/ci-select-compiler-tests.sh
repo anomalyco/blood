@@ -744,17 +744,19 @@ while IFS= read -r f; do
     # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
     compiler/eval/value.blood|compiler/eval/value/*.blood)
       if ! is_test_file "$f"; then
-        for _et in audit_soundness_vm budget buf_write derive_meta interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_view vm_fibers; do
+        for _et in audit_soundness_vm budget buf_write derive_meta interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_str value_view vm_fibers; do
           pick "compiler/eval/${_et}_tests.blood"
         done
         pick "compiler/eval/value/clone_tests.blood"
+        pick "compiler/drive/vm_chars_const_e2e_tests.blood"
       fi
       ;;
     compiler/eval/interp_seq.blood)
-      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc vm_exec; do
+      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc value_str vm_exec; do
         pick "compiler/eval/${_et}_tests.blood"
       done
       pick "compiler/eval/value/clone_tests.blood"
+      pick "compiler/drive/vm_chars_const_e2e_tests.blood"
       ;;
     compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood"; pick "compiler/eval/interp_rt_cells_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
     compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
@@ -805,6 +807,15 @@ while IFS= read -r f; do
     compiler/llvm/ir/unit_consts.blood) pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood" ;;
     compiler/llvm/llvm_rt_prelude.blood|compiler/llvm/runtime/trap_sites.blood) pick "compiler/llvm/llvm_traps_tests.blood"; pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/runtime/sigs.blood|compiler/llvm/runtime/needs.blood) pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/codegen/runtime_sigs.blood)
+      pick "compiler/check/sig_node_tests.blood"
+      pick "compiler/llvm/ffi_callback_tests.blood"
+      pick "compiler/llvm/llvm_r2_ssot_tests.blood"
+      pick "compiler/llvm/llvm_rt_sigs_tests.blood"
+      pick "compiler/llvm/llvm_sanitizer_tests.blood"
+      pick "compiler/llvm/llvm_unit_tests.blood"
+      pick "compiler/resolve/items_more_tests.blood"
+      ;;
     compiler/bir/layout_hash.blood|compiler/bir/layout_hash/*)
       if ! is_test_file "$f"; then
         pick "compiler/bir/symbol_id_tests.blood"
@@ -1013,6 +1024,9 @@ while IFS= read -r cf; do
       ;;
     std/rt/buf.blood|compiler/codegen/sites.blood|compiler/llvm/runtime/trap_sites.blood)
       pick "std/rt/io_tests.blood"
+      ;;
+    std/rt/sync.blood)
+      pick "std/rt/inj_grow_tests.blood"
       ;;
     compiler/llvm/llvm_unit_rt.blood)
       pick "compiler/llvm/llvm_preamble_tests.blood"

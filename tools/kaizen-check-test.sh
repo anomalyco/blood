@@ -2426,25 +2426,41 @@ else
     cat "$out" >&2
 fi
 
-# Check #9b: no new Python shebangs or heredocs (allowlist ratchet-down).
+# Check #9b: no new Python shebangs, heredocs, inline -c, or .blood spawns (allowlist ratchet-down).
 new_repo
 mkdir -p "$repo/tools"
 cat > "$repo/tools/clean.sh" <<'SH'
 #!/bin/sh
 set -eu
 # python3 - <<'PY' (comment must not trigger)
+# python3 -c 'print(1)' (comment must not trigger)
+command -v python3 >/dev/null 2>&1 || true
 cat <<'EOF' | grep -q python3
 python3
 EOF
 printf 'ok\n'
 SH
-git -C "$repo" add tools/clean.sh
-expect_ok_grep "Check #9b passes on clean .sh script" "ok   no new Python shebangs or heredocs" --strict
+cat > "$repo/tools/clean.blood" <<'BLOOD_FIXTURE'
+// std.sys.command("python3")
+let lang: str = "python3"
+let langs = ["python", "rust", "blood"]
+let single = ["python"]
+let raw = cli.testing.raw_arg("python", [])
+let res = db.exec("python")
+let shebang: str = "#!/usr/bin/env python3"
+BLOOD_FIXTURE
+git -C "$repo" add tools/clean.sh tools/clean.blood
+expect_ok_grep "Check #9b passes on clean .sh and .blood files" "ok   no new Python invocations" --strict
 
 printf '#!/usr/bin/env python3\nprint("hi")\n' > "$repo/tools/sneaky"
 git -C "$repo" add tools/sneaky
 expect_fail_grep "Check #9b rejects extensionless #!/usr/bin/env python3 script" "tools/sneaky:1:#!/usr/bin/env python3"
 git -C "$repo" rm -qf tools/sneaky
+
+printf '#!/usr/bin/env python3\n' > "$repo/tools/sneaky.blood"
+git -C "$repo" add tools/sneaky.blood
+expect_fail_grep "Check #9b rejects line-1 Python shebang in .blood" "tools/sneaky.blood:1:#!/usr/bin/env python3" --strict
+git -C "$repo" rm -qf tools/sneaky.blood
 
 for _sb in \
     '#!/usr/bin/python' \
@@ -2454,7 +2470,7 @@ for _sb in \
     '#!/usr/bin/env -S python3 -u'; do
     printf '%s\n' "$_sb" > "$repo/tools/sneaky"
     git -C "$repo" add tools/sneaky
-    expect_fail_grep "Check #9b rejects shebang: $_sb" "new Python shebang or heredoc" --strict
+    expect_fail_grep "Check #9b rejects shebang: $_sb" "new Python invocation" --strict
     git -C "$repo" rm -qf tools/sneaky
 done
 
@@ -2473,26 +2489,57 @@ git -C "$repo" add tools/pipe.sh
 expect_fail_grep "Check #9b rejects .sh script piping heredoc into python3" "tools/pipe.sh:2:cat <<'PY' | python3" --strict
 git -C "$repo" rm -qf tools/pipe.sh
 
-# Excluded directories/extensions are ignored by Check #9b.
-mkdir -p "$repo/docs" "$repo/site" "$repo/bench/wasm/rust" "$repo/bench/1brc" "$repo/apps/blood-image/test"
+printf '#!/bin/sh\npython3 -c '\''print(1)'\''\n' > "$repo/tools/inline.sh"
+git -C "$repo" add tools/inline.sh
+expect_fail_grep "Check #9b rejects .sh script with inline python3 -c" "tools/inline.sh:2:python3 -c 'print(1)'" --strict
+git -C "$repo" rm -qf tools/inline.sh
+
+printf '#!/bin/sh\n/usr/bin/python3.12 -u -Bc"pass"\n' > "$repo/tools/inline2.sh"
+git -C "$repo" add tools/inline2.sh
+expect_fail_grep "Check #9b rejects combined short flags before -c" "tools/inline2.sh:2:/usr/bin/python3.12 -u -Bc\"pass\"" --strict
+git -C "$repo" rm -qf tools/inline2.sh
+
+for _bl in \
+    'let c = std.sys.command("python3")' \
+    'std.sys.exec_replace("/usr/bin/python3.12", argv, env)' \
+    'let c = std.sys.Command.win_shell("python3", "x")' \
+    'let p = Pty.spawn("python3", ["-c", "pass"], opts)' \
+    'let c = Command { program: "python3", args: [] }' \
+    'std.sys.arg(mut c, "python3")' \
+    'std.sys.ProcSys.spawn_attrs(mut pid, "python3", .None, .None, argv, env)' \
+    'let o = run_file(s, "python3", "p.py")' \
+    'let o = std.sys.run_argvs([["echo", "ok"], ["python3", "a.py"]], 2u64)' \
+    'let c = std.sys.argv_command(["/usr/bin/env", "FOO=1", "python3", "-c", "pass"])' \
+    'let a = ["/usr/bin/python3", "a.py"]' \
+    'let a = ["python3", "-c", "pass"]' \
+    'let c = std.sys.shell_command("python3 -c '\''print(1)'\''")'; do
+    printf '%s\n' "$_bl" > "$repo/tools/spawn.blood"
+    git -C "$repo" add tools/spawn.blood
+    expect_fail_grep "Check #9b rejects .blood spawn: $_bl" "tools/spawn.blood:1:" --strict
+    git -C "$repo" rm -qf tools/spawn.blood
+done
+
+# Excluded directories/paths are ignored by Check #9b.
+mkdir -p "$repo/docs" "$repo/site" "$repo/apps/bdev/kaizen" "$repo/bench/wasm/rust" "$repo/bench/1brc" "$repo/apps/blood-image/test"
 for _ex in \
     docs/ex.sh \
     site/ex.sh \
     notes.md \
-    sample.blood \
     tools/kaizen-check \
     tools/kaizen-check-test.sh \
+    apps/bdev/kaizen/python_guard.blood \
+    apps/bdev/kaizen/parity_tests.blood \
     bench/wasm/rust/ex.sh \
     bench/1brc/ex.sh \
     apps/blood-image/test/ex.sh; do
-    printf '#!/usr/bin/env python3\n' > "$repo/$_ex"
+    printf '#!/usr/bin/env python3\nstd.sys.command("python3")\n' > "$repo/$_ex"
     git -C "$repo" add "$_ex"
 done
-expect_ok_grep "Check #9b ignores excluded paths and extensions" "ok   no new Python shebangs or heredocs" --strict
+expect_ok_grep "Check #9b ignores excluded paths and extensions" "ok   no new Python invocations" --strict
 
-# Allowlist ratchet-down: exact 3 legacy interop files produce no stale warning; removing or cleaning one warns.
+# Allowlist ratchet-down: exact 5 legacy files produce no stale warning; removing or cleaning one warns.
 new_repo
-mkdir -p "$repo/apps/bmqtt/scripts" "$repo/tools/bsqlite-trust"
+mkdir -p "$repo/apps/bmqtt/scripts" "$repo/pkg/ui/terminal" "$repo/std/cli/complete" "$repo/tools/bsqlite-trust"
 for _al in \
     apps/bmqtt/scripts/test-interop.sh \
     apps/bmqtt/scripts/test-interop5.sh \
@@ -2500,18 +2547,21 @@ for _al in \
     printf '#!/bin/sh\npython3 - <<'\''PY'\''\npass\nPY\n' > "$repo/$_al"
     git -C "$repo" add "$_al"
 done
+printf 'let c = std.sys.command("python3")\n' > "$repo/pkg/ui/terminal/kitty_transfer_tests.blood"
+printf 'let out = run_file(s, "python3", "pty_check.py")\n' > "$repo/std/cli/complete/bash_tests.blood"
+git -C "$repo" add pkg/ui/terminal/kitty_transfer_tests.blood std/cli/complete/bash_tests.blood
 if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1) \
-    && grep -qF "ok   no new Python shebangs or heredocs (3 legacy file(s) allowlisted)" "$out" \
-    && ! grep -qF "warn stale Python shebang/heredoc allowlist" "$out"; then
-    ok "Check #9b allows exact 3 legacy files with no stale warning"
+    && grep -qF "ok   no new Python invocations (5 legacy file(s) allowlisted)" "$out" \
+    && ! grep -qF "warn stale Python invocation allowlist" "$out"; then
+    ok "Check #9b allows exact 5 legacy files with no stale warning"
 else
-    no "Check #9b exact 3 legacy files baseline mismatch"
+    no "Check #9b exact 5 legacy files baseline mismatch"
 fi
 
 printf '#!/bin/sh\necho migrated\n' > "$repo/apps/bmqtt/scripts/test-interop.sh"
 git -C "$repo" rm -qf apps/bmqtt/scripts/test-interop5.sh
 if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1) \
-    && grep -qF "warn stale Python shebang/heredoc allowlist (2 file(s))" "$out" \
+    && grep -qF "warn stale Python invocation allowlist (2 file(s))" "$out" \
     && grep -qF "apps/bmqtt/scripts/test-interop.sh (no longer matches;" "$out" \
     && grep -qF "apps/bmqtt/scripts/test-interop5.sh (missing;" "$out"; then
     ok "Check #9b warns non-fatally when allowlisted files are cleaned or removed"
