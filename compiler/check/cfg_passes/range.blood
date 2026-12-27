@@ -31,6 +31,14 @@ priv fn cfg_range_whole(env: Env, g: blood.cfg.Cfg, t: blood.TyId) -> RangeFact 
     cfg_range_type(env, g.types, t, blood.SlotPath { slots: [] }, 0)?
 }
 
+/// A read-only pattern guard's view local paired with the arm-body local bound from the same
+/// place once the guard holds.
+@derive(Copy)
+priv struct GuardBindAlias {
+    priv view_local: u32
+    priv arm_local: u32
+}
+
 /// Each temp is evaluated at its definition, each block from the same seed facts.
 /// Use-site facts narrow local reads separately; a cached value never captures a caller's path.
 pub struct CfgRangeMemo {
@@ -39,6 +47,7 @@ pub struct CfgRangeMemo {
     active_values: Vec<bool>
     active_blocks: Vec<bool>
     seed: Vec<Fact>
+    priv guard_aliases: Map<u32, u32> = Map.new()
 }
 
 /// Result of querying a temp or operand without pushing a new frame onto the iterative work stack.
@@ -134,9 +143,16 @@ priv fn cfg_range_compare_now(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, memo
         }
     } else {
         let bound = law_from_uspan(blood.prove.uspan_cmp_bound(cop, law_to_uspan(other), whole.hi))
-        bound ?? range_empty_span()
+        match bound {
+            .Some(value) => range_meet(value, whole) ?? range_empty_span()
+            .None => range_empty_span()
+        }
     }
-    facts.push(Fact { local: blood.Ordinal.index(local).to_u32(), span })
+    let lid = blood.Ordinal.index(local).to_u32()
+    facts.push(Fact { local: lid, span })
+    if memo.guard_aliases.get_cloned(lid) is .Some(arm_local) {
+        facts.push(Fact { local: arm_local, span })
+    }
     .None
 }
 
@@ -462,18 +478,14 @@ priv fn cfg_range_eval(env: Env, g: blood.cfg.Cfg, ix: CfgPassIndex, temp: blood
     loop {
         let frame = stack.pop() ?? break
         let active = cfg_range_frame_active(frame)
-        try {
-            match move frame {
-                .Block { bb, pi, incoming } => cfg_range_step_block(g, ix, bb, pi, move incoming, mut memo, mut stack)
-                .Cond { temp: ct, truth, facts, depth } => cfg_range_step_cond(env, g, ix, ct, truth, move facts, depth, mut memo, mut stack)?
-                .Eval { temp: et, whole: ew, phase } => cfg_range_step_eval(env, g, ix, et, ew, move phase, mut memo, mut stack)?
-            }
-        } catch {
-            blood.Unsupported { feature, site, rule } => {
-                cfg_range_clear_active(mut memo, active)
-                for pending in stack { cfg_range_clear_active(mut memo, cfg_range_frame_active(pending)) }
-                fail blood.Unsupported { feature, site, rule }
-            }
+        errdefer {
+            cfg_range_clear_active(mut memo, active)
+            for i in 0..stack.len() { cfg_range_clear_active(mut memo, cfg_range_frame_active(stack[i])) }
+        }
+        match move frame {
+            .Block { bb, pi, incoming } => cfg_range_step_block(g, ix, bb, pi, move incoming, mut memo, mut stack)
+            .Cond { temp: ct, truth, facts, depth } => cfg_range_step_cond(env, g, ix, ct, truth, move facts, depth, mut memo, mut stack)?
+            .Eval { temp: et, whole: ew, phase } => cfg_range_step_eval(env, g, ix, et, ew, move phase, mut memo, mut stack)?
         }
     }
     memo.values[blood.Ordinal.index(temp)] ?? fail emit_malformed()
@@ -562,15 +574,40 @@ pub struct RefineKey { epoch: u64, patches: u64, types: u64, cur: u32 }
 
 pub struct RefineSnapshot {
     priv key: RefineKey
+    priv infer_epoch: u64 = 0
     priv graph: blood.cfg.Cfg
     priv index: CfgPassIndex
     priv memo: CfgRangeMemo
 }
 
+/// Seed exact spans for deferred bare integer literals whose type variable has already closed
+/// to an unsigned (or unsigned-refined) type before `elab_finalize` fills their gap.
+priv fn refine_seed_pending_lits(
+    s: State,
+    env: Env,
+    g: blood.cfg.Cfg,
+    ix: CfgPassIndex,
+    mut memo: CfgRangeMemo,
+) fails { blood.Unsupported } {
+    for pl in s.elab.lits {
+        if pl.body != s.cur { continue }
+        let .Int { high: 0, low: bits } = pl.lit else { continue }
+        let ti = blood.Ordinal.index(pl.gap.dst_temp)
+        if ti >= g.temps.rows.len() || ix.defs[ti] is .Some(_) { continue }
+        let .Span { span: whole } = cfg_range_whole(env, g, g.temps.rows[ti])? else { continue }
+        if bits >= whole.lo && bits <= whole.hi {
+            memo.values[ti] = .Some(.Span { span: IntSpan { lo: bits, hi: bits } })
+        }
+    }
+}
+
 pub fn state_refine_range(mut s: State, env: Env, temp: blood.cfg.TempId, expected: blood.TyId, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
     let key = RefineKey { epoch: s.b.epoch, patches: s.elab.patches.len(), types: s.b.g.types.nodes.len(), cur: s.cur }
-    if !(s.refine_cache is .Some(cached) && cached.key == key) {
-        s.refine_cache = .Some(refine_snapshot(s, env, key))
+    let infer_epoch = s.elab.inf.epoch
+    if !(s.refine_cache is .Some(cached) && cached.key == key && cached.infer_epoch == infer_epoch) {
+        let fresh = refine_snapshot(s, env, key)
+        refine_seed_pending_lits(s, env, fresh.graph, fresh.index, mut fresh.memo)?
+        s.refine_cache = .Some(move fresh)
     }
     let .Some(cache) = std.mem.take(mut s.refine_cache) else { fail missing(at, .Malformed) }
     let res = try {
@@ -589,6 +626,24 @@ pub fn state_refine_range(mut s: State, env: Env, temp: blood.cfg.TempId, expect
 /// Include settled dot-call receiver writes, mut call arguments and closure mutations in open bodies.
 priv fn refine_snapshot(s: State, env: Env, key: RefineKey) -> RefineSnapshot {
     let snapshot = s.b.snapshot()
+    if s.elab.inf.slots.len() != 0 {
+        for i in 0..snapshot.temps.rows.len() {
+            let cur = snapshot.temps.rows[i]
+            let peeled = state_peel_infer(s, cur)
+            if blood.Ordinal.index(peeled) != blood.Ordinal.index(cur) {
+                blood.put(mut snapshot.temps, blood.Ordinal.of(i), peeled) ?? ()
+            }
+        }
+        for i in 0..snapshot.places.rows.len() {
+            let cur = snapshot.places.rows[i].ty
+            let peeled = state_peel_infer(s, cur)
+            if blood.Ordinal.index(peeled) != blood.Ordinal.index(cur) {
+                let fixed = snapshot.places.rows[i].clone()
+                fixed.ty = peeled
+                blood.put(mut snapshot.places, blood.Ordinal.of(i), move fixed) ?? ()
+            }
+        }
+    }
     let ix = cfg_pass_index_with_source(snapshot, env.d, SourceDotMode.Live, s.elab.patches, false)
     for j in 0..s.bodies.len() {
         if j == s.cur.to_u64() { continue }
@@ -619,7 +674,14 @@ priv fn refine_snapshot(s: State, env: Env, key: RefineKey) -> RefineSnapshot {
         }
     }
     let memo = cfg_range_memo_new(snapshot, ix, [])
-    RefineSnapshot { key, graph: snapshot, index: ix, memo }
+    for alias in s.guard_aliases {
+        if !ix.written_locals.contains(blood.Ordinal.of(alias.view_local.to_u64()))
+            && !ix.written_locals.contains(blood.Ordinal.of(alias.arm_local.to_u64()))
+        {
+            memo.guard_aliases.insert(alias.view_local, alias.arm_local)
+        }
+    }
+    RefineSnapshot { key, infer_epoch: s.elab.inf.epoch, graph: snapshot, index: ix, memo }
 }
 
 priv fn refine_range_cfg_memo(
