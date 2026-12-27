@@ -257,8 +257,13 @@ pub struct ProducerPhaseProfile {
 
 /// Joint `Access` SCC ring counters (analytical breakdown, never added to `stage_ns` or
 /// `query_breakdown_ns`). `calls` counts rings; `members`, `accepted`, `refused`, and `fallbacks`
-/// all count members. `elapsed_ns` and `solve_ns` are leader wall time across solved, refused, and
-/// fallback attempts; `worker_elapsed_ns` is summed per-member lowering wall time (not thread CPU).
+/// all count members (on a `RingDemand` unwind before settlement, `calls`/`members` are already
+/// counted, so `accepted + refused + fallbacks` can be less than `members`). `elapsed_ns` and
+/// `solve_ns` sum per-ring-attempt wall time across coordinator attempts (solved, refused, and
+/// fallback) and accepted speculative `frontier_loans` batches (which may run concurrently across
+/// sibling sinks; rejected/fallback or unadmitted speculative batches are discarded and only their
+/// coordinator retry is counted). `worker_elapsed_ns` is summed per-member lowering wall time (not
+/// thread CPU) when `QueryRequest.profile` is enabled, or `0` when disabled.
 pub struct RingProfile {
     pub calls: u64 = 0
     pub members: u64 = 0
@@ -271,10 +276,14 @@ pub struct RingProfile {
     pub worker_elapsed_ns: u64 = 0
 }
 
-/// Mutually disjoint worker-elapsed (`monotonic_ns`, not thread CPU) sub-phase timings inside
-/// `Access` when detailed query profiling is enabled. Excluded from `stage_ns` and
-/// `query_breakdown_ns`; `bir_verify_ns` covers `infer_and_verify_unit` (inference + ownership
-/// verification) on `Access` units and is separate from `QueryProfile.proof_ns` (dep-proof replay).
+/// Mutually disjoint `monotonic_ns` (not thread CPU) sub-phase timings inside `Access` when
+/// detailed query profiling is enabled. Excluded from `stage_ns` and `query_breakdown_ns`.
+/// `bir_verify_ns` covers `infer_and_verify_unit` (inference + ownership verification) on `Access`
+/// units and is separate from `QueryProfile.proof_ns` (dep-proof replay). For joint SCC rings,
+/// `own_solve_ns` records the `solve_scc_sigs_with` caller's wall time rather than summed pool-lane
+/// time. Method-graph containers (`impl`/`layer`/`service`/`trait` default ops) and passes that
+/// exit early on a demand or pre-solve refusal are excluded; `plan_unit` sub-phase buckets are
+/// recorded on successful lowering only.
 @derive(Copy)
 pub struct AccessPhaseStats {
     pub sigs_splice_ns: u64 = 0
@@ -295,6 +304,18 @@ pub fn AccessPhaseStats.add(mut a: AccessPhaseStats, other: AccessPhaseStats) {
     a.emit_bir_ns = std.u64.saturating_add(a.emit_bir_ns, other.emit_bir_ns)
     a.bir_verify_ns = std.u64.saturating_add(a.bir_verify_ns, other.bir_verify_ns)
     a.write_exact_table_ns = std.u64.saturating_add(a.write_exact_table_ns, other.write_exact_table_ns)
+}
+
+/// All-or-nothing fold for optional sampled counters: combining an active sampled side with an
+/// active unsampled side yields `.None` (never a partial sum), while inactive marker-only sides
+/// (`fallback`, `seal_hits`, close counters) preserve the other side.
+priv fn merge_sampled_u64(a: Option<u64>, a_active: bool, b: Option<u64>, b_active: bool) -> Option<u64> {
+    if !a_active { return b }
+    if !b_active { return a }
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.u64.saturating_add(x, y))
+        _ => .None
+    }
 }
 
 priv fn add_opt_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -491,11 +512,15 @@ priv fn query_breakdown_ns(q: QueryProfile) -> u64 {
 /// skipping zero-time marker-only calls (`fallback`, standalone `seal_hits`, and close counters).
 pub fn RunProfile.add_query(mut p: RunProfile, q: QueryProfile) {
     if !is_on(p) { return }
-    if query_breakdown_ns(q) > 0u64 || q.leftover_ns > 0u64 || q.seal_misses > 0u64 {
+    let q_breakdown = query_breakdown_ns(q) > 0u64 || q.leftover_ns > 0u64 || q.seal_misses > 0u64
+    let prior_breakdown = p.query_breakdowns > 0u64
+    if q_breakdown {
         p.query_breakdowns = std.u64.saturating_add(p.query_breakdowns, 1u64)
     }
     let sum = q.clone()
     if p.query is .Some(prior) {
+        let q_wave = q_breakdown || q.producers > 0u64 || q.rings.calls > 0u64 || q.bir_verify_ns is .Some(_) || q.access_phases is .Some(_)
+        let prior_wave = prior_breakdown || prior.producers > 0u64 || prior.rings.calls > 0u64 || prior.bir_verify_ns is .Some(_) || prior.access_phases is .Some(_)
         sum.pool_ns = std.u64.saturating_add(sum.pool_ns, prior.pool_ns)
         sum.accept_ns = std.u64.saturating_add(sum.accept_ns, prior.accept_ns)
         sum.leftover_ns = std.u64.saturating_add(sum.leftover_ns, prior.leftover_ns)
@@ -526,7 +551,7 @@ pub fn RunProfile.add_query(mut p: RunProfile, q: QueryProfile) {
         sum.absent += prior.absent
         if prior.frontier_width > sum.frontier_width { sum.frontier_width = prior.frontier_width }
         sum.pack_ns = std.u64.saturating_add(sum.pack_ns, prior.pack_ns)
-        sum.bir_verify_ns = add_opt_u64(sum.bir_verify_ns, prior.bir_verify_ns)
+        sum.bir_verify_ns = merge_sampled_u64(sum.bir_verify_ns, q_wave, prior.bir_verify_ns, prior_wave)
         for i in 0..PRODUCER_PHASE_COUNT {
             let cur = sum.producer_phases[i]
             let prev = prior.producer_phases[i]
@@ -547,15 +572,19 @@ pub fn RunProfile.add_query(mut p: RunProfile, q: QueryProfile) {
         sum.rings.elapsed_ns = std.u64.saturating_add(sum.rings.elapsed_ns, prior.rings.elapsed_ns)
         sum.rings.solve_ns = std.u64.saturating_add(sum.rings.solve_ns, prior.rings.solve_ns)
         sum.rings.worker_elapsed_ns = std.u64.saturating_add(sum.rings.worker_elapsed_ns, prior.rings.worker_elapsed_ns)
-        sum.access_phases = match (sum.access_phases, prior.access_phases) {
-            (.Some(a), .Some(b)) => {
-                let merged = a
-                merged.add(b)
-                .Some(merged)
+        sum.access_phases = if !q_wave {
+            prior.access_phases
+        } else if !prior_wave {
+            sum.access_phases
+        } else {
+            match (sum.access_phases, prior.access_phases) {
+                (.Some(a), .Some(b)) => {
+                    let merged = a
+                    merged.add(b)
+                    .Some(merged)
+                }
+                _ => .None
             }
-            (.Some(a), .None) => .Some(a)
-            (.None, .Some(b)) => .Some(b)
-            (.None, .None) => .None
         }
     }
     p.query = .Some(move sum)
