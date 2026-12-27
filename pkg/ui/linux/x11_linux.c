@@ -1300,14 +1300,6 @@ static void x11_emit_mods(LinuxShell *s, uint32_t mods) {
     ui_linux_push(s, (HostEvent){ .kind = EV_MODS, .mods = mods, .t_ns = mono_ns() });
 }
 
-static uint32_t x11_translate_host_mods(LinuxShell *s, uint8_t raw_mods) {
-    if (s->xkb_st) {
-        xkb_state_update_mask(s->xkb_st, x11_state_mods(s, raw_mods), 0u, 0u, 0u, 0u, 0u);
-        return xkb_mods(s->xkb_st);
-    }
-    return x11_pointer_mods(s, raw_mods);
-}
-
 static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
     switch (detail) {
         case 1u: *out = UI_BUTTON_LEFT; return true;
@@ -1372,11 +1364,12 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 && (fe->mode == XCB_NOTIFY_MODE_NORMAL || fe->mode == XCB_NOTIFY_MODE_WHILE_GRABBED)
                 && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
                 bool was_focused = s->focused;
+                if (was_focused && type == XCB_FOCUS_OUT) {
+                    x11_emit_mods(s, 0u);
+                }
                 set_focus(s, type == XCB_FOCUS_IN);
-                if (was_focused && !s->focused) {
-                    s->x11_last_mods = 0u;
-                } else if (!was_focused && s->focused && s->x11_xkb_ev != 0u) {
-                    x11_emit_mods(s, x11_translate_host_mods(s, s->x11_xkb_raw_mods));
+                if (!was_focused && s->focused && s->x11_xkb_ev != 0u) {
+                    x11_emit_mods(s, x11_pointer_mods(s, s->x11_xkb_raw_mods));
                 }
             }
         } else if (type == XCB_MOTION_NOTIFY) {
@@ -1499,7 +1492,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 if ((s->x11_xkb_core_dev == 0u || sn.device_id == s->x11_xkb_core_dev)
                     && (sn.changed & X11_XKB_STATE_MOD_MASK) != 0u) {
                     s->x11_xkb_raw_mods = sn.mods;
-                    if (s->focused) x11_emit_mods(s, x11_translate_host_mods(s, sn.mods));
+                    if (s->focused) x11_emit_mods(s, x11_pointer_mods(s, sn.mods));
                 }
             }
         } else if (type == XCB_MAPPING_NOTIFY && !s->no_key) {
