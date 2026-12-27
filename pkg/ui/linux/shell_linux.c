@@ -678,7 +678,8 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
+        // Ctrl or Super chords emit the given keysym lowercased (key_down_repeat already resolves
+        // Shift-consumed level-1 keys to level 0; only X11 core_override passes it as pressed).
         uint32_t ch = xkb_keysym_to_utf32(sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
         if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
@@ -696,14 +697,20 @@ UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repe
     if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0u && (mods & MOD_SHIFT) != 0u
         && sym != XKB_KEY_NoSymbol && named_key_code(sym) == 0) {
         // Report the active layout's unshifted base key so Ctrl+Shift+] emits ']', not '}',
-        // matching macOS and Windows; keep level >= 2 (AltGr) and non-printable level-0.
+        // matching macOS (and Windows, except AZERTY VK 0..9 yields '1' vs '&' here).
+        // Require Shift to be consumed at level 1 so non-Shift level-2 types (such as
+        // grp:ctrl_space_toggle) stay intact; keep level >= 2 (AltGr) and non-printable level 0.
         // X11 core-override (xmodmap) calls key_down_sym_repeat directly and is unchanged.
         struct xkb_keymap *map = xkb_state_get_keymap(s->xkb_st);
         xkb_layout_index_t lay = map
             ? xkb_state_key_get_layout(s->xkb_st, key)
             : XKB_LAYOUT_INVALID;
-        if (lay != XKB_LAYOUT_INVALID
-            && xkb_state_key_get_level(s->xkb_st, key, lay) == 1u) {
+        xkb_mod_index_t shift = map
+            ? xkb_keymap_mod_get_index(map, XKB_MOD_NAME_SHIFT)
+            : XKB_MOD_INVALID;
+        if (lay != XKB_LAYOUT_INVALID && shift != XKB_MOD_INVALID
+            && xkb_state_key_get_level(s->xkb_st, key, lay) == 1u
+            && xkb_state_mod_index_is_consumed(s->xkb_st, key, shift) == 1) {
             const xkb_keysym_t *syms = NULL;
             if (xkb_keymap_key_get_syms_by_level(map, key, lay, 0u, &syms) == 1
                 && syms && syms[0] != XKB_KEY_NoSymbol) {
