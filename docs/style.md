@@ -84,7 +84,7 @@ Name a declaration belonging to one type `Owner.Companion` (one dot per level), 
 
 ### Service layer names
 
-Use dotted `Service.Impl` (both `UpperCamel`): `std.sys.Clock.Fixed`, `std.sys.Stdio.Null`, `std.sys.Dns.Memory`, `http.Client.Live`; wrappers use `S.Wrap`. Standard suffixes: `.Live` (real resources), `.Memory` (in-memory), `.None` (no-op default), `.Denied` (actively refuses, e.g. `std.sys.Caps.Denied`), `.TestControl` (test hook), `.Fixed`, `.Test`, `.Sim`, `.Null`, `.Empty`, `.Stub`, `.Retry`. Composite layers (`layer Name = { ... }`, like `std.sys.Host`) group layers; provide a single-service layer bare.
+Use dotted `Service.Impl` (both `UpperCamel`): `std.sys.Clock.Fixed`, `std.sys.Stdio.Null`, `std.sys.Dns.Memory`, `http.Client.Live`; wrappers use `S.Wrap`. Packages with one primary service and dedicated backend packages may use flat `Impl` to avoid redundant prefixes (`blas.Ref`, `blas.cblas.Live`, `http.tls.Live`, `sql.sqlite.Memory`); keep `Service.Impl` when the service name adds clarity (`lua.Host.Null`). Standard suffixes: `.Live` (real resources), `.Memory` (in-memory), `.None` (no-op default), `.Denied` (actively refuses, e.g. `std.sys.Caps.Denied`), `.TestControl` (test hook), `.Fixed`, `.Test`, `.Sim`, `.Null`, `.Empty`, `.Stub`, `.Retry`. Composite layers (`layer Name = { ... }`, like `std.sys.Host`) group layers; provide a single-service layer bare.
 
 ### Derive and attribute naming
 
