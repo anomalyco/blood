@@ -18,7 +18,7 @@ alongside focused subdirectories:
 | Math & numerics | `bigint/`, `math/` |
 | Compression, crypto & serialization | `bind/`, `bit/`, `compress/`, `crypto/` |
 | OS, host services & FFI | `cpu/`, `ffi/`, `io/`, `mem/`, `os/`, `path/`, `sys/` |
-| Concurrency, runtime & tooling | `cli/`, `hot/`, `meta/`, `perf/`, `rt/`, `sim/`, `sync/`, `test/`, `ws/` (compiler diagnostic and trace types) |
+| Concurrency, runtime & tooling | `cell/`, `cli/`, `hot/`, `meta/`, `perf/`, `rt/`, `sim/`, `sync/`, `test/`, `ws/` (compiler diagnostic and trace types) |
 
 ## Tests
 

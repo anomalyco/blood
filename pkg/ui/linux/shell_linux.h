@@ -34,14 +34,8 @@
 #include <wayland-client.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>
-#if !defined(UI_LINUX_HAS_XRANDR) && defined(__has_include)
-#  if __has_include(<xcb/randr.h>)
-#    define UI_LINUX_HAS_XRANDR 1
-#    include <xcb/randr.h>
-#  endif
-#endif
-#ifndef UI_LINUX_HAS_XRANDR
-#  define UI_LINUX_HAS_XRANDR 0
+#if UI_LINUX_HAS_XRANDR
+#  include <xcb/randr.h>
 #endif
 #include <xkbcommon/xkbcommon.h>
 #include <xkbcommon/xkbcommon-compose.h>
@@ -220,6 +214,8 @@ typedef struct LinuxShell {
     bool              x11_xkb_shifted_caps_only;
     uint8_t           x11_xkb_ev;
     uint8_t           x11_xkb_core_dev;
+    uint8_t           x11_xkb_raw_mods;
+    uint32_t          x11_last_mods;
     xcb_atom_t        xkb_rules_names;
     xcb_keysym_t     *x11_syms;
     uint8_t           x11_min_kc;

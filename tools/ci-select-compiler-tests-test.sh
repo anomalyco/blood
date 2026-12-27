@@ -4062,6 +4062,9 @@ put_file r55 std/sys_host_tests.blood 'test "sh" {}'
 put_file r55 std/json/schema.blood 'fn js() -> u32 { 1 }'
 put_file r55 std/json/schema_tests.blood 'test "js" {}'
 put_file r55 std/json/derive_runtime_tests.blood 'test "dr" {}'
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 1 }'
+put_file r55 std/sim/net_tests.blood 'test "sn" {}'
+put_file r55 std/sim/net_edge_tests.blood 'test "se" {}'
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 1 }'
 put_file r55 std/rt/buf_tests.blood 'test "rb" {}'
 put_file r55 std/rt/io_tests.blood 'test "io" {}'
@@ -4170,6 +4173,13 @@ std/json/derive_runtime_tests.blood
 std/json/schema_tests.blood
 EOF
 
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 2 }'
+commit_all r55 edit-std-sim-net
+check_select r55 "std/sim/net.blood selects net_tests and net_edge_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sim/net_edge_tests.blood
+std/sim/net_tests.blood
+EOF
+
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 2 }'
 commit_all r55 edit-std-rt-buf
 check_select r55 "std/rt/buf.blood selects buf_tests and io_tests" HEAD~1 HEAD 0 <<'EOF'
@@ -4200,6 +4210,9 @@ for _tf in   compiler/eval/interp_scalar_tests.blood   compiler/check/scalar_tes
 do
   put_file r56 "$_tf" 'test "t" {}'
 done
+put_file r56 compiler/lint/copy_rules.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/borrow_arg.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/extra_tests.blood 'test "t" {}'
 commit_all r56 base
 
 _r56_seq=0
@@ -4242,6 +4255,9 @@ compiler/llvm/variables.blood|compiler/llvm/llvm_metadata_tests.blood
 compiler/dev/worker.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
 compiler/dev/cases.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
 compiler/lint/types.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/borrow_arg.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/extra_tests.blood|compiler/lint/copy_rules/extra_tests.blood
 compiler/drive/lint/fix_plan.blood|compiler/lint/fixable_tests.blood
 compiler/drive/lint/run.blood|compiler/lint/fixable_tests.blood
 compiler/diag/render/human.blood|compiler/diag/scalpel_tests.blood
