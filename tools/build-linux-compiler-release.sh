@@ -44,7 +44,7 @@
 #                      needs addchdir_np for llvm-ar cwd and must not shadow host /bin/sh or clang).
 #   BLOOD_HOST_BLOOD   optional same-version host x86_64 blood binary used to cross-compile
 #                      blood-dev natively for linux-arm64 instead of running under qemu-aarch64.
-#   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary used for stage-compiler-share.sh and release-check
+#   BLOOD_HOST_BDEV    optional host x86_64 blood-dev binary passed to stage-compiler-share.sh
 #                      for linux-arm64 instead of running the aarch64 blood-dev under qemu-aarch64.
 #   SOURCE_DATE_EPOCH  mtime of every file: canonical decimal integer in 0..8589934591
 #                      (ustar mtime limit enforced by stage-compiler-share.sh; default: 0).
@@ -1009,26 +1009,32 @@ printf '  blood-dev  %s\n' "$bdev_first"
 cp "$root/LICENSE" "$root/UNICODE-LICENSE.txt" "$root/THIRD-PARTY-NOTICES.md" "$stage/" || die "cannot stage release docs"
 chmod 0644 "$stage/LICENSE" "$stage/UNICODE-LICENSE.txt" "$stage/THIRD-PARTY-NOTICES.md"
 
+# gate_bdev is always built from this checkout's apps/bdev (never an externally supplied
+# BLOOD_HOST_BDEV, whose version is only prefix-checked and could omit newer gate checks).
+gate_bdev=$stage/blood-dev
 share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
-    if [ -n "$host_bdev" ]; then
-        share_bdev=$host_bdev
-    elif [ -n "$host_blood" ]; then
+    if [ -n "$host_blood" ]; then
         printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging and release-check'
         if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
             tail -n 40 "$work/logs/host-bdev-build.log" >&2
             die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
         fi
         chmod 0755 "$work/bin/host-blood-dev"
-        share_bdev=$work/bin/host-blood-dev
+        gate_bdev=$work/bin/host-blood-dev
     else
-        share_bdev=$work/cc/run-bdev
-        cat > "$share_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"
+        gate_bdev=$work/cc/run-bdev
+        cat > "$gate_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"
 #!/bin/sh
 set -eu
 exec "$BLOOD_RELEASE_QEMU" -L "$BLOOD_RELEASE_RUN_SYSROOT" "$BLOOD_RELEASE_STAGE_BDEV" "$@"
 RUN_BDEV
-        chmod 0755 "$share_bdev"
+        chmod 0755 "$gate_bdev"
+    fi
+    if [ -n "$host_bdev" ]; then
+        share_bdev=$host_bdev
+    else
+        share_bdev=$gate_bdev
     fi
 fi
 set -- --stage --root "$root" --version "$version" --bdev "$share_bdev" \
@@ -1067,14 +1073,14 @@ if [ "$cross" = 1 ]; then
     printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
     if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
         BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
-        "$share_bdev" release-check --strict --name blood --target "$target" \
+        "$gate_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" --aarch64-sysroot "$run_sysroot" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
     fi
 else
     printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc"
-    if ! "$share_bdev" release-check --strict --name blood --target "$target" \
+    if ! "$gate_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
