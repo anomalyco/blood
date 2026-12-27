@@ -257,7 +257,7 @@ Inside one `provide { ... }`, the compiler topologically sorts distinct-service 
 
 `provide { std.sys.Host }` charges capabilities lazily per stateless member actually demanded in the body (covering Fs, Clock, Process, Net, Unix, Dns, Poll, Signals, Env, Stdio, Tty, Random and TlsRoots, but not `std.os.Libc` or `std.tasks.*`). Prefer the narrowest `std.sys.*` service a function actually uses.
 
-Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.Http.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
+Name ordinary layers `Service.Impl` (both `UpperCamel`; wrappers `S.Wrap`). Packages with one primary service and dedicated backend packages may use flat `Impl` (`blas.Ref`, `blas.cblas.Live`, `http.tls.Live`, `sql.sqlite.Memory`); keep `Service.Impl` when clearer (`lua.Host.Null`). Generated adapters take their derive target as owner, even for another service (e.g. `layer ApiTodos.Http.App` for `http.App`). `.Live` is production (real OS/network resources), `.Memory` is in-memory; other suffixes name behavior.
 
 A service may name its default layer, and a bundle groups layers under one name:
 
