@@ -111,6 +111,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `gpu`: building blocks for GPU hosts, with a simulator for tests
 - `image`, `image.cabi`: decodes, resizes and encodes images, also from C and WebAssembly
 - `materials`: twenty OpenPBR materials and procedural surfaces
+- `mikktspace` (early): MikkTSpace tangent spaces
 - `motion`: springs, easing curves and sequences
 - `noise`: seeded procedural noise
 - `shader`: WGSL fragment shaders that also run on the CPU

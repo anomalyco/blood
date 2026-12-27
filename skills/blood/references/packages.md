@@ -167,6 +167,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `image` | decodes, resizes and encodes images, also from C and WebAssembly | pure |
 | `image.cabi` | decodes, resizes and encodes images, also from C and WebAssembly | `ffi` |
 | `materials` | twenty OpenPBR materials and procedural surfaces | pure |
+| `mikktspace` (early) | MikkTSpace tangent spaces | pure |
 | `motion` | springs, easing curves and sequences | pure |
 | `noise` | seeded procedural noise | pure |
 | `shader` | WGSL fragment shaders that also run on the CPU | pure |
