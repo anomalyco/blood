@@ -268,6 +268,50 @@ priv fn service_test_worker_roundtrip(
     !closed && std.bytes.eq(got.view_of(), msg) && peer.alpn == .Some("h2") && Tls.is_alive(conn)
 }
 
+priv fn service_test_open_raw(
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
+    issuer: Conn.Issuer,
+    roots: std.sync.Shared<TrustStore>,
+) -> Conn fails { Error } {
+    let name = ServerName.Dns { name: "example.test" }
+    unaudited_open_client(state, issuer, name, roots, [], [], hex32(SHT_CLIENT_SEED), sht_now())?
+}
+
+priv fn service_test_open_claimed(
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
+    issuer: Conn.Issuer,
+    roots: std.sync.Shared<TrustStore>,
+) -> (Conn, std.SlotMap.Key<UnauditedSlot>, UnauditedSlot) fails { Error } {
+    let c = service_test_open_raw(state, issuer, roots)?
+    let claim = try unaudited_claim(state, issuer, c, .ClientHello)
+    match move claim {
+        .Ok((k, h)) => (move c, k, move h)
+        .Err(err) => {
+            unaudited_close(state, issuer, move c)
+            fail err
+        }
+    }
+}
+
+priv fn service_test_map_len(state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>) -> u64 {
+    std.sync.Mutex.with<std.SlotMap<UnauditedSlot>, u64>(state) { mut map => map.len() }
+}
+
+priv fn service_test_claim_err(
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
+    issuer: Conn.Issuer,
+    c: Conn,
+    at: Phase,
+) -> Option<Error> {
+    match (try unaudited_claim(state, issuer, c, at)) {
+        .Ok((key, held)) => {
+            unaudited_finish(state, key, move held)
+            .None
+        }
+        .Err(err) => .Some(err)
+    }
+}
+
 /// Minimal passthrough `Tls` layer used to verify `Tls` is swappable and issuer-checked.
 priv layer PassthroughTls: Tls {
     let issuer: Conn.Issuer = Conn.Issuer.next()
@@ -337,17 +381,26 @@ priv layer PassthroughTls: Tls {
     }
 
     fn close_notify(move c: Conn, mut tx: Vec<u8>) -> bool {
-        if c.into_parts(issuer).is_none() { return false }
-        tx.push(0)
-        true
+        match c.into_parts(issuer) {
+            .Ok(_) => {
+                tx.push(0)
+                true
+            }
+            .Err(foreign) => {
+                Conn.abandon(move foreign)
+                false
+            }
+        }
     }
 
     fn close(move c: Conn) {
-        let _ = c.into_parts(issuer)
+        if c.into_parts(issuer) is .Err(foreign) {
+            Conn.abandon(move foreign)
+        }
     }
 }
 
-test "Conn.Issuer mints distinct non-zero IDs and gates Conn.parts and Conn.into_parts" {
+test "Conn.Issuer gates parts and into_parts returns the handle on mismatch" {
     let a = Conn.Issuer.next()
     let b = Conn.Issuer.next()
     assert a.id() != 0
@@ -358,10 +411,25 @@ test "Conn.Issuer mints distinct non-zero IDs and gates Conn.parts and Conn.into
     let c1 = Conn.mint(a, 5, 9)
     assert c1.parts(a) == .Some((5, 9))
     assert c1.parts(b) is .None
-    assert c1.into_parts(a) == .Some((5, 9))
+    let unpacked: Option<(u32, u32)> = match c1.into_parts(a) {
+        .Ok(parts) => .Some(parts)
+        .Err(back) => {
+            Conn.abandon(move back)
+            .None
+        }
+    }
+    assert unpacked == .Some((5, 9))
 
     let c2 = Conn.mint(a, 5, 9)
-    assert c2.into_parts(b) is .None
+    let returned_parts: Option<(u32, u32)> = match c2.into_parts(b) {
+        .Ok(_) => .None
+        .Err(back) => {
+            let p = back.parts(a)
+            Conn.abandon(move back)
+            p
+        }
+    }
+    assert returned_parts == .Some((5, 9))
 }
 
 test "Unaudited completes a TLS 1.3 loopback with seal, multi-record, open, rekey, and close" {
@@ -393,24 +461,34 @@ test "Unaudited completes a TLS 1.3 loopback with seal, multi-record, open, reke
     }
 }
 
-test "Unaudited close_notify delivers a valid alert and close releases without sending one" {
+test "Unaudited close_notify delivers a valid alert and close releases the slot" {
     let roots = service_test_roots()?
     defer std.sync.Shared.release<TrustStore>(move roots)
     provide { tls.Unaudited } {
         let (conn, _, server) = service_test_connect(roots, [], [], [])?
         defer service_test_abort_server(move server)
+        let first_slot = conn.slot
+        let first_gen = conn.gen
         let tx_bye: Vec<u8> = []
         assert Tls.close_notify(move conn, mut tx_bye)
         let (got, closed) = service_test_server_drain(mut server, tx_bye.view_of())?
         assert got.is_empty()
         assert closed
 
+        // Reopening after close_notify reuses the released slot with a newer generation.
         let (conn2, _, server2) = service_test_connect(roots, [], [], [])?
+        let second_slot = conn2.slot
+        let second_gen = conn2.gen
+        assert second_slot == first_slot
+        assert second_gen != first_gen
         Tls.close(move conn2)
         server2.mark_failed()
         server2.abort()
 
+        // Reopening after Tls.close also reuses the released slot with a newer generation.
         let hs_only = service_test_open("example.test", roots, [], [])?
+        assert hs_only.slot == second_slot
+        assert hs_only.gen != second_gen
         let tx_hs: Vec<u8> = []
         assert !Tls.close_notify(move hs_only, mut tx_hs)
         assert tx_hs.is_empty()
@@ -551,9 +629,13 @@ test "Unaudited rejects wrong-phase calls without corrupting or leaking the conn
     }
 }
 
-test "Unaudited rejects foreign-issuer and cross-scope handles without touching live slots" {
+test "Unaudited rejects foreign handles and keeps a live Conn on into_parts mismatch" {
     let roots = service_test_roots()?
     defer std.sync.Shared.release<TrustStore>(move roots)
+    let orphan: Conn = provide { tls.Unaudited } {
+        service_test_open("example.test", roots, [], [])?
+    }
+    Conn.abandon(move orphan)
     let escaped: Conn = provide { tls.Unaudited } {
         service_test_open("example.test", roots, [], [])?
     }
@@ -568,8 +650,9 @@ test "Unaudited rejects foreign-issuer and cross-scope handles without touching 
                 fail err
             }
         }
-        defer Tls.close(move real)
         defer service_test_abort_server(move server)
+        assert real.slot == 0
+        assert real.gen == 1
         let fake = Conn.mint(foreign, 0, 1)
         let rx: Vec<u8> = []
         let plain: Vec<u8> = []
@@ -582,53 +665,84 @@ test "Unaudited rejects foreign-issuer and cross-scope handles without touching 
         assert (try Tls.update_keys(fake, .NotRequested, mut tx)) is .Err(.Protocol { .. })
         assert !Tls.close_notify(move fake, mut tx)
         assert tx.is_empty()
-
-        let fake_close = Conn.mint(foreign, 0, 1)
-        Tls.close(move fake_close)
+        Tls.close(Conn.mint(foreign, 0, 1))
 
         // A handle from an earlier Unaudited scope also carries (0, 1) with a distinct issuer.
         assert !Tls.is_alive(escaped)
         assert (try Tls.step(escaped, mut rx, mut tx)) is .Err(.Protocol { .. })
         Tls.close(move escaped)
 
-        // The live connection at (0, 1) is undisturbed.
-        assert Tls.is_alive(real)
-        Tls.seal(real, "intact", mut tx)?
+        // into_parts with a foreign issuer returns the live handle intact to its real owner.
+        let returned_c = match real.into_parts(foreign) {
+            .Err(back) => back
+            .Ok(_) => fail Error.Protocol { rule: .InternalError, at: .Connected }
+        }
+        assert Tls.is_alive(returned_c)
+        let seal_res = try Tls.seal(returned_c, "intact", mut tx)
+        Tls.close(move returned_c)
+        seal_res?
         let (got, _) = service_test_server_drain(mut server, tx.view_of())?
         assert std.bytes.eq(got.view_of(), "intact")
     }
 }
 
-test "Unaudited slot table defers close while leased, bumps generations, and guards overflow" {
-    assert unaudited_next_gen(1) == 2
-    assert unaudited_next_gen(std.u32.MAX) == 1
+test "Unaudited SlotMap releases closed slots, defers close while leased, and guards overflow" {
+    let roots = service_test_roots()?
+    defer std.sync.Shared.release<TrustStore>(move roots)
+    let issuer = Conn.Issuer.next()
+    let state = unaudited_state_new()
+    defer unaudited_shutdown(move state)
 
-    let table = UnauditedTable { slots: [], free_list: [] }
-    assert unaudited_alloc_slot_locked(mut table, 42) is .Assigned { slot: 0, gen: 1 }
-    assert unaudited_acquire_slot_locked(mut table, 0, 0) is .Invalid
-    assert unaudited_acquire_slot_locked(mut table, 0, 1) is .Acquired { box_raw: 42 }
-    assert unaudited_acquire_slot_locked(mut table, 0, 1) is .Busy
-    assert unaudited_close_slot_locked(mut table, 0, 1) is .Deferred
-    assert unaudited_acquire_slot_locked(mut table, 0, 1) is .Invalid
-    assert unaudited_release_slot_locked(mut table, 0, 1)
-    assert unaudited_acquire_slot_locked(mut table, 0, 1) is .Invalid
+    // Direct close removes the entry and rejects the stale (slot, gen) key.
+    let c1 = service_test_open_raw(state, issuer, roots)?
+    let (s1, g1) = (c1.slot, c1.gen)
+    assert service_test_map_len(state) == 1
+    unaudited_close(state, issuer, move c1)
+    assert service_test_map_len(state) == 0
+    let stale = Conn.mint(issuer, s1, g1)
+    assert !unaudited_query(state, issuer, stale, .Alive)
+    assert service_test_claim_err(state, issuer, stale, .ClientHello) is .Some(.Protocol { .. })
+    Conn.abandon(move stale)
 
-    // Reused slot carries the bumped generation; failed slot stays occupied until closed.
-    assert unaudited_alloc_slot_locked(mut table, 99) is .Assigned { slot: 0, gen: 2 }
-    assert unaudited_acquire_slot_locked(mut table, 0, 2) is .Acquired { box_raw: 99 }
-    unaudited_fail_slot_locked(mut table, 0, 2, .Session)
-    assert unaudited_acquire_slot_locked(mut table, 0, 2) is .Failed { kind: .Session }
-    assert unaudited_close_slot_locked(mut table, 0, 2) is .Done
-    assert unaudited_acquire_slot_locked(mut table, 0, 2) is .Invalid
+    // Close while leased defers removal until finish restores or fails the slot.
+    let (c2, key2, held2) = service_test_open_claimed(state, issuer, roots)?
+    assert service_test_claim_err(state, issuer, c2, .ClientHello) is .Some(.Protocol { .. })
+    unaudited_close(state, issuer, move c2)
+    assert service_test_map_len(state) == 1
+    unaudited_finish(state, key2, move held2)
+    assert service_test_map_len(state) == 0
 
-    // Failing a slot after a deferred close frees it immediately and bumps the generation.
-    assert unaudited_alloc_slot_locked(mut table, 123) is .Assigned { slot: 0, gen: 3 }
-    assert unaudited_acquire_slot_locked(mut table, 0, 3) is .Acquired { box_raw: 123 }
-    assert unaudited_close_slot_locked(mut table, 0, 3) is .Deferred
-    unaudited_fail_slot_locked(mut table, 0, 3, .Handshake)
-    assert unaudited_alloc_slot_locked(mut table, 456) is .Assigned { slot: 0, gen: 4 }
+    // Failing a slot after a deferred close_notify also removes it immediately.
+    let (c2b, key2b, held2b) = service_test_open_claimed(state, issuer, roots)?
+    let busy_tx: Vec<u8> = []
+    assert !unaudited_close_notify(state, issuer, move c2b, mut busy_tx)
+    assert busy_tx.is_empty()
+    assert service_test_map_len(state) == 1
+    unaudited_dispose_slot(move held2b)
+    unaudited_finish(state, key2b, .Failed { kind: .Handshake })
+    assert service_test_map_len(state) == 0
 
-    // Overflow checks on seal_pair headroom.
+    // Failed slot stays occupied until close removes it; even generations are never valid keys.
+    assert unaudited_key(0, 0) is .None
+    assert unaudited_key(0, 2) is .None
+    assert unaudited_key(std.u32.MAX, 1) is .None
+    let (c3, key3, held3) = service_test_open_claimed(state, issuer, roots)?
+    unaudited_dispose_slot(move held3)
+    unaudited_finish(state, key3, .Failed { kind: .Session })
+    assert service_test_map_len(state) == 1
+    let dead_err = service_test_claim_err(state, issuer, c3, .Connected)
+    assert dead_err is .Some(.Protocol { rule: .SeqOverflow, at: .Connected })
+    unaudited_close(state, issuer, move c3)
+    assert service_test_map_len(state) == 0
+
+    // Checked record sizing and seal_pair headroom overflow guards.
+    assert checked_sealed_len(0) == .Some(0)
+    assert checked_sealed_len(RECORD_MAX_PLAIN) == .Some(sealed_len(RECORD_MAX_PLAIN))
+    let max_plain: u64 = 18422007487770528083
+    assert checked_sealed_len(max_plain) == .Some(std.u64.MAX)
+    assert sealed_len(max_plain) == std.u64.MAX
+    assert checked_sealed_len(max_plain + 1) is .None
+    assert checked_sealed_len(std.u64.MAX) is .None
     assert unaudited_checked_seal_spare(0, 0, std.u64.MAX) == .Some(0)
     assert unaudited_checked_seal_spare(10, 20, 0) == .Some(sealed_len(30))
     assert unaudited_checked_seal_spare(std.u64.MAX, 1, 0) is .None
@@ -664,10 +778,13 @@ test "Tls is swappable with a custom layer" {
         }
         assert Tls.close_notify(move conn, mut reply)
         assert reply.len() == 1
+        let other = Conn.Issuer.next()
+        assert !Tls.close_notify(Conn.mint(other, 7, 3), mut reply)
+        Tls.close(Conn.mint(other, 7, 3))
     }
 }
 
-test "tls.Unaudited is shareable across forked worker tasks" {
+test "Unaudited is shareable across forked worker tasks" {
     let roots = service_test_roots()?
     defer std.sync.Shared.release<TrustStore>(move roots)
     provide { tls.Unaudited, std.tasks.Tasks = std.tasks.PoolTasks } {

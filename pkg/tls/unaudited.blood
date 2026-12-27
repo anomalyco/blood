@@ -6,60 +6,26 @@
 /// Tests: service_tests.blood.
 namespace tls
 
-priv enum UnauditedEntry {
-    Handshaking { hs: TlsHandshake },
-    Open { session: Session },
-}
-
-priv const UNAUDITED_BOX_KEY: std.hot.BoxKey<UnauditedEntry> =
-    std.hot.box_key<UnauditedEntry>()
-
 @derive(Copy)
 priv enum UnauditedFailure {
     Handshake,
     Session,
 }
 
-@derive(Copy)
-priv enum UnauditedSlotState {
-    Free,
-    Open,
+priv enum UnauditedSlot {
+    Handshaking { hs: TlsHandshake },
+    Open { session: Session },
     Leased,
     Closing,
     Failed { kind: UnauditedFailure },
 }
 
 @derive(Copy)
-priv struct UnauditedSlot {
-    priv state: UnauditedSlotState,
-    priv gen: u32,
-    priv box_raw: u64,
-}
-
-priv struct UnauditedTable {
-    priv slots: Vec<UnauditedSlot>,
-    priv free_list: Vec<u32>,
-}
-
-@derive(Copy)
-priv enum UnauditedAlloc {
-    Assigned { slot: u32, gen: u32 },
-    Full,
-}
-
-@derive(Copy)
-priv enum UnauditedAcquire {
-    Acquired { box_raw: u64 },
+priv enum UnauditedClaimStatus {
+    Taken,
     Busy,
     Failed { kind: UnauditedFailure },
-    Invalid,
-}
-
-@derive(Copy)
-priv enum UnauditedClose {
-    RetireNow { box_raw: u64 },
-    Deferred,
-    Done,
+    Missing,
 }
 
 @derive(Copy)
@@ -76,186 +42,25 @@ priv fn unaudited_dead_error() -> Error {
     Error.Protocol { rule: .SeqOverflow, at: .Connected }
 }
 
-priv fn unaudited_next_gen(gen: u32) -> u32 {
-    if gen == std.u32.MAX { 1 } else { gen + 1 }
+priv fn unaudited_state_new() -> std.sync.Mutex<std.SlotMap<UnauditedSlot>> {
+    std.sync.Mutex.new<std.SlotMap<UnauditedSlot>>(std.SlotMap.new<UnauditedSlot>())
 }
 
-priv fn unaudited_table_new() -> std.sync.Mutex<UnauditedTable> {
-    std.sync.Mutex.new<UnauditedTable>(UnauditedTable { slots: [], free_list: [] })
+/// Packs a `SlotMap.Key` (generation in high 32 bits, slot in low 32 bits) into a `Conn`.
+@inline
+priv fn unaudited_mint(issuer: Conn.Issuer, key: std.SlotMap.Key<UnauditedSlot>) -> Conn {
+    let raw = key.raw()
+    Conn.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
 }
 
-priv fn unaudited_free_slot_locked(mut table: UnauditedTable, slot: u32, gen: u32) {
-    let idx = slot.to_u64()
-    table.slots[idx] = UnauditedSlot {
-        state: .Free,
-        gen: unaudited_next_gen(gen),
-        box_raw: 0,
-    }
-    table.free_list.push(slot)
+/// Rebuilds a `SlotMap.Key` from `Conn`'s `(slot, gen)` halves.
+@inline
+priv fn unaudited_key(slot: u32, gen: u32) -> Option<std.SlotMap.Key<UnauditedSlot>> {
+    std.SlotMap.Key.from_raw<UnauditedSlot>((gen.to_u64() << 32) | slot.to_u64())
 }
 
-priv fn unaudited_alloc_slot_locked(mut table: UnauditedTable, box_raw: u64) -> UnauditedAlloc {
-    if !table.free_list.is_empty() {
-        let last = table.free_list.len() - 1
-        let slot = table.free_list[last]
-        table.free_list.truncate(last)
-        let idx = slot.to_u64()
-        let gen = table.slots[idx].gen
-        table.slots[idx] = UnauditedSlot { state: .Open, gen, box_raw }
-        return .Assigned { slot, gen }
-    }
-    let idx = table.slots.len()
-    if idx >= std.u32.MAX.to_u64() {
-        return .Full
-    }
-    let slot = idx.to_u32()
-    let gen: u32 = 1
-    table.slots.push(UnauditedSlot { state: .Open, gen, box_raw })
-    .Assigned { slot, gen }
-}
-
-priv fn unaudited_acquire_slot_locked(
-    mut table: UnauditedTable,
-    slot: u32,
-    gen: u32,
-) -> UnauditedAcquire {
-    let idx = slot.to_u64()
-    if gen == 0 || idx >= table.slots.len() || table.slots[idx].gen != gen {
-        return .Invalid
-    }
-    let cur = table.slots[idx]
-    match cur.state {
-        .Open => {
-            table.slots[idx] = UnauditedSlot { state: .Leased, gen, box_raw: cur.box_raw }
-            .Acquired { box_raw: cur.box_raw }
-        }
-        .Leased => .Busy
-        .Failed { kind } => .Failed { kind }
-        .Free | .Closing => .Invalid
-    }
-}
-
-/// Clears an active lease. Returns `true` when `close` arrived while the slot was leased; the slot
-/// is already freed with a bumped generation, so the caller must retire the box outside the mutex.
-priv fn unaudited_release_slot_locked(mut table: UnauditedTable, slot: u32, gen: u32) -> bool {
-    let idx = slot.to_u64()
-    if gen == 0 || idx >= table.slots.len() || table.slots[idx].gen != gen {
-        return false
-    }
-    let cur = table.slots[idx]
-    match cur.state {
-        .Leased => {
-            table.slots[idx] = UnauditedSlot { state: .Open, gen, box_raw: cur.box_raw }
-            false
-        }
-        .Closing => {
-            unaudited_free_slot_locked(mut table, slot, gen)
-            true
-        }
-        .Free | .Open | .Failed { .. } => false
-    }
-}
-
-/// Marks a leased slot failed after its box has already been retired and wiped, or frees it right
-/// away when `close` arrived while it was leased.
-priv fn unaudited_fail_slot_locked(
-    mut table: UnauditedTable,
-    slot: u32,
-    gen: u32,
-    kind: UnauditedFailure,
-) {
-    let idx = slot.to_u64()
-    if gen == 0 || idx >= table.slots.len() || table.slots[idx].gen != gen {
-        return
-    }
-    match table.slots[idx].state {
-        .Leased => {
-            table.slots[idx] = UnauditedSlot { state: .Failed { kind }, gen, box_raw: 0 }
-        }
-        .Closing => unaudited_free_slot_locked(mut table, slot, gen)
-        .Free | .Open | .Failed { .. } => ()
-    }
-}
-
-priv fn unaudited_close_slot_locked(
-    mut table: UnauditedTable,
-    slot: u32,
-    gen: u32,
-) -> UnauditedClose {
-    let idx = slot.to_u64()
-    if gen == 0 || idx >= table.slots.len() || table.slots[idx].gen != gen {
-        return .Done
-    }
-    let cur = table.slots[idx]
-    match cur.state {
-        .Open => {
-            unaudited_free_slot_locked(mut table, slot, gen)
-            .RetireNow { box_raw: cur.box_raw }
-        }
-        .Leased => {
-            table.slots[idx] = UnauditedSlot { state: .Closing, gen, box_raw: cur.box_raw }
-            .Deferred
-        }
-        .Failed { .. } => {
-            unaudited_free_slot_locked(mut table, slot, gen)
-            .Done
-        }
-        .Free | .Closing => .Done
-    }
-}
-
-priv fn unaudited_alloc_slot(
-    state: view std.sync.Mutex<UnauditedTable>,
-    box_raw: u64,
-) -> UnauditedAlloc {
-    std.sync.Mutex.with<UnauditedTable, UnauditedAlloc>(state) { mut table =>
-        unaudited_alloc_slot_locked(mut table, box_raw)
-    }
-}
-
-priv fn unaudited_acquire_slot(
-    state: view std.sync.Mutex<UnauditedTable>,
-    slot: u32,
-    gen: u32,
-) -> UnauditedAcquire {
-    std.sync.Mutex.with<UnauditedTable, UnauditedAcquire>(state) { mut table =>
-        unaudited_acquire_slot_locked(mut table, slot, gen)
-    }
-}
-
-priv fn unaudited_release_slot(
-    state: view std.sync.Mutex<UnauditedTable>,
-    slot: u32,
-    gen: u32,
-) -> bool {
-    std.sync.Mutex.with<UnauditedTable, bool>(state) { mut table =>
-        unaudited_release_slot_locked(mut table, slot, gen)
-    }
-}
-
-priv fn unaudited_fail_slot(
-    state: view std.sync.Mutex<UnauditedTable>,
-    slot: u32,
-    gen: u32,
-    kind: UnauditedFailure,
-) {
-    std.sync.Mutex.with<UnauditedTable, ()>(state) { mut table =>
-        unaudited_fail_slot_locked(mut table, slot, gen, kind)
-    }
-}
-
-priv fn unaudited_close_slot(
-    state: view std.sync.Mutex<UnauditedTable>,
-    slot: u32,
-    gen: u32,
-) -> UnauditedClose {
-    std.sync.Mutex.with<UnauditedTable, UnauditedClose>(state) { mut table =>
-        unaudited_close_slot_locked(mut table, slot, gen)
-    }
-}
-
-priv fn unaudited_abort_entry(move entry: UnauditedEntry) {
-    match move entry {
+priv fn unaudited_dispose_slot(move slot: UnauditedSlot) {
+    match move slot {
         .Handshaking { hs } => {
             let _ = hs.abort()
         }
@@ -263,95 +68,139 @@ priv fn unaudited_abort_entry(move entry: UnauditedEntry) {
             session.mark_failed()
             session.abort()
         }
+        .Leased | .Closing | .Failed { .. } => ()
     }
 }
 
-priv fn unaudited_retire_box(box_raw: u64) {
-    if box_raw == 0 { return }
-    match std.hot.try_box_ticket<UnauditedEntry>(box_raw, UNAUDITED_BOX_KEY) {
-        .Claimed(ticket) => {
-            let (lease, entry) = std.hot.box_open<UnauditedEntry>(move ticket)
-            std.hot.box_retire_wipe<UnauditedEntry>(move lease)
-            unaudited_abort_entry(move entry)
-        }
-        .Busy | .Invalid => ()
+priv fn unaudited_shutdown(move state: std.sync.Mutex<std.SlotMap<UnauditedSlot>>) {
+    let map = std.sync.Mutex.into_inner<std.SlotMap<UnauditedSlot>>(move state)
+    for slot in move map.into_values() {
+        unaudited_dispose_slot(move slot)
     }
 }
 
-priv fn unaudited_shutdown(move state: std.sync.Mutex<UnauditedTable>) {
-    let UnauditedTable { slots, free_list: _ } =
-        std.sync.Mutex.into_inner<UnauditedTable>(move state)
-    for entry in slots {
-        match entry.state {
-            .Open | .Closing => unaudited_retire_box(entry.box_raw)
-            .Free | .Leased | .Failed { .. } => ()
-        }
-    }
-}
-
-priv fn unaudited_restore(
-    state: view std.sync.Mutex<UnauditedTable>,
-    slot: u32,
-    gen: u32,
-    box_raw: u64,
-    move lease: std.hot.BoxLease<UnauditedEntry>,
-    move entry: UnauditedEntry,
-) {
-    // Restore the box before reopening the slot so no next caller sees Open while the box is busy.
-    std.hot.box_restore<UnauditedEntry>(move lease, move entry)
-    if unaudited_release_slot(state, slot, gen) {
-        unaudited_retire_box(box_raw)
-    }
-}
-
-priv fn unaudited_retire_failed(
-    state: view std.sync.Mutex<UnauditedTable>,
-    slot: u32,
-    gen: u32,
-    move lease: std.hot.BoxLease<UnauditedEntry>,
-    kind: UnauditedFailure,
-) {
-    std.hot.box_retire_wipe<UnauditedEntry>(move lease)
-    unaudited_fail_slot(state, slot, gen, kind)
-}
-
+/// Checks out a live slot, marking it leased so the mutex stays
+/// unlocked across TLS operations.
 priv fn unaudited_claim(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     c: Conn,
     at: Phase,
-) -> (u32, u32, u64, std.hot.BoxLease<UnauditedEntry>, UnauditedEntry) fails { Error } {
-    let .Some((slot, gen)) = c.parts(issuer) else {
-        fail unaudited_internal_error(at)
+) -> (std.SlotMap.Key<UnauditedSlot>, UnauditedSlot) fails { Error } {
+    let .Some((slot, gen)) = c.parts(issuer) else { fail unaudited_internal_error(at) }
+    let .Some(key) = unaudited_key(slot, gen) else { fail unaudited_internal_error(at) }
+    let (status, taken) = std.sync.Mutex.with<
+        std.SlotMap<UnauditedSlot>,
+        (UnauditedClaimStatus, UnauditedSlot),
+    >(state) { mut map =>
+        let out: UnauditedSlot = .Leased
+        let st: UnauditedClaimStatus = .Missing
+        match (try map.update(key) { mut entry =>
+            if entry is .Handshaking { .. } | .Open { .. } {
+                std.mem.swap<UnauditedSlot>(mut entry, mut out)
+                st = .Taken
+            } else if entry is .Leased {
+                st = .Busy
+            } else if entry is .Failed { kind } {
+                st = .Failed { kind }
+            }
+        }) {
+            .Ok(()) | .Err(NotFound {}) => ()
+        }
+        (st, move out)
     }
-    let box_raw: u64 = match unaudited_acquire_slot(state, slot, gen) {
-        .Acquired { box_raw } => box_raw
-        .Failed { kind } => match kind {
-            .Handshake => fail unaudited_internal_error(.ClientHello)
-            .Session => {
-                if at is .Connected { fail unaudited_dead_error() }
-                fail unaudited_internal_error(.Connected)
+    match status {
+        .Taken => (key, move taken)
+        .Failed { kind } => {
+            unaudited_dispose_slot(move taken)
+            match kind {
+                .Handshake => fail unaudited_internal_error(.ClientHello)
+                .Session => {
+                    if at is .Connected { fail unaudited_dead_error() }
+                    fail unaudited_internal_error(.Connected)
+                }
             }
         }
-        .Busy | .Invalid => fail unaudited_internal_error(at)
-    }
-    match std.hot.try_box_ticket<UnauditedEntry>(box_raw, UNAUDITED_BOX_KEY) {
-        .Claimed(ticket) => {
-            let (lease, entry) = std.hot.box_open<UnauditedEntry>(move ticket)
-            (slot, gen, box_raw, move lease, move entry)
+        .Busy | .Missing => {
+            unaudited_dispose_slot(move taken)
+            fail unaudited_internal_error(at)
         }
-        .Busy => {
-            if unaudited_release_slot(state, slot, gen) {
-                unaudited_retire_box(box_raw)
+    }
+}
+
+/// Restores `next` into a leased slot, or removes the slot and disposes `next` outside the mutex
+/// when `close` arrived while it was leased.
+priv fn unaudited_finish(
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
+    key: std.SlotMap.Key<UnauditedSlot>,
+    move next: UnauditedSlot,
+) {
+    let (leftover, removed) = std.sync.Mutex.with<
+        std.SlotMap<UnauditedSlot>,
+        (UnauditedSlot, Option<UnauditedSlot>),
+    >(state) { mut map =>
+        let incoming: UnauditedSlot = move next
+        let remove_now = false
+        match (try map.update(key) { mut slot =>
+            if slot is .Leased {
+                std.mem.swap<UnauditedSlot>(mut slot, mut incoming)
+            } else if slot is .Closing {
+                remove_now = true
             }
-            fail unaudited_internal_error(at)
+        }) {
+            .Ok(()) | .Err(NotFound {}) => ()
         }
-        .Invalid => {
-            let kind: UnauditedFailure = if at is .Connected { .Session } else { .Handshake }
-            unaudited_fail_slot(state, slot, gen, kind)
-            fail unaudited_internal_error(at)
+        let gone: Option<UnauditedSlot> = if remove_now { map.remove(key) } else { .None }
+        (move incoming, move gone)
+    }
+    unaudited_dispose_slot(move leftover)
+    if move removed is .Some(old) { unaudited_dispose_slot(move old) }
+}
+
+priv fn unaudited_claim_session(
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
+    issuer: Conn.Issuer,
+    c: Conn,
+) -> (std.SlotMap.Key<UnauditedSlot>, Session) fails { Error } {
+    let (key, entry) = unaudited_claim(state, issuer, c, .Connected)?
+    match move entry {
+        .Open { session } => (key, move session)
+        .Handshaking { hs } => {
+            unaudited_finish(state, key, .Handshaking { hs })
+            fail unaudited_internal_error(.ClientHello)
+        }
+        .Leased | .Closing | .Failed { .. } => fail unaudited_internal_error(.Connected)
+    }
+}
+
+/// Removes an idle slot for close, or marks a leased slot closing so the active call removes
+/// and disposes it upon completion.
+priv fn unaudited_take_for_close(
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
+    key: std.SlotMap.Key<UnauditedSlot>,
+) -> Option<UnauditedSlot> {
+    let (removed, displaced) = std.sync.Mutex.with<
+        std.SlotMap<UnauditedSlot>,
+        (Option<UnauditedSlot>, UnauditedSlot),
+    >(state) { mut map =>
+        let keep = false
+        let marker: UnauditedSlot = .Closing
+        let found = try map.update(key) { mut slot =>
+            if slot is .Leased {
+                std.mem.swap<UnauditedSlot>(mut slot, mut marker)
+                keep = true
+            } else if slot is .Closing {
+                keep = true
+            }
+        }
+        if found is .Err(NotFound {}) || keep {
+            (.None, move marker)
+        } else {
+            (map.remove(key), move marker)
         }
     }
+    unaudited_dispose_slot(move displaced)
+    removed
 }
 
 @inline
@@ -359,19 +208,11 @@ priv fn unaudited_take_bytes(mut v: Vec<u8>) -> std.bytes.Bytes {
     std.bytes.Bytes.from_vec(std.mem.replace<Vec<u8>>(mut v, []))
 }
 
-/// Computes `sealed_len(head_len + body_len)` without overflowing `u64`, and verifies that adding
-/// the result to `tx_len` also fits in `u64`.
+/// Computes checked `sealed_len` for `head_len + body_len` and checks `tx_len + need` fits `u64`.
 priv fn unaudited_checked_seal_spare(head_len: u64, body_len: u64, tx_len: u64) -> Option<u64> {
     try {
         let total = std.u64.checked_add(head_len, body_len)?
-        if total == 0 { return .Some(0) }
-        let records = 1 + (total - 1) / RECORD_MAX_PLAIN
-        let rec_extra = std.u64.checked_mul(records, RECORD_OVERHEAD)?
-        let updates = std.u64.checked_add(1, records / KEY_UPDATE_AFTER)?
-        let ku_extra = std.u64.checked_mul(KEY_UPDATE_RECORD_LEN, updates)?
-        let extra = std.u64.checked_add(rec_extra, ku_extra)?
-        let _ = std.u64.checked_add(total, extra)?
-        let need = sealed_len(total)
+        let .Some(need) = checked_sealed_len(total) else { return .None }
         let _ = std.u64.checked_add(tx_len, need)?
         .Some(need)
     } catch {
@@ -380,7 +221,7 @@ priv fn unaudited_checked_seal_spare(head_len: u64, body_len: u64, tx_len: u64) 
 }
 
 priv fn unaudited_open_client(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     server_name: ServerName,
     roots: std.sync.Shared<TrustStore>,
@@ -396,33 +237,33 @@ priv fn unaudited_open_client(
         sig_schemes: std.slice.to_vec(sig_schemes),
     }
     let hs = hs_with_config(move config, seed, now)
-    let box_raw: u64 = match std.hot.try_box_new_shared_with_key<UnauditedEntry>(
-        .Handshaking { hs },
-        UNAUDITED_BOX_KEY,
-    ) {
-        .Ok(raw) => raw
-        .Err(back) => {
-            unaudited_abort_entry(move back)
-            fail unaudited_internal_error(.ClientHello)
+    let inserted = std.sync.Mutex.with<
+        std.SlotMap<UnauditedSlot>,
+        Result<std.SlotMap.Key<UnauditedSlot>, UnauditedSlot>,
+    >(state) { mut map =>
+        if map.len() >= std.u32.MAX.to_u64() {
+            .Err(.Handshaking { hs: move hs })
+        } else {
+            .Ok(map.insert(.Handshaking { hs: move hs }))
         }
     }
-    match unaudited_alloc_slot(state, box_raw) {
-        .Assigned { slot, gen } => Conn.mint(issuer, slot, gen)
-        .Full => {
-            unaudited_retire_box(box_raw)
+    match move inserted {
+        .Ok(key) => unaudited_mint(issuer, key)
+        .Err(back) => {
+            unaudited_dispose_slot(move back)
             fail unaudited_internal_error(.ClientHello)
         }
     }
 }
 
 priv fn unaudited_step(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     c: Conn,
     mut rx: Vec<u8>,
     mut tx: Vec<u8>,
 ) -> Step fails { Error } {
-    let (slot, gen, box_raw, lease, entry) = unaudited_claim(state, issuer, c, .ClientHello)?
+    let (key, entry) = unaudited_claim(state, issuer, c, .ClientHello)?
     match move entry {
         .Handshaking { hs } => {
             let rx_buf = unaudited_take_bytes(mut rx)
@@ -436,192 +277,166 @@ priv fn unaudited_step(
             tx = tx_buf.into_vec()
             match move res {
                 .Ok(.NeedMore { hs: next }) => {
-                    let back = UnauditedEntry.Handshaking { hs: next }
-                    unaudited_restore(state, slot, gen, box_raw, move lease, move back)
+                    unaudited_finish(state, key, .Handshaking { hs: next })
                     .NeedMore
                 }
                 .Ok(.Established { session, peer }) => {
-                    unaudited_restore(state, slot, gen, box_raw, move lease, .Open { session })
+                    unaudited_finish(state, key, .Open { session })
                     .Established { peer }
                 }
                 .Err(err) => {
-                    unaudited_retire_failed(state, slot, gen, move lease, .Handshake)
+                    unaudited_finish(state, key, .Failed { kind: .Handshake })
                     fail err
                 }
             }
         }
         .Open { session } => {
-            unaudited_restore(state, slot, gen, box_raw, move lease, .Open { session })
+            unaudited_finish(state, key, .Open { session })
             fail unaudited_internal_error(.Connected)
         }
+        .Leased | .Closing | .Failed { .. } => fail unaudited_internal_error(.ClientHello)
     }
 }
 
 priv fn unaudited_open_record(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     c: Conn,
     mut rx: Vec<u8>,
     mut plain: Vec<u8>,
     mut tx: Vec<u8>,
 ) -> Opened fails { Error } {
-    let (slot, gen, box_raw, lease, entry) = unaudited_claim(state, issuer, c, .Connected)?
-    match move entry {
-        .Open { session } => {
-            let rx_buf = unaudited_take_bytes(mut rx)
-            let plain_buf = unaudited_take_bytes(mut plain)
-            let tx_buf = unaudited_take_bytes(mut tx)
-            let res: Result<Opened, Error> = try {
-                .Ok(session.open(mut rx_buf, mut plain_buf, mut tx_buf)?)
-            } catch {
-                err => .Err(err)
-            }
-            rx = rx_buf.into_vec()
-            plain = plain_buf.into_vec()
-            tx = tx_buf.into_vec()
-            match res {
-                .Ok(opened) => {
-                    unaudited_restore(state, slot, gen, box_raw, move lease, .Open { session })
-                    opened
-                }
-                .Err(err) => {
-                    session.mark_failed()
-                    session.abort()
-                    unaudited_retire_failed(state, slot, gen, move lease, .Session)
-                    fail err
-                }
-            }
+    let (key, session) = unaudited_claim_session(state, issuer, c)?
+    let rx_buf = unaudited_take_bytes(mut rx)
+    let plain_buf = unaudited_take_bytes(mut plain)
+    let tx_buf = unaudited_take_bytes(mut tx)
+    let res: Result<Opened, Error> = try {
+        .Ok(session.open(mut rx_buf, mut plain_buf, mut tx_buf)?)
+    } catch {
+        err => .Err(err)
+    }
+    rx = rx_buf.into_vec()
+    plain = plain_buf.into_vec()
+    tx = tx_buf.into_vec()
+    match res {
+        .Ok(opened) => {
+            unaudited_finish(state, key, .Open { session })
+            opened
         }
-        .Handshaking { hs } => {
-            unaudited_restore(state, slot, gen, box_raw, move lease, .Handshaking { hs })
-            fail unaudited_internal_error(.ClientHello)
+        .Err(err) => {
+            session.mark_failed()
+            session.abort()
+            unaudited_finish(state, key, .Failed { kind: .Session })
+            fail err
         }
     }
 }
 
 priv fn unaudited_seal_pair(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     c: Conn,
     head: [u8],
     body: [u8],
     mut tx: Vec<u8>,
 ) fails { Error } {
-    let (slot, gen, box_raw, lease, entry) = unaudited_claim(state, issuer, c, .Connected)?
-    match move entry {
-        .Open { session } => {
-            if !session.is_alive() {
-                session.mark_failed()
-                session.abort()
-                unaudited_retire_failed(state, slot, gen, move lease, .Session)
-                fail unaudited_dead_error()
-            }
-            let .Some(need) = unaudited_checked_seal_spare(head.len(), body.len(), tx.len()) else {
-                unaudited_restore(state, slot, gen, box_raw, move lease, .Open { session })
-                fail unaudited_internal_error(.Connected)
-            }
-            let tx_buf = unaudited_take_bytes(mut tx)
-            // `Bytes.from_vec` exposes `len` as `Bytes.cap()`, so reserve on `tx_buf` afterward.
-            if need > 0 { tx_buf.reserve(need) }
-            let res: Result<(), Error> = session.seal_pair(head, body, mut tx_buf)
-            tx = tx_buf.into_vec()
-            match res {
-                .Ok(()) => {
-                    unaudited_restore(state, slot, gen, box_raw, move lease, .Open { session })
-                }
-                .Err(err) => {
-                    session.mark_failed()
-                    session.abort()
-                    unaudited_retire_failed(state, slot, gen, move lease, .Session)
-                    fail err
-                }
-            }
-        }
-        .Handshaking { hs } => {
-            unaudited_restore(state, slot, gen, box_raw, move lease, .Handshaking { hs })
-            fail unaudited_internal_error(.ClientHello)
+    let (key, session) = unaudited_claim_session(state, issuer, c)?
+    if !session.is_alive() {
+        session.mark_failed()
+        session.abort()
+        unaudited_finish(state, key, .Failed { kind: .Session })
+        fail unaudited_dead_error()
+    }
+    let .Some(need) = unaudited_checked_seal_spare(head.len(), body.len(), tx.len()) else {
+        unaudited_finish(state, key, .Open { session })
+        fail unaudited_internal_error(.Connected)
+    }
+    let tx_buf = unaudited_take_bytes(mut tx)
+    // `Bytes.from_vec` exposes `len` as `Bytes.cap()`, so reserve on `tx_buf` afterward.
+    if need > 0 { tx_buf.reserve(need) }
+    let res: Result<(), Error> = session.seal_pair(head, body, mut tx_buf)
+    tx = tx_buf.into_vec()
+    match res {
+        .Ok(()) => unaudited_finish(state, key, .Open { session })
+        .Err(err) => {
+            session.mark_failed()
+            session.abort()
+            unaudited_finish(state, key, .Failed { kind: .Session })
+            fail err
         }
     }
 }
 
 priv fn unaudited_update_keys(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     c: Conn,
     request: UpdateRequest,
     mut tx: Vec<u8>,
 ) fails { Error } {
-    let (slot, gen, box_raw, lease, entry) = unaudited_claim(state, issuer, c, .Connected)?
-    match move entry {
-        .Open { session } => {
-            if !session.is_alive() {
-                session.mark_failed()
-                session.abort()
-                unaudited_retire_failed(state, slot, gen, move lease, .Session)
-                fail unaudited_dead_error()
-            }
-            if std.u64.MAX - tx.len() < KEY_UPDATE_RECORD_LEN {
-                unaudited_restore(state, slot, gen, box_raw, move lease, .Open { session })
-                fail unaudited_internal_error(.Connected)
-            }
-            let tx_buf = unaudited_take_bytes(mut tx)
-            let res: Result<(), Error> = session.update_keys(request, mut tx_buf)
-            tx = tx_buf.into_vec()
-            match res {
-                .Ok(()) => {
-                    unaudited_restore(state, slot, gen, box_raw, move lease, .Open { session })
-                }
-                .Err(err) => {
-                    session.mark_failed()
-                    session.abort()
-                    unaudited_retire_failed(state, slot, gen, move lease, .Session)
-                    fail err
-                }
-            }
-        }
-        .Handshaking { hs } => {
-            unaudited_restore(state, slot, gen, box_raw, move lease, .Handshaking { hs })
-            fail unaudited_internal_error(.ClientHello)
+    let (key, session) = unaudited_claim_session(state, issuer, c)?
+    if !session.is_alive() {
+        session.mark_failed()
+        session.abort()
+        unaudited_finish(state, key, .Failed { kind: .Session })
+        fail unaudited_dead_error()
+    }
+    if std.u64.MAX - tx.len() < KEY_UPDATE_RECORD_LEN {
+        unaudited_finish(state, key, .Open { session })
+        fail unaudited_internal_error(.Connected)
+    }
+    let tx_buf = unaudited_take_bytes(mut tx)
+    let res: Result<(), Error> = session.update_keys(request, mut tx_buf)
+    tx = tx_buf.into_vec()
+    match res {
+        .Ok(()) => unaudited_finish(state, key, .Open { session })
+        .Err(err) => {
+            session.mark_failed()
+            session.abort()
+            unaudited_finish(state, key, .Failed { kind: .Session })
+            fail err
         }
     }
 }
 
 priv fn unaudited_query(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     c: Conn,
     flag: UnauditedFlag,
 ) -> bool {
-    let claimed = try unaudited_claim(state, issuer, c, .Connected)
-    let .Ok((slot, gen, box_raw, lease, entry)) = move claimed else { return false }
-    let (back, answer) = match move entry {
-        .Open { session } => {
-            let ok = match flag {
-                .Alive => session.is_alive()
-                .PeerClosed => session.peer_closed()
+    let .Some((slot, gen)) = c.parts(issuer) else { return false }
+    let .Some(key) = unaudited_key(slot, gen) else { return false }
+    std.sync.Mutex.with<std.SlotMap<UnauditedSlot>, bool>(state) { mut map =>
+        match map.get_view(key) {
+            .Some(entry) => match entry {
+                .Open { session } => match flag {
+                    .Alive => session.is_alive()
+                    .PeerClosed => session.peer_closed()
+                }
+                .Handshaking { .. } | .Leased | .Closing | .Failed { .. } => false
             }
-            (UnauditedEntry.Open { session }, ok)
+            .None => false
         }
-        .Handshaking { hs } => (UnauditedEntry.Handshaking { hs }, false)
     }
-    unaudited_restore(state, slot, gen, box_raw, move lease, move back)
-    answer
 }
 
 priv fn unaudited_close_notify(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     move c: Conn,
     mut tx: Vec<u8>,
 ) -> bool {
-    let .Some((slot, gen)) = c.into_parts(issuer) else { return false }
-    let .RetireNow { box_raw } = unaudited_close_slot(state, slot, gen) else { return false }
-    if box_raw == 0 { return false }
-    let .Claimed(ticket) = std.hot.try_box_ticket<UnauditedEntry>(box_raw, UNAUDITED_BOX_KEY) else {
-        return false
+    let (slot, gen) = match c.into_parts(issuer) {
+        .Ok(parts) => parts
+        .Err(foreign) => {
+            Conn.abandon(move foreign)
+            return false
+        }
     }
-    let (lease, entry) = std.hot.box_open<UnauditedEntry>(move ticket)
-    let queued: bool = match move entry {
+    let .Some(key) = unaudited_key(slot, gen) else { return false }
+    let .Some(entry) = unaudited_take_for_close(state, key) else { return false }
+    match move entry {
         .Open { session } => {
             let alive = session.is_alive()
             if alive {
@@ -638,34 +453,40 @@ priv fn unaudited_close_notify(
             let _ = hs.abort()
             false
         }
+        .Leased | .Closing | .Failed { .. } => false
     }
-    std.hot.box_retire_wipe<UnauditedEntry>(move lease)
-    queued
 }
 
 priv fn unaudited_close(
-    state: view std.sync.Mutex<UnauditedTable>,
+    state: view std.sync.Mutex<std.SlotMap<UnauditedSlot>>,
     issuer: Conn.Issuer,
     move c: Conn,
 ) {
-    let .Some((slot, gen)) = c.into_parts(issuer) else { return }
-    match unaudited_close_slot(state, slot, gen) {
-        .RetireNow { box_raw } => unaudited_retire_box(box_raw)
-        .Deferred | .Done => ()
+    let (slot, gen) = match c.into_parts(issuer) {
+        .Ok(parts) => parts
+        .Err(foreign) => {
+            Conn.abandon(move foreign)
+            return
+        }
+    }
+    let .Some(key) = unaudited_key(slot, gen) else { return }
+    if unaudited_take_for_close(state, key) is .Some(entry) {
+        unaudited_dispose_slot(move entry)
     }
 }
 
 /// Unaudited pure-Blood TLS 1.3 `Tls` layer. Do not use in production.
 ///
 /// Opt-in backend for development, tests, and `wasm32`, requiring no host capabilities. Each
-/// `provide { tls.Unaudited }` scope creates an isolated, generation-checked slot table with a
-/// fresh non-zero `Conn.Issuer` and stores each live connection in a keyed, shared `std.hot` box
-/// that is volatile-zeroed on retire. Handles from another `provide` scope or provider are
-/// rejected without touching this scope's slots. On scope exit, any remaining idle connections are
-/// wiped and released.
+/// `provide { tls.Unaudited }` scope creates an isolated, mutex-guarded `std.SlotMap` with a fresh
+/// non-zero `Conn.Issuer`, checking connections out across TLS operations so the mutex is never
+/// held during handshakes or record processing. Handles from another `provide` scope or provider
+/// are rejected without touching this scope's slots. Connections are wiped and aborted on failure,
+/// close, and scope exit (note that `std.SlotMap`'s backing buffer is not itself volatile-zeroed
+/// when entries move or grow).
 pub layer Unaudited: Tls {
     let issuer: Conn.Issuer = Conn.Issuer.next()
-    let state: std.sync.Mutex<UnauditedTable> = unaudited_table_new()
+    let state: std.sync.Mutex<std.SlotMap<UnauditedSlot>> = unaudited_state_new()
     defer unaudited_shutdown(move state)
 
     fn open_client(
