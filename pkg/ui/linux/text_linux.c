@@ -35,7 +35,6 @@ UI_LINUX_DEP_LIB("freetype");
 #define SHAPE_CACHE_MAX_GLYPHS 256u
 _Static_assert((SHAPE_CACHE_SETS & (SHAPE_CACHE_SETS - 1u)) == 0u, "SHAPE_CACHE_SETS must be power of two");
 _Static_assert(SHAPE_CACHE_MAX_GLYPHS <= SHAPE_INIT_CAP, "SHAPE_CACHE_MAX_GLYPHS must fit SHAPE_INIT_CAP");
-#define MAX_LINES    64u
 #define PATH_CAP     1024u
 // Largest glyph that fits an empty atlas with its 1 px border under `shelf + dim + 1 < UI_ATLAS_DIM`,
 // so an oversized glyph is cached empty instead of triggering an atlas_full reset every frame.
@@ -78,6 +77,7 @@ typedef struct {
     uint32_t cluster;
     float    adv, dx, dy;
     bool     fb;
+    bool     blank;
 } Shaped;
 
 // One cached shaped run: keyed by (font_key, fb_key, byte_len, bytes[0..byte_len]).
@@ -288,7 +288,7 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint16_t size_milli) {
         if (slot >= UI_FACE_SLOTS || !t->faces[slot].set) slot = 0;
         ff = &t->faces[slot];
     }
-    float pt = (float)size_milli / 16.0f;
+    float pt = (float)size_milli / 64.0f;
     if (pt < 6.0f) pt = 6.0f;
     float q4 = roundf(pt * t->scale * 4.0f);
     uint32_t px_q4 = q4 < 24.0f ? 24u : (q4 > 65535.0f ? 65535u : (uint32_t)q4);
@@ -478,6 +478,9 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         }
     }
     hb_buffer_clear_contents(t->buf);
+    // Keep control bytes in their own clusters so a following combining mark (including in RTL)
+    // is never mistaken for the control byte when suppressing tabs, CR, and LF.
+    hb_buffer_set_cluster_level(t->buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
     // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
     int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
     hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
@@ -495,7 +498,21 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
             .dx = (float)pos[i].x_offset / 64.0f, .dy = (float)pos[i].y_offset / 64.0f,
             .fb = false,
         };
-        if (g.gid == 0 && fb) {
+        uint8_t ch = g.cluster < len ? s[g.cluster] : 0u;
+        if (ch == '\t' || ch == '\r' || ch == '\n') {
+            // Render tabs as a single blank space and suppress CR/LF so they never draw .notdef.
+            float adv = 0.0f;
+            if (ch == '\t') {
+                hb_font_t *shb = f->hb;
+                hb_codepoint_t sg = 0;
+                if (!hb_font_get_nominal_glyph(shb, ' ', &sg) && fb) {
+                    shb = fb->hb;
+                    if (!hb_font_get_nominal_glyph(shb, ' ', &sg)) sg = 0;
+                }
+                if (sg != 0) adv = (float)hb_font_get_glyph_h_advance(shb, sg) / 64.0f;
+            }
+            g = (Shaped){ .cluster = g.cluster, .adv = adv, .blank = true };
+        } else if (g.gid == 0 && fb) {
             FT_UInt fg = FT_Get_Char_Index(fb->ft, ui_utf8_scalar_at(s, len, g.cluster));
             if (fg && FT_Load_Glyph(fb->ft, fg, FT_LOAD_DEFAULT | FT_LOAD_TARGET_LIGHT) == 0) {
                 g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
@@ -572,7 +589,7 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const S
     float pen = x_px;
     for (uint32_t i = i0; i < i1; i++) {
         const Shaped *g = &shaped[i];
-        emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
+        if (!g->blank) emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
         pen += g->adv;
     }
 }
@@ -617,17 +634,16 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
     float bottom = (tr->rect[1] + tr->rect[3]) * sc;
     float pitch = f->line_px;
     float base = tr->rect[1] * sc + pitch - f->descent_px;
-    uint32_t lines = 0;
     uint32_t p0 = 0;
     while (p0 <= len) {
         uint32_t p1 = p0;
-        while (p1 < len && s[p1] != '\n') p1++;
+        while (p1 < len && s[p1] != '\n' && s[p1] != '\r') p1++;
         float pw = 0.0f;
         const Shaped *shaped = NULL;
         uint32_t n = p1 > p0 ? shape(t, f, fb, s + p0, p1 - p0, &pw, &shaped) : 0u;
         uint32_t start = 0;
         do {
-            if (base + f->descent_px > bottom + 0.5f || lines >= MAX_LINES) return;
+            if (base + f->descent_px > bottom + 0.5f) return;
             float w = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
@@ -645,12 +661,11 @@ static void emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const
             uint32_t end = i, next = i;
             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
             emit_range(t, em, f, fb, shaped, start, end, box_x, base);
-            lines++;
             base += pitch;
             start = next;
         } while (start < n);
         if (p1 >= len) break;
-        p0 = p1 + 1;
+        p0 = p1 + ((s[p1] == '\r' && p1 + 1u < len && s[p1 + 1u] == '\n') ? 2u : 1u);
     }
 }
 
@@ -769,7 +784,7 @@ uint32_t ui_text_shape_band(
             em.shift_x /= em.zoom;
             em.shift_y /= em.zoom_y;
         }
-        float size_pt = (float)tr->size_milli / 16.0f;
+        float size_pt = (float)tr->size_milli / 64.0f;
         if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) emit_wrapped(t, &em, f, fb, s, tr->byte_len, tr);
         else emit_line(t, &em, f, fb, s, tr->byte_len, tr);
     }
@@ -792,8 +807,8 @@ const uint8_t *ui_text_atlas(const UiText *t) {
 // Matches ui.engine.size_pt_to_milli in pkg/ui/gpu/abi.blood for finite sizes; invalid/non-finite sizes return 0.
 static uint16_t ft_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
-    if (size_pt >= 4095.9375f) return 65535u;
-    long long sm = llround((double)size_pt * 16.0);
+    if (size_pt >= 1023.984375f) return 65535u;
+    long long sm = llround((double)size_pt * 64.0);
     if (sm < 1) sm = 1;
     return (uint16_t)sm;
 }
