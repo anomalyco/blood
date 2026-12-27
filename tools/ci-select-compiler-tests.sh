@@ -999,6 +999,9 @@ while IFS= read -r cf; do
     std/rt/buf.blood|compiler/codegen/sites.blood|compiler/llvm/runtime/trap_sites.blood)
       pick "std/rt/io_tests.blood"
       ;;
+    std/rt/sync.blood)
+      pick "std/rt/inj_grow_tests.blood"
+      ;;
     compiler/llvm/llvm_unit_rt.blood)
       pick "compiler/llvm/llvm_preamble_tests.blood"
       ;;
