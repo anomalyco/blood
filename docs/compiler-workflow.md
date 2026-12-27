@@ -46,8 +46,8 @@ blood load --stage-only .
 
 ## Rules that catch people out
 
-- **New files need a batch.** `compiler/package.blood` lists every file in batches, in the order they
-  load. Add a new file to its area's batch in the same commit.
+- **File names pick the batch.** `compiler/` infers `blood` and `tests` batches from file names
+  (`is_test_file_path`); new files need no manifest entry.
 - **New syntax waits for a release.** `std/` and `compiler/` must build with the older compiler pinned
   in `.github/release/seed.json`, so a feature you add today can't be used there until the next
   release is pinned.

@@ -17,7 +17,7 @@ selection (`--db` absent and `$BLOOD_DB` unset or empty; an existing `.blood/` i
 store-opening verbs except `load` and standalone `--profdata` profiles emit
 `{"ok":false,"error":"no_project","message":"..."}`. The same shape reports `no_store` (a
 read-only command such as `--read-only-store` with no workspace store slot) and workspace-store errors
-`cache_inside_checkout`, `invalid_slot`, `invalid_lock_name`, `unusable_cache`, and `cache_io`.
+`cache_inside_checkout`, `invalid_slot`, `invalid_lock_name`, `not_a_dir`, `unusable_cache`, and `cache_io`.
 Past that, `blood --json build` without `ENTRY` reads the nearest `package.blood` and returns
 `{"ok":false,"error":"..."}` if it is missing, unreadable, malformed, or lacks `entry:`;
 `blood --json load` requires a directory. CLI parse errors and
@@ -34,7 +34,7 @@ Common diagnostics and CLI refusals:
 | Code | Blood says | Fix |
 |---|---|---|
 | `syntax_error` | Blood has no `/*` block comments; write each line as a `//` comment | write `//` lines, or a `///` doc above the definition |
-| `syntax_error` | `` `region` is a keyword; use `r#region` to name it `` | legacy `region` and `recur` remain reserved keywords on `dev` — write `r#region` / `r#recur` for identifiers and field names (declarations, literals, patterns) |
+| `syntax_error` | `` `region` is a keyword; use `r#region` to name it `` | `region`, `recur`, and `test` are reserved keywords; write `r#region`, `r#recur`, or `r#test` for identifiers and field names (declarations, literals, patterns) |
 | `untyped_literal` | a bare literal with no type from its slot, suffix or use | write it (`let x: u64 = 5`, or `5u64`), or make an earlier use state it |
 | `loop_arity_mismatch` | `continue(..)` passes a different number of state values than the loop holds | pass every state variable, in order |
 | `unbound_name`, `dot_call` | `<name> is not bound; did you mean <near>?` | a near name is bound (typo, wrong case, an old name): use it; the hint lists up to three |
