@@ -3,8 +3,19 @@ namespace bsqlite
 /// Captured by the regular binder only for a caller-driven row source. A
 /// SELECT on an empty table and a non-SELECT control returning no columns
 /// are distinct. Neither invents an initial row.
+/// Whether `open_scan` may extract a rowid `IN`/`OR` seek list, or must skip
+/// it because an earlier probe fell back to a table scan or a parameterized
+/// index plan already stripped its index-enforced conjuncts.
 @derive(Copy)
-priv struct ScanSpec { priv table: Option<u64>, priv index: Option<IndexPlan>, priv root: u32 }
+priv enum RowidListProbe { Allow, Skip }
+
+@derive(Copy)
+priv struct ScanSpec {
+    priv table: Option<u64>,
+    priv index: Option<IndexPlan>,
+    priv root: u32,
+    priv list_probe: RowidListProbe = .Allow,
+}
 
 @derive(Copy)
 priv enum ScanResume {
@@ -207,7 +218,7 @@ priv fn open_scan(p: Pager, schema: Schema, cols: [ColSpec], q: Query, narrow: O
     if range.lo > range.hi { c.resume = .End }
     else if !forced && range.lo == range.hi { c.resume = .Point(range.lo) }
     else if c.rowids.len() > 0 { c.at = 0; c.resume = .Rowids(.Required) }
-    else if !forced && !t.without_rowid && narrow is .Some(e) &&
+    else if !forced && !t.without_rowid && src.list_probe is .Allow && narrow is .Some(e) &&
         select_rowid_in_or(q, t, e, range, probe_budget(p), src.index) is .Some(rids) {
         if rids.len() == 0 { c.resume = .End }
         else if rids.len() == 1 { c.resume = .Point(rids[0]) }
@@ -265,7 +276,6 @@ priv fn start_read(mut s: Session, prog: Program, values: [OwnedVal], fragments:
     // specializes comparisons. The parsed plan never sees execution values.
     let q = src.clone()
     resolve_operands(mut q, values)?
-    fold_neg_int_lits(mut q)
     let env = Scope { tables: [], retained: 0, statements: 0, params: values, pass: .Execute(fragments), hash_key: s.hash_key }
     let rel = relation()
     let sink = Output.memory()
@@ -313,7 +323,7 @@ priv fn start_join(mut s: Session, mut jp: JoinPlan, values: [OwnedVal], mut rea
     }
     defer { restore_join_plan(mut jp) }
     if jp.query.operands.len() > 0 || jp.query.bounds.len() > 0 {
-        resolve_operands(mut jp.query, values)?
+        resolve_operands_unfolded(mut jp.query, values)?
     }
     stamp_sql_clock(mut s.pager)
     if jp.query.bad_limit is .Some(at) { fail Error.Sql { at } }
@@ -507,6 +517,20 @@ priv fn operand_shape(mut q: Query, schema: Schema, source: ScanSpec, storage: [
     shape
 }
 
+/// True when `table` has a usable non-partial secondary index whose leading
+/// key is a rowid column, which a bound rowid range can activate after
+/// parameter resolution (`narrow_keys` skips rowid keys when `allow_params`).
+priv fn has_rowid_leading_index(schema: Schema, table: Table) -> bool {
+    if table.without_rowid || table.rowid_alias is .None { return false }
+    let t = table_ref_of(table)
+    for ix in schema.indexes {
+        if usable_table_index(ix, table) && is_rowid_col(t, ix.layout.keys[0].column) {
+            return true
+        }
+    }
+    false
+}
+
 @derive(Copy)
 priv struct PlanHead { priv narrow: Option<ExprId>, priv source: ScanSpec, priv access: PlanAccess }
 
@@ -522,6 +546,17 @@ priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], sc
     if q.operands.len() > 0 {
         let shape = operand_shape(mut q, schema, source, storage)?
         if shape.served {
+            // A parameterized rowid range (not .RowidEq) can activate an explicit
+            // secondary index on the rowid alias once bound, so defer to dynamic
+            // index selection when a disjunctive conjunct may compete with it.
+            if source.root != 0 && source.index is .None && shape.access is .Walk &&
+                !(q.sources.len() == 1 && q.sources[0].hint is .Table) &&
+                narrow is .Some(nf) && mentions_operand(q, nf) &&
+                has_disjunctive_conjunct(q, nf, 0) &&
+                source.table is .Some(ti) && ti < schema.tables.len() &&
+                has_rowid_leading_index(schema, schema.tables[ti]) {
+                return .None
+            }
             if source.root != 0 { access = shape.access }
             q.filter = shape.residual
         } else {
@@ -537,17 +572,18 @@ priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], sc
             let t = cursor_table(schema, source, storage)?
             if has_clock_defaults(q, t) { return .None }
             if !t.without_rowid {
-                if has_rowid_disjunction(q, t, nf) { return .None }
                 let r = RowRange {}
                 narrow_bound(q, t, nf, [], mut r)
                 if r.lo != std.i64.MIN || r.hi != std.i64.MAX { return .None }
             }
             let .Some((ix, strip)) = plan_param_index(schema, q, t, nf) else { return .None }
+            if !t.without_rowid && has_rowid_disjunction(q, t, nf, RowRange {}, ix) { return .None }
             let rem = strip_expr_set(mut q, strip, nf)
             if rem is .Some(r) {
                 if mentions_operand(q, r) { return .None }
             } else { () }
             source.index = .Some(ix)
+            source.list_probe = .Skip
             q.filter = rem
             access = .Walk
             param_indexed = true
@@ -564,12 +600,12 @@ priv fn select_plan(mut q: Query, pull: Option<ScanSpec>, storage: [ColSpec], sc
         if forced || q.row_order is .None {
             let t = cursor_table(schema, source, storage)?
             let always_index = if t.without_rowid || forced { true }
-                else if narrow is .Some(nf) &&
-                    (mentions_operand(q, nf) || has_rowid_disjunction(q, t, nf)) { false }
+                else if narrow is .Some(nf) && mentions_operand(q, nf) { false }
                 else {
                     let r = RowRange {}
                     if narrow is .Some(nf) { narrow_bound(q, t, nf, [], mut r) }
-                    r.lo != r.hi
+                    r.lo != r.hi &&
+                        !(narrow is .Some(nf) && has_rowid_disjunction(q, t, nf, r, ix))
                 }
             if always_index && !has_clock_defaults(q, t) {
                 q.filter = strip_index_eq(mut q, t, ix, fe)
@@ -632,6 +668,7 @@ priv fn start_frame(p: Pager, schema: Schema, plan: SelectPlan, values: [OwnedVa
     operand_budget(plan.query, values)?
     c.source.table = plan.source.table
     c.source.root = plan.source.root
+    c.source.list_probe = plan.source.list_probe
     if plan.source.index is .Some { c.source.index = plan.source.index }
     else if c.source.index is .Some { c.source.index = .None }
     c.leaf = .None

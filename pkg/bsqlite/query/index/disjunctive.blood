@@ -19,45 +19,6 @@ priv fn has_disjunctive_conjunct(q: Query, e: ExprId, depth: u32) -> bool {
     }
 }
 
-/// True when `q`'s bound `WHERE` has a top-level `AND` equality conjunct
-/// comparing the single source table's rowid to a literal, which is necessary
-/// for `compile_direct` to cache a `.RowidEq` plan.
-priv fn has_rowid_eq_conjunct(q: Query, s: Schema) -> bool {
-    let .Some(fe) = q.filter else { return false }
-    if q.sources.len() != 1 { return false }
-    let alias: Option<u32> = match s.table_index(q.sources[0].name) {
-        .Some(ti) => {
-            if s.tables[ti].without_rowid { return false }
-            s.tables[ti].rowid_alias
-        }
-        .None => .None,
-    }
-    let t = TableRef { cols: [], root: 1, rowid_alias: alias }
-    expr_has_rowid_eq(q, t, fe, 0)
-}
-
-priv fn is_lit_expr(q: Query, e: ExprId) -> bool {
-    let idx = e.raw.to_u64()
-    idx < q.exprs.len() && q.exprs[idx].kind is .Lit
-}
-
-priv fn expr_has_rowid_eq(q: Query, t: TableRef, e: ExprId, depth: u32) -> bool {
-    let idx = e.raw.to_u64()
-    if depth >= MAX_EXPR_DEPTH || idx >= q.exprs.len() || idx >= q.facts.len() { return false }
-    match q.exprs[idx].kind {
-        .And(a, b) => expr_has_rowid_eq(q, t, a, depth + 1) ||
-            expr_has_rowid_eq(q, t, b, depth + 1),
-        .CmpCol(x) => x.op == CMP_EQ && is_rowid_col(t, x.col),
-        .Bin(bn) => bn.op == CMP_EQ && (
-            (is_rowid_expr_checked(q, t, bn.lhs) && is_lit_expr(q, bn.rhs)) ||
-            (is_rowid_expr_checked(q, t, bn.rhs) && is_lit_expr(q, bn.lhs))
-        ),
-        .Lit | .Extension | .Col | .Rowid | .Star | .Neg | .Not | .Or | .IsNull |
-            .InList | .SetTest | .Between | .Like | .Alias | .Truth | .Positive | .Agg |
-            .Win | .Call | .Name => false,
-    }
-}
-
 priv fn is_rowid_expr_checked(q: Query, t: TableRef, e: ExprId) -> bool {
     let idx = e.raw.to_u64()
     idx < q.exprs.len() && idx < q.facts.len() && is_rowid_expr(q, t, e)
@@ -74,35 +35,6 @@ priv fn push_rowid_val(
         }
     }
     true
-}
-
-/// Fold unary-minus over non-`i64.MIN` integer literals bottom-up on a freshly
-/// resolved private `Query`, matching `sql/expr.blood` while keeping outer
-/// `collate` and advancing `q.operands` node provenance for `build_operand_mask`.
-/// Callers must not pass cached arenas restored in place.
-priv fn fold_neg_int_lits(mut q: Query) {
-    if q.operands.len() == 0 { return }
-    let op_of: Vec<u32> = []
-    for i in 0..q.exprs.len() {
-        let .Neg(inner) = q.exprs[i].kind else { continue }
-        let j = inner.raw.to_u64()
-        if j >= q.exprs.len() || !(q.exprs[j].collate is .None) { continue }
-        if q.exprs[j].kind is .Lit(v) && v is .Int(n) && n != std.i64.MIN {
-            q.exprs[i].kind = .Lit(.Int(0 - n))
-            if op_of.len() == 0 {
-                op_of = Vec.filled(q.exprs.len(), std.u32.MAX)
-                for k in 0..q.operands.len() {
-                    let r = q.operands[k].node.raw.to_u64()
-                    if r < op_of.len() { op_of[r] = k.to_u32() }
-                }
-            }
-            let k = op_of[j]
-            if k != std.u32.MAX {
-                q.operands[k.to_u64()].node = expr_id(i)
-                op_of[i] = k
-            }
-        }
-    }
 }
 
 priv fn push_rowid_lit(
@@ -122,7 +54,7 @@ priv fn collect_rowid_in(
     let base = il.first.to_u64()
     let count = il.count.to_u64()
     if count == 0 { return true }
-    if count > max_keys || base > q.args.len() || count > q.args.len() - base { return false }
+    if count > max_keys || !expr_args_in_bounds(q.args.len(), base, count) { return false }
     for i in 0..count {
         if !push_rowid_lit(q, q.args[base + i], range, max_keys, mut out) { return false }
     }
@@ -206,23 +138,45 @@ priv fn extract_rowid_in_or(
     best
 }
 
+/// Maximum rowid `IN`/`OR` list length allowed to preempt a competing
+/// bounded secondary index, independent of database page count. Each sought
+/// row re-evaluates the residual `WHERE` (including linear `eval_in`), so
+/// larger lists keep the secondary index probe instead of risking `O(k^2)`
+/// comparisons against a selective index.
+priv const COMPETING_ROWID_LIST_CAP: u64 = 16
+
+@inline
+priv fn rowid_list_limit(cap: u64, index: Option<IndexPlan>) -> u64 {
+    if index is .Some(ix) && !(ix.access is .All) {
+        std.num.min(cap, COMPETING_ROWID_LIST_CAP)
+    } else {
+        cap
+    }
+}
+
 /// True when `e` contains a bounded rowid `IN`/`OR` conjunct that `open_scan`
-/// could select under any `probe_budget`, so `select_plan` keeps index-enforced
-/// conjuncts in the residual filter without disabling unrelated disjunctions.
-priv fn has_rowid_disjunction(q: Query, t: TableRef, e: ExprId) -> bool {
+/// could select ahead of `index` under any `probe_budget`, so `select_plan`
+/// keeps index-enforced conjuncts in the residual filter without disabling
+/// unrelated or over-cap disjunctions.
+priv fn has_rowid_disjunction(
+    q: Query, t: TableRef, e: ExprId, range: RowRange, index: IndexPlan,
+) -> bool {
     !t.without_rowid && has_disjunctive_conjunct(q, e, 0) &&
-        extract_rowid_in_or(q, t, e, RowRange {}, MAX_INDEX_IDS) is .Some
+        extract_rowid_in_or(q, t, e, range, rowid_list_limit(MAX_INDEX_IDS, .Some(index))) is .Some
 }
 
 /// Choose a sorted, deduplicated rowid seek list for an unforced query when
 /// `fe` holds a bounded rowid `IN`/`OR` conjunct, shared by direct probing and
-/// pull-cursor opening. Empty and singleton lists always win; multi-rowid lists
-/// yield to a unique-equality secondary index or when `len >= cap`.
+/// pull-cursor opening. Against a bounded secondary index, extraction is capped
+/// at `COMPETING_ROWID_LIST_CAP` regardless of `cap`; within that bound, empty
+/// and singleton lists always win, while multi-rowid lists yield to a
+/// unique-equality secondary index or when `len >= cap`.
 priv fn select_rowid_in_or(
     q: Query, t: TableRef, fe: ExprId, range: RowRange, cap: u64, index: Option<IndexPlan>,
 ) -> Option<Vec<i64>> {
     if !has_disjunctive_conjunct(q, fe, 0) { return .None }
-    let .Some(rids) = extract_rowid_in_or(q, t, fe, range, cap) else { return .None }
+    let max_keys = rowid_list_limit(cap, index)
+    let .Some(rids) = extract_rowid_in_or(q, t, fe, range, max_keys) else { return .None }
     if rids.len() <= 1 { return .Some(move rids) }
     if (index is .Some(ix) && ix.unique_eq) || rids.len() >= cap { return .None }
     if q.row_order ?? false { rids.reverse() }
