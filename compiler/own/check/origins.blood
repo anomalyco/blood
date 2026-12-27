@@ -575,6 +575,70 @@ priv fn check_resolved_paths(
     let memo: Option<TypeMemo> = .None
     check_resolved_paths_in(d, loans, cur, paths, access, mut memo)
 }
+/// First ancestor of `flow_holder_base(d, path)` (stopping at a `ScopeFrame`) that carries any
+/// origin bit in `cur.origins`: the exact level `check_resolved_paths_in` inspects for `path`.
+priv fn check_first_origin_level(d: BodyDomains, cur: StateCursor, path: OwnPathId) -> Option<OwnPathId> {
+    let at = Option<OwnPathId>.Some(flow_holder_base(d, path))
+    while at is Option.Some(level) {
+        if path_is_scope_frame(d, level) { return .None }
+        if flow_path_any(d, cur.origins, level, false) { return .Some(level) }
+        at = d.tree.paths[blood.Ordinal.index(level)].up
+    }
+    .None
+}
+
+/// Appends `value` to `out` if absent, deferring the `n_paths`-bit visited set on tiny results.
+priv fn check_push_resolved(n_paths: u64, value: OwnPathId, mut out: Vec<OwnPathId>, mut seen: FlowWorklist, mut seen_init: bool) {
+    if !seen_init && n_paths > 128 && out.len() < 8 {
+        if !out.contains(value) { out.push(value) }
+    } else {
+        if !seen_init {
+            seen = flow_wl_new(n_paths)
+            for p in out { let _ = flow_bits_mark(mut seen, blood.Ordinal.index(p)) }
+            seen_init = true
+        }
+        if flow_bits_mark(mut seen, blood.Ordinal.index(value)) { out.push(value) }
+    }
+}
+
+/// Enqueues each direct parent of `loan` (stopping at `SplitHalf`, which `check_split_lender_paths`
+/// handles) that is not already live in `cur.origins` at the inspected origin level of one of
+/// `covered_levels` (the exact projected lenders pushed for `loan`). When the intermediate holder
+/// is still live with that parent (e.g. disjoint fields `s.x` and `s.y`), the main queue projects
+/// the field suffix cleanly; when it was a dead temp, rebound local, truncated, or absent, walking
+/// `parents` preserves the ancestor lender without mis-projecting `steps`.
+priv fn check_queue_uncovered_parents(
+    d: BodyDomains, loans: LoanTable, cur: StateCursor, n_loans: u64, loan: LoanMeta,
+    covered_levels: Vec<OwnPathId>, mut anc_stack: Vec<u64>, mut anc_marked: Vec<u64>,
+    mut anc_seen: FlowWorklist, mut anc_init: bool,
+) {
+    if loan.source is LoanSource.SplitHalf || loan.parents.len() == 0 { return }
+    for pid in loan.parents {
+        let pi = blood.Ordinal.index(pid)
+        if pi >= n_loans { continue }
+        if covered_levels.any({ lv => flow_path_has_bit(d, cur.origins, lv, false, pi) }) { continue }
+        // A `mut` formal's parentless `Entry` loan on an enclosing unfolded path (e.g. `c`) is
+        // already represented more precisely by the pushed projected lender under it (e.g.
+        // `c.slots[]`), even when a deeper `Held` slot shadows `c` in `check_first_origin_level`.
+        let pm = loans.metas[pi]
+        if pm.role is LoanRole.Entry && pm.parents.len() == 0 && pm.lender_len == 1u16
+            && check_lender_paths_valid(loans, d, pm.lender_off.to_u64(), 1u64, LenderPathCheck.PathsOnly) {
+            let pl = loans.lender_pool[pm.lender_off.to_u64()]
+            if covered_levels.any({ lv => flow_skip_self_lender(d, pl, lv) }) {
+                continue
+            }
+        }
+        if !anc_init {
+            anc_seen = flow_wl_new(n_loans)
+            anc_init = true
+        }
+        if flow_bits_mark(mut anc_seen, pi) {
+            anc_stack.push(pi)
+            anc_marked.push(pi)
+        }
+    }
+}
+
 priv fn check_resolved_paths_in(
     d: BodyDomains, loans: LoanTable, cur: StateCursor, paths: Vec<OwnPathId>,
     access: ResolveAccess, mut memo: Option<TypeMemo>,
@@ -584,51 +648,93 @@ priv fn check_resolved_paths_in(
     let n_loans = loans.metas.len()
     let seen = flow_wl_new(0u64)
     let seen_init = false
+    let anc_stack: Vec<u64> = []
+    let anc_seen = flow_wl_new(0u64)
+    let anc_init = false
+    let anc_marked: Vec<u64> = []
+    let covered_levels: Vec<OwnPathId> = []
     let qi: u64 = 0
     while qi < out.len() {
         let path = out[qi]
         qi = qi + 1
         if access is .Write { g, env } && check_own_place_in(g, env, d, path, mut memo) { continue }
+        let Option.Some(level) = check_first_origin_level(d, cur, path) else { continue }
         let steps = d.tree.paths[blood.Ordinal.index(path)].steps
-        let at = Option<OwnPathId>.Some(flow_holder_base(d, path))
-        while at is Option.Some(level) {
-            if path_is_scope_frame(d, level) { break }
-            if !flow_path_any(d, cur.origins, level, false) { at = d.tree.paths[blood.Ordinal.index(level)].up; continue }
-            let bits = flow_path_words(d, cur.origins, level, false)
-            let first = d.tree.paths[blood.Ordinal.index(level)].steps.len()
-            for wi in 0..bits.len() {
-                let word = bits[wi]
-                while word != 0 {
-                    let li = wi * 64 + word.trailing_zeros()
-                    word = word & (word - 1)
-                    if li >= n_loans { break }
-                    let loan = loans.metas[li]
-                    if access is .Write && loan.kind != .Mut { continue }
+        let bits = flow_path_words(d, cur.origins, level, false)
+        let first = d.tree.paths[blood.Ordinal.index(level)].steps.len()
+        // A `.View` `handed_out` loan (e.g. `id<T>(move c)`) keeps its `.Mut` backing provenance
+        // in `meta.parents`; follow its parents on `.Write` without pushing its own lender, unless
+        // `level` is an unfolded `view` handle.
+        let follow_handed = !(access is .Write)
+            || path_handle(d, level) != HandleKind.View || flow_slot_folded(d, level)
+        let any_skipped = false
+        for wi in 0..bits.len() {
+            let word = bits[wi]
+            while word != 0 {
+                let li = wi * 64 + word.trailing_zeros()
+                word = word & (word - 1)
+                if li >= n_loans { break }
+                let loan = loans.metas[li]
+                let handed_only = access is .Write && loan.kind != .Mut
+                if handed_only && !(loan.handed_out && follow_handed) { continue }
+                let has_parents = !(loan.source is LoanSource.SplitHalf) && loan.parents.len() > 0
+                if has_parents { covered_levels.truncate(0) }
+                if !handed_only {
                     for k in 0..loan.lender_len.to_u64() {
                         let lender = loans.lender_pool[loan.lender_off.to_u64() + k]
-                        if own_path_covers(d.tree, lender, level) { continue }
-                        // The deepest tracked place under the lender along the suffix: it covers the
-                        // place itself when the tree never named it.
+                        if flow_skip_self_lender(d, lender, level) { continue }
+                        // The deepest tracked place under the lender along the suffix: it covers
+                        // the place itself when the tree never named it.
                         let value = lender
                         if !loan.lender_truncated {
                             for si in first..steps.len() { value = flow_child(d, value, steps[si]) ?? break }
                         }
-                        // Avoid allocating a multi-word bitset for tiny results on large path trees.
-                        if !seen_init && n_paths > 128 && out.len() < 8 {
-                            if !out.contains(value) { out.push(value) }
-                        } else {
-                            if !seen_init {
-                                seen = flow_wl_new(n_paths)
-                                for p in out { let _ = flow_bits_mark(mut seen, blood.Ordinal.index(p)) }
-                                seen_init = true
-                            }
-                            if flow_bits_mark(mut seen, blood.Ordinal.index(value)) { out.push(value) }
+                        check_push_resolved(n_paths, value, mut out, mut seen, mut seen_init)
+                        // Record `value`'s live origin level even when `check_own_place_in` stops
+                        // the `.Write` walk at `value`: a parent still live there (such as a `mut`
+                        // formal's `Entry` loan on the enclosing struct) is already governed by
+                        // the main loop and must not widen a disjoint field back to the whole root.
+                        if has_parents && !loan.lender_truncated {
+                            if check_first_origin_level(d, cur, value) is .Some(lv) { covered_levels.push(lv) }
                         }
                     }
                 }
+                if has_parents {
+                    check_queue_uncovered_parents(d, loans, cur, n_loans, loan, covered_levels, mut anc_stack, mut anc_marked, mut anc_seen, mut anc_init)
+                }
             }
-            break
         }
+        while anc_stack.try_pop() is .Some(pi) {
+            let pm = loans.metas[pi]
+            if pm.source is LoanSource.SplitHalf { continue }
+            let pm_handed_only = access is .Write && pm.kind != .Mut
+            if pm_handed_only && !(pm.handed_out && follow_handed) {
+                if pm.handed_out { any_skipped = true }
+                continue
+            }
+            let has_gp = pm.parents.len() > 0
+            if has_gp { covered_levels.truncate(0) }
+            if !pm_handed_only {
+                for k in 0..pm.lender_len.to_u64() {
+                    let lender = loans.lender_pool[pm.lender_off.to_u64() + k]
+                    if flow_skip_self_lender(d, lender, level) { any_skipped = true; continue }
+                    // Ancestor lenders are pushed unprojected: `steps[first..]` belongs to `level`.
+                    check_push_resolved(n_paths, lender, mut out, mut seen, mut seen_init)
+                    if has_gp && !pm.lender_truncated {
+                        if check_first_origin_level(d, cur, lender) is .Some(lv) { covered_levels.push(lv) }
+                    }
+                }
+            }
+            if has_gp {
+                check_queue_uncovered_parents(d, loans, cur, n_loans, pm, covered_levels, mut anc_stack, mut anc_marked, mut anc_seen, mut anc_init)
+            }
+        }
+        // If any ancestor was skipped for this `level`, clear every ancestor marked during this
+        // `level` so an intermediate node `A -> B` cannot hide `B` from a later `level`.
+        if any_skipped {
+            for si in anc_marked { flow_bits_clear(mut anc_seen, si) }
+        }
+        anc_marked.truncate(0)
     }
     out
 }
