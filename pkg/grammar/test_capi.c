@@ -576,6 +576,7 @@ static void test_r4_capi_regressions(void) {
         const int want[3] = {1, 0, 0};
         for (size_t i = 0; i < 3; i++) {
             uint64_t mn = bg_matcher_new(gn);
+            assert(mn != 0);
             int ok = bg_matcher_accept_bytes(mn, (const uint8_t *)cases[i], 1) == 1
                 && bg_matcher_is_complete(mn) == 1;
             assert(ok == want[i]);
