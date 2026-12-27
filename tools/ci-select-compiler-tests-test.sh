@@ -1578,6 +1578,7 @@ put_file r37 compiler/llvm/ffi/cresults.blood 'fn cresults() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/sub/thing.blood 'fn thing() -> u32 { 1 }'
 put_file r37 compiler/llvm/runtime/sub/package.blood 'package compiler.llvm.runtime.sub'
 put_file r37 compiler/llvm/ffi/trampoline_emit.blood 'fn trampoline_emit() -> u32 { 1 }'
+put_file r37 compiler/codegen/c_ffi.blood 'fn c_ffi() -> u32 { 1 }'
 put_file r37 compiler/llvm/ffi/cdylib_embed.blood 'fn cdylib_embed() -> u32 { 1 }'
 put_file r37 compiler/llvm/buf/resize.blood 'fn resize() -> u32 { 1 }'
 put_file r37 compiler/llvm/llvm_unit_entry.blood 'fn unit_entry() -> u32 { 1 }'
@@ -1707,6 +1708,12 @@ EOF
 put_file r37 compiler/llvm/ffi/trampoline_emit.blood 'fn trampoline_emit() -> u32 { 2 }'
 commit_all r37 edit-ffi-trampoline-emit
 check_select r37 "llvm move: ffi/trampoline_emit.blood selects trampoline and ffi callback suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/llvm/ffi_callback_tests.blood
+compiler/llvm/llvm_trampoline_tests.blood
+EOF
+put_file r37 compiler/codegen/c_ffi.blood 'fn c_ffi() -> u32 { 2 }'
+commit_all r37 edit-codegen-c-ffi
+check_select r37 "llvm move: codegen/c_ffi.blood selects trampoline and ffi callback suites" HEAD~1 HEAD 0 <<'EOF'
 compiler/llvm/ffi_callback_tests.blood
 compiler/llvm/llvm_trampoline_tests.blood
 EOF
@@ -3498,6 +3505,7 @@ EOF
 done
 for ui_test in \
   compiler/llvm/clmul_x86_tests.blood \
+  compiler/llvm/ffi_callback_tests.blood \
   compiler/llvm/llvm_consts_tests.blood \
   compiler/llvm/llvm_r2_ssot_tests.blood \
   compiler/llvm/llvm_rt_sigs_tests.blood \
@@ -3514,6 +3522,7 @@ put_file r46 compiler/codegen/unit_input.blood 'fn changed2() -> u32 { 3 }'
 commit_all r46 edit-codegen-unit-input
 check_select r46 "compiler/codegen/unit_input.blood selects moved unit-input suites" HEAD~1 HEAD 0 <<'EOF'
 compiler/llvm/clmul_x86_tests.blood
+compiler/llvm/ffi_callback_tests.blood
 compiler/llvm/llvm_consts_tests.blood
 compiler/llvm/llvm_r2_ssot_tests.blood
 compiler/llvm/llvm_rt_sigs_tests.blood
