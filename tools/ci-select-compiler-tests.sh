@@ -715,17 +715,19 @@ while IFS= read -r f; do
     # interp_seq_tests.blood; nested test edits skip this extra eval mapping.
     compiler/eval/value.blood|compiler/eval/value/*.blood)
       if ! is_test_file "$f"; then
-        for _et in audit_soundness_vm budget buf_write derive_meta interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_view vm_fibers; do
+        for _et in audit_soundness_vm budget buf_write derive_meta interp interp_edges interp_host interp_place interp_rt_cells interp_seq interp_seq_bytes interp_seq_place value_gc value_str value_view vm_fibers; do
           pick "compiler/eval/${_et}_tests.blood"
         done
         pick "compiler/eval/value/clone_tests.blood"
+        pick "compiler/drive/vm_chars_const_e2e_tests.blood"
       fi
       ;;
     compiler/eval/interp_seq.blood)
-      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc vm_exec; do
+      for _et in budget consts interp interp_rt_cells interp_scalar interp_seq_bytes interp_seq_place value_gc value_str vm_exec; do
         pick "compiler/eval/${_et}_tests.blood"
       done
       pick "compiler/eval/value/clone_tests.blood"
+      pick "compiler/drive/vm_chars_const_e2e_tests.blood"
       ;;
     compiler/eval/interp.blood) pick "compiler/eval/budget_tests.blood"; pick "compiler/eval/interp_edges_tests.blood"; pick "compiler/eval/interp_rt_cells_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
     compiler/eval/vm_exec.blood) pick "compiler/eval/audit_soundness_vm_tests.blood"; pick "compiler/eval/value_gc_tests.blood" ;;
