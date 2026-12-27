@@ -142,6 +142,7 @@ They have no TLS 1.2 and don't check whether a certificate was revoked. They are
 
 ## The prebuilt standard library
 
-`blood` ships with `std` already compiled and checked, in a `std-store` directory. Inside a checkout
-of Blood itself, it builds from the checkout's `std/`. `BLOOD_STD_STORE=DIR` uses another copy, and fails if
-it can't read it. `BLOOD_STD_STORE=0` loads none (no `std` fallback); unset it to restore.
+`blood` ships a prebuilt `std-store`. With local `std/package.blood`, commands stage `std/`, except
+POSIX unfrozen non-`std` `build`/`run` on a cold or backed private cursor matching `std/` (unbacked
+cursors and edits stay local). Elsewhere, `BLOOD_STD_STORE=DIR` fails if unreadable and
+`BLOOD_STD_STORE=0` loads no `std`; unset to restore.
