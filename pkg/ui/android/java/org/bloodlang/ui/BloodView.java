@@ -918,7 +918,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             return;
         }
         readerSyncDeferred = deferred;
-        dispatch(owner, 263, 1, 1, deferred ? 1 : 0, System.nanoTime(), null, false);
+        dispatch(owner, 263, 1, 1, deferred ? 1 : 0, System.nanoTime(), null, !deferred);
     }
 
     private void runReaderFlush() {
