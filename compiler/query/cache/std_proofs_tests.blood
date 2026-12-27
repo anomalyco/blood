@@ -3241,3 +3241,168 @@ test "shared std proof lease holds proof.lock while active and keeps base maps a
         assert !proof_lock_is_busy(lock_path)?
     }
 }
+
+@derive(Copy)
+priv enum ProofLockStatFault { MissingId, MismatchPath }
+
+priv layer ProofLockStatFs(
+    target: str,
+    fault: ProofLockStatFault,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat(path)?
+        if path != target { return st }
+        match fault {
+            .MissingId => std.sys.Stat { inode: 0u64, inode_hi: 0u64, ..st }
+            .MismatchPath => {
+                let next = if st.inode == 1u64 { 2u64 } else { st.inode ^ 1u64 }
+                std.sys.Stat { inode: next, ..st }
+            }
+        }
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        match fault {
+            .MissingId => std.sys.Stat { inode: 0u64, inode_hi: 0u64, ..st }
+            .MismatchPath => st
+        }
+    }
+    ..
+}
+
+test "std proof lease rejects absent or changed FileId and cleanup keeps aliased std_proof_dir" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let root = std.os.temp_dir(std.sys.temp_dir(), "k2-shared-std-guards")?
+        defer { std.os.remove_all(root) ?? () }
+        let std_root = "$root/std-v1"
+        let store = "$root/app-store"
+        let cache_dir = "$root/cache"
+        let local_std = "$cache_dir/std"
+        let spare_std = "$cache_dir/spare/std"
+        std.sys.Fs.make_dir_all(local_std)?
+        let key = blood_core.digest("blood.test.shared-std-guards.v1", b"v1")
+        let target = CloseTarget { triple: "x86_64-unknown-linux-gnu" }
+        let source = seed_target_build_proof_in(std_root, "$root/seed", key, target)?
+        let lock_path = "${source.dir}/proof.lock"
+        {
+            let created = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+            std.sys.close_quiet(move created)
+        }
+
+        // Post-lock `FileId` check fails closed on `(.None, .None)` and on a replaced inode,
+        // releasing the shared lock before returning `CacheFault.Stale`.
+        let no_id_res = provide { ProofLockStatFs(lock_path.clone(), .MissingId) } {
+            try std_proof_lease_acquire(.Some(source.dir.clone()))
+        }
+        assert no_id_res is .Err(.Stale) && !proof_lock_is_busy(lock_path)?
+        let swap_res = provide { ProofLockStatFs(lock_path.clone(), .MismatchPath) } {
+            try std_proof_lease_acquire(.Some(source.dir.clone()))
+        }
+        assert swap_res is .Err(.Stale) && !proof_lock_is_busy(lock_path)?
+
+        // Copy the certified proof into `$cache_dir/std` to verify cleanup never unlinks it.
+        for entry in std.sys.Fs.list(source.dir)? {
+            let raw = std.sys.Fs.read("${source.dir}/${entry.name}")?
+            std.sys.Fs.write("$local_std/${entry.name}", raw)?
+        }
+        let orig_memo = std.sys.Fs.read("$local_std/memo.pack")?
+        let orig_ix = std.sys.Fs.read("$local_std/intern.pack")?
+        let local_src = StdSource { dir: local_std.clone(), ..source.clone() }
+        let p1_c = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 1 }, .Contract)
+        let p2_c = member_product(blood_core.DefId { hi: LIBRARY_WRITER, lo: 2 }, .Contract)
+        let req1 = proof_question()
+        req1.upstream = .Some(key)
+        req1.cache_dir = cache_dir.clone()
+        req1.scope = .Roots([p1_c])
+        req1.proofs = .Some(local_src)
+
+        // 1. Seeded install into `.Main` preserves `$cache_dir/std`.
+        let cuts = blood.store_v2.Cuts {}
+        blood.store_v2.initialize(store, K2_WRITER, "main", mut cuts)?
+        let o1 = blood.store_v2.recover_tip(store)?
+        let g = blood.store_v2.StdGenesis.open(std_root, key, LIBRARY_WRITER)
+            ?? fail CacheFault.Missing
+        let .Ok(_) = o1.prepare_genesis(move g, [])? else { fail CacheFault.Invariant }
+        let ev1 = run_query(move o1, SeedTargetStage {}, req1.clone(), .WhenClean)?
+        assert ev1.result.stats.install_failures == 0
+        ev1.reader.close()
+        let s1 = read_seal(cache_dir)?
+        assert s1.image.slot is .Main && s1.image.prefix is .Some(_)
+        assert std.sys.Fs.read("$local_std/memo.pack")? == orig_memo
+        assert std.sys.Fs.read("$local_std/intern.pack")? == orig_ix
+
+        // 2. Rotating non-`.Base` `proof_parent_rewrite` (`.Main -> .Spare`, `was_seeded = false`)
+        //    preserves `$old_dir/std` (`$cache_dir/std`).
+        let req2 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-alias-spare")),
+            scope: .Roots([p1_c, p2_c]),
+            ..req1.clone()
+        }
+        let ev2 = run_query(
+            move blood.store_v2.recover_tip(store)?, SeedTargetStage {}, req2, .WhenClean,
+        )?
+        assert ev2.result.stats.install_failures == 0 && ev2.result.stats.std_prefix == 0
+        ev2.reader.close()
+        let s2 = read_seal(cache_dir)?
+        assert s2.image.slot is .Spare && s2.image.prefix is .Some(_)
+        assert std.sys.Fs.read("$local_std/memo.pack")? == orig_memo
+        assert std.sys.Fs.read("$local_std/intern.pack")? == orig_ix
+
+        // 3. `.Base` rebase (`.Spare -> .Main`) with a trailing-slash `std_proof_dir` alias
+        //    preserves `$cache_dir/std` even after `cache.std_proof_dir` is cleared.
+        let req3 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-alias-base-main")),
+            proofs: .None,
+            std_proof_dir: .Some("$local_std/"),
+            ..req1.clone()
+        }
+        req3.domains.contract = blood_core.DomainDigest {
+            policy: blood_core.input_digest(b"shared-std-guards-d3"), ..req3.domains.contract
+        }
+        let ev3 = run_query(
+            move blood.store_v2.recover_tip(store)?, SeedTargetStage {}, req3, .WhenClean,
+        )?
+        assert ev3.result.stats.install_failures == 0
+        ev3.reader.close()
+        let s3 = read_seal(cache_dir)?
+        assert s3.image.slot is .Main && s3.image.prefix is .None
+        assert std.sys.Fs.read("$local_std/memo.pack")? == orig_memo
+        assert std.sys.Fs.read("$local_std/intern.pack")? == orig_ix
+
+        // 4. `.Base` install (`.Main -> .Spare`) with a symlink (or `.` segment on Windows)
+        //    pointing to `$cache_dir/spare/std` preserves it; a disjoint `std_proof_dir` still
+        //    cleans up leftover `$cache_dir/std` packs.
+        std.sys.Fs.make_dir_all(spare_std)?
+        let sentinel: Vec<u8> = [7u8, 8u8, 9u8]
+        std.sys.Fs.write("$spare_std/memo.pack", sentinel)?
+        std.sys.Fs.write("$spare_std/intern.pack", sentinel)?
+        let spare_alias = if std.os.target() is .Windows {
+            "$cache_dir/spare/./std"
+        } else {
+            let link = "$root/spare-std-link"
+            std.sys.Fs.symlink(spare_std, link)?
+            link
+        }
+        let req4 = QueryRequest {
+            checkout: .Some(blood_core.input_digest(b"co-alias-base-spare")),
+            proofs: .None,
+            std_proof_dir: .Some(spare_alias),
+            ..req1
+        }
+        req4.domains.contract = blood_core.DomainDigest {
+            policy: blood_core.input_digest(b"shared-std-guards-d4"), ..req4.domains.contract
+        }
+        let ev4 = run_query(
+            move blood.store_v2.recover_tip(store)?, SeedTargetStage {}, req4, .WhenClean,
+        )?
+        assert ev4.result.stats.install_failures == 0
+        ev4.reader.close()
+        let s4 = read_seal(cache_dir)?
+        assert s4.image.slot is .Spare && s4.image.prefix is .None
+        assert std.sys.Fs.read("$spare_std/memo.pack")? == sentinel
+        assert std.sys.Fs.read("$spare_std/intern.pack")? == sentinel
+        assert !(std.sys.Fs.exists("$local_std/memo.pack")?)
+        assert !(std.sys.Fs.exists("$local_std/intern.pack")?)
+    }
+}
