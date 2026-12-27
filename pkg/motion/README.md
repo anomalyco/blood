@@ -10,6 +10,7 @@ and WASM. `caps: []`, no dependencies and no `unsafe`; every file is namespace `
 | `motion_tokens.blood` | Designer spring tokens (`INSTANT` through `CAMERA`), generated from the motion-preset source |
 | `ease.blood` | Analytic `Ease` curves, presets (`snap`, `whip`, `glide`, `crisp`, `exit`), `ease_eval`, `ease_at`, and eased windows |
 | `flow.blood` | Measured `Reach` paths (`Knot`, `Mark`) and `Pulse` timing, with `FlowError` |
+| `odometer.blood` | Continuous decimal `Odometer` (`Odometer.Wheel`, `Odometer.Faces`) |
 
 ```blood
 let s = motion.POP.enter

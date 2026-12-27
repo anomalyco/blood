@@ -4062,6 +4062,9 @@ put_file r55 std/sys_host_tests.blood 'test "sh" {}'
 put_file r55 std/json/schema.blood 'fn js() -> u32 { 1 }'
 put_file r55 std/json/schema_tests.blood 'test "js" {}'
 put_file r55 std/json/derive_runtime_tests.blood 'test "dr" {}'
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 1 }'
+put_file r55 std/sim/net_tests.blood 'test "sn" {}'
+put_file r55 std/sim/net_edge_tests.blood 'test "se" {}'
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 1 }'
 put_file r55 std/rt/buf_tests.blood 'test "rb" {}'
 put_file r55 std/rt/io_tests.blood 'test "io" {}'
@@ -4170,6 +4173,13 @@ std/json/derive_runtime_tests.blood
 std/json/schema_tests.blood
 EOF
 
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 2 }'
+commit_all r55 edit-std-sim-net
+check_select r55 "std/sim/net.blood selects net_tests and net_edge_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sim/net_edge_tests.blood
+std/sim/net_tests.blood
+EOF
+
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 2 }'
 commit_all r55 edit-std-rt-buf
 check_select r55 "std/rt/buf.blood selects buf_tests and io_tests" HEAD~1 HEAD 0 <<'EOF'
@@ -4200,6 +4210,9 @@ for _tf in   compiler/eval/interp_scalar_tests.blood   compiler/check/scalar_tes
 do
   put_file r56 "$_tf" 'test "t" {}'
 done
+put_file r56 compiler/lint/copy_rules.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/borrow_arg.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/extra_tests.blood 'test "t" {}'
 commit_all r56 base
 
 _r56_seq=0
@@ -4242,6 +4255,9 @@ compiler/llvm/variables.blood|compiler/llvm/llvm_metadata_tests.blood
 compiler/dev/worker.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
 compiler/dev/cases.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
 compiler/lint/types.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/borrow_arg.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/extra_tests.blood|compiler/lint/copy_rules/extra_tests.blood
 compiler/drive/lint/fix_plan.blood|compiler/lint/fixable_tests.blood
 compiler/drive/lint/run.blood|compiler/lint/fixable_tests.blood
 compiler/diag/render/human.blood|compiler/diag/scalpel_tests.blood
@@ -4252,11 +4268,11 @@ CASES
 
 # 56. drive/drive_core/emit mappings and remaining direct-owner edges.
 init_repo r57
-for _f in   compiler/drive/cli/rewrite.blood   compiler/drive/cli/rewrite/migration.blood   compiler/drive/lint/graph.blood   compiler/drive/cli/views.blood   compiler/drive/cli.blood   compiler/drive/lint/config.blood   compiler/drive_core/toolchain/clang_config.blood   compiler/drive_core/workspace/locked_cache.blood   compiler/emit/dev/selection.blood   compiler/emit/dev/projection.blood   compiler/emit/cc_digest.blood   compiler/emit/native/probe/paths.blood   compiler/cfg/emit_bir/blocks.blood   compiler/diag/render/highlight.blood
+for _f in   compiler/drive/cli/rewrite.blood   compiler/drive/cli/rewrite/migration.blood   compiler/drive/lint/graph.blood   compiler/drive/cli/views.blood   compiler/drive/cli.blood   compiler/drive/lint/config.blood   compiler/drive_core/toolchain/clang_config.blood   compiler/drive_core/workspace/locked_cache.blood   compiler/emit/dev/selection.blood   compiler/emit/dev/projection.blood   compiler/emit/cc_digest.blood   compiler/emit/native/probe/paths.blood   compiler/cfg/emit_bir/blocks.blood   compiler/diag/render/highlight.blood   compiler/diag/render/fault.blood
 do
   put_file r57 "$_f" 'fn f() -> u32 { 1 }'
 done
-for _tf in   compiler/drive/cli/rewrite/hints_tests.blood   compiler/drive/cli/rewrite/release_tests.blood   compiler/drive/rewrite_tests.blood   compiler/drive/lint/dead_tests.blood   compiler/drive/scalpel_tests.blood   compiler/drive/session/prepare_readonly_tests.blood   compiler/drive_core/toolchain/clang_config_tests.blood   compiler/drive_core/toolchain/direct_ld_tests.blood   compiler/drive_core/toolchain/link_toolchain_tests.blood   compiler/drive_core/toolchain/lld_tests.blood   compiler/drive_core/toolchain/win_lld_tests.blood   compiler/drive_core/toolchain/link_exec_tests.blood   compiler/drive_core/workspace/lock_tests.blood   compiler/drive_core/workspace/pkg_manifest_tests.blood   compiler/drive_core/workspace/ws_sibling_tests.blood   compiler/drive/packages/fetch_tests.blood   compiler/drive/packages/cli_tests.blood   compiler/emit/cc/toolcache_tests.blood   compiler/emit/link_proof_tests.blood   compiler/emit/darwin_shim_tests.blood   compiler/emit/dev/index_tests.blood   compiler/emit/dev_incremental_tests.blood   compiler/emit/cache_key_prop_tests.blood   compiler/emit/cc_tests.blood   compiler/drive/build/ref_swap_tests.blood   compiler/drive/build/incremental_diff_tests.blood   compiler/drive/build/product_tests.blood   compiler/cfg/lower_bir_bounds_tests.blood   compiler/diag/scalpel_tests.blood
+for _tf in   compiler/drive/cli/rewrite/hints_tests.blood   compiler/drive/cli/rewrite/release_tests.blood   compiler/drive/rewrite_tests.blood   compiler/drive/lint/dead_tests.blood   compiler/drive/scalpel_tests.blood   compiler/drive/session/prepare_readonly_tests.blood   compiler/drive_core/toolchain/clang_config_tests.blood   compiler/drive_core/toolchain/direct_ld_tests.blood   compiler/drive_core/toolchain/link_toolchain_tests.blood   compiler/drive_core/toolchain/lld_tests.blood   compiler/drive_core/toolchain/win_lld_tests.blood   compiler/drive_core/toolchain/link_exec_tests.blood   compiler/drive_core/workspace/lock_tests.blood   compiler/drive_core/workspace/pkg_manifest_tests.blood   compiler/drive_core/workspace/ws_sibling_tests.blood   compiler/drive/packages/fetch_tests.blood   compiler/drive/packages/cli_tests.blood   compiler/emit/cc/toolcache_tests.blood   compiler/emit/link_proof_tests.blood   compiler/emit/darwin_shim_tests.blood   compiler/emit/dev/index_tests.blood   compiler/emit/dev_incremental_tests.blood   compiler/emit/cache_key_prop_tests.blood   compiler/emit/cc_tests.blood   compiler/drive/build/ref_swap_tests.blood   compiler/drive/build/incremental_diff_tests.blood   compiler/drive/build/product_tests.blood   compiler/cfg/lower_bir_bounds_tests.blood   compiler/diag/scalpel_tests.blood   compiler/diag/causal_notes_tests.blood   compiler/drive/qv2/evidence_tests.blood
 do
   put_file r57 "$_tf" 'test "t" {}'
 done
@@ -4294,6 +4310,7 @@ compiler/emit/cc_digest.blood|compiler/drive/build/incremental_diff_tests.blood 
 compiler/emit/native/probe/paths.blood|compiler/drive/build/product_tests.blood compiler/emit/darwin_shim_tests.blood
 compiler/cfg/emit_bir/blocks.blood|compiler/cfg/lower_bir_bounds_tests.blood
 compiler/diag/render/highlight.blood|compiler/diag/scalpel_tests.blood
+compiler/diag/render/fault.blood|compiler/diag/causal_notes_tests.blood compiler/drive/qv2/evidence_tests.blood
 CASES
 
 # 57. Fail-closed live unmapped-test ratchet over the trees owned by compiler-tests
