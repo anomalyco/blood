@@ -4062,6 +4062,9 @@ put_file r55 std/sys_host_tests.blood 'test "sh" {}'
 put_file r55 std/json/schema.blood 'fn js() -> u32 { 1 }'
 put_file r55 std/json/schema_tests.blood 'test "js" {}'
 put_file r55 std/json/derive_runtime_tests.blood 'test "dr" {}'
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 1 }'
+put_file r55 std/sim/net_tests.blood 'test "sn" {}'
+put_file r55 std/sim/net_edge_tests.blood 'test "se" {}'
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 1 }'
 put_file r55 std/rt/buf_tests.blood 'test "rb" {}'
 put_file r55 std/rt/io_tests.blood 'test "io" {}'
@@ -4168,6 +4171,13 @@ commit_all r55 edit-std-json-schema
 check_select r55 "std/json/schema.blood selects schema_tests and derive_runtime_tests" HEAD~1 HEAD 0 <<'EOF'
 std/json/derive_runtime_tests.blood
 std/json/schema_tests.blood
+EOF
+
+put_file r55 std/sim/net.blood 'fn sn() -> u32 { 2 }'
+commit_all r55 edit-std-sim-net
+check_select r55 "std/sim/net.blood selects net_tests and net_edge_tests" HEAD~1 HEAD 0 <<'EOF'
+std/sim/net_edge_tests.blood
+std/sim/net_tests.blood
 EOF
 
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 2 }'
