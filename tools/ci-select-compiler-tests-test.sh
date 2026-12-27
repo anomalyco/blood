@@ -4181,6 +4181,9 @@ for _tf in   compiler/eval/interp_scalar_tests.blood   compiler/check/scalar_tes
 do
   put_file r56 "$_tf" 'test "t" {}'
 done
+put_file r56 compiler/lint/copy_rules.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/borrow_arg.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/lint/copy_rules/extra_tests.blood 'test "t" {}'
 commit_all r56 base
 
 _r56_seq=0
@@ -4223,6 +4226,9 @@ compiler/llvm/variables.blood|compiler/llvm/llvm_metadata_tests.blood
 compiler/dev/worker.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
 compiler/dev/cases.blood|compiler/dev/cases_tests.blood compiler/dev/channel_tests.blood
 compiler/lint/types.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/borrow_arg.blood|compiler/drive/cli/eval_dx_tests.blood compiler/lint/fixable_tests.blood
+compiler/lint/copy_rules/extra_tests.blood|compiler/lint/copy_rules/extra_tests.blood
 compiler/drive/lint/fix_plan.blood|compiler/lint/fixable_tests.blood
 compiler/drive/lint/run.blood|compiler/lint/fixable_tests.blood
 compiler/diag/render/human.blood|compiler/diag/scalpel_tests.blood
@@ -4523,37 +4529,6 @@ commit_all r_cfg_place_overlap edit-other
 check_select r_cfg_place_overlap "compiler/cfg/other.blood selects only cfg_tests" \
   HEAD~1 HEAD 0 <<'EOF'
 compiler/cfg/cfg_tests.blood
-EOF
-
-init_repo r_lint_copy_rules
-put_file r_lint_copy_rules compiler/lint/copy_rules.blood 'fn c() -> u32 { 1 }'
-put_file r_lint_copy_rules compiler/lint/copy_rules/borrow_arg.blood 'fn b() -> u32 { 1 }'
-put_file r_lint_copy_rules compiler/lint/copy_rules/extra_tests.blood 'test "e" {}'
-put_file r_lint_copy_rules compiler/lint/fixable_tests.blood 'test "fx" {}'
-put_file r_lint_copy_rules compiler/drive/cli/eval_dx_tests.blood 'test "dx" {}'
-commit_all r_lint_copy_rules base
-
-put_file r_lint_copy_rules compiler/lint/copy_rules.blood 'fn c() -> u32 { 2 }'
-commit_all r_lint_copy_rules edit-copy-rules
-check_select r_lint_copy_rules "compiler/lint/copy_rules.blood selects fixable_tests" \
-  HEAD~1 HEAD 0 <<'EOF'
-compiler/drive/cli/eval_dx_tests.blood
-compiler/lint/fixable_tests.blood
-EOF
-
-put_file r_lint_copy_rules compiler/lint/copy_rules/borrow_arg.blood 'fn b() -> u32 { 2 }'
-commit_all r_lint_copy_rules edit-borrow-arg
-check_select r_lint_copy_rules "compiler/lint/copy_rules/* selects fixable_tests" \
-  HEAD~1 HEAD 0 <<'EOF'
-compiler/drive/cli/eval_dx_tests.blood
-compiler/lint/fixable_tests.blood
-EOF
-
-put_file r_lint_copy_rules compiler/lint/copy_rules/extra_tests.blood 'test "e" { let _ = 1 }'
-commit_all r_lint_copy_rules edit-copy-rules-test
-check_select r_lint_copy_rules "compiler/lint/copy_rules/*_tests.blood stays test-only" \
-  HEAD~1 HEAD 0 <<'EOF'
-compiler/lint/copy_rules/extra_tests.blood
 EOF
 
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
