@@ -412,7 +412,8 @@ Route `EV_A11Y_ACTION` normally for press and focus. For `EV_ACCESS_ACTION`,
 - `LONG_CLICK`, `CUSTOM`, `EXPAND`, `COLLAPSE`, and `DISMISS`: dispatch the
   UTF-8 action label for that id.
 - `SET_PROGRESS`: parse the UTF-8 float string payload (from `Float.toString`)
-  for an adjustable range or slider node.
+  for an adjustable range or slider node; the host forwards the raw float, so
+  reject non-finite values and clamp to the node's range.
 
 Check that the action is still allowed in the current screen before applying
 it. Use a blocking overlay container for a modal sheet so only its contents
