@@ -807,7 +807,8 @@ while IFS= read -r f; do
     compiler/llvm/ffi/trampoline_emit.blood|compiler/codegen/c_ffi.blood) pick "compiler/llvm/llvm_trampoline_tests.blood"; pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/ffi/trampoline.blood|compiler/llvm/unit/export.blood) pick "compiler/llvm/ffi_callback_tests.blood" ;;
     compiler/llvm/ffi/cdylib_embed.blood) pick "compiler/llvm/cdylib_trap_abi_tests.blood"; pick "compiler/llvm/library_trap_firewall_tests.blood" ;;
-    compiler/llvm/body/ops.blood) pick "compiler/llvm/llvm_fn_emit_tests.blood" ;;
+    compiler/llvm/body/ops.blood) pick "compiler/llvm/llvm_fn_emit_tests.blood"; pick "compiler/llvm/bit_permute_crc32c_tests.blood" ;;
+    compiler/codegen/simd_target.blood|compiler/llvm/ir/preamble.blood) pick "compiler/llvm/bit_permute_crc32c_tests.blood" ;;
     compiler/llvm/body/place_ops.blood) pick "compiler/llvm/cp2_backend_tests.blood" ;;
     compiler/llvm/body/wide_mul.blood) pick "compiler/llvm/mul_wide_tests.blood" ;;
     # Cross-package paths verified by compiler/llvm/llvm_frame_bounds_tests.blood (expanded stays 0;
