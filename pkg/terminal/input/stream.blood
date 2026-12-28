@@ -286,8 +286,19 @@ priv fn clear_key_hold(mut d: Decoder) {
 }
 
 @inline
+priv fn clear_escape_recovery(mut d: Decoder) {
+    d.esc_recover_until = 0
+    d.esc_recovering = false
+}
+
+@inline
 priv fn escape_wait_ns(d: Decoder) -> u64 {
     if d.options.esc_timeout_ns == 0 { 1 } else { d.options.esc_timeout_ns }
+}
+
+@inline
+priv fn hold_window_ns(d: Decoder) -> u64 {
+    std.num.max(escape_wait_ns(d), REPLY_TIMEOUT_NS)
 }
 
 @inline
@@ -302,7 +313,7 @@ priv fn hold_past_tier1(d: Decoder, now: u64) -> bool {
     if d.key_hold_due == 0 { return false }
     if now >= d.key_hold_due { return true }
     let wait = escape_wait_ns(d)
-    let hold_ns = std.num.max(wait, REPLY_TIMEOUT_NS)
+    let hold_ns = hold_window_ns(d)
     d.key_hold_due < std.u64.MAX && ti_deadline_add(now, hold_ns - wait) >= d.key_hold_due
 }
 
@@ -423,8 +434,7 @@ priv fn hold_deferred_prefix(mut d: Decoder, input: [u8], now: u64) -> bool {
         return false
     }
     if d.key_hold_due == 0 {
-        let hold_ns = std.num.max(escape_wait_ns(d), REPLY_TIMEOUT_NS)
-        d.key_hold_due = ti_deadline_add(now, hold_ns)
+        d.key_hold_due = ti_deadline_add(now, hold_window_ns(d))
     }
     d.key_deferred = true
     true
@@ -529,6 +539,7 @@ priv fn ti_stream_key(input: [u8], mut d: Decoder, final: bool, now: u64, truste
 /// and an `InputMode.String` with an already-latched terminator (`string_ready`) is not expired
 /// until decoded.
 pub fn decoder_expire(mut d: Decoder, now: u64) {
+    if !(d.mode is .Key) { clear_escape_recovery(mut d) }
     match d.mode {
         .String { kind: _, deadline } => if !d.string_ready && deadline != 0 && now >= deadline {
             let after = d.scan
@@ -555,6 +566,62 @@ priv fn ti_at_needs_compact(d: Decoder) -> bool {
         || d.report_needs_compact
 }
 
+/// Recovers a bare SGR mouse (`[<...M/m`), bare X10 mouse (`[M...`), or focus report (`[I`/`[O`)
+/// arriving within the post-timeout window after a lone `ESC` flushed. Returns `.Some(.None)` to
+/// hold an incomplete prefix, `.Some(ev)` for a recovered event, or `.None` after clearing
+/// recovery state so the caller decodes `input[d.at]` normally without swallowing typed keys.
+priv fn recover_after_escape(input: [u8], mut d: Decoder, final: bool, now: u64) -> Option<Event> {
+    let at = d.at
+    if input[at] != '[' || (!d.esc_recovering && now >= d.esc_recover_until) {
+        clear_escape_recovery(mut d)
+        clear_key_hold(mut d)
+        return .None
+    }
+    d.esc_recovering = true
+    d.esc_recover_until = 0
+    if input.len() - at == 1 {
+        clear_key_hold(mut d)
+        if !final { return .Some(.None) }
+        clear_escape_recovery(mut d)
+        return .None
+    }
+    let b1 = input[at + 1]
+    let found: Option<TiPiece> = if b1 == 'I' || b1 == 'O' {
+        .Some(TiPiece { ev: .Focus { gained: b1 == 'I' }, n: 2, proto: .Some(.Csi) })
+    } else if b1 == '<' {
+        let c = ti_parse_csi_bounded(input, at + 1, at + TI_CSI_MAX - 1)
+        if c.fin == 0 && c.inter == 0 && !final {
+            if d.key_hold_due == 0 {
+                d.key_hold_due = ti_deadline_add(now, hold_window_ns(d))
+            }
+            d.key_deferred = true
+            return .Some(.None)
+        }
+        if c.inter == 0 && (c.fin == 'M' || c.fin == 'm') {
+            let ev = ti_csi_event(c, at, d.form, false, d.options)
+            .Some(TiPiece { ev, n: c.end - at, proto: .Some(.Csi) })
+        } else {
+            .None
+        }
+    } else if b1 == 'M' {
+        let piece = decode_x10_mouse(input, at, at + 2, final, d.form)
+        if piece.ev is .None {
+            clear_key_hold(mut d)
+            return .Some(.None)
+        }
+        if piece.ev is .Mouse { .Some(piece) } else { .None }
+    } else {
+        .None
+    }
+    clear_escape_recovery(mut d)
+    clear_key_hold(mut d)
+    let .Some(piece) = found else { return .None }
+    d.at = at + piece.n
+    ti_set_meta(mut d, ti_span(at, d.at), piece.proto, false, ti_span(0, 0))
+    ti_form(mut d, piece.ev)
+    .Some(piece.ev)
+}
+
 /// The next event in `input` at time `now`. Plain ASCII and complete non-ASCII UTF-8 scalars
 /// return directly without scanning ahead for an interrupting reply or checking Kitty text state.
 @inline
@@ -569,6 +636,7 @@ priv fn ti_next_event_at(
     if d.text_n > TI_TEXT_MAX { d.text_n = TI_TEXT_MAX }
     if d.text_i > d.text_n { d.text_i = d.text_n }
     if d.text_i < d.text_n {
+        clear_escape_recovery(mut d)
         let code: u32 = d.text[d.text_i]
         d.text_i += 1
         return .Key { code, mods: d.text_mods, kind: d.text_kind, key: 0, us_key: .None }
@@ -595,9 +663,17 @@ priv fn ti_next_event_at(
         let at: u64 = d.at
         if at >= input.len() {
             clear_key_hold(mut d)
+            if d.esc_recovering || (d.esc_recover_until != 0 && now >= d.esc_recover_until) {
+                clear_escape_recovery(mut d)
+            }
             return .None
         }
         let b: u8 = input[at]
+        if d.esc_recover_until != 0 || d.esc_recovering {
+            if recover_after_escape(input, mut d, final, now) is .Some(ev) {
+                return ev
+            }
+        }
         if b >= 0x20 && b < 0x7f {
             d.at = at + 1
             clear_key_hold(mut d)
@@ -637,6 +713,7 @@ priv fn ti_next_event_at(
             ti_next_input(input, mut d, final, now, trusted_report)
         }
     } else {
+        clear_escape_recovery(mut d)
         ti_next_input(input, mut d, final, now, trusted_report)
     }
 }
@@ -674,6 +751,7 @@ priv fn ti_clamp(mut d: Decoder, len: u64) {
         }
     }
     if !(d.mode is .Key) {
+        clear_escape_recovery(mut d)
         if d.mode is .String && d.saved_len > 0 {
             d.key_deferred = false
         } else {
@@ -740,8 +818,8 @@ priv fn ti_form(mut d: Decoder, ev: Event) {
 }
 
 /// The single wakeup the decoder needs. Partial key ambiguity restarts on input; a committed
-/// reply's or held UTF-8/CSI prefix's absolute expiry never moves. Paste payload has no ESC
-/// timeout.
+/// reply's or held UTF-8/CSI/recovered-SGR prefix's absolute expiry never moves. Paste payload
+/// has no ESC timeout, and an idle post-timeout `ESC` recovery window returns `0`.
 pub fn decoder_deadline(d: Decoder, len: u64, final: bool, now: u64) -> u64 {
     match d.mode {
         .String { kind: _, deadline } => deadline,
@@ -773,7 +851,7 @@ priv fn ti_rebase_deadline(mut d: Decoder, now: u64) {
 
 @inline
 pub fn next_event(input: [u8], mut d: Decoder, final: bool) -> Event {
-    if d.mode is .Key && d.key_hold_due == 0 {
+    if d.mode is .Key && d.key_hold_due == 0 && d.esc_recover_until == 0 {
         let ev: Event = next_event_at(input, mut d, final, 0)
         if !(d.mode is .Key) || d.key_hold_due != 0 {
             ti_rebase_deadline(mut d, std.perf.now_ns())
@@ -1119,7 +1197,8 @@ priv fn ti_decode_step(
                 let mode_due: u64 = ti_expire_open_mode(mut d, observed)
                 continue(step + 1, mode_due, true)
             }
-            let esc_prefix: bool = (d.saved_len > 0 && d.saved[0] == 27)
+            let esc_prefix: bool = d.esc_recovering
+                || (d.saved_len > 0 && d.saved[0] == 27)
                 || (d.at < observed && std.bytes.find_byte(prev, d.at, observed, 27) < observed)
             if !expired_str && !esc_prefix && !hold_expired(d, now)
                 && (key_due == 0 || now < key_due)
@@ -1177,7 +1256,21 @@ priv fn ti_decode_step(
     let hold_open: bool = hold_changed && d.key_deferred && d.key_hold_due != 0 && now < d.key_hold_due
     let hold_overdue: bool = d.key_deferred && hold_expired(d, now)
     let flushed: bool = first is .None && ((expired && !mode_changed && !hold_open) || hold_overdue)
-    let ev: Event = if flushed { ti_next_event_at(bytes, mut d, true, now, trusted_report) } else { first }
+    let ev: Event = if flushed {
+        let lone_esc = d.mode is .Key
+            && ((d.saved_len == 0 && d.at < bytes.len() && bytes.len() - d.at == 1
+                    && bytes[d.at] == 27)
+                || (d.saved_len == 1 && d.saved[0] == 27 && d.at >= bytes.len()))
+        let out = ti_next_event_at(bytes, mut d, true, now, trusted_report)
+        if lone_esc && out is .Key { code, mods, .. } && code == KEY_ESCAPE && mods == 0 {
+            let until = ti_deadline_add(now, hold_window_ns(d))
+            d.esc_recover_until = if until > now { until } else { 0 }
+            d.esc_recovering = false
+        }
+        out
+    } else {
+        first
+    }
     if !(ev is .None) && d.text_i < d.text_n && d.mode is .Key && !ti_at_needs_compact(d) && d.at < bytes.len() {
         ti_commit_queued_string(bytes, mut d, now)
         if d.mode is .String { kind, deadline: _ } {
