@@ -40,7 +40,7 @@ Pure-Blood 2D/3D vectors, column-major matrices, Hamilton quaternions, affine tr
   partial-pivoted Gaussian elimination kernel with power-of-two row/column equilibration and
   a cancellation-based singularity bound. `DQuat` mirrors `Quat` conversion and
   interpolation behavior, adding `from_mat3`, `to_axis_angle`, and direct-quaternion
-  `to_euler` (no `neg`, `canon`, `integrate`, or `to_mat4`). All six types convert with
+  `to_euler` (no `neg`, `canon`, `integrate`, `normalize_or_zero`, or `to_mat4`). All six types convert with
   `from_f32` and `to_f32`.
 
 ## Files & Types
