@@ -59,10 +59,10 @@ priv fn pick_inner_step(q: Query, t: TableRef, schema: Schema, env: Scope, ids: 
 }
 
 @derive(Copy)
-priv enum DryRunMode {
-    ProbeZeroOnly,
-    Full,
-}
+priv enum DryRunMode { ProbeZeroOnly, Full }
+
+@derive(Copy, Eq)
+priv enum OrderMode { Baseline, AllowOverride, Overrode }
 
 @derive(Copy)
 priv struct OrderEstimate {
@@ -71,12 +71,10 @@ priv struct OrderEstimate {
     priv hash_rows: u64,
     /// Sum of estimated joined rows across steps `k >= 1`, uncapped by `LIMIT`.
     priv join_rows: u64,
-    /// Estimated worst-case `join_step` count across all steps: unique matches
-    /// keep factor 1; non-unique probes, hashes, and walks multiply by the
-    /// source's `upper_source_rows` (or `table_rows` for non-unique index
-    /// probes, which bypass `SourceAccess` filters). Exact for materialized,
-    /// `RowidPoint`, and `unique_eq` sources; uses `estimate_table_rows` for
-    /// other base-table sources.
+    /// Conservative `join_step` bound across all steps (excluding `ProbeInt`
+    /// bucket-collision ticks on unique hashes): unique matches keep factor 1;
+    /// non-unique index probes multiply by `row_cap`; hashes and walks multiply
+    /// by `upper_source_rows`.
     priv worst_steps: u64,
     priv first_rows: u64,
 }
@@ -86,19 +84,14 @@ priv fn upper_source_rows(est: SourceEstimate) -> u64 {
         .Empty => 0,
         .RowidPoint(_) => 1,
         .Materialized(_) => est.est_rows,
-        .IndexScan(_, unique_eq, _) => if unique_eq { 1 } else { est.table_rows },
-        .RowidRange(_) | .FullTable => est.table_rows,
+        .IndexScan(_, unique_eq, _) => if unique_eq { 1 } else { est.row_cap },
+        .RowidRange(r) => if r.lo > r.hi { 0 } else {
+            std.num.min(est.row_cap, r.hi.to_u64().wrapping_sub(r.lo.to_u64()).saturating_add(1))
+        },
+        .FullTable => est.row_cap,
     }
 }
 
-priv fn step_is_unique(step: JoinStep) -> bool {
-    match step {
-        .ProbeRowid(_, _, _) => true,
-        .ProbeIndex(ip, _) => ip.unique_single,
-        .ProbeInt(_, _) | .ProbeInt2(_, _) | .Probe(_, _) |
-        .Walk(_) | .WalkRows(_, _) | .Tvf(_, _, _) => false,
-    }
-}
 
 priv fn keys_cover_unique(schema: Schema, table: Table, hint: IndexHint, keys: [JoinKey]) -> bool {
     let .Some(pm) = find_best_join_probe(schema, table, hint, keys) else { return false }
@@ -177,37 +170,25 @@ priv fn estimate_inner_order(q: Query, t: TableRef, schema: Schema, env: Scope, 
                 if s == 0 { break }
             } else {
                 let is_unique: bool = match idx_step {
-                    .Some((step, _)) => step_is_unique(step),
+                    .Some((step, _)) => step_join_fan(step) is .Unique,
                     .None => step_keys.len() > 0 && tidx is .Some(ti) &&
                         keys_cover_unique(schema, schema.tables[ti], q.sources[s].hint, step_keys.view_of()),
                 }
-                let raw_joined: u64 = if is_unique {
-                    raw_outer
-                } else if step_keys.len() > 0 {
-                    std.num.min(raw_outer.saturating_mul(2), std.num.max(raw_outer, inner_est))
-                } else {
-                    raw_outer.saturating_mul(std.num.max(1u64, inner_est))
-                }
+                let rfan: JoinFan = if is_unique { .Unique } else if step_keys.len() > 0 { .Equi } else { .Walk }
+                let raw_joined: u64 = est_join_rows(raw_outer, inner_est, rfan)
                 join_rows = join_rows.saturating_add(raw_joined)
                 raw_outer = std.num.max(1u64, raw_joined)
-                let fan: u64 = if is_unique {
-                    1
-                } else if idx_step is .Some {
-                    std.num.max(1u64, ests[s].table_rows)
-                } else {
-                    std.num.max(1u64, upper_source_rows(ests[s]))
-                }
+                let fan: u64 = if is_unique { 1 }
+                    else if idx_step is .Some { std.num.max(1u64, ests[s].row_cap) }
+                    else { std.num.max(1u64, upper_source_rows(ests[s])) }
                 worst_outer = worst_outer.saturating_mul(fan)
                 worst_steps = worst_steps.saturating_add(worst_outer)
             }
-            // Keep `outer_est` identical to `plan_inner_order` so later steps match.
+            // Use the same `outer_est` formula as `plan_inner_order` (actual
+            // materialization can still refine `est_rows` at planning time).
             let joined: u64 = match idx_step {
                 .Some((step, _)) => next_outer_est(outer_est, inner_est, step, false),
-                .None => if step_keys.len() > 0 {
-                    std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est))
-                } else {
-                    outer_est.saturating_mul(std.num.max(1u64, inner_est))
-                },
+                .None => est_join_rows(outer_est, inner_est, if step_keys.len() > 0 { .Equi } else { .Walk }),
             }
             outer_est = limit_cap_est(q, std.num.min(MAX_EST_ROWS, std.num.max(1u64, joined)))
         }
@@ -224,13 +205,12 @@ priv fn estimate_inner_order(q: Query, t: TableRef, schema: Schema, env: Scope, 
 /// Picks an outer source before the first `CROSS JOIN` fence that strictly
 /// lowers estimated `(mat_rows, hash_rows)` relative to the baseline choice
 /// (`forced_first`, or `pick_inner_step` at `k = 0`) without raising either
-/// count or risking a join-step blowup. Returns `(base_first, pick, estimate)`.
-/// Bounded by `q.sources.len() <= 16`.
+/// count or risking a join-step blowup. Bounded by `q.sources.len() <= 16`.
 priv fn choose_first_by_retention(
     q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64],
     starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct],
     forced_first: Option<u64>,
-) -> Option<(u64, u64, OrderEstimate)> fails { Error } {
+) -> Option<u64> fails { Error } {
     let n: u64 = ids.len
     if n < 2 || q.sources[1].cross { return .None }
     let has_base = for s in 0..n {
@@ -249,7 +229,9 @@ priv fn choose_first_by_retention(
     let cur = estimate_inner_order(q, t, schema, env, ids, starts, ests, conjuncts, base_first, .Full)?
     if cur.mat_rows == 0 && cur.hash_rows == 0 { return .None }
     let work_cap: u64 = cur.join_rows.saturating_add(cur.mat_rows)
-    let src0_filtered: bool = !has_unassigned_single(conjuncts, 0)
+    let full_two_way: bool = n == 2 && env.tables[ids[1]].outer is .Some &&
+        !has_unassigned_single(conjuncts, 0) &&
+        (q.limit is .None || q.order.len() > 0 || q.has_agg || has_win(q))
     let best: Option<u64> = .None
     let best_est = cur
     for s in 0..n {
@@ -258,12 +240,9 @@ priv fn choose_first_by_retention(
         let cand = estimate_inner_order(q, t, schema, env, ids, starts, ests, conjuncts, s, .Full)?
         if cand.mat_rows > cur.mat_rows || cand.hash_rows > cur.hash_rows { continue }
         if cand.mat_rows == cur.mat_rows && cand.hash_rows == cur.hash_rows { continue }
-        // Flipping a 2-way join to stream the base table against an already-filtered
-        // materialized source 0 visits the same matching pairs, with no intermediate
-        // step that can fan out before a later filter.
-        let two_way_stream: bool = n == 2 && s == 1 &&
-            env.tables[ids[1]].outer is .Some && src0_filtered
-        if !two_way_stream && (cand.join_rows > work_cap || cand.worst_steps > MAX_JOIN_STEPS) {
+        // Without an early-stopping LIMIT, flipping a 2-way join to stream base
+        // source 1 against an already-filtered source 0 visits the same pairs.
+        if !(full_two_way && s == 1) && (cand.join_rows > work_cap || cand.worst_steps > MAX_JOIN_STEPS) {
             continue
         }
         if best is .None || better_order_estimate(cand, best_est) {
@@ -271,10 +250,7 @@ priv fn choose_first_by_retention(
             best_est = cand
         }
     }
-    match best {
-        .Some(s) => .Some((base_first, s, best_est)),
-        .None => .None,
-    }
+    best
 }
 
 /// Builds the greedy inner-join plan from `forced_first`. When
@@ -1020,6 +996,55 @@ priv fn plan_and_run_relations(
     mut tuple: Tuple, mut probes: Vec<ProbeState>, mut outer_walk: TableCursor,
     mut acc: Acc, mut out: Output, cache_mode: StepCacheMode,
 ) -> (Plan, Option<Box<CachedJoinSteps>>) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = ids.len
+    let has_tvf: bool = for src in q.sources { if !(src.tvf_kind is .None) { break true } } else { false }
+    // Only override on buffered (`!q.stream`) inner joins so `out` is untouched
+    // and any planning- or execution-time `ResourceLimit` can retry `.Baseline`.
+    let can_override: bool = n >= 2 && n <= 16 && !has_left && !has_tvf && !q.stream
+    let orig_outer: [Option<u64>; 16] = [.None; 16]
+    if can_override {
+        for s in 0..n { orig_outer[s] = env.tables[ids[s]].outer }
+    }
+    let saved_env_retained: u64 = env.retained
+    let saved_tvf_ret: u64 = acc.tvf_retained
+    let saved_steps: u64 = tuple.steps
+    let order_mode: OrderMode = if can_override { .AllowOverride } else { .Baseline }
+    let attempt = try plan_and_run_once(
+        mut p, mut q, t, schema, mut env, ids, starts, widths, scans, has_left,
+        has_operand, mut tuple, mut probes, mut outer_walk, mut acc, mut out,
+        cache_mode, mut order_mode,
+    )
+    match move attempt {
+        .Ok((pl, cs)) => return (pl, move cs),
+        .Err(.ResourceLimit) => if !(order_mode is .Overrode) { fail Error.ResourceLimit },
+        .Err(err) => fail err,
+    }
+    restore_outer_tables(schema, mut env, ids, orig_outer[0..n], saved_env_retained)
+    for i in 0..tuple.values.len() { tuple.values[i] = Val.Null }
+    tuple.bytes.clear()
+    tuple.key.clear()
+    tuple.key_peak = 0
+    tuple.steps = saved_steps
+    for i in 0..probes.len() { probes[i] = empty_probe_state() }
+    outer_walk = idle_walk()
+    acc = accumulator_with_key(q, acc.header, env.hash_key)
+    acc.tvf_retained = saved_tvf_ret
+    order_mode = .Baseline
+    plan_and_run_once(
+        mut p, mut q, t, schema, mut env, ids, starts, widths, scans, has_left,
+        has_operand, mut tuple, mut probes, mut outer_walk, mut acc, mut out,
+        cache_mode, mut order_mode,
+    )?
+}
+
+priv fn plan_and_run_once(
+    mut p: Pager, mut q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64],
+    starts: [u64], widths: [u64], scans: [SourceScan], has_left: bool,
+    has_operand: [bool],
+    mut tuple: Tuple, mut probes: Vec<ProbeState>, mut outer_walk: TableCursor,
+    mut acc: Acc, mut out: Output, cache_mode: StepCacheMode,
+    mut order_mode: OrderMode,
+) -> (Plan, Option<Box<CachedJoinSteps>>) needs { std.sys.Fs } fails { Error } {
     let saved_fast: bool = tuple.fast
     let saved_skip: bool = tuple.skip_filter
     let saved_gen: u64 = tuple.memo_gen
@@ -1100,7 +1125,7 @@ priv fn plan_and_run_relations(
         if !has_left && !has_tvf && all_safe {
             conjuncts.append_move(move wconj)
             collect_estimates_in(mut p, q, t, schema, env, ids, starts, widths, conjuncts.view_of(), .All, mut ests)?
-            let built: InnerPlan = plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, tail_where, mut retained, mut tuple, mut acc.tmp)?
+            let built: InnerPlan = plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, tail_where, mut order_mode, mut retained, mut tuple, mut acc.tmp)?
             if built.empty { return (built.plan, .None) }
             let InnerPlan { steps: is_steps, plan: is_plan, .. } = move built
             steps = move is_steps
