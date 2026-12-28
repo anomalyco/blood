@@ -13,7 +13,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | [`ctgrind/`](ctgrind/) | Dynamic constant-time verification (Valgrind Memcheck) driver |
 | [`diff-fuzz/`](diff-fuzz/) | Deterministic cross-backend and incremental-vs-fresh differential fuzzer |
 | [`install/`](install/) | POSIX and Windows installer, uninstaller, and Windows packaging scripts |
-| [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers and wrapper |
+| [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers |
 | [`tls-bogo/`](tls-bogo/) | BoringSSL BoGo TLS 1.3 protocol conformance shim for `pkg/tls` |
 | [`tls-limbo/`](tls-limbo/) | Pure-Blood verifier for pinned C2SP `x509-limbo` vectors |
 | [`ui-preview/`](ui-preview/) | Stages a single-file `ui.App` preview in the browser |
