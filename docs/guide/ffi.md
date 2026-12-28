@@ -6,7 +6,7 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 ## Imports: `extern service`
 
-`extern service S { fn op(p: T) -> R = "c_symbol" }`
+`extern service S { fn op(p: T) -> R = "c_symbol" }`. Write `shareable extern service` to call from workers (thread-safe C only).
 
 - `x: [T]`/`mut x: [T]`: `(ptr, size_t)`. Prefix either or `x: Option<[T]>` with `@ptr`: flat `T *` (`.None` = `NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` `const S *`, `mut s: S` `S *`, `move s: S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (`@export` too).

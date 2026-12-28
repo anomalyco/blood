@@ -72,9 +72,9 @@ blood load --stage-only .
 
 | Flag | Use |
 |---|---|
-| `--dev`, `--release` | No optimization, for a quick try; or the default, a release build |
-| `--opt` | Set the optimization level |
-| `--lto`, `--pgo` | Tune a release build |
+| `--dev`, `--release` | Unoptimized build, or release (default) |
+| `--opt` | Optimization level |
+| `--lto`, `--pgo` | Tune release; merge `.profraw` with matching host `llvm-profdata` (not shipped) |
 | `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
 | `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
 | `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
