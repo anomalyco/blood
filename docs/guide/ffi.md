@@ -10,11 +10,12 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 - `x: [T]`/`mut x: [T]`: `(ptr, size_t)`. Prefix either or `x: Option<[T]>` with `@ptr`: flat `T *` (`.None` = `NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` `const S *`, `mut s: S` `S *`, `move s: S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (`@export` too).
+- Scalar out-params: `mut x: T` passes non-null `T *` (no `std.Unsafe`) for ints, floats, `bool`, and non-generic, non-linear, non-overaligned fieldless `@repr(uN|iN)`/`@repr(C, uN|iN)` enums (`@export` too). Imports lend a stack copy, written back on success; `@export` checks `NULL`, disjointness and enum tags on entry. `Option<T>` is refused for scalars/fieldless enums: use `Option<MutPtr<T>>` for nullable `T *`, or `MutPtr<T>` for raw, aliased or C-retained non-null `T *`. Target-width ints like `CSize`: `mut` on imports only; not `MutPtr` pointees.
 - Buffers free after last use even if C holds the ptr; keep to block end: `defer keep(v)` (`priv fn keep<T>(_v: T) {}`).
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
 - `fails { std.os.Errno }`: `< 0` fails with errno.
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`/`read`/`write`/arithmetic need `std.Unsafe` (local `ffi` only); `raw`/`null`/`is_null` don't. `CSize.from_u64`/`to_u64`.
-- `@indirect fn op(fp: u64, p: T) -> R`: no `= "sym"` or varargs; calls `fp` (`0` traps). Nest `provide { std.Unsafe } { provide { S } { ... } }` (not together; local `ffi` primary entry/test/needs-free non-`signal_safe` export).
+- `@indirect fn op(fp: u64, p: T) -> R`: no `= "sym"` or varargs; calls `fp` (`0` traps; wasm32 also traps if `fp > std.u32.MAX`). Nest `provide { std.Unsafe } { provide { S } { ... } }` (not together; local `ffi`: root pkg's `main` matching manifest `entry` when set, test, or needs-free non-`signal_safe` export).
 - Handles (C ptrs/`@objc`/`@objc_super`; `@objc_class` no `Option`): `@repr(transparent) struct H { priv raw: u64 }` (`priv` required; `pkg/objc`, 1-`priv`-variant `u64` enum). `NULL`/`nil` traps `assertion_failed`; use `Option<H>`.
 - `@objc_block("once"|"repeatable") fn mk(f: A -> R) -> objc.ObjcBlock<fn(A) -> R>` (`OnceBlock` for `"once"`, no `fails`): closure param, `fn(...)` type arg. Linear 64-bit Darwin heap block; release: `objc.block_release`/`once_block_release` (`BlockSys`, `DarwinBlockRuntime`); `"once"` traps on reuse. Captures copyable (`"once"` also moves owned; no borrows/`mut`/`linear`/pinned/atomics/align>16); may run off-thread.
 
@@ -25,6 +26,7 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Signal handlers: `@c_fn` with `signal_safe: true`.
 - `NULL` for `CStr`, `Ptr`, `MutPtr` or struct traps on entry (wasm32 too). Nullable: `Option<Ptr<T>>` (`MutPtr`, `CStr` too). Native `staticlib`/`cdylib` (except `signal_safe`) return 0 on trap; check `blood_last_trap_code()` at once on same thread (0 = ok).
+- State between calls: no mutable globals. Pass caller-owned `mut s: S` (flat `@repr(C)`) or `mut [u8]`, or store owned `std.Storable` state in `std.hot` behind an opaque `u64` handle (no `std.Unsafe`): `try_box_new` (thread-pinned) / `try_box_new_shared` (`std.Portable`, cross-thread exclusive) -> `Result<u64, T>`; use `try_with_box`/`try_with_box_mut`, or `try_box_take`/`try_box_put` when calling services (`try_box_claim` splits `Busy`/`Invalid`); free with `try_box_drop` (`try_box_into_inner` for `linear` `T`).
 
 ## `abi.C`, `bind.Pack`
 
