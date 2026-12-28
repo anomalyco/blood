@@ -9,9 +9,9 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 |---|---|---|---|
 | [Maps](#maps) | Fast hash, no random seed | Chosen keys can make lookups slow | `std.SecureMap` |
 | [Memory](#memory) | Each thread keeps some freed memory | The process stays bigger after a burst | `BLOOD_RT_NOCACHE=1`, for debugging |
-| [CPU](#cpu) | AVX2 on x86-64, Apple M1 on a Mac | The program won't start on older CPUs | `BLOOD_CPU=generic` |
-| [macOS version](#macos-version) | 15.0 or newer | The program won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.4` |
-| [Budgets](#budgets) | Compile-time code stops at 50 million steps or 1 million allocations | A long computation is refused | `@budget` |
+| [CPU](#cpu) | AVX2 on x86-64, Apple M1 on a Mac | Won't start on older CPUs | `BLOOD_CPU=generic` |
+| [macOS version](#macos-version) | 15.0 or newer | Won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.4` |
+| [Budgets](#budgets) | Compile-time: 50M steps, 1M allocs, 64 MiB, 4,096 nested calls | Over-limit run refused | `@budget` (steps/allocs) |
 | [What a package may do](#what-a-package-may-do) | Fetched packages get no access or C calls | Grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
 | [TLS](#tls) | TLS 1.3 only | No check for revoked certificates | Don't use it in production |
 | [Standard library](#the-prebuilt-standard-library) | Compiled copy ships with `blood` | None (skips rebuilding `std`) | `BLOOD_STD_STORE` |
@@ -19,8 +19,8 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 ## Maps
 
 `std.Map`, `std.Set` and `std.OrderedMap` hash with no random seed. That makes them fast, gives the same
-order on every run, and lets them work at compile time. It also means someone who can choose the keys
-can choose ones that collide, and make every lookup scan the map.
+order on every run, and lets them work at compile time. Someone choosing colliding keys can make
+every lookup scan the map.
 
 **Don't put untrusted keys in them.** Use `std.SecureMap<K, V>` (or `<T, ()>` for a set), which
 uses SipHash-1-3 with a random key (`needs { std.sys.Random }`). In `caps: []` code, prefer
@@ -34,7 +34,7 @@ for HTTP/1.1, unless you raise `Config.max_headers`.
 Blood has no garbage collector and no hidden reference counts. Only types made for sharing, such as
 `Shared`, `Channel` and `Sink`, count references. A `str` of up to 23 bytes needs no allocation.
 
-A thread keeps small blocks it frees and reuses them:
+Each thread reuses small freed blocks:
 
 - **Blocks up to 4 KiB** go on free lists that hold at most about 202 KiB per thread.
 - **32- and 64-byte blocks** come from 16 KiB slabs. After a burst, an ordinary thread keeps up to a
@@ -90,7 +90,8 @@ values below 14.4 or unreadable ones keep the default. Builds for iOS and other 
 `@budget(max_steps: .., max_heap_allocs: .., max_buffer_copies: ..)` limits a `fn` or `const` (not
 `test`).
 
-- **Compile time:** defaults above apply; caps are 500M steps and 10M allocations.
+- **Compile time:** defaults above; caps are 500M steps and 10M allocs. The 64 MiB cumulative VM
+  byte cap and 4,096 nested calls (`host_depth_limit`) are fixed (`@budget` cannot raise them).
 - **Run time:** going over traps with `step_budget_exceeded`, `heap_budget_exceeded` or
   `buffer_copy_budget_exceeded` on executed paths. `provide { std.mem.Arena }` memory is uncounted.
   Native `max_steps` skips `std` runtime, sync and task internals (not callbacks); the VM counts
@@ -115,10 +116,10 @@ A package you fetch gets nothing until you grant it:
 - **C callbacks:** a fetched package may define `@export` or `@c_fn` functions only if you list each
   exact name in `allow_callbacks`.
 
-`package.lock` pins every fetched package's contents. Blood verifies and reads fetched packages
-directly from the read-only per-user package cache (`~/.cache/blood/v1/pkgs`,
+`package.lock` pins every fetched package's contents. Blood verifies and reads them directly from
+the read-only per-user package cache (`~/.cache/blood/v1/pkgs`,
 `%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows) without copying them into the checkout, and
-refuses any entry that does not match the lock.
+refuses any entry not matching the lock.
 
 ### Using a dependency's C service
 

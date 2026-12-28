@@ -851,7 +851,7 @@ while IFS= read -r f; do
     compiler/llvm/variables.blood) pick "compiler/llvm/llvm_metadata_tests.blood" ;;
     compiler/llvm/metadata/loops.blood|compiler/llvm/metadata/sibling_buf.blood) pick "compiler/llvm/llvm_metadata_tests.blood"; pick "compiler/llvm/llvm_sibling_buf_noalias_tests.blood" ;;
     compiler/lint/*_tests.blood|compiler/lint/*_test.blood|compiler/lint/*_spec.blood|compiler/lint/*/tests.blood|compiler/lint/tests.blood) ;;
-    compiler/lint/rules/*) pick "compiler/lint/lint_tests.blood"; pick "compiler/drive/cli/eval_dx_tests.blood" ;;
+    compiler/lint/rules/*|compiler/lint/copy_rules/*) pick "compiler/lint/lint_tests.blood"; pick "compiler/drive/cli/eval_dx_tests.blood" ;;
     compiler/lint/*) pick "compiler/drive/cli/eval_dx_tests.blood" ;;
     # pkg/verify/ suites do not all match module stems (e.g. shrink_cursor_tests,
     # sweep_tests, walk_tests, conc_models_tests); expand any
@@ -1080,6 +1080,17 @@ while IFS= read -r cf; do
     compiler/query/stage/sig.blood|compiler/query/stage/types.blood|compiler/query/stage/types/*|\
     compiler/check/types/generic.blood|compiler/check/types/traits.blood|compiler/check/types/traits/*)
       pick "compiler/drive/trait_defaults_tests.blood"
+      ;;
+    # lint_tests checks call-argument copy/move acceptance (e.g. RedundantSelfCopy).
+    compiler/check/call/*)
+      pick "compiler/lint/lint_tests.blood"
+      ;;
+    compiler/rewrite/*)
+      pick "compiler/rewrite/surface_pass_tests.blood"
+      pick "compiler/drive/rewrite_tests.blood"
+      pick "compiler/drive/cli/rewrite/hints_tests.blood"
+      pick "compiler/drive/cli/rewrite/leading_dot_tests.blood"
+      pick "compiler/drive/cli/rewrite/release_tests.blood"
       ;;
   esac
 done < "$tmp/changed"

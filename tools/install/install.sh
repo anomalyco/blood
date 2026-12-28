@@ -757,6 +757,9 @@ main() {
       if [ -f "$target_dir/share/migrations/api-diff.txt" ] && [ ! -L "$target_dir/share/migrations/api-diff.txt" ]; then
         say "API diff: $target_dir/share/migrations/api-diff.txt"
       fi
+      if [ "$set_default" -eq 1 ]; then
+        say "Upgrading a project? Run 'BLOOD_TOOLCHAIN=local blood rewrite --to $ver' (see 'BLOOD_TOOLCHAIN=local blood guide upgrading')."
+      fi
     fi
     if [ -d "$target_dir/share/skill" ] && [ ! -L "$target_dir/share/skill" ]; then
       if [ -f "$target_dir/share/skill/SKILL.md" ] && [ ! -L "$target_dir/share/skill/SKILL.md" ]; then
