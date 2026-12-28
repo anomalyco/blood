@@ -80,12 +80,16 @@ shows it.
   show without CPU, memory, threads, arguments or descriptor details unless `bpm` runs as root.
 - Windows (experimental in 0.x, x86-64): `NtQuerySystemInformation` (`SystemProcessInformation`) for
   process, thread-state, CPU, working-set and start-time data (including protected processes);
-  `GlobalMemoryStatusEx`, `GetActiveProcessorCount` and `GetTickCount64` for host totals;
+  `GlobalMemoryStatusEx`, `GetActiveProcessorCount` and `SystemTimeOfDayInformation` (falling back
+  to `GetTickCount64`) for host totals and boot time;
   `NtQueryInformationProcess` (`ProcessCommandLineInformation`) and `QueryFullProcessImageNameW` for
   command lines and executable paths; and `OpenProcessToken`/`GetTokenInformation`/`LookupAccountSidW`
   (loaded from `System32` `advapi32.dll`) for account names, linking only the default `kernel32` and
   CRT libraries. PID 0 (`System Idle Process`) reports 0 CPU so idle time does not inflate machine
-  totals. Processes whose token cannot be read show `-` as the user. `TERM` and `KILL` terminate via
+  totals. `uid` and `ruid` report `0` for `SYSTEM` (`S-1-5-18`), `4294967295` (`std.u32.MAX`) for
+  unreadable tokens, invalid SIDs and non-`SYSTEM` SIDs ending in RID `0`, and otherwise the
+  trailing SID sub-authority (RID), which is not unique across authorities or domains. Processes
+  whose token cannot be read show `-` as the user. `TERM` and `KILL` terminate via
   `TerminateProcess`; `INT`, `HUP`, `STOP` and `CONT` fail with `ENOTSUP` so they never kill a
   process. Load averages are omitted, and the detail pane reports `exe` only (`cwd`, open files and
   listening sockets are not collected).

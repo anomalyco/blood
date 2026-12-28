@@ -1056,7 +1056,7 @@ static int run_text_scratch_tests(void) {
     g_ink_rgb = 0xffb520;
     BloodAndroidTextBitmap b1;
     CHECK(blood_android_text_rasterize(
-        t1, (const uint8_t *)"wide color", 10u, 16.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b1));
+        t1, (const uint8_t *)"wide col😀", 12u, 16.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b1));
     CHECK(b1.argb != NULL && b1.alpha == NULL);
     CHECK(g_bitmap_creates == bmp0 + 1);
     CHECK(g_canvas_creates == cnv0 + 1);
@@ -1064,12 +1064,12 @@ static int run_text_scratch_tests(void) {
     CHECK(g_draw_rect_clears == clr0);
     blood_android_text_free_bitmap(&b1);
 
-    // Smaller run with positive left bearing reuses scratch and sees zero stale color pixels.
+    // Smaller non-ASCII run with positive left bearing reuses scratch and sees zero stale color pixels.
     g_ink_rgb = 0xffffff;
     g_bounds_left = 4;
     BloodAndroidTextBitmap b2;
     CHECK(blood_android_text_rasterize(
-        t1, (const uint8_t *)"hi", 2u, 12.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b2));
+        t1, (const uint8_t *)"h\xc3\xad", 3u, 12.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b2));
     CHECK(b2.alpha != NULL && b2.argb == NULL);
     CHECK(g_bitmap_creates == bmp0 + 1);
     CHECK(g_canvas_creates == cnv0 + 1);
@@ -1703,6 +1703,118 @@ static int run_text_atlas_compact_tests(void) {
     return 0;
 }
 
+static int run_text_color_probe_tests(void) {
+    // Pure-ASCII detection (keycap sequences include U+FE0F/U+20E3 >= 0x80).
+    CHECK(text_is_ascii((const uint8_t *)"", 0u));
+    CHECK(text_is_ascii((const uint8_t *)"hello, world! 0-9 #*", 20u));
+    for (unsigned b = 0u; b < 256u; ++b) {
+        uint8_t byte = (uint8_t)b;
+        CHECK(text_is_ascii(&byte, 1u) == (b < 0x80u));
+    }
+    const uint8_t keycap[] = "1\xef\xb8\x8f\xe2\x83\xa3";
+    const uint8_t keycap_bare[] = "1\xe2\x83\xa3";
+    const uint8_t grin[] = "\xf0\x9f\x98\x80";
+    const uint8_t cafe[] = "caf\xc3\xa9";
+    CHECK(!text_is_ascii(keycap, sizeof(keycap) - 1u));
+    CHECK(!text_is_ascii(keycap_bare, sizeof(keycap_bare) - 1u));
+    CHECK(!text_is_ascii(grin, sizeof(grin) - 1u));
+    CHECK(!text_is_ascii(cafe, sizeof(cafe) - 1u));
+
+    // Transparent pixels are never treated as color regardless of RGB.
+    CHECK(!text_pixel_is_color(0x00ff0000u, 0xff161616u, true));
+    CHECK(!text_pixel_is_color(0x0000ff00u, 0xffedededu, true));
+    CHECK(!text_pixel_is_color(0x00000000u, 0xffffffffu, false));
+
+    // Exhaustive 256 x 255 check: zero false positives across SkAlpha255To256
+    // and c * a / 255 premultiply paired with rounded or truncated un-premultiply.
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        uint32_t ink = 0xff000000u | (c << 16) | (c << 8) | c;
+        for (uint32_t a = 1u; a < 256u; ++a) {
+            uint32_t premul[3] = {
+                (c * (a + 1u)) >> 8,
+                (c * a) / 255u,
+                (c * a + 127u) / 255u,
+            };
+            for (size_t m = 0u; m < 3u; ++m) {
+                uint32_t pm = premul[m];
+                uint32_t unpremul[2] = {
+                    (pm * 255u + a / 2u) / a,
+                    (pm * 255u) / a,
+                };
+                for (size_t r = 0u; r < 2u; ++r) {
+                    uint32_t u = unpremul[r] > 255u ? 255u : unpremul[r];
+                    uint32_t gray = (a << 24) | (u << 16) | (u << 8) | u;
+                    CHECK(!text_pixel_is_color(gray, ink, true));
+                    for (unsigned shift = 0u; shift < 24u; shift += 8u) {
+                        uint32_t rgb = (ink & 0xffffffu) & ~(0xffu << shift);
+                        uint32_t px = (a << 24) | rgb | (u << shift);
+                        CHECK(!text_pixel_is_color(px, ink, true));
+                    }
+                }
+            }
+        }
+    }
+
+    // Regression case: default light text 0x161616 at a=150 -> p=12 -> u=20 (|d|*a = 300).
+    CHECK(!text_pixel_is_color(0x96141414u, 0xff161616u, true));
+    // Exact 510 boundary (2 * 255).
+    CHECK(!text_pixel_is_color(0xff181616u, 0xff161616u, true));
+    CHECK(text_pixel_is_color(0xff191616u, 0xff161616u, true));
+    CHECK(!text_pixel_is_color(0x661b1616u, 0xff161616u, true));
+    CHECK(text_pixel_is_color(0x661c1616u, 0xff161616u, true));
+    // Linear probe (!encoded) stays exact against white.
+    CHECK(text_pixel_is_color(0xfffeffffu, 0xffffffffu, false));
+
+    // Real color and monochrome-ish emoji pixels stay classified as color.
+    const uint32_t inks[2] = { 0xff161616u, 0xffedededu };
+    const uint32_t emoji_px[] = {
+        0xffe53935u, 0xffffb520u, 0xff1e88e5u, 0xff43a047u,
+        0xffffffffu, 0xff000000u, 0xff212121u, 0xff424242u,
+        0xffe0e0e0u, 0xff9e9e9eu, 0x40ffb520u,
+    };
+    for (size_t i = 0u; i < 2u; ++i) {
+        for (size_t j = 0u; j < sizeof(emoji_px) / sizeof(emoji_px[0]); ++j) {
+            CHECK(text_pixel_is_color(emoji_px[j], inks[i], true));
+        }
+    }
+
+    // End-to-end rasterize on an encoded handle.
+    BloodAndroidText *enc = blood_android_text_create_for_target(&g_fake_vm, true);
+    CHECK(enc != NULL);
+    BloodAndroidTextBitmap bmp;
+
+    // Pure-ASCII skips the color probe even if fake pixels differ from ink.
+    g_ink_rgb = 0xffb520;
+    CHECK(blood_android_text_rasterize(
+        enc, (const uint8_t *)"hello", 5u, 16.0f, 0u, NULL, 0u, 2.0f, 0xff161616u, &bmp));
+    CHECK(bmp.alpha != NULL && bmp.argb == NULL);
+    blood_android_text_free_bitmap(&bmp);
+
+    // Non-ASCII within Skia rounding (|0x11 - 0x16| * 0x40 = 320, in (255, 510]) stays alpha-only.
+    g_ink_rgb = 0x111111;
+    CHECK(blood_android_text_rasterize(
+        enc, cafe, sizeof(cafe) - 1u, 16.0f, 0u, NULL, 0u, 2.0f, 0xff161616u, &bmp));
+    CHECK(bmp.alpha != NULL && bmp.argb == NULL);
+    blood_android_text_free_bitmap(&bmp);
+
+    // Keycap and color emoji runs produce ARGB.
+    g_ink_rgb = 0x1e88e5;
+    CHECK(blood_android_text_rasterize(
+        enc, keycap, sizeof(keycap) - 1u, 16.0f, 0u, NULL, 0u, 2.0f, 0xff161616u, &bmp));
+    CHECK(bmp.argb != NULL && bmp.alpha == NULL);
+    blood_android_text_free_bitmap(&bmp);
+
+    g_ink_rgb = 0xffb520;
+    CHECK(blood_android_text_rasterize(
+        enc, grin, sizeof(grin) - 1u, 16.0f, 0u, NULL, 0u, 2.0f, 0xff161616u, &bmp));
+    CHECK(bmp.argb != NULL && bmp.alpha == NULL);
+    blood_android_text_free_bitmap(&bmp);
+
+    g_ink_rgb = 0xffffff;
+    blood_android_text_destroy(enc);
+    return 0;
+}
+
 int main(void) {
     if (run_android_text_tests() != 0) return 1;
     if (run_text_scratch_tests() != 0) return 1;
@@ -1710,6 +1822,7 @@ int main(void) {
     if (run_text_atlas_compact_tests() != 0) return 1;
     if (run_text_locale_tests() != 0) return 1;
     if (run_text_atlas_descender_clip_tests() != 0) return 1;
+    if (run_text_color_probe_tests() != 0) return 1;
     printf("vulkan_android_test[android-text]: ok\n");
     return 0;
 }

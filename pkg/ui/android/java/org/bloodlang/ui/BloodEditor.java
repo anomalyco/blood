@@ -474,6 +474,15 @@ final class BloodEditor extends EditText {
         super.scrollTo(x, y);
     }
 
+    @Override protected void onScrollChanged(int horiz, int vert, int oldHoriz, int oldVert) {
+        super.onScrollChanged(horiz, vert, oldHoriz, oldVert);
+        if ((horiz != oldHoriz || vert != oldVert)
+                && !updating && field != 0 && getVisibility() == VISIBLE
+                && !holdIme && !hidePaint && !imeSuspended) {
+            owner.noteInputBoost();
+        }
+    }
+
     @Override public boolean bringPointIntoView(int offset) {
         if (followCaretEnabled && kind == 1 && (followsCaret || caretSpringActive)) return false;
         return super.bringPointIntoView(offset);

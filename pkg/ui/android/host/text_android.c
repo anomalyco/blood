@@ -1050,6 +1050,31 @@ static bool text_ensure_scratch_array(
     return true;
 }
 
+// Pure-ASCII UTF-8 cannot contain color emoji (keycap sequences include
+// U+FE0F/U+20E3, both >= 0x80), and Canvas.drawText receives a plain String
+// with a single Paint color.
+static bool text_is_ascii(const uint8_t *text, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (text[i] >= 0x80u) return false;
+    }
+    return true;
+}
+
+// Skia premultiplies with SkAlpha255To256 ((c * (a + 1)) >> 8) or truncating
+// c * a / 255, and Bitmap.getPixels un-premultiplies back to straight sRGB.
+// Each step can lose under 1 LSB, so |u - c| * a <= 510 (2 * 255) for every
+// (c, a) in [0..255] x [1..255] (max 316/338 rounded, 498/506 truncated).
+static bool text_pixel_is_color(uint32_t p, uint32_t ink, bool encoded) {
+    uint32_t a = p >> 24;
+    if (a == 0u || (p & 0xffffffu) == (ink & 0xffffffu)) return false;
+    if (!encoded) return true;
+    for (unsigned shift = 0; shift < 24; shift += 8) {
+        int delta = (int)((p >> shift) & 255u) - (int)((ink >> shift) & 255u);
+        if (abs(delta) * (int)a > 510) return true;
+    }
+    return false;
+}
+
 bool blood_android_text_rasterize(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len, float scale,
@@ -1168,6 +1193,7 @@ bool blood_android_text_rasterize_locale(
     // Compare premultiplied channels: getPixels rounds when undoing premultiplication.
     bool color = !t->encoded && ink != UINT32_MAX;
     if (!color) {
+        bool probe_color = !text_is_ascii(text, (size_t)text_len);
         alpha = malloc((size_t)total_px);
         if (!alpha) goto cleanup;
         jint chunk[BLOOD_TEXT_PIXEL_CHUNK];
@@ -1176,19 +1202,19 @@ bool blood_android_text_rasterize_locale(
             if (n > BLOOD_TEXT_PIXEL_CHUNK) n = BLOOD_TEXT_PIXEL_CHUNK;
             (*env)->GetIntArrayRegion(env, arr, (jsize)off, n, chunk);
             if (jni_clear_exc(env)) goto cleanup;
-            for (jsize k = 0; k < n; ++k) {
-                uint32_t p = (uint32_t)chunk[k];
-                alpha[off + k] = (uint8_t)(p >> 24);
-                if (!(p >> 24) || (p & 0xffffffu) == (ink & 0xffffffu)) continue;
-                if (!t->encoded) {
-                    color = true;
-                    break;
+            if (!probe_color) {
+                for (jsize k = 0; k < n; ++k) {
+                    alpha[off + (size_t)k] = (uint8_t)((uint32_t)chunk[k] >> 24);
                 }
-                for (unsigned shift = 0; shift < 24; shift += 8) {
-                    int delta = (int)((p >> shift) & 255) - (int)((ink >> shift) & 255);
-                    if (abs(delta) * (int)(p >> 24) > 255) color = true;
+            } else {
+                for (jsize k = 0; k < n; ++k) {
+                    uint32_t p = (uint32_t)chunk[k];
+                    alpha[off + (size_t)k] = (uint8_t)(p >> 24);
+                    if (text_pixel_is_color(p, ink, t->encoded)) {
+                        color = true;
+                        break;
+                    }
                 }
-                if (color) break;
             }
             off += (size_t)n;
         }

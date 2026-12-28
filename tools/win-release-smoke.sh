@@ -114,6 +114,25 @@ bbat)
         *) fail "bbat rendered '$got', expected the file's text" ;;
     esac
     ;;
+bproto)
+    mkdir -p "$tmp/proto dir/sub" || fail "bproto mkdir failed"
+    printf 'syntax = "proto3";\r\npackage smoke.v1;\r\nmessage Ping { string id = 1; }\r\n' > "$tmp/proto dir/sub/ping.proto"
+    bp_proto="$tmp/proto dir"
+    bp_out="$tmp/out dir/nested"
+    if command -v cygpath >/dev/null 2>&1; then
+        bp_proto=$(cygpath -w "$bp_proto")
+        bp_out=$(cygpath -w "$bp_out")
+    fi
+    "$exe" generate --proto-path "$bp_proto" --out "$bp_out" "sub/ping.proto" \
+        || fail "bproto generate exited $?"
+    [ -f "$tmp/out dir/nested/sub/ping.pb.blood" ] || fail "bproto wrote no ping.pb.blood"
+    [ -f "$tmp/out dir/nested/bproto.manifest" ] || fail "bproto wrote no bproto.manifest"
+    "$exe" check --proto-path "$bp_proto" --out "$bp_out" "sub/ping.proto" \
+        || fail "bproto check exited $?"
+    "$exe" export --proto-path "$bp_proto" --out "$tmp/exp" --descriptor-out "$tmp/set.pb" "sub/ping.proto" \
+        || fail "bproto export exited $?"
+    [ -s "$tmp/set.pb" ] || fail "bproto export wrote no descriptor set"
+    ;;
 bsed)
     got=$(printf 'foo\n' | "$exe" 's/foo/bar/') || fail "bsed s/foo/bar/ exited $?"
     [ "$got" = "bar" ] || fail "bsed s/foo/bar/ printed '$got', not 'bar'"

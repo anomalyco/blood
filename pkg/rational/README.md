@@ -13,8 +13,9 @@ and arbitrary-precision `std.bigint.BigInt` spill. `caps: []`, zero dependencies
 - `0` is always `0 / 1`.
 - **Inline 64-bit fast path:** whenever `num` fits in `i64` and `den` fits in `u64`, `Rational`
   stores `(num: i64, den: u64)` inline with zero heap allocations. Intermediate `Small` operations
-  use register-only 128-bit `U128` arithmetic (`std.u64.mul_wide`, `carrying_add`,
-  `borrowing_sub`) and Stein's binary GCD before spilling to `std.bigint.BigInt`.
+  use register-only 128-bit `U128` arithmetic (`std.u64.mul_wide`, `div_rem_wide`, `carrying_add`,
+  `borrowing_sub`; 2-limb `u128_rem` uses 56 B of fixed stack arrays, still zero heap allocations)
+  and Stein's binary GCD before spilling to `std.bigint.BigInt`.
 - **Canonical demotion:** whenever an arbitrary-precision `Big` operation reduces to a fraction
   fitting in `(i64, u64)`, it demotes back to `Small`, keeping `Eq`, `Ord`, and `Hash` canonical.
 - **Multi-limb GCD:** `BigInt` reduction uses register `gcd_u64` (`<= 64` bits), register
