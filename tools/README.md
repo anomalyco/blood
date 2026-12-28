@@ -8,7 +8,6 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | --- | --- |
 | [`bconform/`](bconform/) | Conformance harness (`bconform.main`) for checking built CLI binaries |
 | [`binsec/`](binsec/) | BINSEC/Rel binary-level constant-time verification (`-sse -checkct`) |
-| [`blood-suggest/`](blood-suggest/) | Suggests local names at a typed hole in a temporary project copy |
 | [`blood-swift/`](blood-swift/) | Generates Swift 6 SwiftPM packages from a Blood package's C ABI |
 | [`bsqlite-trust/`](bsqlite-trust/) | Coverage-guided libFuzzer + ASan harnesses for `pkg/bsqlite` |
 | [`ctgrind/`](ctgrind/) | Dynamic constant-time verification (Valgrind Memcheck) driver |
