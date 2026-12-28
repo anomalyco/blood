@@ -784,6 +784,7 @@ while IFS= read -r f; do
     # test-file arms excluded above so nested test edits stay direct-only).
     compiler/llvm/*_tests.blood|compiler/llvm/*_test.blood|compiler/llvm/*_spec.blood|compiler/llvm/*/tests.blood|compiler/llvm/tests.blood) ;;
     compiler/llvm/crypto/sha256.blood) pick "compiler/llvm/llvm_simd_tests.blood"; pick "compiler/llvm/sha256_avx2_tests.blood"; pick "compiler/llvm/volatile_zero_tests.blood" ;;
+    compiler/llvm/ir.blood|compiler/llvm/crypto/sha256_avx2.blood) pick "compiler/llvm/volatile_zero_tests.blood" ;;
     compiler/llvm/crypto/probes.blood)
       for _ct in aes_gcm cpu_features crc32 sha1 sha256_avx2 sha512; do
         pick "compiler/llvm/${_ct}_tests.blood"
