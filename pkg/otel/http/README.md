@@ -107,7 +107,7 @@ keeping `dropped()`, `failed()`, and `last_error()` readable.
 
 `LogSink(queue, min_level)` is a self-wrapping `std.Log` layer that queues log events and
 completed spans while forwarding every operation downstream. Spans are encoded with core
-`otel`'s Protobuf or JSON trace codec (preserving `parent_is_remote` from `std.Log.span_at`);
+`otel`'s Protobuf or JSON trace codec (mapping `std.Log.span_at`'s remote-parent flag to `parent_locality`);
 log events are encoded with core `otel.encode_export_logs_request` (and responses decoded with
 `otel.decode_export_logs_response`). Collector `partial_success`
 `error_message` text is discarded so redacted headers cannot be echoed into `Queue.last_error()`.
