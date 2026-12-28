@@ -1,17 +1,29 @@
 # Concurrency and Parallelism
 
-Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main` or a test (OS threads; inline with `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
+Task code `needs { std.tasks.Tasks }`. Provide `std.tasks.PoolTasks` in `main`/tests (OS threads;
+inline, `width() == 1` on `wasm32`). `main` omits `Tasks` from `needs`.
 
 `blood test --engine vm` runs `std.tasks.Tasks.Deterministic` on fibers: `std.tasks.sleep` waits in virtual time, and `std.tasks.SimClock` moves `std.sys.Clock` with it. Natively, deterministic forks run inline: the first `race` arm can beat a shorter sleep. `SimClock` stays at zero and skips sleeps. `sleep` can block. Real services and `PoolTasks` forks can make a test native; `--engine vm` refuses it.
 
 On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task never returns, even in `with_timeout`; `recv_timeout` gives `Timeout` at once.
 
 ## Scoped tasks
-- `scope { ... }` joins on exit. `scope(max_concurrency = N)` takes integer literal `N`; waiting forks may run queued work. Use `std.tasks.for_n_bounded` for a runtime limit.
-- `fork { expr }` -> linear `Task<T,E>`; `Task.is_finished(t) -> bool` (non-blocking; `false` if trapped, don't spin), `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T` (tasks that can't fail), `Task.cancel(move t)` (scope joins).
-- `all { a(), b() }`: failure cancels and joins siblings, then propagates. `race` cancels siblings on first result and joins all. `race_ok` waits for first success, else returns first error.
+- `scope { ... }` joins on exit. `scope(max_concurrency = N)` takes int literal `N`; waiting forks
+  may run queued work. Runtime limit: `std.tasks.for_n_bounded`/`for_n_unordered` (max 64 workers).
+  `PoolTasks` workers get 8 MiB stacks. Both loops, joins, and scope exits may also run jobs on
+  the calling thread; size host stacks to fit.
+- `fork { expr }` -> linear `Task<T,E>`; `Task.is_finished(t) -> bool` (non-blocking; `false` if
+  trapped, don't spin), `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T`
+  (infallible), `Task.cancel(move t)` (scope joins).
+- `all { a(), b() }`: failure cancels/joins siblings, propagates. `race`: first result
+  cancels/joins siblings. `race_ok`: first success, else first error.
 - `with_timeout(d) { ... }` cancels, joins, fails `std.tasks.Timeout` (`d <= 0` immediately); blocked work needs concurrent `Tasks`.
-- `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel`, `Channel.recv`/`send` and, except on VM fibers, `wait_any`. Calls that wait for the other side of a `std.sys.Net` or `std.sys.Unix` socket normally stop too, except in a `defer` or `errdefer`: they fail with a `std.sys.IoError` whose `kind` is `.Other { code: std.os.ECANCELED }`. It doesn't wake `Semaphore.acquire` or `Latch.wait` (use `_timeout`), or `Barrier.wait` (no timeout).
+- `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource`
+  (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`,
+  `WaitFlag.wait_cancel`, `Channel.recv`/`send`, (not VM fibers) `wait_any`. `std.sys.Net`/`Unix`
+  peer waits normally stop too (outside `defer`/`errdefer`), failing `std.sys.IoError`
+  (`kind: .Other { code: std.os.ECANCELED }`). Not woken: `Semaphore.acquire`, `Latch.wait` (use
+  `_timeout`), `Barrier.wait` (no timeout).
 
 ## Parallel CPU work
 `std.tasks.Tasks.width()` gives `PoolTasks` parallelism.
@@ -26,10 +38,13 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
 
 ## Channels
 `std.sync.Channel<T>`: linear MPMC FIFO, `T: ?Discard + std.Portable`. `Channel.new(cap)` (0 = unbounded).
-- `ch.try_send(move item)` gives `.Ok(())`, `.Err(.Full { item })` or `.Err(.Closed { item })`; `ch.try_recv()` gives `.Ok(item)`, `.Err(.Empty)` or `.Err(.Closed)`.
-- `ch.send(move item)` blocks; `ch.recv() -> T fails { ChannelClosed }` blocks until item or closed-empty. In a cancelled scope both answer closed instead of waiting.
+- `ch.try_send(move item)` -> `.Ok(())`/`.Err(.Full { item })`/`.Err(.Closed { item })`;
+  `ch.try_recv()` -> `.Ok(item)`/`.Err(.Empty)`/`.Err(.Closed)`.
+- `ch.send(move item)` blocks; `ch.recv() -> T fails { ChannelClosed }` blocks until item or
+  closed-empty; cancelled scopes answer closed instead of waiting.
 - `Channel.close(ch)` wakes waiters, keeps handle; consume: `Channel.release(move ch)` (discardable `T`) or `close_drain(move ch) { move item => ... }`/`into_vec(move ch)` (linear `T`).
-- Sinks: `ch.sink()`, `Sink.share(s)`, `s.try_send`/`s.send`, `Sink.close(s)` (all producers), `Sink.release(move s)` (last sink closes and wakes).
+- Sinks: `ch.sink()`, `Sink.share(s)`, `s.try_send`/`s.send`, `Sink.close(s)` (all producers),
+  `Sink.release(move s)` (last closes/wakes).
 - Close inputs before joining; bounded outputs before joining blocked senders.
 - `std.sync.WaitFlag` signals without an fd: `new()`, `notify_all()`, `wait_timeout(timeout_ns) -> bool`, `WaitFlag.close(move f)`.
 
