@@ -61,6 +61,9 @@ test "zigzag" {
 - `verify.property(seed:, trials:) { mut t => ... }`/`verify.check` run tape properties
   (shrinking, `replay:`, `regress:`); `verify.compare` shrinks differential failures.
   `t.draw<T>()`, `pick(n)`, `uint_span(lo, hi)`, `vec(max, elem)`.
+- `verify.ReachTracker.new()` catches vacuous passes across trials: pre-declare sites with
+  `rt.expect(.Sometimes, name)` (or `.Always`, `.Reachable`), record `always`,
+  `always_or_unreachable`, `sometimes`, `reachable`, `unreachable`, then call `rt.assert_all()`.
 - `Model<S, A>`: `init`, `actions`, `step` (`Option<S>`), `check`. Bind once:
   `let sp = verify.spec<M, S, A>(model)`; drivers `explore`, `liveness`,
   `conform` (`Sut<S, A>`), `linearizable`, each also as `try_*`.

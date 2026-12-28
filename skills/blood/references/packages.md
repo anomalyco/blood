@@ -84,14 +84,14 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `grpc` | gRPC clients and servers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http` | HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http.h3` (early) | HTTP/3 over `quic` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` (via dep) |
-| `http.tls` | HTTPS for `http` clients | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `http.tls` | HTTPS for `http` clients (unaudited; not for production) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `jsonrpc` (early) | JSON-RPC 2.0 messages, clients and servers | pure |
 | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
 | `mcp` (early) | MCP server and stdio | pure |
 | `mcp.stdio` (early) | MCP server and stdio | `Stdio` |
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
-| `tls` | TLS 1.3 and certificate checks; only `tls.io` uses sockets | `Fs` |
-| `tls.io` | TLS 1.3 and certificate checks; only `tls.io` uses sockets | `Fs`, `Net` |
+| `tls` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs` |
+| `tls.io` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs`, `Net` |
 | `tls.openssl` (early) | Linux OpenSSL 3 `tls.Tls` | `Fs`, `Random`, `ffi` |
 
 ## Text and search
