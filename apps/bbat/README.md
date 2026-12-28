@@ -54,7 +54,9 @@ literal file named `-`.
 
 With `--strip-ansi=auto`, a raw pipe copies the input before language detection. When a range,
 decoration or other option requires rendering, non-plain-text grammars strip ANSI sequences
-even with `--color=never`. Use `--strip-ansi=always` to strip them in a pipe too.
+even with `--color=never`. Use `--strip-ansi=always` to strip them in a pipe too. `-A` /
+`--show-all` disables ANSI stripping in every `--strip-ansi` mode so control sequences stay
+visible (matching `bat 0.26.1`).
 
 The environment supplies defaults when a flag is absent: `BAT_THEME`, `BAT_STYLE`,
 `BAT_TABS` and `BAT_LANGUAGE` for the theme, style, tab width and language, `BAT_PAGER` then

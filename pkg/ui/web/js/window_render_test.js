@@ -567,6 +567,52 @@ function assertRestoredPaint(ctx) {
 }
 
 {
+  // Transparent Canvas 2D gradient stops inherit the sibling stop's straight sRGB so
+  // non-premultiplied interpolation does not fade through black/grey.
+  const cases = [
+    // [fill, secondInk, vertical, expectedStops]
+    [[1, 1, 1, 1], [0, 0, 0, 0], 0, [[0, 'rgba(255,255,255,1)'], [1, 'rgba(255,255,255,0)']]],
+    [[0, 0, 0, 0], [1, 0, 0, 1], 1, [[0, 'rgba(255,0,0,0)'], [1, 'rgba(255,0,0,1)']]],
+    // Premultiplied linear semi-transparent stop unpremultiplies before copying RGB.
+    [[0.5, 0, 0, 0.5], [0, 0, 0, 0], 0, [[0, 'rgba(255,0,0,0.5)'], [1, 'rgba(255,0,0,0)']]],
+    // Non-positive and non-finite alphas (-0, negative, NaN, +Infinity) count as transparent.
+    [[0, 1, 0, 1], [0, 0, 0, -0], 0, [[0, 'rgba(0,255,0,1)'], [1, 'rgba(0,255,0,0)']]],
+    [[0, 0, 0, -0.5], [0, 0, 1, 1], 0, [[0, 'rgba(0,0,255,0)'], [1, 'rgba(0,0,255,1)']]],
+    [[1, 1, 0, 1], [0, 0, 0, NaN], 0, [[0, 'rgba(255,255,0,1)'], [1, 'rgba(255,255,0,0)']]],
+    [[0, 0, 0, Infinity], [0, 1, 1, 1], 0, [[0, 'rgba(0,255,255,0)'], [1, 'rgba(0,255,255,1)']]],
+    // Both transparent stays transparent; both visible stay distinct.
+    [[0, 0, 0, 0], [0, 0, 0, 0], 0, [[0, 'transparent'], [1, 'transparent']]],
+    [[1, 0, 0, 1], [0, 0, 1, 1], 0, [[0, 'rgba(255,0,0,1)'], [1, 'rgba(0,0,255,1)']]],
+  ]
+  const buf = new ArrayBuffer((cases.length + 1) * STRIDE.quad)
+  cases.forEach(([fill, secondInk, vertical], i) => {
+    writeQuad(buf, i, {
+      rect: [0, i * 10, 40, 10],
+      kind: QUAD_KIND.gradient,
+      fill,
+      secondInk,
+      shadow: [vertical, 0, 0, 0],
+    })
+  })
+  // Solid transparent rect fill and border still emit 'transparent'.
+  writeQuad(buf, cases.length, {
+    rect: [0, cases.length * 10, 40, 10],
+    kind: QUAD_KIND.rect,
+    fill: [0, 0, 0, 0],
+    secondInk: [0, 0, 0, 0],
+    border: [1, 0, 0, 0],
+  })
+  const { ctx, ops } = makeFakeCtx()
+  const frame = { quads: new Uint8Array(buf), count: cases.length + 1, clips: null, clipCount: 0 }
+  drawQuads2d(ctx, frame, 40, 120, 1)
+  cases.forEach(([, , , expected], i) => {
+    assert.deepEqual(ops[i].fillStyle.stops, expected, `gradient case ${i}`)
+  })
+  assert.equal(ops[cases.length].fillStyle, 'transparent')
+  assert.equal(ops[cases.length + 1].strokeStyle, 'transparent')
+}
+
+{
   // A clear fill casts its shadow offscreen without moving the visible stroke at fractional DPRs.
   const buf = new ArrayBuffer(STRIDE.quad)
   writeQuad(buf, 0, {

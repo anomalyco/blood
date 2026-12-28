@@ -8,13 +8,12 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | --- | --- |
 | [`bconform/`](bconform/) | Conformance harness (`bconform.main`) for checking built CLI binaries |
 | [`binsec/`](binsec/) | BINSEC/Rel binary-level constant-time verification (`-sse -checkct`) |
-| [`blood-suggest/`](blood-suggest/) | Suggests local names at a typed hole in a temporary project copy |
 | [`blood-swift/`](blood-swift/) | Generates Swift 6 SwiftPM packages from a Blood package's C ABI |
 | [`bsqlite-trust/`](bsqlite-trust/) | Coverage-guided libFuzzer + ASan harnesses for `pkg/bsqlite` |
 | [`ctgrind/`](ctgrind/) | Dynamic constant-time verification (Valgrind Memcheck) driver |
 | [`diff-fuzz/`](diff-fuzz/) | Deterministic cross-backend and incremental-vs-fresh differential fuzzer |
 | [`install/`](install/) | POSIX and Windows installer, uninstaller, and Windows packaging scripts |
-| [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers and wrapper |
+| [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers |
 | [`tls-bogo/`](tls-bogo/) | BoringSSL BoGo TLS 1.3 protocol conformance shim for `pkg/tls` |
 | [`tls-limbo/`](tls-limbo/) | Pure-Blood verifier for pinned C2SP `x509-limbo` vectors |
 | [`ui-preview/`](ui-preview/) | Stages a single-file `ui.App` preview in the browser |
@@ -36,5 +35,5 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 - `win-release-readme.md`, `win-release-smoke.sh`, `win-release-targets.tsv` — Windows release packaging and smoke tests
 - `stage-compiler-share.sh` (`stage-compiler-share-test.sh`) — stage the `share/` directory and migration metadata for a compiler release
 - `check-packaged-std.sh`, `smoke-linux-compiler-release.sh`, `smoke-real-pkg.sh` (`smoke-real-pkg-test.sh`) — release and package smoke checks
-- `dev-x64-oracle.sh`, `dev-x64-edit-oracle.sh`, `dev-x64-trace.sh`, `query-arm64-test.sh` — development backend and incremental query oracles
+- `dev-x64-oracle.sh`, `query-arm64-test.sh` - development backend and incremental query oracles
 - `tls-audit-dump.sh` — dumps TLS audit artifacts
