@@ -653,9 +653,10 @@ static void wl_clip_ds_send(void *d, struct wl_data_source *src, const char *mim
 }
 static void wl_clip_ds_cancelled(void *d, struct wl_data_source *src) {
     WlClipState *cs = (WlClipState *)d;
+    bool destroy = false;
     if (cs) {
         pthread_mutex_lock(&g_wl_clip_mu);
-        if (cs->src == src) {
+        if (src && cs->src == src) {
             cs->src = NULL;
             cs->owns_sel = false;
             cs->has_local = false;
@@ -663,10 +664,13 @@ static void wl_clip_ds_cancelled(void *d, struct wl_data_source *src) {
             free(cs->buf);
             cs->buf = NULL;
             cs->len = 0u;
+            destroy = true;
         }
         pthread_mutex_unlock(&g_wl_clip_mu);
+    } else if (src) {
+        destroy = true;
     }
-    if (src) wl_data_source_destroy(src);
+    if (destroy) wl_data_source_destroy(src);
 }
 static void wl_clip_ds_dnd_drop(void *d, struct wl_data_source *src) { (void)d; (void)src; }
 static void wl_clip_ds_dnd_fin(void *d, struct wl_data_source *src) { (void)d; (void)src; }
@@ -1858,41 +1862,49 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_write(LinuxShell *s, const uint8_t 
     uint8_t *dup = malloc(nbytes);
     if (!dup) return 0uLL;
     memcpy(dup, text, nbytes);
+    struct wl_data_source *nsrc = NULL;
+    uint64_t tok = 0uLL;
+    if (src_q) {
+        nsrc = wl_data_device_manager_create_data_source(cs->mgr);
+        if (!nsrc) {
+            ui_linux_scrub(dup, nbytes);
+            free(dup);
+            return 0uLL;
+        }
+        wl_proxy_set_queue((struct wl_proxy *)nsrc, src_q);
+        uint64_t nonce = wl_clip_process_nonce();
+        // Bound the marker MIME to the window slot (1..UI_MAX_WINDOWS) so repeated copies do
+        // not intern an unbounded number of XWayland atoms; owns_sel gates live ownership
+        // (a write rejected for a stale last_serial is not distinguished per source).
+        tok = (uint64_t)(cs - g_wl_clip) + 1uLL;
+        char marker[WL_CLIP_SELF_CAP];
+        int mn = snprintf(marker, sizeof(marker), WL_CLIP_SELF_PREFIX "%lx-%llx-%llx",
+                          (unsigned long)getpid(), (unsigned long long)nonce,
+                          (unsigned long long)tok);
+        wl_data_source_add_listener(nsrc, &wl_clip_ds_l, cs);
+        wl_data_source_offer(nsrc, "text/plain;charset=utf-8");
+        wl_data_source_offer(nsrc, "UTF8_STRING");
+        wl_data_source_offer(nsrc, "text/plain");
+        if (mn > 0 && (size_t)mn < sizeof(marker)) wl_data_source_offer(nsrc, marker);
+    }
+    struct wl_data_source *old = NULL;
     pthread_mutex_lock(&g_wl_clip_mu);
     free(cs->buf);
     cs->buf = dup;
     cs->len = nbytes;
     cs->has_local = true;
     wl_clip_clear_pend(cs);
+    if (nsrc) {
+        old = cs->src;
+        cs->src = nsrc;
+        cs->src_token = tok;
+        cs->owns_sel = true;
+    }
     pthread_mutex_unlock(&g_wl_clip_mu);
-    if (src_q) {
-        struct wl_data_source *nsrc = wl_data_device_manager_create_data_source(cs->mgr);
-        if (nsrc) {
-            wl_proxy_set_queue((struct wl_proxy *)nsrc, src_q);
-            uint64_t nonce = wl_clip_process_nonce();
-            // Bound the marker MIME to the window slot (1..UI_MAX_WINDOWS) so repeated copies do
-            // not intern an unbounded number of XWayland atoms; owns_sel gates live ownership
-            // (a write rejected for a stale last_serial is not distinguished per source).
-            uint64_t tok = (uint64_t)(cs - g_wl_clip) + 1uLL;
-            char marker[WL_CLIP_SELF_CAP];
-            int mn = snprintf(marker, sizeof(marker), WL_CLIP_SELF_PREFIX "%lx-%llx-%llx",
-                              (unsigned long)getpid(), (unsigned long long)nonce,
-                              (unsigned long long)tok);
-            wl_data_source_add_listener(nsrc, &wl_clip_ds_l, cs);
-            wl_data_source_offer(nsrc, "text/plain;charset=utf-8");
-            wl_data_source_offer(nsrc, "UTF8_STRING");
-            wl_data_source_offer(nsrc, "text/plain");
-            if (mn > 0 && (size_t)mn < sizeof(marker)) wl_data_source_offer(nsrc, marker);
-            pthread_mutex_lock(&g_wl_clip_mu);
-            struct wl_data_source *old = cs->src;
-            cs->src = nsrc;
-            cs->src_token = tok;
-            cs->owns_sel = true;
-            pthread_mutex_unlock(&g_wl_clip_mu);
-            wl_data_device_set_selection(cs->dev, nsrc, cs->last_serial);
-            if (old) wl_data_source_destroy(old);
-            if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
-        }
+    if (nsrc) {
+        wl_data_device_set_selection(cs->dev, nsrc, cs->last_serial);
+        if (old) wl_data_source_destroy(old);
+        if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
     }
     return 1uLL;
 }

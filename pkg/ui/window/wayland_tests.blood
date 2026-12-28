@@ -488,7 +488,11 @@ static pthread_mutex_t g_gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_gate_cv = PTHREAD_COND_INITIALIZER;
 static bool g_pause_write;
 static bool g_in_write;
+static bool g_send_done;
 static bool g_release_write;
+static bool g_fail_create_ds;
+static void (*g_on_create_ds)(void);
+static int g_dispatch_depth = -1;
 static const void *g_write_ptr;
 static size_t g_write_len;
 static atomic_int g_write_calls;
@@ -539,12 +543,23 @@ static ssize_t test_write(int fd, const void *buf, size_t n) {
     pthread_mutex_unlock(&g_gate_mu);
     return write(fd, buf, n);
 }
+static struct wl_data_source *test_create_ds(struct wl_data_device_manager *m) {
+    if (g_on_create_ds) { void (*fn)(void) = g_on_create_ds; g_on_create_ds = NULL; fn(); }
+    if (g_fail_create_ds) return NULL;
+    return wl_data_device_manager_create_data_source(m);
+}
+static int test_dispatch_q(struct wl_display *d, struct wl_event_queue *q) {
+    g_dispatch_depth = g_mu_depth;
+    return wl_display_dispatch_queue_pending(d, q);
+}
 #undef memcpy
 #define memcpy test_memcpy
 #define pthread_mutex_lock test_mu_lock
 #define pthread_mutex_unlock test_mu_unlock
 #define ui_linux_scrub test_scrub
 #define write test_write
+#define wl_data_device_manager_create_data_source test_create_ds
+#define wl_display_dispatch_queue_pending test_dispatch_q
 "##
         let src = wl_clip_stub_source(wl, pre)
         src.push(r##"
@@ -553,6 +568,8 @@ static ssize_t test_write(int fd, const void *buf, size_t n) {
 #undef pthread_mutex_unlock
 #undef ui_linux_scrub
 #undef write
+#undef wl_data_device_manager_create_data_source
+#undef wl_display_dispatch_queue_pending
 
 static void run_deferred_close(LinuxShell *s) {
     (void)s; (void)g_end_borrow_locked; (void)g_peer_released; (void)g_wl_recv_calls;
@@ -581,7 +598,20 @@ static void *send_thread(void *p) {
     g_check_locked_copy = false;
     a->locked_copies = g_locked_copies;
     a->unlocked_copies = g_unlocked_copies;
+    pthread_mutex_lock(&g_gate_mu);
+    g_send_done = true;
+    pthread_cond_signal(&g_gate_cv);
+    pthread_mutex_unlock(&g_gate_mu);
     return NULL;
+}
+
+static WlClipState *g_mid_cs;
+static struct wl_data_source *g_mid_src;
+static int g_mid_fd = -1;
+static void on_create_ds_send_and_cancel(void) {
+    wl_clip_ds_send(g_mid_cs, g_mid_src, "text/plain", g_mid_fd);
+    g_mid_fd = -1;
+    wl_clip_ds_cancelled(g_mid_cs, g_mid_src);
 }
 
 typedef struct { LinuxShell *s; atomic_bool stop; } ChurnArg;
@@ -620,11 +650,13 @@ int main(void) {
     if (pthread_create(&th, NULL, send_thread, &sa) != 0) return 3;
 
     pthread_mutex_lock(&g_gate_mu);
-    while (!g_in_write) pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+    while (!g_in_write && !g_send_done) pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+    bool entered = g_in_write;
     const void *snap_ptr = g_write_ptr;
     size_t snap_len = g_write_len;
     pthread_mutex_unlock(&g_gate_mu);
 
+    if (!entered) { pthread_join(th, NULL); return 4; }
     if (snap_ptr == orig_buf || snap_len != 14u) return 4;
     if (pthread_mutex_trylock(&g_wl_clip_mu) != 0) return 5;
     pthread_mutex_unlock(&g_wl_clip_mu);
@@ -654,7 +686,7 @@ int main(void) {
     if (total != 14u || memcmp(got, msg, 14u) != 0) return 12;
     if (g_scrub_last != snap_ptr || g_scrub_len != 14u) return 13;
 
-    // 2. Local read copies cs->buf while holding g_wl_clip_mu; dispatch_src_pending reads under lock.
+    // 2. Local read copies cs->buf under g_wl_clip_mu; dispatch_src_pending locks once and dispatches unlocked.
     uint8_t out[32] = { 0 };
     g_locked_copies = 0; g_unlocked_copies = 0; g_check_locked_copy = true;
     uint64_t n = wayland_clipboard_read(&wa, out, sizeof(out));
@@ -662,9 +694,10 @@ int main(void) {
     if (n != 11uLL || memcmp(out, "replacement", 11u) != 0) return 14;
     if (g_locked_copies != 1 || g_unlocked_copies != 0 || g_mu_depth != 0) return 15;
 
+    g_dispatch_depth = -1;
     locks_before = atomic_load(&g_mu_locks);
     if (!wl_clip_dispatch_src_pending(&wa)) return 16;
-    if (atomic_load(&g_mu_locks) - locks_before != 1 || g_mu_depth != 0) return 17;
+    if (atomic_load(&g_mu_locks) - locks_before != 1 || g_dispatch_depth != 0 || g_mu_depth != 0) return 17;
 
     // Stale src1 is rejected even while cs holds a live replacement buffer, and fd is closed.
     int pfd_stale[2];
@@ -673,6 +706,30 @@ int main(void) {
     wl_clip_ds_send(cs, src1, "text/plain", pfd_stale[1]);
     if (atomic_load(&g_write_calls) != wc_stale || read(pfd_stale[0], got, sizeof(got)) != 0) return 28;
     close(pfd_stale[0]);
+
+    // 2b. Mid-replacement send/cancel on the old source sees old bytes, never drops the new
+    //     payload, and destroys the old source only once; failed source creation keeps prior state.
+    struct wl_data_source *src2 = cs->src;
+    int pfd_mid[2];
+    if (pipe(pfd_mid) != 0) return 29;
+    int dseq_before = g_wl_destroy_seq;
+    g_mid_cs = cs; g_mid_src = src2; g_mid_fd = pfd_mid[1];
+    g_on_create_ds = on_create_ds_send_and_cancel;
+    if (wayland_clipboard_write(&wa, (const uint8_t *)"second", 6u) != 1uLL) return 30;
+    ssize_t mr = read(pfd_mid[0], got, sizeof(got));
+    close(pfd_mid[0]);
+    if (mr != 11 || memcmp(got, "replacement", 11u) != 0) return 31;
+    if (!src2->destroyed || g_wl_destroy_seq != dseq_before + 1) return 32;
+    wl_clip_ds_cancelled(cs, src2);
+    if (g_wl_destroy_seq != dseq_before + 1) return 33;
+    struct wl_data_source *src3 = cs->src;
+    if (!src3 || src3 == src2 || !cs->owns_sel) return 34;
+    if (wayland_clipboard_read(&wa, out, sizeof(out)) != 6uLL || memcmp(out, "second", 6u) != 0) return 35;
+    g_fail_create_ds = true;
+    if (wayland_clipboard_write(&wa, (const uint8_t *)"nope", 4u) != 0uLL) return 36;
+    g_fail_create_ds = false;
+    if (cs->src != src3 || !cs->owns_sel) return 37;
+    if (wayland_clipboard_read(&wa, out, sizeof(out)) != 6uLL || memcmp(out, "second", 6u) != 0) return 38;
 
     // 3. Pending-buffer read copies and clears cs->pend while holding g_wl_clip_mu.
     wl_clip_ds_cancelled(cs, cs->src);
