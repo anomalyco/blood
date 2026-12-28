@@ -38,7 +38,9 @@ else
   if [ "${GITHUB_REPOSITORY:-}" != anomalyco/blood ]; then repos+=(anomalyco/blood); fi
 fi
 
+umask go-w
 mkdir -p "$dir"
+chmod go-w "$dir" || die "Could not clear group/other write bits on $dir (check directory ownership)."
 cd "$dir"
 rm -f "$archive"
 from=
@@ -63,15 +65,10 @@ if [ "$actual" != "$sha256" ]; then
 fi
 echo "$archive ($tag): SHA-256 OK ($from)"
 if [ -d std-store ] && [ ! -L std-store ]; then
-  chmod -R u+rwX std-store
+  find -P std-store -type d -exec chmod u+rwx {} +
 fi
 rm -rf std-store blood blood-dev
 tar -xzf "$archive"
-# Restore owner write/traverse on disposable CI seeds so re-extraction and cleanup succeed
-# without a manual chmod; chmod changes mode/ctime only, keeping proof mtime stamps intact.
-if [ -d std-store ] && [ ! -L std-store ]; then
-  chmod -R u+rwX std-store
-fi
 [ -f blood ] && [ ! -L blood ] || die "$archive did not unpack a regular blood binary."
 chmod +x blood
 if [ -f blood-dev ] && [ ! -L blood-dev ]; then
