@@ -32,7 +32,7 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
 - **OTLP/Protobuf metrics and logs (`metrics_proto.blood`, `logs_proto.blood`)**:
   - `encode_export_metrics_request` supports gauges, sums and explicit-bounds histograms, failing with `Error.Encode` on invalid input. `Metric.name` must be non-empty, and `Sum` and `Histogram` require `.Delta` or `.Cumulative` `aggregation_temporality` (the default `.Unspecified` is rejected). Points require a non-zero `time_unix_nano`; `start_time_unix_nano` is optional. A scalar value may be omitted only with `NO_RECORDED_VALUE` (flags bit 0).
   - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing, with one more bucket than bounds and a bucket total equal to `count` without `u64` overflow. A zero count allows only an absent or zero sum (rejecting NaN), and optional `min`/`max` must not be NaN and must satisfy `min <= max` when both are set.
-  - `encode_export_logs_request` accepts `LogRecord` bodies drawn from `AttrValue`. Records carry eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId`. A span ID is encoded only with a trace ID.
+  - `encode_export_logs_request` accepts `LogRecord` bodies drawn from `AttrValue`, and `SeverityNumber.from_level` maps `std.log.Level` to its base OTLP severity. Records carry eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId`. A span ID is encoded only with a trace ID.
   - `decode_export_metrics_response` and `decode_export_logs_response` share the trace decoder for merging repeated `partial_success` messages.
 
 ## Quick start
@@ -77,7 +77,7 @@ blood test --release pkg/otel/
 ## Scope & limitations
 
 - **Signals**: Metrics and logs provide request models and protobuf codecs, not recording SDKs. Exemplars, exponential histograms, summaries, and log bodies with key-value lists or heterogeneous arrays are not modeled.
-- **Transport**: Core `pkg/otel` contains no network transport. OTLP/gRPC export of traces, metrics, and logs lives in [`pkg/otel/grpc`](grpc/) (`otel.grpc`); OTLP/HTTP export, retries, and `http.ClientHeaders` adapters live in [`pkg/otel/http`](http/) (`otel.http`).
+- **Transport**: Core `pkg/otel` contains no network transport. OTLP/gRPC export of traces, metrics, and logs lives in [`pkg/otel/grpc`](grpc/) (`otel.grpc`); OTLP/HTTP export of traces, metrics, and logs, retries, and `http.ClientHeaders` adapters live in [`pkg/otel/http`](http/) (`otel.http`).
 - **Batch scheduling**: `BatchProcessor` and `SharedBatchProcessor` provide explicit `should_flush`, `take_batch`, `take_batch_into`, and `take_batch_up_to_into` primitives rather than spawning a hidden background thread; callers running periodic background export drive `SharedBatchProcessor` from their own `std.tasks` scope.
 - **Propagation**: W3C Trace Context and W3C Baggage are supported; legacy B3 / Jaeger header formats are not included.
 - **Sampling**: Built-in head-based samplers (`AlwaysOn`, `AlwaysOff`, `TraceIdRatio`, `ParentBased`); dynamic trait-object custom samplers and tail-based sampling are not included.
