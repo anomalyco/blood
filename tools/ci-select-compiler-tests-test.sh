@@ -967,6 +967,33 @@ commit_all r27g add-card
 check_select_os r27g "host manifest: docs/guide/ card edit selects cli_tests.blood" linux HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/cli_tests.blood
 EOF
+grep '^compiler/drive/cli/rewrite/release_tests\.blood	' "$tmp/r27.rows" > "$tmp/r27.migrow" || true
+if [ "$(wc -l < "$tmp/r27.migrow" | tr -d ' ')" -eq 1 ]; then
+  printf 'ok   live host manifest lists compiler/drive/cli/rewrite/release_tests.blood\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: tools/ci-host-test-inputs.tsv missing compiler/drive/cli/rewrite/release_tests.blood row\n' >&2
+  fail=$((fail + 1))
+fi
+init_repo r27m
+put_file r27m compiler/drive/cli/rewrite/release_tests.blood 'test "migrations" {}'
+put_file r27m releases/migrations/to-0.0.26.blood '// v1'
+mkdir -p "$tmp/r27m/tools"
+cp "$tmp/r27.migrow" "$tmp/r27m/tools/ci-host-test-inputs.tsv"
+commit_all r27m base
+put_file r27m releases/migrations/to-0.0.26.blood '// v2'
+commit_all r27m edit-migration
+check_select_os r27m "host manifest: releases/migrations/to-0.0.26.blood edit selects release_tests.blood" linux HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli/rewrite/release_tests.blood
+EOF
+if "$test_sh" "$script" --os linux --host-input-eres "$live_manifest" > "$tmp/r27m.ere" 2>"$tmp/r27m.err" &&
+   printf '%s\n' 'releases/migrations/to-0.0.26.blood' | grep -qE -f "$tmp/r27m.ere"; then
+  printf 'ok   live --os linux --host-input-eres matches releases/migrations/to-0.0.26.blood\n'
+  pass=$((pass + 1))
+else
+  printf 'FAIL: live --os linux --host-input-eres did not match releases/migrations/to-0.0.26.blood\n' >&2
+  fail=$((fail + 1))
+fi
 
 # 28. Folded prefix-family tests stay selected through plain-subfolder ancestors and stop at package boundaries.
 init_repo r28
@@ -4611,5 +4638,80 @@ check_select r_fork_backend_suites "compiler/eval/interp.blood selects budget an
 compiler/eval/budget_tests.blood
 compiler/eval/fork_eval_tests.blood
 EOF
+init_repo r_check_lint_rewrite
+put_file r_check_lint_rewrite compiler/check/call/args.blood 'fn a() -> u32 { 1 }'
+put_file r_check_lint_rewrite compiler/check/call/materialize.blood 'fn m() -> u32 { 1 }'
+put_file r_check_lint_rewrite compiler/check/call/extra_tests.blood 'test "ce" {}'
+put_file r_check_lint_rewrite compiler/check/call_tests.blood 'test "c" {}'
+put_file r_check_lint_rewrite compiler/check/aggregate_tests.blood 'test "ag" {}'
+put_file r_check_lint_rewrite compiler/lint/copy_rules/borrow_arg.blood 'fn b() -> u32 { 1 }'
+put_file r_check_lint_rewrite compiler/lint/copy_rules/extra_tests.blood 'test "le" {}'
+put_file r_check_lint_rewrite compiler/lint/lint_tests.blood 'test "l" {}'
+put_file r_check_lint_rewrite compiler/lint/fixable_tests.blood 'test "fx" {}'
+put_file r_check_lint_rewrite compiler/drive/cli/eval_dx_tests.blood 'test "dx" {}'
+put_file r_check_lint_rewrite compiler/rewrite/rename.blood 'fn r() -> u32 { 1 }'
+put_file r_check_lint_rewrite compiler/rewrite/pass_tests.blood 'test "pt" {}'
+put_file r_check_lint_rewrite compiler/rewrite/surface_pass_tests.blood 'test "sp" {}'
+put_file r_check_lint_rewrite compiler/drive/rewrite_tests.blood 'test "dr" {}'
+put_file r_check_lint_rewrite compiler/drive/cli/rewrite/release_tests.blood 'test "rr" {}'
+put_file r_check_lint_rewrite pkg/watch/darwin.blood 'fn w() -> u32 { 1 }'
+put_file r_check_lint_rewrite pkg/watch/watch_tests.blood 'test "wt" {}'
+commit_all r_check_lint_rewrite base
+
+put_file r_check_lint_rewrite compiler/check/call/args.blood 'fn a() -> u32 { 2 }'
+commit_all r_check_lint_rewrite edit-call-args
+check_select r_check_lint_rewrite "compiler/check/call/args.blood selects call_tests and lint_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/call_tests.blood
+compiler/lint/lint_tests.blood
+EOF
+
+put_file r_check_lint_rewrite compiler/check/call/materialize.blood 'fn m() -> u32 { 2 }'
+commit_all r_check_lint_rewrite edit-call-materialize
+check_select r_check_lint_rewrite "compiler/check/call/materialize.blood keeps aggregate_tests and adds lint_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/aggregate_tests.blood
+compiler/check/call_tests.blood
+compiler/lint/lint_tests.blood
+EOF
+
+put_file r_check_lint_rewrite compiler/check/call/extra_tests.blood 'test "ce2" {}'
+commit_all r_check_lint_rewrite edit-call-test
+check_select r_check_lint_rewrite "compiler/check/call/extra_tests.blood stays direct" HEAD~1 HEAD 0 <<'EOF'
+compiler/check/call/extra_tests.blood
+EOF
+
+put_file r_check_lint_rewrite compiler/lint/copy_rules/borrow_arg.blood 'fn b() -> u32 { 2 }'
+commit_all r_check_lint_rewrite edit-copy-rules
+check_select r_check_lint_rewrite "compiler/lint/copy_rules/borrow_arg.blood selects eval_dx, fixable, and lint_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli/eval_dx_tests.blood
+compiler/lint/fixable_tests.blood
+compiler/lint/lint_tests.blood
+EOF
+
+put_file r_check_lint_rewrite compiler/lint/copy_rules/extra_tests.blood 'test "le2" {}'
+commit_all r_check_lint_rewrite edit-copy-rules-test
+check_select r_check_lint_rewrite "compiler/lint/copy_rules/extra_tests.blood stays direct" HEAD~1 HEAD 0 <<'EOF'
+compiler/lint/copy_rules/extra_tests.blood
+EOF
+
+put_file r_check_lint_rewrite compiler/rewrite/rename.blood 'fn r() -> u32 { 2 }'
+commit_all r_check_lint_rewrite edit-rewrite-rename
+check_select r_check_lint_rewrite "compiler/rewrite/rename.blood selects rewrite and release suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli/rewrite/release_tests.blood
+compiler/drive/rewrite_tests.blood
+compiler/rewrite/surface_pass_tests.blood
+EOF
+
+put_file r_check_lint_rewrite compiler/rewrite/pass_tests.blood 'test "pt2" {}'
+commit_all r_check_lint_rewrite edit-rewrite-test
+check_select r_check_lint_rewrite "compiler/rewrite/pass_tests.blood stays direct" HEAD~1 HEAD 0 <<'EOF'
+compiler/rewrite/pass_tests.blood
+EOF
+
+put_file r_check_lint_rewrite pkg/watch/darwin.blood 'fn w() -> u32 { 2 }'
+commit_all r_check_lint_rewrite edit-pkg-watch
+check_select_os r_check_lint_rewrite "pkg/watch/darwin.blood selects watch_tests on --os macos" macos HEAD~1 HEAD 0 <<'EOF'
+pkg/watch/watch_tests.blood
+EOF
+
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

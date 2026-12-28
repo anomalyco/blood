@@ -1,10 +1,10 @@
 #!/bin/sh
-# tools/ci-select-compiler-tests.sh - the compiler, std, verify, crypto/TLS, and pkg/ui* test files a change touches.
+# tools/ci-select-compiler-tests.sh - the compiler, std, verify, crypto/TLS, pkg/ui*, and pkg/watch test files a change touches.
 #
 #   tools/ci-select-compiler-tests.sh [--os linux|macos|windows|any] BASE [HEAD]
 #
 # Prints, sorted and one per line, the .blood test files under compiler/, std/, pkg/verify/,
-# pkg/tls/, pkg/http/tls/, and pkg/ui/ selected for edits between BASE and HEAD (default HEAD):
+# pkg/tls/, pkg/http/tls/, pkg/ui/, and pkg/watch/ selected for edits between BASE and HEAD (default HEAD):
 #   - Every edited .blood test file itself (`*_tests.blood`, `*_test.blood`, `*_spec.blood`,
 #     `tests.blood`), plus exact siblings of edited/deleted .blood sources
 #     (dir/foo.blood -> dir/foo_{tests,test,spec}.blood) and, outside the full-package
@@ -282,7 +282,7 @@ trap 'exit 143' TERM
 # --no-renames: a rename is a deletion plus an addition, so both names' siblings are looked up.
 # core.quotePath quotes any path with a control or non-ASCII byte, which the charset check refuses.
 set -- compiler std pkg/verify pkg/tls pkg/http/tls \
-  pkg/ui
+  pkg/ui pkg/watch
 git -c core.quotePath=true diff --name-only --no-renames "$from" "$head" -- "$@" > "$tmp/changed"
 git -c core.quotePath=true diff --name-only --no-renames "$from" "$head" > "$tmp/all_changed"
 git -c core.quotePath=true ls-tree -r --name-only "$head" -- "$@" > "$tmp/tree"
@@ -851,7 +851,7 @@ while IFS= read -r f; do
     compiler/llvm/variables.blood) pick "compiler/llvm/llvm_metadata_tests.blood" ;;
     compiler/llvm/metadata/loops.blood|compiler/llvm/metadata/sibling_buf.blood) pick "compiler/llvm/llvm_metadata_tests.blood"; pick "compiler/llvm/llvm_sibling_buf_noalias_tests.blood" ;;
     compiler/lint/*_tests.blood|compiler/lint/*_test.blood|compiler/lint/*_spec.blood|compiler/lint/*/tests.blood|compiler/lint/tests.blood) ;;
-    compiler/lint/rules/*) pick "compiler/lint/lint_tests.blood"; pick "compiler/drive/cli/eval_dx_tests.blood" ;;
+    compiler/lint/rules/*|compiler/lint/copy_rules/*) pick "compiler/lint/lint_tests.blood"; pick "compiler/drive/cli/eval_dx_tests.blood" ;;
     compiler/lint/*) pick "compiler/drive/cli/eval_dx_tests.blood" ;;
     # pkg/verify/ suites do not all match module stems (e.g. shrink_cursor_tests,
     # sweep_tests, walk_tests, conc_models_tests); expand any
@@ -1080,6 +1080,14 @@ while IFS= read -r cf; do
     compiler/query/stage/sig.blood|compiler/query/stage/types.blood|compiler/query/stage/types/*|\
     compiler/check/types/generic.blood|compiler/check/types/traits.blood|compiler/check/types/traits/*)
       pick "compiler/drive/trait_defaults_tests.blood"
+      ;;
+    compiler/check/call/*)
+      pick "compiler/lint/lint_tests.blood"
+      ;;
+    compiler/rewrite/*)
+      pick "compiler/rewrite/surface_pass_tests.blood"
+      pick "compiler/drive/rewrite_tests.blood"
+      pick "compiler/drive/cli/rewrite/release_tests.blood"
       ;;
   esac
 done < "$tmp/changed"
