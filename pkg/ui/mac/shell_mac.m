@@ -2395,14 +2395,36 @@ static void detach_appkit(MacShell *s) {
     s->fullscreen_toolbar = nil;
     s->entering_fullscreen = false;
     if (s->window) {
-        if (s->tabbed || g_close_menu_tabbed || g_close_menu_desired) sync_close_menu_for_key_window(s->window);
-        s->window.delegate = nil;
-        [s->window orderOut:nil];
-        [s->window close];
+        NSWindow *closing = s->window;
+        s->window = nil;
+        bool was_key = closing.isKeyWindow || (NSApp != nil && [NSApp keyWindow] == closing);
+        bool resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
+        closing.delegate = nil;
+        // Close directly without a prior orderOut: so AppKit can run its normal key-window handoff.
+        [closing close];
+        if (was_key && NSApp && NSApp.isActive) {
+            NSWindow *kw = [NSApp keyWindow];
+            if (!kw || kw == closing) {
+                __block NSWindow *next = nil;
+                // Unlike orderedWindows (scripting API), this includes activating NSPanels.
+                [NSApp enumerateWindowsWithOptions:NSWindowListOrderedFrontToBack
+                                        usingBlock:^(NSWindow *cand, BOOL *stop) {
+                    if (cand == closing || !cand.isVisible || cand.isMiniaturized) return;
+                    if (!cand.canBecomeKeyWindow) return;
+                    if ((cand.collectionBehavior & NSWindowCollectionBehaviorIgnoresCycle) != 0)
+                        return;
+                    if ([cand isKindOfClass:[NSPanel class]] &&
+                        (cand.styleMask & NSWindowStyleMaskNonactivatingPanel) != 0) return;
+                    next = cand;
+                    *stop = YES;
+                }];
+                if (next) { [next makeKeyWindow]; resync = true; }
+            }
+        }
+        if (resync) sync_close_menu_for_key_window(closing);
     }
     s->display_link = nil;
     s->delegate = nil;
-    s->window = nil;
     if (s->metal) ui_metal_set_overlay_layer(s->metal, NULL);
     s->overlay_metal_view = nil;
     s->left_drag_sibling = nil;
