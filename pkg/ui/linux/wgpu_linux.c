@@ -2243,6 +2243,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_FREETYPE_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "hb_linux.h"
 
 #define MEASURE_PATH_CAP  1024u
 #define MEASURE_FONT_CAP  64u
@@ -2573,11 +2574,7 @@ float ui_text_measure(
     }
     if (fb == f) fb = NULL;
 
-    hb_buffer_clear_contents(g_measure.buf);
-    hb_buffer_set_cluster_level(g_measure.buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_CHARACTERS);
-    hb_buffer_add_utf8(g_measure.buf, (const char *)text, (int)text_len, 0, (int)text_len);
-    hb_buffer_guess_segment_properties(g_measure.buf);
-    hb_shape(f->hb, g_measure.buf, NULL, 0);
+    ui_hb_shape_utf8(f->hb, f->ft, g_measure.buf, text, (uint32_t)text_len);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_measure.buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_measure.buf, &count);

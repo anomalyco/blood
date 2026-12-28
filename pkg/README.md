@@ -47,12 +47,13 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `grpc`: gRPC clients and servers
 - `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
-- `http.tls`: HTTPS for `http` clients
+- `http.tls`: HTTPS for `http` clients (unaudited; not for production)
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.stdio` (early): MCP server and stdio
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
-- `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets
+- `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
+- `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`
 
 ## Text and search
 
@@ -85,6 +86,8 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Cryptography
 
 - `bls` (early): BLS12-381 signatures, through the native `blst` library
+- `crypto` (early): swappable `Crypto` service
+- `crypto.openssl` (early): Linux OpenSSL 3 `crypto.Crypto`
 - `kzg` (early): KZG polynomial commitments, through `blst`
 - `merkle` (early): Merkle trees and inclusion proofs
 - `secp256k1` (early): ECDSA verification and key recovery, through `libsecp256k1`

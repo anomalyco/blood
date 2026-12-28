@@ -98,13 +98,13 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Do not hand-roll these, even small helpers: `blood pkg add <name>` (if prompted, re-run with the printed `--caps`/`--allow-ffi`; add `Grant`s then `blood pkg lock`). Open [packages.md](references/packages.md) only for nested pkgs/caps (`blood guide packages`).
+Do not hand-roll, even small helpers: `blood pkg search <query>`, then `blood pkg add <name>` (if prompted, add printed `Grant`s, then re-run with printed flags; `objc`/`jni`: workspace-only `Dep`). Open [packages.md](references/packages.md) only for nested pkgs/caps (`blood guide packages`).
 
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.Redacted`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`, `std.sys.MemFs`, `cli`, `std.compress` (gzip/deflate/zstd)
 - Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html | Archives: brotli lz4 xz zip tar snappy
 - Net: tls grpc quic jsonrpc jwt mcp | Text: regex diff fuzzy syntax grammar tree_sitter ansi | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
-- Math/crypto/time: math blas uint kmeans bls kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi objc jni walk watch verify lua
+- Math/crypto/time: math blas uint kmeans bls crypto kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi objc jni walk watch verify lua
 
 ## A project
 
@@ -112,7 +112,7 @@ Needs **Clang 16+** (`$BLOOD_CC`); **macOS 15+** arm64, **Linux x86-64-v3**, or 
 
 ## Ownership
 
-- **Zero-RC 24B buffers:** `buf<T>` (`{ ptr, len, cap }`) and `str` (<=23B inline); `Vec`/`Box<T>` wrap one buffer; recursive enum cells are uniquely owned (stackless `.clone()`). No hidden refcounts/CoW.
+- **Zero-RC 24B buffers:** `buf<T>` (`{ ptr, len, cap }`) and `str` (<=23B inline); `Vec` wraps one buffer; `Box<T>` is an 8B pointer on 64-bit native (4B on 32-bit); recursive enum cells are uniquely owned (stackless `.clone()`). No hidden refcounts/CoW.
 - **Sharing:** `Shared<T>`, `Channel<T>`/`Sink<T>`, `std.sys.Waker` use atomic RC. `Shared<T>` is `linear` (`release*`, `try_unwrap_mutex`); call `x.share()` inside `fork { ... }`. Linear `Vec`: `Vec.new_linear<T>()`, `push_linear`/`pop_linear`, `drain_with`.
 - **Modes:** bare borrows; `mut` exclusive; `move` takes ownership. Views do not keep buffers alive.
 
@@ -139,14 +139,14 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Owner.Error`/`FooError`, `
 | Signatures and structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
 | Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev \| --release] [--guard[=underflow]] [--seed N \| --seeds N\|START:COUNT \| --fuzz N\|Ns \| --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
 | Build and measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
-| Packages, cache and toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `daemon start\|stop\|status\|serve [--stdio]` / `lsp` |
+| Packages, cache and toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info\|search` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `lsp` |
 
-Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen` (locked/offline), `--read-only-store`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`. `BLOOD_DAEMON=1` opts into resident daemon (`check`/`build`).
+Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen` (locked/offline), `--read-only-store`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`.
 
 ## Install
 
 **Recommended (installer):**
-- **macOS 15+ arm64 / Linux x86-64-v3 (glibc 2.27+):** check [Releases](https://github.com/anomalyco/blood/releases) for a matching latest-release archive, then download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). It installs `blood` and its precompiled `std-store` into `~/.blood` (SHA-256 verified, atomic staging). Then run `export PATH="$HOME/.blood/bin:$PATH"` and `blood --version`. Update later with `blood update` (`blood update --check` only checks; manages installs under `~/.blood/toolchains`).
+- **macOS 15+ arm64 / Linux x86-64-v3 (glibc 2.27+):** check [Releases](https://github.com/anomalyco/blood/releases) for a matching latest-release archive, then download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). It installs `blood` and its precompiled `std-store` into `~/.blood` (SHA-256 verified, atomic staging). Then run `export PATH="$HOME/.blood/bin:$PATH"` and `blood --version`. Update with `blood update` (`blood update --check` exits 0 current/no rollout, 1 available, 2 error; manages `~/.blood/toolchains`).
 - **Linux arm64 (glibc 2.27+):** `install.sh`, `blood update`, and downloads of missing pinned versions use the `linux-arm64` archive when a release has one.
 - **Windows 10/11 x86-64-v3 (experimental in `0.x`):** native builds need Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK. If [Releases](https://github.com/anomalyco/blood/releases) has a Windows ZIP, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` in PowerShell 5.1 or 7 (`powershell -File install.ps1` or `pwsh -File install.ps1`); it adds `$env:LOCALAPPDATA\Programs\Blood\bin` to user `PATH`. Open a new terminal and run `blood --version`. Otherwise see `docs/windows-bootstrap.md` in the Blood repo.
 

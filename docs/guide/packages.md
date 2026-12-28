@@ -23,7 +23,7 @@ Package {
 
 Only `name` is required: up to 128 ASCII letters, digits, `_`, `-` and `.`, such as `app` or `ui.app`. Each part between dots starts with a letter or `_`.
 
-- **Programs:** each `pub fn main()` is a program (`blood run app.tools.main`). `entry` is the default; if set, other `main`s can't `provide { std.Unsafe }`. A member listed in `deps` gets no host access in `main` unless at `.` or its `name` is root `entry`'s longest prefix; its `entry` is only a default.
+- **Programs:** each `pub fn main()` is a program (`blood run app.tools.main`). `entry` is the default; if set, other `main`s can't `provide { std.Unsafe }`. A member in `deps` can't `provide { std.sys.Host }` in `main` or carry `needs` in a binary-entry `main` unless at `.` or its `name` equals or is the longest dot-segment prefix of root `package.blood`'s `entry` (no `-` to `_` folding); its `entry` is only a default.
 - **Sources:** `.Blood` fetches at your compiler's `vX.Y.Z` tag. `.Path { path: "../shared" }` names a workspace folder relative to this package; without `source`, find the member by name. `.Git { url, tag | branch | rev, path? }` names a repository (`path` picks a subfolder). `package.lock` pins contents.
 - **Capabilities:** `caps` limits host access to `.Fs .Net .Process .Env .Stdio .Tty .Clock .Random .Db .Scheduler`, or `[]` for none (omitted allows all). `std.perf.now_ns()` needs no `.Clock`, and `dbg` needs no `.Stdio`. `caps` bounds what the package may `provide`, what its `main`s may need, and what you grant to deps. Tests also get `test_caps`. For a workspace dep, your `caps` and its `Dep.caps` must both cover what it declares and passes on (`test_caps` count in `test_deps`).
 - **Set `caps` in every workspace package you want to limit.** One without it may use all, even if your `caps` and its `Dep.caps` are `[]`. `caps` doesn't limit caller-passed access: a function with `needs { std.sys.Env }` can read the environment even with `caps: []`.
@@ -49,7 +49,7 @@ Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inli
 blood pkg add csv                      # one of Blood's own packages
 blood pkg add github:owner/repo@v1.0.0 # a Git tag or 40/64-hex SHA
 blood pkg add ../local-lib             # a workspace member
-blood pkg remove NAME [--test] [--dry-run]
+blood pkg remove NAME [--test] [--dry-run] # prunes grants
 blood pkg update [NAME] [--dry-run] [--offline]
 blood pkg lock [--offline]
 blood pkg fetch [--offline]
@@ -84,7 +84,7 @@ Blood's own packages lock to `refs/tags/vX.Y.Z`, so run `blood pkg update` after
 - `BLOOD_PKG_OFFICIAL_REPO`: overrides the official repo URL, keeping the `.Blood` release tag. Use `https://` or a clone's full path.
 - `BLOOD_PKG_CACHE`: package cache (outside checkout); default `~/.cache/blood/v1/pkgs` (`%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows).
 - `BLOOD_PKG_ALLOW_LOCAL=1`: for testing, lets fetched packages depend on local `file://` repos. Your own `deps` never need it.
-- `BLOOD_STD_STORE`: precompiled standard library (default: `std-store` beside `blood`). Outside a workspace with `std/package.blood` (and for single-file `blood run`), `0`, lowercase `off`/`none`, or blank turns it off with no `std` fallback until unset or set to a `std-store` path. A path is ignored when `blood` switches versions (disabled values stay set).
+- `BLOOD_STD_STORE`: precompiled `std` (default: `std-store` beside `blood`). `0`, lowercase `off`/`none`, or blank disables it until unset or set to a path: with local `std/package.blood`, matching POSIX `build`/`run` stages `std/` instead; elsewhere (and for single-file `blood run`), there is no `std` fallback. Paths are ignored on version switch; off values stay set.
 
 Keep these set for `blood check`, `test` and `build`, not just `blood pkg`. For a private GitHub repo, run `gh auth login` for compilers and set up Git credentials for packages (e.g. `gh auth setup-git`).
 

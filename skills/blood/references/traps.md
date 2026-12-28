@@ -42,7 +42,7 @@ Common diagnostics and CLI refusals:
 | (a CLI refusal, no code) | ``--read-only-store needs an accepted head; run `blood check` first`` | the selected store has no accepted snapshot; run `blood check` without `--read-only-store` first, or verify `--db` / `$BLOOD_DB` |
 | `duplicate_definition` | one name declared twice in a scope | rename or delete one |
 | `second_class_closure` | ``a parameter written `T -> R` can only be called, or passed on to another one ..`` | to store or return it, declare the parameter as `fn(T) -> R`: callers can then pass only functions and closures with no captures, `needs` or `fails` |
-| `unsupported:closure` | ``unsupported closure: a closure or function can be stored or returned only as a `fn(T) -> R` ..`` | write that type if it captures nothing (`let f: fn(u64) -> u64 = { x => x + 1 }`); pass one that captures straight to a call whose parameter is `T -> R` |
+| `unsupported closure` (TTY frame/LSP: `unsupported:closure`) | ``unsupported closure: a closure or function can be stored or returned only as a `fn(T) -> R` ..`` | write that type if it captures nothing (`let f: fn(u64) -> u64 = { x => x + 1 }`); pass one that captures straight to a call whose parameter is `T -> R` |
 | `syntax_error` | ``trailing brace closure cannot be written unparenthesized in a condition`` (or ``in a `for` header``, ``in a `match` header``) | parenthesize the callback or call in `if`, `while`, `for`, and `match` headers: `if f({ x => ... }) { ... }` or `if (f { x => ... }) { ... }`; for a zero-arg trailing brace closure write `retry() { ... }` or `retry { => ... }` so `{ ... }` is not parsed as a struct literal or block |
 | `infinite_loop_without_type` | an `infinite loop without type` refusal | give the `loop` a `break` or a `return` path |
 | `moved_read_param` | `[access] rejected ... at file.blood:<line>:<col>` with a real span | a read parameter cannot be stored, returned, or passed as an owned value: `move` the parameter or copy the value, and see `references/language.md` |
@@ -53,12 +53,12 @@ delimiter reported once at its opener). A checker refusal can still report multi
 source locations and optional fixes. A binding whose
 initializer failed keeps its declared type, and `[lower] unsupported construct: callee_facts` means a callee was refused: fix the root fault first, not its echoes. On `std.sys.Stat`,
 `st.len` is a `u64` struct field (read it without parentheses), unlike `.len()` on `str`, `Vec`,
-`Map`, and slices. Default-layer auto-wiring on `needs { ... }` applies only to a non-private, non-generic, parameterless top-level `main` (or `<ns>.main` with an ASCII-lowercase final namespace segment, never `Type.main` or `@export`/`@c_fn`) in a root package, whether or not the manifest's `entry` names it (without a manifest, the ceiling is all host capabilities except `Unsafe`). It covers only non-zero-op services (excluding zero-op non-foreign services such as `std.mem.Arena`) whose default layer is non-generic, stateless, parameterless, infallible, has no self type or `defer`/`errdefer` cleanups, and stays within the ceiling (never `Unsafe`). `test` blocks (and needs-free local-`ffi` `@export`/`@c_fn` roots) wire host layers directly with `provide { ... }`; non-`main` functions are not capability roots, so as helpers they must declare matching `needs { ... }` alongside any host-layer `provide { ... }`, and to build an executable using non-`extern` host services (such as `std.sys.Fs`), call them from an authorized `main` (unwired binary entries may list only `extern service`s in `needs`).
+`Map`, and slices. Default-layer auto-wiring on `needs { ... }` applies only to a non-private, non-generic, parameterless top-level `main` (or `<ns>.main` with an ASCII-lowercase final namespace segment, never `Type.main` or `@export`/`@c_fn`) in a root package, whether or not the manifest's `entry` names it (without a manifest, the ceiling is all host capabilities except `Unsafe`). It covers only non-zero-op services (excluding zero-op non-foreign services such as `std.mem.Arena`) whose default layer is non-generic, stateless, parameterless, infallible, has no self type or `defer`/`errdefer` cleanups, and stays within the ceiling (never `Unsafe`). `test` blocks (and needs-free local-`ffi` `@export`/`@c_fn` roots) wire host layers directly with `provide { ... }`; non-`main` functions are not capability roots, so as helpers they must declare matching `needs { ... }` alongside any host-layer `provide { ... }`, and call them from an authorized `main` (non-`main`/non-root entries forbid `needs`; root `@export` `--emit dylib` roots allow only non-`@indirect` `extern service`s within `ffi`).
 
 ## Runtime traps
 
-A trap can surface through `blood test` as one failed row (`fail 101 blood trap: bounds_check in
-#<fn hash> (expr N)`) and a native binary exits 101 or 1. Some common codes:
+`blood test` (exit 1) shows a trap as `fail cases=1: blood trap: <code> in <fn> at <file>:<line>`
+(or `(expr N)`; VM: `<code>`; TTY frame: `failed` note). Native binaries exit 101 on traps. Codes:
 
 - `integer_overflow`: integer `+`, `-`, `*` and unary `-` are checked by default in dev and
   release builds. `@overflow(wrap)` wraps these operations and masks shift counts. Signed
@@ -121,8 +121,7 @@ A trap can surface through `blood test` as one failed row (`fail 101 blood trap:
   in the Blood compiler repo).
 
 A native `main` may declare `fails { .. }`. On the LLVM backend an uncaught failure prints
-`blood failure: ..` and a trace to stderr, then exits 1. Trace entries can include source
-locations or expression IDs.
+`blood failure: <Type>` to stderr and exits 1.
 
 ## Silent-clone defaults & ownership traps
 

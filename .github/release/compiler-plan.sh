@@ -58,6 +58,9 @@ esac
 if [ "$initial_release" = true ] && [ "$publish" = true ]; then
   die "INITIAL_RELEASE=true is only valid when publish=false."
 fi
+if [ "$publish" = true ] && [ "$open_seed_pr" = true ] && [ "$include_windows" = false ]; then
+  die "open_seed_pr=true requires include_windows=true because Windows CI requires sha256.windows-x86_64 in seed.json (pass open_seed_pr=false to publish without Windows)."
+fi
 
 if [ -n "$input_release_sha" ]; then
   [ "$event" = workflow_dispatch ] ||
@@ -158,7 +161,7 @@ if [ "$publish" = true ]; then
       pending_rc=$?
     fi
     if [ "$pending_rc" -eq 1 ]; then
-      die "Publish requires $pending_path at $target_sha in $repo. Generate it with \`sh tools/release-diff.sh\` and commit it first."
+      die "Publish requires $pending_path at $target_sha in $repo. Generate it with \`blood-dev release-diff --draft\` and commit it first."
     elif [ "$pending_rc" -ne 0 ]; then
       die "Could not read $pending_path at $target_sha in $repo: $(cat "$plan_tmp/pending.err")"
     fi
@@ -169,16 +172,16 @@ if [ "$publish" = true ]; then
       die "Publish requires $root/releases/pending to be a real directory (symlink found)."
     pending="$root/$pending_path"
     [ -f "$pending" ] && [ ! -L "$pending" ] ||
-      die "Publish requires $pending_path to be a regular non-symlink file (missing or symlink). Generate it with \`sh tools/release-diff.sh\` and commit it first."
+      die "Publish requires $pending_path to be a regular non-symlink file (missing or symlink). Generate it with \`blood-dev release-diff --draft\` and commit it first."
     cp -- "$pending" "$plan_tmp/pending.md" || die "Could not read $pending."
   fi
   pending_size=$(file_size "$plan_tmp/pending.md")
   [ "$pending_size" -gt 0 ] ||
-    die "$pending_path is empty. Generate a non-empty upgrade guide with \`sh tools/release-diff.sh\`."
+    die "$pending_path is empty. Generate a non-empty upgrade guide with \`blood-dev release-diff --draft\`."
   [ "$pending_size" -le 4096 ] ||
-    die "$pending_path is $pending_size bytes (limit 4096). Shorten it and regenerate with \`sh tools/release-diff.sh\`."
+    die "$pending_path is $pending_size bytes (limit 4096). Shorten it and regenerate with \`blood-dev release-diff --draft\`."
   LC_ALL=C tr -d '\000' < "$plan_tmp/pending.md" | cmp -s -- - "$plan_tmp/pending.md" ||
-    die "$pending_path contains NUL bytes. Regenerate it with \`sh tools/release-diff.sh\`."
+    die "$pending_path contains NUL bytes. Regenerate it with \`blood-dev release-diff --draft\`."
 else
   if [ -n "$input_tag" ]; then
     die "The 'tag' input ('$input_tag') is only valid when publish=true; leave it empty for a check run."

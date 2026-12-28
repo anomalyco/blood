@@ -257,7 +257,7 @@ Inside one `provide { ... }`, the compiler topologically sorts distinct-service 
 
 `provide { std.sys.Host }` charges capabilities lazily per stateless member actually demanded in the body (covering Fs, Clock, Process, Net, Unix, Dns, Poll, Signals, Env, Stdio, Tty, Random and TlsRoots, but not `std.os.Libc` or `std.tasks.*`). Prefer the narrowest `std.sys.*` service a function actually uses.
 
-Name ordinary service implementations `Service.Impl` with the service name first; both parts are `UpperCamelCase`, and wrappers follow the same rule (`S.Wrap`). Generated adapter layers instead take their derive target as owner even when implementing another service (for example, `layer ApiTodos.Http.App` implements `http.App`). `.Live` is the production implementation backed by real resources (e.g. OS/network), `.Memory` is in-memory, and other suffixes name behavior.
+Name ordinary layers `Service.Impl` (both `UpperCamel`; wrappers `S.Wrap`). Packages with one primary service and dedicated backend packages may use flat `Impl` (`blas.Ref`, `blas.cblas.Live`, `http.tls.Live`, `sql.sqlite.Memory`); keep `Service.Impl` when clearer (`lua.Host.Null`). Generated adapters take their derive target as owner, even for another service (e.g. `layer ApiTodos.Http.App` for `http.App`). `.Live` is production (real OS/network resources), `.Memory` is in-memory; other suffixes name behavior.
 
 A service may name its default layer, and a bundle groups layers under one name:
 
@@ -405,7 +405,7 @@ In a string, `$name` inserts a variable and `${expr}` any expression (its type n
   A `$` before anything else is plain text (`"5$"`, `"$5"`).
 
 `str` is UTF-8 text. Build one in place with `push`, `push_u64`, `push_i64` and format literals
-`"hi $name (${n + 1})"`; raw strings (`r"..."`, `r#"..."#`) are verbatim with no escapes or interpolation, and `"""` block strings require a newline after the opener, strip the closing line's indentation, and still interpolate. There is no `+` on strings and no `$` interpolation in a byte literal
+`"hi $name (${n + 1})"`; raw strings (`r"..."`, `r#"..."#`) are verbatim (no escapes/interpolation); `"""` block strings need a newline after the opener, strip the closing line's indent and the newline before it, and still interpolate. No `+` on strings; no `$` interpolation in byte literals
 (`$` is a literal byte). Single-quoted character literals (`'\n'`, `','`, `'"'`, `'0'`, `'\0'`, `'\''`) are ASCII code points typed by their
 slot like any integer (`let c: u8 = ','`, `let w: u32 = 'a'`; values above 127 are rejected); there is no `b'x'`. With no slot
 (`'a'.to_u64()`, `('?' - ' ').to_u64()`) a literal is `untyped_literal`: bind it first

@@ -21,6 +21,7 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #include "../ui_clips.h"
 #include "../ui_host_table.h"
 #include "../ui_shell_core.h"
+#include <sys/eventfd.h>
 
 #ifndef UI_LINUX_SHELL_SEPARATE_TU
 #define UI_LINUX_SHELL_UNITY 1
@@ -41,6 +42,21 @@ _Static_assert((UI_BUTTON_MASK & (MOD_PRIMARY | MOD_SHIFT | MOD_ALT | MOD_SUPER 
 static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 
 #define BORROW_SHELL(var, host) UI_HOST_BORROW(LinuxShell, var, &g_shells, (host))
+
+static bool match_shell_ptr(void *cand, void *ctx) { return cand == ctx; }
+
+// Pins a live, non-closing shell by pointer (caller keeps target unfreed, e.g. under
+// g_wl_clip_mu) and returns its borrow handle, or 0 if already closing or absent.
+UI_LINUX_INTERNAL uint64_t ui_linux_borrow_shell_ptr(LinuxShell *target) {
+    if (!target) return 0uLL;
+    uint64_t handle = 0uLL;
+    return ui_host_table_borrow_matching(&g_shells, match_shell_ptr, target, &handle)
+        ? handle : 0uLL;
+}
+
+UI_LINUX_INTERNAL void ui_linux_end_borrow_shell(uint64_t handle) {
+    if (handle != 0uLL) ui_host_table_end_borrow(&g_shells, handle);
+}
 
 static _Thread_local bool tl_linux_in_live_cb = false;
 
@@ -219,6 +235,12 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
         return true;
     }
+    if (ev.kind == UI_EV_HIDDEN) {
+        if (!s->ev_hidden_pending && push_core_locked(s, ev)) return true;
+        s->ev_hidden_pending = true;
+        if (ev.t_ns > s->ev_hidden_pending_ns) s->ev_hidden_pending_ns = ev.t_ns;
+        return true;
+    }
     return push_core_locked(s, ev);
 }
 
@@ -231,6 +253,14 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+static void flush_hidden_locked(LinuxShell *s) {
+    if (!s->ev_hidden_pending) return;
+    if (push_core_locked(s, (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = s->ev_hidden_pending_ns })) {
+        s->ev_hidden_pending = false;
+        s->ev_hidden_pending_ns = 0uLL;
+    }
 }
 
 static bool repaint_live_locked(const LinuxShell *s) {
@@ -261,7 +291,7 @@ static bool repaint_due_locked(const LinuxShell *s) {
 // With no shell event waiting, every queued post is older than the next one to arrive.
 // Runs on posting threads too, so it reads only what s->mu guards.
 static void sync_post_lead_locked(LinuxShell *s) {
-    if (s->head != s->tail || s->repaint_pending) return;
+    if (s->head != s->tail || s->ev_hidden_pending || s->repaint_pending) return;
     LinuxPosts *p = &s->posts;
     p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
 }
@@ -471,6 +501,10 @@ UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
     push(s, ev);
 }
 
+UI_LINUX_INTERNAL void ui_linux_wake(LinuxShell *s) {
+    signal_wake(s);
+}
+
 UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
     if (!s) return;
     bool wake = false;
@@ -649,6 +683,138 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
     return s->compose_held;
 }
 
+static bool linux_is_chord_scalar(uint32_t u) {
+    return u >= 32u && u != 127u && (u < 0xD800u || u > 0xDFFFu) && u < 0xF700u;
+}
+
+static bool linux_is_ascii_letter(xkb_keysym_t sym) {
+    return (sym >= 'a' && sym <= 'z') || (sym >= 'A' && sym <= 'Z');
+}
+
+static bool linux_xkb_sym_is_dead(xkb_keysym_t sym) {
+    // Include XKB's second dead-key block (dead_a..dead_hamza); keep 0xFE70..0xFE78 AccessX_* out.
+    return (sym >= 0xFE50u && sym <= 0xFE6Fu) || (sym >= 0xFE80u && sym <= 0xFE8Du);
+}
+
+static bool linux_xkb_sym_is_chord_target(xkb_keysym_t sym) {
+    if (sym == XKB_KEY_NoSymbol || sym == XKB_KEY_VoidSymbol || named_key_code(sym) != 0) {
+        return false;
+    }
+    if (sym >= 0x10000000u || (sym >= 0xFF00u && sym <= 0xFFFFu)) return false;
+    if (linux_xkb_sym_is_dead(sym)) return false;
+    return linux_is_chord_scalar(xkb_keysym_to_utf32(sym));
+}
+
+static bool linux_xkb_sym_is_chord_source(xkb_keysym_t sym) {
+    if (sym == XKB_KEY_NoSymbol || sym == XKB_KEY_VoidSymbol) return true;
+    if (named_key_code(sym) != 0) return false;
+    if (sym >= 0x10000000u || (sym >= 0xFF00u && sym <= 0xFFFFu)) return false;
+    if (linux_xkb_sym_is_dead(sym)) return true;
+    uint32_t u = xkb_keysym_to_utf32(sym);
+    return u >= 32u && u != 127u && (u < 0xD800u || u > 0xDFFFu)
+        && (u < 0xF700u || u > 0xF8FFu) && u <= 0x10FFFFu;
+}
+
+typedef struct LinuxLatinScan {
+    xkb_layout_index_t lay;
+    uint32_t           mask;
+    uint32_t           count;
+} LinuxLatinScan;
+
+static void linux_xkb_latin_iter(struct xkb_keymap *map, xkb_keycode_t kc, void *data) {
+    LinuxLatinScan *scan = (LinuxLatinScan *)data;
+    if (scan->count >= 20u || scan->lay >= xkb_keymap_num_layouts_for_key(map, kc)) return;
+    const xkb_keysym_t *syms = NULL;
+    if (xkb_keymap_key_get_syms_by_level(map, kc, scan->lay, 0u, &syms) != 1 || !syms) return;
+    xkb_keysym_t ls = syms[0];
+    uint32_t idx = 26u;
+    if (ls >= 'a' && ls <= 'z') idx = (uint32_t)(ls - 'a');
+    else if (ls >= 'A' && ls <= 'Z') idx = (uint32_t)(ls - 'A');
+    if (idx < 26u) {
+        uint32_t bit = 1u << idx;
+        if ((scan->mask & bit) == 0u) {
+            scan->mask |= bit;
+            scan->count++;
+        }
+    }
+}
+
+static bool linux_xkb_layout_is_latin(struct xkb_keymap *map, xkb_layout_index_t lay) {
+    if (!map || lay >= xkb_keymap_num_layouts(map)) return false;
+    LinuxLatinScan scan = { .lay = lay, .mask = 0u, .count = 0u };
+    xkb_keymap_key_for_each(map, linux_xkb_latin_iter, &scan);
+    return scan.count >= 20u;
+}
+
+// Unshifted US QWERTY keysym for an XKB keycode (evdev + 8), used only when the active
+// keymap defines no Latin layout at all (e.g. a single ru, gr, or il layout).
+static xkb_keysym_t linux_evdev_us_sym(uint32_t key) {
+    static const char map[54] = {
+        [2]  = '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=',
+        [16] = 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']',
+        [30] = 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+        [43] = '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/',
+    };
+    if (key < 8u) return XKB_KEY_NoSymbol;
+    uint32_t ev = key - 8u;
+    if (ev >= sizeof(map) || map[ev] == '\0') return XKB_KEY_NoSymbol;
+    return (xkb_keysym_t)(unsigned char)map[ev];
+}
+
+// Resolves Ctrl/Super chords (including Ctrl+Shift and Ctrl+Alt at level < 2): unshifts
+// Shift-consumed level-1 keys to the active layout's level 0 (matching macOS; Windows differs
+// on AZERTY VK 0..9, yielding '1' vs '&' here), then maps non-Latin active layouts to level 0
+// of the keymap's first Latin layout (preserving AZERTY/QWERTZ/Dvorak), or US QWERTY when none
+// is loaded. Plain typing, bare Shift/Alt, level >= 2 (AltGr), and Latin layouts stay untouched;
+// x11_linux.c's core_override (xmodmap) path calls key_down_sym_repeat directly and skips this.
+static xkb_keysym_t linux_chord_sym(struct xkb_state *st, uint32_t key, xkb_keysym_t sym) {
+    if (!st) return sym;
+    uint32_t mods = xkb_mods(st);
+    if ((mods & (MOD_PRIMARY | MOD_SUPER)) == 0u || named_key_code(sym) != 0) return sym;
+    struct xkb_keymap *map = xkb_state_get_keymap(st);
+    if (!map) return sym;
+    xkb_layout_index_t key_lay = xkb_state_key_get_layout(st, key);
+    xkb_level_index_t lvl = key_lay != XKB_LAYOUT_INVALID
+        ? xkb_state_key_get_level(st, key, key_lay)
+        : XKB_LEVEL_INVALID;
+    if (lvl != XKB_LEVEL_INVALID && lvl >= 2u) return sym;
+    // Require Shift to be consumed at level 1 so non-Shift level-2 types (such as
+    // grp:ctrl_space_toggle) stay intact; keep non-printable level 0.
+    if ((mods & MOD_SHIFT) != 0u && sym != XKB_KEY_NoSymbol && lvl == 1u) {
+        xkb_mod_index_t shift = xkb_keymap_mod_get_index(map, XKB_MOD_NAME_SHIFT);
+        if (shift != XKB_MOD_INVALID
+            && xkb_state_mod_index_is_consumed(st, key, shift) == 1) {
+            const xkb_keysym_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(map, key, key_lay, 0u, &syms) == 1
+                && syms && syms[0] != XKB_KEY_NoSymbol
+                && linux_is_chord_scalar(xkb_keysym_to_utf32(syms[0]))) {
+                sym = syms[0];
+            }
+        }
+    }
+    if (!linux_xkb_sym_is_chord_source(sym)) return sym;
+    xkb_layout_index_t n_lay = xkb_keymap_num_layouts(map);
+    xkb_layout_index_t active = xkb_state_serialize_layout(st, XKB_STATE_LAYOUT_EFFECTIVE);
+    if (active == XKB_LAYOUT_INVALID || active >= n_lay) active = key_lay;
+    if (active == XKB_LAYOUT_INVALID || active >= n_lay) return sym;
+    if (linux_xkb_layout_is_latin(map, active)) return sym;
+    for (xkb_layout_index_t lay = 0u; lay < n_lay; lay++) {
+        if (lay == active || !linux_xkb_layout_is_latin(map, lay)) continue;
+        if (lay < xkb_keymap_num_layouts_for_key(map, key)) {
+            const xkb_keysym_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(map, key, lay, 0u, &syms) == 1 && syms
+                && linux_xkb_sym_is_chord_target(syms[0])) {
+                bool keep_ascii = sym >= 0x20u && sym <= 0x7Eu
+                    && !linux_is_ascii_letter(sym) && !linux_is_ascii_letter(syms[0]);
+                return keep_ascii ? sym : syms[0];
+            }
+        }
+        return sym;
+    }
+    xkb_keysym_t us = linux_evdev_us_sym(key);
+    return us != XKB_KEY_NoSymbol ? us : sym;
+}
+
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }
@@ -678,10 +844,13 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
     } else if (named != 0) {
         push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = named, .t_ns = ts });
     } else if ((mods & (MOD_PRIMARY | MOD_SUPER)) != 0) {
-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
+        // Ctrl or Super chords emit the given keysym lowercased (key_down_repeat already resolves
+        // Shift-consumed level-1 keys and non-Latin layouts; X11 core_override skips both).
         uint32_t ch = xkb_keysym_to_utf32(sym);
         if (ch >= 'A' && ch <= 'Z') ch += 32u;
-        if (ch >= 32u && ch < 0xF700u) push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
+        if (linux_is_chord_scalar(ch)) {
+            push(s, (HostEvent){ .kind = EV_KEY, .mods = ev_mods, .a = (int32_t)ch, .t_ns = ts });
+        }
     } else {
         // The character with Shift and Alt applied; a key that types nothing is not text.
         push_text(s, text_ch, ev_mods, ts);
@@ -691,7 +860,7 @@ UI_LINUX_INTERNAL void key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint
 // One pressed key (an xkb keycode) as the HostEvent the Mac host would send for it.
 UI_LINUX_INTERNAL void key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat) {
     if (!s->xkb_st) return;
-    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    xkb_keysym_t sym = linux_chord_sym(s->xkb_st, key, xkb_state_key_get_one_sym(s->xkb_st, key));
     key_down_sym_repeat(s, sym, xkb_state_key_get_utf32(s->xkb_st, key), is_repeat);
 }
 
@@ -749,33 +918,66 @@ static bool linux_live_drive_ticks(bool animating, int limit, bool quit_sent, bo
 static void read_cmdline(LinuxShell *s) {
     FILE *f = fopen("/proc/self/cmdline", "rb");
     if (!f) return;
-    char buf[8192];
-    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
-    buf[n] = 0;
-    const char *argv[256];
-    int argc = 0;
-    for (size_t i = 0; i < n && argc < 256; i++) {
-        argv[argc++] = buf + i;
-        while (i < n && buf[i]) i++;
+    size_t cap = 4096u;
+    size_t n = 0u;
+    char *buf = malloc(cap);
+    if (!buf) {
+        fclose(f);
+        return;
     }
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--headless-render") == 0 && i + 1 < argc) {
-            const char *arg = argv[++i];
-            int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
-            if (wn > 0 && (size_t)wn < sizeof(s->png_buf) && n < sizeof(buf) - 1u) {
-                s->png_path = s->png_buf;
+    bool truncated = false;
+    for (;;) {
+        size_t want = cap - 1u - n;
+        size_t got = fread(buf + n, 1, want, f);
+        n += got;
+        if (got < want) {
+            if (ferror(f)) truncated = true;
+            break;
+        }
+        if (cap > SIZE_MAX / 2u) {
+            truncated = true;
+            break;
+        }
+        char *grown = realloc(buf, cap * 2u);
+        if (!grown) {
+            truncated = true;
+            break;
+        }
+        buf = grown;
+        cap *= 2u;
+    }
+    fclose(f);
+    buf[n] = '\0';
+    size_t eff_cap = truncated ? (n + 1u) : cap;
+    // Walk NUL-separated argv directly without a fixed argument-count cap; skip argv[0].
+    size_t i = 0u;
+    if (i < n) i += strlen(buf + i) + 1u;
+    while (i < n) {
+        const char *tok = buf + i;
+        i += strlen(tok) + 1u;
+        if (strcmp(tok, "--headless-render") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
+                int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
+                if (wn > 0 && (size_t)wn < sizeof(s->png_buf)) {
+                    s->png_path = s->png_buf;
+                }
             }
-        } else if (strcmp(argv[i], "--headless-daemon") == 0) {
-            s->headless_daemon = true;
-            s->custom_headless = true;
-        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            const char *arg = argv[++i];
-            if (linux_cmdline_arg_complete(buf, n, sizeof(buf), arg)) {
+        } else if (strcmp(tok, "--headless-daemon") == 0) {
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, tok)) {
+                s->headless_daemon = true;
+                s->custom_headless = true;
+            }
+        } else if (strcmp(tok, "--frames") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
                 parse_frames_arg(arg, &s->script_len, &s->live_frame_limit);
             }
         }
     }
+    free(buf);
 }
 
 static void destroy_shell(LinuxShell *s, bool save_png);
@@ -1030,10 +1232,40 @@ static void reset_fd_watches(uint64_t host) {
     for (uint32_t i = 0; i < count; i++) close(fds[i]);
 }
 
+// Process-global wake eventfd for blood_linux_wake_ui(): polled by 0-window blood_ui_wait and
+// by blocking (host != 0 && timeout > 0) polls, and skipped during host == 0 protocol-only waits
+// and non-blocking (timeout == 0) polls so an external wake is not consumed before a real wait.
+static pthread_once_t g_global_wake_once = PTHREAD_ONCE_INIT;
+static int            g_global_wake_fd = -1;
+static UiShellWake    g_global_wake = UI_SHELL_WAKE_INIT;
+
+static void init_global_wake(void) {
+    g_global_wake_fd = eventfd(0u, EFD_NONBLOCK | EFD_CLOEXEC);
+}
+
+static int global_wake_fd(void) {
+    (void)pthread_once(&g_global_wake_once, init_global_wake);
+    return g_global_wake_fd;
+}
+
+static void drain_global_wake(void) {
+    int fd = global_wake_fd();
+    if (fd >= 0) {
+        uint64_t val = 0u;
+        for (;;) {
+            ssize_t rd = read(fd, &val, sizeof(val));
+            if (rd > 0) continue;
+            if (rd < 0 && errno == EINTR) continue;
+            break;
+        }
+    }
+    ui_shell_wake_clear(&g_global_wake);
+}
+
 // Wait on the display, wake pipe and this window's armed watches together. A zero
-// host is a Wayland protocol-only wait: it must not consume a wake-only watch.
+// host is a Wayland protocol-only wait: it must not consume a wake-only watch or global wake.
 UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
-    struct pollfd fds[2 + UI_FD_WATCH_CAP];
+    struct pollfd fds[3 + UI_FD_WATCH_CAP];
     uint64_t handles[UI_FD_WATCH_CAP];
     fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
     fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
@@ -1051,12 +1283,21 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
         s->fd_waiting = timeout > 0;
         pthread_mutex_unlock(&g_fd_mu);
     }
+    nfds_t watch_end = n;
+    nfds_t g_idx = 0;
+    if (host && timeout > 0) {
+        int gw = global_wake_fd();
+        if (gw >= 0) {
+            g_idx = n;
+            fds[n++] = (struct pollfd){ .fd = gw, .events = POLLIN };
+        }
+    }
 
     int ready = poll(fds, n, timeout);
     if (host) {
         pthread_mutex_lock(&g_fd_mu);
         s->fd_waiting = false;
-        for (nfds_t i = 2; ready > 0 && i < n; i++) {
+        for (nfds_t i = 2; ready > 0 && i < watch_end; i++) {
             if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
             LinuxFdWatch *w = fd_watch_locked(handles[i - 2]);
             if (!w || !w->armed) continue;
@@ -1066,6 +1307,7 @@ UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pol
         pthread_mutex_unlock(&g_fd_mu);
     }
     if (ready > 0 && (fds[1].revents & POLLIN)) drain_wake(s);
+    if (ready > 0 && g_idx != 0 && (fds[g_idx].revents & POLLIN)) drain_global_wake();
     if (display && ready >= 0) display->revents = fds[0].revents;
     return ready;
 }
@@ -1124,6 +1366,7 @@ static inline uint64_t linux_finish_drain_repaint(
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
+    flush_hidden_locked(s);
     (void)flush_quit_locked(s);
     while (written < ev_cap) {
         bool shell_event = s->head != s->tail;
@@ -1150,6 +1393,13 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             if (repaint_live_locked(s)) s->repaint_pending = resize_queued_locked(s);
         }
         ev_buf[written++] = popped;
+    }
+    if (s->ev_hidden_pending && s->head == s->tail && written < ev_cap) {
+        ev_buf[written++] = (HostEvent){ .kind = UI_EV_HIDDEN, .t_ns = s->ev_hidden_pending_ns };
+        s->ev_hidden_pending = false;
+        s->ev_hidden_pending_ns = 0uLL;
+    } else {
+        flush_hidden_locked(s);
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
     if (s->quit_pending) (void)flush_quit_locked(s);
@@ -1200,7 +1450,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
         bool bounded = custom && s->max_frames > 0;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
@@ -1210,7 +1460,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         uint64_t n = drain_events(s, host, ev_buf, ev_cap);
         if (n > 0 || !bounded) return n;
         pthread_mutex_lock(&s->mu);
-        bool still_empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
+        bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending && s->posts.head == s->posts.tail;
         if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
             pthread_mutex_unlock(&s->mu);
             return 0;
@@ -1232,7 +1482,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-    bool inbox_empty = s->head == s->tail && !s->quit_pending;
+    bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
@@ -1694,7 +1944,7 @@ static uint64_t present_scene(
     if (s->kind == UI_SURFACE_WAYLAND) {
         // A resize that arrived during the wait is queued, and this scene is laid out for the old size.
         uint32_t w = s->w_pt, h = s->h_pt;
-        if (!wayland_frame_ready(s) || s->w_pt != w || s->h_pt != h) return 0;
+        if (!wayland_frame_ready(s) || !ui_shell_core_is_visible(&s->core) || s->w_pt != w || s->h_pt != h) return 0;
         wayland_request_frame(s);
     }
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -1772,14 +2022,17 @@ uint64_t blood_linux_present(
                          strokes, stroke_count, images, image_count, clips, clip_count, flags, sidebar_w_milli);
 }
 
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-
-// Shows or hides the window; 1 when it changed. Wayland unmaps by committing no buffer, and maps
-// again once the compositor configures the next commit and a present attaches a frame.
+// Shows or hides the window; returns 1 when a live windowed shell is in the requested state
+// (0 when invalid, dead, headless, or a Wayland remap fails). Wayland unmaps by committing no
+// buffer, and maps again once the compositor configures the next commit and a present attaches.
 uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     bool want_visible = visible != 0;
-    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS || ui_shell_core_is_visible(&s->core) == want_visible) return 0;
+    if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS) return 0;
+    if (ui_shell_core_is_visible(&s->core) == want_visible) {
+        if (!want_visible && s->kind == UI_SURFACE_WAYLAND) wayland_clear_remap_backoff(s);
+        return 1;
+    }
     ui_shell_core_set_visible(&s->core, want_visible);
     if (s->kind == UI_SURFACE_XCB) {
         x11_set_visible(s);
@@ -1917,6 +2170,30 @@ uint64_t blood_linux_close(uint64_t host) {
     return 0;
 }
 
+static bool visit_wake_shell(void *ptr, void *ctx) {
+    (void)ctx;
+    signal_wake((LinuxShell *)ptr);
+    return false;
+}
+
+void blood_linux_wake_ui(void) {
+    int fd = global_wake_fd();
+    if (fd < 0) {
+        (void)ui_host_table_for_each(&g_shells, visit_wake_shell, NULL);
+        return;
+    }
+    if (!ui_shell_wake_claim(&g_global_wake)) return;
+    uint64_t one = 1u;
+    for (;;) {
+        ssize_t wr = write(fd, &one, sizeof(one));
+        if (wr == (ssize_t)sizeof(one)) return;
+        if (wr < 0 && errno == EINTR) continue;
+        if (!(wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) {
+            ui_shell_wake_cancel(&g_global_wake);
+        }
+        return;
+    }
+}
 
 uint64_t blood_ui_capabilities(void) {
 #if !UI_LINUX_HAS_WGPU
@@ -2007,6 +2284,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->quit_pending = false;
     s->quit_pending_mods = 0u;
     s->quit_pending_ns = 0uLL;
+    s->ev_hidden_pending = false;
+    s->ev_hidden_pending_ns = 0uLL;
     s->repaint_pending = false;
     s->repaint_turn = 0u;
     for (uint32_t src = s->head; src != s->tail; src = (src + 1u) % INBOX_CAP) {
@@ -2321,8 +2600,8 @@ uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) { (vo
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) { (void)host; (void)visible; return 0u; }
 uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
-    return s && !s->dead && s->kind == UI_SURFACE_XCB && s->is_panel
-        && ui_shell_core_is_visible(&s->core) && s->focused;
+    return s && !s->dead && (s->kind == UI_SURFACE_XCB || s->kind == UI_SURFACE_WAYLAND)
+        && s->is_panel && ui_shell_core_is_visible(&s->core) && s->focused;
 }
 
 uint64_t blood_ui_panel_origin(uint64_t host, float *xy_out, uint64_t xy_cap) {
@@ -2444,7 +2723,14 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
     int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
-    (void)poll(NULL, 0, timeout);
+    int fd = global_wake_fd();
+    if (fd < 0) {
+        (void)poll(NULL, 0, timeout);
+        return;
+    }
+    struct pollfd pfd = { .fd = fd, .events = POLLIN };
+    int ready = poll(&pfd, 1, timeout);
+    if (ready > 0 && (pfd.revents & POLLIN)) drain_global_wake();
 }
 
 #ifndef UI_LINUX_SHELL_UNITY
@@ -2582,6 +2868,8 @@ uint64_t blood_linux_close(uint64_t host) {
     if (host != 0) errno = ENOSYS;
     return 0;
 }
+
+void blood_linux_wake_ui(void) {}
 
 // Unified WindowHost ABI (blood_ui_*, headless build without Wayland/XCB headers).
 uint64_t blood_ui_capabilities(void) { return 0uLL; }
