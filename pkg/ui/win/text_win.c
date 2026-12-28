@@ -1818,6 +1818,24 @@ static void face_metrics_px(const DWRITE_FONT_METRICS *fm, float em_px, float *a
     *line_px = fmaxf(*ascent_px + *descent_px + (gap > 0.0f ? gap : 0.0f), *ascent_px + *descent_px);
 }
 
+static float face_cap_px(const DWRITE_FONT_METRICS *fm, float em_px) {
+    float du = fm->designUnitsPerEm > 0u ? (float)fm->designUnitsPerEm : 2048.0f;
+    return (float)fm->capHeight * (em_px / du);
+}
+
+// Matches ui_text_font_metrics and FontMetrics.{line_h,base} (pkg/ui/text/metrics.blood).
+static void norm_line_metrics(
+    const DWRITE_FONT_METRICS *fm, float em_px, float *nat_px, float *nat_base
+) {
+    float asc = 0.0f, desc = 0.0f, line = 0.0f;
+    face_metrics_px(fm, em_px, &asc, &desc, &line);
+    float d = desc > 0.0f ? desc : 0.0f;
+    float sum = asc + d;
+    float l = line > sum ? line : sum;
+    *nat_px = l;
+    *nat_base = (l + asc - d) * 0.5f;
+}
+
 static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
     FaceSlot *slot = &t->slots[fslot];
     float sc = t->scale;
@@ -1848,17 +1866,25 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
         while (keep < n && w + glyphs[keep].adv <= box_w - ell_adv) w += glyphs[keep++].adv;
         tw = w + ell_adv;
     }
-    float ox = box_x;
-    uint8_t al = tr->align & 0x03u;
-    if (al == 1u && tw < box_w) ox += (box_w - tw) * 0.5f;
-    else if (al == 2u && tw < box_w) ox += box_w - tw;
+    float ox = box_x + ui_align_offset(tr->align, box_w, tw);
     float asc = 0.0f, desc = 0.0f, line = 0.0f;
     face_metrics_px(&slot->metrics, em_px, &asc, &desc, &line);
-    float base = tr->rect[1] * sc + (tr->rect[3] * sc + asc - desc) * 0.5f;
-    if ((tr->align & UI_RUN_TRIM_CAP) != 0u) {
-        float du = slot->metrics.designUnitsPerEm > 0u ? (float)slot->metrics.designUnitsPerEm : 2048.0f;
-        float cap = (float)slot->metrics.capHeight * (em_px / du);
-        if (cap > 0.0f) base = tr->rect[1] * sc + (tr->rect[3] * sc + cap) * 0.5f;
+    bool untrimmed = false;
+    float pitch_pt = ui_run_line_pitch(tr, &untrimmed);
+    float nat_px = 0.0f, nat_base = 0.0f;
+    if (untrimmed) norm_line_metrics(&slot->metrics, em_px, &nat_px, &nat_base);
+    bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
+    float cap = trim_cap ? face_cap_px(&slot->metrics, em_px) : 0.0f;
+    float base;
+    if (trim_cap && cap > 0.0f) {
+        base = tr->rect[1] * sc + (tr->rect[3] * sc + cap) * 0.5f;
+    } else if (untrimmed && nat_px > 0.0f && isfinite(nat_px)) {
+        float pitch_px = pitch_pt * sc;
+        float line_y = tr->rect[1] * sc + (tr->rect[3] * sc - pitch_px) * 0.5f
+            + ui_line_inset(pitch_px, nat_px, nat_base);
+        base = line_y + nat_base;
+    } else {
+        base = tr->rect[1] * sc + (tr->rect[3] * sc + asc - desc) * 0.5f;
     }
     emit_range(t, em, glyphs, 0u, keep, ox, base);
     if (keep < n && ell_gid != 0u) {
@@ -1869,17 +1895,35 @@ static void emit_line(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf
     }
 }
 
-static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len, float em_px, const TextRun *tr) {
+// A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
+// Returns the number of lines visited; when em is NULL, counts lines without rasterizing.
+static uint32_t emit_wrapped(
+    UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *utf8, uint32_t utf8_len,
+    float em_px, const TextRun *tr
+) {
     const FaceSlot *slot = &t->slots[fslot];
     float sc = t->scale;
     float box_x = tr->rect[0] * sc, box_w = tr->rect[2] * sc;
+    float top = tr->rect[1] * sc;
     float bottom = (tr->rect[1] + tr->rect[3]) * sc;
+    double rel_bottom = (double)tr->rect[3] * (double)sc + 0.5;
     float asc = 0.0f, desc = 0.0f, line = 0.0f;
     face_metrics_px(&slot->metrics, em_px, &asc, &desc, &line);
-    float pitch = line;
-    float base = tr->rect[1] * sc + pitch - desc;
+    bool untrimmed = false;
+    float pitch_pt = ui_run_line_pitch(tr, &untrimmed);
+    bool explicit_pitch = pitch_pt > 0.0f;
+    float pitch = explicit_pitch ? pitch_pt * sc : line;
+    float nat_px = 0.0f, nat_base = 0.0f;
+    norm_line_metrics(&slot->metrics, em_px, &nat_px, &nat_base);
+    float inset = untrimmed ? ui_line_inset(pitch, nat_px, nat_base) : 0.0f;
+    float base0 = explicit_pitch
+        ? (top + inset + nat_base)
+        : (top + pitch - desc);
+    float base = base0;
+    uint32_t line_idx = 0u;
     uint32_t p0 = 0u;
     while (p0 <= utf8_len) {
+        if (line_idx == UINT32_MAX || (em && em->n >= em->cap)) return line_idx;
         uint32_t p1 = p0;
         while (p1 < utf8_len && utf8[p1] != '\n') p1++;
         float pw = 0.0f;
@@ -1887,7 +1931,16 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
         uint32_t n = p1 > p0 ? shape_cached(t, fslot, utf8 + p0, p1 - p0, em_px, &glyphs, &pw) : 0u;
         uint32_t start = 0u;
         do {
-            if (base + desc > bottom + 0.5f) return;
+            if (line_idx == UINT32_MAX || (em && em->n >= em->cap)) return line_idx;
+            if (explicit_pitch) {
+                double rel_end = untrimmed
+                    ? ((double)line_idx + 1.0) * (double)pitch
+                    : (double)line_idx * (double)pitch + (double)nat_px;
+                if (!(rel_end <= rel_bottom)) return line_idx;
+                base = base0 + (float)line_idx * pitch;
+            } else if (base + desc > bottom + 0.5f) {
+                return line_idx;
+            }
             float w = 0.0f;
             uint32_t i = start, brk = UINT32_MAX;
             while (i < n) {
@@ -1904,13 +1957,29 @@ static void emit_wrapped(UiText *t, EmitCtx *em, uint32_t fslot, const uint8_t *
             }
             uint32_t end = i, next = i;
             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1u; }
-            emit_range(t, em, glyphs, start, end, box_x, base);
-            base += pitch;
+            if (em) {
+                float ox = box_x;
+                uint8_t al = tr->align & 0x03u;
+                if (al == 1u || al == 2u) {
+                    uint32_t trim_end = end;
+                    while (trim_end > start &&
+                           (glyphs[trim_end - 1u].u16_cluster & UI_CLUSTER_SPACE) != 0u) {
+                        trim_end--;
+                    }
+                    float lw = 0.0f;
+                    for (uint32_t k = start; k < trim_end; k++) lw += glyphs[k].adv;
+                    ox += ui_align_offset(al, box_w, lw);
+                }
+                emit_range(t, em, glyphs, start, end, ox, base);
+            }
+            if (!explicit_pitch) base += pitch;
+            line_idx++;
             start = next;
         } while (start < n);
         if (p1 >= utf8_len) break;
         p0 = p1 + 1u;
     }
+    return line_idx;
 }
 
 static uint32_t text_shape_impl(
@@ -1950,6 +2019,10 @@ uint32_t ui_text_shape_band(
     );
 }
 
+static inline bool clip_rect_valid(ClipRect c) {
+    return c.rect[2] > 0.0f && c.rect[3] > 0.0f && c.rect[2] < 1e9f && c.rect[3] < 1e9f;
+}
+
 static uint32_t text_shape_impl(
     UiText *t,
     const TextRun *runs, uint32_t run_count,
@@ -1980,7 +2053,16 @@ static uint32_t text_shape_impl(
         bool banded = clip_indexed && (tr->align & UI_RUN_BANDED) != 0u;
         ClipRect ref_clip = { { 0.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 0.0f } };
         bool has_ref = false;
-        float cx = tr->rect[0] + shift_x, cy = tr->rect[1] + shift_y, cw = tr->rect[2], ch = tr->rect[3];
+        bool has_clip = false;
+        float parent_y = 0.0f, parent_h = 0.0f;
+        bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
+        bool untrimmed = false;
+        float pitch_pt = ui_run_line_pitch(tr, &untrimmed);
+        // Untrimmed pitched runs can shift outside tr->rect (including zero-capHeight fonts with
+        // UI_RUN_TRIM_CAP), so defer vertical culling until font metrics are read.
+        bool defer_vclip = untrimmed && pitch_pt > 0.0f;
+        float box_y = tr->rect[1] + shift_y, box_h = tr->rect[3];
+        float cx = tr->rect[0] + shift_x, cy = box_y, cw = tr->rect[2], ch = box_h;
         if (clip_indexed) {
             uint32_t ref_ix = 0u;
             memcpy(&ref_ix, &tr->clip, sizeof(ref_ix));
@@ -1994,6 +2076,9 @@ static uint32_t text_shape_impl(
                     float x1 = fminf(cx + cw, ref_clip.rect[0] + ref_clip.rect[2]), y1 = fminf(cy + ch, ref_clip.rect[1] + ref_clip.rect[3]);
                     cx = x0; cy = y0; cw = fmaxf(0.0f, x1 - x0); ch = fmaxf(0.0f, y1 - y0);
                     has_ref = true;
+                    has_clip = true;
+                    parent_y = ref_clip.rect[1];
+                    parent_h = ref_clip.rect[3];
                 }
             }
         } else if (tr->clip[0] != 0.0f || tr->clip[1] != 0.0f || tr->clip[2] != 0.0f || tr->clip[3] != 0.0f) {
@@ -2002,39 +2087,15 @@ static uint32_t text_shape_impl(
             float x0 = fmaxf(cx, tr->clip[0]), y0 = fmaxf(cy, tr->clip[1]);
             float x1 = fminf(cx + cw, tr->clip[0] + tr->clip[2]), y1 = fminf(cy + ch, tr->clip[1] + tr->clip[3]);
             cx = x0; cy = y0; cw = fmaxf(0.0f, x1 - x0); ch = fmaxf(0.0f, y1 - y0);
+            has_clip = true;
+            parent_y = tr->clip[1];
+            parent_h = tr->clip[3];
         }
-        if (!isfinite(cx) || !isfinite(cy) || !(cw > 0.5f) || !(ch > 0.5f)) continue;
+        if (!isfinite(cx) || !isfinite(cy) || !isfinite(box_y) || !(cw > 0.5f) ||
+            (!defer_vclip && !(ch > 0.5f)) || (has_clip && !(parent_h > 0.5f))) continue;
         // Every text run requires a clip slot; fail closed (drop) when the clip table is full.
         if (!clips || !clip_count || *clip_count >= clip_cap) continue;
-        uint32_t slot = (*clip_count)++;
-        float clip_y = cy, clip_h = ch;
-        uint32_t clip_ix = slot;
-        bool has_fade_rect = clip_indexed
-            ? (has_ref && ref_clip.rect[2] > 0.0f && ref_clip.rect[3] > 0.0f)
-            : (tr->clip[2] > 0.0f && tr->clip[3] > 0.0f);
-        if (isfinite(tr->fade_y) && tr->fade_y > 0.0f && has_fade_rect) {
-            uint32_t feather = (uint32_t)lrintf(fminf(255.0f, tr->fade_y) * 64.0f) & 0x3FFFu;
-            clip_ix |= feather << 16;
-            clip_y = clip_indexed ? ref_clip.rect[1] : tr->clip[1];
-            clip_h = clip_indexed ? ref_clip.rect[3] : tr->clip[3];
-        }
-        if (has_ref) {
-            clips[slot] = ui_clip_intersect_aabb(ref_clip, cx, clip_y, cw, clip_h);
-        } else {
-            clips[slot] = (ClipRect){
-                .rect = { cx, clip_y, cw, clip_h },
-                .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
-            };
-        }
-        uint32_t pol = (tr->align & UI_RUN_ON_LIGHT) ? 1u : ((tr->align & UI_RUN_ON_DARK) ? 2u : 0u);
-        em.clip_ix = clip_ix | (pol << 30);
-        float a = (float)tr->rgba[3] / 255.0f;
-        em.color = ui_f16x4(
-            ui_win_srgb_to_lin(tr->rgba[0]) * a,
-            ui_win_srgb_to_lin(tr->rgba[1]) * a,
-            ui_win_srgb_to_lin(tr->rgba[2]) * a,
-            a
-        );
+        if (defer_vclip && em.n >= em.cap) continue;
 
         uint32_t fslot = tr->face;
         if (fslot >= UI_FACE_SLOTS || !t->slots[fslot].set) fslot = 0u;
@@ -2058,11 +2119,131 @@ static uint32_t text_shape_impl(
         float em_px = size_pt * t->scale;
 
         const uint8_t *utf8 = text_bytes + tr->byte_off;
-        if ((tr->align & UI_RUN_TRIM_CAP) == 0u && tr->rect[3] > size_pt * 2.2f) {
-            emit_wrapped(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
-        } else {
-            emit_line(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
+        bool wrapped = !trim_cap && tr->rect[3] > size_pt * 2.2f;
+        bool has_fade_rect = clip_indexed
+            ? (has_ref && ref_clip.rect[2] > 0.0f && ref_clip.rect[3] > 0.0f)
+            : (tr->clip[2] > 0.0f && tr->clip[3] > 0.0f);
+        bool has_fade_y = isfinite(tr->fade_y) && tr->fade_y > 0.0f && has_fade_rect;
+        bool single_pass_wrap = false, have_span = false;
+        float nat_px = 0.0f, pitch_px = 0.0f;
+        double top_inset = 0.0, ly0 = 0.0;
+        if (defer_vclip) {
+            float sc = t->scale;
+            if (!isfinite(sc) || !(sc > 0.0f)) continue;
+            const DWRITE_FONT_METRICS *fm = &t->slots[fslot].metrics;
+            float nat_base = 0.0f;
+            norm_line_metrics(fm, em_px, &nat_px, &nat_base);
+            pitch_px = pitch_pt * sc;
+            have_span = nat_px > 0.0f && isfinite(nat_px);
+            double ly1 = 0.0;
+            if (wrapped) {
+                if (!have_span && !(ch > 0.5f)) continue;
+                top_inset = (double)(tr->rect[1] * sc) +
+                    (double)ui_line_inset(pitch_px, nat_px, nat_base);
+                ly0 = top_inset / (double)sc;
+                // (double)float * (double)float is exact, so rel_bottom matches emit_wrapped.
+                double rel_bottom = (double)tr->rect[3] * (double)sc + 0.5;
+                if (isfinite(rel_bottom) && isfinite(pitch_px) && pitch_px > 0.0f) {
+                    double ml = floor(rel_bottom / (double)pitch_px);
+                    if ((ml + 1.0) * (double)pitch_px <= rel_bottom) ml += 1.0;
+                    if (ml * (double)pitch_px > rel_bottom) ml -= 1.0;
+                    if (!(ml >= 1.0)) continue;
+                    double max_d = fmin(ml, (double)UINT32_MAX);
+                    double ply1 = (top_inset + (max_d - 1.0) * (double)pitch_px +
+                                   (double)nat_px) / (double)sc;
+                    float uby = box_y, ubh = box_h, ucy = 0.0f, uch = 0.0f;
+                    bool upper_ok = ui_apply_run_vspan(&uby, &ubh, ly0, ply1, have_span,
+                        em.zoom_y, shift_y, has_clip, parent_y, parent_h, &ucy, &uch);
+                    if (has_clip && have_span && !upper_ok) continue;
+                    // Skip the NULL pre-pass when drawn=1 is already visible and the upper bound
+                    // fits < 1e9; ly1 is monotone in drawn, so only bottom-overhang runs pre-count.
+                    if (upper_ok && cw < 1e9f && (has_fade_y ? parent_h : uch) < 1e9f) {
+                        double d1_ly1 = (top_inset + (double)nat_px) / (double)sc;
+                        float dby = box_y, dbh = box_h, dcy = 0.0f, dch = 0.0f;
+                        if (ui_apply_run_vspan(&dby, &dbh, ly0, d1_ly1, have_span, em.zoom_y,
+                                               shift_y, has_clip, parent_y, parent_h,
+                                               &dcy, &dch)) {
+                            cy = dcy;
+                            ch = dch;
+                            single_pass_wrap = true;
+                        }
+                    }
+                }
+                if (!single_pass_wrap) {
+                    uint32_t drawn = emit_wrapped(t, NULL, fslot, utf8, tr->byte_len, em_px, tr);
+                    if (drawn == 0u) continue;
+                    ly1 = (top_inset + (double)(drawn - 1u) * (double)pitch_px +
+                           (double)nat_px) / (double)sc;
+                }
+            } else {
+                float cap_px = trim_cap ? face_cap_px(fm, em_px) : 0.0f;
+                have_span = have_span && !(trim_cap && cap_px > 0.0f);
+                if (have_span) {
+                    float line_y = tr->rect[1] * sc + (tr->rect[3] * sc - pitch_px) * 0.5f
+                        + ui_line_inset(pitch_px, nat_px, nat_base);
+                    ly0 = (double)line_y / (double)sc;
+                    ly1 = ((double)line_y + (double)nat_px) / (double)sc;
+                }
+            }
+            if (!single_pass_wrap &&
+                !ui_apply_run_vspan(&box_y, &box_h, ly0, ly1, have_span, em.zoom_y, shift_y,
+                                    has_clip, parent_y, parent_h, &cy, &ch)) continue;
         }
+
+        uint32_t slot = *clip_count;
+        uint32_t clip_ix = slot;
+        if (has_fade_y) {
+            uint32_t feather = (uint32_t)lrintf(fminf(255.0f, tr->fade_y) * 64.0f) & 0x3FFFu;
+            clip_ix |= feather << 16;
+        }
+        float clip_y = has_fade_y ? parent_y : cy;
+        float clip_h = has_fade_y ? parent_h : ch;
+        ClipRect want_clip = has_ref
+            ? ui_clip_intersect_aabb(ref_clip, cx, clip_y, cw, clip_h)
+            : (ClipRect){
+                .rect = { cx, clip_y, cw, clip_h },
+                .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
+            };
+        if (defer_vclip && !clip_rect_valid(want_clip)) continue;
+        uint32_t pol = (tr->align & UI_RUN_ON_LIGHT) ? 1u
+            : ((tr->align & UI_RUN_ON_DARK) ? 2u : 0u);
+        em.clip_ix = clip_ix | (pol << 30);
+        float a = (float)tr->rgba[3] / 255.0f;
+        em.color = ui_f16x4(
+            ui_win_srgb_to_lin(tr->rgba[0]) * a,
+            ui_win_srgb_to_lin(tr->rgba[1]) * a,
+            ui_win_srgb_to_lin(tr->rgba[2]) * a,
+            a
+        );
+
+        uint32_t g_start = em.n;
+        uint32_t drawn = 0u;
+        if (wrapped) drawn = emit_wrapped(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
+        else emit_line(t, &em, fslot, utf8, tr->byte_len, em_px, tr);
+        if (defer_vclip && em.n == g_start) continue;
+        if (single_pass_wrap && drawn != 1u) {
+            double ly1 = drawn > 0u
+                ? (top_inset + (double)(drawn - 1u) * (double)pitch_px +
+                   (double)nat_px) / (double)t->scale
+                : 0.0;
+            if (drawn == 0u ||
+                !ui_apply_run_vspan(&box_y, &box_h, ly0, ly1, have_span, em.zoom_y, shift_y,
+                                    has_clip, parent_y, parent_h, &cy, &ch)) {
+                em.n = g_start;
+                continue;
+            }
+            if (!has_fade_y) {
+                want_clip = has_ref
+                    ? ui_clip_intersect_aabb(ref_clip, cx, cy, cw, ch)
+                    : (ClipRect){
+                        .rect = { cx, cy, cw, ch },
+                        .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
+                    };
+                if (!clip_rect_valid(want_clip)) { em.n = g_start; continue; }
+            }
+        }
+        clips[slot] = want_clip;
+        (*clip_count)++;
     }
     return em.n - start;
 }

@@ -671,7 +671,31 @@ static uint32_t emit_wrapped(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, c
             }
             uint32_t end = i, next = i;
             if (i < n && brk != UINT32_MAX && brk > start) { end = brk; next = brk + 1; }
-            if (em) emit_range(t, em, f, fb, shaped, start, end, box_x, base);
+            if (em) {
+                float ox = box_x;
+                uint8_t al = tr->align & 0x03u;
+                if (al == 1u || al == 2u) {
+                    uint32_t trim_start = start, trim_end = end;
+                    float lead_w = 0.0f;
+                    // HarfBuzz emits monotone descending clusters for RTL paragraphs, placing
+                    // logically trailing spaces at the visual start of the line.
+                    if (end - start > 1u && shaped[start].cluster > shaped[end - 1u].cluster) {
+                        while (trim_start < end && s[p0 + shaped[trim_start].cluster] == ' ') {
+                            lead_w += shaped[trim_start].adv;
+                            trim_start++;
+                        }
+                    } else {
+                        while (trim_end > start && s[p0 + shaped[trim_end - 1u].cluster] == ' ') {
+                            trim_end--;
+                        }
+                    }
+                    float lw = 0.0f;
+                    for (uint32_t k = trim_start; k < trim_end; k++) lw += shaped[k].adv;
+                    ox += ui_align_offset(al, box_w, lw);
+                    if (trim_start < end && isfinite(lead_w)) ox -= lead_w;
+                }
+                emit_range(t, em, f, fb, shaped, start, end, ox, base);
+            }
             if (!explicit_pitch) base += pitch;
             line_idx++;
             start = next;

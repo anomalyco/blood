@@ -204,6 +204,17 @@ static inline bool ui_apply_run_vspan(
     return isfinite(cy) && isfinite(ch) && ch > 0.5f;
 }
 
+// Horizontal offset for TextRun.align bits 0..1 (0 left, 1 center, 2 right) when line_w < box_w.
+static inline float ui_align_offset(uint8_t align, float box_w, float line_w) {
+    uint8_t al = align & 0x03u;
+    if (!isfinite(box_w) || !isfinite(line_w)) return 0.0f;
+    float w = line_w > 0.0f ? line_w : 0.0f;
+    if (!(w < box_w)) return 0.0f;
+    if (al == 1u) return (box_w - w) * 0.5f;
+    if (al == 2u) return box_w - w;
+    return 0.0f;
+}
+
 // Shape in natural coordinates, then scale the glyph instances. Clip boxes stay in screen space.
 static inline TextRun ui_natural_run_xy(const TextRun *tr, float scale_x, float scale_y) {
     TextRun run = *tr;
