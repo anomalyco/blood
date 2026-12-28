@@ -1386,11 +1386,10 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
   return runs
 }
 
-const LINEAR_TARGET = 'rgba16float'
-
-// Converts linear-premultiplied (C_lin * a, a) into sRGB-encoded premultiplied
-// (sRGB(C_lin) * a, a) as expected by WebGPU canvas alphaMode: 'premultiplied'
-// and Canvas 2D drawImage. Writing directly to an *-srgb view stores sRGB(C_lin * a).
+// Converts linear-premultiplied (C_lin * a, a) loaded from an *-srgb offscreen target
+// (hardware sRGB -> linear decode and [0, 1] blend clamping) into sRGB-encoded premultiplied
+// (sRGB(C_lin) * a, a) as expected by WebGPU canvas alphaMode: 'premultiplied' and Canvas 2D
+// drawImage. Writing directly to an *-srgb swapchain view stores sRGB(C_lin * a).
 const PRESENT_WGSL = `
 @group(0) @binding(0) var src: texture_2d<f32>;
 
@@ -1415,7 +1414,7 @@ fn present_fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   }
   let a = min(p.a, 1.0);
   let straight = clamp(p.rgb / p.a, vec3<f32>(0.0), vec3<f32>(1.0));
-  return vec4<f32>(lin_to_srgb(straight) * a, a);
+  return vec4<f32>(min(lin_to_srgb(straight) * a, vec3<f32>(a)), a);
 }
 `
 
@@ -1434,16 +1433,21 @@ function hasLayerDraws(layers) {
 }
 
 // Identical shader, uniforms, instance stride and blend to pkg/ui/linux/wgpu_linux.c,
-// rendered into a linear offscreen target and encoded to sRGB-premultiplied on present.
+// rendered into a fixed-point *-srgb offscreen target (matching native [0, 1] blend clamping)
+// and encoded to sRGB-premultiplied on present.
 // Storage and clip buffers double on demand and upload directly from Wasm linear memory
 // when quads and strokes are base-before-overlay in ascending draw bands and every indexed
 // clip fits in the frame's clips (staging interleaved or band-decreasing frames in stable
 // (overlay, band) order and dropping out-of-range indexed clips like inst_clip_ok/clip_ok).
 async function shapePass(device, code, presentFormat) {
+  if (presentFormat !== 'bgra8unorm' && presentFormat !== 'rgba8unorm') {
+    throw Error(`Unsupported WebGPU canvas format: ${presentFormat}`)
+  }
+  const linearFormat = presentFormat + '-srgb'
   const module = device.createShaderModule({ code })
   const presentModule = device.createShaderModule({ code: PRESENT_WGSL })
   const over = { operation: 'add', srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }
-  const linearTargets = [{ format: LINEAR_TARGET, blend: { color: over, alpha: over } }]
+  const linearTargets = [{ format: linearFormat, blend: { color: over, alpha: over } }]
   const pipeline = await device.createRenderPipelineAsync({
     layout: 'auto',
     vertex: { module, entryPoint: 'quad_vs' },
@@ -1606,7 +1610,7 @@ async function shapePass(device, code, presentFormat) {
     try {
       tex = device.createTexture({
         size: [w, h],
-        format: LINEAR_TARGET,
+        format: linearFormat,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       })
       view = tex.createView()
