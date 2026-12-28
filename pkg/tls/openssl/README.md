@@ -7,7 +7,8 @@ memory-BIO shim (`tls_shim.c`).
 ## Platform and native dependency
 
 - **Linux:** compiles `tls_shim.c` (`-std=c11 -Wall -Wextra -O2`) and dynamically links `libssl`
-  and `libcrypto` (OpenSSL 3.0+, for example `libssl-dev` on Debian/Ubuntu).
+  and `libcrypto` (OpenSSL 3.0+, for example `libssl-dev` on Debian/Ubuntu). OpenSSL must be built
+  with `OPENSSL_THREADS`, enforced at compile time in `tls_shim.c`.
 - **Other targets:** `package.blood` defines only a `linux` `Link` entry; macOS, Windows, and
   WebAssembly are not wired yet.
 

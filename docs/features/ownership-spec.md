@@ -131,8 +131,8 @@ you move or clone the struct.
 
 Pass a capturing closure straight to a call. A non-capturing closure that doesn't fail can be kept in a
 local, field, enum payload or branch when given an expected `fn(...) -> ...` type. Keeping a capturing,
-unannotated or `fails` closure literal in a local or field is refused as `unsupported closure`
-(`unsup:closure`). A failing body is `undeclared_failure`; `const` and refined contexts are
+unannotated or `fails` closure literal in a local or field is refused as `unsupported closure`.
+A failing body is `undeclared_failure`; `const` and refined contexts are
 `invalid_const_expression`. In the design, a closure is a struct of what it captures, and the
 parameter says how it may be called: `f`, `mut f` or `move f`.
 ([`k_closure`](examples/ownership-spec/k_closure.blood))

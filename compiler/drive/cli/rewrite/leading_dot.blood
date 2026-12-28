@@ -9,6 +9,19 @@
 namespace blood.drive
 
 priv const MAX_LEADING_DOT_ROUNDS: u64 = 12
+priv const LEADING_DOT_SKIP_CHECK_FAILED: str = "skipped `leading-dot`: definition did not type-check"
+priv const LEADING_DOT_SKIP_UNCHECKED: str = "skipped `leading-dot`: definition body was not type-checked"
+
+/// Count definitions skipped by `leading-dot` because their baseline `.Check` failed or did not run.
+priv fn leading_dot_skipped_def_count(notes: [RewriteNoteJson]) -> u64 {
+    let n: u64 = 0
+    for note in notes {
+        if note.message == LEADING_DOT_SKIP_CHECK_FAILED || note.message == LEADING_DOT_SKIP_UNCHECKED {
+            n += 1
+        }
+    }
+    n
+}
 
 /// Granularity for dropping `leading-dot` candidates blamed by a new `QueryIssue`.
 @derive(Copy, Eq)
@@ -53,6 +66,10 @@ priv struct LeadingDotFile {
     priv batch: str
     priv base: str
     priv entries: Vec<LeadingDotEntry>
+    /// Lazily populated map from base `edit.lo` of a `match` arm-body head (or tuple slot head)
+    /// to a state-unique group id shared across sibling arms of the same `match`.
+    priv match_slots: Map<u64, u64> = Map.new()
+    priv match_slots_loaded: bool = false
 }
 
 priv struct LeadingDotState {
@@ -60,7 +77,11 @@ priv struct LeadingDotState {
     /// Per-owner `(file_idx, entry_idx)` rows in ascending `entry_idx` (and `spliced_lo`) order.
     /// Each `DefName` resolves to one `ctx.path` in `read.sites`, so all rows share one `file_idx`.
     priv by_owner: Map<blood_core.DefName, Vec<(u64, u64)>> = Map.new()
+    /// Pre-splice physical byte offset of each candidate-owning definition in its file's `base`.
+    priv owner_lo: Map<blood_core.DefName, u64> = Map.new()
     priv by_path: Map<str, u64> = Map.new()
+    priv next_match_slot: u64 = 1
+    priv failed_match_slots: Set<u64> = Set.new()
     priv active_count: u64 = 0
 }
 
@@ -127,6 +148,23 @@ priv fn leading_dot_item_span(
     .Some((lo, hi))
 }
 
+/// Record an enum's declared variant names, omitting any enum that fails hydration so variant
+/// lookup fails closed against trait-op calls.
+priv fn record_leading_dot_enum(
+    input: blood.query.MemberInput,
+    mut enum_variants: Map<blood_core.DefName, Set<str>>,
+    mut pub_enums: Vec<(str, blood_core.DefName)>,
+) fails { blood.query.QueryFault } {
+    let is_pub = input.visibility is .Public
+    let name = input.name.clone()
+    if hydrate_replace_def(input)? is .Some(def) && def.kind is .Enum { variants, .. } && variants.len() > 0 {
+        let names = Set.new<str>()
+        for v in variants { let _ = names.insert(v.name.clone()) }
+        enum_variants.insert(name.clone(), move names)
+        if is_pub { pub_enums.push((blood.declared_join(name.ns, name.label), move name)) }
+    }
+}
+
 priv fn collect_leading_dot_baseline(
     mut read: Qv2Read,
     digests: std.BTreeMap<str, blood_core.ContentDigest>,
@@ -155,26 +193,31 @@ priv fn collect_leading_dot_baseline(
             let _ = wanted_names.insert(d.name.clone())
         }
     }
+    if wanted_names.is_empty() {
+        return LeadingDotBaseline { enum_variants, pub_enums, baseline_bad, has_group_issue, def_spans }
+    }
+    // Read only in-filter member forms and gather their direct `.Follow` slot targets. Every
+    // qualified `E.V` candidate recorded by `leading_dot_candidates` resolves directly to `E`'s
+    // slot (including `std`, dependency, and sibling-package enums), so we avoid decoding every
+    // unrelated member form in the workspace.
+    let seen_ids = Set.new<blood_core.DefId>()
+    let ref_ids = Set.new<blood_core.DefId>()
     for e in read.entries {
-        let .Some(input) = read.cs.member_at(e.id)? else { continue }
+        if !wanted_names.contains(e.name) { continue }
+        let _ = seen_ids.insert(e.id)
+        let .Some(content) = read.cs.form_at(e.id)? else { continue }
+        for sid in content.slots { let _ = ref_ids.insert(sid) }
+        let .Ok(input) = (try blood.query.decode_form(e.name.clone(), content)) else { continue }
         let tag = blood.ingest.form_template_tag(input.form.canon)
-        let wanted = wanted_names.contains(e.name)
-        let is_pub = input.visibility is .Public
         let is_derived = false
-        // Omit any enum that fails hydration so variant lookup fails closed against trait-op calls.
         if tag is .Some(.Enum) && e.name.label != "" {
-            if hydrate_replace_def(input)? is .Some(def) && def.kind is .Enum { variants, .. } && variants.len() > 0 {
-                let names = Set.new<str>()
-                for v in variants { let _ = names.insert(v.name.clone()) }
-                enum_variants.insert(e.name.clone(), move names)
-                if is_pub { pub_enums.push((blood.declared_join(e.name.ns, e.name.label), e.name.clone())) }
-            }
-        } else if wanted && tag is .Some(.Impl) {
+            record_leading_dot_enum(input, mut enum_variants, mut pub_enums)?
+        } else if tag is .Some(.Impl) {
             if hydrate_replace_def(input)? is .Some(def) && def.kind is .Impl { derive_site: .Some(_), .. } {
                 is_derived = true
             }
         }
-        if !wanted || is_derived { continue }
+        if is_derived { continue }
         let .Some(ctx) = read.sites.context(e.name) else { continue }
         let .Some(anchor) = ctx.anchor else { continue }
         if ctx.path == "" || !digests.contains(ctx.path) || !matches_any_filter(ctx.path, filters) { continue }
@@ -188,6 +231,15 @@ priv fn collect_leading_dot_baseline(
             && (read.cs.output_digest(blood.query.member_product(e.id, .Check), .TypedCore)? is .Some(_))
         let display = blood.declared_join(e.name.ns, e.name.label)
         def_spans.push_entry<str, LeadingDotDefSpan>(ctx.path, LeadingDotDefSpan { name: e.name.clone(), display, lo, hi, checked })
+    }
+    if def_spans.is_empty() {
+        return LeadingDotBaseline { enum_variants, pub_enums, baseline_bad, has_group_issue, def_spans }
+    }
+    for sid in ref_ids.items_view() {
+        if seen_ids.contains(sid) { continue }
+        let .Some(input) = read.cs.member_at(sid)? else { continue }
+        if input.name.label == "" || !(blood.ingest.form_template_tag(input.form.canon) is .Some(.Enum)) { continue }
+        record_leading_dot_enum(input, mut enum_variants, mut pub_enums)?
     }
     LeadingDotBaseline { enum_variants, pub_enums, baseline_bad, has_group_issue, def_spans }
 }
@@ -278,10 +330,74 @@ priv fn LeadingDotState.lower_bound(state: LeadingDotState, refs: [(u64, u64)], 
     lo
 }
 
+/// Unwrap trailing block expressions so a `match` arm like `0 => { (E.A, 0) }` joins the same
+/// expected-type slot as `1 => (E.B, 1)`.
+priv fn leading_dot_unwrap_tail(tree: blood.Surface, id: blood.SurfaceExprId) -> Option<u64> {
+    let cur = id.index()
+    let n = tree.exprs.len()
+    while cur < n {
+        match tree.exprs[cur].kind {
+            .Block { tail: .Some(t), .. } => { cur = t.index() }
+            .Block { tail: .None, .. } => return .None
+            _ => return .Some(cur)
+        }
+    }
+    .None
+}
+
+/// Group sibling `match` arm-body heads (and matching tuple-element slots) by base byte offset.
+/// Only `match` expressions with at least 3 arms are indexed; arm patterns and nested arguments
+/// (such as `Color.Red` inside `Wrap.One(Color.Red)`) are excluded because they carry their own
+/// expected types.
+priv fn LeadingDotState.ensure_match_slots(mut state: LeadingDotState, file_idx: u64) {
+    if state.files[file_idx].match_slots_loaded { return }
+    state.files[file_idx].match_slots_loaded = true
+    let path = state.files[file_idx].path.clone()
+    let batch = state.files[file_idx].batch.clone()
+    let .Ok(tree) = (try blood.resolve.parse_for_unit(path, batch, state.files[file_idx].base, "")) else { return }
+    let slots = Map.new<u64, u64>()
+    let next_id = state.next_match_slot
+    for e in tree.exprs {
+        let .Match { arms, .. } = e.kind else { continue }
+        if arms.len() < 3 { continue }
+        let direct_id = next_id
+        next_id += 1
+        let tuple_ids: Vec<u64> = []
+        for arm in arms {
+            let .Some(bi) = leading_dot_unwrap_tail(tree, arm.body) else { continue }
+            match tree.exprs[bi].kind {
+                .Tuple { items } => {
+                    while tuple_ids.len() < items.len() {
+                        tuple_ids.push(next_id)
+                        next_id += 1
+                    }
+                    for k in 0..items.len() {
+                        if leading_dot_unwrap_tail(tree, items[k]) is .Some(ti) {
+                            slots.insert(tree.exprs[ti].span.lo.to_u64(), tuple_ids[k])
+                        }
+                    }
+                }
+                .Match { .. } => ()
+                _ => { slots.insert(tree.exprs[bi].span.lo.to_u64(), direct_id) }
+            }
+        }
+    }
+    state.next_match_slot = next_id
+    state.files[file_idx].match_slots = move slots
+}
+
+priv fn fault_lacks_expected_type(f: blood.drive_core.Fault) -> bool {
+    let .Rejected { diags } = f.why else { return false }
+    for d in diags {
+        if d.code is .UnsupportedType | .DotCall { return true }
+    }
+    false
+}
+
 priv fn LeadingDotState.drop_owner_spans(
     mut state: LeadingDotState,
     owner: blood_core.DefName,
-    spans: [(str, u64, u64)],
+    spans: [(str, u64, u64, bool)],
 ) -> u64 {
     if spans.len() == 0 { return 0 }
     let .Some(refs) = state.by_owner.remove(owner) else { return 0 }
@@ -290,7 +406,8 @@ priv fn LeadingDotState.drop_owner_spans(
     if !state.by_path.contains(state.files[file_idx].path) { return 0 }
     let n: u64 = 0
     let fallback: Vec<(u64, u64)> = []
-    for (sp_file, dlo, dhi) in spans {
+    let widen_slots = Set.new<u64>()
+    for (sp_file, dlo, dhi, no_expected) in spans {
         if sp_file != "" && state.files[file_idx].path != sp_file { continue }
         // Prefer a candidate starting right at `dlo` so an unannotated outer `E.Wrap(Color.Red)`
         // drops `.Wrap` first and keeps the inner `.Red` on the next round. `refs` retains only
@@ -302,11 +419,34 @@ priv fn LeadingDotState.drop_owner_spans(
                 if state.files[file_idx].entries[ei].active {
                     state.files[file_idx].entries[ei].active = false
                     n += 1
+                    // `check` stops at the first missing-expected-type fault per definition, so an
+                    // unannotated multi-arm `match` otherwise peels one arm per round. Once a
+                    // second arm in the same slot fails after restoring the first, drop the rest of
+                    // that slot together (preserving sibling-branch inference if the first suffices).
+                    if no_expected {
+                        let base_lo = state.files[file_idx].entries[ei].edit.lo
+                        state.ensure_match_slots(file_idx)
+                        if state.files[file_idx].match_slots.get_cloned(base_lo) is .Some(gid) {
+                            if !state.failed_match_slots.insert(gid) {
+                                let _ = widen_slots.insert(gid)
+                            }
+                        }
+                    }
                 }
                 continue
             }
         }
         fallback.push((dlo, dhi))
+    }
+    if !widen_slots.is_empty() {
+        for (_, ei) in refs {
+            if !state.files[file_idx].entries[ei].active { continue }
+            let base_lo = state.files[file_idx].entries[ei].edit.lo
+            if state.files[file_idx].match_slots.get_cloned(base_lo) is .Some(gid) && widen_slots.contains(gid) {
+                state.files[file_idx].entries[ei].active = false
+                n += 1
+            }
+        }
     }
     if fallback.len() > 0 {
         fallback.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
@@ -349,53 +489,60 @@ priv fn LeadingDotState.drop_for_issues(
     mut capped_noted: Set<blood_core.DefName>,
     mut rp: RewritePlan,
 ) -> (u64, bool) needs { std.sys.Fs } {
-    let contexts = if scope is .BySpan { query_issue_contexts(mut cand_read.cs, cand_read.sites) }
+    let want_spans = scope is .BySpan | .RoundCap
+    let contexts = if want_spans { query_issue_contexts(mut cand_read.cs, cand_read.sites) }
         else { Map.new<blood_core.DefId, blood.diag.DiagSpanContext>() }
     let unattributed = false
-    let grouped = Map.new<blood_core.DefName, Vec<(str, u64, u64)>>()
+    let grouped = Map.new<blood_core.DefName, Vec<(str, u64, u64, bool)>>()
     for issue in issues {
         let (mid, nm) = match base.classify_issue(mut cand_read.cs, issue) {
             .Baseline => continue
             .Unattributed => { unattributed = true; continue }
             .New { mid, name } => (mid, name)
         }
-        let idx = grouped.ensure_default<blood_core.DefName, Vec<(str, u64, u64)>>(nm)
-        if scope is .BySpan && qv2_diagnostic_groups(issue) is .Some(groups) {
+        let idx = grouped.ensure_default<blood_core.DefName, Vec<(str, u64, u64, bool)>>(nm)
+        if want_spans && qv2_diagnostic_groups(issue) is .Some(groups) {
             let ctx = contexts.get_cloned(mid)
+            let names = blood.diag.ctx_names(ctx)
             for g in groups {
-                let wd = blood.diag.hydrate_fault_with_peers(g, ctx, Map.new(), 0u32)
+                let no_expected = fault_lacks_expected_type(g)
+                let wd = blood.diag.hydrate_fault_with_names(g, ctx, names, Map.new(), 0u32)
                 if wd.span is .Some(fs) && fs.byte_lo is .Some(blo) && fs.byte_hi is .Some(bhi) {
                     let lo = blo.to_u64()
                     let hi = if bhi >= blo { bhi.to_u64() } else { lo }
-                    grouped.push_at(idx, (fs.file ?? "", lo, hi))
+                    grouped.push_at(idx, (fs.file ?? "", lo, hi, no_expected))
                 }
             }
         }
     }
     let dropped: u64 = 0
     let file_fallbacks = Set.new<str>()
+    let note_locs = Map.new<str, Vec<(u64, u64)>>()
     for (nm, spans) in (move grouped).into_entries() {
-        if scope is .BySpan {
-            let hit = state.drop_owner_spans(nm, spans.view_of())
-            if hit > 0 { dropped += hit; continue }
-        }
+        let span_hit: u64 = if want_spans { state.drop_owner_spans(nm, spans.view_of()) } else { 0 }
+        if scope is .BySpan && span_hit > 0 { dropped += span_hit; continue }
         let d_owner = state.drop_owner(nm)
-        if d_owner > 0 {
-            if scope is .RoundCap && capped_noted.insert(nm.clone()) {
+        if span_hit > 0 || d_owner > 0 {
+            if scope is .RoundCap && d_owner > 0 && capped_noted.insert(nm.clone()) {
                 let disp = blood.declared_join(nm.ns, nm.label)
                 let path = match cand_read.sites.context(nm) { .Some(c) => c.path, .None => "leading-dot" }
-                rp.notes.push(RewriteNoteJson {
-                    path, line: 1, col: 1, symbol: disp,
-                    message: "skipped remaining `leading-dot` candidates in definition to stay within the $MAX_LEADING_DOT_ROUNDS-round limit",
-                })
+                let message = "skipped remaining `leading-dot` candidates in definition to stay within the $MAX_LEADING_DOT_ROUNDS-round limit"
+                let at = state.owner_lo.get_cloned(nm) ?? 0
+                push_replace_note(mut rp.notes, mut note_locs, path, at, disp, message)
             }
-            dropped += d_owner
+            dropped += span_hit + d_owner
             continue
         }
         if cand_read.sites.context(nm) is .Some(c) && c.path != "" {
             let _ = file_fallbacks.insert(c.path)
         } else {
             unattributed = true
+        }
+    }
+    // Resolve queued RoundCap offsets in one pass per file before `drop_file` removes `by_path`.
+    for (rel, items) in (move note_locs).into_entries() {
+        if state.by_path.get_cloned(rel) is .Some(fi) {
+            resolve_file_note_locs(mut rp.notes, state.files[fi].base, items.view_of())
         }
     }
     for path in file_fallbacks.items_view() {
@@ -440,7 +587,7 @@ priv fn LeadingDotState.build_round_overrides(
     mut state: LeadingDotState,
     base_overrides: [Qv2Override],
     mut rp: RewritePlan,
-) -> (Vec<Qv2Override>, u64) {
+) -> (Vec<Qv2Override>, Set<str>, u64) {
     let active_total: u64 = 0
     let spliced_paths = Set.new<str>()
     let spliced_ovs: Vec<Qv2Override> = []
@@ -476,13 +623,13 @@ priv fn LeadingDotState.build_round_overrides(
         spliced_ovs.push(Qv2Override { path: f.path.clone(), text: move spliced })
     }
     for path in failed_paths { let _ = state.drop_file(path) }
-    if active_total == 0 { return ([], 0) }
+    if active_total == 0 { return ([], Set.new<str>(), 0) }
     let out: Vec<Qv2Override> = []
     for ov in base_overrides {
         if !spliced_paths.contains(ov.path) { out.push(ov.clone()) }
     }
     for ov in move spliced_ovs { out.push(ov) }
-    (out, active_total)
+    (out, move spliced_paths, active_total)
 }
 
 /// Plan type-check-verified `leading-dot` edits onto `rp` using the strictly discovered `program`
@@ -491,9 +638,13 @@ priv fn apply_leading_dot_plan(
     mut disk: blood.drive_core.Disk, root: str, move program: blood.drive_core.PkgProgram,
     filters: [(str, str)], opts: RewriteOptions, digest_mode: DigestMode,
     fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
+    mut prof: blood.drive_core.RunProfile,
 ) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
     provide { std.sys.SystemFs, std.sys.SystemProcess } {
-        let (env, store_lease, scratch_db) = match move open_rewrite_check_env(mut disk, root, opts, fmt) {
+        let sp_open = blood.drive_core.start_span(mut prof, .OpenStore)
+        let opened = open_rewrite_check_env(mut disk, root, opts, fmt, rewrite_check_names(filters))
+        let _ = blood.drive_core.finish_span(mut prof, sp_open)
+        let (env, store_lease, scratch_db) = match move opened {
             .Ok(triple) => move triple
             .Err(err) => return .Err(err)
         }
@@ -507,7 +658,8 @@ priv fn apply_leading_dot_plan(
             }
         } else { (Vec.new<Qv2Override>(), Map.new<str, str>()) }
 
-        let read = match prepare_rewrite_read(mut env, root, program.clone(), base_overrides, fmt) {
+        let base_paths = rewrite_check_paths(program, filters)
+        let read = match prepare_rewrite_read_profiled(mut env, root, program.clone(), base_overrides, fmt, mut prof, base_paths) {
             .Ok(r) => r
             .Err(.StageRejected { rendered, .. } | .Fatal(rendered)) => return .Err(rendered)
         }
@@ -515,7 +667,10 @@ priv fn apply_leading_dot_plan(
             read.cs.close()
             return .Err(err)
         }
-        let base_info = match (try collect_leading_dot_baseline(mut read, rp.digests, filters)) {
+        let sp_base = blood.drive_core.start_span(mut prof, .Prepare)
+        let base_res = try collect_leading_dot_baseline(mut read, rp.digests, filters)
+        let _ = blood.drive_core.finish_span(mut prof, sp_base)
+        let base_info = match move base_res {
             .Ok(v) => v
             .Err(fault) => {
                 read.cs.close()
@@ -529,7 +684,7 @@ priv fn apply_leading_dot_plan(
             rp.notes.push(RewriteNoteJson { path: "leading-dot", line: 1, col: 1, symbol: "", message: "skipped `leading-dot`: workspace has a baseline group check failure" })
             return .Ok(())
         }
-        if base_info.enum_variants.is_empty() { return .Ok(()) }
+        if base_info.enum_variants.is_empty() || base_info.def_spans.is_empty() { return .Ok(()) }
 
         // Stage the same post-override snapshot with `StageMeta.Projection` to obtain ingest
         // `Lineage` handles for `NameProjector` (never `slot_lineage_handle(entry.id)`).
@@ -537,19 +692,24 @@ priv fn apply_leading_dot_plan(
         if env.lib.mount(mut stage_prog) is .Some(reason) {
             return .Err(rewrite_error("discover_failed", reason, fmt, 1))
         }
-        let stats = StatCacheV3 {}
-        let capture = query_v2_capture(mut disk, root, stage_prog, mut stats, false)
-        if capture.faults.len() > 0 {
-            let msg = qv2_import_text(.Rejected(capture.faults.clone()), capture.delta, .Compact).trim()
-            return .Err(rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi))
-        }
-        if reconcile_rewrite_digests(stage_prog, prepare_observed_digests(capture), .Verify, fmt, mut rp) is .Err(err) {
-            return .Err(err)
-        }
-        prepare_apply_overrides(mut capture, base_overrides.view_of())
-        let cand = try { env.lib.stage(capture.delta, .WhenClean, ingest_workers(), .Projection {})? } catch {
-            blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
-            blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
+        let (capture, cand) = {
+            let sp_proj = blood.drive_core.start_span(mut prof, .Stage)
+            defer { let _ = blood.drive_core.finish_span(mut prof, sp_proj) }
+            let stats = StatCacheV3 {}
+            let cap = query_v2_capture_profiled(mut disk, root, stage_prog, mut stats, false, mut prof)
+            if cap.faults.len() > 0 {
+                let msg = qv2_import_text(.Rejected(cap.faults.clone()), cap.delta, .Compact).trim()
+                return .Err(rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi))
+            }
+            if reconcile_rewrite_digests(stage_prog, prepare_observed_digests(cap), .Verify, fmt, mut rp) is .Err(err) {
+                return .Err(err)
+            }
+            prepare_apply_overrides(mut cap, base_overrides.view_of())
+            let staged = try { query_std_stage_profiled(env.lib, cap.delta, .WhenClean, ingest_workers(), mut prof, .Projection {})? } catch {
+                blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
+                blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
+            }
+            (move cap, move staged)
         }
         if cand.faults.len() > 0 {
             let msg = qv2_import_text(.Rejected(cand.faults.clone()), capture.delta, .Compact).trim()
@@ -611,13 +771,16 @@ priv fn apply_leading_dot_plan(
                         rp.notes.push(to_note_json(unit.path, unit.text, blood.rewrite.Migration.Note {
                             at: .Some(owner.lo), symbol: owner.display.clone(),
                             message: if base_info.baseline_bad.contains(owner.name) {
-                                "skipped `leading-dot`: definition did not type-check"
+                                LEADING_DOT_SKIP_CHECK_FAILED
                             } else {
-                                "skipped `leading-dot`: definition body was not type-checked"
+                                LEADING_DOT_SKIP_UNCHECKED
                             },
                         }))
                     }
                     continue
+                }
+                if !state.owner_lo.contains(owner.name) {
+                    state.owner_lo.insert(owner.name.clone(), owner.lo)
                 }
                 let tail_len = item.member_hi - item.edit.hi
                 kept.push(LeadingDotEntry { edit: item.edit, tail_len, owner: owner.name.clone() })
@@ -631,9 +794,10 @@ priv fn apply_leading_dot_plan(
         let verified = false
         let capped_noted = Set.new<blood_core.DefName>()
         for round in 0..MAX_LEADING_DOT_ROUNDS {
-            let (round_ovs, active_total) = state.build_round_overrides(base_overrides.view_of(), mut rp)
+            let (round_ovs, round_paths, active_total) = state.build_round_overrides(base_overrides.view_of(), mut rp)
             if active_total == 0 { break }
-            let cand_read = match prepare_rewrite_read(mut env, root, program.clone(), round_ovs, fmt) {
+            // Checking only spliced files relies on `leading_dot_candidates` excluding `quote` spans and type positions.
+            let cand_read = match prepare_rewrite_read_profiled(mut env, root, program.clone(), round_ovs, fmt, mut prof, .Some(move round_paths)) {
                 .Ok(r) => r
                 .Err(.StageRejected { observed, .. }) => {
                     if reconcile_rewrite_digests(stage_prog, observed, .Verify, fmt, mut rp) is .Err(err) {

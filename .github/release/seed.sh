@@ -38,7 +38,9 @@ else
   if [ "${GITHUB_REPOSITORY:-}" != anomalyco/blood ]; then repos+=(anomalyco/blood); fi
 fi
 
+umask go-w
 mkdir -p "$dir"
+chmod go-w "$dir" || die "Could not clear group/other write bits on $dir (check directory ownership)."
 cd "$dir"
 rm -f "$archive"
 from=

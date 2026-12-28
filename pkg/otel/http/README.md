@@ -17,9 +17,9 @@ is a test-only dependency with no capabilities).
 `endpoint: Config.Endpoint` (`.Base(url)` or `.Exact(url)`, default
 `.Base("http://127.0.0.1:4318")`), `protocol` (`.Protobuf` or `.Json`), `compression`
 (`otel.Compression.Identity` or `.Gzip`), `headers: Vec<otel.Header>` (values wrapped in
-`std.Redacted<str>` so `Show` and errors never leak them), `timeout` (default 10 s),
+`std.Redacted<str>` so `Show` and errors never leak them), `timeout` (total per-export deadline across attempts and backoff sleeps, default 10 s),
 `max_retries` (default 3), `initial_backoff` (default 100 ms), `max_backoff` (default 2 s),
-and `max_response_bytes` (default 1 MiB). `Config.url(signal)` (required `Signal`) resolves
+`jitter` (full jitter on exponential backoff, default `true`), and `max_response_bytes` (default 1 MiB). `Config.url(signal)` (required `Signal`) resolves
 `.Base` with `traces_url`, `metrics_url`, or `logs_url` and returns `.Exact` verbatim.
 
 - `Protocol.Json` is traces-only. `Exporter.export_traces`, `Exporter.export_spans`, and
@@ -56,9 +56,12 @@ and `max_response_bytes` (default 1 MiB). `Config.url(signal)` (required `Signal
 - Responses are read in chunks up to `http.CLIENT_READ_CHUNK_BYTES` (16 KiB) and capped at
   `max_response_bytes`. A 2xx response exceeding `max_response_bytes` fails immediately without
   retrying (`"OTLP response too large"`).
-- Retries apply to `429`, `502`, `503`, `504` (honoring integer `Retry-After` seconds capped at
-  `max_backoff`) and transient transport/DNS/connect/timeout/body-read errors (including a
-  transient body-read failure on a 2xx response). Retries are best-effort at-least-once (OTLP does
+- Retries apply to `429`, `502`, `503`, `504` (honoring RFC 9110 `Retry-After` delay-seconds and
+  HTTP-dates via `http.parse_retry_after_ns`, capped at `max_backoff` and never shortened by
+  jitter) and transient transport/DNS/connect/timeout/body-read errors (including a transient
+  body-read failure on a 2xx response). Backoff uses full jitter in `[0, delay]` when `jitter` is
+  `true`, each attempt's timeout is clamped to the remaining `timeout` budget, and any backoff
+  sleep that would reach or pass the deadline is skipped. Retries are best-effort at-least-once (OTLP does
   not guarantee deduplication by trace or span ID); any completely read 2xx response, including
   `partialSuccess` with rejected items, is terminal and never retried.
 
@@ -118,10 +121,11 @@ forks a worker, then shuts down,
 joins, and drains remaining items on `defer`. `LogSink` caps each retry backoff sleep at 30 s and
 slices it into 50 ms steps to observe shutdown promptly.
 
-An already-in-flight steady-state HTTP request may finish up to `config.logs.timeout` or
-`config.traces.timeout` (default 10 s) past `config.shutdown_timeout` (and an active backoff
-sleep slice up to 50 ms), while response-body reads and subsequent retries/batches obey the
-shared `config.shutdown_timeout` deadline.
+An already-in-flight steady-state HTTP request may finish up to the remaining `config.logs.timeout`
+or `config.traces.timeout` (default 10 s total per export) past `config.shutdown_timeout` (and an
+active backoff sleep slice up to 50 ms), while response-body reads and subsequent retries obey the
+earlier of the per-export `timeout` and the shared `config.shutdown_timeout` deadline (and
+subsequent batches obey `config.shutdown_timeout`).
 
 Because Blood's `provide` is lexically scoped and topologically sorts distinct-service layers
 inside a single `provide { ... }`, always provide `std.Log.Null` and `http.Client` in an

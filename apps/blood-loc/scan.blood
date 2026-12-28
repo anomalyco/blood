@@ -24,7 +24,8 @@ pub fn Counts.add(mut c: Counts, o: Counts) {
 }
 
 @derive(std.Eq, Copy) priv enum StrMode {
-    Double, Single, Backtick, TripleDouble, TripleSingle, RawHash, RawTriple, CppRaw, LuaLong,
+    Double, DoublePlain, Single, Backtick, TripleDouble, TripleSingle,
+    RawHash, RawTriple, CppRaw, LuaLong,
 }
 
 /// What the scanner is inside at the current byte. Exactly one variant holds, so a block
@@ -52,9 +53,12 @@ priv enum Phase {
 @derive(Copy)
 priv enum LineKind { Start, Blank, Comment, Code }
 
-/// Markup tag and raw-text element context for `F_MARKUP` (1 byte, fits inside the 64-byte `Cursor`).
+/// Markup tag, raw-text, and CDATA context for `F_MARKUP` (1 byte, fits in 64-byte `Cursor`).
 @derive(Copy)
-priv enum MarkupState { Text, Tag, OpenScript, OpenStyle, RawScript, RawStyle }
+priv enum MarkupState {
+    Text, Tag, OpenScript, OpenStyle, RawScript, RawStyle,
+    Cdata, CdataScript, CdataStyle, CommentScript, CommentStyle,
+}
 
 @derive(Copy)
 priv enum PrefixMatch { NoMatch, NeedMore, Matched }
@@ -101,13 +105,15 @@ struct JsRegex {
     case_mask: [u8; 4],
 }
 
-/// Mutually exclusive per-language scanner state (C++ raw delimiter, YAML flow depth, or JS/TS).
+/// Mutually exclusive per-language scanner state (C++ raw delimiter, YAML flow depth, JS/TS, or
+/// Blood `${...}` interpolation stack: 35 bytes, align 1, 128 2-bit entries plus 16-bit overflow).
 @derive(Copy)
 enum ScanAux {
     None,
     CppRaw { delim: [u8; 16], len: u8 },
     Yaml { flow: [u8; 4] },
     Js { r: JsRegex },
+    priv Blood { depth: u8, over: [u8; 2], stack: [u8; 32] },
 }
 
 @derive(Copy)
@@ -165,6 +171,12 @@ priv fn scan_state_init() -> ScanState {
 @inline(always) priv fn is_in_tag(m: MarkupState) -> bool {
     m is MarkupState.Tag || m is MarkupState.OpenScript || m is MarkupState.OpenStyle
 }
+@inline(always) priv fn is_in_cdata(m: MarkupState) -> bool {
+    m is .Cdata | .CdataScript | .CdataStyle
+}
+@inline(always) priv fn is_in_raw_comment(m: MarkupState) -> bool {
+    m is .CommentScript | .CommentStyle
+}
 @inline priv fn is_tag_name_end(b: u8) -> bool { is_ws(b) || b == '\n' || b == '>' || b == '/' }
 @inline priv fn is_yaml_ready(n: YamlNode) -> bool { n is YamlNode.LineStart || n is YamlNode.Ready }
 @inline(always) @overflow(wrap) priv fn is_markup_tag_start(d: [u8], p: u64, end: u64) -> bool
@@ -172,6 +184,19 @@ priv fn scan_state_init() -> ScanState {
     let b: u8 = d[p]
     is_ascii_alpha(b) || b == '/' || b == '?'
         || (b == '!' && p + 1u64 < end && is_ascii_alpha(d[p + 1u64]))
+}
+
+/// Compares `d[p..end]` byte-for-byte against `pat`, returning `NeedMore` only while the prefix
+/// still matches.
+@inline(always) @overflow(wrap)
+priv fn match_prefix(d: [u8], p: u64, end: u64, pat: [u8]) -> PrefixMatch
+    requires p <= end && end <= d.len() {
+    let avail = end - p
+    let cmp = if avail < pat.len() { avail } else { pat.len() }
+    for i in 0..cmp {
+        if d[p + i] != pat[i] { return .NoMatch }
+    }
+    if avail < pat.len() { .NeedMore } else { .Matched }
 }
 
 /// Compares `d[p..end]` ASCII-case-insensitively against lowercase `name` plus a tag-name
@@ -1443,18 +1468,115 @@ priv fn Cursor.scan_js_fast(mut k: Cursor, d: [u8], lx: Lexer, st: ScanState, mu
     res
 }
 
+priv const HOLE_CAP: u8 = 128
+priv const HOLE_BRACE: u8 = 1
+priv const HOLE_DOUBLE: u8 = 2
+priv const HOLE_TRIPLE: u8 = 3
+
+@derive(Copy)
+priv enum RawPrefix { Rust, Blood }
+
+@inline(always)
+priv fn has_blood_hole(st: ScanState) -> bool {
+    st.aux is .Blood
+}
+
+/// Pushes a Blood `${...}` hole or nested `{` frame onto `ScanAux.Blood` (128 2-bit slots).
+/// Extra `{` braces spill into the saturating 16-bit `over` count; a `${` while full or
+/// overflowing returns `false` so the scanner stays in string mode.
 @inline @overflow(wrap)
-priv fn raw_hash_before(d: [u8], seg_lo: u64, line_lo: u64, start: u64, prev: u8, quote_at: u64) -> Option<u32> {
+priv fn push_blood_hole(mut st: ScanState, kind: u8) -> bool {
+    let (depth, over, stack): (u8, [u8; 2], [u8; 32]) = match st.aux {
+        .Blood { depth, over, stack } => (depth, over, stack),
+        _ => (0, [0; 2], [0; 32]),
+    }
+    let ov: u32 = over[0].to_u32() | (over[1].to_u32() << 8)
+    if depth >= HOLE_CAP || ov > 0 {
+        if kind != HOLE_BRACE { return false }
+        if ov < 65535 {
+            let nv = ov + 1
+            over[0] = (nv & 255).to_u8()
+            over[1] = (nv >> 8).to_u8()
+            st.aux = .Blood { depth, over, stack }
+        }
+        return true
+    }
+    let idx = (depth >> 2).to_u64()
+    let shift: u8 = (depth & 3) << 1
+    let mask: u8 = 3 << shift
+    stack[idx] = (stack[idx] & ~mask) | (kind << shift)
+    st.aux = .Blood { depth: depth + 1, over, stack }
+    true
+}
+
+/// Pops one frame on `}` inside a Blood `${...}` hole, returning the enclosing string mode when
+/// the brace ends a hole and clearing `st.aux` once the outermost hole closes.
+@inline @overflow(wrap)
+priv fn pop_blood_hole(mut st: ScanState) -> Option<StrMode> {
+    let .Blood { depth, over, stack } = st.aux else { return .None }
+    let ov: u32 = over[0].to_u32() | (over[1].to_u32() << 8)
+    if ov > 0 {
+        let nv = ov - 1
+        over[0] = (nv & 255).to_u8()
+        over[1] = (nv >> 8).to_u8()
+        st.aux = .Blood { depth, over, stack }
+        return .None
+    }
+    if depth == 0 { st.aux = .None; return .None }
+    let nd = depth - 1
+    let idx = (nd >> 2).to_u64()
+    let shift: u8 = (nd & 3) << 1
+    let kind = (stack[idx] >> shift) & 3
+    st.aux = if nd == 0 { .None } else { .Blood { depth: nd, over, stack } }
+    if kind == HOLE_DOUBLE { .Some(.Double) }
+    else if kind == HOLE_TRIPLE { .Some(.TripleDouble) }
+    else { .None }
+}
+
+/// Whether `d[pos]` (`pos >= seg_lo`) follows an unattached `r#` escaped-identifier prefix.
+@inline @overflow(wrap)
+priv fn is_escaped_ident_at(
+    d: [u8], seg_lo: u64, line_lo: u64, start: u64, prev: u8, pos: u64,
+) -> bool {
+    pos - seg_lo >= 2 && d[pos - 1] == '#' && d[pos - 2] == 'r'
+        && !ident_before(d, pos - 2, line_lo, start, prev)
+}
+
+/// Whether a Blood `"` at `quote_at` opens a non-interpolating `b"..."` or `c"..."` literal
+/// (excluding longer tags such as `xb"` and escaped-identifier tags such as `r#b"`).
+@inline @overflow(wrap)
+priv fn is_blood_plain_prefix(
+    d: [u8], seg_lo: u64, line_lo: u64, start: u64, prev: u8, quote_at: u64,
+) -> bool {
+    if quote_at <= seg_lo { return false }
+    let p = quote_at - 1
+    let c = d[p]
+    (c == 'b' || c == 'c')
+        && !ident_before(d, p, line_lo, start, prev)
+        && !is_escaped_ident_at(d, seg_lo, line_lo, start, prev, p)
+}
+
+@inline @overflow(wrap)
+priv fn cut_escaped_ident(d: [u8], seg_lo: u64, p: u64) -> u64 {
+    if p - seg_lo >= 2 && d[p - 1] == '#' && d[p - 2] == 'r' { p - 2 } else { p }
+}
+
+@inline @overflow(wrap)
+priv fn raw_hash_before(
+    d: [u8], seg_lo: u64, line_lo: u64, start: u64, prev: u8, quote_at: u64, kind: RawPrefix,
+) -> Option<u32> {
     let p: u64 = quote_at
     while p > seg_lo && d[p - 1u64] == 35u8 && quote_at - p < MAX_RAW_HASHES { p = p - 1u64 }
     if p <= seg_lo || d[p - 1u64] != 114u8 { return Option.None }
     let r: u64 = p - 1u64
     if ident_before(d, r, line_lo, start, prev) {
-        if r <= line_lo { return Option.None }
+        if kind is .Blood || r <= line_lo { return .None }
         let pr: u8 = d[r - 1u64]
         if !((pr == 98u8 || pr == 99u8) && !ident_before(d, r - 1u64, line_lo, start, prev)) {
             return Option.None
         }
+    } else if kind is .Blood && is_escaped_ident_at(d, seg_lo, line_lo, start, prev, r) {
+        return .None
     }
     Option.Some((quote_at - p).to_u32())
 }
@@ -1552,16 +1674,20 @@ priv fn try_close_special(d: [u8], hit: u64, start: u64, end: u64, partial: bool
 priv fn partial_prefix_cut(d: [u8], seg_lo: u64, end: u64, spec: LangSpec) -> u64 requires seg_lo <= end && end <= d.len {
     if end <= seg_lo { return end }
     if has_flag(spec, F_RAW_H) {
+        let blood = has_flag(spec, F_BLOOD_STR)
         let p: u64 = end
         while p > seg_lo && d[p - 1u64] == 35u8 && end - p < MAX_RAW_HASHES { p = p - 1u64 }
         if p > seg_lo && d[p - 1u64] == 114u8 {
             p = p - 1u64
+            if blood { return cut_escaped_ident(d, seg_lo, p) }
             if p > seg_lo && (d[p - 1u64] == 98u8 || d[p - 1u64] == 99u8) { p = p - 1u64 }
             return p
         }
         if p == end {
             let last: u8 = d[end - 1u64]
-            if last == 98u8 || last == 99u8 { return end - 1u64 }
+            if last == 'b' || last == 'c' {
+                return if blood { cut_escaped_ident(d, seg_lo, end - 1) } else { end - 1 }
+            }
         }
         return end
     }
@@ -1604,9 +1730,9 @@ struct Lexer {
 
 /// The bytes the code scanner stops at besides `\0`, `\n` and the comment lead, fixed per chunk so
 /// each token search is one branch: both quotes (`Quotes`), plus `\` (`QuotesEsc`), a backtick
-/// (`Ticks`) or Lua's `[` (`Lua`); HTML/XML tags vs text (`Markup`); a block opener unlike the lead
-/// with both quotes (`Opener`) or `"` and `\` (`OpenerDoubleEsc`); `"` alone (`Double`); or
-/// nothing more (`Lead`).
+/// (`Ticks`) or Lua's `[` (`Lua`); HTML/XML tags, CDATA, or text (`Markup`); a block opener
+/// unlike the lead with both quotes (`Opener`) or `"` and `\` (`OpenerDoubleEsc`); `"` alone
+/// (`Double`); or nothing more (`Lead`).
 @derive(Copy)
 priv enum Stops { Quotes, QuotesEsc, Ticks, Lua, Markup, Opener, OpenerDoubleEsc, Double, Lead }
 
@@ -1647,7 +1773,10 @@ priv enum Stops { Quotes, QuotesEsc, Ticks, Lua, Markup, Opener, OpenerDoubleEsc
         Stops.QuotesEsc => find_nn4(d, from, end, c, 34u8, 39u8, 92u8),
         Stops.Ticks => find_nn4(d, from, end, c, 34u8, 39u8, 96u8),
         Stops.Lua => find_nn4(d, from, end, c, 34u8, 39u8, 91u8),
-        Stops.Markup => if is_in_tag(markup) { find_nn3(d, from, end, 62u8, 34u8, 39u8) } else { find_nn1(d, from, end, 60u8) },
+        .Markup => if is_in_tag(markup) { find_nn3(d, from, end, '>', '"', '\'') }
+            else if is_in_cdata(markup) { find_nn1(d, from, end, ']') }
+            else if is_in_raw_comment(markup) { find_nn2(d, from, end, '-', '<') }
+            else { find_nn1(d, from, end, '<') },
         Stops.Opener => find_nn4(d, from, end, c, lx.open, 34u8, 39u8),
         Stops.OpenerDoubleEsc => find_nn4(d, from, end, c, lx.open, 34u8, 92u8),
         Stops.Double => find_nn2(d, from, end, c, 34u8),
@@ -1751,9 +1880,17 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
     // stays in registers.
     let prev: u8 = k.prev
     if has_flag(lx.spec, F_RAW_H) {
-        if raw_hash_before(d, k.seg_lo, k.line_lo, lx.start, prev, hit) is Option.Some(nh) {
+        let blood = has_flag(lx.spec, F_BLOOD_STR)
+        let kind: RawPrefix = if blood { .Blood } else { .Rust }
+        if raw_hash_before(d, k.seg_lo, k.line_lo, lx.start, prev, hit, kind) is .Some(nh) {
             k.line = LineKind.Code; k.phase = Phase.Str { mode: StrMode.RawHash }; k.raw_hashes = nh; k.i = hit + 1u64
             return Step.Go
+        }
+        if blood && is_blood_plain_prefix(d, k.seg_lo, k.line_lo, lx.start, prev, hit) {
+            k.line = .Code
+            k.phase = .Str { mode: .DoublePlain }
+            k.i = hit + 1
+            return .Go
         }
     }
     if has_flag(lx.spec, F_SWIFT_RAW) {
@@ -1872,7 +2009,8 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
     mut k: Cursor, d: [u8], lx: Lexer, mode: StrMode, mut st: ScanState,
 ) -> Step {
     let (q, esc, triple, no_nl): (u8, bool, bool, bool) = match mode {
-        StrMode.Double => (34u8, !has_flag(lx.spec, F_DQ_RAW), false, has_flag(lx.spec, F_STR_NO_NL)),
+        .Double | .DoublePlain =>
+            ('"', !has_flag(lx.spec, F_DQ_RAW), false, has_flag(lx.spec, F_STR_NO_NL)),
         StrMode.Single => (39u8, !has_flag(lx.spec, F_SQ_RAW), false, has_flag(lx.spec, F_STR_NO_NL)),
         StrMode.Backtick => (96u8, !has_flag(lx.spec, F_BT_RAW), false, false),
         StrMode.TripleDouble => (34u8, !has_flag(lx.spec, F_DQ_RAW), true, false),
@@ -1882,11 +2020,13 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
         _ => (34u8, false, false, false),
     }
     let tmpl = (mode is .Backtick) && has_flag(lx.spec, F_JS_REGEX)
+    let blood_interp = (mode is .Double | .TripleDouble) && has_flag(lx.spec, F_BLOOD_STR)
+    let dollar = tmpl || blood_interp
     let end: u64 = lx.end
     while k.i < end {
         if k.line is LineKind.Start { k.line = LineKind.Blank }
         let hit = if !esc { find_nn1(d, k.i, end, q) }
-            else if tmpl { find_nn3(d, k.i, end, q, 92, 36) }
+            else if dollar { find_nn3(d, k.i, end, q, '\\', '$') }
             else { find_nn2(d, k.i, end, q, 92) }
         if !(k.line is LineKind.Code) && has_non_ws(d, k.i, hit) { k.line = LineKind.Code }
         if hit >= end { k.i = end; return Step.Stop }
@@ -1911,19 +2051,27 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
             else { k.i = hit + 2 }
             continue
         }
-        if tmpl && hb == 36 {
+        if dollar && hb == '$' {
             if need_defer(lx.partial, hit, lx.start, end, 2) { k.i = hit; return .Stop }
             k.line = .Code
             if hit + 1 >= end { k.i = end; return .Stop }
             let nb = d[hit + 1]
             if nb == 0 { return .Binary }
-            if nb == 123 && rx_push_template(mut st) {
-                k.phase = .Code
-                k.i = hit + 2
-                k.seg_lo = k.i
-                return .Go
+            if blood_interp && nb == '$' { k.i = hit + 2; continue }
+            if nb == '{' {
+                let pushed = if blood_interp {
+                    push_blood_hole(mut st, if triple { HOLE_TRIPLE } else { HOLE_DOUBLE })
+                } else {
+                    rx_push_template(mut st)
+                }
+                if pushed {
+                    k.phase = .Code
+                    k.i = hit + 2
+                    k.seg_lo = k.i
+                    return .Go
+                }
             }
-            k.i = hit + (if nb == 123 { 2 } else { 1 })
+            k.i = hit + (if nb == '{' { 2 } else { 1 })
             continue
         }
         if triple {
@@ -1956,6 +2104,47 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
     Step.Stop
 }
 
+/// Scans inside a Blood `${...}` interpolation hole (Blood forbids comments inside holes, so only
+/// literals and `{`/`}` change state) until a string opens, a hole closes, or the chunk ends.
+@inline @overflow(wrap)
+priv fn Cursor.in_blood_hole(mut k: Cursor, d: [u8], lx: Lexer, mut st: ScanState) -> Step {
+    let end = lx.end
+    while k.i < end {
+        if k.line is .Start { k.line = .Blank }
+        let hit = find_nn4(d, k.i, end, '"', '\'', '{', '}')
+        if hit >= end {
+            let cut = if lx.partial {
+                lx.cut_before(d, k.seg_lo, end, MAX_RAW_HASHES + 4)
+            } else { end }
+            if !(k.line is .Code) && cut > k.i && has_non_ws(d, k.i, cut) { k.line = .Code }
+            k.i = cut
+            return .Stop
+        }
+        if !(k.line is .Code) && hit > k.i && has_non_ws(d, k.i, hit) { k.line = .Code }
+        let b = d[hit]
+        if b == 0 { return .Binary }
+        if b == '\n' { k.newline(hit); continue }
+        if b == '"' { return k.open_double(d, lx, hit, mut st) }
+        if b == '\'' {
+            if need_defer(lx.partial, hit, lx.start, end, 13) { k.i = hit; return .Stop }
+            k.line = .Code
+            k.i = skip_char(d, hit, end)
+            k.seg_lo = k.i
+            continue
+        }
+        k.line = .Code
+        k.i = hit + 1
+        k.seg_lo = k.i
+        if b == '{' {
+            let _ = push_blood_hole(mut st, HOLE_BRACE)
+        } else if pop_blood_hole(mut st) is .Some(mode) {
+            k.phase = .Str { mode }
+            return .Go
+        }
+    }
+    .Stop
+}
+
 /// Starts a line in code: skips leading whitespace, counts a blank line, and opens a comment that
 /// begins the line. `Pass` marks the line as code for `in_code` to scan from its first token.
 @inline @overflow(wrap) priv fn Cursor.line_start(mut k: Cursor, d: [u8], lx: Lexer) -> Step {
@@ -1986,6 +2175,27 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
     Step.Pass
 }
 
+/// Opens an XML `<![CDATA[` section at `hit` (where `d[hit..hit+2] == "<!"`), preserving whether
+/// it started in `Text`, `RawScript`, or `RawStyle`.
+@inline @overflow(wrap)
+priv fn Cursor.open_cdata(mut k: Cursor, d: [u8], lx: Lexer, hit: u64) -> Step
+    requires hit + 1 < lx.end && lx.end <= d.len() {
+    match match_prefix(d, hit + 2, lx.end, b"[CDATA[") {
+        .NeedMore => if lx.partial { k.i = hit; .Stop } else { .Pass },
+        .Matched => {
+            k.markup = match k.markup {
+                .RawScript => .CdataScript,
+                .RawStyle => .CdataStyle,
+                _ => .Cdata,
+            }
+            k.line = .Code
+            k.i = hit + 9
+            .Go
+        },
+        .NoMatch => .Pass,
+    }
+}
+
 /// Updates markup tag and `<script>`/`<style>` raw-text state at `d[hit]` (already past `open_block`).
 @inline @overflow(wrap)
 priv fn Cursor.step_markup(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, b: u8) -> Step
@@ -1998,6 +2208,10 @@ priv fn Cursor.step_markup(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, b: u8) -
             let nb: u8 = d[hit + 1u64]
             // Defer only while `<!` lacks its next byte, keeping lookahead chunk-safe even with non-HTML block styles.
             if nb == '!' && hit + 2u64 >= end && lx.partial { k.i = hit; return Step.Stop }
+            if nb == '!' && has_flag(lx.spec, F_CDATA) {
+                let s = k.open_cdata(d, lx, hit)
+                if !(s is .Pass) { return s }
+            }
             if (nb | 32u8) == 's' {
                 match match_raw_tag(d, hit + 1u64, end) {
                     RawTagMatch.NeedMore => if lx.partial { k.i = hit; return Step.Stop },
@@ -2010,10 +2224,26 @@ priv fn Cursor.step_markup(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, b: u8) -
         }
         k.line = LineKind.Code; k.i = hit + 1u64; return Step.Go
     }
-    if b == '<' && (k.markup is MarkupState.RawScript || k.markup is MarkupState.RawStyle) {
-        let is_script: bool = k.markup is MarkupState.RawScript
+    if b == '<' && (k.markup is .RawScript | .RawStyle | .CommentScript | .CommentStyle) {
+        let is_script = k.markup is .RawScript | .CommentScript
         if hit + 1u64 >= end {
             if lx.partial { k.i = hit; return Step.Stop }
+        } else if d[hit + 1] == '!' && has_flag(lx.spec, F_CDATA)
+            && !is_in_raw_comment(k.markup) {
+            // Suppress `<![CDATA[` inside `<!-- ... -->` while still letting `</script>`/`</style>`
+            // end raw-text mode for unclosed `<!--` inside inline SVG scripts.
+            match match_prefix(d, hit + 2, end, b"--") {
+                .NeedMore => if lx.partial { k.i = hit; return .Stop },
+                .Matched => {
+                    k.markup = if is_script { .CommentScript } else { .CommentStyle }
+                    k.line = .Code
+                    k.i = hit + 4
+                    return .Go
+                },
+                .NoMatch => {},
+            }
+            let s = k.open_cdata(d, lx, hit)
+            if !(s is .Pass) { return s }
         } else if d[hit + 1u64] == '/' {
             let name: [u8] = if is_script { b"script" } else { b"style" }
             match match_tag_name(d, hit + 2u64, end, name) {
@@ -2025,6 +2255,40 @@ priv fn Cursor.step_markup(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, b: u8) -
             }
         }
         k.line = LineKind.Code; k.i = hit + 1u64; return Step.Go
+    }
+    if b == '-' && is_in_raw_comment(k.markup) {
+        match match_prefix(d, hit, end, b"-->") {
+            .NeedMore => if lx.partial { k.i = hit; return .Stop },
+            .Matched => {
+                k.markup = if k.markup is .CommentScript { .RawScript } else { .RawStyle }
+                k.line = .Code
+                k.i = hit + 3
+                return .Go
+            },
+            .NoMatch => {},
+        }
+        k.line = .Code
+        k.i = hit + 1
+        return .Go
+    }
+    if b == ']' && is_in_cdata(k.markup) {
+        match match_prefix(d, hit, end, b"]]>") {
+            .NeedMore => if lx.partial { k.i = hit; return .Stop },
+            .Matched => {
+                k.markup = match k.markup {
+                    .CdataScript => .RawScript,
+                    .CdataStyle => .RawStyle,
+                    _ => .Text,
+                }
+                k.line = .Code
+                k.i = hit + 3
+                return .Go
+            },
+            .NoMatch => {},
+        }
+        k.line = .Code
+        k.i = hit + 1
+        return .Go
     }
     if b == '>' && is_in_tag(k.markup) {
         k.markup = if byte_before(d, hit, k.line_lo, lx.start, k.prev) == '/' {
@@ -2333,6 +2597,8 @@ priv fn Cursor.scan_code_fast(
     let (has_dq, has_sq): (bool, bool) = ((flags & (F_DQ | F_DQ_RAW)) == F_DQ, (flags & (F_SQ | F_SQ_NO_IDENT)) == F_SQ)
     let (has_char, has_bt, sq_esc, bt_esc): (bool, bool, bool, bool) = ((flags & F_CHAR) != 0u32, (flags & F_BT) != 0u32, (flags & F_SQ_RAW) == 0u32, (flags & F_BT_RAW) == 0u32)
     let (has_raw_h, has_triple, has_nest): (bool, bool, bool) = ((flags & F_RAW_H) != 0u32, (flags & F_TRIPLE) != 0u32, (flags & F_NEST) != 0u32)
+    let has_blood = (flags & F_BLOOD_STR) != 0
+    let raw_kind: RawPrefix = if has_blood { .Blood } else { .Rust }
     let (t, ret, next_phase, next_rh): (Tallies, Step, Phase, u32) = (Tallies.of(k), Step.Pass, Phase.Code, k.raw_hashes)
     while i <= lim {
         let (v0, v1) = (std.simd.u8x32.load(d, i), std.simd.u8x32.load(d, i + 32u64))
@@ -2417,9 +2683,13 @@ priv fn Cursor.scan_code_fast(
                 }
                 i = hit; stop = true; break
             }
+            let plain_dq = false
             let (try_str, esc): (bool, bool) = if b == 34u8 && has_dq {
                 if has_raw_h && hit > t.seg_lo && (d[hit - 1u64] == 35u8 || d[hit - 1u64] == 114u8) {
-                    if raw_hash_before(d, t.seg_lo, t.line_lo, lx.start, t.prev, hit) is Option.Some(nh) {
+                    let rh_opt = raw_hash_before(
+                        d, t.seg_lo, t.line_lo, lx.start, t.prev, hit, raw_kind,
+                    )
+                    if rh_opt is .Some(nh) {
                         t.line = 3u8
                         if nh == 1u32 {
                             let rp: u64 = hit + 1u64
@@ -2434,10 +2704,17 @@ priv fn Cursor.scan_code_fast(
                         i = hit + 1u64; next_phase = Phase.Str { mode: StrMode.RawHash }; next_rh = nh; ret = Step.Go; stop = true; break
                     }
                 }
-                if has_triple && (flags & (F_SWIFT_RAW | F_CPP_RAW)) == 0u32 && hit + 2u64 < end && d[hit + 1u64] == 34u8 && d[hit + 2u64] == 34u8 {
+                if has_blood
+                    && is_blood_plain_prefix(d, t.seg_lo, t.line_lo, lx.start, t.prev, hit) {
+                    plain_dq = true
+                } else if has_triple && (flags & (F_SWIFT_RAW | F_CPP_RAW)) == 0
+                    && hit + 2 < end && d[hit + 1] == '"' && d[hit + 2] == '"' {
                     t.line = 3u8; i = hit + 3u64; next_phase = Phase.Str { mode: StrMode.TripleDouble }; ret = Step.Go; stop = true; break
                 }
-                ((flags & F_SWIFT_RAW) == 0u32 && ((flags & F_CPP_RAW) == 0u32 || hit <= t.seg_lo || d[hit - 1u64] != 82u8) && (!has_triple || hit + 2u64 < end), true)
+                let ok_dq = plain_dq || ((flags & F_SWIFT_RAW) == 0
+                    && ((flags & F_CPP_RAW) == 0 || hit <= t.seg_lo || d[hit - 1] != 'R')
+                    && (!has_triple || hit + 2 < end))
+                (ok_dq, true)
             } else if b == 39u8 && has_sq {
                 if has_triple && hit + 2u64 < end && d[hit + 1u64] == 39u8 && d[hit + 2u64] == 39u8 {
                     t.line = 3u8; i = hit + 3u64; next_phase = Phase.Str { mode: StrMode.TripleSingle }; ret = Step.Go; stop = true; break
@@ -2446,11 +2723,17 @@ priv fn Cursor.scan_code_fast(
             } else if b == 96u8 && has_bt { (true, bt_esc) } else { (false, false) }
             if try_str {
                 t.line = 3u8
+                let interp = has_blood && b == '"' && !plain_dq
+                let smode: StrMode = if plain_dq { .DoublePlain } else { str_mode_of_quote(b) }
                 let qp: u64 = 0u64
                 if tz + 1u64 < 64u64 {
                     let mq: u64 = eq_mask64(v0, v1, std.simd.u8x32.splat(b))
                     let me: u64 = if esc { eq_mask64(v0, v1, std.simd.u8x32.splat(92u8)) } else { 0u64 }
-                    let (all_s, sp, closed, hit_nl): (u64, u64, u64, bool) = (mq | me | m_nl, tz + 1u64, 0u64, false)
+                    let md: u64 = if interp {
+                        eq_mask64(v0, v1, std.simd.u8x32.splat('$'))
+                    } else { 0 }
+                    let (all_s, sp, closed, hit_nl): (u64, u64, u64, bool) =
+                        (mq | me | md | m_nl, tz + 1, 0, false)
                     while sp < 64u64 {
                         let sm: u64 = all_s & (~0u64 << sp)
                         if sm == 0u64 { break }
@@ -2462,15 +2745,44 @@ priv fn Cursor.scan_code_fast(
                             qp = i + 65
                             break
                         }
+                        if interp && ((md >> stz) & 1) != 0 && nx < end {
+                            let nb = d[nx]
+                            if nb == '$' {
+                                if stz < 63 { sp = stz + 2; continue }
+                                qp = i + 65
+                                break
+                            }
+                            if nb == '{' {
+                                // Skip flat, single-line, literal-free `${...}` holes inline.
+                                let tail_from = if stz + 2 < 64 {
+                                    let mrc = eq_mask64(v0, v1, std.simd.u8x32.splat('}'))
+                                    let mlc = eq_mask64(v0, v1, std.simd.u8x32.splat('{'))
+                                    let hm = (mrc | mlc | m_tok | m_nl) >> (stz + 2)
+                                    if hm != 0 {
+                                        let htz = stz + 2 + hm.trailing_zeros()
+                                        if ((mrc >> htz) & 1) != 0 { sp = htz + 1; continue }
+                                        end
+                                    } else { i + 64 }
+                                } else { nx + 1 }
+                                if tail_from < end {
+                                    let he = find_nn4(d, tail_from, end, '"', '\'', '{', '}')
+                                    if he < end && d[he] == '}' { qp = he + 1; break }
+                                }
+                            } else if nb != 0 { sp = stz + 1; continue }
+                        }
                         qp = i + stz; hit_nl = true; break
                     }
                     if closed > 0u64 { pos = closed; t.seg_lo = i + pos; rem = if pos < 64u64 { m_tok & (~0u64 << pos) } else { 0u64 }; continue }
-                    if hit_nl { i = qp; next_phase = Phase.Str { mode: str_mode_of_quote(b) }; ret = Step.Go; stop = true; break }
+                    if hit_nl {
+                        i = qp; next_phase = .Str { mode: smode }; ret = .Go; stop = true; break
+                    }
                 }
                 if qp == 0u64 { qp = i + 64u64 }
                 let qclosed: bool = false
                 while qp < end {
-                    let qh: u64 = if esc { find_nn2(d, qp, end, b, 92u8) } else { find_nn1(d, qp, end, b) }
+                    let qh = if !esc { find_nn1(d, qp, end, b) }
+                        else if interp { find_nn3(d, qp, end, b, '\\', '$') }
+                        else { find_nn2(d, qp, end, b, '\\') }
                     if qh >= end { qp = end; break }
                     let qb: u8 = d[qh]
                     if qb == b { i = qh + 1u64; t.seg_lo = i; qclosed = true; break }
@@ -2479,10 +2791,18 @@ priv fn Cursor.scan_code_fast(
                         qp = qh + 2
                         continue
                     }
+                    if interp && qb == '$' && qh + 1 < end {
+                        let nb = d[qh + 1]
+                        if nb == '$' { qp = qh + 2; continue }
+                        if nb == '{' {
+                            let he = find_nn4(d, qh + 2, end, '"', '\'', '{', '}')
+                            if he < end && d[he] == '}' { qp = he + 1; continue }
+                        } else if nb != 0 { qp = qh + 1; continue }
+                    }
                     qp = qh; break
                 }
                 if qclosed { jumped = true; break }
-                i = qp; next_phase = Phase.Str { mode: str_mode_of_quote(b) }; ret = Step.Go; stop = true; break
+                i = qp; next_phase = .Str { mode: smode }; ret = .Go; stop = true; break
             }
             i = hit; stop = true; break
         }
@@ -2613,6 +2933,10 @@ priv fn Cursor.scan_markup_fast(mut k: Cursor, d: [u8], lx: Lexer) -> Step requi
                         k.phase = Phase.Block { depth: 1u32 }; k.i = cp; return Step.Go
                     }
                     if hit + 2u64 >= end && partial { k.i = hit; return Step.Stop }
+                    if has_flag(lx.spec, F_CDATA) && hit + 2 < end && d[hit + 2] == '[' {
+                        k.i = hit
+                        return .Pass
+                    }
                 } else if (nb | 32u8) == 115u8 {
                     match match_raw_tag(d, hit + 1u64, end) {
                         RawTagMatch.NeedMore => if partial { k.i = hit; return Step.Stop },
@@ -2624,6 +2948,11 @@ priv fn Cursor.scan_markup_fast(mut k: Cursor, d: [u8], lx: Lexer) -> Step requi
                 if is_markup_tag_start(d, hit + 1u64, end) { k.markup = MarkupState.Tag }
                 k.line = LineKind.Code; i = hit + 1u64
             } else {
+                if nb == '!' && has_flag(lx.spec, F_CDATA)
+                    && (hit + 2 >= end || d[hit + 2] == '[' || d[hit + 2] == '-') {
+                    k.i = hit
+                    return .Pass
+                }
                 if nb == 47u8 {
                     let name: [u8] = if k.markup is MarkupState.RawScript { b"script" } else { b"style" }
                     match match_tag_name(d, hit + 2u64, end, name) {
@@ -2696,6 +3025,7 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
         code: 0u64, comments: 0u64, blanks: 0u64,
     }
     let is_js_re: bool = has_flag(spec, F_JS_REGEX)
+    let is_blood_str = has_flag(spec, F_BLOOD_STR)
     let is_plain: bool = lx.lead == 0u8
     let is_yaml_fast: bool = has_flag(spec, F_QUOTE_YAML)
     let is_fast_code: bool = !is_plain && !is_yaml_fast && !is_js_re
@@ -2718,7 +3048,9 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
     while k.i < end {
         let phase: Phase = k.phase
         let step: Step = if phase is Phase.Code {
-            if is_plain && k.i + 64u64 <= end {
+            if is_blood_str && has_blood_hole(st) {
+                k.in_blood_hole(d, lx, mut st)
+            } else if is_plain && k.i + 64 <= end {
                 k.scan_plain_fast(d, end)
             } else {
                 let fs: Step = if is_fast_code && k.i + 64u64 <= code_fast_end {
@@ -2727,7 +3059,8 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
                     k.scan_js_entry(d, lx, mut st)
                 } else if is_yaml_fast {
                     k.scan_yaml_fast(d, lx, mut st)
-                } else if is_markup_fast {
+                } else if is_markup_fast && !is_in_cdata(k.markup)
+                    && !is_in_raw_comment(k.markup) {
                     k.scan_markup_fast(d, lx)
                 } else {
                     Step.Pass
@@ -2788,7 +3121,7 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
         if !(k.line is LineKind.Start) && k.i > start { k.prev = d[k.i - 1u64] }
     } else {
         st.ident_len = 0u8
-        if is_js_re || is_yaml_fast { st.aux = .None }
+        if is_js_re || is_yaml_fast || is_blood_str { st.aux = .None }
         if !(k.line is LineKind.Start) { k.tally(); k.phase = Phase.Code; k.prev = ' ' }
         k.markup = .Text
         k.yaml_node = .LineStart

@@ -38,11 +38,36 @@ function linToSrgbByte(c) {
   return Math.min(255, Math.max(0, Math.round(255 * s)))
 }
 
-function decodePremulColor(data, off) {
+function decodePremulRgba(data, off) {
   const rawA = decodeHalf(data.getUint16(off + 6, true))
-  if (!(rawA > 0) || !Number.isFinite(rawA)) return 'transparent'
-  const a = Math.min(1, rawA)
-  return `rgba(${linToSrgbByte(decodeHalf(data.getUint16(off, true)) / rawA)},${linToSrgbByte(decodeHalf(data.getUint16(off + 2, true)) / rawA)},${linToSrgbByte(decodeHalf(data.getUint16(off + 4, true)) / rawA)},${a})`
+  if (!(rawA > 0) || !Number.isFinite(rawA)) return null
+  return [
+    linToSrgbByte(decodeHalf(data.getUint16(off, true)) / rawA),
+    linToSrgbByte(decodeHalf(data.getUint16(off + 2, true)) / rawA),
+    linToSrgbByte(decodeHalf(data.getUint16(off + 4, true)) / rawA),
+    Math.min(1, rawA),
+  ]
+}
+
+function formatRgba(c, a = c[3]) {
+  return `rgba(${c[0]},${c[1]},${c[2]},${a})`
+}
+
+function decodePremulColor(data, off) {
+  const c = decodePremulRgba(data, off)
+  return c ? formatRgba(c) : 'transparent'
+}
+
+// Canvas 2D interpolates gradient stops in non-premultiplied sRGB, so a transparent stop must
+// carry the other stop's RGB instead of rgba(0,0,0,0) to avoid fading through grey.
+function decodeGradientStops(data, off0, off1) {
+  const c0 = decodePremulRgba(data, off0)
+  const c1 = decodePremulRgba(data, off1)
+  if (!c0 && !c1) return ['transparent', 'transparent']
+  return [
+    c0 ? formatRgba(c0) : formatRgba(c1, 0),
+    c1 ? formatRgba(c1) : formatRgba(c0, 0),
+  ]
 }
 
 function finiteNonNeg(v) {
@@ -431,8 +456,9 @@ function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, s
         const g = vertical
           ? ctx.createLinearGradient(x, y, x, y + h)
           : ctx.createLinearGradient(x, y, x + w, y)
-        g.addColorStop(0, color(p + QUAD.fill))
-        g.addColorStop(1, color(p + QUAD.secondInk))
+        const [stop0, stop1] = decodeGradientStops(data, p + QUAD.fill, p + QUAD.secondInk)
+        g.addColorStop(0, stop0)
+        g.addColorStop(1, stop1)
         ctx.fillStyle = g
         const rimAlpha = Math.min(1, finiteNonNeg(half(p + QUAD.shadow + 2)))
         if (border > 0 && rimAlpha > 0.001) strokeStyle = `rgba(255,255,255,${rimAlpha})`
