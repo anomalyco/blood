@@ -659,16 +659,28 @@ priv fn finish_single_retire(mut db: Database, mut st: Statement, is_point: bool
     true
 }
 
+@inline(always)
+priv fn finish_ac_unlock_result(mut db: Database, mut st: Statement) -> FastStep needs { std.sys.Fs } {
+    clear_pager_err(mut db.session.pager)
+    if db.session.pager.phase is .Poisoned {
+        db.session.pager.lock_exclusive_mode = false
+        st.state = .Spent
+        signal_poison(mut db)
+        return .Failed(Error.Io)
+    }
+    .Done(.CheckBump)
+}
+
 @inline
-priv fn finish_single_rollback_ac(mut db: Database, mut st: Statement) -> bool needs { std.sys.Fs } {
+priv fn finish_single_ac(mut db: Database, mut st: Statement) -> bool needs { std.sys.Fs } {
     let is_point = st.state is .Pull && st.plan.body is .Point
     let p = db.session.pager
     if (!is_point && !(st.state is .SingleRow | .BoundRow)) || !p.fast_paths || p.phase is .Poisoned || p.tx_write_lock || !p.read_lock_held {
         return false
     }
-    if st.frame.len() != 0 || st.reading.len() != 0 || db.session.frame_owner == st.serial { return false }
+    if st.eager_done || st.frame.len() != 0 || st.reading.len() != 0 || db.session.frame_owner == st.serial { return false }
     if !finish_single_retire(mut db, mut st, is_point, false) { return false }
-    release_rollback_main_lock(mut db.session.pager, false)
+    release_read_lock(mut db.session.pager)
     true
 }
 
@@ -834,17 +846,136 @@ priv fn try_finish_single_fast(mut db: Database, mut st: Statement) -> FastStep 
         clear_pager_err(mut db.session.pager)
         return .Done(.FastSlow)
     }
-    if !in_tx && pinned_rollback_read(db.session.pager) &&
-        finish_single_rollback_ac(mut db, mut st) {
-        clear_pager_err(mut db.session.pager)
-        if db.session.pager.phase is .Poisoned {
-            st.state = .Spent
-            signal_poison(mut db)
-            return .Failed(Error.Io)
-        }
-        return .Done(.CheckBump)
+    if !in_tx && (pinned_rollback_read(db.session.pager) ||
+        (db.session.pager.lease.guard is .Live && !db.shm.is_empty_linear())) &&
+        finish_single_ac(mut db, mut st) {
+        return finish_ac_unlock_result(mut db, mut st)
     }
     .Slow { skip_fast_dml: false }
+}
+
+@derive(Copy)
+priv enum WalAcRefresh { Changed, NeedAdmit }
+
+@inline
+priv fn wal_ac_clear_stmt(mut s: Session, mut st: Statement) {
+    if !(st.state is .SingleRow | .BoundRow) &&
+        (st.reading.len() != 0 || s.frame_owner == st.serial || st.frame.len() == 1) {
+        stop_stmt_read(mut s, mut st)
+    }
+    if st.state is .SingleRow { clear_owned_val(mut st.single) }
+    if st.cells.len() != 0 { st.cells.clear() }
+    st.clock = .None
+    st.eager_done = false
+}
+
+@cold
+priv fn wal_ac_fail(mut db: Database, mut st: Statement, e: Error) -> FastStep needs { std.sys.Fs } {
+    wal_ac_clear_stmt(mut db.session, mut st)
+    st.failed_ext = if e is .Constraint { db.session.pager.err_ext } else { 0i32 }
+    st.state = .Failed(e)
+    release_session_locks(mut db.session)
+    signal_poison(mut db)
+    .Failed(e)
+}
+
+@cold
+priv fn wal_ac_refresh_slow(mut db: Database, mut st: Statement, access: Access, reason: WalAcRefresh) -> FastStep needs { std.sys.Fs } {
+    let res = try refresh_session_state(mut db.session, access, reason is .Changed)
+    if res is .Err(e) { return wal_ac_fail(mut db, mut st, e) }
+    release_session_locks(mut db.session)
+    .Slow { skip_fast_dml: false }
+}
+
+@cold
+priv fn wal_ac_promote_read(mut s: Session, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+    promote_read(mut s, mut st)?
+}
+
+/// Pin a live WAL read mark on an idle autocommit session and run a prepared
+/// .Single or .Point read directly via start_single / start_point, bypassing
+/// step_owned_in and step_checked while keeping a single read-mark pin even on
+/// cold pages or WAL-frame misses.
+/// Caller precondition: !in_transaction(db.session.pager), st.state is .Ready,
+/// !st.plan.writes, and st.plan.body is .Single | .Point.
+@inline(never)
+priv fn try_step_wal_ac_point(mut db: Database, mut st: Statement) -> FastStep needs { std.sys.Fs } {
+    if st.plan.uses_clock || (st.cells.len() | st.reading.len() | st.frame.len()) != 0 ||
+        db.session.frame_owner == st.serial {
+        return .Slow { skip_fast_dml: false }
+    }
+    if (db.active_serial | db.active_readers.to_u64() | db.active_writer) != 0 ||
+        session_has_active(db.session) {
+        return .Slow { skip_fast_dml: false }
+    }
+    let access = db.session.pager.lease.access
+    if !(access is .Reader || access is .SharedWriter) ||
+        !(db.session.pager.lease.guard is .Live) ||
+        db.session.pager.phase is .Poisoned ||
+        db.session.pager.tx_write_lock || db.session.pager.read_lock_held ||
+        db.session.pager.proof is .Needed ||
+        db.session.pager.files.main is .None || db.session.pager.files.shm is .None ||
+        db.shm.is_empty_linear() {
+        return .Slow { skip_fast_dml: false }
+    }
+    if st.plan.stamp != schema_stamp(db.session) || !catalog_current(db.session) || db.session.reading.len() != 0 {
+        return .Slow { skip_fast_dml: false }
+    }
+    clear_pager_err(mut db.session.pager)
+    let saved_real_clock = db.session.pager.real_clock
+    db.session.pager.real_clock = false
+    db.session.pager.stepped = true
+    defer {
+        db.session.pager.real_clock = saved_real_clock
+        db.session.pager.stepped = false
+    }
+    let changed = match (try refresh_pager_in(mut db.session.pager, db.shm.view_linear())) {
+        .Ok(c) => c,
+        .Err(e) => return wal_ac_fail(mut db, mut st, e),
+    }
+    if changed { return wal_ac_refresh_slow(mut db, mut st, access, .Changed) }
+    if db.session.pager.proof is .Needed { return wal_ac_refresh_slow(mut db, mut st, access, .NeedAdmit) }
+    if !(db.session.pager.lease.guard is .Live) || !db.session.pager.read_lock_held {
+        release_session_locks(mut db.session)
+        return .Slow { skip_fast_dml: false }
+    }
+    let ran: Result<Option<StepResult>, Error> = try {
+        fts_flush(mut db.session)?
+        if st.plan.page_access { ss_page_access(mut db.session) }
+        match st.plan.body {
+            .Single(fast) => start_single(mut db.session, fast, st.values.view_of(), mut st.single, mut st.state)?,
+            .Point(pt) => start_point(mut db.session, pt.view(), st.values.view_of(), mut st.cells, mut st.state)?,
+            _ => fail Error.Corrupt,
+        }
+    }
+    let direct = match ran {
+        .Ok(d) => d,
+        .Err(e) => return wal_ac_fail(mut db, mut st, e),
+    }
+    let row = match direct {
+        .Some(r) => r,
+        .None => match (try wal_ac_promote_read(mut db.session, mut st)) {
+            .Ok(r) => r,
+            .Err(e) => return wal_ac_fail(mut db, mut st, e),
+        },
+    }
+    if db.session.pager.phase is .Poisoned { return wal_ac_fail(mut db, mut st, Error.Io) }
+    if row is .Row {
+        let width = if st.state is .BoundRow | .SingleRow { 1u64 } else { st.cells.len() }
+        if width != st.column_count().to_u64() { return wal_ac_fail(mut db, mut st, Error.Corrupt) }
+        if st.state is .Ready {
+            st.state = .Pull
+            st.clock = .Some(save_sql_clock(db.session.pager))
+        }
+        enter_reader_unchecked(mut db, mut st)
+        clear_pager_err(mut db.session.pager)
+        return .Row
+    }
+    wal_ac_clear_stmt(mut db.session, mut st)
+    db.session.pager.tx_snap = .None
+    release_read_lock(mut db.session.pager)
+    st.state = .Done
+    finish_ac_unlock_result(mut db, mut st)
 }
 
 @inline(always)
@@ -905,7 +1036,12 @@ priv fn try_step_owned_fast(mut db: Database, mut st: Statement) -> FastStep nee
                 match try_step_resident_ready(mut db, mut st, in_tx) {
                     .Row => { clear_pager_err(mut db.session.pager); return .Row }
                     .Done => { clear_pager_err(mut db.session.pager); return .Done(.FastSlow) }
-                    .NeedFs => {}
+                    .NeedFs => {
+                        if !in_tx && db.session.pager.lease.guard is .Live &&
+                            (st.plan.body is .Single || st.plan.body is .Point) {
+                            return try_step_wal_ac_point(mut db, mut st)
+                        }
+                    }
                 }
             }
             .Slow { skip_fast_dml: false }
