@@ -4645,5 +4645,11 @@ ws_obj="$tmp/r_ws_err/.git/objects/$(printf '%s' "$ws_oid" | cut -c1-2)/$(printf
 rm -f "$ws_obj"
 check_select r_ws_err "is_git_workspace_manifest fails closed on missing workspace.blood blob" HEAD~1 HEAD 2 <<'EOF'
 EOF
+if grep -q 'git cat-file failed' "$err"; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+  printf 'FAIL is_git_workspace_manifest missing-blob stderr: %s\n' "$(cat "$err")" >&2
+fi
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
