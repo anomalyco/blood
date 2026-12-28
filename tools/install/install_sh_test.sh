@@ -1492,6 +1492,7 @@ out43=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" --
 td43="$tmp/h43/.blood/toolchains/v0.0.101"
 printf '%s\n' "$out43" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide: $out43" >&2; exit 1; }
 printf '%s\n' "$out43" | grep -qF "API diff: $td43/share/migrations/api-diff.txt" || { echo "FAIL: missing API diff: $out43" >&2; exit 1; }
+printf '%s\n' "$out43" | grep -qF "Upgrading a project? Run 'blood rewrite --to 0.0.101' (see 'blood guide upgrading')." || { echo "FAIL: missing upgrade hint: $out43" >&2; exit 1; }
 printf '%s\n' "$out43" | grep -qF "Agent skill: $td43/share/skill/SKILL.md" || { echo "FAIL: missing Agent skill: $out43" >&2; exit 1; }
 printf 'x\n' > "$tmp/out43/api-diff.txt"
 printf 'x\n' > "$tmp/out43/SKILL.md"
