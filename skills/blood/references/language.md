@@ -171,8 +171,8 @@ let q: Option<u64> = .Some(42)
 
 A struct cannot contain itself inline (`unsupported_type`). Break the cycle with storage
 such as `Vec` or `Box`; wrapping the field in `Option` alone is not enough.
-`Box<T>` (`std/mem/box.blood`) is one value on the heap, owned by one handle: `Box.new(x)`,
-`.get()` (a copy, `T: std.Clone`), `.view()` (a read where it lies), `.set(x)`, `.take()`.
+`Box<T>` (`std/mem/box.blood`) holds one heap value (`new`/`view`/`into_inner` allow `?Discard`):
+`Box.new(x)`, `.get()` (`Clone`), `.view()`, `.into_inner()`, `.set(x)`, `.take()`.
 `where` refines a type (`type Percent = u64 where self <= 100`) and traps at the
 constructor when broken. Over an unsigned base the checker proves the rule for a literal or a value
 guarded on its path (`if n <= 100 { .. }`); where it cannot, `type_mismatch` names the fix: `Percent(n)`
