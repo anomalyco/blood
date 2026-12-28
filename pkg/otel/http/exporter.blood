@@ -50,25 +50,43 @@ priv fn classify_client_error(err: http.ClientError) -> (bool, str) {
 }
 
 /// Computes a non-zero `http.ClientTimeout` (ceiling-divided to milliseconds, never `0` which
-/// disables timeouts in `http.ClientTimeout`), clamped to any remaining `deadline_ns`.
-priv fn request_timeout(timeout: std.time.Duration, deadline_ns: Option<u64>) -> http.ClientTimeout needs { std.sys.Clock } {
+/// disables timeouts in `http.ClientTimeout`), clamped to the remaining budget before `deadline_ns`.
+priv fn request_timeout(timeout: std.time.Duration, now_ns: u64, deadline_ns: u64) -> http.ClientTimeout {
     let base_ns: u64 = if timeout.ns <= 0i64 { 1u64 } else { timeout.ns.to_u64() }
-    let base_raw: u64 = base_ns.saturating_add(999_999u64) / 1_000_000u64
-    let base_ms: u64 = if base_raw == 0u64 { 1u64 } else { base_raw }
-    let ms: u64 = match deadline_ns {
-        .None => base_ms,
-        .Some(dl) => {
-            let now_ns: u64 = std.sys.Clock.now()
-            if now_ns >= dl {
-                1u64
-            } else {
-                let rem_raw: u64 = (dl - now_ns).saturating_add(999_999u64) / 1_000_000u64
-                let rem_ms: u64 = if rem_raw == 0u64 { 1u64 } else { rem_raw }
-                std.num.min<u64>(rem_ms, base_ms)
-            }
-        },
-    }
+    let rem_ns: u64 = if now_ns >= deadline_ns { 1u64 } else { deadline_ns - now_ns }
+    let budget_ns: u64 = std.num.min<u64>(base_ns, rem_ns)
+    let raw_ms: u64 = budget_ns.saturating_add(999_999u64) / 1_000_000u64
+    let ms: u64 = if raw_ms == 0u64 { 1u64 } else { raw_ms }
     http.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+/// Combines the per-export deadline with an optional queue shutdown deadline, returning
+/// `(effective_deadline_ns, is_shutdown)` (preferring `is_shutdown = true` on a tie).
+priv fn effective_deadline(export_dl: u64, shutdown_dl: Option<u64>) -> (u64, bool) {
+    match shutdown_dl {
+        .Some(sd) => if sd <= export_dl { (sd, true) } else { (export_dl, false) },
+        .None => (export_dl, false),
+    }
+}
+
+priv fn deadline_message(is_shutdown: bool) -> str {
+    if is_shutdown { "shutdown deadline exceeded" } else { "export deadline exceeded" }
+}
+
+/// Derives a per-export SplitMix64 seed without requiring `std.sys.Random`, mixing the latched
+/// process seed, current wall and monotonic clocks, and a unique per-export counter so exporters
+/// failing together pick distinct backoff delays.
+@overflow(wrap)
+priv fn retry_jitter_seed(now_ns: u64) -> u64 needs { std.sys.Clock } {
+    let wall_ns: u64 = std.sys.Clock.wall().ns.to_u64()
+    let entropy: u64 = std.rand.splitmix_mix(wall_ns ^ std.rand.splitmix_mix(now_ns + std.rand.SPLITMIX_GAMMA))
+    let proc_seed: u64 = std.sync.latch_process_seed(entropy)
+    let seq: u64 = std.sync.next_unique_id()
+    std.rand.splitmix_mix(
+        proc_seed
+            ^ std.rand.splitmix_mix(entropy + std.rand.SPLITMIX_GAMMA)
+            ^ std.rand.splitmix_mix(seq),
+    )
 }
 
 /// Builds the request for one OTLP/HTTP export attempt from already-validated `headers`:
@@ -111,15 +129,10 @@ priv fn build_encoded_request(
     move cur
 }
 
-/// Parses an integer delta-seconds `Retry-After` header into nanoseconds, saturating at `u64.MAX`.
-priv fn parse_retry_after_ns(raw: str) -> Option<u64> {
-    let secs: u64 = http.parse_retry_after_secs(raw)?
-    .Some(secs.saturating_mul(1_000_000_000u64))
-}
-
 /// Optionally gzip-compresses `payload` once using the caller's reusable scratch buffers and
-/// sends it with bounded response reads and `pkg/schedule` retries. Callers must validate
-/// `config` via `Config.validate` before calling.
+/// sends it with bounded response reads and `pkg/schedule` retries inside a single overall
+/// `config.timeout` deadline (further narrowed by `deadline_ns` or `poll_close` during shutdown).
+/// Callers must validate `config` via `Config.validate` before calling.
 /// Returns the raw 2xx response body bytes (never exceeding `config.max_response_bytes`).
 priv fn send_payload(
     config: Config,
@@ -131,6 +144,8 @@ priv fn send_payload(
     sleep_mode: SleepMode,
     poll_close: (u64) -> Option<u64>,
 ) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { Error } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let export_dl: u64 = start_ns.saturating_add(config.timeout.ns.to_u64())
     if config.compression is .Gzip {
         gzip_buf.clear()
         let _ = std.compress.gzip.compress_with_scratch_into(payload, mut deflate_scratch, mut gzip_buf)
@@ -140,22 +155,33 @@ priv fn send_payload(
     let max_ns: u64 = config.max_backoff.ns.to_u64()
     let max_retries: u64 = config.max_retries.to_u64()
     let sched: schedule.Schedule = try {
-        schedule.exponential(base_ns).capped(max_ns)?.intersect(schedule.recurs(max_retries))?
+        let capped: schedule.Schedule = schedule.exponential(base_ns).capped(max_ns)?
+        let shaped: schedule.Schedule = if config.jitter {
+            capped.jittered(schedule.Jitter.Full)?
+        } else {
+            capped
+        }
+        shaped.with_recurs(max_retries)?
     } catch {
         schedule.Error { .. } => schedule.recurs(max_retries),
     }
-    let driver: schedule.Driver = schedule.Driver.new_at(move sched, std.sys.Clock.now())
+    let driver: schedule.Driver = schedule.Driver.new_at(move sched, start_ns)
+    let shutdown_dl: Option<u64> = deadline_ns
+    let jitter_seed: Option<u64> = .None
+    let retry_idx: u64 = 0u64
     let last_status: Option<u16> = .None
     let last_msg: str = ""
 
     loop {
-        let eff_dl: Option<u64> = match deadline_ns {
-            .Some(dl) => .Some(dl),
-            .None => if sleep_mode is .Sliced { poll_close(std.sys.Clock.now()) } else { .None },
+        let attempt_now: u64 = std.sys.Clock.now()
+        if shutdown_dl is .None && sleep_mode is .Sliced {
+            shutdown_dl = poll_close(attempt_now)
         }
-        if eff_dl is .Some(dl) && std.sys.Clock.now() >= dl {
-            let msg: str = if last_msg.len() > 0u64 { last_msg } else { "shutdown deadline exceeded" }
-            fail Error.Transport { status: last_status, retryable: false, message: msg }
+        let (eff_dl, is_shutdown) = effective_deadline(export_dl, shutdown_dl)
+        if attempt_now >= eff_dl {
+            let shut: bool = is_shutdown || (shutdown_dl is .Some(sd) && attempt_now >= sd)
+            let msg: str = if last_msg.len() > 0u64 { last_msg } else { deadline_message(shut) }
+            fail Error.Transport { status: last_status, retryable: !shut, message: msg }
         }
 
         let req1: http.ClientRequest = build_encoded_request(
@@ -163,7 +189,7 @@ priv fn send_payload(
             config.protocol,
             config.compression,
             config.headers.view_of(),
-            request_timeout(config.timeout, eff_dl),
+            request_timeout(config.timeout, attempt_now, eff_dl),
             config.max_response_bytes,
         )?
         let wire: [u8] = if config.compression is .Gzip { gzip_buf.view_of() } else { payload }
@@ -187,16 +213,15 @@ priv fn send_payload(
                     let reading: bool = true
                     let read_cap: u64 = config.max_response_bytes.saturating_add(1u64)
                     while reading && buf.len() < read_cap {
-                        if sleep_mode is .Sliced || eff_dl is .Some {
-                            let now_read: u64 = std.sys.Clock.now()
-                            let read_dl: Option<u64> = match eff_dl {
-                                .Some(dl) => .Some(dl),
-                                .None => poll_close(now_read),
-                            }
-                            if read_dl is .Some(dl) && now_read >= dl {
-                                read_err = .Some((false, "shutdown deadline exceeded"))
-                                break
-                            }
+                        let now_read: u64 = std.sys.Clock.now()
+                        if shutdown_dl is .None && sleep_mode is .Sliced {
+                            shutdown_dl = poll_close(now_read)
+                        }
+                        let (read_dl, read_shutdown) = effective_deadline(export_dl, shutdown_dl)
+                        if now_read >= read_dl {
+                            let shut: bool = read_shutdown || (shutdown_dl is .Some(sd) && now_read >= sd)
+                            read_err = .Some((false, deadline_message(shut)))
+                            break
                         }
                         let rem: u64 = read_cap - buf.len()
                         let want: u64 = std.num.min<u64>(rem, http.CLIENT_READ_CHUNK_BYTES)
@@ -235,12 +260,16 @@ priv fn send_payload(
                     }
                 } else {
                     http.Client.close_body_quiet(move handle)
-                    retry_after_ns = match resp_headers.get("Retry-After") {
-                        .Some(ra) => parse_retry_after_ns(ra),
-                        .None => .None,
-                    }
                     err_status = .Some(status)
                     retryable = is_retryable_status(status)
+                    retry_after_ns = if retryable {
+                        match resp_headers.get("Retry-After") {
+                            .Some(ra) => http.parse_retry_after_ns(ra),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
                     msg = "HTTP ${status}"
                 }
             },
@@ -258,7 +287,22 @@ priv fn send_payload(
         last_status = err_status
         last_msg = msg.clone()
         let now_ns: u64 = std.sys.Clock.now()
-        match driver.step(now_ns, 0u64, .None) {
+        let entropy: u64 = if config.jitter && retry_after_ns is .None && max_retries > 0u64 {
+            let seed: u64 = match jitter_seed {
+                .Some(s) => s,
+                .None => {
+                    let s: u64 = retry_jitter_seed(now_ns)
+                    jitter_seed = .Some(s)
+                    s
+                },
+            }
+            let word: u64 = std.rand.splitmix_word(seed, retry_idx)
+            retry_idx += 1u64
+            word
+        } else {
+            0u64
+        }
+        match driver.step(now_ns, entropy, .None) {
             .Done => fail Error.Transport { status: err_status, retryable: true, message: msg },
             .Continue { delay_ns, .. } => {
                 let wait_ns: u64 = match retry_after_ns {
@@ -267,17 +311,20 @@ priv fn send_payload(
                 }
                 match sleep_mode {
                     .Single => {
+                        if now_ns.saturating_add(wait_ns) >= eff_dl {
+                            fail Error.Transport { status: err_status, retryable: true, message: msg }
+                        }
                         if wait_ns > 0u64 {
                             std.sys.Clock.sleep(std.time.nanos(wait_ns))
                         }
                     },
                     .Sliced => {
                         let capped_wait: u64 = std.num.min<u64>(wait_ns, MAX_SLICED_BACKOFF_NS)
-                        let sleep_dl: Option<u64> = match eff_dl {
-                            .Some(dl) => .Some(dl),
-                            .None => poll_close(now_ns),
+                        if shutdown_dl is .None {
+                            shutdown_dl = poll_close(now_ns)
                         }
-                        if sleep_dl is .Some(dl) && now_ns.saturating_add(capped_wait) >= dl {
+                        let (sleep_dl, _) = effective_deadline(export_dl, shutdown_dl)
+                        if now_ns.saturating_add(capped_wait) >= sleep_dl {
                             fail Error.Transport { status: err_status, retryable: true, message: msg }
                         }
                         let remaining: u64 = capped_wait
@@ -286,11 +333,11 @@ priv fn send_payload(
                             std.sys.Clock.sleep(std.time.nanos(slice))
                             remaining -= slice
                             let after_ns: u64 = std.sys.Clock.now()
-                            let close_dl: Option<u64> = match eff_dl {
-                                .Some(dl) => .Some(dl),
-                                .None => poll_close(after_ns),
+                            if shutdown_dl is .None {
+                                shutdown_dl = poll_close(after_ns)
                             }
-                            if close_dl is .Some(dl) && after_ns.saturating_add(remaining) >= dl {
+                            let (close_dl, _) = effective_deadline(export_dl, shutdown_dl)
+                            if after_ns.saturating_add(remaining) >= close_dl {
                                 fail Error.Transport { status: err_status, retryable: true, message: msg }
                             }
                         }
