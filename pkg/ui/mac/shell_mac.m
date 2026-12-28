@@ -109,7 +109,6 @@ typedef struct MacShell {
     int32_t            launch_prev_pid;
     bool               changing_policy;
     bool               screen_share_private;
-    bool               dock_icon_visible;
     bool               has_origin;
     float              win_x;
     float              win_y;
@@ -2636,7 +2635,12 @@ static NSString *resolve_app_name(NSBundle *bundle) {
 static bool bundle_info_bool(NSDictionary *info, NSString *key) {
     id val = info[key];
     if ([val isKindOfClass:[NSNumber class]]) return [(NSNumber *)val boolValue] != NO;
-    if ([val isKindOfClass:[NSString class]]) return [(NSString *)val boolValue] != NO;
+    if ([val isKindOfClass:[NSString class]]) {
+        NSString *str = (NSString *)val;
+        return [str isEqualToString:@"1"] ||
+               [str caseInsensitiveCompare:@"yes"] == NSOrderedSame ||
+               [str caseInsensitiveCompare:@"true"] == NSOrderedSame;
+    }
     return false;
 }
 
@@ -2652,15 +2656,14 @@ static NSApplicationActivationPolicy initial_activation_policy(NSDictionary *inf
 
 static void ensure_app_initialized(void) {
     if (g_app_inited) return;
+    bool had_app = (NSApp != nil);
     [NSApplication sharedApplication];
     NSWindow.allowsAutomaticWindowTabbing = NO;
     NSBundle *bundle = [NSBundle mainBundle];
     NSApplicationActivationPolicy policy = initial_activation_policy(bundle.infoDictionary);
-    if (policy == NSApplicationActivationPolicyRegular &&
-        [NSApp activationPolicy] == NSApplicationActivationPolicyAccessory) {
-        policy = NSApplicationActivationPolicyAccessory;
-    }
-    [NSApp setActivationPolicy:policy];
+    NSApplicationActivationPolicy cur = [NSApp activationPolicy];
+    if (had_app && cur != NSApplicationActivationPolicyProhibited) policy = cur;
+    if (cur != policy) [NSApp setActivationPolicy:policy];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
     build_native_menus(g_app_delegate, resolve_app_name(bundle));
@@ -2706,6 +2709,41 @@ static void print_percentiles(const char *label, uint64_t *arr, uint32_t n) {
 }
 
 uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+    bool headless_daemon = (kind & UI_WINDOW_HEADLESS_DAEMON) != 0;
+    bool headless = headless_daemon;
+    bool custom_headless = headless_daemon;
+    const char *png_path = NULL;
+    int script_len = 240;
+    int max_frames = 0;
+    // Inspect process CLI flags via _NSGetArgc/_NSGetArgv (supports --headless-render on headless
+    // macOS without waking displays).
+    int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--headless-render") == 0 && i + 1 < argc) {
+            headless = true;
+            png_path = argv[++i];
+        } else if (strcmp(argv[i], "--headless-daemon") == 0) {
+            headless = true;
+            custom_headless = true;
+            headless_daemon = true;
+        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
+            int n = atoi(argv[++i]);
+            script_len = n < 16 ? 16 : (n > 100000 ? 100000 : n);
+            max_frames = n < 1 ? 1 : (n > 100000 ? 100000 : n);
+        }
+    }
+    if (!headless) {
+        @autoreleasepool {
+            // AppKit forbids windows while LSBackgroundOnly stays Prohibited; reject before
+            // allocating a shell slot or initializing NSApp.
+            if (bundle_info_bool([NSBundle mainBundle].infoDictionary, @"LSBackgroundOnly") &&
+                (!NSApp || [NSApp activationPolicy] == NSApplicationActivationPolicyProhibited)) {
+                return 0;
+            }
+        }
+    }
+
     MacShell *s = calloc(1, sizeof(MacShell));
     if (!s) return 0;
     if (pthread_mutex_init(&s->mu, NULL) != 0) { free(s); return 0; }
@@ -2713,7 +2751,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     if (pthread_cond_init(&s->cv, NULL) != 0) { pthread_mutex_destroy(&s->a11y_mu); pthread_mutex_destroy(&s->mu); free(s); return 0; }
     ui_shell_core_init(&s->core, false);
     bool start_hidden = (kind & UI_WINDOW_START_HIDDEN) != 0;
-    bool headless_daemon = (kind & UI_WINDOW_HEADLESS_DAEMON) != 0;
     bool unified_toolbar = (kind & UI_WINDOW_UNIFIED_TOOLBAR) != 0;
     bool start_light = (kind & UI_WINDOW_LIGHT) != 0;
     s->theme_light = start_light;
@@ -2724,37 +2761,18 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->ev_h_16 = (int32_t)(s->h_pt * 16u);
     s->scale = (kind & UI_WINDOW_SCALE_1X) != 0 ? 1.0f : 2.0f;
     s->ui_scale = 1.0f;
-    s->script_len = 240;
+    s->script_len = script_len;
+    s->max_frames = max_frames;
     atomic_init(&s->hotkey_sig, (uint32_t)mac_next_hotkey_signature());
     s->is_overlay = base_kind == UI_WINDOW_OVERLAY_HUD;
     s->is_panel = base_kind == UI_WINDOW_FLOATING_PANEL || s->is_overlay;
     s->no_key = (kind & UI_WINDOW_NO_KEY) != 0 || s->is_overlay;
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0;
     s->activating = (kind & UI_WINDOW_ACTIVATING) != 0 && !s->no_key;
-    s->dock_icon_visible = true;
-    if (headless_daemon) {
-        s->headless = true;
-        s->custom_headless = true;
-        s->headless_daemon = true;
-    }
-
-    // Inspect process CLI flags via _NSGetArgc/_NSGetArgv (supports --headless-render on headless macOS without waking displays).
-    int argc = *_NSGetArgc();
-    char **argv = *_NSGetArgv();
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--headless-render") == 0 && i + 1 < argc) {
-            s->headless = true;
-            s->png_path = argv[++i];
-        } else if (strcmp(argv[i], "--headless-daemon") == 0) {
-            s->headless = true;
-            s->custom_headless = true;
-            s->headless_daemon = true;
-        } else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
-            int n = atoi(argv[++i]);
-            s->script_len = n < 16 ? 16 : (n > 100000 ? 100000 : n);
-            s->max_frames = n < 1 ? 1 : (n > 100000 ? 100000 : n);
-        }
-    }
+    s->headless = headless;
+    s->custom_headless = custom_headless;
+    s->headless_daemon = headless_daemon;
+    s->png_path = png_path;
     s->tabbed = base_kind == UI_WINDOW_STANDARD && (kind & UI_WINDOW_TABBED) != 0 && !s->headless;
     s->unified_toolbar = unified_toolbar && !s->is_panel;
     if (s->headless_daemon) {
@@ -2803,18 +2821,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         // A title that is not UTF-8 still names the window: the process's own name stands in.
         if (!tstr || tstr.length == 0) tstr = [[NSProcessInfo processInfo] processName];
         ensure_app_initialized();
-        NSApplicationActivationPolicy policy = [NSApp activationPolicy];
-        // AppKit forbids creating windows or activating while LSBackgroundOnly stays Prohibited.
-        if (policy == NSApplicationActivationPolicyProhibited &&
-            bundle_info_bool([NSBundle mainBundle].infoDictionary, @"LSBackgroundOnly")) {
-            (void)ui_host_table_release(&g_shells, handle, wake_shell_for_close);
-            pthread_cond_destroy(&s->cv);
-            pthread_mutex_destroy(&s->a11y_mu);
-            pthread_mutex_destroy(&s->mu);
-            free(s);
-            return 0;
-        }
-        s->dock_icon_visible = (policy == NSApplicationActivationPolicyRegular);
         s->launch_prev_pid = g_launch_prev_pid;
 
         UiWinDelegate *del = [[UiWinDelegate alloc] init];
@@ -4294,21 +4300,16 @@ uint64_t blood_ui_set_screen_share_private(uint64_t host, uint64_t hidden) {
 uint64_t blood_ui_set_dock_icon_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     if (!s || visible > 1u) return 0;
-    bool want = visible != 0;
-    if (s->headless) {
-        s->dock_icon_visible = want;
-        return 1;
-    }
+    if (s->headless) return 1;
     bool ok = false;
     @autoreleasepool {
-        NSApplicationActivationPolicy policy = want
+        NSApplicationActivationPolicy policy = visible != 0
             ? NSApplicationActivationPolicyRegular
             : NSApplicationActivationPolicyAccessory;
         s->changing_policy = true;
         ok = [NSApp setActivationPolicy:policy];
         s->changing_policy = false;
     }
-    if (ok) s->dock_icon_visible = want;
     return ok ? 1u : 0u;
 }
 
