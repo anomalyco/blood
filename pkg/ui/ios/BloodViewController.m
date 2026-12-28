@@ -49,9 +49,9 @@ static UIAccessibilityTraits a11yTraitsForNode(const UiA11yNode *node) {
                 traits |= UIAccessibilityTraitToggleButton;
             }
         }
-    } else if (node->role == UI_A11Y_ROLE_TEXT_FIELD) {
+    } else if (node->role == UI_A11Y_ROLE_TEXT_FIELD && !(node->flags & UI_A11Y_FLAG_READ_ONLY)) {
         // Public UIKit defines no text-field trait; clear StaticText (leaving 0,
-        // matching UIAccessibilityTraitNone) so fields are not static text.
+        // matching UIAccessibilityTraitNone) for editable fields only.
         traits &= ~UIAccessibilityTraitStaticText;
     }
     if (node->flags & UI_A11Y_FLAG_DISABLED) traits |= UIAccessibilityTraitNotEnabled;
@@ -169,7 +169,6 @@ uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t coun
         uint32_t lo = nodes[0].pos_in_set;
         uint32_t hi = nodes[0].set_size >= lo ? nodes[0].set_size : lo;
         s.fieldSelection = NSMakeRange(lo, hi - lo);
-        [s syncActiveTextInputResponder];
         return 1;
     }
     s.field = 0;
@@ -201,7 +200,6 @@ uint64_t blood_ui_a11y_update(uint64_t h, const UiA11yNode *nodes, uint64_t coun
     }
     s.elements = next;
     s.accessibilityElements = ordered;
-    [s syncActiveTextInputResponder];
     if (layoutChanged) {
         UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, nil);
     }
@@ -422,7 +420,12 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
                                         UIAccessibilityIsReduceMotionEnabled(), text.bytes, text.length);
     if ([active objectForKey:key] == self) [active removeObjectForKey:key];
     _inFlight = NO;
-    if (blood_last_trap_code()) { NSLog(@"Blood frame failed: %s", blood_last_trap_msg()); _link.paused = YES; return NO; }
+    if (blood_last_trap_code()) {
+        NSLog(@"Blood frame failed: %s", blood_last_trap_msg());
+        [self clearActiveTextInputResponder];
+        _link.paused = YES;
+        return NO;
+    }
     _link.paused = !_retry && !(requests & WantsFrame);
     if (kind == Down && _finger) _controlDrag = (requests & Dragging) != 0;
     else if (!_finger) _controlDrag = NO;
@@ -537,6 +540,9 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 - (BOOL)textFieldShouldReturn:(UITextField *)field {
     if (!field.markedTextRange) [self send:Key mods:0 a:UI_KEY_ENTER b:0 text:nil];
     return NO;
+}
+- (void)textFieldDidBeginEditing:(UITextField *)field {
+    if (field == _input) [self syncActiveTextInputResponder];
 }
 - (void)textFieldDidEndEditing:(UITextField *)field {
     if (field == _input) [self clearActiveTextInputResponder];
