@@ -104,6 +104,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `grammar` | constrains model output to a JSON Schema, regex or EBNF grammar | `ffi` |
 | `regex` | regular expressions | pure |
 | `syntax` | a fast lexer for highlighting ten languages | pure |
+| `text.font` (early) | TrueType/OpenType parser | pure |
 | `tree_sitter` | runs Tree-sitter grammars, with incremental edits | `Random` |
 
 ## Collections and numbers

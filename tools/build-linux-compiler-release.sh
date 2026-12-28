@@ -68,6 +68,10 @@ die() {
     exit 2
 }
 
+phase() {
+    printf '  [%s] %-10s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$2"
+}
+
 cleanup() {
     status=$?
     if [ -n "$work" ] && [ -d "$work" ]; then
@@ -500,6 +504,7 @@ mkdir -p "$work/bin" "$work/cc" "$work/logs" "$work/logs/cc-flags" "$work/home" 
 
 # Stage only the compiler bootstrap closure so unrelated pkg/* or apps/* changes cannot break
 # the pinned seed build. blood-dev and release docs are copied from $root below.
+phase stage 'stage bootstrap workspace and compiler wrapper'
 sh "$root/tools/stage-bootstrap-ws.sh" "$work/src" "$root" || die "cannot stage bootstrap workspace"
 
 compat_src=$root/tools/linux-glibc228-compat.c
@@ -712,7 +717,7 @@ if [ "$cross" = 1 ]; then
 fi
 printf '  jobs       %s\n' "$jobs"
 
-printf '%s\n' "  probe      wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
+phase probe "wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { return 0; }' > "$work/tmp/probe.c"
 : > "$work/logs/preflight.log"
 if ! "$wrapper" -v >> "$work/logs/preflight.log" 2>&1 || \
@@ -830,7 +835,7 @@ if [ "$release_pgo" = 1 ] && [ -n "$profdata_in" ]; then
 elif [ "$release_pgo" = 1 ]; then
     rm -rf "$work/profraw" "$work/train-db" "$work/blood.profdata" "$work/bin/blood-pgo-gen"
     mkdir -p "$work/profraw" || die "cannot create PGO profraw directory"
-    printf '%s\n' '  pgo-gen    seed builds instrumented Release blood.drive.main'
+    phase pgo-gen 'seed builds instrumented Release blood.drive.main'
     if ! run_seed_build "$work/logs/pgo-gen-build.log" "$work/bin/blood-pgo-gen" gen "$work/profraw"; then
         tail -n 40 "$work/logs/pgo-gen-build.log" >&2
         die "seed PGO-generate blood build failed (log: $work/logs/pgo-gen-build.log)"
@@ -840,7 +845,7 @@ elif [ "$release_pgo" = 1 ]; then
         [ -e "$work/logs/cc-flags/lto-thin" ] || die "BLOOD_LTO=thin did not reach the compiler wrapper during PGO-generate"
     fi
 
-    printf '%s\n' '  pgo-train  blood-pgo-gen check/show/map/lint/emit-ir/test/lsp on staged workspace'
+    phase pgo-train 'blood-pgo-gen check/show/map/lint/emit-ir/test/lsp on staged workspace'
     # Note: POSIX sh ignores `set -e` inside an `if ! ( ... )` condition, so every
     # step exits explicitly on failure via `|| exit $?`.
     if ! (
@@ -885,6 +890,7 @@ elif [ "$release_pgo" = 1 ]; then
     profraw_count=$(find "$work/profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
     [ "$profraw_count" -ge 1 ] || die "PGO training produced no non-empty .profraw files in $work/profraw"
 
+    phase pgo-merge 'llvm-profdata merge'
     if ! "$llvm_profdata" merge -o "$work/blood.profdata" "$work/profraw"/*.profraw > "$work/logs/pgo-merge.log" 2>&1; then
         cat "$work/logs/pgo-merge.log" >&2
         die "llvm-profdata merge failed (log: $work/logs/pgo-merge.log)"
@@ -920,7 +926,7 @@ if [ "$release_pgo" = 1 ]; then
         fi
     fi
 
-    printf '%s\n' '  build      seed builds PGO-optimized Release blood.drive.main'
+    phase build 'seed builds PGO-optimized Release blood.drive.main'
     if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/blood" use "$work/blood.profdata"; then
         tail -n 40 "$work/logs/compiler-build.log" >&2
         die "seed PGO-use blood build failed (log: $work/logs/compiler-build.log)"
@@ -932,7 +938,7 @@ if [ "$release_pgo" = 1 ]; then
     chmod -R u+rwX "$work/train-db" "$work/profraw" 2>/dev/null || :
     rm -rf "$work/bin/blood-pgo-gen" "$work/train-db" "$work/profraw" "$work/blood.profdata" "$work/tmp/pgo-train-ir" "$work/home/.cache/blood/toolchain/pgo"
 else
-    printf '%s\n' '  build      seed builds Release blood.drive.main'
+    phase build 'seed builds Release blood.drive.main'
     if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/blood" off ""; then
         tail -n 40 "$work/logs/compiler-build.log" >&2
         die "seed blood build failed (log: $work/logs/compiler-build.log)"
@@ -995,7 +1001,7 @@ case $stripped_first in
 esac
 
 # The K2 seal binds the image. Strip first, then seal with the bytes in the archive.
-printf '%s\n' '  std-store  new compiler builds the sealed standard-library store'
+phase std-store 'new compiler builds the sealed standard-library store'
 if ! run_target "$stage/blood" build --std-store "$stage/std-store" > "$work/logs/std-store.log" 2>&1; then
     tail -n 40 "$work/logs/std-store.log" >&2
     die "blood build --std-store failed (log: $work/logs/std-store.log)"
@@ -1013,7 +1019,7 @@ cp -R "$root/std" "$bdev_src/std" || die "cannot stage std for blood-dev"
 cp -R "$root/pkg/binfmt" "$root/pkg/tar" "$bdev_src/pkg/" || die "cannot stage blood-dev dependencies"
 cp -R "$root/apps/bdev" "$bdev_src/apps/bdev" || die "cannot stage apps/bdev"
 printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.blood"
-printf '%s\n' '  blood-dev  new compiler builds Release bdev.main'
+phase blood-dev 'new compiler builds Release bdev.main'
 if [ "$cross" = 1 ] && [ -n "$host_blood" ]; then
     if ! (cd "$bdev_src" && "$host_blood" --db "$work/bdev-db" build --target "$target_triple" bdev.main -o "$work/bin/blood-dev") > "$work/logs/bdev-build.log" 2>&1; then
         tail -n 40 "$work/logs/bdev-build.log" >&2
@@ -1048,7 +1054,7 @@ gate_bdev=$stage/blood-dev
 share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
     if [ -n "$host_blood" ]; then
-        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging and release-check'
+        phase blood-dev 'host compiler builds native host blood-dev for share staging and release-check'
         if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
             tail -n 40 "$work/logs/host-bdev-build.log" >&2
             die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
@@ -1083,7 +1089,7 @@ if [ -n "$meta_out" ]; then
     set -- "$@" --upgrade-out "$meta_out/UPGRADE.md" --diff-out "$meta_out/api-diff.txt" \
         --sigs-tar-out "$meta_out/api-sigs.tar.gz"
 fi
-printf '%s\n' '  share      tools/stage-compiler-share.sh --stage'
+phase share 'tools/stage-compiler-share.sh --stage'
 if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
     BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
     sh "$root/tools/stage-compiler-share.sh" "$@" > "$work/logs/share.log" 2>&1; then
@@ -1093,6 +1099,7 @@ fi
 
 archive_name="blood-$version-$target.tar.gz"
 archive_tmp=$work/$archive_name
+phase package "tar + gzip $archive_name"
 find "$stage" -exec touch -h -d "@$epoch" {} + ||
     die "cannot normalize archive timestamps"
 tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --format=posix \
@@ -1103,7 +1110,7 @@ gzip -n -9 -c "$work/archive.tar" > "$archive_tmp" || die "gzip failed on the re
 rm -f "$work/archive.tar"
 
 if [ "$cross" = 1 ]; then
-    printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
+    phase gate "blood-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
     if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
         BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
         "$gate_bdev" release-check --strict --name blood --target "$target" \
@@ -1112,7 +1119,7 @@ if [ "$cross" = 1 ]; then
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
     fi
 else
-    printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc"
+    phase gate "blood-dev release-check --strict --max-glibc $max_glibc"
     if ! "$gate_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
@@ -1134,7 +1141,7 @@ archive_sha=$(sha256_file "$out/$archive_name")
 printf '%s  %s\n' "$archive_sha" "$archive_name" > "$out/SHA256SUMS.txt.tmp" &&
     mv "$out/SHA256SUMS.txt.tmp" "$out/SHA256SUMS.txt" || die "cannot write $out/SHA256SUMS.txt"
 
-printf '%s\n' '  smoke      extracted archive blood and blood-dev'
+phase smoke 'extracted archive blood and blood-dev'
 if [ "$cross" = 1 ]; then
     smoke_dir=$work/smoke
     mkdir -p "$smoke_dir" || die "cannot create cross smoke directory"
@@ -1176,6 +1183,7 @@ else
     cat "$work/logs/package-smoke.log"
 fi
 
+phase 'done' "blood $version $target"
 printf '\nbuild-linux-compiler-release: blood %s %s is ready\n' "$version" "$target"
 printf '  archive    %s\n' "$out/$archive_name"
 printf '  sha256     %s\n' "$archive_sha"
