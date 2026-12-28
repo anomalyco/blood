@@ -11,9 +11,10 @@ blood pkg add <name>
 blood map '<name>.*' --docs
 ```
 
-When a package needs capabilities, FFI, or transitive grants, `blood pkg add` prints the exact
-`--caps`, `--allow-ffi`, and `Grant` lines before modifying files; re-run with those flags
-(and run `blood pkg lock` after adding any `Grant`s; see `blood guide packages`).
+When a package needs capabilities, FFI, callbacks, or transitive grants, `blood pkg add` prints
+the exact `--caps`, `--allow-ffi`, `--allow-callback`, and `Grant` lines without modifying files.
+Add any printed `Grant`s first, then re-run `blood pkg add` with the printed flags (or add both
+the printed `Dep` and `Grant` snippets and run `blood pkg lock`; see `blood guide packages`).
 Inside the Blood workspace itself, add `Dep { name: "<name>" }` with no `source`. Packages marked
 `early` have had less testing and change more often; packages marked `workspace-only` cannot be
 fetched as external `.Blood` dependencies. In the `Authority` column, `ffi` means the package

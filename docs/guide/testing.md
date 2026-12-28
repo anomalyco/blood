@@ -10,14 +10,13 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 - Tests in `*_tests.blood` allow `provide` and `?`.
 - Attributes: `@tag("slow")`, `@skip("why")`, `@timeout(ms: 500)`,
   `@target(os: "macos")` (or `linux`, `windows`, `wasm`).
-- `(seed: u64)` runs seeds 0 to 7. `(seed: u64, mut t: std.Tape)` draws its input from `t`
-  (`t.pick(100)`): it runs only in the VM, which prints a `--replay` token for a failure and
-  tries to shrink a failed `assert`.
+- `(seed: u64)` runs seeds 0-7. `(seed: u64, mut t: std.Tape)` draws from `t` (`t.pick(100)`):
+  VM default (`--replay` token, shrinks failed `assert`); runs with `--engine native`
+  or `--release`.
 - `assert` uses the built-in check in tests or with `std.test.Asserts` via `needs` or lexical
   `provide`; otherwise it traps. `==` can show both values. `Asserts.check` calls its layer.
 - Helpers: `std.test.assert_eq(label, got, want)`, `fail_msg(label)`.
-- `dbg(expr)` returns the value and, except on Wasm or in `--release`, prints it
-  to stderr. Deps use `std.Log`.
+- `dbg(expr)` returns the value and prints to stderr (except Wasm/`--release`). Deps use `std.Log`.
 
 ## Test layers
 
@@ -39,7 +38,7 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 | `--seeds START:COUNT`, `--seed S` | Sweep (`--seeds COUNT` = `0:COUNT`); not with `--fuzz`/`--replay`. |
 | `--fuzz N\|Ns` | VM candidate (N) or timed (Ns) search. |
 | `--replay TOKEN` | Replay a `bt1_` token. |
-| `--engine vm\|native` | Tape parameters and fibers need `vm`. |
+| `--engine vm\|native` | Fibers, extra-param tapes, taped `--replay`, `--fuzz`, `--trace` need `vm`. |
 | `--dev`, `--release` | -O0 (default) or -O3, with `--guard` (rejects `--fuzz`) or one of `--asan`, `--tsan`, `--ubsan`. `--ubsan` checks only C and Objective-C; Blood checks its own arithmetic and bounds. |
 | `--trace TEST\|TOKEN` | One VM case (seeded TEST: `--seed S`): verdict, frames, last 256 events. |
 | `--show-output`, `--slowest N`, `--last`, `--failed`, `--update` | Output; N slowest; saved report; rerun failures; `--update` may alter sources. |

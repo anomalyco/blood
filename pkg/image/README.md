@@ -27,6 +27,7 @@ doesn't certify the raster. `image.probe` returns `None` on any inspection error
 | BMP | Indexed, RLE4/8, RGB and bitfields, top-down/bottom-up | `bmp_encode(src)` writes 32-bit V4 BGRA with explicit alpha mask |
 | QOI | RGB/RGBA, both colorspace hints | `qoi_encode(src)` writes RGBA with sRGB hint |
 | PPM | P3/P6, comments and maxima 1–65,535 | `ppm_encode(src)` writes binary P6, 8 bits/sample |
+| TGA | Truevision TGA: color-mapped, true-color and grayscale (uncompressed and RLE), 8/15/16/24/32-bit, all four origins, TGA 2.0 extension alpha | `tga_encode(src, options = TgaEncodeOptions {})` writes TGA 2.0 gray, RGB or RGBA (uncompressed or per-scanline RLE, bottom-left or top-left) |
 
 For 4:2:0, each 2×2 group of pixels shares a pair of chroma samples.
 The encoder extends the last row and column at odd edges.
@@ -65,6 +66,19 @@ CMYK rounding. `jpeg_decode(bytes, caps, scale)` follows the scaled ABI:
 scalar IJG range limiting and truncating CMYK. For a Pillow-style half-size
 decode use `jpeg_decode_with(bytes, caps, image.JpegOptions { scale: 4 })`.
 Both take 1, 2, 4 or 8 eighths. The same transform handles both conversions.
+
+For TGA, `inspect`, `probe` and `decode` auto-detect only TGA 2.0 streams ending
+in the 26-byte footer (`TRUEVISION-XFILE.\0` signature). On footerless TGA and
+other unrecognized inputs, `inspect` and `decode` fail with `Unsupported` (and
+`probe` returns `None`) instead of scanning RLE or returning `PixelLimit`. Use
+`tga_inspect(bytes, caps)` and `tga_decode(bytes, caps)` for
+both TGA 1.0 (no footer) and TGA 2.0; both read the Image ID before the color
+map, bound the raster before any TGA 2.0 extension or developer metadata, and
+validate raster framing before allocating (while still accepting cross-scanline
+RLE packets on decode; TGA 1.0 interleaving returns `Unsupported`). `tga_encode`
+always appends the TGA 2.0 footer, ends every RLE and raw packet at scanline
+boundaries, discards alpha for `.Rgb`, and writes the red channel byte (no luma
+conversion) for `.Gray`.
 
 ## Choose how the intermediate samples round
 
@@ -141,7 +155,7 @@ A corrupt stream can return `Malformed`; an unknown mode or coding returns
 
 The `image.abi` header is 16 bytes, little endian: u32 width, u32 height,
 u8 format, u8 source channels, u8 alpha hint and five zero bytes. Format IDs:
-1 PNG, 2 JPEG, 3 GIF, 4 WebP, 5 BMP, 6 QOI, 7 PPM. The exported C and
+1 PNG, 2 JPEG, 3 GIF, 4 WebP, 5 BMP, 6 QOI, 7 PPM, 8 TGA. The exported C and
 WebAssembly symbols (`img_probe`, `img_normalize`, `img_root`) live in the
 nested `pkg/image/cabi` package (`namespace image.cabi`) so `pkg/image` needs
 no `ffi` declaration.
