@@ -40,8 +40,11 @@
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 
-#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#if !defined(OPENSSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER < 0x30000000L
 #error "pkg/tls/openssl requires OpenSSL 3.0 or newer"
+#endif
+#ifndef OPENSSL_THREADS
+#error "pkg/tls/openssl requires OpenSSL built with OPENSSL_THREADS"
 #endif
 
 enum {
