@@ -4341,7 +4341,8 @@ uint64_t blood_ui_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t 
 
 uint64_t blood_ui_panel_has_key_focus(uint64_t host) {
     BORROW_SHELL(s, host);
-    if (!s || s->headless || !s->is_panel || !ui_shell_core_is_visible(&s->core) || s->changing_policy) return 1u;
+    if (!s) return 0u;
+    if (s->headless || !s->is_panel || !ui_shell_core_is_visible(&s->core) || s->changing_policy) return 1u;
     bool focused = true;
     @autoreleasepool {
         if (s->window && s->window.isVisible) {
