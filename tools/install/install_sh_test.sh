@@ -1476,4 +1476,32 @@ stage42b=$(find -P "$tmp/r42/toolchains" -name '.stage-*') || { echo "FAIL: coul
 left42=$(ls -A "$tmp/tmp42") || { echo "FAIL: could not list tmp42" >&2; exit 1; }
 [ -z "$left42" ] || { echo "FAIL: test 42 left temp files: $left42" >&2; exit 1; }
 
-echo "ok: install_sh_test (42/42)"
+# 43. Prints Upgrade guide, API diff, and Agent skill only for non-symlink regular files
+! printf '%s\n' "$out" | grep -qE '^(Upgrade guide|API diff|Agent skill):' || { echo "FAIL: printed absent release docs: $out" >&2; exit 1; }
+mkdir -p "$tmp/p43/std-store" "$tmp/p43/share/migrations" "$tmp/p43/share/skill" "$tmp/h43" "$tmp/out43"
+printf '#!/bin/sh\necho "blood 0.0.101"\n' > "$tmp/p43/blood"
+chmod +x "$tmp/p43/blood"
+printf 'k2\n' > "$tmp/p43/std-store/sysroot.k2"
+printf 'u\n' > "$tmp/p43/share/migrations/UPGRADE.md"
+printf 'd\n' > "$tmp/p43/share/migrations/api-diff.txt"
+printf 's\n' > "$tmp/p43/share/skill/SKILL.md"
+arch43="$tmp/blood-0.0.101-$host.tar.gz"
+tar -czf "$arch43" -C "$tmp/p43" blood std-store share
+printf '%s  blood-0.0.101-%s.tar.gz\n' "$(sha_of "$arch43")" "$host" > "$tmp/SUMS43.txt"
+out43=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" --checksums "$tmp/SUMS43.txt")
+td43="$tmp/h43/.blood/toolchains/v0.0.101"
+printf '%s\n' "$out43" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide: $out43" >&2; exit 1; }
+printf '%s\n' "$out43" | grep -qF "API diff: $td43/share/migrations/api-diff.txt" || { echo "FAIL: missing API diff: $out43" >&2; exit 1; }
+printf '%s\n' "$out43" | grep -qF "Agent skill: $td43/share/skill/SKILL.md" || { echo "FAIL: missing Agent skill: $out43" >&2; exit 1; }
+printf 'x\n' > "$tmp/out43/api-diff.txt"
+printf 'x\n' > "$tmp/out43/SKILL.md"
+rm -f "$td43/share/migrations/api-diff.txt"
+ln -s "$tmp/out43/api-diff.txt" "$td43/share/migrations/api-diff.txt"
+rm -rf "$td43/share/skill"
+ln -s "$tmp/out43" "$td43/share/skill"
+out43b=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" --checksums "$tmp/SUMS43.txt")
+printf '%s\n' "$out43b" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide on rerun: $out43b" >&2; exit 1; }
+! printf '%s\n' "$out43b" | grep -qF "API diff:" || { echo "FAIL: printed symlinked API diff: $out43b" >&2; exit 1; }
+! printf '%s\n' "$out43b" | grep -qF "Agent skill:" || { echo "FAIL: printed symlinked skill dir: $out43b" >&2; exit 1; }
+
+echo "ok: install_sh_test (43/43)"
