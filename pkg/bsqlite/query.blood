@@ -535,7 +535,228 @@ priv fn try_fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: s
     }
 }
 
+/// Which physical end of an index b-tree holds the largest value (NULLs sit opposite).
+@derive(Copy)
+priv enum SeekEdge { First, Last }
+
+/// Single-entry seek target for an unfiltered, ungrouped `max(col)` query.
+@derive(Copy)
+priv enum MaxSeek {
+    Rowid,
+    Index(IndexPlan, SeekEdge),
+}
+
+priv fn max_key_matches(key: IndexKey, ci: u32, coll: Collation) -> bool {
+    !(key.coll is .Unknown) && key.column == ci && key.coll == coll
+}
+
+priv fn max_seek_edge(key: IndexKey) -> SeekEdge {
+    // ASC puts NULL first and the maximum last; DESC flips the entire order.
+    if key.desc { .First } else { .Last }
+}
+
+/// Picks a single-entry rowid or index seek when `q` is an unfiltered, ungrouped
+/// single `max()` over a rowid or stored column with no bare-column outputs.
+priv fn pick_max_seek(
+    s: Schema, q: Query, t: TableRef, picked: Option<IndexPlan>,
+) -> Option<MaxSeek> {
+    if !q.has_agg || q.agg_args.len() != 1 || q.group_by.len() != 0 { return .None }
+    // Reject HAVING as SQLite does: tied maxima can differ in storage class
+    // (for example `typeof(m)` on 1 vs 1.0) and change result cardinality.
+    if q.filter is .Some || q.having is .Some || q.defer_filter is .Some { return .None }
+    if q.defer_key_err || q.bad_limit is .Some || q.has_per_row_sub { return .None }
+    if has_win_syntax(q) || q.has_ordered_agg || q.needs_sample { return .None }
+    if q.arms.len() > 0 || q.sources.len() != 1 || q.value_rows.len() > 0 { return .None }
+    if t.root == 0 || (t.without_rowid && t.root < 2) { return .None }
+    let spec = q.agg_args[0]
+    if !(spec.func is .Max) || spec.filter is .Some || spec.separator is .Some { return .None }
+    let .Some(arg) = spec.arg else { return .None }
+    let coll = expr_coll(q, arg)
+    if coll is .Unknown || q.exprs[arg.raw].from_outer { return .None }
+    let node = q.exprs[gs_target(q, arg).raw]
+    if node.from_outer { return .None }
+    // `needs_sample` ignores zero-slot rowid refs, so verify every post-group
+    // expression references only aggregates and constants.
+    let no_cols: [u32; 8] = [0; 8]
+    for c in q.cols { if !expr_only_cols(q, c.expr, no_cols, 0, 0) { return .None } }
+    for o in q.order { if !expr_only_cols(q, o.expr, no_cols, 0, 0) { return .None } }
+    if has_clock_defaults(q, t) { return .None }
+    let src = q.sources[0]
+    let is_rid = !t.without_rowid &&
+        (node.kind is .Rowid || (node.kind is .Col(rc) && is_rowid_col(t, rc)))
+    if is_rid {
+        if src.hint is .Force || picked is .Some { return .None }
+        return .Some(.Rowid)
+    }
+    let .Col(ci) = node.kind else { return .None }
+    if ci.to_u64() >= t.cols.len() || !fast_col_safe(t, ci) { return .None }
+    let col = t.cols[ci]
+    if col.slot < 0 || col.generated_virtual { return .None }
+    if src.hint is .Table { return .None }
+    let wr_table: Option<u64> = if t.without_rowid {
+        let .Some(ti) = s.table_index(src.name) else { return .None }
+        let .Some(cluster) = s.tables[ti].cluster else { return .None }
+        if !cluster.ordered || cluster.terms.len() == 0 { return .None }
+        .Some(ti)
+    } else {
+        .None
+    }
+    if src.hint is .Force {
+        let .Some(ix) = picked else { return .None }
+        if !(ix.access is .All) || ix.root < 2 || ix.arity == 0 { return .None }
+        let .Some(keys) = plan_index_keys(s, q, ix) else { return .None }
+        if keys.len() != ix.arity || !max_key_matches(keys[0], ci, coll) { return .None }
+        return .Some(.Index(ix, max_seek_edge(keys[0])))
+    }
+    if picked is .Some { return .None }
+    if wr_table is .Some(ti) && s.tables[ti].cluster is .Some(cluster) {
+        let k0 = cluster.terms[0]
+        if max_key_matches(k0, ci, coll) {
+            let cplan = IndexPlan {
+                tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
+                access: .All, all_stripped: true,
+            }
+            return .Some(.Index(cplan, max_seek_edge(k0)))
+        }
+    }
+    let best: Option<MaxSeek> = .None
+    let best_arity = std.u64.MAX
+    for i in 0..s.indexes.len() {
+        let ix = s.indexes[i]
+        if !name_eq(ix.table, src.name) || ix.predicate.len() > 0 || ix.root < 2 { continue }
+        if ix.layout.arity == 0 || ix.layout.keys.len() != ix.layout.arity { continue }
+        let k0 = ix.layout.keys[0]
+        if !max_key_matches(k0, ci, coll) || ix.layout.arity >= best_arity { continue }
+        best_arity = ix.layout.arity
+        let tail: IndexTail = if t.without_rowid { .Primary(i) } else { .Rowid }
+        let plan = IndexPlan {
+            tail, root: ix.root, arity: ix.layout.arity, access: .All, all_stripped: true,
+        }
+        best = .Some(.Index(plan, max_seek_edge(k0)))
+    }
+    best
+}
+
+/// Emits at most the single extreme row chosen by `pick_max_seek` into `acc`.
+/// Returns `.None` (leaving `acc` and `out` untouched) when an unforced
+/// secondary-index entry or primary-key lookup exceeds `MAX_BUFFERED_RECORD`
+/// (`Error.Unsupported`), so the caller falls back to the table scan.
+priv fn run_max_seek(
+    mut p: Pager, q: Query, t: TableRef, s: Schema, seek: MaxSeek,
+    mut acc: Acc, mut out: Output,
+) -> Option<Plan> needs { std.sys.Fs } fails { Error } {
+    let u = usable(p)
+    let forced = q.sources[0].hint is .Force
+    match seek {
+        .Rowid => {
+            let c = TableCursor.open(p, t.root, true)
+            let b = scan_buffers(p)
+            while c.next(mut p, mut b.page)? is .Some(h) {
+                if h.count == 0 { continue }
+                let page = b.page.view_range(0, u)
+                let cell = c.cell(page, h, h.count - 1)?
+                emit_record(mut p, q, t, page, cell, mut b.rec, mut b.bytes, mut acc, mut out)?
+                return .Some(.RowidSeek(cell.rowid))
+            }
+            .Some(.RowidRange(RowRange { lo: 1, hi: 0 }))
+        }
+        .Index(plan, edge) => match plan.tail {
+            .Rowid => {
+                let ids: Vec<i64> = []
+                let probed = try {
+                    match edge {
+                        .Last => index_rowids_rev(mut p, plan, q.lits.view_of(), 1, mut ids)?,
+                        .First => index_rowids(mut p, plan, q.lits.view_of(), 1, mut ids)?,
+                    }
+                }
+                if probed is .Err(e) {
+                    if !forced && e is .Unsupported { return .None }
+                    fail e
+                }
+                if ids.len() > 0 {
+                    let b = scan_buffers(p)
+                    scan_rowids(mut p, ids.view_of(), q, t, true, mut b, mut acc, mut out)?
+                }
+                .Some(index_plan(plan))
+            }
+            .Clustered(_) => match edge {
+                .Last => .Some(scan_clustered_rev(mut p, q, t, plan, 1, mut acc, mut out)?),
+                .First => {
+                    let c = IndexCursor.open(p, plan.root, .None)
+                    if c.next(mut p, q.lits.view_of())? is .Some(j) {
+                        let frame = c.frames[c.frames.len() - 1]
+                        let page = frame.bytes.view_range(0, u)
+                        let cell = index_cell(page, frame.layout, j)?
+                        let record = TableCell {
+                            rowid: 0, payload_off: cell.payload_off,
+                            total: cell.total, local: cell.local,
+                        }
+                        let b = scan_buffers(p)
+                        emit_record(
+                            mut p, q, t, page, record, mut b.rec, mut b.bytes, mut acc, mut out,
+                        )?
+                    }
+                    .Some(.PrimaryIndex)
+                }
+            }
+            .Primary(i) => {
+                let ix = s.indexes[i]
+                let .Some(ti) = s.table_index(ix.table) else { fail .Corrupt }
+                let .Some(k) = s.tables[ti].cluster else { fail .Unsupported }
+                if !k.ordered { fail .Unsupported }
+                let primary = k.terms.clone()
+                let slots = locator_slots(ix.layout.keys, primary)?
+                if edge is .Last {
+                    let res = try {
+                        scan_primary_secondary_rev(
+                            mut p, q, t, plan, primary, slots, .Some(1), mut acc, mut out,
+                        )?
+                    }
+                    return match res {
+                        .Ok(done) => .Some(done),
+                        .Err(e) => {
+                            if !forced && e is .Unsupported && acc.seen == 0 { return .None }
+                            fail e
+                        }
+                    }
+                }
+                let lits = q.lits.view_of()
+                let c: IndexCursor = IndexCursor.open_borrowed(p, plan.root, .None)
+                if c.next(mut p, lits)? is .Some(idx) {
+                    let target: Vec<OwnedVal> = []
+                    let b = scan_buffers(p)
+                    let got = try {
+                        let (ord, _) = c.entry(mut p, idx, plan, lits, slots.view_of(), mut target)?
+                        if !(ord is .Equal) { fail .Corrupt }
+                        primary_hit_at(mut p, t, primary, target, mut b)?
+                    }
+                    let hit = match got {
+                        .Ok(found) => found,
+                        .Err(e) => {
+                            if !forced && e is .Unsupported { return .None }
+                            fail e
+                        }
+                    }
+                    let page = b.page.view_range(0, u)
+                    emit_record(
+                        mut p, q, t, page, hit.cell, mut b.rec, mut b.bytes, mut acc, mut out,
+                    )?
+                }
+                .Some(index_plan(plan))
+            }
+        }
+    }
+}
+
 priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
+    if p.fast_paths && q.has_agg && ids.len() == 0 && t.root != 0 {
+        if pick_max_seek(s, q, t, index) is .Some(seek) {
+            let acc = accumulator_with_key(q, mode.header, env.hash_key)
+            if run_max_seek(mut p, q, t, s, seek, mut acc, mut out)? is .Some(plan) {
+                return finish(q, t, plan, mode, move acc, mut rel, mut out)?
+            }
+        }
+    }
     // A plain numeric ORDER BY with a bounded LIMIT compares unboxed keys and
     // materializes only the winners; any shape it cannot prove falls through.
     if p.fast_paths && !q.defer_key_err && index is .None && t.root != 0 && !t.without_rowid {
