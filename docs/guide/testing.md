@@ -15,8 +15,8 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 - `assert` uses the built-in check in tests or with `std.test.Asserts` via `needs` or lexical
   `provide`; else traps. `==` can show both values. `Asserts.check` calls its layer.
 - Helpers: `std.test.assert_eq(label, got, want)`, `fail_msg(label)`.
-- `dbg(expr)` returns `expr`, prints to stderr (silent: Wasm, release builds incl. `--emit ir`,
-  `blood build` without `--dev`). Deps: `std.Log`.
+- `dbg(expr)` returns `expr`, prints to stderr (silent: Wasm, release builds, `--emit ir` even
+  with `--dev`, `blood build` without `--dev`). Deps use `std.Log`.
 
 ## Test layers
 
@@ -46,6 +46,8 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 No matching test exits `2`.
 
 ## `pkg/verify`
+
+Add it first with `blood pkg add verify --test` (into `test_deps`).
 
 ```blood
 test "zigzag" {
