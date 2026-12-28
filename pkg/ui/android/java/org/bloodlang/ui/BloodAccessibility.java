@@ -34,6 +34,12 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
     private static final int FIELD_LABEL_BIT = 1 << 30;
     // TalkBack treats ids in the Android framework range as system actions.
     private static final int CUSTOM = 0x7f010000;
+    private static final int OP_EXPAND = 10;
+    private static final int OP_COLLAPSE = 11;
+    private static final int OP_DISMISS = 12;
+    private static final int TAG_EXPAND = 16;
+    private static final int TAG_COLLAPSE = 17;
+    private static final int TAG_DISMISS = 18;
     private static final class Node {
         long key;
         int id, role, flags;
@@ -42,6 +48,7 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         ArrayList<Integer> children = new ArrayList<>();
         Rect bounds;
         String label, value, hold, clickLabel, paneTitle, locale;
+        String expandLabel, collapseLabel, dismissLabel;
         int rangeKind, traversal, traversalBefore;
         float rangeCur, rangeMin, rangeMax;
         long focusSeq;
@@ -174,6 +181,23 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
                     n.paneTitle = string(data);
                 } else if (action == 15) {
                     n.locale = string(data);
+                } else if (action == TAG_EXPAND || action == TAG_COLLAPSE || action == TAG_DISMISS) {
+                    if (data.remaining() < 4) {
+                        data.position(data.limit());
+                        break;
+                    }
+                    int count = data.getInt();
+                    if (count < 0 || count > data.remaining()) {
+                        data.position(data.limit());
+                        break;
+                    }
+                    String text = new String(data.array(), data.position(), count, StandardCharsets.UTF_8);
+                    data.position(data.position() + count);
+                    if (!text.isEmpty()) {
+                        if (action == TAG_EXPAND) n.expandLabel = text;
+                        else if (action == TAG_COLLAPSE) n.collapseLabel = text;
+                        else n.dismissLabel = text;
+                    }
                 } else {
                     n.actions.add(string(data));
                 }
@@ -334,7 +358,18 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         info.setChecked((n.flags & 1) != 0);
         if ((n.flags & FLAG_LIVE_POLITE) != 0) info.setLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         if (n.traversalBefore != 0) info.setTraversalBefore(host, n.traversalBefore);
-        if ((n.flags & 2) != 0) info.addAction(ACTION_COLLAPSE);
+        boolean isEnabled = (n.flags & 8) == 0;
+        if (isEnabled && n.collapseLabel != null) {
+            info.addAction(new AccessibilityAction(ACTION_COLLAPSE, n.collapseLabel));
+        } else if ((n.flags & 2) != 0) {
+            info.addAction(ACTION_COLLAPSE);
+        }
+        if (isEnabled && n.expandLabel != null) {
+            info.addAction(new AccessibilityAction(ACTION_EXPAND, n.expandLabel));
+        }
+        if (isEnabled && n.dismissLabel != null) {
+            info.addAction(new AccessibilityAction(ACTION_DISMISS, n.dismissLabel));
+        }
         boolean paneOnly = n.paneTitle != null && n.label.isEmpty();
         info.setFocusable(!paneOnly);
         info.setFocused(id == input);
@@ -462,7 +497,24 @@ final class BloodAccessibility extends AccessibilityNodeProvider {
         String text = null;
         switch (action) {
             case ACTION_CLICK: lastClickKey = n.key; op = n.role == 8 ? 2 : 1; break;
-            case ACTION_COLLAPSE: op = n.role == 8 ? 2 : 1; break;
+            case ACTION_COLLAPSE:
+                if (n.collapseLabel != null) {
+                    op = OP_COLLAPSE;
+                    text = n.collapseLabel;
+                } else {
+                    op = n.role == 8 ? 2 : 1;
+                }
+                break;
+            case ACTION_EXPAND:
+                if (n.expandLabel == null) return false;
+                op = OP_EXPAND;
+                text = n.expandLabel;
+                break;
+            case ACTION_DISMISS:
+                if (n.dismissLabel == null) return false;
+                op = OP_DISMISS;
+                text = n.dismissLabel;
+                break;
             case ACTION_FOCUS: op = 2; break;
             case ACTION_LONG_CLICK:
                 if (n.hold == null) return false;
