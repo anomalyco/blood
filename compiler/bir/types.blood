@@ -241,9 +241,9 @@ pub fn place_enclosing_field0_buf_def(types: Vec<BirTypeNode>, f: BirFunction, r
     .None
 }
 
-/// One of the 9 `std.Box<T>` primitive functions in `std/mem/box.blood` that access
-/// `priv slot: buf<T>` and are lowered directly to tagged-pointer LLVM IR instead of 24-byte
-/// `buf<T>` operations.
+/// A `std.Box<T>` primitive accessing `priv slot: buf<T>` and lowered directly to tagged-pointer
+/// LLVM IR instead of 24-byte `buf<T>` operations: the 8 primitives currently in
+/// `std/mem/box.blood`, plus the staged 9th (`IntoInner`, tracked in #10375).
 @derive(Eq, Copy)
 pub enum StdBoxPrimitive {
     New { box_ty: u32, elem_ty: u32 },
@@ -254,6 +254,11 @@ pub enum StdBoxPrimitive {
     View { box_ty: u32, elem_ty: u32 },
     Set { box_ty: u32, elem_ty: u32 },
     Take { box_ty: u32, elem_ty: u32 },
+    /// Staged for `std.Box.into_inner` (#10375). The pinned `v0.0.25` seed
+    /// (`.github/release/seed.json`) lowers `std.Box<T>` as an 8-byte tagged pointer (4 bytes on
+    /// 32-bit) and only recognizes the 8 existing primitives, so adding `into_inner` to
+    /// `std/mem/box.blood` before the seed includes `IntoInner` passes `check` and the BIR VM but
+    /// miscompiles native calls as 24-byte `buf<T>` ops (`SIGSEGV`).
     IntoInner { box_ty: u32, elem_ty: u32 },
 }
 
@@ -264,12 +269,10 @@ priv enum BoxSlotTouch { None, SelfField, SelfElem, OtherBoxSlot }
 priv enum BoxSigKind { New, Set, ViewOfMut, Take, IntoInner, ViewOf, View, IsEmpty, Get, IsEmptyOrGet }
 
 @derive(Copy, Eq)
-priv enum BoxIntoInnerDrop {
-    Init,
-    Taken { reg: u32 },
-    Staged { slot: u32 },
-    Dropped,
-}
+priv enum BoxIntoInnerOut { Init, Popped { reg: u32 }, Stored { slot: u32 }, Loaded { reg: u32 } }
+
+@derive(Copy, Eq)
+priv enum BoxIntoInnerDrop { Init, Taken { reg: u32 }, Staged { slot: u32 }, Cleared { slot: u32 }, Dropped }
 
 @derive(Copy)
 priv struct BoxSig {
@@ -416,7 +419,92 @@ priv fn box_match_sig(f: BirFunction, types: Vec<BirTypeNode>, box_elem_of_def: 
     }
 }
 
-/// Structurally classifies `f` as one of the 9 `std.Box<T>` primitives in `std/mem/box.blood`
+/// Strict single-block allowlist for the staged `std.Box.into_inner` body (#10375):
+/// `let out = std.buf.pop<T>(mut b.slot); vec_buf_drop_from<T>(move b.slot, 0u64); out`.
+/// Rejects extra control flow, register redefinitions, non-zero `BufDropFrom.start`, unreturned
+/// popped values, and any instruction outside the canonical lowering.
+priv fn box_is_into_inner_body(f: BirFunction, types: Vec<BirTypeNode>, ps: u32, box_elem_of_def: u32 -> Option<u32>) -> bool {
+    if f.blocks.len() != 1 { return false }
+    let self_slot: Option<u32> = .Some(ps)
+    let out: BoxIntoInnerOut = .Init
+    let drop: BoxIntoInnerDrop = .Init
+    let out_slot: Option<u32> = .None
+    let stage_slot: Option<u32> = .None
+    let seen_defs: Vec<u32> = Vec.new()
+    let zero_regs: Vec<u32> = Vec.new()
+    let reserve_regs: Vec<u32> = Vec.new()
+    let blk = f.blocks[0]
+    for inst in blk.insts {
+        let (d0, d1) = op_defs(inst.op)
+        if d0 is .Some(r) { if seen_defs.contains(r) { return false }; seen_defs.push(r) }
+        if d1 is .Some(r) { if seen_defs.contains(r) { return false }; seen_defs.push(r) }
+        match inst.op {
+            .LoadPlace { dst, place } => match box_place_touch(f, types, place, self_slot, box_elem_of_def) {
+                .SelfField => match inst.ownership {
+                    .Some(.Read { dst: od, .. }) if od == dst => reserve_regs.push(dst)
+                    .Some(.Take { dst: od, .. }) if od == dst && !(out is .Init) && drop is .Init => {
+                        drop = .Taken { reg: dst }
+                    }
+                    _ => return false
+                }
+                .None => {
+                    if !(place.projections.len() == 0 && out is .Stored { slot } && place.root == slot
+                        && inst.ownership is .Some(.Copy { dst: od, .. }) && od == dst) { return false }
+                    out = .Loaded { reg: dst }
+                }
+                .SelfElem | .OtherBoxSlot => return false
+            }
+            .TakeSlot { dst, slot } => {
+                if !(out is .Stored { slot: os } && slot == os
+                    && inst.ownership is .Some(.Take { dst: od, .. }) && od == dst) { return false }
+                out = .Loaded { reg: dst }
+            }
+            .BufPop { dst, place, .. } => {
+                if !(inst.ownership is .None && out is .Init
+                    && box_place_touch(f, types, place, self_slot, box_elem_of_def) is .SelfField) { return false }
+                out = .Popped { reg: dst }
+            }
+            .StorePlace { place, src } => {
+                if place.projections.len() != 0 || place.root == ps { return false }
+                let is_fill = inst.ownership is .Some(.Fill { src: .Consume { reg: cr }, .. }) && cr == src
+                if out is .Popped { reg } && src == reg && (inst.ownership is .None || is_fill) && stage_slot != .Some(place.root) {
+                    out = .Stored { slot: place.root }; out_slot = .Some(place.root)
+                } else if drop is .Taken { reg } && src == reg && is_fill && out_slot != .Some(place.root) {
+                    drop = .Staged { slot: place.root }; stage_slot = .Some(place.root)
+                } else {
+                    return false
+                }
+            }
+            .Const { dst, value } => {
+                if !(inst.ownership is .None) { return false }
+                match value {
+                    .Scalar { scalar: .U64, bits: 0 } => zero_regs.push(dst)
+                    .Unit => ()
+                    _ => return false
+                }
+            }
+            .BufDropFrom { place, start } => {
+                if !(inst.ownership is .None && place.projections.len() == 0
+                    && drop is .Staged { slot } && place.root == slot && zero_regs.contains(start)) { return false }
+                drop = .Cleared { slot: place.root }
+            }
+            .DropSlot { slot } => {
+                if !(drop is .Cleared { slot: ss } && slot == ss
+                    && inst.ownership is .Some(.Drop { access: .Root { at }, .. })
+                    && at.root == ss && at.projections.len() == 0) { return false }
+                drop = .Dropped
+            }
+            _ => return false
+        }
+    }
+    if !(drop is .Dropped && out is .Loaded { reg: ret_reg } && blk.term is .Return { value, .. } && value == ret_reg) {
+        return false
+    }
+    reserve_regs.len() == 0 || !box_any_reg_read(f, reserve_regs)
+}
+
+/// Structurally classifies `f` as one of the 8 `std.Box<T>` primitives in `std/mem/box.blood`
+/// or the staged 9th (`IntoInner`, #10375)
 /// using `box_elem_of_def` (`Some(T)` iff `def` is an `is_std_box_struct` row). Independent of
 /// display labels, so `--strip-blame` and generic monomorphizations classify identically.
 ///
@@ -443,9 +531,12 @@ pub fn classify_std_box_primitive_with(f: BirFunction, types: Vec<BirTypeNode>, 
         if sd != box_def { return .None }
         .Some(ps)
     }
+    if kind is .IntoInner {
+        let .Some(ps) = self_slot else { return .None }
+        return if box_is_into_inner_body(f, types, ps, box_elem_of_def) { .Some(.IntoInner { box_ty, elem_ty }) } else { .None }
+    }
     let ops: u8 = 0
     let makes_box = false
-    let drop_phase: BoxIntoInnerDrop = .Init
     let reserve_regs: Vec<u32> = Vec.new()
     for bi in 0..f.blocks.len() {
         for ii in 0..f.blocks[bi].insts.len() {
@@ -468,14 +559,11 @@ pub fn classify_std_box_primitive_with(f: BirFunction, types: Vec<BirTypeNode>, 
                 }
                 .LoadPlace { dst, place } => match box_place_touch(f, types, place, self_slot, box_elem_of_def) {
                     .None => ()
-                    .SelfField => match inst.ownership {
+                    .SelfField => {
                         // `v_operands` emits a discarded reservation `Op.Read` on `b.slot` before `buf_*`
                         // intrinsics when the argument is not a direct trailing or deferred `mut` place.
-                        .Some(.Read { dst: od, .. }) if od == dst => reserve_regs.push(dst)
-                        .Some(.Take { dst: od, .. }) if od == dst && kind is .IntoInner && (ops & BOX_OP_POP) != 0 && drop_phase is .Init => {
-                            drop_phase = .Taken { reg: dst }
-                        }
-                        _ => return .None
+                        if !(inst.ownership is .Some(.Read { dst: od, .. }) && od == dst) { return .None }
+                        reserve_regs.push(dst)
                     }
                     .SelfElem => {
                         let ok = match inst.ownership {
@@ -498,27 +586,7 @@ pub fn classify_std_box_primitive_with(f: BirFunction, types: Vec<BirTypeNode>, 
                     ops = box_record_field_touch(ops, box_place_touch(f, types, place, self_slot, box_elem_of_def), bit, BOX_OP_OTHER_LEN_SLICE) ?? return .None
                 }
                 .BufPop { place, .. } => {
-                    let touch = box_place_touch(f, types, place, self_slot, box_elem_of_def)
-                    if kind is .IntoInner && (!(touch is .SelfField) || (ops & BOX_OP_POP) != 0) { return .None }
-                    ops = box_record_field_touch(ops, touch, BOX_OP_POP, 0) ?? return .None
-                }
-                .StorePlace { place, src } => {
-                    if !(box_place_touch(f, types, place, self_slot, box_elem_of_def) is .None) { return .None }
-                    if kind is .IntoInner && drop_phase is .Taken { reg } && src == reg {
-                        let is_fill = inst.ownership is .Some(.Fill { src: .Consume { reg: cr }, .. }) && cr == reg
-                        if !is_fill || place.projections.len() != 0 || self_slot == .Some(place.root) { return .None }
-                        drop_phase = .Staged { slot: place.root }
-                    }
-                }
-                .BufDropFrom { place, .. } => {
-                    if !(box_place_touch(f, types, place, self_slot, box_elem_of_def) is .None) { return .None }
-                    if kind is .IntoInner {
-                        if drop_phase is .Staged { slot } && place.projections.len() == 0 && place.root == slot {
-                            drop_phase = .Dropped
-                        } else {
-                            return .None
-                        }
-                    }
+                    ops = box_record_field_touch(ops, box_place_touch(f, types, place, self_slot, box_elem_of_def), BOX_OP_POP, 0) ?? return .None
                 }
                 .BufPush { place, .. } => {
                     ops = box_record_field_touch(ops, box_place_touch(f, types, place, self_slot, box_elem_of_def), BOX_OP_PUSH, 0) ?? return .None
@@ -550,7 +618,7 @@ pub fn classify_std_box_primitive_with(f: BirFunction, types: Vec<BirTypeNode>, 
         .Set => if ops == (BOX_OP_PUSH | BOX_OP_SET) { .Some(.Set { box_ty, elem_ty }) } else { .None }
         .ViewOfMut => if ops == BOX_OP_SLICE_MUT || ops == (BOX_OP_LEN | BOX_OP_SLICE_MUT) { .Some(.ViewOfMut { box_ty, elem_ty }) } else { .None }
         .Take => if ops == BOX_OP_POP { .Some(.Take { box_ty, elem_ty }) } else { .None }
-        .IntoInner => if ops == BOX_OP_POP && drop_phase is .Dropped { .Some(.IntoInner { box_ty, elem_ty }) } else { .None }
+        .IntoInner => .None
         .ViewOf => if ops == BOX_OP_SLICE_RO || ops == (BOX_OP_LEN | BOX_OP_SLICE_RO) { .Some(.ViewOf { box_ty, elem_ty }) } else { .None }
         .View => if ops == BOX_OP_READ { .Some(.View { box_ty, elem_ty }) } else { .None }
         .IsEmpty => if ops == BOX_OP_LEN { .Some(.IsEmpty { box_ty, elem_ty }) } else { .None }
