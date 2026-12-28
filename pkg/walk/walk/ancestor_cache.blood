@@ -1,0 +1,144 @@
+/// Per-walk memoization of ancestor `.git` probes, `info/exclude` path resolution, and ancestor
+/// ignore-file reads (including negative hits and errors). Shared by `Walk.next` and
+/// `Walk.next_raw`; single-root walks bypass it and allocate nothing.
+namespace walk
+
+/// Whether a root-ignore load consults and populates the per-walk ancestor cache.
+@derive(Copy)
+priv enum CacheMode { Bypass, Reuse }
+
+/// How a directory wearing an ignore file's name (`EISDIR`) is handled when reading.
+@derive(Copy, Eq)
+priv enum DirIgnorePolicy { Quiet, Report }
+
+priv fn dir_ignore_policy(tool: ToolIgnore) -> DirIgnorePolicy {
+    if tool_quiet_dir(tool) { .Quiet } else { .Report }
+}
+
+/// Ceiling on total cached ancestor ignore-file payload bytes retained across roots (16 MiB).
+priv const MAX_CACHED_ANCESTOR_BYTES: u64 = 16_777_216
+
+/// Per-`Walk` cache of ancestor `.git` probes, resolved exclude paths, and ignore-file reads.
+priv struct AncestorCache {
+    priv dir_policy: DirIgnorePolicy,
+    priv git_kinds: std.BTreeMap<std.path.OsPath, Option<std.sys.FileKind>>,
+    priv git_excludes: std.BTreeMap<std.path.OsPath, Option<std.path.OsPath>>,
+    priv files: std.BTreeMap<std.path.OsPath, ReadFileRes>,
+    priv file_bytes: u64,
+}
+
+/// Creates an empty ancestor cache without allocating.
+priv fn new_ancestor_cache() -> AncestorCache {
+    AncestorCache {
+        dir_policy: .Quiet, git_kinds: std.BTreeMap.new(), git_excludes: std.BTreeMap.new(),
+        files: std.BTreeMap.new(), file_bytes: 0,
+    }
+}
+
+/// Aligns cached file outcomes with the active `EISDIR` policy when reuse is enabled.
+priv fn prepare_ancestor_cache(mut cache: AncestorCache, mode: CacheMode, tool: ToolIgnore) {
+    if mode is .Bypass { return }
+    let policy = dir_ignore_policy(tool)
+    if cache.dir_policy != policy {
+        cache.files.clear()
+        cache.file_bytes = 0
+        cache.dir_policy = policy
+    }
+}
+
+/// Finds the innermost ancestor directory carrying a `.git` entry, memoizing positive and negative
+/// probes when `mode` is `.Reuse`.
+priv fn find_ancestor_git(
+    mut cache: AncestorCache, mode: CacheMode, ancestors: [RawAncestor],
+    local_git: Option<std.sys.FileKind>, policy: GitIgnorePolicy,
+    stat_git: [u8] -> Option<std.sys.FileKind>,
+) -> Option<(u64, std.sys.FileKind)> {
+    if local_git is .Some || policy is .Never { return .None }
+    for i in 0..ancestors.len() {
+        let dir = ancestors[i].dir.view_of()
+        let found = match mode {
+            .Bypass => stat_git(dir),
+            .Reuse => {
+                let key = std.path.OsPath.from_bytes(dir)
+                if cache.git_kinds.get_cloned(key) is .Some(hit) { hit } else {
+                    let probed = stat_git(dir)
+                    cache.git_kinds.insert(move key, probed)
+                    probed
+                }
+            },
+        }
+        if found is .Some(kind) { return .Some((i, kind)) }
+    }
+    .None
+}
+
+/// Compacts spare read-buffer capacity and inserts `res` into `cache.files`, clearing prior file
+/// entries first if retaining `res` would exceed `MAX_CACHED_ANCESTOR_BYTES`.
+priv fn insert_cached_ignore_file(
+    mut cache: AncestorCache, move path: std.path.OsPath, move res: ReadFileRes,
+) {
+    let (compact, payload_len) = match move res {
+        .Ok { data } => {
+            let len = data.len()
+            if len > MAX_CACHED_ANCESTOR_BYTES { return }
+            let owned = if data.cap() > len { raw_bytes_from_slice(data.view_of()) } else {
+                move data
+            }
+            (ReadFileRes.Ok { data: owned }, len)
+        },
+        .Skip => (ReadFileRes.Skip, 0u64),
+        .Err => (ReadFileRes.Err, 0u64),
+    }
+    if payload_len > MAX_CACHED_ANCESTOR_BYTES - cache.file_bytes {
+        cache.files.clear()
+        cache.file_bytes = 0
+    }
+    cache.file_bytes += payload_len
+    cache.files.insert(move path, compact)
+}
+
+/// Executes planned root and ancestor ignore jobs in order, caching only `.Ancestor` exclude-path
+/// resolutions and file reads when `mode` is `.Reuse`.
+priv fn apply_root_ignore_jobs(
+    mut cache: AncestorCache, mode: CacheMode, mut ig: Ignore, move jobs: Vec<RootIgnoreJob>,
+    tool: ToolIgnore, iopts: IgnoreOptions, mut bad: Option<str>, mut errors: Vec<str>,
+    resolve_exclude: ([u8], std.sys.FileKind) -> Option<std.path.OsPath>,
+    read_file: [u8] -> ReadFileRes,
+) {
+    let report_non_utf8 = tool_reports_non_utf8(tool, iopts)
+    for job in move jobs {
+        let (path_opt, base, bkind, tier) = match move job {
+            .GitExclude { dir: gd, base, bkind, kind } => {
+                let excl = if bkind is .Ancestor && mode is .Reuse {
+                    let key = std.path.OsPath.from_owned_bytes(move gd)
+                    if cache.git_excludes.get_cloned(key) is .Some(hit) { hit } else {
+                        let found = resolve_exclude(key.view_of(), kind)
+                        cache.git_excludes.insert(move key, found.clone())
+                        found
+                    }
+                } else {
+                    resolve_exclude(gd.view_of(), kind)
+                }
+                (excl, base, bkind, Tier.Exclude)
+            },
+            .File { path, base, bkind, tier } => {
+                (Option.Some(std.path.OsPath.from_owned_bytes(move path)), base, bkind, tier)
+            },
+        }
+        let .Some(path) = move path_opt else { continue }
+        let job_mode: CacheMode = if bkind is .Ancestor { mode } else { .Bypass }
+        if job_mode is .Reuse && cache.files.get_view(path) is .Some(res) {
+            apply_read_res_opt(
+                mut ig, base.view_of(), bkind, res, tier, path.view_of(),
+                report_non_utf8, mut bad, mut errors,
+            )
+            continue
+        }
+        let res = read_file(path.view_of())
+        apply_read_res_opt(
+            mut ig, base.view_of(), bkind, res, tier, path.view_of(),
+            report_non_utf8, mut bad, mut errors,
+        )
+        if job_mode is .Reuse { insert_cached_ignore_file(mut cache, move path, move res) }
+    }
+}
