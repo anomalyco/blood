@@ -29,7 +29,7 @@
 #     matching regular marker file.
 #   - Scrubs all ambient `BLOOD_*` variables (retaining only `BLOOD_JOBS` and `BLOOD_OFFLINE`,
 #     plus the resolved `--cc` and `--cpu` values) and `LLVM_PROFILE_FILE`, and forces
-#     `BLOOD_STD_STORE=0`, `BLOOD_OBJ_CACHE=0`, `BLOOD_DAEMON=0`, and a staged `0700`
+#     `BLOOD_STD_STORE=0`, `BLOOD_OBJ_CACHE=0`, and a staged `0700`
 #     `XDG_CACHE_HOME` (leaving `BLOOD_CACHE_DIR` unset) so builds compile directly from the
 #     staged checkout with no cached objects or ambient `BLOOD_*` overrides. Ambient `BLOOD_LTO` and
 #     `BLOOD_NO_LTO` are ignored; pass `--lto` to select a non-default LTO mode.
@@ -573,7 +573,6 @@ printf 'tls-audit-dump: staging %s (%s) into %s\n' "$harness" "$entry" "$out_dir
     scrub_blood_env
     export BLOOD_STD_STORE=0
     export BLOOD_OBJ_CACHE=0
-    export BLOOD_DAEMON=0
     export XDG_CACHE_HOME="$cache_dir"
     export BLOOD_DB="$db_dir"
     export BLOOD_CC="$cc_abs"
