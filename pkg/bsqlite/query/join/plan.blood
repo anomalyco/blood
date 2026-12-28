@@ -58,15 +58,42 @@ priv fn pick_inner_step(q: Query, t: TableRef, schema: Schema, env: Scope, ids: 
     best_score
 }
 
-/// Checks whether the greedy order starting at `first > 0` actually probes
-/// unmaterialized source 0 via `ProbeRowid` or `ProbeIndex` without reading
-/// pages or mutating planner state.
-priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct], first: u64) -> bool fails { Error } {
-    if env.tables[ids[0]].outer is .None { return true }
+/// Materializing a base-table row retains a `Row` plus `OwnedVal` cells (at
+/// least ~96-128 B/row), roughly 4x a hash-table slot on an already-materialized
+/// relation (~16-32 B/row in `alloc_int_lookup_buckets`).
+priv const MAT_ROW_WEIGHT: u64 = 4
+
+@derive(Copy)
+priv struct OrderEstimate {
+    priv probes_zero: bool,
+    priv mat_rows: u64,
+    priv hash_rows: u64,
+    priv first_rows: u64,
+}
+
+priv fn OrderEstimate.retained_cost(e: OrderEstimate) -> u64 {
+    e.mat_rows.saturating_mul(MAT_ROW_WEIGHT).saturating_add(e.hash_rows)
+}
+
+priv fn better_order_estimate(a: OrderEstimate, b: OrderEstimate) -> bool {
+    let ac = a.retained_cost()
+    let bc = b.retained_cost()
+    if ac != bc { return ac < bc }
+    if a.mat_rows != b.mat_rows { return a.mat_rows < b.mat_rows }
+    a.first_rows < b.first_rows
+}
+
+/// Dry-runs the greedy inner-join order starting at `first` without reading
+/// pages or mutating planner state, reporting whether source 0 is probed (or
+/// already materialized/outer) and the estimated rows materialized or hashed.
+priv fn estimate_inner_order(q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct], first: u64) -> OrderEstimate fails { Error } {
     let n: u64 = ids.len
     let placed: Vec<bool> = Vec.filled(n, false)
     let assigned: Vec<bool> = Vec.with_capacity(conjuncts.len)
     for ci in 0..conjuncts.len { assigned.push(conjuncts[ci].assigned) }
+    let probes_zero: bool = first == 0 || env.tables[ids[0]].outer is .None
+    let mat_rows: u64 = 0
+    let hash_rows: u64 = 0
     let outer_est: u64 = 1
     for k in 0..n {
         let score: CandScore = if k == 0 {
@@ -81,10 +108,16 @@ priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Sco
         } else {
             let step_keys: Vec<JoinKey> = []
             let _ = collect_ready_equi_keys(q, t, s, starts[s], placed.view_of(), conjuncts, assigned.view_of(), .Collect, mut step_keys) { _ => () }
+            let is_base: bool = env.tables[ids[s]].outer is .Some
             let idx_step: Option<(JoinStep, Vec<u64>)> = if step_keys.len() > 0 && env.tables[ids[s]].outer is .Some(ti) {
                 try_build_index_step_many(q, schema, ti, q.sources[s].hint, step_keys.view_of(), [], .None, outer_est, inner_est)?
             } else { .None }
-            if s == 0 { return idx_step is .Some }
+            if idx_step is .Some {
+                if s == 0 { probes_zero = true }
+            } else {
+                if is_base { mat_rows = mat_rows.saturating_add(inner_est) }
+                if step_keys.len() > 0 { hash_rows = hash_rows.saturating_add(inner_est) }
+            }
             let joined: u64 = match idx_step {
                 .Some((step, _)) => next_outer_est(outer_est, inner_est, step, false),
                 .None => if step_keys.len() > 0 {
@@ -102,7 +135,37 @@ priv fn order_probes_source_zero(q: Query, t: TableRef, schema: Schema, env: Sco
             }
         }
     }
-    false
+    OrderEstimate { probes_zero, mat_rows, hash_rows, first_rows: ests[first].est_rows }
+}
+
+/// Picks the outer source before the first `CROSS JOIN` fence that minimizes
+/// estimated base-table materialization and hash-build retention (for joins
+/// whose source 0 is already materialized, bounded by `q.sources.len() <= 16`).
+priv fn choose_first_by_retention(
+    q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64],
+    starts: [u64], ests: [SourceEstimate], conjuncts: [Conjunct],
+) -> Option<(u64, OrderEstimate)> fails { Error } {
+    let n: u64 = ids.len
+    if n < 2 || q.sources[1].cross { return .None }
+    let has_base = for s in 0..n {
+        if env.tables[ids[s]].outer is .Some { break true }
+    } else { false }
+    if !has_base { return .None }
+    let best: Option<u64> = .None
+    let best_est = OrderEstimate { probes_zero: false, mat_rows: 0, hash_rows: 0, first_rows: 0 }
+    for s in 0..n {
+        if s > 0 && q.sources[s].cross { break }
+        let cand = estimate_inner_order(q, t, schema, env, ids, starts, ests, conjuncts, s)?
+        if best is .None || better_order_estimate(cand, best_est) {
+            best = .Some(s)
+            best_est = cand
+            if cand.retained_cost() == 0 && cand.first_rows <= 1 { break }
+        }
+    }
+    match best {
+        .Some(s) => .Some((s, best_est)),
+        .None => .None,
+    }
 }
 
 /// Builds the greedy inner-join plan from `forced_first`. When

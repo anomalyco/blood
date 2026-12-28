@@ -364,3 +364,155 @@ test "materialized join filter split falls back cleanly on ResourceLimit" {
         assert tuple.values[1] is .Null
     }
 }
+
+priv fn run_join_with_headroom(
+    mut p: Pager, s: Schema, sql: str, headroom: u64,
+) -> (Outcome, Relation) needs { std.sys.Fs } fails { Error } {
+    let base = MAX_RETAINED - headroom
+    let env = Scope { tables: [], retained: base, statements: 0, params: [], hash_key: s.hash_key }
+    let q = parse_select(sql)?
+    let rel = relation()
+    let out = Output.memory()
+    let outcome = run_query(mut p, mut q, s, mut env, Run { destination: .Typed }, mut rel, mut out)?
+    assert env.retained == base
+    assert env.tables.len() == 0
+    (outcome, move rel)
+}
+
+test "join: materialized source 0 avoids materializing unindexed bridge tables" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE groups (id TEXT PRIMARY KEY, label TEXT, archived_at INTEGER);
+            CREATE INDEX groups_arch_idx ON groups (archived_at);
+            CREATE TABLE docs (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, grp_id TEXT NOT NULL);
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, grp_id TEXT NOT NULL);
+            CREATE INDEX notes_grp_idx ON notes (grp_id);
+            CREATE TABLE tiny (k INTEGER, v TEXT);
+            CREATE VIRTUAL TABLE docs_fts USING fts5(
+                title, body, content='', contentless_delete=1,
+                tokenize='porter unicode61 remove_diacritics 2'
+            );
+            BEGIN;
+        """)?
+        for i in 1i64..201 {
+            let gid = "g$i"
+            let arch: OwnedVal = if i % 2 == 0 { .Int(1) } else { .Null }
+            let _ = db.exec_params(
+                "INSERT INTO groups VALUES (?1, ?2, ?3)",
+                [OwnedVal.text(gid), OwnedVal.text("label-$i"), arch],
+            )?
+        }
+        for i in 1i64..301 {
+            let g = ((i - 1) % 200) + 1
+            let _ = db.exec_params(
+                "INSERT INTO docs VALUES (?1, ?2, ?3)",
+                [.Int(i), OwnedVal.text("code-$i"), OwnedVal.text("g$g")],
+            )?
+        }
+        for i in 1i64..101 {
+            let _ = db.exec_params("INSERT INTO notes VALUES (?1, ?2)", [.Int(i), OwnedVal.text("g$i")])?
+        }
+        for i in 1i64..6 {
+            let _ = db.exec_params("INSERT INTO tiny VALUES (?1, ?2)", [.Int(i), OwnedVal.text("t$i")])?
+        }
+        // 5 FTS5 inserts plus 1 contentless_delete tombstone -> 4 live matches (> 1, so selective=false).
+        let _ = db.exec("""
+            INSERT INTO docs_fts(rowid, title, body) VALUES (1, 'needle needle', 'alpha');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (2, 'needle', 'archived group');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (3, 'other', 'needle');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (5, 'needle', 'beta');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (7, 'needle', 'deleted');
+            DELETE FROM docs_fts WHERE rowid = 7;
+            COMMIT;
+        """)?
+
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let s = cat.schema
+        // 8 KiB headroom fits 4 FTS5/CTE rows and the result, but cannot materialize
+        // 300-row docs (~50 KiB) or 200-row groups.
+        let tight: u64 = 8_192
+
+        // 1. 3-way FTS5 + IPK bridge (no index on grp_id) + filtered TEXT-PK groups + bm25 LIMIT.
+        let fts_sql = """
+            SELECT d.id, g.label, bm25(docs_fts, 3.0, 1.0) AS rk
+            FROM docs_fts
+            JOIN docs d ON d.id = docs_fts.rowid
+            JOIN groups g ON g.id = d.grp_id
+            WHERE docs_fts MATCH '"needle"' AND g.archived_at IS NULL
+            ORDER BY rk ASC LIMIT 2
+        """
+        let (fts_out, fts_rel) = run_join_with_headroom(mut db.session.pager, s, fts_sql, tight)?
+        assert !(fts_out.plan is .HashJoin)
+        assert fts_rel.rows.len() == 2
+        assert fts_rel.rows[0].vals[0] is .Int(1)
+        assert fts_rel.rows[1].vals[0] is .Int(5)
+
+        // 2. Same 3-way shape with a CTE source 0: probes docs (rowid) then groups (unique index).
+        let cte3_sql = """
+            WITH hits(id) AS (VALUES (1), (2), (3), (5))
+            SELECT d.id FROM hits
+            JOIN docs d ON d.id = hits.id
+            JOIN groups g ON g.id = d.grp_id
+            WHERE g.archived_at IS NULL
+            ORDER BY d.id
+        """
+        let (cte3_out, cte3_rel) = run_join_with_headroom(mut db.session.pager, s, cte3_sql, tight)?
+        assert !(cte3_out.plan is .HashJoin)
+        assert cte3_rel.rows.len() == 3
+        assert cte3_rel.rows[0].vals[0] is .Int(1)
+        assert cte3_rel.rows[1].vals[0] is .Int(3)
+        assert cte3_rel.rows[2].vals[0] is .Int(5)
+
+        // 3. 2-way CTE + filtered IPK base table: probes docs by rowid instead of scanning it.
+        let cte2_sql = """
+            WITH hits(id) AS (VALUES (1), (3), (5))
+            SELECT d.id FROM hits JOIN docs d ON d.id = hits.id
+            WHERE d.grp_id IS NOT NULL ORDER BY d.id
+        """
+        let (cte2_out, cte2_rel) = run_join_with_headroom(mut db.session.pager, s, cte2_sql, tight)?
+        assert !(cte2_out.plan is .HashJoin)
+        assert cte2_rel.rows.len() == 3
+
+        // 4. 2-way small CTE + unindexed base table: streams docs instead of materializing it.
+        let unidx_sql = """
+            WITH hits(k) AS (VALUES ('g1'), ('g3'))
+            SELECT d.id FROM hits JOIN docs d ON d.grp_id = hits.k ORDER BY d.id
+        """
+        let (unidx_out, unidx_rel) = run_join_with_headroom(mut db.session.pager, s, unidx_sql, tight)?
+        assert unidx_out.plan is .HashJoin
+        assert unidx_rel.rows.len() == 4
+
+        // 5. CROSS JOIN fence still prevents moving unindexed docs ahead of hits.
+        let cross_sql = """
+            WITH hits(k) AS (VALUES ('g1'), ('g3'))
+            SELECT d.id FROM hits CROSS JOIN docs d ON d.grp_id = hits.k ORDER BY d.id
+        """
+        assert (try run_join_with_headroom(mut db.session.pager, s, cross_sql, tight)) is .Err(.ResourceLimit)
+        let (_, cross_ok) = run_join_with_headroom(mut db.session.pager, s, cross_sql, 1_048_576)?
+        assert cross_ok.rows.len() == 4
+
+        // 6. 4-way join where selective groups can probe notes, yet cannot probe docs:
+        //    overrides choose_first_inner's groups pick to avoid materializing docs.
+        let four_sql = """
+            WITH hits(id) AS (VALUES (1), (2), (3))
+            SELECT d.id, n.id FROM hits
+            JOIN docs d ON d.id = hits.id
+            JOIN groups g ON g.id = d.grp_id
+            JOIN notes n ON n.grp_id = g.id
+            WHERE g.id = 'g1'
+        """
+        let (_, four_rel) = run_join_with_headroom(mut db.session.pager, s, four_sql, tight)?
+        assert four_rel.rows.len() == 1
+        assert four_rel.rows[0].vals[0] is .Int(1)
+
+        // 7. Larger derived table (100 rows) + tiny unindexed base table (5 rows): keeps
+        //    source 0 outer so only tiny is materialized and hashed (not 100 rows of hits).
+        let big_sql = "SELECT t.k FROM (SELECT id AS k FROM docs WHERE id <= 100) AS hits JOIN tiny t ON t.k = hits.k"
+        let (_, big_order) = b7_inner_order(mut db.session.pager, s, big_sql)?
+        assert big_order.len() == 2
+        assert big_order[0] == 0
+        assert big_order[1] == 1
+    }
+}
