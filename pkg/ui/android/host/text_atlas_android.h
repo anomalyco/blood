@@ -54,6 +54,19 @@ typedef struct BloodAndroidTextSource {
     // Release a bitmap returned by a successful `rasterize` call.
     void (*free_bitmap)(BloodAndroidTextBitmap *bmp);
     bool encoded;
+    // Optional (may be `NULL`). Like `rasterize`, called when a run carries a
+    // non-empty BCP-47 `locale[0..locale_len)` tag.
+    bool (*rasterize_locale)(
+        void *ctx,
+        const uint8_t *text,
+        uint64_t text_len,
+        float size_pt,
+        uint32_t face,
+        const uint8_t *locale,
+        uint64_t locale_len,
+        float scale,
+        uint32_t ink,
+        BloodAndroidTextBitmap *out);
 } BloodAndroidTextSource;
 
 typedef struct BloodAndroidTextQuad {
