@@ -1284,6 +1284,12 @@ priv fn choose_first_inner(q: Query, t: TableRef, schema: Schema, env: Scope, id
     .None
 }
 
+@derive(Copy)
+priv enum PlanFallback {
+    ProbeZero,
+    OnLimit(u64),
+}
+
 priv fn plan_inner(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env: Scope, ids: [u64], starts: [u64], widths: [u64], scans: [SourceScan], mut ests: Vec<SourceEstimate>, base_plan: Plan, mut conjuncts: Vec<Conjunct>, mut retained: u64, mut tuple: Tuple, mut tmp: std.bytes.Bytes) -> InnerPlan needs { std.sys.Fs } fails { Error } {
     plan_inner_with(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, base_plan, mut conjuncts, .Defer, mut retained, mut tuple, mut tmp)?
 }
@@ -1361,34 +1367,28 @@ priv fn plan_inner_with(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut
         return InnerPlan { steps: move steps, plan, empty: false }
     }
     let forced_first: Option<u64> = choose_first_inner(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of())
-    let need_probe_zero: bool = false
+    let fallback: Option<PlanFallback> = .None
     if env.tables[ids[0]].outer is .Some {
         if forced_first is .Some(first) && first > 0 {
-            if estimate_inner_order(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), first)?.probes_zero {
-                need_probe_zero = true
+            if estimate_inner_order(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), first, .ProbeZeroOnly)?.probes_zero {
+                fallback = .Some(.ProbeZero)
             } else {
                 forced_first = .Some(0)
             }
         }
-    } else if forced_first is .Some(first) {
-        // A selective source that can probe one neighbor may still force
-        // materializing a large unindexed bridge table; override only when
-        // another outer source strictly lowers both mat_rows and retained cost.
-        let cur = estimate_inner_order(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), first)?
-        if cur.mat_rows > 0 {
-            if choose_first_by_retention(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of())? is .Some((pick, best)) {
-                if best.mat_rows < cur.mat_rows && better_order_estimate(best, cur) {
-                    forced_first = .Some(pick)
-                }
-            }
-        }
-    } else if choose_first_by_retention(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of())? is .Some((pick, _)) {
-        // Materialized sources (FTS5, CTEs, derived tables, views) already had
-        // their single-source filters applied, so pick_inner_step(k = 0) would
-        // otherwise put any filtered base table ahead of them (tier 6 vs 7).
+    } else if choose_first_by_retention(q, t, schema, env, ids, starts, ests.view_of(), conjuncts.view_of(), forced_first)? is .Some((base_first, pick, best)) {
+        // Materialized sources (FTS5, CTEs, derived tables, views, and eagerly
+        // materialized point-rowid source 0) usually have their single-source
+        // filters applied already, so pick_inner_step(k = 0) would otherwise put
+        // a filtered base table (tier 6) ahead of them (tier 7). If the chosen
+        // order still materializes or hashes, fall back to `base_first` when
+        // planning hits `MAX_RETAINED` (for example on wide rows or keys).
         forced_first = .Some(pick)
+        if best.mat_rows > 0 || best.hash_rows > 0 {
+            fallback = .Some(.OnLimit(base_first))
+        }
     }
-    if need_probe_zero {
+    if fallback is .Some(fb) {
         let saved_env_retained: u64 = env.retained
         let saved_retained: u64 = retained
         let orig_outer: Vec<Option<u64>> = Vec.with_capacity(n)
@@ -1400,12 +1400,21 @@ priv fn plan_inner_with(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut
             let rows: Vec<u64> = if kept[s].active { kept[s].rows.clone() } else { [] }
             saved_kept.push(move rows)
         }
-        match plan_inner_order(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, plan, mut conjuncts, single_ids_by_src.view_of(), single_exprs_by_src.view_of(), mut kept, is_packed_mat.view_of(), forced_first, true, tail_where, mut retained, mut tuple, mut tmp)? {
-            .Some(built) => return move built,
-            .None => (),
+        let require_zero: bool = fb is .ProbeZero
+        let attempt = try plan_inner_order(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, plan, mut conjuncts, single_ids_by_src.view_of(), single_exprs_by_src.view_of(), mut kept, is_packed_mat.view_of(), forced_first, require_zero, tail_where, mut retained, mut tuple, mut tmp)
+        let retry_first: u64 = match move attempt {
+            .Ok(.Some(built)) => return move built,
+            .Ok(.None) => match fb {
+                .ProbeZero => 0,
+                .OnLimit(_) => fail Error.Corrupt,
+            },
+            .Err(.ResourceLimit) => match fb {
+                .OnLimit(base_first) => base_first,
+                .ProbeZero => fail Error.ResourceLimit,
+            },
+            .Err(err) => fail err,
         }
-        // Restore any intermediate state mutated before source 0 lost its probe,
-        // then replan with source 0 streamed first.
+        // Restore any intermediate state mutated before retrying with `retry_first`.
         for s in 0..n {
             if orig_outer[s] is .Some(tidx) && env.tables[ids[s]].outer is .None {
                 let table: Table = schema.tables[tidx]
@@ -1418,9 +1427,13 @@ priv fn plan_inner_with(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut
                 kept[s].rows = std.mem.replace(mut saved_kept[s], [])
             }
         }
+        // A `ResourceLimit` inside `finish_admit_tuple` can leave `tuple` populated.
+        for i in 0..tuple.values.len() { tuple.values[i] = Val.Null }
+        tuple.bytes.clear()
+        tmp.clear()
         env.retained = saved_env_retained
         retained = saved_retained
-        forced_first = .Some(0)
+        forced_first = .Some(retry_first)
     }
     match plan_inner_order(mut p, q, t, schema, mut env, ids, starts, widths, scans, mut ests, plan, mut conjuncts, single_ids_by_src.view_of(), single_exprs_by_src.view_of(), mut kept, is_packed_mat.view_of(), forced_first, false, tail_where, mut retained, mut tuple, mut tmp)? {
         .Some(built) => move built,
