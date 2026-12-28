@@ -774,14 +774,14 @@ if [ "$cross" = 1 ]; then
     file -b "$work/tmp/probe" | grep -q 'ARM aarch64' ||
         die "sysroot probe binary is not ARM aarch64"
 else
-    readelf -n "$work/tmp/probe" > "$work/tmp/probe.notes" 2>/dev/null || :
+    readelf -n "$work/tmp/probe" > "$work/tmp/probe.notes" 2>/dev/null || die "readelf -n failed on sysroot probe binary"
     grep -q 'x86-64-v3' "$work/tmp/probe.notes" || die "sysroot probe binary does not declare x86-64-v3"
 fi
-readelf -d "$work/tmp/probe" > "$work/tmp/probe.dyn" 2>/dev/null || :
+readelf -d "$work/tmp/probe" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on sysroot probe binary"
 if grep -q '(RELR)' "$work/tmp/probe.dyn"; then
     die "sysroot probe binary carries DT_RELR"
 fi
-readelf -V "$work/tmp/probe" > "$work/tmp/probe.ver" 2>/dev/null || :
+readelf -V "$work/tmp/probe" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on sysroot probe binary"
 if grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver"; then
     die "sysroot probe binary carries GLIBC_ABI_DT_RELR"
 fi

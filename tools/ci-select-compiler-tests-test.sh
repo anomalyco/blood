@@ -4611,5 +4611,39 @@ check_select r_fork_backend_suites "compiler/eval/interp.blood selects budget an
 compiler/eval/budget_tests.blood
 compiler/eval/fork_eval_tests.blood
 EOF
+
+# is_git_workspace_manifest fails closed (exit 2) on git cat-file and git ls-tree errors.
+init_repo r_ws_err
+put_file r_ws_err pkg/ui/ws/workspace.blood 'Workspace { members: [] }'
+put_file r_ws_err pkg/ui/ws/sub/a.blood 'fn a() -> u32 { 1 }'
+put_file r_ws_err pkg/ui/ws_sub_tests.blood 'test "t" {}'
+commit_all r_ws_err base
+put_file r_ws_err pkg/ui/ws/sub/a.blood 'fn a() -> u32 { 2 }'
+commit_all r_ws_err edit
+mkdir -p "$tmp/r_ws_err_bin"
+real_git=$(command -v git)
+cat > "$tmp/r_ws_err_bin/git" <<EOF
+#!/bin/sh
+if [ "\$1" = "ls-tree" ]; then
+  for arg in "\$@"; do
+    case \$arg in */workspace.blood) echo "simulated ls-tree error" >&2; exit 128 ;; esac
+  done
+fi
+exec "$real_git" "\$@"
+EOF
+chmod +x "$tmp/r_ws_err_bin/git"
+rc=0
+(CDPATH='' cd -- "$tmp/r_ws_err" && PATH="$tmp/r_ws_err_bin:$PATH" "$test_sh" "$script" HEAD~1 HEAD) > "$out" 2> "$err" || rc=$?
+if [ "$rc" -eq 2 ] && grep -q 'git ls-tree failed' "$err"; then
+  pass=$((pass + 1))
+else
+  fail=$((fail + 1))
+  printf 'FAIL is_git_workspace_manifest ls-tree error: rc=%s stderr=%s\n' "$rc" "$(cat "$err")" >&2
+fi
+ws_oid=$(git -C "$tmp/r_ws_err" rev-parse HEAD:pkg/ui/ws/workspace.blood)
+ws_obj="$tmp/r_ws_err/.git/objects/$(printf '%s' "$ws_oid" | cut -c1-2)/$(printf '%s' "$ws_oid" | cut -c3-)"
+rm -f "$ws_obj"
+check_select r_ws_err "is_git_workspace_manifest fails closed on missing workspace.blood blob" HEAD~1 HEAD 2 <<'EOF'
+EOF
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
