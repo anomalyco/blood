@@ -204,6 +204,7 @@ const clampI32 = v => v > 0x7fffffff ? 0x7fffffff : v < -0x80000000 ? -0x8000000
 const isInputElement = node => !!node && (typeof HTMLInputElement !== 'undefined' ? node instanceof HTMLInputElement : node.tagName === 'INPUT')
 const isEditableTarget = node => isInputElement(node) || (!!node && (node.tagName === 'TEXTAREA' || !!node.isContentEditable))
 const isTextTarget = node => isEditableTarget(node) || (!!node && node.tagName === 'SELECT')
+const isNodeComposing = node => typeof node?.isComposing === 'function' && !!node.isComposing()
 const INTERACTIVE_SELECTOR = 'a,button,summary,details,input,textarea,select,[contenteditable]:not([contenteditable="false"]),[tabindex]:not([tabindex="-1"])'
 const INTERACTIVE_TAGS = new Set(['A', 'BUTTON', 'SUMMARY', 'DETAILS', 'INPUT', 'TEXTAREA', 'SELECT'])
 const isInteractiveOutside = node => {
@@ -317,6 +318,22 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
   const parked = new Set()
   let syncing = false, destroyed = false, lastFocus = 0n, syncedFocus = 0n, blurring = null
   let lastSyncOwned = false, hadExternalBlur = false
+  let pendingTab = null, pendingTabTimer = null
+  const noteTab = evOrOn => {
+    if (pendingTabTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(pendingTabTimer)
+      pendingTabTimer = null
+    }
+    pendingTab = (evOrOn && !destroyed) ? evOrOn : null
+    // Sequential focus navigation runs as the keydown default action (after microtasks,
+    // before the next task), so expire an unconsumed Tab on a 0 ms timer.
+    if (pendingTab && typeof setTimeout === 'function') {
+      pendingTabTimer = setTimeout(() => {
+        pendingTabTimer = null
+        pendingTab = null
+      }, 0)
+    }
+  }
   let modalOpen = false, modalReturnId = 0n, modalReturnEl = null
   let prevAccessInert = false, prevAccessAriaHidden = null
   let prevOverlayRole = null, prevOverlayAriaModal = null, prevOverlayTabIndex = null, prevOverlayAriaLabel = null
@@ -486,6 +503,9 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     b.dataset.id = id.toString(16).padStart(16, '0')
     b.onfocus = () => {
       if (syncing) return
+      const fromTab = !!pendingTab
+        && !(typeof pendingTab === 'object' && pendingTab.defaultPrevented)
+      noteTab(false)
       hadExternalBlur = false
       clearBlurDrop(b)
       for (const pid of [...parked]) {
@@ -493,11 +513,16 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
         const pb = nodes.get(pid)
         if (pb && !pb.isComposing?.()) dropNode(pid, pb)
       }
-      setClass('pointer-focus', !!(getPointerMode && getPointerMode()))
+      const pointerMode = !!(getPointerMode && getPointerMode())
+      setClass('pointer-focus', pointerMode)
+      const preValue = input ? b.value : ''
+      const preSelectedAll = input && preValue.length > 0
+        && b.selectionStart === 0 && b.selectionEnd === preValue.length
       action(focus, id)
-      if (input && !b.readOnly) {
+      if (input && !destroyed && nodes.get(id) === b && !b.readOnly && !b.isComposing?.()) {
         const end = encoder.encode(b.value).length
-        commit(id, EDIT_OP.select, end, end, '', b.syncEditor.rev())
+        const selectAll = !pointerMode && (fromTab || (preSelectedAll && b.value === preValue))
+        commit(id, EDIT_OP.select, selectAll ? 0 : end, end, '', b.syncEditor.rev())
       }
     }
     if (!input) b.onclick = () => action(press, id)
@@ -518,15 +543,22 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     if (emitClear) action(focus, 0n)
   }
   const onKeyDown = e => {
-    if (e.defaultPrevented || e.metaKey || e.altKey || e.ctrlKey || e.isComposing) return
+    if (e.defaultPrevented || e.metaKey || e.altKey || e.ctrlKey || e.isComposing) {
+      noteTab(false)
+      return
+    }
     const wasPointer = !!(getPointerMode && getPointerMode())
     if (isTextTarget(e.target)) {
-      if (e.target.isComposing?.() || e.keyCode === 229) return
+      if (isNodeComposing(e.target) || e.keyCode === 229) {
+        noteTab(false)
+        return
+      }
       const forward = inAccess(e.target) && (
         (e.key === 'Escape' && isEditableTarget(e.target)) ||
         (e.key === 'Enter' && isInputElement(e.target))
       )
       if (forward) {
+        noteTab(false)
         e.preventDefault()
         setClass('pointer-focus', false)
         if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, keyCode(e.key))
@@ -535,10 +567,14 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       }
       if (e.key === 'Tab') {
         setClass('pointer-focus', false)
+        noteTab(e)
         if (wasPointer) send(ev.key, 0, 0)
+      } else {
+        noteTab(false)
       }
       return
     }
+    noteTab(e.key === 'Tab' && e.keyCode !== 229 ? e : false)
     const code = keyCode(e.key)
     if (code || isNavKey(e.key)) setClass('pointer-focus', false)
     if (!code) {
@@ -798,8 +834,10 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
     if (clearedParkedFocus && !destroyed && !syncing) action(focus, 0n)
     else if (restoredFocusId !== 0n && !destroyed && !syncing) action(focus, restoredFocusId)
   }
+  sync.noteTab = noteTab
   sync.destroy = () => {
     destroyed = true
+    noteTab(false)
     restoreModalAttrs()
     lastSyncOwned = false
     hadExternalBlur = false
@@ -878,7 +916,7 @@ export async function start(opts = {}) {
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
-  let lastInputWasPointer = false, lastFrame = null, lastStepNow = 0
+  let lastInputWasPointer = false, bloodPointerMode = false, lastFrame = null, lastStepNow = 0
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
     const vis = showShapes ? 'visible' : 'hidden'
@@ -978,9 +1016,22 @@ export async function start(opts = {}) {
     lastFrame = null
     lastInterleaved = false
     try {
-      if (type === ev.key) lastInputWasPointer = false
+      let preQuit = false
+      if (type === ev.down) {
+        bloodPointerMode = true
+      } else if (type === ev.key) {
+        lastInputWasPointer = false
+        bloodPointerMode = false
+      } else if (type === ev.access && mods === focus && !lastInputWasPointer && bloodPointerMode
+          && (a !== 0 || b !== 0)) {
+        // Window blur clears JS pointer mode without waking Blood; sync Blood's
+        // last_was_pointer before a non-pointer focus such as address-bar Tab.
+        bloodPointerMode = false
+        frame = ui.step(now, ev.key, 0, 0, 0)
+        preQuit = !!frame.quit
+      }
       lastStepNow = now
-      frame = ui.step(now, type, mods, a, b)
+      if (!preQuit) frame = ui.step(now, type, mods, a, b)
       if (frame.quit) {
         setText('status', 'Closed')
         setText('counter', `${++serial} · closed`)
@@ -1117,6 +1168,7 @@ export async function start(opts = {}) {
     listen(surface, 'pointerdown', e => {
       if (tornDown) return
       lastInputWasPointer = true
+      sync?.noteTab(false)
       access.classList.add('pointer-focus')
       accessOverlay.classList.add('pointer-focus')
       if (pointer !== null || e.button !== 0 || !e.isPrimary) return
@@ -1180,9 +1232,12 @@ export async function start(opts = {}) {
     listen(window, 'keydown', e => {
       if (tornDown || ui.dead) return
       const noMod = !e.metaKey && !e.ctrlKey && !e.altKey
+      const isTab = noMod && !e.isComposing && !e.defaultPrevented && e.key === 'Tab'
+        && e.keyCode !== 229 && !isNodeComposing(e.target)
+      sync?.noteTab(isTab ? e : false)
       let needKeyModeSync = false
       if (noMod && !e.isComposing && !e.defaultPrevented && (e.key === 'Tab' || (!isTextTarget(e.target) && isNavKey(e.key)))) {
-        needKeyModeSync = lastInputWasPointer
+        needKeyModeSync = lastInputWasPointer || bloodPointerMode
         lastInputWasPointer = false
         access.classList.remove('pointer-focus')
         accessOverlay.classList.remove('pointer-focus')
@@ -1231,7 +1286,12 @@ export async function start(opts = {}) {
         syncKeyMode()
       }
     })
-    listen(window, 'blur', () => { releasePointer(); send(ev.cancel) })
+    listen(window, 'blur', () => {
+      sync?.noteTab(false)
+      releasePointer()
+      send(ev.cancel)
+      lastInputWasPointer = false
+    })
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)

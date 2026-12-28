@@ -1316,6 +1316,7 @@ function makeMockWindow() {
   const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
   const origFetch = globalThis.fetch
   const origUsage = globalThis.GPUBufferUsage
+  const origTexUsage = globalThis.GPUTextureUsage
   let destroyed = 0
   let unconfigured = 0
   let failed = 0
@@ -1332,6 +1333,7 @@ function makeMockWindow() {
     },
   })
   globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
   Object.defineProperty(globalThis.navigator, 'gpu', {
     configurable: true,
     value: {
@@ -1371,6 +1373,8 @@ function makeMockWindow() {
     globalThis.fetch = origFetch
     if (origUsage === undefined) delete globalThis.GPUBufferUsage
     else globalThis.GPUBufferUsage = origUsage
+    if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+    else globalThis.GPUTextureUsage = origTexUsage
   }
 }
 
@@ -2247,6 +2251,7 @@ function makeMockWindow() {
   const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
   const origFetch = globalThis.fetch
   const origUsage = globalThis.GPUBufferUsage
+  const origTexUsage = globalThis.GPUTextureUsage
   const origWarn = console.warn
   const makeMockWebGpu = () => {
     const buffers = []
@@ -2261,6 +2266,9 @@ function makeMockWindow() {
         const b = { id: buffers.length, size, usage, destroyed: 0, destroy() { this.destroyed++ } }
         buffers.push(b)
         return b
+      },
+      createTexture({ size, format, usage }) {
+        return { size, format, usage, createView() { return 'offscreen' }, destroy() {} }
       },
       createBindGroup(desc) {
         bindGroups.push(desc)
@@ -2327,6 +2335,7 @@ function makeMockWindow() {
   }
 
   globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
   globalThis.fetch = async () => ({ ok: true, async text() { return '' } })
   try {
     // 20a. WebGPU with overlay canvas.
@@ -2362,23 +2371,25 @@ function makeMockWindow() {
     const stagedXs = [0, 1, 2, 3].map(i => new DataView(stagedWrite.copy.buffer).getFloat32(i * STRIDE.quad, true))
     assert.deepEqual(stagedXs, [20, 40, 10, 30])
     assert.equal(env.getOvTex(), 1)
-    assert.equal(env.submits[2][0].passes.length, 2)
+    assert.equal(env.submits[2][0].passes.length, 4)
     assert.deepEqual(env.submits[2][0].passes[0].draws, [[6, 2, 0, 0]])
-    assert.deepEqual(env.submits[2][0].passes[1].draws, [[6, 2, 0, 2]])
-    assert.equal(env.submits[2][0].passes[1].loadOp, 'clear')
+    assert.deepEqual(env.submits[2][0].passes[1].draws, [[3, undefined, undefined, undefined]])
+    assert.deepEqual(env.submits[2][0].passes[2].draws, [[6, 2, 0, 2]])
+    assert.equal(env.submits[2][0].passes[2].loadOp, 'clear')
+    assert.deepEqual(env.submits[2][0].passes[3].draws, [[3, undefined, undefined, undefined]])
 
     // Frame 3: base-only -> dirty -> cleared (overlay cleared with 0 draws).
     draw({ quads: baseOnly, count: 1, clips: new Uint8Array(0), clipCount: 0 }, 320, 200, 2)
     assert.equal(env.getOvTex(), 2)
-    assert.equal(env.submits[3][0].passes.length, 2)
-    assert.deepEqual(env.submits[3][0].passes[1].draws, [])
+    assert.equal(env.submits[3][0].passes.length, 3)
+    assert.deepEqual(env.submits[3][0].passes[2].draws, [])
 
     // Frame 4: base-only -> cleared -> clean (overlay skipped again).
     draw({ quads: baseOnly, count: 1, clips: new Uint8Array(0), clipCount: 0 }, 320, 200, 2)
     assert.equal(env.getOvTex(), 2)
-    assert.equal(env.submits[4][0].passes.length, 1)
+    assert.equal(env.submits[4][0].passes.length, 2)
 
-    // Frame 5: grow storage (>128) and clip (>16) buffers and rebind.
+    // Frame 5: grow storage (>128) and clip (>16) buffers and rebind (plus 1 present bind group).
     const bigQuads = new Uint8Array(130 * STRIDE.quad)
     const bigClips = new Uint8Array(17 * STRIDE.clip)
     env.writes.length = 0
@@ -2387,7 +2398,7 @@ function makeMockWindow() {
     assert.equal(env.buffers[2].destroyed, 1)
     assert.equal(env.buffers[4].size, 256 * STRIDE.quad)
     assert.equal(env.buffers[5].size, 32 * STRIDE.clip)
-    assert.equal(env.bindGroups.length, 2)
+    assert.equal(env.bindGroups.length, 3)
     assert.equal(env.writes.find(w => w.bufferId === 5).size, 17 * STRIDE.clip)
     assert.equal(new DataView(env.writes[0].copy.buffer).getUint32(12, true), 5)
     const tp = env.writes.find(w => w.bufferId === 3)
@@ -2408,8 +2419,9 @@ function makeMockWindow() {
     Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: single.gpu })
     const [, drawSingle, destroySingle] = await renderer(single.makeCanvas('base', 100, 100), () => assert.fail('unexpected fail'), null)
     drawSingle({ quads: mkQuads([[1, 0], [2, QUAD_OVERLAY], [3, 0]]), count: 3, clips: new Uint8Array(0), clipCount: 0 }, 100, 100, 1)
-    assert.equal(single.submits[0][0].passes.length, 1)
+    assert.equal(single.submits[0][0].passes.length, 2)
     assert.deepEqual(single.submits[0][0].passes[0].draws, [[6, 3, 0, 0]])
+    assert.deepEqual(single.submits[0][0].passes[1].draws, [[3, undefined, undefined, undefined]])
     destroySingle()
 
     // 20c. Canvas 2D overlayDirty transitions (clean -> dirty -> cleared -> clean).
@@ -2439,6 +2451,8 @@ function makeMockWindow() {
     console.warn = origWarn
     if (origUsage === undefined) delete globalThis.GPUBufferUsage
     else globalThis.GPUBufferUsage = origUsage
+    if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+    else globalThis.GPUTextureUsage = origTexUsage
   }
 }
 
@@ -2613,6 +2627,7 @@ function makeMockWindow() {
   const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
   const origFetch = globalThis.fetch
   const origUsage = globalThis.GPUBufferUsage
+  const origTexUsage = globalThis.GPUTextureUsage
   const origWarn = console.warn
   const makeMockWebGpu = () => {
     const buffers = []
@@ -2627,6 +2642,7 @@ function makeMockWindow() {
         buffers.push(b)
         return b
       },
+      createTexture() { return { createView() { return 'offscreen' }, destroy() {} } },
       createBindGroup(desc) { return { desc } },
       createCommandEncoder() {
         const passes = []
@@ -2704,6 +2720,7 @@ function makeMockWindow() {
   }
 
   globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
   globalThis.fetch = async () => ({ ok: true, async text() { return '' } })
   try {
     const env = makeMockWebGpu()
@@ -2721,7 +2738,7 @@ function makeMockWindow() {
     assert.equal(env.writes.find(w => w.bufferId === 1).src, validOrdered.buffer)
     assert.equal(env.writes.find(w => w.bufferId === 2).size, 2 * STRIDE.clip)
     assert.deepEqual(env.submits[0][0].passes[0].draws, [[6, 1, 0, 0]])
-    assert.deepEqual(env.submits[0][0].passes[1].draws, [[6, 1, 0, 1]])
+    assert.deepEqual(env.submits[0][0].passes[2].draws, [[6, 1, 0, 1]])
 
     // Frame B: clipCount shrinks to 1 (slot 1 is stale in clipCap=16 buffer, slot 5 is zero).
     // OOB indexed quads are dropped while valid indexed and inline quads compact into staging.
@@ -2740,7 +2757,7 @@ function makeMockWindow() {
     assert.deepEqual(readXs(wB), [10, 30, 50])
     assert.equal(env.writes.find(w => w.bufferId === 2).size, STRIDE.clip)
     assert.deepEqual(env.submits[1][0].passes[0].draws, [[6, 2, 0, 0]])
-    assert.deepEqual(env.submits[1][0].passes[1].draws, [[6, 1, 0, 2]])
+    assert.deepEqual(env.submits[1][0].passes[2].draws, [[6, 1, 0, 2]])
 
     // Frame C: clipCount === 0 (e.g. window.js short copy) drops all indexed quads;
     // storage/clip writes and draws are skipped while both passes still clear (overlay dirty -> clean).
@@ -2839,6 +2856,8 @@ function makeMockWindow() {
     console.warn = origWarn
     if (origUsage === undefined) delete globalThis.GPUBufferUsage
     else globalThis.GPUBufferUsage = origUsage
+    if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+    else globalThis.GPUTextureUsage = origTexUsage
   }
 
   // drawQuads2d and readRuns normalize clips via validCount: non-ArrayBufferView clips drop indexed quads and fail closed to emptyClip() on runs.
@@ -3560,6 +3579,7 @@ function makeMockWindow() {
       createShaderModule() { return {} },
       async createRenderPipelineAsync() { return { getBindGroupLayout() { return {} } } },
       createBuffer() { return { destroy() {} } },
+      createTexture() { return { createView() { return {} }, destroy() {} } },
       createBindGroup() { return {} },
       createCommandEncoder() {
         return {
@@ -3612,7 +3632,9 @@ function makeMockWindow() {
   })
   for (const mode of ['raf', 'timer']) {
     const origUsage = globalThis.GPUBufferUsage
+    const origTexUsage = globalThis.GPUTextureUsage
     globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+    globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
     try {
       const env = makeHostWebGpu()
       await withHostEnv({ getContext: env.getContext, gpu: env.gpu, fetch: webGpuFetch }, async ({
@@ -3680,13 +3702,17 @@ function makeMockWindow() {
     } finally {
       if (origUsage === undefined) delete globalThis.GPUBufferUsage
       else globalThis.GPUBufferUsage = origUsage
+      if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+      else globalThis.GPUTextureUsage = origTexUsage
     }
   }
 
   // Device loss before openWindow resolves rejects start(), destroys the renderer, and removes overlays.
   {
     const origUsage = globalThis.GPUBufferUsage
+    const origTexUsage = globalThis.GPUTextureUsage
     globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+    globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
     try {
       const ref = {}
       const env = makeHostWebGpu({ resolveLostRef: ref })
@@ -3721,6 +3747,8 @@ function makeMockWindow() {
     } finally {
       if (origUsage === undefined) delete globalThis.GPUBufferUsage
       else globalThis.GPUBufferUsage = origUsage
+      if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+      else globalThis.GPUTextureUsage = origTexUsage
     }
   }
 
@@ -3729,7 +3757,9 @@ function makeMockWindow() {
   // once, the renderer is destroyed, and created overlays are removed.
   {
     const origUsage = globalThis.GPUBufferUsage
+    const origTexUsage = globalThis.GPUTextureUsage
     globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+    globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
     try {
       const ref = {}
       const env = makeHostWebGpu({ resolveLostRef: ref })
@@ -3766,6 +3796,8 @@ function makeMockWindow() {
     } finally {
       if (origUsage === undefined) delete globalThis.GPUBufferUsage
       else globalThis.GPUBufferUsage = origUsage
+      if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+      else globalThis.GPUTextureUsage = origTexUsage
     }
   }
 
@@ -3773,7 +3805,9 @@ function makeMockWindow() {
   // renderer, removes created overlays, and rejects start() with the original device-loss error.
   {
     const origUsage = globalThis.GPUBufferUsage
+    const origTexUsage = globalThis.GPUTextureUsage
     globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+    globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
     try {
       const ref = {}
       const env = makeHostWebGpu({ resolveLostRef: ref })
@@ -3817,6 +3851,8 @@ function makeMockWindow() {
     } finally {
       if (origUsage === undefined) delete globalThis.GPUBufferUsage
       else globalThis.GPUBufferUsage = origUsage
+      if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+      else globalThis.GPUTextureUsage = origTexUsage
     }
   }
 
@@ -3824,7 +3860,9 @@ function makeMockWindow() {
   // renderer, surfaces the original device-loss error, and does not reject the lost handler.
   {
     const origUsage = globalThis.GPUBufferUsage
+    const origTexUsage = globalThis.GPUTextureUsage
     globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+    globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
     try {
       const outcome = { done: false, err: null }
       const env = makeHostWebGpu({ onLostHandler: outcome })
@@ -3866,6 +3904,8 @@ function makeMockWindow() {
     } finally {
       if (origUsage === undefined) delete globalThis.GPUBufferUsage
       else globalThis.GPUBufferUsage = origUsage
+      if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+      else globalThis.GPUTextureUsage = origTexUsage
     }
   }
 }
@@ -4140,12 +4180,14 @@ function makeMockWindow() {
   const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
   const origFetch = globalThis.fetch
   const origUsage = globalThis.GPUBufferUsage
+  const origTexUsage = globalThis.GPUTextureUsage
   const writes = [], submits = []
   let nextBufId = 0
   const device = {
     createShaderModule() { return {} },
     async createRenderPipelineAsync() { return { getBindGroupLayout() { return {} } } },
     createBuffer({ size, usage }) { return { id: nextBufId++, size, usage, destroy() {} } },
+    createTexture() { return { createView() { return 'off' }, destroy() {} } },
     createBindGroup() { return {} },
     createCommandEncoder() {
       const passes = []
@@ -4169,6 +4211,7 @@ function makeMockWindow() {
     lost: new Promise(() => {}),
   }
   globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
   globalThis.fetch = async () => ({ ok: true, async text() { return '' } })
   Object.defineProperty(globalThis.navigator, 'gpu', {
     configurable: true,
@@ -4207,6 +4250,8 @@ function makeMockWindow() {
     globalThis.fetch = origFetch
     if (origUsage === undefined) delete globalThis.GPUBufferUsage
     else globalThis.GPUBufferUsage = origUsage
+    if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+    else globalThis.GPUTextureUsage = origTexUsage
   }
 
   // hasOverlayQuads respects overlay-layer ownership: overlay caret/ring suppressed only for overlay focus.
@@ -4617,11 +4662,33 @@ function makeMockWindow() {
     assert.equal(kInpA.prevented, false)
     assert.equal(fake.calls.steps.length, 0)
     assert.equal(hAccess.classList.contains('pointer-focus'), true)
+    extInp.isComposing = false
     const kInpTab = mkKey(extInp, { key: 'Tab' })
     winObj.emit('keydown', kInpTab)
+    delete extInp.isComposing
     assert.equal(kInpTab.prevented, false)
     assert.equal(hAccess.classList.contains('pointer-focus'), false)
     assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods, s.a]), [[EV.key, 0, 0]])
+
+    // Click -> window blur preserves pending Blood modality sync for both Tab and
+    // address-bar focus (no keydown), without sending EV.key(0, 0) during blur itself.
+    clickDown(21)
+    fake.calls.steps.length = 0
+    winObj.emit('blur', {})
+    assert.deepEqual(fake.calls.steps.map(s => s.kind), [EV.blur])
+    assert.equal(hAccess.classList.contains('pointer-focus'), true)
+    fake.calls.steps.length = 0
+    winObj.emit('keydown', mkKey(extInp, { key: 'Tab' }))
+    assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods, s.a]), [[EV.key, 0, 0]])
+    clickDown(22)
+    winObj.emit('blur', {})
+    fake.calls.steps.length = 0
+    innerBtnA.focus()
+    assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods]), [
+      [EV.key, 0],
+      [EV.a11yAction, A11Y_ACT.focus],
+    ])
+    assert.equal(hAccess.classList.contains('pointer-focus'), false)
 
     // ArrowDown outside text target syncs EV.key(0,0) once; Space on body (captureScroll: false)
     // leaves native scrolling intact (not prevented, does not forward 32).
@@ -6826,11 +6893,17 @@ function makeMockWindow() {
     }
     const device = {
       createShaderModule() { return {} },
-      async createRenderPipelineAsync() { return { getBindGroupLayout() { return {} } } },
+      async createRenderPipelineAsync(desc) {
+        return { entry: desc.vertex?.entryPoint, getBindGroupLayout() { return {} } }
+      },
       createBuffer({ size, usage }) {
         const b = { id: buffers.length, size, usage, contents: null, destroyed: 0, destroy() { this.destroyed++ } }
         buffers.push(b)
         return b
+      },
+      createTexture({ size }) {
+        const offCanvas = { width: size[0], height: size[1] }
+        return { createView() { return { canvas: offCanvas, offscreen: true } }, destroy() {} }
       },
       createBindGroup(desc) {
         const q = desc.entries.find(e => e.binding === 1)
@@ -6844,7 +6917,9 @@ function makeMockWindow() {
             const att = desc.colorAttachments[0]
             const pass = {
               view: att.view, loadOp: att.loadOp, draws: [], ended: false,
-              setPipeline() {}, setBindGroup() {},
+              pipeline: null, bindGroup: null,
+              setPipeline(p) { pass.pipeline = p },
+              setBindGroup(_s, g) { pass.bindGroup = g },
               draw(v, inst, fv, fi) { pass.draws.push([v, inst, fv, fi]) },
               end() { pass.ended = true },
             }
@@ -6871,6 +6946,11 @@ function makeMockWindow() {
               const ch = Math.max(0, Math.floor(canvas.height || 0))
               const px = ensureCanvasPixels(canvas)
               if (pass.loadOp === 'clear') px.fill(0)
+              if (pass.pipeline?.entry === 'present_vs') {
+                const srcCanvas = pass.bindGroup?.desc?.entries?.[0]?.resource?.canvas
+                if (srcCanvas) px.set(ensureCanvasPixels(srcCanvas))
+                continue
+              }
               const scale = lastUniform ? lastUniform.getFloat32(8, true) : 1
               const quadBytes = lastQuadBuffer?.contents
               if (!quadBytes) continue
@@ -6898,7 +6978,9 @@ function makeMockWindow() {
     const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
     const origFetch = globalThis.fetch
     const origUsage = globalThis.GPUBufferUsage
+    const origTexUsage = globalThis.GPUTextureUsage
     globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+    globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
     globalThis.fetch = async () => ({ ok: true, async text() { return '' } })
     try {
       const env = makeGpuEnv(60, 40)
@@ -7080,7 +7162,9 @@ function makeMockWindow() {
         coTargets.baseInk.drawImageStates = []
         const before = coEnv.submits.length
         assert.equal(coDraw(coalesceFrame, 60, 40, 1, coTargets), true)
-        const freshPasses = coEnv.submits.slice(before).flatMap(cmds => cmds.flatMap(cmd => cmd.passes))
+        const freshPasses = coEnv.submits.slice(before)
+          .flatMap(cmds => cmds.flatMap(cmd => cmd.passes))
+          .filter(p => p.pipeline?.entry !== 'present_vs')
         assert.deepEqual(freshPasses.map(p => p.draws), [[[6, 1, 0, 0]], [[6, 4, 0, 1]], []])
         assert.equal(coTargets.baseInk.drawImageStates.length, 2)
         assert.deepEqual(pixelAt(coInkCanvas, 10, 8), [255, 0, 255, 255])
@@ -7115,7 +7199,9 @@ function makeMockWindow() {
         cqTargets.baseInk.drawImageStates = []
         const beforeBandText = cqEnv.submits.length
         assert.equal(cqDraw(bandTextFrame, 60, 40, 1, cqTargets), true)
-        const bandPasses = cqEnv.submits.slice(beforeBandText).flatMap(cmds => cmds.flatMap(cmd => cmd.passes))
+        const bandPasses = cqEnv.submits.slice(beforeBandText)
+          .flatMap(cmds => cmds.flatMap(cmd => cmd.passes))
+          .filter(p => p.pipeline?.entry !== 'present_vs')
         assert.deepEqual(bandPasses.map(p => p.draws), [[[6, 1, 0, 0]], [[6, 2, 0, 1]], []])
         assert.equal(cqTargets.baseInk.drawImageStates.length, 2)
         assert.deepEqual(events, ['blit', 'text:Under', 'blit', 'text:Over'])
@@ -7210,6 +7296,8 @@ function makeMockWindow() {
       globalThis.fetch = origFetch
       if (origUsage === undefined) delete globalThis.GPUBufferUsage
       else globalThis.GPUBufferUsage = origUsage
+      if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+      else globalThis.GPUTextureUsage = origTexUsage
     }
   }
 
@@ -7218,7 +7306,9 @@ function makeMockWindow() {
     const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
     const origFetch = globalThis.fetch
     const origUsage = globalThis.GPUBufferUsage
+    const origTexUsage = globalThis.GPUTextureUsage
     globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+    globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
     globalThis.fetch = async () => ({ ok: true, async text() { return '' } })
     try {
       const env = makeGpuEnv(60, 40)
@@ -7240,9 +7330,10 @@ function makeMockWindow() {
       const directWrite = env.writes.find(w => w.bufferId === 1)
       assert.equal(directWrite.src, orderedFrame.quads.buffer)
       assert.equal(env.submits.length, submitsBefore + 1)
-      assert.equal(env.submits[env.submits.length - 1][0].passes.length, 2)
-      assert.deepEqual(env.submits[env.submits.length - 1][0].passes[0].draws, [[6, 2, 0, 0]])
-      assert.deepEqual(env.submits[env.submits.length - 1][0].passes[1].draws, [[6, 2, 0, 2]])
+      const lastPasses = env.submits[env.submits.length - 1][0].passes
+      assert.equal(lastPasses.length, 4)
+      assert.deepEqual(lastPasses[0].draws, [[6, 2, 0, 0]])
+      assert.deepEqual(lastPasses[2].draws, [[6, 2, 0, 2]])
 
       // Out-of-order bands stage into stable (overlay, band) order: base [1,3,11,21], overlay [2,12,22].
       const stagedFrame = buildFrame([
@@ -7270,6 +7361,8 @@ function makeMockWindow() {
       globalThis.fetch = origFetch
       if (origUsage === undefined) delete globalThis.GPUBufferUsage
       else globalThis.GPUBufferUsage = origUsage
+      if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+      else globalThis.GPUTextureUsage = origTexUsage
     }
   }
 
@@ -8674,9 +8767,11 @@ function makeMockWindow() {
     const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
     const origFetch = globalThis.fetch
     const origUsage = globalThis.GPUBufferUsage
+    const origTexUsage = globalThis.GPUTextureUsage
     const origWarn = console.warn
     console.warn = () => {}
     globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+    globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
     globalThis.fetch = async () => ({ ok: true, async text() { return '' } })
 
     const makeStrokeMockGpu = () => {
@@ -8703,6 +8798,7 @@ function makeMockWindow() {
           buffers.push(b)
           return b
         },
+        createTexture() { return { createView() { return 'offscreen' }, destroy() {} } },
         createBindGroup(desc) {
           const g = { id: bindGroups.length, desc }
           bindGroups.push(desc)
@@ -8800,7 +8896,9 @@ function makeMockWindow() {
         useGpu(env)
         const [kind, draw, destroy] = await renderer(env.makeCanvas('base'), () => assert.fail('unexpected fail'), env.makeCanvas('ov'))
         assert.equal(kind, 'WebGPU')
-        assert.deepEqual(env.pipelines.map(p => [p.entry, p.frag]), [['quad_vs', 'quad_fs'], ['stroke_vs', 'stroke_fs']])
+        assert.deepEqual(env.pipelines.map(p => [p.entry, p.frag]), [
+          ['quad_vs', 'quad_fs'], ['stroke_vs', 'stroke_fs'], ['present_vs', 'present_fs'],
+        ])
         assert.equal(env.buffers.length, 4)
         assert.equal(env.bindGroups.length, 1)
         assert.deepEqual(bindingList(env.bindGroups[0]), [0, 1, 3, 9])
@@ -8810,7 +8908,8 @@ function makeMockWindow() {
           clips: new Uint8Array(0), clipCount: 0,
         }, 100, 100, 1)
         assert.equal(env.buffers.length, 4)
-        assert.equal(env.bindGroups.length, 1)
+        assert.equal(env.bindGroups.length, 2)
+        assert.equal(env.bindGroups[1].layout.pipeline, 'present_vs')
         assert.deepEqual(env.submits[0][0].passes[0].draws, [[6, 1, 0, 0]])
         assert.equal(env.submits[0][0].passes[0].events[0].entry, 'quad_vs')
         destroy()
@@ -8829,7 +8928,7 @@ function makeMockWindow() {
         assert.equal(env.buffers.length, 5)
         assert.equal(env.buffers[4].size, 64 * STRIDE.stroke)
         assert.equal(env.buffers[4].usage & 2, 2)
-        assert.equal(env.bindGroups.length, 2)
+        assert.equal(env.bindGroups.length, 3)
         const sgroup = env.bindGroups[1]
         assert.equal(sgroup.layout.pipeline, 'stroke_vs')
         assert.deepEqual(bindingList(sgroup), [0, 3, 4, 9])
@@ -8892,12 +8991,12 @@ function makeMockWindow() {
         const wOrdered = env.writes.find(w => w.bufferId === 4)
         assert.equal(wOrdered.src, ordered.buffer)
         assert.equal(wOrdered.size, 4 * STRIDE.stroke)
-        assert.equal(env.bindGroups.length, 2)
-        assert.equal(env.submits[0][0].passes.length, 2)
+        assert.equal(env.bindGroups.length, 3)
+        assert.equal(env.submits[0][0].passes.length, 4)
         assert.deepEqual(env.submits[0][0].passes[0].draws, [[6, 2, 0, 0]])
-        assert.deepEqual(env.submits[0][0].passes[1].draws, [[6, 2, 0, 2]])
+        assert.deepEqual(env.submits[0][0].passes[2].draws, [[6, 2, 0, 2]])
         assert.equal(env.submits[0][0].passes[0].events[0].entry, 'stroke_vs')
-        assert.equal(env.submits[0][0].passes[1].events[0].entry, 'stroke_vs')
+        assert.equal(env.submits[0][0].passes[2].events[0].entry, 'stroke_vs')
 
         const interleaved = mkStrokes([
           { x0: 1, caps: BAND(0, true) },
@@ -8912,9 +9011,9 @@ function makeMockWindow() {
         assert.notEqual(wStaged.src, interleaved.buffer)
         assert.equal(wStaged.size, 4 * STRIDE.stroke)
         assert.deepEqual(readXs(wStaged, STRIDE.stroke), [2, 4, 1, 3])
-        assert.equal(env.submits[0][0].passes.length, 2)
+        assert.equal(env.submits[0][0].passes.length, 4)
         assert.deepEqual(env.submits[0][0].passes[0].draws, [[6, 2, 0, 0]])
-        assert.deepEqual(env.submits[0][0].passes[1].draws, [[6, 2, 0, 2]])
+        assert.deepEqual(env.submits[0][0].passes[2].draws, [[6, 2, 0, 2]])
 
         const descending = mkStrokes([
           { x0: 20, caps: BAND(2) },
@@ -8950,7 +9049,7 @@ function makeMockWindow() {
         assert.deepEqual(readXs(wMixed, STRIDE.stroke), [5, 7])
         assert.equal(env.writes.find(w => w.bufferId === 2).size, STRIDE.clip)
         assert.deepEqual(env.submits[0][0].passes[0].draws, [[6, 2, 0, 0]])
-        assert.equal(env.bindGroups.length, 2)
+        assert.equal(env.bindGroups.length, 3)
         destroy()
       }
 
@@ -8969,7 +9068,7 @@ function makeMockWindow() {
           strokes, strokeCount: 2,
           clips: new Uint8Array(0), clipCount: 0,
         }, 100, 100, 1)
-        assert.equal(env.submits[0][0].passes.length, 1)
+        assert.equal(env.submits[0][0].passes.length, 2)
         const pass = env.submits[0][0].passes[0]
         assert.deepEqual(pass.events.map(e => [e.entry, e.group, ...e.args]), [
           ['quad_vs', 0, 6, 1, 0, 0],
@@ -9020,7 +9119,7 @@ function makeMockWindow() {
           strokes, strokeCount: 1,
           clips: new Uint8Array(0), clipCount: 0,
         }, 100, 100, 1)
-        assert.equal(env.submits[0][0].passes.length, 1)
+        assert.equal(env.submits[0][0].passes.length, 2)
         assert.deepEqual(env.submits[0][0].passes[0].events.map(e => [e.entry, e.group, ...e.args]), [
           ['stroke_vs', 1, 6, 1, 0, 0],
           ['quad_vs', 0, 6, 1, 0, 0],
@@ -9059,7 +9158,7 @@ function makeMockWindow() {
         const strokes = mkStrokes([{ x0: 30, caps: QUAD_OVERLAY }])
         draw(emptyFrame({ strokes, strokeCount: 1 }), 100, 100, 1)
         assert.equal(env.getOvTex(), 1)
-        assert.equal(env.submits[0][0].passes.length, 2)
+        assert.equal(env.submits[0][0].passes.length, 3)
         assert.deepEqual(env.submits[0][0].passes[0].draws, [])
         assert.deepEqual(env.submits[0][0].passes[1].draws, [[6, 1, 0, 0]])
         assert.equal(env.submits[0][0].passes[1].events[0].entry, 'stroke_vs')
@@ -9070,15 +9169,15 @@ function makeMockWindow() {
           clips: new Uint8Array(0), clipCount: 0,
         }, 100, 100, 1)
         assert.equal(env.getOvTex(), 2)
-        assert.equal(env.submits[1][0].passes.length, 2)
-        assert.deepEqual(env.submits[1][0].passes[1].draws, [])
+        assert.equal(env.submits[1][0].passes.length, 3)
+        assert.deepEqual(env.submits[1][0].passes[2].draws, [])
         draw({
           quads: baseQuads, count: 1,
           strokes: new Uint8Array(0), strokeCount: 0,
           clips: new Uint8Array(0), clipCount: 0,
         }, 100, 100, 1)
         assert.equal(env.getOvTex(), 2)
-        assert.equal(env.submits[2][0].passes.length, 1)
+        assert.equal(env.submits[2][0].passes.length, 2)
         destroy()
       }
 
@@ -9092,7 +9191,7 @@ function makeMockWindow() {
         assert.equal(env.buffers.length, 5)
         const oldStroke = env.buffers[4]
         assert.equal(oldStroke.size, 64 * STRIDE.stroke)
-        assert.equal(env.bindGroups.length, 2)
+        assert.equal(env.bindGroups.length, 3)
         assert.deepEqual(bindingList(env.bindGroups[1]), [0, 3, 4, 9])
 
         const manySpecs = Array.from({ length: 65 }, (_, i) => ({ x0: i }))
@@ -9104,9 +9203,9 @@ function makeMockWindow() {
         const grownStroke = env.buffers[5]
         assert.equal(grownStroke.size, 128 * STRIDE.stroke)
         assert.equal(grownStroke.destroyed, 0)
-        assert.equal(env.bindGroups.length, 3)
-        assert.deepEqual(bindingList(env.bindGroups[2]), [0, 3, 4, 9])
-        assert.equal(resourceBuffer(env.bindGroups[2], 4), grownStroke)
+        assert.equal(env.bindGroups.length, 4)
+        assert.deepEqual(bindingList(env.bindGroups[3]), [0, 3, 4, 9])
+        assert.equal(resourceBuffer(env.bindGroups[3], 4), grownStroke)
         assert.equal(env.writes.find(w => w.bufferId === 5).size, 65 * STRIDE.stroke)
         assert.deepEqual(env.submits[1][0].passes[0].draws, [[6, 65, 0, 0]])
 
@@ -9120,8 +9219,8 @@ function makeMockWindow() {
         assert.equal(grownClips.size, 32 * STRIDE.clip)
         assert.equal(env.writes.find(w => w.bufferId === 6).size, 17 * STRIDE.clip)
         assert.equal(env.writes.find(w => w.bufferId === 5), undefined)
-        assert.equal(env.bindGroups.length, 5)
-        const rebound = env.bindGroups[4]
+        assert.equal(env.bindGroups.length, 6)
+        const rebound = env.bindGroups[5]
         assert.equal(rebound.layout.pipeline, 'stroke_vs')
         assert.deepEqual(bindingList(rebound), [0, 3, 4, 9])
         assert.equal(resourceBuffer(rebound, 3), grownClips)
@@ -9205,9 +9304,11 @@ function makeMockWindow() {
           baseInk: baseInk.ctx, overlayInk: ovInk.ctx, showShapes: false, showLabels: true,
         }), true)
         assert.equal(env.submits.length, 1)
-        assert.equal(env.submits[0][0].passes.length, 2)
-        assert.deepEqual(env.submits[0][0].passes[0].events.map(e => e.entry), ['quad_vs', 'stroke_vs'])
-        assert.deepEqual(env.submits[0][0].passes[1].events.map(e => e.entry), ['stroke_vs'])
+        assert.equal(env.submits[0][0].passes.length, 4)
+        assert.deepEqual(
+          env.submits[0][0].passes[0].events.map(e => e.entry), ['quad_vs', 'stroke_vs'],
+        )
+        assert.deepEqual(env.submits[0][0].passes[2].events.map(e => e.entry), ['stroke_vs'])
         assert.deepEqual(baseInk.ops.map(o => [o.op, o.text]), [['text', 'base0']])
         assert.deepEqual(ovInk.ops.map(o => [o.op, o.text]), [['text', 'ov0']])
 
@@ -9245,7 +9346,389 @@ function makeMockWindow() {
       console.warn = origWarn
       if (origUsage === undefined) delete globalThis.GPUBufferUsage
       else globalThis.GPUBufferUsage = origUsage
+      if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+      else globalThis.GPUTextureUsage = origTexUsage
     }
   }
 }
+// 38. WebGPU renders linear-premultiplied shapes into an offscreen rgba16float target and
+//     presents sRGB-premultiplied pixels into the non-sRGB swapchain view (#10618).
+{
+  const origGpu = Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu')
+  const origFetch = globalThis.fetch
+  const origUsage = globalThis.GPUBufferUsage
+  const origTexUsage = globalThis.GPUTextureUsage
+  globalThis.GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 }
+  globalThis.GPUTextureUsage = { TEXTURE_BINDING: 4, RENDER_ATTACHMENT: 16 }
+  globalThis.fetch = async () => ({ ok: true, async text() { return '// ui.wgsl' } })
+  try {
+    for (const fmt of ['bgra8unorm', 'rgba8unorm']) {
+      const shaders = [], pipelines = [], configs = [], viewArgs = [], textures = []
+      const submits = [], destroyedAtSubmit = [], acquired = [], scopes = []
+      let failNextScope = null
+      const device = {
+        pushErrorScope(filter) { scopes.push(filter) },
+        async popErrorScope() {
+          const filter = scopes.pop()
+          if (failNextScope === filter) { failNextScope = null; return { message: filter } }
+          return null
+        },
+        createShaderModule(desc) { shaders.push(desc.code); return { code: desc.code } },
+        async createRenderPipelineAsync(desc) {
+          const p = { desc, getBindGroupLayout(i) { return { entry: desc.vertex.entryPoint, i } } }
+          pipelines.push(p)
+          return p
+        },
+        createBuffer({ size, usage }) { return { size, usage, destroy() {} } },
+        createTexture(desc) {
+          const t = {
+            id: textures.length, desc, destroyed: 0,
+            createView() { return { off: t.id } },
+            destroy() { t.destroyed++ },
+          }
+          textures.push(t)
+          return t
+        },
+        createBindGroup(desc) { return { desc } },
+        createCommandEncoder() {
+          const passes = []
+          return {
+            beginRenderPass(desc) {
+              const pass = {
+                view: desc.colorAttachments[0].view, pipeline: null, draws: [],
+                setPipeline(p) { pass.pipeline = p.desc.vertex.entryPoint },
+                setBindGroup() {},
+                draw(...a) { pass.draws.push(a) },
+                end() {},
+              }
+              passes.push(pass)
+              return pass
+            },
+            finish() { return { passes } },
+          }
+        },
+        queue: {
+          writeBuffer() {},
+          submit(cmds) {
+            destroyedAtSubmit.push(textures.map(t => t.destroyed))
+            submits.push(cmds)
+          },
+        },
+        destroy() {},
+        lost: new Promise(() => {}),
+      }
+      const mkCanvas = (tag, width, height) => {
+        const c = {
+          width, height,
+          getContext() {
+            return {
+              configure(cfg) { configs.push({ tag, cfg }) },
+              unconfigure() {},
+              getCurrentTexture() {
+                assert.ok(c.width >= 1 && c.height >= 1, `acquired ${c.width}x${c.height} ${tag}`)
+                acquired.push(tag)
+                return {
+                  width: c.width, height: c.height,
+                  createView(arg) { viewArgs.push(arg); return { swap: tag } },
+                }
+              },
+            }
+          },
+        }
+        return c
+      }
+      Object.defineProperty(globalThis.navigator, 'gpu', {
+        configurable: true,
+        value: {
+          async requestAdapter() { return { async requestDevice() { return device } } },
+          getPreferredCanvasFormat() { return fmt },
+        },
+      })
+      const base = mkCanvas('base', 64, 32)
+      const ov = mkCanvas('ov', 64, 32)
+      const [kind, draw, destroy] = await renderer(base, e => assert.fail(String(e)), ov)
+      assert.equal(kind, 'WebGPU')
+      assert.equal(configs.length, 2)
+      for (const { cfg } of configs) {
+        assert.equal(cfg.format, fmt)
+        assert.equal(cfg.alphaMode, 'premultiplied')
+        assert.equal(cfg.viewFormats, undefined)
+      }
+      const byEntry = new Map(pipelines.map(p => [p.desc.vertex.entryPoint, p.desc]))
+      for (const name of ['quad_vs', 'stroke_vs']) {
+        const t = byEntry.get(name).fragment.targets[0]
+        assert.equal(t.format, 'rgba16float')
+        assert.equal(t.blend.color.srcFactor, 'one')
+        assert.equal(t.blend.color.dstFactor, 'one-minus-src-alpha')
+      }
+      const presentTarget = byEntry.get('present_vs').fragment.targets[0]
+      assert.equal(presentTarget.format, fmt)
+      assert.equal(presentTarget.blend, undefined)
+      const presentWgsl = byEntry.get('present_vs').fragment.module.code
+      assert.match(presentWgsl, /if \(!\(p\.a > 0\.0\)\)/)
+      assert.match(presentWgsl, /clamp\(p\.rgb \/ p\.a, vec3<f32>\(0\.0\), vec3<f32>\(1\.0\)\)/)
+      assert.match(presentWgsl, /lin_to_srgb\(straight\) \* a, a/)
+      assert.match(presentWgsl, /select\(hi, lo, c <= vec3<f32>\(0\.0031308\)\)/)
+
+      // Empty frame clears swapchain directly without allocating an offscreen texture.
+      const empty = { quads: new Uint8Array(0), count: 0, clips: new Uint8Array(0), clipCount: 0 }
+      draw(empty, 64, 32, 1)
+      assert.equal(textures.length, 0)
+      assert.deepEqual(submits[0][0].passes.map(p => [p.view, p.draws]), [[{ swap: 'base' }, []]])
+
+      // Same-size base + overlay share one rgba16float offscreen texture and present to non-sRGB.
+      const qbuf = new ArrayBuffer(2 * STRIDE.quad)
+      writeQuad(qbuf, 0, { rect: [0, 0, 10, 10], flags: 0 })
+      writeQuad(qbuf, 1, { rect: [0, 0, 10, 10], flags: QUAD_OVERLAY })
+      const twoQuads = {
+        quads: new Uint8Array(qbuf), count: 2, clips: new Uint8Array(0), clipCount: 0,
+      }
+      draw(twoQuads, 64, 32, 1)
+      assert.equal(textures.length, 1)
+      assert.deepEqual(textures[0].desc, { size: [64, 32], format: 'rgba16float', usage: 20 })
+      assert.deepEqual(viewArgs.filter(a => a !== undefined), [])
+      assert.deepEqual(submits[1][0].passes.map(p => [p.view, p.pipeline, p.draws]), [
+        [{ off: 0 }, 'quad_vs', [[6, 1, 0, 0]]],
+        [{ swap: 'base' }, 'present_vs', [[3]]],
+        [{ off: 0 }, 'quad_vs', [[6, 1, 0, 1]]],
+        [{ swap: 'ov' }, 'present_vs', [[3]]],
+      ])
+
+      // Mismatched overlay size retires the prior offscreen texture only after queue.submit.
+      ov.width = 32; ov.height = 16
+      draw(twoQuads, 64, 32, 1)
+      assert.equal(textures.length, 2)
+      assert.deepEqual(destroyedAtSubmit[2], [0, 0])
+      assert.deepEqual(textures.map(t => t.destroyed), [1, 0])
+
+      // Zero-sized overlay skips acquisition without disrupting a valid base draw.
+      ov.width = 0; ov.height = 0
+      acquired.length = 0
+      draw(twoQuads, 64, 32, 1)
+      assert.deepEqual(acquired, ['base'])
+      assert.equal(textures.length, 3)
+      assert.deepEqual(submits[3][0].passes.map(p => p.view), [{ off: 2 }, { swap: 'base' }])
+
+      // Both canvases zero-sized: skips acquisition, offscreen allocation, and submit.
+      base.width = 0; base.height = 0
+      acquired.length = 0
+      const submitsBeforeZero = submits.length
+      draw(twoQuads, 64, 32, 1)
+      assert.deepEqual(acquired, [])
+      assert.equal(submits.length, submitsBeforeZero)
+      assert.equal(textures.length, 3)
+
+      // Async OOM error scope evicts the cached offscreen texture so the next same-size draw
+      // allocates a fresh one, and all pushed error scopes stay balanced.
+      base.width = 48; base.height = 24
+      failNextScope = 'out-of-memory'
+      draw(twoQuads, 48, 24, 1)
+      assert.equal(textures.length, 4)
+      assert.equal(scopes.length, 0)
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(textures[3].destroyed, 1)
+      draw(twoQuads, 48, 24, 1)
+      assert.equal(textures.length, 5)
+      assert.equal(scopes.length, 0)
+
+      destroy()
+      assert.deepEqual(textures.map(t => t.destroyed), [1, 1, 1, 1, 1])
+    }
+  } finally {
+    if (origGpu) Object.defineProperty(globalThis.navigator, 'gpu', origGpu)
+    else delete globalThis.navigator.gpu
+    globalThis.fetch = origFetch
+    if (origUsage === undefined) delete globalThis.GPUBufferUsage
+    else globalThis.GPUBufferUsage = origUsage
+    if (origTexUsage === undefined) delete globalThis.GPUTextureUsage
+    else globalThis.GPUTextureUsage = origTexUsage
+  }
+}
+
+// 39. Tab and Shift+Tab into an editable field select all text instead of collapsing to the
+//     end, while pointer, programmatic, modified-Tab, IME, and readOnly focus stay intact (#6728).
+{
+  const origDoc = globalThis.document
+  const origSt = globalThis.setTimeout
+  const origCt = globalThis.clearTimeout
+  const timers = new Map()
+  let nextTimer = 1
+  globalThis.setTimeout = cb => { const id = nextTimer++; timers.set(id, cb); return id }
+  globalThis.clearTimeout = id => { timers.delete(id) }
+  const flushTimers = () => {
+    for (const [id, cb] of [...timers]) { timers.delete(id); cb() }
+  }
+  const { doc, root, makeEl } = makeMockDom()
+  const access = makeEl('div', 'access')
+  const accessOverlay = makeEl('div', 'access-overlay')
+  root.appendChild(access)
+  root.appendChild(accessOverlay)
+  globalThis.document = doc
+  try {
+    const text = 'caf\u00e9' // 4 UTF-16 units, 5 UTF-8 bytes
+    let pointerMode = false
+    let curFocus = 0n
+    let curSel = [0, 0]
+    let curRev = 3n
+    let refocusDuringKey = false
+    const commits = []
+    const controls = [
+      { id: 1n, role: ROLE.button, flags: 0, value: '', name: 'Btn', rect: [0, 0, 40, 20] },
+      { id: 2n, role: ROLE.textField, flags: 0, value: text, name: 'A', rect: [0, 24, 100, 24] },
+      { id: 3n, role: ROLE.textField, flags: 0, value: '', name: 'Empty', rect: [0, 52, 100, 24] },
+      {
+        id: 4n, role: ROLE.textField, flags: A11Y_FLAG.readOnly,
+        value: 'locked', name: 'RO', rect: [0, 80, 100, 24],
+      },
+    ]
+    const mkFrame = () => ({
+      ring: !pointerMode, focus: curFocus, focusRev: curRev, selection: curSel, controls,
+    })
+    let sync
+    const send = (type, mods, a, b) => {
+      if (type === EV.key) {
+        pointerMode = false
+        if (refocusDuringKey) {
+          refocusDuringKey = false
+          curFocus = 3n
+          sync(mkFrame(), false)
+        }
+      } else if (type === EV.a11yAction && mods === A11Y_ACT.focus) {
+        curFocus = (BigInt(b >>> 0) << 32n) | BigInt(a >>> 0)
+        // Simulate Blood returning a stale collapsed selection on Input.Focus.
+        curSel = [0, 0]
+        sync(mkFrame(), false)
+      }
+    }
+    const commit = (id, op, anchor, caret, data, basis) => {
+      commits.push([id, op, anchor, caret, data, basis])
+      if (op === EDIT_OP.select) {
+        curSel = [anchor, caret]
+        sync(mkFrame(), false)
+      }
+    }
+    sync = semantics(access, accessOverlay, send, commit, () => pointerMode)
+    sync(mkFrame(), false)
+    const [btn, inp, emptyInp, roInp] = access.children
+    const mkKey = (target, extra = {}) => ({
+      key: 'Tab', target, shiftKey: false, ctrlKey: false, altKey: false, metaKey: false,
+      isComposing: false, defaultPrevented: false, preventDefault() {}, ...extra,
+    })
+
+    // 39a. Pre-focus browser select-all (e.g. Chromium / address-bar Tab without prior keydown).
+    inp.setSelectionRange(0, text.length, 'forward')
+    inp.focus()
+    assert.deepEqual(commits, [[2n, EDIT_OP.select, 0, 5, '', 3n]])
+    assert.equal(inp.selectionStart, 0)
+    assert.equal(inp.selectionEnd, 4)
+    // Typing replaces the whole selected range instead of appending.
+    commits.length = 0
+    inp.onbeforeinput({
+      isComposing: false, cancelable: true, inputType: 'insertText', data: 'X',
+      preventDefault() {},
+    })
+    assert.deepEqual(commits, [[2n, EDIT_OP.type, 0, 5, 'X', 3n]])
+
+    // 39b. Post-focus-style Tab and Shift+Tab (collapsed selection inside onfocus).
+    for (const shiftKey of [false, true]) {
+      btn.focus()
+      inp.setSelectionRange(0, 0, 'forward')
+      commits.length = 0
+      access.onkeydown(mkKey(btn, { shiftKey }))
+      inp.focus()
+      assert.deepEqual(commits, [[2n, EDIT_OP.select, 0, 5, '', 3n]])
+      assert.equal(inp.selectionStart, 0)
+      assert.equal(inp.selectionEnd, 4)
+    }
+
+    // 39c. Tab switching out of pointer mode keeps pendingTab across a real in-sync focus().
+    btn.focus()
+    pointerMode = true
+    refocusDuringKey = true
+    const emptyFocusBefore = emptyInp.focusCalls
+    inp.setSelectionRange(4, 4, 'forward')
+    commits.length = 0
+    access.onkeydown(mkKey(btn))
+    assert.equal(emptyInp.focusCalls, emptyFocusBefore + 1)
+    assert.equal(doc.activeElement, emptyInp)
+    inp.focus()
+    assert.deepEqual(commits, [[2n, EDIT_OP.select, 0, 5, '', 3n]])
+
+    // 39d. Tab into a button consumes pendingTab; later programmatic focus collapses to end.
+    inp.setSelectionRange(0, 0, 'forward')
+    access.onkeydown(mkKey(inp))
+    btn.focus()
+    commits.length = 0
+    inp.focus()
+    assert.deepEqual(commits, [[2n, EDIT_OP.select, 5, 5, '', 3n]])
+
+    // 39e. Unconsumed Tab expires on the 0 ms timer; modified/prevented/IME Tabs do not select all.
+    btn.focus()
+    access.onkeydown(mkKey(btn))
+    flushTimers()
+    inp.setSelectionRange(0, 0, 'forward')
+    commits.length = 0
+    inp.focus()
+    assert.deepEqual(commits, [[2n, EDIT_OP.select, 5, 5, '', 3n]])
+    for (const extra of [
+      { ctrlKey: true }, { altKey: true }, { metaKey: true },
+      { defaultPrevented: true }, { isComposing: true }, { keyCode: 229 },
+    ]) {
+      btn.focus()
+      access.onkeydown(mkKey(btn, extra))
+      inp.setSelectionRange(0, 0, 'forward')
+      commits.length = 0
+      inp.focus()
+      assert.deepEqual(commits, [[2n, EDIT_OP.select, 5, 5, '', 3n]])
+    }
+    emptyInp.focus()
+    access.onkeydown(mkKey(emptyInp, { keyCode: 229 }))
+    inp.setSelectionRange(0, 0, 'forward')
+    commits.length = 0
+    inp.focus()
+    assert.deepEqual(commits, [[2n, EDIT_OP.select, 5, 5, '', 3n]])
+    // A parent listener calling preventDefault() after #access before focusing does not select all.
+    btn.focus()
+    const lateTab = mkKey(btn)
+    access.onkeydown(lateTab)
+    lateTab.defaultPrevented = true
+    inp.setSelectionRange(0, 0, 'forward')
+    commits.length = 0
+    inp.focus()
+    assert.deepEqual(commits, [[2n, EDIT_OP.select, 5, 5, '', 3n]])
+
+    // 39f. Pointer mode does not select all; empty commits (0, 0); readOnly emits nothing.
+    btn.focus()
+    pointerMode = true
+    inp.setSelectionRange(0, text.length, 'forward')
+    commits.length = 0
+    inp.focus()
+    assert.deepEqual(commits, [[2n, EDIT_OP.select, 5, 5, '', 3n]])
+    pointerMode = false
+    commits.length = 0
+    access.onkeydown(mkKey(inp))
+    emptyInp.focus()
+    assert.deepEqual(commits, [[3n, EDIT_OP.select, 0, 0, '', 3n]])
+    commits.length = 0
+    roInp.setSelectionRange(0, 6, 'forward')
+    access.onkeydown(mkKey(emptyInp))
+    roInp.focus()
+    assert.deepEqual(commits, [])
+    assert.equal(roInp.selectionStart, 0)
+    assert.equal(roInp.selectionEnd, 6)
+
+    // 39g. destroy() clears any pending Tab timer.
+    access.onkeydown(mkKey(btn))
+    assert.equal(timers.size, 1)
+    sync.destroy()
+    assert.equal(timers.size, 0)
+  } finally {
+    globalThis.setTimeout = origSt
+    globalThis.clearTimeout = origCt
+    if (origDoc === undefined) delete globalThis.document
+    else globalThis.document = origDoc
+  }
+}
+
 console.log('window_render_test: ok')
