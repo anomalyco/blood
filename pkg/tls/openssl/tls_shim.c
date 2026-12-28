@@ -330,14 +330,33 @@ static int format_sigalgs(const uint16_t *codes, size_t count, char *buf, size_t
     return 1;
 }
 
-/* Never overrides OpenSSL's verification verdict; only records failure code and depth. */
+/* Returns X509_V_OK iff cert has valid extensions and basicConstraints CA:TRUE. */
+static int check_issuer_ca(X509 *cert) {
+    if (cert == NULL) return X509_V_ERR_INVALID_CA;
+    int is_ca = X509_check_ca(cert);
+    uint32_t ex_flags = X509_get_extension_flags(cert);
+    if ((ex_flags & EXFLAG_INVALID) != 0u) return X509_V_ERR_INVALID_EXTENSION;
+    if (is_ca != 1 || (ex_flags & EXFLAG_CA) == 0u) return X509_V_ERR_INVALID_CA;
+    return X509_V_OK;
+}
+
+/* Requires basicConstraints CA:TRUE on issuers (depth >= 1) and records failure code and depth.
+ * Never turns a failed preverify_ok into success. */
 static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
-    if (!preverify_ok && xctx != NULL) {
+    if (xctx == NULL) return 0;
+    int depth = X509_STORE_CTX_get_error_depth(xctx);
+    if (preverify_ok && depth >= 1) {
+        int verr = check_issuer_ca(X509_STORE_CTX_get_current_cert(xctx));
+        if (verr != X509_V_OK) {
+            X509_STORE_CTX_set_error(xctx, verr);
+            preverify_ok = 0;
+        }
+    }
+    if (!preverify_ok) {
         int idx = SSL_get_ex_data_X509_STORE_CTX_idx();
         SSL *ssl = (idx >= 0) ? (SSL *)X509_STORE_CTX_get_ex_data(xctx, idx) : NULL;
         blood_tls_conn *c = (ssl != NULL) ? (blood_tls_conn *)SSL_get_app_data(ssl) : NULL;
         if (c != NULL) {
-            int depth = X509_STORE_CTX_get_error_depth(xctx);
             c->verify_err = X509_STORE_CTX_get_error(xctx);
             c->verify_depth = (depth < 0) ? 0u : (depth > 255 ? 255u : (uint8_t)depth);
         }
@@ -473,6 +492,7 @@ static void map_verify_error(long vr, uint32_t depth, raw_error *err) {
         case X509_V_ERR_INVALID_CALL:
         case X509_V_ERR_STORE_LOOKUP:
             set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CERTIFICATE); return;
+        case X509_V_ERR_INVALID_EXTENSION:
         default:
             set_cert_err(err, CERT_BAD_ENCODING, depth); return;
     }
