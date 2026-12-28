@@ -236,7 +236,7 @@ pub enum ParamAbi {
     /// Read or `mut` reference passed as one pointer to the caller's place, with `readonly` and
     /// `noalias` derived from `access` ([[compiler.RefAccess]]). The alignment is the parameter
     /// type's own layout, because the pointer addresses a place of exactly that type: a `u8` field
-    /// of an 8-aligned record is `align 1`, and a field projection never raises it (b5910). `size`
+    /// of an 8-aligned record is `align 1`, and a field projection never raises it. `size`
     /// is the pointee's layout size, which a signature may promise as `dereferenceable`; `0` promises
     /// nothing.
     RefPtr { align: u64, access: RefAccess, via: RefVia = RefVia.Place, size: u64 = 0 }
@@ -260,7 +260,8 @@ pub enum RetAbi {
     /// Returned directly as SSA: a scalar, a fieldless or niche enum, a `str` or `buf` triple, or a
     /// plain aggregate's or payload-wide niche enum's `{ i64, .. }` words ([[compiler.register_words]]).
     Scalar { value: AbiValue }
-    /// Payload enum (`<= 16 B`) returned in two GPRs (`{ i64, i64 }`) with zeroed padding.
+    /// Payload enum (`<= 16 B`, excluding `1..=8`-byte [[tagged_word_single]] enums) returned in
+    /// two GPRs (`{ i64, i64 }`) with zeroed padding.
     Coerced
     /// Large aggregate returned via `%__sret`.
     Sret { ty: u32, size: u64, align: u64 }
@@ -423,69 +424,37 @@ priv enum TaggedTripleInit {
     FullZero,
 }
 
-/// Whether every byte of a `ty` value is initialized (no uninitialized or poison internal padding)
-/// when copied into a [[tagged_word_triple]] cell or mutated in place. Accepts ZSTs,
-/// [[dense_layout]] types, hole-free arrays/tuples/non-union structs of defined types, and enums
-/// whose inline bytes are always fully defined (`Fieldless`, `Scalar`, `CellPtr`, `NullablePtr`,
-/// and `Default`-repr unaligned `WordPair`/`NicheWords` whose inline variant fields are recursively
-/// defined, since every constructor zeroes their unused bytes). Fails closed on unresolved layouts,
-/// padded records/tuples, unions, `simd`, foreign-repr payload enums, and `LargeAggregate` enums so
-/// a poison padding byte can never taint a widened `i64` lane or a subsequent `!noundef` tag load.
-/// Memoized per type in [[AbiMemo]] (skipping `No` on `Memo.Visiting` hits, matching
-/// [[dense_layout]]; keep record/tuple/union/box rules aligned with `dense_layout_now`).
+/// Whether every byte of a `<= REG_AGGREGATE_BYTES` value of `ty` is initialized (no uninitialized
+/// or poison internal padding) when copied into a [[tagged_word_single]] or [[tagged_word_triple]]
+/// cell or mutated in place. Accepts zero-sized types (including uninhabited variant payloads) and
+/// otherwise delegates to memoized [[defined_byte_mask]] so composite traversal and
+/// `Memo.Visiting`-safe caching live in one place.
 priv fn triple_field_defined(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
-    let slot = ty.to_u64()
-    if slot >= m.types.len() { return false }
-    if memo_get(memo.triple_defined, slot) is Option.Some(yes) { return yes }
-    let hits0 = memo.visiting_hits
-    if dense_layout(m, mut memo, ty) { return true }
-    let yes = triple_field_defined_now(m, mut memo, ty)
-    if yes || memo.visiting_hits == hits0 {
-        LazyBuf.set_lazy(mut memo.triple_defined, m.types.len(), slot, .Unseen, memo_cell(yes))
-    }
-    yes
+    // `type_layout` breaks by-value cycles with `Option.None` (bumping `visiting_hits`).
+    let tl = type_layout(m, mut memo, ty) ?? return false
+    if tl.size == 0u64 { return true }
+    if tl.size > REG_AGGREGATE_BYTES { return false }
+    defined_byte_mask(m, mut memo, ty) == Option.Some(low_byte_mask(tl.size))
 }
 
-priv fn triple_field_defined_now(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
-    // `type_layout` breaks by-value cycles with `Option.None` (bumping `visiting_hits`).
-    let Option.Some(tl) = type_layout(m, mut memo, ty) else { return false }
+/// Whether every inline byte of an inhabited enum `def` (with layout `tl`) is always initialized:
+/// zero-sized enums, `Fieldless`, `Scalar`, `CellPtr`, `NullablePtr`, and `Default`-repr unaligned
+/// `WordPair`/`NicheWords` whose inline variant fields recursively satisfy [[triple_field_defined]]
+/// (every constructor zeroes their unused bytes). Foreign-repr payload enums and `LargeAggregate`
+/// enums fail closed so poison padding cannot taint a widened `i64` lane or `!noundef` tag load.
+priv fn enum_bytes_defined(m: BirModule, mut memo: AbiMemo, def: u32, tl: TypeLayout) -> bool {
     if tl.size == 0u64 { return true }
-    match m.types[ty.to_u64()] {
-        BirTypeNode.Array { elem, len } =>
-            len == 0u32 || triple_field_defined(m, mut memo, elem)
-        BirTypeNode.Tuple { items } => {
-            let Option.Some(idx) = ensure_tuple_plan(m, mut memo, ty) else { return false }
-            if memo.tuple_plans.values_view()[idx].plan.holes != 0u64 { return false }
-            for it in items {
-                if !triple_field_defined(m, mut memo, it) { break false }
-            } else { true }
-        }
-        BirTypeNode.Struct { def } => {
-            let Option.Some(at) = memo_struct_row(memo, def) else { return false }
-            let s = m.structs[at.to_u64()]
-            if s.repr is BirRepr.Union { return false }
-            if is_std_box_struct(s.fields, s.field_ranges, m.types) { return true }
-            let Option.Some(idx) = ensure_struct_plan(m, mut memo, def) else { return false }
-            if memo.struct_plans.values_view()[idx].plan.holes != 0u64 { return false }
-            for f in s.fields {
-                if !triple_field_defined(m, mut memo, f.ty) { break false }
-            } else { true }
-        }
-        BirTypeNode.Enum { def } => {
-            let Option.Some(at) = memo_enum_row(memo, def) else { return false }
-            let ie = m.enums[at.to_u64()]
-            let Option.Some(kind) = enum_abi_kind(m, mut memo, def) else { return false }
-            match kind {
-                EnumAbiKind.Fieldless { tag_scalar } => tl.size == scalar_layout(tag_scalar).size
-                EnumAbiKind.Scalar { scalar, .. } => tl.size == scalar_layout(scalar).size
-                EnumAbiKind.CellPtr | EnumAbiKind.NullablePtr => tl.size == ptr_bytes(memo.ptr)
-                EnumAbiKind.WordPair { .. } | EnumAbiKind.NicheWords { .. } =>
-                    ie.repr is BirRepr.Default && ie.align == 0
-                        && triple_enum_variants_defined(m, mut memo, at.to_u64())
-                EnumAbiKind.LargeAggregate { .. } => false
-            }
-        }
-        _ => false
+    let at = memo_enum_row(memo, def) ?? return false
+    let ie = m.enums[at.to_u64()]
+    let kind = enum_abi_kind(m, mut memo, def) ?? return false
+    match kind {
+        EnumAbiKind.Fieldless { tag_scalar } => tl.size == scalar_layout(tag_scalar).size
+        EnumAbiKind.Scalar { scalar, .. } => tl.size == scalar_layout(scalar).size
+        EnumAbiKind.CellPtr | EnumAbiKind.NullablePtr => tl.size == ptr_bytes(memo.ptr)
+        EnumAbiKind.WordPair { .. } | EnumAbiKind.NicheWords { .. } =>
+            ie.repr is BirRepr.Default && ie.align == 0
+                && triple_enum_variants_defined(m, mut memo, at.to_u64())
+        EnumAbiKind.LargeAggregate { .. } => false
     }
 }
 
@@ -623,7 +592,7 @@ priv const DEFINED_MASK_BITS: u32 = 0x00FF_FFFFu32
 /// Bitmask of bytes in `0..size` (`size <= REG_AGGREGATE_BYTES`) guaranteed defined (non-poison)
 /// in every valid value of `ty`, or `Option.None` when `ty` cannot be unpacked safely (unresolved
 /// layout, `size > 24`, union, `simd`, uninhabited enum, or an enum outside
-/// [[triple_field_defined]]). Memoized per type in [[AbiMemo]] (skipping `None` on `Memo.Visiting`
+/// [[enum_bytes_defined]]). Memoized per type in [[AbiMemo]] (skipping `None` on `Memo.Visiting`
 /// hits, matching [[dense_layout]]) so shared zero-sized DAGs stay linear.
 priv fn defined_byte_mask(m: BirModule, mut memo: AbiMemo, ty: u32) -> Option<u32> {
     let slot = ty.to_u64()
@@ -663,7 +632,7 @@ priv fn defined_byte_mask_now(
         BirTypeNode.Enum { def } => {
             let el = enum_layout(m, mut memo, def) ?? return Option<u32>.None
             if el.encoding is EnumEncoding.Uninhabited { return Option<u32>.None }
-            if !triple_field_defined(m, mut memo, ty) { return Option<u32>.None }
+            if !enum_bytes_defined(m, mut memo, def, tl) { return Option<u32>.None }
             Option.Some(low_byte_mask(tl.size))
         }
         BirTypeNode.Array { elem, len } => {
