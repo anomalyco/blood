@@ -114,6 +114,11 @@ byte rounding, premultiplication and pass order. Filters: `.Nearest`, `.Box`,
 `.Bilinear`, `.Hamming`, `.Bicubic`, `.Lanczos`, `.Mks2013`, `.Mks2021`.
 Identity and nearest preserve hidden RGB; filtered pixels may lose it.
 
+`image.crop(src, rect)` copies a half-open `Rect` into a tightly packed RGBA8 image,
+preserving RGB behind zero alpha. `image.resample_region(src, rect, w, h, filter)`
+resamples only `rect` with kernel taps clamped strictly inside it, reading strided
+rows directly without allocating an intermediate copy of `rect`.
+
 ## Compare two frames
 
 `image.diff(expected, actual, options)` compares two RGBA8 frames of the same size on
