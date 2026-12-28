@@ -412,6 +412,7 @@ pub fn Session.prepare(mut s: Session, base: blood_core.Snapshot, move edits: Ve
 /// A staged library prefix and its seal belong to the cursor that staged them:
 /// a moved cursor must never pin pages for a tree it no longer heads.
 pub fn Session.checkout(mut s: Session, at: blood_core.Snapshot) needs { std.sys.Fs } fails { blood_core.SourceFault, DiskFault, std.sys.IoError } {
+    drop_read_fds(mut s)
     s.admit_history()?
     s.store.select(at)?
     s.prefix = 0
@@ -504,17 +505,130 @@ priv fn admit_input_with(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.F
     }
 }
 
+/// Close any descriptors cached by an active [[Session.begin_read_scope]] and
+/// bump the scope epoch so stale handles cannot be reused across mutations,
+/// reanchors, audits, or backing-pin changes.
+priv fn drop_read_fds(mut s: Session) needs { std.sys.Fs } {
+    let back_raw = s.read_scope.back_fd
+    s.read_scope.back_fd = READ_FD_NONE
+    s.read_scope.back_sealed = false
+    let obj_raw = s.read_scope.obj_fd
+    s.read_scope.obj_fd = READ_FD_NONE
+    s.read_scope.fence = .None
+    s.read_scope.dir = ""
+    s.read_scope.epoch += 1
+    if back_raw >= 0i32 { std.sys.close_quiet(std.os.from_raw(back_raw)) }
+    if obj_raw >= 0i32 { std.sys.close_quiet(std.os.from_raw(obj_raw)) }
+}
+
+/// Begin an opt-in read scope on `s` that reuses the verified `objects` and
+/// backing-pack descriptors across [[Session.admit_input]],
+/// [[Session.admit_inputs]], and [[Session.fetch_input]] calls within the same
+/// `std.sys.Fs` provider and anchor. Scopes nest; pair every call with
+/// `defer s.end_read_scope(move guard)` on the same `Session` and `Fs` layer.
+pub fn Session.begin_read_scope(mut s: Session) -> ReadScopeGuard {
+    if s.read_scope.depth == std.u32.MAX { return ReadScopeGuard { active: false } }
+    s.read_scope.depth += 1u32
+    ReadScopeGuard { active: true }
+}
+
+/// End a read scope started by [[Session.begin_read_scope]], closing any cached
+/// descriptors once the outermost scope exits.
+pub fn Session.end_read_scope(mut s: Session, move guard: ReadScopeGuard) needs { std.sys.Fs } {
+    let ReadScopeGuard { active } = move guard
+    if !active { return }
+    if s.read_scope.depth > 0u32 { s.read_scope.depth -= 1u32 }
+    if s.read_scope.depth == 0u32 { drop_read_fds(mut s) }
+}
+
+priv fn read_scope_matches(s: Session) -> bool {
+    if s.read_scope.obj_fd < 0i32 { return false }
+    if s.read_scope.stamped_epoch != s.read_scope.epoch { return false }
+    if s.read_scope.format != s.anchor.format || s.read_scope.serial != s.anchor.serial { return false }
+    if s.read_scope.fence != .Some(s.anchor.fence) || s.read_scope.dir != s.dir { return false }
+    if s.read_scope.back_fd >= 0i32 && s.anchor.fence.generation.value != 0u64 {
+        if s.read_scope.back_sealed != (s.std_backing_index is .Some(_)) { return false }
+    }
+    true
+}
+
+priv fn take_or_open_read_fds(
+    mut s: Session,
+) -> (std.os.Fd, Option<std.os.Fd>, u64) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.read_scope.depth > 0u32 {
+        if read_scope_matches(s) {
+            let obj_raw = s.read_scope.obj_fd
+            s.read_scope.obj_fd = READ_FD_NONE
+            let back_raw = s.read_scope.back_fd
+            s.read_scope.back_fd = READ_FD_NONE
+            s.read_scope.back_sealed = false
+            let bfd: Option<std.os.Fd> = if back_raw >= 0i32 {
+                .Some(std.os.from_raw(back_raw))
+            } else {
+                .None
+            }
+            return (std.os.from_raw(obj_raw), move bfd, s.read_scope.epoch)
+        }
+        if s.read_scope.obj_fd >= 0i32 || s.read_scope.back_fd >= 0i32 {
+            drop_read_fds(mut s)
+        }
+    }
+    let epoch = s.read_scope.epoch
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    (move fd, .None, epoch)
+}
+
+priv fn return_read_fds(
+    mut s: Session, move fd: std.os.Fd, move bfd: Option<std.os.Fd>, start_epoch: u64,
+) needs { std.sys.Fs } {
+    if s.read_scope.depth == 0u32 || s.read_scope.epoch != start_epoch || fd.borrow().raw_fd() < 0i32 {
+        close_backing_fd(move bfd)
+        std.sys.close_quiet(move fd)
+        return
+    }
+    if s.read_scope.obj_fd >= 0i32 || s.read_scope.back_fd >= 0i32 {
+        drop_read_fds(mut s)
+    }
+    match move bfd {
+        .Some(b) => {
+            if b.borrow().raw_fd() >= 0i32 {
+                s.read_scope.back_fd = std.os.into_raw(move b)
+                s.read_scope.back_sealed = s.std_backing_index is .Some(_)
+            } else {
+                std.sys.close_quiet(move b)
+                s.read_scope.back_fd = READ_FD_NONE
+                s.read_scope.back_sealed = false
+            }
+        }
+        .None => {
+            s.read_scope.back_fd = READ_FD_NONE
+            s.read_scope.back_sealed = false
+        }
+    }
+    s.read_scope.obj_fd = std.os.into_raw(move fd)
+    if s.read_scope.dir != s.dir { s.read_scope.dir = s.dir.clone() }
+    s.read_scope.format = s.anchor.format
+    s.read_scope.serial = s.anchor.serial
+    s.read_scope.fence = .Some(s.anchor.fence)
+    s.read_scope.stamped_epoch = s.read_scope.epoch
+}
+
 /// Admit `key`'s missing pages into `s`. Opens `objects` at most once (zero times
-/// when already resident) and closes it before returning: `Session` is not linear
-/// and holds no open descriptors between calls, avoiding leaks and pinned packs.
+/// when already resident). Outside an active [[Session.begin_read_scope]], closes
+/// descriptors before returning so `Session` stays non-linear and holds no open
+/// descriptors between calls; on any fault, descriptors are always closed.
 pub fn Session.admit_input(mut s: Session, key: blood_core.InputKey) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
     let .Some(address) = input_demand(s, key)? else { return }
-    let fd = read_part(s.dir, s.anchor.format, "objects")?
-    defer std.sys.close_quiet(move fd)
-    let bfd: Option<std.os.Fd> = .None
-    defer close_backing_fd(move bfd)
-    s.load_page(fd, mut bfd, address)?
-    admit_input_with(mut s, fd, mut bfd, key)?
+    let (fd, bfd, start_epoch) = take_or_open_read_fds(mut s)?
+    {
+        errdefer {
+            close_backing_fd(move bfd)
+            std.sys.close_quiet(move fd)
+        }
+        s.load_page(fd, mut bfd, address)?
+        admit_input_with(mut s, fd, mut bfd, key)?
+    }
+    return_read_fds(mut s, move fd, move bfd, start_epoch)
 }
 
 priv enum AdmitBatchFault {
@@ -563,10 +677,24 @@ pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs {
     if keys.len() >= ADMIT_BATCH_MIN { s.store.prepare_routing() }
     for i in 0..keys.len() {
         let .Some(address) = input_demand(s, keys[i])? else { continue }
-        let fd = read_part(s.dir, s.anchor.format, "objects")?
-        defer std.sys.close_quiet(move fd)
-        let bfd: Option<std.os.Fd> = .None
-        defer close_backing_fd(move bfd)
+        let (fd, bfd, start_epoch) = take_or_open_read_fds(mut s)?
+        {
+            errdefer {
+                close_backing_fd(move bfd)
+                std.sys.close_quiet(move fd)
+            }
+            admit_inputs_with(mut s, fd, mut bfd, keys, i, address)?
+        }
+        return_read_fds(mut s, move fd, move bfd, start_epoch)
+        return
+    }
+}
+
+priv fn admit_inputs_with(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    keys: [blood_core.InputKey], i: u64, address: blood_core.ContentDigest,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    {
         let rem = keys.len() - i
         if rem < ADMIT_BATCH_MIN {
             s.load_page(fd, mut bfd, address)?
@@ -1223,6 +1351,7 @@ priv fn admit_image_inner(mut s: Session) needs { std.sys.Fs } fails { DiskFault
 /// resident and return `true` without opening `objects`.
 pub fn Session.admit_image(mut s: Session) -> bool needs { std.sys.Fs } {
     if has_lazy_std_prefix(s.store.pages) {
+        drop_read_fds(mut s)
         let loaded: Option<()> = try admit_std_prefix_full(mut s.store.pages)
         if loaded is .None { return false }
     }

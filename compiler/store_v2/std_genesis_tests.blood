@@ -3328,3 +3328,204 @@ test "backing.seal shares immutable toolchain pack, isolates workspace, and rese
         sl_back.audit()?
     }
 }
+
+@derive(Copy, Eq)
+priv struct RsProbeCounts {
+    obj_opens: u64 = 0u64
+    seal_opens: u64 = 0u64
+    pack_opens: u64 = 0u64
+    all_opens: u64 = 0u64
+    all_closes: u64 = 0u64
+}
+
+priv layer RsProbeFs(
+    state: std.sync.Shared<std.sync.Mutex<RsProbeCounts>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        std.sync.Shared.with_mutex(state, { mut c: RsProbeCounts =>
+            c.all_opens += 1u64
+            if path.contains("/objects") { c.obj_opens += 1u64 }
+            if path.ends_with("/backing.seal") { c.seal_opens += 1u64 }
+            if path.ends_with("/backing.pack") { c.pack_opens += 1u64 }
+        })
+        move fd
+    }
+    fn open_mode_os(
+        path: std.path.OsPath, how: std.sys.OpenHow, mode: u32,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        let shown = path.display_safe()
+        std.sync.Shared.with_mutex(state, { mut c: RsProbeCounts =>
+            c.all_opens += 1u64
+            if shown.contains("/objects") { c.obj_opens += 1u64 }
+            if shown.ends_with("/backing.seal") { c.seal_opens += 1u64 }
+            if shown.ends_with("/backing.pack") { c.pack_opens += 1u64 }
+        })
+        move fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        std.sync.Shared.with_mutex(state, { mut c: RsProbeCounts => c.all_closes += 1u64 })
+    }
+    ..
+}
+
+priv fn rs_snap(state: std.sync.Shared<std.sync.Mutex<RsProbeCounts>>) -> RsProbeCounts {
+    std.sync.Shared.with_mutex(state, { mut c: RsProbeCounts => c })
+}
+
+priv fn rs_reset(state: std.sync.Shared<std.sync.Mutex<RsProbeCounts>>) {
+    std.sync.Shared.with_mutex(state, { mut c: RsProbeCounts => c = RsProbeCounts {} })
+}
+
+test "Session read scope reuses objects/backing fds, invalidates on commit/compact, and leaks zero fds" {
+    provide { std.sim.SimDisk, SgProbeStore, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        let shared: Set<blood_core.DraftId> = []
+        let ops: Vec<blood_core.EditOp> = []
+        let total = 16u64
+        for i in 0u64..total {
+            let _ = shared.insert(blood_core.DraftId { index: i.to_u32() })
+            let body = std.bytes.of_str("rs-body-$i")
+            ops.push(k2_create(i.to_u32(), "d$i", move body, []))
+        }
+        initialize("/rs-seed", 11, "other", mut cuts)?
+        let seed = recover_tip("/rs-seed")?
+        let .Ok(tree) = seed.prepare_layers(ops, shared, 29)? else { fail damaged() }
+        let seal_key = blood_core.digest("blood.test.read-scope", b"sys")
+        std.sys.Fs.make_dir_all("/rs-sys")?
+        seed.save_genesis("/rs-sys", seal_key, 29, tree.id().root)?
+
+        let keys: Vec<blood_core.InputKey> = []
+        let blobs: Vec<blood_core.ContentDigest> = []
+        for i in 0u64..total {
+            let id = blood_core.DefId { hi: 29, lo: i + 1u64 }
+            keys.push(member(id, .Form))
+            blobs.push((seed.store.pages.definition(tree, id)? ?? fail damaged()).content.blob)
+        }
+
+        let bk = StdBacking.new(.Some("/rs-sys"))
+        let counts = std.sync.Shared.new_mutex<RsProbeCounts>(RsProbeCounts {})
+        defer std.sync.Shared.release_mutex(move counts)
+        initialize("/rs-app", 7, "main", mut cuts)?
+        let app = recover_tip("/rs-app", bk)?
+        let g = StdGenesis.open_lazy("/rs-sys", seal_key, 29)?
+        let .Ok(tip) = app.prepare_genesis(
+            move g, [k2_create(0, "main", [1u8], [.Bound(blood_core.DefId { hi: 29, lo: 1 })])],
+        )? else { fail damaged() }
+
+        // 1. gen == 0 lazy std_prefix: 3 single-key admits + 1 2-key batch share 1 objects + 1 pack open.
+        for i in 0u64..5u64 { assert !app.store.pages.has(blobs[i]) }
+        rs_reset(counts)
+        SgProbe.reset(.None)
+        provide { SgProbeFs, RsProbeFs(counts) } {
+            let guard = app.begin_read_scope()
+            defer app.end_read_scope(move guard)
+            app.admit_input(keys[0])?
+            app.admit_input(keys[1])?
+            app.admit_input(keys[2])?
+            app.admit_inputs([keys[3], keys[4]])?
+            let mid = rs_snap(counts)
+            assert mid.obj_opens == 1u64 && mid.pack_opens == 1u64 && mid.seal_opens == 0u64
+            assert mid.all_opens == mid.all_closes + 2u64
+        }
+        let c0 = rs_snap(counts)
+        assert c0.obj_opens == 1u64 && c0.pack_opens == 1u64 && c0.seal_opens == 0u64
+        assert c0.all_opens == c0.all_closes
+        assert SgProbe.snapshot().pack_opens == 1u64
+        for i in 0u64..5u64 {
+            let .Some(got) = k2_fetch<blood_core.DefContent>(app.view(), tip.id(), keys[i])?
+                else { fail damaged() }
+            assert got.form == std.bytes.of_str("rs-body-$i")
+        }
+
+        // 2. publish inside an active scope drops gen == 0 fds and re-verifies backing.seal once.
+        for i in 5u64..9u64 { assert !app.store.pages.has(blobs[i]) }
+        rs_reset(counts)
+        provide { SgProbeFs, RsProbeFs(counts) } {
+            let outer = app.begin_read_scope()
+            defer app.end_read_scope(move outer)
+            app.admit_input(keys[5])?
+            app.publish(mut cuts)?
+            let after_pub = rs_snap(counts)
+            assert after_pub.all_opens == after_pub.all_closes
+            SgProbe.reset(.None)
+            app.admit_input(keys[6])?
+            {
+                // Nested scope keeps outer descriptors alive when exiting.
+                let inner = app.begin_read_scope()
+                defer app.end_read_scope(move inner)
+                app.admit_input(keys[7])?
+            }
+            app.admit_input(keys[8])?
+            let after_reads = rs_snap(counts)
+            assert after_reads.obj_opens - after_pub.obj_opens == 1u64
+            assert after_reads.seal_opens - after_pub.seal_opens == 1u64
+            assert after_reads.pack_opens - after_pub.pack_opens == 1u64
+            assert SgProbe.snapshot().pack_opens == 1u64 && SgProbe.meta_opens() == 0u64
+        }
+        let c1 = rs_snap(counts)
+        assert c1.all_opens == c1.all_closes
+        let orig_seal = std.sys.Fs.read("/rs-app/backing.seal")?
+
+        // 3. Outside a read scope, each cold admit_input still opens and closes independently.
+        assert !app.store.pages.has(blobs[9]) && !app.store.pages.has(blobs[10])
+        rs_reset(counts)
+        provide { RsProbeFs(counts) } {
+            app.admit_input(keys[9])?
+            app.admit_input(keys[10])?
+        }
+        let c2 = rs_snap(counts)
+        assert c2.obj_opens == 2u64 && c2.seal_opens == 2u64 && c2.pack_opens == 2u64
+        assert c2.all_opens == c2.all_closes
+
+        // 4. compact inside an active scope drops the old objects fd and re-opens the new incarnation.
+        assert !app.store.pages.has(blobs[11]) && !app.store.pages.has(blobs[12])
+        rs_reset(counts)
+        provide { RsProbeFs(counts) } {
+            let guard = app.begin_read_scope()
+            defer app.end_read_scope(move guard)
+            app.admit_input(keys[11])?
+            app.compact(mut cuts)?
+            let after_cmp = rs_snap(counts)
+            assert after_cmp.all_opens == after_cmp.all_closes
+            app.admit_input(keys[12])?
+            let after_next = rs_snap(counts)
+            assert after_next.obj_opens - after_cmp.obj_opens == 1u64
+        }
+        let c3 = rs_snap(counts)
+        assert c3.all_opens == c3.all_closes
+
+        // 5. After scope exit, a corrupted backing.seal is caught on the next scope with zero leaks.
+        let bad_seal = orig_seal.clone()
+        bad_seal[0] = bad_seal[0] ^ 0xffu8
+        std.sys.Fs.write("/rs-app/backing.seal", bad_seal)?
+        assert !app.store.pages.has(blobs[13])
+        rs_reset(counts)
+        let saw_bad_seal = provide { RsProbeFs(counts) } {
+            let guard = app.begin_read_scope()
+            defer app.end_read_scope(move guard)
+            try { app.admit_input(keys[13])?; false } catch { DiskFault.Corrupt => true, _ => ? }
+        }
+        assert saw_bad_seal
+        let c4 = rs_snap(counts)
+        assert c4.all_opens == c4.all_closes
+
+        // 6. Mid-scope backing.pack truncation is still caught by per-frame stat_fd verification.
+        std.sys.Fs.write("/rs-app/backing.seal", orig_seal)?
+        assert !app.store.pages.has(blobs[14]) && !app.store.pages.has(blobs[15])
+        rs_reset(counts)
+        let saw_bad_pack = provide { RsProbeFs(counts) } {
+            let guard = app.begin_read_scope()
+            defer app.end_read_scope(move guard)
+            app.admit_input(keys[14])?
+            truncate_file_empty("/rs-sys/backing.pack")?
+            try { app.admit_input(keys[15])?; false } catch { DiskFault.Corrupt => true, _ => ? }
+        }
+        assert saw_bad_pack
+        let c5 = rs_snap(counts)
+        assert c5.all_opens == c5.all_closes
+    }
+}
