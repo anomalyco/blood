@@ -9,7 +9,7 @@ Store-backed `.blood` language (user cache; `--db DIR` / `$BLOOD_DB`). Verdicts 
 
 - **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info` reads `package.lock`/workspace only; preview with `blood pkg add <name> --dry-run`.
 - **Inner loop:** edit, run `blood test` (checks reached code; may skip untested `main()`).
-- **Finish gate:** `blood check` + `blood lint` (plus `blood build` for binaries).
+- **Finish gate:** `blood check` + `blood lint`; `blood build` for binaries.
 - **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
 
 > **Pre-alpha:** No back-compat before 1.0. `std.crypto`, `std.hash` BLAKE3, and crypto/TLS packages ([packages.md](references/packages.md)) are unaudited; **not for production**.
@@ -42,7 +42,7 @@ The `v0.0.25` snapshot matches the syntax below.
 | `for i in 0..n`, `1..=n`; guard `x if ...` | typed binder / range pat |
 | `xs.filter { x => x.ok }`, `A -> B`, `ensures { r => r > 0 }` | `\|x\|`, `\|A\| -> B` |
 
-Closures: `retry() { ... }` (0-arg); parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude`: `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`. `match` works on `str` (with `|`). Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `defer`/`errdefer`, `@ptr`, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` (wrap only), `@budget(max_heap_allocs: 0)` on test wrappers, `.clear()` reuse. No trailing `;`.
+Closures (`v0.0.17`+): `retry() { ... }` (0-arg); parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude`: `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`. `match` works on `str` (with `|`). Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `defer`/`errdefer`, `@ptr`, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` (wrap only), `@budget(max_heap_allocs: 0)` on test wrappers, `.clear()` reuse. No trailing `;`.
 
 ## Everyday `std` signatures
 
