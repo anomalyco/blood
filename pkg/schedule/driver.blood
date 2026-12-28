@@ -126,7 +126,7 @@ priv fn alloc_epoch(mut next_epoch: u64) -> u64 {
     e
 }
 
-// Each AST node owns disjoint slots and writes each slot at most once per step, so `undo_len`
+// Each AST node owns disjoint slots and logs each slot at most once per step, so `undo_len`
 // never exceeds `d.schedule.slots` (`<= MAX_SLOTS`).
 @inline(always)
 @overflow(wrap)
@@ -170,16 +170,58 @@ priv fn eval_fixed(
     now_ns: u64,
     epoch: u64,
 ) -> SlotStep {
-    let tick: u64 = if prev.epoch == epoch { prev.a } else { std.u64.saturating_add(origin_ns, interval_ns) }
+    // `slot.a` is the target grid tick, `slot.b` is 1 once emitted as a pending wait (0 after an
+    // overrun catch-up), and `slot.c` is its wake deadline (`<= slot.a`, lowered when jitter
+    // shortens the wait). Keep an unreached pending tick on early wakes; advance once due.
+    let tick: u64 = if prev.epoch != epoch {
+        std.u64.saturating_add(origin_ns, interval_ns)
+    } else if prev.b != 0 && now_ns >= prev.c {
+        std.u64.saturating_add(prev.a, interval_ns)
+    } else {
+        prev.a
+    }
     if now_ns < tick {
-        let delay: u64 = tick - now_ns
-        let next_tick: u64 = std.u64.saturating_add(tick, interval_ns)
-        SlotStep { delay_ns: delay, slot: Slot { a: next_tick, b: 0, c: 0, epoch } }
+        SlotStep { delay_ns: tick - now_ns, slot: Slot { a: tick, b: 1, c: tick, epoch } }
     } else {
         let missed: u64 = (now_ns - tick) / interval_ns
         let advance: u64 = std.u64.saturating_mul(std.u64.saturating_add(missed, 1), interval_ns)
         let next_tick: u64 = std.u64.saturating_add(tick, advance)
         SlotStep { delay_ns: 0, slot: Slot { a: next_tick, b: 0, c: 0, epoch } }
+    }
+}
+
+/// Lowers pending `Fixed` wake deadlines in `mask` covered by `old_due` down to `new_due`.
+/// Every slot in `mask` is already in this step's undo log, so updating `slot.c` in place keeps
+/// `undo_len <= MAX_SLOTS` and still restores the pre-step slot on rollback.
+@inline(always)
+@overflow(wrap)
+priv fn lower_fixed_due(mut d: Driver, mask: u32, old_due: u64, new_due: u64) {
+    let rem = mask
+    let si: u64 = 0
+    while rem != 0 {
+        if (rem & 1) != 0 && d.slots[si].c <= old_due && new_due < d.slots[si].c {
+            d.slots[si].c = new_due
+        }
+        rem = rem >> 1
+        si += 1
+    }
+}
+
+/// Raises jitter-lowered `Fixed` wake deadlines in `mask` up to `new_due`, never past `slot.a`.
+@inline(always)
+@overflow(wrap)
+priv fn raise_fixed_due(mut d: Driver, mask: u32, new_due: u64) {
+    let rem = mask
+    let si: u64 = 0
+    while rem != 0 {
+        if (rem & 1) != 0 {
+            let target = std.num.min<u64>(d.slots[si].a, new_due)
+            if d.slots[si].c < target {
+                d.slots[si].c = target
+            }
+        }
+        rem = rem >> 1
+        si += 1
     }
 }
 
@@ -344,9 +386,14 @@ priv fn drv_step_stack(
     let entering: bool = true
     let res_done: bool = false
     let res_ns: u64 = 0
+    // Bitmask of pending `Fixed` slots (0..MAX_SLOTS) backing the current result's wait; kept in
+    // a side array so `EvalCont` stays within the 64-byte `Copy` budget.
+    let res_fixed: u32 = 0
+    let saved_fixed: [u32; 32] = [0; 32]
     let draws: u64 = 0
     loop {
         if entering {
+            res_fixed = 0
             let node: Node = d.schedule.nodes[cur.node.to_u64()]
             match node {
                 Node.Never => {
@@ -376,6 +423,9 @@ priv fn drv_step_stack(
                     let si: u64 = slot.to_u64()
                     let st: SlotStep = eval_fixed(d.slots[si], interval_ns, cur.origin_ns, eff_now, cur.epoch)
                     undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, st.slot)
+                    if st.slot.b != 0 {
+                        res_fixed = 1u32 << slot.to_u32()
+                    }
                     res_done = false
                     res_ns = apply_hint_raw(st.delay_ns, cur.has_hint, cur.hint_ns)
                     entering = false
@@ -531,7 +581,13 @@ priv fn drv_step_stack(
                             res_ns = std.num.min<u64>(res_ns, max_ns)
                         },
                         Node.MinDelay { min_ns, .. } => {
-                            res_ns = std.num.max<u64>(res_ns, min_ns)
+                            if min_ns > res_ns {
+                                res_ns = min_ns
+                                if res_fixed != 0 {
+                                    let due = std.u64.saturating_add(eff_now, res_ns)
+                                    raise_fixed_due(mut d, res_fixed, due)
+                                }
+                            }
                         },
                         Node.MaxElapsed { limit_ns, .. } => {
                             let elapsed: u64 = std.u64.saturating_sub(eff_now, f.origin_ns)
@@ -540,6 +596,7 @@ priv fn drv_step_stack(
                             }
                         },
                         Node.Jittered { kind, slot, .. } => {
+                            let child_ns = res_ns
                             let word: u64 = next_entropy(entropy, draws)
                             draws += 1
                             let prev: Slot = if slot == NO_SLOT { EMPTY_SLOT } else { d.slots[slot.to_u64()] }
@@ -548,6 +605,17 @@ priv fn drv_step_stack(
                                 undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, slot.to_u64(), st.slot)
                             }
                             res_ns = apply_hint_raw(st.delay_ns, f.has_hint, f.hint_ns)
+                            // `Decorrelated` draws `>= child_ns` and only shrinks via `cap_ns`,
+                            // so it must not lower `due` (matching `Capped`).
+                            if res_fixed != 0 {
+                                let new_due = std.u64.saturating_add(eff_now, res_ns)
+                                if res_ns < child_ns && !(kind is .Decorrelated) {
+                                    let old_due = std.u64.saturating_add(eff_now, child_ns)
+                                    lower_fixed_due(mut d, res_fixed, old_due, new_due)
+                                } else if res_ns > child_ns {
+                                    raise_fixed_due(mut d, res_fixed, new_due)
+                                }
+                            }
                         },
                         _ => (),
                     }
@@ -559,6 +627,7 @@ priv fn drv_step_stack(
                             let next_f: EvalCont = f
                             next_f.phase = 2
                             next_f.saved_ns = res_ns
+                            saved_fixed[sp] = res_fixed
                             stack[sp] = next_f
                             sp += 1
                             cur = EvalCtx {
@@ -577,11 +646,19 @@ priv fn drv_step_stack(
                 }
             } else if f.phase == 2 {
                 if !res_done {
-                    res_ns = apply_hint_raw(std.num.max<u64>(f.saved_ns, res_ns), f.has_hint, f.hint_ns)
+                    let hi = std.num.max<u64>(f.saved_ns, res_ns)
+                    let out_ns = apply_hint_raw(hi, f.has_hint, f.hint_ns)
+                    let merged = saved_fixed[sp] | res_fixed
+                    if merged != 0 && (out_ns > f.saved_ns || out_ns > res_ns) {
+                        raise_fixed_due(mut d, merged, std.u64.saturating_add(eff_now, out_ns))
+                    }
+                    res_ns = out_ns
+                    res_fixed = merged
                 }
             } else if f.phase == 3 {
                 if res_done {
                     undo_rollback(mut d, undo_idx, undo_val, mut undo_len, f.undo_mark.to_u64(), f.saved_epoch)
+                    res_fixed = 0
                 }
                 match node {
                     Node.Union { right, slot, .. } => {
@@ -590,7 +667,12 @@ priv fn drv_step_stack(
                         let l_done: bool = res_done
                         if r_was_done {
                             if !l_done {
-                                res_ns = apply_hint_raw(res_ns, f.has_hint, f.hint_ns)
+                                let out_ns = apply_hint_raw(res_ns, f.has_hint, f.hint_ns)
+                                if res_fixed != 0 && out_ns > res_ns {
+                                    let due = std.u64.saturating_add(eff_now, out_ns)
+                                    raise_fixed_due(mut d, res_fixed, due)
+                                }
+                                res_ns = out_ns
                             }
                         } else {
                             let next_f: EvalCont = f
@@ -599,6 +681,7 @@ priv fn drv_step_stack(
                             next_f.saved_ns = res_ns
                             next_f.undo_mark = undo_len.to_u8()
                             next_f.saved_epoch = d.next_epoch
+                            saved_fixed[sp] = res_fixed
                             stack[sp] = next_f
                             sp += 1
                             cur = EvalCtx {
@@ -618,6 +701,7 @@ priv fn drv_step_stack(
             } else if f.phase == 4 {
                 if res_done {
                     undo_rollback(mut d, undo_idx, undo_val, mut undo_len, f.undo_mark.to_u64(), f.saved_epoch)
+                    res_fixed = 0
                 }
                 match node {
                     Node.Union { slot, .. } => {
@@ -633,15 +717,28 @@ priv fn drv_step_stack(
                                     undo_set_slot(mut d, mut undo_idx, mut undo_val, mut undo_len, si, Slot { a: new_mask, b: 0, c: 0, epoch: f.epoch })
                                 }
                             }
-                            let chosen: u64 = if f.saved_done {
-                                res_ns
+                            let (chosen, chosen_fixed, losing_fixed) = if f.saved_done {
+                                (res_ns, res_fixed, 0u32)
                             } else if r_done {
-                                f.saved_ns
+                                (f.saved_ns, saved_fixed[sp], 0u32)
+                            } else if f.saved_ns < res_ns {
+                                (f.saved_ns, saved_fixed[sp], res_fixed)
+                            } else if res_ns < f.saved_ns {
+                                (res_ns, res_fixed, saved_fixed[sp])
                             } else {
-                                std.num.min<u64>(f.saved_ns, res_ns)
+                                (res_ns, saved_fixed[sp] | res_fixed, 0u32)
+                            }
+                            if losing_fixed != 0 {
+                                raise_fixed_due(mut d, losing_fixed, std.u64.MAX)
+                            }
+                            let out_ns = apply_hint_raw(chosen, f.has_hint, f.hint_ns)
+                            if chosen_fixed != 0 && out_ns > chosen {
+                                let due = std.u64.saturating_add(eff_now, out_ns)
+                                raise_fixed_due(mut d, chosen_fixed, due)
                             }
                             res_done = false
-                            res_ns = apply_hint_raw(chosen, f.has_hint, f.hint_ns)
+                            res_ns = out_ns
+                            res_fixed = chosen_fixed
                         }
                     },
                     _ => (),
