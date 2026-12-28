@@ -16,7 +16,7 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
   else traps. `==` can show both values; `Asserts.check` calls its layer.
 - Helpers: `std.test.assert_eq(label, got, want)`, `fail_msg(label)`.
 - `dbg(expr)` returns `expr`, prints stderr (silent: Wasm, release, `--emit ir` even with `--dev`,
-  `blood build` without `--dev`). Deps: `std.Log`.
+  `blood build` without `--dev`). Deps use `std.Log`.
 
 ## Test layers
 

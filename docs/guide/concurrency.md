@@ -10,7 +10,7 @@ On WebAssembly, tasks run in turn. A `Channel.recv` that needs a later task neve
 ## Scoped tasks
 - `scope { ... }` joins on exit. `scope(max_concurrency = N)` takes int literal `N`; waiting forks
   may run queued work. Runtime limit: `std.tasks.for_n_bounded`/`for_n_unordered` (max 64 workers).
-  `PoolTasks` workers get 8 MiB stacks; `for_n_unordered`, joins/scope exits may also run jobs on
+  `PoolTasks` workers get 8 MiB stacks. Both loops, joins, and scope exits may also run jobs on
   the calling thread; size host stacks to fit.
 - `fork { expr }` -> linear `Task<T,E>`; `Task.is_finished(t) -> bool` (non-blocking; `false` if
   trapped, don't spin), `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T`
