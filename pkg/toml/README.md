@@ -109,9 +109,10 @@ appends to `out` after it has validated the whole document.
 - Finite floats use shortest round-trip decimal text, preserving negative zero.
   In plain JSON non-finite floats become `"nan"`, `"inf"` or `"-inf"`.
 - `get_datetime` returns `(raw, DateKind)` with the exact source spelling,
-  including fractional precision, offset and separator. Plain JSON preserves
-  this text. Tagged JSON distinguishes `datetime`, `datetime-local`,
-  `date-local` and `time-local`.
+  including fractional precision, offset and separator, except that TOML 1.1
+  omitted seconds are normalized to `:00` (see [Boundaries](#boundaries)).
+  Plain JSON preserves this text. Tagged JSON distinguishes `datetime`,
+  `datetime-local`, `date-local` and `time-local`.
 
 ## Boundaries
 
