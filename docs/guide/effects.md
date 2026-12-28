@@ -23,7 +23,7 @@ test "clock" {
   (`provide { S.Live, S.Auth, S.Log }`: `S.Log` innermost).
 - Services are open interfaces (pure code too): libraries ask `needs { S }`; any pkg writes a
   `layer`.
-- Single-service layers are bare (`S = L` disambiguates); `bundle B = { A, C }` groups layers; `provide { std.sys.Host }` is roots-only, lazy.
+- Single-service layers are bare (`S = L` disambiguates); `layer B = { A, C }` groups layers; `provide { std.sys.Host }` is roots-only, lazy.
 - Layers take `view`/`move` state (`mut`: `layer_captures_borrow`), may declare `fails`, bind `let` steps, and register `defer`/`errdefer` calls (one direct non-generic call, no nested args; `errdefer` cannot fail); ops narrow/omit the op's `fails`.
 
 ## Failures, `?`, `??`, try/catch
