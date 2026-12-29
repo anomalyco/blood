@@ -75,15 +75,19 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `MAX_FONT_BYTES = 268_435_456` (256 MiB input; accommodates large color-emoji and CJK collections)
 - `MAX_TABLES = 256`
 - `MAX_COLLECTION_FACES = 256`
-- `Store.insert_collection_into` enforces an internal 256 MiB (`268_435_456` byte) aggregate
-  parse-work budget across all faces in a collection (directory scans, `loca`, scanned `cmap` and
-  `kern` bytes).
-- `cmap` enforces separate `4 * cmap_len` scan budgets for base and format 14 UVS candidates, plus
-  a per-format-14 `4 * subtable_len` scan ceiling across its header, selector records and
-  referenced (including shared) default and non-default maps. A base candidate exceeding the
-  remaining base budget is treated as malformed and skipped, keeping or falling back to another
-  valid supported base subtable or failing with `Error.Kind.InvalidTable` if none is selected. A
-  format 14 candidate exceeding either UVS limit is ignored so base mapping continues (and UVS is
+- Single-face parsing (`Face.from_bytes`, `Store.insert`, `verify_checksums`) and
+  `Store.insert_collection_into` (in aggregate across all faces) share an internal 256 MiB
+  (`268_435_456` byte) parse-work budget (directory scans, `loca`, scanned `cmap` and `kern`
+  bytes).
+- `cmap` enforces separate `min(4 * cmap_len, 64 MiB)` (`67_108_864` byte) scan budgets for base
+  and format 14 UVS candidates, plus a per-format-14 `min(4 * subtable_len, 64 MiB)` scan ceiling
+  across its header, selector records and referenced default and non-default maps. Subtable
+  headers and declared counts are bounds-checked before charging any scan budget, and recently
+  seen identical subtable and UVS map offsets are reused or skipped via fixed 16-entry stack
+  caches (separate for default and non-default UVS maps). A base candidate exceeding the remaining
+  base budget is treated as malformed and skipped, keeping or falling back to another valid
+  supported base subtable or failing with `Error.Kind.InvalidTable` if none is selected. A format
+  14 candidate exceeding either UVS limit is ignored so base mapping continues (and UVS is
   retained only with a supported Unicode base).
 - `kern` scans at most 64 subtables per face.
 - `MAX_COMPOUND_DEPTH = 32`
