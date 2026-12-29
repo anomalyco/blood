@@ -6,8 +6,8 @@ priv const READ_CHUNK: u64 = 16_384
 priv const TLS_WRITE_CHUNK: u64 = 16_384
 priv const POLL_SLICE_NS: u64 = 100_000_000
 /// Pipelines at or below 16 KiB with no write timeout write directly in one blocking `Net.send`
-/// syscall (well inside OS TCP socket buffers), avoiding `fcntl`/`kqueue` setup overhead.
-/// Larger pipelines use interleaved non-blocking write+read flushing to prevent TCP buffer deadlock.
+/// syscall while the socket is still blocking (well inside OS TCP socket buffers). Larger pipelines
+/// switch to non-blocking mode and interleave reads while flushing to prevent TCP buffer deadlock.
 priv const DIRECT_FLUSH_THRESHOLD: u64 = 16_384
 
 /// Linear wrapper around an open TCP socket descriptor.
@@ -61,6 +61,38 @@ priv fn remaining_connect_timeout(
 
 priv fn close_poller_quiet(mut poll: std.sys.Poller) needs { std.sys.Poll } {
     std.sys.Poll.close(mut poll) ?? ()
+}
+
+priv struct TcpPoll {
+    priv poll: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv interest: Option<std.sys.Interest>,
+}
+
+priv fn open_tcp_poll(
+    fd: std.os.BorrowedFd,
+    want: std.sys.Interest,
+) -> TcpPoll needs { std.sys.Poll } fails { Error } {
+    TcpPoll { poll: open_poller_for(fd, want)?, events: [], interest: .Some(want) }
+}
+
+priv fn close_opt_tcp_poll(mut slot: Option<TcpPoll>) needs { std.sys.Poll } {
+    if std.mem.replace(mut slot, .None) is .Some(p) {
+        close_poller_quiet(mut p.poll)
+    }
+}
+
+/// Updates `p`'s registered interest only when it differs from `want`.
+priv fn tcp_poll_sync_interest(
+    fd: std.os.BorrowedFd,
+    mut p: TcpPoll,
+    want: std.sys.Interest,
+) needs { std.sys.Poll } fails { Error } {
+    if p.interest == .Some(want) { return }
+    // Clear before modify so a failed partial update is never treated as synced.
+    p.interest = .None
+    poll_set_interest(fd, mut p.poll, want)?
+    p.interest = .Some(want)
 }
 
 priv fn open_poller_for(fd: std.os.BorrowedFd, want: std.sys.Interest) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
@@ -133,16 +165,13 @@ priv struct ReadyFlags {
 /// `Poll`), after checking `deadline_ns`, to avoid spinning on repeated `WouldBlock` sends.
 /// Writable wakeups still return so callers retry `send` and surface the socket's own error or
 /// progress; read-interested waits still return so `recv` can observe EOF or buffered data.
-priv fn poll_wait_flags(
-    fd: std.os.BorrowedFd,
+priv fn poll_wait_flags_synced(
     mut poll: std.sys.Poller,
     mut events: Vec<std.sys.PollEvent>,
     want: std.sys.Interest,
     deadline_ns: u64,
     timeout_msg: str,
 ) -> ReadyFlags needs { std.sys.Poll, std.sys.Clock } fails { Error } {
-    if deadline_expired(deadline_ns) { fail Error.Timeout(timeout_msg.clone()) }
-    poll_set_interest(fd, mut poll, want)?
     while true {
         let timeout: Option<u64> = if deadline_ns == std.u64.MAX {
             .None
@@ -153,6 +182,11 @@ priv fn poll_wait_flags(
         }
         if poll_wait_once(mut poll, mut events, timeout)? == 0 {
             if deadline_expired(deadline_ns) { fail Error.Timeout(timeout_msg.clone()) }
+            // Non-system pollers (such as SimPoll/Poll.Test) return 0 immediately on an untimed
+            // wait when no delivery is pending; fail with EAGAIN instead of spinning forever.
+            if timeout is .None && !poll.is_system() && !poll.was_interrupted() {
+                fail Error.Io(std.text.show(std.sys.io_of(std.os.EAGAIN, "poll")))
+            }
             continue
         }
         let r = false
@@ -177,6 +211,45 @@ priv fn poll_wait_flags(
         }
     }
     ReadyFlags { readable: false, writable: false, hangup: false, error: false }
+}
+
+priv fn poll_wait_flags(
+    fd: std.os.BorrowedFd,
+    mut poll: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    want: std.sys.Interest,
+    deadline_ns: u64,
+    timeout_msg: str,
+) -> ReadyFlags needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if deadline_expired(deadline_ns) { fail Error.Timeout(timeout_msg.clone()) }
+    poll_set_interest(fd, mut poll, want)?
+    poll_wait_flags_synced(mut poll, mut events, want, deadline_ns, timeout_msg)?
+}
+
+/// Lazily opens and reuses `slot` to wait for `want` until `deadline_ns`, keeping `slot`
+/// populated on `modify` or `wait` errors so `plain_close` always releases it.
+priv fn opt_poll_wait_flags(
+    fd: std.os.BorrowedFd,
+    mut slot: Option<TcpPoll>,
+    want: std.sys.Interest,
+    deadline_ns: u64,
+    timeout_msg: str,
+) -> ReadyFlags needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if deadline_expired(deadline_ns) { fail Error.Timeout(timeout_msg.clone()) }
+    fail_if_scope_cancelled()?
+    let p = match std.mem.replace(mut slot, .None) {
+        .Some(existing) => existing,
+        .None => open_tcp_poll(fd, want)?,
+    }
+    let res: Result<ReadyFlags, Error> = try {
+        tcp_poll_sync_interest(fd, mut p, want)?
+        .Ok(poll_wait_flags_synced(mut p.poll, mut p.events, want, deadline_ns, timeout_msg)?)
+    } catch { err => .Err(err) }
+    slot = .Some(move p)
+    match res {
+        .Ok(flags) => flags,
+        .Err(err) => fail err,
+    }
 }
 
 @derive(Copy, Eq)
@@ -242,20 +315,6 @@ priv fn enter_nonblocking(fd: std.os.Fd) needs { std.sys.Net } fails { Error } {
     }
 }
 
-priv fn leave_nonblocking<T>(fd: std.os.Fd, move res: Result<T, Error>) -> T needs { std.sys.Net } fails { Error } {
-    let restore: Result<(), Error> = try {
-        std.sys.Net.set_nonblocking(fd, false)?
-        .Ok(())
-    } catch { err => .Err(Error.Io(std.text.show(err))) }
-    match move res {
-        .Err(e) => fail e,
-        .Ok(v) => {
-            if restore is .Err(e) { fail e }
-            v
-        }
-    }
-}
-
 @derive(Copy)
 priv enum SendStep {
     Bytes(u64),
@@ -279,25 +338,14 @@ priv fn tcp_send_nb_step(
     .Bytes(n)
 }
 
-priv fn wait_pipeline_flush_ready(
-    fd: std.os.BorrowedFd,
-    mut poll: std.sys.Poller,
-    mut events: Vec<std.sys.PollEvent>,
+priv fn pipeline_flush_should_drain(
+    flags: ReadyFlags,
     rx_len: u64,
     max_rx_bytes: u64,
     deadline_ns: u64,
-) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Error } {
-    let at_cap = rx_len >= max_rx_bytes
-    let flags = poll_wait_flags(
-        fd,
-        mut poll,
-        mut events,
-        std.sys.Interest.of(.Readable).with(.Writable),
-        deadline_ns,
-        "pipeline write timed out",
-    )?
+) -> bool needs { std.sys.Clock } fails { Error } {
     if deadline_expired(deadline_ns) { fail Error.Timeout("pipeline write timed out") }
-    if at_cap {
+    if rx_len >= max_rx_bytes {
         if flags.hangup || flags.error {
             fail Error.Io("peer closed connection while pipeline receive buffer is full")
         }
@@ -309,65 +357,103 @@ priv fn wait_pipeline_flush_ready(
     flags.readable || flags.hangup || flags.error
 }
 
-priv fn tcp_write_all_deadline(
-    t: TcpTransport,
+/// Plain TCP connection transport. Switches the owned socket to non-blocking mode on the first
+/// deadline-bounded or interleaved operation and reuses one lazily opened poller until
+/// `plain_close` (or `plain_restore_blocking` after an untimed client's startup handshake).
+priv linear struct PlainTransport {
+    priv tcp: TcpTransport,
+    priv poll: Option<TcpPoll>,
+    priv nonblocking: bool,
+}
+
+priv fn plain_new(move tcp: TcpTransport) -> PlainTransport {
+    PlainTransport { tcp, poll: .None, nonblocking: false }
+}
+
+priv fn plain_ensure_nonblocking(
+    mut p: PlainTransport,
+    deadline_ns: u64,
+    timeout_msg: str,
+) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    if p.nonblocking { return }
+    if deadline_expired(deadline_ns) { fail Error.Timeout(timeout_msg.clone()) }
+    enter_nonblocking(p.tcp.fd)?
+    p.nonblocking = true
+}
+
+priv fn plain_restore_blocking(
+    mut p: PlainTransport,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if !p.nonblocking { return }
+    close_opt_tcp_poll(mut p.poll)
+    try { std.sys.Net.set_nonblocking(p.tcp.fd, false)? } catch {
+        err => fail Error.Io(std.text.show(err))
+    }
+    p.nonblocking = false
+}
+
+priv fn plain_close(move p: PlainTransport) needs { std.sys.Net, std.sys.Poll } {
+    let PlainTransport { tcp, poll, nonblocking } = move p
+    close_opt_tcp_poll(mut poll)
+    // Restore blocking mode on Windows so closesocket does not return WSAEWOULDBLOCK when a
+    // caller-supplied socket has positive SO_LINGER and queued send data.
+    if nonblocking && std.os.target() is .Windows {
+        std.sys.Net.set_nonblocking(tcp.fd, false) ?? ()
+    }
+    tcp.close()
+}
+
+priv fn plain_write_all_deadline(
+    mut p: PlainTransport,
     data: [u8],
     deadline_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if data.len() == 0 { return }
-    if deadline_ns == std.u64.MAX {
-        tcp_write_all_blocking(t, data)?
+    if deadline_ns == std.u64.MAX && !p.nonblocking {
+        tcp_write_all_blocking(p.tcp, data)?
         return
     }
-    if deadline_expired(deadline_ns) { fail Error.Timeout("write timed out") }
-    enter_nonblocking(t.fd)?
-    let res: Result<(), Error> = try {
-        let poll = open_poller_for(t.fd.borrow(), std.sys.Interest.of(.Writable))?
-        defer close_poller_quiet(mut poll)
-        let events: Vec<std.sys.PollEvent> = []
-        let at: u64 = 0
-        while at < data.len() {
-            if deadline_expired(deadline_ns) { fail Error.Timeout("write timed out") }
-            match tcp_send_nb_step(t.fd, data[at..])? {
-                .Interrupted => continue,
-                .Bytes(n) => { at += n }
-                .WouldBlock => {
-                    let _ = poll_wait_flags(t.fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Writable), deadline_ns, "write timed out")?
-                }
+    plain_ensure_nonblocking(mut p, deadline_ns, "write timed out")?
+    let at: u64 = 0
+    while at < data.len() {
+        if deadline_expired(deadline_ns) { fail Error.Timeout("write timed out") }
+        match tcp_send_nb_step(p.tcp.fd, data[at..])? {
+            .Interrupted => continue,
+            .Bytes(n) => { at += n }
+            .WouldBlock => {
+                let want = std.sys.Interest.of(.Writable)
+                let _ = opt_poll_wait_flags(
+                    p.tcp.fd.borrow(), mut p.poll, want, deadline_ns, "write timed out",
+                )?
             }
         }
-        .Ok(())
-    } catch { err => .Err(err) }
-    leave_nonblocking(t.fd, move res)?
+    }
 }
 
-priv fn tcp_read_some_deadline(
-    t: TcpTransport,
+priv fn plain_read_some_deadline(
+    mut p: PlainTransport,
     mut dst: std.bytes.Bytes,
     max_bytes: u64,
     deadline_ns: u64,
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if deadline_ns == std.u64.MAX {
-        return tcp_read_some_blocking(t, mut dst, max_bytes)?
+    if deadline_ns == std.u64.MAX && !p.nonblocking {
+        return tcp_read_some_blocking(p.tcp, mut dst, max_bytes)?
     }
-    if deadline_expired(deadline_ns) { fail Error.Timeout("read timed out") }
-    enter_nonblocking(t.fd)?
-    let res: Result<u64, Error> = try {
-        let poll = open_poller_for(t.fd.borrow(), std.sys.Interest.of(.Readable))?
-        defer close_poller_quiet(mut poll)
-        let events: Vec<std.sys.PollEvent> = []
-        loop {
-            if deadline_expired(deadline_ns) { fail Error.Timeout("read timed out") }
-            match tcp_recv_nb_exact(t.fd, mut dst, max_bytes)? {
-                .Bytes(n) => break .Ok(n),
-                .Eof => break .Ok(0),
-                .WouldBlock => {
-                    let _ = poll_wait_flags(t.fd.borrow(), mut poll, mut events, std.sys.Interest.of(.Readable), deadline_ns, "read timed out")?
-                }
+    plain_ensure_nonblocking(mut p, deadline_ns, "read timed out")?
+    loop {
+        if deadline_expired(deadline_ns) { fail Error.Timeout("read timed out") }
+        if max_bytes == 0 { return 0 }
+        match tcp_recv_nb_exact(p.tcp.fd, mut dst, max_bytes)? {
+            .Bytes(n) => return n,
+            .Eof => return 0,
+            .WouldBlock => {
+                let want = std.sys.Interest.of(.Readable)
+                let _ = opt_poll_wait_flags(
+                    p.tcp.fd.borrow(), mut p.poll, want, deadline_ns, "read timed out",
+                )?
             }
         }
-    } catch { err => .Err(err) }
-    leave_nonblocking(t.fd, move res)?
+    }
 }
 
 priv fn drain_tcp_nb_bounded(
@@ -385,47 +471,43 @@ priv fn drain_tcp_nb_bounded(
     }
 }
 
-priv fn tcp_flush_interleaved(
-    t: TcpTransport,
+priv fn plain_flush_interleaved(
+    mut p: PlainTransport,
     data: [u8],
     mut rx: std.bytes.Bytes,
     max_rx_bytes: u64,
     deadline_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     if data.len() == 0 { return }
-    if data.len() <= DIRECT_FLUSH_THRESHOLD && deadline_ns == std.u64.MAX {
-        tcp_write_all_blocking(t, data)?
+    if data.len() <= DIRECT_FLUSH_THRESHOLD && deadline_ns == std.u64.MAX && !p.nonblocking {
+        tcp_write_all_blocking(p.tcp, data)?
         return
     }
-    if deadline_expired(deadline_ns) { fail Error.Timeout("pipeline write timed out") }
-    enter_nonblocking(t.fd)?
-    let res: Result<(), Error> = try {
-        let poll = open_poller_for(t.fd.borrow(), std.sys.Interest.of(.Readable).with(.Writable))?
-        defer close_poller_quiet(mut poll)
-        let events: Vec<std.sys.PollEvent> = []
-        let at: u64 = 0
-        let total = data.len()
-        while at < total {
-            if deadline_expired(deadline_ns) { fail Error.Timeout("pipeline write timed out") }
-            let wrote_blocked = match tcp_send_nb_step(t.fd, data[at..])? {
-                .Interrupted => continue,
-                .Bytes(n) => {
-                    at += n
-                    if at == total { break }
-                    false
-                }
-                .WouldBlock => true,
+    plain_ensure_nonblocking(mut p, deadline_ns, "pipeline write timed out")?
+    let at: u64 = 0
+    let total = data.len()
+    while at < total {
+        if deadline_expired(deadline_ns) { fail Error.Timeout("pipeline write timed out") }
+        let wrote_blocked = match tcp_send_nb_step(p.tcp.fd, data[at..])? {
+            .Interrupted => continue,
+            .Bytes(n) => {
+                at += n
+                if at == total { break }
+                false
             }
-            drain_tcp_nb_bounded(t.fd, mut rx, max_rx_bytes)?
-            if wrote_blocked && wait_pipeline_flush_ready(
-                t.fd.borrow(), mut poll, mut events, rx.len(), max_rx_bytes, deadline_ns,
-            )? {
-                drain_tcp_nb_bounded(t.fd, mut rx, max_rx_bytes)?
+            .WouldBlock => true,
+        }
+        drain_tcp_nb_bounded(p.tcp.fd, mut rx, max_rx_bytes)?
+        if wrote_blocked {
+            let want = std.sys.Interest.of(.Readable).with(.Writable)
+            let flags = opt_poll_wait_flags(
+                p.tcp.fd.borrow(), mut p.poll, want, deadline_ns, "pipeline write timed out",
+            )?
+            if pipeline_flush_should_drain(flags, rx.len(), max_rx_bytes, deadline_ns)? {
+                drain_tcp_nb_bounded(p.tcp.fd, mut rx, max_rx_bytes)?
             }
         }
-        .Ok(())
-    } catch { err => .Err(err) }
-    leave_nonblocking(t.fd, move res)?
+    }
 }
 
 // ============================================================================
@@ -439,7 +521,7 @@ priv struct TlsTransport {
 }
 
 priv linear enum Transport {
-    Plain(TcpTransport),
+    Plain(PlainTransport),
     Tls(TlsTransport),
 }
 
@@ -638,10 +720,15 @@ priv fn tls_flush_interleaved(
         }
         if at == n_total && !t.stream.wants_write() { break }
         drain_tls_nb_bounded(mut t, mut rx, max_rx_bytes)?
-        if wrote_blocked && wait_pipeline_flush_ready(
-            t.stream.borrow_fd(), mut t.poll, mut t.events, rx.len(), max_rx_bytes, deadline_ns,
-        )? {
-            drain_tls_nb_bounded(mut t, mut rx, max_rx_bytes)?
+        if wrote_blocked {
+            let want = std.sys.Interest.of(.Readable).with(.Writable)
+            let flags = poll_wait_flags(
+                t.stream.borrow_fd(), mut t.poll, mut t.events, want, deadline_ns,
+                "pipeline write timed out",
+            )?
+            if pipeline_flush_should_drain(flags, rx.len(), max_rx_bytes, deadline_ns)? {
+                drain_tls_nb_bounded(mut t, mut rx, max_rx_bytes)?
+            }
         }
     }
 }
@@ -660,9 +747,9 @@ priv fn transport_write_all(mut tr: Transport, data: [u8], deadline_ns: u64) nee
     if data.len() == 0 { return }
     let cur = move tr
     match cur {
-        .Plain(tcp) => {
-            let res: Result<(), Error> = try { tcp_write_all_deadline(tcp, data, deadline_ns)?; .Ok(()) } catch { err => .Err(err) }
-            tr = .Plain(tcp)
+        .Plain(plain) => {
+            let res = try plain_write_all_deadline(mut plain, data, deadline_ns)
+            tr = .Plain(plain)
             if res is .Err(err) { fail err }
         }
         .Tls(tls_t) => {
@@ -683,12 +770,11 @@ priv fn transport_flush_interleaved(
     if data.len() == 0 { return }
     let cur = move tr
     match cur {
-        .Plain(tcp) => {
-            let res: Result<(), Error> = try {
-                tcp_flush_interleaved(tcp, data, mut rx, max_rx_bytes, deadline_ns)?
-                .Ok(())
-            } catch { err => .Err(err) }
-            tr = .Plain(tcp)
+        .Plain(plain) => {
+            let res = try plain_flush_interleaved(
+                mut plain, data, mut rx, max_rx_bytes, deadline_ns,
+            )
+            tr = .Plain(plain)
             if res is .Err(err) { fail err }
         }
         .Tls(tls_t) => {
@@ -710,9 +796,9 @@ priv fn transport_read_some(
 ) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let cur = move tr
     match cur {
-        .Plain(tcp) => {
-            let res: Result<u64, Error> = try { .Ok(tcp_read_some_deadline(tcp, mut dst, max_bytes, deadline_ns)?) } catch { err => .Err(err) }
-            tr = .Plain(tcp)
+        .Plain(plain) => {
+            let res = try plain_read_some_deadline(mut plain, mut dst, max_bytes, deadline_ns)
+            tr = .Plain(plain)
             match res { .Ok(n) => n, .Err(err) => fail err }
         }
         .Tls(tls_t) => {
@@ -723,9 +809,25 @@ priv fn transport_read_some(
     }
 }
 
+/// Restores a plain socket to blocking mode and closes any handshake poller when a client has no
+/// read or write timeouts, preserving the 2-syscall untimed fast path and zero idle poller fds.
+priv fn transport_restore_blocking(
+    mut tr: Transport,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let cur = move tr
+    match cur {
+        .Plain(plain) => {
+            let res = try plain_restore_blocking(mut plain)
+            tr = .Plain(plain)
+            if res is .Err(err) { fail err }
+        }
+        .Tls(tls_t) => { tr = .Tls(tls_t) }
+    }
+}
+
 priv fn transport_close(move tr: Transport, failed: bool) needs { std.sys.Net, std.sys.Poll } {
     match move tr {
-        .Plain(tcp) => tcp.close(),
+        .Plain(plain) => plain_close(move plain),
         .Tls(tls_t) => tls_close(move tls_t, failed),
     }
 }

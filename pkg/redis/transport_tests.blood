@@ -121,9 +121,19 @@ priv struct SendFaultState {
     priv client_raw: i32 = -1,
     priv block_sends: u64 = 0,
     priv then_reset: bool = false,
+    priv nb_on: u64 = 0,
+    priv nb_off: u64 = 0,
 }
 
 priv layer SendBackpressureNet(state: std.sync.Shared<std.sync.Mutex<SendFaultState>>): std.sim.NetCtrl needs { std.sim.NetCtrl } {
+    fn set_nonblocking(fd: i32, on: bool) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<SendFaultState, ()>(state, { mut st =>
+            if st.client_raw == fd {
+                if on { st.nb_on += 1 } else { st.nb_off += 1 }
+            }
+        })
+        std.sim.NetCtrl.set_nonblocking(fd, on)?
+    }
     fn send_chunk(fd: i32, bytes: Vec<u8>, now_ns: u64, dec: std.sim.NetDecision) -> u64 fails { std.sys.IoError } {
         let fault: Option<i32> = std.sync.Shared.with_mutex<SendFaultState, Option<i32>>(state, { mut st =>
             if st.client_raw != fd {
@@ -147,7 +157,10 @@ priv layer SendBackpressureNet(state: std.sync.Shared<std.sync.Mutex<SendFaultSt
 priv struct FixedPollState {
     priv calls: u64 = 0,
     priv modify_calls: u64 = 0,
+    priv open_calls: u64 = 0,
+    priv close_calls: u64 = 0,
     priv saw_write_only: bool = false,
+    priv fail_modify: bool = false,
     priv flags: ReadyFlags = ReadyFlags { readable: false, writable: false, hangup: false, error: false },
     priv advance_ns: u64 = 0,
 }
@@ -159,12 +172,27 @@ priv fn note_write_only(state: std.sync.Shared<std.sync.Mutex<FixedPollState>>, 
 }
 
 priv layer FixedReadyPoll(state: std.sync.Shared<std.sync.Mutex<FixedPollState>>): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        let p = std.sys.Poll.open()?
+        std.sync.Shared.with_mutex<FixedPollState, ()>(state, { mut st => st.open_calls += 1 })
+        p
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<FixedPollState, ()>(state, { mut st => st.close_calls += 1 })
+        std.sys.Poll.close(mut p)?
+    }
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
         note_write_only(state, interest)
         std.sys.Poll.register(mut p, fd, token, interest)?
     }
     fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex<FixedPollState, ()>(state, { mut st => st.modify_calls += 1 })
+        let inject = std.sync.Shared.with_mutex<FixedPollState, bool>(state, { mut st =>
+            st.modify_calls += 1
+            let hit = st.fail_modify
+            st.fail_modify = false
+            hit
+        })
+        if inject { fail std.sys.io_of(std.os.EIO, "injected modify") }
         note_write_only(state, interest)
         std.sys.Poll.modify(mut p, fd, token, interest)?
     }
@@ -282,9 +310,9 @@ priv fn run_plain_write(
     set_send_fault(net_state, SendFaultState { client_raw: raw, block_sends, then_reset: flags.writable })
     set_poll_state(poll_state, flags, advance_ns)
     let dl = compute_deadline_ns(1_000)
-    let tcp = TcpTransport.new(move cfd)
-    defer tcp.close()
-    try tcp_write_all_deadline(tcp, b"PING\r\n", dl)
+    let plain = plain_new(TcpTransport.new(move cfd))
+    defer plain_close(move plain)
+    try plain_write_all_deadline(mut plain, b"PING\r\n", dl)
 }
 
 priv fn assert_poll_calls(state: std.sync.Shared<std.sync.Mutex<FixedPollState>>, want_calls: u64, want_write_only: bool) needs { std.test.Asserts } {
@@ -424,10 +452,11 @@ test "write-only poll waits fail on non-writable hangup or error without spinnin
                         defer std.sys.Net.close_quiet(move sfd)
                         set_send_fault(net_state, SendFaultState { client_raw: cfd.borrow().raw_fd(), block_sends: 10 })
                         set_poll_state(poll_state, flush_flags[i], 2_000_000_000)
-                        let tcp = TcpTransport.new(move cfd)
-                        defer tcp.close()
+                        let plain = plain_new(TcpTransport.new(move cfd))
+                        defer plain_close(move plain)
                         let rx = std.bytes.Bytes.new()
-                        let res = try tcp_flush_interleaved(tcp, b"PING\r\n", mut rx, 0, compute_deadline_ns(1_000))
+                        let dl = compute_deadline_ns(1_000)
+                        let res = try plain_flush_interleaved(mut plain, b"PING\r\n", mut rx, 0, dl)
                         assert res is .Err(.Timeout("pipeline write timed out"))
                         assert_poll_calls(poll_state, 1, false)
                     }
@@ -479,8 +508,249 @@ test "poll_wait_flags fails with ECANCELED on cancelled task scope" {
                 }
                 assert_io_errno(res, std.os.ECANCELED, "poll")
                 assert_poll_calls(poll_state, 0, false)
+
+                // Lazy poller wait must fail before opening a poller when already cancelled.
+                let slot: Option<TcpPoll> = .None
+                defer close_opt_tcp_poll(mut slot)
+                set_poll_state(poll_state, idle)
+                let lazy_res: Result<(), Error> = scope {
+                    let tok = std.tasks.scope_token()
+                    tok.cancel()
+                    let got = try opt_poll_wait_flags(
+                        cfd.borrow(), mut slot, want, deadlines[i], "read timed out",
+                    )
+                    match got { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+                }
+                assert_io_errno(lazy_res, std.os.ECANCELED, "poll")
+                let snap = poll_snapshot(poll_state)
+                assert snap.open_calls == 0
+                assert snap.calls == 0
             }
             assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+    }
+}
+
+priv fn poll_snapshot(state: std.sync.Shared<std.sync.Mutex<FixedPollState>>) -> FixedPollState {
+    std.sync.Shared.with_mutex<FixedPollState, FixedPollState>(state, { mut st => st })
+}
+
+priv fn send_snapshot(state: std.sync.Shared<std.sync.Mutex<SendFaultState>>) -> SendFaultState {
+    std.sync.Shared.with_mutex<SendFaultState, SendFaultState>(state, { mut st => st })
+}
+
+test "plain transport stays non-blocking, reuses one lazy poller, and restores untimed startup" {
+    let writable = ReadyFlags { readable: false, writable: true, hangup: false, error: false }
+    let hup = ReadyFlags { readable: true, writable: false, hangup: true, error: false }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore } {
+        let net_state = std.sync.Shared.new_mutex<SendFaultState>(SendFaultState {})
+        defer std.sync.Shared.release_mutex<SendFaultState>(move net_state)
+        let poll_state = std.sync.Shared.new_mutex<FixedPollState>(FixedPollState {})
+        defer std.sync.Shared.release_mutex<FixedPollState>(move poll_state)
+        provide { SendBackpressureNet(net_state) } {
+            provide { std.sim.NetEnv } {
+                provide { FixedReadyPoll(poll_state) } {
+                    std.sim.ClockCtrl.advance(1_000_000)
+
+                    // Timed client: one set_nonblocking(true), zero pollers on ready ops,
+                    // one reused poller with cached interest across repeated WouldBlock writes.
+                    {
+                        let (cfd, sfd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move sfd)
+                        let raw = cfd.borrow().raw_fd()
+                        set_send_fault(net_state, SendFaultState { client_raw: raw })
+                        set_poll_state(poll_state, writable)
+                        srv_send(sfd, "%0\r\n")
+                        let cfg = Config {
+                            protocol: .Resp3,
+                            connect_timeout_ms: 1_000,
+                            read_timeout_ms: 1_000,
+                            write_timeout_ms: 1_000,
+                        }
+                        {
+                            let client = Client.connect_with_fd(cfg, move cfd)?
+                            defer client.close()
+                            assert_ping_pong(mut client, sfd)?
+                            assert_ping_pong(mut client, sfd)?
+                            let ns0 = send_snapshot(net_state)
+                            assert ns0.nb_on == 1
+                            assert ns0.nb_off == 0
+                            let ps0 = poll_snapshot(poll_state)
+                            assert ps0.open_calls == 0
+                            assert ps0.close_calls == 0
+
+                            for _ in 0..2 {
+                                std.sync.Shared.with_mutex<SendFaultState, ()>(
+                                    net_state, { mut st => st.block_sends = 1 },
+                                )
+                                assert_ping_pong(mut client, sfd)?
+                            }
+                            let ns1 = send_snapshot(net_state)
+                            assert ns1.nb_on == 1
+                            assert ns1.nb_off == 0
+                            let ps1 = poll_snapshot(poll_state)
+                            assert ps1.open_calls == 1
+                            assert ps1.modify_calls == 0
+                            assert ps1.calls == 2
+                            assert ps1.close_calls == 0
+                        }
+                        assert poll_snapshot(poll_state).close_calls == 1
+                    }
+
+                    // Failed modify clears cached interest and retains the poller for close.
+                    {
+                        let (cfd, sfd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move sfd)
+                        let raw = cfd.borrow().raw_fd()
+                        set_send_fault(net_state, SendFaultState { client_raw: raw })
+                        set_poll_state(poll_state, writable)
+                        {
+                            let plain = plain_new(TcpTransport.new(move cfd))
+                            defer plain_close(move plain)
+                            let past = std.sys.Clock.now()
+                            let exp = try plain_write_all_deadline(mut plain, b"PING\r\n", past)
+                            assert exp is .Err(.Timeout("write timed out"))
+                            assert send_snapshot(net_state).nb_on == 0
+                            assert poll_snapshot(poll_state).open_calls == 0
+
+                            let dl = compute_deadline_ns(1_000)
+                            let want_w = std.sys.Interest.of(.Writable)
+                            let want_r = std.sys.Interest.of(.Readable)
+                            let _ = opt_poll_wait_flags(
+                                plain.tcp.fd.borrow(), mut plain.poll, want_w, dl,
+                                "write timed out",
+                            )?
+                            std.sync.Shared.with_mutex<FixedPollState, ()>(
+                                poll_state, { mut st => st.fail_modify = true },
+                            )
+                            let mod_res: Result<(), Error> = match try opt_poll_wait_flags(
+                                plain.tcp.fd.borrow(), mut plain.poll, want_r, dl,
+                                "read timed out",
+                            ) {
+                                .Ok(_) => .Ok(()),
+                                .Err(e) => .Err(e),
+                            }
+                            assert_io_errno(mod_res, std.os.EIO, "injected modify")
+                            // Re-waiting on the prior interest must re-issue modify after failure.
+                            let _ = opt_poll_wait_flags(
+                                plain.tcp.fd.borrow(), mut plain.poll, want_w, dl,
+                                "write timed out",
+                            )?
+                            let ps = poll_snapshot(poll_state)
+                            assert ps.open_calls == 1
+                            assert ps.modify_calls == 2
+
+                            // Untimed write on a non-blocking socket still fails on hangup.
+                            plain_ensure_nonblocking(mut plain, std.u64.MAX, "write timed out")?
+                            std.sync.Shared.with_mutex<SendFaultState, ()>(
+                                net_state, { mut st => st.block_sends = 10 },
+                            )
+                            std.sync.Shared.with_mutex<FixedPollState, ()>(
+                                poll_state, { mut st => st.flags = hup },
+                            )
+                            let hup_res = try plain_write_all_deadline(
+                                mut plain, b"PING\r\n", std.u64.MAX,
+                            )
+                            assert_io_errno(hup_res, std.os.EPIPE, "poll")
+                            assert send_snapshot(net_state).nb_off == 0
+                        }
+                        assert poll_snapshot(poll_state).close_calls == 1
+                    }
+
+                    // Untimed client restores blocking mode and closes its handshake poller.
+                    {
+                        let (cfd, sfd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move sfd)
+                        let raw = cfd.borrow().raw_fd()
+                        set_send_fault(
+                            net_state, SendFaultState { client_raw: raw, block_sends: 1 },
+                        )
+                        set_poll_state(poll_state, writable)
+                        srv_send(sfd, "%0\r\n")
+                        let cfg = Config { protocol: .Resp3, connect_timeout_ms: 1_000 }
+                        {
+                            let client = Client.connect_with_fd(cfg, move cfd)?
+                            defer client.close()
+                            let ns = send_snapshot(net_state)
+                            assert ns.nb_on == 1
+                            assert ns.nb_off == 1
+                            let ps = poll_snapshot(poll_state)
+                            assert ps.open_calls == 1
+                            assert ps.close_calls == 1
+                            assert_ping_pong(mut client, sfd)?
+                            assert send_snapshot(net_state).nb_on == 1
+                        }
+                        assert poll_snapshot(poll_state).close_calls == 1
+                    }
+
+                    // Successful writable -> readable -> writable transitions reuse one poller.
+                    {
+                        let (cfd, sfd) = sim_pair()?
+                        defer std.sys.Net.close_quiet(move sfd)
+                        let readable = ReadyFlags {
+                            readable: true, writable: false, hangup: false, error: false,
+                        }
+                        set_poll_state(poll_state, writable)
+                        {
+                            let plain = plain_new(TcpTransport.new(move cfd))
+                            defer plain_close(move plain)
+                            let dl = compute_deadline_ns(1_000)
+                            let want_w = std.sys.Interest.of(.Writable)
+                            let want_r = std.sys.Interest.of(.Readable)
+                            let _ = opt_poll_wait_flags(
+                                plain.tcp.fd.borrow(), mut plain.poll, want_w, dl,
+                                "write timed out",
+                            )?
+                            std.sync.Shared.with_mutex<FixedPollState, ()>(
+                                poll_state, { mut st => st.flags = readable },
+                            )
+                            let _ = opt_poll_wait_flags(
+                                plain.tcp.fd.borrow(), mut plain.poll, want_r, dl,
+                                "read timed out",
+                            )?
+                            std.sync.Shared.with_mutex<FixedPollState, ()>(
+                                poll_state, { mut st => st.flags = writable },
+                            )
+                            let _ = opt_poll_wait_flags(
+                                plain.tcp.fd.borrow(), mut plain.poll, want_w, dl,
+                                "write timed out",
+                            )?
+                            let ps = poll_snapshot(poll_state)
+                            assert ps.open_calls == 1
+                            assert ps.modify_calls == 2
+                            assert ps.calls == 3
+                        }
+                        assert poll_snapshot(poll_state).close_calls == 1
+                    }
+
+                    assert std.sim.NetCtrl.open_socket_count() == 0
+                }
+
+                // Mixed timeout (timed write, untimed read) on real SimPoll: stays non-blocking,
+                // succeeds on reply, and fails with EAGAIN on a silent peer without spinning.
+                {
+                    let (cfd, sfd) = sim_pair()?
+                    defer std.sys.Net.close_quiet(move sfd)
+                    set_send_fault(net_state, SendFaultState { client_raw: cfd.borrow().raw_fd() })
+                    let cfg = Config {
+                        protocol: .Resp2,
+                        read_timeout_ms: 0,
+                        write_timeout_ms: 1_000,
+                    }
+                    let client = Client.connect_with_fd(cfg, move cfd)?
+                    defer client.close()
+                    assert_ping_pong(mut client, sfd)?
+                    let silent: Result<(), Error> = match try client.ping() {
+                        .Ok(_) => .Ok(()),
+                        .Err(e) => .Err(e),
+                    }
+                    assert_io_errno(silent, std.os.EAGAIN, "poll")
+                    let ns = send_snapshot(net_state)
+                    assert ns.nb_on == 1
+                    assert ns.nb_off == 0
+                }
+                assert std.sim.NetCtrl.open_socket_count() == 0
+            }
         }
     }
 }
