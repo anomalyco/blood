@@ -59,7 +59,7 @@ drains buffered items.
 
 `m.get(k)` fails `NotFound` and clones on hit; `m.get_view(k)` (borrows) and
 `m.get_cloned(k)` (clones) return `Option`. `m.get(k) ?? fallback` defaults a miss. Reserve `try_*` for immediate non-blocking/non-growing calls (`try_with`, `try_send`, `Vec.try_push`). `contains(x)`, `has_body()`,
-`is_open()`, and `is_empty()` ask questions; `len()` counts elements; `capacity()` replaces `cap()` (`Vec.cap()` remains).
+`is_open()`, and `is_empty()` ask questions; `len()` counts elements; `capacity()` (target) replaces `cap()` (e.g. `Vec`/`Bytes.cap()` remain).
 
 ## Nouns, companions, and services
 
