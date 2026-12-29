@@ -35,9 +35,10 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `loca`, `glyf`: TrueType simple and compound glyph bounds and unscaled outlines. Compound records
   reject conflicting transform flags, point matching on the first component, and truncated
   `WE_HAVE_INSTRUCTIONS` blocks.
-- `cmap`: version 0, formats 0, 4, 6, 12 and 14 (Unicode variation sequences), including Unicode
-  `(0, 0..=4)`, Windows Symbol `(3, 0)` (ranked above MacRoman `(1, 0)`) and MacRoman `(1, 0)`.
-  Format 12 rejects groups ending above `U+10FFFF`; format 14 validates each selector against the
+- `cmap`: version 0, formats 0, 4, 6, 12, 13 and 14 (Unicode variation sequences), including
+  Unicode `(0, 0..=4)` and `(0, 6)`, Windows Symbol `(3, 0)` (ranked above MacRoman `(1, 0)`) and
+  MacRoman `(1, 0)`. Full-repertoire format 12 outranks format 13, and both outrank BMP-only
+  records. Formats 12 and 13 reject groups above `U+10FFFF`; format 14 checks selectors against the
   Unicode `Variation_Selector` property. Subtable offsets must start at or after the encoding-record
   array, and format 14 UVS is retained only when a supported Unicode base subtable is selected
   (format-14-only, Symbol-only and MacRoman-only tables return `.None` for variation selectors). A

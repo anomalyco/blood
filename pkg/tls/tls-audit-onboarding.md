@@ -323,10 +323,10 @@ Cumulative non-test `.blood` totals for common engagement scopes:
 
 **Implemented surface:** TLS 1.3 (RFC 8446); cipher suites `TLS_AES_128_GCM_SHA256`,
 `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256` (16,384-byte max plaintext, 16,640-byte
-max ciphertext, 16,385-byte max inner plaintext); key exchange `X25519` and `Secp256r1` (P-256); at
-most one `HelloRetryRequest`; ALPN; `KeyUpdate` (automatic write rotation at 2^23 records, read-side
-request at 2^23, `SeqOverflow` error at 2^24); X.509 v3 path validation (RFC 5280) with SAN DNS/IP
-matching; Ed25519, ECDSA P-256/P-384 (RFC 6979 deterministic signing), RSA-PSS
+max ciphertext, 16,385-byte max inner plaintext); ECDHE with `X25519`, `secp256r1` (P-256), and
+`secp384r1` (P-384); at most one `HelloRetryRequest`; ALPN; `KeyUpdate` (automatic write rotation at
+2^23 records, read-side request at 2^23, `SeqOverflow` error at 2^24); X.509 v3 path validation
+(RFC 5280) with SAN DNS/IP matching; Ed25519, ECDSA P-256/P-384 (RFC 6979 deterministic signing), RSA-PSS
 (`rsa_pss_rsae_{sha256,sha384,sha512}` verify and CRT sign for 2048–4096-bit two-prime keys with
 seed-derived salt; `rsa_pss_pss_*` client verify only), and RSA PKCS#1 v1.5 (certificate signature
 verification only).
@@ -337,9 +337,7 @@ verification only).
 - Session resumption (`NewSessionTicket` is parsed and discarded) and 0-RTT early data.
 - Client-certificate authentication (mTLS).
 - Revocation checking via OCSP, OCSP stapling, or CRLs.
-- Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA), `X448`, and `secp384r1` ECDHE
-  negotiation (`p384_public_into` and `p384_shared` exist in `pkg/tls`, but `Group` in
-  `pkg/tls/types.blood` offers only `X25519` and `Secp256r1`).
+- Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA) and `X448`.
 - Encrypted private key loading (`ServerIdentity.from_pem` rejects encrypted keys).
 - `rsa_pss_pss_*` server signing.
 - Common-name (CN) host matching (only SAN DNS/IP entries establish host identity).

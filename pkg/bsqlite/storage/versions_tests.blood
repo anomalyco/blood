@@ -39,9 +39,11 @@ priv fn vt_spilled(mut p: Pager, v: VersionId) -> Option<BodyId> needs { std.sys
     }
 }
 
-/// Fill all four frames with clean, nonadjacent committed pages.
+/// Evict every resident frame (spilling private versions) and fill the four
+/// frames with clean, nonadjacent committed pages.
 priv fn vt_flush(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    for n in [14u32, 17, 20, 23, 26] { let _ = fetch(mut p, pg(n), .Committed, .Seek)? }
+    for i in 0..p.pool.frames.len() { evict(mut p, std.arena.Ordinal.of(i))? }
+    for n in [14u32, 17, 20, 23] { let _ = fetch(mut p, pg(n), .Committed, .Seek)? }
 }
 
 /// Consume a seal that must be empty; a real batch is aborted and reported.
@@ -688,5 +690,114 @@ test "a header-only change on a virtual database materializes page 1 and publish
         let q = acquire("/new", .Exclusive, "/")?
         defer Pager.close(move q)
         assert header(q).user_version == 7 && page_count(q) == 1
+    }
+}
+
+test "flat heads single-key fast path stays exact across update, delete, reset and promotion" {
+    provide { std.sys.MemFs } {
+        let w = workspace_new(.Memory)
+        defer close_workspace(move w)
+        let d = empty_directory(.Heads)
+
+        // Removing from an empty directory is a no-op and keeps it empty.
+        set_entry(mut w, mut d, pg(7), .None)?
+        assert d.count == 0
+        assert w.heads.ordered.len() == 0
+        let empty_it = scan_dir(d)
+        assert next_entry_raw(mut w, d, mut empty_it)? is .None
+
+        // 0 -> 1 populates ordered eagerly; update keeps it; raw scan yields once.
+        set_entry(mut w, mut d, pg(7), .Some(.Head(VersionId { raw: 11 })))?
+        assert d.count == 1
+        assert w.heads.ordered.len() == 1
+        assert w.heads.ordered[0] == pg(7)
+        order_dir(mut w, d)?
+        assert w.heads.ordered.len() == 1
+        set_entry(mut w, mut d, pg(7), .Some(.Head(VersionId { raw: 12 })))?
+        assert d.count == 1
+        assert w.heads.ordered.len() == 1
+        let it1 = scan_dir(d)
+        let .Some((k1, .Head(v1))) = next_entry_raw(mut w, d, mut it1)? else { fail Error.Corrupt }
+        assert k1 == pg(7)
+        assert v1.raw == 12
+        assert next_entry_raw(mut w, d, mut it1)? is .None
+
+        // O(1) drop_dir clears the sole home slot and keeps the slot allocation.
+        let kept_len = w.heads.slots.len()
+        assert kept_len == WS_FIRST_SLOTS
+        drop_dir(mut w, mut d)?
+        assert d.count == 0
+        assert w.heads.ordered.len() == 0
+        assert w.heads.slots.len() == kept_len
+        for slot in w.heads.slots { assert slot.key is .None }
+
+        // drop_dir at count == 0 leaves slots clean and retained.
+        drop_dir(mut w, mut d)?
+        assert d.count == 0
+        assert w.heads.slots.len() == kept_len
+
+        // 0 -> 1 -> 2 -> 1 with colliding keys (7 and 23 mod 16): delete clears
+        // ordered, raw scan still finds the survivor, and order_dir + drop_dir
+        // clear the backward-shifted home slot.
+        set_entry(mut w, mut d, pg(7), .Some(.Head(VersionId { raw: 21 })))?
+        set_entry(mut w, mut d, pg(23), .Some(.Head(VersionId { raw: 22 })))?
+        assert d.count == 2
+        assert w.heads.ordered.len() == 0
+        set_entry(mut w, mut d, pg(7), .None)?
+        assert d.count == 1
+        assert w.heads.ordered.len() == 0
+        let it2 = scan_dir(d)
+        let .Some((k2, .Head(v2))) = next_entry_raw(mut w, d, mut it2)? else { fail Error.Corrupt }
+        assert k2 == pg(23)
+        assert v2.raw == 22
+        assert next_entry_raw(mut w, d, mut it2)? is .None
+        order_dir(mut w, d)?
+        assert w.heads.ordered.len() == 1
+        assert w.heads.ordered[0] == pg(23)
+        drop_dir(mut w, mut d)?
+        assert d.count == 0
+        assert w.heads.ordered.len() == 0
+        for slot in w.heads.slots { assert slot.key is .None }
+
+        // flat_keys == 0 promotes the very first insert directly to .Tiled.
+        w.limits = WorkLimits { flat_keys: 0, hot_versions: 8, claim_blocks: 4, meta_tiles: 4 }
+        set_entry(mut w, mut d, pg(5), .Some(.Head(VersionId { raw: 33 })))?
+        assert d.mode is .Tiled
+        assert d.count == 1
+        assert w.heads.slots.len() == 0
+        assert w.heads.ordered.len() == 0
+        let .Some(.Head(v3)) = lookup_entry(mut w, d, pg(5))? else { fail Error.Corrupt }
+        assert v3.raw == 33
+        drop_dir(mut w, mut d)?
+        assert d.mode is .Flat
+        assert d.count == 0
+    }
+}
+
+test "fork_frame_mode StealClean copies below capacity outside WAL and on private volumes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/rb", test_bytes(FIXTURE_BASIC))?
+        let p = test_pager("/rb", 4)?
+        defer Pager.close(move p)
+        let old = fetch(mut p, pg(2), .Current, .Seek)?
+        p.phase = .Editing
+        p.edits.live = .Some(p.snap.head)
+        p.proof = .Closed(p.lease.id, p.snap.id)
+        let (copy, stolen) = fork_frame_mode(mut p, old, VersionId { raw: 1 }, .StealClean)?
+        assert !stolen
+        assert copy.slot != old.slot
+        assert !stale_ticket(p, old)
+
+        let mem = Database.open_memory_rw()?
+        defer Database.close(move mem)
+        let _ = mem.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT)")?
+        let _ = mem.exec("INSERT INTO t VALUES(1, 10)")?
+        begin(mut mem.session.pager, .Auto)?
+        let mold = fetch(mut mem.session.pager, pg(2), .Current, .Seek)?
+        let (mcopy, mstolen) = fork_frame_mode(mut mem.session.pager, mold, VersionId { raw: 1 }, .StealClean)?
+        assert !mstolen
+        assert mcopy.slot != mold.slot
+        assert !stale_ticket(mem.session.pager, mold)
+        abort(mut mem.session.pager)?
     }
 }

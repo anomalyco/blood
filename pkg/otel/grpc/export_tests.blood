@@ -1,0 +1,313 @@
+namespace otel.grpc
+
+test "OTLP service paths select the v1 Export methods" {
+    let root = "/opentelemetry.proto.collector"
+    assert TRACE_PATH == "$root.trace.v1.TraceService/Export"
+    assert METRICS_PATH == "$root.metrics.v1.MetricsService/Export"
+    assert LOGS_PATH == "$root.logs.v1.LogsService/Export"
+}
+
+test "gRPC environment preserves ordered metadata and redacts values" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_ENDPOINT", "bad://ignored")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_PROTOCOL", " GrPc\t")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_COMPRESSION", "\tGZip ")
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_TIMEOUT", " 42\t")
+        let raw = " X-Tag=first,x-tag=second,Authorization=Bearer%20hidden\t"
+        std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_HEADERS", raw)
+        let cfg = Config.from_env()?
+        let opts = cfg.call_options()?
+        assert opts.compression is .Gzip
+        assert opts.deadline is .Timeout(42_000_000)
+        let tags: Vec<str> = opts.metadata.get_all("x-tag")
+        assert tags.len() == 2
+        assert tags[0] == "first"
+        assert tags[1] == "second"
+        assert opts.metadata.get("authorization") == .Some("Bearer hidden")
+        let text = std.text.show(cfg)
+        let exporter = Exporter.new(move cfg)
+        for shown in [text, std.text.show(exporter)] {
+            assert shown.contains("<REDACTED>")
+            assert !shown.contains("hidden")
+            assert !shown.contains("first")
+            assert !shown.contains("second")
+            assert shown.contains("Authorization")
+        }
+    }
+}
+
+test "gRPC call options use a 10s default, inherit None and refuse nonpositive durations" {
+    let opts = Config {}.call_options()?
+    assert opts.deadline is .Timeout(10_000_000_000)
+    assert opts.compression is .Identity
+    assert opts.metadata.len() == 0
+    assert Config { timeout: .None }.call_options()?.deadline is .None
+    for d in [std.time.millis(0), std.time.millis(-1)] {
+        let cfg = Config { timeout: .Some(d) }
+        assert (try cfg.call_options()) is .Err(.InvalidConfig)
+    }
+}
+
+test "gRPC rejects malformed generic settings" {
+    for (key, value) in [
+        ("PROTOCOL", "http/protobuf"), ("COMPRESSION", "br"), ("HEADERS", "missing"),
+        ("HEADERS", "=empty"), ("HEADERS", "Bad Key=value"), ("HEADERS", "x-key: value=="),
+        ("TIMEOUT", "0"), ("TIMEOUT", "-1"), ("TIMEOUT", "1x"),
+        ("TIMEOUT", "999999999999999999999999"),
+    ] {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_$key", value)
+            assert (try Config.from_env()) is .Err(.InvalidConfig)
+        }
+    }
+}
+
+test "call options enforce text metadata rules after decoding" {
+    for pair in ["Bad!Key=value", "Grpc-Timeout=3", "foo-BIN=x", "key=a%0Ab"] {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OTEL_EXPORTER_OTLP_HEADERS", pair)
+            let cfg = Config.from_env()?
+            assert (try cfg.call_options()) is .Err(.InvalidConfig)
+        }
+    }
+    let literal = Config {
+        headers: [otel.Header { name: "Bad Key", value: std.Redacted.new("value") }],
+    }
+    assert (try literal.call_options()) is .Err(.InvalidConfig)
+}
+
+priv struct Collector {
+    priv traces: Vec<u8>,
+    priv spans: Vec<u8>,
+    priv metrics: Vec<u8>,
+    priv logs: Vec<u8>,
+}
+
+impl grpc.ServerHandler for Collector {
+    fn start(mut _h: Self, mut call: grpc.ServerCall) fails { grpc.Status } {
+        if call.deadline_ns() is .None {
+            fail grpc.Status.invalid_argument("missing RPC deadline")
+        }
+    }
+
+    fn message(mut h: Self, mut call: grpc.ServerCall, payload: Vec<u8>) fails { grpc.Status } {
+        let tenant = call.metadata().get("x-tenant") ?? ""
+        let gzip = tenant == "trace" || tenant == "metrics" || tenant == "logs"
+        if (call.encoding() is .Gzip) != gzip {
+            fail grpc.Status.invalid_argument("wrong compression for $tenant")
+        }
+        let path = call.path()
+        if tenant == "trace" || tenant == "spans" {
+            if path != TRACE_PATH { fail grpc.Status.unimplemented(path) }
+            if payload != (if gzip { h.traces } else { h.spans }) {
+                fail grpc.Status.invalid_argument("wrong trace payload")
+            }
+            call.send_message(std.bytes.of_str("\x0a\x09\x08\x01\x12\x05trace"))?
+        } else if tenant == "metrics" || tenant == "plain" || tenant == "truncated" {
+            if path != METRICS_PATH { fail grpc.Status.unimplemented(path) }
+            if payload != h.metrics { fail grpc.Status.invalid_argument("wrong metric payload") }
+            if tenant == "truncated" {
+                call.send_message([10, 128])?
+            } else {
+                call.send_message(std.bytes.of_str("\x0a\x0b\x08\x02\x12\x07metrics"))?
+            }
+        } else if tenant == "logs" || tenant == "unavailable" {
+            if path != LOGS_PATH { fail grpc.Status.unimplemented(path) }
+            if payload != h.logs { fail grpc.Status.invalid_argument("wrong log payload") }
+            if tenant == "unavailable" { fail grpc.Status.unavailable("busy") }
+            call.send_message(std.bytes.of_str("\x0a\x08\x08\x03\x12\x04logs"))?
+        } else {
+            fail grpc.Status.unauthenticated("unexpected tenant: $tenant")
+        }
+        call.finish(grpc.Status.ok())
+    }
+
+    fn half_close(mut _h: Self, mut _call: grpc.ServerCall) fails { grpc.Status } {}
+    fn cancel(mut _h: Self, mut _call: grpc.ServerCall, _cause: grpc.CancelCause) {}
+}
+
+priv fn accept_peer(listener: std.os.Fd, deadline: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let remaining = deadline.saturating_sub(std.sys.Clock.now())
+        if remaining == 0 { fail std.sys.io_of(std.os.ETIMEDOUT, "accept") }
+        let attempt: Result<std.os.Fd, std.sys.IoError> = try {
+            std.sys.Net.accept_nonblocking(listener)?
+        }
+        match move attempt {
+            .Ok(peer) => break peer,
+            .Err(err) => {
+                if err.is_interrupted() { continue }
+                if !(err.kind is .WouldBlock) { fail err }
+            },
+        }
+        events.clear()
+        let wait = std.num.min<u64>(remaining, 20_000_000)
+        let result = try std.sys.Poll.wait(mut poll, mut events, .Some(wait))
+        if result is .Err(err) {
+            if err.is_interrupted() { continue }
+            fail err
+        }
+    }
+}
+
+priv fn serve(listener: std.os.Fd, move handler: Collector) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    let peer = try { accept_peer(listener, deadline)? } catch {
+        err => return "accept: ${err}",
+    }
+    let socket = try { http.H2Socket.accept(move peer, http.H2Config.streaming())? } catch {
+        err => return "H2Socket.accept: ${err}",
+    }
+    let conn = grpc.ServerConnection.new(move socket, move handler)
+    defer grpc.ServerConnection.close(move conn)
+    while !conn.is_closed() {
+        let now = std.sys.Clock.now()
+        if now >= deadline { return "server still open after 8 s" }
+        conn.poll(std.num.min<u64>(deadline, now + 2_000_000))
+    }
+    ""
+}
+
+priv fn exporter(tenant: str, compression: otel.Compression = .Identity)
+    -> Exporter fails { otel.Error } {
+    Exporter.new(Config {
+        headers: otel.parse_headers_env("X-Tenant=$tenant")?, compression,
+        timeout: if compression is .Gzip { .Some(std.time.millis(2000)) } else { .None },
+    })
+}
+
+priv struct Mismatch { priv message: str }
+
+priv fn expect(ok: bool, message: str) fails { Mismatch } {
+    if !ok { fail Mismatch { message: message.clone() } }
+}
+
+priv fn check_empty(exp: Exporter, mut ch: grpc.Channel)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { otel.Error, grpc.Status, Mismatch } {
+    let traces = exp.export_traces(mut ch, otel.ExportTraceRequest {})?
+    expect(traces.partial_success is .None, "partial success for empty traces")?
+    let spans = exp.export_spans(mut ch, otel.Resource {}, [])?
+    expect(spans.partial_success is .None, "partial success for empty spans")?
+    let metrics = exp.export_metrics(mut ch, otel.ExportMetricsRequest {})?
+    expect(metrics.partial_success is .None, "partial success for empty metrics")?
+    let logs = exp.export_logs(mut ch, otel.ExportLogsRequest {})?
+    expect(logs.partial_success is .None, "partial success for empty logs")?
+    let invalid = Exporter.new(Config {
+        headers: otel.parse_headers_env("Bad!Key=value")?, timeout: .Some(std.time.seconds(2)),
+    })
+    let m = otel.Metric { name: "", data: .Gauge(otel.Gauge {}) }
+    let group = otel.ScopeMetrics { metrics: [move m] }
+    let res = otel.ResourceMetrics { scope_metrics: [move group] }
+    let req = otel.ExportMetricsRequest { resource_metrics: [move res] }
+    let rejected = try { let _ = exp.export_metrics(mut ch, req)?; false } catch {
+        otel.Error.Encode => true,
+        err => fail err,
+    }
+    expect(rejected, "accepted an unnamed metric")?
+    let refused = try { let _ = invalid.export_metrics(mut ch, req)?; false } catch {
+        otel.Error.InvalidConfig => true,
+        err => fail err,
+    }
+    expect(refused, "accepted invalid metadata")?
+}
+
+test "unary gRPC sends the selected signal and separates codec and remote failures" {
+    let tracer = otel.Tracer.seeded(otel.TracerConfig {}, 5)
+    let spans = [tracer.start_root("sent", 1).finish(2).get()?]
+    let scope = otel.ScopeSpans { spans: [tracer.start_root("trace", 3).finish(4).get()?] }
+    let traces = otel.ExportTraceRequest {
+        resource_spans: [otel.ResourceSpans { scope_spans: [move scope] }],
+    }
+    let point = otel.NumberDataPoint { time_unix_nano: 1, value: .Some(.Int(42)) }
+    let data = otel.MetricData.Gauge(otel.Gauge { data_points: [move point] })
+    let ms = otel.ScopeMetrics { metrics: [otel.Metric { name: "requests", data }] }
+    let metrics = otel.ExportMetricsRequest {
+        resource_metrics: [otel.ResourceMetrics { scope_metrics: [move ms] }],
+    }
+    let record = otel.LogRecord { body: .Some(.Str("delivered")) }
+    let ls = otel.ScopeLogs { log_records: [move record] }
+    let logs = otel.ExportLogsRequest {
+        resource_logs: [otel.ResourceLogs { scope_logs: [move ls] }],
+    }
+    let expected = Collector {
+        traces: otel.encode_export_trace_request(traces),
+        spans: otel.encode_spans_proto(otel.Resource {}, spans),
+        metrics: otel.encode_export_metrics_request(metrics)?,
+        logs: otel.encode_export_logs_request(logs),
+    }
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live,
+        http.LiteralLookup, std.tasks.PoolTasks,
+    } {
+        let addr = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { serve(listener, expected.clone()) }
+            let client: Result<(), str> = try {
+                let cfg = grpc.ChannelConfig.cleartext("127.0.0.1", port)?
+                    .with_private_ips()
+                    .with_connect_timeout_ms(1000)
+                    .with_default_timeout_ms(3000)
+                let ch = grpc.Channel.open(move cfg)?
+                defer grpc.Channel.close(move ch)
+                let gzip = exporter("trace", .Gzip)?
+                check_empty(gzip, mut ch)?
+                let trace = gzip.export_traces(mut ch, traces)?
+                expect(trace.partial_success == .Some(otel.TracePartialSuccess {
+                    rejected_spans: 1, error_message: "trace",
+                }), "unexpected trace response: $trace")?
+                let plain = exporter("spans")?
+                let sent = plain.export_spans(mut ch, otel.Resource {}, spans)?
+                expect(sent == trace, "unexpected span response: $sent")?
+                let points = exporter("metrics", .Gzip)?.export_metrics(mut ch, metrics)?
+                expect(points.partial_success == .Some(otel.MetricsPartialSuccess {
+                    rejected_data_points: 2, error_message: "metrics",
+                }), "unexpected metrics response: $points")?
+                let uncompressed = exporter("plain")?.export_metrics(mut ch, metrics)?
+                expect(uncompressed == points, "unexpected plain response: $uncompressed")?
+                let records = exporter("logs", .Gzip)?.export_logs(mut ch, logs)?
+                expect(records.partial_success == .Some(otel.LogsPartialSuccess {
+                    rejected_log_records: 3, error_message: "logs",
+                }), "unexpected logs response: $records")?
+                let busy = exporter("unavailable")?
+                try {
+                    let _ = busy.export_logs(mut ch, logs)?
+                    fail Mismatch { message: "export_logs accepted an unavailable status" }
+                } catch {
+                    grpc.Status { code, message, .. } => {
+                        expect(code is .Unavailable, "gRPC ${code}: $message")?
+                        expect(message == "busy", "gRPC ${code}: $message")?
+                    },
+                    err => fail err,
+                }
+                let bad = exporter("truncated")?
+                let rejected = try { let _ = bad.export_metrics(mut ch, metrics)?; false } catch {
+                    otel.Error.Proto => true,
+                    err => fail err,
+                }
+                expect(rejected, "accepted a truncated metrics response")?
+                .Ok(())
+            } catch {
+                grpc.Status { code, message, .. } => .Err("gRPC ${code}: $message"),
+                Mismatch { message } => .Err(message),
+                err => .Err("OTLP ${err}"),
+            }
+            let failure = server.join_ok()
+            if client is .Err(detail) {
+                std.test.fail_msg("client: $detail; server: $failure")
+            }
+            if !failure.is_empty() { std.test.fail_msg("server: $failure") }
+        }
+    }
+}
