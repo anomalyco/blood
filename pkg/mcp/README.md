@@ -15,7 +15,8 @@ mutable local state, and `std.mem.Arena`.
   - *Modern era (`2026-07-28`, `Version.Era.Modern`):* stateless and handshake-free. Every request
     carries `params._meta["io.modelcontextprotocol/protocolVersion"]` and required
     `params._meta["io.modelcontextprotocol/clientCapabilities"]` (plus optional `clientInfo` and
-    `logLevel`, surfaced on `RequestMetadata`). Discovery uses `server/discover`; removed methods
+    `logLevel`, surfaced on `RequestMetadata` alongside `client_capabilities` and verbatim compact
+    `raw`). Discovery uses `server/discover`; removed methods
     (`initialize`, `ping`, `logging/setLevel`) return `-32601`. Unknown or handshake-era versions
     sent in `_meta` return `ERROR_UNSUPPORTED_PROTOCOL_VERSION` (`-32022`) with
     `data: {"supported":[...],"requested":"..."}` (newest to oldest).
@@ -32,15 +33,19 @@ mutable local state, and `std.mem.Arena`.
   and `_meta["io.modelcontextprotocol/serverInfo"]`. `CacheableResult` methods (`server/discover`,
   `tools/list`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`)
   also include `ttlMs` and `cacheScope` configured session-wide via `Session.Config.cache`
-  (`CachePolicy` and `CachePolicy.Scope`, defaulting to `ttl: .None` / `"ttlMs":0` and `.Private`).
-  Negative durations fail `Session.new` with `Error.Kind.InvalidConfig`; sub-millisecond durations
+  (`CachePolicy` and `CachePolicy.Scope`, defaulting to `ttl: .None` / `"ttlMs":0` and `.Private`),
+  or overridden for one `resources/read` reply via `Session.reply_resource_contents`'s optional
+  `cache` parameter. Negative durations fail `Session.new` and `Session.reply_resource_contents`
+  with `Error.Kind.InvalidConfig` (leaving the call pending on reply); sub-millisecond durations
   truncate toward zero. Because this setting covers dynamic `resources/read` contents as well as
   discovery and lists, set `.Public` only when no cacheable response is user-specific (it allows
   shared caches to reuse responses across authorization contexts). `tools/call` and `prompts/get`
   are uncached.
 - **Primitives:** tools (`inputSchema`, `outputSchema`, `structuredContent`, `Tool.Annotations`,
-  `isError`), resources (static or dynamic), static URI templates, prompts (static or dynamic, with
-  `Vec<(str, str)>` arguments to avoid unseeded map HashDoS), and cursor-based `Page<T>`. On modern
+  `isError`, `_meta` on `Tool` and `Tool.Result`), resources (static or dynamic, with per-item
+  `_meta` on `Resource.Contents` including embedded `Content.Resource`), static URI templates,
+  prompts (static or dynamic, with `Vec<(str, str)>` arguments to avoid unseeded map HashDoS), and
+  cursor-based `Page<T>` (static `*/list` requests reject any `cursor` with `-32602`). On modern
   `resources/read` calls, `ERROR_RESOURCE_NOT_FOUND` (`-32002`) is translated automatically to
   `-32602` (`jsonrpc.ERR_INVALID_PARAMS`) per SEP-2164 while preserving `message` and `data`.
 - **Notifications & hooks:** inbound `notifications/cancelled` (with bounded FIFO

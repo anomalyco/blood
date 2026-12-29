@@ -104,21 +104,217 @@ priv fn close_encode_all(program: ClosedBundle, dispatch_idx: Option<u64>, stub_
     (.Some(move framed), join_slices(move parts, plans.len()))
 }
 
-priv fn close_decode_bucket_job(job: CloseBucketDecodeJob) -> Option<(u64, u64, Vec<CloseBucketItem>)> {
-    let plain = close_frame_decode(.Bucket, job.raw.view_of(), .Some(job.expected)) ?? return .None
-    let plain_len = plain.len()
-    let items = (try blood_core.unpacked_within<Vec<CloseBucketItem>>(plain.view_of(), QUERY_UNPACK_LIMIT)).ok() ?? return .None
-    .Some((job.bucket, plain_len, move items))
+/// Decoded close-cache tail frame: `plain_len` is populated once inflation succeeds even when
+/// unpacking or `close_validate_tail_def_rows` fails, so `CloseProfile` counts inflated bytes.
+priv struct CloseTailDecoded {
+    priv plain_len: Option<u64> = .None
+    priv body: Option<(CloseTailWire, Map<blood.Hash, u32>)> = .None
 }
 
-priv fn close_decode_meta_job(job: CloseBucketDecodeJob) -> Option<(u64, Vec<CloseUnitMeta>)> {
-    let plain = close_frame_decode(.UnitMeta, job.raw.view_of(), .Some(job.expected)) ?? return .None
-    let items = (try blood_core.unpacked_within<Vec<CloseUnitMeta>>(plain.view_of(), QUERY_UNPACK_LIMIT)).ok() ?? return .None
-    if items.len() != job.count.to_u64() { return .None }
-    for u in items {
-        if u.bucket.to_u64() != job.bucket { return .None }
+priv fn close_decode_tail_with(
+    tail_raw: [u8],
+    tail_end: u64,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut plain: Vec<u8>,
+) -> CloseTailDecoded {
+    if !close_frame_decode_verified_into(tail_raw, tail_end, mut scratch, mut plain) {
+        return CloseTailDecoded {}
     }
-    .Some((job.bucket, move items))
+    let plain_len = plain.len()
+    let unpacked = (try blood_core.unpacked_within<CloseTailWire>(
+        plain.view_of(), QUERY_UNPACK_LIMIT,
+    )).ok()
+    vec_scratch_release(mut plain, plain_len)
+    let .Some(tail) = move unpacked else { return CloseTailDecoded { plain_len: .Some(plain_len) } }
+    let .Some(def_rows) = close_validate_tail_def_rows(tail) else {
+        return CloseTailDecoded { plain_len: .Some(plain_len) }
+    }
+    CloseTailDecoded { plain_len: .Some(plain_len), body: .Some((move tail, move def_rows)) }
+}
+
+priv fn close_decode_tail(tail_raw: [u8], tail_end: u64) -> CloseTailDecoded {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain: Vec<u8> = []
+    close_decode_tail_with(tail_raw, tail_end, mut scratch, mut plain)
+}
+
+/// Decode `jobs[slice]` in order on one caller-owned zstd scratch and one reused plain buffer.
+priv fn close_decode_bucket_slice_with(
+    jobs: [CloseBucketDecodeJob],
+    slice: WorkSlice,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut plain: Vec<u8>,
+) -> Vec<Option<(u64, u64, Vec<CloseBucketItem>)>> {
+    let out: Vec<Option<(u64, u64, Vec<CloseBucketItem>)>> = Vec.with_capacity(slice.hi - slice.lo)
+    for i in slice.lo..slice.hi {
+        let job = jobs[i]
+        let got = close_frame_unpack_with<Vec<CloseBucketItem>>(
+            .Bucket, job.raw.view_of(), .Some(job.expected), mut scratch, mut plain,
+        )
+        match move got {
+            .Some((plain_len, items)) => out.push(.Some((job.bucket, plain_len, move items)))
+            .None => out.push(.None)
+        }
+    }
+    out
+}
+
+priv fn close_decode_bucket_slice(
+    jobs: [CloseBucketDecodeJob],
+    slice: WorkSlice,
+) -> Vec<Option<(u64, u64, Vec<CloseBucketItem>)>> {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain: Vec<u8> = []
+    close_decode_bucket_slice_with(jobs, slice, mut scratch, mut plain)
+}
+
+/// Decode every bucket in `jobs` order, reusing one zstd scratch and plain buffer per worker.
+priv fn close_decode_buckets(
+    jobs: [CloseBucketDecodeJob],
+    max_workers: u64,
+) -> Vec<Option<(u64, u64, Vec<CloseBucketItem>)>> {
+    if max_workers <= 1u64 || jobs.len() < 2u64 {
+        return close_decode_bucket_slice(jobs, WorkSlice { lo: 0, hi: jobs.len() })
+    }
+    let parts: Vec<Vec<Option<(u64, u64, Vec<CloseBucketItem>)>>> =
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let width = std.num.min<u64>(std.tasks.Tasks.width(), max_workers)
+            let slices = work_slices(jobs.len(), width)
+            std.tasks.par_map(slices.view_of(), { s: WorkSlice =>
+                close_decode_bucket_slice(jobs, s)
+            })
+        }
+    join_slices(move parts, jobs.len())
+}
+
+/// Prefix of `jobs` assigned to the tail worker so its compressed byte total stays within one
+/// `1 / width` share while always leaving at least one bucket for the remaining workers.
+priv fn close_tail_bucket_prefix(
+    tail_len: u64,
+    jobs: [CloseBucketDecodeJob],
+    width: u64,
+) -> u64 {
+    if width <= 1u64 || jobs.len() <= 1u64 { return 0u64 }
+    let total = tail_len
+    for job in jobs { total = std.u64.saturating_add(total, job.raw.len()) }
+    let share = total / width
+    let used = tail_len
+    let hi = 0u64
+    while hi + 1u64 < jobs.len() {
+        let next = std.u64.saturating_add(used, jobs[hi].raw.len())
+        if next > share { break }
+        used = next
+        hi += 1u64
+    }
+    hi
+}
+
+@derive(Copy)
+priv enum CloseSnapshotDecodeJob {
+    Tail { slice: WorkSlice }
+    Buckets { slice: WorkSlice }
+}
+
+priv struct CloseSnapshotDecodeOut {
+    priv tail: Option<CloseTailDecoded> = .None
+    priv rows: Vec<Option<(u64, u64, Vec<CloseBucketItem>)>> = []
+}
+
+priv fn close_decode_all_serial(
+    tail_raw: [u8],
+    tail_end: u64,
+    jobs: [CloseBucketDecodeJob],
+) -> (CloseTailDecoded, Vec<Option<(u64, u64, Vec<CloseBucketItem>)>>) {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain: Vec<u8> = []
+    let tail = close_decode_tail_with(tail_raw, tail_end, mut scratch, mut plain)
+    if tail.body is .None || jobs.len() == 0u64 { return (move tail, Vec.new()) }
+    let rows = close_decode_bucket_slice_with(
+        jobs, WorkSlice { lo: 0, hi: jobs.len() }, mut scratch, mut plain,
+    )
+    (move tail, move rows)
+}
+
+/// Decode the already-verified tail frame alongside `jobs` in one `par_map`, reusing one zstd
+/// scratch and plain buffer per worker. When `tail.body` is `.Some`, returned bucket rows match
+/// `jobs` order and length; when `tail.body` is `.None`, only rows already decoded are returned.
+priv fn close_decode_all(
+    tail_raw: [u8],
+    tail_end: u64,
+    jobs: [CloseBucketDecodeJob],
+    max_workers: u64,
+) -> (CloseTailDecoded, Vec<Option<(u64, u64, Vec<CloseBucketItem>)>>) {
+    if max_workers <= 1u64 || jobs.len() == 0u64 {
+        return close_decode_all_serial(tail_raw, tail_end, jobs)
+    }
+    let outs: Vec<CloseSnapshotDecodeOut> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width = std.num.min<u64>(std.tasks.Tasks.width(), max_workers)
+        if width <= 1u64 {
+            let (tail, rows) = close_decode_all_serial(tail_raw, tail_end, jobs)
+            [CloseSnapshotDecodeOut { tail: .Some(move tail), rows: move rows }]
+        } else {
+            let head_hi = close_tail_bucket_prefix(tail_raw.len(), jobs, width)
+            let rest = work_slices(jobs.len() - head_hi, width - 1u64)
+            let plan: Vec<CloseSnapshotDecodeJob> = Vec.with_capacity(rest.len() + 1u64)
+            plan.push(CloseSnapshotDecodeJob.Tail { slice: WorkSlice { lo: 0, hi: head_hi } })
+            for s in rest {
+                plan.push(CloseSnapshotDecodeJob.Buckets {
+                    slice: WorkSlice { lo: s.lo + head_hi, hi: s.hi + head_hi },
+                })
+            }
+            std.tasks.par_map(plan.view_of(), { task: CloseSnapshotDecodeJob =>
+                match task {
+                    .Tail { slice } => {
+                        let scratch = std.compress.zstd.DecompressScratch.new()
+                        let plain: Vec<u8> = []
+                        let tail = close_decode_tail_with(
+                            tail_raw, tail_end, mut scratch, mut plain,
+                        )
+                        let rows = if tail.body is .Some(_) && slice.hi > slice.lo {
+                            close_decode_bucket_slice_with(jobs, slice, mut scratch, mut plain)
+                        } else {
+                            Vec.new()
+                        }
+                        CloseSnapshotDecodeOut { tail: .Some(move tail), rows: move rows }
+                    }
+                    .Buckets { slice } => CloseSnapshotDecodeOut {
+                        rows: close_decode_bucket_slice(jobs, slice),
+                    }
+                }
+            })
+        }
+    }
+    let tail = CloseTailDecoded {}
+    let parts: Vec<Vec<Option<(u64, u64, Vec<CloseBucketItem>)>>> = Vec.with_capacity(outs.len())
+    for out in move outs {
+        let CloseSnapshotDecodeOut { tail: maybe_tail, rows } = move out
+        if maybe_tail is .Some(t) { tail = move t }
+        parts.push(move rows)
+    }
+    (move tail, join_slices(move parts, jobs.len()))
+}
+
+priv fn close_decode_meta_slice(
+    jobs: [CloseBucketDecodeJob],
+    slice: WorkSlice,
+) -> Vec<Option<(u64, Vec<CloseUnitMeta>)>> {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain: Vec<u8> = []
+    let out: Vec<Option<(u64, Vec<CloseUnitMeta>)>> = Vec.with_capacity(slice.hi - slice.lo)
+    for i in slice.lo..slice.hi {
+        let job = jobs[i]
+        let got = close_frame_unpack_with<Vec<CloseUnitMeta>>(
+            .UnitMeta, job.raw.view_of(), .Some(job.expected), mut scratch, mut plain,
+        )
+        let .Some((_, items)) = move got else { out.push(.None); continue }
+        if items.len() != job.count.to_u64() { out.push(.None); continue }
+        let ok = for u in items {
+            if u.bucket.to_u64() != job.bucket { break false }
+        } else { true }
+        if !ok { out.push(.None); continue }
+        out.push(.Some((job.bucket, move items)))
+    }
+    out
 }
 
 /// Read and verify every non-empty bucket's `n-` metadata frame in bucket order, bounding both
@@ -140,15 +336,20 @@ priv fn close_read_unit_metas(dir: str, key: str, buckets: [CloseBucketRef], buc
         plain_total += plain_len
         jobs.push(CloseBucketDecodeJob { bucket: b, expected: bref.meta_digest, raw: move raw, count: bref.count })
     }
-    let decoded: Vec<Option<(u64, Vec<CloseUnitMeta>)>> = if jobs.len() >= CLOSE_PAR_BUCKETS_MIN && bucket_sum >= CLOSE_PAR_UNITS_MIN {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            std.tasks.par_map_dynamic(jobs.view_of(), 1u64, close_decode_meta_job)
+    let decoded: Vec<Option<(u64, Vec<CloseUnitMeta>)>> =
+        if jobs.len() >= CLOSE_PAR_BUCKETS_MIN && bucket_sum >= CLOSE_PAR_UNITS_MIN {
+            let parts: Vec<Vec<Option<(u64, Vec<CloseUnitMeta>)>>> =
+                provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                    let width = std.num.min<u64>(std.tasks.Tasks.width(), CLOSE_ENCODE_WORKERS_MAX)
+                    let slices = work_slices(jobs.len(), width)
+                    std.tasks.par_map(slices.view_of(), { s: WorkSlice =>
+                        close_decode_meta_slice(jobs.view_of(), s)
+                    })
+                }
+            join_slices(move parts, jobs.len())
+        } else {
+            close_decode_meta_slice(jobs.view_of(), WorkSlice { lo: 0, hi: jobs.len() })
         }
-    } else {
-        let out: Vec<Option<(u64, Vec<CloseUnitMeta>)>> = Vec.with_capacity(jobs.len())
-        for job in jobs { out.push(close_decode_meta_job(job)) }
-        out
-    }
     jobs = []
     let verified_total = 0u64
     let chunks: Vec<Vec<CloseUnitMeta>> = Vec.with_capacity(decoded.len())

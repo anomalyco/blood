@@ -220,9 +220,7 @@ pub fn Session.new(move config: Session.Config, move catalog: Catalog) -> Sessio
     if config.max_in_flight == 0 {
         fail Error { kind: .InvalidConfig, message: "max_in_flight must be greater than 0" }
     }
-    if config.cache.ttl is .Some(ttl) && ttl.ns < 0 {
-        fail Error { kind: .InvalidConfig, message: "cache ttl must not be negative" }
-    }
+    validate_cache_policy(config.cache)?
     let log_level: Option<LogLevel> = match config.logging {
         .Disabled => .None,
         .Enabled(initial) => .Some(initial),
@@ -360,9 +358,14 @@ pub fn Session.set_catalog(mut s: Session, move catalog: Catalog) {
 pub fn Session.reply_tool(mut s: Session, id: CallId, move result: Tool.Result) -> ReplyStatus {
     match take_pending(mut s, id, .Some(.CallTool)) {
         .Found(call) => {
+            let extra_meta: Option<JsonObject> = if call.version.era() is .Modern {
+                std.mem.replace<Option<JsonObject>>(mut result.meta, .None)
+            } else {
+                .None
+            }
             let body = std.bytes.Bytes.new()
             encode_tool_result_into(result, mut body)
-            push_pending_result(mut s, call, body.into_str_lossy())
+            push_pending_result(mut s, call, body.into_str_lossy(), extra_meta)
             .Queued
         }
         .Cancelled => .Cancelled,
@@ -389,16 +392,25 @@ pub fn Session.reply_resources(
 }
 
 /// Queues the response for a pending `Event.ReadResource`.
+///
+/// When `cache` is `.Some`, it overrides `Session.Config.cache` for this single `2026-07-28` reply
+/// (handshake-era replies omit cache fields, though `cache` is still validated). Fails with
+/// `Error.Kind.InvalidConfig` if `cache` has a negative `ttl`, leaving `id` pending so the caller
+/// may retry with a valid policy.
 pub fn Session.reply_resource_contents(
     mut s: Session,
     id: CallId,
     move contents: Vec<Resource.Contents>,
-) -> ReplyStatus {
+    cache: Option<CachePolicy> = .None,
+) -> ReplyStatus fails { Error } {
+    if cache is .Some(policy) {
+        validate_cache_policy(policy)?
+    }
     match take_pending(mut s, id, .Some(.ReadResource)) {
         .Found(call) => {
             let body = std.bytes.Bytes.new()
             encode_resource_contents_list_into(contents, mut body)
-            push_pending_result(mut s, call, body.into_str_lossy())
+            push_pending_result(mut s, call, body.into_str_lossy(), .None, cache)
             .Queued
         }
         .Cancelled => .Cancelled,
@@ -1214,12 +1226,27 @@ priv fn extract_progress_token(meta_node: std.json.DocNode) -> Result<Option<Pro
     .Err("_meta.progressToken must be a string or integer")
 }
 
+priv fn compact_doc_object(node: std.json.DocNode, err_msg: str) -> Result<JsonObject, str> {
+    if !node.is_object() {
+        return .Err(err_msg.clone())
+    }
+    match try compact_json_bytes(node.raw_bytes()) {
+        .Ok(raw) => .Ok(JsonObject { raw }),
+        .Err(_) => .Err(err_msg.clone()),
+    }
+}
+
 priv fn extract_legacy_meta(root: std.json.DocNode) -> Result<RequestMetadata, str> {
     let .Some(meta_node) = root.get("_meta") else { return .Ok(RequestMetadata {}) }
-    match extract_progress_token(meta_node) {
-        .Ok(progress_token) => .Ok(RequestMetadata { progress_token }),
-        .Err(msg) => .Err(msg),
+    let progress_token = match extract_progress_token(meta_node) {
+        .Ok(tok) => tok,
+        .Err(msg) => return .Err(msg),
     }
+    let raw = match compact_doc_object(meta_node, "_meta must be a JSON object") {
+        .Ok(obj) => obj,
+        .Err(msg) => return .Err(msg),
+    }
+    .Ok(RequestMetadata { progress_token, raw: .Some(raw) })
 }
 
 priv fn has_modern_protocol_version(root: std.json.DocNode) -> bool {
@@ -1274,11 +1301,22 @@ priv fn extract_modern_meta(
         .Ok(tok) => tok,
         .Err(msg) => return .Some(.Err(.InvalidParams(msg))),
     }
+    let caps_err = "_meta.$META_CLIENT_CAPABILITIES must be a JSON object"
+    let client_capabilities = match compact_doc_object(caps_node, caps_err) {
+        .Ok(obj) => obj,
+        .Err(msg) => return .Some(.Err(.InvalidParams(msg))),
+    }
+    let raw = match compact_doc_object(meta_node, "_meta must be a JSON object") {
+        .Ok(obj) => obj,
+        .Err(msg) => return .Some(.Err(.InvalidParams(msg))),
+    }
     let meta = RequestMetadata {
         progress_token,
         protocol_version: .Some(version),
         client_info,
         log_level,
+        client_capabilities: .Some(client_capabilities),
+        raw: .Some(raw),
     }
     .Some(.Ok((version, meta)))
 }
@@ -1429,6 +1467,12 @@ priv fn push_result_json(
     s.outbound.push(Outbound { kind, bytes: move out })
 }
 
+priv fn validate_cache_policy(policy: CachePolicy) fails { Error } {
+    if policy.ttl is .Some(ttl) && ttl.ns < 0 {
+        fail Error { kind: .InvalidConfig, message: "cache ttl must not be negative" }
+    }
+}
+
 priv fn cache_ttl_ms(policy: CachePolicy) -> u64 {
     match policy.ttl {
         .Some(ttl) => ttl.ns.to_u64() / 1_000_000,
@@ -1449,6 +1493,8 @@ priv fn build_versioned_result_frame(
     version: Version,
     caching: ResultCaching,
     body_json: str,
+    extra_meta: Option<JsonObject> = .None,
+    cache_override: Option<CachePolicy> = .None,
 ) -> std.bytes.Bytes {
     if version.era() is .Handshake {
         return build_result_frame(id, body_json)
@@ -1456,15 +1502,32 @@ priv fn build_versioned_result_frame(
     let wrapped = std.bytes.Bytes.with_capacity(body_json.len() + 128)
     wrapped.push_str("{\"resultType\":\"complete\"")
     if caching is .Cacheable {
+        let policy = match cache_override {
+            .Some(p) => p,
+            .None => s.config.cache,
+        }
         wrapped.push_str(",\"ttlMs\":")
-        wrapped.push_u64(cache_ttl_ms(s.config.cache))
+        wrapped.push_u64(cache_ttl_ms(policy))
         wrapped.push_str(",\"cacheScope\":")
-        std.json.push_str(mut wrapped, s.config.cache.scope.to_str())
+        std.json.push_str(mut wrapped, policy.scope.to_str())
     }
     wrapped.push_str(",\"_meta\":{")
     std.json.push_str(mut wrapped, META_SERVER_INFO)
     wrapped.push_byte(':')
     encode_implementation_into(s.config.server, mut wrapped)
+    if extra_meta is .Some(meta) {
+        let cur = std.json.Cursor.new(meta.as_bytes())
+        loop {
+            let .Ok(step) = try cur.next_field() else { break }
+            let .Some(field) = step else { break }
+            if field.key_eq(META_SERVER_INFO) { continue }
+            let .Ok(val_raw) = try field.value.raw() else { break }
+            wrapped.push_str(",\"")
+            wrapped.push_bytes(field.key_raw)
+            wrapped.push_str("\":")
+            wrapped.push_bytes(val_raw)
+        }
+    }
     wrapped.push_byte('}')
     if body_json.len() > 2 {
         wrapped.push_byte(',')
@@ -1485,9 +1548,17 @@ priv fn translate_read_resource_error(
     }
 }
 
-priv fn push_pending_result(mut s: Session, call: PendingCall, result_json: str) {
+priv fn push_pending_result(
+    mut s: Session,
+    call: PendingCall,
+    result_json: str,
+    extra_meta: Option<JsonObject> = .None,
+    cache_override: Option<CachePolicy> = .None,
+) {
     let caching = pending_result_caching(call.kind)
-    let out = build_versioned_result_frame(s, call.rpc_id, call.version, caching, result_json)
+    let out = build_versioned_result_frame(
+        s, call.rpc_id, call.version, caching, result_json, extra_meta, cache_override,
+    )
     s.outbound.push(Outbound { kind: .Reply(call.id), bytes: move out })
 }
 
