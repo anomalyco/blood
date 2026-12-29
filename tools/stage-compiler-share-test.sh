@@ -364,7 +364,7 @@ case $cmd in
         if [ "${1:-}" = --check ]; then
             shift
             file=
-            max=0
+            max=65536
             while [ $# -gt 0 ]; do
                 case $1 in
                     --max-bytes)
@@ -3163,6 +3163,24 @@ if [ "$_pr_rc" -eq 2 ] && grep -q 'sysroot probe binary carries DT_RELR' "$last_
 else
     bad "build-linux-compiler-release DT_RELR rejection (rc=$_pr_rc, err=$(cat "$last_err"))"
 fi
+# --- ci.yml api-diff --upgrade selection ignores user-facing pending notes -------------------
+ci_yml=$root/.github/workflows/ci.yml
+if [ -f "$ci_yml" ]; then
+    ci_dir=$work/ci-api-diff
+    mkdir -p "$ci_dir/releases/pending" || exit 2
+    printf '# Blood 9.8.7\n\nRemoved `std.only_in_notes`.\n' > "$ci_dir/releases/pending/v9.8.7.md" || exit 2
+    printf '# Upgrading to Blood 9.8.7\n\nNo mention here.\n' > "$ci_dir/releases/pending/v9.8.7.upgrade.md" || exit 2
+    {
+        printf 'set -euo pipefail\ncd %s\n' "$ci_dir"
+        sed -n '/^          upgrade_args=()$/,/^          rc=0$/p' "$ci_yml" | sed 's/^          //'
+        printf 'printf "%%s\\n" "${upgrade_args[@]}" "${strict_args[@]}"\n'
+    } > "$ci_dir/run.sh"
+    run_ok "ci.yml api-diff selects only pending .upgrade.md and enables --strict" bash "$ci_dir/run.sh"
+    assert_ok "ci.yml api-diff passes v9.8.7.upgrade.md" grep -qxF 'releases/pending/v9.8.7.upgrade.md' "$last_out"
+    assert_ok "ci.yml api-diff excludes user-facing v9.8.7.md (notes-only mention cannot pass)" sh -c '! grep -qxF "releases/pending/v9.8.7.md" "$1"' _ "$last_out"
+    assert_ok "ci.yml api-diff keeps --strict when .upgrade.md exists" grep -qxF -- '--strict' "$last_out"
+fi
+
 printf '\n'
 if [ "$fail" -gt 0 ]; then
     printf 'stage-compiler-share-test: FAILED: %s of %s check(s) failed\n' "$fail" "$total"
