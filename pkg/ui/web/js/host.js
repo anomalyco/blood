@@ -324,6 +324,31 @@ export function semantics(
   const parked = new Set()
   let syncing = false, destroyed = false, lastFocus = 0n, syncedFocus = 0n, blurring = null
   let lastSyncOwned = false, hadExternalBlur = false
+  let focusVisibleSupported = false, unverifiedPointerFocus = null
+  const focusEl = (el, pointerMode = !!(getPointerMode && getPointerMode())) => {
+    if (!el || typeof el.focus !== 'function') return
+    if (!pointerMode) {
+      unverifiedPointerFocus = null
+      el.focus({ preventScroll: true })
+      return
+    }
+    const wasActive = typeof document !== 'undefined' && document.activeElement === el
+    let probing = !focusVisibleSupported
+    try {
+      el.focus(focusVisibleSupported
+        ? { preventScroll: true, focusVisible: false }
+        : {
+          preventScroll: true,
+          get focusVisible() { if (probing) focusVisibleSupported = true; return false },
+        })
+    } finally {
+      probing = false
+    }
+    // Browsers without FocusOptions.focusVisible ignore it, and Chromium skips updating
+    // :focus-visible when focus() targets the already-active element.
+    const stale = !focusVisibleSupported || (wasActive && isFocusVisible(el))
+    unverifiedPointerFocus = stale ? el : null
+  }
   let pendingTab = null, pendingTabTimer = null
   const noteTab = evOrOn => {
     if (pendingTabTimer !== null && typeof clearTimeout === 'function') {
@@ -395,6 +420,7 @@ export function semantics(
     parked.delete(id)
     pendingMoves.delete(id)
     clearBlurDrop(b)
+    if (unverifiedPointerFocus === b) unverifiedPointerFocus = null
     if (nodes.get(id) === b) nodes.delete(id)
     b.remove()
   }
@@ -435,7 +461,7 @@ export function semantics(
     if (shouldClear) action(focus, 0n)
   }
 
-  function insertPreservingFocus(b, host, ref) {
+  function insertPreservingFocus(b, host, ref, pointerMode) {
     const wasFocused = document.activeElement === b
     let saved = null, savedScroll = null
     if (wasFocused) {
@@ -448,7 +474,7 @@ export function semantics(
     try {
       host.insertBefore(b, ref)
       if (wasFocused) {
-        b.focus({ preventScroll: true })
+        focusEl(b, pointerMode)
         if (saved) b.setSelectionRange(saved.start, saved.end, saved.dir)
         if (savedScroll !== null) b.scrollLeft = savedScroll
       }
@@ -522,7 +548,9 @@ export function semantics(
       const preValue = input ? b.value : ''
       const preSelectedAll = input && preValue.length > 0
         && b.selectionStart === 0 && b.selectionEnd === preValue.length
-      const focusMode = onUserFocus ? onUserFocus(b, input, fromTab) : null
+      const ambiguous = !fromTab && unverifiedPointerFocus === b
+      if (fromTab || unverifiedPointerFocus !== b) unverifiedPointerFocus = null
+      const focusMode = onUserFocus ? onUserFocus(b, input, fromTab, ambiguous) : null
       const pointerMode = focusMode
         ? focusMode.pointerMode
         : !!(getPointerMode && getPointerMode())
@@ -544,6 +572,12 @@ export function semantics(
   const onFocusOut = e => {
     const target = e.target
     const dropId = target ? clearBlurDrop(target) : undefined
+    // Window blur keeps activeElement === target; in-page blur (e.g. clicking a div) moves it.
+    const leftTarget = !!e.relatedTarget
+      || (typeof document !== 'undefined' && document.activeElement !== target)
+    if (!syncing && leftTarget && target === unverifiedPointerFocus) {
+      unverifiedPointerFocus = null
+    }
     if (!syncing && !inAccess(e.relatedTarget) && e.relatedTarget !== access.parentNode) {
       hadExternalBlur = true
     }
@@ -700,7 +734,7 @@ export function semantics(
           pendingMoves.set(c.id, { host, idx })
         } else {
           pendingMoves.delete(c.id)
-          insertPreservingFocus(b, host, ref === b ? b.nextSibling : ref)
+          insertPreservingFocus(b, host, ref === b ? b.nextSibling : ref, pointerFocus)
         }
       }
       for (const [id, b] of nodes) {
@@ -789,7 +823,7 @@ export function semantics(
         if (!el || typeof el.focus !== 'function') return
         el.setReparenting?.(true)
         try {
-          el.focus({ preventScroll: true })
+          focusEl(el, pointerFocus)
         } finally {
           el.setReparenting?.(false)
         }
@@ -811,7 +845,7 @@ export function semantics(
       }
       if (pointerDown) {
         if (targetUsable) {
-          target.focus({ preventScroll: true })
+          focusEl(target, true)
           syncedFocus = nextFocus
         } else if (modalJustOpened && activeWasInBase) {
           focusOverlayFallback()
@@ -846,8 +880,10 @@ export function semantics(
     else if (restoredFocusId !== 0n && !destroyed && !syncing) action(focus, restoredFocusId)
   }
   sync.noteTab = noteTab
+  sync.focusEl = focusEl
   sync.destroy = () => {
     destroyed = true
+    unverifiedPointerFocus = null
     noteTab(false)
     restoreModalAttrs()
     lastSyncOwned = false
@@ -1157,10 +1193,11 @@ export async function start(opts = {}) {
         cleanups.push(() => c.classList.remove('notranslate'))
       }
     }
-    const resolveFocusMode = (node, input, fromTab) => {
+    const resolveFocusMode = (node, input, fromTab, ambiguous = false) => {
       const postBlur = blurredSinceInput
       blurredSinceInput = false
-      if (postBlur && lastInputWasPointer && (fromTab || (!input && isFocusVisible(node)))) {
+      if (postBlur && lastInputWasPointer
+          && (fromTab || (!input && !ambiguous && isFocusVisible(node)))) {
         lastInputWasPointer = false
         syncKeyModeOnFocus = bloodPointerMode
       }
@@ -1235,7 +1272,7 @@ export async function start(opts = {}) {
       if (frame && !tornDown && !access.contains(e.target) && !accessOverlay.contains(e.target)
           && (!frame.focus || (!access.contains(document.activeElement) && !accessOverlay.contains(document.activeElement)))
           && document.activeElement !== surface) {
-        surface.focus?.({ preventScroll: true })
+        sync?.focusEl(surface, true)
       }
     })
     listen(surface, 'pointermove', e => {

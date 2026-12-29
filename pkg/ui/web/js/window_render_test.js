@@ -1483,7 +1483,7 @@ await withGpuTextureUsage(async () => {
     for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'pointerleave', 'lostpointercapture', 'pointercancel', 'wheel']) {
       assert.equal(surface.listeners.get(ev)?.size ?? 0, 0)
     }
-    for (const ev of ['blur', 'resize', 'pagehide', 'keydown']) {
+    for (const ev of ['blur', 'resize', 'pagehide', 'keydown', 'pointerdown']) {
       assert.equal(winObj.listeners.get(ev)?.size ?? 0, 0)
     }
     for (const id of ['back-toggle', 'labels-toggle', 'inspect']) {
@@ -4696,11 +4696,14 @@ await withGpuTextureUsage(async () => {
       [EV.a11yAction, A11Y_ACT.focus],
     ])
     assert.equal(hAccess.classList.contains('pointer-focus'), true)
+    const origBtnAFocus = innerBtnA.focus
+    innerBtnA.focus = opts => (void opts?.focusVisible, origBtnAFocus.call(innerBtnA, opts))
     clickDown(23)
     winObj.emit('blur', {})
     innerBtnA.matches = sel => sel === ':focus-visible'
     fake.calls.steps.length = 0
     innerBtnA.focus()
+    innerBtnA.focus = origBtnAFocus
     delete innerBtnA.matches
     assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods]), [
       [EV.key, 0],
@@ -4880,9 +4883,9 @@ await withGpuTextureUsage(async () => {
     assert.equal(keptSurface.getAttribute('tabindex'), '0')
   }
 
-  // start() modal button click -> window blur -> return never emits EV.key(0, 0) from sync's
-  // restoredFocusId fallback or a non-:focus-visible onfocus; :focus-visible does clear modality.
-  await runHost({
+  // start() modal button click passes focusVisible: false in pointer mode and never emits
+  // EV.key(0, 0) on restoredFocusId, non-:focus-visible return, or unsupported focusVisible.
+  for (const supportsFv of [true, false]) await runHost({
     setupFake(fake) {
       const prevStep = fake.exports.step_surface
       fake.headerState.flags = FLAG_RING | FLAG_MODAL
@@ -4906,8 +4909,17 @@ await withGpuTextureUsage(async () => {
         return defs.length
       }
     },
-  }, async ({ hDoc, surface, hOv, fake, winObj }) => {
+  }, async ({ hDoc, body, surface, hOv, fake, winObj }) => {
     const [firstOv] = hOv.children
+    const focusOpts = []
+    const origFocus = firstOv.focus
+    firstOv.focus = opts => {
+      if (opts !== undefined) {
+        if (supportsFv) void opts.focusVisible
+        focusOpts.push(opts)
+      }
+      return origFocus.call(firstOv, opts)
+    }
     const clickOv = pid => {
       fake.headerState.focus = 20n
       emitEvent(surface, 'pointerdown', {
@@ -4922,6 +4934,8 @@ await withGpuTextureUsage(async () => {
     // (a) blur precedes focusout: sync() restores focus to 20n via restoredFocusId without EV.key.
     clickOv(1)
     assert.equal(hDoc.activeElement, firstOv)
+    assert.equal(focusOpts.at(-1).preventScroll, true)
+    assert.equal(focusOpts.at(-1).focusVisible, false)
     winObj.emit('blur', {})
     fake.calls.steps.length = 0
     emitEvent(hOv, 'focusout', { target: firstOv, relatedTarget: null })
@@ -4933,6 +4947,7 @@ await withGpuTextureUsage(async () => {
 
     // (b) firstOv.onfocus without :focus-visible keeps pointer modality and emits no EV.key(0, 0).
     clickOv(2)
+    assert.equal(focusOpts.at(-1).focusVisible, false)
     winObj.emit('blur', {})
     firstOv.matches = () => false
     fake.calls.steps.length = 0
@@ -4942,15 +4957,43 @@ await withGpuTextureUsage(async () => {
     ])
     assert.equal(hOv.classList.contains('pointer-focus'), true)
 
-    // (c) firstOv.onfocus with :focus-visible drops pointer modality and syncs EV.key(0, 0).
+    // (c) :focus-visible return clears pointer mode only when focusVisible is supported.
     clickOv(3)
     winObj.emit('blur', {})
     firstOv.matches = sel => sel === ':focus-visible'
     fake.calls.steps.length = 0
     firstOv.focus()
+    const want = supportsFv
+      ? [[EV.key, 0, 0], [EV.a11yAction, A11Y_ACT.focus, 20]]
+      : [[EV.a11yAction, A11Y_ACT.focus, 20]]
+    assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods, s.a]), want)
+    assert.equal(hOv.classList.contains('pointer-focus'), !supportsFv)
+
+    if (supportsFv) {
+      // (d) keyboard-mode script focus omits focusVisible; clicking an already-active
+      // :focus-visible button stays ambiguous on post-blur return (Chromium skips updating it).
+      focusOpts.length = 0
+      hDoc.activeElement = surface
+      emitEvent(hOv, 'focusout', { target: firstOv, relatedTarget: null })
+      assert.deepEqual(focusOpts.at(-1), { preventScroll: true })
+      clickOv(4)
+      winObj.emit('blur', {})
+      fake.calls.steps.length = 0
+      firstOv.focus()
+      assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods, s.a]), [
+        [EV.a11yAction, A11Y_ACT.focus, 20],
+      ])
+      assert.equal(hOv.classList.contains('pointer-focus'), true)
+    }
+    // (e) in-page blur to body (e.g. clicking a non-focusable div) clears stale ambiguity so a
+    // later post-blur :focus-visible re-entry (address-bar Tab) restores keyboard mode.
+    hDoc.activeElement = body
+    emitEvent(hOv, 'focusout', { target: firstOv, relatedTarget: null })
+    winObj.emit('blur', {})
+    fake.calls.steps.length = 0
+    firstOv.focus()
     assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods, s.a]), [
-      [EV.key, 0, 0],
-      [EV.a11yAction, A11Y_ACT.focus, 20],
+      [EV.key, 0, 0], [EV.a11yAction, A11Y_ACT.focus, 20],
     ])
     assert.equal(hOv.classList.contains('pointer-focus'), false)
   })
@@ -5033,13 +5076,19 @@ await withGpuTextureUsage(async () => {
       clickBtn(6)
       winObj.emit('blur', {})
       const stepsBefore = fake.calls.steps.length
-      winObj.emit('pointerdown', { target: extBtn })
+      winObj.emitCapture('pointerdown', { target: extBtn })
       assert.equal(fake.calls.steps.length, stepsBefore)
+    })
+    assert.deepEqual(lastSelect(), [[11n, EDIT_OP.select, 5, 5]])
+    // External capture pointerdown after Tab clears pendingTab (isolated with sel = [0, 0]).
+    focusWith([0, 0], () => {
+      winObj.emit('keydown', mkKey(extBtn, { key: 'Tab' }))
+      winObj.emitCapture('pointerdown', { target: extBtn })
     })
     assert.deepEqual(lastSelect(), [[11n, EDIT_OP.select, 5, 5]])
     clickBtn(7)
     winObj.emit('blur', {})
-    winObj.emit('pointerdown', { target: extBtn })
+    winObj.emitCapture('pointerdown', { target: extBtn })
     fake.calls.steps.length = 0
     focusWith([0, 0], () => winObj.emit('keydown', mkKey(extBtn, { key: 'Tab' })))
     assert.deepEqual(lastSelect(), [[11n, EDIT_OP.select, 0, 5]])
