@@ -91,6 +91,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `mcp.client` (early) | MCP server, client and extensions | pure |
 | `mcp.events` (early) | MCP server, client and extensions | pure |
 | `mcp.http` (early) | MCP server, client and extensions | pure |
+| `mcp.oauth` (early) | MCP server, client and extensions | pure |
 | `mcp.process` (early) | MCP server, client and extensions | `Clock`, `Process` |
 | `mcp.skills` (early) | MCP server, client and extensions | pure |
 | `mcp.stdio` (early) | MCP server, client and extensions | `Stdio` |
