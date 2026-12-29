@@ -193,10 +193,11 @@ pub struct Wave {
     // Tasks whose prior `GroupLink` cycle a `wake_ring(.Observe)` walk already covered on this
     // non-`.Selection` wave, keeping repeated refusals or changes in one ring O(N) total.
     priv woken_rings: Set<u64> = Set.new()
-    // Peer hops taken by `wake_ring` and entries scanned by `drain_explicit_invalidated` in this
-    // wave (mirrors `ring_walk_count`).
+    // Work-budget counters for `wake_ring`, `drain_explicit_invalidated`, and `clean_prefix`
+    // rewind-interval scans in this wave (mirrors `ring_walk_count`).
     priv ring_wake_hops: u64 = 0
     priv drain_visits: u64 = 0
+    priv rewind_visits: u64 = 0
     // A read-only wave answers its roots alone and records nothing: no reader outside the request
     // is scheduled on the old graph's say-so (except `ExplicitRoots` draining woken non-`Verify`,
     // non-`demand_only` phases of requested members), demand revalidates each read top-down, and
@@ -1840,6 +1841,7 @@ priv fn clean_prefix(mut cache: Cache, mut wave: Wave) -> u32 needs { std.sys.Fs
     loop {
         let before = cut
         for page in cache.graph.rewinds.values_view() {
+            wave.rewind_visits += page.len()
             for (lo, hi) in page { if lo < cut && cut <= hi { cut = lo } }
         }
         if cut == before { break }
@@ -3963,6 +3965,282 @@ priv fn prior_access_eligible(
         !wave.target_affected.contains(p) && !rp.tainted.contains(p) && !rp.deps.contains(p)
 }
 
+/// Which refused-loan outcomes `scan_prior_access_refusal` accepts.
+@derive(Copy, Eq)
+priv enum PriorAccessMode {
+    Sole(blood_core.Product)
+    Shortcut
+    ShortcutAwait
+}
+
+/// Result of scanning a singleton `Access` product's prior green memo on a dirty warm wave.
+priv enum PriorAccessScan {
+    Fallback
+    /// `sole` is `.Some(bp)` for one distinct refused loan, or `.None` for a same-fault diamond.
+    Blocked { sole: Option<blood_core.Product>, fault: Vec<u8> }
+    Await(Set<blood_core.Product>)
+}
+
+/// Outcome of `try_short_circuit_blocked_access`. `.Ready` is batched in `frontier_tasks` so
+/// sibling blocked callers share one `wave.cut` (and one `rewinds` closure) before admission.
+priv enum BlockedShortcut {
+    Fallback
+    Ready { sole: Option<blood_core.Product>, fault: Vec<u8> }
+    Awaited
+}
+
+/// One deferred `.Blocked` settlement queued by `frontier_tasks` for post-scan admission.
+priv struct PendingBlocked {
+    priv idx: u64
+    priv product: blood_core.Product
+    priv sole: Option<blood_core.Product>
+    priv fault: Vec<u8>
+}
+
+priv fn is_prior_access_loan(p: blood_core.Product, dep: blood_core.Product, facet: blood_core.Facet) -> bool {
+    dep != p && dep.phase is .Access && dep.specialization is .None &&
+        dep.subject is .Member(_) && facet is .ControlFlowLoan
+}
+
+/// True when `p` sits on a prior `GroupLink`, reusing `link_of` without interning an ordinal.
+priv fn has_prior_group_link(mut cache: Cache, p: blood_core.Product) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    let .Some(task) = find_task_word(mut cache, p)? else { return false }
+    link_of(mut cache, task)? is .Some(_)
+}
+
+/// Record a verified non-refused `.Output` observation in `wave.held`, matching `proof_step` and
+/// `walk_reads_hold` (never downgrading `.Parent` to `.Settled`, and skipping `.Settled` on a seed
+/// parent).
+priv fn remember_held_output(mut wave: Wave, cache: Cache, word: u32, dep: blood_core.Product) {
+    if !wave.produced.contains(dep) && wave.verified_clean.contains(dep) {
+        wave.held.insert(word, .Parent)
+    } else if !cache.seed_parent && !wave.held.contains(word) {
+        wave.held.insert(word, .Settled)
+    }
+}
+
+/// Scan a singleton `Access` product's prior green parent memo by index (no `reads` clone;
+/// `cache.rows` is append-only and no callee calls `replace_memo`). Requires `Check(id).TypedCore`,
+/// skips `cache.library`, and rejects foreign `.Library`, changed `.Input`, removed or
+/// target-affected deps, changed settled outputs, or non-loan or conflicting refusals. On dirty
+/// non-`.Sole` scans with `clean_prefix_allowed` and empty `removed`/`target_affected`, skips and
+/// records non-`own_check` reads in `wave.held` (re-checking skipped held words if
+/// `Check(id).TypedCore` was not seen directly), and looks up dependency memos via
+/// `read_memo_slot_at` using `pg_ordinal(task)`. Checks `memo_known_clean` (and `verified_clean`
+/// for ring deps) before deferring `memo_slot_holds` until a refused loan is confirmed, avoiding
+/// speculative walks and keeping deps below `clean_prefix` out of `verified_clean`.
+priv fn scan_prior_access_refusal(
+    mut cache: Cache, mut wave: Wave, p: blood_core.Product, id: blood_core.DefId,
+    mode: PriorAccessMode,
+) -> PriorAccessScan needs { std.sys.Fs } fails { CacheFault } {
+    let probe = blood_core.Probe { domain: wave.domains.access, product: p }
+    let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return .Fallback }
+    if !memo_rememberable(wave, cache.rows[row].memos[slot], 1) { return .Fallback }
+    if cache.rows[row].groups.len() != 0 && has_prior_group_link(mut cache, p)? { return .Fallback }
+    let own_check = member_product(id, .Check)
+    let use_held = !(mode is .Sole(_)) && wave_is_dirty(wave) && clean_prefix_allowed(wave) &&
+        wave.removed.len() == 0 && wave.target_affected.len() == 0
+    let read_len = cache.rows[row].memos[slot].reads.len()
+    let saw_own_check = false
+    let skipped_held = false
+    let first_bp: Option<blood_core.Product> = .None
+    let multi_bp = false
+    let fault: Vec<u8> = []
+    let unsettled = Set.new<blood_core.Product>()
+    let to_prove: Vec<(u32, u64, u64)> = []
+    for j in 0..read_len {
+        let word = cache.rows[row].memos[slot].reads[j]
+        if word != 0 && word == cache.library { continue }
+        if use_held && wave.held.contains(word) { skipped_held = true; continue }
+        match cache.ordinals.observation(word)? {
+            .Library(_) => return .Fallback
+            .Input(k) => {
+                if wave.changed.contains(k) { return .Fallback }
+                if use_held { wave.held.insert(word, .Parent) }
+            }
+            .Output { task, facet, seen: expected } => {
+                let dep = task_product(mut cache, task.to_u64())?
+                if wave.target_affected.contains(dep) { return .Fallback }
+                if dep.subject is .Member(cid) && wave.removed.contains(cid) { return .Fallback }
+                let is_own_check = dep == own_check && facet is .TypedCore
+                if is_own_check { saw_own_check = true }
+                let (in_computed, dep_refused, actual_matches) =
+                    if wave.computed.get_view(dep) is .Some(outputs) {
+                        let ref_ = wave_is_dirty(wave) && outputs_refused(outputs.view_of())
+                        let ok = !ref_ && settled_output_presence(wave, dep, outputs.view_of(), facet) == expected
+                        (true, ref_, ok)
+                    } else { (false, false, false) }
+                if in_computed {
+                    if !dep_refused {
+                        if !actual_matches { return .Fallback }
+                        if use_held && !is_own_check { remember_held_output(mut wave, cache, word, dep) }
+                        continue
+                    }
+                    if !is_prior_access_loan(p, dep, facet) { return .Fallback }
+                    match mode {
+                        .Sole(want) => {
+                            if dep != want { return .Fallback }
+                            first_bp = .Some(dep)
+                        }
+                        .Shortcut | .ShortcutAwait => if first_bp != .Some(dep) {
+                            let .Some(bytes) = refused_product_fault(wave, dep) else { return .Fallback }
+                            if first_bp is .None { first_bp = .Some(dep); fault = move bytes }
+                            else if bytes != fault { return .Fallback }
+                            else { multi_bp = true }
+                        }
+                    }
+                    continue
+                }
+                if wave.produced.contains(dep) { return .Fallback }
+                if wave.ranked && wave.invalidated.contains(dep) {
+                    if mode is .ShortcutAwait && is_prior_access_loan(p, dep, facet) {
+                        let _ = unsettled.insert(dep)
+                        continue
+                    }
+                    return .Fallback
+                }
+                if cache.seed is .Some(_) && seed_phase_stale(cache, dep.phase) { return .Fallback }
+                let dprobe = blood_core.Probe { domain: wave.domains.at(dep.phase), product: dep }
+                let .Some((dat, di)) = read_memo_slot_at(mut cache, pg_ordinal(task.to_u64())?, dprobe)? else {
+                    return .Fallback
+                }
+                if cache.rows[dat].memos[di].reads.len() == 0 || cache.rows[dat].memos[di].outputs.len() == 0 {
+                    return .Fallback
+                }
+                if memo_presence(cache.rows[dat].memos[di], facet) != expected { return .Fallback }
+                if cache.rows[dat].memos[di].probe.domain == dprobe.domain && wave.verified_clean.contains(dep) {
+                    if use_held && !is_own_check { wave.held.insert(word, .Parent) }
+                    continue
+                }
+                if cache.rows[dat].memos[di].peers.len() == 0 {
+                    let cut = clean_prefix(mut cache, mut wave)?
+                    if memo_known_clean(wave, cache.rows[dat].memos[di], cut) {
+                        if use_held && !is_own_check { wave.held.insert(word, .Parent) }
+                        continue
+                    }
+                }
+                to_prove.push((if is_own_check { 0 } else { word }, dat, di))
+            }
+        }
+    }
+    let .Some(bp) = first_bp else { return .Fallback }
+    if !saw_own_check {
+        if !skipped_held { return .Fallback }
+        let own_ord = cache.rows[row].ordinal
+        for j in 0..read_len {
+            let word = cache.rows[row].memos[slot].reads[j]
+            if word == 0 || word == cache.library || !wave.held.contains(word) { continue }
+            if cache.ordinals.observation(word)? is .Output { task, facet: .TypedCore, .. } &&
+                pg_ordinal(task.to_u64())? == own_ord &&
+                task_product(mut cache, task.to_u64())? == own_check
+            {
+                saw_own_check = true
+                break
+            }
+        }
+        if !saw_own_check { return .Fallback }
+    }
+    if unsettled.len() != 0 { return .Await(move unsettled) }
+    for (word, dat, di) in to_prove {
+        let dp = cache.rows[dat].memos[di].probe.product
+        if !wave.verified_clean.contains(dp) && !memo_slot_holds(mut cache, mut wave, dat, di)? {
+            return .Fallback
+        }
+        if use_held && word != 0 { remember_held_output(mut wave, cache, word, dp) }
+    }
+    .Blocked { sole: if multi_bp { .None } else { .Some(bp) }, fault: move fault }
+}
+
+/// Record attribution and accept a `.Blocked` `.RunOnly(.UnknownReach)` settlement for `p`.
+priv fn settle_blocked_claim(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave, fence: blood_core.PublishFence,
+    p: blood_core.Product, blocked_provider: Option<blood_core.Product>, move bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { QueryFault } {
+    f.record_blocked(cache, wave, p, blocked_provider)
+    let out = blood_core.Output { facet: .Diagnostics, answer: .Blocked(move bytes) }
+    let proposal = blood_core.Proposal { fence, outputs: [out], evidence: .RunOnly(.UnknownReach) }
+    accept_task(mut cache, mut wave, p, move proposal)?
+}
+
+/// Admit a batch of `.Blocked` settlements collected by `frontier_tasks` under one `accept_ns`
+/// span so all siblings in the band scan against a single cached `wave.cut` first.
+priv fn flush_pending_blocked(
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave, fence: blood_core.PublishFence,
+    move batch: Vec<PendingBlocked>,
+) needs { std.sys.Fs } fails { QueryFault } {
+    let accept = accept_span_start(cache.stats, std.rt.monotonic_ns())
+    for entry in move batch {
+        let PendingBlocked { idx, product, sole, fault } = move entry
+        if wave.computed.contains(product) { continue }
+        settle_blocked_claim(mut f, mut cache, mut wave, fence, product, sole, move fault)?
+        let _ = f.hints.remove(product)
+        f.todo[idx].early.clear()
+    }
+    accept_span_finish(mut cache.stats, accept, std.rt.monotonic_ns())
+}
+
+/// On a dirty ranked warm wave with an exact `cut_frontier`, prove an unstarted demanded
+/// singleton `Access` claim is `.Blocked` without a worker pass or `TypedCore` decode
+/// when its own `Check` is refused or its prior green memo has every non-refused read intact and
+/// every refused read is an unspecialized `Access.ControlFlowLoan` with identical fault bytes.
+/// Gated on `joint_offers` so custom stages are never bypassed; same-fault diamonds stay
+/// unverified so `member_refusal_causes` fails closed to `.Incomplete`.
+priv fn try_short_circuit_blocked_access<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, owner: blood.store_v2.Session, mut wave: Wave,
+    stage: S, i: u64, p: blood_core.Product,
+) -> BlockedShortcut needs { std.sys.Fs } fails { QueryFault } {
+    if !wave_is_dirty(wave) || !(cache.parent is .Some(_)) || !clean_prefix_allowed(wave) { return .Fallback }
+    if !(p.phase is .Access) || p.specialization is .Some(_) { return .Fallback }
+    let .Member(id) = p.subject else { return .Fallback }
+    if !(f.todo[i].kind is .Demanded) || f.todo[i].started || f.todo[i].gap is .Some(_) { return .Fallback }
+    if wave.removed.contains(id) || wave.target_affected.contains(p) { return .Fallback }
+    let fence = frontier_fence(owner, wave)
+    if !joint_offers(stage, fence.head, p) { return .Fallback }
+
+    let own_check = member_product(id, .Check)
+    let (sole, fault): (Option<blood_core.Product>, Vec<u8>) =
+        if refused_product_fault(wave, own_check) is .Some(bytes) {
+            // Keep singleton-only so prior-ring members still take `frontier_tasks`'s ring taint.
+            let probe = blood_core.Probe { domain: wave.domains.access, product: p }
+            let in_ring = try {
+                if read_memo_slot(mut cache, probe)? is .Some((row, slot)) {
+                    cache.rows[row].memos[slot].peers.len() != 0 ||
+                        (cache.rows[row].groups.len() != 0 && has_prior_group_link(mut cache, p)?)
+                } else { has_prior_group_link(mut cache, p)? }
+            } catch { err => fail QueryFault.Cache(err) }
+            if in_ring { return .Fallback }
+            (.Some(own_check), move bytes)
+        } else {
+            let mode: PriorAccessMode =
+                if f.todo[i].ahead is .Open && !f.hints.contains(p) { .ShortcutAwait } else { .Shortcut }
+            // Keep `memo_slot_holds`'s `proof_ns` inside `replay_ns` (`execute.blood`).
+            let t0 = std.rt.monotonic_ns()
+            let scan_res = try scan_prior_access_refusal(mut cache, mut wave, p, id, mode)
+            let dt = std.u64.saturating_sub(std.rt.monotonic_ns(), t0)
+            cache.stats.replay_ns = std.u64.saturating_add(cache.stats.replay_ns, dt)
+            let scan = match move scan_res {
+                .Ok { value } => value
+                .Err(err) => fail QueryFault.Cache(err)
+            }
+            match move scan {
+                .Fallback => return .Fallback
+                .Blocked { sole, fault } => (sole, move fault)
+                .Await(deps) => {
+                    let p_rank = member_rank(.Access)
+                    for dep in deps.items_view() {
+                        if !f.queued_suspect_dep(wave, i, p, p_rank, dep) { return .Fallback }
+                    }
+                    if deps.len() == 0 || !f.await_hints_as(wave, i, deps.items_view(), true) {
+                        return .Fallback
+                    }
+                    f.todo[i].ahead = .Suspect
+                    return .Awaited
+                }
+            }
+        }
+    .Ready { sole, fault: move fault }
+}
+
 /// On a warm wave where an `Access` product was blocked by an already-settled callee loan without
 /// re-running `Check` lookahead hints, verify `bp` is its sole refused `ControlFlowLoan` read and
 /// every other read of its prior parent memo still holds (including its own `Check.TypedCore` and
@@ -3977,53 +4255,8 @@ priv fn verify_prior_access_refusal(
 ) -> bool needs { std.sys.Fs } fails { CacheFault } {
     if !prior_access_eligible(cache, wave, wave.refusal, p, bp) { return false }
     let .Member(id) = p.subject else { return false }
-    let probe = blood_core.Probe { domain: wave.domains.access, product: p }
-    let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return false }
-    if !memo_rememberable(wave, cache.rows[row].memos[slot], 1u64) { return false }
-    let reads = cache.rows[row].memos[slot].reads.clone()
-    let own_check = member_product(id, .Check)
-    let saw_own_check = false
-    let saw_bp = false
-    for word in reads {
-        if word != 0 && word == cache.library { continue }
-        match cache.ordinals.observation(word)? {
-            .Library(_) => return false
-            .Input(k) => if wave.changed.contains(k) { return false }
-            .Output { task, facet, seen: expected } => {
-                let dep = task_product(mut cache, task.to_u64())?
-                if wave.target_affected.contains(dep) { return false }
-                if dep.subject is .Member(cid) && wave.removed.contains(cid) { return false }
-                if dep == own_check && facet is .TypedCore { saw_own_check = true }
-                let in_computed = false
-                let dep_refused = false
-                let actual_matches = false
-                if wave.computed.get_view(dep) is .Some(outputs) {
-                    in_computed = true
-                    dep_refused = wave_is_dirty(wave) && outputs_refused(outputs.view_of())
-                    if !dep_refused {
-                        actual_matches = settled_output_presence(wave, dep, outputs.view_of(), facet) == expected
-                    }
-                }
-                if in_computed {
-                    if dep_refused {
-                        if dep == bp && dep.phase is .Access && facet is .ControlFlowLoan {
-                            saw_bp = true
-                        } else {
-                            return false
-                        }
-                    } else if !actual_matches {
-                        return false
-                    }
-                    continue
-                }
-                let dprobe = blood_core.Probe { domain: wave.domains.at(dep.phase), product: dep }
-                let .Some((dat, di)) = read_memo_slot(mut cache, dprobe)? else { return false }
-                if memo_presence(cache.rows[dat].memos[di], facet) != expected { return false }
-                if !memo_slot_holds(mut cache, mut wave, dat, di)? { return false }
-            }
-        }
-    }
-    saw_own_check && saw_bp
+    scan_prior_access_refusal(mut cache, mut wave, p, id, .Sole(bp))? is .Blocked { sole: .Some(found), .. } &&
+        found == bp
 }
 
 /// Lazily verify and promote a deferred `pending_access` entry for `p` on first attribution
@@ -5419,6 +5652,7 @@ priv fn ReadyFrontier.pre_admit_prior_reads(
 /// it owns exactly one slot, even if a later ticket needs its result.
 priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, band: u64, tile: u64, mut tasks: Vec<Claim>) -> bool needs { std.sys.Fs } fails { QueryFault } {
     let stopped_on_ring = false
+    let pending_blocked: Vec<PendingBlocked> = []
     let preadmit = can_pre_admit_prior(cache, wave)
     let fresh: Vec<blood_core.Product> = []
     let had_ready_ring = f.has_ready_ring(band)
@@ -5474,6 +5708,17 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
             let (replayed, next_replay) = replay_claim(mut cache, mut wave, p, f.todo[i].replay)?
             f.todo[i].replay = next_replay
             if replayed { f.at[band] += 1; continue }
+        }
+        if wave_is_dirty(wave) && !f.todo[i].started {
+            match try_short_circuit_blocked_access(mut f, mut cache, owner, mut wave, stage, i, p)? {
+                .Ready { sole, fault } => {
+                    pending_blocked.push(PendingBlocked { idx: i, product: p, sole, fault: move fault })
+                    f.at[band] += 1
+                    continue
+                }
+                .Awaited => { f.at[band] += 1; continue }
+                .Fallback => ()
+            }
         }
         if !(f.todo[i].kind is .Demanded) && p.subject is .Member(id) && wave.removed.contains(id) {
             f.at[band] += 1
@@ -5638,8 +5883,12 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
     if fresh.len() != 0 {
         f.pre_admit_prior_reads(mut cache, mut owner, mut wave, fresh.view_of())?
     }
+    let settled_blocked = pending_blocked.len() != 0
+    if settled_blocked {
+        flush_pending_blocked(mut f, mut cache, mut wave, frontier_fence(owner, wave), move pending_blocked)?
+    }
     if tasks.len() != 0 { return stopped_on_ring || f.has_ready_ring(band) }
-    let drained = false
+    let drained = settled_blocked
     while f.pop_ready_ring(band) is .Some(i) {
         let p = f.index.keys_view()[i]
         if wave.computed.contains(p) || f.todo[i].kind is .Dropped { continue }
@@ -5892,10 +6141,7 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
         }
         .Blocked(bytes) => {
             if spec { f.drop_speculative(wave, i)?; return }
-            f.record_blocked(cache, wave, p, blocked_provider)
-            let out = blood_core.Output { facet: .Diagnostics, answer: .Blocked(move bytes) }
-            let proposal = blood_core.Proposal { fence: frontier_fence(owner, wave), outputs: [out], evidence: .RunOnly(.UnknownReach) }
-            accept_task(mut cache, mut wave, p, move proposal)?
+            settle_blocked_claim(mut f, mut cache, mut wave, frontier_fence(owner, wave), p, blocked_provider, move bytes)?
         }
     }
 }
