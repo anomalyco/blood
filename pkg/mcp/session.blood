@@ -28,6 +28,18 @@ pub struct Session.Config {
     pub instructions: Option<str> = .None
     pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
     pub max_in_flight: u64 = DEFAULT_MAX_IN_FLIGHT
+    /// Soft cap on queued outbound messages before `log`, `log_call`, and `notify_progress` drop
+    /// and return `false`. Replies are never dropped; `list_changed` coalesces per `ListKind`.
+    pub max_outbound_messages: u64 = 256
+    /// Soft cap on queued outbound payload bytes before `log`, `log_call`, and `notify_progress`
+    /// drop and return `false`. Replies are never dropped; `list_changed` coalesces per `ListKind`.
+    pub max_outbound_bytes: u64 = 16_777_216
+    /// Maximum UTF-8 byte length of an inbound string JSON-RPC request `id`.
+    pub max_id_bytes: u64 = 1_024
+    /// Maximum UTF-8 byte length of an inbound string `_meta.progressToken`.
+    pub max_progress_token_bytes: u64 = 1_024
+    /// Maximum UTF-8 byte length of an inbound `*/list` `cursor`.
+    pub max_cursor_bytes: u64 = 65_536
     pub tool_changes: ChangePolicy = .Fixed
     pub resource_changes: ChangePolicy = .Fixed
     pub prompt_changes: ChangePolicy = .Fixed
@@ -200,6 +212,14 @@ pub struct Session {
     priv pending: Vec<PendingCall>
     priv cancelled: Vec<CancelledCall>
     priv outbound: Vec<Outbound>
+    priv outbound_bytes: u64 = 0
+    priv queued_list_changed: u8 = 0
+}
+
+priv fn require_positive(value: u64, name: str) fails { Error } {
+    if value == 0 {
+        fail Error { kind: .InvalidConfig, message: "$name must be greater than 0" }
+    }
 }
 
 /// Validates `config` and constructs a new `Session` in `Phase.Uninitialized`.
@@ -210,18 +230,19 @@ pub fn Session.new(move config: Session.Config, move catalog: Catalog) -> Sessio
     if config.server.version.is_empty() {
         fail Error { kind: .InvalidConfig, message: "server version must not be empty" }
     }
-    if config.max_message_bytes == 0 {
-        fail Error { kind: .InvalidConfig, message: "max_message_bytes must be greater than 0" }
-    }
+    require_positive(config.max_message_bytes, "max_message_bytes")?
     if config.max_message_bytes > jsonrpc.MAX_SAFE_PAYLOAD_BYTES {
         fail Error {
             kind: .InvalidConfig,
             message: "max_message_bytes exceeds jsonrpc.MAX_SAFE_PAYLOAD_BYTES",
         }
     }
-    if config.max_in_flight == 0 {
-        fail Error { kind: .InvalidConfig, message: "max_in_flight must be greater than 0" }
-    }
+    require_positive(config.max_in_flight, "max_in_flight")?
+    require_positive(config.max_outbound_messages, "max_outbound_messages")?
+    require_positive(config.max_outbound_bytes, "max_outbound_bytes")?
+    require_positive(config.max_id_bytes, "max_id_bytes")?
+    require_positive(config.max_progress_token_bytes, "max_progress_token_bytes")?
+    require_positive(config.max_cursor_bytes, "max_cursor_bytes")?
     validate_cache_policy(config.cache)?
     let log_level: Option<LogLevel> = match config.logging {
         .Disabled => .None,
@@ -337,6 +358,15 @@ pub fn Session.notify_list_changed(mut s: Session, kind: ListKind) -> bool {
     if !enabled || !(policy is .Notify) {
         return false
     }
+    let bit: u8 = match kind {
+        .Tools => 1u8,
+        .Resources => 2u8,
+        .Prompts => 4u8,
+    }
+    if (s.queued_list_changed & bit) != 0u8 {
+        return true
+    }
+    s.queued_list_changed = s.queued_list_changed | bit
     push_notification_no_params(mut s, method)
     true
 }
@@ -512,8 +542,10 @@ pub fn Session.notify_progress(mut s: Session, call: CallId, progress: Progress)
     ) else {
         return false
     }
+    if !try_push_notification(mut s, Outbound { kind: .CallNotification(call), bytes: move out }) {
+        return false
+    }
     s.pending[idx].last_progress = .Some(progress.progress)
-    s.outbound.push(Outbound { kind: .CallNotification(call), bytes: move out })
     true
 }
 
@@ -533,8 +565,7 @@ pub fn Session.log<T: std.Json>(
         return false
     }
     let .Some(out) = encode_log_notification<T>(level, logger, data) else { return false }
-    s.outbound.push(Outbound { kind: .Notification, bytes: move out })
-    true
+    try_push_notification(mut s, Outbound { kind: .Notification, bytes: move out })
 }
 
 /// Queues `notifications/message` scoped to an active in-flight `call`.
@@ -572,8 +603,7 @@ pub fn Session.log_call<T: std.Json>(
         return false
     }
     let .Some(out) = encode_log_notification<T>(level, logger, data) else { return false }
-    s.outbound.push(Outbound { kind: .CallNotification(call), bytes: move out })
-    true
+    try_push_notification(mut s, Outbound { kind: .CallNotification(call), bytes: move out })
 }
 
 priv fn encode_log_notification<T: std.Json>(
@@ -610,6 +640,8 @@ pub fn Session.has_outbound(s: Session) -> bool {
 
 /// Drains and returns all queued outbound messages in FIFO order.
 pub fn Session.take_outbound(mut s: Session) -> Vec<Outbound> {
+    s.outbound_bytes = 0
+    s.queued_list_changed = 0
     std.mem.replace<Vec<Outbound>>(mut s.outbound, [])
 }
 
@@ -703,6 +735,19 @@ priv fn handle_request(mut s: Session, move req: jsonrpc.Request) -> Option<Even
         )
         return .None
     }
+    if req.id is .Str(id_text) && id_text.len() > s.config.max_id_bytes {
+        if req.params is .Some(raw) {
+            if parse_params_object(raw) is .Ok(doc) && has_modern_protocol_version(doc.root()) {
+                s.saw_modern = true
+            }
+        }
+        push_immediate_error(
+            mut s,
+            jsonrpc.Id.null(),
+            jsonrpc.RpcError.invalid_request_msg("request id exceeds max_id_bytes"),
+        )
+        return .None
+    }
     if has_pending_rpc_id(s, req.id) {
         push_immediate_error(
             mut s,
@@ -736,7 +781,10 @@ priv fn handle_request_with_doc(
 ) -> Option<Event> {
     let (saw_modern, modern) = {
         let root = doc.root()
-        (has_modern_protocol_version(root), extract_modern_meta(root))
+        (
+            has_modern_protocol_version(root),
+            extract_modern_meta(root, s.config.max_progress_token_bytes),
+        )
     }
     if saw_modern {
         s.saw_modern = true
@@ -793,7 +841,7 @@ priv fn handle_legacy_request(
         return .None
     }
     let meta = match params_doc {
-        .Some(doc) => match extract_legacy_meta(doc.root()) {
+        .Some(doc) => match extract_legacy_meta(doc.root(), s.config.max_progress_token_bytes) {
             .Ok(m) => m,
             .Err(msg) => {
                 push_invalid_params(mut s, id, msg)
@@ -879,7 +927,7 @@ priv fn handle_discover(mut s: Session, id: jsonrpc.Id, caps: Capabilities, vers
     }
     body.push_byte('}')
     let out = build_versioned_result_frame(s, id, version, .Cacheable, body.into_str_lossy())
-    s.outbound.push(Outbound { kind: .ImmediateReply, bytes: move out })
+    push_outbound(mut s, Outbound { kind: .ImmediateReply, bytes: move out })
 }
 
 priv fn handle_initialize(mut s: Session, id: jsonrpc.Id, params_doc: Option<std.json.Doc>) {
@@ -1053,7 +1101,7 @@ priv fn handle_catalog_list(
         .Prompts => s.catalog.prompts_list_json,
     }
     let out = build_versioned_result_frame(s, id, version, .Cacheable, body)
-    s.outbound.push(Outbound { kind: .ImmediateReply, bytes: move out })
+    push_outbound(mut s, Outbound { kind: .ImmediateReply, bytes: move out })
     .None
 }
 
@@ -1227,12 +1275,18 @@ priv fn parse_params_object(raw: str) -> Result<std.json.Doc, str> {
     }
 }
 
-priv fn extract_progress_token(meta_node: std.json.DocNode) -> Result<Option<Progress.Token>, str> {
+priv fn extract_progress_token(
+    meta_node: std.json.DocNode,
+    max_bytes: u64,
+) -> Result<Option<Progress.Token>, str> {
     let .Some(tok_node) = meta_node.get("progressToken") else { return .Ok(.None) }
     if tok_node.as_i64() is .Some(n) {
         return .Ok(.Some(.Int(n)))
     }
     if tok_node.as_str() is .Some(text) {
+        if text.len() > max_bytes {
+            return .Err("_meta.progressToken exceeds max_progress_token_bytes")
+        }
         return .Ok(.Some(.Str(text)))
     }
     .Err("_meta.progressToken must be a string or integer")
@@ -1248,9 +1302,12 @@ priv fn compact_doc_object(node: std.json.DocNode, err_msg: str) -> Result<JsonO
     }
 }
 
-priv fn extract_legacy_meta(root: std.json.DocNode) -> Result<RequestMetadata, str> {
+priv fn extract_legacy_meta(
+    root: std.json.DocNode,
+    max_token_bytes: u64,
+) -> Result<RequestMetadata, str> {
     let .Some(meta_node) = root.get("_meta") else { return .Ok(RequestMetadata {}) }
-    let progress_token = match extract_progress_token(meta_node) {
+    let progress_token = match extract_progress_token(meta_node, max_token_bytes) {
         .Ok(tok) => tok,
         .Err(msg) => return .Err(msg),
     }
@@ -1269,6 +1326,7 @@ priv fn has_modern_protocol_version(root: std.json.DocNode) -> bool {
 
 priv fn extract_modern_meta(
     root: std.json.DocNode,
+    max_token_bytes: u64,
 ) -> Option<Result<(Version, RequestMetadata), MetaError>> {
     let .Some(meta_node) = root.get("_meta") else { return .None }
     let .Some(proto_node) = meta_node.get(META_PROTOCOL_VERSION) else { return .None }
@@ -1309,7 +1367,7 @@ priv fn extract_modern_meta(
         }
         .None => .None,
     }
-    let progress_token = match extract_progress_token(meta_node) {
+    let progress_token = match extract_progress_token(meta_node, max_token_bytes) {
         .Ok(tok) => tok,
         .Err(msg) => return .Some(.Err(.InvalidParams(msg))),
     }
@@ -1343,6 +1401,10 @@ priv fn parse_list_cursor(
         .Some(node) => {
             let .Some(text) = node.as_str() else {
                 push_invalid_params(mut s, id, "cursor must be a string")
+                return .None
+            }
+            if text.len() > s.config.max_cursor_bytes {
+                push_invalid_params(mut s, id, "cursor exceeds max_cursor_bytes")
                 return .None
             }
             .Some(.Some(text))
@@ -1476,7 +1538,7 @@ priv fn push_result_json(
     result_json: str,
 ) {
     let out = build_result_frame(id, result_json)
-    s.outbound.push(Outbound { kind, bytes: move out })
+    push_outbound(mut s, Outbound { kind, bytes: move out })
 }
 
 priv fn validate_cache_policy(policy: CachePolicy) fails { Error } {
@@ -1571,13 +1633,13 @@ priv fn push_pending_result(
     let out = build_versioned_result_frame(
         s, call.rpc_id, call.version, caching, result_json, extra_meta, cache_override,
     )
-    s.outbound.push(Outbound { kind: .Reply(call.id), bytes: move out })
+    push_outbound(mut s, Outbound { kind: .Reply(call.id), bytes: move out })
 }
 
 priv fn push_pending_error(mut s: Session, call: PendingCall, error: jsonrpc.RpcError) {
     let out = std.bytes.Bytes.new()
     jsonrpc.encode_error_into(call.rpc_id, error, mut out)
-    s.outbound.push(Outbound { kind: .Reply(call.id), bytes: move out })
+    push_outbound(mut s, Outbound { kind: .Reply(call.id), bytes: move out })
 }
 
 priv fn push_immediate_error(mut s: Session, id: jsonrpc.Id, error: jsonrpc.RpcError) {
@@ -1590,15 +1652,31 @@ priv fn push_immediate_error(mut s: Session, id: jsonrpc.Id, error: jsonrpc.RpcE
     } else {
         jsonrpc.encode_error_into(id, error, mut out)
     }
-    s.outbound.push(Outbound { kind: .ImmediateReply, bytes: move out })
+    push_outbound(mut s, Outbound { kind: .ImmediateReply, bytes: move out })
 }
 
 priv fn push_invalid_params(mut s: Session, id: jsonrpc.Id, move message: str) {
     push_immediate_error(mut s, id, jsonrpc.RpcError.invalid_params(move message))
 }
 
+priv fn push_outbound(mut s: Session, move frame: Outbound) {
+    s.outbound_bytes = s.outbound_bytes.saturating_add(frame.bytes.len())
+    s.outbound.push(move frame)
+}
+
+priv fn try_push_notification(mut s: Session, move frame: Outbound) -> bool {
+    if s.outbound.len() >= s.config.max_outbound_messages {
+        return false
+    }
+    if frame.bytes.len() > s.config.max_outbound_bytes.saturating_sub(s.outbound_bytes) {
+        return false
+    }
+    push_outbound(mut s, move frame)
+    true
+}
+
 priv fn push_notification_no_params(mut s: Session, method: str) {
     let out = std.bytes.Bytes.new()
     jsonrpc.encode_notification_no_params_into(method, mut out)
-    s.outbound.push(Outbound { kind: .Notification, bytes: move out })
+    push_outbound(mut s, Outbound { kind: .Notification, bytes: move out })
 }

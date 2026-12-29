@@ -74,9 +74,14 @@ mutable local state, and `std.mem.Arena`.
   input validation, and output conformance. `LineFramer` strips a trailing `\r`, skips blank lines,
   flushes a non-empty
   final line at EOF, and discards overlong lines in O(1) memory until `\n`.
-- **Single size limit:** `mcp.stdio.Runner` reads `session.max_message_bytes()` (default 4 MiB)
-  as the single source of truth for inbound line length. `mcp.stdio.Config` only sets
-  `read_chunk_bytes` (default 64 KiB).
+- **Limits & outbound backpressure:** `mcp.stdio.Runner` reads `session.max_message_bytes()`
+  (default 16 MiB, matching `jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES`) as the single source of truth for
+  inbound line length; `mcp.stdio.Config` only sets `read_chunk_bytes` (default 64 KiB).
+  `Session.Config` also bounds `max_id_bytes` (1 KiB), `max_progress_token_bytes` (1 KiB),
+  `max_cursor_bytes` (64 KiB), `max_outbound_messages` (256), and `max_outbound_bytes` (16 MiB);
+  `0` fails `Session.new` with `InvalidConfig`. When the outbound queue is full, `log`, `log_call`,
+  and `notify_progress` drop and return `false`, `list_changed` coalesces to one pending frame per
+  `ListKind`, and replies are never dropped (bounded by `max_in_flight`, default 64).
 
 ## Broken pipes and stderr
 
