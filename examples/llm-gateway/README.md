@@ -26,7 +26,7 @@ From a checkout with `blood` on `PATH` (outside the root `workspace.blood`):
 
 ```sh
 cd examples/llm-gateway
-./build.sh
+blood-dev build-example llm-gateway
 ./run.sh --streams 64 --duration-ms 3000 --interval-ms 500   # smoke test, about 3 seconds
 ./run.sh                                                     # full test, about 65 seconds
 ```
