@@ -4,11 +4,11 @@
 > **Blood's cryptography and TLS are early pre-alpha and unaudited. Do not use them in
 > production.** APIs will change.
 >
-> SCRAM-SHA-256 authentication uses `std.crypto` even without TLS. The pg client uses TLS 1.3
+> SCRAM-SHA-256 authentication requires `crypto.Crypto` (plus `std.crypto.sha256` and `std.crypto.ct_eq`) even without TLS. The pg client uses TLS 1.3
 > via `pkg/tls/io` and [Blood's TLS 1.3 implementation](../tls/README.md) for optional
 > `SSLRequest` upgrades. See the [security policy](../../.github/SECURITY.md).
 
-PostgreSQL v3.0 wire-protocol client (`namespace pg`). Depends on `std`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`SSLRequest`) upgrades. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`.
+PostgreSQL v3.0 wire-protocol client (`namespace pg`). Depends on `std`, `pkg/crypto`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`SSLRequest`) upgrades. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`, and SCRAM-SHA-256 key derivation and HMAC flow through `crypto.Crypto` (callers explicitly `provide` a backend such as `crypto.Unaudited` or `crypto.openssl.Live`).
 
 ## Modules
 
@@ -16,7 +16,7 @@ PostgreSQL v3.0 wire-protocol client (`namespace pg`). Depends on `std`, `pkg/tl
 - `error.blood` — `ServerError` (parsed from `ErrorResponse` / `NoticeResponse`, preferring non-localized `'V'` severity over `'S'`) with SQLSTATE helpers (`is_unique`, `is_foreign_key`, `is_not_null`, `is_check`, `is_serialization_failure`, `is_deadlock`, `is_invalid_password`) and `Error`.
 - `config.blood` — `SslMode`, `PrepareMode`, `Config` (including startup `application_name` and `options`, `std.Show` always redacting `password` as `"<REDACTED>"`, plus `max_queued_notifications` and `max_queued_notices` defaulting to `1024`), and `Config.from_url` for `postgres://` / `postgresql://` URIs.
 - `wire.blood` — bounds-checked frontend encoders (`StartupParams` / `encode_startup`, `encode_ssl_request`, `encode_password`, `encode_sasl_initial_response`, `encode_sasl_response`, `encode_query`, `encode_parse`, `encode_bind`, `encode_bind_params`, `encode_describe`, `encode_execute`, `encode_close`, `encode_sync`, `encode_flush`, `encode_copy_data`, `encode_copy_done`, `encode_copy_fail`, `encode_terminate`), `decode_backend`, and `parse_command_tag_rows`. Rejects frame lengths `< 4` or `> 64 MiB` and embedded NUL bytes in C-string fields.
-- `scram.blood` — RFC 5802 / RFC 7677 `SCRAM-SHA-256` client state machine (`ScramClient`) over `std.crypto.{HmacSha256, hmac_sha256, sha256, ct_eq}` and `std.enc`. Verifies strict server-nonce extension and compares `ServerSignature` in constant time.
+- `scram.blood` — RFC 5802 / RFC 7677 `SCRAM-SHA-256` client state machine (`ScramClient`) over `crypto.Crypto` (`crypto.pbkdf2.sha256_into`, `crypto.hmac.sha256`), `std.crypto.{sha256, ct_eq}`, and `std.enc`. Verifies strict server-nonce extension and compares `ServerSignature` in constant time.
 - `codec.blood` — text-format codecs for `bool`, `i16`/`i32`/`i64`, `f32`/`f64`, `bytea` (hex `\x...` encoding; hex `\x...` and legacy octal/text decoding via `decode_bytea_text`), 1-D `int8[]`, and 1-D `text[]` (distinguishing unquoted `NULL` from quoted `"NULL"`; both array decoders accept optional explicit 1-D dimension bounds `[lb:ub]=` / `[n]=`, validated with the lower bound discarded).
 - `types.blood` — rich PostgreSQL value wrappers and codecs: `Jsonb` (strict RFC 8259 validation via `std.json.Cursor`, plus version-`1` binary encode/decode), `decode_uuid` and `Param.uuid` over `std.Uuid` (accepts canonical `8-4-4-4-12` and 32-hex input in either case), `Timestamptz` (overflow-safe Unix microseconds with `std.time.Timestamp` conversion, RFC 3339 and PostgreSQL text offsets), `Date` (`i32` Unix epoch days, calendar-checked `YYYY-MM-DD`), `Numeric` (exact validated canonical decimal string with `NaN`/`Infinity`, no `f64` loss), `Bytea`, `IntArray`, `TextArray`, and `Range<T>` (over `std.Bound<T>`) (`decode_range_raw`, `encode_range_raw`, `decode_range`, `encode_range`).
 - `transport.blood` — linear `TcpTransport` over `std.os.Fd` / `std.sys.Net`, internal `PlainTransport` (non-blocking plain TCP with a lazily opened `std.sys.Poller`), internal `TlsTransport` wrapping `tls.io.Stream` + `std.sys.Poller` for non-blocking TLS 1.3 handshake/I/O, and `dial_tcp` (IPv4 TCP; `dial_tcp` currently connects to IPv4 addresses only).

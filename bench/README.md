@@ -34,7 +34,7 @@ blood-dev bench-run --check-rivals bench/out/rivals.lock
 blood-dev bench-run --check-rivals --suite bsed,bsort,bdu,bhash bench/out/rivals.lock
 
 # Attach separate 1-shot untimed libcnt.so counters (Linux, cli-suite only)
-sh tools/prof/build.sh
+blood-dev build-prof
 blood-dev bench-run --suite bhash --runs 10 --collect-counters --out bench/out/bhash.json
 
 # Compare against a baseline report

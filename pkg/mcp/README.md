@@ -43,7 +43,9 @@ mutable local state, and `std.mem.Arena`.
   shared caches to reuse responses across authorization contexts). `tools/call` and `prompts/get`
   are uncached.
 - **Primitives:** tools (`inputSchema`, `outputSchema`, `structuredContent`, `Tool.Annotations`,
-  `isError`, `_meta` on `Tool` and `Tool.Result`), resources (static or dynamic, with per-item
+  `isError`, `_meta` on `Tool` and `Tool.Result`, `Tool.Visibility` for unlisted callable tools,
+  and optional `Catalog.Spec.tools_page_size` pagination), resources (static or dynamic, with
+  per-item
   `_meta` on `Resource.Contents` including embedded `Content.Resource`), static URI templates,
   prompts (static or dynamic, with `Vec<(str, str)>` arguments to avoid unseeded map HashDoS), and
   cursor-based `Page<T>` (static `*/list` requests reject any `cursor` with `-32602`). On modern
@@ -74,9 +76,14 @@ mutable local state, and `std.mem.Arena`.
   input validation, and output conformance. `LineFramer` strips a trailing `\r`, skips blank lines,
   flushes a non-empty
   final line at EOF, and discards overlong lines in O(1) memory until `\n`.
-- **Single size limit:** `mcp.stdio.Runner` reads `session.max_message_bytes()` (default 4 MiB)
-  as the single source of truth for inbound line length. `mcp.stdio.Config` only sets
-  `read_chunk_bytes` (default 64 KiB).
+- **Limits & outbound backpressure:** `mcp.stdio.Runner` reads `session.max_message_bytes()`
+  (default 16 MiB, matching `jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES`) as the single source of truth for
+  inbound line length; `mcp.stdio.Config` only sets `read_chunk_bytes` (default 64 KiB).
+  `Session.Config` also bounds `max_id_bytes` (1 KiB), `max_progress_token_bytes` (1 KiB),
+  `max_cursor_bytes` (64 KiB), `max_outbound_messages` (256), and `max_outbound_bytes` (16 MiB);
+  `0` fails `Session.new` with `InvalidConfig`. When the outbound queue is full, `log`, `log_call`,
+  and `notify_progress` drop and return `false`, `list_changed` coalesces to one pending frame per
+  `ListKind`, and replies are never dropped (bounded by `max_in_flight`, default 64).
 
 ## Broken pipes and stderr
 
@@ -92,6 +99,29 @@ thread that calls `mcp.stdio.pump_stdin(sink)` and then `std.sync.Sink.release(m
 coalesce and are not dropped when the inbox is full). Note that `read_in_max` blocks and retries
 `EINTR` and `std.sys.Thread` has no `detach`, so joining the reader thread waits for stdin EOF if
 the client keeps stdin open.
+
+## Design decisions and trade-offs
+
+- **Sans-I/O, event-yielding core (`caps: []`):** `Session` returns typed `Event` values instead of
+  taking trait callbacks, so handlers keep arbitrary `needs`, `fails`, and mutable state, and can
+  answer or cancel calls asynchronously. The trade-off is that callers drive flushing (or use
+  `mcp.stdio.Runner`).
+- **Dual-era, no deprecated transports or features:** supports `2025-06-18`, `2025-11-25`, and
+  `2026-07-28`. Excludes deprecated HTTP+SSE, JSON-RPC batching, `2025-11-25` experimental core
+  tasks, `sampling`, and `roots` (deprecated in `2026-07-28`, SEP-2577).
+- **Extension-agnostic core:** extensions (such as Events, Tasks, Skills, and Apps) live outside
+  `pkg/mcp` and compose over `Session.Config.extensions`, `UnhandledRequestPolicy.Forward` +
+  `Event.Request`, `Session.reply_raw` (with open `result_type`), `Session.notify_call`, and
+  lossless `_meta` / `client_capabilities`.
+- **Duplicate JSON keys:** follows `std.json` (last-key-wins for `DocNode.get`, `Value.get_view`,
+  and `prompts/get` `arguments`), while `pkg/jsonrpc` rejects duplicate envelope fields and
+  `@derive(std.Json)` rejects duplicate struct fields. Raw `JsonObject`/`JsonValue`/`Schema` bytes
+  are not rewritten on the hot path.
+- **JSON nesting depth (128):** follows `std.json.MAX_DEPTH` (128) without adding a separate
+  MCP-level wrapper headroom limit; `Schema`, `JsonObject`, and `JsonValue` validate standalone, and
+  `pkg/jsonrpc` fails closed with `-32603` if a wrapped result exceeds 128 levels.
+- **No JSON Schema validator in core:** `Schema` checks strict JSON syntax and top-level
+  `"type": "object"` only; callers own dialect validation and input/output conformance.
 
 ## Minimal stdio example
 
