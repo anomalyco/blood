@@ -1,0 +1,481 @@
+/// Deterministic regression tests for `TxMode.ReadOnly` routing onto WAL reader connections.
+namespace sql.sqlite
+
+/// Send one latch signal without failing when the channel already holds a token or is closed.
+priv fn signal_latch(ch: std.sync.Channel<u8>) {
+    let _ = std.sync.Channel.try_send<u8>(ch, 1)
+}
+
+/// Wait for one latch signal, returning `false` if the channel closed first.
+priv fn wait_latch(ch: std.sync.Channel<u8>) -> bool {
+    (try std.sync.Channel.recv<u8>(ch)) is .Ok
+}
+
+/// Read `SELECT count(*) FROM items` inside `tx` with an optional prepared-statement cache ID.
+priv fn count_items_in(
+    tx_id: u64,
+    stmt_id: u64,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    match sql.Db.run(.In(tx_id), .Query, "SELECT count(*) FROM items", [], stmt_id)? {
+        .Rows { rows } => decode_scalar_i64_rows(rows)?,
+        .Exec => fail .Internal,
+    }
+}
+
+/// Read `SELECT count(*) FROM items` inside a nested managed savepoint.
+priv fn count_items_in_savepoint() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.savepoint() {
+        sql.scalar<i64>("SELECT count(*) FROM items", [])?
+    }?
+}
+
+/// Open a `ReadOnly` tx, read before and after the writer commits, and coordinate via latches.
+priv fn run_overlapping_reader(
+    ro_started: std.sync.Channel<u8>,
+    writer_done: std.sync.Channel<u8>,
+) -> (i64, i64) needs { sql.Db } fails { sql.Error } {
+    defer signal_latch(ro_started)
+    sql.tx_with(.ReadOnly, { mut tx: sql.Tx =>
+        let before = count_items_in(tx.id(), 42)?
+        signal_latch(ro_started)
+        if !wait_latch(writer_done) { fail sql.Error.Connection }
+        let after = count_items_in(tx.id(), 42)?
+        (before, after)
+    })?
+}
+
+/// Wait for the first reader tx, open a write tx, let a second reader tx overlap, then commit.
+priv fn run_overlapping_writer(
+    ro_started: std.sync.Channel<u8>,
+    writer_open: std.sync.Channel<u8>,
+    ro2_done: std.sync.Channel<u8>,
+    writer_done: std.sync.Channel<u8>,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    defer signal_latch(writer_done)
+    defer signal_latch(writer_open)
+    if !wait_latch(ro_started) { fail sql.Error.Connection }
+    sql.tx_write({ mut tx: sql.Tx =>
+        let ins = sql.Db.run(
+            .In(tx.id()),
+            .Exec,
+            "INSERT INTO items(name) VALUES ('two')",
+            [],
+            0,
+        )?
+        let changed = match ins {
+            .Exec { changes } => changes,
+            .Rows => fail sql.Error.Internal,
+        }
+        let own = count_items_in(tx.id(), 42)?
+        signal_latch(writer_open)
+        if !wait_latch(ro2_done) { fail sql.Error.Connection }
+        changed + own
+    })?
+}
+
+/// Wait for the writer tx to be open and uncommitted, then run a second `ReadOnly` tx.
+priv fn run_second_reader(
+    writer_open: std.sync.Channel<u8>,
+    ro2_done: std.sync.Channel<u8>,
+) -> i64 needs { sql.Db } fails { sql.Error } {
+    defer signal_latch(ro2_done)
+    if !wait_latch(writer_open) { fail sql.Error.Connection }
+    sql.tx_with(.ReadOnly, { mut tx: sql.Tx =>
+        count_items_in(tx.id(), 42)?
+    })?
+}
+
+/// Read `SELECT count(*) FROM items` on `pool` inside `tx_id`.
+priv fn pool_count_items(
+    pool: Pool,
+    tx_id: u64,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let rows = pool_rows_at(pool, .In(tx_id), .Query, "SELECT count(*) FROM items", [], 42)?
+    decode_scalar_i64_rows(rows)?
+}
+
+/// Verify the sole idle reader is present and not left inside a transaction.
+priv fn assert_idle_reader_clean(pool: Pool) needs { std.sys.Fs, std.test.Asserts } {
+    assert pool_reader_count(pool) == 1
+    match move std.sync.Channel.recv_timeout<Conn>(pool.readers, 0) {
+        .Ok(conn) => {
+            assert !conn.db.is_in_transaction()
+            assert !conn.db.is_poisoned()
+            release_reader(pool, move conn, false)
+        }
+        .Err => assert false,
+    }
+}
+
+@timeout(ms: 10_000)
+test "TxMode.ReadOnly overlaps writer tx and sibling reader tx with WAL snapshot isolation" {
+    if !supports_wal_readers() { return }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-ro-overlap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "overlap.db")
+
+        provide { Open(db_path, .{}) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('one')", [])?
+        }
+
+        // Short busy_ms keeps any accidental writer serialization failing fast with Busy.
+        provide { Open(db_path, readers: 2, busy_ms: 300) } {
+            let ro_started = std.sync.Channel.new<u8>(1)
+            defer std.sync.Channel.release<u8>(move ro_started)
+            let writer_open = std.sync.Channel.new<u8>(1)
+            defer std.sync.Channel.release<u8>(move writer_open)
+            let ro2_done = std.sync.Channel.new<u8>(1)
+            defer std.sync.Channel.release<u8>(move ro2_done)
+            let writer_done = std.sync.Channel.new<u8>(1)
+            defer std.sync.Channel.release<u8>(move writer_done)
+
+            let r1_res: Result<(i64, i64), sql.Error> = .Err(.Internal)
+            let w_res: Result<i64, sql.Error> = .Err(.Internal)
+            let r2_res: Result<i64, sql.Error> = .Err(.Internal)
+            scope {
+                let r1 = fork { try run_overlapping_reader(ro_started, writer_done) }
+                let w = fork {
+                    try run_overlapping_writer(ro_started, writer_open, ro2_done, writer_done)
+                }
+                let r2 = fork { try run_second_reader(writer_open, ro2_done) }
+                r1_res = r1.join_ok()
+                w_res = w.join_ok()
+                r2_res = r2.join_ok()
+            }
+            let (before, after) = r1_res?
+            assert before == 1
+            assert after == 1
+            assert w_res? == 3
+            assert r2_res? == 1
+
+            // A fresh ReadOnly transaction started after commit observes the committed row.
+            let fresh = sql.tx_with(.ReadOnly, { mut tx: sql.Tx =>
+                count_items_in(tx.id(), 42)?
+            })?
+            assert fresh == 2
+        }
+    }
+}
+
+@timeout(ms: 10_000)
+test "TxMode.ReadOnly rejects writes, supports savepoints, backpressures, and cleans up" {
+    if !supports_wal_readers() { return }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-ro-life")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "life.db")
+
+        provide { Open(db_path, .{}) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+            let _ = sql.exec("INSERT INTO items(name) VALUES ('one')", [])?
+        }
+
+        {
+            let p = pool_open(db_path, 1, 80)?
+            defer pool_close(move p)
+            assert pool_reader_count(p) == 1
+
+            let r1 = pool_begin(p, .ReadOnly)?
+            // Exhausted reader pool fails Busy instead of falling back to the idle writer.
+            assert err_of(try pool_begin(p, .ReadOnly)) == .Some(.Busy)
+            assert err_of(try pool_rows_at(p, .Auto, .Query, "SELECT 1", [], 0)) == .Some(.Busy)
+
+            // Pre-wait cancellation: an already-cancelled scope hitting the exhausted reader pool
+            // fails Connection immediately instead of waiting or falling back to the writer.
+            let cancel_err: Option<sql.Error> = .None
+            scope {
+                let token = std.tasks.scope_token()
+                token.cancel()
+                let waiter = fork { err_of(try pool_begin(p, .ReadOnly)) }
+                cancel_err = waiter.join_ok()
+            }
+            assert cancel_err == .Some(.Connection)
+            assert !std.sync.Channel.is_closed<Conn>(p.readers)
+
+            // Auto-commit write commits while r1 stays open; r1 keeps its pinned snapshot.
+            let ins = pool_changes_at(
+                p,
+                .Auto,
+                .Exec,
+                "INSERT INTO items(name) VALUES ('two')",
+                [],
+                0,
+            )?
+            assert ins == 1
+            assert pool_count_items(p, r1)? == 1
+
+            // export_bytes uses the idle writer while r1 stays open and exports committed state;
+            // on OpenBytes (no WAL readers), ReadOnly falls back to the writer and blocks export.
+            let exported = pool_export_bytes(p)?
+            provide { OpenBytes(move exported, busy_ms: 50) } {
+                assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 2
+                let mem_ro = sql.Db.begin(.ReadOnly)?
+                assert err_of(try Sqlite.export_bytes()) == .Some(.Transaction)
+                sql.Db.commit(mem_ro)?
+            }
+            assert pool_count_items(p, r1)? == 1
+
+            // Empty and query batches work inside r1 without retiring it.
+            assert pool_run_batch(p, .In(r1), [])?.len() == 0
+            let batch = pool_run_batch(p, .In(r1), [
+                sql.BatchOp {
+                    kind: .Query,
+                    sql: "SELECT count(*) FROM items",
+                    params: [],
+                    stmt_id: 42,
+                },
+            ])?
+            assert batch.len() == 1
+            assert batch[0] is .Rows { rows } && decode_scalar_i64_rows(rows)? == 1
+
+            // DML and DDL fail cleanly with Transaction and leave r1 open and unpoisoned.
+            for stmt in [
+                "INSERT INTO items(name) VALUES ('nope')",
+                "UPDATE items SET name = 'nope'",
+                "DELETE FROM items",
+                "CREATE TABLE nope(id INTEGER)",
+            ] {
+                let got = err_of(try pool_changes_at(p, .In(r1), .Exec, stmt, [], 0))
+                assert got == .Some(.Transaction)
+            }
+            assert pool_count_items(p, r1)? == 1
+
+            // Savepoints (including ROLLBACK TO and RELEASE) work inside a reader transaction.
+            let _ = pool_changes_at(p, .In(r1), .Exec, "SAVEPOINT sp_ro", [], 0)?
+            let _ = pool_changes_at(p, .In(r1), .Exec, "ROLLBACK TO SAVEPOINT sp_ro", [], 0)?
+            let _ = pool_changes_at(p, .In(r1), .Exec, "RELEASE SAVEPOINT sp_ro", [], 0)?
+            assert pool_count_items(p, r1)? == 1
+
+            // Rollback retires r1 and returns a clean reader to the pool.
+            pool_rollback(p, r1)?
+            assert err_of(try pool_commit(p, r1)) == .Some(.Transaction)
+            assert err_of(try pool_rollback(p, r1)) == .Some(.Transaction)
+            assert err_of(try pool_count_items(p, r1)) == .Some(.Transaction)
+            assert_idle_reader_clean(p)
+
+            // Explicit COMMIT and ROLLBACK inside a reader tx retire the tx_id immediately.
+            for end_sql in ["COMMIT", "ROLLBACK"] {
+                let rid = pool_begin(p, .ReadOnly)?
+                let _ = pool_changes_at(p, .In(rid), .Exec, end_sql, [], 0)?
+                assert err_of(try pool_commit(p, rid)) == .Some(.Transaction)
+                assert_idle_reader_clean(p)
+            }
+
+            // Opening a ReadOnly tx on the same job does not clobber the writer tx's active_owner.
+            let wid = pool_begin(p, .Immediate)?
+            let _ = pool_changes_at(
+                p,
+                .In(wid),
+                .Exec,
+                "INSERT INTO items(name) VALUES ('three')",
+                [],
+                0,
+            )?
+            let rid_same = pool_begin(p, .ReadOnly)?
+            assert pool_last_insert_rowid(p)? == 3
+            assert pool_changes(p)? == 1
+            assert err_of(try pool_export_bytes(p)) == .Some(.Transaction)
+            assert pool_count_items(p, rid_same)? == 2
+            pool_commit(p, rid_same)?
+            pool_commit(p, wid)?
+
+            // Leave an uncommitted ReadOnly tx open and verify pool_close drains it cleanly.
+            let _leaked = pool_begin(p, .ReadOnly)?
+        }
+
+        // Managed InTx savepoint and body failure in sql.tx_with(.ReadOnly) both release the
+        // sole reader cleanly, and reopening after pool_close allows a TRUNCATE checkpoint.
+        provide { Open(db_path, readers: 1, busy_ms: 80) } {
+            let sp_count = sql.tx_with(.ReadOnly, { mut tx: sql.Tx =>
+                provide { sql.InTx(tx.id()) } {
+                    count_items_in_savepoint()?
+                }
+            })?
+            assert sp_count == 3
+
+            let failed: Result<i64, sql.Error> = try sql.tx_with(.ReadOnly, { mut tx: sql.Tx =>
+                let _ = count_items_in(tx.id(), 42)?
+                fail sql.Error.NotFound
+            })
+            assert err_of(failed) == .Some(.NotFound)
+
+            // Sole reader is immediately reusable for a new ReadOnly tx after the failed body.
+            let after_fail = sql.tx_with(.ReadOnly, { mut tx: sql.Tx =>
+                count_items_in(tx.id(), 42)?
+            })?
+            assert after_fail == 3
+        }
+
+        provide { Open(db_path, .{}) } {
+            assert sql.scalar<i64>("SELECT count(*) FROM items", [])? == 3
+            let status = Sqlite.wal_checkpoint_mode(.Truncate)?
+            assert status.busy == 0
+        }
+    }
+}
+
+test "TxMode.ReadOnly falls back to writer when no WAL reader is live" {
+    provide { std.sys.Clock.Fixed } {
+        provide { MemoryWith(busy_ms: 50) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY)")?
+            let _ = sql.exec("INSERT INTO items VALUES (1)", [])?
+            let ro = sql.Db.begin(.ReadOnly)?
+            assert err_of(try sql.Db.begin(.Immediate)) == .Some(.Busy)
+            assert count_items_in(ro, 0)? == 1
+            sql.Db.commit(ro)?
+        }
+    }
+    if !supports_wal_readers() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-ro-zero")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "zero.db")
+
+        provide { Open(db_path, readers: 0, busy_ms: 50) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY)")?
+            let _ = sql.exec("INSERT INTO items VALUES (1)", [])?
+            let ro = sql.Db.begin(.ReadOnly)?
+            assert err_of(try sql.Db.begin(.Immediate)) == .Some(.Busy)
+            assert count_items_in(ro, 0)? == 1
+            sql.Db.commit(ro)?
+        }
+
+        // Closed reader channel (all reader slots dropped) falls back to the writer.
+        let p = pool_open(db_path, 1, 50)?
+        defer pool_close(move p)
+        match move try_acquire_reader(p)? {
+            .Some(conn) => {
+                conn_close(move conn)
+                drop_reader_slot(p)
+            }
+            .None => assert false,
+        }
+        assert pool_reader_count(p) == 0
+        let ro = pool_begin(p, .ReadOnly)?
+        assert err_of(try pool_begin(p, .Immediate)) == .Some(.Busy)
+        assert pool_count_items(p, ro)? == 1
+        pool_commit(p, ro)?
+    }
+}
+
+@timeout(ms: 10_000)
+test "TxMode.ReadOnly handles in-flight rollback, poisoned reader replacement, and pool poison" {
+    assert_portable<ReaderTxTable>()
+    assert_portable<CheckedOutTx>()
+    if !supports_wal_readers() { return }
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Clock.Fixed,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("sql-sqlite-ro-poison")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "poison.db")
+
+        provide { Open(db_path, .{}) } {
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY)")?
+            let _ = sql.exec("INSERT INTO items VALUES (1)", [])?
+        }
+
+        let p = pool_open(db_path, 1, 30_000)?
+        defer pool_close(move p)
+
+        // While a reader tx is InFlight, concurrent run/commit fail Busy and rollback marks
+        // RollbackPending so restoring the handle retires, rolls back, and returns it cleanly.
+        let r1 = pool_begin(p, .ReadOnly)?
+        let conn1 = match move take_reader_tx(p, r1, .Step) {
+            .Found { conn, .. } => move conn,
+            .InFlight | .Missing => {
+                assert false
+                return
+            }
+        }
+        assert err_of(try pool_count_items(p, r1)) == .Some(.Busy)
+        assert err_of(try pool_commit(p, r1)) == .Some(.Busy)
+        assert err_of(try pool_rollback(p, r1)) == .Some(.Busy)
+        restore_reader_tx(p, r1, move conn1, .Healthy)
+        assert std.sync.Atomic.load(p.reader_tx_count, .Acquire) == 0
+        assert err_of(try pool_commit(p, r1)) == .Some(.Transaction)
+        assert_idle_reader_clean(p)
+
+        // Latching a reader tx as poisoned fails run/commit with Transaction and keeps the slot
+        // until rollback closes and replaces the reader with a fresh healthy handle.
+        let r2 = pool_begin(p, .ReadOnly)?
+        let conn2 = match move take_reader_tx(p, r2, .Step) {
+            .Found { conn, .. } => move conn,
+            .InFlight | .Missing => {
+                assert false
+                return
+            }
+        }
+        restore_reader_tx(p, r2, move conn2, .Poisoned)
+        assert err_of(try pool_count_items(p, r2)) == .Some(.Transaction)
+        assert err_of(try pool_commit(p, r2)) == .Some(.Transaction)
+        pool_rollback(p, r2)?
+        assert !is_poisoned(p)
+        assert_idle_reader_clean(p)
+
+        // Pool-wide poison closes the reader channel, wakes a waiting ReadOnly begin with
+        // Transaction well before the 30 s busy_ms, fails an already-open reader tx closed, and
+        // drops its slot on rollback.
+        let r3 = pool_begin(p, .ReadOnly)?
+        let started = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release<u8>(move started)
+        let done = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release<u8>(move done)
+        let waiter_err: Option<sql.Error> = .None
+        let readers_closed = false
+        let finished_promptly = false
+        scope {
+            let token = std.tasks.scope_token()
+            let waiter = fork {
+                signal_latch(started)
+                let err = err_of(try pool_begin(p, .ReadOnly))
+                signal_latch(done)
+                err
+            }
+            assert wait_latch(started)
+            mark_poisoned(p)
+            readers_closed = std.sync.Channel.is_closed<Conn>(p.readers)
+            finished_promptly = std.sync.Channel.recv_timeout<u8>(done, 5_000 * NS_PER_MS) is .Ok
+            if !finished_promptly { token.cancel() }
+            waiter_err = waiter.join_ok()
+        }
+        assert readers_closed
+        assert finished_promptly
+        assert waiter_err == .Some(.Transaction)
+        assert err_of(try pool_count_items(p, r3)) == .Some(.Transaction)
+        assert err_of(try pool_commit(p, r3)) == .Some(.Transaction)
+        pool_rollback(p, r3)?
+        assert pool_reader_count(p) == 0
+
+        // Publishing a reader tx after pool poisoning (e.g. poisoned during BEGIN) fails closed
+        // and drops the reader slot without incrementing reader_tx_count.
+        let p2 = pool_open(db_path, 1, 80)?
+        defer pool_close(move p2)
+        let rconn = match move try_acquire_reader(p2)? {
+            .Some(c) => move c,
+            .None => {
+                assert false
+                return
+            }
+        }
+        mark_poisoned(p2)
+        assert err_of(try insert_reader_tx(p2, 99, move rconn)) == .Some(.Transaction)
+        assert std.sync.Atomic.load(p2.reader_tx_count, .Acquire) == 0
+        assert pool_reader_count(p2) == 0
+    }
+}

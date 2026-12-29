@@ -1,0 +1,422 @@
+/// Active read-only WAL transaction registry and unified transaction-origin dispatch for `Pool`.
+///
+/// `Pool.reader_txs` is a strict leaf mutex: callers never hold it across SQL execution,
+/// `std.sys.Fs`, `std.sys.Clock`, channel waits, or `Pool.writer`/`Pool.active` acquisition.
+namespace sql.sqlite
+
+/// Health state recorded when returning or closing an active transaction connection.
+@derive(Copy, Eq)
+priv enum TxHealth {
+    Healthy,
+    Poisoned,
+}
+
+/// Origin of a checked-out transaction connection, determining how its slot and handle return.
+@derive(Copy, Eq)
+priv enum TxOrigin {
+    Writer(ForeignKeysLease),
+    Reader,
+}
+
+/// Unified checked-out transaction handle shared by writer and WAL reader transactions.
+priv linear struct CheckedOutTx {
+    priv id: u64,
+    priv conn: Conn,
+    priv poisoned: bool,
+    priv origin: TxOrigin,
+}
+
+/// Whether a reader-transaction lookup is for a normal step/commit or a rollback teardown.
+@derive(Copy, Eq)
+priv enum ReaderTxTakeMode {
+    Step,
+    Rollback,
+}
+
+/// Outcome of returning an in-flight reader transaction to its registry slot.
+@derive(Copy, Eq)
+priv enum RestoreOutcome {
+    Restored,
+    Rollback,
+    Missing,
+}
+
+priv linear enum ReaderTxState {
+    Idle { conn: Conn, poisoned: bool },
+    InFlight,
+    RollbackPending,
+    Empty,
+}
+
+priv linear enum ReaderTxTake {
+    Found { conn: Conn, poisoned: bool },
+    InFlight,
+    Missing,
+}
+
+priv linear struct ReaderTxTable {
+    priv slots: Vec<ReaderTxState>,
+    priv index: std.Map<u64, u64>,
+    priv free: Vec<u64>,
+}
+
+priv fn ReaderTxState.take_idle(
+    mut slot: ReaderTxState,
+    mode: ReaderTxTakeMode,
+) -> ReaderTxTake {
+    let current = move slot
+    match move current {
+        .Idle { conn, poisoned } => {
+            slot = .InFlight
+            .Found { conn: move conn, poisoned }
+        }
+        .InFlight => {
+            slot = if mode is .Rollback { .RollbackPending } else { .InFlight }
+            .InFlight
+        }
+        .RollbackPending => {
+            slot = .RollbackPending
+            .InFlight
+        }
+        .Empty => {
+            slot = .Empty
+            .Missing
+        }
+    }
+}
+
+priv fn ReaderTxState.fill_empty(mut slot: ReaderTxState, mut pending: Option<Conn>) -> bool {
+    let current = move slot
+    match move current {
+        .Empty => match move std.mem.replace<Option<Conn>>(mut pending, .None) {
+            .Some(conn) => {
+                slot = .Idle { conn: move conn, poisoned: false }
+                true
+            }
+            .None => {
+                slot = .Empty
+                false
+            }
+        },
+        other => {
+            slot = move other
+            false
+        }
+    }
+}
+
+priv fn ReaderTxState.restore_in_flight(
+    mut slot: ReaderTxState,
+    mut pending: Option<Conn>,
+    health: TxHealth,
+) -> RestoreOutcome {
+    let current = move slot
+    match move current {
+        .InFlight => match move std.mem.replace<Option<Conn>>(mut pending, .None) {
+            .Some(conn) => {
+                slot = .Idle { conn: move conn, poisoned: health is .Poisoned }
+                .Restored
+            }
+            .None => {
+                slot = .InFlight
+                .Missing
+            }
+        },
+        .RollbackPending => {
+            slot = .Empty
+            .Rollback
+        }
+        other => {
+            slot = move other
+            .Missing
+        }
+    }
+}
+
+priv fn ReaderTxState.retire_in_flight(mut slot: ReaderTxState) -> bool {
+    let current = move slot
+    match move current {
+        .InFlight | .RollbackPending => {
+            slot = .Empty
+            true
+        }
+        other => {
+            slot = move other
+            false
+        }
+    }
+}
+
+priv fn reader_tx_table_new() -> ReaderTxTable {
+    ReaderTxTable {
+        slots: Vec.new<ReaderTxState>(),
+        index: std.Map.new<u64, u64>(),
+        free: Vec.new<u64>(),
+    }
+}
+
+priv fn reader_tx_table_close(move table: ReaderTxTable) needs { std.sys.Fs } {
+    let ReaderTxTable { slots, .. } = move table
+    for state in move slots {
+        match move state {
+            .Idle { conn, poisoned } => {
+                let health: TxHealth = if poisoned { .Poisoned } else { .Healthy }
+                close_tx_conn(move conn, health)
+            }
+            .InFlight | .RollbackPending | .Empty => (),
+        }
+    }
+}
+
+priv fn ReaderTxTable.insert(
+    mut table: ReaderTxTable,
+    id: u64,
+    mut pending: Option<Conn>,
+) -> bool {
+    if id == 0 || table.index.contains(id) { return false }
+    if table.free.len() > 0 {
+        let idx = table.free.pop() ?? table.slots.len()
+        if idx < table.slots.len() && table.slots[idx].fill_empty(mut pending) {
+            table.index.insert(id, idx)
+            return true
+        }
+    }
+    let conn = match move std.mem.replace<Option<Conn>>(mut pending, .None) {
+        .Some(c) => move c,
+        .None => return false,
+    }
+    let idx = table.slots.len()
+    table.slots.push(.Idle { conn: move conn, poisoned: false })
+    table.index.insert(id, idx)
+    true
+}
+
+priv fn ReaderTxTable.take(
+    mut table: ReaderTxTable,
+    id: u64,
+    mode: ReaderTxTakeMode,
+) -> ReaderTxTake {
+    if id == 0 { return .Missing }
+    let .Some(idx) = table.index.get_cloned(id) else { return .Missing }
+    if idx >= table.slots.len() { return .Missing }
+    table.slots[idx].take_idle(mode)
+}
+
+priv fn ReaderTxTable.restore(
+    mut table: ReaderTxTable,
+    id: u64,
+    mut pending: Option<Conn>,
+    health: TxHealth,
+) -> RestoreOutcome {
+    if id == 0 { return .Missing }
+    let .Some(idx) = table.index.get_cloned(id) else { return .Missing }
+    if idx >= table.slots.len() { return .Missing }
+    let outcome = table.slots[idx].restore_in_flight(mut pending, health)
+    if outcome is .Rollback {
+        let _ = table.index.remove(id)
+        table.free.push(idx)
+    }
+    outcome
+}
+
+priv fn ReaderTxTable.retire(mut table: ReaderTxTable, id: u64) -> bool {
+    if id == 0 { return false }
+    let .Some(idx) = table.index.get_cloned(id) else { return false }
+    if idx >= table.slots.len() || !table.slots[idx].retire_in_flight() { return false }
+    let _ = table.index.remove(id)
+    table.free.push(idx)
+    true
+}
+
+/// Register a newly begun WAL reader transaction, rechecking pool poison before publishing and
+/// releasing `conn` as poisoned on failure.
+priv fn insert_reader_tx(
+    pool: Pool,
+    id: u64,
+    move conn: Conn,
+) needs { std.sys.Fs } fails { sql.Error } {
+    let pending: Option<Conn> = .Some(move conn)
+    let inserted = std.sync.Mutex.with<ReaderTxTable, bool>(pool.reader_txs, { mut table =>
+        if is_poisoned(pool) {
+            false
+        } else {
+            let ok = table.insert(id, mut pending)
+            if ok {
+                let _ = std.sync.Atomic.fetch_add(pool.reader_tx_count, 1, .Release)
+            }
+            ok
+        }
+    })
+    match move pending {
+        .Some(leftover) => release_reader(pool, move leftover, true),
+        .None => (),
+    }
+    if !inserted { fail .Transaction }
+}
+
+/// Take an active WAL reader transaction without touching `pool.active` or `pool.writer`.
+/// When `mode` is `.Rollback` and the slot is in flight, marks it `RollbackPending` so the
+/// in-flight caller retires and rolls it back on return instead of stranding the reader.
+priv fn take_reader_tx(pool: Pool, tx_id: u64, mode: ReaderTxTakeMode) -> ReaderTxTake {
+    if std.sync.Atomic.load(pool.reader_tx_count, .Acquire) == 0 {
+        return .Missing
+    }
+    std.sync.Mutex.with<ReaderTxTable, ReaderTxTake>(pool.reader_txs, { mut table =>
+        table.take(tx_id, mode)
+    })
+}
+
+/// Return an in-flight WAL reader transaction to its slot. If a concurrent rollback marked the
+/// slot `RollbackPending`, retire it and roll back (or replace if poisoned) outside the mutex.
+priv fn restore_reader_tx(
+    pool: Pool,
+    id: u64,
+    move conn: Conn,
+    health: TxHealth,
+) needs { std.sys.Fs } {
+    let pending: Option<Conn> = .Some(move conn)
+    let outcome = std.sync.Mutex.with<ReaderTxTable, RestoreOutcome>(
+        pool.reader_txs,
+        { mut table =>
+            let res = table.restore(id, mut pending, health)
+            if res is .Rollback {
+                let _ = std.sync.Atomic.fetch_sub(pool.reader_tx_count, 1, .Release)
+            }
+            res
+        },
+    )
+    match move pending {
+        .Some(leftover) => {
+            let poison = !(outcome is .Rollback) || health is .Poisoned
+            release_reader(pool, move leftover, poison)
+        }
+        .None => (),
+    }
+}
+
+/// Retire an in-flight WAL reader transaction slot and decrement the active-reader counter.
+priv fn retire_reader_tx(pool: Pool, id: u64) {
+    std.sync.Mutex.with<ReaderTxTable, ()>(pool.reader_txs, { mut table =>
+        if table.retire(id) {
+            let _ = std.sync.Atomic.fetch_sub(pool.reader_tx_count, 1, .Release)
+        }
+    })
+}
+
+/// Release a transaction's connection back to its originating writer slot or reader channel.
+priv fn release_tx_conn(
+    pool: Pool,
+    move conn: Conn,
+    health: TxHealth,
+    origin: TxOrigin,
+) needs { std.sys.Fs } {
+    let poison = health is .Poisoned
+    match origin {
+        .Writer(restore_fk) => release_writer_with_fk(pool, move conn, poison, restore_fk),
+        .Reader => release_reader(pool, move conn, poison),
+    }
+}
+
+/// Remove a finished transaction from its registry slot before releasing its connection.
+priv fn retire_tx_slot(pool: Pool, id: u64, origin: TxOrigin) needs { std.sys.Fs } {
+    match origin {
+        .Writer => clear_active(pool),
+        .Reader => retire_reader_tx(pool, id),
+    }
+}
+
+/// Re-register a still-open transaction in its originating slot.
+priv fn restore_tx_slot(
+    pool: Pool,
+    id: u64,
+    move conn: Conn,
+    health: TxHealth,
+    origin: TxOrigin,
+) needs { std.sys.Fs } {
+    match origin {
+        .Writer(restore_fk) => {
+            let poisoned = health is .Poisoned
+            put_active(pool.active, .Some(ActiveTx { id, conn: move conn, poisoned, restore_fk }))
+        }
+        .Reader => restore_reader_tx(pool, id, move conn, health),
+    }
+}
+
+/// Look up `tx_id` in `pool.reader_txs` first so reader transactions never wait on an in-flight
+/// writer statement holding `pool.active`, then fall through to the writer slot.
+priv fn lock_any_tx(
+    pool: Pool,
+    tx_id: u64,
+    mode: ReaderTxTakeMode,
+) -> CheckedOutTx needs { std.sys.Fs } fails { sql.Error } {
+    if tx_id == 0 { fail .Transaction }
+    match move take_reader_tx(pool, tx_id, mode) {
+        .Found { conn, poisoned } => {
+            return CheckedOutTx { id: tx_id, conn: move conn, poisoned, origin: .Reader }
+        }
+        .InFlight => fail .Busy,
+        .Missing => (),
+    }
+    let ActiveTx { id, conn, poisoned, restore_fk } = lock_matching_tx(pool, tx_id)?
+    CheckedOutTx { id, conn: move conn, poisoned, origin: .Writer(restore_fk) }
+}
+
+/// Best-effort rollback an open, healthy transaction connection before closing it.
+priv fn close_tx_conn(move conn: Conn, health: TxHealth) needs { std.sys.Fs } {
+    if health is .Healthy && !conn.db.is_poisoned() && conn.db.is_in_transaction() {
+        // Best-effort rollback before closing the connection.
+        match (try conn.db.exec("ROLLBACK")) {
+            .Ok => (),
+            .Err => (),
+        }
+    }
+    conn_close(move conn)
+}
+
+/// Re-register `conn` if the SQLite transaction is still open; otherwise retire `id` first and
+/// return or replace `conn` on its originating writer slot (restoring `foreign_keys`) or reader
+/// channel exactly once.
+priv fn finish_tx_step(
+    pool: Pool,
+    id: u64,
+    move conn: Conn,
+    prev_poison: bool,
+    origin: TxOrigin,
+) needs { std.sys.Fs } {
+    let health: TxHealth = if prev_poison || conn.db.is_poisoned() { .Poisoned } else { .Healthy }
+    if !conn.db.is_in_transaction() {
+        retire_tx_slot(pool, id, origin)
+        release_tx_conn(pool, move conn, health, origin)
+    } else {
+        restore_tx_slot(pool, id, move conn, health, origin)
+    }
+}
+
+/// Finish a transaction step and propagate its result.
+priv fn finish_tx_res<T>(
+    pool: Pool,
+    id: u64,
+    move conn: Conn,
+    poisoned: bool,
+    origin: TxOrigin,
+    move res: Result<T, sql.Error>,
+) -> T needs { std.sys.Fs } fails { sql.Error } {
+    finish_tx_step(pool, id, move conn, poisoned, origin)
+    match move res { .Ok(v) => move v, .Err(e) => fail e }
+}
+
+/// Acquire the active transaction matching `tx_id` for a statement step.
+/// Checks active WAL reader transactions before `pool.active`, leaves slots unchanged on a stale
+/// `tx_id`, and retains the slot as poisoned when the pool, transaction, or connection is poisoned
+/// so `pool_rollback` stays responsible for tearing it down.
+priv fn acquire_active_tx(
+    pool: Pool,
+    tx_id: u64,
+) -> CheckedOutTx needs { std.sys.Fs } fails { sql.Error } {
+    let CheckedOutTx { id, conn, poisoned, origin } = lock_any_tx(pool, tx_id, .Step)?
+    if is_poisoned(pool) || poisoned || conn.db.is_poisoned() {
+        restore_tx_slot(pool, id, move conn, .Poisoned, origin)
+        fail sql.Error.Transaction
+    }
+    CheckedOutTx { id, conn: move conn, poisoned: false, origin }
+}
