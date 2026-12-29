@@ -37,6 +37,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 |---|---|---|
 | `arrow` (early) | Apache Arrow arrays, record batches, compute kernels and IPC files | pure |
 | `cbor` (early) | CBOR encoding and decoding | pure |
+| `cel` (early) | Common Expression Language evaluator | pure |
 | `config` | settings from `.env` (dotenv) and TOML, secrets kept out of errors | `Env`, `Fs` |
 | `csv` | CSV and TSV reading and writing | pure |
 | `gguf` (early) | GGUF model headers, metadata and tensor tables | pure |

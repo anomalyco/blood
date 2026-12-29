@@ -1,6 +1,6 @@
 # Blood packages
 
-Blood's packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. *Early* ones are less tested; expect more bugs and changes.
+`blood pkg add csv` gets the matching release; `blood map 'csv.*' --docs` lists its API. *Early* packages may change or have bugs.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -8,6 +8,7 @@ Blood's packages. `blood pkg add csv` fetches the matching release; `blood map '
 
 - `arrow` (early): Apache Arrow arrays, record batches, compute kernels and IPC files
 - `cbor` (early): CBOR encoding and decoding
+- `cel` (early): Common Expression Language evaluator
 - `config`: settings from `.env` (dotenv) and TOML, secrets kept out of errors
 - `csv`: CSV and TSV reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
