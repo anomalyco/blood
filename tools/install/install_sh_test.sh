@@ -1492,6 +1492,7 @@ out43=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" --
 td43="$tmp/h43/.blood/toolchains/v0.0.101"
 printf '%s\n' "$out43" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide: $out43" >&2; exit 1; }
 printf '%s\n' "$out43" | grep -qF "API diff: $td43/share/migrations/api-diff.txt" || { echo "FAIL: missing API diff: $out43" >&2; exit 1; }
+printf '%s\n' "$out43" | grep -qF "Upgrading a project? Run 'BLOOD_TOOLCHAIN=local blood rewrite --to 0.0.101' (see 'BLOOD_TOOLCHAIN=local blood guide upgrading')." || { echo "FAIL: missing upgrade hint: $out43" >&2; exit 1; }
 printf '%s\n' "$out43" | grep -qF "Agent skill: $td43/share/skill/SKILL.md" || { echo "FAIL: missing Agent skill: $out43" >&2; exit 1; }
 printf 'x\n' > "$tmp/out43/api-diff.txt"
 printf 'x\n' > "$tmp/out43/SKILL.md"
@@ -1503,5 +1504,7 @@ out43b=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" -
 printf '%s\n' "$out43b" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide on rerun: $out43b" >&2; exit 1; }
 ! printf '%s\n' "$out43b" | grep -qF "API diff:" || { echo "FAIL: printed symlinked API diff: $out43b" >&2; exit 1; }
 ! printf '%s\n' "$out43b" | grep -qF "Agent skill:" || { echo "FAIL: printed symlinked skill dir: $out43b" >&2; exit 1; }
+out43c=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --no-default --archive "$arch43" --checksums "$tmp/SUMS43.txt")
+! printf '%s\n' "$out43c" | grep -qF "Upgrading a project?" || { echo "FAIL: printed upgrade hint for --no-default: $out43c" >&2; exit 1; }
 
 echo "ok: install_sh_test (43/43)"
