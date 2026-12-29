@@ -801,7 +801,7 @@ struct UiGpu {
     bool                        device_lost;
     uint64_t                    swapchain_gen;
 
-    // Descriptor heaps (tightly bounded: 1302 SRV + 8 RTV, 0 sampler heap).
+    // Descriptor heaps (tightly bounded: SRV_HEAP_CAP SRV + 8 RTV, 0 sampler heap).
     ID3D12DescriptorHeap       *srv_heap;
     ID3D12DescriptorHeap       *rtv_heap;
     uint32_t                    srv_inc;
@@ -2073,7 +2073,7 @@ static bool create_gpu_objects(UiGpu *g) {
     ID3D12Device *dev = g->shared->device;
     g->dev_gen = g->shared->generation;
 
-    // 1. Tightly bounded SRV heap (1302 slots) & RTV heap (8 slots). 0 sampler heap!
+    // 1. Tightly bounded SRV heap (SRV_HEAP_CAP slots) & RTV heap (8 slots). 0 sampler heap!
     D3D12_DESCRIPTOR_HEAP_DESC srvd = {
         .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         .NumDescriptors = SRV_HEAP_CAP,

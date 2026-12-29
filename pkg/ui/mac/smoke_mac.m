@@ -1781,6 +1781,30 @@ static bool verify_offscreen_image_invalidation(void) {
         ui_metal_read_pixels(m, px, sizeof(px)) == 0u &&
         ui_metal_dropped_frames(m) == 0;
 
+    // 7. Uploaded-image slot bounds: 257 and UI_MAX_IMAGES upload, draw, and release;
+    //    UI_MAX_IMAGES + 1 is rejected and ignored on release.
+    ok = ok && ui_metal_upload_image(m, 257u, red, sizeof(red), 4, 4) == 257u &&
+        ui_metal_upload_image(m, UI_MAX_IMAGES, green, sizeof(green), 4, 4) == UI_MAX_IMAGES &&
+        ui_metal_upload_image(m, UI_MAX_IMAGES + 1u, blue, sizeof(blue), 4, 4) == 0u;
+    tile.image = 257u;
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tile, 1, false, 0);
+    ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px) &&
+        px[ctr + 2] > 200 && px[ctr + 1] < 40 && px[ctr + 0] < 40;
+    tile.image = UI_MAX_IMAGES;
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tile, 1, false, 0);
+    ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px) &&
+        px[ctr + 1] > 200 && px[ctr + 2] < 40 && px[ctr + 0] < 40;
+    ui_metal_release_image(m, 257u);
+    ui_metal_release_image(m, UI_MAX_IMAGES);
+    ui_metal_release_image(m, UI_MAX_IMAGES + 1u);
+    tile.image = 257u;
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tile, 1, false, 0);
+    ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px) && px[ctr + 3] == 0;
+    tile.image = UI_MAX_IMAGES;
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tile, 1, false, 0);
+    ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px) && px[ctr + 3] == 0 &&
+        ui_metal_dropped_frames(m) == 0;
+
     ui_metal_set_post_pass(m, NULL, NULL);
     ui_metal_destroy(m);
     return ok;
