@@ -99,8 +99,8 @@ prefer `glyf`+`loca` over `hvgl`, then `hvgl` over bitmap-only tables):
   UVS maps (separate for default and non-default maps). A base candidate exceeding the remaining
   base budget is treated as malformed and skipped, falling back to another valid supported base
   subtable or failing with `Error.Kind.InvalidTable` if none is selected (overlapping malformed
-  higher-priority candidates can therefore exhaust the base budget before a lower-priority one). A format 14 candidate
-  exceeding either UVS limit is ignored so base mapping continues.
+  higher-priority candidates can therefore exhaust the base budget before a lower-priority one).
+  A format 14 candidate exceeding either UVS limit is ignored so base mapping continues.
 - `kern` scans at most 64 subtables per face.
 - `MAX_COMPOUND_DEPTH = 32`
 - `MAX_COMPOUND_COMPONENTS = 1024`
