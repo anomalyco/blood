@@ -5,7 +5,6 @@ namespace tls_audit_dump
 priv const MARKER_MAX_BYTES: u64 = 256
 priv const HASH_CHUNK_BYTES: u64 = 65536
 priv const PRIVATE_DIR_MODE: u32 = 0o700u32
-priv const TEMP_DIR_ATTEMPTS: u64 = 64
 priv const MANAGED_OUTPUTS: [str; 5] = ["ir", "bin", "asm", "metadata.txt", "SHA256SUMS.txt"]
 
 priv struct OutTarget {
@@ -96,27 +95,38 @@ priv fn find_repo_root(explicit: Option<str>) -> str needs { std.sys.Fs } fails 
     fail .Runtime { message: "could not locate repository root from current directory (pass --root DIR)" }
 }
 
+priv fn staged_source_dirs(spec: HarnessSpec) -> [str; 4] {
+    ["std", "pkg/verify", "pkg/tls", spec.src.clone()]
+}
+
+/// Validates every component of repository-relative `rel` with `lstat`, rejecting intermediate
+/// symlinks as well as missing or wrong-kind leaves.
 priv fn require_repo_entry(repo_root: str, rel: str, want: std.sys.FileKind) needs { std.sys.Fs } fails { Error } {
-    let full = std.path.join(repo_root, rel)
     let label = if want is .Dir { "$rel/" } else { rel.clone() }
-    let st = std.sys.Fs.lstat(full) catch {
-        std.sys.IoError { kind: .NotFound | .NotDir, .. } => {
+    let parts = std.text.split(rel, "/")
+    let cur = repo_root.clone()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." {
+            fail .Runtime { message: "invalid staged source path: $rel" }
+        }
+        cur = std.path.join(cur, part)
+        let expected: std.sys.FileKind = if i + 1 == parts.len() { want } else { .Dir }
+        let .Some(st) = lstat_runtime(cur)? else {
             fail .Runtime { message: "missing $label in repository root" }
-        },
-        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot stat $full: $kind" },
-    }
-    if st.kind != want {
-        let desc = if want is .Dir { "real directory" } else { "regular file" }
-        fail .Runtime { message: "staged source is not a $desc: $full" }
+        }
+        if st.kind != expected {
+            let desc = if expected is .Dir { "real directory" } else { "regular file" }
+            fail .Runtime { message: "staged source is not a $desc: $cur" }
+        }
     }
 }
 
 priv fn validate_repo_root(repo_root: str, spec: HarnessSpec) needs { std.sys.Fs } fails { Error } {
     require_repo_entry(repo_root, "package.blood", .File)?
-    require_repo_entry(repo_root, "std", .Dir)?
-    require_repo_entry(repo_root, "pkg/verify", .Dir)?
-    require_repo_entry(repo_root, "pkg/tls", .Dir)?
-    require_repo_entry(repo_root, spec.src, .Dir)?
+    for rel in staged_source_dirs(spec) {
+        require_repo_entry(repo_root, rel, .Dir)?
+    }
 }
 
 priv fn resolve_home() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
@@ -349,35 +359,16 @@ priv fn write_regular_atomic(path: str, text: str) needs { std.sys.Fs } fails { 
     }
 }
 
-priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
-    std.sys.Fs.remove_tree(path) ?? ()
-}
-
-priv fn create_stage_dir() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+priv fn create_stage_dir() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let _ = env_str_strict("TMPDIR")?
-    let base = std.sys.temp_dir()
-    let prefix = "blood-tls-audit-dump"
-    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
-    for attempt in 0..TEMP_DIR_ATTEMPTS {
-        let nonce = seed.wrapping_add(attempt)
-        let cand = std.path.join(base, "$prefix-$pid-$nonce")
-        let created = try {
-            std.sys.Fs.create_dir_mode(cand, PRIVATE_DIR_MODE)?
-            true
-        } catch {
-            std.sys.IoError { kind: .Exists, .. } => false,
-            std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot create staging directory $cand: $kind" },
-        }
-        if created {
-            return std.sys.Fs.resolve(cand) catch {
-                std.sys.IoError { kind, .. } => {
-                    remove_tree_quiet(cand)
-                    fail .Runtime { message: "cannot resolve staging directory $cand: $kind" }
-                },
-            }
-        }
+    std.r#test.TempDir.with_prefix("blood-tls-audit-dump") catch {
+        std.sys.IoError { kind: .Invalid, path } => {
+            fail .Usage { message: "invalid TMPDIR ($path): must be an absolute path without NUL" }
+        },
+        std.sys.IoError { kind, path } => {
+            fail .Runtime { message: "cannot create staging directory under $path: $kind" }
+        },
     }
-    fail .Runtime { message: "failed to create unique staging directory under $base" }
 }
 
 priv fn copy_regular_file(src: str, dst: str) needs { std.sys.Fs } fails { Error } {
@@ -388,11 +379,24 @@ priv fn copy_regular_file(src: str, dst: str) needs { std.sys.Fs } fails { Error
 }
 
 /// Copies a directory tree of regular files and directories without following symlinks,
-/// skipping `.blood` stores and failing closed on symlinks, special files, and non-UTF-8 names.
-priv fn copy_tree_clean(src: str, dst: str) needs { std.sys.Fs } fails { Error } {
-    let src_st = lstat_runtime(src)?
-    if !(src_st is .Some(s) && s.kind is .Dir) {
+/// skipping `.blood` stores and failing closed on symlinks, special files, non-UTF-8 names,
+/// and overlap with the staging directory. Kept local until `std` provides a shared recursive
+/// copy helper in the pinned seed (upstream-gap #11620).
+priv fn copy_tree_clean(
+    src: str,
+    dst: str,
+    stage_id: Option<std.sys.FileId>,
+    watch: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Signals } fails { Error } {
+    check_signal(watch)?
+    let .Some(src_st) = lstat_runtime(src)? else {
         fail .Runtime { message: "staged source is not a real directory: $src" }
+    }
+    if !(src_st.kind is .Dir) {
+        fail .Runtime { message: "staged source is not a real directory: $src" }
+    }
+    if stage_id is .Some(sid) && src_st.file_id() == .Some(sid) {
+        fail .Usage { message: "refusing staging directory overlapping source tree: $src" }
     }
     create_dir_checked(dst)?
     let listing = std.sys.Fs.list_lossless(src) catch {
@@ -402,21 +406,39 @@ priv fn copy_tree_clean(src: str, dst: str) needs { std.sys.Fs } fails { Error }
         fail .Runtime { message: "cannot stage non-UTF-8 entry inside $src" }
     }
     for entry in listing.entries {
+        check_signal(watch)?
         if entry.name == ".blood" { continue }
         let from_path = std.path.join(src, entry.name)
         let to_path = std.path.join(dst, entry.name)
         match entry.kind {
-            .Dir => copy_tree_clean(from_path, to_path)?,
+            .Dir => copy_tree_clean(from_path, to_path, stage_id, watch)?,
             .File => copy_regular_file(from_path, to_path)?,
             .Symlink | .Other => fail .Runtime { message: "cannot stage non-regular entry: $from_path" },
         }
     }
 }
 
-priv fn stage_workspace(repo_root: str, stage_abs: str, spec: HarnessSpec) -> StageDirs
-    needs { std.sys.Fs }
-    fails { Error }
-{
+priv fn stage_workspace(
+    repo_root: str,
+    stage_abs: str,
+    spec: HarnessSpec,
+    watch: std.sys.SignalWatcher,
+) -> StageDirs needs { std.sys.Fs, std.sys.Signals } fails { Error } {
+    check_signal(watch)?
+    validate_repo_root(repo_root, spec)?
+    let flavor = std.path.host_flavor()
+    let stage_id = file_id_of(stage_abs)
+    let src_dirs = staged_source_dirs(spec)
+    for rel in src_dirs {
+        let src = std.path.join(repo_root, rel)
+        if matches_dir(stage_abs, stage_id, src)
+            || std.path.is_under_in(flavor, stage_abs, src)
+            || std.path.is_under_in(flavor, src, stage_abs)
+        {
+            fail .Usage { message: "refusing staging directory overlapping source tree $src: $stage_abs" }
+        }
+    }
+
     let ws_dir = std.path.join(stage_abs, "ws")
     let db_dir = std.path.join(stage_abs, "db")
     let cache_dir = std.path.join(stage_abs, "cache")
@@ -434,12 +456,14 @@ priv fn stage_workspace(repo_root: str, stage_abs: str, spec: HarnessSpec) -> St
         std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot create cache directory $cache_dir: $kind" },
     }
 
+    check_signal(watch)?
     copy_regular_file(std.path.join(repo_root, "package.blood"), std.path.join(ws_dir, "package.blood"))?
-    copy_tree_clean(std.path.join(repo_root, "std"), std.path.join(ws_dir, "std"))?
-    copy_tree_clean(std.path.join(repo_root, "pkg/verify"), std.path.join(ws_dir, "pkg/verify"))?
-    copy_tree_clean(std.path.join(repo_root, "pkg/tls"), std.path.join(ws_dir, "pkg/tls"))?
-    copy_tree_clean(std.path.join(repo_root, spec.src), harness_dst)?
+    for rel in src_dirs {
+        let dst = if rel == spec.src { std.path.join(ws_dir, spec.dst) } else { std.path.join(ws_dir, rel) }
+        copy_tree_clean(std.path.join(repo_root, rel), dst, stage_id, watch)?
+    }
 
+    check_signal(watch)?
     let manifest = "Workspace {\n    members: [\"std\", \"pkg/verify\", \"pkg/tls\", \"${spec.dst}\"]\n}\n"
     write_regular_atomic(std.path.join(ws_dir, "workspace.blood"), manifest)?
     StageDirs { ws_dir, db_dir, cache_dir, cap_path }
@@ -501,7 +525,10 @@ priv fn sha256_file_hex(path: str, mut chunk: std.bytes.Bytes) -> str needs { st
     std.enc.hex_32(hasher.finish())
 }
 
-priv fn write_sha256_sums(out_dir: str, mode: DumpMode) needs { std.sys.Fs } fails { Error } {
+priv fn write_sha256_sums(out_dir: str, mode: DumpMode, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals }
+    fails { Error }
+{
     let rels: Vec<str> = []
     collect_output_files(out_dir, "metadata.txt", mut rels)?
     collect_output_files(out_dir, "ir", mut rels)?
@@ -516,8 +543,10 @@ priv fn write_sha256_sums(out_dir: str, mode: DumpMode) needs { std.sys.Fs } fai
     let chunk = std.bytes.Bytes.with_capacity(HASH_CHUNK_BYTES)
     let sums = ""
     for rel in rels {
+        check_signal(watch)?
         let digest = sha256_file_hex(std.path.join(out_dir, rel), mut chunk)?
         sums.push("$digest  $rel\n")
     }
+    check_signal(watch)?
     write_regular_atomic(std.path.join(out_dir, "SHA256SUMS.txt"), sums)?
 }
