@@ -1,0 +1,545 @@
+/// CUDA-event GPU benchmarking, output parity, roofline metadata, and paired ABBA timing.
+/// The timing cursor is closure-free: enqueue work on `b.stream()` inside
+/// `while b.step() { ... }`. No GPU annotations are needed by this module.
+namespace std.perf;
+
+/// Element-wise GPU-versus-reference parity. `bitdiff` counts exact representation
+/// mismatches (plus a length mismatch), while `max_abs` and `cos` describe numeric distance.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct GpuParity {
+    pub ok: bool,
+    pub elems: u64,
+    pub bitdiff: u64,
+    pub max_abs: f64,
+    pub cos: f64,
+}
+
+priv fn gpu_cosine(dot: f64, aa: f64, bb: f64) -> f64 {
+    if aa == 0.0 && bb == 0.0 { return 1.0 }
+    let den = aa.sqrt() * bb.sqrt()
+    if !(den > 0.0) || !den.is_finite() || !dot.is_finite() { return 0.0 }
+    let c = dot / den
+    if !c.is_finite() { 0.0 } else if c > 1.0 { 1.0 } else if c < -1.0 { -1.0 } else { c }
+}
+
+/// Compares `f32` elements in `f64` arithmetic. `ok` requires equal lengths and
+/// `max_abs <= max_abs_tol`; bit differences remain visible even when tolerance admits them.
+pub fn gpu_parity_f32(got: [f32], want: [f32], max_abs_tol: f64 = 0.0) -> GpuParity {
+    let n = if got.len() < want.len() { got.len() } else { want.len() }
+    let bitdiff = if got.len() > want.len() { got.len() - want.len() } else { want.len() - got.len() }
+    let max_abs = 0.0
+    let dot = 0.0
+    let aa = 0.0
+    let bb = 0.0
+    let numeric_ok = max_abs_tol >= 0.0 && max_abs_tol.is_finite()
+    for i in 0..n {
+        let a = got[i].to_f64()
+        let b = want[i].to_f64()
+        if got[i].to_bits() != want[i].to_bits() { bitdiff += 1u64 }
+        if !a.is_finite() || !b.is_finite() {
+            numeric_ok = false
+            continue
+        }
+        let d = (a - b).abs()
+        if d > max_abs { max_abs = d }
+        dot += a * b
+        aa += a * a
+        bb += b * b
+    }
+    if !max_abs.is_finite() || !dot.is_finite() || !aa.is_finite() || !bb.is_finite() { numeric_ok = false }
+    GpuParity {
+        ok: numeric_ok && got.len() == want.len() && max_abs <= max_abs_tol,
+        elems: n,
+        bitdiff,
+        max_abs: if max_abs.is_finite() { max_abs } else { 0.0 },
+        cos: if numeric_ok { gpu_cosine(dot, aa, bb) } else { 0.0 },
+    }
+}
+
+/// Compares bytes exactly and reports their numeric cosine similarity.
+pub fn gpu_parity_bytes(got: [u8], want: [u8]) -> GpuParity {
+    let n = if got.len() < want.len() { got.len() } else { want.len() }
+    let bitdiff = if got.len() > want.len() { got.len() - want.len() } else { want.len() - got.len() }
+    let max_abs = 0.0
+    let dot = 0.0
+    let aa = 0.0
+    let bb = 0.0
+    for i in 0..n {
+        let a = got[i].to_f64()
+        let b = want[i].to_f64()
+        if got[i] != want[i] { bitdiff += 1u64 }
+        let d = (a - b).abs()
+        if d > max_abs { max_abs = d }
+        dot += a * b
+        aa += a * a
+        bb += b * b
+    }
+    GpuParity {
+        ok: got.len() == want.len() && bitdiff == 0u64,
+        elems: n,
+        bitdiff,
+        max_abs,
+        cos: gpu_cosine(dot, aa, bb),
+    }
+}
+
+/// Decimal GB/s from bytes per iteration and median nanoseconds per iteration.
+pub fn gpu_bw_gbs(bytes_per_iter: u64, median_ns_per_iter: f64) -> f64 {
+    if median_ns_per_iter > 0.0 && median_ns_per_iter.is_finite() {
+        let rate = bytes_per_iter.to_f64() / median_ns_per_iter
+        if rate.is_finite() { rate } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+/// Decimal TFLOP/s from floating-point operations per iteration and median ns/iter.
+pub fn gpu_tflops(flops_per_iter: u64, median_ns_per_iter: f64) -> f64 {
+    if median_ns_per_iter > 0.0 && median_ns_per_iter.is_finite() {
+        let rate = flops_per_iter.to_f64() / (median_ns_per_iter * 1_000.0)
+        if rate.is_finite() { rate } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+/// Percentage of a positive, finite peak rate; unavailable or invalid peaks produce zero.
+pub fn gpu_pct_peak(rate: f64, peak: f64) -> f64 {
+    if rate >= 0.0 && rate.is_finite() && peak > 0.0 && peak.is_finite() {
+        let pct = 100.0 * rate / peak
+        if pct.is_finite() { pct } else { 0.0 }
+    } else {
+        0.0
+    }
+}
+
+priv fn gpu_elapsed_ns(ms: f64) -> u64 {
+    let ns = ms * 1_000_000.0
+    if !(ns > 0.0) {
+        0u64
+    } else if ns >= std.u64.MAX.to_f64() {
+        std.u64.MAX
+    } else {
+        ns.to_u64()
+    }
+}
+
+@derive(Copy)
+priv enum GpuPhase { Calibrate, Warmup, Measure, Done }
+
+/// Pure calibration/warmup/measurement schedule shared by ordinary and graph replay paths.
+priv struct GpuSchedule {
+    priv cfg: BenchConfig,
+    priv phase: GpuPhase,
+    priv batch_iters: u64,
+    priv warmup_left: u64,
+    priv batch_ns: Vec<u64>,
+}
+
+priv fn gpu_schedule_new(raw: BenchConfig) -> GpuSchedule {
+    let cfg = sanitize_config(raw)
+    let phase = if cfg.fixed_batch_iters is .Some(_) {
+        if cfg.warmup_batches == 0u64 { GpuPhase.Measure } else { GpuPhase.Warmup }
+    } else {
+        GpuPhase.Calibrate
+    }
+    let batch_iters = cfg.fixed_batch_iters ?? 1u64
+    GpuSchedule {
+        cfg,
+        phase,
+        batch_iters,
+        warmup_left: cfg.warmup_batches,
+        batch_ns: Vec.with_capacity<u64>(cfg.samples),
+    }
+}
+
+/// Consumes one completed event batch and answers whether another batch is required.
+priv fn gpu_schedule_done(mut s: GpuSchedule, ns: u64) -> bool {
+    match s.phase {
+        GpuPhase.Calibrate => {
+            if ns >= s.cfg.target_batch_ns || s.batch_iters >= s.cfg.max_batch_iters {
+                s.phase = if s.warmup_left == 0u64 { GpuPhase.Measure } else { GpuPhase.Warmup }
+            } else {
+                s.batch_iters = next_calibration_batch(s.batch_iters, ns, s.cfg.target_batch_ns, s.cfg.max_batch_iters)
+            }
+            true
+        }
+        GpuPhase.Warmup => {
+            s.warmup_left -= 1u64
+            if s.warmup_left == 0u64 { s.phase = GpuPhase.Measure }
+            true
+        }
+        GpuPhase.Measure => {
+            s.batch_ns.push(ns)
+            if s.batch_ns.len() >= s.cfg.samples {
+                s.phase = GpuPhase.Done
+                false
+            } else {
+                true
+            }
+        }
+        GpuPhase.Done => false,
+    }
+}
+/// GPU benchmark cursor. Events measure only enqueued device work, not host loop overhead.
+/// L2 flushing is cold by default. Graph mode captures the first loop body, then replays all
+/// calibration, warmup, and measured batches on the next `step` without running the body again.
+pub struct GpuBencher {
+    priv dev: std.gpu.Device,
+    priv name: str,
+    priv schedule: GpuSchedule,
+    priv e0: u64,
+    priv e1: u64,
+    priv stream: u64,
+    priv l2_flush: bool = true,
+    priv use_graph: bool = false,
+    priv bytes_per_iter: u64 = 0u64,
+    priv flops_per_iter: u64 = 0u64,
+    priv peak_tflops_override: f64 = 0.0,
+    priv parity: Option<GpuParity> = .None,
+    priv started: bool,
+    priv capturing: bool = false,
+    priv pending: bool,
+    priv rem: u64,
+    priv graph: u64,
+    priv closed: bool,
+    priv error: Option<str>,
+}
+
+/// Opens a device and its two timing events on the default stream. Graph mode allocates a capture stream.
+pub fn GpuBencher.with_config(name: str, config: BenchConfig, device: i32 = 0i32) -> GpuBencher fails { std.gpu.Error } {
+    let dev = std.gpu.open(device)?
+    let e0 = try { dev.event_create()? } catch { e => { dev.close(); fail e } }
+    let e1 = try { dev.event_create()? } catch { e => {
+        let _ = (try dev.event_destroy(e0)).ok()
+        dev.close()
+        fail e
+    } }
+    let bytes_per_iter = config.bytes_per_iter ?? 0u64
+    GpuBencher {
+        dev,
+        name: name.clone(),
+        schedule: gpu_schedule_new(config),
+        e0,
+        e1,
+        stream: 0u64,
+        bytes_per_iter,
+        started: false,
+        pending: false,
+        rem: 0u64,
+        graph: 0u64,
+        closed: false,
+        error: .None,
+    }
+}
+
+/// Device handle used by launch and buffer APIs.
+pub fn GpuBencher.device(b: GpuBencher) -> std.gpu.Device { b.dev }
+/// Stream for loop-body work: zero normally, or an explicit capture stream in graph mode.
+pub fn GpuBencher.stream(b: GpuBencher) -> u64 { b.stream }
+/// Device architecture, such as `sm_120a`.
+pub fn GpuBencher.arch(b: GpuBencher) -> str { b.dev.arch() }
+/// Device L2 capacity in bytes.
+pub fn GpuBencher.l2_bytes(b: GpuBencher) -> u64 { b.dev.l2_bytes() }
+/// Device peak memory bandwidth in decimal GB/s.
+pub fn GpuBencher.peak_bw_gbs(b: GpuBencher) -> f64 { b.dev.peak_bw_gbs() }
+/// First event failure observed by the infallible cursor, if any.
+pub fn GpuBencher.error(b: GpuBencher) -> Option<str> { b.error.clone() }
+
+pub fn GpuBencher.bytes(mut b: GpuBencher, n: u64) { b.bytes_per_iter = n }
+pub fn GpuBencher.flops(mut b: GpuBencher, n: u64) { b.flops_per_iter = n }
+pub fn GpuBencher.peak_tflops(mut b: GpuBencher, tf: f64) { b.peak_tflops_override = tf }
+pub fn GpuBencher.l2_flush(mut b: GpuBencher, on: bool) { b.l2_flush = on }
+pub fn GpuBencher.graph(mut b: GpuBencher, on: bool) {
+    if on && !b.use_graph && b.stream == 0u64 {
+        let created = try b.dev.stream_create()
+        match created {
+            .Ok(stream) => b.stream = stream,
+            .Err(e) => { let _ = gpu_bencher_set_error(mut b, e) },
+        }
+    }
+    b.use_graph = on
+}
+pub fn GpuBencher.check_parity(mut b: GpuBencher, p: GpuParity) { b.parity = .Some(p) }
+
+priv fn gpu_bencher_set_error(mut b: GpuBencher, e: std.gpu.Error) -> bool {
+    if b.error is .None { b.error = .Some(e.message()) }
+    false
+}
+
+priv fn gpu_bencher_event_start(mut b: GpuBencher) -> bool {
+    if b.l2_flush {
+        let flushed = try b.dev.flush_l2(b.stream)
+        if flushed is .Err(e) { return gpu_bencher_set_error(mut b, e) }
+    }
+    let recorded = try b.dev.event_record(b.e0, b.stream)
+    if recorded is .Err(e) { return gpu_bencher_set_error(mut b, e) }
+    b.pending = true
+    true
+}
+
+priv fn gpu_bencher_event_end(mut b: GpuBencher) -> Option<u64> {
+    let recorded = try b.dev.event_record(b.e1, b.stream)
+    if recorded is .Err(e) {
+        let _ = gpu_bencher_set_error(mut b, e)
+        return .None
+    }
+    let synced = try b.dev.event_sync(b.e1)
+    if synced is .Err(e) {
+        let _ = gpu_bencher_set_error(mut b, e)
+        return .None
+    }
+    let elapsed = try b.dev.event_elapsed_ms(b.e0, b.e1)
+    match elapsed {
+        .Ok(ms) => {
+            b.pending = false
+            .Some(gpu_elapsed_ns(ms))
+        }
+        .Err(e) => {
+            let _ = gpu_bencher_set_error(mut b, e)
+            .None
+        }
+    }
+}
+
+priv fn gpu_bencher_start_batch(mut b: GpuBencher) -> bool {
+    if !gpu_bencher_event_start(mut b) { return false }
+    b.rem = b.schedule.batch_iters - 1u64
+    true
+}
+
+priv fn gpu_bencher_complete_batch(mut b: GpuBencher) -> bool {
+    let .Some(ns) = gpu_bencher_event_end(mut b) else { return false }
+    if !gpu_schedule_done(mut b.schedule, ns) { return false }
+    gpu_bencher_start_batch(mut b)
+}
+
+priv fn gpu_bencher_replay_graph(mut b: GpuBencher) -> bool {
+    let again = true
+    while again {
+        if !gpu_bencher_event_start(mut b) { return false }
+        for _ in 0..b.schedule.batch_iters {
+            let launched = try b.dev.graph_launch(b.graph, b.stream)
+            if launched is .Err(e) { return gpu_bencher_set_error(mut b, e) }
+        }
+        let .Some(ns) = gpu_bencher_event_end(mut b) else { return false }
+        again = gpu_schedule_done(mut b.schedule, ns)
+    }
+    false
+}
+
+/// Advances one body iteration, or finishes the cursor. Event failures stop the cursor and are
+/// available through `error()`; benchmark drivers turn them into a non-zero process exit.
+pub fn GpuBencher.step(mut b: GpuBencher) -> bool {
+    if b.closed || b.error is .Some(_) { return false }
+    if !b.started && b.l2_flush && b.schedule.cfg.fixed_batch_iters is .Some(fb) && fb > 1u64 {
+        b.error = .Some("cold-L2 GPU benchmark requires batch size 1; call b.l2_flush(false) or set fixed_batch_iters = 1")
+        return false
+    }
+    if !b.started && b.l2_flush && b.schedule.cfg.fixed_batch_iters is .None {
+        // Cold-L2 timing flushes before every measured iteration; batching multiple
+        // launches inside one event pair would measure warm L2 on iterations 2..N.
+        b.schedule.batch_iters = 1u64
+        b.schedule.phase = if b.schedule.warmup_left == 0u64 { GpuPhase.Measure } else { GpuPhase.Warmup }
+    }
+    if b.use_graph {
+        if !b.started {
+            b.started = true
+            if b.l2_flush {
+                let flushed = try b.dev.flush_l2(b.stream)
+                if flushed is .Err(e) { return gpu_bencher_set_error(mut b, e) }
+            }
+            let begun = try b.dev.graph_begin(b.stream)
+            if begun is .Err(e) { return gpu_bencher_set_error(mut b, e) }
+            b.capturing = true
+            return true
+        }
+        if b.capturing {
+            b.capturing = false
+            let ended = try b.dev.graph_end(b.stream)
+            match ended {
+                .Ok(g) => b.graph = g,
+                .Err(e) => return gpu_bencher_set_error(mut b, e),
+            }
+            return gpu_bencher_replay_graph(mut b)
+        }
+        return false
+    }
+    if !b.started {
+        b.started = true
+        return gpu_bencher_start_batch(mut b)
+    }
+    if b.rem > 0u64 {
+        b.rem -= 1u64
+        return true
+    }
+    if b.pending { return gpu_bencher_complete_batch(mut b) }
+    false
+}
+
+/// Drains outstanding work, destroys graph/events/stream, and closes the device. Idempotent.
+pub fn GpuBencher.close(mut b: GpuBencher) {
+    if b.closed { return }
+    b.closed = true
+    if b.capturing {
+        b.capturing = false
+        let ended = try b.dev.graph_end(b.stream)
+        if ended is .Ok(exec) { b.graph = exec }
+    }
+    if b.pending || b.started { let _ = (try b.dev.stream_sync(b.stream)).ok() }
+    if b.graph != 0u64 {
+        let _ = (try b.dev.graph_destroy(b.graph)).ok()
+        b.graph = 0u64
+    }
+    if b.e0 != 0u64 { let _ = (try b.dev.event_destroy(b.e0)).ok(); b.e0 = 0u64 }
+    if b.e1 != 0u64 { let _ = (try b.dev.event_destroy(b.e1)).ok(); b.e1 = 0u64 }
+    if b.stream != 0u64 { let _ = (try b.dev.stream_destroy(b.stream)).ok(); b.stream = 0u64 }
+    b.dev.close()
+}
+
+/// Computes canonical batch statistics and GPU roofline/parity metadata, then releases the device.
+pub fn GpuBencher.finish(mut b: GpuBencher) -> BenchReport {
+    let none: Vec<u64> = []
+    let stats = BenchStats.from_batches(b.schedule.batch_ns.view_of(), none.view_of(), b.schedule.batch_iters)
+    let median = stats.median_ns_per_iter
+    let raw_peak_bw = b.dev.peak_bw_gbs()
+    let peak_bw = if raw_peak_bw > 0.0 && raw_peak_bw.is_finite() { raw_peak_bw } else { 0.0 }
+    let raw_peak_tf = if b.peak_tflops_override > 0.0 { b.peak_tflops_override } else { b.dev.peak_fp32_tflops() }
+    let peak_tf = if raw_peak_tf > 0.0 && raw_peak_tf.is_finite() { raw_peak_tf } else { 0.0 }
+    let bw = gpu_bw_gbs(b.bytes_per_iter, median)
+    let tf = gpu_tflops(b.flops_per_iter, median)
+    let meta = GpuBenchMeta {
+        device: b.dev.name(),
+        arch: b.dev.arch(),
+        uuid: b.dev.uuid(),
+        l2_flush: b.l2_flush,
+        graph: b.use_graph,
+        bytes_per_iter: b.bytes_per_iter,
+        flops_per_iter: b.flops_per_iter,
+        bw_gbs: bw,
+        peak_bw_gbs: peak_bw,
+        bw_pct_peak: gpu_pct_peak(bw, peak_bw),
+        tflops: tf,
+        peak_tflops: peak_tf,
+        flops_pct_peak: gpu_pct_peak(tf, peak_tf),
+        parity_ok: match b.parity { .Some(p) => .Some(p.ok), .None => .None },
+        parity_bitdiff: match b.parity { .Some(p) => p.bitdiff, .None => 0u64 },
+        parity_max_abs: match b.parity { .Some(p) => p.max_abs, .None => 0.0 },
+        parity_cos: match b.parity { .Some(p) => p.cos, .None => 0.0 },
+    }
+    let bytes: Option<u64> = if b.bytes_per_iter > 0u64 { Option.Some(b.bytes_per_iter) } else { Option.None }
+    let mb = compute_mb_per_sec(bytes, median)
+    let report = BenchReport {
+        name: b.name.clone(),
+        stats,
+        bytes_per_iter: bytes,
+        mb_per_sec: mb,
+        hw: .None,
+        rss_bytes: std.perf.rss_bytes(),
+        peak_rss_bytes: std.perf.peak_rss_bytes(),
+        checksum: 0u64,
+        batch_ns: b.schedule.batch_ns.clone(),
+        gpu: .Some(meta),
+    }
+    b.close()
+    report
+}
+
+/// One requested paired round. Call A then B for `BaseFirst`, or B then A for `CandFirst`.
+@derive(Copy)
+pub struct GpuAbbaSlot {
+    pub round: u64,
+    pub iters: u64,
+    pub l2_flush: bool,
+    pub order: std.perf.PairOrder,
+}
+
+/// Closure-free ABBA cursor matching `PairedRun.next` / `record` / `report`.
+pub struct GpuAbba {
+    priv rounds: u64,
+    priv iters: u64,
+    priv l2_flush: bool,
+    priv cursor: u64,
+    priv samples: Vec<std.perf.PairedSample>,
+}
+
+pub fn GpuAbba.open(rounds: u64, iters: u64, l2_flush: bool) -> GpuAbba {
+    GpuAbba { rounds, iters, l2_flush, cursor: 0u64, samples: Vec.with_capacity<std.perf.PairedSample>(rounds) }
+}
+
+pub fn GpuAbba.next(run: GpuAbba) -> Option<GpuAbbaSlot> {
+    if run.cursor >= run.rounds { return .None }
+    let order = if std.perf.stats.abba_order(run.cursor) == (0u64, 1u64) {
+        std.perf.PairOrder.BaseFirst
+    } else {
+        std.perf.PairOrder.CandFirst
+    }
+    .Some(GpuAbbaSlot { round: run.cursor, iters: run.iters, l2_flush: run.l2_flush, order })
+}
+
+pub fn GpuAbba.record(mut run: GpuAbba, base_ns: u64, cand_ns: u64) {
+    if run.cursor >= run.rounds { return }
+    run.samples.push(std.perf.PairedSample {
+        pair_idx: run.cursor,
+        order: std.perf.PairOrder.of(run.cursor),
+        base_ns,
+        cand_ns,
+    })
+    run.cursor += 1u64
+}
+
+pub fn GpuAbba.report(run: GpuAbba, verdict: std.perf.stats.VerdictConfig = std.perf.stats.VerdictConfig.default()) -> std.perf.PairedReport {
+    std.perf.PairedReport.from_samples(run.samples.view_of(), verdict)
+}
+
+priv fn gpu_abba_start(mut dev: std.gpu.Device, e0: u64, flush: bool) fails { std.gpu.Error } {
+    if flush { dev.flush_l2(0u64)? }
+    dev.event_record(e0, 0u64)?
+}
+
+priv fn gpu_abba_end(mut dev: std.gpu.Device, e0: u64, e1: u64) -> u64 fails { std.gpu.Error } {
+    dev.event_record(e1, 0u64)?
+    dev.event_sync(e1)?
+    gpu_elapsed_ns(dev.event_elapsed_ms(e0, e1)?)
+}
+
+/// Times paired A/B batches with alternating A-B/B-A order on a caller-owned device.
+/// Absolute durations are nanoseconds per batch of `iters` launches, not per launch. Callback
+/// failures propagate through `E`; event failures use `std.gpu.Error`, and both clean up events.
+pub fn gpu_bench_abba(_name: str, mut dev: std.gpu.Device, rounds: u64, iters: u64, l2_flush: bool, run_a: () -> () fails E, run_b: () -> () fails E) -> std.perf.PairedReport fails { std.gpu.Error, E } {
+    let e0 = dev.event_create()?
+    let e1 = try { dev.event_create()? } catch { e => {
+        let _ = (try dev.event_destroy(e0)).ok()
+        fail e
+    } }
+    errdefer {
+        let _ = (try dev.sync()).ok()
+        let _ = (try dev.event_destroy(e0)).ok()
+        let _ = (try dev.event_destroy(e1)).ok()
+    }
+    let run = GpuAbba.open(rounds, iters, l2_flush)
+    while run.next() is .Some(slot) {
+        let base_ns = 0u64
+        let cand_ns = 0u64
+        if slot.order is std.perf.PairOrder.BaseFirst {
+            gpu_abba_start(mut dev, e0, l2_flush)?
+            for _ in 0..iters { run_a()? }
+            base_ns = gpu_abba_end(mut dev, e0, e1)?
+            gpu_abba_start(mut dev, e0, l2_flush)?
+            for _ in 0..iters { run_b()? }
+            cand_ns = gpu_abba_end(mut dev, e0, e1)?
+        } else {
+            gpu_abba_start(mut dev, e0, l2_flush)?
+            for _ in 0..iters { run_b()? }
+            cand_ns = gpu_abba_end(mut dev, e0, e1)?
+            gpu_abba_start(mut dev, e0, l2_flush)?
+            for _ in 0..iters { run_a()? }
+            base_ns = gpu_abba_end(mut dev, e0, e1)?
+        }
+        run.record(base_ns, cand_ns)
+    }
+    let _ = (try dev.sync()).ok()
+    let _ = (try dev.event_destroy(e0)).ok()
+    let _ = (try dev.event_destroy(e1)).ok()
+    run.report()
+}
