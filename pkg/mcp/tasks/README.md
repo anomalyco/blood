@@ -47,9 +47,14 @@ the public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
 - **Bounded, non-echoed `taskId`:** `taskId` is capped at `1_024` bytes (matching
   `mcp.Session.Config.max_id_bytes`; configurable in `Store.Config.max_task_id_bytes`). Error
   messages never echo `taskId`, unknown method names, or untrusted `resultType` / `status` strings.
-- **Deferred `subscriptions/listen` `taskIds`:** `notify_status` and `decode_notification` handle
-  `notifications/tasks` payloads, while `subscriptions/listen` `taskIds` request/ack helpers are
-  deferred.
+- **`subscriptions/listen` `taskIds`:** `with_task_ids` and `task_ids` attach and extract bounded,
+  deduplicated `notifications.taskIds` (up to 1,024 IDs of at most 1,024 bytes each) on
+  `mcp.SubscriptionFilter` for requests and acknowledgements (omitting the key when empty).
+  `parse_listen_task_ids` enforces `io.modelcontextprotocol/tasks` with `-32021`
+  (`missing_capability_error()`) whenever `taskIds` is present on a `mcp.ListenRequest`, and
+  returns `.None` when absent. `notify_status` sends `notifications/tasks` via
+  `mcp.Session.notify_subscription` so every frame carries
+  `_meta["io.modelcontextprotocol/subscriptionId"]`.
 - **No `mcp.http` dependency:** `name_header_mappings()` returns `Vec<(str, str)>` so callers
   using `pkg/mcp/http` can convert entries into `mcp.http.NameMapping` without pulling HTTP/SSE
   code into stdio-only consumers.

@@ -60,10 +60,22 @@ mutable local state, and `std.mem.Arena`.
   `Session.log`, per-request `Session.log_call` (emits `Outbound.Kind.CallNotification(call)`;
   modern calls require `_meta["io.modelcontextprotocol/logLevel"]` and are suppressed when absent),
   automatic `*/list_changed` on `Session.set_catalog`, and manual
-  `Session.notify_list_changed(ListKind)` for dynamic lists. `server/discover` omits `listChanged`
-  in `2026-07-28` until `subscriptions/listen` is implemented.
-- **Out of scope for `2026-07-28`:** `subscriptions/listen`, `input_required` multi-round-trip
-  results, and `io.modelcontextprotocol/tasks`.
+  `Session.notify_list_changed(ListKind)` for dynamic lists.
+- **Subscriptions (`2026-07-28` `subscriptions/listen`):** opt-in, sans-I/O helpers layered on
+  `UnhandledRequestPolicy.Forward` + `Event.Request`: `parse_listen_request`, `SubscriptionFilter`
+  (typed `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`,
+  plus open `extra` JSON object fields for extensions such as `taskIds`),
+  `Session.ack_subscription`,
+  `Session.notify_subscription`, `Session.notify_subscription_list_changed`,
+  `Session.notify_subscription_resource_updated`, `Session.close_subscription` (graceful closure
+  with `resultType: "complete"` and `_meta["io.modelcontextprotocol/subscriptionId"]`), and
+  `extract_subscription_id`. `pkg/mcp/client` adds `Client.listen_subscriptions`,
+  `decode_subscription_ack`, `decode_subscription_result`, `decode_resource_updated`, and
+  `subscription_id_matches_call`. `server/discover` still omits `listChanged` and
+  `resources.subscribe` on `2026-07-28` so servers that do not handle forwarded
+  `subscriptions/listen` never falsely advertise them.
+- **Out of scope for `2026-07-28`:** `input_required` multi-round-trip results, and
+  `io.modelcontextprotocol/tasks`.
 - **Framing & safety:** `id: null` and JSON-RPC batches are rejected with `-32600` (malformed
   batches such as `[1, bad` return `-32700`). Invalid UTF-8 and lone UTF-16 surrogates return
   `-32700`. Error responses with an unreadable `id` omit `"id"` once `2025-11-25` is negotiated or
