@@ -5,34 +5,38 @@ against system `libsqlite3` in three configurations: `sq_stock` (default pragmas
 (64 MiB cache, `temp_store=MEMORY`, `synchronous=NORMAL` for writers, `mmap_size=0`), and
 `sq_mmap` (`sq_tuned` with `mmap_size=268435456`).
 
-Zero Python. Requires a Blood compiler (or a prebuilt `libbsqlite.so` and `blood_sqlite.h`),
-a C11 compiler, `libsqlite3` development headers, `awk`, and `jq`.
+Zero Python, shell, `awk`, or `jq`: the driver lives in `blood-dev bench-bsqlite`
+(`apps/bdev/bench/bsqlite/`). Requires `blood-dev`, a Blood compiler (or a prebuilt
+`libbsqlite.so` and `blood_sqlite.h`), a C11 compiler, and `libsqlite3` development headers.
 
 ## Build and run
 
+Run from the repository root:
+
 ```sh
 # Build libbsqlite.so and the C11 worker/driver binaries into bench/bsqlite/out/
-sh bench/bsqlite/build.sh
+blood-dev bench-bsqlite --build-only
 
 # Reuse a prebuilt libbsqlite.so (expects blood_sqlite.h beside it or via --header)
-sh bench/bsqlite/build.sh --bsqlite-so path/to/libbsqlite.so
+blood-dev bench-bsqlite --build-only --bsqlite-so path/to/libbsqlite.so
 
 # Run 3 rounds (default) with SQLite FULLMUTEX and write bench/bsqlite/out/bsqlite.json
-sh bench/bsqlite/run.sh
+blood-dev bench-bsqlite
 
 # Quick 1-round smoke run to a custom path
-sh bench/bsqlite/run.sh --rounds 1 --mutex fullmutex --out bench/bsqlite/out/smoke.json
+blood-dev bench-bsqlite --rounds 1 --mutex fullmutex --out bench/bsqlite/out/smoke.json
 
 # Run both FULLMUTEX and NOMUTEX modes (top-level summary reflects fullmutex; both under .modes)
-sh bench/bsqlite/run.sh --rounds 5 --mutex both --out -
+blood-dev bench-bsqlite --rounds 5 --mutex both --out -
 
 # Verify the driver rejects a perturbed workload result
-sh bench/bsqlite/run.sh --selftest
+blood-dev bench-bsqlite --selftest
 ```
 
-`bench/bsqlite/run.sh` builds automatically when artifacts are missing from `--out-dir` and runs
-fixtures inside a temporary directory removed on exit. Pass `--rebuild` (or `BENCH_REBUILD=1`) to
-force a rebuild. `out/` is gitignored.
+`blood-dev bench-bsqlite` builds automatically when artifacts are missing from `--out-dir` and
+runs fixtures inside a temporary directory removed on exit. Pass `--build-only` to always rebuild
+without running, or `--rebuild` (or `BENCH_REBUILD=1`) to force a rebuild before running. `out/`
+is gitignored.
 
 ## Environment variables (`bench_v2.c`)
 

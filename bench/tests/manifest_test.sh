@@ -1,8 +1,9 @@
 #!/bin/sh
 # bench/tests/manifest_test.sh — self-tests for the remaining shell benchmark harnesses:
-# bench/bsqlite/run.sh, bench/bsqlite/build.sh and bench/blood-test/run.sh.
-# The manifest checker, unified runner and CLI suite live in blood-dev now (blood-dev
-# bench-validate, bench-run and bench-cli-suite); apps/bdev/bench/{run,cli}/*_tests.blood cover them, and the bench-receipts
+# bench/blood-test/run.sh.
+# The manifest checker, unified runner, bsqlite suite and CLI suite live in blood-dev now
+# (blood-dev bench-validate, bench-run, bench-bsqlite and bench-cli-suite);
+# apps/bdev/bench/{run,bsqlite,cli}/*_tests.blood cover them, and the bench-receipts
 # workflow runs blood-dev bench-validate on the real manifest.
 set -u
 unset CDPATH
@@ -31,91 +32,6 @@ fail() {
     FAIL=$((FAIL + 1))
     printf 'FAIL %s: %s\n' "$1" "$2" >&2
 }
-
-# 1. bsqlite/run.sh and bsqlite/build.sh argument validation and report classification.
-if sh "$BENCH_DIR/bsqlite/run.sh" --rounds 0 >"$WORK/out" 2>"$WORK/err"; then
-    fail "bsqlite/run.sh rejects --rounds 0" "exited 0"
-else
-    ok "bsqlite/run.sh rejects --rounds 0"
-fi
-
-if sh "$BENCH_DIR/bsqlite/run.sh" --mutex bogus >"$WORK/out" 2>"$WORK/err"; then
-    fail "bsqlite/run.sh rejects invalid --mutex" "exited 0"
-else
-    ok "bsqlite/run.sh rejects invalid --mutex"
-fi
-
-# bsqlite/run.sh --selftest must reject unrelated worker crash (HARNESS FAILED without del_ro_count mismatch)
-mkdir -p "$WORK/fake-bsq"
-: >"$WORK/fake-bsq/libbsqlite.so"
-printf '#!/bin/sh\nexit 0\n' >"$WORK/fake-bsq/bench_v2_bsqlite"
-printf '#!/bin/sh\nexit 0\n' >"$WORK/fake-bsq/bench_v2_sqlite"
-printf '#!/bin/sh\nprintf "FAIL: engine=bsqlite round=1: worker exited with code 127\\nFAIL: vacuum_delete_40k engine=bsqlite round=1: missing\\nHARNESS FAILED: 2 error(s).\\n" >&2\nexit 3\n' >"$WORK/fake-bsq/bench_v2_driver"
-chmod +x "$WORK/fake-bsq/bench_v2_bsqlite" "$WORK/fake-bsq/bench_v2_sqlite" "$WORK/fake-bsq/bench_v2_driver"
-if sh "$BENCH_DIR/bsqlite/run.sh" --selftest --out-dir "$WORK/fake-bsq" >"$WORK/out" 2>"$WORK/err"; then
-    fail "bsqlite/run.sh --selftest rejects unrelated crash" "exited 0"
-else
-    ok "bsqlite/run.sh --selftest rejects unrelated crash"
-fi
-
-# bsqlite/run.sh classifies worker launch crash as error (not parity_failed), even with missing vacuum_delete_40k
-rc=0
-sh "$BENCH_DIR/bsqlite/run.sh" --rounds 1 --out-dir "$WORK/fake-bsq" --out "$WORK/fake-crash.json" >"$WORK/out" 2>"$WORK/err" || rc=$?
-if [ "$rc" -ne 0 ] && jq -e '.status == "error" and .parity.ok == false and .parity.mismatches == 0' "$WORK/fake-crash.json" >/dev/null 2>&1; then
-    ok "bsqlite/run.sh reports worker launch crash as error"
-else
-    fail "bsqlite/run.sh reports worker launch crash as error" "rc=$rc json=$(cat "$WORK/fake-crash.json" 2>/dev/null)"
-fi
-
-# bsqlite/run.sh rejects VERIFIED row-count mismatch (does not emit parity.ok: true)
-cat >"$WORK/fake-bsq/bench_v2_driver" <<'EOF'
-#!/bin/sh
-printf 'VERIFIED: 2 cells x 4 engines x 1 rounds: 8 digests matched\n'
-printf 'workload\tfamily\trole\trw\tbsqlite_med\tbsqlite_min\tsq_stock_med\tsq_stock_min\tsq_tuned_med\tsq_tuned_min\tsq_mmap_med\tsq_mmap_min\tdigest\n' >"$BENCH_BSQLITE_TSV"
-printf 'only_one\tPK\trow\tread\t10\t10\t20\t20\t20\t20\t20\t20\t0123456789abcdef\n' >>"$BENCH_BSQLITE_TSV"
-exit 0
-EOF
-chmod +x "$WORK/fake-bsq/bench_v2_driver"
-rc=0
-sh "$BENCH_DIR/bsqlite/run.sh" --rounds 1 --out-dir "$WORK/fake-bsq" --out "$WORK/fake-badtsv.json" >"$WORK/out" 2>"$WORK/err" || rc=$?
-if [ "$rc" -ne 0 ] && jq -e '.status == "error" and .parity.ok == false' "$WORK/fake-badtsv.json" >/dev/null 2>&1; then
-    ok "bsqlite/run.sh rejects TSV row-count mismatch"
-else
-    fail "bsqlite/run.sh rejects TSV row-count mismatch" "rc=$rc json=$(cat "$WORK/fake-badtsv.json" 2>/dev/null)"
-fi
-
-# bsqlite/run.sh isolates LC_ALL=C under comma-decimal locale
-cat >"$WORK/fake-bsq/bench_v2_driver" <<'EOF'
-#!/bin/sh
-printf 'VERIFIED: 1 cells x 4 engines x 1 rounds: 4 digests matched\n'
-printf 'workload\tfamily\trole\trw\tbsqlite_med\tbsqlite_min\tsq_stock_med\tsq_stock_min\tsq_tuned_med\tsq_tuned_min\tsq_mmap_med\tsq_mmap_min\tdigest\n' >"$BENCH_BSQLITE_TSV"
-printf 'one\tPK\trow\tread\t10.0\t10.0\t15.0\t15.0\t20.0\t20.0\t25.0\t25.0\t0123456789abcdef\n' >>"$BENCH_BSQLITE_TSV"
-exit 0
-EOF
-chmod +x "$WORK/fake-bsq/bench_v2_driver"
-if LC_ALL=de_DE.UTF-8 sh "$BENCH_DIR/bsqlite/run.sh" --rounds 1 --out-dir "$WORK/fake-bsq" --out "$WORK/fake-loc.json" >"$WORK/out" 2>"$WORK/err" \
-    && jq -e '.status == "ok" and .parity.ok == true and .families[0].ratio_stock == 1.5' "$WORK/fake-loc.json" >/dev/null 2>&1; then
-    ok "bsqlite/run.sh handles LC_ALL=de_DE.UTF-8 cleanly"
-else
-    fail "bsqlite/run.sh handles LC_ALL=de_DE.UTF-8 cleanly" "$(cat "$WORK/err" "$WORK/fake-loc.json" 2>/dev/null)"
-fi
-
-# bsqlite/run.sh rejects leading-zero --rounds and empty --out-dir
-if sh "$BENCH_DIR/bsqlite/run.sh" --rounds 03 >"$WORK/out" 2>"$WORK/err"; then
-    fail "bsqlite/run.sh rejects --rounds 03" "exited 0"
-else
-    ok "bsqlite/run.sh rejects --rounds 03"
-fi
-if sh "$BENCH_DIR/bsqlite/run.sh" --out-dir '' --rounds 1 >"$WORK/out" 2>"$WORK/err"; then
-    fail "bsqlite/run.sh rejects empty --out-dir" "exited 0"
-else
-    ok "bsqlite/run.sh rejects empty --out-dir"
-fi
-if sh "$BENCH_DIR/bsqlite/build.sh" --out-dir '' >"$WORK/out" 2>"$WORK/err"; then
-    fail "bsqlite/build.sh rejects empty --out-dir" "exited 0"
-else
-    ok "bsqlite/build.sh rejects empty --out-dir"
-fi
 
 # 2. blood-test/run.sh CLI validation, std-store sealing, timeouts, profile probes and rival probes.
 # blood-test runner CLI validation (empty, duplicate, wildcard, leading-zero --runs)
