@@ -72,6 +72,7 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.snapshots = blood.lsp.SnapshotStore.new()
     be.open_base_text.clear()
     be.indexed_digests.clear()
+    be.failing_closed = Set.new()
     be.nav_by_uri = Map.new()
     be.uri_by_rel = Map.new()
     be.has_indexed = false
@@ -449,9 +450,19 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         if !d.is_upstream_std && uri_by_rel.contains_str(d.path) && (d.id.hi != 0u64 || d.id.lo != 0u64)
     ]
     if open_products.len() == 0u64 {
+        be.failing_closed = Set.new()
         let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
         return lsp_build_diag_reply(be.open_docs, Map.new())
     }
+    let retained_closed = lsp_retained_closed_defs(
+        read, be.failing_closed, uri_by_rel, upstream_pkgs,
+    )
+    let (retry_owner, saved_open): (Option<blood.store_v2.Session>, Vec<blood_core.Product>) =
+        if retained_closed.is_empty() {
+            (.None, [])
+        } else {
+            (.Some(owner.clone()), open_products.clone())
+        }
     request.scope = .Roots(open_products)
     // Attach frozen std proofs strictly after setting `.Roots(open_products)` (`std_question`
     // requires `.Roots(_)` here) and before `inspect_resident` so gen-0 / scratch-store refreshes
@@ -467,14 +478,82 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             return .None
         }
     }
-    let by_uri: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
-    let file_cache: Map<str, Option<(str, blood.lsp.LineIndex)>> = Map.new()
+    let sink = LspDiagSink {}
+    if !lsp_collect_wave_diags(
+        be, mut cs, read, uri_by_rel, upstream_paths, .Reported, mut sink,
+    ) {
+        blood.query.QuerySession.into_resident(move cs, mut be.resident)
+        return .None
+    }
+    let missing: Vec<blood_core.Product> =
+        if retry_owner is .Some && lsp_any_root_refused(cs, saved_open.view_of()) {
+            lsp_unreported_closed_products(cs, retained_closed.view_of())
+        } else { [] }
+    lsp_enrich_implicit_variants(mut be, mut cs, read, uri_by_rel, sink.by_uri)
+    blood.query.QuerySession.into_resident(move cs, mut be.resident)
+    // Re-check still-present previously failing closed defs in their own read-only wave only while
+    // an open root is refused, preserving open diagnostics and evaluating closed consts directly.
+    match move retry_owner {
+        .Some(extra_owner) => if !missing.is_empty() {
+            request.scope = .Roots(move missing)
+            let cs_closed = match (try blood.query.QuerySession.inspect_resident(
+                mut be.resident, move extra_owner, request,
+            )) {
+                .Ok(s) => s
+                .Err(qf) => {
+                    lsp_log("inspect failed: ${qv2_query_fault_text(qf)}")
+                    return .None
+                }
+            }
+            let ok = lsp_collect_wave_diags(
+                be, mut cs_closed, read, uri_by_rel, upstream_paths, .RootCausesOnly, mut sink,
+            )
+            blood.query.QuerySession.into_resident(move cs_closed, mut be.resident)
+            if !ok { return .None }
+        }
+        .None => ()
+    }
+    let next_failing_closed = Set.new<blood_core.DefName>()
+    for id in sink.failing_ids.items_view() {
+        if read.by_id.get_cloned(id) is .Some(ri) && ri < read.defs.len()
+            && lsp_is_closed_workspace_def(read.defs[ri], uri_by_rel, upstream_pkgs)
+        {
+            let _ = next_failing_closed.insert(read.defs[ri].name.clone())
+        }
+    }
+    be.failing_closed = move next_failing_closed
+    lsp_build_diag_reply(be.open_docs, sink.by_uri)
+}
+
+/// Which issues `lsp_collect_wave_diags` keeps from a completed query wave.
+@derive(Copy)
+priv enum LspIssueScope { Reported, RootCausesOnly }
+
+/// Accumulated diagnostics and failing member IDs across one refresh's read-only query waves.
+priv struct LspDiagSink {
+    priv by_uri: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
+    priv file_cache: Map<str, Option<(str, blood.lsp.LineIndex)>> = Map.new()
+    priv seen: Set<Vec<u8>> = Set.new()
+    priv failing_ids: Set<blood_core.DefId> = Set.new()
+}
+
+/// Hydrates deduplicated diagnostics from `cs` into `sink`; returns `false` on a malformed fault.
+priv fn lsp_collect_wave_diags(
+    be: LspBackend,
+    mut cs: blood.query.QuerySession,
+    read: K2Read,
+    uri_by_rel: Map<str, str>,
+    upstream_paths: Set<str>,
+    scope: LspIssueScope,
+    mut sink: LspDiagSink,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
     let contexts = query_issue_contexts(mut cs, read.sites)
     for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+        if scope is .RootCausesOnly && issue.blocked { continue }
+        if !sink.seen.insert(blood_core.packed(issue)) { continue }
         let .Some(groups) = qv2_diagnostic_groups(issue) else {
             lsp_log("refresh failed: malformed fault payload")
-            blood.query.QuerySession.into_resident(move cs, mut be.resident)
-            return .None
+            return false
         }
         let ctx = contexts.get_cloned(issue.member)
         let fb = match read.by_id.get_cloned(issue.member) {
@@ -482,16 +561,86 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             .None => ""
         }
         let names = blood.diag.ctx_names(ctx)
+        let emitted = false
         for group in groups {
             let wd = blood.diag.hydrate_fault_with_names(group, ctx, names, Map.new(), 0u32)
-            if lsp_ws_to_diagnostic(be, wd, fb, uri_by_rel, upstream_paths, mut file_cache, be.encoding) is .Some((uri, diag)) {
-                by_uri.push_entry<str, blood.lsp.Diagnostic>(uri, diag)
+            if lsp_ws_to_diagnostic(
+                be, wd, fb, uri_by_rel, upstream_paths, mut sink.file_cache, be.encoding,
+            ) is .Some((uri, diag)) {
+                sink.by_uri.push_entry<str, blood.lsp.Diagnostic>(uri, diag)
+                emitted = true
             }
         }
+        if emitted && !issue.blocked && issue.member_id() is .Some(id) {
+            let _ = sink.failing_ids.insert(id)
+        }
     }
-    lsp_enrich_implicit_variants(mut be, mut cs, read, uri_by_rel, by_uri)
-    blood.query.QuerySession.into_resident(move cs, mut be.resident)
-    lsp_build_diag_reply(be.open_docs, by_uri)
+    true
+}
+
+/// True when `d` is a non-zero definition in a closed, non-upstream workspace file.
+priv fn lsp_is_closed_workspace_def(
+    d: K2Def,
+    uri_by_rel: Map<str, str>,
+    upstream_pkgs: Set<str>,
+) -> bool {
+    if (d.id.hi == 0 && d.id.lo == 0) || upstream_pkgs.contains_str(d.name.pkg) {
+        return false
+    }
+    let rel = cli_path_key(d.path)
+    rel != "" && !uri_by_rel.contains_str(rel) && !blood.drive_core.pkg_external_dir(rel)
+}
+
+/// Resolves still-present closed workspace definitions from `wanted` in the current snapshot.
+priv fn lsp_retained_closed_defs(
+    read: K2Read,
+    wanted: Set<blood_core.DefName>,
+    uri_by_rel: Map<str, str>,
+    upstream_pkgs: Set<str>,
+) -> Vec<(blood_core.DefId, blood_core.Phase)> {
+    if wanted.is_empty() { return [] }
+    let out: Vec<(blood_core.DefId, blood_core.Phase)> = []
+    for d in read.defs {
+        if wanted.contains(d.name) && lsp_is_closed_workspace_def(d, uri_by_rel, upstream_pkgs) {
+            let phase: blood_core.Phase = if d.tag == "const" { .Bake } else { .Access }
+            out.push((d.id, phase))
+        }
+    }
+    out
+}
+
+/// True when any requested open member root settled as refused in `cs`.
+priv fn lsp_any_root_refused(
+    cs: blood.query.QuerySession,
+    roots: [blood_core.Product],
+) -> bool {
+    if cs.is_clean() { return false }
+    roots.any { p =>
+        blood.query.QuerySession.member_id(p) is .Some(id) && cs.member_refused(id)
+    }
+}
+
+/// Returns products for `retained` closed defs not already refused or reported in `cs`.
+/// Constants also request `.Bake` explicitly because a gapped wave skips automatic const baking.
+priv fn lsp_unreported_closed_products(
+    cs: blood.query.QuerySession,
+    retained: [(blood_core.DefId, blood_core.Phase)],
+) -> Vec<blood_core.Product> {
+    let reported = Set.new<blood_core.DefId>()
+    for issue in cs.result.issues {
+        if !issue.blocked && issue.member_id() is .Some(id) {
+            let _ = reported.insert(id)
+        }
+    }
+    let out: Vec<blood_core.Product> = []
+    for (id, phase) in retained {
+        if cs.member_refused(id) || reported.contains(id) { continue }
+        out.push(blood.query.member_product(id, .Access))
+        if phase is .Bake {
+            out.push(blood.query.member_product(id, .Bake))
+        }
+    }
+    out
 }
 
 priv fn lsp_lookup_nav(be: LspBackend, uri: str, query_off: u64) -> Option<LspNavSpan> {
