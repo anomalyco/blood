@@ -330,6 +330,7 @@ extern uint32_t ui_metal_test_last_emitted_glyphs(UiMetal *);
 extern void ui_metal_test_set_glyph_budget(UiMetal *, uint32_t min_per_frame, uint64_t budget_ns, bool force);
 extern bool ui_metal_test_glyph_budget_short(UiMetal *);
 extern uint64_t ui_metal_test_last_atlas_reset_ns(UiMetal *);
+extern void ui_metal_test_set_now_ns(UiMetal *, uint64_t);
 extern void ui_metal_test_mark_atlas_overflow(UiMetal *);
 extern void ui_metal_test_mark_atlas_other(UiMetal *);
 extern void ui_metal_test_schedule_atlas_wake(UiMetal *, uint64_t delay_ns);
@@ -3322,13 +3323,15 @@ static bool verify_offscreen_atlas_reset(void) {
     rapid_ok = rapid_ok && ui_metal_test_atlas_size(m) == 2048u &&
                !ui_metal_test_atlas_overflowed(m) &&
                ui_metal_test_cached_fallback_count(m) == 0u;
-    // Frame-start overflow reset also bypasses the 1s cooldown when offscreen.
+    // Frame-start overflow reset also bypasses the 1s cooldown when offscreen (1 ms later).
     uint64_t rs0 = ui_metal_test_last_atlas_reset_ns(m);
+    uint64_t fake_t1 = rs0 + 1000000uLL;
+    ui_metal_test_set_now_ns(m, fake_t1);
     ui_metal_test_mark_atlas_overflow(m);
     (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0);
     uint64_t rs1 = ui_metal_test_last_atlas_reset_ns(m);
-    cooldown_ok = rs0 != 0uLL && rs1 > rs0 && (rs1 - rs0) < 1000000000uLL &&
-                  !ui_metal_test_atlas_overflowed(m);
+    ui_metal_test_set_now_ns(m, 0uLL);
+    cooldown_ok = rs0 != 0uLL && rs1 == fake_t1 && !ui_metal_test_atlas_overflowed(m);
 #endif
     free(px);
     ui_metal_destroy(m);
@@ -3367,13 +3370,70 @@ static bool verify_offscreen_atlas_reset(void) {
     free(big);
     ui_metal_destroy(ms);
 
-    bool ok = null_ok && rapid_ok && cooldown_ok && single_ok;
+    bool spill_ok = true;
+    uint32_t spilled = 0u;
+    size_t spill_ink = 0u;
+#ifdef UI_METAL_TEST
+    // Fill the mono atlas until a batch of small glyphs spills into dedicated slots without
+    // overflowing, then reuse that entire batch (keeping every spilled slot live) ahead of 128
+    // genuinely large glyphs so only spill provenance triggers the one-shot reset-and-retry.
+    const uint32_t mw = 600u, mh = 300u;
+    const size_t mpx_bytes = (size_t)mw * mh * 4u;
+    uint8_t *mpx = calloc(mpx_bytes, 1u);
+    UiMetal *mm = ui_metal_create(NULL, mw, mh, 1.0f, true);
+    spill_ok = mpx != NULL && mm != NULL;
+    TextRun mixed[40 + 128];
+    for (uint32_t f = 0u; spill_ok && f < 80u && spilled == 0u; f++) {
+        uint16_t sm = (uint16_t)(88u * 64u + f * 8u);
+        for (uint32_t c = 0u; c < nchars; c++) {
+            for (uint32_t b = 0u; b < nbins; b++) {
+                TextRun tr = run(4.0f + 0.25f * (float)b, 0.0f, 280.0f, (float)mh,
+                                 c, 1u, 88u, 0u);
+                tr.size_milli = sm;
+                mixed[c * nbins + b] = tr;
+            }
+        }
+        (void)ui_metal_render(mm, NULL, 0, mixed, per_frame, chars, nchars,
+                              NULL, 0, NULL, 0, false, 0);
+        spilled = ui_metal_test_large_glyph_count(mm);
+    }
+    spill_ok = spill_ok && spilled > 0u && spilled <= per_frame &&
+               ui_metal_test_atlas_size(mm) == 2048u &&
+               ui_metal_atlas_overflows(mm) == 0uLL &&
+               !ui_metal_test_atlas_overflowed(mm);
+    if (spill_ok) {
+        for (uint32_t i = 0u; i < 128u; i++) {
+            float x = (i == 127u) ? 320.0f : 4.0f;
+            float rw = (i == 127u) ? 270.0f : 280.0f;
+            TextRun tr = run(x, 0.0f, rw, (float)mh, 1u, 1u, 200u, 0u);
+            tr.size_milli = (uint16_t)(200u * 64u + i * 16u);
+            mixed[per_frame + i] = tr;
+        }
+        (void)ui_metal_render(mm, NULL, 0, mixed, per_frame + 128u, chars, nchars,
+                              NULL, 0, NULL, 0, false, 0);
+        bool rd = ui_metal_read_pixels(mm, mpx, (uint64_t)mpx_bytes) == (uint64_t)mpx_bytes;
+        spill_ink = rd ? count_alpha_lit(mpx, mw, 320u, 0u, 280u, mh) : 0u;
+        spill_ok = rd && spill_ink > 1000u &&
+                   ui_metal_dropped_frames(mm) == 0uLL &&
+                   ui_metal_atlas_overflows(mm) == 1uLL &&
+                   ui_metal_dropped_glyphs(mm) == 0uLL &&
+                   ui_metal_test_large_glyph_count(mm) == 128u &&
+                   ui_metal_test_cached_fallback_count(mm) == 0u &&
+                   !ui_metal_test_atlas_overflowed(mm);
+    }
+    free(mpx);
+    ui_metal_destroy(mm);
+#endif
+
+    bool ok = null_ok && rapid_ok && cooldown_ok && single_ok && spill_ok;
     printf("large_glyphs: offscreen_atlas=%s null=%s rapid_ovf=%llu rapid_drop=%llu "
-           "frames=%u min_ink=%zu ms=%.1f cooldown=%s single_ovf=%llu single_drop=%llu\n",
+           "frames=%u min_ink=%zu ms=%.1f cooldown=%s single_ovf=%llu single_drop=%llu "
+           "spill_recover=%s spilled=%u spill_ink=%zu\n",
            ok ? "ok" : "FAILED", null_ok ? "ok" : "FAILED",
            (unsigned long long)rapid_ovf, (unsigned long long)rapid_drop,
            frames_run, min_probe_ink, elapsed_ms, cooldown_ok ? "ok" : "FAILED",
-           (unsigned long long)single_ovf, (unsigned long long)single_drop);
+           (unsigned long long)single_ovf, (unsigned long long)single_drop,
+           spill_ok ? "ok" : "FAILED", spilled, spill_ink);
     return ok;
 }
 

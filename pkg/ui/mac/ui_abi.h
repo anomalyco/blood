@@ -126,8 +126,9 @@ uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t ms
 uint64_t ui_metal_dropped_frames(UiMetal *m);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
 // Monotonic cumulative glyph-cache counters (NULL-safe, returning 0).
-// ui_metal_atlas_overflows counts committed frames that hit a glyph-atlas, hash-table, or stale
-// dedicated-pool overflow, including offscreen frames recovered by the one-shot reset-and-retry.
+// ui_metal_atlas_overflows counts committed frames that hit a glyph-atlas, hash-table, or
+// stale/spilled dedicated-pool overflow, including offscreen frames recovered by the one-shot
+// reset-and-retry.
 // ui_metal_dropped_glyphs counts fallback missing-glyph boxes emitted in committed frames (0 when
 // the one-shot offscreen retry recovers the frame).
 uint64_t ui_metal_atlas_overflows(UiMetal *m);

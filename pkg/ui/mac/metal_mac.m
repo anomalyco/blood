@@ -466,6 +466,7 @@ struct UiMetal {
     uint32_t                   color_atlas_size;
     id<MTLTexture>             large_glyph_tex[LARGE_GLYPH_CAP];
     uint64_t                   large_glyph_last_frame[LARGE_GLYPH_CAP];
+    uint8_t                    large_glyph_spill_kind[LARGE_GLYPH_CAP];
     uint64_t                   glyph_frame_seq;
     uint64_t                   dedicated_alloc_fail_frame;
     uint64_t                   atlas_grow_fail_frame;
@@ -511,6 +512,7 @@ struct UiMetal {
     uint32_t                   test_color_raster_scratch_attempts;
     uint64_t                   test_drop_retry_base_ns;
     uint64_t                   test_frame_wait_ns;
+    uint64_t                   test_now_ns;
 #endif
     id<MTLTexture>             icon_atlas_tex;
     id<MTLTexture>             icon_atlas_prev; // Pending staged growth copy source until commit.
@@ -697,6 +699,9 @@ struct UiMetal {
 };
 
 static inline uint64_t now_ns(const UiMetal *m) {
+#ifdef UI_METAL_TEST
+    if (m->test_now_ns != 0uLL) return m->test_now_ns;
+#endif
     uint64_t t = mach_absolute_time();
     // An unreadable timebase must not divide by zero: a submit latency is still a number, so a
     // ratio of 0/0 reads as nanoseconds being Mach ticks rather than crashing the frame.
@@ -2156,13 +2161,13 @@ bool ui_metal_clear_external(UiMetal *m, uint32_t slot) {
     return had;
 }
 
-// A reserved coverage texture makes every capacity/allocation failure visible, even when the
-// small atlas and hash table are full. Whitespace still has an honestly empty entry.
 static inline void note_atlas_overflow(UiMetal *m, uint8_t kind) {
     m->atlas_overflowed = true;
     m->frame_overflow_mask |= kind;
 }
 
+// A reserved coverage texture makes every capacity/allocation failure visible, even when the
+// small atlas and hash table are full. Whitespace still has an honestly empty entry.
 static const AtlasEntry *glyph_fallback(UiMetal *m) {
     static const AtlasEntry box = {
         .w = 16, .h = 24, .by = -24, .used = true, .texture = GLYPH_FALLBACK,
@@ -2447,6 +2452,9 @@ void ui_metal_test_set_glyph_budget(UiMetal *m, uint32_t min_per_frame, uint64_t
 }
 bool ui_metal_test_glyph_budget_short(UiMetal *m) { return m ? m->glyph_budget_short : false; }
 uint64_t ui_metal_test_last_atlas_reset_ns(UiMetal *m) { return m ? m->last_atlas_reset_ns : 0uLL; }
+void ui_metal_test_set_now_ns(UiMetal *m, uint64_t ns) {
+    if (m) m->test_now_ns = ns;
+}
 void ui_metal_test_mark_atlas_overflow(UiMetal *m) {
     if (m) m->atlas_overflowed = true;
 }
@@ -3237,7 +3245,8 @@ static const AtlasEntry *atlas_lookup_or_raster(
             return &m->glyph_map[slot];
         }
     }
-    // Never reset mid-frame on pressure; schedule a cooldown-gated reset at the start of a later frame so a working set larger than the cache cannot thrash every frame.
+    // Never reset mid-lookup on pressure: offscreen frames may reset and retry once before
+    // encoding, while onscreen frames schedule a cooldown-gated reset on a later frame.
     note_atlas_overflow(m, GLYPH_OVF_HASH);
     return glyph_fallback(m);
 
@@ -3299,20 +3308,15 @@ miss:;
     if (dedicated) {
         if (m->large_glyph_count == LARGE_GLYPH_CAP ||
             bytes > LARGE_GLYPH_BYTES - m->large_glyph_bytes) {
-            // Schedule a reset for large glyphs only when a dedicated slot is stale from an
-            // earlier frame, so repeating one overfull frame cannot thrash.
-            bool stale_large = false;
+            // Schedule a reset when a dedicated slot is stale from an earlier frame or holds a
+            // spilled small glyph that a clean atlas can repack; repeating an overfull frame of
+            // genuinely large glyphs cannot thrash.
+            uint8_t kind = was_large ? 0u : (is_color ? GLYPH_OVF_COLOR : GLYPH_OVF_MONO);
             for (uint32_t i = 0; i < m->large_glyph_count; i++) {
-                if (m->large_glyph_last_frame[i] != m->glyph_frame_seq) {
-                    stale_large = true;
-                    break;
-                }
+                if (m->large_glyph_last_frame[i] != m->glyph_frame_seq) kind |= GLYPH_OVF_LARGE;
+                kind |= m->large_glyph_spill_kind[i];
             }
-            if (!was_large || stale_large) {
-                uint8_t kind = stale_large ? GLYPH_OVF_LARGE : 0u;
-                if (!was_large) kind |= is_color ? GLYPH_OVF_COLOR : GLYPH_OVF_MONO;
-                note_atlas_overflow(m, kind);
-            }
+            if (kind != 0u) note_atlas_overflow(m, kind);
             return glyph_fallback(m);
         }
         // Bound dedicated texture allocation failures to one attempt per frame so persistent OOM
@@ -3434,6 +3438,8 @@ miss:;
         }
         [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)gw, (NSUInteger)gh) mipmapLevel:0 withBytes:src bytesPerRow:scratch_stride];
         m->large_glyph_last_frame[m->large_glyph_count] = m->glyph_frame_seq;
+        m->large_glyph_spill_kind[m->large_glyph_count] =
+            was_large ? 0u : (is_color ? GLYPH_OVF_COLOR : GLYPH_OVF_MONO);
         m->large_glyph_tex[m->large_glyph_count++] = tex;
         m->large_glyph_bytes += bytes;
         texture = (uint16_t)m->large_glyph_count | (is_color ? GLYPH_COLOR_BIT : 0u);
@@ -4318,6 +4324,7 @@ static bool shape_runs_to_glyphs(
         }
         CTFontRef font = cur_font;
         uint32_t g_start = *out_glyph_count;
+        uint64_t dropped_before = m->frame_dropped_glyphs;
         float zoom = ui_run_scale(tr);
         float zoom_y = ui_run_scale_y(tr, zoom);
         TextRun natural;
@@ -4595,6 +4602,7 @@ static bool shape_runs_to_glyphs(
             if (base_slot == MAX_CLIPS) {
                 // Fail closed when this run needs a clip slot and the clip table is full.
                 *out_glyph_count = g_start;
+                m->frame_dropped_glyphs = dropped_before;
                 if (__builtin_expect(m->trace.enabled, 0)) {
                     if (want_overlay) m->trace.cur.ov_runs--; else m->trace.cur.base_runs--;
                 }
@@ -6815,7 +6823,10 @@ static void reset_glyph_atlas_idle(UiMetal *m, uint32_t atlas_reasons, bool use_
     txb_frame_cache_clear(m);
     m->glyph_blit_n = 0;
     m->glyph_stage_used = 0;
-    for (uint32_t i = 0; i < m->large_glyph_count; i++) m->large_glyph_tex[i] = nil;
+    for (uint32_t i = 0; i < m->large_glyph_count; i++) {
+        m->large_glyph_tex[i] = nil;
+        m->large_glyph_spill_kind[i] = 0u;
+    }
     m->large_glyph_count = 0;
     m->large_glyph_bytes = 0;
     m->glyph_limit_reported = false;
@@ -7289,6 +7300,9 @@ uint64_t ui_metal_render_frame(
             uint32_t reasons = ATLAS_RESET_OVERFLOW |
                 atomic_exchange_explicit(&m->atlas_reset_bits, 0u, memory_order_acq_rel);
             reset_glyph_atlas_idle(m, reasons, true);
+            m->dedicated_alloc_fail_frame = 0uLL;
+            m->atlas_grow_fail_frame = 0uLL;
+            m->color_atlas_fail_frame = 0uLL;
             for (uint32_t i = 0u; i < CLIP_DEDUP_SIZE; i++) {
                 if (m->clip_dedup[i].gen == m->clip_dedup_gen &&
                     m->clip_dedup[i].slot >= cn_before_glyphs) {
