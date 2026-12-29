@@ -26,6 +26,10 @@ let wire = zip.Archive.to_bytes(out)
 - `Archive.bytes(archive, path, opts)` and `Archive.bytes_at(archive, index, opts)` return
   verified uncompressed bytes (length and CRC-32 checked). Names are matched exactly; case fold
   and slash normalization are caller policy.
+- `Reader.open(data, options)` runs the same checks as `from_bytes_with` but borrows `data`
+  instead of copying each entry's compressed bytes. `entries`, `find`, `bytes` and `bytes_at` work
+  as on `Archive` (entries' `raw_compressed` is empty); `compressed_size(index)` gives the payload
+  length.
 - `Archive.entries(archive)` returns borrowed entry metadata in central-directory order, including
   `version_made_by`, `external_attrs` and `raw_compressed` (the exact stored/deflated payload bytes)
   for lossless rewriting.
