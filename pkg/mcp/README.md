@@ -59,17 +59,19 @@ mutable local state, and `std.mem.Arena`.
   `Session.notify_list_changed(ListKind)` for dynamic lists. `server/discover` omits `listChanged`
   in `2026-07-28` until `subscriptions/listen` is implemented.
 - **Out of scope for `2026-07-28`:** `subscriptions/listen`, `input_required` multi-round-trip
-  results, `io.modelcontextprotocol/tasks`, and non-object `structuredContent` (and non-object
-  `outputSchema`).
+  results, and `io.modelcontextprotocol/tasks`.
 - **Framing & safety:** `id: null` and JSON-RPC batches are rejected with `-32600` (malformed
   batches such as `[1, bad` return `-32700`). Invalid UTF-8 and lone UTF-16 surrogates return
   `-32700`. Error responses with an unreadable `id` omit `"id"` once `2025-11-25` is negotiated or
   any `_meta["io.modelcontextprotocol/protocolVersion"]` string has been seen (and emit
-  `"id":null` otherwise, such as while `Uninitialized` or on `2025-06-18`). `Schema` and
-  `JsonObject` are sealed, validated, and compacted with no `\r` or `\n` while preserving exact
-  number lexemes. `Schema` validates strict JSON syntax (UTF-8, no lone surrogates) and top-level
-  `"type": "object"` only; callers own full JSON Schema dialect validation, input validation, and
-  output conformance. `LineFramer` strips a trailing `\r`, skips blank lines, flushes a non-empty
+  `"id":null` otherwise, such as while `Uninitialized` or on `2025-06-18`). `Schema`, `JsonObject`,
+  and `JsonValue` are sealed, validated, and compacted with no `\r` or `\n` while preserving exact
+  number lexemes. `Schema` (used for `Tool.input_schema`) validates strict JSON syntax and
+  top-level `"type": "object"`; `Tool.output_schema` accepts any `JsonObject` and
+  `Tool.Result.structured` accepts any `JsonValue` (SEP-2106, passed through as-is across eras;
+  handshake-era `2025-*` clients expect objects). Callers own full JSON Schema dialect validation,
+  input validation, and output conformance. `LineFramer` strips a trailing `\r`, skips blank lines,
+  flushes a non-empty
   final line at EOF, and discards overlong lines in O(1) memory until `\n`.
 - **Single size limit:** `mcp.stdio.Runner` reads `session.max_message_bytes()` (default 4 MiB)
   as the single source of truth for inbound line length. `mcp.stdio.Config` only sets
