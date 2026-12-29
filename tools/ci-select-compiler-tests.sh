@@ -691,7 +691,6 @@ while IFS= read -r f; do
     compiler/emit/native/probe/paths.blood)
       pick "compiler/emit/darwin_shim_tests.blood"
       ;;
-    compiler/emit/shard/plan/scan.blood) pick "compiler/emit/target_dead_hooks_tests.blood" ;;
     compiler/emit/inline_opt.blood|compiler/emit/inline_opt/rewrite.blood|compiler/emit/check_bir_rewrite.blood|compiler/emit/check_bir_rewrite/analysis.blood|compiler/emit/direct/leaves.blood|compiler/emit/unit_ir_cache/scan.blood) pick "compiler/emit/fork_opt_tests.blood" ;;
     compiler/codec/expr/read_work.blood) pick "compiler/codec/tests/codec_expr_read_stack_tests.blood" ;;
     compiler/link/nominal_instances.blood|compiler/link/nominal.blood) pick "compiler/link/nominal_tests.blood"; pick "compiler/link/nominal_handoff_tests.blood"; pick "compiler/link/nominal_pipeline_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
