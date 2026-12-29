@@ -2768,6 +2768,27 @@ if command -v jq >/dev/null 2>&1; then
     run_bad "compiler-plan.sh rejects INITIAL_RELEASE=true with publish=true" \
         run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood INITIAL_RELEASE=true INPUT_PUBLISH=true
     assert_ok "INITIAL_RELEASE+publish error names INITIAL_RELEASE=true" grep -q 'INITIAL_RELEASE=true is only valid when publish=false' "$last_err"
+    run_bad "compiler-plan.sh rejects publish=true open_seed_pr=true include_windows=false" \
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood INPUT_PUBLISH=true INPUT_OPEN_SEED_PR=true INPUT_INCLUDE_WINDOWS=false
+    assert_ok "include_windows=false error names open_seed_pr=true" grep -q 'open_seed_pr=true requires include_windows=true' "$last_err"
+    run_ok "compiler-plan.sh passes offline when publish=false and include_windows=false" \
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood INPUT_PUBLISH=false INPUT_INCLUDE_WINDOWS=false
+    run_bad "compiler-plan.sh allows publish=true open_seed_pr=false include_windows=false past guard" \
+        run_plan_env GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood INPUT_PUBLISH=true INPUT_OPEN_SEED_PR=false INPUT_INCLUDE_WINDOWS=false
+    assert_ok "open_seed_pr=false+include_windows=false reaches GH_TOKEN check" grep -q 'GH_TOKEN is required when publish=true' "$last_err"
+
+    seed_z64=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    run_seed_pr_env() {
+        env -u WINDOWS_SHA256 -u LINUX_ARM64_SHA256 -u RUN_URL \
+            GH_REPO=example/blood GITHUB_REF=refs/heads/dev VERSION=0.0.20 TAG=v0.0.20 \
+            LINUX_SHA256="$seed_z64" INCLUDE_LINUX_ARM64=false MACOS_SHA256="$seed_z64" \
+            RELEASE_BODY_SHA256="$seed_z64" GH_TOKEN=offline-test-token \
+            "$@" bash "$seed_pr"
+    }
+    run_bad "compiler-seed-pr.sh rejects missing WINDOWS_SHA256" run_seed_pr_env
+    assert_ok "missing WINDOWS_SHA256 error names WINDOWS_SHA256" grep -q 'WINDOWS_SHA256 is required' "$last_err"
+    run_bad "compiler-seed-pr.sh rejects invalid WINDOWS_SHA256" run_seed_pr_env WINDOWS_SHA256=not-a-sha256
+    assert_ok "invalid WINDOWS_SHA256 error names WINDOWS_SHA256" grep -q 'Invalid WINDOWS_SHA256' "$last_err"
 
     for opt in --root --version --seed --skill --staged-skill --notes; do
         run_bad "parity rejects explicit empty value for $opt" \
@@ -3026,15 +3047,25 @@ if [ ! -f "$win_wf" ]; then
     printf 'skip  .github/workflows/windows.yml is absent (Windows release CPU baseline control skipped)\n'
 else
     if awk '
-        /^  [a-zA-Z0-9_-]+:/ {
+        /^[[:space:]]*#/ { next }
+        /^jobs:[[:space:]]*$/ { in_jobs = 1; job = ""; next }
+        /^[^[:space:]]/ { in_jobs = 0; job = ""; in_emit_step = 0; in_emit_env = 0; in_win_env = 0; in_pkg_env = 0 }
+        in_jobs && /^  [a-zA-Z0-9_-]+:/ {
             job = $1
             sub(/:$/, "", job)
             in_emit_step = 0
             in_emit_env = 0
             in_win_env = 0
+            in_pkg_env = 0
             next
         }
-        /^[[:space:]]*#/ { next }
+        /(^|[[:space:]])id-token:[[:space:]]*["\047]?write["\047]?([[:space:]]|$)/ {
+            if (in_jobs && job == "sign-windows") sign_id_token = 1
+            else other_id_token++
+        }
+        job == "sign-windows" {
+            if (/actions\/checkout/ || /\*[a-zA-Z0-9_-]*checkout/) sign_checkout = 1
+        }
         job == "cold-bootstrap-emit" {
             if (/^      - name: Stage 1 \(K2\) emits x86_64-pc-windows-msvc LLVM IR/) { in_emit_step = 1; next }
             if (in_emit_step && /^      - /) { in_emit_step = 0; in_emit_env = 0 }
@@ -3052,20 +3083,25 @@ else
             if (in_win_env && /^    [^ ]/) { in_win_env = 0 }
             if (in_win_env && /^      BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) win_cpu = 1
         }
+        job == "cold-bootstrap-package" {
+            if (/^    env:/) { in_pkg_env = 1; next }
+            if (in_pkg_env && /^    [^ ]/) { in_pkg_env = 0 }
+            if (in_pkg_env && /^      BLOOD_CPU:[[:space:]]*["\047]?x86-64["\047]?[[:space:]]*$/) pkg_cpu = 1
+        }
         job == "cold-bootstrap-gate" {
             if (/release-check/ && /--strict([[:space:]]|$)/ && /--name blood([[:space:]]|$)/ && /--target windows-x86_64([[:space:]]|$)/) gate_ok = 1
         }
         END {
-            if (emit_cpu && emit_chk && win_cpu && gate_ok) exit 0
-            printf "emit_cpu=%d emit_chk=%d win_cpu=%d gate_ok=%d\n", emit_cpu+0, emit_chk+0, win_cpu+0, gate_ok+0 > "/dev/stderr"
+            if (emit_cpu && emit_chk && win_cpu && pkg_cpu && gate_ok && sign_id_token && !other_id_token && !sign_checkout) exit 0
+            printf "emit_cpu=%d emit_chk=%d win_cpu=%d pkg_cpu=%d gate_ok=%d sign_id_token=%d other_id_token=%d sign_checkout=%d\n", emit_cpu+0, emit_chk+0, win_cpu+0, pkg_cpu+0, gate_ok+0, sign_id_token+0, other_id_token+0, sign_checkout+0 > "/dev/stderr"
             exit 1
         }
     ' "$win_wf" 2>"$work/win-wf.err"; then
-        pass "windows.yml cold-bootstrap pins BLOOD_CPU=x86-64 and runs the strict release gate"
+        pass "windows.yml cold-bootstrap pins BLOOD_CPU=x86-64, scopes id-token: write to sign-windows, and runs the strict release gate"
     else
         total=$((total + 1))
         fail=$((fail + 1))
-        printf 'FAIL  windows.yml cold-bootstrap is missing BLOOD_CPU=x86-64 or strict gate: %s\n' "$(cat "$work/win-wf.err")"
+        printf 'FAIL  windows.yml cold-bootstrap failed BLOOD_CPU, sign-windows, or strict gate check: %s\n' "$(cat "$work/win-wf.err")"
     fi
 fi
 
