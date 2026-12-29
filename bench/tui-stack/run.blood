@@ -1,0 +1,638 @@
+/// Standalone release-tracking benchmark runner for the Blood TUI stack (`bfzf`).
+///
+/// Appends one compact `blood.app-bench/1` JSONL row per app to `--out` (default:
+/// `bench/tui-stack/releases.jsonl`, gitignored; or `-` for stdout). Never edits the live
+/// checkout and never emits hostnames, usernames, or filesystem paths in JSONL output,
+/// `--dry-run` JSON, or stderr diagnostics.
+namespace bench.tui_stack;
+
+priv bundle Runner = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+
+priv struct RedactDirs { work: str, repo: str, call_dir: str, blood_dir: str }
+
+priv struct RunCtx {
+    cfg: Config, os_name: str, arch_name: str, call_dir: str, repo: str, src_dir: str,
+    work: str, blood_bin: str, blood_dir: str, out_path: Option<str>, child_env: Vec<str>,
+    repo_rev: str, repo_dirty: bool, blood_version: Option<str>, blood_rev: Option<str>,
+    blood_image: Option<str>, store_vintage: Option<str>,
+    host_cpu: str, host_cores: u64, host_mem: u64, rss_floor: Option<u64>,
+}
+
+@derive(Copy)
+priv struct TimedExec { ms: f64, rc: u64 }
+
+@derive(Copy)
+priv struct TimedRss { ms: f64, rss: Option<u64>, rc: u64 }
+
+priv fn note(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("tui-stack/run: $msg") }
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Die } {
+    try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => fail die("cannot write to stdout") }
+}
+
+priv fn exit_code(ex: std.sys.Exit) -> u64 {
+    match ex { .Code { code } => code.to_u64(), .Signal { number } => 128 + number.to_u64(), .Unknown => 127 }
+}
+
+priv fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    match stat_follow(path) { .Some(st) => st.kind is .Dir, .None => false }
+}
+
+priv fn phys_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_dir_follow(path) { return .None }
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn file_bytes(path: str) -> Option<u64> needs { std.sys.Fs } {
+    match stat_follow(path) { .Some(st) => if st.kind is .File { .Some(st.len) } else { .None }, .None => .None }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.which(path, .BinaryOnly).is_some() }
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(path) ?? () }
+
+priv fn make_child_env() -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 1)
+    for i in 0..vars.len() {
+        let k: str = vars[i].0.clone()
+        if k.is_empty() || k == "CDPATH" || k == "LC_ALL" || k == "BLOOD_PROFILE_STATS_FD"
+            || k == "BLOOD_PROFILE_ALLOC_SITES" || k == "BLOOD_PROFILE_STATS_PPID" { continue }
+        out.push("$k=${vars[i].1}")
+    }
+    out.push("LC_ALL=C")
+    out
+}
+
+priv fn make_cmd(argv: [str], cwd: str, env: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = .Some(env.clone())
+    cmd
+}
+
+priv fn run_capture(argv: [str], env: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = make_cmd(argv, "", env)
+    cmd.stdout = .Capture; cmd.stderr = .Null
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return .None }
+    if exit_code(out.status) == 0 { .Some(out.stdout) } else { .None }
+}
+
+priv fn run_ok(argv: [str], env: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = make_cmd(argv, "", env)
+    cmd.stdout = .Null; cmd.stderr = .Null
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return false }
+    exit_code(out.status) == 0
+}
+
+priv fn elapsed_ms(t0: u64, t1: u64) -> f64 {
+    (if t1 > t0 { t1 - t0 } else { 0 }).to_f64() / 1_000_000.0
+}
+
+/// Times a single child command in-process with monotonic nanoseconds. `None` attaches stdin to
+/// the null device; `Some` streams the buffer through `StdinMode.Pipe`.
+priv fn time_exec(
+    cwd: str, stdin_data: Option<[u8]>, move stdout: std.sys.Stream, move stderr: std.sys.Stream,
+    argv: [str], env: Vec<str>,
+) -> TimedExec needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = make_cmd(argv, cwd, env)
+    match stdin_data {
+        .None => {
+            cmd.stdout = move stdout; cmd.stderr = move stderr
+            let t0: u64 = std.perf.now_ns()
+            let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+            let t1: u64 = std.perf.now_ns()
+            TimedExec { ms: elapsed_ms(t0, t1), rc: exit_code(out.status) }
+        },
+        .Some(data) => {
+            let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                stdin: .Pipe, stdout: move stdout, stderr: move stderr, own_group: false, reset_sigpipe: false,
+            }
+            let t0: u64 = std.perf.now_ns()
+            let child: std.sys.IoChild = std.sys.spawn_io(cmd, opts)?
+            let wr: std.Result<(), std.sys.IoError> = try child.write_all(data)
+            if wr is .Err(e) && !(e.kind is .BrokenPipe) { std.sys.IoChild.abort(move child); fail e }
+            let status: std.sys.Exit = std.sys.IoChild.close_exit(move child)?
+            let t1: u64 = std.perf.now_ns()
+            TimedExec { ms: elapsed_ms(t0, t1), rc: exit_code(status) }
+        },
+    }
+}
+
+priv fn append_file_quiet(src: str, dst: str) needs { std.sys.Fs } {
+    if dst.is_empty() { return }
+    let .Ok(data) = (try std.sys.Fs.read(src)) else { return }
+    let .Ok(fd) = (try std.sys.Fs.open(dst, .Append)) else { return }
+    std.sys.Fs.write_all(fd, data) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn measure_timed_rss(
+    os_name: str, cwd: str, stdin_data: Option<[u8]>, discard_stdout: bool,
+    log_file: str, time_file: str, argv: [str], env: Vec<str>,
+) -> TimedRss needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let has_time: bool = is_executable("/usr/bin/time")
+    let is_linux: bool = has_time && os_name == "Linux"
+    let is_darwin: bool = has_time && os_name == "Darwin"
+    let full: Vec<str> = []
+    if is_linux { full = ["/usr/bin/time", "-v", "-o", time_file.clone()] }
+    else if is_darwin { full = ["/usr/bin/time", "-l"] }
+    for i in 0..argv.len() { full.push(argv[i].clone()) }
+    let out_s: std.sys.Stream = if discard_stdout { .Null } else { .File { path: log_file.clone() } }
+    let err_s: std.sys.Stream = if is_darwin { .File { path: time_file.clone() } }
+        else if discard_stdout { .File { path: log_file.clone() } } else { .MergeStdout }
+    let .Ok(te) = (try time_exec(cwd, stdin_data, move out_s, move err_s, full, env)) else {
+        return TimedRss { ms: 0.0, rss: .None, rc: 127 }
+    }
+    let rss: Option<u64> = if is_linux {
+        match read_text_opt(time_file) { .Some(t) => parse_linux_rss_bytes(t), .None => .None }
+    } else if is_darwin {
+        let r: Option<u64> = match read_text_opt(time_file) { .Some(t) => parse_darwin_rss_bytes(t), .None => .None }
+        append_file_quiet(time_file, log_file)
+        r
+    } else { .None }
+    TimedRss { ms: te.ms, rss, rc: te.rc }
+}
+
+priv fn redact_inputs(d: RedactDirs) -> RedactInputs needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.home_dir() ?? ""
+    let tmp: str = std.sys.temp_dir()
+    RedactInputs {
+        work: d.work.clone(), work_phys: phys_dir(d.work) ?? "",
+        repo: d.repo.clone(), repo_phys: phys_dir(d.repo) ?? "",
+        blood_dir: d.blood_dir.clone(), blood_dir_phys: phys_dir(d.blood_dir) ?? "",
+        home: home.clone(), home_phys: phys_dir(home) ?? "",
+        cwd: d.call_dir.clone(), cwd_phys: phys_dir(d.call_dir) ?? "",
+        tmp: tmp.clone(), tmp_phys: phys_dir(tmp) ?? "",
+        host: std.sys.Env.hostname() ?? "",
+    }
+}
+
+priv fn print_sanitized_log(ctx: RunCtx, path: str, max_lines: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return }
+    let dirs: RedactDirs = RedactDirs {
+        work: ctx.work.clone(), repo: ctx.repo.clone(), call_dir: ctx.call_dir.clone(), blood_dir: ctx.blood_dir.clone(),
+    }
+    let lines: Vec<str> = redact_tail(std.text.from_utf8_lossy(raw), build_redact_rules(redact_inputs(dirs)), max_lines)
+    for i in 0..lines.len() { std.sys.Stdio.eprintln(lines[i]) }
+}
+
+priv fn host_os_arch(env: Vec<str>) -> (str, str) needs { std.sys.Env, std.sys.Process } {
+    let os_name: str = match std.os.target() {
+        .Linux => "Linux", .MacOs => "Darwin", _ => (run_capture(["uname", "-s"], env) ?? "unknown").trim(),
+    }
+    let arch_name: str = match std.os.host_arch() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => if os_name == "Darwin" { "arm64" } else { "aarch64" },
+        .None => (run_capture(["uname", "-m"], env) ?? "unknown").trim(),
+    }
+    (os_name, arch_name)
+}
+
+priv fn sysctl_str(key: str, env: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !is_executable("sysctl") { return .None }
+    run_capture(["sysctl", "-n", key.clone()], env)
+}
+
+priv fn parse_uint_or_zero(raw: Option<str>) -> u64 {
+    let .Some(s) = raw else { return 0 }
+    let t: str = s.trim()
+    if is_uint(t) { std.num.parse_u64(t) ?? 0 } else { 0 }
+}
+
+priv fn host_cpu(os_name: str, env: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if os_name == "Linux" {
+        if read_text_opt("/proc/cpuinfo") is .Some(txt) { return parse_proc_cpu(txt) }
+    } else if os_name == "Darwin" {
+        if sysctl_str("machdep.cpu.brand_string", env) is .Some(s) {
+            let t: str = s.trim()
+            if !t.is_empty() { return t }
+        }
+    }
+    "unknown"
+}
+
+priv fn host_cores(os_name: str, env: Vec<str>) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let raw: Option<str> = if os_name == "Darwin" { sysctl_str("hw.ncpu", env) }
+        else { run_capture(["getconf", "_NPROCESSORS_ONLN"], env) }
+    parse_uint_or_zero(raw)
+}
+
+priv fn host_mem_bytes(os_name: str, env: Vec<str>) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if os_name == "Linux" {
+        if read_text_opt("/proc/meminfo") is .Some(txt) { return parse_proc_mem_bytes(txt) }
+    } else if os_name == "Darwin" { return parse_uint_or_zero(sysctl_str("hw.memsize", env)) }
+    0
+}
+
+priv fn host_load_1m(os_name: str, env: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if read_text_opt("/proc/loadavg") is .Some(txt) { return parse_load_1m(txt) }
+    if os_name == "Darwin" { if sysctl_str("vm.loadavg", env) is .Some(txt) { return parse_load_1m(txt) } }
+    .None
+}
+
+priv fn read_steal_jiffies(os_name: str) -> Option<u64> needs { std.sys.Fs } {
+    if os_name != "Linux" { return .None }
+    match read_text_opt("/proc/stat") { .Some(txt) => parse_proc_steal(txt), .None => .None }
+}
+
+priv fn looks_like_repo(dir: str) -> bool needs { std.sys.Fs } {
+    stat_follow(std.path.join(dir, "workspace.blood")).is_some() && is_dir_follow(std.path.join(dir, "apps/bfzf"))
+}
+
+priv fn discover_repo(call_dir: str, repo_arg: Option<str>) -> str needs { std.sys.Fs } fails { Die } {
+    if repo_arg is .Some(r) {
+        let cand: str = if std.path.is_abs(r) { r.clone() } else { std.path.join(call_dir, r) }
+        let .Some(resolved) = phys_dir(cand) else { fail die("cannot resolve repository directory from --repo") }
+        if !looks_like_repo(resolved) { fail die("cannot resolve repository directory from --repo") }
+        return resolved
+    }
+    let cur: str = call_dir.clone()
+    loop {
+        if looks_like_repo(cur) { return cur }
+        let .Ok(parent) = (try std.path.parent(cur)) else { break () }
+        if parent == cur || parent.is_empty() { break () }
+        cur = parent
+    }
+    fail die("cannot resolve repository directory (pass --repo DIR)")
+}
+
+priv fn resolve_blood(call_dir: str, raw: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { Die } {
+    if raw.contains("/") {
+        let cand: str = if std.path.is_abs(raw) { raw.clone() } else { std.path.join(call_dir, raw) }
+        if !is_executable(cand) { fail die("--blood binary is not executable") }
+        let dir_raw: str = std.path.parent(cand) ?? ""
+        let dir: str = if std.path.is_abs(raw) { dir_raw } else { phys_dir(dir_raw) ?? "" }
+        if dir.is_empty() { fail die("cannot resolve --blood directory") }
+        let base: str = std.path.file_name(cand) ?? ""
+        if base.is_empty() { fail die("--blood binary is not executable") }
+        (if std.path.is_abs(raw) { raw.clone() } else { std.path.join(dir, base) }, dir)
+    } else {
+        let .Some(found) = std.sys.which(raw, .BinaryOnly) else { fail die("--blood binary not found in PATH") }
+        (raw.clone(), if std.path.is_abs(found) { std.path.parent(found) ?? "" } else { "" })
+    }
+}
+
+priv fn strip_copy_bytes(os_name: str, src: str, dst: str, env: Vec<str>) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !is_executable("strip") || (try std.sys.Fs.copy_file(src, dst)) is .Err(_) { return .None }
+    let ok: bool = if os_name == "Darwin" { run_ok(["strip", dst.clone()], env) }
+        else { run_ok(["strip", "--strip-all", "--", dst.clone()], env) || run_ok(["strip", "--", dst.clone()], env) }
+    let sz: Option<u64> = if ok { file_bytes(dst) } else { .None }
+    remove_quiet(dst)
+    sz
+}
+
+priv fn populate_scratch_tree(repo: str, src_dir: str, os_name: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Die } {
+    try { std.sys.Fs.make_dir_all(src_dir)? } catch { std.sys.IoError { .. } => fail die("cannot create scratch source dir") }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(repo)? } catch {
+        std.sys.IoError { .. } => fail die("cannot list repository directory"),
+    }
+    let (fast_flag, slow_flag): (str, str) = if os_name == "Darwin" { ("-cR", "-R") } else { ("-al", "-a") }
+    for i in 0..entries.len() {
+        let name: str = entries[i].name.clone()
+        if name.starts_with(".") || name == "target" || name.ends_with(".db") || name.contains(".db-") { continue }
+        let src: str = std.path.join(repo, name)
+        if stat_follow(src).is_none() { continue }
+        let dst: str = std.path.join(src_dir, name)
+        if !run_ok(["cp", fast_flag.clone(), "--", src.clone(), dst.clone()], env) {
+            remove_tree_quiet(dst)
+            if !run_ok(["cp", slow_flag.clone(), "--", src, dst], env) { fail die("cannot populate scratch source dir") }
+        }
+    }
+}
+
+priv fn restore_touched(orig: str, dst: str) needs { std.sys.Fs } {
+    remove_quiet(dst)
+    if !(std.sys.Fs.exists(dst) ?? true) { let _ = std.sys.Fs.copy_file(orig, dst) ?? 0 }
+}
+
+priv fn run_check(ctx: RunCtx, db: str, pkg: str, log: str) -> std.Result<TimedExec, std.sys.IoError> needs { std.sys.Process } {
+    try time_exec(
+        ctx.src_dir, .None, .File { path: log.clone() }, .MergeStdout,
+        [ctx.blood_bin.clone(), "--db", db.clone(), "check", "$pkg/"], ctx.child_env,
+    )
+}
+
+priv fn measure_warm_1line(ctx: RunCtx, app: App, db: str) -> f64 needs { Runner } fails { Die } {
+    let (rel, pkg): (str, str) = (app.touch_rel(), app.pkg())
+    let tf: str = std.path.join(ctx.src_dir, rel)
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(tf)? } catch {
+        std.sys.IoError { .. } => fail die("cannot touch $rel: not a regular file in scratch dir"),
+    }
+    if !(st.kind is .File) { fail die("cannot touch $rel: not a regular file in scratch dir") }
+    let .Some(src_phys) = phys_dir(ctx.src_dir) else { fail die("cannot resolve physical scratch dir for $rel") }
+    let .Some(tf_dir_phys) = phys_dir(std.path.parent(tf) ?? "") else { fail die("cannot resolve physical scratch dir for $rel") }
+    if tf_dir_phys != src_phys && !tf_dir_phys.starts_with("$src_phys/") {
+        fail die("cannot touch $rel: parent directory escapes scratch dir (symlinked tree?)")
+    }
+    let orig: str = std.path.join(ctx.work, "orig-${app.as_str()}.blood")
+    let orig_bytes: Vec<u8> = try { let _ = std.sys.Fs.copy_file(tf, orig)?; std.sys.Fs.read(orig)? } catch {
+        std.sys.IoError { .. } => fail die("cannot snapshot $rel in scratch dir"),
+    }
+    // Unlink before writing so a hardlinked scratch file never mutates the live checkout inode.
+    try { std.sys.Fs.remove(tf)? } catch { std.sys.IoError { .. } => fail die("cannot unlink $rel in scratch dir") }
+    if std.sys.Fs.exists(tf) ?? true { fail die("cannot unlink $rel in scratch dir") }
+    let touched: std.bytes.Bytes = std.bytes.Bytes.with_capacity(orig_bytes.len() + 32)
+    touched.push_bytes(orig_bytes); touched.push_str("\n// bench-warm-1line-touch\n")
+    if (try std.sys.Fs.write(tf, std.bytes.Bytes.into_vec(move touched))) is .Err(_) {
+        restore_touched(orig, tf)
+        fail die("cannot write touched $rel in scratch dir")
+    }
+    let log: str = std.path.join(ctx.work, "ck1-${app.as_str()}.log")
+    let res: std.Result<TimedExec, std.sys.IoError> = run_check(ctx, db, pkg, log)
+    restore_touched(orig, tf)
+    let .Ok(te) = res else { fail die("failed to time warm 1-line check for $pkg") }
+    if te.rc != 0 { print_sanitized_log(ctx, log, 20); fail die("warm 1-line check failed for $pkg (rc=${te.rc})") }
+    te.ms
+}
+
+priv fn measure_compile(ctx: RunCtx, app: App) -> (str, CompileMetrics) needs { Runner } fails { Die } {
+    let (name, pkg, entry): (str, str, str) = (app.as_str(), app.pkg(), app.entry())
+    let (db, bin): (str, str) = (std.path.join(ctx.work, "db-$name"), std.path.join(ctx.work, "bin-$name"))
+    remove_tree_quiet(db); remove_quiet(bin)
+
+    let ck_log: str = std.path.join(ctx.work, "ck-$name.log")
+    let .Ok(ck_cold) = run_check(ctx, db, pkg, ck_log) else { fail die("failed to time blood check for $pkg") }
+    if ck_cold.rc != 0 { print_sanitized_log(ctx, ck_log, 30); fail die("blood check failed for $pkg (rc=${ck_cold.rc})") }
+
+    let build_argv: Vec<str> = [
+        ctx.blood_bin.clone(), "--db", db.clone(), "build",
+        ctx.cfg.profile.flag(), "--opt", "${ctx.cfg.opt}", "--lto", ctx.cfg.lto.as_str(),
+    ]
+    if ctx.cfg.target is .Some(t) { build_argv.push("--target"); build_argv.push(t.clone()) }
+    build_argv.push(entry.clone()); build_argv.push("-o"); build_argv.push(bin.clone())
+    let (b_log, b_tf): (str, str) = (std.path.join(ctx.work, "build-$name.log"), std.path.join(ctx.work, "brss-$name.txt"))
+    let b_res: TimedRss = measure_timed_rss(ctx.os_name, ctx.src_dir, .None, false, b_log, b_tf, build_argv, ctx.child_env)
+    if b_res.rc != 0 { print_sanitized_log(ctx, b_log, 30); fail die("blood build failed for $entry (rc=${b_res.rc})") }
+    let .Some(bin_bytes) = file_bytes(bin) else { fail die("expected built binary missing for $name") }
+
+    let ckw_log: str = std.path.join(ctx.work, "ckw-$name.log")
+    let .Ok(ck_noop) = run_check(ctx, db, pkg, ckw_log) else { fail die("failed to time warm noop check for $pkg") }
+    if ck_noop.rc != 0 { print_sanitized_log(ctx, ckw_log, 20); fail die("warm noop check failed for $pkg (rc=${ck_noop.rc})") }
+
+    let ck_1line: Option<f64> = if ctx.cfg.warm_1line is .Measure { .Some(measure_warm_1line(ctx, app, db)?) } else { .None }
+    let strip_bytes: Option<u64> = strip_copy_bytes(ctx.os_name, bin, std.path.join(ctx.work, "bin-$name.stripped"), ctx.child_env)
+    if ctx.os_name == "Darwin" && is_executable("codesign") { let _ = run_ok(["codesign", "-f", "-s", "-", bin.clone()], ctx.child_env) }
+    (bin, CompileMetrics {
+        check_cold_ms: ck_cold.ms, build_cold_ms: b_res.ms, check_warm_noop_ms: ck_noop.ms,
+        check_warm_1line_ms: ck_1line, build_peak_rss_bytes: b_res.rss,
+        binary_bytes: bin_bytes, binary_stripped_bytes: strip_bytes,
+    })
+}
+
+priv fn pinned_argv(ctx: RunCtx, cmd: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if ctx.cfg.pin_core is .Some(spec) && ctx.os_name == "Linux" { out = ["taskset", "-c", spec.clone()] }
+    for i in 0..cmd.len() { out.push(cmd[i].clone()) }
+    out
+}
+
+priv fn is_taskset_error(ctx: RunCtx, err_file: str) -> bool needs { std.sys.Fs } {
+    if ctx.cfg.pin_core.is_none() || ctx.os_name != "Linux" { return false }
+    (read_text_opt(err_file) ?? "").contains("taskset:")
+}
+
+priv fn run_bfzf_query(ctx: RunCtx, bin: str, corpus: [u8], query: str, slug: str) -> QueryMetrics needs { Runner } fails { Die } {
+    let (out_f, err_f): (str, str) = (std.path.join(ctx.work, "bfzf-out.txt"), std.path.join(ctx.work, "bfzf-err-$slug.log"))
+    let argv: Vec<str> = pinned_argv(ctx, [bin.clone(), "-j", "${ctx.cfg.threads}", "-f", query.clone()])
+    let samples: Vec<f64> = Vec.with_capacity(ctx.cfg.runs)
+    let matches: u64 = 0
+    for i in 0..(ctx.cfg.warmup + ctx.cfg.runs) {
+        let te: TimedExec = try {
+            time_exec("", .Some(corpus), .File { path: out_f.clone() }, .File { path: err_f.clone() }, argv, ctx.child_env)?
+        } catch { std.sys.IoError { .. } => { print_sanitized_log(ctx, err_f, 20); fail die("bfzf query failed to start: $query") } }
+        if (te.rc != 0 && te.rc != 1) || (te.rc == 1 && is_taskset_error(ctx, err_f)) {
+            print_sanitized_log(ctx, err_f, 20); fail die("bfzf query failed (rc=${te.rc}): $query")
+        }
+        if i >= ctx.cfg.warmup {
+            let out_bytes: Vec<u8> = try { std.sys.Fs.read(out_f)? } catch {
+                std.sys.IoError { .. } => fail die("cannot read bfzf output: $query"),
+            }
+            matches = count_lines_bytes(out_bytes)
+            samples.push(te.ms)
+        }
+    }
+    let med: f64 = median_f64(samples)
+    QueryMetrics { slug: slug.clone(), median_ms: med, mib_s: mib_per_sec(corpus.len(), med), matches_count: matches }
+}
+
+priv fn emit_row(ctx: RunCtx, row_json: str) needs { std.sys.Fs, std.sys.Stdio } fails { Die } {
+    if !validate_row(row_json) { fail die("generated row failed schema check") }
+    let line: str = "$row_json\n"
+    let .Some(path) = ctx.out_path else { write_stdout(line)?; return }
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail die("cannot create parent directory for --out"),
+        }
+    }
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, .Append)? } catch { std.sys.IoError { .. } => fail die("cannot write to --out") }
+    let wr: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, line)
+    std.sys.Fs.close_quiet(move fd)
+    if wr is .Err(_) { fail die("cannot write to --out") }
+}
+
+priv fn resolve_corpus_commit(ctx: RunCtx) -> str needs { std.sys.Process } fails { Die } {
+    let spec: str = "${ctx.cfg.corpus_rev}^{commit}"
+    if run_capture(["git", "-C", ctx.repo.clone(), "rev-parse", "--verify", "--end-of-options", spec], ctx.child_env) is .Some(s) {
+        let t: str = s.trim()
+        if !t.is_empty() { return t }
+    }
+    if !ctx.cfg.corpus_rev_explicit {
+        if run_capture(["git", "-C", ctx.repo.clone(), "rev-parse", "--verify", "HEAD^{commit}"], ctx.child_env) is .Some(s) {
+            let t: str = s.trim()
+            if !t.is_empty() { return t }
+        }
+        fail die("cannot resolve default corpus rev ${ctx.cfg.corpus_rev} or HEAD")
+    }
+    fail die("invalid --corpus-rev (not a commit in repository)")
+}
+
+priv fn run_bfzf(ctx: RunCtx) needs { Runner } fails { Die } {
+    note("building bfzf (${ctx.cfg.profile.as_str()}, opt=${ctx.cfg.opt}, lto=${ctx.cfg.lto.as_str()})...")
+    let (bin, compile): (str, CompileMetrics) = measure_compile(ctx, .Bfzf)?
+    let load: Option<str> = host_load_1m(ctx.os_name, ctx.child_env)
+    let steal: Option<u64> = read_steal_jiffies(ctx.os_name)
+    let recorded_at: str = format_utc_seconds(std.sys.Clock.wall())
+    let resolved_full: str = resolve_corpus_commit(ctx)?
+    let eff_sha: str = resolved_full[0..std.num.min(resolved_full.len(), 10)].clone()
+
+    let queries: Vec<QueryMetrics> = []
+    let (corpus_meta, rt_rss): (Option<CorpusMeta>, Option<u64>) = (.None, .None)
+    if ctx.cfg.target.is_none() {
+        let .Some(raw_paths) = run_capture(["git", "-C", ctx.repo.clone(), "ls-tree", "-r", "--name-only", resolved_full], ctx.child_env) else {
+            fail die("failed to read corpus tree")
+        }
+        let (corpus_buf, uniq): (std.bytes.Bytes, u64) = try { build_corpus(raw_paths, CORPUS_LINES)? } catch {
+            Die { .. } => fail die("empty corpus at $eff_sha"),
+        }
+        let cbytes: u64 = corpus_buf.len()
+        let csha: str = std.enc.hex_32(std.crypto.sha256(corpus_buf.view_of()))
+        let corpus_vec: Vec<u8> = std.bytes.Bytes.into_vec(move corpus_buf)
+        try { std.sys.Fs.write(std.path.join(ctx.work, "corpus-100k.txt"), corpus_vec)? } catch {
+            std.sys.IoError { .. } => fail die("failed to build corpus file"),
+        }
+        note("running bfzf -j ${ctx.cfg.threads} on 100k-line corpus ($uniq unique @ $eff_sha, $cbytes B)...")
+        let specs: [(str, str); 4] = [
+            ("instclose", "q_instclose"), ("cli_verdict", "q_cli_verdict"),
+            ("test", "q_test"), ("compiler blood !test", "q_multi"),
+        ]
+        for i in 0..4 { queries.push(run_bfzf_query(ctx, bin, corpus_vec, specs[i].0, specs[i].1)?) }
+        let (r_log, r_tf): (str, str) = (std.path.join(ctx.work, "rrss-bfzf.log"), std.path.join(ctx.work, "rrss-bfzf.txt"))
+        let r_argv: Vec<str> = pinned_argv(ctx, [bin, "-j", "${ctx.cfg.threads}", "-f", "test"])
+        let r_res: TimedRss = measure_timed_rss(ctx.os_name, "", .Some(corpus_vec), true, r_log, r_tf, r_argv, ctx.child_env)
+        if (r_res.rc != 0 && r_res.rc != 1) || (r_res.rc == 1 && is_taskset_error(ctx, r_log)) {
+            print_sanitized_log(ctx, r_log, 20); fail die("bfzf RSS pass failed (rc=${r_res.rc})")
+        }
+        rt_rss = r_res.rss
+        corpus_meta = .Some(CorpusMeta { rev: eff_sha, unique_lines: uniq, lines: CORPUS_LINES, bytes: cbytes, sha256: .Some(csha) })
+    }
+
+    let row: BenchRow = BenchRow {
+        recorded_at, app: App.Bfzf.as_str(), package: App.Bfzf.pkg(), entry: App.Bfzf.entry(),
+        repo_rev: ctx.repo_rev.clone(), repo_dirty: ctx.repo_dirty,
+        blood_version: ctx.blood_version.clone(), blood_rev: ctx.blood_rev.clone(),
+        blood_image: ctx.blood_image.clone(), store_vintage: ctx.store_vintage.clone(),
+        profile: ctx.cfg.profile, opt: ctx.cfg.opt, lto: ctx.cfg.lto, target: ctx.cfg.target.clone(),
+        runs: ctx.cfg.runs, warmup: ctx.cfg.warmup, threads: ctx.cfg.threads, pin_core: ctx.cfg.pin_core.clone(),
+        corpus: corpus_meta,
+        host_profile: HostProfile {
+            os: ctx.os_name.clone(), arch: ctx.arch_name.clone(), cpu: ctx.host_cpu.clone(),
+            cores: ctx.host_cores, mem_bytes: ctx.host_mem,
+        },
+        host_load_1m: load, steal_jiffies: steal, peak_rss_floor_bytes: ctx.rss_floor,
+        compile, queries, runtime_peak_rss_bytes: rt_rss,
+    }
+    let json: str = try { encode_row(row)? } catch { std.json.Bad { .. } => fail die("cannot format bfzf result") }
+    emit_row(ctx, json)?
+}
+
+priv fn run_selftest(call_dir: str, env: Vec<str>) needs { Runner } fails { Die } {
+    if median_f64([12.5, 3.5, 6.4, 13.3, 7.0]) != 7.0 { fail die("selftest median odd failed") }
+    if median_f64([10.0, 20.0, 30.0, 40.0]) != 25.0 { fail die("selftest median even failed") }
+    let bv: BloodVersion = parse_blood_version("blood 0.0.12 (#c289a641, store vintage #6d46aeab)")
+    if bv.version != .Some("blood 0.0.12") || bv.image != .Some("c289a641") || bv.store_vintage != .Some("6d46aeab") {
+        fail die("selftest version parse failed")
+    }
+    let bad_bv: BloodVersion = parse_blood_version("warning: /opt/private/bin/blood wrapper")
+    if bad_bv.version.is_some() || bad_bv.image.is_some() || bad_bv.store_vintage.is_some() {
+        fail die("selftest accepted raw warning line")
+    }
+    let te: TimedExec = try { time_exec(std.sys.temp_dir(), .None, .Null, .Null, ["false"], env)? } catch {
+        std.sys.IoError { .. } => fail die("selftest time_exec failed"),
+    }
+    if te.rc != 1 { fail die("selftest time_exec rc failed: ${te.rc}") }
+    let td: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("tui-stack-st")? } catch {
+        std.sys.IoError { .. } => fail die("selftest temp dir failed (check TMPDIR)"),
+    }
+    let log_path: str = std.path.join(td.path(), "log.txt")
+    let wr_ok: bool = (try std.sys.write_text(log_path, "err in /opt/example/scratch-secret and /opt/example/repo-secret/bin\n")) is .Ok(_)
+    let read_back: str = read_text_opt(log_path) ?? ""
+    std.r#test.TempDir.close_quiet(move td)
+    if !wr_ok { fail die("selftest write failed") }
+    let dirs: RedactDirs = RedactDirs {
+        work: "/opt/example/scratch-secret", repo: "/opt/example/repo-secret", call_dir: call_dir.clone(), blood_dir: "",
+    }
+    let red: Vec<str> = redact_tail(read_back, build_redact_rules(redact_inputs(dirs)), 5)
+    if red.len() != 1 || red[0] != "err in <work> and <repo>/bin" { fail die("selftest log redaction failed") }
+    if file_bytes("/opt/nonexistent-secret-file").is_some() { fail die("selftest file_bytes missing value failed") }
+    let valid: str = r#"{"schema_version":1,"v":"blood.app-bench/1","recorded_at":"2026-01-01T00:00:00Z","app":"bfzf","package":"apps/bfzf","entry":"bfzf.main","repo_rev":"0000000000","repo_dirty":false,"blood_version":"blood 0.0.12","blood_rev":null,"blood_image":"c289a641","store_vintage":"6d46aeab","profile":"release","opt":2,"lto":"thin","target":null,"check_warm_1line_ms":12.345,"wasm_bytes":null,"host_profile":{"os":"Linux","arch":"x86_64","cpu":"test","cores":1,"mem_bytes":1024},"host_load_1m":0.1,"steal_jiffies":0,"peak_rss_floor_bytes":1048576,"metrics":{"build_cold_ms":100.0,"binary_bytes":1024,"cli_verdict_ms":3.5,"cli_verdict_mib_s":900.0,"cli_verdict_matches_count":60}}"#
+    if !validate_row(valid) { fail die("selftest valid row rejected") }
+    if validate_row(r#"{"schema_version":1,"v":"blood.app-bench/1","app":"x","opt":2,"lto":"thin","wasm_bytes":null,"blood_version":"blood 0.0.12","host_profile":{"os":"L","arch":"x","cpu":"c","cores":1,"mem_bytes":1},"metrics":{"bad_key":1}}"#) {
+        fail die("selftest accepted unsuffixed metric key")
+    }
+    if validate_row(r#"{"schema_version":1,"v":"blood.app-bench/1","app":"x","opt":2,"lto":"thin","wasm_bytes":null,"blood_version":"/opt/x/blood","host_profile":{"os":"L","arch":"x","cpu":"c","cores":1,"mem_bytes":1},"metrics":{"a_ms":1}}"#) {
+        fail die("selftest accepted path in blood_version")
+    }
+    write_stdout("tui-stack/run: selftest ok\n")?
+}
+
+priv fn run_in_work(mut ctx: RunCtx) needs { Runner } fails { Die } {
+    let floor_res: TimedRss = measure_timed_rss(
+        ctx.os_name, "", .None, false, std.path.join(ctx.work, "rss-floor.log"),
+        std.path.join(ctx.work, "rss-floor.txt"), ["true"], ctx.child_env,
+    )
+    ctx.rss_floor = if floor_res.rc == 0 { floor_res.rss } else { .None }
+    if ctx.cfg.warm_1line is .Measure {
+        let src_dir: str = std.path.join(ctx.work, "src")
+        populate_scratch_tree(ctx.repo, src_dir, ctx.os_name, ctx.child_env)?
+        ctx.src_dir = src_dir
+    }
+    for i in 0..ctx.cfg.apps.len() { match ctx.cfg.apps[i] { .Bfzf => run_bfzf(ctx)? } }
+}
+
+priv fn run_cli() needs { Runner } fails { Die } {
+    let call_dir: str = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => fail die("cannot determine working directory") }
+    let cfg: Config = parse_args(std.os.args(), std.sys.Env.var("BLOOD"))?
+    if cfg.mode is .Help { write_stdout(USAGE)?; return }
+    if cfg.out is .File { path, .. } && is_dir_follow(path) { fail die("--out is a directory") }
+    if !is_executable("git") { fail die("required command not found: git") }
+    let child_env: Vec<str> = make_child_env()
+    if cfg.mode is .Selftest { run_selftest(call_dir, child_env)?; return }
+    let (os_name, arch_name): (str, str) = host_os_arch(child_env)
+    if cfg.pin_core.is_some() {
+        if os_name != "Linux" { fail die("--pin-core is only supported on Linux") }
+        if !is_executable("taskset") { fail die("--pin-core requires taskset on Linux") }
+    }
+    if cfg.mode is .DryRun {
+        let text: str = try { encode_dry_run(cfg)? } catch { std.json.Bad { .. } => fail die("cannot format dry-run JSON") }
+        write_stdout("$text\n")?; return
+    }
+    if cfg.pin_core is .Some(spec) && !run_ok(["taskset", "-c", spec.clone(), "true"], child_env) {
+        fail die("cannot apply requested --pin-core affinity")
+    }
+    let repo: str = discover_repo(call_dir, cfg.repo_arg)?
+    let (blood_bin, blood_dir): (str, str) = resolve_blood(call_dir, cfg.blood_bin)?
+    let out_path: Option<str> = match cfg.out {
+        .Stdout => .None,
+        .Default => .Some(std.path.join(repo, DEFAULT_OUT_REL)),
+        .File { path, .. } => .Some(if std.path.is_abs(path) { path.clone() } else { std.path.join(call_dir, path) }),
+    }
+    let raw_ver: str = match run_capture([blood_bin.clone(), "--version"], child_env) {
+        .Some(s) => { let ls: Vec<str> = s.lines(); if ls.is_empty() { "" } else { ls[0].clone() } },
+        .None => "",
+    }
+    let bv: BloodVersion = parse_blood_version(raw_ver)
+    let blood_image: Option<str> = if cfg.blood_image.is_some() { cfg.blood_image.clone() } else { bv.image }
+    let blood_rev: Option<str> = cfg.blood_rev.clone()
+    let repo_rev: str = match run_capture(["git", "-C", repo.clone(), "rev-parse", "--short=10", "HEAD"], child_env) {
+        .Some(s) => { let t: str = s.trim(); if t.is_empty() { "unknown" } else { t } },
+        .None => "unknown",
+    }
+    let repo_dirty: bool = match run_capture(["git", "-C", repo.clone(), "status", "--porcelain"], child_env) {
+        .Some(s) => !s.trim().is_empty(),
+        .None => false,
+    }
+    let (cpu, cores, mem): (str, u64, u64) = (host_cpu(os_name, child_env), host_cores(os_name, child_env), host_mem_bytes(os_name, child_env))
+    let td: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("tui-stack-bench")? } catch {
+        std.sys.IoError { .. } => fail die("cannot create temp dir (check TMPDIR)"),
+    }
+    let (work, keep): (str, bool) = (td.path(), cfg.work_dir is .Keep)
+    let ctx: RunCtx = RunCtx {
+        cfg, os_name, arch_name, call_dir, repo: repo.clone(), src_dir: repo, work, blood_bin, blood_dir,
+        out_path, child_env, repo_rev, repo_dirty, blood_version: bv.version, blood_rev, blood_image,
+        store_vintage: bv.store_vintage, host_cpu: cpu, host_cores: cores, host_mem: mem, rss_floor: .None,
+    }
+    let outcome: std.Result<(), Die> = try run_in_work(mut ctx)
+    if keep {
+        let kept: str = std.r#test.TempDir.keep(move td)
+        note("kept scratch dir under TMPDIR: ${std.path.file_name(kept) ?? "<work>"}")
+    } else { std.r#test.TempDir.close_quiet(move td) }
+    if outcome is .Err(e) { fail e }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run_cli()?; 0u8 } catch { Die { code, msg } => { note(msg); code } }
+    }
+}
