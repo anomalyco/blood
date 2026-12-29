@@ -97,6 +97,10 @@ prefer `glyf`+`loca` over `hvgl`, then `hvgl` over bitmap-only tables):
   language-tag record bytes, plus 8 bytes per re-read `cmap` encoding record after the first
   candidate in a priority or UVS bucket). `verify_checksums`
   charges directory work only against that budget, not table payload checksum bytes.
+- `Face.name` caps aggregate ASCII validation across non-English `(1, 0)` candidates at
+  `min(storage_len, 131_070)` bytes per lookup (the maximum addressable `u16` offset plus `u16`
+  length); candidates exceeding the remaining cap are skipped while higher-priority records remain
+  eligible.
 - `cmap` selects base records in descending effective priority, stopping at the first valid base,
   and defers format 14 UVS parsing until a supported Unicode base is selected. It enforces separate
   `min(4 * cmap_len, 64 MiB)` (`67_108_864` byte) scan budgets for base and format 14 UVS
