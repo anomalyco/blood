@@ -62,7 +62,10 @@ blood build --dev bdev.main -o /tmp/blood-dev
   tails redact workspace, scratch, compiler, `bbench`, home, physical and logical `PWD`, and temp
   directories in one pass, then apply `blood-dev`'s shared redaction to remaining text for
   `/home/<user>`, `/Users/<user>`, usernames (`USER`, `LOGNAME`, `SUDO_USER`, `id -un`), and
-  case-insensitive hostnames (with `uname -n` fallback). `blood --version` is read from stdout only
+  case-insensitive hostnames (literal match for full names of 3+ bytes and short names of 4+ bytes,
+  word-bounded for 1-2 byte full and 2-3 byte short names, exempting `localhost` and `localhost.*`,
+  with `uname -n` fallback).
+  `blood --version` is read from stdout only
   and parsed strictly (`blood_version`,
   `blood_image`, `store_vintage`); `--blood-rev` and `--blood-image` are validated against
   `[A-Za-z0-9._:+=-]`, and `blood_rev` defaults to `null` unless supplied.
