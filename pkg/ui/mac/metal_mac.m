@@ -7249,6 +7249,7 @@ uint64_t ui_metal_render_frame(
         bool frame_overflowed = false;
         bool retried_atlas = false;
         uint32_t base_g_count = 0u, ov_g_start = 0u, ov_g_count = 0u;
+        uint64_t base_dropped_glyphs = 0u;
     shape_glyphs:;
         if (base_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
@@ -7271,6 +7272,7 @@ uint64_t ui_metal_render_frame(
         }
         base_g_count = gn;
         ov_g_start = gn;
+        base_dropped_glyphs = m->frame_dropped_glyphs;
         if (ov_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
@@ -7319,6 +7321,7 @@ uint64_t ui_metal_render_frame(
             m->frame_direct_upload = direct_before_glyphs;
             m->frame_overflow_mask = 0u;
             m->frame_dropped_glyphs = 0u;
+            base_dropped_glyphs = 0u;
             m->glyph_raster_n = 0u;
             m->glyph_raster_ns = 0uLL;
             if (tracing) m->trace.cur = trace_before_glyphs;
@@ -7575,8 +7578,13 @@ uint64_t ui_metal_render_frame(
         m->frame_direct_upload = false;
         m->last_frame = lf;
         if (frame_overflowed) m->atlas_overflows++;
-        if (m->frame_dropped_glyphs > 0u) {
-            m->dropped_glyphs += m->frame_dropped_glyphs;
+        // Exclude fallback glyphs from an overlay pass that encode_frame_passes skipped.
+        uint64_t committed_dropped_glyphs =
+            (skip_overlay_on_base && overlay_tex == nil)
+                ? base_dropped_glyphs
+                : m->frame_dropped_glyphs;
+        if (committed_dropped_glyphs > 0u) {
+            m->dropped_glyphs += committed_dropped_glyphs;
             if (!m->glyph_limit_reported) {
                 fprintf(stderr,
                         "ui metal: glyph cache or raster limit reached; "
