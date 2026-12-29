@@ -80,6 +80,116 @@ test "MemFs virtual fd table supports open, offset-free read_at, size, stat_fd, 
     }
 }
 
+test "MemFs reuses closed fd slots and closes linked files without scanning prior opens" {
+    let fs = std.sync.Shared.new_mutex<MemFsBox>(memfs_empty())
+    defer std.sync.Shared.release_mutex<MemFsBox>(move fs)
+
+    let long_path = "/a_path_longer_than_inline_sso_limit"
+    memfs_locked_write(fs, long_path, [1, 2, 3])?
+    let first = memfs_locked_open(fs, long_path, .Read)?
+    memfs_locked_close(fs, first)?
+
+    // Repeated open/close keeps the slot table and slot_paths bounded by peak concurrency.
+    for _ in 0..200 {
+        let fd = memfs_locked_open(fs, long_path, .Read)?
+        assert fd == first
+        memfs_locked_close(fs, fd)?
+    }
+    let fds_len: u64 = 0
+    let paths_len: u64 = 0
+    let files_len: u64 = 0
+    std.sync.Shared.with_mutex<MemFsBox, ()>(fs, { mut m: MemFsBox =>
+        fds_len = m.fds.len()
+        paths_len = m.slot_paths.len()
+        files_len = m.files_by_id.len()
+    })
+    assert fds_len == 1
+    assert paths_len == 1
+    assert files_len == 1
+
+    // Double-close stays Invalid at the closed path and does not duplicate the free slot.
+    let .Err(dup_error) = try memfs_locked_close(fs, first) else {
+        assert false
+        return
+    }
+    assert dup_error.kind is .Invalid
+    assert dup_error.path == long_path
+
+    // Many distinct linked files: closing one does zero heap allocations (no full prune).
+    for i in 0..64 {
+        let fd = memfs_locked_open(fs, "/f$i", .CreateNew)?
+        memfs_locked_close(fs, fd)?
+    }
+    let warm = memfs_locked_open(fs, long_path, .Read)?
+    let a0 = std.perf.heap_allocs()
+    memfs_locked_close(fs, warm)?
+    assert std.perf.heap_allocs() - a0 == 0
+
+    // Reusing a slot drops both flock and byte-range locks and refreshes the stale error path.
+    let lock_fd = memfs_locked_open(fs, "/f0", .ReadWrite)?
+    memfs_locked_lock(fs, lock_fd, .ExclusiveNonBlocking)?
+    memfs_locked_lock(fs, lock_fd, .RangeExclusive { start: 0, len: 4 })?
+    memfs_locked_close(fs, lock_fd)?
+    let reused = memfs_locked_open(fs, "/f1", .ReadWrite)?
+    assert reused == lock_fd
+    let other = memfs_locked_open(fs, "/f0", .ReadWrite)?
+    assert other != reused
+    memfs_locked_lock(fs, other, .ExclusiveNonBlocking)?
+    memfs_locked_lock(fs, other, .RangeExclusive { start: 0, len: 4 })?
+    memfs_locked_close(fs, reused)?
+    let .Err(stale_error) = try memfs_locked_sync(fs, reused) else {
+        assert false
+        return
+    }
+    assert stale_error.kind is .Invalid
+    assert stale_error.path == "/f1"
+    memfs_locked_close(fs, other)?
+
+    // An open unlinked inode stays pinned until its last fd closes without forcing full prunes
+    // when unrelated linked descriptors close.
+    memfs_locked_write(fs, "/orphan", [9, 8])?
+    let o1 = memfs_locked_open(fs, "/orphan", .ReadWrite)?
+    let o2 = memfs_locked_open(fs, "/orphan", .Read)?
+    let orphan_id = memfs_locked_stat_fd(fs, o1)?.inode
+    memfs_locked_set_times_fd(fs, o1, .Omit, .Now)?
+    memfs_locked_remove(fs, "/orphan")?
+    let side = memfs_locked_open(fs, "/f0", .Read)?
+    let a1 = std.perf.heap_allocs()
+    memfs_locked_close(fs, side)?
+    assert std.perf.heap_allocs() - a1 == 0
+    memfs_locked_close(fs, o1)?
+    assert memfs_locked_stat_fd(fs, o2)?.len == 2
+    assert memfs_locked_stat_fd(fs, o2)?.modified.ns > 0
+    memfs_locked_close(fs, o2)?
+    let has_orphan = true
+    let has_orphan_mtime = true
+    std.sync.Shared.with_mutex<MemFsBox, ()>(fs, { mut m: MemFsBox =>
+        has_orphan = m.files_by_id.contains(orphan_id)
+        has_orphan_mtime = m.mtime_by_id.contains(orphan_id)
+    })
+    assert !has_orphan
+    assert !has_orphan_mtime
+
+    // Unlinked directory mtime is also pruned on close; renamed open file stays intact on close.
+    memfs_locked_create_dir(fs, "/odir")?
+    let dfd = memfs_locked_open(fs, "/odir", .Read)?
+    let odir_id = memfs_locked_stat_fd(fs, dfd)?.inode
+    memfs_locked_set_times_fd(fs, dfd, .Omit, .Now)?
+    memfs_locked_remove(fs, "/odir")?
+    memfs_locked_close(fs, dfd)?
+    let has_odir_mtime = true
+    std.sync.Shared.with_mutex<MemFsBox, ()>(fs, { mut m: MemFsBox =>
+        has_odir_mtime = m.mtime_by_id.contains(odir_id)
+    })
+    assert !has_odir_mtime
+
+    memfs_locked_write(fs, "/mv", [7])?
+    let rfd = memfs_locked_open(fs, "/mv", .Read)?
+    memfs_locked_rename(fs, "/mv", "/mv2")?
+    memfs_locked_close(fs, rfd)?
+    assert memfs_locked_read(fs, "/mv2")? == [7]
+}
+
 test "MemFs rejects embedded NUL across every op without partial mkdir_all" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/ok", [1u8, 2])?;
@@ -462,39 +572,10 @@ priv layer RealisticStatMemFs: std.sys.Fs needs { std.sys.Fs } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
         Option.None
     }
-    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
-    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
-    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
-    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
-    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         let st: std.sys.Stat = std.sys.Fs.stat(path)?;
         std.sys.Stat { kind: st.kind, len: st.len, modified: std.time.Timestamp { ns: 1_700_000_000_000_000_000 }, inode: 777u64 }
     }
-    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
-    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
-    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
-    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
-    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
-    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
-    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
-    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
-    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
-    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
-    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
-    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
-    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
-    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
-    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
-    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
-    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
-    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
-    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
-    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
-    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
-    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
     fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
         let st: std.sys.Stat = std.sys.Fs.stat_os(path)?;
         std.sys.Stat { kind: st.kind, len: st.len, modified: std.time.Timestamp { ns: 1_700_000_000_000_000_000 }, inode: 777u64 }
@@ -503,15 +584,7 @@ priv layer RealisticStatMemFs: std.sys.Fs needs { std.sys.Fs } {
         let st: std.sys.Stat = std.sys.Fs.stat_follow_os(path)?;
         std.sys.Stat { kind: st.kind, len: st.len, modified: std.time.Timestamp { ns: 1_700_000_000_000_000_000 }, inode: 777u64 }
     }
-    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
-    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
-    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
-    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
-    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
-    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
-    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
-    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
-    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+    ..
 }
 
 test "P1-2: MemFs Fs.write_atomic stays pure and VM-runnable without host caps" (seed: u64) {
@@ -2147,4 +2220,34 @@ test "MemFs, SimFs, and SystemFs reject terminal dot/dot-dot mutations and trail
     }
 }
 
-
+test "MemFs, SimFs, and SystemFs reject hard-linking a directory with NotPermitted" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/dir")?
+        let got = try std.sys.Fs.link_os(
+            std.path.OsPath.from_str("/dir"),
+            std.path.OsPath.from_str("/dir_link"),
+        )
+        assert symlink_err_kind(got) == .Some(.NotPermitted)
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.create_dir("/dir")?
+        let got = try std.sys.Fs.link_os(
+            std.path.OsPath.from_str("/dir"),
+            std.path.OsPath.from_str("/dir_link"),
+        )
+        assert symlink_err_kind(got) == .Some(.NotPermitted)
+    }
+    if std.os.target() is .Linux | .MacOs {
+        provide { std.sys.SystemEnv, std.sys.SystemFs } {
+            let root = std.r#test.TempDir.with_prefix("memfs_link_dir_parity")?
+            defer std.r#test.TempDir.close_quiet(move root)
+            let dir = "${root.path()}/dir"
+            std.sys.Fs.create_dir(dir)?
+            let got = try std.sys.Fs.link_os(
+                std.path.OsPath.from_str(dir),
+                std.path.OsPath.from_str("${root.path()}/dir_link"),
+            )
+            assert symlink_err_kind(got) == .Some(.NotPermitted)
+        }
+    }
+}
