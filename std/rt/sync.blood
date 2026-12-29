@@ -15,8 +15,10 @@
 /// without waiting. A holder that sleeps in a call the runtime was not told about, or keeps burning
 /// CPU on one job while queued work ages, keeps its token too; on Linux and macOS (where
 /// per-thread CPU clocks exist), the pool may lend bounded extra tokens while either holds up the
-/// queue ([[pool_lent_due]], [[pool_hog_lent_due]]). What is over the
-/// limit once a loan ends goes back at the end of a job.
+/// queue ([[pool_lent_due]], [[pool_hog_lent_due]]). An explicit `BLOOD_THREADS` skips CPU-hog
+/// loans while keeping sleep loans enabled; high memory pressure (Linux PSI only) likewise
+/// suppresses CPU-hog loans only. What is over the limit once a loan ends goes back at the end of
+/// a job.
 namespace std.rt;
 
 @derive(Copy)
@@ -1661,9 +1663,14 @@ priv fn pool_width_nudge_narrow(page: u64) {
 /// (4096)), or otherwise (`0`, invalid, and `> POOL_MAX_SLOTS` are ignored and fall back to
 /// [[cpu_count]]) one per CPU this process may run on (narrowed by Linux cgroup v2 `cpu.max` when
 /// rescue headroom exists). Temporary loans apply only on Linux and macOS when per-thread CPU
-/// clocks, the rescue thread, and carrier capacity are available (and memory pressure is not high
-/// for CPU loans); Windows currently skips them, and queued-work progress is not guaranteed when
-/// those are unavailable or under memory pressure (see [[std.tasks.Tasks.width]]). `1` on one CPU
+/// clocks, the rescue thread, and carrier capacity are available. Setting `BLOOD_THREADS`
+/// explicitly skips CPU-hog loans while keeping sleep loans for unannounced blocking calls; when
+/// `BLOOD_THREADS` is unset or ignored, CPU-hog loans apply, including when the target is `1`
+/// (e.g. a 1-core host or Linux CPU quota). High memory pressure is Linux PSI only (always false
+/// on macOS) and suppresses CPU-hog loans only, not sleep loans. Windows currently skips these
+/// loans, and queued-work progress is not guaranteed when clocks, rescue, or carrier capacity are
+/// unavailable, under Linux PSI memory pressure, or once the bounded temporary CPU-loan cap is
+/// full (see [[std.tasks.Tasks.width]]). `1` on one CPU
 /// (with `BLOOD_THREADS` unset or ignored), on Wasm, and when it has no live workers.
 /// Serial callers skip the fork that would retry a failed first worker. Probe here once its
 /// backoff expires, or nudge Clotmon to detect a quota increase when carriers are available.
@@ -3796,7 +3803,7 @@ priv enum HogBudget {
     /// Single-worker target, active `POOL_SPIN_SUPPRESS_OFF`, or monitor sleep overshoot: still
     /// rescues sustained CPU hogs, but requires [[POOL_HOG_CONSTRAINED_CPU_NS]].
     Constrained,
-    /// Hog loans disabled (zero target, fresh queue, or high memory pressure).
+    /// Hog loans disabled (zero target, explicit `BLOOD_THREADS`, fresh queue, or high pressure).
     Suppressed,
 }
 
@@ -3804,6 +3811,7 @@ priv enum HogBudget {
 @derive(Copy)
 priv struct HogGateInput {
     priv target: u64,
+    priv root_limit: u64 = 0,
     priv queue_age_ns: u64,
     priv spin_suppressed: bool,
     priv mem_pressure: bool,
@@ -3848,20 +3856,60 @@ priv enum HogSample {
     Confirmed(HogSlotState),
 }
 
-/// Records the latest successful telemetry sample for the hog-loan gate.
+/// Telemetry-derived pressure state tracked across ticks of [[pool_rescue_loop]].
+@derive(Copy)
+priv struct RescueTelemState {
+    priv mem_pressure: bool = false,
+    priv single_core_quota: bool = false,
+    priv spin_suppressed: bool = false,
+    priv hog: HogTelemState = HogTelemState {},
+}
+
+/// Event stepping [[RescueTelemState]] in [[pool_rescue_telem_step]].
+@derive(Copy)
+priv enum RescueTelemEvent {
+    /// Host telemetry sample succeeded with observed pressure, throttle delta, and quota flag.
+    SampleOk { mem_pressure_high: bool, d_throttled: u64, single_core_quota: bool },
+    /// Host telemetry sample trapped; clears transient pressure while retaining `hog`.
+    SampleFailed,
+    /// Telemetry sample was not due or skipped; leaves state unchanged.
+    Skipped,
+    /// Clotmon disarmed (or entered quiet-watch); clears transient pressure while retaining `hog`.
+    IdleDisarm,
+}
+
+/// Pure transition for [[pool_rescue_loop]]'s live pressure, `POOL_SPIN_SUPPRESS_OFF`, and
+/// retained [[HogTelemState]]. Failed samples and idle disarm clear transient `mem_pressure` and
+/// `spin_suppressed` (keeping `single_core_quota`), while retaining `hog` until the next
+/// `.SampleOk` so an immediate requeue cannot bypass known pressure or throttling.
 @inline
-priv fn pool_hog_telem_record(mem_pressure_high: bool, d_throttled: u64) -> HogTelemState {
-    HogTelemState {
-        mem_pressure: mem_pressure_high,
-        throttled: d_throttled > 0,
+priv fn pool_rescue_telem_step(prev: RescueTelemState, ev: RescueTelemEvent) -> RescueTelemState {
+    match ev {
+        .SampleOk { mem_pressure_high, d_throttled, single_core_quota } => RescueTelemState {
+            mem_pressure: mem_pressure_high,
+            single_core_quota,
+            spin_suppressed: d_throttled > 0 || mem_pressure_high || single_core_quota,
+            hog: HogTelemState {
+                mem_pressure: mem_pressure_high,
+                throttled: d_throttled > 0,
+            },
+        },
+        .SampleFailed | .IdleDisarm => RescueTelemState {
+            mem_pressure: false,
+            single_core_quota: prev.single_core_quota,
+            spin_suppressed: prev.single_core_quota,
+            hog: prev.hog,
+        },
+        .Skipped => prev,
     }
 }
 
-/// Builds [[HogGateInput]] combining live `POOL_SPIN_SUPPRESS_OFF` with the last successful
-/// telemetry observation retained across idle disarm.
+/// Builds [[HogGateInput]] combining `ROOT_POOL_LIMIT` and live `POOL_SPIN_SUPPRESS_OFF` with the
+/// last successful telemetry observation retained across idle disarm.
 @inline
 priv fn pool_hog_gate_input(
     target: u64,
+    root_limit: u64,
     queue_age_ns: u64,
     spin_suppressed: bool,
     telem: HogTelemState,
@@ -3869,6 +3917,7 @@ priv fn pool_hog_gate_input(
 ) -> HogGateInput {
     HogGateInput {
         target,
+        root_limit,
         queue_age_ns,
         spin_suppressed: spin_suppressed || telem.throttled,
         mem_pressure: telem.mem_pressure,
@@ -3886,15 +3935,18 @@ priv fn pool_hog_cpu_threshold_ns(budget: HogBudget) -> u64 {
     }
 }
 
-/// Classifies the current tick's hog-loan policy from target width, queue age, and host pressure.
-/// High memory pressure always suppresses hog loans (keeping `sleep_lent` for deadlock freedom).
+/// Classifies the current tick's hog-loan policy from target width, explicit `BLOOD_THREADS` limit,
+/// queue age, and host pressure. An explicit `root_limit != 0` and high memory pressure (Linux PSI
+/// only) suppress CPU-hog loans while keeping `sleep_lent` for deadlock freedom.
 /// `POOL_SPIN_SUPPRESS_OFF` (recent CFS throttle or single-core quota), retained throttle state,
-/// monitor sleep-overshoot cooldown, and `target == 1` raise the required CPU burn instead of
-/// blocking loans outright, so a sustained CPU hog can still be rescued while short throttled
-/// tasks stay un-lent.
+/// monitor sleep-overshoot cooldown, and `target == 1` (when `root_limit == 0`) raise the required
+/// CPU burn instead of blocking loans outright, so a sustained CPU hog can still be rescued while
+/// short throttled tasks stay un-lent.
 @inline
 priv fn pool_hog_budget(input: HogGateInput) -> HogBudget {
-    if input.target == 0 || input.mem_pressure || input.queue_age_ns < POOL_HOG_QUEUE_AGE_NS {
+    if input.target == 0 || input.root_limit != 0 || input.mem_pressure
+        || input.queue_age_ns < POOL_HOG_QUEUE_AGE_NS
+    {
         return .Suppressed
     }
     if input.target == 1 || input.spin_suppressed || input.sleep_overshot {
@@ -4366,9 +4418,7 @@ priv fn pool_rescue_loop(page: u64) {
     let clotmon: ClotmonState = ClotmonState.new(cm_cfg, page_gen);
     let prev_snap = std.sys.TelemetrySnapshot {};
     let has_prev = false;
-    let mem_pressure = false;
-    let hog_telem = HogTelemState {}
-    let single_core_quota = false;
+    let telem = RescueTelemState {}
     let last_ka_enc: u64 = 0;
     let sample_backoff_until: u64 = 0;
     let last_cpu_ns: u64 = 0
@@ -4430,7 +4480,7 @@ priv fn pool_rescue_loop(page: u64) {
                 runnable_ps: p_held.to_u32(),
                 queued_tasks: if queued { 1 } else { 0 },
                 tasks_completed: completed,
-                mem_pressure_high: mem_pressure,
+                mem_pressure_high: telem.mem_pressure,
                 eagain_no_rewake: std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, std.sync.Ordering.Acquire) != 0,
             };
             let snap_box: u64 = pool_ld(page + POOL_RESCUE_SNAP_OFF);
@@ -4438,7 +4488,7 @@ priv fn pool_rescue_loop(page: u64) {
             // a narrowed `pool_width() == 1` caller) nudges Clotmon, `controller_due` fires on time.
             let width_probe: bool = snap_box != 0 && pool_narrowed_to_one_on(page)
                 && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, std.sync.Ordering.SeqCst) != 0u32;
-            let active_telem = !has_prev || queued || width_probe || mem_pressure || lent != 0
+            let active_telem = !has_prev || queued || width_probe || telem.mem_pressure || lent != 0
             if active_telem || (last_cpu_at_ns != 0 && now_ns < last_cpu_at_ns) {
                 idle_probe_ns = 0
                 idle_probe_until = 0
@@ -4532,13 +4582,14 @@ priv fn pool_rescue_loop(page: u64) {
                     let d_thr = if has_prev {
                         sub_sat_u64(cur.nr_throttled, prev_snap.nr_throttled)
                     } else { 0 }
-                    single_core_quota = cur.quota_us > 0 && cur.period_us > 0 && cur.quota_us <= cur.period_us;
-                    mem_pressure = cur.mem_pressure_high;
-                    hog_telem = pool_hog_telem_record(cur.mem_pressure_high, d_thr)
-                    let suppress: u64 = if d_thr > 0 || mem_pressure || single_core_quota {
-                        1
-                    } else { 0 };
-                    std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, suppress, std.sync.Ordering.Release);
+                    let scq = cur.quota_us > 0 && cur.period_us > 0 && cur.quota_us <= cur.period_us
+                    telem = pool_rescue_telem_step(telem, .SampleOk {
+                        mem_pressure_high: cur.mem_pressure_high,
+                        d_throttled: d_thr,
+                        single_core_quota: scq,
+                    })
+                    let suppress: u64 = if telem.spin_suppressed { 1 } else { 0 }
+                    std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, suppress, .Release)
                     last_cpu_at_ns = if cur.now_ns != 0 { cur.now_ns } else { now_ns }
                     last_cpu_ns = cur.proc_cpu_ns
                     idle_probe_ns = 0
@@ -4548,15 +4599,16 @@ priv fn pool_rescue_loop(page: u64) {
                     t
                 } else {
                     unwind_recover_self_locks(page, pool_tid());
-                    mem_pressure = false;
+                    telem = pool_rescue_telem_step(telem, .SampleFailed)
                     idle_probe_ns = 0
                     idle_probe_until = 0
                     sample_backoff_until = add_sat_u64(now_ns, POOL_CLOTMON_EPOCH_BASE_NS)
-                    let keep_s: u64 = if single_core_quota { 1 } else { 0 };
-                    std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep_s, std.sync.Ordering.Release);
+                    let keep_s: u64 = if telem.spin_suppressed { 1 } else { 0 }
+                    std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep_s, .Release)
                     clotmon.tick(now_ns, obs)
                 }
             } else {
+                telem = pool_rescue_telem_step(telem, .Skipped)
                 clotmon.tick(now_ns, obs)
             };
             // `PoolTasks` runs jobs directly on OS carrier stacks, so Clotmon never clears `P`
@@ -4594,6 +4646,7 @@ priv fn pool_rescue_loop(page: u64) {
             }
             let want_preempt = queued && p_held != 0
             let overdue = pool_preempt_scan(page, now_ns, want_preempt)
+            let cap = pool_lent_cap_on(page)
             let hog_lent: u64 = 0
             if p_held < target || target == 0 {
                 sleep_lent = 0
@@ -4613,15 +4666,18 @@ priv fn pool_rescue_loop(page: u64) {
                     }
                     let _ = std.u64.black_box(due_a)
                 }
+                let base_held = add_sat_u64(target, sleep_lent)
+                let root_limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
                 let spin_suppressed = std.rt.atomic_load_at<u64>(
                     page + POOL_SPIN_SUPPRESS_OFF, .Relaxed,
                 ) != 0
                 let budget = pool_hog_budget(pool_hog_gate_input(
-                    target, queue_age_ns, spin_suppressed, hog_telem, sleep_overshot,
+                    target, root_limit, queue_age_ns, spin_suppressed, telem.hog, sleep_overshot,
                 ))
                 let threshold_ns = pool_hog_cpu_threshold_ns(budget)
                 let hogs = if overdue != 0 && threshold_ns != 0
-                    && p_held >= add_sat_u64(target, sleep_lent)
+                    && cap > base_held
+                    && p_held >= base_held
                     && std.os.target_os() < 2
                 {
                     let mode: HogScanMode = if pool_hog_sample_due(last_hog_sample_ns, now_ns) {
@@ -4636,7 +4692,6 @@ priv fn pool_rescue_loop(page: u64) {
                 }
                 hog_lent = pool_hog_lent_due(target, p_held, hogs, sleep_lent)
             }
-            let cap = pool_lent_cap_on(page)
             let total_lent = pool_lent_total(target, cap, sleep_lent, hog_lent)
             let grew_lent = total_lent > lent
             if total_lent != lent {
@@ -4674,17 +4729,17 @@ priv fn pool_rescue_loop(page: u64) {
             if !tick.armed {
                 // Clear transient throttle/pressure spin suppression on idle disarm or quiet-watch;
                 // keep it only when an active cgroup quota caps the process to <= 1 CPU. Retain
-                // `hog_telem` until the next successful telemetry sample so an immediate requeue
+                // `telem.hog` until the next successful telemetry sample so an immediate requeue
                 // before the next controller epoch cannot bypass known pressure or throttling.
-                mem_pressure = false;
+                telem = pool_rescue_telem_step(telem, .IdleDisarm)
                 if !quiet_watch {
                     last_cpu_at_ns = 0
                     last_cpu_ns = 0
                     idle_probe_ns = 0
                     idle_probe_until = 0
                 }
-                let keep: u64 = if single_core_quota { 1 } else { 0 };
-                std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep, std.sync.Ordering.Release)
+                let keep: u64 = if telem.spin_suppressed { 1 } else { 0 }
+                std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep, .Release)
             }
             cm_can_probe = snap_box != 0 && (!has_prev || tick.next_ctl_ns != std.u64.MAX);
             let keep_armed = tick.armed || quiet_watch
