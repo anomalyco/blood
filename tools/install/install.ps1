@@ -2039,7 +2039,7 @@ function Invoke-BloodToolchainDoctor {
     }
 
     if (-not $clangPath -or -not $lldPath -or -not $llvmDll) {
-        Write-Host "  hint:  Install LLVM 18+ (clang.exe, lld-link.exe, LLVM-C.dll):"
+        Write-Host "  hint:  Install LLVM 16+ (clang.exe, lld-link.exe, LLVM-C.dll):"
         Write-Host "         winget install LLVM.LLVM"
     }
     if (-not $hasWinSdk -or -not $hasMsvc) {
