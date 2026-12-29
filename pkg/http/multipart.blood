@@ -1,0 +1,744 @@
+/// RFC 7578 `multipart/form-data` parsing and deterministic, collision-free encoding.
+///
+/// Operates purely on in-memory bytes without sockets, clocks, or randomness. Reuses
+/// [[http.token_end]], [[http.field_value_end]], [[http.line_end_of]], and [[http.is_ows]] so
+/// part headers follow the same RFC 9110 framing rules as HTTP request and response heads.
+///
+/// Covers [[Multipart]], [[Multipart.Part]], [[Multipart.Options]], [[Multipart.Error]],
+/// [[Multipart.parse]], [[Multipart.encode]], [[Multipart.with_text]], [[Multipart.with_file]],
+/// [[Multipart.with_part]], [[Multipart.part]], [[Multipart.text]], [[Multipart.file]].
+namespace http
+
+/// Maximum RFC 2046 §5.1.1 boundary length in bytes.
+priv const MULTIPART_MAX_BOUNDARY: u64 = 70
+
+/// Fixed ASCII `tchar` prefix used by [[Multipart.encode]] when choosing a boundary.
+/// Non-self-overlapping so a single scan advances past each match without missing overlaps.
+priv const MULTIPART_BOUNDARY_PREFIX: str = "blood-boundary-"
+
+/// Hex suffix width appended to `MULTIPART_BOUNDARY_PREFIX` (31-byte total boundary).
+priv const MULTIPART_BOUNDARY_HEX_LEN: u64 = 16
+
+/// One ordered `multipart/form-data` payload, used for both parsed uploads and outgoing requests.
+@derive(std.Eq, std.Show)
+pub struct Multipart {
+    /// Ordered parts as received on the wire or appended for encoding.
+    pub parts: Vec<Multipart.Part> = [],
+}
+
+/// One part inside a [[Multipart]] body.
+///
+/// On parsed uploads, `filename` is untrusted client-supplied metadata (RFC 7578 §4.2); path
+/// separators and `..` segments are preserved verbatim, so callers writing to disk must validate
+/// or replace it.
+@derive(std.Eq, std.Show)
+pub struct Multipart.Part {
+    /// Control name from `Content-Disposition`'s `name` parameter.
+    pub name: str,
+    /// Optional `filename` parameter (`.Some("")` for an unselected browser file input).
+    pub filename: Option<str> = .None,
+    /// Optional OWS-trimmed part `Content-Type` header value (including any parameters).
+    pub content_type: Option<str> = .None,
+    /// Raw part payload bytes (unmodified; may be empty or contain arbitrary binary octets).
+    pub data: Vec<u8> = [],
+}
+
+/// Hard parsing limits for [[Multipart.parse]] and [[Request.multipart]].
+///
+/// Every field is an exact ceiling, never a `0`-means-unlimited sentinel.
+@derive(std.Eq, std.Show, Copy)
+pub struct Multipart.Options {
+    /// Maximum number of parts accepted.
+    pub max_parts: u64 = 128,
+    /// Maximum decoded payload bytes in any single part.
+    pub max_part_bytes: u64 = 8_388_608,
+    /// Maximum combined decoded payload bytes across all parts.
+    pub max_total_bytes: u64 = 8_388_608,
+    /// Maximum header-block bytes per part (excluding the terminating blank `CRLF`).
+    pub max_header_bytes: u64 = 8_192,
+    /// Maximum header fields per part.
+    pub max_headers_per_part: u64 = 16,
+}
+
+/// Failure returned by [[Multipart.parse]], [[Multipart.encode]], [[Request.multipart]], and
+/// [[ClientRequest.with_multipart]].
+@derive(std.Eq, std.Show, Copy)
+pub enum Multipart.Error {
+    /// `Content-Type` is missing or its media type is not `multipart/form-data`.
+    NotMultipart,
+    /// `multipart/form-data` `Content-Type` has no `boundary` parameter.
+    MissingBoundary,
+    /// `boundary` is empty, over 70 bytes, duplicated, malformed, or outside RFC 2046 `bchars`.
+    InvalidBoundary,
+    /// Body framing, part headers, parameters, or UTF-8 metadata are invalid at byte offset `at`.
+    Malformed { at: u64 },
+    /// The body contains more than `max` parts.
+    TooManyParts { max: u64 },
+    /// A part's header section exceeds `max` bytes.
+    HeaderTooLarge { max: u64 },
+    /// A part contains more than `max` header fields.
+    TooManyHeaders { max: u64 },
+    /// A single part's payload exceeds `max` bytes.
+    PartTooLarge { max: u64 },
+    /// Combined part payloads exceed `max` bytes.
+    TotalTooLarge { max: u64 },
+    /// Outgoing part `name` is empty or contains CR, LF, NUL, DEL, or another CTL besides HTAB.
+    InvalidPartName,
+    /// Outgoing part `filename` contains CR, LF, NUL, DEL, or another CTL besides HTAB.
+    InvalidFilename,
+    /// Outgoing part `content_type` is empty or not a valid RFC 9110 `type/subtype` media type.
+    InvalidContentType,
+}
+
+impl Status for Multipart.Error {
+    fn status(e: Self) -> u16 {
+        match e {
+            .NotMultipart => 415,
+            .TooManyParts | .PartTooLarge | .TotalTooLarge => 413,
+            .HeaderTooLarge | .TooManyHeaders => 431,
+            .MissingBoundary | .InvalidBoundary | .Malformed
+                | .InvalidPartName | .InvalidFilename | .InvalidContentType => 400,
+        }
+    }
+}
+
+/// Appends a text field part (no `filename` and no part `Content-Type` header).
+pub fn Multipart.with_text(move m: Multipart, name: str, value: str) -> Multipart {
+    m.parts.push(Multipart.Part {
+        name: name.clone(),
+        data: std.bytes.of_str(value),
+    })
+    m
+}
+
+/// Appends a file part with `filename`, raw `data`, and `content_type` (defaulting to
+/// `application/octet-stream`). Use [[Multipart.with_part]] to omit `Content-Type`.
+pub fn Multipart.with_file(
+    move m: Multipart,
+    name: str,
+    filename: str,
+    move data: Vec<u8>,
+    content_type: str = "application/octet-stream",
+) -> Multipart {
+    m.parts.push(Multipart.Part {
+        name: name.clone(),
+        filename: .Some(filename.clone()),
+        content_type: .Some(content_type.clone()),
+        data,
+    })
+    m
+}
+
+/// Appends a pre-built [[Multipart.Part]] in order.
+pub fn Multipart.with_part(move m: Multipart, move part: Multipart.Part) -> Multipart {
+    m.parts.push(move part)
+    m
+}
+
+/// Borrows the first part named `name` (exact match), or `.None` when absent.
+pub fn Multipart.part(m: Multipart, name: str) -> Option<view Multipart.Part> from { m } {
+    for i in 0..m.parts.len() {
+        if m.parts[i].name == name {
+            return m.parts.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Borrows the first file part (`filename` is `.Some`) named `name`, or `.None` when absent.
+pub fn Multipart.file(m: Multipart, name: str) -> Option<view Multipart.Part> from { m } {
+    for i in 0..m.parts.len() {
+        if m.parts[i].filename is .Some && m.parts[i].name == name {
+            return m.parts.get_view(i)
+        }
+    }
+    .None
+}
+
+/// Returns the UTF-8 value of the first non-file part named `name`, or `.None` when absent or
+/// when its payload is not valid UTF-8.
+pub fn Multipart.text(m: Multipart, name: str) -> Option<str> {
+    for i in 0..m.parts.len() {
+        if m.parts[i].filename is .None && m.parts[i].name == name {
+            let s = std.bytes.to_str(m.parts[i].data.view_of()) catch {
+                std.Malformed => return .None
+            }
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// RFC 2046 §5.1.1 `bcharsnospace`.
+@inline
+priv fn multipart_is_bchar_nospace(b: u8) -> bool {
+    (b >= '0' && b <= '9')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || b == '\'' || b == '(' || b == ')' || b == '+' || b == '_'
+        || b == ',' || b == '-' || b == '.' || b == '/' || b == ':'
+        || b == '=' || b == '?'
+}
+
+/// Validates an RFC 2046 §5.1.1 `boundary` (`1..=70` `bchars`, not ending in `SP`).
+priv fn multipart_valid_boundary(boundary: [u8]) -> bool {
+    let n = boundary.len()
+    if n == 0 || n > MULTIPART_MAX_BOUNDARY { return false }
+    if boundary[n - 1] == ' ' { return false }
+    for i in 0..n {
+        let b = boundary[i]
+        if b != ' ' && !multipart_is_bchar_nospace(b) { return false }
+    }
+    true
+}
+
+/// Parses one RFC 9110 §5.6.6 `; name=value` parameter starting at `at`, advancing `at` to the
+/// next `;` or `to`. Returns `.None` at `to` (including after empty trailing `;` segments).
+priv fn multipart_next_param(
+    bytes: [u8],
+    mut at: u64,
+    to: u64,
+) -> Option<(u64, u64, Vec<u8>)> fails { std.Malformed } {
+    loop {
+        at = skip_ows(bytes, at, to)
+        if at >= to { return .None }
+        if bytes[at] != ';' { fail std.Malformed { at } }
+        at = skip_ows(bytes, at + 1, to)
+        if at >= to { return .None }
+        if bytes[at] == ';' { continue }
+        break
+    }
+    let name_start = at
+    let name_end = http.token_end(bytes, name_start, to)
+    if name_end == name_start || name_end >= to || bytes[name_end] != '=' {
+        fail std.Malformed { at: name_start }
+    }
+    let val_start = name_end + 1
+    if val_start >= to { fail std.Malformed { at: val_start } }
+    let val: Vec<u8> = []
+    if bytes[val_start] == '"' {
+        let i = val_start + 1
+        let closed = false
+        while i < to {
+            let b = bytes[i]
+            if b == '"' {
+                at = i + 1
+                closed = true
+                break
+            }
+            if b == '\\' {
+                if i + 1 >= to || !http.is_field_byte(bytes[i + 1]) {
+                    fail std.Malformed { at: i }
+                }
+                val.push(bytes[i + 1])
+                i += 2
+            } else if http.is_field_byte(b) {
+                val.push(b)
+                i += 1
+            } else {
+                fail std.Malformed { at: i }
+            }
+        }
+        if !closed { fail std.Malformed { at: val_start } }
+    } else {
+        let val_end = http.token_end(bytes, val_start, to)
+        if val_end == val_start { fail std.Malformed { at: val_start } }
+        val.push_bytes(bytes[val_start..val_end])
+        at = val_end
+    }
+    at = skip_ows(bytes, at, to)
+    if at < to && bytes[at] != ';' { fail std.Malformed { at } }
+    .Some((name_start, name_end, move val))
+}
+
+/// Validates an RFC 9110 §8.3.1 `media-type` (`type "/" subtype parameters`) in `bytes[from..to]`.
+priv fn multipart_valid_media_type(bytes: [u8], from: u64, to: u64) -> bool {
+    if from >= to || http.field_value_end(bytes, from, to) != to { return false }
+    let type_end = http.token_end(bytes, from, to)
+    if type_end == from || type_end >= to || bytes[type_end] != '/' { return false }
+    let sub_end = http.token_end(bytes, type_end + 1, to)
+    if sub_end == type_end + 1 { return false }
+    let at = sub_end
+    loop {
+        let step = multipart_next_param(bytes, mut at, to) catch {
+            std.Malformed => return false
+        }
+        if step is .None { return true }
+    }
+}
+
+/// Extracts and validates the `boundary` parameter from a `multipart/form-data` `Content-Type`.
+priv fn multipart_parse_boundary(content_type: str) -> Vec<u8> fails { Multipart.Error } {
+    let cb: [u8] = content_type
+    let lo: u64 = 0
+    let hi: u64 = 0
+    trim_ows(cb, 0, cb.len(), mut lo, mut hi)
+    let type_end = http.token_end(cb, lo, hi)
+    if type_end == lo || type_end >= hi || cb[type_end] != '/' { fail .NotMultipart }
+    let sub_end = http.token_end(cb, type_end + 1, hi)
+    if sub_end == type_end + 1 { fail .NotMultipart }
+    if !std.bytes.eq_ignore_ascii_case(cb, lo, type_end, "multipart")
+        || !std.bytes.eq_ignore_ascii_case(cb, type_end + 1, sub_end, "form-data")
+    {
+        fail .NotMultipart
+    }
+    let at = skip_ows(cb, sub_end, hi)
+    if at >= hi { fail .MissingBoundary }
+    if cb[at] != ';' { fail .NotMultipart }
+    if http.field_value_end(cb, at, hi) != hi { fail .InvalidBoundary }
+    let found: Option<Vec<u8>> = .None
+    loop {
+        let next = multipart_next_param(cb, mut at, hi) catch {
+            std.Malformed => fail .InvalidBoundary
+        }
+        let .Some((ns, ne, val)) = next else { break }
+        if std.bytes.eq_ignore_ascii_case(cb, ns, ne, "boundary") {
+            if found is .Some { fail .InvalidBoundary }
+            found = .Some(move val)
+        }
+    }
+    let .Some(boundary) = found else { fail .MissingBoundary }
+    if !multipart_valid_boundary(boundary.view_of()) { fail .InvalidBoundary }
+    boundary
+}
+
+@derive(Copy)
+priv enum BoundaryTail {
+    NotMatch,
+    Next { pos: u64 },
+    Close,
+}
+
+/// Classifies the bytes immediately following `--<boundary>` per RFC 2046 §5.1.1, rejecting
+/// prefix collisions such as `--abcXYZ` or `--abc--extra`.
+priv fn multipart_classify_tail(body: [u8], after: u64) -> BoundaryTail {
+    let n = body.len()
+    if after + 1 < n && body[after] == '-' && body[after + 1] == '-' {
+        let p = skip_ows(body, after + 2, n)
+        if p == n || (p + 1 < n && body[p] == '\r' && body[p + 1] == '\n') {
+            return .Close
+        }
+        return .NotMatch
+    }
+    let p = skip_ows(body, after, n)
+    if p + 1 < n && body[p] == '\r' && body[p + 1] == '\n' {
+        return .Next { pos: p + 2 }
+    }
+    .NotMatch
+}
+
+/// Finds the next valid `CRLF --<boundary>` delimiter in `body[from..]`, returning the offset of
+/// its leading `CRLF` and its classified tail.
+priv fn multipart_find_delimiter(body: [u8], from: u64, delim: [u8]) -> Option<(u64, BoundaryTail)> {
+    let n = body.len()
+    let dlen = delim.len()
+    loop (scan: u64 = from) {
+        if scan >= n { break .None }
+        let hit = std.bytes.find(body, scan, n, delim)
+        if hit >= n { break .None }
+        let tail = multipart_classify_tail(body, hit + dlen)
+        if !(tail is .NotMatch) { break .Some((hit, tail)) }
+        continue(hit + 1)
+    }
+}
+
+priv struct ParsedPartHead {
+    priv name: str,
+    priv filename: Option<str>,
+    priv content_type: Option<str>,
+    priv data_start: u64,
+}
+
+priv fn multipart_parse_disposition(
+    body: [u8],
+    v0: u64,
+    v1: u64,
+) -> (str, Option<str>) fails { Multipart.Error } {
+    let dt_end = http.token_end(body, v0, v1)
+    if !std.bytes.eq_ignore_ascii_case(body, v0, dt_end, "form-data") {
+        fail .Malformed { at: v0 }
+    }
+    let at = dt_end
+    let name: Option<str> = .None
+    let filename: Option<str> = .None
+    loop {
+        let next = multipart_next_param(body, mut at, v1) catch {
+            std.Malformed { at: bad } => fail .Malformed { at: bad }
+        }
+        let .Some((ns, ne, val)) = next else { break }
+        if std.bytes.eq_ignore_ascii_case(body, ns, ne, "name") {
+            if name is .Some || val.len() == 0 { fail .Malformed { at: ns } }
+            let decoded = std.bytes.to_str(val.view_of()) catch {
+                std.Malformed => fail .Malformed { at: ns }
+            }
+            name = .Some(decoded)
+        } else if std.bytes.eq_ignore_ascii_case(body, ns, ne, "filename") {
+            if filename is .Some { fail .Malformed { at: ns } }
+            let decoded = std.bytes.to_str(val.view_of()) catch {
+                std.Malformed => fail .Malformed { at: ns }
+            }
+            filename = .Some(decoded)
+        }
+    }
+    let .Some(found_name) = name else { fail .Malformed { at: v0 } }
+    (found_name, filename)
+}
+
+priv fn multipart_parse_part_head(
+    body: [u8],
+    start: u64,
+    options: Multipart.Options,
+) -> ParsedPartHead fails { Multipart.Error } {
+    let n = body.len()
+    let cap = start.saturating_add(options.max_header_bytes).saturating_add(2)
+    let limit = if cap < n { cap } else { n }
+    let pos = start
+    let count: u64 = 0
+    let saw_disp = false
+    let saw_cte = false
+    let name: Option<str> = .None
+    let filename: Option<str> = .None
+    let content_type: Option<str> = .None
+    loop {
+        let eol = http.line_end_of(body, pos, limit)
+        if eol == limit {
+            if limit < n { fail .HeaderTooLarge { max: options.max_header_bytes } }
+            fail .Malformed { at: pos }
+        }
+        if eol == pos {
+            pos = eol + 2
+            break
+        }
+        if (eol + 2) - start > options.max_header_bytes {
+            fail .HeaderTooLarge { max: options.max_header_bytes }
+        }
+        if count >= options.max_headers_per_part {
+            fail .TooManyHeaders { max: options.max_headers_per_part }
+        }
+        count += 1
+        let colon = http.token_end(body, pos, eol)
+        if colon == pos || colon >= eol || body[colon] != ':' {
+            fail .Malformed { at: pos }
+        }
+        if http.field_value_end(body, colon + 1, eol) != eol {
+            fail .Malformed { at: colon + 1 }
+        }
+        let v0: u64 = 0
+        let v1: u64 = 0
+        trim_ows(body, colon + 1, eol, mut v0, mut v1)
+        if std.bytes.eq_ignore_ascii_case(body, pos, colon, "content-disposition") {
+            if saw_disp { fail .Malformed { at: pos } }
+            saw_disp = true
+            let (parsed_name, parsed_file) = multipart_parse_disposition(body, v0, v1)?
+            name = .Some(parsed_name)
+            filename = parsed_file
+        } else if std.bytes.eq_ignore_ascii_case(body, pos, colon, "content-type") {
+            if content_type is .Some { fail .Malformed { at: pos } }
+            if !multipart_valid_media_type(body, v0, v1) { fail .Malformed { at: v0 } }
+            let ct = std.bytes.to_str(body[v0..v1]) catch {
+                std.Malformed => fail .Malformed { at: v0 }
+            }
+            content_type = .Some(ct)
+        } else if std.bytes.eq_ignore_ascii_case(body, pos, colon, "content-transfer-encoding") {
+            // RFC 7578 §4.7 deprecates Content-Transfer-Encoding; reject non-identity codings
+            // instead of silently returning encoded bytes as raw payload data.
+            if saw_cte { fail .Malformed { at: pos } }
+            saw_cte = true
+            let is_identity = std.bytes.eq_ignore_ascii_case(body, v0, v1, "7bit")
+                || std.bytes.eq_ignore_ascii_case(body, v0, v1, "8bit")
+                || std.bytes.eq_ignore_ascii_case(body, v0, v1, "binary")
+            if !is_identity { fail .Malformed { at: v0 } }
+        }
+        pos = eol + 2
+    }
+    let .Some(part_name) = name else { fail .Malformed { at: start } }
+    ParsedPartHead { name: part_name, filename, content_type, data_start: pos }
+}
+
+/// Parses an RFC 7578 `multipart/form-data` `body` using the `boundary` from `content_type`.
+///
+/// Ignores optional RFC 2046 preamble and epilogue bytes, handles header-only empty parts whose
+/// `[CRLF *OCTET]` body is omitted (RFC 2046 §5.1.1), and requires a closing `--<boundary>--`
+/// delimiter. As an interoperability extension beyond RFC 2046 §5.1.1 (which requires at least one
+/// part), an immediate `--<boundary>--` parses as zero parts. Rejects empty `name=""` (stricter
+/// than RFC 7578 §4.2, matching HTML form submission and [[Multipart.encode]]), duplicate
+/// `boundary`/`Content-Disposition`/`Content-Type`/`name`/`filename` entries, and non-identity
+/// `Content-Transfer-Encoding` values. Enforces `options` before allocating each part payload.
+pub fn Multipart.parse(
+    content_type: str,
+    body: [u8],
+    options: Multipart.Options = Multipart.Options {},
+) -> Multipart fails { Multipart.Error } {
+    let boundary = multipart_parse_boundary(content_type)?
+    let delim: Vec<u8> = Vec.with_capacity_u8(boundary.len() + 4)
+    delim.push_bytes(b"\r\n--")
+    delim.push_bytes(boundary.view_of())
+    let dv: [u8] = delim.view_of()
+    let dash: [u8] = dv[2..dv.len()]
+    let n = body.len()
+
+    let start_tail: BoundaryTail = if n >= dash.len() && std.bytes.eq(body[0..dash.len()], dash) {
+        multipart_classify_tail(body, dash.len())
+    } else {
+        .NotMatch
+    }
+    let pos: u64 = match start_tail {
+        .Close => return Multipart {},
+        .Next { pos: p } => p,
+        .NotMatch => {
+            let .Some((_, tail)) = multipart_find_delimiter(body, 0, dv) else {
+                fail .Malformed { at: 0 }
+            }
+            match tail {
+                .Close => return Multipart {},
+                .Next { pos: p } => p,
+                .NotMatch => fail .Malformed { at: 0 },
+            }
+        }
+    }
+
+    let parts: Vec<Multipart.Part> = []
+    let total_bytes: u64 = 0
+    loop {
+        if parts.len() >= options.max_parts {
+            fail .TooManyParts { max: options.max_parts }
+        }
+        let head = multipart_parse_part_head(body, pos, options)?
+        let data_start = head.data_start
+        // Start at `data_start - 2` (the blank CRLF just consumed) so RFC 2046 §5.1.1 header-only
+        // parts omitting `[CRLF *OCTET]` (`headers\r\n\r\n--boundary`) terminate as empty parts
+        // instead of swallowing the following part.
+        let .Some((hit, tail)) = multipart_find_delimiter(body, data_start - 2, dv) else {
+            fail .Malformed { at: n }
+        }
+        let part_end = if hit < data_start { data_start } else { hit }
+        let part_len = part_end - data_start
+        if part_len > options.max_part_bytes {
+            fail .PartTooLarge { max: options.max_part_bytes }
+        }
+        if part_len > options.max_total_bytes - total_bytes {
+            fail .TotalTooLarge { max: options.max_total_bytes }
+        }
+        total_bytes += part_len
+        let data: Vec<u8> = if part_len == 0 {
+            []
+        } else {
+            let buf: Vec<u8> = Vec.with_capacity_u8(part_len)
+            buf.push_bytes(body[data_start..part_end])
+            buf
+        }
+        parts.push(Multipart.Part {
+            name: head.name,
+            filename: head.filename,
+            content_type: head.content_type,
+            data: move data,
+        })
+        match tail {
+            .Close => break,
+            .Next { pos: next_pos } => { pos = next_pos }
+            .NotMatch => fail .Malformed { at: hit },
+        }
+    }
+    Multipart { parts: move parts }
+}
+
+priv fn multipart_parse_hex16_lower(bytes: [u8], at: u64) -> Option<u64> {
+    if bytes.len() - at < MULTIPART_BOUNDARY_HEX_LEN { return .None }
+    let acc: u64 = 0
+    for i in 0..MULTIPART_BOUNDARY_HEX_LEN {
+        let b = bytes[at + i]
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | digit
+    }
+    .Some(acc)
+}
+
+priv fn multipart_collect_boundary_hits(bytes: [u8], mut seen: Vec<u64>) {
+    let prefix: [u8] = MULTIPART_BOUNDARY_PREFIX
+    let plen = prefix.len()
+    let n = bytes.len()
+    if n < plen + MULTIPART_BOUNDARY_HEX_LEN { return }
+    loop (at: u64 = 0) {
+        if n - at < plen + MULTIPART_BOUNDARY_HEX_LEN { break }
+        let hit = std.bytes.find(bytes, at, n, prefix)
+        if hit >= n || n - hit < plen + MULTIPART_BOUNDARY_HEX_LEN { break }
+        if multipart_parse_hex16_lower(bytes, hit + plen) is .Some(v) {
+            seen.push(v)
+        }
+        continue(hit + plen)
+    }
+}
+
+/// Picks the smallest deterministic `blood-boundary-<16 lowercase hex>` absent from every part's
+/// metadata and payload in a single pass (no repeated rescans on adversarial inputs).
+priv fn multipart_choose_boundary(parts: [Multipart.Part]) -> str {
+    let seen: Vec<u64> = []
+    for i in 0..parts.len() {
+        multipart_collect_boundary_hits(parts[i].name, mut seen)
+        if parts[i].filename is .Some(f) {
+            multipart_collect_boundary_hits(f, mut seen)
+        }
+        if parts[i].content_type is .Some(ct) {
+            multipart_collect_boundary_hits(ct, mut seen)
+        }
+        multipart_collect_boundary_hits(parts[i].data.view_of(), mut seen)
+    }
+    let chosen: u64 = 0
+    if seen.len() > 0 {
+        seen.sort()
+        for v in seen {
+            if v == chosen { chosen += 1 }
+            else if v > chosen { break }
+        }
+    }
+    let out = std.text.with_capacity(MULTIPART_BOUNDARY_PREFIX.len() + MULTIPART_BOUNDARY_HEX_LEN)
+    out.push(MULTIPART_BOUNDARY_PREFIX)
+    out.push(std.text.fmt_hex_u64(chosen, MULTIPART_BOUNDARY_HEX_LEN))
+    out
+}
+
+priv fn multipart_quoted_extra(s: str) -> u64 {
+    let bytes: [u8] = s
+    let extra: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == '"' || bytes[i] == '\\' { extra += 1 }
+    }
+    extra
+}
+
+priv fn multipart_push_quoted(mut out: Vec<u8>, s: str) {
+    let bytes: [u8] = s
+    out.push('"')
+    let run: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '"' || b == '\\' {
+            if run < i { out.push_bytes(bytes[run..i]) }
+            out.push('\\')
+            out.push(b)
+            run = i + 1
+        }
+    }
+    if run < bytes.len() { out.push_bytes(bytes[run..bytes.len()]) }
+    out.push('"')
+}
+
+/// Validates and encodes `m` into `(content_type, body)` with a deterministic boundary guaranteed
+/// not to appear in any part's metadata or payload bytes.
+///
+/// Escapes `\` and `"` in `name` and `filename` as RFC 9110 §5.6.4 quoted-pairs so accepted
+/// payloads round-trip through [[Multipart.parse]] (including HTAB, matching
+/// [[http.field_value_end]]), subject to [[Multipart.Options]] limits and outer OWS trimming on
+/// `content_type`. Rejects empty `name`s, `name`/`filename` bytes outside
+/// [[http.is_field_byte]] (CR, LF, NUL, DEL, and other CTLs besides HTAB), and invalid
+/// `content_type` values. An empty [[Multipart]] emits `--<boundary>--\r\n` as an
+/// interoperability extension beyond RFC 2046 §5.1.1.
+pub fn Multipart.encode(m: Multipart) -> (str, Vec<u8>) fails { Multipart.Error } {
+    for i in 0..m.parts.len() {
+        let name_len = m.parts[i].name.len()
+        if name_len == 0 || http.field_value_end(m.parts[i].name, 0, name_len) != name_len {
+            fail .InvalidPartName
+        }
+        if m.parts[i].filename is .Some(f) && http.field_value_end(f, 0, f.len()) != f.len() {
+            fail .InvalidFilename
+        }
+        if m.parts[i].content_type is .Some(ct) {
+            let cb: [u8] = ct
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(cb, 0, cb.len(), mut v0, mut v1)
+            if !multipart_valid_media_type(cb, v0, v1) {
+                fail .InvalidContentType
+            }
+        }
+    }
+    let boundary = multipart_choose_boundary(m.parts.view_of())
+    let bb: [u8] = boundary
+    let blen = bb.len()
+    let cap: u64 = blen.saturating_add(6)
+    for i in 0..m.parts.len() {
+        // "--" + boundary + "\r\n" + "Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n"
+        // + data + "\r\n"
+        cap = cap
+            .saturating_add(blen + 49)
+            .saturating_add(m.parts[i].name.len())
+            .saturating_add(multipart_quoted_extra(m.parts[i].name))
+            .saturating_add(m.parts[i].data.len())
+        if m.parts[i].filename is .Some(f) {
+            cap = cap.saturating_add(13).saturating_add(f.len()).saturating_add(multipart_quoted_extra(f))
+        }
+        if m.parts[i].content_type is .Some(ct) {
+            let cb: [u8] = ct
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(cb, 0, cb.len(), mut v0, mut v1)
+            cap = cap.saturating_add(16).saturating_add(v1 - v0)
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(cap)
+    for i in 0..m.parts.len() {
+        out.push_bytes(b"--")
+        out.push_bytes(bb)
+        out.push_bytes(b"\r\nContent-Disposition: form-data; name=")
+        multipart_push_quoted(mut out, m.parts[i].name)
+        if m.parts[i].filename is .Some(f) {
+            out.push_bytes(b"; filename=")
+            multipart_push_quoted(mut out, f)
+        }
+        out.push_bytes(b"\r\n")
+        if m.parts[i].content_type is .Some(ct) {
+            let cb: [u8] = ct
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(cb, 0, cb.len(), mut v0, mut v1)
+            out.push_bytes(b"Content-Type: ")
+            out.push_bytes(cb[v0..v1])
+            out.push_bytes(b"\r\n")
+        }
+        out.push_bytes(b"\r\n")
+        out.push_bytes(m.parts[i].data.view_of())
+        out.push_bytes(b"\r\n")
+    }
+    out.push_bytes(b"--")
+    out.push_bytes(bb)
+    out.push_bytes(b"--\r\n")
+    let content_type = "multipart/form-data; boundary=$boundary"
+    (content_type, move out)
+}
+
+/// Counts `Content-Type` header lines in `req.head.headers`, returning the single OWS-trimmed
+/// UTF-8 value or failing on absence, non-UTF-8 bytes, or duplicate `Content-Type` fields.
+priv fn multipart_request_content_type(req: Request) -> str fails { Multipart.Error } {
+    let rx: [u8] = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let .Some(end) = header_lines_end(rx.len(), req.head.headers) else {
+        fail .Malformed { at: 0 }
+    }
+    let found: Option<(u64, u64)> = .None
+    loop (pos: u64 = start) {
+        if pos >= end { break }
+        let eol = http.line_end_of(rx, pos, end)
+        if eol == end { break }
+        let colon = http.token_end(rx, pos, eol)
+        if colon > pos && colon < eol && rx[colon] == ':'
+            && std.bytes.eq_ignore_ascii_case(rx, pos, colon, "content-type")
+        {
+            if found is .Some { fail .InvalidBoundary }
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(rx, colon + 1, eol, mut v0, mut v1)
+            found = .Some((v0, v1))
+        }
+        continue(eol + 2)
+    }
+    let .Some((v0, v1)) = found else { fail .NotMultipart }
+    std.bytes.to_str(rx[v0..v1]) catch {
+        std.Malformed => fail .NotMultipart
+    }
+}
