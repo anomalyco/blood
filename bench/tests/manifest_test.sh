@@ -1,10 +1,10 @@
 #!/bin/sh
-# bench/tests/manifest_test.sh — self-tests for the remaining shell benchmark harnesses:
+# bench/tests/manifest_test.sh - self-tests for the remaining shell benchmark harness:
 # bench/blood-test/run.sh.
-# The manifest checker, unified runner, bsqlite suite and CLI suite live in blood-dev now
-# (blood-dev bench-validate, bench-run, bench-bsqlite and bench-cli-suite);
-# apps/bdev/bench/{run,bsqlite,cli}/*_tests.blood cover them, and the bench-receipts
-# workflow runs blood-dev bench-validate on the real manifest.
+# The manifest checker, unified runner, bsqlite, CLI, io_uring and tui-stack suites live in
+# blood-dev now (blood-dev bench-validate, bench-run, bench-bsqlite, bench-cli-suite,
+# bench-io-uring and bench-tui-stack); apps/bdev/bench/**/*_tests.blood cover them, and the
+# bench-receipts workflow runs blood-dev bench-validate on the real manifest.
 set -u
 unset CDPATH
 
