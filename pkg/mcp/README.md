@@ -78,8 +78,9 @@ POSIX. Callers do not need `std.sys.Process` or `ignore_sigpipe()`. `Runner` nev
 stderr.
 
 To send unsolicited notifications while waiting for stdin without widening `caps: [.Stdio]`, create
-a bounded `mcp.stdio.Inbox`, run `mcp.stdio.pump_stdin(inbox.sink())` on a caller-spawned thread,
-drive `runner.next_from(mut session, inbox)`, and call `Waker.wake()` from notifier threads (wakes
+a bounded `mcp.stdio.Inbox`, bind `let sink = inbox.sink()`, move `sink` into a caller-spawned
+thread that calls `mcp.stdio.pump_stdin(sink)` and then `std.sync.Sink.release(move sink)`, drive
+`runner.next_from(mut session, inbox)`, and call `Waker.wake()` from notifier threads (wakes
 coalesce and are not dropped when the inbox is full). Note that `read_in_max` blocks and retries
 `EINTR` and `std.sys.Thread` has no `detach`, so joining the reader thread waits for stdin EOF if
 the client keeps stdin open.
