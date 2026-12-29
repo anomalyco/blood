@@ -22,9 +22,13 @@ blood build bdev.main -o target/bdev
 | `pkg-snapshot` | Opt-in deterministic first-party package date-snapshot builder, verifier, and `nightly`/`stable` channel promoter (`build`, `verify`, `promote`) |
 | `receipt` | Capture and inspect build/test receipts |
 | `bench-validate`, `bench-run`, `bench-cli-suite`, `bench-rebuild` | Benchmark manifest validation, execution, and standalone `--dev` rebuild timing |
+| `bench-bsqlite`, `bench-bsqlite-native`, `bench-io-uring`, `bench-scheduler-eval`, `bench-tui-stack` | Dedicated benchmark suite runners for `bsqlite` (vs SQLite and native), `io-uring`, `scheduler-eval`, and `tui-stack` |
 | `ab` | Run isolated, interleaved AB/BA benchmarks for two `blood` binaries |
 | `strobe` | Interleaved ABBA statistical regression benchmarking over `std.perf.stats` |
 | `gen-std-sig`, `gen-errors`, `gen-guide`, `gen-packages`, `check-examples` | Generate stdlib signature, error, and package-catalog tables, stage/check guide cards, and run `skills/blood/examples/` |
+| `build-example`, `build-prof` | Build standalone `examples/` packages and Linux `LD_PRELOAD` profiling helpers in `tools/prof` |
+| `tls-audit-dump`, `tls-bogo` | Dump reproducible LLVM IR and disassembly for `std.crypto`/`pkg/tls`, and run BoringSSL's BoGo suite against the Blood TLS 1.3 shim |
+| `ui` | Run `pkg/ui` shader parity and Metal library helpers (see `bdev ui --help`) |
 
 ## Tests
 
