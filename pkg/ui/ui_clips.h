@@ -156,7 +156,7 @@ static inline float ui_run_line_pitch(const TextRun *tr, bool *out_untrimmed) {
     return (float)pitch_16 / 16.0f;
 }
 
-// Matches ui.line_inset in pkg/ui/slab/slab.blood: extra leading follows the ascent ratio;
+// Matches ui.line_inset in pkg/ui/style.blood: extra leading follows the ascent ratio;
 // contracting a line reverses the split.
 static inline float ui_line_inset(float pitch, float natural, float baseline) {
     if (!(natural > 0.0f) || !isfinite(natural) || !isfinite(pitch) || !isfinite(baseline)) {
