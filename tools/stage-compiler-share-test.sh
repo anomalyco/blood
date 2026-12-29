@@ -3069,6 +3069,52 @@ else
     fi
 fi
 
+# Verify build-linux-compiler-release.sh fails closed (exit 2) when readelf fails on the sysroot probe.
+blcr=$here/build-linux-compiler-release.sh
+assert_ok "build-linux-compiler-release.sh calls check_sysroot_probe_elf" grep -qx 'check_sysroot_probe_elf' "$blcr"
+assert_ok "build-linux-compiler-release.sh calls check_probe_no_relr on probe.so" \
+    grep -q '^check_probe_no_relr "\$work/tmp/probe\.so" "sysroot shared-library probe"$' "$blcr"
+blcr_dir=$work/blcr-probe
+mkdir -p "$blcr_dir/bin" "$blcr_dir/w/tmp" || exit 2
+: > "$blcr_dir/w/tmp/probe"
+cat > "$blcr_dir/bin/readelf" <<'EOF'
+#!/bin/sh
+if [ "${STUB_READELF_FAIL:-}" = "$1" ]; then
+    exit 1
+fi
+case $1 in
+    -n) printf 'x86-64-v3\n' ;;
+    -d) [ "${STUB_READELF_RELR:-0}" = 1 ] && printf ' 0x0000000000000024 (RELR)\n' ;;
+    -V) ;;
+esac
+exit 0
+EOF
+chmod +x "$blcr_dir/bin/readelf" || exit 2
+{
+    printf 'set -eu\nwork=%s\ncross=0\nkeep=0\n' "$blcr_dir/w"
+    sed -n '/^die() {$/,/^}$/p' "$blcr"
+    sed -n '/^check_probe_no_relr() {$/,/^}$/p' "$blcr"
+    sed -n '/^check_sysroot_probe_elf() {$/,/^}$/p' "$blcr"
+    printf 'check_sysroot_probe_elf\n'
+} > "$blcr_dir/run.sh"
+run_ok "build-linux-compiler-release probe ELF check accepts clean probe" \
+    env PATH="$blcr_dir/bin:$PATH" sh "$blcr_dir/run.sh"
+for flag in -n -d -V; do
+    _pr_rc=0
+    env PATH="$blcr_dir/bin:$PATH" STUB_READELF_FAIL="$flag" sh "$blcr_dir/run.sh" >"$last_out" 2>"$last_err" || _pr_rc=$?
+    if [ "$_pr_rc" -eq 2 ] && grep -q "readelf $flag failed on sysroot probe binary" "$last_err"; then
+        pass "build-linux-compiler-release fails closed (exit 2) when readelf $flag fails"
+    else
+        bad "build-linux-compiler-release readelf $flag failure (rc=$_pr_rc, err=$(cat "$last_err"))"
+    fi
+done
+_pr_rc=0
+env PATH="$blcr_dir/bin:$PATH" STUB_READELF_RELR=1 sh "$blcr_dir/run.sh" >"$last_out" 2>"$last_err" || _pr_rc=$?
+if [ "$_pr_rc" -eq 2 ] && grep -q 'sysroot probe binary carries DT_RELR' "$last_err"; then
+    pass "build-linux-compiler-release rejects DT_RELR on sysroot probe binary (exit 2)"
+else
+    bad "build-linux-compiler-release DT_RELR rejection (rc=$_pr_rc, err=$(cat "$last_err"))"
+fi
 printf '\n'
 if [ "$fail" -gt 0 ]; then
     printf 'stage-compiler-share-test: FAILED: %s of %s check(s) failed\n' "$fail" "$total"

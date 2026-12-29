@@ -529,12 +529,14 @@ covered() {
   return 1
 }
 is_git_workspace_manifest() {
-  _mode=$(git ls-tree "$head" -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  git ls-tree "$head" -- "$1" > "$tmp/ws_ls" || die "git ls-tree failed for $head:$1"
+  _mode=$(awk 'NR == 1 { print $1 }' "$tmp/ws_ls")
   case $_mode in
     100644 | 100755) ;;
     *) return 1 ;;
   esac
-  git cat-file blob "$head:$1" 2>/dev/null | is_workspace_manifest_stream
+  git cat-file blob "$head:$1" > "$tmp/ws_manifest" || die "git cat-file failed for $head:$1"
+  is_workspace_manifest_stream < "$tmp/ws_manifest"
 }
 
 nl='
