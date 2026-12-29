@@ -1303,10 +1303,15 @@ priv fn chan_doomed(cap: u64, queued: u64) -> u64 {
 
 test "a production send, try_recv or drain that grows a buffer under a zero heap budget traps inside its critical section" {
     provide { std.os.Libc, std.test.TrapChild } {
+        // Non-power-of-two `cap = 3` selects the mutex-backed two-stack `ChanQueue`.
         // `send` pushes into the empty `in_buf`: its first growth allocates under the lock.
+        std.test.expect_trap_msg("heap_budget_exceeded", || -> () { let _ = chan_send_no_heap(chan_doomed(3u64, 0u64)); });
+        // `try_recv` with 2 queued items flips `in_buf` into the empty `out_buf` under the lock.
+        std.test.expect_trap_msg("heap_budget_exceeded", || -> () { let _ = chan_try_recv_no_heap(chan_doomed(3u64, 2u64)); });
+        // Unbounded segmented list allocates its first block lazily (slot 0) and the next block at
+        // slot `LIST_BLOCK_CAP - 1` (30) strictly before claiming `tail_index`.
         std.test.expect_trap_msg("heap_budget_exceeded", || -> () { let _ = chan_send_no_heap(chan_doomed(0u64, 0u64)); });
-        // `try_recv` flips the queued item into the empty `out_buf`, which allocates under the lock.
-        std.test.expect_trap_msg("heap_budget_exceeded", || -> () { let _ = chan_try_recv_no_heap(chan_doomed(0u64, 1u64)); });
+        std.test.expect_trap_msg("heap_budget_exceeded", || -> () { let _ = chan_send_no_heap(chan_doomed(0u64, 30u64)); });
         // `drain` moves the queued items into the caller's empty `Vec` under the lock.
         std.test.expect_trap_msg("heap_budget_exceeded", || -> () {
             let out: Vec<u64> = Vec.new<u64>();
@@ -3983,4 +3988,320 @@ test "Channel.recv_timeout: unringed initial probe materializes lazy budget" {
     assert nr_res is .Ok(.None)
     assert nr_wait is .Timed
     Channel.release(move ch_nr)
+}
+
+@derive(Copy, std.Eq)
+@align(16)
+priv struct UnbAlign16 { priv lo: u64, priv hi: u64 }
+
+priv struct UnbHuge { priv bytes: [u8; 4097] }
+
+priv linear struct UnbLin { priv id: u64 }
+
+test "Channel.unbounded segmented list: lazy init, block boundaries, alignment, ZST, linear, and fallback" {
+    assert list_logical_pos(0) == 0
+    assert list_logical_pos(30) == 30
+    assert list_logical_pos(31) == 31
+    assert list_logical_pos(32) == 31
+    assert list_logical_pos(33) == 32
+    assert list_logical_pos(63) == 62
+    assert list_logical_pos(64) == 62
+    assert list_logical_pos(64 | RING_SLOW_BIT) == 62
+
+    let want_list = std.perf.steps() == 0 && std.os.target_os() != 3
+
+    // Oversized elements (> LIST_MAX_ELEM_SIZE) stay on the mutex-backed ChanQueue.
+    let huge = Channel.unbounded<UnbHuge>()
+    assert chan_ring_ptr<UnbHuge>(huge.ptr) == 0
+    assert huge.try_send(UnbHuge { bytes: [7u8; 4097] }).is_ok()
+    assert huge.try_recv() is .Ok(h) && h.bytes[0] == 7u8 && h.bytes[4096] == 7u8
+    Channel.release(move huge)
+
+    // Empty unbounded channel allocates no data block until the first send.
+    let empty = Channel.unbounded<u64>()
+    let erp = chan_ring_ptr<u64>(empty.ptr)
+    assert rp_is_list(erp) == want_list
+    if want_list {
+        assert std.rt.atomic_load_at<u64>(rp_base(erp) + LIST_HEAD_BLK_OFF, .Acquire) == 0
+    }
+    assert empty.len() == 0 && empty.try_recv() is .Err(.Empty)
+    Channel.release(move empty)
+
+    // Exact block boundaries: send n, pop half, close (demote remainder), verify strict FIFO.
+    for n in [1u64, 30, 31, 32, 61, 62, 63, 125] {
+        let ch = Channel.unbounded<u64>()
+        for i in 0..n { assert ch.try_send(i).is_ok() }
+        assert ch.len() == n
+        let half = n / 2
+        for i in 0..half {
+            assert ch.try_recv() is .Ok(v) && v == i
+        }
+        assert ch.len() == n - half
+        ch.close()
+        assert ch.is_closed() && ch.len() == n - half
+        assert ch.try_send(999) is .Err(.Closed { item: 999 })
+        for i in half..n {
+            assert ch.try_recv() is .Ok(v) && v == i
+        }
+        assert ch.try_recv() is .Err(.Closed)
+        Channel.release(move ch)
+    }
+
+    // `drain` across multiple blocks preserves FIFO and keeps the list unsealed.
+    let dch = Channel.unbounded<u64>()
+    for i in 0u64..100 { assert dch.try_send(i).is_ok() }
+    let drained: Vec<u64> = []
+    assert dch.drain(mut drained) == 100
+    for i in 0u64..100 { assert drained[i] == i }
+    if want_list {
+        let lp = rp_base(chan_ring_ptr<u64>(dch.ptr))
+        assert (std.rt.atomic_load_at<u64>(lp + RING_TAIL_OFF, .Acquire) & RING_SLOW_BIT) == 0
+    }
+    for i in 100u64..140 { assert dch.try_send(i).is_ok() }
+    let tail_v = Channel.into_vec(move dch)
+    assert tail_v.len() == 40 && tail_v[0] == 100 && tail_v[39] == 139
+
+    // ZST, u8, 16-byte-aligned, and linear (?Discard) payloads across block boundaries.
+    let zch = Channel.unbounded<()>()
+    for _ in 0u64..70 { assert zch.try_send(()).is_ok() }
+    assert zch.len() == 70
+    for _ in 0u64..70 { assert zch.try_recv() is .Ok(_) }
+    Channel.release(move zch)
+
+    let bch = Channel.unbounded<u8>()
+    for i in 0u64..70 { assert bch.try_send(i.to_u8()).is_ok() }
+    for i in 0u64..70 { assert bch.try_recv() is .Ok(v) && v == i.to_u8() }
+    Channel.release(move bch)
+
+    let ach = Channel.unbounded<UnbAlign16>()
+    for i in 0u64..70 { assert ach.try_send(UnbAlign16 { lo: i, hi: i * 3 + 1 }).is_ok() }
+    for i in 0u64..70 {
+        assert ach.try_recv() is .Ok(v) && v == UnbAlign16 { lo: i, hi: i * 3 + 1 }
+    }
+    Channel.release(move ach)
+
+    let lch = Channel.unbounded<UnbLin>()
+    for i in 1u64..=70 {
+        match lch.try_send(UnbLin { id: i }) {
+            .Ok(_) => {}
+            .Err(.Full { item }) | .Err(.Closed { item }) => { let UnbLin { id: _ } = move item; assert false }
+        }
+    }
+    let lsum: u64 = 0
+    for _ in 0u64..35 {
+        if lch.try_recv() is .Ok(item) {
+            let UnbLin { id } = move item
+            lsum += id
+        } else { assert false }
+    }
+    lch.close_drain(|move item: UnbLin| {
+        let UnbLin { id } = move item
+        lsum += id
+    })
+    assert lsum == 70 * 71 / 2
+}
+
+test "Channel.unbounded segmented list: recv_timeout honors deadlines on paused reservation" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    let ch = Channel.unbounded<u64>()
+    let rp = chan_ring_ptr<u64>(ch.ptr)
+    assert rp_is_list(rp)
+    let lp = rp_base(rp)
+    let stride = std.rt.atomic_load_at<u64>(lp + LIST_STRIDE_OFF, .Relaxed)
+    let vo = std.rt.atomic_load_at<u64>(lp + LIST_VAL_OFF, .Relaxed)
+    // Simulate Producer A claiming slot 0 (with b0 installed) and pausing before setting state = 1,
+    // while Producer B publishes 22 into slot 1.
+    let b0 = list_block_alloc(stride)
+    assert b0 != 0
+    std.rt.atomic_store_at<u64>(lp + LIST_HEAD_BLK_OFF, b0, .Release)
+    std.rt.atomic_store_at<u64>(lp + LIST_TAIL_BLK_OFF, b0, .Release)
+    std.rt.atomic_store_at<u64>(lp + RING_TAIL_OFF, 1, .SeqCst)
+    assert ch.try_send(22).is_ok()
+
+    assert ch.recv_timeout(0) is .Err(.Timeout)
+    let t0 = std.rt.monotonic_ns()
+    assert ch.recv_timeout(2_000_000) is .Err(.Timeout)
+    assert std.rt.monotonic_ns().saturating_sub(t0) >= 1_500_000
+    assert ch.len() == 2
+
+    // Publish slot 0; both items now arrive in FIFO order.
+    let s0 = b0 + LIST_BLK_SLOTS_OFF
+    std.rt.cell_store_at<u64>(s0 + vo, 11u64)
+    std.rt.atomic_store_at<u32>(s0, 1u32, .Release)
+    assert ch.recv_timeout(0) is .Ok(11)
+    assert ch.recv_timeout(0) is .Ok(22)
+    assert ch.recv_timeout(0) is .Err(.Timeout)
+    Channel.release(move ch)
+}
+
+test "Channel.unbounded segmented list: 4P x 4C MPMC stress with concurrent len and recv_timeout" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    if std.rt.pool_width() < 2 { return }
+    let producers: u64 = 4
+    let consumers: u64 = 4
+    let per_p: u64 = 5_000
+    let total = producers * per_p
+    let ch = Channel.unbounded<u64>()
+    let got_count = Atomic.new<u64>(0)
+    let got_sum = Atomic.new<u64>(0)
+    let want_sum = producers * (per_p * (per_p + 1) / 2)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+        scope {
+            let guard_tx = ch.sink()
+            let p_tasks = Vec.new()
+            for p in 0..producers {
+                p_tasks.push(fork {
+                    let tx = ch.sink()
+                    for i in 1u64..=per_p {
+                        assert tx.send((p << 32) | i).is_ok()
+                        if (i & 127) == 0 { let _ = ch.len() }
+                    }
+                    Sink.release(move tx)
+                })
+            }
+            let c_tasks = Vec.new()
+            for c in 0..consumers {
+                c_tasks.push(fork {
+                    let local_n: u64 = 0
+                    let local_s: u64 = 0
+                    let last: [u64; 4] = [0, 0, 0, 0]
+                    loop {
+                        let item_opt: Option<u64> = if (c & 1) == 0 {
+                            match try ch.recv() { .Ok(v) => .Some(v), .Err(_) => break }
+                        } else {
+                            match ch.recv_timeout(500_000) {
+                                .Ok(v) => .Some(v),
+                                .Err(.Timeout) => .None,
+                                .Err(.Closed) => break,
+                            }
+                        }
+                        if item_opt is .Some(v) {
+                            let pid = v >> 32
+                            let seq = v & 0xffff_ffff
+                            assert seq > last[pid]
+                            last[pid] = seq
+                            local_n += 1
+                            local_s += seq
+                        }
+                    }
+                    let _ = got_count.fetch_add(local_n, .Relaxed)
+                    let _ = got_sum.fetch_add(local_s, .Relaxed)
+                })
+            }
+            for t in move p_tasks { t.join_ok() }
+            Sink.release(move guard_tx)
+            for t in move c_tasks { t.join_ok() }
+        }
+    }
+    assert Atomic.into_inner(move got_count) == total
+    assert Atomic.into_inner(move got_sum) == want_sum
+    assert ch.is_closed() && ch.len() == 0
+    Channel.release(move ch)
+}
+
+test "Channel.unbounded segmented list: concurrent close mid-stream preserves per-producer FIFO prefix" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    if std.rt.pool_width() < 2 { return }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+        for _round in 0u64..8 {
+            let ch = Channel.unbounded<u64>()
+            let accepted = [Atomic.new<u64>(0), Atomic.new<u64>(0), Atomic.new<u64>(0), Atomic.new<u64>(0)]
+            let seen = [Atomic.new<u64>(0), Atomic.new<u64>(0), Atomic.new<u64>(0), Atomic.new<u64>(0)]
+            scope {
+                let ps = Vec.new()
+                for p in 0u64..4 {
+                    ps.push(fork {
+                        let ok_n: u64 = 0
+                        for i in 1u64..=1_000 {
+                            if ch.try_send((p << 32) | i).is_ok() {
+                                ok_n += 1
+                                if p == 0 && i == 250 { ch.close() }
+                            } else {
+                                break
+                            }
+                        }
+                        accepted[p].store(ok_n, .Release)
+                    })
+                }
+                let cons = fork {
+                    let expect: [u64; 4] = [1, 1, 1, 1]
+                    loop {
+                        let v = match try ch.recv() { .Ok(x) => x, .Err(_) => break }
+                        let pid = v >> 32
+                        let seq = v & 0xffff_ffff
+                        assert seq == expect[pid]
+                        expect[pid] += 1
+                    }
+                    for p in 0u64..4 { seen[p].store(expect[p] - 1, .Release) }
+                }
+                for t in move ps { t.join_ok() }
+                ch.close()
+                cons.join_ok()
+            }
+            for p in 0u64..4 {
+                assert seen[p].load(.Acquire) == accepted[p].load(.Acquire)
+            }
+            Channel.release(move ch)
+        }
+    }
+}
+
+test "Channel.unbounded segmented list: drain under churn reserves at most observed occupancy" {
+    if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
+    if std.rt.pool_width() < 2 { return }
+    let ch = Channel.unbounded<u64>()
+    let n: u64 = 4_000
+    let max_cap_seen = Atomic.new<u64>(0)
+    let got_sum = Atomic.new<u64>(0)
+    let got_n = Atomic.new<u64>(0)
+    let done = Atomic.new<u32>(0)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
+        scope {
+            // Ping-pong-bounded producer keeps at most ~64 items live while advancing head/tail.
+            let p = fork {
+                for i in 1u64..=n {
+                    while ch.len() >= 64 { chan_pause(0) }
+                    assert ch.try_send(i).is_ok()
+                }
+                done.store(1u32, .Release)
+            }
+            let c = fork {
+                let ln: u64 = 0
+                let ls: u64 = 0
+                loop {
+                    match ch.try_recv() {
+                        .Ok(v) => { ln += 1; ls += v }
+                        .Err(_) => if done.load(.Acquire) != 0u32 && ch.len() == 0 { break }
+                    }
+                }
+                let _ = got_n.fetch_add(ln, .Relaxed)
+                let _ = got_sum.fetch_add(ls, .Relaxed)
+            }
+            let d = fork {
+                let ln: u64 = 0
+                let ls: u64 = 0
+                let mc: u64 = 0
+                loop {
+                    let batch: Vec<u64> = []
+                    let k = ch.drain(mut batch)
+                    if batch.cap() > mc { mc = batch.cap() }
+                    for i in 0..k { ls += batch[i] }
+                    ln += k
+                    if k == 0 && done.load(.Acquire) != 0u32 && ch.len() == 0 { break }
+                }
+                max_cap_seen.store(mc, .Release)
+                let _ = got_n.fetch_add(ln, .Relaxed)
+                let _ = got_sum.fetch_add(ls, .Relaxed)
+            }
+            p.join_ok()
+            c.join_ok()
+            d.join_ok()
+        }
+    }
+    assert Atomic.into_inner(move got_n) == n
+    assert Atomic.into_inner(move got_sum) == n * (n + 1) / 2
+    // Peak live occupancy is <= 64 (two drain passes <= 128); never inflated toward `n` (4,000).
+    assert Atomic.into_inner(move max_cap_seen) <= 512
+    let _ = Atomic.into_inner(move done)
+    Channel.release(move ch)
 }
