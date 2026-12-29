@@ -43,7 +43,9 @@ mutable local state, and `std.mem.Arena`.
   shared caches to reuse responses across authorization contexts). `tools/call` and `prompts/get`
   are uncached.
 - **Primitives:** tools (`inputSchema`, `outputSchema`, `structuredContent`, `Tool.Annotations`,
-  `isError`, `_meta` on `Tool` and `Tool.Result`), resources (static or dynamic, with per-item
+  `isError`, `_meta` on `Tool` and `Tool.Result`, `Tool.Visibility` for unlisted callable tools,
+  and optional `Catalog.Spec.tools_page_size` pagination), resources (static or dynamic, with
+  per-item
   `_meta` on `Resource.Contents` including embedded `Content.Resource`), static URI templates,
   prompts (static or dynamic, with `Vec<(str, str)>` arguments to avoid unseeded map HashDoS), and
   cursor-based `Page<T>` (static `*/list` requests reject any `cursor` with `-32602`). On modern
