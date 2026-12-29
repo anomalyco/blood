@@ -29,6 +29,10 @@ let resolved = wit.resolve(root_pkg, [dep_pkg], wit.Options { features: .StableO
   single WIT source string (including inline nested `package ns:name { ... }` blocks).
 - `wit.resolve(root, deps = [], options = Options {})`: parses, resolves, and validates a
   multi-file root package and its dependency packages into an arena-indexed `Resolved`.
+- `wit.encode_component(resolve, world, core_wasm, options = EncodeOptions {})`: wraps a core
+  WebAssembly module implementing `world` into a binary WebAssembly component (version `0x0d`,
+  layer `0x01`) with Canonical ABI flattening, signature checks, `canon lift`/`lower`, resource
+  intrinsics, and shim/fixup indirection modules when needed.
 - `wit.is_valid_ident(name)` / `wit.is_valid_package_segment(name)`: checks Component Model
   kebab-case `label` and lowercase package `words` rules.
 
@@ -57,3 +61,9 @@ let resolved = wit.resolve(root_pkg, [dep_pkg], wit.Options { features: .StableO
   namespaces, `@external-id`, `get`/`set` accessors, `union`) are not enabled.
 - All maps use `std.BTreeMap` / `std.BTreeSet` (no hashing of untrusted identifiers) and all
   traversal/sorting passes are bounded by `Options` and iterative where graphs can be deep.
+
+- `encode_component` covers the synchronous Component Model MVP (all primitives, `record`,
+  `variant`, `list<T>`, `tuple`, `flags`, `enum`, `option`, `result`, `resource`, `own`, `borrow`,
+  and UTF-8/UTF-16/Latin-1+UTF-16 strings). Post-MVP constructs (`async func`, `future`, `stream`,
+  `error-context`, `map`, `list<T, N>`, `memory64`, shared memory, and non-function core imports)
+  return `Error.Kind.Unsupported`.
