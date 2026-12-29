@@ -87,8 +87,9 @@ layer in `provide { ... }`:
   decoding (`400`), supplies `std.sys.Clock.now()`, and calls `mint_session_id()` (128 bits from
   `std.sys.Random`, 32 lowercase hex chars) only when a legacy `initialize` arrives.
 - Synchronous `http.App` handlers call `Server.finish_http_response` (returning
-  `200 application/json` via `take_json_reply` when no call notifications were emitted, or
-  `200 text/event-stream` via `take_stream_frames` otherwise). Streaming `http.Exchange` handlers
+  `application/json` via `take_json_reply` with `2026-07-28` error-status mapping when no call
+  notifications were emitted, or `200 text/event-stream` via `take_stream_frames` otherwise).
+  Streaming `http.Exchange` handlers
   (including incremental `POST` SSE and legacy `GET` SSE listen streams) use `to_http_response_head`
   with `http.Outcome.Pull` / `http.Outcome.Sse`, `Server.take_stream_frames`, and
   `Server.disconnect`.
