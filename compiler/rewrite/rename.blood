@@ -15,8 +15,9 @@
 ///    edits change, callers re-stage and re-verify once more against the updated `NameProjector`.
 ///
 /// Scope: `RefSite` covers resolve-time references, not `@derive(...)` trait arguments or
-/// type-directed `x.method()` calls (paired owner-plus-companion `.Move`/`.Merge`s stay allowed; other
-/// calls report `blocked` for local moves and `notes` otherwise). `quote` template paths and
+/// type-directed `x.method()` calls (paired same-leaf owner-plus-companion `.Move`/`.Merge`s stay
+/// allowed; other calls record fallback `blocked`/`notes` plus `FilePlan.dot_calls` so callers can
+/// settle them via `settle_dot_calls` before `verify_file`). `quote` template paths and
 /// `@deriver(..., outputs: ["impl ..."])` trait paths are recorded as `.ObserveOnly`: never edited
 /// directly, blocked/noted when targeted, and checked as opaque spans for capture.
 namespace blood.rewrite
@@ -89,7 +90,49 @@ pub struct Migration.Plan {
     priv prelude: Map<str, str>
 }
 
-/// Per-file draft produced by `scan_file` and finalized in place by `verify_file`.
+/// Why `scan_file` flagged an unresolved open dot call for a `.Rename` rule.
+@derive(Eq)
+pub enum Migration.DotRole {
+    /// Candidate target of a `.Move` rename; `new_member` is the escaped replacement leaf when the
+    /// rule keeps the same owner or pairs with an owner `.Move` (so only the member token moves).
+    Move { to: str, new_member: Option<str> }
+    /// Candidate target of a `.Merge` rename into an existing destination; `new_member` is the
+    /// escaped replacement leaf when the rule keeps the same unmoved owner.
+    Merge { to: str, new_member: Option<str> }
+    /// Companion of a renamed owner with no member rename, or kept as a local-move blocker.
+    StrandedOwner
+}
+
+/// One unresolved open dot call matching a bound `.Rename` rule during `scan_file`.
+/// `call_lo` and `call_hi` are half-open `[call_lo, call_hi)` UTF-8 byte offsets in the file text.
+@derive(Eq)
+pub struct Migration.DotCall {
+    pub call_lo: u64
+    pub call_hi: u64
+    pub member: str
+    /// Canonical companion symbol to match against the type-checked callee.
+    pub target_symbol: str
+    pub role: Migration.DotRole
+    priv item: u64
+    priv rule_idx: u64
+    priv member_span: Option<(u64, u64)>
+    priv fallback_symbol: str
+    priv fallback_message: str
+}
+
+/// How a type-directed resolver settled one `Migration.DotCall`.
+@derive(Eq)
+pub enum Migration.DotVerdict {
+    /// Unambiguously resolves to `target_symbol`; rewrite the member token when editable.
+    Rewrite
+    /// Unambiguously resolves to a different definition; drop the fallback finding.
+    OtherTarget
+    /// Retain the fallback finding, replacing its message detail when `reason` is `.Some`.
+    Keep { reason: Option<str> }
+}
+
+/// Per-file draft produced by `scan_file`, optionally refined by `settle_dot_calls`, and finalized
+/// in place by `verify_file`.
 pub struct Migration.FilePlan {
     pub edits: Vec<SpanEdit> = []
     pub notes: Vec<Migration.Note> = []
@@ -100,6 +143,9 @@ pub struct Migration.FilePlan {
     pub decl_sites: Vec<(blood.Hash, u64)> = []
     /// `true` when at least one active edit belongs to a `.Local` `.Move` rule.
     pub has_local_edit: bool = false
+    /// Unresolved open dot calls flagged for `.Rename` rules; drained by `settle_dot_calls`.
+    /// Conservative fallback findings are already in `notes`/`blocked` until settled.
+    pub dot_calls: Vec<Migration.DotCall> = []
     priv candidates: Vec<CandidateEdit> = []
     priv orig_items: Vec<OrigItem> = []
     priv capture_items: Vec<u64> = []
@@ -110,7 +156,7 @@ priv enum RuleMode { Move, Merge, Blocked }
 @derive(Copy, Eq)
 priv enum CandidateState { Short, Full, Dropped }
 @derive(Copy, Eq)
-priv enum CandidateKind { Ref, Decl }
+priv enum CandidateKind { Ref, Decl, DotMember }
 @derive(Copy, Eq)
 priv enum ByHashSync { Skip, Sync }
 @derive(Copy, Eq)
@@ -123,6 +169,7 @@ priv struct RefRole { priv is_member: bool, priv is_enum_init: bool }
 priv struct SpanKey { priv lo: u64, priv hi: u64 }
 @derive(Eq, Ord)
 priv struct DotSpanKey { priv lo: u32, priv hi: u32, priv member: str }
+priv struct SourceDotCall { priv lo: u64, priv hi: u64, priv member: str, priv member_hi: Option<u32> }
 @derive(Copy)
 priv struct ActiveSpan { priv index: u64, priv old_lo: u64, priv old_hi: u64, priv new_lo: u64, priv new_hi: u64 }
 @derive(Copy)
@@ -181,9 +228,10 @@ priv fn Findings.skip(mut f: Findings, entry: RenameEntry, at: u64, message: str
 
 priv struct ScanState {
     priv orig_expr_count: u64
-    priv dot_spans: Option<std.BTreeSet<DotSpanKey>> = .None
+    priv dot_spans: Option<std.BTreeMap<DotSpanKey, Option<u32>>> = .None
     priv shorthand_spans: Option<std.BTreeSet<SpanKey>> = .None
     priv candidates: Vec<CandidateEdit> = []
+    priv dot_calls: Vec<Migration.DotCall> = []
     priv decl_sites: Vec<(blood.Hash, u64)> = []
     priv sink: Findings = Findings {}
 }
@@ -195,7 +243,7 @@ priv struct VerifyState {
     priv kept_blocked: Vec<Migration.Note>
     priv round: Findings = Findings {}
     priv extra_items: Vec<u64> = []
-    priv dot_spans: Option<std.BTreeSet<DotSpanKey>> = .None
+    priv dot_spans: Option<std.BTreeMap<DotSpanKey, Option<u32>>> = .None
     priv cand_expr_count: u64 = 0
     priv need_rerun: bool = false
 }
@@ -381,9 +429,10 @@ priv fn has_escaped_deriver_output(text: str) -> bool {
 }
 
 /// Phase 1: resolve `text` against the original staged `blood.Names` returned by `project`,
-/// collect initial `.Rename` edits, `notes`, and `blocked` findings, and snapshot tracked items.
-/// `allow_dot_note(symbol, is_test_item)` gates non-blocking untyped receiver-dot-call notes as
-/// they are collected; direct reference notes and `.Local` `.Move` blockers are always kept.
+/// collect initial `.Rename` edits, `dot_calls`, `notes`, and `blocked` findings, and snapshot
+/// tracked items. Callers with type information run `settle_dot_calls` before `verify_file`.
+/// `allow_dot_note(symbol, is_test_item)` gates non-blocking receiver-dot-call notes and their
+/// `dot_calls` entries; direct reference notes and `.Local` `.Move` blockers are always kept.
 pub fn Migration.Plan.scan_file(
     plan: Migration.Plan,
     text: str,
@@ -417,12 +466,13 @@ pub fn Migration.Plan.scan_file(
         let lex = if it.ns != "" { it.ns.clone() } else { slot[0].ns.clone() }
         let binding = item_binding(slot[0], it)
         let before = st.candidates.len()
+        let dot_before = st.dot_calls.len()
         collect_decl_candidate(plan, text, it, k, lex, self_target, mut st)
         collect_ref_candidates(plan, text, slot[0], k, lex, unit.scope, self_target, pres, mut st)
-        collect_open_dot_notes(plan, slot[0], pres, active_session.fallback(), it.kind is .Test, allow_dot_note, mut st)
+        collect_open_dot_notes(plan, text, slot[0], k, pres, active_session.fallback(), it.kind is .Test, allow_dot_note, mut st)
         let has_to_leaf = item_mentions_to_leaf(plan, text, it.span, lex, binding)
         if has_to_leaf { capture_items.push(k) }
-        let tracked = st.candidates.len() > before || has_to_leaf
+        let tracked = st.candidates.len() > before || st.dot_calls.len() > dot_before || has_to_leaf
         let refs = if tracked { record_item_refs(text, pres.draft.def, pres.ref_sites.view_of(), self_target) } else { [] }
         let dots = if tracked { record_item_dots(pres.draft.dots.view_of()) } else { [] }
         let def_bytes: Option<Vec<u8>> = if tracked { encode_def(pres.draft.def) } else { .None }
@@ -438,16 +488,174 @@ pub fn Migration.Plan.scan_file(
     let (edits, moved_decls, has_local_edit) = materialize_edits(plan, deduped.view_of())
     Migration.FilePlan {
         edits, notes: sort_dedup(move sink.notes), blocked: sort_dedup(move sink.blocked),
-        moved_decls, decl_sites: st.decl_sites, has_local_edit,
+        moved_decls, decl_sites: st.decl_sites, has_local_edit, dot_calls: st.dot_calls,
         candidates: deduped, orig_items, capture_items,
     }
+}
+
+/// Apply type-directed verdicts (parallel to `file.dot_calls`) between `scan_file` and
+/// `verify_file`, draining `file.dot_calls` and replacing each entry's conservative fallback
+/// finding. Returns the number of retained non-blocking `.Rename` dot-call notes in `.Selected`
+/// files (including any newly dropped on span overlap). Fails with `Error` (`.Resolve`) if
+/// `verdicts.len() != file.dot_calls.len()`, or if an entry's rule/item index is out of range, its
+/// rule mode/endpoints mismatch `plan`, or its span falls outside a tracked item of `file`.
+pub fn Migration.Plan.settle_dot_calls(
+    plan: Migration.Plan,
+    mut file: Migration.FilePlan,
+    scope: Migration.FileScope,
+    verdicts: [Migration.DotVerdict],
+) -> u64 fails { Error } {
+    if verdicts.len() != file.dot_calls.len() {
+        fail Error { kind: .Resolve, message: "dot-call verdict count did not match scanned dot calls" }
+    }
+    for dc in file.dot_calls {
+        if dc.rule_idx >= plan.rename_list.len() || dc.item >= file.orig_items.len() {
+            fail Error { kind: .Resolve, message: "dot-call entry index is out of range for this plan or file" }
+        }
+        let entry = plan.rename_list[dc.rule_idx]
+        let orig = file.orig_items[dc.item]
+        let role_ok = match dc.role {
+            .Move { to, .. } => entry.mode is .Move && entry.to == to
+            .Merge { to, .. } => entry.mode is .Merge && entry.to == to
+            .StrandedOwner => !(entry.mode is .Blocked)
+        }
+        if !role_ok || entry.from != dc.fallback_symbol || !orig.tracked
+            || dc.call_lo >= dc.call_hi
+            || dc.call_lo < orig.span.lo.to_u64() || dc.call_hi > orig.span.hi.to_u64()
+        {
+            fail Error { kind: .Resolve, message: "dot-call entry does not match this plan rule or tracked item" }
+        }
+    }
+    if file.dot_calls.len() == 0 { return 0u64 }
+    let calls = std.mem.take(mut file.dot_calls)
+    let drop_notes: std.BTreeSet<Migration.Note> = std.BTreeSet.new()
+    let drop_blocked: std.BTreeSet<Migration.Note> = std.BTreeSet.new()
+    for dc in calls {
+        let entry = plan.rename_list[dc.rule_idx]
+        let fb = Migration.Note {
+            at: .Some(dc.call_lo),
+            symbol: dc.fallback_symbol.clone(),
+            message: dc.fallback_message.clone(),
+        }
+        if is_local_move(entry) { let _ = drop_blocked.insert(fb) } else { let _ = drop_notes.insert(fb) }
+    }
+    remove_fallback_notes(mut file.notes, drop_notes)
+    remove_fallback_notes(mut file.blocked, drop_blocked)
+
+    let sink = Findings {}
+    let added: Vec<CandidateEdit> = []
+    let retained: u64 = 0
+    for i in 0..calls.len() {
+        let dc = calls[i]
+        let entry = plan.rename_list[dc.rule_idx]
+        let local_move = is_local_move(entry)
+        let keep_msg: Option<str> = match dc.role {
+            .StrandedOwner => match verdicts[i] {
+                .OtherTarget => .None
+                .Keep { reason: .Some(r) } => .Some(r.clone())
+                _ => .Some(dc.fallback_message.clone())
+            }
+            .Move { new_member, .. } | .Merge { new_member, .. } => match verdicts[i] {
+                .OtherTarget => .None
+                .Keep { reason } => .Some(match reason {
+                    .Some(r) => r.clone()
+                    .None => dc.fallback_message.clone()
+                })
+                .Rewrite => match (new_member, dc.member_span) {
+                    (.Some(nm), .Some((mlo, mhi))) => {
+                        if !(scope is .ObserveOnly && !local_move) {
+                            let (_, to_leaf) = split_qualified(entry.to)
+                            if to_leaf != dc.member {
+                                added.push(CandidateEdit {
+                                    item: dc.item, rule_idx: dc.rule_idx, lo: mlo, hi: mhi,
+                                    short_after: nm.clone(), full_after: nm.clone(),
+                                    kind: .DotMember, state: .Full,
+                                })
+                            }
+                        }
+                        .None
+                    }
+                    (.None, _) => .Some("receiver dot call `.${dc.member}(...)` targets `${entry.from_spell}`, whose rename to `${entry.to_spell}` changes owner without a paired owner move")
+                    (.Some, .None) => .Some("receiver dot call `.${dc.member}(...)` targets `${entry.from_spell}`: could not isolate a receiver member token to rename to `${entry.to_spell}`")
+                }
+            }
+        }
+        if keep_msg is .Some(msg) {
+            if scope is .ObserveOnly && !local_move { continue }
+            sink.skip(entry, dc.call_lo, msg)
+            if !local_move { retained += 1 }
+        }
+    }
+    if added.len() > 0 {
+        let before_notes = sink.notes.len()
+        let all_cands = std.mem.take(mut file.candidates)
+        all_cands.append_move(move added)
+        let deduped = dedup_candidates(plan, move all_cands, mut sink)
+        if scope is .Selected { retained += sink.notes.len() - before_notes }
+        let (edits, moved_decls, has_local_edit) = materialize_edits(plan, deduped.view_of())
+        file.edits = move edits
+        file.moved_decls = move moved_decls
+        file.has_local_edit = has_local_edit
+        file.candidates = move deduped
+    }
+    file.notes.append_move(move sink.notes)
+    file.blocked.append_move(move sink.blocked)
+    file.notes = sort_dedup(std.mem.take(mut file.notes))
+    file.blocked = sort_dedup(std.mem.take(mut file.blocked))
+    retained
+}
+
+/// Mark active dot-member edit candidates whose original half-open `(lo, hi)` byte span is in
+/// `spans` as dropped, queue their items for follow-up capture checks in `verify_file`, and rebuild
+/// `file.edits`, `file.moved_decls`, and `file.has_local_edit`. Unknown or already-dropped spans
+/// are ignored; callers add any `Migration.Note` themselves. Returns the number dropped.
+pub fn Migration.Plan.drop_dot_edits(
+    plan: Migration.Plan,
+    mut file: Migration.FilePlan,
+    spans: [(u64, u64)],
+) -> u64 {
+    if spans.len() == 0 || file.candidates.len() == 0 { return 0u64 }
+    let kill = Set.new<(u64, u64)>()
+    for sp in spans { let _ = kill.insert(sp) }
+    let seen_items = Set.new<u64>()
+    for it in file.capture_items { let _ = seen_items.insert(it) }
+    let dropped: u64 = 0
+    for i in 0..file.candidates.len() {
+        let is_dot = file.candidates[i].kind is .DotMember
+        let is_dropped = file.candidates[i].state is .Dropped
+        let sp = (file.candidates[i].lo, file.candidates[i].hi)
+        if !is_dot || is_dropped || !kill.contains(sp) { continue }
+        let item = file.candidates[i].item
+        file.candidates[i].state = .Dropped
+        if seen_items.insert(item) { file.capture_items.push(item) }
+        dropped += 1
+    }
+    if dropped > 0 {
+        let (edits, moved_decls, has_local_edit) = materialize_edits(plan, file.candidates.view_of())
+        file.edits = move edits
+        file.moved_decls = move moved_decls
+        file.has_local_edit = has_local_edit
+    }
+    dropped
+}
+
+priv fn remove_fallback_notes(mut list: Vec<Migration.Note>, drop: std.BTreeSet<Migration.Note>) {
+    if drop.len() == 0 || list.len() == 0 { return }
+    let old = std.mem.take(mut list)
+    let kept: Vec<Migration.Note> = Vec.with_capacity(old.len())
+    for n in move old {
+        if !drop.contains(n) { kept.push(move n) }
+    }
+    list = move kept
 }
 
 /// Phase 2: verify `file`'s edits and untouched capture-candidate items against the real
 /// post-stage `blood.Names` returned by `project`. `remap` maps each `.Local` `.Move`'s original
 /// target handle to its newly staged handle. Callers pass `plan.external_destinations` as
 /// `StageMeta.Projection.assumed_public`, re-stage and re-verify if `file.edits` changes, and
-/// enforce all surviving `stage_v3` faults directly.
+/// enforce all surviving `stage_v3` faults directly. If `file.dot_calls` was not settled via
+/// `settle_dot_calls`, the conservative fallback `notes` and `blocked` findings recorded by
+/// `scan_file` remain in place.
 pub fn Migration.Plan.verify_file(
     plan: Migration.Plan,
     text: str,
@@ -577,13 +785,14 @@ priv fn verify_item(
                     fail_candidate(plan, ci, vs.mode, msg, mut vs)
                 }
             }
+            verify_dot_members(plan, surf, ais, active, pres, mut vs)
             if orig.tracked {
                 let before_n = vs.round.notes.len()
                 let before_b = vs.round.blocked.len()
                 if check_untouched_captures(plan, remap, orig.refs.view_of(), post_refs.view_of(), post_by_lo, active, mut vs) {
                     push_unique_u64(mut vs.extra_items, item)
                 }
-                check_new_dot_candidates(plan, remap, surf, orig.dots.view_of(), active, pres, mut vs)
+                check_new_dot_candidates(plan, remap, surf, orig.dots.view_of(), ais, active, pres, mut vs)
                 // Catch remaining resolve-time shifts with no `RefSite` (e.g. synthetic refs).
                 if ais.len() == 0 && vs.round.notes.len() == before_n && vs.round.blocked.len() == before_b {
                     let same = match (orig.def_bytes, encode_def(pres.draft.def)) {
@@ -949,45 +1158,90 @@ priv fn collect_ref_candidates(
     }
 }
 
-/// Handwritten `(byte_offset, member)` `Open.DotCall`s, excluding compiler-synthesized calls
-/// (such as string-interpolation `push`/`lit`/`val`/`finish`).
+/// Handwritten `Open.DotCall`s, excluding compiler-synthesized calls (such as string-interpolation
+/// `push`/`lit`/`val`/`finish`). `member_hi` is `.Some` for receiver `.DotCall`s and `.None` for
+/// leading-dot `.ImplicitVariant` calls.
 priv fn source_dot_calls(
     surf: blood.Surface, expr_count: u64, pres: blood.resolve.Presented,
-    mut cache: Option<std.BTreeSet<DotSpanKey>>,
-) -> Vec<(u64, str)> {
+    mut cache: Option<std.BTreeMap<DotSpanKey, Option<u32>>>,
+) -> Vec<SourceDotCall> {
     if cache is .None {
-        let set: std.BTreeSet<DotSpanKey> = std.BTreeSet.new()
+        let map: std.BTreeMap<DotSpanKey, Option<u32>> = std.BTreeMap.new()
         let limit = if expr_count < surf.exprs.len() { expr_count } else { surf.exprs.len() }
         for i in 0..limit {
             let e = surf.exprs[i]
             if e.span.lo >= e.span.hi { continue }
             match e.kind {
-                .DotCall { member, .. } => { let _ = set.insert(DotSpanKey { lo: e.span.lo, hi: e.span.hi, member: member.clone() }) }
+                .DotCall { member, member_hi, .. } => {
+                    map.insert(DotSpanKey { lo: e.span.lo, hi: e.span.hi, member: member.clone() }, .Some(member_hi))
+                }
                 .Call { callee, .. } => {
                     if callee.index() < limit {
                         if surf.exprs[callee.index()].kind is .ImplicitVariant { name } {
-                            let _ = set.insert(DotSpanKey { lo: e.span.lo, hi: e.span.hi, member: name.clone() })
+                            let key = DotSpanKey { lo: e.span.lo, hi: e.span.hi, member: name.clone() }
+                            if !map.contains(key) { map.insert(key, .None) }
                         }
                     }
                 }
                 _ => ()
             }
         }
-        cache = .Some(move set)
+        cache = .Some(move map)
     }
     let .Some(spans) = cache else { return [] }
-    let out: Vec<(u64, str)> = []
+    let seen: std.BTreeSet<DotSpanKey> = std.BTreeSet.new()
+    let out: Vec<SourceDotCall> = []
     for op in pres.draft.open {
         let .DotCall { expr, member } = op else { continue }
         let idx = expr.to_u64()
         if idx >= pres.expr_offsets.len() || idx >= pres.expr_ends.len() { continue }
         let lo = pres.expr_offsets[idx]
         let hi = pres.expr_ends[idx]
-        if lo < hi && spans.contains(DotSpanKey { lo, hi, member: member.clone() }) {
-            out.push((lo.to_u64(), member.clone()))
+        if lo >= hi { continue }
+        let key = DotSpanKey { lo, hi, member: member.clone() }
+        if spans.get_cloned(key) is .Some(member_hi) && seen.insert(key) {
+            out.push(SourceDotCall { lo: lo.to_u64(), hi: hi.to_u64(), member: member.clone(), member_hi })
         }
     }
     out
+}
+
+/// Exact `[lo, hi)` byte span of a receiver `.DotCall`'s member token (including any `r#` prefix).
+priv fn member_token_span(text: str, call_lo: u64, call_hi: u64, member_hi: Option<u32>, member: str) -> Option<(u64, u64)> {
+    let .Some(raw_hi) = member_hi else { return .None }
+    let hi = raw_hi.to_u64()
+    let mlen = member.len()
+    if mlen == 0 || hi > text.len() || hi > call_hi || hi < call_lo + mlen { return .None }
+    let lo = hi - mlen
+    if !is_edit_boundary(text, lo) || !is_edit_boundary(text, hi) || text[lo..hi] != member { return .None }
+    let tok_lo = if lo >= call_lo + 2 && is_edit_boundary(text, lo - 2) && text[lo - 2..lo] == "r#" { lo - 2 } else { lo }
+    if tok_lo <= call_lo { return .None }
+    .Some((tok_lo, hi))
+}
+
+/// Escaped replacement member leaf when `e` keeps the same unmoved owner or pairs with an owner
+/// `.Move` of the same scope (so a receiver dot call needs only its member token replaced).
+priv fn paired_new_member(plan: Migration.Plan, dc: blood.DotCandidate, e: RenameEntry) -> Option<str> {
+    if blood.resolve.dot_is_trait_fallback(dc) { return .None }
+    let (from_owner, from_leaf) = split_qualified(e.from)
+    let (to_owner, to_leaf) = split_qualified(e.to)
+    if from_owner == "" || to_owner == "" || from_leaf != dc.member || to_leaf == "" { return .None }
+    let owner_rule: Option<u64> = match dc.owner {
+        .Nominal { hash } => match plan.renames.get_cloned(hash) {
+            .Some(ori) if !(plan.rename_list[ori].mode is .Blocked) => .Some(ori)
+            _ => .None
+        }
+        .Builtin => .None
+    }
+    let ok = match owner_rule {
+        .Some(ori) => {
+            let oe = plan.rename_list[ori]
+            oe.mode is .Move && e.mode is .Move && oe.scope == e.scope
+                && canon_dest_key(to_owner) == canon_dest_key(oe.to)
+        }
+        .None => canon_dest_key(from_owner) == canon_dest_key(to_owner)
+    }
+    if ok { .Some(blood.print.escape_ident(to_leaf)) } else { .None }
 }
 
 priv fn stranded_dot_owner_rule(plan: Migration.Plan, dc: blood.DotCandidate) -> Option<u64> {
@@ -1010,7 +1264,7 @@ priv fn dot_matches_plan(plan: Migration.Plan, dc: blood.DotCandidate) -> bool {
 }
 
 priv fn collect_open_dot_notes(
-    plan: Migration.Plan, surf: blood.Surface, pres: blood.resolve.Presented,
+    plan: Migration.Plan, text: str, surf: blood.Surface, item: u64, pres: blood.resolve.Presented,
     fallback: Option<Box<blood.resolve.FallbackNames>>, is_test_item: bool,
     allow_dot_note: (str, bool) -> bool, mut st: ScanState,
 ) {
@@ -1033,7 +1287,10 @@ priv fn collect_open_dot_notes(
         }
     }
     if matched.len() == 0 { return }
-    for (at, member) in source_dot_calls(surf, st.orig_expr_count, pres, mut st.dot_spans) {
+    for sd in source_dot_calls(surf, st.orig_expr_count, pres, mut st.dot_spans) {
+        let at = sd.lo
+        let member = sd.member
+        let mspan = member_token_span(text, sd.lo, sd.hi, sd.member_hi, member)
         let seen_targets: Set<blood.Hash> = Set.new()
         let seen_owners: Set<u64> = Set.new()
         for dc in matched {
@@ -1048,7 +1305,20 @@ priv fn collect_open_dot_notes(
                         && plan.rename_list[ori].scope == e.scope
                         && canon_dest_key(e.to) == canon_dest_key("${plan.rename_list[ori].to}.${dc.member}")
                     if !(e.mode is .Blocked) && !paired && (is_local_move(e) || allow_dot_note(e.from, is_test_item)) {
-                        st.sink.skip(e, at, "receiver dot call `.$member(...)` may target `${e.from_spell}` (rename to `${e.to_spell}` needs type-directed resolution)")
+                        let msg = "receiver dot call `.$member(...)` may target `${e.from_spell}` (rename to `${e.to_spell}` needs type-directed resolution)"
+                        st.sink.skip(e, at, msg)
+                        let new_member = paired_new_member(plan, dc, e)
+                        let role: Migration.DotRole = if e.mode is .Move {
+                            .Move { to: e.to.clone(), new_member }
+                        } else {
+                            .Merge { to: e.to.clone(), new_member }
+                        }
+                        let target_symbol = if blood.resolve.dot_is_trait_fallback(dc) { "${e.from}.$member" } else { e.from.clone() }
+                        st.dot_calls.push(Migration.DotCall {
+                            call_lo: sd.lo, call_hi: sd.hi, member: member.clone(),
+                            target_symbol, role, item, rule_idx: ri,
+                            member_span: mspan, fallback_symbol: e.from.clone(), fallback_message: msg,
+                        })
                     }
                 }
                 if plan.notes.get_view(dc.target) is .Some(nlist) {
@@ -1065,7 +1335,13 @@ priv fn collect_open_dot_notes(
                 if !shadowed_by_method_note && seen_owners.insert(ori)
                     && (is_local_move(oe) || allow_dot_note(oe.from, is_test_item))
                 {
-                    st.sink.skip(oe, at, "receiver dot call `.$member(...)` may rely on companion `${oe.from_spell}.$member` (rename it to `${oe.to_spell}.$member` as well)")
+                    let msg = "receiver dot call `.$member(...)` may rely on companion `${oe.from_spell}.$member` (rename it to `${oe.to_spell}.$member` as well)"
+                    st.sink.skip(oe, at, msg)
+                    st.dot_calls.push(Migration.DotCall {
+                        call_lo: sd.lo, call_hi: sd.hi, member: member.clone(),
+                        target_symbol: "${oe.from}.$member", role: .StrandedOwner, item, rule_idx: ori,
+                        member_span: .None, fallback_symbol: oe.from.clone(), fallback_message: msg,
+                    })
                 }
             }
         }
@@ -1211,13 +1487,9 @@ priv fn shift_untouched_span(active: [ActiveSpan], lo: u64, hi: u64) -> Option<(
 }
 
 priv fn unshift_offset(active: [ActiveSpan], new_pos: u64) -> u64 {
-    let src_at: u64 = 0
-    let out_at: u64 = 0
-    for sp in active {
-        if sp.new_hi <= new_pos { src_at = sp.old_hi; out_at = sp.new_hi; continue }
-        if sp.new_lo <= new_pos { return sp.old_lo }
-        break
-    }
+    let i = active.partition_point { sp => sp.new_hi <= new_pos }
+    if i < active.len() && active[i].new_lo <= new_pos { return active[i].old_lo }
+    let (src_at, out_at) = if i > 0 { (active[i - 1].old_hi, active[i - 1].new_hi) } else { (0u64, 0u64) }
     src_at + (new_pos - out_at)
 }
 
@@ -1350,31 +1622,96 @@ priv fn check_untouched_captures(
     dropped
 }
 
+/// Verify every active `.DotMember` edit in `ais` still parses and resolves as a handwritten
+/// `Open.DotCall` with the destination leaf (not re-bound into a qualified `RefSite`).
+priv fn verify_dot_members(
+    plan: Migration.Plan, surf: blood.Surface, ais: [u64], active: [ActiveSpan],
+    pres: blood.resolve.Presented, mut vs: VerifyState,
+) {
+    let has_dot = for ai in ais {
+        let c = vs.candidates[active[ai].index]
+        if c.kind is .DotMember && !(c.state is .Dropped) { break true }
+    } else { false }
+    if !has_dot { return }
+    let post_dots = source_dot_calls(surf, vs.cand_expr_count, pres, mut vs.dot_spans)
+    let by_member_hi = Map.with_capacity<u64, Vec<u64>>(post_dots.len())
+    for si in 0..post_dots.len() {
+        if post_dots[si].member_hi is .Some(mhi) { by_member_hi.push_entry(mhi.to_u64(), si) }
+    }
+    for ai in ais {
+        let sp = active[ai]
+        let ci = sp.index
+        let c = vs.candidates[ci]
+        if c.state is .Dropped || !(c.kind is .DotMember) { continue }
+        let (_, want_leaf) = split_qualified(plan.rename_list[c.rule_idx].to)
+        let still_dot = match by_member_hi.get_view(sp.new_hi) {
+            .Some(rows) => for si in rows.view_of() {
+                let sd = post_dots[si]
+                if sd.member == want_leaf && sp.new_lo >= sd.lo && sp.new_hi <= sd.hi { break true }
+            } else { false }
+            .None => false
+        }
+        if !still_dot {
+            fail_candidate(plan, ci, vs.mode, "replacement no longer resolves as a receiver dot call here", mut vs)
+        }
+    }
+}
+
+priv fn dot_move_owner(entry: RenameEntry, remap: Map<blood.Hash, blood.Hash>, dc: blood.DotCandidate) -> str {
+    if dc.target == expected_post(entry, remap) {
+        let (owner, _) = split_qualified(entry.to)
+        owner
+    } else {
+        entry.to.clone()
+    }
+}
+
 /// Detect newly introduced exact-companion `DotCandidate`s on handwritten `.member(...)` calls
 /// (e.g. moving `app.box_norm -> app.Box.norm` over a trait-dispatched `b.norm()`).
 priv fn check_new_dot_candidates(
     plan: Migration.Plan, remap: Map<blood.Hash, blood.Hash>, surf: blood.Surface,
-    pre_dots: [RecordedDot], active: [ActiveSpan], pres: blood.resolve.Presented, mut vs: VerifyState,
+    pre_dots: [RecordedDot], ais: [u64], active: [ActiveSpan],
+    pres: blood.resolve.Presented, mut vs: VerifyState,
 ) {
     if pres.draft.dots.len() == 0 || pres.draft.open.len() == 0 { return }
-    let added: Vec<u64> = []
+    let added_by_member = Map.new<str, Vec<u64>>()
     for di in 0..pres.draft.dots.len() {
         let dc = pres.draft.dots[di]
         if blood.resolve.dot_is_trait_fallback(dc) { continue }
         let seen = for d in pre_dots {
             if d.member == dc.member && remap_hash(remap, d.target) == dc.target && remap_owner(remap, d.owner) == dc.owner { break true }
         } else { false }
-        if !seen { added.push(di) }
+        if !seen { added_by_member.push_entry(dc.member.clone(), di) }
     }
-    if added.len() == 0 { return }
-    for (lo, member) in source_dot_calls(surf, vs.cand_expr_count, pres, mut vs.dot_spans) {
-        let at = unshift_offset(active, lo)
-        for di in added {
+    if added_by_member.len() == 0 { return }
+    // Index only this item's active `.DotMember` endpoints so file-wide cost stays linear in edits.
+    let dot_by_new_hi = Map.new<u64, u64>()
+    for ai in ais {
+        let sp = active[ai]
+        let c = vs.candidates[sp.index]
+        if c.kind is .DotMember && !(c.state is .Dropped) { dot_by_new_hi.insert(sp.new_hi, ai) }
+    }
+    for sd in source_dot_calls(surf, vs.cand_expr_count, pres, mut vs.dot_spans) {
+        let .Some(dis) = added_by_member.get_view(sd.member) else { continue }
+        let rewritten_ci: Option<u64> = match sd.member_hi {
+            .Some(mhi) => match dot_by_new_hi.get_cloned(mhi.to_u64()) {
+                .Some(ai) if active[ai].new_lo >= sd.lo && active[ai].new_hi <= sd.hi => .Some(active[ai].index)
+                _ => .None
+            }
+            .None => .None
+        }
+        for di in dis.view_of() {
             let dc = pres.draft.dots[di]
-            if dc.member != member { continue }
             if find_dot_move(plan, remap, dc) is .Some(ri) {
                 let e = plan.rename_list[ri]
-                vs.round.skip(e, at, "renaming to `${e.to_spell}` would add a companion candidate for receiver dot call `.$member(...)`")
+                if rewritten_ci is .Some(ci) {
+                    let c_ri = vs.candidates[ci].rule_idx
+                    if c_ri == ri { continue }
+                    let (c_owner, _) = split_qualified(plan.rename_list[c_ri].to)
+                    let d_owner = dot_move_owner(e, remap, dc)
+                    if canon_dest_key(c_owner) != canon_dest_key(d_owner) { continue }
+                }
+                vs.round.skip(e, unshift_offset(active, sd.lo), "renaming to `${e.to_spell}` would add a companion candidate for receiver dot call `.${sd.member}(...)`")
             }
         }
     }

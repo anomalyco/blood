@@ -35,6 +35,7 @@ priv struct RewritePlan {
     priv notes: Vec<RewriteNoteJson>
     priv retired_remaining: bool = false
     priv replace_hold: ReplaceHold = ReplaceHold {}
+    priv retained_dot_notes: u64 = 0
 }
 
 priv struct BlockerSites {
@@ -998,6 +999,7 @@ priv fn build_rewrite_plan(
     identity_access: blood.host.CacheAccess = .ReadOnly,
     hints_dir: Option<str> = .None,
     current_version: str = blood.BLOOD_VERSION,
+    check_opts: Option<RewriteOptions> = .None,
 ) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
     let lib = match load_rewrite_std(mut disk, root, identity_access) {
         .Ok(v) => v
@@ -1005,7 +1007,7 @@ priv fn build_rewrite_plan(
     }
     build_rewrite_plan_with_std(
         mut disk, root, move discovered, lib, migration_path, migration, exclude_id, filters, fmt,
-        retired_policy, hints_dir, current_version,
+        retired_policy, hints_dir, current_version, check_opts,
     )
 }
 
@@ -1048,10 +1050,14 @@ priv fn build_rewrite_plan_with_std(
     retired_policy: RetiredPolicy = .Ignore,
     hints_dir: Option<str> = .None,
     current_version: str = blood.BLOOD_VERSION,
+    check_opts: Option<RewriteOptions> = .None,
 ) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
     let program = move discovered.program
     let lock = move discovered.lock
     strip_excluded_files(mut program, root, exclude_id)
+    // Clone before non-idempotent `lib.mount` (`prepare_rewrite_read_profiled` mounts again).
+    let raw_program: Option<blood.drive_core.PkgProgram> =
+        if check_opts is .Some && has_rename_rule(migration) { .Some(program.clone()) } else { .None }
     if lib.mount(mut program) is .Some(reason) { return .Err(rewrite_error("discover_failed", reason, fmt, 1)) }
     let frozen_origin: blood.rewrite.Migration.Origin = if lib.paths.len() != 0 { .Std } else { .Workspace }
     let origins = build_package_origins_from_lock(program.pkgs.view_of(), program.names, lock)
@@ -1242,12 +1248,24 @@ priv fn build_rewrite_plan_with_std(
         }
         for (th, off) in fp.decl_sites { decl_sites.insert(th, (unit.path.clone(), off)) }
         for th in fp.moved_decls { let _ = moved_decls.insert(th) }
+        drafts.insert(oi, move fp)
+    }
+    let (dot_settled, dot_session) = match settle_plan_dot_calls(
+        mut disk, root, raw_program, check_opts, used_retired_overlay, digests,
+        active_migration, plan, ops, scan_order.view_of(), filters, fmt, mut drafts,
+    ) {
+        .Ok(pair) => pair
+        .Err(err) => return .Err(err)
+    }
+    defer close_check_session(mut dot_session)
+    for oi in scan_order {
+        let .Upsert { unit } = ops[oi] else { continue }
+        let .Some(fp) = drafts.get_view(oi) else { continue }
         for b in fp.blocked { blocked.push(to_blocked_json(unit.path, unit.text, b.at, b.symbol, b.message)) }
-        if meta.scope is .ObserveOnly && fp.has_local_edit {
+        if !matches_any_filter(unit.path, filters) && fp.has_local_edit {
             let at: Option<u64> = if fp.edits.len() > 0 { .Some(fp.edits[0].lo) } else { .None }
             blocked.push(to_blocked_json(unit.path, unit.text, at, "", "local rename touches a file outside `--in`; re-run without `--in`"))
         }
-        drafts.insert(oi, move fp)
     }
 
     let locs = BlockerSites { migration_path: migration_path.clone(), local_owners, decl_sites, op_by_path }
@@ -1277,14 +1295,44 @@ priv fn build_rewrite_plan_with_std(
     }
     if blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move blocked, fmt)) }
 
-    let post_blocked = match verify_staged_plan(
-        lib, capture.delta, plan, scan_order.view_of(), mut drafts, locs, filters, fmt, mut session,
-        retired,
-    ) {
-        .Ok(b) => b
-        .Err(err) => return .Err(err)
+    let DotSettleResult { retained: retained_dot_notes, planned: pending_dot, pre_unattributed } = move dot_settled
+    let rounds_left = MAX_DOT_VERIFY_ROUNDS
+    let max_outer = MAX_DOT_VERIFY_ROUNDS + 2u64
+    for outer in 0u64..max_outer {
+        let prev_edits: Vec<(u64, Vec<blood.rewrite.SpanEdit>)> = if outer > 0 && pending_dot.len() > 0 {
+            snapshot_selected_edits(ops, scan_order.view_of(), filters, drafts)
+        } else { [] }
+        let post_blocked = match verify_staged_plan(
+            lib, capture.delta, plan, scan_order.view_of(), mut drafts, locs, filters, fmt, mut session,
+            retired,
+        ) {
+            .Ok(b) => b
+            .Err(err) => return .Err(err)
+        }
+        if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked, fmt)) }
+        if pending_dot.len() == 0 { break }
+        if outer > 0 && snapshot_selected_edits(ops, scan_order.view_of(), filters, drafts) == prev_edits { break }
+        let vr = match verify_plan_dot_calls(
+            root, raw_program, digests, plan, ops, scan_order.view_of(), filters,
+            std.mem.take(mut pending_dot), pre_unattributed,
+            mut rounds_left, fmt, mut dot_session, mut drafts,
+        ) {
+            .Ok(v) => v
+            .Err(err) => return .Err(err)
+        }
+        retained_dot_notes += vr.extra_notes
+        if vr.blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move vr.blocked, fmt)) }
+        pending_dot = move vr.surviving
+        // Re-run staged capture checks whenever the overlay dropped a `.Merge` edit, even when no
+        // active dot-member edits remain (a reverted `s.old()` can be captured by a sibling move).
+        if vr.overlay_dropped == 0 { break }
+        if outer + 1 == max_outer {
+            return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, [
+                to_blocked_json(migration_path, "", .None, "", "rewritten dot-call edits did not settle after follow-up staging"),
+            ], fmt))
+        }
     }
-    if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked, fmt)) }
+    close_check_session(mut dot_session)
 
     let retired_remaining = false
     if retired_policy is .OverlayExternal { probe: .CheckRemaining, .. } {
@@ -1315,7 +1363,7 @@ priv fn build_rewrite_plan_with_std(
             files.insert(unit.path.clone(), PlannedFile { edits: fp.edits, notes: fp.notes })
         }
     }
-    .Ok(RewritePlan { digests, files, blocked: [], notes: [], retired_remaining })
+    .Ok(RewritePlan { digests, files, blocked: [], notes: [], retired_remaining, retained_dot_notes })
 }
 
 /// Verify `text` still matches the staged content digest for `rel` and take its pre-planned

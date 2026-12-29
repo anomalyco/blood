@@ -74,7 +74,7 @@ Migration { rules: [
 ```
 
 - Order: manifest `.Pass` (`drop-batches`), `.Rename`/`.Note`, `.Replace` (typed, exact live `pub` paths; before bumping), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals for `.Rename`/`.Note` only, isolates `.Replace`, holds pin if deferred, skipped, or unbound (`std`, present pkg, bare).
-- `.Rename` re-stages (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired ok).
+- `.Rename` re-stages (blocked: exit 1); rewrites typed same/paired `x.method()`, else blocks local/notes (holds pin).
 
 ## 5. `blood lint --fix` and verify
 

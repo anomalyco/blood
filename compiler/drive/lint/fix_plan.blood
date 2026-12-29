@@ -313,9 +313,18 @@ priv enum FindDotMode {
     Draft
     /// `lint --fix` `NeedlessGetCloned`: match 2-arg `Callee.Slot` calls in `targets` at `exprs`.
     TrustedGetCloned { exprs: Set<u32>, targets: Set<blood_core.DefId> }
-    /// `blood rewrite` `.Replace`: resolve open dot calls in `members` strictly from `CheckCore`
-    /// (never falling back to untyped `draft.dots`).
-    CheckedMembers { members: Set<str>, owner_ops: Map<blood_core.DefId, Vec<str>>, scan_all: bool = false }
+    /// `blood rewrite` `.Replace` and `.Rename`: resolve open dot calls in `members` strictly from
+    /// `CheckCore` (never falling back to untyped `draft.dots`), lazily probing missing
+    /// static-owner op tables from checked `slot_lineages`.
+    CheckedMembers {
+        members: Set<str>,
+        owner_ops: Map<blood_core.DefId, Vec<str>>,
+        probed_owners: Set<blood_core.DefId> = Set.new(),
+        scan_all: bool = false,
+        /// When set, capture snapshot-independent `DotCallIface`s in `FindDefBuilt.call_ifaces`,
+        /// mapping locally moved public `DefId`s to their canonical destination symbol.
+        iface_moves: Option<Map<blood_core.DefId, str>> = .None,
+    }
 }
 
 priv struct FindDotAcc {
@@ -323,6 +332,8 @@ priv struct FindDotAcc {
     priv seen_targets: Set<blood_core.DefId> = Set.new()
     priv extra_names: Vec<blood.find.NameEntry> = []
     priv dot_sites: Vec<blood.find.ExprDots> = []
+    priv call_ifaces: Map<u32, Option<DotCallIface>> = Map.new()
+    priv iface_cache: QueryDiagNameCache = QueryDiagNameCache {}
 }
 
 priv fn find_slot_ids(targets: [blood.ingest.Target]) -> Vec<blood_core.DefId> {
@@ -349,6 +360,7 @@ priv fn find_slot_target(
 }
 
 priv fn find_scan_cfg_dots(
+    mut cs: blood.query.QuerySession,
     g: blood.cfg.Cfg,
     self_id: blood_core.DefId,
     self_stem: blood.Hash,
@@ -361,7 +373,7 @@ priv fn find_scan_cfg_dots(
     mut names: Map<blood_core.DefId, str>,
     mut acc: FindDotAcc,
     depth: u64,
-) {
+) needs { std.sys.Fs } {
     if depth >= MAX_FIX_CFG_DEPTH { return }
     for oi in 0..g.ops.rows.len() {
         let blood.cfg.Op.Call { callee, args, .. } = g.ops.rows[oi] else { continue }
@@ -424,10 +436,13 @@ priv fn find_scan_cfg_dots(
                 acc.dot_sites.push(blood.find.ExprDots { expr: span, dots: [cand] })
             }
         }
+        if mode is .CheckedMembers { iface_moves: .Some(moved), .. } {
+            record_dot_call_iface(mut cs, mut acc.iface_cache, mut acc.call_ifaces, g, oi, span, self_id, slot_lineages, tid, moved)
+        }
     }
     for ci in 0..g.closures.rows.len() {
         find_scan_cfg_dots(
-            g.closures.rows[ci].body, self_id, self_stem, slot_lineages, slot_hashes,
+            mut cs, g.closures.rows[ci].body, self_id, self_stem, slot_lineages, slot_hashes,
             entries, entry_at, mode, want, mut names, mut acc, depth + 1u64,
         )
     }
@@ -439,10 +454,44 @@ priv struct FindDefBuilt {
     priv anchor: blood.ingest.ItemAnchor
     priv extra_names: Vec<blood.find.NameEntry>
     priv unchecked_dots: bool = false
+    priv call_ifaces: Map<u32, Option<DotCallIface>> = Map.new()
+}
+
+/// Operation names in declaration order for a static-owner (`Trait`, `Service`, or `Impl`) def.
+priv fn static_owner_op_names(kind: blood.DefKind) -> Vec<str> {
+    match kind {
+        .Trait { ops, .. } | .Service { ops, .. } => [op.name.clone() for op in ops]
+        .Impl { ops, .. } => [op.name.clone() for op in ops]
+        _ => []
+    }
+}
+
+/// Populate `owner_ops` for any unprobed static-owner `DefId` in `slot_lineages` (public traits
+/// resolved via `dot_index` appear in `CheckCore.slot_lineages` even when absent from
+/// `MemberInput.targets`).
+priv fn find_probe_slot_owners(
+    mut cs: blood.query.QuerySession,
+    slot_lineages: [Option<blood.ingest.Lineage>],
+    mut mode: FindDotMode,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if !(mode is .CheckedMembers) { return }
+    let .CheckedMembers { members, owner_ops, probed_owners, scan_all, iface_moves } = std.mem.replace(mut mode, .Draft) else { return }
+    for opt in slot_lineages {
+        let .Some(lin) = opt else { continue }
+        let tid = blood.query.as_id(lin)
+        if owner_ops.contains(tid) || !probed_owners.insert(tid) { continue }
+        let .Some(input) = cs.member_at(tid)? else { continue }
+        if !(blood.ingest.form_template_tag(input.form.canon) is .Some(.Trait | .Service | .Impl)) { continue }
+        let .Some(def) = hydrate_replace_def(input)? else { continue }
+        if !blood.check.is_static_owner_kind(def.kind) { continue }
+        let op_names = static_owner_op_names(def.kind)
+        if op_names.len() > 0 { owner_ops.insert(tid, move op_names) }
+    }
+    mode = .CheckedMembers { members, owner_ops, probed_owners, scan_all, iface_moves }
 }
 
 /// Build one `blood.find.FindDef` from `cs` and `sites`, optionally enriching `dot_sites` from
-/// `CheckCore` (shared by `blood lint --fix` and `blood rewrite` `.Replace`).
+/// `CheckCore` (shared by `blood lint --fix` and `blood rewrite`).
 priv fn find_build_def(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -451,7 +500,7 @@ priv fn find_build_def(
     id: blood_core.DefId,
     name: blood_core.DefName,
     display: str,
-    mode: FindDotMode,
+    mut mode: FindDotMode,
     mut names: Map<blood_core.DefId, str>,
 ) -> Option<FindDefBuilt> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let .Some(input) = cs.member_at(id)? else { return .None }
@@ -491,12 +540,13 @@ priv fn find_build_def(
                 checked = true
                 let sl = slot_lineages.view_of()
                 let sh = slot_hashes.view_of()
-                find_scan_cfg_dots(cfg, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+                find_probe_slot_owners(mut cs, sl, mut mode)?
+                find_scan_cfg_dots(mut cs, cfg, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
                 for op in ops {
-                    find_scan_cfg_dots(op, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+                    find_scan_cfg_dots(mut cs, op, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
                 }
                 if step_cfg is .Some(sc) {
-                    find_scan_cfg_dots(sc, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
+                    find_scan_cfg_dots(mut cs, sc, id, stem, sl, sh, entries, entry_at, mode, want, mut names, mut acc, 0u64)
                 }
             }
         }
@@ -523,7 +573,7 @@ priv fn find_build_def(
         }
         .Draft => dots
     }
-    let FindDotAcc { extra_names, dot_sites, .. } = move acc
+    let FindDotAcc { extra_names, dot_sites, call_ifaces, .. } = move acc
     let fd = blood.find.FindDef {
         id,
         display: display.clone(),
@@ -546,7 +596,7 @@ priv fn find_build_def(
         pkg: name.pkg.clone(),
         trust: .Some(trust),
     }
-    .Some(FindDefBuilt { def: fd, path: ctx_path, anchor, extra_names, unchecked_dots })
+    .Some(FindDefBuilt { def: fd, path: ctx_path, anchor, extra_names, unchecked_dots, call_ifaces })
 }
 
 priv struct LintExprScope {
@@ -573,7 +623,7 @@ priv fn lint_expr_build_scope(
         .Draft
     }
     let .Some(built) = find_build_def(
-        mut cs, sites, entries, entry_at, sample.id, sample.name, sample.label, mode, mut names,
+        mut cs, sites, entries, entry_at, sample.id, sample.name, sample.label, mut mode, mut names,
     )? else { return .None }
     let FindDefBuilt { def: fd, path, anchor, extra_names, .. } = move built
     let scope = blood.find.Scope.of([fd])
