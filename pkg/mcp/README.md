@@ -19,7 +19,8 @@ mutable local state, and `std.mem.Arena`.
     `raw`). Discovery uses `server/discover`; removed methods
     (`initialize`, `ping`, `logging/setLevel`) return `-32601`. Unknown or handshake-era versions
     sent in `_meta` return `ERROR_UNSUPPORTED_PROTOCOL_VERSION` (`-32022`) with
-    `data: {"supported":[...],"requested":"..."}` (newest to oldest).
+    `data: {"supported":[...],"requested":"..."}` (supported modern-era versions, newest to oldest;
+    `server/discover`'s `supportedVersions` lists the same modern-era versions).
   - *Handshake era (`2025-06-18`, `2025-11-25`, `Version.Era.Handshake`):* legacy `initialize`
     negotiates up to `Version.latest_handshake()` (`2025-11-25`). Clients requesting older,
     unknown, or modern versions (such as `2024-11-05`, `2026-07-28`, or `2099-01-01`) via
