@@ -84,7 +84,7 @@ Put representation before encoding. `std.bytes.load_u32_le` is `load` (verb),
 `u32` (representation), and `_le` (little-endian encoding). `into_*` consumes
 the receiver and reuses storage; `_into` writes into a destination you pass.
 
-For non-test paths outside `std/` and `pkg/`, set `{"lexicon": true}` in `blood-lint.json` (`blood lint --help`).
+To check public names on non-test paths, set `{"lexicon": true}` in `blood-lint.json` (`blood lint --help`).
 
 See: `blood guide style`, `blood guide language`, `blood guide ownership`,
 `blood map --sig std.Map.get_view`
