@@ -1,0 +1,261 @@
+namespace blood.query
+
+// Wave-local negative memo and advisory read-position hints for non-selection read-proof walks.
+// Entries expire in O(1) whenever `ProofEpoch` changes, and are dropped on cache fold, rebase,
+// `wave.computed` removal, or `finish_wave_scratch`.
+
+/// What a read-proof walk may record back onto `Wave`.
+@derive(Copy)
+priv enum ProofRecord { Skip, Failures, All }
+
+/// Snapshot of wave state that can turn a previously failing read proof into a passing one.
+@derive(Copy, Eq)
+priv struct ProofEpoch {
+    priv settled: u64 = 0
+    priv non_replay: u64 = 0
+    priv changed: u64 = 0
+    priv cut: u32 = 0
+}
+
+/// Why a cached read or provider failed its proof walk within the current `ProofEpoch`.
+/// `Mismatch(cause)` records a digest mismatch against an uncomputed memo that becomes
+/// `Broken(cause)` once `cause`'s provider is cleanly replayed into `wave.computed`.
+/// `Broken(cause)` names the directly broken read ordinal (`cause == read` iff `read` itself
+/// failed directly, rather than transitively through an opened provider frame).
+@derive(Copy)
+priv enum ProofFailure {
+    Unsure
+    Mismatch(u32)
+    Broken(u32)
+}
+
+/// Strength ordering so cached failures never downgrade a known cause.
+/// Pass `.Some(read)` for a read-keyed slot so a directly broken read outranks a transitive one,
+/// or `.None` for a provider-keyed slot where no single read ordinal is direct.
+priv fn ProofFailure.strength(f: ProofFailure, direct_read: Option<u32>) -> u8 {
+    match f {
+        .Unsure => 0
+        .Mismatch(_) => 1
+        .Broken(cause) => if direct_read == .Some(cause) { 3 } else { 2 }
+    }
+}
+
+@derive(Copy)
+priv struct FailedReadEntry {
+    priv gen: u64
+    priv failure: ProofFailure
+}
+
+/// Advisory, bounds-checked position of the read that last failed inside a provider's frame.
+/// Survives epoch bumps because callers only reorder which read they inspect first.
+@derive(Copy)
+priv struct ProofHint {
+    priv slot_off: u32
+    priv read_idx: u32
+}
+
+/// Wave-local negative memo for failed read-proof walks. Entries expire in O(1) whenever
+/// `ProofEpoch` changes; cleared on cache fold, rebase, or `wave.computed` removal.
+priv struct FailedReads {
+    priv epoch: ProofEpoch = ProofEpoch {}
+    priv gen: u64 = 1
+    priv live: u64 = 0
+    priv live_products: u64 = 0
+    priv last: Option<ProofFailure> = .None
+    priv entries: Map<u32, FailedReadEntry> = Map.new()
+    priv products: Map<blood_core.Product, FailedReadEntry> = Map.new()
+    priv hints: Map<blood_core.Product, ProofHint> = Map.new()
+}
+
+/// Advance the active generation in O(1) when `epoch` differs from the recorded epoch.
+priv fn FailedReads.sync(mut f: FailedReads, epoch: ProofEpoch) {
+    if f.epoch == epoch { return }
+    f.epoch = epoch
+    if f.gen == std.u64.MAX {
+        f.entries.clear()
+        f.products.clear()
+        f.gen = 1
+    } else {
+        f.gen += 1
+    }
+    f.live = 0
+    f.live_products = 0
+    f.last = .None
+}
+
+/// Look up a cached failure for `read` in the current epoch.
+@inline(always)
+priv fn failed_read_get(f: FailedReads, read: u32) -> Option<ProofFailure> {
+    if f.live == 0 { return .None }
+    let .Some(entry) = f.entries.get_cloned(read) else { return .None }
+    if entry.gen == f.gen { .Some(entry.failure) } else { .None }
+}
+
+/// Look up a cached failure for an uncomputed `provider` (any facet or ring peer) in this epoch.
+@inline(always)
+priv fn failed_product_get(
+    f: FailedReads, provider: blood_core.Product,
+) -> Option<ProofFailure> {
+    if f.live_products == 0 { return .None }
+    let .Some(entry) = f.products.get_cloned(provider) else { return .None }
+    if entry.gen == f.gen { .Some(entry.failure) } else { .None }
+}
+
+/// Record a failed read ordinal in the current epoch without weakening a stronger cause.
+priv fn failed_read_insert(mut f: FailedReads, read: u32, failure: ProofFailure) {
+    if read > MAX_ORDINAL { return }
+    if f.entries.get_cloned(read) is .Some(prev) && prev.gen == f.gen {
+        if prev.failure.strength(.Some(read)) >= failure.strength(.Some(read)) { return }
+    } else {
+        f.live += 1
+    }
+    f.entries.insert(read, FailedReadEntry { gen: f.gen, failure })
+}
+
+/// Record a failed uncomputed provider in the current epoch without weakening a stronger cause.
+priv fn failed_product_insert(
+    mut f: FailedReads, provider: blood_core.Product, failure: ProofFailure,
+) {
+    if f.products.get_cloned(provider) is .Some(prev) && prev.gen == f.gen {
+        if prev.failure.strength(.None) >= failure.strength(.None) { return }
+    } else {
+        f.live_products += 1
+    }
+    f.products.insert(provider, FailedReadEntry { gen: f.gen, failure })
+}
+
+/// Record an advisory failing read position for `product` when both indices fit in `u32`.
+priv fn FailedReads.insert_hint(
+    mut f: FailedReads, product: blood_core.Product, slot_off: u64, read_idx: u64,
+) {
+    if slot_off <= std.u32.MAX.to_u64() && read_idx <= std.u32.MAX.to_u64() {
+        f.hints.insert(product, ProofHint {
+            slot_off: slot_off.to_u32(), read_idx: read_idx.to_u32(),
+        })
+    }
+}
+
+/// Drop all cached failures and advisory hints (used on fold, rebase, or `computed` removal).
+priv fn FailedReads.clear(mut f: FailedReads) {
+    f.entries.clear()
+    f.products.clear()
+    f.hints.clear()
+    f.live = 0
+    f.live_products = 0
+    f.last = .None
+    if f.gen == std.u64.MAX { f.gen = 1 } else { f.gen += 1 }
+}
+
+/// Whether `cause` is a direct read of the root query (either `read` at depth 0 or in `roots`).
+priv fn is_direct_cause(cause: u32, read: u32, depth: u64, roots: [u32]) -> bool {
+    (depth == 0 && cause == read) ||
+        (for r in roots { if r == cause { break true } } else { false })
+}
+
+/// Upgrade a direct cached `.Mismatch(cause)` to `.Broken(cause)` once its provider has been
+/// cleanly replayed into `wave.computed` with a non-matching or refused output.
+priv fn resolve_cached_failure(
+    mut cache: Cache, wave: Wave, failure: ProofFailure, direct: bool,
+) -> ProofFailure needs { std.sys.Fs } fails { CacheFault } {
+    if !direct { return failure }
+    let .Mismatch(cause) = failure else { return failure }
+    if cache.ordinals.observation(cause)? is .Output { task, facet, seen: expected } {
+        let provider = task_product(mut cache, task.to_u64())?
+        if wave.computed.get_view(provider) is .Some(outputs) {
+            let refused = wave.produced.contains(provider) && outputs_refused(outputs.view_of())
+            let seen = settled_output_presence(wave, provider, outputs.view_of(), facet)
+            if refused || seen != expected { return .Broken(cause) }
+        }
+    }
+    failure
+}
+
+/// Convert a resolved `ProofFailure` into the walk's `ProofOutcome`. A direct `.Mismatch(cause)`
+/// returns `.Suspect(cause)` so a later `replay_claim` wakeup re-checks `cause` directly and
+/// upgrades it to `.Refuted` once its provider is cleanly replayed.
+priv fn proof_failure_outcome(failure: ProofFailure, direct: bool, root: u32) -> ProofOutcome {
+    match failure {
+        .Unsure => .Suspect(root)
+        .Mismatch(cause) => .Suspect(if direct { cause } else { root })
+        .Broken(_) => proof_fail(direct, root)
+    }
+}
+
+/// Whether `failure`'s cause is direct relative to `read`, `depth`, and `roots`.
+priv fn failure_is_direct(failure: ProofFailure, read: u32, depth: u64, roots: [u32]) -> bool {
+    match failure {
+        .Unsure => false
+        .Mismatch(cause) | .Broken(cause) => is_direct_cause(cause, read, depth, roots)
+    }
+}
+
+/// Remember the failing direct read position and failure cause for a single rejected root memo.
+priv fn record_failed_root_slot(memo: Memo, outcome: ProofOutcome, mut failed: FailedReads) {
+    let product = memo.probe.product
+    let reads = memo.reads.view_of()
+    match outcome {
+        .Held => ()
+        .Suspect(bad_root) => {
+            if failed_read_get(failed, bad_root) is .Some(failure) {
+                failed_product_insert(mut failed, product, failure)
+            }
+            for k in 0..reads.len() {
+                if reads[k] == bad_root { failed.insert_hint(product, 0, k); break }
+            }
+        }
+        .Refuted => {
+            for k in 0..reads.len() {
+                let r = reads[k]
+                if failed_read_get(failed, r) is .Some(.Broken(cause)) && cause == r {
+                    failed_product_insert(mut failed, product, .Broken(r))
+                    failed.insert_hint(product, 0, k)
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Whether any slot in `f` is a peer-bearing memo strictly below an active `clean_prefix` cut.
+priv fn frame_has_below_cut_peer(
+    cache: Cache, proof: ProofScratch, f: ProofFrame, cut: u32,
+) -> bool {
+    if cut == 0 { return false }
+    for si in f.lo..f.hi {
+        let (sat, sidx) = proof.slots[si]
+        let memo = cache.rows[sat].memos[sidx]
+        if memo.peers.len() != 0 && memo.rank != 0 && memo.rank < cut { return true }
+    }
+    false
+}
+
+/// Drop epoch-stamped failed-proof memos and advisory hints (used on cache fold or rebase).
+priv fn clear_failed_reads(mut wave: Wave) {
+    wave.failed.clear()
+}
+
+/// Invalidate epoch-stamped failed-proof memos (including advisory hints) and the positive
+/// `wave.verified_settled` cache after removing entries from `wave.computed`. Leaves `wave.held`
+/// intact; callers that remove a non-`.Link` provider before further proof walks must also drop
+/// `.Settled` entries from `wave.held`.
+priv fn note_computed_removed(mut wave: Wave) {
+    wave.replayed_count = 0
+    wave.settled_epoch += 1
+    wave.failed.clear()
+    wave.verified_settled.clear()
+}
+
+/// Synchronize `wave.failed` with the current settlement, changed-input, and rank-cut epoch.
+priv fn sync_failed_reads(mut wave: Wave, cut: u32) {
+    let comp = wave.computed.len()
+    if comp < wave.replayed_count {
+        wave.replayed_count = comp
+        wave.settled_epoch += 1
+    }
+    wave.failed.sync(ProofEpoch {
+        settled: wave.settled_epoch,
+        non_replay: comp - wave.replayed_count,
+        changed: wave.changed.len(),
+        cut,
+    })
+}

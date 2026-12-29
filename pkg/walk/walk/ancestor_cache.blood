@@ -1,0 +1,268 @@
+/// Per-walk memoization of ancestor `.git` probes, `info/exclude` path resolution, and ancestor
+/// ignore-file reads (including negative hits and errors). Shared by `Walk.next` and
+/// `Walk.next_raw`; single-root walks bypass it and allocate nothing.
+namespace walk
+
+/// Whether a root-ignore load consults and populates the per-walk ancestor cache.
+@derive(Copy)
+priv enum CacheMode { Bypass, Reuse }
+
+/// How a directory wearing an ignore file's name (`EISDIR`) is handled when reading.
+@derive(Copy, Eq)
+priv enum DirIgnorePolicy { Quiet, Report }
+
+/// Which portion of `AncestorCache` owns a budget charge and is evicted first on overflow.
+@derive(Copy)
+priv enum CacheBucket { Meta, Files }
+
+priv fn dir_ignore_policy(tool: ToolIgnore) -> DirIgnorePolicy {
+    if tool_quiet_dir(tool) { .Quiet } else { .Report }
+}
+
+/// Ceiling on total accounted ancestor-cache charges across all three maps (16 MiB), covering keys,
+/// values, negative entries, and amortized per-entry `BTreeMap` overhead (not exact physical bytes
+/// after allocator size-class rounding or high-water slab retention in non-empty maps).
+priv const MAX_CACHED_ANCESTOR_BYTES: u64 = 16_777_216
+
+/// Amortized per-entry charge covering `OsPath`, `ReadFileRes`, and `BTreeMap` node/slot capacity,
+/// including half-full 32-slot `BTreeNode` key buffers and doubled backing slabs.
+priv const CACHED_ENTRY_OVERHEAD: u64 = 256
+
+/// Per-`Walk` cache of ancestor `.git` probes, resolved exclude paths, and ignore-file reads.
+/// Invariant: `meta_bytes` equals the sum of charges in `git_kinds` and `git_excludes`,
+/// `file_bytes` equals the sum of charges in `files`, and
+/// `meta_bytes + file_bytes <= MAX_CACHED_ANCESTOR_BYTES`.
+priv struct AncestorCache {
+    priv dir_policy: DirIgnorePolicy,
+    priv git_kinds: std.BTreeMap<std.path.OsPath, Option<std.sys.FileKind>>,
+    priv git_excludes: std.BTreeMap<std.path.OsPath, Option<std.path.OsPath>>,
+    priv files: std.BTreeMap<std.path.OsPath, ReadFileRes>,
+    priv meta_bytes: u64,
+    priv file_bytes: u64,
+}
+
+/// Creates an empty ancestor cache without allocating.
+priv fn new_ancestor_cache() -> AncestorCache {
+    AncestorCache {
+        dir_policy: .Quiet, git_kinds: std.BTreeMap.new(), git_excludes: std.BTreeMap.new(),
+        files: std.BTreeMap.new(), meta_bytes: 0, file_bytes: 0,
+    }
+}
+
+/// Drops cached ignore-file outcomes and releases backing buffers (`BTreeMap.clear` retains them).
+priv fn clear_cached_files(mut cache: AncestorCache) {
+    cache.files = std.BTreeMap.new()
+    cache.file_bytes = 0
+}
+
+/// Drops cached `.git` probe and exclude-path metadata and releases backing buffers.
+priv fn clear_cached_meta(mut cache: AncestorCache) {
+    cache.git_kinds = std.BTreeMap.new()
+    cache.git_excludes = std.BTreeMap.new()
+    cache.meta_bytes = 0
+}
+
+/// Overflow-safe byte charge for one entry in any of the three `AncestorCache` maps.
+priv fn cached_entry_charge(key_len: u64, value_bytes: u64) -> u64 {
+    std.u64.saturating_add(
+        std.u64.saturating_add(key_len, value_bytes),
+        CACHED_ENTRY_OVERHEAD,
+    )
+}
+
+priv fn read_file_res_bytes(res: ReadFileRes) -> u64 {
+    match res {
+        .Ok { data } => data.len(),
+        .Skip | .Err => 0,
+    }
+}
+
+priv fn exclude_path_bytes(excl: Option<std.path.OsPath>) -> u64 {
+    match excl {
+        .Some(p) => p.len(),
+        .None => 0,
+    }
+}
+
+/// Reserves `charge` inside `MAX_CACHED_ANCESTOR_BYTES` across `meta_bytes + file_bytes`, clearing
+/// `bucket` first and then the other bucket if still needed. Returns `false` without clearing when
+/// `charge` alone exceeds `MAX_CACHED_ANCESTOR_BYTES`.
+priv fn reserve_ancestor_budget(
+    mut cache: AncestorCache, bucket: CacheBucket, charge: u64,
+) -> bool {
+    if charge > MAX_CACHED_ANCESTOR_BYTES { return false }
+    let used = std.u64.saturating_add(cache.meta_bytes, cache.file_bytes)
+    if charge > MAX_CACHED_ANCESTOR_BYTES.saturating_sub(used) {
+        match bucket {
+            .Files => {
+                clear_cached_files(mut cache)
+                if charge > MAX_CACHED_ANCESTOR_BYTES.saturating_sub(cache.meta_bytes) {
+                    clear_cached_meta(mut cache)
+                }
+            },
+            .Meta => {
+                clear_cached_meta(mut cache)
+                if charge > MAX_CACHED_ANCESTOR_BYTES.saturating_sub(cache.file_bytes) {
+                    clear_cached_files(mut cache)
+                }
+            },
+        }
+    }
+    match bucket {
+        .Files => { cache.file_bytes += charge },
+        .Meta => { cache.meta_bytes += charge },
+    }
+    true
+}
+
+/// Aligns cached file outcomes with the active `EISDIR` policy when reuse is enabled.
+priv fn prepare_ancestor_cache(mut cache: AncestorCache, mode: CacheMode, tool: ToolIgnore) {
+    if mode is .Bypass { return }
+    let policy = dir_ignore_policy(tool)
+    if cache.dir_policy != policy {
+        clear_cached_files(mut cache)
+        cache.dir_policy = policy
+    }
+}
+
+/// Inserts or replaces a `.git` probe result with a compacted key, enforcing the shared budget.
+priv fn insert_cached_git_kind(
+    mut cache: AncestorCache, dir: std.path.OsPath, kind: Option<std.sys.FileKind>,
+) {
+    let charge = cached_entry_charge(dir.len(), 0)
+    if cache.git_kinds.remove(dir) is .Some {
+        cache.meta_bytes = cache.meta_bytes.saturating_sub(charge)
+    }
+    if !reserve_ancestor_budget(mut cache, .Meta, charge) {
+        if cache.git_kinds.len() == 0 { cache.git_kinds = std.BTreeMap.new() }
+        return
+    }
+    let compact_key = std.path.OsPath.from_bytes(dir.view_of())
+    cache.git_kinds.insert(move compact_key, kind)
+}
+
+/// Inserts or replaces a resolved `info/exclude` path with compacted key and value buffers,
+/// enforcing the shared budget.
+priv fn insert_cached_git_exclude(
+    mut cache: AncestorCache, dir: std.path.OsPath, excl: Option<std.path.OsPath>,
+) {
+    let key_len = dir.len()
+    if cache.git_excludes.remove(dir) is .Some(old) {
+        let old_charge = cached_entry_charge(key_len, exclude_path_bytes(old))
+        cache.meta_bytes = cache.meta_bytes.saturating_sub(old_charge)
+    }
+    let charge = cached_entry_charge(key_len, exclude_path_bytes(excl))
+    if !reserve_ancestor_budget(mut cache, .Meta, charge) {
+        if cache.git_excludes.len() == 0 { cache.git_excludes = std.BTreeMap.new() }
+        return
+    }
+    let compact_key = std.path.OsPath.from_bytes(dir.view_of())
+    let compact_excl: Option<std.path.OsPath> = match excl {
+        .Some(p) => .Some(std.path.OsPath.from_bytes(p.view_of())),
+        .None => .None,
+    }
+    cache.git_excludes.insert(move compact_key, move compact_excl)
+}
+
+/// Finds ancestor directories carrying a `.git` entry in ascending (innermost-to-outermost) order,
+/// memoizing positive and negative probes when `mode` is `.Reuse`. Isolating policies stop at the
+/// innermost hit; `Always` collects every ancestor `.git` when ancestor excludes are enabled.
+priv fn find_ancestor_git(
+    mut cache: AncestorCache, mode: CacheMode, ancestors: [RawAncestor],
+    local_git: Option<std.sys.FileKind>, policy: GitIgnorePolicy, iopts: IgnoreOptions,
+    stat_git: [u8] -> Option<std.sys.FileKind>,
+) -> Vec<(u64, std.sys.FileKind)> {
+    let out: Vec<(u64, std.sys.FileKind)> = []
+    if !should_probe_ancestor_git(local_git, policy, iopts) { return out }
+    let isolate = isolates_nested_git(policy)
+    for i in 0..ancestors.len() {
+        let dir = ancestors[i].dir.view_of()
+        let found = match mode {
+            .Bypass => stat_git(dir),
+            .Reuse => {
+                let key = std.path.OsPath.from_bytes(dir)
+                if cache.git_kinds.get_cloned(key) is .Some(hit) { hit } else {
+                    let probed = stat_git(dir)
+                    insert_cached_git_kind(mut cache, key, probed)
+                    probed
+                }
+            },
+        }
+        if found is .Some(kind) {
+            out.push((i, kind))
+            if isolate { break }
+        }
+    }
+    out
+}
+
+/// Compacts spare key and read-buffer capacity and inserts or replaces `res` in `cache.files`,
+/// enforcing the shared `MAX_CACHED_ANCESTOR_BYTES` budget across all three maps.
+priv fn insert_cached_ignore_file(
+    mut cache: AncestorCache, path: std.path.OsPath, res: ReadFileRes,
+) {
+    let key_len = path.len()
+    if cache.files.remove(path) is .Some(old) {
+        let old_charge = cached_entry_charge(key_len, read_file_res_bytes(old))
+        cache.file_bytes = cache.file_bytes.saturating_sub(old_charge)
+    }
+    let charge = cached_entry_charge(key_len, read_file_res_bytes(res))
+    if !reserve_ancestor_budget(mut cache, .Files, charge) {
+        if cache.files.len() == 0 { clear_cached_files(mut cache) }
+        return
+    }
+    // Always copy `.Ok` payloads: `Bytes.cap()` hides spare capacity from `Bytes.from_vec`.
+    let compact = match res {
+        .Ok { data } => ReadFileRes.Ok { data: raw_bytes_from_slice(data.view_of()) },
+        .Skip => ReadFileRes.Skip,
+        .Err => ReadFileRes.Err,
+    }
+    let compact_key = std.path.OsPath.from_bytes(path.view_of())
+    cache.files.insert(move compact_key, move compact)
+}
+
+/// Executes planned root and ancestor ignore jobs in order, caching only `.Ancestor` exclude-path
+/// resolutions and file reads when `mode` is `.Reuse`.
+priv fn apply_root_ignore_jobs(
+    mut cache: AncestorCache, mode: CacheMode, mut ig: Ignore, move jobs: Vec<RootIgnoreJob>,
+    tool: ToolIgnore, iopts: IgnoreOptions, mut bad: Option<str>, mut errors: Vec<str>,
+    resolve_exclude: ([u8], std.sys.FileKind) -> Option<std.path.OsPath>,
+    read_file: [u8] -> ReadFileRes,
+) {
+    let report_non_utf8 = tool_reports_non_utf8(tool, iopts)
+    for job in move jobs {
+        let (path_opt, base, bkind, tier) = match move job {
+            .GitExclude { dir: gd, base, bkind, kind } => {
+                let excl = if bkind is .Ancestor && mode is .Reuse {
+                    let key = std.path.OsPath.from_owned_bytes(move gd)
+                    if cache.git_excludes.get_cloned(key) is .Some(hit) { hit } else {
+                        let found = resolve_exclude(key.view_of(), kind)
+                        insert_cached_git_exclude(mut cache, key, found)
+                        found
+                    }
+                } else {
+                    resolve_exclude(gd.view_of(), kind)
+                }
+                (excl, base, bkind, Tier.Exclude)
+            },
+            .File { path, base, bkind, tier } => {
+                (Option.Some(std.path.OsPath.from_owned_bytes(move path)), base, bkind, tier)
+            },
+        }
+        let .Some(path) = move path_opt else { continue }
+        let job_mode: CacheMode = if bkind is .Ancestor { mode } else { .Bypass }
+        if job_mode is .Reuse && cache.files.get_view(path) is .Some(res) {
+            apply_read_res_opt(
+                mut ig, base.view_of(), bkind, res, tier, path.view_of(),
+                report_non_utf8, mut bad, mut errors,
+            )
+            continue
+        }
+        let res = read_file(path.view_of())
+        apply_read_res_opt(
+            mut ig, base.view_of(), bkind, res, tier, path.view_of(),
+            report_non_utf8, mut bad, mut errors,
+        )
+        if job_mode is .Reuse { insert_cached_ignore_file(mut cache, path, res) }
+    }
+}

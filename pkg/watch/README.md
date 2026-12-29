@@ -83,7 +83,7 @@ while true {
 ```sh
 blood check pkg/watch/ && blood lint pkg/watch/
 BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test pkg/watch/
-sh pkg/watch/refusals/check.sh path/to/blood  # each fixture must be refused, outside the checkout
+blood-dev ci refusals --suite watch --blood path/to/blood  # each fixture must be refused, outside the checkout
 ```
 
 `refusals/` holds code `blood check` must refuse (unloaded here): reaching the PAL's private

@@ -1,6 +1,6 @@
 # Blood packages
 
-Blood's own packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. Packages marked *early* have had the least testing and use, so expect more bugs and changes there.
+Blood's packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. *Early* ones are less tested; expect more bugs and changes.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -15,7 +15,7 @@ Blood's own packages. `blood pkg add csv` fetches the matching release; `blood m
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
-- `parquet` (early): reads Apache Parquet files
+- `parquet` (early): reads and writes Parquet
 - `pdf`: reads, splits and merges PDFs, and extracts raw text
 - `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
 - `semver` (early): semantic versions and version requirements
@@ -50,7 +50,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `http.tls`: HTTPS for `http` clients (unaudited; not for production)
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
-- `mcp`, `mcp.stdio` (early): MCP server and stdio
+- `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
 - `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`
@@ -63,6 +63,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `grammar`: constrains model output to a JSON Schema, regex or EBNF grammar
 - `regex`: regular expressions
 - `syntax`: a fast lexer for highlighting ten languages
+- `text.font` (early): TrueType/OpenType parser
 - `tree_sitter`: runs Tree-sitter grammars, with incremental edits
 
 ## Collections and numbers

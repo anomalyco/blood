@@ -1,0 +1,1074 @@
+namespace watch
+
+priv layer NativeWatch = { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live }
+
+priv extern service RecoveryMode {
+    @target(os: "linux")
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+}
+
+priv fn recovery_chmod(path: str, mode: u32) -> i32
+    needs { RecoveryMode } fails { std.os.Errno, std.Malformed }
+{
+    provide { std.mem.Arena } { RecoveryMode.chmod(std.ffi.CStr.from_str(path)?, mode)? }
+}
+
+@inline
+priv fn recovery_case(body: (mut LinuxWatch, mut Core, str) -> () from { body } fails E)
+    needs { std.sys.Fs } fails { std.sys.IoError, E }
+{
+    let (tmp, p) = temp_root()?
+    defer tmp.close_quiet()
+    let w = LinuxWatch.open()?
+    defer w.close()
+    let c = Core.new(Config.new())
+    body(mut w, mut c, p)?
+}
+
+priv fn recovery_open(raw: i32) -> bool needs { std.os.Libc } {
+    if raw < 0 { return false }
+    let f = std.os.from_raw(raw)
+    let ok = (try f.fstat()) is .Ok
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn recovery_attach(mut w: LinuxWatch, mut c: Core, dir: str) -> LinuxRoot
+    needs { std.sys.Fs, std.test.Asserts }
+{
+    let n = w.roots.len()
+    let id = w.attach(mut c, dir)
+    assert w.roots.len() == n + 1
+    let r = w.roots[n]
+    assert id == .Some(r.pub_id)
+    r
+}
+
+priv fn recovery_pin(mut w: LinuxWatch, r: LinuxRoot, path: str) -> i32
+    needs { std.sys.Fs, std.test.Asserts }
+{
+    let .Some(id) = r.file_id else { assert false; return -1 }
+    let .Pinned(fd) = std.sys.pal_watch_linux_pin_if_id(path, id, false) else {
+        assert false
+        return -1
+    }
+    set_root_pin(mut w, r.slab_id, r.pub_id, fd)
+    std.sys.pal_watch_linux_rm_watch(w.ifd, w.dirs.record(r.slab_id).wd)
+    assert w.dirs.set_wd(r.slab_id, -1)
+    fd
+}
+
+priv fn recovery_events(mut w: LinuxWatch, mut c: Core) -> Vec<Event>
+    needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError }
+{
+    let _ = w.pump(mut c, false)?
+    wd_flush(mut c)
+}
+
+priv fn recovery_live(mut w: LinuxWatch, mut c: Core, path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError }
+{
+    write_file(path, .CreateNew)?
+    let events = recovery_events(mut w, mut c)?
+    assert has_event(events, path, .Create)
+}
+
+priv fn recovery_notified(c: Core, id: u32) -> bool {
+    for o in c.overflows {
+        if o.root_id == id { return true }
+    }
+    false
+}
+
+@target(os: "linux")
+test "a successor watcher owns its reused inotify, epoll and guard numbers" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        let a = w.ifd
+        let b = w.ep
+        let g = w.guard_ep
+        std.sys.pal_watch_linux_close(a, b)
+        std.sys.pal_watch_linux_close(-1, g)
+        let next = LinuxWatch.open()?
+        defer next.close()
+        assert next.ifd == a
+        assert next.ep == b
+        assert next.guard_ep == g
+        assert next.attach(mut c, p) is .Some
+        assert (try w.pump(mut c, false)) is .Err
+        w.ifd = a
+        w.close()
+        assert recovery_open(g)
+        assert recovery_open(b)
+        recovery_live(mut next, mut c, "$p/next")?
+    })? }
+}
+
+@target(os: "linux")
+test "handoff checks the expected wd and overflow preserves an unrelated file" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        let r = recovery_attach(mut w, mut c, p)
+        let wd = w.dirs.record(r.slab_id).wd
+        let h = std.sys.pal_watch_linux_open()?
+        defer std.sys.pal_watch_linux_close(h.ifd, h.ep)
+        let bad = std.sys.pal_watch_linux_handoff_watch(w.ifd, h.ifd, p, WATCH_MASK, wd + 1)
+        assert bad.kind is .Displaced
+        assert bad.pin_fd < 0
+        let good = std.sys.pal_watch_linux_handoff_watch(w.ifd, h.ifd, p, WATCH_MASK, wd)
+        assert good.kind is .Transferred
+        assert good.wd >= 0
+        assert good.pin_fd < 0
+        let ep = w.ep
+        std.sys.pal_watch_linux_close(-1, ep)
+        let file = std.sys.Fs.open("$p/f", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert file.borrow().raw_fd() == ep
+        w.overflow(mut c)
+        assert recovery_open(ep)
+        recovery_live(mut w, mut c, "$p/alive")?
+    })? }
+}
+
+@target(os: "linux")
+test "checked add and handoff distinguish displacement from failed probes" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.create_dir("$p/dir")?
+        std.sys.Fs.symlink("loop", "$p/loop")?
+        std.sys.Fs.symlink("dir", "$p/link")?
+        write_file("$p/file", .CreateNew)?
+        let h = std.sys.pal_watch_linux_open()?
+        defer std.sys.pal_watch_linux_close(h.ifd, h.ep)
+        assert w.attach(mut c, "$p/dir") is .Some
+        for path in ["$p/missing", "$p/file", "$p/loop/", "$p/link/"] {
+            let add = std.sys.pal_watch_linux_add_watch_checked(w.ifd, path, WATCH_MASK)
+            assert add.kind is .Displaced
+            let ho = std.sys.pal_watch_linux_handoff_watch(w.ifd, h.ifd, path, WATCH_MASK, 1)
+            assert ho.kind is .Displaced
+        }
+        let link = "$p/link/"
+        let raw = std.sys.pal_watch_linux_add_watch_checked_unproc(w.ifd, link, WATCH_MASK)
+        assert raw.kind is .Displaced
+        let long = std.text.concat("$p/", std.text.repeat("x", 301))
+        for path in [long, p.clone()] {
+            if path == p { std.sys.pal_watch_linux_close(w.ifd, -1) }
+            let add = std.sys.pal_watch_linux_add_watch_checked(w.ifd, path, WATCH_MASK)
+            assert add.kind is .Failed
+            let ho = std.sys.pal_watch_linux_handoff_watch(w.ifd, h.ifd, path, WATCH_MASK, 1)
+            assert ho.kind is .Ambiguous
+        }
+        assert c.watch_errors == 0
+    })? }
+}
+
+@target(os: "linux")
+test "rescan prunes vanished directories without counting refused children" {
+    if std.os.current_euid() == .Some(0) { return }
+    provide { NativeWatch, RecoveryMode } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.make_dir_all("$p/gone/leaf")?
+        std.sys.Fs.create_dir("$p/ok")?
+        std.sys.Fs.create_dir_mode("$p/locked", 0)?
+        defer { let _: Option<i32> = try recovery_chmod("$p/locked", 448) }
+        assert w.attach(mut c, p) is .Some
+        assert w.count() == 4
+        std.sys.Fs.remove_tree("$p/gone")?
+        assert w.rescan(mut c) == 0
+        assert w.count() == 2
+        assert c.watch_errors >= 2
+    })? }
+}
+
+@target(os: "linux")
+test "overflow rebinds a pinned root, closes its pin and prunes a missing leaf" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.make_dir_all("$p/a/b")?
+        let r = recovery_attach(mut w, mut c, p)
+        assert w.count() == 3
+        let fd = recovery_pin(mut w, r, p)
+        assert recovery_open(fd)
+        std.sys.Fs.remove("$p/a/b")?
+        w.overflow(mut c)
+        assert c.overflows.len() == 1
+        assert c.overflows[0].root_id == r.pub_id
+        assert w.dirs.record(r.slab_id).wd >= 0
+        assert w.roots[0].unbound_pin_fd < 0
+        assert !recovery_open(fd)
+        assert w.count() == 2
+    })? }
+}
+
+@target(os: "linux")
+test "overflow follows a relocation at depth 255 but excludes depth 256" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        assert MAX_PATH_DEPTH == 256
+        let deep = std.text.concat("$p/root", std.text.repeat("/d", 253))
+        std.sys.Fs.make_dir_all("$deep/p")?
+        std.sys.Fs.make_dir_all("$p/root/x/sub")?
+        let r = recovery_attach(mut w, mut c, "$p/root")
+        assert w.count() == 257
+        assert w.rescan(mut c) == 0
+        std.sys.Fs.rename("$p/root/x", "$deep/p/x")?
+        std.sys.Fs.rename("$deep/p/x/sub", "$p/out")?
+        std.sys.Fs.create_dir("$deep/p/x/beyond")?
+        w.overflow(mut c)
+        assert w.count() == 256
+        let id = r.slab_id
+        for i in 0..253 { id = w.dirs.find_child(id, b"d") ?? NO_DIR }
+        let parent = w.dirs.find_child(id, b"p") ?? NO_DIR
+        assert w.dirs.depth(parent) == 255
+        let x = w.dirs.find_child(parent, b"x") ?? NO_DIR
+        assert x != NO_DIR
+        assert w.dirs.find_child(x, b"beyond") is .None
+        assert w.new_dir(mut c, r.pub_id, r.slab_id, x, b"beyond") is .None
+        write_file("$p/out/file", .CreateNew)?
+        write_file("$deep/p/x/beyond/file", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+        assert c.pend.len() == 0
+        recovery_live(mut w, mut c, "$deep/p/x/file")?
+    })? }
+}
+
+@target(os: "linux")
+test "overflow replaces both handles and retires displaced roots without losing peers" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.make_dir_all("$p/a/sub")?
+        std.sys.Fs.make_dir_all("$p/b/gone")?
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        let old = w.ifd
+        let ep = w.ep
+        std.sys.Fs.remove("$p/b/gone")?
+        std.sys.Fs.create_dir("$p/b/keep")?
+        std.sys.Fs.rename("$p/a", "$p/out")?
+        w.overflow(mut c)
+        assert w.ifd != old
+        assert w.ep != ep
+        assert w.ifd >= 0
+        assert w.ep >= 0
+        assert w.roots.len() == 1
+        assert w.count() == 2
+        assert w.pump(mut c, false)? == 0
+        write_file("$p/out/f", .CreateNew)?
+        write_file("$p/out/sub/f", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+        recovery_live(mut w, mut c, "$p/b/keep/f")?
+        assert w.roots[0].pub_id == b.pub_id
+        assert c.overflows.len() == 2
+        assert recovery_notified(c, a.pub_id)
+        assert recovery_notified(c, b.pub_id)
+        recovery_live(mut w, mut c, "$p/b/file")?
+        c.overflows.clear()
+        let wd = w.dirs.record(b.slab_id).wd
+        std.sys.Fs.rename("$p/b", "$p/old")?
+        std.sys.Fs.create_dir("$p/b")?
+        w.overflow(mut c)
+        assert w.count() == 0
+        assert w.roots.len() == 0
+        assert w.dirs.dir_of_wd(wd) is .None
+        assert c.overflows.len() == 1
+        assert recovery_notified(c, b.pub_id)
+        write_file("$p/old/out", .CreateNew)?
+        write_file("$p/b/unowned", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+        let fresh = recovery_attach(mut w, mut c, "$p/b")
+        assert fresh.pub_id != b.pub_id
+        recovery_live(mut w, mut c, "$p/b/rebound")?
+    })? }
+}
+
+@target(os: "linux")
+test "rescan keeps the original record across two moves and an intermediate recreation" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.create_dir("$p/a")?
+        let r = recovery_attach(mut w, mut c, p)
+        let a = w.dirs.find_child(r.slab_id, b"a") ?? NO_DIR
+        assert a != NO_DIR
+        std.sys.Fs.rename("$p/a", "$p/b")?
+        std.sys.Fs.rename("$p/b", "$p/c")?
+        std.sys.Fs.create_dir("$p/b")?
+        assert w.rescan(mut c) == 1
+        let _ = recovery_events(mut w, mut c)?
+        assert w.dirs.find_child(r.slab_id, b"c") == .Some(a)
+        assert w.dirs.find_child(r.slab_id, b"b") is .Some(b) && b != a
+        assert c.watch_errors == 0
+        assert w.count() == 3
+        recovery_live(mut w, mut c, "$p/b/new")?
+        recovery_live(mut w, mut c, "$p/c/original")?
+    })? }
+}
+
+@target(os: "linux")
+test "ambiguous handoff requires both a saved identity and a matching directory" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        for name in ["a", "b", "c"] { std.sys.Fs.create_dir("$p/$name")? }
+        std.sys.Fs.create_dir("$p/a/sub")?
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        let b_gen = slab_gen(w.dirs, b.slab_id)
+        let third = recovery_attach(mut w, mut c, "$p/c")
+        w.roots[1].file_id = .None
+        std.sys.Fs.rename("$p/c", "$p/old")?
+        std.sys.Fs.create_dir("$p/c")?
+        let old = w.ifd
+        w.need_overflow = true
+        overflow_already_drained_in(mut w, mut c, .ForceAmbiguous)
+        assert w.ifd != old
+        assert !w.need_overflow
+        assert c.overflows.len() == 3
+        assert recovery_notified(c, a.pub_id)
+        assert recovery_notified(c, b.pub_id)
+        assert recovery_notified(c, third.pub_id)
+        assert c.watch_errors >= 2
+        assert w.ifd >= 0
+        assert w.roots.len() == 1
+        assert w.count() == 2
+        assert !w.dirs.is_live(b.slab_id) || slab_gen(w.dirs, b.slab_id) != b_gen
+        assert w.roots[0].pub_id == a.pub_id
+        c.overflows.clear()
+        write_file("$p/b/file", .CreateNew)?
+        write_file("$p/c/file", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+        recovery_live(mut w, mut c, "$p/a/file")?
+        recovery_live(mut w, mut c, "$p/a/sub/file")?
+        assert c.overflows.len() == 0
+    })? }
+}
+
+@target(os: "linux")
+test "a chmod-denied root retains one pin until rescan restores delivery" {
+    if std.os.current_euid() == .Some(0) { return }
+    provide { NativeWatch, RecoveryMode } { recovery_case({ mut w, mut c, p =>
+        let dir = "$p/watch"
+        std.sys.Fs.create_dir_mode(dir, 0)?
+        defer { let _: Option<i32> = try recovery_chmod(dir, 448) }
+        assert w.attach(mut c, dir) is .None
+        assert c.watch_errors == 1
+        assert !w.need_overflow
+        assert recovery_chmod(dir, 448)? == 0
+        let r = recovery_attach(mut w, mut c, dir)
+        assert recovery_chmod(dir, 0)? == 0
+        let .Some(id) = r.file_id else { assert false; return }
+        let denied = std.sys.pal_watch_linux_add_watch_if_id(w.ifd, dir, WATCH_MASK, id, true)
+        assert denied.kind is .Failed
+        assert denied.wd < 0
+        assert probe_wd_state(mut w, r.slab_id) is .Ambiguous
+        let before = c.watch_errors
+        let _ = watch_dir(mut w, mut c, r.slab_id, r.slab_id, r.pub_id)
+        assert c.watch_errors == before + 1
+        assert !w.need_overflow
+        let before_ov = c.watch_errors
+        w.overflow(mut c)
+        assert w.count() == 1
+        assert w.dirs.record(r.slab_id).wd == -1
+        let pin = w.roots[0].unbound_pin_fd
+        assert pin >= 0
+        assert recovery_open(pin)
+        assert c.watch_errors > before_ov
+        // The first overflow probes a bound watch and retries its unbound pin.
+        assert c.watch_errors == before_ov + 2
+        assert !w.need_overflow
+        let before_retry = c.watch_errors
+        w.overflow(mut c)
+        assert c.watch_errors == before_retry + 1
+        assert w.dirs.record(r.slab_id).wd < 0
+        assert w.roots[0].unbound_pin_fd == pin
+        assert recovery_open(pin)
+        assert recovery_chmod(dir, 448)? == 0
+        assert w.rescan(mut c) == 0
+        assert w.dirs.record(r.slab_id).wd >= 0
+        assert w.roots[0].unbound_pin_fd < 0
+        assert !recovery_open(pin)
+        recovery_live(mut w, mut c, "$dir/resumed")?
+    })? }
+}
+
+@target(os: "linux")
+test "no-proc rearm keeps matching pins and closes displaced pins" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.create_dir("$p/a")?
+        std.sys.Fs.create_dir("$p/b")?
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        let fa = recovery_pin(mut w, a, "$p/a")
+        let fb = recovery_pin(mut w, b, "$p/b")
+        w.allow_proc = false
+        std.sys.Fs.rename("$p/b", "$p/out")?
+        std.sys.Fs.create_dir("$p/b")?
+        assert w.rescan(mut c) == 0
+        assert w.dirs.record(a.slab_id).wd == -1
+        assert w.roots[0].unbound_pin_fd == fa
+        assert w.roots.len() == 1
+        assert !w.need_overflow
+        let probe = std.sys.pal_watch_linux_add_watch_checked(w.ifd, "$p/a", WATCH_MASK)
+        assert probe.kind is .Created
+        std.sys.pal_watch_linux_rm_watch(w.ifd, probe.wd)
+        wd_discard(w)
+        write_file("$p/a/silent", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+        assert w.count() == 1
+        assert !recovery_open(fb)
+        assert c.watch_errors == 1
+        for i in 0..2 {
+            let before = c.watch_errors
+            if i == 0 { w.overflow(mut c) } else { assert w.rescan(mut c) == 0 }
+            assert w.dirs.record(a.slab_id).wd == -1
+            assert w.roots[0].unbound_pin_fd == fa
+            assert recovery_open(fa)
+            assert !w.need_overflow
+            assert c.watch_errors == before + 1
+        }
+        w.allow_proc = true
+        assert w.rescan(mut c) == 0
+        assert w.dirs.record(a.slab_id).wd >= 0
+        assert w.roots[0].unbound_pin_fd < 0
+        assert !recovery_open(fa)
+    })? }
+}
+
+@target(os: "linux")
+test "rearm retires roots without identity and bound roots without proc evidence" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        for i in 0..4 {
+            let dir = "$p/dir$i"
+            std.sys.Fs.create_dir(dir)?
+            let r = recovery_attach(mut w, mut c, dir)
+            let pin = recovery_pin(mut w, r, dir)
+            w.roots[0].file_id = .None
+            if i < 2 {
+                std.sys.Fs.rename(dir, "$p/moved$i")?
+                std.sys.Fs.create_dir(dir)?
+            }
+            if i == 3 { std.sys.Fs.remove(dir)? }
+            if i == 0 || i == 3 { assert w.rescan(mut c) == 0 } else { w.overflow(mut c) }
+            if i == 3 {
+                std.sys.Fs.create_dir(dir)?
+                assert w.rescan(mut c) == 0
+            }
+            assert w.count() == 0
+            assert w.roots.len() == 0
+            assert !recovery_open(pin)
+            assert !w.need_overflow
+            wd_discard(w)
+            write_file("$dir/quiet", .CreateNew)?
+            if i < 2 { write_file("$p/moved$i/quiet", .CreateNew)? }
+            assert w.pump(mut c, false)? == 0
+        }
+        let before = c.watch_errors
+        assert w.attach(mut c, "$p/dir0") is .Some
+        w.allow_proc = false
+        w.overflow(mut c)
+        assert w.count() == 0
+        assert w.roots.len() == 0
+        assert c.watch_errors == before + 1
+        assert !w.need_overflow
+    })? }
+}
+
+@target(os: "linux")
+test "missing and unrelated inode pins cannot authorize a pathname watch" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.create_dir("$p/a")?
+        std.sys.Fs.create_dir("$p/b")?
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        assert w.dirs.set_wd(a.slab_id, -1)
+        assert w.rescan(mut c) == 0
+        assert w.count() == 0
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        let .Some(id) = a.file_id else { assert false; return }
+        let pin = std.sys.pal_watch_linux_pin_if_id("$p/a", id, false)
+        let .Pinned(fd) = pin else { assert false; return }
+        set_root_pin(mut w, b.slab_id, b.pub_id, fd)
+        assert w.dirs.set_wd(b.slab_id, -1)
+        assert w.rescan(mut c) == 0
+        assert !recovery_open(fd)
+        assert w.count() == 0
+        let r = recovery_attach(mut w, mut c, "$p/a")
+        std.sys.pal_watch_linux_rm_watch(w.ifd, w.dirs.record(r.slab_id).wd)
+        w.overflow(mut c)
+        assert w.count() == 0
+        assert c.watch_errors == 0
+        write_file("$p/a/unowned", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+    })? }
+}
+
+@target(os: "linux")
+test "FileId checks and post-add probes distinguish stale, unpinned and shared watches" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.create_dir("$p/a")?
+        std.sys.Fs.create_dir("$p/b")?
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let .Some(id) = a.file_id else { assert false; return }
+        let .Some(bid) = path_file_id("$p/b") else { assert false; return }
+        let m = WATCH_MASK
+        let fd = w.ifd
+        assert std.sys.pal_watch_linux_add_watch_if_id(fd, p, m, id, true).kind is .Displaced
+        assert std.sys.pal_watch_linux_add_watch_if_id(fd, p, m, id, false).kind is .Displaced
+        let gone = std.sys.pal_watch_linux_add_watch_if_id(fd, "$p/miss", m, id, true)
+        assert gone.kind is .Displaced
+        let absent = std.sys.pal_watch_linux_add_watch_if_id(fd, "$p/miss", m, id, false)
+        assert absent.kind is .Displaced
+        let denied = std.sys.pal_watch_linux_add_watch_if_id(fd, "$p/b", m, bid, false)
+        assert denied.kind is .PinFailed
+        assert denied.wd < 0
+        let tracked = std.sys.pal_watch_linux_add_watch_if_id(fd, "$p/a", m, id, false)
+        assert tracked.kind is .PinFailed
+        assert tracked.wd < 0
+        let same = std.sys.pal_watch_linux_add_watch_if_id(fd, "$p/a", m, id, true)
+        assert same.kind is .Existing
+        assert same.wd == w.dirs.record(a.slab_id).wd
+        for i in 0..2 {
+            let dir = "$p/r$i"
+            std.sys.Fs.create_dir(dir)?
+            let r = recovery_attach(mut w, mut c, dir)
+            let gen = slab_gen(w.dirs, r.slab_id)
+            let pin = recovery_pin(mut w, r, dir)
+            let add = std.sys.pal_watch_linux_add_watch_if_id(fd, "$p/b", m, bid, true)
+            assert add.kind is .Created
+            assert !rearm_unbound_root_apply(mut w, mut c, r, 0, gen, add, .Error)
+            assert w.count() == 2
+            assert c.watch_errors == i + 1
+            assert w.dirs.record(r.slab_id).wd < 0
+            assert pub_id_of_slab(w, r.slab_id) == .Some(r.pub_id)
+            assert recovery_open(pin)
+            let res = if i == 0 {
+                let again = std.sys.pal_watch_linux_add_watch_if_id(fd, "$p/b", m, bid, true)
+                assert again.kind is .Created
+                again
+            } else { same }
+            assert !rearm_unbound_root_apply(mut w, mut c, r, 0, gen, res, .Displaced)
+            assert w.count() == 1
+            assert w.roots.len() == 1
+            assert w.dirs.record(a.slab_id).wd == same.wd
+            assert !recovery_open(pin)
+        }
+        recovery_live(mut w, mut c, "$p/a/kept")?
+    })? }
+}
+
+@target(os: "linux")
+test "unlinked, inaccessible and replaced roots release their pins without adoption" {
+    if std.os.current_euid() == .Some(0) { return }
+    provide { NativeWatch, RecoveryMode } { recovery_case({ mut w, mut c, p =>
+        let parent = "$p/parent"
+        let child = "$parent/child"
+        std.sys.Fs.create_dir(parent)?
+        defer { let _: Option<i32> = try recovery_chmod(parent, 448) }
+        for i in 0..5 {
+            std.sys.Fs.create_dir(child)?
+            defer {
+                let _: Option<i32> = try recovery_chmod(parent, 448)
+                let _: Option<i32> = try recovery_chmod(child, 448)
+            }
+            let r = recovery_attach(mut w, mut c, child)
+            assert r.unbound_pin_fd < 0
+            assert recovery_chmod(child, 0)? == 0
+            w.overflow(mut c)
+            let pin = w.roots[0].unbound_pin_fd
+            assert recovery_open(pin)
+            let before = c.watch_errors
+            if i == 0 {
+                assert recovery_chmod(parent, 0)? == 0
+                assert w.rescan(mut c) == 0
+                assert c.watch_errors == before + 1
+                assert w.roots[0].unbound_pin_fd == pin
+                assert recovery_chmod(parent, 448)? == 0
+                assert recovery_chmod(child, 448)? == 0
+                assert w.rescan(mut c) == 0
+                assert w.dirs.record(r.slab_id).wd >= 0
+                assert w.roots[0].unbound_pin_fd < 0
+                assert !recovery_open(pin)
+                recovery_live(mut w, mut c, "$child/again")?
+                std.sys.Fs.remove("$child/again")?
+                std.sys.Fs.remove(child)?
+                assert w.pump(mut c, false)? > 0
+            } else if i == 4 {
+                w.roots[0].file_id = .None
+                w.overflow(mut c)
+                assert !w.need_overflow
+                std.sys.Fs.remove(child)?
+            } else {
+                std.sys.Fs.remove(child)?
+                if i == 1 { std.sys.Fs.symlink(p, child)? }
+                if i == 2 { std.sys.Fs.create_dir(child)? }
+                if i == 3 { assert recovery_chmod(parent, 0)? == 0 }
+                if i == 1 { w.overflow(mut c) } else { assert w.rescan(mut c) == 0 }
+                if i == 3 {
+                    assert c.watch_errors == before
+                    assert recovery_chmod(parent, 448)? == 0
+                }
+                if i == 1 || i == 2 { std.sys.Fs.remove(child)? }
+            }
+            assert !recovery_open(pin)
+            assert pub_id_of_slab(w, r.slab_id) is .None
+            assert w.count() == 0
+            assert w.roots.len() == 0
+            assert !w.need_overflow
+        }
+        std.sys.Fs.create_dir(child)?
+        assert w.attach(mut c, child) is .Some
+        let before = c.watch_errors
+        assert recovery_chmod(parent, 0)? == 0
+        w.overflow(mut c)
+        assert w.count() == 0
+        assert w.roots.len() == 0
+        assert c.watch_errors == before + 1
+        assert recovery_chmod(parent, 448)? == 0
+        assert w.rescan(mut c) == 0
+        assert w.roots.len() == 0
+        write_file("$child/silent", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+        assert w.attach(mut c, child) is .Some
+        assert recovery_chmod(child, 0)? == 0
+        defer { let _: Option<i32> = try recovery_chmod(child, 448) }
+        w.overflow(mut c)
+        let pin = w.roots[0].unbound_pin_fd
+        assert recovery_open(pin)
+        w.close()
+        assert w.roots[0].unbound_pin_fd < 0
+        assert !recovery_open(pin)
+        w.close()
+        assert !recovery_open(pin)
+    })? }
+}
+
+priv fn recovery_ignore(mut w: LinuxWatch, mut c: Core, wd: i32)
+    needs { std.sys.Fs, std.sys.Clock, std.test.Asserts }
+{
+    let buf: Vec<u8> = Vec.new()
+    inotify_event(mut buf, wd, IN_IGNORED, "")
+    assert w.ingest(mut c, buf) == 1
+}
+
+@target(os: "linux")
+test "a recycled sibling descriptor leaves both recreated subtrees armed" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        for name in ["x", "y"] { std.sys.Fs.create_dir("$p/$name")? }
+        let r = recovery_attach(mut w, mut c, p)
+        let root = r.slab_id
+        let x = w.dirs.find_child(root, b"x") ?? NO_DIR
+        let y = w.dirs.find_child(root, b"y") ?? NO_DIR
+        let next = std.num.max(w.dirs.record(x).wd, w.dirs.record(y).wd) + 1
+        for name in ["x", "y"] {
+            std.sys.Fs.remove("$p/$name")?
+            std.sys.Fs.make_dir_all("$p/$name/sub")?
+        }
+        let names = Vec.new()
+        assert std.sys.pal_watch_linux_list_subdirs(p, true, mut names)
+        assert names.len() == 2
+        let first = names[0].view_of()
+        let second = names[1].view_of()
+        let old = w.dirs.find_child(root, first) ?? NO_DIR
+        let other = w.dirs.find_child(root, second) ?? NO_DIR
+        w.drop_subtree(old)
+        assert w.dirs.set_wd(other, next)
+        let old_gen = slab_gen(w.dirs, other)
+        let _ = w.rescan(mut c)
+        let a = w.dirs.find_child(root, first) ?? NO_DIR
+        let b = w.dirs.find_child(root, second) ?? NO_DIR
+        assert w.dirs.record(a).wd == next
+        assert w.dirs.record(b).wd == next + 1
+        assert b != other || slab_gen(w.dirs, b) != old_gen
+        assert w.dirs.dir_of_wd(next + 1) == .Some(b)
+        assert w.dirs.find_child(a, b"sub") is .Some
+        assert w.dirs.find_child(b, b"sub") is .Some
+        wd_discard(w)
+        recovery_ignore(mut w, mut c, next)
+        assert w.dirs.dir_of_wd(next) == .Some(a)
+        recovery_live(mut w, mut c, "$p/x/f")?
+        recovery_live(mut w, mut c, "$p/y/f")?
+        recovery_live(mut w, mut c, "$p/x/sub/f")?
+        recovery_live(mut w, mut c, "$p/y/sub/f")?
+    })? }
+}
+
+@target(os: "linux")
+test "rescan walks every initial root even when a recycled wd retires the first" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        for name in ["a", "b", "c/sub"] { std.sys.Fs.make_dir_all("$p/$name")? }
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        let z = recovery_attach(mut w, mut c, "$p/c")
+        let sub = w.dirs.find_child(z.slab_id, b"sub") ?? NO_DIR
+        let next = w.dirs.record(sub).wd + 1
+        std.sys.Fs.remove("$p/a")?
+        assert w.dirs.set_wd(a.slab_id, next)
+        std.sys.Fs.create_dir("$p/b/new")?
+        std.sys.Fs.create_dir("$p/c/new")?
+        assert w.rescan(mut c) == 2
+        assert w.roots.len() == 2
+        assert pub_id_of_slab(w, a.slab_id) is .None
+        assert c.watch_errors == 0
+        assert w.dirs.find_child(b.slab_id, b"new") is .Some
+        assert w.dirs.find_child(z.slab_id, b"new") is .Some
+        assert w.dirs.find_child(z.slab_id, b"sub") == .Some(sub)
+        recovery_live(mut w, mut c, "$p/c/sub/f")?
+    })? }
+}
+
+@target(os: "linux")
+test "rescan accounts for ignored markers buffered behind a move" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        for dir in ["a/x", "a/y", "a/z", "b", "c"] { std.sys.Fs.make_dir_all("$p/$dir")? }
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let x = w.dirs.find_child(a.slab_id, b"x") ?? NO_DIR
+        let y = w.dirs.find_child(a.slab_id, b"y") ?? NO_DIR
+        let wx = w.dirs.record(x).wd
+        let wy = w.dirs.record(y).wd
+        w.drop_subtree(y)
+        assert w.pending_ignored.get(wy) is .Some
+        let buf: Vec<u8> = Vec.new()
+        let wd = w.dirs.record(a.slab_id).wd
+        inotify_event(mut buf, wd, IN_MOVED_FROM | IN_ISDIR, "z\0\0\0", 11)
+        let zed = w.dirs.find_child(a.slab_id, b"z") ?? NO_DIR
+        record_landed(mut w, zed, a.slab_id)
+        inotify_event(mut buf, wx, IN_IGNORED, "")
+        inotify_event(mut buf, wy, IN_IGNORED, "")
+        assert w.ingest(mut c, buf) == 3
+        assert w.ambig_buf.len() == 52
+        std.sys.Fs.remove_tree("$p/a/x")?
+        std.sys.Fs.remove_tree("$p/a/y")?
+        assert w.rescan(mut c) == 0
+        assert w.ambig_buf.len() == 0
+        assert w.pending_ignored.get(wy) is .None
+        assert w.pending_ignored.get(wx) is .None
+        assert c.watch_errors == 0
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        let z = recovery_attach(mut w, mut c, "$p/c")
+        assert w.dirs.set_wd(b.slab_id, wx)
+        assert w.dirs.set_wd(z.slab_id, wy)
+        recovery_ignore(mut w, mut c, wx)
+        recovery_ignore(mut w, mut c, wy)
+        assert w.roots.len() == 1
+        assert w.roots[0].pub_id == a.pub_id
+    })? }
+}
+
+@target(os: "linux")
+test "rescan reports the intermediate root when a child leaves all watched roots" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        for name in ["a/x", "b", "c"] { std.sys.Fs.make_dir_all("$p/$name")? }
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        let z = recovery_attach(mut w, mut c, "$p/c")
+        std.sys.Fs.rename("$p/a/x", "$p/b/x")?
+        write_file("$p/b/x/during", .CreateNew)?
+        std.sys.Fs.rename("$p/b/x", "$p/out")?
+        assert w.rescan(mut c) == 0
+        write_file("$p/out/hidden", .CreateNew)?
+        let events = recovery_events(mut w, mut c)?
+        assert w.deferred_new.is_empty()
+        assert w.count() == 3
+        assert recovery_notified(c, b.pub_id)
+        assert !recovery_notified(c, z.pub_id)
+        assert !recovery_notified(c, a.pub_id)
+        assert !has_event(events, "$p/b/x/hidden", .Create)
+        assert !has_event(events, "$p/a/x/hidden", .Create)
+    })? }
+}
+
+@target(os: "linux")
+test "rescan reports both the intermediate root and the final receiver" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        for name in ["a/y", "b", "c"] { std.sys.Fs.make_dir_all("$p/$name")? }
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        let z = recovery_attach(mut w, mut c, "$p/c")
+        std.sys.Fs.rename("$p/a/y", "$p/b/y")?
+        write_file("$p/b/y/during", .CreateNew)?
+        std.sys.Fs.rename("$p/b/y", "$p/c/y")?
+        assert w.rescan(mut c) == 1
+        assert recovery_notified(c, z.pub_id)
+        assert !recovery_notified(c, a.pub_id)
+        c.overflows.clear()
+        let events = recovery_events(mut w, mut c)?
+        assert w.deferred_new.is_empty()
+        assert w.count() == 4
+        assert recovery_notified(c, b.pub_id)
+        assert recovery_notified(c, z.pub_id)
+        assert !recovery_notified(c, a.pub_id)
+        assert !has_event(events, "$p/a/y/during", .Create)
+        assert !has_event(events, "$p/c/y/during", .Create)
+        assert w.dirs.find_child(z.slab_id, b"y") is .Some
+        recovery_live(mut w, mut c, "$p/c/y/seen")?
+    })? }
+}
+
+@target(os: "linux")
+test "rescan excludes outside writes when a moved root arrives below a peer" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.create_dir("$p/a")?
+        std.sys.Fs.create_dir("$p/b")?
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        std.sys.Fs.rename("$p/a", "$p/away")?
+        write_file("$p/away/outside_file", .CreateNew)?
+        std.sys.Fs.rename("$p/away", "$p/b/arrived")?
+        assert w.rescan(mut c) == 0
+        assert w.dirs.find_child(b.slab_id, b"arrived") is .None
+        assert w.pump(mut c, false)? > 0
+        assert recovery_notified(c, a.pub_id)
+        assert !recovery_notified(c, b.pub_id)
+        assert w.deferred_new.is_empty()
+        assert c.watch_errors == 0
+        for e in wd_flush(mut c) { assert !std.text.contains(e.path, "outside_file") }
+        recovery_live(mut w, mut c, "$p/b/arrived/after")?
+    })? }
+}
+
+@target(os: "linux")
+test "a second loss after descriptor rotation can report the same blind root again" {
+    for mode in 0..2 {
+        provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+            for name in ["x", "y"] { std.sys.Fs.make_dir_all("$p/root/$name")? }
+            let r = recovery_attach(mut w, mut c, "$p/root")
+            std.sys.Fs.create_dir("$p/root/new")?
+            std.sys.Fs.rename("$p/root/x", "$p/root/new/x")?
+            if mode == 0 {
+                assert w.rescan(mut c) >= 1
+            } else {
+                queue_deferred_new(mut w, r.slab_id, r.pub_id, r.slab_id)
+                after_batch(mut w, mut c)
+            }
+            assert recovery_notified(c, r.pub_id)
+            assert is_root_blind(w, r.slab_id)
+            assert !w.roots[0].blind_overflowed
+            c.overflows.clear()
+            std.sys.Fs.rename("$p/root/y", "$p/out")?
+            write_file("$p/out/lost", .CreateNew)?
+            let events = recovery_events(mut w, mut c)?
+            assert recovery_notified(c, r.pub_id)
+            assert !has_event(events, "$p/root/y/lost", .Create)
+        })? }
+    }
+}
+
+@target(os: "linux")
+test "root lookup survives a 64-slot stride, early retirement and a move cycle" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        for i in 0..32 {
+            let dir = "$p/r$i"
+            std.sys.Fs.create_dir(dir)?
+            let r = recovery_attach(mut w, mut c, dir)
+            assert r.slab_id == i.to_u32() * 64
+            for j in 0..63 {
+                assert w.dirs.add(r.slab_id, "pad$j", 0, -1) != NO_DIR
+            }
+            if i > 0 { std.sys.Fs.create_dir("$dir/x")? }
+        }
+        let first = w.roots[0]
+        let one = w.roots[1].pub_id
+        let last = w.roots[31].pub_id
+        recovery_ignore(mut w, mut c, w.dirs.record(first.slab_id).wd)
+        assert w.roots.len() == 31
+        assert pub_id_of_slab(w, first.slab_id) is .None
+        assert w.attach(mut c, "$p/r1") == .Some(one)
+        assert w.attach(mut c, "$p/r31") == .Some(last)
+        c.overflows.clear()
+        for i in 1..32 {
+            assert root_index_of_slab(w, i.to_u32() * 64) == .Some(i - 1)
+        }
+        assert w.rescan(mut c) == 31
+        let _ = recovery_events(mut w, mut c)?
+        c.overflows.clear()
+        std.sys.Fs.rename("$p/r1/x", "$p/tmp")?
+        for i in 2..32 {
+            let prev = i - 1
+            std.sys.Fs.rename("$p/r$i/x", "$p/r$prev/y")?
+        }
+        std.sys.Fs.rename("$p/tmp", "$p/r31/y")?
+        assert w.rescan(mut c) == 31
+        assert !recovery_notified(c, first.pub_id)
+        assert w.deferred_new.is_empty()
+        assert w.count() == 62
+        assert c.overflows.len() == 31
+        for r in w.roots { assert recovery_notified(c, r.pub_id) }
+        assert c.watch_errors == 0
+        let _ = recovery_events(mut w, mut c)?
+    })? }
+}
+
+@target(os: "linux")
+test "recycling a vanished parent cannot strand a live descendant on a new root" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.make_dir_all("$p/a/parent/x")?
+        std.sys.Fs.create_dir("$p/b")?
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let parent = w.dirs.find_child(a.slab_id, b"parent") ?? NO_DIR
+        let x = w.dirs.find_child(parent, b"x") ?? NO_DIR
+        let next = w.dirs.record(x).wd + 1
+        std.sys.Fs.rename("$p/a/parent/x", "$p/out")?
+        std.sys.Fs.remove("$p/a/parent")?
+        assert w.dirs.set_wd(parent, next)
+        let b = recovery_attach(mut w, mut c, "$p/b")
+        assert b.slab_id == parent
+        assert w.dirs.find_child(a.slab_id, b"parent") is .None
+        assert w.count() == 2
+        assert recovery_notified(c, a.pub_id)
+        assert !w.dirs.is_live(x)
+        assert w.dirs.find_child(b.slab_id, b"x") is .None
+        w.overflow(mut c)
+        assert w.pending_ignored.len() == 0
+        recovery_live(mut w, mut c, "$p/b/ok")?
+        let buf: Vec<u8> = Vec.new()
+        inotify_event(mut buf, next, IN_CREATE, "q")
+        assert w.dirs.set_wd(b.slab_id, next)
+        assert w.ingest(mut c, buf) == 1
+        let events: Vec<Event> = Vec.new()
+        assert c.pend.flush(mut events) == 1
+        assert has_event(events, "$p/b/q", .Create)
+        recovery_ignore(mut w, mut c, next)
+        assert w.roots.len() == 1
+        assert w.roots[0].pub_id == a.pub_id
+        write_file("$p/out/leak", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+        recovery_live(mut w, mut c, "$p/a/good")?
+    })? }
+}
+
+@target(os: "linux")
+test "same-number replacement invalidates both Create and Verify generations" {
+    for i in 0..2 {
+        provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+            let dir = "$p/root$i"
+            std.sys.Fs.make_dir_all("$dir/x")?
+            let r = recovery_attach(mut w, mut c, dir)
+            let old = w.dirs.find_child(r.slab_id, b"x") ?? NO_DIR
+            let gen = slab_gen(w.dirs, old)
+            let next = w.dirs.record(old).wd + 1
+            std.sys.Fs.remove("$dir/x")?
+            std.sys.Fs.create_dir("$dir/x")?
+            assert w.dirs.set_wd(old, next)
+            wd_discard(w)
+            if i == 0 {
+                let buf: Vec<u8> = Vec.new()
+                let wd = w.dirs.record(r.slab_id).wd
+                inotify_event(mut buf, wd, IN_CREATE | IN_ISDIR, "x")
+                assert w.ingest(mut c, buf) == 1
+            } else {
+                assert w.rescan(mut c) == 1
+            }
+            let fresh = w.dirs.find_child(r.slab_id, b"x") ?? NO_DIR
+            assert w.dirs.record(fresh).wd == next
+            if fresh == old { assert slab_gen(w.dirs, fresh) != gen }
+            recovery_stale(mut w, mut c, next, "$dir/x")
+            assert w.dirs.dir_of_wd(next) == .Some(fresh)
+            recovery_live(mut w, mut c, "$dir/x/new")?
+            recovery_ignore(mut w, mut c, next)
+            assert !w.dirs.is_live(fresh)
+        })? }
+    }
+}
+
+priv fn recovery_stale(mut w: LinuxWatch, mut c: Core, wd: i32, path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.test.Asserts }
+{
+    let v: Vec<u8> = Vec.new()
+    inotify_event(mut v, wd, IN_CREATE, "stale")
+    inotify_event(mut v, wd, IN_IGNORED, "")
+    inotify_event(mut v, wd, IN_CREATE, "ok")
+    assert w.ingest(mut c, v) == 3
+    let out = wd_flush(mut c)
+    for e in out { assert !std.text.contains(e.path, "stale") }
+    assert has_event(out, "$path/ok", .Create)
+}
+
+@target(os: "linux")
+test "a newly attached root consumes the retired root's ignored marker" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.create_dir("$p/a")?
+        std.sys.Fs.create_dir("$p/b")?
+        let a = recovery_attach(mut w, mut c, "$p/a")
+        let next = w.dirs.record(a.slab_id).wd + 1
+        std.sys.Fs.remove("$p/a")?
+        assert w.dirs.set_wd(a.slab_id, next)
+        let b = w.attach(mut c, "$p/b") ?? 0
+        assert b != 0
+        assert b != a.pub_id
+        assert w.roots.len() == 1
+        assert w.roots[0].pub_id == b
+        let id = w.roots[0].slab_id
+        assert w.dirs.record(id).wd == next
+        assert w.attach(mut c, "$p/b") == .Some(b)
+        wd_discard(w)
+        recovery_stale(mut w, mut c, next, "$p/b")
+        assert c.overflows.len() == 1
+        assert c.overflows[0].root_id == a.pub_id
+        recovery_ignore(mut w, mut c, next)
+        assert !w.dirs.is_live(id)
+        assert w.roots.len() == 0
+    })? }
+}
+
+@target(os: "linux")
+test "overflow forgets ignored debt for a displaced root and its former children" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        std.sys.Fs.create_dir("$p/r")?
+        let r = recovery_attach(mut w, mut c, "$p/r")
+        let next = w.dirs.record(r.slab_id).wd + 1
+        std.sys.Fs.remove("$p/r")?
+        std.sys.Fs.create_dir("$p/r")?
+        assert w.dirs.set_wd(r.slab_id, next)
+        w.overflow(mut c)
+        assert c.overflows.len() == 1
+        assert w.roots.is_empty()
+        assert w.pending_ignored.len() == 0
+        let probe = recovery_attach(mut w, mut c, "$p/r")
+        assert w.dirs.set_wd(probe.slab_id, next)
+        recovery_ignore(mut w, mut c, next)
+        assert w.roots.is_empty()
+        assert !w.dirs.is_live(probe.slab_id)
+        for name in ["gone", "moved"] { std.sys.Fs.create_dir("$p/r/$name")? }
+        let live = recovery_attach(mut w, mut c, "$p/r")
+        let gone = walk_wd(w, 0, "gone")
+        let moved = walk_wd(w, 0, "moved")
+        std.sys.Fs.remove("$p/r/gone")?
+        std.sys.Fs.rename("$p/r/moved", "$p/out")?
+        let old = w.ifd
+        w.overflow(mut c)
+        assert w.ifd >= 0
+        assert w.ifd != old
+        assert w.pending_ignored.len() == 0
+        assert w.count() == 1
+        write_file("$p/out/leak", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+        for wd in [gone, moved] {
+            let id = w.dirs.add(live.slab_id, "probe", 0, wd)
+            let v: Vec<u8> = Vec.new()
+            inotify_event(mut v, wd, IN_CREATE, "new")
+            assert w.ingest(mut c, v) == 1
+            assert has_event(wd_flush(mut c), "$p/r/probe/new", .Create)
+            recovery_ignore(mut w, mut c, wd)
+            assert !w.dirs.is_live(id)
+        }
+    })? }
+}
+
+@target(os: "linux")
+test "handoff verification retires a root replaced before the walk" {
+    provide { NativeWatch } { recovery_case({ mut w, mut c, p =>
+        let dir = "$p/root"
+        std.sys.Fs.create_dir(dir)?
+        let r = recovery_attach(mut w, mut c, dir)
+        let wd = w.dirs.record(r.slab_id).wd
+        let h = std.sys.pal_watch_linux_open()?
+        let good = std.sys.pal_watch_linux_handoff_watch(w.ifd, h.ifd, dir, WATCH_MASK, wd)
+        assert good.kind is .Transferred
+        let g = std.sys.pal_watch_linux_guard_open(h.ifd, h.ep)?
+        let old = (w.ifd, w.ep, w.guard_ep, w.guard_token)
+        w.ifd = h.ifd
+        w.ep = h.ep
+        w.guard_ep = g.fd
+        w.guard_token = g.token
+        let (ifd, ep, guard, token) = old
+        close_guarded_handles(ifd, ep, guard, token, h.ifd, h.ep, g.fd)
+        assert w.dirs.set_wd(r.slab_id, good.wd)
+        std.sys.Fs.rename(dir, "$p/out")?
+        std.sys.Fs.create_dir(dir)?
+        assert rearm_root(mut w, mut c, r, .Overflow, true, true) == 0
+        assert w.roots.is_empty()
+        assert !w.dirs.is_live(r.slab_id)
+        wd_discard(w)
+        write_file("$p/out/leak", .CreateNew)?
+        write_file("$dir/leak", .CreateNew)?
+        assert w.pump(mut c, false)? == 0
+    })? }
+}

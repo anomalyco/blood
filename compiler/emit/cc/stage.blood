@@ -39,20 +39,6 @@ priv fn emit_cc_argv(cc_path: str, cc: CcIdentity, ll_path: str, tmp_obj: str, r
     argv
 }
 
-/// Mirrors [[emit_unit_opt_level]] with `plan_level` (`emit_llvm_options(cc).level`) hoisted onto
-/// the caller thread so `PoolTasks` workers never reach `verify_knob_on`'s non-`shareable`
-/// `EnvRawSys` (`getenv`).
-priv fn emit_unit_opt_level_for(u: EmittedUnit, is_libllvm: bool, plan_level: i32) -> i32 {
-    if !is_libllvm || plan_level <= 0 { return plan_level }
-    if std.text.starts_with(u.name, "const_shard_") { return 0 }
-    if u.name == "stage_ids" { return 0 }
-    if libllvm_level_is_size(plan_level) { return plan_level }
-    if u.name == "entry" { return LIBLLVM_LEVEL_COLD }
-    if std.text.starts_with(u.name, "glue_shard_") { return 1 }
-    if std.text.starts_with(u.name, "shard_") && emit_ir_all_cold(u.ir) { return LIBLLVM_LEVEL_COLD }
-    plan_level
-}
-
 /// Verifies one unit's `bytes_hex` against `u.ir` and computes its tiered opt level
 /// (`(bytes_ok, opt_level)`) without touching non-`shareable` services.
 priv fn emit_stage_scan_unit(u: EmittedUnit, is_libllvm: bool, plan_level: i32) -> (bool, i32) {
@@ -97,6 +83,7 @@ priv fn emit_stage_jobs(
     pgo_use: bool,
     mut pgo_builder: PgoReportBuilder,
     host_pub: Option<str> = .None,
+    stage_root: Option<str> = .None,
 ) -> CcStage needs { std.os.Libc } fails { EmitFault } {
     let n: u64 = plan.units.len()
     let st = CcStage { jobs: [], staged: [], seen: Set.with_capacity<blood.Hash>(n), reused: 0 }
@@ -202,7 +189,13 @@ priv fn emit_stage_jobs(
         }
         let stage_level: i32 = if n > 1u64 { scans[i].1 } else { emit_unit_opt_level(u, cfg.cc) }
         let tmp_ll: str = if write_ll {
-            if !dir_ready { stage_dir = emit_make_stage_dir(objs_dir, pid, nonce)?; dir_ready = true }
+            if !dir_ready {
+                stage_dir = match stage_root {
+                    .Some(d) => emit_make_stage_dir(d, pid, nonce)?
+                    .None => emit_make_stage_dir(objs_dir, pid, nonce)?
+                }
+                dir_ready = true
+            }
             let path = "$stage_dir/${u.bytes_hex}.ll"
             try {
                 if libllvm_level_is_size(stage_level) {
@@ -256,6 +249,23 @@ priv fn emit_finish_stage(stage_dir: str, keep_stage: bool) needs { std.os.Libc 
 priv fn emit_abort_stage_publish(tmps: Vec<str>, from: u64, stage_dir: str, keep_stage: bool) needs { std.os.Libc } {
     for rem: u64 in from..tmps.len() { std.os.unlink_quiet(tmps[rem]) }
     if !keep_stage { std.os.remove_all(stage_dir) ?? () }
+}
+
+/// Rename a staged `.opt.yaml` from `src` to `dst`, returning `0` when the rename succeeded or
+/// when a `CcTrust.Verified` build adopts a racing builder's existing regular file after a
+/// non-`ENOENT` error; otherwise returns the failing rename errno. A missing staged record
+/// (`ENOENT`), an obstructing path, or a symlink never counts. On any rename failure, unlinks
+/// `src` best-effort before returning.
+priv fn emit_rename_remarks(src: str, dst: str, trust: CcTrust) -> i32 needs { std.os.Libc } {
+    let rec_ren: i32 = try { std.os.rename(src, dst)?; 0 } catch {
+        std.os.Errno { code } => code
+    }
+    if rec_ren == 0 { return 0 }
+    std.os.unlink_quiet(src)
+    if trust is .Verified && rec_ren != std.os.ENOENT && emit_regular_file_present(dst, false) {
+        return 0
+    }
+    rec_ren
 }
 
 /// libLLVM options read from `cc`'s flags, so key and object agree: the target's triple or the
@@ -351,11 +361,13 @@ priv fn emit_llvm_options_at(cc: CcIdentity, forced: Option<i32>) -> ObjOptions 
     let is_x86_64 = spec_opt is .Some(s) && s.arch() is .X86_64
     let is_arm64 = spec_opt is .Some(s) && s.arch() is .Aarch64
     let is_wasm = spec_opt is .Some(s) && s.arch() is .Wasm32
-    // An Apple device archive must run on every arm64 device of its platform; the simulator,
-    // Mac Catalyst and macOS run on the Mac's Apple Silicon floor.
+    // Every Apple arm64 device ships at least the A7 (ARMv8-A + AES/PMULL/SHA-2) floor, matching
+    // Clang's default and `simd_isa_for` (`NeonCrypto`) so LTO keeps crypto features after
+    // inlining; simulators, Mac Catalyst and macOS run on the Mac's Apple Silicon floor.
     let default_cpu: str = match spec_opt {
         .Some(s) if s.arch() is .X86_64 => "x86-64",
         .Some(s) if compiler.apple_os_runs_on_mac(s.profile().os) => "apple-m1",
+        .Some(s) if s.profile().is_apple_arm64() => "apple-a7",
         _ => "generic",
     }
     let cpu: str = default_cpu.clone()
@@ -504,10 +516,19 @@ priv fn compile_objects_backed(
     keep_stage: bool,
     backing_objs: Option<str>,
     host_publish: HostPublish = .FromConfig,
+    stage_root: Option<str> = .None,
 ) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
     let started = std.rt.monotonic_ns()
     let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
     defer std.os.DirFd.close_quiet(move objs_fd)
+    let stage_parent = match stage_root {
+        .Some(root) => {
+            let root_fd: std.os.DirFd = emit_ensure_real_dir(root)?
+            std.os.DirFd.close_quiet(move root_fd)
+            root.clone()
+        }
+        .None => objs_dir.clone()
+    }
     let norm_objs = emit_trim_slash(objs_dir)
     let host_cache: Option<str> = match cfg.host_cache {
         Option.Some { value: dir } => emit_host_cache_guard(dir, norm_objs)
@@ -539,7 +560,7 @@ priv fn compile_objects_backed(
     }
     let pid: i32 = std.os.current_pid().to_i32()
     let nonce: u64 = std.rt.temp_nonce(pid, "cc")
-    let stage_dir = "$objs_dir/tmp-${pid.to_i64()}-$nonce"
+    let stage_dir = "$stage_parent/tmp-${pid.to_i64()}-$nonce"
     let in_process = cfg.cc.backend is CcBackend.LibLlvm && !cfg.remarks
     // One driver and resolved target for both the preflight check and the compile batch: the
     // identity's own target picks it once, and a target naming no supported machine keeps the
@@ -558,7 +579,7 @@ priv fn compile_objects_backed(
     let pgo_builder = PgoReportBuilder.new()
     let st = emit_stage_jobs(
         plan, cfg, objs_dir, pid, nonce, mut stage_dir, host_cache, backing_guard,
-        keep_stage || !in_process, pgo_use, mut pgo_builder, host_pub,
+        keep_stage || !in_process, pgo_use, mut pgo_builder, host_pub, stage_root,
     )?
     let total = st.jobs.len()
     blood.drive_core.test_phase_trace("clang_stage jobs=$total reused=${st.reused}", started)
@@ -685,18 +706,17 @@ priv fn compile_objects_backed(
             fail EmitFault.CcFailed { at: job.label.clone(), exit: if code != 0 { code } else { 1u32 }, stderr: decorated }
         }
     }
+    // Only a verified compiler identity may adopt a concurrent builder's existing output or
+    // differing PGO note; unverified builds bypass caching and must fail closed instead.
+    let trust_verified = cfg.cc.trust is .Verified
     for k: u64 in 0..total {
         let job = st.jobs[order[k]]
         if job.remarks is Option.Some { value: yaml } {
-            let rec_ren: i32 = try { std.os.rename("$stage_dir/$k.opt.yaml", yaml)?; 0 } catch { std.os.Errno { code } => code }
+            let yaml_src = "$stage_dir/$k.opt.yaml"
+            let rec_ren = emit_rename_remarks(yaml_src, yaml, cfg.cc.trust)
             if rec_ren != 0 {
-                std.os.unlink_quiet("$stage_dir/$k.opt.yaml")
-                // A racing builder may already have published this content-addressed record; a
-                // missing staged record (`ENOENT`), an obstructing path, or a symlink never counts.
-                if rec_ren == std.os.ENOENT || !emit_regular_file_present(yaml, false) {
-                    emit_abort_stage_publish(tmps, k, stage_dir, keep_stage)
-                    fail EmitFault.Io { op: .Rename, code: rec_ren, path: "$stage_dir/$k.opt.yaml -> $yaml" }
-                }
+                emit_abort_stage_publish(tmps, k, stage_dir, keep_stage)
+                fail EmitFault.Io { op: .Rename, code: rec_ren, path: "$yaml_src -> $yaml" }
             }
         }
         let pgo_pk: blood.Hash = blood.zero_hash()
@@ -743,7 +763,13 @@ priv fn compile_objects_backed(
         if pgo_use {
             match emit_pgo_note_write_verified(pgo_local_note, pgo_frame.view_of(), pgo_pk) {
                 .Ok(.None) => ()
-                .Ok(.Some((winner_note, _))) => pgo_note = winner_note
+                .Ok(.Some((winner_note, _))) => {
+                    if !trust_verified {
+                        emit_abort_stage_publish(tmps, k, stage_dir, keep_stage)
+                        fail EmitFault.Io { op: .Write, code: std.os.EEXIST, path: pgo_local_note }
+                    }
+                    pgo_note = winner_note
+                }
                 .Err(code) => {
                     emit_abort_stage_publish(tmps, k, stage_dir, keep_stage)
                     fail EmitFault.Io { op: .Write, code, path: pgo_local_note }
@@ -756,7 +782,7 @@ priv fn compile_objects_backed(
         if ren != 0 {
             std.os.unlink_quiet(tmps[k])
             let fault: Option<EmitFault> = try {
-                if emit_obj_present(job.obj)? { .None }
+                if trust_verified && emit_obj_present(job.obj)? { .None }
                 else {
                     let path = "${tmps[k]} -> ${job.obj}"
                     .Some(EmitFault.Io { op: .Rename, code: ren, path })

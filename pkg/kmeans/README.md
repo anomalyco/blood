@@ -74,6 +74,6 @@ follow the crate's `KMeansConfig::default()`.
 | NaN / infinite input, overflow | panic in `partial_cmp().unwrap()` or garbage | `Error.NonFinite` / `Error.Overflow` |
 | Progress callbacks | `init_done`, `iteration_done` | `Model.history` (one distance sum per iteration) and `Stop.Never` |
 
-`kmeans.oracle` (`oracle_ref_tests.blood`, test-only, not part of the published `kmeans` API) is an
-independent double-double reference; `kmeans.oracle.run(seed, count)` runs the seeded property
-cases the tests use.
+`oracle_ref_tests.blood` (test-only, not part of the published `kmeans` API) checks seeded fits,
+extreme scales, and SIMD/packing boundaries against an independent compensated-summation scalar
+reference via `blood test pkg/kmeans/`.

@@ -68,6 +68,10 @@ die() {
     exit 2
 }
 
+phase() {
+    printf '  [%s] %-10s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$2"
+}
+
 cleanup() {
     status=$?
     if [ -n "$work" ] && [ -d "$work" ]; then
@@ -289,9 +293,11 @@ version_file=$root/compiler/ir/version.blood
 for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
     [ -f "$root/$f" ] || die "missing $f"
 done
-for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh; do
+for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh tools/release-tarball-lib.sh; do
     [ -f "$root/$f" ] || die "missing $f"
 done
+rt_prog=build-linux-compiler-release
+. "$root/tools/release-tarball-lib.sh"
 
 version_part() { # MAJOR|MINOR|PATCH
     awk -v part="$1" '
@@ -428,19 +434,7 @@ use_lld=0
 lld=
 if [ "$release_lto" = thin ] || [ "$cross" = 1 ]; then
     use_lld=1
-    if command -v "ld.lld-$clang_major" >/dev/null 2>&1; then
-        lld=$(command -v "ld.lld-$clang_major")
-    elif command -v ld.lld >/dev/null 2>&1; then
-        lld=$(command -v ld.lld)
-    else
-        need ld.lld "install lld"
-    fi
-    case $lld in
-        /*) ;;
-        *) lld=$(CDPATH='' cd "$(dirname "$lld")" && pwd)/$(basename "$lld") ;;
-    esac
-    [ -x "$lld" ] || die "ld.lld is not executable: $lld"
-    lld_version=$("$lld" --version 2>/dev/null | head -n 1 || true)
+    rt_resolve_lld "$clang" "$clang_major"
 else
     need ld.bfd "install GNU binutils"
 fi
@@ -500,6 +494,7 @@ mkdir -p "$work/bin" "$work/cc" "$work/logs" "$work/logs/cc-flags" "$work/home" 
 
 # Stage only the compiler bootstrap closure so unrelated pkg/* or apps/* changes cannot break
 # the pinned seed build. blood-dev and release docs are copied from $root below.
+phase stage 'stage bootstrap workspace and compiler wrapper'
 sh "$root/tools/stage-bootstrap-ws.sh" "$work/src" "$root" || die "cannot stage bootstrap workspace"
 
 compat_src=$root/tools/linux-glibc228-compat.c
@@ -514,35 +509,7 @@ fi
 isa_obj=
 isa_lds=
 if [ "$use_lld" = 1 ] && [ "$cross" = 0 ]; then
-    # ld.lld ignores -z x86-64-v3 and drops GNU_PROPERTY_X86_ISA_1_NEEDED from input
-    # .note.gnu.property sections. Place the note in a custom input section and map it into the
-    # output .note.gnu.property via INSERT AFTER so ld.lld emits both PT_GNU_PROPERTY and PT_NOTE.
-    isa_src=$work/cc/isa-x86-64-v3.S
-    isa_obj=$work/cc/isa-x86-64-v3.o
-    isa_lds=$work/cc/isa-x86-64-v3.lds
-    cat > "$isa_src" <<'ISA_ASM' || die "cannot write x86-64-v3 property note assembly"
-.section .note.blood.isa,"a",@note
-.p2align 3
-.long 4          /* n_namesz: "GNU\0" */
-.long 16         /* n_descsz: one 8-byte-padded GNU property */
-.long 5          /* NT_GNU_PROPERTY_TYPE_0 */
-.asciz "GNU"
-.long 0xc0008002 /* GNU_PROPERTY_X86_ISA_1_NEEDED */
-.long 4          /* pr_datasz */
-.long 0x4        /* GNU_PROPERTY_X86_ISA_1_V3 */
-.long 0          /* 8-byte alignment padding */
-.section .note.GNU-stack,"",@progbits
-ISA_ASM
-    if ! "$clang" --target=x86_64-unknown-linux-gnu -c "$isa_src" -o "$isa_obj" \
-        > "$work/logs/isa-note-build.log" 2>&1; then
-        cat "$work/logs/isa-note-build.log" >&2
-        die "cannot assemble x86-64-v3 GNU property note"
-    fi
-    cat > "$isa_lds" <<'ISA_LDS' || die "cannot write x86-64-v3 property note linker script"
-SECTIONS {
-  .note.gnu.property : ALIGN(8) { KEEP(*(.note.blood.isa)) }
-} INSERT AFTER .note.ABI-tag;
-ISA_LDS
+    rt_build_x86_64_v3_isa_note "$clang" "$work/cc" "$work/logs/isa-note-build.log"
 fi
 
 export BLOOD_RELEASE_CLANG=$clang BLOOD_RELEASE_SYSROOT=$sysroot BLOOD_RELEASE_COMPAT=$compat_obj
@@ -664,10 +631,13 @@ exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" -fuse-ld=bfd \
   "$@" -Wl,-z,nopack-relative-relocs "$compat" -ldl -lpthread
 WRAPPER
 chmod 0755 "$wrapper"
+if [ "$use_lld" = 1 ]; then
+    # Expose the pinned ld.lld beside $work/cc/clang so Blood's sibling probe and link proof see it.
+    ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
+fi
 
-unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
+unset BLOOD_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU BLOOD_STD_STORE BLOOD_OBJ_CACHE BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS 2>/dev/null || true
 unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
-unset B2_LTO B2_NO_LTO B2_PGO_GENERATE B2_PGO_USE B2_RELEASE_CC B2_DIRECT_LD 2>/dev/null || true
 unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
 unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
 export HOME="$work/home" TMPDIR="$work/tmp"
@@ -712,7 +682,7 @@ if [ "$cross" = 1 ]; then
 fi
 printf '  jobs       %s\n' "$jobs"
 
-printf '%s\n' "  probe      wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
+phase probe "wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { return 0; }' > "$work/tmp/probe.c"
 : > "$work/logs/preflight.log"
 if ! "$wrapper" -v >> "$work/logs/preflight.log" 2>&1 || \
@@ -768,23 +738,26 @@ else
     fi
 fi
 run_target "$work/tmp/probe" >/dev/null 2>&1 || die "the sysroot probe binary does not run"
+check_probe_no_relr() {
+    readelf -d "$1" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on $2"
+    ! grep -q '(RELR)' "$work/tmp/probe.dyn" || die "$2 carries DT_RELR"
+    readelf -V "$1" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on $2"
+    ! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver" || die "$2 carries GLIBC_ABI_DT_RELR"
+}
+check_sysroot_probe_elf() {
+    if [ "$cross" = 0 ]; then
+        readelf -n "$work/tmp/probe" > "$work/tmp/probe.notes" 2>/dev/null || die "readelf -n failed on sysroot probe binary"
+        grep -q 'x86-64-v3' "$work/tmp/probe.notes" || die "sysroot probe binary does not declare x86-64-v3"
+    fi
+    check_probe_no_relr "$work/tmp/probe" "sysroot probe binary"
+}
 if [ "$cross" = 1 ]; then
     "$qemu_arm" -L "$sysroot" "$work/tmp/probe" >/dev/null 2>&1 ||
         die "the sysroot probe binary does not run against the AlmaLinux 8 sysroot"
     file -b "$work/tmp/probe" | grep -q 'ARM aarch64' ||
         die "sysroot probe binary is not ARM aarch64"
-else
-    readelf -n "$work/tmp/probe" > "$work/tmp/probe.notes" 2>/dev/null || :
-    grep -q 'x86-64-v3' "$work/tmp/probe.notes" || die "sysroot probe binary does not declare x86-64-v3"
 fi
-readelf -d "$work/tmp/probe" > "$work/tmp/probe.dyn" 2>/dev/null || :
-if grep -q '(RELR)' "$work/tmp/probe.dyn"; then
-    die "sysroot probe binary carries DT_RELR"
-fi
-readelf -V "$work/tmp/probe" > "$work/tmp/probe.ver" 2>/dev/null || :
-if grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver"; then
-    die "sysroot probe binary carries GLIBC_ABI_DT_RELR"
-fi
+check_sysroot_probe_elf
 printf '%s\n' 'extern int posix_spawn_file_actions_addchdir_np(void *, const char *);' \
     'int blood_probe_so(void) { return posix_spawn_file_actions_addchdir_np(0, "/") != 0; }' > "$work/tmp/probe_so.c"
 if ! "$wrapper" -shared -fPIC -Wl,-soname,libprobe.so -Wl,-Bsymbolic -Wl,-z,defs -Wl,-z,noexecstack \
@@ -793,10 +766,7 @@ if ! "$wrapper" -shared -fPIC -Wl,-soname,libprobe.so -Wl,-Bsymbolic -Wl,-z,defs
     die "sysroot shared-library probe link failed (log: $work/logs/preflight.log)"
 fi
 [ "$cross" = 0 ] || file -b "$work/tmp/probe.so" | grep -q 'ARM aarch64' || die "sysroot shared-library probe is not ARM aarch64"
-readelf -d "$work/tmp/probe.so" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on sysroot shared-library probe"
-! grep -q '(RELR)' "$work/tmp/probe.dyn" || die "sysroot shared-library probe carries DT_RELR"
-readelf -V "$work/tmp/probe.so" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on sysroot shared-library probe"
-! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver" || die "sysroot shared-library probe carries GLIBC_ABI_DT_RELR"
+check_probe_no_relr "$work/tmp/probe.so" "sysroot shared-library probe"
 readelf -Ws "$work/tmp/probe.so" > "$work/tmp/probe.syms" 2>/dev/null || die "readelf -Ws failed on sysroot shared-library probe"
 ! grep -q 'UND.*posix_spawn_file_actions_addchdir_np' "$work/tmp/probe.syms" || die "sysroot shared-library probe left posix_spawn_file_actions_addchdir_np unwrapped"
 rm -rf "$work/tmp/probe" "$work/tmp/probe-in" "$work/tmp/probe-gen" "$work/tmp/probe.c" "$work/tmp/probe_so.c" "$work/tmp/probe.so" "$work/tmp/probe.profdata" "$work/tmp/probe-profraw" "$work/tmp/probe.notes" "$work/tmp/probe.dyn" "$work/tmp/probe.ver" "$work/tmp/probe.syms"
@@ -830,7 +800,7 @@ if [ "$release_pgo" = 1 ] && [ -n "$profdata_in" ]; then
 elif [ "$release_pgo" = 1 ]; then
     rm -rf "$work/profraw" "$work/train-db" "$work/blood.profdata" "$work/bin/blood-pgo-gen"
     mkdir -p "$work/profraw" || die "cannot create PGO profraw directory"
-    printf '%s\n' '  pgo-gen    seed builds instrumented Release blood.drive.main'
+    phase pgo-gen 'seed builds instrumented Release blood.drive.main'
     if ! run_seed_build "$work/logs/pgo-gen-build.log" "$work/bin/blood-pgo-gen" gen "$work/profraw"; then
         tail -n 40 "$work/logs/pgo-gen-build.log" >&2
         die "seed PGO-generate blood build failed (log: $work/logs/pgo-gen-build.log)"
@@ -840,7 +810,7 @@ elif [ "$release_pgo" = 1 ]; then
         [ -e "$work/logs/cc-flags/lto-thin" ] || die "BLOOD_LTO=thin did not reach the compiler wrapper during PGO-generate"
     fi
 
-    printf '%s\n' '  pgo-train  blood-pgo-gen check/show/map/lint/emit-ir/test/lsp on staged workspace'
+    phase pgo-train 'blood-pgo-gen check/show/map/lint/emit-ir/test/lsp on staged workspace'
     # Note: POSIX sh ignores `set -e` inside an `if ! ( ... )` condition, so every
     # step exits explicitly on failure via `|| exit $?`.
     if ! (
@@ -885,6 +855,7 @@ elif [ "$release_pgo" = 1 ]; then
     profraw_count=$(find "$work/profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
     [ "$profraw_count" -ge 1 ] || die "PGO training produced no non-empty .profraw files in $work/profraw"
 
+    phase pgo-merge 'llvm-profdata merge'
     if ! "$llvm_profdata" merge -o "$work/blood.profdata" "$work/profraw"/*.profraw > "$work/logs/pgo-merge.log" 2>&1; then
         cat "$work/logs/pgo-merge.log" >&2
         die "llvm-profdata merge failed (log: $work/logs/pgo-merge.log)"
@@ -920,7 +891,7 @@ if [ "$release_pgo" = 1 ]; then
         fi
     fi
 
-    printf '%s\n' '  build      seed builds PGO-optimized Release blood.drive.main'
+    phase build 'seed builds PGO-optimized Release blood.drive.main'
     if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/blood" use "$work/blood.profdata"; then
         tail -n 40 "$work/logs/compiler-build.log" >&2
         die "seed PGO-use blood build failed (log: $work/logs/compiler-build.log)"
@@ -932,7 +903,7 @@ if [ "$release_pgo" = 1 ]; then
     chmod -R u+rwX "$work/train-db" "$work/profraw" 2>/dev/null || :
     rm -rf "$work/bin/blood-pgo-gen" "$work/train-db" "$work/profraw" "$work/blood.profdata" "$work/tmp/pgo-train-ir" "$work/home/.cache/blood/toolchain/pgo"
 else
-    printf '%s\n' '  build      seed builds Release blood.drive.main'
+    phase build 'seed builds Release blood.drive.main'
     if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/blood" off ""; then
         tail -n 40 "$work/logs/compiler-build.log" >&2
         die "seed blood build failed (log: $work/logs/compiler-build.log)"
@@ -995,7 +966,7 @@ case $stripped_first in
 esac
 
 # The K2 seal binds the image. Strip first, then seal with the bytes in the archive.
-printf '%s\n' '  std-store  new compiler builds the sealed standard-library store'
+phase std-store 'new compiler builds the sealed standard-library store'
 if ! run_target "$stage/blood" build --std-store "$stage/std-store" > "$work/logs/std-store.log" 2>&1; then
     tail -n 40 "$work/logs/std-store.log" >&2
     die "blood build --std-store failed (log: $work/logs/std-store.log)"
@@ -1013,7 +984,7 @@ cp -R "$root/std" "$bdev_src/std" || die "cannot stage std for blood-dev"
 cp -R "$root/pkg/binfmt" "$root/pkg/tar" "$bdev_src/pkg/" || die "cannot stage blood-dev dependencies"
 cp -R "$root/apps/bdev" "$bdev_src/apps/bdev" || die "cannot stage apps/bdev"
 printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.blood"
-printf '%s\n' '  blood-dev  new compiler builds Release bdev.main'
+phase blood-dev 'new compiler builds Release bdev.main'
 if [ "$cross" = 1 ] && [ -n "$host_blood" ]; then
     if ! (cd "$bdev_src" && "$host_blood" --db "$work/bdev-db" build --target "$target_triple" bdev.main -o "$work/bin/blood-dev") > "$work/logs/bdev-build.log" 2>&1; then
         tail -n 40 "$work/logs/bdev-build.log" >&2
@@ -1048,7 +1019,7 @@ gate_bdev=$stage/blood-dev
 share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
     if [ -n "$host_blood" ]; then
-        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging and release-check'
+        phase blood-dev 'host compiler builds native host blood-dev for share staging and release-check'
         if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
             tail -n 40 "$work/logs/host-bdev-build.log" >&2
             die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
@@ -1083,7 +1054,7 @@ if [ -n "$meta_out" ]; then
     set -- "$@" --upgrade-out "$meta_out/UPGRADE.md" --diff-out "$meta_out/api-diff.txt" \
         --sigs-tar-out "$meta_out/api-sigs.tar.gz"
 fi
-printf '%s\n' '  share      tools/stage-compiler-share.sh --stage'
+phase share 'tools/stage-compiler-share.sh --stage'
 if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
     BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
     sh "$root/tools/stage-compiler-share.sh" "$@" > "$work/logs/share.log" 2>&1; then
@@ -1093,6 +1064,7 @@ fi
 
 archive_name="blood-$version-$target.tar.gz"
 archive_tmp=$work/$archive_name
+phase package "tar + gzip $archive_name"
 find "$stage" -exec touch -h -d "@$epoch" {} + ||
     die "cannot normalize archive timestamps"
 tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --format=posix \
@@ -1103,7 +1075,7 @@ gzip -n -9 -c "$work/archive.tar" > "$archive_tmp" || die "gzip failed on the re
 rm -f "$work/archive.tar"
 
 if [ "$cross" = 1 ]; then
-    printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
+    phase gate "blood-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
     if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
         BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
         "$gate_bdev" release-check --strict --name blood --target "$target" \
@@ -1112,7 +1084,7 @@ if [ "$cross" = 1 ]; then
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
     fi
 else
-    printf '%s\n' "  gate       blood-dev release-check --strict --max-glibc $max_glibc"
+    phase gate "blood-dev release-check --strict --max-glibc $max_glibc"
     if ! "$gate_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
@@ -1134,7 +1106,7 @@ archive_sha=$(sha256_file "$out/$archive_name")
 printf '%s  %s\n' "$archive_sha" "$archive_name" > "$out/SHA256SUMS.txt.tmp" &&
     mv "$out/SHA256SUMS.txt.tmp" "$out/SHA256SUMS.txt" || die "cannot write $out/SHA256SUMS.txt"
 
-printf '%s\n' '  smoke      extracted archive blood and blood-dev'
+phase smoke 'extracted archive blood and blood-dev'
 if [ "$cross" = 1 ]; then
     smoke_dir=$work/smoke
     mkdir -p "$smoke_dir" || die "cannot create cross smoke directory"
@@ -1176,6 +1148,7 @@ else
     cat "$work/logs/package-smoke.log"
 fi
 
+phase 'done' "blood $version $target"
 printf '\nbuild-linux-compiler-release: blood %s %s is ready\n' "$version" "$target"
 printf '  archive    %s\n' "$out/$archive_name"
 printf '  sha256     %s\n' "$archive_sha"

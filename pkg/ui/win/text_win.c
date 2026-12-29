@@ -2208,6 +2208,91 @@ void ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1) {
     if (y1 > t->ct_dirty_y1) t->ct_dirty_y1 = y1;
 }
 
+bool ui_text_query_cleartype_params(const UiText *t, void *hmonitor, UiClearTypeParams *out) {
+    if (!out) return false;
+    *out = (UiClearTypeParams){
+        .gamma = 1.8f,
+        .enhanced_contrast = 0.5f,
+        .grayscale_enhanced_contrast = 1.0f,
+        .cleartype_level = 1.0f,
+        .bgr = false,
+        .flat = false,
+    };
+    if (!t || !t->factory) return false;
+
+    IDWriteRenderingParams *rp = NULL;
+    HRESULT hr = E_FAIL;
+    if (hmonitor) {
+        hr = t->factory->lpVtbl->CreateMonitorRenderingParams(t->factory, (HMONITOR)hmonitor, &rp);
+    }
+    if (FAILED(hr) || !rp) {
+        rp = NULL;
+        hr = t->factory->lpVtbl->CreateRenderingParams(t->factory, &rp);
+    }
+    if (FAILED(hr) || !rp) return false;
+
+    FLOAT gamma = rp->lpVtbl->GetGamma(rp);
+    FLOAT ec = rp->lpVtbl->GetEnhancedContrast(rp);
+    FLOAT gray_ec = 1.0f;
+    FLOAT ctl = rp->lpVtbl->GetClearTypeLevel(rp);
+    DWRITE_PIXEL_GEOMETRY geom = rp->lpVtbl->GetPixelGeometry(rp);
+
+    if (t->slots[0].set && t->slots[0].face) {
+        UINT16 gid = 0u;
+        FLOAT adv = 0.0f;
+        DWRITE_GLYPH_OFFSET off = { 0.0f, 0.0f };
+        DWRITE_GLYPH_RUN gr = {
+            .fontFace = t->slots[0].face,
+            .fontEmSize = 13.0f,
+            .glyphCount = 1u,
+            .glyphIndices = &gid,
+            .glyphAdvances = &adv,
+            .glyphOffsets = &off,
+            .isSideways = FALSE,
+            .bidiLevel = 0u,
+        };
+        IDWriteGlyphRunAnalysis *ga = NULL;
+        if (SUCCEEDED(t->factory->lpVtbl->CreateGlyphRunAnalysis(
+                t->factory, &gr, NULL,
+                DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                DWRITE_MEASURING_MODE_NATURAL,
+                DWRITE_GRID_FIT_MODE_ENABLED,
+                DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+                0.0f, 0.0f, &ga)) && ga) {
+            FLOAT bg = gamma, bec = ec, bctl = ctl;
+            if (SUCCEEDED(ga->lpVtbl->GetAlphaBlendParams(ga, rp, &bg, &bec, &bctl))) {
+                gamma = bg;
+                ec = bec;
+                ctl = bctl;
+            }
+            DW_RELEASE(ga);
+        }
+        IDWriteGlyphRunAnalysis *ga_gray = NULL;
+        if (SUCCEEDED(t->factory->lpVtbl->CreateGlyphRunAnalysis(
+                t->factory, &gr, NULL,
+                DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                DWRITE_MEASURING_MODE_NATURAL,
+                DWRITE_GRID_FIT_MODE_ENABLED,
+                DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                0.0f, 0.0f, &ga_gray)) && ga_gray) {
+            FLOAT gbg = gamma, gbec = gray_ec, gbctl = 0.0f;
+            if (SUCCEEDED(ga_gray->lpVtbl->GetAlphaBlendParams(ga_gray, rp, &gbg, &gbec, &gbctl))) {
+                gray_ec = gbec;
+            }
+            DW_RELEASE(ga_gray);
+        }
+    }
+    DW_RELEASE(rp);
+
+    out->gamma = (isfinite(gamma) && gamma > 0.0f) ? gamma : 1.8f;
+    out->enhanced_contrast = (isfinite(ec) && ec >= 0.0f) ? ec : 0.0f;
+    out->grayscale_enhanced_contrast = (isfinite(gray_ec) && gray_ec >= 0.0f) ? gray_ec : 1.0f;
+    out->cleartype_level = isfinite(ctl) ? fminf(fmaxf(ctl, 0.0f), 1.0f) : 1.0f;
+    out->bgr = (geom == DWRITE_PIXEL_GEOMETRY_BGR);
+    out->flat = (geom == DWRITE_PIXEL_GEOMETRY_FLAT);
+    return true;
+}
+
 void ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap) {
     if (!t) return;
     t->ct_mask = bits;

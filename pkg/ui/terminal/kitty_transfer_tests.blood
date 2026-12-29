@@ -235,30 +235,92 @@ test "load_kitty_transfer TempFile validates root, marker, traversal, symlinks, 
     }
 }
 
-priv fn ktt_create_shm(name: str, payload: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
-    let script: str = "import sys\nfrom multiprocessing import shared_memory, resource_tracker\npy_name, data = sys.argv[1].lstrip('/'), sys.argv[2].encode('ascii')\ntry:\n    old = shared_memory.SharedMemory(name=py_name, create=False)\n    old.close()\n    old.unlink()\nexcept FileNotFoundError:\n    pass\ntry:\n    s = shared_memory.SharedMemory(name=py_name, create=True, size=len(data), track=False)\nexcept TypeError:\n    s = shared_memory.SharedMemory(name=py_name, create=True, size=len(data))\n    resource_tracker.unregister(s._name, 'shared_memory')\ns.buf[:len(data)] = data\ns.close()\n"
-    let cmd = std.sys.command("python3")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
-    std.sys.arg(mut cmd, name)
-    std.sys.arg(mut cmd, payload)
-    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
-    out.status is std.sys.Exit.Code { code: 0 }
+/// Test-local POSIX shared-memory bindings (no `std` API creates named `shm_open` objects).
+/// Kept separate from `kitty_transfer.c` so production builds export no test-only symbol and the
+/// fixture passes `name` to `shm_open` independently of the reader's name validation.
+priv extern service KttShmSys {
+    @target(os = "linux")
+    priv fn shm_open_linux(name: std.ffi.CStr, oflag: i32, mode: u32) -> i32 fails { std.os.Errno } = "shm_open"
+    // Darwin declares `shm_open(const char *, int, ...)` as variadic; `...mode` passes `mode_t`
+    // on the stack on macOS arm64.
+    @target(os = "macos")
+    priv fn shm_open_macos(name: std.ffi.CStr, oflag: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "shm_open"
+    @target(os = "linux", os = "macos")
+    priv fn shm_unlink(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "shm_unlink"
+    @target(os = "linux", os = "macos")
+    priv fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap"
+    @target(os = "linux", os = "macos")
+    priv fn memcpy(dst: u64, src: [u8]) -> u64 = "memcpy"
+    @target(os = "linux", os = "macos")
+    priv fn munmap(addr: u64, bytes: u64) -> i32 = "munmap"
 }
 
-priv fn ktt_create_shm_raw(name: str, payload: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
-    let script: str = "import _posixshmem, mmap, os, sys\nname, data = sys.argv[1], sys.argv[2].encode('ascii')\ntry:\n    _posixshmem.shm_unlink(name)\nexcept FileNotFoundError:\n    pass\nfd = _posixshmem.shm_open(name, os.O_RDWR | os.O_CREAT, 0o600)\ntry:\n    os.ftruncate(fd, len(data))\n    mm = mmap.mmap(fd, len(data))\n    try:\n        mm[:len(data)] = data\n    finally:\n        mm.close()\nfinally:\n    os.close(fd)\n"
-    let cmd = std.sys.command("python3")
-    std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, script)
-    std.sys.arg(mut cmd, name)
-    std.sys.arg(mut cmd, payload)
-    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
-    out.status is std.sys.Exit.Code { code: 0 }
+priv const KTT_SHM_MODE: u32 = 384u32 // 0o600
+priv const KTT_PROT_RW: i32 = 3i32    // PROT_READ | PROT_WRITE (Linux & macOS)
+priv const KTT_MAP_SHARED: i32 = 1i32 // MAP_SHARED (Linux & macOS)
+
+priv fn ktt_shm_open(cname: std.ffi.CStr) -> i32 needs { KttShmSys } {
+    if std.os.target_os() >= 2u8 {
+        return -1i32
+    }
+    let base: i32 = std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL
+    let is_linux: bool = std.os.target_os() == 0u8
+    // macOS XNU rejects `O_CLOEXEC` in `shm_open` with `EINVAL`; apply `FD_CLOEXEC` via `fcntl`.
+    let flags: i32 = if is_linux { base | std.os.O_CLOEXEC } else { base }
+    loop {
+        let res: Result<i32, std.os.Errno> = if is_linux {
+            try KttShmSys.shm_open_linux(cname, flags, KTT_SHM_MODE)
+        } else {
+            try KttShmSys.shm_open_macos(cname, flags, KTT_SHM_MODE)
+        }
+        match res {
+            .Ok(fd) => return fd,
+            .Err(std.os.Errno { code }) => {
+                if code != std.os.EINTR { return -1i32 }
+            },
+        }
+    }
+}
+
+priv fn ktt_create_shm(name: str, payload: str) -> bool needs { KttShmSys, std.os.Libc } {
+    if std.os.target_os() >= 2u8 {
+        return false
+    }
+    let pb: [u8] = payload
+    let len: u64 = pb.len()
+    provide { std.mem.Arena } {
+        let .Ok(cname) = (try std.ffi.CStr.from_str(name)) else { return false }
+        let _ = try KttShmSys.shm_unlink(cname)
+        let raw: i32 = ktt_shm_open(cname)
+        if raw < 0i32 {
+            return false
+        }
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let _ = try std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFD, std.os.FD_CLOEXEC)
+        let ok: bool = if len == 0u64 {
+            true
+        } else if (try std.os.ftruncate(mut fd, len)) is .Err {
+            false
+        } else {
+            // Use `mmap` because macOS XNU rejects `write`/`pwrite` on `shm_open` descriptors.
+            let addr: u64 = KttShmSys.mmap(0u64, len, KTT_PROT_RW, KTT_MAP_SHARED, fd.borrow().raw_fd(), 0u64)
+            if addr == 0u64 || addr == std.u64.MAX {
+                false
+            } else {
+                let _ = KttShmSys.memcpy(addr, pb)
+                KttShmSys.munmap(addr, len) == 0i32
+            }
+        }
+        let _ = try std.os.close(move fd)
+        if !ok {
+            let _ = try KttShmSys.shm_unlink(cname)
+        }
+        ok
+    }
 }
 
 test "load_kitty_transfer SharedMem validates names, reads with offset/size, and unlinks" {
-    provide { KittyTransferSys, std.sys.SystemProcess, std.sys.FsSys, std.sys.SystemFs } {
+    provide { KittyTransferSys, KttShmSys, std.os.Libc, std.sys.FsSys, std.sys.SystemFs } {
         let lim: KittyTransferLimits = KittyTransferLimits {
             allow_file: false,
             allow_temp_file: false,
@@ -287,20 +349,20 @@ test "load_kitty_transfer SharedMem validates names, reads with offset/size, and
 
         let pid: u32 = std.os.current_pid()
         let name_a: str = "/b2kt-$pid-a"
-        assert ktt_create_shm(name_a, "hello-kitty-shm")?
+        assert ktt_create_shm(name_a, "hello-kitty-shm")
         // Explicit `size` avoids macOS rounding `shm_open` `st_size` up to the VM page size.
         assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_a, 0u64, 15u64, 65_536u64), lim), b"hello-kitty-shm")
         // Second read observes the immediate `shm_unlink`.
         assert load_kitty_transfer(ktt_req(.SharedMem, name_a, 0u64, 15u64, 65_536u64), lim) is .Err(.NotFound)
 
         let name_b: str = "/b2kt-$pid-b"
-        assert ktt_create_shm(name_b, "0123456789abcdef")?
+        assert ktt_create_shm(name_b, "0123456789abcdef")
         assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_b, 4u64, 6u64, 65_536u64), lim), b"456789")
         assert load_kitty_transfer(ktt_req(.SharedMem, name_b, 0u64, 6u64, 65_536u64), lim) is .Err(.NotFound)
 
         // Whole-object read (`size == 0`) with generous cap handles macOS page-size rounding.
         let name_c: str = "/b2kt-$pid-c"
-        assert ktt_create_shm(name_c, "rawshm")?
+        assert ktt_create_shm(name_c, "rawshm")
         let whole = load_kitty_transfer(ktt_req(.SharedMem, name_c, 0u64, 0u64, 65_536u64), lim)
         let whole_ok: bool = match whole {
             .Ok(v) => v.len() >= 6u64 && std.bytes.eq(v.view_of()[0..6], b"rawshm"),
@@ -311,13 +373,13 @@ test "load_kitty_transfer SharedMem validates names, reads with offset/size, and
 
         // Optional leading slash: a bare shm name is accepted and opened verbatim.
         let name_d: str = "b2kt-$pid-d"
-        assert ktt_create_shm_raw(name_d, "noslash")?
+        assert ktt_create_shm(name_d, "noslash")
         assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_d, 0u64, 7u64, 65_536u64), lim), b"noslash")
         assert load_kitty_transfer(ktt_req(.SharedMem, name_d, 0u64, 7u64, 65_536u64), lim) is .Err(.NotFound)
 
         // Rejected range/size requests must not unlink the peer's shm object; the valid read does.
         let name_e: str = "/b2kt-$pid-e"
-        assert ktt_create_shm(name_e, "persist-on-reject")?
+        assert ktt_create_shm(name_e, "persist-on-reject")
         assert load_kitty_transfer(ktt_req(.SharedMem, name_e, 0u64, 17u64, 4u64), lim) is .Err(.TooLarge)
         assert load_kitty_transfer(ktt_req(.SharedMem, name_e, 0u64, 0u64, 4u64), lim) is .Err(.TooLarge)
         assert load_kitty_transfer(ktt_req(.SharedMem, name_e, 999999u64, 1u64, 65_536u64), lim) is .Err(.InvalidOffset)
@@ -334,7 +396,7 @@ test "load_kitty_transfer SharedMem validates names, reads with offset/size, and
             page_payload.push("a")
             pi += 1u64
         }
-        assert ktt_create_shm(name_f, page_payload)?
+        assert ktt_create_shm(name_f, page_payload)
         assert load_kitty_transfer(ktt_req(.SharedMem, name_f, 16_380u64, 10u64, 65_536u64), lim) is .Err(.InvalidOffset)
         assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_f, 16_384u64, 0u64, 65_536u64), lim), b"")
         assert load_kitty_transfer(ktt_req(.SharedMem, name_f, 0u64, 16_384u64, 65_536u64), lim) is .Err(.NotFound)

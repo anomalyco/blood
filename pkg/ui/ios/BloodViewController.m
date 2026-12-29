@@ -119,6 +119,15 @@ uint64_t blood_ui_font_metrics(uint64_t h, float size_pt, uint64_t face, float *
     return 4;
 }
 
+// Return 0 so pkg/ui/field/offsets.blood falls back to bidi_offsets over blood_ui_measure_text.
+uint64_t blood_ui_field_offsets(uint64_t host, const uint8_t *text_ptr, uint64_t text_len,
+                                float size_pt, uint64_t face, const uint64_t *bytes_ptr,
+                                uint64_t bytes_len, float *out_ptr, uint64_t out_len) {
+    (void)host; (void)text_ptr; (void)text_len; (void)size_pt; (void)face;
+    (void)bytes_ptr; (void)bytes_len; (void)out_ptr; (void)out_len;
+    return 0;
+}
+
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
 
 uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,

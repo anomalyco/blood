@@ -171,8 +171,8 @@ let q: Option<u64> = .Some(42)
 
 A struct cannot contain itself inline (`unsupported_type`). Break the cycle with storage
 such as `Vec` or `Box`; wrapping the field in `Option` alone is not enough.
-`Box<T>` (`std/mem/box.blood`) is one value on the heap, owned by one handle: `Box.new(x)`,
-`.get()` (a copy, `T: std.Clone`), `.view()` (a read where it lies), `.set(x)`, `.take()`.
+`Box<T>` (`std/mem/box.blood`) holds one heap value (`new`/`view`/`into_inner` allow `?Discard`):
+`Box.new(x)`, `.get()` (`Clone`), `.view()`, `.into_inner()`, `.set(x)`, `.take()`.
 `where` refines a type (`type Percent = u64 where self <= 100`) and traps at the
 constructor when broken. Over an unsigned base the checker proves the rule for a literal or a value
 guarded on its path (`if n <= 100 { .. }`); where it cannot, `type_mismatch` names the fix: `Percent(n)`
@@ -405,8 +405,10 @@ In a string, `$name` inserts a variable and `${expr}` any expression (its type n
 
 `str` is UTF-8 text. Build one in place with `push`, `push_u64`, `push_i64` and format literals
 `"hi $name (${n + 1})"`; raw strings (`r"..."`, `r#"..."#`) are verbatim (no escapes/interpolation); `"""` block strings need a newline after the opener, strip the closing line's indent and the newline before it, and still interpolate. No `+` on strings; no `$` interpolation in byte literals
-(`$` is a literal byte). Single-quoted character literals (`'\n'`, `','`, `'"'`, `'0'`, `'\0'`, `'\''`) are ASCII code points typed by their
-slot like any integer (`let c: u8 = ','`, `let w: u32 = 'a'`; values above 127 are rejected); there is no `b'x'`. With no slot
+(`$` is a literal byte). Single-quoted character literals (`'\n'`, `','`, `'"'`, `'0'`, `'\0'`,
+`'\''`, `'\u{e9}'`) are Unicode scalar values (no surrogates) typed by their integer slot
+(`let c: u8 = ','`, `let w: u32 = '\u{e9}'`). Values must fit the slot, and `u8` (like `i8`)
+rejects values above 127; there is no `b'x'`. With no slot
 (`'a'.to_u64()`, `('?' - ' ').to_u64()`) a literal is `untyped_literal`: bind it first
 (`let gap: u8 = '?' - ' '`).
 

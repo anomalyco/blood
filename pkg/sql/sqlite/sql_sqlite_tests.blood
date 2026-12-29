@@ -1774,7 +1774,7 @@ test "Memory layer runs without std.sys.Fs and Open supports labeled options and
             assert p_seven.stmt_cache_cap == 7u64
         }
         {
-            let p_mem_huge = mem_pool_open_options(MemoryOptions { stmt_cache: .Lru { cap: std.u64.MAX } })?
+            let p_mem_huge = mem_pool_open_bytes([], MemoryOptions { stmt_cache: .Lru { cap: std.u64.MAX } })?
             defer pool_close(move p_mem_huge)
             assert p_mem_huge.stmt_cache_cap == std.u64.MAX
             let _ = pool_changes_at(p_mem_huge, .Auto, .Exec, "SELECT 1", [], 1u64)?
@@ -3197,6 +3197,121 @@ test "missing schema objects map to Usage while empty queries stay NotFound" {
             for s in bad_execs {
                 assert err_of(try sql.exec(s, [])) == .Some(.Usage)
             }
+        }
+    }
+}
+
+priv fn open_bytes_err(move image: Vec<u8>) -> Option<sql.Error> needs { std.sys.Clock } {
+    err_of(try {
+        provide { OpenBytes(move image, .{}) } { () }
+    })
+}
+
+priv fn concurrent_export_err() -> Option<sql.Error> needs { Sqlite, std.tasks.Tasks } {
+    let out: Option<sql.Error> = .Some(sql.Error.Internal)
+    scope {
+        let t = fork { err_of(try Sqlite.export_bytes()) }
+        if std.tasks.Task.join(move t) is .Ok(e) { out = e }
+    }
+    out
+}
+
+test "OpenBytes and Sqlite.export_bytes round-trip, migrate, guard tx, and cross fork" {
+    let img: Vec<u8> = provide { std.sys.Clock.Fixed } {
+        provide { Memory } {
+            assert Sqlite.export_bytes()?.len() == 0u64
+        }
+        let first: Vec<u8> = provide { OpenBytes([], .{}) } {
+            assert Sqlite.pragma_i64("foreign_keys")? == 1i64
+            assert Sqlite.export_bytes()?.len() == 0u64
+            sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, body TEXT NOT NULL); INSERT INTO items VALUES(1, 'alpha')")?
+            Sqlite.export_bytes()?
+        }
+        assert first.len() >= 4096u64
+
+        let bad: Vec<u8> = Vec.with_capacity<u8>(10)
+        bad.push_bytes(b"not sqlite")
+        assert open_bytes_err(move bad) == .Some(sql.Error.Internal)
+        let trunc: Vec<u8> = Vec.with_capacity<u8>(100)
+        trunc.push_bytes(first.view_of()[0..100])
+        assert open_bytes_err(move trunc) == .Some(sql.Error.Internal)
+
+        let migs: Vec<sql.Migration> = [
+            sql.Migration { version: 1i64, name: "add_notes", up: "CREATE TABLE notes(id INTEGER PRIMARY KEY, v INT NOT NULL)" },
+        ]
+        let second: Vec<u8> = provide { OpenBytes(move first, busy_ms: 5_000u64, migrations: migs) } {
+            assert Sqlite.pragma_i64("foreign_keys")? == 1i64
+            assert sql.scalar<str>("SELECT body FROM items WHERE id = 1", [])? == "alpha"
+            // Spill beyond a tiny page cache stays in memory under Fs.Empty.
+            Sqlite.pragma_exec("cache_size = 10")?
+            sql.tx_write() { mut tx =>
+                for _ in 0..80i64 {
+                    let _ = tx.exec(sql"INSERT INTO items(body) VALUES (hex(zeroblob(512)))")?
+                }
+                let t0 = std.perf.now_ns()
+                assert err_of(try Sqlite.export_bytes()) == .Some(sql.Error.Transaction)
+                if std.perf.steps() == 0u64 {
+                    assert std.perf.now_ns().saturating_sub(t0) < 2_000_000_000u64
+                }
+                let _ = tx.exec(sql"INSERT INTO notes(v) VALUES (7)")?
+            }?
+            Sqlite.export_bytes()?
+        }
+        provide { MemoryWith(busy_ms: 50u64) } {
+            assert Sqlite.export_bytes()?.len() == 0u64
+        }
+        second
+    }
+
+    // Poisoned pool and a checked-out writer holding a raw BEGIN both fail Transaction.
+    provide { std.sys.Fs.Empty } {
+        let pp = pool_open_memory(50u64)?
+        defer pool_close(move pp)
+        std.sync.Atomic.store(pp.poisoned, 1u8, std.sync.Ordering.Release)
+        assert err_of(try pool_export_bytes(pp)) == .Some(sql.Error.Transaction)
+
+        let rp = pool_open_memory(50u64)?
+        defer pool_close(move rp)
+        let conn = acquire_writer(rp)?
+        let begin_res = try conn.db.exec("BEGIN")
+        return_writer(rp, move conn)
+        assert begin_res is .Ok
+        assert err_of(try pool_export_bytes(rp)) == .Some(sql.Error.Transaction)
+        assert pool_export_bytes(rp)?.len() == 0u64
+    }
+
+    // File-backed Open exports a standalone normalized image accepted by OpenBytes.
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let fimg: Vec<u8> = provide { Open("/export_layer.db", .{}) } {
+            sql.exec_script("CREATE TABLE kv(k INT PRIMARY KEY, v INT); INSERT INTO kv VALUES(1, 9)")?
+            Sqlite.export_bytes()?
+        }
+        assert fimg[18] == 1u8
+        assert fimg[19] == 1u8
+        provide { OpenBytes(move fimg, .{}) } {
+            assert sql.scalar<i64>("SELECT v FROM kv WHERE k = 1", [])? == 9i64
+        }
+    }
+
+    // OpenBytes crosses scoped fork; non-owner export waits busy_ms -> Busy while owner gets Transaction.
+    provide { std.sys.Clock.Fixed, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { OpenBytes(move img, busy_ms: 40u64) } {
+            let cnt: Result<i64, sql.Error> = .Err(sql.Error.Internal)
+            let snap_len: Result<u64, sql.Error> = .Err(sql.Error.Internal)
+            scope {
+                let t1 = fork { sql.scalar<i64>("SELECT count(*) FROM items", [])? }
+                let t2 = fork { Sqlite.export_bytes()?.len() }
+                cnt = std.tasks.Task.join(move t1)
+                snap_len = std.tasks.Task.join(move t2)
+            }
+            assert cnt == .Ok(81i64)
+            assert snap_len is .Ok(n) && n >= 4096u64
+            let other_err = sql.tx_write() { mut _tx =>
+                assert err_of(try Sqlite.export_bytes()) == .Some(sql.Error.Transaction)
+                concurrent_export_err()
+            }?
+            assert other_err == .Some(sql.Error.Busy)
+            assert sql.scalar<i64>("SELECT v FROM notes", [])? == 7i64
         }
     }
 }

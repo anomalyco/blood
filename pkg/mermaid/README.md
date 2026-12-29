@@ -13,7 +13,9 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - All 14 classic bracket shapes.
 - Solid, dotted, thick, and invisible edges with normal, circle, and cross arrowheads.
 - Pipe edge labels and inline edge labels, chained edges, and `&` groups.
-- Nested `subgraph ... end` containers, subgraph-to-subgraph/node edges and styling, and `direction` statements (inner `direction` applies to isolated subgraphs; subgraphs with crossing edges inherit the enclosing direction).
+- Nested `subgraph ... end` containers, subgraph-to-subgraph/node edges and styling, and
+  `direction` statements (links to the subgraph itself keep its inner `direction`; links to its
+  members fall back to the enclosing direction).
 - `classDef` (including comma-separated names and `default`), `class`, `:::`, and `style` statements (for both nodes and subgraphs).
 - `%%` comments, `%%{...}%%` directives, and YAML front matter `title:`.
 - Safe ignoring of `click`, `linkStyle`, `accTitle:`, `accDescr:`, and multi-line `accDescr { ... }` blocks.
@@ -60,7 +62,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `classDiagram` and `classDiagram-v2` headers (case-insensitive), YAML front matter `title:`, body `title` / `title:`, `direction` (`TB`, `TD`, `BT`, `LR`, `RL`), `%%` comments, and `%%{...}%%` directives.
 - Class declarations (`class Animal`, `class List~T~`, `class Animal["Display Name"]`, single-line and multi-line `class Animal { ... }` blocks), optional ignored `:::styleClass` suffixes, re-declaration merging in first-seen order, and implicit classes from relations and inline members.
 - Stereotype annotations inside class blocks and standalone (`<<interface>> Animal`), deduplicated per class.
-- Attributes and methods (inside blocks or inline `Animal : +eat() void`) with visibility modifiers (`+`, `-`, `#`, `~`), abstract (`*`, rendered italic) and static (`$`, rendered underlined) classifiers, and HTML entity decoding.
+- Attributes and methods (inside blocks or inline `Animal : +eat() void`) with visibility modifiers (`+`, `-`, `#`, `~`), abstract (`*`, rendered italic) and static (`$`, rendered underlined) classifiers, paired `~T~` member generics (converted to `<T>`, without leading horizontal whitespace after `~`), and HTML entity decoding.
 - Non-nested `namespace Name { ... }` blocks (identifier or quoted names; hold class declarations, annotations, and inline members; re-opening the same namespace merges, while relations inside a namespace or assigning one class to two namespaces fail with `Error.Syntax`), rendered as subgraph containers.
 - Solid (`--`) and dotted (`..`) relations with any combination of endpoint markers (`<|`/`|>` hollow triangle, `*` filled diamond, `o` hollow diamond, `<`/`>` open arrow, or plain), optional quoted multiplicities, optional `: label`, and self-relations.
 - Safe ignoring of `accTitle:`, `accDescr:`, `accDescr { ... }`, `click`, `link`, `callback`, `cssClass`, `classDef`, and `style`.

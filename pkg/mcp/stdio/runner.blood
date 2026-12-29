@@ -56,6 +56,7 @@ pub struct Runner {
     // Frames enter only via enqueue_frames, which scans once for CR/LF and latches HasNewline.
     priv pending_out: std.VecDeque<mcp.Outbound>
     priv pending_state: PendingState
+    priv pending_event: Option<mcp.Event>
     priv stop: StopReason
     priv config: Config
 }
@@ -70,6 +71,7 @@ pub fn Runner.new(config: Config = Config {}) -> Runner {
         write_buf: std.bytes.Bytes.new(),
         pending_out: std.VecDeque.new<mcp.Outbound>(),
         pending_state: .Clean,
+        pending_event: .None,
         stop: .Running,
         config,
     }
@@ -95,8 +97,8 @@ pub fn Runner.stop_reason(r: Runner) -> StopReason {
 /// failing frame intact rather than tracking a partial byte offset; retrying after a mid-frame
 /// failure replays that frame from byte 0.
 ///
-/// Returns `false`, releases pending frames, and records `StopReason.BrokenPipe` when stdout
-/// reports a broken pipe.
+/// Returns `false`, releases pending frames and any retained event, and records
+/// `StopReason.BrokenPipe` when stdout reports a broken pipe.
 pub fn Runner.flush(
     mut r: Runner,
     mut session: mcp.Session,
@@ -116,6 +118,7 @@ pub fn Runner.flush(
     if !write_frames(mut r)? {
         r.pending_out = std.VecDeque.new<mcp.Outbound>()
         r.pending_state = .Clean
+        r.pending_event = .None
         r.stop = .BrokenPipe
         return false
     }
@@ -124,15 +127,50 @@ pub fn Runner.flush(
 
 /// Flushes queued outbound frames, then reads and feeds stdin until the next application `Event`,
 /// EOF, or broken pipe.
+///
+/// If flushing the immediate reply queued alongside a yielded `Event` fails, the event is retained
+/// and returned by the next `next` call whose flush succeeds (or cleared on `BrokenPipe`). On a
+/// final line at EOF without a trailing newline, `stop_reason()` is already `StopReason.Eof`, so
+/// callers recovering from a flush error should retry `next` rather than stopping on `stop_reason`.
 pub fn Runner.next(
     mut r: Runner,
     mut session: mcp.Session,
 ) -> Option<mcp.Event> needs { std.sys.Stdio } fails { Error } {
-    if r.config.read_chunk_bytes == 0 {
-        fail Error { kind: .InvalidConfig, message: "read_chunk_bytes must be greater than 0" }
-    }
+    if r.config.read_chunk_bytes == 0 { fail zero_chunk_error() }
     let framer = take_framer(mut r, session.max_message_bytes())?
     let result = run_until_event(mut r, mut framer, mut session) catch {
+        err => {
+            r.framer = .Some(move framer)
+            fail err
+        }
+    }
+    r.framer = .Some(move framer)
+    result
+}
+
+/// Flushes queued outbound frames, then consumes `inbox` until the next application `Event`, a
+/// `Waker` wake, EOF, or broken pipe.
+///
+/// Pair with a caller-spawned thread running `pump_stdin` so other threads can call `Waker.wake`
+/// while the client is idle; on `Step.Woken`, queue notifications on `session` and call `next_from`
+/// (or `flush`) again. A wake arriving before `recv` on a non-full inbox can leave a `.Wake` token
+/// behind and yield one extra spurious `Step.Woken` on a later call, so callers should check their
+/// own work queue before sending. Pending wakes are checked before draining buffered or queued
+/// chunks so a full inbox cannot starve notifications (a continuous waker therefore takes priority
+/// over buffered input). If the calling task scope is cancelled while `inbox` is still open,
+/// `next_from` returns `Step.Cancelled` (distinct from `Step.Event(.Cancelled { .. })`), leaving
+/// `stop_reason()` as `StopReason.Running` and buffered/partial input intact; callers should exit
+/// the loop rather than retrying inside the cancelled scope.
+///
+/// Retains a yielded `Event` across a failed flush identically to `Runner.next`. `Runner`'s
+/// `Config.read_chunk_bytes` is not used here; pass `Config` to `pump_stdin` instead.
+pub fn Runner.next_from(
+    mut r: Runner,
+    mut session: mcp.Session,
+    inbox: Inbox,
+) -> Step needs { std.sys.Stdio } fails { Error } {
+    let framer = take_framer(mut r, session.max_message_bytes())?
+    let result = run_from_inbox(mut r, mut framer, mut session, inbox) catch {
         err => {
             r.framer = .Some(move framer)
             fail err
@@ -163,61 +201,79 @@ priv fn run_until_event(
         if !r.flush(mut session)? {
             return .None
         }
+        let pending = std.mem.replace<Option<mcp.Event>>(mut r.pending_event, .None)
+        if pending is .Some(_) {
+            return pending
+        }
         if !(r.stop is .Running) {
             return .None
         }
-        if r.read_pos < r.read_buf.len() {
-            let step = framer.feed(
-                r.read_buf.view_range(r.read_pos, r.read_buf.len()),
-                mut r.line_buf,
-            )
-            match step {
-                .Line(consumed) => {
-                    advance_read_buf(mut r, consumed)
-                    if session.feed(r.line_buf.view_of()) is .Some(event) {
-                        if !r.flush(mut session)? {
-                            return .None
-                        }
-                        return .Some(event)
-                    }
-                    continue
-                }
-                .TooLong(consumed) => {
-                    advance_read_buf(mut r, consumed)
-                    session.reject_oversized()
-                    continue
-                }
-                .NeedMore => {
-                    r.read_buf.clear()
-                    r.read_pos = 0
-                }
-            }
+        if feed_buffered(mut r, mut framer, mut session) {
+            continue
         }
-        r.read_buf.clear()
-        r.read_pos = 0
         let n = std.sys.Stdio.read_in_max(mut r.read_buf, r.config.read_chunk_bytes) catch {
-            std.sys.IoError { kind, path } => {
-                fail Error { kind: .Io, message: "${path}: ${kind.message()}" }
-            }
+            std.sys.IoError { kind, path } => fail io_error(path, kind),
         }
         if n == 0 {
-            r.stop = .Eof
-            match framer.finish_into(mut r.line_buf) {
-                .Line => {
-                    let event = session.feed(r.line_buf.view_of())
-                    if !r.flush(mut session)? {
-                        return .None
-                    }
-                    return event
-                }
-                .TooLong => {
-                    session.reject_oversized()
-                    let _ = r.flush(mut session)?
-                    return .None
-                }
-                .Empty => return .None,
-            }
+            finish_eof(mut r, mut framer, mut session)
         }
+    }
+}
+
+priv fn run_from_inbox(
+    mut r: Runner,
+    mut framer: mcp.LineFramer,
+    mut session: mcp.Session,
+    inbox: Inbox,
+) -> Step needs { std.sys.Stdio } fails { Error } {
+    loop {
+        if !r.flush(mut session)? { return .Stopped { reason: .BrokenPipe } }
+        let pending = std.mem.replace<Option<mcp.Event>>(mut r.pending_event, .None)
+        if move pending is .Some(event) { return .Event { event } }
+        if !(r.stop is .Running) { return .Stopped { reason: r.stop } }
+        if take_wake(inbox) { return .Woken }
+        if feed_buffered(mut r, mut framer, mut session) { continue }
+        match recv_inbox(inbox) {
+            .Item(.Chunk(bytes)) => r.read_buf.push_bytes(bytes.view_of()),
+            .Item(.Eof) | .Closed => finish_eof(mut r, mut framer, mut session),
+            .Item(.Error(err)) => fail err,
+            .Item(.Wake) => { let _ = take_wake(inbox); return .Woken }
+            .Cancelled => return .Cancelled,
+        }
+    }
+}
+
+priv fn feed_buffered(mut r: Runner, mut framer: mcp.LineFramer, mut session: mcp.Session) -> bool {
+    if r.read_pos < r.read_buf.len() {
+        let step = framer.feed(
+            r.read_buf.view_range(r.read_pos, r.read_buf.len()),
+            mut r.line_buf,
+        )
+        match step {
+            .Line(consumed) => {
+                advance_read_buf(mut r, consumed)
+                r.pending_event = session.feed(r.line_buf.view_of())
+                return true
+            }
+            .TooLong(consumed) => {
+                advance_read_buf(mut r, consumed)
+                session.reject_oversized()
+                return true
+            }
+            .NeedMore => ()
+        }
+    }
+    r.read_buf.clear()
+    r.read_pos = 0
+    false
+}
+
+priv fn finish_eof(mut r: Runner, mut framer: mcp.LineFramer, mut session: mcp.Session) {
+    r.stop = .Eof
+    match framer.finish_into(mut r.line_buf) {
+        .Line => { r.pending_event = session.feed(r.line_buf.view_of()) }
+        .TooLong => session.reject_oversized(),
+        .Empty => ()
     }
 }
 
@@ -231,6 +287,14 @@ priv fn advance_read_buf(mut r: Runner, consumed: u64) {
 
 priv fn has_embedded_newline(bytes: [u8]) -> bool {
     std.bytes.find_byte2(bytes, 0, bytes.len(), '\r', '\n') < bytes.len()
+}
+
+priv fn zero_chunk_error() -> Error {
+    Error { kind: .InvalidConfig, message: "read_chunk_bytes must be greater than 0" }
+}
+
+priv fn io_error(path: str, kind: std.sys.IoKind) -> Error {
+    Error { kind: .Io, message: "${path}: ${kind.message()}" }
 }
 
 priv fn embedded_newline_error() -> Error {

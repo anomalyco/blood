@@ -75,6 +75,22 @@ priv enum DarwinSighted {
     PreExisting,
 }
 
+/// The `kFSEventStreamEventFlag*` bits that say something happened to a path's contents or to its
+/// metadata (inode, owner, xattrs, Finder info) rather than to its place in the tree: an update.
+priv const DARWIN_META_FLAGS: u32 = std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED
+    | std.sys.PAL_WATCH_DARWIN_ITEM_INODE_META_MOD
+    | std.sys.PAL_WATCH_DARWIN_ITEM_FINDER_INFO_MOD
+    | std.sys.PAL_WATCH_DARWIN_ITEM_CHANGE_OWNER
+    | std.sys.PAL_WATCH_DARWIN_ITEM_XATTR_MOD
+
+/// Whether `flags` can consult `DarwinSighted` after a rename or ambiguous remove. A lone
+/// `ItemRemoved` always maps to `Kind.Delete` in `darwin_kind_of`, so it skips the check.
+priv fn darwin_needs_case_check(flags: u32) -> bool {
+    if (flags & std.sys.PAL_WATCH_DARWIN_ITEM_RENAMED) != 0u32 { return true }
+    (flags & std.sys.PAL_WATCH_DARWIN_ITEM_REMOVED) != 0u32
+        && (flags & (std.sys.PAL_WATCH_DARWIN_ITEM_CREATED | DARWIN_META_FLAGS)) != 0u32
+}
+
 /// Maps one event's flags to the kind the shared coalescer records, disambiguating the way
 /// `@parcel/watcher` does. An event whose flags carry exactly one action is that action. An event
 /// that carries several is ambiguous — macOS sets `ItemCreated | ItemModified` (`0x19100`) both on
@@ -86,14 +102,7 @@ priv enum DarwinSighted {
 priv fn darwin_kind_of(flags: u32, sighted: DarwinSighted) -> Option<Kind> {
     let removed: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_REMOVED) != 0u32
     let created: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_CREATED) != 0u32
-    // The `kFSEventStreamEventFlag*` bits that say something happened to a path's contents or to its
-    // metadata (inode, owner, xattrs, Finder info) rather than to its place in the tree: an update.
-    let meta: u32 = std.sys.PAL_WATCH_DARWIN_ITEM_MODIFIED
-        | std.sys.PAL_WATCH_DARWIN_ITEM_INODE_META_MOD
-        | std.sys.PAL_WATCH_DARWIN_ITEM_FINDER_INFO_MOD
-        | std.sys.PAL_WATCH_DARWIN_ITEM_CHANGE_OWNER
-        | std.sys.PAL_WATCH_DARWIN_ITEM_XATTR_MOD
-    let modified: bool = (flags & meta) != 0u32
+    let modified: bool = (flags & DARWIN_META_FLAGS) != 0u32
     let renamed: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_RENAMED) != 0u32
     if !(removed || created || modified || renamed) { return .None }
     if removed && !(created || modified || renamed) { return .Some(Kind.Delete) }
@@ -218,28 +227,37 @@ pub fn DarwinWatch.attach(mut dw: DarwinWatch, mut core: Core, root_arg: str) ->
 /// stream, and any other path is filtered through the root's `walk.Ignore` before it reaches the
 /// coalescer. The path's announced-ness moves with every kind, which is what turns the framework's
 /// sticky create bit into an update for a file this watcher already knows.
-priv fn DarwinWatch.emit(mut dw: DarwinWatch, mut core: Core, idx: u64, rec: std.sys.DarwinWatchRecord) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+priv fn DarwinWatch.emit(
+    mut dw: DarwinWatch,
+    mut core: Core,
+    idx: u64,
+    flags: u32,
+    mut parents: std.BTreeMap<Vec<u8>, DarwinParentScan>,
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let r: view DarwinRoot = dw.roots[idx]
-    if darwin_root_changed(rec.flags) {
+    if darwin_root_changed(flags) {
         // The directory itself moved: `FSEvents` ends this stream here, so the record is about the
         // root, not a path inside it. The root is reported once for the consumer's rescan and
         // `pump` retires the stream; nothing after it can be believed.
         core.push_overflow(r.pub_id)
         return true
     }
-    if (rec.flags & std.sys.PAL_WATCH_DARWIN_LOST) != 0u32 {
+    if (flags & std.sys.PAL_WATCH_DARWIN_LOST) != 0u32 {
         core.push_overflow(r.pub_id)
         return false
     }
     if !darwin_strip_root(dw.path.view_of(), r.root, mut dw.rel) { return false }
-    let is_dir: bool = (rec.flags & std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR) != 0u32
+    let is_dir: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR) != 0u32
     if core.is_ignored_ancestors(r.pub_id, dw.rel.view_of(), is_dir) { return false }
-    // One raw-byte `lstat` per event: whether the path stands separates the two halves of a
-    // rename, and the entry's birth time separates a create from the first change to a file that
-    // already existed, without treating non-UTF-8 paths as absent.
+    // One raw-byte `lstat` per event, plus a stored-name check on renames and ambiguous removes
+    // (case-insensitive APFS still resolves the old spelling): existence separates the two halves
+    // of a rename, and birth time separates a create from the first edit to an existing file,
+    // without treating non-UTF-8 paths as absent.
     let since_ns: i64 = std.sys.pal_watch_darwin_started_ns(r.ctx)
-    let sighted: DarwinSighted = darwin_sight_path(dw.path.view_of(), dw.known[idx], since_ns)
-    let kind: Kind = match darwin_kind_of(rec.flags, sighted) {
+    let check_rel: [u8] = if darwin_needs_case_check(flags) { dw.rel.view_of() } else { b"" }
+    let sighted: DarwinSighted =
+        darwin_sight_path(dw.path.view_of(), dw.known[idx], since_ns, check_rel, mut parents)
+    let kind: Kind = match darwin_kind_of(flags, sighted) {
         .Some(k) => k,
         .None => return false,
     }
@@ -249,9 +267,136 @@ priv fn DarwinWatch.emit(mut dw: DarwinWatch, mut core: Core, idx: u64, rec: std
     false
 }
 
+/// Cached fallback scan of one parent directory for a single queued wave, keyed by parent path
+/// in a `std.BTreeMap` (ordered, so untrusted filenames cannot trigger hash collisions).
+priv enum DarwinParentScan {
+    /// Parent is absent or its stored `F_GETPATH` spelling no longer matches its relative path.
+    Gone,
+    /// Parent could not be opened or read cleanly; fail open so live files are never deleted.
+    FailOpen,
+    /// Exact raw-byte leaf names present in the parent directory.
+    Leaves { names: std.BTreeSet<Vec<u8>> },
+}
+
+/// Whether `real` ends with non-empty `rel` on a `/` component boundary, ignoring any root-prefix
+/// alias such as `/var` vs `/private/var`.
+priv fn darwin_ends_with_rel(real: [u8], rel: [u8]) -> bool {
+    rel.len > 0u64
+        && real.len > rel.len
+        && real[real.len - rel.len - 1u64] == '/'
+        && std.bytes.eq(real[real.len - rel.len..real.len], rel)
+}
+
+/// Asks `std.os.physical_path` (`F_GETPATH` via `O_RDONLY | O_NONBLOCK`) whether `path`'s stored
+/// on-disk spelling ends with `rel`. Returns `.None` when the caller should fall back to scanning
+/// the parent directory (non-UTF-8 path, `EACCES` on an unreadable entry, or other non-absence
+/// error).
+priv fn darwin_physical_matches(path: [u8], rel: [u8]) -> Option<bool> needs { std.os.Libc } {
+    let text: str = match try std.bytes.to_str(path) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    match try std.os.physical_path(text) {
+        .Ok(real) => .Some(darwin_ends_with_rel(real, rel)),
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { .Some(false) } else { .None }
+        },
+    }
+}
+
+/// Checks `parent`'s stored spelling (when `parent_rel` is non-empty) and reads its exact raw-byte
+/// leaf names once. Maps `ENOENT`/`ENOTDIR` to `Gone` and other errors to `FailOpen`.
+priv fn darwin_scan_parent(parent: [u8], parent_rel: [u8]) -> DarwinParentScan
+    needs { std.os.Libc }
+{
+    if parent_rel.len > 0u64 && darwin_physical_matches(parent, parent_rel) is .Some(false) {
+        return .Gone
+    }
+    let dir: std.os.DirFd = match try std.os.DirFd.open_dir_bytes(parent) {
+        .Ok(d) => d,
+        .Err(std.os.Errno { code }) => {
+            return if code == std.os.ENOENT || code == std.os.ENOTDIR { .Gone } else { .FailOpen }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let names: std.BTreeSet<Vec<u8>> = std.BTreeSet.new()
+    let cur = std.os.DirCursor.new()
+    let buf = std.text.into_bytes("")
+    loop {
+        match try cur.next(dir, mut buf, 16384u64) {
+            .Ok(.Some(d)) => {
+                let raw = buf.view_range(d.name_off, d.name_off + d.name_len)
+                let _ = names.insert(std.slice.to_vec(raw))
+            },
+            .Ok(.None) => return .Leaves { names },
+            .Err(_) => return .FailOpen,
+        }
+    }
+}
+
+/// Looks up `leaf` in `parent`'s cached per-wave scan, populating `parents` on first miss so a
+/// burst of fallback events in one directory scans it once (`O(M)` dirent reads).
+priv fn darwin_parent_has_leaf(
+    mut parents: std.BTreeMap<Vec<u8>, DarwinParentScan>,
+    parent: [u8],
+    parent_rel: [u8],
+    leaf: [u8],
+) -> bool needs { std.os.Libc } {
+    let key = std.slice.to_vec(parent)
+    if !parents.contains(key) {
+        parents.insert(key.clone(), darwin_scan_parent(parent, parent_rel))
+    }
+    match parents.get_view(key) {
+        .Some(scan) => match scan {
+            .Gone => false,
+            .FailOpen => true,
+            .Leaves { names } => names.contains(std.slice.to_vec(leaf)),
+        },
+        .None => true,
+    }
+}
+
+/// Whether `path` still exists under its exact stored spelling for `rel` on case-insensitive APFS.
+/// Readable directories and single-link files take the `O(1)` `F_GETPATH` path; multi-link file
+/// mismatches, symlinks (which `O_RDONLY` would follow), special files, unreadable entries and
+/// non-UTF-8 paths verify the parent's stored spelling and look up the exact leaf in `parents`.
+priv fn darwin_has_stored_name(
+    path: [u8],
+    rel: [u8],
+    stat: std.sys.CStat,
+    mut parents: std.BTreeMap<Vec<u8>, DarwinParentScan>,
+) -> bool needs { std.os.Libc } {
+    if std.os.target_os() != 1u8 || rel.len == 0u64 { return true }
+    let kind = std.sys.stat_meta(stat).kind
+    if kind is .File || kind is .Dir {
+        if darwin_physical_matches(path, rel) is .Some(ok) {
+            // On APFS/XNU, `F_GETPATH` on a hard-linked file can return a sibling link looked up
+            // concurrently; confirm a mismatch for `nlink > 1` against the parent directory.
+            if ok || kind is .Dir || std.sys.stat_nlink(stat) <= 1u64 { return ok }
+        }
+    }
+    let .Some(slash) = std.bytes.rfind_byte(path, '/') else { return true }
+    let parent: [u8] = if slash == 0u64 { b"/" } else { path[0u64..slash] }
+    let leaf: [u8] = path[slash + 1u64..path.len]
+    if leaf.len == 0u64 { return true }
+    let parent_rel: [u8] = match std.bytes.rfind_byte(rel, '/') {
+        .Some(rel_slash) => rel[0u64..rel_slash],
+        .None => b"",
+    }
+    darwin_parent_has_leaf(mut parents, parent, parent_rel, leaf)
+}
+
 /// Probes raw OS-byte `path` with `lstat` and classifies it against `known` and `since_ns`
-/// without requiring valid UTF-8.
-priv fn darwin_sight_path(path: [u8], known: std.Map<Vec<u8>, bool>, since_ns: i64) -> DarwinSighted needs { std.os.Libc } {
+/// without requiring valid UTF-8. When `check_rel` is non-empty on macOS, also verifies that the
+/// filesystem still stores that exact relative spelling so a case-only rename reports the old name
+/// as `Gone` instead of matching the new name through case-insensitive `lstat`.
+priv fn darwin_sight_path(
+    path: [u8],
+    known: std.Map<Vec<u8>, bool>,
+    since_ns: i64,
+    check_rel: [u8],
+    mut parents: std.BTreeMap<Vec<u8>, DarwinParentScan>,
+) -> DarwinSighted needs { std.os.Libc } {
     let st: Option<std.sys.CStat> = try {
         Option.Some(std.os.lstat_bytes(path)?)
     } catch {
@@ -259,7 +404,9 @@ priv fn darwin_sight_path(path: [u8], known: std.Map<Vec<u8>, bool>, since_ns: i
     }
     match st {
         .Some(stat) => {
-            if std.Map.index_of_slice_opt(known, path) is .Some {
+            if !darwin_has_stored_name(path, check_rel, stat, mut parents) {
+                DarwinSighted.Gone
+            } else if std.Map.index_of_slice_opt(known, path) is .Some {
                 DarwinSighted.Known
             } else if darwin_born_after(stat, since_ns) {
                 DarwinSighted.Newborn
@@ -294,21 +441,50 @@ priv struct DarwinDrain {
     priv ended: bool,
 }
 
+/// Emits one snapshotted wave of `(flags, path)` records in order under a fresh `parents` cache,
+/// so every record checked against a parent scan was queued before that scan ran. Stops on
+/// `RootChanged` (`ended == true`), after which `pump` detaches the stream.
+priv fn darwin_emit_wave(
+    mut dw: DarwinWatch, mut core: Core, idx: u64, wave: Vec<(u32, Vec<u8>)>,
+) -> DarwinDrain needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let parents: std.BTreeMap<Vec<u8>, DarwinParentScan> = std.BTreeMap.new()
+    let got: u64 = 0u64
+    for i in 0u64..wave.len() {
+        let (flags, path) = wave[i]
+        dw.path.clear()
+        dw.path.push_bytes(path.view_of())
+        got += 1u64
+        if dw.emit(mut core, idx, flags, mut parents) { return DarwinDrain { got, ended: true } }
+    }
+    DarwinDrain { got, ended: false }
+}
+
 /// Empties one root's ring into the coalescer until it is empty or a record ends the stream, then
-/// raises an overflow when the callback had to drop a record for want of room.
+/// raises an overflow when the callback had to drop a record for want of room. Case-checked records
+/// snapshot currently queued entries (capped at `PAL_WATCH_DARWIN_RING_SLOTS`) into one wave so
+/// concurrent ring appends arriving during a scan are emitted under a fresh `parents` cache.
 priv fn DarwinWatch.drain(mut dw: DarwinWatch, mut core: Core, idx: u64) -> DarwinDrain needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let r: view DarwinRoot = dw.roots[idx]
     let got: u64 = 0u64
     let ended: bool = false
-    loop {
-        match std.sys.pal_watch_darwin_next(r.ctx, mut dw.path) {
-            .Some(value) => {
-                ended = dw.emit(mut core, idx, value)
-                got += 1u64
-                if ended { break () }
-            },
-            .None => break (),
+    let empty_parents: std.BTreeMap<Vec<u8>, DarwinParentScan> = std.BTreeMap.new()
+    while !ended {
+        let .Some(first) = std.sys.pal_watch_darwin_next(r.ctx, mut dw.path) else { break () }
+        if !darwin_needs_case_check(first.flags) {
+            ended = dw.emit(mut core, idx, first.flags, mut empty_parents)
+            got += 1u64
+            continue
         }
+        let wave: Vec<(u32, Vec<u8>)> = [(first.flags, std.slice.to_vec(dw.path.view_of()))]
+        let stop = darwin_root_changed(first.flags)
+        while !stop && wave.len() < std.sys.PAL_WATCH_DARWIN_RING_SLOTS {
+            let .Some(next) = std.sys.pal_watch_darwin_next(r.ctx, mut dw.path) else { break () }
+            wave.push((next.flags, std.slice.to_vec(dw.path.view_of())))
+            stop = darwin_root_changed(next.flags)
+        }
+        let d = darwin_emit_wave(mut dw, mut core, idx, wave)
+        got += d.got
+        ended = d.ended
     }
     if !ended && std.sys.pal_watch_darwin_take_overrun(r.ctx) > 0u64 {
         core.push_overflow(r.pub_id)

@@ -1,13 +1,15 @@
 namespace blood.query;
 
-priv const CLOSE_CACHE_VERSION: u32 = 9
+priv const CLOSE_CACHE_VERSION: u32 = 13
 priv const CLOSE_BUCKETS: u64 = 64u64
 priv const CLOSE_PAR_BUCKETS_MIN: u64 = 4u64
 priv const CLOSE_PAR_UNITS_MIN: u64 = 64u64
 /// At most this many pool threads encode the tail and the buckets, each on one zstd scratch
 /// (match tables, 128 KiB literal/block buffers, plus `seq_buf`/`wbuf`/`sbuf` and entropy buffers,
 /// typically a few MiB per active worker) and one raw buffer, bounded so a 32-way pool splits 64
-/// buckets into runs of two or three while keeping transient scratch modest.
+/// buckets into runs of two or three while keeping transient scratch modest. Also caps
+/// parallel close-cache tail, unit-bucket, and metadata-bucket decode workers (one
+/// `DecompressScratch` and one reused plain buffer per worker).
 priv const CLOSE_ENCODE_WORKERS_MAX: u64 = 24u64
 priv const CLOSE_DECODE_BATCH: u64 = 512u64
 priv const CLOSE_MEMO_MAX_UNITS: u64 = 4096u64
@@ -49,13 +51,8 @@ priv fn close_frame_kind_byte(k: CloseFrameKind) -> u8 {
     }
 }
 
-priv fn query_verify_audit() -> bool {
-    let verify: str = provide { std.sys.SystemEnv } { std.sys.env_knob("VERIFY") } ?? ""
-    blood.drive_core.VerifyMode.parse(verify) is .Verify
-}
-
 priv fn close_cache_env_bypass() -> bool {
-    if query_verify_audit() { return true }
+    if blood.drive_core.VerifyMode.from_env() is .Verify { return true }
     let cold: str = provide { std.sys.SystemEnv } { std.sys.env_knob("QUERY_V2_COLD") } ?? ""
     cold == "1"
 }
@@ -145,7 +142,6 @@ priv struct CloseManifest {
     priv buckets: Vec<CloseBucketRef>
 }
 
-@derive(bind.Pack)
 priv struct FinalUnitWire {
     priv id: blood.link.UnitId
     priv content: blood.Hash
@@ -362,11 +358,12 @@ priv fn close_encode_packed<T: bind.Pack>(
     close_frame_encode_with(kind, raw.view_of(), mut scratch)
 }
 
-/// `close_frame_encode` on a caller's reusable `scratch`: `compress_with_scratch_into` appends the
-/// same bytes as `compress` straight after the frame header, so the frame and its digest do not
-/// depend on which scratch encoded it and avoid copying through an intermediate buffer. Frames
-/// whose capacity exceeds 4 KiB and twice their final length are copied to an exact buffer so
-/// queued writes do not retain pre-compression slack.
+/// `close_frame_encode` on a caller's reusable `scratch`: `compress_options_with_scratch_into`
+/// appends a deterministic zstd frame without the 4-byte XXH64 trailer (the 32-byte
+/// `CLOSE_FRAME_TAG` BLAKE3 trailer is checked by `close_frame_verify` before inflation) straight
+/// after the frame header, so the frame and its digest do not depend on which scratch encoded it
+/// and avoid copying through an intermediate buffer. Frames whose capacity exceeds 4 KiB and twice
+/// their final length are copied to an exact buffer so queued writes do not retain slack.
 priv fn close_frame_encode_with(kind: CloseFrameKind, raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Option<(Vec<u8>, blood_core.ContentDigest)> {
     if raw.len > QUERY_UNPACK_LIMIT { return .None }
     let try_compress = raw.len >= CLOSE_FRAME_COMPRESS_MIN
@@ -381,7 +378,9 @@ priv fn close_frame_encode_with(kind: CloseFrameKind, raw: [u8], mut scratch: st
     out.push(close_frame_kind_byte(kind))
     out.push_u64_le(raw.len)
     if try_compress {
-        let comp_len = std.compress.zstd.compress_with_scratch_into(raw, mut scratch, mut out)
+        let comp_len = std.compress.zstd.compress_options_with_scratch_into(
+            raw, query_zstd_options(raw.len()), mut scratch, mut out,
+        )
         if comp_len >= raw.len {
             if CLOSE_FRAME_HEADER + raw.len + CLOSE_FRAME_TRAILER > QUERY_UNPACK_LIMIT { return .None }
             out.truncate(CLOSE_FRAME_HEADER)
@@ -441,22 +440,63 @@ priv fn close_frame_plain_len(bytes: [u8]) -> Option<u64> {
     .Some(std.bytes.load_u64_le(bytes, 2))
 }
 
-/// Decode a frame whose bounds, kind, and trailer digest were checked by `close_frame_verify`.
-priv fn close_frame_decode_verified(bytes: [u8], end: u64) -> Option<Vec<u8>> {
+/// Decode a frame already checked by `close_frame_verify` into `out`, reusing `scratch` and
+/// `out`'s buffer across calls and shrinking oversized compressed scratch via `zstd_decode_reused`.
+priv fn close_frame_decode_verified_into(
+    bytes: [u8],
+    end: u64,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut out: Vec<u8>,
+) -> bool {
+    out.clear()
     let flags = bytes[0]
-    let plain_len = close_frame_plain_len(bytes) ?? return .None
-    if plain_len > QUERY_UNPACK_LIMIT { return .None }
+    let plain_len = close_frame_plain_len(bytes) ?? return false
+    if plain_len > QUERY_UNPACK_LIMIT { return false }
     let body = bytes[CLOSE_FRAME_HEADER..end]
     if flags == 0u8 {
-        if body.len != plain_len { return .None }
-        return .Some(body.to_vec())
+        if body.len != plain_len { return false }
+        out.reserve(plain_len)
+        out.push_bytes(body)
+        return true
     }
     if flags == 1u8 {
-        let plain = (try std.compress.zstd.decompress(body, plain_len)).ok() ?? return .None
-        if plain.len() != plain_len { return .None }
-        return .Some(move plain)
+        if plain_len == 0u64 {
+            let got = (try std.compress.zstd.decompress_with_scratch_into(
+                body, 0u64, mut scratch, mut out,
+            )).ok()
+            zstd_scratch_maybe_shrink(mut scratch, body.len, 0u64)
+            let .Some(n) = got else { return false }
+            return n == 0u64 && out.len() == 0u64
+        }
+        return (try zstd_decode_reused(body, plain_len, mut scratch, mut out)).ok() is .Some(_)
     }
-    .None
+    false
+}
+
+/// Decode a frame whose bounds, kind, and trailer digest were checked by `close_frame_verify`.
+priv fn close_frame_decode_verified(bytes: [u8], end: u64) -> Option<Vec<u8>> {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let out: Vec<u8> = []
+    if !close_frame_decode_verified_into(bytes, end, mut scratch, mut out) { return .None }
+    .Some(move out)
+}
+
+/// Verify, inflate, and unpack one frame using caller-owned `scratch` and `plain`, releasing
+/// `plain` when it exceeds `PACK_SCRATCH_MAX` and otherwise clearing it for the next frame.
+priv fn close_frame_unpack_with<T: bind.Pack>(
+    kind: CloseFrameKind,
+    bytes: [u8],
+    expected: Option<blood_core.ContentDigest>,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut plain: Vec<u8>,
+) -> Option<(u64, T)> {
+    let (end, _) = close_frame_verify(kind, bytes, expected) ?? return .None
+    if !close_frame_decode_verified_into(bytes, end, mut scratch, mut plain) { return .None }
+    let plain_len = plain.len()
+    let val = (try blood_core.unpacked_within<T>(plain.view_of(), QUERY_UNPACK_LIMIT)).ok()
+    vec_scratch_release(mut plain, plain_len)
+    let .Some(decoded) = move val else { return .None }
+    .Some((plain_len, move decoded))
 }
 
 priv fn close_frame_stat_in_bounds(st: std.sys.Stat) -> bool {
@@ -655,19 +695,508 @@ priv fn close_pack_origin(o: blood.link.LinkOrigin, mut out: Vec<u8>) {
     }
 }
 
-/// The `FinalUnitWire` bytes of `fu`, written field by field in declaration order from the
-/// borrowed unit, so the frame is the one a cloned wire would pack and `close_unit_from_wire`
-/// decodes.
+/// Compact `UnitRef` wire tags inside `FinalUnitWire` (v12+). Closed units have already cleared
+/// `Slot`/`Member`/`Impl` heap payloads via `clear_closed_unit_refs`, so the common empty forms
+/// take 1 byte with no nested `open_vec_buf` calls. Tag 11 encodes any non-empty `Slot`, `Member`,
+/// or `Impl` via `bind.Pack` and is rejected on decode if the payload is empty (canonical).
+priv const CLOSE_UREF_HERE: u8 = 0u8
+priv const CLOSE_UREF_QUOTE_DEF: u8 = 1u8
+priv const CLOSE_UREF_SLOT: u8 = 2u8
+priv const CLOSE_UREF_SLOT_FWD: u8 = 3u8
+priv const CLOSE_UREF_MEMBER: u8 = 4u8
+priv const CLOSE_UREF_RESULT_OF: u8 = 5u8
+priv const CLOSE_UREF_IMPL: u8 = 6u8
+priv const CLOSE_UREF_IMPL_FWD: u8 = 7u8
+priv const CLOSE_UREF_IMPL_OP: u8 = 8u8
+priv const CLOSE_UREF_CLOSURE: u8 = 9u8
+priv const CLOSE_UREF_CALLBACK_RESULT: u8 = 10u8
+priv const CLOSE_UREF_FULL: u8 = 11u8
+
+/// Compact `BirTypeNode` wire tags inside `FinalUnitWire` (v13+). Every node consumes at least one
+/// tag byte (no per-node `bind.enter` or `charge_empty_item`); `Closure` folds `forwards_fails`
+/// into its tag and `Scalar` folds `compiler.scalar_tag` into `CLOSE_TY_SCALAR_BASE..`.
+priv const CLOSE_TY_UNIT: u8 = 0u8
+priv const CLOSE_TY_BOOL: u8 = 1u8
+priv const CLOSE_TY_STRUCT: u8 = 2u8
+priv const CLOSE_TY_ENUM: u8 = 3u8
+priv const CLOSE_TY_TUPLE: u8 = 4u8
+priv const CLOSE_TY_ARRAY: u8 = 5u8
+priv const CLOSE_TY_SLICE: u8 = 6u8
+priv const CLOSE_TY_STR: u8 = 7u8
+priv const CLOSE_TY_BUF: u8 = 8u8
+priv const CLOSE_TY_FN: u8 = 9u8
+priv const CLOSE_TY_CLOSURE: u8 = 10u8
+priv const CLOSE_TY_CLOSURE_FWD: u8 = 11u8
+priv const CLOSE_TY_SIMD: u8 = 12u8
+priv const CLOSE_TY_VIEW: u8 = 13u8
+priv const CLOSE_TY_MUT: u8 = 14u8
+priv const CLOSE_TY_RUNTIME_CELL: u8 = 15u8
+priv const CLOSE_TY_SCALAR_BASE: u8 = 16u8
+
+@inline
+priv fn close_pack_raw_hash(h: blood.Hash, mut out: buf<u8>) {
+    pack_raw_digest(as_digest(h), mut out)
+}
+
+@inline
+priv fn close_unpack_raw_hash(
+    bytes: [u8], mut r: bind.Reader,
+) -> blood.Hash fails { std.Malformed } {
+    inst_hash_word(unpack_raw_digest(bytes, mut r)?)
+}
+
+@inline
+priv fn close_pack_maybe_hash(h: Option<blood.Hash>, mut out: buf<u8>) {
+    let d: Option<blood_core.ContentDigest> = match h {
+        .None => .None
+        .Some(v) => .Some(as_digest(v))
+    }
+    pack_raw_opt_digest(d, mut out)
+}
+
+@inline
+priv fn close_unpack_maybe_hash(
+    bytes: [u8], mut r: bind.Reader,
+) -> Option<blood.Hash> fails { std.Malformed } {
+    match unpack_raw_opt_digest(bytes, mut r)? {
+        .None => .None
+        .Some(d) => .Some(inst_hash_word(d))
+    }
+}
+
+@inline
+priv fn close_pack_raw_unit_id(id: blood.link.UnitId, mut out: buf<u8>) {
+    match id {
+        .Symbol { sym } => {
+            out.push(0u8)
+            pack_raw_digest(
+                blood_core.ContentDigest { a: sym.a, b: sym.b, c: sym.c, d: sym.d }, mut out,
+            )
+        }
+        .Content { hash } => {
+            out.push(1u8)
+            close_pack_raw_hash(hash, mut out)
+        }
+    }
+}
+
+@inline
+priv fn close_unpack_raw_unit_id(
+    bytes: [u8], mut r: bind.Reader,
+) -> blood.link.UnitId fails { std.Malformed } {
+    match bind.byte(bytes, mut r)? {
+        0u8 => {
+            let d = unpack_raw_digest(bytes, mut r)?
+            .Symbol { sym: compiler.SymbolHash { a: d.a, b: d.b, c: d.c, d: d.d } }
+        }
+        1u8 => .Content { hash: close_unpack_raw_hash(bytes, mut r)? }
+        _ => fail std.Malformed { at: r.at - 1 }
+    }
+}
+
+priv fn close_pack_resolved_refs(refs: [Option<blood.Hash>], mut out: buf<u8>) {
+    bind.Pack.pack(refs.len(), mut out)
+    for item in refs { close_pack_maybe_hash(item, mut out) }
+}
+
+priv fn close_unpack_resolved_refs(
+    bytes: [u8], mut r: bind.Reader,
+) -> Vec<Option<blood.Hash>> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<Option<blood.Hash>> = bind.open_vec_buf<Option<blood.Hash>>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    if r.at > bytes.len || count > bytes.len - r.at { fail std.Malformed { at: r.at } }
+    for _ in 0..count {
+        b.push(close_unpack_maybe_hash(bytes, mut r)?)
+    }
+    Vec { items: b }
+}
+
+priv fn close_pack_unit_refs(refs: [blood.UnitRef], mut out: buf<u8>) {
+    bind.Pack.pack(refs.len(), mut out)
+    for uref in refs {
+        match uref {
+            .Here => out.push(CLOSE_UREF_HERE)
+            .QuoteDef { slot } => {
+                out.push(CLOSE_UREF_QUOTE_DEF)
+                bind.Pack.pack(slot, mut out)
+            }
+            .Slot { slot, .. } => {
+                if close_unit_ref_has_payload(uref) {
+                    out.push(CLOSE_UREF_FULL)
+                    bind.Pack.pack(uref, mut out)
+                } else {
+                    out.push(if slot.forwarded { CLOSE_UREF_SLOT_FWD } else { CLOSE_UREF_SLOT })
+                }
+            }
+            .Member { index, .. } => {
+                if close_unit_ref_has_payload(uref) {
+                    out.push(CLOSE_UREF_FULL)
+                    bind.Pack.pack(uref, mut out)
+                } else {
+                    out.push(CLOSE_UREF_MEMBER)
+                    bind.Pack.pack(index, mut out)
+                }
+            }
+            .ResultOf { owner } => {
+                out.push(CLOSE_UREF_RESULT_OF)
+                bind.Pack.pack(owner, mut out)
+            }
+            .Impl { slot, .. } => {
+                if close_unit_ref_has_payload(uref) {
+                    out.push(CLOSE_UREF_FULL)
+                    bind.Pack.pack(uref, mut out)
+                } else {
+                    out.push(if slot.forwarded { CLOSE_UREF_IMPL_FWD } else { CLOSE_UREF_IMPL })
+                }
+            }
+            .ImplOp { imp, op } => {
+                out.push(CLOSE_UREF_IMPL_OP)
+                bind.Pack.pack(imp, mut out)
+                bind.Pack.pack(op, mut out)
+            }
+            .Closure { index } => {
+                out.push(CLOSE_UREF_CLOSURE)
+                bind.Pack.pack(index, mut out)
+            }
+            .CallbackResult { fields } => {
+                out.push(CLOSE_UREF_CALLBACK_RESULT)
+                bind.Pack.pack(fields, mut out)
+            }
+        }
+    }
+}
+
+priv fn close_unpack_unit_refs(
+    bytes: [u8], mut r: bind.Reader,
+) -> Vec<blood.UnitRef> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<blood.UnitRef> = bind.open_vec_buf<blood.UnitRef>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    if r.at > bytes.len || count > bytes.len - r.at { fail std.Malformed { at: r.at } }
+    for _ in 0..count {
+        let tag_at = r.at
+        let tag = bind.byte(bytes, mut r)?
+        let item: blood.UnitRef = match tag {
+            CLOSE_UREF_HERE => .Here
+            CLOSE_UREF_QUOTE_DEF => .QuoteDef { slot: bind.Pack.unpack<u16>(bytes, mut r)? }
+            CLOSE_UREF_SLOT => .Slot {
+                slot: blood.SlotPath { slots: [], forwarded: false },
+                type_args: [], evidence: [],
+            }
+            CLOSE_UREF_SLOT_FWD => .Slot {
+                slot: blood.SlotPath { slots: [], forwarded: true },
+                type_args: [], evidence: [],
+            }
+            CLOSE_UREF_MEMBER => .Member {
+                index: bind.Pack.unpack<u32>(bytes, mut r)?, type_args: [], evidence: [],
+            }
+            CLOSE_UREF_RESULT_OF => .ResultOf { owner: bind.Pack.unpack<u32>(bytes, mut r)? }
+            CLOSE_UREF_IMPL => .Impl {
+                slot: blood.SlotPath { slots: [], forwarded: false },
+                type_args: [], inner: [],
+            }
+            CLOSE_UREF_IMPL_FWD => .Impl {
+                slot: blood.SlotPath { slots: [], forwarded: true },
+                type_args: [], inner: [],
+            }
+            CLOSE_UREF_IMPL_OP => .ImplOp {
+                imp: bind.Pack.unpack<u32>(bytes, mut r)?,
+                op: bind.Pack.unpack<u32>(bytes, mut r)?,
+            }
+            CLOSE_UREF_CLOSURE => .Closure { index: bind.Pack.unpack<u32>(bytes, mut r)? }
+            CLOSE_UREF_CALLBACK_RESULT => .CallbackResult {
+                fields: bind.Pack.unpack<Vec<u32>>(bytes, mut r)?,
+            }
+            CLOSE_UREF_FULL => {
+                let full: blood.UnitRef = bind.Pack.unpack(bytes, mut r)?
+                if !close_unit_ref_has_payload(full) { fail std.Malformed { at: tag_at } }
+                move full
+            }
+            _ => fail std.Malformed { at: tag_at }
+        }
+        b.push(move item)
+    }
+    Vec { items: b }
+}
+
+@inline
+priv fn close_unpack_bir_scalar(
+    tag: u64, at: u64,
+) -> compiler.BirScalar fails { std.Malformed } {
+    if tag >= compiler.BIR_SCALARS.len() { fail std.Malformed { at } }
+    compiler.BIR_SCALARS[tag].scalar
+}
+
+/// Two-bit `ParamConvention` decode table inverting `compiler.convention_tag`
+/// (`CLOSE_CACHE_VERSION` 13). Keep `CLOSE_PARAM_CONVENTIONS.len() <= 4` so tags fit in the low
+/// 2 bits of `(ty << 2) | conv`. `close_pack_fn_params` delegates tag values to
+/// `compiler.convention_tag` inside an exhaustive match, and `snapshot_wire_tests.blood` checks
+/// `ParamConvention`'s declared variant list, length, and tag parity against this table.
+priv const CLOSE_PARAM_CONV_BITS: u64 = 2u64
+priv const CLOSE_PARAM_CONV_MASK: u64 = (1u64 << CLOSE_PARAM_CONV_BITS) - 1u64
+priv const CLOSE_PARAM_CONVENTIONS: [compiler.ParamConvention; 3] = [.Read, .Inout, .Move]
+
+@inline
+priv fn close_pack_fn_params(params: [compiler.BirFnParam], mut out: buf<u8>) {
+    bind.Pack.pack(params.len(), mut out)
+    for p in params {
+        let conv = match p.convention {
+            .Read | .Inout | .Move => compiler.convention_tag(p.convention).to_u64()
+        }
+        bind.Pack.pack((p.ty.to_u64() << CLOSE_PARAM_CONV_BITS) | conv, mut out)
+    }
+}
+
+@overflow(wrap)
+priv fn close_unpack_fn_params(
+    bytes: [u8], mut r: bind.Reader,
+) -> Vec<compiler.BirFnParam> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<compiler.BirFnParam> =
+        bind.open_vec_buf<compiler.BirFnParam>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    if r.at > bytes.len() || count > bytes.len() - r.at { fail std.Malformed { at: r.at } }
+    let max_conv = CLOSE_PARAM_CONVENTIONS.len() - 1u64
+    let max_packed: u64 = (std.u32.MAX.to_u64() << CLOSE_PARAM_CONV_BITS) | max_conv
+    for _ in 0..count {
+        let at = r.at
+        let packed = bind.unsigned(bytes, mut r, max_packed)?
+        let tag = packed & CLOSE_PARAM_CONV_MASK
+        if tag > max_conv { fail std.Malformed { at } }
+        let convention = CLOSE_PARAM_CONVENTIONS[tag]
+        b.push(compiler.BirFnParam { ty: (packed >> CLOSE_PARAM_CONV_BITS).to_u32(), convention })
+    }
+    Vec { items: b }
+}
+
+priv fn close_pack_unit_types(types: [compiler.BirTypeNode], mut out: buf<u8>) {
+    bind.Pack.pack(types.len(), mut out)
+    if types.len() >= 4u64 { out.reserve(types.len() * 2u64) }
+    for node in types {
+        match node {
+            .Unit => out.push(CLOSE_TY_UNIT)
+            .Bool => out.push(CLOSE_TY_BOOL)
+            .Scalar { scalar } => {
+                out.push(CLOSE_TY_SCALAR_BASE + compiler.scalar_tag(scalar).to_u8())
+            }
+            .Struct { def } => {
+                out.push(CLOSE_TY_STRUCT)
+                bind.Pack.pack(def, mut out)
+            }
+            .Enum { def } => {
+                out.push(CLOSE_TY_ENUM)
+                bind.Pack.pack(def, mut out)
+            }
+            .Tuple { items } => {
+                out.push(CLOSE_TY_TUPLE)
+                bind.Pack.pack(items, mut out)
+            }
+            .Array { elem, len } => {
+                out.push(CLOSE_TY_ARRAY)
+                bind.Pack.pack(elem, mut out)
+                bind.Pack.pack(len, mut out)
+            }
+            .Slice { elem } => {
+                out.push(CLOSE_TY_SLICE)
+                bind.Pack.pack(elem, mut out)
+            }
+            .Str => out.push(CLOSE_TY_STR)
+            .Buf { elem } => {
+                out.push(CLOSE_TY_BUF)
+                bind.Pack.pack(elem, mut out)
+            }
+            .Fn { params, ret } => {
+                out.push(CLOSE_TY_FN)
+                close_pack_fn_params(params.view_of(), mut out)
+                bind.Pack.pack(ret, mut out)
+            }
+            .Closure { params, ret, forwards_fails } => {
+                out.push(if forwards_fails { CLOSE_TY_CLOSURE_FWD } else { CLOSE_TY_CLOSURE })
+                close_pack_fn_params(params.view_of(), mut out)
+                bind.Pack.pack(ret, mut out)
+            }
+            .Simd { lane, width } => {
+                out.push(CLOSE_TY_SIMD)
+                out.push(compiler.scalar_tag(lane).to_u8())
+                bind.Pack.pack(width, mut out)
+            }
+            .View { elem } => {
+                out.push(CLOSE_TY_VIEW)
+                bind.Pack.pack(elem, mut out)
+            }
+            .Mut { elem } => {
+                out.push(CLOSE_TY_MUT)
+                bind.Pack.pack(elem, mut out)
+            }
+            .RuntimeCell { kind, elem } => {
+                out.push(CLOSE_TY_RUNTIME_CELL)
+                bind.Pack.pack(kind, mut out)
+                bind.Pack.pack(elem, mut out)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn close_unpack_unit_types(
+    bytes: [u8], mut r: bind.Reader,
+) -> Vec<compiler.BirTypeNode> fails { std.Malformed } {
+    let count: u64 = 0
+    let b: buf<compiler.BirTypeNode> =
+        bind.open_vec_buf<compiler.BirTypeNode>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    if r.at > bytes.len() || count > bytes.len() - r.at { fail std.Malformed { at: r.at } }
+    for _ in 0..count {
+        let tag_at = r.at
+        let tag = bind.byte(bytes, mut r)?
+        let item: compiler.BirTypeNode = if tag >= CLOSE_TY_SCALAR_BASE {
+            let idx = (tag - CLOSE_TY_SCALAR_BASE).to_u64()
+            .Scalar { scalar: close_unpack_bir_scalar(idx, tag_at)? }
+        } else {
+            match tag {
+                CLOSE_TY_UNIT => .Unit
+                CLOSE_TY_BOOL => .Bool
+                CLOSE_TY_STRUCT => .Struct { def: bind.Pack.unpack<u32>(bytes, mut r)? }
+                CLOSE_TY_ENUM => .Enum { def: bind.Pack.unpack<u32>(bytes, mut r)? }
+                CLOSE_TY_TUPLE => .Tuple { items: bind.Pack.unpack<Vec<u32>>(bytes, mut r)? }
+                CLOSE_TY_ARRAY => .Array {
+                    elem: bind.Pack.unpack<u32>(bytes, mut r)?,
+                    len: bind.Pack.unpack<u32>(bytes, mut r)?,
+                }
+                CLOSE_TY_SLICE => .Slice { elem: bind.Pack.unpack<u32>(bytes, mut r)? }
+                CLOSE_TY_STR => .Str
+                CLOSE_TY_BUF => .Buf { elem: bind.Pack.unpack<u32>(bytes, mut r)? }
+                CLOSE_TY_FN => {
+                    let params = close_unpack_fn_params(bytes, mut r)?
+                    let ret = bind.Pack.unpack<u32>(bytes, mut r)?
+                    .Fn { params: move params, ret }
+                }
+                CLOSE_TY_CLOSURE | CLOSE_TY_CLOSURE_FWD => {
+                    let params = close_unpack_fn_params(bytes, mut r)?
+                    let ret = bind.Pack.unpack<u32>(bytes, mut r)?
+                    .Closure {
+                        params: move params,
+                        ret,
+                        forwards_fails: tag == CLOSE_TY_CLOSURE_FWD,
+                    }
+                }
+                CLOSE_TY_SIMD => {
+                    let lane_at = r.at
+                    let lane = close_unpack_bir_scalar(bind.byte(bytes, mut r)?.to_u64(), lane_at)?
+                    let width = bind.Pack.unpack<u32>(bytes, mut r)?
+                    .Simd { lane, width }
+                }
+                CLOSE_TY_VIEW => .View { elem: bind.Pack.unpack<u32>(bytes, mut r)? }
+                CLOSE_TY_MUT => .Mut { elem: bind.Pack.unpack<u32>(bytes, mut r)? }
+                CLOSE_TY_RUNTIME_CELL => {
+                    let kind = bind.Pack.unpack<compiler.RuntimeCellKind>(bytes, mut r)?
+                    let elem = bind.Pack.unpack<u32>(bytes, mut r)?
+                    .RuntimeCell { kind, elem }
+                }
+                _ => fail std.Malformed { at: tag_at }
+            }
+        }
+        b.push(move item)
+    }
+    Vec { items: b }
+}
+
+priv fn close_pack_raw_unit(u: blood.Unit, mut out: buf<u8>) {
+    bind.Pack.pack(u.group, mut out)
+    bind.Pack.pack(u.forwarded_caps, mut out)
+    close_pack_raw_hash(u.hash, mut out)
+    bind.Pack.pack(u.strings, mut out)
+    close_pack_unit_types(u.types.view_of(), mut out)
+    close_pack_unit_refs(u.refs.view_of(), mut out)
+    bind.pack_u8_vec(u.body, mut out)
+    bind.Pack.pack(u.type_args, mut out)
+}
+
+priv fn close_unpack_raw_unit(
+    bytes: [u8], mut r: bind.Reader,
+) -> blood.Unit fails { std.Malformed } {
+    bind.enter(mut r)?
+    defer bind.leave(mut r)
+    let group: Option<blood.GroupMember> = bind.Pack.unpack(bytes, mut r)?
+    let forwarded_caps: u32 = bind.Pack.unpack(bytes, mut r)?
+    let hash = close_unpack_raw_hash(bytes, mut r)?
+    let strings: Vec<str> = bind.Pack.unpack(bytes, mut r)?
+    let types = close_unpack_unit_types(bytes, mut r)?
+    let refs = close_unpack_unit_refs(bytes, mut r)?
+    let body = bind.unpack_u8_vec(bytes, mut r)?
+    let type_args: Vec<blood.TyTree> = bind.Pack.unpack(bytes, mut r)?
+    blood.Unit {
+        group, forwarded_caps, hash,
+        strings: move strings, types: move types, refs: move refs,
+        body: move body, type_args: move type_args,
+    }
+}
+
+priv fn close_pack_unit_head(
+    id: blood.link.UnitId,
+    content: blood.Hash,
+    content_digest: blood.Hash,
+    unit: blood.Unit,
+    refs: [Option<blood.Hash>],
+    symbol: Option<compiler.SymbolName>,
+    mut out: buf<u8>,
+) {
+    close_pack_raw_unit_id(id, mut out)
+    close_pack_raw_hash(content, mut out)
+    close_pack_raw_hash(content_digest, mut out)
+    close_pack_raw_unit(unit, mut out)
+    close_pack_resolved_refs(refs, mut out)
+    bind.Pack.pack(symbol, mut out)
+}
+
+priv fn close_pack_unit_tail(
+    inst_digest: Option<blood.Hash>,
+    stub_marks: Option<blood.link.BodyMarks>,
+    mut out: buf<u8>,
+) {
+    close_pack_maybe_hash(inst_digest, mut out)
+    bind.Pack.pack(stub_marks, mut out)
+}
+
+impl bind.Pack for FinalUnitWire {
+    fn pack(x: Self, mut out: buf<u8>) {
+        close_pack_unit_head(
+            x.id, x.content, x.content_digest, x.unit,
+            x.refs.view_of(), x.symbol, mut out,
+        )
+        bind.Pack.pack(x.origin, mut out)
+        close_pack_unit_tail(x.inst_digest, x.stub_marks, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> FinalUnitWire fails { std.Malformed } {
+        bind.enter(mut r)?
+        defer bind.leave(mut r)
+        let id = close_unpack_raw_unit_id(bytes, mut r)?
+        let content = close_unpack_raw_hash(bytes, mut r)?
+        let content_digest = close_unpack_raw_hash(bytes, mut r)?
+        let unit = close_unpack_raw_unit(bytes, mut r)?
+        let refs = close_unpack_resolved_refs(bytes, mut r)?
+        let symbol: Option<compiler.SymbolName> = bind.Pack.unpack(bytes, mut r)?
+        let origin: InstOriginWire = bind.Pack.unpack(bytes, mut r)?
+        let inst_digest = close_unpack_maybe_hash(bytes, mut r)?
+        let stub_marks: Option<blood.link.BodyMarks> = bind.Pack.unpack(bytes, mut r)?
+        FinalUnitWire {
+            id, content, content_digest,
+            unit: move unit, refs: move refs, symbol: move symbol,
+            origin: move origin, inst_digest, stub_marks,
+        }
+    }
+}
+
+/// The `FinalUnitWire` bytes of `fu`, written from the borrowed unit via the same field helpers
+/// as `impl bind.Pack for FinalUnitWire` so both match byte-for-byte.
 priv fn close_pack_unit(fu: FinalUnit, mut out: Vec<u8>) {
-    bind.Pack.pack(fu.id, mut out.items)
-    bind.Pack.pack(fu.content, mut out.items)
-    bind.Pack.pack(fu.content_digest, mut out.items)
-    bind.Pack.pack(fu.unit.unit, mut out.items)
-    bind.Pack.pack(fu.unit.refs, mut out.items)
-    bind.Pack.pack(fu.unit.symbol, mut out.items)
+    close_pack_unit_head(
+        fu.id, fu.content, fu.content_digest, fu.unit.unit,
+        fu.unit.refs.view_of(), fu.unit.symbol, mut out.items,
+    )
     close_pack_origin(fu.unit.origin, mut out)
-    bind.Pack.pack(fu.unit.inst_digest, mut out.items)
-    bind.Pack.pack(fu.unit.stub_marks, mut out.items)
+    close_pack_unit_tail(fu.unit.inst_digest, fu.unit.stub_marks, mut out.items)
 }
 
 /// The `Vec<CloseBucketItem>` bytes of `units[idxs]`: the item count, then each `unit_index` and
@@ -769,7 +1298,8 @@ priv fn close_unit_from_wire(move w: FinalUnitWire) -> FinalUnit {
         unit: blood.link.LinkUnit {
             id: w.content, unit: move w.unit, refs: move w.refs
             nominals: [], symbol: move w.symbol
-            origin: close_origin(w.origin), inst_digest: w.inst_digest, stub_marks: w.stub_marks
+            origin: close_origin_owned(move w.origin),
+            inst_digest: w.inst_digest, stub_marks: w.stub_marks
         }
     }
 }

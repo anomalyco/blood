@@ -30,7 +30,12 @@ priv const KNOWN_MAX_BAKE_DEPTH: u64 = 128
 priv const KNOWN_BUDGET_FACTOR: u64 = 128
 priv const KNOWN_BUDGET_BASE: u64 = 1_000_000
 
-priv struct KnownCase { priv name: str, priv fields: Vec<str>, priv tys: Vec<u32> }
+priv struct KnownCase {
+    priv name: str,
+    priv fields: Vec<str>,
+    priv tys: Vec<u32>,
+    priv field_off: u32 = 0,
+}
 
 priv struct KnownNominal {
     priv cases: Vec<KnownCase>,
@@ -47,7 +52,9 @@ priv struct KnownUnit {
     priv noms: Vec<u32>,
     priv fns: Vec<u32>,
     priv consts: Vec<u32>,
-    priv inout_slots: std.BitSet,
+    priv blk_off: u32,
+    priv reg_off: u32,
+    priv slot_off: u32,
 }
 
 priv struct KnownProgram {
@@ -55,8 +62,8 @@ priv struct KnownProgram {
     priv units: Vec<KnownUnit>,
     priv consts: [KnownConst],
     priv const_defs: Vec<Vec<u32>>,
-    priv callers: Vec<Vec<u32>>,
-    priv nom_readers: Vec<Vec<u32>>,
+    /// Owning unit index for each flat global block id (`blk_off + block_idx`).
+    priv blk_unit: Vec<u32>,
 }
 
 priv struct KnownScratch {
@@ -66,7 +73,24 @@ priv struct KnownScratch {
     priv arms: Vec<u64>,
     priv seen_case: Vec<u32>,
     priv case_stamp: u32,
-    priv blk_q: Vec<u32>,
+}
+
+/// Flat singly-linked subscriber arena of global block ids (`KNOWN_NONE` ends a
+/// list). Each fact cell stores a head index drained when the cell grows; woken
+/// blocks re-subscribe on their next read while the cell stays below top.
+priv struct KnownSubs {
+    priv blk: Vec<u32> = [],
+    priv next: Vec<u32> = [],
+    priv free: u32 = KNOWN_NONE,
+    /// Shared by `regs` and `tags` for each register (`reg_off + r`).
+    priv reg: Vec<u32> = [],
+    priv slot: Vec<u32> = [],
+    priv field: Vec<u32> = [],
+    priv ret: Vec<u32> = [],
+    /// Woken when `made[n]` grows or `open[n]` becomes true.
+    priv nom_tag: Vec<u32> = [],
+    /// Woken only when `open[n]` becomes true.
+    priv nom_open: Vec<u32> = [],
 }
 
 priv struct KnownFacts {
@@ -84,12 +108,15 @@ priv struct KnownFacts {
     /// `KNOWN_NONE` once it may hold any other value (including opened enums).
     priv tags: Vec<Vec<u32>>,
     priv live: Vec<bool>,
-    priv queued: Vec<bool>,
-    priv queue: Vec<u32>,
-    priv q_head: u64,
-    /// Currently visited unit index (`std.u64.MAX` outside [[known_visit]]).
-    priv cur: u64,
-    priv local_dirty: bool,
+    priv blk_queued: Vec<bool> = [],
+    priv blk_seen: Vec<bool> = [],
+    priv blk_widen: Vec<bool> = [],
+    priv queue: Vec<u32> = [],
+    priv q_head: u64 = 0,
+    priv widen_blks: Vec<u32> = [],
+    /// Currently visited global block id (`KNOWN_NONE` outside [[known_visit_blk]]).
+    priv cur_blk: u32 = KNOWN_NONE,
+    priv subs: KnownSubs = KnownSubs {},
     priv budget: u64,
     /// Lazy per-const `(scope, ty)` stamp per node for cycle-safe DAG walking.
     priv baked: Vec<Vec<u64>>,
@@ -105,9 +132,6 @@ priv fn known_row(rows: Vec<u32>, def: u32) -> u32 {
 }
 priv fn known_reg(x: KnownFacts, b: u64, r: u32) -> Known {
     if r.to_u64() < x.regs[b].len() { x.regs[b][r.to_u64()] } else { .Any }
-}
-priv fn known_slot(x: KnownFacts, b: u64, s: u32) -> Known {
-    if s.to_u64() < x.slots[b].len() { x.slots[b][s.to_u64()] } else { .Any }
 }
 priv fn known_tag(x: KnownFacts, b: u64, r: u32) -> u32 {
     if r.to_u64() < x.tags[b].len() { x.tags[b][r.to_u64()] } else { KNOWN_NONE }
@@ -125,26 +149,115 @@ priv fn known_spend(mut x: KnownFacts, cost: u64) -> bool {
     if x.budget < cost { x.budget = 0; x.abort = true; false } else { x.budget -= cost; true }
 }
 
-priv fn known_enqueue(mut x: KnownFacts, b: u64) {
-    if b == x.cur { x.local_dirty = true; return }
-    if b < x.live.len() && x.live[b] && !x.queued[b] {
-        x.queued[b] = true
-        x.queue.push(b.to_u32())
+priv fn known_enqueue_blk(mut x: KnownFacts, gid: u32) {
+    let gi = gid.to_u64()
+    if gi < x.blk_queued.len() && !x.blk_queued[gi] {
+        x.blk_queued[gi] = true
+        x.queue.push(gid)
     }
 }
 
-priv fn known_wake_list(mut x: KnownFacts, list: Vec<u32>) {
-    if list.is_empty() || !known_spend(mut x, list.len()) { return }
-    for u in list { known_enqueue(mut x, u.to_u64()) }
+priv fn known_mark_widen(mut x: KnownFacts) {
+    let gid = x.cur_blk
+    if gid == KNOWN_NONE { return }
+    let gi = gid.to_u64()
+    if !x.blk_widen[gi] {
+        x.blk_widen[gi] = true
+        x.widen_blks.push(gid)
+    }
 }
 
-priv fn known_pop_queue(mut x: KnownFacts) -> Option<u64> {
+priv fn known_sub(mut x: KnownFacts, head: u32) -> u32 {
+    let gid = x.cur_blk
+    if gid == KNOWN_NONE { return head }
+    if head != KNOWN_NONE && x.subs.blk[head.to_u64()] == gid { return head }
+    if !known_spend(mut x, 1) { return head }
+    if x.subs.free != KNOWN_NONE {
+        let id = x.subs.free
+        let ii = id.to_u64()
+        x.subs.free = x.subs.next[ii]
+        x.subs.blk[ii] = gid
+        x.subs.next[ii] = head
+        return id
+    }
+    if x.subs.blk.len() >= (KNOWN_NONE - 1).to_u64() { x.abort = true; return head }
+    let id = x.subs.blk.len().to_u32()
+    x.subs.blk.push(gid)
+    x.subs.next.push(head)
+    id
+}
+
+priv fn known_wake_head(mut x: KnownFacts, head: u32) {
+    let p = head
+    while p != KNOWN_NONE {
+        if !known_spend(mut x, 1) { return }
+        let pi = p.to_u64()
+        let gid = x.subs.blk[pi]
+        let next = x.subs.next[pi]
+        x.subs.next[pi] = x.subs.free
+        x.subs.free = p
+        known_enqueue_blk(mut x, gid)
+        p = next
+    }
+}
+
+priv fn known_sub_nom_tag(mut x: KnownFacts, n: u64) {
+    if !x.open[n] {
+        let h = x.subs.nom_tag[n]
+        x.subs.nom_tag[n] = known_sub(mut x, h)
+    }
+}
+
+priv fn known_sub_nom_open(mut x: KnownFacts, n: u64) {
+    if !x.open[n] {
+        let h = x.subs.nom_open[n]
+        x.subs.nom_open[n] = known_sub(mut x, h)
+    }
+}
+
+priv fn known_read_reg(w: KnownProgram, mut x: KnownFacts, b: u64, r: u32) -> Known {
+    let i = r.to_u64()
+    if i >= x.regs[b].len() { return .Any }
+    let v = x.regs[b][i]
+    if !(v is .Any) {
+        let idx = w.units[b].reg_off.to_u64() + i
+        let h = x.subs.reg[idx]
+        x.subs.reg[idx] = known_sub(mut x, h)
+    }
+    v
+}
+
+priv fn known_read_tag(w: KnownProgram, mut x: KnownFacts, b: u64, r: u32) -> u32 {
+    let i = r.to_u64()
+    if i >= x.tags[b].len() { return KNOWN_NONE }
+    let t = x.tags[b][i]
+    if t != KNOWN_NONE {
+        let idx = w.units[b].reg_off.to_u64() + i
+        let h = x.subs.reg[idx]
+        x.subs.reg[idx] = known_sub(mut x, h)
+    }
+    t
+}
+
+priv fn known_read_slot(w: KnownProgram, mut x: KnownFacts, b: u64, s: u32) -> Known {
+    let i = s.to_u64()
+    if i >= x.slots[b].len() { return .Any }
+    let v = x.slots[b][i]
+    if !(v is .Any) {
+        let idx = w.units[b].slot_off.to_u64() + i
+        let h = x.subs.slot[idx]
+        x.subs.slot[idx] = known_sub(mut x, h)
+    }
+    v
+}
+
+priv fn known_pop_queue(mut x: KnownFacts) -> Option<u32> {
     if x.q_head >= x.queue.len() { return .None }
-    let b = x.queue[x.q_head].to_u64()
+    let gid = x.queue[x.q_head]
     x.q_head += 1
     if x.q_head == x.queue.len() { x.queue.clear(); x.q_head = 0 }
-    x.queued[b] = false
-    .Some(b)
+    x.blk_queued[gid.to_u64()] = false
+    .Some(gid)
 }
 
 priv fn known_grow_field(
@@ -157,17 +270,27 @@ priv fn known_grow_field(
     let now = known_join(old, v)
     if now != old {
         x.fields[n][case][i] = now
-        known_wake_list(mut x, w.nom_readers[n])
+        let idx = w.noms[n].cases[case].field_off.to_u64() + i
+        let h = x.subs.field[idx]
+        if h != KNOWN_NONE { x.subs.field[idx] = KNOWN_NONE; known_wake_head(mut x, h) }
     }
 }
 
-priv fn known_field(x: KnownFacts, nom: u32, case: u64, i: u64) -> Known {
+priv fn known_read_field(
+    w: KnownProgram, mut x: KnownFacts, nom: u32, case: u64, i: u64,
+) -> Known {
     if nom == KNOWN_NONE { return .Any }
     let n = nom.to_u64()
     if n >= x.fields.len() || case >= x.fields[n].len() || i >= x.fields[n][case].len() {
         return .Any
     }
-    x.fields[n][case][i]
+    let v = x.fields[n][case][i]
+    if !(v is .Any) {
+        let idx = w.noms[n].cases[case].field_off.to_u64() + i
+        let h = x.subs.field[idx]
+        x.subs.field[idx] = known_sub(mut x, h)
+    }
+    v
 }
 
 priv fn known_grow_slot(w: KnownProgram, mut x: KnownFacts, b: u64, s: u32, v: Known) {
@@ -176,29 +299,33 @@ priv fn known_grow_slot(w: KnownProgram, mut x: KnownFacts, b: u64, s: u32, v: K
     let now = known_join(x.slots[b][i], v)
     if now != x.slots[b][i] {
         x.slots[b][i] = now
-        known_enqueue(mut x, b)
-        if w.units[b].inout_slots.get(i) { known_wake_list(mut x, w.callers[b]) }
+        let idx = w.units[b].slot_off.to_u64() + i
+        let h = x.subs.slot[idx]
+        if h != KNOWN_NONE { x.subs.slot[idx] = KNOWN_NONE; known_wake_head(mut x, h) }
     }
 }
 
-priv fn known_grow_reg(mut x: KnownFacts, b: u64, r: u32, v: Known) -> bool {
+priv fn known_grow_reg(w: KnownProgram, mut x: KnownFacts, b: u64, r: u32, v: Known) -> bool {
     let i = r.to_u64()
     if i >= x.regs[b].len() { x.abort = true; return false }
     let now = known_join(x.regs[b][i], v)
     if now == x.regs[b][i] { return false }
     x.regs[b][i] = now
-    known_enqueue(mut x, b)
+    let idx = w.units[b].reg_off.to_u64() + i
+    let h = x.subs.reg[idx]
+    if h != KNOWN_NONE { x.subs.reg[idx] = KNOWN_NONE; known_wake_head(mut x, h) }
     true
 }
 
-priv fn known_make(w: KnownProgram, mut x: KnownFacts, nom: u32, case: u32) {
+priv fn known_make(mut x: KnownFacts, nom: u32, case: u32) {
     if nom == KNOWN_NONE { return }
     let (n, c) = (nom.to_u64(), case.to_u64())
     if n < x.made.len() && c < x.made[n].len() && !x.made[n][c] {
         x.made[n][c] = true
         if x.made_count[n] == 0 { x.first_made[n] = case }
         x.made_count[n] += 1
-        known_wake_list(mut x, w.nom_readers[n])
+        let h = x.subs.nom_tag[n]
+        if h != KNOWN_NONE { x.subs.nom_tag[n] = KNOWN_NONE; known_wake_head(mut x, h) }
     }
 }
 
@@ -212,21 +339,26 @@ priv fn known_any_made(x: KnownFacts, nom: u32) -> bool {
     n < x.made_count.len() && x.made_count[n] > 0
 }
 
-priv fn known_enter(mut x: KnownFacts, b: u64) {
+priv fn known_enter(w: KnownProgram, mut x: KnownFacts, b: u64) {
     if b < x.live.len() && !x.live[b] {
         x.live[b] = true
-        known_enqueue(mut x, b)
+        if !w.units[b].f.blocks.is_empty() {
+            x.run[b][0] = true
+            known_enqueue_blk(mut x, w.units[b].blk_off)
+        }
     }
 }
 
-priv fn known_tag_def(mut x: KnownFacts, b: u64, r: u32, nom: u32) -> bool {
+priv fn known_tag_def(w: KnownProgram, mut x: KnownFacts, b: u64, r: u32, nom: u32) -> bool {
     let i = r.to_u64()
     if i >= x.tags[b].len() { x.abort = true; return false }
     let want = if nom >= KNOWN_NONE - 1 { KNOWN_NONE } else { nom + 1 }
     let old = x.tags[b][i]
     if old == want || old == KNOWN_NONE { return false }
     x.tags[b][i] = if old == 0 { want } else { KNOWN_NONE }
-    known_enqueue(mut x, b)
+    let idx = w.units[b].reg_off.to_u64() + i
+    let h = x.subs.reg[idx]
+    if h != KNOWN_NONE { x.subs.reg[idx] = KNOWN_NONE; known_wake_head(mut x, h) }
     true
 }
 
@@ -301,11 +433,22 @@ priv fn known_drain_open(w: KnownProgram, mut x: KnownFacts, mut pending: Vec<u6
         x.open[n] = true; x.escaped[n] = true
         x.made_count[n] = nc
         if nc > 0 { x.first_made[n] = 0 }
-        known_wake_list(mut x, w.nom_readers[n])
+        let th = x.subs.nom_tag[n]
+        if th != KNOWN_NONE { x.subs.nom_tag[n] = KNOWN_NONE; known_wake_head(mut x, th) }
+        let oh = x.subs.nom_open[n]
+        if oh != KNOWN_NONE { x.subs.nom_open[n] = KNOWN_NONE; known_wake_head(mut x, oh) }
+        if x.abort { return }
         for c in 0..nc {
             x.made[n][c] = true
+            let fo = w.noms[n].cases[c].field_off.to_u64()
             for i in 0..w.noms[n].cases[c].tys.len() {
                 x.fields[n][c][i] = .Any
+                let fh = x.subs.field[fo + i]
+                if fh != KNOWN_NONE {
+                    x.subs.field[fo + i] = KNOWN_NONE
+                    known_wake_head(mut x, fh)
+                    if x.abort { return }
+                }
                 let fty = w.noms[n].cases[c].tys[i]
                 if !known_collect_nom_field(w, n, fty, false, mut unused, mut pending) {
                     x.abort = true; return
@@ -388,10 +531,10 @@ priv fn known_place_field(
     }
 }
 
-priv fn known_held(w: KnownProgram, x: KnownFacts, b: u64, p: compiler.BirPlace) -> Known {
-    if p.projections.is_empty() { return known_slot(x, b, p.root) }
+priv fn known_held(w: KnownProgram, mut x: KnownFacts, b: u64, p: compiler.BirPlace) -> Known {
+    if p.projections.is_empty() { return known_read_slot(w, mut x, b, p.root) }
     let (nom, case, i) = known_place_field(w, b, p) ?? return .Any
-    known_field(x, nom, case, i)
+    known_read_field(w, mut x, nom, case, i)
 }
 
 /// Joins `v` into `p`. Unmodeled writes (`.Deref`, `.Index`, `.UnionField`,
@@ -417,12 +560,12 @@ priv fn known_put(w: KnownProgram, mut x: KnownFacts, b: u64, p: compiler.BirPla
     }
 }
 
-priv fn known_scalar_fits_nom(w: KnownProgram, sc: compiler.BirScalar, nom: u32) -> bool {
+priv fn known_scalar_fits_nom(noms: Vec<KnownNominal>, sc: compiler.BirScalar, nom: u32) -> bool {
     if compiler.is_float(sc) || compiler.is_signed_int(sc) { return false }
     let n = nom.to_u64()
-    if n >= w.noms.len() { return false }
+    if n >= noms.len() { return false }
     let bits = compiler.bit_width(sc)
-    bits >= 64 || w.noms[n].cases.len() <= (1u64 << bits)
+    bits >= 64 || noms[n].cases.len() <= (1u64 << bits)
 }
 
 priv fn known_tag_fits(w: KnownProgram, b: u64, dst: u32, nom: u32) -> bool {
@@ -430,7 +573,7 @@ priv fn known_tag_fits(w: KnownProgram, b: u64, dst: u32, nom: u32) -> bool {
     let ty = (known_reg_ty(w, b, dst) ?? return false).to_u64()
     ty < w.units[b].types.len()
         && w.units[b].types[ty] is .Scalar { scalar }
-        && known_scalar_fits_nom(w, scalar, nom)
+        && known_scalar_fits_nom(w.noms, scalar, nom)
 }
 
 /// Tag of enum value `v` for row `nom`. Stays `Never` while `made[nom]` is
@@ -453,7 +596,7 @@ priv fn known_tag_of(x: KnownFacts, nom: u32, v: Known) -> Known {
 }
 
 priv fn known_binary(
-    w: KnownProgram, x: KnownFacts, b: u64, op: compiler.BirBinOp, ty: u32, l: u32, r: u32,
+    w: KnownProgram, mut x: KnownFacts, b: u64, op: compiler.BirBinOp, ty: u32, l: u32, r: u32,
 ) -> Known {
     if ty.to_u64() >= w.units[b].types.len() { return .Any }
     let (is_bool, unsigned) = match w.units[b].types[ty.to_u64()] {
@@ -464,7 +607,8 @@ priv fn known_binary(
         }
         _ => return .Any
     }
-    let (a, c) = (known_reg(x, b, l), known_reg(x, b, r))
+    let a = known_read_reg(w, mut x, b, l)
+    let c = known_read_reg(w, mut x, b, r)
     if a is .Never || c is .Never { return .Never }
     if a is .Bits { v: p } && c is .Bits { v: q } {
         return match op {
@@ -476,12 +620,20 @@ priv fn known_binary(
         }
     }
     for (tag, other) in [(l, c), (r, a)] {
-        let e = known_tag(x, b, tag)
-        if e != 0 && e != KNOWN_NONE && !x.open[(e - 1).to_u64()] && other is .Bits { v: q } {
-            if !known_any_made(x, e - 1) { return .Never }
-            if !known_is_made(x, e - 1, q) {
-                if op is .Eq { return known_flag(false) }
-                if op is .Ne { return known_flag(true) }
+        if other is .Bits { v: q } {
+            let e = known_read_tag(w, mut x, b, tag)
+            if e != 0 && e != KNOWN_NONE {
+                let n = (e - 1).to_u64()
+                if !x.open[n] {
+                    if !known_any_made(x, e - 1) {
+                        known_sub_nom_tag(mut x, n)
+                        return .Never
+                    }
+                    if (op is .Eq | .Ne) && !known_is_made(x, e - 1, q) {
+                        known_sub_nom_tag(mut x, n)
+                        return known_flag(op is .Ne)
+                    }
+                }
             }
         }
     }
@@ -539,7 +691,7 @@ priv fn known_bake(
             let n = if nom == KNOWN_NONE { 0 } else { w.noms[nom.to_u64()].cases.len() }
             for c in 0..n {
                 if w.noms[nom.to_u64()].cases[c].name != variant { continue }
-                known_make(w, mut x, nom, c.to_u32())
+                known_make(mut x, nom, c.to_u32())
                 if first && !known_bake_fields(w, mut x, k, nom, c, fields, depth + 1) {
                     known_open(w, mut x, types, defs, ty)
                 }
@@ -641,21 +793,25 @@ priv fn known_call(
         return .Any
     }
     let to = row.to_u64()
-    known_enter(mut x, to)
+    known_enter(w, mut x, to)
     let params = w.units[to].f.params
     for i in 0..params.len() {
         let s = params[i].slot
         match args[i] {
             .ByValue { reg, .. } => {
-                if reg.to_u64() >= x.regs[b].len() { x.abort = true; return .Any }
-                let v = x.regs[b][reg.to_u64()]
-                known_grow_slot(w, mut x, to, s, v)
+                if reg.to_u64() >= x.regs[b].len() || s.to_u64() >= x.slots[to].len() {
+                    x.abort = true; return .Any
+                }
+                if !(x.slots[to][s.to_u64()] is .Any) {
+                    let v = known_read_reg(w, mut x, b, reg)
+                    known_grow_slot(w, mut x, to, s, v)
+                }
             }
             .ByPlace { place, convention } => {
-                let v = known_held(w, x, b, place)
+                let v = known_held(w, mut x, b, place)
                 known_grow_slot(w, mut x, to, s, v)
                 if params[i].convention is .Inout {
-                    let back = known_slot(x, to, s)
+                    let back = known_read_slot(w, mut x, to, s)
                     known_put(w, mut x, b, place, back)
                 } else if convention is .Inout {
                     known_put(w, mut x, b, place, .Any)
@@ -663,12 +819,17 @@ priv fn known_call(
             }
         }
     }
-    x.rets[to]
+    let rv = x.rets[to]
+    if !(rv is .Any) {
+        let h = x.subs.ret[to]
+        x.subs.ret[to] = known_sub(mut x, h)
+    }
+    rv
 }
 
 priv fn known_root(w: KnownProgram, mut x: KnownFacts, b: u64) {
     if b >= w.units.len() { return }
-    known_enter(mut x, b)
+    known_enter(w, mut x, b)
     for p in w.units[b].f.params {
         known_grow_slot(w, mut x, b, p.slot, .Any)
         known_open_in(w, mut x, b, p.ty)
@@ -694,44 +855,67 @@ priv fn known_lend_may_write(w: KnownProgram, b: u64, dst: u32) -> bool {
 }
 
 priv fn known_learn_tag(
-    w: KnownProgram, x: KnownFacts, b: u64, dst: u32, enum_hash: u32, src_val: Known,
+    w: KnownProgram, mut x: KnownFacts, b: u64, dst: u32, enum_hash: u32, src_val: Known,
 ) -> (u32, Known) {
     let nom = known_row(w.units[b].noms, enum_hash)
+    // Mark before the tag-width check so [[known_widen_empty_live]] still sees every live tag read.
+    if nom != KNOWN_NONE && !(src_val is .Never) && !known_any_made(x, nom) {
+        known_mark_widen(mut x)
+    }
     if !known_tag_fits(w, b, dst, nom) { return (KNOWN_NONE, .Any) }
-    let owner = if x.open[nom.to_u64()] { KNOWN_NONE } else { nom }
+    let n = nom.to_u64()
+    let is_open = x.open[n]
+    if !is_open {
+        if (src_val is .Bits | .Any) && x.made_count[n] < 2 && !x.made[n].is_empty() {
+            known_sub_nom_tag(mut x, n)
+        } else {
+            known_sub_nom_open(mut x, n)
+        }
+    }
+    let owner = if is_open { KNOWN_NONE } else { nom }
     (owner, known_tag_of(x, nom, src_val))
 }
 
 priv fn known_learn(
-    w: KnownProgram, mut x: KnownFacts, b: u64, op: compiler.BirOp, mut sc: KnownScratch,
+    w: KnownProgram, mut x: KnownFacts, b: u64, op: compiler.BirOp, first: bool,
+    mut sc: KnownScratch,
 ) {
     let noms = w.units[b].noms
     let tag: u32 = KNOWN_NONE
     let v: Option<(u32, Known)> = match op {
-        .Const { dst, value } => .Some((dst, match value {
-            .Unit => .Bits { v: 0 }
-            .Bool { value: on } => known_flag(on)
-            .Scalar { scalar, bits } => known_scalar(scalar, bits)
-        }))
-        .Copy { dst, src } => .Some((dst, known_reg(x, b, src)))
-        .Unary { dst, op: .BoolNot, src, .. } => .Some((dst, match known_reg(x, b, src) {
+        .Const { dst, value } => {
+            if !first { return }
+            .Some((dst, match value {
+                .Unit => .Bits { v: 0 }
+                .Bool { value: on } => known_flag(on)
+                .Scalar { scalar, bits } => known_scalar(scalar, bits)
+            }))
+        }
+        .Copy { dst, src } => .Some((dst, known_read_reg(w, mut x, b, src)))
+        .Unary { dst, op: .BoolNot, src, .. } => .Some((dst, match known_read_reg(w, mut x, b, src) {
             .Never => .Never, .Bits { v } => known_flag(v == 0), _ => .Any
         }))
         .Binary { dst, operand_ty, op: o, lhs, rhs } => {
-            .Some((dst, known_binary(w, x, b, o, operand_ty, lhs, rhs)))
+            .Some((dst, known_binary(w, mut x, b, o, operand_ty, lhs, rhs)))
         }
         .MakeStruct { dst, struct_hash, fields } => {
             let nom = known_row(noms, struct_hash)
             let ok = nom != KNOWN_NONE && w.noms[nom.to_u64()].cases.len() == 1
                 && w.noms[nom.to_u64()].cases[0].tys.len() == fields.len()
             if ok {
-                for i in 0..fields.len() {
-                    let fv = known_reg(x, b, fields[i]); known_grow_field(w, mut x, nom, 0, i, fv)
+                let n = nom.to_u64()
+                if !x.open[n] {
+                    for i in 0..fields.len() {
+                        if x.fields[n][0][i] is .Any { continue }
+                        let fv = known_read_reg(w, mut x, b, fields[i])
+                        known_grow_field(w, mut x, nom, 0, i, fv)
+                    }
                 }
-            } else {
+            } else if first {
                 known_open_reg(w, mut x, b, dst)
                 for r in fields { known_open_reg(w, mut x, b, r) }
             }
+            if !first { return }
             .Some((dst, .Any))
         }
         .MakeEnum { dst, enum_hash, variant_idx, fields }
@@ -740,13 +924,19 @@ priv fn known_learn(
             let ok = nom != KNOWN_NONE && vi < w.noms[nom.to_u64()].cases.len()
                 && w.noms[nom.to_u64()].cases[vi].tys.len() == fields.len()
             if ok {
-                known_make(w, mut x, nom, variant_idx)
-                for i in 0..fields.len() {
-                    let fv = known_reg(x, b, fields[i])
-                    known_grow_field(w, mut x, nom, vi, i, fv)
+                if first { known_make(mut x, nom, variant_idx) }
+                let n = nom.to_u64()
+                if !x.open[n] {
+                    for i in 0..fields.len() {
+                        if x.fields[n][vi][i] is .Any { continue }
+                        let fv = known_read_reg(w, mut x, b, fields[i])
+                        known_grow_field(w, mut x, nom, vi, i, fv)
+                    }
                 }
+                if !first { return }
                 .Some((dst, .Case { v: variant_idx }))
             } else {
+                if !first { return }
                 known_open_reg(w, mut x, b, dst)
                 for r in fields { known_open_reg(w, mut x, b, r) }
                 .Some((dst, .Any))
@@ -755,40 +945,50 @@ priv fn known_learn(
         .ExtractField { dst, base_ty, field_idx, .. } => {
             let out = if base_ty.to_u64() < w.units[b].types.len()
                 && w.units[b].types[base_ty.to_u64()] is .Struct { def }
-            { known_field(x, known_row(noms, def), 0, field_idx) } else { Known.Any }
+            { known_read_field(w, mut x, known_row(noms, def), 0, field_idx) } else { Known.Any }
             .Some((dst, out))
         }
         .ExtractEnumField { dst, enum_hash, variant_idx, field_idx, .. }
         | .TakeRec { dst, enum_hash, variant_idx, field_idx, .. } => {
             let nom = known_row(noms, enum_hash)
-            .Some((dst, known_field(x, nom, variant_idx.to_u64(), field_idx)))
+            .Some((dst, known_read_field(w, mut x, nom, variant_idx.to_u64(), field_idx)))
         }
         .ExtractEnumTag { dst, enum_hash, src } => {
-            let (t, tv) = known_learn_tag(w, x, b, dst, enum_hash, known_reg(x, b, src))
+            let sv = known_read_reg(w, mut x, b, src)
+            let (t, tv) = known_learn_tag(w, mut x, b, dst, enum_hash, sv)
             tag = t; .Some((dst, tv))
         }
         .ReadRecTag { dst, enum_hash, place } => {
-            let (t, tv) = known_learn_tag(w, x, b, dst, enum_hash, known_held(w, x, b, place))
+            let sv = known_held(w, mut x, b, place)
+            let (t, tv) = known_learn_tag(w, mut x, b, dst, enum_hash, sv)
             tag = t; .Some((dst, tv))
         }
-        .LoadPlace { dst, place } => .Some((dst, known_held(w, x, b, place)))
-        .TakeSlot { dst, slot } => .Some((dst, known_slot(x, b, slot)))
+        .LoadPlace { dst, place } => .Some((dst, known_held(w, mut x, b, place)))
+        .TakeSlot { dst, slot } => .Some((dst, known_read_slot(w, mut x, b, slot)))
         .StorePlace { place, src } => {
-            let sv = known_reg(x, b, src); known_put(w, mut x, b, place, sv); .None
+            if place.projections.is_empty() && place.root.to_u64() < x.slots[b].len()
+                && x.slots[b][place.root.to_u64()] is .Any
+            {
+                return
+            }
+            let sv = known_read_reg(w, mut x, b, src); known_put(w, mut x, b, place, sv); .None
         }
         .SwapPlaces { a, b: c } => {
-            let (va, vc) = (known_held(w, x, b, a), known_held(w, x, b, c))
+            let va = known_held(w, mut x, b, a)
+            let vc = known_held(w, mut x, b, c)
             known_put(w, mut x, b, a, vc); known_put(w, mut x, b, c, va); .None
         }
         .LoadConstDef { dst, def_hash } => {
+            if !first { return }
             .Some((dst, known_const(w, mut x, b, def_hash, known_reg_ty(w, b, dst))))
         }
         .Call { dst, callee, args } => .Some((dst, known_call(w, mut x, b, dst, callee, args)))
-        _ => { known_other(w, mut x, b, op, mut sc); return }
+        // `known_other` depends only on static types and operands, never on mutable facts in `x`.
+        _ => { if first { known_other(w, mut x, b, op, mut sc) }; return }
     }
     if v is .Some((dst, now)) {
-        let _ = known_tag_def(mut x, b, dst, tag)
-        let _ = known_grow_reg(mut x, b, dst, now)
+        let _ = known_tag_def(w, mut x, b, dst, tag)
+        let _ = known_grow_reg(w, mut x, b, dst, now)
     }
 }
 
@@ -846,7 +1046,7 @@ priv fn known_other(
             if nom == KNOWN_NONE { known_open_reg(w, mut x, b, dst) } else {
                 let n = nom.to_u64()
                 for c in 0..w.noms[n].cases.len() {
-                    known_make(w, mut x, nom, c.to_u32())
+                    known_make(mut x, nom, c.to_u32())
                     for fi in 0..w.noms[n].cases[c].tys.len() {
                         known_grow_field(w, mut x, nom, c, fi, .Any)
                     }
@@ -897,13 +1097,14 @@ priv fn known_other(
     for d in [d1, d2] {
         let r = d ?? continue
         if !passes { known_open_reg(w, mut x, b, r) }
-        let _ = known_tag_def(mut x, b, r, KNOWN_NONE)
-        let _ = known_grow_reg(mut x, b, r, .Any)
+        let _ = known_tag_def(w, mut x, b, r, KNOWN_NONE)
+        let _ = known_grow_reg(w, mut x, b, r, .Any)
     }
 }
 
 priv fn known_arms_into(
-    w: KnownProgram, x: KnownFacts, b: u64, term: compiler.BirTerminator, mut sc: KnownScratch,
+    noms: Vec<KnownNominal>, x: KnownFacts, b: u64, term: compiler.BirTerminator,
+    mut sc: KnownScratch,
 ) {
     sc.arms.clear()
     match term {
@@ -930,7 +1131,7 @@ priv fn known_arms_into(
             _ => {
                 let e = known_tag(x, b, discr)
                 if e == 0 || e == KNOWN_NONE || x.open[(e - 1).to_u64()]
-                    || !known_scalar_fits_nom(w, discr_ty, e - 1)
+                    || !known_scalar_fits_nom(noms, discr_ty, e - 1)
                 {
                     for i in 0..cases.len() + 1 { sc.arms.push(i) }
                     return
@@ -967,156 +1168,280 @@ priv fn known_arms_into(
     }
 }
 
-priv fn known_visit(w: KnownProgram, mut x: KnownFacts, b: u64, mut sc: KnownScratch) {
-    let f = w.units[b].f
-    let nb = f.blocks.len()
-    if nb == 0 { return }
-    x.cur = b
-    x.run[b][0] = true
-    loop {
-        if !known_spend(mut x, nb) { break }
-        x.local_dirty = false
-        sc.blk_q.clear()
-        for i in 0..nb { if x.run[b][i] { sc.blk_q.push(i.to_u32()) } }
-        let head: u64 = 0
-        while head < sc.blk_q.len() {
-            let i = sc.blk_q[head].to_u64()
-            head += 1
-            let bb = f.blocks[i]
-            if !known_spend(mut x, bb.insts.len() + 1) { break }
-            for inst in bb.insts {
-                known_learn(w, mut x, b, inst.op, mut sc)
-                if x.abort { break }
-            }
-            if x.abort { break }
-            sc.succs.clear()
-            compiler.term_push_succs(bb.term, mut sc.succs)
-            if !known_spend(mut x, sc.succs.len()) { break }
-            known_arms_into(w, x, b, bb.term, mut sc)
-            for a in sc.arms {
-                if a >= sc.succs.len() || sc.succs[a].to_u64() >= nb { x.abort = true; break }
-                let t = sc.succs[a].to_u64()
-                if !x.run[b][t] { x.run[b][t] = true; sc.blk_q.push(t.to_u32()) }
-            }
-            if x.abort { break }
-            if bb.term is .Return { value, .. } {
-                if value.to_u64() >= x.regs[b].len() { x.abort = true; break }
-                let now = known_join(x.rets[b], x.regs[b][value.to_u64()])
-                if now != x.rets[b] {
-                    x.rets[b] = now
-                    known_wake_list(mut x, w.callers[b])
-                    if x.abort { break }
-                }
+/// Subscribes `x.cur_blk` to the mutable facts read by [[known_arms_into]] for
+/// `term`, keeping [[known_arms_into]] immutable for parallel rewrites.
+priv fn known_sub_term(
+    w: KnownProgram, mut x: KnownFacts, b: u64, term: compiler.BirTerminator,
+) {
+    match term {
+        .Branch { cond, .. } => { let _ = known_read_reg(w, mut x, b, cond) }
+        .Switch { discr, .. } => {
+            let dv = known_read_reg(w, mut x, b, discr)
+            if !(dv is .Never | .Bits) {
+                let e = known_read_tag(w, mut x, b, discr)
+                if e != 0 && e != KNOWN_NONE { known_sub_nom_tag(mut x, (e - 1).to_u64()) }
             }
         }
-        if x.abort || !x.local_dirty { break }
+        .Jump | .Return | .Trap | .Interrupt => ()
     }
-    x.cur = std.u64.MAX
+}
+
+priv fn known_visit_blk(w: KnownProgram, mut x: KnownFacts, gid: u32, mut sc: KnownScratch) {
+    let gi = gid.to_u64()
+    let b = w.blk_unit[gi].to_u64()
+    let i = gi - w.units[b].blk_off.to_u64()
+    let f = w.units[b].f
+    let nb = f.blocks.len()
+    let bb = f.blocks[i]
+    if !known_spend(mut x, bb.insts.len() + 1) { return }
+    let first = !x.blk_seen[gi]
+    x.blk_seen[gi] = true
+    x.cur_blk = gid
+    for inst in bb.insts {
+        known_learn(w, mut x, b, inst.op, first, mut sc)
+        if x.abort { x.cur_blk = KNOWN_NONE; return }
+    }
+    sc.succs.clear()
+    compiler.term_push_succs(bb.term, mut sc.succs)
+    if !known_spend(mut x, sc.succs.len()) { x.cur_blk = KNOWN_NONE; return }
+    known_arms_into(w.noms, x, b, bb.term, mut sc)
+    if sc.arms.len() < sc.succs.len() {
+        known_sub_term(w, mut x, b, bb.term)
+        if x.abort { x.cur_blk = KNOWN_NONE; return }
+        if sc.arms.is_empty() && (bb.term is .Branch | .Switch) { known_mark_widen(mut x) }
+    }
+    let bo = w.units[b].blk_off
+    for a in sc.arms {
+        if a >= sc.succs.len() || sc.succs[a].to_u64() >= nb {
+            x.abort = true; x.cur_blk = KNOWN_NONE; return
+        }
+        let t = sc.succs[a].to_u64()
+        if !x.run[b][t] {
+            x.run[b][t] = true
+            known_enqueue_blk(mut x, bo + t.to_u32())
+        }
+    }
+    if bb.term is .Return { value, .. } {
+        if value.to_u64() >= x.regs[b].len() { x.abort = true; x.cur_blk = KNOWN_NONE; return }
+        if !(x.rets[b] is .Any) {
+            let rv = known_read_reg(w, mut x, b, value)
+            let now = known_join(x.rets[b], rv)
+            if now != x.rets[b] {
+                x.rets[b] = now
+                let h = x.subs.ret[b]
+                if h != KNOWN_NONE { x.subs.ret[b] = KNOWN_NONE; known_wake_head(mut x, h) }
+            }
+        }
+    }
+    x.cur_blk = KNOWN_NONE
 }
 
 /// Ensures no live non-`Never` tag read stays on an empty `made` set and no live
-/// `Branch`/`Switch` finishes with zero arms. Returns `true` if `x` grew.
+/// `Branch`/`Switch` finishes with zero arms. Visits only blocks marked by
+/// [[known_mark_widen]] in ascending `(unit, block)` order. Returns `true` if `x` grew.
 priv fn known_widen_empty_live(
     w: KnownProgram, mut x: KnownFacts, mut sc: KnownScratch,
 ) -> bool {
-    if !known_spend(mut x, w.units.len()) { return false }
+    if x.widen_blks.is_empty() { return false }
+    let cands = std.mem.take(mut x.widen_blks)
+    if !known_spend(mut x, cands.len()) { return false }
+    cands.sort_unstable()
     let grew = false
-    for b in 0..w.units.len() {
-        if !x.live[b] { continue }
+    for gid in cands {
+        let gi = gid.to_u64()
+        x.blk_widen[gi] = false
+        let b = w.blk_unit[gi].to_u64()
+        let i = gi - w.units[b].blk_off.to_u64()
         let f = w.units[b].f
-        if !known_spend(mut x, f.blocks.len() + 1) { return false }
-        for i in 0..f.blocks.len() {
-            if !x.run[b][i] { continue }
-            if !known_spend(mut x, f.blocks[i].insts.len()) { return false }
-            for inst in f.blocks[i].insts {
-                let hit: Option<(u32, u32, Known)> = match inst.op {
-                    .ExtractEnumTag { dst, enum_hash, src } => {
-                        .Some((dst, enum_hash, known_reg(x, b, src)))
-                    }
-                    .ReadRecTag { dst, enum_hash, place } => {
-                        .Some((dst, enum_hash, known_held(w, x, b, place)))
-                    }
-                    _ => .None
+        if !known_spend(mut x, f.blocks[i].insts.len() + 1) { return false }
+        for inst in f.blocks[i].insts {
+            let hit: Option<(u32, u32, Known)> = match inst.op {
+                .ExtractEnumTag { dst, enum_hash, src } => {
+                    .Some((dst, enum_hash, known_reg(x, b, src)))
                 }
-                if hit is .Some((dst, eh, sv)) && !(sv is .Never) {
-                    let nom = known_row(w.units[b].noms, eh)
-                    if nom != KNOWN_NONE && !known_any_made(x, nom) {
-                        let n = nom.to_u64()
-                        if n < x.made.len() && !x.made[n].is_empty() {
-                            known_open_row(w, mut x, n)
-                            grew = true
-                        } else {
-                            if known_tag_def(mut x, b, dst, KNOWN_NONE) { grew = true }
-                            if known_grow_reg(mut x, b, dst, .Any) { grew = true }
-                        }
+                .ReadRecTag { dst, enum_hash, place } => {
+                    .Some((dst, enum_hash, known_held(w, mut x, b, place)))
+                }
+                _ => .None
+            }
+            if hit is .Some((dst, eh, sv)) && !(sv is .Never) {
+                let nom = known_row(w.units[b].noms, eh)
+                if nom != KNOWN_NONE && !known_any_made(x, nom) {
+                    let n = nom.to_u64()
+                    if n < x.made.len() && !x.made[n].is_empty() {
+                        known_open_row(w, mut x, n)
+                        grew = true
+                    } else {
+                        if known_tag_def(w, mut x, b, dst, KNOWN_NONE) { grew = true }
+                        if known_grow_reg(w, mut x, b, dst, .Any) { grew = true }
                     }
                 }
             }
-            let term = f.blocks[i].term
-            if term is .Branch { cond: r, .. } | .Switch { discr: r, .. } {
-                let ncases = if term is .Switch { cases, .. } { cases.len() } else { 0 }
-                if ncases > 0 && !known_spend(mut x, ncases) { return false }
-                known_arms_into(w, x, b, term, mut sc)
-                if sc.arms.is_empty() {
-                    if known_tag_def(mut x, b, r, KNOWN_NONE) { grew = true }
-                    if known_grow_reg(mut x, b, r, .Any) { grew = true }
-                }
-            }
-            if x.abort { return false }
         }
+        let term = f.blocks[i].term
+        if term is .Branch { cond: r, .. } | .Switch { discr: r, .. } {
+            let ncases = if term is .Switch { cases, .. } { cases.len() } else { 0 }
+            if ncases > 0 && !known_spend(mut x, ncases) { return false }
+            known_arms_into(w.noms, x, b, term, mut sc)
+            if sc.arms.is_empty() {
+                if known_tag_def(w, mut x, b, r, KNOWN_NONE) { grew = true }
+                if known_grow_reg(w, mut x, b, r, .Any) { grew = true }
+            }
+        }
+        if x.abort { return false }
     }
     grew
 }
 
+/// Encode `SlotState` into two `std.BitMatrix` planes: `Uninit=(1,0)`, `Init=(0,1)`,
+/// `Maybe=(1,1)`. Lattice join is bitwise OR across both planes; `(0,0)` is unreached.
+@inline
+priv fn known_slot_set(
+    mut u: std.BitMatrix, mut i: std.BitMatrix, row: u64, slot: u64, st: compiler.SlotState,
+) {
+    match st {
+        .Uninit => { let _ = u.set(row, slot); let _ = i.clear(row, slot) }
+        .Init => { let _ = i.set(row, slot); let _ = u.clear(row, slot) }
+        .Maybe => { let _ = u.set(row, slot); let _ = i.set(row, slot) }
+    }
+}
+
+/// Iterative reverse postorder of blocks reachable from block `0`; returns `.None` on an OOB edge.
+priv fn known_rpo(
+    f: compiler.BirFunction, mut seen: Vec<bool>, mut succs: Vec<u32>,
+) -> Option<Vec<u64>> {
+    let nb = f.blocks.len()
+    let order: Vec<u64> = Vec.with_capacity(nb)
+    let stack: Vec<(u64, bool)> = [(0u64, false)]
+    loop {
+        let (b, exit) = stack.pop() ?? break
+        if exit { order.push(b); continue }
+        if seen[b] { continue }
+        seen[b] = true
+        stack.push((b, true))
+        succs.clear()
+        compiler.term_push_succs(f.blocks[b].term, mut succs)
+        let k = succs.len()
+        while k > 0 {
+            k -= 1
+            let t = succs[k].to_u64()
+            if t >= nb { return .None }
+            if !seen[t] { stack.push((t, false)) }
+        }
+    }
+    order.reverse()
+    .Some(move order)
+}
+
+/// Transfer block `b` through scratch row `nb` and join into each successor, pushing changed
+/// successors whose RPO position is `<= push_limit` onto the min-heap `work`.
+priv fn known_step_block(
+    f: compiler.BirFunction, c: compiler.FnOwnership, b: u64, push_limit: u64,
+    rpo_pos: Vec<u64>, mut uninit: std.BitMatrix, mut init: std.BitMatrix,
+    mut visited: Vec<bool>, mut queued: Vec<bool>,
+    mut work: std.BinaryHeap<std.Reverse<u64>>, mut succs: Vec<u32>,
+) -> bool {
+    let (nb, ns) = (f.blocks.len(), f.slots.len())
+    uninit.row_copy(nb, b)
+    init.row_copy(nb, b)
+    for row in c.blocks[b].insts {
+        for ch in row.changes {
+            let sl = ch.slot.to_u64()
+            if sl >= ns { return false }
+            known_slot_set(mut uninit, mut init, nb, sl, ch.state)
+        }
+    }
+    succs.clear()
+    compiler.term_push_succs(f.blocks[b].term, mut succs)
+    for s in succs {
+        let t = s.to_u64()
+        let gu = uninit.row_union_changed(t, nb)
+        let gi = init.row_union_changed(t, nb)
+        let grew = !visited[t] || gu || gi
+        visited[t] = true
+        let tp = rpo_pos[t]
+        if grew && tp <= push_limit && !queued[t] {
+            queued[t] = true
+            work.push(std.Reverse.new(tp))
+        }
+    }
+    true
+}
+
 priv fn known_states(
     mut f: compiler.BirFunction, mut fr: compiler.BirFrames,
-    mut c: compiler.FnOwnership, run: Vec<bool>,
+    mut c: compiler.FnOwnership, run: Vec<bool>, mut succs: Vec<u32>,
 ) -> bool {
     let (nb, ns) = (f.blocks.len(), f.slots.len())
     if nb == 0 || c.blocks[0].entry.len() != ns { return false }
-    let entry: Vec<Vec<compiler.SlotState>> = Vec.filled(nb, [])
-    entry[0] = c.blocks[0].entry.clone()
-    let seen = Vec.filled(nb, false); let queued = Vec.filled(nb, false)
-    seen[0] = true; let work: Vec<u64> = [0]
-    loop {
-        let b = work.pop() ?? break
+    let seen = Vec.filled(nb, false)
+    let .Some(rpo) = known_rpo(f, mut seen, mut succs) else { return false }
+    let rpo_pos = Vec.filled(nb, 0u64)
+    for p in 0..rpo.len() { rpo_pos[rpo[p]] = p }
+    // Row `nb` is the per-block transfer scratch row; `BitMatrix.new` returns 0x0 on overflow.
+    let uninit = std.BitMatrix.new(nb + 1, ns)
+    let init = std.BitMatrix.new(nb + 1, ns)
+    if uninit.rows() != nb + 1 || init.rows() != nb + 1 { return false }
+    for s in 0..ns { known_slot_set(mut uninit, mut init, 0, s, c.blocks[0].entry[s]) }
+    let visited = Vec.filled(nb, false)
+    let queued = Vec.filled(nb, false)
+    visited[0] = true
+    let work: std.BinaryHeap<std.Reverse<u64>> = std.BinaryHeap.new()
+    // Initial forward RPO sweep finishes DAGs with zero heap traffic; only backedges enqueue.
+    for p in 0..rpo.len() {
+        if !known_step_block(
+            f, c, rpo[p], p, rpo_pos, mut uninit, mut init,
+            mut visited, mut queued, mut work, mut succs,
+        ) { return false }
+    }
+    // Drain remaining updates in RPO order without rescanning clean blocks.
+    while work.pop() is .Some(rp) {
+        let b = rpo[rp.into_inner()]
         queued[b] = false
-        let at = entry[b].clone()
-        for row in c.blocks[b].insts {
-            for ch in row.changes { if ch.slot.to_u64() >= ns { return false } }
-            compiler.step_ownership(mut at, row)
-        }
-        for s in compiler.successors(f.blocks[b].term) {
-            let t = s.to_u64()
-            if t >= nb { return false }
-            let grew = !seen[t]
-            if grew { seen[t] = true; entry[t] = at.clone() } else {
-                for i in 0..at.len() {
-                    let same = match at[i] {
-                        .Uninit => entry[t][i] is .Uninit
-                        .Init => entry[t][i] is .Init
-                        .Maybe => false
-                    }
-                    if !same && !(entry[t][i] is .Maybe) { entry[t][i] = .Maybe; grew = true }
-                }
-            }
-            if grew && !queued[t] { queued[t] = true; work.push(t) }
-        }
+        if !known_step_block(
+            f, c, b, std.u64.MAX, rpo_pos, mut uninit, mut init,
+            mut visited, mut queued, mut work, mut succs,
+        ) { return false }
     }
     for b in 0..nb {
-        if !seen[b] || !run[b] { c.blocks[b].entry = Vec.filled(ns, .Maybe); continue }
-        let at = entry[b].clone()
-        c.blocks[b].entry = std.mem.replace(mut entry[b], [])
+        if !seen[b] || !run[b] {
+            if c.blocks[b].entry.len() == ns {
+                for s in 0..ns { c.blocks[b].entry[s] = .Maybe }
+            } else {
+                c.blocks[b].entry = Vec.filled(ns, .Maybe)
+            }
+            continue
+        }
+        if c.blocks[b].entry.len() != ns { c.blocks[b].entry = Vec.filled(ns, .Maybe) }
+        for s in 0..ns {
+            let hu = uninit.get(b, s)
+            let hi = init.get(b, s)
+            c.blocks[b].entry[s] = if hu && !hi { .Uninit } else if hi && !hu { .Init } else { .Maybe }
+        }
+        let has_drop = for inst in f.blocks[b].insts {
+            if inst.op is .DropSlot { .. } { break true }
+        } else { false }
+        if !has_drop { continue }
+        uninit.row_copy(nb, b)
+        init.row_copy(nb, b)
         let n = f.blocks[b].insts.len()
         let keep = Vec.filled(n, true)
+        let dropped = false
         for i in 0..n {
             let fx = fr.blocks[b].insts[i]
             if f.blocks[b].insts[i].op is .DropSlot { slot } && slot.to_u64() < ns
-                && at[slot.to_u64()] is .Uninit && fx.before.is_empty() && fx.after.is_empty()
-            { keep[i] = false }
-            compiler.step_ownership(mut at, c.blocks[b].insts[i])
+                && fx.before.is_empty() && fx.after.is_empty()
+            {
+                let sl = slot.to_u64()
+                if uninit.get(nb, sl) && !init.get(nb, sl) {
+                    keep[i] = false; dropped = true
+                }
+            }
+            for ch in c.blocks[b].insts[i].changes {
+                known_slot_set(mut uninit, mut init, nb, ch.slot.to_u64(), ch.state)
+            }
         }
-        if keep.all(|k| k) { continue }
+        if !dropped { continue }
         f.blocks[b].insts = [f.blocks[b].insts[i].clone() for i in 0..n if keep[i]]
         c.blocks[b].insts = [c.blocks[b].insts[i].clone() for i in 0..n if keep[i]]
         fr.blocks[b].insts = [fr.blocks[b].insts[i].clone() for i in 0..n if keep[i]]
@@ -1144,7 +1469,6 @@ priv fn known_drops(mut c: compiler.FnOwnership, run: Vec<bool>) -> bool {
 
 priv fn known_cuts(w: KnownProgram, x: KnownFacts, b: u64, mut sc: KnownScratch) -> bool {
     let f = w.units[b].f
-    if f.counted is .None { return false }
     for i in 0..f.blocks.len() {
         let bb = f.blocks[i]
         if !x.run[b][i] {
@@ -1152,29 +1476,38 @@ priv fn known_cuts(w: KnownProgram, x: KnownFacts, b: u64, mut sc: KnownScratch)
         } else {
             sc.succs.clear()
             compiler.term_push_succs(bb.term, mut sc.succs)
-            known_arms_into(w, x, b, bb.term, mut sc)
+            known_arms_into(w.noms, x, b, bb.term, mut sc)
             if !sc.arms.is_empty() && sc.arms.len() != sc.succs.len() { return true }
         }
     }
     false
 }
 
+/// Outcome of [[known_cut]] so [[known_rewrite_one]] retries with `arms = false` only when that
+/// second pass can produce a distinct non-empty rewrite.
+@derive(Copy, Eq)
+priv enum KnownCut { Unchanged, RetryBlocks, BlocksOnly, ArmsOnly, Both }
+
 /// Empties unreachable blocks into traps (keeping `RequiresViolation` for the
 /// caller-site blame ABI, and already-empty traps as-is) and, when `arms` is
-/// true, trims dead outgoing arms. Returns `true` only when `d` changed.
+/// true, trims dead outgoing arms.
 priv fn known_cut(
-    w: KnownProgram, x: KnownFacts, b: u64, mut d: DecodedUnit, arms: bool, mut sc: KnownScratch,
-) -> bool {
-    let c = d.function.counted.take() ?? return false
+    noms: Vec<KnownNominal>, x: KnownFacts, b: u64, mut d: DecodedUnit, arms: bool,
+    mut sc: KnownScratch,
+) -> KnownCut {
+    let c = d.function.counted.take() ?? return .Unchanged
     let nb = d.function.blocks.len()
     if c.blocks.len() != nb || d.frames.blocks.len() != nb
-        || c.regs.len() != d.function.reg_types.len() { return false }
+        || c.regs.len() != d.function.reg_types.len() { return .Unchanged }
     for i in 0..nb {
         let ni = d.function.blocks[i].insts.len()
-        if c.blocks[i].insts.len() != ni || d.frames.blocks[i].insts.len() != ni { return false }
+        if c.blocks[i].insts.len() != ni || d.frames.blocks[i].insts.len() != ni {
+            return .Unchanged
+        }
     }
     let trap = compiler.BirTerminator.Trap { kind: .AssertionFailed, origin: .None }
-    let changed = false
+    let emptied = false
+    let trimmed = false
     for i in 0..nb {
         if !x.run[b][i] {
             if !d.function.blocks[i].insts.is_empty()
@@ -1184,7 +1517,7 @@ priv fn known_cut(
                 if !(d.function.blocks[i].term is .Trap { kind: .RequiresViolation, .. }) {
                     d.function.blocks[i].term = trap.clone()
                 }
-                changed = true
+                emptied = true
             }
             c.blocks[i].dead_on_entry = []; c.blocks[i].insts = []
             d.frames.blocks[i] = compiler.BirBlockEffects { insts: [], result: .None, edges: [[]] }
@@ -1194,9 +1527,9 @@ priv fn known_cut(
         let old = d.function.blocks[i].term.clone()
         sc.succs.clear()
         compiler.term_push_succs(old, mut sc.succs)
-        known_arms_into(w, x, b, old, mut sc)
+        known_arms_into(noms, x, b, old, mut sc)
         if sc.arms.is_empty() || sc.arms.len() == sc.succs.len() { continue }
-        if d.frames.blocks[i].edges.len() != sc.succs.len() { return false }
+        if d.frames.blocks[i].edges.len() != sc.succs.len() { return .RetryBlocks }
         d.function.blocks[i].term = if sc.arms.len() == 1 {
             .Jump { target: sc.succs[sc.arms[0]] }
         } else {
@@ -1209,25 +1542,168 @@ priv fn known_cut(
             }
         }
         d.frames.blocks[i].edges = [d.frames.blocks[i].edges[a].clone() for a in sc.arms]
-        changed = true
+        trimmed = true
     }
-    if !changed || !known_states(mut d.function, mut d.frames, mut c, x.run[b])
-        || !known_drops(mut c, x.run[b]) { return false }
+    if !emptied && !trimmed { return .Unchanged }
+    if !known_states(mut d.function, mut d.frames, mut c, x.run[b], mut sc.succs)
+        || !known_drops(mut c, x.run[b]) { return .Unchanged }
     d.function.counted = .Some(move c)
     if !d.function.call_muts.is_empty() {
         d.function.call_muts = sink_remap_call_muts(d.function, [])
     }
-    true
+    if emptied && trimmed { .Both } else if emptied { .BlocksOnly } else { .ArmsOnly }
 }
 
-priv fn known_rewrite(
-    w: KnownProgram, x: KnownFacts, b: u64, fr: compiler.BirFrames,
-    arms: bool, inputs: SinkInputs, mut sc: KnownScratch,
+priv fn known_rewrite_one(
+    noms: Vec<KnownNominal>, x: KnownFacts, b: u64, inputs: SinkInputs,
+    mut sc: KnownScratch, mut probe: Vec<compiler.BirRef>,
 ) -> Option<LinkUnit> {
-    let d = DecodedUnit { function: w.units[b].f.clone(), frames: fr.clone() }
-    if !known_cut(w, x, b, mut d, arms, mut sc) { return .None }
-    if !sink_verified(inputs.units[b], d.function, inputs, []) { return .None }
-    known_encode(inputs.units[b], move d)
+    let lu = inputs.units[b]
+    let retry = {
+        let d = sink_decode_with(lu, mut probe) ?? return .None
+        let kind = known_cut(noms, x, b, mut d, true, mut sc)
+        match kind {
+            .Unchanged => return .None
+            .RetryBlocks => true
+            .BlocksOnly | .ArmsOnly | .Both => {
+                if sink_verified(lu, d.function, inputs, []) {
+                    if known_encode(lu, move d) is .Some(out) { return .Some(move out) }
+                }
+                kind is .Both
+            }
+        }
+    }
+    if !retry { return .None }
+    let d2 = sink_decode_with(lu, mut probe) ?? return .None
+    if !(known_cut(noms, x, b, mut d2, false, mut sc) is .BlocksOnly) { return .None }
+    if !sink_verified(lu, d2.function, inputs, []) { return .None }
+    known_encode(lu, move d2)
+}
+
+priv fn known_decode_in(units: Vec<LinkUnit>, lo: u64, hi: u64) -> Option<Vec<compiler.BirFunction>> {
+    let probe: Vec<compiler.BirRef> = []
+    let out: Vec<compiler.BirFunction> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        let lu = units[i]
+        if lu.unit.body.len() == 0 || lu.refs.len() != lu.unit.refs.len() { return .None }
+        // Stream and validate frames and `counted` without materializing `BirFrames`, then drop
+        // `counted` so only cut units re-decode it in `known_rewrite_one` (`sink_reloc_header`
+        // ignores `abi.memory` and `abi.willreturn`; a unit lacking frames is skipped on rewrite).
+        let f = read_unit_frame_with_probe(lu.unit, lu.unit.body, mut probe) ?? return .None
+        if f.blocks.is_empty() { return .None }
+        f.counted = .None
+        out.push(move f)
+    }
+    .Some(move out)
+}
+
+priv fn known_decode_all(units: Vec<LinkUnit>) -> Option<Vec<compiler.BirFunction>> {
+    let n = units.len()
+    let spans = sink_spans(n)
+    if spans.len() <= 1 { return known_decode_in(units, 0, n) }
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(spans.view_of(), 1u64, { sp =>
+            known_decode_in(units, sp.0, sp.1)
+        })
+    }
+    let out: Vec<compiler.BirFunction> = Vec.with_capacity(n)
+    for part in move parts {
+        let .Some(rows) = move part else { return .None }
+        for f in move rows { out.push(move f) }
+    }
+    .Some(move out)
+}
+
+priv fn known_headers_in(
+    units: Vec<LinkUnit>, w: KnownProgram, ids: Vec<u64>, lo: u64, hi: u64,
+) -> Vec<(u64, SinkHeader)> {
+    let out: Vec<(u64, SinkHeader)> = Vec.with_capacity(hi - lo)
+    for k in lo..hi {
+        let i = ids[k]
+        let lu = units[i]
+        let f = w.units[i].f
+        if lu.refs.len() != lu.unit.refs.len() || !unit_self_ref_ok(lu.id, lu.refs, f.def) {
+            continue
+        }
+        let got: Option<SinkHeader> = try { .Some(sink_project_header(lu, f)?) } catch {
+            compiler.BodyGap { .. } => .None
+        }
+        if got is .Some(hdr) { out.push((i, move hdr)) }
+    }
+    out
+}
+
+priv fn known_project_headers(
+    units: Vec<LinkUnit>, w: KnownProgram, cuts: Vec<u64>,
+) -> Map<u64, SinkHeader> {
+    let n = units.len()
+    let want = Vec.filled(n, false)
+    let ids: Vec<u64> = []
+    for b in cuts {
+        for ci in w.units[b].fns {
+            if ci == KNOWN_NONE { continue }
+            let idx = ci.to_u64()
+            if !want[idx] { want[idx] = true; ids.push(idx) }
+        }
+    }
+    let spans = sink_spans(ids.len())
+    let out: Map<u64, SinkHeader> = Map.with_capacity(ids.len())
+    if spans.len() <= 1 {
+        let rows = known_headers_in(units, w, ids, 0, ids.len())
+        for (i, hdr) in move rows { out.insert(i, move hdr) }
+        return out
+    }
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map_dynamic(spans.view_of(), 1u64, { sp =>
+            known_headers_in(units, w, ids, sp.0, sp.1)
+        })
+    }
+    for part in move parts {
+        for (i, hdr) in move part { out.insert(i, move hdr) }
+    }
+    out
+}
+
+/// Clears decoded `KnownUnit` heap fields across `PoolTasks` when `rows` spans multiple
+/// `SINK_CHUNK` tiles on a multi-worker pool, then drops the outer buffer so rewrites neither
+/// hold solved bodies alongside re-decoded cut units nor pay a serial teardown on the caller.
+priv fn known_release_units(mut rows: Vec<KnownUnit>) {
+    if rows.len() > SINK_CHUNK {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            if std.tasks.Tasks.width() > 1u64 {
+                std.tasks.par_for_chunks_mut<KnownUnit>(
+                    mut rows.view_of_mut(), SINK_CHUNK,
+                    { _ci: u64, mut part: [KnownUnit] =>
+                        for u in mut part {
+                            u.f.counted = .None
+                            u.f.params = []; u.f.slots = []; u.f.reg_types = []; u.f.blocks = []
+                            u.f.fails = .None; u.f.wired = []; u.f.needs = []
+                            u.f.call_caps = []; u.f.call_muts = []; u.f.export_name = .None
+                            u.types = []; u.noms = []; u.fns = []; u.consts = []
+                        }
+                    },
+                )
+            }
+        }
+    }
+    rows = []
+}
+
+priv fn known_rewrites_in(
+    noms: Vec<KnownNominal>, x: KnownFacts, cuts: Vec<u64>, inputs: SinkInputs, lo: u64, hi: u64,
+) -> Vec<(u64, LinkUnit)> {
+    let sc = KnownScratch {
+        reads: [], ops: [], succs: [], arms: [], seen_case: [], case_stamp: 0,
+    }
+    let probe: Vec<compiler.BirRef> = []
+    let out: Vec<(u64, LinkUnit)> = []
+    for k in lo..hi {
+        let b = cuts[k]
+        if known_rewrite_one(noms, x, b, inputs, mut sc, mut probe) is .Some(lu) {
+            out.push((b, move lu))
+        }
+    }
+    out
 }
 
 /// Rewrites live units of a closed program to remove branches and blocks no run
@@ -1265,15 +1741,7 @@ pub fn prune_dead_branches(
         if const_of.contains(consts[i].def) { return [] }
         const_of.insert(consts[i].def, i.to_u32())
     }
-    let probe: Vec<compiler.BirRef> = []
-    let decoded: Vec<compiler.BirFunction> = Vec.with_capacity(n)
-    let frames: Vec<compiler.BirFrames> = Vec.with_capacity(n)
-    for lu in units {
-        let .Some(d) = sink_decode_with(lu, mut probe) else { return [] }
-        let DecodedUnit { function, frames: fr } = move d
-        decoded.push(move function)
-        frames.push(move fr)
-    }
+    let .Some(decoded) = known_decode_all(units) else { return [] }
     // `ClosedBundle.nominals` already holds `CallbackResult` layouts but omits
     // synthetic `ResultOf` enums; register them before mapping ref tables.
     let .Some(synth) = known_collect_synth(units, decoded, cap, mut nom_of) else { return [] }
@@ -1283,57 +1751,55 @@ pub fn prune_dead_branches(
         noms.push(KnownNominal { cases, types: [], defs: [], unit_owner: owner })
     }
     let nn = noms.len()
+    let total_fields: u64 = 0
+    for ni in 0..nn {
+        for ci in 0..noms[ni].cases.len() {
+            let nf = noms[ni].cases[ci].tys.len()
+            if nf > cap - total_fields { return [] }
+            noms[ni].cases[ci].field_off = total_fields.to_u32()
+            total_fields += nf
+        }
+    }
     let rows: Vec<KnownUnit> = Vec.with_capacity(n)
-    let callers: Vec<Vec<u32>> = [Vec.new<u32>() for _i in 0..n]
-    let nom_readers: Vec<Vec<u32>> = [Vec.new<u32>() for _i in 0..nn]
-    let fn_seen: Vec<u32> = Vec.filled(n, KNOWN_NONE)
-    let nom_seen: Vec<u32> = Vec.filled(nn, KNOWN_NONE)
+    let blk_unit: Vec<u32> = Vec.new()
+    let total_blks: u64 = 0
+    let total_regs: u64 = 0
+    let total_slots: u64 = 0
     let total_ops: u64 = nn
     let bi: u64 = 0
     for function in move decoded {
         let lu = units[bi]
         let b32 = bi.to_u32()
-        total_ops += 1 + function.blocks.len()
+        let (nb, nr, ns) = (function.blocks.len(), function.reg_types.len(), function.slots.len())
+        if nb > cap - total_blks || nr > cap - total_regs || ns > cap - total_slots { return [] }
+        let (blk_off, reg_off, slot_off) = (
+            total_blks.to_u32(), total_regs.to_u32(), total_slots.to_u32(),
+        )
+        total_blks += nb; total_regs += nr; total_slots += ns
+        for _k in 0..nb { blk_unit.push(b32) }
+        total_ops += 1 + nb
         for bb in function.blocks {
             total_ops += bb.insts.len()
             if bb.term is .Switch { cases, .. } { total_ops += cases.len() }
         }
-        let inout_slots = std.BitSet.new()
-        for p in function.params {
-            if p.convention is .Inout && p.slot.to_u64() < function.slots.len() {
-                let _ = inout_slots.set(p.slot.to_u64())
-            }
-        }
-        let u_noms = known_rows(lu.refs, nom_of)
-        let u_fns = known_rows(lu.refs, fn_of)
-        for nr in u_noms {
-            if nr != KNOWN_NONE && nom_seen[nr.to_u64()] != b32 {
-                nom_seen[nr.to_u64()] = b32; nom_readers[nr.to_u64()].push(b32)
-            }
-        }
-        for fr_id in u_fns {
-            if fr_id != KNOWN_NONE && fn_seen[fr_id.to_u64()] != b32 {
-                fn_seen[fr_id.to_u64()] = b32; callers[fr_id.to_u64()].push(b32)
-            }
-        }
         rows.push(KnownUnit {
             f: move function, types: lu.unit.types.clone(),
-            noms: move u_noms, fns: move u_fns,
-            consts: known_rows(lu.refs, const_of), inout_slots,
+            noms: known_rows(lu.refs, nom_of), fns: known_rows(lu.refs, fn_of),
+            consts: known_rows(lu.refs, const_of), blk_off, reg_off, slot_off,
         })
         bi += 1
     }
     let const_defs = [
         [nom_of.get_cloned(d.hash) ?? KNOWN_NONE for d in c.slice.defs] for c in consts
     ]
+    nom_of = Map.new(); fn_of = Map.new(); const_of = Map.new()
     let budget = if total_ops > (std.u64.MAX - KNOWN_BUDGET_BASE) / KNOWN_BUDGET_FACTOR {
         std.u64.MAX
     } else {
         total_ops * KNOWN_BUDGET_FACTOR + KNOWN_BUDGET_BASE
     }
     let w = KnownProgram {
-        noms: move noms, units: move rows, consts, const_defs,
-        callers: move callers, nom_readers: move nom_readers,
+        noms: move noms, units: move rows, consts, const_defs, blk_unit: move blk_unit,
     }
     let x = KnownFacts {
         made: [Vec.filled(m.cases.len(), false) for m in w.noms],
@@ -1345,8 +1811,19 @@ pub fn prune_dead_branches(
         rets: Vec.filled(n, Known.Never),
         run: [Vec.filled(u.f.blocks.len(), false) for u in w.units],
         tags: [Vec.filled(u.f.reg_types.len(), 0u32) for u in w.units],
-        live: Vec.filled(n, false), queued: Vec.filled(n, false),
-        queue: Vec.new(), q_head: 0, cur: std.u64.MAX, local_dirty: false, budget,
+        live: Vec.filled(n, false),
+        blk_queued: Vec.filled(total_blks, false),
+        blk_seen: Vec.filled(total_blks, false),
+        blk_widen: Vec.filled(total_blks, false),
+        subs: KnownSubs {
+            reg: Vec.filled(total_regs, KNOWN_NONE),
+            slot: Vec.filled(total_slots, KNOWN_NONE),
+            field: Vec.filled(total_fields, KNOWN_NONE),
+            ret: Vec.filled(n, KNOWN_NONE),
+            nom_tag: Vec.filled(nn, KNOWN_NONE),
+            nom_open: Vec.filled(nn, KNOWN_NONE),
+        },
+        budget,
         baked: [Vec.new<u64>() for _c in 0..consts.len], abort: false,
     }
     // Unions alias bytes across fields; `@interior_mut` structs mutate behind shared views.
@@ -1359,33 +1836,64 @@ pub fn prune_dead_branches(
     for b in 0..n { if w.units[b].f.export_name is .Some(_) { known_root(w, mut x, b) } }
     if x.abort { return [] }
     let sc = KnownScratch {
-        reads: [], ops: [], succs: [], arms: [], seen_case: [], case_stamp: 0, blk_q: [],
+        reads: [], ops: [], succs: [], arms: [], seen_case: [], case_stamp: 0,
     }
     loop {
-        while known_pop_queue(mut x) is .Some(b) {
-            known_visit(w, mut x, b, mut sc)
+        while known_pop_queue(mut x) is .Some(gid) {
+            known_visit_blk(w, mut x, gid, mut sc)
             if x.abort { return [] }
         }
         let widened = known_widen_empty_live(w, mut x, mut sc)
         if x.abort { return [] }
         if !widened { break }
     }
+    // Release solver-only tables before scanning cuts and running parallel rewrites.
+    x.subs = KnownSubs {}
+    x.blk_queued = []; x.blk_seen = []; x.blk_widen = []; x.queue = []; x.widen_blks = []
+    x.fields = []; x.slots = []; x.rets = []; x.baked = []
+    x.first_made = []; x.escaped = []
+    let cuts: Vec<u64> = []
+    for b in 0..n {
+        if x.live[b] && known_cuts(w, x, b, mut sc) {
+            cuts.push(b)
+        } else {
+            x.regs[b] = []; x.tags[b] = []; x.run[b] = []
+        }
+    }
+    x.live = []
+    if cuts.is_empty() { known_release_units(mut w.units); return [] }
+    // Schedule the largest functions first so dynamic 1-unit tiles avoid a tail straggler.
+    cuts.sort_unstable_by({ (a: u64, b: u64) -> Ordering =>
+        let ba = w.units[a].f.blocks.len()
+        let bb = w.units[b].f.blocks.len()
+        if ba > bb { Ordering.Less } else if ba < bb { Ordering.Greater } else { a.cmp(b) }
+    })
     let deep_im = nominal_deep_interior_mut_set(nominals)
-    let inputs = SinkInputs { units, nominals, deep_im }
+    let headers = known_project_headers(units, w, cuts)
+    // Consume `w` so decoded bodies, `const_defs`, and `blk_unit` are freed before rewrites.
+    let KnownProgram { noms, units: old_units, .. } = move w
+    known_release_units(mut old_units)
+    let inputs = SinkInputs { units, nominals, deep_im, headers: move headers }
     for b in 0..n { inputs.by_id.insert(units[b].id, b) }
     for c in consts {
         if c.slice.static_scalar is .Some(_) { inputs.scalars.insert(c.def, c.slice.clone()) }
     }
-    let done: Vec<(u64, LinkUnit)> = []
-    for b in 0..n {
-        if !x.live[b] || !known_cuts(w, x, b, mut sc) { continue }
-        let lu = known_rewrite(w, x, b, frames[b], true, inputs, mut sc)
-            ?? known_rewrite(w, x, b, frames[b], false, inputs, mut sc)
-            ?? continue
-        done.push((b, move lu))
+    let done: Vec<(u64, LinkUnit)> = if cuts.len() <= SINK_EDIT_CHUNK {
+        known_rewrites_in(noms, x, cuts, inputs, 0, cuts.len())
+    } else {
+        let spans = sink_spans_by(cuts.len(), 1u64)
+        let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map_dynamic(spans.view_of(), 1u64, { sp =>
+                known_rewrites_in(noms, x, cuts, inputs, sp.0, sp.1)
+            })
+        }
+        let flat: Vec<(u64, LinkUnit)> = []
+        for part in move parts { flat.append_move(move part) }
+        flat
     }
     let touched: Vec<u64> = Vec.with_capacity(done.len())
     for (b, lu) in move done { units[b] = move lu; touched.push(b) }
+    touched.sort_unstable()
     touched
 }
 

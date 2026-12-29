@@ -162,6 +162,29 @@ priv fn check_aggregate_min_wire(
     outer_pending + min_wire
 }
 
+/// Validates an aggregate header length in canonical error order (null array, `max_aggregate_len`,
+/// minimum remaining wire bytes, `max_depth`). Returns `.None` for `*-1`.
+@inline
+priv fn check_aggregate_header(
+    limits: Limits,
+    fb: u64,
+    outer_pending: u64,
+    depth: u64,
+    tag: u8,
+    raw_len: i64,
+) -> Option<(u64, u64)> fails { Error } {
+    if raw_len < 0 {
+        if raw_len != -1 || tag != '*' { fail Error.Protocol(.InvalidLength) }
+        let _ = check_aggregate_min_wire(limits, fb, outer_pending, tag, 0)?
+        return .None
+    }
+    let count = raw_len.to_u64()
+    if count > limits.max_aggregate_len { fail Error.Protocol(.MaxAggregateLenExceeded) }
+    let total_min_wire = check_aggregate_min_wire(limits, fb, outer_pending, tag, count)?
+    if depth >= limits.max_depth { fail Error.Protocol(.MaxDepthExceeded) }
+    .Some((count, total_min_wire))
+}
+
 /// Fast ASCII signed decimal integer parser for RESP integer lines (`:[<+|->]<digits>`).
 @inline(always)
 @overflow(wrap)
@@ -561,18 +584,12 @@ priv fn start_aggregate(
     }
     let raw_len = parse_resp_len(bs)?
     let outer_pending = current_outer_pending(d)
-    if raw_len == -1 {
-        if tag != '*' { fail Error.Protocol(.InvalidLength) }
-        let _ = check_aggregate_min_wire(d.limits, d.frame_bytes, outer_pending, tag, 0)?
+    let .Some((count, total_min_wire)) = check_aggregate_header(
+        d.limits, d.frame_bytes, outer_pending, d.stack.len(), tag, raw_len,
+    )? else {
         let _ = tape_push_node(mut tape, make_tape_node(.Null, 0, 0))
         return finish_value_node(mut d, mut tape)?
     }
-    let count = raw_len.to_u64()
-    if count > d.limits.max_aggregate_len { fail Error.Protocol(.MaxAggregateLenExceeded) }
-    let total_min_wire = check_aggregate_min_wire(
-        d.limits, d.frame_bytes, outer_pending, tag, count,
-    )?
-    if d.stack.len() >= d.limits.max_depth { fail Error.Protocol(.MaxDepthExceeded) }
     if count == 0 && tag != '|' {
         let next_idx = tape.nodes.len() + 1
         let _ = tape_push_node(mut tape, make_tape_node(kind, 0, next_idx))
@@ -841,19 +858,49 @@ priv fn check_charge_fb(limits: Limits, mut fb: u64, add: u64) fails { Error } {
     fb += add
 }
 
-
-
-/// Non-recursive `@inline` fast path for the 6 hottest scalar RESP tags (`+`, `-`, `:`, `$`, `_`, `#`).
-/// Never mutates `tape` until the full frame is verified complete, so incomplete chunks return
-/// `.None` with zero rollback cost.
+/// Validates a fast-path bulk payload length, charges `blen + 2` wire bytes to `fb`,
+/// and checks the trailing CRLF, returning `body_end` or `.None` when incomplete.
 @inline(always)
-priv fn try_decode_tape_scalar(
+priv fn scan_fast_bulk_body(
+    limits: Limits,
+    input: [u8],
+    body_start: u64,
+    blen: u64,
+    role: BulkRole,
+    mut fb: u64,
+) -> Option<u64> fails { Error } {
+    if blen > limits.max_bulk_len { fail Error.Protocol(.MaxBulkLenExceeded) }
+    if role is .Verbatim && blen < 4 { fail Error.Protocol(.InvalidVerbatimFormat) }
+    let need_wire = check_bulk_wire(limits, fb, blen)?
+    fb += need_wire
+    if input.len() - body_start < need_wire { return .None }
+    let body_end = body_start + blen
+    if input[body_end] != '\r' || input[body_end + 1] != '\n' {
+        fail Error.Protocol(.InvalidLineEnding)
+    }
+    .Some(body_end)
+}
+
+@derive(Copy)
+priv enum FastScalar {
+    SimpleString { start: u64, end: u64 },
+    SimpleError { start: u64, end: u64 },
+    Int(i64),
+    Null,
+    Bulk { start: u64, end: u64 },
+    Bool(bool),
+}
+
+/// Scans one of the 6 hottest scalar RESP tags (`+`, `-`, `:`, `$`, `_`, `#`) at `input[pos..]`.
+/// `fb` may be charged before returning `.None` on an incomplete bulk frame (callers discard `fb`
+/// on fallback), while `pos` advances only when returning `.Some`.
+@inline(always)
+priv fn scan_fast_scalar(
     limits: Limits,
     input: [u8],
     mut pos: u64,
     mut fb: u64,
-    mut tape: RespTape,
-) -> Option<u64> fails { Error } {
+) -> Option<FastScalar> fails { Error } {
     let n = input.len()
     if pos >= n { return .None }
     let tag = input[pos]
@@ -863,67 +910,87 @@ priv fn try_decode_tape_scalar(
             return .None
         }
         check_charge_fb(limits, mut fb, next_pos - pos)?
-        let (off, len) = tape_push_bytes(mut tape, input[p1..line_end])
-        let root = tape_push_node(mut tape, make_tape_node(
-            if tag == '+' { .SimpleString } else { .SimpleError },
-            off,
-            len,
-        ))
         pos = next_pos
-        return .Some(root)
+        return if tag == '+' {
+            .Some(.SimpleString { start: p1, end: line_end })
+        } else {
+            .Some(.SimpleError { start: p1, end: line_end })
+        }
     }
     if tag == ':' {
         let .Some((v, next_pos)) = scan_resp_i64_crlf(input, p1, limits, fb, false) else {
             return .None
         }
         check_charge_fb(limits, mut fb, next_pos - pos)?
-        let root = tape_push_node(mut tape, make_tape_node(.Int, v.to_u64(), 0))
         pos = next_pos
-        return .Some(root)
+        return .Some(.Int(v))
     }
     if tag == '$' {
         let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
         let .Some((raw_len, body_start)) = scanned else { return .None }
-        let hdr_wire = body_start - pos
-        check_charge_fb(limits, mut fb, hdr_wire)?
+        check_charge_fb(limits, mut fb, body_start - pos)?
         if raw_len == -1 {
-            let root = tape_push_node(mut tape, make_tape_node(.Null, 0, 0))
             pos = body_start
-            return .Some(root)
+            return .Some(.Null)
         }
-        let blen = raw_len.to_u64()
-        if blen > limits.max_bulk_len { fail Error.Protocol(.MaxBulkLenExceeded) }
-        if blen > std.u64.MAX - 2 { fail Error.Protocol(.MaxFrameBytesExceeded) }
-        let need_wire = blen + 2
-        check_charge_fb(limits, mut fb, need_wire)?
-        if n - body_start < need_wire { return .None }
-        let body_end = body_start + blen
-        if input[body_end] != '\r' || input[body_end + 1] != '\n' {
-            fail Error.Protocol(.InvalidLineEnding)
+        let .Some(body_end) = scan_fast_bulk_body(
+            limits, input, body_start, raw_len.to_u64(), .Bulk, mut fb,
+        )? else {
+            return .None
         }
-        let (off, len) = tape_push_bytes(mut tape, input[body_start..body_end])
-        let root = tape_push_node(mut tape, make_tape_node(.Bulk, off, len))
         pos = body_end + 2
-        return .Some(root)
+        return .Some(.Bulk { start: body_start, end: body_end })
     }
     if tag == '_' {
         if n - pos < 3 { return .None }
         if input[p1] != '\r' || input[pos + 2] != '\n' { return .None }
         check_charge_fb(limits, mut fb, 3)?
-        let root = tape_push_node(mut tape, make_tape_node(.Null, 0, 0))
         pos += 3
-        return .Some(root)
+        return .Some(.Null)
     }
     if tag == '#' {
         if n - pos < 4 || limits.max_line_len < 1 { return .None }
         let b = input[p1]
-        if (b != 't' && b != 'f') || input[pos + 2] != '\r' || input[pos + 3] != '\n' { return .None }
+        if (b != 't' && b != 'f') || input[pos + 2] != '\r' || input[pos + 3] != '\n' {
+            return .None
+        }
         check_charge_fb(limits, mut fb, 4)?
-        let root = tape_push_node(mut tape, make_tape_node(.Bool, if b == 't' { 1 } else { 0 }, 0))
         pos += 4
-        return .Some(root)
+        return .Some(.Bool(b == 't'))
     }
     .None
+}
+
+/// Non-recursive `@inline` fast path for the 6 hottest scalar RESP tags
+/// (`+`, `-`, `:`, `$`, `_`, `#`). Never mutates `tape` until the full frame is verified complete,
+/// so incomplete chunks return `.None` with zero rollback cost.
+@inline(always)
+priv fn try_decode_tape_scalar(
+    limits: Limits,
+    input: [u8],
+    mut pos: u64,
+    mut fb: u64,
+    mut tape: RespTape,
+) -> Option<u64> fails { Error } {
+    let .Some(scalar) = scan_fast_scalar(limits, input, mut pos, mut fb)? else { return .None }
+    let node = match scalar {
+        .SimpleString { start, end } => {
+            let (off, len) = tape_push_bytes(mut tape, input[start..end])
+            make_tape_node(.SimpleString, off, len)
+        }
+        .SimpleError { start, end } => {
+            let (off, len) = tape_push_bytes(mut tape, input[start..end])
+            make_tape_node(.SimpleError, off, len)
+        }
+        .Int(v) => make_tape_node(.Int, v.to_u64(), 0),
+        .Null => make_tape_node(.Null, 0, 0),
+        .Bulk { start, end } => {
+            let (off, len) = tape_push_bytes(mut tape, input[start..end])
+            make_tape_node(.Bulk, off, len)
+        }
+        .Bool(b) => make_tape_node(.Bool, if b { 1 } else { 0 }, 0),
+    }
+    .Some(tape_push_node(mut tape, node))
 }
 
 /// Scans `input[from..]` for the CRLF ending a line that began at `start`, bounding the
@@ -968,9 +1035,76 @@ priv fn scan_fast_line_crlf(limits: Limits, input: [u8], start: u64, mut fb: u64
     .Some(nl)
 }
 
+@derive(Copy)
+priv enum FastNode {
+    Bulk { role: BulkRole, start: u64, end: u64 },
+    Double { val: f64, next_pos: u64 },
+    BigNumber { start: u64, end: u64 },
+    Null { next_pos: u64 },
+    Aggregate { tag: u8, count: u64, child_start: u64 },
+}
+
+/// Scans a non-fast-scalar RESP2/RESP3 node at `input[pos..]`. `fb` may be charged on `.None` or
+/// `fail` (callers discard it on fallback); callers advance `pos` only when returning `.Some`.
+@inline(always)
+priv fn scan_fast_node(
+    limits: Limits,
+    input: [u8],
+    pos: u64,
+    mut fb: u64,
+    depth: u64,
+    outer_pending: u64,
+) -> Option<FastNode> fails { Error } {
+    let n = input.len()
+    if pos >= n { return .None }
+    let tag = input[pos]
+    let p1 = pos + 1
+    match tag {
+        '!' | '=' => {
+            let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
+            let .Some((raw_len, start)) = scanned else { return .None }
+            check_charge_fb(limits, mut fb, start - pos)?
+            if raw_len == -1 { fail Error.Protocol(.InvalidLength) }
+            let role: BulkRole = if tag == '!' { .BulkError } else { .Verbatim }
+            let .Some(end) = scan_fast_bulk_body(
+                limits, input, start, raw_len.to_u64(), role, mut fb,
+            )? else { return .None }
+            .Some(.Bulk { role, start, end })
+        }
+        ',' => {
+            let .Some(nl) = scan_fast_line_crlf(limits, input, p1, mut fb)? else { return .None }
+            .Some(.Double { val: parse_resp_double_bytes(input[p1..nl])?, next_pos: nl + 2 })
+        }
+        '(' => {
+            let .Some(nl) = scan_fast_line_crlf(limits, input, p1, mut fb)? else { return .None }
+            if !is_valid_big_number(input[p1..nl]) { fail Error.Protocol(.InvalidBigNumber) }
+            .Some(.BigNumber { start: p1, end: nl })
+        }
+        '*' | '%' | '~' | '>' | '|' => {
+            let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
+            let .Some((raw_len, child_start)) = scanned else { return .None }
+            check_charge_fb(limits, mut fb, child_start - pos)?
+            let .Some((count, total_min_wire)) = check_aggregate_header(
+                limits, fb, outer_pending, depth, tag, raw_len,
+            )? else { return .Some(.Null { next_pos: child_start }) }
+            let has_children = count > 0 || tag == '|'
+            if has_children && (depth >= MAX_FAST_DEPTH || n - child_start < total_min_wire) {
+                return .None
+            }
+            .Some(.Aggregate { tag, count, child_start })
+        }
+        '.' => .None,
+        other => {
+            check_charge_fb(limits, mut fb, 1)?
+            fail Error.Protocol(.InvalidTypePrefix(other))
+        }
+    }
+}
+
 /// Fast single-pass recursive decoder into [[RespTape]] for any complete non-streamed RESP2/3
 /// frame up to `MAX_FAST_DEPTH` (16). Returns `.None` on incomplete input, streamed marker, or
 /// depth > 16 so the caller rolls back and hands off to the incremental state machine.
+/// Advances `pos` only when returning `.Some` (never on `.None` or `fail`).
 priv fn try_decode_tape_node(
     limits: Limits,
     input: [u8],
@@ -980,79 +1114,41 @@ priv fn try_decode_tape_node(
     outer_pending: u64,
     mut tape: RespTape,
 ) -> Option<u64> fails { Error } {
-    let n = input.len()
-    if pos >= n { return .None }
-    let tag = input[pos]
-    if is_fast_scalar_tag(tag) {
+    if pos >= input.len() { return .None }
+    if is_fast_scalar_tag(input[pos]) {
         return try_decode_tape_scalar(limits, input, mut pos, mut fb, mut tape)?
     }
-    let p1 = pos + 1
-    match tag {
-        '!' | '=' => {
-            let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
-            let .Some((raw_len, body_start)) = scanned else { return .None }
-            let hdr_wire = body_start - pos
-            check_charge_fb(limits, mut fb, hdr_wire)?
-            if raw_len == -1 { fail Error.Protocol(.InvalidLength) }
-            let blen = raw_len.to_u64()
-            if blen > limits.max_bulk_len { fail Error.Protocol(.MaxBulkLenExceeded) }
-            if tag == '=' && blen < 4 { fail Error.Protocol(.InvalidVerbatimFormat) }
-            if blen > std.u64.MAX - 2 { fail Error.Protocol(.MaxFrameBytesExceeded) }
-            let need_wire = blen + 2
-            check_charge_fb(limits, mut fb, need_wire)?
-            if n - body_start < need_wire { return .None }
-            let body_end = body_start + blen
-            if input[body_end] != '\r' || input[body_end + 1] != '\n' {
-                fail Error.Protocol(.InvalidLineEnding)
-            }
-            let body = input[body_start..body_end]
-            let role: BulkRole = if tag == '!' { .BulkError } else { .Verbatim }
+    let .Some(node) = scan_fast_node(limits, input, pos, mut fb, depth, outer_pending)? else {
+        return .None
+    }
+    match node {
+        .Bulk { role, start, end } => {
+            let body = input[start..end]
             validate_bulk_role(role, body)?
             let (off, len) = tape_push_bytes(mut tape, body)
-            let root = tape_push_node(mut tape, make_tape_node(bulk_role_kind(role), off, len))
-            pos = body_end + 2
-            return .Some(root)
+            pos = end + 2
+            .Some(tape_push_node(mut tape, make_tape_node(bulk_role_kind(role), off, len)))
         }
-        ',' => {
-            let .Some(nl) = scan_fast_line_crlf(limits, input, p1, mut fb)? else { return .None }
-            let v = parse_resp_double_bytes(input[p1..nl])?
-            let root = tape_push_node(mut tape, make_tape_node(.Double, v.to_bits(), 0))
-            pos = nl + 2
-            return .Some(root)
+        .Double { val, next_pos } => {
+            pos = next_pos
+            .Some(tape_push_node(mut tape, make_tape_node(.Double, val.to_bits(), 0)))
         }
-        '(' => {
-            let .Some(nl) = scan_fast_line_crlf(limits, input, p1, mut fb)? else { return .None }
-            let slice = input[p1..nl]
-            if !is_valid_big_number(slice) { fail Error.Protocol(.InvalidBigNumber) }
-            let (off, len) = tape_push_bytes(mut tape, slice)
-            let root = tape_push_node(mut tape, make_tape_node(.BigNumber, off, len))
-            pos = nl + 2
-            return .Some(root)
+        .BigNumber { start, end } => {
+            let (off, len) = tape_push_bytes(mut tape, input[start..end])
+            pos = end + 2
+            .Some(tape_push_node(mut tape, make_tape_node(.BigNumber, off, len)))
         }
-        '*' | '%' | '~' | '>' | '|' => {
-            let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
-            let .Some((raw_len, child_start)) = scanned else { return .None }
-            check_charge_fb(limits, mut fb, child_start - pos)?
-            if raw_len == -1 {
-                if tag != '*' { fail Error.Protocol(.InvalidLength) }
-                let _ = check_aggregate_min_wire(limits, fb, outer_pending, tag, 0)?
-                let root = tape_push_node(mut tape, make_tape_node(.Null, 0, 0))
-                pos = child_start
-                return .Some(root)
-            }
-            let count = raw_len.to_u64()
-            if count > limits.max_aggregate_len { fail Error.Protocol(.MaxAggregateLenExceeded) }
-            let total_min_wire = check_aggregate_min_wire(limits, fb, outer_pending, tag, count)?
+        .Null { next_pos } => {
+            pos = next_pos
+            .Some(tape_push_node(mut tape, make_tape_node(.Null, 0, 0)))
+        }
+        .Aggregate { tag, count, child_start } => {
             let kind = aggregate_tag_kind(tag)
-            if depth >= limits.max_depth { fail Error.Protocol(.MaxDepthExceeded) }
             if count == 0 && tag != '|' {
                 let next_idx = tape.nodes.len() + 1
-                let root = tape_push_node(mut tape, make_tape_node(kind, 0, next_idx))
                 pos = child_start
-                return .Some(root)
+                return .Some(tape_push_node(mut tape, make_tape_node(kind, 0, next_idx)))
             }
-            if depth >= MAX_FAST_DEPTH { return .None }
-            if n - child_start < total_min_wire { return .None }
             let root = tape_push_node(mut tape, make_tape_node(kind, count, 0))
             let cur = child_start
             let children = aggregate_child_count(tag, count)
@@ -1066,12 +1162,7 @@ priv fn try_decode_tape_node(
             let end_idx = tape.nodes.len()
             tape_set_node(mut tape, root, make_tape_node(kind, count, end_idx))
             pos = cur
-            return .Some(root)
-        }
-        '.' => return .None,
-        other => {
-            check_charge_fb(limits, mut fb, 1)?
-            fail Error.Protocol(.InvalidTypePrefix(other))
+            .Some(root)
         }
     }
 }
@@ -1083,25 +1174,15 @@ priv fn try_decode_tape_container(
     mut tape: RespTape,
 ) -> Option<u64> fails { Error } {
     let fb: u64 = 0
-    let saved_pos = pos
     let saved_nodes = tape.nodes.len()
     let saved_data = tape.data.len()
-    let opt = try_decode_tape_node(limits, input, mut pos, mut fb, 0, 0u64, mut tape) catch {
-        err => {
-            tape.nodes.truncate(saved_nodes)
-            tape.data.truncate(saved_data)
-            pos = saved_pos
-            fail err
-        }
-    }
-    match opt {
-        .Some(root) => .Some(root),
-        .None => {
-            tape.nodes.truncate(saved_nodes)
-            tape.data.truncate(saved_data)
-            pos = saved_pos
-            .None
-        }
+    let res = try try_decode_tape_node(limits, input, mut pos, mut fb, 0, 0u64, mut tape)
+    if res is .Ok(.Some(root)) { return .Some(root) }
+    tape.nodes.truncate(saved_nodes)
+    tape.data.truncate(saved_data)
+    match move res {
+        .Ok(_) => .None,
+        .Err(err) => fail err,
     }
 }
 
@@ -1129,6 +1210,7 @@ priv fn decode_tape_slow(
         }
     }
 }
+
 /// Non-recursive `@inline` fast path for the 6 hottest scalar RESP tags (`+`, `-`, `:`, `$`, `_`, `#`)
 /// directly into [[Value]] without recursive frame overhead.
 @inline
@@ -1138,68 +1220,26 @@ priv fn try_decode_value_scalar(
     mut pos: u64,
     mut fb: u64,
 ) -> Option<Value> fails { Error } {
-    let n = input.len()
-    if pos >= n { return .None }
-    let tag = input[pos]
-    let p1 = pos + 1
-    if tag == '+' || tag == '-' {
-        let .Some((line_end, next_pos)) = scan_simple_line_crlf(input, p1, limits, fb) else {
-            return .None
+    let cur = pos
+    let .Some(scalar) = scan_fast_scalar(limits, input, mut cur, mut fb)? else { return .None }
+    let val: Value = match scalar {
+        .SimpleString { start, end } | .SimpleError { start, end } => {
+            let s: str = try { std.bytes.to_str(input[start..end])? } catch {
+                std.Malformed { .. } => fail Error.Protocol(.InvalidUtf8)
+            }
+            if scalar is .SimpleString { .. } {
+                .SimpleString(s)
+            } else {
+                .SimpleError(ServerError.from_owned(move s))
+            }
         }
-        check_charge_fb(limits, mut fb, next_pos - pos)?
-        let s: str = try { std.bytes.to_str(input[p1..line_end])? } catch {
-            std.Malformed { .. } => fail Error.Protocol(.InvalidUtf8)
-        }
-        pos = next_pos
-        return if tag == '+' { .Some(.SimpleString(s)) } else { .Some(.SimpleError(ServerError.from_owned(move s))) }
+        .Int(v) => .Int(v),
+        .Null => .Null,
+        .Bulk { start, end } => .Bulk(bytes_to_vec(input[start..end])),
+        .Bool(b) => .Bool(b),
     }
-    if tag == ':' {
-        let .Some((v, next_pos)) = scan_resp_i64_crlf(input, p1, limits, fb, false) else {
-            return .None
-        }
-        check_charge_fb(limits, mut fb, next_pos - pos)?
-        pos = next_pos
-        return .Some(.Int(v))
-    }
-    if tag == '$' {
-        let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
-        let .Some((raw_len, body_start)) = scanned else { return .None }
-        let hdr_wire = body_start - pos
-        check_charge_fb(limits, mut fb, hdr_wire)?
-        if raw_len == -1 {
-            pos = body_start
-            return .Some(.Null)
-        }
-        let blen = raw_len.to_u64()
-        if blen > limits.max_bulk_len { fail Error.Protocol(.MaxBulkLenExceeded) }
-        if blen > std.u64.MAX - 2 { fail Error.Protocol(.MaxFrameBytesExceeded) }
-        let need_wire = blen + 2
-        check_charge_fb(limits, mut fb, need_wire)?
-        if n - body_start < need_wire { return .None }
-        let body_end = body_start + blen
-        if input[body_end] != '\r' || input[body_end + 1] != '\n' {
-            fail Error.Protocol(.InvalidLineEnding)
-        }
-        let out = bytes_to_vec(input[body_start..body_end])
-        pos = body_end + 2
-        return .Some(.Bulk(move out))
-    }
-    if tag == '_' {
-        if n - pos < 3 { return .None }
-        if input[p1] != '\r' || input[pos + 2] != '\n' { return .None }
-        check_charge_fb(limits, mut fb, 3)?
-        pos += 3
-        return .Some(.Null)
-    }
-    if tag == '#' {
-        if n - pos < 4 || limits.max_line_len < 1 { return .None }
-        let b = input[p1]
-        if (b != 't' && b != 'f') || input[pos + 2] != '\r' || input[pos + 3] != '\n' { return .None }
-        check_charge_fb(limits, mut fb, 4)?
-        pos += 4
-        return .Some(.Bool(b == 't'))
-    }
-    .None
+    pos = cur
+    .Some(move val)
 }
 
 @inline(always)
@@ -1207,10 +1247,26 @@ priv fn is_fast_scalar_tag(tag: u8) -> bool {
     tag == '$' || tag == ':' || tag == '+' || tag == '-' || tag == '_' || tag == '#'
 }
 
+@inline
+priv fn try_decode_value_child(
+    limits: Limits,
+    input: [u8],
+    mut pos: u64,
+    mut fb: u64,
+    depth: u64,
+    outer_pending: u64,
+) -> Option<Value> fails { Error } {
+    if pos >= input.len() { return .None }
+    if is_fast_scalar_tag(input[pos]) {
+        return try_decode_value_scalar(limits, input, mut pos, mut fb)?
+    }
+    try_decode_value_node(limits, input, mut pos, mut fb, depth, outer_pending)?
+}
 
 /// Fast single-pass recursive decoder directly into owned [[Value]] for any complete non-streamed
 /// non-fast-scalar RESP2/RESP3 frame up to `MAX_FAST_DEPTH` (16), bypassing `scratch_tape`
 /// completely. Callers pre-dispatch `is_fast_scalar_tag` tags to `try_decode_value_scalar`.
+/// Advances `pos` only when returning `.Some` (never on `.None` or `fail`).
 priv fn try_decode_value_node(
     limits: Limits,
     input: [u8],
@@ -1219,191 +1275,86 @@ priv fn try_decode_value_node(
     depth: u64,
     outer_pending: u64,
 ) -> Option<Value> fails { Error } {
-    let n = input.len()
-    if pos >= n { return .None }
-    let tag = input[pos]
-    let p1 = pos + 1
-    match tag {
-        '!' | '=' => {
-            let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
-            let .Some((raw_len, body_start)) = scanned else { return .None }
-            let hdr_wire = body_start - pos
-            check_charge_fb(limits, mut fb, hdr_wire)?
-            if raw_len == -1 { fail Error.Protocol(.InvalidLength) }
-            let blen = raw_len.to_u64()
-            if blen > limits.max_bulk_len { fail Error.Protocol(.MaxBulkLenExceeded) }
-            if tag == '=' && blen < 4 { fail Error.Protocol(.InvalidVerbatimFormat) }
-            if blen > std.u64.MAX - 2 { fail Error.Protocol(.MaxFrameBytesExceeded) }
-            let need_wire = blen + 2
-            check_charge_fb(limits, mut fb, need_wire)?
-            if n - body_start < need_wire { return .None }
-            let body_end = body_start + blen
-            if input[body_end] != '\r' || input[body_end + 1] != '\n' {
-                fail Error.Protocol(.InvalidLineEnding)
-            }
-            let body = input[body_start..body_end]
-            if tag == '!' {
+    let .Some(node) = scan_fast_node(limits, input, pos, mut fb, depth, outer_pending)? else {
+        return .None
+    }
+    match node {
+        .Bulk { role, start, end } => {
+            let body = input[start..end]
+            if role is .BulkError {
                 let s: str = try { std.bytes.to_str(body)? } catch {
                     std.Malformed { .. } => fail Error.Protocol(.InvalidUtf8)
                 }
-                pos = body_end + 2
+                pos = end + 2
                 return .Some(.BulkError(ServerError.from_owned(move s)))
             }
             validate_bulk_role(.Verbatim, body)?
-            pos = body_end + 2
-            return .Some(.Verbatim(verbatim_from_validated_bytes(body)))
+            pos = end + 2
+            .Some(.Verbatim(verbatim_from_validated_bytes(body)))
         }
-        ',' => {
-            let .Some(nl) = scan_fast_line_crlf(limits, input, p1, mut fb)? else { return .None }
-            let v = parse_resp_double_bytes(input[p1..nl])?
-            pos = nl + 2
-            return .Some(.Double(v))
+        .Double { val, next_pos } => {
+            pos = next_pos
+            .Some(.Double(val))
         }
-        '(' => {
-            let .Some(nl) = scan_fast_line_crlf(limits, input, p1, mut fb)? else { return .None }
-            let slice = input[p1..nl]
-            if !is_valid_big_number(slice) { fail Error.Protocol(.InvalidBigNumber) }
-            let s: str = try { std.bytes.to_str(slice)? } catch {
+        .BigNumber { start, end } => {
+            let s: str = try { std.bytes.to_str(input[start..end])? } catch {
                 std.Malformed { .. } => fail Error.Protocol(.InvalidBigNumber)
             }
-            pos = nl + 2
-            return .Some(.BigNumber(s))
+            pos = end + 2
+            .Some(.BigNumber(s))
         }
-        '*' | '~' | '>' => {
-            let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
-            let .Some((raw_len, child_start)) = scanned else { return .None }
-            check_charge_fb(limits, mut fb, child_start - pos)?
-            if raw_len == -1 {
-                if tag != '*' { fail Error.Protocol(.InvalidLength) }
-                let _ = check_aggregate_min_wire(limits, fb, outer_pending, tag, 0)?
-                pos = child_start
-                return .Some(.Null)
-            }
-            let count = raw_len.to_u64()
-            if count > limits.max_aggregate_len { fail Error.Protocol(.MaxAggregateLenExceeded) }
-            let total_min_wire = check_aggregate_min_wire(limits, fb, outer_pending, tag, count)?
-            if depth >= limits.max_depth { fail Error.Protocol(.MaxDepthExceeded) }
-            if count == 0 {
-                pos = child_start
-                return match tag {
-                    '*' => .Some(.Array([])),
-                    '~' => .Some(.Set([])),
-                    _ => .Some(.Push([])),
-                }
-            }
-            if depth >= MAX_FAST_DEPTH { return .None }
-            if n - child_start < total_min_wire { return .None }
+        .Null { next_pos } => {
+            pos = next_pos
+            .Some(.Null)
+        }
+        .Aggregate { tag, count, child_start } => {
             let cur = child_start
-            let init_cap = if count < VALUE_PREALLOC_CAP { count } else { VALUE_PREALLOC_CAP }
-            let items: Vec<Value> = Vec.with_capacity(init_cap)
+            let cap = std.num.min(count, VALUE_PREALLOC_CAP)
+            if tag == '%' || tag == '|' {
+                let attr_tail: u64 = if tag == '|' { 3u64 } else { 0u64 }
+                let entries: Vec<MapEntry> = if count == 0 { [] } else { Vec.with_capacity(cap) }
+                for i in 0..count {
+                    let rest = (count - 1 - i) * 6u64 + attr_tail
+                    let .Some(k) = try_decode_value_child(
+                        limits, input, mut cur, mut fb, depth + 1, outer_pending + rest + 3u64,
+                    )? else { return .None }
+                    let .Some(v) = try_decode_value_child(
+                        limits, input, mut cur, mut fb, depth + 1, outer_pending + rest,
+                    )? else { return .None }
+                    entries.push(MapEntry { key: move k, value: move v })
+                }
+                if tag == '%' {
+                    pos = cur
+                    return .Some(.Map(move entries))
+                }
+                let .Some(val) = try_decode_value_child(
+                    limits, input, mut cur, mut fb, depth + 1, outer_pending,
+                )? else { return .None }
+                pos = cur
+                return .Some(Value.attributed(move entries, move val))
+            }
+            let items: Vec<Value> = if count == 0 { [] } else { Vec.with_capacity(cap) }
             for i in 0..count {
-                if cur >= n { return .None }
-                let ctag = input[cur]
                 let child_outer = outer_pending + (count - 1 - i) * 3u64
-                let child = if is_fast_scalar_tag(ctag) {
-                    try_decode_value_scalar(limits, input, mut cur, mut fb)?
-                } else {
-                    try_decode_value_node(limits, input, mut cur, mut fb, depth + 1, child_outer)?
-                }
-                match move child {
-                    .Some(v) => items.push(move v),
-                    .None => return .None,
-                }
+                let .Some(v) = try_decode_value_child(
+                    limits, input, mut cur, mut fb, depth + 1, child_outer,
+                )? else { return .None }
+                items.push(move v)
             }
             pos = cur
-            return match tag {
+            match tag {
                 '*' => .Some(.Array(move items)),
                 '~' => .Some(.Set(move items)),
                 _ => .Some(.Push(move items)),
             }
-        }
-        '%' | '|' => {
-            let scanned = scan_resp_i64_crlf(input, p1, limits, fb, true)
-            let .Some((raw_len, child_start)) = scanned else { return .None }
-            check_charge_fb(limits, mut fb, child_start - pos)?
-            if raw_len < 0 { fail Error.Protocol(.InvalidLength) }
-            let count = raw_len.to_u64()
-            if count > limits.max_aggregate_len { fail Error.Protocol(.MaxAggregateLenExceeded) }
-            let total_min_wire = check_aggregate_min_wire(limits, fb, outer_pending, tag, count)?
-            if depth >= limits.max_depth { fail Error.Protocol(.MaxDepthExceeded) }
-            if count == 0 && tag == '%' {
-                pos = child_start
-                return .Some(.Map([]))
-            }
-            if depth >= MAX_FAST_DEPTH { return .None }
-            if n - child_start < total_min_wire { return .None }
-            let cur = child_start
-            let attr_tail: u64 = if tag == '|' { 3u64 } else { 0u64 }
-            let init_cap = if count < VALUE_PREALLOC_CAP { count } else { VALUE_PREALLOC_CAP }
-            let entries: Vec<MapEntry> = Vec.with_capacity(init_cap)
-            for i in 0..count {
-                let rest = (count - 1 - i) * 6u64 + attr_tail
-                let key_outer = outer_pending + rest + 3u64
-                let val_outer = outer_pending + rest
-                if cur >= n { return .None }
-                let ktag = input[cur]
-                let k_opt = if is_fast_scalar_tag(ktag) {
-                    try_decode_value_scalar(limits, input, mut cur, mut fb)?
-                } else {
-                    try_decode_value_node(limits, input, mut cur, mut fb, depth + 1, key_outer)?
-                }
-                let .Some(k) = move k_opt else { return .None }
-                if cur >= n { return .None }
-                let vtag = input[cur]
-                let v_opt = if is_fast_scalar_tag(vtag) {
-                    try_decode_value_scalar(limits, input, mut cur, mut fb)?
-                } else {
-                    try_decode_value_node(limits, input, mut cur, mut fb, depth + 1, val_outer)?
-                }
-                let .Some(v) = move v_opt else { return .None }
-                entries.push(MapEntry { key: move k, value: move v })
-            }
-            if tag == '%' {
-                pos = cur
-                return .Some(.Map(move entries))
-            }
-            if cur >= n { return .None }
-            let val_tag = input[cur]
-            let val_opt = if is_fast_scalar_tag(val_tag) {
-                try_decode_value_scalar(limits, input, mut cur, mut fb)?
-            } else {
-                try_decode_value_node(limits, input, mut cur, mut fb, depth + 1, outer_pending)?
-            }
-            let .Some(val) = move val_opt else { return .None }
-            pos = cur
-            return .Some(Value.attributed(move entries, move val))
-        }
-        '.' => return .None,
-        other => {
-            check_charge_fb(limits, mut fb, 1)?
-            fail Error.Protocol(.InvalidTypePrefix(other))
         }
     }
 }
 
 @inline
 priv fn try_decode_value_fast(d: Decoder, input: [u8], mut pos: u64) -> Option<Value> fails { Error } {
-    let n = input.len()
-    if pos >= n { return .None }
-    let tag = input[pos]
     let fb: u64 = 0
-    if is_fast_scalar_tag(tag) {
-        return try_decode_value_scalar(d.limits, input, mut pos, mut fb)?
-    }
-    let saved_pos = pos
-    let opt = try_decode_value_node(d.limits, input, mut pos, mut fb, 0, 0u64) catch {
-        err => {
-            pos = saved_pos
-            fail err
-        }
-    }
-    match move opt {
-        .Some(v) => .Some(move v),
-        .None => {
-            pos = saved_pos
-            .None
-        }
-    }
+    try_decode_value_child(d.limits, input, mut pos, mut fb, 0, 0u64)?
 }
 
 /// Feeds `input[pos..]` into `d`, advancing `pos` as bytes are consumed.

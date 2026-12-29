@@ -3044,7 +3044,7 @@ function Remove-BloodFileNonRecursive {
     Assert-True ($regAfterMini.Value -eq "%SystemRoot%\system32;$miniBin") "Uninstall preserved pre-existing PATH entry when path_updated=false"
     Assert-True (-not (Test-Path -LiteralPath $miniRoot)) "Clean uninstall with zero user files removed install root directory"
 
-    # Optional share\blood\{skill,migrations} payload swap: install, clean upgrade replacement, uninstall.
+    # Optional share\blood\{skill,migrations,guide} payload swap: install, clean upgrade replacement, uninstall.
     $extrasDist1 = Join-Path $WorkDir "dist-extras1"
     $extrasDist2 = Join-Path $WorkDir "dist-extras2"
     $extrasSrc = Join-Path $WorkDir "extras-src"
@@ -3091,7 +3091,7 @@ function Remove-BloodFileNonRecursive {
         "-NoPathUpdate"
     )
     if ($extrasInst1.ExitCode -ne 0) { Write-Host "EXTRAS INSTALL 1 STDOUT: $($extrasInst1.Stdout)"; Write-Host "EXTRAS INSTALL 1 STDERR: $($extrasInst1.Stderr)" }
-    Assert-True ($extrasInst1.ExitCode -eq 0) "Install with optional share\blood\{skill,migrations} exits 0"
+    Assert-True ($extrasInst1.ExitCode -eq 0) "Install with optional share\blood\{skill,migrations,guide} exits 0"
     $extrasSkillFile = Join-Path $extrasRoot "share\blood\skill\SKILL.md"
     $extrasRefFile = Join-Path $extrasRoot "share\blood\skill\references\std.md"
     $extrasMigFile = Join-Path $extrasRoot "share\blood\migrations\UPGRADE.md"
@@ -3117,12 +3117,12 @@ function Remove-BloodFileNonRecursive {
         "-NoPathUpdate"
     )
     if ($extrasInst2.ExitCode -ne 0) { Write-Host "EXTRAS INSTALL 2 STDOUT: $($extrasInst2.Stdout)"; Write-Host "EXTRAS INSTALL 2 STDERR: $($extrasInst2.Stderr)" }
-    Assert-True ($extrasInst2.ExitCode -eq 0) "Upgrade install over share\blood\{skill,migrations} exits 0"
+    Assert-True ($extrasInst2.ExitCode -eq 0) "Upgrade install over share\blood\{skill,migrations,guide} exits 0"
     Assert-True (([System.IO.File]::ReadAllText($extrasSkillFile) -eq "skill-v2`n") -and ([System.IO.File]::ReadAllText($extrasMigFile) -eq "migrations-v2`n") -and ([System.IO.File]::ReadAllText($extrasGuideFile) -eq "guide-v2`n")) "Upgrade replaces share\blood\{skill,migrations,guide} files with v2 content"
     Assert-True ($extrasInst2.Stdout -match 'API diff:.*share\\blood\\migrations\\api-diff\.txt') "Upgrade prints bundled API diff path"
     Assert-True (-not (Test-Path -LiteralPath $extrasRefFile)) "Upgrade cleanly replaces share\blood\skill directory (stale references\std.md removed)"
     $extrasTombstones = @(Get-ChildItem -LiteralPath (Join-Path $extrasRoot "share\blood") -Force | Where-Object { $_.Name -match '^\.(skill|migrations|guide)\.old-' })
-    Assert-True ($extrasTombstones.Count -eq 0) "Upgrade leaves no .skill.old-* or .migrations.old-* tombstones"
+    Assert-True ($extrasTombstones.Count -eq 0) "Upgrade leaves no .skill.old-*, .migrations.old-*, or .guide.old-* tombstones"
 
     $extrasUn = Invoke-PwshSubprocess -Arguments @(
         "-File", (Join-Path $extrasRoot "uninstall.ps1"),
@@ -3130,8 +3130,8 @@ function Remove-BloodFileNonRecursive {
         "-EnvRegistrySubKey", $testRegSubKey
     )
     if ($extrasUn.ExitCode -ne 0) { Write-Host "EXTRAS UNINSTALL STDOUT: $($extrasUn.Stdout)"; Write-Host "EXTRAS UNINSTALL STDERR: $($extrasUn.Stderr)" }
-    Assert-True ($extrasUn.ExitCode -eq 0) "Uninstall after share\blood\{skill,migrations} install exits 0"
-    Assert-True (-not (Test-Path -LiteralPath $extrasRoot)) "Uninstall removed share\blood\{skill,migrations} and the install root"
+    Assert-True ($extrasUn.ExitCode -eq 0) "Uninstall after share\blood\{skill,migrations,guide} install exits 0"
+    Assert-True (-not (Test-Path -LiteralPath $extrasRoot)) "Uninstall removed share\blood\{skill,migrations,guide} and the install root"
 
     # Release-doc summary prints only regular, non-reparse-point files (skipping Directory and ReparsePoint leaves).
     $docGuardRoot = Join-Path $WorkDir "install-doc-guard"

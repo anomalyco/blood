@@ -82,9 +82,12 @@ pub fn MemFs.resolve(fs: MemFs, path: str) -> str fails { std.sys.IoError } {
 priv struct MemFsBox {
     priv tree: std.sim.MemTree,
     priv fds: Vec<Option<std.sim.SimFd>>,
+    priv free_fds: Vec<u64> = Vec.new(),
+    /// Open-descriptor count for each inode that no longer has a live path in `ino`.
+    priv unlinked_open: Map<u64, u64> = Map.new<u64, u64>(),
     priv ranges: Vec<std.sim.SimRangeLock> = Vec.new(),
-    /// The path each descriptor slot was opened at, kept after close so a stale descriptor's
-    /// `IoError` still names the file it used to hold.
+    /// The path each descriptor slot was opened at, kept after close until the slot is reused so
+    /// a stale descriptor's `IoError` still names the file it used to hold.
     priv slot_paths: Vec<str> = Vec.new(),
     priv ino: Map<str, u64> = Map.new<str, u64>(),
     /// Each opened or hard-linked file's bytes, the only copy: its `tree.files` entries hold `[]`.
@@ -300,21 +303,30 @@ priv fn memfs_box_stat_len(m: MemFsBox, st: std.sys.Stat, id: u64) -> u64 {
 }
 
 priv fn memfs_box_prune(mut m: MemFsBox) {
-    for k in m.ino.keys() {
-        if !m.tree.files.contains(k) && !m.tree.dirs.contains(k) && !m.tree.links.contains(k) {
-            let _ = m.ino.shift_remove(k);
-        }
-    };
-    let held: Vec<u64> = m.ino.values();
+    m.ino.retain({ k, _v =>
+        m.tree.files.contains(k) || m.tree.dirs.contains(k) || m.tree.links.contains(k)
+    })
+    let ino_held: Set<u64> = Set.with_capacity<u64>(m.ino.len())
+    for id in m.ino.values_view() { let _ = ino_held.insert(id) }
+    m.unlinked_open.clear()
     for i in 0..m.fds.len() {
-        if m.fds[i] is Option.Some(d) { held.push(d.id) }
-    };
-    for id in m.files_by_id.keys() {
-        if !held.contains(id) { let _ = m.files_by_id.shift_remove(id) }
-    };
-    if !m.mtime_by_id.is_empty() {
-        m.mtime_by_id.retain(|id, _v| held.contains(id))
+        if m.fds[i] is .Some(d) {
+            if !ino_held.contains(d.id) {
+                let prev = m.unlinked_open.get_cloned(d.id) ?? 0
+                m.unlinked_open.insert(d.id, prev + 1)
+            }
+        }
     }
+    m.files_by_id.retain({ id, _v => ino_held.contains(id) || m.unlinked_open.contains(id) })
+    if !m.mtime_by_id.is_empty() {
+        m.mtime_by_id.retain({ id, _v => ino_held.contains(id) || m.unlinked_open.contains(id) })
+    }
+}
+
+/// Whether `path` still exists in `m.tree` and remains bound to inode `id` in `m.ino`.
+priv fn memfs_path_holds_inode(m: MemFsBox, path: str, id: u64) -> bool {
+    if !(m.ino.get_cloned(path) is .Some(cur) && cur == id) { return false }
+    m.tree.files.contains(path) || m.tree.dirs.contains(path) || m.tree.links.contains(path)
 }
 
 priv fn memfs_locked_write(fs: std.sync.Shared<std.sync.Mutex<MemFsBox>>, path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
@@ -496,6 +508,19 @@ priv fn memfs_writer(m: MemFsBox, fd: i32) -> std.sim.SimFd fails { std.sys.IoEr
 }
 priv fn memfs_open_fd(mut m: MemFsBox, path: str, how: std.sys.OpenHow) -> i32 fails { std.sys.IoError } {
     let opened: std.sim.MemTreeOpened = std.sim.mem_tree_open(mut m.tree, mut m.ino, mut m.next_id, mut m.fds, path, how)?;
+    let raw = opened.raw
+    let last_slot = memfs_slot(raw)
+    let slot = last_slot
+    while (try m.free_fds.pop()) is .Ok(reuse) {
+        if reuse < last_slot && m.fds[reuse] is .None {
+            if (try m.fds.pop()) is .Ok(entry) {
+                m.fds.set(reuse, move entry) ?? ()
+                slot = reuse
+                raw = (reuse + 3).to_i32()
+            }
+            break
+        }
+    }
     if !opened.is_dir {
         if !opened.existed || how is std.sys.OpenHow.Truncate | std.sys.OpenHow.ReadWriteCreateTrunc {
             if opened.existed {
@@ -506,8 +531,12 @@ priv fn memfs_open_fd(mut m: MemFsBox, path: str, how: std.sys.OpenHow) -> i32 f
             m.files_by_id.insert(opened.id, std.bytes.Bytes.from_vec(m.tree.files.replace(opened.path.clone(), Vec.new()) ?? Vec.new()));
         }
     };
-    m.slot_paths.push(opened.path);
-    opened.raw
+    if slot < m.slot_paths.len() {
+        m.slot_paths.set(slot, opened.path) ?? ()
+    } else {
+        m.slot_paths.push(opened.path)
+    }
+    raw
 }
 priv fn memfs_fd_read_into(m: MemFsBox, d: std.sim.SimFd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
     if d.dir { fail std.sys.io(std.sys.IoKind.IsDir, d.path) };
@@ -650,9 +679,41 @@ priv fn memfs_locked_stat_fd(fs: std.sync.Shared<std.sync.Mutex<MemFsBox>>, fd: 
     });
     memfs_held<std.sys.Stat>(move got)?
 }
-priv fn memfs_locked_close(fs: std.sync.Shared<std.sync.Mutex<MemFsBox>>, fd: i32) fails { std.sys.IoError } {
-    let got: Result<(), std.sys.IoError> = Result<(), std.sys.IoError>.Err(memfs_unlocked());
-    std.sync.Shared.with_mutex<MemFsBox, ()>(fs, |mut m: MemFsBox| { got = try { let d: std.sim.SimFd = memfs_fd(m, fd)?; let slot: u64 = memfs_slot(fd); try { m.fds.set(slot, .None)? } catch { NotFound {} => fail std.sys.io(std.sys.IoKind.Invalid, d.path) }; std.sim.mem_tree_drop_ranges(mut m.ranges, slot); memfs_box_prune(mut m); Result<(), std.sys.IoError>.Ok(()) } catch { e => Result<(), std.sys.IoError>.Err(e) } });
+/// Closes `fd` in `m`, returning its slot to `free_fds` and pruning its inode only when no live
+/// path or other open descriptor still holds it.
+priv fn memfs_close_fd(mut m: MemFsBox, fd: i32) fails { std.sys.IoError } {
+    let slot = memfs_slot(fd)
+    let .Some(d) = m.fds.replace(slot, .None) ?? .None else {
+        fail memfs_fd_io(m, fd, .Invalid)
+    }
+    if !m.ranges.is_empty() {
+        std.sim.mem_tree_drop_ranges(mut m.ranges, slot)
+    }
+    m.free_fds.push(slot)
+    if m.unlinked_open.get_cloned(d.id) is .Some(count) {
+        if count > 1 {
+            m.unlinked_open.insert(d.id, count - 1)
+        } else {
+            let _ = m.unlinked_open.remove(d.id)
+            let _ = m.files_by_id.remove(d.id)
+            let _ = m.mtime_by_id.remove(d.id)
+        }
+    } else if !memfs_path_holds_inode(m, d.path, d.id) {
+        memfs_box_prune(mut m)
+    }
+}
+
+priv fn memfs_locked_close(
+    fs: std.sync.Shared<std.sync.Mutex<MemFsBox>>,
+    fd: i32,
+) fails { std.sys.IoError } {
+    let got: Result<(), std.sys.IoError> = Result<(), std.sys.IoError>.Err(memfs_unlocked())
+    std.sync.Shared.with_mutex<MemFsBox, ()>(fs, { mut m: MemFsBox =>
+        got = try {
+            memfs_close_fd(mut m, fd)?
+            Result<(), std.sys.IoError>.Ok(())
+        } catch { e => Result<(), std.sys.IoError>.Err(e) }
+    })
     memfs_held<()>(move got)?
 }
 

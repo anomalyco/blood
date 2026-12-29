@@ -1,0 +1,549 @@
+/// Path validation, output-directory ownership checks, isolated workspace staging,
+/// and streaming SHA-256 manifest generation for `tls-audit-dump`.
+namespace bdev
+
+priv const TLS_AUDIT_MARKER_MAX_BYTES: u64 = 256
+priv const TLS_AUDIT_HASH_CHUNK_BYTES: u64 = 65536
+priv const TLS_AUDIT_PRIVATE_DIR_MODE: u32 = 0o700u32
+priv const TLS_AUDIT_MANAGED_OUTPUTS: [str; 5] = ["ir", "bin", "asm", "metadata.txt", "SHA256SUMS.txt"]
+
+priv struct TlsAuditOutTarget {
+    priv path: str,
+    priv exists: bool,
+}
+
+priv struct TlsAuditStageDirs {
+    priv ws_dir: str,
+    priv db_dir: str,
+    priv cache_dir: str,
+    priv cap_path: str,
+}
+
+/// Strips trailing `/` and `/.` segments while preserving `/` and `.`, so a
+/// symlink target like `link/` or `link/.` is still inspected via `lstat`.
+priv fn tls_audit_strip_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end == 1 && (path.byte(0) == '/' || path.byte(0) == '.') { break }
+        if end > 0 && path.byte(end - 1) == '/' {
+            end -= 1
+        } else if end >= 2 && path.byte(end - 2) == '/' && path.byte(end - 1) == '.' {
+            end -= 2
+        } else {
+            break
+        }
+        if end == 0 { return "/" }
+    }
+    path[0..end].clone()
+}
+
+/// `lstat` that treats `NotFound` and `NotDir` as absent and fails closed on every other error.
+priv fn tls_audit_lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ToolError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound | .NotDir, .. } => return .None,
+        std.sys.IoError { kind, .. } => fail .Usage { message: "cannot access $path: $kind" },
+    }
+    .Some(st)
+}
+
+/// `lstat` for runtime filesystem checks: `NotFound` is absent; all other errors fail closed.
+priv fn tls_audit_lstat_runtime(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ToolError } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot stat $path: $kind" },
+    }
+    .Some(st)
+}
+
+priv fn tls_audit_has_entry_kind(path: str, want: std.sys.FileKind) -> bool needs { std.sys.Fs } fails { ToolError } {
+    match tls_audit_lstat_runtime(path)? {
+        .Some(st) => st.kind == want,
+        .None => false,
+    }
+}
+
+priv fn tls_audit_is_repo_root_candidate(dir: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+    tls_audit_has_entry_kind(std.path.join(dir, "package.blood"), .File)?
+        && tls_audit_has_entry_kind(std.path.join(dir, "std"), .Dir)?
+        && tls_audit_has_entry_kind(std.path.join(dir, "pkg"), .Dir)?
+        && tls_audit_has_entry_kind(std.path.join(dir, "pkg/tls"), .Dir)?
+}
+
+priv fn tls_audit_find_repo_root(explicit: Option<str>) -> str needs { std.sys.Fs } fails { ToolError } {
+    if explicit is .Some(raw) {
+        if raw.is_empty() {
+            fail .Usage { message: "--root must not be empty" }
+        }
+        let resolved = std.sys.Fs.resolve(raw) catch {
+            std.sys.IoError { kind, .. } => fail .Usage { message: "cannot resolve --root ($raw): $kind" },
+        }
+        let st = tls_audit_lstat_opt(resolved)?
+        if !(st is .Some(s) && s.kind is .Dir) {
+            fail .Usage { message: "--root is not a directory: $raw" }
+        }
+        return resolved
+    }
+    let dir = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot resolve current directory: $kind" },
+    }
+    loop {
+        if tls_audit_is_repo_root_candidate(dir)? { return dir }
+        let next = std.path.parent(dir) ?? break
+        if next.is_empty() || next == dir { break }
+        dir = next
+    }
+    fail .Runtime { message: "could not locate repository root from current directory (pass --root DIR)" }
+}
+
+priv fn tls_audit_staged_source_dirs(spec: TlsAuditHarnessSpec) -> [str; 4] {
+    ["std", "pkg/verify", "pkg/tls", spec.src.clone()]
+}
+
+/// Validates every component of repository-relative `rel` with `lstat`, rejecting intermediate
+/// symlinks as well as missing or wrong-kind leaves.
+priv fn tls_audit_require_repo_entry(repo_root: str, rel: str, want: std.sys.FileKind) needs { std.sys.Fs } fails { ToolError } {
+    let label = if want is .Dir { "$rel/" } else { rel.clone() }
+    let parts = std.text.split(rel, "/")
+    let cur = repo_root.clone()
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." {
+            fail .Runtime { message: "invalid staged source path: $rel" }
+        }
+        cur = std.path.join(cur, part)
+        let expected: std.sys.FileKind = if i + 1 == parts.len() { want } else { .Dir }
+        let .Some(st) = tls_audit_lstat_runtime(cur)? else {
+            fail .Runtime { message: "missing $label in repository root" }
+        }
+        if st.kind != expected {
+            let desc = if expected is .Dir { "real directory" } else { "regular file" }
+            fail .Runtime { message: "staged source is not a $desc: $cur" }
+        }
+    }
+}
+
+priv fn tls_audit_validate_repo_root(repo_root: str, spec: TlsAuditHarnessSpec) needs { std.sys.Fs } fails { ToolError } {
+    tls_audit_require_repo_entry(repo_root, "package.blood", .File)?
+    for rel in tls_audit_staged_source_dirs(spec) {
+        tls_audit_require_repo_entry(repo_root, rel, .Dir)?
+    }
+}
+
+priv fn tls_audit_resolve_home() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(home)) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(st.kind is .Dir) { return .None }
+    let phys = std.sys.Fs.resolve(home) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(phys)
+}
+
+priv fn tls_audit_file_id_of(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    st.file_id()
+}
+
+priv fn tls_audit_matches_dir(cand: str, cand_id: Option<std.sys.FileId>, target: str) -> bool needs { std.sys.Fs } {
+    if cand == target { return true }
+    let .Some(cid) = cand_id else { return false }
+    tls_audit_file_id_of(target) == .Some(cid)
+}
+
+priv fn tls_audit_reject_unsafe_out_dir(
+    cand: str,
+    cand_id: Option<std.sys.FileId>,
+    repo_root: str,
+    home_phys: Option<str>,
+) needs { std.sys.Fs } fails { ToolError } {
+    if tls_audit_matches_dir(cand, cand_id, "/") {
+        fail .Usage { message: "refusing to write directly into /" }
+    }
+    if tls_audit_matches_dir(cand, cand_id, repo_root) {
+        fail .Usage { message: "refusing to write directly into repository root: $cand" }
+    }
+    if home_phys is .Some(home) && tls_audit_matches_dir(cand, cand_id, home) {
+        fail .Usage { message: "refusing to write directly into HOME: $cand" }
+    }
+}
+
+priv fn tls_audit_resolve_out_dir(trimmed: str, repo_root: str, home_phys: Option<str>) -> TlsAuditOutTarget
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    if tls_audit_lstat_opt(trimmed)? is .Some(st) {
+        match st.kind {
+            .Symlink => fail .Usage { message: "refusing symlink output path: $trimmed" },
+            .Dir => (),
+            _ => fail .Usage { message: "output path exists and is not a directory: $trimmed" },
+        }
+        let cwd_phys = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { kind, .. } => fail .Usage { message: "cannot access current directory: $kind" },
+        }
+        // Check logical `..` folding as well as physical symlink expansion (matching `cd` + `cd -P`).
+        let logical_raw = if std.path.is_abs(trimmed) { trimmed.clone() } else { std.path.join(cwd_phys, trimmed) }
+        let logical = std.path.normalize(logical_raw)
+        let out_phys = std.sys.Fs.resolve(trimmed) catch {
+            std.sys.IoError { kind, .. } => fail .Usage { message: "cannot access output directory: $trimmed ($kind)" },
+        }
+        tls_audit_reject_unsafe_out_dir(logical, .None, repo_root, home_phys)?
+        if logical != out_phys {
+            if (try std.sys.Fs.resolve(logical)) is .Ok(log_phys) {
+                tls_audit_reject_unsafe_out_dir(log_phys, tls_audit_file_id_of(log_phys), repo_root, home_phys)?
+            }
+        }
+        tls_audit_reject_unsafe_out_dir(out_phys, st.file_id(), repo_root, home_phys)?
+        return TlsAuditOutTarget { path: out_phys, exists: true }
+    }
+
+    let anc = trimmed.clone()
+    let tail = ""
+    let anc_stat: Option<std.sys.Stat> = .None
+    loop {
+        if tls_audit_lstat_opt(anc)? is .Some(st) {
+            anc_stat = .Some(st)
+            break
+        }
+        let base = std.path.file_name(anc) ?? {
+            fail .Usage { message: "refusing non-existent output path containing '.' or '..': $trimmed" }
+        }
+        tail = if tail.is_empty() { base } else { "$base/$tail" }
+        let parent_raw = std.path.parent(anc) ?? break
+        let next = if parent_raw.is_empty() { "." } else { parent_raw }
+        if next == anc { break }
+        anc = next
+    }
+    let .Some(st) = anc_stat else {
+        fail .Usage { message: "cannot access output path ancestor: $anc" }
+    }
+    match st.kind {
+        .Dir => (),
+        .Symlink => {
+            let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(anc)) catch {
+                std.sys.IoError { kind: .NotFound | .NotDir, .. } => {
+                    fail .Usage { message: "refusing dangling symlink ancestor for output path: $anc" }
+                },
+                std.sys.IoError { kind, .. } => {
+                    fail .Usage { message: "cannot access output path ancestor: $anc ($kind)" }
+                },
+            }
+            if !(target.kind is .Dir) {
+                fail .Usage { message: "output path ancestor is not a directory: $anc" }
+            }
+        },
+        _ => fail .Usage { message: "output path ancestor is not a directory: $anc" },
+    }
+    let anc_phys = std.sys.Fs.resolve(anc) catch {
+        std.sys.IoError { kind, .. } => fail .Usage { message: "cannot access output path ancestor: $anc ($kind)" },
+    }
+    let full = if tail.is_empty() { anc_phys } else { std.path.join(anc_phys, tail) }
+    tls_audit_reject_unsafe_out_dir(full, .None, repo_root, home_phys)?
+    TlsAuditOutTarget { path: full, exists: false }
+}
+
+priv fn tls_audit_verify_marker(out_dir: str) needs { std.sys.Fs } fails { ToolError } {
+    let marker = std.path.join(out_dir, TLS_AUDIT_MARKER_FILE)
+    let st = std.sys.Fs.lstat(marker) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            fail .Usage { message: "refusing --force on non-empty directory not created by $TLS_AUDIT_PROG (missing regular $TLS_AUDIT_MARKER_FILE): $out_dir" }
+        },
+        std.sys.IoError { kind, .. } => fail .Usage { message: "cannot read $TLS_AUDIT_MARKER_FILE in $out_dir: $kind" },
+    }
+    if !(st.kind is .File) {
+        fail .Usage { message: "refusing --force on non-empty directory not created by $TLS_AUDIT_PROG (missing regular $TLS_AUDIT_MARKER_FILE): $out_dir" }
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(marker, TLS_AUDIT_MARKER_MAX_BYTES) catch {
+        std.sys.IoError { kind: .Invalid, .. } => {
+            fail .Usage { message: "refusing --force on non-empty directory not created by $TLS_AUDIT_PROG (invalid $TLS_AUDIT_MARKER_FILE): $out_dir" }
+        },
+        std.sys.IoError { kind, .. } => fail .Usage { message: "cannot read $TLS_AUDIT_MARKER_FILE in $out_dir: $kind" },
+    }
+    let bytes = raw.view_of()
+    let end = bytes.len()
+    while end > 0 && bytes[end - 1] == '\n' { end -= 1 }
+    if !std.bytes.eq(bytes[0..end], TLS_AUDIT_MARKER_VALUE) {
+        fail .Usage { message: "refusing --force on non-empty directory not created by $TLS_AUDIT_PROG (invalid $TLS_AUDIT_MARKER_FILE): $out_dir" }
+    }
+}
+
+priv fn tls_audit_prepare_out_dir(
+    target: TlsAuditOutTarget,
+    force: bool,
+    repo_root: str,
+    home_phys: Option<str>,
+) -> str needs { std.sys.Fs } fails { ToolError } {
+    let out_dir = target.path.clone()
+    if target.exists {
+        let .Some(st) = tls_audit_lstat_opt(out_dir)? else {
+            fail .Usage { message: "output path is not a real directory: $out_dir" }
+        }
+        if !(st.kind is .Dir) {
+            fail .Usage { message: "output path is not a real directory: $out_dir" }
+        }
+        tls_audit_reject_unsafe_out_dir(out_dir, st.file_id(), repo_root, home_phys)?
+        let listing = std.sys.Fs.list_lossless(out_dir) catch {
+            std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot list output directory: $out_dir ($kind)" },
+        }
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+            if !force {
+                fail .Usage { message: "output directory is not empty: $out_dir (pass --force to replace dump outputs)" }
+            }
+            tls_audit_verify_marker(out_dir)?
+            // Preflight every managed slot before deleting any of them.
+            for item in TLS_AUDIT_MANAGED_OUTPUTS {
+                let p = std.path.join(out_dir, item)
+                if tls_audit_lstat_runtime(p)? is .Some(ist) && ist.kind is .Symlink {
+                    fail .Usage { message: "refusing to delete symlink inside output directory: $p" }
+                }
+            }
+            for item in TLS_AUDIT_MANAGED_OUTPUTS {
+                let p = std.path.join(out_dir, item)
+                std.sys.Fs.remove_tree(p) catch {
+                    std.sys.IoError { kind, path } => fail .Runtime { message: "cannot remove $path: $kind" },
+                }
+            }
+        }
+    } else {
+        let parent = std.path.parent(out_dir) ?? "/"
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { kind, path } => fail .Runtime { message: "cannot create directory $path: $kind" },
+            }
+        }
+        std.sys.Fs.create_dir(out_dir) catch {
+            std.sys.IoError { kind: .Exists, .. } => {
+                fail .Usage { message: "output directory was created concurrently: $out_dir; re-run with --force" }
+            },
+            std.sys.IoError { kind, .. } => {
+                fail .Runtime { message: "cannot create output directory $out_dir: $kind" }
+            },
+        }
+        let .Some(st) = tls_audit_lstat_opt(out_dir)? else {
+            fail .Usage { message: "output path is not a real directory after creation: $out_dir" }
+        }
+        if !(st.kind is .Dir) {
+            fail .Usage { message: "output path is not a real directory after creation: $out_dir" }
+        }
+        out_dir = std.sys.Fs.resolve(out_dir) catch {
+            std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot resolve output directory $out_dir: $kind" },
+        }
+        tls_audit_reject_unsafe_out_dir(out_dir, st.file_id(), repo_root, home_phys)?
+    }
+
+    let marker = std.path.join(out_dir, TLS_AUDIT_MARKER_FILE)
+    tls_audit_reject_symlink_slot(marker, "marker file")?
+    write_regular_atomic(marker, "$TLS_AUDIT_MARKER_VALUE\n")?
+    out_dir
+}
+
+priv fn tls_audit_reject_symlink_slot(path: str, label: str) needs { std.sys.Fs } fails { ToolError } {
+    if tls_audit_lstat_runtime(path)? is .Some(st) && st.kind is .Symlink {
+        fail .Usage { message: "refusing symlink $label: $path" }
+    }
+}
+
+priv fn tls_audit_create_dir_checked(path: str) needs { std.sys.Fs } fails { ToolError } {
+    std.sys.Fs.create_dir(path) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot create directory $path: $kind" },
+    }
+}
+
+/// Resolves the canonical staging root via [[resolve_tmp_root]], rejecting a root equal to or
+/// inside `out_path` or `repo_root` before `--force` clears existing outputs.
+priv fn tls_audit_resolve_tmp_root(repo_root: str, out_path: str) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { ToolError }
+{
+    let flavor = std.path.host_flavor()
+    let tmp_phys = resolve_tmp_root()?
+    let tmp_id = tls_audit_file_id_of(tmp_phys)
+    if tls_audit_matches_dir(tmp_phys, tmp_id, out_path) || std.path.is_under_in(flavor, tmp_phys, out_path) {
+        fail .Usage { message: "refusing TMPDIR overlapping output directory $out_path: $tmp_phys" }
+    }
+    if tls_audit_matches_dir(tmp_phys, tmp_id, repo_root) || std.path.is_under_in(flavor, tmp_phys, repo_root) {
+        fail .Usage { message: "refusing TMPDIR overlapping repository root $repo_root: $tmp_phys" }
+    }
+    tmp_phys
+}
+
+priv fn tls_audit_copy_regular_file(src: str, dst: str) needs { std.sys.Fs } fails { ToolError } {
+    let opts = std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Preserve }
+    let _ = std.sys.Fs.copy_file_with(src, dst, opts) catch {
+        std.sys.IoError { kind, path } => fail .Runtime { message: "cannot copy $path: $kind" },
+    }
+}
+
+/// Copies a directory tree of regular files and directories without following symlinks,
+/// skipping `.blood` stores and failing closed on symlinks, special files, non-UTF-8 names,
+/// and overlap with the staging directory. Kept local until `std` provides a shared recursive
+/// copy helper in the pinned seed (upstream-gap #11620).
+priv fn tls_audit_copy_tree_clean(
+    src: str,
+    dst: str,
+    stage_id: Option<std.sys.FileId>,
+    watch: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Signals } fails { ToolError } {
+    check_signal(watch)?
+    let .Some(src_st) = tls_audit_lstat_runtime(src)? else {
+        fail .Runtime { message: "staged source is not a real directory: $src" }
+    }
+    if !(src_st.kind is .Dir) {
+        fail .Runtime { message: "staged source is not a real directory: $src" }
+    }
+    if stage_id is .Some(sid) && src_st.file_id() == .Some(sid) {
+        fail .Usage { message: "refusing staging directory overlapping source tree: $src" }
+    }
+    tls_audit_create_dir_checked(dst)?
+    let listing = std.sys.Fs.list_lossless(src) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot list $src: $kind" },
+    }
+    if !listing.invalid.is_empty() {
+        fail .Runtime { message: "cannot stage non-UTF-8 entry inside $src" }
+    }
+    for entry in listing.entries {
+        check_signal(watch)?
+        if entry.name == ".blood" { continue }
+        let from_path = std.path.join(src, entry.name)
+        let to_path = std.path.join(dst, entry.name)
+        match entry.kind {
+            .Dir => tls_audit_copy_tree_clean(from_path, to_path, stage_id, watch)?,
+            .File => tls_audit_copy_regular_file(from_path, to_path)?,
+            .Symlink | .Other => fail .Runtime { message: "cannot stage non-regular entry: $from_path" },
+        }
+    }
+}
+
+priv fn tls_audit_stage_workspace(
+    repo_root: str,
+    stage_abs: str,
+    spec: TlsAuditHarnessSpec,
+    watch: std.sys.SignalWatcher,
+) -> TlsAuditStageDirs needs { std.sys.Fs, std.sys.Signals } fails { ToolError } {
+    check_signal(watch)?
+    tls_audit_validate_repo_root(repo_root, spec)?
+    let flavor = std.path.host_flavor()
+    let stage_id = tls_audit_file_id_of(stage_abs)
+    let src_dirs = tls_audit_staged_source_dirs(spec)
+    for rel in src_dirs {
+        let src = std.path.join(repo_root, rel)
+        if tls_audit_matches_dir(stage_abs, stage_id, src)
+            || std.path.is_under_in(flavor, stage_abs, src)
+            || std.path.is_under_in(flavor, src, stage_abs)
+        {
+            fail .Usage { message: "refusing staging directory overlapping source tree $src: $stage_abs" }
+        }
+    }
+
+    let ws_dir = std.path.join(stage_abs, "ws")
+    let db_dir = std.path.join(stage_abs, "db")
+    let cache_dir = std.path.join(stage_abs, "cache")
+    let cap_path = std.path.join(stage_abs, "capture.out")
+    let harness_dst = std.path.join(ws_dir, spec.dst)
+    let harness_parent = std.path.parent(harness_dst) ?? ws_dir.clone()
+
+    std.sys.Fs.make_dir_all(std.path.join(ws_dir, "pkg")) catch {
+        std.sys.IoError { kind, path } => fail .Runtime { message: "cannot create directory $path: $kind" },
+    }
+    std.sys.Fs.make_dir_all(harness_parent) catch {
+        std.sys.IoError { kind, path } => fail .Runtime { message: "cannot create directory $path: $kind" },
+    }
+    std.sys.Fs.create_dir_mode(cache_dir, TLS_AUDIT_PRIVATE_DIR_MODE) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot create cache directory $cache_dir: $kind" },
+    }
+
+    check_signal(watch)?
+    tls_audit_copy_regular_file(std.path.join(repo_root, "package.blood"), std.path.join(ws_dir, "package.blood"))?
+    for rel in src_dirs {
+        let dst = if rel == spec.src { std.path.join(ws_dir, spec.dst) } else { std.path.join(ws_dir, rel) }
+        tls_audit_copy_tree_clean(std.path.join(repo_root, rel), dst, stage_id, watch)?
+    }
+
+    check_signal(watch)?
+    let manifest = "Workspace {\n    members: [\"std\", \"pkg/verify\", \"pkg/tls\", \"${spec.dst}\"]\n}\n"
+    write_regular_atomic(std.path.join(ws_dir, "workspace.blood"), manifest)?
+    TlsAuditStageDirs { ws_dir, db_dir, cache_dir, cap_path }
+}
+
+priv fn tls_audit_is_manifest_safe_rel(rel: str) -> bool {
+    for i in 0..rel.len() {
+        let b = rel.byte(i)
+        if b == '\n' || b == '\r' || b == '\\' { return false }
+    }
+    true
+}
+
+priv fn tls_audit_collect_output_files(out_dir: str, rel: str, mut rels: Vec<str>) needs { std.sys.Fs } fails { ToolError } {
+    if !tls_audit_is_manifest_safe_rel(rel) {
+        fail .Runtime { message: "output path contains unsupported character for SHA256SUMS.txt: $rel" }
+    }
+    let full = std.path.join(out_dir, rel)
+    let .Some(st) = tls_audit_lstat_runtime(full)? else {
+        fail .Runtime { message: "missing expected output path: $full" }
+    }
+    match st.kind {
+        .File => rels.push(rel.clone()),
+        .Dir => {
+            let listing = std.sys.Fs.list_lossless(full) catch {
+                std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot list output directory $full: $kind" },
+            }
+            if !listing.invalid.is_empty() {
+                fail .Runtime { message: "non-UTF-8 output entry inside $full" }
+            }
+            for entry in listing.entries {
+                tls_audit_collect_output_files(out_dir, "$rel/${entry.name}", mut rels)?
+            }
+        },
+        .Symlink | .Other => fail .Runtime { message: "unexpected non-regular output entry: $full" },
+    }
+}
+
+priv fn tls_audit_sha256_file_hex(path: str, mut chunk: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { ToolError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot open $path for hashing: $kind" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot stat $path for hashing: $kind" },
+    }
+    if !(st.kind is .File) {
+        fail .Runtime { message: "refusing to hash non-regular file: $path" }
+    }
+    let hasher = std.crypto.Sha256.new()
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some(fd, mut chunk) catch {
+            std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot read $path for hashing: $kind" },
+        }
+        if n == 0 { break }
+        hasher.update(chunk.view_of())
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+priv fn tls_audit_write_sha256_sums(out_dir: str, mode: TlsAuditDumpMode, watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals }
+    fails { ToolError }
+{
+    let rels: Vec<str> = []
+    tls_audit_collect_output_files(out_dir, "metadata.txt", mut rels)?
+    tls_audit_collect_output_files(out_dir, "ir", mut rels)?
+    if mode is .Full {
+        tls_audit_collect_output_files(out_dir, "bin", mut rels)?
+        tls_audit_collect_output_files(out_dir, "asm", mut rels)?
+    }
+    if rels.is_empty() {
+        fail .Runtime { message: "no output files found to hash under $out_dir" }
+    }
+    rels.sort()
+    let chunk = std.bytes.Bytes.with_capacity(TLS_AUDIT_HASH_CHUNK_BYTES)
+    let sums = ""
+    for rel in rels {
+        check_signal(watch)?
+        let digest = tls_audit_sha256_file_hex(std.path.join(out_dir, rel), mut chunk)?
+        sums.push("$digest  $rel\n")
+    }
+    check_signal(watch)?
+    write_regular_atomic(std.path.join(out_dir, "SHA256SUMS.txt"), sums)?
+}
