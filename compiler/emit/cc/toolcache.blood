@@ -505,6 +505,9 @@ priv struct ClangProbe {
     priv version: str
     priv target: Option<str>
     priv target_config: Option<ClangTargetConfig> = .None
+    /// Two-stream (`stdout` + `stderr`) `--version` Clang classification; `.None` when absent
+    /// (seeded/legacy entry) or when both streams were blank (unverified).
+    priv is_clang: Option<bool> = .None
 }
 
 /// Persisted `cc-identity.v5.cache` payload: an optional compiler identity probe (absent when only
@@ -520,6 +523,15 @@ priv fn cc_version_is_clang(version: str) -> bool {
     blood.drive_core.clang_version_is_apple(version) is .Some
 }
 
+/// Classify a `--version` invocation from both `stdout` and `stderr` (matching
+/// `probe_clang_version_info`), returning `.None` when both streams are blank so empty output
+/// is never treated as a verified non-Clang driver.
+priv fn cc_version_streams_is_clang(stdout: str, stderr: str) -> Option<bool> {
+    let combined = "$stdout\n$stderr"
+    if std.text.trim(combined) == "" { return .None }
+    .Some(cc_version_is_clang(combined))
+}
+
 /// Convert a verified `ClangConfigState` into its compact [[ClangTargetConfig]] tag.
 priv fn clang_target_config_of(state: blood.drive_core.ClangConfigState) -> Option<ClangTargetConfig> {
     match state {
@@ -532,32 +544,34 @@ priv fn clang_target_config_of(state: blood.drive_core.ClangConfigState) -> Opti
 /// Query `path --version` and `path -dumpmachine` without trusting `--version`'s `Target:` line,
 /// which cross-compiler wrappers may forward from a host driver. Runs both in parallel on
 /// `PoolTasks` when available, returning `--version`'s fault first if both fail.
-priv fn emit_cc_version_and_target(path: str) -> (str, str) needs { std.os.Libc } fails { EmitFault } {
+priv fn emit_cc_version_and_target(path: str) -> (str, Option<bool>, str) needs { std.os.Libc } fails { EmitFault } {
     if std.os.target() != std.os.Os.Wasm {
         let w: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
         if w >= 2u64 {
             let flags: Vec<str> = ["--version", "-dumpmachine"]
-            let res: Vec<std.Result<str, EmitFault>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                std.tasks.par_map(flags.view_of(), |flag: str| -> std.Result<str, EmitFault> {
-                    try { .Ok(emit_cc_stdout(path, flag)?) } catch { f => .Err(f) }
+            let res: Vec<std.Result<(str, str), EmitFault>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(flags.view_of(), |flag: str| -> std.Result<(str, str), EmitFault> {
+                    try { .Ok(emit_cc_output(path, flag)?) } catch { f => .Err(f) }
                 })
             }
             if (try res.pop()).ok() is Option.Some { value: r_target } && (try res.pop()).ok() is Option.Some { value: r_version } {
-                let version = match r_version {
+                let (v_out, v_err) = match r_version {
                     .Ok(v) => v
                     .Err(f) => fail f
                 }
-                let target = match r_target {
+                let (target, _) = match r_target {
                     .Ok(t) => t
                     .Err(f) => fail f
                 }
-                return (version, target)
+                let is_clang = cc_version_streams_is_clang(v_out, v_err)
+                return (v_out, is_clang, target)
             }
         }
     }
-    let version = emit_cc_stdout(path, "--version")?
+    let (v_out, v_err) = emit_cc_output(path, "--version")?
     let target = emit_cc_stdout(path, "-dumpmachine")?
-    (version, target)
+    let is_clang = cc_version_streams_is_clang(v_out, v_err)
+    (v_out, is_clang, target)
 }
 
 /// Revalidate the cached Clang default-config guard matching `(path, content, target_flag)`,
@@ -602,6 +616,45 @@ priv fn clang_config_slot_upsert(mut configs: Vec<ClangConfigSlot>, move slot: C
     configs = trimmed
 }
 
+/// Open the persisted [[ClangProbeCache]] when fast tool identity caching is allowed.
+priv fn cc_probe_cache_load(store_dir: str) -> (bool, str, ClangProbeCache) needs { std.os.Libc } {
+    let allow_fast = store_dir != "" && tool_fast_identity_allowed()
+    if !allow_fast { return (false, "", ClangProbeCache { probe: .None }) }
+    let cache = "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE"
+    let entry = tool_cached<ClangProbeCache>(cache) ?? ClangProbeCache { probe: .None }
+    (true, cache, entry)
+}
+
+/// Return whether `(cc_prog, content)` identifies a Clang driver from its cached two-stream
+/// `--version` classification ([[cc_version_streams_is_clang]]), probing on a miss (including
+/// cached entries lacking `is_clang`) and re-checking `tool_content` afterward. Persists only when
+/// the single `ClangProbe` slot is empty or already holds `cc_prog` (so a secondary driver path
+/// re-probes instead of evicting the primary slot). Returns `.None` (fail closed) on bare names,
+/// failed or blank `--version` probes, or compiler drift during the probe.
+priv fn probe_cc_is_clang_cached(store_dir: str, cc_prog: str, content: blood.Hash) -> Option<bool> needs { std.os.Libc } {
+    if !blood.drive_core.path_has_sep_or_drive(cc_prog) { return .None }
+    let (allow_fast, cache, updated) = cc_probe_cache_load(store_dir)
+    if allow_fast && updated.probe is .Some(hit) && hit.path == cc_prog && hit.content.eq(content) {
+        if hit.is_clang is .Some(ic) { return .Some(ic) }
+    }
+    let .Ok((v_out, v_err)) = try emit_cc_output(cc_prog, "--version") else { return .None }
+    if !(tool_content(store_dir, cc_prog, "clang") is .Some(found) && found.eq(content)) {
+        return .None
+    }
+    let .Some(is_clang) = cc_version_streams_is_clang(v_out, v_err) else { return .None }
+    let replace_probe = match updated.probe {
+        .None => true,
+        .Some(prev) => prev.path == cc_prog,
+    }
+    if allow_fast && replace_probe {
+        updated.probe = .Some(ClangProbe {
+            path: cc_prog.clone(), content, version: v_out, target: .None, is_clang: .Some(is_clang),
+        })
+        let _ = blood.drive_core.toolchain_cache_write<ClangProbeCache>(cache, updated)
+    }
+    .Some(is_clang)
+}
+
 /// Return the cached Clang default-config state for `(cc_prog, content, target_flag)` without
 /// spawning when a live guard matches; on a miss, probe once and store the verified slot. Always
 /// re-checks `tool_content` after probing (even when caching is bypassed under `BLOOD_VERIFY=1`
@@ -614,18 +667,8 @@ priv fn probe_cc_clang_config_cached(store_dir: str, cc_prog: str, content: bloo
         )
         return .Unverified
     }
-    let allow_fast = store_dir != "" && tool_fast_identity_allowed()
+    let (allow_fast, cache, updated) = cc_probe_cache_load(store_dir)
     let mode: CcConfigCache = if allow_fast { .Use } else { .Bypass }
-    let cache = if allow_fast {
-        "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE"
-    } else {
-        ""
-    }
-    let updated = if allow_fast {
-        tool_cached<ClangProbeCache>(cache) ?? ClangProbeCache { probe: .None }
-    } else {
-        ClangProbeCache { probe: .None }
-    }
     let dirty = false
     let resolved = match (try cc_resolve_clang_config(
         store_dir, cc_prog, content, target_flag, mode, mut updated.configs, mut dirty,
@@ -727,19 +770,13 @@ priv fn probe_cc_meta_with(
         let eff_arch = host_arch ?? blood.drive_core.physical_host_target().arch()
         fail EmitFault.CcSpawn { at: "compiler identity", path: path.clone(), target: hint_target, host_arch: .Some(eff_arch) }
     }
-    let allow_fast = store_dir != "" && tool_fast_identity_allowed()
+    let (allow_fast, cache, entry) = cc_probe_cache_load(store_dir)
     let cfg_mode: CcConfigCache = if allow_fast { .Use } else { .Bypass }
-    let cache = if allow_fast { "$store_dir/${blood.drive_core.TOOLCHAIN_DERIVED_LEAF}/$CC_IDENTITY_CACHE" } else { "" }
-    let raw_cached: Option<ClangProbeCache> = if allow_fast { tool_cached<ClangProbeCache>(cache) } else { .None }
+    let ClangProbeCache { probe: saved_probe, configs } = move entry
     let cached: Option<ClangProbe> = .None
-    let configs: Vec<ClangConfigSlot> = []
-    if move raw_cached is .Some(entry) {
-        let ClangProbeCache { probe: saved_probe, configs: saved_configs } = move entry
-        configs = saved_configs
-        if move saved_probe is .Some(hit) {
-            if hit.path == path && hit.content.eq(content) {
-                cached = .Some(hit)
-            }
+    if move saved_probe is .Some(hit) {
+        if hit.path == path && hit.content.eq(content) && hit.is_clang is .Some {
+            cached = .Some(hit)
         }
     }
     let dirty = false
@@ -752,7 +789,7 @@ priv fn probe_cc_meta_with(
             if !need_target {
                 hit
             } else {
-                let is_clang = cc_version_is_clang(hit.version)
+                let is_clang = hit.is_clang ?? false
                 let want_tcfg: Option<ClangTargetConfig> = if !is_clang {
                     .Some(.NonClang)
                 } else if blood.drive_core.clang_default_config_disabled() {
@@ -779,7 +816,7 @@ priv fn probe_cc_meta_with(
                     live_target_raw = t.clone()
                     if allow_fast && want_tcfg is .Some(w) && clang_target_config_still_holds(w, configs, path, content) {
                         dirty = true
-                        ClangProbe { path: path.clone(), content, version: hit.version, target: .Some(t), target_config: .Some(w) }
+                        ClangProbe { path: path.clone(), content, version: hit.version, target: .Some(t), target_config: .Some(w), is_clang: hit.is_clang }
                     } else {
                         hit
                     }
@@ -788,11 +825,13 @@ priv fn probe_cc_meta_with(
         }
         .None => {
             let disabled_before = blood.drive_core.clang_default_config_disabled()
-            let (v, raw_t) = if need_target {
-                let (pv, pt) = emit_cc_version_and_target(path)?
-                (pv, Option<str>.Some(pt))
+            let (v, v_is_clang, raw_t) = if need_target {
+                let (pv, pic, pt) = emit_cc_version_and_target(path)?
+                (pv, pic, Option<str>.Some(pt))
             } else {
-                (emit_cc_stdout(path, "--version")?, Option<str>.None)
+                let (pv, pe) = emit_cc_output(path, "--version")?
+                let pic = cc_version_streams_is_clang(pv, pe)
+                (pv, pic, Option<str>.None)
             }
             if !(tool_content(store_dir, path, "clang") is .Some(found) && found.eq(content)) {
                 fail EmitFault.CcSpawn { at: "compiler changed during probe", path: path.clone() }
@@ -802,10 +841,11 @@ priv fn probe_cc_meta_with(
             let saved_tcfg: Option<ClangTargetConfig> = .None
             if move raw_t is .Some(t) {
                 live_target_raw = t.clone()
-                let is_clang = cc_version_is_clang(v)
                 let tcfg: Option<ClangTargetConfig> = if !allow_fast {
                     .None
-                } else if !is_clang {
+                } else if v_is_clang is .None {
+                    .None
+                } else if !(v_is_clang ?? false) {
                     .Some(.NonClang)
                 } else if disabled_before && blood.drive_core.clang_default_config_disabled() {
                     .Some(.Disabled)
@@ -843,13 +883,15 @@ priv fn probe_cc_meta_with(
                     saved_tcfg = .Some(w)
                 }
             }
-            ClangProbe { path: path.clone(), content, version: v, target: saved_target, target_config: saved_tcfg }
+            ClangProbe { path: path.clone(), content, version: v, target: saved_target, target_config: saved_tcfg, is_clang: v_is_clang }
         }
     }
     let target = if need_target { cc_target_normalized(live_target_raw) } else { "" }
     let version = cc_version_normalized(probe.version)
     let trust = CcTrust.Verified
-    if cc_version_is_clang(probe.version) {
+    if probe.is_clang is .None {
+        trust = CcTrust.Unverified
+    } else if probe.is_clang ?? false {
         if blood.drive_core.clang_default_config_disabled() {
             version.push("\nclang-cfg:disabled")
         } else {
