@@ -1,0 +1,667 @@
+/// Narrow OS virtual-memory and process/thread seam for `std.rt.alloc`.
+///
+/// Reuses canonical `std.rt` bindings (`rt_mmap_anon`, `rt_munmap`, `rt_mprotect`,
+/// `rt_madvise`, `WinRtSys`, `rt_page_bytes`,
+/// `rt_os_tid`, `rt_os_pid_29`, `rt_pthread_atfork`, `rt_mach_task_self`, and
+/// `rt_mach_port_deallocate`) and declares only the allocator-specific calls
+/// not yet shared in `std.rt`.
+namespace std.rt.alloc
+
+/// Outcome of `os_purge`.
+@derive(Copy, std.Eq, std.Show)
+priv enum PurgeOutcome {
+    /// Pages were discarded and are guaranteed zero-filled on next access (Linux `MADV_DONTNEED`).
+    Zeroed,
+    /// Pages were marked reusable; contents are NOT guaranteed zeroed and `os_unpurge` is required (macOS).
+    Reusable,
+    /// Pages were decommitted and must be recommitted before access (Windows `MEM_DECOMMIT`).
+    Decommitted,
+    /// Purge failed or was refused; page state must stay unchanged.
+    Failed,
+}
+
+/// Outcome of `os_remap_fixed`.
+@derive(Copy, std.Eq, std.Show)
+priv enum RemapOutcome {
+    /// Mapping moved to `dst`; old address is gone.
+    Ok,
+    /// Failed while `dst` remains owned (before kernel `mremap`, or on macOS after
+    /// `mach_vm_remap` when `cur_prot` lacks RW or tail `mprotect` fails, in which case
+    /// `dst[0..min(old_len, new_len))` aliases `old_addr`). Release `dst` via `os_release`
+    /// without writing to it.
+    FailedDstIntact,
+    /// Kernel `mremap(MREMAP_FIXED)` failed; old mapping is intact, but `dst` may
+    /// already have been unmapped (and reused by another thread), so never `munmap` it.
+    FailedDstUnknown,
+}
+
+priv const MADV_DONTNEED_LINUX: i32 = std.rt.MADV_DONTNEED_LINUX
+priv const MADV_FREE_REUSABLE_DARWIN: i32 = std.rt.MADV_FREE_REUSABLE_DARWIN
+priv const MADV_FREE_REUSE_DARWIN: i32 = std.rt.MADV_FREE_REUSE_DARWIN
+priv const VM_FLAGS_FIXED_DARWIN: i32 = 0
+priv const VM_FLAGS_OVERWRITE_DARWIN: i32 = 0x4000
+priv const VM_INHERIT_COPY_DARWIN: u32 = 1
+priv const VM_PROT_RW_DARWIN: i32 = 3
+priv const MREMAP_MAYMOVE: i32 = 1
+priv const MREMAP_FIXED: i32 = 2
+priv const RLIMIT_DATA_LINUX: i32 = 2
+priv const O_RDONLY_CLOEXEC_LINUX: i32 = 0x80000
+
+@derive(Copy)
+@repr(C)
+priv struct RLimit {
+    priv cur: u64,
+    priv max: u64,
+}
+
+@derive(Copy)
+@repr(C)
+priv struct SmallReadBuf {
+    priv bytes: [u8; 8],
+}
+
+@derive(Copy)
+@repr(C)
+priv struct ProcPathBuf {
+    priv bytes: [u8; 32],
+}
+
+/// Standard byte-fill primitive (already required by LLVM's `llvm.memset` on all
+/// Blood targets; not an allocator call). Replace with `@intrinsic("rt_memset")`
+/// once the compiler exposes it alongside `rt_memcpy`.
+priv shareable extern service AllocMem {
+    fn memset(dst: u64, val: i32, len: u64) -> u64 = "memset"
+}
+
+@inline(always)
+priv fn os_memset(dst: u64, byte: u8, len: u64) {
+    if len != 0 {
+        let _ = provide { AllocMem } { AllocMem.memset(dst, byte.to_i32(), len) }
+    }
+}
+
+@inline(always)
+priv fn os_memzero(dst: u64, len: u64) {
+    os_memset(dst, 0, len)
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service AllocPosixTid {
+    fn pthread_equal(a: u64, b: u64) -> i32 = "pthread_equal"
+}
+
+/// Darwin Mach VM bindings for non-clobbering tail extend and zero-copy remap.
+/// Task-port send rights come from `std.rt.rt_mach_task_self` (`task_self_trap`)
+/// and are released with `std.rt.rt_mach_port_deallocate`.
+@target(os: "macos")
+priv shareable extern service AllocDarwinVm {
+    fn mach_vm_allocate(target: u32, mut address: u64, size: u64, flags: i32) -> i32 = "mach_vm_allocate"
+    fn mach_vm_remap(
+        target_task: u32,
+        mut target_address: u64,
+        size: u64,
+        mask: u64,
+        flags: i32,
+        src_task: u32,
+        src_address: u64,
+        copy: i32,
+        mut cur_protection: i32,
+        mut max_protection: i32,
+        inheritance: u32,
+    ) -> i32 = "mach_vm_remap"
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service AllocPosixSyms {
+    @c_symbol("blood_rt_alloc_atfork_prepare") fn atfork_prepare() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_alloc_atfork_parent") fn atfork_parent() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_alloc_atfork_child") fn atfork_child() -> std.ffi.CFn<u64>
+}
+
+@target(os: "linux")
+priv shareable extern service AllocLinuxVm {
+    fn mremap(old_addr: u64, old_size: u64, new_size: u64, flags: i32, new_addr: u64) -> u64 = "mremap"
+    fn getrlimit(resource: i32, mut rlim: RLimit) -> i32 = "getrlimit"
+    fn open_ro(mut path: ProcPathBuf, flags: i32) -> i32 = "open"
+    fn read_buf(fd: i32, mut buf: SmallReadBuf, count: u64) -> i64 = "read"
+    fn close_fd(fd: i32) -> i32 = "close"
+}
+
+// ---------------------------------------------------------------------------
+// Process, thread, and OS-query helpers
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn os_page_size_query() -> u64 {
+    let pg = std.rt.rt_page_bytes()
+    if pg >= 4096 && pg <= SLICE_SIZE && is_pow2(pg) { pg } else { 4096 }
+}
+
+@cold
+@overflow(wrap)
+priv fn os_probe_strict_overcommit() -> bool {
+    if std.os.target_os() == 2 {
+        return true
+    }
+    if std.os.linux() {
+        let rl = RLimit { cur: std.u64.MAX, max: std.u64.MAX }
+        let rc = provide { AllocLinuxVm } { AllocLinuxVm.getrlimit(RLIMIT_DATA_LINUX, mut rl) }
+        if rc == 0 && rl.cur != std.u64.MAX {
+            return true
+        }
+        // Stack-resident NUL-terminated "/proc/sys/vm/overcommit_memory" (zero heap allocation).
+        let path = ProcPathBuf {
+            bytes: [47, 112, 114, 111, 99, 47, 115, 121, 115, 47, 118, 109, 47, 111, 118, 101, 114, 99, 111, 109, 109, 105, 116, 95, 109, 101, 109, 111, 114, 121, 0, 0],
+        }
+        let fd = provide { AllocLinuxVm } {
+            AllocLinuxVm.open_ro(mut path, O_RDONLY_CLOEXEC_LINUX)
+        }
+        if fd >= 0 {
+            let buf = SmallReadBuf { bytes: [0; 8] }
+            let n = provide { AllocLinuxVm } { AllocLinuxVm.read_buf(fd, mut buf, 4) }
+            let _ = provide { AllocLinuxVm } { AllocLinuxVm.close_fd(fd) }
+            if n > 0 && buf.bytes[0] == '2' {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@inline
+@overflow(wrap)
+priv fn os_pid_29() -> u32 {
+    std.rt.rt_os_pid_29()
+}
+
+@inline
+@overflow(wrap)
+priv fn os_self_tid() -> u64 {
+    if std.os.target_os() >= 3 {
+        1
+    } else {
+        std.rt.rt_os_tid()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn os_tid_eq(a: u64, b: u64) -> bool {
+    if std.os.target_os() < 2 {
+        provide { AllocPosixTid } { AllocPosixTid.pthread_equal(a, b) } != 0
+    } else {
+        a == b
+    }
+}
+
+@overflow(wrap)
+priv fn os_register_atfork_hooks() -> bool {
+    if std.os.target_os() >= 2 {
+        return true
+    }
+    // Keep `@c_fn` fork hooks rooted for `close.blood`.
+    if false {
+        atfork_prepare()
+        atfork_parent()
+        atfork_child()
+    }
+    let child_sym = provide { AllocPosixSyms } { AllocPosixSyms.atfork_child() }
+    let rc = if std.os.target_os() == 1 {
+        let prep_sym = provide { AllocPosixSyms } { AllocPosixSyms.atfork_prepare() }
+        let parent_sym = provide { AllocPosixSyms } { AllocPosixSyms.atfork_parent() }
+        std.rt.rt_pthread_atfork(.Some(prep_sym), .Some(parent_sym), .Some(child_sym))
+    } else {
+        std.rt.rt_pthread_atfork(.None, .None, .Some(child_sym))
+    }
+    rc == 0
+}
+
+// ---------------------------------------------------------------------------
+// Raw VM primitives
+// ---------------------------------------------------------------------------
+
+@inline
+@overflow(wrap)
+priv fn win_valloc(addr: u64, size: u64, alloc_type: u32, prot: u32) -> u64 {
+    if std.os.target_os() != 2 {
+        return 0
+    }
+    let got = provide { std.rt.WinRtSys } {
+        std.rt.WinRtSys.virtual_alloc(std.rt.win_opt_ptr(addr), size, alloc_type, prot)
+    }
+    std.rt.win_opt_ptr_raw(got)
+}
+
+@inline
+@overflow(wrap)
+priv fn win_vfree(addr: u64, size: u64, free_type: u32) -> bool {
+    if std.os.target_os() != 2 {
+        return false
+    }
+    provide { std.rt.WinRtSys } {
+        std.rt.WinRtSys.virtual_free(std.rt.win_opt_ptr(addr), size, free_type)
+    } != 0
+}
+
+/// Direct unprofiled page-rounded RW allocation (for `Global`, heaps, radix, quarantine).
+@overflow(wrap)
+priv fn os_alloc_raw(bytes: u64) -> u64 {
+    if bytes == 0 || bytes > MAX_ALLOC_SIZE {
+        return 0
+    }
+    if std.os.target_os() == 2 {
+        win_valloc(0, bytes, std.rt.WIN_MEM_RESERVE | std.rt.WIN_MEM_COMMIT, std.rt.WIN_PAGE_READWRITE)
+    } else if std.os.target_os() < 2 {
+        std.rt.rt_mmap_anon(0, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON)
+    } else {
+        0
+    }
+}
+
+/// Direct release of a mapping returned by `os_alloc_raw`.
+@overflow(wrap)
+priv fn os_free_raw(addr: u64, bytes: u64) {
+    if addr == 0 || bytes == 0 {
+        return
+    }
+    if std.os.target_os() == 2 {
+        let _ = win_vfree(addr, 0, std.rt.WIN_MEM_RELEASE)
+    } else if std.os.target_os() < 2 {
+        let _ = std.rt.rt_munmap(addr, bytes)
+    }
+}
+
+/// Reserves (and optionally commits as RW) `len` bytes with `addr % align == 0`
+/// (where `len` is a multiple of `os_page_size` and `align >= os_page_size` is a power of two).
+/// Returns `(aligned_addr, os_base, os_len)` or `(0, 0, 0)` on failure.
+@cold
+@overflow(wrap)
+priv fn os_map_aligned(
+    g: u64,
+    len: u64,
+    align: u64,
+    commit_rw: bool,
+    noreserve: bool,
+    hint: u64,
+) -> (u64, u64, u64) {
+    if len == 0 || !is_pow2(align) || len > MAX_ALLOC_SIZE || align > MAX_ALIGN {
+        return (0, 0, 0)
+    }
+    let mask = align - 1
+
+    if std.os.target_os() == 2 {
+        let atype = if commit_rw { std.rt.WIN_MEM_RESERVE | std.rt.WIN_MEM_COMMIT } else { std.rt.WIN_MEM_RESERVE }
+        let prot = if commit_rw { std.rt.WIN_PAGE_READWRITE } else { std.rt.WIN_PAGE_NOACCESS }
+        if hint != 0 && (hint & mask) == 0 {
+            let p = win_valloc(hint, len, atype, prot)
+            if p != 0 && (p & mask) == 0 {
+                stat_add(g, G_STAT_MAP_CALLS, 1)
+                return (p, p, len)
+            }
+            if p != 0 {
+                let _ = win_vfree(p, 0, std.rt.WIN_MEM_RELEASE)
+            }
+        }
+        if len > std.u64.MAX - align {
+            return (0, 0, 0)
+        }
+        let over = len + align
+        let raw = win_valloc(0, over, std.rt.WIN_MEM_RESERVE, std.rt.WIN_PAGE_NOACCESS)
+        if raw == 0 {
+            return (0, 0, 0)
+        }
+        let aligned = align_up_pow2(raw, align)
+        if commit_rw {
+            let c = win_valloc(aligned, len, std.rt.WIN_MEM_COMMIT, std.rt.WIN_PAGE_READWRITE)
+            if c == 0 {
+                let _ = win_vfree(raw, 0, std.rt.WIN_MEM_RELEASE)
+                return (0, 0, 0)
+            }
+        }
+        stat_add(g, G_STAT_MAP_CALLS, 1)
+        return (aligned, raw, over)
+    }
+
+    if std.os.target_os() >= 2 {
+        return (0, 0, 0)
+    }
+
+    let prot = if commit_rw { std.rt.PROT_READ | std.rt.PROT_WRITE } else { std.rt.PROT_NONE }
+    let base_flags = std.rt.MAP_PRIVATE | std.rt.MAP_ANON
+    let flags = if noreserve || !commit_rw { base_flags | std.rt.MAP_NORESERVE } else { base_flags }
+
+    // Fast 1-syscall path when the aligned hint lands on target.
+    if hint != 0 && (hint & mask) == 0 {
+        let p = std.rt.rt_mmap_anon(hint, len, prot, flags)
+        if p != 0 {
+            if (p & mask) == 0 {
+                stat_add(g, G_STAT_MAP_CALLS, 1)
+                return (p, p, len)
+            }
+            let _ = std.rt.rt_munmap(p, len)
+            stat_add(g, G_STAT_UNMAP_CALLS, 1)
+        }
+    }
+
+    // Over-map and trim prefix/suffix.
+    if len > std.u64.MAX - align {
+        return (0, 0, 0)
+    }
+    let over = len + align
+    // Defer RW commit under strict commit accounting (`!noreserve`) so
+    // over-mapping never transiently charges `len + align`.
+    let defer_commit = commit_rw && !noreserve
+    let raw = if defer_commit {
+        std.rt.rt_mmap_anon(0, over, std.rt.PROT_NONE, base_flags | std.rt.MAP_NORESERVE)
+    } else {
+        std.rt.rt_mmap_anon(0, over, prot, flags)
+    }
+    if raw == 0 {
+        return (0, 0, 0)
+    }
+    let aligned = align_up_pow2(raw, align)
+    let lead = aligned - raw
+    if lead > 0 {
+        let _ = std.rt.rt_munmap(raw, lead)
+        stat_add(g, G_STAT_UNMAP_CALLS, 1)
+    }
+    let trail = over - lead - len
+    if trail > 0 {
+        let _ = std.rt.rt_munmap(aligned + len, trail)
+        stat_add(g, G_STAT_UNMAP_CALLS, 1)
+    }
+    if defer_commit {
+        if std.rt.rt_mprotect(aligned, len, std.rt.PROT_READ | std.rt.PROT_WRITE) != 0 {
+            let _ = std.rt.rt_munmap(aligned, len)
+            stat_add(g, G_STAT_UNMAP_CALLS, 1)
+            return (0, 0, 0)
+        }
+        stat_add(g, G_STAT_COMMIT_CALLS, 1)
+    }
+    stat_add(g, G_STAT_MAP_CALLS, 1)
+    (aligned, aligned, len)
+}
+
+/// Reserves a `PROT_NONE` region for a super-aligned huge allocation (`align > SEG_SIZE`)
+/// such that `payload = base + SEG_SIZE` satisfies `payload % align == 0` and
+/// `base % SEG_SIZE == 0`, with total span `[base, base + SEG_SIZE + payload_len)`.
+/// Returns `(base, os_base, os_len)` or `(0, 0, 0)`.
+@cold
+@overflow(wrap)
+priv fn os_reserve_super_aligned(g: u64, payload_len: u64, align: u64) -> (u64, u64, u64) {
+    if payload_len == 0 || !is_pow2(align) || align <= SEG_SIZE || align > MAX_ALIGN {
+        return (0, 0, 0)
+    }
+    if payload_len > MAX_ALLOC_SIZE {
+        return (0, 0, 0)
+    }
+    let total = SEG_SIZE + payload_len
+    let over = total + align
+    if std.os.target_os() == 2 {
+        let raw = win_valloc(0, over, std.rt.WIN_MEM_RESERVE, std.rt.WIN_PAGE_NOACCESS)
+        if raw == 0 {
+            return (0, 0, 0)
+        }
+        let payload = align_up_pow2(raw + SEG_SIZE, align)
+        let base = payload - SEG_SIZE
+        stat_add(g, G_STAT_MAP_CALLS, 1)
+        return (base, raw, over)
+    }
+    if std.os.target_os() >= 2 {
+        return (0, 0, 0)
+    }
+    let raw = std.rt.rt_mmap_anon(
+        0, over, std.rt.PROT_NONE,
+        std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_NORESERVE,
+    )
+    if raw == 0 {
+        return (0, 0, 0)
+    }
+    let payload = align_up_pow2(raw + SEG_SIZE, align)
+    let base = payload - SEG_SIZE
+    let lead = base - raw
+    if lead > 0 {
+        let _ = std.rt.rt_munmap(raw, lead)
+        stat_add(g, G_STAT_UNMAP_CALLS, 1)
+    }
+    let trail = over - lead - total
+    if trail > 0 {
+        let _ = std.rt.rt_munmap(base + total, trail)
+        stat_add(g, G_STAT_UNMAP_CALLS, 1)
+    }
+    stat_add(g, G_STAT_MAP_CALLS, 1)
+    (base, base, total)
+}
+
+/// Releases an entire OS reservation using its original `(os_base, os_len)`.
+@cold
+@overflow(wrap)
+priv fn os_release(g: u64, os_base: u64, os_len: u64) {
+    if os_base == 0 || os_len == 0 {
+        return
+    }
+    if std.os.target_os() == 2 {
+        let _ = win_vfree(os_base, 0, std.rt.WIN_MEM_RELEASE)
+    } else if std.os.target_os() < 2 {
+        let _ = std.rt.rt_munmap(os_base, os_len)
+    }
+    stat_add(g, G_STAT_UNMAP_CALLS, 1)
+}
+
+/// Commits `[addr, addr + len)` as readable/writable.
+@cold
+@overflow(wrap)
+priv fn os_commit(g: u64, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    let ok = if std.os.target_os() == 2 {
+        win_valloc(addr, len, std.rt.WIN_MEM_COMMIT, std.rt.WIN_PAGE_READWRITE) != 0
+    } else if std.os.target_os() < 2 {
+        std.rt.rt_mprotect(addr, len, std.rt.PROT_READ | std.rt.PROT_WRITE) == 0
+    } else {
+        false
+    }
+    if ok {
+        stat_add(g, G_STAT_COMMIT_CALLS, 1)
+    }
+    ok
+}
+
+/// Decommits `[addr, addr + len)`, dropping both residency and commit charge.
+/// On POSIX uses `mmap(MAP_FIXED, PROT_NONE | MAP_NORESERVE)` (never `mprotect(PROT_NONE)` alone).
+@cold
+@overflow(wrap)
+priv fn os_decommit(g: u64, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    let ok = if std.os.target_os() == 2 {
+        win_vfree(addr, len, std.rt.WIN_MEM_DECOMMIT)
+    } else if std.os.target_os() < 2 {
+        let p = std.rt.rt_mmap_anon(
+            addr, len, std.rt.PROT_NONE,
+            std.rt.MAP_PRIVATE | std.rt.MAP_ANON | std.rt.MAP_FIXED | std.rt.MAP_NORESERVE,
+        )
+        p == addr
+    } else {
+        false
+    }
+    if ok {
+        stat_add(g, G_STAT_DECOMMIT_CALLS, 1)
+    }
+    ok
+}
+
+/// Returns physical pages in `[addr, addr + len)` to the OS while keeping the VMA.
+@cold
+@overflow(wrap)
+priv fn os_purge(g: u64, addr: u64, len: u64) -> PurgeOutcome {
+    if len == 0 {
+        return .Failed
+    }
+    if std.os.target_os() == 2 {
+        if os_decommit(g, addr, len) { .Decommitted } else { .Failed }
+    } else if std.os.linux() {
+        let rc = std.rt.rt_madvise(addr, len, MADV_DONTNEED_LINUX)
+        if rc == 0 {
+            stat_add(g, G_STAT_PURGE_CALLS, 1)
+            .Zeroed
+        } else {
+            .Failed
+        }
+    } else if std.os.target_os() == 1 {
+        let rc = std.rt.rt_madvise(addr, len, MADV_FREE_REUSABLE_DARWIN)
+        if rc == 0 {
+            stat_add(g, G_STAT_PURGE_CALLS, 1)
+            .Reusable
+        } else {
+            .Failed
+        }
+    } else {
+        .Failed
+    }
+}
+
+/// Marks a previously `PurgeOutcome.Reusable` range active again before reuse.
+@cold
+@overflow(wrap)
+priv fn os_unpurge(g: u64, addr: u64, len: u64) -> bool {
+    if len == 0 {
+        return true
+    }
+    if std.os.target_os() == 1 {
+        let rc = std.rt.rt_madvise(addr, len, MADV_FREE_REUSE_DARWIN)
+        if rc == 0 {
+            stat_add(g, G_STAT_UNPURGE_CALLS, 1)
+            true
+        } else {
+            false
+        }
+    } else {
+        true
+    }
+}
+
+/// Attempts an in-place (non-moving) resize of a single-VMA huge mapping:
+/// Linux `mremap`, or macOS `mach_vm_allocate(VM_FLAGS_FIXED)` (non-clobbering
+/// tail extend) / `munmap` (tail shrink).
+@cold
+@overflow(wrap)
+priv fn os_remap_inplace(g: u64, addr: u64, old_len: u64, new_len: u64) -> bool {
+    if std.os.target_os() >= 2 {
+        return false
+    }
+    let grow = if new_len > old_len { new_len - old_len } else { 0 }
+    let ok = if std.os.linux() {
+        provide { AllocLinuxVm } {
+            AllocLinuxVm.mremap(addr, old_len, new_len, 0, 0)
+        } == addr
+    } else if grow > 0 {
+        let want = addr + old_len
+        let tail = want
+        let task = std.rt.rt_mach_task_self()
+        let kr = if task == 0 {
+            -1
+        } else {
+            let r = provide { AllocDarwinVm } {
+                AllocDarwinVm.mach_vm_allocate(task, mut tail, grow, VM_FLAGS_FIXED_DARWIN)
+            }
+            let _ = std.rt.rt_mach_port_deallocate(task, task)
+            r
+        }
+        if kr == 0 && tail != want {
+            let _ = std.rt.rt_munmap(tail, grow)
+            false
+        } else {
+            kr == 0
+        }
+    } else if old_len > new_len {
+        std.rt.rt_munmap(addr + new_len, old_len - new_len) == 0
+    } else {
+        true
+    }
+    if ok {
+        stat_add(g, G_STAT_REMAP_CALLS, 1)
+    }
+    ok
+}
+
+/// Attempts a moving zero-copy remap into a caller-reserved 4 MiB-aligned
+/// `PROT_NONE` `dst` of size `new_len`: Linux `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)`,
+/// or macOS `mach_vm_remap(VM_FLAGS_OVERWRITE, copy = 0, VM_INHERIT_COPY)` +
+/// `mprotect` (zero-filled tail) + `munmap(old_addr)`. On `.FailedDstIntact`,
+/// `dst[0..min(old_len, new_len))` may alias `old_addr` on macOS, so the caller
+/// MUST release `dst` via `os_release` without writing to it.
+@cold
+@overflow(wrap)
+priv fn os_remap_fixed(g: u64, old_addr: u64, old_len: u64, new_len: u64, dst: u64) -> RemapOutcome {
+    if std.os.target_os() >= 2 {
+        return .FailedDstIntact
+    }
+    let grow = if new_len > old_len { new_len - old_len } else { 0 }
+    if std.os.linux() {
+        let got = provide { AllocLinuxVm } {
+            AllocLinuxVm.mremap(old_addr, old_len, new_len, MREMAP_MAYMOVE | MREMAP_FIXED, dst)
+        }
+        if got == dst {
+            stat_add(g, G_STAT_REMAP_CALLS, 1)
+            .Ok
+        } else {
+            // Linux `mremap(MREMAP_FIXED)` may unmap `[dst, dst + new_len)` before failing.
+            .FailedDstUnknown
+        }
+    } else {
+        // Remap before committing the tail so a failed `mach_vm_remap` never leaves
+        // a leaked RW tail (only zero-commit `PROT_NONE` VA, matching Linux).
+        let copy_len = if old_len < new_len { old_len } else { new_len }
+        let target = dst
+        let cur_p: i32 = 0
+        let max_p: i32 = 0
+        let task = std.rt.rt_mach_task_self()
+        if task == 0 {
+            return .FailedDstIntact
+        }
+        let kr = provide { AllocDarwinVm } {
+            AllocDarwinVm.mach_vm_remap(
+                task, mut target, copy_len, 0,
+                VM_FLAGS_FIXED_DARWIN | VM_FLAGS_OVERWRITE_DARWIN,
+                task, old_addr, 0, mut cur_p, mut max_p, VM_INHERIT_COPY_DARWIN,
+            )
+        }
+        let _ = std.rt.rt_mach_port_deallocate(task, task)
+        if kr != 0 || target != dst {
+            // On `kr != 0`, `VM_FLAGS_OVERWRITE` may have removed `[dst, dst + copy_len)`.
+            .FailedDstUnknown
+        } else {
+            let rw_ok = (cur_p & VM_PROT_RW_DARWIN) == VM_PROT_RW_DARWIN
+            let tail_ok = if !rw_ok {
+                false
+            } else if grow > 0 {
+                std.rt.rt_mprotect(dst + old_len, grow, std.rt.PROT_READ | std.rt.PROT_WRITE) == 0
+            } else {
+                true
+            }
+            if rw_ok && tail_ok {
+                let _ = std.rt.rt_munmap(old_addr, old_len)
+                stat_add(g, G_STAT_REMAP_CALLS, 1)
+                .Ok
+            } else {
+                // `dst[0..copy_len)` aliases `old_addr`; caller releases `dst` without writing to it.
+                .FailedDstIntact
+            }
+        }
+    }
+}
+
+/// Reports whether `os_purge` uses reusable (non-zeroing) semantics on this host.
+@inline
+priv fn os_purge_is_reusable() -> bool {
+    std.os.target_os() == 1
+}
+
+/// Reports whether `os_purge` decommits pages on this host (Windows).
+@inline
+priv fn os_purge_is_decommit() -> bool {
+    std.os.target_os() == 2
+}

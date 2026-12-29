@@ -34,20 +34,20 @@ for HTTP/1.1, unless you raise `Config.max_headers`.
 Blood has no garbage collector and no hidden reference counts. Only types made for sharing, such as
 `Shared`, `Channel` and `Sink`, count references. A `str` of up to 23 bytes needs no allocation.
 
-Each thread reuses small freed blocks:
+Native uses 4 MiB segments, 64 KiB slices (`wasm32` uses its own):
 
-- **Blocks up to 4 KiB** go on free lists that hold at most about 202 KiB per thread.
-- **32- and 64-byte blocks** come from 16 KiB slabs. After a burst, an ordinary thread keeps up to a
-  quarter of its peak, within 4 to 64 MiB. A pool worker keeps 512 KiB between batches and 128 KiB when
-  idle.
-- **Larger blocks** go straight to the system allocator, and a thread gives everything back when it exits.
+- **Up to 2,064 B:** per-thread 64 KiB pages (47 classes).
+- **Up to 4,128,704 B** (align <=64 KiB): 64 B extents, growing in place.
+- **Larger or wider:** direct OS maps (POSIX caches <=32 MiB, <=64 MiB total, 1 s decay).
+- **Retention:** 1-64 MiB/thread (purges >2x, 1 s decay), detached on exit. Windows and
+  strict-overcommit Linux commit on demand, decommit on purge.
 
 Three switches help find memory bugs (keep the `BLOOD_RT_` prefix):
 
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
+| `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan`/`--tsan` imply it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU
