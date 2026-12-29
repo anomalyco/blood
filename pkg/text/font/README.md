@@ -31,9 +31,11 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `maxp`: glyph count (version 1.0 for TrueType, 0.5 for CFF/CFF2, either for `hvgl` or
   bitmap-only faces).
 - `hhea`, `hmtx`: version 1.0 horizontal metrics (`metricDataFormat` must be `0`), advance widths
-  and left side bearings (following `USE_MY_METRICS` on compound glyphs and returning the queried
-  glyph's own entry on a cycle, a malformed or out-of-range component or target glyph, or when the
-  compound depth or component limit is reached before a terminal glyph).
+  and left side bearings (following the first `USE_MY_METRICS` link per compound glyph without
+  validating trailing components or full outlines; returns the queried glyph's own entry when that
+  traversal hits a cycle, a malformed or out-of-range scanned component record, a missing or
+  truncated target glyph header, reaches `MAX_COMPOUND_DEPTH`, or exceeds
+  `MAX_COMPOUND_COMPONENTS` before a terminal glyph).
 - `loca`, `glyf`: TrueType simple and compound glyph bounds and unscaled outlines. Compound records
   reject conflicting transform flags, point matching on the first component, and truncated
   `WE_HAVE_INSTRUCTIONS` blocks.
@@ -96,7 +98,8 @@ prefer `glyf`+`loca` over `hvgl`, then `hvgl` over bitmap-only tables):
   caches track recently failed candidate offsets (base and UVS) and recently validated format 14
   UVS maps (separate for default and non-default maps). A base candidate exceeding the remaining
   base budget is treated as malformed and skipped, falling back to another valid supported base
-  subtable or failing with `Error.Kind.InvalidTable` if none is selected. A format 14 candidate
+  subtable or failing with `Error.Kind.InvalidTable` if none is selected (overlapping malformed
+  higher-priority candidates can therefore exhaust the base budget before a lower-priority one). A format 14 candidate
   exceeding either UVS limit is ignored so base mapping continues.
 - `kern` scans at most 64 subtables per face.
 - `MAX_COMPOUND_DEPTH = 32`
