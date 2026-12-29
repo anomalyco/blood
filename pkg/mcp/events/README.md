@@ -17,7 +17,9 @@ public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
 - **Client helpers (`client.blood`, `codec.blood`):** `list_page`, `poll`, `open_stream`,
   `subscribe`, `unsubscribe`, plus `decode_list`, `decode_poll`, `decode_subscribe`, and
   `decode_notification`. For `x-mcp-header` annotations on `EventType.input_schema`, call
-  `mcp.client.validate_mcp_headers` and `mcp.client.extract_mcp_headers` directly.
+  `mcp.client.validate_mcp_headers` and `mcp.client.extract_mcp_headers` directly; per SEP-3415,
+  Streamable HTTP clients MUST exclude event types whose `input_schema` fails
+  `validate_mcp_headers` (non-HTTP transports may ignore the annotation).
 - **Server helpers (`server.blood`):** `Catalog` (validated with `std.BTreeSet<str>`),
   `parse_request` (returns `.None` for non-`events/*` methods for chaining), `reply_list`,
   `reply_poll`, `reply_subscribe`, `reply_unsubscribe`, `reply_stream_end`, and `emit_stream`
@@ -25,8 +27,9 @@ public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
 - **Liveness and policy (`policy.blood`):** `StreamPolicy`, `HeartbeatTracker`,
   `clamp_poll_interval`, and bounded FIFO `EventDeduper`.
 - **Webhooks (`webhook.blood`):** `validate_webhook_secret`, `is_valid_webhook_id`, `sign_webhook`,
-  `verify_webhook` (Standard Webhooks `v1,` HMAC-SHA256 with space-delimited multi-signature
-  rotation and `v1a,` tolerance), `verify_webhook_timestamp`, `verify_challenge`,
+  `WebhookHeaders`, `verify_webhook` (Standard Webhooks `v1,` HMAC-SHA256 with built-in timestamp
+  freshness check before hashing, single-pass HMAC, at most 16 space-delimited tokens, and `v1a,`
+  tolerance), `verify_webhook_timestamp`, `verify_challenge`,
   `decode_webhook_body`, and `encode_webhook_body`.
 
 ## Design decisions and trade-offs
@@ -60,5 +63,7 @@ public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
     `pkg/mcp` supports exempting long-lived stream requests.
 - **Tolerant `events/list`, strict wire types:** `decode_list` skips malformed entries into
   `EventTypePage.skipped` (matching `mcp.client.ToolPage`) and preserves the full entry in
-  `EventType.raw`. `Occurrence.data` is `mcp.JsonObject` per SEP-3415, and absent or `null`
-  cursors both decode to `.None`.
+  `EventType.raw`. `reply_list` emits `ListEventsResult` (`PaginatedResult`, without
+  `CacheableResult` fields) to match the SEP-3415 Beta schema. `Occurrence.data` is
+  `mcp.JsonObject` per SEP-3415, and absent or `null` cursors both decode to `.None`.
+  `WebhookDelivery` implements `std.Show` manually to redact `secret` as `"<redacted>"`.
