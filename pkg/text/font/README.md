@@ -33,8 +33,10 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
 - `hhea`, `hmtx`: version 1.0 horizontal metrics (`metricDataFormat` must be `0`), advance widths
   and left side bearings (following the first `USE_MY_METRICS` link per compound glyph without
   validating trailing components or full outlines; a simple or zero-length (empty) target glyph is a
-  valid terminal glyph, and it returns the queried glyph's own entry when that traversal hits a
-  cycle, a malformed or out-of-range scanned component record, a missing target glyph span, a
+  valid terminal glyph. Scanned component records are checked only for truncation, conflicting
+  transform flags and glyph ID range, not first-component point matching or trailing
+  `WE_HAVE_INSTRUCTIONS` blocks. It returns the queried glyph's own entry when that traversal hits
+  a cycle, a failed scanned-component check, a missing target glyph span, a
   nonempty target glyph shorter than the 10-byte header, reaches `MAX_COMPOUND_DEPTH`, or exceeds
   `MAX_COMPOUND_COMPONENTS` before a terminal glyph).
 - `loca`, `glyf`: TrueType simple and compound glyph bounds and unscaled outlines. Compound records
@@ -42,8 +44,13 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
   `WE_HAVE_INSTRUCTIONS` blocks.
 - `cmap`: version 0, formats 0, 4, 6, 12, 13 and 14 (Unicode variation sequences), including
   Unicode `(0, 0..=4)` and `(0, 6)`, Windows Symbol `(3, 0)` (ranked above MacRoman `(1, 0)`) and
-  MacRoman `(1, 0)`. Full-repertoire format 12 outranks format 13, and both outrank BMP-only
-  records. Base records are visited in descending effective priority (preserving file order within
+  MacRoman `(1, 0)`. Full-repertoire Unicode encodings (`(3, 10)`, `(0, 4)`, `(0, 6)`) paired with
+  format 12 outrank those paired with format 13, and both outrank BMP Unicode encodings (`(3, 1)`,
+  `(0, 3)`, `(0, 0..=2)`) paired with formats 0, 4 or 6. Mismatched Unicode encoding/format pairs
+  share one fallback rank below matched BMP Unicode and above Windows Symbol `(3, 0)` and MacRoman
+  `(1, 0)` (which accept formats 0, 4 and 6). Unsupported formats are excluded when indexing
+  priority and UVS bucket spans. Base records are visited in descending effective priority
+  (preserving file order within
   each priority), stopping at the first valid mapping. Formats 12 and 13 require `reserved == 0` and
   reject groups above `U+10FFFF`; format 14 checks selectors against the Unicode
   `Variation_Selector` property. Subtable offsets must start at or after the encoding-record array,
@@ -93,7 +100,8 @@ prefer `glyf`+`loca` over `hvgl`, then `hvgl` over bitmap-only tables):
 - `MAX_COLLECTION_FACES = 256`
 - Single-face parsing (`Face.from_bytes`, `Store.insert`) and `Store.insert_collection_into` (in
   aggregate across all faces) share an internal 256 MiB (`268_435_456` byte) parse-work budget
-  (directory scans, `loca`, scanned `cmap` and `kern` bytes, `name` header and version 1
+  (directory scans, scanned `loca` offset entries excluding trailing padding, scanned `cmap` and
+  `kern` bytes, `name` header and version 1
   language-tag record bytes, plus 8 bytes per re-read `cmap` encoding record after the first
   candidate in a priority or UVS bucket). `verify_checksums`
   charges directory work only against that budget, not table payload checksum bytes.
