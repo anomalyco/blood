@@ -59,7 +59,7 @@ provide { crypto.openssl.Sys, crypto.openssl.Live } {
   every OpenSSL-backed operation fails closed after input validation (`crypto.Error.Backend`, or
   `false` for `ed25519_verify`).
 - **Concurrency and teardown:** `Live` holds the immutable, thread-safe context handle in an
-  affine, non-copyable `std.sync.Atomic<u64>` with no per-call Blood-side lock, never lets it
+  affine, non-`Copy` wrapper struct with no per-call Blood-side lock, never lets it
   escape, and frees it once by `move` via `defer` when the `provide` scope exits. Because forked
   tasks borrow that state rather than copying it, the compiler rejects tasks that could outlive
   `provide` into an enclosing `scope` (such as returning a `Task` or calling `Task.cancel` without
