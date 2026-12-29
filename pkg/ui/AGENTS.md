@@ -13,6 +13,17 @@ blood test pkg/ui/slab_tests.blood pkg/ui/slab_layout_tests.blood pkg/ui/slab_mo
 - **Motion, theme, text:** retarget mid-flight springs from current `(x, v)` (`motion` /
   `ui.motion`), read colors from `ui.Theme`. Text on a spring is a run at its rest,
   `TextRun.shifted` by what is left: a run rect moved every frame steps a whole pixel at a time.
+- **Run size units, markers & overlay bit:** `TextRun.size_milli` and `IconRun.size_milli` encode
+  1/64 pt (`ui.engine.RUN_SIZE_UNITS_PER_PT = 64.0`, max `1023.984375` pt; changed from 1/16 pt in
+  v0.0.26, while `EV_MOVE`/`EV_DOWN`/`EV_UP`/`EV_RESIZE`/`EV_SCROLL` stay 1/16 pt). Decode with
+  `TextRun.size_pt()` and `IconRun.size_pt()` (never divide by `16.0`). `size_milli == 0` marks a
+  non-positive/`NaN` size (note `+Inf` saturates to `65535` in `text_run`/`icon_run`) or a
+  transparent locale-marker `TextRun` (`rgba[3] == 0`, `clip` lane 0 `"LOC\0"`); on `IconRun` it
+  means size from `rect`. Mask overlay text runs with `ui.engine.RUN_OVERLAY` (`128u8`). Under
+  presentation scale `!= 1.0`, `TextRun.shift` holds only the scaled slide offset (`loose == 1.0`)
+  unless `Shown.snap_scaled_text_origin` is true on a uniformly scaled live run (which stores the
+  unscaled resting origin in `rect.xy`, folds scale displacement into `shift`, and keeps
+  `loose == 0.0`).
 
 ## Pointers
 - `pkg/ui/slab/slab.blood`, `slab/layout.blood`, `slab/motion.blood`, `step.blood`, `a11y.blood`, `slab/fenwick.blood` — the 4-phase engine, its layout kernel, motion tracks, window step, accessibility tree, and the virtual list index.
