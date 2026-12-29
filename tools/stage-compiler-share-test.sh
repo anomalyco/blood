@@ -716,7 +716,7 @@ for skip_name in check-examples gen-errors gen-std-sig .DS_Store ._foo; do
 done
 assert_ok "stage wrote guide/topics.tsv" test -f "$share_draft/guide/topics.tsv"
 assert_ok "stage wrote guide/language.md with mode 0644" test "$(mode_of "$share_draft/guide/language.md")" = 644
-assert_ok "stage wrote the draft UPGRADE.md placeholder" grep -qF 'Draft check build: `releases/pending/v9.8.7.md` has not been added yet.' "$share_draft/migrations/UPGRADE.md"
+assert_ok "stage wrote the draft UPGRADE.md placeholder" grep -qF 'Draft check build: `releases/pending/v9.8.7.upgrade.md` has not been added yet.' "$share_draft/migrations/UPGRADE.md"
 printf '%s\n' '# initial release: no prior baseline' '# full API signatures are in std.sig and pkg.sig' > "$work/want-initial-diff.txt" || exit 2
 assert_ok "stage wrote the initial-release api-diff.txt" cmp -s "$share_draft/migrations/api-diff.txt" "$work/want-initial-diff.txt"
 assert_ok "stage copied README.md unchanged" cmp -s "$root/README.md" "$readme_draft"
@@ -741,57 +741,103 @@ assert_ok "api-sigs.tar.gz bytes are deterministic across runs" cmp -s "$tar_dra
 
 # --- 5. --require-upgrade controls -----------------------------------------------------------
 r_up=$(new_root upgrade)
+write_file_size() {
+    _wfs_file=$1
+    _wfs_size=$2
+    printf '# Upgrading to Blood 9.8.7\n' > "$_wfs_file" || exit 2
+    _wfs_have=$(wc -c < "$_wfs_file" | tr -d ' ')
+    _wfs_need=$((_wfs_size - _wfs_have))
+    _wfs_blocks=$((_wfs_need / 1024))
+    _wfs_rem=$((_wfs_need % 1024))
+    if [ "$_wfs_blocks" -gt 0 ]; then
+        dd if=/dev/zero bs=1024 count="$_wfs_blocks" 2>/dev/null | tr '\000' 'x' >> "$_wfs_file" || exit 2
+    fi
+    if [ "$_wfs_rem" -gt 0 ]; then
+        dd if=/dev/zero bs=1 count="$_wfs_rem" 2>/dev/null | tr '\000' 'x' >> "$_wfs_file" || exit 2
+    fi
+}
 write_pending_small() {
     _wps_root=$1
     mkdir -p "$_wps_root/releases/pending" || exit 2
-    printf '# Upgrading to Blood 9.8.7\n\nRelease notes.\n' > "$_wps_root/releases/pending/v9.8.7.md" || exit 2
+    printf '# Upgrading to Blood 9.8.7\n\nMigration sheet.\n' > "$_wps_root/releases/pending/v9.8.7.upgrade.md" || exit 2
+    printf '# Blood 9.8.7\n\nUser-facing release notes.\n' > "$_wps_root/releases/pending/v9.8.7.md" || exit 2
 }
 write_pending_size() {
     _wpz_root=$1
     _wpz_size=$2
-    mkdir -p "$_wpz_root/releases/pending" || exit 2
-    _wpz_file=$_wpz_root/releases/pending/v9.8.7.md
-    printf '# Upgrading to Blood 9.8.7\n' > "$_wpz_file" || exit 2
-    _wpz_have=$(wc -c < "$_wpz_file" | tr -d ' ')
-    dd if=/dev/zero bs=1 count=$((_wpz_size - _wpz_have)) 2>/dev/null | tr '\000' 'x' >> "$_wpz_file" || exit 2
+    write_pending_small "$_wpz_root"
+    write_file_size "$_wpz_root/releases/pending/v9.8.7.upgrade.md" "$_wpz_size"
 }
 rm -rf -- "$r_up/releases"
-run_bad "--stage --require-upgrade fails when pending notes are missing" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-missing-share" --readme-out "$work/up-missing/README.md" --require-upgrade
-assert_ok "missing pending error names missing required release notes" grep -q 'missing required release notes' "$last_err"
+run_bad "--stage --require-upgrade fails when pending upgrade guide is missing" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-missing-share" --readme-out "$work/up-missing/README.md" --require-upgrade
+assert_ok "missing pending error names missing required upgrade guide" grep -q 'missing required upgrade guide' "$last_err"
 
+rm -rf -- "$r_up/releases"
 write_pending_small "$r_up"
-run_ok "--stage --require-upgrade passes with small pending notes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-small-share" --readme-out "$work/up-small/README.md" --upgrade-out "$work/up-small/UPGRADE.md" --require-upgrade
-assert_ok "pending notes are copied as UPGRADE.md" cmp -s "$work/up-small/UPGRADE.md" "$r_up/releases/pending/v9.8.7.md"
+rm -f -- "$r_up/releases/pending/v9.8.7.md"
+run_bad "--stage --require-upgrade fails when pending release notes are missing" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-missing-notes-share" --readme-out "$work/up-missing-notes/README.md" --require-upgrade
+assert_ok "missing notes error names missing required release notes" grep -q 'missing required release notes' "$last_err"
 
 rm -rf -- "$r_up/releases"
-write_pending_size "$r_up" 4096
-assert_ok "4096-byte pending fixture has exact size" test "$(wc -c < "$r_up/releases/pending/v9.8.7.md" | tr -d ' ')" = 4096
-run_ok "--stage --require-upgrade accepts exactly 4096 bytes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-4096-share" --readme-out "$work/up-4096/README.md" --require-upgrade
+write_pending_small "$r_up"
+run_ok "--stage --require-upgrade passes with small pending files" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-small-share" --readme-out "$work/up-small/README.md" --upgrade-out "$work/up-small/UPGRADE.md" --require-upgrade
+assert_ok "pending upgrade guide is copied as UPGRADE.md" cmp -s "$work/up-small/UPGRADE.md" "$r_up/releases/pending/v9.8.7.upgrade.md"
+assert_ok "user-facing release notes are not copied as UPGRADE.md" test ! -e "$work/up-small-share/migrations/v9.8.7.md"
 
 rm -rf -- "$r_up/releases"
-write_pending_size "$r_up" 4097
-run_bad "--stage --require-upgrade rejects 4097 bytes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-4097-share" --readme-out "$work/up-4097/README.md" --require-upgrade
-assert_ok "oversized pending fails release-diff validation" grep -q 'release-diff validation failed' "$last_err"
+write_pending_size "$r_up" 65536
+assert_ok "65536-byte pending upgrade fixture has exact size" test "$(wc -c < "$r_up/releases/pending/v9.8.7.upgrade.md" | tr -d ' ')" = 65536
+run_ok "--stage --require-upgrade accepts exactly 65536 bytes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-65536-share" --readme-out "$work/up-65536/README.md" --require-upgrade
 
 rm -rf -- "$r_up/releases"
-mkdir -p "$r_up/releases/pending" || exit 2
-: > "$r_up/releases/pending/v9.8.7.md" || exit 2
-run_bad "--stage rejects empty pending notes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-empty-share" --readme-out "$work/up-empty/README.md" --require-upgrade
-assert_ok "empty pending error names empty" grep -q 'empty' "$last_err"
+write_pending_size "$r_up" 65537
+run_bad "--stage --require-upgrade rejects 65537-byte upgrade guide" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-65537-share" --readme-out "$work/up-65537/README.md" --require-upgrade
+assert_ok "oversized pending upgrade fails release-diff validation" grep -q 'release-diff validation failed' "$last_err"
 
 rm -rf -- "$r_up/releases"
-mkdir -p "$r_up/releases/pending" || exit 2
+write_pending_small "$r_up"
+write_file_size "$r_up/releases/pending/v9.8.7.md" 70000
+run_ok "--stage --require-upgrade accepts uncapped (>64 KiB) user-facing release notes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-bignotes-share" --readme-out "$work/up-bignotes/README.md" --upgrade-out "$work/up-bignotes/UPGRADE.md" --require-upgrade
+assert_ok "UPGRADE.md stays equal to upgrade guide with large release notes" cmp -s "$work/up-bignotes/UPGRADE.md" "$r_up/releases/pending/v9.8.7.upgrade.md"
+
+rm -rf -- "$r_up/releases"
+write_pending_small "$r_up"
+: > "$r_up/releases/pending/v9.8.7.upgrade.md" || exit 2
+run_bad "--stage rejects empty pending upgrade guide" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-empty-share" --readme-out "$work/up-empty/README.md" --require-upgrade
+assert_ok "empty pending upgrade error names empty" grep -q 'empty' "$last_err"
+
+rm -rf -- "$r_up/releases"
+write_pending_small "$r_up"
+printf '   \n\t\n' > "$r_up/releases/pending/v9.8.7.md" || exit 2
+run_bad "--stage rejects whitespace-only pending release notes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-ws-notes-share" --readme-out "$work/up-ws-notes/README.md" --require-upgrade
+assert_ok "whitespace-only pending notes error names empty" grep -q 'empty' "$last_err"
+
+rm -rf -- "$r_up/releases"
+write_pending_small "$r_up"
+rm -f -- "$r_up/releases/pending/v9.8.7.upgrade.md"
 printf '# Upgrading to Blood 9.8.7\n' > "$work/pending-target.md" || exit 2
-ln -s "$work/pending-target.md" "$r_up/releases/pending/v9.8.7.md" || exit 2
-run_bad "--stage rejects symlinked pending notes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-link-share" --readme-out "$work/up-link/README.md" --require-upgrade
-assert_ok "symlinked pending error names not a regular file" grep -q 'not a regular file' "$last_err"
+ln -s "$work/pending-target.md" "$r_up/releases/pending/v9.8.7.upgrade.md" || exit 2
+run_bad "--stage rejects symlinked pending upgrade guide" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-link-share" --readme-out "$work/up-link/README.md" --require-upgrade
+assert_ok "symlinked pending upgrade error names not a regular file" grep -q 'not a regular file' "$last_err"
 
 rm -rf -- "$r_up/releases"
-mkdir -p "$r_up/releases/pending" || exit 2
-printf '# Upgrading to Blood 9.8.7\n' > "$r_up/releases/pending/v9.8.7.md" || exit 2
+write_pending_small "$r_up"
+rm -f -- "$r_up/releases/pending/v9.8.7.md"
+ln -s "$work/pending-target.md" "$r_up/releases/pending/v9.8.7.md" || exit 2
+run_bad "--stage rejects symlinked pending release notes" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-link-notes-share" --readme-out "$work/up-link-notes/README.md" --require-upgrade
+assert_ok "symlinked pending notes error names not a regular file" grep -q 'not a regular file' "$last_err"
+
+rm -rf -- "$r_up/releases"
+write_pending_small "$r_up"
+printf '\000' >> "$r_up/releases/pending/v9.8.7.upgrade.md" || exit 2
+run_bad "--stage rejects pending upgrade guide containing NUL" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-nul-share" --readme-out "$work/up-nul/README.md" --require-upgrade
+assert_ok "NUL pending upgrade error names NUL" grep -q 'NUL' "$last_err"
+
+rm -rf -- "$r_up/releases"
+write_pending_small "$r_up"
 printf '\000' >> "$r_up/releases/pending/v9.8.7.md" || exit 2
-run_bad "--stage rejects pending notes containing NUL" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-nul-share" --readme-out "$work/up-nul/README.md" --require-upgrade
-assert_ok "NUL pending error names NUL" grep -q 'NUL' "$last_err"
+run_bad "--stage rejects pending release notes containing NUL" sh "$stage" --stage --root "$r_up" --version 9.8.7 --bdev "$bdev" --share-out "$work/up-nul-notes-share" --readme-out "$work/up-nul-notes/README.md" --require-upgrade
+assert_ok "NUL pending notes error names NUL" grep -q 'NUL' "$last_err"
 
 # Staged share/guide validation (via bdev gen-guide) and collision check
 r_guide=$(new_root guide)
@@ -1068,8 +1114,10 @@ assert_ok "rejected placeholder error names release-diff validation" grep -q 're
 
 r_check_pending=$(new_root check-pending)
 write_pending_small "$r_check_pending"
-run_bad "--stage fails when release-diff --check rejects pending upgrade notes" env STUB_BDEV_REJECT=v9.8.7.md sh "$stage" --stage --root "$r_check_pending" --version 9.8.7 --bdev "$bdev" --share-out "$work/check-pending-share" --readme-out "$work/check-pending/README.md" --require-upgrade
-assert_ok "rejected pending error names release-diff validation" grep -q 'release-diff validation failed' "$last_err"
+run_bad "--stage fails when release-diff --check rejects pending upgrade guide" env STUB_BDEV_REJECT=v9.8.7.upgrade.md sh "$stage" --stage --root "$r_check_pending" --version 9.8.7 --bdev "$bdev" --share-out "$work/check-pending-share" --readme-out "$work/check-pending/README.md" --require-upgrade
+assert_ok "rejected pending upgrade error names release-diff validation" grep -q 'release-diff validation failed' "$last_err"
+run_bad "--stage fails when release-diff --check rejects pending release notes" env STUB_BDEV_REJECT=v9.8.7.md sh "$stage" --stage --root "$r_check_pending" --version 9.8.7 --bdev "$bdev" --share-out "$work/check-pending-notes-share" --readme-out "$work/check-pending-notes/README.md" --require-upgrade
+assert_ok "rejected pending notes error names release-diff validation" grep -q 'release-diff validation failed' "$last_err"
 
 r_check_diff=$(new_root check-diff)
 run_bad "--stage fails when release-diff --check rejects api-diff.txt" env STUB_BDEV_REJECT=api-diff.txt sh "$stage" --stage --root "$r_check_diff" --version 9.8.7 --bdev "$bdev" --share-out "$work/check-diff-share" --readme-out "$work/check-diff/README.md"

@@ -166,7 +166,7 @@ done
 
 upgrade_size=$(file_size "$meta_dir/$upgrade_name")
 [ "$upgrade_size" -gt 0 ] || die "$upgrade_name is empty."
-[ "$upgrade_size" -le 4096 ] || die "$upgrade_name is $upgrade_size bytes; limit is 4096 bytes."
+[ "$upgrade_size" -le "$UPGRADE_MAX_BYTES" ] || die "$upgrade_name is $upgrade_size bytes; limit is $UPGRADE_MAX_BYTES bytes."
 LC_ALL=C tr -d '\000' < "$meta_dir/$upgrade_name" | cmp -s - "$meta_dir/$upgrade_name" ||
   die "$upgrade_name contains NUL bytes."
 

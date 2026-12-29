@@ -8,6 +8,11 @@
 
 set -euo pipefail
 
+# Maximum size (64 KiB) of the agent-facing UPGRADE.md migration sheet.
+# User-facing release notes (releases/pending/<tag>.md) are uncapped.
+# shellcheck disable=SC2034
+UPGRADE_MAX_BYTES=65536
+
 die() {
   echo "::error::$*" >&2
   exit 1
