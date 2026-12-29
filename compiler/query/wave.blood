@@ -71,6 +71,22 @@ priv fn proof_fail(direct: bool, root: u32) -> ProofOutcome {
     if direct { .Refuted } else { .Suspect(root) }
 }
 
+/// Maximum `wave.suspect_reads` hops followed by `check_replay_hint` before falling back to the
+/// ordinary LIFO proof walk.
+priv const SUSPECT_HINT_MAX_HOPS: u64 = 8u64
+
+/// Advisory observation ordinal recorded for a reader on a `.Selection` wave. Membership in the
+/// reader's `memo.reads` is checked at most twice per product per wave (once for `Pending`, once
+/// for `ChangedPending`), keeping total scan work linear in the graph.
+@derive(Copy, Eq)
+priv enum SuspectHint {
+    Pending(u32)
+    Verified(u32)
+    ChangedPending(u32)
+    ChangedVerified(u32)
+    Ignored
+}
+
 pub struct Wave {
     priv planner: PlannerTrace = PlannerTrace {}
     // Buffers the read-proof walk reuses across calls instead of reallocating per proof.
@@ -83,6 +99,10 @@ pub struct Wave {
     // Frozen reverse closure, including peers. Only providers outside it
     // can be served straight from an earlier read trace.
     affected: Set<blood_core.Product> = Set.new()
+    // Advisory observation ordinal that marked or invalidated a reader on a `.Selection` wave.
+    // `check_replay_hint` follows at most `SUSPECT_HINT_MAX_HOPS` verified links without opening
+    // provider read lists; it never proves `.Held`.
+    priv suspect_reads: Map<blood_core.Product, SuspectHint> = Map.new()
     programs: Vec<Vec<compiler.BirFunctionEntry>> = []
     decoded_programs: DecodedProgramStore = DecodedProgramStore {}
     shared_front: SharedFrontCache = SharedFrontCache {}
@@ -1664,9 +1684,18 @@ priv fn store_ticket(
         replace_memo_of(mut cache, task, probe.product, .Some(move memo))?
         cache.stats.prof.lap(PROF_STORE, t2)
         if cache.parent is .None || wave.publication is .ReadOnly { return }
+        if wave.selection { let _ = wave.suspect_reads.remove(probe.product) }
         for (facet, seen) in changes.changed {
-            for reader in readers(mut cache, .Output { task: task.to_u32(), facet, seen })? {
-                if reader != task { wake_task(mut wave, task_product(mut cache, reader)?) }
+            let node = Node.Output { task: task.to_u32(), facet, seen }
+            let found: Vec<u64> = []
+            let scan = ReaderScan { mode: .Once }
+            let obs = readers_into_obs(mut cache, node, mut scan, mut found)?
+            for idx in 0..found.len() {
+                let reader = found[idx]
+                if reader == task { continue }
+                let rp = task_product(mut cache, reader)?
+                if wave.selection { record_changed_hint(mut wave, rp, reader_obs_at(obs, idx)) }
+                wake_task(mut wave, rp)
             }
         }
         if wave.ranked && changes.changed.len() != 0 {
@@ -2853,11 +2882,26 @@ priv fn do_replay_claim(mut cache: Cache, mut wave: Wave, product: blood_core.Pr
         if exact_root_trusted(cache, wave, product) {
             let _ = wave.verified_clean.insert(product)
         } else {
-            if prior is .Suspect(suspect) && !selection_clean(wave, product) && !wave.verified_clean.contains(product) {
-                match check_replay_suspect(mut cache, mut wave, product, cache.rows[at].memos[i].rank, suspect)? {
-                    .Held => ()
-                    .Suspect(_) => return (false, .Suspect(suspect))
-                    .Refuted => return (false, .Refuted)
+            if !selection_clean(wave, product) && !wave.verified_clean.contains(product) {
+                let rank = cache.rows[at].memos[i].rank
+                if prior is .Suspect(suspect) {
+                    match check_replay_suspect(mut cache, mut wave, product, rank, suspect)? {
+                        .Held => ()
+                        .Suspect(_) => return (false, .Suspect(suspect))
+                        .Refuted => return (false, .Refuted)
+                    }
+                }
+                if wave.selection {
+                    let hint_read = verified_suspect_hint(
+                        mut wave, product, cache.rows[at].memos[i].reads,
+                    )
+                    if hint_read is .Some(hint) && prior != .Suspect(hint) {
+                        match check_replay_hint(mut cache, mut wave, rank, hint)? {
+                            .Some(.Refuted) => return (false, .Refuted)
+                            .Some(.Suspect(_)) => return (false, .HintSuspect(hint))
+                            _ => ()
+                        }
+                    }
                 }
             }
             match reads_hold_slots_outcome(mut cache, mut wave, [(at, i)])? {
@@ -3198,7 +3242,7 @@ priv fn mark_readers(
         }
         .None => {
             for key in wave.changed.items_view() {
-                readers_into(mut cache, .Input(key), mut scan, mut todo)?
+                mark_site_readers(mut cache, mut wave, .Input(key), mut scan, mut todo)?
             }
         }
     }
@@ -3215,8 +3259,127 @@ priv fn mark_readers(
         }
         let sites = output_sites(cache, task.to_u32(), cache.rows[at].memos[i])
         for site in sites {
-            readers_into(mut cache, site, mut scan, mut todo)?
+            mark_site_readers(mut cache, mut wave, site, mut scan, mut todo)?
         }
+    }
+}
+
+priv fn record_changed_hint(mut wave: Wave, reader: blood_core.Product, ref: u32) {
+    if ref == 0 { return }
+    match wave.suspect_reads.get_cloned(reader) {
+        .Some(.ChangedVerified(_)) | .Some(.Ignored) => ()
+        _ => wave.suspect_reads.insert(reader, .ChangedPending(ref))
+    }
+}
+
+/// Return `product`'s hint ordinal once confirmed in `reads`, scanning `reads` at most twice/wave.
+priv fn verified_suspect_hint(
+    mut wave: Wave, product: blood_core.Product, reads: Vec<u32>,
+) -> Option<u32> {
+    let (r, promoted) = match wave.suspect_reads.get_cloned(product) {
+        .Some(.Verified(r)) | .Some(.ChangedVerified(r)) => return .Some(r)
+        .Some(.Pending(r)) => (r, SuspectHint.Verified(r))
+        .Some(.ChangedPending(r)) => (r, SuspectHint.ChangedVerified(r))
+        .Some(.Ignored) | .None => return .None
+    }
+    if !reads.contains(r) { wave.suspect_reads.insert(product, .Ignored); return .None }
+    wave.suspect_reads.insert(product, promoted)
+    .Some(r)
+}
+
+/// Follow `hint` along `wave.suspect_reads` for at most `SUSPECT_HINT_MAX_HOPS` single-edge steps
+/// without enqueueing provider read lists or mutating proof caches. `.None` falls back to LIFO.
+priv fn check_replay_hint(
+    mut cache: Cache, mut wave: Wave, rank: u32, hint: u32,
+) -> Option<ProofOutcome> needs { std.sys.Fs } fails { CacheFault } {
+    if hint == 0 || hint == cache.library || wave.held.contains(hint) { return .None }
+    let start = std.rt.monotonic_ns()
+    let out: Option<ProofOutcome> = try {
+        let cut = clean_prefix(mut cache, mut wave)?
+        if rank != 0 && rank < cut { Option.None } else {
+            walk_replay_hint(mut cache, mut wave, cut, hint)?
+        }
+    } catch {
+        fault => { cache.stats.proof_ns += std.rt.monotonic_ns() - start; fail fault }
+    }
+    cache.stats.proof_ns += std.rt.monotonic_ns() - start
+    out
+}
+
+priv fn walk_replay_hint(
+    mut cache: Cache, mut wave: Wave, cut: u32, hint: u32,
+) -> Option<ProofOutcome> needs { std.sys.Fs } fails { CacheFault } {
+    let cur = hint
+    let direct = true
+    for _ in 0..SUSPECT_HINT_MAX_HOPS {
+        if cur == 0 || cur == cache.library || wave.held.contains(cur) { return .None }
+        cache.stats.work.proof_reads += 1
+        match cache.ordinals.observation(cur)? {
+            .Library(_) => return .Some(proof_fail(direct, hint))
+            .Input(key) => {
+                if wave.changed.contains(key) { return .Some(proof_fail(direct, hint)) }
+                return .None
+            }
+            .Output { task, facet, seen: expected } => {
+                let p = task_product(mut cache, task.to_u64())?
+                if wave.computed.get_view(p) is .Some(outs) {
+                    let produced = wave.produced.contains(p)
+                    if produced && outputs_refused(outs.view_of()) {
+                        return .Some(proof_fail(direct, hint))
+                    }
+                    let has_facet = for out in outs {
+                        if out.facet == facet { break true }
+                    } else { false }
+                    // Use recorded digests only (`accept_ticket` retires prior keys before
+                    // `store_ticket` installs fresh ones); never hash a payload speculatively.
+                    let trust_digest = !produced || (!wave.reconcile && wave.task_facets.len() != 0)
+                    let key = output_key(p, facet)
+                    let seen: blood_core.Presence = if produced && !has_facet { .Absent }
+                        else if trust_digest && wave.memo.digests.get_cloned(key) is .Some(d) {
+                            .Present(d)
+                        } else if !has_facet { .Absent } else { return .None }
+                    return if seen != expected { .Some(proof_fail(direct, hint)) } else { .None }
+                }
+                if selection_clean(wave, p) || wave.verified_clean.contains(p) { return .None }
+                if cache.seed is .Some(_) && seed_phase_stale(cache, p.phase) {
+                    return .Some(.Suspect(hint))
+                }
+                let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
+                let .Some((pat, pi)) = read_memo_slot(mut cache, probe)? else {
+                    return .Some(.Suspect(hint))
+                }
+                let memo = cache.rows[pat].memos[pi]
+                if memo.reads.len() == 0 || memo.outputs.len() == 0 ||
+                    memo_presence(memo, facet) != expected { return .Some(.Suspect(hint)) }
+                if memo.rank != 0 && memo.rank < cut && memo.peers.len() == 0 { return .None }
+                let .Some(next) = verified_suspect_hint(mut wave, p, memo.reads) else {
+                    return .None
+                }
+                cur = next
+                direct = false
+            }
+        }
+    }
+    .None
+}
+
+/// Append unseen readers of `node` into `todo` and, on `.Selection` waves, remember the first
+/// observation ordinal that reached each reader as its `do_replay_claim` suspect hint.
+priv fn mark_site_readers(
+    mut cache: Cache,
+    mut wave: Wave,
+    node: Node,
+    mut scan: ReaderScan,
+    mut todo: Vec<u64>,
+) needs { std.sys.Fs } fails { CacheFault } {
+    let start = todo.len()
+    let obs = readers_into_obs(mut cache, node, mut scan, mut todo)?
+    if !wave.selection { return }
+    for idx in start..todo.len() {
+        let ref = reader_obs_at(obs, idx)
+        if ref == 0 { continue }
+        let reader = task_product(mut cache, todo[idx])?
+        let _ = wave.suspect_reads.ensure(reader, .Pending(ref))
     }
 }
 
@@ -3771,6 +3934,7 @@ priv fn finish_wave_scratch(mut wave: Wave, is_roots: bool) {
     wave.obs = ObsTables {}
     wave.scheduled = Set.new()
     wave.exact_roots = Set.new()
+    wave.suspect_reads = Map.new()
     // Keep `wave.trusted_roots` for post-wave `output_memo_slot` reads on this pinned session
     // (including converged `.Access` rings wider than `REPLAY_RING_LIMIT`); `release_for_emit`
     // and `into_resident` drop it with the rest of `wave`.
@@ -3893,12 +4057,14 @@ enum ClaimKind {
 
 /// Replay proof state for one claim, scoped strictly to one `ReadyFrontier`: `wave.changed` is
 /// immutable and `wave.computed` entries are write-once, even across `ReadyFrontier.promote`.
-/// `Suspect(read)` preserves cutoff when an uncomputed dependency may later settle unchanged, and
-/// `Refuted` records only a replay failure that cannot turn clean later in this frontier.
+/// `Suspect(read)` and `HintSuspect(read)` preserve cutoff (and `await_replay_suspect` waits) while
+/// an uncomputed dependency may settle unchanged; `HintSuspect` re-probes only via bounded
+/// `check_replay_hint`. `Refuted` records a failure that cannot turn clean later in this frontier.
 @derive(Copy, Eq)
 priv enum ClaimReplay {
     Unknown
     Suspect(u32)
+    HintSuspect(u32)
     Refuted
 }
 
@@ -4437,7 +4603,7 @@ priv fn ReadyFrontier.prior_wait_deps(
     deps
 }
 
-/// When `replay_claim` stops at an unsettled direct `.Output` read (`ClaimReplay.Suspect`), wait
+/// When `replay_claim` stops at an unsettled direct `.Output` read (`Suspect`/`HintSuspect`), wait
 /// once (while `ahead is .Open`) on every unsettled direct `.Output` provider of `p`'s prior memo
 /// already queued in `f.index` at the same or earlier band. Never enqueues a new claim, keeping
 /// `.Roots` scope and `ClaimKind` intact. Marks `ahead = .Suspect` (without tainting `p`) so
@@ -4446,7 +4612,10 @@ priv fn ReadyFrontier.prior_wait_deps(
 priv fn ReadyFrontier.await_replay_suspect(
     mut f: ReadyFrontier, mut cache: Cache, wave: Wave, i: u64, p: blood_core.Product,
 ) -> bool needs { std.sys.Fs } fails { CacheFault } {
-    let .Suspect(suspect) = f.todo[i].replay else { return false }
+    let suspect = match f.todo[i].replay {
+        .Suspect(s) | .HintSuspect(s) => s
+        _ => return false
+    }
     if !(p.phase is .Contract | .Access) || p.specialization is .Some(_) { return false }
     if wave.selection && wave.selection_from_parent && p.phase is .Access { return false }
     if f.todo[i].kind is .Aborting | .Dropped { return false }
@@ -5665,7 +5834,7 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
             } else { false }
             let waited = hinted || (
                 cache.parent is .Some(_) && f.todo[i].ahead is .Open &&
-                f.todo[i].replay is .Suspect(_) &&
+                f.todo[i].replay is .Suspect(_) | .HintSuspect(_) &&
                 (try { f.await_replay_suspect(mut cache, wave, i, p)? }
                     catch { fault => fail QueryFault.Cache(fault) })
             )

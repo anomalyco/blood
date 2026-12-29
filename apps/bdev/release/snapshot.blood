@@ -77,7 +77,10 @@ priv struct SnapManifest {
     priv schema_version: u64,
     priv id: str,
     priv compiler: SnapCompiler,
-    priv packages: std.Map<str, str>,
+    /// Decoded via `std.json.Value` so object entries stay in source order (duplicates included)
+    /// without hashing keys into `std.Map`; validated as a sorted `str -> str` object in
+    /// [[snap_parse_manifest]].
+    priv packages: std.json.Value,
 }
 
 @derive(std.Json)
@@ -176,27 +179,79 @@ priv fn snap_read_regular_bytes(path: str, max_bytes: u64) -> Vec<u8> needs { st
     std.bytes.Bytes.into_vec(move raw)
 }
 
-/// Checks `path` is a real directory (not a symlink), creating or allowing absence per `mode`.
-priv fn snap_check_dir(path: str, mode: SnapDirMode) needs { std.sys.Fs } fails { SnapError } {
-    match try std.sys.Fs.stat(path) {
-        .Ok(st) => {
-            if st.kind is std.sys.FileKind.Symlink {
-                fail snap_error("${bdev_escape_path(path)}: symlink not allowed")
+/// Trims trailing directory separators and final `.` components under `flavor` in one linear
+/// backward pass while preserving filesystem roots and Windows prefixes, bare `.`, and `..`
+/// segments, so `Fs.stat` inspects the leaf entry itself.
+priv fn snap_trim_dir_in(flavor: std.path.PathFlavor, path: str) -> str {
+    let n: u64 = path.len()
+    if n == 0u64 { return "" }
+    let floor: u64 = match flavor {
+        .Posix => if path.byte(0u64) == '/' { 1u64 } else { 0u64 },
+        .Windows => {
+            let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+            if !std.path.win_prefix_is_complete(path, wp) { return path.clone() }
+            if wp.kind is .Device | .Verbatim | .VerbatimDrive | .VerbatimUnc { return path.clone() }
+            if wp.kind is .Rooted && n >= 2u64 && std.path.is_sep_in(flavor, path.byte(1u64)) {
+                return path.clone()
             }
-            if !(st.kind is std.sys.FileKind.Dir) {
-                fail snap_error("${bdev_escape_path(path)}: not a directory")
-            }
+            if wp.root_end <= n { wp.root_end } else { n }
         },
+    }
+    let end: u64 = n
+    loop {
+        while end > floor && std.path.is_sep_in(flavor, path.byte(end - 1u64)) {
+            end -= 1u64
+        }
+        if end > floor && end >= 2u64 && path.byte(end - 1u64) == '.'
+            && std.path.is_sep_in(flavor, path.byte(end - 2u64))
+        {
+            end -= 1u64
+            continue
+        }
+        break
+    }
+    if end == n { path.clone() } else { path[0u64..end].clone() }
+}
+
+/// Validates the raw Windows `--out` spelling before trimming trailing separators and final `.`.
+priv fn snap_norm_out_dir_in(flavor: std.path.PathFlavor, out_dir: str) -> str fails { SnapError } {
+    if flavor is std.path.PathFlavor.Windows {
+        snap_reject_win_parent("--out", out_dir)?
+    }
+    snap_trim_dir_in(flavor, out_dir)
+}
+
+priv fn snap_require_real_dir(path: str, st: std.sys.Stat) fails { SnapError } {
+    if st.kind is std.sys.FileKind.Symlink {
+        fail snap_error("${bdev_escape_path(path)}: symlink not allowed")
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail snap_error("${bdev_escape_path(path)}: not a directory")
+    }
+}
+
+/// Checks `path` is a real directory (not a link), creating or allowing absence per `mode`, and
+/// re-checks the entry after creation. `std.sys.Fs` operates on paths rather than directory
+/// handles, so callers remain path-based.
+priv fn snap_check_dir(path: str, mode: SnapDirMode) needs { std.sys.Fs } fails { SnapError } {
+    let clean: str = snap_trim_dir_in(std.path.host_flavor(), path)
+    match try std.sys.Fs.stat(clean) {
+        .Ok(st) => snap_require_real_dir(clean, st)?,
         .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => match mode {
             SnapDirMode.Create => {
-                std.sys.Fs.make_dir_all(path) catch {
-                    std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(path)}: ${kind}"),
+                match try std.sys.Fs.make_dir_all(clean) {
+                    .Ok(()) | .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {},
+                    .Err(std.sys.IoError { kind, .. }) => fail snap_error("${bdev_escape_path(clean)}: ${kind}"),
                 }
+                let after: std.sys.Stat = std.sys.Fs.stat(clean) catch {
+                    std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(clean)}: ${kind}"),
+                }
+                snap_require_real_dir(clean, after)?
             },
-            SnapDirMode.Require => fail snap_error("${bdev_escape_path(path)}: not found"),
+            SnapDirMode.Require => fail snap_error("${bdev_escape_path(clean)}: not found"),
             SnapDirMode.CheckIfPresent => {},
         },
-        .Err(std.sys.IoError { kind, .. }) => fail snap_error("${bdev_escape_path(path)}: ${kind}"),
+        .Err(std.sys.IoError { kind, .. }) => fail snap_error("${bdev_escape_path(clean)}: ${kind}"),
     }
 }
 
@@ -384,9 +439,38 @@ priv fn snap_render_json<T: std.Json>(val: T) -> str {
     text
 }
 
-/// Strictly decodes a canonical local `v1/snapshots/<id>.json` manifest (trusted first-party
-/// staging input; uses `std.Map`), validates its fields, and requires `raw` to equal the canonical
-/// pretty-printed encoding (rejecting duplicate keys, unsorted keys, and formatting drift).
+/// Extracts validated `(name, digest)` pairs from a decoded `SnapManifest.packages` object.
+priv fn snap_manifest_entries(packages: std.json.Value) -> Vec<(str, str)> fails { SnapError } {
+    let std.json.Value.Object { keys, values } = packages else {
+        fail snap_error("manifest 'packages' must be a JSON object")
+    }
+    if keys.len() == 0u64 { fail snap_error("manifest 'packages' must not be empty") }
+    let out: Vec<(str, str)> = Vec.with_capacity(keys.len())
+    for i in 0u64..keys.len() {
+        let name: str = keys[i]
+        if !ci_clean_room_valid_pkg_name(name) {
+            fail snap_error("manifest 'packages': invalid package name '${bdev_escape_diag(name)}'")
+        }
+        if pkg_catalog_is_excluded(name) {
+            fail snap_error("manifest 'packages': excluded package '${name}' is not allowed")
+        }
+        if i > 0u64 && !(kz_str_order(keys[i - 1u64], name) is std.Ordering.Less) {
+            fail snap_error("manifest 'packages': keys must be strictly sorted ('${keys[i - 1u64]}' before '${name}')")
+        }
+        let std.json.Value.Str { value: digest } = values[i] else {
+            fail snap_error("manifest 'packages.${name}' must be sha256:<64 lower hex>")
+        }
+        if snap_parse_sha256(digest) is .None {
+            fail snap_error("manifest 'packages.${name}' must be sha256:<64 lower hex>")
+        }
+        out.push((name.clone(), digest.clone()))
+    }
+    out
+}
+
+/// Strictly decodes a canonical local `v1/snapshots/<id>.json` manifest (decoding `packages` in
+/// source order via `std.json.Value`), validates its fields, and requires `raw` to equal the
+/// canonical pretty-printed encoding (rejecting duplicate keys, unsorted keys, and drift).
 priv fn snap_parse_manifest(raw: [u8], expected_id: str) -> SnapManifest fails { SnapError } {
     let m: SnapManifest = std.json.decode_bytes<SnapManifest>(raw) catch {
         std.json.Bad => fail snap_error("manifest is not valid schema-1 JSON"),
@@ -402,24 +486,7 @@ priv fn snap_parse_manifest(raw: [u8], expected_id: str) -> SnapManifest fails {
     if snap_parse_sha256(m.compiler.hash) is .None {
         fail snap_error("manifest 'compiler.hash' must be sha256:<64 lower hex>")
     }
-    let keys: [str] = m.packages.keys_view()
-    let vals: [str] = m.packages.values_view()
-    if keys.len() == 0u64 { fail snap_error("manifest 'packages' must not be empty") }
-    for i in 0u64..keys.len() {
-        let name: str = keys[i]
-        if !ci_clean_room_valid_pkg_name(name) {
-            fail snap_error("manifest 'packages': invalid package name '${bdev_escape_diag(name)}'")
-        }
-        if pkg_catalog_is_excluded(name) {
-            fail snap_error("manifest 'packages': excluded package '${name}' is not allowed")
-        }
-        if i > 0u64 && !(kz_str_order(keys[i - 1u64], name) is std.Ordering.Less) {
-            fail snap_error("manifest 'packages': keys must be strictly sorted ('${keys[i - 1u64]}' before '${name}')")
-        }
-        if snap_parse_sha256(vals[i]) is .None {
-            fail snap_error("manifest 'packages.${name}' must be sha256:<64 lower hex>")
-        }
-    }
+    let _ = snap_manifest_entries(m.packages)?
     let canon: str = snap_render_json(m)
     let canon_bytes: [u8] = canon
     if raw != canon_bytes {
@@ -486,7 +553,7 @@ priv fn snap_load_existing_manifest(
     compiler_version: str,
     compiler_hash: str,
     pkgs: [SnapPkgDir],
-) -> Option<SnapManifest> needs { std.sys.Fs } fails { SnapError } {
+) -> Option<Vec<(str, str)>> needs { std.sys.Fs } fails { SnapError } {
     match try std.sys.Fs.stat(mpath) {
         .Ok(st) => {
             if st.kind is std.sys.FileKind.Symlink {
@@ -504,17 +571,19 @@ priv fn snap_load_existing_manifest(
     let prior: SnapManifest = snap_parse_manifest(raw.view_of(), id) catch {
         SnapError => fail snap_error(conflict),
     }
-    let pkeys: [str] = prior.packages.keys_view()
+    let prior_entries: Vec<(str, str)> = snap_manifest_entries(prior.packages) catch {
+        SnapError => fail snap_error(conflict),
+    }
     if prior.compiler.version != compiler_version
         || prior.compiler.hash != compiler_hash
-        || pkeys.len() != pkgs.len()
+        || prior_entries.len() != pkgs.len()
     {
         fail snap_error(conflict)
     }
     for i in 0u64..pkgs.len() {
-        if pkeys[i] != pkgs[i].name { fail snap_error(conflict) }
+        if prior_entries[i].0 != pkgs[i].name { fail snap_error(conflict) }
     }
-    .Some(prior)
+    .Some(prior_entries)
 }
 
 priv fn snap_build(
@@ -550,16 +619,18 @@ priv fn snap_build(
             release_version_text(ver)
         },
     }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
     let (pkgs, all_dirs): (Vec<SnapPkgDir>, std.BTreeSet<str>) = snap_discover_packages(root)?
-    snap_reject_out_inside_pkg_in(std.path.host_flavor(), root, out_dir)?
+    snap_reject_out_inside_pkg_in(flavor, root, out_dir)?
+    let out_dir: str = snap_norm_out_dir_in(flavor, out_dir)?
     let dir_mode: SnapDirMode = if dry_run { SnapDirMode.CheckIfPresent } else { SnapDirMode.Create }
     snap_check_layout_dirs(out_dir, ["v1", "v1/pkgs", "v1/pkgs/sha256", "v1/snapshots"], dir_mode)?
 
     let mpath: str = snap_manifest_path(out_dir, id)
-    let prior_opt: Option<SnapManifest> = snap_load_existing_manifest(mpath, id, compiler_version, compiler_hash, pkgs.view_of())?
+    let prior_opt: Option<Vec<(str, str)>> = snap_load_existing_manifest(mpath, id, compiler_version, compiler_hash, pkgs.view_of())?
 
     let scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
-    let pkg_map: std.Map<str, str> = std.Map.new<str, str>()
+    let pkg_obj: std.json.ObjectBuilder = std.json.object()
     let written: u64 = 0u64
     let reused: u64 = 0u64
     for i in 0u64..pkgs.len() {
@@ -567,20 +638,20 @@ priv fn snap_build(
         let gz: Vec<u8> = snap_pack_package(root, pkg, all_dirs, mut scratch)?
         let hex: str = snap_sha256_hex(gz.view_of())
         let digest: str = "${SNAP_SHA256_PREFIX}${hex}"
-        if prior_opt is .Some(prior) && prior.packages.values_view()[i] != digest {
+        if prior_opt is .Some(prior) && prior[i].1 != digest {
             fail snap_error("refusing to overwrite existing immutable snapshot '${id}' at '${bdev_escape_path(mpath)}' (package '${pkg.name}' changed)")
         }
         let was_present: bool = snap_write_immutable(out_dir, snap_blob_path(out_dir, hex), gz.view_of(), SNAP_BLOB_MAX_BYTES, dry_run, "blob")?
         if was_present { reused += 1u64 } else if !dry_run { written += 1u64 }
-        pkg_map.insert(pkg.name, digest)
+        pkg_obj.push(pkg.name, std.json.Value.Str { value: digest })
     }
 
-    let pkg_count: u64 = pkg_map.len()
+    let pkg_count: u64 = pkgs.len()
     let manifest: SnapManifest = SnapManifest {
         schema_version: SNAP_SCHEMA_VERSION,
         id: id.clone(),
         compiler: SnapCompiler { version: compiler_version.clone(), hash: compiler_hash.clone() },
-        packages: pkg_map,
+        packages: pkg_obj.finish(),
     }
     let rendered: str = snap_render_json(manifest)
     let manifest_bytes: [u8] = rendered
@@ -605,21 +676,23 @@ priv fn snap_verify(out_dir: str, id: str) -> SnapVerifyReport needs { std.sys.F
     if !snap_is_valid_id(id) {
         fail snap_error("invalid snapshot --id '${bdev_escape_diag(id)}': expected YYYY.MM.DD.N")
     }
+    let out_dir: str = snap_norm_out_dir_in(std.path.host_flavor(), out_dir)?
     snap_check_layout_dirs(out_dir, ["v1", "v1/pkgs", "v1/pkgs/sha256", "v1/snapshots"], SnapDirMode.Require)?
     let raw: Vec<u8> = snap_read_regular_bytes(snap_manifest_path(out_dir, id), SNAP_MANIFEST_MAX_BYTES)?
     let manifest: SnapManifest = snap_parse_manifest(raw.view_of(), id)?
-    let keys: [str] = manifest.packages.keys_view()
-    let vals: [str] = manifest.packages.values_view()
+    let entries: Vec<(str, str)> = snap_manifest_entries(manifest.packages)?
+    let pkg_count: u64 = entries.len()
     let checked_blobs: std.BTreeSet<str> = std.BTreeSet.new()
-    for i in 0u64..keys.len() {
-        let .Some(hex) = snap_parse_sha256(vals[i]) else {
-            fail snap_error("manifest 'packages.${keys[i]}' has invalid digest")
+    for i in 0u64..pkg_count {
+        let name: str = entries[i].0
+        let .Some(hex) = snap_parse_sha256(entries[i].1) else {
+            fail snap_error("manifest 'packages.${name}' has invalid digest")
         }
         if !checked_blobs.insert(hex.clone()) { continue }
         let blob: Vec<u8> = snap_read_regular_bytes(snap_blob_path(out_dir, hex), SNAP_BLOB_MAX_BYTES)?
         let got: str = snap_sha256_hex(blob.view_of())
         if got != hex {
-            fail snap_error("blob digest mismatch for '${keys[i]}': expected ${hex}, got ${got}")
+            fail snap_error("blob digest mismatch for '${name}': expected ${hex}, got ${got}")
         }
     }
     SnapVerifyReport {
@@ -628,11 +701,12 @@ priv fn snap_verify(out_dir: str, id: str) -> SnapVerifyReport needs { std.sys.F
         id: manifest.id,
         compiler_version: manifest.compiler.version,
         hash: "${SNAP_SHA256_PREFIX}${snap_sha256_hex(raw.view_of())}",
-        packages: keys.len(),
+        packages: pkg_count,
     }
 }
 
 priv fn snap_promote(out_dir: str, id: str, ch: SnapChannel, dry_run: bool) -> SnapPromoteReport needs { std.sys.Fs } fails { SnapError } {
+    let out_dir: str = snap_norm_out_dir_in(std.path.host_flavor(), out_dir)?
     let rep: SnapVerifyReport = snap_verify(out_dir, id)?
     let dir_mode: SnapDirMode = if dry_run { SnapDirMode.CheckIfPresent } else { SnapDirMode.Create }
     snap_check_dir("${out_dir}/v1/channels", dir_mode)?
