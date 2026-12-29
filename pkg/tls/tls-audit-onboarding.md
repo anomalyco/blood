@@ -504,7 +504,7 @@ kernels, or HTTP integration:
 `.github/release/seed.json`; Linux/macOS provisioning helper is `.github/release/seed.sh`),
 Clang 16+, `ld.lld` on Linux, `git`, and `llvm-objdump` or `objdump`. Before you start, run
 `export BLOOD_CC=/path/to/clang` with the Clang you want to audit with. Without it, Blood and
-`tools/tls-audit-dump` can each pick a different one.
+`blood-dev tls-audit-dump` can each pick a different one.
 
 ### 4.1 Unit, KAT, and Recorded-Handshake Tests
 
@@ -635,9 +635,9 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 cat "$tmp/logs/summary.md"
 ```
 
-### 4.5 Dumping Reproducible LLVM IR and Assembly (`tools/tls-audit-dump`)
+### 4.5 Dumping Reproducible LLVM IR and Assembly (`blood-dev tls-audit-dump`)
 
-`tools/tls-audit-dump` is a standalone pure-Blood tool (outside the root `workspace.blood`) that
+`blood-dev tls-audit-dump` (`apps/bdev/tls_audit_dump/`) is a pure-Blood `blood-dev` subcommand that
 stages `package.blood`, `std/`, `pkg/verify/`, `pkg/tls/`, and a
 pure-Blood verification harness into a temporary workspace with `BLOOD_STD_STORE=0`,
 `BLOOD_OBJ_CACHE=0`, and a fresh `--db` store (leaving the repository untouched). The default
@@ -651,26 +651,29 @@ verifier covering RSA, ECDSA, and X.509-adjacent parsing.
 set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
-(
-  cd tools/tls-audit-dump
-  BLOOD_LTO=off blood --db "$tmp/db" build tls_audit_dump.main -o "$tmp/tls-audit-dump"
-)
+BLOOD_LTO=off blood --db "$tmp/db" build bdev.main -o "$tmp/blood-dev"
 
 # Default: release IR + binary + disassembly for binsec_harness
-"$tmp/tls-audit-dump" audit-dump/binsec-default
+"$tmp/blood-dev" tls-audit-dump audit-dump/binsec-default
 
 # Specific CPU profile and full LTO (Linux x86-64 example)
-"$tmp/tls-audit-dump" --cpu x86-64 --lto full audit-dump/binsec-x64-lto
+"$tmp/blood-dev" tls-audit-dump --cpu x86-64 --lto full audit-dump/binsec-x64-lto
 
 # Wycheproof verifier harness
-"$tmp/tls-audit-dump" --harness wycheproof audit-dump/wycheproof
+"$tmp/blood-dev" tls-audit-dump --harness wycheproof audit-dump/wycheproof
 
 # Cross-target LLVM IR only (no cross-linker required)
-"$tmp/tls-audit-dump" --ir-only --target aarch64-unknown-linux-gnu audit-dump/ir-arm64
+"$tmp/blood-dev" tls-audit-dump --ir-only --target aarch64-unknown-linux-gnu audit-dump/ir-arm64
 
 # Print resolved flags and exact commands without executing builds
-"$tmp/tls-audit-dump" --dry-run audit-dump/preview
+"$tmp/blood-dev" tls-audit-dump --dry-run audit-dump/preview
 ```
+
+Run from anywhere inside the repository, or pass `--root DIR` to point at a checkout explicitly.
+When set, `TMPDIR` must be valid UTF-8, absolute, and NUL-free, and its resolved directory must not
+equal or sit inside `OUT_DIR` or the repository root (validated before `--force` clears existing
+outputs). `SHA256SUMS.txt` is computed in-process with `std.crypto.Sha256`; verify it independently
+with `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt`).
 
 Generated output layout:
 
@@ -789,13 +792,10 @@ set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 mkdir -p "$tmp/bin" "$tmp/out"
-(
-  cd tools/tls-audit-dump
-  BLOOD_LTO=off blood --db "$tmp/db" build tls_audit_dump.main -o "$tmp/bin/tls-audit-dump"
-)
-"$tmp/bin/tls-audit-dump" --cpu x86-64 --lto off "$tmp/out/binsec-x64-lto-off"
-"$tmp/bin/tls-audit-dump" --cpu x86-64-v3 --lto full "$tmp/out/binsec-x64v3-lto-full"
-"$tmp/bin/tls-audit-dump" --harness wycheproof "$tmp/out/wycheproof"
+BLOOD_LTO=off blood --db "$tmp/db" build bdev.main -o "$tmp/bin/blood-dev"
+"$tmp/bin/blood-dev" tls-audit-dump --cpu x86-64 --lto off "$tmp/out/binsec-x64-lto-off"
+"$tmp/bin/blood-dev" tls-audit-dump --cpu x86-64-v3 --lto full "$tmp/out/binsec-x64v3-lto-full"
+"$tmp/bin/blood-dev" tls-audit-dump --harness wycheproof "$tmp/out/wycheproof"
 for dump in binsec-x64-lto-off binsec-x64v3-lto-full wycheproof; do
   (cd "$tmp/out/$dump" && { sha256sum -c SHA256SUMS.txt || shasum -a 256 -c SHA256SUMS.txt; })
 done
