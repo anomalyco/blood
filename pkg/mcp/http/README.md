@@ -40,12 +40,16 @@ layer in `provide { ... }`:
 - **Dual-era Streamable HTTP:** `2026-07-28` and legacy `2025-03-26` / `2025-06-18` / `2025-11-25`.
   Sends `Content-Type: application/json`, `Accept: application/json, text/event-stream`,
   `MCP-Protocol-Version` (omitted only on `initialize`), `Mcp-Session-Id` (legacy, captured from
-  `initialize`), `Mcp-Method` (`2026-07-28` SEP-2243), `Mcp-Name` (from `SendContext.mcp_name`),
-  and caller/`x-mcp-header` (`RequestOptions.headers`) entries. Rejects CR, LF, and control
-  characters in header values and bearer tokens.
+  `initialize`, committed only once `initialize` settles as ready, rejecting duplicates),
+  `Mcp-Method` and `Mcp-Name` (`2026-07-28` SEP-2243, from `SendContext.mcp_name`), and
+  caller/`x-mcp-header` (`RequestOptions.headers`) entries. Rejects framing headers (`Host`,
+  `Content-Length`, `Transfer-Encoding`), CR/LF/control characters in header values, and spaces or
+  non-ASCII bytes in bearer tokens.
 - **Responses:** handles `200 application/json`, `200 text/event-stream` (incremental SSE framing in
-  strict receive order; notifications and progress are buffered for `Client.take_events`), and
-  `202 Accepted` for notifications. If an SSE stream ends before the request's reply arrives, the
+  strict receive order; empty-data priming events are skipped, and notifications/progress are
+  buffered for `Client.take_events` up to `max_buffered_events`, default `1_024`, dropping newest
+  non-reply events when full without ever dropping the call's reply), and `202 Accepted` for
+  notifications. If an SSE stream ends before the request's reply arrives, the
   call fails immediately with `mcp.client.Error.Kind.ReplyLost`.
 - **`Auto` probe:** probes `server/discover` with `min(5s, startup_timeout / 3)` (or `5s` when
   `startup_timeout` is `.None`). **Never** treats `408` or `429` as legacy. Falls back to legacy
@@ -56,7 +60,9 @@ layer in `provide { ... }`:
 - **Safe-on retries:** reuses `mcp.client.RetryPolicy` (default 2 retries: `250 ms`, `1 s`; opt out
   with `mcp.client.RetryPolicy.disabled()`). Retries connect and idempotent read calls on `408`,
   `429`, `5xx` (except `501`), and transient transport errors, honoring `Retry-After` (via
-  `http.parse_retry_after_ns`) bounded by the remaining deadline. **Never** retries a `MayHaveRun`
+  `http.parse_retry_after_ns`) bounded by the remaining deadline and `max_retry_delay` (default
+  `60s`; a larger `Retry-After` stops retrying immediately and returns the error with `retry_after`
+  preserved). **Never** retries a `MayHaveRun`
   `tools/call` (or non-idempotent `Client.request`).
 - **Timeouts (`Option<Duration>`):** `30s` `startup_timeout`, `15s` `read_timeout`, `30s`
   `list_all_timeout`, `call_timeout` (`idle: 5m`, `total: .None`), and `1s` `delete_timeout` for
@@ -139,7 +145,7 @@ layer in `provide { ... }`:
     at millisecond granularity (`0` disables a phase). Per-chunk idle resets are enforced by the
     underlying `http.Client` layer's `idle_ms` plus `Client`'s loop check on each returned chunk;
     `http.Client.read_body` does not accept a separate per-call deadline argument.
-  - `http.ClientFetch` is single-hop (no automatic redirects) and dials IPv4 only; `http://[::1]`
-    is not enabled by `client_fetch_config()`.
+  - `http.ClientFetch` is single-hop (no automatic redirects) and dials IPv4 only; neither
+    `http://localhost` nor `http://[::1]` is enabled by `client_fetch_config()`.
   - `mcp.http.Client` does not open a background legacy `GET` SSE listen stream for unsolicited
     server-initiated notifications; `POST` SSE responses are handled directly.

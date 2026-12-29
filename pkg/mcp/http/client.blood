@@ -12,6 +12,10 @@ priv const MAX_PROBE_TIMEOUT_NS: u64 = 5_000_000_000
 /// Cap on buffered non-2xx error response bodies inspected for JSON-RPC/session-expiry details.
 priv const MAX_ERROR_BODY_BYTES: u64 = 65_536
 
+/// Extra wire-byte headroom added to `http.ClientRequest.max_response_bytes` for SSE framing.
+/// `read_bounded_body` and `SseDecoder` still enforce exact `max_message_bytes` on JSON payloads.
+priv const SSE_RESPONSE_HEADROOM_BYTES: u64 = 4_096
+
 /// Modern MCP protocol version string (`2026-07-28`) that uses SEP-2243 `Mcp-Method` headers.
 priv const MODERN_PROTOCOL_VERSION: str = "2026-07-28"
 
@@ -39,8 +43,9 @@ pub struct Client.Config {
     /// Underlying sans-I/O `mcp.client.Client` configuration (also owns `max_message_bytes`).
     pub client: mcp.client.Client.Config
     /// Optional static headers sent on every request (and on best-effort `DELETE` during `close`).
-    /// Reserved MCP/HTTP framing headers (`Content-Type`, `Accept`, `MCP-Protocol-Version`,
-    /// `Mcp-Session-Id`, `Mcp-Method`, `Mcp-Name`) are ignored in favor of protocol values.
+    /// Framing headers (`Host`, `Content-Length`, `Transfer-Encoding`) are rejected; reserved
+    /// headers (`Content-Type`, `Accept`, `Connection`, `MCP-Protocol-Version`, `Mcp-Session-Id`,
+    /// `Mcp-Method`, `Mcp-Name`) are ignored in favor of protocol values.
     pub headers: Vec<Header> = []
     /// Optional bearer token sent as `Authorization: Bearer <token>`, overriding any static
     /// `Authorization` entry in `headers`.
@@ -58,6 +63,13 @@ pub struct Client.Config {
     pub call_timeout: mcp.client.CallTimeout = mcp.client.CallTimeout {}
     /// Budget for the best-effort legacy session `DELETE` sent by `Client.close`.
     pub delete_timeout: Option<std.time.Duration> = .Some(std.time.seconds(1))
+    /// Upper bound on any single retry sleep (including `Retry-After` when no deadline is set).
+    /// A `Retry-After` longer than this stops retrying immediately and returns the HTTP error with
+    /// `retry_after` preserved. Must be greater than 0.
+    pub max_retry_delay: std.time.Duration = std.time.seconds(60)
+    /// Maximum queued non-reply events retained for `Client.take_events`. Newest non-reply events
+    /// are dropped when full; the active call's own reply is never dropped. Must be greater than 0.
+    pub max_buffered_events: u64 = 1_024
 }
 
 impl std.Show for Client.Config {
@@ -95,6 +107,10 @@ impl std.Show for Client.Config {
         std.Show.show(x.call_timeout, mut s)
         s.push(", delete_timeout: ")
         std.Show.show(x.delete_timeout, mut s)
+        s.push(", max_retry_delay: ")
+        std.Show.show(x.max_retry_delay, mut s)
+        s.push(", max_buffered_events: ")
+        std.Show.show(x.max_buffered_events, mut s)
         s.push(" }")
     }
 }
@@ -536,17 +552,20 @@ priv fn run_auto_probe(
     probe_call: mcp.client.CallId,
     startup_dl: Option<u64>,
 ) needs { http.Client, std.sys.Clock } fails { Client.Error } {
-    let outbound = take_call_outbound(mut c, probe_call)?
+    let outbound = take_call_outbound(mut c, probe_call, startup_dl)?
     let probe_budget = c.config.effective_probe_timeout()
+    let probe_dl = min_deadline(
+        deadline_from(std.sys.Clock.now(), .Some(probe_budget)),
+        startup_dl,
+    )
     let attempt: u64 = 0
     loop {
         let now_ns = std.sys.Clock.now()
-        if deadline_expired(now_ns, startup_dl) {
-            let err = timeout_err("startup deadline exceeded before probe", .NotStarted)
+        if deadline_expired(now_ns, probe_dl) {
+            let err = transport_err("probe deadline exceeded", .NotStarted)
             let _ = c.core.fail_call(probe_call, err.inner.clone())
             fail err
         }
-        let probe_dl = min_deadline(deadline_from(now_ns, .Some(probe_budget)), startup_dl)
         let step = send_probe_once(mut c, probe_call, outbound, probe_dl)
         match move step {
             .Done => {
@@ -562,7 +581,7 @@ priv fn run_auto_probe(
                     .Ok(v) => v,
                     .Err(err) => {
                         if orig_error is .Some(orig) {
-                            fail with_fallback(move orig, move err)
+                            fail with_fallback(move orig, wrap_err(move err))
                         }
                         fail wrap_err(move err)
                     }
@@ -575,14 +594,20 @@ priv fn run_auto_probe(
                     .Ok(_) => return,
                     .Err(fb_err) => {
                         if orig_error is .Some(orig) {
-                            fail with_fallback(move orig, move fb_err.inner)
+                            fail with_fallback(move orig, move fb_err)
                         }
                         fail fb_err
                     }
                 }
             }
             .Retry { error } => {
-                if !sleep_for_retry(c.config.retry, attempt, error.inner.retry_after, startup_dl) {
+                if !sleep_for_retry(
+                    c.config.retry,
+                    c.config.max_retry_delay,
+                    attempt,
+                    error.inner.retry_after,
+                    probe_dl,
+                ) {
                     let _ = c.core.fail_call(probe_call, error.inner.clone())
                     fail error
                 }
@@ -610,17 +635,7 @@ priv fn send_probe_once(
     }
     let opened = match try http.Client.open(req) {
         .Ok(r) => r,
-        .Err(err) => {
-            let is_timeout = err is .Request { kind: .Timeout { .. }, .. }
-            let mapped = map_http_client_error(err)
-            if is_timeout {
-                return .Fallback { cacheable: false, orig_error: .Some(mapped.error) }
-            }
-            if mapped.retryable {
-                return .Retry { error: mapped.error }
-            }
-            return .Fail { error: mapped.error }
-        }
+        .Err(err) => return probe_step_from_error(map_http_client_error(mut c, err)),
     }
     let (status, resp_headers, handle) = http.OpenedResponse.into_parts(move opened)
     let max_bytes = c.core.max_message_bytes()
@@ -637,15 +652,7 @@ priv fn send_probe_once(
             )
             return match move res {
                 .Ok(settled) => probe_step_from_settled(mut c, move settled),
-                .Err(mapped) => {
-                    if mapped.is_timeout {
-                        .Fallback { cacheable: false, orig_error: .Some(mapped.error) }
-                    } else if mapped.retryable {
-                        .Retry { error: mapped.error }
-                    } else {
-                        .Fail { error: mapped.error }
-                    }
-                }
+                .Err(mapped) => probe_step_from_error(move mapped),
             }
         }
         if !std.text.eq_ignore_ascii_case(ct, "application/json") {
@@ -654,25 +661,13 @@ priv fn send_probe_once(
                 error: invalid_msg_err("unexpected Content-Type on probe response", .NotStarted),
             }
         }
-        let body = match read_bounded_body(move handle, max_bytes, probe_dl) {
+        let body = match read_bounded_body(mut c, move handle, max_bytes, probe_dl) {
             .Ok(b) => b,
-            .Err(mapped) => {
-                if mapped.is_timeout {
-                    return .Fallback { cacheable: false, orig_error: .Some(mapped.error) }
-                }
-                if mapped.retryable {
-                    return .Retry { error: mapped.error }
-                }
-                return .Fail { error: mapped.error }
-            }
+            .Err(mapped) => return probe_step_from_error(move mapped),
         }
         return classify_probe_bytes(mut c, probe_call, status, resp_headers, body.view_of())
     }
-    let err_cap = std.num.min<u64>(max_bytes, MAX_ERROR_BODY_BYTES)
-    let body = match read_bounded_body(move handle, err_cap, probe_dl) {
-        .Ok(b) => b,
-        .Err(_) => [],
-    }
+    let body = drain_error_body(mut c, move handle, max_bytes, probe_dl)
     classify_probe_bytes(mut c, probe_call, status, resp_headers, body.view_of())
 }
 
@@ -719,6 +714,16 @@ priv fn classify_probe_bytes(
     }
 }
 
+priv fn probe_step_from_error(move mapped: MappedError) -> ProbeStep {
+    if mapped.is_timeout {
+        .Fallback { cacheable: false, orig_error: .Some(mapped.error) }
+    } else if mapped.retryable {
+        .Retry { error: mapped.error }
+    } else {
+        .Fail { error: mapped.error }
+    }
+}
+
 priv fn probe_step_from_settled(mut c: Client, move settled: Settled) -> ProbeStep {
     match move settled {
         .Ready { discover } => {
@@ -739,7 +744,7 @@ priv fn run_legacy_init(
     startup_dl: Option<u64>,
     cacheable: bool,
 ) needs { http.Client, std.sys.Clock } fails { Client.Error } {
-    let outbound = take_call_outbound(mut c, init_call)?
+    let outbound = take_call_outbound(mut c, init_call, startup_dl)?
     let settled = send_call_with_retry(mut c, init_call, outbound, true, true, .None, startup_dl)?
     match move settled {
         .Ready => {
@@ -760,7 +765,7 @@ priv fn run_call(
     idle: Option<std.time.Duration>,
     total_dl: Option<u64>,
 ) -> mcp.client.Response needs { http.Client, std.sys.Clock } fails { Client.Error } {
-    let outbound = take_call_outbound(mut c, call_id)?
+    let outbound = take_call_outbound(mut c, call_id, total_dl)?
     let settled = send_call_with_retry(
         mut c,
         call_id,
@@ -805,7 +810,7 @@ priv fn send_call_with_retry(
     loop {
         let now_ns = std.sys.Clock.now()
         if deadline_expired(now_ns, total_dl) {
-            let err = timeout_err("request deadline exceeded", .NotStarted)
+            let err = transport_err("request deadline exceeded", .NotStarted)
             let _ = c.core.fail_call(call_id, err.inner.clone())
             fail err
         }
@@ -818,6 +823,7 @@ priv fn send_call_with_retry(
                 if can_retry
                     && sleep_for_retry(
                         c.config.retry,
+                        c.config.max_retry_delay,
                         attempt,
                         mapped.error.inner.retry_after,
                         total_dl,
@@ -849,14 +855,23 @@ priv fn send_call_once(
     }
     let opened = match try http.Client.open(req) {
         .Ok(r) => r,
-        .Err(err) => return .Err(map_http_client_error(err)),
+        .Err(err) => return .Err(map_http_client_error(mut c, err)),
     }
     let (status, resp_headers, handle) = http.OpenedResponse.into_parts(move opened)
     let max_bytes = c.core.max_message_bytes()
     if status == 200 {
+        let candidate_sid: Option<str> = .None
         if capture_session {
-            if resp_headers.get(mcp.client.HEADER_SESSION_ID) is .Some(raw_sid) {
-                let sid = trim_ows(raw_sid)
+            let sids = resp_headers.get_all(mcp.client.HEADER_SESSION_ID)
+            if sids.len() > 1 {
+                http.Client.close_body_quiet(move handle)
+                return .Err(non_retryable(invalid_msg_err(
+                    "server returned duplicate Mcp-Session-Id header",
+                    .MayHaveRun,
+                )))
+            }
+            if sids.len() == 1 {
+                let sid = trim_ows(sids[0])
                 if !is_valid_session_id(sid) {
                     http.Client.close_body_quiet(move handle)
                     return .Err(non_retryable(invalid_msg_err(
@@ -864,35 +879,37 @@ priv fn send_call_once(
                         .MayHaveRun,
                     )))
                 }
-                c.session_id = .Some(sid)
+                candidate_sid = .Some(sid)
             }
         }
         let ct = media_type(resp_headers.get("Content-Type"))
-        if std.text.eq_ignore_ascii_case(ct, "application/json") {
-            let body = match read_bounded_body(move handle, max_bytes, total_dl) {
-                .Ok(b) => b,
-                .Err(mapped) => return .Err(mapped),
+        let settled_res: Result<Settled, MappedError> =
+            if std.text.eq_ignore_ascii_case(ct, "application/json") {
+                match read_bounded_body(mut c, move handle, max_bytes, total_dl) {
+                    .Ok(body) => .Ok(feed_single_message(mut c, call_id, body.view_of())),
+                    .Err(mapped) => .Err(mapped),
+                }
+            } else if std.text.eq_ignore_ascii_case(ct, "text/event-stream") {
+                read_sse_until_settled(mut c, call_id, move handle, max_bytes, idle, total_dl)
+            } else {
+                http.Client.close_body_quiet(move handle)
+                .Err(non_retryable(invalid_msg_err(
+                    "unexpected Content-Type on MCP response",
+                    .MayHaveRun,
+                )))
             }
-            return .Ok(feed_single_message(mut c, call_id, body.view_of()))
+        if settled_res is .Ok(.Ready { .. }) {
+            if candidate_sid is .Some(sid) {
+                c.session_id = .Some(sid)
+            }
         }
-        if std.text.eq_ignore_ascii_case(ct, "text/event-stream") {
-            return read_sse_until_settled(mut c, call_id, move handle, max_bytes, idle, total_dl)
-        }
-        http.Client.close_body_quiet(move handle)
-        return .Err(non_retryable(invalid_msg_err(
-            "unexpected Content-Type on MCP response",
-            .MayHaveRun,
-        )))
+        return settled_res
     }
     if status == 202 {
         http.Client.close_body_quiet(move handle)
         return .Err(non_retryable(reply_lost_from_core(mut c, call_id)))
     }
-    let err_cap = std.num.min<u64>(max_bytes, MAX_ERROR_BODY_BYTES)
-    let body = match read_bounded_body(move handle, err_cap, total_dl) {
-        .Ok(b) => b,
-        .Err(_) => [],
-    }
+    let body = drain_error_body(mut c, move handle, max_bytes, total_dl)
     .Err(map_http_status(mut c, status, resp_headers, body.view_of()))
 }
 
@@ -905,23 +922,21 @@ priv fn flush_notifications(
         let now_ns = std.sys.Clock.now()
         let dl = min_deadline(deadline_from(now_ns, c.config.read_timeout), outer_dl)
         if deadline_expired(now_ns, dl) {
-            fail timeout_err("deadline exceeded while sending notification", .NotStarted)
+            fail transport_err("deadline exceeded while sending notification", .NotStarted)
         }
         let timeout = build_http_timeout(now_ns, .None, dl)
         let req = build_post_request(mut c, items[i], timeout)?
         let opened = match try http.Client.open(req) {
             .Ok(r) => r,
-            .Err(err) => fail map_http_client_error(err).error,
+            .Err(err) => fail map_http_client_error(mut c, err).error,
         }
         let (status, resp_headers, handle) = http.OpenedResponse.into_parts(move opened)
         if status == 200 || status == 202 || status == 204 {
             http.Client.close_body_quiet(move handle)
             continue
         }
-        let body = match read_bounded_body(move handle, MAX_ERROR_BODY_BYTES, dl) {
-            .Ok(b) => b,
-            .Err(_) => [],
-        }
+        let max_bytes = c.core.max_message_bytes()
+        let body = drain_error_body(mut c, move handle, max_bytes, dl)
         fail map_http_status(mut c, status, resp_headers, body.view_of()).error
     }
 }
@@ -929,6 +944,7 @@ priv fn flush_notifications(
 priv fn take_call_outbound(
     mut c: Client,
     call_id: mcp.client.CallId,
+    outer_dl: Option<u64>,
 ) -> mcp.client.Outbound needs { http.Client, std.sys.Clock } fails { Client.Error } {
     let items = c.core.take_outbound()
     let found: Option<mcp.client.Outbound> = .None
@@ -937,11 +953,13 @@ priv fn take_call_outbound(
             found = .Some(items[i].clone())
         } else {
             let now_ns = std.sys.Clock.now()
-            let dl = deadline_from(now_ns, c.config.read_timeout)
-            let timeout = build_http_timeout(now_ns, .None, dl)
-            if (try build_post_request(mut c, items[i], timeout)) is .Ok(req) {
-                if (try http.Client.open(req)) is .Ok(opened) {
-                    opened.close_quiet()
+            let dl = min_deadline(deadline_from(now_ns, c.config.read_timeout), outer_dl)
+            if !deadline_expired(now_ns, dl) {
+                let timeout = build_http_timeout(now_ns, .None, dl)
+                if (try build_post_request(mut c, items[i], timeout)) is .Ok(req) {
+                    if (try http.Client.open(req)) is .Ok(opened) {
+                        opened.close_quiet()
+                    }
                 }
             }
         }
@@ -958,7 +976,21 @@ priv fn take_call_outbound(
 // Response body & SSE decoding
 // ---------------------------------------------------------------------------
 
+priv fn drain_error_body(
+    mut c: Client,
+    move handle: http.BodyHandle,
+    max_bytes: u64,
+    total_dl: Option<u64>,
+) -> Vec<u8> needs { http.Client, std.sys.Clock } {
+    let cap = std.num.min<u64>(max_bytes, MAX_ERROR_BODY_BYTES)
+    match read_bounded_body(mut c, move handle, cap, total_dl) {
+        .Ok(b) => b,
+        .Err(_) => [],
+    }
+}
+
 priv fn read_bounded_body(
+    mut c: Client,
     move handle: http.BodyHandle,
     max_bytes: u64,
     total_dl: Option<u64>,
@@ -971,7 +1003,7 @@ priv fn read_bounded_body(
         let now_ns = std.sys.Clock.now()
         if deadline_expired(now_ns, total_dl) {
             read_err = .Some(MappedError {
-                error: timeout_err("response body deadline exceeded", .MayHaveRun),
+                error: transport_err("response body deadline exceeded", .MayHaveRun),
                 retryable: true,
                 is_timeout: true,
             })
@@ -994,7 +1026,7 @@ priv fn read_bounded_body(
                 }
             }
             .Err(err) => {
-                read_err = .Some(map_http_client_error(err))
+                read_err = .Some(force_may_have_run(map_http_client_error(mut c, err)))
                 break
             }
         }
@@ -1035,7 +1067,7 @@ priv fn read_sse_until_settled(
         let now_ns = std.sys.Clock.now()
         if deadline_expired(now_ns, total_dl) {
             stream_err = .Some(MappedError {
-                error: timeout_err("SSE response total deadline exceeded", .MayHaveRun),
+                error: transport_err("SSE response total deadline exceeded", .MayHaveRun),
                 retryable: true,
                 is_timeout: true,
             })
@@ -1045,7 +1077,7 @@ priv fn read_sse_until_settled(
             let idle_dl = last_activity_ns.saturating_add(idle_dur.ns.to_u64())
             if now_ns >= idle_dl {
                 stream_err = .Some(MappedError {
-                    error: timeout_err("SSE response idle timeout exceeded", .MayHaveRun),
+                    error: transport_err("SSE response idle timeout exceeded", .MayHaveRun),
                     retryable: true,
                     is_timeout: true,
                 })
@@ -1055,7 +1087,7 @@ priv fn read_sse_until_settled(
         let chunk = match try http.Client.read_body(mut handle, http.CLIENT_READ_CHUNK_BYTES) {
             .Ok(ch) => ch,
             .Err(err) => {
-                stream_err = .Some(map_http_client_error(err))
+                stream_err = .Some(force_may_have_run(map_http_client_error(mut c, err)))
                 break
             }
         }
@@ -1079,8 +1111,8 @@ priv fn read_sse_until_settled(
                 }
             }
             for i in 0..sse_events.len() {
-                last_activity_ns = std.sys.Clock.now()
-                if sse_events[i].event != "message" {
+                // Skip non-message events and empty-data SSE priming events (MCP 2025-11-25).
+                if sse_events[i].event != "message" || sse_events[i].data.is_empty() {
                     continue
                 }
                 if c.core.feed(sse_events[i].data) is .Some(ev) {
@@ -1139,7 +1171,7 @@ priv fn route_core_event(
             if call == call_id {
                 .Some(.Response { response })
             } else {
-                c.events.push(.Response { call, response })
+                push_buffered_event(mut c, .Response { call, response })
                 .None
             }
         }
@@ -1147,14 +1179,20 @@ priv fn route_core_event(
             if call == call_id {
                 .Some(.Failed { error })
             } else {
-                c.events.push(.Failed { call, error })
+                push_buffered_event(mut c, .Failed { call, error })
                 .None
             }
         }
         other => {
-            c.events.push(move other)
+            push_buffered_event(mut c, move other)
             .None
         }
+    }
+}
+
+priv fn push_buffered_event(mut c: Client, move ev: mcp.client.Event) {
+    if c.events.len() < c.config.max_buffered_events {
+        c.events.push(move ev)
     }
 }
 
@@ -1178,16 +1216,20 @@ priv fn build_post_request(
     outbound: mcp.client.Outbound,
     timeout: http.ClientTimeout,
 ) -> http.ClientRequest fails { Client.Error } {
+    let wire_cap = c.core.max_message_bytes().saturating_add(SSE_RESPONSE_HEADROOM_BYTES)
     let cur = http.ClientRequest.post(c.config.endpoint)
         .with_timeout(timeout)
-        .with_max_response_bytes(c.core.max_message_bytes())
+        .with_max_response_bytes(wire_cap)
     let has_bearer = c.config.bearer is .Some
     for i in 0..c.config.headers.len() {
         let h = c.config.headers[i]
         if is_reserved_request_header(h.name) {
             continue
         }
-        if has_bearer && std.text.eq_ignore_ascii_case(h.name, "authorization") {
+        if std.text.eq_ignore_ascii_case(h.name, "authorization") {
+            if !has_bearer {
+                cur = set_req_header(move cur, h.name, h.value)?
+            }
             continue
         }
         cur = add_req_header(move cur, h.name, h.value)?
@@ -1207,10 +1249,8 @@ priv fn build_post_request(
         }
         if std.text.eq_ignore_ascii_case(name, "authorization") {
             c.last_auth = .Some(value.clone())
-            cur = set_req_header(move cur, name, value)?
-        } else {
-            cur = add_req_header(move cur, name, value)?
         }
+        cur = set_req_header(move cur, name, value)?
     }
     cur = set_req_header(move cur, "Content-Type", "application/json")?
     cur = set_req_header(move cur, "Accept", "application/json, text/event-stream")?
@@ -1221,19 +1261,19 @@ priv fn build_post_request(
             cur = set_req_header(move cur, mcp.client.HEADER_PROTOCOL_VERSION, ver)?
         }
     }
-    if c.session_id is .Some(sid) && !is_modern {
+    if c.session_id is .Some(sid) && !is_modern && !is_init {
         cur = set_req_header(move cur, mcp.client.HEADER_SESSION_ID, sid)?
     }
     if is_modern {
         if ctx.method is .Some(method) {
             cur = set_req_header(move cur, mcp.client.HEADER_MCP_METHOD, method)?
         }
-    }
-    if ctx.mcp_name is .Some(name) {
-        let .Some((hdr_name, hdr_val)) = mcp.client.mcp_name_header(name) else {
-            fail invalid_cfg_err("Mcp-Name header value must be non-empty without control chars")
+        if ctx.mcp_name is .Some(name) {
+            let .Some((hdr_name, hdr_val)) = mcp.client.mcp_name_header(name) else {
+                fail invalid_cfg_err("Mcp-Name must be non-empty without control chars")
+            }
+            cur = set_req_header(move cur, hdr_name, hdr_val)?
         }
-        cur = set_req_header(move cur, hdr_name, hdr_val)?
     }
     let body_copy = Vec.with_capacity_u8(outbound.bytes.len())
     body_copy.push_bytes(outbound.bytes.view_of())
@@ -1309,6 +1349,12 @@ priv fn validate_client_config(config: Client.Config) fails { Client.Error } {
     validate_opt_duration(config.call_timeout.idle, "call_timeout.idle")?
     validate_opt_duration(config.call_timeout.total, "call_timeout.total")?
     validate_opt_duration(config.delete_timeout, "delete_timeout")?
+    if config.max_retry_delay.ns <= 0 {
+        fail invalid_cfg_err("max_retry_delay must be greater than 0")
+    }
+    if config.max_buffered_events == 0 {
+        fail invalid_cfg_err("max_buffered_events must be greater than 0")
+    }
 }
 
 priv fn validate_opt_duration(d: Option<std.time.Duration>, field: str) fails { Client.Error } {
@@ -1318,45 +1364,31 @@ priv fn validate_opt_duration(d: Option<std.time.Duration>, field: str) fails { 
 }
 
 priv fn validate_endpoint(endpoint: str) -> bool fails { Client.Error } {
-    if endpoint.is_empty() || has_ctl(endpoint) {
-        fail invalid_cfg_err("endpoint URL must be non-empty without control characters")
+    if endpoint.contains("#") {
+        fail invalid_cfg_err("endpoint URL must not contain a fragment")
     }
-    let parsed = match try std.url.parse_view(endpoint) {
+    let parsed = match try http.parse_url(endpoint) {
         .Ok(u) => u,
         .Err(_) => fail invalid_cfg_err("invalid endpoint URL"),
     }
-    let is_http = std.text.eq_ignore_ascii_case(parsed.scheme, "http")
-    let is_https = std.text.eq_ignore_ascii_case(parsed.scheme, "https")
-    if (!is_http && !is_https) || parsed.host.is_empty() || parsed.host == "[]" {
-        fail invalid_cfg_err("endpoint URL must use http or https with a non-empty host")
-    }
-    if parsed.port is .Some(p) && p == 0 {
-        fail invalid_cfg_err("endpoint URL port must be in 1..=65535")
-    }
-    if !parsed.userinfo.is_empty() {
-        fail invalid_cfg_err("endpoint URL must not contain userinfo")
-    }
-    if parsed.fragment is .Some {
-        fail invalid_cfg_err("endpoint URL must not contain a fragment")
-    }
-    if (try http.parse_url(endpoint)) is .Err(_) {
-        fail invalid_cfg_err("invalid endpoint URL")
-    }
-    is_http && parsed.host == "127.0.0.1"
+    parsed.scheme is .Http && parsed.host == "127.0.0.1"
 }
 
 priv fn validate_client_header(name: str, value: str) fails { Client.Error } {
-    if !is_valid_token(name) {
-        fail invalid_cfg_err("header name must be a non-empty RFC 9110 token")
-    }
-    if has_ctl(value) {
-        fail invalid_cfg_err("header value for $name must not contain CR, LF, or control chars")
+    if has_ctl(value) || !http.is_valid_request_header(name, value) {
+        fail invalid_cfg_err("invalid or forbidden HTTP request header: $name")
     }
 }
 
 priv fn validate_bearer(token: str) fails { Client.Error } {
-    if token.is_empty() || has_ctl(token) {
-        fail invalid_cfg_err("bearer token must be non-empty without CR, LF, or control chars")
+    if token.is_empty() {
+        fail invalid_cfg_err("bearer token must not be empty")
+    }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= ' ' || b >= 0x7F {
+            fail invalid_cfg_err("bearer token must contain only visible ASCII bytes")
+        }
     }
 }
 
@@ -1374,7 +1406,11 @@ priv fn resolve_auth_header(bearer: Option<str>, headers: [Header]) -> Option<st
 }
 
 priv fn is_reserved_request_header(name: str) -> bool {
-    std.text.eq_ignore_ascii_case(name, "content-type")
+    std.text.eq_ignore_ascii_case(name, "host")
+        || std.text.eq_ignore_ascii_case(name, "content-length")
+        || std.text.eq_ignore_ascii_case(name, "transfer-encoding")
+        || std.text.eq_ignore_ascii_case(name, "connection")
+        || std.text.eq_ignore_ascii_case(name, "content-type")
         || std.text.eq_ignore_ascii_case(name, "accept")
         || std.text.eq_ignore_ascii_case(name, "mcp-protocol-version")
         || std.text.eq_ignore_ascii_case(name, "mcp-session-id")
@@ -1414,7 +1450,16 @@ priv fn non_retryable(move error: Client.Error) -> MappedError {
     MappedError { error, retryable: false }
 }
 
-priv fn map_http_client_error(err: http.ClientError) -> MappedError {
+priv fn force_may_have_run(move m: MappedError) -> MappedError {
+    let out = move m
+    out.error.inner.execution = .MayHaveRun
+    out
+}
+
+priv fn map_http_client_error(
+    mut c: Client,
+    err: http.ClientError,
+) -> MappedError needs { std.sys.Clock } {
     match err {
         .Request { kind, .. } => match kind {
             .InvalidUrl => non_retryable(invalid_cfg_err("invalid MCP endpoint URL")),
@@ -1434,17 +1479,22 @@ priv fn map_http_client_error(err: http.ClientError) -> MappedError {
                 error: transport_err("TCP connect failed", .NotStarted),
                 retryable: true,
             },
-            .Tls => non_retryable(transport_err("TLS handshake or transport error", .NotStarted)),
-            .Timeout { phase } => {
-                let exec: mcp.client.Execution = if phase is .Connect {
-                    .NotStarted
-                } else {
-                    .MayHaveRun
+            .Tls { kind: tls_kind, .. } => {
+                let exec: mcp.client.Execution = match tls_kind {
+                    .Protocol | .Closed => .MayHaveRun,
+                    .Disabled | .Handshake | .BadCert | .UnknownCa
+                    | .HostnameMismatch | .Expired => .NotStarted,
                 }
+                non_retryable(transport_err("TLS handshake or transport error", exec))
+            }
+            .Timeout { phase } => {
+                let is_connect = phase is .Connect
+                let exec: mcp.client.Execution = if is_connect { .NotStarted } else { .MayHaveRun }
                 MappedError {
-                    error: timeout_err("HTTP request timed out ($phase)", exec),
+                    error: transport_err("HTTP request timed out ($phase)", exec),
                     retryable: true,
-                    is_timeout: true,
+                    // Connect timeouts never reached the server; do not trigger probe fallback.
+                    is_timeout: !is_connect,
                 }
             }
             .Cancelled => non_retryable(wrap_err(mcp.client.Error {
@@ -1461,7 +1511,7 @@ priv fn map_http_client_error(err: http.ClientError) -> MappedError {
                 retryable: true,
             },
         },
-        .Response { status, headers, kind, .. } => match kind {
+        .Response { status, headers, body, kind, .. } => match kind {
             .BodyTooLarge => non_retryable(wrap_err(mcp.client.Error {
                 kind: .LimitExceeded,
                 execution: .MayHaveRun,
@@ -1471,23 +1521,7 @@ priv fn map_http_client_error(err: http.ClientError) -> MappedError {
                 "malformed HTTP response",
                 .MayHaveRun,
             )),
-            .Status => {
-                if status == 401 {
-                    return non_retryable(auth_error(status, .Auth, headers))
-                }
-                if status == 403 {
-                    return non_retryable(auth_error(status, .Forbidden, headers))
-                }
-                let retryable = is_retryable_http_status(status)
-                MappedError {
-                    error: wrap_err(mcp.client.Error {
-                        kind: .Http { status, kind: .Other },
-                        execution: .MayHaveRun,
-                        message: "HTTP $status",
-                    }),
-                    retryable,
-                }
-            }
+            .Status => map_http_status(mut c, status, headers, body.view_of()),
         },
     }
 }
@@ -1521,6 +1555,17 @@ priv fn map_http_status(
     if !retryable && !body.is_empty() {
         if (try jsonrpc.parse_response_bytes(body)) is .Ok(resp) {
             if resp.outcome is .Error { error } {
+                if error.code == mcp.client.ERROR_UNSUPPORTED_PROTOCOL_VERSION {
+                    if mcp.client.classify_http_probe(status, body)
+                        is .VersionMismatch { supported }
+                    {
+                        return non_retryable(wrap_err(mcp.client.Error {
+                            kind: .VersionMismatch { supported },
+                            execution: .NotStarted,
+                            message: error.message,
+                        }))
+                    }
+                }
                 return non_retryable(wrap_err(mcp.client.Error {
                     kind: .Protocol { code: error.code, data: error.data },
                     execution: .MayHaveRun,
@@ -1580,6 +1625,7 @@ priv fn parse_retry_after_header(
 
 priv fn sleep_for_retry(
     policy: mcp.client.RetryPolicy,
+    max_retry_delay: std.time.Duration,
     attempt: u64,
     retry_after: Option<std.time.Duration>,
     deadline_ns: Option<u64>,
@@ -1587,8 +1633,15 @@ priv fn sleep_for_retry(
     if attempt >= policy.max_retries {
         return false
     }
+    let max_delay_ns = if max_retry_delay.ns <= 0 { 0u64 } else { max_retry_delay.ns.to_u64() }
     let delay_ns = match retry_after {
-        .Some(ra) => if ra.ns <= 0 { 0u64 } else { ra.ns.to_u64() },
+        .Some(ra) => {
+            let ra_ns = if ra.ns <= 0 { 0u64 } else { ra.ns.to_u64() }
+            if ra_ns > max_delay_ns {
+                return false
+            }
+            ra_ns
+        }
         .None => {
             let base = if policy.initial_backoff.ns <= 0 {
                 0u64
@@ -1600,7 +1653,7 @@ priv fn sleep_for_retry(
             for _ in 0..attempt {
                 cur = cur.saturating_mul(factor)
             }
-            cur
+            std.num.min<u64>(cur, max_delay_ns)
         }
     }
     let now_ns = std.sys.Clock.now()
@@ -1669,11 +1722,16 @@ priv fn wrap_err(move inner: mcp.client.Error) -> Client.Error {
     Client.Error { inner }
 }
 
-priv fn with_fallback(move orig: Client.Error, move fb: mcp.client.Error) -> Client.Error {
+priv fn with_fallback(move orig: Client.Error, move fb: Client.Error) -> Client.Error {
+    let www_auth = if orig.www_authenticate is .Some {
+        orig.www_authenticate
+    } else {
+        fb.www_authenticate
+    }
     Client.Error {
         inner: orig.inner,
-        www_authenticate: orig.www_authenticate,
-        fallback_error: .Some(fb),
+        www_authenticate: www_auth,
+        fallback_error: .Some(fb.inner),
     }
 }
 
@@ -1686,9 +1744,5 @@ priv fn invalid_msg_err(move message: str, execution: mcp.client.Execution) -> C
 }
 
 priv fn transport_err(move message: str, execution: mcp.client.Execution) -> Client.Error {
-    wrap_err(mcp.client.Error { kind: .Transport, execution, message })
-}
-
-priv fn timeout_err(move message: str, execution: mcp.client.Execution) -> Client.Error {
     wrap_err(mcp.client.Error { kind: .Transport, execution, message })
 }
