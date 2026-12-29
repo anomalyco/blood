@@ -50,16 +50,23 @@ public). It sits alongside complementary checks:
 - **Exported entry points:** built with `blood build --release --symbols --export-rt`, keeping
   every `@export("ct_*")` C-ABI wrapper and runtime symbol without `--cdylib`'s `_setjmp`
   firewall. BINSEC loads the PIE ELF at fixed base `0x0`, matching `nm`/`objdump` addresses.
-- **TLS & PLT boundaries:** `blood-binsec` checks the ELF x86-64 Variant II `PT_TLS` layout from
-  `readelf -lW` (requiring power-of-two alignment and zero alignment residue), zeroes `.tbss`,
+- **TLS, PLT & GOT boundaries:** `blood-binsec` checks the ELF x86-64 Variant II `PT_TLS` layout
+  from `readelf -lW` (requiring power-of-two alignment and zero alignment residue), zeroes `.tbss`,
   loads `.rodata` from file when present (so curve descriptors and round-constant tables stay
-  concrete), and
-  copies `.tdata` below `fs_base` (`0x20000000`). Secondary PLT layouts (`.plt.sec`, `.plt.got`)
-  are rejected. If LLVM emits PLT calls to `memcpy`, `memset`, or `memmove`, `blood-binsec` models
-  their memory effects with exact byte loops (it does not analyze glibc's implementation or timing).
-  Every `__blood_trap_*`/`__blood_panic`/`__blood_abort`/`__blood_arena_alloc` symbol in `.symtab`
-  and every other `.plt` entry (allocators, `bcmp`/`memcmp`, I/O) is marked `abort at` so traps,
-  hidden allocations, or unexpected libc calls fail closed.
+  concrete), and copies `.tdata` below `fs_base` (`0x20000000`). Secondary PLT layouts (`.plt.sec`,
+  `.plt.got`, which non-`ld.lld` linkers can emit when PLT and GOT references mix) are rejected.
+  `objdump -d -j .plt` runs only when `.plt` is present, and `readelf -rW` reads `.rela.dyn`
+  `R_X86_64_GLOB_DAT` entries when `.rela.dyn` is present (covering 64-bit Linux `nonlazybind`
+  GOT-indirect calls). Calls to `memcpy`, `memset`, or `memmove` via `.plt` or undefined
+  `R_X86_64_GLOB_DAT` slots are modeled with exact byte loops (reusing the `.plt` stub address when
+  present, or a synthetic sentinel in `0x30000000..0x31000000` verified disjoint from `PT_LOAD`;
+  glibc's implementation and timing are not analyzed). Defined `R_X86_64_GLOB_DAT` entries (nonzero
+  symbol value) resolve to their in-binary address at PIE base `0x0`. Every
+  `__blood_trap_*`/`__blood_panic`/`__blood_abort`/`__blood_arena_alloc` symbol in `.symtab`, every
+  other `.plt` entry, and every other undefined `R_X86_64_GLOB_DAT` slot (mapped to a distinct
+  sentinel in `0x30000000..0x31000000`, so external data globals and weak-undefined null checks are
+  not modeled) is marked `abort at` so traps, hidden allocations, or unexpected libc calls fail
+  closed.
 - **Fail-closed parsing:** `blood-binsec` checks `binsec`'s exit status (with a wall-clock guard),
   rejects fatal diagnostics, enforces unique TOML sections/keys and unique summary lines per
   enabled check kind, reconciles path totals (`instructions >= 1`, `unique_insts >= 1`,
