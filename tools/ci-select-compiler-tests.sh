@@ -609,6 +609,9 @@ while IFS= read -r f; do
       ;;
     std/sys/process.blood) pick "std/sys_host_tests.blood" ;;
     std/sys/process/spawn.blood) pick "std/rt/args_tests.blood" ;;
+    std/compress/zstd/encode.blood|std/compress/zstd/encode/*|std/compress/zstd/lib.blood)
+      pick "std/compress/zstd_options_tests.blood"
+      ;;
     std/json/schema.blood) pick "std/json/derive_runtime_tests.blood" ;;
     std/sim/net.blood) pick "std/sim/net_edge_tests.blood" ;;
     std/meta.blood) pick "compiler/eval/derive_meta_tests.blood"; pick "compiler/eval/reflect_tests.blood" ;;

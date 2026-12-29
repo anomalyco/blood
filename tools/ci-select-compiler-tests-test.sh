@@ -4079,6 +4079,10 @@ put_file r55 std/json/derive_runtime_tests.blood 'test "dr" {}'
 put_file r55 std/sim/net.blood 'fn sn() -> u32 { 1 }'
 put_file r55 std/sim/net_tests.blood 'test "sn" {}'
 put_file r55 std/sim/net_edge_tests.blood 'test "se" {}'
+put_file r55 std/compress/zstd/encode.blood 'fn ze() -> u32 { 1 }'
+put_file r55 std/compress/zstd/lib.blood 'fn zl() -> u32 { 1 }'
+put_file r55 std/compress/zstd_tests.blood 'test "zt" {}'
+put_file r55 std/compress/zstd_options_tests.blood 'test "zo" {}'
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 1 }'
 put_file r55 std/rt/buf_tests.blood 'test "rb" {}'
 put_file r55 std/rt/io_tests.blood 'test "io" {}'
@@ -4192,6 +4196,20 @@ commit_all r55 edit-std-sim-net
 check_select r55 "std/sim/net.blood selects net_tests and net_edge_tests" HEAD~1 HEAD 0 <<'EOF'
 std/sim/net_edge_tests.blood
 std/sim/net_tests.blood
+EOF
+
+put_file r55 std/compress/zstd/encode.blood 'fn ze() -> u32 { 2 }'
+commit_all r55 "edit zstd encode"
+check_select r55 "std/compress/zstd/encode.blood selects zstd_tests and zstd_options_tests" HEAD~1 HEAD 0 <<'EOF'
+std/compress/zstd_options_tests.blood
+std/compress/zstd_tests.blood
+EOF
+
+put_file r55 std/compress/zstd/lib.blood 'fn zl() -> u32 { 2 }'
+commit_all r55 "edit zstd lib"
+check_select r55 "std/compress/zstd/lib.blood selects zstd_tests and zstd_options_tests" HEAD~1 HEAD 0 <<'EOF'
+std/compress/zstd_options_tests.blood
+std/compress/zstd_tests.blood
 EOF
 
 put_file r55 std/rt/buf.blood 'fn rb() -> u32 { 2 }'
