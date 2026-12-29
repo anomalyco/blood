@@ -2480,7 +2480,7 @@ function Invoke-BloodInstall {
             $resolvedVersion = $bannerVersion
         }
 
-        # 4b. Preflight optional share\blood\{skill,migrations} destinations against prior manifest ownership.
+        # 4b. Preflight optional share\blood\{skill,migrations,guide} destinations against prior manifest ownership.
         #     Refuse to overwrite an existing unmanaged path before any mutation.
         $priorOwnedDirSet = New-Object 'System.Collections.Generic.HashSet[string]'([System.StringComparer]::OrdinalIgnoreCase)
         foreach ($pod in $priorOwnedDirs) {
@@ -2606,7 +2606,7 @@ function Invoke-BloodInstall {
                 $ownedFiles.Add($rf.Name)
             }
 
-            # 6e. Swap optional share\blood\{skill,migrations} directories when present in the staged archive
+            # 6e. Swap optional share\blood\{skill,migrations,guide} directories when present in the staged archive
             $swapPhase = "share-blood-extras"
             foreach ($extraName in @("skill", "migrations", "guide")) {
                 $stagedExtra = Join-Path $payloadRoot "share\blood\$extraName"
