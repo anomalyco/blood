@@ -17,7 +17,8 @@ root=$(CDPATH= cd "$here/.." && pwd) || exit 2
 seed_pr=$root/.github/release/compiler-seed-pr.sh
 rel_lib=$root/.github/release/lib.sh
 rel_plan=$root/.github/release/compiler-plan.sh
-for f in "$stage" "$root/README.md" "$root/skills/blood/SKILL.md" "$seed_pr" "$rel_lib" "$rel_plan"; do
+win_wf=$root/.github/workflows/windows.yml
+for f in "$stage" "$root/README.md" "$root/skills/blood/SKILL.md" "$seed_pr" "$rel_lib" "$rel_plan" "$win_wf"; do
     [ -f "$f" ] || {
         printf 'stage-compiler-share-test: no %s\n' "$f" >&2
         exit 2
@@ -41,6 +42,7 @@ cleanup() {
     trap - EXIT
     [ -z "${mac_scratch:-}" ] || rm -rf -- "$mac_scratch"
     [ -z "${darwin_tmp_scratch:-}" ] || rm -rf -- "$darwin_tmp_scratch"
+    [ ! -d "$work" ] || chmod -R u+rwx -- "$work" 2>/dev/null || true
     rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -869,10 +871,12 @@ run_bad "--stage refuses --share-out whose guide subdir aliases a source ancesto
     --share-out "$bind_anc_phys" --readme-out "$work/guide-alias/README.md"
 assert_ok "bind-mount ancestor error names overlap" grep -qF "overlapping source directory" "$last_err"
 assert_ok "bind-mount ancestor guide/keep.md survives refusal" test -f "$bind_anc_phys/guide/keep.md"
+bind_docs_dev=$("$real_stat" -c '%d' -- "$bind_docs_phys" 2>/dev/null || "$real_stat" -f '%d' -- "$bind_docs_phys") || exit 2
 run_bad "--stage fails closed when stat reports zero inode" env PATH="$work/stat-shim:$PATH" \
-    REAL_STAT="$real_stat" STAT_FAKE_ID=1:0 ALIAS_FROM="$bind_docs_phys/guide" \
+    REAL_STAT="$real_stat" STAT_FAKE_ID="$bind_docs_dev:0" ALIAS_FROM="$bind_docs_phys/guide" \
     sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
     --share-out "$bind_docs_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "zero-inode error names staged directory inspection" grep -qF "cannot inspect staged directory" "$last_err"
 assert_ok "zero-inode refusal preserves guide/keep.md" test -f "$bind_docs_phys/guide/keep.md"
 mkdir -p "$work/bind-desc/guide/old" "$work/bind-refs" "$work/guide-sym-target" "$work/guide-sym-share" || exit 2
 printf '# Desc keep\n' > "$work/bind-desc/guide/old/keep.md" || exit 2
@@ -900,10 +904,12 @@ run_bad "--stage refuses cross-filesystem mount below guide" env PATH="$work/sta
     --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
 assert_ok "cross-fs error names filesystem boundary" grep -qF "crossing filesystem boundary" "$last_err"
 assert_ok "cross-fs sentinel survives refusal" test -f "$bind_desc_phys/guide/old/keep.md"
+bind_desc_dev=$("$real_stat" -c '%d' -- "$bind_desc_phys" 2>/dev/null || "$real_stat" -f '%d' -- "$bind_desc_phys") || exit 2
 run_bad "--stage fails closed on zero inode below guide" env PATH="$work/stat-shim:$PATH" \
-    REAL_STAT="$real_stat" STAT_FAKE_ID=1:0 ALIAS_FROM="$bind_desc_phys/guide/old" \
+    REAL_STAT="$real_stat" STAT_FAKE_ID="$bind_desc_dev:0" ALIAS_FROM="$bind_desc_phys/guide/old" \
     sh "$stage" --stage --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
     --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
+assert_ok "descendant zero-inode error names staged directory inspection" grep -qF "cannot inspect staged directory" "$last_err"
 assert_ok "descendant zero-inode refusal preserves sentinel" test -f "$bind_desc_phys/guide/old/keep.md"
 nl_dir=$(printf '%s/guide/a\nb' "$bind_desc_phys")
 if mkdir "$nl_dir" 2>/dev/null; then
@@ -922,7 +928,9 @@ if [ "$(id -u)" -ne 0 ]; then
         run_bad "--stage fails closed on unreadable subdir below guide" sh "$stage" --stage \
             --root "$r_guide" --version 9.8.7 --bdev "$bdev" \
             --share-out "$bind_desc_phys" --readme-out "$work/guide-alias/README.md"
-        chmod 0755 "$bind_desc_phys/guide/old" || exit 2
+        if [ -e "$bind_desc_phys/guide/old" ]; then
+            chmod 0755 "$bind_desc_phys/guide/old" || exit 2
+        fi
         assert_ok "unreadable subdir sentinel survives refusal" test -f "$bind_desc_phys/guide/old/keep.md"
     else
         chmod 0755 "$bind_desc_phys/guide/old" || exit 2
@@ -3042,9 +3050,10 @@ else
 fi
 
 # Keep the Windows cold-bootstrap baseline CPU pin and strict release-check gate wired.
-win_wf=$here/../.github/workflows/windows.yml
 if [ ! -f "$win_wf" ]; then
-    printf 'skip  .github/workflows/windows.yml is absent (Windows release CPU baseline control skipped)\n'
+    total=$((total + 1))
+    fail=$((fail + 1))
+    printf 'FAIL  .github/workflows/windows.yml is absent\n'
 else
     if awk '
         /^[[:space:]]*#/ { next }
