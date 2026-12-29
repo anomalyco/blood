@@ -219,10 +219,10 @@ are tracked separately (alongside `fault_eio_or_enospc`).
 oracle (`acid.sh`, driving the pure-Blood `bsqlite.acid` package in
 `oracle/acid/` inside a disposable workspace like `dst_pkg` and `fuzz_pkg`),
 the WAL/query oracle scripts (`gen_oracle.sh`, `oracle.sh`, `wal_oracle.sh`),
-and the ACID benchmark/sync scripts (`bench_acid_fetch.sh`, `bench_acid_gen.sh`,
-`bench_acid.sh`, `sync.sh`; see [oracle/bench_acid_README.md](oracle/bench_acid_README.md)).
-`acid.sh`, `bench_acid_fetch.sh`, `bench_acid_gen.sh`, `bench_acid.sh`, and
-`sync.sh` read the pinned SQLite release (version, amalgamation name, SHA-256,
+and the pinned SQLite fetcher and Linux sync-count check (`bench_acid_fetch.sh`,
+`sync.sh`; see [oracle/bench_acid_README.md](oracle/bench_acid_README.md)).
+`acid.sh`, `bench_acid_fetch.sh`, and `sync.sh` read the pinned SQLite
+release (version, amalgamation name, SHA-256,
 `sqlite3.c` SHA3-256, and source ID) from `oracle/sqlite.pin`;
 `gen_oracle.sh`, `oracle.sh`, and `wal_oracle.sh` invoke `sqlite3` from `PATH`.
 
