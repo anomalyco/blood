@@ -6,7 +6,7 @@ public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
 
 > **Status: Beta (SEP-3415).** Requires MCP protocol revision `2026-07-28` or later (relies on
 > `server/discover`, per-request client capabilities, and `subscriptions/listen`). Webhook HMAC
-> helpers build on `std.crypto`, which is unaudited.
+> helpers require `needs { crypto.Crypto }` (`crypto.hmac.sha256`); callers provide a backend layer at the root.
 
 ## What is included
 
