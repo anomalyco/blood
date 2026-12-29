@@ -282,7 +282,7 @@ trap 'exit 143' TERM
 # --no-renames: a rename is a deletion plus an addition, so both names' siblings are looked up.
 # core.quotePath quotes any path with a control or non-ASCII byte, which the charset check refuses.
 set -- compiler std pkg/verify pkg/tls pkg/http/tls \
-  pkg/ui
+  pkg/ui pkg/pty/cli_bash_complete_tests.blood
 git -c core.quotePath=true diff --name-only --no-renames "$from" "$head" -- "$@" > "$tmp/changed"
 git -c core.quotePath=true diff --name-only --no-renames "$from" "$head" > "$tmp/all_changed"
 git -c core.quotePath=true ls-tree -r --name-only "$head" -- "$@" > "$tmp/tree"
@@ -1049,6 +1049,9 @@ while IFS= read -r cf; do
       ;;
     std/rt/sync.blood)
       pick "std/rt/inj_grow_tests.blood"
+      ;;
+    std/cli/complete.blood|std/cli/complete/bash.blood)
+      pick "pkg/pty/cli_bash_complete_tests.blood"
       ;;
     compiler/llvm/llvm_unit_rt.blood)
       pick "compiler/llvm/llvm_preamble_tests.blood"
