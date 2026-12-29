@@ -71,6 +71,22 @@ priv fn proof_fail(direct: bool, root: u32) -> ProofOutcome {
     if direct { .Refuted } else { .Suspect(root) }
 }
 
+/// Maximum `wave.suspect_reads` hops followed by `check_replay_hint` before falling back to the
+/// ordinary LIFO proof walk.
+priv const SUSPECT_HINT_MAX_HOPS: u64 = 8u64
+
+/// Advisory observation ordinal recorded for a reader on a `.Selection` wave. Membership in the
+/// reader's `memo.reads` is checked at most twice per product per wave (once for `Pending`, once
+/// for `ChangedPending`), keeping total scan work linear in the graph.
+@derive(Copy, Eq)
+priv enum SuspectHint {
+    Pending(u32)
+    Verified(u32)
+    ChangedPending(u32)
+    ChangedVerified(u32)
+    Ignored
+}
+
 pub struct Wave {
     priv planner: PlannerTrace = PlannerTrace {}
     // Buffers the read-proof walk reuses across calls instead of reallocating per proof.
@@ -84,9 +100,9 @@ pub struct Wave {
     // can be served straight from an earlier read trace.
     affected: Set<blood_core.Product> = Set.new()
     // Advisory observation ordinal that marked or invalidated a reader on a `.Selection` wave.
-    // `do_replay_claim` checks it first (only when present in `memo.reads`) to avoid walking
-    // clean reads before hitting a suspect or refuted edge; it never proves `.Held`.
-    priv suspect_reads: Map<blood_core.Product, u32> = Map.new()
+    // `check_replay_hint` follows at most `SUSPECT_HINT_MAX_HOPS` verified links without opening
+    // provider read lists; it never proves `.Held`.
+    priv suspect_reads: Map<blood_core.Product, SuspectHint> = Map.new()
     programs: Vec<Vec<compiler.BirFunctionEntry>> = []
     decoded_programs: DecodedProgramStore = DecodedProgramStore {}
     shared_front: SharedFrontCache = SharedFrontCache {}
@@ -1552,6 +1568,7 @@ priv fn store_ticket(mut cache: Cache, mut wave: Wave, probe: blood_core.Probe, 
         replace_memo_of(mut cache, task, probe.product, .Some(move memo))?
         cache.stats.prof.lap(PROF_STORE, t2)
         if cache.parent is .None || wave.publication is .ReadOnly { return }
+        if wave.selection { let _ = wave.suspect_reads.remove(probe.product) }
         for (facet, seen) in changes.changed {
             let node = Node.Output { task: task.to_u32(), facet, seen }
             let found: Vec<u64> = []
@@ -1561,10 +1578,7 @@ priv fn store_ticket(mut cache: Cache, mut wave: Wave, probe: blood_core.Probe, 
                 let reader = found[idx]
                 if reader == task { continue }
                 let rp = task_product(mut cache, reader)?
-                if wave.selection {
-                    let ref = if idx < obs.local_end { obs.local } else { obs.foreign }
-                    if ref != 0 { wave.suspect_reads.insert(rp, ref) }
-                }
+                if wave.selection { record_changed_hint(mut wave, rp, reader_obs_at(obs, idx)) }
                 wake_task(mut wave, rp)
             }
         }
@@ -2761,14 +2775,19 @@ priv fn do_replay_claim(mut cache: Cache, mut wave: Wave, product: blood_core.Pr
                         .Refuted => return (false, .Refuted)
                     }
                 }
-                if wave.suspect_reads.get_cloned(product) is .Some(hint) &&
-                    prior != .Suspect(hint) &&
-                    memo_has_read(cache.rows[at].memos[i].reads.view_of(), hint)
-                {
-                    match check_replay_suspect(mut cache, mut wave, product, rank, hint)? {
-                        .Held => ()
-                        .Suspect(_) => return (false, .Suspect(hint))
-                        .Refuted => return (false, .Refuted)
+                if wave.selection {
+                    let hint_read = verified_suspect_hint(
+                        mut wave, product, cache.rows[at].memos[i].reads,
+                    )
+                    if hint_read is .Some(hint) && prior != .Suspect(hint) {
+                        match check_replay_hint(mut cache, mut wave, rank, hint)? {
+                            .Some(.Refuted) => return (false, .Refuted)
+                            // Keep `.Unknown` instead of latching `.Suspect(hint)` so a later
+                            // wakeup cannot run unbounded `check_replay_suspect` on a wide shared
+                            // provider; `wave.suspect_reads` retains `hint` for the next probe.
+                            .Some(.Suspect(_)) => return (false, .Unknown)
+                            _ => ()
+                        }
                     }
                 }
             }
@@ -3132,9 +3151,91 @@ priv fn mark_readers(
     }
 }
 
-priv fn memo_has_read(reads: [u32], target: u32) -> bool {
-    for r in reads { if r == target { return true } }
-    false
+priv fn record_changed_hint(mut wave: Wave, reader: blood_core.Product, ref: u32) {
+    if ref == 0 { return }
+    match wave.suspect_reads.get_cloned(reader) {
+        .Some(.ChangedVerified(_)) | .Some(.Ignored) => ()
+        _ => wave.suspect_reads.insert(reader, .ChangedPending(ref))
+    }
+}
+
+/// Return `product`'s hint ordinal once confirmed in `reads`, scanning `reads` at most twice/wave.
+priv fn verified_suspect_hint(
+    mut wave: Wave, product: blood_core.Product, reads: Vec<u32>,
+) -> Option<u32> {
+    let (r, promoted) = match wave.suspect_reads.get_cloned(product) {
+        .Some(.Verified(r)) | .Some(.ChangedVerified(r)) => return .Some(r)
+        .Some(.Pending(r)) => (r, SuspectHint.Verified(r))
+        .Some(.ChangedPending(r)) => (r, SuspectHint.ChangedVerified(r))
+        .Some(.Ignored) | .None => return .None
+    }
+    if !reads.contains(r) { wave.suspect_reads.insert(product, .Ignored); return .None }
+    wave.suspect_reads.insert(product, promoted)
+    .Some(r)
+}
+
+/// Follow `hint` along `wave.suspect_reads` for at most `SUSPECT_HINT_MAX_HOPS` single-edge steps
+/// without enqueueing provider read lists or mutating proof caches. `.None` falls back to LIFO.
+priv fn check_replay_hint(
+    mut cache: Cache, mut wave: Wave, rank: u32, hint: u32,
+) -> Option<ProofOutcome> needs { std.sys.Fs } fails { CacheFault } {
+    if hint == 0 || hint == cache.library || wave.held.contains(hint) { return .None }
+    let start = std.rt.monotonic_ns()
+    let out: Option<ProofOutcome> = try {
+        let cut = clean_prefix(mut cache, mut wave)?
+        if rank != 0 && rank < cut { Option.None } else {
+            walk_replay_hint(mut cache, mut wave, cut, hint)?
+        }
+    } catch {
+        fault => { cache.stats.proof_ns += std.rt.monotonic_ns() - start; fail fault }
+    }
+    cache.stats.proof_ns += std.rt.monotonic_ns() - start
+    out
+}
+
+priv fn walk_replay_hint(
+    mut cache: Cache, mut wave: Wave, cut: u32, hint: u32,
+) -> Option<ProofOutcome> needs { std.sys.Fs } fails { CacheFault } {
+    let cur = hint
+    let direct = true
+    for _ in 0..SUSPECT_HINT_MAX_HOPS {
+        if cur == 0 || cur == cache.library || wave.held.contains(cur) { return .None }
+        cache.stats.work.proof_reads += 1
+        match cache.ordinals.observation(cur)? {
+            .Library(_) => return .Some(proof_fail(direct, hint))
+            .Input(key) => {
+                if wave.changed.contains(key) { return .Some(proof_fail(direct, hint)) }
+                return .None
+            }
+            .Output { task, facet, seen: expected } => {
+                let p = task_product(mut cache, task.to_u64())?
+                if wave.computed.get_view(p) is .Some(outs) {
+                    let refused = wave.produced.contains(p) && outputs_refused(outs.view_of())
+                    let seen = settled_output_presence(wave, p, outs.view_of(), facet)
+                    let bad = refused || seen != expected
+                    return if bad { .Some(proof_fail(direct, hint)) } else { .None }
+                }
+                if selection_clean(wave, p) || wave.verified_clean.contains(p) { return .None }
+                if cache.seed is .Some(_) && seed_phase_stale(cache, p.phase) {
+                    return .Some(.Suspect(hint))
+                }
+                let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
+                let .Some((pat, pi)) = read_memo_slot(mut cache, probe)? else {
+                    return .Some(.Suspect(hint))
+                }
+                let memo = cache.rows[pat].memos[pi]
+                if memo.reads.len() == 0 || memo.outputs.len() == 0 ||
+                    memo_presence(memo, facet) != expected { return .Some(.Suspect(hint)) }
+                if memo.rank != 0 && memo.rank < cut && memo.peers.len() == 0 { return .None }
+                let .Some(next) = verified_suspect_hint(mut wave, p, memo.reads) else {
+                    return .None
+                }
+                cur = next
+                direct = false
+            }
+        }
+    }
+    .None
 }
 
 /// Append unseen readers of `node` into `todo` and, on `.Selection` waves, remember the first
@@ -3150,10 +3251,10 @@ priv fn mark_site_readers(
     let obs = readers_into_obs(mut cache, node, mut scan, mut todo)?
     if !wave.selection { return }
     for idx in start..todo.len() {
-        let ref = if idx < obs.local_end { obs.local } else { obs.foreign }
+        let ref = reader_obs_at(obs, idx)
         if ref == 0 { continue }
         let reader = task_product(mut cache, todo[idx])?
-        let _ = wave.suspect_reads.ensure(reader, ref)
+        let _ = wave.suspect_reads.ensure(reader, .Pending(ref))
     }
 }
 
