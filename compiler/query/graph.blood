@@ -374,6 +374,33 @@ fn ObsTables.evict(mut t: ObsTables, provider: blood_core.Product, facets: [bloo
 @inline(always)
 priv fn obs_bucket_side(ids: BucketIds, semantic: bool) -> u32 { if semantic { ids.semantic } else { ids.name } }
 
+/// Ensure a slot for `key` in `obs.buckets`, returning `(idx, prev, fresh)` so a caller rolling
+/// back a failed resolve removes `key` only when this call inserted it.
+@inline(always)
+priv fn obs_bucket_slot(mut obs: ObsTables, key: BucketObs) -> (u64, BucketIds, bool) {
+    let prev_len = obs.buckets.len()
+    let idx = obs.buckets.ensure(key, BucketIds {})
+    let fresh = idx == prev_len
+    let prev = if fresh { BucketIds {} } else { obs.buckets.values_view()[idx] }
+    (idx, prev, fresh)
+}
+
+/// Write `id` into the selected side of `obs.buckets[idx]`, preserving the other side of `prev`,
+/// and append the combined pair to `obs.delta_buckets` when delta tracking is enabled.
+@inline(always)
+priv fn obs_bucket_store(
+    mut obs: ObsTables, key: BucketObs, idx: u64, prev: BucketIds, semantic: bool, id: u32,
+) {
+    let updated = if semantic {
+        BucketIds { name: prev.name, semantic: id }
+    } else {
+        BucketIds { name: id, semantic: prev.semantic }
+    }
+    let vals = obs.buckets.values_view_mut()
+    vals[idx] = updated
+    if obs.track_delta { obs.delta_buckets.push((key, updated)) }
+}
+
 /// Resolve a foreign canonical `.Candidates` / `.Bucket` read against `obs.buckets`. The caller
 /// has already verified `cache.library == 0`, so `high_read` is always false and `observe_read`
 /// never returns `0`.
@@ -382,23 +409,18 @@ priv fn observe_bucket_tabled(
     product: blood_core.Product, read: blood_core.Read, mut last: Option<LastTask>,
     key: BucketObs, semantic: bool
 ) -> u32 needs { std.sys.Fs } fails { CacheFault } {
-    let prev_len = obs.buckets.len()
-    let idx = obs.buckets.ensure(key, BucketIds {})
-    let prev = if idx < prev_len { obs.buckets.values_view()[idx] } else { BucketIds {} }
+    let (idx, prev, fresh) = obs_bucket_slot(mut obs, key)
     let existing = obs_bucket_side(prev, semantic)
     if existing != 0u32 { return existing }
     let id = try {
         observe_read(mut cache.ordinals, product, read, mut last, true)?
     } catch {
         fault => {
-            if idx == prev_len { let _ = obs.buckets.remove(key) }
+            if fresh { let _ = obs.buckets.remove(key) }
             fail fault
         }
     }
-    let updated = if semantic { BucketIds { name: prev.name, semantic: id } } else { BucketIds { name: id, semantic: prev.semantic } }
-    let vals = obs.buckets.values_view_mut()
-    vals[idx] = updated
-    if obs.track_delta { obs.delta_buckets.push((key, updated)) }
+    obs_bucket_store(mut obs, key, idx, prev, semantic, id)
     id
 }
 
@@ -461,6 +483,80 @@ priv fn observe_tabled(mut cache: Cache, mut obs: ObsTables, library_task: bool,
             if obs.track_delta { obs.delta_ins.push((at, id)) }
             id
         }
+    }
+}
+
+/// Record a reverse mapping for an already-resolved `.Observation` ordinal in a sealed interner
+/// frame (`ref <= ix.prefix`), so later `observe_read` calls that bypass `ObsTables` (untabled
+/// `.Candidates`/`.Environment` under a mounted library, or lifted `.Selection` `.Link` hints) hit
+/// `to_ord` without loading and unpacking on-disk hint pages.
+priv fn remember_sealed_obs(mut ix: OrdinalInterner, subj: InternSubject, ref: u32) {
+    if ref != 0 && ref <= ix.prefix && subj is .Observation { .. } {
+        let _ = ix.to_ord.ensure(subj, ref)
+    }
+}
+
+/// Seed a live, already-resolved, uncertified prior `.Output` observation into `obs.outs`, leaving
+/// any existing slot untouched (preserving `id == 0` high-read sentinels and newer digests).
+priv fn seed_prior_output_obs(
+    mut obs: ObsTables, key: blood_core.OutputKey,
+    foreign: bool, seen: blood_core.Presence, ref: u32,
+) {
+    if ref == 0 { return }
+    let obs_key = OutObs { key, foreign }
+    let hit = ObsHit { seen, id: ref }
+    let prev_len = obs.outs.len()
+    if obs.outs.ensure(obs_key, hit) == prev_len && obs.track_delta {
+        obs.delta_outs.push((obs_key, hit))
+    }
+}
+
+/// Seed a live, already-resolved prior `.Input` observation into the same table `observe_tabled`
+/// probes (`obs.buckets` or `obs.ins`), or into `cache.ordinals.to_ord` when `input_tabled` is
+/// false or when a lifted `.Binding` is kept by `.Selection` `.Link` compaction. Leaves existing
+/// slots untouched and never bypasses `high_read` or `.Guard` interning during compaction.
+priv fn seed_prior_input_obs(
+    mut cache: Cache, mut obs: ObsTables,
+    key: blood_core.InputKey, foreign: bool, ref: u32,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if ref == 0 { return }
+    if !input_tabled(cache.library != 0, key) {
+        remember_sealed_obs(mut cache.ordinals, .Observation { node: .Input(key), foreign }, ref)
+        return
+    }
+    if foreign && key.kind is .Candidates && key.subject is .Bucket(digest) {
+        let arg_kind = obs_bucket_arg_kind(key.argument)
+        if arg_kind != 0u8 {
+            let bkey = BucketObs { digest }
+            let semantic = arg_kind == 2u8
+            let (idx, prev, _) = obs_bucket_slot(mut obs, bkey)
+            if obs_bucket_side(prev, semantic) == 0u32 {
+                obs_bucket_store(mut obs, bkey, idx, prev, semantic, ref)
+            }
+            return
+        }
+    }
+    let at = InObs { key, foreign }
+    // A tabled `0` marks a high read from an earlier non-`.Link` compaction; still record a
+    // lifted `.Binding` in `to_ord` so `.Selection` `.Link` compaction skips the hint page.
+    let is_high = match obs.ins.get_cloned(at) {
+        .Some(id) => {
+            if id != 0u32 { return }
+            true
+        }
+        .None => high_read(mut cache, false, .Input(key))?
+    }
+    if is_high {
+        if obs.selection && !cache.certifying && key.kind is .Binding {
+            remember_sealed_obs(
+                mut cache.ordinals, .Observation { node: .Input(key), foreign }, ref,
+            )
+        }
+        return
+    }
+    let prev_len = obs.ins.len()
+    if obs.ins.ensure(at, ref) == prev_len && obs.track_delta {
+        obs.delta_ins.push((at, ref))
     }
 }
 
@@ -626,6 +722,7 @@ priv fn dedup_todo(reads: [blood_core.Read], mut todo: Vec<u32>, mut counts: Vec
 /// multiplicity after worker-side deduplication of non-canonical duplicate misses.
 struct ObsPre {
     on: bool = false
+    selection: bool = false
     epoch: u64 = 0
     count: u64 = 0
     ids: Vec<u32> = []
@@ -929,7 +1026,7 @@ priv fn obs_pre_with(t: ObsTables, delta: ObsDelta, product: blood_core.Product,
     if !t.on || reads.len() > std.u32.MAX.to_u64() { return ObsPre {} }
     if t.selection && may_retain_operands(product) { return ObsPre {} }
     let n = reads.len()
-    if n == 0 { return ObsPre { on: true, epoch: t.epoch, count: 0 } }
+    if n == 0 { return ObsPre { on: true, selection: t.selection, epoch: t.epoch, count: 0 } }
     obs_pre_with_outs(t, delta, product, reads, canonical)
 }
 
@@ -965,7 +1062,8 @@ priv fn obs_pre_with_buckets(t: ObsTables, delta: ObsDelta, d_outs: EbrTable, d_
 
 priv fn obs_pre_scan(t: ObsTables, delta: ObsDelta, d_outs: EbrTable, d_ins: EbrTable, d_buckets: EbrTable, product: blood_core.Product, reads: [blood_core.Read], canonical: bool) -> ObsPre {
     let n = reads.len()
-    let pre = ObsPre { on: true, epoch: t.epoch, count: n }
+    let pre = ObsPre { on: true, selection: t.selection, epoch: t.epoch, count: n }
+    let keep_hints = t.selection && t.lib && keeps_selection_hints(product.phase)
     pre.ids.reserve(n)
     // A snapshot kept while deltas track (`dag_obs_publish`) may hold no entry of a kind at all.
     let base_outs = t.outs.len() != 0
@@ -1021,22 +1119,33 @@ priv fn obs_pre_scan(t: ObsTables, delta: ObsDelta, d_outs: EbrTable, d_ins: Ebr
             let hit: Option<u32> = if has_d_outs { obs_delta_output(o_slots, o_chunks, o_mask, delta.outs.ver, product, reads[i]) } else { .None }
             if hit is .None && base_outs { obs_lookup_output(t.outs, product, reads[i]) } else { hit }
         } else { .None }
-        match found {
-            .Some(id) => if id == 0 { pre.high += 1 } else {
+        let defer_todo = match found {
+            .Some(id) => if id == 0 {
+                if keep_hints && is_selection_hint(reads[i]) {
+                    true
+                } else {
+                    pre.high += 1
+                    false
+                }
+            } else {
                 if id < prev_id { ids_sorted = false }
                 prev_id = id
                 pre.ids.push(id)
+                false
             }
-            .None => {
-                if !canonical {
-                    if has_todo && todo_strict && !obs_selector_lt(reads[prev_todo].selector, reads[i].selector) {
-                        todo_strict = false
-                    }
-                    has_todo = true
-                    prev_todo = i
+            .None => true
+        }
+        if defer_todo {
+            if !canonical {
+                if has_todo && todo_strict &&
+                    !obs_selector_lt(reads[prev_todo].selector, reads[i].selector)
+                {
+                    todo_strict = false
                 }
-                pre.todo.push(i.to_u32())
+                has_todo = true
+                prev_todo = i
             }
+            pre.todo.push(i.to_u32())
         }
     }
     if !todo_strict && pre.todo.len() > 1 { dedup_todo(reads, mut pre.todo, mut pre.todo_counts) }
@@ -1048,7 +1157,9 @@ priv fn obs_pre_scan(t: ObsTables, delta: ObsDelta, d_outs: EbrTable, d_ins: Ebr
 /// tables since the lend (either via `epoch` or `pending_evict`), the wave's tier is the one the
 /// worker saw, and no read needs Thread 0's side effects.
 fn ObsPre.holds(pre: ObsPre, cache: Cache, obs: ObsTables, reads: [blood_core.Read]) -> bool {
-    if !pre.on || !obs.on || pre.epoch != obs.epoch || pre.count != reads.len() || obs.lib != (cache.library != 0) || cache.certifying {
+    if !pre.on || !obs.on || pre.selection != obs.selection || pre.epoch != obs.epoch ||
+        pre.count != reads.len() || obs.lib != (cache.library != 0) || cache.certifying
+    {
         return false
     }
     if obs.pending_evict.len() == 0 || pre.ids.len() == 0 { return true }
@@ -1164,21 +1275,84 @@ priv fn observe_memo_read(
     observe_tabled(mut cache, mut obs, library_task, product, read, mut last)?
 }
 
+/// Whether a `.Selection` memo for `phase` keeps exact lifted library `.Binding` and `.Present`
+/// `.Output` ordinals alongside `cache.library` so warm pre-admission (`scan_link_prior`,
+/// `cutoff_pre_admit`, and `pre_admit_prior_reads`) avoids demand-driven retries.
+@inline(always)
+priv fn keeps_selection_hints(phase: blood_core.Phase) -> bool {
+    phase is .Link | .Check | .Instance
+}
+
+/// Whether a lifted library read is kept as an exact hint ordinal on a `.Selection` memo.
+@inline(always)
+priv fn is_selection_hint(read: blood_core.Read) -> bool {
+    match read.selector {
+        .Input(key) => key.kind is .Binding
+        .Output => read.seen is .Present
+    }
+}
+
+/// Lazy eligibility for keeping exact lifted library hints in `compact_memo`. Durable-library
+/// `.Check` and `.Instance` tasks resolve to `.Skip` so they still collapse to `[cache.library]`
+/// and remain eligible for `certify`.
+@derive(Copy, Eq)
+priv enum HintMode { Skip, Unchecked, Keep }
+
+/// Resolve one memo read, returning `(ordinal, was_high)`. When `was_high` is true, `ordinal` is
+/// `0` unless `hint_mode` retains an exact lifted hint ordinal alongside `cache.library` via
+/// `observe_read` (`fresh = false`, leaving `obs` high-read `0` slots untouched).
+priv fn resolve_memo_read(
+    mut cache: Cache, mut obs: ObsTables, product: blood_core.Product,
+    mut lib_resolved: bool, mut library_task: bool, mut hint_mode: HintMode,
+    read: blood_core.Read, mut last: Option<LastTask>,
+) -> (u32, bool) needs { std.sys.Fs } fails { CacheFault } {
+    let id = observe_memo_read(
+        mut cache, mut obs, product, mut lib_resolved, mut library_task, read, mut last,
+    )?
+    if id != 0 { return (id, false) }
+    if hint_mode is .Skip || !is_selection_hint(read) { return (0u32, true) }
+    if hint_mode is .Unchecked {
+        let durable = match product.subject {
+            .Member(mid) => {
+                let shares_lib = product.phase is .Check && product.specialization is .None
+                if shares_lib && lib_resolved {
+                    library_task
+                } else {
+                    let found = is_library(mut cache, mid)?
+                    if shares_lib {
+                        library_task = found
+                        lib_resolved = true
+                    }
+                    found
+                }
+            }
+            _ => false
+        }
+        hint_mode = if durable { .Skip } else { .Keep }
+        if hint_mode is .Skip { return (0u32, true) }
+    }
+    (observe_read(mut cache.ordinals, product, read, mut last, false)?, true)
+}
+
 /// Resolve `todo` (with optional per-entry multiplicities in `counts`) into `out`, returning
 /// `(high_added, is_sorted)`.
 priv fn collect_todo_reads(
     mut cache: Cache, mut obs: ObsTables, product: blood_core.Product,
     reads: [blood_core.Read], todo: [u32], counts: [u32],
-    mut lib_resolved: bool, mut library_task: bool, mut last: Option<LastTask>,
-    mut out: Vec<u32>
+    mut lib_resolved: bool, mut library_task: bool, mut hint_mode: HintMode,
+    mut last: Option<LastTask>, mut out: Vec<u32>,
 ) -> (u64, bool) needs { std.sys.Fs } fails { CacheFault } {
     let high = 0u64
     let in_order = true
     let prev_id = 0u32
     if counts.len() != todo.len() {
         for i in todo {
-            let id = observe_memo_read(mut cache, mut obs, product, mut lib_resolved, mut library_task, reads[i.to_u64()], mut last)?
-            if id == 0 { high += 1 } else {
+            let (id, is_high) = resolve_memo_read(
+                mut cache, mut obs, product, mut lib_resolved, mut library_task,
+                mut hint_mode, reads[i.to_u64()], mut last,
+            )?
+            if is_high { high += 1 }
+            if id != 0 {
                 if id < prev_id { in_order = false }
                 prev_id = id
                 out.push(id)
@@ -1186,9 +1360,13 @@ priv fn collect_todo_reads(
         }
     } else {
         for k in 0..todo.len() {
-            let id = observe_memo_read(mut cache, mut obs, product, mut lib_resolved, mut library_task, reads[todo[k].to_u64()], mut last)?
+            let (id, is_high) = resolve_memo_read(
+                mut cache, mut obs, product, mut lib_resolved, mut library_task,
+                mut hint_mode, reads[todo[k].to_u64()], mut last,
+            )?
             let rep = counts[k].to_u64()
-            if id == 0 { high += rep } else if rep != 0 {
+            if is_high { high += rep }
+            if id != 0 && rep != 0 {
                 if id < prev_id { in_order = false }
                 prev_id = id
                 for _ in 0..rep { out.push(id) }
@@ -1210,6 +1388,15 @@ priv fn compact_memo(mut cache: Cache, mut obs: ObsTables, entry: blood_core.Cac
         _ => true
     }
     let library_task = false
+    let hint_mode: HintMode = if !obs.selection || cache.certifying || cache.library == 0 {
+        .Skip
+    } else if probe.product.phase is .Link {
+        .Keep
+    } else if keeps_selection_hints(probe.product.phase) {
+        .Unchecked
+    } else {
+        .Skip
+    }
     let t0 = cache.stats.prof.now()
     let high = 0u64
     let sorted = false
@@ -1240,15 +1427,19 @@ priv fn compact_memo(mut cache: Cache, mut obs: ObsTables, entry: blood_core.Cac
                 let (added_high, in_order) = collect_todo_reads(
                     mut cache, mut obs, probe.product, entry.key.reads.view_of(),
                     todo.view_of(), todo_counts.view_of(),
-                    mut lib_resolved, mut library_task, mut last, mut reads
+                    mut lib_resolved, mut library_task, mut hint_mode, mut last, mut reads,
                 )?
                 high += added_high
                 if !in_order { sort_u32_vec(mut reads) }
             } else if !has_counts && total_todo <= 8 {
                 reads.reserve(total_todo)
                 for i in todo {
-                    let id = observe_memo_read(mut cache, mut obs, probe.product, mut lib_resolved, mut library_task, entry.key.reads[i.to_u64()], mut last)?
-                    if id == 0 { high += 1 } else { insert_sorted(mut reads, id) }
+                    let (id, is_high) = resolve_memo_read(
+                        mut cache, mut obs, probe.product, mut lib_resolved, mut library_task,
+                        mut hint_mode, entry.key.reads[i.to_u64()], mut last,
+                    )?
+                    if is_high { high += 1 }
+                    if id != 0 { insert_sorted(mut reads, id) }
                 }
             } else if !has_counts {
                 // Each `todo` slot yields at most one id, so compact them into `todo` itself
@@ -1257,8 +1448,12 @@ priv fn compact_memo(mut cache: Cache, mut obs: ObsTables, entry: blood_core.Cac
                 let extra_sorted = true
                 let prev_id = 0u32
                 for r in 0..todo.len() {
-                    let id = observe_memo_read(mut cache, mut obs, probe.product, mut lib_resolved, mut library_task, entry.key.reads[todo[r].to_u64()], mut last)?
-                    if id == 0 { high += 1 } else {
+                    let (id, is_high) = resolve_memo_read(
+                        mut cache, mut obs, probe.product, mut lib_resolved, mut library_task,
+                        mut hint_mode, entry.key.reads[todo[r].to_u64()], mut last,
+                    )?
+                    if is_high { high += 1 }
+                    if id != 0 {
                         if id < prev_id { extra_sorted = false }
                         prev_id = id
                         todo[w] = id
@@ -1272,7 +1467,7 @@ priv fn compact_memo(mut cache: Cache, mut obs: ObsTables, entry: blood_core.Cac
                 let (added_high, extra_sorted) = collect_todo_reads(
                     mut cache, mut obs, probe.product, entry.key.reads.view_of(),
                     todo.view_of(), todo_counts.view_of(),
-                    mut lib_resolved, mut library_task, mut last, mut extra
+                    mut lib_resolved, mut library_task, mut hint_mode, mut last, mut extra,
                 )?
                 high += added_high
                 merge_sorted_u32(mut reads, move extra, extra_sorted)
@@ -1284,28 +1479,22 @@ priv fn compact_memo(mut cache: Cache, mut obs: ObsTables, entry: blood_core.Cac
         reads = move pre.ids
         pre.ids = []
         reads.clear()
-        // `.Selection` `.Link` memos always take this branch (`obs_pre_with` skips them). Keep
-        // exact `.Binding` and `.Present` `.Output` ordinals alongside `cache.library` so
-        // `scan_link_prior` pre-admits lifted library reads on warm rebuilds and stays aligned
-        // with `retain_operands`.
-        let keep_link_hints = obs.selection && !cache.certifying && probe.product.phase is .Link
-        let extra_lib: u64 = if keep_link_hints && cache.library != 0 { 1 } else { 0 }
+        // `.Selection` `.Link` and specialized `.Instance` memos always take this branch
+        // (`obs_pre_with` skips them), preserving read order and keeping `.Link` aligned with
+        // `retain_operands`. `resolve_memo_read` keeps exact lifted hints via `hint_mode`.
+        let extra_lib: u64 = if hint_mode is .Skip { 0 } else { 1 }
         reads.reserve(entry.key.reads.len() + extra_lib)
         let in_order = true
         let prev_id = 0u32
         for read in entry.key.reads {
             if cache.certifying && read.selector is .Input(key) { let _ = cache.inputs.insert(key) }
             if read.seen is .Absent { cache.stats.work.absent += 1 }
-            let id = observe_memo_read(mut cache, mut obs, probe.product, mut lib_resolved, mut library_task, read, mut last)?
-            if id == 0 {
-                high += 1
-                let keep = keep_link_hints && match read.selector {
-                    .Input(key) => key.kind is .Binding
-                    .Output => read.seen is .Present
-                }
-                if !keep { continue }
-                id = observe_read(mut cache.ordinals, probe.product, read, mut last, false)?
-            }
+            let (id, is_high) = resolve_memo_read(
+                mut cache, mut obs, probe.product, mut lib_resolved, mut library_task,
+                mut hint_mode, read, mut last,
+            )?
+            if is_high { high += 1 }
+            if id == 0 { continue }
             if id < prev_id { in_order = false }
             prev_id = id
             reads.push(id)

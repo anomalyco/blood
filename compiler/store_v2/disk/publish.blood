@@ -339,15 +339,8 @@ priv fn parse_owner_info(bytes: [u8]) -> Option<OwnerInfo> {
         .Some(sp) => sp
         .None => body.len
     }
-    if pid_end == 0u64 || pid_end > 10u64 { return .None }
-    if body[0u64] == 48u8 { return .None }
-    let val: u64 = 0u64
-    for i in 0..pid_end {
-        let b = body[i]
-        if b < 48u8 || b > 57u8 { return .None }
-        val = val * 10u64 + (b - 48u8).to_u64()
-    }
-    if val < 1u64 || val > 4294967295u64 { return .None }
+    let .Some(val) = parse_canonical_u64(body[0u64..pid_end]) else { return .None }
+    if val < 1u64 || val > std.u32.MAX.to_u64() { return .None }
     let label: str = ""
     if space is .Some(sp) {
         let lbl = body[sp + 1u64..body.len]
@@ -504,6 +497,7 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     if prior is .None { sync_directory(dir, mut cuts)? }
     replace_anchor(dir, batch.next, mut cuts)?
     let _ = stamp_owner(dir, label)
+    if prior is .Some(_) { sweep_checkpoint_temps(dir) }
     let anchor = batch.next
     let frame = move batch.frame
     let pinned = match move pinned_raw {
@@ -532,6 +526,72 @@ priv fn detach_shared_backing(
         return
     }
     detach_shared_pack_if_linked("$dir/backing", .Stable, mut detached)?
+}
+
+/// Parse a canonical unsigned ASCII decimal (`"0"` or `[1-9][0-9]*`) fitting in `u64`.
+priv fn parse_canonical_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.len == 0u64 || bytes.len > 20u64 { return .None }
+    if bytes.len > 1u64 && bytes[0u64] == 48u8 { return .None }
+    let at: u64 = 0u64
+    let parsed: Option<u64> = try std.bytes.parse_u64(bytes, 10, mut at)
+    let .Some(val) = parsed else { return .None }
+    if at != bytes.len { .None } else { .Some(val) }
+}
+
+/// Whether `name` matches the exact [[std.os.temp_name]] sibling grammar produced for a
+/// checkpoint incarnation part: `.(objects|journal).<inc>.blood-tmp-<pid>-<n>` with canonical
+/// `inc` in `1..=u32.MAX`, `pid` in `i32`, and `n` in `u64`. Never matches `.HEAD.blood-tmp-*`,
+/// `.backing.blood-tmp-*`, `.owner.info.blood-tmp-*`, or live `objects.<inc>`/`journal.<inc>`.
+priv fn is_checkpoint_temp_name(name: str) -> bool {
+    if !name.starts_with(".objects.") && !name.starts_with(".journal.") { return false }
+    let raw = std.bytes.of_str(name)
+    let bytes = raw.view_of()
+    let inc_start: u64 = 9u64
+    let inc_end: u64 = inc_start
+    while inc_end < bytes.len && bytes[inc_end] != 46u8 { inc_end += 1u64 }
+    let .Some(inc) = parse_canonical_u64(bytes[inc_start..inc_end]) else { return false }
+    if inc < 1u64 || inc > std.u32.MAX.to_u64() { return false }
+    let tag = b".blood-tmp-"
+    if bytes.len - inc_end <= tag.len { return false }
+    for i in 0..tag.len {
+        if bytes[inc_end + i] != tag[i] { return false }
+    }
+    let rest = bytes[inc_end + tag.len..bytes.len]
+    let neg = rest[0u64] == 45u8
+    let pid_start: u64 = if neg { 1u64 } else { 0u64 }
+    let dash: u64 = pid_start
+    while dash < rest.len && rest[dash] != 45u8 { dash += 1u64 }
+    if dash >= rest.len { return false }
+    let .Some(pid) = parse_canonical_u64(rest[pid_start..dash]) else { return false }
+    if neg {
+        if pid < 1u64 || pid > 2147483648u64 { return false }
+    } else if pid > 2147483647u64 {
+        return false
+    }
+    parse_canonical_u64(rest[dash + 1u64..rest.len]) is .Some(_)
+}
+
+/// Best-effort removal of orphaned or superseded checkpoint staging temps in `dir`.
+///
+/// Caller MUST hold the exclusive `$dir/owner` lock AND have just durably advanced `HEAD` via
+/// [[replace_anchor]]. That invariant makes the sweep race-free with [[swap_checkpoint_with]]'s
+/// `.Shared -> .Exclusive` lock-upgrade gap: no [[stage_checkpoint]] is running (it holds
+/// `.Shared`), and any compactor waiting for `.Exclusive` staged against an older `Anchor` and
+/// will fail `anchor_current_on_disk` with `DiskFault.Superseded`. Read-only [[recover_tip]]
+/// intentionally does not sweep (it holds only `.Shared` and does not advance `HEAD`).
+/// Never removes non-regular entries (directories or symlinks), never cuts, and never fails a
+/// committed transition.
+priv fn sweep_checkpoint_temps(dir: str) needs { std.sys.Fs } {
+    if dir == "" { return }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    let flavor = std.path.host_flavor()
+    for entry in entries {
+        if !is_checkpoint_temp_name(entry.name) { continue }
+        let path = std.path.join_in(flavor, dir, entry.name)
+        let .Ok(st) = try std.sys.Fs.lstat(path) else { continue }
+        if !(st.kind is .File) { continue }
+        std.sys.Fs.remove(path) ?? ()
+    }
 }
 
 priv fn retire(dir: str, format: u64, mut cuts: Cuts)
@@ -606,23 +666,27 @@ priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sy
     let format = next.anchor.format
     let obj_path = part_path(s.dir, format, "objects")
     let wal_path = part_path(s.dir, format, "journal")
+    // Do not unlink `tmp_obj` if acquiring `.Exclusive` fails or before confirming `s.anchor` is
+    // still current: a concurrent commit may have advanced `HEAD`, swept `tmp_obj`, and let a
+    // newer compactor reuse the same sibling name (e.g. under a deterministic `temp_seed`).
+    // Any orphaned or superseded temp is collected by the next committed sweep.
+    let held = lock_owner(s.dir, .Exclusive, outer)?
     let lock = {
+        errdefer std.sys.close_quiet(move held)
+        if !s.anchor_current_on_disk()? { fail DiskFault.Superseded }
+        // `HEAD` has not advanced since `stage_checkpoint` and `.Exclusive` blocks new stagers,
+        // so `tmp_obj` is still ours; unlink before `held` closes on any later failure.
         errdefer { let _ = try std.sys.Fs.remove(tmp_obj) }
-        let l = lock_owner(s.dir, .Exclusive, outer)?
-        {
-            errdefer std.sys.close_quiet(move l)
-            if !s.anchor_current_on_disk()? { fail DiskFault.Superseded }
-            if s.anchor.fence.generation.value > 0 {
-                let detached = false
-                {
-                    errdefer if detached { s.backing_index = .None }
-                    detach_shared_backing(s.dir, mut detached)?
-                }
-                if detached { s.backing_index = .None }
+        if s.anchor.fence.generation.value > 0 {
+            let detached = false
+            {
+                errdefer if detached { s.backing_index = .None }
+                detach_shared_backing(s.dir, mut detached)?
             }
-            std.sys.Fs.rename(tmp_obj, obj_path)?
+            if detached { s.backing_index = .None }
         }
-        move l
+        std.sys.Fs.rename(tmp_obj, obj_path)?
+        move held
     }
     defer std.sys.close_quiet(move lock)
     let old = s.anchor.format
@@ -648,6 +712,7 @@ priv fn swap_checkpoint_with(mut s: Session, publish: bool, outer: Option<std.sy
     // so drop any lazy external prefix rather than leaving later reads pinned to `g.path`.
     if publish { let _ = drop_lazy_std_prefix(mut s.store.pages) }
     retire(s.dir, old, mut cuts) ?? ()
+    sweep_checkpoint_temps(s.dir)
     sync_directory(s.dir, mut cuts) ?? ()
 }
 
@@ -1082,6 +1147,7 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     s.verified_backing_at = .None
     discard_backing(s.dir) ?? ()
     retire(s.dir, old, mut cuts) ?? ()
+    sweep_checkpoint_temps(s.dir)
     sync_directory(s.dir, mut cuts) ?? ()
     .Reset
 }

@@ -205,6 +205,9 @@ pub struct Wave {
     // Populated only when a wave finishes dirty (`wave.issues.len() != 0`).
     priv refusal: RefusalProvenance = RefusalProvenance {}
     priv held: HeldReads = HeldReads {}
+    priv failed: FailedReads = FailedReads {}
+    priv settled_epoch: u64 = 0
+    priv replayed_count: u64 = 0
     ranks: Map<blood_core.Product, u32> = Map.new()
     // True on canonical cold waves (`run_wave`): defer ranking to `canonical_install`.
     priv defer_cold_ranks: bool = false
@@ -899,7 +902,8 @@ priv fn may_compact_memos(cache: Cache, wave: Wave) -> bool {
 /// Walk a prior `.Link` memo once: when `restore` is set and operands are present, restore
 /// every authenticated unaffected retained operand into `saved`, and collect any remaining
 /// non-form inputs and unresolved non-target-affected outputs as speculative pre-admission hints.
-/// Also seeds `wave.obs.outs` for live, uncertified `.Present` outputs when `may_compact_memos`
+/// Also seeds `wave.obs` (and sealed-frame `to_ord` entries for untabled inputs and lifted
+/// `.Selection` `.Link` hints) for live inputs and `.Present` outputs when `may_compact_memos`
 /// holds, leaving any existing slot untouched.
 priv fn scan_link_prior(
     mut cache: Cache, mut wave: Wave,
@@ -928,8 +932,9 @@ priv fn scan_link_prior(
         match node {
             .Library(_) => ()
             .Input(k) => {
-                if !(k.kind is .Binding | .Candidates | .Membership) { continue }
                 if k.subject is .Member(id) && wave.removed.contains(id) { continue }
+                if seed_obs { seed_prior_input_obs(mut cache, mut wave.obs, k, foreign, ref)? }
+                if !(k.kind is .Binding | .Candidates | .Membership) { continue }
                 if missed_in.len() < LINK_PREADMIT_INPUT_LIMIT { missed_in.push(k) }
             }
             .Output { task, facet, seen } => {
@@ -937,12 +942,13 @@ priv fn scan_link_prior(
                 let dep = task_product(mut cache, task.to_u64())?
                 let k = output_key(dep, facet)
                 let removed = dep.subject is .Member(id) && wave.removed.contains(id)
-                if seed_obs && !removed && !high_read(mut cache, false, .Output(k))? {
-                    let obs_key = OutObs { key: k, foreign }
-                    let hit = ObsHit { seen, id: ref }
-                    let prev_len = wave.obs.outs.len()
-                    if wave.obs.outs.ensure(obs_key, hit) == prev_len && wave.obs.track_delta {
-                        wave.obs.delta_outs.push((obs_key, hit))
+                if seed_obs && !removed {
+                    if !high_read(mut cache, false, .Output(k))? {
+                        seed_prior_output_obs(mut wave.obs, k, foreign, seen, ref)
+                    } else if wave.obs.selection && !cache.certifying {
+                        remember_sealed_obs(
+                            mut cache.ordinals, .Observation { node, foreign }, ref,
+                        )
                     }
                 }
                 if restore_ops && retain_read(product, .Output(k)) {
@@ -1483,6 +1489,7 @@ priv fn accept_ticket(
     let t1 = cache.stats.prof.now()
     let prev_computed = wave.computed.len()
     wave.computed.insert(product, move proposal.outputs)
+    wave.settled_epoch += 1
     // Mark only after the new row replaces any lent stub so a fault above never hides the old row.
     if wave.dag_live {
         if may_retire { wave.dag_retired.push(product) }
@@ -2070,14 +2077,26 @@ priv struct ProofFrame {
     priv hi: u64
     priv s: u64
     priv r: u64
-    priv read: u32
     priv inner_lo: u64
+    priv last: ProofHint = ProofHint { slot_off: 0, read_idx: 0 }
+    priv read: u32
+    priv hint_pending: bool = false
     priv settled: bool = false
 }
 
 /// What one recorded read turned out to be.
 @derive(Copy)
-priv enum ProofStep { Holds, Settled, Inner, Loop, Opened, OpenedLoop, Broken, Unsure }
+priv enum ProofStep {
+    Holds
+    Settled
+    Inner
+    Loop
+    Opened
+    OpenedLoop
+    Broken
+    Unsure
+    Failed(ProofFailure)
+}
 
 @cold
 priv fn proof_scratch_grow(mut proof: ProofScratch, at: u64) fails { CacheFault } {
@@ -2176,7 +2195,8 @@ priv fn do_reads_hold(mut cache: Cache, mut wave: Wave, memos: [Memo]) -> bool n
             if memo.rank != 0 && memo.rank < cut && remember { continue }
             cache.stats.work.proof_hits += enqueue_proof_reads(memo.reads.view_of(), library, wave.held, mut proof, mut basis)?
         }
-        walk_reads_hold(mut cache, mut wave, cut, remember, basis, mut proof)? is .Held
+        let record: ProofRecord = if remember { .All } else { .Skip }
+        walk_reads_hold(mut cache, mut wave, cut, record, basis, mut proof)? is .Held
     } catch {
         fault => { put_proof(mut wave, move proof); fail fault }
     }
@@ -2220,6 +2240,39 @@ priv fn do_reads_hold_slots_outcome(mut cache: Cache, mut wave: Wave, slots: [(u
     }
     if remember && known { return .Held }
     let cut = clean_prefix(mut cache, mut wave)?
+    if !wave.selection && slots.len() == 1 && remember {
+        let (at, i) = slots[0]
+        let rank = cache.rows[at].memos[i].rank
+        if !(rank != 0 && rank < cut) {
+            sync_failed_reads(mut wave, cut)
+            let product = cache.rows[at].memos[i].probe.product
+            if wave.failed.live != 0 && wave.failed.hints.get_cloned(product) is .Some(hint) &&
+                hint.slot_off == 0
+            {
+                let ridx = hint.read_idx.to_u64()
+                let hit: Option<(u32, ProofFailure, bool)> = {
+                    let reads = cache.rows[at].memos[i].reads.view_of()
+                    if ridx < reads.len() {
+                        let hread = reads[ridx]
+                        if !(hread != 0 && hread == cache.library) &&
+                            failed_read_get(wave.failed, hread) is .Some(failure)
+                        {
+                            .Some((hread, failure, failure_is_direct(failure, hread, 0, reads)))
+                        } else { .None }
+                    } else { .None }
+                }
+                if hit is .Some((hread, failure, direct)) {
+                    let resolved = resolve_cached_failure(mut cache, wave, failure, direct)?
+                    if resolved is .Broken(cause) && !(failure is .Broken) {
+                        failed_read_insert(mut wave.failed, cause, resolved)
+                        failed_read_insert(mut wave.failed, hread, resolved)
+                    }
+                    cache.stats.work.proof_hits += 1
+                    return proof_failure_outcome(resolved, direct, hread)
+                }
+            }
+        }
+    }
     let proof = take_proof(cache, mut wave)
     let held = try {
         let basis: ProofBasis = .Parent
@@ -2234,11 +2287,16 @@ priv fn do_reads_hold_slots_outcome(mut cache: Cache, mut wave: Wave, slots: [(u
             let hits = enqueue_proof_reads(cache.rows[at].memos[i].reads.view_of(), library, wave.held, mut proof, mut basis)?
             cache.stats.work.proof_hits += hits
         }
-        walk_reads_hold(mut cache, mut wave, cut, remember, basis, mut proof)?
+        let record: ProofRecord = if remember { .All } else { .Skip }
+        walk_reads_hold(mut cache, mut wave, cut, record, basis, mut proof)?
     } catch {
         fault => { put_proof(mut wave, move proof); fail fault }
     }
     put_proof(mut wave, move proof)
+    if !wave.selection && slots.len() == 1 && remember && !(held is .Held) {
+        let (at, i) = slots[0]
+        record_failed_root_slot(cache.rows[at].memos[i], held, mut wave.failed)
+    }
     held
 }
 
@@ -2260,7 +2318,9 @@ priv fn proof_step(mut cache: Cache, mut wave: Wave, cut: u32, read: u32, mut pr
                 return if fresh || !wave.verified_clean.contains(provider) { .Settled } else { .Holds }
             }
             if proof.checked.len() != 0 && proof.checked.get_cloned(provider) is .Some((at, i, was_settled)) {
-                if memo_presence(cache.rows[at].memos[i], facet) != expected { return .Unsure }
+                if memo_presence(cache.rows[at].memos[i], facet) != expected {
+                    return .Failed(.Mismatch(read))
+                }
                 return match proof.open.get_cloned(provider) {
                     .Some(depth) => if depth == proof.frames.len() { .Inner } else { .Loop }
                     .None => if was_settled { .Settled } else { .Holds }
@@ -2268,18 +2328,25 @@ priv fn proof_step(mut cache: Cache, mut wave: Wave, cut: u32, read: u32, mut pr
             }
             let already_clean = wave.verified_clean.contains(provider)
             let already_settled = !already_clean && wave.verified_settled.contains(provider)
+            if !already_clean && !already_settled &&
+                failed_product_get(wave.failed, provider) is .Some(failure)
+            {
+                return .Failed(failure)
+            }
             if (already_clean || already_settled) && !wave.produced.contains(provider) &&
                 !wave.target_affected.contains(provider) &&
                 wave.memo.digests.get_cloned(key) is .Some(d)
             {
-                if blood_core.Presence.Present(d) != expected { return .Unsure }
+                if blood_core.Presence.Present(d) != expected { return .Failed(.Mismatch(read)) }
                 return if already_clean { .Holds } else { .Settled }
             }
             let probe = blood_core.Probe { domain: wave.domains.at(provider.phase), product: provider }
             if cache.seed is .Some(_) && seed_phase_stale(cache, provider.phase) { return .Unsure }
             let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { return .Unsure }
             if cache.rows[at].memos[i].reads.len() == 0 || cache.rows[at].memos[i].outputs.len() == 0 { return .Unsure }
-            if memo_presence(cache.rows[at].memos[i], facet) != expected { return .Unsure }
+            if memo_presence(cache.rows[at].memos[i], facet) != expected {
+                return .Failed(.Mismatch(read))
+            }
             // The products this walk was asked about stay open until it ends.
             if proof.visited.contains(provider) { return if proof.frames.len() == 0 { .Inner } else { .Loop } }
             proof.checked.insert(provider, (at, i, already_settled))
@@ -2319,7 +2386,14 @@ priv fn proof_step(mut cache: Cache, mut wave: Wave, cut: u32, read: u32, mut pr
                     proof.open.insert(p, depth)
                 }
             }
-            proof.frames.push(ProofFrame { lo, hi: proof.slots.len(), s: lo, r: 0, read, inner_lo: proof.inner.len() })
+            let (last, hint_pending) = match wave.failed.hints.get_cloned(provider) {
+                .Some(h) => (h, true)
+                .None => (ProofHint { slot_off: 0, read_idx: 0 }, false)
+            }
+            proof.frames.push(ProofFrame {
+                lo, hi: proof.slots.len(), s: lo, r: 0, inner_lo: proof.inner.len(),
+                last, read, hint_pending,
+            })
             return if cyclic { .OpenedLoop } else { .Opened }
         }
     }
@@ -2330,9 +2404,14 @@ priv fn proof_step(mut cache: Cache, mut wave: Wave, cut: u32, read: u32, mut pr
 /// what asking about it first would have recorded. Without this, each caller of a broken provider
 /// walks the same unbroken graph again.
 priv fn walk_reads_hold(
-    mut cache: Cache, mut wave: Wave, cut: u32, remember: bool, start_basis: ProofBasis, mut proof: ProofScratch
+    mut cache: Cache, mut wave: Wave, cut: u32, record: ProofRecord, start_basis: ProofBasis,
+    mut proof: ProofScratch,
 ) -> ProofOutcome needs { std.sys.Fs } fails { CacheFault } {
-    if wave.selection { return walk_reads_flat(mut cache, mut wave, cut, remember, start_basis, mut proof)? }
+    let remember = record is .All
+    if wave.selection {
+        return walk_reads_flat(mut cache, mut wave, cut, remember, start_basis, mut proof)?
+    }
+    sync_failed_reads(mut wave, cut)
     let library = cache.library
     let settled = start_basis is .Settled
     // Cleared by a cycle outside a recorded ring: nothing finishes on its own after that.
@@ -2342,6 +2421,7 @@ priv fn walk_reads_hold(
     proof.restart()
     let root: u32 = 0u32
     let outcome: ProofOutcome = .Held
+    let failed_at: Option<(u32, ProofFailure)> = .None
     loop {
         let depth = proof.frames.len()
         let read: u32 = 0u32
@@ -2382,14 +2462,35 @@ priv fn walk_reads_hold(
                 }
                 continue
             }
-            let (at, i) = proof.slots[f.s]
-            if f.r == cache.rows[at].memos[i].reads.len() {
-                proof.frames[depth - 1].s = f.s + 1
-                proof.frames[depth - 1].r = 0
-                continue
+            let hinted = false
+            if f.hint_pending {
+                proof.frames[depth - 1].hint_pending = false
+                let hs = f.lo + f.last.slot_off.to_u64()
+                if hs < f.hi {
+                    let (hat, hi_slot) = proof.slots[hs]
+                    let hr = f.last.read_idx.to_u64()
+                    if hr < cache.rows[hat].memos[hi_slot].reads.len() {
+                        read = cache.rows[hat].memos[hi_slot].reads[hr]
+                        hinted = true
+                    }
+                }
             }
-            read = cache.rows[at].memos[i].reads[f.r]
-            proof.frames[depth - 1].r = f.r + 1
+            if !hinted {
+                let (at, i) = proof.slots[f.s]
+                if f.r == cache.rows[at].memos[i].reads.len() {
+                    proof.frames[depth - 1].s = f.s + 1
+                    proof.frames[depth - 1].r = 0
+                    continue
+                }
+                read = cache.rows[at].memos[i].reads[f.r]
+                let slot_off = f.s - f.lo
+                if slot_off <= std.u32.MAX.to_u64() && f.r <= std.u32.MAX.to_u64() {
+                    proof.frames[depth - 1].last = ProofHint {
+                        slot_off: slot_off.to_u32(), read_idx: f.r.to_u32(),
+                    }
+                }
+                proof.frames[depth - 1].r = f.r + 1
+            }
             if read != 0 && read == library { continue }
         }
         let state = proof.seen_state(read)?
@@ -2409,6 +2510,13 @@ priv fn walk_reads_hold(
                 if depth != 0 { proof.frames[depth - 1].settled = true }
             }
             continue
+        } else if failed_read_get(wave.failed, read) is .Some(failure) {
+            cache.stats.work.proof_hits += 1
+            let direct = failure_is_direct(failure, read, depth, roots.view_of())
+            let resolved = resolve_cached_failure(mut cache, wave, failure, direct)?
+            outcome = proof_failure_outcome(resolved, direct, root)
+            failed_at = .Some((read, resolved))
+            break
         } else {
             cache.stats.work.proof_reads += 1
             match proof_step(mut cache, mut wave, cut, read, mut proof)? {
@@ -2427,8 +2535,25 @@ priv fn walk_reads_hold(
                     proof.inner.push(read)
                     continue
                 }
-                .Broken => { outcome = proof_fail(depth == 0 || roots.contains(read), root); break }
-                .Unsure => { outcome = .Suspect(root); break }
+                .Broken => {
+                    let failure = ProofFailure.Broken(read)
+                    let direct = is_direct_cause(read, read, depth, roots.view_of())
+                    outcome = proof_failure_outcome(failure, direct, root)
+                    failed_at = .Some((read, failure))
+                    break
+                }
+                .Unsure => {
+                    outcome = .Suspect(root)
+                    failed_at = .Some((read, .Unsure))
+                    break
+                }
+                .Failed(failure) => {
+                    let direct = failure_is_direct(failure, read, depth, roots.view_of())
+                    let resolved = resolve_cached_failure(mut cache, wave, failure, direct)?
+                    outcome = proof_failure_outcome(resolved, direct, root)
+                    failed_at = .Some((read, resolved))
+                    break
+                }
             }
         }
         if fresh {
@@ -2445,6 +2570,32 @@ priv fn walk_reads_hold(
         }
     }
     proof.pending = move roots
+    wave.failed.last = .None
+    if !(record is .Skip) && failed_at is .Some((fail_read, failure)) {
+        if failure is .Broken(cause) | .Mismatch(cause) {
+            failed_read_insert(mut wave.failed, cause, failure)
+        }
+        failed_read_insert(mut wave.failed, fail_read, failure)
+        wave.failed.last = .Some(failure)
+        let fi = proof.frames.len()
+        while fi > 0 {
+            fi -= 1
+            let f = proof.frames[fi]
+            // Nested `proof_step` walks peer-bearing memos even below `cut`, whereas direct root
+            // replay skips them; stop negative-caching at a below-cut peer frame so a valid
+            // ranked `replay_group_in` is never suppressed.
+            if frame_has_below_cut_peer(cache, proof, f, cut) { break }
+            failed_read_insert(mut wave.failed, f.read, failure)
+            for si in f.lo..f.hi {
+                let (sat, sidx) = proof.slots[si]
+                let sp = cache.rows[sat].memos[sidx].probe.product
+                failed_product_insert(mut wave.failed, sp, failure)
+            }
+            let (eat, ei) = proof.slots[f.lo]
+            let entry = cache.rows[eat].memos[ei].probe.product
+            wave.failed.hints.insert(entry, f.last)
+        }
+    }
     if !remember { return outcome }
     let track_served = wave.publication is .WhenClean && wave.target_affected.len() != 0
     if outcome is .Held {
@@ -2622,7 +2773,7 @@ priv fn check_replay_suspect(mut cache: Cache, mut wave: Wave, product: blood_co
             proof.seen_gen[suspect.to_u64()] = proof.gen
             proof.pending.push(suspect)
         }
-        walk_reads_hold(mut cache, mut wave, cut, false, .Parent, mut proof)?
+        walk_reads_hold(mut cache, mut wave, cut, .Failures, .Parent, mut proof)?
     } catch {
         fault => {
             put_proof(mut wave, move proof)
@@ -2687,12 +2838,41 @@ priv fn exact_root_trusted(cache: Cache, wave: Wave, product: blood_core.Product
 }
 
 priv fn replay_group_in(mut cache: Cache, mut wave: Wave, product: blood_core.Product, cache_object: bool) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    if !wave.selection && !exact_root_trusted(cache, wave, product) &&
+        !product_known_on_pin(wave, product)
+    {
+        let cut = clean_prefix(mut cache, mut wave)?
+        sync_failed_reads(mut wave, cut)
+        if failed_product_get(wave.failed, product) is .Some {
+            cache.stats.work.proof_hits += 1
+            return false
+        }
+    }
     let task = cache.ordinals.task(product)?
     wave.ring_walk_count += 1
     let .Some(ring) = converged_ring(mut cache, wave, task)? else { return false }
     if exact_root_trusted(cache, wave, product) {
         for (at, i) in ring { let _ = wave.verified_clean.insert(cache.rows[at].memos[i].probe.product) }
-    } else if !reads_hold_slots(mut cache, mut wave, ring.view_of())? { return false }
+        wave.settled_epoch += 1
+    } else {
+        let outcome = reads_hold_slots_outcome(mut cache, mut wave, ring.view_of())?
+        if !(outcome is .Held) {
+            if !wave.selection {
+                let failure: Option<ProofFailure> = match outcome {
+                    .Held => .None
+                    .Suspect(bad_root) => failed_read_get(wave.failed, bad_root)
+                    .Refuted => wave.failed.last
+                }
+                if failure is .Some(f) {
+                    for (at, i) in ring {
+                        let rp = cache.rows[at].memos[i].probe.product
+                        failed_product_insert(mut wave.failed, rp, f)
+                    }
+                }
+            }
+            return false
+        }
+    }
     for (at, i) in ring { replay_slot_outputs_in(mut cache, mut wave, at, i, cache_object)? }
     true
 }
@@ -2719,6 +2899,17 @@ priv fn replay_one_facet(mut cache: Cache, mut wave: Wave, product: blood_core.P
     replay_one_facet_in(mut cache, mut wave, product, cached, true, mut outputs)?
 }
 
+/// Insert replayed outputs into `wave.computed` and keep `FailedReads` epoch accounting in sync.
+priv fn insert_replayed_outputs(
+    cache: Cache, mut wave: Wave, product: blood_core.Product,
+    move outputs: Vec<blood_core.Output>,
+) {
+    let is_new = !wave.computed.contains(product)
+    wave.computed.insert(product, move outputs)
+    if is_new && cache.seed is .None { wave.replayed_count += 1 }
+    else if !is_new { wave.settled_epoch += 1 }
+}
+
 priv fn replay_outputs(mut cache: Cache, mut wave: Wave, memo: Memo) needs { std.sys.Fs } fails { CacheFault } {
     let product = memo.probe.product
     wave_set_rank(mut wave, product, memo.rank)
@@ -2726,7 +2917,7 @@ priv fn replay_outputs(mut cache: Cache, mut wave: Wave, memo: Memo) needs { std
     let outputs: Vec<blood_core.Output> = []
     for cached in memo.outputs { replay_one_facet(mut cache, mut wave, product, cached, mut outputs)? }
     record_parameters(mut wave.parameters, outputs.view_of()) ?? fail CacheFault.Damaged
-    wave.computed.insert(product, move outputs)
+    insert_replayed_outputs(cache, mut wave, product, move outputs)
     if product.phase is .Behavior && product.subject is .Member(id) && !wave.decoded_programs.by_id.contains(id) && !wave.pending_programs.contains(id) {
         wave.pending_programs.push(id)
     }
@@ -2753,7 +2944,7 @@ priv fn replay_slot_outputs_in(mut cache: Cache, mut wave: Wave, at: u64, i: u64
         replay_one_facet_in(mut cache, mut wave, product, cached, cache_object, mut outputs)?
     }
     record_parameters(mut wave.parameters, outputs.view_of()) ?? fail CacheFault.Damaged
-    wave.computed.insert(product, move outputs)
+    insert_replayed_outputs(cache, mut wave, product, move outputs)
     if product.phase is .Behavior && product.subject is .Member(id) && !wave.decoded_programs.by_id.contains(id) && !wave.pending_programs.contains(id) {
         wave.pending_programs.push(id)
     }
@@ -2794,6 +2985,7 @@ priv fn replay_products_ordered(mut cache: Cache, mut wave: Wave, products: [blo
             }
             if exact_root_trusted(cache, wave, p) {
                 let _ = wave.verified_clean.insert(p)
+                wave.settled_epoch += 1
             } else if !reads_hold_slots(mut cache, mut wave, [(at, j)])? { break }
             let min_block = INLINE_EMPTY_DIAG_BLOCK
             let min_start = std.u32.MAX
@@ -2904,6 +3096,7 @@ priv fn do_replay_claim(mut cache: Cache, mut wave: Wave, product: blood_core.Pr
         if cache.rows[at].memos[i].peers.len() != 0 { return (replay_group(mut cache, mut wave, product)?, .Unknown) }
         if exact_root_trusted(cache, wave, product) {
             let _ = wave.verified_clean.insert(product)
+            wave.settled_epoch += 1
         } else {
             if !product_known_on_pin(wave, product) {
                 let rank = cache.rows[at].memos[i].rank
@@ -3958,6 +4151,7 @@ priv fn finish_wave_scratch(mut wave: Wave, is_roots: bool) {
     wave.scheduled = Set.new()
     wave.exact_roots = Set.new()
     wave.suspect_reads = Map.new()
+    wave.failed = FailedReads {}
     // Keep `wave.trusted_roots` for post-wave `output_memo_slot` reads on this pinned session
     // (including converged `.Access` rings wider than `REPLAY_RING_LIMIT`); `release_for_emit`
     // and `into_resident` drop it with the rest of `wave`.
@@ -5777,19 +5971,24 @@ priv fn facet_servable(key: blood_core.OutputKey) -> bool {
 }
 
 priv fn ReadyFrontier.scan_prior_read(
-    mut f: ReadyFrontier, mut cache: Cache, wave: Wave, ref: u32, mut batch: PriorReadBatch,
+    mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave, ref: u32, mut batch: PriorReadBatch,
 ) needs { std.sys.Fs } fails { CacheFault } {
     if batch.pending_refs.contains(ref) { return }
     let bit = ref.to_u64()
-    match cache.ordinals.observation(ref)? {
+    let .Some(.Observation { node, foreign }) = cache.ordinals.resolve(ref)? else {
+        fail CacheFault.Damaged
+    }
+    let seed_obs = may_compact_memos(cache, wave)
+    match node {
         .Library(_) => { let _ = f.preadmit_seen.set(bit) }
         .Input(k) => {
             let _ = f.preadmit_seen.set(bit)
-            if !prior_input_admissible(k.kind) { return }
             if k.subject is .Member(id) && wave.removed.contains(id) { return }
+            if seed_obs { seed_prior_input_obs(mut cache, mut wave.obs, k, foreign, ref)? }
+            if !prior_input_admissible(k.kind) { return }
             batch.inputs.push(k)
         }
-        .Output { task, facet, .. } => {
+        .Output { task, facet, seen } => {
             let dep = task_product(mut cache, task.to_u64())?
             let removed = dep.subject is .Member(id) && wave.removed.contains(id)
             let stale_seed = cache.seed is .Some(_) && seed_phase_stale(cache, dep.phase)
@@ -5798,6 +5997,9 @@ priv fn ReadyFrontier.scan_prior_read(
                 return
             }
             let key = output_key(dep, facet)
+            if seed_obs && !high_read(mut cache, false, .Output(key))? {
+                seed_prior_output_obs(mut wave.obs, key, foreign, seen, ref)
+            }
             if wave.computed.contains(dep) {
                 let _ = f.preadmit_seen.set(bit)
                 if wave.lazy_facets.contains(key) && batch.seen_out.insert(key) {
@@ -5873,7 +6075,7 @@ priv fn ReadyFrontier.pre_admit_prior_reads(
             for j in 0..rlen {
                 let ref = cache.rows[row].memos[slot].reads[j]
                 if (ref != 0 && ref == library) || f.preadmit_seen.get(ref.to_u64()) { continue }
-                f.scan_prior_read(mut cache, wave, ref, mut batch)?
+                f.scan_prior_read(mut cache, mut wave, ref, mut batch)?
                 if batch.inputs.len() == LINK_PREADMIT_INPUT_LIMIT {
                     pre_admit_link_inputs(mut owner, mut wave, batch.inputs.view_of())
                     batch.inputs.clear()

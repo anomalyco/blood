@@ -4687,5 +4687,31 @@ else
   fail=$((fail + 1))
   printf 'FAIL is_git_workspace_manifest missing-blob stderr: %s\n' "$(cat "$err")" >&2
 fi
+
+# std/cli/complete.blood and std/cli/complete/bash.blood select the moved interactive PTY suite.
+init_repo r_cli_bash_pty
+put_file r_cli_bash_pty std/cli/complete.blood 'fn c() -> u32 { 1 }'
+put_file r_cli_bash_pty std/cli/complete/bash.blood 'fn b() -> u32 { 1 }'
+put_file r_cli_bash_pty std/cli/complete/bash_tests.blood 'test "bt" {}'
+put_file r_cli_bash_pty std/cli/complete/fish.blood 'fn f() -> u32 { 1 }'
+put_file r_cli_bash_pty std/cli/complete/fish_tests.blood 'test "ft" {}'
+put_file r_cli_bash_pty pkg/pty/cli_bash_complete_tests.blood 'test "pty" {}'
+commit_all r_cli_bash_pty base
+put_file r_cli_bash_pty std/cli/complete/bash.blood 'fn b() -> u32 { 2 }'
+commit_all r_cli_bash_pty edit-bash
+check_select r_cli_bash_pty "std/cli/complete/bash.blood selects bash_tests and pkg/pty PTY suite" HEAD~1 HEAD 0 <<'EOF'
+pkg/pty/cli_bash_complete_tests.blood
+std/cli/complete/bash_tests.blood
+EOF
+put_file r_cli_bash_pty std/cli/complete.blood 'fn c() -> u32 { 2 }'
+commit_all r_cli_bash_pty edit-complete
+check_select r_cli_bash_pty "std/cli/complete.blood selects pkg/pty PTY suite" HEAD~1 HEAD 0 <<'EOF'
+pkg/pty/cli_bash_complete_tests.blood
+EOF
+put_file r_cli_bash_pty std/cli/complete/fish.blood 'fn f() -> u32 { 2 }'
+commit_all r_cli_bash_pty edit-fish
+check_select r_cli_bash_pty "std/cli/complete/fish.blood does not select pkg/pty PTY suite" HEAD~1 HEAD 0 <<'EOF'
+std/cli/complete/fish_tests.blood
+EOF
 printf 'ci-select-compiler-tests-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
