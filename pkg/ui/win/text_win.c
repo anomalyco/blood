@@ -2213,6 +2213,7 @@ bool ui_text_query_cleartype_params(const UiText *t, void *hmonitor, UiClearType
     *out = (UiClearTypeParams){
         .gamma = 1.8f,
         .enhanced_contrast = 0.5f,
+        .grayscale_enhanced_contrast = 1.0f,
         .cleartype_level = 1.0f,
         .bgr = false,
         .flat = false,
@@ -2232,6 +2233,7 @@ bool ui_text_query_cleartype_params(const UiText *t, void *hmonitor, UiClearType
 
     FLOAT gamma = rp->lpVtbl->GetGamma(rp);
     FLOAT ec = rp->lpVtbl->GetEnhancedContrast(rp);
+    FLOAT gray_ec = 1.0f;
     FLOAT ctl = rp->lpVtbl->GetClearTypeLevel(rp);
     DWRITE_PIXEL_GEOMETRY geom = rp->lpVtbl->GetPixelGeometry(rp);
 
@@ -2265,11 +2267,26 @@ bool ui_text_query_cleartype_params(const UiText *t, void *hmonitor, UiClearType
             }
             DW_RELEASE(ga);
         }
+        IDWriteGlyphRunAnalysis *ga_gray = NULL;
+        if (SUCCEEDED(t->factory->lpVtbl->CreateGlyphRunAnalysis(
+                t->factory, &gr, NULL,
+                DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                DWRITE_MEASURING_MODE_NATURAL,
+                DWRITE_GRID_FIT_MODE_ENABLED,
+                DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                0.0f, 0.0f, &ga_gray)) && ga_gray) {
+            FLOAT gbg = gamma, gbec = gray_ec, gbctl = 0.0f;
+            if (SUCCEEDED(ga_gray->lpVtbl->GetAlphaBlendParams(ga_gray, rp, &gbg, &gbec, &gbctl))) {
+                gray_ec = gbec;
+            }
+            DW_RELEASE(ga_gray);
+        }
     }
     DW_RELEASE(rp);
 
     out->gamma = (isfinite(gamma) && gamma > 0.0f) ? gamma : 1.8f;
     out->enhanced_contrast = (isfinite(ec) && ec >= 0.0f) ? ec : 0.0f;
+    out->grayscale_enhanced_contrast = (isfinite(gray_ec) && gray_ec >= 0.0f) ? gray_ec : 1.0f;
     out->cleartype_level = isfinite(ctl) ? fminf(fmaxf(ctl, 0.0f), 1.0f) : 1.0f;
     out->bgr = (geom == DWRITE_PIXEL_GEOMETRY_BGR);
     out->flat = (geom == DWRITE_PIXEL_GEOMETRY_FLAT);

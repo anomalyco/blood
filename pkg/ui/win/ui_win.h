@@ -159,9 +159,10 @@ void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
 // DirectWrite ClearType blend parameters resolved from IDWriteRenderingParams (per-monitor when
 // hmonitor is non-NULL, otherwise the system default) and IDWriteGlyphRunAnalysis::GetAlphaBlendParams.
 typedef struct UiClearTypeParams {
-    float gamma;             // DirectWrite blend gamma (default 1.8)
-    float enhanced_contrast; // DirectWrite enhanced contrast (default 0.5)
-    float cleartype_level;   // 0.0 (grayscale) .. 1.0 (full ClearType)
+    float gamma;                       // DirectWrite blend gamma (default 1.8)
+    float enhanced_contrast;           // DirectWrite ClearType enhanced contrast (default 0.5)
+    float grayscale_enhanced_contrast; // DirectWrite grayscale enhanced contrast (default 1.0)
+    float cleartype_level;             // 0.0 (grayscale) .. 1.0 (full ClearType)
     bool  bgr;               // true when pixel geometry is DWRITE_PIXEL_GEOMETRY_BGR
     bool  flat;              // true when pixel geometry is DWRITE_PIXEL_GEOMETRY_FLAT
 } UiClearTypeParams;

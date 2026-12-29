@@ -76,7 +76,9 @@ static double undo_white_text_cov(double b) {
     const double bg_lin = 0.004776953480693729;
     double l = bg_lin + b * (1.0 - bg_lin);
     double s = (l <= 0.0031308) ? (12.92 * l) : (1.055 * pow(l, 1.0 / 2.4) - 0.055);
-    double a = (s - bg_srgb) / (1.0 - bg_srgb);
+    const double gamma = 1.8; // Default DirectWrite grayscale blend gamma on headless surfaces.
+    double bg_g = pow(bg_srgb, gamma);
+    double a = (pow(s > 0.0 ? s : 0.0, gamma) - bg_g) / (1.0 - bg_g);
     return a > 1.0 ? 1.0 : (a > 0.0 ? a : 0.0);
 }
 
@@ -2330,6 +2332,7 @@ static bool test_cleartype_render(bool prefer_warp) {
         dw_ok = q_def && q_mon
              && isfinite(dwp_def.gamma) && dwp_def.gamma > 0.0f && dwp_def.gamma <= 256.0f
              && isfinite(dwp_def.enhanced_contrast) && dwp_def.enhanced_contrast >= 0.0f
+             && isfinite(dwp_def.grayscale_enhanced_contrast) && dwp_def.grayscale_enhanced_contrast >= 0.0f
              && dwp_def.cleartype_level >= 0.0f && dwp_def.cleartype_level <= 1.0f
              && isfinite(dwp_mon.gamma) && dwp_mon.gamma > 0.0f && dwp_mon.gamma <= 256.0f
              && isfinite(dwp_mon.enhanced_contrast) && dwp_mon.enhanced_contrast >= 0.0f
@@ -2577,8 +2580,46 @@ static bool test_cleartype_render(bool prefer_warp) {
         (void)ui_gpu_render(dg, &q_op0, 1u, NULL, 0u, &r_op0, 1u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
         os_off_ok = os_off_ok && ui_text_atlas_rgba(ui_gpu_text(dg)) == NULL && !ui_gpu_test_has_ct_atlas(dg);
 
-        ui_gpu_test_set_cleartype_params(true, true, false, 1800u, 0.5f, 1.0f, false);
+        // Transparent DComp grayscale text (resolved by dcomp_fs and composited in sRGB by DWM)
+        // must match opaque-backed grayscale text without double-gamma alpha crush (dark & light).
         ui_gpu_test_set_capture_backbuffer(dg, true);
+        ui_gpu_test_set_cleartype_params(true, false, false, 1800u, 0.5f, 1.0f, false);
+        {
+            QuadInst gq[2] = {
+                make_quad(0.0f, 0.0f, (float)W, 40.0f, 15u, 15u, 15u, 0.0f),
+                make_quad(0.0f, 40.0f, (float)W, 40.0f, 240u, 240u, 240u, 0.0f),
+            };
+            TextRun grs[2] = {
+                make_run(8.0f, 8.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u),
+                make_run(8.0f, 48.0f, 220.0f, 24.0f, 0u, slen, 13u, 0u),
+            };
+            grs[0].rgba[0] = 240u; grs[0].rgba[1] = 240u; grs[0].rgba[2] = 240u; grs[0].align = UI_RUN_ON_DARK;
+            grs[1].rgba[0] = 0u;   grs[1].rgba[1] = 0u;   grs[1].rgba[2] = 0u;   grs[1].align = UI_RUN_ON_LIGHT;
+            (void)ui_gpu_render(dg, gq, 2u, NULL, 0u, grs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+            bool g_op_rd = (ui_gpu_test_read_backbuffer(dg, px2, nbytes) == nbytes);
+            (void)ui_gpu_render(dg, NULL, 0u, NULL, 0u, grs, 2u, (const uint8_t *)sample, slen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+            bool g_tr_rd = (ui_gpu_test_read_backbuffer(dg, bb, nbytes) == nbytes);
+            int max_diff = 0;
+            bool g_premul_ok = g_op_rd && g_tr_rd;
+            for (uint32_t y = 0u; g_premul_ok && y < 80u; y++) {
+                float bg_v = (y < 40u) ? 15.0f : 240.0f;
+                for (uint32_t x = 0u; x < W; x++) {
+                    const uint8_t *op = px_at(px2, W, x, y);
+                    const uint8_t *tr = px_at(bb, W, x, y);
+                    if (tr[0] > tr[3] || tr[1] > tr[3] || tr[2] > tr[3]) { g_premul_ok = false; break; }
+                    float inv_a = 1.0f - ((float)tr[3] / 255.0f);
+                    for (uint32_t c = 0u; c < 3u; c++) {
+                        int comp = (int)lroundf((float)tr[c] + bg_v * inv_a);
+                        int d = comp - (int)op[c];
+                        if (d < 0) d = -d;
+                        if (d > max_diff) max_diff = d;
+                    }
+                }
+            }
+            os_off_ok = os_off_ok && g_premul_ok && (max_diff <= 4);
+        }
+
+        ui_gpu_test_set_cleartype_params(true, true, false, 1800u, 0.5f, 1.0f, false);
 #else
         (void)SetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", "1");
         ui_gpu_refresh_cleartype();
