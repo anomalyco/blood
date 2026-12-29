@@ -4224,6 +4224,9 @@ for _tf in   compiler/eval/interp_scalar_tests.blood   compiler/check/scalar_tes
 do
   put_file r56 "$_tf" 'test "t" {}'
 done
+put_file r56 compiler/syntax/parse_foreign.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/syntax/parse_foreign_tests.blood 'test "t" {}'
+put_file r56 compiler/syntax/foreign_tests.blood 'test "t" {}'
 put_file r56 compiler/lint/copy_rules.blood 'fn f() -> u32 { 1 }'
 put_file r56 compiler/lint/copy_rules/borrow_arg.blood 'fn f() -> u32 { 1 }'
 put_file r56 compiler/lint/copy_rules/extra_tests.blood 'test "t" {}'
@@ -4265,6 +4268,7 @@ compiler/query/stage/types.blood|compiler/drive/trait_defaults_tests.blood
 compiler/query/stage/types/closure.blood|compiler/drive/trait_defaults_tests.blood
 compiler/resolve/pat.blood|compiler/check/pattern_bare_tests.blood compiler/resolve/pat_bare_tests.blood
 compiler/check/pattern.blood|compiler/check/pattern_bare_tests.blood
+compiler/syntax/parse_foreign.blood|compiler/syntax/foreign_tests.blood compiler/syntax/parse_foreign_tests.blood
 compiler/syntax/parse/control.blood|compiler/resolve/pat_bare_tests.blood compiler/syntax/parse_empty_body_tests.blood compiler/syntax/parse_if_chain_tests.blood compiler/syntax/parse_let_mut_tests.blood compiler/syntax/parse_pat_tests.blood compiler/syntax/parse_while_tests.blood compiler/syntax/parse_words_tests.blood
 compiler/find/replace/template.blood|compiler/find/find_tests.blood compiler/find/gt_index_tests.blood
 compiler/find/replace/extra_tests.blood|compiler/find/replace/extra_tests.blood
