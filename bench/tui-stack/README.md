@@ -42,8 +42,11 @@ blood --db /tmp/tui-stack-db build --dev bench.tui_stack.main -o /tmp/tui-stack-
   snapshot explicitly with `git add -f` when desired.
 - **CLI parsing and raw-byte paths:** arguments are parsed with `std.cli` from
   `std.os.args_bytes()`, and usage errors are mapped to path-free exit-2 diagnostics. `--out`
-  preserves raw `std.path.OsPath` bytes on POSIX through parent creation and `open_os` append, so
-  non-UTF-8 filenames never alias a `U+FFFD` sibling. `--repo`, `--blood` (and `BLOOD`), and
+  preserves raw `std.path.OsPath` bytes on POSIX through `stat_follow_os` and `open_os` append, so
+  non-UTF-8 filenames (and files inside an existing non-UTF-8 parent directory) never alias a
+  `U+FFFD` sibling. Missing UTF-8 parent directories are created via `std.sys.Fs.make_dir_all`;
+  missing non-UTF-8 parent directories fail closed with exit 2 because `std.sys.Fs` does not yet
+  provide `make_dir_all_os` in the released `std-store`. `--repo`, `--blood` (and `BLOOD`), and
   `--bbench` feed `str`-only `std.sys` APIs and reject invalid UTF-8 with exit 2 before any side
   effects. `--runs` is bounded to `1..10000`, `--warmup` to `0..10000`, and `--threads` to `1..8`.
 - **No hostnames or paths emitted:** JSONL output, `--dry-run` JSON, and stderr diagnostics omit
