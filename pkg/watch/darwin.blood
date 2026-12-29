@@ -231,33 +231,33 @@ priv fn DarwinWatch.emit(
     mut dw: DarwinWatch,
     mut core: Core,
     idx: u64,
-    rec: std.sys.DarwinWatchRecord,
+    flags: u32,
     mut parents: std.BTreeMap<Vec<u8>, DarwinParentScan>,
 ) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let r: view DarwinRoot = dw.roots[idx]
-    if darwin_root_changed(rec.flags) {
+    if darwin_root_changed(flags) {
         // The directory itself moved: `FSEvents` ends this stream here, so the record is about the
         // root, not a path inside it. The root is reported once for the consumer's rescan and
         // `pump` retires the stream; nothing after it can be believed.
         core.push_overflow(r.pub_id)
         return true
     }
-    if (rec.flags & std.sys.PAL_WATCH_DARWIN_LOST) != 0u32 {
+    if (flags & std.sys.PAL_WATCH_DARWIN_LOST) != 0u32 {
         core.push_overflow(r.pub_id)
         return false
     }
     if !darwin_strip_root(dw.path.view_of(), r.root, mut dw.rel) { return false }
-    let is_dir: bool = (rec.flags & std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR) != 0u32
+    let is_dir: bool = (flags & std.sys.PAL_WATCH_DARWIN_ITEM_IS_DIR) != 0u32
     if core.is_ignored_ancestors(r.pub_id, dw.rel.view_of(), is_dir) { return false }
     // One raw-byte `lstat` per event, plus a stored-name check on renames and ambiguous removes
     // (case-insensitive APFS still resolves the old spelling): existence separates the two halves
     // of a rename, and birth time separates a create from the first edit to an existing file,
     // without treating non-UTF-8 paths as absent.
     let since_ns: i64 = std.sys.pal_watch_darwin_started_ns(r.ctx)
-    let check_rel: [u8] = if darwin_needs_case_check(rec.flags) { dw.rel.view_of() } else { b"" }
+    let check_rel: [u8] = if darwin_needs_case_check(flags) { dw.rel.view_of() } else { b"" }
     let sighted: DarwinSighted =
         darwin_sight_path(dw.path.view_of(), dw.known[idx], since_ns, check_rel, mut parents)
-    let kind: Kind = match darwin_kind_of(rec.flags, sighted) {
+    let kind: Kind = match darwin_kind_of(flags, sighted) {
         .Some(k) => k,
         .None => return false,
     }
@@ -267,7 +267,7 @@ priv fn DarwinWatch.emit(
     false
 }
 
-/// Cached fallback scan of one parent directory for a single `drain()`, keyed by full parent path
+/// Cached fallback scan of one parent directory for a single queued wave, keyed by parent path
 /// in a `std.BTreeMap` (ordered, so untrusted filenames cannot trigger hash collisions).
 priv enum DarwinParentScan {
     /// Parent is absent or its stored `F_GETPATH` spelling no longer matches its relative path.
@@ -334,8 +334,8 @@ priv fn darwin_scan_parent(parent: [u8], parent_rel: [u8]) -> DarwinParentScan
     }
 }
 
-/// Looks up `leaf` in `parent`'s cached per-`drain()` scan, populating `parents` on first miss so
-/// a burst of fallback events in one directory scans it once instead of `O(N^2)`.
+/// Looks up `leaf` in `parent`'s cached per-wave scan, populating `parents` on first miss so a
+/// burst of fallback events in one directory scans it once (`O(M)` dirent reads).
 priv fn darwin_parent_has_leaf(
     mut parents: std.BTreeMap<Vec<u8>, DarwinParentScan>,
     parent: [u8],
@@ -441,22 +441,50 @@ priv struct DarwinDrain {
     priv ended: bool,
 }
 
+/// Emits one snapshotted wave of `(flags, path)` records in order under a fresh `parents` cache,
+/// so every record checked against a parent scan was queued before that scan ran. Stops on
+/// `RootChanged` (`ended == true`), after which `pump` detaches the stream.
+priv fn darwin_emit_wave(
+    mut dw: DarwinWatch, mut core: Core, idx: u64, wave: Vec<(u32, Vec<u8>)>,
+) -> DarwinDrain needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let parents: std.BTreeMap<Vec<u8>, DarwinParentScan> = std.BTreeMap.new()
+    let got: u64 = 0u64
+    for i in 0u64..wave.len() {
+        let (flags, path) = wave[i]
+        dw.path.clear()
+        dw.path.push_bytes(path.view_of())
+        got += 1u64
+        if dw.emit(mut core, idx, flags, mut parents) { return DarwinDrain { got, ended: true } }
+    }
+    DarwinDrain { got, ended: false }
+}
+
 /// Empties one root's ring into the coalescer until it is empty or a record ends the stream, then
-/// raises an overflow when the callback had to drop a record for want of room.
+/// raises an overflow when the callback had to drop a record for want of room. Case-checked records
+/// snapshot currently queued entries (capped at `PAL_WATCH_DARWIN_RING_SLOTS`) into one wave so
+/// concurrent ring appends arriving during a scan are emitted under a fresh `parents` cache.
 priv fn DarwinWatch.drain(mut dw: DarwinWatch, mut core: Core, idx: u64) -> DarwinDrain needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let r: view DarwinRoot = dw.roots[idx]
     let got: u64 = 0u64
     let ended: bool = false
-    let parents: std.BTreeMap<Vec<u8>, DarwinParentScan> = std.BTreeMap.new()
-    loop {
-        match std.sys.pal_watch_darwin_next(r.ctx, mut dw.path) {
-            .Some(value) => {
-                ended = dw.emit(mut core, idx, value, mut parents)
-                got += 1u64
-                if ended { break () }
-            },
-            .None => break (),
+    let empty_parents: std.BTreeMap<Vec<u8>, DarwinParentScan> = std.BTreeMap.new()
+    while !ended {
+        let .Some(first) = std.sys.pal_watch_darwin_next(r.ctx, mut dw.path) else { break () }
+        if !darwin_needs_case_check(first.flags) {
+            ended = dw.emit(mut core, idx, first.flags, mut empty_parents)
+            got += 1u64
+            continue
         }
+        let wave: Vec<(u32, Vec<u8>)> = [(first.flags, std.slice.to_vec(dw.path.view_of()))]
+        let stop = darwin_root_changed(first.flags)
+        while !stop && wave.len() < std.sys.PAL_WATCH_DARWIN_RING_SLOTS {
+            let .Some(next) = std.sys.pal_watch_darwin_next(r.ctx, mut dw.path) else { break () }
+            wave.push((next.flags, std.slice.to_vec(dw.path.view_of())))
+            stop = darwin_root_changed(next.flags)
+        }
+        let d = darwin_emit_wave(mut dw, mut core, idx, wave)
+        got += d.got
+        ended = d.ended
     }
     if !ended && std.sys.pal_watch_darwin_take_overrun(r.ctx) > 0u64 {
         core.push_overflow(r.pub_id)
