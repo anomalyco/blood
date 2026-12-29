@@ -76,8 +76,23 @@ mutable local state, and `std.mem.Arena`.
   `listChanged: true` for `.Notify` domains) and `Session.Config.resource_subscriptions = true`
   (to advertise `resources.subscribe: true`) when handling forwarded `subscriptions/listen`
   requests.
-- **Out of scope for `2026-07-28`:** `input_required` multi-round-trip results, and
-  `io.modelcontextprotocol/tasks`.
+- **Multi-round-trip requests (`input_required`, SEP-2322):** `2026-07-28` `tools/call`,
+  `prompts/get`, and `resources/read` support single-shot `input_required` replies via
+  `encode_input_required` and `Session.reply_input_required` (delegating to `Session.reply_raw`),
+  with typed form and URL `elicitation/create` (`InputRequest.ElicitForm`, `InputRequest.ElicitUrl`)
+  plus open `InputRequest.Other` / `InputResponse.Other` for other methods. `Session` forwards
+  top-level `params.inputResponses` and opaque `params.requestState` on `Tool.Call.input`,
+  `Resource.Read.input`, and `Prompt.Get.input` (rejecting non-object `inputResponses` and
+  non-string `requestState` with `-32602`). `elicitation_support`, `elicitation_capability`, and
+  `missing_client_capability` (`ERROR_MISSING_CLIENT_CAPABILITY`, `-32021`) cover capability
+  checks. There is no hidden retry loop (callers drive each round with a fresh request ID so human
+  wait is never charged to network timers) and no runtime JSON Schema validator (`requestedSchema`
+  is checked only for top-level `"type": "object"` and an object `"properties"` field). URL-mode
+  targets allow `https://` or loopback `http://` only, rejecting userinfo, spaces, and control
+  characters; `requestState` is bounded by `InputLimits` and never echoed in error messages.
+- **Extensions in sibling packages:** `io.modelcontextprotocol/tasks` (`pkg/mcp/tasks`),
+  `io.modelcontextprotocol/events` (`pkg/mcp/events`), and `io.modelcontextprotocol/skills`
+  (`pkg/mcp/skills`).
 - **Framing & safety:** `id: null` and JSON-RPC batches are rejected with `-32600` (malformed
   batches such as `[1, bad` return `-32700`). Invalid UTF-8 and lone UTF-16 surrogates return
   `-32700`. Error responses with an unreadable `id` omit `"id"` once `2025-11-25` is negotiated or
