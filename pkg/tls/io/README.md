@@ -9,15 +9,26 @@
 
 ## Handshake
 
-Construct a client or server with `Handshake.client` or `Handshake.server`. The socket must already be non-blocking. Call `Handshake.drive` once after construction, then again each time the socket is ready. A drive at or after the deadline fails with `HandshakeError.Timeout`.
+Construct a client or server with `Handshake.client`, `Handshake.server`, or the timestamped
+`Handshake.server_at` required for client authentication. The socket must already be non-blocking.
+Call `Handshake.drive` once after construction, then again each time the socket is ready. A drive
+at or after the deadline fails with `HandshakeError.Timeout`.
 
 `Drive.Waiting` retains the handshake. `Drive.Open` returns an established `Stream`. `HandshakeError` is `Timeout`, `Io` (socket failure or EOF before the handshake finishes) or `Protocol` (TLS failure). Every failure closes the socket and wipes handshake state. `Handshake.close` does the same for a waiting handshake.
 
-If your event loop owns the deadline, construct with `Handshake.client_manual` or `Handshake.server_manual` and call `Handshake.advance()` instead. The client timestamp still sets the time for certificate checks. Check the deadline before each advance and call `Handshake.close` on timeout. Manual handshakes have no internal deadline. Calling `drive` on one closes the socket and fails with `HandshakeError.Timeout`.
+If your event loop owns the deadline, construct with `Handshake.client_manual`,
+`Handshake.server_manual`, or `Handshake.server_manual_at` and call `Handshake.advance()` instead.
+The client timestamp and the timestamped server constructor set certificate validation times. Check
+the deadline before each advance and call `Handshake.close` on timeout. Manual handshakes have no
+internal deadline. Calling `drive` on one closes the socket and fails with
+`HandshakeError.Timeout`.
 
 `advance` returns the same `Drive` states and fails with the original `tls.Error`. `Io { fault }` carries the socket's `std.sys.IoError`, `Truncated { at }` identifies the phase interrupted by EOF, and `Protocol { rule, at }` keeps the rejected rule and phase.
 
-On `Waiting`, watch for writes if `Handshake.wants_write()` is true, otherwise reads. On `Open`, `Stream.alpn()` retains the selected protocol for the lifetime of the stream (`None` if none was negotiated).
+On `Waiting`, watch for writes if `Handshake.wants_write()` is true, otherwise reads. On `Open`,
+`Stream.alpn()` retains the selected protocol for the lifetime of the stream (`None` if none was
+negotiated). `Stream.peer_cert_der()` returns the verified client leaf on a server stream, or
+`.None` on a client stream or when no client certificate was presented.
 
 Use `Handshake.borrow_fd` or `Stream.borrow_fd` to register the socket with `std.sys.Poll`. A borrowed descriptor is valid only while its owner is alive. Borrow again from the `Stream` after `Drive.Open`.
 
