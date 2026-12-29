@@ -35,10 +35,21 @@ the public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
   payloads inside `Task.State` so a `completed` task without `result`, a `failed` task without
   `error`, or an `input_required` task without `inputRequests` cannot be constructed. Base `Task`
   stays separate because `CreateTaskResult` carries only base metadata.
-- **Strict `ttlMs` and `pollIntervalMs` validation:** matching the `2026-07-28` schema and
-  conformance checks, `ttlMs` is required on the wire as either `null` (`.None`) or a positive
-  integer, and `pollIntervalMs` is optional and must be a positive integer when present. Zero and
-  negative values are rejected; legacy `ttl` and `pollInterval` keys are never emitted.
+- **`2026-07-28` revision gate:** `get`, `update`, and `cancel` reject handshake-era clients with
+  `mcp.client.Error.Kind.VersionMismatch`, and `parse_request` rejects non-modern requests with
+  `-32601` before checking client capabilities. Note that `mcp.Session.Config.extensions` is
+  advertised in both `initialize` and `server/discover`.
+- **Strict `ttlMs` and `pollIntervalMs` validation:** matching the official MCP conformance
+  `wire-fields.ts` checks (stricter than `schema.json`'s `@format int`), `ttlMs` is required on the
+  wire as either `null` (`.None`) or a positive integer, and `pollIntervalMs` is optional and must
+  be a positive integer when present. Zero, negative, and non-integer values are rejected; legacy
+  `ttl` and `pollInterval` keys are never emitted.
+- **Bounded, non-echoed `taskId`:** `taskId` is capped at `1_024` bytes (matching
+  `mcp.Session.Config.max_id_bytes`; configurable in `Store.Config.max_task_id_bytes`). Error
+  messages never echo `taskId`, unknown method names, or untrusted `resultType` / `status` strings.
+- **Deferred `subscriptions/listen` `taskIds`:** `notify_status` and `decode_notification` handle
+  `notifications/tasks` payloads, while `subscriptions/listen` `taskIds` request/ack helpers are
+  deferred.
 - **No `mcp.http` dependency:** `name_header_mappings()` returns `Vec<(str, str)>` so callers
   using `pkg/mcp/http` can convert entries into `mcp.http.NameMapping` without pulling HTTP/SSE
   code into stdio-only consumers.
@@ -47,10 +58,6 @@ the public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
   package remains `caps: []`. Because task IDs may act as bearer tokens, servers must generate
   them with a cryptographically secure random source and enforce authorization per request.
 - **Task-augmented `tools/call` on `mcp.Session`:** `encode_task_created` returns
-  `(body, "task")` for `Session.reply_raw` (and includes `"resultType":"task"` for standalone
-  framing). Today `mcp.Session.reply_tool` always emits `resultType: "complete"` and
-  `mcp.Session.reply_raw` only accepts `Event.Request` (`.Raw`) calls, returning
-  `ReplyStatus.Unknown` for `Event.CallTool`. Emitting `CreateTaskResult` directly for an
-  `Event.CallTool` requires a small follow-up hook in `pkg/mcp` (for example
-  `Session.reply_tool_raw`
-  or allowing `Session.reply_raw` on modern `Event.CallTool` calls).
+  `(body, "task")` (with `"resultType":"task"` also included in `body` for standalone framing).
+  Pass `(body, result_type)` to `mcp.Session.reply_raw(call.id, move body, result_type)`, which
+  accepts pending `Event.CallTool` as well as `Event.Request` calls on `2026-07-28`.
