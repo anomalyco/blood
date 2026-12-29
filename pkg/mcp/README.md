@@ -59,7 +59,7 @@ mutable local state, and `std.mem.Arena`.
 - **Framing & safety:** `id: null` and JSON-RPC batches are rejected with `-32600` (malformed
   batches such as `[1, bad` return `-32700`). Invalid UTF-8 and lone UTF-16 surrogates return
   `-32700`. Error responses with an unreadable `id` omit `"id"` once `2025-11-25` is negotiated or
-  a modern `_meta["io.modelcontextprotocol/protocolVersion"]` string has been seen (and emit
+  any `_meta["io.modelcontextprotocol/protocolVersion"]` string has been seen (and emit
   `"id":null` otherwise, such as while `Uninitialized` or on `2025-06-18`). `Schema` and
   `JsonObject` are sealed, validated, and compacted with no `\r` or `\n` while preserving exact
   number lexemes. `Schema` validates strict JSON syntax (UTF-8, no lone surrogates) and top-level
