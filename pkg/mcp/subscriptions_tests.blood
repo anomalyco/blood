@@ -85,6 +85,37 @@ test "SubscriptionFilter encode, decode, dedup, and open extra fields" {
     assert bad_core is .Err(_)
     let bad_empty = try updated.with_extra_field("", JsonValue.parse("1")?)
     assert bad_empty is .Err(_)
+
+    // Duplicate non-core keys (including escaped) deduplicate last-key-wins in first-seen order.
+    let dup_obj = JsonObject.parse(r#"{"a":1,"b":2,"\u0061":3,"b":4}"#)?
+    let dup_dec = SubscriptionFilter.decode(dup_obj)?
+    assert dup_dec.extra is .Some(de) && de.as_str() == r#"{"a":3,"b":4}"#
+    let dup_enc = (SubscriptionFilter { extra: .Some(dup_obj) }).encode()?
+    assert dup_enc.as_str() == r#"{"a":3,"b":4}"#
+
+    // 64-field boundary: 64 ok, replacing one of 64 ok, adding 65th fails.
+    let f64 = SubscriptionFilter {}
+    let one = JsonValue.parse("1")?
+    for i in 0..64 {
+        f64 = f64.with_extra_field("k$i", one)?
+    }
+    let f64_rep = f64.with_extra_field("k63", JsonValue.parse("2")?)?
+    assert (try f64_rep.encode()) is .Ok(_)
+    assert (try f64_rep.with_extra_field("k64", one)) is .Err(_)
+
+    // 2 MiB extra byte-cap enforced in decode, encode, and with_extra_field.
+    let big_str = sub_repeat('z', 2_097_152)
+    let big_val = JsonValue.parse("\"$big_str\"")?
+    assert (try (SubscriptionFilter {}).with_extra_field("big", big_val)) is .Err(_)
+    let big_obj = JsonObject.parse("{\"big\":\"$big_str\"}")?
+    assert (try SubscriptionFilter.decode(big_obj)) is .Err(_)
+    assert (try (SubscriptionFilter { extra: .Some(big_obj) }).encode()) is .Err(_)
+
+    // URI control bytes rejected on encode.
+    let ctrl_f = SubscriptionFilter { resource_subscriptions: ["file:///a\nb"] }
+    assert (try ctrl_f.encode()) is .Err(_)
+    let del_f = SubscriptionFilter { resource_subscriptions: ["file:///a\u{007f}b"] }
+    assert (try del_f.encode()) is .Err(_)
 }
 
 test "parse_listen_request passthrough, era gate, validation, and no-echo bounds" {
@@ -115,6 +146,12 @@ test "parse_listen_request passthrough, era gate, validation, and no-echo bounds
     }
     let _ = expect_parse_err(legacy, jsonrpc.ERR_METHOD_NOT_FOUND)
 
+    // Empty notifications object is accepted.
+    let empty_frame = sub_modern_listen_frame("2", r#""notifications":{}"#)
+    let .Some(.Request { request: empty_req }) = s.feed(empty_frame) else { assert false; return }
+    let .Some(empty_listen) = parse_listen_request(empty_req)? else { assert false; return }
+    assert empty_listen.notifications.is_empty()
+
     // Invalid params -> -32602.
     let bad_cases = [
         "",
@@ -125,6 +162,9 @@ test "parse_listen_request passthrough, era gate, validation, and no-echo bounds
         r#""notifications":{"resourceSubscriptions":"file:///a"}"#,
         r#""notifications":{"resourceSubscriptions":[42]}"#,
         r#""notifications":{"resourceSubscriptions":[""]}"#,
+        r#""notifications":{"resourceSubscriptions":["file:///a\u0000b"]}"#,
+        r#""notifications":{"resourceSubscriptions":["file:///a\u001fb"]}"#,
+        r#""notifications":{"resourceSubscriptions":["file:///a\u007fb"]}"#,
     ]
     for i in 0..bad_cases.len() {
         let frame = sub_modern_listen_frame("${10 + i}", bad_cases[i])
@@ -168,7 +208,7 @@ test "parse_listen_request passthrough, era gate, validation, and no-echo bounds
     let _ = expect_parse_err(ext_req, jsonrpc.ERR_INVALID_PARAMS)
 }
 
-test "Session subscription wire frames tag string and int subscriptionId and close cleanly" {
+test "Session subscription wire frames tag string subscriptionId, sanitize _meta, and close" {
     let s = sub_forward_session()?
     let frame = sub_modern_listen_frame(
         "\"sub-42\"",
@@ -183,13 +223,23 @@ test "Session subscription wire frames tag string and int subscriptionId and clo
     assert s.ack_subscription(listen.id, listen.notifications)?
     assert s.notify_subscription_list_changed(listen.id, .Tools)
     assert s.notify_subscription_resource_updated(listen.id, "file:///cfg")?
-    let custom_params = JsonObject.parse(
-        r#"{"k":1,"_meta":{"trace":"abc","io.modelcontextprotocol/subscriptionId":"spoof"}}"#,
-    )?
+    assert (try s.notify_subscription_resource_updated(listen.id, "file:///bad\r\n")) is .Err(_)
+    assert (try s.notify_subscription_resource_updated(listen.id, "file:///bad\u{007f}")) is .Err(_)
+    let cp = std.bytes.Bytes.new()
+    cp.push_str(r#"{"k":1,"\u005fmeta":{"trace":"abc","#)
+    cp.push_str(r#""io.modelcontextprotocol/\u0073ubscriptionId":"spoof"}}"#)
+    let custom_params = JsonObject.parse(cp.into_str_lossy())?
     assert s.notify_subscription(
         listen.id,
         "notifications/events/list_changed",
         .Some(custom_params),
+    )
+    // Trailing non-object _meta clears the earlier _meta object (last-key-wins).
+    let reset_meta = JsonObject.parse(r#"{"_meta":{"stale":"drop"},"_meta":null}"#)?
+    assert s.notify_subscription(
+        listen.id,
+        "notifications/events/list_changed",
+        .Some(reset_meta),
     )
     assert s.close_subscription(listen.id) is .Queued
     // Closing again is .Unknown; notifying after close returns false.
@@ -197,8 +247,8 @@ test "Session subscription wire frames tag string and int subscriptionId and clo
     assert !s.notify_subscription_list_changed(listen.id, .Tools)
 
     let frames = s.take_outbound()
-    assert frames.len() == 5
-    for i in 0..4 {
+    assert frames.len() == 6
+    for i in 0..5 {
         assert frames[i].kind == .CallNotification { call: listen.id }
         let doc = std.json.Doc.parse_with(frames[i].bytes.to_str()?, strict_parse_options())?
         let .Some(params) = doc.root().get("params") else { assert false; return }
@@ -210,28 +260,91 @@ test "Session subscription wire frames tag string and int subscriptionId and clo
     let d0 = std.json.Doc.parse_with(frames[0].bytes.to_str()?, strict_parse_options())?
     assert d0.root().get("method") is .Some(m0)
         && m0.as_str() == .Some(NOTIFICATION_SUBSCRIPTIONS_ACKNOWLEDGED)
-    // Custom frame preserved caller _meta.trace while overriding subscriptionId.
-    let d3 = std.json.Doc.parse_with(frames[3].bytes.to_str()?, strict_parse_options())?
+    // Custom frame preserved caller _meta.trace and stripped escaped spoofed subscriptionId.
+    let raw3 = frames[3].bytes.to_str()?
+    assert !raw3.contains("spoof")
+    let d3 = std.json.Doc.parse_with(raw3, strict_parse_options())?
     let .Some(p3) = d3.root().get("params") else { assert false; return }
     let .Some(m3) = p3.get("_meta") else { assert false; return }
     assert m3.get("trace") is .Some(tr) && tr.as_str() == .Some("abc")
+    // Trailing _meta: null did not resurrect the earlier _meta.stale entry.
+    let raw4 = frames[4].bytes.to_str()?
+    assert !raw4.contains("stale")
     // Close frame is a complete result carrying subscriptionId and serverInfo.
-    assert frames[4].kind == .Reply { call: listen.id }
-    let d4 = std.json.Doc.parse_with(frames[4].bytes.to_str()?, strict_parse_options())?
-    let .Some(res) = d4.root().get("result") else { assert false; return }
+    assert frames[5].kind == .Reply { call: listen.id }
+    let d5 = std.json.Doc.parse_with(frames[5].bytes.to_str()?, strict_parse_options())?
+    let .Some(res) = d5.root().get("result") else { assert false; return }
     assert res.get("resultType") is .Some(rt) && rt.as_str() == .Some("complete")
     let .Some(rmeta) = res.get("_meta") else { assert false; return }
     assert rmeta.get(META_SUBSCRIPTION_ID) is .Some(rsid) && rsid.as_str() == .Some("sub-42")
     assert rmeta.get("io.modelcontextprotocol/serverInfo") is .Some(_)
 
-    // extract_subscription_id rejects null/bool/overlong IDs and returns .None when absent.
+    // extract_subscription_id rejects null, bool, float, object, array, and overlong string IDs.
     assert extract_subscription_id(.None)? is .None
     assert extract_subscription_id(.Some(JsonValue.parse("{}")?))? is .None
-    let bad_null = JsonValue.parse(r#"{"_meta":{"io.modelcontextprotocol/subscriptionId":null}}"#)?
-    assert (try extract_subscription_id(.Some(bad_null))) is .Err(_)
+    let bad_sids = ["null", "true", "false", "1.0", "1.5", "{}", "[1]"]
+    for i in 0..bad_sids.len() {
+        let v = JsonValue.parse(
+            "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${bad_sids[i]}}}",
+        )?
+        assert (try extract_subscription_id(.Some(v))) is .Err(_)
+    }
     let long_sid = sub_repeat('s', 1_025)
     let bad_long = JsonValue.parse(
         "{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":\"$long_sid\"}}",
     )?
     assert (try extract_subscription_id(.Some(bad_long))) is .Err(_)
+}
+
+test "server/discover advertises listChanged and subscribe on 2026-07-28 only when opted in" {
+    let disc = std.bytes.Bytes.new()
+    disc.push_str(r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"#)
+    disc.push_str(r#""io.modelcontextprotocol/protocolVersion":"2026-07-28","#)
+    disc.push_str(r#""io.modelcontextprotocol/clientCapabilities":{}}}}"#)
+    let disc_frame = disc.into_str_lossy()
+
+    let off_cfg = Session.Config {
+        server: Implementation { name: "srv", version: "1.0" },
+        tool_changes: .Notify,
+        resource_changes: .Notify,
+        prompt_changes: .Notify,
+    }
+    let off = Session.new(move off_cfg, Catalog.new()?)?
+    assert off.feed(disc_frame) is .None
+    let off_out = off.take_outbound()
+    assert off_out.len() == 1
+    let off_doc = std.json.Doc.parse_with(off_out[0].bytes.to_str()?, strict_parse_options())?
+    let .Some(off_res) = off_doc.root().get("result") else { assert false; return }
+    let .Some(off_caps) = off_res.get("capabilities") else { assert false; return }
+    assert off_caps.get("tools") is .Some(ot) && ot.get("listChanged") is .None
+    assert off_caps.get("resources") is .Some(or_)
+        && or_.get("listChanged") is .None
+        && or_.get("subscribe") is .None
+    assert off_caps.get("prompts") is .Some(op) && op.get("listChanged") is .None
+
+    let on_cfg = Session.Config {
+        server: Implementation { name: "srv", version: "1.0" },
+        tool_changes: .Notify,
+        resource_changes: .Notify,
+        prompt_changes: .Fixed,
+        modern_subscriptions: true,
+        resource_subscriptions: true,
+        unhandled_requests: .Forward,
+    }
+    let on = Session.new(move on_cfg, Catalog.new()?)?
+    assert on.feed(disc_frame) is .None
+    let on_out = on.take_outbound()
+    assert on_out.len() == 1
+    let on_doc = std.json.Doc.parse_with(on_out[0].bytes.to_str()?, strict_parse_options())?
+    let .Some(on_res) = on_doc.root().get("result") else { assert false; return }
+    let .Some(on_caps) = on_res.get("capabilities") else { assert false; return }
+    assert on_caps.get("tools") is .Some(nt)
+        && nt.get("listChanged") is .Some(tlc)
+        && tlc.as_bool() == .Some(true)
+    assert on_caps.get("resources") is .Some(nr)
+        && nr.get("listChanged") is .Some(rlc)
+        && rlc.as_bool() == .Some(true)
+        && nr.get("subscribe") is .Some(rsub)
+        && rsub.as_bool() == .Some(true)
+    assert on_caps.get("prompts") is .None
 }

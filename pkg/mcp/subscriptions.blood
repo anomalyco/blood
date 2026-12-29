@@ -18,6 +18,7 @@ pub const META_SUBSCRIPTION_ID: str = "io.modelcontextprotocol/subscriptionId"
 priv const MAX_SUBSCRIPTION_URIS: u64 = 1_024
 priv const MAX_SUBSCRIPTION_URI_BYTES: u64 = 8_192
 priv const MAX_SUBSCRIPTION_EXTRA_FIELDS: u64 = 64
+priv const MAX_SUBSCRIPTION_EXTRA_BYTES: u64 = 2_097_152
 priv const MAX_SUBSCRIPTION_ID_BYTES: u64 = 1_024
 
 /// Opt-in notification filter carried in `subscriptions/listen` (`params.notifications`) and
@@ -25,9 +26,10 @@ priv const MAX_SUBSCRIPTION_ID_BYTES: u64 = 1_024
 ///
 /// Each field is opt-in; servers must not send notification types the client did not request.
 /// Unknown extension fields (such as `taskIds` from `io.modelcontextprotocol/tasks`) are preserved
-/// verbatim in `extra` as a compact JSON object (up to 64 fields). `resource_subscriptions` is
-/// capped at 1,024 entries of at most 8,192 UTF-8 bytes each and deduplicated in first-seen order
-/// on encode and decode.
+/// in `extra` as a compact JSON object (up to 64 unique fields and 2 MiB total, deduplicated by
+/// decoded key with last-key-wins in first-seen order). `resource_subscriptions` is capped at
+/// 1,024 entries of at most 8,192 UTF-8 bytes each (no ASCII control bytes) and deduplicated in
+/// first-seen order on encode and decode.
 @derive(Eq, Show)
 pub struct SubscriptionFilter {
     /// Receive `notifications/tools/list_changed`.
@@ -88,15 +90,113 @@ priv fn is_core_filter_key_str(key: str) -> bool {
         || key == "resourceSubscriptions"
 }
 
-priv fn validate_subscription_uri(uri: str) fails { Error } {
+priv fn has_ascii_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_subscription_uri(uri: str, kind: Error.Kind) fails { Error } {
     if uri.is_empty() {
-        fail Error { kind: .InvalidConfig, message: "resource subscription URI must not be empty" }
+        fail Error { kind, message: "resource subscription URI must not be empty" }
     }
     if uri.len() > MAX_SUBSCRIPTION_URI_BYTES {
-        fail Error {
-            kind: .InvalidConfig,
-            message: "resource subscription URI exceeds maximum length",
+        fail Error { kind, message: "resource subscription URI exceeds maximum length" }
+    }
+    if has_ascii_control(uri) {
+        fail Error { kind, message: "resource subscription URI must not contain control bytes" }
+    }
+}
+
+priv fn extra_too_large(kind: Error.Kind) -> Error {
+    Error { kind, message: "subscription filter extension fields exceed maximum byte size" }
+}
+
+priv fn extra_too_many(kind: Error.Kind) -> Error {
+    Error { kind, message: "subscription filter exceeds maximum extension field count" }
+}
+
+/// Collects non-core fields from `obj` keyed by decoded UTF-8 key (last-key-wins in first-seen
+/// order), enforcing `MAX_SUBSCRIPTION_EXTRA_FIELDS` and `MAX_SUBSCRIPTION_EXTRA_BYTES`.
+priv fn collect_extra_fields(
+    obj: JsonObject,
+    kind: Error.Kind,
+    skip_key: Option<str> = .None,
+) -> (Vec<str>, std.BTreeMap<str, str>) fails { Error } {
+    let order: Vec<str> = []
+    let vals: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let live_bytes: u64 = 2
+    let cur = std.json.Cursor.new(obj.as_bytes())
+    loop {
+        let .Ok(step) = try cur.next_field() else {
+            fail Error { kind, message: "invalid notifications JSON object" }
         }
+        let .Some(field) = step else { break }
+        if is_core_filter_key(field) { continue }
+        if skip_key is .Some(sk) && field.key_eq(sk) { continue }
+        let .Ok(key) = try field.key_str() else {
+            fail Error { kind, message: "invalid notifications JSON object" }
+        }
+        let .Ok(val_raw) = try field.value.raw() else {
+            fail Error { kind, message: "invalid notifications JSON object" }
+        }
+        if key.len() > MAX_SUBSCRIPTION_EXTRA_BYTES
+            || val_raw.len() > MAX_SUBSCRIPTION_EXTRA_BYTES
+        {
+            fail extra_too_large(kind)
+        }
+        let vb = std.bytes.Bytes.with_capacity(val_raw.len())
+        vb.push_bytes(val_raw)
+        let val_str = vb.into_str_lossy()
+        if vals.get_view(key) is .Some(prev) {
+            live_bytes -= prev.len()
+            if val_str.len() > MAX_SUBSCRIPTION_EXTRA_BYTES - live_bytes {
+                fail extra_too_large(kind)
+            }
+            live_bytes += val_str.len()
+            vals.insert(move key, move val_str)
+        } else {
+            if vals.len() >= MAX_SUBSCRIPTION_EXTRA_FIELDS {
+                fail extra_too_many(kind)
+            }
+            let entry_min = key.len() + val_str.len() + 3
+            if entry_min > MAX_SUBSCRIPTION_EXTRA_BYTES - live_bytes {
+                fail extra_too_large(kind)
+            }
+            live_bytes += entry_min
+            order.push(key.clone())
+            vals.insert(move key, move val_str)
+        }
+    }
+    (order, vals)
+}
+
+priv fn write_extra_entries(
+    order: [str],
+    vals: std.BTreeMap<str, str>,
+    kind: Error.Kind,
+    mut out: std.bytes.Bytes,
+    mut wrote: bool,
+) fails { Error } {
+    let start = out.len()
+    let had_prior = wrote
+    for i in 0..order.len() {
+        let key = order[i]
+        let .Some(val) = vals.get_view(key) else { continue }
+        if wrote { out.push_byte(',') }
+        std.json.push_str(mut out, key)
+        out.push_byte(':')
+        out.push_str(val)
+        wrote = true
+    }
+    let added = out.len() - start
+    let body_len = if had_prior && added > 0 { added - 1 } else { added }
+    if body_len + 2 > MAX_SUBSCRIPTION_EXTRA_BYTES {
+        fail extra_too_large(kind)
     }
 }
 
@@ -188,8 +288,9 @@ pub fn SubscriptionFilter.wants_resource(f: SubscriptionFilter, uri: str) -> boo
 }
 
 /// Returns `f` with extension field `key` set to `value` inside `extra`, replacing any prior entry
-/// with the same key. Fails with `Error.Kind.InvalidConfig` if `key` is empty, names a core filter
-/// field, or would exceed 64 extension fields.
+/// with the same decoded key and deduplicating existing entries (last-key-wins). Fails with
+/// `Error.Kind.InvalidConfig` if `key` is empty, names a core filter field, or would exceed 64
+/// unique extension fields or 2 MiB of encoded extension JSON.
 pub fn SubscriptionFilter.with_extra_field(
     move f: SubscriptionFilter,
     key: str,
@@ -201,32 +302,25 @@ pub fn SubscriptionFilter.with_extra_field(
             message: "extension filter key must be non-empty and not a core filter field",
         }
     }
+    let (order, vals): (Vec<str>, std.BTreeMap<str, str>) = match f.extra {
+        .Some(existing) => collect_extra_fields(existing, .InvalidConfig, .Some(key.clone()))?,
+        .None => (Vec.new<str>(), std.BTreeMap.new<str, str>()),
+    }
+    if vals.len() >= MAX_SUBSCRIPTION_EXTRA_FIELDS {
+        fail extra_too_many(.InvalidConfig)
+    }
     let out = std.bytes.Bytes.new()
     out.push_byte('{')
     let wrote = false
-    let count: u64 = 0
-    if f.extra is .Some(existing) {
-        let cur = std.json.Cursor.new(existing.as_bytes())
-        loop {
-            let .Ok(step) = try cur.next_field() else { break }
-            let .Some(field) = step else { break }
-            if is_core_filter_key(field) || field.key_eq(key) { continue }
-            let .Ok(val_raw) = try field.value.raw() else { break }
-            count += 1
-            if count >= MAX_SUBSCRIPTION_EXTRA_FIELDS {
-                fail Error {
-                    kind: .InvalidConfig,
-                    message: "subscription filter exceeds maximum extension field count",
-                }
-            }
-            push_raw_field(mut out, mut wrote, field.key_raw, val_raw)
-        }
-    }
+    write_extra_entries(order, vals, .InvalidConfig, mut out, mut wrote)?
     if wrote { out.push_byte(',') }
     std.json.push_str(mut out, key)
     out.push_byte(':')
     out.push_bytes(value.as_bytes())
     out.push_byte('}')
+    if out.len() > MAX_SUBSCRIPTION_EXTRA_BYTES {
+        fail extra_too_large(.InvalidConfig)
+    }
     let extra = JsonObject.parse(out.into_str_lossy())?
     SubscriptionFilter { extra: .Some(extra), ..f }
 }
@@ -265,7 +359,7 @@ pub fn SubscriptionFilter.encode(f: SubscriptionFilter) -> JsonObject fails { Er
         let wrote_uri = false
         for i in 0..f.resource_subscriptions.len() {
             let uri = f.resource_subscriptions[i]
-            validate_subscription_uri(uri)?
+            validate_subscription_uri(uri, .InvalidConfig)?
             if !seen.insert(uri.clone()) { continue }
             if wrote_uri { out.push_byte(',') }
             std.json.push_str(mut out, uri)
@@ -275,22 +369,8 @@ pub fn SubscriptionFilter.encode(f: SubscriptionFilter) -> JsonObject fails { Er
         wrote = true
     }
     if f.extra is .Some(extra) {
-        let cur = std.json.Cursor.new(extra.as_bytes())
-        let extra_count: u64 = 0
-        loop {
-            let .Ok(step) = try cur.next_field() else { break }
-            let .Some(field) = step else { break }
-            if is_core_filter_key(field) { continue }
-            let .Ok(val_raw) = try field.value.raw() else { break }
-            extra_count += 1
-            if extra_count > MAX_SUBSCRIPTION_EXTRA_FIELDS {
-                fail Error {
-                    kind: .InvalidConfig,
-                    message: "subscription filter exceeds maximum extension field count",
-                }
-            }
-            push_raw_field(mut out, mut wrote, field.key_raw, val_raw)
-        }
+        let (order, vals) = collect_extra_fields(extra, .InvalidConfig)?
+        write_extra_entries(order, vals, .InvalidConfig, mut out, mut wrote)?
     }
     out.push_byte('}')
     JsonObject.parse(out.into_str_lossy())?
@@ -337,51 +417,22 @@ pub fn SubscriptionFilter.decode(obj: JsonObject) -> SubscriptionFilter fails { 
                     message: "'resourceSubscriptions' entries must be strings",
                 }
             }
-            if uri.is_empty() {
-                fail Error {
-                    kind: .InvalidJsonObject,
-                    message: "'resourceSubscriptions' entries must not be empty",
-                }
-            }
-            if uri.len() > MAX_SUBSCRIPTION_URI_BYTES {
-                fail Error {
-                    kind: .InvalidJsonObject,
-                    message: "'resourceSubscriptions' entry exceeds maximum length",
-                }
-            }
+            validate_subscription_uri(uri, .InvalidJsonObject)?
             if seen.insert(uri.clone()) {
                 resource_subscriptions.push(move uri)
             }
         }
     }
-    let extra_buf = std.bytes.Bytes.new()
-    extra_buf.push_byte('{')
-    let wrote_extra = false
-    let extra_count: u64 = 0
-    let cur = std.json.Cursor.new(obj.as_bytes())
-    loop {
-        let .Ok(step) = try cur.next_field() else {
-            fail Error { kind: .InvalidJsonObject, message: "invalid notifications JSON object" }
-        }
-        let .Some(field) = step else { break }
-        if is_core_filter_key(field) { continue }
-        let .Ok(val_raw) = try field.value.raw() else {
-            fail Error { kind: .InvalidJsonObject, message: "invalid notifications JSON object" }
-        }
-        extra_count += 1
-        if extra_count > MAX_SUBSCRIPTION_EXTRA_FIELDS {
-            fail Error {
-                kind: .InvalidJsonObject,
-                message: "'notifications' exceeds maximum extension field count",
-            }
-        }
-        push_raw_field(mut extra_buf, mut wrote_extra, field.key_raw, val_raw)
-    }
-    let extra: Option<JsonObject> = if wrote_extra {
+    let (order, vals) = collect_extra_fields(obj, .InvalidJsonObject)?
+    let extra: Option<JsonObject> = if order.is_empty() {
+        .None
+    } else {
+        let extra_buf = std.bytes.Bytes.new()
+        extra_buf.push_byte('{')
+        let wrote_extra = false
+        write_extra_entries(order, vals, .InvalidJsonObject, mut extra_buf, mut wrote_extra)?
         extra_buf.push_byte('}')
         .Some(JsonObject.parse(extra_buf.into_str_lossy())?)
-    } else {
-        .None
     }
     SubscriptionFilter {
         tools_list_changed,
@@ -478,6 +529,8 @@ priv fn build_tagged_params(
                     let mb = std.bytes.Bytes.with_capacity(val_raw.len())
                     mb.push_bytes(val_raw)
                     extra_meta = .Some(JsonObject { raw: mb.into_str_lossy() })
+                } else {
+                    extra_meta = .None
                 }
                 continue
             }
@@ -561,14 +614,14 @@ pub fn Session.notify_subscription_list_changed(
 }
 
 /// Queues `notifications/resources/updated` for `uri`, tagged with `META_SUBSCRIPTION_ID`, on an
-/// active `subscriptions/listen` `call`. Fails with `Error.Kind.InvalidConfig` when `uri` is empty
-/// or exceeds 8,192 UTF-8 bytes.
+/// active `subscriptions/listen` `call`. Fails with `Error.Kind.InvalidConfig` when `uri` is empty,
+/// exceeds 8,192 UTF-8 bytes, or contains ASCII control bytes.
 pub fn Session.notify_subscription_resource_updated(
     mut s: Session,
     call: CallId,
     uri: str,
 ) -> bool fails { Error } {
-    validate_subscription_uri(uri)?
+    validate_subscription_uri(uri, .InvalidConfig)?
     let out = std.bytes.Bytes.with_capacity(uri.len() + 12)
     out.push_str("{\"uri\":")
     std.json.push_str(mut out, uri)

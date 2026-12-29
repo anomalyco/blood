@@ -71,9 +71,11 @@ mutable local state, and `std.mem.Arena`.
   with `resultType: "complete"` and `_meta["io.modelcontextprotocol/subscriptionId"]`), and
   `extract_subscription_id`. `pkg/mcp/client` adds `Client.listen_subscriptions`,
   `decode_subscription_ack`, `decode_subscription_result`, `decode_resource_updated`, and
-  `subscription_id_matches_call`. `server/discover` still omits `listChanged` and
-  `resources.subscribe` on `2026-07-28` so servers that do not handle forwarded
-  `subscriptions/listen` never falsely advertise them.
+  `subscription_id_matches_call`. `server/discover` omits `listChanged` and `resources.subscribe`
+  on `2026-07-28` by default; set `Session.Config.modern_subscriptions = true` (to advertise
+  `listChanged: true` for `.Notify` domains) and `Session.Config.resource_subscriptions = true`
+  (to advertise `resources.subscribe: true`) when handling forwarded `subscriptions/listen`
+  requests.
 - **Out of scope for `2026-07-28`:** `input_required` multi-round-trip results, and
   `io.modelcontextprotocol/tasks`.
 - **Framing & safety:** `id: null` and JSON-RPC batches are rejected with `-32600` (malformed
