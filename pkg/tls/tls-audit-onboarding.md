@@ -669,11 +669,9 @@ BLOOD_LTO=off blood --db "$tmp/db" build bdev.main -o "$tmp/blood-dev"
 "$tmp/blood-dev" tls-audit-dump --dry-run audit-dump/preview
 ```
 
-Run from anywhere inside the repository, or pass `--root DIR` to point at a checkout explicitly.
-When set, `TMPDIR` must be valid UTF-8, absolute, and NUL-free, and its resolved directory must not
-equal or sit inside `OUT_DIR` or the repository root (validated before `--force` clears existing
-outputs). `SHA256SUMS.txt` is computed in-process with `std.crypto.Sha256`; verify it independently
-with `sha256sum -c SHA256SUMS.txt` (or `shasum -a 256 -c SHA256SUMS.txt`).
+When set, `TMPDIR` (or `TEMP`/`TMP`/`TMPDIR` on Windows) must be valid UTF-8 and name an existing
+absolute directory without NUL bytes; its resolved path must not equal or sit inside `OUT_DIR` or
+the repository root (validated and staged before `--force` clears existing outputs).
 
 Generated output layout:
 
