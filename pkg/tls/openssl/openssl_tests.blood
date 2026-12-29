@@ -1987,3 +1987,483 @@ test "repeated Live scopes reuse persistent PoolTasks workers cleanly" {
         }
     }
 }
+
+priv const TEST_TICKET: [u8; 18] = [
+    0x04, 0, 0, 0x0e, 0, 0, 0, 0x0a, 0, 0, 0, 0, 0, 0, 1, 0xaa, 0, 0,
+]
+
+/// Derives the server's initial TLS 1.3 AES-128-GCM application writer and secret from the
+/// deterministic `[0x55; 32]` server seed so tests can seal raw post-handshake records.
+priv fn derive_server_writer(ch: [u8], flight: [u8]) -> (tls.HalfConn, [u8; 32])
+    fails { tls.Error }
+{
+    let .Some(cli_pub) = client_hello_x25519(ch) else { fail internal_error(.ClientHello) }
+    if flight.len() < 5 || flight[0] != 22 { fail internal_error(.ServerHello) }
+    let sh_len = read_be16(flight, 3)
+    if 5 + sh_len > flight.len() { fail internal_error(.ServerHello) }
+    let srv_priv: [u8; 32] = [0; 32]
+    tls.hkdf_expand(.Sha256, [0x55; 32], "server x25519", mut srv_priv)
+    let transcript = tls.Sha2.new(.Sha256)
+    defer transcript.wipe()
+    transcript.update(ch[5..5 + read_be16(ch, 3)])
+    transcript.update(flight[5..5 + sh_len])
+    let digest: [u8; 32] = [0; 32]
+    transcript.finish_into(mut digest)
+    let ks = tls.KeySchedule.early(.Sha256)
+    defer ks.wipe()
+    ks.enter_handshake(tls.Secret32.from_array(std.crypto.x25519(srv_priv, cli_pub)))
+    let s_hs: [u8; 32] = [0; 32]
+    ks.derive("s hs traffic", digest, mut s_hs)
+    let hs_read = tls.HalfConn.from_secret(.Aes128GcmSha256, s_hs)
+    defer hs_read.wipe()
+    let plain = std.bytes.Bytes.new()
+    let pos = 5 + sh_len
+    while pos < flight.len() {
+        if pos + 5 > flight.len() { fail internal_error(.Finished) }
+        let rlen = 5 + read_be16(flight, pos + 3)
+        if pos + rlen > flight.len() { fail internal_error(.Finished) }
+        if flight[pos] == 23 && (try hs_read.open(flight[pos..pos + rlen], mut plain)) is .Err(_) {
+            fail internal_error(.Finished)
+        }
+        pos += rlen
+    }
+    transcript.update(plain.view_of())
+    transcript.finish_into(mut digest)
+    ks.enter_master()
+    let s_ap: [u8; 32] = [0; 32]
+    ks.derive("s ap traffic", digest, mut s_ap)
+    (tls.HalfConn.from_secret(.Aes128GcmSha256, s_ap), s_ap)
+}
+
+priv fn connect_raw_writer(fx: P256Fixture, roots: std.sync.Shared<tls.TrustStore>)
+    -> (tls.Conn, tls.HalfConn, [u8; 32])
+    needs { tls.Tls } fails { tls.Error, tls.ServerConfigError }
+{
+    let key = tls.ServerKey.p256(fx.leaf_key)?
+    let srv_hs = make_server_hs(
+        [fx.leaf_der.clone()], move key, [], [], [.Aes128GcmSha256], [.X25519],
+    )?
+    let name = tls.ServerName.Dns { name: "example.test" }
+    let .Ok(conn) = (try tls.Tls.open_client(name, roots, [], [], [0x00; 32], test_now())) else {
+        let _ = srv_hs.abort()
+        fail internal_error(.ClientHello)
+    }
+    let rx_c: Vec<u8> = []
+    let tx_c: Vec<u8> = []
+    if !((try tls.Tls.step(conn, mut rx_c, mut tx_c)) is .Ok(.NeedMore)) {
+        let _ = srv_hs.abort()
+        tls.Tls.close(move conn)
+        fail internal_error(.ClientHello)
+    }
+    let ch = tx_c.clone()
+    let rx_s = std.bytes.Bytes.from_vec(move tx_c)
+    let tx_s = std.bytes.Bytes.new()
+    match (try srv_hs.step(mut rx_s, mut tx_s)) {
+        .Ok(.NeedMore { hs }) => { let _ = hs.abort() }
+        .Ok(.Established { session, .. }) => abort_server(move session)
+        .Err(err) => {
+            tls.Tls.close(move conn)
+            fail err
+        }
+    }
+    let flight = tx_s.into_vec()
+    let .Ok((writer, secret)) = (try derive_server_writer(ch.view_of(), flight.view_of())) else {
+        tls.Tls.close(move conn)
+        fail internal_error(.Finished)
+    }
+    rx_c = move flight
+    let fin_tx: Vec<u8> = []
+    if !((try tls.Tls.step(conn, mut rx_c, mut fin_tx)) is .Ok(.Established { .. })) {
+        writer.wipe()
+        tls.Tls.close(move conn)
+        fail internal_error(.Finished)
+    }
+    (move conn, move writer, secret)
+}
+
+priv fn connect_test_pair(fx: P256Fixture, roots: std.sync.Shared<tls.TrustStore>)
+    -> (tls.Conn, tls.Session) needs { tls.Tls } fails { tls.Error, tls.ServerConfigError }
+{
+    let opts = ConnectOpts { server_name: .Dns { name: "example.test" }, now: test_now() }
+    let (conn, _, server, _) = connect_p256(fx, roots, opts)?
+    (move conn, move server)
+}
+
+priv fn open_no_data(conn: tls.Conn, move rec: std.bytes.Bytes, mut tx: Vec<u8>)
+    -> Result<tls.Opened, tls.Error> needs { tls.Tls }
+{
+    let rx = rec.into_vec()
+    let plain: Vec<u8> = []
+    let res = try tls.Tls.open_record(conn, mut rx, mut plain, mut tx)
+    assert plain.is_empty()
+    res
+}
+
+priv fn open_raw(
+    conn: tls.Conn, mut writer: tls.HalfConn, kind: tls.RecordKind, body: [u8], mut tx: Vec<u8>,
+) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    let rec = std.bytes.Bytes.new()
+    rec.reserve(body.len() + RECORD_OVERHEAD)
+    writer.seal(kind, body, mut rec)
+    open_no_data(conn, move rec, mut tx)
+}
+
+priv fn open_srv_ku(
+    conn: tls.Conn, mut server: tls.Session, req: tls.UpdateRequest, mut tx: Vec<u8>,
+) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    let rec = std.bytes.Bytes.new()
+    assert server.update_keys(req, mut rec).is_ok()
+    open_no_data(conn, move rec, mut tx)
+}
+
+priv fn open_srv_empty(conn: tls.Conn, mut server: tls.Session, mut tx: Vec<u8>)
+    -> Result<tls.Opened, tls.Error> needs { tls.Tls }
+{
+    let rec = std.bytes.Bytes.new()
+    rec.reserve(RECORD_OVERHEAD)
+    assert server.seal_empty(mut rec).is_ok()
+    open_no_data(conn, move rec, mut tx)
+}
+
+priv fn open_srv_data(
+    conn: tls.Conn, mut server: tls.Session, data: [u8], mut plain: Vec<u8>, mut tx: Vec<u8>,
+) -> tls.Opened needs { tls.Tls } fails { tls.Error } {
+    let rec = std.bytes.Bytes.new()
+    rec.reserve(tls.sealed_len(data.len()))
+    server.seal(data, mut rec)?
+    let rx = rec.into_vec()
+    tls.Tls.open_record(conn, mut rx, mut plain, mut tx)?
+}
+
+priv fn pump_srv_ku(
+    conn: tls.Conn, mut server: tls.Session, req: tls.UpdateRequest, count: u64, mut tx: Vec<u8>,
+) needs { tls.Tls } {
+    for _ in 0..count { assert open_srv_ku(conn, mut server, req, mut tx) is .Ok(.Handled) }
+}
+
+priv fn pump_ku_with_data(
+    conn: tls.Conn, mut server: tls.Session, rounds: u64, mut plain: Vec<u8>, mut tx: Vec<u8>,
+) needs { tls.Tls } fails { tls.Error } {
+    for _ in 0..rounds {
+        assert open_srv_ku(conn, mut server, .Requested, mut tx) is .Ok(.Handled)
+        assert open_srv_data(conn, mut server, "a", mut plain, mut tx)? is .Data
+    }
+}
+
+/// Drains `wire` into `server` and feeds any reciprocal `KeyUpdate` replies back into `conn`.
+priv fn server_drain_sync(mut server: tls.Session, conn: tls.Conn, wire: [u8])
+    -> Vec<u8> needs { tls.Tls } fails { tls.Error }
+{
+    let rx = std.bytes.Bytes.from_vec(std.slice.to_vec(wire))
+    let plain = std.bytes.Bytes.new()
+    let srv_tx = std.bytes.Bytes.new()
+    loop {
+        match server.open(mut rx, mut plain, mut srv_tx)? {
+            .Data | .Handled => continue
+            .NeedMore => break
+            .PeerClosed => fail internal_error(.Connected)
+        }
+    }
+    let reply = srv_tx.into_vec()
+    let cli_plain: Vec<u8> = []
+    let cli_tx: Vec<u8> = []
+    while !reply.is_empty() {
+        assert tls.Tls.open_record(conn, mut reply, mut cli_plain, mut cli_tx)? is .Handled
+    }
+    assert cli_plain.is_empty()
+    assert cli_tx.is_empty()
+    plain.into_vec()
+}
+
+priv fn assert_retired_unexpected(conn: tls.Conn, res: Result<tls.Opened, tls.Error>)
+    needs { tls.Tls }
+{
+    assert res is .Err(.Protocol { rule: .UnexpectedMessage, at: .Connected })
+    assert !tls.Tls.is_alive(conn)
+    let later: Vec<u8> = []
+    assert (try tls.Tls.seal(conn, "x", mut later)) is .Err(.Protocol {
+        rule: .SeqOverflow, at: .Connected,
+    })
+    assert later.is_empty()
+}
+
+priv fn assert_idle_record_caps(
+    fx: P256Fixture, roots: std.sync.Shared<tls.TrustStore>, expect_alert: bool,
+) needs { tls.Tls } fails { tls.Error, tls.ServerConfigError } {
+    // KeyUpdate(not_requested): 32 ok, non-empty seal_pair resets, 32 ok, 33rd retires.
+    {
+        let (conn, server) = connect_test_pair(fx, roots)?
+        defer abort_server(move server)
+        let tx: Vec<u8> = []
+        pump_srv_ku(conn, mut server, .NotRequested, 32, mut tx)
+        assert (try tls.Tls.seal_pair(conn, "x", "", mut tx)).is_ok()
+        let .Ok((got, _)) = (try server_drain(mut server, tx.view_of())) else {
+            tls.Tls.close(move conn)
+            fail internal_error(.Connected)
+        }
+        assert std.bytes.eq(got.view_of(), "x")
+        tx.clear()
+        pump_srv_ku(conn, mut server, .NotRequested, 32, mut tx)
+        assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .NotRequested, mut tx))
+        if !expect_alert { assert tx.is_empty() }
+        let close_tx: Vec<u8> = []
+        assert !tls.Tls.close_notify(move conn, mut close_tx)
+        assert close_tx.is_empty()
+    }
+
+    // Empty seal_pair and update_keys do not reset the 32-record idle count.
+    {
+        let (conn, server) = connect_test_pair(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer abort_server(move server)
+        let tx: Vec<u8> = []
+        pump_srv_ku(conn, mut server, .Requested, 32, mut tx)
+        tx.clear()
+        tls.Tls.seal_pair(conn, [], [], mut tx)?
+        tls.Tls.update_keys(conn, .NotRequested, mut tx)?
+        tx.clear()
+        assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
+        if !expect_alert { assert tx.is_empty() }
+    }
+
+    // Empty app data (32 + 1) and mixed 16 KeyUpdate + 16 empty + 1.
+    for ku_count in [0u64, 16u64] {
+        let (conn, server) = connect_test_pair(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer abort_server(move server)
+        let tx: Vec<u8> = []
+        pump_srv_ku(conn, mut server, .NotRequested, ku_count, mut tx)
+        for _ in 0..(32 - ku_count) {
+            assert open_srv_empty(conn, mut server, mut tx) is .Ok(.Data)
+        }
+        assert_retired_unexpected(conn, open_srv_empty(conn, mut server, mut tx))
+    }
+
+    // Non-empty inbound data resets the counter, and close_notify still succeeds at 32.
+    {
+        let (conn, server) = connect_test_pair(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer abort_server(move server)
+        let plain: Vec<u8> = []
+        let tx: Vec<u8> = []
+        pump_srv_ku(conn, mut server, .NotRequested, 32, mut tx)
+        assert open_srv_data(conn, mut server, "ok", mut plain, mut tx)? is .Data
+        assert std.bytes.eq(plain.view_of(), "ok")
+        for _ in 0..32 { assert open_srv_empty(conn, mut server, mut tx) is .Ok(.Data) }
+        let close_rec = std.bytes.Bytes.new()
+        server.close_notify_in_place(mut close_rec)
+        let rx = close_rec.into_vec()
+        assert tls.Tls.open_record(conn, mut rx, mut plain, mut tx)? is .PeerClosed
+    }
+
+    // Separate (32 + 1) and coalesced (32 + 1, 33 in one record) NewSessionTicket records.
+    for per_rec in [1u64, 32u64, 33u64] {
+        let (conn, writer, _) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let batch: Vec<u8> = []
+        for _ in 0..per_rec { batch.push_bytes(TEST_TICKET) }
+        let tx: Vec<u8> = []
+        let recs: u64 = if per_rec == 1 { 32 } else if per_rec == 32 { 1 } else { 0 }
+        for _ in 0..recs {
+            assert open_raw(conn, mut writer, .Handshake, batch.view_of(), mut tx) is .Ok(.Handled)
+        }
+        let tail = if per_rec == 33 { batch.view_of() } else { TEST_TICKET[0..18] }
+        assert_retired_unexpected(conn, open_raw(conn, mut writer, .Handshake, tail, mut tx))
+        if !expect_alert { assert tx.is_empty() }
+    }
+
+    // Fragmented NewSessionTicket (32 1-byte fragments ok, 33rd fails).
+    {
+        let (conn, writer, _) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let big: Vec<u8> = [0x04, 0, 0, 60, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 47]
+        big.resize_u8(62, 0x44)
+        big.resize_u8(64, 0)
+        let tx: Vec<u8> = []
+        for i in 0..32u64 {
+            let frag = big.view_range(i, i + 1)
+            assert open_raw(conn, mut writer, .Handshake, frag, mut tx) is .Ok(.Handled)
+        }
+        let last = open_raw(conn, mut writer, .Handshake, big.view_range(32, 33), mut tx)
+        assert_retired_unexpected(conn, last)
+    }
+
+    // Mixed tickets, empty app data, and a 2-part fragmented KeyUpdate(requested) share the cap.
+    {
+        let (conn, writer, secret) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let tx: Vec<u8> = []
+        for _ in 0..15 {
+            assert open_raw(conn, mut writer, .Handshake, TEST_TICKET, mut tx) is .Ok(.Handled)
+            assert open_raw(conn, mut writer, .ApplicationData, [], mut tx) is .Ok(.Data)
+        }
+        let ku_req: [u8; 5] = [0x18, 0, 0, 1, 1]
+        assert open_raw(conn, mut writer, .Handshake, ku_req[0..2], mut tx) is .Ok(.Handled)
+        assert tx.is_empty()
+        assert open_raw(conn, mut writer, .Handshake, ku_req[2..5], mut tx) is .Ok(.Handled)
+        assert tx.len() == KEY_UPDATE_RECORD_LEN
+        let next_secret: [u8; 32] = [0; 32]
+        tls.hkdf_expand_label(.Sha256, secret, "traffic upd", [], mut next_secret)
+        writer.rekey(.Aes128GcmSha256, next_secret)
+        tx.clear()
+        let res = open_raw(conn, mut writer, .Handshake, TEST_TICKET, mut tx)
+        assert_retired_unexpected(conn, res)
+        if !expect_alert { assert tx.is_empty() }
+    }
+
+    // Interleaved warning user_canceled alerts and tickets share the 32-record budget.
+    {
+        let (conn, writer, _) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let tx: Vec<u8> = []
+        let canceled: [u8; 2] = [1, 90]
+        for i in 0..32u64 {
+            let r = if i % 5 == 4 {
+                open_raw(conn, mut writer, .Handshake, TEST_TICKET, mut tx)
+            } else {
+                open_raw(conn, mut writer, .Alert, canceled, mut tx)
+            }
+            assert r is .Ok(.Handled)
+        }
+        assert_retired_unexpected(conn, open_raw(conn, mut writer, .Alert, canceled, mut tx))
+    }
+}
+
+@target(os: "linux")
+test "caps consecutive idle post-handshake and empty records at 32" {
+    let fx = make_p256_fixture("example.test", 0x31, 0x32)?
+    let roots = make_roots([fx.ca_der.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    provide { tls.Unaudited } { assert_idle_record_caps(fx, roots, true)? }
+    provide { Sys, Live } {
+        assert_idle_record_caps(fx, roots, false)?
+
+        // OpenSSL caps consecutive warning alerts at 4; the 5th maps to UnexpectedMessage.
+        let (conn, writer, _) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let tx: Vec<u8> = []
+        let canceled: [u8; 2] = [1, 90]
+        for _ in 0..4 {
+            assert open_raw(conn, mut writer, .Alert, canceled, mut tx) is .Ok(.Handled)
+        }
+        assert_retired_unexpected(conn, open_raw(conn, mut writer, .Alert, canceled, mut tx))
+        assert !tx.is_empty()
+    }
+}
+
+@target(os: "linux")
+test "bounds queued KeyUpdate records while tx is undrained" {
+    // Tail marker reconciliation (prefix drain, < 16 B suffix, replace, grow, empty) and overflow.
+    let sample: Vec<u8> = Vec.filled(40, 0x22)
+    sample[39] = 0x7f
+    let saved = record_key_update_tail(sample.view_of(), KEY_UPDATE_RECORD_LEN)
+    assert key_update_run_bytes(sync_key_update_tail(saved, sample.view_range(10, 40))) == 27
+    assert key_update_run_bytes(sync_key_update_tail(saved, sample.view_range(33, 40))) == 7
+    let replaced = sample.clone()
+    replaced[39] = 0x7e
+    assert sync_key_update_tail(saved, replaced.view_of()) is .None
+    let grown = sample.clone()
+    grown.push_byte(0x00)
+    assert sync_key_update_tail(saved, grown.view_of()) is .None
+    assert sync_key_update_tail(saved, []) is .None
+    assert queued_key_update_fits(MAX_QUEUED_KEY_UPDATE_BYTES, 0)
+    assert !queued_key_update_fits(MAX_QUEUED_KEY_UPDATE_BYTES, 1)
+    assert queued_key_update_fits(31 * KEY_UPDATE_RECORD_LEN, KEY_UPDATE_RECORD_LEN)
+    assert !queued_key_update_fits(31 * KEY_UPDATE_RECORD_LEN + 1, KEY_UPDATE_RECORD_LEN)
+    assert !queued_key_update_fits(std.u64.MAX, 0)
+    assert !queued_key_update_fits(0, std.u64.MAX)
+
+    let fx = make_p256_fixture("example.test", 0x33, 0x34)?
+    let roots = make_roots([fx.ca_der.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    provide { Sys, Live } {
+        // 32 replies fill 864 B; draining 27 B frees one slot; full drain + seal_pair stays in
+        // sync; refilling to 864 B (preserved across empty seal_pair) rejects the 33rd reply.
+        {
+            let (conn, server) = connect_test_pair(fx, roots)?
+            defer tls.Tls.close(move conn)
+            defer abort_server(move server)
+            let plain: Vec<u8> = []
+            let tx: Vec<u8> = []
+            pump_ku_with_data(conn, mut server, 32, mut plain, mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            assert plain.len() == 32
+            let _ = server_drain_sync(mut server, conn, tx.view_range(0, KEY_UPDATE_RECORD_LEN))?
+            tx.consume(KEY_UPDATE_RECORD_LEN)
+            pump_ku_with_data(conn, mut server, 1, mut plain, mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            let _ = server_drain_sync(mut server, conn, tx.view_of())?
+            tx.clear()
+            tls.Tls.seal_pair(conn, "po", "ng", mut tx)?
+            assert tx.len() == RECORD_OVERHEAD + 4
+            let got = server_drain_sync(mut server, conn, tx.view_of())?
+            assert std.bytes.eq(got.view_of(), "pong")
+            tx.clear()
+            plain.clear()
+            assert open_srv_data(conn, mut server, "ack", mut plain, mut tx)? is .Data
+            assert std.bytes.eq(plain.view_of(), "ack")
+            pump_ku_with_data(conn, mut server, 32, mut plain, mut tx)?
+            tls.Tls.seal_pair(conn, [], [], mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+        }
+
+        // Partial prefix drains (1 B, and 20 B leaving < 16 B) keep the undrained tail <= 864 B.
+        for drain_first in [1u64, 20u64] {
+            let (conn, server) = connect_test_pair(fx, roots)?
+            defer tls.Tls.close(move conn)
+            defer abort_server(move server)
+            let plain: Vec<u8> = []
+            let tx: Vec<u8> = []
+            pump_ku_with_data(conn, mut server, 1, mut plain, mut tx)?
+            tx.consume(drain_first)
+            pump_ku_with_data(conn, mut server, 31, mut plain, mut tx)?
+            let expected = MAX_QUEUED_KEY_UPDATE_BYTES - drain_first
+            assert tx.len() == expected
+            assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
+            assert tx.len() == expected
+        }
+
+        // Explicit update_keys (.NotRequested and .Requested) shares the 864 B tail cap: 31 -> 32
+        // fits, 32 -> 33 fails without rotating or retiring, draining restores update_keys +
+        // seal_pair, and a 33rd peer request after 31 + 1 explicit retires without growing tx.
+        for req in [tls.UpdateRequest.NotRequested, tls.UpdateRequest.Requested] {
+            let (conn, server) = connect_test_pair(fx, roots)?
+            defer tls.Tls.close(move conn)
+            defer abort_server(move server)
+            let plain: Vec<u8> = []
+            let tx: Vec<u8> = []
+            pump_ku_with_data(conn, mut server, 31, mut plain, mut tx)?
+            tls.Tls.update_keys(conn, req, mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            for extra in [tls.UpdateRequest.NotRequested, tls.UpdateRequest.Requested] {
+                let over = try tls.Tls.update_keys(conn, extra, mut tx)
+                assert over is .Err(.Protocol { rule: .InternalError, at: .Connected })
+                assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+                assert tls.Tls.is_alive(conn)
+            }
+            let _ = server_drain_sync(mut server, conn, tx.view_of())?
+            tx.clear()
+            assert open_srv_data(conn, mut server, "r", mut plain, mut tx)? is .Data
+            tls.Tls.update_keys(conn, req, mut tx)?
+            assert tx.len() == KEY_UPDATE_RECORD_LEN
+            tls.Tls.seal_pair(conn, "ok", "", mut tx)?
+            let got = server_drain_sync(mut server, conn, tx.view_of())?
+            assert std.bytes.eq(got.view_of(), "ok")
+            tx.clear()
+            pump_ku_with_data(conn, mut server, 31, mut plain, mut tx)?
+            tls.Tls.update_keys(conn, req, mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+        }
+    }
+}

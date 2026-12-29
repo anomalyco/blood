@@ -149,6 +149,8 @@ enum {
 #define MAX_VERIFY_DEPTH 7
 #define MAX_SIG_SCHEMES 9u
 #define MAX_SIG_ALG_DER_DEPTH 8u
+/* Matches pkg/tls HS_MAX_IDLE = 32 (consecutive zero-data records or messages). */
+#define MAX_IDLE_RECORDS 32u
 
 static const char TLS13_CIPHERSUITES[] =
     "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
@@ -211,6 +213,9 @@ typedef struct blood_tls_conn {
     uint8_t rx_alert_seen;
     uint8_t rx_alert_code;
     uint8_t saw_app_data;
+    uint8_t saw_rx_record;
+    uint8_t rx_hs_msgs; /* saturated at MAX_IDLE_RECORDS + 1u */
+    uint8_t idle;
     uint8_t peer_closed;
     uint8_t state;
 } blood_tls_conn;
@@ -568,30 +573,47 @@ static void info_alert_cb(const SSL *ssl, int where, int ret) {
     }
 }
 
-/* Marks authenticated inbound TLS 1.3 application-data records (so empty ones report STATUS_DATA)
- * and checks outer framing, signatureAlgorithm TLVs, and BIT STRING unused bits on reassembled
- * inbound handshake Certificate messages. */
+/* Checks outer framing, signatureAlgorithm TLVs, and BIT STRING unused bits on reassembled inbound
+ * handshake Certificate messages, and observes inbound post-handshake TLS 1.3 records (marking
+ * application-data records so empty ones report STATUS_DATA) and complete handshake messages. */
 static void msg_record_cb(int write_p, int version, int content_type,
                           const void *buf, size_t len, SSL *ssl, void *arg) {
     (void)version;
     (void)arg;
     if (write_p != 0 || buf == NULL || ssl == NULL || len == 0u) return;
+    blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
+    if (c == NULL) return;
     const uint8_t *bytes = (const uint8_t *)buf;
-    if (content_type == SSL3_RT_INNER_CONTENT_TYPE &&
-        len == 1u && bytes[0] == SSL3_RT_APPLICATION_DATA) {
-        blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
-        if (c != NULL) c->saw_app_data = 1u;
-    } else if (content_type == SSL3_RT_HANDSHAKE && bytes[0] == SSL3_MT_CERTIFICATE) {
-        blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
-        if (c == NULL || c->state != STATE_HANDSHAKING) return;
-        c->saw_cert_msg = 1u;
-        if (c->bad_cert_der) return;
-        uint8_t bad_idx = 0u;
-        if (!check_tls13_cert_msg(bytes, len, &bad_idx)) {
-            c->bad_cert_der = 1u;
-            c->bad_cert_depth = bad_idx;
+    if (c->state == STATE_HANDSHAKING) {
+        if (content_type == SSL3_RT_HANDSHAKE && bytes[0] == SSL3_MT_CERTIFICATE) {
+            c->saw_cert_msg = 1u;
+            if (c->bad_cert_der) return;
+            uint8_t bad_idx = 0u;
+            if (!check_tls13_cert_msg(bytes, len, &bad_idx)) {
+                c->bad_cert_der = 1u;
+                c->bad_cert_depth = bad_idx;
+            }
         }
+        return;
     }
+    if (c->state != STATE_ESTABLISHED) return;
+    if (content_type == SSL3_RT_INNER_CONTENT_TYPE && len == 1u) {
+        c->saw_rx_record = 1u;
+        if (bytes[0] == SSL3_RT_APPLICATION_DATA) c->saw_app_data = 1u;
+    } else if (content_type == SSL3_RT_HANDSHAKE) {
+        if (c->rx_hs_msgs <= MAX_IDLE_RECORDS) c->rx_hs_msgs++;
+    }
+}
+
+static int charge_idle(blood_tls_conn *c, uint32_t count, raw_error *err) {
+    if (count > MAX_IDLE_RECORDS || (uint32_t)c->idle > MAX_IDLE_RECORDS - count) {
+        (void)BIO_reset(c->wbio);
+        c->state = STATE_FAILED;
+        set_proto_err(err, RULE_UNEXPECTED_MESSAGE, PHASE_CONNECTED);
+        return 0;
+    }
+    c->idle = (uint8_t)((uint32_t)c->idle + count);
+    return 1;
 }
 
 static uint32_t current_phase(const blood_tls_conn *c, uint32_t fallback) {
@@ -720,6 +742,8 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
             return RULE_BAD_CHANGE_CIPHER_SPEC;
         case SSL_R_UNEXPECTED_MESSAGE:
         case SSL_R_TOO_MANY_KEY_UPDATES:
+        case SSL_R_TOO_MANY_WARN_ALERTS:
+        case SSL_R_RECORD_TOO_SMALL:
             return RULE_UNEXPECTED_MESSAGE;
         case SSL_R_BAD_PACKET:
         case SSL_R_BAD_PACKET_LENGTH:
@@ -1367,11 +1391,25 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
     size_t read_cap = (plain_cap < MAX_PLAIN_RECORD) ? plain_cap : MAX_PLAIN_RECORD;
     size_t read_n = 0u;
     c->saw_app_data = 0u;
+    c->saw_rx_record = 0u;
+    c->rx_hs_msgs = 0u;
     ERR_clear_error();
     int rr = SSL_read_ex(c->ssl, plain_out, read_cap, &read_n);
     if (rr == 1) {
-        out->plain_len = (uint64_t)read_n;
-        rc = STATUS_DATA;
+        if (c->rx_hs_msgs > 0u && !charge_idle(c, (uint32_t)c->rx_hs_msgs, err)) {
+            OPENSSL_cleanse(plain_out, read_cap);
+            rc = STATUS_ERR_TLS;
+        } else if (read_n > 0u) {
+            c->idle = 0u;
+            out->plain_len = (uint64_t)read_n;
+            rc = STATUS_DATA;
+        } else if (!charge_idle(c, 1u, err)) {
+            OPENSSL_cleanse(plain_out, read_cap);
+            rc = STATUS_ERR_TLS;
+        } else {
+            out->plain_len = 0u;
+            rc = STATUS_DATA;
+        }
     } else {
         int se = SSL_get_error(c->ssl, rr);
         OPENSSL_cleanse(plain_out, read_cap);
@@ -1379,7 +1417,11 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
             c->peer_closed = 1u;
             rc = STATUS_PEER_CLOSED;
         } else if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
-            int kut = SSL_get_key_update_type(c->ssl);
+            if (c->saw_rx_record) {
+                uint32_t charge = (c->rx_hs_msgs > 0u) ? (uint32_t)c->rx_hs_msgs : 1u;
+                if (!charge_idle(c, charge, err)) rc = STATUS_ERR_TLS;
+            }
+            int kut = (rc == STATUS_OK) ? SSL_get_key_update_type(c->ssl) : SSL_KEY_UPDATE_NONE;
             if (kut != SSL_KEY_UPDATE_NONE) {
                 /* OpenSSL queues a peer-requested KeyUpdate until the next write; flush now. */
                 ERR_clear_error();
@@ -1452,6 +1494,7 @@ int32_t blood_tls_conn_seal_pair(blood_tls_conn *c,
         if (head_len > 0u) ok = ssl_write_all(c, head, head_len, err);
         if (ok && body_len > 0u) ok = ssl_write_all(c, body, body_len, err);
     }
+    if (ok && (head_len > 0u || body_len > 0u)) c->idle = 0u;
     *tx_pending = (uint64_t)BIO_ctrl_pending(c->wbio);
     rc = ok ? STATUS_OK : STATUS_ERR_TLS;
 
