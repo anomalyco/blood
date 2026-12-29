@@ -287,8 +287,9 @@
 //   cancel omits the cancel button). Returns a non-zero token in 1..=INT32_MAX delivered in
 //   UI_EV_ALERT (a = token, b = UI_ALERT_CONFIRM or UI_ALERT_CANCEL), or 0 when unsupported
 //   (Linux/Windows), headless, closed, hidden (not miniaturized), non-keyable, off the main thread,
-//   inside a live-poll callback, busy with an active sheet (unless UI_ALERT_REPLACE is set and the
-//   sheet is host-owned), or given invalid arguments/flags.
+//   inside a live-poll callback, busy with an undrained latched completion or an active sheet
+//   (unless UI_ALERT_REPLACE is set and the sheet is host-owned; if a foreign sheet attaches during
+//   dismissal, UI_ALERT_CANCEL is delivered for the dismissed sheet), or given invalid args/flags.
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in
 //   stub builds, or on macOS when a scripted headless shell exists or any live shell inbox has

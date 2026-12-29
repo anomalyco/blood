@@ -3487,14 +3487,26 @@ static uint64_t blood_ui_poll_impl(
                     dst = borrow_shell_for_nswindow([NSApp keyWindow], &dst_handle);
                 }
                 if (!dst || (dst->window && dst->window.attachedSheet != nil)) {
+                    bool drop_repeat_enter = false;
                     if (dst) {
                         shell_clear_pointer_latch(dst);
                         end_shell_borrow(dst);
                         dst = NULL;
+                    } else if (t == NSEventTypeKeyDown && e.isARepeat &&
+                               named_key_code(e.keyCode) == UI_KEY_ENTER &&
+                               e.window != nil && e.window.sheetParent != nil) {
+                        // Ignore auto-repeated Return/Enter on host-owned alert sheets so a key
+                        // held before the sheet appeared cannot immediately confirm it.
+                        uint64_t ph = 0uLL;
+                        MacShell *ps __attribute__((cleanup(shell_borrow_cleanup))) =
+                            borrow_shell_for_nswindow(e.window.sheetParent, &ph);
+                        drop_repeat_enter = (ps != NULL && ps->alert_sheet == e.window);
                     }
-                    tl_live_poll.in_appkit_send = true;
-                    [NSApp sendEvent:e];
-                    tl_live_poll.in_appkit_send = false;
+                    if (!drop_repeat_enter) {
+                        tl_live_poll.in_appkit_send = true;
+                        [NSApp sendEvent:e];
+                        tl_live_poll.in_appkit_send = false;
+                    }
                 } else {
                     uint64_t ts = shell_now_ns(dst);
                     double inv_ui = (dst->ui_scale > 0.0f) ? (1.0 / (double)dst->ui_scale) : 1.0;
@@ -5456,6 +5468,7 @@ uint64_t blood_ui_show_alert(
         NSWindow *win = nil;
         NSWindow *old_sheet = nil;
         NSAlert *old_alert = nil;
+        uint32_t old_tok = 0u;
         uint32_t tok = 0u;
         {
             BORROW_SHELL(s, host);
@@ -5469,15 +5482,14 @@ uint64_t blood_ui_show_alert(
             if (s->alert_sheet != nil && !replace) return 0uLL;
 
             pthread_mutex_lock(&s->mu);
-            bool busy = (s->alert_token != 0u || s->alert_pending) && !replace;
+            (void)inbox_flush_alert_locked(s);
+            // A latched completion belongs to an already-finished sheet; never drop it on replace.
+            bool busy = s->alert_pending || (s->alert_token != 0u && !replace);
             if (ui_shell_core_is_closing(&s->core) || busy) {
                 pthread_mutex_unlock(&s->mu);
                 return 0uLL;
             }
-            if (replace) {
-                s->alert_pending = false;
-                s->alert_pending_ev = (HostEvent){ 0 };
-            }
+            old_tok = s->alert_token;
             uint32_t next = s->next_alert_token;
             next = (next == 0u || next >= 0x7FFFFFFFu) ? 1u : (next + 1u);
             s->next_alert_token = next;
@@ -5512,20 +5524,44 @@ uint64_t blood_ui_show_alert(
         }
         NSWindow *sheet = alert.window;
 
+        bool aborted = false;
+        bool wake_cancel = false;
         {
             BORROW_SHELL(s, host);
             if (!s || s->window != win) return 0uLL;
             NSWindow *attached = win.attachedSheet;
             bool foreign = (attached != nil && attached != old_sheet);
             pthread_mutex_lock(&s->mu);
-            bool ok = !ui_shell_core_is_closing(&s->core) && s->alert_token == tok && !foreign;
-            if (!ok && s->alert_token == tok) s->alert_token = 0u;
+            bool closing = ui_shell_core_is_closing(&s->core);
+            bool ok = !closing && s->alert_token == tok && !foreign;
+            if (!ok && s->alert_token == tok) {
+                s->alert_token = 0u;
+                if (!closing && old_tok != 0u) {
+                    // The prior host-owned sheet was already ended; deliver its cancel so callers
+                    // do not stay blocked waiting on a dismissed sheet.
+                    inbox_push_alert_locked(s, (HostEvent){
+                        .kind = UI_EV_ALERT,
+                        .mods = 0u,
+                        .a = (int32_t)old_tok,
+                        .b = UI_ALERT_CANCEL,
+                        .t_ns = shell_now_ns(s),
+                    });
+                    wake_cancel = true;
+                }
+            }
             pthread_mutex_unlock(&s->mu);
-            if (!ok) return 0uLL;
-            if (win.appearance) sheet.appearance = win.appearance;
-            [sheet setSharingType:s->screen_share_private ? NSWindowSharingNone : NSWindowSharingReadOnly];
-            s->active_alert = alert;
-            s->alert_sheet = sheet;
+            if (!ok) {
+                aborted = true;
+            } else {
+                if (win.appearance) sheet.appearance = win.appearance;
+                [sheet setSharingType:s->screen_share_private ? NSWindowSharingNone : NSWindowSharingReadOnly];
+                s->active_alert = alert;
+                s->alert_sheet = sheet;
+            }
+        }
+        if (aborted) {
+            if (wake_cancel) post_wakeup_event();
+            return 0uLL;
         }
 
         [alert beginSheetModalForWindow:win completionHandler:^(NSModalResponse resp) {
