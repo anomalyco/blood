@@ -528,7 +528,21 @@ int32_t blood_ui_terminal_kt_temp_take(
     return rc;
 }
 
-static int32_t kt_copy_shm_name(const uint8_t *name_ptr, uint64_t name_len, char out[256]) {
+int32_t blood_ui_terminal_kt_shm_take(
+    const uint8_t *name_ptr,
+    uint64_t name_len,
+    uint64_t offset,
+    uint64_t req_size,
+    uint64_t max_bytes,
+    uint64_t *out_token,
+    uint64_t *out_len
+) {
+    if (out_token == NULL || out_len == NULL || out_token == out_len) {
+        return BLOOD_KT_IO_FAILED;
+    }
+    *out_token = 0u;
+    *out_len = 0u;
+
     if (name_ptr == NULL || name_len == 0u || name_len > 255u) {
         return BLOOD_KT_INVALID_PATH;
     }
@@ -547,98 +561,10 @@ static int32_t kt_copy_shm_name(const uint8_t *name_ptr, uint64_t name_len, char
             return BLOOD_KT_INVALID_PATH;
         }
     }
-    memcpy(out, name_ptr, (size_t)name_len);
-    out[name_len] = '\0';
-    return BLOOD_KT_OK;
-}
-
-/* Create (replacing any stale object of the same name) a mode-0600 POSIX shared-memory object
- * populated with `data_ptr[0..data_len)`. Uses `mmap(2)` because macOS XNU rejects `write(2)` and
- * `pwrite(2)` on `shm_open(3)` descriptors. */
-int32_t blood_ui_terminal_kt_shm_create(
-    const uint8_t *name_ptr,
-    uint64_t name_len,
-    const uint8_t *data_ptr,
-    uint64_t data_len
-) {
-    char name[256];
-    int32_t nrc = kt_copy_shm_name(name_ptr, name_len, name);
-    if (nrc != BLOOD_KT_OK) {
-        return nrc;
-    }
-    if (data_len > 0u && data_ptr == NULL) {
-        return BLOOD_KT_IO_FAILED;
-    }
-    if (data_len > (uint64_t)SIZE_MAX || data_len > (uint64_t)INT64_MAX) {
-        return BLOOD_KT_TOO_LARGE;
-    }
-
-    (void)shm_unlink(name);
-#if defined(__APPLE__)
-    /* macOS XNU rejects `O_CLOEXEC` in `shm_open` with `EINVAL`; apply `FD_CLOEXEC` via `fcntl`. */
-    int open_flags = O_RDWR | O_CREAT | O_EXCL;
-#else
-    int open_flags = O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC;
-#endif
-    int fd;
-    do {
-        fd = shm_open(name, open_flags, 0600);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        return kt_map_errno(errno);
-    }
-    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
-
-    if (data_len > 0u) {
-        int trc;
-        do {
-            trc = ftruncate(fd, (off_t)data_len);
-        } while (trc != 0 && errno == EINTR);
-        if (trc != 0) {
-            int err = errno;
-            (void)close(fd);
-            (void)shm_unlink(name);
-            return kt_map_errno(err);
-        }
-        void *map = mmap(NULL, (size_t)data_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (map == MAP_FAILED) {
-            int err = errno;
-            (void)close(fd);
-            (void)shm_unlink(name);
-            return kt_map_errno(err);
-        }
-        memcpy(map, data_ptr, (size_t)data_len);
-        if (munmap(map, (size_t)data_len) != 0) {
-            int err = errno;
-            (void)close(fd);
-            (void)shm_unlink(name);
-            return kt_map_errno(err);
-        }
-    }
-    (void)close(fd);
-    return BLOOD_KT_OK;
-}
-
-int32_t blood_ui_terminal_kt_shm_take(
-    const uint8_t *name_ptr,
-    uint64_t name_len,
-    uint64_t offset,
-    uint64_t req_size,
-    uint64_t max_bytes,
-    uint64_t *out_token,
-    uint64_t *out_len
-) {
-    if (out_token == NULL || out_len == NULL || out_token == out_len) {
-        return BLOOD_KT_IO_FAILED;
-    }
-    *out_token = 0u;
-    *out_len = 0u;
 
     char name[256];
-    int32_t nrc = kt_copy_shm_name(name_ptr, name_len, name);
-    if (nrc != BLOOD_KT_OK) {
-        return nrc;
-    }
+    memcpy(name, name_ptr, (size_t)name_len);
+    name[name_len] = '\0';
 
 #if defined(__linux__)
     int open_flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
