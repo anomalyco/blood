@@ -37,7 +37,10 @@ is a test-only dependency with no capabilities).
 - `LogSink.Config` holds separate `logs: Config` and `traces: Config` fields (both defaulting to
   `Config {}`). `LogSink.Config.from_env` loads `logs` from `LOGS_*` / `OTLP_*` and `traces` from
   `TRACES_*` / `OTLP_*` independently (plus `OTEL_SERVICE_NAME`), so trace-scoped headers and
-  settings are never sent to the logs collector and vice versa.
+  settings are never sent to the logs collector and vice versa. Both log and trace exports merge a
+  non-empty `service_name` over `otel.Resource.standard()` (adding `telemetry.sdk.*` and falling
+  back to `service.name = "unknown_service"` when `service_name` is empty; `service_name` itself
+  still defaults to `"blood"`).
 - `Config.validate` rejects non-HTTP(S) schemes, userinfo (including `http://@host`), empty
   hosts, port 0, query strings, fragments, invalid durations (including `timeout <= 0` and
   `max_backoff < initial_backoff`), and invalid request headers via `http.is_valid_request_header`
