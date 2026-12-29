@@ -2,7 +2,7 @@
 
 Opt-in Linux loopback benchmark comparing `io_uring` against `std.sys.Poll` (`epoll`) for `pkg/http` and `pkg/grpc` with zero `std/`, `compiler/`, or `pkg/` edits and zero external load generators.
 
-It lives outside root `workspace.blood` (registered as `status: "planned"` in `bench/manifest.json` until wired into `blood-dev bench-run`). `build.sh` stages `std`, the minimal `pkg/` closure, and `bench/io-uring` into an isolated workspace.
+It lives outside root `workspace.blood` (registered as `status: "planned"` in `bench/manifest.json` until wired into `blood-dev bench-run`). The standalone pure-Blood package in `bench/io-uring/runner/` stages `std`, the minimal `pkg/` closure, and `bench/io-uring` (`package.blood` and `src/`) into an isolated workspace and drives the paired benchmark runs.
 
 ## Workloads
 
@@ -17,7 +17,7 @@ It lives outside root `workspace.blood` (registered as `status: "planned"` in `b
 
 - `uring` runs the server directly on `std.sys.Net.Live` (for `grpc_unary`, a startup-only `Net.Ready` wrapper emits `READY port=<p>` after `Net.listen` returns, applied symmetrically to both backends so `--port 0` has no probe race).
 - `poll` wraps `std.sys.Net` with a delegating layer (`Net.PollOnly`) returning `.None` from `native_fd` and forwarding every other call with `..`. Both `pkg/http` and `pkg/grpc` fall back to `std.sys.Poll` when `native_fd` returns `.None`.
-- Server and client run as **separate processes** so they can be pinned to disjoint cores and so `run.sh` can inspect the live server's `/proc/<pid>/fd` after each trial finishes (before `SIGTERM`).
+- Server and client run as **separate processes** so they can be pinned to disjoint cores and so `io-uring-runner run` can inspect the live server's `/proc/<pid>/fd` after each trial finishes (before `SIGTERM`).
   - `anon_inode:[io_uring]` counts populate `uring_fds`; `anon_inode:[eventpoll]` counts populate `epoll_fds`; `VmHWM` from `/proc/<pid>/status` populates `peak_rss_mib`.
   - The server must still be alive (not exited or zombie), `/proc/<pid>/fd` must be readable, and `uring_fds + epoll_fds` must be at least `--shards`; otherwise the trial is marked `unknown` or `partial` and fails (never `fallback`): `status: "parity_failed"` if a parity mismatch was also observed, and `status: "error"` otherwise.
   - A `poll` trial that opens any `io_uring` descriptor or fewer than `--shards` `eventpoll` descriptors fails: `status: "parity_failed"` if a parity mismatch was also observed, and `status: "error"` otherwise.
@@ -26,24 +26,30 @@ It lives outside root `workspace.blood` (registered as `status: "planned"` in `b
 ## Build, check, and run
 
 ```sh
-# Check, lint, and unit-test in an isolated staged workspace
-sh bench/io-uring/build.sh check
-sh bench/io-uring/build.sh lint
-sh bench/io-uring/build.sh test
+# Build the standalone runner (uses the compiler's bundled std-store)
+(cd bench/io-uring/runner && blood --db /tmp/io-uring-runner-db build --dev bench.io_uring_runner.main -o /tmp/io-uring-runner)
 
-# Build the release binary (default: bench/io-uring/io-uring-bench)
-BLOOD_CPU=x86-64-v3 sh bench/io-uring/build.sh
+# Check, lint, and unit-test bench/io-uring in an isolated staged workspace
+/tmp/io-uring-runner check
+/tmp/io-uring-runner lint
+/tmp/io-uring-runner test
+
+# Build the release benchmark binary (default: bench/io-uring/io-uring-bench)
+BLOOD_CPU=x86-64-v3 /tmp/io-uring-runner build
 
 # Quick smoke run (2 paired ABBA rounds per workload)
-sh bench/io-uring/run.sh --tier smoke --require-uring all
+/tmp/io-uring-runner run --tier smoke --require-uring all
 
 # Standard pinned run on a quiet 8-core Linux host (6 paired ABBA rounds)
-sh bench/io-uring/run.sh --tier standard \
+ulimit -n 65536
+/tmp/io-uring-runner run --tier standard \
   --server-cpus 0-3 --client-cpus 4-7 \
   --check-quiet --max-load 0.5 \
   --require-uring all \
   --out bench/io-uring/out/run.json
 ```
+
+Pass `--repo DIR` to any subcommand to run from outside the checkout. `BLOOD` selects the compiler binary for `build`/`check`/`lint`/`test`, `STAGE_DIR` keeps a persistent `ws/` and `db/` for warm rebuilds, and `BENCH_BIN` overrides the default benchmark binary for `run`. For high `--conns` runs, raise the shell's open-file limit first (`ulimit -n 65536`); the runner does not call `setrlimit` and prints a warning when the soft limit is below `max_conns + 64`.
 
 All four workloads use `io_uring` on Linux when available; pass `--require-uring all` to fail if any workload falls back to `epoll`. For single-reactor `http_app`, `http_exchange`, and `grpc_unary`, pin `--server-cpus 0` and `--client-cpus 4-7`; for `http_worker`, give the server enough cores for the reactor plus `--workers` (for example `--server-cpus 0-3 --workers 2`).
 
@@ -52,5 +58,5 @@ All four workloads use `io_uring` on Linux when available; pass `--require-uring
 - Rounds are ABBA-interleaved (`poll, uring`, then `uring, poll`, ...) with a fresh server process per trial.
 - Client workers connect all persistent sockets and complete `--warmup` requests, then synchronize on a `StartGate` barrier before starting the timer. `elapsed_ns` runs from the last worker arriving at the barrier to the last worker receiving its final timed reply (excluding connect, warmup, and socket teardown).
 - The client reuses `http.parse_reply_head_span`, `http.H2Conn`, `grpc.parse_response_headers`, `grpc.parse_trailers`, `grpc.ResponseHead.finish`, `grpc.frame_message`, and `grpc.Deframer`. Every reply's status and exact body bytes are checked, and timed replies `0..requests` are folded into an order-independent 64-bit digest compared against both the computed oracle and the paired backend. Transport errors, timeouts, and missing/unverified trials are excluded from performance medians and report `status: "error"` (counted under `parity.incomplete`, not `parity.mismatches`), unless a parity mismatch was also observed on that workload, in which case `parity_failed` takes precedence (counted under `parity.mismatches`). Fallback trials violating `--require-uring` are likewise excluded from `uring` medians and `ratio_uring_over_poll` while remaining in `trials[]`.
-- When `STAGE_DIR` is set on `build.sh`, it must be readable, lie outside the repository, contain no symlinks anywhere under it (including inside `db/`), and be either empty or already marked with `.io-uring-bench-stage`.
+- When `STAGE_DIR` is set, it must be readable, lie outside the repository, contain no symlinks or non-UTF-8 entries anywhere under it (including inside `db/`), and be either empty or already marked with `.io-uring-bench-stage`.
 - The schema 1 JSON report omits hostname, username, and home paths, recording `os`, `arch`, `kernel`, `cpu`, `cores`, `load_1m_start`, `load_1m_end`, `io_uring_disabled`, `uring_available`, per-workload medians (`median_rps`, `min_rps`, `max_rps`, `p50_us`, `p95_us`, `p99_us`, `peak_rss_mib`, `ratio_uring_over_poll`), and raw `trials[]`.
