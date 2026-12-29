@@ -326,7 +326,8 @@ Cumulative non-test `.blood` totals for common engagement scopes:
 max ciphertext, 16,385-byte max inner plaintext); ECDHE with `X25519`, `secp256r1` (P-256), and
 `secp384r1` (P-384); at most one `HelloRetryRequest`; ALPN; `KeyUpdate` (automatic write rotation at
 2^23 records, read-side request at 2^23, `SeqOverflow` error at 2^24); X.509 v3 path validation
-(RFC 5280) with SAN DNS/IP matching; Ed25519, ECDSA P-256/P-384 (RFC 6979 deterministic signing), RSA-PSS
+(RFC 5280) with SAN DNS/IP matching; Ed25519, ECDSA P-256/P-384 (verify and RFC 6979 deterministic
+signing) and P-521 (public-key validation, X.509, and `ecdsa_secp521r1_sha512` verify only), RSA-PSS
 (`rsa_pss_rsae_{sha256,sha384,sha512}` verify and CRT sign for 2048–4096-bit two-prime keys with
 seed-derived salt; `rsa_pss_pss_*` client verify only), and RSA PKCS#1 v1.5 (certificate signature
 verification only).
@@ -339,7 +340,7 @@ verification only).
 - Revocation checking via OCSP, OCSP stapling, or CRLs.
 - Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA) and `X448`.
 - Encrypted private key loading (`ServerIdentity.from_pem` rejects encrypted keys).
-- `rsa_pss_pss_*` server signing.
+- `rsa_pss_pss_*` and ECDSA P-521 server signing, and `secp521r1` ECDHE.
 - Common-name (CN) host matching (only SAN DNS/IP entries establish host identity).
 - Linux kTLS (`std/os/ktls.blood`, 448 raw / 312 code LOC; zero non-test callers, unused by
   `pkg/tls`).
@@ -524,13 +525,13 @@ internal free-list cache so allocations go directly to `malloc`/`free`.
 
 ### 4.2 C2SP Wycheproof (`tools/wycheproof`)
 
-Matches `.github/workflows/crypto-wycheproof.yml` and `tools/wycheproof/README.md`. Covers 52
-SHA-256-pinned `testvectors_v1` files (15,469 total tests, 14,963 executed, 506 explicitly skipped)
+Matches `.github/workflows/crypto-wycheproof.yml` and `tools/wycheproof/README.md`. Covers 55
+SHA-256-pinned `testvectors_v1` files (17,081 total tests, 16,575 executed, 506 explicitly skipped)
 at C2SP/wycheproof commit `cb2308fa39a7451e03405ef4796d62dc9924d82d` (including DER SPKI ECDH and
-`RSASSA-PSS-params` suites plus `publicKeyDer` cross-checks via `tls.Cert.parse` across all 35
+`RSASSA-PSS-params` suites plus `publicKeyDer` cross-checks via `tls.Cert.parse` across all 38
 asymmetric files), plus the built-in `blake3_test_vectors.json` suite (105 checks across 35 input
-lengths `0..=102400` B at commit `ae3e8e6b3a5ae3190ca5d62820789b17886a0038`; 15,068 executed total
-across 53 suites).
+lengths `0..=102400` B at commit `ae3e8e6b3a5ae3190ca5d62820789b17886a0038`; 16,680 executed total
+across 56 suites).
 
 ```sh
 set -eu

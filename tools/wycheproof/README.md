@@ -8,7 +8,7 @@ Standalone pure-Blood verifier running pinned [C2SP/wycheproof](https://github.c
 [BLAKE3-team/BLAKE3](https://github.com/BLAKE3-team/BLAKE3) `test_vectors/test_vectors.json` suite
 (`src/runners_blake3.blood`) against `std.hash`.
 
-It sits outside the root bootstrap workspace (`Workspace { members: ["."] }`). Each of the 52 files in `src/manifest.blood` is pinned at commit
+It sits outside the root bootstrap workspace (`Workspace { members: ["."] }`). Each of the 55 files in `src/manifest.blood` is pinned at commit
 `cb2308fa39a7451e03405ef4796d62dc9924d82d` with its SHA-256 digest, `expected_tests`, and
 `expected_skipped`. The SHA-256 digest is verified before decoding; `numberOfTests`, observed test
 case count, and `expected_skipped` are verified after decoding and traversal. The embedded
@@ -68,7 +68,7 @@ Explicit contract rules:
 | `ecdh_secp256r1_ecpoint` | `CompressedPoint` / `CompressedPublic` must be rejected (uncompressed SEC1 only) | None |
 | `ecdh_secp384r1_ecpoint` | `CompressedPoint` / `CompressedPublic` must be rejected (uncompressed SEC1 only) | None |
 | `ecdh_secp{256,384}r1` | Wraps each DER `SubjectPublicKeyInfo` in a minimal v3 certificate and parses it via `tls.Cert.parse` (requiring `cert.spki` to cover the exact input bytes) before calling `p{256,384}_shared`; `InvalidAsn`, explicit/modified curve parameters, wrong curves, and compressed points must be rejected | None |
-| `ecdsa_secp256r1_sha{256,512}`, `ecdsa_secp384r1_sha{256,384,512}` (plus SHA-3/SHAKE) | Strict `valid` / `invalid` DER verification; each group's `publicKeyDer` is cross-checked via `tls.Cert.parse` | None |
+| `ecdsa_secp256r1_sha{256,512}`, `ecdsa_secp384r1_sha{256,384,512}`, `ecdsa_secp521r1_sha512` (plus SHA-3/SHAKE) | Strict `valid` / `invalid` DER verification; each group's `publicKeyDer` is cross-checked via `tls.Cert.parse` | None |
 | `hkdf_sha{256,384,512}` | `extract` + `expand`; `SizeTooLarge` must fail `HkdfError.OutputTooLong` | None |
 | `hmac_sha{1,256,384,512}` | Full-length tags require both `hmac_sha*_verify` and computed digest equality on `valid` (and both false on `invalid`); truncated tags check the digest prefix and must be rejected by `hmac_sha*_verify` | Non-byte or oversized tags |
 | `rsa_pss_*` (2048/3072/4096 + misc) | Strict `valid` / `invalid` with MGF1, matching hash, and `sLen == hLen`; key bounds (`2048..=8192`-bit odd modulus, odd `65537 <= e < 2^33`) and each group's `publicKeyDer` (`RsaForm.Rsae` matching `(n, e)`, or rejected when out of range alongside `tls.rsa_key_ok`) are checked via `tls.Cert.parse` before any skip | Other hashes, MGF1 hashes, salt lengths, or out-of-range key metadata |

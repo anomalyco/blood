@@ -20,7 +20,7 @@ Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_sha256/384/512`
 2048–4096-bit two-prime keys. RSA-PSS signing is blinded and post-checked (a failed post-check wipes the candidate signature before returning `BadSignature`); signing failures (blinding
 exhaustion, failed `r * r^-1 == 1 mod n`, malformed packed RSA keys, mismatched key/scheme pairs)
 fail `BadSignature` rather than trapping, and in a server handshake fail `Rule.InternalError`
-(`internal_error`) before `ServerHello`. Client verifies Ed25519, ECDSA P-256/P-384, RSA-PSS
+(`internal_error`) before `ServerHello`. Client verifies Ed25519, ECDSA P-256/P-384/P-521, RSA-PSS
 (`rsa_pss_rsae_*`, `rsa_pss_pss_*`); PKCS#1 v1.5 is certificate-only.
 
 `ServerIdentity.from_pem` loads a leaf-first chain (up to 8 certificates) and an unencrypted
@@ -153,11 +153,11 @@ not `pkg/tls`-only):
   for per-suite caps and baseline sites). Findings within their documented sites and error/context
   caps emit warnings and do not block; exceeding a cap, introducing an unexpected error, missing
   the completion marker, or crashing still fails the run.
-- **`tools/wycheproof`** (`.github/workflows/crypto-wycheproof.yml` and `.github/workflows/compiler-release.yml`): 52 pinned C2SP Wycheproof
-  files (38 calling `pkg/tls` verification/ECDH entry points directly — 12,735 executed, 299
-  skipped, 13,034 total — and 14 targeting `std.crypto` primitives, with `ed25519` also verifying
-  `publicKeyDer` via `tls.Cert.parse`; 14,963 executed, 506 skipped for unsupported parameters,
-  15,469 total), plus the built-in BLAKE3 vector suite (105 checks; 15,068 executed across 53
+- **`tools/wycheproof`** (`.github/workflows/crypto-wycheproof.yml` and `.github/workflows/compiler-release.yml`): 55 pinned C2SP Wycheproof
+  files (41 calling `pkg/tls` verification/ECDH entry points directly — 14,347 executed, 299
+  skipped, 14,646 total — and 14 targeting `std.crypto` primitives, with `ed25519` also verifying
+  `publicKeyDer` via `tls.Cert.parse`; 16,575 executed, 506 skipped for unsupported parameters,
+  17,081 total), plus the built-in BLAKE3 vector suite (105 checks; 16,680 executed across 56
   suites).
 - **`tools/tls-limbo`** (`.github/workflows/crypto-limbo.yml` and `.github/workflows/compiler-release.yml`): pinned C2SP `x509-limbo` X.509
   path-validation suite (9,810 total, 9,762 run, 9,740 passing, 9 `skips.tsv` rules covering 48

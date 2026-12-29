@@ -147,7 +147,7 @@ enum {
 #define MAX_CERT_LIST_BYTES 65536L
 /* Matches pkg/tls X509_MAX_DEPTH = 8 (1 leaf + up to 7 intermediates below the anchor). */
 #define MAX_VERIFY_DEPTH 7
-#define MAX_SIG_SCHEMES 9u
+#define MAX_SIG_SCHEMES 10u
 #define MAX_SIG_ALG_DER_DEPTH 8u
 /* Matches pkg/tls HS_MAX_IDLE = 32 (consecutive zero-data records or messages). */
 #define MAX_IDLE_RECORDS 32u
@@ -312,6 +312,7 @@ static const char *sig_code_name(uint16_t code) {
     switch (code) {
         case 0x0403u: return "ecdsa_secp256r1_sha256";
         case 0x0503u: return "ecdsa_secp384r1_sha384";
+        case 0x0603u: return "ecdsa_secp521r1_sha512";
         case 0x0807u: return "ed25519";
         case 0x0804u: return "rsa_pss_rsae_sha256";
         case 0x0805u: return "rsa_pss_rsae_sha384";
@@ -892,6 +893,7 @@ static uint16_t map_peer_sig_scheme(SSL *ssl, const X509 *leaf) {
         int gnid = OBJ_txt2nid(gname);
         if (md_nid == NID_sha256 && gnid == NID_X9_62_prime256v1) return 0x0403u;
         if (md_nid == NID_sha384 && gnid == NID_secp384r1) return 0x0503u;
+        if (md_nid == NID_sha512 && gnid == NID_secp521r1) return 0x0603u;
         return 0u;
     }
     if (type_nid == EVP_PKEY_RSA_PSS && (pk_id == EVP_PKEY_RSA || pk_id == EVP_PKEY_RSA_PSS)) {
