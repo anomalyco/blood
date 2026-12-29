@@ -32,9 +32,10 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
   bitmap-only faces).
 - `hhea`, `hmtx`: version 1.0 horizontal metrics (`metricDataFormat` must be `0`), advance widths
   and left side bearings (following the first `USE_MY_METRICS` link per compound glyph without
-  validating trailing components or full outlines; returns the queried glyph's own entry when that
-  traversal hits a cycle, a malformed or out-of-range scanned component record, a missing or
-  truncated target glyph header, reaches `MAX_COMPOUND_DEPTH`, or exceeds
+  validating trailing components or full outlines; a simple or zero-length (empty) target glyph is a
+  valid terminal glyph, and it returns the queried glyph's own entry when that traversal hits a
+  cycle, a malformed or out-of-range scanned component record, a missing target glyph span, a
+  nonempty target glyph shorter than the 10-byte header, reaches `MAX_COMPOUND_DEPTH`, or exceeds
   `MAX_COMPOUND_COMPONENTS` before a terminal glyph).
 - `loca`, `glyf`: TrueType simple and compound glyph bounds and unscaled outlines. Compound records
   reject conflicting transform flags, point matching on the first component, and truncated
@@ -51,18 +52,25 @@ currently non-empty variation coordinates are rejected with `Error.Kind.Unsuppor
   selectors). A
   valid `cmap` containing only unsupported encodings or formats loads with `glyph_id` returning
   `.None`.
-- `kern`: version 0 (subtable version 0, format 0) kerning pairs; applies up to 64 horizontal,
-  non-minimum, non-cross-stream subtables in order, honoring additive and override subtables,
-  genuine 16-bit `length` wrap for subtables with more than 10,920 pairs
-  (`(14 + n_pairs * 6) & 0xFFFF == length`), and saturating to `i16`. Subtables with unsorted or
-  duplicate pairs are skipped; out-of-range glyph IDs return `0`.
-- `OS/2`, `post`: typographic metrics (`OS/2` versions 0 through 5; `USE_TYPO_METRICS` applies on
-  versions 4 and 5), underline (`post` versions 1.0, 2.0, 2.5, 3.0 and 4.0) and strikeout
-  values.
-- `name`: versions 0 and 1; family, subfamily, full and PostScript names, including Windows Symbol
-  `(3, 0)` UTF-16BE and MacRoman `(1, 0)`. Validates string storage placement after the header
-  (plus version 1 `langTagCount` and language-tag record spans) and skips individual records with
-  language IDs `>= 0x8000` lacking a version 1 language-tag entry.
+- `kern`: version 0 (subtable version 0, format 0) kerning pairs; applies horizontal, non-minimum,
+  non-cross-stream subtables in order among the first 64 subtables scanned (stopping at the first
+  truncated or `< 6`-byte subtable), honoring additive and override subtables, genuine 16-bit
+  `length` wrap for subtables with more than 10,920 pairs (`(14 + n_pairs * 6) & 0xFFFF == length`),
+  and saturating to `i16`. Subtables with unsorted or duplicate pairs are skipped; out-of-range
+  glyph IDs return `0`.
+- `OS/2`, `post`: typographic metrics (`OS/2` versions 0 through 5, requiring at least 78 B for v0,
+  86 B for v1, 96 B for v2-v4 and 100 B for v5; shorter tables and `version > 5` are ignored;
+  `USE_TYPO_METRICS` applies on versions 4 and 5), underline (`post` versions 1.0, 2.0, 2.5, 3.0
+  and 4.0) and strikeout values.
+- `name`: versions 0 and 1; family, subfamily, full and PostScript names, returning a newly built
+  owned `str`. Validated once at parse time (string storage placement after the header, plus
+  version 1 `langTagCount` and even-length, in-bounds language-tag record spans; malformed tables,
+  including odd-length language-tag strings, are ignored). Ranks `(3, 1|10)` `0x0409` >
+  `(0, 0..=4)` language `0` > `(0, 0..=4)` non-zero language > `(3, 1|10)` other > `(3, 0)`
+  `0x0409` > `(3, 0)` other > `(1, 0)` language `0` (MacRoman) > `(1, 0)` non-zero language
+  (ASCII-only), with first-match tie-breaking. Skips unsupported encodings, out-of-bounds spans,
+  and language IDs `>= 0x8000` lacking a version 1 language-tag entry; UTF-16BE decodes lossily,
+  replacing unpaired surrogates and any trailing odd byte with `U+FFFD`.
 - Collections (`ttcf`) and single sfnt faces; table checksum verification is available through
   `verify_checksums` (`head.checkSumAdjustment` is verified only for standalone SFNT files, not
   `ttcf` collections).
@@ -85,8 +93,9 @@ prefer `glyf`+`loca` over `hvgl`, then `hvgl` over bitmap-only tables):
 - `MAX_COLLECTION_FACES = 256`
 - Single-face parsing (`Face.from_bytes`, `Store.insert`) and `Store.insert_collection_into` (in
   aggregate across all faces) share an internal 256 MiB (`268_435_456` byte) parse-work budget
-  (directory scans, `loca`, scanned `cmap` and `kern` bytes, plus 8 bytes per re-read `cmap`
-  encoding record after the first candidate in a priority or UVS bucket). `verify_checksums`
+  (directory scans, `loca`, scanned `cmap` and `kern` bytes, `name` header and version 1
+  language-tag record bytes, plus 8 bytes per re-read `cmap` encoding record after the first
+  candidate in a priority or UVS bucket). `verify_checksums`
   charges directory work only against that budget, not table payload checksum bytes.
 - `cmap` selects base records in descending effective priority, stopping at the first valid base,
   and defers format 14 UVS parsing until a supported Unicode base is selected. It enforces separate
