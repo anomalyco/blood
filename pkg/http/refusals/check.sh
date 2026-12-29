@@ -10,9 +10,8 @@
 # Usage: sh pkg/http/refusals/check.sh [--blood PATH] [--db DIR] [fixture ...]
 set -u
 unset CDPATH BLOOD_DB
-BLOOD_DAEMON=0
 BLOOD_STD_STORE=${BLOOD_STD_STORE:-0}
-export BLOOD_DAEMON BLOOD_STD_STORE
+export BLOOD_STD_STORE
 blood=
 db=
 has_db=0
