@@ -1,0 +1,425 @@
+/// Regression tests for close-cache `n-` metadata reuse, same-bucket stub promotion, and
+/// specialized-unit re-keying edge cases.
+namespace blood.query;
+
+priv shareable service MetaOpenCounter {
+    fn reset()
+    fn note(path: str)
+    fn count() -> u64
+}
+
+priv layer MetaOpenCounterLive: MetaOpenCounter {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    fn reset() { std.sync.Shared.with_mutex<u64, ()>(state) { mut n: u64 => n = 0u64 } }
+    fn note(path: str) {
+        if path.contains("/n-") {
+            std.sync.Shared.with_mutex<u64, ()>(state) { mut n: u64 => n += 1u64 }
+        }
+    }
+    fn count() -> u64 { std.sync.Shared.with_mutex<u64, u64>(state) { mut n: u64 => n } }
+}
+
+priv layer CountMetaOpenFs: std.sys.Fs needs { std.sys.Fs, MetaOpenCounter } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        MetaOpenCounter.note(path)
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+/// Read and verify the `n-` metadata frames selected by `mask` starting from zero byte totals.
+priv fn close_read_unit_metas(
+    dir: str, key: str, buckets: [CloseBucketRef], mask: u64, max_bytes: u64,
+) -> Option<Vec<CloseUnitMeta>> needs { std.sys.Fs } {
+    let totals = CloseMetaBytes {}
+    let out: Vec<CloseUnitMeta> = []
+    if !close_append_unit_metas(dir, key, buckets, mask, max_bytes, mut totals, mut out) {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn run_delta_with_prior(
+    mut cs: QuerySession, root: blood_core.Product, ready: LinkInputs, writable: bool,
+) -> (bool, bool, Vec<CloseUnitMeta>) needs { std.sys.Fs } {
+    let saw = false
+    let prior: Vec<CloseUnitMeta> = []
+    let env = DeltaSnapshotEnv {
+        pin: cs.reader.cache.pin.fence, link: root, disk_dir: cs.cache_dir,
+        writable, index_kind: cs.index_kind, replayed_from: cs.result.replayed_from,
+    }
+    let hit = close_try_delta_snapshot_with_prior(
+        mut cs.reader.owner, mut cs.reader.cache, mut cs.reader.wave,
+        ready, env, mut saw, mut prior,
+    ) is .Some(_)
+    (hit, saw, move prior)
+}
+
+priv fn read_first_manifest()
+    -> (str, str, CloseManifest, Vec<CloseUnitMeta>) needs { std.sys.Fs } fails { NotFound }
+{
+    let mpath = cdl_list_prefix("/cache/close-cache", "m-")[0].clone()
+    let mkey = cdl_manifest_key("/cache", mpath)
+    let m = close_read_manifest(mpath) ?? fail NotFound {}
+    let metas = cdl_read_units_meta("/cache", mkey, m) ?? fail NotFound {}
+    (mpath, mkey, m, metas)
+}
+
+priv fn init_closed_manifest(src: str)
+    -> (blood_core.Product, QueryRequest, str, str, CloseManifest, Vec<CloseUnitMeta>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails {
+        QueryFault, blood.store_v2.DiskFault, std.sys.IoError, blood.drive.ImportFault, NotFound,
+    }
+{
+    std.sys.Fs.make_dir_all("/cache")?
+    let cuts = blood.store_v2.Cuts {}
+    blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+    let o0 = real_owner(src)?
+    let main_id = cdl_find_id(mut o0, "main")?
+    let root = member_product(main_id, .Link)
+    let req = cdl_lazy_image_req(main_id, .Link)
+    let cs0 = QuerySession.check(move o0, req)?
+    let _ = cs0.closed(root)?
+    cs0.close()
+    let (mpath, mkey, m0, metas0) = read_first_manifest()?
+    (root, req, mpath, mkey, m0, metas0)
+}
+
+priv fn push_stub_from_meta(mut m: CloseManifest, meta: CloseUnitMeta) {
+    m.stubs.push(CloseStubMeta {
+        key: meta.key, unit_index: m.total_units, id: meta.id, content: meta.content,
+        content_digest: meta.content_digest, checked_digest: meta.checked_digest,
+        binding_digest: meta.binding_digest,
+    })
+    m.total_units += 1u64
+}
+
+priv fn same_bucket_spec_key(orig: DevKey) -> Option<DevKey> {
+    let want_b = close_unit_bucket(orig)
+    for salt in 1u64..1024u64 {
+        let cand = DevKey {
+            id: orig.id,
+            specialization: .Some(blood_core.ContentDigest {
+                a: salt, b: salt * 3u64 + 1u64, c: 0x55u64, d: 0xaau64,
+            }),
+        }
+        if cand != orig && close_unit_bucket(cand) == want_b { return .Some(cand) }
+    }
+    .None
+}
+
+priv fn find_plain_meta(metas: [CloseUnitMeta], label: str) -> Option<CloseUnitMeta> {
+    for u in metas {
+        if u.name.label == label && u.key.specialization is .None { return .Some(u.clone()) }
+    }
+    .None
+}
+
+priv fn rewritten_calls_digest(
+    mut cs: QuerySession, caller: DevKey, from_key: DevKey, to_key: DevKey,
+) -> blood_core.ContentDigest needs { std.sys.Fs } fails { NotFound } {
+    let p = caller.instance()
+    let okey = output_key(p, .Calls)
+    let _ = (try open_for_close(mut cs.reader.cache, mut cs.reader.wave, okey)).ok()
+        ?? fail NotFound {}
+    let rows = cs.reader.wave.computed.get_view(p) ?? fail NotFound {}
+    let calls = predecode_close_calls(rows.view_of()) ?? fail NotFound {}
+    let replaced = false
+    for i in 0..calls.len() {
+        if calls[i].key == from_key { calls[i].key = to_key; replaced = true }
+    }
+    if !replaced { fail NotFound {} }
+    rekey_calls_digest(calls.view_of())
+}
+
+priv fn stub_promo_program(count: u64, drop_lin: u64, promote_win: u64) -> str {
+    let text = "namespace app;\nfn stay(x: u64) -> u64 { x + 500u64 }\n"
+    let win_calls: Vec<str> = []
+    let lin_calls: Vec<str> = []
+    for i in 0..count {
+        text.push("fn win_$i(x: u64) -> u64 { x + ${i + 1u64}u64 }\n")
+        text.push("fn lin_$i(x: u64) -> u64 { x + ${i + 100u64}u64 }\n")
+        win_calls.push("win_$i(1u64)")
+        lin_calls.push(if i == drop_lin { "win_$promote_win(1u64)" } else { "lin_$i(1u64)" })
+    }
+    text.push("pub fn main() -> u8 {\n    let t = std.os.target()\n")
+    text.push("    let a = if t is .Windows { ${std.text.join(win_calls, " + ")} }\n")
+    text.push("        else if t is .Linux { ${std.text.join(lin_calls, " + ")} }\n")
+    text.push("        else { 0u64 }\n")
+    text.push("    if a + stay(1u64) > 0u64 { 0u8 } else { 1u8 }\n}\n")
+    text
+}
+
+test "close delta: same-bucket stub promotion misses cleanly and duplicate stub is corrupt" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let pkgs: Vec<(str, blood.PkgMeta)> = [
+                ("std", csr_pkg("std", false)), ("app", csr_pkg("app", true)),
+            ]
+            let count = 20u64
+            let (owner1, ids) = csr_import(pkgs, [
+                ("std/os.blood", "std", PRUNE_STD_OS),
+                ("app/main.blood", "app", stub_promo_program(count, count, 0u64)),
+            ])?
+            let main_id = ids.get_cloned("app:main") ?? fail NotFound {}
+            let stay_id = ids.get_cloned("app:stay") ?? fail NotFound {}
+            let main_b = close_unit_bucket(DevKey { id: main_id })
+            let pair: Option<(u64, u64, u64)> = .None
+            for li in 0..count {
+                let lid = ids.get_cloned("app:lin_$li") ?? fail NotFound {}
+                let lb = close_unit_bucket(DevKey { id: lid })
+                if lb == main_b { continue }
+                for wi in 0..count {
+                    let wid = ids.get_cloned("app:win_$wi") ?? fail NotFound {}
+                    if close_unit_bucket(DevKey { id: wid }) == lb {
+                        pair = .Some((li, wi, lb)); break
+                    }
+                }
+                if pair is .Some(_) { break }
+            }
+            let (drop_lin, promote_win, shared_b) = pair ?? fail NotFound {}
+            let win_id = ids.get_cloned("app:win_$promote_win") ?? fail NotFound {}
+            let root = member_product(main_id, .Link)
+            let lin_target = CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: false }
+            let req = csr_req([root], pkgs, lin_target, "/cache", 1)
+            req.scope = .Workspace([root])
+            req.index = .BranchGreen
+
+            let cs1 = QuerySession.check(move owner1, req)?
+            assert cs1.is_clean()
+            let prog1 = cs1.closed(root)?
+            cs1.close()
+
+            let (mpath, _, m1, metas1) = read_first_manifest()?
+            let orig_m_bytes = std.sys.Fs.read(mpath)?
+            let stay_meta = find_plain_meta(metas1.view_of(), "stay") ?? fail NotFound {}
+            assert (for s in m1.stubs { if s.key.id == win_id { break true } } else { false })
+
+            // Corrupt-manifest control: a stub duplicating an existing live key reports corruption.
+            let m_dup = m1.clone()
+            push_stub_from_meta(mut m_dup, stay_meta)
+            assert close_write_manifest_atomic(mpath, m_dup)
+            let cs_eq = QuerySession.check(blood.store_v2.recover_tip("/store")?, req)?
+            let ready1 = dev_link(mut cs_eq.reader, root)?
+            let (hit_dup, saw_dup, prior_dup) = run_delta_with_prior(mut cs_eq, root, ready1, false)
+            assert !hit_dup && saw_dup && prior_dup.is_empty()
+            cs_eq.close()
+            std.sys.Fs.write_atomic(mpath, orig_m_bytes.view_of())?
+
+            // Ranked same-base body edit in `main` promotes `win_$promote_win` and drops
+            // `lin_$drop_lin` in the same otherwise skipped bucket `shared_b`.
+            let o2 = prune_update_app(pkgs, stub_promo_program(count, drop_lin, promote_win))?
+            let cs2 = QuerySession.check(move o2, req)?
+            assert cs2.is_clean()
+            let ready2 = dev_link(mut cs2.reader, root)?
+            assert ready2.units.len() == metas1.len() && cs2.reader.wave.ranked
+            let base_mask = close_needed_meta_mask(
+                cs2.reader.wave, ready2.units.view_of(), .RankedSettled,
+            )
+            assert (base_mask & (1u64 << shared_b)) == 0u64
+
+            let (hit_p, saw_p, prior_p) = run_delta_with_prior(mut cs2, root, ready2, false)
+            assert !hit_p && !saw_p && prior_p.len() == metas1.len()
+            assert cs2.reader.cache.stats.close is .Some(cp) && cp.reason == .Some(.UnitSetChanged)
+
+            // Unchanged `stay` carries its verified `content_digest` forward for the full close.
+            let seeds: Vec<blood_core.DefId> = []
+            let (pre2, reads2) = prepare_close_predecoded(
+                mut cs2.reader.cache, mut cs2.reader.wave, ready2.units.view_of(), mut seeds, true,
+            )?
+            let known = collect_verified_unit_digests(
+                prior_p.view_of(), ready2.units.view_of(), pre2, reads2, mut saw_p,
+            )
+            assert !saw_p
+            let stay_idx = prog1.unit_by_hash.get_cloned(close_identity(stay_id))
+                ?? fail NotFound {}
+            let want_stay = prog1.units[stay_idx].content_digest
+            assert known.get_view(stay_meta.content) is .Some(vs) &&
+                vs.content_digest.eq(want_stay)
+            cs2.close()
+        }
+    }
+}
+
+test "close delta: rejects re-key onto prior stub and non-lifted specialized instance" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let src = "fn keep_val<T>(x: T, y: u64) -> u64 { let _ = x; y + 1u64 }\n"
+            src.push("fn helper(x: u64) -> u64 { x + 2u64 }\n")
+            src.push("pub fn main() -> u64 { keep_val<u64>(7u64, 3u64) + helper(4u64) }\n")
+            let (root, req, mpath, mkey, m0, metas0) = init_closed_manifest(src)?
+            let spec_meta = find_lifted_meta(metas0.view_of(), "keep_val") ?? fail NotFound {}
+            let main_meta = find_plain_meta(metas0.view_of(), "main") ?? fail NotFound {}
+            let fake_old = same_bucket_spec_key(spec_meta.key) ?? fail NotFound {}
+
+            let cs1 = real_check(src, req)?
+            let ready1 = cs1.selected_link(root)?
+            let spec_okey = output_key(spec_meta.key.instance(), .CheckedUnit)
+            let _ = (try open_for_close(mut cs1.reader.cache, mut cs1.reader.wave, spec_okey)).ok()
+                ?? fail NotFound {}
+            let body = decode_resident_instance_body(cs1.reader.wave, spec_okey) ?? fail NotFound {}
+            assert !(body.origin is .Lifted { .. })
+            let fake_calls =
+                rewritten_calls_digest(mut cs1, main_meta.key, spec_meta.key, fake_old)?
+
+            // Perturb `seal.root` so `exact_seal` is false while bindings, contracts, and bakes
+            // still match cleanly (no early `.ContractChanged`).
+            let m_probe = m0.clone()
+            m_probe.seal.root.digest.a = m_probe.seal.root.digest.a ^ 1u64
+
+            // Control: mismatched caller `calls_digest` misses with `.CallsChanged`, proving the
+            // two-pass re-key match succeeded before the stub check and `.Lifted` origin guard.
+            let bad_calls = main_meta.calls_digest
+            bad_calls.a = bad_calls.a ^ 1u64
+            let metas_rk = metas0.clone()
+            for i in 0..metas_rk.len() {
+                if metas_rk[i].key == spec_meta.key { metas_rk[i].key = fake_old }
+                if metas_rk[i].key == main_meta.key { metas_rk[i].calls_digest = bad_calls }
+            }
+            let m_bad_calls = m_probe.clone()
+            assert cdl_write_units_meta("/cache", mkey, mut m_bad_calls, metas_rk.view_of())
+            assert close_write_manifest_atomic(mpath, m_bad_calls)
+            let (hit_cc, saw_cc, _) = run_delta_with_prior(mut cs1, root, ready1, true)
+            assert !hit_cc && !saw_cc && cs1.reader.cache.stats.close is .Some(cp_cc) &&
+                cp_cc.reason == .Some(.CallsChanged)
+
+            // Re-keying onto a prior stub (`s.key == spec_meta.key`, the new key) misses cleanly
+            // with `.UnitSetChanged` before the `.CallsChanged` check, leaving prior intact.
+            assert !close_hash_is_zero(spec_meta.content_digest)
+            push_stub_from_meta(mut m_bad_calls, spec_meta)
+            assert close_write_manifest_atomic(mpath, m_bad_calls)
+            let (hit_st, saw_st, prior_st) = run_delta_with_prior(mut cs1, root, ready1, true)
+            assert !hit_st && !saw_st && prior_st.len() == metas0.len()
+            assert cs1.reader.cache.stats.close is .Some(cp) && cp.reason == .Some(.UnitSetChanged)
+            let st_spec = find_lifted_meta(prior_st.view_of(), "keep_val") ?? fail NotFound {}
+            let st_main = find_plain_meta(prior_st.view_of(), "main") ?? fail NotFound {}
+            assert st_spec.key == fake_old && st_spec.bucket == spec_meta.bucket
+            assert st_main.calls_digest == bad_calls
+
+            // With caller `calls_digest` matching `fake_old`, the non-`.Lifted` origin guard
+            // rejects with `.UnitSetChanged`, `!saw_corrupt`, and unmutated `prior_units`.
+            for i in 0..metas_rk.len() {
+                if metas_rk[i].key == main_meta.key { metas_rk[i].calls_digest = fake_calls }
+            }
+            assert cdl_write_units_meta("/cache", mkey, mut m_probe, metas_rk.view_of())
+            assert close_write_manifest_atomic(mpath, m_probe)
+            cs1.reader.cache.stats.close = .None
+            let (hit_rk, saw_rk, prior_rk) = run_delta_with_prior(mut cs1, root, ready1, true)
+            assert !hit_rk && !saw_rk && prior_rk.len() == metas0.len()
+            assert cs1.reader.cache.stats.close is .Some(cp) && cp.reason == .Some(.UnitSetChanged)
+            let prior_spec = find_lifted_meta(prior_rk.view_of(), "keep_val") ?? fail NotFound {}
+            let prior_main = find_plain_meta(prior_rk.view_of(), "main") ?? fail NotFound {}
+            assert prior_spec.key == fake_old && prior_spec.bucket == spec_meta.bucket
+            assert prior_main.calls_digest == fake_calls
+            cs1.close()
+        }
+    }
+}
+
+test "close delta: clean miss reuses loaded n- metadata and enforces separate byte limits" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test, MetaOpenCounterLive } {
+            let src = cdl_program(6u64, 0u64, 1u64)
+            let (root, req, _, mkey, m0, metas0) = init_closed_manifest(src)?
+            let live_buckets: Vec<u64> = []
+            let (raw_sum, plain_sum) = (0u64, 0u64)
+            for b in 0..CLOSE_BUCKETS {
+                let bref = m0.buckets[b]
+                if bref.count == 0u32 { continue }
+                live_buckets.push(b)
+                let raw = std.sys.Fs.read(close_meta_path("/cache", mkey, b, bref.meta_digest))?
+                raw_sum += raw.len()
+                plain_sum += close_frame_plain_len(raw.view_of()) ?? fail NotFound {}
+            }
+            let n_live = live_buckets.len()
+            assert n_live >= 2u64 && n_live < CLOSE_BUCKETS
+            let (b0, b1) = (live_buckets[0], live_buckets[1])
+
+            // (a) Complete sparse coverage: every populated bucket is selected (`mask != MAX`),
+            // so a clean miss after metadata load reuses `units_meta` with zero rereads.
+            let cs_full = real_check(src, req)?
+            let ready_full = cs_full.selected_link(root)?
+            for row in ready_full.units {
+                let _ = cs_full.reader.wave.produced.insert(row.key.instance())
+            }
+            let scope_full: CloseMetaScope = if cs_full.reader.wave.ranked { .RankedSettled }
+                else { .Selection }
+            let full_mask = close_needed_meta_mask(
+                cs_full.reader.wave, ready_full.units.view_of(), scope_full,
+            )
+            assert full_mask != std.u64.MAX
+            ready_full.units[0].memo.a = ready_full.units[0].memo.a ^ 1u64
+            MetaOpenCounter.reset()
+            let (hit_full, saw_full, prior_full) = provide { CountMetaOpenFs } {
+                run_delta_with_prior(mut cs_full, root, ready_full, false)
+            }
+            assert !hit_full && !saw_full && prior_full.len() == metas0.len()
+            assert MetaOpenCounter.count() == n_live
+            cs_full.close()
+
+            // (b) Partial coverage: only `b0` is loaded in the body; the miss reads only the
+            // remaining `n_live - 1` buckets without rereading `b0`.
+            let cs_part = real_check(src, req)?
+            let bad_part = cs_part.selected_link(root)?
+            for ri in 0..bad_part.units.len() {
+                if close_unit_bucket(bad_part.units[ri].key) == b0 {
+                    let _ = cs_part.reader.wave.produced.insert(bad_part.units[ri].key.instance())
+                    bad_part.units[ri].memo.a = bad_part.units[ri].memo.a ^ 1u64
+                    break
+                }
+            }
+            MetaOpenCounter.reset()
+            let (hit_part, saw_part, prior_part) = provide { CountMetaOpenFs } {
+                run_delta_with_prior(mut cs_part, root, bad_part, false)
+            }
+            assert !hit_part && !saw_part && prior_part.len() == metas0.len()
+            assert MetaOpenCounter.count() == n_live
+            let seen_keys = Set.with_capacity<DevKey>(prior_part.len())
+            for u in prior_part { assert seen_keys.insert(u.key) }
+            for u in metas0 { assert seen_keys.contains(u.key) }
+
+            // (c) Corrupt missing bucket fails closed on partial-coverage completion.
+            let b1_path = close_meta_path("/cache", mkey, b1, m0.buckets[b1].meta_digest)
+            let b1_good = std.sys.Fs.read(b1_path)?
+            cdl_flip_last_byte(b1_path)?
+            let (hit_b, saw_b, prior_b) = run_delta_with_prior(mut cs_part, root, bad_part, false)
+            assert !hit_b && saw_b && prior_b.is_empty()
+            std.sys.Fs.write_atomic(b1_path, b1_good.view_of())?
+            cs_part.close()
+
+            // (d) Aggregate framed (`raw`) and `plain` byte limits carry forward independently.
+            let bs = m0.buckets.view_of()
+            let (mask0, rest) = (1u64 << b0, std.u64.MAX ^ (1u64 << b0))
+            let need = std.num.max<u64>(raw_sum, plain_sum)
+            let short = need - 1u64
+            let totals = CloseMetaBytes {}
+            let acc: Vec<CloseUnitMeta> = []
+            assert close_append_unit_metas("/cache", mkey, bs, mask0, short, mut totals, mut acc)
+            let (after_b0, b0_len) = (totals, acc.len())
+            assert !close_append_unit_metas("/cache", mkey, bs, rest, short, mut totals, mut acc)
+            assert totals == after_b0 && acc.len() == b0_len
+            assert close_append_unit_metas("/cache", mkey, bs, rest, need, mut totals, mut acc)
+            assert acc.len() == metas0.len() &&
+                totals == CloseMetaBytes { raw: raw_sum, plain: plain_sum }
+
+            let b1_raw = b1_good.len()
+            let b1_plain = close_frame_plain_len(b1_good.view_of()) ?? fail NotFound {}
+            let cap = b1_raw + b1_plain + 16u64
+            let mask1 = 1u64 << b1
+            let raw_over = CloseMetaBytes { raw: cap - b1_raw + 1u64, plain: 0u64 }
+            let tmp: Vec<CloseUnitMeta> = []
+            assert !close_append_unit_metas("/cache", mkey, bs, mask1, cap, mut raw_over, mut tmp)
+            assert tmp.is_empty()
+            let plain_over = CloseMetaBytes { raw: 0u64, plain: cap - b1_plain + 1u64 }
+            assert !close_append_unit_metas("/cache", mkey, bs, mask1, cap, mut plain_over, mut tmp)
+            assert tmp.is_empty()
+            let exact = CloseMetaBytes { raw: cap - b1_raw, plain: cap - b1_plain }
+            assert close_append_unit_metas("/cache", mkey, bs, mask1, cap, mut exact, mut tmp)
+            assert exact == CloseMetaBytes { raw: cap, plain: cap } &&
+                tmp.len() == m0.buckets[b1].count.to_u64()
+            let pre_over = CloseMetaBytes { raw: cap + 1u64, plain: 0u64 }
+            assert !close_append_unit_metas("/cache", mkey, bs, 0u64, cap, mut pre_over, mut tmp)
+        }
+    }
+}

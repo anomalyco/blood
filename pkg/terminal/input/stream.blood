@@ -283,6 +283,7 @@ priv fn ti_deadline_add(now: u64, delta: u64) -> u64 {
 priv fn clear_key_hold(mut d: Decoder) {
     d.key_hold_due = 0
     d.key_deferred = false
+    d.trail_wait_due = 0
 }
 
 @inline
@@ -461,6 +462,7 @@ priv fn ti_enter_string(input: [u8], mut d: Decoder, at: u64, kind: ReplyKind, n
     d.at = at
     let _ = hold_deferred_prefix(mut d, b"", now)
     d.key_deferred = false
+    d.trail_wait_due = 0
     d.mode = .String { kind, deadline: ti_deadline_add(now, REPLY_TIMEOUT_NS) }
     d.scan = at + ti_reply_prefix(kind).len()
     d.string_ready = false
@@ -477,6 +479,7 @@ priv fn ti_interrupt(input: [u8], mut d: Decoder, at: u64, lead: TiLead, now: u6
             d.at = end
             let held = hold_deferred_prefix(mut d, b"", now)
             d.key_deferred = held && end >= input.len()
+            d.trail_wait_due = 0
             if resumed { d.resumed = true }
             ti_set_meta(mut d, ti_span(at, end), proto, is_cpr, ti_span(0, 0))
             ev
@@ -484,6 +487,7 @@ priv fn ti_interrupt(input: [u8], mut d: Decoder, at: u64, lead: TiLead, now: u6
         _ => {
             ti_save_prefix(input, mut d, at)
             d.at = at
+            d.trail_wait_due = 0
             .None
         },
     }
@@ -513,6 +517,7 @@ priv fn ti_stream_key(input: [u8], mut d: Decoder, final: bool, now: u64, truste
             if final {
                 clear_key_hold(mut d)
             } else {
+                d.trail_wait_due = 0
                 d.key_deferred = hold_deferred_prefix(mut d, input, now)
             }
             break .None
@@ -522,10 +527,35 @@ priv fn ti_stream_key(input: [u8], mut d: Decoder, final: bool, now: u64, truste
         let lead: TiLead = ti_lead(input, hit, final, d.form, trusted_report, d.options)
         if lead is .Wait {
             if hit == start && d.saved_len == 0 {
+                d.trail_wait_due = 0
                 d.key_deferred = hold_deferred_prefix(mut d, input, now)
             } else {
-                let _ = hold_deferred_prefix(mut d, input[0..hit], now)
-                d.key_deferred = false
+                let prev_trail = d.trail_wait_due
+                let held = hold_deferred_prefix(mut d, input[0..hit], now)
+                let trailing_csi = input.len() - hit >= 3 && input[hit + 1] == '['
+                let due = if held && trailing_csi {
+                    d.trail_wait_due = 0
+                    d.key_deferred = true
+                    d.key_hold_due
+                } else {
+                    // Anchor one short grace deadline for the waiting trailing sequence so dripped
+                    // bytes cannot restart esc_timeout_ns; keep key_deferred false so a held prefix
+                    // keeps its own key_hold_due and sync_input_deadline does not extend it.
+                    d.key_deferred = false
+                    let grace = if prev_trail != 0 {
+                        prev_trail
+                    } else {
+                        ti_deadline_add(now, escape_wait_ns(d))
+                    }
+                    d.trail_wait_due = grace
+                    grace
+                }
+                if trailing_csi && due != 0 && now >= due {
+                    let flushed = ti_key_piece(d, input[start..hit], true, trusted_report)
+                    if !(flushed.ev is .None) {
+                        break ti_commit_piece(input, mut d, flushed, false, now, trusted_report)
+                    }
+                }
             }
             break .None
         }
@@ -753,6 +783,7 @@ priv fn ti_clamp(mut d: Decoder, len: u64) {
         clear_escape_recovery(mut d)
         if d.mode is .String && d.saved_len > 0 {
             d.key_deferred = false
+            d.trail_wait_due = 0
         } else {
             clear_key_hold(mut d)
         }
@@ -816,9 +847,14 @@ priv fn ti_form(mut d: Decoder, ev: Event) {
     }
 }
 
-/// The single wakeup the decoder needs. Partial key ambiguity restarts on input; a committed
-/// reply's or held UTF-8/CSI/recovered-SGR prefix's absolute expiry never moves. Paste payload
-/// has no ESC timeout, and an idle post-timeout `ESC` recovery window returns `0`.
+/// The single wakeup the decoder needs. Standalone partial key ambiguity restarts on input at
+/// `now + max(options.esc_timeout_ns, 1)`. When an incomplete key prefix waits on a trailing `ESC`
+/// sequence (an unheld short prefix, or a held prefix before a non-CSI or 1-2 byte trailing
+/// sequence), one anchored `options.esc_timeout_ns` (clamped >= 1 ns) grace deadline is returned
+/// instead of restarting on appended bytes (unless raised by a caller-extended stream deadline
+/// such as `Host.sync_input_deadline`). A committed reply's or held UTF-8/CSI/recovered-SGR
+/// prefix's absolute expiry never moves. Paste payload has no ESC timeout, and an idle post-timeout
+/// `ESC` recovery window returns `0`.
 pub fn decoder_deadline(d: Decoder, len: u64, final: bool, now: u64) -> u64 {
     match d.mode {
         .String { kind: _, deadline } => deadline,
@@ -827,6 +863,8 @@ pub fn decoder_deadline(d: Decoder, len: u64, final: bool, now: u64) -> u64 {
         .Key => if !final && (d.at < len || d.saved_len > 0) {
             if d.key_deferred && d.key_hold_due != 0 {
                 d.key_hold_due
+            } else if d.trail_wait_due != 0 {
+                d.trail_wait_due
             } else {
                 ti_deadline_add(now, escape_wait_ns(d))
             }
@@ -846,13 +884,16 @@ priv fn ti_rebase_deadline(mut d: Decoder, now: u64) {
     if d.key_hold_due != 0 {
         d.key_hold_due = ti_deadline_add(now, d.key_hold_due)
     }
+    if d.trail_wait_due != 0 {
+        d.trail_wait_due = ti_deadline_add(now, d.trail_wait_due)
+    }
 }
 
 @inline
 pub fn next_event(input: [u8], mut d: Decoder, final: bool) -> Event {
-    if d.mode is .Key && d.key_hold_due == 0 && d.esc_recover_until == 0 {
+    if d.mode is .Key && d.key_hold_due == 0 && d.trail_wait_due == 0 && d.esc_recover_until == 0 {
         let ev: Event = next_event_at(input, mut d, final, 0)
-        if !(d.mode is .Key) || d.key_hold_due != 0 {
+        if !(d.mode is .Key) || d.key_hold_due != 0 || d.trail_wait_due != 0 {
             ti_rebase_deadline(mut d, std.perf.now_ns())
         }
         ev
@@ -1160,6 +1201,11 @@ priv fn ti_decode_step(
     if !(d.mode is .Key) || d.at > bytes.len() || d.scan > bytes.len() || d.saved_len > TI_SAVED_CAP || d.paste_seg_n > 0 || d.paste_streaming || d.string_ready {
         ti_clamp(mut d, bytes.len())
     }
+    // Preserve a caller-extended stream deadline (such as Host.sync_input_deadline) on a waiting
+    // trailing-sequence grace window without bumping key_hold_due.
+    if d.mode is .Key && !d.key_deferred && d.trail_wait_due != 0 && deadline > d.trail_wait_due {
+        d.trail_wait_due = deadline
+    }
     if d.report_needs_compact && observed <= TI_SPAN_MAX {
         d.report_needs_compact = false
     }
@@ -1240,6 +1286,7 @@ priv fn ti_decode_step(
     let due_before: u64 = ti_mode_deadline(d.mode)
     let hold_before: u64 = d.key_hold_due
     let def_before: bool = d.key_deferred
+    let trail_before: u64 = d.trail_wait_due
     let obs: u64 = std.num.min(observed, bytes.len())
     if d.mode is .Key && deadline != 0 && now >= deadline
         && ti_has_promotable_str(d, bytes[0..obs], deadline)
@@ -1254,7 +1301,9 @@ priv fn ti_decode_step(
     let hold_changed: bool = d.key_deferred != def_before || (d.key_deferred && d.key_hold_due != hold_before)
     let hold_open: bool = hold_changed && d.key_deferred && d.key_hold_due != 0 && now < d.key_hold_due
     let hold_overdue: bool = d.key_deferred && hold_expired(d, now)
-    let flushed: bool = first is .None && ((expired && !mode_changed && !hold_open) || hold_overdue)
+    let trail_changed: bool = d.trail_wait_due != trail_before
+    let trail_overdue: bool = d.mode is .Key && !d.key_deferred && d.trail_wait_due != 0 && now >= d.trail_wait_due
+    let flushed: bool = first is .None && ((expired && !mode_changed && !hold_open) || hold_overdue || trail_overdue)
     let ev: Event = if flushed {
         let lone_esc = d.mode is .Key
             && ((d.saved_len == 0 && d.at < bytes.len() && bytes.len() - d.at == 1
@@ -1277,7 +1326,7 @@ priv fn ti_decode_step(
         }
     }
     let done: bool = flushed && ev is .None
-    if !(ev is .None) || !unchanged || deadline == 0 || expired || mode_changed || hold_changed {
+    if !(ev is .None) || !unchanged || deadline == 0 || expired || mode_changed || hold_changed || trail_changed {
         deadline = decoder_deadline(d, bytes.len(), done, now)
     }
     observed = bytes.len()

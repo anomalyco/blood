@@ -1,0 +1,282 @@
+/// Build, signal, and subprocess helpers for `blood-dev bench-bsqlite` (replacing
+/// `bench/bsqlite/build.sh`). All build output goes to stderr so `--out -` stays pure JSON.
+namespace bdev
+
+/// Early stop; an empty `msg` denotes a quiet `128 + signal` exit.
+priv struct BsqliteStop { priv code: u8, priv msg: str }
+
+@derive(Copy, std.Eq)
+priv enum BsqliteOutput { RelayStderr, Discard }
+
+priv fn bsqlite_die(msg: str) -> BsqliteStop {
+    BsqliteStop { code: 2u8, msg: "blood-dev bench-bsqlite: ${msg}" }
+}
+
+priv fn bsqlite_note(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-dev bench-bsqlite: ${msg}")
+}
+
+priv fn bsqlite_open_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { BsqliteStop } {
+    open_interrupt_signals() catch { e => fail bsqlite_die("cannot watch interrupt signals: ${e.kind}") }
+}
+
+priv fn bsqlite_check_signal(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { BsqliteStop } {
+    let got = std.sys.Signals.try_recv(watch) catch { e => fail bsqlite_die("cannot poll interrupt signals: ${e.kind}") }
+    if got is .Some(sig) { fail BsqliteStop { code: signal_exit_code(sig), msg: "" } }
+}
+
+priv fn bsqlite_close_temp(move dir: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    let shown = std.r#test.TempDir.path(dir)
+    std.r#test.TempDir.close(move dir) catch { e => bsqlite_note("cannot remove temp dir ${shown}: ${e.kind}") }
+}
+
+/// Runs `cmd` and polls `watch` before and after, matching POSIX `sh` trap deferral.
+priv fn bsqlite_run_status(cmd: std.sys.Command, watch: std.sys.SignalWatcher)
+    -> Result<std.sys.Output, std.sys.IoKind> needs { std.sys.Process, std.sys.Signals } fails { BsqliteStop }
+{
+    bsqlite_check_signal(watch)?
+    let res: Result<std.sys.Output, std.sys.IoKind> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch { std.sys.IoError { kind, .. } => .Err(kind) }
+    bsqlite_check_signal(watch)?
+    res
+}
+
+priv fn bsqlite_exec_streams(
+    argv: [str], cwd: str, move env: Vec<str>,
+    stdout: std.sys.Stream, stderr: std.sys.Stream, watch: std.sys.SignalWatcher,
+) -> BrProc needs { std.sys.Process, std.sys.Signals } fails { BsqliteStop } {
+    let cmd = br_command(argv, cwd, .Some(move env))
+    cmd.stdout = stdout.clone()
+    cmd.stderr = stderr.clone()
+    match bsqlite_run_status(cmd, watch)? {
+        .Ok(out) => BrProc { spawned: true, code: exit_code_of(out.status).to_u64(), why: "" },
+        .Err(kind) => BrProc { spawned: false, code: if kind == .NotFound { 127u64 } else { 126u64 }, why: "${kind}" },
+    }
+}
+
+priv fn bsqlite_run_captured(
+    argv: [str], env: [str], sink: BsqliteOutput, label: str, watch: std.sys.SignalWatcher,
+) -> u64 needs { std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { BsqliteStop } {
+    let cmd = br_command(argv, "", .Some(std.slice.to_vec(env)))
+    cmd.stdout = if sink == .RelayStderr { .Capture } else { .Null }
+    cmd.stderr = if sink == .RelayStderr { .MergeStdout } else { .Null }
+    let out = match bsqlite_run_status(cmd, watch)? {
+        .Ok(o) => o,
+        .Err(kind) => fail bsqlite_die("${label}: ${kind}"),
+    }
+    if sink == .RelayStderr && out.stdout.len() > 0u64 {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(out.stdout)) ?? ()
+    }
+    exit_code_of(out.status).to_u64()
+}
+
+/// Resolves `path`'s parent directory while keeping its leaf name (like `cd dirname && pwd`).
+priv fn bsqlite_canon_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = br_dirname(path)
+    if !bench_is_dir(dir) { return .None }
+    let resolved = std.sys.Fs.resolve(dir) catch { std.sys.IoError { .. } => return .None }
+    .Some(bench_join(resolved, cli_basename(path)))
+}
+
+priv fn bsqlite_has_sep(spec: str) -> bool {
+    std.text.contains(spec, "/") || (std.os.windows() && std.text.contains(spec, "\\"))
+}
+
+priv fn bsqlite_resolve_tool(pwd: str, spec: str, label: str) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { BsqliteStop }
+{
+    let is_path = bsqlite_has_sep(spec)
+    let target = if is_path { bench_abs_from(pwd, spec) } else { spec.clone() }
+    std.sys.which(target, .AllowScripts) ?? {
+        let why = if is_path { "not executable" } else { "not found" }
+        fail bsqlite_die("${label} ${why}: ${target}")
+    }
+}
+
+priv fn bsqlite_set_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Copies regular file `src_abs` (following source symlinks) to `dst` with default writable mode
+/// unless both resolve to the same path; rejects distinct hard links. Returns `true` when copied.
+priv fn bsqlite_copy_if_distinct(src_abs: str, dst: str) -> bool needs { std.sys.Fs } fails { BsqliteStop } {
+    let real_src = std.sys.Fs.resolve(src_abs) catch { _ => fail bsqlite_die("cannot resolve ${src_abs}") }
+    if !br_readable_file(real_src) { fail bsqlite_die("cannot read ${src_abs}") }
+    let src_id: Option<std.sys.FileId> = match bench_stat(real_src) { .Some(st) => std.sys.Stat.file_id(st), .None => .None }
+    let dst_lstat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(dst)?) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        std.sys.IoError { kind, .. } => fail bsqlite_die("cannot inspect ${dst}: ${kind}"),
+    }
+    if dst_lstat is .Some(dst_st) {
+        if dst_st.kind == .Dir { fail bsqlite_die("cannot copy ${src_abs} over directory ${dst}") }
+        if dst_st.kind == .File {
+            if (std.sys.Fs.resolve(dst) ?? "") == real_src { return false }
+            let same_id = match (src_id, std.sys.Stat.file_id(dst_st)) {
+                (.Some(a), .Some(b)) => a == b,
+                _ => false,
+            }
+            if same_id { fail bsqlite_die("cannot copy ${src_abs} to ${dst}: same file") }
+        } else if dst_st.kind == .Symlink {
+            if bsqlite_canon_file(src_abs) == bsqlite_canon_file(dst) { return false }
+            // Unlink a symlink destination so copy_file_with installs an independent regular file.
+            std.sys.Fs.remove(dst) catch { e => fail bsqlite_die("cannot replace ${dst}: ${e.kind}") }
+        }
+    }
+    let copy_options = std.sys.CopyOptions { overwrite: .Replace, mode: .Default }
+    let _ = std.sys.Fs.copy_file_with(real_src, dst, copy_options) catch { e => fail bsqlite_die("cannot copy ${src_abs} to ${dst}: ${e.kind}") }
+    true
+}
+
+priv fn bsqlite_reuse_so(options: BsqliteOptions, out_dir: str, env: [str], watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { BsqliteStop }
+{
+    let so_arg = options.bsqlite_so
+    if !br_readable_file(so_arg) { fail bsqlite_die("libbsqlite.so not found: ${so_arg}") }
+    let so_canon = bsqlite_canon_file(so_arg) ?? { fail bsqlite_die("cannot resolve ${so_arg}") }
+    let so_dst = bench_join(out_dir, "libbsqlite.so")
+    if bsqlite_copy_if_distinct(so_arg, so_dst)? {
+        if !bsqlite_set_mode(so_dst, 0o755u32) { fail bsqlite_die("cannot make ${so_dst} writable") }
+        if std.os.macos() && cli_find_bin(["install_name_tool"]) is .Some(tool) {
+            let rc = bsqlite_run_captured([tool, "-id", "@rpath/libbsqlite.so", so_dst.clone()], env, .RelayStderr, "install_name_tool", watch)?
+            if rc != 0u64 { fail bsqlite_die("install_name_tool failed on ${so_dst}") }
+            if cli_find_bin(["codesign"]) is .Some(cs) {
+                let crc = bsqlite_run_captured([cs, "--force", "--sign", "-", "--timestamp=none", so_dst.clone()], env, .Discard, "codesign", watch)?
+                if crc != 0u64 { fail bsqlite_die("codesign failed on ${so_dst}") }
+            }
+        }
+    }
+    let hdr_dst = bench_join(out_dir, "blood_sqlite.h")
+    let sibling = bench_join(br_dirname(so_canon), "blood_sqlite.h")
+    if options.header.len() > 0u64 {
+        if !bench_is_file(options.header) { fail bsqlite_die("header not found: ${options.header}") }
+        let _ = bsqlite_copy_if_distinct(options.header, hdr_dst)?
+    } else if bench_is_file(sibling) {
+        let _ = bsqlite_copy_if_distinct(sibling, hdr_dst)?
+    } else if !bench_is_file(hdr_dst) {
+        fail bsqlite_die("blood_sqlite.h not found next to ${so_canon} or in ${out_dir} (pass --header PATH)")
+    }
+    bsqlite_note("reusing ${so_canon}")
+}
+
+priv fn bsqlite_copy_dir(from: str, to: str) needs { std.sys.Fs } fails { BsqliteStop } {
+    try {
+        copy_tree_filtered(from, to, [".blood", ".git"])?
+    } catch { std.sys.IoError { kind, .. } => fail bsqlite_die("cannot stage ${from}: ${kind}") }
+}
+
+priv fn bsqlite_build_so(options: BsqliteOptions, out_dir: str, base_env: [str], watch: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { BsqliteStop }
+{
+    let blood_bin = if options.blood.len() > 0u64 {
+        bsqlite_resolve_tool(options.pwd, options.blood, "blood compiler")?
+    } else {
+        let d = br_default_blood()
+        if d.len() == 0u64 { fail bsqlite_die("no blood compiler found (pass --blood or set BLOOD)") }
+        d
+    }
+    let std_src = bench_join(options.repo, "std")
+    let pkg_src = bench_join(options.repo, "pkg/bsqlite")
+    if !bench_is_dir(std_src) { fail bsqlite_die("std directory missing: ${std_src}") }
+    if !bench_is_dir(pkg_src) { fail bsqlite_die("pkg/bsqlite directory missing: ${pkg_src}") }
+
+    bsqlite_check_signal(watch)?
+    let stage = std.r#test.TempDir.with_prefix("bench-bsqlite-stage") catch { e => fail bsqlite_die("cannot create staging dir: ${e.kind}") }
+    defer bsqlite_close_temp(move stage)
+    let root = std.r#test.TempDir.path(stage)
+    let ws = bench_join(root, "ws")
+    let db = bench_join(root, "db")
+    let log = bench_join(root, "build.log")
+    try {
+        std.sys.Fs.make_dir_all(bench_join(ws, "pkg"))?
+        std.sys.Fs.make_dir_all(db)?
+    } catch { std.sys.IoError { kind, .. } => fail bsqlite_die("cannot create workspace dirs: ${kind}") }
+    bsqlite_copy_dir(std_src, bench_join(ws, "std"))?
+    bsqlite_check_signal(watch)?
+    bsqlite_copy_dir(pkg_src, bench_join(ws, "pkg/bsqlite"))?
+    let manifest = "Workspace { members: [\"std\", \"pkg/bsqlite\", \"pkg/bsqlite/cabi\"] }\n"
+    std.sys.Fs.write(bench_join(ws, "workspace.blood"), std.bytes.of_str(manifest)) catch { e => fail bsqlite_die("cannot write staged workspace.blood: ${e.kind}") }
+
+    let env = std.slice.to_vec(base_env)
+    if br_env_get(env.view_of(), "BLOOD_CC").len() == 0u64 {
+        if cli_find_bin(BENCH_BLOOD_CC_CANDIDATES) is .Some(cc) {
+            br_env_set(mut env, "BLOOD_CC", cc)
+        }
+    }
+    let so_dst = bench_join(out_dir, "libbsqlite.so")
+    let hdr_dst = bench_join(out_dir, "blood_sqlite.h")
+    bsqlite_note("building libbsqlite.so with ${blood_bin}")
+    let argv: Vec<str> = [
+        blood_bin, "--db", db, "build", "--release", "--cdylib", "bsqlite.cabi",
+        "--emit-header", hdr_dst.clone(), "-o", so_dst.clone(),
+    ]
+    let run = bsqlite_exec_streams(argv.view_of(), ws, move env, .File { path: log.clone() }, .MergeStdout, watch)?
+    if !run.spawned { fail bsqlite_die("failed to start blood compiler: ${run.why}") }
+    if run.code != 0u64 { br_relay(log); fail bsqlite_die("failed to build libbsqlite.so") }
+    if !bench_is_file(so_dst) { fail bsqlite_die("libbsqlite.so was not produced") }
+    if !bench_is_file(hdr_dst) { fail bsqlite_die("blood_sqlite.h was not produced") }
+}
+
+priv fn bsqlite_sqlite_flags() -> (Vec<str>, Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if cli_find_bin(["pkg-config"]) is .None || br_cmd_out(["pkg-config", "--exists", "sqlite3"]) is .None {
+        return ([], ["-lsqlite3"])
+    }
+    let cflags: Vec<str> = match br_cmd_out(["pkg-config", "--cflags", "sqlite3"]) { .Some(s) => std.text.split_whitespace(s), .None => [] }
+    let libs: Vec<str> = match br_cmd_out(["pkg-config", "--libs", "sqlite3"]) { .Some(s) => std.text.split_whitespace(s), .None => ["-lsqlite3"] }
+    (cflags, libs)
+}
+
+priv fn bsqlite_compile_one(
+    cc_bin: str, name: str, defs: [str], cflags: [str], src: str, libs: [str],
+    out_dir: str, env: [str], watch: std.sys.SignalWatcher,
+) needs { std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { BsqliteStop } {
+    let argv: Vec<str> = [cc_bin.clone(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror"]
+    for a in defs { argv.push(a.clone()) }
+    for a in cflags { argv.push(a.clone()) }
+    argv.push(src.clone())
+    for a in libs { argv.push(a.clone()) }
+    argv.push("-o")
+    argv.push(bench_join(out_dir, name))
+    let rc = bsqlite_run_captured(argv.view_of(), env, .RelayStderr, name, watch)?
+    if rc != 0u64 { fail bsqlite_die("failed to compile ${name} (exit ${rc})") }
+}
+
+/// Builds `libbsqlite.so` (or reuses `--bsqlite-so`) and the three `bench_v2` binaries.
+priv fn bsqlite_build(options: BsqliteOptions, env: [str], watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { BsqliteStop }
+{
+    let src = bench_join(options.repo, "bench/bsqlite/bench_v2.c")
+    if !bench_is_file(src) { fail bsqlite_die("harness source missing: ${src}") }
+    let cc_bin = if options.cc.len() > 0u64 {
+        bsqlite_resolve_tool(options.pwd, options.cc, "C compiler")?
+    } else {
+        cli_find_bin(["clang-23", "/usr/lib/llvm-23/bin/clang", "clang", "gcc"]) ?? {
+            fail bsqlite_die("no C11 compiler found (tried clang-23, clang, gcc)")
+        }
+    }
+    std.sys.Fs.make_dir_all(options.out_dir) catch { _ => fail bsqlite_die("cannot create output directory: ${options.out_dir}") }
+    let out_dir = std.sys.Fs.resolve(options.out_dir) catch { _ => fail bsqlite_die("cannot resolve output directory: ${options.out_dir}") }
+    if options.bsqlite_so.len() > 0u64 { bsqlite_reuse_so(options, out_dir, env, watch)? }
+    else { bsqlite_build_so(options, out_dir, env, watch)? }
+
+    let (cflags, libs) = bsqlite_sqlite_flags()
+    bsqlite_note("compiling C11 harness binaries with ${cc_bin}")
+    // Apple ld skips .so for -l<name>; ELF lacks DT_SONAME so -L/-l avoids baking an absolute path.
+    let bsqlite_libs: Vec<str> = if std.os.macos() {
+        [bench_join(out_dir, "libbsqlite.so"), "-Wl,-rpath,@loader_path"]
+    } else {
+        ["-L${out_dir}", "-lbsqlite", "-Wl,-rpath,$$ORIGIN"]
+    }
+    bsqlite_compile_one(cc_bin, "bench_v2_bsqlite", ["-DMODE_BSQLITE", "-DHAS_B6", "-I${out_dir}"], [], src, bsqlite_libs.view_of(), out_dir, env, watch)?
+    bsqlite_compile_one(cc_bin, "bench_v2_sqlite", ["-DMODE_SQLITE", "-DHAS_B6"], cflags.view_of(), src, libs.view_of(), out_dir, env, watch)?
+    let drv_libs = std.slice.to_vec(libs.view_of())
+    drv_libs.push("-lm")
+    bsqlite_compile_one(cc_bin, "bench_v2_driver", ["-DMODE_DRIVER"], cflags.view_of(), src, drv_libs.view_of(), out_dir, env, watch)?
+    bsqlite_note("built artifacts in ${out_dir}")
+    out_dir
+}

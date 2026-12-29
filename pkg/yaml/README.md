@@ -9,9 +9,16 @@ no FFI).
 - **Borrowed-source zero-copy parsing** (`Doc.parse_view_into*`, `Doc.parse_bytes_view_into`,
   `Doc.parse_all_view_into*`) reusing caller-owned `ParseScratch` and `Doc` buffers, plus owned
   `parse*` / `Doc.parse*` entry points that retain a copy of the source. View-parsed `Doc` values
-  track `has_src` / `src_len` and bounds-check every span slice, so calling non-`_with` accessors
-  (`get`, `as_bytes`, `as_str`, `emit`, `Doc.to_events`, etc.) without a retained source or passing
-  a truncated/mismatched `src` to `*_with` accessors returns `.None` or empty rather than trapping.
+  track `has_src` and `src_len`, so owned-source calls (`get`, `as_bytes`, `as_str`, `is_null`,
+  `emit`, `emit_with`, `Doc.to_events`, etc.) return `.None`, `false`, or empty when no source is
+  retained (non-empty view parses). Callers must pass the same unmodified `src` to borrowed-source
+  calls (`*_with` accessors, `Doc.bytes_of`, `emit_with_src`, `Doc.to_events_with`). Bounds checks
+  prevent out-of-bounds traps without verifying source identity: per-node accessors check only the
+  referenced span (returning `.None`, `false`, or empty for out-of-range spans, and skipping
+  out-of-range keys in `get_with`), while `emit_with_src` and `Doc.to_events_with` return `""` when
+  `src.len < doc.src_len`. They do not reject a different buffer that passes those length checks
+  (such as a same-length replacement), and per-node accessors still read a `src` truncated past the
+  accessed node; arena-decoded scalars and tags come from `Doc`'s arena.
 - **SIMD-accelerated scanning** (`std.simd.u8x32`) with full RFC 3629 UTF-8 and YAML 1.2.2
   `c-printable` validation on every parse (allowing `nb-json` characters inside quoted scalars).
 - **Lazy YAML 1.2.2 Core Schema resolution** (`is_null*`, `as_bool*`, `as_i64*`, `as_u64*`,

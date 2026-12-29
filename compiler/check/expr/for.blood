@@ -9,14 +9,27 @@ namespace blood.check;
 @derive(Copy)
 pub struct ForWalk { item: Option<u32>, step: ForStep, alias: bool = false }
 
+/// How a consuming `for` gives up its saved vector on exit.
+@derive(Copy)
+priv enum ForDrain.Cleanup {
+    /// Items are known discardable: a `defer` at `depth` runs `buf_drop_from` on every exit.
+    Always { depth: u64 }
+    /// Items mention a `?Discard` type parameter: an `errdefer` scoped to the loop body runs
+    /// `buf_drop_from_discard` on failure exits (including spliced inline-block failures), and
+    /// exhaustion runs `buf_drop_from`.
+    OnFail
+    /// Items are concretely linear: only exhaustion runs `buf_drop_from`.
+    ExhaustedOnly
+}
+
 /// A consuming walk of a `Vec` (`for x in move xs`): each turn takes the item at the cursor out of
 /// the saved vector, which leaves that position empty, and `taken` counts the positions emptied.
 /// The vector is given up with that count (`buf_drop_from`: the items past it released, then the
-/// block). Where its items may be dropped a defer does so on every way out, and `defer_depth` is
-/// the scope under that defer; where they are linear only a walk that ran out gives it up, so
-/// leaving early with items still in the vector is the ownership pass's `linear_not_consumed`.
+/// block). `cleanup` chooses between an every-exit defer, a body-scoped failure cleanup whose
+/// discardability is checked after inline expansion, and exhaustion-only release (so leaving early
+/// with linear items still in the vector is the ownership pass's `linear_not_consumed`).
 @derive(Copy)
-pub struct ForDrain { saved: u32, taken: u32, elem: blood.TyId, vec: blood.TyId, defer_depth: Option<u64> }
+pub struct ForDrain { saved: u32, taken: u32, elem: blood.TyId, vec: blood.TyId, priv cleanup: ForDrain.Cleanup }
 
 @derive(Copy)
 pub enum ForStep {
@@ -520,7 +533,6 @@ priv fn for_mut_elem(env: Env, s: State, source: blood.TyId, at: blood.Site) -> 
             }
             fail for_bad_mut_seq(s.b.g.types, source, at)
         }
-        blood.TyNode.Param => fail gap(at, blood.Feature.TraitCall)
         _ => fail for_bad_mut_seq(s.b.g.types, source, at)
     }
 }
@@ -589,24 +601,40 @@ pub fn for_drain(env: Env, mut s: State, saved: u32, vec: blood.TyId, elem: bloo
     let taken = new_view_local(mut s, word)
     let none = v_lit(mut s, 0, word, seq)?
     let _ = v_bind(env, mut s, taken, none)?
-    let defer_depth: Option<u64> = if call_discardable(env, mut s, elem, site(seq))? {
-        let depth = s.b.unwinds.len()
-        let scope = s.b.begin_defer()
-        for_release(env, mut s, saved, taken, vec, seq)?
-        let _ = s.b.end_defer(scope)?
-        Option.Some(depth)
-    } else { Option.None }
-    ForDrain { saved, taken, elem, vec, defer_depth }
+    let cleanup: ForDrain.Cleanup = if call_discardable(env, mut s, elem, site(seq))? {
+        .Always { depth: for_push_release(env, mut s, saved, taken, vec, .Always, seq)? }
+    } else if sig_ty_has_param(s.b.g.types, elem) {
+        .OnFail
+    } else {
+        .ExhaustedOnly
+    }
+    ForDrain { saved, taken, elem, vec, cleanup }
+}
+
+/// Installs a consuming walk's cleanup on `s.b.unwinds` and returns its depth. `Always` runs
+/// `buf_drop_from` on every exit; `OnFail` runs `buf_drop_from_discard` only while unwinding.
+priv fn for_push_release(
+    env: Env, mut s: State, saved: u32, taken: u32, vec: blood.TyId,
+    kind: blood.DeferKind, origin: std.meta.Expr,
+) -> u64 fails { blood.Rejected, blood.Unsupported } {
+    let depth = s.b.unwinds.len()
+    let op = if kind is .OnFail { "buf_drop_from_discard" } else { "buf_drop_from" }
+    let scope = s.b.begin_defer()
+    for_release(env, mut s, saved, taken, vec, op, origin) catch {
+        err => { s.b.abort_defer(move scope); fail err }
+    }
+    let _ = s.b.end_cleanup(move scope, kind, false)?
+    depth
 }
 
 /// Gives up the vector a consuming walk saved: the items it has not taken are released, then the
 /// block.
-pub fn for_release(env: Env, mut s: State, saved: u32, taken: u32, vec: blood.TyId, origin: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+priv fn for_release(env: Env, mut s: State, saved: u32, taken: u32, vec: blood.TyId, op: str, origin: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
     let unit = ty(mut s, blood.TyNode.Unit, site(origin))?
     let place = v_new(mut s, VShape.Place { local: saved, path: [] }, vec, origin)
     let moved = v_new(mut s, VShape.Use { place, access: blood.Binder.Move, copy: false }, vec, origin)
     let from = scalar_read(mut s, taken, origin)?
-    let _ = v_intrinsic_vals(env, mut s, "buf_drop_from", [moved, from], [], unit, origin)?
+    let _ = v_intrinsic_vals(env, mut s, op, [moved, from], [], unit, origin)?
 }
 
 pub fn for_iter(env: Env, mut s: State, n: u32, seq: std.meta.Expr) -> ForWalk fails { blood.Rejected, blood.Unsupported } {
@@ -970,13 +998,29 @@ pub fn for_loop(env: Env, mut s: State, r: Request, each: std.meta.ForExpr) -> u
         && each.source is std.meta.ForSource.Seq { access: std.meta.Convention.Move, .. }
     let owned = !(each.source is std.meta.ForSource.Seq) || drain is Option.Some || dead_move
     let binder: blood.Binder = if w.alias { blood.Binder.Mut } else if owned { blood.Binder.Move } else { blood.Binder.View }
-    let out = for_body(env, mut s, r, each, turn, move frame, elem, unit, binder)?
+    // Scope the `?Discard` failure cleanup to the turn body so exhaustion and `else` never unwind
+    // an already-released vector, while inline-block calls inside the body still record it in
+    // `BlockCall.fail_leave`.
+    let fail_depth: Option<u64> = match drain {
+        .Some(d) if d.cleanup is .OnFail =>
+            .Some(for_push_release(env, mut s, d.saved, d.taken, d.vec, .OnFail, r.expr)?)
+        _ => .None
+    }
+    let out = for_body(env, mut s, r, each, turn, move frame, elem, unit, binder) catch {
+        other => {
+            if fail_depth is .Some(depth) { s.b.unwinds.truncate(depth) }
+            fail other
+        }
+    }
+    if fail_depth is .Some(depth) { s.b.pop_scope(depth)? }
     // The source exhausted: the loop leaves with unit, or with its `else`'s value when it breaks
     // with one.
     s.b.at = Option.None
     s.b.enter(turn.exhausted)?
-    // A walk that ran out took every item: where no defer gives the vector up, this does.
-    if drain is .Some(d) && d.defer_depth is .None { for_release(env, mut s, d.saved, d.taken, d.vec, r.expr)? }
+    // A walk that ran out took every item: where no `Always` defer gives the vector up, this does.
+    if drain is .Some(d) && !(d.cleanup is .Always) {
+        for_release(env, mut s, d.saved, d.taken, d.vec, "buf_drop_from", r.expr)?
+    }
     let value = match each.else_body {
         .Some(e) if out.exit is Option.Some => {
             let bt = out.exit ?? fail missing(at, blood.Construct.Malformed)
@@ -1002,7 +1046,7 @@ pub fn for_loop(env: Env, mut s: State, r: Request, each: std.meta.ForExpr) -> u
         }
     }
     // The loop is left: the defer that gives a consumed vector up runs here and goes out of scope.
-    if drain is .Some(d) && d.defer_depth is .Some(depth) { s.b.pop_scope(depth)? }
+    if drain is .Some(d) && d.cleanup is .Always { depth } { s.b.pop_scope(depth)? }
     if dead_source {
         if !s.b.is_dead() {
             v_at(mut s, r.expr.id.to_u32())

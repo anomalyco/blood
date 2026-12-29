@@ -15,7 +15,7 @@ Blood's packages. `blood pkg add csv` fetches the matching release; `blood map '
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
-- `parquet` (early): reads Apache Parquet files
+- `parquet` (early): reads and writes Parquet
 - `pdf`: reads, splits and merges PDFs, and extracts raw text
 - `proto`, `proto.gen`: Protobuf encoding, decoding and code generation
 - `semver` (early): semantic versions and version requirements
@@ -50,7 +50,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `http.tls`: HTTPS for `http` clients (unaudited; not for production)
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
-- `mcp`, `mcp.stdio` (early): MCP server and stdio
+- `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
 - `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`

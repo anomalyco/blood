@@ -11,10 +11,14 @@
 /// out of its own work) gives its token back and a carrier takes it, so a parked caller never strands a
 /// forked job. Slot 0 holds a token like any carrier, not a reserved seat.
 ///
-/// More than [[pool_width]] may be held at times. A thread back from a block takes its token without
-/// waiting. And a holder that sleeps in a call the runtime was not told about keeps its token, for which the
-/// pool lends another while that holds up the queue ([[pool_lent_due]]). What is over the limit once a loan
-/// ends goes back at the end of a job.
+/// More than [[pool_width]] may be held at times. A thread back from a block takes its token
+/// without waiting. A holder that sleeps in a call the runtime was not told about, or keeps burning
+/// CPU on one job while queued work ages, keeps its token too; on Linux and macOS (where
+/// per-thread CPU clocks exist), the pool may lend bounded extra tokens while either holds up the
+/// queue ([[pool_lent_due]], [[pool_hog_lent_due]]). An explicit `BLOOD_THREADS` skips CPU-hog
+/// loans while keeping sleep loans enabled; high memory pressure (Linux PSI only) likewise
+/// suppresses CPU-hog loans only. What is over the limit once a loan ends goes back at the end of
+/// a job.
 namespace std.rt;
 
 @derive(Copy)
@@ -201,8 +205,9 @@ pub const POOL_DEEP_PARKED_OFF: u64 = 37504;
 /// `@export` traps mid-transition). Shares its 128-byte cache line (`37632..37760`) with nothing but
 /// `POOL_LENT_OFF`.
 pub const POOL_P_MASK_OFF: u64 = 37632;
-/// Tokens on loan beyond `POOL_TARGET_OFF` ([[pool_lent_due]]). Written only by the rescue thread. It
-/// shares the token mask's line because whoever reads it reads the mask too.
+/// Tokens on loan beyond `POOL_TARGET_OFF` ([[pool_lent_due]], [[pool_hog_lent_due]]). Written
+/// only by the rescue thread. It shares the token mask's line because whoever reads it reads the
+/// mask too.
 priv const POOL_LENT_OFF: u64 = 37640;
 /// Active detached workers (`slot >= 1`) currently scanning for work (never incremented by slot 0).
 /// Throttled by `2 * searching < target`; isolated on its own 128-byte cache line (`37760..37888`).
@@ -321,8 +326,33 @@ priv const ST_MOVES: u64 = 40;
 priv const ST_CPU_NS: u64 = 48;
 /// The CPU clock of the slot's thread ([[thread_cpu_clock]]), or `0` while the rescue thread looks by it.
 priv const ST_CPU_CLOCK: u64 = 56;
-/// How long the rescue thread lets pass between two samples of the token holders ([[pool_lend]]). It may be
-/// a little over twice that while no job is queued, when nobody takes a token that is on loan.
+/// Per-slot CPU-hog tracking state for [[pool_hog_scan]], written solely by the rescue thread
+/// inside the second half (`64..112`) of the 128-byte `POOL_SLOT_STATS_STRIDE` line:
+/// `ST_COMPLETED + ST_TAKEN`, baseline CPU time (ns, `0` = unset), last observed CPU time (ns),
+/// monotonic timestamp of the last CPU advance (ns), confirmation flag (`0` or `1`), and the even
+/// `DQ_BLK_GEN` observed when the state was recorded.
+priv const ST_HOG_MOVES: u64 = 64
+priv const ST_HOG_CPU_NS: u64 = 72
+priv const ST_HOG_LAST_CPU_NS: u64 = 80
+priv const ST_HOG_LAST_NS: u64 = 88
+priv const ST_HOG_STATE: u64 = 96
+priv const ST_HOG_BLK_GEN: u64 = 104
+/// Minimum continuous queued-work age (2 ms) before [[pool_hog_budget]] permits a hog loan, so a
+/// freshly enqueued job does not spuriously mint an extra carrier.
+priv const POOL_HOG_QUEUE_AGE_NS: u64 = POOL_PREEMPT_QUANTUM_NS
+/// Minimum monotonic interval (1 ms) between [[pool_hog_scan]] per-thread CPU-clock sampling
+/// passes, keeping frequent monitor wakes from issuing `thread_look` syscalls on every tick.
+priv const POOL_HOG_SAMPLE_NS: u64 = 1_000_000
+/// Bounded hysteresis window (4 ms) without further CPU-time advance before a tracked or confirmed
+/// hog slot expires and re-baselines at its current CPU reading.
+priv const POOL_HOG_STALE_NS: u64 = 2 * POOL_PREEMPT_QUANTUM_NS
+/// Elevated per-thread CPU-time advance (10 ms) required for a hog loan at `target == 1`, while
+/// `POOL_SPIN_SUPPRESS_OFF != 0` (recent CFS throttle or single-core quota), or during the
+/// cooldown after a monitor sleep overshoot of at least this duration.
+priv const POOL_HOG_CONSTRAINED_CPU_NS: u64 = 10_000_000
+/// How long the rescue thread lets pass between two samples of the token holders
+/// ([[pool_lent_due]]). It may be a little over twice that while no job is queued, when nobody
+/// takes a token that is on loan.
 priv const POOL_LEND_EVERY_NS: u64 = 200_000_000;
 /// The CPU time from which a token holder counts as awake between two samples. A thread that computes
 /// stays below it only when a busy machine gives it no turn, and then it is ready to run
@@ -1626,13 +1656,22 @@ priv fn pool_width_nudge_narrow(page: u64) {
     }
 }
 
-/// How many pool threads run Blood code at once (its runnable tokens, clamped by live non-dead
-/// carrier slots), the caller's included, starting it on first use: `BLOOD_THREADS` when set to
+/// Dynamic target count of pool threads running Blood code at once (its runnable tokens, not a
+/// strict concurrency ceiling; clamped by live non-dead carrier slots and excluding bounded
+/// temporary loans), the caller's included, starting it on first use: `BLOOD_THREADS` when set to
 /// a decimal in `1..=POOL_MAX_SLOTS` (clamped by live carrier slots, up to [[POOL_MAX_SLOTS]]
 /// (4096)), or otherwise (`0`, invalid, and `> POOL_MAX_SLOTS` are ignored and fall back to
 /// [[cpu_count]]) one per CPU this process may run on (narrowed by Linux cgroup v2 `cpu.max` when
-/// rescue headroom exists). `1` on one CPU (with `BLOOD_THREADS` unset or ignored), on Wasm, and
-/// when it has no live workers.
+/// rescue headroom exists). Temporary loans apply only on Linux and macOS when per-thread CPU
+/// clocks, the rescue thread, and carrier capacity are available. Setting `BLOOD_THREADS`
+/// explicitly skips CPU-hog loans while keeping sleep loans for unannounced blocking calls; when
+/// `BLOOD_THREADS` is unset or ignored, CPU-hog loans apply, including when the target is `1`
+/// (e.g. a 1-core host or Linux CPU quota). High memory pressure is Linux PSI only (always false
+/// on macOS) and suppresses CPU-hog loans only, not sleep loans. Windows currently skips these
+/// loans, and queued-work progress is not guaranteed when clocks, rescue, or carrier capacity are
+/// unavailable, under Linux PSI memory pressure, or once the bounded temporary CPU-loan cap is
+/// full (see [[std.tasks.Tasks.width]]). `1` on one CPU
+/// (with `BLOOD_THREADS` unset or ignored), on Wasm, and when it has no live workers.
 /// Serial callers skip the fork that would retry a failed first worker. Probe here once its
 /// backoff expires, or nudge Clotmon to detect a quota increase when carriers are available.
 @overflow(trap)
@@ -3417,6 +3456,19 @@ priv fn pool_preempt_clear_slot(st_a: u64) {
     }
 }
 
+/// Clears `slot`'s CPU-hog state without dirtying an already-zero cache line. Kept separate from
+/// [[pool_preempt_clear_slot]] because only the rescue thread may write `ST_HOG_*`.
+@inline
+@overflow(wrap)
+priv fn pool_hog_clear_slot(st_a: u64) {
+    if pool_ld(st_a + ST_HOG_CPU_NS) != 0 || pool_ld(st_a + ST_HOG_STATE) != 0 {
+        pool_st(st_a + ST_HOG_CPU_NS, 0)
+        pool_st(st_a + ST_HOG_LAST_CPU_NS, 0)
+        pool_st(st_a + ST_HOG_LAST_NS, 0)
+        pool_st(st_a + ST_HOG_STATE, 0)
+    }
+}
+
 /// Binds `TLS_PREEMPT_PTR` to `slot`'s process-lifetime `ST_PREEMPT` word when `page` is the real
 /// stamped global root pool page (never a synthetic test page), and clears it to `0` on any
 /// ineligible rebinding so a cached pointer can never outlive its backing allocation.
@@ -3451,43 +3503,56 @@ priv fn pool_preempt_unbind() {
 }
 
 /// Scans `0..min(spawned, POOL_MAX_SLOTS)` from the single rescue/Clotmon thread: when `queued` is
-/// true, flags any runnable `P`-holding slot whose `ST_COMPLETED` has not moved for at least
-/// [[POOL_PREEMPT_QUANTUM_NS]]. Clears tracking timestamps and any stale pending `ST_PREEMPT` flag
-/// (without dirtying already-zero lines) when backlog drains, a slot loses `P` or blocks (odd
-/// `DQ_BLK_GEN`), or `ST_COMPLETED` advances before the previous request was consumed.
+/// true, flags any runnable `P`-holding slot whose `ST_COMPLETED + ST_TAKEN` has not moved for at
+/// least [[POOL_PREEMPT_QUANTUM_NS]] and returns the count of overdue slots. Counting an
+/// already-set `ST_PREEMPT` keeps the overdue count from flickering on early re-scans after the
+/// timestamp resets. Clears tracking timestamps and any stale pending `ST_PREEMPT` flag (without
+/// dirtying already-zero lines) when backlog drains, a slot loses `P` or blocks (odd
+/// `DQ_BLK_GEN`), or `ST_COMPLETED + ST_TAKEN` advances before the previous request was consumed.
 @overflow(wrap)
-priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) {
-    if page == 0u64 || now_ns == 0u64 { return () }
+priv fn pool_preempt_scan(page: u64, now_ns: u64, queued: bool) -> u64 {
+    if page == 0 || now_ns == 0 { return 0 }
     let sp_raw: u64 = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, std.sync.Ordering.Acquire);
     let sp: u64 = if sp_raw > POOL_MAX_SLOTS { POOL_MAX_SLOTS } else { sp_raw };
+    let overdue: u64 = 0
     for s: u64 in 0u64..sp {
         let st_a: u64 = pool_slot_stats_addr(page, s);
         if st_a == 0u64 { continue }
         if !queued || !pool_slot_chunk_ready(page, s) || !pool_slot_holds_p(page, s) {
             if pool_ld(st_a + ST_PREEMPT_SINCE_NS) != 0u64 { pool_st(st_a + ST_PREEMPT_SINCE_NS, 0u64) }
+            pool_hog_clear_slot(st_a)
             pool_preempt_clear_slot(st_a);
             continue
         }
         let dq: u64 = page_deque_at(page, s);
         if (std.rt.atomic_load_at<u64>(dq + DQ_BLK_GEN, std.sync.Ordering.Acquire) & 1u64) != 0u64 {
             if pool_ld(st_a + ST_PREEMPT_SINCE_NS) != 0u64 { pool_st(st_a + ST_PREEMPT_SINCE_NS, 0u64) }
+            pool_hog_clear_slot(st_a)
             pool_preempt_clear_slot(st_a);
             continue
         }
-        let done: u64 = std.rt.atomic_load_at<u64>(st_a + ST_COMPLETED, std.sync.Ordering.Relaxed);
+        let done = std.rt.atomic_load_at<u64>(st_a + ST_COMPLETED, .Relaxed)
+            + std.rt.atomic_load_at<u64>(st_a + ST_TAKEN, .Relaxed)
         let prev_done: u64 = pool_ld(st_a + ST_PREEMPT_LAST_DONE);
         let since: u64 = pool_ld(st_a + ST_PREEMPT_SINCE_NS);
         if done != prev_done {
             pool_st(st_a + ST_PREEMPT_LAST_DONE, done);
             pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns);
+            pool_hog_clear_slot(st_a)
             pool_preempt_clear_slot(st_a)
         } else if since == 0u64 || now_ns < since {
             pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns)
+            pool_hog_clear_slot(st_a)
+            pool_preempt_clear_slot(st_a)
         } else if (now_ns - since) >= POOL_PREEMPT_QUANTUM_NS {
-            pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns);
-            std.rt.atomic_store_at<u64>(st_a + ST_PREEMPT, 1u64, std.sync.Ordering.Release)
+            pool_st(st_a + ST_PREEMPT_SINCE_NS, now_ns)
+            std.rt.atomic_store_at<u64>(st_a + ST_PREEMPT, 1, .Release)
+            overdue += 1
+        } else if std.rt.atomic_load_at<u64>(st_a + ST_PREEMPT, .Relaxed) != 0 {
+            overdue += 1
         }
     }
+    overdue
 }
 
 /// Bare-runtime cooperative preemption slow path called from compiler-emitted loop-backedge
@@ -3651,6 +3716,25 @@ priv fn pool_slot_leave_clock(st: u64, clock: u64) {
     thread_clock_drop(std.rt.atomic_swap_at<u64>(st + ST_CPU_CLOCK, clock, .AcqRel))
 }
 
+/// Reads `st`'s per-thread user+system CPU time (ns), ready flag, raw clock handle, and whether a
+/// replacement thread published a new clock mid-read via [[thread_look]], temporarily claiming
+/// `ST_CPU_CLOCK` so a replacement cannot drop the handle mid-read. Returns `(0, false, 0, false)`
+/// when no clock is published.
+@overflow(wrap)
+priv fn pool_slot_look(st: u64) -> (u64, bool, u64, bool) {
+    if std.rt.atomic_load_at<u64>(st + ST_CPU_CLOCK, .Relaxed) == 0 {
+        return (0, false, 0, false)
+    }
+    let clock = std.rt.atomic_swap_at<u64>(st + ST_CPU_CLOCK, 0, .AcqRel)
+    if clock == 0 { return (0, false, 0, false) }
+    let (cpu, ready) = thread_look(clock)
+    let replaced = !std.rt.atomic_cas_at<u64>(st + ST_CPU_CLOCK, 0, clock, .AcqRel, .Relaxed).1
+    if replaced {
+        thread_clock_drop(clock)
+    }
+    (cpu, ready, clock, replaced)
+}
+
 /// Samples every token holder on `page`. Answers how many are stalled: since the last sample they
 /// ended no queued job and took no token. And how many of those are asleep, in a call the runtime was not
 /// told about: they also used next to no CPU, and are not waiting for one. Only the rescue thread calls it.
@@ -3666,12 +3750,7 @@ priv fn pool_sample_holders(page: u64) -> (u64, u64) {
             let slot: u64 = (ci << 6u64) + held.trailing_zeros();
             let st: u64 = pool_slot_stats_addr(page, slot);
             let moves: u64 = pool_ld(st + ST_COMPLETED) + pool_ld(st + ST_TAKEN);
-            // A thread new in the slot drops the clock it finds there, so it finds none while this looks by it.
-            let clock: u64 = std.rt.atomic_swap_at<u64>(st + ST_CPU_CLOCK, 0u64, .AcqRel);
-            let (cpu, ready) = thread_look(clock);
-            if clock != 0u64 && !std.rt.atomic_cas_at<u64>(st + ST_CPU_CLOCK, 0u64, clock, .AcqRel, .Relaxed).1 {
-                thread_clock_drop(clock)
-            }
+            let (cpu, ready, clock, _) = pool_slot_look(st)
             if moves == pool_ld(st + ST_MOVES) {
                 stalled = stalled + 1u64;
                 let before: u64 = pool_ld(st + ST_CPU_NS);
@@ -3681,6 +3760,15 @@ priv fn pool_sample_holders(page: u64) -> (u64, u64) {
                     && moves == pool_ld(st + ST_COMPLETED) + pool_ld(st + ST_TAKEN)
                 {
                     asleep = asleep + 1u64
+                    // Refresh and demote any prior hog state so a job that burned CPU before
+                    // entering an unannounced blocking call is not double-counted in
+                    // [[pool_hog_scan]].
+                    if pool_ld(st + ST_HOG_CPU_NS) != 0 {
+                        pool_st(st + ST_HOG_CPU_NS, cpu)
+                        pool_st(st + ST_HOG_LAST_CPU_NS, cpu)
+                        pool_st(st + ST_HOG_LAST_NS, 0)
+                        pool_st(st + ST_HOG_STATE, 0)
+                    }
                 }
             }
             pool_st(st + ST_MOVES, moves);
@@ -3707,13 +3795,429 @@ priv fn pool_lent_due(page: u64, target: u64, lent: u64, starved: bool) -> u64 {
     if starved || due < lent { due } else { lent }
 }
 
-/// Puts on loan what [[pool_lent_due]] says. The rescue thread's next pass, asked for here, puts a new
-/// token to use; one that is no longer on loan goes back at a job boundary ([[pool_p_over]]).
-priv fn pool_lend(page: u64, target: u64, lent: u64, starved: bool) {
-    let due: u64 = pool_lent_due(page, target, lent, starved);
-    if due == lent { return () }
-    std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, due, .SeqCst);
-    if due > lent { std.rt.atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1, .SeqCst) }
+/// CPU-time threshold policy for [[pool_hog_scan]] and [[pool_hog_lent_due]].
+@derive(Copy, std.Eq)
+priv enum HogBudget {
+    /// Multi-worker pool with no active throttle, single-core quota, or sleep overshoot.
+    Normal,
+    /// Single-worker target, active `POOL_SPIN_SUPPRESS_OFF`, or monitor sleep overshoot: still
+    /// rescues sustained CPU hogs, but requires [[POOL_HOG_CONSTRAINED_CPU_NS]].
+    Constrained,
+    /// Hog loans disabled (zero target, explicit `BLOOD_THREADS`, fresh queue, or high pressure).
+    Suppressed,
+}
+
+/// Inputs for [[pool_hog_budget]].
+@derive(Copy)
+priv struct HogGateInput {
+    priv target: u64,
+    priv root_limit: u64 = 0,
+    priv queue_age_ns: u64,
+    priv spin_suppressed: bool,
+    priv mem_pressure: bool,
+    priv sleep_overshot: bool,
+}
+
+/// Last successful host-telemetry observation retained for the hog-loan gate across idle disarm
+/// and failed telemetry samples, independently of `POOL_SPIN_SUPPRESS_OFF`.
+@derive(Copy)
+priv struct HogTelemState {
+    priv mem_pressure: bool = false,
+    priv throttled: bool = false,
+}
+
+/// Per-slot CPU-hog progress state stored in `ST_HOG_*` and stepped by [[pool_hog_cpu_step]].
+@derive(Copy)
+priv struct HogSlotState {
+    priv base_cpu_ns: u64 = 0,
+    priv last_cpu_ns: u64 = 0,
+    priv last_ns: u64 = 0,
+    priv confirmed: bool = false,
+}
+
+/// Primitive field equality for [[HogSlotState]], avoiding derived `std.Eq` calls to counted
+/// `std.Eq_for_{u64,bool}` helpers from uncounted `std.rt` units.
+@inline
+priv fn pool_hog_slot_eq(a: HogSlotState, b: HogSlotState) -> bool {
+    a.base_cpu_ns == b.base_cpu_ns
+        && a.last_cpu_ns == b.last_cpu_ns
+        && a.last_ns == b.last_ns
+        && a.confirmed == b.confirmed
+}
+
+/// Outcome of one per-thread CPU-time sample for an overdue slot ([[pool_hog_cpu_step]]).
+@derive(Copy)
+priv enum HogSample {
+    /// No valid CPU or monotonic clock reading; fail closed and clear slot state.
+    Unavailable,
+    /// Not currently confirmed (below threshold, no new CPU progress, or expired/re-baselined).
+    Tracking(HogSlotState),
+    /// Confirmed CPU hog with at least `threshold_ns` CPU advance and recent progress.
+    Confirmed(HogSlotState),
+}
+
+/// Telemetry-derived pressure state tracked across ticks of [[pool_rescue_loop]].
+@derive(Copy)
+priv struct RescueTelemState {
+    priv mem_pressure: bool = false,
+    priv single_core_quota: bool = false,
+    priv spin_suppressed: bool = false,
+    priv hog: HogTelemState = HogTelemState {},
+}
+
+/// Event stepping [[RescueTelemState]] in [[pool_rescue_telem_step]].
+@derive(Copy)
+priv enum RescueTelemEvent {
+    /// Host telemetry sample succeeded with observed pressure, throttle delta, and quota flag.
+    SampleOk { mem_pressure_high: bool, d_throttled: u64, single_core_quota: bool },
+    /// Host telemetry sample trapped; clears transient pressure while retaining `hog`.
+    SampleFailed,
+    /// Telemetry sample was not due or skipped; leaves state unchanged.
+    Skipped,
+    /// Clotmon disarmed (or entered quiet-watch); clears transient pressure while retaining `hog`.
+    IdleDisarm,
+}
+
+/// Pure transition for [[pool_rescue_loop]]'s live pressure, `POOL_SPIN_SUPPRESS_OFF`, and
+/// retained [[HogTelemState]]. Failed samples and idle disarm clear transient `mem_pressure` and
+/// `spin_suppressed` (keeping `single_core_quota`), while retaining `hog` until the next
+/// `.SampleOk` so an immediate requeue cannot bypass known pressure or throttling.
+@inline
+priv fn pool_rescue_telem_step(prev: RescueTelemState, ev: RescueTelemEvent) -> RescueTelemState {
+    match ev {
+        .SampleOk { mem_pressure_high, d_throttled, single_core_quota } => RescueTelemState {
+            mem_pressure: mem_pressure_high,
+            single_core_quota,
+            spin_suppressed: d_throttled > 0 || mem_pressure_high || single_core_quota,
+            hog: HogTelemState {
+                mem_pressure: mem_pressure_high,
+                throttled: d_throttled > 0,
+            },
+        },
+        .SampleFailed | .IdleDisarm => RescueTelemState {
+            mem_pressure: false,
+            single_core_quota: prev.single_core_quota,
+            spin_suppressed: prev.single_core_quota,
+            hog: prev.hog,
+        },
+        .Skipped => prev,
+    }
+}
+
+/// Builds [[HogGateInput]] combining `ROOT_POOL_LIMIT` and live `POOL_SPIN_SUPPRESS_OFF` with the
+/// last successful telemetry observation retained across idle disarm.
+@inline
+priv fn pool_hog_gate_input(
+    target: u64,
+    root_limit: u64,
+    queue_age_ns: u64,
+    spin_suppressed: bool,
+    telem: HogTelemState,
+    sleep_overshot: bool,
+) -> HogGateInput {
+    HogGateInput {
+        target,
+        root_limit,
+        queue_age_ns,
+        spin_suppressed: spin_suppressed || telem.throttled,
+        mem_pressure: telem.mem_pressure,
+        sleep_overshot,
+    }
+}
+
+/// Required per-thread CPU-time advance (ns) under `budget`, or `0` when suppressed.
+@inline
+priv fn pool_hog_cpu_threshold_ns(budget: HogBudget) -> u64 {
+    match budget {
+        .Normal => POOL_PREEMPT_QUANTUM_NS,
+        .Constrained => POOL_HOG_CONSTRAINED_CPU_NS,
+        .Suppressed => 0,
+    }
+}
+
+/// Classifies the current tick's hog-loan policy from target width, explicit `BLOOD_THREADS` limit,
+/// queue age, and host pressure. An explicit `root_limit != 0` and high memory pressure (Linux PSI
+/// only) suppress CPU-hog loans while keeping `sleep_lent` for deadlock freedom.
+/// `POOL_SPIN_SUPPRESS_OFF` (recent CFS throttle or single-core quota), retained throttle state,
+/// monitor sleep-overshoot cooldown, and `target == 1` (when `root_limit == 0`) raise the required
+/// CPU burn instead of blocking loans outright, so a sustained CPU hog can still be rescued while
+/// short throttled tasks stay un-lent.
+@inline
+priv fn pool_hog_budget(input: HogGateInput) -> HogBudget {
+    if input.target == 0 || input.root_limit != 0 || input.mem_pressure
+        || input.queue_age_ns < POOL_HOG_QUEUE_AGE_NS
+    {
+        return .Suppressed
+    }
+    if input.target == 1 || input.spin_suppressed || input.sleep_overshot {
+        .Constrained
+    } else {
+        .Normal
+    }
+}
+
+/// Starts or preserves the rescue thread's continuous-backlog timestamp while work is queued.
+/// Resets on a backward clock jump or `now_ns == 0`.
+@inline
+priv fn pool_hog_queue_since(prev_since_ns: u64, now_ns: u64) -> u64 {
+    if now_ns == 0 { return 0 }
+    if prev_since_ns == 0 || now_ns < prev_since_ns { now_ns } else { prev_since_ns }
+}
+
+/// True when the rescue thread's previous timed park overslept `wait_ns` by at least
+/// [[POOL_HOG_CONSTRAINED_CPU_NS]], catching a host pause or CFS throttle before the next
+/// telemetry epoch observes `nr_throttled`.
+@inline
+@overflow(wrap)
+priv fn pool_hog_sleep_overshot(park_ns: u64, wait_ns: u64, now_ns: u64) -> bool {
+    if park_ns == 0 || wait_ns == 0 || now_ns <= park_ns { return false }
+    sub_sat_u64(now_ns, park_ns) >= add_sat_u64(wait_ns, POOL_HOG_CONSTRAINED_CPU_NS)
+}
+
+/// Extends or preserves the bounded constrained-mode cooldown after a monitor sleep overshoot
+/// ([[pool_hog_sleep_overshot]]). Holds for one [[POOL_CLOTMON_EPOCH_BASE_NS]] until the next
+/// telemetry epoch can observe `nr_throttled`; clears on expiry or a backward clock jump.
+@inline
+@overflow(wrap)
+priv fn pool_hog_overshoot_until(prev_until_ns: u64, overshot: bool, now_ns: u64) -> u64 {
+    if now_ns == 0 { return 0 }
+    let cap = add_sat_u64(now_ns, POOL_CLOTMON_EPOCH_BASE_NS)
+    if overshot { return cap }
+    if prev_until_ns <= now_ns || prev_until_ns > cap { 0 } else { prev_until_ns }
+}
+
+/// True when [[pool_hog_scan]] may run a fresh per-thread CPU-clock sampling pass at `now_ns`.
+@inline
+@overflow(wrap)
+priv fn pool_hog_sample_due(last_sample_ns: u64, now_ns: u64) -> bool {
+    now_ns != 0
+        && (last_sample_ns == 0
+            || now_ns < last_sample_ns
+            || (now_ns - last_sample_ns) >= POOL_HOG_SAMPLE_NS)
+}
+
+
+/// Advances one overdue slot's CPU-hog state for the same job (`prev.base_cpu_ns == 0` when unset
+/// or after `ST_COMPLETED + ST_TAKEN` or `DQ_BLK_GEN` moved). Fails closed when `cpu_ns == 0`,
+/// `now_ns == 0`, or `threshold_ns == 0`. Without new CPU advance (`cpu_ns == prev.last_cpu_ns`),
+/// an already-confirmed slot stays confirmed only within [[POOL_HOG_STALE_NS]] while still meeting
+/// `threshold_ns`, an unconfirmed slot cannot become confirmed (even if `threshold_ns` dropped),
+/// and a stale slot expires and re-baselines at `cpu_ns`.
+@inline
+@overflow(wrap)
+priv fn pool_hog_cpu_step(
+    prev: HogSlotState,
+    cpu_ns: u64,
+    now_ns: u64,
+    threshold_ns: u64,
+) -> HogSample {
+    if cpu_ns == 0 || now_ns == 0 { return .Unavailable }
+    let fresh = HogSlotState {
+        base_cpu_ns: cpu_ns,
+        last_cpu_ns: cpu_ns,
+        last_ns: now_ns,
+        confirmed: false,
+    }
+    if prev.base_cpu_ns == 0 || cpu_ns < prev.base_cpu_ns || cpu_ns < prev.last_cpu_ns {
+        return .Tracking(fresh)
+    }
+    if prev.last_ns != 0 && now_ns < prev.last_ns {
+        return .Tracking(fresh)
+    }
+    if cpu_ns == prev.last_cpu_ns {
+        if prev.last_ns == 0 || (now_ns - prev.last_ns) >= POOL_HOG_STALE_NS {
+            return .Tracking(fresh)
+        }
+        if prev.confirmed && threshold_ns != 0 && (cpu_ns - prev.base_cpu_ns) >= threshold_ns {
+            return .Confirmed(prev)
+        }
+        return .Tracking(HogSlotState {
+            base_cpu_ns: prev.base_cpu_ns,
+            last_cpu_ns: prev.last_cpu_ns,
+            last_ns: prev.last_ns,
+            confirmed: false,
+        })
+    }
+    let enough = threshold_ns != 0 && (cpu_ns - prev.base_cpu_ns) >= threshold_ns
+    let next = HogSlotState {
+        base_cpu_ns: prev.base_cpu_ns,
+        last_cpu_ns: cpu_ns,
+        last_ns: now_ns,
+        confirmed: enough,
+    }
+    if enough { .Confirmed(next) } else { .Tracking(next) }
+}
+
+@inline
+@overflow(wrap)
+priv fn pool_hog_load_slot(st_a: u64, done: u64, blk_gen: u64) -> HogSlotState {
+    if pool_ld(st_a + ST_HOG_MOVES) != done || pool_ld(st_a + ST_HOG_BLK_GEN) != blk_gen {
+        return HogSlotState {}
+    }
+    let base = pool_ld(st_a + ST_HOG_CPU_NS)
+    if base == 0 { return HogSlotState {} }
+    HogSlotState {
+        base_cpu_ns: base,
+        last_cpu_ns: pool_ld(st_a + ST_HOG_LAST_CPU_NS),
+        last_ns: pool_ld(st_a + ST_HOG_LAST_NS),
+        confirmed: pool_ld(st_a + ST_HOG_STATE) != 0,
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn pool_hog_store_slot(st_a: u64, done: u64, blk_gen: u64, st: HogSlotState) {
+    pool_st(st_a + ST_HOG_MOVES, done)
+    pool_st(st_a + ST_HOG_BLK_GEN, blk_gen)
+    pool_st(st_a + ST_HOG_CPU_NS, st.base_cpu_ns)
+    pool_st(st_a + ST_HOG_LAST_CPU_NS, st.last_cpu_ns)
+    pool_st(st_a + ST_HOG_LAST_NS, st.last_ns)
+    pool_st(st_a + ST_HOG_STATE, if st.confirmed { 1 } else { 0 })
+}
+
+/// Whether [[pool_hog_scan]] takes fresh per-thread CPU-clock samples or reads cached state only.
+@derive(Copy, std.Eq)
+priv enum HogScanMode {
+    Sample,
+    Cached,
+}
+
+/// Evaluates runnable `P`-holding slots already flagged wall-clock overdue (`ST_PREEMPT != 0`) by
+/// [[pool_preempt_scan]]. Under `.Sample` (bounded by [[POOL_HOG_SAMPLE_NS]]), samples per-thread
+/// user+system CPU time ([[pool_slot_look]]) and advances [[pool_hog_cpu_step]]. Under `.Cached`,
+/// counts only still-valid cached confirmations with zero clock syscalls and demotes slots that
+/// went stale or fell below a raised `threshold_ns`. Only the rescue thread calls it.
+@overflow(wrap)
+priv fn pool_hog_scan(page: u64, now_ns: u64, threshold_ns: u64, mode: HogScanMode) -> u64 {
+    if page == 0 || now_ns == 0 || threshold_ns == 0 { return 0 }
+    let sample = mode == .Sample
+    let sp_raw = std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .Acquire)
+    let sp = std.num.min(sp_raw, POOL_MAX_SLOTS)
+    let hogs: u64 = 0
+    for s in 0..sp {
+        let st_a = pool_slot_stats_addr(page, s)
+        if st_a == 0 { continue }
+        if std.rt.atomic_load_at<u64>(st_a + ST_PREEMPT, .Acquire) == 0 { continue }
+        if !sample && pool_ld(st_a + ST_HOG_STATE) == 0 { continue }
+        if !pool_slot_chunk_ready(page, s) || !pool_slot_holds_p(page, s) {
+            pool_hog_clear_slot(st_a)
+            continue
+        }
+        let dq = page_deque_at(page, s)
+        let blk_gen = std.rt.atomic_load_at<u64>(dq + DQ_BLK_GEN, .Acquire)
+        if (blk_gen & 1) != 0 {
+            pool_hog_clear_slot(st_a)
+            continue
+        }
+        let done = std.rt.atomic_load_at<u64>(st_a + ST_COMPLETED, .Acquire)
+            + std.rt.atomic_load_at<u64>(st_a + ST_TAKEN, .Acquire)
+        let prev = pool_hog_load_slot(st_a, done, blk_gen)
+        if !sample {
+            if prev.base_cpu_ns == 0 {
+                pool_hog_clear_slot(st_a)
+            } else {
+                // Step with unchanged CPU time: keep a fresh confirmation, or demote (and
+                // re-baseline if stale) so a later threshold drop cannot re-confirm without a
+                // fresh sample showing new CPU progress.
+                match pool_hog_cpu_step(prev, prev.last_cpu_ns, now_ns, threshold_ns) {
+                    .Unavailable => pool_hog_clear_slot(st_a),
+                    .Tracking(next) => pool_hog_store_slot(st_a, done, blk_gen, next),
+                    .Confirmed(_) => { hogs += 1 },
+                }
+            }
+            continue
+        }
+        let (cpu, _, _, replaced) = pool_slot_look(st_a)
+        // Re-check P ownership (Acquire) before DQ_BLK_GEN, ST_PREEMPT, and move counters so a
+        // concurrent block/unblock, clock swap, or token retake cannot slip past the sample.
+        if replaced
+            || !pool_slot_holds_p(page, s)
+            || std.rt.atomic_load_at<u64>(dq + DQ_BLK_GEN, .Acquire) != blk_gen
+            || std.rt.atomic_load_at<u64>(st_a + ST_PREEMPT, .Acquire) == 0
+        {
+            pool_hog_clear_slot(st_a)
+            continue
+        }
+        let done_after = std.rt.atomic_load_at<u64>(st_a + ST_COMPLETED, .Acquire)
+            + std.rt.atomic_load_at<u64>(st_a + ST_TAKEN, .Acquire)
+        if done_after != done {
+            pool_hog_clear_slot(st_a)
+            continue
+        }
+        match pool_hog_cpu_step(prev, cpu, now_ns, threshold_ns) {
+            .Unavailable => pool_hog_clear_slot(st_a),
+            .Tracking(next) => {
+                if !pool_hog_slot_eq(next, prev) { pool_hog_store_slot(st_a, done, blk_gen, next) }
+            }
+            .Confirmed(next) => {
+                if !pool_hog_slot_eq(next, prev) { pool_hog_store_slot(st_a, done, blk_gen, next) }
+                hogs += 1
+            }
+        }
+    }
+    hogs
+}
+
+/// Extra runnable tokens to lend for confirmed CPU-hog `P`-holding slots ([[pool_hog_scan]]) while
+/// aged queued work waits and all `target + sleep_lent` tokens are held. Because [[pool_hog_scan]]
+/// counts only slots with confirmed per-thread CPU advance (and [[pool_sample_holders]] refreshes
+/// a slot's hog baseline once it counts as asleep), `hogs` excludes unannounced sleepers and is
+/// capped directly at `max(1, target / 2)`. The combined loan stays bounded by
+/// `sleep_lent + max(1, target / 2)`, limiting L3 thrashing on saturated parallel maps while
+/// still rescuing `target == 1`.
+@inline
+@overflow(wrap)
+priv fn pool_hog_lent_due(target: u64, p_held: u64, hogs: u64, sleep_lent: u64) -> u64 {
+    if target == 0 || hogs == 0 || p_held < add_sat_u64(target, sleep_lent) { return 0 }
+    let limit = std.num.max(1, target / 2)
+    std.num.min(hogs, limit)
+}
+
+/// Carrier-slot ceiling used to clamp `POOL_LENT_OFF`. Loads `POOL_WIDTH_OFF` before
+/// `POOL_BASE_CAP_OFF` (pairing with [[pool_cap_shrink_locked]]) so a transient `EAGAIN` shrink
+/// keeps loan demand visible for recovery probes once `POOL_SPAWN_RETRY_NS_OFF` expires.
+@inline
+@overflow(wrap)
+priv fn pool_lent_cap_on(page: u64) -> u64 {
+    let w = std.rt.atomic_load_at<u64>(page + POOL_WIDTH_OFF, .Acquire)
+    let base = std.rt.atomic_load_at<u64>(page + POOL_BASE_CAP_OFF, .Acquire)
+    std.num.min(std.num.max(w, base), POOL_MAX_SLOTS)
+}
+
+/// Combined runnable-token loan (`sleep_lent` plus `hog_lent`), clamped to the carrier-slot
+/// headroom `sub_sat_u64(cap, target)`.
+@inline
+@overflow(wrap)
+priv fn pool_lent_total(target: u64, cap: u64, sleep_lent: u64, hog_lent: u64) -> u64 {
+    if target == 0 || cap <= target { return 0 }
+    std.num.min(add_sat_u64(sleep_lent, hog_lent), sub_sat_u64(cap, target))
+}
+
+/// Withdraws any published CPU-hog loan and clears cached per-slot hog and overdue preemption
+/// evidence when the monotonic clock returns `0`, keeping at most the bounded `sleep_lent` portion
+/// (never expanding an existing loan while the clock is unavailable). Only the rescue thread calls
+/// it.
+@overflow(wrap)
+priv fn pool_hog_withdraw_on_zero_clock(page: u64, sleep_lent: u64) {
+    if page == 0 { return }
+    let sp = std.num.min(
+        std.rt.atomic_load_at<u64>(page + POOL_SPAWNED_OFF, .Acquire),
+        POOL_MAX_SLOTS,
+    )
+    for s in 0..sp {
+        let st_a = pool_slot_stats_addr(page, s)
+        if st_a == 0 { continue }
+        if pool_ld(st_a + ST_PREEMPT_SINCE_NS) != 0 {
+            pool_st(st_a + ST_PREEMPT_SINCE_NS, 0)
+        }
+        pool_hog_clear_slot(st_a)
+        pool_preempt_clear_slot(st_a)
+    }
+    let keep = pool_lent_total(pool_target_on(page), pool_lent_cap_on(page), sleep_lent, 0)
+    let lent = pool_ld(page + POOL_LENT_OFF)
+    if keep < lent {
+        std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, keep, .SeqCst)
+    }
 }
 
 /// Wakes the rescue thread when Clotmon is explicitly disarmed (`CLOTMON_STATE_DISARMED`) on the
@@ -3914,8 +4418,7 @@ priv fn pool_rescue_loop(page: u64) {
     let clotmon: ClotmonState = ClotmonState.new(cm_cfg, page_gen);
     let prev_snap = std.sys.TelemetrySnapshot {};
     let has_prev = false;
-    let mem_pressure = false;
-    let single_core_quota = false;
+    let telem = RescueTelemState {}
     let last_ka_enc: u64 = 0;
     let sample_backoff_until: u64 = 0;
     let last_cpu_ns: u64 = 0
@@ -3925,6 +4428,12 @@ priv fn pool_rescue_loop(page: u64) {
     let idle_probe_ns: u64 = 0
     let idle_probe_until: u64 = 0
     let next_lend_ns: u64 = 0;
+    let sleep_lent: u64 = 0
+    let queued_since_ns: u64 = 0
+    let last_park_ns: u64 = 0
+    let last_wait_ns: u64 = 0
+    let overshoot_until_ns: u64 = 0
+    let last_hog_sample_ns: u64 = 0
     let gen_a: u64 = page + POOL_RESCUE_GEN_OFF;
     if std.os.target_os() != 3 {
         if rt_try_run(rt_job_parts_fn(|| -> () {
@@ -3956,6 +4465,11 @@ priv fn pool_rescue_loop(page: u64) {
         let cm_backoff = false
         let cm_can_probe: bool = false;
         let now_ns: u64 = std.rt.monotonic_ns();
+        let overshot_now = pool_hog_sleep_overshot(last_park_ns, last_wait_ns, now_ns)
+        overshoot_until_ns = pool_hog_overshoot_until(overshoot_until_ns, overshot_now, now_ns)
+        let sleep_overshot = overshoot_until_ns != 0
+        last_park_ns = 0
+        last_wait_ns = 0
         if now_ns != 0 && page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) {
             let p_held: u64 = pool_p_held_relaxed(page);
             let queued: bool = pool_any_work_on(page);
@@ -3966,7 +4480,7 @@ priv fn pool_rescue_loop(page: u64) {
                 runnable_ps: p_held.to_u32(),
                 queued_tasks: if queued { 1 } else { 0 },
                 tasks_completed: completed,
-                mem_pressure_high: mem_pressure,
+                mem_pressure_high: telem.mem_pressure,
                 eagain_no_rewake: std.rt.atomic_load_at<u64>(page + POOL_SPAWN_RETRY_NS_OFF, std.sync.Ordering.Acquire) != 0,
             };
             let snap_box: u64 = pool_ld(page + POOL_RESCUE_SNAP_OFF);
@@ -3974,7 +4488,7 @@ priv fn pool_rescue_loop(page: u64) {
             // a narrowed `pool_width() == 1` caller) nudges Clotmon, `controller_due` fires on time.
             let width_probe: bool = snap_box != 0 && pool_narrowed_to_one_on(page)
                 && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, std.sync.Ordering.SeqCst) != 0u32;
-            let active_telem = !has_prev || queued || width_probe || mem_pressure || lent != 0
+            let active_telem = !has_prev || queued || width_probe || telem.mem_pressure || lent != 0
             if active_telem || (last_cpu_at_ns != 0 && now_ns < last_cpu_at_ns) {
                 idle_probe_ns = 0
                 idle_probe_until = 0
@@ -4068,12 +4582,14 @@ priv fn pool_rescue_loop(page: u64) {
                     let d_thr = if has_prev {
                         sub_sat_u64(cur.nr_throttled, prev_snap.nr_throttled)
                     } else { 0 }
-                    single_core_quota = cur.quota_us > 0 && cur.period_us > 0 && cur.quota_us <= cur.period_us;
-                    mem_pressure = cur.mem_pressure_high;
-                    let suppress: u64 = if d_thr > 0 || mem_pressure || single_core_quota {
-                        1
-                    } else { 0 };
-                    std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, suppress, std.sync.Ordering.Release);
+                    let scq = cur.quota_us > 0 && cur.period_us > 0 && cur.quota_us <= cur.period_us
+                    telem = pool_rescue_telem_step(telem, .SampleOk {
+                        mem_pressure_high: cur.mem_pressure_high,
+                        d_throttled: d_thr,
+                        single_core_quota: scq,
+                    })
+                    let suppress: u64 = if telem.spin_suppressed { 1 } else { 0 }
+                    std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, suppress, .Release)
                     last_cpu_at_ns = if cur.now_ns != 0 { cur.now_ns } else { now_ns }
                     last_cpu_ns = cur.proc_cpu_ns
                     idle_probe_ns = 0
@@ -4083,21 +4599,22 @@ priv fn pool_rescue_loop(page: u64) {
                     t
                 } else {
                     unwind_recover_self_locks(page, pool_tid());
-                    mem_pressure = false;
+                    telem = pool_rescue_telem_step(telem, .SampleFailed)
                     idle_probe_ns = 0
                     idle_probe_until = 0
                     sample_backoff_until = add_sat_u64(now_ns, POOL_CLOTMON_EPOCH_BASE_NS)
-                    let keep_s: u64 = if single_core_quota { 1 } else { 0 };
-                    std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep_s, std.sync.Ordering.Release);
+                    let keep_s: u64 = if telem.spin_suppressed { 1 } else { 0 }
+                    std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep_s, .Release)
                     clotmon.tick(now_ns, obs)
                 }
             } else {
+                telem = pool_rescue_telem_step(telem, .Skipped)
                 clotmon.tick(now_ns, obs)
             };
-            // `PoolTasks` runs jobs directly on OS carrier stacks with no preemption or safepoint
-            // suspension, so Clotmon never takes `P` from a running carrier: clearing `P` without
-            // suspending it would let `pool_p_handoff` wake/spawn past `pool_width`.
-            // Blocking waits release `P` synchronously via `enter_blocking` / `pool_wait`.
+            // `PoolTasks` runs jobs directly on OS carrier stacks, so Clotmon never clears `P`
+            // from a running carrier (each slot owns its own deque, stats, and allocator cache).
+            // Blocking waits release `P` synchronously via `enter_blocking` / `pool_wait`;
+            // unannounced sleeps and overdue compute quanta get bounded loans via `POOL_LENT_OFF`.
             let ka_enc: u64 = pool_keepalive_encode(tick.keepalive_ns);
             if ka_enc != last_ka_enc {
                 std.rt.atomic_store_at<u64>(page + POOL_KEEPALIVE_NS_OFF, ka_enc, std.sync.Ordering.Release);
@@ -4113,19 +4630,81 @@ priv fn pool_rescue_loop(page: u64) {
                     unwind_recover_self_locks(page, pool_tid())
                 }
             }
-            // A carrier in a call the runtime was not told about keeps its `P`, so the pool lends another.
-            let target: u64 = pool_target_on(page);
-            if p_held < target {
-                if lent != 0 { std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, 0, .SeqCst) }
-            } else if (queued || lent != 0) && now_ns >= next_lend_ns {
-                next_lend_ns = add_sat_u64(now_ns, POOL_LEND_EVERY_NS);
-                let starved: bool = queued && p_held >= target + lent;
-                if rt_try_run(rt_job_parts_fn(|| -> () { pool_lend(page, target, lent, starved) })) != 0 {
+            // Track `sleep_lent` (200 ms unannounced-sleep sample) and `hog_lent` (CPU-time-gated
+            // overdue compute) separately so a transient hog loan never overwrites or feeds back
+            // into [[pool_lent_due]]. This thread is the sole writer of `POOL_LENT_OFF`.
+            let target = pool_target_on(page)
+            queued_since_ns = if queued {
+                pool_hog_queue_since(queued_since_ns, now_ns)
+            } else {
+                0
+            }
+            let queue_age_ns = if queued_since_ns == 0 {
+                0
+            } else {
+                sub_sat_u64(now_ns, queued_since_ns)
+            }
+            let want_preempt = queued && p_held != 0
+            let overdue = pool_preempt_scan(page, now_ns, want_preempt)
+            let cap = pool_lent_cap_on(page)
+            let hog_lent: u64 = 0
+            if p_held < target || target == 0 {
+                sleep_lent = 0
+            } else {
+                if (queued || sleep_lent != 0) && now_ns >= next_lend_ns {
+                    next_lend_ns = add_sat_u64(now_ns, POOL_LEND_EVERY_NS)
+                    let prev_sleep = sleep_lent
+                    let starved = queued && p_held >= add_sat_u64(target, prev_sleep)
+                    let due_box = JobEnv { cell: prev_sleep, w1: 0, w2: 0, w3: 0, w4: 0 }
+                    let due_a = job_env_addr(due_box)
+                    if rt_try_run(rt_job_parts_fn({ =>
+                        rt_store_u64(due_a, 0, pool_lent_due(page, target, prev_sleep, starved))
+                    })) != 0 {
+                        unwind_recover_self_locks(page, pool_tid())
+                    } else {
+                        sleep_lent = rt_load_u64(due_a, 0)
+                    }
+                    let _ = std.u64.black_box(due_a)
+                }
+                let base_held = add_sat_u64(target, sleep_lent)
+                let root_limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
+                let spin_suppressed = std.rt.atomic_load_at<u64>(
+                    page + POOL_SPIN_SUPPRESS_OFF, .Relaxed,
+                ) != 0
+                let budget = pool_hog_budget(pool_hog_gate_input(
+                    target, root_limit, queue_age_ns, spin_suppressed, telem.hog, sleep_overshot,
+                ))
+                let threshold_ns = pool_hog_cpu_threshold_ns(budget)
+                let hogs = if overdue != 0 && threshold_ns != 0
+                    && cap > base_held
+                    && p_held >= base_held
+                    && std.os.target_os() < 2
+                {
+                    let mode: HogScanMode = if pool_hog_sample_due(last_hog_sample_ns, now_ns) {
+                        last_hog_sample_ns = now_ns
+                        .Sample
+                    } else {
+                        .Cached
+                    }
+                    pool_hog_scan(page, now_ns, threshold_ns, mode)
+                } else {
+                    0
+                }
+                hog_lent = pool_hog_lent_due(target, p_held, hogs, sleep_lent)
+            }
+            let total_lent = pool_lent_total(target, cap, sleep_lent, hog_lent)
+            let grew_lent = total_lent > lent
+            if total_lent != lent {
+                std.rt.atomic_store_at<u64>(page + POOL_LENT_OFF, total_lent, .SeqCst)
+            }
+            if grew_lent {
+                if rt_try_run(rt_job_parts_fn({ => pool_rescue_pass(page) })) != 0 {
                     unwind_recover_self_locks(page, pool_tid())
                 }
-            }
-            if tick.starvation_wake && rt_try_run(rt_job_parts_fn(|| -> () { pool_p_handoff(page) })) != 0 {
-                unwind_recover_self_locks(page, pool_tid())
+            } else if tick.starvation_wake {
+                if rt_try_run(rt_job_parts_fn({ => pool_p_handoff(page) })) != 0 {
+                    unwind_recover_self_locks(page, pool_tid())
+                }
             }
             let quiet_watch = !tick.armed && has_prev && snap_box != 0
                 && !width_probe && (taken_moved || now_ns < idle_probe_until)
@@ -4148,25 +4727,25 @@ priv fn pool_rescue_loop(page: u64) {
                 idle_probe_until = add_sat_u64(now_ns, idle_probe_ns)
             }
             if !tick.armed {
-                // Clear transient throttle/pressure suppression on idle disarm or quiet-watch;
-                // keep it only when an active cgroup quota caps the process to <= 1 CPU.
-                mem_pressure = false;
+                // Clear transient throttle/pressure spin suppression on idle disarm or quiet-watch;
+                // keep it only when an active cgroup quota caps the process to <= 1 CPU. Retain
+                // `telem.hog` until the next successful telemetry sample so an immediate requeue
+                // before the next controller epoch cannot bypass known pressure or throttling.
+                telem = pool_rescue_telem_step(telem, .IdleDisarm)
                 if !quiet_watch {
                     last_cpu_at_ns = 0
                     last_cpu_ns = 0
                     idle_probe_ns = 0
                     idle_probe_until = 0
                 }
-                let keep: u64 = if single_core_quota { 1 } else { 0 };
-                std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep, std.sync.Ordering.Release)
+                let keep: u64 = if telem.spin_suppressed { 1 } else { 0 }
+                std.rt.atomic_store_at<u64>(page + POOL_SPIN_SUPPRESS_OFF, keep, .Release)
             }
             cm_can_probe = snap_box != 0 && (!has_prev || tick.next_ctl_ns != std.u64.MAX);
             let keep_armed = tick.armed || quiet_watch
                 || (cm_can_probe && pool_narrowed_to_one_on(page)
                     && std.rt.atomic_load_at<u32>(page + POOL_WIDTH_PROBE_OFF, .SeqCst) != 0)
             cm_disarmed = !keep_armed;
-            let want_preempt: bool = queued && p_held != 0u64;
-            pool_preempt_scan(page, now_ns, want_preempt);
             if tick.armed {
                 cm_sleep = pool_clotmon_sleep_ns(now_ns, tick);
                 if queued && (cm_sleep == 0u64 || cm_sleep > POOL_PREEMPT_QUANTUM_NS) {
@@ -4218,12 +4797,17 @@ priv fn pool_rescue_loop(page: u64) {
             pool_clotmon_publish(page, pub_state)
         } else if now_ns == 0
             && page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), .Acquire)
-            && std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .Relaxed)
-                == CLOTMON_STATE_ARMED
         {
-            // Monotonic clock returned 0 while armed (for example after leaving `DISARMED`); cap
-            // each sleep to one epoch instead of parking indefinitely as `ARMED`.
-            cm_sleep = POOL_CLOTMON_EPOCH_BASE_NS
+            queued_since_ns = 0
+            last_hog_sample_ns = 0
+            pool_hog_withdraw_on_zero_clock(page, sleep_lent)
+            if std.rt.atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, .Relaxed)
+                == CLOTMON_STATE_ARMED
+            {
+                // Monotonic clock returned 0 while armed (for example after leaving `DISARMED`);
+                // cap each sleep to one epoch instead of parking indefinitely as `ARMED`.
+                cm_sleep = POOL_CLOTMON_EPOCH_BASE_NS
+            }
         }
         if std.rt.atomic_load_at<u32>(page + POOL_RESCUE_NEEDED_OFF, .SeqCst) != 0 {
             pool_clotmon_rearm_if_disarmed(page)
@@ -4269,6 +4853,10 @@ priv fn pool_rescue_loop(page: u64) {
                 continue
             }
             if cm_disarmed { last_taken = cur_taken }
+        }
+        if wait_ns != 0 {
+            last_park_ns = std.rt.monotonic_ns()
+            last_wait_ns = wait_ns
         }
         pool_rescue_idle_park(gen_a, gen, wait_ns)
     }

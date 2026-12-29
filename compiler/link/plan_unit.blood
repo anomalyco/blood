@@ -249,6 +249,12 @@ priv fn plan_bind_refs(mut ps: PlanTyState, g: blood.cfg.Cfg, env: blood.Sigs, m
                 }
                 blood.cfg.Scalar.Lit | blood.cfg.Scalar.Text | blood.cfg.Scalar.Unary | blood.cfg.Scalar.Binary => ()
             }
+            blood.cfg.Op.Intrinsic { closure: .Some(closure), .. } => {
+                let target = blood.UnitRef.Closure {
+                    index: blood.Ordinal.index(closure).to_u32(),
+                }
+                call_refs.insert(oi, plan_intern_ref(mut ps, env, target, PlanRole.Code)?)
+            }
             blood.cfg.Op.Read | blood.cfg.Op.Fill | blood.cfg.Op.Bind | blood.cfg.Op.Make
             | blood.cfg.Op.Intrinsic | blood.cfg.Op.Assert | blood.cfg.Op.Enter | blood.cfg.Op.Leave
             | blood.cfg.Op.ScopeEnd | blood.cfg.Op.SpliceMut => ()
@@ -439,15 +445,43 @@ priv fn plan_attach_sig_consts(mut m: compiler.BirModule, unit_refs: Vec<blood.U
     }
 }
 
-/// Planned -> `emit_bir` -> `infer_and_verify_unit` -> the unit's bytes.
-priv fn plan_finish(move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.Planned, move abi_memo: Option<compiler.AbiMemo>, g: blood.cfg.Cfg, type_args: Vec<blood.TyTree>, env: blood.Sigs, has_linear: bool, timed: bool, mut timing: PlanUnitTiming) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
+priv struct PlannedBir {
+    write_env: blood.cfg.WriteEnv
+    planned: blood.cfg.Planned
+    function: compiler.BirFunction
+    has_linear: bool
+    timing: PlanUnitTiming
+}
+
+/// Shared pre-pack pipeline for `plan_unit` and `plan_unit_bir`: `plan_start`, foreign C call
+/// resolution, `plan_cfg_with_memo`, `emit_bir`, pre-verify normalization, and proof verification.
+/// `plan_attach_sig_consts` only appends `baked`/`const_order`/`consts`, leaving `abi_memo` valid.
+priv fn plan_verify_bir(checked: blood.own.CheckedBody, env: blood.Sigs, timed: bool) -> PlannedBir fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
+    let g = checked.cfg
+    let st = plan_start(g, env, timed)?
+    let timing = PlanUnitTiming { translate_types_ns: st.translate_types_ns }
+    let write_env = st.write_env
+    let extern_sigs: Map<blood.cfg.OpId, compiler.CSignature> = Map.new()
+    for i: u64 in 0..g.ops.rows.len() {
+        if g.ops.rows[i] is blood.cfg.Op.Call {
+            let found = try { blood.check.foreign_call_sig(env, write_env, g, g.ops.rows[i])? } catch { gap => fail foreign_gap_from(gap) }
+            if found is Option.Some { value: sig } { extern_sigs.insert(blood.Ordinal.of(i), sig) }
+        }
+    }
+    let t_cfg = plan_clock(timed)
+    let (planned, abi_memo) = blood.own.plan_cfg_with_memo(g, env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, extern_sigs, mut write_env)?
+    timing.plan_cfg_ns = plan_elapsed(timed, t_cfg)
     let t_emit = plan_clock(timed)
     let f_raw = try { blood.cfg.emit_bir(write_env, planned)? } catch { gap => fail write_gap_from(gap) }
     timing.emit_bir_ns = plan_elapsed(timed, t_emit)
-    // `plan_attach_sig_consts` only appends `baked`/`const_order`/`consts`, leaving `abi_memo` valid.
     plan_attach_sig_consts(mut write_env.module, write_env.unit_refs, env)
+    if f_raw.fork_role is .Sink | .JobOnce
+        && !blood.prove.is_valid_fork_candidate(write_env.module, f_raw)
+    {
+        f_raw.fork_role = .Ordinary
+    }
     let t_verify = plan_clock(timed)
-    let f = try {
+    let function = try {
         match move abi_memo {
             Option.Some { value: abi } => blood.prove.infer_and_verify_unit_with_abi(write_env.module, move abi, move f_raw)?
             Option.None => blood.prove.infer_and_verify_unit(write_env.module, move f_raw)?
@@ -458,18 +492,7 @@ priv fn plan_finish(move write_env: blood.cfg.WriteEnv, move planned: blood.cfg.
         blood.prove.BirFault { kind: blood.prove.VerifyKind.Ownership { rule }, origin, .. } => fail blood.Unsupported { feature: blood.Feature.Ownership, site: blood.prove.origin_site(origin), rule: blood.prove.own_rule_code(rule) }
     }
     timing.bir_verify_ns = plan_elapsed(timed, t_verify)
-    let frames = plan_frames_for(write_env.module, f, planned.plan.temps.flags, planned.plan.loans.rows.len().to_u32())?
-    let strings: Vec<str> = write_env.module.strings
-    let index = compiler.TableIndex.new()
-    let t_write = plan_clock(timed)
-    let (function, body) = write_exact_table_owned(move f, move frames, mut strings, mut index, 0)?
-    timing.write_table_ns = plan_elapsed(timed, t_write)
-    let forwarded_caps: u32 = 0
-    for (_, target) in write_env.forwarded_calls { forwarded_caps |= target.forwarded_caps }
-    for call in g.spliced_calls { forwarded_caps |= call.forwarded_caps }
-    let hash = solved_hash(strings, write_env.module.types, write_env.unit_refs, body, type_args, g.header.group, forwarded_caps)?
-    let unit = blood.Unit { hash, strings, types: write_env.module.types, refs: write_env.unit_refs, body, type_args: type_args.clone(), group: g.header.group, forwarded_caps }
-    PlanUnitResult { unit, has_linear, function, timing }
+    PlannedBir { write_env, planned, function, has_linear: st.has_linear, timing }
 }
 
 /// `lu`'s body: the function `plan_unit` handed back with the bytes it packed, checked against
@@ -491,36 +514,9 @@ pub fn unit_body_or_decode(lu: LinkUnit, move planned: Option<compiler.BirFuncti
 /// inspect which checked trap operations the proof left unproved.
 pub fn plan_unit_bir(checked: blood.own.CheckedBody, env: blood.Sigs) -> Option<compiler.BirFunction> {
     try {
-        let g = checked.cfg
-        let st = plan_start(g, env)?
-        let write_env = st.write_env
-        let extern_sigs: Map<blood.cfg.OpId, compiler.CSignature> = Map.new()
-        for i: u64 in 0..g.ops.rows.len() {
-            if g.ops.rows[i] is blood.cfg.Op.Call {
-                let found = blood.check.foreign_call_sig(env, write_env, g, g.ops.rows[i])?
-                if found is Option.Some { value: sig } { extern_sigs.insert(blood.Ordinal.of(i), sig) }
-            }
-        }
-        let planned = blood.own.plan_cfg(g, env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, extern_sigs, mut write_env)?
-        let raw = blood.cfg.emit_bir(write_env, planned)?
-        plan_attach_sig_consts(mut write_env.module, write_env.unit_refs, env)
-        let f = blood.prove.infer_and_verify_unit(write_env.module, raw)?
-        Option.Some { value: f }
+        Option.Some { value: plan_verify_bir(checked, env, false)?.function }
     } catch {
-        blood.Unsupported { .. }
-        | std.Malformed { .. }
-        | compiler.InvalidBir { .. }
-        | blood.prove.BirFault { .. }
-        | blood.check.ForeignCallGap.Declaration
-        | blood.check.ForeignCallGap.Refused
-        | blood.cfg.WriteGap.SlotRows
-        | blood.cfg.WriteGap.Shape
-        | blood.cfg.WriteGap.Expansion
-        | blood.cfg.WriteGap.Place
-        | blood.cfg.WriteGap.Control
-        | blood.cfg.WriteGap.Call
-        | blood.cfg.WriteGap.Arena
-        | blood.cfg.WriteGap.At { .. } => Option.None
+        blood.Unsupported { .. } | std.Malformed { .. } | compiler.InvalidBir { .. } => Option.None
     }
 }
 
@@ -528,18 +524,17 @@ pub fn plan_unit_bir(checked: blood.own.CheckedBody, env: blood.Sigs) -> Option<
 /// foreign C calls resolved once, then `blood.own.plan_cfg`, emit and proof.
 pub fn plan_unit(checked: blood.own.CheckedBody, type_args: Vec<blood.TyTree>, env: blood.Sigs, timed: bool = false) -> PlanUnitResult fails { blood.Unsupported, std.Malformed, compiler.InvalidBir } {
     let g = checked.cfg
-    let st = plan_start(g, env, timed)?
-    let timing = PlanUnitTiming { translate_types_ns: st.translate_types_ns }
-    let write_env = st.write_env
-    let extern_sigs: Map<blood.cfg.OpId, compiler.CSignature> = Map.new()
-    for i: u64 in 0..g.ops.rows.len() {
-        if g.ops.rows[i] is blood.cfg.Op.Call {
-            let found = try { blood.check.foreign_call_sig(env, write_env, g, g.ops.rows[i])? } catch { gap => fail foreign_gap_from(gap) }
-            if found is Option.Some { value: sig } { extern_sigs.insert(blood.Ordinal.of(i), sig) }
-        }
-    }
-    let t_cfg = plan_clock(timed)
-    let (planned, abi_memo) = blood.own.plan_cfg_with_memo(g, env, checked.domains, checked.mode, checked.flow, checked.live, checked.facts, extern_sigs, mut write_env)?
-    timing.plan_cfg_ns = plan_elapsed(timed, t_cfg)
-    plan_finish(write_env, planned, move abi_memo, g, type_args, env, st.has_linear, timed, mut timing)?
+    let PlannedBir { write_env, planned, function: f, has_linear, timing } = plan_verify_bir(checked, env, timed)?
+    let frames = plan_frames_for(write_env.module, f, planned.plan.temps.flags, planned.plan.loans.rows.len().to_u32())?
+    let strings: Vec<str> = write_env.module.strings
+    let index = compiler.TableIndex.new()
+    let t_write = plan_clock(timed)
+    let (function, body) = write_exact_table_owned(move f, move frames, mut strings, mut index, 0)?
+    timing.write_table_ns = plan_elapsed(timed, t_write)
+    let forwarded_caps: u32 = 0
+    for (_, target) in write_env.forwarded_calls { forwarded_caps |= target.forwarded_caps }
+    for call in g.spliced_calls { forwarded_caps |= call.forwarded_caps }
+    let hash = solved_hash(strings, write_env.module.types, write_env.unit_refs, body, type_args, g.header.group, forwarded_caps)?
+    let unit = blood.Unit { hash, strings, types: write_env.module.types, refs: write_env.unit_refs, body, type_args: type_args.clone(), group: g.header.group, forwarded_caps }
+    PlanUnitResult { unit, has_linear, function, timing }
 }

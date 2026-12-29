@@ -25,11 +25,13 @@ pub fn Counts.add(mut c: Counts, o: Counts) {
 
 @derive(std.Eq, Copy) priv enum StrMode {
     Double, DoublePlain, Single, Backtick, TripleDouble, TripleSingle,
-    RawHash, RawTriple, CppRaw, LuaLong,
+    RawHash, RawTriple, CppRaw, LuaLong, NixIndent,
 }
 
 /// What the scanner is inside at the current byte. Exactly one variant holds, so a block
 /// comment and a string (or a line comment and a string) can never be open at the same time.
+/// `LineCommentEsc` and `LineCommentEscCr` record a trailing `\` or `\<CR>` at a chunk end inside
+/// an `F_LINE_SPLICE` line comment, so a following `<LF>` (or `<CR><LF>`) continues it;
 /// `StrEscaped` is a string whose last chunk byte was a backslash still to be consumed;
 /// `StrEscCr` is a string right after `\\<CR>`, so a following `<LF>` continues the string;
 /// `Regex` and `RegexEsc` track a JS/TS regex literal (and whether it is inside `[...]`);
@@ -39,7 +41,10 @@ pub fn Counts.add(mut c: Counts, o: Counts) {
 priv enum Phase {
     Code,
     LineComment,
+    LineCommentEsc,
+    LineCommentEscCr,
     Block { depth: u32 },
+    RubyDoc,
     Str { mode: StrMode },
     StrEscaped { mode: StrMode },
     StrEscCr { mode: StrMode },
@@ -106,7 +111,7 @@ struct JsRegex {
 }
 
 /// Mutually exclusive per-language scanner state (C++ raw delimiter, YAML flow depth, JS/TS, or
-/// Blood `${...}` interpolation stack: 35 bytes, align 1, 128 2-bit entries plus 16-bit overflow).
+/// Blood/Nix `${...}` interpolation stack: 35 bytes, align 1, 128 2-bit slots + 16-bit overflow).
 @derive(Copy)
 enum ScanAux {
     None,
@@ -121,7 +126,8 @@ priv struct ScanState {
     phase: Phase,
     raw_hashes: u32,
     /// Trailing JS/TS identifier bytes carried across a partial chunk for `F_SQ_JS_KW`
-    /// (`0..=10` exact bytes; `11` means longer than the 10-byte max keyword `instanceof`).
+    /// (`0..=10` exact bytes; `11` means longer than `instanceof`). For `F_NIX_STR`, `ident_len`
+    /// holds the `NIX_TOK_*` state for the trailing identifier or path token.
     ident_buf: [u8; 10],
     ident_len: u8,
     line: LineKind,
@@ -163,6 +169,51 @@ priv fn scan_state_init() -> ScanState {
 @inline(always) priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == 11u8 || b == 12u8 }
 @inline(always) priv fn is_ident(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
 @inline(always) priv fn is_js_ident(b: u8) -> bool { is_ident(b) || b == '$' }
+priv const NIX_TOK_NONE: u8 = 0
+priv const NIX_TOK_IDENT: u8 = 1
+priv const NIX_TOK_SLASH: u8 = 2
+priv const NIX_TOK_PATH: u8 = 3
+
+@inline(always) priv fn is_nix_ident_cont(b: u8) -> bool { is_ident(b) || b == '\'' || b == '-' }
+@inline(always) priv fn is_nix_path_char(b: u8) -> bool {
+    is_ident(b) || b == '.' || b == '-' || b == '+'
+}
+@inline(always) priv fn is_nix_tok_byte(b: u8) -> bool {
+    is_nix_path_char(b) || b == '\'' || b == '/'
+}
+
+/// Advances the Nix trailing-token state across one code byte `b` so identifiers
+/// (`[a-zA-Z_][a-zA-Z0-9_'-]*`) block a following `''`, while single-`/` path segments
+/// (`./foo`, `/etc/hosts`, `~/cfg`, `a/b`) do not and `//` resets to `NIX_TOK_NONE`.
+@inline
+priv fn nix_ident_step(state: u8, b: u8) -> u8 {
+    if b == '/' {
+        if state == NIX_TOK_SLASH { NIX_TOK_NONE } else { NIX_TOK_SLASH }
+    } else if state == NIX_TOK_SLASH || state == NIX_TOK_PATH {
+        if is_nix_path_char(b) { NIX_TOK_PATH } else { NIX_TOK_NONE }
+    } else if state == NIX_TOK_IDENT {
+        if is_nix_ident_cont(b) { NIX_TOK_IDENT } else { NIX_TOK_NONE }
+    } else if is_ascii_alpha(b) || b == '_' {
+        NIX_TOK_IDENT
+    } else {
+        NIX_TOK_NONE
+    }
+}
+
+/// Returns the `NIX_TOK_*` state after `d[from..to]`, starting from `prev_state` at `from`.
+/// Callers advance `seg_lo` to at least `to` to stay linear.
+@inline
+priv fn nix_ident_after(d: [u8], from: u64, to: u64, prev_state: u8) -> u8
+    requires from <= to && to <= d.len() {
+    let p = to
+    while p > from && is_nix_tok_byte(d[p - 1]) { p -= 1 }
+    let state = if p == from { prev_state } else { NIX_TOK_NONE }
+    while p < to {
+        state = nix_ident_step(state, d[p])
+        p += 1
+    }
+    state
+}
 @inline(always) priv fn is_sh_sep(b: u8) -> bool {
     is_ws(b) || b == ';' || b == 38u8 || b == 124u8 || b == 40u8 || b == 41u8 || b == 60u8 || b == 62u8
 }
@@ -197,6 +248,28 @@ priv fn match_prefix(d: [u8], p: u64, end: u64, pat: [u8]) -> PrefixMatch
         if d[p + i] != pat[i] { return .NoMatch }
     }
     if avail < pat.len() { .NeedMore } else { .Matched }
+}
+
+/// Matches a Ruby column-zero `=begin` or `=end` marker followed by ASCII whitespace, `\n`, or
+/// EOF, returning `NeedMore` only when a partial chunk ends inside the marker or right after it.
+@inline
+priv fn match_ruby_doc_marker(
+    d: [u8], p: u64, end: u64, pat: [u8], tail: ChunkEnd,
+) -> PrefixMatch requires p <= end && end <= d.len() {
+    match match_prefix(d, p, end, pat) {
+        .NoMatch => .NoMatch,
+        .NeedMore => if tail is .Partial { .NeedMore } else { .NoMatch },
+        .Matched => {
+            let after = p + pat.len()
+            if after >= end {
+                if tail is .Partial { .NeedMore } else { .Matched }
+            } else if is_ws(d[after]) || d[after] == '\n' {
+                .Matched
+            } else {
+                .NoMatch
+            }
+        },
+    }
 }
 
 /// Compares `d[p..end]` ASCII-case-insensitively against lowercase `name` plus a tag-name
@@ -1469,6 +1542,7 @@ priv fn Cursor.scan_js_fast(mut k: Cursor, d: [u8], lx: Lexer, st: ScanState, mu
 }
 
 priv const HOLE_CAP: u8 = 128
+priv const HOLE_NIX_INDENT: u8 = 0
 priv const HOLE_BRACE: u8 = 1
 priv const HOLE_DOUBLE: u8 = 2
 priv const HOLE_TRIPLE: u8 = 3
@@ -1530,6 +1604,7 @@ priv fn pop_blood_hole(mut st: ScanState) -> Option<StrMode> {
     st.aux = if nd == 0 { .None } else { .Blood { depth: nd, over, stack } }
     if kind == HOLE_DOUBLE { .Some(.Double) }
     else if kind == HOLE_TRIPLE { .Some(.TripleDouble) }
+    else if kind == HOLE_NIX_INDENT { .Some(.NixIndent) }
     else { .None }
 }
 
@@ -1734,7 +1809,40 @@ struct Lexer {
 /// unlike the lead with both quotes (`Opener`) or `"` and `\` (`OpenerDoubleEsc`); `"` alone
 /// (`Double`); or nothing more (`Lead`).
 @derive(Copy)
-priv enum Stops { Quotes, QuotesEsc, Ticks, Lua, Markup, Opener, OpenerDoubleEsc, Double, Lead }
+priv enum Stops {
+    Quotes, QuotesEsc, Ticks, Lua, Markup, Nix, Opener, OpenerDoubleEsc, Double, Lead,
+}
+
+/// Exact-match low-nibble LUT for Nix code stop bytes (`\0`, `\n`, `#`, `/`, `"`, `'`, `\`, `{`,
+/// `}`); every target byte has a distinct low nibble.
+priv const TOK_NIX: [u8; 32] = [
+    0, 2, '"', '#', 5, 6, 7, '\'', 9, 10, '\n', '{', '\\', '}', 15, '/',
+    0, 2, '"', '#', 5, 6, 7, '\'', 9, 10, '\n', '{', '\\', '}', 15, '/',
+]
+
+/// Next Nix code stop byte in `d[from..end]`, or `end`, in a single linear pass via `TOK_NIX`
+/// (`F_NIX_STR` is private and only set on Nix's `#` / `/* */` spec).
+@inline
+priv fn find_nix_token(d: [u8], from: u64, end: u64) -> u64
+    requires from <= end && end <= d.len() {
+    let i = from
+    if end - i >= 32 {
+        let lut = std.simd.u8x32.from_array(TOK_NIX)
+        let v0f = std.simd.u8x32.splat(15)
+        while end - i >= 32 {
+            let v = std.simd.u8x32.load(d, i)
+            let m = (std.simd.u8x32.swizzle(lut, v & v0f) == v).bitmask()
+            if m != 0 { return i + m.to_u64().trailing_zeros() }
+            i += 32
+        }
+    }
+    while i < end {
+        let b = d[i]
+        if TOK_NIX[(b & 15).to_u64()] == b { return i }
+        i += 1
+    }
+    end
+}
 
 @inline priv fn Lexer.of(spec: LangSpec, start: u64, end: u64, mode: ChunkEnd) -> Lexer {
     let line_lead: u8 = line_lead(spec.line)
@@ -1743,12 +1851,18 @@ priv enum Stops { Quotes, QuotesEsc, Ticks, Lua, Markup, Opener, OpenerDoubleEsc
     let quotes: bool = has_flag(spec, F_SQ | F_CHAR)
     let stops: Stops = if has_flag(spec, F_LUA_LONG) { Stops.Lua }
         else if has_flag(spec, F_MARKUP) { Stops.Markup }
+        else if has_flag(spec, F_NIX_STR) { .Nix }
         else if open != 0u8 && open != lead { if quotes { Stops.Opener } else { Stops.OpenerDoubleEsc } }
         else if has_flag(spec, F_BT) { Stops.Ticks }
         else if quotes { if has_flag(spec, F_CODE_ESC) { Stops.QuotesEsc } else { Stops.Quotes } }
         else if has_flag(spec, F_DQ) { Stops.Double }
         else { Stops.Lead }
     Lexer { spec, start, end, partial: mode is ChunkEnd.Partial, line_lead, open, close, lead, stops }
+}
+
+/// Whether the spec has no comment syntax at all, including column-zero Ruby `=begin`..`=end`.
+@inline(always) priv fn Lexer.is_plain(lx: Lexer) -> bool {
+    lx.lead == 0 && !has_flag(lx.spec, F_RUBY_DOC)
 }
 
 /// Whether a delimiter that starts at `at` and may still be incomplete at the chunk end waits for
@@ -1777,6 +1891,7 @@ priv enum Stops { Quotes, QuotesEsc, Ticks, Lua, Markup, Opener, OpenerDoubleEsc
             else if is_in_cdata(markup) { find_nn1(d, from, end, ']') }
             else if is_in_raw_comment(markup) { find_nn2(d, from, end, '-', '<') }
             else { find_nn1(d, from, end, '<') },
+        .Nix => find_nix_token(d, from, end),
         Stops.Opener => find_nn4(d, from, end, c, lx.open, 34u8, 39u8),
         Stops.OpenerDoubleEsc => find_nn4(d, from, end, c, lx.open, 34u8, 92u8),
         Stops.Double => find_nn2(d, from, end, c, 34u8),
@@ -1835,6 +1950,41 @@ struct Cursor {
     Step.Go
 }
 
+/// Updates the 3-state splice tail (`0` none, `1` `\`, `2` `\<CR>`) across `d[from..to]`.
+@inline @overflow(wrap)
+priv fn splice_tail(d: [u8], from: u64, to: u64, prev: u8) -> u8
+    requires from <= to && to <= d.len() {
+    if to == from { return prev }
+    let last = d[to - 1]
+    if last == '\\' { return 1 }
+    if last == '\r' {
+        let after_bs = if to - from == 1 { prev == 1 } else { d[to - 2] == '\\' }
+        if after_bs { return 2 }
+    }
+    0
+}
+
+@inline priv fn splice_phase(tail: u8) -> Phase {
+    if tail == 1 { .LineCommentEsc } else if tail == 2 { .LineCommentEscCr } else { .LineComment }
+}
+
+/// Scans one physical line of an `F_LINE_SPLICE` line comment from `from`, staying in the comment
+/// across `\<LF>` and `\<CR><LF>` (ISO C phase 2: last byte only, ignoring `\` parity).
+@inline @overflow(wrap)
+priv fn Cursor.close_spliced_comment(
+    mut k: Cursor, d: [u8], from: u64, end: u64, prev: u8,
+) -> Step requires from <= end && end <= d.len() {
+    if k.line is .Start { k.line = .Blank }
+    let nl = find_nl_or_nul(d, from, end)
+    if (k.line is .Blank) && nl > from && has_non_ws(d, from, nl) { k.line = .Comment }
+    let tail = splice_tail(d, from, nl, prev)
+    if nl >= end { k.phase = splice_phase(tail); k.i = end; return .Go }
+    if d[nl] == 0 { return .Binary }
+    k.phase = if tail != 0 { .LineComment } else { .Code }
+    k.newline(nl)
+    .Go
+}
+
 /// Opens a block comment at `at`, where `d[at]` is the block opener's lead byte.
 @inline @overflow(wrap) priv fn Cursor.open_block(mut k: Cursor, d: [u8], lx: Lexer, at: u64) -> Step {
     if need_defer(lx.partial, at, lx.start, lx.end, min_open_need(lx.spec.block)) { k.i = at; return Step.Stop }
@@ -1860,6 +2010,9 @@ struct Cursor {
     }
     if !(word_ok && at_line(d, at, lx.end, lx.spec.line)) { return Step.Pass }
     k.line = mark_comment(k.line)
+    if has_flag(lx.spec, F_LINE_SPLICE) {
+        return k.close_spliced_comment(d, at + 1, lx.end, 0)
+    }
     k.close_line(d, lx.end, find_nl_or_nul(d, at + 1u64, lx.end), Phase.LineComment)
 }
 
@@ -2013,7 +2166,7 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
             ('"', !has_flag(lx.spec, F_DQ_RAW), false, has_flag(lx.spec, F_STR_NO_NL)),
         StrMode.Single => (39u8, !has_flag(lx.spec, F_SQ_RAW), false, has_flag(lx.spec, F_STR_NO_NL)),
         StrMode.Backtick => (96u8, !has_flag(lx.spec, F_BT_RAW), false, false),
-        StrMode.TripleDouble => (34u8, !has_flag(lx.spec, F_DQ_RAW), true, false),
+        .TripleDouble => ('"', !has_flag(lx.spec, F_DQ_RAW | F_TRIPLE_RAW), true, false),
         StrMode.TripleSingle => (39u8, !has_flag(lx.spec, F_SQ_RAW), true, false),
         StrMode.CppRaw => (41u8, false, false, false),
         StrMode.LuaLong => (93u8, false, false, false),
@@ -2021,7 +2174,8 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
     }
     let tmpl = (mode is .Backtick) && has_flag(lx.spec, F_JS_REGEX)
     let blood_interp = (mode is .Double | .TripleDouble) && has_flag(lx.spec, F_BLOOD_STR)
-    let dollar = tmpl || blood_interp
+    let nix_interp = (mode is .Double) && has_flag(lx.spec, F_NIX_STR)
+    let dollar = tmpl || blood_interp || nix_interp
     let end: u64 = lx.end
     while k.i < end {
         if k.line is LineKind.Start { k.line = LineKind.Blank }
@@ -2057,9 +2211,9 @@ priv fn Cursor.open_double(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, mut st: 
             if hit + 1 >= end { k.i = end; return .Stop }
             let nb = d[hit + 1]
             if nb == 0 { return .Binary }
-            if blood_interp && nb == '$' { k.i = hit + 2; continue }
+            if (blood_interp || nix_interp) && nb == '$' { k.i = hit + 2; continue }
             if nb == '{' {
-                let pushed = if blood_interp {
+                let pushed = if blood_interp || nix_interp {
                     push_blood_hole(mut st, if triple { HOLE_TRIPLE } else { HOLE_DOUBLE })
                 } else {
                     rx_push_template(mut st)
@@ -2145,9 +2299,103 @@ priv fn Cursor.in_blood_hole(mut k: Cursor, d: [u8], lx: Lexer, mut st: ScanStat
     .Stop
 }
 
+/// Scans inside a Ruby `=begin`..`=end` embedded documentation block until a column-zero `=end`
+/// line closes it (the entire `=end` line counts as a comment; blank lines count as blank).
+priv fn Cursor.in_ruby_doc(mut k: Cursor, d: [u8], lx: Lexer) -> Step
+    requires lx.end <= d.len() {
+    let end = lx.end
+    let tail: ChunkEnd = if lx.partial { .Partial } else { .Eof }
+    while k.i < end {
+        if (k.line is .Start) && d[k.i] == '=' {
+            match match_ruby_doc_marker(d, k.i, end, b"=end", tail) {
+                .NeedMore => return .Stop,
+                .Matched => {
+                    k.line = .Comment
+                    return k.close_line(d, end, find_nl_or_nul(d, k.i + 4, end), .LineComment)
+                },
+                .NoMatch => {},
+            }
+        }
+        if k.line is .Start { k.line = .Blank }
+        let nl = find_nl_or_nul(d, k.i, end)
+        if (k.line is .Blank) && has_non_ws(d, k.i, nl) { k.line = .Comment }
+        if nl >= end { k.i = end; return .Stop }
+        if d[nl] == 0 { return .Binary }
+        k.newline(nl)
+    }
+    .Stop
+}
+
+/// Scans inside a Nix `''...''` indented string. `\` is literal; `'''`, `''$`, and `''\` + byte
+/// escape content without closing, `${` enters a code hole, and any other `''` closes.
+priv fn Cursor.in_nix_indent(mut k: Cursor, d: [u8], lx: Lexer, mut st: ScanState) -> Step
+    requires lx.end <= d.len() {
+    let end = lx.end
+    while k.i < end {
+        if k.line is .Start { k.line = .Blank }
+        let hit = find_nn2(d, k.i, end, '\'', '$')
+        if !(k.line is .Code) && has_non_ws(d, k.i, hit) { k.line = .Code }
+        if hit >= end { k.i = end; return .Stop }
+        let hb = d[hit]
+        if hb == 0 { return .Binary }
+        if hb == '\n' { k.newline(hit); continue }
+        if hb == '$' {
+            if need_defer(lx.partial, hit, lx.start, end, 2) { k.i = hit; return .Stop }
+            k.line = .Code
+            if hit + 1 >= end { k.i = end; return .Stop }
+            let nb = d[hit + 1]
+            if nb == 0 { return .Binary }
+            if nb == '$' { k.i = hit + 2; continue }
+            if nb == '{' && push_blood_hole(mut st, HOLE_NIX_INDENT) {
+                k.phase = .Code
+                k.i = hit + 2
+                k.seg_lo = k.i
+                return .Go
+            }
+            k.i = hit + (if nb == '{' { 2 } else { 1 })
+            continue
+        }
+        if need_defer(lx.partial, hit, lx.start, end, 2) { k.i = hit; return .Stop }
+        k.line = .Code
+        if hit + 1 >= end { k.i = end; return .Stop }
+        if d[hit + 1] != '\'' { k.i = hit + 1; continue }
+        if need_defer(lx.partial, hit, lx.start, end, 3) { k.i = hit; return .Stop }
+        if hit + 2 < end {
+            let b2 = d[hit + 2]
+            if b2 == '\'' || b2 == '$' { k.i = hit + 3; continue }
+            if b2 == '\\' {
+                if need_defer(lx.partial, hit, lx.start, end, 4) { k.i = hit; return .Stop }
+                if hit + 3 >= end { k.i = end; return .Stop }
+                let b3 = d[hit + 3]
+                if b3 == 0 { return .Binary }
+                if b3 == '\n' { k.newline(hit + 3) } else { k.i = hit + 4 }
+                continue
+            }
+        }
+        k.phase = .Code
+        k.i = hit + 2
+        k.seg_lo = k.i
+        return .Go
+    }
+    .Stop
+}
+
 /// Starts a line in code: skips leading whitespace, counts a blank line, and opens a comment that
 /// begins the line. `Pass` marks the line as code for `in_code` to scan from its first token.
 @inline @overflow(wrap) priv fn Cursor.line_start(mut k: Cursor, d: [u8], lx: Lexer) -> Step {
+    if has_flag(lx.spec, F_RUBY_DOC) && d[k.i] == '=' {
+        let tail: ChunkEnd = if lx.partial { .Partial } else { .Eof }
+        match match_ruby_doc_marker(d, k.i, lx.end, b"=begin", tail) {
+            .NeedMore => return .Stop,
+            .Matched => {
+                k.line = .Comment
+                k.phase = .RubyDoc
+                k.i += 6
+                return .Go
+            },
+            .NoMatch => {},
+        }
+    }
     k.line = LineKind.Blank
     let ws_start: u64 = k.i
     k.i = skip_ws(d, k.i, lx.end)
@@ -2157,7 +2405,7 @@ priv fn Cursor.in_blood_hole(mut k: Cursor, d: [u8], lx: Lexer, mut st: ScanStat
     let b: u8 = d[i]
     if b == '\n' { k.newline(i); return Step.Go }
     if b == 0u8 { return Step.Binary }
-    if lx.lead == 0u8 {
+    if lx.is_plain() {
         k.line = LineKind.Code
         return k.close_line(d, lx.end, find_nl_or_nul(d, i + 1u64, lx.end), Phase.Code)
     }
@@ -2309,7 +2557,7 @@ priv fn Cursor.step_markup(mut k: Cursor, d: [u8], lx: Lexer, hit: u64, b: u8) -
 @inline @overflow(wrap) priv fn Cursor.in_code(mut k: Cursor, d: [u8], lx: Lexer, mut st: ScanState) -> Step {
     let i: u64 = k.i
     let end: u64 = lx.end
-    if lx.lead == 0u8 {
+    if lx.is_plain() {
         let nl: u64 = find_nl_or_nul(d, i, end)
         if !(k.line is LineKind.Code) && has_non_ws(d, i, nl) { k.line = LineKind.Code }
         return k.close_line(d, end, nl, Phase.Code)
@@ -2330,6 +2578,15 @@ priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, 
     if !(k.line is LineKind.Code) && hit > i && has_non_ws(d, i, hit) { k.line = LineKind.Code }
     let b: u8 = d[hit]
     if b == 0u8 { return Step.Binary }
+    let is_nix = has_flag(lx.spec, F_NIX_STR)
+    if is_nix {
+        st.ident_len = if is_nix_tok_byte(b) {
+            nix_ident_after(d, k.seg_lo, hit, st.ident_len)
+        } else {
+            NIX_TOK_NONE
+        }
+        k.seg_lo = hit
+    }
     let is_yaml: bool = has_flag(lx.spec, F_QUOTE_YAML)
     if b == '\n' {
         k.newline(hit)
@@ -2347,7 +2604,10 @@ priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, 
     }
     if b == lx.open && (k.markup is MarkupState.Text) {
         let s: Step = k.open_block(d, lx, hit)
-        if !(s is Step.Pass) { return s }
+        if !(s is Step.Pass) {
+            if is_nix && (s is .Go) { st.ident_len = NIX_TOK_NONE }
+            return s
+        }
     }
     if has_flag(lx.spec, F_MARKUP) {
         let s: Step = k.step_markup(d, lx, hit, b)
@@ -2407,6 +2667,40 @@ priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, 
         if is_yaml && !(k.yaml_node is YamlNode.Prop) { k.yaml_node = YamlNode.Plain }
         k.line = LineKind.Code; k.i = hit + 1u64; return Step.Go
     }
+    if b == '\'' && is_nix {
+        let tok = st.ident_len
+        if tok != NIX_TOK_IDENT {
+            if need_defer(lx.partial, hit, lx.start, end, 2) {
+                st.ident_len = NIX_TOK_NONE
+                k.i = hit
+                return .Stop
+            }
+            if hit + 1 < end && d[hit + 1] == '\'' {
+                st.ident_len = NIX_TOK_NONE
+                k.line = .Code
+                k.phase = .Str { mode: .NixIndent }
+                k.i = hit + 2
+                k.seg_lo = k.i
+                return .Go
+            }
+        }
+        st.ident_len = nix_ident_step(tok, '\'')
+        k.line = .Code
+        k.i = hit + 1
+        k.seg_lo = k.i
+        return .Go
+    }
+    if (b == '{' || b == '}') && is_nix && has_blood_hole(st) {
+        k.line = .Code
+        k.i = hit + 1
+        k.seg_lo = k.i
+        if b == '{' {
+            let _ = push_blood_hole(mut st, HOLE_BRACE)
+        } else if pop_blood_hole(mut st) is .Some(mode) {
+            k.phase = .Str { mode }
+        }
+        return .Go
+    }
     if b == '\'' && has_flag(lx.spec, F_CHAR) {
         if need_defer(lx.partial, hit, lx.start, end, 13u64) { k.i = hit; return Step.Stop }
         k.line = LineKind.Code; k.i = skip_char(d, hit, end); k.seg_lo = k.i
@@ -2416,6 +2710,10 @@ priv fn Cursor.in_code_hit(mut k: Cursor, d: [u8], lx: Lexer, i: u64, hit: u64, 
     if is_yaml && !(k.yaml_node is YamlNode.Prop) { k.yaml_node = YamlNode.Plain }
     if b == 96u8 && has_flag(lx.spec, F_BT) { k.phase = Phase.Str { mode: StrMode.Backtick } }
     k.i = hit + 1u64
+    if is_nix {
+        st.ident_len = nix_ident_step(st.ident_len, b)
+        k.seg_lo = k.i
+    }
     Step.Go
 }
 
@@ -2598,6 +2896,7 @@ priv fn Cursor.scan_code_fast(
     let (has_char, has_bt, sq_esc, bt_esc): (bool, bool, bool, bool) = ((flags & F_CHAR) != 0u32, (flags & F_BT) != 0u32, (flags & F_SQ_RAW) == 0u32, (flags & F_BT_RAW) == 0u32)
     let (has_raw_h, has_triple, has_nest): (bool, bool, bool) = ((flags & F_RAW_H) != 0u32, (flags & F_TRIPLE) != 0u32, (flags & F_NEST) != 0u32)
     let has_blood = (flags & F_BLOOD_STR) != 0
+    let has_splice = (flags & F_LINE_SPLICE) != 0
     let raw_kind: RawPrefix = if has_blood { .Blood } else { .Rust }
     let (t, ret, next_phase, next_rh): (Tallies, Step, Phase, u32) = (Tallies.of(k), Step.Pass, Phase.Code, k.raw_hashes)
     while i <= lim {
@@ -2662,13 +2961,27 @@ priv fn Cursor.scan_code_fast(
                     if rn != 0u64 {
                         if t.line == 3u8 { t.code = t.code + 1u64 } else { t.comments = t.comments + 1u64 }
                         pos = after + rn.trailing_zeros() + 1u64; t.line = 0u8; t.line_lo = i + pos; t.seg_lo = t.line_lo; t.prev = ' '
+                        if has_splice && splice_tail(d, hit + 1, t.line_lo - 1, 0) != 0 {
+                            i = t.line_lo; next_phase = .LineComment; ret = .Go; stop = true; break
+                        }
                         rem = if pos < 64u64 { m_tok & (~0u64 << pos) } else { 0u64 }; continue
                     }
                     let nl: u64 = find_nl_or_nul(d, i + 64u64, end)
-                    if nl >= end { if t.line < 2u8 { t.line = 2u8 }; i = end; next_phase = Phase.LineComment; ret = Step.Go; stop = true; break }
+                    if nl >= end {
+                        if t.line < 2 { t.line = 2 }
+                        i = end
+                        next_phase = if has_splice {
+                            splice_phase(splice_tail(d, hit + 1, end, 0))
+                        } else { .LineComment }
+                        ret = .Go; stop = true; break
+                    }
                     if d[nl] == 0u8 { return Step.Binary }
                     if t.line == 3u8 { t.code = t.code + 1u64 } else { t.comments = t.comments + 1u64 }
-                    t.line = 0u8; i = nl + 1u64; t.line_lo = i; t.seg_lo = i; t.prev = ' '; jumped = true; break
+                    t.line = 0; i = nl + 1; t.line_lo = i; t.seg_lo = i; t.prev = ' '
+                    if has_splice && splice_tail(d, hit + 1, nl, 0) != 0 {
+                        next_phase = .LineComment; ret = .Go; stop = true; break
+                    }
+                    jumped = true; break
                 }
                 t.line = 3u8; pos = tz + 1u64; rem = rem & (rem - 1u64); continue
             }
@@ -3026,9 +3339,11 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
     }
     let is_js_re: bool = has_flag(spec, F_JS_REGEX)
     let is_blood_str = has_flag(spec, F_BLOOD_STR)
-    let is_plain: bool = lx.lead == 0u8
+    let is_nix_str = has_flag(spec, F_NIX_STR)
+    let is_plain = lx.is_plain()
     let is_yaml_fast: bool = has_flag(spec, F_QUOTE_YAML)
     let is_fast_code: bool = !is_plain && !is_yaml_fast && !is_js_re
+        && !is_nix_str && !has_flag(spec, F_RUBY_DOC)
         && !(lx.stops is Stops.Markup) && !(lx.stops is Stops.Lua)
     let is_markup_fast: bool = (lx.stops is Stops.Markup) && (spec.block is BlockStyle.Html)
         && has_flag(spec, F_DQ) && has_flag(spec, F_SQ)
@@ -3045,6 +3360,7 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
     }
     let blk_slash: bool = spec.block is BlockStyle.SlashStar
     let blk_nest: bool = has_flag(spec, F_NEST)
+    let is_line_splice = has_flag(spec, F_LINE_SPLICE)
     while k.i < end {
         let phase: Phase = k.phase
         let step: Step = if phase is Phase.Code {
@@ -3066,14 +3382,23 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
                     Step.Pass
                 }
                 if fs is Step.Pass && k.i < end {
-                    let s: Step = if k.line is LineKind.Start { k.line_start(d, lx) } else { Step.Pass }
+                    let s: Step = if k.line is LineKind.Start {
+                        if is_nix_str { st.ident_len = NIX_TOK_NONE }
+                        k.line_start(d, lx)
+                    } else { Step.Pass }
                     if s is Step.Pass { k.in_code(d, lx, mut st) } else { s }
                 } else {
                     fs
                 }
             }
         } else if phase is Phase.Str { mode: smode } {
-            k.in_string(d, lx, smode, mut st)
+            if smode is .NixIndent {
+                k.in_nix_indent(d, lx, mut st)
+            } else {
+                k.in_string(d, lx, smode, mut st)
+            }
+        } else if phase is .RubyDoc {
+            k.in_ruby_doc(d, lx)
         } else if phase is Phase.Block { depth } {
             if blk_slash && k.i + 64u64 <= end {
                 let bs: Step = k.scan_block_fast(d, end, blk_nest, depth)
@@ -3104,6 +3429,13 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
                 k.seg_lo = k.i
             }
             Step.Go
+        } else if is_line_splice {
+            let prev: u8 = match phase {
+                .LineCommentEsc => 1,
+                .LineCommentEscCr => 2,
+                _ => 0,
+            }
+            k.close_spliced_comment(d, k.i, end, prev)
         } else {
             k.close_line(d, end, find_nl_or_nul(d, k.i, end), Phase.LineComment)
         }
@@ -3117,11 +3449,17 @@ priv fn scan_chunk(d: [u8], start: u64, end: u64, spec: LangSpec, mut st: ScanSt
             } else if k.i > start {
                 save_ident_tail(d, start, k.line_lo, k.i, mut st)
             }
+        } else if is_nix_str {
+            if !(k.phase is .Code) || (k.line is .Start) {
+                st.ident_len = NIX_TOK_NONE
+            } else if k.i > k.seg_lo {
+                st.ident_len = nix_ident_after(d, k.seg_lo, k.i, st.ident_len)
+            }
         }
         if !(k.line is LineKind.Start) && k.i > start { k.prev = d[k.i - 1u64] }
     } else {
         st.ident_len = 0u8
-        if is_js_re || is_yaml_fast || is_blood_str { st.aux = .None }
+        if is_js_re || is_yaml_fast || is_blood_str || is_nix_str { st.aux = .None }
         if !(k.line is LineKind.Start) { k.tally(); k.phase = Phase.Code; k.prev = ' ' }
         k.markup = .Text
         k.yaml_node = .LineStart

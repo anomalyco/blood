@@ -77,10 +77,13 @@ engine on the highlighting path.
 and narrows the output to changed regions plus `--diff-context` lines (default `2`), marking
 added, modified and removed lines in the gutter when decorations and the `changes` style component
 are active (hidden by `--decorations=never`, non-TTY stdout under `auto`, or a style via
-`--style`/`-n`/`-p`/`BAT_STYLE` that omits `changes`). Tracked files whose working-tree file or
+`--style`/`-n`/`-p`/`BAT_STYLE` that omits `changes`). Repository discovery starts from each file's parent directory and ignores inherited `GIT_DIR`,
+`GIT_INDEX_FILE`, and `GIT_WORK_TREE` environment variables. Tracked files whose working-tree file or
 uncompressed indexed blob (including packed delta bases and intermediates) exceeds 4 MiB
-(`GIT_DIFF_LIMIT`) skip gutter markers even for small edits; Git LFS pointer probes in `pkg/git`
-are capped at 1 MiB of uncompressed object/delta data, and loose-object compressed reads remain
+(`GIT_DIFF_LIMIT`) skip gutter markers and, under `-d` / `--diff`, produce no output while exiting 0
+even for small edits; Git LFS pointer probes in `pkg/git` are capped at 1 MiB of uncompressed
+object/delta data (falling back to raw blob comparison when exceeded), and loose-object compressed
+reads remain
 capped by `pkg/git`'s 64 MiB limit while inflated output is capped at 4 MiB plus 64 bytes for the
 header. For non-binary, LF-only indexed text without bare CR, `bbat` ignores CRLF-vs-LF line
 endings in the gutter when the working-tree copy has no bare CR (so CRLF checkouts via repo/global

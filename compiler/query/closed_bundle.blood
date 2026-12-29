@@ -340,18 +340,29 @@ fn is_guarded_park_timeout_edge(parent: blood.link.UnitId, child: blood.Hash, no
 /// `sem_park_once -> std.rt.park_point` edge is likewise skipped without marking `park_point`
 /// visited.
 ///
+/// `required_vm` holds units that must stay on the VM (e.g. trusted `std.tasks.SimClock` fiber
+/// ops); reaching one keeps `uses_fibers: true` even when `ccall` or a native-task symbol blocks.
 /// An absent `root` fails closed with `VmCaseFlags {}`; a dangling non-runtime `child` absent from
 /// `nodes` clears `vm_safe` while leaving `uses_fibers` parity with `fiber_case`.
-pub fn vm_case_flags(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>, host_runtime: Set<blood.Hash>) -> VmCaseFlags {
+pub fn vm_case_flags(
+    root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>,
+    host_runtime: Set<blood.Hash>, required_vm: Set<blood.Hash> = Set.new(),
+) -> VmCaseFlags {
     let _ = nodes.get_view(root) ?? return VmCaseFlags {}
     let seen = Set.new<blood.Hash>()
     let work: Vec<blood.Hash> = [root]
     let fibers = false
     let saw_host = host_runtime.contains(root)
+    let saw_required = false
+    let blocked = false
     loop {
         let hash = work.pop() ?? break
         if !seen.insert(hash) { continue }
         let .Some(node) = nodes.get_view(hash) else { saw_host = true; continue }
+        if required_vm.contains(hash) {
+            saw_required = true
+            if blocked { return VmCaseFlags { uses_fibers: true, vm_safe: false } }
+        }
         if node.id is .Symbol { sym } {
             // Only skip the VM-safe runtime boundaries here: `rt_alloc`/`rt_free` are intercepted
             // in `vm_fibers`, `pool_block_hint` returns when idle, `lockdep_dispatch` and
@@ -363,20 +374,31 @@ pub fn vm_case_flags(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtim
             // buffer drop. `str_with_capacity` and `str_reserve` stay
             // conservatively `vm_safe: false` in `RT_PROCESS_BOUNDARIES` (this symbol-only walk has
             // no ABI proof; `linked_vm_flags_many` adds `UNIT_FLAG_VM_STRING_ALLOC` units to `runtime`).
+            // `std.rt.diag_write` is likewise ABI-verified and inserted into `runtime` by
+            // `linked_vm_flags_many`.
             // Fiber-only boundaries still stop traversal for `fiber_case` parity but clear `vm_safe`
             // when reached.
             if is_vm_safe_boundary(sym) || sym == RUNNER_FIBERS_ACTIVE_SYM { continue }
             if is_fiber_only_boundary(sym) { saw_host = true; continue }
-            if runner_sym_in_6(RUNNER_NATIVE_TASK_SYMS, sym) { return VmCaseFlags {} }
+            if runner_sym_in_6(RUNNER_NATIVE_TASK_SYMS, sym) {
+                if required_vm.is_empty() { return VmCaseFlags {} }
+                if saw_required { return VmCaseFlags { uses_fibers: true, vm_safe: false } }
+                blocked = true
+            }
             if fiber_hook(node.id) { fibers = true }
         }
-        if node.ccall { return VmCaseFlags {} }
+        if node.ccall {
+            if required_vm.is_empty() { return VmCaseFlags {} }
+            if saw_required { return VmCaseFlags { uses_fibers: true, vm_safe: false } }
+            blocked = true
+        }
         for child in node.callees {
             if host_runtime.contains(child) { saw_host = true }
             if !runtime.contains(child) && !is_guarded_park_timeout_edge(node.id, child, nodes) { work.push(child) }
         }
     }
-    VmCaseFlags { uses_fibers: fibers, vm_safe: !saw_host }
+    if blocked { return VmCaseFlags { uses_fibers: saw_required, vm_safe: false } }
+    VmCaseFlags { uses_fibers: fibers || saw_required, vm_safe: !saw_host }
 }
 
 /// Whether a test root reaches a fiber hook on its non-runtime call graph.
@@ -395,6 +417,10 @@ pub enum CloseEntrySeed {
     Tests { lineages: Vec<blood.ingest.Lineage>, run_ids: Vec<blood.Hash>, names: Vec<str> = [] }
     Exports { lineages: Vec<blood.ingest.Lineage>, run_ids: Vec<blood.Hash>, names: Vec<str> = [] }
 }
+/// One finalized unit inside `ClosedBundle`. Close clears `unit.nominals` (collected into
+/// `ClosedBundle.nominal_keys`), `unit.unit.type_args`, and unresolved heap payloads in
+/// `unit.unit.refs` via `clear_closed_unit_refs`; pair any post-close `Unit.hash` with resolved
+/// `unit.refs` rather than treating it as standalone instance identity.
 pub struct FinalUnit {
     id: blood.link.UnitId
     content: blood.Hash
@@ -604,7 +630,7 @@ priv fn finish_unit_ids(units: [blood.link.LinkUnit], parallel_min: u64) -> Vec<
 }
 
 /// Whether `finish_collect_nominals` also computes each unit's `close_nominal_keys_digest` before
-/// `finish_clear_unit_nominals` drops the per-unit `LinkUnit.nominals` vectors.
+/// `finish_clear_unit_payloads` drops the per-unit `LinkUnit.nominals` vectors.
 @derive(Copy, Eq)
 priv enum NominalDigestMode {
     Skip
@@ -686,21 +712,76 @@ priv fn finish_collect_nominals(
     out_digests
 }
 
-/// Drop every unit's `LinkUnit.nominals` once `finish_collect_nominals` has extracted the unique
-/// program-wide keys (and optional per-unit snapshot digests), freeing them across `PoolTasks` from
-/// `parallel_min` instead of serially during shard planning.
-priv fn finish_clear_unit_nominals(mut units: Vec<FinalUnit>, parallel_min: u64) {
+/// Whether `uref` still carries any unresolved heap payload dropped by `clear_closed_unit_refs`
+/// (and therefore encoded via `CLOSE_UREF_FULL` rather than a compact tag in `FinalUnitWire`).
+@inline
+priv fn close_unit_ref_has_payload(uref: blood.UnitRef) -> bool {
+    match uref {
+        .Slot { slot, type_args, evidence } =>
+            !slot.slots.is_empty() || !type_args.is_empty() || !evidence.is_empty()
+        .Member { type_args, evidence, .. } =>
+            !type_args.is_empty() || !evidence.is_empty()
+        .Impl { slot, type_args, inner } =>
+            !slot.slots.is_empty() || !type_args.is_empty() || !inner.is_empty()
+        .Here | .QuoteDef { .. } | .ResultOf { .. } | .ImplOp { .. }
+        | .Closure { .. } | .CallbackResult { .. } => false
+    }
+}
+
+/// Drop unresolved heap payloads from a closed unit's `Unit.refs` and `Unit.type_args`.
+/// Once `expand_symbol_units` and `instance_scan` have finished, `LinkUnit.refs` carries every
+/// resolved target; later passes read only `UnitRef` variant tags, scalar indices,
+/// `SlotPath.forwarded`, and `CallbackResult.fields`, and `raw_unit_content_digest` omits `refs`
+/// and `type_args`. Post-close `reencode_unit_body` (via `strip_release_dbg_unit`, `known_encode`,
+/// `sink_spec_callee`, and `sink_rewrite_caller`) still feeds the stripped `Unit.refs` and empty
+/// `Unit.type_args` into `solved_hash`, and `dev_verified_unit_digest_into` and
+/// `emit_buf_graph_unit_chunk` still pack `Unit.refs` alongside the resolved ref tables, so a
+/// post-close `Unit.hash` must stay paired with resolved `LinkUnit.refs` rather than serving as
+/// standalone instance identity.
+priv fn clear_closed_unit_refs(mut u: blood.Unit) {
+    u.type_args = []
+    for i in 0..u.refs.len() {
+        if !close_unit_ref_has_payload(u.refs[i]) { continue }
+        let slim: blood.UnitRef = match u.refs[i] {
+            .Slot { slot, .. } => .Slot {
+                slot: blood.SlotPath { slots: [], forwarded: slot.forwarded },
+                type_args: [],
+                evidence: [],
+            }
+            .Member { index, .. } => .Member { index, type_args: [], evidence: [] }
+            .Impl { slot, .. } => .Impl {
+                slot: blood.SlotPath { slots: [], forwarded: slot.forwarded },
+                type_args: [],
+                inner: [],
+            }
+            .Here | .QuoteDef { .. } | .ResultOf { .. } | .ImplOp { .. }
+            | .Closure { .. } | .CallbackResult { .. } => continue
+        }
+        u.refs[i] = move slim
+    }
+}
+
+/// Drop every unit's `LinkUnit.nominals` and unresolved `Unit.refs`/`type_args` payloads once
+/// `expand_symbol_units` and `finish_collect_nominals` have finished, freeing them across
+/// `PoolTasks` from `parallel_min` instead of keeping them in close-cache buckets and emit.
+priv fn finish_clear_unit_payloads(mut units: Vec<FinalUnit>, parallel_min: u64) {
     let n = units.len()
     if n < parallel_min {
-        for i in 0..n { units[i].unit.nominals = [] }
+        for i in 0..n {
+            units[i].unit.nominals = []
+            clear_closed_unit_refs(mut units[i].unit.unit)
+        }
         return
     }
     let all: [FinalUnit] = units.view_of_mut()
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let width = std.num.max<u64>(1, std.tasks.Tasks.width())
         let chunk = std.num.max<u64>(1, (n + width - 1) / width)
-        std.tasks.par_for_chunks_mut<FinalUnit>(mut all, chunk, |_c: u64, mut part: [FinalUnit]| -> () {
-            for fu in mut part { fu.unit.nominals = [] }
+        std.tasks.par_for_chunks_mut<FinalUnit>(mut all, chunk, { _c: u64, mut part: [FinalUnit] =>
+            for fu in mut part {
+                fu.unit.nominals = []
+                clear_closed_unit_refs(mut fu.unit.unit)
+            }
         })
     }
 }
@@ -746,35 +827,6 @@ priv fn finish_prepend_dispatch(run_ids: Vec<blood.Hash>, mut units: Vec<blood.l
     all.defs.push(d_hash); all.lineages.push(blood.DefSubject.Instance { id: d_hash }); all.push_sig(blood.link.dispatch_sig(d_hash, blood.link.dispatch_words(cases))); all.edges.push([])
 }
 
-/// Reports whether enum `n` has a variant field pointing to a boxed recursive cycle (`Enum`
-/// matching `id` or in `group`, or `Struct` in `group`); non-enums return `Some(false)`.
-/// Returns `None` when `n` carries an out-of-bounds type or nominal index so callers fail closed.
-priv fn finish_nom_has_cells(n: blood.link.NominalLayout) -> Option<bool> {
-    let blood.link.NominalLayout.Enum { id, variants, group, types, defs } = n else { return Option<bool>.Some(false) }
-    for v in variants {
-        let found = for f in v.fields {
-            if f.ty.to_u64() >= types.len() { break Option<bool>.None }
-            let hit = match types[f.ty.to_u64()] {
-                compiler.BirTypeNode.Enum { def } => {
-                    if def.to_u64() >= defs.len() { break Option<bool>.None }
-                    defs[def.to_u64()] == id || group.contains(defs[def.to_u64()])
-                }
-                compiler.BirTypeNode.Struct { def } => {
-                    if def.to_u64() >= defs.len() { break Option<bool>.None }
-                    group.contains(defs[def.to_u64()])
-                }
-                _ => false
-            }
-            if hit { break Option<bool>.Some(true) }
-        } else { Option<bool>.Some(false) }
-        match found {
-            Option.None => return Option<bool>.None
-            Option.Some(true) => return Option<bool>.Some(true)
-            Option.Some(false) => ()
-        }
-    }
-    Option<bool>.Some(false)
-}
 
 /// What a fault calls a unit: its source name, else its short content hash (`#1a2b3c4d`), which
 /// `blood show` reads; never the hash's first word in decimal.
@@ -849,7 +901,7 @@ priv fn finish_scan_unit_types(units: [FinalUnit], indices: [u64], nominals: Map
             if (found & buf_flush) != buf_flush && t is compiler.BirTypeNode.Enum { def } && def.to_u64() < cu.unit.refs.len() &&
                 cu.unit.refs[def.to_u64()] is Option.Some(h) &&
                 nominals.get_view(blood.link.layout_id_content(h)) is Option.Some(nom) {
-                match finish_nom_has_cells(nom) {
+                match blood.link.nominal_has_rec_cells(nom) {
                     Option.Some(true) => { found = found | buf_flush }
                     Option.Some(false) => ()
                     Option.None => { bad = idx; return Option<u64>.None }
@@ -1066,7 +1118,7 @@ priv fn finish_closed_program_with_nominal_digests(target: str, entry_seed: Clos
     }
     let nom_keys: Vec<blood.link.CanonInstKey> = []; let nom_roots: Vec<blood.link.LayoutId> = []; let root_seen = Set.new<blood.link.LayoutId>(); let key_seen = Set.new<blood.link.LayoutId>()
     let nominal_key_digests = finish_collect_nominals(final_units.view_of(), nom_defs, UNIT_DIGEST_PARALLEL_MIN, digest_mode, mut key_seen, mut root_seen, mut nom_keys, mut nom_roots)?
-    finish_clear_unit_nominals(mut final_units, UNIT_DIGEST_PARALLEL_MIN)
+    finish_clear_unit_payloads(mut final_units, UNIT_DIGEST_PARALLEL_MIN)
     let unit_nom_count = nom_keys.len()
     let final_consts: Vec<FinalConst> = Vec.with_capacity<FinalConst>(consts.len()); let const_by_id = Map.with_capacity<blood.link.UnitId, u64>(consts.len())
     for c in move consts {

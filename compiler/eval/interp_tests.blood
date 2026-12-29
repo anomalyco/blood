@@ -710,6 +710,99 @@ test "interpreter engine traps a call stack past the frame cap instead of exhaus
     assert try { run(m, 0, [], mut h, Budget { max_steps: 100000 })?; false } catch { Trap { kind, .. } => kind is compiler.BirTrapKind.HostDepthLimit, Gap { .. } => false }
 }
 
+test "wide recursive and oversized root frames trap HostDepthLimit while sequential calls release bytes" {
+    // 16_384 regs is ~1 MiB per frame; 100 steps stays under ~100 MiB even without the cap.
+    let spin = interp_block(0, [compiler.BirOp.Call { dst: 0, callee: 0, args: [] }], interp_ret(0))
+    let m_rec = interp_module([interp_function(0, [spin], Vec.filled(16_384, 0u32), [], [])])
+    let h_rec = heap_new()
+    assert try { let _ = run(m_rec, 0, [], mut h_rec, Budget { max_steps: 100 })?; false } catch { Trap { kind, .. } => kind is .HostDepthLimit, Gap { .. } => false }
+
+    let m_root = interp_module([interp_function(0, [interp_block(0, [], interp_ret(0))], Vec.filled(1_048_576, 0u32), [], [])])
+    let h_root = heap_new()
+    assert try { let _ = run(m_root, 0, [], mut h_root, Budget { max_steps: 10 })?; false } catch { Trap { kind, .. } => kind is .HostDepthLimit, Gap { .. } => false }
+
+    let calls = Vec.filled(80, compiler.BirOp.Call { dst: 0, callee: 1, args: [] })
+    let caller = interp_function(0, [interp_block(0, calls, interp_ret(0))], [0], [], [])
+    let leaf = interp_function(1, [interp_block(0, [interp_u(0, 7)], interp_ret(0))], Vec.filled(16_384, 0u32), [], [])
+    let m_seq = interp_module([caller, leaf])
+    let h_seq = heap_new()
+    assert eval_bits(run(m_seq, 0, [], mut h_seq, Budget { max_steps: 500 })?)? == 7
+}
+
+test "frame byte accounting covers host sizes, unwinds cleanly, bounds pool retention, and tracks fibers" {
+    assert FRAME_REG_BYTES >= std.mem.size_of<u64>() * 2 + std.mem.size_of<RegKind>() + std.mem.size_of<Val>()
+    assert FRAME_SLOT_BYTES >= std.mem.size_of<u64>() + std.mem.size_of<Val>()
+
+    let spin = interp_block(0, [compiler.BirOp.Call { dst: 0, callee: 0, args: [] }], interp_ret(0))
+    let m_rec = interp_module([interp_function(0, [spin], Vec.filled(16_384, 0u32), [], [])])
+    let clk = eval_clock(m_rec, Budget { max_steps: 100 }, .None, Reach {})
+    let h = heap_new()
+    let bc = bc_new(m_rec)
+    let cap = TraceCapture {}
+    let dl = NoDeadline {}
+    assert try { let _ = eval_run_deadline(m_rec, eval_callees(m_rec), 0, [], mut h, meta_hosts_empty(), mut cap, mut bc, mut clk, mut dl)?; false } catch { Trap { kind, .. } => kind is .HostDepthLimit, Gap { .. } => false }
+    assert clk.frame_bytes == 0 && clk.pool_bytes == 0
+
+    let pool: Vec<EvalFrame> = []
+    let huge_fn = interp_function(0, [], Vec.filled(20_000, 0u32), [], []).function
+    let med_fn = interp_function(0, [], Vec.filled(12_000, 0u32), [], []).function
+    let tiny_fn = interp_function(0, [], [0], [], []).function
+    let huge = eval_frame_empty()
+    eval_frame_prep(huge_fn, 0, mut clk, mut huge)
+    eval_frame_retire(mut pool, mut clk, move huge)
+    assert pool.len() == 0 && clk.frame_bytes == 0 && clk.pool_bytes == 0
+    for _i in 0..8 {
+        let fr = eval_frame_empty()
+        eval_frame_prep(med_fn, 0, mut clk, mut fr)
+        eval_frame_retire(mut pool, mut clk, move fr)
+    }
+    assert pool.len() == 5 && clk.pool_bytes <= MAX_FRAME_POOL_BYTES && clk.frame_bytes == 0
+    let reused = eval_spare(mut pool, mut clk)
+    eval_frame_prep(tiny_fn, 0, mut clk, mut reused)
+    assert reused.peak_regs == 1 && clk.frame_bytes == FRAME_REG_BYTES
+    eval_frame_release(mut clk, mut reused)
+    // Sub-floor reuse (33, 33) -> (5, 1) charges full peak, and drops when near MAX_FRAME_BYTES.
+    let sub_fn = interp_function(0, [], Vec.filled(33, 0u32), [interp_slot(i.to_u32(), 0) for i in 0u64..33], []).function
+    let small_fn = interp_function(0, [], Vec.filled(5, 0u32), [interp_slot(0, 0)], []).function
+    let sub = eval_frame_empty()
+    eval_frame_prep(sub_fn, 0, mut clk, mut sub)
+    eval_frame_prep(small_fn, 0, mut clk, mut sub)
+    assert sub.peak_regs == 33 && sub.peak_slots == 33 && clk.frame_bytes == eval_frame_bytes(33, 33)
+    eval_frame_release(mut clk, mut sub)
+    clk.frame_bytes = MAX_FRAME_BYTES - eval_frame_bytes(5, 1)
+    eval_frame_prep(small_fn, 0, mut clk, mut sub)
+    assert sub.peak_regs == 5 && sub.peak_slots == 1 && clk.frame_bytes == MAX_FRAME_BYTES
+    eval_frame_release(mut clk, mut sub)
+    clk.frame_bytes = 0
+    // Orthogonal (8193, 0) -> (1, 4755) checks combined new_peak (3x need), not old peak.
+    let wide_r = interp_function(0, [], Vec.filled(8193, 0u32), [], []).function
+    let wide_s = interp_function(0, [], [0], [interp_slot(i.to_u32(), 0) for i in 0u64..4755], []).function
+    let ortho = eval_frame_empty()
+    eval_frame_prep(wide_r, 0, mut clk, mut ortho)
+    eval_frame_prep(wide_s, 0, mut clk, mut ortho)
+    assert ortho.peak_regs == 1 && ortho.peak_slots == 4755 && clk.frame_bytes == eval_frame_bytes(1, 4755)
+    eval_frame_release(mut clk, mut ortho)
+    for _i in 0..(MAX_POOL_FRAMES + 10) { eval_frame_retire(mut pool, mut clk, move eval_frame_empty()) }
+    assert pool.len() == MAX_POOL_FRAMES
+
+    let mf = interp_module([
+        interp_function(0, [], [0], [], []),
+        interp_function(1, [], Vec.filled(1024, 0u32), [], []),
+        interp_function(2, [], Vec.filled(1_048_576, 0u32), [], []),
+    ])
+    let fib = fibers_new(mf)
+    let fclk = eval_clock(mf, Budget { max_steps: 100 }, .None, Reach {})
+    let fh = heap_new()
+    let spawner = eval_frame_with([.Unit], [], 0, 0)
+    let _ = fiber_host(mf, mut fib, .Spawn, 0, [.Fn(1)], [], mut spawner, mut fh, mut fclk)?
+    assert fclk.frame_bytes == eval_frame_bytes(1024, 0)
+    assert try { let _ = fiber_host(mf, mut fib, .Spawn, 0, [.Fn(2)], [], mut spawner, mut fh, mut fclk)?; false } catch { Trap { kind, .. } => kind is .HostDepthLimit, Gap { .. } => false }
+    assert fclk.frame_bytes == eval_frame_bytes(1024, 0)
+    fib.cur = 1
+    fiber_finish(mf, mut fib, eval_frame_empty(), mut fh, mut fclk)?
+    assert fclk.frame_bytes == 0
+}
+
 /// A write through an index is the cheapest-looking op and the one a `const` loop fills the host
 /// heap with: `arr[i] = v` keeps the version it wrote (`Diff`) beside a fresh one (`Prefix`), so it
 /// spends a block version and its bytes like a growing push. Before that arm it spent nothing, so

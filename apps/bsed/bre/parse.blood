@@ -83,6 +83,79 @@ priv fn gnu_escape(raw: [u8], i: u64, escaped_lf: EscapedLf) -> SedEscape fails 
     r
 }
 
+@derive(Copy)
+priv enum RegexNormState { Outside, BracketStart, BracketBody, BracketElem { kind: u8 } }
+
+priv fn push_norm_escape(
+    mut out: Vec<u8>, raw: [u8], i: u64, state: RegexNormState,
+) -> u64 fails { SedError } {
+    let in_bracket = !(state is .Outside)
+    if i + 1 < raw.len() {
+        let c = raw[i + 1]
+        if c == '\\' { out.push_bytes(b"\\\\"); return i + 2 }
+        if !in_bracket && c == '\n' { out.push('\n'); return i + 2 }
+        let esc = gnu_escape(raw, i + 1, if in_bracket { .Reject } else { .Allow })?
+        if esc.found { out.push(esc.val); return esc.next }
+        if c == 'x' || c == 'd' || c == 'o' { out.push(c); return i + 2 }
+        if c == 'c' && i + 2 == raw.len() { out.push('\\'); return i + 2 }
+        if !in_bracket { out.push_bytes(raw[i..i + 2]); return i + 2 }
+    }
+    out.push('\\')
+    i + 1
+}
+
+/// Expand GNU one-byte escapes once before regex compilation so bytes like `\x2e` and `\x5c` act
+/// as regex syntax without a second escape pass. `\\` stays paired, zero-digit `\x`/`\d`/`\o` drop
+/// their backslash, a trailing `\c` becomes a lone `\`, and outside `[...]` `\<LF>` becomes LF;
+/// `flags.posix` keeps `[...]` raw.
+priv fn normalize_regex_escapes(raw: [u8], flags: RegexFlags) -> Vec<u8> fails { SedError } {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let state = RegexNormState.Outside
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        match state {
+            .Outside => {
+                if b == '\\' { i = push_norm_escape(mut out, raw, i, state)?; continue }
+                out.push(b)
+                i += 1
+                if b == '[' {
+                    if i < raw.len() && raw[i] == '^' { out.push('^'); i += 1 }
+                    state = .BracketStart
+                }
+            },
+            .BracketStart | .BracketBody => {
+                let kind = if b == '[' { par_bracket_kind(raw, i) } else { 0 }
+                if kind != 0 {
+                    out.push_bytes(raw[i..i + 2])
+                    i += 2
+                    state = .BracketElem { kind }
+                } else if b == '\\' && !flags.posix {
+                    i = push_norm_escape(mut out, raw, i, state)?
+                    state = .BracketBody
+                } else {
+                    out.push(b)
+                    i += 1
+                    state = if b == ']' && state is .BracketBody { .Outside } else { .BracketBody }
+                }
+            },
+            .BracketElem { kind } => {
+                if b == kind && i + 1 < raw.len() && raw[i + 1] == ']' {
+                    out.push_bytes(raw[i..i + 2])
+                    i += 2
+                    state = .BracketBody
+                } else if b == '\\' && !flags.posix {
+                    i = push_norm_escape(mut out, raw, i, state)?
+                } else {
+                    out.push(b)
+                    i += 1
+                }
+            },
+        }
+    }
+    out
+}
+
 priv fn scan_interval_bound(raw: [u8], mut at: u64) -> Option<u64> {
     let start = at
     let val: u64 = 0
@@ -200,10 +273,9 @@ priv fn posix_fill(name: [u8], mut table: [u8]) -> bool {
     true
 }
 
-/// Read one bracket item at `i`: a single byte (literal, escape, collating element) or a POSIX
-/// class name. Under `flags.posix` every backslash is literal; otherwise it stays literal unless
-/// `gnu_escape` recognizes it.
-priv fn read_class_atom(raw: [u8], i: u64, flags: RegexFlags) -> BreClassAtom fails { SedError } {
+/// Read one bracket item at `i` from a pattern already passed through `normalize_regex_escapes`:
+/// a single literal byte (including `\`), a collating element, or a POSIX class name.
+priv fn read_class_atom(raw: [u8], i: u64) -> BreClassAtom fails { SedError } {
     if i >= raw.len { fail make_error("Unmatched [, [^, [:, [., or [=") }
     let b: u8 = raw[i]
     if b == '[' && i + 1u64 < raw.len {
@@ -221,15 +293,6 @@ priv fn read_class_atom(raw: [u8], i: u64, flags: RegexFlags) -> BreClassAtom fa
             if j != i + 3 { fail make_error("Invalid collation character") }
             return BreClassAtom { ok: true, is_byte: true, val: raw[i + 2], next: j + 2 }
         }
-    }
-    if b == '\\' {
-        if i + 1u64 >= raw.len() { fail make_error("Unmatched [, [^, [:, [., or [=") }
-        if flags.posix { return BreClassAtom { ok: true, is_byte: true, val: '\\', next: i + 1u64 } }
-        let esc: SedEscape = gnu_escape(raw, i + 1u64, .Reject)?
-        if esc.found {
-            return BreClassAtom { ok: true, is_byte: true, val: esc.val, next: esc.next }
-        }
-        return BreClassAtom { ok: true, is_byte: true, val: '\\', next: i + 1u64 }
     }
     BreClassAtom { ok: true, is_byte: true, val: b, next: i + 1u64 }
 }
@@ -262,8 +325,12 @@ priv fn colon_bracket_step_byte(state: ColonBracketState, b: u8) -> ColonBracket
 
 /// Translate one `[...]` at `start` into an ERE class plus its byte table. A `]` in first
 /// position is a member, `-` is literal at either end, a class may not end a range, `[[:name:]]`
-/// passes through for C-locale POSIX classes, `flags.multiline` excludes `\n` from negated
-/// classes, and `flags.posix` keeps backslashes literal.
+/// passes through for C-locale POSIX classes, `flags.icase` folds ASCII range endpoints to
+/// uppercase before checking order (splitting ranges across `a`..`z` so lowercase bytes do not
+/// pull in `A`..`Z`), `flags.multiline` excludes `\n` from negated classes, and backslashes are
+/// already literal after `normalize_regex_escapes`. Note that `table` is not case-mirrored under
+/// `flags.icase` (it reflects the emitted text before `(?i)`), so it is valid for direct byte
+/// matching only when `!flags.icase`.
 priv fn parse_bracket(raw: [u8], start: u64, flags: RegexFlags) -> BreBracket fails { SedError } {
     let i: u64 = start + 1u64
     let neg: bool = false
@@ -290,7 +357,7 @@ priv fn parse_bracket(raw: [u8], start: u64, flags: RegexFlags) -> BreBracket fa
             i = i + 1u64
             break
         }
-        let item: BreClassAtom = read_class_atom(raw, i, flags)?
+        let item: BreClassAtom = read_class_atom(raw, i)?
         if item.is_posix {
             let name: [u8] = raw[item.name_start..item.name_end]
             if !posix_fill(name, mut table) { fail make_error("Invalid character class name") }
@@ -313,10 +380,21 @@ priv fn parse_bracket(raw: [u8], start: u64, flags: RegexFlags) -> BreBracket fa
         let next: u64 = item.next
         let ranged: bool = false
         if next < raw.len && raw[next] == '-' && next + 1u64 < raw.len && raw[next + 1u64] != ']' {
-            let hi_item: BreClassAtom = read_class_atom(raw, next + 1u64, flags)?
+            let hi_item: BreClassAtom = read_class_atom(raw, next + 1u64)?
             if !hi_item.is_byte { fail make_error("Invalid range end") }
             let hi: u8 = hi_item.val
+            if flags.icase {
+                lo = std.text.ascii_upper(lo)
+                hi = std.text.ascii_upper(hi)
+            }
             if lo > hi { fail make_error("Invalid range end") }
+            if flags.icase && lo < 'a' && hi > 'z' {
+                fill_range(mut table, lo, '`')
+                push_class_byte(mut text, lo)
+                text.push_byte('-')
+                push_class_byte(mut text, '`')
+                lo = '{'
+            }
             fill_range(mut table, lo, hi)
             push_class_byte(mut text, lo)
             text.push_byte('-')

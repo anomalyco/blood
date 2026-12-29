@@ -1,0 +1,123 @@
+/// Tests for `compile_objects_backed` publish and concurrent-winner fallback policy
+/// (`compiler/emit/cc/stage.blood`).
+namespace blood.emit;
+
+@derive(Copy)
+priv enum WinnerKind { Object, Remarks, PgoNote }
+
+@derive(Copy)
+priv enum PublishDir { LockReadOnly, KeepWritable }
+
+priv fn write_winner_mock_cc(path: str) needs { std.os.Libc } {
+    // Writes the staged output(s), plants a concurrent-winner destination, and optionally locks
+    // `objs_dir` to 0500 so `compile_objects_backed` hits its rename / PGO-note fallback paths
+    // deterministically without sleeping or racing.
+    let script = std.text.join([
+        "#!/bin/sh",
+        "set -eu",
+        "out=\"\"",
+        "rec=\"\"",
+        "while [ \"$$#\" -gt 0 ]; do",
+        "  case \"$$1\" in",
+        "    -o) out=\"$$2\"; shift 2 ;;",
+        "    -foptimization-record-file=*) rec=\"$${1#*=}\"; shift ;;",
+        "    *) shift ;;",
+        "  esac",
+        "done",
+        "dir=$$(dirname \"$$out\")",
+        "obj=\"$${out%.tmp.*}\"",
+        "printf 'fresh-obj' > \"$$out\"",
+        "if [ -n \"$$rec\" ]; then printf 'fresh-yaml\\n' > \"$$rec\"; fi",
+        "if [ ! -f \"$$dir/.keep-writable\" ]; then",
+        "  printf 'winner-obj' > \"$$obj\"",
+        "  if [ -n \"$$rec\" ]; then printf 'winner-yaml\\n' > \"$$obj.opt.yaml\"; fi",
+        "  chmod 500 \"$$dir\"",
+        "fi",
+        "",
+    ], "\n")
+    let raw = std.bytes.of_str(script)
+    assert emit_replace_file_mode(path, raw.view_of(), 0o700u32) == 0
+}
+
+priv fn run_winner_case(
+    root: str,
+    label: str,
+    kind: WinnerKind,
+    trust: CcTrust,
+    dir_mode: PublishDir = .LockReadOnly,
+) -> (std.Result<CompileObjectsResult, EmitFault>, str, str)
+    needs { std.os.Libc } fails { std.os.Errno, EmitFault }
+{
+    let mock_cc = "$root/mock-cc.sh"
+    let target = blood.drive_core.host_target_triple()
+    let objs = "$root/$label"
+    std.os.mkdir_all(objs)?
+    defer { emit_cc_test_dir_mode(objs, 0o700u32) ?? () }
+    let flags: Vec<str> = if kind is .PgoNote { ["-fprofile-use=$root/fake.profdata"] } else { [] }
+    let cc = CcIdentity {
+        version: "clang version 23.0.0 (mock)",
+        target: target.clone(),
+        flags,
+        trust,
+    }
+    let (plan, bytes_hex) = emit_cc_test_plan(target)
+    let base_cfg = emit_cc_test_cfg(mock_cc, cc)?
+    let cfg = EmitConfig { remarks: kind is .Remarks, ..base_cfg }
+    let key = blood.Hash.of_def(emit_obj_key(cc, bytes_hex))
+    let obj = blob_path(objs, BlobKind.Obj, key)
+    let note_path = blob_path(objs, BlobKind.Pgo, key)
+    if kind is .PgoNote {
+        let stale = emit_pgo_note_seal(PgoNote { obj_key: key, unprofiled_unnamed: 1u64 })
+        assert emit_replace_file_mode(note_path, stale.view_of(), EMIT_LOCAL_BLOB_MODE) == 0
+    }
+    if dir_mode is .KeepWritable {
+        let marker = std.bytes.of_str("1")
+        std.os.replace_file("$objs/.keep-writable", marker.view_of(), .RenameOnly)?
+        let stale_obj = std.bytes.of_str("stale-obj")
+        std.os.replace_file(obj, stale_obj.view_of(), .RenameOnly)?
+    }
+    let res: std.Result<CompileObjectsResult, EmitFault> = try {
+        .Ok(compile_objects_keeping(plan, cfg, objs, false)?)
+    } catch {
+        err => .Err(err)
+    }
+    (res, obj, note_path)
+}
+
+test "compile_objects_backed rejects concurrent-winner fallbacks when CcTrust is Unverified" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.os.Libc } {
+        if blood.drive_core.host_geteuid() == 0u32 { return }
+        let dir = blood.drive_core.scratch_work_dir("emit-stage-unverified-winner")?
+        defer { std.os.remove_all(dir) ?? () }
+        write_winner_mock_cc("$dir/mock-cc.sh")
+
+        // 1. Object rename failure: Verified adopts the winner; Unverified fails closed.
+        let (ov, _, _) = run_winner_case(dir, "obj-v", .Object, .Verified)?
+        assert ov is .Ok(r) && r.compiled == 1u64 && r.reused == 0u64
+        let (ou, obj_u, _) = run_winner_case(dir, "obj-u", .Object, .Unverified)?
+        assert ou is .Err(.Io { op: .Rename, code, path })
+            && code == std.os.EACCES && path.ends_with(obj_u)
+
+        // 2. Remarks `.opt.yaml` rename failure (EACCES, not ENOENT).
+        let (rv, _, _) = run_winner_case(dir, "rem-v", .Remarks, .Verified)?
+        assert rv is .Ok(r) && r.compiled == 1u64 && r.reused == 0u64
+        let (ru, rem_obj, _) = run_winner_case(dir, "rem-u", .Remarks, .Unverified)?
+        assert ru is .Err(.Io { op: .Rename, code, path })
+            && code == std.os.EACCES && path.ends_with("$rem_obj.opt.yaml")
+
+        // 3. Differing PGO note: Verified adopts winner_note; Unverified fails with EEXIST.
+        let (pv, _, _) = run_winner_case(dir, "pgo-v", .PgoNote, .Verified)?
+        assert pv is .Ok(r) && r.compiled == 1u64 && r.pgo.unprofiled_unnamed == 1u64
+        let (pu, _, note_u) = run_winner_case(dir, "pgo-u", .PgoNote, .Unverified)?
+        assert pu is .Err(.Io { op: .Write, code, path })
+            && code == std.os.EEXIST && path == note_u
+
+        // 4. Writable control: Unverified replaces a stale object and differing PGO note.
+        let (pw, obj_w, _) = run_winner_case(dir, "pgo-w", .PgoNote, .Unverified, .KeepWritable)?
+        assert pw is .Ok(r) && r.compiled == 1u64 && r.reused == 0u64
+            && r.pgo.unprofiled_unnamed == 0u64
+        let got = obj_receipt_read_bounded(obj_w, 64u64) ?? []
+        assert got.view_of() == std.bytes.of_str("fresh-obj").view_of()
+    }
+}

@@ -21,7 +21,9 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   (`resolve_global_ignore`). Ignore files strip leading UTF-8 BOMs and stack in precedence tiers
   (`add_tiered` / `add_bytes_tiered`). `GitIgnorePolicy { RepoOnly, Always, ForceRepo, Never }` decides
   whether `.gitignore` waits for a repository (`RepoOnly` is `rg --require-git`, the default;
-  `Always` is `--no-require-git`); callers also choose whether `.git` is entered and whether hidden
+  `Always` is `--no-require-git`; `ForceRepo` honors `.gitignore` including ancestor files when no
+  `.git` exists while still isolating at real `.git` boundaries); callers also choose whether `.git`
+  is entered and whether hidden
   entries are shown.
 - **Every ignore source has its own switch.** `IgnoreOptions` carries `no_ignore_dot`
   (`--no-ignore-dot`: no `.ignore`/`.rgignore`/`.fdignore`), `no_ignore_global`
