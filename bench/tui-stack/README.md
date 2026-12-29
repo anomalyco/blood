@@ -63,7 +63,7 @@ blood build --dev bdev.main -o /tmp/blood-dev
   directories in one pass, then apply `blood-dev`'s shared redaction to remaining text for
   `/home/<user>`, `/Users/<user>`, usernames (`USER`, `LOGNAME`, `SUDO_USER`, `id -un`), and
   case-insensitive hostnames (literal match for full names of 3+ bytes and short names of 4+ bytes,
-  word-bounded for 1-2 byte full and 2-3 byte short names, exempting `localhost` and `localhost.*`,
+  word-bounded for 1-2 byte full and 2-3 byte short names, exempting only exact `localhost`,
   with `uname -n` fallback).
   `blood --version` is read from stdout only
   and parsed strictly (`blood_version`,
