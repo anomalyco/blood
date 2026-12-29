@@ -1,19 +1,15 @@
-/* Minimal C11 memory-BIO shim for pkg/tls/openssl (OpenSSL 3.0+, TLS 1.3 client only).
+/* Minimal C11 memory-BIO shim for pkg/tls/awslc (AWS-LC, TLS 1.3 client only).
  *
  * Isolation and ownership properties:
- * - Suppresses implicit OpenSSL config loading via OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG)
- *   before creating any context (OpenSSL 3.0's SSL_CTX_new_ex otherwise opens OPENSSL_CONF or the
- *   system openssl.cnf on first init). Never calls OPENSSL_init_ssl, OSSL_LIB_CTX_load_config,
- *   SSL_CTX_set_default_verify_paths, or X509_STORE_set_default_paths*.
- * - Creates one OSSL_LIB_CTX per provider context with only the "default" provider loaded, and one
- *   SSL_CTX per connection with an explicit X509_STORE populated solely by add_anchor.
+ * - AWS-LC has no implicit config-file loading (no OPENSSL_CONF / openssl.cnf) and no OSSL_LIB_CTX
+ *   or provider registry. Never calls SSL_CTX_set_default_verify_paths or
+ *   X509_STORE_set_default_paths*.
+ * - Creates one SSL_CTX per connection with an explicit X509_STORE populated solely by add_anchor.
  * - Returns opaque heap pointers owned exclusively by live.blood's mutex-guarded SlotMap, which
  *   enforces handle generations, single-caller exclusion per connection, deferred close, and
  *   context teardown only after every connection and in-flight open finishes.
  * - Never retains borrowed caller slice pointers past return, never prints, and never aborts/exits.
- * - Clears the thread-local OpenSSL error queue on entry and calls ERR_clear_error followed by
- *   OPENSSL_thread_stop_ex on every exit path that touches a non-default OSSL_LIB_CTX so persistent
- *   worker threads may safely outlive a provider scope.
+ * - Clears the thread-local AWS-LC error queue (ERR_clear_error) on entry and every exit path.
  */
 
 #ifndef _POSIX_C_SOURCE
@@ -33,18 +29,18 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/objects.h>
-#include <openssl/opensslv.h>
-#include <openssl/provider.h>
+#include <openssl/base.h>
+#include <openssl/mem.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 #include <openssl/x509v3.h>
 
-#if !defined(OPENSSL_VERSION_NUMBER) || OPENSSL_VERSION_NUMBER < 0x30000000L
-#error "pkg/tls/openssl requires OpenSSL 3.0 or newer"
+#ifndef OPENSSL_IS_AWSLC
+#error "pkg/tls/awslc requires AWS-LC headers"
 #endif
-#ifndef OPENSSL_THREADS
-#error "pkg/tls/openssl requires OpenSSL built with OPENSSL_THREADS"
+#ifdef OPENSSL_NO_THREADS
+#error "pkg/tls/awslc requires AWS-LC built with thread support"
 #endif
 
 enum {
@@ -147,7 +143,7 @@ enum {
 #define MAX_CERT_LIST_BYTES 65536L
 /* Matches pkg/tls X509_MAX_DEPTH = 8 (1 leaf + up to 7 intermediates below the anchor). */
 #define MAX_VERIFY_DEPTH 7
-#define MAX_SIG_SCHEMES 9u
+#define MAX_SIG_SCHEMES 6u
 #define MAX_SIG_ALG_DER_DEPTH 8u
 /* Matches pkg/tls HS_MAX_IDLE = 32 (consecutive zero-data records or messages). */
 #define MAX_IDLE_RECORDS 32u
@@ -156,8 +152,12 @@ static const char TLS13_CIPHERSUITES[] =
     "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
 static const char TLS13_GROUPS[] = "X25519:P-256:P-384";
 /* Matches tls.SIG_CERT_ONLY (RFC 8446 section 4.2.3): offered for certificate signatures only;
- * OpenSSL and map_peer_sig_scheme both reject RSASSA-PKCS1-v1_5 in TLS 1.3 CertificateVerify. */
-static const char CERT_ONLY_SIGALGS[] = ":rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
+ * AWS-LC and map_peer_sig_scheme both reject RSASSA-PKCS1-v1_5 in TLS 1.3 CertificateVerify. */
+static const uint16_t CERT_ONLY_SIGALGS[3] = {
+    SSL_SIGN_RSA_PKCS1_SHA256,
+    SSL_SIGN_RSA_PKCS1_SHA384,
+    SSL_SIGN_RSA_PKCS1_SHA512,
+};
 
 typedef struct {
     uint32_t kind;
@@ -193,12 +193,10 @@ _Static_assert(offsetof(raw_step_out, suite_code) == 32u, "raw_step_out suite_co
 _Static_assert(sizeof(raw_open_out) == 32u, "raw_open_out ABI size");
 
 typedef struct blood_tls_ctx {
-    OSSL_LIB_CTX *libctx;
-    OSSL_PROVIDER *default_prov;
+    uint8_t alive;
 } blood_tls_ctx;
 
 typedef struct blood_tls_conn {
-    OSSL_LIB_CTX *libctx; /* borrowed from owning blood_tls_ctx; outlives this connection */
     SSL_CTX *ssl_ctx;
     SSL *ssl;
     BIO *rbio; /* owned by ssl once SSL_set_bio runs */
@@ -212,17 +210,18 @@ typedef struct blood_tls_conn {
     uint8_t bad_cert_depth;
     uint8_t rx_alert_seen;
     uint8_t rx_alert_code;
-    uint8_t saw_app_data;
+    uint8_t saw_app_header;
+    uint8_t saw_non_app;
     uint8_t saw_rx_record;
+    uint8_t hs_phase;
     uint8_t rx_hs_msgs; /* saturated at MAX_IDLE_RECORDS + 1u */
     uint8_t idle;
     uint8_t peer_closed;
     uint8_t state;
 } blood_tls_conn;
 
-static void leave_libctx(OSSL_LIB_CTX *libctx) {
+static void leave_ssl(void) {
     ERR_clear_error();
-    if (libctx != NULL) OPENSSL_thread_stop_ex(libctx);
 }
 
 static void set_proto_err(raw_error *err, uint32_t rule, uint32_t phase) {
@@ -255,14 +254,6 @@ static void clear_err(raw_error *err) {
 
 static void ctx_destroy(blood_tls_ctx *ctx) {
     if (ctx == NULL) return;
-    /* Stop per-thread state (such as DRBGs) while the provider is still loaded, then again
-     * right before freeing libctx in case unloading touched thread-local state. */
-    leave_libctx(ctx->libctx);
-    if (ctx->default_prov != NULL) (void)OSSL_PROVIDER_unload(ctx->default_prov);
-    if (ctx->libctx != NULL) {
-        leave_libctx(ctx->libctx);
-        OSSL_LIB_CTX_free(ctx->libctx);
-    }
     ERR_clear_error();
     OPENSSL_cleanse(ctx, sizeof(*ctx));
     free(ctx);
@@ -308,37 +299,34 @@ static int alpn_wire_contains(const uint8_t *wire, size_t wire_len,
     return 0;
 }
 
-static const char *sig_code_name(uint16_t code) {
+static int sig_code_supported(uint16_t code) {
     switch (code) {
-        case 0x0403u: return "ecdsa_secp256r1_sha256";
-        case 0x0503u: return "ecdsa_secp384r1_sha384";
-        case 0x0807u: return "ed25519";
-        case 0x0804u: return "rsa_pss_rsae_sha256";
-        case 0x0805u: return "rsa_pss_rsae_sha384";
-        case 0x0806u: return "rsa_pss_rsae_sha512";
-        case 0x0809u: return "rsa_pss_pss_sha256";
-        case 0x080au: return "rsa_pss_pss_sha384";
-        case 0x080bu: return "rsa_pss_pss_sha512";
-        default: return NULL;
+        case SSL_SIGN_ECDSA_SECP256R1_SHA256:
+        case SSL_SIGN_ECDSA_SECP384R1_SHA384:
+        case SSL_SIGN_ED25519:
+        case SSL_SIGN_RSA_PSS_RSAE_SHA256:
+        case SSL_SIGN_RSA_PSS_RSAE_SHA384:
+        case SSL_SIGN_RSA_PSS_RSAE_SHA512:
+            return 1;
+        default:
+            return 0;
     }
 }
 
-static int format_sigalgs(const uint16_t *codes, size_t count, char *buf, size_t cap) {
-    if (codes == NULL || count == 0u || count > MAX_SIG_SCHEMES) return 0;
-    size_t pos = 0u;
+static int build_sigalg_prefs(const uint16_t *codes, size_t count,
+                              uint16_t *out, size_t cap, size_t *out_len) {
+    if (codes == NULL || count == 0u || count > MAX_SIG_SCHEMES || count + 3u > cap) return 0;
     for (size_t i = 0u; i < count; i++) {
-        const char *name = sig_code_name(codes[i]);
-        if (name == NULL) return 0;
-        size_t nlen = strlen(name);
-        size_t need = nlen + (i > 0u ? 1u : 0u);
-        if (need >= cap - pos) return 0;
-        if (i > 0u) buf[pos++] = ':';
-        memcpy(buf + pos, name, nlen);
-        pos += nlen;
+        if (!sig_code_supported(codes[i])) return 0;
+        for (size_t j = 0u; j < i; j++) {
+            if (codes[j] == codes[i]) return 0;
+        }
+        out[i] = codes[i];
     }
-    size_t suffix_len = sizeof(CERT_ONLY_SIGALGS) - 1u;
-    if (suffix_len + 1u > cap - pos) return 0;
-    memcpy(buf + pos, CERT_ONLY_SIGALGS, suffix_len + 1u);
+    out[count] = CERT_ONLY_SIGALGS[0];
+    out[count + 1u] = CERT_ONLY_SIGALGS[1];
+    out[count + 2u] = CERT_ONLY_SIGALGS[2];
+    *out_len = count + 3u;
     return 1;
 }
 
@@ -540,7 +528,6 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
     if (c == NULL) return 0;
     if (!c->saw_cert_msg || c->bad_cert_der) {
         X509_STORE_CTX_set_error(xctx, X509_V_ERR_INVALID_EXTENSION);
-        X509_STORE_CTX_set_error_depth(xctx, (int)c->bad_cert_depth);
         c->verify_err = X509_V_ERR_INVALID_EXTENSION;
         c->verify_depth = c->bad_cert_depth;
         return 0;
@@ -580,28 +567,69 @@ static void msg_record_cb(int write_p, int version, int content_type,
                           const void *buf, size_t len, SSL *ssl, void *arg) {
     (void)version;
     (void)arg;
-    if (write_p != 0 || buf == NULL || ssl == NULL || len == 0u) return;
+    if (buf == NULL || ssl == NULL || len == 0u) return;
     blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
     if (c == NULL) return;
     const uint8_t *bytes = (const uint8_t *)buf;
+    if (write_p != 0) {
+        if (c->state == STATE_HANDSHAKING && content_type == SSL3_RT_HANDSHAKE) {
+            if (bytes[0] == SSL3_MT_CLIENT_HELLO) c->hs_phase = PHASE_SERVER_HELLO;
+            else if (bytes[0] == SSL3_MT_FINISHED) c->hs_phase = PHASE_FINISHED;
+        }
+        return;
+    }
     if (c->state == STATE_HANDSHAKING) {
-        if (content_type == SSL3_RT_HANDSHAKE && bytes[0] == SSL3_MT_CERTIFICATE) {
-            c->saw_cert_msg = 1u;
-            if (c->bad_cert_der) return;
-            uint8_t bad_idx = 0u;
-            if (!check_tls13_cert_msg(bytes, len, &bad_idx)) {
-                c->bad_cert_der = 1u;
-                c->bad_cert_depth = bad_idx;
+        if (content_type == SSL3_RT_HANDSHAKE) {
+            switch (bytes[0]) {
+                case SSL3_MT_SERVER_HELLO:
+                    c->hs_phase = PHASE_SERVER_HELLO;
+                    break;
+                case SSL3_MT_ENCRYPTED_EXTENSIONS:
+                    c->hs_phase = PHASE_ENCRYPTED_EXTENSIONS;
+                    break;
+                case SSL3_MT_CERTIFICATE_REQUEST:
+                    c->hs_phase = PHASE_CERTIFICATE;
+                    break;
+                case SSL3_MT_CERTIFICATE: {
+                    c->hs_phase = PHASE_CERTIFICATE;
+                    c->saw_cert_msg = 1u;
+                    if (!c->bad_cert_der) {
+                        uint8_t bad_idx = 0u;
+                        if (!check_tls13_cert_msg(bytes, len, &bad_idx)) {
+                            c->bad_cert_der = 1u;
+                            c->bad_cert_depth = bad_idx;
+                        }
+                    }
+                    break;
+                }
+                case SSL3_MT_CERTIFICATE_VERIFY:
+                    c->hs_phase = PHASE_CERTIFICATE_VERIFY;
+                    break;
+                case SSL3_MT_FINISHED:
+                    c->hs_phase = PHASE_FINISHED;
+                    break;
+                default:
+                    break;
             }
         }
         return;
     }
     if (c->state != STATE_ESTABLISHED) return;
-    if (content_type == SSL3_RT_INNER_CONTENT_TYPE && len == 1u) {
+    if (content_type == SSL3_RT_HEADER && len >= 5u) {
         c->saw_rx_record = 1u;
-        if (bytes[0] == SSL3_RT_APPLICATION_DATA) c->saw_app_data = 1u;
+        /* AWS-LC does not emit OpenSSL's SSL3_RT_INNER_CONTENT_TYPE. All three TLS 1.3 suites use
+         * a 16-byte AEAD tag and RFC 8446 forbids empty handshake/alert fragments, so an outer
+         * application_data record with payload length 17 (1-byte inner content type + 16-byte tag)
+         * is unambiguously an unpadded empty application-data record. Padded empty app-data and
+         * partial post-handshake fragments both report STATUS_HANDLED and still charge idle. */
+        uint16_t rlen = (uint16_t)(((uint16_t)bytes[3] << 8) | (uint16_t)bytes[4]);
+        if (bytes[0] == SSL3_RT_APPLICATION_DATA && rlen == 17u) c->saw_app_header = 1u;
+        else c->saw_non_app = 1u;
     } else if (content_type == SSL3_RT_HANDSHAKE) {
+        c->saw_non_app = 1u;
         if (c->rx_hs_msgs <= MAX_IDLE_RECORDS) c->rx_hs_msgs++;
+    } else if (content_type == SSL3_RT_ALERT || content_type == SSL3_RT_CHANGE_CIPHER_SPEC) {
+        c->saw_non_app = 1u;
     }
 }
 
@@ -618,35 +646,9 @@ static int charge_idle(blood_tls_conn *c, uint32_t count, raw_error *err) {
 
 static uint32_t current_phase(const blood_tls_conn *c, uint32_t fallback) {
     if (c->state == STATE_ESTABLISHED) return PHASE_CONNECTED;
-    switch (SSL_get_state(c->ssl)) {
-        case TLS_ST_BEFORE:
-        case TLS_ST_CW_CLNT_HELLO:
-            return PHASE_CLIENT_HELLO;
-        case TLS_ST_CR_SRVR_HELLO:
-        case TLS_ST_CR_CHANGE:
-        case TLS_ST_CW_CHANGE:
-            return PHASE_SERVER_HELLO;
-        case TLS_ST_CR_ENCRYPTED_EXTENSIONS:
-            return PHASE_ENCRYPTED_EXTENSIONS;
-        case TLS_ST_CR_CERT_REQ:
-        case TLS_ST_CR_CERT:
-        case TLS_ST_CR_CERT_STATUS:
-            return PHASE_CERTIFICATE;
-        case TLS_ST_CR_CERT_VRFY:
-            return PHASE_CERTIFICATE_VERIFY;
-        case TLS_ST_CR_FINISHED:
-        case TLS_ST_CW_CERT:
-        case TLS_ST_CW_CERT_VRFY:
-        case TLS_ST_CW_FINISHED:
-            return PHASE_FINISHED;
-        case TLS_ST_OK:
-        case TLS_ST_CR_SESSION_TICKET:
-        case TLS_ST_CR_KEY_UPDATE:
-        case TLS_ST_CW_KEY_UPDATE:
-            return PHASE_CONNECTED;
-        default:
-            return fallback;
-    }
+    if (c->state == STATE_INIT) return PHASE_CLIENT_HELLO;
+    if (c->hs_phase <= PHASE_CONNECTED) return (uint32_t)c->hs_phase;
+    return fallback;
 }
 
 static void map_verify_error(long vr, uint32_t depth, raw_error *err) {
@@ -669,14 +671,10 @@ static void map_verify_error(long vr, uint32_t depth, raw_error *err) {
         case X509_V_ERR_SUBJECT_ISSUER_MISMATCH:
         case X509_V_ERR_AKID_SKID_MISMATCH:
         case X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH:
-        case X509_V_ERR_NO_ISSUER_PUBLIC_KEY:
             set_cert_err(err, CERT_UNKNOWN_ISSUER, depth); return;
         case X509_V_ERR_CERT_SIGNATURE_FAILURE:
         case X509_V_ERR_UNABLE_TO_DECRYPT_CERT_SIGNATURE:
             set_cert_err(err, CERT_BAD_SIGNATURE, depth); return;
-        case X509_V_ERR_UNSUPPORTED_SIGNATURE_ALGORITHM:
-        case X509_V_ERR_SIGNATURE_ALGORITHM_MISMATCH:
-        case X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY:
         case X509_V_ERR_CA_MD_TOO_WEAK:
             set_cert_err(err, CERT_UNSUPPORTED_SIGNATURE, depth); return;
         case X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY:
@@ -685,8 +683,6 @@ static void map_verify_error(long vr, uint32_t depth, raw_error *err) {
         case X509_V_ERR_EC_KEY_EXPLICIT_PARAMS:
             set_cert_err(err, CERT_UNSUPPORTED_KEY, depth); return;
         case X509_V_ERR_INVALID_CA:
-        case X509_V_ERR_PATHLEN_INVALID_FOR_NON_CA:
-        case X509_V_ERR_CA_BCONS_NOT_CRITICAL:
             set_cert_err(err, CERT_NOT_CA, depth); return;
         case X509_V_ERR_INVALID_NON_CA:
             set_cert_err(err, CERT_CA_AS_LEAF, depth); return;
@@ -697,9 +693,6 @@ static void map_verify_error(long vr, uint32_t depth, raw_error *err) {
             set_cert_err(err, CERT_CHAIN_TOO_DEEP, depth); return;
         case X509_V_ERR_KEYUSAGE_NO_CERTSIGN:
         case X509_V_ERR_KEYUSAGE_NO_DIGITAL_SIGNATURE:
-        case X509_V_ERR_PATHLEN_WITHOUT_KU_KEY_CERT_SIGN:
-        case X509_V_ERR_KU_KEY_CERT_SIGN_INVALID_FOR_NON_CA:
-        case X509_V_ERR_CA_CERT_MISSING_KEY_USAGE:
             set_cert_err(err, CERT_KEY_USAGE, depth); return;
         case X509_V_ERR_INVALID_PURPOSE:
             set_cert_err(err, CERT_EXTENDED_KEY_USAGE, depth); return;
@@ -711,9 +704,8 @@ static void map_verify_error(long vr, uint32_t depth, raw_error *err) {
         case X509_V_ERR_UNSUPPORTED_CONSTRAINT_TYPE:
         case X509_V_ERR_UNSUPPORTED_CONSTRAINT_SYNTAX:
         case X509_V_ERR_UNSUPPORTED_NAME_SYNTAX:
+        case X509_V_ERR_NAME_CONSTRAINTS_WITHOUT_SANS:
             set_cert_err(err, CERT_NAME_CONSTRAINTS, depth); return;
-        case X509_V_ERR_EXTENSIONS_REQUIRE_VERSION_3:
-            set_cert_err(err, CERT_NOT_VERSION3, depth); return;
         case X509_V_ERR_OUT_OF_MEM:
         case X509_V_ERR_INVALID_CALL:
         case X509_V_ERR_STORE_LOOKUP:
@@ -729,23 +721,22 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
         case SSL_R_DECRYPTION_FAILED:
         case SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC:
             return RULE_BAD_RECORD_MAC;
-        case SSL_R_PACKET_LENGTH_TOO_LONG:
+        case SSL_R_RECORD_TOO_LARGE:
         case SSL_R_ENCRYPTED_LENGTH_TOO_LONG:
         case SSL_R_DATA_LENGTH_TOO_LONG:
             return RULE_RECORD_OVERFLOW;
-        case SSL_R_BAD_RECORD_TYPE:
         case SSL_R_RECORD_LENGTH_MISMATCH:
         case SSL_R_UNEXPECTED_RECORD:
             return RULE_BAD_RECORD;
         case SSL_R_BAD_CHANGE_CIPHER_SPEC:
-        case SSL_R_UNEXPECTED_CCS_MESSAGE:
             return RULE_BAD_CHANGE_CIPHER_SPEC;
         case SSL_R_UNEXPECTED_MESSAGE:
         case SSL_R_TOO_MANY_KEY_UPDATES:
-        case SSL_R_TOO_MANY_WARN_ALERTS:
-        case SSL_R_RECORD_TOO_SMALL:
+        case SSL_R_TOO_MANY_WARNING_ALERTS:
+        case SSL_R_TOO_MANY_EMPTY_FRAGMENTS:
             return RULE_UNEXPECTED_MESSAGE;
-        case SSL_R_BAD_PACKET:
+        case SSL_R_DECODE_ERROR:
+        case SSL_R_BAD_HANDSHAKE_RECORD:
         case SSL_R_BAD_PACKET_LENGTH:
         case SSL_R_BAD_LENGTH:
         case SSL_R_LENGTH_MISMATCH:
@@ -755,26 +746,26 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
         case SSL_R_VERSION_TOO_LOW:
         case SSL_R_VERSION_TOO_HIGH:
         case SSL_R_WRONG_VERSION_NUMBER:
+        case SSL_R_WRONG_SSL_VERSION:
         case SSL_R_NO_PROTOCOLS_AVAILABLE:
         case SSL_R_INAPPROPRIATE_FALLBACK:
             return RULE_VERSION_DOWNGRADE;
-        case SSL_R_UNSOLICITED_EXTENSION:
+        case SSL_R_UNEXPECTED_EXTENSION:
             return RULE_UNSUPPORTED_EXTENSION;
-        case SSL_R_MISSING_SIGALGS_EXTENSION:
-        case SSL_R_MISSING_SUPPORTED_GROUPS_EXTENSION:
+        case SSL_R_MISSING_EXTENSION:
+        case SSL_R_MISSING_KEY_SHARE:
             return RULE_MISSING_EXTENSION;
         case SSL_R_NO_APPLICATION_PROTOCOL:
             return RULE_NO_APPLICATION_PROTOCOL;
         case SSL_R_NO_SHARED_CIPHER:
         case SSL_R_NO_CIPHERS_AVAILABLE:
             return RULE_NO_COMMON_SUITE;
-        case SSL_R_NO_SHARED_SIGNATURE_ALGORITHMS:
-        case SSL_R_NO_SUITABLE_SIGNATURE_ALGORITHM:
+        case SSL_R_NO_COMMON_SIGNATURE_ALGORITHMS:
             return RULE_NO_COMMON_SIGNATURE;
-        case SSL_R_NO_SHARED_GROUPS:
-        case SSL_R_NO_SUITABLE_KEY_SHARE:
+        case SSL_R_NO_SHARED_GROUP:
+        case SSL_R_WRONG_CURVE:
             return RULE_NO_COMMON_GROUP;
-        case SSL_R_BAD_KEY_SHARE:
+        case SSL_R_BAD_ECPOINT:
             return RULE_BAD_KEY_SHARE;
         case SSL_R_WRONG_SIGNATURE_TYPE:
             return RULE_BAD_SIGNATURE_SCHEME;
@@ -784,13 +775,13 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
             return RULE_BAD_FINISHED;
         case SSL_R_EXCESSIVE_MESSAGE_SIZE:
             return (phase == PHASE_CERTIFICATE) ? RULE_CHAIN_TOO_LARGE : RULE_DECODE;
-        case SSL_R_BAD_EXTENSION:
-        case SSL_R_INVALID_ALERT:
+        case SSL_R_ERROR_PARSING_EXTENSION:
+        case SSL_R_BAD_ALERT:
+        case SSL_R_WRONG_CIPHER_RETURNED:
             return RULE_ILLEGAL_PARAMETER;
-        case SSL_R_RENEGOTIATE_EXT_TOO_LONG:
         case SSL_R_RENEGOTIATION_ENCODING_ERR:
         case SSL_R_RENEGOTIATION_MISMATCH:
-        case SSL_R_POST_HANDSHAKE_AUTH_ENCODING_ERR:
+        case SSL_R_RENEGOTIATION_EMS_MISMATCH:
             return RULE_RENEGOTIATION;
         default:
             return RULE_INTERNAL_ERROR;
@@ -801,12 +792,11 @@ static void capture_ssl_error(const blood_tls_conn *c, int ssl_err,
                               uint32_t fallback, raw_error *err) {
     uint32_t phase = current_phase(c, fallback);
     int ssl_reason = 0;
-    unsigned long code = 0;
+    uint32_t code = 0;
     while ((code = ERR_get_error()) != 0u) {
         if (ERR_GET_LIB(code) == ERR_LIB_SSL) {
             int r = ERR_GET_REASON(code);
-            if (r == SSL_R_CERTIFICATE_VERIFY_FAILED ||
-                (ssl_reason == 0 && r != SSL_R_MISSING_FATAL)) {
+            if (r == SSL_R_CERTIFICATE_VERIFY_FAILED || ssl_reason == 0) {
                 ssl_reason = r;
             }
         }
@@ -824,6 +814,10 @@ static void capture_ssl_error(const blood_tls_conn *c, int ssl_err,
             err->phase = phase;
             err->depth = 0u;
         }
+        return;
+    }
+    if (c->state != STATE_ESTABLISHED && c->bad_cert_der) {
+        set_cert_err(err, CERT_BAD_ENCODING, (uint32_t)c->bad_cert_depth);
         return;
     }
     long vr = SSL_get_verify_result(c->ssl);
@@ -863,44 +857,14 @@ static int asn1_time_to_unix(const ASN1_TIME *t, int64_t *out) {
     return ok;
 }
 
-static uint16_t map_group_nid(long nid) {
-    switch (nid) {
-        case NID_X25519: return 0x001du;
-        case NID_X9_62_prime256v1: return 0x0017u;
-        case NID_secp384r1: return 0x0018u;
-        default: return 0u;
-    }
+static uint16_t map_group_id(uint16_t id) {
+    if (id == 0x001du || id == 0x0017u || id == 0x0018u) return id;
+    return 0u;
 }
 
-static uint16_t map_peer_sig_scheme(SSL *ssl, const X509 *leaf) {
-    int md_nid = NID_undef;
-    int type_nid = NID_undef;
-    if (SSL_get_peer_signature_nid(ssl, &md_nid) != 1 ||
-        SSL_get_peer_signature_type_nid(ssl, &type_nid) != 1) {
-        return 0u;
-    }
-    EVP_PKEY *pk = X509_get0_pubkey(leaf);
-    if (pk == NULL) return 0u;
-    int pk_id = EVP_PKEY_get_id(pk);
-    if (type_nid == EVP_PKEY_ED25519 && pk_id == EVP_PKEY_ED25519 && md_nid == NID_undef) {
-        return 0x0807u;
-    }
-    if (type_nid == EVP_PKEY_EC && pk_id == EVP_PKEY_EC) {
-        char gname[64];
-        size_t glen = 0u;
-        if (EVP_PKEY_get_group_name(pk, gname, sizeof(gname), &glen) != 1) return 0u;
-        int gnid = OBJ_txt2nid(gname);
-        if (md_nid == NID_sha256 && gnid == NID_X9_62_prime256v1) return 0x0403u;
-        if (md_nid == NID_sha384 && gnid == NID_secp384r1) return 0x0503u;
-        return 0u;
-    }
-    if (type_nid == EVP_PKEY_RSA_PSS && (pk_id == EVP_PKEY_RSA || pk_id == EVP_PKEY_RSA_PSS)) {
-        int is_pss_key = (pk_id == EVP_PKEY_RSA_PSS);
-        if (md_nid == NID_sha256) return is_pss_key ? 0x0809u : 0x0804u;
-        if (md_nid == NID_sha384) return is_pss_key ? 0x080au : 0x0805u;
-        if (md_nid == NID_sha512) return is_pss_key ? 0x080bu : 0x0806u;
-    }
-    return 0u;
+static uint16_t map_peer_sig_scheme(const SSL *ssl) {
+    uint16_t alg = SSL_get_peer_signature_algorithm(ssl);
+    return sig_code_supported(alg) ? alg : 0u;
 }
 
 static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_cap,
@@ -919,14 +883,14 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
         return 0;
     }
     STACK_OF(X509) *chain = SSL_get0_verified_chain(c->ssl);
-    int count = (chain != NULL) ? sk_X509_num(chain) : 0;
-    if (count <= 0) {
+    size_t count = (chain != NULL) ? sk_X509_num(chain) : 0u;
+    if (count == 0u) {
         set_cert_err(err, CERT_UNKNOWN_ISSUER, 0u);
         return 0;
     }
     /* pkg/tls PeerInfo.chain_len excludes the signing anchor; a pinned leaf has length 1. */
-    int chain_len = (count == 1) ? 1 : (count - 1);
-    if (chain_len > 255 || count > 256) {
+    size_t chain_len = (count == 1u) ? 1u : (count - 1u);
+    if (chain_len > 255u || count > 256u) {
         set_cert_err(err, CERT_CHAIN_TOO_DEEP, 255u);
         return 0;
     }
@@ -954,12 +918,12 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_SERVER_HELLO);
         return 0;
     }
-    uint16_t group = map_group_nid(SSL_get_negotiated_group(c->ssl));
+    uint16_t group = map_group_id(SSL_get_group_id(c->ssl));
     if (group == 0u) {
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_SERVER_HELLO);
         return 0;
     }
-    uint16_t scheme = map_peer_sig_scheme(c->ssl, leaf);
+    uint16_t scheme = map_peer_sig_scheme(c->ssl);
     if (scheme == 0u) {
         set_proto_err(err, RULE_BAD_SIGNATURE_SCHEME, PHASE_CERTIFICATE_VERIFY);
         return 0;
@@ -1018,27 +982,10 @@ static int ssl_write_all(blood_tls_conn *c, const uint8_t *data, size_t len, raw
 }
 
 blood_tls_ctx *blood_tls_ctx_new(void) {
-    if (OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL) != 1) {
-        ERR_clear_error();
-        return NULL;
-    }
     ERR_clear_error();
     blood_tls_ctx *ctx = calloc(1u, sizeof(*ctx));
-    if (ctx == NULL) {
-        ERR_clear_error();
-        return NULL;
-    }
-    ctx->libctx = OSSL_LIB_CTX_new();
-    if (ctx->libctx == NULL) {
-        ctx_destroy(ctx);
-        return NULL;
-    }
-    ctx->default_prov = OSSL_PROVIDER_load(ctx->libctx, "default");
-    if (ctx->default_prov == NULL) {
-        ctx_destroy(ctx);
-        return NULL;
-    }
-    leave_libctx(ctx->libctx);
+    if (ctx == NULL) return NULL;
+    ctx->alive = 1u;
     return ctx;
 }
 
@@ -1078,26 +1025,26 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
                                    const uint16_t *sig_codes, size_t sig_count,
                                    int64_t now_secs, raw_error *err) {
     clear_err(err);
-    if (ctx == NULL || ctx->libctx == NULL) {
+    if (ctx == NULL || ctx->alive == 0u) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
         return NULL;
     }
     time_t check_time = 0;
-    char sigalgs[320];
+    uint16_t sigalgs[MAX_SIG_SCHEMES + 3u];
+    size_t sigalgs_len = 0u;
     if (name == NULL ||
         (alpn_len > 0u && (alpn_wire == NULL || alpn_len > (size_t)UINT_MAX)) ||
         !fits_time_t(now_secs, &check_time) ||
-        !format_sigalgs(sig_codes, sig_count, sigalgs, sizeof(sigalgs))) {
+        !build_sigalg_prefs(sig_codes, sig_count, sigalgs, MAX_SIG_SCHEMES + 3u, &sigalgs_len)) {
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
         return NULL;
     }
 
-    OSSL_LIB_CTX *libctx = ctx->libctx;
     ERR_clear_error();
     uint32_t fail_rule = RULE_INTERNAL_ERROR;
     blood_tls_conn *c = calloc(1u, sizeof(*c));
     if (c == NULL) goto fail;
-    c->libctx = libctx;
+    c->hs_phase = PHASE_CLIENT_HELLO;
     c->verify_err = X509_V_OK;
     c->state = STATE_INIT;
 
@@ -1108,18 +1055,15 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
         c->alpn_len = alpn_len;
     }
 
-    c->ssl_ctx = SSL_CTX_new_ex(libctx, NULL, TLS_client_method());
+    c->ssl_ctx = SSL_CTX_new(TLS_client_method());
     if (c->ssl_ctx == NULL) goto fail;
-    if (SSL_CTX_get_security_level(c->ssl_ctx) < 2) {
-        SSL_CTX_set_security_level(c->ssl_ctx, 2);
-    }
     if (SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(c->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_ciphersuites(c->ssl_ctx, TLS13_CIPHERSUITES) != 1 ||
         SSL_CTX_set1_groups_list(c->ssl_ctx, TLS13_GROUPS) != 1) {
         goto fail;
     }
-    if (SSL_CTX_set1_sigalgs_list(c->ssl_ctx, sigalgs) != 1) {
+    if (SSL_CTX_set_verify_algorithm_prefs(c->ssl_ctx, sigalgs, sigalgs_len) != 1) {
         fail_rule = RULE_ILLEGAL_PARAMETER;
         goto fail;
     }
@@ -1169,13 +1113,13 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
     c->rbio = rbio;
     c->wbio = wbio;
 
-    leave_libctx(libctx);
+    leave_ssl();
     return c;
 
 fail:
     set_proto_err(err, fail_rule, PHASE_CLIENT_HELLO);
     conn_destroy(c);
-    leave_libctx(libctx);
+    leave_ssl();
     return NULL;
 }
 
@@ -1202,7 +1146,7 @@ int32_t blood_tls_conn_add_anchor(blood_tls_conn *c,
         rc = STATUS_ERR_TLS;
         goto done;
     }
-    X509 *cert = X509_new_ex(c->libctx, NULL);
+    X509 *cert = X509_new();
     if (cert == NULL) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
         rc = STATUS_ERR_NOMEM;
@@ -1223,7 +1167,7 @@ int32_t blood_tls_conn_add_anchor(blood_tls_conn *c,
         goto done;
     }
     if (X509_STORE_add_cert(store, cert) != 1) {
-        unsigned long e = ERR_peek_last_error();
+        uint32_t e = ERR_peek_last_error();
         if (ERR_GET_LIB(e) != ERR_LIB_X509 ||
             ERR_GET_REASON(e) != X509_R_CERT_ALREADY_IN_HASH_TABLE) {
             X509_free(cert);
@@ -1235,7 +1179,7 @@ int32_t blood_tls_conn_add_anchor(blood_tls_conn *c,
     X509_free(cert);
 
 done:
-    leave_libctx(c->libctx);
+    leave_ssl();
     return rc;
 }
 
@@ -1313,7 +1257,7 @@ finish:
     out->tx_pending = (uint64_t)BIO_ctrl_pending(c->wbio);
 
 done:
-    leave_libctx(c->libctx);
+    leave_ssl();
     return rc;
 }
 
@@ -1327,9 +1271,9 @@ int32_t blood_tls_conn_chain_cert(blood_tls_conn *c, uint32_t index,
     int32_t rc = STATUS_OK;
     if (c->state != STATE_ESTABLISHED) { rc = STATUS_ERR_STATE; goto done; }
     STACK_OF(X509) *chain = SSL_get0_verified_chain(c->ssl);
-    int count = (chain != NULL) ? sk_X509_num(chain) : 0;
-    if (count <= 0 || index >= (uint32_t)count) { rc = STATUS_ERR_INVALID_ARG; goto done; }
-    const X509 *cert = sk_X509_value(chain, (int)index);
+    size_t count = (chain != NULL) ? sk_X509_num(chain) : 0u;
+    if (count == 0u || (size_t)index >= count) { rc = STATUS_ERR_INVALID_ARG; goto done; }
+    X509 *cert = sk_X509_value(chain, (size_t)index);
     if (cert == NULL) { rc = STATUS_ERR_TLS; goto done; }
     int n = i2d_X509(cert, NULL);
     if (n <= 0) { rc = STATUS_ERR_TLS; goto done; }
@@ -1340,7 +1284,7 @@ int32_t blood_tls_conn_chain_cert(blood_tls_conn *c, uint32_t index,
     rc = (w == n) ? STATUS_OK : STATUS_ERR_TLS;
 
 done:
-    leave_libctx(c->libctx);
+    leave_ssl();
     return rc;
 }
 
@@ -1390,7 +1334,8 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
 
     size_t read_cap = (plain_cap < MAX_PLAIN_RECORD) ? plain_cap : MAX_PLAIN_RECORD;
     size_t read_n = 0u;
-    c->saw_app_data = 0u;
+    c->saw_app_header = 0u;
+    c->saw_non_app = 0u;
     c->saw_rx_record = 0u;
     c->rx_hs_msgs = 0u;
     ERR_clear_error();
@@ -1423,12 +1368,11 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
             }
             int kut = (rc == STATUS_OK) ? SSL_get_key_update_type(c->ssl) : SSL_KEY_UPDATE_NONE;
             if (kut != SSL_KEY_UPDATE_NONE) {
-                /* OpenSSL queues a peer-requested KeyUpdate until the next write; flush now. */
+                /* AWS-LC queues a peer-requested KeyUpdate until SSL_write; flush with len 0. */
                 ERR_clear_error();
-                int kr = SSL_key_update(c->ssl, kut);
-                int hr = (kr == 1) ? SSL_do_handshake(c->ssl) : 0;
-                if (kr != 1 || hr != 1) {
-                    int ke = SSL_get_error(c->ssl, kr == 1 ? hr : kr);
+                int wr = SSL_write(c->ssl, NULL, 0);
+                if (wr < 0 || SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
+                    int ke = SSL_get_error(c->ssl, wr);
                     capture_ssl_error(c, ke, PHASE_CONNECTED, err);
                     c->state = STATE_FAILED;
                     rc = STATUS_ERR_TLS;
@@ -1437,7 +1381,8 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
             if (rc == STATUS_OK) {
                 int rbio_empty = (BIO_ctrl_pending(c->rbio) == 0u);
                 int drained_buf = had_buffered && SSL_has_pending(c->ssl) == 0 && rbio_empty;
-                if (se == SSL_ERROR_WANT_READ && read_n == 0u && c->saw_app_data && rbio_empty) {
+                int saw_empty_app = c->saw_app_header && !c->saw_non_app && c->rx_hs_msgs == 0u;
+                if (se == SSL_ERROR_WANT_READ && read_n == 0u && saw_empty_app && rbio_empty) {
                     out->plain_len = 0u;
                     rc = STATUS_DATA;
                 } else if (fed > 0u || BIO_ctrl_pending(c->wbio) > wbio_before || drained_buf) {
@@ -1459,7 +1404,7 @@ finish:
     out->peer_closed = c->peer_closed;
 
 done:
-    leave_libctx(c->libctx);
+    leave_ssl();
     return rc;
 }
 
@@ -1499,7 +1444,7 @@ int32_t blood_tls_conn_seal_pair(blood_tls_conn *c,
     rc = ok ? STATUS_OK : STATUS_ERR_TLS;
 
 done:
-    leave_libctx(c->libctx);
+    leave_ssl();
     return rc;
 }
 
@@ -1520,9 +1465,9 @@ int32_t blood_tls_conn_update_keys(blood_tls_conn *c, uint32_t request,
     }
     int mode = (request == 1u) ? SSL_KEY_UPDATE_REQUESTED : SSL_KEY_UPDATE_NOT_REQUESTED;
     int kr = SSL_key_update(c->ssl, mode);
-    int hr = (kr == 1) ? SSL_do_handshake(c->ssl) : 0;
-    if (kr != 1 || hr != 1) {
-        int se = SSL_get_error(c->ssl, kr == 1 ? hr : kr);
+    int wr = (kr == 1) ? SSL_write(c->ssl, NULL, 0) : -1;
+    if (kr != 1 || wr < 0 || SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
+        int se = SSL_get_error(c->ssl, kr == 1 ? wr : kr);
         capture_ssl_error(c, se, PHASE_CONNECTED, err);
         c->state = STATE_FAILED;
         rc = STATUS_ERR_TLS;
@@ -1530,7 +1475,7 @@ int32_t blood_tls_conn_update_keys(blood_tls_conn *c, uint32_t request,
     *tx_pending = (uint64_t)BIO_ctrl_pending(c->wbio);
 
 done:
-    leave_libctx(c->libctx);
+    leave_ssl();
     return rc;
 }
 
@@ -1557,7 +1502,7 @@ int32_t blood_tls_conn_take_tx(blood_tls_conn *c,
     *rem_out = (uint64_t)BIO_ctrl_pending(c->wbio);
 
 done:
-    leave_libctx(c->libctx);
+    leave_ssl();
     return rc;
 }
 
@@ -1577,14 +1522,13 @@ int32_t blood_tls_conn_shutdown(blood_tls_conn *c, uint64_t *tx_pending) {
     }
 
 done:
-    leave_libctx(c->libctx);
+    leave_ssl();
     return rc;
 }
 
 void blood_tls_conn_free(blood_tls_conn *c) {
     if (c == NULL) return;
-    OSSL_LIB_CTX *libctx = c->libctx;
     ERR_clear_error();
     conn_destroy(c);
-    leave_libctx(libctx);
+    leave_ssl();
 }

@@ -1,21 +1,21 @@
-# tls.openssl
+# tls.awslc
 
-Linux-only OpenSSL 3.0+ client backend (`namespace tls.openssl`) implementing
-[`tls.Tls`](../service.blood) via `tls.openssl.Sys` and `tls.openssl.Live` over a minimal C11
+AWS-LC TLS 1.3 client backend (`namespace tls.awslc`) implementing
+[`tls.Tls`](../service.blood) via `tls.awslc.Sys` and `tls.awslc.Live` over a minimal C11
 memory-BIO shim (`tls_shim.c`).
 
 ## Platform and native dependency
 
-- **Linux:** compiles `tls_shim.c` (`-std=c11 -Wall -Wextra -O2`) and dynamically links `libssl`
-  and `libcrypto` (OpenSSL 3.0+, for example `libssl-dev` on Debian/Ubuntu). OpenSSL must be built
-  with `OPENSSL_THREADS`, enforced at compile time in `tls_shim.c`.
-- **Other targets:** `package.blood` defines only a `linux` `Link` entry; macOS, Windows, and
-  WebAssembly are not wired yet.
+- **Pinned prebuilt archives (`Ffi.archives`):** `linux-x64`, `linux-arm64`, `macos-arm64`,
+  `macos-x64`, `windows-x64`, `ios-arm64`, `ios-sim-arm64`, and `android-arm64`, from
+  [`anomalyco/awslc`](https://github.com/anomalyco/awslc) (`v5.19.0-1`). Statically links
+  symbol-prefixed `libanomaly_awslc_ssl` and `libanomaly_awslc_crypto` (no system OpenSSL, no
+  dynamic `libssl`/`libcrypto`, and shares the exact same cache entry as `crypto.awslc`).
 
 ## Usage
 
-Opt into native FFI explicitly on the dependency edge and provide both `tls.openssl.Sys` and
-`tls.openssl.Live` at an authorized root. `tls.Tls` has no default layer, and `tls.openssl` never
+Opt into native FFI explicitly on the dependency edge and provide both `tls.awslc.Sys` and
+`tls.awslc.Live` at an authorized root. `tls.Tls` has no default layer, and `tls.awslc` never
 silently falls back to `tls.Unaudited` or plaintext.
 
 ```blood
@@ -24,13 +24,13 @@ Package {
     caps: [.Fs, .Random]
     deps: [
         Dep { name: "tls", caps: [.Fs] },
-        Dep { name: "tls.openssl", allow_ffi: true, caps: [.Fs, .Random] },
+        Dep { name: "tls.awslc", allow_ffi: true, caps: [.Fs, .Random] },
     ]
 }
 ```
 
 ```blood
-provide { tls.openssl.Sys, tls.openssl.Live } {
+provide { tls.awslc.Sys, tls.awslc.Live } {
     // Call tls.Tls operations with an explicit tls.TrustStore and timestamp.
 }
 ```
@@ -44,7 +44,7 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
   solely inside `Live`'s mutex-guarded `std.SlotMap` (which owns slot generations, lease exclusion,
   deferred close, and context teardown).
 - **`caps: [.Fs, .Random]`:** `.Fs` is forwarded solely to satisfy
-  `Dep { name: "tls", caps: [.Fs] }` (used by `TrustStore.system()`); `tls.openssl` never requests
+  `Dep { name: "tls", caps: [.Fs] }` (used by `TrustStore.system()`); `tls.awslc` never requests
   `std.sys.Fs` and never reads `openssl.cnf` or default CA files. `.Random` declares OpenSSL's
   OS-seeded DRBG.
 
@@ -54,10 +54,10 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
   1.3 over memory BIOs, disables session caching (`SSL_SESS_CACHE_OFF`) and `SSL_OP_NO_TICKET`
   (any TLS 1.3 `NewSessionTicket` sent by a server is absorbed and discarded without caching or
   resumption), and restricts cipher suites, groups, and handshake signature schemes to variants
-  representable in `tls.CipherSuite`, `tls.Group`, and `tls.SigScheme`. Offered
+  representable in `tls.CipherSuite`, `tls.Group`, and the 6 `tls.SigScheme` variants supported by AWS-LC (`EcdsaP256Sha256`, `EcdsaP384Sha384`, `Ed25519`, `RsaPssRsaeSha{256,384,512}`; `RsaPssPss*` is not supported by AWS-LC and is rejected if passed explicitly). Offered
   `signature_algorithms` also append `tls.SIG_CERT_ONLY` (`rsa_pkcs1_sha256`, `rsa_pkcs1_sha384`,
   `rsa_pkcs1_sha512`) for certificate chains, never accepted in TLS 1.3 `CertificateVerify`.
-- **No automatic AEAD key rotation:** unlike `tls.Unaudited`, `tls.openssl.Live` does not
+- **No automatic AEAD key rotation:** unlike `tls.Unaudited`, `tls.awslc.Live` does not
   automatically rotate AEAD traffic keys at `2^23` records. Callers on very long connections must
   call `Tls.update_keys`.
 - **Idle records and queued `KeyUpdate` records:** like `tls.Unaudited`, `Live` rejects more than
@@ -65,7 +65,7 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
   (`Rule.UnexpectedMessage` at `Phase.Connected`, reset on non-empty inbound data or non-empty
   `seal_pair`; shim-enforced rejections send no fatal alert). As tested on OpenSSL 3.0.13, OpenSSL
   also enforces stricter caps of 4 consecutive warning alerts and 32 consecutive empty inbound
-  records (neither reset by `seal_pair`). Because OpenSSL 3.0.13 provides no public API to clear a
+  records (neither reset by `seal_pair`). Because AWS-LC does not emit `SSL3_RT_INNER_CONTENT_TYPE`, unpadded empty application-data records (17-byte TLS 1.3 ciphertext) report `Data` with 0 bytes, while zero-padded empty application-data records report `Handled` (and still count toward the 32-record idle cap). Because OpenSSL 3.0.13 provides no public API to clear a
   pending `KeyUpdate` and flushes it before reading another post-handshake handshake record, `Live`
   flushes each `KeyUpdate(update_not_requested)` reply immediately and bounds the undrained
   `KeyUpdate` tail of `tx` to 32 records (864 B) rather than coalescing replies to 1 like
@@ -77,15 +77,11 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
   retires the connection, and fails with `Rule.InternalError`.
 - **`seed` is ignored:** `open_client` ignores its `seed` parameter because OpenSSL uses its own
   OS-seeded DRBG. It does not obey a mocked `std.sys.Random`.
-- **Isolated context, no config, no default roots:** each `provide { tls.openssl.Live }` scope
-  creates its own `OSSL_LIB_CTX` and loads only the `default` provider. Before creating the first
-  context, the shim calls `OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL)` so OpenSSL 3.0's
-  `SSL_CTX_new_ex` does not implicitly open `OPENSSL_CONF` or the system `openssl.cnf` (that
-  one-shot suppression applies process-wide when `tls.openssl` initializes OpenSSL first). Every
-  shim exit path touching that context calls `OPENSSL_thread_stop_ex` so persistent worker threads
-  can outlive the scope. It never calls `OSSL_LIB_CTX_load_config` or default verify-path loaders;
-  anchors come strictly from `TrustStore.anchors()`, and an empty store fails closed with
-  `CertError.UnknownIssuer`.
+- **No config, no default roots:** AWS-LC has no implicit `OPENSSL_CONF` / `openssl.cnf` loading
+  and no `OSSL_LIB_CTX` or provider registry. Each connection gets its own `SSL_CTX` and explicit
+  `X509_STORE`; the shim never calls default verify-path loaders, and clears `ERR_clear_error()` on
+  entry and exit. Anchors come strictly from `TrustStore.anchors()`, and an empty store fails
+  closed with `CertError.UnknownIssuer`.
 - **SAN-only verification and explicit time:** checks `dNSName` and `iPAddress` SAN entries only
   (`X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS`, no CN fallback),
   omits SNI for IPv4 and IPv6 literals, enables `X509_V_FLAG_PARTIAL_CHAIN` for pinned non-CA leaves
@@ -107,7 +103,7 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
 ## Verification
 
 ```sh
-blood check pkg/tls/openssl/
-blood lint pkg/tls/openssl/
-blood test pkg/tls/openssl/openssl_tests.blood
+blood check pkg/tls/awslc/
+blood lint pkg/tls/awslc/
+blood test pkg/tls/awslc/awslc_tests.blood
 ```

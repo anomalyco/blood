@@ -53,7 +53,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
-- `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`
+- `tls.awslc` (early): AWS-LC `tls.Tls`
 
 ## Text and search
 
@@ -88,7 +88,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 - `bls` (early): BLS12-381 signatures, through the native `blst` library
 - `crypto` (early): swappable `Crypto` service
-- `crypto.openssl` (early): Linux OpenSSL 3 `crypto.Crypto`
+- `crypto.awslc` (early): AWS-LC and Argon2 `crypto.Crypto`
 - `kzg` (early): KZG polynomial commitments, through `blst`
 - `merkle` (early): Merkle trees and inclusion proofs
 - `secp256k1` (early): ECDSA verification and key recovery, through `libsecp256k1`
