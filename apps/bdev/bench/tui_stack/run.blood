@@ -1,0 +1,493 @@
+/// Release-tracking benchmark runner for the Blood TUI stack (`bfzf`), exposed as
+/// `blood-dev bench-tui-stack`.
+///
+/// Appends one compact `blood.app-bench/1` JSONL row per app to `--out` (default:
+/// `bench/tui-stack/releases.jsonl`, gitignored; or `-` for stdout). Never edits the live
+/// checkout and never emits hostnames, usernames, or filesystem paths in JSONL output,
+/// `--dry-run` JSON, or stderr diagnostics.
+namespace bdev
+
+priv layer TuiStackRunner = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals }
+
+priv struct TuiStackContext {
+    priv cfg: TuiStackConfig, priv host: TuiStackHostProfile, priv call_dir: str, priv repo: str, priv src_dir: str, priv work: str,
+    priv blood_bin: str, priv blood_dir: str, priv bbench_bin: Option<str>, priv bbench_dir: str,
+    priv out_path: Option<std.path.OsPath>, priv child_env: Vec<str>,
+    priv repo_rev: str, priv repo_dirty: bool, priv bv: TuiStackBloodVersion, priv rss_floor: Option<u64>,
+}
+
+@derive(Copy)
+priv struct TuiStackTimedExec { priv ms: f64, priv rc: u64 }
+@derive(Copy)
+priv struct TuiStackTimedRss { priv ms: f64, priv rss: Option<u64>, priv rc: u64 }
+
+priv fn tui_stack_note(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("blood-dev bench-tui-stack: $msg") }
+priv fn tui_stack_write_stdout(text: str) needs { std.sys.Stdio } fails { TuiStackDie } { try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot write to stdout") } }
+priv fn tui_stack_open_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } { try { .Some(open_interrupt_signals()?) } catch { std.sys.IoError { .. } => .None } }
+priv fn tui_stack_close_signals(move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } { if move watch is .Some(w) { std.sys.Signals.close(move w) ?? () } }
+priv fn tui_stack_check_signals(watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } fails { TuiStackDie } {
+    if watch is .Some(w) {
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { std.sys.IoError { .. } => .None }
+        if got is .Some(sig) { fail TuiStackDie { code: signal_exit_code(sig), msg: "interrupted by signal" } }
+    }
+}
+
+priv fn tui_stack_stat_follow_os(path: std.path.OsPath) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    try { .Some(std.sys.Fs.stat_follow_os(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+priv fn tui_stack_is_dir_follow_os(path: std.path.OsPath) -> bool needs { std.sys.Fs } { tui_stack_stat_follow_os(path) is .Some(st) && st.kind is .Dir }
+priv fn tui_stack_stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { tui_stack_stat_follow_os(std.path.OsPath.from_str(path)) }
+priv fn tui_stack_is_dir_follow(path: str) -> bool needs { std.sys.Fs } { tui_stack_is_dir_follow_os(std.path.OsPath.from_str(path)) }
+priv fn tui_stack_phys_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !tui_stack_is_dir_follow(path) { return .None }
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+priv fn tui_stack_file_bytes(path: str) -> Option<u64> needs { std.sys.Fs } { match tui_stack_stat_follow(path) { .Some(st) => if st.kind is .File { .Some(st.len) } else { .None }, .None => .None } }
+priv fn tui_stack_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None } }
+priv fn tui_stack_is_executable(path: str) -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.which(path, .BinaryOnly).is_some() }
+
+
+priv fn tui_stack_make_child_env() -> Vec<str> needs { std.sys.Env } {
+    let vars: Vec<(str, str)> = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 1)
+    for v in vars {
+        if v.0.is_empty() || v.0 == "CDPATH" || v.0 == "LC_ALL" || v.0 == "BLOOD_PROFILE_STATS_FD"
+            || v.0 == "BLOOD_PROFILE_ALLOC_SITES" || v.0 == "BLOOD_PROFILE_STATS_PPID" { continue }
+        out.push("${v.0}=${v.1}")
+    }
+    out.push("LC_ALL=C")
+    out
+}
+
+priv fn tui_stack_make_cmd(argv: [str], cwd: str, env: Vec<str>) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = .Some(env.clone())
+    cmd
+}
+
+priv fn tui_stack_run_capture(argv: [str], env: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = tui_stack_make_cmd(argv, "", env)
+    cmd.stdout = .Capture; cmd.stderr = .Null
+    let .Ok(out) = (try std.sys.Process.run_status(cmd)) else { return .None }
+    if exit_code_of(out.status).to_u64() == 0 { .Some(out.stdout) } else { .None }
+}
+
+priv fn tui_stack_read_repo_dirty(repo: str, env: Vec<str>) -> bool needs { std.sys.Process } fails { TuiStackDie } {
+    let .Some(out) = tui_stack_run_capture(["git", "-C", repo.clone(), "status", "--porcelain"], env) else {
+        fail tui_stack_die("failed to read git status for repository")
+    }
+    !out.trim().is_empty()
+}
+
+priv fn tui_stack_run_ok(argv: [str], env: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = tui_stack_make_cmd(argv, "", env)
+    cmd.stdout = .Null; cmd.stderr = .Null
+    (try std.sys.Process.run_status(cmd)) is .Ok(out) && exit_code_of(out.status).to_u64() == 0
+}
+
+/// Times a single child command in-process with monotonic nanoseconds and stdin on `/dev/null`.
+priv fn tui_stack_time_exec(
+    cwd: str, move stdout: std.sys.Stream, move stderr: std.sys.Stream, argv: [str], env: Vec<str>,
+) -> TuiStackTimedExec needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = tui_stack_make_cmd(argv, cwd, env)
+    cmd.stdout = move stdout; cmd.stderr = move stderr
+    let t0: u64 = std.perf.now_ns()
+    let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+    let t1: u64 = std.perf.now_ns()
+    TuiStackTimedExec { ms: (if t1 > t0 { t1 - t0 } else { 0 }).to_f64() / 1_000_000.0, rc: exit_code_of(out.status).to_u64() }
+}
+
+priv fn tui_stack_measure_timed_rss(
+    ctx: TuiStackContext, cwd: str, log_file: str, time_file: str, argv: [str],
+) -> TuiStackTimedRss needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let has_time: bool = tui_stack_is_executable("/usr/bin/time")
+    let (is_linux, is_darwin): (bool, bool) = (has_time && ctx.host.os == "Linux", has_time && ctx.host.os == "Darwin")
+    let full: Vec<str> = if is_linux { ["/usr/bin/time", "-v", "-o", time_file.clone()] }
+        else if is_darwin { ["/usr/bin/time", "-l"] } else { [] }
+    for a in argv { full.push(a.clone()) }
+    let err_s: std.sys.Stream = if is_darwin { .File { path: time_file.clone() } } else { .MergeStdout }
+    let .Ok(te) = (try tui_stack_time_exec(cwd, .File { path: log_file.clone() }, move err_s, full, ctx.child_env)) else { return TuiStackTimedRss { ms: 0.0, rss: .None, rc: 127 } }
+    let rss: Option<u64> = if is_linux {
+        match tui_stack_read_text_opt(time_file) { .Some(t) => tui_stack_parse_linux_rss_bytes(t), .None => .None }
+    } else if is_darwin {
+        let r: Option<u64> = match tui_stack_read_text_opt(time_file) { .Some(t) => tui_stack_parse_darwin_rss_bytes(t), .None => .None }
+        if !log_file.is_empty() && (try std.sys.Fs.read(time_file)) is .Ok(data) && (try std.sys.Fs.open(log_file, .Append)) is .Ok(fd) {
+            std.sys.Fs.write_all(fd, data) ?? (); std.sys.Fs.close_quiet(move fd)
+        }
+        r
+    } else { .None }
+    TuiStackTimedRss { ms: te.ms, rss, rc: te.rc }
+}
+
+priv fn tui_stack_push_dir_pair(mut pairs: Vec<(str, str)>, dir: str, tag: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    pairs.push((dir.clone(), tag.clone()))
+    if tui_stack_phys_dir(dir) is .Some(p) { pairs.push((p, tag.clone())) }
+}
+
+priv fn tui_stack_print_sanitized_log_for(dirs: [(str, str)], call_dir: str, path: str, max_lines: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return }
+    let pairs: Vec<(str, str)> = []
+    for d in dirs { tui_stack_push_dir_pair(mut pairs, d.0, d.1) }
+    tui_stack_push_dir_pair(mut pairs, std.sys.home_dir() ?? "", "<home>")
+    tui_stack_push_dir_pair(mut pairs, call_dir, "<cwd>")
+    let pwd: str = std.sys.Env.var("PWD") ?? ""
+    if !pwd.is_empty() && pwd != call_dir { pairs.push((pwd, "<cwd>")) }
+    tui_stack_push_dir_pair(mut pairs, std.sys.temp_dir(), "<tmp>")
+    for line in tui_stack_redact_tail(std.text.from_utf8_lossy(raw), tui_stack_build_redact_rules(pairs, std.sys.Env.hostname() ?? ""), max_lines) { std.sys.Stdio.eprintln(line) }
+}
+
+priv fn tui_stack_print_sanitized_log(ctx: TuiStackContext, path: str, max_lines: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    tui_stack_print_sanitized_log_for([(ctx.work.clone(), "<work>"), (ctx.repo.clone(), "<repo>"), (ctx.blood_dir.clone(), "<blood-dir>"), (ctx.bbench_dir.clone(), "<bbench-dir>")], ctx.call_dir, path, max_lines)
+}
+
+priv fn tui_stack_finish_step(
+    ctx: TuiStackContext, watch: Option<std.sys.SignalWatcher>, res: std.Result<TuiStackTimedExec, std.sys.IoError>,
+    log: str, tail: u64, label: str, allow_one: bool,
+) -> TuiStackTimedExec needs { TuiStackRunner } fails { TuiStackDie } {
+    tui_stack_check_signals(watch)?
+    let .Ok(te) = res else { tui_stack_print_sanitized_log(ctx, log, tail); fail tui_stack_die("failed to start $label") }
+    if te.rc != 0 && !(allow_one && te.rc == 1) { tui_stack_print_sanitized_log(ctx, log, tail); fail tui_stack_die("$label failed (rc=${te.rc})") }
+    te
+}
+
+priv fn tui_stack_sysctl_str(key: str, env: Vec<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } { if tui_stack_is_executable("sysctl") { tui_stack_run_capture(["sysctl", "-n", key.clone()], env) } else { .None } }
+
+priv fn tui_stack_host_os_arch(env: Vec<str>) -> (str, str) needs { std.sys.Env, std.sys.Process } {
+    let os: str = match std.os.target() { .Linux => "Linux", .MacOs => "Darwin", _ => (tui_stack_run_capture(["uname", "-s"], env) ?? "unknown").trim() }
+    let arch: str = match std.os.host_arch() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => if os == "Darwin" { "arm64" } else { "aarch64" },
+        .None => (tui_stack_run_capture(["uname", "-m"], env) ?? "unknown").trim(),
+    }
+    (os, arch)
+}
+
+priv fn tui_stack_collect_host_profile(os: str, arch: str, env: Vec<str>) -> TuiStackHostProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cpu: str = if os == "Linux" {
+        match tui_stack_read_text_opt("/proc/cpuinfo") { .Some(t) => tui_stack_parse_proc_cpu(t), .None => "unknown" }
+    } else if os == "Darwin" {
+        let t: str = (tui_stack_sysctl_str("machdep.cpu.brand_string", env) ?? "").trim()
+        if t.is_empty() { "unknown" } else { t }
+    } else { "unknown" }
+    let mem_bytes: u64 = if os == "Linux" {
+        match tui_stack_read_text_opt("/proc/meminfo") { .Some(t) => tui_stack_parse_proc_mem_bytes(t), .None => 0 }
+    } else if os == "Darwin" { tui_stack_parse_uint_strict((tui_stack_sysctl_str("hw.memsize", env) ?? "").trim()) ?? 0 } else { 0 }
+    TuiStackHostProfile { os: os.clone(), arch: arch.clone(), cpu, cores: ab_cpu_count(), mem_bytes }
+}
+
+priv fn tui_stack_looks_like_repo(dir: str) -> bool needs { std.sys.Fs } { tui_stack_stat_follow(std.path.join(dir, "workspace.blood")).is_some() && tui_stack_is_dir_follow(std.path.join(dir, "apps/bfzf")) }
+
+priv fn tui_stack_discover_repo(call_dir: str, repo_arg: Option<str>) -> str needs { std.sys.Fs } fails { TuiStackDie } {
+    if repo_arg is .Some(r) {
+        let cand: str = if std.path.is_abs(r) { r.clone() } else { std.path.join(call_dir, r) }
+        let .Some(resolved) = tui_stack_phys_dir(cand) else { fail tui_stack_die("cannot resolve repository directory from --repo") }
+        if !tui_stack_looks_like_repo(resolved) { fail tui_stack_die("cannot resolve repository directory from --repo") }
+        return resolved
+    }
+    let cur: str = call_dir.clone()
+    loop {
+        if tui_stack_looks_like_repo(cur) { return cur }
+        let .Ok(parent) = (try std.path.parent(cur)) else { break () }
+        if parent == cur || parent.is_empty() { break () }
+        cur = parent
+    }
+    fail tui_stack_die("cannot resolve repository directory (pass --repo DIR)")
+}
+
+priv fn tui_stack_resolve_bin(call_dir: str, raw: str, label: str) -> (str, str) needs { std.sys.Env, std.sys.Fs } fails { TuiStackDie } {
+    if !raw.contains("/") {
+        let .Some(found) = std.sys.which(raw, .BinaryOnly) else { fail tui_stack_die("$label binary not found in PATH") }
+        return (raw.clone(), if std.path.is_abs(found) { std.path.parent(found) ?? "" } else { "" })
+    }
+    let cand: str = if std.path.is_abs(raw) { raw.clone() } else { std.path.join(call_dir, raw) }
+    if !tui_stack_is_executable(cand) { fail tui_stack_die("$label binary is not executable") }
+    let dir_raw: str = std.path.parent(cand) ?? ""
+    let dir: str = if std.path.is_abs(raw) { dir_raw } else { tui_stack_phys_dir(dir_raw) ?? "" }
+    if dir.is_empty() { fail tui_stack_die("cannot resolve $label directory") }
+    let base: str = std.path.file_name(cand) ?? ""
+    if base.is_empty() { fail tui_stack_die("$label binary is not executable") }
+    (if std.path.is_abs(raw) { raw.clone() } else { std.path.join(dir, base) }, dir)
+}
+
+priv fn tui_stack_adhoc_sign(os: str, bin: str, env: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } { if os == "Darwin" && tui_stack_is_executable("codesign") { let _ = tui_stack_run_ok(["codesign", "-f", "-s", "-", bin.clone()], env) } }
+
+priv fn tui_stack_ensure_bbench(mut ctx: TuiStackContext, watch: Option<std.sys.SignalWatcher>) -> str needs { TuiStackRunner } fails { TuiStackDie } {
+    if ctx.bbench_bin is .Some(b) { return b.clone() }
+    tui_stack_check_signals(watch)?
+    let (db, out, log): (str, str, str) = (std.path.join(ctx.work, "db-bbench"), std.path.join(ctx.work, "bbench"), std.path.join(ctx.work, "build-bbench.log"))
+    tui_stack_note("building bbench from checkout...")
+    let res: std.Result<TuiStackTimedExec, std.sys.IoError> = try tui_stack_time_exec(
+        ctx.src_dir, .File { path: log.clone() }, .MergeStdout,
+        [ctx.blood_bin.clone(), "--db", db, "build", "--dev", "bbench.main", "-o", out.clone()], ctx.child_env,
+    )
+    let _ = tui_stack_finish_step(ctx, watch, res, log, 30, "blood build for bbench.main", false)?
+    tui_stack_adhoc_sign(ctx.host.os, out, ctx.child_env)
+    ctx.bbench_bin = .Some(out.clone())
+    out
+}
+
+priv fn tui_stack_strip_copy_bytes(os: str, src: str, dst: str, env: Vec<str>) -> Option<u64> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !tui_stack_is_executable("strip") || (try std.sys.Fs.copy_file(src, dst)) is .Err(_) { return .None }
+    let ok: bool = if os == "Darwin" { tui_stack_run_ok(["strip", dst.clone()], env) }
+        else { tui_stack_run_ok(["strip", "--strip-all", "--", dst.clone()], env) || tui_stack_run_ok(["strip", "--", dst.clone()], env) }
+    let sz: Option<u64> = if ok { tui_stack_file_bytes(dst) } else { .None }
+    std.sys.Fs.remove(dst) ?? ()
+    sz
+}
+
+priv fn tui_stack_populate_scratch_tree(repo: str, src_dir: str, os: str, env: Vec<str>, watch: Option<std.sys.SignalWatcher>) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { TuiStackDie } {
+    try { std.sys.Fs.make_dir_all(src_dir)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot create scratch source dir") }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(repo)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot list repository directory") }
+    let (fast, slow): (str, str) = if os == "Darwin" { ("-cR", "-R") } else { ("-al", "-a") }
+    for e in entries {
+        tui_stack_check_signals(watch)?
+        if e.name.starts_with(".") || e.name == "target" || e.name.ends_with(".db") || e.name.contains(".db-") { continue }
+        let (src, dst): (str, str) = (std.path.join(repo, e.name), std.path.join(src_dir, e.name))
+        if tui_stack_stat_follow(src).is_none() { continue }
+        if !tui_stack_run_ok(["cp", fast.clone(), "--", src.clone(), dst.clone()], env) {
+            tui_stack_check_signals(watch)?; std.sys.Fs.remove_tree(dst) ?? ()
+            if !tui_stack_run_ok(["cp", slow.clone(), "--", src, dst], env) { tui_stack_check_signals(watch)?; fail tui_stack_die("cannot populate scratch source dir") }
+        }
+    }
+}
+
+priv fn tui_stack_restore_touched(orig: str, dst: str) needs { std.sys.Fs } { std.sys.Fs.remove(dst) ?? (); if !(std.sys.Fs.exists(dst) ?? true) { let _ = std.sys.Fs.copy_file(orig, dst) ?? 0 } }
+priv fn tui_stack_run_check(ctx: TuiStackContext, db: str, pkg: str, log: str) -> std.Result<TuiStackTimedExec, std.sys.IoError> needs { std.sys.Process } { try tui_stack_time_exec(ctx.src_dir, .File { path: log.clone() }, .MergeStdout, [ctx.blood_bin.clone(), "--db", db.clone(), "check", "$pkg/"], ctx.child_env) }
+
+priv fn tui_stack_measure_warm_1line(ctx: TuiStackContext, app: TuiStackApp, db: str, watch: Option<std.sys.SignalWatcher>) -> f64 needs { TuiStackRunner } fails { TuiStackDie } {
+    tui_stack_check_signals(watch)?
+    let (name, pkg, _, rel): (str, str, str, str) = tui_stack_app_meta(app)
+    let tf: str = std.path.join(ctx.src_dir, rel)
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(tf)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot touch $rel: not a regular file in scratch dir") }
+    if !(st.kind is .File) { fail tui_stack_die("cannot touch $rel: not a regular file in scratch dir") }
+    let .Some(src_phys) = tui_stack_phys_dir(ctx.src_dir) else { fail tui_stack_die("cannot resolve physical scratch dir for $rel") }
+    let .Some(tf_dir_phys) = tui_stack_phys_dir(std.path.parent(tf) ?? "") else { fail tui_stack_die("cannot resolve physical scratch dir for $rel") }
+    if tf_dir_phys != src_phys && !tf_dir_phys.starts_with("$src_phys/") { fail tui_stack_die("cannot touch $rel: parent directory escapes scratch dir (symlinked tree?)") }
+    let orig: str = std.path.join(ctx.work, "orig-$name.blood")
+    let orig_bytes: Vec<u8> = try { let _ = std.sys.Fs.copy_file(tf, orig)?; std.sys.Fs.read(orig)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot snapshot $rel in scratch dir") }
+    // Unlink before writing so a hardlinked scratch file never mutates the live checkout inode.
+    try { std.sys.Fs.remove(tf)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot unlink $rel in scratch dir") }
+    if std.sys.Fs.exists(tf) ?? true { fail tui_stack_die("cannot unlink $rel in scratch dir") }
+    let touched: std.bytes.Bytes = std.bytes.Bytes.with_capacity(orig_bytes.len() + 32)
+    touched.push_bytes(orig_bytes); touched.push_str("\n// bench-warm-1line-touch\n")
+    if (try std.sys.Fs.write(tf, std.bytes.Bytes.into_vec(move touched))) is .Err(_) { tui_stack_restore_touched(orig, tf); fail tui_stack_die("cannot write touched $rel in scratch dir") }
+    let log: str = std.path.join(ctx.work, "ck1-$name.log")
+    let res: std.Result<TuiStackTimedExec, std.sys.IoError> = tui_stack_run_check(ctx, db, pkg, log)
+    tui_stack_restore_touched(orig, tf)
+    tui_stack_finish_step(ctx, watch, res, log, 20, "warm 1-line check for $pkg", false)?.ms
+}
+
+priv fn tui_stack_measure_compile(ctx: TuiStackContext, app: TuiStackApp, watch: Option<std.sys.SignalWatcher>) -> (str, TuiStackCompileMetrics) needs { TuiStackRunner } fails { TuiStackDie } {
+    let (name, pkg, entry, _): (str, str, str, str) = tui_stack_app_meta(app)
+    let (db, bin): (str, str) = (std.path.join(ctx.work, "db-$name"), std.path.join(ctx.work, "bin-$name"))
+    std.sys.Fs.remove_tree(db) ?? (); std.sys.Fs.remove(bin) ?? ()
+
+    tui_stack_check_signals(watch)?
+    let ck_log: str = std.path.join(ctx.work, "ck-$name.log")
+    let ck_cold: TuiStackTimedExec = tui_stack_finish_step(ctx, watch, tui_stack_run_check(ctx, db, pkg, ck_log), ck_log, 30, "blood check for $pkg", false)?
+
+    let build_argv: Vec<str> = [ctx.blood_bin.clone(), "--db", db.clone(), "build", tui_stack_profile_flag(ctx.cfg.profile), "--opt", "${ctx.cfg.opt}", "--lto", tui_stack_lto_str(ctx.cfg.lto)]
+    if ctx.cfg.target is .Some(t) { build_argv.push("--target"); build_argv.push(t.clone()) }
+    build_argv.push(entry.clone()); build_argv.push("-o"); build_argv.push(bin.clone())
+    let (b_log, b_tf): (str, str) = (std.path.join(ctx.work, "build-$name.log"), std.path.join(ctx.work, "brss-$name.txt"))
+    let b_res: TuiStackTimedRss = tui_stack_measure_timed_rss(ctx, ctx.src_dir, b_log, b_tf, build_argv)
+    tui_stack_check_signals(watch)?
+    if b_res.rc != 0 { tui_stack_print_sanitized_log(ctx, b_log, 30); fail tui_stack_die("blood build failed for $entry (rc=${b_res.rc})") }
+    let .Some(bin_bytes) = tui_stack_file_bytes(bin) else { fail tui_stack_die("expected built binary missing for $name") }
+
+    let ckw_log: str = std.path.join(ctx.work, "ckw-$name.log")
+    let ck_noop: TuiStackTimedExec = tui_stack_finish_step(ctx, watch, tui_stack_run_check(ctx, db, pkg, ckw_log), ckw_log, 20, "warm noop check for $pkg", false)?
+    let ck_1line: Option<f64> = if ctx.cfg.warm_1line is .Measure { .Some(tui_stack_measure_warm_1line(ctx, app, db, watch)?) } else { .None }
+    let strip_bytes: Option<u64> = tui_stack_strip_copy_bytes(ctx.host.os, bin, std.path.join(ctx.work, "bin-$name.stripped"), ctx.child_env)
+    tui_stack_adhoc_sign(ctx.host.os, bin, ctx.child_env); tui_stack_check_signals(watch)?
+    (bin, TuiStackCompileMetrics {
+        check_cold_ms: ck_cold.ms, build_cold_ms: b_res.ms, check_warm_noop_ms: ck_noop.ms,
+        check_warm_1line_ms: ck_1line, build_peak_rss_bytes: b_res.rss,
+        binary_bytes: bin_bytes, binary_stripped_bytes: strip_bytes,
+    })
+}
+
+priv fn tui_stack_run_bfzf_query(
+    ctx: TuiStackContext, bbench: str, bin: str, corpus_path: str, cbytes: u64, query: str, slug: str,
+    watch: Option<std.sys.SignalWatcher>,
+) -> (TuiStackQueryMetrics, Option<u64>) needs { TuiStackRunner } fails { TuiStackDie } {
+    tui_stack_check_signals(watch)?
+    let (out_f, err_f, json_f): (str, str, str) = (std.path.join(ctx.work, "bfzf-out.txt"), std.path.join(ctx.work, "bfzf-err-$slug.log"), std.path.join(ctx.work, "bbench-$slug.json"))
+    // One untimed run checks exit status (0 or 1) and records the exact match count.
+    let cte: TuiStackTimedExec = tui_stack_finish_step(ctx, watch, try tui_stack_time_exec(
+        "", .File { path: out_f.clone() }, .File { path: err_f.clone() },
+        [bin.clone(), "-j", "${ctx.cfg.threads}", "-f", query.clone(), "--", corpus_path.clone()], ctx.child_env,
+    ), err_f, 20, "bfzf query ($query)", true)?
+    let out_bytes: Vec<u8> = try { std.sys.Fs.read(out_f)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot read bfzf output: $query") }
+    // Timed runs go through bbench direct exec with regular-file stdin (fd 0) and optional --pin.
+    let argv: Vec<str> = [
+        bbench.clone(), "--shell", "none", "--no-verify", "--quiet",
+        "--runs", "${ctx.cfg.runs}", "--warmup", "${ctx.cfg.warmup}",
+        "--stdin", corpus_path.clone(), "--json", json_f.clone(),
+    ]
+    if cte.rc == 1 { argv.push("--ignore-failure") }
+    if ctx.cfg.pin_core is .Some(cpu) { argv.push("--pin"); argv.push("$cpu") }
+    argv.push("--"); argv.push("${std.os.shell_quote(bin)} -j ${ctx.cfg.threads} -f ${std.os.shell_quote(query)}")
+    let _ = tui_stack_finish_step(ctx, watch, try tui_stack_time_exec("", .Null, .File { path: err_f.clone() }, argv, ctx.child_env), err_f, 20, "bbench ($query)", false)?
+    let .Some(jtext) = tui_stack_read_text_opt(json_f) else { fail tui_stack_die("bbench produced no JSON report: $query") }
+    let bq: TuiStackBbenchQuery = tui_stack_parse_bbench_query(jtext)?
+    (TuiStackQueryMetrics { slug: slug.clone(), median_ms: bq.median_ms, mib_s: tui_stack_mib_per_sec(cbytes, bq.median_ms), matches_count: tui_stack_count_lines_bytes(out_bytes) }, bq.peak_rss_bytes)
+}
+
+priv fn tui_stack_emit_row_to(out_path: Option<std.path.OsPath>, row_json: str) needs { std.sys.Fs, std.sys.Stdio } fails { TuiStackDie } {
+    if !tui_stack_validate_row(row_json) { fail tui_stack_die("generated row failed schema check") }
+    let line: str = "$row_json\n"
+    let .Some(path) = out_path else { tui_stack_write_stdout(line)?; return }
+    if path.parent() is .Some(pb) && !pb.is_empty() {
+        let parent: std.path.OsPath = std.path.OsPath.from_bytes(pb)
+        match try std.sys.Fs.stat_follow_os(parent) {
+            .Ok(st) => if !(st.kind is .Dir) { fail tui_stack_die("cannot create parent directory for --out") },
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+                // std.sys.Fs has no make_dir_all_os yet (and this standalone package builds against
+                // the released std-store); delegate UTF-8 parents to std.sys.Fs.make_dir_all and
+                // fail closed for missing non-UTF-8 parents instead of duplicating mkdir_all here.
+                let .Ok(ps) = (try parent.to_str()) else {
+                    fail tui_stack_die("cannot create parent directory for --out (non-UTF-8 parent must already exist)")
+                }
+                try { std.sys.Fs.make_dir_all(ps)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot create parent directory for --out") }
+            },
+            .Err(_) => fail tui_stack_die("cannot create parent directory for --out"),
+        }
+    }
+    let fd: std.os.Fd = try { std.sys.Fs.open_os(path, .Append)? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot write to --out") }
+    let wr: std.Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, line)
+    std.sys.Fs.close_quiet(move fd)
+    if wr is .Err(_) { fail tui_stack_die("cannot write to --out") }
+}
+
+priv fn tui_stack_resolve_corpus_commit(ctx: TuiStackContext) -> str needs { std.sys.Process } fails { TuiStackDie } {
+    let t: str = (tui_stack_run_capture(["git", "-C", ctx.repo.clone(), "rev-parse", "--verify", "--end-of-options", "${ctx.cfg.corpus_rev}^{commit}"], ctx.child_env) ?? "").trim()
+    if !t.is_empty() { return t }
+    if !ctx.cfg.corpus_rev_explicit {
+        let h: str = (tui_stack_run_capture(["git", "-C", ctx.repo.clone(), "rev-parse", "--verify", "HEAD^{commit}"], ctx.child_env) ?? "").trim()
+        if !h.is_empty() { return h }
+        fail tui_stack_die("cannot resolve default corpus rev ${ctx.cfg.corpus_rev} or HEAD")
+    }
+    fail tui_stack_die("invalid --corpus-rev (not a commit in repository)")
+}
+
+priv fn tui_stack_run_bfzf(mut ctx: TuiStackContext, watch: Option<std.sys.SignalWatcher>) needs { TuiStackRunner } fails { TuiStackDie } {
+    tui_stack_note("building bfzf (${tui_stack_profile_str(ctx.cfg.profile)}, opt=${ctx.cfg.opt}, lto=${tui_stack_lto_str(ctx.cfg.lto)})...")
+    let (bin, compile): (str, TuiStackCompileMetrics) = tui_stack_measure_compile(ctx, .Bfzf, watch)?
+    let load: Option<f64> = match ab_read_loadavg() { .Some(la) if la.m1 >= 0.0 => .Some(la.m1), _ => .None }
+    let steal: Option<u64> = if ctx.host.os == "Linux" { match tui_stack_read_text_opt("/proc/stat") { .Some(t) => tui_stack_parse_proc_steal(t), .None => .None } } else { .None }
+    let recorded_at: str = tui_stack_format_utc_seconds(std.sys.Clock.wall())
+    let resolved_full: str = tui_stack_resolve_corpus_commit(ctx)?
+    let eff_sha: str = resolved_full[0..std.num.min(resolved_full.len(), 10)].clone()
+
+    let (queries, corpus_meta, rt_rss): (Vec<TuiStackQueryMetrics>, Option<TuiStackCorpusMeta>, Option<u64>) = ([], .None, .None)
+    if ctx.cfg.target.is_none() {
+        let bbench: str = tui_stack_ensure_bbench(mut ctx, watch)?
+        let .Some(raw_paths) = tui_stack_run_capture(["git", "-C", ctx.repo.clone(), "ls-tree", "-r", "--name-only", resolved_full], ctx.child_env) else { fail tui_stack_die("failed to read corpus tree") }
+        let (corpus_buf, uniq): (std.bytes.Bytes, u64) = try { tui_stack_build_corpus(raw_paths, TUI_STACK_CORPUS_LINES)? } catch { TuiStackDie { .. } => fail tui_stack_die("empty corpus at $eff_sha") }
+        let (cbytes, csha): (u64, str) = (corpus_buf.len(), std.enc.hex_32(std.crypto.sha256(corpus_buf.view_of())))
+        let corpus_path: str = std.path.join(ctx.work, "corpus-100k.txt")
+        try { std.sys.Fs.write(corpus_path, std.bytes.Bytes.into_vec(move corpus_buf))? } catch { std.sys.IoError { .. } => fail tui_stack_die("failed to build corpus file") }
+        tui_stack_note("running bfzf -j ${ctx.cfg.threads} on 100k-line corpus ($uniq unique @ $eff_sha, $cbytes B)...")
+        let specs: [(str, str); 4] = [("instclose", "q_instclose"), ("cli_verdict", "q_cli_verdict"), ("test", "q_test"), ("compiler blood !test", "q_multi")]
+        for i in 0..4 {
+            let (qm, rss): (TuiStackQueryMetrics, Option<u64>) = tui_stack_run_bfzf_query(ctx, bbench, bin, corpus_path, cbytes, specs[i].0, specs[i].1, watch)?
+            if specs[i].1 == "q_test" { rt_rss = rss }
+            queries.push(qm)
+        }
+        corpus_meta = .Some(TuiStackCorpusMeta { rev: eff_sha, unique_lines: uniq, lines: TUI_STACK_CORPUS_LINES, bytes: cbytes, sha256: .Some(csha) })
+    }
+    tui_stack_check_signals(watch)?
+    let json: str = try { tui_stack_encode_row(TuiStackBenchRow {
+        recorded_at, app: .Bfzf, repo_rev: ctx.repo_rev.clone(), repo_dirty: ctx.repo_dirty,
+        bv: ctx.bv.clone(), blood_rev: ctx.cfg.blood_rev.clone(),
+        profile: ctx.cfg.profile, opt: ctx.cfg.opt, lto: ctx.cfg.lto, target: ctx.cfg.target.clone(),
+        runs: ctx.cfg.runs, warmup: ctx.cfg.warmup, threads: ctx.cfg.threads, pin_core: ctx.cfg.pin_core,
+        corpus: corpus_meta, host_profile: ctx.host.clone(), host_load_1m: load, steal_jiffies: steal,
+        peak_rss_floor_bytes: ctx.rss_floor, compile, queries, runtime_peak_rss_bytes: rt_rss,
+    })? } catch { std.json.Bad { .. } => fail tui_stack_die("cannot format bfzf result") }
+    tui_stack_emit_row_to(ctx.out_path, json)?
+}
+
+priv fn tui_stack_run_in_work(mut ctx: TuiStackContext, watch: Option<std.sys.SignalWatcher>) needs { TuiStackRunner } fails { TuiStackDie } {
+    tui_stack_check_signals(watch)?
+    let floor_res: TuiStackTimedRss = tui_stack_measure_timed_rss(ctx, "", std.path.join(ctx.work, "rss-floor.log"), std.path.join(ctx.work, "rss-floor.txt"), ["true"])
+    ctx.rss_floor = if floor_res.rc == 0 { floor_res.rss } else { .None }
+    if ctx.cfg.warm_1line is .Measure {
+        let src_dir: str = std.path.join(ctx.work, "src")
+        tui_stack_populate_scratch_tree(ctx.repo, src_dir, ctx.host.os, ctx.child_env, watch)?
+        ctx.src_dir = src_dir
+    }
+    for i in 0..ctx.cfg.apps.len() { match ctx.cfg.apps[i] { .Bfzf => tui_stack_run_bfzf(mut ctx, watch)? } }
+}
+
+priv fn tui_stack_run_cli(raw: [std.bytes.Bytes]) needs { TuiStackRunner } fails { TuiStackDie } {
+    let call_dir: str = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => fail tui_stack_die("cannot determine working directory") }
+    let cfg: TuiStackConfig = match tui_stack_parse_args_bytes(raw, std.sys.Env.var_bytes("BLOOD"))? {
+        .Help { text } => { tui_stack_write_stdout(text)?; return },
+        .Run { cfg } => cfg,
+    }
+    if cfg.out is .File { path, .. } && tui_stack_is_dir_follow_os(path) { fail tui_stack_die("--out is a directory") }
+    if !tui_stack_is_executable("git") { fail tui_stack_die("required command not found: git") }
+    let child_env: Vec<str> = tui_stack_make_child_env()
+    let (os, arch): (str, str) = tui_stack_host_os_arch(child_env)
+    if cfg.pin_core.is_some() && os != "Linux" { fail tui_stack_die("--pin-core is only supported on Linux") }
+    if cfg.mode is .DryRun { tui_stack_write_stdout("${tui_stack_encode_dry_run(cfg)}\n")?; return }
+    let repo: str = tui_stack_discover_repo(call_dir, cfg.repo_arg)?
+    let (blood_bin, blood_dir): (str, str) = tui_stack_resolve_bin(call_dir, cfg.blood_bin, "--blood")?
+    let (bbench_bin, bbench_dir): (Option<str>, str) = match cfg.bbench_arg {
+        .Some(raw) => { let (b, d): (str, str) = tui_stack_resolve_bin(call_dir, raw, "--bbench")?; (.Some(b), d) },
+        .None => match std.sys.which("bbench", .BinaryOnly) {
+            .Some(found) => (.Some("bbench"), if std.path.is_abs(found) { std.path.parent(found) ?? "" } else { "" }),
+            .None => (.None, ""),
+        },
+    }
+    let out_path: Option<std.path.OsPath> = match cfg.out {
+        .Stdout => .None,
+        .Default => .Some(std.path.OsPath.from_str(std.path.join(repo, TUI_STACK_DEFAULT_OUT_REL))),
+        .File { path, .. } => .Some(if path.is_absolute() { path.clone() } else { std.path.OsPath.from_str(call_dir).join_path(path) }),
+    }
+    let ver_lines: Vec<str> = (tui_stack_run_capture([blood_bin.clone(), "--version"], child_env) ?? "").lines()
+    let bv_raw: TuiStackBloodVersion = tui_stack_parse_blood_version(if ver_lines.is_empty() { "" } else { ver_lines[0] })
+    let bv: TuiStackBloodVersion = TuiStackBloodVersion { image: if cfg.blood_image.is_some() { cfg.blood_image.clone() } else { bv_raw.image }, ..bv_raw }
+    let rev_t: str = (tui_stack_run_capture(["git", "-C", repo.clone(), "rev-parse", "--short=10", "HEAD"], child_env) ?? "").trim()
+    let repo_rev: str = if rev_t.is_empty() { "unknown" } else { rev_t }
+    let repo_dirty: bool = tui_stack_read_repo_dirty(repo, child_env)?
+    let host: TuiStackHostProfile = tui_stack_collect_host_profile(os, arch, child_env)
+    let watch: Option<std.sys.SignalWatcher> = tui_stack_open_signals()
+    let .Ok(td) = (try std.r#test.TempDir.with_prefix("tui-stack-bench")) else { tui_stack_close_signals(move watch); fail tui_stack_die("cannot create temp dir (check TMPDIR)") }
+    let (work, keep): (str, bool) = (td.path(), cfg.work_dir is .Keep)
+    let ctx: TuiStackContext = TuiStackContext {
+        cfg, host, call_dir, repo: repo.clone(), src_dir: repo, work, blood_bin, blood_dir,
+        bbench_bin, bbench_dir, out_path, child_env, repo_rev, repo_dirty, bv, rss_floor: .None,
+    }
+    let outcome: std.Result<(), TuiStackDie> = try tui_stack_run_in_work(mut ctx, watch)
+    if keep {
+        let kept: str = std.r#test.TempDir.keep(move td)
+        tui_stack_note("kept scratch dir under TMPDIR: ${std.path.file_name(kept) ?? "<work>"}")
+    } else { std.r#test.TempDir.close_quiet(move td) }
+    tui_stack_close_signals(move watch)
+    if outcome is .Err(e) { fail e }
+}
+
+priv fn bench_tui_stack_raw(raw: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { std.sys.Signals.Live } {
+        try { tui_stack_run_cli(raw)?; 0u8 } catch { TuiStackDie { code, msg } => { tui_stack_note(msg); code } }
+    }
+}
+
+priv fn bench_tui_stack_words(words: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(words.len())
+    for w in words {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w.len())
+        b.push_str(w)
+        raw.push(move b)
+    }
+    bench_tui_stack_raw(raw.view_of())
+}

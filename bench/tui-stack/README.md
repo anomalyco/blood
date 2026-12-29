@@ -1,31 +1,30 @@
 # tui-stack
 
-Standalone pure-Blood benchmark runner (no `sh`, `awk`, `jq`, `perl`, or Python) for tracking
-compile time, incremental check latency, binary size, peak RSS, and runtime throughput of the
-Blood TUI stack (`apps/bfzf`) across Blood compiler releases. It lives outside `workspace.blood`
-and depends only on `std`, `apps/bbench` (via `--bbench`, `PATH`, or built from the checkout), and
-OS tools `git`, `cp`, and optional `/usr/bin/time`, `strip`, and `codesign`.
+Pure-Blood benchmark runner (no `sh`, `awk`, `jq`, `perl`, or Python) for tracking compile time,
+incremental check latency, binary size, peak RSS, and runtime throughput of the Blood TUI stack
+(`apps/bfzf`) across Blood compiler releases. It lives in `apps/bdev/bench/tui_stack/` as
+`blood-dev bench-tui-stack` (using `std.sys.*` with no `std.os.Libc` or FFI), and invokes
+`apps/bbench` (via `--bbench`, `PATH`, or built from the checkout) plus OS tools `git`, `cp`, and
+optional `/usr/bin/time`, `strip`, and `codesign`.
 
 ## Usage
 
-Run from `bench/tui-stack/` using a separate store (the runner discovers the repository root from
-the current directory, or pass `--repo DIR`):
+Run via `blood-dev bench-tui-stack` from the repository root (the runner discovers the repository
+root from the current directory, or pass `--repo DIR`):
 
 ```sh
 # Run unit tests (including CLI, raw-byte OsPath, redaction, and schema checks)
-blood --db /tmp/tui-stack-db test .
+blood test apps/bdev/bench/tui_stack/tui_stack_tests.blood
 
-# Preview planned configuration without building
-blood --db /tmp/tui-stack-db run --dev -- --dry-run
-
-# Build the standalone runner binary once, then run from the repo root (or anywhere with --repo)
-blood --db /tmp/tui-stack-db build --dev bench.tui_stack.main -o /tmp/tui-stack-bench
+# Build blood-dev once, then preview planned configuration without building
+blood build --dev bdev.main -o /tmp/blood-dev
+/tmp/blood-dev bench-tui-stack --dry-run
 
 # Append one `blood.app-bench/1` JSONL row per app to bench/tui-stack/releases.jsonl
-/tmp/tui-stack-bench --blood /path/to/blood --opt 2 --lto thin --runs 5 --warmup 1
+/tmp/blood-dev bench-tui-stack --blood /path/to/blood --opt 2 --lto thin --runs 5 --warmup 1
 
 # Single app to stdout with Linux core pinning and an optional prebuilt bbench
-/tmp/tui-stack-bench --blood /path/to/blood --bbench /path/to/bbench --apps bfzf --pin-core 0 --out -
+/tmp/blood-dev bench-tui-stack --blood /path/to/blood --bbench /path/to/bbench --apps bfzf --pin-core 0 --out -
 ```
 
 ## Notes
@@ -51,8 +50,9 @@ blood --db /tmp/tui-stack-db build --dev bench.tui_stack.main -o /tmp/tui-stack-
   effects. `--runs` is bounded to `1..10000`, `--warmup` to `0..10000`, and `--threads` to `1..8`.
 - **No hostnames or paths emitted:** JSONL output, `--dry-run` JSON, and stderr diagnostics omit
   or redact hostnames and filesystem paths. `host_profile` records only `os`, `arch`, `cpu`,
-  `cores` (`std.os.cpu_count`), and `mem_bytes`, alongside optional `host_load_1m`
-  (`std.perf.host_loadavg_1m`), Linux `steal_jiffies`, and `peak_rss_floor_bytes` (`/usr/bin/time`
+  `cores` (via `blood-dev`'s `ab_cpu_count`), and `mem_bytes`, alongside optional `host_load_1m`
+  (via `ab_read_loadavg`, non-negative 1-minute load), Linux `steal_jiffies`, and
+  `peak_rss_floor_bytes` (`/usr/bin/time`
   baseline on `true`). Custom `--out` paths are displayed as their basename in `--dry-run`,
   `--keep-work` prints only the scratch directory basename under `TMPDIR`, and failed command log
   tails redact workspace, scratch, compiler, `bbench`, home, physical and logical `PWD`, temp, and
