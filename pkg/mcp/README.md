@@ -33,8 +33,10 @@ mutable local state, and `std.mem.Arena`.
   and `_meta["io.modelcontextprotocol/serverInfo"]`. `CacheableResult` methods (`server/discover`,
   `tools/list`, `resources/list`, `resources/templates/list`, `resources/read`, `prompts/list`)
   also include `ttlMs` and `cacheScope` configured session-wide via `Session.Config.cache`
-  (`CachePolicy` and `CachePolicy.Scope`, defaulting to `ttl: .None` / `"ttlMs":0` and `.Private`).
-  Negative durations fail `Session.new` with `Error.Kind.InvalidConfig`; sub-millisecond durations
+  (`CachePolicy` and `CachePolicy.Scope`, defaulting to `ttl: .None` / `"ttlMs":0` and `.Private`),
+  or overridden for one `resources/read` reply via `Session.reply_resource_contents`'s optional
+  `cache` parameter. Negative durations fail `Session.new` and `Session.reply_resource_contents`
+  with `Error.Kind.InvalidConfig` (leaving the call pending on reply); sub-millisecond durations
   truncate toward zero. Because this setting covers dynamic `resources/read` contents as well as
   discovery and lists, set `.Public` only when no cacheable response is user-specific (it allows
   shared caches to reuse responses across authorization contexts). `tools/call` and `prompts/get`
