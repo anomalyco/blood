@@ -3091,17 +3091,17 @@ exit 0
 EOF
 chmod +x "$blcr_dir/bin/readelf" || exit 2
 {
-    printf 'set -eu\nwork=%s\ncross=0\nkeep=0\n' "$blcr_dir/w"
-    sed -n '/^die() {$/,/^}$/p' "$blcr"
-    sed -n '/^check_probe_no_relr() {$/,/^}$/p' "$blcr"
-    sed -n '/^check_sysroot_probe_elf() {$/,/^}$/p' "$blcr"
+    printf 'set -eu\nwork=$1\ncross=0\nkeep=0\n' &&
+    sed -n '/^die() {$/,/^}$/p' "$blcr" &&
+    sed -n '/^check_probe_no_relr() {$/,/^}$/p' "$blcr" &&
+    sed -n '/^check_sysroot_probe_elf() {$/,/^}$/p' "$blcr" &&
     printf 'check_sysroot_probe_elf\n'
-} > "$blcr_dir/run.sh"
+} > "$blcr_dir/run.sh" || exit 2
 run_ok "build-linux-compiler-release probe ELF check accepts clean probe" \
-    env PATH="$blcr_dir/bin:$PATH" sh "$blcr_dir/run.sh"
+    env PATH="$blcr_dir/bin:$PATH" sh "$blcr_dir/run.sh" "$blcr_dir/w"
 for flag in -n -d -V; do
     _pr_rc=0
-    env PATH="$blcr_dir/bin:$PATH" STUB_READELF_FAIL="$flag" sh "$blcr_dir/run.sh" >"$last_out" 2>"$last_err" || _pr_rc=$?
+    env PATH="$blcr_dir/bin:$PATH" STUB_READELF_FAIL="$flag" sh "$blcr_dir/run.sh" "$blcr_dir/w" >"$last_out" 2>"$last_err" || _pr_rc=$?
     if [ "$_pr_rc" -eq 2 ] && grep -q "readelf $flag failed on sysroot probe binary" "$last_err"; then
         pass "build-linux-compiler-release fails closed (exit 2) when readelf $flag fails"
     else
@@ -3109,7 +3109,7 @@ for flag in -n -d -V; do
     fi
 done
 _pr_rc=0
-env PATH="$blcr_dir/bin:$PATH" STUB_READELF_RELR=1 sh "$blcr_dir/run.sh" >"$last_out" 2>"$last_err" || _pr_rc=$?
+env PATH="$blcr_dir/bin:$PATH" STUB_READELF_RELR=1 sh "$blcr_dir/run.sh" "$blcr_dir/w" >"$last_out" 2>"$last_err" || _pr_rc=$?
 if [ "$_pr_rc" -eq 2 ] && grep -q 'sysroot probe binary carries DT_RELR' "$last_err"; then
     pass "build-linux-compiler-release rejects DT_RELR on sysroot probe binary (exit 2)"
 else
