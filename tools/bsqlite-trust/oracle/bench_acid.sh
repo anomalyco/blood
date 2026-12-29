@@ -1,9 +1,9 @@
 #!/bin/sh
 # Reproducible bsqlite ACID/read benchmark driver.
 #
-#   sh pkg/bsqlite/oracle/bench_acid_gen.sh          # once: fixtures + helper
-#   sh pkg/bsqlite/oracle/bench_acid.sh --quick      # smoke
-#   sh pkg/bsqlite/oracle/bench_acid.sh --extras     # add Turso + DuckDB reads
+#   sh tools/bsqlite-trust/oracle/bench_acid_gen.sh          # once: fixtures + helper
+#   sh tools/bsqlite-trust/oracle/bench_acid.sh --quick      # smoke
+#   sh tools/bsqlite-trust/oracle/bench_acid.sh --extras     # add Turso + DuckDB reads
 #
 # Every engine gets the same SQL, the same WAL/synchronous setting and the same
 # stdout sink.  Reads are measured cold (database page cache evicted), warm
@@ -16,14 +16,17 @@
 # (or when an explicit --turso/--duckdb path is passed).  DuckDB is read-only.
 set -eu
 
-root=$(CDPATH='' cd -- "$(dirname -- "$0")/../../.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$script_dir/../../.." && pwd)
+# shellcheck source=sqlite.pin
+. "$script_dir/sqlite.pin"
 oracle=${ORACLE_DIR:-"$root/target/oracle"}
 default_sqlite="$oracle/sqlite3"
 default_lib="$oracle/bench_acid_lib"
 default_fixtures="$oracle/fixtures"
 default_workloads="$oracle/workloads"
 default_expected="$oracle/expected"
-queries="$root/pkg/bsqlite/oracle/bench_acid_queries.tsv"
+queries="$script_dir/bench_acid_queries.tsv"
 
 READ_METRICS=7
 WRITE_WORKLOADS="bulk100k autocommit1k indexed_update indexed_delete mixed"
@@ -460,8 +463,8 @@ fi
 
 version_line=$("$opt_sqlite" -version 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
 case "$version_line" in
-  "3.54.0 "*) ;;
-  *) die "need SQLite 3.54.0, got: $version_line" ;;
+  "$SQLITE_VERSION "*) ;;
+  *) die "need SQLite $SQLITE_VERSION, got: $version_line" ;;
 esac
 
 # Build a tiny helper for CLOCK_MONOTONIC + non-polling SIGALRM timeouts,

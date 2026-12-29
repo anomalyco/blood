@@ -2,7 +2,7 @@
 # Generate the deterministic fixtures, write scripts and expected TSVs for
 # bench_acid.sh.
 #
-#   sh pkg/bsqlite/oracle/bench_acid_gen.sh
+#   sh tools/bsqlite-trust/oracle/bench_acid_gen.sh
 #
 # All generated paths are under target/oracle/:
 #   fixtures/items.db      400k-row read snapshot (REAL score, bucket index, kinds)
@@ -16,22 +16,25 @@
 # The in-process benchmark client is generated and compiled here as well.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$script_dir/../../.." && pwd)
+# shellcheck source=sqlite.pin
+. "$script_dir/sqlite.pin"
 oracle=${ORACLE_DIR:-"$root/target/oracle"}
 sqlite=${SQLITE:-"$oracle/sqlite3"}
 fixtures=${FIXTURES:-"$oracle/fixtures"}
 workloads=${WORKLOADS:-"$oracle/workloads"}
 expected=${EXPECTED:-"$oracle/expected"}
-queries="$root/pkg/bsqlite/oracle/bench_acid_queries.tsv"
+queries="$script_dir/bench_acid_queries.tsv"
 helper_src="$oracle/bench_acid_lib.c"
 helper="$oracle/bench_acid_lib"
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'bench_acid_gen: %s\n' "$*" >&2; exit 2; }
 
-[ -x "$sqlite" ] || die "missing $sqlite (run pkg/bsqlite/oracle/bench_acid_fetch.sh)"
+[ -x "$sqlite" ] || die "missing $sqlite (run tools/bsqlite-trust/oracle/bench_acid_fetch.sh)"
 version=$("$sqlite" -version 2>/dev/null | sed 's/ .*//')
-[ "$version" = "3.54.0" ] || die "$sqlite is SQLite $version, need 3.54.0"
+[ "$version" = "$SQLITE_VERSION" ] || die "$sqlite is SQLite $version, need $SQLITE_VERSION"
 [ -f "$queries" ] || die "missing $queries"
 
 mkdir -p "$fixtures" "$workloads" "$expected"
@@ -253,7 +256,7 @@ cat > "$helper_src" <<'BENCH_CLIENT'
 /*
  * bench_acid_lib.c - in-process libSQLite half of the bsqlite ACID benchmark.
  *
- * Built against the SQLite 3.54.0 amalgamation in target/oracle and linked
+ * Built against the pinned SQLite amalgamation in target/oracle and linked
  * statically with target/oracle/libsqlite3.a.  It is deliberately small: the
  * driver owns timing, cache eviction and statistics, this program only gives
  * the same SQL a libsqlite3 execution path with the same textual output as
@@ -406,7 +409,7 @@ int main(int argc, char **argv) {
     return 2;
 }
 BENCH_CLIENT
-gcc -O2 -I "$oracle/src/sqlite-amalgamation-3540000" \
+gcc -O2 -I "$oracle/src/$SQLITE_AMALGAMATION" \
     -o "$helper" "$helper_src" "$oracle/libsqlite3.a" -lm -ldl -lpthread
 "$helper" 2>&1 | grep -q '^usage:' || die "helper smoke test failed"
 

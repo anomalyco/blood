@@ -1,18 +1,20 @@
 #!/bin/sh
 # Acquire the external oracles used by bench_acid.sh into target/oracle/.
 #
-#   sh pkg/bsqlite/oracle/bench_acid_fetch.sh
+#   sh tools/bsqlite-trust/oracle/bench_acid_fetch.sh
 #
-# SQLite 3.54.0 is built from the official amalgamation.  The amalgamation zip's
-# SHA-256 is pinned below and sqlite3.c is checked against the SHA3-256 published
-# in https://sqlite.org/releaselog/3_54_0.html.  Turso is checked against the
-# release's own .sha256 file.  DuckDB is copied from PATH (its sqlite_scanner
-# extension is installed by DuckDB itself).
+# SQLite is built from the official amalgamation pinned in sqlite.pin (zip
+# SHA-256, sqlite3.c SHA3-256 from the upstream release log, and source ID).
+# Turso is checked against the release's own .sha256 file.  DuckDB is copied
+# from PATH (its sqlite_scanner extension is installed by DuckDB itself).
 #
 # Re-running is cheap: existing verified files are kept.
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+root=$(CDPATH='' cd -- "$script_dir/../../.." && pwd)
+# shellcheck source=sqlite.pin
+. "$script_dir/sqlite.pin"
 oracle=${ORACLE_DIR:-"$root/target/oracle"}
 download="$oracle/download"
 src="$oracle/src"
@@ -29,12 +31,8 @@ need gcc
 need ar
 need openssl
 
-SQLITE_VERSION=3.54.0
-SQLITE_ZIP=sqlite-amalgamation-3540000.zip
-SQLITE_URL=https://sqlite.org/2026/$SQLITE_ZIP
-SQLITE_ZIP_SHA256=68e913b0fe8ec6b4e5f391c594a28872884e80d6cd042a1e50c957be46b5aa4d
-SQLITE_C_SHA3=8efd453d08a7cfc4c79de5923153036cdc4dcaa254d4f1e617be6a2a98828f9e
-SQLITE_SOURCE_ID=be8d059e9a49089ab2dce5ed26dd87aaf598fdc5fbe0b107c0dd758464bcd5e3
+SQLITE_ZIP="$SQLITE_AMALGAMATION.zip"
+SQLITE_URL="https://sqlite.org/$SQLITE_YEAR/$SQLITE_ZIP"
 
 TURSO_VERSION=0.8.4
 TURSO_TAR=turso_cli-x86_64-unknown-linux-gnu.tar.xz
@@ -42,20 +40,26 @@ TURSO_URL=https://github.com/tursodatabase/turso/releases/download/v$TURSO_VERSI
 TURSO_SHA256=8d30a4eb1b9f1d674067cbc13c9f30c33b5448488f1a90e55deafb1c5525793b
 
 # --- SQLite ----------------------------------------------------------------
-if [ ! -x "$oracle/sqlite3" ] || ! "$oracle/sqlite3" -version 2>/dev/null | grep -q "^$SQLITE_VERSION "; then
+sqlite_ok=0
+if [ -x "$oracle/sqlite3" ]; then
+  case $("$oracle/sqlite3" -version 2>/dev/null || true) in
+    "$SQLITE_VERSION "*"$SQLITE_SOURCE_ID"*) sqlite_ok=1 ;;
+  esac
+fi
+if [ "$sqlite_ok" -eq 0 ]; then
   if [ ! -f "$download/$SQLITE_ZIP" ]; then
     say "download $SQLITE_URL"
     curl -fsSL -o "$download/$SQLITE_ZIP" "$SQLITE_URL"
   fi
   echo "$SQLITE_ZIP_SHA256  $download/$SQLITE_ZIP" | sha256sum -c -
-  rm -rf "$src/sqlite-amalgamation-3540000"
+  rm -rf "${src:?}/${SQLITE_AMALGAMATION:?}"
   unzip -q "$download/$SQLITE_ZIP" -d "$src"
-  dgst=$(openssl dgst -sha3-256 < "$src/sqlite-amalgamation-3540000/sqlite3.c") \
+  dgst=$(openssl dgst -sha3-256 < "$src/$SQLITE_AMALGAMATION/sqlite3.c") \
     || die "openssl dgst -sha3-256 failed (need OpenSSL >= 1.1.1)"
   got=${dgst##*= }
   [ "$got" = "$SQLITE_C_SHA3" ] || die "sqlite3.c SHA3-256 mismatch: $got != $SQLITE_C_SHA3"
   say "sqlite3.c SHA3-256 ok: $got"
-  A="$src/sqlite-amalgamation-3540000"
+  A="$src/$SQLITE_AMALGAMATION"
   gcc -O2 -fno-lto -c "$A/sqlite3.c" -o "$oracle/sqlite3.o"
   ar rcs "$oracle/libsqlite3.a" "$oracle/sqlite3.o"
   gcc -O2 -fno-lto -o "$oracle/sqlite3" "$A/shell.c" "$oracle/sqlite3.o" -lm -ldl -lpthread

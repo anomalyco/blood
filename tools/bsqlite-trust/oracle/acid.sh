@@ -3,7 +3,8 @@
 # executable and bsqlite CLI via the pure-Blood runner in acid/.
 #
 # Usage:
-#   sh pkg/bsqlite/oracle/acid.sh BSQLITE SQLITE3
+#   sh tools/bsqlite-trust/oracle/acid.sh BSQLITE SQLITE3
+#   sh tools/bsqlite-trust/oracle/acid.sh --build-only
 #
 # Environment:
 #   BLOOD  Compiler binary (default: blood on PATH)
@@ -11,12 +12,30 @@
 set -eu
 unset CDPATH
 
-BSQLITE_ARG="${1:?usage: acid.sh bsqlite sqlite3}"
-SQLITE3_ARG="${2:?missing sqlite3}"
+BUILD_ONLY=0
+BSQLITE_ARG=""
+SQLITE3_ARG=""
+if [ "${1:-}" = "--build-only" ]; then
+    if [ "$#" -ne 1 ]; then
+        printf 'usage: acid.sh --build-only | acid.sh bsqlite sqlite3\n' >&2
+        exit 2
+    fi
+    BUILD_ONLY=1
+elif [ "$#" -eq 2 ] && [ -n "$1" ] && [ -n "$2" ]; then
+    BSQLITE_ARG=$1
+    SQLITE3_ARG=$2
+else
+    printf 'usage: acid.sh --build-only | acid.sh bsqlite sqlite3\n' >&2
+    exit 2
+fi
 
 CALL_DIR=$(pwd)
 SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(cd -- "$SCRIPT_DIR/../../.." && pwd)
+# shellcheck source=sqlite.pin
+. "$SCRIPT_DIR/sqlite.pin"
+: "${SQLITE_VERSION:?missing SQLITE_VERSION in sqlite.pin}"
+: "${SQLITE_SOURCE_ID:?missing SQLITE_SOURCE_ID in sqlite.pin}"
 
 abspath() {
     p=$1
@@ -38,8 +57,12 @@ abspath() {
     }'
 }
 
-BSQLITE=$(abspath "$BSQLITE_ARG")
-SQLITE3=$(abspath "$SQLITE3_ARG")
+BSQLITE=""
+SQLITE3=""
+if [ "$BUILD_ONLY" -eq 0 ]; then
+    BSQLITE=$(abspath "$BSQLITE_ARG")
+    SQLITE3=$(abspath "$SQLITE3_ARG")
+fi
 
 if [ -z "${BLOOD:-}" ]; then
     if command -v blood >/dev/null 2>&1; then
@@ -77,15 +100,19 @@ fi
 
 DB="$TMP/db"
 WS="$TMP/ws"
-mkdir -p "$DB" "$WS/pkg/bsqlite/oracle"
+mkdir -p "$DB" "$WS/tools/bsqlite-trust/oracle"
 cp -R "$ROOT/std" "$WS/std"
-cp -R "$SCRIPT_DIR/acid" "$WS/pkg/bsqlite/oracle/acid"
-printf 'Workspace { members: ["std", "pkg/bsqlite/oracle/acid"] }\n' >"$WS/workspace.blood"
+cp -R "$SCRIPT_DIR/acid" "$WS/tools/bsqlite-trust/oracle/acid"
+printf 'Workspace { members: ["std", "tools/bsqlite-trust/oracle/acid"] }\n' >"$WS/workspace.blood"
 
 cd -- "$WS"
 "$BLOOD" --db "$DB" build --dev bsqlite.acid.main -o "$BIN"
 
+if [ "$BUILD_ONLY" -eq 1 ]; then
+    exit 0
+fi
+
 cd -- "$CALL_DIR"
 rc=0
-"$BIN" "$BSQLITE" "$SQLITE3" || rc=$?
+"$BIN" "$BSQLITE" "$SQLITE3" "$SQLITE_VERSION" "$SQLITE_SOURCE_ID" || rc=$?
 exit "$rc"

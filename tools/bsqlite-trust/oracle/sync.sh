@@ -5,6 +5,9 @@ set -eu
 
 blood_arg=${1:?usage: sync.sh bsqlite [oracle_dir]}
 root_arg=${2:-target/oracle}
+script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=sqlite.pin
+. "$script_dir/sqlite.pin"
 
 die() { printf 'sync.sh: %s\n' "$*" >&2; exit 1; }
 
@@ -12,9 +15,9 @@ resolve_path() {
   if command -v realpath >/dev/null 2>&1; then
     realpath -- "$1"
   elif [ -d "$1" ]; then
-    (CDPATH= cd -P -- "$1" && pwd -P)
+    (CDPATH='' cd -P -- "$1" && pwd -P)
   else
-    dir=$(CDPATH= cd -P -- "$(dirname -- "$1")" && pwd -P)
+    dir=$(CDPATH='' cd -P -- "$(dirname -- "$1")" && pwd -P)
     printf '%s/%s\n' "$dir" "$(basename -- "$1")"
   fi
 }
@@ -25,8 +28,8 @@ sqlite="$root/sqlite3"
 
 version=$("$sqlite" -version)
 case "$version" in
-  "3.54.0 "*) ;;
-  *) die "unexpected sqlite3 version: $version" ;;
+  "$SQLITE_VERSION "*) ;;
+  *) die "unexpected sqlite3 version: $version (need $SQLITE_VERSION)" ;;
 esac
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bsqlite-sync.XXXXXXXX")

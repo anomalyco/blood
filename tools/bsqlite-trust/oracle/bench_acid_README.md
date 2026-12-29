@@ -3,7 +3,7 @@
 `bench_acid.sh` measures seven read metrics (cold, warm and peak RSS) and five write metrics
 under WAL `synchronous=NORMAL` and `FULL`. Every engine gets the same SQL text, the same
 durability pragmas and the same stdout sink. Every read output is checked against a generated
-expected TSV; every write database is checked with SQLite 3.54.0's `integrity_check`,
+expected TSV; every write database is checked with the pinned SQLite's (3.55.0 in `sqlite.pin`) `integrity_check`,
 `foreign_key_check`, an explicit parent-orphan count, a logical-content digest, and (for the C
 engines) the file SHA-256.
 
@@ -16,15 +16,15 @@ Python harness, and all generated data lives under `target/`.
 From the repository root:
 
 ```sh
-sh pkg/bsqlite/oracle/bench_acid_fetch.sh
-sh pkg/bsqlite/oracle/bench_acid_gen.sh
+sh tools/bsqlite-trust/oracle/bench_acid_fetch.sh
+sh tools/bsqlite-trust/oracle/bench_acid_gen.sh
 ```
 
 `bench_acid_fetch.sh` pin-verifies:
 
 | artifact | version | verification |
 |---|---|---|
-| SQLite CLI + `libsqlite3.a` | 3.54.0, source id `be8d059e…` | zip SHA-256 `68e913b0…`, `sqlite3.c` SHA3-256 `8efd453d…` from the 3.54.0 release log |
+| SQLite CLI + `libsqlite3.a` | 3.55.0, source id `c63252be…` (`sqlite.pin`) | zip SHA-256 `c3408626…`, `sqlite3.c` SHA3-256 `0ec0baba…` from the 3.55.0 release log |
 | Turso `tursodb` | 0.8.4 | release `.sha256` (`8d30a4eb…` for the Linux x86-64 tar) |
 | DuckDB | 1.5.5 | copied from `PATH`; `sqlite_scanner` installed by DuckDB |
 
@@ -88,7 +88,7 @@ PRAGMA wal_checkpoint(TRUNCATE);
 
 The timed interval includes a final truncating checkpoint. The explicit threshold
 removes automatic checkpoints from both SQLite and Blood runs. Run
-`sh pkg/bsqlite/oracle/sync.sh target/bsqlite` on Linux to count actual sync calls
+`sh tools/bsqlite-trust/oracle/sync.sh target/bsqlite` on Linux to count actual sync calls
 during the 1,000 commits (requires strace). Turso accepts unknown pragmas silently;
 treat its timings as informational.
 
@@ -128,14 +128,14 @@ foreign key is declared) and an explicit
 Smoke, C CLI vs in-process C only:
 
 ```sh
-sh pkg/bsqlite/oracle/bench_acid.sh --quick --reads-only
-sh pkg/bsqlite/oracle/bench_acid.sh --quick --writes-only
+sh tools/bsqlite-trust/oracle/bench_acid.sh --quick --reads-only
+sh tools/bsqlite-trust/oracle/bench_acid.sh --quick --writes-only
 ```
 
 Final, including bsqlite and the optional engines:
 
 ```sh
-sh pkg/bsqlite/oracle/bench_acid.sh \
+sh tools/bsqlite-trust/oracle/bench_acid.sh \
   --bsqlite /path/to/bsqlite \
   --extras --turso-writes \
   --warm-runs 11 --cold-runs 9 --warmups 1 \
