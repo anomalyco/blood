@@ -60,8 +60,8 @@ pub enum ColumnType {
     Decimal32 { precision: u32, scale: u32 },
     /// Scaled decimal stored as `INT64` (`1 <= precision <= 18`, `scale <= precision`).
     Decimal64 { precision: u32, scale: u32 },
-    /// Big-endian two's-complement scaled decimal stored as `FIXED_LEN_BYTE_ARRAY(len)`.
-    /// Checks `|v| < 10^precision` for `len <= 1024`; wider values check byte length only.
+    /// Big-endian two's-complement scaled decimal stored as `FIXED_LEN_BYTE_ARRAY(len)`
+    /// (`1 <= len <= 1024`, up to 2,465 digits). Validates `|v| < 10^precision` on non-null rows.
     DecimalFixed { len: u32, precision: u32, scale: u32 },
 }
 
@@ -160,7 +160,9 @@ pub struct Writer.Options {
     /// for non-boolean columns by default.
     pub dictionary: bool = true,
     /// Target maximum uncompressed data page size in bytes (`1..=MAX_PAGE_BYTES`).
-    /// A single row exceeding this target still forms its own page if `<= MAX_PAGE_BYTES`.
+    /// Reduced when needed to leave codec expansion headroom below [[MAX_PAGE_BYTES]].
+    /// A single row exceeding this target still forms its own page, failing with `.SizeLimit`
+    /// if either its uncompressed or compressed page exceeds [[MAX_PAGE_BYTES]].
     pub max_page_bytes: u64 = 1_048_576,
     /// Maximum uncompressed dictionary page size in bytes before falling back to `PLAIN`.
     pub max_dictionary_bytes: u64 = 1_048_576,
@@ -182,14 +184,29 @@ pub struct Writer.Options {
 /// for the whole file or drain and `clear()` `out` after each call.
 pub struct Writer {
     priv schema: Vec<Field>,
+    priv decimal_bounds: Vec<Option<DecimalBounds>>,
     priv options: Writer.Options,
     priv created_by: Option<str>,
+    priv created_by_bytes: u64,
     priv key_value_metadata: Vec<KeyValue>,
     priv row_groups: Vec<RowGroup>,
+    priv footer_bytes: u64,
+    priv row_group_base_bytes: u64,
+    priv footer_cap: u64,
+    priv page_cap: u64,
     priv num_rows: u64,
     priv file_offset: u64,
     priv header_written: bool,
     priv scratch: WriteScratch,
+}
+
+@inline
+priv fn check_footer_budget(base: u64, created_by_bytes: u64, extra: u64, cap: u64) -> u64 fails { Writer.Error } {
+    let next: u64 = std.u64.saturating_add(base, extra)
+    if std.u64.saturating_add(next, created_by_bytes) > cap {
+        fail .SizeLimit
+    }
+    next
 }
 
 /// Create a writer after validating `schema` and `options`.
@@ -198,8 +215,10 @@ pub fn Writer.new(
     options: Writer.Options = Writer.Options {},
 ) -> Writer fails { Writer.Error } {
     validate_writer_options(options)?
-    validate_schema(schema)?
+    let cb_bytes: u64 = created_by_footer_bound(.Some("blood parquet"))
+    let (schema_bound, rg_base) = validate_schema(schema, MAX_FOOTER_BYTES - cb_bytes)?
     let owned: Vec<Field> = Vec.with_capacity(schema.len())
+    let dec_bounds: Vec<Option<DecimalBounds>> = Vec.with_capacity(schema.len())
     for i in 0..schema.len() {
         let f = schema[i]
         owned.push(Field {
@@ -210,13 +229,20 @@ pub fn Writer.new(
             dictionary: f.dictionary,
             codec: f.codec,
         })
+        dec_bounds.push(.None)
     }
     Writer {
         schema: move owned,
+        decimal_bounds: move dec_bounds,
         options: options,
         created_by: .Some("blood parquet"),
+        created_by_bytes: cb_bytes,
         key_value_metadata: [],
         row_groups: [],
+        footer_bytes: schema_bound,
+        row_group_base_bytes: rg_base,
+        footer_cap: MAX_FOOTER_BYTES,
+        page_cap: MAX_PAGE_BYTES,
         num_rows: 0,
         file_offset: 0,
         header_written: false,
@@ -225,10 +251,17 @@ pub fn Writer.new(
 }
 
 /// Set `FileMetaData.created_by` (defaults to `.Some("blood parquet")`; `.None` omits it).
+/// Oversized values are rejected with `.SizeLimit` on the next fallible writer call before
+/// serializing the footer.
 pub fn Writer.set_created_by(mut w: Writer, created_by: Option<str>) {
-    w.created_by = match created_by {
-        .Some(s) => .Some(s.clone()),
-        .None => .None,
+    w.created_by_bytes = created_by_footer_bound(created_by)
+    w.created_by = if std.u64.saturating_add(w.footer_bytes, w.created_by_bytes) > w.footer_cap {
+        .None
+    } else {
+        match created_by {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        }
     }
 }
 
@@ -237,11 +270,18 @@ pub fn Writer.push_metadata(mut w: Writer, key: str, value: Option<str>) fails {
     if w.key_value_metadata.len() >= MAX_KV_METADATA {
         fail .SizeLimit
     }
+    let next_footer: u64 = check_footer_budget(
+        w.footer_bytes,
+        w.created_by_bytes,
+        kv_footer_bound(key, value),
+        w.footer_cap,
+    )?
     let val_owned: Option<str> = match value {
         .Some(v) => .Some(v.clone()),
         .None => .None,
     }
     w.key_value_metadata.push(KeyValue { key: key.clone(), value: move val_owned })
+    w.footer_bytes = next_footer
 }
 
 /// Total bytes emitted across all calls so far (excluding the unwritten footer).
@@ -271,9 +311,15 @@ pub fn Writer.write_row_group(
     if w.row_groups.len() >= MAX_ROW_GROUPS {
         fail .SizeLimit
     }
-    let rg_rows: u64 = validate_row_group(w.schema, columns)?
+    let rg_rows: u64 = validate_row_group(w.schema, columns, mut w.decimal_bounds)?
     let next_total_rows: u64 = checked_add_u64(w.num_rows, rg_rows)?
     let _ = checked_u64_to_i64(next_total_rows)?
+    let next_footer: u64 = check_footer_budget(
+        w.footer_bytes,
+        w.created_by_bytes,
+        w.row_group_base_bytes,
+        w.footer_cap,
+    )?
 
     let base_len: u64 = out.len()
     errdefer out.truncate(base_len)
@@ -296,11 +342,18 @@ pub fn Writer.write_row_group(
             columns[i],
             rg_rows,
             w.options,
+            w.page_cap,
             mut offset,
             mut w.scratch,
             mut out,
         )?
         if chunk.meta_data is .Some(cm) {
+            next_footer = check_footer_budget(
+                next_footer,
+                w.created_by_bytes,
+                stats_footer_bound(cm.statistics),
+                w.footer_cap,
+            )?
             rg_uncomp = checked_add_i64(rg_uncomp, cm.total_uncompressed_size)?
             rg_comp = checked_add_i64(rg_comp, cm.total_compressed_size)?
         }
@@ -314,6 +367,7 @@ pub fn Writer.write_row_group(
         file_offset: .Some(rg_start),
         total_compressed_size: .Some(rg_comp),
     })
+    w.footer_bytes = next_footer
     w.num_rows = next_total_rows
     w.file_offset = offset
     w.header_written = wrote_header
@@ -323,6 +377,7 @@ pub fn Writer.write_row_group(
 /// consuming `w`. Emits the leading `PAR1` magic first if no row group was written.
 /// On error, `out` is truncated back to its entry length.
 pub fn Writer.finish(move w: Writer, mut out: Vec<u8>) fails { Writer.Error } {
+    let _ = check_footer_budget(w.footer_bytes, w.created_by_bytes, 0, w.footer_cap)?
     let base_len: u64 = out.len()
     errdefer out.truncate(base_len)
 
@@ -340,7 +395,7 @@ pub fn Writer.finish(move w: Writer, mut out: Vec<u8>) fails { Writer.Error } {
         w.created_by,
     )?
     let footer_len: u64 = out.len() - footer_start
-    if footer_len == 0 || footer_len > MAX_FOOTER_BYTES {
+    if footer_len == 0 || footer_len > w.footer_cap {
         fail .SizeLimit
     }
     let footer_len_i32: i32 = checked_u64_to_i32(footer_len)?
@@ -358,7 +413,7 @@ pub fn encode(
     let w = Writer.new(schema, options)?
     let out: Vec<u8> = []
     if !columns.is_empty() && columns[0].len() == 0 {
-        let _ = validate_row_group(w.schema, columns)?
+        let _ = validate_row_group(w.schema, columns, mut w.decimal_bounds)?
     } else {
         w.write_row_group(columns, mut out)?
     }

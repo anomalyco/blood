@@ -73,7 +73,7 @@ Writer capabilities and limits:
 
 - **Schema:** flat `REQUIRED` and `OPTIONAL` columns with unique non-empty names, optional `field_id`, per-column `codec` and `dictionary` overrides, file-level `key_value_metadata`, and `created_by` (default `"blood parquet"`).
 - **Physical types:** `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY(len)` (deprecated `INT96` is omitted).
-- **Logical types:** `STRING`, `INTEGER` (`Int8`..`Int64`, `Uint8`..`Uint64`), `DATE`, `TIME` (`Millis`/`Micros`/`Nanos`, `utc`), `TIMESTAMP` (`Millis`/`Micros`/`Nanos`, `utc`), `DECIMAL` (`Decimal32`, `Decimal64`, `DecimalFixed`), `UUID`, `JSON`, `BSON`, plus unannotated `Binary` and `FixedBinary`. Emits both `LogicalType` and compatible `ConvertedType` annotations.
+- **Logical types:** `STRING`, `INTEGER` (`Int8`..`Int64`, `Uint8`..`Uint64`), `DATE`, `TIME` (`Millis`/`Micros`/`Nanos`, `utc`), `TIMESTAMP` (`Millis`/`Micros`/`Nanos`, `utc`), `DECIMAL` (`Decimal32`, `Decimal64`, `DecimalFixed` with `len` in `1..=1024`), `UUID`, `JSON`, `BSON`, plus unannotated `Binary` and `FixedBinary`. Emits both `LogicalType` and compatible `ConvertedType` annotations.
 - **Encodings & pages:** `DataPageV1`, `PLAIN` (including LSB-first `BOOLEAN`), RLE/bit-packed hybrid definition levels, and `PLAIN` dictionary pages + `RLE_DICTIONARY` data pages (bit-exact float keying) with automatic fallback to `PLAIN` when a column chunk exceeds `max_dictionary_bytes` or `max_dictionary_entries`. Splits pages at `max_page_bytes` (capped at `MAX_PAGE_BYTES` and `MAX_PAGE_VALUES`). Optional IEEE CRC-32 (`page_crc`) over compressed page payloads.
 - **Compression:** `Uncompressed`, `Snappy` (raw block via `pkg/snappy`), `Gzip` (`std.compress.gzip`), and `Zstd` (`std.compress.zstd`), reusing lazily allocated scratch buffers across pages.
 - **Statistics:** emits `ColumnOrder.TYPE_ORDER`, `null_count`, and modern `min_value`/`max_value` (with `is_min_value_exact`/`is_max_value_exact`), including unsigned integer ordering, unsigned lexicographic byte ordering, signed big-endian two's-complement ordering for `DecimalFixed`, and IEEE-754 float handling (`NaN` skipped; `min` `+0.0 -> -0.0`, `max` `-0.0 -> +0.0`). Byte-array bounds longer than `max_statistics_bytes` are omitted rather than truncated.
@@ -92,7 +92,7 @@ Writer capabilities and limits:
 
 | Area | Supported | Missing |
 |---|---|---|
-| Direction | Read (`[u8]` slices) and write (`Vec<u8>` / streaming) | Positioned file I/O (callers wrap `std.sys.Fs`) |
+| Direction | Read (`[u8]` slices); see Writing above for `Writer` | Positioned file I/O (callers wrap `std.sys.Fs`) |
 | Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
 | Repetition | `REQUIRED` and `OPTIONAL` (definition-level null bitmaps) | Repetition levels (`REPEATED`) |
