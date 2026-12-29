@@ -705,12 +705,62 @@ priv fn prior_operand_bytes(
     .None
 }
 
+@derive(Copy, Eq)
+priv enum SavedOperands {
+    Borrow
+    Take
+}
+
+/// Pull an already-authenticated `.Ready` operand from a frontier's `saved` map when its recorded
+/// digest in `wave.memo.digests` matches `expected`. `.Take` moves the buffer out in O(1) when no
+/// other `.Link` or `.Test` claim remains in the frontier, avoiding a second copy.
+priv fn saved_ready_operand(
+    wave: Wave,
+    mut saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>,
+    k: blood_core.OutputKey,
+    expected: blood_core.ContentDigest,
+    mode: SavedOperands,
+) -> Option<blood_core.Answer> {
+    if saved.is_empty() || wave.memo.digests.get_cloned(k) != .Some(expected) { return .None }
+    match mode {
+        .Take => match saved.remove(k) {
+            .Some(.Some(ans)) => {
+                if ans is .Ready(_) { return .Some(move ans) }
+                saved.insert(k, .Some(move ans))
+                .None
+            }
+            .Some(.None) => {
+                saved.insert(k, .None)
+                .None
+            }
+            .None => .None
+        }
+        .Borrow => match saved.get_view(k) {
+            .Some(.Some(.Ready(raw))) => .Some(.Ready(raw.clone()))
+            _ => .None
+        }
+    }
+}
+
 priv fn retain_operands(
     mut cache: Cache, wave: Wave, prior: Option<(u64, u64)>,
     mut memo: Memo, reads: Vec<blood_core.Read>,
 ) needs { std.sys.Fs } fails { CacheFault } {
+    let empty: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+    retain_operands_from(mut cache, wave, prior, mut memo, reads, mut empty, .Borrow)?
+}
+
+priv fn retain_operands_from(
+    mut cache: Cache, wave: Wave, prior: Option<(u64, u64)>,
+    mut memo: Memo, reads: Vec<blood_core.Read>,
+    mut saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>,
+    mode: SavedOperands,
+) needs { std.sys.Fs } fails { CacheFault } {
     let product = memo.probe.product
     if !may_retain_operands(product) { return }
+    if prior is .Some((pr, ps)) {
+        memo.operands.reserve(cache.rows[pr].memos[ps].operands.len())
+    }
     let want_input = product.phase is .Instance
     for i in 0..reads.len() {
         if reads[i].seen is .Absent || obs_sel_is_input(reads[i].selector) != want_input { continue }
@@ -730,6 +780,8 @@ priv fn retain_operands(
                         .Some(ans) => move ans
                         .None => fail CacheFault.Invariant
                     }
+                } else if saved_ready_operand(wave, mut saved, k, expected, mode) is .Some(ans) {
+                    move ans
                 } else if cache_object_get(mut cache, k) is .Some(out) {
                     out.answer
                 } else {
@@ -767,6 +819,41 @@ priv const LINK_PREADMIT_INPUT_LIMIT: u64 = ADMIT_MEMO_LIMIT
 priv const LINK_PREADMIT_OUTPUT_LIMIT: u64 = INST_BUDGET * 4
 /// Small dirty sets eligible for ranked `.Link` pre-settlement before replay.
 priv const RANKED_LINK_DIRTY_MAX: u64 = 64u64
+/// Minimum retained `.Link` operands before `scan_link_prior` checks `ready_digest` on the pool.
+priv const LINK_OPERAND_VERIFY_PAR_MIN: u64 = 256u64
+priv const LINK_OPERAND_VERIFY_WORKERS_MAX: u64 = 24u64
+
+priv struct PendingOperand {
+    idx: u64
+    key: blood_core.OutputKey
+    digest: blood_core.ContentDigest
+}
+
+priv fn verify_operand_slice(
+    operands: [Vec<u8>], pending: [PendingOperand], slice: WorkSlice,
+) -> bool {
+    for i in slice.lo..slice.hi {
+        let idx = pending[i].idx
+        let got = blood_core.ready_digest(pending[i].key.facet, operands[idx].view_of())
+        if got != pending[i].digest { return false }
+    }
+    true
+}
+
+priv fn verify_pending_operands(operands: [Vec<u8>], pending: [PendingOperand]) -> bool {
+    if pending.len() < LINK_OPERAND_VERIFY_PAR_MIN {
+        return verify_operand_slice(operands, pending, WorkSlice { lo: 0, hi: pending.len() })
+    }
+    let parts: Vec<bool> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width = std.num.min<u64>(std.tasks.Tasks.width(), LINK_OPERAND_VERIFY_WORKERS_MAX)
+        let slices = work_slices(pending.len(), width)
+        std.tasks.par_map(slices.view_of(), { s: WorkSlice =>
+            verify_operand_slice(operands, pending, s)
+        })
+    }
+    for ok in parts { if !ok { return false } }
+    true
+}
 
 priv fn restore_output_operand(
     mut cache: Cache, mut wave: Wave,
@@ -805,6 +892,12 @@ priv fn scan_link_prior(
     let op_len = cache.rows[row].memos[slot].operands.len()
     let restore_ops = restore && op_len != 0
     let seed_obs = may_compact_memos(cache, wave)
+    if seed_obs { wave.obs.outs.reserve(read_len) }
+    let pending_ops: Vec<PendingOperand> = if restore_ops {
+        Vec.with_capacity(op_len)
+    } else {
+        Vec.new()
+    }
     let at: u64 = 0
     for j in 0..read_len {
         let ref = cache.rows[row].memos[slot].reads[j]
@@ -836,8 +929,7 @@ priv fn scan_link_prior(
                     let op_idx = at
                     at += 1
                     if !removed && !wave.affected.contains(dep) && !wave.target_affected.contains(dep) && !wave.computed.contains(dep) {
-                        let raw = cache.rows[row].memos[slot].operands[op_idx].clone()
-                        restore_output_operand(mut cache, mut wave, mut saved, k, digest, move raw)?
+                        pending_ops.push(PendingOperand { idx: op_idx, key: k, digest })
                         continue
                     }
                 }
@@ -851,6 +943,20 @@ priv fn scan_link_prior(
         }
     }
     if restore_ops && at != op_len { fail CacheFault.Damaged }
+    // Authenticate every retained operand before inserting any, and keep them in `saved` alone
+    // (skipping `cache.objects` duplicate clones and LRU churn); `frontier_ticket` passes `f.saved`
+    // back into `retain_operands_from` when storing the settled `.Link` memo.
+    if !pending_ops.is_empty() {
+        let operands = cache.rows[row].memos[slot].operands.view_of()
+        if !verify_pending_operands(operands, pending_ops.view_of()) { fail CacheFault.Damaged }
+        saved.reserve(pending_ops.len())
+        wave.memo.digests.reserve(pending_ops.len())
+        for item in move pending_ops {
+            let raw = operands[item.idx].clone()
+            wave.memo.digests.insert(item.key, item.digest)
+            saved.insert(item.key, .Some(.Ready(move raw)))
+        }
+    }
 }
 
 priv fn restore_operands(mut cache: Cache, mut wave: Wave, mut saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>, memo: Memo) needs { std.sys.Fs } fails { CacheFault } {
@@ -1240,11 +1346,16 @@ fn task_facets(facet: blood_core.Facet) -> Vec<blood_core.Facet> { [facet] }
 /// Only settled proposals enter the wave. A diagnostic is evidence of refusal even when
 /// the producer returned normally. Never put refused or blocked proposals in reusable rows.
 priv fn accept_task(mut cache: Cache, mut wave: Wave, product: blood_core.Product, move proposal: blood_core.Proposal) needs { std.sys.Fs } fails { QueryFault } {
-    accept_ticket(mut cache, mut wave, product, move proposal, ObsPre {})?
+    let empty: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+    accept_ticket(mut cache, mut wave, product, move proposal, ObsPre {}, mut empty, .Borrow)?
 }
 
-/// `accept_task` with a frontier worker's resolution of the proposal's reads.
-priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Product, move proposal: blood_core.Proposal, move pre: ObsPre) needs { std.sys.Fs } fails { QueryFault } {
+/// `accept_task` with a frontier worker's resolution of the proposal's reads and `saved` operands.
+priv fn accept_ticket(
+    mut cache: Cache, mut wave: Wave, product: blood_core.Product,
+    move proposal: blood_core.Proposal, move pre: ObsPre,
+    mut saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>, mode: SavedOperands,
+) needs { std.sys.Fs } fails { QueryFault } {
     wave.cut = .None
     let t0 = cache.stats.prof.now()
     let fresh = wave.produced.insert(product)
@@ -1343,7 +1454,10 @@ priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Prod
             if proposal.fence != pin.fence || entry.key.probe != probe { fail QueryFault.Invalid }
             wave.planner.record(entry)?
         }
-        store_ticket(mut cache, mut wave, probe, proposal.evidence, proposal.outputs, move pre)?
+        store_ticket_with(
+            mut cache, mut wave, probe, proposal.evidence, proposal.outputs, move pre,
+            mut saved, mode,
+        )?
     }
     let t1 = cache.stats.prof.now()
     let prev_computed = wave.computed.len()
@@ -1381,6 +1495,15 @@ priv fn known_rank(mut cache: Cache, wave: Wave, product: blood_core.Product) ->
 /// the producer reads without changing any facet its callers subscribed to.
 /// `store_task` with a frontier worker's resolution of the entry's reads.
 priv fn store_ticket(mut cache: Cache, mut wave: Wave, probe: blood_core.Probe, evidence: blood_core.Evidence, outputs: Vec<blood_core.Output>, move pre: ObsPre) needs { std.sys.Fs } fails { QueryFault } {
+    let empty: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
+    store_ticket_with(mut cache, mut wave, probe, evidence, outputs, move pre, mut empty, .Borrow)?
+}
+
+priv fn store_ticket_with(
+    mut cache: Cache, mut wave: Wave, probe: blood_core.Probe, evidence: blood_core.Evidence,
+    outputs: Vec<blood_core.Output>, move pre: ObsPre,
+    mut saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>, mode: SavedOperands,
+) needs { std.sys.Fs } fails { QueryFault } {
     if wave.reconcile && !wave.reserved && wave.computed.len() == COLD_GROWN_SETTLED { reserve_cold(mut cache, mut wave, COLD_GROWN_ROOTS) }
     let .Tracked(entry) = evidence else { return }
     if entry.outputs.len() != outputs.len() { fail QueryFault.Invalid }
@@ -1431,7 +1554,11 @@ priv fn store_ticket(mut cache: Cache, mut wave: Wave, probe: blood_core.Probe, 
             facets.push(staged)
         }
         let (memo, sorted) = compact_memo(mut cache, mut wave.obs, entry, move facets, move pre)?
-        if wave.selection && may_retain_operands(memo.probe.product) { retain_operands(mut cache, wave, prior, mut memo, entry.key.reads)? }
+        if wave.selection && may_retain_operands(memo.probe.product) {
+            retain_operands_from(
+                mut cache, wave, prior, mut memo, entry.key.reads, mut saved, mode,
+            )?
+        }
         let t1 = cache.stats.prof.now()
         if memo.operands.len() == 0 && !sorted { sort_u32_vec(mut memo.reads) }
         cache.stats.prof.lap(PROF_SORT, t1)
@@ -4792,6 +4919,16 @@ priv fn frontier_advance_rank_cap(
     next
 }
 
+priv fn ReadyFrontier.has_other_pending_link(f: ReadyFrontier, wave: Wave, skip: u64) -> bool {
+    let keys = f.index.keys_view()
+    for j in 0..keys.len() {
+        if j == skip || f.todo[j].kind is .Dropped { continue }
+        let other = keys[j]
+        if other.phase is .Link | .Test && !wave.computed.contains(other) { return true }
+    }
+    false
+}
+
 /// On a warm selection Link can retain the exact observed calls of
 /// unaffected instances. Restore only authenticated operands and always
 /// re-observe them on the new walk, just as in a serial ring attempt.
@@ -5850,7 +5987,13 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
                     return
                 }
             }
-            accept_ticket(mut cache, mut wave, p, move proposal, move pre)?
+            let saved_mode: SavedOperands = if wave.selection && p.phase is .Link &&
+                !f.saved.is_empty() && !f.has_other_pending_link(wave, i) {
+                .Take
+            } else {
+                .Borrow
+            }
+            accept_ticket(mut cache, mut wave, p, move proposal, move pre, mut f.saved, saved_mode)?
             cache.stats.work.pool_ready += 1
             let band = frontier_band(p.phase)
             cache.stats.phases[band].ready += 1
