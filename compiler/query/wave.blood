@@ -829,6 +829,9 @@ priv const LINK_PREADMIT_INPUT_LIMIT: u64 = ADMIT_MEMO_LIMIT
 /// four distinct provider phases per instance (`Instance`, `Unit`, `CountedUnit`, `Contract`;
 /// plus `.Check` when a target carries state).
 priv const LINK_PREADMIT_OUTPUT_LIMIT: u64 = INST_BUDGET * 4
+/// Maximum newly-discovered `.Instance` callees followed per warm `.Link` claim before its first
+/// `stage_link` attempt; larger expansions fall through to `stage_link`'s own demand loop.
+priv const LINK_PREADMIT_FOLLOW_LIMIT: u64 = 64
 /// Small dirty sets eligible for ranked `.Link` pre-settlement before replay.
 priv const RANKED_LINK_DIRTY_MAX: u64 = 64u64
 /// Minimum retained `.Link` operands before `scan_link_prior` checks `ready_digest` on the pool.
@@ -4107,6 +4110,14 @@ priv const FRONTIER_AHEAD_SCAN: u64 = 64
 @derive(Eq, Hash, Copy)
 struct CallEdge { link: u64, callee: u64 }
 
+/// Dirty or newly followed `.Instance` products whose `.Calls` remain to be scanned for a warm
+/// `.Link` claim before its first attempt.
+priv struct LinkFreshCalls {
+    priv pending: Vec<blood_core.Product> = []
+    priv seen: Set<blood_core.Product> = Set.new()
+    priv followed: u64 = 0
+}
+
 struct ReadyFrontier {
     /// Active transitive `.Calls` edges per `.Link`, mapped to the parent instance index
     /// (`.None` for a direct `.Link` demand) so eager following can spot growing providers.
@@ -4132,6 +4143,8 @@ struct ReadyFrontier {
     // Distinct `.Link` or `.Test` claims ever enqueued; `saved_operand_mode` moves only when `<= 1`
     // so multi-link selection waves decide in O(1) without rescanning settled claims.
     priv link_claims: u64 = 0
+    // Per-`.Link` queue of dirty or newly followed `.Instance`s to scan before its first attempt.
+    priv link_fresh: Map<u64, LinkFreshCalls> = Map.new()
     // Access-on-Access wait edges so far, and the count the last sink scan saw (`frontier_pair`).
     loops: u64 = 0
     scanned: u64 = 0
@@ -5178,7 +5191,13 @@ priv fn ReadyFrontier.await_ranked_dirty_link_deps<S: blood_core.Stage<WaveRecor
             }
         }
         if deps.len() == 0 { return false }
-        f.await_hints_as(wave, i, deps.view_of(), true)
+        let waited = f.await_hints_as(wave, i, deps.view_of(), true)
+        if waited {
+            for dep in deps {
+                if dep.phase is .Instance { f.note_link_fresh_inst(i, dep) }
+            }
+        }
+        waited
     } catch { fault => fail QueryFault.Cache(fault) }
 }
 
@@ -5535,11 +5554,17 @@ priv fn ReadyFrontier.pre_admit_link<S: blood_core.Stage<WaveRecorder>>(
 ) -> bool needs { std.sys.Fs } fails { QueryFault } {
     f.todo[i].ahead = .Released
     let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
-    let .Some((row, slot)) = (try { read_memo_slot(mut cache, probe)? } catch { fault => fail QueryFault.Cache(fault) }) else { return false }
+    let found = try { read_memo_slot(mut cache, probe)? }
+        catch { fault => fail QueryFault.Cache(fault) }
+    let .Some((row, slot)) = found else {
+        let _ = f.link_fresh.remove(i)
+        return false
+    }
     let empty = cache.rows[row].memos[slot].reads.len() == 0 ||
         cache.rows[row].memos[slot].outputs.len() == 0 ||
         cache.rows[row].memos[slot].peers.len() != 0
     if empty {
+        let _ = f.link_fresh.remove(i)
         if restore && cache.rows[row].memos[slot].operands.len() != 0 {
             let prior = cache.rows[row].memos[slot]
             try { restore_operands(mut cache, mut wave, mut f.saved, prior)? } catch { fault => fail QueryFault.Cache(fault) }
@@ -5551,7 +5576,130 @@ priv fn ReadyFrontier.pre_admit_link<S: blood_core.Stage<WaveRecorder>>(
     try { scan_link_prior(mut cache, mut wave, mut f.saved, row, slot, restore, mut missed_in, mut missed_out)? }
         catch { fault => fail QueryFault.Cache(fault) }
     pre_admit_link_inputs(mut owner, mut wave, missed_in.view_of())
-    f.pre_admit_link_outputs(mut cache, owner, mut wave, stage, i, p, missed_out.view_of())?
+    let waited = f.pre_admit_link_outputs(
+        mut cache, owner, mut wave, stage, i, p, missed_out.view_of(),
+    )?
+    // Track only `.Calls` providers that were not satisfied straight from a clean cached facet, so
+    // non-selection waves never decode unchanged prior `.Calls` rows.
+    for key in missed_out {
+        let dep = key.provider
+        if dep.phase is .Instance && key.facet is .Calls && !f.saved.contains(key) &&
+            (!wave.computed.contains(dep) || wave.affected.contains(dep) ||
+                wave.invalidated.contains(dep))
+        {
+            f.note_link_fresh_inst(i, dep)
+        }
+    }
+    waited
+}
+
+fn ReadyFrontier.note_link_fresh_inst(
+    mut f: ReadyFrontier, link: u64, dep: blood_core.Product,
+) {
+    let idx = f.link_fresh.ensure(link, LinkFreshCalls {})
+    let vals = f.link_fresh.values_view_mut()
+    if vals[idx].seen.insert(dep) { vals[idx].pending.push(dep) }
+}
+
+priv fn ReadyFrontier.facet_resident(
+    f: ReadyFrontier, wave: Wave, key: blood_core.OutputKey,
+) -> bool {
+    (wave.computed.contains(key.provider) && !wave.lazy_facets.contains(key)) ||
+        f.saved.contains(key)
+}
+
+priv fn ReadyFrontier.resident_unit_calls(
+    f: ReadyFrontier, wave: Wave, dep: blood_core.Product,
+) -> Option<Vec<UnitCall>> {
+    if wave.computed.get_view(dep) is .Some(rows) {
+        if outputs_refused(rows.view_of()) { return .None }
+        return predecode_close_calls(rows.view_of())
+    }
+    let .Some(.Some(.Ready(bytes))) = f.saved.get_view(output_key(dep, .Calls)) else {
+        return .None
+    }
+    decode_unit_calls(bytes.view_of())
+}
+
+/// Follow newly reachable `.Calls` from `.Instance`s settled while pre-admitting a warm `.Link`
+/// claim, loading or speculatively enqueuing missing callee `.Calls` (plus `.StepEdges` when step
+/// tracking is active) and uncounted `.DevRow` projections so `stage_link` avoids a full-graph
+/// retry on closure or new-callee edits. `state.seen` and `LINK_PREADMIT_FOLLOW_LIMIT` bound
+/// cycles and growing recursion; `stage_link` still enforces `INST_BUDGET` and `ProviderCycle`.
+fn ReadyFrontier.pre_admit_link_calls<S: blood_core.Stage<WaveRecorder>>(
+    mut f: ReadyFrontier, mut cache: Cache, owner: blood.store_v2.Session,
+    mut wave: Wave, stage: S, i: u64, p: blood_core.Product,
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(state) = f.link_fresh.remove(i) else { return false }
+    if wave.issues.len() != 0 || state.pending.is_empty() { return false }
+    let at = owner.view().fence().head
+    if !joint_offers(stage, at, state.pending[0]) { return false }
+    let (target_mask, dev_image) = match wave.parameters.get_view(close_target_key()) {
+        .Some(bytes) => match (try blood_core.unpacked<CloseTarget>(bytes.view_of())).ok() {
+            .Some(target) => (close_target_mask(target), target.dev_image)
+            .None => (255u8, false)
+        }
+        .None => (255u8, false)
+    }
+    let track_steps = dev_image || p.subject is .Group(_)
+    let queued_keys = Set.new<blood_core.OutputKey>()
+    while !state.pending.is_empty() && state.followed < LINK_PREADMIT_FOLLOW_LIMIT {
+        let work = std.mem.replace(mut state.pending, [])
+        let new_keys: Vec<blood_core.OutputKey> = []
+        let next_pending: Vec<blood_core.Product> = []
+        let wi: u64 = 0
+        while wi < work.len() && state.followed < LINK_PREADMIT_FOLLOW_LIMIT {
+            let dep = work[wi]
+            wi += 1
+            let .Some(children) = f.resident_unit_calls(wave, dep) else { continue }
+            for call in children {
+                if !call_live_on(call.target_mask, target_mask) { continue }
+                let inst = call.key.instance()
+                if inst.subject is .Member(id) && wave.removed.contains(id) { continue }
+                let calls_key = output_key(inst, .Calls)
+                let step_key = output_key(inst, .StepEdges)
+                let row_key = output_key(call.key.projection(false), .DevRow)
+                let counted_key = output_key(call.key.projection(true), .DevRow)
+                let need_calls = !f.facet_resident(wave, calls_key)
+                let need_steps = track_steps && !f.facet_resident(wave, step_key)
+                let need_row = !f.facet_resident(wave, row_key) &&
+                    !f.facet_resident(wave, counted_key)
+                let scan_inst = !f.saved.contains(calls_key) && !state.seen.contains(inst)
+                if !need_calls && !need_steps && !need_row && !scan_inst { continue }
+                if state.followed >= LINK_PREADMIT_FOLLOW_LIMIT { break }
+                let touched = false
+                if need_calls && queued_keys.insert(calls_key) {
+                    new_keys.push(calls_key)
+                    touched = true
+                }
+                if need_steps && queued_keys.insert(step_key) {
+                    new_keys.push(step_key)
+                    touched = true
+                }
+                if need_row && queued_keys.insert(row_key) {
+                    new_keys.push(row_key)
+                    touched = true
+                }
+                if scan_inst && state.seen.insert(inst) {
+                    if need_calls { next_pending.push(inst) } else { work.push(inst) }
+                    touched = true
+                }
+                if touched { state.followed += 1 }
+            }
+        }
+        state.pending = move next_pending
+        if new_keys.is_empty() { continue }
+        let waited = f.pre_admit_link_outputs(
+            mut cache, owner, mut wave, stage, i, p, new_keys.view_of(),
+        )?
+        if waited {
+            if !state.pending.is_empty() && state.followed < LINK_PREADMIT_FOLLOW_LIMIT {
+                f.link_fresh.insert(i, move state)
+            }
+            return true
+        }
+    }
+    false
 }
 
 /// A recorded peer component is a unit of replay or a unit of solving.
@@ -5891,6 +6039,14 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
             } else if wave.selection && p.phase is .Instance | .Link && f.todo[i].ahead is .Open {
                 try { f.restore(mut cache, mut wave, p)? } catch { fault => fail QueryFault.Cache(fault) }
             }
+        }
+        if !f.todo[i].started && p.phase is .Link && f.todo[i].kind is .Demanded &&
+            f.todo[i].ahead is .Released && f.link_fresh.contains(i) &&
+            can_pre_admit_link(cache, wave) &&
+            f.pre_admit_link_calls(mut cache, owner, mut wave, stage, i, p)?
+        {
+            f.at[band] += 1
+            continue
         }
         if !(f.todo[i].kind is .Demanded) {
             if p.phase is .Instance | .Unit | .CountedUnit && p.specialization is .Some(spec) {
