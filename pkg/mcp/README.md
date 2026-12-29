@@ -98,6 +98,29 @@ coalesce and are not dropped when the inbox is full). Note that `read_in_max` bl
 `EINTR` and `std.sys.Thread` has no `detach`, so joining the reader thread waits for stdin EOF if
 the client keeps stdin open.
 
+## Design decisions and trade-offs
+
+- **Sans-I/O, event-yielding core (`caps: []`):** `Session` returns typed `Event` values instead of
+  taking trait callbacks, so handlers keep arbitrary `needs`, `fails`, and mutable state, and can
+  answer or cancel calls asynchronously. The trade-off is that callers drive flushing (or use
+  `mcp.stdio.Runner`).
+- **Dual-era, no deprecated transports or features:** supports `2025-06-18`, `2025-11-25`, and
+  `2026-07-28`. Excludes deprecated HTTP+SSE, JSON-RPC batching, `2025-11-25` experimental core
+  tasks, `sampling`, and `roots` (deprecated in `2026-07-28`, SEP-2577).
+- **Extension-agnostic core:** extensions (such as Events, Tasks, Skills, and Apps) live outside
+  `pkg/mcp` and compose over `Session.Config.extensions`, `UnhandledRequestPolicy.Forward` +
+  `Event.Request`, `Session.reply_raw` (with open `result_type`), `Session.notify_call`, and
+  lossless `_meta` / `client_capabilities`.
+- **Duplicate JSON keys:** follows `std.json` (last-key-wins for `DocNode.get`, `Value.get_view`,
+  and `prompts/get` `arguments`), while `pkg/jsonrpc` rejects duplicate envelope fields and
+  `@derive(std.Json)` rejects duplicate struct fields. Raw `JsonObject`/`JsonValue`/`Schema` bytes
+  are not rewritten on the hot path.
+- **JSON nesting depth (128):** follows `std.json.MAX_DEPTH` (128) without adding a separate
+  MCP-level wrapper headroom limit; `Schema`, `JsonObject`, and `JsonValue` validate standalone, and
+  `pkg/jsonrpc` fails closed with `-32603` if a wrapped result exceeds 128 levels.
+- **No JSON Schema validator in core:** `Schema` checks strict JSON syntax and top-level
+  `"type": "object"` only; callers own dialect validation and input/output conformance.
+
 ## Minimal stdio example
 
 ```blood
