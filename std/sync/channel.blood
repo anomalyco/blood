@@ -1,7 +1,11 @@
 /// Thread-safe bounded/growable MPMC FIFO channel (`Channel<T>`), refcounted producer handle (`Sink<T>`)
 /// and refcounted consumer handle (`Receiver<T>`),
-/// built on `Mutex` + `park_u32`/`wake_all_u32` with a 1-bit coalesced wake flag per direction
-/// (protocol on [[ChanCell]]). The queue and its wake words live in one heap block
+/// built on `Mutex` + `park_u32`/`wake_all_u32` (protocol on [[ChanCell]]), with native
+/// mutex-free hot paths for `align_of<T>() <= 16`: a bounded Vyukov ring (power-of-two `cap` up to
+/// `4096`) and an unbounded 31-slot CAS-based segmented block list (`cap == 0`,
+/// `size_of<T>() <= 4096`). Both seal and demote in FIFO order into the locked `ChanQueue` on
+/// `close`, `into_vec`, `wait_any`, or `Receiver` creation. The queue and its wake words live in
+/// one heap block
 /// `{ refs: u64, ChanCell<T> }` (the `Shared<T>` layout): `Channel<T>`, every `Sink<T>` and every
 /// `Receiver<T>` own one reference, so moving or consuming the channel never leaves a handle pointing at dead memory.
 /// Supports both `Discard` values and `linear` `Portable` handles (`T: ?Discard + std.Portable`).
@@ -118,9 +122,16 @@ priv const CHAN_WAIT_DRAIN_NS: u64 = 20_000u64;
 ///   and re-checking the ring (paired with each producer/consumer's `Release` slot-seq store,
 ///   `SeqCst` fence, and `Acquire` load of `wp`/`fwp`). Only the sequence-word spin fallback sets
 ///   `CHAN_WAKE_SPIN` on `wp` (locked fallback on `ne`) or `fwp` (spinning on `nf`).
-/// Bit 62 of the Vyukov ring's `tail` word: set permanently on close, `wait_any` registration,
-/// `Receiver` creation, or `into_vec`, sealing the lock-free ring while existing items
-/// drain in FIFO order into `ChanQueue`.
+/// - Unbounded segmented block list fast path (`cap == 0`, tagged via [[CHAN_UNB_TAG]]): uses the
+///   same `wp` / `not_empty` Dekker handshake as the Vyukov ring (producers publish `slot.state =
+///   1` with `Release`, issue a `SeqCst` fence, and check `wp`), while receivers skip the
+///   post-recv `SeqCst` fence and `fwp` / `not_full` signal because senders never block for room.
+///   Ordinary `send`/`recv` are mutex-free on the hot path, not strictly lock-free if a peer is
+///   halted mid-reservation; block retirement and non-claiming peeks also coordinate through
+///   [[LIST_RECLAIM_LOCK_OFF]].
+/// Bit 62 of the Vyukov ring or unbounded list `head`/`tail` words: set permanently on close,
+/// `wait_any` registration, `Receiver` creation, or `into_vec`, sealing the fast path while
+/// existing items drain in FIFO order into `ChanQueue`.
 priv const RING_SLOW_BIT: u64 = 1 << 62
 priv const RING_POS_MASK: u64 = (1 << 62) - 1
 priv const RING_MAX_CAP: u64 = 4096
@@ -163,10 +174,12 @@ priv const LIST_STRIDE_OFF: u64 = 0
 priv const LIST_VAL_OFF: u64 = 8
 /// Untracked 4 B strict leaf lock synchronizing block reclamation against non-claiming peeks
 /// (`recv_timeout` and post-seal `list_await_published_until`). Never held across allocations,
-/// frees, parks, spins, or `chan_with_lock`.
+/// frees, parks, spins, or `chan_with_lock`. Held for `O(1)` in retirement, `recv_timeout` peeks,
+/// and `.Head` scans, and across `[head, target)` (up to `O(backlog)`) during a post-seal `.All`
+/// scan; timed and `.Immediate` probes acquire it via non-blocking [[mutex_try_lock_raw]].
 priv const LIST_RECLAIM_LOCK_OFF: u64 = 16
-/// Never-written 8-byte-aligned zero word inside the list header used for bounded timed parks on
-/// in-flight reservations without dereferencing a reclaimable block.
+/// Never-written 8-byte-aligned zero word inside the list header used solely as a stable park
+/// address for bounded timed waits on in-flight reservations (never as publication evidence).
 priv const LIST_WAIT_WORD_OFF: u64 = 24
 priv const LIST_HEAD_BLK_OFF: u64 = 144
 priv const LIST_TAIL_BLK_OFF: u64 = 264
@@ -192,6 +205,8 @@ priv fn list_logical_pos(raw: u64) -> u64 {
 priv enum RingRecvRes<T> {
     Ok { value: T },
     Empty,
+    /// Bounded ring: `(slot_addr, observed_seq)`. Unbounded list: `(lp + LIST_WAIT_WORD_OFF,
+    /// observed_head)`, mapped to [[RingRetry.List]] by [[chan_recv_probe_until]].
     InFlight { slot: u64, seq: u64 },
     Contended,
     Slow,
@@ -1007,11 +1022,14 @@ priv enum RingParkMode {
     Blocking,
 }
 
-/// Reason [[ring_try_recv_fast]] yielded back to [[ring_retry_timed]] under `RingInflight.Return`.
+/// Reason [[fast_try_recv]] yielded back to [[ring_retry_timed]] under `RingInflight.Return`.
 @derive(Copy)
 priv enum RingRetry {
     /// Producer claimed `head` at `slot` while its sequence word was still `seq`.
     Slot { slot: u64, seq: u64 },
+    /// Unbounded-list reservation, sentinel advance, first-block publish, or contended
+    /// [[LIST_RECLAIM_LOCK_OFF]] observed at `head` (no reclaimable block pointer retained).
+    List { lp: u64, head: u64 },
     /// A bounded burst of lost-ticket CASes or moved-head reloads finished without claiming an
     /// item.
     Contended,
@@ -1111,12 +1129,20 @@ priv fn ring_wait_inflight(slot: u64, seq: u64, inflight_i: u32) -> u32 {
     inflight_i
 }
 
-/// One timed spin, park, or stalled-clock nap step after [[ring_try_recv_fast]] yielded `InFlight {
-/// slot, seq }` or `Contended`. Returns `(retry, next_wait, next_inflight_i)`; `retry` is `false`
-/// when `wait` is exhausted while `slot` is still at `seq` or under `Contended` (if `slot` already
-/// advanced, returns `true` with the zeroed budget for one final non-blocking probe). Because
-/// `head` only advances after `slot` publishes `(pos << 1) | 1 > seq`, a single sequence load
-/// suffices to test whether the reservation is still pending.
+@inline
+priv fn ring_retry_still_pending(target: RingRetry) -> bool {
+    match target {
+        .Slot { slot, seq } => std.rt.atomic_load_at<u64>(slot, .Acquire) == seq,
+        .List { lp, head } => list_retry_still_pending(lp, head),
+        .Contended => true,
+    }
+}
+
+/// One timed spin, park, or stalled-clock nap step after [[fast_try_recv]] yielded `InFlight` or
+/// `Contended`. Returns `(retry, next_wait, next_inflight_i)`; `retry` is `false` when `wait` is
+/// exhausted while `target` is still pending (if it already resolved, returns `true` with the
+/// zeroed budget for one final non-blocking probe). On `step == 0`, re-checks `target` once after
+/// `ring_wait_step` settles the clock so publication before the deadline is not missed.
 @cold
 @overflow(wrap)
 priv fn ring_retry_timed(
@@ -1124,26 +1150,30 @@ priv fn ring_retry_timed(
     inflight_i: u32,
     target: RingRetry,
 ) -> (bool, RingWait, u32) {
-    let still_pending = match target {
-        .Slot { slot, seq } => std.rt.atomic_load_at<u64>(slot, .Acquire) == seq,
-        .Contended => true,
-    }
+    let still_pending = ring_retry_still_pending(target)
     if !still_pending && inflight_i < CHAN_SPIN_RETRIES {
         return (true, wait, inflight_i + 1)
     }
     let .Some((stepped, step, nap)) = ring_wait_step(wait, RING_INFLIGHT_WAIT_NS) else {
         return (false, wait, inflight_i)
     }
-    if step == 0 { return (!still_pending, .Timed(stepped), inflight_i) }
+    if step == 0 {
+        let ready = !still_pending || !ring_retry_still_pending(target)
+        return (ready, .Timed(stepped), inflight_i)
+    }
     let floor = wait_budget_last_now(stepped.inner)
     if nap != 0 {
         chan_stalled_nap(nap, floor)
         return (true, .Timed(chan_budget_after(stepped, nap)), inflight_i)
     }
-    let .Slot { slot, seq } = target else {
-        // Count a bounded contention burst as a zero-sleep return so sustained consumer churn on a
-        // stalled clock reaches `chan_stalled_nap` and cannot spin forever.
-        return (true, .Timed(chan_budget_after(stepped, 0)), inflight_i)
+    let (park_word, park_seq) = match target {
+        .Slot { slot, seq } => (slot, seq),
+        .List { lp, .. } => (lp + LIST_WAIT_WORD_OFF, 0u64),
+        .Contended => {
+            // Count a bounded contention burst as a zero-sleep return so sustained consumer churn
+            // on a stalled clock reaches `chan_stalled_nap` and cannot spin forever.
+            return (true, .Timed(chan_budget_after(stepped, 0)), inflight_i)
+        }
     }
     if !still_pending {
         return (true, .Timed(chan_budget_after(stepped, 0)), inflight_i)
@@ -1152,7 +1182,7 @@ priv fn ring_retry_timed(
         chan_pause(inflight_i)
         return (true, .Timed(stepped), inflight_i + 1)
     }
-    let served = ring_park_inflight_slot(slot, seq, step, floor, .Direct)
+    let served = ring_park_inflight_slot(park_word, park_seq, step, floor, .Direct)
     (true, .Timed(chan_budget_after(stepped, served)), inflight_i)
 }
 
@@ -1165,7 +1195,9 @@ priv fn ring_retry_timed(
 //   (via `list_wait_step` / `list_wait_slot_written`) across the infallible, non-allocating
 //   first-block publish (`tail == 0 -> 1`), sentinel advance (`off == 31`), and slot `state = 1`
 //   publish. Block retirement (once per 31 items), `recv_timeout` peeks, and post-seal demotion
-//   scans also take the short leaf lock `LIST_RECLAIM_LOCK_OFF`.
+//   scans also take the leaf lock `LIST_RECLAIM_LOCK_OFF` (`O(1)` except post-seal `.All` scans,
+//   which walk `[head, target)`; timed and `.Immediate` probes use non-blocking
+//   `mutex_try_lock_raw`).
 // - `head_index` and `tail_index` are strictly monotonic 62-bit counters `(lap << 5) | off` with
 //   `off` in `0..=31` (`0..30` are slots; `31 == LIST_BLOCK_CAP` is a transient advance sentinel).
 //   Bit 62 is `RING_SLOW_BIT`, permanently sealing the list for FIFO demotion into `ChanQueue` on
@@ -1372,31 +1404,52 @@ priv fn list_try_send_fast<T: ?Discard + std.Portable>(lp: u64, move item: T) ->
     list_try_send_slow<T>(lp, stride, vo, move item)
 }
 
-/// Non-claiming publication check for `recv_timeout` (`RingInflight.Return`) so an unpublished
-/// reservation at `head` is never claimed before its deadline. Returns `0` if `head_index` moved,
-/// `1` if still unpublished, or `2` if published (`state != 0`).
+@derive(Copy)
+priv enum ListPeek { Moved, Pending, Ready, Busy }
+
+/// Non-blocking, non-claiming publication check for `recv_timeout` (`RingInflight.Return`) so an
+/// unpublished reservation at `head` is never claimed before its deadline and a held
+/// [[LIST_RECLAIM_LOCK_OFF]] cannot stall a timed probe.
 @cold
 @overflow(wrap)
-priv fn list_peek_head_ready(lp: u64, head: u64, off: u64, stride: u64) -> u8 {
+priv fn list_peek_head_ready(lp: u64, head: u64, off: u64, stride: u64) -> ListPeek {
     let lock_a = lp + LIST_RECLAIM_LOCK_OFF
     let head_a = lp + RING_HEAD_OFF
-    std.rt.mutex_lock_raw(lock_a)
+    if !mutex_try_lock_raw(lock_a) { return .Busy }
     let h1 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)
     if h1 != head {
         std.rt.mutex_unlock_raw(lock_a)
-        return 0u8
+        return .Moved
     }
     let b = std.rt.atomic_load_at<u64>(lp + LIST_HEAD_BLK_OFF, Ordering.Acquire)
     let h2 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)
     if h2 != head {
         std.rt.mutex_unlock_raw(lock_a)
-        return 0u8
+        return .Moved
     }
     let st = if b == 0 { 0u32 } else {
         std.rt.atomic_load_at<u32>(b + LIST_BLK_SLOTS_OFF + off * stride, Ordering.Acquire)
     }
     std.rt.mutex_unlock_raw(lock_a)
-    if st != 0u32 { 2u8 } else { 1u8 }
+    if st != 0u32 { .Ready } else { .Pending }
+}
+
+/// Non-blocking check whether an unbounded-list [[RingRetry.List]] reservation at `head` is still
+/// unresolved (without retaining a reclaimable block pointer). Returns `false` once `head_index`
+/// moved, either index was sealed, or the slot at `head` is published.
+@cold
+@overflow(wrap)
+priv fn list_retry_still_pending(lp: u64, head: u64) -> bool {
+    if std.rt.atomic_load_at<u64>(lp + RING_HEAD_OFF, Ordering.Acquire) != head {
+        return false
+    }
+    if (std.rt.atomic_load_at<u64>(lp + RING_TAIL_OFF, Ordering.Acquire) & RING_SLOW_BIT) != 0 {
+        return false
+    }
+    let off = head & LIST_LAP_MASK
+    if off == LIST_BLOCK_CAP { return true }
+    let stride = std.rt.atomic_load_at<u64>(lp + LIST_STRIDE_OFF, Ordering.Relaxed)
+    list_peek_head_ready(lp, head, off, stride) is .Pending | .Busy
 }
 
 @inline
@@ -1432,7 +1485,7 @@ priv fn list_try_recv_slow<T: ?Discard + std.Portable>(
         if (head & RING_SLOW_BIT) != 0 { return RingRecvRes<T>.Slow }
         let off = head & LIST_LAP_MASK
         if off == LIST_BLOCK_CAP {
-            if inflight is .Return { return .InFlight { slot: lp + LIST_WAIT_WORD_OFF, seq: 0 } }
+            if inflight is .Return { return .InFlight { slot: lp + LIST_WAIT_WORD_OFF, seq: head } }
             wait_i = list_wait_step(lp, wait_i)
             continue
         }
@@ -1441,19 +1494,19 @@ priv fn list_try_recv_slow<T: ?Discard + std.Portable>(
         if (tail & RING_SLOW_BIT) != 0 { return RingRecvRes<T>.Slow }
         if head == tail { return RingRecvRes<T>.Empty }
         if block == 0 {
-            if inflight is .Return { return .InFlight { slot: lp + LIST_WAIT_WORD_OFF, seq: 0 } }
+            if inflight is .Return { return .InFlight { slot: lp + LIST_WAIT_WORD_OFF, seq: head } }
             wait_i = list_wait_step(lp, wait_i)
             continue
         }
         if inflight is .Return {
-            let pk = list_peek_head_ready(lp, head, off, stride)
-            if pk == 0u8 {
-                if reloads >= CHAN_SPIN_RETRIES { return .Contended }
-                reloads += 1
-                continue
-            }
-            if pk == 1u8 {
-                return .InFlight { slot: lp + LIST_WAIT_WORD_OFF, seq: 0 }
+            match list_peek_head_ready(lp, head, off, stride) {
+                .Moved => {
+                    if reloads >= CHAN_SPIN_RETRIES { return .Contended }
+                    reloads += 1
+                    continue
+                }
+                .Pending | .Busy => return .InFlight { slot: lp + LIST_WAIT_WORD_OFF, seq: head },
+                .Ready => {}
             }
         }
         let (_, won) = std.rt.atomic_cas_at<u64>(head_a, head, head + 1, Ordering.SeqCst, Ordering.Relaxed)
@@ -1518,16 +1571,26 @@ priv fn list_head_moved(head_a: u64, scope: RingAwaitScope) -> bool {
         && list_logical_pos(std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)) != expect_h
 }
 
-/// Scans `[head, stop)` on a sealed list under `LIST_RECLAIM_LOCK_OFF` without blocking or
-/// allocating. Returns `0` when all selected slots are published, `1` if `head_index` changed
-/// during the `h1 -> b -> h2` read, or `2` when an advance or slot publication is still pending.
+/// Scans `[head, stop)` on a sealed list under `LIST_RECLAIM_LOCK_OFF` without allocating (`O(1)`
+/// for `.Head`, up to `O(target - head)` for `.All`). When `try_only` is `true`, uses non-blocking
+/// [[mutex_try_lock_raw]] and reports contention as `2`. Returns `0` when all selected slots are
+/// published, `1` if `head_index` changed during `h1 -> b -> h2`, or `2` when an advance, slot
+/// publication, or contended reclamation lock is still pending.
 @cold
 @overflow(wrap)
-priv fn list_scan_published(lp: u64, target: u64, scope: RingAwaitScope) -> u8 {
+priv fn list_scan_published(lp: u64, target: u64, scope: RingAwaitScope, try_only: bool) -> u8 {
     let lock_a = lp + LIST_RECLAIM_LOCK_OFF
     let head_a = lp + RING_HEAD_OFF
+    let h0 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)
+    let hl0 = list_logical_pos(h0)
+    if hl0 >= target || (scope is .Head(expect_h) && hl0 != expect_h) { return 0u8 }
+    if (h0 & LIST_LAP_MASK) == LIST_BLOCK_CAP { return 2u8 }
     let stride = std.rt.atomic_load_at<u64>(lp + LIST_STRIDE_OFF, Ordering.Relaxed)
-    std.rt.mutex_lock_raw(lock_a)
+    if try_only {
+        if !mutex_try_lock_raw(lock_a) { return 2u8 }
+    } else {
+        std.rt.mutex_lock_raw(lock_a)
+    }
     let h1 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)
     let hl = list_logical_pos(h1)
     if hl >= target || (scope is .Head(expect_h) && hl != expect_h) {
@@ -1581,8 +1644,9 @@ priv fn list_await_published_until(
     let head_a = lp + RING_HEAD_OFF
     let wait_i: u32 = 0
     let cur_wait = wait
+    let try_only = !(wait is .Unbounded)
     loop {
-        let st = list_scan_published(lp, target, scope)
+        let st = list_scan_published(lp, target, scope, try_only)
         if st == 0u8 { return (true, cur_wait) }
         if st == 1u8 { continue }
         let wait_ns = match cur_wait {
@@ -2547,9 +2611,10 @@ priv fn chan_try_recv<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> std.
 }
 
 /// Probes the channel while respecting `wait` when a producer reservation is in flight on the
-/// Vyukov ring, returning `(outcome, next_wait)`. `outcome` is `Ok(Some(v))` on delivery,
-/// `Ok(None)` when genuinely empty, `Err(Timeout)` if an in-flight reservation or sustained ring
-/// contention outlived `wait`, and `Err(Closed)` when sealed and drained.
+/// Vyukov ring or unbounded segmented list, returning `(outcome, next_wait)`. `outcome` is
+/// `Ok(Some(v))` on delivery, `Ok(None)` when genuinely empty, `Err(Timeout)` if an in-flight
+/// reservation, reclamation-lock contention, or sustained consumer contention outlived `wait`, and
+/// `Err(Closed)` when sealed and drained.
 priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(
     a: ChanAddrs,
     rp: u64,
@@ -2567,7 +2632,11 @@ priv fn chan_recv_probe_until<T: ?Discard + std.Portable>(
                     }
                     return (.Ok(.Some(value)), cur_wait)
                 }
-                .InFlight { slot, seq } => .Slot { slot, seq },
+                .InFlight { slot, seq } => if rp_is_list(rp) {
+                    .List { lp: rp_base(rp), head: seq }
+                } else {
+                    .Slot { slot, seq }
+                },
                 .Contended => .Contended,
                 .Empty => return (.Ok(.None), cur_wait),
                 .Slow => break,
@@ -3201,9 +3270,11 @@ pub fn Channel.close<T: ?Discard + std.Portable>(ch: Channel<T>) { let _ = chan_
 /// Waits up to `timeout_ns` nanoseconds for the next item, returning `RecvTimeoutError.Closed`
 /// where [[Channel.recv]] fails or `RecvTimeoutError.Timeout` when the deadline passes. With
 /// `timeout_ns == 0`, returns `Timeout` without waiting for an item or a reservation to publish
-/// when the channel is empty, a ring reservation is still in flight, or a bounded burst of
-/// concurrent-consumer ring contention occurs (unlike [[Channel.try_recv]], which keeps retrying
-/// lost ring tickets); acquiring the queue mutex on an unringed or demoted channel can still block.
+/// when the channel is empty, a ring or unbounded-list reservation is still in flight, the
+/// unbounded list's reclamation lock is busy, or a bounded burst of concurrent-consumer contention
+/// occurs (unlike [[Channel.try_recv]], which keeps retrying lost tickets). Acquiring the queue
+/// mutex on an unringed or demoted channel, or waiting out a concurrent reader while retiring a
+/// finished 31-slot block on a successful unbounded receive, can still block.
 /// On native targets, if the monotonic clock fails (`0`), stalls, or steps backward, completed host
 /// park slices still drain the timeout so the wait cannot hang.
 pub fn Channel.recv_timeout<T: ?Discard + std.Portable>(ch: Channel<T>, timeout_ns: u64) -> std.Result<T, RecvTimeoutError> { chan_recv_timeout<T>(chan_addrs<T>(ch.ptr), chan_ring_ptr<T>(ch.ptr), timeout_ns) }
