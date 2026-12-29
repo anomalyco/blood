@@ -18,7 +18,8 @@ cc -std=c11 -Wall -Wextra -Werror -O2 -Ipkg/grammar/include pkg/grammar/test_cap
 ./target/test_capi
 ```
 
-On macOS, write `target/libblood_grammar.dylib` instead. Pass `--db DIR` to use a separate
+On macOS, use `target/libblood_grammar.dylib` instead of `target/libblood_grammar.so` and
+replace `-Wl,-rpath,'$ORIGIN'` with `-Wl,-rpath,@loader_path`. Pass `--db DIR` to use a separate
 compiler store, `--emit-header PATH` to emit a C header, or set `BLOOD_CPU` to pick a target CPU.
 
 Blood unit tests:
