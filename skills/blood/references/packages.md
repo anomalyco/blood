@@ -105,6 +105,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `regex` | regular expressions | pure |
 | `syntax` | a fast lexer for highlighting ten languages | pure |
 | `text.font` (early) | TrueType/OpenType parser | pure |
+| `text.shape` (early) | OpenType text shaper | pure |
 | `tree_sitter` | runs Tree-sitter grammars, with incremental edits | `Random` |
 
 ## Collections and numbers

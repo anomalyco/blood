@@ -64,6 +64,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `regex`: regular expressions
 - `syntax`: a fast lexer for highlighting ten languages
 - `text.font` (early): TrueType/OpenType parser
+- `text.shape` (early): OpenType text shaper
 - `tree_sitter`: runs Tree-sitter grammars, with incremental edits
 
 ## Collections and numbers
