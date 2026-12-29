@@ -4227,6 +4227,8 @@ done
 put_file r56 compiler/syntax/parse_foreign.blood 'fn f() -> u32 { 1 }'
 put_file r56 compiler/syntax/parse_foreign_tests.blood 'test "t" {}'
 put_file r56 compiler/syntax/foreign_tests.blood 'test "t" {}'
+put_file r56 compiler/emit/shard/plan/scan.blood 'fn f() -> u32 { 1 }'
+put_file r56 compiler/emit/target_dead_hooks_tests.blood 'test "t" {}'
 put_file r56 compiler/lint/copy_rules.blood 'fn f() -> u32 { 1 }'
 put_file r56 compiler/lint/copy_rules/borrow_arg.blood 'fn f() -> u32 { 1 }'
 put_file r56 compiler/lint/copy_rules/extra_tests.blood 'test "t" {}'
@@ -4272,6 +4274,7 @@ compiler/syntax/parse_foreign.blood|compiler/syntax/foreign_tests.blood compiler
 compiler/syntax/parse/control.blood|compiler/resolve/pat_bare_tests.blood compiler/syntax/parse_empty_body_tests.blood compiler/syntax/parse_if_chain_tests.blood compiler/syntax/parse_let_mut_tests.blood compiler/syntax/parse_pat_tests.blood compiler/syntax/parse_while_tests.blood compiler/syntax/parse_words_tests.blood
 compiler/find/replace/template.blood|compiler/find/find_tests.blood compiler/find/gt_index_tests.blood
 compiler/find/replace/extra_tests.blood|compiler/find/replace/extra_tests.blood
+compiler/emit/shard/plan/scan.blood|compiler/emit/cache_key_prop_tests.blood compiler/emit/target_dead_hooks_tests.blood
 compiler/bir/symbol_id.blood|compiler/bir/symbol_id_tests.blood compiler/emit/cache_key_prop_tests.blood compiler/llvm/llvm_preamble_tests.blood
 compiler/llvm/llvm_unit_rt.blood|compiler/llvm/llvm_preamble_tests.blood compiler/llvm/llvm_sanitizer_tests.blood compiler/llvm/llvm_unit_rt_tests.blood
 compiler/cfg/layer_call.blood|compiler/cfg/lower_bir_bounds_tests.blood
