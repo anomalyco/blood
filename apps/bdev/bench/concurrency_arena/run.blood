@@ -1,0 +1,574 @@
+/// Isolated workspace builder and benchmark-matrix runner for `blood-dev bench-concurrency-arena`.
+namespace bdev
+
+priv layer ConcurrencyArenaRunner = {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals,
+}
+
+priv const CONCURRENCY_ARENA_MARKER: str = "bench/concurrency-arena/package.blood"
+priv const CONCURRENCY_ARENA_WORKSPACE: str =
+    "Workspace { members: [\"std\", \"pkg/**\", \"bench/concurrency-arena\"] }\n"
+priv const CONCURRENCY_ARENA_POLL_NS: u64 = 50_000_000
+priv const CONCURRENCY_ARENA_READY_TRIES: u64 = 200
+priv const CONCURRENCY_ARENA_STOP_TRIES: u64 = 200
+priv const CONCURRENCY_ARENA_STOP_DELAY_MS: i64 = 200i64
+priv const CONCURRENCY_ARENA_LIMITS_MAX_BYTES: u64 = 65_536
+priv const CONCURRENCY_ARENA_READY_MAX_BYTES: u64 = 4_096
+priv const CONCURRENCY_ARENA_OUTPUT_MAX_BYTES: u64 = 16_777_216
+
+@derive(Copy, std.Eq, std.Show, std.Name, cli.Value)
+priv enum ConcurrencyArenaTier {
+    @cli.Value(name: "smoke")
+    Smoke
+    @cli.Value(name: "standard")
+    Standard
+    @cli.Value(name: "full")
+    Full
+}
+
+@derive(std.Eq, std.Show)
+priv struct ConcurrencyArenaBuildConfig {
+    priv repo_arg: Option<str>,
+    priv out_arg: Option<str>,
+    priv blood_env: Option<str>,
+}
+
+@derive(std.Eq, std.Show)
+priv struct ConcurrencyArenaRunConfig {
+    priv repo_arg: Option<str>,
+    priv tier: ConcurrencyArenaTier,
+    priv bin_arg: Option<str>,
+    priv out_path: Option<std.path.OsPath>,
+}
+
+priv struct ConcurrencyArenaEnvInputs {
+    priv blood: Option<std.bytes.Bytes>,
+    priv bench_bin: Option<std.bytes.Bytes>,
+}
+
+@derive(std.Eq, std.Show)
+priv enum ConcurrencyArenaParsedCli {
+    Help { text: str },
+    Build { config: ConcurrencyArenaBuildConfig },
+    Run { config: ConcurrencyArenaRunConfig },
+}
+
+@derive(std.Eq, std.Show)
+priv enum ConcurrencyArenaCase {
+    One { args: Vec<str> },
+    Pair { kind: str, shards: u64, server_flags: Vec<str>, client_flags: Vec<str>, conntrack_need: u64 },
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "blood-dev bench-concurrency-arena",
+    about: "Build and run the bench/concurrency-arena benchmark matrix",
+)
+priv enum ConcurrencyArenaRawCli {
+    @cli.Command(help: "Build the release concurrency-arena binary in an isolated staged workspace")
+    Build {
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Repository root (default: from cwd)")
+        repo: Option<std.path.OsPath>,
+        @cli.Command(positional: true, value_name: "OUT", help: "Output binary path")
+        out: Option<std.path.OsPath>,
+    },
+    @cli.Command(help: "Run the concurrency-arena benchmark matrix and print JSONL receipts")
+    Run {
+        @cli.Command(last_wins: true, value_name: "DIR", help: "Repository root (default: from cwd)")
+        repo: Option<std.path.OsPath>,
+        @cli.Command(
+            last_wins: true, default: "standard", value_name: "TIER",
+            help: "Preset: smoke, standard, or full",
+        )
+        tier: ConcurrencyArenaTier,
+        @cli.Command(last_wins: true, value_name: "PATH", help: "Prebuilt binary (or BENCH_BIN)")
+        bin: Option<std.path.OsPath>,
+        @cli.Command(last_wins: true, value_name: "FILE", help: "Also write JSONL receipts to FILE")
+        out: Option<std.path.OsPath>,
+    },
+}
+
+priv fn concurrency_arena_need_fds(tier: ConcurrencyArenaTier) -> u64 {
+    match tier {
+        .Smoke => 2_048,
+        .Standard => 24_000,
+        .Full => 204_800,
+    }
+}
+
+/// Parses raw OS-byte CLI arguments and relevant environment variables before any side effects.
+priv fn concurrency_arena_parse_args_bytes(
+    args: [std.bytes.Bytes], env: ConcurrencyArenaEnvInputs,
+) -> ConcurrencyArenaParsedCli fails { BenchDie } {
+    let raw: ConcurrencyArenaRawCli = try {
+        cli.parse_versioned_bytes<ConcurrencyArenaRawCli>("blood-dev bench-concurrency-arena", "", args)?
+    } catch {
+        u => match u.kind {
+            .Help { .. } | .Version | .Completion { .. } => return .Help { text: u.message },
+            .Error { err } => fail bench_usage_to_die(err),
+        },
+    }
+    match move raw {
+        .Build { repo, out } => {
+            let repo_arg: Option<str> = bench_opt_utf8_path(repo, "--repo")?
+            let out_arg: Option<str> = match out {
+                .None => .None,
+                .Some(p) => {
+                    let s: str = bench_require_utf8_path(p, "OUT")?
+                    let _ = bench_parse_out_file(p)?
+                    .Some(s)
+                },
+            }
+            let blood_env: Option<str> = iu_opt_env_path(env.blood, "BLOOD")?
+            .Build { config: ConcurrencyArenaBuildConfig { repo_arg, out_arg, blood_env } }
+        },
+        .Run { repo, tier, bin, out } => {
+            let repo_arg: Option<str> = bench_opt_utf8_path(repo, "--repo")?
+            let bin_arg: Option<str> = match bench_opt_utf8_path(bin, "--bin")? {
+                .Some(flag) => .Some(flag),
+                .None => iu_opt_env_path(env.bench_bin, "BENCH_BIN")?,
+            }
+            let out_path: Option<std.path.OsPath> = match out {
+                .None => .None,
+                .Some(p) => .Some(bench_parse_out_file(p)?.0),
+            }
+            .Run { config: ConcurrencyArenaRunConfig { repo_arg, tier, bin_arg, out_path } }
+        },
+    }
+}
+
+priv fn concurrency_arena_one(spec: str) -> ConcurrencyArenaCase {
+    .One { args: std.text.split_whitespace(spec) }
+}
+
+priv fn concurrency_arena_pair(
+    kind: str, shards: u64, server_spec: str, client_spec: str, conntrack_need: u64,
+) -> ConcurrencyArenaCase {
+    .Pair {
+        kind: kind.clone(),
+        shards,
+        server_flags: std.text.split_whitespace(server_spec),
+        client_flags: std.text.split_whitespace(client_spec),
+        conntrack_need,
+    }
+}
+
+/// Returns the ordered benchmark matrix for `tier`.
+priv fn concurrency_arena_cases(tier: ConcurrencyArenaTier) -> Vec<ConcurrencyArenaCase> {
+    if tier is .Smoke {
+        return [
+            concurrency_arena_one("normal --ops 100 --concurrency 10 --delay-ms 2"),
+            concurrency_arena_pair("http", 1, "--mode barrier --target 1000 --timeout-ms 15000", "--mode barrier --target 1000 --driver poll --timeout-ms 15000", 0),
+            concurrency_arena_pair("http", 1, "--mode barrier --target 1000 --timeout-ms 15000", "--mode barrier --target 1000 --driver core --timeout-ms 15000", 0),
+            concurrency_arena_pair("http", 1, "--mode active --target 500 --timeout-ms 15000", "--mode active --target 500 --rounds 2 --timeout-ms 15000", 0),
+            concurrency_arena_pair("http", 1, "--mode reconnect --target 500 --timeout-ms 15000", "--mode reconnect --target 500 --total 1000 --timeout-ms 15000", 0),
+            concurrency_arena_pair("ws", 1, "--target 1000 --timeout-ms 15000", "--target 1000 --rounds 2 --timeout-ms 15000", 0),
+            concurrency_arena_one("workflows --impl both --count 200 --concurrency 32 --shards 1 --sleep-ms 5 --http-delay-ms 5 --retry-ms 5"),
+            concurrency_arena_one("workflows --impl both --count 200 --concurrency 32 --shards 1 --sleep-ms 300 --http-delay-ms 50 --retry-ms 10 --cancel-at-ms 30"),
+        ]
+    }
+    let cases: Vec<ConcurrencyArenaCase> = [
+        concurrency_arena_one("normal --ops 200 --concurrency 10 --delay-ms 2"),
+        concurrency_arena_one("normal --ops 200 --concurrency 64 --delay-ms 2"),
+        concurrency_arena_pair("http", 2, "--mode barrier --target 10000 --timeout-ms 30000", "--mode barrier --target 10000 --driver poll --timeout-ms 30000", 0),
+        concurrency_arena_pair("http", 2, "--mode barrier --target 10000 --timeout-ms 30000", "--mode barrier --target 10000 --driver core --timeout-ms 30000", 0),
+        concurrency_arena_pair("http", 2, "--mode active --target 10000 --timeout-ms 30000", "--mode active --target 10000 --rounds 3 --timeout-ms 30000", 0),
+        concurrency_arena_pair("http", 2, "--mode reconnect --target 10000 --timeout-ms 30000", "--mode reconnect --target 10000 --total 20000 --timeout-ms 30000", 0),
+        concurrency_arena_pair("ws", 2, "--target 10000 --timeout-ms 30000", "--target 10000 --rounds 2 --timeout-ms 30000", 0),
+        concurrency_arena_one("workflows --impl both --count 1000 --concurrency 64 --shards 2 --sleep-ms 5 --http-delay-ms 5 --retry-ms 5"),
+        concurrency_arena_one("workflows --impl both --count 1000 --concurrency 64 --shards 2 --sleep-ms 500 --http-delay-ms 100 --retry-ms 10 --cancel-at-ms 50"),
+    ]
+    if tier is .Full {
+        cases.push(concurrency_arena_pair("http", 4, "--mode barrier --target 50000 --timeout-ms 45000", "--mode barrier --target 50000 --driver poll --timeout-ms 45000", 52_000))
+        cases.push(concurrency_arena_pair("http", 8, "--mode barrier --target 100000 --timeout-ms 60000", "--mode barrier --target 100000 --driver poll --timeout-ms 60000", 102_000))
+        cases.push(concurrency_arena_pair("ws", 4, "--target 50000 --timeout-ms 45000", "--target 50000 --rounds 1 --timeout-ms 45000", 52_000))
+        cases.push(concurrency_arena_pair("ws", 8, "--target 100000 --timeout-ms 60000", "--target 100000 --rounds 1 --timeout-ms 60000", 102_000))
+        cases.push(concurrency_arena_one("workflows --impl both --count 10000 --concurrency 64 --shards 4 --sleep-ms 10 --http-delay-ms 5 --retry-ms 5"))
+        cases.push(concurrency_arena_one("workflows --impl sm --count 10000 --shards 4 --sleep-ms 500 --http-delay-ms 50 --retry-ms 10 --cancel-at-ms 150"))
+    }
+    cases
+}
+
+priv fn concurrency_arena_read_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) {
+        .Ok(bytes) => .Some(std.text.from_utf8_lossy(bytes.view_of())),
+        .Err(_) => .None,
+    }
+}
+
+/// Reads a required receipt file up to `max_bytes`, failing with exit 1 when missing, unreadable,
+/// or oversized.
+priv fn concurrency_arena_read_receipt(path: str, label: str, max_bytes: u64) -> str
+    needs { std.sys.Fs } fails { BenchDie } {
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes.view_of()),
+        .Err(std.sys.IoError { kind, .. }) => {
+            let shown_path: str = std.text.escape_term_hazards(path)
+            let shown_kind: str = std.text.escape_term_hazards("$kind")
+            fail bench_die_code(
+                1u8,
+                "cannot read $label receipt $shown_path ($shown_kind; limit $max_bytes bytes)",
+            )
+        },
+    }
+}
+
+/// Reads a small regular file (including zero-size Linux procfs entries) in one bounded `read_at`
+/// at offset 0 without following a final symlink, returning `.None` if empty or over `max_bytes`.
+priv fn concurrency_arena_read_proc_nofollow(path: str, max_bytes: u64) -> Option<str>
+    needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return .None }
+    if !(st.kind is .File) || st.len > max_bytes { return .None }
+    let limit: u64 = max_bytes + 1u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit)
+    let .Ok(got) = (try std.sys.Fs.read_at(fd, 0u64, limit, mut buf)) else { return .None }
+    if got == 0u64 || got > max_bytes || buf.len() > max_bytes { return .None }
+    (try std.text.from_utf8(std.bytes.Bytes.into_vec(move buf))).ok()
+}
+
+priv fn concurrency_arena_read_sysctl_u64(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(raw) = concurrency_arena_read_proc_nofollow(path, 64u64) else { return .None }
+    ci_parse_u64(raw.trim()).ok()
+}
+
+priv fn concurrency_arena_dump_log(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(text) = concurrency_arena_read_bounded(path, CONCURRENCY_ARENA_OUTPUT_MAX_BYTES) else { return }
+    for line in bench_lines(text) {
+        std.sys.Stdio.eprintln(std.text.escape_term_hazards(line))
+    }
+}
+
+priv fn concurrency_arena_close_fd(move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move fd_opt is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn concurrency_arena_emit_line(line: str, out_fd: Option<std.os.Fd>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { BenchDie } {
+    let payload: str = "$line\n"
+    let _ = try { std.sys.Stdio.write_out_or_broken_pipe(payload)? } catch {
+        std.sys.IoError { kind, .. } => fail bench_die_code(2u8, "stdout write failed ($kind)"),
+    }
+    if out_fd is .Some(fd) {
+        try { std.sys.Fs.write_all(fd, payload)? } catch {
+            std.sys.IoError { kind, .. } => fail bench_die_code(2u8, "cannot write to --out ($kind)"),
+        }
+    }
+}
+
+priv fn concurrency_arena_copy_tree(from: str, to: str, label: str) needs { std.sys.Fs } fails { BenchDie } {
+    try {
+        let top: std.sys.Stat = std.sys.Fs.lstat(from)?
+        if !(top.kind is .Dir) { fail std.sys.io(.NotDir, from) }
+        std.sys.Fs.make_dir_all(to)?
+        let active: Vec<std.sys.FileId> = []
+        if std.sys.Stat.file_id(top) is .Some(id) { active.push(id) }
+        bdev_copy_tree_rec(from, to, std.path.host_flavor(), [".blood", ".git"], 0u64, mut active)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bench_die_code(1u8, "failed to stage $label ($kind)"),
+    }
+}
+
+priv fn concurrency_arena_build(
+    call_dir: str, config: ConcurrencyArenaBuildConfig, watch: Option<std.sys.SignalWatcher>,
+) needs { ConcurrencyArenaRunner } fails { BenchDie } {
+    let repo: str = bench_discover_repo(call_dir, config.repo_arg, CONCURRENCY_ARENA_MARKER, .Exists)?
+    let out_path: str = match config.out_arg {
+        .Some(raw) => bench_abs_from(call_dir, raw),
+        .None => std.path.join(repo, "bench/concurrency-arena/concurrency-arena"),
+    }
+    if bench_is_dir(out_path) { fail bench_die("OUT must name a file, not a directory") }
+    let out_os: std.path.OsPath = std.path.OsPath.from_str(out_path)
+    bench_ensure_parent_os(out_os, "OUT", .CheckOnly)?
+    let blood: str = bench_resolve_blood(call_dir, config.blood_env)?
+
+    let td: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("concurrency-arena-build")? } catch {
+        std.sys.IoError { .. } => fail bench_die("cannot create temp stage directory (check TMPDIR)"),
+    }
+    defer std.r#test.TempDir.close_quiet(move td)
+    let work: str = iu_resolve_or_die(td.path(), "cannot resolve temp stage directory")?
+    let staged_arena: str = std.path.join(work, "bench/concurrency-arena")
+    concurrency_arena_copy_tree(std.path.join(repo, "std"), std.path.join(work, "std"), "std")?
+    concurrency_arena_copy_tree(std.path.join(repo, "pkg"), std.path.join(work, "pkg"), "pkg")?
+    concurrency_arena_copy_tree(std.path.join(repo, "bench/concurrency-arena"), staged_arena, "bench/concurrency-arena")?
+    try {
+        std.sys.Fs.remove_tree(std.path.join(staged_arena, "concurrency-arena"))?
+        std.sys.Fs.remove_tree(std.path.join(staged_arena, "out"))?
+        std.sys.Fs.write_atomic(std.path.join(work, "workspace.blood"), CONCURRENCY_ARENA_WORKSPACE)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bench_die_code(1u8, "failed to prepare staged workspace ($kind)"),
+    }
+
+    let env: Vec<str> = bench_child_env(.StagedCompiler)
+    let load_rc: u64 = iu_run_watched([blood.clone(), "load", "--stage-only", "."], work, env, .Inherit, .Inherit, watch)?
+    if load_rc != 0 { fail bench_die_code(iu_clamp_exit(load_rc), "") }
+    bench_ensure_parent_os(out_os, "OUT", .Create)?
+    let build_argv: [str; 7] = [
+        blood, "--read-only-store", "build", "--release", "bench.conc.main", "-o", out_path,
+    ]
+    let build_rc: u64 = iu_run_watched(build_argv, work, env, .Inherit, .Inherit, watch)?
+    if build_rc != 0 { fail bench_die_code(iu_clamp_exit(build_rc), "") }
+}
+
+priv fn concurrency_arena_warn_nofile(proc_root: str, tier: ConcurrencyArenaTier)
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let limits_path: str = std.path.join(proc_root, "self/limits")
+    let .Some(limits) = concurrency_arena_read_proc_nofollow(limits_path, CONCURRENCY_ARENA_LIMITS_MAX_BYTES) else { return }
+    let .Some(soft) = iu_parse_nofile_soft(limits) else { return }
+    let need_fds: u64 = concurrency_arena_need_fds(tier)
+    if soft < need_fds {
+        std.sys.Stdio.eprintln(
+            "warning: open-file soft limit $soft is below $need_fds (tier ${tier.name()}); run 'ulimit -n $need_fds'",
+        )
+    }
+}
+
+priv fn concurrency_arena_check_conntrack(proc_root: str, need: u64) needs { std.sys.Fs } fails { BenchDie } {
+    let count_path: str = std.path.join(proc_root, "sys/net/netfilter/nf_conntrack_count")
+    let max_path: str = std.path.join(proc_root, "sys/net/netfilter/nf_conntrack_max")
+    let .Some(cur_val) = concurrency_arena_read_sysctl_u64(count_path) else { return }
+    let .Some(max_val) = concurrency_arena_read_sysctl_u64(max_path) else { return }
+    let avail: u64 = if max_val > cur_val { max_val - cur_val } else { 0 }
+    if avail < need {
+        fail bench_die_code(
+            1u8,
+            "nf_conntrack headroom too low ($cur_val/$max_val used, need ~$need free); wait for TIME_WAIT drain, raise nf_conntrack_max, or add NOTRACK on lo",
+        )
+    }
+}
+
+priv fn concurrency_arena_run_one(
+    bin: str, args: [str], tmp: str, env: Vec<str>, out_fd: Option<std.os.Fd>,
+    watch: Option<std.sys.SignalWatcher>,
+) needs { ConcurrencyArenaRunner } fails { BenchDie } {
+    let out_file: str = std.path.join(tmp, "one.out")
+    std.sys.Fs.remove(out_file) ?? ()
+    let argv: Vec<str> = Vec.with_capacity(args.len() + 1)
+    argv.push(bin.clone())
+    for a in args { argv.push(a.clone()) }
+    let rc: u64 = iu_run_watched(argv, "", env, .File { path: out_file.clone() }, .Inherit, watch)?
+    let text_res: std.Result<str, BenchDie> =
+        try concurrency_arena_read_receipt(out_file, "case", CONCURRENCY_ARENA_OUTPUT_MAX_BYTES)
+    if text_res is .Ok(text) {
+        for line in bench_lines(text) {
+            if !line.is_empty() { concurrency_arena_emit_line(line, out_fd)? }
+        }
+    }
+    if rc != 0 { fail bench_die_code(iu_clamp_exit(rc), "") }
+    if text_res is .Err(die) { fail die }
+}
+
+priv fn concurrency_arena_stop_server(move srv: std.sys.IoChild, already: Option<u64>)
+    needs { std.sys.Process } {
+    if already.is_some() { std.sys.IoChild.abort(move srv) } else { iu_stop_server(move srv) }
+}
+
+priv fn concurrency_arena_wait_server(
+    move srv: std.sys.IoChild, already: Option<u64>, watch: Option<std.sys.SignalWatcher>,
+) -> u64 needs { std.sys.Process, std.sys.Signals } fails { BenchDie } {
+    if already is .Some(rc) {
+        std.sys.IoChild.abort(move srv)
+        return rc
+    }
+    for _ in 0..CONCURRENCY_ARENA_STOP_TRIES {
+        if (try iu_check_signals(watch)) is .Err(sig_die) { iu_stop_server(move srv); fail sig_die }
+        match try srv.wait_within(CONCURRENCY_ARENA_POLL_NS) {
+            .Ok(.Some(ex)) => { std.sys.IoChild.abort(move srv); return exit_code_of(ex).to_u64() },
+            .Ok(.None) => (),
+            .Err(_) => { iu_stop_server(move srv); return 1 },
+        }
+    }
+    iu_stop_server(move srv)
+    1
+}
+
+priv fn concurrency_arena_run_pair(
+    bin: str, kind: str, shards: u64, server_flags: [str], client_flags: [str],
+    tmp: str, env: Vec<str>, out_fd: Option<std.os.Fd>, watch: Option<std.sys.SignalWatcher>,
+) needs { ConcurrencyArenaRunner } fails { BenchDie } {
+    iu_check_signals(watch)?
+    let (rf, slog, serr, cout): (str, str, str, str) = (
+        std.path.join(tmp, "ready"), std.path.join(tmp, "srv.log"),
+        std.path.join(tmp, "srv.err"), std.path.join(tmp, "cli.out"),
+    )
+    for f in [rf.clone(), slog.clone(), serr.clone(), cout.clone()] { std.sys.Fs.remove(f) ?? () }
+
+    let srv_argv: Vec<str> = [bin.clone(), "${kind}-server", "--port", "0", "--shards", "$shards"]
+    for a in server_flags { srv_argv.push(a.clone()) }
+    srv_argv.push("--ready-file")
+    srv_argv.push(rf.clone())
+    let spawn_options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: slog.clone() }, stderr: .File { path: serr.clone() },
+        own_group: true, reset_sigpipe: true,
+    }
+    let srv_cmd: std.sys.Command = br_command(srv_argv, "", .Some(env.clone()))
+    let srv: std.sys.IoChild = try { std.sys.spawn_io(srv_cmd, spawn_options)? } catch {
+        std.sys.IoError { kind: io_kind, .. } => fail bench_die_code(1u8, "failed to start ${kind}-server ($io_kind)"),
+    }
+
+    let (ready_text, srv_exit): (str, Option<u64>) = ("", .None)
+    for _ in 0..CONCURRENCY_ARENA_READY_TRIES {
+        if (try iu_check_signals(watch)) is .Err(sig_die) { iu_stop_server(move srv); fail sig_die }
+        if concurrency_arena_read_bounded(rf, CONCURRENCY_ARENA_READY_MAX_BYTES) is .Some(t) && !t.is_empty() {
+            ready_text = t
+            break ()
+        }
+        match try srv.wait_within(CONCURRENCY_ARENA_POLL_NS) {
+            .Ok(.Some(ex)) => { srv_exit = .Some(exit_code_of(ex).to_u64()); break () },
+            .Ok(.None) => (),
+            .Err(_) => break (),
+        }
+    }
+    if ready_text.is_empty() { ready_text = concurrency_arena_read_bounded(rf, CONCURRENCY_ARENA_READY_MAX_BYTES) ?? "" }
+    let port_opt: Option<u16> = if ready_text.is_empty() { .None } else { bench_parse_ready_port(ready_text) }
+    let .Some(port) = port_opt else {
+        concurrency_arena_stop_server(move srv, srv_exit)
+        concurrency_arena_dump_log(slog)
+        concurrency_arena_dump_log(serr)
+        let msg: str = if ready_text.is_empty() { "${kind}-server did not become ready" }
+            else { "malformed READY line from ${kind}-server" }
+        fail bench_die_code(1u8, msg)
+    }
+
+    let cli_argv: Vec<str> = [bin.clone(), "${kind}-client", "--port", "$port", "--shards", "$shards"]
+    for a in client_flags { cli_argv.push(a.clone()) }
+    let cli_rc: u64 = match try iu_run_watched(cli_argv, "", env, .File { path: cout.clone() }, .Inherit, watch) {
+        .Ok(rc) => rc,
+        .Err(die) => {
+            if die.code >= 128u8 { concurrency_arena_stop_server(move srv, srv_exit); fail die }
+            if !die.msg.is_empty() { std.sys.Stdio.eprintln("error: ${die.msg}") }
+            die.code.to_u64()
+        },
+    }
+    std.sys.Clock.sleep(std.time.millis(CONCURRENCY_ARENA_STOP_DELAY_MS))
+    if (try iu_run_watched([bin.clone(), "stop", "--port", "$port"], "", env, .Null, .Null, watch)) is .Err(die) {
+        if die.code >= 128u8 { concurrency_arena_stop_server(move srv, srv_exit); fail die }
+    }
+    let srv_rc: u64 = concurrency_arena_wait_server(move srv, srv_exit, watch)?
+
+    let cli_res: std.Result<str, BenchDie> =
+        try concurrency_arena_read_receipt(cout, "${kind}-client", CONCURRENCY_ARENA_OUTPUT_MAX_BYTES)
+    if cli_res is .Ok(raw_cli) {
+        let cli_out: str = bench_chomp(raw_cli)
+        if !cli_out.is_empty() { concurrency_arena_emit_line(cli_out, out_fd)? }
+    }
+    let srv_res: std.Result<str, BenchDie> =
+        try concurrency_arena_read_receipt(slog, "${kind}-server", CONCURRENCY_ARENA_OUTPUT_MAX_BYTES)
+    if srv_res is .Ok(raw_srv) {
+        let srv_lines: Vec<str> = bench_lines(raw_srv)
+        if !srv_lines.is_empty() {
+            let last: str = srv_lines[srv_lines.len() - 1].clone()
+            if last.starts_with("{") { concurrency_arena_emit_line(last, out_fd)? }
+            else if !last.is_empty() { std.sys.Stdio.eprintln(std.text.escape_term_hazards(last)) }
+        }
+    }
+    concurrency_arena_dump_log(serr)
+    if cli_rc != 0 { fail bench_die_code(iu_clamp_exit(cli_rc), "") }
+    if srv_rc != 0 { fail bench_die_code(iu_clamp_exit(srv_rc), "") }
+    if cli_res is .Err(die) { fail die }
+    if srv_res is .Err(die) { fail die }
+}
+
+priv fn concurrency_arena_run_in(
+    call_dir: str, config: ConcurrencyArenaRunConfig, proc_root: str,
+    watch: Option<std.sys.SignalWatcher>,
+) needs { ConcurrencyArenaRunner } fails { BenchDie } {
+    let need_repo: bool = config.repo_arg.is_some() || config.bin_arg.is_none()
+    let repo: str = if need_repo {
+        bench_discover_repo(call_dir, config.repo_arg, CONCURRENCY_ARENA_MARKER, .Exists)?
+    } else { "" }
+    let out_target: Option<std.path.OsPath> = match config.out_path {
+        .None => .None,
+        .Some(path) => {
+            let full: std.path.OsPath = if path.is_absolute() { path.clone() }
+                else { std.path.OsPath.from_str(call_dir).join_path(path) }
+            iu_check_out_target(full)?
+            bench_ensure_parent_os(full, "--out", .CheckOnly)?
+            .Some(full)
+        },
+    }
+    let bin_raw: str = match config.bin_arg {
+        .Some(raw) => bench_abs_from(call_dir, raw),
+        .None => std.path.join(repo, "bench/concurrency-arena/concurrency-arena"),
+    }
+    let bin_found: Option<str> = if bench_is_file(bin_raw) { std.sys.which(bin_raw, .BinaryOnly) } else { .None }
+    let .Some(found) = bin_found else {
+        let shown: str = std.text.escape_term_hazards(bin_raw)
+        fail bench_die_code(1u8, "binary not executable: $shown (run blood-dev bench-concurrency-arena build first)")
+    }
+    let bin: str = bench_abs_from(call_dir, found)
+    if std.os.linux() { concurrency_arena_warn_nofile(proc_root, config.tier) }
+
+    let td: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("concurrency-arena-run")? } catch {
+        std.sys.IoError { .. } => fail bench_die("cannot create temp directory (check TMPDIR)"),
+    }
+    defer std.r#test.TempDir.close_quiet(move td)
+    let out_fd: Option<std.os.Fd> = match out_target {
+        .None => .None,
+        .Some(path) => {
+            bench_ensure_parent_os(path, "--out", .Create)?
+            iu_check_out_target(path)?
+            let fd: std.os.Fd = try { std.sys.Fs.open_os(path, .Truncate)? } catch {
+                std.sys.IoError { kind, .. } => fail bench_die("cannot write to --out ($kind)"),
+            }
+            .Some(fd)
+        },
+    }
+    defer concurrency_arena_close_fd(move out_fd)
+
+    let (tmp, env): (str, Vec<str>) = (td.path(), bench_child_env(.Bench))
+    for item in concurrency_arena_cases(config.tier) {
+        match item {
+            .One { args } => concurrency_arena_run_one(bin, args.view_of(), tmp, env, out_fd, watch)?,
+            .Pair { kind, shards, server_flags, client_flags, conntrack_need } => {
+                if conntrack_need > 0 { concurrency_arena_check_conntrack(proc_root, conntrack_need)? }
+                concurrency_arena_run_pair(
+                    bin, kind, shards, server_flags.view_of(), client_flags.view_of(), tmp, env, out_fd, watch,
+                )?
+            },
+        }
+    }
+}
+
+priv fn concurrency_arena_raw(raw: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let env: ConcurrencyArenaEnvInputs = ConcurrencyArenaEnvInputs {
+        blood: std.sys.Env.var_bytes("BLOOD"),
+        bench_bin: std.sys.Env.var_bytes("BENCH_BIN"),
+    }
+    let parsed: ConcurrencyArenaParsedCli = try { concurrency_arena_parse_args_bytes(raw, env)? } catch {
+        BenchDie { code, msg } => {
+            if !msg.is_empty() { std.sys.Stdio.eprintln("error: $msg") }
+            return code
+        },
+    }
+    if parsed is .Help { text } {
+        let out: str = if text.ends_with("\n") { text } else { "$text\n" }
+        return write_stdout_or_err(out, 0u8)
+    }
+    provide { std.sys.Signals.Live } {
+        try {
+            let call_dir: str = iu_resolve_or_die(".", "cannot determine working directory")?
+            let watch: Option<std.sys.SignalWatcher> = iu_open_signals()?
+            let res: std.Result<(), BenchDie> = match move parsed {
+                .Build { config } => try concurrency_arena_build(call_dir, config, watch),
+                .Run { config } => try concurrency_arena_run_in(call_dir, config, "/proc", watch),
+                .Help { .. } => .Ok(()),
+            }
+            bench_close_signals(move watch)
+            if res is .Err(die) { fail die }
+            0u8
+        } catch {
+            BenchDie { code, msg } => {
+                if !msg.is_empty() { std.sys.Stdio.eprintln("error: $msg") }
+                code
+            },
+        }
+    }
+}
+
+priv fn concurrency_arena_words(words: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    concurrency_arena_raw(bench_words_to_bytes(words).view_of())
+}

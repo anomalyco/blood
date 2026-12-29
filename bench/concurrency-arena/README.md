@@ -24,17 +24,17 @@ Note: `bytes_per_conn` is `null` for `--driver core` because `http.ClientReactor
 This package is opt-in (outside the root `workspace.blood`). From a repository checkout with `blood` on `PATH` (or `BLOOD=/path/to/blood`):
 
 ```sh
-bench/concurrency-arena/build.sh
-bench/concurrency-arena/run.sh --tier smoke     # fast (~3 s) sanity matrix (1k HTTP/WS, 200 workflows)
-bench/concurrency-arena/run.sh --tier standard  # default: normal 200, 10k HTTP/WS, 1k workflows
-bench/concurrency-arena/run.sh --tier full      # adds 50k/100k HTTP & WS, 10k workflows
+blood-dev bench-concurrency-arena build
+blood-dev bench-concurrency-arena run --tier smoke     # fast (~3 s) sanity matrix (1k HTTP/WS, 200 workflows)
+blood-dev bench-concurrency-arena run --tier standard  # default: normal 200, 10k HTTP/WS, 1k workflows
+blood-dev bench-concurrency-arena run --tier full      # adds 50k/100k HTTP & WS, 10k workflows
 ```
 
 ### Host requirements for 50k–100k runs
 
-- **File descriptors:** `run.sh` raises `ulimit -n` to `262144` (falling back to `65536`). When invoking the binary directly (e.g. `workflows --count 10000` or 100k HTTP/WS), raise `ulimit -n` first so `connect_start` does not hit `EMFILE`.
+- **File descriptors:** On Linux, `blood-dev bench-concurrency-arena run` checks `/proc/self/limits` and warns `run 'ulimit -n <need>'` when the soft open-file limit is below the tier target (`2048` smoke, `24000` standard, `204800` full); it does not raise `ulimit -n` itself. Raise `ulimit -n` in your shell first (including when invoking the binary directly, e.g. `workflows --count 10000` or 100k HTTP/WS) so `connect_start` does not hit `EMFILE`.
 - **Loopback sharding:** `--shards N` (`1..63`) binds `127.0.0.1..127.0.0.N` so each shard gets its own ephemeral port range (`ip_local_port_range`, ~28k ports per shard on Linux; 8 shards supports 100k comfortably). On macOS, pass `--shards 1` or configure `lo0` aliases.
-- **Linux `nf_conntrack`:** When `nf_conntrack` is enabled with a default `262144` limit, running back-to-back 50k/100k loopback bursts in under 120 s fills the table with `TIME_WAIT` entries and causes the kernel to silently drop loopback SYNs. `run.sh --tier full` checks `/proc/sys/net/netfilter/nf_conntrack_{count,max}` before each 50k/100k step and fails early if headroom is too low. To run the full tier back-to-back, raise `net.netfilter.nf_conntrack_max` (e.g. `524288`) or add `NOTRACK` rules for `lo`.
+- **Linux `nf_conntrack`:** When `nf_conntrack` is enabled with a default `262144` limit, running back-to-back 50k/100k loopback bursts in under 120 s fills the table with `TIME_WAIT` entries and causes the kernel to silently drop loopback SYNs. `blood-dev bench-concurrency-arena run --tier full` checks `/proc/sys/net/netfilter/nf_conntrack_{count,max}` before each 50k/100k step and fails early if headroom is too low. To run the full tier back-to-back, raise `net.netfilter.nf_conntrack_max` (e.g. `524288`) or add `NOTRACK` rules for `lo`.
 
 ## Reference runs
 
