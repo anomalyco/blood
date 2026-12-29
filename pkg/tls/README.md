@@ -66,7 +66,8 @@ configuration for several connections, build a `Client.from_config(move cfg)`, s
 `client.handshake(seed, now)`, and call `client.close()` when done. In-flight handshakes keep the
 shared roots alive independently of the client owner. Default ClientHello bytes still offer
 X25519/P-256; `ClientConfig.groups` controls custom ordering and opt-in P-384 offers, with a key
-share for the first group only.
+share for the first group only. Servers with empty `ServerConfig.groups` now accept P-384 as
+well as X25519 and P-256. Set `groups: [.X25519, .Secp256r1]` on the server to opt out.
 
 Call `tx.reserve(tls.sealed_len(plain.len))` before `session.seal(plain, mut tx)`. Writes become
 records of at most 16,384 content bytes. The receiver checks the 16,640-byte ciphertext ceiling
@@ -178,7 +179,7 @@ To verify a `pkg/tls` server against OpenSSL 3 on loopback, run a `pkg/tls/io` `
 
 ```sh
 for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
-  for group in X25519 P-256 P-384:P-256; do
+  for group in X25519 P-256 P-384 P-521:P-256; do
     timeout 5s openssl s_client -connect 127.0.0.1:8443 -tls1_3 \
       -ciphersuites "$suite" -groups "$group" -alpn http/1.1 \
       -servername example.test -verify_hostname example.test \
@@ -187,4 +188,5 @@ for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305
 done
 ```
 
-`P-384:P-256` offers a first share the server cannot use, so it must request P-256.
+`P-384` succeeds directly with the default server groups. `P-521:P-256` sends an unsupported
+P-521 share first, so the server requests P-256 with a HelloRetryRequest.
