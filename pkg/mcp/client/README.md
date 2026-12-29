@@ -51,7 +51,7 @@ pass each inbound JSON-RPC message to `feed()` in arrival order to receive typed
   `501`, and `Transport` when `NotStarted`), leaving retry policy to the runner.
 - **`401`/`403` and `408`/`429` are never legacy:** `classify_http_probe` returns `.Auth` for
   `401`/`403` and `.Transient { allow_legacy_fallback: false }` for `408`/`429` so auth failures,
-  timeouts, and rate limits are never misclassified as handshake-era servers. For `>= 500`, it sets
+  timeouts, and rate limits are never misclassified as handshake-era servers. For `5xx`, it sets
   `allow_legacy_fallback: true` so a runner may try legacy on a fresh transport without caching it.
 - **No hidden cache or relist:** `Client` surfaces `Option<CacheHint>` and `Event.ListChanged`
   directly and never caches responses or issues a hidden `tools/list` before `tools/call`. Requests
@@ -62,7 +62,7 @@ pass each inbound JSON-RPC message to `feed()` in arrival order to receive typed
   `mcp.JsonValue` (SEP-2106). `tools/call` forwards `arguments` verbatim without validation or
   coercion, and `Content.Unknown` / `CallOutcome.Other` preserve unknown wire extensions.
 - **Cancellation:** `Client.cancel(id, reason)` removes `id` from the pending table, drops its
-  frame if still unsent, and otherwise queues `notifications/cancelled`.
+  frame if still unsent, and otherwise queues `notifications/cancelled` (never for `initialize`).
 - **Direct `pkg/jsonrpc` framing:** `Client` calls `pkg/jsonrpc` parse/encode helpers directly and
   tracks pending calls in `std.BTreeMap<i64, PendingRequest>` rather than wrapping
   `jsonrpc.Client`.

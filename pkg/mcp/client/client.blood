@@ -36,6 +36,9 @@ pub struct Client.Config {
     pub max_message_bytes: u64 = 16_777_216
     /// Maximum concurrent in-flight requests tracked by `Client` (default 64).
     pub max_in_flight: u64 = 64
+    /// Maximum queued outbound frames before automatic replies to handshake-era server-initiated
+    /// requests are dropped (default 256). Drain `take_outbound()` after `feed()`.
+    pub max_outbound_messages: u64 = 256
 }
 
 /// Creates a `Client.Config` with default limits and `ProtocolMode.Auto`.
@@ -72,6 +75,7 @@ priv struct PendingRequest {
 pub struct Client {
     priv config: Client.Config
     priv phase: Phase
+    priv close_stderr_tail: Option<str>
     priv server_info: Option<mcp.Implementation>
     priv server_capabilities: Option<mcp.JsonObject>
     priv instructions: Option<str>
@@ -101,6 +105,9 @@ pub fn Client.new(move config: Client.Config) -> Client fails { Error } {
     if config.max_in_flight == 0 {
         fail invalid_config("max_in_flight must be greater than 0")
     }
+    if config.max_outbound_messages == 0 {
+        fail invalid_config("max_outbound_messages must be greater than 0")
+    }
     let phase: Phase = .Idle
     let server_info: Option<mcp.Implementation> = .None
     let server_capabilities: Option<mcp.JsonObject> = .None
@@ -125,6 +132,7 @@ pub fn Client.new(move config: Client.Config) -> Client fails { Error } {
     Client {
         config,
         phase,
+        close_stderr_tail: .None,
         server_info,
         server_capabilities,
         instructions,
@@ -146,7 +154,7 @@ pub fn Client.start(mut c: Client) -> Option<CallId> fails { Error } {
         .Probing { call } | .Initializing { call } => return .Some(call),
         .Closed { reason } => {
             fail Error {
-                kind: .Closed { stderr_tail: .None },
+                kind: .Closed { stderr_tail: c.close_stderr_tail.clone() },
                 execution: .NotStarted,
                 message: "client is closed: $reason",
             }
@@ -186,6 +194,7 @@ pub fn Client.probe_timed_out(mut c: Client) -> Option<CallId> fails { Error } {
     let .Probing { call } = c.phase else { return .None }
     let _ = c.pending.remove(call.raw)
     drop_unsent_outbound(mut c, call)
+    c.phase = .Idle
     let init_id = queue_initialize(mut c)?
     .Some(init_id)
 }
@@ -269,17 +278,7 @@ priv fn mark_sent(mut c: Client, id: i64) {
 }
 
 priv fn drop_unsent_outbound(mut c: Client, call: CallId) {
-    let kept: Vec<Outbound> = []
-    let old: Vec<Outbound> = []
-    std.mem.swap(mut c.outbound, mut old)
-    for i in 0..old.len() {
-        let item = old[i]
-        if item.context.call == .Some(call) {
-            continue
-        }
-        kept.push(item.clone())
-    }
-    c.outbound = kept
+    c.outbound.retain(|item| item.context.call != .Some(call))
 }
 
 /// Queues a custom JSON-RPC request and returns its `CallId` synchronously before sending.
@@ -289,6 +288,9 @@ pub fn Client.request(
     params: Option<mcp.JsonObject> = .None,
     move options: RequestOptions = RequestOptions {},
 ) -> CallId fails { Error } {
+    if method.is_empty() {
+        fail invalid_config("request method must not be empty")
+    }
     queue_ready_request(mut c, .Raw, method, params, .None, move options)?
 }
 
@@ -428,15 +430,29 @@ pub fn Client.get_prompt(
     )?
 }
 
+priv fn clear_handshake_phase(mut c: Client, id: CallId) {
+    if c.phase is .Probing { call } && call == id {
+        c.phase = .Idle
+    } else if c.phase is .Initializing { call } && call == id {
+        c.phase = .Idle
+    }
+}
+
 /// Cancels a pending request.
 ///
-/// Removes `id` from the pending table. If the request has not yet been drained by `take_outbound`,
-/// its queued frame is dropped without sending `notifications/cancelled`. If it was already
-/// drained, queues `notifications/cancelled` for `id`. Returns `true` if `id` was pending.
+/// Removes `id` from the pending table and resets `Phase` to `.Idle` if `id` was the active probe
+/// or `initialize` request. Drops an unsent frame without sending `notifications/cancelled`, and
+/// never sends `notifications/cancelled` for `initialize` (per the MCP spec). Returns `true` if
+/// `id` was pending.
 pub fn Client.cancel(mut c: Client, id: CallId, reason: Option<str> = .None) -> bool {
     let .Some(req) = c.pending.remove(id.raw) else { return false }
+    clear_handshake_phase(mut c, id)
     if !req.sent {
         drop_unsent_outbound(mut c, id)
+        return true
+    }
+    // MCP forbids sending notifications/cancelled for the initialize request.
+    if req.kind is .Initialize {
         return true
     }
     let body = std.bytes.Bytes.with_capacity(48)
@@ -470,20 +486,21 @@ pub fn Client.cancel(mut c: Client, id: CallId, reason: Option<str> = .None) -> 
 pub fn Client.fail_call(mut c: Client, id: CallId, move err: Error) -> Option<Event> {
     let .Some(_) = c.pending.remove(id.raw) else { return .None }
     drop_unsent_outbound(mut c, id)
-    if c.phase is .Probing { call } && call == id {
-        c.phase = .Idle
-    } else if c.phase is .Initializing { call } && call == id {
-        c.phase = .Idle
-    }
+    clear_handshake_phase(mut c, id)
     .Some(.Failed { call: id, error: err })
 }
 
-/// Immediately fails a pending call with `Error.Kind.ReplyLost` and `Execution.MayHaveRun` when its
-/// HTTP or SSE response stream ends before delivering a JSON-RPC reply.
+/// Immediately fails a pending call with `Error.Kind.ReplyLost` when its HTTP or SSE response
+/// stream ends before delivering a JSON-RPC reply. Sets `Execution.MayHaveRun` if the request was
+/// already drained via `take_outbound`, or `Execution.NotStarted` if it was still unsent.
 pub fn Client.stream_ended(mut c: Client, id: CallId) -> Option<Event> {
+    let execution: Execution = match c.pending.get_view(id.raw) {
+        .Some(req) => if req.sent { .MayHaveRun } else { .NotStarted },
+        .None => return .None,
+    }
     c.fail_call(id, Error {
         kind: .ReplyLost,
-        execution: .MayHaveRun,
+        execution,
         message: "response stream ended without a reply",
     })
 }
@@ -515,6 +532,7 @@ pub fn Client.close(
             },
         })
     }
+    c.close_stderr_tail = stderr_tail.clone()
     c.phase = .Closed { reason: reason.clone() }
     events
 }
@@ -523,8 +541,13 @@ pub fn Client.close(
 ///
 /// Callers pass messages in exact arrival order; a `notifications/progress` arriving immediately
 /// before a response in the same read batch is always yielded before the response settles.
-/// JSON-RPC batches are rejected with `Event.InvalidMessage`.
+/// JSON-RPC batches are rejected with `Event.InvalidMessage`. Returns `.None` once closed. Callers
+/// should drain `take_outbound()` after `feed()` so handshake-era replies to server-initiated
+/// requests are flushed.
 pub fn Client.feed(mut c: Client, message: [u8]) -> Option<Event> {
+    if c.phase is .Closed {
+        return .None
+    }
     if message.len() > c.config.max_message_bytes {
         return .Some(.InvalidMessage {
             error: limit_exceeded(
@@ -559,13 +582,16 @@ pub fn Client.feed(mut c: Client, message: [u8]) -> Option<Event> {
 }
 
 priv fn handle_server_request(mut c: Client, move req: jsonrpc.Request) {
-    // MCP 2026-07-28 forbids server-initiated JSON-RPC requests; drop without replying.
-    let is_modern = match c.phase {
-        .Ready { era, .. } => era is .Modern,
-        .Probing => true,
-        .Idle | .Initializing | .Closed => c.config.mode is .Modern,
+    // Only handshake-era sessions accept server-initiated requests; MCP 2026-07-28 drops them.
+    let allow_reply = match c.phase {
+        .Initializing => true,
+        .Ready { era, .. } => era is .Handshake,
+        .Idle | .Probing | .Closed => false,
     }
-    if is_modern || c.phase is .Closed {
+    if !allow_reply || req.id.is_null() {
+        return
+    }
+    if c.outbound.len() >= c.config.max_outbound_messages {
         return
     }
     let frame = std.bytes.Bytes.new()
@@ -573,8 +599,8 @@ priv fn handle_server_request(mut c: Client, move req: jsonrpc.Request) {
         let ok = try jsonrpc.encode_result_raw_into(req.id, "{}", mut frame)
         if ok is .Err { return }
     } else {
-        let err = jsonrpc.RpcError.method_not_found_name(req.method)
-        jsonrpc.encode_error_into(req.id, err, mut frame)
+        // Fixed message avoids echoing an arbitrarily large untrusted method name.
+        jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found(), mut frame)
     }
     c.outbound.push(Outbound {
         bytes: frame.into_vec(),
@@ -628,6 +654,11 @@ priv fn handle_notification(c: Client, move note: jsonrpc.Notification) -> Optio
 
 priv fn handle_response(mut c: Client, move resp: jsonrpc.Response) -> Option<Event> {
     let .Some(raw_id) = resp.id.as_i64() else { return .None }
+    let is_sent = match c.pending.get_view(raw_id) {
+        .Some(pending) => pending.sent,
+        .None => return .None,
+    }
+    if !is_sent { return .None }
     let .Some(req) = c.pending.remove(raw_id) else { return .None }
     let call = CallId { raw: raw_id }
     let execution: Execution = if req.sent { .MayHaveRun } else { .NotStarted }
@@ -647,6 +678,7 @@ priv fn handle_error_response(
     if kind is .Probe {
         if is_legacy_probe_error_code(err.code) {
             let reason = "server/discover returned ${err.code}: ${err.message}"
+            c.phase = .Idle
             let init_id = queue_initialize(mut c) catch {
                 qerr => return .Some(.Failed { call, error: qerr }),
             }
@@ -798,7 +830,7 @@ priv fn queue_initialize(mut c: Client) -> CallId fails { Error } {
         .None => body.push_str("{}"),
     }
     body.push_str(",\"clientInfo\":")
-    encode_impl_into(c.config.client, mut body)
+    jsonrpc.write_json_value_into<mcp.Implementation>(c.config.client, mut body)
     body.push_byte('}')
     let params = parse_internal_object(body.into_str_lossy())?
     let id = queue_request_with_era(
@@ -827,7 +859,7 @@ priv fn queue_ready_request(
         .Ready { version, era } => (version.clone(), era),
         .Closed { reason } => {
             fail Error {
-                kind: .Closed { stderr_tail: .None },
+                kind: .Closed { stderr_tail: c.close_stderr_tail.clone() },
                 execution: .NotStarted,
                 message: "client is closed: $reason",
             }
@@ -858,7 +890,7 @@ priv fn queue_request_with_era(
         fail limit_exceeded("JSON-RPC request ID space exhausted")
     }
     let raw_id = c.next_id
-    let params_json = build_params_json(c.config, params, options, era, version)
+    let params_json = build_params_json(c.config, params, options, era, version)?
     let frame = std.bytes.Bytes.with_capacity(128)
     jsonrpc.encode_request_raw_into(jsonrpc.Id.int(raw_id), method, params_json, mut frame) catch {
         err => fail invalid_message(err.message, .NotStarted),
@@ -887,29 +919,46 @@ priv fn queue_request_with_era(
     call
 }
 
-priv fn encode_impl_into(info: mcp.Implementation, mut out: std.bytes.Bytes) {
-    out.push_str("{\"name\":")
-    std.json.push_str(mut out, info.name)
-    out.push_str(",\"version\":")
-    std.json.push_str(mut out, info.version)
-    if info.title is .Some(title) {
-        out.push_str(",\"title\":")
-        std.json.push_str(mut out, title)
+priv fn collect_meta_fields(
+    src: [u8],
+    mut merged: std.BTreeMap<str, str>,
+) fails { Error } {
+    let cur = std.json.Cursor.new(src)
+    loop {
+        let step = cur.next_field() catch {
+            err => fail invalid_message("invalid _meta JSON: ${err.format()}", .NotStarted),
+        }
+        let .Some(field) = step else { break }
+        let key = field.key_str() catch {
+            err => fail invalid_message("invalid _meta key: ${err.format()}", .NotStarted),
+        }
+        let val_raw = field.value.raw() catch {
+            err => fail invalid_message("invalid _meta value: ${err.format()}", .NotStarted),
+        }
+        merged.insert(key, bytes_to_str(val_raw))
     }
-    out.push_byte('}')
 }
 
 priv fn build_meta_json(
     config: Client.Config,
+    params_meta: Option<str>,
     options: RequestOptions,
     era: mcp.Version.Era,
     version: str,
-) -> Option<str> {
+) -> Option<str> fails { Error } {
     let is_modern = era is .Modern
+    let has_params_meta = params_meta is .Some
     let has_extra = options.meta is .Some
     let has_progress = options.progress_token is .Some
-    if !is_modern && !has_extra && !has_progress {
+    if !is_modern && !has_params_meta && !has_extra && !has_progress {
         return .None
+    }
+    let merged: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if params_meta is .Some(pm) {
+        collect_meta_fields(pm, mut merged)?
+    }
+    if options.meta is .Some(extra) {
+        collect_meta_fields(extra.as_bytes(), mut merged)?
     }
     let out = std.bytes.Bytes.with_capacity(128)
     out.push_byte('{')
@@ -932,7 +981,7 @@ priv fn build_meta_json(
             out.push_byte(',')
             std.json.push_str(mut out, META_CLIENT_INFO)
             out.push_byte(':')
-            encode_impl_into(config.client, mut out)
+            jsonrpc.write_json_value_into<mcp.Implementation>(config.client, mut out)
         }
         wrote = true
     }
@@ -945,27 +994,24 @@ priv fn build_meta_json(
         }
         wrote = true
     }
-    if options.meta is .Some(extra) {
-        let cur = std.json.Cursor.new(extra.as_bytes())
-        loop {
-            let .Ok(step) = try cur.next_field() else { break }
-            let .Some(field) = step else { break }
-            if is_modern && (
-                field.key_eq(META_PROTOCOL_VERSION)
-                    || field.key_eq(META_CLIENT_CAPABILITIES)
-                    || (config.send_client_info && field.key_eq(META_CLIENT_INFO))
-            ) {
-                continue
-            }
-            if has_progress && field.key_eq("progressToken") {
-                continue
-            }
-            let .Ok(val_raw) = try field.value.raw() else { break }
+    let keys = merged.keys_cloned()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if is_modern && (
+            key == META_PROTOCOL_VERSION
+                || key == META_CLIENT_CAPABILITIES
+                || (config.send_client_info && key == META_CLIENT_INFO)
+        ) {
+            continue
+        }
+        if has_progress && key == "progressToken" {
+            continue
+        }
+        if merged.get_view(key) is .Some(val_raw) {
             if wrote { out.push_byte(',') }
-            out.push_byte('"')
-            out.push_bytes(field.key_raw)
-            out.push_str("\":")
-            out.push_bytes(val_raw)
+            std.json.push_str(mut out, key)
+            out.push_byte(':')
+            out.push_str(val_raw)
             wrote = true
         }
     }
@@ -979,36 +1025,54 @@ priv fn build_params_json(
     options: RequestOptions,
     era: mcp.Version.Era,
     version: str,
-) -> Option<str> {
-    let meta_json = build_meta_json(config, options, era, version)
-    match (params, meta_json) {
-        (.None, .None) => .None,
-        (.Some(p), .None) => .Some(p.as_str().to_owned()),
-        (.None, .Some(m)) => .Some("{\"_meta\":$m}"),
-        (.Some(p), .Some(m)) => {
-            let out = std.bytes.Bytes.with_capacity(p.as_bytes().len() + m.len() + 16)
-            out.push_byte('{')
-            let wrote = false
-            let cur = std.json.Cursor.new(p.as_bytes())
-            loop {
-                let .Ok(step) = try cur.next_field() else { break }
-                let .Some(field) = step else { break }
-                if field.key_eq("_meta") { continue }
-                let .Ok(val_raw) = try field.value.raw() else { break }
-                if wrote { out.push_byte(',') }
-                out.push_byte('"')
-                out.push_bytes(field.key_raw)
-                out.push_str("\":")
-                out.push_bytes(val_raw)
-                wrote = true
-            }
-            if wrote { out.push_byte(',') }
-            out.push_str("\"_meta\":")
-            out.push_str(m)
-            out.push_byte('}')
-            .Some(out.into_str_lossy())
+) -> Option<str> fails { Error } {
+    let .Some(p) = params else {
+        return match build_meta_json(config, .None, options, era, version)? {
+            .Some(m) => .Some("{\"_meta\":$m}"),
+            .None => .None,
         }
     }
+    let out = std.bytes.Bytes.with_capacity(p.as_bytes().len() + 64)
+    out.push_byte('{')
+    let wrote = false
+    let last_meta: Option<str> = .None
+    let cur = std.json.Cursor.new(p.as_bytes())
+    loop {
+        let step = cur.next_field() catch {
+            err => fail invalid_message("invalid params JSON: ${err.format()}", .NotStarted),
+        }
+        let .Some(field) = step else { break }
+        if field.key_eq("_meta") {
+            let kind = field.value.kind() catch {
+                err => fail invalid_message("invalid params._meta: ${err.format()}", .NotStarted),
+            }
+            if !(kind is .Object) {
+                fail invalid_message("params._meta must be a JSON object", .NotStarted)
+            }
+            let val_raw = field.value.raw() catch {
+                err => fail invalid_message("invalid params._meta: ${err.format()}", .NotStarted),
+            }
+            last_meta = .Some(bytes_to_str(val_raw))
+            continue
+        }
+        let val_raw = field.value.raw() catch {
+            err => fail invalid_message("invalid params value: ${err.format()}", .NotStarted),
+        }
+        if wrote { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_bytes(field.key_raw)
+        out.push_str("\":")
+        out.push_bytes(val_raw)
+        wrote = true
+    }
+    let meta_json = build_meta_json(config, last_meta, options, era, version)?
+    if meta_json is .Some(m) {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"_meta\":")
+        out.push_str(m)
+    }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
 }
 
 priv fn cursor_params(cursor: Option<str>) -> Option<mcp.JsonObject> fails { Error } {

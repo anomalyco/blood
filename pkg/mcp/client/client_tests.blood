@@ -407,3 +407,274 @@ test "headers: Mcp-Name, x-mcp-header, legacy session expiry, and is_transient" 
     assert ERROR_HEADER_MISMATCH == -32020
     assert ERROR_MISSING_CLIENT_CAPABILITY == -32021
 }
+
+test "review: probe errors, cancel on handshake, and classify_http_probe edges" {
+    // classify_http_probe: 200 HTML / 204 empty / 600 -> Failed; 400 -32000 -> Legacy.
+    assert classify_http_probe(200, "<html>ok</html>") is .Failed
+    assert classify_http_probe(204, "") is .Failed
+    assert classify_http_probe(600, "") is .Failed
+    let not_init = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"not init"}}"#
+    assert classify_http_probe(400, not_init) == .Legacy
+
+    // Auto probe: -32022 and missing 2026-07-28 both fail with VersionMismatch and reset to Idle.
+    let c1 = Client.new(Client.Config.new("cli", "1.0"))?
+    let .Some(p1) = c1.start()? else { assert false; return }
+    let _ = c1.take_outbound()
+    let w1 = p1.wire_id()
+    let e1 = cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$w1,\"error\":{\"code\":-32022,\"message\":\"no\",",
+        r#""data":{"supported":["2099-01-01"]}}}"#,
+    ])
+    assert c1.feed(e1) is .Some(.Failed { error, .. }) && error.kind is .VersionMismatch
+    assert c1.phase() is .Idle
+
+    let c2 = Client.new(Client.Config.new("cli", "1.0"))?
+    let .Some(p2) = c2.start()? else { assert false; return }
+    let _ = c2.take_outbound()
+    let w2 = p2.wire_id()
+    let r2 = cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$w2,\"result\":",
+        r#"{"supportedVersions":["2099-01-01"],"capabilities":{}}}"#,
+    ])
+    assert c2.feed(r2) is .Some(.Failed { error, .. }) && error.kind is .VersionMismatch
+    assert c2.phase() is .Idle
+
+    // Cancel during Probing resets to Idle and ignores late reply.
+    let cp = Client.new(Client.Config.new("cli", "1.0"))?
+    let .Some(pid) = cp.start()? else { assert false; return }
+    let _ = cp.take_outbound()
+    assert cp.cancel(pid)
+    assert cp.phase() is .Idle
+    let _ = cp.take_outbound()
+    let pwid = pid.wire_id()
+    let late_p = cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$pwid,\"result\":",
+        r#"{"supportedVersions":["2026-07-28"],"capabilities":{}}}"#,
+    ])
+    assert cp.feed(late_p) is .None
+
+    // Cancel during Initializing resets to Idle and NEVER emits notifications/cancelled.
+    let ci = Client.new(Client.Config {
+        client: mcp.Implementation { name: "cli", version: "1.0" },
+        mode: .Legacy,
+    })?
+    let .Some(iid) = ci.start()? else { assert false; return }
+    let _ = ci.take_outbound()
+    assert ci.cancel(iid)
+    assert ci.phase() is .Idle
+    assert !ci.has_outbound()
+    let iwid = iid.wire_id()
+    let late_i = cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$iwid,\"result\":{\"protocolVersion\":\"2025-11-25\",",
+        r#""capabilities":{},"serverInfo":{"name":"s","version":"1"}}}"#,
+    ])
+    assert ci.feed(late_i) is .None
+}
+
+test "review: params._meta merge, escaped keys, non-object _meta, and empty method" {
+    let c = modern_client()?
+    assert (try c.request("")) is .Err(e) && e.kind is .InvalidConfig
+
+    let bad_meta = mcp.JsonObject.parse(r#"{"_meta":"nope"}"#)?
+    assert (try c.request("x/y", .Some(bad_meta))) is .Err(e) && e.kind is .InvalidMessage
+
+    // Duplicate _meta (second escaped as \u005fmeta) is last-key-wins; options.meta and
+    // client-owned keys override params._meta.
+    let params = mcp.JsonObject.parse(cat([
+        r#"{"k":1,"_meta":{"old":true},"#,
+        r#""\u005fmeta":{"keep":"p","win":"p","progressToken":1,"#,
+        r#""io.modelcontextprotocol/protocolVersion":"spoof"}}"#,
+    ]))?
+    let opt_meta = mcp.JsonObject.parse(r#"{"\u0077in":"opt"}"#)?
+    let _ = c.request("x/y", .Some(params), RequestOptions {
+        meta: .Some(opt_meta),
+        progress_token: .Some(.Int { value: 9 }),
+    })?
+    let out = c.take_outbound()
+    let doc = std.json.Value.parse_bytes(out[0].bytes)?
+    let .Some(p) = doc.get_view("params") else { assert false; return }
+    let .Some(m) = p.get_view("_meta") else { assert false; return }
+    assert m.get_view("old") is .None
+    assert m.get_view("keep") is .Some(v) && v.as_str() == .Some("p")
+    assert m.get_view("win") is .Some(v) && v.as_str() == .Some("opt")
+    assert m.get_view("progressToken") is .Some(v) && v.as_i64() == .Some(9)
+    assert m.get_view("io.modelcontextprotocol/protocolVersion") is .Some(v)
+        && v.as_str() == .Some("2026-07-28")
+}
+
+test "review: unsent reply/stream_ended, close stderr_tail, limits, and server request bounds" {
+    let bad_out = try Client.new(Client.Config {
+        client: mcp.Implementation { name: "c", version: "1" },
+        max_outbound_messages: 0,
+    })
+    assert bad_out is .Err(e) && e.kind is .InvalidConfig
+
+    let c = Client.new(Client.Config {
+        client: mcp.Implementation { name: "c", version: "1" },
+        mode: .Modern,
+        max_in_flight: 1,
+        max_message_bytes: 64,
+    })?
+    let u = c.call_tool("a")?
+    // max_in_flight enforced.
+    assert (try c.call_tool("b")) is .Err(e) && e.kind is .LimitExceeded
+    // Spoofed reply for unsent call is ignored and does not remove it.
+    let uw = u.wire_id()
+    assert c.feed("{\"jsonrpc\":\"2.0\",\"id\":$uw,\"result\":{\"content\":[]}}") is .None
+    assert c.in_flight_len() == 1
+    // stream_ended on unsent call reports NotStarted.
+    assert c.stream_ended(u) is .Some(.Failed { error, .. })
+        && error.kind is .ReplyLost
+        && error.execution is .NotStarted
+    assert !c.has_outbound()
+
+    // max_message_bytes enforced.
+    let big = "01234567890123456789012345678901234567890123456789012345678901234"
+    assert c.feed(big) is .Some(.InvalidMessage { error }) && error.kind is .LimitExceeded
+
+    // feed() after close() returns .None; stderr_tail preserved on start() and requests.
+    let _ = c.close("bye", .Some("tail"))
+    assert c.feed("not-json") is .None
+    assert (try c.start()) is .Err(e) && e.kind == .Closed { stderr_tail: .Some("tail") }
+    assert (try c.call_tool("x")) is .Err(e) && e.kind == .Closed { stderr_tail: .Some("tail") }
+
+    // Idle legacy client ignores server requests; Ready legacy ignores null id, uses fixed -32601,
+    // and respects max_outbound_messages.
+    let idle = Client.new(Client.Config {
+        client: mcp.Implementation { name: "c", version: "1" },
+        mode: .Legacy,
+        max_outbound_messages: 1,
+    })?
+    assert idle.feed(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#) is .None
+    assert !idle.has_outbound()
+    let .Some(iid) = idle.start()? else { assert false; return }
+    let _ = idle.take_outbound()
+    let iw = iid.wire_id()
+    let _ = idle.feed(cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$iw,\"result\":{\"protocolVersion\":\"2025-11-25\",",
+        r#""capabilities":{},"serverInfo":{"name":"s","version":"1"}}}"#,
+    ]))
+    let _ = idle.take_outbound()
+    assert idle.feed(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#) is .None
+    assert !idle.has_outbound()
+    assert idle.feed(r#"{"jsonrpc":"2.0","id":2,"method":"secret_method"}"#) is .None
+    assert idle.feed(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#) is .None
+    let out = idle.take_outbound()
+    assert out.len() == 1
+    let resp = jsonrpc.parse_response_bytes(out[0].bytes)?
+    assert resp.error() is .Some(e) && e.code == -32601 && !contains_bytes(e.message, "secret")
+}
+
+test "review: discover, read_resource, get_prompt, strict decode, progress, and list_changed" {
+    let c = modern_client()?
+
+    let did = c.discover()?
+    let rid = c.read_resource("mem://a")?
+    let pid = c.get_prompt("hi", [("who", "world")])?
+    let lid = c.list_tools_page()?
+    let tid = c.call_tool("t", .None, RequestOptions { progress_token: .Some(.Int { value: 7 }) })?
+    let _ = c.take_outbound()
+
+    // Non-string supportedVersions rejected.
+    let dw = did.wire_id()
+    let bad_d = cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$dw,\"result\":",
+        r#"{"supportedVersions":[1],"capabilities":{}}}"#,
+    ])
+    assert c.feed(bad_d) is .Some(.Failed { error, .. }) && error.kind is .InvalidMessage
+
+    // read_resource and get_prompt decode cleanly.
+    let rw = rid.wire_id()
+    let rr = cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$rw,\"result\":{\"contents\":[",
+        r#"{"uri":"mem://a","text":"ok"}]}}"#,
+    ])
+    assert c.feed(rr) is .Some(.Response { response: .ReadResource { result }, .. })
+        && result.contents.len() == 1
+
+    let pw = pid.wire_id()
+    let pr = cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$pw,\"result\":{\"messages\":[",
+        r#"{"role":"user","content":{"type":"text","text":"hi"}}]}}"#,
+    ])
+    assert c.feed(pr) is .Some(.Response { response: .GetPrompt { result }, .. })
+        && result.messages.len() == 1
+
+    // Non-object outputSchema is skipped into ToolPage.skipped.
+    let lw = lid.wire_id()
+    let lr = cat([
+        "{\"jsonrpc\":\"2.0\",\"id\":$lw,\"result\":{\"tools\":[",
+        r#"{"name":"bad_os","inputSchema":{},"outputSchema":"nope"}]}}"#,
+    ])
+    assert c.feed(lr) is .Some(.Response { response: .Tools { page }, .. })
+        && page.tools.is_empty()
+        && page.skipped.len() == 1
+
+    // notifications/progress: int token matched, unknown token -> .None, 1e400 -> InvalidMessage.
+    let p_hdr = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":"#
+    let p_ok = cat([p_hdr.clone(), r#"{"progressToken":7,"progress":1}}"#])
+    assert c.feed(p_ok) is .Some(.Progress { call: .Some(got), .. }) && got == tid
+    let p_unk = cat([p_hdr.clone(), r#"{"progressToken":99,"progress":1}}"#])
+    assert c.feed(p_unk) is .Some(.Progress { call: .None, .. })
+    let p_inf = cat([p_hdr, r#"{"progressToken":7,"progress":1e400}}"#])
+    assert c.feed(p_inf) is .Some(.InvalidMessage)
+
+    // list_changed notifications.
+    assert c.feed(r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#)
+        is .Some(.ListChanged { kind: .Tools })
+    assert c.feed(r#"{"jsonrpc":"2.0","method":"notifications/resources/list_changed"}"#)
+        is .Some(.ListChanged { kind: .Resources })
+    assert c.feed(r#"{"jsonrpc":"2.0","method":"notifications/prompts/list_changed"}"#)
+        is .Some(.ListChanged { kind: .Prompts })
+
+    // Non-string resultType fails.
+    let tw = tid.wire_id()
+    let bad_rt = "{\"jsonrpc\":\"2.0\",\"id\":$tw,\"result\":{\"resultType\":123,\"content\":[]}}"
+    assert c.feed(bad_rt) is .Some(.Failed { error, .. }) && error.kind is .InvalidMessage
+}
+
+test "review: header strict types, ASCII/SP validation, dup properties, and tracker edges" {
+    assert mcp_name_header(" lead") is .None
+    assert mcp_name_header("trail ") is .None
+    assert mcp_name_header("caf\u{e9}") is .None
+
+    // Duplicate property key in inputSchema.properties uses last-key-wins.
+    let dup_prop = mcp.JsonObject.parse(cat([
+        r#"{"type":"object","properties":{"#,
+        r#""a":{"type":"number","x-mcp-header":"Bad"},"#,
+        r#""a":{"type":"string","x-mcp-header":"Good"}}}"#,
+    ]))?
+    let validated = validate_mcp_headers(dup_prop)?
+    assert validated.len() == 1 && validated[0].token == "Good" && validated[0].kind is .String
+
+    let schema = mcp.JsonObject.parse(cat([
+        r#"{"type":"object","properties":{"#,
+        r#""s":{"type":"string","x-mcp-header":"S"},"#,
+        r#""n":{"type":"integer","x-mcp-header":"N"},"#,
+        r#""b":{"type":"boolean","x-mcp-header":"B"}}}"#,
+    ]))?
+    let bad_args: [str; 7] = [
+        r#"{"s":1}"#,
+        r#"{"n":"1"}"#,
+        r#"{"b":"true"}"#,
+        r#"{"s":"a\r\nb"}"#,
+        r#"{"s":" lead"}"#,
+        r#"{"s":"trail "}"#,
+        "{\"s\":\"caf\u{e9}\"}",
+    ]
+    for i in 0..bad_args.len() {
+        let a = mcp.JsonObject.parse(bad_args[i])?
+        assert (try extract_mcp_headers(schema, a)) is .Err(e) && e.kind is .InvalidMessage
+    }
+
+    // PageCursorTracker zero limits, empty cursor, and no mutation on error.
+    assert (try PageCursorTracker.new(PageLimits { max_pages: 0 })) is .Err
+    assert (try PageCursorTracker.new(PageLimits { max_items: 0 })) is .Err
+    assert (try PageCursorTracker.new(PageLimits { max_cursor_bytes: 0 })) is .Err
+    let t = PageCursorTracker.new(PageLimits { max_pages: 1, max_items: 5, max_cursor_bytes: 8 })?
+    assert (try t.record(1, .Some(""))) is .Err(e) && e.kind is .InvalidMessage
+    assert (try t.record(1, .Some("c1"))) is .Err(e) && e.kind is .LimitExceeded
+    assert t.pages() == 0 && t.items() == 0
+    assert t.record(2, .None)? is .None
+    assert t.pages() == 1 && t.items() == 2
+}
