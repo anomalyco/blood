@@ -30,10 +30,10 @@ revision `2026-07-28` (`namespace mcp.oauth`, `caps: []`). Depends only on `std`
   `encode_code_exchange_form`, `encode_refresh_form`, `parse_token_response`, `TokenKey`,
   `TokenPolicy`, and `token_action`.
 
-Every secret-bearing type (`ClientCredentials`, `DcrResponse`, `Pkce`, `CallbackResponse`,
-`CodeExchangeRequest`, `RefreshRequest`, `TokenSet`) implements `std.Show` manually to redact
-secrets (`client_secret`, `verifier`, `code_verifier`, `code`, `access_token`, `refresh_token`) as
-`"<redacted>"`.
+Every secret-bearing type (`ClientCredentials`, `DcrResponse`, `Pkce`, `AuthorizationRequest`,
+`CallbackResponse`, `CodeExchangeRequest`, `RefreshRequest`, `TokenSet`) implements `std.Show`
+manually to redact secrets (`client_secret`, `verifier`, `code_verifier`, `state`, `code`,
+`access_token`, `refresh_token`) as `"<redacted>"`.
 
 ## Design decisions and trade-offs
 
@@ -45,7 +45,17 @@ secrets (`client_secret`, `verifier`, `code_verifier`, `code`, `access_token`, `
   `client_id_metadata_document_supported` is `true`, then RFC 7591 Dynamic Client Registration
   when `registration_endpoint` is present (retained for interoperability with servers that do not
   yet support CIMD). `encode_dcr_request` always emits `application_type`. An invalid configured
-  `cimd_url` fails instead of silently falling back to DCR.
+  `cimd_url` fails instead of silently falling back to DCR. `validate_cimd_url` rejects
+  percent-encoded `.` and `/`, malformed `%` escapes, dot segments, and slash-only paths; it allows
+  query components because CIMD `draft-03` says `SHOULD NOT` rather than `MUST NOT`.
+- **Strict duplicate-key and loopback boundaries:** metadata, DCR, and token JSON parsers reject
+  duplicate top-level keys (matching `pkg/mcp/skills`) to avoid parser differentials on security
+  fields. Remote `https://` PRM and AS metadata may not point to loopback `http://` authorization
+  servers or endpoints; loopback `http://` is permitted only when the parent `expected_resource` or
+  `expected_issuer` host is loopback (`redirect_uri` always permits loopback `http://`).
+  `parse_www_authenticate` validates `resource_metadata` and `error_uri` as `https://` or loopback
+  `http://`; callers should also check loopback-vs-remote on `resource_metadata` against the MCP
+  server's origin before fetching it.
 - **No `prompt=consent` injection:** `build_authorization_url` never adds `prompt=consent`,
   avoiding unnecessary re-consent prompts and errors on authorization servers that reject it.
 - **`403` triggers auth only on `insufficient_scope`:** `classify_auth_response` always triggers on
