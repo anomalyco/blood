@@ -529,12 +529,14 @@ covered() {
   return 1
 }
 is_git_workspace_manifest() {
-  _mode=$(git ls-tree "$head" -- "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')
+  git ls-tree "$head" -- "$1" > "$tmp/ws_ls" || die "git ls-tree failed for $head:$1"
+  _mode=$(awk 'NR == 1 { print $1 }' "$tmp/ws_ls")
   case $_mode in
     100644 | 100755) ;;
     *) return 1 ;;
   esac
-  git cat-file blob "$head:$1" 2>/dev/null | is_workspace_manifest_stream
+  git cat-file blob "$head:$1" > "$tmp/ws_manifest" || die "git cat-file failed for $head:$1"
+  is_workspace_manifest_stream < "$tmp/ws_manifest"
 }
 
 nl='
@@ -783,7 +785,8 @@ while IFS= read -r f; do
     # map non-identical stems back to those root suites (specific paths before folder globs,
     # test-file arms excluded above so nested test edits stay direct-only).
     compiler/llvm/*_tests.blood|compiler/llvm/*_test.blood|compiler/llvm/*_spec.blood|compiler/llvm/*/tests.blood|compiler/llvm/tests.blood) ;;
-    compiler/llvm/crypto/sha256.blood) pick "compiler/llvm/llvm_simd_tests.blood"; pick "compiler/llvm/sha256_avx2_tests.blood" ;;
+    compiler/llvm/crypto/sha256.blood) pick "compiler/llvm/llvm_simd_tests.blood"; pick "compiler/llvm/sha256_avx2_tests.blood"; pick "compiler/llvm/volatile_zero_tests.blood" ;;
+    compiler/llvm/ir.blood|compiler/llvm/crypto/sha256_avx2.blood) pick "compiler/llvm/volatile_zero_tests.blood" ;;
     compiler/llvm/crypto/probes.blood)
       for _ct in aes_gcm cpu_features crc32 sha1 sha256_avx2 sha512; do
         pick "compiler/llvm/${_ct}_tests.blood"
@@ -839,8 +842,8 @@ while IFS= read -r f; do
       fi
       ;;
     compiler/llvm/llvm_rt_glue.blood) pick "compiler/llvm/llvm_type_glue_tests.blood"; pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood" ;;
-    compiler/llvm/llvm_rt_views.blood) pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood" ;;
-    compiler/llvm/llvm_crash_unwind.blood|compiler/llvm/runtime/symbolize.blood|compiler/llvm/runtime/export_frame.blood) pick "compiler/llvm/llvm_unit_unwind_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/crash_trace_tests.blood"; pick "compiler/llvm/stack_cap_unwind_tests.blood"; pick "compiler/llvm/llvm_hot_unwind_tests.blood"; pick "compiler/llvm/llvm_mutex_unwind_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
+    compiler/llvm/llvm_rt_views.blood) pick "compiler/llvm/llvm_rt_views_tests.blood"; pick "compiler/llvm/llvm_str_byte_tests.blood"; pick "compiler/llvm/llvm_str_push_tests.blood"; pick "compiler/llvm/llvm_rt_region_tests.blood"; pick "compiler/llvm/volatile_zero_tests.blood" ;;
+    compiler/llvm/llvm_crash_unwind.blood|compiler/llvm/runtime/symbolize.blood|compiler/llvm/runtime/export_frame.blood) pick "compiler/llvm/llvm_unit_unwind_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/crash_trace_tests.blood"; pick "compiler/llvm/stack_cap_unwind_tests.blood"; pick "compiler/llvm/llvm_hot_unwind_tests.blood"; pick "compiler/llvm/llvm_mutex_unwind_tests.blood"; pick "compiler/llvm/llvm_sanitizer_tests.blood"; pick "compiler/llvm/volatile_zero_tests.blood" ;;
     compiler/llvm/llvm_unit_rt.blood|compiler/llvm/llvm_unit.blood|compiler/llvm/llvm_body.blood|compiler/llvm/llvm_unit/decls.blood|compiler/llvm/llvm_unit_input.blood|compiler/codegen/sanitizer.blood) pick "compiler/llvm/llvm_sanitizer_tests.blood" ;;
     compiler/llvm/llvm_unit/batch.blood) pick "compiler/llvm/llvm_buf_take_tests.blood" ;;
     compiler/codegen/unit_input.blood) pick "compiler/llvm/llvm_sanitizer_tests.blood"; pick "compiler/llvm/llvm_unit_input_tests.blood"; pick "compiler/llvm/llvm_unit_keys_tests.blood"; pick "compiler/llvm/llvm_consts_tests.blood"; pick "compiler/llvm/llvm_unit_rt_tests.blood"; pick "compiler/llvm/llvm_rt_sigs_tests.blood"; pick "compiler/llvm/llvm_r2_ssot_tests.blood"; pick "compiler/llvm/llvm_unit_tests.blood"; pick "compiler/llvm/clmul_x86_tests.blood"; pick "compiler/prove/verify_bir_unit_leaves_tests.blood" ;;

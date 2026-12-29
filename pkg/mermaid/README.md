@@ -13,7 +13,9 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - All 14 classic bracket shapes.
 - Solid, dotted, thick, and invisible edges with normal, circle, and cross arrowheads.
 - Pipe edge labels and inline edge labels, chained edges, and `&` groups.
-- Nested `subgraph ... end` containers, subgraph-to-subgraph/node edges and styling, and `direction` statements (inner `direction` applies to isolated subgraphs; subgraphs with crossing edges inherit the enclosing direction).
+- Nested `subgraph ... end` containers, subgraph-to-subgraph/node edges and styling, and
+  `direction` statements (links to the subgraph itself keep its inner `direction`; links to its
+  members fall back to the enclosing direction).
 - `classDef` (including comma-separated names and `default`), `class`, `:::`, and `style` statements (for both nodes and subgraphs).
 - `%%` comments, `%%{...}%%` directives, and YAML front matter `title:`.
 - Safe ignoring of `click`, `linkStyle`, `accTitle:`, `accDescr:`, and multi-line `accDescr { ... }` blocks.
