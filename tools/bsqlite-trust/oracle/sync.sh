@@ -76,13 +76,20 @@ static char *read_file(const char *path) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4 || strcmp(argv[1], "--exec") != 0) {
-        fprintf(stderr, "usage: bench_acid_lib --exec DB FILE\n");
+    if (argc != 6 || strcmp(argv[1], "--exec") != 0) {
+        fprintf(stderr, "usage: bench_acid_lib --exec DB FILE PIN_VERSION PIN_SOURCE_ID\n");
         return 2;
     }
-    if (strcmp(sqlite3_libversion(), SQLITE_VERSION) != 0 ||
-        strcmp(sqlite3_sourceid(), SQLITE_SOURCE_ID) != 0) {
+    const char *ver = sqlite3_libversion();
+    const char *sid = sqlite3_sourceid();
+    if (strcmp(ver, SQLITE_VERSION) != 0 || strcmp(sid, SQLITE_SOURCE_ID) != 0) {
         return fail("version", "libsqlite3.a does not match sqlite3.h");
+    }
+    const char *sp = strrchr(sid, ' ');
+    const char *sid_hash = sp ? sp + 1 : sid;
+    if (argv[4][0] == '\0' || argv[5][0] == '\0' ||
+        strcmp(ver, argv[4]) != 0 || strcmp(sid_hash, argv[5]) != 0) {
+        return fail("version", "libsqlite3.a does not match sqlite.pin");
     }
     char *sql = read_file(argv[3]);
     if (!sql) return fail("read", strerror(errno));
@@ -159,7 +166,7 @@ for mode in normal full; do
         "$blood" "$db" <"$sql" >/dev/null
     else
       timeout 120 strace -qq -y -o "$log" -e trace=fsync,fdatasync \
-        "$engine" --exec "$db" "$sql" </dev/null >/dev/null
+        "$engine" --exec "$db" "$sql" "$SQLITE_VERSION" "$SQLITE_SOURCE_ID" </dev/null >/dev/null
     fi
 
     counts=$(LC_ALL=C WAL_PAT="${db}-wal>" MAIN_PAT="${db}>" awk '

@@ -40,7 +40,14 @@ fi
 if [ "$sqlite_ok" -eq 0 ]; then
   if [ ! -f "$download/$SQLITE_ZIP" ]; then
     say "download $SQLITE_URL"
-    curl -fsSL -o "$download/$SQLITE_ZIP" "$SQLITE_URL"
+    part="$download/$SQLITE_ZIP.part.$$"
+    trap 'rm -f "$part"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    curl -fsSL -o "$part" "$SQLITE_URL"
+    mv -f "$part" "$download/$SQLITE_ZIP"
+    trap - EXIT HUP INT TERM
   fi
   echo "$SQLITE_ZIP_SHA256  $download/$SQLITE_ZIP" | sha256sum -c -
   rm -rf "${src:?}/${SQLITE_AMALGAMATION:?}"
