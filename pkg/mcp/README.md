@@ -16,8 +16,9 @@ mutable local state, and `std.mem.Arena`.
     carries `params._meta["io.modelcontextprotocol/protocolVersion"]` and required
     `params._meta["io.modelcontextprotocol/clientCapabilities"]` (plus optional `clientInfo` and
     `logLevel`, surfaced on `RequestMetadata` alongside `client_capabilities` and verbatim compact
-    `raw`). Discovery uses `server/discover`; removed methods
-    (`initialize`, `ping`, `logging/setLevel`) return `-32601`. Unknown or handshake-era versions
+    `raw`). Discovery uses `server/discover`; removed methods (`initialize`, `ping`,
+    `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`) return `-32601`. Unknown or
+    handshake-era versions
     sent in `_meta` return `ERROR_UNSUPPORTED_PROTOCOL_VERSION` (`-32022`) with
     `data: {"supported":[...],"requested":"..."}` (supported modern-era versions, newest to oldest;
     `server/discover`'s `supportedVersions` lists the same modern-era versions).
