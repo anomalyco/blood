@@ -84,6 +84,10 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
   discarded with no fatal alert sent, the connection is marked failed, and `step` fails with
   `Error.Cert { fault: .UnknownIssuer, depth }`. OpenSSL does not backtrack to an alternate chain
   when the selected verified chain contains a denied certificate; it fails closed instead.
+- **Peer certificate framing:** every received TLS 1.3 `Certificate` entry (including unused extras)
+  is checked for strict DER outer framing, `signatureAlgorithm` TLVs, and `BIT STRING` unused bits
+  (not full `TBSCertificate` DER). RFC 8879 receive certificate compression is disabled when
+  `SSL_OP_NO_RX_CERTIFICATE_COMPRESSION` is available.
 
 ## Verification
 
