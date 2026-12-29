@@ -1,7 +1,7 @@
 # Releasing
 
-Two GitHub Actions workflows publish releases: one for the command-line tools in `apps/`, one for
-the compiler. Both run on `dev` or `production`, and neither changes a file it has already published.
+Two workflows publish releases: one for CLI tools in `apps/`, one for the compiler. Both run on
+`dev` or `production` and never overwrite a published file.
 
 ## Release a tool
 
@@ -44,22 +44,20 @@ from the AUR or `anomalyco/tap/<tool>` with Homebrew.
 
 ## Release the compiler
 
-The version is in [`compiler/ir/version.blood`](../compiler/ir/version.blood) and the tag is
-`v<version>`.
+Version lives in [`compiler/ir/version.blood`](../compiler/ir/version.blood); tag is `v<version>`.
 
-1. Bump `compiler/ir/version.blood` (`.github/workflows/windows.yml` reads it automatically).
-2. Run `blood-dev release-diff --draft`. It lists API changes, commits and breaking changes. Write
-   `releases/pending/v<version>.md` from them, 4 KB at most, and check it with
-   `blood-dev release-diff --check releases/pending/v<version>.md`.
-3. Merge both, then start the release:
+1. Bump `compiler/ir/version.blood` (`windows.yml` reads it automatically).
+2. Run `blood-dev release-diff --draft`, then write and check both files under `releases/pending/`:
+   - `v<version>.upgrade.md` (migration sheet for `UPGRADE.md`, max 64 KiB): `blood-dev release-diff --check releases/pending/v<version>.upgrade.md`.
+   - `v<version>.md` (user-facing release notes, uncapped): `blood-dev release-diff --check releases/pending/v<version>.md --max-bytes 0`.
+3. Merge, then start the release:
 
    ```sh
    gh workflow run compiler-release.yml --ref dev -f publish=true -f tag=v<version>
    ```
 
-4. Review and merge the `ci/seed-v<version>` pull request it opens. That moves the pinned compiler in
-   `.github/release/seed.json` and the version in `skills/blood/SKILL.md`, and files the release notes under
-   `releases/`.
+4. Review and merge the `ci/seed-v<version>` PR it opens. It bumps `.github/release/seed.json` and
+   `skills/blood/SKILL.md`, archives the notes under `releases/`, and removes both pending files.
 
 Each version can be released once, from `dev` or from `production` (`--ref production`), and GitHub
 marks it as the latest release either way. In the public `anomalyco/blood` repository, a run also
@@ -81,14 +79,14 @@ To try `blood pkg add` before the tag is public, export `BLOOD_PKG_OFFICIAL_REPO
 | `mirror_tag` | Public repository only, with `publish` off: copy a published tag to the release service without rebuilding it |
 
 A release holds the Linux x86-64, Linux arm64, macOS arm64 and Windows x86-64 archives,
-`SHA256SUMS.txt`, `UPGRADE.md` (your notes), `api-diff.txt` and `api-sigs.tar.gz`.
+`SHA256SUMS.txt`, `UPGRADE.md`, `api-diff.txt` and `api-sigs.tar.gz`.
 
 ### When a release fails
 
 - **Before the tag exists:** the log names a leftover draft. Delete the draft and run it again.
 - **After the tag exists:** nothing can be replaced. Fix the problem in a new version.
-- **CI doesn't start on the seed pull request:** close and reopen it. If Actions may not open pull
-  requests, the log has the `gh pr create` command to run.
+- **CI doesn't start on the seed PR:** close and reopen it. If Actions cannot open PRs, run the
+  `gh pr create` command from the log.
 
 ### Windows
 

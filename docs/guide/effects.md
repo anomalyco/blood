@@ -2,9 +2,9 @@
 
 ## Signatures
 
-`fn f(x: T) -> U needs { S } fails { E }` — return first; tests infer `fails`.
+`fn f(x: T) -> U needs { S } fails { E }`: return first; tests infer `fails`.
 
-- `needs { .. }`: services/bundles the body uses; never layer/value/fn (`effect_kind_mismatch`).
+- `needs { .. }`: services/composite layers; never concrete layer/value/fn (`effect_kind_mismatch`).
 - `fails { .. }`: error types (struct/enum satisfying `Discard`; else `invalid_error_type`); a `fail` the row doesn't name is `unhandled_failure`.
 - `service S default L`: `main` can't build an `L` that can fail or has params, `let` or `defer`/`errdefer`; tests write `provide`.
 

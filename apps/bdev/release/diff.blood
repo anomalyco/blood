@@ -441,28 +441,46 @@ priv fn draft_want_tar_entry(rel: str) -> Option<str> {
     .Some(rel.clone())
 }
 
+@derive(Copy, Eq)
+priv struct GitArchiveLimits {
+    priv max_entries: u64,
+    priv max_file_bytes: u64,
+    priv max_total_bytes: Option<u64>,
+}
+
+@derive(Copy, Eq)
+priv enum GitArchiveFilter { SigSources, AllRegular }
+
+@derive(Copy, Eq)
+priv enum GitArchiveMode { Default, Private }
+
 /// Streams a `git archive` tar file with `pkg/tar` (`Options.extract()`, validating paths,
-/// duplicate/case-alias collisions, and trailing EOF padding) in 64 KiB chunks, staging only
-/// wanted regular `.blood` files under `std/` and `pkg/` so baseline and candidate trees share
-/// the exact [[sig_render_tree]] walk.
-priv fn draft_unpack_sig_tar(tar_path: str, dst_root: str) -> Result<(), str> needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.make_dir_all("${dst_root}/std")?
-        std.sys.Fs.make_dir_all("${dst_root}/pkg")?
-    } catch {
-        std.sys.IoError { kind, path } => return .Err("cannot create archive staging dir '${path}': ${kind}"),
-    }
+/// duplicate/case-alias collisions, and trailing EOF padding) in 64 KiB chunks. Opens `tar_path`
+/// without following symlinks, rejects links, enforces `limits`, and drains to physical EOF.
+priv fn unpack_git_archive_tar(
+    tar_path: str,
+    dst_root: str,
+    limits: GitArchiveLimits,
+    filter: GitArchiveFilter,
+    mode: GitArchiveMode,
+) -> Result<(), str> needs { std.sys.Fs } {
     let fd: std.os.Fd = try {
-        std.sys.Fs.open(tar_path, .Read)?
+        std.sys.Fs.open(tar_path, .ReadNonBlockNoFollow)?
     } catch {
         std.sys.IoError { kind, path } => return .Err("cannot open archive '${path}': ${kind}"),
     }
     defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot inspect archive '${tar_path}': ${kind}"),
+    }
+    if !(st.kind is .File) { return .Err("archive '${tar_path}' is not a regular file") }
 
     let reader: tar.Reader = tar.Reader.with_options(tar.Options.extract())
     let offset: u64 = 0u64
     let seen_entries: u64 = 0u64
+    let total_bytes: u64 = 0u64
     let active_rel: Option<str> = .None
+    let active_mode: u32 = 0o600u32
     let active_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
 
     loop {
@@ -485,57 +503,97 @@ priv fn draft_unpack_sig_tar(tar_path: str, dst_root: str) -> Result<(), str> ne
                 }
             },
             .Entry { header } => {
-                if seen_entries >= DRAFT_TAR_MAX_ENTRIES {
-                    return .Err("git archive exceeds ${DRAFT_TAR_MAX_ENTRIES} entries")
+                if seen_entries >= limits.max_entries {
+                    return .Err("git archive exceeds ${limits.max_entries} entries")
                 }
                 seen_entries += 1u64
                 active_bytes = std.bytes.Bytes.new()
                 active_rel = match header.kind {
                     .Regular => {
-                        if header.path == "std" || header.path == "pkg" {
-                            return .Err("git archive entry '${header.path}' is a regular file, expected a directory")
-                        }
-                        match draft_want_tar_entry(header.path) {
-                            .Some(rel) => {
-                                if header.size > SIG_FILE_MAX_BYTES {
-                                    return .Err("archived source '${rel}' exceeds ${SIG_FILE_MAX_BYTES} bytes")
+                        let wanted: Option<str> = match filter {
+                            .SigSources => {
+                                if header.path == "std" || header.path == "pkg" {
+                                    return .Err("git archive entry '${header.path}' is a regular file, expected a directory")
                                 }
+                                draft_want_tar_entry(header.path)
+                            },
+                            .AllRegular => .Some(header.path.clone()),
+                        }
+                        match wanted {
+                            .Some(rel) => {
+                                if header.size > limits.max_file_bytes {
+                                    return .Err("archived source '${rel}' exceeds ${limits.max_file_bytes} bytes")
+                                }
+                                if limits.max_total_bytes is .Some(max_total) && header.size > max_total - total_bytes {
+                                    return .Err("git archive exceeds ${max_total} total bytes")
+                                }
+                                active_mode = if (header.mode & 0o111u32) != 0u32 { 0o700u32 } else { 0o600u32 }
                                 .Some(rel)
                             },
                             .None => .None,
                         }
                     },
-                    .Directory => .None,
+                    .Directory => {
+                        if filter is .AllRegular {
+                            let dir: str = std.path.join(dst_root, header.path)
+                            let mk: Result<(), std.sys.IoError> = match mode {
+                                .Default => try std.sys.Fs.make_dir_all(dir),
+                                .Private => try tls_bogo_mkdir_p_private(dir),
+                            }
+                            if mk is .Err(std.sys.IoError { kind, path }) {
+                                return .Err("cannot create dir '${path}': ${kind}")
+                            }
+                        }
+                        .None
+                    },
                     .Symlink => return .Err("git archive contains symlink '${header.path}'"),
                     .Hardlink => return .Err("git archive contains hardlink '${header.path}'"),
                 }
             },
             .Data { at, len } => {
                 if active_rel is .Some(_) {
-                    if active_bytes.len() + len > SIG_FILE_MAX_BYTES {
-                        return .Err("archived source exceeds ${SIG_FILE_MAX_BYTES} bytes")
+                    if len > limits.max_file_bytes - active_bytes.len() {
+                        return .Err("archived source exceeds ${limits.max_file_bytes} bytes")
                     }
+                    if limits.max_total_bytes is .Some(max_total) && len > max_total - total_bytes {
+                        return .Err("git archive exceeds ${max_total} total bytes")
+                    }
+                    total_bytes += len
                     active_bytes.push_bytes(reader.buffer()[at..at + len])
                 }
             },
             .EntryEnd => {
                 if active_rel is .Some(rel) {
-                    let dst: str = "${dst_root}/${rel}"
-                    if std.path.parent_view_in(.Posix, dst) is .Some(parent) {
-                        try { std.sys.Fs.make_dir_all(parent)? } catch {
-                            std.sys.IoError { kind, path } => {
-                                return .Err("cannot create dir '${path}': ${kind}")
-                            },
-                        }
-                    }
-                    try {
-                        std.sys.Fs.write(dst, std.bytes.Bytes.into_vec(move active_bytes))?
-                    } catch {
-                        std.sys.IoError { kind, path } => {
-                            return .Err("cannot write staged file '${path}': ${kind}")
+                    let data: Vec<u8> = std.bytes.Bytes.into_vec(move active_bytes)
+                    active_bytes = std.bytes.Bytes.new()
+                    match mode {
+                        .Default => {
+                            let dst: str = "${dst_root}/${rel}"
+                            if std.path.parent_view_in(.Posix, dst) is .Some(parent) {
+                                try { std.sys.Fs.make_dir_all(parent)? } catch {
+                                    std.sys.IoError { kind, path } => return .Err("cannot create dir '${path}': ${kind}"),
+                                }
+                            }
+                            try { std.sys.Fs.write(dst, data)? } catch {
+                                std.sys.IoError { kind, path } => return .Err("cannot write staged file '${path}': ${kind}"),
+                            }
+                        },
+                        .Private => {
+                            let dst: str = std.path.join(dst_root, rel)
+                            try {
+                                if (try std.path.parent(dst)) is .Ok(parent) {
+                                    tls_bogo_mkdir_p_private(parent)?
+                                }
+                                let out_fd: std.os.Fd = std.sys.Fs.open_mode_os(
+                                    std.path.OsPath.from_str(dst), .CreateNew, active_mode,
+                                )?
+                                defer std.sys.Fs.close_quiet(move out_fd)
+                                std.sys.Fs.write_all(out_fd, data.view_of())?
+                            } catch {
+                                std.sys.IoError { kind, path } => return .Err("cannot write staged file '${path}': ${kind}"),
+                            }
                         },
                     }
-                    active_bytes = std.bytes.Bytes.new()
                     active_rel = .None
                 }
             },
@@ -562,6 +620,23 @@ priv fn draft_unpack_sig_tar(tar_path: str, dst_root: str) -> Result<(), str> ne
         err => return .Err("trailing data after git archive '${tar_path}': ${err}"),
     }
     .Ok(())
+}
+
+/// Stages only wanted regular `.blood` files under `std/` and `pkg/` from a `git archive` tar
+/// so baseline and candidate trees share the exact [[sig_render_tree]] walk.
+priv fn draft_unpack_sig_tar(tar_path: str, dst_root: str) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("${dst_root}/std")?
+        std.sys.Fs.make_dir_all("${dst_root}/pkg")?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("cannot create archive staging dir '${path}': ${kind}"),
+    }
+    let limits: GitArchiveLimits = GitArchiveLimits {
+        max_entries: DRAFT_TAR_MAX_ENTRIES,
+        max_file_bytes: SIG_FILE_MAX_BYTES,
+        max_total_bytes: .None,
+    }
+    unpack_git_archive_tar(tar_path, dst_root, limits, .SigSources, .Default)
 }
 
 priv fn draft_render_sig(
@@ -630,9 +705,13 @@ priv fn draft_ok<T>(move res: Result<T, str>) -> T fails { DraftError } {
 
 /// Reads `compiler/ir/version.blood` under `repo` as a bounded, non-symlink, UTF-8 regular file.
 priv fn draft_read_version_text(repo: str) -> Result<str, str> needs { std.sys.Fs } {
+    draft_read_version_text_in(std.path.host_flavor(), repo)
+}
+
+priv fn draft_read_version_text_in(flavor: std.path.PathFlavor, repo: str) -> Result<str, str> needs { std.sys.Fs } {
     let rel: str = "compiler/ir/version.blood"
-    let path: str = "${repo}/${rel}"
-    match move dd_read_include_checked(repo, rel, SIG_EXCLUDE_MAX_BYTES) {
+    let path: str = join_rel_in(flavor, repo, rel)
+    match move dd_read_include_checked_in(flavor, repo, rel, SIG_EXCLUDE_MAX_BYTES) {
         .Ok(text) => .Ok(move text),
         .Err(err) => match err {
             .Symlink | .NotRegular => .Err("cannot read '${path}': must be a regular file"),
@@ -783,7 +862,8 @@ priv fn draft_run_inner(
     for adv in draft_render_enum_migration_advisory(sig_diff, mig_rel) {
         summary.push("  migration advisory: ${adv}\n")
     }
-    summary.push("  next: blood-dev release-diff --check releases/pending/v${version}.md\n")
+    summary.push("  next: blood-dev release-diff --check releases/pending/v${version}.upgrade.md\n")
+    summary.push("        blood-dev release-diff --check releases/pending/v${version}.md --max-bytes 0\n")
 
     if sig_write_out(summary) is .Some(rc) {
         return rc

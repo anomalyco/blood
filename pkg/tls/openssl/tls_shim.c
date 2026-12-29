@@ -148,6 +148,9 @@ enum {
 /* Matches pkg/tls X509_MAX_DEPTH = 8 (1 leaf + up to 7 intermediates below the anchor). */
 #define MAX_VERIFY_DEPTH 7
 #define MAX_SIG_SCHEMES 9u
+#define MAX_SIG_ALG_DER_DEPTH 8u
+/* Matches pkg/tls HS_MAX_IDLE = 32 (consecutive zero-data records or messages). */
+#define MAX_IDLE_RECORDS 32u
 
 static const char TLS13_CIPHERSUITES[] =
     "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
@@ -204,9 +207,15 @@ typedef struct blood_tls_conn {
     size_t alpn_len;
     int verify_err;
     uint8_t verify_depth;
+    uint8_t saw_cert_msg;
+    uint8_t bad_cert_der;
+    uint8_t bad_cert_depth;
     uint8_t rx_alert_seen;
     uint8_t rx_alert_code;
     uint8_t saw_app_data;
+    uint8_t saw_rx_record;
+    uint8_t rx_hs_msgs; /* saturated at MAX_IDLE_RECORDS + 1u */
+    uint8_t idle;
     uint8_t peer_closed;
     uint8_t state;
 } blood_tls_conn;
@@ -333,6 +342,184 @@ static int format_sigalgs(const uint16_t *codes, size_t count, char *buf, size_t
     return 1;
 }
 
+/* Universal tag forms in DER matching pkg/tls der_universal_ok (X.690 sections 8.1.2 and 10.2). */
+static int der_universal_ok(uint8_t tag) {
+    if ((tag & 0xc0u) != 0u) return 1;
+    int constructed = (tag & 0x20u) != 0u;
+    switch (tag & 0x1fu) {
+        case 0u:
+        case 15u:
+            return 0; /* BER end-of-contents and reserved */
+        case 8u:
+        case 11u:
+        case 16u:
+        case 17u:
+        case 29u:
+            return constructed; /* EXTERNAL, EMBEDDED PDV, SEQUENCE, SET, CHARACTER STRING */
+        default:
+            return !constructed;
+    }
+}
+
+/* Reads one strict DER TLV header matching pkg/tls DerReader.next (X.690 sections 8.1.2, 8.1.3,
+ * and 10.1): single-octet valid tag, definite shortest-form length of at most 4 octets, and
+ * in-bounds body. */
+static int der_read_tlv(const uint8_t *buf, size_t end, size_t *at, uint8_t *tag_out,
+                        size_t *body_start, size_t *body_end) {
+    size_t pos = *at;
+    if (pos > end || end - pos < 2u) return 0;
+    uint8_t tag = buf[pos];
+    if ((tag & 0x1fu) == 0x1fu || !der_universal_ok(tag)) return 0;
+    uint8_t first = buf[pos + 1u];
+    if (first == 0x80u || first == 0xffu) return 0;
+    size_t count = 0u;
+    size_t len = (size_t)first;
+    if (first > 0x80u) {
+        count = (size_t)(first & 0x7fu);
+        if (count > 4u || end - (pos + 2u) < count || buf[pos + 2u] == 0x00u) return 0;
+        len = 0u;
+        for (size_t i = 0u; i < count; i++) {
+            len = (len << 8) | (size_t)buf[pos + 2u + i];
+        }
+        if (len < 0x80u) return 0;
+    }
+    size_t start = pos + 2u + count;
+    if (len > end - start) return 0;
+    *tag_out = tag;
+    *body_start = start;
+    *body_end = start + len;
+    *at = start + len;
+    return 1;
+}
+
+static int der_expect_tlv(const uint8_t *buf, size_t end, size_t *at, uint8_t want_tag,
+                          size_t *body_start, size_t *body_end) {
+    size_t pos = *at;
+    uint8_t tag = 0u;
+    if (!der_read_tlv(buf, end, &pos, &tag, body_start, body_end) || tag != want_tag) return 0;
+    *at = pos;
+    return 1;
+}
+
+/* Checks primitive DER BIT STRING contents matching pkg/tls der_bits (X.690 sections 8.6, 11.2). */
+static int der_check_bit_string(const uint8_t *body, size_t len) {
+    if (len == 0u) return 0;
+    uint8_t unused = body[0];
+    if (unused > 7u) return 0;
+    if (len == 1u) return unused == 0u;
+    if (unused > 0u) {
+        uint8_t mask = (uint8_t)((1u << unused) - 1u);
+        if ((body[len - 1u] & mask) != 0u) return 0;
+    }
+    return 1;
+}
+
+/* Checks one framed TLV inside signatureAlgorithm parameters (at most MAX_SIG_ALG_DER_DEPTH nested
+ * constructed levels, covering RSASSA-PSS parameters). */
+static int der_check_param_tlv(const uint8_t *buf, uint8_t tag, size_t start, size_t end,
+                               unsigned int depth) {
+    size_t len = end - start;
+    if ((tag & 0x20u) != 0u) {
+        if (depth >= MAX_SIG_ALG_DER_DEPTH) return 0;
+        size_t pos = start;
+        while (pos < end) {
+            uint8_t ctag = 0u;
+            size_t cs = 0u;
+            size_t ce = 0u;
+            if (!der_read_tlv(buf, end, &pos, &ctag, &cs, &ce)) return 0;
+            if (!der_check_param_tlv(buf, ctag, cs, ce, depth + 1u)) return 0;
+        }
+        return 1;
+    }
+    if (tag == 0x03u) return der_check_bit_string(buf + start, len);
+    if (tag == 0x05u) return len == 0u;
+    if (tag == 0x06u) return len >= 1u;
+    return 1;
+}
+
+/* Checks RFC 5280 AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY OPTIONAL }. */
+static int der_check_sig_alg(const uint8_t *buf, size_t start, size_t end) {
+    size_t pos = start;
+    size_t oid_s = 0u;
+    size_t oid_e = 0u;
+    if (!der_expect_tlv(buf, end, &pos, 0x06u, &oid_s, &oid_e) || oid_e == oid_s) return 0;
+    if (pos == end) return 1;
+    uint8_t ptag = 0u;
+    size_t ps = 0u;
+    size_t pe = 0u;
+    if (!der_read_tlv(buf, end, &pos, &ptag, &ps, &pe) || pos != end) return 0;
+    return der_check_param_tlv(buf, ptag, ps, pe, 0u);
+}
+
+/* Checks strict DER Certificate outer framing (SEQUENCE { SEQUENCE, SEQUENCE, BIT STRING }, no
+ * trailing bytes, matching pkg/tls x509_tbs_span), signatureAlgorithm TLVs, and signatureValue
+ * BIT STRING unused bits (non-empty with zero unused bits, matching pkg/tls x509_read). Does not
+ * check full TBSCertificate DER; OpenSSL preserves raw TBSCertificate bytes in X509_CINF's cached
+ * encoding while re-encoding the outer envelope in i2d_X509, keeping TrustStore.is_denied keys
+ * consistent between wire bytes and i2d_X509 output. */
+static int cert_has_strict_der_envelope(const uint8_t *der, size_t der_len) {
+    if (der == NULL || der_len == 0u || (uint64_t)der_len > (uint64_t)UINT32_MAX) return 0;
+    size_t top = 0u;
+    size_t outer_pos = 0u;
+    size_t outer_end = 0u;
+    if (!der_expect_tlv(der, der_len, &top, 0x30u, &outer_pos, &outer_end) || top != der_len) {
+        return 0;
+    }
+    size_t tbs_s = 0u;
+    size_t tbs_e = 0u;
+    size_t alg_s = 0u;
+    size_t alg_e = 0u;
+    size_t sig_s = 0u;
+    size_t sig_e = 0u;
+    if (!der_expect_tlv(der, outer_end, &outer_pos, 0x30u, &tbs_s, &tbs_e)) return 0;
+    if (!der_expect_tlv(der, outer_end, &outer_pos, 0x30u, &alg_s, &alg_e)) return 0;
+    if (!der_check_sig_alg(der, alg_s, alg_e)) return 0;
+    if (!der_expect_tlv(der, outer_end, &outer_pos, 0x03u, &sig_s, &sig_e)) return 0;
+    if (sig_e - sig_s < 2u || der[sig_s] != 0x00u) return 0;
+    return outer_pos == outer_end;
+}
+
+static size_t read_be24(const uint8_t *p) {
+    return ((size_t)p[0] << 16) | ((size_t)p[1] << 8) | (size_t)p[2];
+}
+
+/* Checks strict DER outer framing, signatureAlgorithm TLVs, and BIT STRING unused bits on every
+ * entry of a reassembled TLS 1.3 Certificate handshake message (RFC 8446 section 4.4.2). Returns 1
+ * when well-formed and every entry passes, or 0 with *bad_idx set to the first failing entry index
+ * (clamped to 255). */
+static int check_tls13_cert_msg(const uint8_t *msg, size_t len, uint8_t *bad_idx) {
+    *bad_idx = 0u;
+    if (msg == NULL || len < 4u || msg[0] != SSL3_MT_CERTIFICATE) return 0;
+    if (read_be24(msg + 1u) != len - 4u) return 0;
+    size_t pos = 4u;
+    if (len - pos < 1u) return 0;
+    size_t ctx_len = (size_t)msg[pos++];
+    if (ctx_len > len - pos) return 0;
+    pos += ctx_len;
+    if (len - pos < 3u) return 0;
+    size_t list_len = read_be24(msg + pos);
+    pos += 3u;
+    if (list_len != len - pos || list_len == 0u) return 0;
+    uint8_t idx = 0u;
+    while (pos < len) {
+        *bad_idx = idx;
+        if (len - pos < 3u) return 0;
+        size_t cert_len = read_be24(msg + pos);
+        pos += 3u;
+        if (cert_len == 0u || cert_len > len - pos) return 0;
+        if (!cert_has_strict_der_envelope(msg + pos, cert_len)) return 0;
+        pos += cert_len;
+        if (len - pos < 2u) return 0;
+        size_t ext_len = ((size_t)msg[pos] << 8) | (size_t)msg[pos + 1u];
+        pos += 2u;
+        if (ext_len > len - pos) return 0;
+        pos += ext_len;
+        if (idx < 255u) idx++;
+    }
+    *bad_idx = 0u;
+    return 1;
+}
+
 /* Returns X509_V_OK iff cert has valid extensions and basicConstraints CA:TRUE. */
 static int check_issuer_ca(X509 *cert) {
     if (cert == NULL) return X509_V_ERR_INVALID_CA;
@@ -343,10 +530,21 @@ static int check_issuer_ca(X509 *cert) {
     return X509_V_OK;
 }
 
-/* Requires basicConstraints CA:TRUE on issuers (depth >= 1) and records failure code and depth.
- * Never turns a failed preverify_ok into success. */
+/* Requires strict DER peer Certificate framing and basicConstraints CA:TRUE on issuers
+ * (depth >= 1), recording failure code and depth. Never turns failed preverify_ok into success. */
 static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
     if (xctx == NULL) return 0;
+    int idx = SSL_get_ex_data_X509_STORE_CTX_idx();
+    SSL *ssl = (idx >= 0) ? (SSL *)X509_STORE_CTX_get_ex_data(xctx, idx) : NULL;
+    blood_tls_conn *c = (ssl != NULL) ? (blood_tls_conn *)SSL_get_app_data(ssl) : NULL;
+    if (c == NULL) return 0;
+    if (!c->saw_cert_msg || c->bad_cert_der) {
+        X509_STORE_CTX_set_error(xctx, X509_V_ERR_INVALID_EXTENSION);
+        X509_STORE_CTX_set_error_depth(xctx, (int)c->bad_cert_depth);
+        c->verify_err = X509_V_ERR_INVALID_EXTENSION;
+        c->verify_depth = c->bad_cert_depth;
+        return 0;
+    }
     int depth = X509_STORE_CTX_get_error_depth(xctx);
     if (preverify_ok && depth >= 1) {
         int verr = check_issuer_ca(X509_STORE_CTX_get_current_cert(xctx));
@@ -356,13 +554,8 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
         }
     }
     if (!preverify_ok) {
-        int idx = SSL_get_ex_data_X509_STORE_CTX_idx();
-        SSL *ssl = (idx >= 0) ? (SSL *)X509_STORE_CTX_get_ex_data(xctx, idx) : NULL;
-        blood_tls_conn *c = (ssl != NULL) ? (blood_tls_conn *)SSL_get_app_data(ssl) : NULL;
-        if (c != NULL) {
-            c->verify_err = X509_STORE_CTX_get_error(xctx);
-            c->verify_depth = (depth < 0) ? 0u : (depth > 255 ? 255u : (uint8_t)depth);
-        }
+        c->verify_err = X509_STORE_CTX_get_error(xctx);
+        c->verify_depth = (depth < 0) ? 0u : (depth > 255 ? 255u : (uint8_t)depth);
     }
     return preverify_ok;
 }
@@ -380,17 +573,47 @@ static void info_alert_cb(const SSL *ssl, int where, int ret) {
     }
 }
 
-/* Marks authenticated inbound TLS 1.3 application-data records so empty ones report STATUS_DATA. */
+/* Checks outer framing, signatureAlgorithm TLVs, and BIT STRING unused bits on reassembled inbound
+ * handshake Certificate messages, and observes inbound post-handshake TLS 1.3 records (marking
+ * application-data records so empty ones report STATUS_DATA) and complete handshake messages. */
 static void msg_record_cb(int write_p, int version, int content_type,
                           const void *buf, size_t len, SSL *ssl, void *arg) {
     (void)version;
     (void)arg;
-    if (write_p == 0 && content_type == SSL3_RT_INNER_CONTENT_TYPE &&
-        len == 1u && buf != NULL && ssl != NULL &&
-        ((const uint8_t *)buf)[0] == SSL3_RT_APPLICATION_DATA) {
-        blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
-        if (c != NULL) c->saw_app_data = 1u;
+    if (write_p != 0 || buf == NULL || ssl == NULL || len == 0u) return;
+    blood_tls_conn *c = (blood_tls_conn *)SSL_get_app_data(ssl);
+    if (c == NULL) return;
+    const uint8_t *bytes = (const uint8_t *)buf;
+    if (c->state == STATE_HANDSHAKING) {
+        if (content_type == SSL3_RT_HANDSHAKE && bytes[0] == SSL3_MT_CERTIFICATE) {
+            c->saw_cert_msg = 1u;
+            if (c->bad_cert_der) return;
+            uint8_t bad_idx = 0u;
+            if (!check_tls13_cert_msg(bytes, len, &bad_idx)) {
+                c->bad_cert_der = 1u;
+                c->bad_cert_depth = bad_idx;
+            }
+        }
+        return;
     }
+    if (c->state != STATE_ESTABLISHED) return;
+    if (content_type == SSL3_RT_INNER_CONTENT_TYPE && len == 1u) {
+        c->saw_rx_record = 1u;
+        if (bytes[0] == SSL3_RT_APPLICATION_DATA) c->saw_app_data = 1u;
+    } else if (content_type == SSL3_RT_HANDSHAKE) {
+        if (c->rx_hs_msgs <= MAX_IDLE_RECORDS) c->rx_hs_msgs++;
+    }
+}
+
+static int charge_idle(blood_tls_conn *c, uint32_t count, raw_error *err) {
+    if (count > MAX_IDLE_RECORDS || (uint32_t)c->idle > MAX_IDLE_RECORDS - count) {
+        (void)BIO_reset(c->wbio);
+        c->state = STATE_FAILED;
+        set_proto_err(err, RULE_UNEXPECTED_MESSAGE, PHASE_CONNECTED);
+        return 0;
+    }
+    c->idle = (uint8_t)((uint32_t)c->idle + count);
+    return 1;
 }
 
 static uint32_t current_phase(const blood_tls_conn *c, uint32_t fallback) {
@@ -519,6 +742,8 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
             return RULE_BAD_CHANGE_CIPHER_SPEC;
         case SSL_R_UNEXPECTED_MESSAGE:
         case SSL_R_TOO_MANY_KEY_UPDATES:
+        case SSL_R_TOO_MANY_WARN_ALERTS:
+        case SSL_R_RECORD_TOO_SMALL:
             return RULE_UNEXPECTED_MESSAGE;
         case SSL_R_BAD_PACKET:
         case SSL_R_BAD_PACKET_LENGTH:
@@ -682,6 +907,10 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
                              raw_step_out *out, raw_error *err) {
     if (SSL_version(c->ssl) != TLS1_3_VERSION) {
         set_proto_err(err, RULE_VERSION_DOWNGRADE, PHASE_SERVER_HELLO);
+        return 0;
+    }
+    if (!c->saw_cert_msg || c->bad_cert_der) {
+        set_cert_err(err, CERT_BAD_ENCODING, (uint32_t)c->bad_cert_depth);
         return 0;
     }
     long vr = SSL_get_verify_result(c->ssl);
@@ -897,6 +1126,10 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
     /* No session caching or resumption; TLS 1.3 NewSessionTicket records are discarded. */
     (void)SSL_CTX_set_session_cache_mode(c->ssl_ctx, SSL_SESS_CACHE_OFF);
     (void)SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_TICKET);
+#ifdef SSL_OP_NO_RX_CERTIFICATE_COMPRESSION
+    /* Keep inbound server certificates uncompressed (RFC 8879) so msg_record_cb sees type 11. */
+    (void)SSL_CTX_set_options(c->ssl_ctx, SSL_OP_NO_RX_CERTIFICATE_COMPRESSION);
+#endif
     (void)SSL_CTX_clear_mode(c->ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
     (void)SSL_CTX_set_max_cert_list(c->ssl_ctx, MAX_CERT_LIST_BYTES);
     SSL_CTX_set_verify(c->ssl_ctx, SSL_VERIFY_PEER, verify_record_cb);
@@ -962,6 +1195,11 @@ int32_t blood_tls_conn_add_anchor(blood_tls_conn *c,
     if (c->state != STATE_INIT) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
         rc = STATUS_ERR_STATE;
+        goto done;
+    }
+    if (!cert_has_strict_der_envelope(der, der_len)) {
+        set_cert_err(err, CERT_BAD_ENCODING, 0u);
+        rc = STATUS_ERR_TLS;
         goto done;
     }
     X509 *cert = X509_new_ex(c->libctx, NULL);
@@ -1153,11 +1391,25 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
     size_t read_cap = (plain_cap < MAX_PLAIN_RECORD) ? plain_cap : MAX_PLAIN_RECORD;
     size_t read_n = 0u;
     c->saw_app_data = 0u;
+    c->saw_rx_record = 0u;
+    c->rx_hs_msgs = 0u;
     ERR_clear_error();
     int rr = SSL_read_ex(c->ssl, plain_out, read_cap, &read_n);
     if (rr == 1) {
-        out->plain_len = (uint64_t)read_n;
-        rc = STATUS_DATA;
+        if (c->rx_hs_msgs > 0u && !charge_idle(c, (uint32_t)c->rx_hs_msgs, err)) {
+            OPENSSL_cleanse(plain_out, read_cap);
+            rc = STATUS_ERR_TLS;
+        } else if (read_n > 0u) {
+            c->idle = 0u;
+            out->plain_len = (uint64_t)read_n;
+            rc = STATUS_DATA;
+        } else if (!charge_idle(c, 1u, err)) {
+            OPENSSL_cleanse(plain_out, read_cap);
+            rc = STATUS_ERR_TLS;
+        } else {
+            out->plain_len = 0u;
+            rc = STATUS_DATA;
+        }
     } else {
         int se = SSL_get_error(c->ssl, rr);
         OPENSSL_cleanse(plain_out, read_cap);
@@ -1165,7 +1417,11 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
             c->peer_closed = 1u;
             rc = STATUS_PEER_CLOSED;
         } else if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
-            int kut = SSL_get_key_update_type(c->ssl);
+            if (c->saw_rx_record) {
+                uint32_t charge = (c->rx_hs_msgs > 0u) ? (uint32_t)c->rx_hs_msgs : 1u;
+                if (!charge_idle(c, charge, err)) rc = STATUS_ERR_TLS;
+            }
+            int kut = (rc == STATUS_OK) ? SSL_get_key_update_type(c->ssl) : SSL_KEY_UPDATE_NONE;
             if (kut != SSL_KEY_UPDATE_NONE) {
                 /* OpenSSL queues a peer-requested KeyUpdate until the next write; flush now. */
                 ERR_clear_error();
@@ -1238,6 +1494,7 @@ int32_t blood_tls_conn_seal_pair(blood_tls_conn *c,
         if (head_len > 0u) ok = ssl_write_all(c, head, head_len, err);
         if (ok && body_len > 0u) ok = ssl_write_all(c, body, body_len, err);
     }
+    if (ok && (head_len > 0u || body_len > 0u)) c->idle = 0u;
     *tx_pending = (uint64_t)BIO_ctrl_pending(c->wbio);
     rc = ok ? STATUS_OK : STATUS_ERR_TLS;
 

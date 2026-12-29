@@ -59,7 +59,7 @@ drains buffered items.
 
 `m.get(k)` fails `NotFound` and clones on hit; `m.get_view(k)` (borrows) and
 `m.get_cloned(k)` (clones) return `Option`. `m.get(k) ?? fallback` defaults a miss. Reserve `try_*` for immediate non-blocking/non-growing calls (`try_with`, `try_send`, `Vec.try_push`). `contains(x)`, `has_body()`,
-`is_open()`, and `is_empty()` ask questions; `len()` counts elements; `capacity()` replaces `cap()` (`Vec.cap()` remains).
+`is_open()`, and `is_empty()` ask questions; `len()` counts elements; `capacity()` (target) replaces `cap()` (e.g. `Vec`/`Bytes.cap()` remain).
 
 ## Nouns, companions, and services
 
@@ -84,7 +84,7 @@ Put representation before encoding. `std.bytes.load_u32_le` is `load` (verb),
 `u32` (representation), and `_le` (little-endian encoding). `into_*` consumes
 the receiver and reuses storage; `_into` writes into a destination you pass.
 
-For non-test paths outside `std/` and `pkg/`, set `{"lexicon": true}` in `blood-lint.json` (`blood lint --help`).
+To check public names on non-test paths, set `{"lexicon": true}` in `blood-lint.json` (`blood lint --help`).
 
 See: `blood guide style`, `blood guide language`, `blood guide ownership`,
 `blood map --sig std.Map.get_view`

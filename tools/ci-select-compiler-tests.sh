@@ -282,7 +282,7 @@ trap 'exit 143' TERM
 # --no-renames: a rename is a deletion plus an addition, so both names' siblings are looked up.
 # core.quotePath quotes any path with a control or non-ASCII byte, which the charset check refuses.
 set -- compiler std pkg/verify pkg/tls pkg/http/tls \
-  pkg/ui
+  pkg/ui pkg/pty/cli_bash_complete_tests.blood
 git -c core.quotePath=true diff --name-only --no-renames "$from" "$head" -- "$@" > "$tmp/changed"
 git -c core.quotePath=true diff --name-only --no-renames "$from" "$head" > "$tmp/all_changed"
 git -c core.quotePath=true ls-tree -r --name-only "$head" -- "$@" > "$tmp/tree"
@@ -609,6 +609,9 @@ while IFS= read -r f; do
       ;;
     std/sys/process.blood) pick "std/sys_host_tests.blood" ;;
     std/sys/process/spawn.blood) pick "std/rt/args_tests.blood" ;;
+    std/compress/zstd/encode.blood|std/compress/zstd/encode/*|std/compress/zstd/lib.blood)
+      pick "std/compress/zstd_options_tests.blood"
+      ;;
     std/json/schema.blood) pick "std/json/derive_runtime_tests.blood" ;;
     std/sim/net.blood) pick "std/sim/net_edge_tests.blood" ;;
     std/meta.blood) pick "compiler/eval/derive_meta_tests.blood"; pick "compiler/eval/reflect_tests.blood" ;;
@@ -697,6 +700,9 @@ while IFS= read -r f; do
     compiler/link/plan_unit/refs_types.blood) pick "compiler/link/plan_unit_tests.blood"; pick "compiler/link/plan_nominal_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/types.blood) pick "compiler/link/types_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/link/const_handoff_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/rt.blood|compiler/link/reloc.blood|compiler/link/link.blood|compiler/link/prepare_direct.blood|compiler/link/prepare_direct/finish.blood|compiler/link/prepare_direct/leaves.blood|std/rt/task_box.blood) pick "compiler/link/fork_rt_tests.blood" ;;
+    compiler/link/lift_cfg.blood|compiler/link/inst_cfg.blood|compiler/cfg/renames.blood)
+      pick "compiler/drive/recursive_closure_e2e_tests.blood"
+      ;;
     compiler/eval/plan.blood|compiler/query/stage/sig.blood|compiler/query/stage/expand.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood" ;;
     compiler/eval/plan/types.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood"; pick "compiler/eval/plan_type_tests.blood" ;;
     compiler/eval/plan/effects.blood) pick "compiler/eval/plan_effect_tests.blood" ;;
@@ -711,6 +717,7 @@ while IFS= read -r f; do
     compiler/check/call/materialize.blood|compiler/check/types/generic.blood|compiler/check/types/infer.blood|compiler/check/types/traits/evidence.blood) pick "compiler/check/aggregate_tests.blood" ;;
     compiler/resolve/pat.blood) pick "compiler/check/pattern_bare_tests.blood"; pick "compiler/resolve/pat_bare_tests.blood" ;;
     compiler/check/pattern.blood) pick "compiler/check/pattern_bare_tests.blood" ;;
+    compiler/syntax/parse_foreign.blood) pick "compiler/syntax/foreign_tests.blood" ;;
     compiler/syntax/parse/control.blood)
       for _pt in parse_pat parse_let_mut parse_if_chain parse_while parse_empty_body parse_words; do
         pick "compiler/syntax/${_pt}_tests.blood"
@@ -1045,6 +1052,9 @@ while IFS= read -r cf; do
       ;;
     std/rt/sync.blood)
       pick "std/rt/inj_grow_tests.blood"
+      ;;
+    std/cli/complete.blood|std/cli/complete/bash.blood)
+      pick "pkg/pty/cli_bash_complete_tests.blood"
       ;;
     compiler/llvm/llvm_unit_rt.blood)
       pick "compiler/llvm/llvm_preamble_tests.blood"

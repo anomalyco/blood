@@ -1,0 +1,249 @@
+/// Tool resolution, lossless environment scrubbing, and subprocess execution for `tls-audit-dump`.
+namespace bdev
+
+@derive(Copy, Eq)
+priv enum TlsAuditStderrMode {
+    Inherit,
+    Merge,
+    Discard,
+}
+
+priv fn tls_audit_open_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { TlsAuditError } {
+    open_interrupt_signals() catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot watch interrupt signals: $kind" },
+    }
+}
+
+priv fn tls_audit_check_signal(watch: std.sys.SignalWatcher) needs { std.sys.Signals } fails { TlsAuditError } {
+    let got = std.sys.Signals.try_recv(watch) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot poll interrupt signals: $kind" },
+    }
+    if got is .Some(sig) {
+        fail .Interrupted { sig }
+    }
+}
+
+priv fn tls_audit_pick_tool_label(explicit: str, preferred: str, fallback: str) -> str
+    needs { std.sys.Env, std.sys.Fs }
+{
+    if !explicit.is_empty() { return explicit.clone() }
+    if std.sys.which(preferred, .BinaryOnly).is_some() {
+        preferred.clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+/// Resolves a command name via `PATH` or a path containing `/` to an absolute executable path.
+/// Keeps the final path component's own name (without collapsing a symlink leaf) so multi-call
+/// toolchain binaries such as `clang` or `llvm-objdump` retain their `argv[0]` and metadata label.
+priv fn tls_audit_resolve_cmd(spec: str, label: str) -> str
+    needs { std.sys.Env, std.sys.Fs }
+    fails { TlsAuditError }
+{
+    let has_slash = spec.contains("/")
+    let found = std.sys.which(spec, .BinaryOnly) ?? {
+        let reason = if has_slash { "not found or not executable" } else { "not found on PATH" }
+        fail .Usage { message: "$label $reason: $spec" }
+    }
+    if !has_slash { return found }
+    let base = std.path.file_name(found) ?? fail .Usage { message: "$label not found: $spec" }
+    let parent_raw = std.path.parent(found) ?? "/"
+    let parent = if parent_raw.is_empty() { "." } else { parent_raw }
+    let dir_phys = std.sys.Fs.resolve(parent) catch {
+        std.sys.IoError { kind, .. } => fail .Usage { message: "cannot resolve $label directory ($parent): $kind" },
+    }
+    std.path.join(dir_phys, base)
+}
+
+priv fn tls_audit_env_set(move env: std.sys.EnvMap, key: str, value: str) -> std.sys.EnvMap fails { TlsAuditError } {
+    env.set(key, value) catch {
+        std.Malformed { .. } => fail .Usage { message: "invalid environment value for $key" },
+    }
+}
+
+priv fn tls_audit_keep_env_key(key: [u8]) -> bool {
+    if std.bytes.eq(key, b"LLVM_PROFILE_FILE") { return false }
+    if !std.bytes.starts_with(key, b"BLOOD_") { return true }
+    std.bytes.eq(key, b"BLOOD_JOBS") || std.bytes.eq(key, b"BLOOD_OFFLINE")
+}
+
+/// Returns a copy of `snapshot` with `LC_ALL=C`, preserving all raw OS bytes.
+priv fn tls_audit_with_c_locale(snapshot: std.sys.EnvMap) -> std.sys.EnvMap fails { TlsAuditError } {
+    tls_audit_env_set(snapshot.clone(), "LC_ALL", "C")?
+}
+
+/// Strips every `BLOOD_*` entry except `BLOOD_JOBS` and `BLOOD_OFFLINE`, plus `LLVM_PROFILE_FILE`,
+/// directly on raw `(key, value)` byte pairs (safe for multiline, empty, and non-UTF-8 values),
+/// and forces `LC_ALL=C`.
+priv fn tls_audit_scrub_blood_env(snapshot: std.sys.EnvMap) -> std.sys.EnvMap fails { TlsAuditError } {
+    let entries = snapshot.entries_bytes()
+    entries.retain { e => tls_audit_keep_env_key(e.key.view_of()) }
+    let cleaned = std.sys.EnvMap.from_entries_in(snapshot.case_mode(), move entries) catch {
+        std.Malformed { .. } => fail .Runtime { message: "invalid entry in inherited environment" },
+    }
+    tls_audit_env_set(move cleaned, "LC_ALL", "C")?
+}
+
+/// Applies the isolated build overrides onto a scrubbed environment, leaving `BLOOD_CACHE_DIR`
+/// unset so `blood` uses the staged `0700` `XDG_CACHE_HOME`.
+priv fn tls_audit_build_child_env(
+    scrubbed: std.sys.EnvMap,
+    stage: TlsAuditStageDirs,
+    cc_abs: str,
+    cpu: str,
+) -> std.sys.EnvMap fails { TlsAuditError } {
+    let env = scrubbed.clone()
+    env = tls_audit_env_set(move env, "BLOOD_STD_STORE", "0")?
+    env = tls_audit_env_set(move env, "BLOOD_OBJ_CACHE", "0")?
+    env = tls_audit_env_set(move env, "XDG_CACHE_HOME", stage.cache_dir)?
+    env = tls_audit_env_set(move env, "BLOOD_DB", stage.db_dir)?
+    env = tls_audit_env_set(move env, "BLOOD_CC", cc_abs)?
+    if !cpu.is_empty() {
+        env = tls_audit_env_set(move env, "BLOOD_CPU", cpu)?
+    }
+    env
+}
+
+/// Runs a foreground child in the caller's process group (`std.sys.WatchedSpawn` clears the
+/// watcher's signal mask and disposition in the child) and polls `watch` before and right after
+/// it exits, matching POSIX `sh` trap deferral so an interruption wins over the child's status.
+priv fn tls_audit_run_raw(
+    program: str,
+    args: [str],
+    cwd: str,
+    env: std.sys.EnvMap,
+    stdout: std.sys.Stream,
+    stderr: std.sys.Stream,
+    label: str,
+    watch: std.sys.SignalWatcher,
+) -> std.sys.Exit needs { std.sys.Process, std.sys.Signals } fails { TlsAuditError } {
+    tls_audit_check_signal(watch)?
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1)
+    argv.push(std.text.into_bytes(program.clone()))
+    for a in args {
+        argv.push(std.text.into_bytes(a.clone()))
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    if !cwd.is_empty() { cmd.in_dir(cwd) }
+    cmd.env = .Some(env.clone())
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let res = try std.sys.run_raw_inherit(cmd, opts)
+    tls_audit_check_signal(watch)?
+    match res {
+        .Ok(status) => status,
+        .Err(std.sys.IoError { kind, path }) => fail .Runtime { message: "$label ($path): $kind" },
+    }
+}
+
+priv fn tls_audit_exit_error(label: str, status: std.sys.Exit, detail: str) -> TlsAuditError {
+    let trimmed = detail.trim()
+    let suffix = if trimmed.is_empty() { "" } else { ": $trimmed" }
+    match status {
+        .Code { code } => .Runtime { message: "$label exited $code$suffix" },
+        .Signal { number } => .Runtime { message: "$label killed by signal $number$suffix" },
+        .Unknown => .Runtime { message: "$label ended with unknown status$suffix" },
+    }
+}
+
+priv fn tls_audit_run_inherit(
+    program: str,
+    args: [str],
+    cwd: str,
+    env: std.sys.EnvMap,
+    label: str,
+    watch: std.sys.SignalWatcher,
+) needs { std.sys.Process, std.sys.Signals } fails { TlsAuditError } {
+    let status = tls_audit_run_raw(program, args, cwd, env, .Inherit, .Inherit, label, watch)?
+    if !(status is .Code { code: 0u8 }) {
+        fail tls_audit_exit_error(label, status, "")
+    }
+}
+
+priv fn tls_audit_run_to_file(
+    program: str,
+    args: [str],
+    cwd: str,
+    env: std.sys.EnvMap,
+    out_path: str,
+    label: str,
+    watch: std.sys.SignalWatcher,
+) needs { std.sys.Process, std.sys.Signals } fails { TlsAuditError } {
+    let status = tls_audit_run_raw(program, args, cwd, env, .File { path: out_path.clone() }, .Inherit, label, watch)?
+    if !(status is .Code { code: 0u8 }) {
+        fail tls_audit_exit_error(label, status, "")
+    }
+}
+
+priv fn tls_audit_strip_trailing_lf(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '\n' { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn tls_audit_first_line(s: str) -> str {
+    let nl = std.text.find_byte_in(s, 0, s.len(), '\n')
+    s[0..nl].clone()
+}
+
+priv fn tls_audit_capture_raw(
+    program: str,
+    args: [str],
+    cwd: str,
+    env: std.sys.EnvMap,
+    cap_path: str,
+    stderr_mode: TlsAuditStderrMode,
+    label: str,
+    watch: std.sys.SignalWatcher,
+) -> (std.sys.Exit, str) needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { TlsAuditError } {
+    let out_stream = std.sys.Stream.File { path: cap_path.clone() }
+    let err_stream = match stderr_mode {
+        .Inherit => std.sys.Stream.Inherit,
+        // Same File path and append mode opens once, matching `>cap 2>&1`.
+        .Merge => std.sys.Stream.File { path: cap_path.clone() },
+        .Discard => std.sys.Stream.Null,
+    }
+    let status = tls_audit_run_raw(program, args, cwd, env, out_stream, err_stream, label, watch)?
+    let raw = std.sys.Fs.read(cap_path) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot read captured output for $label: $kind" },
+    }
+    (status, tls_audit_strip_trailing_lf(std.text.from_utf8_lossy(raw.view_of())))
+}
+
+priv fn tls_audit_capture_required(
+    program: str,
+    args: [str],
+    cwd: str,
+    env: std.sys.EnvMap,
+    cap_path: str,
+    stderr_mode: TlsAuditStderrMode,
+    label: str,
+    watch: std.sys.SignalWatcher,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { TlsAuditError } {
+    let (status, text) = tls_audit_capture_raw(program, args, cwd, env, cap_path, stderr_mode, label, watch)?
+    if !(status is .Code { code: 0u8 }) {
+        let detail = if stderr_mode is .Merge { text } else { "" }
+        fail tls_audit_exit_error(label, status, detail)
+    }
+    text
+}
+
+priv fn tls_audit_capture_optional(
+    program: str,
+    args: [str],
+    cwd: str,
+    env: std.sys.EnvMap,
+    cap_path: str,
+    stderr_mode: TlsAuditStderrMode,
+    label: str,
+    watch: std.sys.SignalWatcher,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { TlsAuditError } {
+    let (status, text) = tls_audit_capture_raw(program, args, cwd, env, cap_path, stderr_mode, label, watch)?
+    if status is .Code { code: 0u8 } { .Some(text) } else { .None }
+}

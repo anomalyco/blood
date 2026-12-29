@@ -1492,19 +1492,32 @@ out43=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" --
 td43="$tmp/h43/.blood/toolchains/v0.0.101"
 printf '%s\n' "$out43" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide: $out43" >&2; exit 1; }
 printf '%s\n' "$out43" | grep -qF "API diff: $td43/share/migrations/api-diff.txt" || { echo "FAIL: missing API diff: $out43" >&2; exit 1; }
-printf '%s\n' "$out43" | grep -qF "Upgrading a project? Run 'BLOOD_TOOLCHAIN=local blood rewrite --to 0.0.101' (see 'BLOOD_TOOLCHAIN=local blood guide upgrading')." || { echo "FAIL: missing upgrade hint: $out43" >&2; exit 1; }
+! printf '%s\n' "$out43" | grep -qF "Upgrading a project?" || { echo "FAIL: printed upgrade hint for reports-only archive: $out43" >&2; exit 1; }
 printf '%s\n' "$out43" | grep -qF "Agent skill: $td43/share/skill/SKILL.md" || { echo "FAIL: missing Agent skill: $out43" >&2; exit 1; }
 printf 'x\n' > "$tmp/out43/api-diff.txt"
 printf 'x\n' > "$tmp/out43/SKILL.md"
+printf 'm\n' > "$tmp/out43/to-0.0.101.blood"
 rm -f "$td43/share/migrations/api-diff.txt"
 ln -s "$tmp/out43/api-diff.txt" "$td43/share/migrations/api-diff.txt"
+ln -s "$tmp/out43/to-0.0.101.blood" "$td43/share/migrations/to-0.0.101.blood"
 rm -rf "$td43/share/skill"
 ln -s "$tmp/out43" "$td43/share/skill"
 out43b=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" --checksums "$tmp/SUMS43.txt")
 printf '%s\n' "$out43b" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide on rerun: $out43b" >&2; exit 1; }
 ! printf '%s\n' "$out43b" | grep -qF "API diff:" || { echo "FAIL: printed symlinked API diff: $out43b" >&2; exit 1; }
 ! printf '%s\n' "$out43b" | grep -qF "Agent skill:" || { echo "FAIL: printed symlinked skill dir: $out43b" >&2; exit 1; }
-out43c=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --no-default --archive "$arch43" --checksums "$tmp/SUMS43.txt")
+! printf '%s\n' "$out43b" | grep -qF "Upgrading a project?" || { echo "FAIL: printed upgrade hint for symlinked migration: $out43b" >&2; exit 1; }
+# Migration-bearing archive prints the upgrade hint exactly once on default install, never on --no-default.
+printf '#!/bin/sh\necho "blood 0.0.102"\n' > "$tmp/p43/blood"
+printf 'm1\n' > "$tmp/p43/share/migrations/to-0.0.101.blood"
+printf 'm2\n' > "$tmp/p43/share/migrations/to-0.0.102.blood"
+arch43m="$tmp/blood-0.0.102-$host.tar.gz"
+tar -czf "$arch43m" -C "$tmp/p43" blood std-store share
+printf '%s  blood-0.0.102-%s.tar.gz\n' "$(sha_of "$arch43m")" "$host" > "$tmp/SUMS43M.txt"
+out43m=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.102 --archive "$arch43m" --checksums "$tmp/SUMS43M.txt")
+hint43="Upgrading a project? Run 'BLOOD_TOOLCHAIN=local blood rewrite --to 0.0.102' (see 'BLOOD_TOOLCHAIN=local blood guide upgrading')."
+[ "$(printf '%s\n' "$out43m" | grep -cF "$hint43")" -eq 1 ] || { echo "FAIL: expected upgrade hint once: $out43m" >&2; exit 1; }
+out43c=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.102 --no-default --archive "$arch43m" --checksums "$tmp/SUMS43M.txt")
 ! printf '%s\n' "$out43c" | grep -qF "Upgrading a project?" || { echo "FAIL: printed upgrade hint for --no-default: $out43c" >&2; exit 1; }
 
 echo "ok: install_sh_test (43/43)"

@@ -185,17 +185,78 @@ priv enum OriginOutRow { Skip, Scratch, Pool { off: u32 } }
 /// What joining one origin row did to its destination block.
 @derive(Copy)
 priv enum OriginJoinOutcome { Unchanged, SkippedEmpty, Merged, Inserted { off: u32, ordered: bool } }
+/// Whether a block-edge origin join restores ascending `slot` order immediately or defers sorting
+/// to the caller (so `flow_solve_origins` sorts each unsorted block before loading an active block
+/// and once after convergence, skipping intermediate sorts on pass-through blocks).
+@derive(Copy)
+priv enum OriginOrder { Immediate, Deferred }
+/// Outcome of joining one edge's origin rows into a destination block. `changed` reports whether
+/// any bit or row was added; `ordered` is `false` when a newly inserted or copied row broke
+/// ascending `slot` order under `OriginOrder.Deferred` (an already-unsorted destination stays
+/// unsorted even when a later join reports `ordered == true`).
+@derive(Copy)
+priv struct OriginEdgeJoin { changed: bool, ordered: bool }
+/// Where a newly allocated `w`-word row lives in `FlowSlabs.origin_word_pool`.
+@derive(Copy)
+priv enum OriginAlloc { Reused { off: u32 }, Append { off: u32 } }
+/// Holder counts, recycled-row freelist, and exact-division inverse for `w`-word rows in
+/// `FlowSlabs.origin_word_pool` (`w > 1`). Every valid `SlotOrigin.word_off` is an exact multiple
+/// `row * w < std.u32.MAX`, so `origin_row_of` computes `off / w` as `(off >> shift) *% inv` with
+/// `inv * (w >> shift) == 1 (mod 2^32)` and no runtime integer division.
+priv struct OriginRowPool {
+    priv refs: Vec<u32> = []
+    priv free: Vec<u32> = []
+    priv shift: u32 = 0u32
+    priv inv: u32 = 1u32
+}
+/// Computes `(shift, inv)` for exact `u32` division by `w` (`1 <= w <= std.u32.MAX`).
+priv fn origin_exact_div(w: u64) -> (u32, u32) {
+    assert w >= 1u64 && w <= std.u32.MAX_U64
+    let wu = w.to_u32()
+    let shift = wu.trailing_zeros()
+    let odd = wu >> shift
+    // Five Newton-Raphson steps lift `inv * odd == 1 (mod 2)` to `mod 2^32`.
+    let inv = 1u32
+    for _ in 0..5 {
+        inv = std.u32.wrapping_mul(inv, std.u32.wrapping_sub(2u32, std.u32.wrapping_mul(odd, inv)))
+    }
+    (shift, inv)
+}
+@inline
+priv fn origin_row_of(pool: OriginRowPool, off: u32) -> u64 {
+    std.u32.wrapping_mul(off >> pool.shift, pool.inv).to_u64()
+}
 /// Increments the holder count of pooled row `row`, saturating at `std.u32.MAX` so a saturated
 /// row stays permanently shared instead of wrapping back to unique.
 @inline
-priv fn origin_retain_row(mut refs: Vec<u32>, row: u64) {
-    if refs[row] < std.u32.MAX { refs[row] = refs[row] + 1u32 }
+priv fn origin_row_retain(mut pool: OriginRowPool, row: u64) {
+    if pool.refs[row] < std.u32.MAX { pool.refs[row] = pool.refs[row] + 1u32 }
 }
-/// Decrements the holder count of pooled row `row` unless saturated at `std.u32.MAX`, keeping
-/// the saturation rule paired with `origin_retain_row`.
+/// Decrements the holder count of pooled row `row` unless saturated at `std.u32.MAX`, recycling
+/// the row onto `free` once its last holder releases it.
 @inline
-priv fn origin_release_row(mut refs: Vec<u32>, row: u64) {
-    if refs[row] < std.u32.MAX { refs[row] = refs[row] - 1u32 }
+priv fn origin_row_release(mut pool: OriginRowPool, row: u64) {
+    let count = pool.refs[row]
+    if count < std.u32.MAX {
+        let next = count - 1u32
+        pool.refs[row] = next
+        if next == 0u32 { pool.free.push(row.to_u32()) }
+    }
+}
+/// Claims a recycled `w`-word row from `free` when available, otherwise reserves the next appended
+/// offset via `origin_pool_off`. The caller writes or pushes `w` words immediately afterward.
+@inline
+priv fn origin_row_alloc(mut pool: OriginRowPool, pool_len: u64, w: u64) -> OriginAlloc {
+    let flen = pool.free.len()
+    if flen > 0 {
+        let r = pool.free[flen - 1].to_u64()
+        pool.free.truncate(flen - 1)
+        pool.refs[r] = 1u32
+        return .Reused((r * w).to_u32())
+    }
+    let off = origin_pool_off(pool_len)
+    pool.refs.push(1u32)
+    .Append(off)
 }
 /// Narrows an `origin_word_pool` length to a `SlotOrigin.word_off`, trapping at or above
 /// `std.u32.MAX` (reserved as the inline-row sentinel) so an unrepresentable offset never wraps
@@ -206,19 +267,58 @@ priv fn origin_pool_off(len: u64) -> u32 {
     assert len < std.u32.MAX_U64
     len.to_u32()
 }
-/// Counts how many `SlotOrigin` entries across `slabs.block_origins` reference each `w`-word row
-/// `origin_word_pool[off..off + w]`, saturating at `std.u32.MAX`. Returns `[]` when `w <= 1` or
-/// the pool is empty.
-priv fn origin_row_refs(slabs: FlowSlabs, w: u64) -> Vec<u32> {
-    if w <= 1 || slabs.origin_word_pool.len() == 0 { return [] }
-    let refs = Vec.filled(slabs.origin_word_pool.len() / w, 0u32)
+/// Builds an `OriginRowPool` counting how many `SlotOrigin` entries across `slabs.block_origins`
+/// reference each `w`-word row `origin_word_pool[off..off + w]`, saturating at `std.u32.MAX`.
+/// Allocates nothing when `w <= 1` or the pool is empty, while still initializing `(shift, inv)`
+/// for `w > 1` so rows appended later divide cleanly.
+priv fn origin_row_pool(slabs: FlowSlabs, w: u64) -> OriginRowPool {
+    if w <= 1 { return OriginRowPool {} }
+    let (shift, inv) = origin_exact_div(w)
+    let pool_len = slabs.origin_word_pool.len()
+    if pool_len == 0 { return OriginRowPool { shift, inv } }
+    let pool = OriginRowPool { refs: Vec.filled(pool_len / w, 0u32), shift, inv }
     for b in 0..slabs.block_origins.len() {
         let row_count = slabs.block_origins[b].len()
         for i in 0..row_count {
-            origin_retain_row(mut refs, slabs.block_origins[b][i].word_off.to_u64() / w)
+            let row = origin_row_of(pool, slabs.block_origins[b][i].word_off)
+            origin_row_retain(mut pool, row)
         }
     }
-    refs
+    pool
+}
+/// Compacts away zero-reference rows left in `pool.free` after `flow_solve_origins` finishes so
+/// every surviving row in `slabs.origin_word_pool` has at least one live holder (or is saturated).
+priv fn origin_pool_compact(mut slabs: FlowSlabs, w: u64, mut pool: OriginRowPool) {
+    if pool.free.len() == 0 { return }
+    let nr = pool.refs.len()
+    let remap = Vec.filled(nr, 0u32)
+    let write: u64 = 0
+    for r in 0..nr {
+        let count = pool.refs[r]
+        if count == 0u32 { continue }
+        if r != write {
+            let src = r * w
+            let dst = write * w
+            for k in 0..w {
+                let word = slabs.origin_word_pool[src + k]
+                slabs.origin_word_pool[dst + k] = word
+            }
+            pool.refs[write] = count
+        }
+        remap[r] = (write * w).to_u32()
+        write += 1
+    }
+    pool.free.truncate(0)
+    if write == nr { return }
+    pool.refs.truncate(write)
+    slabs.origin_word_pool.truncate(write * w)
+    for b in 0..slabs.block_origins.len() {
+        let blen = slabs.block_origins[b].len()
+        for i in 0..blen {
+            let r = origin_row_of(pool, slabs.block_origins[b][i].word_off)
+            slabs.block_origins[b][i].word_off = remap[r]
+        }
+    }
 }
 priv fn origin_index_fill(slabs: FlowSlabs, b: u64, mut index: Vec<u32>, prior: u64) {
     for i in 0..prior {
@@ -228,80 +328,157 @@ priv fn origin_index_fill(slabs: FlowSlabs, b: u64, mut index: Vec<u32>, prior: 
 priv fn origin_index_clear(slabs: FlowSlabs, b: u64, mut index: Vec<u32>, prior: u64) {
     for i in 0..prior { index[blood.Ordinal.index(slabs.block_origins[b][i].slot)] = std.u32.MAX }
 }
-priv fn origin_rows_order(mut slabs: FlowSlabs, b: u64, ordered: bool) {
-    if !ordered {
-        slabs.block_origins[b].sort_unstable_by(|a: SlotOrigin, c: SlotOrigin| -> std.Ordering { a.slot.cmp(c.slot) })
+priv fn origin_rows_sort(mut slabs: FlowSlabs, b: u64) {
+    slabs.block_origins[b].sort_unstable_by(|a: SlotOrigin, c: SlotOrigin| -> std.Ordering { a.slot.cmp(c.slot) })
+}
+@inline
+priv fn origin_rows_finish(mut slabs: FlowSlabs, b: u64, ordered: bool, order: OriginOrder) -> bool {
+    if !ordered && order is .Immediate {
+        origin_rows_sort(mut slabs, b)
+        return true
     }
+    ordered
 }
 @inline
-priv fn origin_source_word(slabs: FlowSlabs, words: Vec<u64>, source: OriginWordSource, off: u64) -> u64 {
-    if source is OriginWordSource.Pool { slabs.origin_word_pool[off] } else { words[off] }
-}
-@inline
-priv fn origin_row_nonzero(slabs: FlowSlabs, words: Vec<u64>, source: OriginWordSource, off: u64, w: u64) -> bool {
+priv fn origin_row_nonzero(words: [u64], off: u64, w: u64) -> bool {
     for k in 0..w {
-        if origin_source_word(slabs, words, source, off + k) != 0 { return true }
-    }
-    false
+        if words[off + k] != 0u64 { break true }
+    } else { false }
 }
-/// OR-merges a `w > 1` source row into the destination row at `doff`, copying the destination row
-/// into a fresh unique slice only when it has multiple holders and a bit changes. Decrements the
-/// old row's holder count (unless saturated at `std.u32.MAX`) so the last remaining holder can merge
-/// in place without leaving dead slices. Returns whether any bit changed.
-@inline
-priv fn origin_merge_pooled_row(
+/// OR-merges a `w > 1` pooled row at `soff_u` into the destination row at `doff_u`. When `dst` is
+/// a strict subset of `src`, adopts `soff_u` instead of copying or mutating a duplicate row so
+/// subsequent visits hit `soff == doff` in `O(1)`. When `dst == src`, adopts `soff_u` if `src` has
+/// more other holders (breaking ties toward the smaller offset so alternating edges converge
+/// without ping-ponging) and returns `false`. Incomparable rows merge in place when unique
+/// (`refs == 1`) or detach into a recycled or freshly appended row when shared.
+priv fn origin_merge_pool_row(
     mut slabs: FlowSlabs,
     dst_b: u64,
     at: u64,
-    doff: u64,
+    doff_u: u32,
+    soff_u: u32,
+    w: u64,
+    mut pool: OriginRowPool,
+) -> bool {
+    if soff_u == doff_u { return false }
+    let doff = doff_u.to_u64()
+    let soff = soff_u.to_u64()
+    let src_only = 0u64
+    let dst_only = 0u64
+    {
+        let dwords = slabs.origin_word_pool.view_of()[doff..doff + w]
+        let swords = slabs.origin_word_pool.view_of()[soff..soff + w]
+        for k in 0..w {
+            let old = dwords[k]
+            let sw = swords[k]
+            src_only = src_only | (sw & ~old)
+            dst_only = dst_only | (old & ~sw)
+        }
+    }
+    if dst_only == 0u64 {
+        let srow = origin_row_of(pool, soff_u)
+        let drow = origin_row_of(pool, doff_u)
+        if src_only == 0u64 {
+            let sref = pool.refs[srow]
+            let dref = pool.refs[drow]
+            let other_d = if dref == std.u32.MAX { std.u32.MAX } else { dref - 1u32 }
+            if sref > other_d || (sref == other_d && soff_u < doff_u) {
+                origin_row_retain(mut pool, srow)
+                origin_row_release(mut pool, drow)
+                slabs.block_origins[dst_b][at].word_off = soff_u
+            }
+            return false
+        }
+        origin_row_retain(mut pool, srow)
+        origin_row_release(mut pool, drow)
+        slabs.block_origins[dst_b][at].word_off = soff_u
+        return true
+    }
+    if src_only == 0u64 { return false }
+    let drow = origin_row_of(pool, doff_u)
+    if pool.refs[drow] == 1u32 {
+        for k in 0..w {
+            let bits = slabs.origin_word_pool[doff + k] | slabs.origin_word_pool[soff + k]
+            slabs.origin_word_pool[doff + k] = bits
+        }
+        return true
+    }
+    let new_off = match origin_row_alloc(mut pool, slabs.origin_word_pool.len(), w) {
+        .Reused(off) => {
+            let base = off.to_u64()
+            for k in 0..w {
+                let bits = slabs.origin_word_pool[doff + k] | slabs.origin_word_pool[soff + k]
+                slabs.origin_word_pool[base + k] = bits
+            }
+            off
+        }
+        .Append(off) => {
+            for k in 0..w {
+                let bits = slabs.origin_word_pool[doff + k] | slabs.origin_word_pool[soff + k]
+                slabs.origin_word_pool.push(bits)
+            }
+            off
+        }
+    }
+    origin_row_release(mut pool, drow)
+    slabs.block_origins[dst_b][at].word_off = new_off
+    true
+}
+/// OR-merges a `w > 1` scratch row `words[soff..soff + w]` into the pooled destination row at
+/// `doff_u`, merging in place when unique or detaching into a recycled or freshly appended row
+/// only when shared and at least one bit changes. Returns whether any bit changed.
+priv fn origin_merge_scratch_row(
+    mut slabs: FlowSlabs,
+    dst_b: u64,
+    at: u64,
+    doff_u: u32,
     soff: u64,
     w: u64,
-    source: OriginWordSource,
     words: Vec<u64>,
-    mut refs: Vec<u32>,
+    mut pool: OriginRowPool,
 ) -> bool {
-    if source is .Pool && soff == doff { return false }
-    let drow = doff / w
-    if refs[drow] == 1u32 {
+    let doff = doff_u.to_u64()
+    let drow = origin_row_of(pool, doff_u)
+    if pool.refs[drow] == 1u32 {
         let changed = false
-        if w == 2 {
-            let s0 = origin_source_word(slabs, words, source, soff)
-            let o0 = slabs.origin_word_pool[doff]
-            let b0 = o0 | s0
-            if b0 != o0 { slabs.origin_word_pool[doff] = b0; changed = true }
-            let s1 = origin_source_word(slabs, words, source, soff + 1)
-            let o1 = slabs.origin_word_pool[doff + 1]
-            let b1 = o1 | s1
-            if b1 != o1 { slabs.origin_word_pool[doff + 1] = b1; changed = true }
-        } else {
-            for k in 0..w {
-                let sw = origin_source_word(slabs, words, source, soff + k)
-                let old = slabs.origin_word_pool[doff + k]
-                let bits = old | sw
-                if bits != old { slabs.origin_word_pool[doff + k] = bits; changed = true }
-            }
+        for k in 0..w {
+            let old = slabs.origin_word_pool[doff + k]
+            let bits = old | words[soff + k]
+            if bits != old { slabs.origin_word_pool[doff + k] = bits; changed = true }
         }
         return changed
     }
-    let first = w
-    for k in 0..w {
+    let first = for k in 0..w {
         let old = slabs.origin_word_pool[doff + k]
-        let sw = origin_source_word(slabs, words, source, soff + k)
-        if (old | sw) != old { first = k; break }
-    }
+        if (old | words[soff + k]) != old { break k }
+    } else { w }
     if first == w { return false }
-    let new_off = origin_pool_off(slabs.origin_word_pool.len())
-    for k in 0..first {
-        let old = slabs.origin_word_pool[doff + k]
-        slabs.origin_word_pool.push(old)
+    let new_off = match origin_row_alloc(mut pool, slabs.origin_word_pool.len(), w) {
+        .Reused(off) => {
+            let base = off.to_u64()
+            for k in 0..first {
+                let old = slabs.origin_word_pool[doff + k]
+                slabs.origin_word_pool[base + k] = old
+            }
+            for k in first..w {
+                let bits = slabs.origin_word_pool[doff + k] | words[soff + k]
+                slabs.origin_word_pool[base + k] = bits
+            }
+            off
+        }
+        .Append(off) => {
+            for k in 0..first {
+                let old = slabs.origin_word_pool[doff + k]
+                slabs.origin_word_pool.push(old)
+            }
+            for k in first..w {
+                let bits = slabs.origin_word_pool[doff + k] | words[soff + k]
+                slabs.origin_word_pool.push(bits)
+            }
+            off
+        }
     }
-    for k in first..w {
-        let old = slabs.origin_word_pool[doff + k]
-        let sw = origin_source_word(slabs, words, source, soff + k)
-        slabs.origin_word_pool.push(old | sw)
-    }
-    refs.push(1u32)
-    origin_release_row(mut refs, drow)
+    origin_row_release(mut pool, drow)
     slabs.block_origins[dst_b][at].word_off = new_off
     true
 }
@@ -318,7 +495,7 @@ priv fn origin_join_row(
     empty: OriginEmpty,
     index: Vec<u32>,
     prior: u64,
-    mut refs: Vec<u32>,
+    mut pool: OriginRowPool,
 ) -> OriginJoinOutcome {
     let vi = blood.Ordinal.index(src.slot)
     let at = index[vi].to_u64()
@@ -330,9 +507,15 @@ priv fn origin_join_row(
             slabs.block_origins[dst_b][at].inline_bits = bits
             return .Merged
         }
-        let soff = src.word_off.to_u64()
-        let doff = slabs.block_origins[dst_b][at].word_off.to_u64()
-        if origin_merge_pooled_row(mut slabs, dst_b, at, doff, soff, w, source, words, mut refs) { return .Merged }
+        let doff = slabs.block_origins[dst_b][at].word_off
+        let merged = match source {
+            .Pool => {
+                if src.word_off == doff { return .Unchanged }
+                origin_merge_pool_row(mut slabs, dst_b, at, doff, src.word_off, w, mut pool)
+            }
+            .Scratch => origin_merge_scratch_row(mut slabs, dst_b, at, doff, src.word_off.to_u64(), w, words, mut pool)
+        }
+        if merged { return .Merged }
         return .Unchanged
     }
     let off = std.u32.MAX
@@ -340,16 +523,27 @@ priv fn origin_join_row(
         if empty is .Skip && src.inline_bits == 0 { return .SkippedEmpty }
     } else {
         let soff = src.word_off.to_u64()
-        if empty is .Skip && !origin_row_nonzero(slabs, words, source, soff, w) { return .SkippedEmpty }
-        if source is .Pool {
-            off = src.word_off
-            origin_retain_row(mut refs, soff / w)
-        } else {
-            off = origin_pool_off(slabs.origin_word_pool.len())
-            for k in 0..w {
-                slabs.origin_word_pool.push(words[soff + k])
+        match source {
+            .Pool => {
+                if empty is .Skip && !origin_row_nonzero(slabs.origin_word_pool.view_of(), soff, w) { return .SkippedEmpty }
+                off = src.word_off
+                let srow = origin_row_of(pool, off)
+                origin_row_retain(mut pool, srow)
             }
-            refs.push(1u32)
+            .Scratch => {
+                if empty is .Skip && !origin_row_nonzero(words.view_of(), soff, w) { return .SkippedEmpty }
+                off = match origin_row_alloc(mut pool, slabs.origin_word_pool.len(), w) {
+                    .Reused(roff) => {
+                        let base = roff.to_u64()
+                        for k in 0..w { slabs.origin_word_pool[base + k] = words[soff + k] }
+                        roff
+                    }
+                    .Append(aoff) => {
+                        for k in 0..w { slabs.origin_word_pool.push(words[soff + k]) }
+                        aoff
+                    }
+                }
+            }
         }
     }
     let n = slabs.block_origins[dst_b].len()
@@ -398,9 +592,9 @@ priv fn origin_prepare_out_rows_into(
 /// Joins active-block scratch origins into `slabs.block_origins[b]`, reusing `out_rows` across
 /// outgoing edges when `w > 1`. Promotes `out_rows[ti]` from `.Scratch` to `.Pool(off)` only on
 /// `.Inserted`, never on `.Merged` (a merged row holds `old | src`). Every `.Pool(off)` entry
-/// stays backed by its own slot's `SlotOrigin` in `refs` (saturating at `std.u32.MAX`, after which
-/// it stays permanently shared), so another slot sharing `off` sees `refs > 1` and detaches, while
-/// the same slot short-circuits on `soff == doff`.
+/// stays backed by its own slot's `SlotOrigin` in `pool.refs` (saturating at `std.u32.MAX`, after
+/// which it stays permanently shared), so another slot sharing `off` sees `refs > 1` and detaches
+/// (or releases only its own count on adoption), while the same slot short-circuits on `soff == doff`.
 priv fn flow_join_origins_cursor_shared(
     cross_block: [bool],
     mut slabs: FlowSlabs,
@@ -409,11 +603,12 @@ priv fn flow_join_origins_cursor_shared(
     slot_kill_off: u32,
     narrow_slot_kill: Vec<u64>,
     mut index: Vec<u32>,
-    mut refs: Vec<u32>,
+    mut pool: OriginRowPool,
     mut out_rows: Vec<OriginOutRow>,
-) -> bool {
+    order: OriginOrder = .Immediate,
+) -> OriginEdgeJoin {
     let w = slabs.loan_words_stride.to_u64()
-    if w == 0 || sc.touched.len() == 0 { return false }
+    if w == 0 || sc.touched.len() == 0 { return OriginEdgeJoin { changed: false, ordered: true } }
     let changed = false
     let prior = slabs.block_origins[b].len()
     origin_index_fill(slabs, b, mut index, prior)
@@ -424,7 +619,7 @@ priv fn flow_join_origins_cursor_shared(
             if !cross_block[vi] || flow_slot_narrowed(slot_kill_off, narrow_slot_kill, vi) { continue }
             let src = sc.slot_off[vi].to_u64()
             let row = SlotOrigin { slot, inline_bits: sc.words[src], word_off: src.to_u32() }
-            match origin_join_row(mut slabs, b, row, w, .Scratch, sc.words, .Skip, index, prior, mut refs) {
+            match origin_join_row(mut slabs, b, row, w, .Scratch, sc.words, .Skip, index, prior, mut pool) {
                 .Merged => changed = true
                 .Inserted { ordered: row_ordered, .. } => {
                     changed = true
@@ -444,12 +639,12 @@ priv fn flow_join_origins_cursor_shared(
                 .Skip => continue
                 .Pool(off) => {
                     let row = SlotOrigin { slot, inline_bits: 0u64, word_off: off }
-                    origin_join_row(mut slabs, b, row, w, .Pool, empty_words, .Keep, index, prior, mut refs)
+                    origin_join_row(mut slabs, b, row, w, .Pool, empty_words, .Keep, index, prior, mut pool)
                 }
                 .Scratch => {
                     let src = sc.slot_off[vi]
                     let row = SlotOrigin { slot, inline_bits: 0u64, word_off: src }
-                    origin_join_row(mut slabs, b, row, w, .Scratch, sc.words, .Skip, index, prior, mut refs)
+                    origin_join_row(mut slabs, b, row, w, .Scratch, sc.words, .Skip, index, prior, mut pool)
                 }
             }
             match outcome {
@@ -465,8 +660,8 @@ priv fn flow_join_origins_cursor_shared(
         }
     }
     origin_index_clear(slabs, b, mut index, prior)
-    origin_rows_order(mut slabs, b, ordered)
-    changed
+    let kept_ordered = origin_rows_finish(mut slabs, b, ordered, order)
+    OriginEdgeJoin { changed, ordered: kept_ordered }
 }
 priv fn flow_join_origins_cursor(
     d: BodyDomains,
@@ -479,7 +674,7 @@ priv fn flow_join_origins_cursor(
 ) -> bool {
     let w = slabs.loan_words_stride.to_u64()
     if w == 0 || sc.touched.len() == 0 { return false }
-    let refs = origin_row_refs(slabs, w)
+    let pool = origin_row_pool(slabs, w)
     let out_rows: Vec<OriginOutRow> = if w > 1 {
         let rows: Vec<OriginOutRow> = Vec.with_capacity(sc.touched.len())
         for ti in 0..sc.touched.len() {
@@ -489,7 +684,7 @@ priv fn flow_join_origins_cursor(
         }
         rows
     } else { [] }
-    flow_join_origins_cursor_shared(d.view_slot_cross_block.view_of(), mut slabs, sc, b, slot_kill_off, narrow_slot_kill, mut index, mut refs, mut out_rows)
+    flow_join_origins_cursor_shared(d.view_slot_cross_block.view_of(), mut slabs, sc, b, slot_kill_off, narrow_slot_kill, mut index, mut pool, mut out_rows).changed
 }
 
 /// Joins `slabs.block_origins[src_b]` directly into `slabs.block_origins[dst_b]` for pass-through
@@ -501,22 +696,29 @@ priv fn flow_join_origins_copy(
     slot_kill_off: u32,
     narrow_slot_kill: Vec<u64>,
     mut index: Vec<u32>,
-    mut refs: Vec<u32>,
-) -> bool {
+    mut pool: OriginRowPool,
+    order: OriginOrder = .Immediate,
+) -> OriginEdgeJoin {
     let w = slabs.loan_words_stride.to_u64()
-    if w == 0 || src_b == dst_b { return false }
+    if w == 0 || src_b == dst_b { return OriginEdgeJoin { changed: false, ordered: true } }
     let src_len = slabs.block_origins[src_b].len()
-    if src_len == 0 { return false }
+    if src_len == 0 { return OriginEdgeJoin { changed: false, ordered: true } }
     let prior = slabs.block_origins[dst_b].len()
     if prior == 0 && slot_kill_off == std.u32.MAX {
         let rows: Vec<SlotOrigin> = Vec.with_capacity(src_len)
+        let ordered = true
         for ri in 0..src_len {
             let row = slabs.block_origins[src_b][ri]
+            if ri > 0 && rows[ri - 1].slot > row.slot { ordered = false }
             rows.push(row)
-            if w > 1 { origin_retain_row(mut refs, row.word_off.to_u64() / w) }
+            if w > 1 {
+                let srow = origin_row_of(pool, row.word_off)
+                origin_row_retain(mut pool, srow)
+            }
         }
         slabs.block_origins[dst_b] = move rows
-        return true
+        let kept_ordered = origin_rows_finish(mut slabs, dst_b, ordered, order)
+        return OriginEdgeJoin { changed: true, ordered: kept_ordered }
     }
     let changed = false
     origin_index_fill(slabs, dst_b, mut index, prior)
@@ -526,7 +728,7 @@ priv fn flow_join_origins_copy(
         let row = slabs.block_origins[src_b][ri]
         let vi = blood.Ordinal.index(row.slot)
         if flow_slot_narrowed(slot_kill_off, narrow_slot_kill, vi) { continue }
-        match origin_join_row(mut slabs, dst_b, row, w, .Pool, empty_words, .Keep, index, prior, mut refs) {
+        match origin_join_row(mut slabs, dst_b, row, w, .Pool, empty_words, .Keep, index, prior, mut pool) {
             .Merged => changed = true
             .Inserted { ordered: row_ordered, .. } => {
                 changed = true
@@ -536,8 +738,8 @@ priv fn flow_join_origins_copy(
         }
     }
     origin_index_clear(slabs, dst_b, mut index, prior)
-    origin_rows_order(mut slabs, dst_b, ordered)
-    changed
+    let kept_ordered = origin_rows_finish(mut slabs, dst_b, ordered, order)
+    OriginEdgeJoin { changed, ordered: kept_ordered }
 }
 
 priv fn flow_load_origin_cursor(mut cur: StateCursor, slabs: FlowSlabs, block: blood.cfg.BlockId, state_w: u64, fw: u64, w: u64) {
@@ -963,7 +1165,12 @@ priv fn flow_solve_origins(
     let has_slot_narrow = w > 0 && plan.narrow_slot_kill.len() > 0
     let tl = flow_temp_lender_cross_new(ctx.g, ctx.domains, loans, w)
     let has_tl = tl.cand_slots.len() > 0
-    let refs = origin_row_refs(slabs, w)
+    let pool = origin_row_pool(slabs, w)
+    let orig_dirty = if w > 0 { Vec.filled(n, false) } else { [] }
+    let unsorted = if w > 0 { Vec.filled(n, false) } else { [] }
+    // `flow_seed_entry_block` seeds `entry_b` via `flow_join_origins_cursor` (`.Immediate`), so
+    // `entry_b` starts sorted.
+    if w > 0 { orig_dirty[entry_b] = true }
     let out_rows: Vec<OriginOutRow> = []
     let qi: u64 = 0
     while qi < queue.len() {
@@ -971,6 +1178,11 @@ priv fn flow_solve_origins(
         qi += 1
         let b = blood.Ordinal.index(bid)
         queued[b] = false
+        let b_orig_dirty = if w > 0 {
+            let dirty = orig_dirty[b]
+            orig_dirty[b] = false
+            dirty
+        } else { false }
         let a_lo = plan.act_op_off[b].to_u64()
         let a_hi = plan.act_op_off[b + 1].to_u64()
         let e_lo = plan.edge_off[b].to_u64()
@@ -990,8 +1202,18 @@ priv fn flow_solve_origins(
                 }
                 let is_new = !reached[si]
                 reached[si] = true
-                let nso = flow_narrow_slot_off(plan, has_slot_narrow, e_lo + k)
-                if w > 0 && flow_join_origins_copy(mut slabs, b, si, nso, plan.narrow_slot_kill, mut joined, mut refs) { changed = true }
+                // A pass-through block with unchanged entry origins already joined them into every
+                // reached successor on an earlier visit; skip the redundant copy on leaf-only
+                // wakeups while keeping FIFO queue order and vacancy propagation intact.
+                if w > 0 {
+                    if b_orig_dirty || is_new {
+                        let nso = flow_narrow_slot_off(plan, has_slot_narrow, e_lo + k)
+                        let ej = flow_join_origins_copy(mut slabs, b, si, nso, plan.narrow_slot_kill, mut joined, mut pool, .Deferred)
+                        if !ej.ordered { unsorted[si] = true }
+                        if ej.changed { changed = true; orig_dirty[si] = true }
+                    }
+                    if is_new { orig_dirty[si] = true }
+                }
                 if has_elem {
                     let bbase = b * fw
                     for wi in state_w..fw {
@@ -1012,6 +1234,13 @@ priv fn flow_solve_origins(
                 if (changed || is_new) && !queued[si] { queue.push(s); queued[si] = true }
             }
             continue
+        }
+        // Restore ascending `slot` order before loading any active block so `flow_step` (including
+        // sequential `flow_store_paths` commits) sees the exact same `touched` order as before,
+        // while coalescing incoming edge joins and skipping sorts on pass-through blocks.
+        if w > 0 && unsorted[b] {
+            origin_rows_sort(mut slabs, b)
+            unsorted[b] = false
         }
         flow_load_origin_cursor(mut cur, slabs, bid, state_w, fw, w)
         for ai in a_lo..a_hi {
@@ -1061,8 +1290,13 @@ priv fn flow_solve_origins(
             reached[si] = true
             let sbase = si * fw
             let changed = flow_join_state_leaves(plan, has_leaf_narrow, e_lo + k, state_w, cur.leaves, mut slabs.block_leaves, sbase)
-            let nso = flow_narrow_slot_off(plan, has_slot_narrow, e_lo + k)
-            if w > 0 && flow_join_origins_cursor_shared(cross, mut slabs, cur.origins, si, nso, plan.narrow_slot_kill, mut joined, mut refs, mut out_rows) { changed = true }
+            if w > 0 {
+                let nso = flow_narrow_slot_off(plan, has_slot_narrow, e_lo + k)
+                let ej = flow_join_origins_cursor_shared(cross, mut slabs, cur.origins, si, nso, plan.narrow_slot_kill, mut joined, mut pool, mut out_rows, .Deferred)
+                if !ej.ordered { unsorted[si] = true }
+                if ej.changed { changed = true; orig_dirty[si] = true }
+                if is_new { orig_dirty[si] = true }
+            }
             if has_elem {
                 for wi in state_w..fw {
                     let old = slabs.block_leaves[sbase + wi]
@@ -1085,5 +1319,13 @@ priv fn flow_solve_origins(
         }
         if has_tl && tl.has_wake { flow_tl_wake(mut tl, ctx.domains, loans, changed_parents, bid, w, mut queue, mut queued) }
         if tl_used { flow_tl_finish(mut tl, cur.origins, bid, w) }
+    }
+    if w > 0 {
+        for b in 0..n {
+            if unsorted[b] { origin_rows_sort(mut slabs, b) }
+        }
+        if w > 1 && pool.free.len() > 0 {
+            origin_pool_compact(mut slabs, w, mut pool)
+        }
     }
 }

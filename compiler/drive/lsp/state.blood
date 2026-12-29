@@ -18,9 +18,9 @@
 ///   immediately while retaining `snapshots`, `defs`, `defs_by_path`, and `expr_targets` so
 ///   `hover`, `definition`, and `documentSymbol` stay responsive on surrounding lines via
 ///   `blood.lsp.map_unchanged_offset_to_old` and `blood.lsp.map_offset_to_old`.
-///   Transient/infrastructure failures fail closed by returning `LspReply.None` (never publishing
-///   an empty diagnostic batch, and leaving the last-good index untouched on any pre-index failure)
-///   and log a short note to stderr.
+///   Transient/infrastructure failures fail closed by returning `LspReply.ShowMessage` with
+///   `MessageType.Error` (never publishing an empty diagnostic batch, and leaving the last-good
+///   index untouched on any pre-index failure) and log a short note to stderr.
 /// - **Reuse:** shares `resolve_std_store_with`,
 ///   `query_std`, `QueryStd.overlay`, `query_v2_capture_with_overlays`, `qv2_runtime`, `k2_read_open_with`,
 ///   `k2_need`, `k2_take_or_build_dot_index`, `k2_populate_dot_row`, `extract_def_sig_with`,
@@ -93,6 +93,11 @@ priv struct LspBackend {
     /// `cfg.root`, so synthesized URIs for closed files match the editor's workspace paths.
     priv client_root: str = ""
     priv roots_ready: bool = false
+    /// True when `initialize` supplied no root (and `cfg.root` was empty), so the active root
+    /// follows the focused open `file://` document instead of locking to process CWD.
+    priv rootless: bool = false
+    /// Normalized `cfg.db` captured at `initialize` so rootless rebinds re-resolve default/env DBs.
+    priv configured_db: str = ""
     priv encoding: blood.lsp.PositionEncoding = .Utf16
     priv resident: blood.query.ResidentState
     priv scratch_db: Option<str> = .None
@@ -102,6 +107,8 @@ priv struct LspBackend {
     priv std_stamp: str = ""
     priv std_lib: QueryStd = QueryStd { frozen: true }
     priv std_cache: Option<LspStdCache> = .None
+    /// In-memory discovery and file-stat cache reused across refreshes (never written to `--db`).
+    priv stats: StatCacheV3 = StatCacheV3 {}
     priv open_docs: Map<str, blood.lsp.OpenDoc> = Map.new()
     priv uri_by_rel: Map<str, str> = Map.new()
     priv snapshots: blood.lsp.SnapshotStore = blood.lsp.SnapshotStore.new()
@@ -109,6 +116,12 @@ priv struct LspBackend {
     priv open_base_text: std.BTreeMap<str, str> = std.BTreeMap.new()
     /// Source digests (by canonical rel path) of the last successfully indexed generation.
     priv indexed_digests: std.BTreeMap<str, blood_core.ContentDigest> = std.BTreeMap.new()
+    /// Qualified names of workspace definitions that emitted a root-cause diagnostic in the last
+    /// completed check. Still-present closed entries (and open constants when baking is supported)
+    /// are re-checked while an open root is refused, so opening and closing a failing file unfixed
+    /// keeps its diagnostic. Keyed by `DefName` because discarded scratch/overlay imports allocate
+    /// fresh sequential `DefId`s.
+    priv failing_closed: Set<blood_core.DefName> = Set.new()
     priv nav_by_uri: Map<str, LspDocNav> = Map.new()
     priv defs: Vec<LspDefInfo> = []
     priv defs_by_path: Map<str, Vec<u64>> = Map.new()
@@ -134,6 +147,7 @@ priv fn lsp_backend_close(mut be: LspBackend) needs { std.os.Libc } {
     be.std_stamp = ""
     be.std_lib = QueryStd { frozen: true }
     be.std_cache = .None
+    be.stats = StatCacheV3 {}
     if be.scratch_db is .Some(dir) {
         std.os.remove_all(dir) ?? ()
         be.scratch_db = .None
@@ -232,6 +246,7 @@ priv fn lsp_ensure_roots(mut be: LspBackend) needs { std.os.Libc, std.sys.Fs } {
     let abs_raw = lsp_normalize_abs(cwd, be.cfg.root)
     let canon = lsp_resolve_path(abs_raw)
     be.client_root = abs_raw
+    if be.cfg.root != canon { be.stats = StatCacheV3 {} }
     be.cfg.root = canon
     if be.cfg.db.len() > 0u64 {
         be.cfg.db = lsp_normalize_abs(cwd, be.cfg.db)
@@ -384,13 +399,21 @@ priv fn lsp_matches_indexed(be: LspBackend, rel: str, text: str) -> bool {
     blood.query.as_digest(blood.ingest.source_digest(text)) == want
 }
 
+/// Reads a checkout-relative UTF-8 source file (local or mounted external package) through
+/// `read_checkout_text`, returning `.None` for an empty root so an uninitialized session never
+/// reads relative to the current directory.
+priv fn lsp_read_checkout_text(root: str, rel: str) -> Option<str> {
+    if root.len() == 0u64 { return .None }
+    let disk = blood.drive_core.system_disk()
+    provide { std.os.Libc } { read_checkout_text(mut disk, root, rel) }
+}
+
 /// Reads a workspace file from disk only when its digest matches the last indexed generation.
-priv fn lsp_verified_disk_text(be: LspBackend, rel: str) -> Option<str> needs { std.sys.Fs } {
+priv fn lsp_verified_disk_text(be: LspBackend, rel: str) -> Option<str> {
     if blood.drive_core.pkg_external_dir(rel) || !be.indexed_digests.contains(rel) {
         return .None
     }
-    let bytes = (try std.sys.Fs.read(lsp_normalize_abs(be.cfg.root, rel))).ok() ?? return .None
-    let text = (try std.text.from_utf8(bytes)).ok() ?? return .None
+    let text = lsp_read_checkout_text(be.cfg.root, rel) ?? return .None
     if lsp_matches_indexed(be, rel, text) { .Some(text) } else { .None }
 }
 
@@ -409,7 +432,7 @@ priv fn lsp_verified_baseline(
     be: LspBackend,
     rel: str,
     mode: LspBaselineMode,
-) -> Option<(str, Option<blood.lsp.LineIndex>)> needs { std.sys.Fs } {
+) -> Option<(str, Option<blood.lsp.LineIndex>)> {
     if blood.drive_core.pkg_external_dir(rel) { return .None }
     if mode is .Open {
         if be.uri_by_rel.get_view_str(rel) is .Some(snap_uri)
@@ -438,7 +461,7 @@ priv fn lsp_with_file_text_range(
     mut cache: Map<str, Option<(str, blood.lsp.LineIndex)>>,
     source: LspTextSource,
     compute: (str, blood.lsp.LineIndex) -> blood.lsp.Range,
-) -> Option<blood.lsp.Range> needs { std.sys.Fs } {
+) -> Option<blood.lsp.Range> {
     let key = match source {
         .Snapshot => "s:$rel"
         .Live => "l:$rel"
@@ -475,29 +498,7 @@ priv fn lsp_with_file_text_range(
             return .Some(compute(doc.text, doc.index))
         }
     }
-    let bytes: Vec<u8> = if is_external {
-        let .Ok((base, sub)) = provide { std.os.Libc } {
-            ing_external_package_target(be.cfg.root, rel, .None)
-        } else {
-            cache.insert(key, .None)
-            return .None
-        }
-        match provide { std.os.Libc } { checkout_read_under(base, sub, .None) } {
-            .Bytes { bytes: raw } => raw
-            _ => {
-                cache.insert(key, .None)
-                return .None
-            }
-        }
-    } else {
-        let abs = lsp_normalize_abs(be.cfg.root, rel)
-        let .Ok(raw) = (try std.sys.Fs.read(abs)) else {
-            cache.insert(key, .None)
-            return .None
-        }
-        raw
-    }
-    let .Ok(text) = (try std.text.from_utf8(bytes)) else {
+    let .Some(text) = lsp_read_checkout_text(be.cfg.root, rel) else {
         cache.insert(key, .None)
         return .None
     }
@@ -516,7 +517,7 @@ priv fn lsp_cached_snapshot_range(
     rel: str,
     span: blood.lsp.ByteSpan,
     mut cache: Map<str, Option<(str, blood.lsp.LineIndex)>>,
-) -> Option<blood.lsp.Range> needs { std.sys.Fs } {
+) -> Option<blood.lsp.Range> {
     let enc = be.encoding
     lsp_with_file_text_range(be, uri_by_rel, rel, mut cache, .Snapshot) { text, idx =>
         span.to_range(idx, text, enc)

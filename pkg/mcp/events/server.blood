@@ -1,0 +1,397 @@
+/// Sans-I/O server helpers for the MCP Events extension, layered strictly on `mcp.Session` and
+/// `mcp.RawRequest`.
+namespace mcp.events
+
+/// Declarative input to `Catalog.new`.
+pub struct Catalog.Spec {
+    pub events: Vec<EventType> = []
+    /// Optional maximum number of event types returned per `events/list` page. `.Some(0)` fails
+    /// `Catalog.new` with `Error.Kind.InvalidConfig`.
+    pub page_size: Option<u64> = .None
+}
+
+/// Validated, immutable registry of `EventType` descriptors served by `reply_list`.
+pub struct Catalog {
+    priv events: Vec<EventType>
+    priv page_size: Option<u64>
+}
+
+/// Validates and constructs an event `Catalog`.
+///
+/// Rejects `page_size: .Some(0)`, empty or duplicate event names, empty `delivery` lists (or empty
+/// `DeliveryMode.Other` names), and `input_schema` objects lacking top-level `"type": "object"`.
+pub fn Catalog.new(move spec: Catalog.Spec = Catalog.Spec {}) -> Catalog fails { Error } {
+    if spec.page_size is .Some(0) {
+        fail invalid_config("page_size must be greater than 0")
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..spec.events.len() {
+        let et = spec.events[i]
+        if et.name.is_empty() {
+            fail Error { kind: .EmptyName, message: "event type name must not be empty" }
+        }
+        if !seen.insert(et.name.clone()) {
+            fail Error {
+                kind: .DuplicateEvent,
+                message: "duplicate event type '${et.name}'",
+            }
+        }
+        if et.delivery.is_empty() {
+            fail Error {
+                kind: .EmptyDelivery,
+                message: "event type '${et.name}' must declare at least one delivery mode",
+            }
+        }
+        for j in 0..et.delivery.len() {
+            if et.delivery[j] is .Other { name } && name.is_empty() {
+                fail Error {
+                    kind: .EmptyDelivery,
+                    message: "event type '${et.name}' has an empty delivery mode name",
+                }
+            }
+        }
+        let _ = mcp.Schema.parse(et.input_schema.as_str()) catch {
+            err => fail Error {
+                kind: .InvalidSchema,
+                message: "event type '${et.name}' input_schema: ${err.message}",
+            },
+        }
+    }
+    Catalog { events: spec.events, page_size: spec.page_size }
+}
+
+/// Returns the number of registered event types in `c`.
+pub fn Catalog.len(c: Catalog) -> u64 {
+    c.events.len()
+}
+
+/// Reports whether `c` contains no event types.
+pub fn Catalog.is_empty(c: Catalog) -> bool {
+    c.events.is_empty()
+}
+
+/// Returns a cloned `EventType` matching `name`, or `.None` when absent.
+pub fn Catalog.get_cloned(c: Catalog, name: str) -> Option<EventType> {
+    for i in 0..c.events.len() {
+        if c.events[i].name == name {
+            return .Some(c.events[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_common_sub(
+    root: std.json.DocNode,
+    label: str,
+) -> (str, Option<mcp.JsonObject>, Option<str>, Option<u64>) fails { Error } {
+    let name = req_non_empty_str(root, "name", label)?
+    let arguments = opt_object_strict(root, "arguments", label)?
+    let cursor = opt_nullable_str(root, "cursor", label)?
+    let max_age_ms = opt_u64_strict(root, "maxAgeMs", label)?
+    (name, arguments, cursor, max_age_ms)
+}
+
+priv fn parse_request_inner(req: mcp.RawRequest) -> ServerRequest fails { Error } {
+    if req.method == METHOD_LIST {
+        let .Some(params) = req.params else {
+            return .List { cursor: .None }
+        }
+        let doc = parse_root_object(params.as_str(), METHOD_LIST)?
+        let cursor = opt_str_strict(doc.root(), "cursor", METHOD_LIST)?
+        return .List { cursor }
+    }
+    let .Some(params) = req.params else {
+        fail invalid_message("${req.method} missing required params object")
+    }
+    let doc = parse_root_object(params.as_str(), req.method)?
+    let root = doc.root()
+    if req.method == METHOD_POLL {
+        let (name, arguments, cursor, max_age_ms) = parse_common_sub(root, METHOD_POLL)?
+        let max_events = opt_pos_u64(root, "maxEvents", METHOD_POLL)?
+        return .Poll { params: PollParams { name, arguments, cursor, max_age_ms, max_events } }
+    }
+    if req.method == METHOD_STREAM {
+        let (name, arguments, cursor, max_age_ms) = parse_common_sub(root, METHOD_STREAM)?
+        let heartbeat_ms = opt_pos_u64(root, "heartbeatMs", METHOD_STREAM)?
+        return .Stream {
+            params: StreamParams { name, arguments, cursor, max_age_ms, heartbeat_ms },
+        }
+    }
+    if req.method == METHOD_SUBSCRIBE {
+        let (name, arguments, cursor, max_age_ms) = parse_common_sub(root, METHOD_SUBSCRIBE)?
+        let .Some(del_node) = root.get("delivery") else {
+            fail invalid_message("events/subscribe missing required object 'delivery'")
+        }
+        if !del_node.is_object() {
+            fail invalid_message("events/subscribe field 'delivery' must be a JSON object")
+        }
+        let mode = req_str(del_node, "mode", "events/subscribe.delivery")?
+        if mode != "webhook" {
+            fail invalid_message("events/subscribe.delivery.mode must be 'webhook'")
+        }
+        let url = req_non_empty_str(del_node, "url", "events/subscribe.delivery")?
+        if !validate_https_url(url) {
+            fail invalid_message("events/subscribe.delivery.url must be a valid https:// URL")
+        }
+        let secret = req_non_empty_str(del_node, "secret", "events/subscribe.delivery")?
+        validate_webhook_secret(secret)?
+        let ttl: TtlRequest = match root.get("ttlMs") {
+            .None => .ServerDefault,
+            .Some(tn) => {
+                if tn.is_null() {
+                    .NoExpiry
+                } else {
+                    let .Some(ms) = tn.as_u64() else {
+                        fail invalid_message("events/subscribe field 'ttlMs' must be int or null")
+                    }
+                    if ms == 0 {
+                        fail invalid_message("events/subscribe field 'ttlMs' must be at least 1")
+                    }
+                    .Millis { value: ms }
+                }
+            }
+        }
+        return .Subscribe {
+            params: SubscribeParams {
+                name,
+                arguments,
+                delivery: WebhookDelivery { url, secret },
+                cursor,
+                max_age_ms,
+                ttl,
+            },
+        }
+    }
+    let name = req_non_empty_str(root, "name", METHOD_UNSUBSCRIBE)?
+    let arguments = opt_object_strict(root, "arguments", METHOD_UNSUBSCRIBE)?
+    let .Some(del_node) = root.get("delivery") else {
+        fail invalid_message("events/unsubscribe missing required object 'delivery'")
+    }
+    if !del_node.is_object() {
+        fail invalid_message("events/unsubscribe field 'delivery' must be a JSON object")
+    }
+    let url = req_non_empty_str(del_node, "url", "events/unsubscribe.delivery")?
+    if !validate_uri(url) {
+        fail invalid_message("events/unsubscribe.delivery.url must be a valid URI")
+    }
+    .Unsubscribe { params: UnsubscribeParams { name, arguments, url } }
+}
+
+/// Parses a forwarded `mcp.RawRequest` into a `ServerRequest`.
+///
+/// Returns `.None` for methods outside the five SEP-3415 `events/*` methods so callers can chain
+/// multiple extension handlers. Handshake-era requests (missing or non-modern
+/// `req.meta.protocol_version`) return `-32601` (`Method not found`) because SEP-3415 requires
+/// `2026-07-28` or later. Invalid parameters return `.Some(.Err(RpcError))` with `-32602`.
+pub fn parse_request(req: mcp.RawRequest) -> Option<Result<ServerRequest, jsonrpc.RpcError>> {
+    let known = req.method == METHOD_LIST
+        || req.method == METHOD_POLL
+        || req.method == METHOD_STREAM
+        || req.method == METHOD_SUBSCRIBE
+        || req.method == METHOD_UNSUBSCRIBE
+    if !known {
+        return .None
+    }
+    let is_modern = match req.meta.protocol_version {
+        .Some(ver) => ver.era() is .Modern,
+        .None => false,
+    }
+    if !is_modern {
+        return .Some(.Err(jsonrpc.RpcError.method_not_found_name(req.method)))
+    }
+    match try parse_request_inner(req) {
+        .Ok(parsed) => .Some(.Ok(parsed)),
+        .Err(err) => .Some(.Err(jsonrpc.RpcError.invalid_params(err.message))),
+    }
+}
+
+priv fn parse_list_cursor(raw: str, total: u64) -> Option<u64> {
+    if raw.len() < 3 || raw.byte(0) != 'e' || raw.byte(1) != ':' {
+        return .None
+    }
+    if raw.byte(2) == '0' {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 2..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if acc > (std.u64.MAX - digit) / 10 { return .None }
+        acc = acc * 10 + digit
+    }
+    if acc == 0 || acc >= total { return .None }
+    .Some(acc)
+}
+
+/// Replies to a pending `events/list` request from `catalog`, paginating when `catalog` was built
+/// with `page_size`.
+///
+/// Emits a `ListEventsResult` (`PaginatedResult`, not `CacheableResult`, matching the SEP-3415
+/// Beta schema). Invalid cursors are answered with JSON-RPC `-32602` (`invalid cursor`).
+pub fn reply_list(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    catalog: Catalog,
+    cursor: Option<str> = .None,
+) -> mcp.ReplyStatus fails { Error } {
+    let total = catalog.events.len()
+    let (start, end, next_cursor): (u64, u64, Option<str>) = match catalog.page_size {
+        .Some(page_size) => {
+            let s: u64 = match cursor {
+                .None => 0,
+                .Some(raw) => match parse_list_cursor(raw, total) {
+                    .Some(off) => off,
+                    .None => {
+                        return session.reply_error(
+                            id,
+                            jsonrpc.RpcError.invalid_params("invalid cursor"),
+                        )
+                    }
+                },
+            }
+            let rem = total - s
+            let count = std.num.min<u64>(rem, page_size)
+            let e = s + count
+            let next: Option<str> = if e < total { .Some("e:$e") } else { .None }
+            (s, e, next)
+        }
+        .None => {
+            if cursor is .Some(_) {
+                return session.reply_error(id, jsonrpc.RpcError.invalid_params("invalid cursor"))
+            }
+            (0, total, .None)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"events\":[")
+    for i in start..end {
+        if i > start { out.push_byte(',') }
+        push_event_type(mut out, catalog.events[i])
+    }
+    out.push_byte(']')
+    if next_cursor is .Some(nc) {
+        out.push_str(",\"nextCursor\":")
+        std.json.push_str(mut out, nc)
+    }
+    out.push_byte('}')
+    let obj = finish_object(move out)?
+    session.reply_raw(id, move obj)
+}
+
+/// Replies to a pending `events/poll` request with `result`.
+pub fn reply_poll(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    result: PollResult,
+) -> mcp.ReplyStatus fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"events\":[")
+    for i in 0..result.events.len() {
+        if i > 0 { out.push_byte(',') }
+        push_occurrence(mut out, result.events[i], false, .None)
+    }
+    out.push_str("],\"cursor\":")
+    push_nullable_str(mut out, result.cursor)
+    out.push_str(",\"truncated\":")
+    push_bool(mut out, result.truncated)
+    out.push_str(",\"hasMore\":")
+    push_bool(mut out, result.has_more)
+    out.push_str(",\"nextPollMs\":")
+    out.push_u64(result.next_poll_ms)
+    if result.meta is .Some(meta) {
+        out.push_str(",\"_meta\":")
+        out.push_bytes(meta.as_bytes())
+    }
+    out.push_byte('}')
+    let obj = finish_object(move out)?
+    session.reply_raw(id, move obj)
+}
+
+/// Replies to a pending `events/subscribe` request with `result`.
+pub fn reply_subscribe(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    result: SubscribeResult,
+) -> mcp.ReplyStatus fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, result.id)
+    out.push_str(",\"refreshBefore\":")
+    push_nullable_str(mut out, result.refresh_before)
+    out.push_str(",\"cursor\":")
+    push_nullable_str(mut out, result.cursor)
+    out.push_str(",\"truncated\":")
+    push_bool(mut out, result.truncated)
+    if result.delivery_status is .Some(ds) {
+        out.push_str(",\"deliveryStatus\":{\"active\":")
+        push_bool(mut out, ds.active)
+        if ds.last_delivery_at is .Some(ts) {
+            out.push_str(",\"lastDeliveryAt\":")
+            std.json.push_str(mut out, ts)
+        }
+        out.push_str(",\"lastError\":")
+        match ds.last_error {
+            .Some(cat) => std.json.push_str(mut out, cat.to_str()),
+            .None => out.push_str("null"),
+        }
+        if ds.failed_since is .Some(fs) {
+            out.push_str(",\"failedSince\":")
+            std.json.push_str(mut out, fs)
+        }
+        if ds.throttled is .Some(th) {
+            out.push_str(",\"throttled\":")
+            push_bool(mut out, th)
+        }
+        if ds.retry_after_ms is .Some(ra) {
+            out.push_str(",\"retryAfterMs\":")
+            out.push_u64(ra)
+        }
+        out.push_byte('}')
+    }
+    if result.meta is .Some(meta) {
+        out.push_str(",\"_meta\":")
+        out.push_bytes(meta.as_bytes())
+    }
+    out.push_byte('}')
+    let obj = finish_object(move out)?
+    session.reply_raw(id, move obj)
+}
+
+/// Replies to a pending `events/unsubscribe` request with an empty `Result`.
+pub fn reply_unsubscribe(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+) -> mcp.ReplyStatus fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{}")
+    let obj = finish_object(move out)?
+    session.reply_raw(id, move obj)
+}
+
+/// Sends the empty final `StreamEventsResult` frame closing a pending `events/stream` request.
+pub fn reply_stream_end(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    subscription_id: SubscriptionId,
+) -> mcp.ReplyStatus fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"_meta\":")
+    push_stream_meta(mut out, subscription_id, .None)
+    out.push_byte('}')
+    let obj = finish_object(move out)?
+    session.reply_raw(id, move obj)
+}
+
+/// Emits a `notifications/events/*` message scoped to an active `events/stream` (or
+/// `subscriptions/listen` for `ListChanged`) call via `mcp.Session.notify_call`, automatically
+/// respecting `Session.Config` outbound queue bounds.
+///
+/// Returns `false` if `msg` is invalid (such as `heartbeat_ms == 0` or invalid `error.data`),
+/// `call` is no longer in flight, or the outbound queue dropped the notification.
+pub fn emit_stream(mut session: mcp.Session, call: mcp.CallId, msg: StreamMessage) -> bool {
+    let .Ok((method, params)) = try encode_stream_message(msg) else {
+        return false
+    }
+    session.notify_call(call, method, params)
+}

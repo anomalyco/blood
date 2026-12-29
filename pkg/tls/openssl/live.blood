@@ -8,7 +8,19 @@ priv const MAX_ALPN_PROTO_LEN: u64 = 255
 priv const MAX_ALPN_WIRE_LEN: u64 = 0xfffd
 priv const INITIAL_CERT_BUF: u64 = 2048
 priv const RECORD_OVERHEAD: u64 = tls.RECORD_HEADER_LEN + 1 + tls.AEAD_TAG_LEN
+priv const MAX_IDLE_RECORDS: u64 = 32
+priv const KEY_UPDATE_RECORD_LEN: u64 = RECORD_OVERHEAD + 5
+priv const MAX_QUEUED_KEY_UPDATE_BYTES: u64 = MAX_IDLE_RECORDS * KEY_UPDATE_RECORD_LEN
 priv const NANOS_PER_SEC: i64 = 1_000_000_000
+
+/// Trailing 16-byte public AEAD tag of the last `KeyUpdate` appended to `tx`, the `tx` length it
+/// ended at, and the trailing byte count of that undrained `KeyUpdate` run.
+@derive(Copy, Eq)
+priv struct KeyUpdateTail {
+    priv tx_len: u64,
+    priv run_bytes: u64,
+    priv tag: [u8; 16],
+}
 
 @derive(Copy)
 priv enum FailureKind {
@@ -18,7 +30,12 @@ priv enum FailureKind {
 
 priv enum ConnSlot {
     Handshaking { handle: ConnHandle, roots: Option<std.sync.Shared<tls.TrustStore>> },
-    Open { handle: ConnHandle, peer_closed: bool, has_pending: bool },
+    Open {
+        handle: ConnHandle,
+        peer_closed: bool,
+        has_pending: bool,
+        key_update_tail: Option<KeyUpdateTail>,
+    },
     Leased,
     Closing,
     Failed { kind: FailureKind },
@@ -126,12 +143,6 @@ priv fn decode_error(raw: RawError, fallback: tls.Phase) -> tls.Error {
     internal_error(at)
 }
 
-priv fn decode_group(code: u16) -> Option<tls.Group> {
-    if tls.Group.from_code(code) is .Some(group) { return .Some(group) }
-    if code == tls.Group.Secp384r1.code() { return .Some(.Secp384r1) }
-    .None
-}
-
 priv fn floor_unix_seconds(now: std.time.Timestamp) -> i64 {
     let whole = now.ns / NANOS_PER_SEC
     if now.ns % NANOS_PER_SEC < 0 { whole - 1 } else { whole }
@@ -143,8 +154,15 @@ priv fn release_roots(move roots: Option<std.sync.Shared<tls.TrustStore>>) {
     }
 }
 
-priv fn open_ctx() -> Option<CtxHandle> needs { Sys } {
-    Sys.ctx_new()
+/// Non-`Copy` owner for `Live`'s immutable per-`provide` context handle. Keep non-`Copy` so
+/// `fork` borrows it rather than copying past `provide`, and never call `.clone()` (which would
+/// duplicate the native handle without acquiring a reference).
+priv struct OwnedCtx {
+    priv handle: Option<CtxHandle>,
+}
+
+priv fn open_ctx() -> OwnedCtx needs { Sys } {
+    OwnedCtx { handle: Sys.ctx_new() }
 }
 
 priv fn new_state() -> std.sync.Mutex<std.SlotMap<ConnSlot>> {
@@ -174,14 +192,15 @@ priv fn dispose_slot(move slot: ConnSlot) needs { Sys } {
 }
 
 priv fn shutdown_state(
-    ctx: Option<CtxHandle>,
+    move ctx: OwnedCtx,
     move state: std.sync.Mutex<std.SlotMap<ConnSlot>>,
 ) needs { Sys } {
     let map = std.sync.Mutex.into_inner<std.SlotMap<ConnSlot>>(move state)
     for slot in move map.into_values() {
         dispose_slot(move slot)
     }
-    if ctx is .Some(raw_ctx) {
+    let OwnedCtx { handle } = move ctx
+    if handle is .Some(raw_ctx) {
         Sys.ctx_free(raw_ctx)
     }
 }
@@ -277,10 +296,15 @@ priv fn claim_open(
     state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
-) -> (std.SlotMap.Key<ConnSlot>, ConnHandle, bool, bool) needs { Sys } fails { tls.Error } {
+) -> (std.SlotMap.Key<ConnSlot>, ConnHandle, bool, bool, Option<KeyUpdateTail>)
+    needs { Sys }
+    fails { tls.Error }
+{
     let (key, entry) = claim_slot(state, issuer, c, .Connected)?
     match move entry {
-        .Open { handle, peer_closed, has_pending } => (key, handle, peer_closed, has_pending)
+        .Open { handle, peer_closed, has_pending, key_update_tail } => {
+            (key, handle, peer_closed, has_pending, key_update_tail)
+        }
         .Handshaking { handle, roots } => {
             finish_slot(state, key, .Handshaking { handle, roots })
             fail internal_error(.ClientHello)
@@ -407,6 +431,45 @@ priv fn checked_seal_spare(head_len: u64, body_len: u64, tx_len: u64) -> Option<
     .Some(need)
 }
 
+priv fn record_key_update_tail(tx: [u8], run_bytes: u64) -> Option<KeyUpdateTail> {
+    let n = tx.len()
+    if n < 16 { return .None }
+    let tag: [u8; 16] = [0; 16]
+    let start = n - 16
+    for i in 0..16u64 { tag[i] = tx[start + i] }
+    .Some(KeyUpdateTail { tx_len: n, run_bytes: std.num.min(run_bytes, n), tag })
+}
+
+/// Reconciles a saved `KeyUpdate` tail marker with the caller's current `tx`, tightening across
+/// partial prefix drains and clearing on full drain, growth, or replacement.
+priv fn sync_key_update_tail(tail: Option<KeyUpdateTail>, tx: [u8]) -> Option<KeyUpdateTail> {
+    let .Some(saved) = tail else { return .None }
+    let n = tx.len()
+    if n == 0 || n > saved.tx_len { return .None }
+    let check = std.num.min(n, 16)
+    if !std.bytes.eq(tx[n - check..n], saved.tag[16 - check..16]) { return .None }
+    .Some(KeyUpdateTail { tx_len: n, run_bytes: std.num.min(saved.run_bytes, n), tag: saved.tag })
+}
+
+priv fn key_update_run_bytes(tail: Option<KeyUpdateTail>) -> u64 {
+    match tail { .Some(saved) => saved.run_bytes, .None => 0 }
+}
+
+priv fn queued_key_update_fits(run_bytes: u64, added: u64) -> bool {
+    run_bytes <= MAX_QUEUED_KEY_UPDATE_BYTES && added <= MAX_QUEUED_KEY_UPDATE_BYTES - run_bytes
+}
+
+priv fn advance_key_update_tail(
+    cur: Option<KeyUpdateTail>,
+    appended: u64,
+    tx: [u8],
+) -> Option<KeyUpdateTail> {
+    if appended == 0 { return cur }
+    let prev_run = key_update_run_bytes(cur)
+    let next_run = prev_run + std.num.min(appended, MAX_QUEUED_KEY_UPDATE_BYTES - prev_run)
+    record_key_update_tail(tx, next_run)
+}
+
 /// Drains all buffered outbound ciphertext from the C memory BIO into `tx`.
 priv fn drain_tx(handle: ConnHandle, initial_pending: u64, mut tx: Vec<u8>) -> bool needs { Sys } {
     let pending = initial_pending
@@ -491,7 +554,7 @@ priv fn build_peer_info(out: RawStepOut, alpn_buf: [u8]) -> tls.PeerInfo fails {
     let .Some(suite) = tls.CipherSuite.from_code(out.suite_code) else {
         fail .Protocol { rule: .IllegalParameter, at: .ServerHello }
     }
-    let .Some(group) = decode_group(out.group_code) else {
+    let .Some(group) = tls.Group.from_code(out.group_code) else {
         fail .Protocol { rule: .IllegalParameter, at: .ServerHello }
     }
     let .Some(scheme) = tls.SigScheme.from_code(out.scheme_code) else {
@@ -524,7 +587,7 @@ priv fn build_peer_info(out: RawStepOut, alpn_buf: [u8]) -> tls.PeerInfo fails {
 }
 
 priv fn start_client(
-    ctx: Option<CtxHandle>,
+    ctx: OwnedCtx,
     state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
     issuer: tls.Conn.Issuer,
     server_name: tls.ServerName,
@@ -533,7 +596,7 @@ priv fn start_client(
     sig_schemes: [tls.SigScheme],
     now: std.time.Timestamp,
 ) -> tls.Conn needs { Sys } fails { tls.Error } {
-    let .Some(raw_ctx) = ctx else { fail internal_error(.ClientHello) }
+    let .Some(raw_ctx) = ctx.handle else { fail internal_error(.ClientHello) }
     let (name_kind, name_bytes) = encode_server_name(server_name)?
     let alpn_wire = encode_alpn_wire(alpn)?
     let sig_codes = encode_sig_codes(sig_schemes)?
@@ -693,7 +756,13 @@ priv fn step_handshake(
                     retire_slot(state, key, handle, .Handshake)
                     fail internal_error(.Finished)
                 }
-                finish_slot(state, key, .Open { handle, peer_closed: false, has_pending: false })
+                let opened = ConnSlot.Open {
+                    handle,
+                    peer_closed: false,
+                    has_pending: false,
+                    key_update_tail: .None,
+                }
+                finish_slot(state, key, move opened)
                 return .Established { peer }
             }
             release_roots(move roots)
@@ -701,8 +770,8 @@ priv fn step_handshake(
             retire_slot(state, key, handle, .Handshake)
             fail decode_error(err, .ClientHello)
         }
-        .Open { handle, peer_closed, has_pending } => {
-            finish_slot(state, key, .Open { handle, peer_closed, has_pending })
+        .Open { handle, peer_closed, has_pending, key_update_tail } => {
+            finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail })
             fail internal_error(.Connected)
         }
         .Leased | .Closing | .Failed { .. } => fail internal_error(.ClientHello)
@@ -717,9 +786,16 @@ priv fn open_one_record(
     mut plain: Vec<u8>,
     mut tx: Vec<u8>,
 ) -> tls.Opened needs { Sys } fails { tls.Error } {
-    let (key, handle, peer_closed, has_pending) = claim_open(state, issuer, c)?
+    let (key, handle, peer_closed, has_pending, saved_tail) = claim_open(state, issuer, c)?
+    let cur_tail = sync_key_update_tail(saved_tail, tx.view_of())
     if peer_closed && !has_pending {
-        finish_slot(state, key, .Open { handle, peer_closed: true, has_pending: false })
+        let keep = ConnSlot.Open {
+            handle,
+            peer_closed: true,
+            has_pending: false,
+            key_update_tail: cur_tail,
+        }
+        finish_slot(state, key, move keep)
         return .PeerClosed
     }
     let (feed_len, read_cap, bad_rule): (u64, u64, Option<tls.Rule>) = if has_pending {
@@ -727,7 +803,13 @@ priv fn open_one_record(
     } else {
         match (try tls.record_frame(rx.view_of())) {
             .Ok(.Partial) => {
-                finish_slot(state, key, .Open { handle, peer_closed, has_pending: false })
+                let keep = ConnSlot.Open {
+                    handle,
+                    peer_closed,
+                    has_pending: false,
+                    key_update_tail: cur_tail,
+                }
+                finish_slot(state, key, move keep)
                 return .NeedMore
             }
             .Ok(.Whole { len, .. }) => (
@@ -739,7 +821,8 @@ priv fn open_one_record(
         }
     }
     if read_cap > std.u64.MAX - plain.len() {
-        finish_slot(state, key, .Open { handle, peer_closed, has_pending })
+        let keep = ConnSlot.Open { handle, peer_closed, has_pending, key_update_tail: cur_tail }
+        finish_slot(state, key, move keep)
         fail internal_error(.Connected)
     }
     let start = plain.len()
@@ -761,8 +844,8 @@ priv fn open_one_record(
     plain.truncate_zeroize(start + kept)
     let consumed_ok = out.consumed <= feed_len
     if consumed_ok { rx.consume(out.consumed) }
-    let drained = drain_tx(handle, out.tx_pending, mut tx)
     if bad_rule is .Some(rule) {
+        let _ = drain_tx(handle, out.tx_pending, mut tx)
         retire_slot(state, key, handle, .Session)
         if rc < 0 { fail decode_error(err, .Connected) }
         fail .Protocol { rule, at: .Connected }
@@ -780,8 +863,24 @@ priv fn open_one_record(
     } else {
         .None
     }
+    let prev_run = key_update_run_bytes(cur_tail)
+    // On a TLS 1.3 client without post-handshake auth, wbio starts empty and any output on a
+    // successful open_record is a KeyUpdate(update_not_requested) reply.
+    if opened is .Some(_) && consumed_ok && !queued_key_update_fits(prev_run, out.tx_pending) {
+        plain.truncate_zeroize(start)
+        retire_slot(state, key, handle, .Session)
+        fail .Protocol { rule: .UnexpectedMessage, at: .Connected }
+    }
+    let tx_before = tx.len()
+    let drained = drain_tx(handle, out.tx_pending, mut tx)
     if opened is .Some(what) && drained && consumed_ok {
-        let next = ConnSlot.Open { handle, peer_closed: next_closed, has_pending: next_pending }
+        let next_tail = advance_key_update_tail(cur_tail, tx.len() - tx_before, tx.view_of())
+        let next = ConnSlot.Open {
+            handle,
+            peer_closed: next_closed,
+            has_pending: next_pending,
+            key_update_tail: next_tail,
+        }
         finish_slot(state, key, move next)
         return what
     }
@@ -799,13 +898,13 @@ priv fn seal_chunks(
     body: [u8],
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
-    let (key, handle, peer_closed, has_pending) = claim_open(state, issuer, c)?
+    let (key, handle, peer_closed, has_pending, key_update_tail) = claim_open(state, issuer, c)?
     if head.is_empty() && body.is_empty() {
-        finish_slot(state, key, .Open { handle, peer_closed, has_pending })
+        finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail })
         return
     }
     let .Some(need) = checked_seal_spare(head.len(), body.len(), tx.len()) else {
-        finish_slot(state, key, .Open { handle, peer_closed, has_pending })
+        finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail })
         fail internal_error(.Connected)
     }
     tx.reserve_u8(need)
@@ -814,7 +913,7 @@ priv fn seal_chunks(
     let rc = Sys.conn_seal_pair(handle, head, body, mut tx_pending, mut err)
     let drained = drain_tx(handle, tx_pending, mut tx)
     if rc == STATUS_OK && drained {
-        finish_slot(state, key, .Open { handle, peer_closed, has_pending })
+        finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail: .None })
         return
     }
     retire_slot(state, key, handle, .Session)
@@ -829,14 +928,30 @@ priv fn rotate_keys(
     request: tls.UpdateRequest,
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
-    let (key, handle, peer_closed, has_pending) = claim_open(state, issuer, c)?
+    let (key, handle, peer_closed, has_pending, saved_tail) = claim_open(state, issuer, c)?
+    let cur_tail = sync_key_update_tail(saved_tail, tx.view_of())
+    let prev_run = key_update_run_bytes(cur_tail)
+    if !queued_key_update_fits(prev_run, KEY_UPDATE_RECORD_LEN) {
+        // Refuse before rotating OpenSSL's write key so the caller can drain tx and retry.
+        let keep = ConnSlot.Open { handle, peer_closed, has_pending, key_update_tail: cur_tail }
+        finish_slot(state, key, move keep)
+        fail internal_error(.Connected)
+    }
     let req_code: u32 = match request { .NotRequested => 0, .Requested => 1 }
     let tx_pending: u64 = 0
     let err = empty_error()
     let rc = Sys.conn_update_keys(handle, req_code, mut tx_pending, mut err)
+    if rc == STATUS_OK && !queued_key_update_fits(prev_run, tx_pending) {
+        // OpenSSL already rotated the write key; retire without draining so keys cannot desync.
+        retire_slot(state, key, handle, .Session)
+        fail internal_error(.Connected)
+    }
+    let tx_before = tx.len()
     let drained = drain_tx(handle, tx_pending, mut tx)
     if rc == STATUS_OK && drained {
-        finish_slot(state, key, .Open { handle, peer_closed, has_pending })
+        let next_tail = advance_key_update_tail(cur_tail, tx.len() - tx_before, tx.view_of())
+        let next = ConnSlot.Open { handle, peer_closed, has_pending, key_update_tail: next_tail }
+        finish_slot(state, key, move next)
         return
     }
     retire_slot(state, key, handle, .Session)
@@ -942,9 +1057,9 @@ priv fn close_now(
 /// Unlike `tls.Unaudited`, AEAD keys are not rotated automatically at `2^23` records.
 pub layer Live: tls.Tls needs { Sys } {
     let issuer: tls.Conn.Issuer = tls.Conn.Issuer.next()
-    let ctx: Option<CtxHandle> = open_ctx()
+    let ctx: OwnedCtx = open_ctx()
     let state: std.sync.Mutex<std.SlotMap<ConnSlot>> = new_state()
-    defer shutdown_state(ctx, move state)
+    defer shutdown_state(move ctx, move state)
 
     fn open_client(
         server_name: tls.ServerName,
@@ -955,6 +1070,20 @@ pub layer Live: tls.Tls needs { Sys } {
         now: std.time.Timestamp,
     ) -> tls.Conn fails { tls.Error } {
         start_client(ctx, state, issuer, server_name, roots, alpn, sig_schemes, now)?
+    }
+
+    // Client-only backend (being replaced by tls.awslc in #12067): fail closed on server ops.
+    fn open_server(move config: tls.ServerConfig) -> tls.Server fails { tls.Error, tls.ServerConfigError } {
+        config.wipe()
+        fail tls.Error.Disabled
+    }
+
+    fn accept(_server: tls.Server, _seed: [u8; 32]) -> tls.Conn fails { tls.Error } {
+        fail tls.Error.Disabled
+    }
+
+    fn close_server(move server: tls.Server) {
+        tls.Server.abandon(move server)
     }
 
     fn step(c: tls.Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> tls.Step fails { tls.Error } {

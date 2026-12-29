@@ -42,6 +42,8 @@ priv enum CutoffStep {
 priv struct PriorOutputs {
     providers: Set<blood_core.Product> = Set.new()
     seen: Map<blood_core.OutputKey, blood_core.Presence> = Map.new()
+    inputs: Vec<blood_core.InputKey> = []
+    outputs: Vec<blood_core.OutputKey> = []
 }
 
 /// Output-supply guard passed into `attempt_task` while evaluating one
@@ -172,26 +174,44 @@ priv fn pick_cutoff_minimum(
 
 priv fn collect_prior_outputs(
     mut cache: Cache,
-    wave: Wave,
+    mut wave: Wave,
     product: blood_core.Product,
     todo_set: Set<blood_core.Product>,
 ) -> Option<PriorOutputs> needs { std.sys.Fs } fails { CacheFault } {
     let probe = blood_core.Probe { product, domain: wave.domains.at(product.phase) }
     let .Some((at, si)) = read_memo_slot(mut cache, probe)? else { return .None }
     let read_len = cache.rows[at].memos[si].reads.len()
+    let seed_obs = may_compact_memos(cache, wave)
     let out = PriorOutputs {}
     for k in 0..read_len {
         let ref = cache.rows[at].memos[si].reads[k]
         if ref != 0 && ref == cache.library { continue }
-        match cache.ordinals.observation(ref)? {
+        let .Some(.Observation { node, foreign }) = cache.ordinals.resolve(ref)? else {
+            fail CacheFault.Damaged
+        }
+        match node {
             .Library(_) => return .None
-            .Input(_) => ()
+            .Input(k) => {
+                let removed = k.subject is .Member(id) && wave.removed.contains(id)
+                if seed_obs && !removed {
+                    seed_prior_input_obs(mut cache, mut wave.obs, k, foreign, ref)?
+                }
+                if prior_input_admissible(k.kind) || k.kind is .Environment {
+                    out.inputs.push(k)
+                }
+            }
             .Output { task, facet, seen } => {
                 let dep = task_product(mut cache, task.to_u64())?
                 if dep == product || todo_set.contains(dep) { return .None }
                 if wave.affected.contains(dep) && !wave.computed.contains(dep) { return .None }
+                let key = output_key(dep, facet)
+                let removed = dep.subject is .Member(id) && wave.removed.contains(id)
+                if seed_obs && !removed {
+                    seed_prior_output_obs(mut cache, mut wave.obs, key, task, foreign, seen, ref)?
+                }
                 let _ = out.providers.insert(dep)
-                out.seen.insert(output_key(dep, facet), seen)
+                if !out.seen.contains(key) { out.outputs.push(key) }
+                out.seen.insert(key, seen)
             }
         }
     }
@@ -274,6 +294,89 @@ priv fn cutoff_serve_output(
     .Settled
 }
 
+/// Batch-admit prior store inputs (and absent `.Environment` keys with no disk
+/// I/O) into `r` (or `wave.memo.inputs` for sealed bindings and candidates)
+/// before a cutoff candidate's first pass. Strictly
+/// advisory: stops on the first failure so any real fault surfaces only if and
+/// when the producer actually demands that key.
+priv fn cutoff_pre_admit_inputs(
+    mut owner: blood.store_v2.Session,
+    mut wave: Wave,
+    mut r: WaveRecorder,
+    fence: blood_core.PublishFence,
+    inputs: [blood_core.InputKey],
+) needs { std.sys.Fs } {
+    if inputs.len() == 0 || owner.view().fence() != fence { return }
+    let memo_fresh = wave_memo_inputs_fresh(wave, fence)
+    let need: Vec<blood_core.InputKey> = Vec.with_capacity(inputs.len())
+    let cold: Vec<blood_core.InputKey> = []
+    let seen = Set.new<blood_core.InputKey>()
+    for key in inputs {
+        if !seen.insert(key) || r.inputs.contains(key) { continue }
+        if key.kind is .Environment && wave.parameters.contains(key) { continue }
+        if memo_fresh && key.kind is .Binding | .Candidates && wave.memo.inputs.contains(key) {
+            continue
+        }
+        need.push(key)
+        if input_needs_admit(wave, r, fence, key) && cold.len() < LINK_PREADMIT_INPUT_LIMIT {
+            cold.push(key)
+        }
+    }
+    if need.len() == 0 { return }
+    let stop_key: Option<blood_core.InputKey> =
+        match pre_admit_input_keys(mut owner, fence, cold.view_of()) {
+            .Some((fk, _)) => .Some(fk)
+            .None => .None
+        }
+    let rd = blood.store_v2.Session.ReadScope.new()
+    defer blood.store_v2.Session.ReadScope.close(move rd)
+    for key in need {
+        if stop_key is .Some(fk) && fk == key { break }
+        if (try admit_input_in(mut owner, mut rd, fence, mut wave, mut r, key)).is_err() {
+            break
+        }
+    }
+}
+
+/// Pre-populate `r` with a unique-minimum candidate's prior store inputs and
+/// still-valid prior outputs before its first pass. Prior outputs that return
+/// `.Bail` are skipped because the edited body may have dropped them.
+/// `CacheFault` propagates so `engine` retries cold, matching
+/// `pre_admit_prior_reads`. Nothing enters `r.reads` until `Stage.produce`
+/// actually observes it.
+priv fn cutoff_pre_admit(
+    mut cache: Cache,
+    mut owner: blood.store_v2.Session,
+    mut wave: Wave,
+    mut r: WaveRecorder,
+    fence: blood_core.PublishFence,
+    scope: CutoffScope,
+) needs { std.sys.Fs } fails { QueryFault } {
+    if r.outputs.len() == 0 && wave.cutoff_saved.len() != 0 {
+        r.outputs = std.mem.replace<Map<blood_core.OutputKey, Option<blood_core.Answer>>>(
+            mut wave.cutoff_saved, Map.new(),
+        )
+    }
+    cutoff_pre_admit_inputs(mut owner, mut wave, mut r, fence, scope.prior.inputs.view_of())
+    if scope.prior.outputs.len() == 0 { return }
+    let keys: Vec<blood_core.OutputKey> = Vec.with_capacity(scope.prior.outputs.len())
+    for key in scope.prior.outputs.view_of() {
+        let dep = key.provider
+        if !(dep.phase is .Contract | .Check | .Access) { continue }
+        if wave.affected.contains(dep) || wave.computed.contains(dep) { continue }
+        if r.outputs.contains(key) { continue }
+        keys.push(key)
+    }
+    if keys.len() == 0 { return }
+    prefetch_link_outputs(mut cache, wave, keys.view_of())
+    try {
+        for key in keys.view_of() {
+            if r.outputs.contains(key) { continue }
+            let _ = cutoff_serve_output(mut cache, mut wave, mut r, scope, key)?
+        }
+    } catch { fault => fail QueryFault.Cache(fault) }
+}
+
 priv fn settle_cutoff_task<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     mut cache: Cache,
     mut owner: blood.store_v2.Session,
@@ -284,7 +387,7 @@ priv fn settle_cutoff_task<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     mut todo_set: Set<blood_core.Product>,
     idx: u64,
 ) -> CutoffStep needs { std.sys.Fs } fails { QueryFault } {
-    let maybe_prior = try { collect_prior_outputs(mut cache, wave, product, todo_set)? }
+    let maybe_prior = try { collect_prior_outputs(mut cache, mut wave, product, todo_set)? }
         catch { fault => fail QueryFault.Cache(fault) }
     let .Some(prior) = move maybe_prior else { return .Bail }
 
@@ -306,7 +409,15 @@ priv fn settle_cutoff_task<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     }
     // Keep `producers` and `retries` counted on bail so they match `passes`,
     // `rerun`, and `producer_ns` recorded inside `attempt_task`.
-    let .Some((r, outputs)) = move outcome else { return .Bail }
+    let .Some((r, outputs)) = move outcome else {
+        if move state.paused is .Some(PausedRecorder { recorder, .. }) {
+            wave.cutoff_saved = move recorder.outputs
+        }
+        return .Bail
+    }
+    wave.cutoff_saved = std.mem.replace<Map<blood_core.OutputKey, Option<blood_core.Answer>>>(
+        mut r.outputs, Map.new(),
+    )
     if r.blocked is .Some(_) || r.gap is .Some(_) || r.peers.len() != 0 ||
         outputs_refused(outputs.view_of())
     {
@@ -361,7 +472,7 @@ priv fn settle_selection_cutoff<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     let todo_set = Set.new<blood_core.Product>()
     try {
         for key in wave.changed.items_view() {
-            readers_into(mut cache, .Input(key), mut scan, mut direct)?
+            mark_site_readers(mut cache, mut wave, .Input(key), mut scan, mut direct)?
         }
         for word in direct {
             let p = task_product(mut cache, word)?

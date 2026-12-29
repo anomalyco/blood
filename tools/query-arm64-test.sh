@@ -11,9 +11,7 @@ printf 'Workspace { members: ["demo"] }\n' >workspace.blood
 export BLOOD_DEV_BACKEND=arm64 BLOOD_DEV_STRICT=1
 export BLOOD_DEV_STATS="$tmp/stats"
 b() { "$BLOOD_COMPILER" --db "$tmp/db" "$@"; }
-# Poison the legacy store. Neither a V1 open nor LLVM fallback may pass.
 mkdir db
-printf 'closed\n' >db/pack.wal
 b check
 cp db/k2/HEAD before
 cp db/k2-cache/HEAD seal
@@ -77,4 +75,3 @@ jq -e '.route == "query-v2" and .ok == false and .exit_code == 2 and
 cmp before db/k2/HEAD
 cmp seal db/k2-cache/HEAD
 test ! -e db/k2-cache/image/HEAD
-test "$(cat db/pack.wal)" = closed

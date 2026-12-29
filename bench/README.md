@@ -7,7 +7,7 @@ Declarative benchmark registry and unified `blood-dev bench-run` runner for Bloo
 - `bench/manifest.json` — schema 1 registry of every benchmark suite (`active` and `planned`), its target path, thread policy, rivals, corpus ID, fairness environment, parity mode, regression gates, and metrics.
 - `blood-dev bench-run` (`apps/bdev/bench/run/`) — runner that lists, validates, executes active suites, writes a single schema 1 JSON report, and compares reports against a baseline.
 - `blood-dev bench-validate` (`apps/bdev/bench/validate.blood`) — schema and invariant checker for `bench/manifest.json`.
-- `apps/bdev/bench/run/run_tests.blood` and `apps/bdev/bench/cli/suite_tests.blood` — unit tests for `bench-run` and `bench-cli-suite`; `bench/tests/manifest_test.sh` — self-tests for the remaining `bsqlite` and `blood-test` shell harnesses.
+- `apps/bdev/bench/**/*_tests.blood` - unit tests for the `blood-dev bench-*` commands (`bench-validate`, `bench-run`, `bench-bsqlite`, `bench-cli-suite`, `bench-io-uring`, and `bench-tui-stack`); `bench/tests/manifest_test.sh` - self-tests for the remaining shell harness, `bench/blood-test/run.sh`.
 
 ## Usage
 
@@ -47,7 +47,7 @@ blood-dev bench-run --compare baseline.json candidate.json --fail-on-regression
 ## Relationship to underlying harnesses
 
 - `cli-suite` (`cli-bgrep`, `cli-bfd`, `cli-bjq`, `cli-bawk`, `cli-bdiff`, `cli-bwc`, `bsed`, `bsort`, `bdu`, `bhash`): delegates to `blood-dev bench-cli-suite --tool <name> --runs <N>` with `BENCH_BIN` isolated to a per-run temporary directory (unless `BENCH_BIN` is set explicitly) so edits and `--blood` overrides never reuse stale binaries, and folds its full schema 1 JSON payload into `suites[].data`. See [CLI suite](#cli-suite-blood-dev-bench-cli-suite) for its corpus, workloads, parity gate and JSON.
-- `bsqlite`: delegates to `bench/bsqlite/run.sh --rounds <N>` (default `3`, or `--runs` when set) with `--out-dir` isolated to a per-run temporary directory (unless `BENCH_BSQLITE_OUT_DIR` is set), builds `libbsqlite.so` and the C11 harness against `libsqlite3`, and folds its schema 1 JSON and `parity.ok` into `suites[].data`.
+- `bsqlite`: delegates to `blood-dev bench-bsqlite --rounds <N>` (default `3`, or `--runs` when set) with `--out-dir` isolated to a per-run temporary directory (unless `BENCH_BSQLITE_OUT_DIR` is set), builds `libbsqlite.so` and the C11 harness against `libsqlite3`, and folds its schema 1 JSON and `parity.ok` into `suites[].data`.
 - `compress`: builds and runs the workspace package `bench/compress` (`bench.compress.run.main`), captures its TSV rows, CRC-32 values, retired instructions, and peak RSS into `suites[].data`. Set `COMPRESS_BENCH_CHECK=1` to enable `--check` against `bench/compress/results/<label>.tsv`.
 - `ui` (`blood-pkg`): builds and runs `bench/ui` (`bench.ui.main`) headless and validates its JSON payload.
 - `blood-test`: delegates to `bench/blood-test/run.sh` (default `--runs 3`) and validates its JSON output.

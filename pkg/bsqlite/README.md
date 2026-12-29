@@ -70,4 +70,4 @@ ABI version 1 exports `bsqlite_*` — **not** the SQLite C ABI — from the nest
 
 ## Interop and related packages
 
-Run `sh pkg/bsqlite/oracle/acid.sh BSQLITE SQLITE3` with `blood` on `PATH`; see the [ACID test guide](oracle/bench_acid_README.md). [compat/](compat/README.md) is a C11 `libsqlite3` shim; [pkg/sql/sqlite](../sql/sqlite/README.md) is the typed SQL layer.
+Run `sh tools/bsqlite-trust/oracle/acid.sh BSQLITE SQLITE3` with `blood` on `PATH`; see the [ACID test guide](../../tools/bsqlite-trust/oracle/bench_acid_README.md). [compat/](compat/README.md) is a C11 `libsqlite3` shim; [pkg/sql/sqlite](../sql/sqlite/README.md) is the typed SQL layer.

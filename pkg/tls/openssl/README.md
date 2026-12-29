@@ -60,6 +60,21 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
 - **No automatic AEAD key rotation:** unlike `tls.Unaudited`, `tls.openssl.Live` does not
   automatically rotate AEAD traffic keys at `2^23` records. Callers on very long connections must
   call `Tls.update_keys`.
+- **Idle records and queued `KeyUpdate` records:** like `tls.Unaudited`, `Live` rejects more than
+  32 consecutive inbound records or post-handshake messages delivering no application data
+  (`Rule.UnexpectedMessage` at `Phase.Connected`, reset on non-empty inbound data or non-empty
+  `seal_pair`; shim-enforced rejections send no fatal alert). As tested on OpenSSL 3.0.13, OpenSSL
+  also enforces stricter caps of 4 consecutive warning alerts and 32 consecutive empty inbound
+  records (neither reset by `seal_pair`). Because OpenSSL 3.0.13 provides no public API to clear a
+  pending `KeyUpdate` and flushes it before reading another post-handshake handshake record, `Live`
+  flushes each `KeyUpdate(update_not_requested)` reply immediately and bounds the undrained
+  `KeyUpdate` tail of `tx` to 32 records (864 B) rather than coalescing replies to 1 like
+  `tls.Unaudited`, retiring the connection with `Rule.UnexpectedMessage` when a peer-requested reply
+  would exceed that bound. Explicit `Tls.update_keys` calls (`.NotRequested` and `.Requested`) share
+  the same 864 B tail bound: a pre-check before rotating the write key fails with
+  `Rule.InternalError` and leaves the connection alive when `tx` cannot fit another 27 B record
+  (drain `tx` before retrying), while unexpected oversized output after rotation skips draining,
+  retires the connection, and fails with `Rule.InternalError`.
 - **`seed` is ignored:** `open_client` ignores its `seed` parameter because OpenSSL uses its own
   OS-seeded DRBG. It does not obey a mocked `std.sys.Random`.
 - **Isolated context, no config, no default roots:** each `provide { tls.openssl.Live }` scope
@@ -84,6 +99,10 @@ provide { tls.openssl.Sys, tls.openssl.Live } {
   discarded with no fatal alert sent, the connection is marked failed, and `step` fails with
   `Error.Cert { fault: .UnknownIssuer, depth }`. OpenSSL does not backtrack to an alternate chain
   when the selected verified chain contains a denied certificate; it fails closed instead.
+- **Peer certificate framing:** every received TLS 1.3 `Certificate` entry (including unused extras)
+  is checked for strict DER outer framing, `signatureAlgorithm` TLVs, and `BIT STRING` unused bits
+  (not full `TBSCertificate` DER). RFC 8879 receive certificate compression is disabled when
+  `SSL_OP_NO_RX_CERTIFICATE_COMPRESSION` is available.
 
 ## Verification
 

@@ -418,7 +418,7 @@ priv fn connect_loopback(
         if peer_opt is .None {
             let step_res: Result<tls.Step, tls.Error> = try tls.Tls.step(conn, mut rx_c, mut tx_c)
             match move step_res {
-                .Ok(.NeedMore) => ()
+                .Ok(.NeedMore) | .Ok(.ServerEstablished { .. }) => ()
                 .Ok(.Established { peer }) => peer_opt = .Some(peer)
                 .Err(err) => {
                     tls.Tls.close(move conn)
@@ -1202,6 +1202,451 @@ test "rejects denied leaf, intermediate, and root without emitting client Finish
     }
 }
 
+priv fn push_u24_be(mut out: Vec<u8>, n: u64) {
+    out.push_byte(((n >> 16) & 0xff).to_u8())
+    out.push_byte(((n >> 8) & 0xff).to_u8())
+    out.push_byte((n & 0xff).to_u8())
+}
+
+priv fn wrap_hs_msg(msg_type: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + body.len())
+    out.push_byte(msg_type)
+    push_u24_be(mut out, body.len())
+    out.push_bytes(body)
+    out
+}
+
+priv fn ber_wrap_leadzero(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(5 + body.len())
+    out.push_byte(tag)
+    out.push_byte(0x83)
+    out.push_byte(0x00)
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+    out
+}
+
+priv fn ber_wrap_indef(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4 + body.len())
+    out.push_byte(tag)
+    out.push_byte(0x80)
+    out.push_bytes(body)
+    out.push_byte(0x00)
+    out.push_byte(0x00)
+    out
+}
+
+priv fn ber_wrap_long1(tag: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(3 + body.len())
+    out.push_byte(tag)
+    out.push_byte(0x81)
+    out.push_byte(body.len().to_u8())
+    out.push_bytes(body)
+    out
+}
+
+/// Returns `(body_start, body_end)` for a canonical DER TLV starting at `at`.
+priv fn der_tlv_body(der: [u8], at: u64) -> (u64, u64) {
+    let first = der[at + 1]
+    if first < 0x80 {
+        let start = at + 2
+        return (start, start + first.to_u64())
+    }
+    let count = (first & 0x7f).to_u64()
+    let len: u64 = 0
+    for i in 0..count { len = (len << 8) | der[at + 2 + i].to_u64() }
+    let start = at + 2 + count
+    (start, start + len)
+}
+
+priv fn assemble_cert(tbs: [u8], alg: [u8], sig: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = Vec.with_capacity(tbs.len() + alg.len() + sig.len())
+    body.push_bytes(tbs)
+    body.push_bytes(alg)
+    body.push_bytes(sig)
+    der_wrap(0x30, body.view_of())
+}
+
+priv fn sign_ed25519_tbs(tbs: [u8], issuer_seed: [u8; 32]) -> Vec<u8> {
+    let sig = std.crypto.ed25519_sign_bytes(issuer_seed, tbs)
+    let bits: Vec<u8> = Vec.with_capacity(65)
+    bits.push_byte(0)
+    bits.push_bytes(sig)
+    let sig_bs = der_wrap(0x03, bits.view_of())
+    assemble_cert(tbs, ED25519_ALG_ID, sig_bs.view_of())
+}
+
+/// Extracts the X25519 key share (0x001d) from a ClientHello record.
+priv fn client_hello_x25519(wire: [u8]) -> Option<[u8; 32]> {
+    let .Found { start, end } = client_hello_ext(wire, 0x0033) else { return .None }
+    if start + 2 > end { return .None }
+    let list_len = read_be16(wire, start)
+    if start + 2 + list_len != end { return .None }
+    let pos = start + 2
+    while pos + 4 <= end {
+        let group = read_be16(wire, pos)
+        let klen = read_be16(wire, pos + 2)
+        pos += 4
+        if pos + klen > end { return .None }
+        if group == 0x001d && klen == 32 {
+            let key: [u8; 32] = [0; 32]
+            for i in 0..32 { key[i] = wire[pos + i] }
+            return .Some(key)
+        }
+        pos += klen
+    }
+    .None
+}
+
+/// Builds a TLS 1.3 X25519 / AES-128-GCM / Ed25519 server flight carrying raw `certs` entries,
+/// optionally splitting `Certificate` across three records (mid-header, mid-entry, remainder).
+/// Returns `(wire_bytes, client_handshake_traffic_secret)`.
+priv fn build_raw_server_flight(
+    ch_wire: [u8],
+    certs: [Vec<u8>],
+    leaf_seed: [u8; 32],
+    fragment_cert: bool,
+) -> (Vec<u8>, [u8; 32]) fails { tls.Error } {
+    if ch_wire.len() < 44 || ch_wire[0] != 22 { fail internal_error(.ClientHello) }
+    let ch_len = read_be16(ch_wire, 3)
+    if 5 + ch_len != ch_wire.len() { fail internal_error(.ClientHello) }
+    let sid_len = ch_wire[43].to_u64()
+    if 44 + sid_len > ch_wire.len() { fail internal_error(.ClientHello) }
+    let .Some(peer_pub) = client_hello_x25519(ch_wire) else {
+        fail internal_error(.ClientHello)
+    }
+
+    let srv_priv: [u8; 32] = [0x61; 32]
+    let srv_pub = std.crypto.x25519_public(srv_priv)
+    let shared = try {
+        std.crypto.x25519_shared(srv_priv, peer_pub)?
+    } catch {
+        std.crypto.X25519Error.LowOrderPoint => fail internal_error(.ServerHello)
+    }
+
+    let sh_body: Vec<u8> = Vec.with_capacity(128)
+    sh_body.push_bytes([0x03, 0x03])
+    sh_body.push_bytes([0x62; 32])
+    sh_body.push_byte(sid_len.to_u8())
+    sh_body.push_bytes(ch_wire[44..44 + sid_len])
+    sh_body.push_bytes([0x13, 0x01, 0x00, 0x00, 0x2e])
+    sh_body.push_bytes([0x00, 0x2b, 0x00, 0x02, 0x03, 0x04])
+    sh_body.push_bytes([0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20])
+    sh_body.push_bytes(srv_pub)
+    let sh = wrap_hs_msg(2, sh_body.view_of())
+
+    let tr = std.crypto.Sha256.new()
+    tr.update(ch_wire[5..5 + ch_len])
+    tr.update(sh.view_of())
+    let sh_hash: [u8; 32] = [0; 32]
+    tr.finish_into(mut sh_hash)
+
+    let ks = tls.KeySchedule.early(.Sha256)
+    ks.enter_handshake(tls.Secret32.from_array(shared))
+    let srv_secret: [u8; 32] = [0; 32]
+    let cli_secret: [u8; 32] = [0; 32]
+    ks.derive("s hs traffic", sh_hash, mut srv_secret)
+    ks.derive("c hs traffic", sh_hash, mut cli_secret)
+    ks.wipe()
+
+    let ee: [u8; 6] = [8, 0, 0, 2, 0, 0]
+    tr.update(ee)
+
+    let list_len: u64 = 0
+    for c in certs { list_len += 3 + c.len() + 2 }
+    let cert_body: Vec<u8> = Vec.with_capacity(4 + list_len)
+    cert_body.push_byte(0)
+    push_u24_be(mut cert_body, list_len)
+    for c in certs {
+        push_u24_be(mut cert_body, c.len())
+        cert_body.push_bytes(c.view_of())
+        cert_body.push_bytes([0, 0])
+    }
+    let cert_msg = wrap_hs_msg(11, cert_body.view_of())
+    tr.update(cert_msg.view_of())
+
+    let cert_hash: [u8; 32] = [0; 32]
+    tr.finish_into(mut cert_hash)
+    let to_sign: Vec<u8> = Vec.with_capacity(130)
+    to_sign.push_bytes([0x20; 64])
+    to_sign.push_bytes("TLS 1.3, server CertificateVerify")
+    to_sign.push_byte(0)
+    to_sign.push_bytes(cert_hash)
+    let cv_sig = std.crypto.ed25519_sign_bytes(leaf_seed, to_sign.view_of())
+    let cv_body: Vec<u8> = Vec.with_capacity(68)
+    cv_body.push_bytes([0x08, 0x07, 0x00, 0x40])
+    cv_body.push_bytes(cv_sig)
+    let cv = wrap_hs_msg(15, cv_body.view_of())
+    tr.update(cv.view_of())
+
+    let fin_hash = tr.finish()
+    let fin_key: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(.Sha256, srv_secret, "finished", [], mut fin_key)
+    let fin_mac = std.crypto.hmac_sha256(fin_key, fin_hash)
+    let fin = wrap_hs_msg(20, fin_mac)
+
+    let out = std.bytes.Bytes.new()
+    tls.push_plain_record(.Handshake, 0x0303, sh.view_of(), mut out)
+    let writer = tls.HalfConn.from_secret(.Aes128GcmSha256, srv_secret)
+    writer.seal(.Handshake, ee, mut out)
+    let cm = cert_msg.view_of()
+    if fragment_cert && cm.len() > 52 {
+        writer.seal(.Handshake, cm[0..2], mut out)
+        writer.seal(.Handshake, cm[2..52], mut out)
+        writer.seal(.Handshake, cm[52..cm.len()], mut out)
+    } else {
+        writer.seal(.Handshake, cm, mut out)
+    }
+    writer.seal(.Handshake, cv.view_of(), mut out)
+    writer.seal(.Handshake, fin.view_of(), mut out)
+    writer.wipe()
+    (out.into_vec(), cli_secret)
+}
+
+/// Checks that `wire` carries only a fatal alert (plus optional dummy CCS) and no client Finished.
+priv fn assert_only_fatal_alert(wire: [u8], cli_secret: [u8; 32]) {
+    let reader = tls.HalfConn.from_secret(.Aes128GcmSha256, cli_secret)
+    defer reader.wipe()
+    let plain = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    let saw_alert = false
+    while pos < wire.len() {
+        assert pos + 5 <= wire.len()
+        let kind = wire[pos]
+        let rlen = read_be16(wire, pos + 3)
+        let end = pos + 5 + rlen
+        assert end <= wire.len()
+        if kind == 20 {
+            assert rlen == 1
+            assert wire[pos + 5] == 1
+        } else if kind == 21 {
+            assert rlen == 2
+            assert wire[pos + 5] == 2
+            saw_alert = true
+        } else {
+            assert kind == 23
+            plain.clear()
+            let opened = try reader.open(wire[pos..end], mut plain)
+            assert opened is .Ok(.Alert)
+            let pv = plain.view_of()
+            assert pv.len() == 2
+            assert pv[0] == 2
+            saw_alert = true
+        }
+        pos = end
+    }
+    assert saw_alert
+}
+
+priv fn run_raw_flight(
+    roots: std.sync.Shared<tls.TrustStore>,
+    certs: [Vec<u8>],
+    leaf_seed: [u8; 32],
+    fragment_cert: bool,
+) -> (Result<tls.Step, tls.Error>, Vec<u8>, [u8; 32], bool) needs { tls.Tls } fails { tls.Error } {
+    let conn = tls.Tls.open_client(
+        .Dns { name: "example.test" }, roots, [], [], [0x00; 32], test_now(),
+    )?
+    let rx: Vec<u8> = []
+    let ch: Vec<u8> = []
+    let first = try tls.Tls.step(conn, mut rx, mut ch)
+    if !(first is .Ok(.NeedMore)) {
+        tls.Tls.close(move conn)
+        fail internal_error(.ClientHello)
+    }
+    // Guards OpenSSL 3.2+ against offering RFC 8879 compress_certificate (0x001b).
+    assert client_hello_ext(ch.view_of(), 0x001b) is .Absent
+    let (flight, cli_secret) = try {
+        build_raw_server_flight(ch.view_of(), certs, leaf_seed, fragment_cert)?
+    } catch {
+        err => {
+            tls.Tls.close(move conn)
+            fail err
+        }
+    }
+    rx = move flight
+    let final_tx: Vec<u8> = []
+    let res = try tls.Tls.step(conn, mut rx, mut final_tx)
+    let alive = tls.Tls.is_alive(conn)
+    tls.Tls.close(move conn)
+    (res, final_tx, cli_secret, alive)
+}
+
+priv fn assert_raw_cert_rejected(
+    roots: std.sync.Shared<tls.TrustStore>,
+    certs: [Vec<u8>],
+    leaf_seed: [u8; 32],
+    fragment_cert: bool,
+    want_fault: tls.CertError,
+    want_depth: u8,
+) needs { tls.Tls } fails { tls.Error } {
+    let (res, final_tx, cli_secret, alive) =
+        run_raw_flight(roots, certs, leaf_seed, fragment_cert)?
+    let .Err(.Cert { fault, depth }) = res else { fail internal_error(.Certificate) }
+    assert fault == want_fault
+    assert depth == want_depth
+    assert !alive
+    assert_only_fatal_alert(final_tx.view_of(), cli_secret)
+}
+
+priv struct FramingFixtures {
+    priv inter: Vec<u8>,
+    priv leaf_i: Vec<u8>,
+    priv leaf_seed: [u8; 32],
+    priv bad_leaves: Vec<Vec<u8>>,
+    priv outer_leadzero: Vec<u8>,
+    priv inter_leadzero: Vec<u8>,
+    priv inter_indef: Vec<u8>,
+}
+
+priv fn assert_cert_der_framing_policy(
+    fx: FramingFixtures,
+    roots: std.sync.Shared<tls.TrustStore>,
+    pin_roots: std.sync.Shared<tls.TrustStore>,
+    deny_leaf_roots: std.sync.Shared<tls.TrustStore>,
+    deny_inter_roots: std.sync.Shared<tls.TrustStore>,
+    denied_leaf_fault: tls.CertError,
+) needs { tls.Tls } fails { tls.Error } {
+    for bad in fx.bad_leaves {
+        assert_raw_cert_rejected(roots, [bad.clone()], fx.leaf_seed, false, .BadEncoding, 0)?
+    }
+    assert_raw_cert_rejected(
+        roots, [fx.outer_leadzero.clone()], fx.leaf_seed, true, .BadEncoding, 0,
+    )?
+    assert_raw_cert_rejected(
+        pin_roots, [fx.outer_leadzero.clone()], fx.leaf_seed, false, .BadEncoding, 0,
+    )?
+    assert_raw_cert_rejected(
+        deny_leaf_roots, [fx.outer_leadzero.clone()], fx.leaf_seed, false, denied_leaf_fault, 0,
+    )?
+    assert std.sync.Shared.strong_count<tls.TrustStore>(deny_leaf_roots) == 1
+    assert_raw_cert_rejected(
+        roots, [fx.leaf_i.clone(), fx.inter_leadzero.clone()], fx.leaf_seed, false, .BadEncoding, 1,
+    )?
+    assert_raw_cert_rejected(
+        roots, [fx.leaf_i.clone(), fx.inter_indef.clone()], fx.leaf_seed, false, .BadEncoding, 1,
+    )?
+    assert_raw_cert_rejected(
+        deny_inter_roots,
+        [fx.leaf_i.clone(), fx.inter_leadzero.clone()],
+        fx.leaf_seed,
+        false,
+        .BadEncoding,
+        1,
+    )?
+    assert std.sync.Shared.strong_count<tls.TrustStore>(deny_inter_roots) == 1
+
+    let (ok_res, ok_tx, _, ok_alive) =
+        run_raw_flight(roots, [fx.leaf_i.clone(), fx.inter.clone()], fx.leaf_seed, true)?
+    let .Ok(.Established { peer }) = ok_res else { fail internal_error(.Finished) }
+    assert peer.chain_len == 2
+    assert ok_alive
+    assert !ok_tx.is_empty()
+}
+
+@target(os: "linux")
+test "requires strict DER outer framing on peer certificates and accepts fragmented chains" {
+    let root_seed: [u8; 32] = [0x31; 32]
+    let chain = make_ed_chain("example.test", .Some("example.test"))
+    let leaf = build_ed25519_cert(
+        4, "Ed Root", root_seed, "example.test", chain.leaf_seed, .Leaf, .Some("example.test"),
+    )
+    let lv = leaf.view_of()
+    let (ob_s, ob_e) = der_tlv_body(lv, 0)
+    let (tb_s, tb_e) = der_tlv_body(lv, ob_s)
+    let (ab_s, ab_e) = der_tlv_body(lv, tb_e)
+    let (sb_s, sb_e) = der_tlv_body(lv, ab_e)
+    let tbs = lv[ob_s..tb_e]
+    let alg = lv[tb_e..ab_e]
+    let sig = lv[ab_e..sb_e]
+
+    let outer_leadzero = ber_wrap_leadzero(0x30, lv[ob_s..ob_e])
+    let outer_indef = ber_wrap_indef(0x30, lv[ob_s..ob_e])
+    let sigalg_long = assemble_cert(tbs, ber_wrap_long1(0x30, lv[ab_s..ab_e]).view_of(), sig)
+    let sigalg_leadzero =
+        assemble_cert(tbs, ber_wrap_leadzero(0x30, lv[ab_s..ab_e]).view_of(), sig)
+    let sigalg_indef = assemble_cert(tbs, ber_wrap_indef(0x30, lv[ab_s..ab_e]).view_of(), sig)
+    let sigalg_oid_long =
+        assemble_cert(tbs, [0x30, 0x06, 0x06, 0x81, 0x03, 0x2b, 0x65, 0x70], sig)
+    // RSASSA-PSS hashAlgorithm carrying a non-minimal NULL (05 81 00); OpenSSL parses the outer
+    // parameter SEQUENCE lazily so this reaches verify_record_cb (direct 05 81 00 fails d2i_X509).
+    let pss_null_long: [u8; 33] = [
+        0x30, 0x1f, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a,
+        0x30, 0x12, 0xa0, 0x10, 0x30, 0x0e,
+        0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x81, 0x00,
+    ]
+    let sigalg_null_long = assemble_cert(tbs, pss_null_long, sig)
+    let sigval_long = assemble_cert(tbs, alg, ber_wrap_long1(0x03, lv[sb_s..sb_e]).view_of())
+    let sigval_leadzero =
+        assemble_cert(tbs, alg, ber_wrap_leadzero(0x03, lv[sb_s..sb_e]).view_of())
+    let sigval_constructed = assemble_cert(tbs, alg, der_wrap(0x23, sig).view_of())
+    let sigval_empty = assemble_cert(tbs, alg, [0x03, 0x01, 0x00])
+    let sig_unused_bits = std.slice.to_vec(sig)
+    sig_unused_bits[2] = 1
+    let last_sig = sig_unused_bits.len() - 1
+    sig_unused_bits[last_sig] = sig_unused_bits[last_sig] & 0xfe
+    let sigval_unused = assemble_cert(tbs, alg, sig_unused_bits.view_of())
+    let tbs_leadzero =
+        sign_ed25519_tbs(ber_wrap_leadzero(0x30, lv[tb_s..tb_e]).view_of(), root_seed)
+    let tbs_indef = sign_ed25519_tbs(ber_wrap_indef(0x30, lv[tb_s..tb_e]).view_of(), root_seed)
+
+    let iv = chain.inter_der.view_of()
+    let (iob_s, iob_e) = der_tlv_body(iv, 0)
+    let inter_leadzero = ber_wrap_leadzero(0x30, iv[iob_s..iob_e])
+    let inter_indef = ber_wrap_indef(0x30, iv[iob_s..iob_e])
+
+    let roots = make_roots([chain.root_der.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+    let pin_roots = make_roots([leaf.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move pin_roots)
+    let deny_leaf_roots = make_roots([chain.root_der.clone()], [outer_leadzero.clone()])?
+    defer std.sync.Shared.release<tls.TrustStore>(move deny_leaf_roots)
+    let deny_inter_roots = make_roots([chain.root_der.clone()], [inter_leadzero.clone()])?
+    defer std.sync.Shared.release<tls.TrustStore>(move deny_inter_roots)
+
+    let fx = FramingFixtures {
+        inter: chain.inter_der,
+        leaf_i: chain.leaf_der,
+        leaf_seed: chain.leaf_seed,
+        bad_leaves: [
+            outer_leadzero.clone(),
+            outer_indef,
+            sigalg_long,
+            sigalg_leadzero,
+            sigalg_indef,
+            sigalg_oid_long,
+            sigalg_null_long,
+            sigval_long,
+            sigval_leadzero,
+            sigval_constructed,
+            sigval_empty,
+            sigval_unused,
+            tbs_leadzero,
+            tbs_indef,
+        ],
+        outer_leadzero,
+        inter_leadzero,
+        inter_indef,
+    }
+
+    provide { tls.Unaudited } {
+        // verify_server_chain checks TrustStore.is_denied on the raw leaf before Cert.parse.
+        assert_cert_der_framing_policy(
+            fx, roots, pin_roots, deny_leaf_roots, deny_inter_roots, .UnknownIssuer,
+        )?
+    }
+    provide { Sys, Live } {
+        assert_cert_der_framing_policy(
+            fx, roots, pin_roots, deny_leaf_roots, deny_inter_roots, .BadEncoding,
+        )?
+        // Live checks every received Certificate entry, including unused extras.
+        assert_raw_cert_rejected(
+            roots, [leaf, fx.inter_leadzero.clone()], fx.leaf_seed, false, .BadEncoding, 1,
+        )?
+    }
+}
+
 @target(os: "linux")
 test "rejects invalid DNS names and ALPN protocols and preserves fatal alert on corrupt records" {
     let fx = make_p256_fixture("example.test", 0x18, 0x28)?
@@ -1419,11 +1864,11 @@ test "SlotMap defers close while leased, rejects stale keys, and checks seal ove
     defer std.sync.Shared.release<tls.TrustStore>(move roots)
 
     provide { Sys } {
-        let ctx = Sys.ctx_new()
-        assert ctx is .Some(_)
+        let ctx = open_ctx()
+        assert ctx.handle is .Some(_)
         let issuer = tls.Conn.Issuer.next()
         let state = new_state()
-        defer shutdown_state(ctx, move state)
+        defer shutdown_state(move ctx, move state)
 
         // Closing an established connection removes its slot and rejects reuse.
         let name = tls.ServerName.Dns { name: "example.test" }
@@ -1539,6 +1984,486 @@ test "repeated Live scopes reuse persistent PoolTasks workers cleanly" {
                 let got = run_forked_roundtrips(roots, fx.leaf_der, fx.leaf_key, round)
                 assert got == (true, true, true, true)
             }
+        }
+    }
+}
+
+priv const TEST_TICKET: [u8; 18] = [
+    0x04, 0, 0, 0x0e, 0, 0, 0, 0x0a, 0, 0, 0, 0, 0, 0, 1, 0xaa, 0, 0,
+]
+
+/// Derives the server's initial TLS 1.3 AES-128-GCM application writer and secret from the
+/// deterministic `[0x55; 32]` server seed so tests can seal raw post-handshake records.
+priv fn derive_server_writer(ch: [u8], flight: [u8]) -> (tls.HalfConn, [u8; 32])
+    fails { tls.Error }
+{
+    let .Some(cli_pub) = client_hello_x25519(ch) else { fail internal_error(.ClientHello) }
+    if flight.len() < 5 || flight[0] != 22 { fail internal_error(.ServerHello) }
+    let sh_len = read_be16(flight, 3)
+    if 5 + sh_len > flight.len() { fail internal_error(.ServerHello) }
+    let srv_priv: [u8; 32] = [0; 32]
+    tls.hkdf_expand(.Sha256, [0x55; 32], "server x25519", mut srv_priv)
+    let transcript = tls.Sha2.new(.Sha256)
+    defer transcript.wipe()
+    transcript.update(ch[5..5 + read_be16(ch, 3)])
+    transcript.update(flight[5..5 + sh_len])
+    let digest: [u8; 32] = [0; 32]
+    transcript.finish_into(mut digest)
+    let ks = tls.KeySchedule.early(.Sha256)
+    defer ks.wipe()
+    ks.enter_handshake(tls.Secret32.from_array(std.crypto.x25519(srv_priv, cli_pub)))
+    let s_hs: [u8; 32] = [0; 32]
+    ks.derive("s hs traffic", digest, mut s_hs)
+    let hs_read = tls.HalfConn.from_secret(.Aes128GcmSha256, s_hs)
+    defer hs_read.wipe()
+    let plain = std.bytes.Bytes.new()
+    let pos = 5 + sh_len
+    while pos < flight.len() {
+        if pos + 5 > flight.len() { fail internal_error(.Finished) }
+        let rlen = 5 + read_be16(flight, pos + 3)
+        if pos + rlen > flight.len() { fail internal_error(.Finished) }
+        if flight[pos] == 23 && (try hs_read.open(flight[pos..pos + rlen], mut plain)) is .Err(_) {
+            fail internal_error(.Finished)
+        }
+        pos += rlen
+    }
+    transcript.update(plain.view_of())
+    transcript.finish_into(mut digest)
+    ks.enter_master()
+    let s_ap: [u8; 32] = [0; 32]
+    ks.derive("s ap traffic", digest, mut s_ap)
+    (tls.HalfConn.from_secret(.Aes128GcmSha256, s_ap), s_ap)
+}
+
+priv fn connect_raw_writer(fx: P256Fixture, roots: std.sync.Shared<tls.TrustStore>)
+    -> (tls.Conn, tls.HalfConn, [u8; 32])
+    needs { tls.Tls } fails { tls.Error, tls.ServerConfigError }
+{
+    let key = tls.ServerKey.p256(fx.leaf_key)?
+    let srv_hs = make_server_hs(
+        [fx.leaf_der.clone()], move key, [], [], [.Aes128GcmSha256], [.X25519],
+    )?
+    let name = tls.ServerName.Dns { name: "example.test" }
+    let .Ok(conn) = (try tls.Tls.open_client(name, roots, [], [], [0x00; 32], test_now())) else {
+        let _ = srv_hs.abort()
+        fail internal_error(.ClientHello)
+    }
+    let rx_c: Vec<u8> = []
+    let tx_c: Vec<u8> = []
+    if !((try tls.Tls.step(conn, mut rx_c, mut tx_c)) is .Ok(.NeedMore)) {
+        let _ = srv_hs.abort()
+        tls.Tls.close(move conn)
+        fail internal_error(.ClientHello)
+    }
+    let ch = tx_c.clone()
+    let rx_s = std.bytes.Bytes.from_vec(move tx_c)
+    let tx_s = std.bytes.Bytes.new()
+    match (try srv_hs.step(mut rx_s, mut tx_s)) {
+        .Ok(.NeedMore { hs }) => { let _ = hs.abort() }
+        .Ok(.Established { session, .. }) => abort_server(move session)
+        .Err(err) => {
+            tls.Tls.close(move conn)
+            fail err
+        }
+    }
+    let flight = tx_s.into_vec()
+    let .Ok((writer, secret)) = (try derive_server_writer(ch.view_of(), flight.view_of())) else {
+        tls.Tls.close(move conn)
+        fail internal_error(.Finished)
+    }
+    rx_c = move flight
+    let fin_tx: Vec<u8> = []
+    if !((try tls.Tls.step(conn, mut rx_c, mut fin_tx)) is .Ok(.Established { .. })) {
+        writer.wipe()
+        tls.Tls.close(move conn)
+        fail internal_error(.Finished)
+    }
+    (move conn, move writer, secret)
+}
+
+priv fn connect_test_pair(fx: P256Fixture, roots: std.sync.Shared<tls.TrustStore>)
+    -> (tls.Conn, tls.Session) needs { tls.Tls } fails { tls.Error, tls.ServerConfigError }
+{
+    let opts = ConnectOpts { server_name: .Dns { name: "example.test" }, now: test_now() }
+    let (conn, _, server, _) = connect_p256(fx, roots, opts)?
+    (move conn, move server)
+}
+
+priv fn open_no_data(conn: tls.Conn, move rec: std.bytes.Bytes, mut tx: Vec<u8>)
+    -> Result<tls.Opened, tls.Error> needs { tls.Tls }
+{
+    let rx = rec.into_vec()
+    let plain: Vec<u8> = []
+    let res = try tls.Tls.open_record(conn, mut rx, mut plain, mut tx)
+    assert plain.is_empty()
+    res
+}
+
+priv fn open_raw(
+    conn: tls.Conn, mut writer: tls.HalfConn, kind: tls.RecordKind, body: [u8], mut tx: Vec<u8>,
+) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    let rec = std.bytes.Bytes.new()
+    rec.reserve(body.len() + RECORD_OVERHEAD)
+    writer.seal(kind, body, mut rec)
+    open_no_data(conn, move rec, mut tx)
+}
+
+priv fn open_srv_ku(
+    conn: tls.Conn, mut server: tls.Session, req: tls.UpdateRequest, mut tx: Vec<u8>,
+) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    let rec = std.bytes.Bytes.new()
+    assert server.update_keys(req, mut rec).is_ok()
+    open_no_data(conn, move rec, mut tx)
+}
+
+priv fn open_srv_empty(conn: tls.Conn, mut server: tls.Session, mut tx: Vec<u8>)
+    -> Result<tls.Opened, tls.Error> needs { tls.Tls }
+{
+    let rec = std.bytes.Bytes.new()
+    rec.reserve(RECORD_OVERHEAD)
+    assert server.seal_empty(mut rec).is_ok()
+    open_no_data(conn, move rec, mut tx)
+}
+
+priv fn open_srv_data(
+    conn: tls.Conn, mut server: tls.Session, data: [u8], mut plain: Vec<u8>, mut tx: Vec<u8>,
+) -> tls.Opened needs { tls.Tls } fails { tls.Error } {
+    let rec = std.bytes.Bytes.new()
+    rec.reserve(tls.sealed_len(data.len()))
+    server.seal(data, mut rec)?
+    let rx = rec.into_vec()
+    tls.Tls.open_record(conn, mut rx, mut plain, mut tx)?
+}
+
+priv fn pump_srv_ku(
+    conn: tls.Conn, mut server: tls.Session, req: tls.UpdateRequest, count: u64, mut tx: Vec<u8>,
+) needs { tls.Tls } {
+    for _ in 0..count { assert open_srv_ku(conn, mut server, req, mut tx) is .Ok(.Handled) }
+}
+
+priv fn pump_ku_with_data(
+    conn: tls.Conn, mut server: tls.Session, rounds: u64, mut plain: Vec<u8>, mut tx: Vec<u8>,
+) needs { tls.Tls } fails { tls.Error } {
+    for _ in 0..rounds {
+        assert open_srv_ku(conn, mut server, .Requested, mut tx) is .Ok(.Handled)
+        assert open_srv_data(conn, mut server, "a", mut plain, mut tx)? is .Data
+    }
+}
+
+/// Drains `wire` into `server` and feeds any reciprocal `KeyUpdate` replies back into `conn`.
+priv fn server_drain_sync(mut server: tls.Session, conn: tls.Conn, wire: [u8])
+    -> Vec<u8> needs { tls.Tls } fails { tls.Error }
+{
+    let rx = std.bytes.Bytes.from_vec(std.slice.to_vec(wire))
+    let plain = std.bytes.Bytes.new()
+    let srv_tx = std.bytes.Bytes.new()
+    loop {
+        match server.open(mut rx, mut plain, mut srv_tx)? {
+            .Data | .Handled => continue
+            .NeedMore => break
+            .PeerClosed => fail internal_error(.Connected)
+        }
+    }
+    let reply = srv_tx.into_vec()
+    let cli_plain: Vec<u8> = []
+    let cli_tx: Vec<u8> = []
+    while !reply.is_empty() {
+        assert tls.Tls.open_record(conn, mut reply, mut cli_plain, mut cli_tx)? is .Handled
+    }
+    assert cli_plain.is_empty()
+    assert cli_tx.is_empty()
+    plain.into_vec()
+}
+
+priv fn assert_retired_unexpected(conn: tls.Conn, res: Result<tls.Opened, tls.Error>)
+    needs { tls.Tls }
+{
+    assert res is .Err(.Protocol { rule: .UnexpectedMessage, at: .Connected })
+    assert !tls.Tls.is_alive(conn)
+    let later: Vec<u8> = []
+    assert (try tls.Tls.seal(conn, "x", mut later)) is .Err(.Protocol {
+        rule: .SeqOverflow, at: .Connected,
+    })
+    assert later.is_empty()
+}
+
+priv fn assert_idle_record_caps(
+    fx: P256Fixture, roots: std.sync.Shared<tls.TrustStore>, expect_alert: bool,
+) needs { tls.Tls } fails { tls.Error, tls.ServerConfigError } {
+    // KeyUpdate(not_requested): 32 ok, non-empty seal_pair resets, 32 ok, 33rd retires.
+    {
+        let (conn, server) = connect_test_pair(fx, roots)?
+        defer abort_server(move server)
+        let tx: Vec<u8> = []
+        pump_srv_ku(conn, mut server, .NotRequested, 32, mut tx)
+        assert (try tls.Tls.seal_pair(conn, "x", "", mut tx)).is_ok()
+        let .Ok((got, _)) = (try server_drain(mut server, tx.view_of())) else {
+            tls.Tls.close(move conn)
+            fail internal_error(.Connected)
+        }
+        assert std.bytes.eq(got.view_of(), "x")
+        tx.clear()
+        pump_srv_ku(conn, mut server, .NotRequested, 32, mut tx)
+        assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .NotRequested, mut tx))
+        if !expect_alert { assert tx.is_empty() }
+        let close_tx: Vec<u8> = []
+        assert !tls.Tls.close_notify(move conn, mut close_tx)
+        assert close_tx.is_empty()
+    }
+
+    // Empty seal_pair and update_keys do not reset the 32-record idle count.
+    {
+        let (conn, server) = connect_test_pair(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer abort_server(move server)
+        let tx: Vec<u8> = []
+        pump_srv_ku(conn, mut server, .Requested, 32, mut tx)
+        tx.clear()
+        tls.Tls.seal_pair(conn, [], [], mut tx)?
+        tls.Tls.update_keys(conn, .NotRequested, mut tx)?
+        tx.clear()
+        assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
+        if !expect_alert { assert tx.is_empty() }
+    }
+
+    // Empty app data (32 + 1) and mixed 16 KeyUpdate + 16 empty + 1.
+    for ku_count in [0u64, 16u64] {
+        let (conn, server) = connect_test_pair(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer abort_server(move server)
+        let tx: Vec<u8> = []
+        pump_srv_ku(conn, mut server, .NotRequested, ku_count, mut tx)
+        for _ in 0..(32 - ku_count) {
+            assert open_srv_empty(conn, mut server, mut tx) is .Ok(.Data)
+        }
+        assert_retired_unexpected(conn, open_srv_empty(conn, mut server, mut tx))
+    }
+
+    // Non-empty inbound data resets the counter, and close_notify still succeeds at 32.
+    {
+        let (conn, server) = connect_test_pair(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer abort_server(move server)
+        let plain: Vec<u8> = []
+        let tx: Vec<u8> = []
+        pump_srv_ku(conn, mut server, .NotRequested, 32, mut tx)
+        assert open_srv_data(conn, mut server, "ok", mut plain, mut tx)? is .Data
+        assert std.bytes.eq(plain.view_of(), "ok")
+        for _ in 0..32 { assert open_srv_empty(conn, mut server, mut tx) is .Ok(.Data) }
+        let close_rec = std.bytes.Bytes.new()
+        server.close_notify_in_place(mut close_rec)
+        let rx = close_rec.into_vec()
+        assert tls.Tls.open_record(conn, mut rx, mut plain, mut tx)? is .PeerClosed
+    }
+
+    // Separate (32 + 1) and coalesced (32 + 1, 33 in one record) NewSessionTicket records.
+    for per_rec in [1u64, 32u64, 33u64] {
+        let (conn, writer, _) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let batch: Vec<u8> = []
+        for _ in 0..per_rec { batch.push_bytes(TEST_TICKET) }
+        let tx: Vec<u8> = []
+        let recs: u64 = if per_rec == 1 { 32 } else if per_rec == 32 { 1 } else { 0 }
+        for _ in 0..recs {
+            assert open_raw(conn, mut writer, .Handshake, batch.view_of(), mut tx) is .Ok(.Handled)
+        }
+        let tail = if per_rec == 33 { batch.view_of() } else { TEST_TICKET[0..18] }
+        assert_retired_unexpected(conn, open_raw(conn, mut writer, .Handshake, tail, mut tx))
+        if !expect_alert { assert tx.is_empty() }
+    }
+
+    // Fragmented NewSessionTicket (32 1-byte fragments ok, 33rd fails).
+    {
+        let (conn, writer, _) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let big: Vec<u8> = [0x04, 0, 0, 60, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 47]
+        big.resize_u8(62, 0x44)
+        big.resize_u8(64, 0)
+        let tx: Vec<u8> = []
+        for i in 0..32u64 {
+            let frag = big.view_range(i, i + 1)
+            assert open_raw(conn, mut writer, .Handshake, frag, mut tx) is .Ok(.Handled)
+        }
+        let last = open_raw(conn, mut writer, .Handshake, big.view_range(32, 33), mut tx)
+        assert_retired_unexpected(conn, last)
+    }
+
+    // Mixed tickets, empty app data, and a 2-part fragmented KeyUpdate(requested) share the cap.
+    {
+        let (conn, writer, secret) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let tx: Vec<u8> = []
+        for _ in 0..15 {
+            assert open_raw(conn, mut writer, .Handshake, TEST_TICKET, mut tx) is .Ok(.Handled)
+            assert open_raw(conn, mut writer, .ApplicationData, [], mut tx) is .Ok(.Data)
+        }
+        let ku_req: [u8; 5] = [0x18, 0, 0, 1, 1]
+        assert open_raw(conn, mut writer, .Handshake, ku_req[0..2], mut tx) is .Ok(.Handled)
+        assert tx.is_empty()
+        assert open_raw(conn, mut writer, .Handshake, ku_req[2..5], mut tx) is .Ok(.Handled)
+        assert tx.len() == KEY_UPDATE_RECORD_LEN
+        let next_secret: [u8; 32] = [0; 32]
+        tls.hkdf_expand_label(.Sha256, secret, "traffic upd", [], mut next_secret)
+        writer.rekey(.Aes128GcmSha256, next_secret)
+        tx.clear()
+        let res = open_raw(conn, mut writer, .Handshake, TEST_TICKET, mut tx)
+        assert_retired_unexpected(conn, res)
+        if !expect_alert { assert tx.is_empty() }
+    }
+
+    // Interleaved warning user_canceled alerts and tickets share the 32-record budget.
+    {
+        let (conn, writer, _) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let tx: Vec<u8> = []
+        let canceled: [u8; 2] = [1, 90]
+        for i in 0..32u64 {
+            let r = if i % 5 == 4 {
+                open_raw(conn, mut writer, .Handshake, TEST_TICKET, mut tx)
+            } else {
+                open_raw(conn, mut writer, .Alert, canceled, mut tx)
+            }
+            assert r is .Ok(.Handled)
+        }
+        assert_retired_unexpected(conn, open_raw(conn, mut writer, .Alert, canceled, mut tx))
+    }
+}
+
+@target(os: "linux")
+test "caps consecutive idle post-handshake and empty records at 32" {
+    let fx = make_p256_fixture("example.test", 0x31, 0x32)?
+    let roots = make_roots([fx.ca_der.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    provide { tls.Unaudited } { assert_idle_record_caps(fx, roots, true)? }
+    provide { Sys, Live } {
+        assert_idle_record_caps(fx, roots, false)?
+
+        // OpenSSL caps consecutive warning alerts at 4; the 5th maps to UnexpectedMessage.
+        let (conn, writer, _) = connect_raw_writer(fx, roots)?
+        defer tls.Tls.close(move conn)
+        defer writer.wipe()
+        let tx: Vec<u8> = []
+        let canceled: [u8; 2] = [1, 90]
+        for _ in 0..4 {
+            assert open_raw(conn, mut writer, .Alert, canceled, mut tx) is .Ok(.Handled)
+        }
+        assert_retired_unexpected(conn, open_raw(conn, mut writer, .Alert, canceled, mut tx))
+        assert !tx.is_empty()
+    }
+}
+
+@target(os: "linux")
+test "bounds queued KeyUpdate records while tx is undrained" {
+    // Tail marker reconciliation (prefix drain, < 16 B suffix, replace, grow, empty) and overflow.
+    let sample: Vec<u8> = Vec.filled(40, 0x22)
+    sample[39] = 0x7f
+    let saved = record_key_update_tail(sample.view_of(), KEY_UPDATE_RECORD_LEN)
+    assert key_update_run_bytes(sync_key_update_tail(saved, sample.view_range(10, 40))) == 27
+    assert key_update_run_bytes(sync_key_update_tail(saved, sample.view_range(33, 40))) == 7
+    let replaced = sample.clone()
+    replaced[39] = 0x7e
+    assert sync_key_update_tail(saved, replaced.view_of()) is .None
+    let grown = sample.clone()
+    grown.push_byte(0x00)
+    assert sync_key_update_tail(saved, grown.view_of()) is .None
+    assert sync_key_update_tail(saved, []) is .None
+    assert queued_key_update_fits(MAX_QUEUED_KEY_UPDATE_BYTES, 0)
+    assert !queued_key_update_fits(MAX_QUEUED_KEY_UPDATE_BYTES, 1)
+    assert queued_key_update_fits(31 * KEY_UPDATE_RECORD_LEN, KEY_UPDATE_RECORD_LEN)
+    assert !queued_key_update_fits(31 * KEY_UPDATE_RECORD_LEN + 1, KEY_UPDATE_RECORD_LEN)
+    assert !queued_key_update_fits(std.u64.MAX, 0)
+    assert !queued_key_update_fits(0, std.u64.MAX)
+
+    let fx = make_p256_fixture("example.test", 0x33, 0x34)?
+    let roots = make_roots([fx.ca_der.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    provide { Sys, Live } {
+        // 32 replies fill 864 B; draining 27 B frees one slot; full drain + seal_pair stays in
+        // sync; refilling to 864 B (preserved across empty seal_pair) rejects the 33rd reply.
+        {
+            let (conn, server) = connect_test_pair(fx, roots)?
+            defer tls.Tls.close(move conn)
+            defer abort_server(move server)
+            let plain: Vec<u8> = []
+            let tx: Vec<u8> = []
+            pump_ku_with_data(conn, mut server, 32, mut plain, mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            assert plain.len() == 32
+            let _ = server_drain_sync(mut server, conn, tx.view_range(0, KEY_UPDATE_RECORD_LEN))?
+            tx.consume(KEY_UPDATE_RECORD_LEN)
+            pump_ku_with_data(conn, mut server, 1, mut plain, mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            let _ = server_drain_sync(mut server, conn, tx.view_of())?
+            tx.clear()
+            tls.Tls.seal_pair(conn, "po", "ng", mut tx)?
+            assert tx.len() == RECORD_OVERHEAD + 4
+            let got = server_drain_sync(mut server, conn, tx.view_of())?
+            assert std.bytes.eq(got.view_of(), "pong")
+            tx.clear()
+            plain.clear()
+            assert open_srv_data(conn, mut server, "ack", mut plain, mut tx)? is .Data
+            assert std.bytes.eq(plain.view_of(), "ack")
+            pump_ku_with_data(conn, mut server, 32, mut plain, mut tx)?
+            tls.Tls.seal_pair(conn, [], [], mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+        }
+
+        // Partial prefix drains (1 B, and 20 B leaving < 16 B) keep the undrained tail <= 864 B.
+        for drain_first in [1u64, 20u64] {
+            let (conn, server) = connect_test_pair(fx, roots)?
+            defer tls.Tls.close(move conn)
+            defer abort_server(move server)
+            let plain: Vec<u8> = []
+            let tx: Vec<u8> = []
+            pump_ku_with_data(conn, mut server, 1, mut plain, mut tx)?
+            tx.consume(drain_first)
+            pump_ku_with_data(conn, mut server, 31, mut plain, mut tx)?
+            let expected = MAX_QUEUED_KEY_UPDATE_BYTES - drain_first
+            assert tx.len() == expected
+            assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
+            assert tx.len() == expected
+        }
+
+        // Explicit update_keys (.NotRequested and .Requested) shares the 864 B tail cap: 31 -> 32
+        // fits, 32 -> 33 fails without rotating or retiring, draining restores update_keys +
+        // seal_pair, and a 33rd peer request after 31 + 1 explicit retires without growing tx.
+        for req in [tls.UpdateRequest.NotRequested, tls.UpdateRequest.Requested] {
+            let (conn, server) = connect_test_pair(fx, roots)?
+            defer tls.Tls.close(move conn)
+            defer abort_server(move server)
+            let plain: Vec<u8> = []
+            let tx: Vec<u8> = []
+            pump_ku_with_data(conn, mut server, 31, mut plain, mut tx)?
+            tls.Tls.update_keys(conn, req, mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            for extra in [tls.UpdateRequest.NotRequested, tls.UpdateRequest.Requested] {
+                let over = try tls.Tls.update_keys(conn, extra, mut tx)
+                assert over is .Err(.Protocol { rule: .InternalError, at: .Connected })
+                assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+                assert tls.Tls.is_alive(conn)
+            }
+            let _ = server_drain_sync(mut server, conn, tx.view_of())?
+            tx.clear()
+            assert open_srv_data(conn, mut server, "r", mut plain, mut tx)? is .Data
+            tls.Tls.update_keys(conn, req, mut tx)?
+            assert tx.len() == KEY_UPDATE_RECORD_LEN
+            tls.Tls.seal_pair(conn, "ok", "", mut tx)?
+            let got = server_drain_sync(mut server, conn, tx.view_of())?
+            assert std.bytes.eq(got.view_of(), "ok")
+            tx.clear()
+            pump_ku_with_data(conn, mut server, 31, mut plain, mut tx)?
+            tls.Tls.update_keys(conn, req, mut tx)?
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
+            assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
+            assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
         }
     }
 }
