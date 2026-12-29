@@ -697,6 +697,9 @@ while IFS= read -r f; do
     compiler/link/plan_unit/refs_types.blood) pick "compiler/link/plan_unit_tests.blood"; pick "compiler/link/plan_nominal_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/types.blood) pick "compiler/link/types_tests.blood"; pick "compiler/link/nominal_tests.blood"; pick "compiler/link/const_handoff_tests.blood"; pick "compiler/drive/generic_recursive_e2e_tests.blood"; pick "compiler/emit/cdylib_header_tests.blood" ;;
     compiler/link/rt.blood|compiler/link/reloc.blood|compiler/link/link.blood|compiler/link/prepare_direct.blood|compiler/link/prepare_direct/finish.blood|compiler/link/prepare_direct/leaves.blood|std/rt/task_box.blood) pick "compiler/link/fork_rt_tests.blood" ;;
+    compiler/link/lift_cfg.blood|compiler/link/inst_cfg.blood|compiler/cfg/renames.blood)
+      pick "compiler/drive/recursive_closure_e2e_tests.blood"
+      ;;
     compiler/eval/plan.blood|compiler/query/stage/sig.blood|compiler/query/stage/expand.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood" ;;
     compiler/eval/plan/types.blood) pick "compiler/drive/derive_phantom_discard_e2e_tests.blood"; pick "compiler/eval/plan_type_tests.blood" ;;
     compiler/eval/plan/effects.blood) pick "compiler/eval/plan_effect_tests.blood" ;;
