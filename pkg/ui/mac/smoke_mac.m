@@ -3238,6 +3238,145 @@ static bool glyph_frame(UiMetal *m, const TextRun *runs, uint32_t n, const uint8
     return ui_metal_save_png(m, png) && load_png(png, p);
 }
 
+static size_t count_alpha_lit(const uint8_t *bgra, uint32_t stride_px,
+                              uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+    size_t n = 0u;
+    for (uint32_t y = y0; y < y0 + h; y++) {
+        const uint8_t *row = bgra + ((size_t)y * stride_px + x0) * 4u;
+        for (uint32_t x = 0u; x < w; x++) {
+            if (row[x * 4u + 3u] > 40u) n++;
+        }
+    }
+    return n;
+}
+
+// Rapid offscreen frames that fill the 2048x2048 mono atlas must bypass the 1s reset cooldown and
+// recover the overflow frame itself via the one-shot reset-and-retry, while a single frame larger
+// than an empty atlas terminates without retrying and counts its committed fallback boxes.
+static bool verify_offscreen_atlas_reset(void) {
+    bool null_ok = ui_metal_atlas_overflows(NULL) == 0uLL &&
+                   ui_metal_dropped_glyphs(NULL) == 0uLL;
+
+    static const uint8_t chars[] = "WQOHNGDBRM";
+    const uint32_t nchars = 10u;
+    const uint32_t nbins = 4u;
+    const uint32_t per_frame = nchars * nbins;
+    const uint32_t w = 360u, h = 160u;
+    const size_t px_bytes = (size_t)w * h * 4u;
+    uint8_t *px = calloc(px_bytes, 1u);
+    UiMetal *m = ui_metal_create(NULL, w, h, 1.0f, true);
+    if (!px || !m) {
+        free(px);
+        ui_metal_destroy(m);
+        return false;
+    }
+
+    TextRun runs[40];
+    bool rapid_ok = true;
+    uint64_t prev_ovf = 0uLL;
+    uint32_t frames_run = 0u;
+    size_t min_probe_ink = SIZE_MAX;
+    double t0 = CACurrentMediaTime();
+    for (uint32_t f = 0u; f < 80u && prev_ovf < 2uLL; f++) {
+        uint16_t sm = (uint16_t)(92u * 64u + f * 16u);
+        for (uint32_t c = 0u; c < nchars; c++) {
+            for (uint32_t b = 0u; b < nbins; b++) {
+                uint32_t ix = c * nbins + b;
+                bool is_probe = (ix == per_frame - 1u);
+                float x = (is_probe ? 200.0f : 4.0f) + 0.25f * (float)b;
+                float rw = is_probe ? 150.0f : 180.0f;
+                TextRun tr = run(x, 0.0f, rw, (float)h, c, 1u, 92u, 0u);
+                tr.size_milli = sm;
+                runs[ix] = tr;
+            }
+        }
+        uint64_t r = ui_metal_render(m, NULL, 0, runs, per_frame, chars, nchars,
+                                     NULL, 0, NULL, 0, false, 0);
+        frames_run++;
+        if (r == 0uLL && ui_metal_dropped_frames(m) > 0uLL) {
+            rapid_ok = false;
+            break;
+        }
+        uint64_t ovf = ui_metal_atlas_overflows(m);
+        if (ovf > prev_ovf) {
+            prev_ovf = ovf;
+            memset(px, 0, px_bytes);
+            if (ui_metal_read_pixels(m, px, (uint64_t)px_bytes) != (uint64_t)px_bytes) {
+                rapid_ok = false;
+                break;
+            }
+            // A 16x24 fallback box has < 384 lit px; a real 92..112 pt 'M' has > 1000 lit px.
+            size_t ink = count_alpha_lit(px, w, 200u, 0u, 160u, h);
+            if (ink < min_probe_ink) min_probe_ink = ink;
+            if (ink <= 1000u) rapid_ok = false;
+        }
+    }
+    double elapsed_ms = (CACurrentMediaTime() - t0) * 1000.0;
+    if (min_probe_ink == SIZE_MAX) min_probe_ink = 0u;
+    uint64_t rapid_ovf = ui_metal_atlas_overflows(m);
+    uint64_t rapid_drop = ui_metal_dropped_glyphs(m);
+    rapid_ok = rapid_ok && rapid_ovf >= 2uLL && rapid_drop == 0uLL &&
+               ui_metal_dropped_frames(m) == 0uLL;
+    bool cooldown_ok = true;
+#ifdef UI_METAL_TEST
+    rapid_ok = rapid_ok && ui_metal_test_atlas_size(m) == 2048u &&
+               !ui_metal_test_atlas_overflowed(m) &&
+               ui_metal_test_cached_fallback_count(m) == 0u;
+    // Frame-start overflow reset also bypasses the 1s cooldown when offscreen.
+    uint64_t rs0 = ui_metal_test_last_atlas_reset_ns(m);
+    ui_metal_test_mark_atlas_overflow(m);
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0);
+    uint64_t rs1 = ui_metal_test_last_atlas_reset_ns(m);
+    cooldown_ok = rs0 != 0uLL && rs1 > rs0 && (rs1 - rs0) < 1000000000uLL &&
+                  !ui_metal_test_atlas_overflowed(m);
+#endif
+    free(px);
+    ui_metal_destroy(m);
+
+    // Single frame exceeding an empty 2048x2048 mono atlas plus the 128-slot spill pool.
+    const uint32_t nsizes = 32u;
+    const uint32_t total = nsizes * per_frame;
+    TextRun *big = calloc(total, sizeof(TextRun));
+    UiMetal *ms = ui_metal_create(NULL, 200u, h, 1.0f, true);
+    if (!big || !ms) {
+        free(big);
+        ui_metal_destroy(ms);
+        return false;
+    }
+    for (uint32_t s = 0u; s < nsizes; s++) {
+        uint16_t sm = (uint16_t)(96u * 64u + s * 32u);
+        for (uint32_t c = 0u; c < nchars; c++) {
+            for (uint32_t b = 0u; b < nbins; b++) {
+                TextRun tr = run(4.0f + 0.25f * (float)b, 0.0f, 180.0f, (float)h,
+                                 c, 1u, 96u, 0u);
+                tr.size_milli = sm;
+                big[s * per_frame + c * nbins + b] = tr;
+            }
+        }
+    }
+    (void)ui_metal_render(ms, NULL, 0, big, total, chars, nchars, NULL, 0, NULL, 0, false, 0);
+    uint64_t single_ovf = ui_metal_atlas_overflows(ms);
+    uint64_t single_drop = ui_metal_dropped_glyphs(ms);
+    bool single_ok = ui_metal_dropped_frames(ms) == 0uLL &&
+                     single_ovf == 1uLL && single_drop > 0uLL;
+#ifdef UI_METAL_TEST
+    single_ok = single_ok && ui_metal_test_atlas_size(ms) == 2048u &&
+                ui_metal_test_last_atlas_reset_ns(ms) == 0uLL &&
+                ui_metal_test_cached_fallback_count(ms) == 0u;
+#endif
+    free(big);
+    ui_metal_destroy(ms);
+
+    bool ok = null_ok && rapid_ok && cooldown_ok && single_ok;
+    printf("large_glyphs: offscreen_atlas=%s null=%s rapid_ovf=%llu rapid_drop=%llu "
+           "frames=%u min_ink=%zu ms=%.1f cooldown=%s single_ovf=%llu single_drop=%llu\n",
+           ok ? "ok" : "FAILED", null_ok ? "ok" : "FAILED",
+           (unsigned long long)rapid_ovf, (unsigned long long)rapid_drop,
+           frames_run, min_probe_ink, elapsed_ms, cooldown_ok ? "ok" : "FAILED",
+           (unsigned long long)single_ovf, (unsigned long long)single_drop);
+    return ok;
+}
+
 // Each letter owns a cell: total ink alone would miss holes in a title. A tiny fallback box
 // cannot satisfy these thresholds. Small-text pixels must also survive the first big upload.
 static bool verify_large_glyphs(const char *png) {
@@ -3289,15 +3428,22 @@ static bool verify_large_glyphs(const char *png) {
         ui_metal_destroy(m);
     }
 
-    // More distinct large glyphs than fit, all requested in one frame. The tail must draw a
-    // visible box and repeating this overfull frame must neither rebuild nor upload again.
-    UiMetal *m = ui_metal_create(NULL, 400, 500, 2, true);
+    // More distinct large glyphs than fit, all requested in one frame. The 140th sits in its own
+    // half so its visible fallback box can be measured, and repeating this overfull frame must
+    // neither rebuild nor upload again.
+    UiMetal *m = ui_metal_create(NULL, 800, 500, 2, true);
     if (!m) return false;
     TextRun pressure[140];
-    for (uint32_t i = 0; i < 140; i++) pressure[i] = run(0, 0, 400, 500, 0, 1, (uint16_t)(200 + i), 0);
-    Png first = {0}, again = {0}, box = {0};
+    for (uint32_t i = 0; i < 140; i++) {
+        float x = (i == 139u) ? 400.0f : 0.0f;
+        pressure[i] = run(x, 0, 400, 500, 0, 1, (uint16_t)(200 + i), 0);
+    }
+    Png first = {0}, again = {0};
     const uint8_t q[] = "Q";
     bool stable = glyph_frame(m, pressure, 140, q, 1, png, &first);
+    size_t pixels = stable ? lit(&first, 400, 0, 400, 500) : 0;
+    bool fallback = stable && pixels > 40 && pixels < 384 &&
+                    ui_metal_dropped_glyphs(m) == 12uLL;
 #ifdef UI_METAL_TEST
     uint64_t uploads = ui_metal_test_glyph_uploads(m);
     stable = stable && ui_metal_test_large_glyph_count(m) == 128 &&
@@ -3308,26 +3454,24 @@ static bool verify_large_glyphs(const char *png) {
         free(again.px); again = (Png){0};
         bool rendered = glyph_frame(m, pressure, 140, q, 1, png, &again);
         stable = stable && rendered && first.w == again.w && first.h == again.h &&
-                 memcmp(first.px, again.px, first.w * first.h * 4) == 0;
+                 memcmp(first.px, again.px, first.w * first.h * 4) == 0 &&
+                 ui_metal_dropped_glyphs(m) == 12uLL * (uint64_t)(frame + 2u);
 #ifdef UI_METAL_TEST
         stable = stable && uploads == ui_metal_test_glyph_uploads(m) &&
                  ui_metal_test_cached_fallback_count(m) == 0u &&
                  !ui_metal_test_atlas_overflowed(m);
 #endif
     }
-    bool fallback = glyph_frame(m, &pressure[139], 1, q, 1, png, &box);
-    size_t pixels = fallback ? lit(&box, 0, 0, 400, 500) : 0;
-    fallback = fallback && pixels > 40 && pixels < 384;
-#ifdef UI_METAL_TEST
     // Drawing only the previously missing 140th glyph finds all 128 earlier slots stale and
-    // schedules a reset without caching GLYPH_FALLBACK under its key.
-    fallback = fallback && ui_metal_test_cached_fallback_count(m) == 0u &&
-               ui_metal_test_atlas_overflowed(m);
-#endif
+    // recovers in place on the same offscreen frame via the one-shot reset-and-retry.
+    uint64_t dropped_before = ui_metal_dropped_glyphs(m);
+    uint64_t ovf_before = ui_metal_atlas_overflows(m);
     Png recovered = {0};
     bool did_recover = glyph_frame(m, &pressure[139], 1, q, 1, png, &recovered);
-    size_t rec_pixels = did_recover ? lit(&recovered, 0, 0, 400, 500) : 0;
-    did_recover = did_recover && rec_pixels >= 339u * 4u;
+    size_t rec_pixels = did_recover ? lit(&recovered, 400, 0, 400, 500) : 0;
+    did_recover = did_recover && rec_pixels >= 339u * 4u &&
+                  ui_metal_dropped_glyphs(m) == dropped_before &&
+                  ui_metal_atlas_overflows(m) == ovf_before + 1uLL;
 #ifdef UI_METAL_TEST
     did_recover = did_recover && ui_metal_test_large_glyph_count(m) == 1u &&
                   ui_metal_test_cached_fallback_count(m) == 0u &&
@@ -3337,11 +3481,11 @@ static bool verify_large_glyphs(const char *png) {
            stable ? "ok" : "FAILED", fallback ? "ok" : "FAILED", pixels,
            did_recover ? "ok" : "FAILED", rec_pixels);
     ok = ok && stable && fallback && did_recover;
-    free(first.px); free(again.px); free(box.px); free(recovered.px);
+    free(first.px); free(again.px); free(recovered.px);
     ui_metal_destroy(m);
 
     // Sweeping 6 large glyphs across 22 sizes (120..141 pt, 132 > 128) fills the dedicated pool on
-    // the final frame, leaves zero cached GLYPH_FALLBACK entries, and recovers on the next redraw.
+    // the final frame and recovers in place via the one-shot offscreen reset-and-retry.
     m = ui_metal_create(NULL, 6 * 200, 260, 2, true);
     if (!m) return false;
     const uint8_t abc[] = "ABCDEF";
@@ -3355,13 +3499,8 @@ static bool verify_large_glyphs(const char *png) {
         free(sweep_img.px); sweep_img = (Png){0};
         sweep_ok = glyph_frame(m, sweep_runs, 6, abc, 6, png, &sweep_img) && sweep_ok;
     }
-#ifdef UI_METAL_TEST
-    sweep_ok = sweep_ok && ui_metal_test_large_glyph_count(m) == 128u &&
-               ui_metal_test_cached_fallback_count(m) == 0u &&
-               ui_metal_test_atlas_overflowed(m);
-#endif
-    free(sweep_img.px); sweep_img = (Png){0};
-    sweep_ok = glyph_frame(m, sweep_runs, 6, abc, 6, png, &sweep_img) && sweep_ok;
+    sweep_ok = sweep_ok && ui_metal_atlas_overflows(m) == 1uLL &&
+               ui_metal_dropped_glyphs(m) == 0uLL;
     if (sweep_ok) {
         for (uint32_t i = 0; i < 6; i++) {
             size_t cell_ink = lit(&sweep_img, i * 200, 0, 200, 260);
@@ -3537,7 +3676,8 @@ static bool verify_large_glyphs(const char *png) {
     printf("large_glyphs: oversized=%s ink=%zu\n", visible ? "ok" : "FAILED", pixels);
     free(oversized.px);
     ui_metal_destroy(m);
-    return ok && visible;
+    bool atlas_reset_ok = verify_offscreen_atlas_reset();
+    return ok && visible && atlas_reset_ok;
 }
 
 typedef struct {
