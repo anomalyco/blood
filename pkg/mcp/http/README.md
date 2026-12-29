@@ -1,17 +1,93 @@
 # `pkg/mcp/http`
 
-Pure-Blood, zero-`unsafe`, sans-I/O Model Context Protocol (MCP) Streamable HTTP server and SSE
-framing core (`namespace mcp.http`, `caps: []`), layered on `pkg/mcp` and `pkg/jsonrpc`.
+> [!WARNING]
+> **The Blood TLS and cryptography used by `pkg/http` are early pre-alpha and unaudited. Do not use
+> them in production. Their APIs will change.**
 
-Any HTTP server (including `pkg/http`) can plug `mcp.http.Server` into its MCP endpoint without
-granting `pkg/http`'s six capabilities (`[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`) or
-pulling in `pkg/tls`.
+Pure-Blood, zero-`unsafe` Model Context Protocol (MCP) Streamable HTTP package
+(`namespace mcp.http`), layered on `pkg/mcp`, `pkg/mcp/client`, `pkg/jsonrpc`, and `pkg/http`:
 
-> **TLS warning:** `pkg/mcp/http` is sans-I/O and performs no socket or TLS I/O itself. When paired
-> with `pkg/http` and `pkg/tls`, note that `pkg/tls` is early pre-alpha and **unaudited**; do not
-> use it in production.
+- **Sans-I/O server and SSE framing core** (`Server`, `Request`, `Response`, `SseDecoder`,
+  `format_sse_message`, `format_sse_keepalive`): zero `needs` (no sockets, clock, or randomness).
+- **Live Streamable HTTP client** (`Client`, `Client.Config`, `Client.Error`): drives
+  `mcp.client.Client` over a caller-provided `http.Client` and `std.sys.Clock` (following the
+  `pkg/otel/http` pattern). Never opens sockets directly.
+- **Live `pkg/http` server adapter** (`Server.handle_http`, `Server.finish_http_response`,
+  `Server.http_config`, `from_http_request`, `to_http_response`, `to_http_response_head`,
+  `mint_session_id`, `register_routes`): bridges `http.Request` / `http.Response` /
+  `http.ResponseHead` and `mcp.http.Server`.
 
-## Supported protocol surface
+`pkg/mcp/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` to match its
+`pkg/http` dependency, and has no `provide` sites of its own.
+
+## TLS providers (`http.Tls`, `http.tls`, `tls.openssl`)
+
+`mcp.http.Client` depends only on the `http.Client` service. Callers choose the transport and TLS
+layer in `provide { ... }`:
+
+- `http.ClientFetch` / `http.Client.Live` / `http.Client.Reactor` require `tls.Tls` (for example
+  `tls.Unaudited` from `pkg/tls` for non-production use, or `pkg/tls/openssl` where an OpenSSL
+  backend is provided).
+- Lower-level `http.HttpStream` callers use `http.Tls` (`http.tls.Live` or `http.TlsNone`).
+- `Client.Config.client_fetch_config()` enables `allow_http` and `allow_private_ips` only for a
+  valid cleartext IPv4 loopback literal (`http://127.0.0.1[:port]...`, without userinfo or
+  fragment); all other endpoints keep `http.ClientFetchConfig.default()` (HTTPS-only, global IPs).
+  Because `ClientFetchConfig` applies scope-wide to its `http.ClientFetch` layer, keep it dedicated
+  to the MCP client.
+
+## Live client (`mcp.http.Client`)
+
+- **Dual-era Streamable HTTP:** `2026-07-28` and legacy `2025-03-26` / `2025-06-18` / `2025-11-25`.
+  Sends `Content-Type: application/json`, `Accept: application/json, text/event-stream`,
+  `MCP-Protocol-Version` (omitted only on `initialize`), `Mcp-Session-Id` (legacy, captured from
+  `initialize`), `Mcp-Method` (`2026-07-28` SEP-2243), `Mcp-Name` (from `SendContext.mcp_name`),
+  and caller/`x-mcp-header` (`RequestOptions.headers`) entries. Rejects CR, LF, and control
+  characters in header values and bearer tokens.
+- **Responses:** handles `200 application/json`, `200 text/event-stream` (incremental SSE framing in
+  strict receive order; notifications and progress are buffered for `Client.take_events`), and
+  `202 Accepted` for notifications. If an SSE stream ends before the request's reply arrives, the
+  call fails immediately with `mcp.client.Error.Kind.ReplyLost`.
+- **`Auto` probe:** probes `server/discover` with `min(5s, startup_timeout / 3)` (or `5s` when
+  `startup_timeout` is `.None`). **Never** treats `408` or `429` as legacy. Falls back to legacy
+  `initialize` on `400`/`404`/`405` or legacy JSON-RPC errors (`-32601`/`-32602`/`-32600`), and on
+  probe timeout or `5xx`. Timeout and `5xx` fallbacks leave `Client.cacheable_prior()` as `.None` so
+  silence and `5xx` are never cached as legacy, and preserve the original probe error in
+  `Client.Error.inner` (with the legacy failure in `fallback_error`) if fallback also fails.
+- **Safe-on retries:** reuses `mcp.client.RetryPolicy` (default 2 retries: `250 ms`, `1 s`; opt out
+  with `mcp.client.RetryPolicy.disabled()`). Retries connect and idempotent read calls on `408`,
+  `429`, `5xx` (except `501`), and transient transport errors, honoring `Retry-After` (via
+  `http.parse_retry_after_ns`) bounded by the remaining deadline. **Never** retries a `MayHaveRun`
+  `tools/call` (or non-idempotent `Client.request`).
+- **Timeouts (`Option<Duration>`):** `30s` `startup_timeout`, `15s` `read_timeout`, `30s`
+  `list_all_timeout`, `call_timeout` (`idle: 5m`, `total: .None`), and `1s` `delete_timeout` for
+  best-effort legacy session `DELETE` on `Client.close` (reuses the last `Authorization` header and
+  never triggers token refresh).
+- **Auth and session expiry:** `401` and `403` fail with `Execution.NotStarted` and preserve
+  `WWW-Authenticate` on `Client.Error.www_authenticate` (multiple headers joined with `", "`) for
+  `pkg/mcp/oauth`. Legacy `404` (and uninitialized `400`) session expiry clears `session_id` and
+  returns `HttpKind.SessionExpired`.
+- **Secret redaction:** `Show` on `Client.Config` redacts `bearer` and `Authorization`,
+  `Proxy-Authorization`, and `Cookie` header values; `Show` on `Client` prints only `has_auth`.
+
+## Live server adapter (`pkg/http`)
+
+- `Server.http_config()` returns an `http.Config` matching `max_message_bytes`, `max_header_bytes`,
+  and `max_headers` (replacing `pkg/http`'s 1 MiB / 32-header defaults).
+- `from_http_request` copies every header line in wire order (preserving duplicates so `Server`
+  rejects duplicate `Origin`, `Host`, `Content-Type`, `MCP-Protocol-Version`, `Mcp-Session-Id`,
+  `Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*`) and rejects bodies above `max_body_bytes` with
+  `Error.Kind.BodyTooLarge` before copying.
+- `Server.handle_http` enforces `max_headers` (`431`), `max_message_bytes` (`413`), and UTF-8 header
+  decoding (`400`), supplies `std.sys.Clock.now()`, and calls `mint_session_id()` (128 bits from
+  `std.sys.Random`, 32 lowercase hex chars) only when a legacy `initialize` arrives.
+- Synchronous `http.App` handlers call `Server.finish_http_response` (returning
+  `200 application/json` via `take_json_reply` when no call notifications were emitted, or
+  `200 text/event-stream` via `take_stream_frames` otherwise). Streaming `http.Exchange` handlers
+  (including incremental `POST` SSE and legacy `GET` SSE listen streams) use `to_http_response_head`
+  with `http.Outcome.Pull` / `http.Outcome.Sse`, `Server.take_stream_frames`, and
+  `Server.disconnect`.
+
+## Supported server protocol surface
 
 - **Dual-era Streamable HTTP:** `2025-06-18`, `2025-11-25`, and `2026-07-28` (set
   `Server.Config.era = .ModernOnly` to disable legacy sessions and return `405` with `Allow: POST`
@@ -19,68 +95,51 @@ pulling in `pkg/tls`.
   resumption (removed in `2026-07-28`, SEP-2575) are intentionally excluded.
 - **Stateless `2026-07-28` isolation (SEP-2567):** every `2026-07-28` `POST` runs against its own
   fresh `mcp.Session` keyed by a monotonic `stream_id: u64`. Concurrent clients sending identical
-  JSON-RPC IDs (such as `"id": 1`) never collide, `saw_modern` never leaks across requests, and
-  `Mcp-Session-Id` is never minted or required.
-- **Legacy `Mcp-Session-Id` sessions (`2025-06-18`, `2025-11-25`):** stored in a `std.BTreeMap`
-  (never an unseeded `std.Map`), bounded by `max_sessions` (default `1_024`, returning `503` when
-  full after eviction) and `session_ttl_ns` (default 30 minutes, evicted lazily on access and
-  explicitly via `Server.evict_expired`). `DELETE` removes the session, closes its active streams,
-  and returns `204`.
-  - **Caller-supplied clock and CSPRNG:** because `caps: []` includes neither `Clock` nor `Random`,
-    callers pass monotonic `now_ns: u64` and `new_session_id: Option<str>` to `Server.handle`.
-    Callers **MUST** generate `new_session_id` with a cryptographically secure random source (for
-    example, at least 128 bits from `std.sys.Random`). Values are validated to `1..=256` visible
-    ASCII bytes (`0x21..=0x7E`) via `SessionId.parse`.
-- **DNS rebinding protection:** `OriginPolicy` defaults to `.LoopbackOnly` (allowing `http` and
-  `https` on `localhost`, `127.0.0.1`, and `[::1]` with valid ports `1..=65535`, parsed via
-  `std.url.parse` with strict RFC 6454 origin checks so `http://localhost.evil.com`, `"null"`,
-  userinfo, paths, and port `0` return `403 Forbidden`). Missing `Origin` is allowed for non-browser
-  clients. Duplicate or CTL-bearing `Host` headers are always rejected (`403`). When `allowed_hosts`
-  is non-empty, `Host` is required and matched case-insensitively; when empty and `origin` is
-  `.LoopbackOnly`, any present `Host` must be a loopback host (`localhost`, `127.0.0.1`, `[::1]`,
-  optional port `1..=65535`) to block DNS-rebinding `GET` requests that omit `Origin` (missing
-  `Host` is allowed only when `allowed_hosts` is empty).
-- **HTTP and SEP-2243 header validation:**
-  - All requests enforce `max_headers` (default `128`) and `max_header_bytes` (default `65_536`)
-    before scanning headers (`431`). Open streams are bounded by `max_streams` (default `1_024`,
-    `503` after evicting expired sessions), `max_listen_streams_per_session` (default `4`, `429`),
-    and `max_stream_buffer_bytes` (default 16 MiB; drops notifications when full, never drops final
-    replies). Unsolicited legacy notifications are delivered to at most one open `GET` stream per
-    session.
-  - `POST` enforces `max_message_bytes` (`413`, `-32600`), `Content-Type: application/json` (`415`,
-    ignoring parameters), and `Accept` covering both `application/json` and `text/event-stream`
-    (`406`, honoring `q=0` and specificity for wildcards).
-  - `2026-07-28` requests validate `MCP-Protocol-Version` against
-    `params._meta["io.modelcontextprotocol/protocolVersion"]` (`400` with `-32020`
-    `ERROR_HEADER_MISMATCH`, or `-32022` when unsupported), `Mcp-Method`, `Mcp-Name` (built-in
-    `tools/call`, `prompts/get`, `resources/read`, plus `extra_name_mappings` for extensions), and
-    `Mcp-Param-*` from `x-mcp-header` annotations on statically reachable `inputSchema.properties`
-    (deduplicated last-key-wins via `std.BTreeMap`, with `=?base64?...?=` decoding). Set
-    `require_standard_headers: .IfPresent` to validate only headers that are sent.
-- **SSE framing and cancellation:** `format_sse_message` emits `event: message\ndata: <line>\n\n`
-  (rejecting embedded CR/LF, with no `id:` field) and `format_sse_keepalive` emits
-  `: keepalive\n\n`. SSE responses include `X-Accel-Buffering: no` and `Cache-Control: no-cache`.
-  Call `Server.disconnect(stream_id)` when a client closes the stream to obtain the cancelled
-  `mcp.CallId`. When a handler replies without emitting any `CallNotification`s,
-  `Server.take_json_reply(stream_id)` returns the raw JSON body so the adapter may respond with
-  `200 application/json` instead of SSE; otherwise drain frames with `Server.take_stream_frames`.
+  JSON-RPC IDs never collide, `saw_modern` never leaks across requests, and `Mcp-Session-Id` is
+  never minted or required.
+- **Legacy `Mcp-Session-Id` sessions (`2025-06-18`, `2025-11-25`):** stored in a `std.BTreeMap`,
+  bounded by `max_sessions` (default `1_024`, `503` when full after eviction) and `session_ttl_ns`
+  (default 30 minutes). `DELETE` removes the session, closes its active streams, and returns `204`.
+  `Server.disconnect` cancels unfinished legacy calls directly via `mcp.Session.cancel` to free
+  their in-flight slot.
+- **DNS rebinding protection:** `OriginPolicy` defaults to `.LoopbackOnly` (`localhost`,
+  `127.0.0.1`, `[::1]`, ports `1..=65535`). Missing `Origin` is allowed for non-browser clients.
+  Duplicate or CTL-bearing `Host` headers are rejected (`403`).
+- **HTTP and SEP-2243 header validation:** enforces `max_headers` (`128`), `max_header_bytes`
+  (`65_536`), `max_streams` (`1_024`), `max_listen_streams_per_session` (`4`),
+  `max_stream_buffer_bytes` (16 MiB; drops notifications when full, never final replies),
+  `max_message_bytes` (16 MiB, `413`), `Content-Type: application/json` (`415`), `Accept` (`406`),
+  `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, and `Mcp-Param-*` (`x-mcp-header`,
+  last-key-wins).
 
-## Why SSE framing and `SseDecoder` live here
+## Design decisions and trade-offs
 
-`pkg/mcp/http` includes `format_sse_message`, `format_sse_keepalive`, and a small, bounded,
-linear-time `SseDecoder` so that `mcp.http` stays at `caps: []` instead of depending on `pkg/http`
-and forcing callers to grant `pkg/http`'s six capabilities. Callers already using `pkg/http` can
-use `http.SseParser` and `http.SseWriter` directly.
-
-## Design trade-offs and notes
-
+- **One package (`pkg/otel/http` pattern):** `pkg/mcp/http` wires directly onto `pkg/http` instead
+  of splitting out a separate `mcp.http.io` package, while keeping `Server` and `SseDecoder` free of
+  I/O effects (`needs`).
+- **Why `SseDecoder` and `format_sse_message` stay here:** `pkg/http`'s `http.SseParser` hardcodes
+  `SSE_LINE_MAX` at 1 MiB and `SSE_DATA_MAX` at 4 MiB (below MCP's configurable 16 MiB default
+  `max_message_bytes`), and both `http.SseParser` and `http.SseWriter` expose `std.bytes.Bytes` in
+  their public API. Keeping `mcp.http.SseDecoder` preserves configurable per-event bounds,
+  `Vec<u8>`/`[u8]` public signatures, and strict rejection of embedded CR/LF with no `id:` field.
 - **No `std.bytes.Bytes` in `pub` signatures:** request/response bodies and SSE frames use
   `Vec<u8>` and `[u8]`.
-- **Per-request `Catalog` clone on `2026-07-28`:** each stateless request constructs a fresh
-  `mcp.Session` from `Server`'s stored `Session.Config` and `Catalog` snapshot for strict isolation.
-  If a future workload serves very large catalogs at high request rates, sharing `Catalog` across
-  sessions belongs in `pkg/mcp`.
 - **Single-value header discipline:** duplicate `Origin`, `Host`, `Content-Type`,
   `MCP-Protocol-Version`, `Mcp-Session-Id`, `Mcp-Method`, `Mcp-Name`, or recognized `Mcp-Param-*`
-  headers are rejected rather than picking the first or last value, preventing header-smuggling
-  disagreements with intermediaries.
+  headers are rejected rather than picking the first or last value.
+- **Per-request `Catalog` clone on `2026-07-28`:** each stateless request constructs a fresh
+  `mcp.Session` from `Server`'s stored `Session.Config` and `Catalog` snapshot for strict isolation.
+- **Honest `pkg/http` limitations:**
+  - `http.ClientFetch` buffers the entire response body inside `http.Client.open` (capped by
+    `max_response_bytes`, set to `max_message_bytes`), so SSE events are delivered after the server
+    finishes the response rather than chunk-by-chunk, and a long SSE stream's total wire size is
+    capped at `max_message_bytes`. Provide `http.Client.Reactor` for incremental chunk streaming and
+    keep-alive pooling.
+  - `http.Client.open` enforces `ClientTimeout` (`connect_ms`, `headers_ms`, `idle_ms`, `total_ms`)
+    at millisecond granularity (`0` disables a phase). Per-chunk idle resets are enforced by the
+    underlying `http.Client` layer's `idle_ms` plus `Client`'s loop check on each returned chunk;
+    `http.Client.read_body` does not accept a separate per-call deadline argument.
+  - `http.ClientFetch` is single-hop (no automatic redirects) and dials IPv4 only; `http://[::1]`
+    is not enabled by `client_fetch_config()`.
+  - `mcp.http.Client` does not open a background legacy `GET` SSE listen stream for unsolicited
+    server-initiated notifications; `POST` SSE responses are handled directly.
