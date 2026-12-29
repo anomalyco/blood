@@ -45,12 +45,14 @@ blood build --dev bdev.main -o /tmp/blood-dev
   non-UTF-8 filenames (and files inside an existing non-UTF-8 parent directory) never alias a
   `U+FFFD` sibling. Missing UTF-8 parent directories are created via `std.sys.Fs.make_dir_all`;
   missing non-UTF-8 parent directories fail closed with exit 2 because `std.sys.Fs` does not yet
-  provide `make_dir_all_os` in the released `std-store`. `--repo`, `--blood` (and `BLOOD`), and
+  provide `make_dir_all_os`. `--repo`, `--blood` (and `BLOOD`), and
   `--bbench` feed `str`-only `std.sys` APIs and reject invalid UTF-8 with exit 2 before any side
   effects. `--runs` is bounded to `1..10000`, `--warmup` to `0..10000`, and `--threads` to `1..8`.
 - **No hostnames or paths emitted:** JSONL output, `--dry-run` JSON, and stderr diagnostics omit
   or redact hostnames and filesystem paths. `host_profile` records only `os`, `arch`, `cpu`,
-  `cores` (via `blood-dev`'s `ab_cpu_count`), and `mem_bytes`, alongside optional `host_load_1m`
+  `cores` (online host CPUs via `blood-dev`'s `ab_cpu_count`, falling back to `1` if unavailable;
+  unlike process-affinity counts, `taskset`/cpuset limits are not subtracted), and `mem_bytes`,
+  alongside optional `host_load_1m`
   (via `ab_read_loadavg`, non-negative 1-minute load), Linux `steal_jiffies`, and
   `peak_rss_floor_bytes` (`/usr/bin/time`
   baseline on `true`). Custom `--out` paths are displayed as their basename in `--dry-run`,
