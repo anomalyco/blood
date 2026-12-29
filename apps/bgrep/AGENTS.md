@@ -74,7 +74,10 @@ pinned UCD 16.0.0 tables.
   (not `-U`, `--passthru`, `-c`, `--count-matches`, `--files-without-match`) search them and
   print `WARNING: stopped searching binary file after match (found "\0" byte around offset N)`;
   otherwise (including `at < peek_len`, `peek_len == 0`, or `--mmap`) the file is skipped.
-  Named binary files print `binary file matches (found "\0" byte around offset N)` in line output;
+  Named binary files print `binary file matches (found "\0" byte around offset N)` in line output
+  (and buffered explicit streams — stdin, pipes/FIFOs, and `--no-mmap` files — likewise print
+  matching complete lines inside the unstripped `BOM_PEEK` first, stopping without a notice if `-m`
+  is exhausted there; mapped regular files print only the notice);
   `-c`, `-l` and `--json` print a count, path or records instead (`emit_explicit_binary_hit`).
 - Flushing: `SinkMode.LineFlush` (TTY or `--line-buffered`) flushes per line only for `--json`
   and `--vimgrep`; other output flushes per rendered chunk. `SinkMode.Flush` uses 64 KiB

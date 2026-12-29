@@ -31,7 +31,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 
 - `k2-stage2.sh`, `stage-bootstrap-ws.sh` — stage-2 self-hosting verification and bootstrap staging
 - `build-linux-compiler-release.sh`, `build-linux-tarballs.sh`, `build-macos-tarball.sh`, `prepare-almalinux8-sysroot.sh`, `linux-glibc228-compat.c` — compiler and tool release builds
-- `release-tarball-lib.sh`, `release-readme.sh` (`release-readme-test.sh`), `check-release-tarball.sh` (`check-release-tarball-test.sh`) — tarball packaging, generated READMEs, and verification
+- `release-tarball-lib.sh`, `release-readme.sh` (`release-readme-test.sh`) - tarball packaging and generated READMEs (archive verification lives in `bdev release-check`)
 - `win-release-readme.md`, `win-release-smoke.sh`, `win-release-targets.tsv` — Windows release packaging and smoke tests
 - `stage-compiler-share.sh` (`stage-compiler-share-test.sh`) — stage the `share/` directory and migration metadata for a compiler release
 - `check-packaged-std.sh`, `smoke-linux-compiler-release.sh`, `smoke-real-pkg.sh` (`smoke-real-pkg-test.sh`) — release and package smoke checks

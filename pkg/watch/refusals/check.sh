@@ -6,8 +6,6 @@
 #   sh pkg/watch/refusals/check.sh [path/to/blood]
 set -u
 unset CDPATH BLOOD_DB
-BLOOD_DAEMON=0
-export BLOOD_DAEMON
 blood=${1:-blood}
 script_dir=$(dirname -- "$0") || exit 1
 here=$(cd -- "$script_dir" && pwd -P) || exit 1
