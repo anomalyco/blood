@@ -9,7 +9,7 @@ Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.
 - **Write Blood (syntax, idioms, CLI, stdlib & `pkg/`):** [skills/blood/SKILL.md](skills/blood/SKILL.md)
 - **Compiler/stdlib/pkg workflow:** [docs/compiler-workflow.md](docs/compiler-workflow.md)
 - **Style, naming, UI & build DSLs:** [docs/style.md](docs/style.md) (naming, folders, visibility, APIs, [build DSLs](docs/style.md#build-dsls-from-ordinary-functions), lint), [native and terminal UI](docs/guide/ui.md).
-- **Visibility today:** write `pub` on exported items and `pub struct` fields, `priv` on hidden ones; never leave new helpers bare. Before changing an existing `priv`, check the [planned visibility rules](docs/style.md#visibility).
+- **Visibility today:** write `pub` on exported items and exported `pub struct` fields, `priv` on hidden ones; never leave new helpers bare. Before changing an existing `priv`, check the [planned visibility rules](docs/style.md#visibility).
 - **Architecture, owners & PR review:** [docs/invariants.md](docs/invariants.md) (check before adding a helper, parser, walker, or cache).
 - **Defaults & trust boundaries:** [docs/blood-defaults.md](docs/blood-defaults.md)
 - **Profiling & speed:** [docs/guide/perf.md](docs/guide/perf.md)
@@ -36,7 +36,7 @@ Set `BLOOD_STD_STORE=0` (or empty) to disable the sealed `std-store` ([blood-def
 
 ## Docs in the code
 
-`blood map compiler/own --docs` lists what a directory holds, and `blood show --docs std.Vec.get` prints one definition's docs. Change `///` comments, `Note` text and CLI behavior with the code, plus any version or table a drift test compares.
+`blood map compiler/own --docs` lists what a directory holds, and `blood show --docs std.Vec.get` prints one definition's docs. Change `///` comments, `Note` text and CLI behavior in the same commit as the code, plus any version or table a drift test compares.
 
 ## Invariants
 
