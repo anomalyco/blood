@@ -238,7 +238,11 @@ priv fn DarwinWatch.emit(mut dw: DarwinWatch, mut core: Core, idx: u64, rec: std
     // rename, and the entry's birth time separates a create from the first change to a file that
     // already existed, without treating non-UTF-8 paths as absent.
     let since_ns: i64 = std.sys.pal_watch_darwin_started_ns(r.ctx)
-    let sighted: DarwinSighted = darwin_sight_path(dw.path.view_of(), dw.known[idx], since_ns)
+    let case_flags: u32 = std.sys.PAL_WATCH_DARWIN_ITEM_RENAMED
+        | std.sys.PAL_WATCH_DARWIN_ITEM_REMOVED
+    let check_rel: [u8] = if (rec.flags & case_flags) != 0u32 { dw.rel.view_of() } else { b"" }
+    let sighted: DarwinSighted =
+        darwin_sight_path(dw.path.view_of(), dw.known[idx], since_ns, check_rel)
     let kind: Kind = match darwin_kind_of(rec.flags, sighted) {
         .Some(k) => k,
         .None => return false,
@@ -249,9 +253,88 @@ priv fn DarwinWatch.emit(mut dw: DarwinWatch, mut core: Core, idx: u64, rec: std
     false
 }
 
+/// Whether `real` ends with `rel` on a `/` component boundary, ignoring any root-prefix alias
+/// such as `/var` vs `/private/var`.
+priv fn darwin_ends_with_rel(real: [u8], rel: [u8]) -> bool {
+    real.len > rel.len
+        && real[real.len - rel.len - 1u64] == '/'
+        && std.bytes.eq(real[real.len - rel.len..real.len], rel)
+}
+
+/// Asks `std.os.physical_path` (`F_GETPATH` via `O_RDONLY | O_NONBLOCK`) whether `path`'s stored
+/// on-disk spelling ends with `rel`. Returns `.None` when the caller should fall back to scanning
+/// the parent directory (non-UTF-8 path, `EACCES` on an unreadable entry, or other non-absence
+/// error).
+priv fn darwin_physical_matches(path: [u8], rel: [u8]) -> Option<bool> needs { std.os.Libc } {
+    let text: str = match try std.bytes.to_str(path) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    match try std.os.physical_path(text) {
+        .Ok(real) => .Some(darwin_ends_with_rel(real, rel)),
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR { .Some(false) } else { .None }
+        },
+    }
+}
+
+/// Streams `parent` for a byte-exact `leaf` entry. Fails open (`true`) on unreadable directories
+/// or read errors so a live file is never falsely reported deleted.
+priv fn darwin_parent_has_leaf(parent: [u8], leaf: [u8]) -> bool needs { std.os.Libc } {
+    let dir: std.os.DirFd = match try std.os.DirFd.open_dir_bytes(parent) {
+        .Ok(d) => d,
+        .Err(std.os.Errno { code }) => return code != std.os.ENOENT && code != std.os.ENOTDIR,
+    }
+    defer std.os.DirFd.close_quiet(move dir)
+    let cur = std.os.DirCursor.new()
+    let buf = std.text.into_bytes("")
+    loop {
+        match try cur.next(dir, mut buf, 16384u64) {
+            .Ok(.Some(d)) => {
+                if std.bytes.eq(buf.view_range(d.name_off, d.name_off + d.name_len), leaf) {
+                    return true
+                }
+            },
+            .Ok(.None) => return false,
+            .Err(_) => return true,
+        }
+    }
+}
+
+/// Whether `path` still exists under its exact stored spelling for `rel` on case-insensitive APFS.
+/// Readable files and directories take the `O(1)` `F_GETPATH` path; symlinks (which `O_RDONLY`
+/// would follow), special files, unreadable entries and non-UTF-8 paths check the parent's stored
+/// spelling and scan its entries for an exact leaf match.
+priv fn darwin_has_stored_name(
+    path: [u8],
+    rel: [u8],
+    stat: std.sys.CStat,
+) -> bool needs { std.os.Libc } {
+    if std.os.target_os() != 1u8 || rel.len == 0u64 { return true }
+    let kind = std.sys.stat_meta(stat).kind
+    if kind is .File || kind is .Dir {
+        if darwin_physical_matches(path, rel) is .Some(ok) { return ok }
+    }
+    let .Some(slash) = std.bytes.rfind_byte(path, '/') else { return true }
+    let parent: [u8] = if slash == 0u64 { b"/" } else { path[0u64..slash] }
+    let leaf: [u8] = path[slash + 1u64..path.len]
+    if leaf.len == 0u64 { return true }
+    if std.bytes.rfind_byte(rel, '/') is .Some(rel_slash) {
+        if darwin_physical_matches(parent, rel[0u64..rel_slash]) is .Some(false) { return false }
+    }
+    darwin_parent_has_leaf(parent, leaf)
+}
+
 /// Probes raw OS-byte `path` with `lstat` and classifies it against `known` and `since_ns`
-/// without requiring valid UTF-8.
-priv fn darwin_sight_path(path: [u8], known: std.Map<Vec<u8>, bool>, since_ns: i64) -> DarwinSighted needs { std.os.Libc } {
+/// without requiring valid UTF-8. When `check_rel` is non-empty on macOS, also verifies that the
+/// filesystem still stores that exact relative spelling so a case-only rename reports the old name
+/// as `Gone` instead of matching the new name through case-insensitive `lstat`.
+priv fn darwin_sight_path(
+    path: [u8],
+    known: std.Map<Vec<u8>, bool>,
+    since_ns: i64,
+    check_rel: [u8] = b"",
+) -> DarwinSighted needs { std.os.Libc } {
     let st: Option<std.sys.CStat> = try {
         Option.Some(std.os.lstat_bytes(path)?)
     } catch {
@@ -259,7 +342,9 @@ priv fn darwin_sight_path(path: [u8], known: std.Map<Vec<u8>, bool>, since_ns: i
     }
     match st {
         .Some(stat) => {
-            if std.Map.index_of_slice_opt(known, path) is .Some {
+            if !darwin_has_stored_name(path, check_rel, stat) {
+                DarwinSighted.Gone
+            } else if std.Map.index_of_slice_opt(known, path) is .Some {
                 DarwinSighted.Known
             } else if darwin_born_after(stat, since_ns) {
                 DarwinSighted.Newborn
