@@ -1479,22 +1479,36 @@ mode_stage() {
     [ ! -L "$_root/releases/pending" ] || die "refusing symlink: $_root/releases/pending"
     assert_no_symlink_components "$_root/releases"
     assert_no_symlink_components "$_root/releases/pending"
-    _pending=$_root/releases/pending/v$_version.md
+    _upgrade_max_bytes=65536
+    _pending_upgrade=$_root/releases/pending/v$_version.upgrade.md
     _upgrade=$share_out/migrations/UPGRADE.md
-    if [ -e "$_pending" ] || [ -L "$_pending" ]; then
-        [ -f "$_pending" ] && [ ! -L "$_pending" ] || die "pending release notes are not a regular file: $_pending"
-        [ -s "$_pending" ] || die "pending release notes are empty: $_pending"
-        file_has_no_nul "$_pending" || die "pending release notes contain NUL bytes: $_pending"
-        _pending_bdev=$(to_bdev_path "$_pending") || die "cannot convert path for bdev"
-        "$bdev" release-diff --check "$_pending_bdev" --max-bytes 4096 || die "release-diff validation failed for $_pending"
-        copy_file_atomic "$_pending" "$_upgrade"
+    if [ -e "$_pending_upgrade" ] || [ -L "$_pending_upgrade" ]; then
+        [ -f "$_pending_upgrade" ] && [ ! -L "$_pending_upgrade" ] || die "pending upgrade guide is not a regular file: $_pending_upgrade"
+        [ -s "$_pending_upgrade" ] || die "pending upgrade guide is empty: $_pending_upgrade"
+        file_has_no_nul "$_pending_upgrade" || die "pending upgrade guide contains NUL bytes: $_pending_upgrade"
+        _pending_bdev=$(to_bdev_path "$_pending_upgrade") || die "cannot convert path for bdev"
+        "$bdev" release-diff --check "$_pending_bdev" --max-bytes "$_upgrade_max_bytes" || die "release-diff validation failed for $_pending_upgrade"
+        copy_file_atomic "$_pending_upgrade" "$_upgrade"
     else
         if [ "$_require_upgrade" = 1 ]; then
-            die "missing required release notes: $_pending"
+            die "missing required upgrade guide: $_pending_upgrade"
         fi
-        printf '# Upgrading to Blood %s\n\nDraft check build: `releases/pending/v%s.md` has not been added yet.\n' "$_version" "$_version" > "$_upgrade" || die "cannot write placeholder UPGRADE.md"
+        printf '# Upgrading to Blood %s\n\nDraft check build: `releases/pending/v%s.upgrade.md` has not been added yet.\n' "$_version" "$_version" > "$_upgrade" || die "cannot write placeholder UPGRADE.md"
         _upgrade_bdev=$(to_bdev_path "$_upgrade") || die "cannot convert path for bdev"
-        "$bdev" release-diff --check "$_upgrade_bdev" --max-bytes 4096 || die "release-diff validation failed for placeholder UPGRADE.md"
+        "$bdev" release-diff --check "$_upgrade_bdev" --max-bytes "$_upgrade_max_bytes" || die "release-diff validation failed for placeholder UPGRADE.md"
+    fi
+
+    # User-facing release notes (GitHub Release body and /changelog) are uncapped and not packaged
+    # into the compiler archive; still validate them for UTF-8, NUL bytes, leaks, and tooling.
+    _pending_notes=$_root/releases/pending/v$_version.md
+    if [ -e "$_pending_notes" ] || [ -L "$_pending_notes" ]; then
+        [ -f "$_pending_notes" ] && [ ! -L "$_pending_notes" ] || die "pending release notes are not a regular file: $_pending_notes"
+        [ -s "$_pending_notes" ] && LC_ALL=C grep -q -- '[^[:space:]]' "$_pending_notes" || die "pending release notes are empty: $_pending_notes"
+        file_has_no_nul "$_pending_notes" || die "pending release notes contain NUL bytes: $_pending_notes"
+        _notes_bdev=$(to_bdev_path "$_pending_notes") || die "cannot convert path for bdev"
+        "$bdev" release-diff --check "$_notes_bdev" --max-bytes 0 || die "release-diff validation failed for $_pending_notes"
+    elif [ "$_require_upgrade" = 1 ]; then
+        die "missing required release notes: $_pending_notes"
     fi
 
     _mig_src=$_root/releases/migrations

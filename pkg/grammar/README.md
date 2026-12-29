@@ -6,17 +6,21 @@ Pure-Blood constrained-decoding engine with a C11 shared-library ABI (`bg_*`) su
 
 - `package.blood`, `*.blood` — `grammar` package source at the package root
 - `include/blood_grammar.h` — C11 header (status/dialect/flag constants, lifetime contract, `bg_*` exports)
-- `build.sh` — builds `libblood_grammar.{so,dylib}`
 - `test_capi.c` — standalone C11 ABI and concurrency test
 
 ## Build and test
 
 ```sh
-./pkg/grammar/build.sh -o target/libblood_grammar.so
+mkdir -p target
+blood build grammar --release --emit cdylib -o target/libblood_grammar.so
 cc -std=c11 -Wall -Wextra -Werror -O2 -Ipkg/grammar/include pkg/grammar/test_capi.c \
   target/libblood_grammar.so -Wl,-rpath,'$ORIGIN' -lpthread -o target/test_capi
 ./target/test_capi
 ```
+
+On macOS, use `target/libblood_grammar.dylib` instead of `target/libblood_grammar.so` and
+replace `-Wl,-rpath,'$ORIGIN'` with `-Wl,-rpath,@loader_path`. Pass `--db DIR` to use a separate
+compiler store, `--emit-header PATH` to emit a C header, or set `BLOOD_CPU` to pick a target CPU.
 
 Blood unit tests:
 

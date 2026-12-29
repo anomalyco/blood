@@ -532,11 +532,19 @@ test "lsp_backend: mounted std-store hover and dot-call hover (frozen), local st
             .None => assert false
         }
 
-        // 3. Invalid explicit `std_store` fails closed (returns `LspReply.None`, never false-green or bogus errors).
+        // 3. Invalid explicit `std_store` fails closed with an error `ShowMessage` (never
+        // false-green or bogus diagnostics).
         let be_bad = lsp_backend_new(LspBackendConfig { root: "$dir/app", std_store: .Some("$dir/no-such-sysroot"), identity: id })
         defer lsp_backend_close(mut be_bad)
         let r_bad = lsp_backend_handle(mut be_bad, .DidOpen { doc: lt_doc(app_uri, 1i64, "namespace app;\npub fn main() -> u64 { 0 }\n") })
-        assert r_bad is .None && !be_bad.std_loaded
+        let .ShowMessage { kind: bad_kind, message: bad_msg } = r_bad else {
+            assert false
+            return
+        }
+        assert bad_kind == .Error
+        assert bad_msg.starts_with("blood lsp: std-store ")
+        assert bad_msg.contains("no-such-sysroot")
+        assert !be_bad.std_loaded
     }
 }
 
@@ -5525,13 +5533,12 @@ test "lsp_backend: reuses in-memory stat cache, admits unsaved files, and keeps 
         assert qv2_run(inv, root.clone(), mut QueryStd {}, id.clone(), mut prof)?.code == 0u8
         let tree_before = lt_tree_snapshot(db.clone())?
 
-        // Wait until the closed helper's timestamp clears the stat-cache cutoff.
-        if blood.drive_core.probe_stat("$root/src/helper.blood") is .Some(st) {
-            for _ in 0u64..300u64 {
-                if blood.drive_core.probe_stat_safe(st, blood.drive_core.probe_cutoff()) { break }
-                provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(5)) }
-            }
-        }
+        // Wait until every discovered dir and file clears the stat-cache cutoff (up to 5 s, past
+        // the 2,020 ms window required for whole-second timestamps).
+        assert staged_wait_settled([
+            root.clone(), "$root/src", "$root/package.blood",
+            "$root/src/helper.blood", "$root/src/main.blood",
+        ])
 
         let be = lsp_backend_new(LspBackendConfig { root: root.clone(), db: db.clone(), identity: id.clone() })
         defer lsp_backend_close(mut be)
@@ -5602,5 +5609,649 @@ test "lsp_backend: reuses in-memory stat cache, admits unsaved files, and keeps 
 
         lsp_backend_close(mut be)
         assert be.stats.sources.is_empty() && be.stats.discovery.is_empty()
+    }
+}
+
+/// Reports whether `reply` is a `Diagnostics` sweep that keeps `uri` in `active_uris`.
+priv fn lsp_reply_active_has(reply: blood.lsp.LspReply, uri: str) -> bool {
+    reply is .Diagnostics { active_uris: .Some(active), .. } && active.contains_str(uri)
+}
+
+/// Reports whether `reply` is a `Diagnostics` sweep omitting `uri` from `batch` and `active_uris`.
+priv fn lsp_reply_clears(reply: blood.lsp.LspReply, uri: str) -> bool {
+    let .Diagnostics { batch, active_uris: .Some(active) } = reply else { return false }
+    !active.contains_str(uri) && !batch.any { item => item.uri == uri }
+}
+
+test "lsp_backend: retains failing closed-file diagnostics while open caller is refused (#9034)" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-closed-retain")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let c_bad = "namespace demo.c\npub fn leaf() -> str { \"no\" }\n"
+        let c_ok = "namespace demo.c\npub fn leaf() -> u64 { 1 }\n"
+        let b_via_c = "namespace demo.b\npub fn callee() -> u64 { demo.c.leaf() }\n"
+        let b_bad = "namespace demo.b\npub fn callee() -> u64 { \"bad\" }\n"
+        let b_ok = "namespace demo.b\npub fn callee() -> u64 { 1 }\n"
+        let b_two = "namespace demo.b\npub fn callee() -> u64 { \"bad\" }\n"
+        b_two.push("pub fn other_bad() -> u64 { \"bad\" }\n")
+        let b_const_bad = "namespace demo.b\npub const BAD: u8 = 200 + 100\n"
+        b_const_bad.push("pub fn callee() -> u64 { \"bad\" }\n")
+        let b_const_ok = "namespace demo.b\npub const BAD: u8 = 10\n"
+        b_const_ok.push("pub fn callee() -> u64 { 1 }\n")
+        let a_call = "namespace demo.a\npub fn caller() -> u64 { demo.b.callee() }\n"
+        let a_err_call = "namespace demo.a\npub fn caller() -> u64 {\n"
+        a_err_call.push("    let x: u64 = \"bad\"\n    demo.b.callee() + x\n}\n")
+        let a_err_shift = "namespace demo.a\npub fn aaa_shift() -> u64 { 0 }\n"
+        a_err_shift.push("pub fn caller() -> u64 { \"bad\" }\n")
+        let a_err_only = "namespace demo.a\npub fn caller() -> u64 { \"bad\" }\n"
+        let a_plain = "namespace demo.a\npub fn caller() -> u64 { 0 }\n"
+        let a_const = "namespace demo.a\npub fn caller() -> u8 { demo.b.BAD }\n"
+        let a_err_probe = "namespace demo.a\npub fn caller() -> u64 { \"bad\" }\n"
+        a_err_probe.push("pub fn probe() -> u64 { demo.b.callee() }\n")
+        let d_call = "namespace demo.d\npub fn watch() -> u64 { demo.b.other_bad() }\n"
+        lt_put("$root/src/c.blood", c_bad)?
+        lt_put("$root/src/b.blood", b_via_c)?
+        lt_put("$root/src/a.blood", a_call)?
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let uri_a = blood.lsp.path_to_uri("$root/src/a.blood")?
+        let uri_b = blood.lsp.path_to_uri("$root/src/b.blood")?
+        let uri_d = blood.lsp.path_to_uri("$root/src/d.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(
+            mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 },
+        )
+
+        // 1. Clean open caller reports the broken closed callee as an unversioned diagnostic.
+        let r1 = lsp_backend_handle(
+            mut be, .DidOpen { doc: lt_doc(uri_a.clone(), 1, a_call.clone()) },
+        )
+        let .Some((_, a1)) = lt_diags_for(r1, uri_a) else { assert false; return }
+        assert a1.is_empty()
+        let .Some((bv1, b1)) = lt_diags_for(r1, uri_b) else { assert false; return }
+        assert bv1 is .None
+        assert b1.len() == 1
+        assert lsp_reply_active_has(r1, uri_b)
+
+        // 2. Caller gets a type error, and inserting/removing an earlier-sorted def shifts scratch
+        // DefIds: the closed callee diagnostic stays published across both edits.
+        let r2 = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 2, a_err_shift) },
+        )
+        let .Some((_, a2)) = lt_diags_for(r2, uri_a) else { assert false; return }
+        assert !a2.is_empty()
+        let .Some((bv2, b2)) = lt_diags_for(r2, uri_b) else { assert false; return }
+        assert bv2 is .None
+        assert b2.len() == 1
+        assert lsp_reply_active_has(r2, uri_b)
+        let r2b = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 3, a_err_call.clone()) },
+        )
+        let .Some((_, b2b)) = lt_diags_for(r2b, uri_b) else { assert false; return }
+        assert b2b.len() == 1
+
+        // 3. Transitive disk fix in c.blood clears b.blood while caller is still refused.
+        lt_put("$root/src/c.blood", c_ok)?
+        let r3 = lsp_backend_handle(mut be, .DidSave { uri: uri_a.clone() })
+        let .Some((_, a3)) = lt_diags_for(r3, uri_a) else { assert false; return }
+        assert !a3.is_empty()
+        assert lsp_reply_clears(r3, uri_b)
+
+        // 4. Direct disk fix in b.blood clears b.blood while caller is still refused.
+        lt_put("$root/src/b.blood", b_bad)?
+        let _ = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 4, a_call.clone()) },
+        )
+        let r4a = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 5, a_err_call.clone()) },
+        )
+        assert lt_diags_for(r4a, uri_b) is .Some
+        lt_put("$root/src/b.blood", b_ok)?
+        let r4b = lsp_backend_handle(mut be, .DidSave { uri: uri_a.clone() })
+        let .Some((_, a4b)) = lt_diags_for(r4b, uri_a) else { assert false; return }
+        assert !a4b.is_empty()
+        assert lsp_reply_clears(r4b, uri_b)
+
+        // 5. Two failing defs in b.blood: both stay when one caller breaks; fixing caller while
+        // keeping the call keeps b.blood, and removing the call clears b.blood immediately.
+        lt_put("$root/src/b.blood", b_two)?
+        lt_put("$root/src/d.blood", d_call)?
+        let _ = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 6, a_call.clone()) },
+        )
+        let r5a = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri_d.clone(), 1, d_call) })
+        let .Some((_, b5a)) = lt_diags_for(r5a, uri_b) else { assert false; return }
+        assert b5a.len() == 2
+        let r5b = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 7, a_err_call) },
+        )
+        let .Some((_, b5b)) = lt_diags_for(r5b, uri_b) else { assert false; return }
+        assert b5b.len() == 2
+        let _ = lsp_backend_handle(mut be, .DidClose { uri: uri_d })
+        std.sys.Fs.remove("$root/src/d.blood")?
+        let r5c = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 8, a_call.clone()) },
+        )
+        let .Some((_, a5c)) = lt_diags_for(r5c, uri_a) else { assert false; return }
+        assert a5c.is_empty()
+        assert lt_diags_for(r5c, uri_b) is .Some
+        let r5d = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_a.clone(), 9, a_plain) })
+        let .Some((_, a5d)) = lt_diags_for(r5d, uri_a) else { assert false; return }
+        assert a5d.is_empty()
+        assert lsp_reply_clears(r5d, uri_b)
+
+        // 6. Deleting b.blood on disk clears it immediately while caller still has a type error.
+        let _ = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 10, a_call.clone()) },
+        )
+        let r6a = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 11, a_err_only.clone()) },
+        )
+        assert lt_diags_for(r6a, uri_b) is .Some
+        std.sys.Fs.remove("$root/src/b.blood")?
+        let r6b = lsp_backend_handle(mut be, .DidSave { uri: uri_a.clone() })
+        let .Some((_, a6b)) = lt_diags_for(r6b, uri_a) else { assert false; return }
+        assert !a6b.is_empty()
+        assert lsp_reply_clears(r6b, uri_b)
+
+        // 7. Closed const `.Bake` overflow stays published alongside a failing closed fn (gapping
+        // the second wave so explicit `.Bake` is required) and clears on disk fix.
+        lt_put("$root/src/b.blood", b_const_bad)?
+        let r7a = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_a.clone(), 12, a_const) })
+        let .Some((_, b7a)) = lt_diags_for(r7a, uri_b) else { assert false; return }
+        assert b7a.len() == 1
+        let r7a2 = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 13, a_err_probe) },
+        )
+        let .Some((_, b7a2)) = lt_diags_for(r7a2, uri_b) else { assert false; return }
+        assert b7a2.len() == 2
+        let r7b = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 14, a_err_only.clone()) },
+        )
+        let .Some((_, a7b)) = lt_diags_for(r7b, uri_a) else { assert false; return }
+        assert !a7b.is_empty()
+        let .Some((_, b7b)) = lt_diags_for(r7b, uri_b) else { assert false; return }
+        assert b7b.len() == 2
+        let r7_open = lsp_backend_handle(
+            mut be, .DidOpen { doc: lt_doc(uri_b.clone(), 1, b_const_bad) },
+        )
+        let .Some((bv7o, b7o)) = lt_diags_for(r7_open, uri_b) else { assert false; return }
+        assert bv7o == .Some(1)
+        assert b7o.len() == 2
+        let r7_close = lsp_backend_handle(mut be, .DidClose { uri: uri_b.clone() })
+        let .Some((bv7c, b7c)) = lt_diags_for(r7_close, uri_b) else { assert false; return }
+        assert bv7c is .None
+        assert b7c.len() == 2
+        assert lsp_reply_active_has(r7_close, uri_b)
+        lt_put("$root/src/b.blood", b_const_ok)?
+        let r7c = lsp_backend_handle(mut be, .DidSave { uri: uri_a.clone() })
+        assert lsp_reply_clears(r7c, uri_b)
+
+        // 8. Opening b.blood publishes a versioned diagnostic; closing it unfixed while a.blood is
+        // refused keeps its unversioned diagnostic until fixed on disk or the last open doc closes.
+        lt_put("$root/src/b.blood", b_bad)?
+        let _ = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 15, a_call.clone()) },
+        )
+        let r8a = lsp_backend_handle(
+            mut be, .DidOpen { doc: lt_doc(uri_b.clone(), 1, b_bad.clone()) },
+        )
+        let .Some((bv8, b8)) = lt_diags_for(r8a, uri_b) else { assert false; return }
+        assert bv8 == .Some(1)
+        assert b8.len() == 1
+        let _ = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_a.clone(), 16, a_err_only.clone()) },
+        )
+        let r8b = lsp_backend_handle(mut be, .DidClose { uri: uri_b.clone() })
+        let .Some((bv8b, b8b)) = lt_diags_for(r8b, uri_b) else { assert false; return }
+        assert bv8b is .None
+        assert b8b.len() == 1
+        assert lsp_reply_active_has(r8b, uri_b)
+        lt_put("$root/src/b.blood", b_ok)?
+        let r8_fix = lsp_backend_handle(mut be, .DidSave { uri: uri_a.clone() })
+        assert lsp_reply_clears(r8_fix, uri_b)
+        lt_put("$root/src/b.blood", b_bad)?
+        let r8c = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_a.clone(), 17, a_call) })
+        let .Some((bv8c, b8c)) = lt_diags_for(r8c, uri_b) else { assert false; return }
+        assert bv8c is .None
+        assert b8c.len() == 1
+        let r8d = lsp_backend_handle(mut be, .DidClose { uri: uri_a.clone() })
+        assert lsp_reply_clears(r8d, uri_b)
+        let r8e = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri_a, 18, a_err_only) })
+        assert lsp_reply_clears(r8e, uri_b)
+    }
+}
+
+/// Writes a minimal single-file package and checks it into `db` to advance its K2 generation.
+priv fn check_lsp_retry_gen(
+    root: str,
+    db: str,
+    value: u64,
+    id: blood.emit.BinaryIdentity,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
+    lt_put("$root/src/main.blood", "namespace rt\npub fn val() -> u64 { $value }\n")?
+    let prof = blood.drive_core.RunProfile.off()
+    let inv = CliInvocation {
+        db: db.clone(),
+        branch: "main",
+        format: .Compact,
+        cmd: .Check { names: [] },
+    }
+    let lib = QueryStd {}
+    assert qv2_run(inv, root, mut lib, id, mut prof)?.code == 0u8
+}
+
+test "lsp_backend: retries refresh when store HEAD advances mid-read (#8922)" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let raw_dir = std.os.temp_dir(sse_tmp(), "lsp-head-retry")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"rt\" }\n")?
+        let id = k2r_identity()?
+        let main_uri = blood.lsp.path_to_uri("$root/src/main.blood")?
+        let bad_src = "namespace rt\npub fn val() -> u64 { \"bad\" }\n"
+
+        // 1. Forward HEAD advance (gen 1 -> gen 2) mid-refresh retries and keeps diagnostics.
+        let db = "$dir/db-fwd"
+        let db_next = "$dir/db-fwd-next"
+        check_lsp_retry_gen(root, db, 1, id)?
+        copy_k2_store_files("$db/k2", "$db_next/k2")?
+        check_lsp_retry_gen(root, db_next, 2, id)?
+        let be_fwd = lsp_backend_new(LspBackendConfig {
+            root: root.clone(),
+            db: db.clone(),
+            identity: id.clone(),
+        })
+        defer lsp_backend_close(mut be_fwd)
+        provide { TestHeadGateStore } {
+            TestHeadGate.arm(HeadGateArm {
+                target_head: "$db/k2/HEAD",
+                trip_at: 2,
+                action: .AdvanceRealHead,
+                live_store_dir: "$db/k2",
+                next_store_dir: "$db_next/k2",
+                retired_store_dir: "$dir/db-fwd-ret",
+            })
+            let reply = provide { TestHeadGateFs } {
+                lsp_backend_handle(
+                    mut be_fwd,
+                    .DidOpen { doc: lt_doc(main_uri.clone(), 1, bad_src.clone()) },
+                )
+            }
+            assert TestHeadGate.swaps() == 1u64
+            assert be_fwd.scratch_db is .None
+            match lt_diags_for(reply, main_uri) {
+                .Some((_, diags)) => assert !diags.is_empty()
+                .None => assert false
+            }
+        }
+
+        // 2. Same-generation HEAD replacement (gen 1 -> gen 1') at pin fails closed without retry.
+        let db_fix = "$dir/db-fix"
+        let db_same = "$dir/db-same"
+        check_lsp_retry_gen(root, db_fix, 1, id)?
+        check_lsp_retry_gen(root, db_same, 2, id)?
+        let be_same = lsp_backend_new(LspBackendConfig {
+            root: root.clone(),
+            db: db_fix.clone(),
+            identity: id.clone(),
+        })
+        defer lsp_backend_close(mut be_same)
+        let superseded_text = qv2_query_fault_text(.Source(.Superseded))
+        let failed_attempt_opens: u64 = provide { TestHeadGateStore } {
+            TestHeadGate.arm(HeadGateArm {
+                target_head: "$db_fix/k2/HEAD",
+                trip_at: 2,
+                action: .AdvanceRealHead,
+                live_store_dir: "$db_fix/k2",
+                next_store_dir: "$db_same/k2",
+                retired_store_dir: "$dir/db-fix-ret",
+            })
+            let refused = provide { TestHeadGateFs } {
+                lsp_backend_handle(
+                    mut be_same,
+                    .DidOpen { doc: lt_doc(main_uri.clone(), 1, bad_src.clone()) },
+                )
+            }
+            assert TestHeadGate.swaps() == 1u64
+            assert be_same.scratch_db is .None
+            match refused {
+                .ShowMessage { kind: .Error, message } => {
+                    assert message.starts_with("blood lsp: pin checkout failed:")
+                    assert message.contains(superseded_text)
+                }
+                _ => assert false
+            }
+            TestHeadGate.opens()
+        }
+
+        // 3. Post-pin HEAD swap (after PinnedCheckout.open): forward retries; same-gen fails closed.
+        let db_post_fwd = "$dir/db-post-fwd"
+        let db_post_next = "$dir/db-post-next"
+        check_lsp_retry_gen(root, db_post_fwd, 1, id)?
+        copy_k2_store_files("$db_post_fwd/k2", "$db_post_next/k2")?
+        check_lsp_retry_gen(root, db_post_next, 2, id)?
+        let be_post_fwd = lsp_backend_new(LspBackendConfig {
+            root: root.clone(),
+            db: db_post_fwd.clone(),
+            identity: id.clone(),
+        })
+        defer lsp_backend_close(mut be_post_fwd)
+        provide { TestHeadGateStore } {
+            TestHeadGate.arm(HeadGateArm {
+                target_head: "$db_post_fwd/k2/HEAD",
+                trip_at: 3,
+                action: .AdvanceRealHead,
+                live_store_dir: "$db_post_fwd/k2",
+                next_store_dir: "$db_post_next/k2",
+                retired_store_dir: "$dir/db-post-fwd-ret",
+            })
+            let reply = provide { TestHeadGateFs } {
+                lsp_backend_handle(
+                    mut be_post_fwd,
+                    .DidOpen { doc: lt_doc(main_uri.clone(), 1, bad_src.clone()) },
+                )
+            }
+            assert TestHeadGate.swaps() == 1u64
+            assert be_post_fwd.scratch_db is .None
+            match lt_diags_for(reply, main_uri) {
+                .Some((_, diags)) => assert !diags.is_empty()
+                .None => assert false
+            }
+        }
+
+        let db_post_fix = "$dir/db-post-fix"
+        let db_post_same = "$dir/db-post-same"
+        check_lsp_retry_gen(root, db_post_fix, 1, id)?
+        check_lsp_retry_gen(root, db_post_same, 2, id)?
+        let be_post_same = lsp_backend_new(LspBackendConfig {
+            root: root.clone(),
+            db: db_post_fix.clone(),
+            identity: id.clone(),
+        })
+        defer lsp_backend_close(mut be_post_same)
+        provide { TestHeadGateStore } {
+            TestHeadGate.arm(HeadGateArm {
+                target_head: "$db_post_fix/k2/HEAD",
+                trip_at: 3,
+                action: .AdvanceRealHead,
+                live_store_dir: "$db_post_fix/k2",
+                next_store_dir: "$db_post_same/k2",
+                retired_store_dir: "$dir/db-post-fix-ret",
+            })
+            let refused = provide { TestHeadGateFs } {
+                lsp_backend_handle(
+                    mut be_post_same,
+                    .DidOpen { doc: lt_doc(main_uri.clone(), 1, bad_src.clone()) },
+                )
+            }
+            assert TestHeadGate.swaps() == 1u64
+            assert be_post_same.scratch_db is .None
+            match refused {
+                .ShowMessage { kind: .Error, message } => {
+                    assert message.starts_with("blood lsp: read open failed:")
+                    assert message.contains(superseded_text)
+                }
+                _ => assert false
+            }
+            assert TestHeadGate.opens() == failed_attempt_opens + 1u64
+        }
+
+        // 4. Monotonic HEAD advances stop after K2_TEST_SUPERSEDED_MAX_RETRIES retries (5 attempts).
+        let db_mono = "$dir/db-mono"
+        let db_work = "$dir/db-mono-work"
+        check_lsp_retry_gen(root, db_mono, 1, id)?
+        copy_k2_store_files("$db_mono/k2", "$db_work/k2")?
+        let snaps: Vec<str> = []
+        for step in 1u64..(K2_TEST_SUPERSEDED_MAX_RETRIES + 3u64) {
+            check_lsp_retry_gen(root, db_work, 10u64 + step, id)?
+            let snap = "$dir/db-mono-g$step"
+            copy_k2_store_files("$db_work/k2", snap)?
+            snaps.push(snap)
+        }
+        let be_mono = lsp_backend_new(LspBackendConfig {
+            root: root.clone(),
+            db: db_mono.clone(),
+            identity: id.clone(),
+        })
+        defer lsp_backend_close(mut be_mono)
+        provide { TestHeadGateStore } {
+            TestHeadGate.arm(HeadGateArm {
+                target_head: "$db_mono/k2/HEAD",
+                trip_at: 2,
+                repeat_stride: failed_attempt_opens,
+                action: .AdvanceQueueHead,
+                live_store_dir: "$db_mono/k2",
+                retired_store_dir: "$dir/db-mono-ret",
+                queue_dirs: snaps,
+            })
+            let capped = provide { TestHeadGateFs } {
+                lsp_backend_handle(
+                    mut be_mono,
+                    .DidOpen { doc: lt_doc(main_uri, 1, bad_src) },
+                )
+            }
+            assert capped is .ShowMessage { kind: .Error, .. }
+            assert be_mono.scratch_db is .None
+            assert TestHeadGate.swaps() == K2_TEST_SUPERSEDED_MAX_RETRIES + 1u64
+        }
+    }
+}
+
+test "lsp_backend: refresh fault retry policy requires retryable fault and advanced HEAD (#8922)" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-retry-policy")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        let db = "$dir/db"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"rt\" }\n")?
+        let id = k2r_identity()?
+        check_lsp_retry_gen(root, db, 1, id)?
+        let store_dir = k2_store_dir(db)
+        let anchor_g1 = blood.store_v2.disk_anchor(store_dir)?
+        let .Ok(stale_sess) = qv2_open(store_dir, blood.store_v2.StdBacking.empty()) else {
+            assert false
+            return
+        }
+        check_lsp_retry_gen(root, db, 2, id)?
+        let anchor_g2 = blood.store_v2.disk_anchor(store_dir)?
+        assert (try blood.query.PinnedCheckout.open(move stale_sess)) is .Err(.Source(.Superseded))
+
+        let advanced: Option<RefreshRetry> = .Some(RefreshRetry {
+            store_dir: store_dir.clone(),
+            anchor: anchor_g1,
+        })
+        let unchanged: Option<RefreshRetry> = .Some(RefreshRetry {
+            store_dir,
+            anchor: anchor_g2,
+        })
+        let disabled: Option<RefreshRetry> = .None
+
+        let retryable: Vec<blood.query.QueryFault> = [
+            .Source(.Superseded),
+            .Disk(.Superseded),
+            .Cache(.Stale),
+        ]
+        for fault in retryable {
+            assert should_retry_refresh_fault(fault, advanced)
+            assert !should_retry_refresh_fault(fault, unchanged)
+            assert !should_retry_refresh_fault(fault, disabled)
+        }
+
+        let terminal: Vec<blood.query.QueryFault> = [
+            .Unavailable,
+            .Disk(.Corrupt),
+            .Source(.Corrupt),
+            .Invalid,
+        ]
+        for fault in terminal {
+            assert !should_retry_refresh_fault(fault, advanced)
+        }
+
+        assert refresh_fault_outcome("inspect failed", .Source(.Superseded), advanced) is .Retry
+        assert refresh_fault_outcome("inspect failed", .Source(.Superseded), unchanged) is .Done(.ShowMessage { kind: .Error, .. })
+        assert refresh_fault_outcome("inspect failed", .Source(.Superseded), disabled) is .Done(.ShowMessage { kind: .Error, .. })
+        assert refresh_fault_outcome("pin checkout failed", .Unavailable, advanced) is .Done(.ShowMessage { kind: .Error, .. })
+    }
+}
+
+test "lsp_backend: rootless initialize serves files outside cwd and explicit root stays locked" {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "lsp-rootless")?
+        defer { std.os.remove_all(dir) ?? () }
+        let dir_a = "$dir/a"
+        let dir_b = "$dir/b"
+        let dir_c = "$dir/c"
+        let cwd = lsp_resolve_path(blood.drive_core.call_cwd() ?? "/")
+        assert lsp_path_to_rel(cwd, dir_b) is .None
+        assert lsp_path_to_rel(cwd, dir_c) is .None
+        for (sub, name) in [("a", "exta"), ("b", "extb"), ("c", "extc")] {
+            std.os.mkdir_all("$dir/$sub/src")?
+            lt_put("$dir/$sub/package.blood", "Package { name: \"$name\" }\n")?
+        }
+        let ok_b_head = "namespace extb;\n\n/// Seven.\npriv fn helper() -> u64 { 7 }\n\n"
+        let ok_b = "${ok_b_head}priv fn caller() -> u64 { helper() }\n"
+        let bad_b = "namespace extb;\n\npriv fn caller() -> u64 { \"bad\" }\n"
+        let bad_c = "namespace extc;\n\npriv fn broken() -> u64 { \"nope\" }\n"
+        lt_put("$dir_b/src/lib.blood", ok_b)?
+        lt_put("$dir_c/src/lib.blood", bad_c)?
+        let uri_a = blood.lsp.path_to_uri(dir_a)?
+        let uri_b = blood.lsp.path_to_uri("$dir_b/src/lib.blood")?
+        let uri_c = blood.lsp.path_to_uri("$dir_c/src/lib.blood")?
+        let id = k2r_identity()?
+        let rpc = blood.lsp.RpcId.Int { value: 1i64 }
+
+        let be = lsp_backend_new(LspBackendConfig { identity: id.clone() })
+        defer lsp_backend_close(mut be)
+        let init = lsp_backend_handle(
+            mut be, .Initialize { root_uri: .None, root_path: .None, encoding: .Utf8 },
+        )
+        assert init is .None
+        let pre = lsp_backend_handle(
+            mut be, .WorkspaceSymbols { id: rpc.clone(), query: "helper", docs: [], token: 1 },
+        )
+        assert pre is .WorkspaceSymbols { result, .. } && result.is_empty()
+
+        // Non-file URI is ignored without locking a root.
+        let _ = lsp_backend_handle(
+            mut be, .DidOpen { doc: lt_doc("untitled:scratch", 1, "priv fn x() {}") },
+        )
+        assert !be.has_indexed
+        let _ = lsp_backend_handle(mut be, .DidClose { uri: "untitled:scratch" })
+
+        // Opening a package file outside cwd binds its root and serves hover/definition.
+        let open_b = lsp_backend_handle(
+            mut be, .DidOpen { doc: lt_doc(uri_b.clone(), 1, ok_b.clone()) },
+        )
+        match lt_diags_for(open_b, uri_b) {
+            .Some((ver, diags)) => assert ver == .Some(1) && diags.is_empty()
+            .None => assert false
+        }
+        assert be.cfg.root == lsp_resolve_path(dir_b)
+        let call_off = lt_find_byte(ok_b, "{ helper() }") + 2
+        let hov = lsp_backend_handle(mut be, .Hover {
+            id: rpc.clone(), doc: lt_doc(uri_b.clone(), 1, ok_b.clone()),
+            byte_offset: call_off, token: 2,
+        })
+        match hov {
+            .Hover { result: .Some(h), .. } => assert h.contents.value.contains("Seven.")
+            _ => assert false
+        }
+        let def = lsp_backend_handle(mut be, .Definition {
+            id: rpc.clone(), doc: lt_doc(uri_b.clone(), 1, ok_b.clone()),
+            byte_offset: call_off, token: 3,
+        })
+        match def {
+            .Definition { result: .Some(loc), .. } => {
+                assert loc.uri == uri_b && loc.range.start.line == 3
+            }
+            _ => assert false
+        }
+
+        // Ancestor manifest-less file must not strand focus or DidClose away from nested dir_b.
+        let uri_anc = blood.lsp.path_to_uri("$dir/scratch.blood")?
+        let _ = lsp_backend_handle(
+            mut be, .DidOpen { doc: lt_doc(uri_anc.clone(), 1, "priv fn s() {}\n") },
+        )
+        assert be.cfg.root == lsp_resolve_path(dir)
+        let cross_hov = lsp_backend_handle(mut be, .Hover {
+            id: rpc.clone(), doc: lt_doc(uri_b.clone(), 1, ok_b.clone()),
+            byte_offset: call_off, token: 4,
+        })
+        assert be.cfg.root == lsp_resolve_path(dir_b)
+        assert cross_hov is .Hover { result: .Some(h), .. } && h.contents.value.contains("Seven.")
+        let _ = lsp_backend_handle(mut be, .DidSave { uri: uri_anc.clone() })
+        assert be.cfg.root == lsp_resolve_path(dir)
+        let _ = lsp_backend_handle(mut be, .DidClose { uri: uri_anc })
+        assert be.cfg.root == lsp_resolve_path(dir_b)
+
+        // Edits in the outside-cwd file report diagnostics.
+        let chg_b = lsp_backend_handle(
+            mut be, .DidChange { doc: lt_doc(uri_b.clone(), 2, bad_b.clone()) },
+        )
+        match lt_diags_for(chg_b, uri_b) {
+            .Some((ver, diags)) => {
+                assert ver == .Some(2) && !diags.is_empty()
+                assert diags[0].severity == .Some(blood.lsp.DIAG_ERROR)
+            }
+            .None => assert false
+        }
+
+        // Opening a second disjoint package rebinds without clearing dir_b's diagnostics.
+        let open_c = lsp_backend_handle(
+            mut be, .DidOpen { doc: lt_doc(uri_c.clone(), 1, bad_c.clone()) },
+        )
+        assert be.cfg.root == lsp_resolve_path(dir_c)
+        assert lt_diags_for(open_c, uri_b) is .None
+        assert open_c is .Diagnostics { active_uris: .Some(act), .. } && act.contains_str(uri_b)
+        match lt_diags_for(open_c, uri_c) {
+            .Some((_, diags)) => assert !diags.is_empty()
+            .None => assert false
+        }
+        let _ = lsp_backend_handle(
+            mut be, .DidSave { uri: blood.lsp.path_to_uri("$dir_a/src/unopened.blood")? },
+        )
+        assert be.cfg.root == lsp_resolve_path(dir_c)
+        let close_c = lsp_backend_handle(mut be, .DidClose { uri: uri_c })
+        assert be.cfg.root == lsp_resolve_path(dir_b)
+        match lt_diags_for(close_c, uri_b) {
+            .Some((_, diags)) => assert !diags.is_empty()
+            .None => assert false
+        }
+        let _ = lsp_backend_handle(mut be, .DidClose { uri: uri_b.clone() })
+        assert !be.has_indexed && be.cfg.root == ""
+
+        // File symlink resolves its target before discovering the enclosing package root.
+        let alias_path = "$dir/alias.blood"
+        std.sys.Fs.symlink("$dir_b/src/lib.blood", alias_path)?
+        let uri_alias = blood.lsp.path_to_uri(alias_path)?
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri_alias.clone(), 1, ok_b) })
+        assert be.cfg.root == lsp_resolve_path(dir_b) && be.has_indexed
+        let _ = lsp_backend_handle(mut be, .DidClose { uri: uri_alias })
+
+        // Explicit-root mode stays locked to dir_a and ignores files in dir_b.
+        let be_exp = lsp_backend_new(LspBackendConfig { identity: id })
+        defer lsp_backend_close(mut be_exp)
+        let _ = lsp_backend_handle(
+            mut be_exp, .Initialize { root_uri: .Some(uri_a), root_path: .None, encoding: .Utf8 },
+        )
+        let exp_b = lsp_backend_handle(
+            mut be_exp, .DidOpen { doc: lt_doc(uri_b.clone(), 1, bad_b) },
+        )
+        assert be_exp.cfg.root == lsp_resolve_path(dir_a) && !be_exp.has_indexed
+        match lt_diags_for(exp_b, uri_b) {
+            .Some((_, diags)) => assert diags.is_empty()
+            .None => assert false
+        }
     }
 }

@@ -221,22 +221,25 @@ priv fn try_step_resident_in(mut db: Database, mut st: Statement, allow_live_tx:
                 // A refused seek leaves no trace: the full retry pays
                 // and remembers its own descent.
                 let mark = seek_mark(db.session.pager)
-                let read: Result<Option<PointAnswer>, Error> = try {
-                    match seek_resident_rowid(mut db.session.pager, at, k)? {
-                        .Some(found) => .Some(point_answer(field, k, found)?),
-                        .None => .None,
-                    }
-                }
-                match move read {
-                    .Ok(.Some(.Row(v))) => {
-                        cell = move v
-                        row = true
-                    }
-                    .Ok(.Some(.Absent)) => (),
-                    _ => {
+                let hit_slot = 0u32
+                let span = seek_resident_span(mut db.session.pager, at, k, mut hit_slot)
+                if memo_span_is_local(span) {
+                    let .Ok(.Row(v)) = (try point_answer(field, k, .Local(memo_span_bytes(db.session.pager.pool, hit_slot, span)))) else {
                         seek_undo(mut db.session.pager, mark)
                         return .NeedFs
                     }
+                    cell = move v
+                    row = true
+                } else if span == MEMO_OVERFLOW {
+                    let .Some(v) = resident_overflow_answer(db.session.pager, hit_slot, field, k) else {
+                        seek_undo(mut db.session.pager, mark)
+                        return .NeedFs
+                    }
+                    cell = move v
+                    row = true
+                } else if span != MEMO_MISSING {
+                    seek_undo(mut db.session.pager, mark)
+                    return .NeedFs
                 }
             }
         }
@@ -247,6 +250,17 @@ priv fn try_step_resident_in(mut db: Database, mut st: Statement, allow_live_tx:
         st.state = phase
     }
     end
+}
+
+/// Delegate a resident overflow hit to `point_answer` off the hot path so
+/// `point_answer` remains the sole owner of the overflow projection rule.
+@cold
+priv fn resident_overflow_answer(p: Pager, slot: u32, field: PointField, k: i64) -> Option<OwnedVal> {
+    let .Ok(found) = (try leaf_land_by_slot(p, slot, k)) else { return .None }
+    match (try point_answer(field, k, found)) {
+        .Ok(.Row(v)) => .Some(move v),
+        _ => .None,
+    }
 }
 
 /// Commit exactly what the full step would: activity, the SQL clock, the
@@ -279,16 +293,14 @@ priv fn resident_point(mut s: Session, plan: FastPoint, values: [OwnedVal], widt
     let read: Result<ResidentStep, Error> = match plan.key {
         .Rowid => {
             let .Some(k) = rowid_seek(values[plan.slot]) else { return .Done }
-            try {
-                match seek_resident_rowid(mut s.pager, plan.root, k)? {
-                    .Some(.Missing) => ResidentStep.Done,
-                    .Some(.Local(payload)) => {
-                        point_cells(plan, payload, k, mut cells)?
-                        ResidentStep.Row
-                    }
-                    _ => ResidentStep.NeedFs,
+            let hit_slot = 0u32
+            let span = seek_resident_span(mut s.pager, plan.root, k, mut hit_slot)
+            if memo_span_is_local(span) {
+                try {
+                    point_cells(plan, memo_span_bytes(s.pager.pool, hit_slot, span), k, mut cells)?
+                    ResidentStep.Row
                 }
-            }
+            } else if span == MEMO_MISSING { .Ok(ResidentStep.Done) } else { .Ok(ResidentStep.NeedFs) }
         }
         .ClusterTextBin(desc) => match values[plan.slot] {
             .Null => return .Done,
@@ -510,15 +522,15 @@ priv fn try_step_resident_point_pack(mut db: Database, mut st: Statement, w: u64
     let read: Result<ResidentStep, Error> = match plan.key {
         .Rowid => {
             let .Some(k) = rowid_seek(st.values[plan.slot]) else { return resident_end(mut db, mut st, plan.root, false) }
-            try {
-                match seek_resident_rowid(mut db.session.pager, plan.root, k)? {
-                    .Some(.Missing) => ResidentStep.Done,
-                    .Some(.Local(payload)) => if point_pack_payload_direct(plan, payload, k, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)? {
+            let hit_slot = 0u32
+            let span = seek_resident_span(mut db.session.pager, plan.root, k, mut hit_slot)
+            if memo_span_is_local(span) {
+                try {
+                    if point_pack_payload_direct(plan, memo_span_bytes(db.session.pager.pool, hit_slot, span), k, mut tags, mut vals, mut bytes, mut out_bytes, mut need_bytes)? {
                         ResidentStep.Row
-                    } else { ResidentStep.NeedFs },
-                    _ => ResidentStep.NeedFs,
+                    } else { ResidentStep.NeedFs }
                 }
-            }
+            } else if span == MEMO_MISSING { .Ok(ResidentStep.Done) } else { .Ok(ResidentStep.NeedFs) }
         }
         .ClusterTextBin(desc) => match st.values[plan.slot] {
             .Null => return resident_end(mut db, mut st, plan.root, false),
@@ -1062,31 +1074,32 @@ priv fn step_child_body(mut c: AbiConnection, mut child: AbiPrepared) -> (i32, S
     (status, mode)
 }
 
+/// Borrow the claimed connection slot once so gate and step updates share one
+/// static-buffer guard (matching `bind_int64_prepared`).
+@inline(always)
+priv fn step_child_on_conn(mut conn: AbiConnection, mut child: AbiPrepared) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let saved_gate = conn.gate_val
+    db_gate_set(conn, saved_gate | GATE_BUSY)
+    let (status, mode) = step_child_body(mut conn, mut child)
+    bas_finish_gate(mut conn, mut child, saved_gate, mode, false)
+    status
+}
+
 @inline
 priv fn step_child_with_db(mut child: AbiPrepared) -> i32 needs { std.sys.Fs, std.sys.Clock } {
     let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (owner, dbs) = std.hot.box_open(move dt)
-    let saved_gate = dbs[0].gate_val
-    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
-    let (status, mode) = step_child_body(mut dbs[0], mut child)
-    if mode is .RangeRow && child.stmt.rb_len != 0 && drain_buf_is_int2(child.stmt.rb_kind) {
-        let next_gate = db_gate_write(mut dbs[0], 0, true)
-        child.stmt.rb_gate = if (next_gate & GATE_STEP_MASK) == 0 { next_gate } else { 1 }
-    } else if mode is .FastSlow | .RangeRow {
-        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
-        if (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
-            db_gate_set(dbs[0], saved_gate)
-        } else {
-            let _ = db_gate_write(mut dbs[0], GATE_STEP_SLOW, true)
-        }
-    } else {
-        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
-        db_gate_sync(mut dbs[0], mode is .CheckBump)
-    }
+    let status = step_child_on_conn(mut dbs[0], mut child)
     std.hot.box_restore(move owner, move dbs)
     status
+}
+
+@inline(always)
+priv fn step_prepared(mut child: AbiPrepared) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    if child.stmt.rb_len != 0 && try_pop_range_buf(mut child) { ABI_ROW }
+    else { step_child_with_db(mut child) }
 }
 
 @inline
@@ -1095,11 +1108,7 @@ priv fn step_child_live(handle: u64) -> i32 needs { std.sys.Fs, std.sys.Clock } 
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (token, stmts) = std.hot.box_open(move ct)
-    let status = if stmts[0].stmt.rb_len != 0 && try_pop_range_buf(mut stmts[0]) {
-        ABI_ROW
-    } else {
-        step_child_with_db(mut stmts[0])
-    }
+    let status = step_prepared(mut stmts[0])
     std.hot.box_restore(move token, move stmts)
     status
 }
@@ -1149,31 +1158,43 @@ priv fn reset_child_slow(mut c: AbiConnection, mut child: AbiPrepared) -> i32 ne
     }
 }
 
+@inline(always)
+priv fn reset_child_on_conn(mut conn: AbiConnection, mut child: AbiPrepared) -> i32 needs { std.sys.Fs } {
+    let saved_gate = conn.gate_val
+    db_gate_set(conn, saved_gate | GATE_BUSY)
+    let inline_row = reset_row_inline(mut conn, mut child)
+    let status = if inline_row { ABI_OK } else { reset_child_slow(mut conn, mut child) }
+    if status == ABI_OK {
+        if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+        if !(conn.last is .Good) { clear_db_diag_cold(mut conn) }
+    }
+    if inline_row {
+        if (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
+            db_gate_set(conn, saved_gate)
+        } else {
+            let _ = db_gate_write(mut conn, GATE_STEP_SLOW, true)
+        }
+    } else {
+        db_gate_sync(mut conn, true)
+    }
+    status
+}
+
 @inline
 priv fn reset_child_with_db(mut child: AbiPrepared) -> i32 needs { std.sys.Fs } {
     let dt = match std.hot.try_box_ticket(child.parent, DB_KEY) {
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (owner, dbs) = std.hot.box_open(move dt)
-    let saved_gate = dbs[0].gate_val
-    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
-    let inline_row = reset_row_inline(mut dbs[0], mut child)
-    let status = if inline_row { ABI_OK } else { reset_child_slow(mut dbs[0], mut child) }
-    if status == ABI_OK {
-        if !(child.last is .Good) { clear_diag(mut child.last, mut child.meta) }
-        if !(dbs[0].last is .Good) { clear_diag(mut dbs[0].last, mut dbs[0].meta) }
-    }
-    if inline_row {
-        if (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
-            db_gate_set(dbs[0], saved_gate)
-        } else {
-            let _ = db_gate_write(mut dbs[0], GATE_STEP_SLOW, true)
-        }
-    } else {
-        db_gate_sync(mut dbs[0], true)
-    }
+    let status = reset_child_on_conn(mut dbs[0], mut child)
     std.hot.box_restore(move owner, move dbs)
     status
+}
+
+@inline(always)
+priv fn reset_prepared(mut child: AbiPrepared) -> i32 needs { std.sys.Fs } {
+    if bas_try_fast_reset(mut child) { ABI_OK }
+    else { reset_child_with_db(mut child) }
 }
 
 @inline
@@ -1182,18 +1203,7 @@ priv fn reset_child(handle: u64) -> i32 needs { std.sys.Fs } {
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (token, stmts) = std.hot.box_open(move ct)
-    let is_done = stmts[0].stmt.state is .Done
-    let can_fast = (is_done || (stmts[0].stmt.state is .Ready && stmts[0].stmt.cells.len() == 0)) &&
-        std.sync.Shared.with<std.sync.Atomic<u64>, bool>(stmts[0].stmt.gate, |word: std.sync.Atomic<u64>| -> bool {
-            (std.sync.Atomic.load(word, .Acquire) & GATE_RESET_MASK) == 0
-        })
-    let status = if can_fast {
-        if is_done { stmts[0].stmt.eager_done = false; stmts[0].stmt.state = .Ready }
-        if !(stmts[0].last is .Good) { clear_diag(mut stmts[0].last, mut stmts[0].meta) }
-        ABI_OK
-    } else {
-        reset_child_with_db(mut stmts[0])
-    }
+    let status = reset_prepared(mut stmts[0])
     std.hot.box_restore(move token, move stmts)
     status
 }
