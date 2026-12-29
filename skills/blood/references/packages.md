@@ -81,6 +81,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 
 | Package | Purpose | Authority |
 |---|---|---|
+| `dns` (early) | DNS codec, cache and stub resolver | `Clock`, `Fs`, `Net`, `Random` |
 | `grpc` | gRPC clients and servers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http` | HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http.h3` (early) | HTTP/3 over `quic` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` (via dep) |

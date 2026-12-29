@@ -1,6 +1,6 @@
 # Blood packages
 
-Blood's packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. *Early* ones are less tested; expect more bugs and changes.
+`blood pkg add csv` gets the matching release; `blood map 'csv.*' --docs` lists its API. *Early* packages may change or have bugs.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
 
@@ -44,6 +44,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 ## Networking
 
+- `dns` (early): DNS codec, cache and stub resolver
 - `grpc`: gRPC clients and servers
 - `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
