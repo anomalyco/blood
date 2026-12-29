@@ -1,0 +1,619 @@
+namespace bsqlite
+
+priv fn build_lookup_with_key(
+    k: JoinKey, rel: Relation, hash_key: std.crypto.SipKey, mut retained: u64,
+) -> Lookup fails { Error } {
+    let ks: Vec<JoinKey> = [k]
+    build_lookup_rows_with_keys(ks.view_of(), rel, [], false, hash_key, mut retained)?
+}
+
+/// Seeds a 1024-byte-page DB with 40 overflowing 8 KB rows (~320 overflow pages);
+/// only row 25 has `tag = 7`.
+priv fn seed_join_overflow_db(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "")?
+    defer Database.close(move db)
+    let _ = db.exec("PRAGMA page_size = 1024;")?
+    let _ = db.exec("""
+        CREATE TABLE big (id INTEGER PRIMARY KEY, tag INTEGER, ref_id INTEGER, body TEXT);
+        CREATE TABLE refs (id INTEGER PRIMARY KEY, name TEXT);
+        INSERT INTO refs VALUES (1, 'ok');
+        BEGIN;
+        """)?
+    let payload: OwnedVal = .Text(Vec.filled(8000, 'x'))
+    for i in 1i64..41 {
+        let tag: i64 = if i == 25 { 7 } else { 1 }
+        let _ = db.exec_params(
+            "INSERT INTO big VALUES (?, ?, 1, ?)", [.Int(i), .Int(tag), payload.clone()],
+        )?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+test "outer join filter split skips overflow pages for rejected rows" {
+    provide { std.sys.MemFs } {
+        seed_join_overflow_db("/join_overflow.db")?
+        let rd = Database.open("/join_overflow.db")?
+        defer Database.close(move rd)
+        let r0 = rd.query("""
+            SELECT b.id, b.body, r.name FROM big b
+            LEFT JOIN refs r ON r.id = b.ref_id WHERE b.tag = 999
+            """)?
+        let used_none = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r0.rows.len() == 0
+        assert rd.session.pager.pool.ceiling.to_u64() >= 400
+        assert used_none < 120
+        let r1 = rd.query("""
+            SELECT b.id, r.name, b.body FROM big b
+            LEFT JOIN refs r ON r.id = b.ref_id WHERE b.tag = 7
+            """)?
+        let used_hit = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r1.rows.len() == 1
+        assert r1.rows[0].vals[0] is .Int(id) && id == 25
+        assert r1.rows[0].vals[2] is .Text(txt) && txt.len() == 8000
+        assert used_hit > used_none
+        assert used_hit < 140
+    }
+}
+
+test "outer join filter split matches slow path on serial type 7 reals" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_real.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE lhs (id INTEGER PRIMARY KEY, x REAL, a TEXT, b TEXT, c TEXT, d TEXT);
+            CREATE TABLE rhs (id INTEGER PRIMARY KEY, label TEXT);
+            INSERT INTO rhs VALUES (1, 'one'), (4, 'four');
+            """)?
+        let vals: [(i64, f64); 4] = [(1, 1.5), (2, -0.0), (3, 1.0), (4, -1.5)]
+        for (id, x) in vals {
+            let _ = db.exec_params(
+                "INSERT INTO lhs VALUES (?, ?, 'a', 'b', 'c', 'd')", [.Int(id), .Real(x)],
+            )?
+        }
+        let sql = """
+            SELECT l.id, l.x, l.a, l.d, r.label FROM lhs l
+            LEFT JOIN rhs r ON r.id = l.id WHERE l.x IN (0.0, 1.5, -1.5) ORDER BY l.id
+            """
+        let fast = mc_rows(mut db, sql)?
+        assert fast.len() > 0
+        db.session.pager.fast_paths = false
+        assert fast == mc_rows(mut db, sql)?
+        assert db.query(sql)?.rows.len() == 3
+    }
+}
+
+test "outer join filter split preserves defaults, virtuals, WITHOUT ROWID, and index scans" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_parity.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, n REAL, v TEXT);
+            CREATE INDEX ix_b_k ON b (k);
+            INSERT INTO b VALUES (1, 10, 12.5, 'old');
+            ALTER TABLE b ADD COLUMN d TEXT DEFAULT 'dflt';
+            INSERT INTO b VALUES (2, 10, 3.0, 'new', 'c2'), (3, 20, 12.5, 'z', 'c3');
+            CREATE TABLE s (id INTEGER PRIMARY KEY, k INTEGER, tag TEXT);
+            INSERT INTO s VALUES (1, 10, 's1'), (2, 20, 's2');
+            CREATE TABLE vt (id INTEGER PRIMARY KEY, a INT, b INT,
+                g INT GENERATED ALWAYS AS (a + b) VIRTUAL, txt TEXT);
+            INSERT INTO vt (id, a, b, txt) VALUES (1, 2, 3, 'five'), (2, 4, 6, 'ten');
+            CREATE TABLE wr (k TEXT PRIMARY KEY, n INT, p TEXT) WITHOUT ROWID;
+            INSERT INTO wr VALUES ('a', 1, 'pa'), ('b', 2, 'pb'), ('c', 2, 'pc');
+            CREATE TABLE lk (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;
+            INSERT INTO lk VALUES ('a', 'va'), ('b', 'vb');
+            """)?
+        let cases: [(str, str); 7] = [
+            ("SELECT b.id, b.d, s.tag FROM b JOIN s ON s.k = b.k WHERE b.k = 10 ORDER BY b.id",
+                "1\tdflt\ts1\n2\tc2\ts1\n"),
+            ("SELECT b.id, b.d FROM b LEFT JOIN s ON s.id = b.id WHERE b.id <= 2 AND b.n = 12.5",
+                "1\tdflt\n"),
+            ("SELECT b.id, b.v FROM b LEFT JOIN s ON s.id = b.id WHERE b.id <= 3 AND 1 = 0", ""),
+            ("SELECT b.id, b.v, s.tag FROM b LEFT JOIN s ON s.id = b.id WHERE b.k=10 AND b.n=3.0",
+                "2\tnew\ts2\n"),
+            ("SELECT v.id, v.txt FROM vt v LEFT JOIN s ON s.id = v.id WHERE v.g = 10", "2\tten\n"),
+            ("SELECT v.id, v.g, v.txt FROM vt v LEFT JOIN s ON s.id = v.id WHERE v.a = 2",
+                "1\t5\tfive\n"),
+            ("SELECT w.k, w.p, l.v FROM wr w LEFT JOIN lk l ON l.k=w.k WHERE w.n=2 ORDER BY w.k",
+                "b\tpb\tvb\nc\tpc\tNULL\n"),
+        ]
+        for (sql, want) in cases {
+            assert mc_rows(mut db, sql)? == want
+        }
+    }
+}
+
+test "outer join index scan keeps fast_paths and prepare parity on rejected malformed row" {
+    provide { std.sys.MemFs } {
+        let path = "/join_idx_parity.db"
+        {
+            let w = Database.open_writer(path, "")?
+            defer Database.close(move w)
+            let _ = w.exec("""
+                CREATE TABLE b (id INTEGER PRIMARY KEY, k INTEGER, n INTEGER, v BLOB);
+                CREATE INDEX ix_b_k ON b (k);
+                INSERT INTO b VALUES (1, 10, 1, X''), (2, 10, 2, X'6f6b'), (3, 20, 1, X'7a');
+                CREATE TABLE s (id INTEGER PRIMARY KEY, tag TEXT);
+                INSERT INTO s VALUES (1, 's1'), (2, 's2');
+                CREATE TABLE s64 (id INTEGER PRIMARY KEY, tag TEXT);
+                BEGIN;
+                """)?
+            for i in 1i64..65 {
+                let _ = w.exec_params("INSERT INTO s64 VALUES (?, 'ok')", [.Int(i)])?
+            }
+            let _ = w.exec("COMMIT")?
+        }
+        // Patch row 1's deferred `v` serial type from 12 (empty blob) to reserved
+        // type 10 -> payload [5, 0, 1, 9, 10, 10], forcing `load_local_fast` bailout.
+        let root = jp_table_root(path, "b")?
+        let img = std.sys.Fs.read(path)?
+        let base = (root.to_u64() - 1) * 4096
+        assert img[base] == 0x0du8
+        let off = (img[base + 8].to_u64() << 8) | img[base + 9].to_u64()
+        let want_cell: [u8; 8] = [6, 1, 5, 0, 1, 9, 12, 10]
+        for i in 0..8 {
+            assert img[base + off + i] == want_cell[i]
+        }
+        img[base + off + 6] = 10u8
+        std.sys.Fs.write(path, img)?
+
+        let rd = Database.open(path)?
+        defer Database.close(move rd)
+        let bad = try rd.query(
+            "SELECT b.id, b.v FROM b LEFT JOIN s ON s.id = b.id WHERE b.k = 10 AND b.n = 1",
+        )
+        assert bad is .Err(.Unsupported)
+
+        let sqls: [str; 2] = [
+            "SELECT b.id, b.v, s.tag FROM b LEFT JOIN s ON s.id = b.id WHERE b.k = 10 AND b.n = 2",
+            "SELECT b.id, b.v, s.tag FROM b LEFT JOIN s64 s ON s.id = b.id WHERE b.k=10 AND b.n=2",
+        ]
+        for fp in [1i64, 0] {
+            let _ = rd.query("PRAGMA bsqlite_fast_paths = $fp")?
+            assert rd.session.pager.fast_paths == (fp == 1)
+            for sql in sqls {
+                let qr = rd.query(sql)?
+                assert qr.rows.len() == 1
+                assert qr.rows[0].vals[0] is .Int(id) && id == 2
+                assert qr.rows[0].vals[1] is .Blob(v) && v.view_of() == b"ok"
+                let st = rd.prepare(sql)?
+                if fp == 1 { assert st.plan.body is .Join }
+                let pr = try {
+                    let r1 = jc_run_all(mut rd, mut st, [])?
+                    let r2 = jc_run_all(mut rd, mut st, [])?
+                    (r1, r2)
+                }
+                checked_finish(move st, mut rd)?
+                let (r1, r2) = pr?
+                assert r1.len() == 1
+                assert r1[0][0] is .Int(id1) && id1 == 2
+                assert r2.len() == 1
+                assert r2[0][1] is .Blob(v2) && v2.view_of() == b"ok"
+            }
+        }
+    }
+}
+
+test "outer join filter split handles filter column after overflowing rest column" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_after_ovf.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size = 1024;")?
+        let _ = db.exec("""
+            CREATE TABLE big_after (id INTEGER PRIMARY KEY, head TEXT, body TEXT, tag INTEGER);
+            CREATE TABLE refs (id INTEGER PRIMARY KEY, name TEXT);
+            INSERT INTO refs VALUES (2, 'r2');
+            """)?
+        let body: OwnedVal = .Text(Vec.filled(8000, 'y'))
+        let _ = db.exec_params(
+            "INSERT INTO big_after VALUES (1, 'h1', ?, 1), (2, 'h2', ?, 7)",
+            [body.clone(), body],
+        )?
+        // `body` exceeds `tail.avail` -> `scan_in_prefix` returns false and reloads `rest`.
+        let r_body = db.query("""
+            SELECT b.id, b.body, r.name FROM big_after b
+            LEFT JOIN refs r ON r.id = b.id WHERE b.tag = 7
+            """)?
+        assert r_body.rows.len() == 1
+        assert r_body.rows[0].vals[0] is .Int(id) && id == 2
+        assert r_body.rows[0].vals[1] is .Text(txt) && txt.len() == 8000 && txt[7999] == 'y'
+        // `head` fits in `tail.avail` -> `scan_in_prefix` returns true and reuses the prefix.
+        let r_head = db.query("""
+            SELECT b.id, b.head, r.name FROM big_after b
+            LEFT JOIN refs r ON r.id = b.id WHERE b.tag = 7
+            """)?
+        assert r_head.rows.len() == 1
+        assert r_head.rows[0].vals[1] is .Text(h) && h.view_of() == b"h2"
+    }
+}
+
+test "cached outer join filter split refreshes clock defaults on short records" {
+    provide { std.sys.MemFs } {
+        let path = "/join_clock_dflt.db"
+        let img = jp_seed_drv(
+            path,
+            """
+            CREATE TABLE t(id INTEGER PRIMARY KEY, n INT DEFAULT 7,
+                ts TEXT DEFAULT CURRENT_TIMESTAMP)
+            """,
+        )?
+        jp_put_leaf(mut img, 2, [(1u8, true)])
+        std.sys.Fs.write(path, img)?
+        let rd = Database.open(path)?
+        defer Database.close(move rd)
+        let st = rd.prepare("SELECT t.ts FROM t LEFT JOIN drv ON drv.id = t.id WHERE t.n = 7")?
+        assert st.plan.body is .Join
+        let res = try {
+            rd.set_clock_wall_ns(0)
+            let r1 = jc_run_all(mut rd, mut st, [])?
+            assert jc_has_cached_steps(st)
+            rd.set_clock_wall_ns(86_400_000_000_000)
+            let r2 = jc_run_all(mut rd, mut st, [])?
+            (r1, r2)
+        }
+        checked_finish(move st, mut rd)?
+        let (r1, r2) = res?
+        assert r1.len() == 1
+        assert r1[0][0] is .Text(t1) && t1.view_of() == b"1970-01-01 00:00:00"
+        assert r2.len() == 1
+        assert r2[0][0] is .Text(t2) && t2.view_of() == b"1970-01-02 00:00:00"
+    }
+}
+
+test "materialized join filter split skips overflow pages and preserves LEFT JOIN parity" {
+    provide { std.sys.MemFs } {
+        seed_join_overflow_db("/join_mat_overflow.db")?
+        let rd = Database.open("/join_mat_overflow.db")?
+        defer Database.close(move rd)
+        let r0 = rd.query("""
+            SELECT r.name, b.id, b.body FROM refs r
+            LEFT JOIN big b ON b.ref_id = r.id AND b.tag = 999
+            """)?
+        let used_none = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r0.rows.len() == 1
+        assert r0.rows[0].vals[1] is .Null
+        assert rd.session.pager.pool.ceiling.to_u64() >= 400
+        assert used_none < 120
+        let r1 = rd.query("""
+            SELECT r.name, b.id, b.body FROM refs r
+            LEFT JOIN big b ON b.ref_id = r.id AND b.tag = 7
+            """)?
+        let used_hit = rd.session.pager.pool.frames.len() - rd.session.pager.pool.free
+        assert r1.rows.len() == 1
+        assert r1.rows[0].vals[1] is .Int(id) && id == 25
+        assert r1.rows[0].vals[2] is .Text(txt) && txt.len() == 8000
+        assert used_hit > used_none
+        assert used_hit < 140
+
+        let db = Database.open_writer("/join_rmat.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE s (id INTEGER PRIMARY KEY);
+            INSERT INTO s VALUES (1), (2);
+            CREATE TABLE rmat (id INT, keep INT, c1 TEXT, c2 TEXT);
+            INSERT INTO rmat VALUES (1, 0, 'skip', 's'), (1, 1, 'yes', 'y'), (2, 0, 'no', 'n');
+            """)?
+        let sql = """
+            SELECT s.id, r.c1, r.c2 FROM s
+            LEFT JOIN rmat r ON r.id = s.id AND r.keep = 1 ORDER BY s.id
+            """
+        assert mc_rows(mut db, sql)? == "1\tyes\ty\n2\tNULL\tNULL\n"
+    }
+}
+
+test "materialized join filter split falls back cleanly on ResourceLimit" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_mat_limit.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t (body BLOB, tag INT);")?
+        let schema = load_schema(mut db.session.pager)?
+        let table = schema.tables[0]
+        let rel = table_description(table, true)
+        let tref = TableRef { cols: rel.cols.view_of(), rowid_alias: .None, root: 0 }
+        let src = table_ref_of(table)
+        let q = empty_query()
+        q.exprs.push(ExprNode { kind: .Col(1) })
+        q.exprs.push(ExprNode { kind: .Col(2) })
+        q.exprs.push(ExprNode { kind: .IsNull(BoolArg { operand: expr_id(0), negated: true }) })
+        q.exprs.push(ExprNode { kind: .IsNull(BoolArg { operand: expr_id(1), negated: true }) })
+        let sscan = build_source_scan(q, table, 0, 3)?
+        let body_len = MAX_BUFFERED_RECORD + 1
+        let (vbuf, vlen) = encode_varint(body_len * 2 + 12)
+        let hlen = 2 + vlen
+        let raw: Vec<u8> = Vec.filled(hlen + body_len, 0u8)
+        raw[0] = hlen.to_u8()
+        for i in 0..vlen { raw[1 + i] = vbuf[i] }
+        raw[1 + vlen] = 9u8
+        let rec = Rec { types: [], offs: [], body: 0 }
+        let tuple = Tuple {
+            values: Vec.filled(3, Val.Null),
+            bytes: std.bytes.Bytes.new(),
+            key: std.bytes.Bytes.new(),
+        }
+        let cell_tmp = std.bytes.Bytes.new()
+        let tmp = std.bytes.Bytes.new()
+        // Rest-stage overflow keeps `filtered = true` because the filter already passed.
+        let f_tag: [ExprId; 1] = [expr_id(3)]
+        let sp_rest = build_filter_split(q, table, sscan, 0, 3, f_tag, [])?
+        assert sp_rest is .Some
+        let m1 = MatOut {}
+        admit_local_row(
+            true, q, tref, src, sscan, sp_rest, raw.view_of(), 1, 0, f_tag,
+            mut rec, mut tuple, mut cell_tmp, mut tmp, mut m1,
+        )?
+        assert m1.rows.len() == 1
+        assert m1.rows[0].vals[1] is .Blob(b1) && b1.len() == body_len
+        assert m1.rows[0].vals[2] is .Int(v1) && v1 == 1
+        assert m1.filtered
+        assert tuple.bytes.len() == 0
+        assert tuple.values[1] is .Null
+        assert tuple.values[2] is .Null
+        // Filter-stage overflow clears `filtered` and re-parses `tag` past `body`.
+        let f_body: [ExprId; 1] = [expr_id(2)]
+        let sp_flt = build_filter_split(q, table, sscan, 0, 3, f_body, [])?
+        assert sp_flt is .Some
+        let m2 = MatOut {}
+        admit_local_row(
+            true, q, tref, src, sscan, sp_flt, raw.view_of(), 1, 0, f_body,
+            mut rec, mut tuple, mut cell_tmp, mut tmp, mut m2,
+        )?
+        assert m2.rows.len() == 1
+        assert m2.rows[0].vals[1] is .Blob(b2) && b2.len() == body_len
+        assert m2.rows[0].vals[2] is .Int(v2) && v2 == 1
+        assert !m2.filtered
+        assert tuple.bytes.len() == 0
+        assert tuple.values[1] is .Null
+    }
+}
+
+priv fn run_join_with_headroom(
+    mut p: Pager, s: Schema, sql: str, headroom: u64,
+) -> (Outcome, Relation) needs { std.sys.Fs } fails { Error } {
+    let base = MAX_RETAINED - headroom
+    let env = Scope { tables: [], retained: base, statements: 0, params: [], hash_key: s.hash_key }
+    let q = parse_select(sql)?
+    let rel = relation()
+    let out = Output.memory()
+    let outcome = run_query(mut p, mut q, s, mut env, Run { destination: .Typed }, mut rel, mut out)?
+    assert env.retained == base
+    assert env.tables.len() == 0
+    (outcome, move rel)
+}
+
+test "join: materialized source 0 avoids materializing unindexed bridge tables" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            CREATE TABLE groups (id TEXT PRIMARY KEY, label TEXT, archived_at INTEGER);
+            CREATE INDEX groups_arch_idx ON groups (archived_at);
+            CREATE TABLE docs (id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, grp_id TEXT NOT NULL);
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, grp_id TEXT NOT NULL);
+            CREATE INDEX notes_grp_idx ON notes (grp_id);
+            CREATE TABLE wide (id INTEGER PRIMARY KEY, k INTEGER, grp_id TEXT, payload BLOB);
+            CREATE TABLE walk_src (id INTEGER, z INTEGER);
+            CREATE TABLE walk_a (z INTEGER);
+            CREATE TABLE skew (id INTEGER, k INTEGER);
+            CREATE TABLE skew_pad (k INTEGER, pad BLOB);
+            CREATE VIRTUAL TABLE docs_fts USING fts5(
+                title, body, content='', contentless_delete=1,
+                tokenize='porter unicode61 remove_diacritics 2'
+            );
+            BEGIN;
+        """)?
+        for i in 1i64..201 {
+            let gid = "g$i"
+            let arch: OwnedVal = if i % 2 == 0 { .Int(1) } else { .Null }
+            let _ = db.exec_params(
+                "INSERT INTO groups VALUES (?1, ?2, ?3)",
+                [OwnedVal.text(gid), OwnedVal.text("label-$i"), arch],
+            )?
+        }
+        for i in 1i64..301 {
+            let g = ((i - 1) % 200) + 1
+            let _ = db.exec_params(
+                "INSERT INTO docs VALUES (?1, ?2, ?3)",
+                [.Int(i), OwnedVal.text("code-$i"), OwnedVal.text("g$g")],
+            )?
+        }
+        for i in 1i64..101 {
+            let _ = db.exec_params("INSERT INTO notes VALUES (?1, ?2)", [.Int(i), OwnedVal.text("g$i")])?
+        }
+        let _ = db.exec("""
+            INSERT INTO wide VALUES (1, 0, 'g1', zeroblob(160000));
+            INSERT INTO wide VALUES (2, 0, 'g999', zeroblob(160000));
+            CREATE TABLE digits (x INTEGER);
+            INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+            INSERT INTO walk_a
+                SELECT a.x * 1000 + b.x * 100 + c.x * 10 + e.x + 1
+                FROM digits a JOIN digits b JOIN digits c JOIN digits e
+                WHERE a.x < 8;
+            INSERT INTO walk_src SELECT z, CASE WHEN z <= 10 THEN 7995 ELSE 100000 END FROM walk_a WHERE z <= 5000;
+            INSERT INTO skew SELECT z, 1 FROM walk_a WHERE z <= 6000;
+            INSERT INTO skew_pad VALUES (1, zeroblob(4055)), (1, zeroblob(100));
+            INSERT INTO skew_pad SELECT 1, NULL FROM walk_a WHERE z <= 5998;
+        """)?
+        // 5 FTS5 inserts plus 1 contentless_delete tombstone -> 4 live matches (> 1, so selective=false).
+        let _ = db.exec("""
+            INSERT INTO docs_fts(rowid, title, body) VALUES (1, 'needle needle', 'alpha');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (2, 'needle', 'archived group');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (3, 'other', 'needle');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (5, 'needle', 'beta');
+            INSERT INTO docs_fts(rowid, title, body) VALUES (7, 'needle', 'deleted');
+            DELETE FROM docs_fts WHERE rowid = 7;
+            COMMIT;
+        """)?
+
+        let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+        let s = cat.schema
+        // 8 KiB headroom fits 4 FTS5/CTE rows and the result, but cannot materialize
+        // 300-row docs (~50 KiB) or 200-row groups.
+        let tight: u64 = 8_192
+
+        // 1. 3-way FTS5 + IPK bridge (no index on grp_id) + filtered TEXT-PK groups + bm25 LIMIT.
+        let fts_sql = """
+            SELECT d.id, g.label, bm25(docs_fts, 3.0, 1.0) AS rk
+            FROM docs_fts
+            JOIN docs d ON d.id = docs_fts.rowid
+            JOIN groups g ON g.id = d.grp_id
+            WHERE docs_fts MATCH '"needle"' AND g.archived_at IS NULL
+            ORDER BY rk ASC LIMIT 2
+        """
+        let (fts_out, fts_rel) = run_join_with_headroom(mut db.session.pager, s, fts_sql, tight)?
+        assert !(fts_out.plan is .HashJoin)
+        assert fts_rel.rows.len() == 2
+        assert fts_rel.rows[0].vals[0] is .Int(1)
+        assert fts_rel.rows[1].vals[0] is .Int(5)
+
+        // 2. Same 3-way shape with a CTE source 0: probes docs (rowid) then groups (unique index).
+        let cte3_sql = """
+            WITH hits(id) AS (VALUES (1), (2), (3), (5))
+            SELECT d.id FROM hits
+            JOIN docs d ON d.id = hits.id
+            JOIN groups g ON g.id = d.grp_id
+            WHERE g.archived_at IS NULL
+            ORDER BY d.id
+        """
+        let (cte3_out, cte3_rel) = run_join_with_headroom(mut db.session.pager, s, cte3_sql, tight)?
+        assert !(cte3_out.plan is .HashJoin)
+        assert cte3_rel.rows.len() == 3
+        assert cte3_rel.rows[0].vals[0] is .Int(1)
+        assert cte3_rel.rows[1].vals[0] is .Int(3)
+        assert cte3_rel.rows[2].vals[0] is .Int(5)
+
+        // 3. 2-way CTE + filtered IPK base table: probes docs by rowid instead of scanning it.
+        let cte2_sql = """
+            WITH hits(id) AS (VALUES (1), (3), (5))
+            SELECT d.id FROM hits JOIN docs d ON d.id = hits.id
+            WHERE d.grp_id IS NOT NULL ORDER BY d.id
+        """
+        let (cte2_out, cte2_rel) = run_join_with_headroom(mut db.session.pager, s, cte2_sql, tight)?
+        assert !(cte2_out.plan is .HashJoin)
+        assert cte2_rel.rows.len() == 3
+
+        // 4. 2-way small CTE + unindexed base table: streams docs instead of materializing it.
+        let unidx_sql = """
+            WITH hits(k) AS (VALUES ('g1'), ('g3'))
+            SELECT d.id FROM hits JOIN docs d ON d.grp_id = hits.k ORDER BY d.id
+        """
+        let (unidx_out, unidx_rel) = run_join_with_headroom(mut db.session.pager, s, unidx_sql, tight)?
+        assert unidx_out.plan is .HashJoin
+        assert unidx_rel.rows.len() == 4
+
+        // 5. CROSS JOIN fence still prevents moving unindexed docs ahead of hits.
+        let cross_sql = """
+            WITH hits(k) AS (VALUES ('g1'), ('g3'))
+            SELECT d.id FROM hits CROSS JOIN docs d ON d.grp_id = hits.k ORDER BY d.id
+        """
+        assert (try run_join_with_headroom(mut db.session.pager, s, cross_sql, tight)) is .Err(.ResourceLimit)
+        let (_, cross_ok) = run_join_with_headroom(mut db.session.pager, s, cross_sql, 1_048_576)?
+        assert cross_ok.rows.len() == 4
+
+        // 6. 4-way join where selective groups can probe notes, yet cannot probe docs:
+        //    overrides choose_first_inner's groups pick to avoid materializing docs.
+        let four_sql = """
+            WITH hits(id) AS (VALUES (1), (2), (3))
+            SELECT d.id, n.id FROM hits
+            JOIN docs d ON d.id = hits.id
+            JOIN groups g ON g.id = d.grp_id
+            JOIN notes n ON n.grp_id = g.id
+            WHERE g.id = 'g1'
+        """
+        let (_, four_rel) = run_join_with_headroom(mut db.session.pager, s, four_sql, tight)?
+        assert four_rel.rows.len() == 1
+        assert four_rel.rows[0].vals[0] is .Int(1)
+
+        // 7. Larger derived table (12 rows) + small wide filtered base table (2 x 160 KB):
+        //    never trades a streaming `mat_rows = 0` plan for materializing `wide`.
+        let wide2_sql = "SELECT w.payload FROM (SELECT id AS k FROM docs WHERE id <= 12) AS h JOIN wide w ON w.k = h.k WHERE w.id BETWEEN 1 AND 2"
+        let (_, wide2_order) = b7_inner_order(mut db.session.pager, s, wide2_sql)?
+        assert wide2_order.len() == 2
+        assert wide2_order[0] == 1
+        assert wide2_order[1] == 0
+        let (_, wide2_rel) = run_join_with_headroom(mut db.session.pager, s, wide2_sql, tight)?
+        assert wide2_rel.rows.len() == 0
+
+        // 8. 3-way wide-row fallback: `hits` first has fewer `mat_rows` (2 vs 300), hits
+        //    `ResourceLimit` materializing `wide` (160 KB > 128 KiB), restores `kept`
+        //    (excluding row 201, which also matches 'g1'), and retries streaming `wide`.
+        let wide3_sql = """
+            WITH hits(id) AS (VALUES (1), (2), (3), (201))
+            SELECT d.id, length(w.payload) FROM hits
+            JOIN docs d ON d.id = hits.id
+            JOIN wide w ON w.grp_id = d.grp_id
+            WHERE hits.id <= 3 AND w.id BETWEEN 1 AND 2
+        """
+        let (_, wide3_rel) = run_join_with_headroom(mut db.session.pager, s, wide3_sql, 131_072)?
+        assert wide3_rel.rows.len() == 1
+        assert wide3_rel.rows[0].vals[0] is .Int(1)
+        assert wide3_rel.rows[0].vals[1] is .Int(160_000)
+
+        // 9. Non-equi 3-way join: keeps small `h2` (10) first (~80k steps) instead of
+        //    streaming `walk_a` (8,000) into a 40M-pair keyless walk of `h` (5,000),
+        //    including with `LIMIT 1` and zero matches.
+        let neq_sql = """
+            WITH h AS (SELECT id AS k, z FROM walk_src),
+                 h2 AS (SELECT id AS k FROM walk_src WHERE id <= 10)
+            SELECT count(*) FROM h
+            JOIN h2 ON h2.k = h.k
+            JOIN walk_a a ON a.z > h.z
+        """
+        let (_, neq_rel) = run_join_with_headroom(mut db.session.pager, s, neq_sql, 16_777_216)?
+        assert neq_rel.rows.len() == 1
+        assert neq_rel.rows[0].vals[0] is .Int(50)
+        let neq_lim_sql = """
+            WITH h AS (SELECT id AS k, z + 100000 AS z FROM walk_src),
+                 h2 AS (SELECT id AS k FROM walk_src WHERE id <= 10)
+            SELECT a.z FROM h
+            JOIN h2 ON h2.k = h.k
+            JOIN walk_a a ON a.z > h.z
+            LIMIT 1
+        """
+        let (_, neq_lim_rel) = run_join_with_headroom(mut db.session.pager, s, neq_lim_sql, 16_777_216)?
+        assert neq_lim_rel.rows.len() == 0
+
+        // 10. Skewed 3-way equi-join: keeps `hits` (2) first (12,000 rows) instead of
+        //     streaming `b` (6,000) into `x` (6,000) for 36M intermediate pairs.
+        let skew_sql = """
+            WITH hits(id) AS (VALUES (1), (2))
+            SELECT count(*) FROM hits
+            JOIN (SELECT id, k FROM skew) x ON x.id = hits.id
+            JOIN skew b ON b.k = x.k
+        """
+        let (_, skew_rel) = run_join_with_headroom(mut db.session.pager, s, skew_sql, 16_777_216)?
+        assert skew_rel.rows.len() == 1
+        assert skew_rel.rows[0].vals[0] is .Int(12_000)
+
+        // 11. Base-table source 0 with a point-rowid filter and no probeable neighbor is
+        //     materialized eagerly, so `docs` streams against its 1-row hash table.
+        let pt_sql = "SELECT d.id FROM groups g JOIN docs d ON d.grp_id = g.id WHERE g.rowid = 1 ORDER BY d.id"
+        let (pt_out, pt_rel) = run_join_with_headroom(mut db.session.pager, s, pt_sql, tight)?
+        assert pt_out.plan is .HashJoin
+        assert pt_rel.rows.len() == 2
+        assert pt_rel.rows[0].vals[0] is .Int(1)
+        assert pt_rel.rows[1].vals[0] is .Int(201)
+
+        // 12. Uneven-leaf skewed 3-way join: leaf 0 holds 1 padded row so `est_rows`
+        //     underestimates 6,000-row `skew_pad`, yet `row_cap` keeps `hits` (12) first.
+        let .Some(sp_ti) = s.table_index("skew_pad") else { fail Error.Corrupt }
+        let (sp_est, sp_cap) = estimate_table_rows(mut db.session.pager, s.tables[sp_ti].root)?
+        assert sp_est > 12
+        assert sp_est < 100
+        assert sp_cap >= 6_000
+        let pad_sql = "SELECT count(*) FROM (SELECT id FROM skew WHERE id <= 12) hits JOIN (SELECT id, k FROM skew) x ON x.id = hits.id JOIN skew_pad b ON b.k = x.k"
+        let (_, pad_order) = b7_inner_order(mut db.session.pager, s, pad_sql)?
+        assert pad_order[0] == 0
+        let (_, pad_rel) = run_join_with_headroom(mut db.session.pager, s, pad_sql, 16_777_216)?
+        assert pad_rel.rows[0].vals[0] is .Int(72_000)
+
+        // 13. Execution-time probe-key fallback: `wide` (2 x 160 KB) fits in 330 KB so
+        //     planning succeeds and row 1 emits into `acc`, then row 250's 20 KB `grp_id`
+        //     exceeds `join_probe_cap`; retries baseline without duplicating row 1.
+        let _ = db.exec("UPDATE docs SET grp_id = hex(zeroblob(10000)) WHERE id = 250")?
+        let .Some(cat2) = db.session.catalog else { fail Error.Corrupt }
+        let wk_sql = "WITH hits(id) AS (VALUES (1), (250)) SELECT d.id, length(w.payload) FROM hits JOIN docs d ON d.id = hits.id JOIN wide w ON w.grp_id = d.grp_id WHERE w.id BETWEEN 1 AND 2"
+        let (_, wk_rel) = run_join_with_headroom(mut db.session.pager, cat2.schema, wk_sql, 330_000)?
+        assert wk_rel.rows.len() == 1
+        assert wk_rel.rows[0].vals[0] is .Int(1)
+        assert wk_rel.rows[0].vals[1] is .Int(160_000)
+    }
+}

@@ -53,8 +53,9 @@ loop {
   surrogates, overlongs and `U+FFFE`/`U+FFFF`) as well as XML 1.0 `NameStartChar` / `NameChar`
   names; `--` inside a comment, literal `]]>` inside text, missing whitespace between attributes,
   a duplicate qualified attribute (unless `reject_duplicate_attrs` is `false`), a stray `]` at
-  declaration bracket depth 0, a missing quote or equals, or a malformed name fails closed across
-  arbitrary chunk splits.
+  declaration bracket depth 0, a reserved `xml` PI target in any ASCII case (except lowercase
+  `<?xml` followed by XML whitespace at offset 0 or right after a leading UTF-8 BOM), a missing
+  quote or equals, or a malformed name fails closed across arbitrary chunk splits.
 
 ## Names and attributes
 
