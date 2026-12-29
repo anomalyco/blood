@@ -50,7 +50,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `http.tls`: HTTPS for `http` clients (unaudited; not for production)
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
-- `mcp`, `mcp.client`, `mcp.http`, `mcp.stdio`, `mcp.testing` (early): MCP server, client, HTTP, stdio and test pair
+- `mcp`, `mcp.client`, `mcp.http`, `mcp.process`, `mcp.stdio`, `mcp.testing` (early): MCP server, client, HTTP, process, stdio and test pair
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
 - `tls.openssl` (early): Linux OpenSSL 3 `tls.Tls`
