@@ -216,19 +216,13 @@ priv fn conn_finish_flush(mut c: Conn, move res: Result<(), Error>) needs { std.
 priv fn conn_flush_interleaved(mut c: Conn, drain_async: bool) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     if c.tx.len() == 0u64 { return }
     conn_compact_rx_all(mut c)
-    let res: Result<(), Error> = try {
-        transport_flush_interleaved(mut c.transport, c.tx.view_of(), mut c.rx, c.max_pipeline_rx_bytes, drain_async, mut c.inbox)?
-        .Ok(())
-    } catch {
-        err => .Err(err)
-    }
+    let res = try transport_flush_interleaved(
+        mut c.transport, c.tx.view_of(), mut c.rx, c.max_pipeline_rx_bytes,
+        drain_async, mut c.inbox,
+    )
     c.tx.clear()
     match move res {
-        .Ok(()) => {
-            if drain_async && c.rx.len() > 0u64 {
-                let _ = inbox_drain_rx(mut c.inbox, mut c.rx)
-            }
-        }
+        .Ok(()) => drain_inbox_if_async(mut c.inbox, mut c.rx, drain_async),
         .Err(err) => {
             c.closed = true
             if scan_buffered_server_error(c.rx.view_of(), 0u64) is .Some(srv) {
@@ -257,31 +251,34 @@ priv fn conn_compact_rx(mut c: Conn) {
     }
 }
 
-priv fn conn_read_exact(mut c: Conn, need: u64) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    while c.rx.len() - c.rx_pos < need {
-        conn_compact_rx(mut c)
-        let n: u64 = try { transport_read_some(mut c.transport, mut c.rx, READ_CHUNK)? } catch {
-            err => {
-                c.closed = true
-                fail err
-            }
-        }
-        if n == 0u64 {
+priv fn conn_finish_read(mut c: Conn, move res: Result<u64, Error>) fails { Error } {
+    match move res {
+        .Ok(n) => if n == 0 {
             c.closed = true
             fail Error.Io("unexpected EOF from PostgreSQL server")
+        },
+        .Err(err) => {
+            c.closed = true
+            fail move err
         }
+    }
+}
+
+priv fn conn_read_exact(
+    mut c: Conn,
+    need: u64,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    while c.rx.len() - c.rx_pos < need {
+        conn_compact_rx(mut c)
+        let res = try transport_read_some(mut c.transport, mut c.rx, READ_CHUNK)
+        conn_finish_read(mut c, move res)?
     }
 }
 
 priv fn conn_decode_ready_frame(mut c: Conn, tag: u8, body_len: u64) -> BackendMsg fails { Error } {
     let start: u64 = c.rx_pos
     let end: u64 = start + body_len
-    let decoded: Result<BackendMsg, Error> = try {
-        let v: [u8] = c.rx.view_of()
-        .Ok(decode_backend(tag, v[start..end])?)
-    } catch {
-        err => .Err(err)
-    }
+    let decoded = try decode_backend(tag, c.rx.view_of()[start..end])
     c.rx_pos = end
     if c.rx_pos == c.rx.len() {
         c.rx.clear()
@@ -342,17 +339,18 @@ priv fn try_decode_buffered_msg(mut c: Conn) -> Option<BackendMsg> fails { Error
     .Some(conn_decode_ready_frame(mut c, tag, body_len)?)
 }
 
+priv fn take_saved_error(mut saved: Option<ServerError>, move fallback: Error) -> Error {
+    if std.mem.replace<Option<ServerError>>(mut saved, .None) is .Some(srv) {
+        return Error.Server(move srv)
+    }
+    fallback
+}
+
 priv fn read_msg_preserving_err(mut c: Conn, mut first_err: Option<ServerError>) -> BackendMsg needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    try {
-        conn_read_msg(mut c)?
-    } catch {
+    conn_read_msg(mut c) catch {
         err => {
             c.closed = true
-            let saved: Option<ServerError> = std.mem.replace<Option<ServerError>>(mut first_err, .None)
-            if saved is .Some(srv) {
-                fail Error.Server(move srv)
-            }
-            fail err
+            fail take_saved_error(mut first_err, move err)
         }
     }
 }
@@ -367,16 +365,44 @@ priv fn read_non_async_preserving_err(mut c: Conn, mut first_err: Option<ServerE
     .EmptyQueryResponse
 }
 
+@derive(Copy)
+priv enum DrainMode {
+    Pipeline,
+    Copy,
+}
+
+/// Drains remaining backend messages until `ReadyForQuery`, preserving `saved` on EOF/I/O or
+/// unexpected protocol messages (so a `FATAL` followed by EOF surfaces `Error.Server`).
+priv fn drain_to_ready_preserving(
+    mut c: Conn,
+    mut saved: Option<ServerError>,
+    mode: DrainMode,
+) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    while true {
+        let msg = read_non_async_preserving_err(mut c, mut saved)?
+        match move msg {
+            .ErrorResponse => (),
+            .CopyData | .CopyDone | .CommandComplete if mode is .Copy => (),
+            .ReadyForQuery { status } => {
+                conn_set_tx_status(mut c, status)
+                return
+            }
+            _ => {
+                conn_mark_closed(mut c)
+                let reason = match mode {
+                    .Pipeline => "unexpected backend message draining aborted pipeline",
+                    .Copy => "unexpected backend message while draining COPY error",
+                }
+                fail take_saved_error(mut saved, Error.Protocol(reason))
+            }
+        }
+    }
+}
+
 priv fn conn_send_simple_query(mut c: Conn, sql: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     if c.closed { fail .Closed }
     c.tx.clear()
-    let enc_err: Option<Error> = try {
-        encode_query(sql, mut c.tx)?
-        .None
-    } catch {
-        err => .Some(err)
-    }
-    if enc_err is .Some(err) {
+    if (try encode_query(sql, mut c.tx)) is .Err(err) {
         c.tx.clear()
         fail err
     }
@@ -390,6 +416,11 @@ priv fn conn_mark_closed(mut c: Conn) {
 priv fn conn_protocol_err(mut c: Conn, msg: str) -> Error {
     c.closed = true
     Error.Protocol(msg.clone())
+}
+
+priv fn conn_auth_error(mut c: Conn, msg: str) -> Error {
+    c.closed = true
+    Error.Auth(msg.clone())
 }
 
 priv fn conn_set_tx_status(mut c: Conn, status: TxStatus) {
@@ -410,29 +441,20 @@ priv fn bytes_to_utf8(data: [u8], label: str) -> str fails { Error } {
 }
 
 priv fn conn_flush_deadline(mut c: Conn, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
-    if c.tx.len() == 0u64 { return }
-    let res: Result<(), Error> = try {
-        transport_write_all_deadline(mut c.transport, c.tx.view_of(), deadline_ns, "startup timed out")?
-        .Ok(())
-    } catch {
-        err => .Err(err)
-    }
+    if c.tx.len() == 0 { return }
+    let res = try transport_write_all_deadline(
+        mut c.transport, c.tx.view_of(), deadline_ns, "startup timed out",
+    )
     conn_finish_flush(mut c, move res)?
 }
 
 priv fn conn_read_exact_deadline(mut c: Conn, need: u64, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     while c.rx.len() - c.rx_pos < need {
         conn_compact_rx(mut c)
-        let n: u64 = try { transport_read_some_deadline(mut c.transport, mut c.rx, READ_CHUNK, deadline_ns, "startup timed out")? } catch {
-            err => {
-                c.closed = true
-                fail err
-            }
-        }
-        if n == 0u64 {
-            c.closed = true
-            fail Error.Io("unexpected EOF from PostgreSQL server")
-        }
+        let res = try transport_read_some_deadline(
+            mut c.transport, mut c.rx, READ_CHUNK, deadline_ns, "startup timed out",
+        )
+        conn_finish_read(mut c, move res)?
     }
 }
 
