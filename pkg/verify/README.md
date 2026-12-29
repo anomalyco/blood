@@ -156,7 +156,8 @@ test "fast matches reference oracle" (seed: u64) {
 ### Replay tokens
 
 In-process asserting shells and formatters (`verify.property`, `verify.compare`, `Spec.campaign`,
-`Spec.linearizable`, `Proof.assert_*`, `BreakVerdict.render`, `Spec.format_proof` /
+`Spec.linearizable`, `Proof.assert_*`, `BreakVerdict.render`, `all_break`, `assert_all_break`,
+`Spec.format_proof` /
 `Spec.format_tape`, and `Spec.render_statechart`; pure drivers like `simulate` return the token inside
 `Proof`) emit `replay token: <quoted>` rather than `blood test --replay`, because the
 test runner replays only tests whose signature takes `(seed: u64)` (plus optional trailing
