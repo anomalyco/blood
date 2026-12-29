@@ -317,35 +317,60 @@ priv fn close_decode_meta_slice(
     out
 }
 
+/// Separate aggregate framed and declared plain byte totals across `n-` metadata bucket reads.
+@derive(Copy, Eq)
+priv struct CloseMetaBytes {
+    priv raw: u64 = 0u64
+    priv plain: u64 = 0u64
+}
+
+/// Bucket bitmask and aggregate byte totals for `n-` metadata frames already read and verified.
+@derive(Copy, Eq)
+priv struct CloseMetaLoad {
+    priv mask: u64 = 0u64
+    priv bytes: CloseMetaBytes = CloseMetaBytes {}
+}
+
 /// Read and verify the `n-` metadata frame for each non-empty bucket selected by `mask` (bit `b`
-/// selects bucket `b`, `std.u64.MAX` selects all 64) in bucket order, bounding both aggregate
-/// framed bytes and aggregate declared plain bytes by `max_bytes`. Decodes and checks each chunk's
-/// item count and `bucket` tag before reserving the combined `Vec`, so a mismatched header count
-/// never drives an allocation.
-priv fn close_read_unit_metas(
-    dir: str, key: str, buckets: [CloseBucketRef], mask: u64, max_bytes: u64,
-) -> Option<Vec<CloseUnitMeta>> needs { std.sys.Fs } {
-    if buckets.len() != CLOSE_BUCKETS { return .None }
-    if mask == 0u64 { return .Some([]) }
+/// selects bucket `b`, `std.u64.MAX` selects all 64) in bucket order, appending verified items to
+/// `out` and carrying forward separate aggregate framed and declared plain byte totals in `totals`
+/// under `max_bytes`. Decodes and checks each chunk's item count and `bucket` tag before reserving
+/// space, so a mismatched header count never drives an allocation. Returns `false` on any error or
+/// budget overrun without modifying `out` or `totals`.
+priv fn close_append_unit_metas(
+    dir: str,
+    key: str,
+    buckets: [CloseBucketRef],
+    mask: u64,
+    max_bytes: u64,
+    mut totals: CloseMetaBytes,
+    mut out: Vec<CloseUnitMeta>,
+) -> bool needs { std.sys.Fs } {
+    if buckets.len() != CLOSE_BUCKETS { return false }
+    if totals.raw > max_bytes || totals.plain > max_bytes { return false }
+    if mask == 0u64 { return true }
     let jobs: Vec<CloseBucketDecodeJob> = []
-    let raw_total = 0u64
-    let plain_total = 0u64
+    let raw_total = totals.raw
+    let plain_total = totals.plain
     let bucket_sum = 0u64
     for b in 0..CLOSE_BUCKETS {
         if (mask & (1u64 << b)) == 0u64 { continue }
         let bref = buckets[b]
         if bref.count == 0u32 { continue }
         let cnt = bref.count.to_u64()
-        if cnt > std.u64.MAX - bucket_sum { return .None }
+        if cnt > std.u64.MAX - bucket_sum { return false }
         bucket_sum += cnt
-        let raw = close_read_file_within(close_meta_path(dir, key, b, bref.meta_digest), max_bytes - raw_total) ?? return .None
+        let path = close_meta_path(dir, key, b, bref.meta_digest)
+        let raw = close_read_file_within(path, max_bytes - raw_total) ?? return false
         raw_total += raw.len()
-        let plain_len = close_frame_plain_len(raw.view_of()) ?? return .None
-        if plain_len > max_bytes - plain_total { return .None }
+        let plain_len = close_frame_plain_len(raw.view_of()) ?? return false
+        if plain_len > max_bytes - plain_total { return false }
         plain_total += plain_len
-        jobs.push(CloseBucketDecodeJob { bucket: b, expected: bref.meta_digest, raw: move raw, count: bref.count })
+        jobs.push(CloseBucketDecodeJob {
+            bucket: b, expected: bref.meta_digest, raw: move raw, count: bref.count,
+        })
     }
-    if jobs.is_empty() { return .Some([]) }
+    if jobs.is_empty() { return true }
     let decoded: Vec<Option<(u64, Vec<CloseUnitMeta>)>> =
         if jobs.len() >= CLOSE_PAR_BUCKETS_MIN && bucket_sum >= CLOSE_PAR_UNITS_MIN {
             let parts: Vec<Vec<Option<(u64, Vec<CloseUnitMeta>)>>> =
@@ -364,15 +389,16 @@ priv fn close_read_unit_metas(
     let verified_total = 0u64
     let chunks: Vec<Vec<CloseUnitMeta>> = Vec.with_capacity(decoded.len())
     for maybe in move decoded {
-        let .Some((b, items)) = move maybe else { return .None }
-        if b >= CLOSE_BUCKETS || items.len() != buckets[b].count.to_u64() { return .None }
+        let .Some((b, items)) = move maybe else { return false }
+        if b >= CLOSE_BUCKETS || items.len() != buckets[b].count.to_u64() { return false }
         verified_total += items.len()
         chunks.push(move items)
     }
-    if verified_total != bucket_sum { return .None }
-    let out: Vec<CloseUnitMeta> = Vec.with_capacity(verified_total)
+    if verified_total != bucket_sum { return false }
+    out.reserve(verified_total)
     for chunk in move chunks { out.append_move(move chunk) }
-    .Some(move out)
+    totals = CloseMetaBytes { raw: raw_total, plain: plain_total }
+    true
 }
 
 priv fn close_write_manifest_atomic(path: str, manifest: CloseManifest) -> bool needs { std.sys.Fs } {
@@ -554,20 +580,24 @@ priv fn close_try_delta_snapshot_with_prior(mut owner: blood.store_v2.Session, m
         manifest_stat,
     }
     let units_meta: Vec<CloseUnitMeta> = []
-    let loaded_mask = 0u64
+    let loaded = CloseMetaLoad {}
     let res = close_try_delta_snapshot_body(
         mut owner, mut cache, mut wave, inputs, env, move header,
-        mut manifest, mut units_meta, mut loaded_mask, mut saw_corrupt,
+        mut manifest, mut units_meta, mut loaded, mut saw_corrupt,
     )
     if res is .None && !saw_corrupt {
-        if loaded_mask == std.u64.MAX {
+        if units_meta.len() == bucket_sum {
             prior_units = std.mem.take(mut units_meta)
-        } else if close_read_unit_metas(
-            env.disk_dir, key, manifest.buckets.view_of(), std.u64.MAX, QUERY_UNPACK_LIMIT,
-        ) is .Some(all) {
-            prior_units = move all
         } else {
-            saw_corrupt = true
+            let missing_mask = std.u64.MAX ^ loaded.mask
+            if close_append_unit_metas(
+                env.disk_dir, key, manifest.buckets.view_of(), missing_mask,
+                QUERY_UNPACK_LIMIT, mut loaded.bytes, mut units_meta,
+            ) && units_meta.len() == bucket_sum {
+                prior_units = std.mem.take(mut units_meta)
+            } else {
+                saw_corrupt = true
+            }
         }
     }
     move res
