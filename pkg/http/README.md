@@ -188,7 +188,7 @@ For HTTPS the client verifies the certificate and requires ALPN `h2`; cleartext 
 
 Call `socket.next(deadline)` until streams complete; match replies by stream ID. `Informational` is not final, `Reset` ends one exchange, `GoAway` reports the last stream the peer might have processed, and a nonzero `H2Error.stream` is local. Close after a connection/transport error or EOF; drain with `drain`, finish active streams, `flush`, then `close`.
 
-`H2Socket.accept(move fd, config)` serves clear listeners. For TLS configure `tls.TlsServer` with `alpn: ["h2", "http/1.1"]` and call `http.accept_tls(move fd, server, config, deadline)`: `Negotiated.Http1` owns an `H1Server` whose `serve(mut handler, config)` runs HTTP/1.1 and closes the peer; `Negotiated.Http2` owns an `H2Socket` whose `respond(stream, move reply)` plus flush answers requests.
+`H2Socket.accept(move fd, config)` serves clear listeners. For TLS open a `tls.Server` via `tls.Tls.open_server` with `alpn: ["h2", "http/1.1"]` and call `http.accept_tls(move fd, server, config, deadline)`: `Negotiated.Http1` owns an `H1Server` whose `serve(mut handler, config)` runs HTTP/1.1 and closes the peer; `Negotiated.Http2` owns an `H2Socket` whose `respond(stream, move reply)` plus flush answers requests.
 
 ### Incremental full-duplex streaming is opt-in
 
