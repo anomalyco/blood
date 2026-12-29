@@ -1,0 +1,2563 @@
+/// Type-erased actor control handle ([[Cell]]) and unified 24-byte typed messaging handles
+/// ([[Address]] and [[WeakAddress]]).
+///
+/// All three are plain `pub struct`s holding `priv` linear `Shared` / `Sink` fields rather than
+/// `pub linear struct`: they stay strictly must-consume (`!Discard`) and sealed, while deriving
+/// `Portable + Shareable` so callers can borrow them directly across `fork` or transfer owned
+/// copies via `.share()` / `.release()`.
+///
+/// [[CellCore]] never holds a `Shared<CellCore>` (no cycles), and [[Address]] / [[WeakAddress]]
+/// carry `M` only through `std.sync.Sink<M>` or `Shared<Mutex<UserBox<M>>>` (both `Guard`
+/// crossings), so mutually recursive `Ping <-> Pong`, chained `A -> B -> C -> D`, and
+/// `Reply<Address<Self>>` stay `Portable + Shareable` and well under `MAX_TYPE_DEPTH`.
+///
+/// Lock discipline: never hold two `CellCore.links` mutexes at once, and never call user-defined
+/// `Message.decline` or `WaitFlag.notify_all` while holding any lock.
+namespace actor
+
+// `CellCore.state` values (monotone once >= CELL_CLOSING).
+priv const CELL_STARTING: u8 = 0
+priv const CELL_RUNNING: u8 = 1
+/// Vetoable graceful `stop()` in progress; still admits sends in case the actor vetoes.
+priv const CELL_STOPPING: u8 = 2
+/// Irreversible admission close (`shutdown()` or committed `Disconnect.Stop`).
+priv const CELL_CLOSING: u8 = 3
+/// Irreversible immediate `kill()`.
+priv const CELL_KILLING: u8 = 4
+/// Terminal state; `done` is notified and `exit_reason` is published.
+priv const CELL_STOPPED: u8 = 5
+
+// Compact inline `CellCore.exit_code` so unlinked actors exiting normally allocate 0 bytes.
+priv const EXIT_NONE: u8 = 0
+priv const EXIT_NORMAL: u8 = 1
+priv const EXIT_SHUTDOWN: u8 = 2
+priv const EXIT_KILLED: u8 = 3
+priv const EXIT_RICH: u8 = 4
+
+// `CellCore.sched` 4-state turn-scheduling machine (when `wake_mode == WAKE_COALESCED`).
+// When `wake_mode == WAKE_MULTI` (`SyncArbiter`), `sched` holds the parked-worker count (`0..=W`).
+priv const SCHED_IDLE: u32 = 0
+priv const SCHED_SCHEDULED: u32 = 1
+priv const SCHED_RUNNING: u32 = 2
+priv const SCHED_RUNNING_DIRTY: u32 = 3
+
+// `CellCore.wake_mode` values.
+priv const WAKE_COALESCED: u8 = 0
+priv const WAKE_MULTI: u8 = 1
+
+// `CellCore.overflow` encoded as `u8`.
+priv const OVERFLOW_REJECT: u8 = 0
+priv const OVERFLOW_DROP_OLDEST: u8 = 1
+priv const OVERFLOW_DROP_NEWEST: u8 = 2
+
+// Top bit of `CellCore.senders`: set atomically when `shutdown()`/`kill()`/`cell_finish()` runs,
+// or when the last strong `Address` drops under `Disconnect.Stop`. Linearizes
+// `WeakAddress.upgrade` and `Pool.address` against disconnect with zero locks.
+priv const SENDERS_CLOSED: u64 = 1u64 << 63
+priv const SENDERS_MASK: u64 = (1u64 << 63) - 1
+
+// `WaitNode.state` for FIFO direct-handoff `tell_within` / `ask` admission.
+priv const WAIT_PENDING: u8 = 0
+priv const WAIT_GRANTED: u8 = 1
+priv const WAIT_CLOSED: u8 = 2
+priv const WAIT_CANCELLED: u8 = 3
+
+@inline
+priv fn overflow_code(o: Overflow) -> u8 {
+    match o {
+        .Reject => OVERFLOW_REJECT
+        .DropOldest => OVERFLOW_DROP_OLDEST
+        .DropNewest => OVERFLOW_DROP_NEWEST
+    }
+}
+
+@inline
+priv fn status_from_code(code: u8) -> Status {
+    if code == CELL_STARTING { .Starting }
+    else if code == CELL_RUNNING { .Running }
+    else if code == CELL_STOPPING || code == CELL_CLOSING || code == CELL_KILLING { .Stopping }
+    else { .Stopped }
+}
+
+/// 40-byte single-allocation, 0-FD waiter node for FIFO direct slot handoff (no barging, no
+/// Vyukov ring, cancellation-safe on native and VM fibers).
+priv struct WaitNode {
+    priv id: u64,
+    priv state: Atomic<u8>,
+    priv flag: std.sync.WaitFlag,
+}
+
+priv struct RoomWaiter {
+    priv id: u64,
+    priv node: Shared<WaitNode>,
+}
+
+@inline
+priv fn wait_node_release(move n: Shared<WaitNode>) {
+    Shared.release_with(move n) { move inner =>
+        let WaitNode { state, flag, .. } = move inner
+        let _ = Atomic.into_inner(move state)
+        std.sync.WaitFlag.close(move flag)
+    }
+}
+
+@inline
+priv fn room_waiter_release(move w: RoomWaiter) {
+    let RoomWaiter { node, .. } = move w
+    wait_node_release(move node)
+}
+
+impl Message for RoomWaiter {
+    @inline
+    fn decline(move w: RoomWaiter) { room_waiter_release(move w) }
+}
+
+@inline
+priv fn RoomWaiter.waiter_id(w: RoomWaiter) -> u64 { w.id }
+
+@inline
+priv fn wait_node_notify(move n: Shared<WaitNode>) {
+    Shared.with(n) { inner => inner.flag.notify_all() }
+    wait_node_release(move n)
+}
+
+/// Shared per-worker wake hub for [[Pool]] (`1..=64` workers): routes each actor's control events
+/// to its home worker's queue for cache affinity and zero cross-worker lock contention, while
+/// waking one parked sibling via `tzcnt` whenever the home worker is busy inside a turn (preserving
+/// slow-actor isolation). Contains no `Cell`, `S`, or `M` (zero cycles, type-erased).
+/// Per-worker lock-free Vyukov ring capacity for [[Pool]] ready queues (power of two `<= 4096`).
+/// Bursts exceeding this depth (such as spawning 100k actors at once) spill into `overflow`.
+priv const POOL_READY_RING_CAP: u64 = 1024
+
+priv struct PoolWakeHub {
+    /// Lock-free bounded fast-path ready ring per worker (zero mutex locks on push/pop/steal).
+    priv queues: Vec<std.sync.Sink<ControlEvent>>,
+    /// Unbounded spill queue per worker (0 heap buffer until `queues[i]` fills past 1024).
+    priv overflow: Vec<std.sync.Sink<ControlEvent>>,
+    /// Per-worker count of events currently in `overflow[i]` (0 on the common fast path).
+    priv overflow_counts: Vec<std.sync.CachePadded<Atomic<u64>>>,
+    /// Total events in all `overflow` queues (single load skips all overflow checks when 0).
+    priv overflow_total: std.sync.CachePadded<Atomic<u64>>,
+    /// Bit `w` is set/cleared strictly by worker `w` (never by producers, avoiding ABA).
+    priv parked_mask: std.sync.CachePadded<Atomic<u64>>,
+    /// Bit `w` suppresses duplicate sibling `.Tick` pokes; cleared by `w` on park/wake and by any
+    /// thief that steals a `.Tick` from `ready[w]`.
+    priv poked_mask: std.sync.CachePadded<Atomic<u64>>,
+}
+
+@inline
+priv fn pool_wake_hub_release(move hub: Shared<PoolWakeHub>) {
+    Shared.release_with(move hub) { move inner =>
+        let PoolWakeHub { queues, overflow, .. } = move inner
+        for q in move queues { std.sync.Sink.release(move q) }
+        for q in move overflow { std.sync.Sink.release(move q) }
+    }
+}
+
+@inline
+priv fn padded_u64_add(p: std.sync.CachePadded<Atomic<u64>>, n: u64, ord: std.sync.Ordering) {
+    let _ = p.value.fetch_add(n, ord)
+}
+
+@inline
+priv fn padded_u64_sub(p: std.sync.CachePadded<Atomic<u64>>, n: u64, ord: std.sync.Ordering) {
+    let _ = p.value.fetch_sub(n, ord)
+}
+
+@inline
+priv fn padded_u64_load(p: std.sync.CachePadded<Atomic<u64>>, ord: std.sync.Ordering) -> u64 {
+    p.value.load(ord)
+}
+
+@cold
+priv fn pool_wake_hub_spill(h: PoolWakeHub, idx: u64, move ev: ControlEvent) {
+    if ev is .Tick { return }
+    // Reserve counts BEFORE enqueueing (total first, then per-worker) so neither counter can ever
+    // underflow or transiently read 0 while an event sits in `overflow[idx]`.
+    let _ = h.overflow_total.value.fetch_add(1, .SeqCst)
+    padded_u64_add(h.overflow_counts[idx], 1, .SeqCst)
+    if h.overflow[idx].try_send(move ev) is .Ok {
+        // Wake a worker that may be parked on `queues[idx]`; if full, it is already runnable.
+        let _ = h.queues[idx].try_send(.Tick)
+    } else {
+        padded_u64_sub(h.overflow_counts[idx], 1, .AcqRel)
+        let _ = h.overflow_total.value.fetch_sub(1, .AcqRel)
+    }
+}
+
+@inline
+priv fn pool_wake_hub_push(h: PoolWakeHub, idx: u64, move ev: ControlEvent) {
+    // `.Signal` always enters `overflow[idx]` so all signals for a worker share one FIFO queue and
+    // can never invert across tiers (`.Signal` is already boxed/cold). Once `overflow[idx]` is
+    // non-empty, coalesced/idempotent `.Wake`/`.Shutdown`/`.Abort` events also route there, and
+    // `pool_try_pop_any` pairs every popped `.Tick` directly with an `overflow[idx]` pop, so
+    // neither tier can starve under sustained spill traffic.
+    if ev is .Signal || (!(ev is .Tick) && h.overflow_total.value.load(.Acquire) != 0 && padded_u64_load(h.overflow_counts[idx], .Acquire) != 0) {
+        pool_wake_hub_spill(h, idx, move ev)
+        return
+    }
+    match move h.queues[idx].try_send(move ev) {
+        .Ok(_) => {}
+        .Err(err) => match move err {
+            .Full { item } => pool_wake_hub_spill(h, idx, move item)
+            .Closed => {}
+        }
+    }
+}
+
+@inline
+priv fn pool_wake_hub_overflow_dec(hub: Shared<PoolWakeHub>, idx: u64) {
+    Shared.with(hub) { h =>
+        // Reverse of `pool_wake_hub_spill`: `overflow_total == 0` implies every `overflow_counts[i] == 0`.
+        padded_u64_sub(h.overflow_counts[idx], 1, .AcqRel)
+        let _ = h.overflow_total.value.fetch_sub(1, .AcqRel)
+    }
+}
+
+priv fn pool_wake_hub_poke_sibling(h: PoolWakeHub, exclude_bit: u64) {
+    let pm = h.parked_mask.value.load(.SeqCst) & (std.u64.MAX ^ exclude_bit)
+    if pm == 0 { return }
+    let cur = pm & (std.u64.MAX ^ h.poked_mask.value.load(.SeqCst))
+    while cur != 0 {
+        let v = cur.trailing_zeros()
+        if v >= h.queues.len() { return }
+        let vbit = 1u64 << v
+        let prev = h.poked_mask.value.fetch_or(vbit, .SeqCst)
+        if (prev & vbit) == 0 {
+            if h.queues[v].try_send(.Tick) is .Ok {
+                return
+            }
+            // Ring is full (or closed): release the latch so a later thief drain cannot hide `v`.
+            let _ = h.poked_mask.value.fetch_and(std.u64.MAX ^ vbit, .Release)
+        }
+        cur = cur & (std.u64.MAX ^ vbit)
+    }
+}
+
+priv fn pool_wake_hub_send(hub: Shared<PoolWakeHub>, home: u32, move ev: ControlEvent) {
+    let ev_hold: Option<ControlEvent> = .Some(move ev)
+    Shared.with(hub) { h =>
+        let hi = home.to_u64()
+        if hi >= h.queues.len() { return }
+        if std.mem.take(mut ev_hold) is .Some(e) {
+            pool_wake_hub_push(h, hi, move e)
+        }
+        if h.queues.len() <= 1 { return }
+        let home_bit = 1u64 << hi
+        let pm = h.parked_mask.value.load(.SeqCst)
+        // If home is parked, pushing to `queues[hi]` wakes it; on waking, home clears `home_bit`
+        // (`SeqCst`) and propagates a wake to a parked sibling if any backlog remains.
+        if (pm & home_bit) != 0 || pm == 0 { return }
+        pool_wake_hub_poke_sibling(h, home_bit)
+    }
+}
+
+priv enum ControlSink {
+    Single(std.sync.Sink<ControlEvent>),
+    Hub { home: u32, hub: Shared<PoolWakeHub> },
+}
+
+@inline
+priv fn ctrl_sink_share(cs: ControlSink) -> ControlSink {
+    match cs {
+        .Single(s) => .Single(s.share())
+        .Hub { home, hub } => .Hub { home, hub: hub.share() }
+    }
+}
+
+@inline
+priv fn ctrl_sink_release(move cs: ControlSink) {
+    match move cs {
+        .Single(s) => std.sync.Sink.release(move s)
+        .Hub { hub, .. } => pool_wake_hub_release(move hub)
+    }
+}
+
+@inline
+priv fn ctrl_sink_send(cs: ControlSink, move ev: ControlEvent) {
+    match cs {
+        .Single(s) => { let _ = s.try_send(move ev) }
+        .Hub { home, hub } => pool_wake_hub_send(hub, home, move ev)
+    }
+}
+
+priv struct CellMonitor {
+    priv id: MonitorId,
+    priv watcher: Id,
+    priv sink: ControlSink,
+}
+
+priv struct CellOutMonitor {
+    priv id: MonitorId,
+    priv target: Id,
+    /// `.None` when `target` was already stopped at `monitor` time (only tracking `Down` flush).
+    priv sink: Option<ControlSink>,
+}
+
+priv struct CellLink {
+    priv peer: Id,
+    priv token: u64,
+    priv sink: ControlSink,
+}
+
+priv struct CellWatcher {
+    priv id: WatchId,
+    priv sink: std.sync.Sink<ExitNotice>,
+}
+
+@inline priv fn CellMonitor.monitor_id(m: CellMonitor) -> MonitorId { m.id }
+@inline priv fn CellOutMonitor.monitor_id(m: CellOutMonitor) -> MonitorId { m.id }
+@inline priv fn CellLink.peer_id(lk: CellLink) -> Id { lk.peer }
+@inline priv fn CellLink.link_token(lk: CellLink) -> u64 { lk.token }
+@inline priv fn CellWatcher.watch_id(w: CellWatcher) -> WatchId { w.id }
+
+/// Cold-path relationship and waiter table, lazily heap-allocated as a 0-or-1-element `Vec` inside
+/// `CellCore.links` so 100,000+ unlinked actors pay only 24 bytes instead of ~200 bytes each.
+priv struct CellLinks {
+    priv rich_exit: Option<ExitReason>,
+    priv monitors: Vec<CellMonitor>,
+    priv outgoing: Vec<CellOutMonitor>,
+    priv links: Vec<CellLink>,
+    priv watchers: Vec<CellWatcher>,
+    priv room_waiters: Queue<RoomWaiter>,
+}
+
+priv fn cell_links_new() -> CellLinks {
+    CellLinks {
+        rich_exit: .None,
+        monitors: Vec.new<CellMonitor>(),
+        outgoing: Vec.new<CellOutMonitor>(),
+        links: Vec.new<CellLink>(),
+        watchers: Vec.new<CellWatcher>(),
+        room_waiters: queue_new<RoomWaiter>(),
+    }
+}
+
+priv fn cell_links_release(move l: CellLinks) {
+    let CellLinks { monitors, outgoing, links, watchers, room_waiters, .. } = move l
+    for m in move monitors {
+        let CellMonitor { sink, .. } = move m
+        ctrl_sink_release(move sink)
+    }
+    for om in move outgoing {
+        let CellOutMonitor { sink, .. } = move om
+        match move sink {
+            .Some(s) => ctrl_sink_release(move s)
+            .None => {}
+        }
+    }
+    for lk in move links {
+        let CellLink { sink, .. } = move lk
+        ctrl_sink_release(move sink)
+    }
+    for w in move watchers {
+        let CellWatcher { sink, .. } = move w
+        std.sync.Sink.release(move sink)
+    }
+    queue_decline(move room_waiters)
+}
+
+@inline
+priv fn cell_mark_has_links(core: CellCore) {
+    // `SeqCst` load (not `Relaxed`) so on weak memory models (ARM64) a thread observing another
+    // thread's `true` cannot reorder the subsequent `exit_code.load(.SeqCst)` ahead of it.
+    if !core.has_links.load(.SeqCst) {
+        core.has_links.store(true, .SeqCst)
+    }
+}
+
+@inline
+priv fn cell_links_ensure(mut slot: Vec<CellLinks>) {
+    if slot.len() == 0 {
+        slot.push(cell_links_new())
+    }
+}
+
+priv fn cell_read_exit_locked(core: CellCore, slot: Vec<CellLinks>) -> Option<ExitReason> {
+    let code = core.exit_code.load(.SeqCst)
+    if code == EXIT_NONE { return .None }
+    if code == EXIT_NORMAL { return .Some(.Normal) }
+    if code == EXIT_SHUTDOWN { return .Some(.Shutdown) }
+    if code == EXIT_KILLED { return .Some(.Killed) }
+    if slot.len() > 0 {
+        return cell_links_rich_exit(slot[0])
+    }
+    .Some(.Normal)
+}
+
+@inline
+priv fn cell_links_rich_exit(l: CellLinks) -> Option<ExitReason> { l.rich_exit.clone() }
+
+/// `@repr(C)` keeps the cold `control`/`done`/`links` fields (~80+ B) between the read-mostly
+/// header (`state`, `capacity`, `overflow`, `sched`, `in_flight`) and the producer-hot `queued`
+/// counter, placing them on distinct 64-byte cache lines at any heap alignment with 0 extra bytes.
+@repr(C)
+priv struct CellCore {
+    priv id: Id,
+    /// `0` means unbounded (`MailboxConfig.capacity` rejects `.Some(0)`).
+    priv capacity: u64,
+    priv state: Atomic<u8>,
+    priv exit_code: Atomic<u8>,
+    priv has_room_waiter: Atomic<bool>,
+    /// Sticky Dekker flag set (`SeqCst`) before inserting into `links` so `cell_finish` skips locking
+    /// `links` on actors that were never linked, monitored, watched, or waited on for room.
+    priv has_links: Atomic<bool>,
+    /// Sticky Dekker flag set (`SeqCst`) before `done.wait_cancel` so `cell_finish` skips
+    /// `WakeByAddressAll` when no caller is waiting on `Cell.wait`.
+    priv has_done_waiter: Atomic<bool>,
+    priv wake_mode: u8,
+    priv overflow: u8,
+    priv stop_on_disconnect: bool,
+    priv sched: Atomic<u32>,
+    priv in_flight: Atomic<u32>,
+    priv control: ControlSink,
+    priv done: std.sync.WaitFlag,
+    /// 0-or-1-element `Vec` (24 B inline, 0 heap alloc until linked/monitored/watched/waited/failed).
+    priv links: Mutex<Vec<CellLinks>>,
+    priv senders: Atomic<u64>,
+    priv dropped: Atomic<u64>,
+    priv queued: Atomic<u64>,
+}
+
+/// Type-erased, shareable, must-consume control handle for any live actor (8 bytes).
+pub struct Cell {
+    priv core: Shared<CellCore>,
+}
+
+priv fn cell_core_release(move core: CellCore) {
+    let CellCore { control, done, links, .. } = move core
+    ctrl_sink_release(move control)
+    std.sync.WaitFlag.close(move done)
+    let slot = Mutex.into_inner(move links)
+    for l in move slot { cell_links_release(move l) }
+}
+
+priv fn cell_new(
+    id: Id,
+    config: MailboxConfig,
+    disconnect: Disconnect,
+    wake_mode: u8,
+    move control: std.sync.Sink<ControlEvent>,
+) -> Cell {
+    cell_new_ctrl(id, config, disconnect, wake_mode, .Single(move control))
+}
+
+priv fn cell_new_ctrl(
+    id: Id,
+    config: MailboxConfig,
+    disconnect: Disconnect,
+    wake_mode: u8,
+    move control: ControlSink,
+    init_sched: u32 = SCHED_IDLE,
+) -> Cell {
+    let core = CellCore {
+        id,
+        state: Atomic.new<u8>(CELL_STARTING),
+        exit_code: Atomic.new<u8>(EXIT_NONE),
+        has_room_waiter: Atomic.new<bool>(false),
+        has_links: Atomic.new<bool>(false),
+        has_done_waiter: Atomic.new<bool>(false),
+        wake_mode,
+        overflow: overflow_code(config.overflow),
+        stop_on_disconnect: disconnect is .Stop,
+        sched: Atomic.new<u32>(init_sched),
+        in_flight: Atomic.new<u32>(0),
+        capacity: config.capacity ?? 0,
+        queued: Atomic.new<u64>(0),
+        dropped: Atomic.new<u64>(0),
+        senders: Atomic.new<u64>(0),
+        control: move control,
+        done: std.sync.WaitFlag.new(),
+        links: Mutex.new(Vec.new<CellLinks>()),
+    }
+    Cell { core: Shared.new(move core) }
+}
+
+/// Returns another owned handle to the same actor's control cell.
+@inline
+pub fn Cell.share(c: Cell) -> Cell {
+    Cell { core: c.core.share() }
+}
+
+/// Releases one owned handle to the control cell. Does not stop the actor.
+pub fn Cell.release(move c: Cell) {
+    let Cell { core } = move c
+    Shared.release_with(move core) { move inner => cell_core_release(move inner) }
+}
+
+impl Message for Cell {
+    @inline
+    fn decline(move msg: Cell) { Cell.release(move msg) }
+}
+
+/// The actor's unique [[Id]].
+@inline
+pub fn Cell.id(c: Cell) -> Id {
+    Shared.with(c.core) { core => core.id }
+}
+
+/// Current lifecycle [[Status]] (lock-free).
+@inline
+pub fn Cell.status(c: Cell) -> Status {
+    Shared.with(c.core) { core => status_from_code(core.state.load(.Acquire)) }
+}
+
+/// Whether the actor has not yet reached `Status.Stopped` (lock-free).
+@inline
+pub fn Cell.is_alive(c: Cell) -> bool {
+    Shared.with(c.core) { core => core.state.load(.Acquire) != CELL_STOPPED }
+}
+
+/// Whether admission is permanently closed (closing, killing, or stopped; lock-free).
+@inline
+pub fn Cell.is_closed(c: Cell) -> bool {
+    Shared.with(c.core) { core => core.state.load(.Acquire) >= CELL_CLOSING }
+}
+
+/// Current queued user message count (lock-free; exact for `capacity <= 32` and once idle/stopped;
+/// while actively draining larger mailboxes, may briefly include up to one unflushed release batch).
+@inline
+pub fn Cell.queued(c: Cell) -> u64 {
+    Shared.with(c.core) { core => core.queued.load(.Acquire) }
+}
+
+/// Current total load (`queued + in_flight`, lock-free). Used by load-aware [[Router]] policies so
+/// an actor executing a slow handler with an empty mailbox is not treated as idle.
+@inline
+pub fn Cell.load(c: Cell) -> u64 {
+    Shared.with(c.core) { core =>
+        core.queued.load(.Acquire).saturating_add(core.in_flight.load(.Acquire).to_u64())
+    }
+}
+
+/// Count of messages dropped by `Overflow.DropNewest` or `Overflow.DropOldest` (lock-free).
+@inline
+pub fn Cell.dropped(c: Cell) -> u64 {
+    Shared.with(c.core) { core => core.dropped.load(.Acquire) }
+}
+
+/// Returns the actor's [[ExitReason]] once stopped, or `.None` while still alive.
+pub fn Cell.exit_reason(c: Cell) -> Option<ExitReason> {
+    Shared.with(c.core) { core =>
+        if core.state.load(.Acquire) != CELL_STOPPED { return .None }
+        let code = core.exit_code.load(.Acquire)
+        if code == EXIT_NORMAL { return .Some(.Normal) }
+        if code == EXIT_SHUTDOWN { return .Some(.Shutdown) }
+        if code == EXIT_KILLED { return .Some(.Killed) }
+        core.links.with { slot => cell_read_exit_locked(core, slot) }
+    }
+}
+
+priv fn cell_core_close_waiters(core: CellCore) -> Vec<Shared<WaitNode>> {
+    if !core.has_room_waiter.load(.SeqCst) { return Vec.new<Shared<WaitNode>>() }
+    core.links.with { slot =>
+        let out = Vec.new<Shared<WaitNode>>()
+        if slot.len() > 0 {
+            while slot[0].room_waiters.len > 0 {
+                match move queue_pop_front(mut slot[0].room_waiters) {
+                    .Some(rw) => {
+                        let RoomWaiter { node, .. } = move rw
+                        Shared.with(node) { n => n.state.store(WAIT_CLOSED, .Release) }
+                        out.push(move node)
+                    }
+                    .None => break
+                }
+            }
+        }
+        core.has_room_waiter.store(false, .Release)
+        out
+    }
+}
+
+priv fn cell_core_mark_closing(core: CellCore) -> bool {
+    let _ = core.senders.fetch_or(SENDERS_CLOSED, .SeqCst)
+    loop {
+        let cur = core.state.load(.Acquire)
+        if cur >= CELL_CLOSING { return cur < CELL_STOPPED }
+        let (_, won) = core.state.compare_exchange(cur, CELL_CLOSING, .SeqCst, .Acquire)
+        if won { return true }
+    }
+}
+
+/// Sends a graceful, vetoable stop request on the priority control channel. Admission remains open
+/// in case `Actor.stopping` vetoes the request.
+pub fn Cell.stop(c: Cell) {
+    Shared.with(c.core) { core =>
+        if core.state.load(.Acquire) >= CELL_CLOSING { return }
+        ctrl_sink_send(core.control, ctrl_signal(core.id, .Stop))
+    }
+}
+
+/// Closes admission and wakes blocked waiters without pushing `.Signal(.Shutdown)` (used by
+/// `Pool.shutdown` so workers drain 100k+ actors directly from shards without 100k queue pushes).
+priv fn cell_mark_closing_quiet(c: Cell) {
+    let waiters: Vec<Shared<WaitNode>> = Shared.with(c.core) { core =>
+        let _ = cell_core_mark_closing(core)
+        cell_core_close_waiters(core)
+    }
+    for n in move waiters { wait_node_notify(move n) }
+}
+
+/// Irreversibly closes admission (subsequent `tell` and `WeakAddress.upgrade` fail immediately),
+/// wakes any blocked `tell_within` senders with `Closed`, and asks the actor to drain already
+/// accepted messages and stop with `ExitReason.Shutdown`.
+pub fn Cell.shutdown(c: Cell) {
+    let waiters: Vec<Shared<WaitNode>> = Shared.with(c.core) { core =>
+        let alive = cell_core_mark_closing(core)
+        if alive {
+            ctrl_sink_send(core.control, ctrl_signal(core.id, .Shutdown))
+        }
+        cell_core_close_waiters(core)
+    }
+    for n in move waiters { wait_node_notify(move n) }
+}
+
+/// Requests an immediate, non-vetoable kill, closing admission, interrupting mid-batch, and
+/// declining remaining queued messages.
+pub fn Cell.kill(c: Cell) {
+    let waiters: Vec<Shared<WaitNode>> = Shared.with(c.core) { core =>
+        let _ = core.senders.fetch_or(SENDERS_CLOSED, .SeqCst)
+        loop {
+            let cur = core.state.load(.Acquire)
+            if cur >= CELL_KILLING { break }
+            let (_, won) = core.state.compare_exchange(cur, CELL_KILLING, .SeqCst, .Acquire)
+            if won { break }
+        }
+        if core.state.load(.Acquire) == CELL_STOPPED { return Vec.new<Shared<WaitNode>>() }
+        ctrl_sink_send(core.control, ctrl_signal(core.id, .Kill))
+        cell_core_close_waiters(core)
+    }
+    for n in move waiters { wait_node_notify(move n) }
+}
+
+@inline
+priv fn cell_wait_done(c: Cell, timeout_ns: Option<u64>) -> bool {
+    Shared.with(c.core) { core =>
+        if core.state.load(.Acquire) == CELL_STOPPED { return true }
+        core.has_done_waiter.store(true, .SeqCst)
+        if core.state.load(.SeqCst) == CELL_STOPPED { return true }
+        core.done.wait_cancel(timeout_ns)
+    }
+}
+
+/// Blocks until the actor stops and returns its [[ExitReason]], or fails `Error.Cancelled` if the
+/// calling task scope is cancelled.
+///
+/// Requires `std.sys.Clock` so pure [[Actor]] / [[SyncActor]] / [[StateMachine]] / [[Grain]]
+/// handlers (including `stopped`, which runs before `Cell` completion) cannot deadlock their own
+/// runner by waiting on `ctx.cell()`. Effectful `*_with` / `on_stop` callbacks must likewise never
+/// wait on their own cell or a peer sharing the same single carrier.
+pub fn Cell.wait(c: Cell) -> ExitReason needs { std.sys.Clock } fails { Error } {
+    if c.exit_reason() is .Some(r) { return r }
+    let _ = std.sys.Clock.now()
+    if !cell_wait_done(c, .None) { fail .Cancelled }
+    c.exit_reason() ?? .Normal
+}
+
+/// Blocks up to `timeout` until the actor stops and returns its [[ExitReason]]. Requires
+/// `std.sys.Clock` so pure handlers (including `stopped`) cannot stall a runner thread.
+pub fn Cell.wait_within(c: Cell, timeout: std.time.Duration) -> ExitReason needs { std.sys.Clock } fails { Error } {
+    if c.exit_reason() is .Some(r) { return r }
+    let _ = std.sys.Clock.now()
+    let ns = duration_clamp_ns(timeout)
+    if !cell_wait_done(c, .Some(ns)) {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        fail .Timeout
+    }
+    c.exit_reason() ?? .Normal
+}
+
+// ---------------------------------------------------------------------------
+// Watch, Monitor (with outgoing cleanup + flush), and Link (single-lock token)
+// ---------------------------------------------------------------------------
+
+/// Registers a one-shot [[ExitNotice]] subscriber, returning a [[WatchId]] that may be passed to
+/// [[Cell.unwatch]]. If the actor has already stopped, delivers the notice immediately without
+/// retaining `sink`.
+///
+/// Delivery is strictly non-blocking (`std.sync.Sink.try_send`) so a slow subscriber can never
+/// stall actor teardown or a scheduler worker. Pass a sink from `std.sync.Channel.unbounded()` (or
+/// a channel guaranteed to have spare capacity); if a bounded `sink` is full when the notice is
+/// sent, the notice is dropped.
+pub fn Cell.watch(c: Cell, move sink: std.sync.Sink<ExitNotice>) -> WatchId {
+    let id = c.id()
+    let wid = next_global_watch_id()
+    let dead: Option<ExitReason> = Shared.with(c.core) { core =>
+        cell_mark_has_links(core)
+        core.links.with { slot =>
+            match cell_read_exit_locked(core, slot) {
+                .Some(reason) => .Some(reason)
+                .None => {
+                    cell_links_ensure(mut slot)
+                    slot[0].watchers.push(CellWatcher { id: wid, sink: sink.share() })
+                    .None
+                }
+            }
+        }
+    }
+    if dead is .Some(reason) {
+        let _ = sink.try_send(ExitNotice { actor: id, reason })
+    }
+    std.sync.Sink.release(move sink)
+    wid
+}
+
+priv fn cell_links_remove_watcher(mut l: CellLinks, wid: WatchId) -> Option<std.sync.Sink<ExitNotice>> {
+    for i in 0..l.watchers.len() {
+        if l.watchers[i].watch_id() == wid {
+            let item = l.watchers.swap_remove(i) catch { NotFound => return .None }
+            let CellWatcher { sink, .. } = move item
+            return .Some(move sink)
+        }
+    }
+    .None
+}
+
+/// Removes a subscription previously registered with [[Cell.watch]]. Returns `true` if removed
+/// before the actor exited.
+pub fn Cell.unwatch(c: Cell, watch: WatchId) -> bool {
+    let removed: Option<std.sync.Sink<ExitNotice>> = Shared.with(c.core) { core =>
+        if core.state.load(.Acquire) == CELL_STOPPED { return Option<std.sync.Sink<ExitNotice>>.None }
+        core.links.with { slot =>
+            if slot.len() == 0 { return Option<std.sync.Sink<ExitNotice>>.None }
+            cell_links_remove_watcher(mut slot[0], watch)
+        }
+    }
+    match move removed {
+        .Some(s) => { std.sync.Sink.release(move s); true }
+        .None => false
+    }
+}
+
+priv fn cell_links_remove_monitor(mut l: CellLinks, monitor: MonitorId) -> Option<ControlSink> {
+    for i in 0..l.monitors.len() {
+        if l.monitors[i].monitor_id() == monitor {
+            let item = l.monitors.swap_remove(i) catch { NotFound => return .None }
+            let CellMonitor { sink, .. } = move item
+            return .Some(move sink)
+        }
+    }
+    .None
+}
+
+priv fn cell_links_remove_outgoing(mut l: CellLinks, monitor: MonitorId) -> (bool, Option<ControlSink>) {
+    for i in 0..l.outgoing.len() {
+        if l.outgoing[i].monitor_id() == monitor {
+            let item = l.outgoing.swap_remove(i) catch { NotFound => return (false, .None) }
+            let CellOutMonitor { sink, .. } = move item
+            return (true, move sink)
+        }
+    }
+    (false, .None)
+}
+
+priv fn cell_links_clear_outgoing_sink(mut l: CellLinks, monitor: MonitorId) -> Option<ControlSink> {
+    for i in 0..l.outgoing.len() {
+        if l.outgoing[i].monitor_id() == monitor {
+            let item = l.outgoing.swap_remove(i) catch { NotFound => return .None }
+            let CellOutMonitor { id, target, sink } = move item
+            l.outgoing.push(CellOutMonitor { id, target, sink: .None })
+            return move sink
+        }
+    }
+    .None
+}
+
+priv fn cell_remove_incoming_monitor(target: Cell, monitor: MonitorId) {
+    let removed: Option<ControlSink> = Shared.with(target.core) { core =>
+        if core.state.load(.Acquire) == CELL_STOPPED { return Option<ControlSink>.None }
+        core.links.with { slot =>
+            if slot.len() == 0 { return Option<ControlSink>.None }
+            cell_links_remove_monitor(mut slot[0], monitor)
+        }
+    }
+    match move removed {
+        .Some(s) => ctrl_sink_release(move s)
+        .None => {}
+    }
+}
+
+/// Removes `monitor` from `watcher`'s active outgoing set. Returns `true` iff the monitor was
+/// still active (so an in-flight `Down` arriving after `demonitor` is suppressed).
+priv fn cell_consume_down(watcher: Cell, monitor: MonitorId) -> bool {
+    let (had, sink_opt) = Shared.with(watcher.core) { core =>
+        core.links.with { slot =>
+            if slot.len() == 0 { return (false, Option<ControlSink>.None) }
+            cell_links_remove_outgoing(mut slot[0], monitor)
+        }
+    }
+    match move sink_opt {
+        .Some(s) => ctrl_sink_release(move s)
+        .None => {}
+    }
+    had
+}
+
+/// Registers a dead/missing-target monitor on `watcher` and delivers an immediate `Down` (still
+/// suppressible by `demonitor` before dispatch).
+priv fn cell_monitor_dead(watcher: Cell, target_id: Id, mid: MonitorId, reason: ExitReason) {
+    let alive = Shared.with(watcher.core) { core =>
+        cell_mark_has_links(core)
+        core.links.with { slot =>
+            if cell_read_exit_locked(core, slot) is .Some { return false }
+            cell_links_ensure(mut slot)
+            slot[0].outgoing.push(CellOutMonitor { id: mid, target: target_id, sink: .None })
+            true
+        }
+    }
+    if alive {
+        Shared.with(watcher.core) { core =>
+            ctrl_sink_send(core.control, ctrl_signal(core.id, .Down { monitor: mid, actor: target_id, reason: reason.clone() }))
+        }
+    }
+}
+
+priv fn cell_monitor_with_id(watcher: Cell, target: Cell, mid: MonitorId) {
+    let watcher_id = watcher.id()
+    let target_id = target.id()
+    let target_sink = Shared.with(target.core) { core => ctrl_sink_share(core.control) }
+    // 1. Record in `watcher.outgoing` first so `watcher` exit cleans `target` and `demonitor`
+    //    suppresses even an immediately delivered `Down`.
+    let watcher_alive = Shared.with(watcher.core) { core =>
+        cell_mark_has_links(core)
+        core.links.with { slot =>
+            if cell_read_exit_locked(core, slot) is .Some { return false }
+            cell_links_ensure(mut slot)
+            slot[0].outgoing.push(CellOutMonitor { id: mid, target: target_id, sink: .Some(ctrl_sink_share(target_sink)) })
+            true
+        }
+    }
+    ctrl_sink_release(move target_sink)
+    if !watcher_alive { return }
+
+    // 2. Register in `target.monitors`.
+    let watcher_sink = Shared.with(watcher.core) { core => ctrl_sink_share(core.control) }
+    let dead: Option<ExitReason> = Shared.with(target.core) { core =>
+        cell_mark_has_links(core)
+        core.links.with { slot =>
+            match cell_read_exit_locked(core, slot) {
+                .Some(reason) => .Some(reason)
+                .None => {
+                    cell_links_ensure(mut slot)
+                    slot[0].monitors.push(CellMonitor { id: mid, watcher: watcher_id, sink: ctrl_sink_share(watcher_sink) })
+                    .None
+                }
+            }
+        }
+    }
+    if dead is .Some(reason) {
+        let old_sink: Option<ControlSink> = Shared.with(watcher.core) { core =>
+            core.links.with { slot =>
+                if slot.len() == 0 { return Option<ControlSink>.None }
+                cell_links_clear_outgoing_sink(mut slot[0], mid)
+            }
+        }
+        match move old_sink {
+            .Some(s) => ctrl_sink_release(move s)
+            .None => {}
+        }
+        ctrl_sink_send(watcher_sink, ctrl_signal(watcher_id, .Down { monitor: mid, actor: target_id, reason: reason.clone() }))
+    } else if !watcher.is_alive() {
+        // `watcher` exited between steps 1 and 2; remove the orphaned entry from `target`.
+        cell_remove_incoming_monitor(target, mid)
+    }
+    ctrl_sink_release(move watcher_sink)
+}
+
+/// Unidirectionally monitors `target` on behalf of `watcher` (Erlang/OTP `monitor`).
+///
+/// Delivers `Signal.Down { monitor, actor, reason }` to `watcher` once when `target` stops (or
+/// immediately if already stopped). When `watcher` stops first, its registration is automatically
+/// removed from `target`.
+pub fn Cell.monitor(watcher: Cell, target: Cell) -> MonitorId {
+    let mid = next_global_monitor_id()
+    cell_monitor_with_id(watcher, target, mid)
+    mid
+}
+
+/// Removes a monitor previously installed with [[Cell.monitor]] and suppresses any already-queued
+/// `Signal.Down` for `monitor` (OTP `demonitor(Ref, [flush])`). Returns `true` if `monitor` was
+/// still active on `watcher`.
+pub fn Cell.demonitor(watcher: Cell, target: Cell, monitor: MonitorId) -> bool {
+    let had = cell_consume_down(watcher, monitor)
+    cell_remove_incoming_monitor(target, monitor)
+    had
+}
+
+priv enum LinkFirstRes {
+    Dead(ExitReason),
+    Use(u64),
+}
+
+priv enum LinkVerifyRes {
+    StillLinked,
+    Unlinked,
+    Dead(ExitReason),
+}
+
+priv fn cell_links_find_peer_token(l: CellLinks, peer_id: Id) -> Option<u64> {
+    for i in 0..l.links.len() {
+        if l.links[i].peer_id() == peer_id { return .Some(l.links[i].link_token()) }
+    }
+    .None
+}
+
+priv fn cell_links_remove_peer_any(mut l: CellLinks, peer_id: Id) -> Option<(u64, ControlSink)> {
+    for i in 0..l.links.len() {
+        if l.links[i].peer_id() == peer_id {
+            let item = l.links.swap_remove(i) catch { NotFound => return .None }
+            let CellLink { token, sink, .. } = move item
+            return .Some((token, move sink))
+        }
+    }
+    .None
+}
+
+priv fn cell_links_remove_peer_token(mut l: CellLinks, peer_id: Id, token: u64) -> Option<ControlSink> {
+    for i in 0..l.links.len() {
+        if l.links[i].peer_id() == peer_id && l.links[i].link_token() == token {
+            let item = l.links.swap_remove(i) catch { NotFound => return .None }
+            let CellLink { sink, .. } = move item
+            return .Some(move sink)
+        }
+    }
+    .None
+}
+
+priv fn cell_remove_link_if_token(owner: Cell, peer_id: Id, token: u64) -> bool {
+    let removed: Option<ControlSink> = Shared.with(owner.core) { core =>
+        core.links.with { slot =>
+            if slot.len() == 0 { return Option<ControlSink>.None }
+            cell_links_remove_peer_token(mut slot[0], peer_id, token)
+        }
+    }
+    match move removed {
+        .Some(s) => { ctrl_sink_release(move s); true }
+        .None => false
+    }
+}
+
+/// Called by a surviving actor when receiving `ControlSignal.PeerExit { from, token, .. }`.
+/// Atomically removes the dead peer's `CellLink` (preventing leaks) and returns `true` iff the
+/// link token is still current (suppressing stale exits racing with `Cell.unlink`).
+@inline
+priv fn cell_consume_peer_exit(owner: Cell, peer_id: Id, token: u64) -> bool {
+    cell_remove_link_if_token(owner, peer_id, token)
+}
+
+priv fn cell_send_peer_exit(to: Cell, from: Id, token: u64, reason: ExitReason) {
+    Shared.with(to.core) { core =>
+        ctrl_sink_send(core.control, ctrl_signal(core.id, .PeerExit { from, token, reason: reason.clone() }))
+    }
+}
+
+/// Single-lock, monotonically-tokened 3-step link handshake (`first.id < second.id`). Never holds
+/// both `CellCore.links` mutexes at once, yet leaves no persistent half-links under arbitrary
+/// concurrent `link`, `unlink`, and `cell_finish` interleavings.
+priv fn cell_link_ordered(first: Cell, second: Cell) {
+    let first_id = first.id()
+    let second_id = second.id()
+    let second_sink = Shared.with(second.core) { core => ctrl_sink_share(core.control) }
+    let step1: LinkFirstRes = Shared.with(first.core) { core =>
+        cell_mark_has_links(core)
+        core.links.with { slot =>
+            if cell_read_exit_locked(core, slot) is .Some(r) { return LinkFirstRes.Dead(r) }
+            cell_links_ensure(mut slot)
+            if cell_links_find_peer_token(slot[0], second_id) is .Some(existing) {
+                return LinkFirstRes.Use(existing)
+            }
+            // Mint strictly under `first.links` so tokens inserted for `second_id` are strictly
+            // monotonic in `first`'s lock order; otherwise a preempted linker holding an older
+            // token could insert on `first` after a newer link+unlink and lose the `tok > existing`
+            // check on `second`, leaving a permanent `first -> second` half-link.
+            let fresh_tok: u64 = next_global_nonzero()
+            slot[0].links.push(CellLink { peer: second_id, token: fresh_tok, sink: ctrl_sink_share(second_sink) })
+            LinkFirstRes.Use(fresh_tok)
+        }
+    }
+    ctrl_sink_release(move second_sink)
+    let tok: u64 = match step1 {
+        .Dead(r) => {
+            cell_send_peer_exit(second, first_id, 0, r)
+            return
+        }
+        .Use(t) => t
+    }
+
+    let first_sink = Shared.with(first.core) { core => ctrl_sink_share(core.control) }
+    let (second_dead, replaced_sink): (Option<ExitReason>, Option<ControlSink>) =
+        Shared.with(second.core) { core =>
+            cell_mark_has_links(core)
+            core.links.with { slot =>
+                if cell_read_exit_locked(core, slot) is .Some(r) {
+                    return (Option<ExitReason>.Some(r), Option<ControlSink>.None)
+                }
+                cell_links_ensure(mut slot)
+                match cell_links_find_peer_token(slot[0], first_id) {
+                    .Some(existing) => {
+                        if tok > existing {
+                            let old = cell_links_remove_peer_token(mut slot[0], first_id, existing)
+                            slot[0].links.push(CellLink { peer: first_id, token: tok, sink: ctrl_sink_share(first_sink) })
+                            (Option<ExitReason>.None, move old)
+                        } else {
+                            (Option<ExitReason>.None, Option<ControlSink>.None)
+                        }
+                    }
+                    .None => {
+                        slot[0].links.push(CellLink { peer: first_id, token: tok, sink: ctrl_sink_share(first_sink) })
+                        (Option<ExitReason>.None, Option<ControlSink>.None)
+                    }
+                }
+            }
+        }
+    ctrl_sink_release(move first_sink)
+    match move replaced_sink {
+        .Some(s) => ctrl_sink_release(move s)
+        .None => {}
+    }
+    if second_dead is .Some(r) {
+        if cell_remove_link_if_token(first, second_id, tok) {
+            cell_send_peer_exit(first, second_id, 0, r)
+        }
+        return
+    }
+
+    // Step 3: confirm `first` was neither unlinked nor stopped between steps 1 and 2.
+    let verify: LinkVerifyRes = Shared.with(first.core) { core =>
+        core.links.with { slot =>
+            if cell_read_exit_locked(core, slot) is .Some(r) { return LinkVerifyRes.Dead(r) }
+            if slot.len() > 0 && cell_links_find_peer_token(slot[0], second_id) is .Some(cur) && cur == tok {
+                LinkVerifyRes.StillLinked
+            } else {
+                LinkVerifyRes.Unlinked
+            }
+        }
+    }
+    match verify {
+        .StillLinked => {}
+        .Unlinked => { let _ = cell_remove_link_if_token(second, first_id, tok) }
+        .Dead(r) => {
+            if cell_remove_link_if_token(second, first_id, tok) {
+                cell_send_peer_exit(second, first_id, 0, r)
+            }
+        }
+    }
+}
+
+priv fn cell_unlink_ordered(first: Cell, second: Cell) {
+    let first_id = first.id()
+    let second_id = second.id()
+    let (first_dead, removed): (bool, Option<(u64, ControlSink)>) =
+        Shared.with(first.core) { core =>
+            core.links.with { slot =>
+                if cell_read_exit_locked(core, slot) is .Some {
+                    return (true, Option<(u64, ControlSink)>.None)
+                }
+                if slot.len() == 0 {
+                    return (false, Option<(u64, ControlSink)>.None)
+                }
+                (false, cell_links_remove_peer_any(mut slot[0], second_id))
+            }
+        }
+    if first_dead {
+        match move removed {
+            .Some(pair) => { let (_, s) = move pair; ctrl_sink_release(move s) }
+            .None => {}
+        }
+        let rem2: Option<(u64, ControlSink)> = Shared.with(second.core) { core =>
+            core.links.with { slot =>
+                if slot.len() == 0 { return Option<(u64, ControlSink)>.None }
+                cell_links_remove_peer_any(mut slot[0], first_id)
+            }
+        }
+        match move rem2 {
+            .Some(pair) => {
+                let (_, s) = move pair
+                ctrl_sink_release(move s)
+            }
+            .None => {}
+        }
+        return
+    }
+    match move removed {
+        .Some(pair) => {
+            let (tok, s) = move pair
+            ctrl_sink_release(move s)
+            // Remove only the exact generation removed from `first`, never a newer `link`.
+            let _ = cell_remove_link_if_token(second, first_id, tok)
+        }
+        .None => {}
+    }
+}
+
+/// Bidirectionally links `left` and `right` (Erlang/OTP `link`). Never acquires both locks
+/// simultaneously and uses monotonic link tokens to prevent half-links and stale exits.
+pub fn Cell.link(left: Cell, right: Cell) {
+    let l = left.id().raw()
+    let r = right.id().raw()
+    if l == r { return }
+    if l < r { cell_link_ordered(left, right) } else { cell_link_ordered(right, left) }
+}
+
+/// Removes a bidirectional link between `left` and `right`, suppressing any in-flight `Exit`
+/// from the unlinked generation.
+pub fn Cell.unlink(left: Cell, right: Cell) {
+    let l = left.id().raw()
+    let r = right.id().raw()
+    if l == r { return }
+    if l < r { cell_unlink_ordered(left, right) } else { cell_unlink_ordered(right, left) }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle, sender count, in-flight load, and scheduling state machine
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn cell_set_state(c: Cell, next: u8) {
+    Shared.with(c.core) { core =>
+        loop {
+            let cur = core.state.load(.Acquire)
+            if cur == CELL_STOPPED { break }
+            if cur == CELL_KILLING && next < CELL_STOPPED { break }
+            if cur == CELL_CLOSING && next < CELL_CLOSING { break }
+            if cur == next { break }
+            let (_, won) = core.state.compare_exchange(cur, next, .AcqRel, .Acquire)
+            if won { break }
+        }
+    }
+}
+
+@inline
+priv fn cell_is_killing(c: Cell) -> bool {
+    Shared.with(c.core) { core => core.state.load(.Acquire) >= CELL_KILLING }
+}
+
+@inline
+priv fn cell_is_drop_oldest(c: Cell) -> bool {
+    Shared.with(c.core) { core => core.overflow == OVERFLOW_DROP_OLDEST }
+}
+
+@inline
+priv fn cell_in_flight_set(c: Cell, val: u32) {
+    Shared.with(c.core) { core => core.in_flight.store(val, .Release) }
+}
+
+@inline
+priv fn cell_is_unbounded(c: Cell) -> bool {
+    Shared.with(c.core) { core => core.capacity == 0 }
+}
+
+/// Whether a batched consumer should flush `pending_rel` slots now (pure scalar check on the
+/// frame's cached `cap`; matches the [[MailboxConfig]] batching bounds with zero `Shared.with`).
+@inline
+priv fn cell_should_flush_release(cap: Option<u64>, pending_rel: u64, local_empty: bool) -> bool {
+    if pending_rel == 0 { return false }
+    if local_empty || pending_rel >= 256 { return true }
+    let .Some(limit) = cap else { return false }
+    if limit <= 32 || pending_rel >= 128 || pending_rel.saturating_mul(2) >= limit { return true }
+    limit < 512 && pending_rel >= 32
+}
+
+@inline
+priv fn cell_capacity(c: Cell) -> u64 {
+    Shared.with(c.core) { core => core.capacity }
+}
+
+@inline
+priv fn cell_in_flight_inc(c: Cell) {
+    Shared.with(c.core) { core =>
+        let _ = core.in_flight.fetch_add(1, .Release)
+    }
+}
+
+@inline
+priv fn cell_in_flight_dec(c: Cell) {
+    Shared.with(c.core) { core =>
+        let _ = core.in_flight.fetch_sub(1, .Release)
+    }
+}
+
+/// Unconditionally increments the strong sender count from an already-owned strong `Address`
+/// (preserving `SENDERS_CLOSED` if already set).
+@inline
+priv fn cell_inc_sender_strong(c: Cell) {
+    Shared.with(c.core) { core =>
+        let _ = core.senders.fetch_add(1, .AcqRel)
+    }
+}
+
+/// Atomically acquires a new strong sender count (used by `WeakAddress.upgrade`, `Pool.address`,
+/// and `Arbiter.Live.address`). Returns `false` once admission is closed or the last strong
+/// `Address` disconnected under `Disconnect.Stop`.
+priv fn cell_try_inc_sender(c: Cell) -> bool {
+    Shared.with(c.core) { core =>
+        loop {
+            if core.state.load(.Acquire) >= CELL_CLOSING { return false }
+            let cur = core.senders.load(.Acquire)
+            if (cur & SENDERS_CLOSED) != 0 { return false }
+            let (_, won) = core.senders.compare_exchange(cur, cur + 1, .AcqRel, .Acquire)
+            if won {
+                if core.state.load(.Acquire) >= CELL_CLOSING {
+                    let _ = core.senders.fetch_sub(1, .AcqRel)
+                    return false
+                }
+                return true
+            }
+        }
+    }
+}
+
+priv fn cell_dec_sender(c: Cell) {
+    let waiters: Vec<Shared<WaitNode>> = Shared.with(c.core) { core =>
+        loop {
+            let cur = core.senders.load(.Acquire)
+            let cnt = cur & SENDERS_MASK
+            if cnt == 0 { return Vec.new<Shared<WaitNode>>() }
+            if cur == 1 && core.stop_on_disconnect {
+                // Atomically commit disconnect, blocking concurrent `WeakAddress.upgrade` / `Pool.address`.
+                let (_, won) = core.senders.compare_exchange(1, SENDERS_CLOSED, .SeqCst, .Acquire)
+                if won {
+                    let alive = cell_core_mark_closing(core)
+                    if alive {
+                        ctrl_sink_send(core.control, ctrl_signal(core.id, .Disconnect))
+                    }
+                    return cell_core_close_waiters(core)
+                }
+            } else {
+                let (_, won) = core.senders.compare_exchange(cur, cur - 1, .AcqRel, .Acquire)
+                if won { return Vec.new<Shared<WaitNode>>() }
+            }
+        }
+    }
+    for n in move waiters { wait_node_notify(move n) }
+}
+
+/// Ensures a worker observes newly queued work:
+/// - `WAKE_COALESCED`: pushes `Wake` only on `IDLE -> SCHEDULED` (marks `RUNNING -> RUNNING_DIRTY`).
+/// - `WAKE_MULTI` (`SyncArbiter`): decrements parked-worker count and pushes `Wake` only when a
+///   worker is actually parked, keeping in-flight `Wake`s strictly `<= W`.
+priv fn cell_core_notify_wake(core: CellCore) {
+    std.sync.fence(.SeqCst)
+    if core.wake_mode == WAKE_MULTI {
+        loop {
+            let cur = core.sched.load(.Acquire)
+            if cur == 0 { return }
+            let (_, won) = core.sched.compare_exchange(cur, cur - 1, .AcqRel, .Acquire)
+            if won {
+                ctrl_sink_send(core.control, .Wake { target: core.id })
+                return
+            }
+        }
+    }
+    loop {
+        let cur = core.sched.load(.Relaxed)
+        if cur == SCHED_IDLE {
+            let (_, won) = core.sched.compare_exchange(SCHED_IDLE, SCHED_SCHEDULED, .SeqCst, .Acquire)
+            if won {
+                ctrl_sink_send(core.control, .Wake { target: core.id })
+                return
+            }
+        } else if cur == SCHED_RUNNING {
+            let (_, won) = core.sched.compare_exchange(SCHED_RUNNING, SCHED_RUNNING_DIRTY, .SeqCst, .Acquire)
+            if won { return }
+        } else {
+            return
+        }
+    }
+}
+
+@inline
+priv fn cell_notify_wake(c: Cell) {
+    Shared.with(c.core) { core => cell_core_notify_wake(core) }
+}
+
+/// Edge-triggered wakeup after a `UserBox` push: the `0 -> 1` producer always executes the full
+/// `SeqCst` wakeup; subsequent producers (`!was_empty`) skip the `SeqCst` fence unless `sched`
+/// is still `IDLE` (avoiding latency if the `0 -> 1` producer was preempted).
+@inline
+priv fn cell_core_notify_wake_edge(core: CellCore, was_empty: bool) {
+    if !was_empty && core.wake_mode == WAKE_COALESCED {
+        if core.sched.load(.Relaxed) != SCHED_IDLE { return }
+    }
+    cell_core_notify_wake(core)
+}
+
+@inline
+priv fn cell_notify_wake_edge(c: Cell, was_empty: bool) {
+    Shared.with(c.core) { core => cell_core_notify_wake_edge(core, was_empty) }
+}
+
+/// Like `cell_core_notify_wake`, but on `IDLE -> SCHEDULED` returns `true` without pushing to
+/// `control` so the calling `Pool` worker can execute the peer via its 1-slot `runnext`.
+@inline
+priv fn cell_core_notify_wake_runnext(core: CellCore) -> bool {
+    std.sync.fence(.SeqCst)
+    loop {
+        let cur = core.sched.load(.Relaxed)
+        if cur == SCHED_IDLE {
+            let (_, won) = core.sched.compare_exchange(SCHED_IDLE, SCHED_SCHEDULED, .SeqCst, .Acquire)
+            if won { return true }
+        } else if cur == SCHED_RUNNING {
+            let (_, won) = core.sched.compare_exchange(SCHED_RUNNING, SCHED_RUNNING_DIRTY, .SeqCst, .Acquire)
+            if won { return false }
+        } else {
+            return false
+        }
+    }
+}
+
+/// `WAKE_MULTI`: announces one worker preparing to park.
+@inline
+priv fn cell_multi_park_begin(c: Cell) {
+    Shared.with(c.core) { core =>
+        let _ = core.sched.fetch_add(1, .SeqCst)
+    }
+}
+
+/// `WAKE_MULTI`: withdraws a park announcement. Returns `false` if a producer already consumed it
+/// and is pushing a `.Wake` (caller must keep a local `has_wake_token = true` and skip the next
+/// `cell_multi_park_begin` so `sched + in_flight_wakes <= W` holds unconditionally).
+priv fn cell_multi_park_cancel(c: Cell) -> bool {
+    Shared.with(c.core) { core =>
+        loop {
+            let cur = core.sched.load(.Acquire)
+            if cur == 0 { return false }
+            let (_, won) = core.sched.compare_exchange(cur, cur - 1, .AcqRel, .Acquire)
+            if won { return true }
+        }
+    }
+}
+
+/// Attempts to claim an actor for one turn (`IDLE` or `SCHEDULED` -> `RUNNING`).
+priv fn cell_try_begin_turn(c: Cell) -> bool {
+    Shared.with(c.core) { core =>
+        loop {
+            let cur = core.sched.load(.Acquire)
+            if cur == SCHED_IDLE || cur == SCHED_SCHEDULED {
+                let (_, won) = core.sched.compare_exchange(cur, SCHED_RUNNING, .SeqCst, .Acquire)
+                if won { return true }
+            } else {
+                return false
+            }
+        }
+    }
+}
+
+/// Ends an actor's turn. If `more_work` is true or a producer marked `RUNNING_DIRTY`, transitions
+/// to `SCHEDULED` and returns `true` (caller must enqueue `Wake`).
+priv fn cell_end_turn(c: Cell, more_work: bool) -> bool {
+    Shared.with(c.core) { core =>
+        if more_work {
+            core.sched.store(SCHED_SCHEDULED, .Release)
+            return true
+        }
+        let (_, won) = core.sched.compare_exchange(SCHED_RUNNING, SCHED_IDLE, .SeqCst, .Acquire)
+        if won {
+            false
+        } else {
+            core.sched.store(SCHED_SCHEDULED, .Release)
+            true
+        }
+    }
+}
+
+@inline
+priv fn cell_push_wake(c: Cell) {
+    Shared.with(c.core) { core =>
+        ctrl_sink_send(core.control, .Wake { target: core.id })
+    }
+}
+
+@inline
+priv fn cell_mark_running(c: Cell) {
+    Shared.with(c.core) { core => core.sched.store(SCHED_RUNNING, .Release) }
+}
+
+@inline
+priv fn cell_try_idle(c: Cell) -> bool {
+    Shared.with(c.core) { core =>
+        let (_, won) = core.sched.compare_exchange(SCHED_RUNNING, SCHED_IDLE, .SeqCst, .Acquire)
+        won
+    }
+}
+
+@inline
+priv fn cell_reset_idle(c: Cell) {
+    Shared.with(c.core) { core => core.sched.store(SCHED_IDLE, .SeqCst) }
+}
+
+// ---------------------------------------------------------------------------
+// Admission accounting & FIFO direct-handoff waiters (Go hchan.sendq / Tokio)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn cell_core_sub_queued(core: CellCore, count: u64) {
+    if count == 0 { return }
+    let _ = core.queued.fetch_sub(count, .SeqCst)
+}
+
+@inline
+priv fn cell_core_try_inc_queued(core: CellCore) -> bool {
+    loop {
+        let cur = core.queued.load(.Acquire)
+        if core.capacity > 0 && cur >= core.capacity { return false }
+        let (_, won) = core.queued.compare_exchange(cur, cur + 1, .SeqCst, .Acquire)
+        if won { return true }
+    }
+}
+
+/// Atomically transitions `queued: 0 -> 1` and `sched: IDLE -> RUNNING` while open, used by
+/// `Pool`'s direct `tell_local` `runnext` handoff (guarantees zero prior items in `UserBox`).
+/// Returns `0` (miss), `1` (claimed), or `2` (caller must call `cell_release_slots(c, 1)` outside
+/// any outer shard lock so `core.links` is never nested inside a `PoolShard` lock).
+@inline
+priv fn cell_try_claim_empty_send(c: Cell) -> u8 {
+    Shared.with(c.core) { core =>
+        if core.state.load(.Acquire) >= CELL_CLOSING { return 0u8 }
+        if core.sched.load(.Relaxed) != SCHED_IDLE { return 0u8 }
+        let (_, qwon) = core.queued.compare_exchange(0, 1, .SeqCst, .Relaxed)
+        if !qwon { return 0u8 }
+        if core.state.load(.SeqCst) >= CELL_CLOSING { return 2u8 }
+        let (_, swon) = core.sched.compare_exchange(SCHED_IDLE, SCHED_RUNNING, .SeqCst, .Relaxed)
+        if !swon { return 2u8 }
+        1u8
+    }
+}
+
+/// Small inline batch of woken [[WaitNode]]s (zero heap allocation when waking 1–4 waiters).
+priv struct WakeBatch {
+    priv w0: Option<Shared<WaitNode>>,
+    priv w1: Option<Shared<WaitNode>>,
+    priv w2: Option<Shared<WaitNode>>,
+    priv w3: Option<Shared<WaitNode>>,
+    priv rest: Vec<Shared<WaitNode>>,
+}
+
+@inline
+priv fn wake_batch_new() -> WakeBatch {
+    WakeBatch { w0: .None, w1: .None, w2: .None, w3: .None, rest: Vec.new<Shared<WaitNode>>() }
+}
+
+@inline
+priv fn wake_batch_push(mut b: WakeBatch, move n: Shared<WaitNode>) {
+    if b.w0 is .None {
+        let old = std.mem.replace(mut b.w0, .Some(move n))
+        match move old { .Some(x) => wait_node_release(move x), .None => {} }
+    } else if b.w1 is .None {
+        let old = std.mem.replace(mut b.w1, .Some(move n))
+        match move old { .Some(x) => wait_node_release(move x), .None => {} }
+    } else if b.w2 is .None {
+        let old = std.mem.replace(mut b.w2, .Some(move n))
+        match move old { .Some(x) => wait_node_release(move x), .None => {} }
+    } else if b.w3 is .None {
+        let old = std.mem.replace(mut b.w3, .Some(move n))
+        match move old { .Some(x) => wait_node_release(move x), .None => {} }
+    } else {
+        b.rest.push(move n)
+    }
+}
+
+@inline
+priv fn wake_batch_notify(move b: WakeBatch) {
+    let WakeBatch { w0, w1, w2, w3, rest } = move b
+    match move w0 { .Some(n) => wait_node_notify(move n), .None => {} }
+    match move w1 { .Some(n) => wait_node_notify(move n), .None => {} }
+    match move w2 { .Some(n) => wait_node_notify(move n), .None => {} }
+    match move w3 { .Some(n) => wait_node_notify(move n), .None => {} }
+    for n in move rest { wait_node_notify(move n) }
+}
+
+/// Releases `count` reserved mailbox slots. When FIFO waiters exist and admission is still open,
+/// transfers slots directly (`WAIT_GRANTED`) without decrementing `queued` so new callers cannot
+/// barge ahead and starve parked senders.
+priv fn cell_release_slots(c: Cell, count: u64) {
+    if count == 0 { return }
+    let to_wake: WakeBatch = Shared.with(c.core) { core =>
+        if core.capacity == 0 {
+            let _ = core.queued.fetch_sub(count, .Relaxed)
+            return wake_batch_new()
+        }
+        if !core.has_room_waiter.load(.Acquire) {
+            cell_core_sub_queued(core, count)
+            if !core.has_room_waiter.load(.SeqCst) {
+                return wake_batch_new()
+            }
+            // A waiter registered concurrently after our fast check: try to re-claim free slots
+            // for queued waiters under `links`.
+            return core.links.with { slot =>
+                let out = wake_batch_new()
+                if slot.len() == 0 {
+                    core.has_room_waiter.store(false, .Release)
+                    return out
+                }
+                let closed = core.state.load(.SeqCst) >= CELL_CLOSING
+                if closed {
+                    while slot[0].room_waiters.len > 0 {
+                        match move queue_pop_front(mut slot[0].room_waiters) {
+                            .Some(rw) => {
+                                let RoomWaiter { node, .. } = move rw
+                                Shared.with(node) { n => n.state.store(WAIT_CLOSED, .Release) }
+                                wake_batch_push(mut out, move node)
+                            }
+                            .None => break
+                        }
+                    }
+                } else {
+                    while slot[0].room_waiters.len > 0 && cell_core_try_inc_queued(core) {
+                        let .Some(rw) = queue_pop_front(mut slot[0].room_waiters) else { break }
+                        let RoomWaiter { node, .. } = move rw
+                        Shared.with(node) { n => n.state.store(WAIT_GRANTED, .Release) }
+                        wake_batch_push(mut out, move node)
+                    }
+                }
+                core.has_room_waiter.store(slot[0].room_waiters.len > 0, .Release)
+                out
+            }
+        }
+        core.links.with { slot =>
+            let out = wake_batch_new()
+            let rem = count
+            if slot.len() > 0 {
+                let closed = core.state.load(.SeqCst) >= CELL_CLOSING
+                if closed {
+                    while slot[0].room_waiters.len > 0 {
+                        match move queue_pop_front(mut slot[0].room_waiters) {
+                            .Some(rw) => {
+                                let RoomWaiter { node, .. } = move rw
+                                Shared.with(node) { n => n.state.store(WAIT_CLOSED, .Release) }
+                                wake_batch_push(mut out, move node)
+                            }
+                            .None => break
+                        }
+                    }
+                } else {
+                    while rem > 0 && slot[0].room_waiters.len > 0 {
+                        // Only transfer a slot directly when `queued` stays within `capacity`.
+                        if core.capacity > 0 && core.queued.load(.Acquire) > core.capacity {
+                            cell_core_sub_queued(core, 1)
+                            rem -= 1
+                            continue
+                        }
+                        let .Some(rw) = queue_pop_front(mut slot[0].room_waiters) else { break }
+                        let RoomWaiter { node, .. } = move rw
+                        Shared.with(node) { n => n.state.store(WAIT_GRANTED, .Release) }
+                        wake_batch_push(mut out, move node)
+                        rem -= 1
+                    }
+                }
+                core.has_room_waiter.store(slot[0].room_waiters.len > 0, .Release)
+            } else {
+                core.has_room_waiter.store(false, .Release)
+            }
+            if rem > 0 {
+                cell_core_sub_queued(core, rem)
+            }
+            out
+        }
+    }
+    wake_batch_notify(move to_wake)
+}
+
+@inline
+priv fn cell_add_queued(c: Cell, count: u64) {
+    if count == 0 { return }
+    Shared.with(c.core) { core =>
+        let _ = core.queued.fetch_add(count, .AcqRel)
+    }
+}
+
+@inline
+priv fn cell_add_dropped(c: Cell, count: u64) {
+    if count == 0 { return }
+    Shared.with(c.core) { core =>
+        let _ = core.dropped.fetch_add(count, .Relaxed)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ReserveOutcome {
+    Reserved,
+    Full,
+    DropNewest,
+    Closed,
+    Timeout,
+    Cancelled,
+}
+
+/// Strictly non-blocking slot reservation for `Reject` and `DropNewest` mailboxes.
+@inline
+priv fn cell_core_try_reserve_inner(core: CellCore, allow_drop_newest: bool) -> ReserveOutcome {
+    if core.capacity == 0 {
+        if core.state.load(.Acquire) >= CELL_CLOSING { return .Closed }
+        let _ = core.queued.fetch_add(1, .Relaxed)
+        return .Reserved
+    }
+    loop {
+        if core.state.load(.Acquire) >= CELL_CLOSING { return .Closed }
+        let cur = core.queued.load(.Acquire)
+        if cur < core.capacity {
+            let (_, won) = core.queued.compare_exchange(cur, cur + 1, .SeqCst, .Acquire)
+            if won {
+                if core.state.load(.SeqCst) >= CELL_CLOSING {
+                    cell_core_sub_queued(core, 1)
+                    return .Closed
+                }
+                return .Reserved
+            }
+            continue
+        }
+        if allow_drop_newest && core.overflow == OVERFLOW_DROP_NEWEST {
+            let _ = core.dropped.fetch_add(1, .Relaxed)
+            return .DropNewest
+        }
+        return .Full
+    }
+}
+
+@inline
+priv fn cell_core_try_reserve(core: CellCore) -> ReserveOutcome {
+    cell_core_try_reserve_inner(core, true)
+}
+
+@inline
+priv fn cell_try_reserve(c: Cell) -> ReserveOutcome {
+    Shared.with(c.core) { core => cell_core_try_reserve(core) }
+}
+
+/// Strictly non-blocking slot reservation for [[Context.notify]]: always returns `.Full` at
+/// capacity (never `.DropNewest`) so callers receive `Err(.Full { item })` without silent drops.
+@inline
+priv fn cell_try_reserve_strict(c: Cell) -> ReserveOutcome {
+    Shared.with(c.core) { core => cell_core_try_reserve_inner(core, false) }
+}
+
+priv fn cell_links_mark_waiters_closed(mut l: CellLinks) {
+    let n = l.room_waiters.len
+    for _ in 0..n {
+        let .Some(rw) = queue_pop_front(mut l.room_waiters) else { break }
+        room_waiter_mark_closed(rw)
+        queue_push_back(mut l.room_waiters, move rw)
+    }
+}
+
+@inline
+priv fn room_waiter_mark_closed(rw: RoomWaiter) {
+    Shared.with(rw.node) { n => n.state.store(WAIT_CLOSED, .Release) }
+}
+
+priv fn cell_links_remove_waiter(mut l: CellLinks, wid: u64) -> Option<RoomWaiter> {
+    let n = l.room_waiters.len
+    let found: Option<RoomWaiter> = .None
+    for _ in 0..n {
+        let .Some(rw) = queue_pop_front(mut l.room_waiters) else { break }
+        if found is .None && rw.waiter_id() == wid {
+            let prev = std.mem.replace(mut found, .Some(move rw))
+            match move prev { .Some(x) => room_waiter_release(move x), .None => {} }
+        } else {
+            queue_push_back(mut l.room_waiters, move rw)
+        }
+    }
+    found
+}
+
+/// Validates a newly acquired `cell_reserve_within_ns` slot against scope cancellation and the
+/// shared monotonic deadline, releasing/forwarding the slot if it arrived too late.
+@inline
+priv fn cell_validate_reserved_within(
+    c: Cell,
+    start_ns: u64,
+    budget_ns: u64,
+) -> ReserveOutcome needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() {
+        cell_release_slots(c, 1)
+        return .Cancelled
+    }
+    if budget_ns > 0 && remaining_ns(start_ns, std.sys.Clock.now(), budget_ns) == 0 {
+        cell_release_slots(c, 1)
+        return .Timeout
+    }
+    .Reserved
+}
+
+/// Bounded, cancellable, FIFO direct-handoff slot reservation for `Reject` mailboxes.
+/// Never leaks a waiter on timeout/cancellation and transfers any racing grant forward.
+priv fn cell_reserve_within_ns(c: Cell, start_ns: u64, budget_ns: u64) -> ReserveOutcome needs { std.sys.Clock } {
+    let fast = cell_try_reserve(c)
+    if !(fast is .Full) {
+        return if fast is .Reserved { cell_validate_reserved_within(c, start_ns, budget_ns) } else { fast }
+    }
+    if std.tasks.scope_cancelled() { return .Cancelled }
+    if budget_ns == 0 { return .Timeout }
+    for _ in 0..64 {
+        let retry = cell_try_reserve(c)
+        if !(retry is .Full) {
+            return if retry is .Reserved { cell_validate_reserved_within(c, start_ns, budget_ns) } else { retry }
+        }
+    }
+    if remaining_ns(start_ns, std.sys.Clock.now(), budget_ns) == 0 {
+        return if std.tasks.scope_cancelled() { .Cancelled } else { .Timeout }
+    }
+
+    let wid: u64 = next_global_nonzero()
+    let node = Shared.new(WaitNode {
+        id: wid,
+        state: Atomic.new<u8>(WAIT_PENDING),
+        flag: std.sync.WaitFlag.new(),
+    })
+    let immediate: Option<ReserveOutcome> = Shared.with(c.core) { core =>
+        cell_mark_has_links(core)
+        core.links.with { slot =>
+            // Dekker order: publish `has_room_waiter` (SeqCst) before re-reading `state`/`queued`.
+            core.has_room_waiter.store(true, .SeqCst)
+            if core.state.load(.SeqCst) >= CELL_CLOSING {
+                let any = slot.len() > 0 && slot[0].room_waiters.len > 0
+                core.has_room_waiter.store(any, .Release)
+                return Option<ReserveOutcome>.Some(.Closed)
+            }
+            let no_ahead = slot.len() == 0 || slot[0].room_waiters.len == 0
+            if no_ahead && cell_core_try_inc_queued(core) {
+                core.has_room_waiter.store(false, .Release)
+                return Option<ReserveOutcome>.Some(.Reserved)
+            }
+            cell_links_ensure(mut slot)
+            queue_push_back(mut slot[0].room_waiters, RoomWaiter { id: wid, node: node.share() })
+            Option<ReserveOutcome>.None
+        }
+    }
+    if immediate is .Some(res) {
+        wait_node_release(move node)
+        return if res is .Reserved { cell_validate_reserved_within(c, start_ns, budget_ns) } else { res }
+    }
+
+    let wait_ns = remaining_ns(start_ns, std.sys.Clock.now(), budget_ns)
+    let woken = if wait_ns == 0 {
+        false
+    } else {
+        Shared.with(node) { n => n.flag.wait_cancel(.Some(wait_ns)) }
+    }
+    if woken {
+        let st = Shared.with(node) { n => n.state.load(.Acquire) }
+        wait_node_release(move node)
+        if st == WAIT_GRANTED { return cell_validate_reserved_within(c, start_ns, budget_ns) }
+        return .Closed
+    }
+
+    // Timeout or scope cancellation: remove our record under `links`, handling a racing grant.
+    let (final_st, removed): (u8, Option<RoomWaiter>) = Shared.with(c.core) { core =>
+        core.links.with { slot =>
+            let st = Shared.with(node) { n => n.state.load(.Acquire) }
+            if st != WAIT_PENDING {
+                return (st, Option<RoomWaiter>.None)
+            }
+            Shared.with(node) { n => n.state.store(WAIT_CANCELLED, .Release) }
+            let rem = if slot.len() > 0 {
+                let r = cell_links_remove_waiter(mut slot[0], wid)
+                core.has_room_waiter.store(slot[0].room_waiters.len > 0, .Release)
+                r
+            } else {
+                core.has_room_waiter.store(false, .Release)
+                Option<RoomWaiter>.None
+            }
+            (WAIT_CANCELLED, move rem)
+        }
+    }
+    match move removed {
+        .Some(rw) => room_waiter_release(move rw)
+        .None => {}
+    }
+    wait_node_release(move node)
+    let cancelled = std.tasks.scope_cancelled()
+    if final_st == WAIT_GRANTED {
+        if cancelled || wait_ns == 0 {
+            // Hand our granted slot forward so no live waiter behind us is ever stranded.
+            cell_release_slots(c, 1)
+            return if cancelled { .Cancelled } else { .Timeout }
+        }
+        return cell_validate_reserved_within(c, start_ns, budget_ns)
+    }
+    if final_st == WAIT_CLOSED { return .Closed }
+    if cancelled { .Cancelled } else { .Timeout }
+}
+
+// ---------------------------------------------------------------------------
+// Terminal completion
+// ---------------------------------------------------------------------------
+
+/// Marks the actor permanently `Stopped` (idempotent), wakes `wait` and blocked senders, sends
+/// `DropMonitor` to any targets this actor was monitoring, and delivers `Down`, `PeerExit`, and
+/// `ExitNotice` strictly outside `core.links`.
+priv fn cell_finish(c: Cell, reason: ExitReason) {
+    let id = c.id()
+    let simple_code: u8 = match reason {
+        .Normal => EXIT_NORMAL
+        .Shutdown => EXIT_SHUTDOWN
+        .Killed => EXIT_KILLED
+        .Failed | .LinkedExit => EXIT_NONE
+    }
+    let (first_finish, batch): (bool, Option<CellLinks>) = Shared.with(c.core) { core =>
+        let _ = core.senders.fetch_or(SENDERS_CLOSED, .SeqCst)
+        let res: (bool, Option<CellLinks>) = if simple_code != EXIT_NONE && !core.has_links.load(.Acquire) {
+            let (_, won) = core.exit_code.compare_exchange(EXIT_NONE, simple_code, .SeqCst, .Acquire)
+            if !won {
+                (false, Option<CellLinks>.None)
+            } else {
+                core.state.store(CELL_STOPPED, .SeqCst)
+                if !core.has_links.load(.SeqCst) {
+                    (true, Option<CellLinks>.None)
+                } else {
+                    // A concurrent watch/monitor/link/waiter armed `has_links`; serialize and drain.
+                    let taken = core.links.with { slot =>
+                        if slot.len() > 0 { cell_links_mark_waiters_closed(mut slot[0]) }
+                        core.has_room_waiter.store(false, .Release)
+                        slot.try_pop()
+                    }
+                    (true, move taken)
+                }
+            }
+        } else {
+            cell_mark_has_links(core)
+            core.links.with { slot =>
+                let code = if simple_code != EXIT_NONE { simple_code } else { EXIT_RICH }
+                if core.exit_code.load(.SeqCst) != EXIT_NONE {
+                    return (false, Option<CellLinks>.None)
+                }
+                if slot.len() > 0 {
+                    cell_links_mark_waiters_closed(mut slot[0])
+                }
+                let taken = slot.try_pop()
+                if code == EXIT_RICH {
+                    let holder = cell_links_new()
+                    holder.rich_exit = .Some(reason.clone())
+                    slot.push(move holder)
+                }
+                let (_, won) = core.exit_code.compare_exchange(EXIT_NONE, code, .SeqCst, .Acquire)
+                if !won {
+                    if code == EXIT_RICH {
+                        match move slot.try_pop() { .Some(h) => cell_links_release(move h), .None => {} }
+                    }
+                    match move taken { .Some(t) => slot.push(move t), .None => {} }
+                    return (false, Option<CellLinks>.None)
+                }
+                core.state.store(CELL_STOPPED, .SeqCst)
+                core.has_room_waiter.store(false, .Release)
+                (true, move taken)
+            }
+        }
+        if res.0 && core.has_done_waiter.load(.SeqCst) {
+            core.done.notify_all()
+        }
+        move res
+    }
+    if !first_finish {
+        match move batch {
+            .Some(l) => cell_links_release(move l)
+            .None => {}
+        }
+        return
+    }
+    match move batch {
+        .None => {}
+        .Some(l) => {
+            let CellLinks { monitors, outgoing, links, watchers, room_waiters, .. } = move l
+            while room_waiters.len > 0 {
+                match move queue_pop_front(mut room_waiters) {
+                    .Some(rw) => {
+                        let RoomWaiter { node, .. } = move rw
+                        Shared.with(node) { n => n.state.store(WAIT_CLOSED, .Release) }
+                        wait_node_notify(move node)
+                    }
+                    .None => break
+                }
+            }
+            queue_decline(move room_waiters)
+            for om in move outgoing {
+                let CellOutMonitor { id: mid, target, sink } = move om
+                match move sink {
+                    .Some(s) => {
+                        ctrl_sink_send(s, ctrl_signal(target, .DropMonitor { id: mid }))
+                        ctrl_sink_release(move s)
+                    }
+                    .None => {}
+                }
+            }
+            for m in move monitors {
+                let CellMonitor { id: mid, watcher, sink } = move m
+                ctrl_sink_send(sink, ctrl_signal(watcher, .Down { monitor: mid, actor: id, reason: reason.clone() }))
+                ctrl_sink_release(move sink)
+            }
+            for lk in move links {
+                let CellLink { peer, token, sink } = move lk
+                ctrl_sink_send(sink, ctrl_signal(peer, .PeerExit { from: id, token, reason: reason.clone() }))
+                ctrl_sink_release(move sink)
+            }
+            for w in move watchers {
+                let CellWatcher { sink, .. } = move w
+                let _ = sink.try_send(ExitNotice { actor: id, reason: reason.clone() })
+                std.sync.Sink.release(move sink)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified 24-byte Address<M> and WeakAddress<M>
+// ---------------------------------------------------------------------------
+
+priv enum AddrTx<M> {
+    /// Lock-free Vyukov ring (for bounded `1..=4096`) or channel for `Inbox` / `SyncArbiter`.
+    Chan(std.sync.Sink<M>),
+    /// Authoritative per-actor queue for `Pool`, `Arbiter.Live`, and all `DropOldest` mailboxes.
+    Box(Shared<Mutex<UserBox<M>>>),
+}
+
+@inline
+priv fn addr_tx_share<M: ?Discard + Storable + std.Portable>(tx: AddrTx<M>) -> AddrTx<M> {
+    match tx {
+        .Chan(s) => .Chan(s.share())
+        .Box(b) => .Box(b.share())
+    }
+}
+
+@inline
+priv fn addr_tx_release<M: ?Discard + Storable + std.Portable + Message>(move tx: AddrTx<M>) {
+    match move tx {
+        .Chan(s) => std.sync.Sink.release(move s)
+        .Box(b) => user_box_release(move b)
+    }
+}
+
+/// Typed, shareable, must-consume send handle (24 bytes) for an actor on any live runtime
+/// ([[Inbox]], [[SyncArbiter]], [[Arbiter.Live]], or [[Pool]]).
+pub struct Address<M> {
+    priv cell: Cell,
+    priv tx: AddrTx<M>,
+}
+
+/// Non-owning counterpart to [[Address]] (24 bytes) that does **not** keep a `Disconnect.Stop`
+/// actor alive. Used by [[Registry]] and self-references; call [[WeakAddress.upgrade]] to send.
+pub struct WeakAddress<M> {
+    priv cell: Cell,
+    priv tx: AddrTx<M>,
+}
+
+priv fn address_new_chan<M: ?Discard + Storable + std.Portable>(
+    move tx: std.sync.Sink<M>,
+    move cell: Cell,
+) -> Address<M> {
+    cell_inc_sender_strong(cell)
+    Address<M> { cell: move cell, tx: .Chan(move tx) }
+}
+
+priv fn address_new_box<M: ?Discard + Storable + std.Portable>(
+    move ubox: Shared<Mutex<UserBox<M>>>,
+    move cell: Cell,
+) -> Address<M> {
+    cell_inc_sender_strong(cell)
+    Address<M> { cell: move cell, tx: .Box(move ubox) }
+}
+
+priv fn address_try_new_box<M: ?Discard + Storable + std.Portable + Message>(
+    move ubox: Shared<Mutex<UserBox<M>>>,
+    move cell: Cell,
+) -> Option<Address<M>> {
+    if cell_try_inc_sender(cell) {
+        .Some(Address<M> { cell: move cell, tx: .Box(move ubox) })
+    } else {
+        user_box_release(move ubox)
+        Cell.release(move cell)
+        .None
+    }
+}
+
+/// Returns another owned strong handle to the same actor.
+@inline
+pub fn Address.share<M: ?Discard + Storable + std.Portable>(a: Address<M>) -> Address<M> {
+    cell_inc_sender_strong(a.cell)
+    Address<M> { cell: a.cell.share(), tx: addr_tx_share(a.tx) }
+}
+
+/// Creates a [[WeakAddress]] that does not prevent `Disconnect.Stop`.
+@inline
+pub fn Address.downgrade<M: ?Discard + Storable + std.Portable>(a: Address<M>) -> WeakAddress<M> {
+    WeakAddress<M> { cell: a.cell.share(), tx: addr_tx_share(a.tx) }
+}
+
+/// Releases one owned strong handle. Under `Disconnect.Stop`, when this is the last
+/// strong handle, atomically closes admission and drains the actor to `ExitReason.Normal`.
+pub fn Address.release<M: ?Discard + Storable + std.Portable + Message>(move a: Address<M>) {
+    let Address { cell, tx } = move a
+    addr_tx_release(move tx)
+    cell_dec_sender(cell)
+    Cell.release(move cell)
+}
+
+impl<M: ?Discard + Storable + std.Portable + Message> Message for Address<M> {
+    @inline
+    fn decline(move msg: Address<M>) { Address.release(move msg) }
+}
+
+/// Returns another owned [[WeakAddress]] to the same actor.
+@inline
+pub fn WeakAddress.share<M: ?Discard + Storable + std.Portable>(w: WeakAddress<M>) -> WeakAddress<M> {
+    WeakAddress<M> { cell: w.cell.share(), tx: addr_tx_share(w.tx) }
+}
+
+/// Releases one owned [[WeakAddress]]. Does not trigger `Disconnect.Stop`.
+pub fn WeakAddress.release<M: ?Discard + Storable + std.Portable + Message>(move w: WeakAddress<M>) {
+    let WeakAddress { cell, tx } = move w
+    addr_tx_release(move tx)
+    Cell.release(move cell)
+}
+
+impl<M: ?Discard + Storable + std.Portable + Message> Message for WeakAddress<M> {
+    @inline
+    fn decline(move msg: WeakAddress<M>) { WeakAddress.release(move msg) }
+}
+
+/// Atomically upgrades `w` to a strong [[Address]], returning `.None` if the actor is closing,
+/// stopped, or has already disconnected.
+pub fn WeakAddress.upgrade<M: ?Discard + Storable + std.Portable>(w: WeakAddress<M>) -> Option<Address<M>> {
+    if !cell_try_inc_sender(w.cell) { return .None }
+    .Some(Address<M> { cell: w.cell.share(), tx: addr_tx_share(w.tx) })
+}
+
+/// The target actor's unique [[Id]].
+@inline
+pub fn WeakAddress.id<M: ?Discard>(w: WeakAddress<M>) -> Id { w.cell.id() }
+
+/// Whether the target actor has not yet stopped (lock-free).
+@inline
+pub fn WeakAddress.is_alive<M: ?Discard>(w: WeakAddress<M>) -> bool { w.cell.is_alive() }
+
+/// Whether admission is permanently closed (lock-free).
+@inline
+pub fn WeakAddress.is_closed<M: ?Discard>(w: WeakAddress<M>) -> bool { w.cell.is_closed() }
+
+/// Returns a shared, type-erased [[Cell]] handle.
+@inline
+pub fn WeakAddress.cell<M: ?Discard>(w: WeakAddress<M>) -> Cell { w.cell.share() }
+
+/// The target actor's unique [[Id]].
+@inline
+pub fn Address.id<M: ?Discard>(a: Address<M>) -> Id { a.cell.id() }
+
+/// Returns a shared, type-erased [[Cell]] handle for linking, monitoring, or supervision.
+@inline
+pub fn Address.cell<M: ?Discard>(a: Address<M>) -> Cell { a.cell.share() }
+
+/// Whether the target actor has not yet stopped (lock-free).
+@inline
+pub fn Address.is_alive<M: ?Discard>(a: Address<M>) -> bool { a.cell.is_alive() }
+
+/// Whether admission is permanently closed (lock-free).
+@inline
+pub fn Address.is_closed<M: ?Discard>(a: Address<M>) -> bool { a.cell.is_closed() }
+
+/// Current lifecycle [[Status]] (lock-free).
+@inline
+pub fn Address.status<M: ?Discard>(a: Address<M>) -> Status { a.cell.status() }
+
+/// Current queued user message count (lock-free).
+@inline
+pub fn Address.queued<M: ?Discard>(a: Address<M>) -> u64 { a.cell.queued() }
+
+/// Current total load (`queued + in_flight`, lock-free).
+@inline
+pub fn Address.load<M: ?Discard>(a: Address<M>) -> u64 { a.cell.load() }
+
+/// Count of messages dropped by `DropNewest` or `DropOldest` (lock-free).
+@inline
+pub fn Address.dropped<M: ?Discard>(a: Address<M>) -> u64 { a.cell.dropped() }
+
+/// Requests a graceful, vetoable stop.
+@inline
+pub fn Address.stop<M: ?Discard>(a: Address<M>) { a.cell.stop() }
+
+/// Irreversibly closes admission and drains accepted messages to `ExitReason.Shutdown`.
+@inline
+pub fn Address.shutdown<M: ?Discard>(a: Address<M>) { a.cell.shutdown() }
+
+/// Requests an immediate, non-vetoable kill.
+@inline
+pub fn Address.kill<M: ?Discard>(a: Address<M>) { a.cell.kill() }
+
+/// Blocks until the actor stops and returns its [[ExitReason]]. Requires `std.sys.Clock` so pure
+/// handlers cannot deadlock a runner thread (see [[Cell.wait]]).
+@inline
+pub fn Address.wait<M: ?Discard>(a: Address<M>) -> ExitReason needs { std.sys.Clock } fails { Error } {
+    a.cell.wait()?
+}
+
+/// Blocks up to `timeout` until the actor stops and returns its [[ExitReason]]. Requires
+/// `std.sys.Clock` so pure handlers cannot stall a runner thread (see [[Cell.wait_within]]).
+@inline
+pub fn Address.wait_within<M: ?Discard>(a: Address<M>, timeout: std.time.Duration) -> ExitReason needs { std.sys.Clock } fails { Error } {
+    a.cell.wait_within(timeout)?
+}
+
+/// Authoritative `DropOldest` send into a `UserBox`. Increments `cell.queued` (lock-free atomic)
+/// *inside* the `UserBox` lock so a concurrent consumer pop can never underflow/drift `queued`,
+/// and invokes `Message.decline` on any evicted item strictly *outside* the lock.
+priv fn cell_box_admit_drop_oldest<M: ?Discard + Storable + std.Portable + Message>(
+    cell: Cell,
+    ubox: Shared<Mutex<UserBox<M>>>,
+    move msg: M,
+) -> AdmitResult<M> {
+    if cell.is_closed() { return .Err(.Closed { item: move msg }) }
+    let hold: Option<M> = .Some(move msg)
+    let res: DropOldestPush<M> = Shared.with_mutex(ubox) { ub =>
+        let .Some(m) = std.mem.take(mut hold) else {
+            return DropOldestPush<M>.Queued { new_len: ub.items.len }
+        }
+        if ub.closed || cell.is_closed() {
+            return DropOldestPush<M>.Closed { item: move m }
+        }
+        if ub.capacity > 0 && ub.items.len >= ub.capacity {
+            let old_opt = queue_pop_front(mut ub.items)
+            queue_push_back_hint(mut ub.items, move m, ub.capacity)
+            let nl = ub.items.len
+            match move old_opt {
+                .Some(old) => {
+                    cell_add_dropped(cell, 1)
+                    DropOldestPush<M>.Evicted { old: move old, new_len: nl }
+                }
+                .None => {
+                    cell_add_queued(cell, 1)
+                    DropOldestPush<M>.Queued { new_len: nl }
+                }
+            }
+        } else {
+            queue_push_back_hint(mut ub.items, move m, ub.capacity)
+            cell_add_queued(cell, 1)
+            DropOldestPush<M>.Queued { new_len: ub.items.len }
+        }
+    }
+    match move hold {
+        .Some(m) => Message.decline(move m)
+        .None => {}
+    }
+    match move res {
+        .Queued => {
+            cell_notify_wake(cell)
+            .Queued
+        }
+        .Evicted { old, .. } => {
+            cell_notify_wake(cell)
+            Message.decline(move old)
+            .DroppedOldest
+        }
+        .Closed { item } => .Err(.Closed { item: move item })
+    }
+}
+
+/// Direct [[Context.notify]] admission into an authoritative `DropOldest` `UserBox`, sharing the
+/// exact same lock, occupancy bound, and FIFO admission order as [[cell_box_admit_drop_oldest]].
+/// Returns `Err(.Full)` at capacity (never silently evicting) and `Err(.Closed)` once closing;
+/// once accepted, `msg` is already in `ub.items` so concurrent `DropOldest` sends evict in exact
+/// FIFO order and a subsequent graceful `shutdown()` drains it instead of dropping it.
+priv fn cell_box_notify_drop_oldest<M: ?Discard + Storable + std.Portable + Message>(
+    cell: Cell,
+    ubox: Shared<Mutex<UserBox<M>>>,
+    move msg: M,
+) -> Result<(), SendError<M>> {
+    if cell.is_closed() { return .Err(.Closed { item: move msg }) }
+    let hold: Option<M> = .Some(move msg)
+    let code: u8 = Shared.with_mutex(ubox) { ub =>
+        if ub.closed || cell.is_closed() { return 2u8 }
+        if ub.capacity > 0 && ub.items.len >= ub.capacity { return 1u8 }
+        match move std.mem.take(mut hold) {
+            .Some(m) => {
+                queue_push_back_hint(mut ub.items, move m, ub.capacity)
+                cell_add_queued(cell, 1)
+            }
+            .None => {}
+        }
+        0u8
+    }
+    match move hold {
+        .None => .Ok(())
+        .Some(item) => {
+            if code == 1u8 { .Err(.Full { item: move item }) } else { .Err(.Closed { item: move item }) }
+        }
+    }
+}
+
+priv fn addr_push_reserved<M: ?Discard + Storable + std.Portable + Message>(
+    cell: Cell,
+    tx: AddrTx<M>,
+    move msg: M,
+) -> AdmitResult<M> {
+    match tx {
+        .Chan(sink) => match move sink.try_send(move msg) {
+            .Ok(_) => {
+                cell_notify_wake(cell)
+                .Queued
+            }
+            .Err(err) => {
+                cell_release_slots(cell, 1)
+                match move err {
+                    .Full { item } => .Err(.Full { item: move item })
+                    .Closed { item } => .Err(.Closed { item: move item })
+                }
+            }
+        }
+        .Box(ubox) => {
+            let (rej, was_empty) = user_box_push_reserved(ubox, move msg)
+            match move rej {
+                .None => {
+                    cell_notify_wake_edge(cell, was_empty)
+                    .Queued
+                }
+                .Some(item) => {
+                    cell_release_slots(cell, 1)
+                    .Err(.Closed { item: move item })
+                }
+            }
+        }
+    }
+}
+
+/// Strictly non-blocking admission returning the exact [[AdmitResult]] (single `Shared.with` on
+/// `cell.core` for the fast path so `reserve` + `push` + `wake` share one closure dispatch).
+@inline
+priv fn addr_admit<M: ?Discard + Storable + std.Portable + Message>(
+    cell: Cell,
+    tx: AddrTx<M>,
+    move msg: M,
+) -> AdmitResult<M> {
+    match tx {
+        .Box(ubox) => cell_box_admit(cell, ubox, move msg)
+        .Chan(sink) => {
+            let hold: Option<M> = .Some(move msg)
+            // 0=queued, 1=full, 2=drop_newest, 3=closed, 4=push_full(rel), 5=push_closed(rel)
+            let code: u8 = Shared.with(cell.core) { core =>
+                match cell_core_try_reserve(core) {
+                    .Reserved => {
+                        let .Some(m) = std.mem.take(mut hold) else { return 0u8 }
+                        match move sink.try_send(move m) {
+                            .Ok(_) => {
+                                cell_core_notify_wake(core)
+                                0u8
+                            }
+                            .Err(err) => match move err {
+                                .Full { item } => {
+                                    let prev = std.mem.replace(mut hold, .Some(move item))
+                                    match move prev { .Some(x) => Message.decline(move x), .None => {} }
+                                    4u8
+                                }
+                                .Closed { item } => {
+                                    let prev = std.mem.replace(mut hold, .Some(move item))
+                                    match move prev { .Some(x) => Message.decline(move x), .None => {} }
+                                    5u8
+                                }
+                            }
+                        }
+                    }
+                    .Full => 1u8
+                    .DropNewest => 2u8
+                    .Closed | .Timeout | .Cancelled => 3u8
+                }
+            }
+            if code == 4u8 || code == 5u8 { cell_release_slots(cell, 1) }
+            match move hold {
+                .None => .Queued
+                .Some(item) => {
+                    if code == 1u8 || code == 4u8 { .Err(.Full { item: move item }) }
+                    else if code == 2u8 { Message.decline(move item); .DroppedNewest }
+                    else { .Err(.Closed { item: move item }) }
+                }
+            }
+        }
+    }
+}
+
+/// Direct `UserBox` admission with optional `runnext` handoff (used by `Address.tell` and `Pool`
+/// `tell_local`). Coalesces overflow/capacity/closed/queued/wake into one `Shared.with(cell.core)`.
+@inline
+priv fn cell_box_admit_ext<M: ?Discard + Storable + std.Portable + Message>(
+    cell: Cell,
+    ubox: Shared<Mutex<UserBox<M>>>,
+    move msg: M,
+    try_runnext: bool,
+) -> (AdmitResult<M>, bool) {
+    let hold: Option<M> = .Some(move msg)
+    // 0=queued, 1=queued+rn, 2=drop_oldest_slow, 3=full, 4=drop_newest, 5=closed, 6=closed_rel
+    let code: u8 = Shared.with(cell.core) { core =>
+        if core.overflow == OVERFLOW_DROP_OLDEST { return 2u8 }
+        if core.capacity == 0 {
+            if core.state.load(.Acquire) >= CELL_CLOSING { return 5u8 }
+            let was_empty = Shared.with_mutex(ubox) { ub =>
+                if ub.closed { return false }
+                let _ = core.queued.fetch_add(1, .SeqCst)
+                if core.state.load(.SeqCst) >= CELL_CLOSING {
+                    let _ = core.queued.fetch_sub(1, .Relaxed)
+                    return false
+                }
+                let empty = ub.items.len == 0
+                match move std.mem.take(mut hold) {
+                    .Some(m) => queue_push_back_hint(mut ub.items, move m, 0)
+                    .None => {}
+                }
+                empty
+            }
+            if hold is .Some { return 5u8 }
+            if try_runnext {
+                return if cell_core_notify_wake_runnext(core) { 1u8 } else { 0u8 }
+            }
+            cell_core_notify_wake_edge(core, was_empty)
+            return 0u8
+        }
+        match cell_core_try_reserve(core) {
+            .Reserved => {
+                let .Some(m) = std.mem.take(mut hold) else { return 0u8 }
+                let (rej, was_empty) = user_box_push_reserved(ubox, move m)
+                match move rej {
+                    .None => {
+                        if try_runnext {
+                            if cell_core_notify_wake_runnext(core) { 1u8 } else { 0u8 }
+                        } else {
+                            cell_core_notify_wake_edge(core, was_empty)
+                            0u8
+                        }
+                    }
+                    .Some(item) => {
+                        let prev = std.mem.replace(mut hold, .Some(move item))
+                        match move prev { .Some(x) => Message.decline(move x), .None => {} }
+                        6u8
+                    }
+                }
+            }
+            .Full => 3u8
+            .DropNewest => 4u8
+            .Closed | .Timeout | .Cancelled => 5u8
+        }
+    }
+    if code == 2u8 {
+        return match move hold {
+            .Some(m) => (cell_box_admit_drop_oldest(cell, ubox, move m), false)
+            .None => (.Queued, false)
+        }
+    }
+    if code == 6u8 { cell_release_slots(cell, 1) }
+    match move hold {
+        .None => (.Queued, code == 1u8)
+        .Some(item) => {
+            if code == 3u8 { (.Err(.Full { item: move item }), false) }
+            else if code == 4u8 { Message.decline(move item); (.DroppedNewest, false) }
+            else { (.Err(.Closed { item: move item }), false) }
+        }
+    }
+}
+
+/// Shared helper for `Address.tell` (`.Box`) and `Pool.tell`.
+@inline
+priv fn cell_box_admit<M: ?Discard + Storable + std.Portable + Message>(
+    cell: Cell,
+    ubox: Shared<Mutex<UserBox<M>>>,
+    move msg: M,
+) -> AdmitResult<M> {
+    let (res, _) = cell_box_admit_ext(cell, ubox, move msg, false)
+    res
+}
+
+priv fn cell_box_admit_within_ns<M: ?Discard + Storable + std.Portable + Message>(
+    cell: Cell,
+    ubox: Shared<Mutex<UserBox<M>>>,
+    move msg: M,
+    start_ns: u64,
+    budget_ns: u64,
+) -> AdmitResult<M> needs { std.sys.Clock } {
+    if cell_is_drop_oldest(cell) {
+        return cell_box_admit_drop_oldest(cell, ubox, move msg)
+    }
+    if cell_is_unbounded(cell) {
+        let (res, _) = cell_box_admit_ext(cell, ubox, move msg, false)
+        return res
+    }
+    match cell_reserve_within_ns(cell, start_ns, budget_ns) {
+        .Reserved => {
+            let (rej, was_empty) = user_box_push_reserved(ubox, move msg)
+            match move rej {
+                .None => {
+                    cell_notify_wake_edge(cell, was_empty)
+                    .Queued
+                }
+                .Some(item) => {
+                    cell_release_slots(cell, 1)
+                    .Err(.Closed { item: move item })
+                }
+            }
+        }
+        .Full => .Err(.Full { item: move msg })
+        .DropNewest => {
+            Message.decline(move msg)
+            .DroppedNewest
+        }
+        .Closed => .Err(.Closed { item: move msg })
+        .Timeout => .Err(.Timeout { item: move msg })
+        .Cancelled => .Err(.Cancelled { item: move msg })
+    }
+}
+
+priv fn addr_admit_within_ns<M: ?Discard + Storable + std.Portable + Message>(
+    cell: Cell,
+    tx: AddrTx<M>,
+    move msg: M,
+    start_ns: u64,
+    budget_ns: u64,
+) -> AdmitResult<M> needs { std.sys.Clock } {
+    if cell_is_drop_oldest(cell) {
+        match tx {
+            .Box(ubox) => return cell_box_admit_drop_oldest(cell, ubox, move msg)
+            .Chan => {}
+        }
+    }
+    match cell_reserve_within_ns(cell, start_ns, budget_ns) {
+        .Reserved => addr_push_reserved(cell, tx, move msg)
+        .Full => .Err(.Full { item: move msg })
+        .DropNewest => {
+            Message.decline(move msg)
+            .DroppedNewest
+        }
+        .Closed => .Err(.Closed { item: move msg })
+        .Timeout => .Err(.Timeout { item: move msg })
+        .Cancelled => .Err(.Cancelled { item: move msg })
+    }
+}
+
+@inline
+priv fn admit_to_result<M: ?Discard>(move res: AdmitResult<M>) -> Result<(), SendError<M>> {
+    match move res {
+        .Queued | .DroppedOldest | .DroppedNewest => .Ok(())
+        .Err(e) => .Err(move e)
+    }
+}
+
+@inline
+priv fn remaining_ns(start_ns: u64, now_ns: u64, budget_ns: u64) -> u64 {
+    if now_ns <= start_ns { return budget_ns }
+    let elapsed = now_ns - start_ns
+    if elapsed >= budget_ns { 0 } else { budget_ns - elapsed }
+}
+
+/// Sends `msg` without waiting for mailbox capacity, applying the target's [[Overflow]] policy:
+/// - `Reject`: returns `Err(.Full { item })` when at capacity.
+/// - `DropOldest`: atomically evicts and declines the oldest unread message (outside all locks).
+/// - `DropNewest`: declines `msg` and returns `Ok(())`.
+/// Returns `Err(.Closed { item })` once the actor is closing or stopped. Safe to call inside any
+/// actor turn (never waits on backpressure; `UserBox`-backed mailboxes may briefly contend on a
+/// short per-actor mutex).
+pub fn Address.tell<M: ?Discard + Storable + std.Portable + Message>(
+    a: Address<M>,
+    move msg: M,
+) -> Result<(), SendError<M>> {
+    admit_to_result(addr_admit(a.cell, a.tx, move msg))
+}
+
+/// Sends `msg`, waiting up to `timeout` for a free slot on an `Overflow.Reject` mailbox using FIFO
+/// direct slot handoff (like Go's `select { case ch <- msg: case <-time.After(d): }`).
+///
+/// Requires `std.sys.Clock` so pure [[Actor]] handlers cannot accidentally park a scheduler
+/// thread. On `DropOldest` and `DropNewest`, behaves identically to [[Address.tell]].
+pub fn Address.tell_within<M: ?Discard + Storable + std.Portable + Message>(
+    a: Address<M>,
+    move msg: M,
+    timeout: std.time.Duration,
+) -> Result<(), SendError<M>> needs { std.sys.Clock } {
+    let budget_ns = duration_clamp_ns(timeout)
+    let start_ns = std.sys.Clock.now()
+    match move addr_admit(a.cell, a.tx, move msg) {
+        .Queued | .DroppedOldest | .DroppedNewest => .Ok(())
+        .Err(err) => match move err {
+            .Full { item } => {
+                admit_to_result(addr_admit_within_ns(a.cell, a.tx, move item, start_ns, budget_ns))
+            }
+            .Closed { item } => .Err(.Closed { item: move item })
+            .Timeout { item } => .Err(.Timeout { item: move item })
+            .Cancelled { item } => .Err(.Cancelled { item: move item })
+        }
+    }
+}
+
+/// Sends a request **without blocking** and returns its [[Pending]] handle for pipelined or
+/// concurrent RPC. Fails `Error.Full` immediately on a full `Reject` or `DropNewest` mailbox, and
+/// `Error.Closed` if the actor is closing or stopped.
+@inline
+pub fn Address.request<M: ?Discard + Storable + std.Portable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    a: Address<M>,
+    build: (move Reply<R>) -> M from { build },
+) -> Pending<R> fails { Error } {
+    let (reply, pending) = Reply.pair<R>()
+    let msg = build(move reply)
+    match move addr_admit(a.cell, a.tx, move msg) {
+        .Queued | .DroppedOldest => move pending
+        .DroppedNewest => {
+            Pending.cancel(move pending)
+            fail .Full
+        }
+        .Err(err) => {
+            let kind = err.kind()
+            Message.decline(SendError.into_inner(move err))
+            Pending.cancel(move pending)
+            fail kind
+        }
+    }
+}
+
+/// Sends a request and waits for its reply under **one shared monotonic `timeout`** covering both
+/// mailbox admission (on `Overflow.Reject`) and the reply itself.
+///
+/// Requires `std.sys.Clock` so pure [[Actor]] handlers cannot deadlock a worker pool by calling
+/// `ask` in-turn; for actor-to-actor RPC, pass a `reply_to: Address<CallerMsg>` and correlation ID
+/// via [[Address.tell]]. Works uniformly for discardable and linear (`?Discard + Message`) replies.
+@inline
+pub fn Address.ask<M: ?Discard + Storable + std.Portable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    a: Address<M>,
+    timeout: std.time.Duration,
+    build: (move Reply<R>) -> M from { build },
+) -> R needs { std.sys.Clock } fails { Error } {
+    let budget_ns = duration_clamp_ns(timeout)
+    let (reply, pending) = Reply.pair<R>()
+    let msg = build(move reply)
+    let start_ns = std.sys.Clock.now()
+    let left_ns: u64 = match move addr_admit(a.cell, a.tx, move msg) {
+        .Queued | .DroppedOldest => remaining_ns(start_ns, std.sys.Clock.now(), budget_ns)
+        .DroppedNewest => {
+            Pending.cancel(move pending)
+            fail .Full
+        }
+        .Err(err) => match move err {
+            .Full { item } => {
+                match move addr_admit_within_ns(a.cell, a.tx, move item, start_ns, budget_ns) {
+                    .Queued | .DroppedOldest => remaining_ns(start_ns, std.sys.Clock.now(), budget_ns)
+                    .DroppedNewest => {
+                        Pending.cancel(move pending)
+                        fail .Full
+                    }
+                    .Err(err2) => {
+                        let kind = err2.kind()
+                        Message.decline(SendError.into_inner(move err2))
+                        Pending.cancel(move pending)
+                        fail kind
+                    }
+                }
+            }
+            .Closed { item } => {
+                Message.decline(move item)
+                Pending.cancel(move pending)
+                fail .Closed
+            }
+            .Timeout { item } => {
+                Message.decline(move item)
+                Pending.cancel(move pending)
+                fail .Timeout
+            }
+            .Cancelled { item } => {
+                Message.decline(move item)
+                Pending.cancel(move pending)
+                fail .Cancelled
+            }
+        }
+    }
+    pending_wait_ns(move pending, .Some(left_ns))?
+}

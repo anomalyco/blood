@@ -1,0 +1,502 @@
+/// Typed, thread-safe, load-balancing actor [[Router]] (Akka/Pekko Typed & Ractor factory).
+///
+/// - `RoundRobin`, `Random`, and `PowerOfTwo` prune dead routees **lazily** (checking only the
+///   sampled candidate(s), never scanning all `N` routees on a live `pick`). `Random` and
+///   `PowerOfTwo` remove dead routees in `O(1)` via `swap_remove`; `RoundRobin` preserves
+///   insertion order via `Vec.remove` (`O(1)` per live pick, `O(N)` per pruned/removed routee).
+/// - `SmallestMailbox` and `PowerOfTwo` compare `Address.load()` (`queued + in_flight`) so an actor
+///   blocked inside a slow handler with an empty mailbox is not treated as idle.
+/// - Rendezvous (HRW) consistent hashing mixes `Router.new`'s `seed` so callers can pass a secret
+///   seed against offline key-skew (HashDoS) while tests remain deterministic.
+/// - All sends happen strictly outside the router lock.
+namespace actor
+
+/// Unkeyed routee-selection strategy for [[Router]].
+@derive(Copy, Eq, Hash, Show)
+pub enum Router.Policy {
+    /// Cycles through live routees in insertion order (`O(1)` live pick; `O(N)` lazy removal to
+    /// preserve order).
+    RoundRobin,
+    /// Uniformly picks a live routee using a seeded `std.rand.Rng` (`O(1)` lazy pruning).
+    Random,
+    /// Picks the live routee with the smallest `Address.load()` (`queued + in_flight`), rotating
+    /// ties fairly (`O(N)`).
+    SmallestMailbox,
+    /// Power of two random choices: samples two distinct live routees and picks the lower
+    /// `Address.load()` (`O(1)` lazy pruning).
+    PowerOfTwo,
+}
+
+priv struct RouterInner<M> {
+    priv routes: Vec<Address<M>>,
+    priv ids: Set<u64>,
+    priv policy: Router.Policy,
+    priv cursor: u64,
+    priv hash_seed: u64,
+    priv rng: std.rand.Rng,
+}
+
+/// Thread-safe, shareable, must-consume router dispatching messages across a set of [[Address]]es.
+pub struct Router<M> {
+    priv inner: Shared<Mutex<RouterInner<M>>>,
+}
+
+/// Creates an empty [[Router]] with `policy` and `seed` (seeds both RNG and HRW key hashing).
+pub fn Router.new<M: ?Discard + Storable + std.Portable>(
+    policy: Router.Policy = .RoundRobin,
+    seed: u64 = 1,
+) -> Router<M> {
+    Router<M> {
+        inner: Shared.new_mutex(RouterInner<M> {
+            routes: Vec.new<Address<M>>(),
+            ids: Set.new<u64>(),
+            policy,
+            cursor: 0,
+            hash_seed: std.hash.mix64(seed),
+            rng: std.rand.seeded(seed),
+        }),
+    }
+}
+
+/// Returns another owned handle to the same [[Router]].
+@inline
+pub fn Router.share<M: ?Discard + Storable + std.Portable>(r: Router<M>) -> Router<M> {
+    Router<M> { inner: r.inner.share() }
+}
+
+/// Releases one owned handle; the last handle releases all stored routee [[Address]]es.
+pub fn Router.release<M: ?Discard + Storable + std.Portable + Message>(move r: Router<M>) {
+    let Router { inner } = move r
+    Shared.release_mutex_with(move inner) { move rt =>
+        let RouterInner { routes, .. } = move rt
+        release_addrs(move routes)
+    }
+}
+
+priv fn router_remove_at<M: ?Discard + Storable + std.Portable>(
+    mut rt: RouterInner<M>,
+    idx: u64,
+) -> Option<Address<M>> {
+    if idx >= rt.routes.len() { return .None }
+    let raw = rt.routes[idx].id().raw()
+    let _ = rt.ids.remove(raw)
+    if rt.policy is .RoundRobin {
+        let old_len = rt.routes.len()
+        let pos = rt.cursor % old_len
+        let a = rt.routes.remove(idx) catch { NotFound => return .None }
+        let new_len = rt.routes.len()
+        if new_len == 0 {
+            rt.cursor = 0
+        } else if idx < pos {
+            rt.cursor = (pos - 1) % new_len
+        } else {
+            rt.cursor = pos % new_len
+        }
+        .Some(move a)
+    } else {
+        let a = rt.routes.swap_remove(idx) catch { NotFound => return .None }
+        .Some(move a)
+    }
+}
+
+priv fn router_prune_all<M: ?Discard + Storable + std.Portable>(
+    mut rt: RouterInner<M>,
+    mut dead: Vec<Address<M>>,
+) {
+    let i: u64 = 0
+    while i < rt.routes.len() {
+        if !rt.routes[i].is_closed() {
+            i += 1
+        } else {
+            match move router_remove_at(mut rt, i) {
+                .Some(a) => dead.push(move a)
+                .None => break
+            }
+        }
+    }
+}
+
+/// Inserts `addr` as a routee if open and not already present (`O(1)` dedup). Always consumes `addr`.
+pub fn Router.insert<M: ?Discard + Storable + std.Portable + Message>(r: Router<M>, move addr: Address<M>) -> bool {
+    if addr.is_closed() {
+        Address.release(move addr)
+        return false
+    }
+    let raw = addr.id().raw()
+    let added = Shared.with_mutex(r.inner) { rt =>
+        if !rt.ids.insert(raw) { return false }
+        rt.routes.push(addr.share())
+        true
+    }
+    Address.release(move addr)
+    added
+}
+
+/// Removes routee `id`, returning `true` if it was present.
+pub fn Router.remove<M: ?Discard + Storable + std.Portable + Message>(r: Router<M>, id: Id) -> bool {
+    let removed: Option<Address<M>> = Shared.with_mutex(r.inner) { rt =>
+        if !rt.ids.contains(id.raw()) { return Option<Address<M>>.None }
+        for i in 0..rt.routes.len() {
+            if rt.routes[i].id() == id {
+                return router_remove_at(mut rt, i)
+            }
+        }
+        Option<Address<M>>.None
+    }
+    match move removed {
+        .Some(a) => { Address.release(move a); true }
+        .None => false
+    }
+}
+
+/// Removes all closed/stopped routees and returns how many were pruned.
+pub fn Router.prune<M: ?Discard + Storable + std.Portable + Message>(r: Router<M>) -> u64 {
+    let dead = Shared.with_mutex(r.inner) { rt =>
+        let d = Vec.new<Address<M>>()
+        router_prune_all(mut rt, mut d)
+        d
+    }
+    let n = dead.len()
+    release_addrs(move dead)
+    n
+}
+
+/// Number of currently stored routees.
+pub fn Router.len<M: ?Discard + Storable + std.Portable>(r: Router<M>) -> u64 {
+    Shared.with_mutex(r.inner) { rt => rt.routes.len() }
+}
+
+/// Whether no routees are stored.
+pub fn Router.is_empty<M: ?Discard + Storable + std.Portable>(r: Router<M>) -> bool {
+    r.len() == 0
+}
+
+/// This router's unkeyed selection policy.
+pub fn Router.policy<M: ?Discard + Storable + std.Portable>(r: Router<M>) -> Router.Policy {
+    Shared.with_mutex(r.inner) { rt => rt.policy }
+}
+
+/// Selects one open routee using the router's [[Router.Policy]], pruning closed routees lazily.
+pub fn Router.pick<M: ?Discard + Storable + std.Portable + Message>(r: Router<M>) -> Option<Address<M>> {
+    let (chosen, dead) = Shared.with_mutex(r.inner) { rt =>
+        let d = Vec.new<Address<M>>()
+        match rt.policy {
+            .RoundRobin => {
+                while rt.routes.len() > 0 {
+                    let i = rt.cursor % rt.routes.len()
+                    if !rt.routes[i].is_closed() {
+                        rt.cursor = (i + 1) % rt.routes.len()
+                        return (Option<Address<M>>.Some(rt.routes[i].share()), move d)
+                    }
+                    match move router_remove_at(mut rt, i) {
+                        .Some(a) => d.push(move a)
+                        .None => break
+                    }
+                }
+                (Option<Address<M>>.None, move d)
+            }
+            .Random => {
+                while rt.routes.len() > 0 {
+                    let i = rt.rng.below(rt.routes.len())
+                    if !rt.routes[i].is_closed() {
+                        return (Option<Address<M>>.Some(rt.routes[i].share()), move d)
+                    }
+                    match move router_remove_at(mut rt, i) {
+                        .Some(a) => d.push(move a)
+                        .None => break
+                    }
+                }
+                (Option<Address<M>>.None, move d)
+            }
+            .PowerOfTwo => {
+                while rt.routes.len() > 0 {
+                    let n = rt.routes.len()
+                    if n == 1 {
+                        if !rt.routes[0].is_closed() {
+                            return (Option<Address<M>>.Some(rt.routes[0].share()), move d)
+                        }
+                        match move router_remove_at(mut rt, 0) {
+                            .Some(a) => d.push(move a)
+                            .None => break
+                        }
+                        continue
+                    }
+                    let a = rt.rng.below(n)
+                    if rt.routes[a].is_closed() {
+                        match move router_remove_at(mut rt, a) {
+                            .Some(x) => d.push(move x)
+                            .None => break
+                        }
+                        continue
+                    }
+                    let b_raw = rt.rng.below(n - 1)
+                    let b = if b_raw >= a { b_raw + 1 } else { b_raw }
+                    if rt.routes[b].is_closed() {
+                        match move router_remove_at(mut rt, b) {
+                            .Some(x) => d.push(move x)
+                            .None => break
+                        }
+                        continue
+                    }
+                    let pick = if rt.routes[b].load() < rt.routes[a].load() { b } else { a }
+                    return (Option<Address<M>>.Some(rt.routes[pick].share()), move d)
+                }
+                (Option<Address<M>>.None, move d)
+            }
+            .SmallestMailbox => {
+                router_prune_all(mut rt, mut d)
+                let n = rt.routes.len()
+                if n == 0 { return (Option<Address<M>>.None, move d) }
+                let start = rt.cursor % n
+                rt.cursor = rt.cursor.wrapping_add(1)
+                let best = start
+                let best_load = rt.routes[start].load()
+                for off in 1..n {
+                    let i = (start + off) % n
+                    let ld = rt.routes[i].load()
+                    if ld < best_load {
+                        best = i
+                        best_load = ld
+                    }
+                }
+                (Option<Address<M>>.Some(rt.routes[best].share()), move d)
+            }
+        }
+    }
+    release_addrs(move dead)
+    chosen
+}
+
+@inline
+priv fn rendezvous_score(seed: u64, key: u64, id: Id) -> u64 {
+    std.hash.mix64(key ^ seed ^ std.hash.mix64(id.raw() ^ seed))
+}
+
+/// Selects one open routee for `key` via seeded rendezvous (HRW) consistent hashing (`O(N)`).
+/// Adding or removing one of `N` routees remaps roughly `1 / N` of keys; ties break by smallest
+/// [[Id]].
+pub fn Router.pick_key<M: ?Discard + Storable + std.Portable + Message>(r: Router<M>, key: u64) -> Option<Address<M>> {
+    let (chosen, dead) = Shared.with_mutex(r.inner) { rt =>
+        let d = Vec.new<Address<M>>()
+        let seed = rt.hash_seed
+        let best_idx: Option<u64> = .None
+        let best_id_raw: u64 = 0
+        let best_score: u64 = 0
+        let i: u64 = 0
+        while i < rt.routes.len() {
+            if rt.routes[i].is_closed() {
+                match move router_remove_at(mut rt, i) {
+                    .Some(a) => d.push(move a)
+                    .None => break
+                }
+                continue
+            }
+            let cid = rt.routes[i].id()
+            let cs = rendezvous_score(seed, key, cid)
+            let better = match best_idx {
+                .None => true
+                .Some => cs > best_score || (cs == best_score && cid.raw() < best_id_raw)
+            }
+            if better {
+                best_idx = .Some(i)
+                best_id_raw = cid.raw()
+                best_score = cs
+            }
+            i += 1
+        }
+        match best_idx {
+            .Some(bi) => (Option<Address<M>>.Some(rt.routes[bi].share()), move d)
+            .None => (Option<Address<M>>.None, move d)
+        }
+    }
+    release_addrs(move dead)
+    chosen
+}
+
+/// Routes `msg` non-blockingly using the router's [[Router.Policy]], returning the chosen
+/// routee's [[Id]]. Retries (bounded by initial routee count + 1) on a racing `Closed`.
+pub fn Router.tell<M: ?Discard + Storable + std.Portable + Message>(
+    r: Router<M>,
+    move msg: M,
+) -> Result<Id, SendError<M>> {
+    let max_tries: u64 = 64
+    loop (cur: M = move msg, tries: u64 = 0) {
+        if tries >= max_tries { return .Err(.Closed { item: move cur }) }
+        let .Some(addr) = r.pick() else { return .Err(.Closed { item: move cur }) }
+        let id = addr.id()
+        let res = addr.tell(move cur)
+        Address.release(move addr)
+        match move res {
+            .Ok(_) => return .Ok(id)
+            .Err(err) => match move err {
+                .Closed { item } => {
+                    let _ = r.remove(id)
+                    continue(move item, tries + 1)
+                }
+                .Full { item } => return .Err(.Full { item: move item })
+                .Timeout { item } => return .Err(.Timeout { item: move item })
+                .Cancelled { item } => return .Err(.Cancelled { item: move item })
+            }
+        }
+    }
+}
+
+/// Routes `msg` using the router's [[Router.Policy]], waiting up to `timeout` on `Overflow.Reject`.
+pub fn Router.tell_within<M: ?Discard + Storable + std.Portable + Message>(
+    r: Router<M>,
+    move msg: M,
+    timeout: std.time.Duration,
+) -> Result<Id, SendError<M>> needs { std.sys.Clock } {
+    let budget_ns = duration_clamp_ns(timeout)
+    let start_ns = std.sys.Clock.now()
+    let max_tries: u64 = 64
+    loop (cur: M = move msg, tries: u64 = 0) {
+        if tries >= max_tries { return .Err(.Closed { item: move cur }) }
+        let .Some(addr) = r.pick() else { return .Err(.Closed { item: move cur }) }
+        let id = addr.id()
+        let res = admit_to_result(addr_admit_within_ns(addr.cell, addr.tx, move cur, start_ns, budget_ns))
+        Address.release(move addr)
+        match move res {
+            .Ok(_) => return .Ok(id)
+            .Err(err) => match move err {
+                .Closed { item } => {
+                    let _ = r.remove(id)
+                    continue(move item, tries + 1)
+                }
+                .Full { item } => return .Err(.Full { item: move item })
+                .Timeout { item } => return .Err(.Timeout { item: move item })
+                .Cancelled { item } => return .Err(.Cancelled { item: move item })
+            }
+        }
+    }
+}
+
+/// Routes `msg` non-blockingly via seeded rendezvous consistent hashing on `key`. Preserves key
+/// affinity on `Full` (does not spill to another routee).
+pub fn Router.tell_key<M: ?Discard + Storable + std.Portable + Message>(
+    r: Router<M>,
+    key: u64,
+    move msg: M,
+) -> Result<Id, SendError<M>> {
+    let max_tries: u64 = 64
+    loop (cur: M = move msg, tries: u64 = 0) {
+        if tries >= max_tries { return .Err(.Closed { item: move cur }) }
+        let .Some(addr) = r.pick_key(key) else { return .Err(.Closed { item: move cur }) }
+        let id = addr.id()
+        let res = addr.tell(move cur)
+        Address.release(move addr)
+        match move res {
+            .Ok(_) => return .Ok(id)
+            .Err(err) => match move err {
+                .Closed { item } => {
+                    let _ = r.remove(id)
+                    continue(move item, tries + 1)
+                }
+                .Full { item } => return .Err(.Full { item: move item })
+                .Timeout { item } => return .Err(.Timeout { item: move item })
+                .Cancelled { item } => return .Err(.Cancelled { item: move item })
+            }
+        }
+    }
+}
+
+/// Routes `msg` non-blockingly via seeded rendezvous consistent hashing on `key.hash()`.
+@inline
+pub fn Router.tell_hashed<K: std.Hash, M: ?Discard + Storable + std.Portable + Message>(
+    r: Router<M>,
+    key: K,
+    move msg: M,
+) -> Result<Id, SendError<M>> {
+    r.tell_key(key.hash(), move msg)
+}
+
+/// Sends a request through the router's [[Router.Policy]] under one shared `timeout`.
+@inline
+pub fn Router.ask<M: ?Discard + Storable + std.Portable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    r: Router<M>,
+    timeout: std.time.Duration,
+    build: (move Reply<R>) -> M from { build },
+) -> R needs { std.sys.Clock } fails { Error } {
+    let .Some(addr) = r.pick() else { fail .Closed }
+    let id = addr.id()
+    let res = try addr.ask<M, R>(timeout, build)
+    let closed = addr.is_closed()
+    Address.release(move addr)
+    match move res {
+        .Ok(v) => move v
+        .Err(e) => {
+            // Evict only when the routee itself closed, never on `Reply.reject(.Closed)`.
+            if e is .Closed && closed { let _ = r.remove(id) }
+            fail e
+        }
+    }
+}
+
+/// Sends a request via seeded rendezvous consistent hashing on `key` under one shared `timeout`.
+@inline
+pub fn Router.ask_key<M: ?Discard + Storable + std.Portable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    r: Router<M>,
+    key: u64,
+    timeout: std.time.Duration,
+    build: (move Reply<R>) -> M from { build },
+) -> R needs { std.sys.Clock } fails { Error } {
+    let .Some(addr) = r.pick_key(key) else { fail .Closed }
+    let id = addr.id()
+    let res = try addr.ask<M, R>(timeout, build)
+    let closed = addr.is_closed()
+    Address.release(move addr)
+    match move res {
+        .Ok(v) => move v
+        .Err(e) => {
+            // Evict only when the routee itself closed, never on `Reply.reject(.Closed)`.
+            if e is .Closed && closed { let _ = r.remove(id) }
+            fail e
+        }
+    }
+}
+
+/// Sends a request via seeded rendezvous consistent hashing on `key.hash()` under one shared `timeout`.
+@inline
+pub fn Router.ask_hashed<K: std.Hash, M: ?Discard + Storable + std.Portable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    r: Router<M>,
+    key: K,
+    timeout: std.time.Duration,
+    build: (move Reply<R>) -> M from { build },
+) -> R needs { std.sys.Clock } fails { Error } {
+    r.ask_key<M, R>(key.hash(), timeout, build)?
+}
+
+/// Broadcasts a clone of `msg` to every open routee via non-blocking `tell` outside the lock.
+pub fn Router.broadcast<M: std.Clone + Storable + std.Portable + Message>(r: Router<M>, msg: M) -> Group.Report {
+    let (targets, dead) = Shared.with_mutex(r.inner) { rt =>
+        let d = Vec.new<Address<M>>()
+        router_prune_all(mut rt, mut d)
+        let out = Vec.with_capacity<Address<M>>(rt.routes.len())
+        for i in 0..rt.routes.len() { out.push(rt.routes[i].share()) }
+        (move out, move d)
+    }
+    let pre_closed = dead.len()
+    release_addrs(move dead)
+    let (report, dead_ids) = fanout_cloned(move targets, msg.clone(), pre_closed)
+    if dead_ids.len() > 0 {
+        let removed = Shared.with_mutex(r.inner) { rt =>
+            let d = Vec.new<Address<M>>()
+            let dead_set = Set.new<u64>()
+            for id in dead_ids { let _ = dead_set.insert(id.raw()) }
+            let i: u64 = 0
+            while i < rt.routes.len() {
+                if dead_set.contains(rt.routes[i].id().raw()) || rt.routes[i].is_closed() {
+                    match move router_remove_at(mut rt, i) {
+                        .Some(a) => d.push(move a)
+                        .None => break
+                    }
+                } else {
+                    i += 1
+                }
+            }
+            d
+        }
+        release_addrs(move removed)
+    }
+    report
+}

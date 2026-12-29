@@ -1,0 +1,529 @@
+/// Tests for the M:N multiplexed, sharded `Pool`: turn exclusivity, slow-actor isolation,
+/// 10,000-actor scale on 4 workers, timers, local links/monitors, `spawn_with_address`,
+/// effectful workers, and mutually recursive `Ping <-> Pong` across two `Pool`s.
+namespace actor
+
+priv enum PoolMsg {
+    Add(u64),
+    Get(Reply<u64>),
+    Hold { entered: Shared<std.sync.WaitFlag>, release_gate: Shared<std.sync.WaitFlag>, reply: Reply<u64> },
+    CheckExclusive { active: Shared<Atomic<u64>>, violations: Shared<Atomic<u64>>, n: u64 },
+    Ring { next: Id, left: u64, done: Shared<std.sync.WaitFlag> },
+    DelayReply { ms: i64, reply: Reply<u64> },
+    Fail(str),
+}
+
+impl Message for PoolMsg {
+    fn decline(move m: PoolMsg) {
+        match move m {
+            .Add(_) | .Fail(_) => {}
+            .Get(r) | .DelayReply { reply: r, .. } => r.decline()
+            .Hold { entered, release_gate, reply } => {
+                Shared.release(move entered)
+                Shared.release(move release_gate)
+                reply.decline()
+            }
+            .CheckExclusive { active, violations, .. } => {
+                Shared.release_atomic(move active)
+                Shared.release_atomic(move violations)
+            }
+            .Ring { done, .. } => Shared.release(move done)
+        }
+    }
+}
+
+priv struct PoolActor {
+    priv total: u64,
+    priv stop_mark: Option<Shared<Atomic<u64>>>,
+}
+
+impl Actor<PoolMsg> for PoolActor {
+    fn handle(mut state: Self, move msg: PoolMsg, mut context: Context<PoolMsg>) -> Outcome {
+        match move msg {
+            .Add(n) => { state.total += n; .Continue }
+            .Get(r) => { let _ = r.send(state.total); .Continue }
+            .Hold { entered, release_gate, reply } => {
+                Shared.with(entered) { f => f.notify_all() }
+                let _ = Shared.with(release_gate) { f => f.wait_timeout(5_000_000_000) }
+                Shared.release(move entered)
+                Shared.release(move release_gate)
+                let _ = reply.send(state.total)
+                .Continue
+            }
+            .CheckExclusive { active, violations, n } => {
+                let prev = Shared.with(active) { a => a.fetch_add(1, .SeqCst) }
+                if prev != 0 {
+                    Shared.with(violations) { v => { let _ = v.fetch_add(1, .SeqCst) } }
+                }
+                state.total += n
+                Shared.with(active) { a => { let _ = a.fetch_sub(1, .SeqCst) } }
+                Shared.release_atomic(move active)
+                Shared.release_atomic(move violations)
+                .Continue
+            }
+            .Ring { next, left, done } => {
+                state.total += 1
+                if left == 0 {
+                    Shared.with(done) { f => f.notify_all() }
+                    Shared.release(move done)
+                } else {
+                    context.tell_local(next, .Ring { next: context.id(), left: left - 1, done: move done })
+                }
+                .Continue
+            }
+            .DelayReply { ms, reply } => {
+                let _ = context.notify_later(std.time.millis(ms), .Get(move reply))
+                .Continue
+            }
+            .Fail(why) => .Fail(why)
+        }
+    }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let PoolActor { stop_mark, .. } = move state
+        match move stop_mark {
+            .Some(m) => {
+                Shared.with(m) { a => a.store(1, .SeqCst) }
+                Shared.release_atomic(move m)
+            }
+            .None => {}
+        }
+    }
+}
+
+// --- Mutually recursive `Ping <-> Pong` across two `Pool`s (#10050) ---
+
+priv enum PingMsg {
+    Kick { pong: Address<PongMsg>, left: u64, reply: Reply<u64> },
+    Back { pong: Address<PongMsg>, left: u64, reply: Reply<u64> },
+}
+
+priv enum PongMsg {
+    Hit { ping: Address<PingMsg>, left: u64, reply: Reply<u64> },
+}
+
+impl Message for PingMsg {
+    fn decline(move m: PingMsg) {
+        match move m {
+            .Kick { pong, reply, .. } | .Back { pong, reply, .. } => {
+                pong.release()
+                reply.decline()
+            }
+        }
+    }
+}
+
+impl Message for PongMsg {
+    fn decline(move m: PongMsg) {
+        match move m {
+            .Hit { ping, reply, .. } => {
+                ping.release()
+                reply.decline()
+            }
+        }
+    }
+}
+
+priv struct PingActor {
+    priv me: Address<PingMsg>,
+    priv bounces: u64,
+}
+
+impl Actor<PingMsg> for PingActor {
+    fn handle(mut state: Self, move msg: PingMsg, mut _context: Context<PingMsg>) -> Outcome {
+        match move msg {
+            .Kick { pong, left, reply } | .Back { pong, left, reply } => {
+                if left == 0 {
+                    pong.release()
+                    let _ = reply.send(state.bounces)
+                } else {
+                    state.bounces += 1
+                    let res = pong.tell(.Hit { ping: state.me.share(), left: left - 1, reply: move reply })
+                    pong.release()
+                    match move res {
+                        .Ok(_) => {}
+                        .Err(e) => Message.decline(e.into_inner())
+                    }
+                }
+                .Continue
+            }
+        }
+    }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let PingActor { me, .. } = move state
+        me.release()
+    }
+}
+
+priv struct PongActor {
+    priv me: Address<PongMsg>,
+}
+
+impl Actor<PongMsg> for PongActor {
+    fn handle(mut state: Self, move msg: PongMsg, mut _context: Context<PongMsg>) -> Outcome {
+        match move msg {
+            .Hit { ping, left, reply } => {
+                let res = ping.tell(.Back { pong: state.me.share(), left, reply: move reply })
+                ping.release()
+                match move res {
+                    .Ok(_) => {}
+                    .Err(e) => Message.decline(e.into_inner())
+                }
+                .Continue
+            }
+        }
+    }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let PongActor { me } = move state
+        me.release()
+    }
+}
+
+test "pool validates config and rejects spawns after shutdown" {
+    match move try Pool.new<PoolActor, PoolMsg>(Pool.Config { workers: 0 }) {
+        .Err(e) => assert e == .InvalidConfig
+        .Ok(p) => { p.release(); assert false }
+    }
+    match move try Pool.new<PoolActor, PoolMsg>(Pool.Config { shards: 0 }) {
+        .Err(e) => assert e == .InvalidConfig
+        .Ok(p) => { p.release(); assert false }
+    }
+    match move try Pool.new<PoolActor, PoolMsg>(Pool.Config { throughput: 0 }) {
+        .Err(e) => assert e == .InvalidConfig
+        .Ok(p) => { p.release(); assert false }
+    }
+    let p = Pool.new<PoolActor, PoolMsg>(Pool.Config { workers: 2 })?
+    p.shutdown()
+    match move p.spawn(PoolActor { total: 9, stop_mark: .None }) {
+        .Err(se) => {
+            assert se.error == .Closed
+            Actor.stopped(move se.state, .Shutdown)
+        }
+        .Ok(a) => { a.release(); assert false }
+    }
+    p.release()
+}
+
+test "pool enforces single-turn exclusivity and isolates slow actors on the same shard" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<PoolActor, PoolMsg>(Pool.Config {
+            workers: 4,
+            shards: 1,
+            throughput: 4,
+            mailbox: MailboxConfig { capacity: .None },
+        })?
+        defer pool.release()
+        let entered = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move entered)
+        let gate = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move gate)
+        let active = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move active)
+        let violations = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move violations)
+        let stop_mark = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move stop_mark)
+        scope {
+            let runner = fork { pool.run() }
+            match move pool.spawn(PoolActor { total: 123, stop_mark: .Some(stop_mark.share()) }) {
+                .Err(e) => { Actor.stopped(move e.state, .Shutdown); assert false }
+                .Ok(slow) => {
+                    let p_slow = try slow.request<PoolMsg, u64>({ move r =>
+                        .Hold { entered: entered.share(), release_gate: gate.share(), reply: move r }
+                    })
+                    assert (Shared.with(entered) { f => f.wait_timeout(5_000_000_000) })
+
+                    // While `slow` is blocked inside its handler, 32 peers on the SAME shard reply.
+                    for i in 0u64..32u64 {
+                        match move pool.spawn(PoolActor { total: i, stop_mark: .None }) {
+                            .Ok(peer) => {
+                                assert (try peer.ask<PoolMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(i)
+                                peer.release()
+                            }
+                            .Err(e) => { Actor.stopped(move e.state, .Shutdown); assert false }
+                        }
+                    }
+
+                    // Hammer one actor from 4 concurrent producers: zero overlapping turns.
+                    match move pool.spawn(PoolActor { total: 0, stop_mark: .None }) {
+                        .Ok(hot) => {
+                            let _ = std.tasks.run_workers<()>(4) { _w =>
+                                for _ in 0..200 {
+                                    match move hot.tell(.CheckExclusive { active: active.share(), violations: violations.share(), n: 1 }) {
+                                        .Ok(_) => {}
+                                        .Err(e) => Message.decline(e.into_inner())
+                                    }
+                                }
+                            }
+                            assert (try hot.ask<PoolMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(800)
+                            assert (Shared.with(violations) { v => v.load(.SeqCst) }) == 0
+                            hot.release()
+                        }
+                        .Err(e) => { Actor.stopped(move e.state, .Shutdown); assert false }
+                    }
+
+                    Shared.with(gate) { f => f.notify_all() }
+                    match move p_slow {
+                        .Ok(p) => assert (try Pending.wait(move p)) == .Ok(123)
+                        .Err(_) => assert false
+                    }
+                    slow.shutdown()
+                    assert (try slow.wait()) == .Ok(.Shutdown)
+                    assert (Shared.with(stop_mark) { a => a.load(.SeqCst) }) == 1
+                    slow.release()
+                }
+            }
+            pool.shutdown()
+            runner.join_ok()
+        }
+    }
+}
+
+test "pool multiplexes 10000 actors on 4 workers with timers and local sends" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<PoolActor, PoolMsg>(Pool.Config { workers: 4, shards: 16, throughput: 16 })?
+        defer pool.release()
+        let ids: Vec<Id> = Vec.with_capacity(10_000)
+        for i in 0u64..10_000u64 {
+            let sr = pool.spawn_id(PoolActor { total: i, stop_mark: .None })
+            match move sr {
+                .Ok(id) => ids.push(id)
+                .Err(e) => {
+                    let SpawnError { state, .. } = move e
+                    Actor.stopped(move state, .Shutdown)
+                    assert false
+                }
+            }
+        }
+        assert pool.len() == 10_000
+        let ring_done = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move ring_done)
+        scope {
+            let runner = fork { pool.run() }
+            for idx in [0u64, 1337u64, 5000u64, 9999u64] {
+                match move pool.address(ids[idx]) {
+                    .Some(a) => {
+                        match move a.tell(.Add(100)) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+                        assert (try a.ask<PoolMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(idx + 100)
+                        a.release()
+                    }
+                    .None => assert false
+                }
+            }
+            match move pool.tell(ids[10], .Ring { next: ids[11], left: 100, done: ring_done.share() }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            assert (Shared.with(ring_done) { f => f.wait_timeout(5_000_000_000) })
+
+            match move pool.address(ids[42]) {
+                .Some(a) => {
+                    assert (try a.ask<PoolMsg, u64>(std.time.seconds(5), { move r => .DelayReply { ms: 10, reply: move r } })) == .Ok(42)
+                    a.release()
+                }
+                .None => assert false
+            }
+            pool.shutdown()
+            runner.join_ok()
+        }
+        let st = pool.stats()
+        assert st.spawned == 10_000
+        assert st.stopped == 10_000
+        assert pool.is_empty()
+    }
+}
+
+test "pool runs mutually recursive Ping and Pong actors across two pools" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pings = Pool.new<PingActor, PingMsg>(Pool.Config { workers: 2, shards: 4 })?
+        defer pings.release()
+        let pongs = Pool.new<PongActor, PongMsg>(Pool.Config { workers: 2, shards: 4 })?
+        defer pongs.release()
+        scope {
+            let t1 = fork { pings.run() }
+            let t2 = fork { pongs.run() }
+            match move try pings.spawn_with_address({ move me => PingActor { me: move me, bounces: 0 } }) {
+                .Err(_) => assert false
+                .Ok(ping) => {
+                    match move try pongs.spawn_with_address({ move me => PongActor { me: move me } }) {
+                        .Err(_) => assert false
+                        .Ok(pong) => {
+                            let res = try ping.ask<PingMsg, u64>(std.time.seconds(5), { move r =>
+                                .Kick { pong: pong.share(), left: 25, reply: move r }
+                            })
+                            assert res == .Ok(25)
+                            pong.release()
+                        }
+                    }
+                    ping.release()
+                }
+            }
+            pings.shutdown()
+            pongs.shutdown()
+            t1.join_ok()
+            t2.join_ok()
+        }
+    }
+}
+
+test "pool abort kills idle actors before run returns and Disconnect.Stop waits for first address" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<PoolActor, PoolMsg>(Pool.Config { workers: 2, shards: 4 })?
+        defer pool.release()
+        let disc_mark = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move disc_mark)
+        let abort_mark = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move abort_mark)
+        let disc_id_opt: Option<Id> = match move pool.spawn_id(
+            PoolActor { total: 5, stop_mark: .Some(disc_mark.share()) },
+            .None,
+            .Stop,
+        ) {
+            .Ok(id) => .Some(id)
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); .None }
+        }
+        let idle_addr_res = pool.spawn(PoolActor { total: 9, stop_mark: .Some(abort_mark.share()) })
+        scope {
+            let runner = fork { pool.run() }
+            // `spawn_id` with `Disconnect.Stop` stays alive until an Address existed and dropped.
+            if disc_id_opt is .Some(did) {
+                match move pool.address(did) {
+                    .Some(a) => {
+                        assert (try a.ask<PoolMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(5)
+                        let c = a.cell()
+                        a.release()
+                        assert (try c.wait()) == .Ok(.Normal)
+                        assert (Shared.with(disc_mark) { x => x.load(.SeqCst) }) == 1
+                        c.release()
+                    }
+                    .None => assert false
+                }
+            } else {
+                assert false
+            }
+            // Abort terminates remaining idle actors before `runner.join_ok()` returns.
+            pool.abort()
+            runner.join_ok()
+        }
+        match move idle_addr_res {
+            .Ok(a) => {
+                assert !a.is_alive()
+                assert (try a.wait()) == .Ok(.Killed)
+                assert (Shared.with(abort_mark) { x => x.load(.SeqCst) }) == 1
+                a.release()
+            }
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); assert false }
+        }
+
+        // Effectful `run_worker_with` + `release_with`.
+        let ep = Pool.new<u64, u64>(Pool.Config { workers: 2, shards: 2 })?
+        let sum = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move sum)
+        let stopped_n = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move stopped_n)
+        scope {
+            let w = fork {
+                let _ = std.tasks.run_workers<()>(2) { _i =>
+                    ep.run_worker_with(
+                        { mut st, move ev, mut _ctx => match ev {
+                            .Message(n) => {
+                                st += n
+                                Shared.with(sum) { a => { let _ = a.fetch_add(n, .SeqCst) } }
+                                .Continue
+                            }
+                            .Stopping => .Stop
+                            .Started | .Signal | .Restarting => .Continue
+                        } },
+                        { move _st, _r => Shared.with(stopped_n) { a => { let _ = a.fetch_add(1, .SeqCst) } } },
+                    )
+                }
+            }
+            match move ep.spawn(0u64) {
+                .Ok(a) => {
+                    assert a.tell(11) is .Ok
+                    assert a.tell(31) is .Ok
+                    a.release()
+                }
+                .Err(_) => assert false
+            }
+            ep.shutdown()
+            w.join_ok()
+        }
+        assert (Shared.with(sum) { a => a.load(.SeqCst) }) == 42
+        assert (Shared.with(stopped_n) { a => a.load(.SeqCst) }) == 1
+        Pool.release_with(move ep) { move _st, _r => {} }
+    }
+}
+
+priv enum SeqMsg {
+    Item(u64),
+    Snapshot(Reply<Vec<u64>>),
+}
+
+impl Message for SeqMsg {
+    fn decline(move m: SeqMsg) {
+        match move m {
+            .Item(_) => {}
+            .Snapshot(r) => r.decline()
+        }
+    }
+}
+
+priv struct SeqActor {
+    priv seen: Vec<u64>,
+}
+
+impl Actor<SeqMsg> for SeqActor {
+    fn handle(mut state: Self, move msg: SeqMsg, mut _context: Context<SeqMsg>) -> Outcome {
+        match move msg {
+            .Item(v) => { state.seen.push(v); .Continue }
+            .Snapshot(r) => { let _ = r.send(state.seen.clone()); .Continue }
+        }
+    }
+    fn stopped(move _state: Self, _reason: ExitReason) {}
+}
+
+test "pool preserves strict per-actor FIFO order across concurrent workers on one shard" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<SeqActor, SeqMsg>(Pool.Config {
+            workers: 4,
+            shards: 1,
+            throughput: 3,
+            mailbox: MailboxConfig { capacity: .None },
+        })?
+        defer pool.release()
+        scope {
+            let runner = fork { pool.run() }
+            let actors = Vec.new<Address<SeqMsg>>()
+            for _ in 0..8 {
+                match move pool.spawn(SeqActor { seen: [] }) {
+                    .Ok(a) => actors.push(move a)
+                    .Err(_) => assert false
+                }
+            }
+            // Interleave 500 ordered messages to each of 8 actors sharing 1 shard and 4 workers.
+            for seq in 0u64..500u64 {
+                for i in 0..actors.len() {
+                    match move actors[i].tell(.Item(seq)) {
+                        .Ok(_) => {}
+                        .Err(e) => { Message.decline(e.into_inner()); assert false }
+                    }
+                }
+            }
+            for a in move actors {
+                match try a.ask<SeqMsg, Vec<u64>>(std.time.seconds(5), { move r => .Snapshot(move r) }) {
+                    .Ok(got) => {
+                        assert got.len() == 500
+                        for k in 0u64..500u64 { assert got[k] == k }
+                    }
+                    .Err(_) => assert false
+                }
+                a.release()
+            }
+            pool.shutdown()
+            runner.join_ok()
+        }
+    }
+}

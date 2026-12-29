@@ -1,0 +1,2437 @@
+/// Turn-based, M:N multiplexed, sharded actor [[Pool]] (Pony / CAF / Akka dispatcher).
+///
+/// Multiplexes 100,000+ actors onto `W` worker tasks (`1..=64`) without reserving an OS thread or
+/// `Channel` per actor. Every actor owns a lightweight per-actor `UserBox<M>` (so `Address.tell`
+/// never touches `PoolCore` or any shard lock, preserves strict per-actor FIFO order, and enforces
+/// `Overflow.DropOldest` strictly at admission time even while the actor is running) and a 4-state
+/// atomic scheduling machine (`IDLE -> SCHEDULED -> RUNNING -> RUNNING_DIRTY`).
+///
+/// Invariants:
+/// - one actor never runs concurrently on two workers (strict turn isolation),
+/// - turns run completely outside every lock (one slow actor never stalls peers on other workers),
+/// - `SlotMap` entries are mutated in place via `std.SlotMap.update` (inserted only on spawn,
+///   removed only on stop),
+/// - shared-lock nesting depth is strictly `<= 1` (no two shard, `UserBox`, timer, dead-letter, or
+///   `Cell` locks are ever held together), and
+/// - user `Message.decline` and `on_stop` ALWAYS run strictly outside every lock, with `on_stop`
+///   completing before `cell_finish` wakes `Cell.wait` / `Cell.watch` subscribers.
+namespace actor
+
+/// Maximum shard count accepted by [[Pool.Config]].
+pub const MAX_SHARDS: u64 = 256
+
+/// Configuration for [[Pool]].
+@derive(Copy, Eq, Show)
+pub struct Pool.Config {
+    /// Worker count used by [[Pool.run]] (`1..=64`).
+    pub workers: u64 = 4,
+    /// Number of independent directory shards (`1..=256`).
+    pub shards: u64 = 16,
+    /// Maximum events dispatched to one actor per turn before re-queueing (`>= 1`).
+    pub throughput: u64 = 16,
+    /// Default mailbox settings for newly spawned actors.
+    pub mailbox: MailboxConfig = MailboxConfig {},
+    /// Maximum recent [[DeadLetter]] records retained (`0` keeps only the counter in [[Stats]]).
+    pub dead_letter_capacity: u64 = 64,
+}
+
+priv const POOL_OPEN: u8 = 0
+priv const POOL_DRAINING: u8 = 1
+priv const POOL_ABORTED: u8 = 2
+priv const MAX_RUNNEXT: u32 = 3
+/// Extended `runnext` streak allowed only while this worker's own ready queue is empty and no pool
+/// timer is armed (preserves strict 3-hop fairness whenever any peer is queued).
+priv const MAX_RUNNEXT_IDLE: u32 = 31
+/// Poll sibling ready queues ahead of the home queue every `POOL_STEAL_INTERVAL` home pops so
+/// sibling queues cannot starve when fewer than `workers` threads are actively polling.
+priv const POOL_STEAL_INTERVAL: u32 = 16
+
+@inline
+priv fn opt_ubox_share<M: ?Discard + Storable + std.Portable>(
+    o: Option<Shared<Mutex<UserBox<M>>>>,
+) -> Option<Shared<Mutex<UserBox<M>>>> {
+    match o { .Some(ub) => .Some(ub.share()), .None => .None }
+}
+
+@inline
+priv fn opt_ubox_release<M: ?Discard + Storable + std.Portable + Message>(
+    move o: Option<Shared<Mutex<UserBox<M>>>>,
+) {
+    match move o { .Some(ub) => user_box_release(move ub), .None => {} }
+}
+
+@inline
+priv fn opt_ubox_close<M: ?Discard + Storable + std.Portable>(
+    o: Option<Shared<Mutex<UserBox<M>>>>,
+) {
+    if o is .Some(ub) { user_box_close(ub) }
+}
+
+@inline
+priv fn opt_ubox_close_drain<M: ?Discard + Storable + std.Portable + Message>(
+    move o: Option<Shared<Mutex<UserBox<M>>>>,
+) -> u64 {
+    match move o {
+        .Some(ub) => {
+            let rem = user_box_close_take(ub)
+            let n = rem.len
+            queue_decline(move rem)
+            user_box_release(move ub)
+            n
+        }
+        .None => 0u64
+    }
+}
+
+@inline
+priv fn opt_ubox_pop_batch<M: ?Discard + Storable + std.Portable + Message>(
+    o: Option<Shared<Mutex<UserBox<M>>>>,
+    limit: u64,
+    mut dst: Queue<M>,
+) -> u64 {
+    match o {
+        .Some(ub) => { let (n, _) = user_box_pop_batch(ub, limit, mut dst); n }
+        .None => 0u64
+    }
+}
+
+@inline
+priv fn opt_ubox_pop_one<M: ?Discard + Storable + std.Portable>(
+    o: Option<Shared<Mutex<UserBox<M>>>>,
+) -> Option<M> {
+    match o {
+        .Some(ub) => { let (item, _) = user_box_pop_one(ub); move item }
+        .None => .None
+    }
+}
+
+@inline
+priv fn opt_ubox_is_empty<M: ?Discard + Storable + std.Portable>(
+    o: Option<Shared<Mutex<UserBox<M>>>>,
+) -> bool {
+    match o { .Some(ub) => user_box_is_empty(ub), .None => true }
+}
+
+priv enum SlotBody<S, M> {
+    Idle { state: S, frame: ActorFrame<M> },
+    Running,
+}
+
+priv struct PoolSlot<S, M> {
+    priv id: Id,
+    priv cell: Cell,
+    /// Lazily allocated on first `Address` / external `tell` so `spawn_id` skips an allocation.
+    priv ubox: Option<Shared<Mutex<UserBox<M>>>>,
+    priv drop_oldest: bool,
+    priv body: SlotBody<S, M>,
+    /// Lazily boxed signals arriving while idle or running (8 B inline; drained on turn claim).
+    priv pending_signals: Option<std.Box<std.VecDeque<ControlSignal>>>,
+}
+
+priv struct PoolShard<S, M> {
+    priv slots: std.SlotMap<PoolSlot<S, M>>,
+    /// Internal `Id.raw()` -> `SlotMap.Key.raw()`.
+    priv by_id: Map<u64, u64>,
+    /// Signals arriving for an in-flight [[Pool.spawn_with_address]] `build` closure before its
+    /// slot is inserted (lazily allocated; zero cost for `spawn` / `spawn_id`).
+    priv staging: Option<std.Box<Map<u64, std.VecDeque<ControlSignal>>>>,
+}
+
+priv struct PoolCounters {
+    priv spawned: Atomic<u64>,
+    priv stopped: Atomic<u64>,
+    priv failed: Atomic<u64>,
+    priv messages: Atomic<u64>,
+    priv signals: Atomic<u64>,
+    priv turns: Atomic<u64>,
+    priv dead_letters: Atomic<u64>,
+    priv timers_fired: Atomic<u64>,
+}
+
+priv struct PoolCore<S, M> {
+    priv workers: u64,
+    priv shard_count: u64,
+    /// `shard_count - 1` when `shard_count` is a power of two (`> 1`), else `0`.
+    priv shard_mask: u64,
+    priv throughput: u64,
+    priv default_mailbox: MailboxConfig,
+    priv phase: std.sync.CachePadded<Atomic<u8>>,
+    priv live: std.sync.CachePadded<Atomic<u64>>,
+    priv next_deadline: Atomic<u64>,
+    priv has_timer: Atomic<bool>,
+    priv next_worker: Atomic<u64>,
+    priv shards: Vec<Shared<Mutex<PoolShard<S, M>>>>,
+    /// One ready queue per worker for actor-to-worker cache affinity and low contention; idle
+    /// workers steal from siblings so one slow actor never stalls peers.
+    priv ready: Vec<std.sync.Channel<ControlEvent>>,
+    /// Unbounded spill queue per worker (used only when `ready[i]` exceeds `POOL_READY_RING_CAP`).
+    priv overflow: Vec<std.sync.Channel<ControlEvent>>,
+    priv hub: Shared<PoolWakeHub>,
+    priv timers: Mutex<TimerTable<M>>,
+    priv dead: Mutex<DeadLetterLog>,
+    /// Per-worker cache-padded counters (summed in [[Pool.stats]]) to avoid cross-core bouncing.
+    priv counters: Vec<std.sync.CachePadded<PoolCounters>>,
+}
+
+/// Shareable, must-consume handle to an M:N multiplexed actor pool.
+///
+/// Note: on inline-`fork` schedulers (native `Tasks.Deterministic` and `wasm32`), `Pool.run`
+/// cannot run concurrently with the caller; use pure [[Arbiter]] there instead.
+pub struct Pool<S, M> {
+    priv core: Shared<PoolCore<S, M>>,
+}
+
+@inline
+priv fn pc_add_spawned(p: std.sync.CachePadded<PoolCounters>) { let _ = p.value.spawned.fetch_add(1, .Relaxed) }
+@inline
+priv fn pc_add_dead(p: std.sync.CachePadded<PoolCounters>, n: u64) { let _ = p.value.dead_letters.fetch_add(n, .Relaxed) }
+@inline
+priv fn pc_add_timer(p: std.sync.CachePadded<PoolCounters>) { let _ = p.value.timers_fired.fetch_add(1, .Relaxed) }
+@inline
+priv fn pc_add_stopped(p: std.sync.CachePadded<PoolCounters>, n: u64, failed: bool) {
+    let _ = p.value.stopped.fetch_add(n, .Relaxed)
+    if failed { let _ = p.value.failed.fetch_add(n, .Relaxed) }
+}
+@inline
+priv fn pc_add_turn(p: std.sync.CachePadded<PoolCounters>, msgs: u64, sigs: u64) {
+    let _ = p.value.turns.fetch_add(1, .Relaxed)
+    if msgs > 0 { let _ = p.value.messages.fetch_add(msgs, .Relaxed) }
+    if sigs > 0 { let _ = p.value.signals.fetch_add(sigs, .Relaxed) }
+}
+@inline
+priv fn pc_accum(p: std.sync.CachePadded<PoolCounters>, mut out: Stats) {
+    out.spawned = out.spawned.saturating_add(p.value.spawned.load(.Relaxed))
+    out.stopped = out.stopped.saturating_add(p.value.stopped.load(.Relaxed))
+    out.failed = out.failed.saturating_add(p.value.failed.load(.Relaxed))
+    out.messages = out.messages.saturating_add(p.value.messages.load(.Relaxed))
+    out.signals = out.signals.saturating_add(p.value.signals.load(.Relaxed))
+    out.turns = out.turns.saturating_add(p.value.turns.load(.Relaxed))
+    out.dead_letters = out.dead_letters.saturating_add(p.value.dead_letters.load(.Relaxed))
+    out.timers_fired = out.timers_fired.saturating_add(p.value.timers_fired.load(.Relaxed))
+}
+
+priv fn pool_counters_new() -> PoolCounters {
+    PoolCounters {
+        spawned: Atomic.new<u64>(0),
+        stopped: Atomic.new<u64>(0),
+        failed: Atomic.new<u64>(0),
+        messages: Atomic.new<u64>(0),
+        signals: Atomic.new<u64>(0),
+        turns: Atomic.new<u64>(0),
+        dead_letters: Atomic.new<u64>(0),
+        timers_fired: Atomic.new<u64>(0),
+    }
+}
+
+/// Creates a new [[Pool]], failing `Error.InvalidConfig` if any field is out of range.
+pub fn Pool.new<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    config: Pool.Config = Pool.Config {},
+) -> Pool<S, M> fails { Error } {
+    if config.workers == 0 || config.workers > MAX_WORKERS { fail .InvalidConfig }
+    if config.shards == 0 || config.shards > MAX_SHARDS { fail .InvalidConfig }
+    if config.throughput == 0 { fail .InvalidConfig }
+    validate_mailbox_config(config.mailbox)?
+    let shards = Vec.with_capacity<Shared<Mutex<PoolShard<S, M>>>>(config.shards)
+    for _ in 0..config.shards {
+        shards.push(Shared.new_mutex(PoolShard<S, M> {
+            slots: std.SlotMap.new<PoolSlot<S, M>>(),
+            by_id: Map.new<u64, u64>(),
+            staging: .None,
+        }))
+    }
+    let ready = Vec.with_capacity<std.sync.Channel<ControlEvent>>(config.workers)
+    let overflow = Vec.with_capacity<std.sync.Channel<ControlEvent>>(config.workers)
+    let hub_queues = Vec.with_capacity<std.sync.Sink<ControlEvent>>(config.workers)
+    let hub_overflow = Vec.with_capacity<std.sync.Sink<ControlEvent>>(config.workers)
+    let hub_ov_counts = Vec.with_capacity<std.sync.CachePadded<Atomic<u64>>>(config.workers)
+    let counters = Vec.with_capacity<std.sync.CachePadded<PoolCounters>>(config.workers)
+    for _ in 0..config.workers {
+        let ch = std.sync.Channel.new<ControlEvent>(POOL_READY_RING_CAP)
+        let ov = std.sync.Channel.unbounded<ControlEvent>()
+        hub_queues.push(ch.sink())
+        hub_overflow.push(ov.sink())
+        ready.push(move ch)
+        overflow.push(move ov)
+        hub_ov_counts.push(std.sync.CachePadded.new(Atomic.new<u64>(0)))
+        counters.push(std.sync.CachePadded.new(pool_counters_new()))
+    }
+    let hub = Shared.new(PoolWakeHub {
+        queues: move hub_queues,
+        overflow: move hub_overflow,
+        overflow_counts: move hub_ov_counts,
+        overflow_total: std.sync.CachePadded.new(Atomic.new<u64>(0)),
+        parked_mask: std.sync.CachePadded.new(Atomic.new<u64>(0)),
+        poked_mask: std.sync.CachePadded.new(Atomic.new<u64>(0)),
+    })
+    let shard_mask = if config.shards > 1 && (config.shards & (config.shards - 1)) == 0 {
+        config.shards - 1
+    } else {
+        0u64
+    }
+    let core = PoolCore<S, M> {
+        workers: config.workers,
+        shard_count: config.shards,
+        shard_mask,
+        throughput: config.throughput,
+        default_mailbox: config.mailbox,
+        phase: std.sync.CachePadded.new(Atomic.new<u8>(POOL_OPEN)),
+        live: std.sync.CachePadded.new(Atomic.new<u64>(0)),
+        next_deadline: Atomic.new<u64>(std.u64.MAX),
+        has_timer: Atomic.new<bool>(false),
+        next_worker: Atomic.new<u64>(0),
+        shards: move shards,
+        ready: move ready,
+        overflow: move overflow,
+        hub: move hub,
+        timers: Mutex.new(timer_table_new<M>()),
+        dead: Mutex.new(dead_log_new(config.dead_letter_capacity)),
+        counters: move counters,
+    }
+    Pool<S, M> { core: Shared.new(move core) }
+}
+
+/// Returns another owned handle to the same [[Pool]].
+@inline
+pub fn Pool.share<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+) -> Pool<S, M> {
+    Pool<S, M> { core: p.core.share() }
+}
+
+@inline
+priv fn pool_shard_idx<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    id: Id,
+) -> u64 {
+    let h = std.hash.mix64(id.raw())
+    if core.shard_mask != 0 { h & core.shard_mask } else { h % core.shard_count }
+}
+
+@inline
+priv fn shard_key_of<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    sh: PoolShard<S, M>,
+    id: Id,
+) -> Option<std.SlotMap.Key<PoolSlot<S, M>>> {
+    let .Some(raw) = sh.by_id.get_cloned(id.raw()) else { return .None }
+    std.SlotMap.Key.from_raw<PoolSlot<S, M>>(raw)
+}
+
+priv fn pool_record_dead_n<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    target: Id,
+    reason: DeadLetter.Reason,
+    at_ns: u64,
+    count: u64,
+) {
+    if count == 0 { return }
+    pc_add_dead(core.counters[0], count)
+    core.dead.with { log => dead_log_record_n(mut log, target, reason, at_ns, count) }
+}
+
+priv fn pool_record_dead_batch<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    wid: u64,
+    items: [(Id, u64)],
+    reason: DeadLetter.Reason,
+    at_ns: u64,
+) {
+    if items.len() == 0 { return }
+    let total: u64 = 0
+    for (_, cnt) in items { total = total.saturating_add(cnt) }
+    if total == 0 { return }
+    pc_add_dead(core.counters[wid], total)
+    core.dead.with { log =>
+        for (target, cnt) in items {
+            dead_log_record_n(mut log, target, reason, at_ns, cnt)
+        }
+    }
+}
+
+@inline
+priv fn pool_record_dead<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    target: Id,
+    reason: DeadLetter.Reason,
+    at_ns: u64,
+) {
+    pool_record_dead_n(core, target, reason, at_ns, 1)
+}
+
+@inline
+priv fn pool_sync_timer_hint<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    tbl: TimerTable<M>,
+) -> bool {
+    match timer_table_next(tbl) {
+        .Some(due) => {
+            let had = core.has_timer.load(.Acquire)
+            let prev = core.next_deadline.load(.Acquire)
+            // SeqCst pairs with `parked_mask.fetch_or` + post-park timer recheck in `pool_next_turn`.
+            core.next_deadline.store(due, .SeqCst)
+            core.has_timer.store(true, .SeqCst)
+            !had || due < prev
+        }
+        .None => {
+            core.has_timer.store(false, .SeqCst)
+            core.next_deadline.store(std.u64.MAX, .SeqCst)
+            false
+        }
+    }
+}
+
+@inline
+priv fn pool_close_all_ready<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+) {
+    for i in 0..core.ready.len() { core.ready[i].close(); core.overflow[i].close() }
+}
+
+/// Closes ready/overflow queues only after observing `phase != POOL_OPEN` and THEN `live == 0` in
+/// `SeqCst` order, pairing with `pool_insert_actor_raw`'s `live.fetch_add(1, SeqCst)`-before-
+/// `phase.load(SeqCst)` so a concurrently accepted spawn can never have its queues closed early.
+@inline
+priv fn pool_close_ready_if_drained<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+) {
+    if core.phase.value.load(.SeqCst) != POOL_OPEN && core.live.value.load(.SeqCst) == 0 {
+        pool_close_all_ready(core)
+    }
+}
+
+@inline
+priv fn pool_poke_all_ready<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    shutdown: bool,
+) {
+    Shared.with(core.hub) { h =>
+        for i in 0..h.queues.len() {
+            let ev: ControlEvent = if shutdown { .Shutdown } else { .Tick }
+            pool_wake_hub_push(h, i, ev)
+        }
+    }
+}
+
+@inline
+priv fn pool_poke_one_timer<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    wid: u64,
+) {
+    Shared.with(core.hub) { h =>
+        let pm = h.parked_mask.value.load(.SeqCst)
+        let target = if pm != 0 {
+            let v = pm.trailing_zeros()
+            if v < h.queues.len() { v } else { wid }
+        } else {
+            wid
+        }
+        pool_wake_hub_push(h, target, .Tick)
+    }
+}
+
+@inline
+priv fn pool_try_pop_overflow<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    idx: u64,
+    strict: bool,
+    force: bool,
+) -> Option<ControlEvent> {
+    if !force {
+        let cnt = Shared.with(core.hub) { h =>
+            padded_u64_load(h.overflow_counts[idx], if strict { .SeqCst } else { .Acquire })
+        }
+        if cnt == 0 { return .None }
+    }
+    match core.overflow[idx].try_recv() {
+        .Ok(ev) => {
+            pool_wake_hub_overflow_dec(core.hub, idx)
+            .Some(move ev)
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn pool_wake_sibling_if_backlog<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    wid: u64,
+) {
+    let n = core.ready.len()
+    if n <= 1 { return }
+    let wbit = 1u64 << wid
+    let (has_parked, has_ov) = Shared.with(core.hub) { h =>
+        let hp = (h.parked_mask.value.load(.SeqCst) & (std.u64.MAX ^ wbit)) != 0
+        let ho = hp && h.overflow_total.value.load(.SeqCst) != 0
+        (hp, ho)
+    }
+    if !has_parked { return }
+    // Also poke a parked sibling when a timer is armed so a worker woken by a timer `.Tick` that
+    // instead enters a blocking turn hands off timer-deadline watching to an idle peer.
+    let backlog = has_ov || core.has_timer.load(.SeqCst)
+    if !backlog {
+        for i in 0..n {
+            if core.ready[i].len() > 0 { backlog = true; break }
+        }
+    }
+    if backlog {
+        Shared.with(core.hub) { h => pool_wake_hub_poke_sibling(h, wbit) }
+    }
+}
+
+@inline
+priv fn pool_try_pop_any<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    core: PoolCore<S, M>,
+    wid: u64,
+    strict: bool,
+    mut steal_cursor: u64,
+    prefer_sibling: bool,
+) -> (Option<ControlEvent>, bool, bool) {
+    // Returns (event, all_closed, stole). `ready[idx]` is a lock-free Vyukov ring, so empty probes
+    // take no mutex; `overflow[idx]` is touched only when `overflow_total != 0` (or while closing).
+    let n = core.ready.len()
+    let closing = core.phase.value.load(.Acquire) != POOL_OPEN
+    let has_ov = closing || Shared.with(core.hub) { h =>
+        h.overflow_total.value.load(if strict { .SeqCst } else { .Acquire }) != 0
+    }
+    let sib_n = if n > 1 { n - 1 } else { 0 }
+    let base = if sib_n > 0 { steal_cursor % sib_n } else { 0 }
+    let sib_first = prefer_sibling && sib_n > 0
+    let closed_n: u64 = 0
+    for off in 0..n {
+        let (idx, sib_pos): (u64, u64) = if sib_n == 0 {
+            (wid, 0u64)
+        } else if sib_first {
+            if off < sib_n {
+                let sp = (base + off) % sib_n
+                ((wid + 1 + sp) % n, sp)
+            } else {
+                (wid, 0u64)
+            }
+        } else if off == 0 {
+            (wid, 0u64)
+        } else {
+            let sp = (base + off - 1) % sib_n
+            ((wid + 1 + sp) % n, sp)
+        }
+        let stole = idx != wid
+        match core.ready[idx].try_recv() {
+            .Ok(ev) => {
+                if ev is .Tick {
+                    if stole {
+                        let not_ibit = std.u64.MAX ^ (1u64 << idx)
+                        Shared.with(core.hub) { h =>
+                            let _ = h.poked_mask.value.fetch_and(not_ibit, .SeqCst)
+                        }
+                    }
+                    // Pair every popped `.Tick` directly with an overflow pop (regardless of
+                    // remaining `ready[idx]` length) so sustained spill `.Tick`s cannot starve
+                    // `overflow[idx]`; if overflow is empty, return `.Tick` so a stolen wake
+                    // always invalidates a park scan instead of returning `.None`.
+                    if pool_try_pop_overflow(core, idx, true, closing) is .Some(oev) {
+                        if stole { steal_cursor = (sib_pos + 1) % sib_n }
+                        return (.Some(move oev), false, stole)
+                    }
+                }
+                if stole { steal_cursor = (sib_pos + 1) % sib_n }
+                return (.Some(move ev), false, stole)
+            }
+            .Err(e) => {
+                if e is .Closed { closed_n += 1 }
+            }
+        }
+        if has_ov {
+            if pool_try_pop_overflow(core, idx, strict, closing) is .Some(oev) {
+                if stole { steal_cursor = (sib_pos + 1) % sib_n }
+                return (.Some(move oev), false, stole)
+            }
+        }
+    }
+    (.None, closed_n == n, false)
+}
+
+priv struct PoolInsertReject<S> {
+    priv state: S,
+    priv cell: Cell,
+}
+
+priv fn shard_staging_insert<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut sh: PoolShard<S, M>,
+    raw_id: u64,
+) {
+    match std.mem.take(mut sh.staging) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 { sl[0].insert(raw_id, std.VecDeque.new<ControlSignal>()) }
+            sh.staging = .Some(move b)
+        }
+        .None => {
+            let m = Map.new<u64, std.VecDeque<ControlSignal>>()
+            m.insert(raw_id, std.VecDeque.new<ControlSignal>())
+            sh.staging = .Some(std.Box.new(move m))
+        }
+    }
+}
+
+priv fn shard_staging_take<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut sh: PoolShard<S, M>,
+    raw_id: u64,
+) -> Option<std.VecDeque<ControlSignal>> {
+    match std.mem.take(mut sh.staging) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            let got: Option<std.VecDeque<ControlSignal>> = if sl.len() > 0 { sl[0].remove(raw_id) } else { .None }
+            let empty = sl.len() == 0 || sl[0].len() == 0
+            if !empty { sh.staging = .Some(move b) }
+            got
+        }
+        .None => .None
+    }
+}
+
+priv fn shard_staging_push<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut sh: PoolShard<S, M>,
+    raw_id: u64,
+    move sig: ControlSignal,
+) {
+    if sh.staging is .None { return }
+    match std.mem.take(mut sh.staging) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 {
+                if sl[0].remove(raw_id) is .Some(dq) {
+                    dq.push_back(move sig)
+                    sl[0].insert(raw_id, move dq)
+                }
+            }
+            sh.staging = .Some(move b)
+        }
+        .None => {}
+    }
+}
+
+priv fn pool_stage_spawn<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    id: Id,
+) -> bool {
+    Shared.with(p.core) { core =>
+        let si = pool_shard_idx(core, id)
+        Shared.with_mutex(core.shards[si]) { sh =>
+            if core.phase.value.load(.Acquire) != POOL_OPEN { return false }
+            shard_staging_insert(mut sh, id.raw())
+            true
+        }
+    }
+}
+
+priv fn pool_insert_actor_raw<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    id: Id,
+    mb: MailboxConfig,
+    move cell: Cell,
+    move ubox: Option<Shared<Mutex<UserBox<M>>>>,
+    move state: S,
+    staged: bool,
+) -> Result<(), PoolInsertReject<S>> {
+    let slot_hold: Option<PoolSlot<S, M>> = .Some(PoolSlot<S, M> {
+        id,
+        cell: move cell,
+        ubox: move ubox,
+        drop_oldest: mb.overflow is .DropOldest,
+        body: .Idle { state: move state, frame: frame_new<M>(id, mb, .Global) },
+        pending_signals: .None,
+    })
+    let check_close = Shared.with(p.core) { core =>
+        let si = pool_shard_idx(core, id)
+        let ci = si % core.workers
+        Shared.with_mutex(core.shards[si]) { sh =>
+            let pre_sigs: Option<std.VecDeque<ControlSignal>> = if staged {
+                shard_staging_take(mut sh, id.raw())
+            } else {
+                .None
+            }
+            if core.phase.value.load(.Acquire) != POOL_OPEN { return false }
+            // Dekker order: publish `live += 1` (SeqCst) BEFORE checking `phase` (SeqCst) while
+            // holding `shards[si]`, so a worker seeing `phase != POOL_OPEN` and `live == 0` can
+            // never close ready queues or exit ahead of an accepted spawn (and if it sees
+            // `live > 0`, its shard scan blocks on `shards[si]` until the slot is visible).
+            let _ = core.live.value.fetch_add(1, .SeqCst)
+            if core.phase.value.load(.SeqCst) != POOL_OPEN {
+                let prev = core.live.value.fetch_sub(1, .SeqCst)
+                return prev == 1
+            }
+            let .Some(slot) = std.mem.take(mut slot_hold) else {
+                let prev = core.live.value.fetch_sub(1, .SeqCst)
+                return prev == 1
+            }
+            if pre_sigs is .Some(dq) && !dq.is_empty() {
+                slot.pending_signals = .Some(std.Box.new(move dq))
+            }
+            let k = sh.slots.insert(move slot)
+            sh.by_id.insert(id.raw(), k.raw())
+            pc_add_spawned(core.counters[ci])
+            false
+        }
+    }
+    if check_close {
+        Shared.with(p.core) { core => pool_close_ready_if_drained(core) }
+    }
+    match move slot_hold {
+        .None => {
+            Shared.with(p.core) { core =>
+                let home = (id.raw() % core.workers).to_u32()
+                pool_wake_hub_send(core.hub, home, .Wake { target: id })
+            }
+            .Ok(())
+        }
+        .Some(slot) => {
+            let PoolSlot { cell: sc, ubox: su, body, .. } = move slot
+            if !sc.is_closed() { cell_mark_closing_quiet(sc) }
+            let rem_n = opt_ubox_close_drain(move su)
+            if rem_n > 0 { cell_release_slots(sc, rem_n) }
+            match move body {
+                .Idle { state: st, frame } => {
+                    let _ = frame_close(move frame)
+                    .Err(PoolInsertReject { state: move st, cell: move sc })
+                }
+                .Running => {
+                    cell_finish(sc, .Shutdown)
+                    Cell.release(move sc)
+                    .Ok(())
+                }
+            }
+        }
+    }
+}
+
+priv fn pool_insert_actor<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    id: Id,
+    mb: MailboxConfig,
+    move cell: Cell,
+    move ubox: Option<Shared<Mutex<UserBox<M>>>>,
+    move state: S,
+) -> Result<(), SpawnError<S>> {
+    match move pool_insert_actor_raw(p, id, mb, move cell, move ubox, move state, false) {
+        .Ok(_) => .Ok(())
+        .Err(rej) => {
+            let PoolInsertReject { state: st, cell: sc } = move rej
+            cell_finish(sc, .Shutdown)
+            Cell.release(move sc)
+            .Err(SpawnError { error: .Closed, state: move st })
+        }
+    }
+}
+
+priv fn pool_make_cell<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    mailbox: Option<MailboxConfig>,
+    disconnect: Disconnect,
+) -> Result<(Id, MailboxConfig, Cell), Error> {
+    let (mb, is_open, workers, hub) = Shared.with(p.core) { core =>
+        (mailbox ?? core.default_mailbox, core.phase.value.load(.Acquire) == POOL_OPEN, core.workers, core.hub.share())
+    }
+    if mb.capacity is .Some(0) {
+        pool_wake_hub_release(move hub)
+        return .Err(.InvalidConfig)
+    }
+    if !is_open {
+        pool_wake_hub_release(move hub)
+        return .Err(.Closed)
+    }
+    let id = next_global_id()
+    let home = (id.raw() % workers).to_u32()
+    let cell = cell_new_ctrl(id, mb, disconnect, WAKE_COALESCED, .Hub { home, hub: move hub }, SCHED_SCHEDULED)
+    .Ok((id, mb, move cell))
+}
+
+/// Spawns an actor into `p` and returns its `Copy` [[Id]] (ideal for spawning 100,000+ actors
+/// without holding 100,000 linear [[Address]] handles).
+pub fn Pool.spawn_id<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    move state: S,
+    mailbox: Option<MailboxConfig> = .None,
+    disconnect: Disconnect = .KeepAlive,
+) -> Result<Id, SpawnError<S>> {
+    let prep = match move pool_make_cell(p, mailbox, disconnect) {
+        .Ok(tuple) => move tuple
+        .Err(error) => return .Err(SpawnError { error, state: move state })
+    }
+    let (id, mb, cell) = move prep
+    // `DropOldest` allocates its authoritative `UserBox` eagerly so `Context.notify` always shares
+    // one queue and lock with external sends (default `Reject` stays zero-alloc until first send).
+    let ubox: Option<Shared<Mutex<UserBox<M>>>> = if mb.overflow is .DropOldest {
+        .Some(user_box_new<M>(mb))
+    } else {
+        .None
+    }
+    match move pool_insert_actor(p, id, mb, move cell, move ubox, move state) {
+        .Ok(_) => .Ok(id)
+        .Err(e) => .Err(move e)
+    }
+}
+
+/// Spawns an actor into `p` and returns a strong [[Address]].
+pub fn Pool.spawn<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    move state: S,
+    mailbox: Option<MailboxConfig> = .None,
+    disconnect: Disconnect = .KeepAlive,
+) -> Result<Address<M>, SpawnError<S>> {
+    let prep = match move pool_make_cell(p, mailbox, disconnect) {
+        .Ok(tuple) => move tuple
+        .Err(error) => return .Err(SpawnError { error, state: move state })
+    }
+    let (id, mb, cell) = move prep
+    let ubox = user_box_new<M>(mb)
+    let addr = address_new_box(ubox.share(), cell.share())
+    match move pool_insert_actor(p, id, mb, move cell, .Some(move ubox), move state) {
+        .Ok(_) => .Ok(move addr)
+        .Err(e) => {
+            Address.release(move addr)
+            .Err(move e)
+        }
+    }
+}
+
+/// Spawns a pure [[Actor]] whose constructor receives its own [[Address]] before the first turn.
+/// Validates `mailbox` and pool openness **before** invoking `build`; if `p` shuts down
+/// concurrently while `build` runs, disposes the constructed state via `Actor.stopped` with
+/// `ExitReason.Shutdown`. (Call `self_addr.downgrade()` and release `self_addr` inside `build`
+/// when using `Disconnect.Stop`.)
+@inline
+pub fn Pool.spawn_with_address<A: ?Discard + Storable + std.Portable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<A, M>,
+    build: (move Address<M>) -> A,
+    mailbox: Option<MailboxConfig> = .None,
+    disconnect: Disconnect = .KeepAlive,
+) -> Address<M> fails { Error } {
+    let prep = match move pool_make_cell(p, mailbox, disconnect) {
+        .Ok(tuple) => move tuple
+        .Err(error) => fail error
+    }
+    let (id, mb, cell) = move prep
+    if !pool_stage_spawn(p, id) {
+        cell_finish(cell, .Shutdown)
+        Cell.release(move cell)
+        fail .Closed
+    }
+    let ubox = user_box_new<M>(mb)
+    let self_addr = address_new_box(ubox.share(), cell.share())
+    let ret_addr = self_addr.share()
+    let state = build(move self_addr)
+    match move pool_insert_actor_raw(p, id, mb, move cell, .Some(move ubox), move state, true) {
+        .Ok(_) => move ret_addr
+        .Err(rej) => {
+            let PoolInsertReject { state: st, cell: sc } = move rej
+            Address.release(move ret_addr)
+            // Run `Actor.stopped` strictly before `cell_finish` wakes any `wait`/`watch` registered
+            // inside `build`.
+            Actor.stopped(move st, .Shutdown)
+            cell_finish(sc, .Shutdown)
+            Cell.release(move sc)
+            fail .Closed
+        }
+    }
+}
+
+priv fn pool_lookup_handles<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    core: PoolCore<S, M>,
+    id: Id,
+) -> Option<(Cell, Shared<Mutex<UserBox<M>>>)> {
+    let si = pool_shard_idx(core, id)
+    Shared.with_mutex(core.shards[si]) { sh =>
+        let .Some(k) = shard_key_of(sh, id) else {
+            return Option<(Cell, Shared<Mutex<UserBox<M>>>)>.None
+        }
+        let fast: Option<(Cell, Option<Shared<Mutex<UserBox<M>>>>)> = match sh.slots.get_view(k) {
+            .Some(slot) => {
+                if slot.ubox is .None && slot.cell.is_closed() {
+                    .None
+                } else {
+                    .Some((slot.cell.share(), opt_ubox_share(slot.ubox)))
+                }
+            }
+            .None => .None
+        }
+        let .Some(pair) = fast else {
+            return Option<(Cell, Shared<Mutex<UserBox<M>>>)>.None
+        }
+        let (cell, ub_opt) = move pair
+        match move ub_opt {
+            .Some(ub) => Option<(Cell, Shared<Mutex<UserBox<M>>>)>.Some((move cell, move ub))
+            .None => {
+                let cap = cell_capacity(cell)
+                let cfg = MailboxConfig { capacity: if cap == 0 { .None } else { .Some(cap) } }
+                let fresh = user_box_new<M>(cfg)
+                let ret = fresh.share()
+                let hold: Option<Shared<Mutex<UserBox<M>>>> = .Some(move fresh)
+                let _ = (try sh.slots.update(k) { slot =>
+                    if slot.ubox is .None {
+                        std.mem.swap(mut slot.ubox, mut hold)
+                    }
+                }).is_ok()
+                opt_ubox_release(move hold)
+                Option<(Cell, Shared<Mutex<UserBox<M>>>)>.Some((move cell, move ret))
+            }
+        }
+    }
+}
+
+@inline
+priv fn pool_peek_ubox<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    id: Id,
+    k: std.SlotMap.Key<PoolSlot<S, M>>,
+) -> Option<Shared<Mutex<UserBox<M>>>> {
+    Shared.with(p.core) { core =>
+        let si = pool_shard_idx(core, id)
+        Shared.with_mutex(core.shards[si]) { sh =>
+            match sh.slots.get_view(k) {
+                .Some(slot) => opt_ubox_share(slot.ubox)
+                .None => .None
+            }
+        }
+    }
+}
+
+/// Returns a shared [[Cell]] for `id` if still present in `p`.
+pub fn Pool.cell<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    id: Id,
+) -> Option<Cell> {
+    Shared.with(p.core) { core =>
+        let si = pool_shard_idx(core, id)
+        Shared.with_mutex(core.shards[si]) { sh =>
+            let .Some(k) = shard_key_of(sh, id) else { return Option<Cell>.None }
+            match sh.slots.get_view(k) {
+                .Some(slot) => Option<Cell>.Some(slot.cell.share())
+                .None => Option<Cell>.None
+            }
+        }
+    }
+}
+
+/// Returns a new strong [[Address]] for `id`, atomically linearized against `shutdown()` and
+/// `Disconnect.Stop` (returns `.None` if closing, disconnected, or unknown).
+pub fn Pool.address<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    id: Id,
+) -> Option<Address<M>> {
+    let pair_opt = Shared.with(p.core) { core => pool_lookup_handles(core, id) }
+    match move pair_opt {
+        .Some(pair) => {
+            let (cell, ubox) = move pair
+            address_try_new_box(move ubox, move cell)
+        }
+        .None => .None
+    }
+}
+
+priv fn pool_admit_id_ext<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    target: Id,
+    move msg: M,
+    now_ns: u64,
+    try_runnext: bool,
+) -> (AdmitResult<M>, bool) {
+    let pair_opt = Shared.with(p.core) { core => pool_lookup_handles(core, target) }
+    let .Some(pair) = pair_opt else {
+        Shared.with(p.core) { core => pool_record_dead(core, target, .Stopped, now_ns) }
+        return (.Err(.Closed { item: move msg }), false)
+    }
+    let (cell, ubox) = move pair
+    let (res, rn) = cell_box_admit_ext(cell, ubox, move msg, try_runnext)
+    user_box_release(move ubox)
+    Cell.release(move cell)
+    let out: AdmitResult<M> = match move res {
+        .Queued => .Queued
+        .DroppedOldest => {
+            Shared.with(p.core) { core => pool_record_dead(core, target, .DroppedOldest, now_ns) }
+            .DroppedOldest
+        }
+        .DroppedNewest => {
+            Shared.with(p.core) { core => pool_record_dead(core, target, .DroppedNewest, now_ns) }
+            .DroppedNewest
+        }
+        .Err(e) => {
+            let why: DeadLetter.Reason = if e.kind() is .Full { .Full } else { .Stopped }
+            Shared.with(p.core) { core => pool_record_dead(core, target, why, now_ns) }
+            .Err(move e)
+        }
+    }
+    (move out, rn)
+}
+
+@inline
+priv fn pool_admit_id<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    target: Id,
+    move msg: M,
+    now_ns: u64,
+) -> AdmitResult<M> {
+    let (res, _) = pool_admit_id_ext(p, target, move msg, now_ns, false)
+    res
+}
+
+/// Sends `msg` **without blocking** to `target` by `Copy` [[Id]], applying its [[Overflow]] policy.
+pub fn Pool.tell<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    target: Id,
+    move msg: M,
+) -> Result<(), SendError<M>> {
+    admit_to_result(pool_admit_id(p, target, move msg, 0))
+}
+
+/// Sends `msg` to `target` by `Copy` [[Id]], waiting up to `timeout` on `Overflow.Reject`.
+/// Requires `std.sys.Clock` so pure [[Actor]] handlers cannot park a pool worker.
+pub fn Pool.tell_within<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    target: Id,
+    move msg: M,
+    timeout: std.time.Duration,
+) -> Result<(), SendError<M>> needs { std.sys.Clock } {
+    let budget_ns = duration_clamp_ns(timeout)
+    let start_ns = std.sys.Clock.now()
+    let pair_opt = Shared.with(p.core) { core => pool_lookup_handles(core, target) }
+    let .Some(pair) = pair_opt else {
+        Shared.with(p.core) { core => pool_record_dead(core, target, .Stopped, start_ns) }
+        return .Err(.Closed { item: move msg })
+    }
+    let (cell, ubox) = move pair
+    let res = cell_box_admit_within_ns(cell, ubox, move msg, start_ns, budget_ns)
+    user_box_release(move ubox)
+    Cell.release(move cell)
+    match move res {
+        .Queued => .Ok(())
+        .DroppedOldest => {
+            Shared.with(p.core) { core => pool_record_dead(core, target, .DroppedOldest, 0) }
+            .Ok(())
+        }
+        .DroppedNewest => {
+            Shared.with(p.core) { core => pool_record_dead(core, target, .DroppedNewest, 0) }
+            .Ok(())
+        }
+        .Err(e) => {
+            if e.kind() is .Closed {
+                Shared.with(p.core) { core => pool_record_dead(core, target, .Stopped, 0) }
+            }
+            .Err(move e)
+        }
+    }
+}
+
+/// Sends a graceful, vetoable stop request to `target`.
+pub fn Pool.stop<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    target: Id,
+) {
+    match move p.cell(target) {
+        .Some(c) => { c.stop(); Cell.release(move c) }
+        .None => {}
+    }
+}
+
+/// Irreversibly closes admission on `target`, draining accepted messages to `ExitReason.Shutdown`.
+pub fn Pool.shutdown_actor<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    target: Id,
+) {
+    match move p.cell(target) {
+        .Some(c) => { c.shutdown(); Cell.release(move c) }
+        .None => {}
+    }
+}
+
+/// Immediately kills `target` without draining queued user messages.
+pub fn Pool.kill<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    target: Id,
+) {
+    match move p.cell(target) {
+        .Some(c) => { c.kill(); Cell.release(move c) }
+        .None => {}
+    }
+}
+
+/// Number of currently live actors across all shards (lock-free).
+@inline
+pub fn Pool.len<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(p: Pool<S, M>) -> u64 {
+    Shared.with(p.core) { core => core.live.value.load(.Acquire) }
+}
+
+/// Whether no live actors remain.
+@inline
+pub fn Pool.is_empty<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(p: Pool<S, M>) -> bool {
+    p.len() == 0
+}
+
+/// Configured worker count.
+@inline
+pub fn Pool.workers<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(p: Pool<S, M>) -> u64 {
+    Shared.with(p.core) { core => core.workers }
+}
+
+/// Snapshot of pool-wide counters.
+pub fn Pool.stats<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(p: Pool<S, M>) -> Stats {
+    Shared.with(p.core) { core =>
+        let out = Stats {}
+        for i in 0..core.counters.len() {
+            pc_accum(core.counters[i], mut out)
+        }
+        out
+    }
+}
+
+/// Snapshot of recent [[DeadLetter]] records (oldest first). Returned admission errors (`.Full` /
+/// `.Stopped`) are recorded before `Message.decline`; `DropOldest` and `DropNewest` evictions are
+/// declined inside `UserBox` admission and recorded immediately afterward.
+pub fn Pool.dead_letters<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+) -> Vec<DeadLetter> {
+    Shared.with(p.core) { core => core.dead.with { log => dead_log_snapshot(log) } }
+}
+
+/// Initiates graceful shutdown: rejects new spawns, irreversibly closes admission on every live
+/// actor, and drains all already-accepted messages before workers exit (idempotent).
+pub fn Pool.shutdown<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+) {
+    Shared.with(p.core) { core =>
+        let (_, won) = core.phase.value.compare_exchange(POOL_OPEN, POOL_DRAINING, .SeqCst, .Acquire)
+        if !won { return }
+        pool_poke_all_ready(core, true)
+        for si in 0..core.shard_count {
+            let batch: Vec<Cell> = Shared.with_mutex(core.shards[si]) { sh =>
+                if sh.slots.is_empty() { return Vec.new<Cell>() }
+                let out = Vec.new<Cell>()
+                for slot in sh.slots.values_view() {
+                    let has_w = Shared.with(slot.cell.core) { cc =>
+                        let _ = cell_core_mark_closing(cc)
+                        cc.has_room_waiter.load(.SeqCst)
+                    }
+                    if has_w { out.push(slot.cell.share()) }
+                }
+                out
+            }
+            for c in move batch {
+                cell_mark_closing_quiet(c)
+                Cell.release(move c)
+            }
+        }
+        if core.live.value.load(.SeqCst) == 0 {
+            pool_close_all_ready(core)
+        } else {
+            pool_poke_all_ready(core, true)
+        }
+    }
+}
+
+/// Immediately aborts the pool, killing every live actor without draining queued user messages
+/// (idempotent). Running workers stop all remaining idle actors before returning.
+pub fn Pool.abort<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+) {
+    Shared.with(p.core) { core =>
+        let prev = core.phase.value.swap(POOL_ABORTED, .SeqCst)
+        if prev == POOL_ABORTED { return }
+        for si in 0..core.shard_count {
+            let batch: Vec<(Cell, Option<Shared<Mutex<UserBox<M>>>>)> = Shared.with_mutex(core.shards[si]) { sh =>
+                let out = Vec.with_capacity<(Cell, Option<Shared<Mutex<UserBox<M>>>>)>(sh.slots.len())
+                for slot in sh.slots.values_view() {
+                    out.push((slot.cell.share(), opt_ubox_share(slot.ubox)))
+                }
+                out
+            }
+            for pair in move batch {
+                let (c, ub) = move pair
+                c.kill()
+                opt_ubox_close(ub)
+                opt_ubox_release(move ub)
+                Cell.release(move c)
+            }
+        }
+        pool_close_all_ready(core)
+    }
+}
+
+priv fn pool_deliver_signal<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    core: PoolCore<S, M>,
+    target: Id,
+    move sig: ControlSignal,
+    wake: bool,
+) -> Option<Cell> {
+    let closes = sig is .Shutdown || sig is .Disconnect || sig is .Kill
+    let si = pool_shard_idx(core, target)
+    let sig_hold: Option<ControlSignal> = .Some(move sig)
+    let (cell_out, close_box): (Option<Cell>, Option<Shared<Mutex<UserBox<M>>>>) =
+        Shared.with_mutex(core.shards[si]) { sh =>
+            let .Some(k) = shard_key_of(sh, target) else {
+                if std.mem.take(mut sig_hold) is .Some(s) {
+                    shard_staging_push(mut sh, target.raw(), move s)
+                }
+                return (Option<Cell>.None, Option<Shared<Mutex<UserBox<M>>>>.None)
+            }
+            let handles: Option<(Cell, Option<Shared<Mutex<UserBox<M>>>>)> = match sh.slots.get_view(k) {
+                .Some(slot) => {
+                    let b: Option<Shared<Mutex<UserBox<M>>>> = if closes { opt_ubox_share(slot.ubox) } else { .None }
+                    .Some((slot.cell.share(), move b))
+                }
+                .None => .None
+            }
+            let .Some(pair) = handles else {
+                return (Option<Cell>.None, Option<Shared<Mutex<UserBox<M>>>>.None)
+            }
+            let _ = (try sh.slots.update(k) { slot =>
+                if std.mem.take(mut sig_hold) is .Some(s) {
+                    sig_queue_push(mut slot.pending_signals, move s)
+                }
+            }).is_ok()
+            let (c, b) = move pair
+            (Option<Cell>.Some(move c), move b)
+        }
+    match move close_box {
+        .Some(ub) => { user_box_close(ub); user_box_release(move ub) }
+        .None => {}
+    }
+    if wake {
+        match move cell_out {
+            .Some(c) => { cell_notify_wake(c); Cell.release(move c) }
+            .None => {}
+        }
+        return .None
+    }
+    cell_out
+}
+
+/// Queues a `RetireTimer` signal so `pool_attach_signals` removes a fired `OnceMessage` timer ID
+/// from `owner`'s `ActorFrame.timers` on its next turn claim. Returns `0` if absent, `1` if idle
+/// and already removed/cancelled, or `2` to proceed with delivery.
+priv fn pool_retire_once_timer<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    core: PoolCore<S, M>,
+    owner: Id,
+    id: TimerId,
+) -> u8 {
+    let si = pool_shard_idx(core, owner)
+    Shared.with_mutex(core.shards[si]) { sh =>
+        let .Some(k) = shard_key_of(sh, owner) else { return 0u8 }
+        let code: u8 = 0u8
+        let _ = (try sh.slots.update(k) { slot =>
+            let keep = match slot.body {
+                .Idle { frame, .. } => frame_timer_contains(frame, id.raw())
+                .Running => true
+            }
+            if keep {
+                sig_queue_push(mut slot.pending_signals, .RetireTimer { id })
+                code = 2u8
+            } else {
+                code = 1u8
+            }
+        }).is_ok()
+        code
+    }
+}
+
+priv fn pool_fire_timers<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    core: PoolCore<S, M>,
+    now_ns: u64,
+) {
+    if !core.has_timer.load(.Acquire) { return }
+    if core.next_deadline.load(.Acquire) > now_ns { return }
+    let due_batch: Vec<FiredTimer<M>> = core.timers.with { tbl =>
+        let out = Vec.new<FiredTimer<M>>()
+        for _ in 0..256 {
+            match move timer_table_pop_due(mut tbl, now_ns) {
+                .Some(ft) => out.push(move ft)
+                .None => break
+            }
+        }
+        let _ = pool_sync_timer_hint(core, tbl)
+        out
+    }
+    for ft in move due_batch {
+        let FiredTimer { id, owner, kind } = move ft
+        match move kind {
+            .OnceMessage { msg } => {
+                let rcode = pool_retire_once_timer(core, owner, id)
+                if rcode == 0u8 {
+                    pool_record_dead(core, owner, .Stopped, now_ns)
+                    Message.decline(move msg)
+                    continue
+                }
+                if rcode == 1u8 {
+                    Message.decline(move msg)
+                    continue
+                }
+                match move pool_lookup_handles(core, owner) {
+                    .None => {
+                        pool_record_dead(core, owner, .Stopped, now_ns)
+                        Message.decline(move msg)
+                    }
+                    .Some(pair) => {
+                        let (c, ub) = move pair
+                        match move cell_box_admit(c, ub, move msg) {
+                            .Queued => pc_add_timer(core.counters[0])
+                            .DroppedOldest => {
+                                pc_add_timer(core.counters[0])
+                                pool_record_dead(core, owner, .DroppedOldest, now_ns)
+                            }
+                            .DroppedNewest => {
+                                pool_record_dead(core, owner, .DroppedNewest, now_ns)
+                                cell_notify_wake(c)
+                            }
+                            .Err(err) => {
+                                let why: DeadLetter.Reason = if err.kind() is .Full { .Full } else { .Stopped }
+                                // Record returned admission errors (`.Full`/`.Stopped`) before
+                                // `decline`; `DropOldest`/`DropNewest` are declined inside
+                                // `cell_box_admit` and recorded immediately after it returns.
+                                pool_record_dead(core, owner, why, now_ns)
+                                Message.decline(SendError.into_inner(move err))
+                                cell_notify_wake(c)
+                            }
+                        }
+                        user_box_release(move ub)
+                        Cell.release(move c)
+                    }
+                }
+            }
+            .OnceTick { tag } => {
+                pc_add_timer(core.counters[0])
+                match move pool_deliver_signal(core, owner, .TimerTick { id, tag, repeating: false }, true) {
+                    .Some(c) => Cell.release(move c)
+                    .None => {}
+                }
+            }
+            .IntervalTick { tag, .. } => {
+                pc_add_timer(core.counters[0])
+                match move pool_deliver_signal(core, owner, .TimerTick { id, tag, repeating: true }, true) {
+                    .Some(c) => Cell.release(move c)
+                    .None => {}
+                }
+            }
+            .ReceiveTimeout { gen } => {
+                pc_add_timer(core.counters[0])
+                match move pool_deliver_signal(core, owner, .RecvTimeout { id, gen }, true) {
+                    .Some(c) => Cell.release(move c)
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv struct ClaimedTurn<S, M> {
+    priv id: Id,
+    priv slot_key: std.SlotMap.Key<PoolSlot<S, M>>,
+    priv cell: Cell,
+    priv ubox: Option<Shared<Mutex<UserBox<M>>>>,
+    priv drop_oldest: bool,
+    priv state: S,
+    priv frame: ActorFrame<M>,
+}
+
+priv fn shard_claim_key_locked<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    mut sh: PoolShard<S, M>,
+    k: std.SlotMap.Key<PoolSlot<S, M>>,
+) -> (Option<ClaimedTurn<S, M>>, Option<std.Box<std.VecDeque<ControlSignal>>>) {
+    let meta: Option<(Id, Cell, Option<Shared<Mutex<UserBox<M>>>>, bool)> = match sh.slots.get_view(k) {
+        .Some(slot) => {
+            if slot.body is .Idle && cell_try_begin_turn(slot.cell) {
+                .Some((slot.id, slot.cell.share(), opt_ubox_share(slot.ubox), slot.drop_oldest))
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    let .Some(tuple) = meta else {
+        return (.None, .None)
+    }
+    let (id, cell, ubox, drop_oldest) = move tuple
+    let body_out: SlotBody<S, M> = .Running
+    let sig_out: Option<std.Box<std.VecDeque<ControlSignal>>> = .None
+    let _ = (try sh.slots.update(k) { slot =>
+        std.mem.swap(mut slot.body, mut body_out)
+        if slot.pending_signals is .Some {
+            sig_out = std.mem.take(mut slot.pending_signals)
+        }
+    }).is_ok()
+    match move body_out {
+        .Idle { state, frame } => (
+            .Some(ClaimedTurn<S, M> {
+                id, slot_key: k, cell: move cell, ubox: move ubox, drop_oldest,
+                state: move state, frame: move frame,
+            }),
+            sig_out,
+        )
+        .Running => {
+            opt_ubox_release(move ubox)
+            Cell.release(move cell)
+            (.None, sig_out)
+        }
+    }
+}
+
+@inline
+priv fn pool_attach_signals<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    mut ct: ClaimedTurn<S, M>,
+    mut sigs: Option<std.Box<std.VecDeque<ControlSignal>>>,
+) {
+    if sigs is .None { return }
+    let close_ub = false
+    while sig_queue_pop(mut sigs) is .Some(s) {
+        if s is .RetireTimer { id } {
+            let _ = frame_timer_remove(mut ct.frame, id.raw())
+            continue
+        }
+        if s is .Shutdown || s is .Disconnect || s is .Kill { close_ub = true }
+        mailbox_push_signal(mut ct.frame.mailbox, move s)
+    }
+    if close_ub { opt_ubox_close(ct.ubox) }
+}
+
+priv fn pool_try_claim<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    core: PoolCore<S, M>,
+    target: Id,
+) -> Option<ClaimedTurn<S, M>> {
+    let si = pool_shard_idx(core, target)
+    let (claimed, sigs) = Shared.with_mutex(core.shards[si]) { sh =>
+        let .Some(k) = shard_key_of(sh, target) else {
+            return (Option<ClaimedTurn<S, M>>.None, Option<std.Box<std.VecDeque<ControlSignal>>>.None)
+        }
+        shard_claim_key_locked(mut sh, k)
+    }
+    match move claimed {
+        .Some(ct) => {
+            pool_attach_signals(mut ct, mut sigs)
+            .Some(move ct)
+        }
+        .None => .None
+    }
+}
+
+/// Single-shard-lock `tell_local` fast path when the target is idle with `queued == 0`: reserves
+/// `queued: 0 -> 1`, claims `sched: IDLE -> RUNNING`, and delivers `msg` straight into the claimed
+/// `frame.mailbox.user` (strict FIFO since `queued` was `0`, zero `UserBox` lock, zero extra
+/// `share`/`release` pair). Returns `Err(msg)` unchanged if any precondition misses.
+priv fn pool_try_direct_runnext<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    target: Id,
+    move msg: M,
+) -> Result<ClaimedTurn<S, M>, M> {
+    let (claimed, sigs, rollback_cell) = Shared.with(p.core) { core =>
+        let si = pool_shard_idx(core, target)
+        Shared.with_mutex(core.shards[si]) { sh =>
+            let .Some(k) = shard_key_of(sh, target) else {
+                return (Option<ClaimedTurn<S, M>>.None, Option<std.Box<std.VecDeque<ControlSignal>>>.None, Option<Cell>.None)
+            }
+            let (meta, rb): (Option<(Id, Cell, Option<Shared<Mutex<UserBox<M>>>>)>, Option<Cell>) = match sh.slots.get_view(k) {
+                .Some(slot) => {
+                    let open_idle = match slot.body {
+                        .Idle { frame, .. } => !frame.mailbox.closed && frame.drain_mode == DRAIN_NONE
+                        .Running => false
+                    }
+                    if open_idle && !slot.drop_oldest {
+                        let rc = cell_try_claim_empty_send(slot.cell)
+                        if rc == 1u8 {
+                            (.Some((slot.id, slot.cell.share(), opt_ubox_share(slot.ubox))), .None)
+                        } else if rc == 2u8 {
+                            (.None, .Some(slot.cell.share()))
+                        } else {
+                            (.None, .None)
+                        }
+                    } else {
+                        (.None, .None)
+                    }
+                }
+                .None => (.None, .None)
+            }
+            let .Some(tuple) = meta else {
+                return (Option<ClaimedTurn<S, M>>.None, Option<std.Box<std.VecDeque<ControlSignal>>>.None, move rb)
+            }
+            let (id, cell, ubox) = move tuple
+            let body_out: SlotBody<S, M> = .Running
+            let sig_out: Option<std.Box<std.VecDeque<ControlSignal>>> = .None
+            let _ = (try sh.slots.update(k) { slot =>
+                std.mem.swap(mut slot.body, mut body_out)
+                if slot.pending_signals is .Some {
+                    sig_out = std.mem.take(mut slot.pending_signals)
+                }
+            }).is_ok()
+            match move body_out {
+                .Idle { state, frame } => (
+                    .Some(ClaimedTurn<S, M> {
+                        id, slot_key: k, cell: move cell, ubox: move ubox, drop_oldest: false,
+                        state: move state, frame: move frame,
+                    }),
+                    sig_out,
+                    move rb,
+                )
+                .Running => {
+                    opt_ubox_release(move ubox)
+                    Cell.release(move cell)
+                    (.None, sig_out, move rb)
+                }
+            }
+        }
+    }
+    match move rollback_cell {
+        .Some(rc) => { cell_release_slots(rc, 1); Cell.release(move rc) }
+        .None => {}
+    }
+    match move claimed {
+        .Some(ct) => {
+            let hint = ct.frame.mailbox.capacity ?? 0
+            queue_push_back_hint(mut ct.frame.mailbox.user, move msg, hint)
+            pool_attach_signals(mut ct, mut sigs)
+            .Ok(move ct)
+        }
+        .None => .Err(move msg)
+    }
+}
+
+priv struct PoolTurnWork<S, M> {
+    priv ct: ClaimedTurn<S, M>,
+    priv budget: u64,
+    priv now_ns: u64,
+}
+
+priv enum PoolWork<S, M> {
+    Turn(PoolTurnWork<S, M>),
+    Reap(u64),
+    Exit,
+}
+
+priv struct ShardBusy<S, M> {
+    priv ct: ClaimedTurn<S, M>,
+    priv sigs: Option<std.Box<std.VecDeque<ControlSignal>>>,
+}
+
+priv enum ShardReap<S, M> {
+    Empty,
+    Batch,
+    Busy(ShardBusy<S, M>),
+}
+
+/// Reusable per-worker scratch buffers for [[pool_reap_idle_batch]] (allocated once on first reap).
+priv struct PoolReapScratch<S, M> {
+    priv keys: Vec<(std.SlotMap.Key<PoolSlot<S, M>>, u64)>,
+    priv slots: Vec<PoolSlot<S, M>>,
+    priv stops: Vec<PoolStopItem<S>>,
+}
+
+priv fn pool_reap_scratch_new<S: ?Discard + Storable, M: ?Discard + Storable>() -> PoolReapScratch<S, M> {
+    PoolReapScratch<S, M> {
+        keys: [],
+        slots: Vec.new<PoolSlot<S, M>>(),
+        stops: Vec.new<PoolStopItem<S>>(),
+    }
+}
+
+priv fn pool_reap_scratch_close<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    move sc: PoolReapScratch<S, M>,
+    mut leftover: Vec<PoolStopItem<S>>,
+) {
+    let PoolReapScratch { slots, stops, .. } = move sc
+    for sl in move slots {
+        let PoolSlot { cell, ubox, body, .. } = move sl
+        let rem_n = opt_ubox_close_drain(move ubox)
+        if rem_n > 0 { cell_release_slots(cell, rem_n) }
+        match move body {
+            .Idle { state, frame } => {
+                let fu = frame.mailbox.user.len
+                let _ = frame_close(move frame)
+                if fu > 0 { cell_release_slots(cell, fu) }
+                leftover.push(PoolStopItem<S> { state: move state, reason: .Shutdown, cell: .Some(move cell), dec_live: false })
+            }
+            .Running => {
+                cell_finish(cell, .Shutdown)
+                Cell.release(move cell)
+            }
+        }
+    }
+    for st in move stops { leftover.push(move st) }
+}
+
+/// Reaps up to 512 already-quiescent idle actors in a single shard lock during `shutdown` or
+/// `abort`, avoiding 2 shard locks + `W` ready-queue polls + `Clock.now()` per stopped actor.
+priv fn pool_reap_idle_batch<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    core: PoolCore<S, M>,
+    wid: u64,
+    mut cursor: u64,
+    kill: bool,
+    now_ns: u64,
+    budget: u64,
+    mut scratch: PoolReapScratch<S, M>,
+) -> PoolWork<S, M> {
+    if core.phase.value.load(.SeqCst) != POOL_OPEN && core.live.value.load(.SeqCst) == 0 { return .Exit }
+    let n = core.shard_count
+    for off in 0..n {
+        let si = (cursor + off) % n
+        scratch.keys.clear()
+        let step: ShardReap<S, M> = Shared.with_mutex(core.shards[si]) { sh =>
+            if sh.slots.is_empty() { return ShardReap<S, M>.Empty }
+            let work_key: Option<std.SlotMap.Key<PoolSlot<S, M>>> = .None
+            let keys = sh.slots.keys_view()
+            let total_slots = keys.len()
+            // Scan from the back so SlotMap.remove pops the tail without swap-moving PoolSlots.
+            let idx = total_slots
+            while idx > 0 {
+                idx -= 1
+                let k = keys[idx]
+                if sh.slots.get_view(k) is .Some(slot) {
+                    if !(slot.body is .Idle) { continue }
+                    let quiescent = if kill {
+                        true
+                    } else {
+                        let no_frame_work = match slot.body {
+                            .Idle { frame, .. } => frame.started && !frame_has_work(frame)
+                            .Running => false
+                        }
+                        no_frame_work && sig_queue_is_empty(slot.pending_signals) && slot.cell.is_closed() && slot.cell.queued() == 0
+                    }
+                    if quiescent {
+                        scratch.keys.push((k, slot.id.raw()))
+                        if scratch.keys.len() >= 512 { break }
+                    } else if scratch.keys.len() == 0 {
+                        work_key = .Some(k)
+                        break
+                    }
+                }
+            }
+            if scratch.keys.len() > 0 {
+                let clear_all = scratch.keys.len() == total_slots
+                if clear_all { sh.by_id.clear() }
+                for i in 0..scratch.keys.len() {
+                    let (rk, raw_id) = scratch.keys[i]
+                    if !clear_all { let _ = sh.by_id.remove(raw_id) }
+                    match move sh.slots.remove(rk) {
+                        .Some(sl) => scratch.slots.push(move sl)
+                        .None => {}
+                    }
+                }
+                return ShardReap<S, M>.Batch
+            }
+            match work_key {
+                .Some(wk) => {
+                    let (ct_opt, sg) = shard_claim_key_locked(mut sh, wk)
+                    match move ct_opt {
+                        .Some(ct) => ShardReap<S, M>.Busy(ShardBusy<S, M> { ct: move ct, sigs: sg })
+                        .None => ShardReap<S, M>.Empty
+                    }
+                }
+                .None => ShardReap<S, M>.Empty
+            }
+        }
+        match move step {
+            .Empty => {}
+            .Busy(sb) => {
+                let ShardBusy { ct, sigs } = move sb
+                cursor = si
+                pool_attach_signals(mut ct, mut sigs)
+                if kill {
+                    ct.cell.kill()
+                } else {
+                    cell_mark_closing_quiet(ct.cell)
+                    opt_ubox_close(ct.ubox)
+                    ct.frame.drain_mode = DRAIN_SHUTDOWN
+                    mailbox_close(mut ct.frame.mailbox)
+                }
+                return .Turn(PoolTurnWork<S, M> { ct: move ct, budget, now_ns })
+            }
+            .Batch => {
+                cursor = si
+                let reason: ExitReason = if kill { .Killed } else { .Shutdown }
+                let timer_ids: Vec<(Id, Vec<u64>)> = []
+                let dead_items: Vec<(Id, u64)> = []
+                let reaped_n: u64 = 0
+                scratch.stops.reserve(scratch.slots.len())
+                while scratch.slots.len() > 0 {
+                    let .Some(sl) = scratch.slots.try_pop() else { break }
+                    let PoolSlot { id, cell, ubox, body, .. } = move sl
+                    if !cell.is_closed() { cell_mark_closing_quiet(cell) }
+                    let rem_n = opt_ubox_close_drain(move ubox)
+                    if rem_n > 0 { cell_release_slots(cell, rem_n) }
+                    match move body {
+                        .Idle { state, frame } => {
+                            let fu = frame.mailbox.user.len
+                            let (tids, dec_f) = frame_close(move frame)
+                            if fu > 0 { cell_release_slots(cell, fu) }
+                            if tids.len() > 0 { timer_ids.push((id, tids)) }
+                            let actor_dec = rem_n.saturating_add(dec_f)
+                            if actor_dec > 0 { dead_items.push((id, actor_dec)) }
+                            reaped_n += 1
+                            scratch.stops.push(PoolStopItem<S> { state: move state, reason: reason.clone(), cell: .Some(move cell), dec_live: false })
+                        }
+                        .Running => {
+                            if rem_n > 0 { dead_items.push((id, rem_n)) }
+                            cell_finish(cell, reason)
+                            Cell.release(move cell)
+                        }
+                    }
+                }
+                if timer_ids.len() > 0 {
+                    let dec = core.timers.with { tbl =>
+                        let d = Vec.new<M>()
+                        for (oid, tids) in timer_ids {
+                            timer_table_cancel_owner_raw(mut tbl, oid, tids.view_of(), mut d)
+                        }
+                        let _ = pool_sync_timer_hint(core, tbl)
+                        d
+                    }
+                    let _ = decline_vec(move dec)
+                }
+                if dead_items.len() > 0 {
+                    pool_record_dead_batch(core, wid, dead_items.view_of(), .Stopped, now_ns)
+                }
+                if reaped_n > 0 {
+                    pc_add_stopped(core.counters[wid], reaped_n, kill)
+                }
+                return .Reap(reaped_n)
+            }
+        }
+    }
+    .Exit
+}
+
+priv fn pool_next_turn<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    wid: u64,
+    mut drain_cursor: u64,
+    mut steal_cursor: u64,
+    mut poll_tick: u32,
+    mut runnext: Option<Id>,
+    mut scratch: PoolReapScratch<S, M>,
+) -> PoolWork<S, M> needs { std.sys.Clock } {
+    let wbit = 1u64 << wid
+    let not_wbit = std.u64.MAX ^ wbit
+    let propagate = false
+    loop {
+        if std.tasks.scope_cancelled() {
+            // Fall through into the abort-drain path so idle actors finish `on_stop` and
+            // `cell_finish(.Killed)` before `Pool.run` returns.
+            p.abort()
+        }
+        let now_ns = std.sys.Clock.now()
+        // Fast 1-slot local `runnext` (already transitioned `IDLE -> SCHEDULED` by this worker).
+        if std.mem.take(mut runnext) is .Some(rn_id) {
+            let (rn_ct, tp, is_ab) = Shared.with(p.core) { core =>
+                if core.phase.value.load(.Acquire) == POOL_ABORTED {
+                    return (Option<ClaimedTurn<S, M>>.None, core.throughput, true)
+                }
+                (pool_try_claim(core, rn_id), core.throughput, false)
+            }
+            if !is_ab {
+                match move rn_ct {
+                    .Some(ct) => return .Turn(PoolTurnWork<S, M> { ct: move ct, budget: tp, now_ns })
+                    .None => {}
+                }
+            } else {
+                match move rn_ct {
+                    .Some(ct) => return .Turn(PoolTurnWork<S, M> { ct: move ct, budget: tp, now_ns })
+                    .None => {}
+                }
+            }
+        }
+        // `mode`: 0 = normal, 1 = draining-idle, 2 = aborted
+        let (mode, throughput, ev_opt, wait_due, stole_ev): (u8, u64, Option<ControlEvent>, Option<u64>, bool) =
+            Shared.with(p.core) { core =>
+                let ph = core.phase.value.load(.Acquire)
+                if ph == POOL_ABORTED {
+                    return (2u8, core.throughput, Option<ControlEvent>.None, Option<u64>.None, false)
+                }
+                pool_fire_timers(core, now_ns)
+                let prefer_sib = poll_tick >= POOL_STEAL_INTERVAL
+                let (popped, all_closed, stole) = pool_try_pop_any(core, wid, false, mut steal_cursor, prefer_sib)
+                if prefer_sib {
+                    poll_tick = 0
+                } else if popped is .Some && !stole {
+                    poll_tick = poll_tick.saturating_add(1)
+                }
+                match move popped {
+                    .Some(ev) => (0u8, core.throughput, .Some(move ev), .None, stole)
+                    .None => {
+                        let ph2 = core.phase.value.load(.SeqCst)
+                        if all_closed || ph2 == POOL_ABORTED {
+                            (if ph2 == POOL_DRAINING { 1u8 } else { 2u8 }, core.throughput, .None, .None, false)
+                        } else if ph2 == POOL_DRAINING {
+                            if core.live.value.load(.SeqCst) == 0 {
+                                pool_close_all_ready(core)
+                            }
+                            (1u8, core.throughput, .None, .None, false)
+                        } else if core.has_timer.load(.Acquire) {
+                            (0u8, core.throughput, .None, .Some(core.next_deadline.load(.Acquire)), false)
+                        } else {
+                            (0u8, core.throughput, .None, .None, false)
+                        }
+                    }
+                }
+            }
+        if mode == 1 || mode == 2 {
+            return Shared.with(p.core) { core =>
+                pool_reap_idle_batch(core, wid, mut drain_cursor, mode == 2, now_ns, throughput, mut scratch)
+            }
+        }
+        let was_parked = ev_opt is .None
+        if stole_ev { propagate = true }
+        let next_ev: Option<ControlEvent> = match move ev_opt {
+            .Some(ev) => .Some(move ev)
+            .None => {
+                if wait_due is .Some(d) && d <= now_ns { continue }
+                propagate = false
+                Shared.with(p.core) { core =>
+                    // Clear any stale poke latch, publish parked bit (SeqCst), and re-check all
+                    // queues, phase, and the timer deadline before sleeping.
+                    Shared.with(core.hub) { h =>
+                        let _ = h.poked_mask.value.fetch_and(not_wbit, .SeqCst)
+                        let _ = h.parked_mask.value.fetch_or(wbit, .SeqCst)
+                    }
+                    let (late, all_closed, _) = pool_try_pop_any(core, wid, true, mut steal_cursor, false)
+                    let timer_earlier = if core.has_timer.load(.SeqCst) {
+                        let d = core.next_deadline.load(.SeqCst)
+                        match wait_due {
+                            .None => true
+                            .Some(old) => d < old
+                        }
+                    } else {
+                        false
+                    }
+                    if late is .Some || all_closed || core.phase.value.load(.SeqCst) != POOL_OPEN || timer_earlier {
+                        Shared.with(core.hub) { h =>
+                            let _ = h.parked_mask.value.fetch_and(not_wbit, .SeqCst)
+                            let _ = h.poked_mask.value.fetch_and(not_wbit, .SeqCst)
+                        }
+                        return late
+                    }
+                    let got: Option<ControlEvent> = match wait_due {
+                        .Some(due) => match core.ready[wid].recv_timeout(due.saturating_sub(now_ns)) {
+                            .Ok(ev) => Option<ControlEvent>.Some(move ev)
+                            .Err(_) => Option<ControlEvent>.None
+                        }
+                        .None => try { Option<ControlEvent>.Some(core.ready[wid].recv()?) } catch {
+                            std.sync.ChannelClosed => Option<ControlEvent>.None
+                        }
+                    }
+                    Shared.with(core.hub) { h =>
+                        let _ = h.parked_mask.value.fetch_and(not_wbit, .SeqCst)
+                        let _ = h.poked_mask.value.fetch_and(not_wbit, .SeqCst)
+                    }
+                    got
+                }
+            }
+        }
+        if was_parked { propagate = true }
+        let .Some(ev) = next_ev else { continue }
+        let t_now = if was_parked { std.sys.Clock.now() } else { now_ns }
+        match move ev {
+            .Wake { target } => {
+                let claimed = Shared.with(p.core) { core =>
+                    let ct = pool_try_claim(core, target)
+                    if propagate && ct is .Some { pool_wake_sibling_if_backlog(core, wid) }
+                    ct
+                }
+                match move claimed {
+                    .Some(ct) => return .Turn(PoolTurnWork<S, M> { ct: move ct, budget: throughput, now_ns: t_now })
+                    .None => continue
+                }
+            }
+            .Signal(boxed) => {
+                let SignalEvent { target, signal } = boxed.get()
+                // Deliver without pushing a duplicate Wake; only wake if we couldn't claim directly.
+                let (claimed, fallback_cell) = Shared.with(p.core) { core =>
+                    let c_opt = pool_deliver_signal(core, target, signal.clone(), false)
+                    let ct_opt = pool_try_claim(core, target)
+                    if propagate && ct_opt is .Some { pool_wake_sibling_if_backlog(core, wid) }
+                    (move ct_opt, move c_opt)
+                }
+                match move claimed {
+                    .Some(ct) => {
+                        match move fallback_cell { .Some(c) => Cell.release(move c), .None => {} }
+                        return .Turn(PoolTurnWork<S, M> { ct: move ct, budget: throughput, now_ns: t_now })
+                    }
+                    .None => {
+                        match move fallback_cell {
+                            .Some(c) => { cell_notify_wake(c); Cell.release(move c) }
+                            .None => {}
+                        }
+                        continue
+                    }
+                }
+            }
+            .Tick | .Shutdown => continue
+            .Abort => { p.abort(); continue }
+        }
+    }
+}
+
+priv fn pool_apply_link_ops<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    self_cell: Cell,
+    link_ops: Vec<LinkOp>,
+) {
+    let self_id = self_cell.id()
+    for op in link_ops {
+        match op {
+            .Link { peer } => {
+                if peer == self_id { continue }
+                match move p.cell(peer) {
+                    .Some(pc) => { Cell.link(self_cell, pc); Cell.release(move pc) }
+                    .None => cell_send_peer_exit(self_cell, peer, 0, .Failed { message: "noproc" })
+                }
+            }
+            .Unlink { peer } => {
+                match move p.cell(peer) {
+                    .Some(pc) => { Cell.unlink(self_cell, pc); Cell.release(move pc) }
+                    .None => {}
+                }
+            }
+            .Monitor { id, target } => {
+                match move p.cell(target) {
+                    .Some(tc) => { cell_monitor_with_id(self_cell, tc, id); Cell.release(move tc) }
+                    .None => cell_monitor_dead(self_cell, target, id, .Failed { message: "noproc" })
+                }
+            }
+            .Demonitor { id, target } => {
+                match move p.cell(target) {
+                    .Some(tc) => { let _ = Cell.demonitor(self_cell, tc, id); Cell.release(move tc) }
+                    .None => { let _ = cell_consume_down(self_cell, id) }
+                }
+            }
+            .Stop { target } => p.stop(target)
+            .Kill { target } => p.kill(target)
+        }
+    }
+}
+
+priv struct PoolStopItem<S> {
+    priv state: S,
+    priv reason: ExitReason,
+    priv cell: Option<Cell>,
+    priv dec_live: bool,
+}
+
+priv enum PoolNext<S, M> {
+    Idle,
+    Id(Id),
+    Direct(ClaimedTurn<S, M>),
+}
+
+priv fn pool_finish_turn<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    id: Id,
+    slot_key: std.SlotMap.Key<PoolSlot<S, M>>,
+    move cell: Cell,
+    move ubox: Option<Shared<Mutex<UserBox<M>>>>,
+    move state: S,
+    move frame: ActorFrame<M>,
+    stop_reason: Option<ExitReason>,
+    now_ns: u64,
+    msgs: u64,
+    sigs: u64,
+    declined_in_turn: u64,
+    wid: u64,
+    allow_runnext: bool,
+    move timer_ops: Vec<TimerOp<M>>,
+    move outbox: Outbox<M>,
+    link_ops: Vec<LinkOp>,
+    mut stops: Vec<PoolStopItem<S>>,
+) -> PoolNext<S, M> {
+    let phase_now = Shared.with(p.core) { core =>
+        pc_add_turn(core.counters[wid], msgs, sigs)
+        if declined_in_turn > 0 { pool_record_dead_n(core, id, .Stopped, now_ns, declined_in_turn) }
+        core.phase.value.load(.Acquire)
+    }
+    let aborted_now = phase_now == POOL_ABORTED
+    let effective_stop: Option<ExitReason> = match stop_reason {
+        .Some(r) => .Some(r.clone())
+        .None => if aborted_now || cell_is_killing(cell) { .Some(.Killed) } else { .None }
+    }
+    // Flush outbound `tell_local` messages (0-alloc for the common 1-message case, with optional
+    // 1-slot local `runnext` handoff) and apply `link_ops` even when stopping. Skip `runnext` when
+    // stopping so a peer is never pinned `.Running` / queued-only-locally while `on_stop` executes.
+    let Outbox { first: out_first, rest: out_rest } = move outbox
+    let can_rn = allow_runnext && out_rest.len() == 0 && !aborted_now && effective_stop is .None
+    let next_rn: PoolNext<S, M> = match move out_first {
+        .Some(s) => {
+            let LocalSend { target, msg } = move s
+            if can_rn && target != id {
+                match move pool_try_direct_runnext(p, target, move msg) {
+                    .Ok(ct) => PoolNext<S, M>.Direct(move ct)
+                    .Err(back) => {
+                        let (res, claimed_rn) = pool_admit_id_ext(p, target, move back, now_ns, true)
+                        match move res {
+                            .Queued | .DroppedOldest | .DroppedNewest => {
+                                if claimed_rn { PoolNext<S, M>.Id(target) } else { PoolNext<S, M>.Idle }
+                            }
+                            .Err(err) => { Message.decline(SendError.into_inner(move err)); PoolNext<S, M>.Idle }
+                        }
+                    }
+                }
+            } else {
+                let (res, _) = pool_admit_id_ext(p, target, move msg, now_ns, false)
+                match move res {
+                    .Queued | .DroppedOldest | .DroppedNewest => PoolNext<S, M>.Idle
+                    .Err(err) => { Message.decline(SendError.into_inner(move err)); PoolNext<S, M>.Idle }
+                }
+            }
+        }
+        .None => PoolNext<S, M>.Idle
+    }
+    for s in move out_rest {
+        let LocalSend { target, msg } = move s
+        match move pool_admit_id(p, target, move msg, now_ns) {
+            .Queued | .DroppedOldest | .DroppedNewest => {}
+            .Err(err) => Message.decline(SendError.into_inner(move err))
+        }
+    }
+    if link_ops.len() > 0 {
+        pool_apply_link_ops(p, cell, link_ops)
+    }
+
+    match effective_stop {
+        .None => {
+            if frame.recv_timeout_dirty || timer_ops.len() > 0 {
+                let dummy_seq: u64 = 0
+                frame_sync_receive_timeout(mut frame, mut dummy_seq, mut timer_ops)
+                let ops_hold: Option<Vec<TimerOp<M>>> = .Some(move timer_ops)
+                let (earlier, dec) = Shared.with(p.core) { core =>
+                    core.timers.with { tbl =>
+                        let d = Vec.new<M>()
+                        match move std.mem.take(mut ops_hold) {
+                            .Some(ops) => { let _ = apply_timer_ops(mut tbl, id, move ops, mut d) }
+                            .None => {}
+                        }
+                        let e = pool_sync_timer_hint(core, tbl)
+                        (e, move d)
+                    }
+                }
+                match move ops_hold { .Some(ops) => timer_ops_decline(move ops), .None => {} }
+                let _ = decline_vec(move dec)
+                if earlier {
+                    Shared.with(p.core) { core => pool_poke_one_timer(core, wid) }
+                }
+            } else {
+                timer_ops_decline(move timer_ops)
+            }
+
+            if phase_now == POOL_DRAINING {
+                cell_mark_closing_quiet(cell)
+                opt_ubox_close(ubox)
+                frame.drain_mode = DRAIN_SHUTDOWN
+                mailbox_close(mut frame.mailbox)
+            }
+            let frame_more = frame_has_work(frame)
+            // Every `UserBox` producer increments `CellCore.queued` before pushing and before its
+            // `SeqCst` wakeup, so `queued == 0` proves `ubox` is empty without locking `ubox`.
+            let ext_more = !frame_more && cell.queued() > 0
+            let body_in: SlotBody<S, M> = .Idle { state: move state, frame: move frame }
+            let need_wake = Shared.with(p.core) { core =>
+                let si = pool_shard_idx(core, id)
+                Shared.with_mutex(core.shards[si]) { sh =>
+                    let w = false
+                    let _ = (try sh.slots.update(slot_key) { slot =>
+                        let more = frame_more || ext_more || !sig_queue_is_empty(slot.pending_signals)
+                        std.mem.swap(mut slot.body, mut body_in)
+                        w = cell_end_turn(slot.cell, more)
+                    }).is_ok()
+                    w
+                }
+            }
+            match move body_in {
+                .Running => {}
+                .Idle { state: extra_s, frame: extra_f } => {
+                    let _ = frame_close(move extra_f)
+                    stops.push(PoolStopItem<S> { state: move extra_s, reason: .Shutdown, cell: .None, dec_live: false })
+                }
+            }
+            if need_wake { cell_push_wake(cell) }
+            opt_ubox_release(move ubox)
+            Cell.release(move cell)
+        }
+        .Some(reason) => {
+            if !cell.is_closed() { cell_mark_closing_quiet(cell) }
+            let rem_n = opt_ubox_close_drain(move ubox)
+            if rem_n > 0 { cell_release_slots(cell, rem_n) }
+
+            // Release only user-lane reservations (replay and stash items do not own Cell slots).
+            let frame_user_n = frame.mailbox.user.len
+            let (owned_timers, declined_frame) = frame_close(move frame)
+            timer_ops_decline_collect_cancels(move timer_ops, mut owned_timers)
+            if frame_user_n > 0 { cell_release_slots(cell, frame_user_n) }
+            if owned_timers.len() > 0 {
+                let dec = Shared.with(p.core) { core =>
+                    core.timers.with { tbl =>
+                        let d = Vec.new<M>()
+                        timer_table_cancel_owner_raw(mut tbl, id, owned_timers.view_of(), mut d)
+                        let _ = pool_sync_timer_hint(core, tbl)
+                        d
+                    }
+                }
+                let _ = decline_vec(move dec)
+            }
+
+            let removed_slot: Option<PoolSlot<S, M>> = Shared.with(p.core) { core =>
+                let si = pool_shard_idx(core, id)
+                Shared.with_mutex(core.shards[si]) { sh =>
+                    let .Some(raw) = sh.by_id.remove(id.raw()) else { return Option<PoolSlot<S, M>>.None }
+                    let .Some(k) = std.SlotMap.Key.from_raw<PoolSlot<S, M>>(raw) else { return Option<PoolSlot<S, M>>.None }
+                    sh.slots.remove(k)
+                }
+            }
+            match move removed_slot {
+                .Some(slot) => {
+                    let PoolSlot { cell: sc, ubox: su, body, .. } = move slot
+                    let late_n = opt_ubox_close_drain(move su)
+                    if late_n > 0 {
+                        cell_release_slots(sc, late_n)
+                        rem_n = rem_n.saturating_add(late_n)
+                    }
+                    Cell.release(move sc)
+                    match move body {
+                        .Idle { state: extra_s, frame: extra_f } => {
+                            let _ = frame_close(move extra_f)
+                            stops.push(PoolStopItem<S> { state: move extra_s, reason: reason.clone(), cell: .None, dec_live: false })
+                        }
+                        .Running => {}
+                    }
+                }
+                .None => {}
+            }
+            let total_dec = rem_n.saturating_add(declined_frame)
+            let is_abn = reason.is_abnormal()
+            Shared.with(p.core) { core =>
+                if total_dec > 0 { pool_record_dead_n(core, id, .Stopped, now_ns, total_dec) }
+                pc_add_stopped(core.counters[wid], 1, is_abn)
+            }
+            stops.push(PoolStopItem<S> { state: move state, reason, cell: .Some(move cell), dec_live: true })
+        }
+    }
+    next_rn
+}
+
+@inline
+priv fn pool_after_stop<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    p: Pool<S, M>,
+    move cell_opt: Option<Cell>,
+    reason: ExitReason,
+    dec_live: bool,
+) {
+    match move cell_opt {
+        .Some(c) => {
+            cell_finish(c, reason)
+            Cell.release(move c)
+        }
+        .None => {}
+    }
+    if dec_live {
+        Shared.with(p.core) { core =>
+            let prev = core.live.value.fetch_sub(1, .SeqCst)
+            if prev == 1 { pool_close_ready_if_drained(core) }
+        }
+    }
+}
+
+/// Runs one worker loop on the calling thread using inline effectful callbacks (capturing
+/// arbitrary ambient `needs`). Exits once `shutdown()` drains all actors, `abort()` finishes
+/// stopping all actors, or the enclosing task scope is cancelled (after draining idle actors).
+@inline
+pub fn Pool.run_worker_with<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<S, M>,
+    on_event: (mut S, move Event<M>, mut Context<M>) -> Outcome,
+    on_stop: (move S, ExitReason) -> (),
+) needs { std.sys.Clock } {
+    let (wid, shard_start, default_tp) = Shared.with(p.core) { core =>
+        let w = core.next_worker.fetch_add(1, .Relaxed) % core.workers
+        let ss = (w * core.shard_count) / core.workers
+        (w, ss, core.throughput)
+    }
+    let drain_cursor: u64 = shard_start
+    let steal_cursor: u64 = 0
+    let poll_tick: u32 = 0
+    let runnext: Option<Id> = .None
+    let rn_streak: u32 = 0
+    loop (scratch: PoolReapScratch<S, M> = pool_reap_scratch_new<S, M>(), direct_in: Option<ClaimedTurn<S, M>> = .None) {
+        let work: PoolWork<S, M> = match move direct_in {
+            .Some(ct) => {
+                if std.tasks.scope_cancelled() { p.abort() }
+                .Turn(PoolTurnWork<S, M> { ct: move ct, budget: default_tp, now_ns: std.sys.Clock.now() })
+            }
+            .None => pool_next_turn(p, wid, mut drain_cursor, mut steal_cursor, mut poll_tick, mut runnext, mut scratch)
+        }
+        let (to_stop, batch_dec, keep_scratch, next_direct): (
+            Vec<PoolStopItem<S>>, u64, Option<PoolReapScratch<S, M>>, Option<ClaimedTurn<S, M>>,
+        ) = match move work {
+            .Exit => {
+                let tail = Vec.new<PoolStopItem<S>>()
+                pool_reap_scratch_close(move scratch, mut tail)
+                (move tail, 0u64, .None, .None)
+            }
+            .Reap(count) => {
+                let batch = std.mem.replace(mut scratch.stops, Vec.new<PoolStopItem<S>>())
+                (move batch, count, .Some(move scratch), .None)
+            }
+            .Turn(tw) => {
+        let PoolTurnWork { ct, budget, now_ns } = move tw
+        let ClaimedTurn { id, slot_key, cell, ubox, drop_oldest, state, frame } = move ct
+        if !frame.started || frame.status is .Stopping { cell_set_state(cell, CELL_RUNNING) }
+        cell_in_flight_set(cell, 1)
+        if !drop_oldest && cell.queued() > frame.mailbox.user.len {
+            let lim: u64 = if frame.mailbox.user.len == 0 { 0 } else { budget }
+            let _ = opt_ubox_pop_batch(ubox, lim, mut frame.mailbox.user)
+        }
+        let drop_hook: Option<Shared<Mutex<UserBox<M>>>> = if drop_oldest { opt_ubox_share(ubox) } else { .None }
+        let ctx = frame_open_context_with_drop(mut frame, now_ns, 0, .Some(move cell), move drop_hook)
+        let outbox = outbox_new<M>()
+        let pending_rel: u64 = 0
+        let timer_ops = Vec.new<TimerOp<M>>()
+        let link_ops: Vec<LinkOp> = []
+        let stop_reason: Option<ExitReason> = .None
+        let steps: u64 = 0
+        let msgs: u64 = 0
+        let sigs: u64 = 0
+        let declined: u64 = 0
+        let turn_now = now_ns
+        while steps < budget {
+            let killing = match ctx.self_cell { .Some(c) => cell_is_killing(c), .None => false }
+            if killing {
+                stop_reason = .Some(.Killed)
+                break
+            }
+            let has_ext = if drop_oldest { !opt_ubox_is_empty(ubox) } else { false }
+            let raw_step = frame_next_step(mut frame, ctx.self_cell, turn_now, has_ext)
+            let fstep: FrameStep<M> = match move raw_step {
+                .NeedExternalUser => match move opt_ubox_pop_one(ubox) {
+                    .Some(m) => .Dispatch(frame_dispatch_external_user(mut frame, move m, turn_now))
+                    .None => continue
+                }
+                other => move other
+            }
+            match move fstep {
+                .NeedExternalUser => continue
+                .Idle => break
+                .Done(r) => {
+                    if (r is .Shutdown || r is .Normal) && frame_is_draining(frame) {
+                        if ubox is .None {
+                            let has_late = match ctx.self_cell { .Some(c) => c.queued() > pending_rel, .None => false }
+                            if has_late {
+                                let peeked = pool_peek_ubox(p, id, slot_key)
+                                let prev_ub = std.mem.replace(mut ubox, move peeked)
+                                opt_ubox_release(move prev_ub)
+                            }
+                        }
+                        opt_ubox_close(ubox)
+                        let pulled = if drop_oldest {
+                            match move opt_ubox_pop_one(ubox) {
+                                .Some(m) => { queue_push_back_hint(mut frame.mailbox.user, move m, 1); true }
+                                .None => false
+                            }
+                        } else {
+                            opt_ubox_pop_batch(ubox, budget, mut frame.mailbox.user) > 0
+                        }
+                        if pulled {
+                            frame.status = .Running
+                            continue
+                        }
+                    }
+                    stop_reason = .Some(r)
+                    break
+                }
+                .Dispatch(fd) => {
+                    let FrameDispatch { event, is_user, from_user_lane, is_signal, is_stopping } = move fd
+                    steps += 1
+                    if is_user { msgs += 1 }
+                    if is_signal { sigs += 1 }
+                    if from_user_lane {
+                        pending_rel += 1
+                        if ctx.self_cell is .Some(c) {
+                            if cell_should_flush_release(frame.mailbox.capacity, pending_rel, frame.mailbox.user.len == 0) {
+                                cell_release_slots(c, pending_rel)
+                                pending_rel = 0
+                            }
+                        }
+                    }
+                    if is_stopping {
+                        if ctx.self_cell is .Some(c) { cell_set_state(c, CELL_STOPPING) }
+                    }
+                    if frame_has_recv_timeout(frame) {
+                        turn_now = std.sys.Clock.now()
+                    }
+                    frame_prep_context(frame, mut ctx, turn_now, pending_rel)
+                    let outcome = on_event(mut state, move event, mut ctx)
+                    if ctx.timer_ops.len() > 0 || !(ctx.timeout_change is .Unchanged) || (is_user && frame_has_recv_timeout(frame)) {
+                        turn_now = std.sys.Clock.now()
+                        if is_user { frame_touch_recv_timeout(mut frame, turn_now) }
+                    }
+                    let delta = frame_apply_step(
+                        mut frame, mut ctx, is_stopping, outcome, turn_now,
+                        mut outbox, mut timer_ops, mut link_ops,
+                    )
+                    declined += delta.declined
+                    if delta.flushed_rel > 0 {
+                        pending_rel = pending_rel.saturating_sub(delta.flushed_rel)
+                    }
+                    if delta.added_user > 0 {
+                        if ctx.self_cell is .Some(c) { cell_add_queued(c, delta.added_user) }
+                    }
+                    if delta.stopped is .Some(r) {
+                        stop_reason = .Some(r)
+                        break
+                    }
+                    if is_stopping {
+                        if ctx.self_cell is .Some(c) { cell_set_state(c, CELL_RUNNING) }
+                    }
+                }
+            }
+        }
+        let (_, cell_back) = frame_close_context_take_cell(mut frame, move ctx)
+        let allow_rn = rn_streak < MAX_RUNNEXT || (rn_streak < MAX_RUNNEXT_IDLE && Shared.with(p.core) { core =>
+            !core.has_timer.load(.Relaxed) && core.ready[wid].len() == 0 && Shared.with(core.hub) { h => h.overflow_total.value.load(.Relaxed) == 0 }
+        })
+        let next_rn: PoolNext<S, M> = match move cell_back {
+            .Some(cell) => {
+                if pending_rel > 0 { cell_release_slots(cell, pending_rel) }
+                cell_in_flight_set(cell, 0)
+                pool_finish_turn(
+                    p, id, slot_key, move cell, move ubox, move state, move frame,
+                    stop_reason, turn_now, msgs, sigs, declined,
+                    wid, allow_rn, move timer_ops, move outbox, link_ops,
+                    mut scratch.stops,
+                )
+            }
+            .None => {
+                timer_ops_decline(move timer_ops)
+                let _ = outbox_decline(move outbox)
+                opt_ubox_release(move ubox)
+                let _ = frame_close(move frame)
+                scratch.stops.push(PoolStopItem<S> { state: move state, reason: .Shutdown, cell: .None, dec_live: false })
+                .Idle
+            }
+        }
+        let nd: Option<ClaimedTurn<S, M>> = match move next_rn {
+            .Direct(dct) => {
+                rn_streak += 1
+                .Some(move dct)
+            }
+            .Id(rid) => {
+                runnext = .Some(rid)
+                rn_streak += 1
+                .None
+            }
+            .Idle => {
+                rn_streak = 0
+                .None
+            }
+        }
+        let batch = if scratch.stops.len() > 0 {
+            std.mem.replace(mut scratch.stops, Vec.new<PoolStopItem<S>>())
+        } else {
+            Vec.new<PoolStopItem<S>>()
+        }
+        (move batch, 0u64, .Some(move scratch), move nd)
+            }
+        }
+        // Single `on_stop` call site for `@inline` closure expansion; always runs BEFORE
+        // `cell_finish` wakes `wait`/`watch` subscribers.
+        for item in move to_stop {
+            let PoolStopItem { state: st, reason: r, cell: c_opt, dec_live } = move item
+            on_stop(move st, r.clone())
+            pool_after_stop(p, move c_opt, r, dec_live)
+        }
+        if batch_dec > 0 {
+            Shared.with(p.core) { core =>
+                let prev = core.live.value.fetch_sub(batch_dec, .SeqCst)
+                if prev <= batch_dec { pool_close_ready_if_drained(core) }
+            }
+        }
+        match move keep_scratch {
+            .Some(sc) => continue(move sc, move next_direct)
+            .None => match move next_direct {
+                .None => break
+                .Some(ct) => continue(pool_reap_scratch_new<S, M>(), .Some(move ct))
+            }
+        }
+    }
+}
+
+/// Runs one worker loop for a pure [[Actor]] pool on the calling thread.
+pub fn Pool.run_worker<A: ?Discard + Storable + std.Portable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<A, M>,
+) needs { std.sys.Clock } {
+    Pool.run_worker_with(
+        p,
+        { mut s, move ev, mut ctx => dispatch_actor_event(mut s, move ev, mut ctx) },
+        { move s, r => Actor.stopped(move s, r) },
+    )
+}
+
+/// Runs `p.workers()` worker loops concurrently via `std.tasks.run_workers`. Borrows `p` so it can
+/// be called directly inside `fork { pool.run() }`.
+pub fn Pool.run<A: ?Discard + Storable + std.Portable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    p: Pool<A, M>,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    let n = p.workers()
+    let _ = std.tasks.run_workers<()>(n) { _idx =>
+        Pool.run_worker(p)
+    }
+}
+
+priv fn pool_core_dismantle<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    move core: PoolCore<S, M>,
+    mut out: Vec<(S, ExitReason, Cell)>,
+) {
+    let PoolCore { phase, shards, ready, overflow, hub, timers, dead, .. } = move core
+    let end_reason: ExitReason = if phase.value.load(.Acquire) == POOL_ABORTED { .Killed } else { .Shutdown }
+    for i in 0..ready.len() { ready[i].close(); overflow[i].close() }
+    timer_table_close(Mutex.into_inner(move timers))
+    let _ = Mutex.into_inner(move dead)
+    for sm in move shards {
+        Shared.release_mutex_with(move sm) { move sh =>
+            let PoolShard { slots, .. } = move sh
+            let all = std.SlotMap.into_values(move slots)
+            for slot in move all {
+                let PoolSlot { cell, ubox, body, .. } = move slot
+                let rem_n = opt_ubox_close_drain(move ubox)
+                if rem_n > 0 { cell_release_slots(cell, rem_n) }
+                match move body {
+                    .Idle { state, frame } => {
+                        let fu = frame.mailbox.user.len
+                        let _ = frame_close(move frame)
+                        if fu > 0 { cell_release_slots(cell, fu) }
+                        out.push((move state, end_reason.clone(), move cell))
+                    }
+                    .Running => {
+                        cell_finish(cell, end_reason)
+                        Cell.release(move cell)
+                    }
+                }
+            }
+        }
+    }
+    pool_wake_hub_release(move hub)
+    for ch in move ready { std.sync.Channel.release(move ch) }
+    for ch in move overflow { std.sync.Channel.release(move ch) }
+}
+
+/// Releases one owned handle to `p`. When this is the last handle, stops any remaining un-run
+/// actors via `on_stop` **before** calling `cell_finish` on their [[Cell]]s.
+@inline
+pub fn Pool.release_with<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable + Message>(
+    move p: Pool<S, M>,
+    on_stop: (move S, ExitReason) -> (),
+) {
+    let Pool { core } = move p
+    let orphans = Vec.new<(S, ExitReason, Cell)>()
+    Shared.release_with(move core) { move inner =>
+        pool_core_dismantle(move inner, mut orphans)
+    }
+    for triple in move orphans {
+        let (st, r, cell) = move triple
+        on_stop(move st, r.clone())
+        cell_finish(cell, r)
+        Cell.release(move cell)
+    }
+}
+
+/// Releases one owned handle to a pure [[Actor]] pool.
+pub fn Pool.release<A: ?Discard + Storable + std.Portable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    move p: Pool<A, M>,
+) {
+    Pool.release_with(move p) { move s, r => Actor.stopped(move s, r) }
+}

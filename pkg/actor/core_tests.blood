@@ -1,0 +1,735 @@
+/// Tests for core types, `Stash`, `Reply`/`Pending`, `Cell`, `Address`, `Inbox`, `SyncArbiter`,
+/// `pipe`, and shallow type-depth (`Ping <-> Pong`, `A -> B -> C -> D`, `Reply<Address<Self>>`).
+namespace actor
+
+// --- Shared test message/actor fixtures (all `priv` with unique names in `namespace actor`) ---
+
+priv enum CoreMsg {
+    Add(u64),
+    Get(Reply<u64>),
+    Label(Reply<str>),
+    Forward(Reply<u64>),
+    VetoNext,
+    Fail(str),
+    StopNow,
+    TerminateNow,
+    Hold(Shared<std.sync.WaitFlag>),
+}
+
+impl Message for CoreMsg {
+    fn decline(move msg: CoreMsg) {
+        match move msg {
+            .Add(_) | .VetoNext | .Fail(_) | .StopNow | .TerminateNow => {}
+            .Get(r) | .Forward(r) => r.decline()
+            .Label(r) => r.decline()
+            .Hold(flag) => Shared.release(move flag)
+        }
+    }
+}
+
+priv struct CoreCounter {
+    priv total: u64,
+    priv veto: bool,
+    priv stopped_flag: Option<Shared<Atomic<u64>>>,
+}
+
+impl Actor<CoreMsg> for CoreCounter {
+    fn handle(mut state: Self, move msg: CoreMsg, mut context: Context<CoreMsg>) -> Outcome {
+        match move msg {
+            .Add(n) => { state.total += n; .Continue }
+            .Get(r) | .Forward(r) => { let _ = r.send(state.total); .Continue }
+            .Label(r) => { let _ = r.send("count=${state.total}"); .Continue }
+            .VetoNext => { state.veto = true; .Continue }
+            .Fail(why) => .Fail(why)
+            .StopNow => .Stop
+            .TerminateNow => { context.terminate(); .Continue }
+            .Hold(flag) => {
+                let _ = Shared.with(flag) { f => f.wait_timeout(5_000_000_000) }
+                Shared.release(move flag)
+                .Continue
+            }
+        }
+    }
+
+    fn stopping(mut state: Self, _reason: ExitReason, mut _context: Context<CoreMsg>) -> Running {
+        if state.veto {
+            state.veto = false
+            .Continue
+        } else {
+            .Stop
+        }
+    }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let CoreCounter { stopped_flag, .. } = move state
+        match move stopped_flag {
+            .Some(f) => {
+                Shared.with(f) { a => { let _ = a.fetch_add(1, .SeqCst) } }
+                Shared.release_atomic(move f)
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Actor owning a linear sibling `Address` to test linear state cleanup and deferred reply forwarding.
+priv struct CoreProxy {
+    priv backend: Address<CoreMsg>,
+}
+
+impl Actor<CoreMsg> for CoreProxy {
+    fn handle(mut state: Self, move msg: CoreMsg, mut _context: Context<CoreMsg>) -> Outcome {
+        match move msg {
+            .Forward(r) => {
+                match move state.backend.tell(.Get(move r)) {
+                    .Ok(_) => {}
+                    .Err(e) => Message.decline(SendError.into_inner(move e))
+                }
+                .Continue
+            }
+            other => {
+                Message.decline(move other)
+                .Continue
+            }
+        }
+    }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let CoreProxy { backend } = move state
+        Address.release(move backend)
+    }
+}
+
+/// Watcher actor recording `Signal.Exit` and `Signal.Down` across heterogeneous `Cell`s.
+priv enum WatchMsg {
+    WaitCount { want: u64, reply: Reply<Vec<str>> },
+}
+
+impl Message for WatchMsg {
+    fn decline(move msg: WatchMsg) {
+        match move msg {
+            .WaitCount { reply, .. } => reply.decline()
+        }
+    }
+}
+
+priv struct Watcher {
+    priv trap: bool,
+    priv seen: Vec<str>,
+    priv waiters: Vec<(u64, Reply<Vec<str>>)>,
+}
+
+@inline
+priv fn waiter_want(p: (u64, Reply<Vec<str>>)) -> u64 { p.0 }
+
+priv fn watcher_flush(mut w: Watcher) {
+    let i: u64 = 0
+    while i < w.waiters.len() {
+        if w.seen.len() >= waiter_want(w.waiters[i]) {
+            let pair = w.waiters.swap_remove(i) catch { NotFound => break }
+            let (_, reply) = move pair
+            let _ = reply.send(w.seen.clone())
+        } else {
+            i += 1
+        }
+    }
+}
+
+impl Actor<WatchMsg> for Watcher {
+    fn started(mut state: Self, mut context: Context<WatchMsg>) -> Outcome {
+        context.set_trap_exit(state.trap)
+        .Continue
+    }
+
+    fn handle(mut state: Self, move msg: WatchMsg, mut _context: Context<WatchMsg>) -> Outcome {
+        match move msg {
+            .WaitCount { want, reply } => {
+                state.waiters.push((want, move reply))
+                watcher_flush(mut state)
+                .Continue
+            }
+        }
+    }
+
+    fn on_signal(mut state: Self, move signal: Signal, mut _context: Context<WatchMsg>) -> Outcome {
+        match signal {
+            .Exit { reason, .. } => state.seen.push("exit:${reason.summary()}")
+            .Down { reason, .. } => state.seen.push("down:${reason.summary()}")
+            .Timer | .ReceiveTimeout => {}
+        }
+        watcher_flush(mut state)
+        .Continue
+    }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let Watcher { waiters, .. } = move state
+        for (_, r) in move waiters { r.decline() }
+    }
+}
+
+// --- Custom service for effectful `Inbox.run_with` test ---
+
+priv service CoreAudit {
+    fn record(n: u64)
+}
+
+priv layer CoreAuditMem(sink: Shared<Atomic<u64>>): CoreAudit {
+    fn record(n: u64) {
+        Shared.with(sink) { a => { let _ = a.fetch_add(n, .SeqCst) } }
+    }
+}
+
+// --- SyncArbiter fixtures ---
+
+priv enum SyncMsg {
+    Square { n: u64, reply: Reply<u64> },
+    Meet { barrier: Shared<std.sync.Barrier>, reply: Reply<u64> },
+}
+
+impl Message for SyncMsg {
+    fn decline(move msg: SyncMsg) {
+        match move msg {
+            .Square { reply, .. } => reply.decline()
+            .Meet { barrier, reply } => {
+                Shared.release(move barrier)
+                reply.decline()
+            }
+        }
+    }
+}
+
+@derive(Copy, Default)
+priv struct SyncWorker {
+    priv handled: u64 = 0,
+}
+
+impl SyncActor<SyncMsg> for SyncWorker {
+    fn handle(mut state: Self, move msg: SyncMsg, mut _context: SyncContext) -> Outcome {
+        state.handled += 1
+        match move msg {
+            .Square { n, reply } => { let _ = reply.send(n * n); .Continue }
+            .Meet { barrier, reply } => {
+                let _ = Shared.with(barrier) { b => b.wait() }
+                Shared.release(move barrier)
+                let _ = reply.send(state.handled)
+                .Continue
+            }
+        }
+    }
+
+    fn stopped(move _state: Self, _reason: ExitReason) {}
+}
+
+@derive(Copy)
+priv struct PinnedSyncState {
+    priv worker_id: u64,
+    priv _pin: std.Pinned,
+}
+
+// --- Shallow type-depth & recursive `Address` fixtures (#10050) ---
+
+priv enum ChainD { Leaf(Reply<u64>) }
+priv enum ChainC { To(Address<ChainD>), End }
+priv enum ChainB { To(Address<ChainC>), End }
+priv enum ChainA { To(Address<ChainB>), End }
+
+impl Message for ChainD { fn decline(move m: ChainD) { match move m { .Leaf(r) => r.decline() } } }
+impl Message for ChainC { fn decline(move m: ChainC) { match move m { .To(a) => a.release(), .End => {} } } }
+impl Message for ChainB { fn decline(move m: ChainB) { match move m { .To(a) => a.release(), .End => {} } } }
+impl Message for ChainA { fn decline(move m: ChainA) { match move m { .To(a) => a.release(), .End => {} } } }
+
+priv enum SelfAskMsg {
+    Who(Reply<Address<SelfAskMsg>>),
+    Ping(Reply<u64>),
+}
+
+impl Message for SelfAskMsg {
+    fn decline(move m: SelfAskMsg) {
+        match move m {
+            .Who(r) => r.decline()
+            .Ping(r) => r.decline()
+        }
+    }
+}
+
+priv struct SelfAskActor {
+    priv me: Address<SelfAskMsg>,
+}
+
+impl Actor<SelfAskMsg> for SelfAskActor {
+    fn handle(mut state: Self, move msg: SelfAskMsg, mut _context: Context<SelfAskMsg>) -> Outcome {
+        match move msg {
+            .Who(r) => {
+                match move r.send(state.me.share()) {
+                    .Ok(_) => {}
+                    .Err(unconsumed) => Address.release(move unconsumed)
+                }
+                .Continue
+            }
+            .Ping(r) => { let _ = r.send(77); .Continue }
+        }
+    }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let SelfAskActor { me } = move state
+        Address.release(move me)
+    }
+}
+
+// --- Tests ---
+
+test "ids use NonZeroU64 niche and stats stay within 64 bytes" {
+    assert std.mem.size_of<Id>() == 8
+    assert std.mem.size_of<Option<Id>>() == 8
+    assert std.mem.size_of<Option<TimerId>>() == 8
+    assert std.mem.size_of<Option<MonitorId>>() == 8
+    assert std.mem.size_of<Option<ChildId>>() == 8
+    assert std.mem.size_of<Stats>() <= 64
+    assert std.mem.size_of<Silo.Stats>() <= 64
+    assert std.mem.size_of<Reply<u64>>() == 8
+    assert std.mem.size_of<Option<WatchId>>() == 8
+    assert std.mem.size_of<Address<u64>>() == 24
+    assert std.mem.size_of<WeakAddress<u64>>() == 24
+    assert std.mem.size_of<Pending<u64>>() == 8
+    assert Id.from_raw(0) is .None
+    assert Id.from_raw(42) is .Some(id) && id.raw() == 42
+    assert !ExitReason.Normal.is_abnormal()
+    assert !ExitReason.Shutdown.is_abnormal()
+    assert ExitReason.Killed.is_abnormal()
+    assert ExitReason.Failed { message: "boom" }.is_abnormal()
+    let bad = try open<u64>(MailboxConfig { capacity: .Some(0) })
+    match move bad {
+        .Err(e) => assert e == .InvalidConfig
+        .Ok(pair) => { let (a, ib) = move pair; a.release(); ib.close(); assert false }
+    }
+}
+
+test "stash preserves FIFO order, enforces bound, and declines linear replies" {
+    let stash = Stash.with_capacity<Reply<u64>>(2)
+    assert stash.is_empty() && !stash.is_full() && stash.capacity() == 2
+    let (r1, p1) = Reply.pair<u64>()
+    let (r2, p2) = Reply.pair<u64>()
+    let (r3, p3) = Reply.pair<u64>()
+    match move stash.push(move r1) { .Ok(_) => {}, .Err(r) => { r.decline(); assert false } }
+    match move stash.push(move r2) { .Ok(_) => {}, .Err(r) => { r.decline(); assert false } }
+    assert stash.is_full() && stash.len() == 2
+    match move stash.push(move r3) {
+        .Ok(_) => assert false
+        .Err(returned) => { let _ = returned.send(30) }
+    }
+    assert (try Pending.wait(move p3)) == .Ok(30)
+    match move stash.pop() {
+        .Some(first) => { let _ = first.send(10) }
+        .None => assert false
+    }
+    assert (try Pending.wait(move p1)) == .Ok(10)
+    assert stash.clear() == 1
+    assert (try Pending.wait(move p2)) == .Err(.NoReply)
+    let (r4, p4) = Reply.pair<u64>()
+    let (r5, p5) = Reply.pair<u64>()
+    match move stash.push(move r4) { .Ok(_) => {}, .Err(r) => r.decline() }
+    match move stash.push(move r5) { .Ok(_) => {}, .Err(r) => r.decline() }
+    let drained = Vec.new<Reply<u64>>()
+    assert stash.drain_into(mut drained) == 2
+    Stash.close(move stash)
+    let seq: u64 = 100
+    for r in move drained {
+        seq += 1
+        let _ = r.send(seq)
+    }
+    assert (try Pending.wait(move p4)) == .Ok(101)
+    assert (try Pending.wait(move p5)) == .Ok(102)
+}
+
+test "reply and pending handle send, decline, reject, try_take, cancel, and timeout" {
+    let (r1, p1) = Reply.pair<u64>()
+    let p1 = match move Pending.try_take(move p1) {
+        .Err(still) => move still
+        .Ok(_) => { r1.decline(); assert false; return }
+    }
+    assert r1.send(99) == .Ok(())
+    match move Pending.try_take(move p1) {
+        .Ok(res) => assert res == .Ok(99)
+        .Err(still) => { Pending.cancel(move still); assert false }
+    }
+
+    let (r2, p2) = Reply.pair<u64>()
+    r2.decline()
+    assert (try Pending.wait(move p2)) == .Err(.NoReply)
+
+    let (r3, p3) = Reply.pair<u64>()
+    r3.reject(.Failed)
+    assert (try Pending.wait(move p3)) == .Err(.Failed)
+
+    let (r4, p4) = Reply.pair<u64>()
+    assert !r4.is_closed()
+    Pending.cancel(move p4)
+    assert r4.is_closed()
+    assert r4.send(55) == .Err(55)
+
+    let (r5, p5) = Reply.pair<u64>()
+    assert (try Pending.wait_within(move p5, std.time.millis(1))) == .Err(.Timeout)
+    assert r5.is_closed()
+    r5.decline()
+}
+
+test "inbox runs tell, typed ask, pipelined request, stop veto, and disconnect" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, inbox) = open<CoreMsg>()?
+        defer inbox.close()
+        let stopped = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move stopped)
+        let exit = scope {
+            let t = fork {
+                inbox.run(CoreCounter { total: 0, veto: false, stopped_flag: .Some(stopped.share()) })
+            }
+            match move addr.tell(.Add(10)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+            match move addr.tell(.Add(32)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+            assert (try addr.ask<CoreMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(42)
+            match move try addr.request<CoreMsg, str>({ move r => .Label(move r) }) {
+                .Ok(p_label) => {
+                    match move try addr.request<CoreMsg, u64>({ move r => .Get(move r) }) {
+                        .Ok(p_num) => {
+                            assert (try Pending.wait(move p_label)) == .Ok("count=42")
+                            assert (try Pending.wait(move p_num)) == .Ok(42)
+                        }
+                        .Err(_) => { Pending.cancel(move p_label); assert false }
+                    }
+                }
+                .Err(_) => assert false
+            }
+            // Veto a graceful stop once, then confirm actor is still alive.
+            match move addr.tell(.VetoNext) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            assert (try addr.ask<CoreMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(42)
+            addr.stop()
+            match move addr.tell(.Add(8)) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            assert (try addr.ask<CoreMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(50)
+            // Release last Address -> Disconnect.Stop ends actor cleanly.
+            Address.release(move addr)
+            t.join_ok()
+        }
+        assert exit == .Normal
+        assert (Shared.with(stopped) { a => a.load(.SeqCst) }) == 1
+    }
+}
+
+test "inbox kill interrupts and declines queued replies without hanging" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, inbox) = open<CoreMsg>(MailboxConfig { capacity: .Some(16) }, .KeepAlive)?
+        defer inbox.close()
+        defer addr.release()
+        let gate = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move gate)
+        let exit = scope {
+            let t = fork {
+                inbox.run(CoreCounter { total: 0, veto: true, stopped_flag: .None })
+            }
+            match move addr.tell(.Hold(gate.share())) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            let p_res = try addr.request<CoreMsg, u64>({ move r => .Get(move r) })
+            addr.kill()
+            Shared.with(gate) { f => f.notify_all() }
+            match move p_res {
+                .Ok(pending) => assert (try Pending.wait(move pending)) == .Err(.NoReply)
+                .Err(_) => assert false
+            }
+            assert (try addr.wait()) == .Ok(.Killed)
+            assert !addr.is_alive()
+            t.join_ok()
+        }
+        assert exit == .Killed
+    }
+}
+
+test "inbox enforces Reject, DropNewest, DropOldest, and tell_within backpressure" {
+    let (a_rej, ib_rej) = open<u64>(MailboxConfig { capacity: .Some(2), overflow: .Reject })?
+    assert a_rej.tell(1) is .Ok
+    assert a_rej.tell(2) is .Ok
+    assert a_rej.tell(3) is .Err
+    a_rej.release()
+    ib_rej.close()
+
+    let (a_dn, ib_dn) = open<u64>(MailboxConfig { capacity: .Some(1), overflow: .DropNewest })?
+    assert a_dn.tell(10) is .Ok
+    assert a_dn.tell(20) is .Ok
+    let c_dn = a_dn.cell()
+    assert c_dn.dropped() == 1
+    assert !(pipe(a_dn) { 30u64 })
+    assert c_dn.dropped() == 2
+    c_dn.release()
+    a_dn.release()
+    ib_dn.close()
+
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        // DropOldest declines the evicted oldest Reply and answers the newest.
+        let (a_do, ib_do) = open<CoreMsg>(MailboxConfig { capacity: .Some(2), overflow: .DropOldest })?
+        defer ib_do.close()
+        let p1_res = try a_do.request<CoreMsg, u64>({ move r => .Get(move r) })
+        match move a_do.tell(.Add(7)) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+        let p2_res = try a_do.request<CoreMsg, u64>({ move r => .Get(move r) })
+        scope {
+            let t = fork { ib_do.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            match move p1_res {
+                .Ok(p1) => assert (try Pending.wait(move p1)) == .Err(.NoReply)
+                .Err(_) => assert false
+            }
+            match move p2_res {
+                .Ok(p2) => assert (try Pending.wait(move p2)) == .Ok(7)
+                .Err(_) => assert false
+            }
+            a_do.release()
+            let _ = t.join_ok()
+        }
+
+        // tell_within genuinely blocks producer until consumer drains, and times out when stalled.
+        let (a_blk, ib_blk) = open<CoreMsg>(MailboxConfig { capacity: .Some(1), overflow: .Reject })?
+        defer ib_blk.close()
+        let blk_cell = a_blk.cell()
+        defer blk_cell.release()
+        let gate = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move gate)
+        let sent_all = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move sent_all)
+        scope {
+            let t_actor = fork { ib_blk.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            match move a_blk.tell(.Hold(gate.share())) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            let t_prod = fork {
+                for i in 1u64..=4u64 {
+                    match move a_blk.tell_within(.Add(i), std.time.seconds(5)) {
+                        .Ok(_) => {}
+                        .Err(e) => { Message.decline(e.into_inner()); assert false }
+                    }
+                }
+                Shared.with(sent_all) { a => a.store(1, .SeqCst) }
+            }
+            // Deterministically wait until the actor is inside `.Hold`, the 1-slot mailbox is full,
+            // and `t_prod` is actually parked in `room_waiters`.
+            let parked_ok = false
+            for _ in 0..5000 {
+                if a_blk.load() >= 2 && cell_waiter_count(blk_cell) >= 1 {
+                    parked_ok = true
+                    break
+                }
+                let spin_wf = std.sync.WaitFlag.new()
+                let _ = spin_wf.wait_timeout(1_000_000)
+                std.sync.WaitFlag.close(move spin_wf)
+            }
+            assert parked_ok
+            assert (Shared.with(sent_all) { a => a.load(.SeqCst) }) == 0
+            // ask on a stalled full mailbox respects its deadline instead of blocking forever.
+            assert (try a_blk.ask<CoreMsg, u64>(std.time.millis(10), { move r => .Get(move r) })) == .Err(.Timeout)
+            Shared.with(gate) { f => f.notify_all() }
+            t_prod.join_ok()
+            assert (Shared.with(sent_all) { a => a.load(.SeqCst) }) == 1
+            assert (try a_blk.ask<CoreMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(10)
+            a_blk.shutdown()
+            let _ = t_actor.join_ok()
+        }
+        a_blk.release()
+    }
+}
+
+test "inbox supports effectful run_with, reply forwarding, and pipe" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let audit_sum = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move audit_sum)
+        let (addr, inbox) = open<CoreMsg>()?
+        defer inbox.close()
+        defer addr.release()
+        let (proxy_addr, proxy_inbox) = open<CoreMsg>()?
+        defer proxy_inbox.close()
+        defer proxy_addr.release()
+        scope {
+            let t_back = fork {
+                provide { CoreAuditMem(audit_sum) } {
+                    inbox.run_with(
+                        0u64,
+                        { mut total, move ev, mut _ctx => match move ev {
+                            .Message(msg) => match move msg {
+                                .Add(n) => {
+                                    total += n
+                                    CoreAudit.record(n)
+                                    .Continue
+                                }
+                                .Get(r) => { let _ = r.send(total); .Continue }
+                                other => { Message.decline(move other); .Continue }
+                            }
+                            .Stopping => .Stop
+                            .Started | .Signal | .Restarting => .Continue
+                        } },
+                        { move _total, _r => {} },
+                    )
+                }
+            }
+            let t_proxy = fork {
+                proxy_inbox.run(CoreProxy { backend: addr.share() })
+            }
+            let t_pipe = fork {
+                pipe(addr) { CoreMsg.Add(25) }
+            }
+            assert t_pipe.join_ok()
+            assert (try proxy_addr.ask<CoreMsg, u64>(std.time.seconds(5), { move r => .Forward(move r) })) == .Ok(25)
+            proxy_addr.shutdown()
+            let _ = t_proxy.join_ok()
+            addr.shutdown()
+            let _ = t_back.join_ok()
+        }
+        assert (Shared.with(audit_sum) { a => a.load(.SeqCst) }) == 25
+    }
+}
+
+test "cell links and monitors work across heterogeneous actor types without deadlock" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (w_addr, w_ib) = open<WatchMsg>()?
+        defer w_ib.close()
+        defer w_addr.release()
+        let (a_addr, a_ib) = open<CoreMsg>()?
+        defer a_ib.close()
+        defer a_addr.release()
+        let (b_addr, b_ib) = open<CoreMsg>()?
+        defer b_ib.close()
+        defer b_addr.release()
+        let (c_addr, c_ib) = open<CoreMsg>()?
+        defer c_ib.close()
+        defer c_addr.release()
+        let (d_addr, d_ib) = open<CoreMsg>()?
+        defer d_ib.close()
+        defer d_addr.release()
+        let wc = w_addr.cell(); defer wc.release()
+        let ac = a_addr.cell(); defer ac.release()
+        let bc = b_addr.cell(); defer bc.release()
+        let cc = c_addr.cell(); defer cc.release()
+        let dc = d_addr.cell(); defer dc.release()
+        scope {
+            let tw = fork { w_ib.run(Watcher { trap: true, seen: [], waiters: Vec.new<(u64, Reply<Vec<str>>)>() }) }
+            let ta = fork { a_ib.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            let tb = fork { b_ib.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            let tc = fork { c_ib.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            let td = fork { d_ib.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+
+            let _ma = Cell.monitor(wc, ac)
+            let mb = Cell.monitor(wc, bc)
+            assert Cell.demonitor(wc, bc, mb)
+            Cell.link(wc, cc)
+            // Concurrent opposite-direction link stress.
+            let tl1 = fork { for _ in 0..32 { Cell.link(cc, dc) } }
+            let tl2 = fork { for _ in 0..32 { Cell.link(dc, cc) } }
+            tl1.join_ok()
+            tl2.join_ok()
+
+            a_addr.stop()
+            b_addr.stop()
+            match move c_addr.tell(.Fail("disk")) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+
+            assert (try dc.wait()) is .Ok(.LinkedExit)
+            assert (try ac.wait()) is .Ok
+            // Monitoring an already-dead cell delivers Down immediately.
+            let _ma2 = Cell.monitor(wc, ac)
+
+            match try w_addr.ask<WatchMsg, Vec<str>>(std.time.seconds(5), { move r => .WaitCount { want: 3, reply: move r } }) {
+                .Ok(seen) => {
+                    assert seen.len() == 3
+                    assert seen.contains("down:normal")
+                    assert seen.contains("exit:disk")
+                }
+                .Err(_) => assert false
+            }
+
+            w_addr.shutdown()
+            let _ = ta.join_ok(); let _ = tb.join_ok(); let _ = tc.join_ok(); let _ = td.join_ok(); let _ = tw.join_ok()
+        }
+    }
+}
+
+test "sync arbiter runs parallel workers and supports pinned per-worker state" {
+    match move try SyncArbiter.open<u64>(SyncArbiter.Config { workers: 0 }) {
+        .Err(e) => assert e == .InvalidConfig
+        .Ok(pair) => { let (a, s) = move pair; a.release(); s.close(); assert false }
+    }
+    let (a_sdo, s_sdo) = SyncArbiter.open<u64>(SyncArbiter.Config {
+        workers: 2,
+        mailbox: MailboxConfig { capacity: .Some(2), overflow: .DropOldest },
+    })?
+    assert a_sdo.tell(1) is .Ok && a_sdo.tell(2) is .Ok && a_sdo.tell(3) is .Ok
+    assert a_sdo.queued() == 2 && a_sdo.dropped() == 1
+    a_sdo.release()
+    s_sdo.close()
+
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, sa) = SyncArbiter.open<SyncMsg>(SyncArbiter.Config { workers: 3 })?
+        defer sa.close()
+        let barrier = Shared.new(std.sync.Barrier.new(3))
+        defer Shared.release(move barrier)
+        let exit = scope {
+            let t = fork { SyncArbiter.run_default<SyncWorker, SyncMsg>(sa) }
+            let r1 = try addr.request<SyncMsg, u64>({ move r => .Meet { barrier: barrier.share(), reply: move r } })
+            let r2 = try addr.request<SyncMsg, u64>({ move r => .Meet { barrier: barrier.share(), reply: move r } })
+            let r3 = try addr.request<SyncMsg, u64>({ move r => .Meet { barrier: barrier.share(), reply: move r } })
+            match move r1 { .Ok(p) => assert (try Pending.wait(move p)) == .Ok(1), .Err(_) => assert false }
+            match move r2 { .Ok(p) => assert (try Pending.wait(move p)) == .Ok(1), .Err(_) => assert false }
+            match move r3 { .Ok(p) => assert (try Pending.wait(move p)) == .Ok(1), .Err(_) => assert false }
+            for i in 1u64..=10u64 {
+                assert (try addr.ask<SyncMsg, u64>(std.time.seconds(5), { move r => .Square { n: i, reply: move r } })) == .Ok(i * i)
+            }
+            addr.release()
+            t.join_ok()
+        }
+        assert exit == .Normal
+
+        // Pinned (`!Portable`) per-worker state via `run_worker_with`.
+        let (pa, psa) = SyncArbiter.open<SyncMsg>(SyncArbiter.Config { workers: 2 })?
+        defer psa.close()
+        scope {
+            let tw = fork {
+                let _ = std.tasks.run_workers<ExitReason>(2) { idx =>
+                    let st = PinnedSyncState { worker_id: idx + 1, _pin: std.Pinned {} }
+                    SyncArbiter.run_worker_with(
+                        psa,
+                        move st,
+                        { mut s, move m, mut ctx => match move m {
+                            .Square { n, reply } => {
+                                let out = if ctx.worker_index() < 2 { n * 100 + s.worker_id } else { 0 }
+                                let _ = reply.send(out)
+                                .Continue
+                            }
+                            other => { Message.decline(move other); .Continue }
+                        } },
+                        { move _s, _r => {} },
+                    )
+                }
+            }
+            let got_p = (try pa.ask<SyncMsg, u64>(std.time.seconds(5), { move r => .Square { n: 19, reply: move r } })).unwrap_or(0)
+            assert got_p == 1901 || got_p == 1902
+            pa.release()
+            tw.join_ok()
+        }
+    }
+}
+
+test "chained A->B->C->D and self-referential Reply<Address<Self>> stay under MAX_TYPE_DEPTH" {
+    let (ad, id) = open<ChainD>()?; defer id.close(); defer ad.release()
+    let (ac, ic) = open<ChainC>()?; defer ic.close(); defer ac.release()
+    let (ab, ib) = open<ChainB>()?; defer ib.close(); defer ab.release()
+    let (aa, ia) = open<ChainA>()?; defer ia.close(); defer aa.release()
+    match move ac.tell(.To(ad.share())) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+    match move ab.tell(.To(ac.share())) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+    match move aa.tell(.To(ab.share())) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, inbox) = open<SelfAskMsg>(MailboxConfig {}, .KeepAlive)?
+        defer inbox.close()
+        defer addr.release()
+        scope {
+            let t = fork { inbox.run(SelfAskActor { me: addr.share() }) }
+            match move try addr.ask<SelfAskMsg, Address<SelfAskMsg>>(std.time.seconds(5), { move r => .Who(move r) }) {
+                .Ok(got_self) => {
+                    assert got_self.id() == addr.id()
+                    assert (try got_self.ask<SelfAskMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })) == .Ok(77)
+                    got_self.release()
+                }
+                .Err(_) => assert false
+            }
+            addr.shutdown()
+            let _ = t.join_ok()
+        }
+    }
+}

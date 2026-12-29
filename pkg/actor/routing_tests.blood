@@ -1,0 +1,364 @@
+/// Tests for `Registry`, `Group`, `PubSub`, and `Router` (RoundRobin, Random, SmallestMailbox,
+/// PowerOfTwo, rendezvous consistent hashing, and broadcast).
+namespace actor
+
+priv struct RouteSum {
+    priv total: Shared<Atomic<u64>>,
+}
+
+impl Actor<u64> for RouteSum {
+    fn handle(mut state: Self, move msg: u64, mut _context: Context<u64>) -> Outcome {
+        Shared.with(state.total) { a => { let _ = a.fetch_add(msg, .SeqCst) } }
+        .Continue
+    }
+
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let RouteSum { total } = move state
+        Shared.release_atomic(move total)
+    }
+}
+
+priv fn must_open_u64(cap: u64) -> (Address<u64>, Inbox<u64>) fails { Error } {
+    open<u64>(MailboxConfig { capacity: .Some(cap) })?
+}
+
+test "registry enforces uniqueness, replaces dead entries, and guards unregister_if" {
+    let (a1, ib1) = must_open_u64(64)?
+    errdefer { a1.release(); ib1.close() }
+    let (a2, ib2) = must_open_u64(64)?
+    let reg = Registry.new<u64>()
+    let id1 = a1.id()
+    let id2 = a2.id()
+
+    assert reg.register("auth", a1)
+    // Duplicate live registration rejected (borrows address, stores WeakAddress).
+    assert !reg.register("auth", a2)
+    assert reg.contains("auth")
+    assert reg.register("billing", a2)
+    assert reg.names() == ["auth", "billing"]
+
+    // Stop a1 -> register("auth", a2) auto-replaces the dead entry.
+    ib1.close()
+    assert reg.register("auth", a2)
+    // Dying a1 cannot unregister its replacement a2.
+    assert !reg.unregister_if("auth", id1)
+    assert reg.contains("auth")
+    assert reg.unregister_if("auth", id2)
+    assert !reg.contains("auth")
+
+    // `get` auto-prunes dead entry; `prune` reports count.
+    ib2.close()
+    assert reg.prune() == 1
+    assert reg.len() == 0
+
+    a1.release()
+    a2.release()
+    reg.release()
+}
+
+test "group and pubsub deduplicate, fan out, report full, and prune dead/empty topics" {
+    let (a1, ib1) = must_open_u64(1)?
+    errdefer { a1.release(); ib1.close() }
+    let (a2, ib2) = must_open_u64(4)?
+    let id1 = a1.id()
+    let id2 = a2.id()
+
+    let grp = Group.new<u64>()
+    assert grp.join(a1.share())
+    assert !grp.join(a1.share())
+    assert grp.join(a2.share())
+    assert grp.broadcast(10) == Group.Report { delivered: 2, full: 0, closed: 0 }
+    // a1 is now full (cap=1), a2 still has room.
+    assert grp.broadcast(20) == Group.Report { delivered: 1, full: 1, closed: 0 }
+    assert grp.leave(id1)
+    assert !grp.contains(id1) && grp.contains(id2)
+    grp.release()
+
+    let ps = PubSub.new<u64>()
+    assert ps.subscribe("news", a2.share())
+    assert !ps.subscribe("news", a2.share())
+    assert ps.subscribe("alerts", a2.share())
+    assert ps.topic_count() == 2
+    assert ps.publish("news", 30) == Group.Report { delivered: 1, full: 0, closed: 0 }
+    assert ps.publish("missing", 30) == Group.Report { delivered: 0, full: 0, closed: 0 }
+    assert ps.unsubscribe("news", id2)
+    assert ps.topic_count() == 1
+    ib2.close()
+    assert ps.prune() == 1
+    assert ps.topic_count() == 0
+    ps.release()
+
+    ib1.close()
+    a1.release()
+    a2.release()
+}
+
+test "router implements RoundRobin, SmallestMailbox, PowerOfTwo, and rendezvous hashing" {
+    let (a1, ib1) = must_open_u64(64)?
+    errdefer { a1.release(); ib1.close() }
+    let (a2, ib2) = must_open_u64(64)?
+    errdefer { a2.release(); ib2.close() }
+    let (a3, ib3) = must_open_u64(64)?
+    errdefer { a3.release(); ib3.close() }
+    let (a4, ib4) = must_open_u64(64)?
+    errdefer { a4.release(); ib4.close() }
+    let (a5, ib5) = must_open_u64(64)?
+
+    // RoundRobin exact cycle.
+    let rr = Router.new<u64>(.RoundRobin)
+    assert rr.tell(1) is .Err
+    assert rr.insert(a1.share()) && rr.insert(a2.share()) && rr.insert(a3.share())
+    assert rr.tell(1) is .Ok(x1) && x1 == a1.id()
+    assert rr.tell(2) is .Ok(x2) && x2 == a2.id()
+    assert rr.tell(3) is .Ok(x3) && x3 == a3.id()
+    assert rr.tell(4) is .Ok(x4) && x4 == a1.id()
+    rr.release()
+
+    // SmallestMailbox picks `a4` (queued = 0) over `a1` (queued = 2).
+    let sm = Router.new<u64>(.SmallestMailbox)
+    assert sm.insert(a1.share()) && sm.insert(a4.share())
+    assert sm.tell(10) is .Ok(s1) && s1 == a4.id()
+    assert sm.tell(11) is .Ok(s2) && s2 == a4.id()
+    sm.release()
+
+    // PowerOfTwo with 2 routees always picks the strictly less-loaded one (`a5` has 0, `a1` has 2).
+    let p2c = Router.new<u64>(.PowerOfTwo, 99)
+    assert p2c.insert(a1.share()) && p2c.insert(a5.share())
+    assert p2c.tell(1) is .Ok(p1) && p1 == a5.id()
+    p2c.release()
+
+    // Rendezvous (HRW) consistent hashing: adding a 5th routee only moves keys TO the 5th routee,
+    // and moves roughly 1/5 (~20%) of 500 keys.
+    let hrw = Router.new<u64>(.RoundRobin)
+    assert hrw.insert(a1.share()) && hrw.insert(a2.share()) && hrw.insert(a3.share()) && hrw.insert(a4.share())
+    let before: Vec<Id> = Vec.with_capacity(500)
+    for k in 0u64..500u64 {
+        match move hrw.pick_key(k) {
+            .Some(picked) => { before.push(picked.id()); picked.release() }
+            .None => assert false
+        }
+    }
+    assert hrw.insert(a5.share())
+    let moved: u64 = 0
+    for k in 0u64..500u64 {
+        match move hrw.pick_key(k) {
+            .Some(picked) => {
+                let pid = picked.id()
+                picked.release()
+                if pid != before[k] {
+                    // Monotonicity: a moved key MUST move to the newly added routee.
+                    assert pid == a5.id()
+                    moved += 1
+                }
+            }
+            .None => assert false
+        }
+    }
+    assert moved >= 50 && moved <= 160
+
+    // Closing a routee causes `tell` to prune it and route to a live sibling.
+    ib1.close(); ib2.close(); ib3.close(); ib4.close()
+    assert hrw.tell(999) is .Ok(last) && last == a5.id()
+    assert hrw.len() == 1
+    hrw.release()
+
+    ib5.close()
+    a1.release(); a2.release(); a3.release(); a4.release(); a5.release()
+}
+
+test "router broadcast and pubsub deliver concurrently to Pool actors" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<RouteSum, u64>(Pool.Config { workers: 2, shards: 4 })?
+        let total = Shared.new_atomic<u64>(0)
+        let router = Router.new<u64>(.RoundRobin)
+        scope {
+            let t = fork { pool.run() }
+            for _ in 0..4 {
+                match move pool.spawn(RouteSum { total: total.share() }) {
+                    .Ok(a) => { assert router.insert(move a) }
+                    .Err(e) => { Actor.stopped(move e.state, .Shutdown); assert false }
+                }
+            }
+            let rep = router.broadcast(10)
+            assert rep == Group.Report { delivered: 4, full: 0, closed: 0 }
+            for _ in 0..4 {
+                assert router.tell(5) is .Ok
+            }
+            router.release()
+            pool.shutdown()
+            t.join_ok()
+        }
+        assert (Shared.with(total) { a => a.load(.SeqCst) }) == 60
+        Shared.release_atomic(move total)
+        pool.release()
+    }
+}
+
+test "group broadcast_with, pubsub unsubscribe_all, and router ask_key work end to end" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (a1, ib1) = open<CoreMsg>()?; defer ib1.close(); defer a1.release()
+        let (a2, ib2) = open<CoreMsg>()?; defer ib2.close(); defer a2.release()
+        let ps = PubSub.new<CoreMsg>(); defer ps.release()
+        let grp = Group.new<CoreMsg>(); defer grp.release()
+        let rt = Router.new<CoreMsg>(.Random, 123); defer rt.release()
+        assert ps.subscribe("t1", a1.share())
+        assert ps.subscribe("t2", a1.share())
+        assert ps.subscribe("t1", a2.share())
+        assert grp.join(a1.share()) && grp.join(a2.share())
+        assert rt.insert(a1.share()) && rt.insert(a2.share())
+        scope {
+            let t1 = fork { ib1.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            let t2 = fork { ib2.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            assert (grp.broadcast_with() { CoreMsg.Add(3) }) == Group.Report { delivered: 2, full: 0, closed: 0 }
+            assert (ps.publish_with("t1") { CoreMsg.Add(7) }) == Group.Report { delivered: 2, full: 0, closed: 0 }
+            assert ps.unsubscribe_all(a1.id()) == 2
+            assert ps.topic_count() == 1
+            assert (try rt.ask_key<CoreMsg, u64>(42, std.time.seconds(5), { move r => .Get(move r) })) == .Ok(10)
+            assert (try rt.ask<CoreMsg, u64>(std.time.seconds(5), { move r => .Get(move r) })) == .Ok(10)
+            match move rt.tell_hashed("tenant-9", .Add(5)) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            a1.shutdown(); a2.shutdown()
+            let _ = t1.join_ok(); let _ = t2.join_ok()
+        }
+    }
+}
+
+priv enum RejectMsg {
+    RejectClosed(Reply<u64>),
+    OkVal(Reply<u64>),
+}
+
+impl Message for RejectMsg {
+    fn decline(move m: RejectMsg) {
+        match move m {
+            .RejectClosed(r) | .OkVal(r) => r.decline()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RejectActor {}
+
+impl Actor<RejectMsg> for RejectActor {
+    fn handle(mut _s: Self, move m: RejectMsg, mut _ctx: Context<RejectMsg>) -> Outcome {
+        match move m {
+            .RejectClosed(r) => { r.reject(.Closed); .Continue }
+            .OkVal(r) => { let _ = r.send(99); .Continue }
+        }
+    }
+    fn stopped(move _s: Self, _r: ExitReason) {}
+}
+
+test "router ask and ask_key keep healthy routee on Reply.reject(.Closed) and normalize RR cursor" {
+    // P1 #23: `Reply.reject(.Closed)` must not evict an open routee.
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, ib) = open<RejectMsg>()?; defer ib.close(); defer addr.release()
+        let rt = Router.new<RejectMsg>(.RoundRobin, 7); defer rt.release()
+        assert rt.insert(addr.share())
+        scope {
+            let t = fork { ib.run(RejectActor {}) }
+            assert (try rt.ask<RejectMsg, u64>(std.time.seconds(5), { move r => .RejectClosed(move r) })) == .Err(.Closed)
+            assert rt.len() == 1
+            assert (try rt.ask_key<RejectMsg, u64>(11, std.time.seconds(5), { move r => .RejectClosed(move r) })) == .Err(.Closed)
+            assert rt.len() == 1
+            assert (try rt.ask<RejectMsg, u64>(std.time.seconds(5), { move r => .OkVal(move r) })) == .Ok(99)
+            // Once the routee actually closes, `ask` evicts it.
+            addr.shutdown()
+            let _ = t.join_ok()
+            assert (try rt.ask<RejectMsg, u64>(std.time.seconds(5), { move r => .OkVal(move r) })) == .Err(.Closed)
+            assert rt.len() == 0
+        }
+    }
+
+    // P2: RoundRobin cursor stays normalized across removals (even after wrapping past `len`).
+    let (a, iba) = open<u64>()?; defer iba.close(); defer a.release()
+    let (b, ibb) = open<u64>()?; defer ibb.close(); defer b.release()
+    let (c, ibc) = open<u64>()?; defer ibc.close(); defer c.release()
+    let rr = Router.new<u64>(.RoundRobin); defer rr.release()
+    assert rr.insert(a.share()) && rr.insert(b.share()) && rr.insert(c.share())
+    // 4 picks: A, B, C, A -> next expected is B.
+    for _ in 0..4 {
+        let .Some(p) = rr.pick() else { assert false; return }
+        p.release()
+    }
+    // Force an unnormalized cursor equivalent to index 1 (`4 % 3 == 1`) and remove C (idx 2).
+    Shared.with_mutex(rr.inner) { inner => inner.cursor = 4 }
+    assert rr.remove(c.id())
+    let .Some(p1) = rr.pick() else { assert false; return }
+    assert p1.id() == b.id()
+    p1.release()
+    // Re-insert C -> [A, B, C], set cursor = 4 (pointing at B), remove A (idx 0) -> next is still B.
+    assert rr.insert(c.share())
+    Shared.with_mutex(rr.inner) { inner => inner.cursor = 4 }
+    assert rr.remove(a.id())
+    let .Some(p2) = rr.pick() else { assert false; return }
+    assert p2.id() == b.id()
+    p2.release()
+    // Remove remaining entries -> cursor resets to 0.
+    assert rr.remove(b.id()) && rr.remove(c.id())
+    assert (Shared.with_mutex(rr.inner) { inner => inner.cursor }) == 0
+}
+
+test "registry replace drops closed addresses and len/names drain more than 256 exits" {
+    // P1 #24: replacing with a closed/stopped address removes and returns the prior live entry and
+    // never retains the dead entry (even without calling `prune()`).
+    let reg = Registry.new<u64>(); defer reg.release()
+    let (live_a, ib_a) = open<u64>()?; defer ib_a.close(); defer live_a.release()
+    let (dead_b, ib_b) = open<u64>()?
+    ib_b.close()
+    assert reg.register("svc", live_a)
+    match move reg.replace("svc", dead_b) {
+        .Some(prev) => { assert prev.id() == live_a.id(); prev.release() }
+        .None => assert false
+    }
+    dead_b.release()
+    assert reg.len() == 0
+    assert reg.names().len() == 0
+    assert (Shared.with_mutex(reg.inner) { inner => inner.slots.len() == 0 && inner.by_id.len() == 0 })
+
+    // Also cover a closing (not-yet-stopped) address.
+    let (closing_c, ib_c) = open<u64>()?; defer ib_c.close()
+    closing_c.shutdown()
+    match move reg.replace("svc", closing_c) {
+        .Some(prev) => { prev.release(); assert false }
+        .None => {}
+    }
+    let cc = closing_c.cell()
+    assert cell_rel_counts(cc).3 == 0
+    cc.release()
+    closing_c.release()
+    assert reg.len() == 0
+
+    // P2: `len()` and `names()` drain all queued exits past the 256-item single-batch cap.
+    let r_len = Registry.new<u64>(); defer r_len.release()
+    let r_names = Registry.new<u64>(); defer r_names.release()
+    let (keep, ib_keep) = open<u64>()?; defer ib_keep.close(); defer keep.release()
+    assert r_len.register("keep", keep)
+    assert r_names.register("keep", keep)
+    // Register all 300 BEFORE closing any so `register` cannot drain exits one-by-one.
+    let batch = Vec.with_capacity<(Address<u64>, Inbox<u64>)>(300)
+    for i in 0u64..300u64 {
+        match move try open<u64>() {
+            .Ok(pair) => {
+                let (a, ib) = move pair
+                assert r_len.register("n$i", a)
+                assert r_names.register("n$i", a)
+                batch.push((move a, move ib))
+            }
+            .Err(e) => {
+                for (a, ib) in move batch { a.release(); ib.close() }
+                fail e
+            }
+        }
+    }
+    for (a, ib) in move batch {
+        a.release()
+        ib.close()
+    }
+    assert (Shared.with_mutex(r_len.inner) { inner => inner.exits.len() }) == 300
+    assert (Shared.with_mutex(r_names.inner) { inner => inner.exits.len() }) == 300
+    assert r_len.len() == 1
+    assert r_names.names() == ["keep"]
+}

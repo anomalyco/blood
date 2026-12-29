@@ -1,0 +1,491 @@
+/// OTP `gen_statem` / Akka Typed finite-state-machine actor ([[Machine]] and [[StateMachine]]).
+///
+/// [[Machine]] implements [[Actor]] directly, so the same state machine runs unchanged inside a
+/// pure deterministic [[Arbiter]], a live pinned [[Arbiter.Live]], a dedicated [[Inbox]], or a
+/// 100k-actor M:N [[Pool]]. Supports:
+/// - typed `state` (`S: Clone + Eq + Storable`, including states holding `str` or `Vec`) paired
+///   with possibly linear `data` (`D: ?Discard`),
+/// - bounded `postpone` (auto-replayed in FIFO order ahead of newer mailbox messages after a
+///   state change or `RepeatState` settles),
+/// - `state_timeout` (auto-cancelled on state change or `RepeatState`; stale queued ticks are
+///   suppressed by `ActorFrame` before dispatch),
+/// - `event_timeout` (auto-cancelled on the next incoming message or signal),
+/// - `next_event` (internal self-events processed immediately before external messages, bounded by
+///   `max_internal_steps`, excluding the triggering outer event),
+/// - optional `state_enter` events (`Event.Enter { previous }`), and
+/// - `stopping` / `restarting` lifecycle forwarding.
+namespace actor
+
+/// Configuration for [[Machine]].
+@derive(Copy, Eq, Show)
+pub struct Machine.Config {
+    /// Maximum postponed messages buffered simultaneously; overflowing fails the actor.
+    pub max_postponed: u64 = 64,
+    /// Emit `Machine.Event.Enter { previous }` on initial start and on every state change or
+    /// `RepeatState`.
+    pub state_enter: bool = false,
+    /// Hard cap on chained `next_event` / `Enter` dispatches per outer event (`>= 1`).
+    pub max_internal_steps: u64 = 64,
+}
+
+/// Event delivered to [[StateMachine.on_event]].
+pub enum Machine.Event<S, M> {
+    /// External (or replayed postponed) user message.
+    Message(M),
+    /// Internal event inserted by [[Machine.Actions.next_event]].
+    Internal(M),
+    /// Emitted when entering a state (when `Machine.Config.state_enter` is `true`).
+    Enter { previous: Option<S> },
+    /// Armed state timeout fired before any state change.
+    StateTimeout { tag: u64 },
+    /// Armed event timeout fired before any subsequent event.
+    EventTimeout { tag: u64 },
+    /// Other system signal (user timer, receive timeout, `Down`, or trapped `Exit`).
+    Signal(Signal),
+}
+
+impl<S, M: ?Discard + Message> Message for Machine.Event<S, M> {
+    fn decline(move ev: Machine.Event<S, M>) {
+        match move ev {
+            .Message(msg) | .Internal(msg) => Message.decline(move msg)
+            .Enter | .StateTimeout | .EventTimeout | .Signal => {}
+        }
+    }
+}
+
+/// Transition returned by [[StateMachine.on_event]].
+pub enum Machine.Transition<S, M> {
+    /// Stay in the current state without replaying postponed events or cancelling `state_timeout`.
+    Keep,
+    /// Move to `next`. When `next != current`, cancels `state_timeout`, emits `Enter` (if enabled),
+    /// and replays postponed messages in FIFO order once chained internal events finish.
+    Next(S),
+    /// Re-enter the current state: cancels `state_timeout`, emits `Enter` (if enabled), and
+    /// replays postponed messages in FIFO order once chained internal events finish.
+    RepeatState,
+    /// Stay in the current state and buffer `msg` until the next state change or `RepeatState`
+    /// (declined instead of buffered while draining shutdown, matching [[Context.stash]]).
+    Postpone(M),
+    /// Stop the machine with the given [[ExitReason]].
+    Stop(ExitReason),
+}
+
+@derive(Copy, Eq)
+priv enum FsmTimeoutOp {
+    Keep,
+    Cancel,
+    Set { delay: std.time.Duration, tag: u64 },
+}
+
+/// Side-effect actions collected during one [[StateMachine]] callback.
+pub struct Machine.Actions<M> {
+    priv state_timeout: FsmTimeoutOp,
+    priv event_timeout: FsmTimeoutOp,
+    priv internal: Queue<M>,
+    priv postponed: Queue<M>,
+}
+
+@inline
+priv fn machine_actions_new<M: ?Discard>() -> Machine.Actions<M> {
+    Machine.Actions<M> {
+        state_timeout: .Keep,
+        event_timeout: .Keep,
+        internal: queue_new<M>(),
+        postponed: queue_new<M>(),
+    }
+}
+
+/// Arms (or replaces) the state timeout, automatically cancelled on state transition.
+@inline
+pub fn Machine.Actions.set_state_timeout<M: ?Discard>(
+    mut a: Machine.Actions<M>,
+    delay: std.time.Duration,
+    tag: u64 = 0,
+) {
+    a.state_timeout = .Set { delay, tag }
+}
+
+/// Cancels any active state timeout.
+@inline
+pub fn Machine.Actions.cancel_state_timeout<M: ?Discard>(mut a: Machine.Actions<M>) {
+    a.state_timeout = .Cancel
+}
+
+/// Arms (or replaces) the event timeout, automatically cancelled on the next incoming event.
+@inline
+pub fn Machine.Actions.set_event_timeout<M: ?Discard>(
+    mut a: Machine.Actions<M>,
+    delay: std.time.Duration,
+    tag: u64 = 0,
+) {
+    a.event_timeout = .Set { delay, tag }
+}
+
+/// Cancels any active event timeout.
+@inline
+pub fn Machine.Actions.cancel_event_timeout<M: ?Discard>(mut a: Machine.Actions<M>) {
+    a.event_timeout = .Cancel
+}
+
+/// Inserts an internal event processed immediately after the current callback returns, ahead of
+/// postponed and external mailbox messages.
+@inline
+pub fn Machine.Actions.next_event<M: ?Discard + Storable + Message>(mut a: Machine.Actions<M>, move msg: M) {
+    queue_push_back(mut a.internal, move msg)
+}
+
+/// Buffers `msg` to be replayed in FIFO order on the next state change or `RepeatState` (after the
+/// current callback completes; declined instead of buffered while draining shutdown, matching
+/// [[Context.stash]]).
+@inline
+pub fn Machine.Actions.postpone<M: ?Discard + Storable + Message>(mut a: Machine.Actions<M>, move msg: M) {
+    queue_push_back(mut a.postponed, move msg)
+}
+
+/// Pure callback trait driving a [[Machine]] (implemented on the machine's data type `D`).
+pub trait StateMachine<S, M: ?Discard> {
+    /// Called once when the actor starts, before any initial `Enter` or message event.
+    fn init(
+        mut _data: Self,
+        _state: S,
+        mut _actions: Machine.Actions<M>,
+        mut _context: Context<M>,
+    ) -> Outcome {
+        .Continue
+    }
+
+    /// Handles one state-machine event and returns the next [[Machine.Transition]].
+    fn on_event(
+        mut data: Self,
+        state: S,
+        move event: Machine.Event<S, M>,
+        mut actions: Machine.Actions<M>,
+        mut context: Context<M>,
+    ) -> Machine.Transition<S, M>
+
+    /// Called on a graceful stop request; return `.Continue` to veto.
+    fn stopping(mut _data: Self, _state: S, _reason: ExitReason, mut _context: Context<M>) -> Running {
+        .Stop
+    }
+
+    /// Called before resuming after an in-place `Inbox.run_restarting` restart (runtime timers have
+    /// already been cancelled and cleared).
+    fn restarting(mut _data: Self, _state: S, _reason: ExitReason, mut _context: Context<M>) -> Outcome {
+        .Continue
+    }
+
+    /// Consumes `data` when the machine terminates (supports linear `D`).
+    fn terminate(move data: Self, state: S, reason: ExitReason)
+}
+
+/// Actor wrapper executing a [[StateMachine]] with state `S`, data `D`, and message `M`.
+pub struct Machine<S, D, M> {
+    priv state: S,
+    priv data: D,
+    priv config: Machine.Config,
+    priv postponed: Stash<M>,
+    priv state_timer: Option<TimerId>,
+    priv event_timer: Option<TimerId>,
+}
+
+/// Creates a new [[Machine]], returning `Err(SpawnError)` with unconsumed `data` when
+/// `config.max_internal_steps == 0`.
+pub fn Machine.new<S: std.Clone + Eq + Storable, D: ?Discard + Storable, M: ?Discard + Storable>(
+    move initial: S,
+    move data: D,
+    config: Machine.Config = Machine.Config {},
+) -> Result<Machine<S, D, M>, SpawnError<D>> {
+    if config.max_internal_steps == 0 {
+        return .Err(SpawnError { error: .InvalidConfig, state: move data })
+    }
+    .Ok(Machine<S, D, M> {
+        state: move initial,
+        data: move data,
+        config,
+        postponed: Stash.with_capacity<M>(config.max_postponed),
+        state_timer: .None,
+        event_timer: .None,
+    })
+}
+
+/// Current state value (cloned for non-`Copy` states).
+@inline
+pub fn Machine.state<S: std.Clone, D: ?Discard, M: ?Discard>(m: Machine<S, D, M>) -> S { m.state.clone() }
+
+/// Borrows the machine's current state in place.
+@inline
+pub fn Machine.state_view<S, D: ?Discard, M: ?Discard>(m: Machine<S, D, M>) -> view S from { m } { m.state }
+
+/// Borrows the machine's data in place.
+@inline
+pub fn Machine.data_view<S, D: ?Discard, M: ?Discard>(m: Machine<S, D, M>) -> view D from { m } { m.data }
+
+/// Number of currently postponed messages.
+@inline
+pub fn Machine.postponed_len<S, D: ?Discard, M: ?Discard>(m: Machine<S, D, M>) -> u64 {
+    m.postponed.len()
+}
+
+priv fn machine_cancel_state_timer<S, D: ?Discard, M: ?Discard>(
+    mut m: Machine<S, D, M>,
+    mut context: Context<M>,
+) {
+    if m.state_timer is .Some(tid) {
+        context.cancel_timer(tid)
+        m.state_timer = .None
+    }
+}
+
+priv fn machine_cancel_event_timer<S, D: ?Discard, M: ?Discard>(
+    mut m: Machine<S, D, M>,
+    mut context: Context<M>,
+) {
+    if m.event_timer is .Some(tid) {
+        context.cancel_timer(tid)
+        m.event_timer = .None
+    }
+}
+
+priv fn machine_apply_timeouts<S, D: ?Discard, M: ?Discard>(
+    mut m: Machine<S, D, M>,
+    st_op: FsmTimeoutOp,
+    ev_op: FsmTimeoutOp,
+    mut context: Context<M>,
+) {
+    match st_op {
+        .Keep => {}
+        .Cancel => machine_cancel_state_timer(mut m, mut context)
+        .Set { delay, tag } => {
+            machine_cancel_state_timer(mut m, mut context)
+            m.state_timer = .Some(context.schedule_once(delay, tag))
+        }
+    }
+    match ev_op {
+        .Keep => {}
+        .Cancel => machine_cancel_event_timer(mut m, mut context)
+        .Set { delay, tag } => {
+            machine_cancel_event_timer(mut m, mut context)
+            m.event_timer = .Some(context.schedule_once(delay, tag))
+        }
+    }
+}
+
+priv fn machine_push_postponed<S, D: ?Discard, M: ?Discard + Storable + Message>(
+    mut m: Machine<S, D, M>,
+    move msg: M,
+    draining: bool,
+) -> bool {
+    if draining {
+        Message.decline(move msg)
+        return true
+    }
+    match move m.postponed.push(move msg) {
+        .Ok(_) => true
+        .Err(overflow) => {
+            Message.decline(move overflow)
+            false
+        }
+    }
+}
+
+priv fn machine_drain_events<S: std.Clone + Eq + Storable, D: ?Discard + Storable + StateMachine<S, M>, M: ?Discard + Storable + Message>(
+    mut m: Machine<S, D, M>,
+    move first_outer: Option<Machine.Event<S, M>>,
+    move pending: Queue<Machine.Event<S, M>>,
+    mut context: Context<M>,
+) -> Outcome {
+    let limit = m.config.max_internal_steps
+    let internal_steps: u64 = 0
+    let to_replay = queue_new<M>()
+    let result: Outcome = .Continue
+    let outer = move first_outer
+    loop {
+        let (ev_opt, is_internal): (Option<Machine.Event<S, M>>, bool) = match move std.mem.take(mut outer) {
+            .Some(ev) => (.Some(move ev), false)
+            .None => (queue_pop_front(mut pending), true)
+        }
+        let .Some(ev) = ev_opt else { break }
+        if is_internal {
+            if internal_steps >= limit {
+                Message.decline(move ev)
+                result = .Fail("machine exceeded max_internal_steps")
+                break
+            }
+            internal_steps += 1
+        }
+        let actions = machine_actions_new<M>()
+        let cur = m.state.clone()
+        let tr = StateMachine.on_event(mut m.data, cur.clone(), move ev, mut actions, mut context)
+        let Machine.Actions { state_timeout, event_timeout, internal, postponed } = move actions
+        let changed = false
+        let stop_out: Option<Outcome> = .None
+        match move tr {
+            .Keep => {}
+            .Next(next) => {
+                if next != cur {
+                    m.state = move next
+                    changed = true
+                }
+            }
+            .RepeatState => { changed = true }
+            .Postpone(msg) => {
+                if !machine_push_postponed(mut m, move msg, context.draining) {
+                    stop_out = .Some(.Fail("machine postpone buffer full"))
+                }
+            }
+            .Stop(reason) => {
+                stop_out = .Some(.StopWith(reason))
+            }
+        }
+        // Snapshot only messages postponed *before* this transition so items postponed on the
+        // transitioning callback or inside subsequent `Enter` / `Internal` steps stay buffered for
+        // a future transition (never bypassing `max_internal_steps` or shutdown drain bounds).
+        if changed && stop_out is .None {
+            machine_cancel_state_timer(mut m, mut context)
+            let _ = stash_drain_to_queue(mut m.postponed, mut to_replay)
+        }
+        while postponed.len > 0 {
+            match move queue_pop_front(mut postponed) {
+                .Some(pmsg) => {
+                    if stop_out is .Some {
+                        Message.decline(move pmsg)
+                    } else if !machine_push_postponed(mut m, move pmsg, context.draining) {
+                        stop_out = .Some(.Fail("machine postpone buffer full"))
+                    }
+                }
+                .None => break
+            }
+        }
+        queue_decline(move postponed)
+        if stop_out is .Some(out) {
+            queue_decline(move internal)
+            result = out
+            break
+        }
+        machine_apply_timeouts(mut m, state_timeout, event_timeout, mut context)
+        // Prepend `internal` in FIFO order, and `Enter` ahead of them on state change.
+        while internal.len > 0 {
+            match move queue_pop_back(mut internal) {
+                .Some(imsg) => queue_push_front(mut pending, .Internal(move imsg))
+                .None => break
+            }
+        }
+        queue_decline(move internal)
+        if changed && m.config.state_enter {
+            queue_push_front(mut pending, .Enter { previous: .Some(cur) })
+        }
+    }
+    match move outer {
+        .Some(ev) => Message.decline(move ev)
+        .None => {}
+    }
+    queue_decline(move pending)
+    // Replay pre-transition postponed events once after chained `Enter`/`next_event` steps settle
+    // (and only if the machine is continuing; otherwise decline them immediately).
+    if result is .Continue && !(context.stop_req is .Terminate) {
+        while to_replay.len > 0 {
+            match move queue_pop_front(mut to_replay) {
+                .Some(msg) => context_push_unstashed(mut context, move msg)
+                .None => break
+            }
+        }
+    }
+    queue_decline(move to_replay)
+    result
+}
+
+impl<S: std.Clone + Eq + Storable, D: ?Discard + Storable + StateMachine<S, M>, M: ?Discard + Storable + Message> Actor<M> for Machine<S, D, M> {
+    fn started(mut m: Self, mut context: Context<M>) -> Outcome {
+        let actions = machine_actions_new<M>()
+        let out = StateMachine.init(mut m.data, m.state.clone(), mut actions, mut context)
+        let Machine.Actions { state_timeout, event_timeout, internal, postponed } = move actions
+        if !(out is .Continue) {
+            queue_decline(move internal)
+            queue_decline(move postponed)
+            return out
+        }
+        let overflowed = false
+        while postponed.len > 0 {
+            match move queue_pop_front(mut postponed) {
+                .Some(pmsg) => {
+                    if overflowed {
+                        Message.decline(move pmsg)
+                    } else if !machine_push_postponed(mut m, move pmsg, context.draining) {
+                        overflowed = true
+                    }
+                }
+                .None => break
+            }
+        }
+        queue_decline(move postponed)
+        if overflowed {
+            queue_decline(move internal)
+            return .Fail("machine postpone buffer full")
+        }
+        machine_apply_timeouts(mut m, state_timeout, event_timeout, mut context)
+        let pending = queue_new<Machine.Event<S, M>>()
+        if m.config.state_enter {
+            queue_push_back(mut pending, .Enter { previous: .None })
+        }
+        while internal.len > 0 {
+            match move queue_pop_front(mut internal) {
+                .Some(imsg) => queue_push_back(mut pending, .Internal(move imsg))
+                .None => break
+            }
+        }
+        queue_decline(move internal)
+        machine_drain_events(mut m, .None, move pending, mut context)
+    }
+
+    fn handle(mut m: Self, move msg: M, mut context: Context<M>) -> Outcome {
+        machine_cancel_event_timer(mut m, mut context)
+        machine_drain_events(mut m, .Some(.Message(move msg)), queue_new<Machine.Event<S, M>>(), mut context)
+    }
+
+    fn on_signal(mut m: Self, move signal: Signal, mut context: Context<M>) -> Outcome {
+        let ev: Machine.Event<S, M> = match move signal {
+            .Timer { id, tag } => {
+                if m.state_timer is .Some(stid) && stid == id {
+                    m.state_timer = .None
+                    machine_cancel_event_timer(mut m, mut context)
+                    .StateTimeout { tag }
+                } else if m.event_timer is .Some(etid) && etid == id {
+                    m.event_timer = .None
+                    .EventTimeout { tag }
+                } else {
+                    machine_cancel_event_timer(mut m, mut context)
+                    .Signal(.Timer { id, tag })
+                }
+            }
+            .ReceiveTimeout => {
+                machine_cancel_event_timer(mut m, mut context)
+                .Signal(.ReceiveTimeout)
+            }
+            .Exit { from, reason } => {
+                machine_cancel_event_timer(mut m, mut context)
+                .Signal(.Exit { from, reason })
+            }
+            .Down { monitor, actor, reason } => {
+                machine_cancel_event_timer(mut m, mut context)
+                .Signal(.Down { monitor, actor, reason })
+            }
+        }
+        machine_drain_events(mut m, .Some(move ev), queue_new<Machine.Event<S, M>>(), mut context)
+    }
+
+    fn stopping(mut m: Self, reason: ExitReason, mut context: Context<M>) -> Running {
+        StateMachine.stopping(mut m.data, m.state.clone(), reason, mut context)
+    }
+
+    fn restarting(mut m: Self, reason: ExitReason, mut context: Context<M>) -> Outcome {
+        m.state_timer = .None
+        m.event_timer = .None
+        StateMachine.restarting(mut m.data, m.state.clone(), reason, mut context)
+    }
+
+    fn stopped(move m: Self, reason: ExitReason) {
+        let Machine { state, data, postponed, .. } = move m
+        Stash.close(move postponed)
+        StateMachine.terminate(move data, state, reason)
+    }
+}

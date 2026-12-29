@@ -1,0 +1,1266 @@
+/// Per-turn [[Context]] and shared [[ActorFrame]] lifecycle engine driving [[Inbox]], [[Arbiter]]
+/// (pure and live), [[Pool]], and (internally) [[Silo]].
+///
+/// Operations record structured commands drained after each handler call (except live bounded
+/// [[Context.notify]], which reserves a `Cell` slot immediately, and live `DropOldest`
+/// [[Context.notify]], which briefly locks `UserBox` to admit in exact FIFO order), so handlers run
+/// with no runtime lock held across user code. Runners open one [[Context]] per turn (or per `Inbox` lifetime) and reuse it
+/// across batched events with zero per-message `Cell` refcount traffic.
+namespace actor
+
+priv const MAX_SIGNAL_STREAK: u32 = 16
+priv const MAX_SIGNAL_SKIPS: u32 = 64
+
+priv enum StopRequest {
+    Keep,
+    Stop(ExitReason),
+    Terminate(ExitReason),
+}
+
+@derive(Copy, Eq)
+priv enum TimeoutChange {
+    Unchanged,
+    Clear,
+    Set { ns: u64 },
+}
+
+@derive(Copy)
+priv struct LocalSend<M> {
+    priv target: Id,
+    priv msg: M,
+}
+
+/// Inline-first outbound `tell_local` buffer: the common 1-send-per-turn case (e.g. ping-pong,
+/// pipelines, ThreadRing) performs strictly zero heap allocations.
+priv struct Outbox<M> {
+    priv first: Option<LocalSend<M>>,
+    priv rest: Vec<LocalSend<M>>,
+}
+
+@inline
+priv fn outbox_new<M: ?Discard>() -> Outbox<M> {
+    Outbox<M> { first: .None, rest: Vec.new<LocalSend<M>>() }
+}
+
+@inline
+priv fn outbox_is_empty<M: ?Discard>(o: Outbox<M>) -> bool {
+    o.first is .None && o.rest.len() == 0
+}
+
+@inline
+priv fn outbox_push<M: ?Discard + Storable>(mut o: Outbox<M>, move item: LocalSend<M>) {
+    if o.first is .None && o.rest.len() == 0 {
+        let slot: Option<LocalSend<M>> = .Some(move item)
+        std.mem.swap(mut o.first, mut slot)
+        match move slot {
+            .Some(prev) => o.rest.push(move prev)
+            .None => {}
+        }
+    } else {
+        o.rest.push(move item)
+    }
+}
+
+@inline
+priv fn outbox_append_from<M: ?Discard + Storable>(mut dst: Outbox<M>, mut src: Outbox<M>) {
+    if outbox_is_empty(src) { return }
+    if outbox_is_empty(dst) {
+        std.mem.swap(mut dst, mut src)
+        return
+    }
+    match move std.mem.take(mut src.first) {
+        .Some(s) => outbox_push(mut dst, move s)
+        .None => {}
+    }
+    if src.rest.len() > 0 {
+        let batch = std.mem.replace(mut src.rest, Vec.new<LocalSend<M>>())
+        for s in move batch { outbox_push(mut dst, move s) }
+    }
+}
+
+@derive(Copy)
+priv enum TimerOp<M> {
+    Arm { id: TimerId, due_ns: u64, kind: TimerKind<M> },
+    Cancel { id: TimerId },
+}
+
+@derive(Copy, Eq)
+priv enum LinkOp {
+    Link { peer: Id },
+    Unlink { peer: Id },
+    Monitor { id: MonitorId, target: Id },
+    Demonitor { id: MonitorId, target: Id },
+    Stop { target: Id },
+    Kill { target: Id },
+}
+
+/// How a [[Context]] mints `TimerId` and `MonitorId` values.
+@derive(Copy, Eq)
+priv enum IdSource {
+    /// Deterministic local sequence (pure [[Arbiter]] and [[Silo]]).
+    Local,
+    /// Process-wide atomic counter ([[Inbox]], [[Pool]], [[Arbiter.Live]]).
+    Global,
+}
+
+/// Turn-scoped actor execution context shared by [[Inbox]], [[Arbiter]], [[Arbiter.Live]], and
+/// [[Pool]]. ([[SyncArbiter]] uses the narrower [[SyncContext]]; [[Silo]] uses [[GrainContext]].)
+pub struct Context<M> {
+    priv id: Id,
+    priv now_ns: u64,
+    priv status: Status,
+    priv trap_exit: bool,
+    priv closing: bool,
+    priv draining: bool,
+    priv restart_count: u64,
+    priv self_cap: Option<u64>,
+    priv queued_hint: u64,
+    priv flushed_rel: u64,
+    priv self_reserved: u64,
+    priv id_source: IdSource,
+    priv local_seq: u64,
+    priv stop_req: StopRequest,
+    priv timeout_change: TimeoutChange,
+    priv stash: Stash<M>,
+    priv unstashed: Queue<M>,
+    priv self_msgs: Queue<M>,
+    priv outbox: Outbox<M>,
+    priv timer_ops: Vec<TimerOp<M>>,
+    priv link_ops: Vec<LinkOp>,
+    priv self_cell: Option<Cell>,
+    /// Authoritative `UserBox` for live `Overflow.DropOldest` actors so [[Context.notify]] shares
+    /// one lock, capacity bound, and FIFO eviction order with external sends (`.None` otherwise).
+    priv drop_box: Option<Shared<Mutex<UserBox<M>>>>,
+}
+
+priv fn context_next_nz<M: ?Discard>(mut ctx: Context<M>) -> std.NonZeroU64 {
+    match ctx.id_source {
+        .Local => next_local_nonzero(mut ctx.local_seq)
+        .Global => next_global_nonzero()
+    }
+}
+
+priv fn timer_ops_decline<M: ?Discard + Message>(move ops: Vec<TimerOp<M>>) {
+    for op in move ops {
+        match move op {
+            .Arm { kind, .. } => timer_kind_decline(move kind)
+            .Cancel => {}
+        }
+    }
+}
+
+/// Declines queued `Arm` payloads and appends queued `Cancel` timer IDs (raw) into `cancel_ids` so
+/// stopping or restarting runners still remove timers cancelled earlier in the same turn from the
+/// shared `TimerTable` (since `frame_apply_step` already removed them from `f.timers`).
+priv fn timer_ops_decline_collect_cancels<M: ?Discard + Message>(
+    move ops: Vec<TimerOp<M>>,
+    mut cancel_ids: Vec<u64>,
+) {
+    for op in move ops {
+        match move op {
+            .Arm { kind, .. } => timer_kind_decline(move kind)
+            .Cancel { id } => cancel_ids.push(id.raw())
+        }
+    }
+}
+
+priv fn outbox_decline<M: ?Discard + Message>(move outbox: Outbox<M>) -> u64 {
+    let Outbox { first, rest } = move outbox
+    let n = rest.len()
+    match move first {
+        .Some(s) => {
+            let LocalSend { msg, .. } = move s
+            Message.decline(move msg)
+            n += 1
+        }
+        .None => {}
+    }
+    for s in move rest {
+        let LocalSend { msg, .. } = move s
+        Message.decline(move msg)
+    }
+    n
+}
+
+/// Applies `ops` to `table`, appending any cancelled/rejected `OnceMessage` payloads to `declined`
+/// so callers invoke `Message.decline` strictly outside any timer lock. Returns `true` if any timer
+/// was armed.
+priv fn apply_timer_ops<M: ?Discard + Storable>(
+    mut table: TimerTable<M>,
+    owner: Id,
+    move ops: Vec<TimerOp<M>>,
+    mut declined: Vec<M>,
+) -> bool {
+    let armed_any = false
+    for op in move ops {
+        match move op {
+            .Arm { id, due_ns, kind } => {
+                if timer_table_insert(mut table, id, owner, due_ns, move kind, mut declined) {
+                    armed_any = true
+                }
+            }
+            .Cancel { id } => {
+                let _ = timer_table_cancel(mut table, id, .Some(owner), mut declined)
+            }
+        }
+    }
+    armed_any
+}
+
+/// Combines a handler's returned [[Outcome]] with any `Context.stop` / `Context.terminate` call.
+/// Returns `.Some((reason, immediate))` when the actor should stop; `immediate == false` routes
+/// through `Actor.stopping` first.
+priv fn resolve_stop(outcome: Outcome, req: StopRequest) -> Option<(ExitReason, bool)> {
+    match req {
+        .Terminate(r) => return .Some((r.clone(), true))
+        .Stop | .Keep => {}
+    }
+    match outcome {
+        .Fail(msg) => .Some((.Failed { message: msg.clone() }, true))
+        .StopWith(r) => {
+            let imm = r.is_abnormal() || r is .Shutdown
+            .Some((r.clone(), imm))
+        }
+        .Stop => match req {
+            .Stop(r) => {
+                let imm = r.is_abnormal() || r is .Shutdown
+                .Some((r.clone(), imm))
+            }
+            .Terminate(r) => .Some((r.clone(), true))
+            .Keep => .Some((.Normal, false))
+        }
+        .Continue => match req {
+            .Stop(r) => {
+                let imm = r.is_abnormal() || r is .Shutdown
+                .Some((r.clone(), imm))
+            }
+            .Terminate(r) => .Some((r.clone(), true))
+            .Keep => .None
+        }
+    }
+}
+
+/// This actor's unique [[Id]].
+@inline
+pub fn Context.id<M: ?Discard>(c: Context<M>) -> Id { c.id }
+
+/// Monotonic timestamp (nanoseconds) for the current turn (virtual in pure [[Arbiter]]).
+@inline
+pub fn Context.now_ns<M: ?Discard>(c: Context<M>) -> u64 { c.now_ns }
+
+/// This actor's current lifecycle [[Status]].
+@inline
+pub fn Context.status<M: ?Discard>(c: Context<M>) -> Status { c.status }
+
+/// Number of times this actor has been restarted.
+@inline
+pub fn Context.restart_count<M: ?Discard>(c: Context<M>) -> u64 { c.restart_count }
+
+/// Whether linked peer exits are delivered as `Signal.Exit` instead of terminating this actor.
+@inline
+pub fn Context.trap_exit<M: ?Discard>(c: Context<M>) -> bool { c.trap_exit }
+
+/// Enables or disables trapping of linked peer exits (Erlang/OTP `process_flag(trap_exit, ...)`).
+@inline
+pub fn Context.set_trap_exit<M: ?Discard>(mut c: Context<M>, enabled: bool) {
+    c.trap_exit = enabled
+}
+
+/// Returns a shared [[Cell]] for this actor when running on a `Cell`-backed runtime ([[Inbox]],
+/// [[Pool]], or [[Arbiter.Live]]), or `.None` in a pure [[Arbiter]]. [[Cell.wait]] and
+/// [[Cell.wait_within]] require `std.sys.Clock`; effectful `*_with` / `on_stop` callbacks must
+/// never wait on their own cell.
+pub fn Context.cell<M: ?Discard>(c: Context<M>) -> Option<Cell> {
+    match c.self_cell {
+        .Some(cell) => .Some(cell.share())
+        .None => .None
+    }
+}
+
+/// Requests a graceful stop with `ExitReason.Normal` (invokes `Actor.stopping`, which may veto).
+@inline
+pub fn Context.stop<M: ?Discard>(mut c: Context<M>) {
+    if !(c.stop_req is .Terminate) {
+        c.stop_req = .Stop(.Normal)
+    }
+}
+
+/// Requests a stop with an explicit `reason` (`.Normal` invokes `Actor.stopping`; `.Shutdown` and
+/// abnormal reasons stop immediately).
+@inline
+pub fn Context.stop_with<M: ?Discard>(mut c: Context<M>, move reason: ExitReason) {
+    if !(c.stop_req is .Terminate) {
+        c.stop_req = .Stop(move reason)
+    }
+}
+
+/// Requests an immediate, non-vetoable stop (`ExitReason.Killed`), skipping `stopping` and
+/// declining remaining queued messages (Actix `Context::terminate`).
+@inline
+pub fn Context.terminate<M: ?Discard>(mut c: Context<M>) {
+    c.stop_req = .Terminate(.Killed)
+}
+
+/// Sets or clears the idle receive timeout. When set to `.Some(d)`, `Signal.ReceiveTimeout` fires
+/// once after `d` passes with no user message and an empty user/replay mailbox; user messages
+/// reset the deadline lazily (zero timer-heap work per message), while system signals do not.
+pub fn Context.set_receive_timeout<M: ?Discard>(mut c: Context<M>, timeout: Option<std.time.Duration>) {
+    c.timeout_change = match timeout {
+        .Some(d) => .Set { ns: duration_clamp_ns(d) }
+        .None => .Clear
+    }
+}
+
+/// Enqueues `msg` directly to this actor's own user mailbox, bounded by `MailboxConfig.capacity`
+/// so runaway self-notification cannot exhaust memory. Returns `Err(.Closed)` while draining
+/// shutdown and `Err(.Full)` when at capacity.
+@inline
+pub fn Context.notify<M: ?Discard + Storable + std.Portable + Message>(
+    mut c: Context<M>,
+    move msg: M,
+) -> Result<(), SendError<M>> {
+    if c.closing { return .Err(.Closed { item: move msg }) }
+    match c.self_cell {
+        .Some(cell) => {
+            if c.drop_box is .Some(ubox) {
+                if c.queued_hint > 0 {
+                    let rel = c.queued_hint
+                    c.queued_hint = 0
+                    c.flushed_rel = c.flushed_rel.saturating_add(rel)
+                    cell_release_slots(cell, rel)
+                }
+                return cell_box_notify_drop_oldest(cell, ubox, move msg)
+            }
+            if c.self_cap is .Some {
+                // Flush any batched `pending_rel` first (honoring parked FIFO `tell_within`
+                // waiters), then atomically reserve a global slot on `CellCore.queued` so
+                // concurrent external sends cannot overshoot `capacity` before turn commit.
+                if c.queued_hint > 0 {
+                    let rel = c.queued_hint
+                    c.queued_hint = 0
+                    c.flushed_rel = c.flushed_rel.saturating_add(rel)
+                    cell_release_slots(cell, rel)
+                }
+                match cell_try_reserve_strict(cell) {
+                    .Reserved => c.self_reserved += 1
+                    .Closed => return .Err(.Closed { item: move msg })
+                    .Full | .DropNewest | .Timeout | .Cancelled => return .Err(.Full { item: move msg })
+                }
+            } else if cell.is_closed() {
+                return .Err(.Closed { item: move msg })
+            }
+        }
+        .None => {
+            if c.self_cap is .Some(limit) {
+                if c.queued_hint.saturating_add(c.self_msgs.len) >= limit {
+                    return .Err(.Full { item: move msg })
+                }
+            }
+        }
+    }
+    queue_push_back_hint(mut c.self_msgs, move msg, c.self_cap ?? 0)
+    .Ok(())
+}
+
+/// Sends `msg` non-blockingly to a peer in the same [[Arbiter]] or [[Pool]] by `Copy` [[Id]],
+/// avoiding linear [[Address]] handles and atomic refcount traffic. Flushed when the turn ends
+/// using the target's [[Overflow]] policy (declined and logged as a dead letter if full/closed).
+/// On [[Inbox]], sending to `self.id()` delivers locally if open; any other `Id` is declined.
+@inline
+pub fn Context.tell_local<M: ?Discard + Storable>(mut c: Context<M>, target: Id, move msg: M) {
+    outbox_push(mut c.outbox, LocalSend { target, msg: move msg })
+}
+
+/// Schedules a one-shot message `msg` to be delivered to this actor after `delay` (`<= 0` fires on
+/// the next timer check). When due, delivery applies this actor's [[MailboxConfig]] capacity and
+/// [[Overflow]] policy (declining `msg` if closed, full under `Reject`, or dropped under
+/// `DropNewest`).
+pub fn Context.notify_later<M: ?Discard>(mut c: Context<M>, delay: std.time.Duration, move msg: M) -> TimerId {
+    let id = timer_id_from_nz(context_next_nz(mut c))
+    let due_ns = c.now_ns.saturating_add(duration_clamp_ns(delay))
+    c.timer_ops.push(.Arm { id, due_ns, kind: .OnceMessage { msg: move msg } })
+    id
+}
+
+/// Schedules a one-shot `Signal.Timer { id, tag }` after `delay`.
+pub fn Context.schedule_once<M: ?Discard>(mut c: Context<M>, delay: std.time.Duration, tag: u64) -> TimerId {
+    let id = timer_id_from_nz(context_next_nz(mut c))
+    let due_ns = c.now_ns.saturating_add(duration_clamp_ns(delay))
+    c.timer_ops.push(.Arm { id, due_ns, kind: .OnceTick { tag } })
+    id
+}
+
+/// Schedules a repeating `Signal.Timer { id, tag }` every `period` (periods `<= 0` clamp to 1 ns).
+pub fn Context.schedule_interval<M: ?Discard>(mut c: Context<M>, period: std.time.Duration, tag: u64) -> TimerId {
+    let id = timer_id_from_nz(context_next_nz(mut c))
+    let raw = duration_clamp_ns(period)
+    let period_ns = if raw == 0 { 1 } else { raw }
+    let due_ns = c.now_ns.saturating_add(period_ns)
+    c.timer_ops.push(.Arm { id, due_ns, kind: .IntervalTick { period_ns, tag } })
+    id
+}
+
+/// Cancels a timer previously scheduled by this actor. Any already-queued `Signal.Timer` tick for
+/// `id` is suppressed before dispatch (Pekko Typed stale-timer guarantee).
+@inline
+pub fn Context.cancel_timer<M: ?Discard>(mut c: Context<M>, id: TimerId) {
+    c.timer_ops.push(.Cancel { id })
+}
+
+/// Stashes `msg` in this actor's bounded [[Stash]], returning `Err(msg)` when full or while
+/// draining a non-vetoable shutdown (preventing infinite stash/unstash loops during shutdown).
+@inline
+pub fn Context.stash<M: ?Discard + Storable + Message>(mut c: Context<M>, move msg: M) -> Result<(), M> {
+    if c.draining { return .Err(move msg) }
+    c.stash.push(move msg)
+}
+
+/// Moves the oldest stashed message into the replay lane ahead of queued user messages.
+@inline
+pub fn Context.unstash_one<M: ?Discard + Storable + Message>(mut c: Context<M>) -> bool {
+    stash_pop_to_queue(mut c.stash, mut c.unstashed)
+}
+
+/// Moves all stashed messages into the replay lane in FIFO order ahead of queued user messages.
+/// Returns how many messages were unstashed.
+@inline
+pub fn Context.unstash_all<M: ?Discard + Storable + Message>(mut c: Context<M>) -> u64 {
+    stash_drain_to_queue(mut c.stash, mut c.unstashed)
+}
+
+/// Appends `msg` to the turn's replay buffer (used by [[Machine]] to replay postponed events).
+@inline
+priv fn context_push_unstashed<M: ?Discard + Storable + Message>(mut c: Context<M>, move msg: M) {
+    queue_push_back(mut c.unstashed, move msg)
+}
+
+/// Number of messages currently in this actor's stash.
+@inline
+pub fn Context.stash_len<M: ?Discard>(c: Context<M>) -> u64 { c.stash.len() }
+
+/// Maximum capacity of this actor's stash.
+@inline
+pub fn Context.stash_capacity<M: ?Discard>(c: Context<M>) -> u64 { c.stash.capacity() }
+
+/// Bidirectionally links this actor with `peer` in the same [[Arbiter]] or [[Pool]]. If `peer` is
+/// absent (including any non-self `Id` on standalone [[Inbox]]), delivers an immediate `Exit`
+/// with `ExitReason.Failed { message: "noproc" }` (OTP semantics).
+@inline
+pub fn Context.link_local<M: ?Discard>(mut c: Context<M>, peer: Id) {
+    c.link_ops.push(.Link { peer })
+}
+
+/// Unlinks this actor from `peer` in the same [[Arbiter]] or [[Pool]].
+@inline
+pub fn Context.unlink_local<M: ?Discard>(mut c: Context<M>, peer: Id) {
+    c.link_ops.push(.Unlink { peer })
+}
+
+/// Monitors `target` in the same [[Arbiter]] or [[Pool]], returning its [[MonitorId]]. If `target`
+/// is absent (including any non-self `Id` on [[Inbox]]), delivers an immediate `Signal.Down`.
+pub fn Context.monitor_local<M: ?Discard>(mut c: Context<M>, target: Id) -> MonitorId {
+    let id = monitor_id_from_nz(context_next_nz(mut c))
+    c.link_ops.push(.Monitor { id, target })
+    id
+}
+
+/// Cancels a local monitor on `target` and suppresses any already-queued `Signal.Down` for `id`.
+@inline
+pub fn Context.demonitor_local<M: ?Discard>(mut c: Context<M>, target: Id, id: MonitorId) {
+    c.link_ops.push(.Demonitor { id, target })
+}
+
+/// Requests a graceful stop of `target` in the same [[Arbiter]] or [[Pool]].
+@inline
+pub fn Context.stop_local<M: ?Discard>(mut c: Context<M>, target: Id) {
+    c.link_ops.push(.Stop { target })
+}
+
+/// Requests an immediate kill of `target` in the same [[Arbiter]] or [[Pool]].
+@inline
+pub fn Context.kill_local<M: ?Discard>(mut c: Context<M>, target: Id) {
+    c.link_ops.push(.Kill { target })
+}
+
+priv const DRAIN_NONE: u8 = 0
+priv const DRAIN_SHUTDOWN: u8 = 1
+priv const DRAIN_NORMAL: u8 = 2
+
+priv const PEND_NONE: u8 = 0
+priv const PEND_RESTART: u8 = 1
+priv const PEND_STOP: u8 = 2
+priv const PEND_STOPPING: u8 = 3
+
+/// Shared, compact per-actor lifecycle state machine driving [[Inbox]], [[Arbiter]], [[Pool]], and
+/// [[Silo]]. Cold fields (`pending_exit`, `timers`) are null-niched 8-byte `Option<std.Box<...>>`
+/// so 100,000+ actors without timers save ~200 B each and swap faster on every turn.
+priv struct ActorFrame<M> {
+    priv id: Id,
+    priv status: Status,
+    priv started: bool,
+    priv trap_exit: bool,
+    priv in_stopping: bool,
+    priv allow_stopping_hook: bool,
+    priv recv_timeout_dirty: bool,
+    priv id_source: IdSource,
+    priv drain_mode: u8,
+    priv pending_kind: u8,
+    priv sig_streak: u32,
+    priv restart_count: u64,
+    /// Payload for `pending_kind != PEND_NONE` (`.None` encodes `ExitReason.Normal` with 0 alloc).
+    priv pending_exit: Option<std.Box<ExitReason>>,
+    /// Lazily boxed `Set<u64>` of active `TimerId.raw()` values (8 B inline, 0 alloc until armed).
+    priv timers: Option<std.Box<Set<u64>>>,
+    priv mailbox: Mailbox<M>,
+    priv stash: Stash<M>,
+    /// Lazily boxed receive-timeout state (8 B inline instead of 40 B; 0 alloc until enabled).
+    priv recv_timeout: Option<std.Box<RecvTimeout>>,
+}
+
+@derive(Copy)
+priv struct RecvTimeout {
+    priv ns: Option<u64>,
+    priv last_user_ns: u64,
+    priv gen: u64,
+    priv id: Option<TimerId>,
+}
+
+@inline
+priv fn frame_has_recv_timeout<M: ?Discard>(f: ActorFrame<M>) -> bool {
+    match f.recv_timeout {
+        .None => false
+        .Some(b) => b.view().ns is .Some
+    }
+}
+
+@inline
+priv fn frame_touch_recv_timeout<M: ?Discard>(mut f: ActorFrame<M>, now_ns: u64) {
+    if f.recv_timeout is .None { return }
+    match std.mem.take(mut f.recv_timeout) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 && sl[0].ns is .Some {
+                sl[0].last_user_ns = now_ns
+                if sl[0].id is .None { f.recv_timeout_dirty = true }
+            }
+            f.recv_timeout = .Some(move b)
+        }
+        .None => {}
+    }
+}
+
+priv fn frame_set_recv_timeout<M: ?Discard>(mut f: ActorFrame<M>, ns: Option<u64>, now_ns: u64) {
+    match std.mem.take(mut f.recv_timeout) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 {
+                sl[0].ns = ns
+                if ns is .Some { sl[0].last_user_ns = now_ns }
+                sl[0].gen = sl[0].gen.wrapping_add(1)
+            }
+            f.recv_timeout = .Some(move b)
+            f.recv_timeout_dirty = true
+        }
+        .None => {
+            if ns is .Some {
+                f.recv_timeout = .Some(std.Box.new(RecvTimeout { ns, last_user_ns: now_ns, gen: 1, id: .None }))
+                f.recv_timeout_dirty = true
+            }
+        }
+    }
+}
+
+priv fn frame_reset_recv_timeout<M: ?Discard>(mut f: ActorFrame<M>) {
+    f.recv_timeout_dirty = false
+    match std.mem.take(mut f.recv_timeout) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 {
+                sl[0].id = .None
+                sl[0].ns = .None
+                sl[0].gen = sl[0].gen.wrapping_add(1)
+            }
+            f.recv_timeout = .Some(move b)
+        }
+        .None => {}
+    }
+}
+
+@inline
+priv fn frame_set_pending<M: ?Discard>(mut f: ActorFrame<M>, kind: u8, reason: ExitReason) {
+    f.pending_kind = kind
+    f.pending_exit = if reason is .Normal { .None } else { .Some(std.Box.new(reason.clone())) }
+}
+
+@inline
+priv fn frame_take_pending<M: ?Discard>(mut f: ActorFrame<M>) -> ExitReason {
+    f.pending_kind = PEND_NONE
+    match std.mem.take(mut f.pending_exit) {
+        .Some(b) => b.get()
+        .None => .Normal
+    }
+}
+
+@inline
+priv fn frame_timer_insert<M: ?Discard>(mut f: ActorFrame<M>, raw: u64) {
+    match std.mem.take(mut f.timers) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 { let _ = sl[0].insert(raw) }
+            f.timers = .Some(move b)
+        }
+        .None => {
+            let s = Set.new<u64>()
+            let _ = s.insert(raw)
+            f.timers = .Some(std.Box.new(move s))
+        }
+    }
+}
+
+@inline
+priv fn frame_timer_remove<M: ?Discard>(mut f: ActorFrame<M>, raw: u64) -> bool {
+    match std.mem.take(mut f.timers) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            let had = if sl.len() > 0 { sl[0].remove(raw) } else { false }
+            f.timers = .Some(move b)
+            had
+        }
+        .None => false
+    }
+}
+
+@inline
+priv fn frame_timer_contains<M: ?Discard>(f: ActorFrame<M>, raw: u64) -> bool {
+    match f.timers {
+        .Some(b) => b.view().contains(raw)
+        .None => false
+    }
+}
+
+priv fn frame_timers_take_vec<M: ?Discard>(mut f: ActorFrame<M>) -> Vec<u64> {
+    match std.mem.take(mut f.timers) {
+        .Some(b) => {
+            let v = b.view()
+            let out: Vec<u64> = Vec.with_capacity(v.len())
+            for raw in v.items_view() { out.push(raw) }
+            out
+        }
+        .None => []
+    }
+}
+
+priv struct FrameDispatch<M> {
+    priv event: Event<M>,
+    priv is_user: bool,
+    /// `true` only for messages popped from `mailbox.user` (not `replay`).
+    priv from_user_lane: bool,
+    priv is_signal: bool,
+    priv is_stopping: bool,
+}
+
+priv enum FrameStep<M> {
+    Dispatch(FrameDispatch<M>),
+    /// Caller should pull one message from an external `DropOldest` `UserBox` and retry.
+    NeedExternalUser,
+    Idle,
+    Done(ExitReason),
+}
+
+priv struct FrameDelta {
+    priv stopped: Option<ExitReason>,
+    /// Unreserved user-lane items added by `Context.notify` (for unbounded `Cell.queued` accounting).
+    priv added_user: u64,
+    /// Batched `pending_rel` slots already flushed by bounded `Context.notify`.
+    priv flushed_rel: u64,
+    /// Messages declined because the mailbox closed mid-turn (for dead-letter accounting).
+    priv declined: u64,
+}
+
+priv fn frame_new<M: ?Discard>(id: Id, config: MailboxConfig, id_source: IdSource) -> ActorFrame<M> {
+    ActorFrame<M> {
+        id,
+        status: .Starting,
+        started: false,
+        trap_exit: false,
+        in_stopping: false,
+        allow_stopping_hook: true,
+        recv_timeout_dirty: false,
+        id_source,
+        drain_mode: DRAIN_NONE,
+        pending_kind: PEND_NONE,
+        sig_streak: 0,
+        restart_count: 0,
+        pending_exit: .None,
+        timers: .None,
+        mailbox: mailbox_new<M>(config),
+        stash: Stash.with_capacity<M>(config.stash_capacity),
+        recv_timeout: .None,
+    }
+}
+
+@inline
+priv fn frame_has_work<M: ?Discard>(f: ActorFrame<M>) -> bool {
+    !f.started
+        || f.pending_kind == PEND_RESTART
+        || f.pending_kind == PEND_STOP
+        || f.drain_mode != DRAIN_NONE
+        || mailbox_has_work(f.mailbox)
+}
+
+@inline
+priv fn frame_is_draining<M: ?Discard>(f: ActorFrame<M>) -> bool {
+    f.drain_mode != DRAIN_NONE
+}
+
+/// Pulls the next lifecycle/signal/replay/user event:
+/// `Kill` > `Started` / `Restarting` > `pending_stop` > priority signals (fairness-capped at
+/// `MAX_SIGNAL_STREAK` when user work exists) > `replay` > `user` > drained `Shutdown`/`Disconnect`.
+priv fn frame_next_step<M: ?Discard + Storable>(
+    mut f: ActorFrame<M>,
+    self_cell: Option<Cell>,
+    now_ns: u64,
+    has_ext_user: bool,
+) -> FrameStep<M> {
+    if f.mailbox.has_kill {
+        f.mailbox.has_kill = false
+        f.status = .Stopped
+        return .Done(.Killed)
+    }
+    if !f.started {
+        f.started = true
+        f.status = .Running
+        return .Dispatch(FrameDispatch<M> { event: .Started, is_user: false, from_user_lane: false, is_signal: false, is_stopping: false })
+    }
+    if f.pending_kind == PEND_RESTART {
+        let r = frame_take_pending(mut f)
+        f.status = .Running
+        f.in_stopping = false
+        return .Dispatch(FrameDispatch<M> { event: .Restarting(r), is_user: false, from_user_lane: false, is_signal: false, is_stopping: false })
+    }
+    if f.pending_kind == PEND_STOP {
+        if f.drain_mode != DRAIN_NONE {
+            // A shutdown/disconnect drain superseded the queued graceful stop; keep draining
+            // already-accepted messages toward the drain's exit reason.
+            let _ = frame_take_pending(mut f)
+            f.in_stopping = false
+            f.status = .Running
+        } else {
+            let r = frame_take_pending(mut f)
+            frame_set_pending(mut f, PEND_STOPPING, r)
+            f.in_stopping = true
+            f.status = .Stopping
+            return .Dispatch(FrameDispatch<M> { event: .Stopping(r), is_user: false, from_user_lane: false, is_signal: false, is_stopping: true })
+        }
+    }
+
+    let has_msg = mailbox_has_user_or_replay(f.mailbox) || has_ext_user
+    let yield_to_user = has_msg && f.sig_streak >= MAX_SIGNAL_STREAK
+    if !yield_to_user {
+        let skipped: u32 = 0
+        loop {
+            if has_msg && skipped >= MAX_SIGNAL_SKIPS { break }
+            match mailbox_pop_signal(mut f.mailbox) {
+                .None => break
+                .Some(sig) => match sig {
+                    .Kill => {
+                        f.status = .Stopped
+                        return .Done(.Killed)
+                    }
+                    .Shutdown => {
+                        // Explicit Shutdown overrides a pending Disconnect reason.
+                        f.drain_mode = DRAIN_SHUTDOWN
+                        mailbox_close(mut f.mailbox)
+                        skipped += 1
+                    }
+                    .Disconnect => {
+                        if f.drain_mode == DRAIN_NONE {
+                            f.drain_mode = DRAIN_NORMAL
+                        }
+                        mailbox_close(mut f.mailbox)
+                        skipped += 1
+                    }
+                    .Stop => {
+                        if f.in_stopping || f.drain_mode != DRAIN_NONE {
+                            skipped += 1
+                            continue
+                        }
+                        if !f.allow_stopping_hook {
+                            f.status = .Stopped
+                            return .Done(.Normal)
+                        }
+                        f.in_stopping = true
+                        frame_set_pending(mut f, PEND_STOPPING, .Normal)
+                        f.status = .Stopping
+                        return .Dispatch(FrameDispatch<M> {
+                            event: .Stopping(.Normal),
+                            is_user: false,
+                            from_user_lane: false,
+                            is_signal: false,
+                            is_stopping: true,
+                        })
+                    }
+                    .DropMonitor { id } => {
+                        if self_cell is .Some(c) {
+                            cell_remove_incoming_monitor(c, id)
+                        }
+                        skipped += 1
+                    }
+                    .RetireTimer { id } => {
+                        let _ = frame_timer_remove(mut f, id.raw())
+                        skipped += 1
+                    }
+                    .PeerExit { from, token, reason } => {
+                        if token != 0 {
+                            if self_cell is .Some(c) {
+                                if !cell_consume_peer_exit(c, from, token) {
+                                    skipped += 1
+                                    continue
+                                }
+                            }
+                        }
+                        if !f.trap_exit {
+                            if reason.is_abnormal() {
+                                f.status = .Stopped
+                                return .Done(.LinkedExit { from, message: reason.summary() })
+                            }
+                            skipped += 1
+                            continue
+                        }
+                        f.sig_streak = f.sig_streak.saturating_add(1)
+                        return .Dispatch(FrameDispatch<M> {
+                            event: .Signal(.Exit { from, reason }),
+                            is_user: false,
+                            from_user_lane: false,
+                            is_signal: true,
+                            is_stopping: false,
+                        })
+                    }
+                    .Down { monitor, actor, reason } => {
+                        if self_cell is .Some(c) {
+                            if !cell_consume_down(c, monitor) {
+                                skipped += 1
+                                continue
+                            }
+                        }
+                        f.sig_streak = f.sig_streak.saturating_add(1)
+                        return .Dispatch(FrameDispatch<M> {
+                            event: .Signal(.Down { monitor, actor, reason }),
+                            is_user: false,
+                            from_user_lane: false,
+                            is_signal: true,
+                            is_stopping: false,
+                        })
+                    }
+                    .TimerTick { id, tag, repeating } => {
+                        if !frame_timer_contains(f, id.raw()) {
+                            skipped += 1
+                            continue
+                        }
+                        if !repeating {
+                            let _ = frame_timer_remove(mut f, id.raw())
+                        }
+                        f.sig_streak = f.sig_streak.saturating_add(1)
+                        return .Dispatch(FrameDispatch<M> {
+                            event: .Signal(.Timer { id, tag }),
+                            is_user: false,
+                            from_user_lane: false,
+                            is_signal: true,
+                            is_stopping: false,
+                        })
+                    }
+                    .RecvTimeout { id, gen } => {
+                        let fire = false
+                        let matched = false
+                        match std.mem.take(mut f.recv_timeout) {
+                            .Some(b) => {
+                                let sl = b.view_of_mut()
+                                if sl.len() > 0 && sl[0].id is .Some(cur) && cur == id && sl[0].gen == gen {
+                                    matched = true
+                                    sl[0].id = .None
+                                    if sl[0].ns is .Some(ns) {
+                                        if has_msg {
+                                            sl[0].last_user_ns = now_ns
+                                            f.recv_timeout_dirty = true
+                                        } else if now_ns < sl[0].last_user_ns.saturating_add(ns) {
+                                            f.recv_timeout_dirty = true
+                                        } else {
+                                            fire = true
+                                        }
+                                    }
+                                }
+                                f.recv_timeout = .Some(move b)
+                            }
+                            .None => {}
+                        }
+                        if matched { let _ = frame_timer_remove(mut f, id.raw()) }
+                        if !fire {
+                            skipped += 1
+                            continue
+                        }
+                        f.sig_streak = f.sig_streak.saturating_add(1)
+                        return .Dispatch(FrameDispatch<M> {
+                            event: .Signal(.ReceiveTimeout),
+                            is_user: false,
+                            from_user_lane: false,
+                            is_signal: true,
+                            is_stopping: false,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    let (msg_opt, from_user) = mailbox_pop_next_msg(mut f.mailbox)
+    match move msg_opt {
+        .Some(msg) => {
+            f.sig_streak = 0
+            if f.recv_timeout is .Some {
+                frame_touch_recv_timeout(mut f, now_ns)
+            }
+            return .Dispatch(FrameDispatch<M> {
+                event: .Message(move msg),
+                is_user: true,
+                from_user_lane: from_user,
+                is_signal: false,
+                is_stopping: false,
+            })
+        }
+        .None => {}
+    }
+    if has_ext_user {
+        // Keep `sig_streak` intact until the caller actually pops and dispatches the external
+        // message via `frame_dispatch_external_user` (never staging it unread in `mailbox.user`).
+        return .NeedExternalUser
+    }
+    if f.drain_mode != DRAIN_NONE && mailbox_signals_empty(f.mailbox) {
+        f.status = .Stopped
+        return .Done(if f.drain_mode == DRAIN_SHUTDOWN { .Shutdown } else { .Normal })
+    }
+    .Idle
+}
+
+/// Wraps a message just popped from an authoritative `DropOldest` `UserBox` for immediate dispatch,
+/// resetting `sig_streak` and touching `recv_timeout` without leaving it unread in `mailbox.user`.
+@inline
+priv fn frame_dispatch_external_user<M: ?Discard>(
+    mut f: ActorFrame<M>,
+    move msg: M,
+    now_ns: u64,
+) -> FrameDispatch<M> {
+    f.sig_streak = 0
+    if f.recv_timeout is .Some {
+        frame_touch_recv_timeout(mut f, now_ns)
+    }
+    FrameDispatch<M> {
+        event: .Message(move msg),
+        is_user: true,
+        from_user_lane: true,
+        is_signal: false,
+        is_stopping: false,
+    }
+}
+
+/// Opens a reusable [[Context]] for a turn (or an entire `Inbox` run) by swapping `f.stash` in O(1).
+/// Must be paired with [[frame_close_context]].
+priv fn frame_open_context<M: ?Discard + Storable>(
+    mut f: ActorFrame<M>,
+    now_ns: u64,
+    local_seq: u64,
+    move self_cell: Option<Cell>,
+) -> Context<M> {
+    frame_open_context_with_drop(mut f, now_ns, local_seq, move self_cell, .None)
+}
+
+priv fn frame_open_context_with_drop<M: ?Discard + Storable>(
+    mut f: ActorFrame<M>,
+    now_ns: u64,
+    local_seq: u64,
+    move self_cell: Option<Cell>,
+    move drop_box: Option<Shared<Mutex<UserBox<M>>>>,
+) -> Context<M> {
+    let cap = f.stash.capacity()
+    let moved_stash = std.mem.replace(mut f.stash, Stash.with_capacity<M>(cap))
+    Context<M> {
+        id: f.id,
+        now_ns,
+        status: f.status,
+        trap_exit: f.trap_exit,
+        closing: f.mailbox.closed || f.drain_mode != DRAIN_NONE,
+        draining: f.drain_mode != DRAIN_NONE,
+        restart_count: f.restart_count,
+        self_cap: f.mailbox.capacity,
+        queued_hint: f.mailbox.user.len,
+        flushed_rel: 0,
+        self_reserved: 0,
+        id_source: f.id_source,
+        local_seq,
+        stop_req: .Keep,
+        timeout_change: .Unchanged,
+        stash: move moved_stash,
+        unstashed: queue_new<M>(),
+        self_msgs: queue_new<M>(),
+        outbox: outbox_new<M>(),
+        timer_ops: Vec.new<TimerOp<M>>(),
+        link_ops: [],
+        self_cell: move self_cell,
+        drop_box: move drop_box,
+    }
+}
+
+/// Refreshes per-event scalar metadata on an already-open [[Context]] (zero allocs, zero atomics).
+@inline
+priv fn frame_prep_context<M: ?Discard>(
+    f: ActorFrame<M>,
+    mut ctx: Context<M>,
+    now_ns: u64,
+    queued_hint: u64,
+) {
+    ctx.now_ns = now_ns
+    ctx.status = f.status
+    ctx.trap_exit = f.trap_exit
+    ctx.closing = f.mailbox.closed || f.drain_mode != DRAIN_NONE
+    ctx.draining = f.drain_mode != DRAIN_NONE
+    ctx.restart_count = f.restart_count
+    ctx.queued_hint = queued_hint
+    ctx.flushed_rel = 0
+    ctx.self_reserved = 0
+    ctx.stop_req = .Keep
+    ctx.timeout_change = .Unchanged
+}
+
+/// Applies one handler invocation's effects from `ctx` back into `f` while keeping `ctx` (and its
+/// `stash` and `self_cell`) alive for the next event in the batch.
+priv fn frame_apply_step<M: ?Discard + Storable + Message>(
+    mut f: ActorFrame<M>,
+    mut ctx: Context<M>,
+    was_stopping: bool,
+    outcome: Outcome,
+    now_ns: u64,
+    mut outbox_acc: Outbox<M>,
+    mut timer_acc: Vec<TimerOp<M>>,
+    mut link_acc: Vec<LinkOp>,
+) -> FrameDelta {
+    f.trap_exit = ctx.trap_exit
+    let added: u64 = 0
+    let flushed_rel = ctx.flushed_rel
+    ctx.flushed_rel = 0
+    let reserved = ctx.self_reserved
+    ctx.self_reserved = 0
+    let declined: u64 = 0
+    if ctx.unstashed.len > 0 {
+        mailbox_prepend_replay(mut f.mailbox, mut ctx.unstashed)
+    }
+    if ctx.self_msgs.len > 0 {
+        if f.mailbox.closed || f.drain_mode != DRAIN_NONE {
+            declined += queue_clear_decline(mut ctx.self_msgs)
+            if reserved > 0 {
+                if ctx.self_cell is .Some(c) { cell_release_slots(c, reserved) }
+            }
+        } else {
+            added += ctx.self_msgs.len.saturating_sub(reserved)
+            queue_append_from(mut f.mailbox.user, mut ctx.self_msgs)
+        }
+    } else if reserved > 0 {
+        if ctx.self_cell is .Some(c) { cell_release_slots(c, reserved) }
+    }
+    match ctx.timeout_change {
+        .Unchanged => {}
+        .Clear => frame_set_recv_timeout(mut f, .None, now_ns)
+        .Set { ns } => frame_set_recv_timeout(mut f, .Some(ns), now_ns)
+    }
+    ctx.timeout_change = .Unchanged
+
+    if !outbox_is_empty(ctx.outbox) {
+        outbox_append_from(mut outbox_acc, mut ctx.outbox)
+    }
+    if ctx.timer_ops.len() > 0 {
+        // Rebase timer deadlines when a live runner refreshed `now_ns` after a cached-clock batch
+        // or slow handler so newly armed timers never fire earlier than their requested delay.
+        let timer_drift = if now_ns > ctx.now_ns { now_ns - ctx.now_ns } else { 0u64 }
+        let batch = std.mem.replace(mut ctx.timer_ops, Vec.new<TimerOp<M>>())
+        for op in move batch {
+            match move op {
+                .Arm { id, due_ns, kind } => {
+                    frame_timer_insert(mut f, id.raw())
+                    timer_acc.push(.Arm { id, due_ns: due_ns.saturating_add(timer_drift), kind: move kind })
+                }
+                .Cancel { id } => {
+                    let _ = frame_timer_remove(mut f, id.raw())
+                    timer_acc.push(.Cancel { id })
+                }
+            }
+        }
+    }
+    if ctx.link_ops.len() > 0 {
+        let batch = std.mem.take(mut ctx.link_ops)
+        for lk in batch {
+            if lk is .Demonitor { id, .. } {
+                // Suppress any already-queued `Down` immediately before the next step in the same
+                // turn (`throughput > 1`); target-side cleanup still runs when `link_acc` flushes.
+                mailbox_purge_down(mut f.mailbox, id)
+                if ctx.self_cell is .Some(c) {
+                    let _ = cell_consume_down(c, id)
+                }
+            }
+            link_acc.push(lk)
+        }
+    }
+
+    if !was_stopping && outcome is .Continue && ctx.stop_req is .Keep {
+        return FrameDelta { stopped: .None, added_user: added, flushed_rel, declined }
+    }
+    let req = std.mem.replace(mut ctx.stop_req, .Keep)
+    let is_plain_stop = outcome is .Stop && req is .Keep
+    let decision = resolve_stop(outcome, req)
+    match decision {
+        .Some((reason, immediate)) => {
+            if was_stopping {
+                let saved: Option<ExitReason> = if f.pending_kind == PEND_STOPPING { .Some(frame_take_pending(mut f)) } else { .None }
+                if !immediate && f.drain_mode != DRAIN_NONE {
+                    f.in_stopping = false
+                    f.status = .Running
+                    return FrameDelta { stopped: .None, added_user: added, flushed_rel, declined }
+                }
+                let final_r = if is_plain_stop { saved ?? reason } else { reason }
+                f.in_stopping = false
+                f.status = .Stopped
+                mailbox_close(mut f.mailbox)
+                FrameDelta { stopped: .Some(final_r), added_user: added, flushed_rel, declined }
+            } else if !immediate && f.drain_mode != DRAIN_NONE {
+                // Already draining accepted messages toward `.Shutdown` or `.Normal`; ignore a
+                // graceful stop so queued messages are not dropped and `.Shutdown` is preserved.
+                FrameDelta { stopped: .None, added_user: added, flushed_rel, declined }
+            } else if immediate || !f.allow_stopping_hook {
+                f.status = .Stopped
+                mailbox_close(mut f.mailbox)
+                FrameDelta { stopped: .Some(reason), added_user: added, flushed_rel, declined }
+            } else {
+                // Route graceful self-stop through `Actor.stopping` before exiting.
+                frame_set_pending(mut f, PEND_STOP, reason)
+                f.in_stopping = true
+                f.status = .Stopping
+                FrameDelta { stopped: .None, added_user: added, flushed_rel, declined }
+            }
+        }
+        .None => {
+            if was_stopping {
+                // Handler vetoed graceful stop.
+                f.in_stopping = false
+                if f.pending_kind == PEND_STOPPING { let _ = frame_take_pending(mut f) }
+                f.status = .Running
+            }
+            FrameDelta { stopped: .None, added_user: added, flushed_rel, declined }
+        }
+    }
+}
+
+/// Closes a [[Context]] opened by [[frame_open_context]], restoring `f.stash`, releasing
+/// `self_cell` once, and returning the updated `local_seq`.
+/// Closes a [[Context]] and returns `(local_seq, self_cell)` without touching `Cell`'s refcount
+/// (so [[Pool]] moves its owned turn `Cell` in and back out with zero atomic refcount traffic).
+@inline
+priv fn frame_close_context_take_cell<M: ?Discard + Storable + std.Portable + Message>(
+    mut f: ActorFrame<M>,
+    move ctx: Context<M>,
+) -> (u64, Option<Cell>) {
+    let Context {
+        self_reserved,
+        local_seq,
+        stash,
+        unstashed,
+        self_msgs,
+        outbox,
+        timer_ops,
+        self_cell,
+        drop_box,
+        ..
+    } = move ctx
+    match move drop_box {
+        .Some(ubox) => user_box_release(move ubox)
+        .None => {}
+    }
+    if self_reserved > 0 {
+        if self_cell is .Some(c) { cell_release_slots(c, self_reserved) }
+    }
+    let prev_stash = std.mem.replace(mut f.stash, move stash)
+    Stash.close(move prev_stash)
+    queue_decline(move unstashed)
+    queue_decline(move self_msgs)
+    let _ = outbox_decline(move outbox)
+    timer_ops_decline(move timer_ops)
+    (local_seq, move self_cell)
+}
+
+@inline
+priv fn frame_close_context<M: ?Discard + Storable + std.Portable + Message>(
+    mut f: ActorFrame<M>,
+    move ctx: Context<M>,
+) -> u64 {
+    let (local_seq, self_cell) = frame_close_context_take_cell(mut f, move ctx)
+    match move self_cell {
+        .Some(c) => Cell.release(move c)
+        .None => {}
+    }
+    local_seq
+}
+
+/// Emits cancel/re-arm [[TimerOp]]s when the actor's receive timeout changed or needs lazy re-arm.
+priv fn frame_sync_receive_timeout<M: ?Discard>(
+    mut f: ActorFrame<M>,
+    mut local_seq: u64,
+    mut timer_acc: Vec<TimerOp<M>>,
+) {
+    if !f.recv_timeout_dirty { return }
+    f.recv_timeout_dirty = false
+    let cancel_id: Option<TimerId> = .None
+    let arm_info: Option<(TimerId, u64, u64)> = .None
+    match std.mem.take(mut f.recv_timeout) {
+        .None => return
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 {
+                cancel_id = sl[0].id
+                sl[0].id = .None
+                if sl[0].ns is .Some(ns) {
+                    let nz = match f.id_source {
+                        .Local => next_local_nonzero(mut local_seq)
+                        .Global => next_global_nonzero()
+                    }
+                    let tid = timer_id_from_nz(nz)
+                    sl[0].id = .Some(tid)
+                    arm_info = .Some((tid, sl[0].last_user_ns.saturating_add(ns), sl[0].gen))
+                }
+            }
+            f.recv_timeout = .Some(move b)
+        }
+    }
+    if cancel_id is .Some(old_id) {
+        let _ = frame_timer_remove(mut f, old_id.raw())
+        timer_acc.push(.Cancel { id: old_id })
+    }
+    if arm_info is .Some((tid, due_ns, gen)) {
+        frame_timer_insert(mut f, tid.raw())
+        timer_acc.push(.Arm { id: tid, due_ns, kind: .ReceiveTimeout { gen } })
+    }
+}
+
+/// Consumes `f` (outside any lock), declining all queued, replay, and stashed messages and
+/// returning `(owned_timer_raw_ids, declined_count)`.
+priv fn frame_close<M: ?Discard + Storable + Message>(move f: ActorFrame<M>) -> (Vec<u64>, u64) {
+    let ActorFrame { mailbox, stash, timers, .. } = move f
+    let declined = mailbox_close_decline(move mailbox)
+    let stashed = stash.len()
+    Stash.close(move stash)
+    let ids: Vec<u64> = match timers {
+        .Some(b) => {
+            let v = b.view()
+            let out: Vec<u64> = Vec.with_capacity(v.len())
+            for raw in v.items_view() { out.push(raw) }
+            out
+        }
+        .None => []
+    }
+    (ids, declined + stashed)
+}

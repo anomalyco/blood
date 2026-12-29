@@ -1,0 +1,1964 @@
+/// Single-threaded pinned [[Arbiter]] (Actix `Arbiter` + deterministic virtual-time discrete-event
+/// simulator) and its cross-thread pinned runner [[Arbiter.Live]] / [[Arbiter.Handle]].
+///
+/// [[Arbiter]] requires no `S: Portable` bound (messages `M` are `std.Portable` when stepping so
+/// [[Context]] shares one unified `DropOldest` admission path with live runners), allocates zero channels or
+/// atomics, declares no `needs`, mutates slots in place via `std.SlotMap.update` (zero per-message
+/// `SlotMap`/`Map` remove-reinsert churn), and assigns deterministic sequential [[Id]]s
+/// (`1, 2, 3, ...`) so simulations replay bit-identically under `blood test --seeds`. (Because
+/// `Context` references `Cell` and `IdSource.Global` touches `std.sync.next_unique_id`,
+/// `blood test` runs `Arbiter` tests on the native engine rather than `--engine vm`.)
+///
+/// [[Arbiter.Live]] wraps [[Arbiter]] on one pinned thread so `S` may remain `!Portable` (e.g.
+/// `std.Pinned`) while other threads communicate through standard [[Address]], [[WeakAddress]],
+/// and [[Cell]] handles backed by per-actor `UserBox` queues (strictly bounded `DropOldest`,
+/// unified `Cell` link/monitor table, and zero retained exit-history leak).
+namespace actor
+
+priv const LIVE_CTRL_BATCH: u64 = 256
+
+/// Ready-queue scheduling order for [[Arbiter]].
+@derive(Copy, Eq, Hash, Show)
+pub enum Arbiter.Order {
+    /// Fair FIFO round-robin (each turn processes up to `throughput` events, then re-queues).
+    Fifo,
+    /// Deterministic pseudo-random interleaving across ready actors (for seeded simulation tests).
+    Seeded { seed: u64 },
+}
+
+/// Configuration for [[Arbiter]] and [[Arbiter.Live]].
+@derive(Copy, Eq, Show)
+pub struct Arbiter.Config {
+    /// Maximum events dispatched to one actor per turn before yielding to other ready actors.
+    pub throughput: u64 = 16,
+    /// Default mailbox settings for newly spawned actors.
+    pub mailbox: MailboxConfig = MailboxConfig {},
+    /// Ready-queue scheduling order.
+    pub order: Arbiter.Order = .Fifo,
+    /// Maximum recent [[DeadLetter]] records retained (`0` keeps only the counter in [[Stats]]).
+    pub dead_letter_capacity: u64 = 64,
+}
+
+@derive(Copy, Eq)
+priv struct LocalMonitor {
+    priv id: MonitorId,
+    priv watcher: Id,
+}
+
+@derive(Copy, Eq)
+priv struct LocalOutMonitor {
+    priv id: MonitorId,
+    priv target: Id,
+}
+
+priv struct ArbiterEntry<S, M> {
+    /// `.None` only while checked out for the currently executing turn.
+    priv state: Option<S>,
+    /// Stored directly (not inside `Option`) so `tell`, signals, and timers mutate in place with
+    /// zero `S` or `ActorFrame` moves.
+    priv frame: ActorFrame<M>,
+    /// Lazily boxed link/monitor vectors (8 B inline instead of 72 B; 0 alloc until used).
+    priv rels: Option<std.Box<ArbiterRels>>,
+    priv queued_ready: bool,
+}
+
+priv struct ArbiterRels {
+    priv links: Vec<Id>,
+    priv monitors: Vec<LocalMonitor>,
+    priv outgoing: Vec<LocalOutMonitor>,
+}
+
+priv fn arb_rels_add_link(mut r: Option<std.Box<ArbiterRels>>, peer: Id) {
+    match std.mem.take(mut r) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 && !sl[0].links.contains(peer) { sl[0].links.push(peer) }
+            r = .Some(move b)
+        }
+        .None => {
+            r = .Some(std.Box.new(ArbiterRels { links: [peer], monitors: [], outgoing: [] }))
+        }
+    }
+}
+
+priv fn arb_rels_remove_link(mut r: Option<std.Box<ArbiterRels>>, peer: Id) {
+    match std.mem.take(mut r) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 { sl[0].links.retain { id => id != peer } }
+            r = .Some(move b)
+        }
+        .None => {}
+    }
+}
+
+priv fn arb_rels_add_mon(mut r: Option<std.Box<ArbiterRels>>, m: LocalMonitor) {
+    match std.mem.take(mut r) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 { sl[0].monitors.push(m) }
+            r = .Some(move b)
+        }
+        .None => {
+            r = .Some(std.Box.new(ArbiterRels { links: [], monitors: [m], outgoing: [] }))
+        }
+    }
+}
+
+priv fn arb_rels_add_out(mut r: Option<std.Box<ArbiterRels>>, om: LocalOutMonitor) {
+    match std.mem.take(mut r) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            if sl.len() > 0 { sl[0].outgoing.push(om) }
+            r = .Some(move b)
+        }
+        .None => {
+            r = .Some(std.Box.new(ArbiterRels { links: [], monitors: [], outgoing: [om] }))
+        }
+    }
+}
+
+priv fn arb_rels_remove_mon(mut r: Option<std.Box<ArbiterRels>>, mid: MonitorId) -> bool {
+    match std.mem.take(mut r) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            let had = if sl.len() > 0 {
+                let before = sl[0].monitors.len()
+                sl[0].monitors.retain { m => m.id != mid }
+                sl[0].monitors.len() < before
+            } else { false }
+            r = .Some(move b)
+            had
+        }
+        .None => false
+    }
+}
+
+priv fn arb_rels_remove_out(mut r: Option<std.Box<ArbiterRels>>, mid: MonitorId) -> bool {
+    match std.mem.take(mut r) {
+        .Some(b) => {
+            let sl = b.view_of_mut()
+            let had = if sl.len() > 0 {
+                let before = sl[0].outgoing.len()
+                sl[0].outgoing.retain { m => m.id != mid }
+                sl[0].outgoing.len() < before
+            } else { false }
+            r = .Some(move b)
+            had
+        }
+        .None => false
+    }
+}
+
+/// Single-threaded, deterministic, zero-lock actor scheduler and virtual-time simulator.
+pub struct Arbiter<S, M> {
+    priv throughput: u64,
+    priv default_mailbox: MailboxConfig,
+    priv id_source: IdSource,
+    priv record_exits: bool,
+    priv seq: u64,
+    priv now_ns: u64,
+    priv seeded: bool,
+    priv rng: std.rand.Rng,
+    priv entries: std.SlotMap<ArbiterEntry<S, M>>,
+    /// Internal `Id.raw()` -> `SlotMap.Key.raw()`.
+    priv by_id: Map<u64, u64>,
+    priv ready_fifo: std.VecDeque<Id>,
+    priv ready_bag: Vec<Id>,
+    priv timers: TimerTable<M>,
+    priv dead: DeadLetterLog,
+    priv stats: Stats,
+    priv exits: Vec<ExitNotice>,
+}
+
+priv fn arbiter_new_internal<S: ?Discard + Storable, M: ?Discard + Storable>(
+    config: Arbiter.Config,
+    id_source: IdSource,
+    record_exits: bool,
+) -> Arbiter<S, M> fails { Error } {
+    if config.throughput == 0 { fail .InvalidConfig }
+    validate_mailbox_config(config.mailbox)?
+    let (seeded, seed) = match config.order {
+        .Fifo => (false, 1u64)
+        .Seeded { seed: s } => (true, s)
+    }
+    Arbiter<S, M> {
+        throughput: config.throughput,
+        default_mailbox: config.mailbox,
+        id_source,
+        record_exits,
+        seq: 0,
+        now_ns: 0,
+        seeded,
+        rng: std.rand.seeded(seed),
+        entries: std.SlotMap.new<ArbiterEntry<S, M>>(),
+        by_id: Map.new<u64, u64>(),
+        ready_fifo: std.VecDeque.new<Id>(),
+        ready_bag: [],
+        timers: timer_table_new<M>(),
+        dead: dead_log_new(config.dead_letter_capacity),
+        stats: Stats {},
+        exits: [],
+    }
+}
+
+/// Creates a pure, deterministic [[Arbiter]] starting at virtual time `0`.
+pub fn Arbiter.new<S: ?Discard + Storable, M: ?Discard + Storable>(
+    config: Arbiter.Config = Arbiter.Config {},
+) -> Arbiter<S, M> fails { Error } {
+    arbiter_new_internal<S, M>(config, .Local, true)?
+}
+
+@inline
+priv fn arbiter_key_of<S: ?Discard + Storable, M: ?Discard + Storable>(
+    a: Arbiter<S, M>,
+    id: Id,
+) -> Option<std.SlotMap.Key<ArbiterEntry<S, M>>> {
+    let .Some(raw) = a.by_id.get_cloned(id.raw()) else { return .None }
+    std.SlotMap.Key.from_raw<ArbiterEntry<S, M>>(raw)
+}
+
+@inline
+priv fn arbiter_push_ready<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, id: Id) {
+    if a.seeded { a.ready_bag.push(id) } else { a.ready_fifo.push_back(id) }
+}
+
+@inline
+priv fn arbiter_pop_ready<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>) -> Option<Id> {
+    if a.seeded {
+        let n = a.ready_bag.len()
+        if n == 0 { return .None }
+        let idx = a.rng.below(n)
+        match try a.ready_bag.swap_remove(idx) {
+            .Ok(id) => .Some(id)
+            .Err(_) => .None
+        }
+    } else {
+        a.ready_fifo.pop_front()
+    }
+}
+
+@inline
+priv fn arbiter_record_dead_n<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    target: Id,
+    reason: DeadLetter.Reason,
+    count: u64,
+) {
+    if count == 0 { return }
+    dead_log_record_n(mut a.dead, target, reason, a.now_ns, count)
+    a.stats.dead_letters = a.stats.dead_letters.saturating_add(count)
+}
+
+@inline
+priv fn arbiter_record_dead<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    target: Id,
+    reason: DeadLetter.Reason,
+) {
+    arbiter_record_dead_n(mut a, target, reason, 1)
+}
+
+@inline
+priv fn enqueue_result_decline<M: ?Discard + Message>(move r: EnqueueResult<M>) {
+    match move r {
+        .Accepted => {}
+        .DroppedOldest { evicted } => Message.decline(move evicted)
+        .DroppedNewest { item } | .Full { item } | .Closed { item } => Message.decline(move item)
+    }
+}
+
+/// Switches to (or reseeds) `.Seeded` scheduling, moving any FIFO-queued ready actors into the bag.
+pub fn Arbiter.set_seed<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, seed: u64) {
+    if !a.seeded {
+        a.seeded = true
+        while a.ready_fifo.pop_front() is .Some(id) {
+            a.ready_bag.push(id)
+        }
+    }
+    a.rng = std.rand.seeded(seed)
+}
+
+priv fn arbiter_spawn_with_id<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    id: Id,
+    move state: S,
+    config: MailboxConfig,
+) -> Id {
+    let entry = ArbiterEntry<S, M> {
+        state: .Some(move state),
+        frame: frame_new<M>(id, config, a.id_source),
+        rels: .None,
+        queued_ready: true,
+    }
+    let key = a.entries.insert(move entry)
+    a.by_id.insert(id.raw(), key.raw())
+    arbiter_push_ready(mut a, id)
+    a.stats.spawned = a.stats.spawned.saturating_add(1)
+    id
+}
+
+/// Spawns an actor using `Arbiter.Config.mailbox`, returning its deterministic `Copy` [[Id]].
+pub fn Arbiter.spawn<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, move state: S) -> Id {
+    let id = match a.id_source {
+        .Local => id_from_nz(next_local_nonzero(mut a.seq))
+        .Global => next_global_id()
+    }
+    let cfg = a.default_mailbox
+    arbiter_spawn_with_id(mut a, id, move state, cfg)
+}
+
+/// Spawns an actor with a custom [[MailboxConfig]], returning `Err(SpawnError)` on invalid config.
+pub fn Arbiter.spawn_with_config<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    move state: S,
+    config: MailboxConfig,
+) -> Result<Id, SpawnError<S>> {
+    if config.capacity is .Some(0) {
+        return .Err(SpawnError { error: .InvalidConfig, state: move state })
+    }
+    let id = match a.id_source {
+        .Local => id_from_nz(next_local_nonzero(mut a.seq))
+        .Global => next_global_id()
+    }
+    .Ok(arbiter_spawn_with_id(mut a, id, move state, config))
+}
+
+priv fn arbiter_mark_ready<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, id: Id) {
+    let .Some(k) = arbiter_key_of(a, id) else { return }
+    let schedule = false
+    let _ = (try a.entries.update(k) { e =>
+        if !e.queued_ready && e.state is .Some {
+            e.queued_ready = true
+            schedule = true
+        }
+    }).is_ok()
+    if schedule { arbiter_push_ready(mut a, id) }
+}
+
+priv fn arbiter_admit<S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut a: Arbiter<S, M>,
+    target: Id,
+    move msg: M,
+) -> AdmitResult<M> {
+    let .Some(k) = arbiter_key_of(a, target) else {
+        arbiter_record_dead(mut a, target, .Stopped)
+        return .Err(.Closed { item: move msg })
+    }
+    let hold: Option<M> = .Some(move msg)
+    let out: Option<EnqueueResult<M>> = .None
+    let schedule = false
+    let _ = (try a.entries.update(k) { e =>
+        let .Some(m) = std.mem.take(mut hold) else { return }
+        let res = mailbox_push_user(mut e.frame.mailbox, move m)
+        if (res is .Accepted || res is .DroppedOldest) && !e.queued_ready {
+            e.queued_ready = true
+            schedule = true
+        }
+        let prev = std.mem.replace(mut out, .Some(move res))
+        match move prev {
+            .Some(r) => enqueue_result_decline(move r)
+            .None => {}
+        }
+    }).is_ok()
+    if schedule { arbiter_push_ready(mut a, target) }
+    match move out {
+        .Some(res) => {
+            match move hold { .Some(m) => Message.decline(move m), .None => {} }
+            match move res {
+                .Accepted => .Queued
+                .DroppedOldest { evicted } => {
+                    arbiter_record_dead(mut a, target, .DroppedOldest)
+                    Message.decline(move evicted)
+                    .DroppedOldest
+                }
+                .DroppedNewest { item } => {
+                    arbiter_record_dead(mut a, target, .DroppedNewest)
+                    Message.decline(move item)
+                    .DroppedNewest
+                }
+                .Full { item } => {
+                    arbiter_record_dead(mut a, target, .Full)
+                    .Err(.Full { item: move item })
+                }
+                .Closed { item } => {
+                    arbiter_record_dead(mut a, target, .Stopped)
+                    .Err(.Closed { item: move item })
+                }
+            }
+        }
+        .None => {
+            arbiter_record_dead(mut a, target, .Stopped)
+            match move hold {
+                .Some(m) => .Err(.Closed { item: move m })
+                .None => .Queued
+            }
+        }
+    }
+}
+
+/// Sends `msg` non-blockingly to `target`, applying its [[Overflow]] policy in place.
+pub fn Arbiter.tell<S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut a: Arbiter<S, M>,
+    target: Id,
+    move msg: M,
+) -> Result<(), SendError<M>> {
+    admit_to_result(arbiter_admit(mut a, target, move msg))
+}
+
+/// Enqueues a typed request built from a fresh [[Reply]] and returns its [[Pending]] handle.
+/// Step the arbiter before calling `Pending.try_take` / `Pending.wait_within`.
+@inline
+pub fn Arbiter.request<S: ?Discard + Storable, M: ?Discard + Storable + Message, R: ?Discard + Storable + std.Portable + Message>(
+    mut a: Arbiter<S, M>,
+    target: Id,
+    build: (move Reply<R>) -> M,
+) -> Pending<R> fails { Error } {
+    let (reply, pending) = Reply.pair<R>()
+    let msg = build(move reply)
+    match move arbiter_admit(mut a, target, move msg) {
+        .Queued | .DroppedOldest => move pending
+        .DroppedNewest => {
+            Pending.cancel(move pending)
+            fail .Full
+        }
+        .Err(err) => {
+            let kind = err.kind()
+            Message.decline(SendError.into_inner(move err))
+            Pending.cancel(move pending)
+            fail kind
+        }
+    }
+}
+
+priv fn arbiter_push_signal<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    target: Id,
+    move sig: ControlSignal,
+) {
+    let .Some(k) = arbiter_key_of(a, target) else { return }
+    let hold: Option<ControlSignal> = .Some(move sig)
+    let schedule = false
+    let _ = (try a.entries.update(k) { e =>
+        let .Some(s) = std.mem.take(mut hold) else { return }
+        if s is .Shutdown || s is .Disconnect || s is .Kill {
+            mailbox_close(mut e.frame.mailbox)
+        }
+        mailbox_push_signal(mut e.frame.mailbox, move s)
+        if !e.queued_ready && e.state is .Some {
+            e.queued_ready = true
+            schedule = true
+        }
+    }).is_ok()
+    if schedule { arbiter_push_ready(mut a, target) }
+}
+
+/// Sends a graceful, vetoable stop request to `target`.
+pub fn Arbiter.stop<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, target: Id) {
+    arbiter_push_signal(mut a, target, .Stop)
+}
+
+/// Irreversibly closes admission on `target`, draining accepted messages to `ExitReason.Shutdown`.
+pub fn Arbiter.shutdown_actor<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, target: Id) {
+    arbiter_push_signal(mut a, target, .Shutdown)
+}
+
+/// Immediately kills `target` on its next step without draining queued user messages.
+pub fn Arbiter.kill<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, target: Id) {
+    arbiter_push_signal(mut a, target, .Kill)
+}
+
+priv fn arbiter_add_link_half<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    owner: Id,
+    peer: Id,
+) {
+    let .Some(k) = arbiter_key_of(a, owner) else { return }
+    let _ = (try a.entries.update(k) { e =>
+        arb_rels_add_link(mut e.rels, peer)
+    }).is_ok()
+}
+
+priv fn arbiter_remove_link_half<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    owner: Id,
+    peer: Id,
+) {
+    let .Some(k) = arbiter_key_of(a, owner) else { return }
+    let _ = (try a.entries.update(k) { e =>
+        arb_rels_remove_link(mut e.rels, peer)
+    }).is_ok()
+}
+
+/// Bidirectionally links `left` and `right` inside this pure [[Arbiter]].
+pub fn Arbiter.link<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, left: Id, right: Id) {
+    if left == right { return }
+    let l_ok = a.is_alive(left)
+    let r_ok = a.is_alive(right)
+    if l_ok && r_ok {
+        arbiter_add_link_half(mut a, left, right)
+        arbiter_add_link_half(mut a, right, left)
+    } else if l_ok {
+        arbiter_push_signal(mut a, left, .PeerExit { from: right, token: 0, reason: .Failed { message: "noproc" } })
+    } else if r_ok {
+        arbiter_push_signal(mut a, right, .PeerExit { from: left, token: 0, reason: .Failed { message: "noproc" } })
+    }
+}
+
+/// Removes a bidirectional link between `left` and `right`.
+pub fn Arbiter.unlink<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>, left: Id, right: Id) {
+    if left == right { return }
+    arbiter_remove_link_half(mut a, left, right)
+    arbiter_remove_link_half(mut a, right, left)
+}
+
+priv fn arbiter_monitor_with_id<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    watcher: Id,
+    target: Id,
+    mid: MonitorId,
+) {
+    let .Some(wk) = arbiter_key_of(a, watcher) else { return }
+    match arbiter_key_of(a, target) {
+        .Some(tk) => {
+            let _ = (try a.entries.update(tk) { e =>
+                arb_rels_add_mon(mut e.rels, LocalMonitor { id: mid, watcher })
+            }).is_ok()
+            let _ = (try a.entries.update(wk) { e =>
+                arb_rels_add_out(mut e.rels, LocalOutMonitor { id: mid, target })
+            }).is_ok()
+        }
+        .None => {
+            arbiter_push_signal(
+                mut a,
+                watcher,
+                .Down { monitor: mid, actor: target, reason: .Failed { message: "noproc" } },
+            )
+        }
+    }
+}
+
+/// Unidirectionally monitors `target` on behalf of `watcher`, returning its [[MonitorId]].
+pub fn Arbiter.monitor<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    watcher: Id,
+    target: Id,
+) -> MonitorId {
+    let mid = match a.id_source {
+        .Local => monitor_id_from_nz(next_local_nonzero(mut a.seq))
+        .Global => next_global_monitor_id()
+    }
+    arbiter_monitor_with_id(mut a, watcher, target, mid)
+    mid
+}
+
+/// Removes a monitor and flushes any already-queued `Signal.Down` for `monitor` from `watcher`
+/// (matching [[Cell.demonitor]]). Returns `true` if the monitor was active on `target` or
+/// `watcher`.
+pub fn Arbiter.demonitor<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    watcher: Id,
+    target: Id,
+    monitor: MonitorId,
+) -> bool {
+    let removed = false
+    if arbiter_key_of(a, target) is .Some(tk) {
+        let _ = (try a.entries.update(tk) { e =>
+            if arb_rels_remove_mon(mut e.rels, monitor) { removed = true }
+        }).is_ok()
+    }
+    if arbiter_key_of(a, watcher) is .Some(wk) {
+        let _ = (try a.entries.update(wk) { e =>
+            if arb_rels_remove_out(mut e.rels, monitor) { removed = true }
+            mailbox_purge_down(mut e.frame.mailbox, monitor)
+        }).is_ok()
+    }
+    removed
+}
+
+/// Whether `id` is currently alive in `a`.
+@inline
+pub fn Arbiter.is_alive<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>, id: Id) -> bool {
+    a.by_id.contains(id.raw())
+}
+
+/// Lifecycle [[Status]] of `id` (`.Stopped` if unknown or already exited).
+pub fn Arbiter.status<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>, id: Id) -> Status {
+    let .Some(k) = arbiter_key_of(a, id) else { return .Stopped }
+    match a.entries.get_view(k) {
+        .Some(e) => e.frame.status
+        .None => .Stopped
+    }
+}
+
+/// Number of queued user messages for `id`.
+pub fn Arbiter.queued<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>, id: Id) -> u64 {
+    let .Some(k) = arbiter_key_of(a, id) else { return 0 }
+    match a.entries.get_view(k) {
+        .Some(e) => mailbox_user_len(e.frame.mailbox)
+        .None => 0
+    }
+}
+
+/// Borrows `id`'s state in place without mutating or allocating (matches [[Silo.inspect]]).
+@inline
+pub fn Arbiter.inspect<S: ?Discard + Storable, M: ?Discard + Storable, R: Storable>(
+    a: Arbiter<S, M>,
+    id: Id,
+    f: (view S) -> R,
+) -> Option<R> {
+    let .Some(k) = arbiter_key_of(a, id) else { return .None }
+    match a.entries.get_view(k) {
+        .Some(e) => match e.state {
+            .Some(s) => .Some(f(s))
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+/// Number of live actors.
+@inline
+pub fn Arbiter.len<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>) -> u64 { a.entries.len() }
+
+/// Whether no live actors remain.
+@inline
+pub fn Arbiter.is_empty<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>) -> bool { a.entries.is_empty() }
+
+/// Number of actors currently queued as ready.
+@inline
+pub fn Arbiter.ready_len<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>) -> u64 {
+    if a.seeded { a.ready_bag.len() } else { a.ready_fifo.len() }
+}
+
+/// Current virtual clock (nanoseconds).
+@inline
+pub fn Arbiter.now_ns<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>) -> u64 { a.now_ns }
+
+/// Earliest armed timer deadline (nanoseconds), if any.
+@inline
+pub fn Arbiter.next_deadline<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>) -> Option<u64> {
+    timer_table_next(a.timers)
+}
+
+/// Snapshot of runtime counters.
+@inline
+pub fn Arbiter.stats<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>) -> Stats { a.stats }
+
+/// Snapshot of recent [[DeadLetter]] records (oldest first).
+pub fn Arbiter.dead_letters<S: ?Discard + Storable, M: ?Discard + Storable>(a: Arbiter<S, M>) -> Vec<DeadLetter> {
+    dead_log_snapshot(a.dead)
+}
+
+/// Drains and returns all [[ExitNotice]]s recorded since the last call (for pure [[Supervisor]]
+/// integration in deterministic simulations; drain periodically in long-running simulations).
+pub fn Arbiter.take_exits<S: ?Discard + Storable, M: ?Discard + Storable>(mut a: Arbiter<S, M>) -> Vec<ExitNotice> {
+    std.mem.take(mut a.exits)
+}
+
+/// Fires all timers due at or before `a.now_ns`. When `defer_once_msgs` is `true`, active
+/// `OnceMessage` payloads are appended to `deferred_msgs` instead of calling `arbiter_admit`, so
+/// [[Arbiter.Live]] can route them through each actor's authoritative `Cell`/`UserBox`.
+priv fn arbiter_fire_timers<S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut a: Arbiter<S, M>,
+    defer_once_msgs: bool,
+    mut deferred_msgs: Vec<LocalSend<M>>,
+) -> u64 {
+    let now = a.now_ns
+    let fired_count: u64 = 0
+    loop {
+        match move timer_table_pop_due(mut a.timers, now) {
+            .None => break
+            .Some(fired) => {
+                let FiredTimer { id, owner, kind } = move fired
+                let .Some(k) = arbiter_key_of(a, owner) else {
+                    if kind is .OnceMessage {
+                        arbiter_record_dead(mut a, owner, .Stopped)
+                    }
+                    timer_kind_decline(move kind)
+                    continue
+                }
+                match move kind {
+                    .OnceMessage { msg } => {
+                        let active = false
+                        let _ = (try a.entries.update(k) { e =>
+                            active = frame_timer_remove(mut e.frame, id.raw())
+                        }).is_ok()
+                        if !active {
+                            Message.decline(move msg)
+                        } else if defer_once_msgs {
+                            deferred_msgs.push(LocalSend { target: owner, msg: move msg })
+                        } else {
+                            match move arbiter_admit(mut a, owner, move msg) {
+                                .Queued | .DroppedOldest => {
+                                    fired_count += 1
+                                    a.stats.timers_fired = a.stats.timers_fired.saturating_add(1)
+                                }
+                                .DroppedNewest => {}
+                                .Err(err) => Message.decline(SendError.into_inner(move err))
+                            }
+                        }
+                    }
+                    .OnceTick { tag } => {
+                        fired_count += 1
+                        a.stats.timers_fired = a.stats.timers_fired.saturating_add(1)
+                        arbiter_push_signal(mut a, owner, .TimerTick { id, tag, repeating: false })
+                    }
+                    .IntervalTick { tag, .. } => {
+                        fired_count += 1
+                        a.stats.timers_fired = a.stats.timers_fired.saturating_add(1)
+                        arbiter_push_signal(mut a, owner, .TimerTick { id, tag, repeating: true })
+                    }
+                    .ReceiveTimeout { gen } => {
+                        fired_count += 1
+                        a.stats.timers_fired = a.stats.timers_fired.saturating_add(1)
+                        arbiter_push_signal(mut a, owner, .RecvTimeout { id, gen })
+                    }
+                }
+            }
+        }
+    }
+    fired_count
+}
+
+/// Advances the virtual clock monotonically to `target_ns` and fires all due timers.
+pub fn Arbiter.advance_to<S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut a: Arbiter<S, M>,
+    target_ns: u64,
+) -> u64 {
+    if target_ns > a.now_ns { a.now_ns = target_ns }
+    let unused = Vec.new<LocalSend<M>>()
+    let n = arbiter_fire_timers(mut a, false, mut unused)
+    for s in move unused {
+        let LocalSend { msg, .. } = move s
+        Message.decline(move msg)
+    }
+    n
+}
+
+/// Advances the virtual clock by `delay` (saturating at `std.u64.MAX`) and fires all due timers.
+pub fn Arbiter.advance_by<S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut a: Arbiter<S, M>,
+    delay: std.time.Duration,
+) -> u64 {
+    let target = a.now_ns.saturating_add(duration_clamp_ns(delay))
+    a.advance_to(target)
+}
+
+priv struct ArbiterCheckout<S, M> {
+    priv id: Id,
+    priv key: std.SlotMap.Key<ArbiterEntry<S, M>>,
+    priv state: S,
+    priv frame: ActorFrame<M>,
+}
+
+priv fn arbiter_checkout_next<S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut a: Arbiter<S, M>,
+) -> Option<ArbiterCheckout<S, M>> {
+    loop {
+        let .Some(id) = arbiter_pop_ready(mut a) else { return .None }
+        let .Some(k) = arbiter_key_of(a, id) else { continue }
+        let st_out: Option<S> = .None
+        let fr_out: Option<ActorFrame<M>> = .None
+        let cfg = a.default_mailbox
+        let src = a.id_source
+        let _ = (try a.entries.update(k) { e =>
+            e.queued_ready = false
+            std.mem.swap(mut e.state, mut st_out)
+            if st_out is .Some {
+                let f = std.mem.replace(mut e.frame, frame_new<M>(id, cfg, src))
+                let prev_f = std.mem.replace(mut fr_out, .Some(move f))
+                match move prev_f {
+                    .Some(old) => { let _ = frame_close(move old) }
+                    .None => {}
+                }
+            }
+        }).is_ok()
+        match move st_out {
+            .Some(state) => match move fr_out {
+                .Some(frame) => return .Some(ArbiterCheckout<S, M> { id, key: k, state: move state, frame: move frame })
+                .None => return .Some(ArbiterCheckout<S, M> { id, key: k, state: move state, frame: frame_new<M>(id, cfg, src) })
+            }
+            .None => {
+                match move fr_out {
+                    .Some(f) => { let _ = frame_close(move f) }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn arbiter_apply_local_links<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    self_id: Id,
+    link_ops: Vec<LinkOp>,
+) {
+    for op in link_ops {
+        match op {
+            .Link { peer } => a.link(self_id, peer)
+            .Unlink { peer } => a.unlink(self_id, peer)
+            .Monitor { id, target } => arbiter_monitor_with_id(mut a, self_id, target, id)
+            .Demonitor { id, target } => { let _ = a.demonitor(self_id, target, id) }
+            .Stop { target } => a.stop(target)
+            .Kill { target } => a.kill(target)
+        }
+    }
+}
+
+/// Applies a stopping actor's final-turn `link_ops` in order against its snapshotted `dead_links`
+/// before `PeerExit` fan-out, so a final-turn `unlink_local` suppresses `PeerExit` and a redundant
+/// `link_local` never duplicates it (matching `Cell`-backed `Pool` and `Arbiter.Live`).
+priv fn arbiter_apply_stopping_links<S: ?Discard + Storable, M: ?Discard + Storable>(
+    mut a: Arbiter<S, M>,
+    self_id: Id,
+    link_ops: Vec<LinkOp>,
+    mut dead_links: Vec<Id>,
+) {
+    for op in link_ops {
+        match op {
+            .Link { peer } => {
+                if peer != self_id && !dead_links.contains(peer) {
+                    dead_links.push(peer)
+                }
+            }
+            .Unlink { peer } => {
+                dead_links.retain { p => p != peer }
+                arbiter_remove_link_half(mut a, peer, self_id)
+            }
+            .Monitor => {}
+            .Demonitor { id, target } => { let _ = a.demonitor(self_id, target, id) }
+            .Stop { target } => a.stop(target)
+            .Kill { target } => a.kill(target)
+        }
+    }
+}
+
+/// Completes a checked-out turn for either pure [[Arbiter]] or [[Arbiter.Live]], returning any
+/// stopped `(state, reason)` pairs for the caller to pass to `on_stop`.
+priv fn arbiter_commit_turn<S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    mut a: Arbiter<S, M>,
+    id: Id,
+    key: std.SlotMap.Key<ArbiterEntry<S, M>>,
+    move state: S,
+    move frame: ActorFrame<M>,
+    stop_reason: Option<ExitReason>,
+    msgs: u64,
+    sigs: u64,
+    declined_in_turn: u64,
+    ext_more_work: bool,
+    move timer_ops: Vec<TimerOp<M>>,
+    move outbox: Outbox<M>,
+    link_ops: Vec<LinkOp>,
+    use_local_links: bool,
+    mut added_user_ids: Vec<Id>,
+) -> Vec<(S, ExitReason)> {
+    a.stats.turns = a.stats.turns.saturating_add(1)
+    a.stats.messages = a.stats.messages.saturating_add(msgs)
+    a.stats.signals = a.stats.signals.saturating_add(sigs)
+    if declined_in_turn > 0 {
+        arbiter_record_dead_n(mut a, id, .Stopped, declined_in_turn)
+    }
+    let stops = Vec.new<(S, ExitReason)>()
+    let dead_links: Vec<Id> = []
+    let dead_mons: Vec<LocalMonitor> = []
+    let dead_out: Vec<LocalOutMonitor> = []
+    let dead_reason: Option<ExitReason> = .None
+
+    match stop_reason {
+        .None => {
+            if frame.recv_timeout_dirty || timer_ops.len() > 0 {
+                frame_sync_receive_timeout(mut frame, mut a.seq, mut timer_ops)
+                let dec = Vec.new<M>()
+                let _ = apply_timer_ops(mut a.timers, id, move timer_ops, mut dec)
+                let _ = decline_vec(move dec)
+            } else {
+                timer_ops_decline(move timer_ops)
+            }
+            let more = ext_more_work || frame_has_work(frame)
+            let st_hold: Option<S> = .Some(move state)
+            let fr_hold: Option<ActorFrame<M>> = .Some(move frame)
+            let schedule = false
+            let _ = (try a.entries.update(key) { e =>
+                std.mem.swap(mut e.state, mut st_hold)
+                match move std.mem.take(mut fr_hold) {
+                    .Some(f) => {
+                        let dummy = std.mem.replace(mut e.frame, move f)
+                        let _ = frame_close(move dummy)
+                    }
+                    .None => {}
+                }
+                if more && !e.queued_ready {
+                    e.queued_ready = true
+                    schedule = true
+                }
+            }).is_ok()
+            match move st_hold {
+                .Some(extra) => stops.push((move extra, .Shutdown))
+                .None => {}
+            }
+            match move fr_hold {
+                .Some(f) => { let _ = frame_close(move f) }
+                .None => {}
+            }
+            if schedule { arbiter_push_ready(mut a, id) }
+        }
+        .Some(reason) => {
+            let (owned_timers, declined) = frame_close(move frame)
+            timer_ops_decline_collect_cancels(move timer_ops, mut owned_timers)
+            if owned_timers.len() > 0 {
+                let dec = Vec.new<M>()
+                timer_table_cancel_owner_raw(mut a.timers, id, owned_timers.view_of(), mut dec)
+                let _ = decline_vec(move dec)
+            }
+            if declined > 0 {
+                arbiter_record_dead_n(mut a, id, .Stopped, declined)
+            }
+            let _ = a.by_id.remove(id.raw())
+            match move a.entries.remove(key) {
+                .Some(entry) => {
+                    let ArbiterEntry { state: old_s, frame: dummy_f, rels, .. } = move entry
+                    let _ = frame_close(move dummy_f)
+                    match move old_s {
+                        .Some(extra) => stops.push((move extra, reason.clone()))
+                        .None => {}
+                    }
+                    if rels is .Some(b) {
+                        let ArbiterRels { links, monitors, outgoing } = b.get()
+                        dead_links = links
+                        dead_mons = monitors
+                        dead_out = outgoing
+                    }
+                }
+                .None => {}
+            }
+            a.stats.stopped = a.stats.stopped.saturating_add(1)
+            if reason.is_abnormal() {
+                a.stats.failed = a.stats.failed.saturating_add(1)
+            }
+            if a.record_exits {
+                a.exits.push(ExitNotice { actor: id, reason: reason.clone() })
+            }
+            dead_reason = .Some(reason.clone())
+            stops.push((move state, reason.clone()))
+        }
+    }
+
+    // Flush outbound `tell_local` messages (note: `Exit`/`Down` travel on the priority signal lane
+    // and may overtake user messages, matching Pekko/Ractor/Proto.Actor).
+    let Outbox { first: out_first, rest: out_rest } = move outbox
+    match move out_first {
+        .Some(s) => {
+            let LocalSend { target, msg } = move s
+            match move arbiter_admit(mut a, target, move msg) {
+                .Queued => { if !use_local_links { added_user_ids.push(target) } }
+                .DroppedOldest | .DroppedNewest => {}
+                .Err(err) => Message.decline(SendError.into_inner(move err))
+            }
+        }
+        .None => {}
+    }
+    for s in move out_rest {
+        let LocalSend { target, msg } = move s
+        match move arbiter_admit(mut a, target, move msg) {
+            .Queued => { if !use_local_links { added_user_ids.push(target) } }
+            .DroppedOldest | .DroppedNewest => {}
+            .Err(err) => Message.decline(SendError.into_inner(move err))
+        }
+    }
+
+    if use_local_links {
+        if dead_reason is .Some(r) {
+            arbiter_apply_stopping_links(mut a, id, link_ops, mut dead_links)
+            for om in dead_out {
+                if arbiter_key_of(a, om.target) is .Some(tk) {
+                    let mid = om.id
+                    let _ = (try a.entries.update(tk) { e =>
+                        let _ = arb_rels_remove_mon(mut e.rels, mid)
+                    }).is_ok()
+                }
+            }
+            for peer in dead_links {
+                arbiter_remove_link_half(mut a, peer, id)
+                arbiter_push_signal(mut a, peer, .PeerExit { from: id, token: 0, reason: r.clone() })
+            }
+            for m in dead_mons {
+                if arbiter_key_of(a, m.watcher) is .Some(wk) {
+                    let mid = m.id
+                    let _ = (try a.entries.update(wk) { e =>
+                        let _ = arb_rels_remove_out(mut e.rels, mid)
+                    }).is_ok()
+                }
+                arbiter_push_signal(mut a, m.watcher, .Down { monitor: m.id, actor: id, reason: r.clone() })
+            }
+        } else {
+            arbiter_apply_local_links(mut a, id, link_ops)
+        }
+    }
+    stops
+}
+
+/// Runs one actor turn (up to `throughput` events) using inline effectful callbacks. Returns
+/// `true` if a ready actor ran, or `false` when idle.
+@inline
+pub fn Arbiter.step_with<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut a: Arbiter<S, M>,
+    on_event: (mut S, move Event<M>, mut Context<M>) -> Outcome,
+    on_stop: (move S, ExitReason) -> (),
+) -> bool {
+    let .Some(co) = arbiter_checkout_next(mut a) else { return false }
+    let ArbiterCheckout { id, key, state, frame } = move co
+    let now_ns = a.now_ns
+    let budget = a.throughput
+    let ctx = frame_open_context(mut frame, now_ns, a.seq, .None)
+    let outbox = outbox_new<M>()
+    let timer_ops = Vec.new<TimerOp<M>>()
+    let link_ops: Vec<LinkOp> = []
+    let stop_reason: Option<ExitReason> = .None
+    let steps: u64 = 0
+    let msgs: u64 = 0
+    let sigs: u64 = 0
+    let declined: u64 = 0
+    while steps < budget {
+        let fstep = frame_next_step(mut frame, ctx.self_cell, now_ns, false)
+        match move fstep {
+            .Idle | .NeedExternalUser => break
+            .Done(r) => { stop_reason = .Some(r); break }
+            .Dispatch(fd) => {
+                let FrameDispatch { event, is_user, is_signal, is_stopping, .. } = move fd
+                steps += 1
+                if is_user { msgs += 1 }
+                if is_signal { sigs += 1 }
+                frame_prep_context(frame, mut ctx, now_ns, frame.mailbox.user.len)
+                let outcome = on_event(mut state, move event, mut ctx)
+                let delta = frame_apply_step(
+                    mut frame, mut ctx, is_stopping, outcome, now_ns,
+                    mut outbox, mut timer_ops, mut link_ops,
+                )
+                declined += delta.declined
+                if delta.stopped is .Some(r) {
+                    stop_reason = .Some(r)
+                    break
+                }
+            }
+        }
+    }
+    a.seq = frame_close_context(mut frame, move ctx)
+    let unused: Vec<Id> = []
+    let stops = arbiter_commit_turn(
+        mut a, id, key, move state, move frame, stop_reason,
+        msgs, sigs, declined, false,
+        move timer_ops, move outbox, link_ops, true, mut unused,
+    )
+    for pair in move stops {
+        let (st, r) = move pair
+        on_stop(move st, r)
+    }
+    true
+}
+
+/// Runs one turn of a pure [[Actor]] arbiter directly in place inside `SlotMap.update` (zero
+/// `ActorFrame` move on the hot path).
+pub fn Arbiter.step<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    mut a: Arbiter<A, M>,
+) -> bool {
+    let picked: Option<(Id, std.SlotMap.Key<ArbiterEntry<A, M>>)> = loop {
+        let .Some(id) = arbiter_pop_ready(mut a) else { break .None }
+        if arbiter_key_of(a, id) is .Some(k) { break .Some((id, k)) }
+    }
+    let .Some((id, key)) = picked else { return false }
+    let now_ns = a.now_ns
+    let budget = a.throughput
+    let seq = a.seq
+    let outbox = outbox_new<M>()
+    let timer_ops = Vec.new<TimerOp<M>>()
+    let link_ops: Vec<LinkOp> = []
+    let stop_reason: Option<ExitReason> = .None
+    let msgs: u64 = 0
+    let sigs: u64 = 0
+    let declined: u64 = 0
+    let ran = false
+    let resched = false
+    let _ = (try a.entries.update(key) { e =>
+        e.queued_ready = false
+        let .Some(state) = std.mem.take(mut e.state) else { return }
+        ran = true
+        let ctx = frame_open_context(mut e.frame, now_ns, seq, .None)
+        let steps: u64 = 0
+        while steps < budget {
+            let fstep = frame_next_step(mut e.frame, ctx.self_cell, now_ns, false)
+            match move fstep {
+                .Idle | .NeedExternalUser => break
+                .Done(r) => { stop_reason = .Some(r); break }
+                .Dispatch(fd) => {
+                let FrameDispatch { event, is_user, is_signal, is_stopping, .. } = move fd
+                    steps += 1
+                    if is_user { msgs += 1 }
+                    if is_signal { sigs += 1 }
+                    frame_prep_context(e.frame, mut ctx, now_ns, e.frame.mailbox.user.len)
+                    let outcome = dispatch_actor_event(mut state, move event, mut ctx)
+                    let delta = frame_apply_step(
+                        mut e.frame, mut ctx, is_stopping, outcome, now_ns,
+                        mut outbox, mut timer_ops, mut link_ops,
+                    )
+                    declined += delta.declined
+                    if delta.stopped is .Some(r) {
+                        stop_reason = .Some(r)
+                        break
+                    }
+                }
+            }
+        }
+        seq = frame_close_context(mut e.frame, move ctx)
+        if stop_reason is .None {
+            if e.frame.recv_timeout_dirty {
+                frame_sync_receive_timeout(mut e.frame, mut seq, mut timer_ops)
+            }
+            if frame_has_work(e.frame) {
+                e.queued_ready = true
+                resched = true
+            }
+        }
+        let prev = std.mem.replace(mut e.state, .Some(move state))
+        match move prev {
+            .Some(extra) => Actor.stopped(move extra, .Shutdown)
+            .None => {}
+        }
+    }).is_ok()
+    if !ran {
+        let _ = outbox_decline(move outbox)
+        timer_ops_decline(move timer_ops)
+        return false
+    }
+    a.seq = seq
+    a.stats.turns = a.stats.turns.saturating_add(1)
+    a.stats.messages = a.stats.messages.saturating_add(msgs)
+    a.stats.signals = a.stats.signals.saturating_add(sigs)
+    if declined > 0 { arbiter_record_dead_n(mut a, id, .Stopped, declined) }
+
+    match stop_reason {
+        .None => {
+            if timer_ops.len() > 0 {
+                let dec = Vec.new<M>()
+                let _ = apply_timer_ops(mut a.timers, id, move timer_ops, mut dec)
+                let _ = decline_vec(move dec)
+            } else {
+                timer_ops_decline(move timer_ops)
+            }
+            if resched { arbiter_push_ready(mut a, id) }
+            let Outbox { first, rest } = move outbox
+            match move first {
+                .Some(s) => {
+                    let LocalSend { target, msg } = move s
+                    match move arbiter_admit(mut a, target, move msg) {
+                        .Queued | .DroppedOldest | .DroppedNewest => {}
+                        .Err(err) => Message.decline(SendError.into_inner(move err))
+                    }
+                }
+                .None => {}
+            }
+            for s in move rest {
+                let LocalSend { target, msg } = move s
+                match move arbiter_admit(mut a, target, move msg) {
+                    .Queued | .DroppedOldest | .DroppedNewest => {}
+                    .Err(err) => Message.decline(SendError.into_inner(move err))
+                }
+            }
+            if link_ops.len() > 0 {
+                arbiter_apply_local_links(mut a, id, link_ops)
+            }
+        }
+        .Some(reason) => {
+            let st_out: Option<A> = .None
+            let fr_out = frame_new<M>(id, a.default_mailbox, a.id_source)
+            let _ = (try a.entries.update(key) { e =>
+                std.mem.swap(mut e.state, mut st_out)
+                std.mem.swap(mut e.frame, mut fr_out)
+            }).is_ok()
+            match move st_out {
+                .Some(st) => {
+                    a.stats.turns -= 1
+                    a.stats.messages -= msgs
+                    a.stats.signals -= sigs
+                    let unused: Vec<Id> = []
+                    let stops = arbiter_commit_turn(
+                        mut a, id, key, move st, move fr_out, .Some(reason),
+                        msgs, sigs, 0, false,
+                        move timer_ops, move outbox, link_ops, true, mut unused,
+                    )
+                    for pair in move stops {
+                        let (s, r) = move pair
+                        Actor.stopped(move s, r)
+                    }
+                }
+                .None => {
+                    let _ = frame_close(move fr_out)
+                    let _ = outbox_decline(move outbox)
+                    timer_ops_decline(move timer_ops)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Runs up to `max_turns` turns, returning how many turns executed.
+pub fn Arbiter.run_steps<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    mut a: Arbiter<A, M>,
+    max_turns: u64,
+) -> u64 {
+    let ran: u64 = 0
+    while ran < max_turns {
+        if !a.step() { break }
+        ran += 1
+    }
+    ran
+}
+
+/// Runs until no ready actors remain (capped by `max_turns` to guard against infinite loops).
+pub fn Arbiter.run_until_idle<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    mut a: Arbiter<A, M>,
+    max_turns: u64 = 1_000_000,
+) -> u64 {
+    a.run_steps(max_turns)
+}
+
+/// Discrete-event simulation loop: drains ready actors, jumps the virtual clock directly to the
+/// next timer deadline up to `now + duration`, and repeats (bounded by `max_turns`).
+pub fn Arbiter.run_for<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    mut a: Arbiter<A, M>,
+    duration: std.time.Duration,
+    max_turns: u64 = 1_000_000,
+) -> u64 {
+    let end_ns = a.now_ns.saturating_add(duration_clamp_ns(duration))
+    let ran: u64 = 0
+    loop {
+        while ran < max_turns && a.step() {
+            ran += 1
+        }
+        if ran >= max_turns { break }
+        match a.next_deadline() {
+            .Some(due) if due <= end_ns => {
+                let _ = a.advance_to(due)
+                if a.ready_len() == 0 && due == a.now_ns && a.next_deadline() is .None {
+                    break
+                }
+            }
+            .Some | .None => {
+                if a.now_ns < end_ns {
+                    let _ = a.advance_to(end_ns)
+                    if a.ready_len() > 0 { continue }
+                }
+                break
+            }
+        }
+    }
+    ran
+}
+
+/// Consumes `a`, cancelling timers, declining queued/stashed messages, and calling `on_stop` with
+/// `ExitReason.Shutdown` for every remaining live actor.
+@inline
+pub fn Arbiter.shutdown_with<S: ?Discard + Storable, M: ?Discard + Storable + Message>(
+    move a: Arbiter<S, M>,
+    on_stop: (move S, ExitReason) -> (),
+) -> Stats {
+    let Arbiter { entries, timers, stats, .. } = move a
+    timer_table_close(move timers)
+    let all = std.SlotMap.into_values(move entries)
+    for entry in move all {
+        let ArbiterEntry { state, frame, .. } = move entry
+        let (_, declined) = frame_close(move frame)
+        stats.dead_letters = stats.dead_letters.saturating_add(declined)
+        match move state {
+            .Some(st) => {
+                stats.stopped = stats.stopped.saturating_add(1)
+                on_stop(move st, .Shutdown)
+            }
+            .None => {}
+        }
+    }
+    stats
+}
+
+/// Consumes a pure [[Actor]] arbiter, calling `Actor.stopped` on every remaining live actor.
+pub fn Arbiter.shutdown<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + Message>(
+    move a: Arbiter<A, M>,
+) -> Stats {
+    Arbiter.shutdown_with(move a) { move s, r => Actor.stopped(move s, r) }
+}
+
+// ---------------------------------------------------------------------------
+// Arbiter.Handle & Arbiter.Live (pinned single-thread runner for !Portable S)
+// ---------------------------------------------------------------------------
+
+/// Shareable, must-consume control handle for a running [[Arbiter.Live]].
+pub struct Arbiter.Handle {
+    priv ctrl: std.sync.Sink<ControlEvent>,
+    priv closed: Shared<Atomic<bool>>,
+}
+
+/// Returns another owned handle to the same [[Arbiter.Live]].
+pub fn Arbiter.Handle.share(h: Arbiter.Handle) -> Arbiter.Handle {
+    Arbiter.Handle { ctrl: h.ctrl.share(), closed: h.closed.share() }
+}
+
+/// Requests graceful shutdown (closes admission and drains queued messages on all live actors).
+pub fn Arbiter.Handle.shutdown(h: Arbiter.Handle) {
+    Shared.with(h.closed) { f => f.store(true, .Release) }
+    let _ = h.ctrl.try_send(.Shutdown)
+}
+
+/// Requests immediate abort (kills all live actors without draining queued messages).
+pub fn Arbiter.Handle.abort(h: Arbiter.Handle) {
+    Shared.with(h.closed) { f => f.store(true, .Release) }
+    let _ = h.ctrl.try_send(.Abort)
+}
+
+/// Whether `shutdown` or `abort` has been requested.
+pub fn Arbiter.Handle.is_closed(h: Arbiter.Handle) -> bool {
+    Shared.with(h.closed) { f => f.load(.Acquire) }
+}
+
+/// Releases this handle without stopping the [[Arbiter.Live]].
+pub fn Arbiter.Handle.release(move h: Arbiter.Handle) {
+    let Arbiter.Handle { ctrl, closed } = move h
+    std.sync.Sink.release(move ctrl)
+    Shared.release_atomic(move closed)
+}
+
+priv struct LiveActorMeta<M> {
+    priv id: Id,
+    priv cell: Cell,
+    priv ubox: Shared<Mutex<UserBox<M>>>,
+    priv drop_oldest: bool,
+}
+
+/// Single-threaded, pinned live actor runner supporting `!Portable` actor state `S` with standard
+/// cross-thread [[Address]], [[WeakAddress]], and [[Cell]] handles.
+///
+/// Create inside the pinned thread (or `fork`), spawn actors with [[Arbiter.Live.spawn]], send the
+/// resulting `Address<M>` and `Arbiter.Handle` out, and run [[Arbiter.Live.serve]].
+pub struct Arbiter.Live<S, M> {
+    priv arbiter: Arbiter<S, M>,
+    priv ctrl: std.sync.Channel<ControlEvent>,
+    priv ctrl_tx: std.sync.Sink<ControlEvent>,
+    priv closed: Shared<Atomic<bool>>,
+    priv metas: std.SlotMap<LiveActorMeta<M>>,
+    priv meta_by_id: Map<u64, u64>,
+    priv draining: bool,
+    priv aborted: bool,
+}
+
+/// Opens a matched `(Arbiter.Handle, Arbiter.Live<S, M>)` pair.
+pub fn Arbiter.open<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable>(
+    config: Arbiter.Config = Arbiter.Config {},
+) -> (Arbiter.Handle, Arbiter.Live<S, M>) fails { Error } {
+    // `record_exits = false` prevents unbounded `exits` retention on long-lived servers.
+    let arbiter = arbiter_new_internal<S, M>(config, .Global, false)?
+    let ctrl = std.sync.Channel.unbounded<ControlEvent>()
+    let ctrl_tx = ctrl.sink()
+    let handle_tx = ctrl.sink()
+    let closed = Shared.new_atomic<bool>(false)
+    let handle = Arbiter.Handle { ctrl: move handle_tx, closed: closed.share() }
+    let live = Arbiter.Live<S, M> {
+        arbiter,
+        ctrl: move ctrl,
+        ctrl_tx: move ctrl_tx,
+        closed: move closed,
+        metas: std.SlotMap.new<LiveActorMeta<M>>(),
+        meta_by_id: Map.new<u64, u64>(),
+        draining: false,
+        aborted: false,
+    }
+    (move handle, move live)
+}
+
+priv fn live_meta_get<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable>(
+    l: Arbiter.Live<S, M>,
+    id: Id,
+) -> Option<(Cell, Shared<Mutex<UserBox<M>>>, bool)> {
+    let .Some(raw) = l.meta_by_id.get_cloned(id.raw()) else { return .None }
+    let .Some(k) = std.SlotMap.Key.from_raw<LiveActorMeta<M>>(raw) else { return .None }
+    match l.metas.get_view(k) {
+        .Some(m) => .Some((m.cell.share(), m.ubox.share(), m.drop_oldest))
+        .None => .None
+    }
+}
+
+priv fn live_cell_get<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable>(
+    l: Arbiter.Live<S, M>,
+    id: Id,
+) -> Option<Cell> {
+    let .Some(raw) = l.meta_by_id.get_cloned(id.raw()) else { return .None }
+    let .Some(k) = std.SlotMap.Key.from_raw<LiveActorMeta<M>>(raw) else { return .None }
+    match l.metas.get_view(k) {
+        .Some(m) => .Some(m.cell.share())
+        .None => .None
+    }
+}
+
+priv fn live_meta_remove<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable>(
+    mut l: Arbiter.Live<S, M>,
+    id: Id,
+) -> Option<LiveActorMeta<M>> {
+    let .Some(raw) = l.meta_by_id.remove(id.raw()) else { return .None }
+    let .Some(k) = std.SlotMap.Key.from_raw<LiveActorMeta<M>>(raw) else { return .None }
+    l.metas.remove(k)
+}
+
+/// Spawns a (possibly `!Portable`) actor onto `l` and returns its cross-thread [[Address]].
+pub fn Arbiter.Live.spawn<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable>(
+    mut l: Arbiter.Live<S, M>,
+    move state: S,
+    mailbox: Option<MailboxConfig> = .None,
+    disconnect: Disconnect = .KeepAlive,
+) -> Result<Address<M>, SpawnError<S>> {
+    let cfg = mailbox ?? l.arbiter.default_mailbox
+    if cfg.capacity is .Some(0) {
+        return .Err(SpawnError { error: .InvalidConfig, state: move state })
+    }
+    let is_closed = Shared.with(l.closed) { f => f.load(.Acquire) }
+    if l.draining || l.aborted || is_closed {
+        return .Err(SpawnError { error: .Closed, state: move state })
+    }
+    let id = next_global_id()
+    let cell = cell_new(id, cfg, disconnect, WAKE_COALESCED, l.ctrl_tx.share())
+    let ubox = user_box_new<M>(cfg)
+    let addr = address_new_box(ubox.share(), cell.share())
+    let mk = l.metas.insert(LiveActorMeta<M> {
+        id,
+        cell: move cell,
+        ubox: move ubox,
+        drop_oldest: cfg.overflow is .DropOldest,
+    })
+    l.meta_by_id.insert(id.raw(), mk.raw())
+    let _ = arbiter_spawn_with_id(mut l.arbiter, id, move state, cfg)
+    .Ok(move addr)
+}
+
+/// Returns a new strong [[Address]] for live actor `id`, linearized against shutdown and
+/// `Disconnect.Stop` (returns `.None` if closing, disconnected, or unknown).
+pub fn Arbiter.Live.address<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    l: Arbiter.Live<S, M>,
+    id: Id,
+) -> Option<Address<M>> {
+    if l.draining || l.aborted || (Shared.with(l.closed) { f => f.load(.Acquire) }) {
+        return .None
+    }
+    match move live_meta_get(l, id) {
+        .Some(triple) => {
+            let (cell, ubox, _) = move triple
+            address_try_new_box(move ubox, move cell)
+        }
+        .None => .None
+    }
+}
+
+priv fn live_handle_ctrl<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut l: Arbiter.Live<S, M>,
+    move ev: ControlEvent,
+) {
+    match move ev {
+        .Wake { target } => {
+            arbiter_mark_ready(mut l.arbiter, target)
+        }
+        .Signal(boxed) => {
+            let SignalEvent { target, signal } = boxed.get()
+            if signal is .Shutdown || signal is .Disconnect || signal is .Kill {
+                match move live_meta_get(l, target) {
+                    .Some(triple) => {
+                        let (c, ub, _) = move triple
+                        user_box_close(ub)
+                        user_box_release(move ub)
+                        Cell.release(move c)
+                    }
+                    .None => {}
+                }
+            }
+            arbiter_push_signal(mut l.arbiter, target, move signal)
+        }
+        .Tick => {}
+        .Shutdown => {
+            if !l.draining {
+                l.draining = true
+                let ids: Vec<Id> = []
+                for raw in l.meta_by_id.keys_view() {
+                    if Id.from_raw(raw) is .Some(id) { ids.push(id) }
+                }
+                for id in ids {
+                    match move live_meta_get(l, id) {
+                        .Some(triple) => {
+                            let (c, ub, _) = move triple
+                            c.shutdown()
+                            user_box_close(ub)
+                            user_box_release(move ub)
+                            Cell.release(move c)
+                        }
+                        .None => {}
+                    }
+                    arbiter_push_signal(mut l.arbiter, id, .Shutdown)
+                }
+            }
+        }
+        .Abort => {
+            l.aborted = true
+        }
+    }
+}
+
+priv fn live_pump<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut l: Arbiter.Live<S, M>,
+    now_ns: u64,
+) {
+    for _ in 0..LIVE_CTRL_BATCH {
+        match l.ctrl.try_recv() {
+            .Ok(ev) => {
+                live_handle_ctrl(mut l, move ev)
+                if l.aborted { return }
+            }
+            .Err(_) => break
+        }
+    }
+    if now_ns > l.arbiter.now_ns { l.arbiter.now_ns = now_ns }
+    if timer_table_next(l.arbiter.timers) is .Some(due) && due <= l.arbiter.now_ns {
+        let deferred = Vec.new<LocalSend<M>>()
+        let _ = arbiter_fire_timers(mut l.arbiter, true, mut deferred)
+        for s in move deferred {
+            let target = s.target
+            if live_flush_one(mut l, move s) {
+                l.arbiter.stats.timers_fired = l.arbiter.stats.timers_fired.saturating_add(1)
+                arbiter_mark_ready(mut l.arbiter, target)
+            }
+        }
+    }
+}
+
+/// Applies `Context.*_local` ops through the unified `Cell` link/monitor table (no split-brain).
+priv fn live_apply_cell_links<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable>(
+    l: Arbiter.Live<S, M>,
+    self_cell: Cell,
+    link_ops: Vec<LinkOp>,
+) {
+    let self_id = self_cell.id()
+    for op in link_ops {
+        match op {
+            .Link { peer } => {
+                if peer == self_id { continue }
+                match move live_cell_get(l, peer) {
+                    .Some(pc) => { Cell.link(self_cell, pc); Cell.release(move pc) }
+                    .None => cell_send_peer_exit(self_cell, peer, 0, .Failed { message: "noproc" })
+                }
+            }
+            .Unlink { peer } => {
+                match move live_cell_get(l, peer) {
+                    .Some(pc) => { Cell.unlink(self_cell, pc); Cell.release(move pc) }
+                    .None => {}
+                }
+            }
+            .Monitor { id, target } => {
+                match move live_cell_get(l, target) {
+                    .Some(tc) => { cell_monitor_with_id(self_cell, tc, id); Cell.release(move tc) }
+                    .None => cell_monitor_dead(self_cell, target, id, .Failed { message: "noproc" })
+                }
+            }
+            .Demonitor { id, target } => {
+                match move live_cell_get(l, target) {
+                    .Some(tc) => { let _ = Cell.demonitor(self_cell, tc, id); Cell.release(move tc) }
+                    .None => { let _ = cell_consume_down(self_cell, id) }
+                }
+            }
+            .Stop { target } => {
+                match move live_cell_get(l, target) {
+                    .Some(tc) => { tc.stop(); Cell.release(move tc) }
+                    .None => {}
+                }
+            }
+            .Kill { target } => {
+                match move live_cell_get(l, target) {
+                    .Some(tc) => { tc.kill(); Cell.release(move tc) }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn live_flush_one<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut l: Arbiter.Live<S, M>,
+    move s: LocalSend<M>,
+) -> bool {
+    let LocalSend { target, msg } = move s
+    match move live_meta_get(l, target) {
+        .None => {
+            arbiter_record_dead(mut l.arbiter, target, .Stopped)
+            Message.decline(move msg)
+            false
+        }
+        .Some(triple) => {
+            let (c, ub, _) = move triple
+            let delivered = match move cell_box_admit(c, ub, move msg) {
+                .Queued => true
+                .DroppedOldest => { arbiter_record_dead(mut l.arbiter, target, .DroppedOldest); true }
+                .DroppedNewest => { arbiter_record_dead(mut l.arbiter, target, .DroppedNewest); false }
+                .Err(err) => {
+                    let why: DeadLetter.Reason = if err.kind() is .Full { .Full } else { .Stopped }
+                    arbiter_record_dead(mut l.arbiter, target, why)
+                    Message.decline(SendError.into_inner(move err))
+                    false
+                }
+            }
+            user_box_release(move ub)
+            Cell.release(move c)
+            delivered
+        }
+    }
+}
+
+priv fn live_flush_outbox<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut l: Arbiter.Live<S, M>,
+    move outbox: Outbox<M>,
+) {
+    let Outbox { first, rest } = move outbox
+    match move first {
+        .Some(s) => { let _ = live_flush_one(mut l, move s) }
+        .None => {}
+    }
+    for s in move rest { let _ = live_flush_one(mut l, move s) }
+}
+
+priv fn live_park_once<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    mut l: Arbiter.Live<S, M>,
+) needs { std.sys.Clock } {
+    match l.arbiter.next_deadline() {
+        .Some(due_ns) => {
+            let cur = std.sys.Clock.now()
+            if due_ns <= cur { return }
+            match l.ctrl.recv_timeout(due_ns - cur) {
+                .Ok(ev) => live_handle_ctrl(mut l, move ev)
+                .Err(e) => {
+                    if e is .Closed { l.aborted = true }
+                }
+            }
+        }
+        .None => {
+            let ev_opt: Option<ControlEvent> = try { .Some(l.ctrl.recv()?) } catch { std.sync.ChannelClosed => .None }
+            match ev_opt {
+                .Some(ev) => live_handle_ctrl(mut l, move ev)
+                .None => l.aborted = true
+            }
+        }
+    }
+}
+
+priv fn live_dismantle<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    move l: Arbiter.Live<S, M>,
+    mut out: Vec<(S, ExitReason, Option<Cell>)>,
+) -> Stats {
+    let end_reason: ExitReason = if l.aborted { .Killed } else { .Shutdown }
+    let Arbiter.Live { arbiter, ctrl, ctrl_tx, closed, metas, meta_by_id, .. } = move l
+    Shared.with(closed) { f => f.store(true, .Release) }
+    let Arbiter { entries, timers, stats, .. } = move arbiter
+    timer_table_close(move timers)
+    let all = std.SlotMap.into_values(move entries)
+    for entry in move all {
+        let ArbiterEntry { state, frame, .. } = move entry
+        let aid = frame.id
+        let frame_user_n = frame.mailbox.user.len
+        let (_, declined) = frame_close(move frame)
+        stats.dead_letters = stats.dead_letters.saturating_add(declined)
+        let cell_opt: Option<Cell> = match meta_by_id.remove(aid.raw()) {
+            .Some(raw) => match std.SlotMap.Key.from_raw<LiveActorMeta<M>>(raw) {
+                .Some(mk) => match move metas.remove(mk) {
+                    .Some(meta) => {
+                        let LiveActorMeta { cell, ubox, .. } = move meta
+                        let rem = user_box_close_take(ubox)
+                        let rem_n = rem.len
+                        stats.dead_letters = stats.dead_letters.saturating_add(rem_n)
+                        queue_decline(move rem)
+                        let rel_n = rem_n.saturating_add(frame_user_n)
+                        if rel_n > 0 { cell_release_slots(cell, rel_n) }
+                        user_box_release(move ubox)
+                        .Some(move cell)
+                    }
+                    .None => .None
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        match move state {
+            .Some(st) => {
+                stats.stopped = stats.stopped.saturating_add(1)
+                out.push((move st, end_reason.clone(), move cell_opt))
+            }
+            .None => match move cell_opt {
+                .Some(c) => { cell_finish(c, end_reason); Cell.release(move c) }
+                .None => {}
+            }
+        }
+    }
+    let rem_metas = std.SlotMap.into_values(move metas)
+    for meta in move rem_metas {
+        let LiveActorMeta { cell, ubox, .. } = move meta
+        let rem = user_box_close_take(ubox)
+        stats.dead_letters = stats.dead_letters.saturating_add(rem.len)
+        queue_decline(move rem)
+        user_box_release(move ubox)
+        cell_finish(cell, end_reason)
+        Cell.release(move cell)
+    }
+    std.sync.Sink.release(move ctrl_tx)
+    std.sync.Channel.release(move ctrl)
+    Shared.release_atomic(move closed)
+    stats
+}
+
+@inline
+priv fn opt_cell_share(o: Option<Cell>) -> Option<Cell> {
+    match o { .Some(c) => .Some(c.share()), .None => .None }
+}
+
+@inline
+priv fn opt_cell_end_turn(o: Option<Cell>, more: bool, fallback: bool) -> bool {
+    match o { .Some(c) => cell_end_turn(c, more), .None => fallback }
+}
+
+@inline
+priv fn opt_cell_before_event(o: Option<Cell>, from_user: bool, is_stopping: bool, fallback: u64) -> u64 {
+    match o {
+        .Some(c) => {
+            if from_user { cell_release_slots(c, 1) }
+            if is_stopping { cell_set_state(c, CELL_STOPPING) }
+            cell_in_flight_set(c, 1)
+            0u64
+        }
+        .None => fallback
+    }
+}
+
+@inline
+priv fn opt_ubox_non_empty<M: ?Discard + Storable + std.Portable>(o: Option<Shared<Mutex<UserBox<M>>>>) -> bool {
+    match o { .Some(ub) => !user_box_is_empty(ub), .None => false }
+}
+
+/// Runs `l` on the calling thread until `handle.shutdown()` drains all actors, `handle.abort()` is
+/// called, or the enclosing task scope is cancelled.
+@inline
+pub fn Arbiter.Live.serve_with<S: ?Discard + Storable, M: ?Discard + Storable + std.Portable + Message>(
+    move l: Arbiter.Live<S, M>,
+    on_event: (mut S, move Event<M>, mut Context<M>) -> Outcome,
+    on_stop: (move S, ExitReason) -> (),
+) -> Stats needs { std.sys.Clock } {
+    let final_stats = Stats {}
+    loop (live: Arbiter.Live<S, M> = move l) {
+        let stop_batch = Vec.new<(S, ExitReason, Option<Cell>)>()
+        let exiting = false
+        if live.aborted || std.tasks.scope_cancelled() {
+            live.aborted = true
+            exiting = true
+        } else {
+            let now_ns = std.sys.Clock.now()
+            live_pump(mut live, now_ns)
+            if live.aborted || (live.draining && live.arbiter.is_empty()) {
+                exiting = true
+            }
+        }
+        let next_live: Option<Arbiter.Live<S, M>> = if exiting {
+            final_stats = live_dismantle(move live, mut stop_batch)
+            .None
+        } else {
+        let now_ns = live.arbiter.now_ns
+        match move arbiter_checkout_next(mut live.arbiter) {
+            .Some(co) => {
+                let ArbiterCheckout { id, key, state, frame } = move co
+                let meta_opt = live_meta_get(live, id)
+                let (cell_opt, ubox_opt, drop_oldest): (Option<Cell>, Option<Shared<Mutex<UserBox<M>>>>, bool) =
+                    match move meta_opt {
+                        .Some(triple) => {
+                            let (c, ub, do_flag) = move triple
+                            (.Some(move c), .Some(move ub), do_flag)
+                        }
+                        .None => (.None, .None, false)
+                    }
+                // Transition `sched -> RUNNING` (SeqCst) before pulling from `ubox`.
+                if cell_opt is .Some(c) {
+                    let _ = cell_try_begin_turn(c)
+                    cell_set_state(c, CELL_RUNNING)
+                }
+                let budget = live.arbiter.throughput
+                if !drop_oldest {
+                    if ubox_opt is .Some(ub) {
+                        let _ = user_box_pop_batch(ub, budget, mut frame.mailbox.user)
+                    }
+                }
+                let ctx_cell = opt_cell_share(cell_opt)
+                let drop_hook: Option<Shared<Mutex<UserBox<M>>>> = if drop_oldest { opt_ubox_share(ubox_opt) } else { .None }
+                let ctx = frame_open_context_with_drop(mut frame, now_ns, live.arbiter.seq, move ctx_cell, move drop_hook)
+                let outbox = outbox_new<M>()
+                let timer_ops = Vec.new<TimerOp<M>>()
+                let link_ops: Vec<LinkOp> = []
+                let stop_reason: Option<ExitReason> = .None
+                let steps: u64 = 0
+                let msgs: u64 = 0
+                let sigs: u64 = 0
+                let declined: u64 = 0
+                let turn_now = now_ns
+                while steps < budget {
+                    if cell_opt is .Some(c) && cell_is_killing(c) {
+                        stop_reason = .Some(.Killed)
+                        break
+                    }
+                    let has_ext = drop_oldest && opt_ubox_non_empty(ubox_opt)
+                    let raw_step = frame_next_step(mut frame, ctx.self_cell, turn_now, has_ext)
+                    let fstep: FrameStep<M> = match move raw_step {
+                        .NeedExternalUser => match move opt_ubox_pop_one(ubox_opt) {
+                            .Some(m) => .Dispatch(frame_dispatch_external_user(mut frame, move m, turn_now))
+                            .None => continue
+                        }
+                        other => move other
+                    }
+                    match move fstep {
+                        .NeedExternalUser => continue
+                        .Idle => break
+                        .Done(r) => {
+                            if (r is .Shutdown || r is .Normal) && frame_is_draining(frame) {
+                                if ubox_opt is .Some(ub) {
+                                    user_box_close(ub)
+                                    let pulled = if drop_oldest {
+                                        let (item, _) = user_box_pop_one(ub)
+                                        match move item {
+                                            .Some(m) => { queue_push_back_hint(mut frame.mailbox.user, move m, 1); true }
+                                            .None => false
+                                        }
+                                    } else {
+                                        let (n, _) = user_box_pop_batch(ub, budget, mut frame.mailbox.user)
+                                        n > 0
+                                    }
+                                    if pulled {
+                                        frame.status = .Running
+                                        continue
+                                    }
+                                }
+                            }
+                            stop_reason = .Some(r)
+                            break
+                        }
+                        .Dispatch(fd) => {
+                            let FrameDispatch { event, is_user, from_user_lane, is_signal, is_stopping } = move fd
+                            steps += 1
+                            if is_user { msgs += 1 }
+                            if is_signal { sigs += 1 }
+                            let qhint = opt_cell_before_event(cell_opt, from_user_lane, is_stopping, frame.mailbox.user.len)
+                            frame_prep_context(frame, mut ctx, turn_now, qhint)
+                            let outcome = on_event(mut state, move event, mut ctx)
+                            if cell_opt is .Some(c) { cell_in_flight_set(c, 0) }
+                            if ctx.timer_ops.len() > 0 || !(ctx.timeout_change is .Unchanged) {
+                                turn_now = std.sys.Clock.now()
+                            }
+                            let delta = frame_apply_step(
+                                mut frame, mut ctx, is_stopping, outcome, turn_now,
+                                mut outbox, mut timer_ops, mut link_ops,
+                            )
+                            declined += delta.declined
+                            if delta.added_user > 0 {
+                                if cell_opt is .Some(c) { cell_add_queued(c, delta.added_user) }
+                            }
+                            if delta.stopped is .Some(r) {
+                                stop_reason = .Some(r)
+                                break
+                            }
+                            if is_stopping {
+                                if cell_opt is .Some(c) { cell_set_state(c, CELL_RUNNING) }
+                            }
+                        }
+                    }
+                }
+                live.arbiter.seq = frame_close_context(mut frame, move ctx)
+                let is_stopping_now = stop_reason is .Some
+                let ext_more = !is_stopping_now && opt_ubox_non_empty(ubox_opt)
+                let need_resched = if !is_stopping_now {
+                    opt_cell_end_turn(cell_opt, ext_more || frame_has_work(frame), ext_more)
+                } else {
+                    false
+                }
+                let unused: Vec<Id> = []
+                let empty_out = outbox_new<M>()
+                let empty_links: Vec<LinkOp> = []
+                let stop_frame_user_n = if is_stopping_now { frame.mailbox.user.len } else { 0u64 }
+                let stops = arbiter_commit_turn(
+                    mut live.arbiter, id, key, move state, move frame, stop_reason,
+                    msgs, sigs, declined, need_resched,
+                    move timer_ops, move empty_out, empty_links, false, mut unused,
+                )
+                live_flush_outbox(mut live, move outbox)
+                if cell_opt is .Some(c) {
+                    live_apply_cell_links(live, c, link_ops)
+                }
+                let stop_cell: Option<Cell> = if is_stopping_now {
+                    match move live_meta_remove(mut live, id) {
+                        .Some(meta) => {
+                            let LiveActorMeta { cell: mc, ubox: mub, .. } = move meta
+                            let rem = user_box_close_take(mub)
+                            let rem_n = rem.len
+                            queue_decline(move rem)
+                            let rel_n = rem_n.saturating_add(stop_frame_user_n)
+                            if rel_n > 0 { cell_release_slots(mc, rel_n) }
+                            if rem_n > 0 {
+                                arbiter_record_dead_n(mut live.arbiter, id, .Stopped, rem_n)
+                            }
+                            user_box_release(move mub)
+                            .Some(move mc)
+                        }
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                for pair in move stops {
+                    let (st, r) = move pair
+                    let c_attach = std.mem.take(mut stop_cell)
+                    stop_batch.push((move st, r, move c_attach))
+                }
+                match move stop_cell {
+                    .Some(c) => { cell_finish(c, .Normal); Cell.release(move c) }
+                    .None => {}
+                }
+                match move ubox_opt { .Some(ub) => user_box_release(move ub), .None => {} }
+                match move cell_opt { .Some(c) => Cell.release(move c), .None => {} }
+            }
+            .None => {
+                if !(live.draining && live.arbiter.is_empty()) && live.ctrl.len() == 0 {
+                    live_park_once(mut live)
+                }
+            }
+        }
+        .Some(move live)
+        }
+        // Single on_stop call site for @inline block expansion; always runs before cell_finish.
+        for triple in move stop_batch {
+            let (st, r, c_opt) = move triple
+            on_stop(move st, r.clone())
+            match move c_opt {
+                .Some(c) => { cell_finish(c, r); Cell.release(move c) }
+                .None => {}
+            }
+        }
+        match move next_live {
+            .Some(nl) => continue(move nl)
+            .None => break
+        }
+    }
+    final_stats
+}
+
+/// Runs a pure [[Actor]] [[Arbiter.Live]] on the calling thread.
+pub fn Arbiter.Live.serve<A: ?Discard + Storable + Actor<M>, M: ?Discard + Storable + std.Portable + Message>(
+    move l: Arbiter.Live<A, M>,
+) -> Stats needs { std.sys.Clock } {
+    Arbiter.Live.serve_with(
+        move l,
+        { mut s, move ev, mut ctx => dispatch_actor_event(mut s, move ev, mut ctx) },
+        { move s, r => Actor.stopped(move s, r) },
+    )
+}

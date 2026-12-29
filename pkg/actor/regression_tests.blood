@@ -1,0 +1,2907 @@
+/// Barrier-driven regression tests for every P0/P1 protocol defect caught by the audit, plus
+/// `@budget(max_heap_allocs: 0)` steady-state zero-allocation checks.
+namespace actor
+
+// ---------------------------------------------------------------------------
+// 1. P0: `tell_within` cancelled/timed-out waiter never leaks or strands peers
+// ---------------------------------------------------------------------------
+
+priv fn cell_waiter_count(c: Cell) -> u64 {
+    Shared.with(c.core) { core =>
+        core.links.with { slot =>
+            if slot.len() == 0 { 0u64 } else { cell_links_waiter_len(slot[0]) }
+        }
+    }
+}
+
+@inline
+priv fn cell_links_waiter_len(l: CellLinks) -> u64 { l.room_waiters.len }
+
+priv fn cell_rel_counts(c: Cell) -> (u64, u64, u64, u64) {
+    Shared.with(c.core) { core =>
+        core.links.with { slot =>
+            if slot.len() == 0 { (0u64, 0u64, 0u64, 0u64) } else { cell_links_rel_tuple(slot[0]) }
+        }
+    }
+}
+
+@inline
+priv fn cell_links_rel_tuple(l: CellLinks) -> (u64, u64, u64, u64) {
+    (l.links.len(), l.monitors.len(), l.outgoing.len(), l.watchers.len())
+}
+
+priv fn wait_until_waiters(c: Cell, want: u64) -> bool {
+    for _ in 0..5000 {
+        if cell_waiter_count(c) >= want { return true }
+        let wf = std.sync.WaitFlag.new()
+        let _ = wf.wait_timeout(1_000_000)
+        std.sync.WaitFlag.close(move wf)
+    }
+    false
+}
+
+priv fn wait_until_parked<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    pool: Pool<S, M>,
+    want_mask: u64,
+) -> bool {
+    for _ in 0..5000 {
+        let pm = Shared.with(pool.core) { c => Shared.with(c.hub) { h => h.parked_mask.value.load(.SeqCst) } }
+        if pm == want_mask { return true }
+        let wf = std.sync.WaitFlag.new()
+        let _ = wf.wait_timeout(1_000_000)
+        std.sync.WaitFlag.close(move wf)
+    }
+    false
+}
+
+priv fn run_cancelled_tell_within(
+    a: Address<u64>,
+    cancel_gate: Shared<std.sync.WaitFlag>,
+) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let killer = fork {
+            let _ = Shared.with(cancel_gate) { f => f.wait_timeout(5_000_000_000) }
+            tok.cancel()
+        }
+        let sr = a.tell_within(99, std.time.seconds(5))
+        killer.join_ok()
+        sr is .Err(.Cancelled)
+    }
+}
+
+test "block_waiter_cancel: timed-out and cancelled waiters remove themselves and never strand a live waiter" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, ib) = open<u64>(MailboxConfig { capacity: .Some(1), overflow: .Reject }, .KeepAlive)?
+        defer ib.close()
+        defer addr.release()
+        let cell = addr.cell()
+        defer cell.release()
+
+        // Fill the single slot without starting a consumer.
+        assert addr.tell(1) is .Ok
+        assert addr.tell(2) is .Err
+
+        // First waiter times out quickly while second waiter stays parked; then release 1 slot.
+        let w2_ok = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move w2_ok)
+        let w1_done = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move w1_done)
+        let w2_done = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move w2_done)
+        let w2_ready = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move w2_ready)
+        let w2_go = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move w2_go)
+
+        scope {
+            // Pre-start `t2` so thread-spawn latency cannot consume `t1`'s timeout window.
+            let t2 = fork {
+                Shared.with(w2_ready) { f => f.notify_all() }
+                let _ = Shared.with(w2_go) { f => f.wait_timeout(5_000_000_000) }
+                let r = addr.tell_within(20, std.time.seconds(5))
+                if r is .Ok { Shared.with(w2_ok) { a => a.store(1, .SeqCst) } }
+                Shared.with(w2_done) { f => f.notify_all() }
+            }
+            assert (Shared.with(w2_ready) { f => f.wait_timeout(5_000_000_000) })
+            let t1 = fork {
+                let r = addr.tell_within(10, std.time.millis(500))
+                Shared.with(w1_done) { f => f.notify_all() }
+                r is .Err(.Timeout)
+            }
+            assert wait_until_waiters(cell, 1)
+            Shared.with(w2_go) { f => f.notify_all() }
+            assert wait_until_waiters(cell, 2)
+            // Wait for w1 to expire and verify it removed itself (only w2 remains).
+            assert (Shared.with(w1_done) { f => f.wait_timeout(5_000_000_000) })
+            assert t1.join_ok()
+            assert cell_waiter_count(cell) == 1
+
+            // Pop the 1 queued item from `ib` by releasing its slot directly after draining `rx`.
+            let popped = ib.slot.with { opt =>
+                if opt is .Some(st) {
+                    match st.user {
+                        .Chan { rx, .. } => rx.try_recv() is .Ok
+                        .Box => false
+                    }
+                } else {
+                    false
+                }
+            }
+            assert popped
+            cell_release_slots(cell, 1)
+            // w2 MUST wake promptly on that single freed slot (not swallowed by dead w1!).
+            assert (Shared.with(w2_done) { f => f.wait_timeout(5_000_000_000) })
+            assert (Shared.with(w2_ok) { a => a.load(.SeqCst) }) == 1
+            assert cell_waiter_count(cell) == 0
+            t2.join_ok()
+        }
+
+        // Also verify scope cancellation removes waiter and leaves 0 retained entries.
+        let (a2, ib2) = open<u64>(MailboxConfig { capacity: .Some(1), overflow: .Reject }, .KeepAlive)?
+        defer ib2.close()
+        defer a2.release()
+        let c2 = a2.cell()
+        defer c2.release()
+        assert a2.tell(1) is .Ok
+        let cancelled_ok = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move cancelled_ok)
+        let w_live_ok = Shared.new_atomic<u64>(0)
+        defer Shared.release_atomic(move w_live_ok)
+        let w_live_done = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move w_live_done)
+        let cancel_gate = Shared.new(std.sync.WaitFlag.new())
+        defer Shared.release(move cancel_gate)
+        scope {
+            let tc = fork {
+                if run_cancelled_tell_within(a2, cancel_gate) {
+                    Shared.with(cancelled_ok) { x => x.store(1, .SeqCst) }
+                }
+            }
+            assert wait_until_waiters(c2, 1)
+            let tl = fork {
+                if a2.tell_within(77, std.time.seconds(5)) is .Ok {
+                    Shared.with(w_live_ok) { x => x.store(1, .SeqCst) }
+                }
+                Shared.with(w_live_done) { f => f.notify_all() }
+            }
+            assert wait_until_waiters(c2, 2)
+            Shared.with(cancel_gate) { f => f.notify_all() }
+            tc.join_ok()
+            assert (Shared.with(cancelled_ok) { x => x.load(.SeqCst) }) == 1
+            assert cell_waiter_count(c2) == 1
+            let _ = ib2.slot.with { opt =>
+                if opt is .Some(st) {
+                    match st.user {
+                        .Chan { rx, .. } => { let _ = rx.try_recv() }
+                        .Box => {}
+                    }
+                }
+            }
+            cell_release_slots(c2, 1)
+            assert (Shared.with(w_live_done) { f => f.wait_timeout(5_000_000_000) })
+            assert (Shared.with(w_live_ok) { x => x.load(.SeqCst) }) == 1
+            assert cell_waiter_count(c2) == 0
+            tl.join_ok()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. P0: `DropOldest` strictly bounded while consumer is stalled + `decline`
+//    runs strictly OUTSIDE every `Pool` shard lock (re-entrant `decline`!)
+// ---------------------------------------------------------------------------
+
+priv enum DropMsg {
+    Hold { entered: Shared<std.sync.WaitFlag>, gate: Shared<std.sync.WaitFlag> },
+    /// `status`: 0 = NotStarted, 1 = Holding, 2 = Released, 3 = TimedOut.
+    HoldTracked { entered: Shared<std.sync.WaitFlag>, gate: Shared<std.sync.WaitFlag>, status: Shared<Atomic<u8>> },
+    PingWhileHeld { entered: Shared<std.sync.WaitFlag>, status: Shared<Atomic<u8>>, reply: Reply<u8> },
+    Val {
+        seq: u64,
+        declined: Shared<Atomic<u64>>,
+        /// Optional same-shard peer probed inside `Message.decline` to prove no lock is held.
+        probe_pool: Option<Pool<DropActor, DropMsg>>,
+        probe_id: Option<Id>,
+        probed: Option<Shared<Atomic<u64>>>,
+    },
+    Snap(Reply<Vec<u64>>),
+    Ping(Reply<u64>),
+}
+
+impl Message for DropMsg {
+    fn decline(move m: DropMsg) {
+        match move m {
+            .Hold { entered, gate } => {
+                Shared.release(move entered)
+                Shared.release(move gate)
+            }
+            .HoldTracked { entered, gate, status } => {
+                Shared.release(move entered)
+                Shared.release(move gate)
+                Shared.release_atomic(move status)
+            }
+            .PingWhileHeld { entered, status, reply } => {
+                Shared.release(move entered)
+                Shared.release_atomic(move status)
+                reply.decline()
+            }
+            .Val { declined, probe_pool, probe_id, probed, .. } => {
+                Shared.with(declined) { a => { let _ = a.fetch_add(1, .SeqCst) } }
+                Shared.release_atomic(move declined)
+                match move probe_pool {
+                    .Some(p) => {
+                        if probe_id is .Some(pid) {
+                            // Re-enters shard 0 mutex AND sends into a same-shard actor!
+                            match move p.cell(pid) {
+                                .Some(c) => {
+                                    let _ = c.is_alive()
+                                    Cell.release(move c)
+                                    if probed is .Some(pr) {
+                                        Shared.with(pr) { a => { let _ = a.fetch_add(1, .SeqCst) } }
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        p.release()
+                    }
+                    .None => {}
+                }
+                match move probed {
+                    .Some(pr) => Shared.release_atomic(move pr)
+                    .None => {}
+                }
+            }
+            .Snap(r) => r.decline()
+            .Ping(r) => r.decline()
+        }
+    }
+}
+
+priv struct DropActor {
+    priv seen: Vec<u64>,
+}
+
+impl Actor<DropMsg> for DropActor {
+    fn handle(mut state: Self, move msg: DropMsg, mut _context: Context<DropMsg>) -> Outcome {
+        match move msg {
+            .Hold { entered, gate } => {
+                Shared.with(entered) { f => f.notify_all() }
+                let _ = Shared.with(gate) { f => f.wait_timeout(5_000_000_000) }
+                Shared.release(move entered)
+                Shared.release(move gate)
+                .Continue
+            }
+            .HoldTracked { entered, gate, status } => {
+                Shared.with(status) { a => a.store(1u8, .Release) }
+                Shared.with(entered) { f => f.notify_all() }
+                let woken = Shared.with(gate) { f => f.wait_timeout(30_000_000_000) }
+                Shared.with(status) { a => a.store(if woken { 2u8 } else { 3u8 }, .Release) }
+                Shared.release(move entered)
+                Shared.release(move gate)
+                Shared.release_atomic(move status)
+                .Continue
+            }
+            .PingWhileHeld { entered, status, reply } => {
+                let ok = Shared.with(entered) { f => f.wait_timeout(5_000_000_000) }
+                let obs = if ok { Shared.with(status) { a => a.load(.Acquire) } } else { 0u8 }
+                let _ = reply.send(obs)
+                Shared.release(move entered)
+                Shared.release_atomic(move status)
+                .Continue
+            }
+            .Val { seq, declined, probe_pool, probed, .. } => {
+                state.seen.push(seq)
+                Shared.release_atomic(move declined)
+                match move probe_pool { .Some(p) => p.release(), .None => {} }
+                match move probed { .Some(pr) => Shared.release_atomic(move pr), .None => {} }
+                .Continue
+            }
+            .Snap(r) => { let _ = r.send(state.seen.clone()); .Continue }
+            .Ping(r) => { let _ = r.send(1); .Continue }
+        }
+    }
+    fn stopped(move _state: Self, _reason: ExitReason) {}
+}
+
+test "drop_oldest_stalled_consumer and decline_outside_shard_lock on Pool and Inbox" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        // 1-shard Pool: `decline` re-enters the exact same shard lock while actor is stalled!
+        let pool = Pool.new<DropActor, DropMsg>(Pool.Config {
+            workers: 2,
+            shards: 1,
+            throughput: 4,
+            mailbox: MailboxConfig { capacity: .Some(2), overflow: .DropOldest },
+        })?
+        defer pool.release()
+        let entered = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move entered)
+        let gate = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gate)
+        let declined = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move declined)
+        let probed = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move probed)
+
+        scope {
+            let runner = fork { pool.run() }
+            let .Ok(peer_id) = pool.spawn_id(DropActor { seen: [] }) else { assert false; pool.shutdown(); runner.join_ok(); return }
+            match move pool.spawn(DropActor { seen: [] }) {
+                .Err(_) => assert false
+                .Ok(addr) => {
+                    match move addr.tell(.Hold { entered: entered.share(), gate: gate.share() }) {
+                        .Ok(_) => {}
+                        .Err(e) => { Message.decline(e.into_inner()); assert false }
+                    }
+                    assert (Shared.with(entered) { f => f.wait_timeout(5_000_000_000) })
+
+                    // Flood 500 messages while handler is stalled in `Hold`!
+                    for seq in 1u64..=500u64 {
+                        let m = DropMsg.Val {
+                            seq,
+                            declined: declined.share(),
+                            probe_pool: .Some(pool.share()),
+                            probe_id: .Some(peer_id),
+                            probed: .Some(probed.share()),
+                        }
+                        match move addr.tell(move m) {
+                            .Ok(_) => {}
+                            .Err(e) => { Message.decline(e.into_inner()); assert false }
+                        }
+                    }
+                    // BEFORE releasing the stalled handler: strictly 2 queued, 498 declined & probed!
+                    assert addr.queued() == 2
+                    assert addr.dropped() == 498
+                    assert (Shared.with(declined) { a => a.load(.SeqCst) }) == 498
+                    assert (Shared.with(probed) { a => a.load(.SeqCst) }) == 498
+
+                    Shared.with(gate) { f => f.notify_all() }
+                    // Wait until those 2 newest items (499, 500) are drained before sending Snap.
+                    for _ in 0..500 {
+                        if addr.queued() == 0 { break }
+                        let wf = std.sync.WaitFlag.new()
+                        let _ = wf.wait_timeout(1_000_000)
+                        std.sync.WaitFlag.close(move wf)
+                    }
+                    assert (try addr.ask<DropMsg, Vec<u64>>(std.time.seconds(5), { move r => .Snap(move r) })) == .Ok([499u64, 500u64])
+                    // Exact conservation: 500 sent == 2 handled + 498 declined!
+                    assert (Shared.with(declined) { a => a.load(.SeqCst) }) == 498
+                    addr.release()
+                }
+            }
+            pool.shutdown()
+            runner.join_ok()
+        }
+
+        // Same strict bound on a stalled Inbox.
+        let (ia, iib) = open<DropMsg>(MailboxConfig { capacity: .Some(2), overflow: .DropOldest })?
+        defer iib.close()
+        let ie = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move ie)
+        let ig = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move ig)
+        let id_cnt = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move id_cnt)
+        scope {
+            let t = fork { iib.run(DropActor { seen: [] }) }
+            match move ia.tell(.Hold { entered: ie.share(), gate: ig.share() }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            assert (Shared.with(ie) { f => f.wait_timeout(5_000_000_000) })
+            for seq in 1u64..=200u64 {
+                match move ia.tell(.Val { seq, declined: id_cnt.share(), probe_pool: .None, probe_id: .None, probed: .None }) {
+                    .Ok(_) => {}
+                    .Err(e) => { Message.decline(e.into_inner()); assert false }
+                }
+            }
+            assert ia.queued() == 2
+            assert ia.dropped() == 198
+            assert (Shared.with(id_cnt) { a => a.load(.SeqCst) }) == 198
+            Shared.with(ig) { f => f.notify_all() }
+            for _ in 0..500 {
+                if ia.queued() == 0 { break }
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(1_000_000)
+                std.sync.WaitFlag.close(move wf)
+            }
+            assert (try ia.ask<DropMsg, Vec<u64>>(std.time.seconds(5), { move r => .Snap(move r) })) == .Ok([199u64, 200u64])
+            ia.release()
+            let _ = t.join_ok()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. P0: Interval timer at `std.u64.MAX` terminates & reclaims slot
+// ---------------------------------------------------------------------------
+
+test "interval_saturated_clock: advance_to(u64.MAX) delivers final tick once and retires timer" {
+    let a = Arbiter.new<ArbActor, ArbMsg>()?
+    let id = a.spawn(arb_actor_new())
+    arb_must_send(mut a, id, .ArmInterval { period_ms: 10, tag: 7 })
+    let _ = a.run_until_idle()
+    assert a.next_deadline() is .Some
+    let fired = a.advance_to(std.u64.MAX)
+    assert fired == 1
+    assert a.next_deadline() is .None
+    assert a.advance_to(std.u64.MAX) == 0
+    assert a.timers.free.len() == 1
+    let _ = a.run_until_idle()
+    let ticks = (a.inspect(id) { s =>
+        let n: u64 = 0
+        for ev in s.events { if ev == "tick:7" { n += 1 } }
+        n
+    }) ?? 0
+    assert ticks == 1
+    let _ = a.shutdown()
+}
+
+// ---------------------------------------------------------------------------
+// 4. P0: `SyncArbiter` bounded `WAKE_MULTI` + `Disconnect.KeepAlive` +
+//    last worker self-stop closes mailbox instead of hanging callers
+// ---------------------------------------------------------------------------
+
+test "sync_arbiter_wake_balance: 20k sends keep ctrl bounded by W and Disconnect.KeepAlive stays alive" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, sa) = SyncArbiter.open<u64>(SyncArbiter.Config {
+            workers: 3,
+            mailbox: MailboxConfig { capacity: .None },
+            disconnect: .KeepAlive,
+        })?
+        defer sa.close()
+        let sum = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move sum)
+        let max_ctrl = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move max_ctrl)
+        let cell = sa.cell(); defer cell.release()
+        let weak = addr.downgrade(); defer weak.release()
+        scope {
+            let tw = fork {
+                let _ = std.tasks.run_workers<ExitReason>(3) { _i =>
+                    SyncArbiter.run_worker_with(
+                        sa,
+                        0u64,
+                        { mut local, move n, mut _ctx =>
+                            local += n
+                            .Continue
+                        },
+                        { move local, _r =>
+                            Shared.with(sum) { a => { let _ = a.fetch_add(local, .SeqCst) } }
+                        },
+                    )
+                }
+            }
+            for i in 1u64..=20_000u64 {
+                assert addr.tell(i) is .Ok
+                if (i & 255) == 0 {
+                    let cl = sa.ctrl.len()
+                    Shared.with(max_ctrl) { m =>
+                        let cur = m.load(.Relaxed)
+                        if cl > cur { m.store(cl, .Relaxed) }
+                    }
+                }
+            }
+            // Release last strong Address with `Disconnect.KeepAlive` -> stays alive & upgradeable!
+            addr.release()
+            assert cell.is_alive()
+            match move weak.upgrade() {
+                .Some(again) => {
+                    assert again.tell(5) is .Ok
+                    again.release()
+                }
+                .None => assert false
+            }
+            sa.shutdown()
+            tw.join_ok()
+        }
+        assert (Shared.with(max_ctrl) { m => m.load(.Relaxed) }) <= 3
+        assert (Shared.with(sum) { a => a.load(.SeqCst) }) == (20_000u64 * 20_001u64 / 2u64) + 5u64
+        assert (try cell.wait()) == .Ok(.Shutdown)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. P0: `Supervisor.Group` incarnation gate, stuck-child escalation,
+//    `PendingInitial` preservation, and per-child backoff reset
+// ---------------------------------------------------------------------------
+
+priv struct StuckActor {
+    priv entered: Shared<std.sync.WaitFlag>,
+    priv gate: Shared<std.sync.WaitFlag>,
+    priv live_now: Shared<Atomic<u64>>,
+    priv max_live: Shared<Atomic<u64>>,
+}
+
+impl Actor<u64> for StuckActor {
+    fn started(mut state: Self, mut _context: Context<u64>) -> Outcome {
+        let cur = Shared.with(state.live_now) { a => a.fetch_add(1, .SeqCst) } + 1
+        Shared.with(state.max_live) { m =>
+            let prev = m.load(.SeqCst)
+            if cur > prev { m.store(cur, .SeqCst) }
+        }
+        Shared.with(state.entered) { f => f.notify_all() }
+        // Simulate a wedged blocking handler that ignores cooperative `kill()` until `gate`.
+        let _ = Shared.with(state.gate) { f => f.wait_timeout(5_000_000_000) }
+        .Continue
+    }
+    fn handle(mut _state: Self, move _msg: u64, mut _context: Context<u64>) -> Outcome { .Continue }
+    fn stopped(move state: Self, _reason: ExitReason) {
+        let StuckActor { entered, gate, live_now, max_live } = move state
+        Shared.with(live_now) { a => { let _ = a.fetch_sub(1, .SeqCst) } }
+        Shared.release(move entered)
+        Shared.release(move gate)
+        Shared.release_atomic(move live_now)
+        Shared.release_atomic(move max_live)
+    }
+}
+
+test "supervisor_incarnation_gate: never overlaps a stuck child, escalates on kill_timeout, and preserves PendingInitial" {
+    // Pure planner: `start_plan` + `on_start_failed(c1)` must NOT duplicate or bump `c2`.
+    let sp = Supervisor.new(Supervisor.Config { strategy: .OneForAll, max_restarts: 3 })?
+    let c1 = sp.insert_child("c1", .Permanent)
+    let c2 = sp.insert_child("c2", .Permanent)
+    let init = sp.start_plan(0)
+    assert init.len() == 2
+    let dec = sp.on_start_failed(c1, .Failed { message: "boot" }, 10)
+    assert dec.actions == [Supervisor.Action.Start { child: c1, at_ns: 10, attempt: 1 }]
+    let info = sp.which_children()
+    assert info[0].restarts == 1 && info[1].restarts == 0
+    let _ = c2
+
+    // Per-child backoff resets after healthy uptime and ignores regressed clock timestamps.
+    let sched = schedule.exponential(1_000).capped(16_000)?
+    let tr = RestartTracker.new(10, std.time.seconds(1), .Some(move sched), 1)?
+    assert tr.record(100) == .Some(1_000)
+    assert tr.record(50) == .Some(2_000) // regressed timestamp clamped to 100
+    assert tr.record(2_000_000_000) == .Some(1_000) // past 1s window -> backoff auto-reset!
+
+    // Live group: `c_stuck` ignores kill; `c_crash` triggers `OneForAll`; group escalates after
+    // `kill_timeout` WITHOUT ever spawning a second `c_stuck` instance!
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let p_stuck = Pool.new<StuckActor, u64>(Pool.Config { workers: 2, shards: 2 })?
+        defer p_stuck.release()
+        let p_trig = Pool.new<CoreCounter, CoreMsg>(Pool.Config { workers: 1, shards: 1 })?
+        defer p_trig.release()
+        let entered = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move entered)
+        let gate = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gate)
+        let live_now = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move live_now)
+        let max_live = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move max_live)
+        let stuck_spawns = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move stuck_spawns)
+        let trig_cell_box = Shared.new_mutex(Option<Cell>.None)
+        defer Shared.release_mutex_with(move trig_cell_box) { move o =>
+            match move o { .Some(c) => c.release(), .None => {} }
+        }
+        let (handle, group) = Supervisor.Group.open(Supervisor.Config {
+            strategy: .OneForAll,
+            max_restarts: 3,
+            kill_timeout: .Some(std.time.millis(40)),
+        })?
+        defer group.close()
+        defer handle.release()
+        let id_trig = group.insert_child("trig", .Permanent, .Some(std.time.millis(20)))?
+        let id_stuck = group.insert_child("stuck", .Permanent, .Some(std.time.millis(20)))?
+
+        let sup_exit = scope {
+            let t1 = fork { p_stuck.run() }
+            let t2 = fork { p_trig.run() }
+            let ts = fork {
+                group.run_with { cid, _attempt =>
+                    if cid == id_trig {
+                        match move p_trig.spawn(CoreCounter { total: 0, veto: false, stopped_flag: .None }) {
+                            .Ok(a) => {
+                                let c = a.cell()
+                                let prev = Shared.with_mutex(trig_cell_box) { o => std.mem.replace(mut o, .Some(c.share())) }
+                                match move prev { .Some(old) => old.release(), .None => {} }
+                                a.release()
+                                .Ok(move c)
+                            }
+                            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); .Err("closed") }
+                        }
+                    } else {
+                        let _ = id_stuck
+                        Shared.with(stuck_spawns) { a => { let _ = a.fetch_add(1, .SeqCst) } }
+                        match move p_stuck.spawn(StuckActor {
+                            entered: entered.share(),
+                            gate: gate.share(),
+                            live_now: live_now.share(),
+                            max_live: max_live.share(),
+                        }) {
+                            .Ok(a) => { let c = a.cell(); a.release(); .Ok(move c) }
+                            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); .Err("closed") }
+                        }
+                    }
+                }
+            }
+            assert (Shared.with(entered) { f => f.wait_timeout(5_000_000_000) })
+            // Kill `trig` to trigger `OneForAll` stop of `stuck`.
+            let tc_opt = Shared.with_mutex(trig_cell_box) { o => std.mem.take(mut o) }
+            match move tc_opt {
+                .Some(tc) => { tc.kill(); tc.release() }
+                .None => assert false
+            }
+            let r = ts.join_ok()
+            // Unblock the wedged handler so `p_stuck` can exit cleanly.
+            Shared.with(gate) { f => f.notify_all() }
+            p_stuck.shutdown()
+            p_trig.shutdown()
+            t1.join_ok()
+            t2.join_ok()
+            r
+        }
+        assert sup_exit is .Failed
+        assert handle.stuck_count() == 1
+        assert (Shared.with(stuck_spawns) { a => a.load(.SeqCst) }) == 1
+        assert (Shared.with(max_live) { a => a.load(.SeqCst) }) == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. P0/P1: `Cell` link/monitor/watch cleanup, concurrent link/unlink,
+//    `demonitor` flush, `WeakAddress` + `Registry` auto-cleanup & disconnect
+// ---------------------------------------------------------------------------
+
+test "cell_relationship_lifecycle: no leaked links, monitors, or watches on churn and no half-links" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (sa, sib) = open<CoreMsg>(MailboxConfig {}, .KeepAlive)?
+        defer sib.close()
+        defer sa.release()
+        let sc = sa.cell(); defer sc.release()
+        let (pa, pib) = open<CoreMsg>(MailboxConfig {}, .KeepAlive)?
+        defer pib.close()
+        defer pa.release()
+        let pc = pa.cell(); defer pc.release()
+
+        scope {
+            let ts = fork { sib.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            let tp = fork { pib.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+
+            // Link 100 short-lived actors that exit normally, and have 100 short-lived watchers monitor `sc`.
+            for _ in 0..100 {
+                let .Ok(epair) = try open<u64>() else { assert false; continue }
+                let (ea, eib) = move epair
+                let ec = ea.cell()
+                Cell.link(sc, ec)
+                let _m = Cell.monitor(ec, sc)
+                let wch = std.sync.Channel.unbounded<ExitNotice>()
+                let wid = sc.watch(wch.sink())
+                assert sc.unwatch(wid)
+                std.sync.Channel.release(move wch)
+                ec.release()
+                ea.release()
+                eib.close() // finishes with .Shutdown (non-abnormal), sending PeerExit + DropMonitor
+            }
+            // Wait until survivor processes its control signals.
+            for _ in 0..500 {
+                let (lk, mon, out, wat) = cell_rel_counts(sc)
+                if lk == 0 && mon == 0 && out == 0 && wat == 0 { break }
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(1_000_000)
+                std.sync.WaitFlag.close(move wf)
+            }
+            assert cell_rel_counts(sc) == (0u64, 0u64, 0u64, 0u64)
+
+            // Concurrent link/unlink storm must never leave a persistent one-sided half-link.
+            for _ in 0..20 {
+                let l1 = fork { for _ in 0..50 { Cell.link(sc, pc) } }
+                let l2 = fork { for _ in 0..50 { Cell.unlink(pc, sc) } }
+                let l3 = fork { for _ in 0..50 { Cell.link(pc, sc) } }
+                let l4 = fork { for _ in 0..50 { Cell.unlink(sc, pc) } }
+                l1.join_ok(); l2.join_ok(); l3.join_ok(); l4.join_ok()
+                let (sl, _, _, _) = cell_rel_counts(sc)
+                let (pl, _, _, _) = cell_rel_counts(pc)
+                assert sl == pl
+            }
+            Cell.unlink(sc, pc)
+            assert cell_rel_counts(sc).0 == 0 && cell_rel_counts(pc).0 == 0
+
+            // `demonitor` suppresses an already-queued `Down` from an already-dead target.
+            sa.shutdown(); pa.shutdown()
+            let _ = ts.join_ok(); let _ = tp.join_ok()
+        }
+
+        // `demonitor` suppresses an already-queued `Down` from an already-dead target.
+        let (wa, wib) = open<WatchMsg>(MailboxConfig {}, .KeepAlive)?
+        defer wib.close()
+        defer wa.release()
+        let wc = wa.cell(); defer wc.release()
+        let (da, dib) = open<u64>()?
+        let dc = da.cell()
+        da.release()
+        dib.close()
+        let m_stale = Cell.monitor(wc, dc)
+        assert Cell.demonitor(wc, dc, m_stale)
+        let _m_real = Cell.monitor(wc, dc)
+        dc.release()
+        scope {
+            let tw = fork { wib.run(Watcher { trap: true, seen: [], waiters: Vec.new<(u64, Reply<Vec<str>>)>() }) }
+            let seen = (try wa.ask<WatchMsg, Vec<str>>(std.time.seconds(5), { move r => .WaitCount { want: 1, reply: move r } })).unwrap_or([])
+            assert seen.len() == 1
+            wa.shutdown()
+            let _ = tw.join_ok()
+        }
+
+        // Registry holds WeakAddress: does NOT pin `Disconnect.Stop` and auto-cleans on exit!
+        let reg = Registry.new<CoreMsg>()
+        defer reg.release()
+        let (ra, rib) = open<CoreMsg>()?
+        defer rib.close()
+        assert reg.register("ephemeral", ra)
+        let exit = scope {
+            let tr = fork { rib.run(CoreCounter { total: 0, veto: false, stopped_flag: .None }) }
+            ra.release() // only Registry's WeakAddress remains -> actor MUST disconnect!
+            tr.join_ok()
+        }
+        assert exit == .Normal
+        assert reg.len() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. P1: `Pool` scope-cancel drains idle actors, `CELL_CLOSING` rejects sends,
+//    `spawn_with_address` validates before `build`, `on_stop` before `cell_finish`
+// ---------------------------------------------------------------------------
+
+test "pool_terminal_lifecycle: scope cancel stops idle actors, shutdown rejects sends, and spawn_with_address validates first" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<PoolActor, PoolMsg>(Pool.Config { workers: 2, shards: 4 })?
+        defer pool.release()
+        let built = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move built)
+        let bad = try pool.spawn_with_address(
+            { move me =>
+                Shared.with(built) { b => { let _ = b.fetch_add(1, .SeqCst) } }
+                me.release()
+                PoolActor { total: 0, stop_mark: .None }
+            },
+            .Some(MailboxConfig { capacity: .Some(0) }),
+        )
+        match move bad {
+            .Err(e) => assert e == .InvalidConfig
+            .Ok(a) => { a.release(); assert false }
+        }
+        assert (Shared.with(built) { b => b.load(.SeqCst) }) == 0
+
+        let mark = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move mark)
+        let addr = match move pool.spawn(PoolActor { total: 1, stop_mark: .Some(mark.share()) }) {
+            .Ok(a) => move a
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); assert false; return }
+        }
+        scope {
+            let tok = std.tasks.scope_token()
+            let killer = fork {
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(25_000_000)
+                std.sync.WaitFlag.close(move wf)
+                tok.cancel()
+            }
+            pool.run()
+            killer.join_ok()
+        }
+        // Scope timeout cancelled `pool.run()`; idle actor MUST already be stopped and finished!
+        assert !addr.is_alive()
+        assert (Shared.with(mark) { m => m.load(.SeqCst) }) == 1
+        assert pool.is_empty()
+        addr.release()
+
+        // `Address.shutdown()` immediately closes admission (CELL_CLOSING) and rejects `tell` + `upgrade`.
+        let (a2, ib2) = open<u64>(MailboxConfig {}, .KeepAlive)?
+        let w2 = a2.downgrade()
+        a2.shutdown()
+        assert a2.is_closed()
+        assert a2.tell(1) is .Err(.Closed)
+        match move w2.upgrade() {
+            .Some(x) => { x.release(); assert false }
+            .None => {}
+        }
+        w2.release()
+        a2.release()
+        ib2.close()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. P1: `Silo` bounded ingress, `ask` returning `Full`, `DeactivateOnIdle`,
+//    `tell_key`, `delay_deactivation`, `stash` protects from eviction, and
+//    `step_with` == `serve_with` activation stop reason
+// ---------------------------------------------------------------------------
+
+priv enum GrainTestMsg {
+    Add(u64),
+    Forward { to: str, val: u64 },
+    StashVal(u64),
+    Delay(i64),
+    RetireIdle,
+    Get(Reply<u64>),
+}
+
+impl Message for GrainTestMsg {
+    fn decline(move m: GrainTestMsg) {
+        match move m {
+            .Get(r) => r.decline()
+            .Add(_) | .Forward | .StashVal(_) | .Delay(_) | .RetireIdle => {}
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RichGrain { priv sum: u64 }
+
+impl Grain<str, GrainTestMsg> for RichGrain {
+    fn activate(_key: str, mut _ctx: GrainContext<str, GrainTestMsg>) -> Result<Self, str> {
+        .Ok(RichGrain { sum: 0 })
+    }
+    fn handle(mut state: Self, _key: str, move msg: GrainTestMsg, mut ctx: GrainContext<str, GrainTestMsg>) -> Outcome {
+        match move msg {
+            .Add(n) => { state.sum += n; .Continue }
+            .Forward { to, val } => { ctx.tell_key(to, .Add(val)); .Continue }
+            .StashVal(n) => {
+                match move ctx.stash(.Add(n)) { .Ok(_) => {}, .Err(m) => Message.decline(move m) }
+                .Continue
+            }
+            .Delay(ms) => { ctx.delay_deactivation(std.time.millis(ms)); .Continue }
+            .RetireIdle => { ctx.deactivate_on_idle(); .Continue }
+            .Get(r) => { let _ = r.send(state.sum); .Continue }
+        }
+    }
+    fn deactivate(move _state: Self, _key: str, _reason: Silo.DeactivateReason) {}
+}
+
+test "silo_admission_and_retirement: bounded ingress, tell_key, DeactivateOnIdle, stash protection, and stop-reason parity" {
+    // Bounded ingress rejects immediately without a running server.
+    let (h, l) = Silo.open<str, u64>(Silo.Config { ingress_capacity: 2 })?
+    assert h.tell("a", 1) is .Ok
+    assert h.tell("a", 2) is .Ok
+    assert h.tell("a", 3) is .Err(.Full)
+    h.shutdown()
+    assert h.tell("a", 4) is .Err(.Closed)
+    h.release()
+    l.close()
+
+    // `tell_key`, `DeactivateOnIdle` (preserves queued work!), `stash` protection, `delay_deactivation`.
+    let s = Silo.new<str, RichGrain, GrainTestMsg>(Silo.Config {
+        max_active: .Some(2),
+        idle_timeout: .Some(std.time.seconds(10)),
+    })?
+    match move s.tell("src", .Forward { to: "dst", val: 42 }) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = s.run_until_idle()
+    assert (s.inspect("dst") { g => g.sum }) == .Some(42u64)
+
+    // `request_deactivate` while `dst` has a queued message must process it BEFORE deactivating!
+    let p_get = try s.request<str, RichGrain, GrainTestMsg, u64>("dst", { move r => .Get(move r) })
+    assert s.deactivate("dst")
+    assert s.is_active("dst") // still busy!
+    let _ = s.run_until_idle()
+    assert !s.is_active("dst") // retired once idle!
+    match move p_get {
+        .Ok(p) => assert (try Pending.wait(move p)) == .Ok(42)
+        .Err(_) => assert false
+    }
+
+    // `delay_deactivation` keeps `src` alive past `idle_timeout`.
+    match move s.tell("src", .Delay(25_000)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = s.run_for(std.time.seconds(15))
+    assert s.is_active("src")
+    let _ = s.run_for(std.time.seconds(15))
+    assert !s.is_active("src")
+
+    // Grain with non-empty stash is NOT treated as idle (not evicted or passivated).
+    match move s.tell("stashed", .StashVal(9)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+    let _ = s.run_for(std.time.seconds(30))
+    assert s.is_active("stashed")
+    let _ = s.shutdown()
+
+    // `Silo.Live.serve_with` preserves `ctx.stop_with(.Shutdown)` inside `on_activate` (no drift!).
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (h2, l2) = Silo.open<str, u64>(Silo.Config { max_active: .Some(2) })?
+        defer l2.close()
+        defer h2.release()
+        let saw_shutdown = Shared.new_atomic<u64>(0); defer Shared.release_atomic(move saw_shutdown)
+        scope {
+            let t = fork {
+                l2.serve_with<str, u64, u64>(
+                    { _k, mut ctx => { ctx.stop_with(.Shutdown); .Ok(1u64) } },
+                    { mut _st, _k, move _ev, mut _ctx => .Continue },
+                    { move _st, _k, r =>
+                        if r is .Shutdown { Shared.with(saw_shutdown) { a => a.store(1, .SeqCst) } }
+                    },
+                )
+            }
+            assert h2.tell("x", 1) is .Ok
+            h2.shutdown()
+            let _ = t.join_ok()
+        }
+        assert (Shared.with(saw_shutdown) { a => a.load(.SeqCst) }) == 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. P1: `Inbox.run_supervised` fresh-state `Started` + clean `stash`/`trap_exit`,
+//    `Machine` `max_internal_steps: 1` + non-Copy `str` state, `Router` `load()`,
+//    and `@budget(max_heap_allocs: 0)` steady-state `Arbiter.tell` + `step`!
+// ---------------------------------------------------------------------------
+
+priv enum FreshMsg {
+    DirtyAndCrash,
+    Inspect(Reply<(u64, u64, bool)>),
+}
+
+impl Message for FreshMsg {
+    fn decline(move m: FreshMsg) {
+        match move m { .DirtyAndCrash => {}, .Inspect(r) => r.decline() }
+    }
+}
+
+@derive(Copy)
+priv struct FreshActor { priv started_n: u64, priv restarted_n: u64 }
+
+impl Actor<FreshMsg> for FreshActor {
+    fn started(mut s: Self, mut _ctx: Context<FreshMsg>) -> Outcome { s.started_n += 1; .Continue }
+    fn restarting(mut s: Self, _r: ExitReason, mut _ctx: Context<FreshMsg>) -> Outcome { s.restarted_n += 1; .Continue }
+    fn handle(mut s: Self, move m: FreshMsg, mut ctx: Context<FreshMsg>) -> Outcome {
+        match move m {
+            .DirtyAndCrash => {
+                ctx.set_trap_exit(true)
+                match move ctx.stash(.DirtyAndCrash) { .Ok(_) => {}, .Err(x) => Message.decline(move x) }
+                .Fail("boom")
+            }
+            .Inspect(r) => {
+                let _ = r.send((s.started_n * 10 + s.restarted_n, ctx.stash_len(), ctx.trap_exit()))
+                .Continue
+            }
+        }
+    }
+    fn stopped(move _s: Self, _r: ExitReason) {}
+}
+
+test "inbox run_supervised delivers Started (not Restarting) with clean stash and trap_exit" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (a, ib) = open<FreshMsg>()?
+        defer ib.close()
+        defer a.release()
+        scope {
+            let t = fork {
+                (try ib.run_supervised(
+                    RestartPolicy { restart: .Transient, max_restarts: 2 },
+                    { _attempt => FreshActor { started_n: 0, restarted_n: 0 } },
+                )).unwrap_or(.Shutdown)
+            }
+            match move a.tell(.DirtyAndCrash) { .Ok(_) => {}, .Err(e) => Message.decline(e.into_inner()) }
+            // Fresh incarnation must have started_n=1, restarted_n=0, stash_len=0, trap_exit=false!
+            assert (try a.ask<FreshMsg, (u64, u64, bool)>(std.time.seconds(5), { move r => .Inspect(move r) }))
+                == .Ok((10u64, 0u64, false))
+            a.shutdown()
+            let _ = t.join_ok()
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ZeroAllocCounter { priv total: u64 }
+
+impl Actor<u64> for ZeroAllocCounter {
+    @inline
+    fn handle(mut s: Self, move m: u64, mut _ctx: Context<u64>) -> Outcome { s.total += m; .Continue }
+    @inline
+    fn stopped(move _s: Self, _r: ExitReason) {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn arb_steady_tell_and_step(mut a: Arbiter<ZeroAllocCounter, u64>, id: Id) -> bool {
+    for i in 1u64..=8u64 {
+        if a.tell(id, i) is .Err { return false }
+    }
+    a.step()
+}
+
+test "arbiter steady-state tell and step execute with zero heap allocations" {
+    let a = Arbiter.new<ZeroAllocCounter, u64>(Arbiter.Config {
+        throughput: 16,
+        mailbox: MailboxConfig { capacity: .Some(16) },
+    })?
+    let id = a.spawn(ZeroAllocCounter { total: 0 })
+    // Warm up the 8-slot ring buffer and ready_fifo once.
+    for i in 1u64..=8u64 { assert a.tell(id, i) is .Ok }
+    let _ = a.run_until_idle()
+    // Now 100 rounds (800 messages) must perform strictly ZERO heap allocations!
+    for _ in 0..100 {
+        assert arb_steady_tell_and_step(mut a, id)
+    }
+    assert (a.inspect(id) { s => s.total }) == .Some(101u64 * 36u64)
+    let _ = a.shutdown()
+}
+
+test "router load includes in-flight executing message and HRW seed changes placement" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (a_busy, ib_busy) = open<DropMsg>()?; defer ib_busy.close(); defer a_busy.release()
+        let (a_idle, ib_idle) = open<DropMsg>()?; defer ib_idle.close(); defer a_idle.release()
+        let entered = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move entered)
+        let gate = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gate)
+        let rt = Router.new<DropMsg>(.SmallestMailbox); defer rt.release()
+        assert rt.insert(a_busy.share()) && rt.insert(a_idle.share())
+        scope {
+            let t1 = fork { ib_busy.run(DropActor { seen: [] }) }
+            let t2 = fork { ib_idle.run(DropActor { seen: [] }) }
+            match move a_busy.tell(.Hold { entered: entered.share(), gate: gate.share() }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            assert (Shared.with(entered) { f => f.wait_timeout(5_000_000_000) })
+            // `a_busy` has `queued == 0`, yet `load == 1`!
+            assert a_busy.queued() == 0 && a_busy.load() == 1
+            // Confirm a_idle has already completed Started and parked before sampling load().
+            assert (try a_idle.ask<DropMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })) == .Ok(1)
+            for _ in 0..500 {
+                if a_idle.status() == .Running && a_idle.load() == 0 { break }
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(1_000_000)
+                std.sync.WaitFlag.close(move wf)
+            }
+            assert a_idle.load() == 0
+            // Even on repeated picks, `SmallestMailbox` always chooses `a_idle` over `a_busy`.
+            for _ in 0..4 {
+                match move rt.pick() {
+                    .Some(p) => { assert p.id() == a_idle.id(); p.release() }
+                    .None => assert false
+                }
+            }
+            Shared.with(gate) { f => f.notify_all() }
+            a_busy.shutdown(); a_idle.shutdown()
+            let _ = t1.join_ok(); let _ = t2.join_ok()
+        }
+    }
+
+    // Distinct seeds change HRW mapping (prevents offline fixed-seed skew).
+    let (x1, ix1) = open<u64>()?; defer ix1.close(); defer x1.release()
+    let (x2, ix2) = open<u64>()?; defer ix2.close(); defer x2.release()
+    let r1 = Router.new<u64>(.RoundRobin, 11); defer r1.release()
+    let r2 = Router.new<u64>(.RoundRobin, 999_983); defer r2.release()
+    assert r1.insert(x1.share()) && r1.insert(x2.share())
+    assert r2.insert(x1.share()) && r2.insert(x2.share())
+    let diffs: u64 = 0
+    for k in 0u64..100u64 {
+        let p1 = r1.pick_key(k)
+        let p2 = r2.pick_key(k)
+        let id1 = match move p1 { .Some(a) => { let id = a.id(); a.release(); id.raw() }, .None => 0 }
+        let id2 = match move p2 { .Some(a) => { let id = a.id(); a.release(); id.raw() }, .None => 0 }
+        if id1 != id2 { diffs += 1 }
+    }
+    assert diffs >= 20
+}
+
+@derive(Copy)
+priv struct BufSink { priv bytes: u64 }
+
+impl Actor<Vec<u8>> for BufSink {
+    @inline
+    fn handle(mut s: Self, move m: Vec<u8>, mut _ctx: Context<Vec<u8>>) -> Outcome {
+        s.bytes += m.len()
+        .Continue
+    }
+    @inline
+    fn stopped(move _s: Self, _r: ExitReason) {}
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn arb_zero_copy_buf_send(mut a: Arbiter<BufSink, Vec<u8>>, id: Id, move payload: Vec<u8>) -> bool {
+    if a.tell(id, move payload) is .Err { return false }
+    a.step()
+}
+
+test "arbiter transfers owned Vec<u8> messages with zero heap allocations and zero buffer copies" {
+    let a = Arbiter.new<BufSink, Vec<u8>>(Arbiter.Config {
+        throughput: 8,
+        mailbox: MailboxConfig { capacity: .Some(8) },
+    })?
+    let id = a.spawn(BufSink { bytes: 0 })
+    assert a.tell(id, Vec.filled<u8>(64, 1u8)) is .Ok
+    let _ = a.run_until_idle()
+    let big = Vec.filled<u8>(65_536, 7u8)
+    assert arb_zero_copy_buf_send(mut a, id, move big)
+    assert (a.inspect(id) { s => s.bytes }) == .Some(65_600u64)
+    let _ = a.shutdown()
+}
+test "reply slot stays 64 B, ControlEvent stays 16 B, and lock-free reject round-trips every Error" {
+    assert std.mem.size_of<ReplySlot<u64>>() == 64
+    assert std.mem.size_of<ControlEvent>() == 16
+    assert std.mem.size_of<CellCore>() == 144
+    let errs: [Error; 7] = [.InvalidConfig, .Closed, .Full, .NoReply, .Timeout, .Cancelled, .Failed]
+    for i in 0..7 {
+        let (r, p) = Reply.pair<u64>()
+        r.reject(errs[i])
+        assert p.is_ready()
+        assert (try p.wait_within(std.time.millis(10))) == .Err(errs[i])
+
+        let (r2, p2) = Reply.pair<u64>()
+        r2.reject(errs[i])
+        match move p2.try_take() {
+            .Ok(res) => assert res == .Err(errs[i])
+            .Err(back) => { back.cancel(); assert false }
+        }
+    }
+}
+
+test "pool ready-ring overflow (>1024 per worker) and lazy spawn_id ubox deliver every actor" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let n: u64 = 3_000
+        let pool = Pool.new<DropActor, DropMsg>(Pool.Config { workers: 2, shards: 8, throughput: 16 })?
+        defer pool.release()
+        let ids = Vec.with_capacity<Id>(n)
+        for _ in 0..n {
+            match move pool.spawn_id(DropActor { seen: [] }) {
+                .Ok(id) => ids.push(id)
+                .Err(_) => assert false
+            }
+        }
+        scope {
+            let tw = fork { pool.run() }
+            // Probe first, middle, and last (spilled into overflow queue) via lazy ubox creation.
+            for idx in [0u64, 1_500, n - 1] {
+                match move pool.address(ids[idx]) {
+                    .Some(a) => {
+                        assert (try a.ask<DropMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })) == .Ok(1)
+                        a.release()
+                    }
+                    .None => assert false
+                }
+            }
+            pool.shutdown()
+            tw.join_ok()
+        }
+        let st = pool.stats()
+        assert st.spawned == n && st.stopped == n
+        let ov = Shared.with(pool.core) { c => Shared.with(c.hub) { h => h.overflow_total.value.load(.SeqCst) } }
+        assert ov == 0
+    }
+}
+priv enum HandoffMsg {
+    SendAndKill { target: Id },
+    SleepThenSend { target: Id, ms: u64, reply: Reply<u64> },
+    ArmAndCheck { reply: Reply<u64> },
+    ArmThenHold {
+        blocker: Id,
+        entered: Shared<std.sync.WaitFlag>,
+        gate: Shared<std.sync.WaitFlag>,
+        status: Shared<Atomic<u8>>,
+        reply: Reply<u64>,
+    },
+    CheckHold {
+        armed_at: u64,
+        entered: Shared<std.sync.WaitFlag>,
+        status: Shared<Atomic<u8>>,
+        reply: Reply<u64>,
+    },
+    /// `status`: 0 = NotStarted, 1 = Holding, 2 = Released, 3 = TimedOut.
+    Hold { entered: Shared<std.sync.WaitFlag>, gate: Shared<std.sync.WaitFlag>, status: Shared<Atomic<u8>> },
+    Noop,
+}
+
+impl Message for HandoffMsg {
+    fn decline(move m: HandoffMsg) {
+        match move m {
+            .SendAndKill | .Noop => {}
+            .SleepThenSend { reply, .. } => reply.decline()
+            .ArmAndCheck { reply } => reply.decline()
+            .ArmThenHold { entered, gate, status, reply, .. } => {
+                Shared.release(move entered)
+                Shared.release(move gate)
+                Shared.release_atomic(move status)
+                reply.decline()
+            }
+            .CheckHold { entered, status, reply, .. } => {
+                Shared.release(move entered)
+                Shared.release_atomic(move status)
+                reply.decline()
+            }
+            .Hold { entered, gate, status } => {
+                Shared.release(move entered)
+                Shared.release(move gate)
+                Shared.release_atomic(move status)
+            }
+        }
+    }
+}
+
+priv struct HandoffActor {
+    priv armed_at: u64,
+    priv timer_reply: Option<Reply<u64>>,
+}
+
+impl Actor<HandoffMsg> for HandoffActor {
+    fn handle(mut s: Self, move m: HandoffMsg, mut ctx: Context<HandoffMsg>) -> Outcome {
+        match move m {
+            .SendAndKill { target } => {
+                ctx.tell_local(target, .Noop)
+                ctx.kill_local(target)
+                .Continue
+            }
+            .SleepThenSend { target, ms, reply } => {
+                let wf = std.sync.WaitFlag.new()
+                let _ = wf.wait_timeout(ms * 1_000_000)
+                std.sync.WaitFlag.close(move wf)
+                ctx.tell_local(target, .ArmAndCheck { reply: move reply })
+                .Continue
+            }
+            .ArmAndCheck { reply } => {
+                s.armed_at = ctx.now_ns()
+                let _ = ctx.schedule_once(std.time.millis(80), 7)
+                let prev = std.mem.replace(mut s.timer_reply, .Some(move reply))
+                match move prev { .Some(r) => r.decline(), .None => {} }
+                .Continue
+            }
+            .ArmThenHold { blocker, entered, gate, status, reply } => {
+                let armed_at = ctx.now_ns()
+                let _ = ctx.notify_later(std.time.millis(80), .CheckHold {
+                    armed_at, entered: entered.share(), status: status.share(), reply: move reply,
+                })
+                ctx.tell_local(blocker, .Hold { entered: move entered, gate: move gate, status: move status })
+                .Continue
+            }
+            .CheckHold { armed_at, entered, status, reply } => {
+                let elapsed = ctx.now_ns().saturating_sub(armed_at)
+                let ok = Shared.with(entered) { f => f.wait_timeout(5_000_000_000) }
+                let obs = if ok { Shared.with(status) { a => a.load(.Acquire) } } else { 0u8 }
+                let _ = reply.send(if obs == 1u8 { elapsed } else { 0u64 })
+                Shared.release(move entered)
+                Shared.release_atomic(move status)
+                .Continue
+            }
+            .Hold { entered, gate, status } => {
+                Shared.with(status) { a => a.store(1u8, .Release) }
+                Shared.with(entered) { f => f.notify_all() }
+                let woken = Shared.with(gate) { f => f.wait_timeout(30_000_000_000) }
+                Shared.with(status) { a => a.store(if woken { 2u8 } else { 3u8 }, .Release) }
+                Shared.release(move entered)
+                Shared.release(move gate)
+                Shared.release_atomic(move status)
+                .Continue
+            }
+            .Noop => .Continue
+        }
+    }
+    fn on_signal(mut s: Self, move sig: Signal, mut ctx: Context<HandoffMsg>) -> Outcome {
+        if sig is .Timer {
+            let elapsed = ctx.now_ns().saturating_sub(s.armed_at)
+            match move std.mem.take(mut s.timer_reply) {
+                .Some(r) => { let _ = r.send(elapsed) }
+                .None => {}
+            }
+        }
+        .Continue
+    }
+    fn stopped(move s: Self, _r: ExitReason) {
+        let HandoffActor { timer_reply, .. } = move s
+        match move timer_reply { .Some(r) => r.decline(), .None => {} }
+    }
+}
+
+test "open with custom MailboxConfig still defaults to Disconnect.Stop" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, ib) = open<DropMsg>(MailboxConfig { capacity: .Some(16) })?
+        defer ib.close()
+        let exit = scope {
+            let t = fork { ib.run(DropActor { seen: [] }) }
+            assert (try addr.ask<DropMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })) == .Ok(1)
+            addr.release()
+            t.join_ok()
+        }
+        assert exit == .Normal
+    }
+}
+
+test "pool wakes parked sibling when two actors sharing one home worker become ready together" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<DropActor, DropMsg>(Pool.Config { workers: 2, shards: 4, throughput: 16 })?
+        defer pool.release()
+        let a0 = match move pool.spawn(DropActor { seen: [] }) { .Ok(a) => a, .Err(_) => fail Error.Closed }
+        defer a0.release()
+        let home0 = a0.id().raw() % 2
+        // Spawn until we get a second actor with the exact same home worker.
+        let same_opt: Option<Address<DropMsg>> = .None
+        for _ in 0..8 {
+            let cand = match move pool.spawn(DropActor { seen: [] }) { .Ok(a) => a, .Err(_) => break }
+            if same_opt is .None && (cand.id().raw() % 2) == home0 {
+                let prev = std.mem.replace(mut same_opt, .Some(move cand))
+                match move prev { .Some(x) => x.release(), .None => {} }
+            } else {
+                cand.release()
+            }
+        }
+        let .Some(a1) = same_opt else { fail Error.Failed }
+        defer a1.release()
+        let entered = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move entered)
+        let gate = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gate)
+        let hold_st = Shared.new_atomic<u8>(0); defer Shared.release_atomic(move hold_st)
+        scope {
+            let tw = fork { pool.run() }
+            // Wait until both workers are parked in `parked_mask` (bits 0 and 1 = 3).
+            assert wait_until_parked(pool, 3)
+            match move a0.tell(.HoldTracked { entered: entered.share(), gate: gate.share(), status: hold_st.share() }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            // Send to `a1` (same home as `a0`) immediately without waiting for `a0` to start;
+            // `a1` itself observes `a0` in `Holding` (1) when producing its reply, proving overlap.
+            let got = try a1.ask<DropMsg, u8>(std.time.seconds(5), { move r =>
+                .PingWhileHeld { entered: entered.share(), status: hold_st.share(), reply: move r }
+            })
+            let still_holding = (Shared.with(hold_st) { a => a.load(.Acquire) }) == 1u8
+            Shared.with(gate) { f => f.notify_all() }
+            assert got == .Ok(1u8) && still_holding
+            pool.shutdown()
+            tw.join_ok()
+        }
+        assert (Shared.with(hold_st) { a => a.load(.Acquire) }) == 2u8
+    }
+}
+
+test "direct runnext kill releases queued slot and slow predecessor does not stale timer clock" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<HandoffActor, HandoffMsg>(Pool.Config { workers: 1, shards: 4, throughput: 16 })?
+        defer pool.release()
+        let a = match move pool.spawn(HandoffActor { armed_at: 0, timer_reply: .None }) {
+            .Ok(x) => x
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); fail Error.Closed }
+        }
+        defer a.release()
+        let b = match move pool.spawn(HandoffActor { armed_at: 0, timer_reply: .None }) {
+            .Ok(x) => x
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); fail Error.Closed }
+        }
+        let bc = b.cell(); defer bc.release()
+        let bid = b.id()
+        b.release()
+        let c = match move pool.spawn(HandoffActor { armed_at: 0, timer_reply: .None }) {
+            .Ok(x) => x
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); fail Error.Closed }
+        }
+        let cid = c.id()
+        c.release()
+        scope {
+            let tw = fork { pool.run() }
+            // 1. tell_local(b) + kill_local(b) in one turn must leave b's queued() == 0.
+            match move a.tell(.SendAndKill { target: bid }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            assert (try bc.wait_within(std.time.seconds(5))) == .Ok(.Killed)
+            assert bc.queued() == 0
+
+            // 2. Slow 100 ms turn handing off directly to `c` must sample a fresh clock so `c`'s
+            //    80 ms timer is NOT already expired on arrival.
+            let t0 = std.sys.Clock.now()
+            let elapsed = try a.ask<HandoffMsg, u64>(std.time.seconds(5), { move r => .SleepThenSend { target: cid, ms: 100, reply: move r } })
+            let wall = std.sys.Clock.now() - t0
+            assert elapsed is .Ok(e) && e >= 70_000_000
+            assert wall >= 160_000_000
+            pool.shutdown()
+            tw.join_ok()
+        }
+    }
+}
+
+test "sync_arbiter with small bounded mailbox releases slot before blocking handler runs" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, sa) = SyncArbiter.open<u64>(SyncArbiter.Config {
+            workers: 1,
+            mailbox: MailboxConfig { capacity: .Some(8) },
+        })?
+        defer sa.close()
+        let entered = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move entered)
+        let gate = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gate)
+        for i in 0..8u64 { assert addr.tell(i) is .Ok }
+        assert addr.queued() == 8
+        scope {
+            let tw = fork {
+                SyncArbiter.run_worker_with(
+                    sa,
+                    0u64,
+                    { mut st, move v, mut _ctx =>
+                        if v == 0 {
+                            Shared.with(entered) { f => f.notify_all() }
+                            let _ = Shared.with(gate) { f => f.wait_timeout(5_000_000_000) }
+                        }
+                        st += 1
+                        .Continue
+                    },
+                    { move _st, _r => {} },
+                )
+            }
+            assert (Shared.with(entered) { f => f.wait_timeout(5_000_000_000) })
+            assert addr.queued() == 7
+            assert addr.load() == 8
+            assert addr.tell(99) is .Ok
+            Shared.with(gate) { f => f.notify_all() }
+            addr.release()
+            let _ = tw.join_ok()
+        }
+    }
+}
+
+test "pool wake hub overflow preserves FIFO across tiers and never underflows during spill" {
+    let pool = Pool.new<DropActor, DropMsg>(Pool.Config { workers: 1, shards: 2, throughput: 16 })?
+    defer pool.release()
+    let id_fill = next_global_id()
+    let id_x = next_global_id()
+    let id_a = next_global_id()
+    let id_b = next_global_id()
+    Shared.with(pool.core) { core =>
+        // 1. In-flight spill reservation (counts bumped before `overflow.try_send`) must not
+        //    underflow on an empty probe and must drain cleanly once `try_send` completes.
+        Shared.with(core.hub) { h =>
+            let _ = h.overflow_total.value.fetch_add(1, .SeqCst)
+            padded_u64_add(h.overflow_counts[0], 1, .SeqCst)
+        }
+        let (early, _, _) = { let sc: u64 = 0; pool_try_pop_any(core, 0, true, mut sc, false) }
+        assert early is .None
+        Shared.with(core.hub) { h =>
+            assert h.overflow_total.value.load(.SeqCst) == 1
+            assert padded_u64_load(h.overflow_counts[0], .SeqCst) == 1
+            assert h.overflow[0].try_send(.Wake { target: id_x }) is .Ok
+        }
+        let (got_x, _, _) = { let sc: u64 = 0; pool_try_pop_any(core, 0, true, mut sc, false) }
+        assert got_x is .Some(.Wake { target }) && target == id_x
+        Shared.with(core.hub) { h =>
+            assert h.overflow_total.value.load(.SeqCst) == 0
+            assert padded_u64_load(h.overflow_counts[0], .SeqCst) == 0
+        }
+
+        // 2. Fill the 1024-slot ready ring, spill X (with pre-incremented count) and A behind it,
+        //    drain the ring + X, then push B: B must stay behind A in overflow (no tier inversion).
+        Shared.with(core.hub) { h =>
+            for _ in 0..POOL_READY_RING_CAP {
+                pool_wake_hub_push(h, 0, .Wake { target: id_fill })
+            }
+            pool_wake_hub_push(h, 0, .Wake { target: id_x })
+            pool_wake_hub_push(h, 0, .Wake { target: id_a })
+            assert padded_u64_load(h.overflow_counts[0], .SeqCst) == 2
+        }
+        for _ in 0..POOL_READY_RING_CAP {
+            let (ev, _, _) = { let sc: u64 = 0; pool_try_pop_any(core, 0, true, mut sc, false) }
+            assert ev is .Some(.Wake { target }) && target == id_fill
+        }
+        let (px, _, _) = { let sc: u64 = 0; pool_try_pop_any(core, 0, true, mut sc, false) }
+        assert px is .Some(.Wake { target }) && target == id_x
+        Shared.with(core.hub) { h =>
+            assert padded_u64_load(h.overflow_counts[0], .SeqCst) == 1
+            assert h.overflow_total.value.load(.SeqCst) == 1
+            pool_wake_hub_push(h, 0, .Wake { target: id_b })
+        }
+        let seen: Vec<Id> = []
+        for _ in 0..8 {
+            let (ev, _, _) = { let sc: u64 = 0; pool_try_pop_any(core, 0, true, mut sc, false) }
+            match ev {
+                .Some(.Wake { target }) => seen.push(target)
+                .Some(_) => {}
+                .None => break
+            }
+        }
+        assert seen.len() == 2 && seen[0] == id_a && seen[1] == id_b
+        Shared.with(core.hub) { h =>
+            assert h.overflow_total.value.load(.SeqCst) == 0
+            assert padded_u64_load(h.overflow_counts[0], .SeqCst) == 0
+        }
+    }
+}
+
+test "pool overflow never swallows stolen tick and stays FIFO without starvation under sustained spill" {
+    let pool = Pool.new<DropActor, DropMsg>(Pool.Config { workers: 2, shards: 2, throughput: 16 })?
+    defer pool.release()
+    Shared.with(pool.core) { core =>
+        // 1. Stale positive overflow count + empty overflow[0] + queued `.Tick` for W0:
+        //    `pool_try_pop_overflow` must leave `.Tick` intact, and a stealing `pool_try_pop_any`
+        //    must return `.Some(.Tick)` (invalidating W1's park scan) and clear `poked_mask` bit 0.
+        Shared.with(core.hub) { h =>
+            let _ = h.overflow_total.value.fetch_add(1, .SeqCst)
+            padded_u64_add(h.overflow_counts[0], 1, .SeqCst)
+            let _ = h.poked_mask.value.fetch_or(1u64, .SeqCst)
+            assert h.queues[0].try_send(.Tick) is .Ok
+        }
+        assert pool_try_pop_overflow(core, 0, true, false) is .None
+        assert core.ready[0].len() == 1
+        let (stolen, _, was_stole) = { let sc: u64 = 0; pool_try_pop_any(core, 1, true, mut sc, false) }
+        assert stolen is .Some(.Tick) && was_stole
+        Shared.with(core.hub) { h =>
+            assert (h.poked_mask.value.load(.SeqCst) & 1u64) == 0
+            padded_u64_sub(h.overflow_counts[0], 1, .AcqRel)
+            let _ = h.overflow_total.value.fetch_sub(1, .AcqRel)
+        }
+
+        // 2. `.Signal` always enters `overflow[0]` in strict FIFO, and replenishing a signal (and
+        //    its `.Tick`) after every pop so `ready[0]` never empties must not starve `overflow[0]`.
+        let expected: Vec<Id> = []
+        for _ in 0..8 { expected.push(next_global_id()) }
+        Shared.with(core.hub) { h =>
+            pool_wake_hub_push(h, 0, ctrl_signal(expected[0], .Stop))
+            pool_wake_hub_push(h, 0, ctrl_signal(expected[1], .Stop))
+            assert padded_u64_load(h.overflow_counts[0], .SeqCst) == 2
+        }
+        let seen: Vec<Id> = []
+        for i in 0..8u64 {
+            assert core.ready[0].len() > 0
+            let (ev, _, _) = { let sc: u64 = 0; pool_try_pop_any(core, 0, true, mut sc, false) }
+            match ev {
+                .Some(.Signal(b)) => seen.push(b.get().target)
+                _ => assert false
+            }
+            if i + 2 < 8 {
+                Shared.with(core.hub) { h =>
+                    pool_wake_hub_push(h, 0, ctrl_signal(expected[i + 2], .Stop))
+                }
+            }
+        }
+        assert seen.len() == 8
+        for i in 0..8u64 { assert seen[i] == expected[i] }
+        Shared.with(core.hub) { h =>
+            assert h.overflow_total.value.load(.SeqCst) == 0
+            assert padded_u64_load(h.overflow_counts[0], .SeqCst) == 0
+        }
+    }
+}
+
+test "sync_arbiter drains messages accepted before shutdown and seals worker lifecycle atomically" {
+    // 1. Atomic enter/leave: W0 leaving before W1 starts does not finish; W1 seals; W2 is rejected.
+    let (addr, sa) = SyncArbiter.open<u64>(SyncArbiter.Config {
+        workers: 2,
+        mailbox: MailboxConfig { capacity: .Some(16) },
+    })?
+    defer sa.close()
+    assert sync_worker_enter(sa) == .Some(0)
+    assert !sync_worker_leave(sa)
+    assert sa.cell.is_alive()
+    assert sync_worker_enter(sa) == .Some(1)
+    assert sync_worker_leave(sa)
+    assert sync_worker_enter(sa) is .None
+    addr.release()
+
+    // 2. Concurrent `tell` + `shutdown()` drains every accepted message (both Chan and Box paths).
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        for round in 0..2u64 {
+            let cap: Option<u64> = if round == 0 { .Some(64) } else { .None }
+            let (a, s) = SyncArbiter.open<u64>(SyncArbiter.Config {
+                workers: 1,
+                mailbox: MailboxConfig { capacity: cap },
+                disconnect: .KeepAlive,
+            })?
+            defer s.close()
+            let accepted = Atomic.new<u64>(0)
+            let handled = Atomic.new<u64>(0)
+            scope {
+                let tw = fork {
+                    SyncArbiter.run_worker_with(
+                        s,
+                        0u64,
+                        { mut _st, move _v, mut _ctx =>
+                            let _ = handled.fetch_add(1, .Relaxed)
+                            .Continue
+                        },
+                        { move _st, _r => {} },
+                    )
+                }
+                for i in 0..200u64 {
+                    if a.tell(i) is .Ok { let _ = accepted.fetch_add(1, .Relaxed) }
+                }
+                s.shutdown()
+                let r = tw.join_ok()
+                assert r == .Shutdown
+            }
+            assert handled.load(.SeqCst) == accepted.load(.SeqCst)
+            assert a.queued() == 0
+            a.release()
+        }
+    }
+}
+
+test "failed spawn_with_address releases self-sent queued slot and batch flush respects 32-slot cap" {
+    // 1. Batch-flush contract check across all MailboxConfig tiers.
+    assert cell_should_flush_release(.Some(8), 1, false)
+    assert cell_should_flush_release(.Some(32), 1, false)
+    assert !cell_should_flush_release(.Some(64), 31, false)
+    assert cell_should_flush_release(.Some(64), 32, false)
+    assert !cell_should_flush_release(.Some(128), 31, false)
+    assert cell_should_flush_release(.Some(128), 32, false)
+    assert !cell_should_flush_release(.Some(511), 31, false)
+    assert cell_should_flush_release(.Some(511), 32, false)
+    assert !cell_should_flush_release(.Some(512), 127, false)
+    assert cell_should_flush_release(.Some(512), 128, false)
+    assert !cell_should_flush_release(.None, 255, false)
+    assert cell_should_flush_release(.None, 256, false)
+
+    // 2. `spawn_with_address` sending to self before concurrent `pool.shutdown()` leaves queued == 0.
+    let pool = Pool.new<HandoffActor, HandoffMsg>(Pool.Config { workers: 1, shards: 2, throughput: 16 })?
+    defer pool.release()
+    let saved: Option<Cell> = .None
+    let res = try pool.spawn_with_address({ move self_addr =>
+        let prev = std.mem.replace(mut saved, .Some(self_addr.cell()))
+        match move prev { .Some(c) => c.release(), .None => {} }
+        match move self_addr.tell(.Noop) {
+            .Ok(_) => {}
+            .Err(e) => Message.decline(e.into_inner())
+        }
+        self_addr.release()
+        pool.shutdown()
+        HandoffActor { armed_at: 0, timer_reply: .None }
+    })
+    match move res {
+        .Ok(a) => { a.release(); assert false }
+        .Err(e) => assert e == .Closed
+    }
+    let .Some(c) = saved else { fail Error.Failed }
+    defer c.release()
+    assert !c.is_alive()
+    assert c.queued() == 0
+}
+
+test "pool parked sibling fires newly armed timer while arming worker blocks" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let pool = Pool.new<HandoffActor, HandoffMsg>(Pool.Config { workers: 2, shards: 4, throughput: 16 })?
+        defer pool.release()
+        let timer_actor = match move pool.spawn(HandoffActor { armed_at: 0, timer_reply: .None }) {
+            .Ok(x) => x
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); fail Error.Closed }
+        }
+        defer timer_actor.release()
+        let blocker = match move pool.spawn(HandoffActor { armed_at: 0, timer_reply: .None }) {
+            .Ok(x) => x
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); fail Error.Closed }
+        }
+        defer blocker.release()
+        let entered = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move entered)
+        let gate = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gate)
+        let hold_st = Shared.new_atomic<u8>(0); defer Shared.release_atomic(move hold_st)
+        scope {
+            let tw = fork { pool.run() }
+            // Wait until both workers are parked.
+            assert wait_until_parked(pool, 3)
+            // Arm an 80 ms timer and hand `blocker` directly to the arming worker via `tell_local`;
+            // the parked sibling must fire `CheckHold` while `blocker` is actively `Holding` (1).
+            let bid = blocker.id()
+            match move try timer_actor.request<HandoffMsg, u64>({ move r =>
+                .ArmThenHold { blocker: bid, entered: entered.share(), gate: gate.share(), status: hold_st.share(), reply: move r }
+            }) {
+                .Ok(p_timer) => {
+                    let held = Shared.with(entered) { f => f.wait_timeout(5_000_000_000) }
+                    let got = try p_timer.wait_within(std.time.seconds(5))
+                    let still_holding = (Shared.with(hold_st) { a => a.load(.Acquire) }) == 1u8
+                    Shared.with(gate) { f => f.notify_all() }
+                    assert held && still_holding
+                    assert got is .Ok(e) && e >= 70_000_000
+                }
+                .Err(_) => {
+                    Shared.with(gate) { f => f.notify_all() }
+                    assert false
+                }
+            }
+            pool.shutdown()
+            tw.join_ok()
+        }
+        assert (Shared.with(hold_st) { a => a.load(.Acquire) }) == 2u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remediation regression tests (review pass on #11355)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct StepClockState {
+    priv now_ns: u64,
+    priv step_ns: u64,
+}
+
+priv layer StepClock(state: Shared<Mutex<StepClockState>>): std.sys.Clock {
+    fn now() -> u64 {
+        Shared.with_mutex(state) { st =>
+            let cur = st.now_ns
+            st.now_ns = st.now_ns.saturating_add(st.step_ns)
+            cur
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_ts: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0 {
+            Shared.with_mutex(state) { st => st.now_ns = st.now_ns.saturating_add(d.ns.to_u64()) }
+        }
+    }
+}
+
+priv enum RemMsg {
+    Spin,
+    Ping(Reply<u64>),
+    Val(u64),
+    NotifyAndHold { entered: Shared<std.sync.WaitFlag>, gate: Shared<std.sync.WaitFlag> },
+    NotifyReplyAndHold { notify_reply: Reply<u64>, entered: Shared<std.sync.WaitFlag>, gate: Shared<std.sync.WaitFlag> },
+    TellSelf(Reply<u64>),
+    ArmBoth { reply: Reply<u64>, armed: Reply<()> },
+    CancelBothAndDie,
+    ArmOnce { delay_ns: u64, reply: Reply<u64> },
+    Hold { entered: Shared<std.sync.WaitFlag>, gate: Shared<std.sync.WaitFlag> },
+    SendAndStop { target: Id },
+    SignalFlag { flag: Shared<std.sync.WaitFlag> },
+    GetDowns(Reply<u64>),
+}
+
+impl Message for RemMsg {
+    fn decline(move m: RemMsg) {
+        match move m {
+            .Ping(r) | .TellSelf(r) | .GetDowns(r) => r.decline()
+            .ArmBoth { reply, armed } => { reply.decline(); armed.decline() }
+            .ArmOnce { reply, .. } => reply.decline()
+            .NotifyAndHold { entered, gate } | .Hold { entered, gate } => {
+                Shared.release(move entered)
+                Shared.release(move gate)
+            }
+            .NotifyReplyAndHold { notify_reply, entered, gate } => {
+                notify_reply.decline()
+                Shared.release(move entered)
+                Shared.release(move gate)
+            }
+            .SignalFlag { flag } => Shared.release(move flag)
+            .Spin | .Val(_) | .CancelBothAndDie | .SendAndStop => {}
+        }
+    }
+}
+
+priv struct RemActor {
+    priv spins: u64,
+    priv downs: u64,
+    priv t1: Option<TimerId>,
+    priv t2: Option<TimerId>,
+    priv demonitor_on_start: Option<(Id, MonitorId)>,
+    priv alive_in_stopped: Option<(Cell, Shared<Atomic<u8>>)>,
+}
+
+priv fn rem_actor_new() -> RemActor {
+    RemActor {
+        spins: 0,
+        downs: 0,
+        t1: .None,
+        t2: .None,
+        demonitor_on_start: .None,
+        alive_in_stopped: .None,
+    }
+}
+
+impl Actor<RemMsg> for RemActor {
+    fn started(mut s: Self, mut ctx: Context<RemMsg>) -> Outcome {
+        if s.demonitor_on_start is .Some((target, mid)) {
+            ctx.demonitor_local(target, mid)
+        }
+        .Continue
+    }
+    fn handle(mut s: Self, move m: RemMsg, mut ctx: Context<RemMsg>) -> Outcome {
+        match move m {
+            .Spin => {
+                s.spins += 1
+                match move ctx.notify(.Spin) {
+                    .Ok(_) => {}
+                    .Err(e) => Message.decline(e.into_inner())
+                }
+                .Continue
+            }
+            .Ping(r) => { let _ = r.send(s.spins); .Continue }
+            .Val(_) => .Continue
+            .NotifyAndHold { entered, gate } => {
+                match move ctx.notify(.Val(1)) {
+                    .Ok(_) => {}
+                    .Err(e) => { Message.decline(e.into_inner()); assert false }
+                }
+                Shared.with(entered) { f => f.notify_all() }
+                let _ = Shared.with(gate) { f => f.wait_timeout(5_000_000_000) }
+                Shared.release(move entered)
+                Shared.release(move gate)
+                .Continue
+            }
+            .NotifyReplyAndHold { notify_reply, entered, gate } => {
+                match move ctx.notify(.Ping(move notify_reply)) {
+                    .Ok(_) => {}
+                    .Err(e) => { Message.decline(e.into_inner()); assert false }
+                }
+                Shared.with(entered) { f => f.notify_all() }
+                let _ = Shared.with(gate) { f => f.wait_timeout(30_000_000_000) }
+                Shared.release(move entered)
+                Shared.release(move gate)
+                .Continue
+            }
+            .TellSelf(r) => {
+                ctx.tell_local(ctx.id(), .Ping(move r))
+                .Continue
+            }
+            .ArmBoth { reply, armed } => {
+                s.t1 = .Some(ctx.notify_later(std.time.seconds(60), .Ping(move reply)))
+                s.t2 = .Some(ctx.schedule_interval(std.time.seconds(60), 9))
+                let _ = armed.send(())
+                .Continue
+            }
+            .CancelBothAndDie => {
+                if s.t1 is .Some(id) { ctx.cancel_timer(id) }
+                if s.t2 is .Some(id) { ctx.cancel_timer(id) }
+                ctx.terminate()
+                .Continue
+            }
+            .ArmOnce { delay_ns, reply } => {
+                s.t1 = .Some(ctx.notify_later(std.time.Duration { ns: delay_ns.to_i64() }, .Ping(move reply)))
+                .Continue
+            }
+            .Hold { entered, gate } => {
+                Shared.with(entered) { f => f.notify_all() }
+                let _ = Shared.with(gate) { f => f.wait_timeout(5_000_000_000) }
+                Shared.release(move entered)
+                Shared.release(move gate)
+                .Continue
+            }
+            .SendAndStop { target } => {
+                ctx.tell_local(target, .Val(7))
+                ctx.terminate()
+                .Continue
+            }
+            .SignalFlag { flag } => {
+                Shared.with(flag) { f => f.notify_all() }
+                Shared.release(move flag)
+                .Continue
+            }
+            .GetDowns(r) => { let _ = r.send(s.downs); .Continue }
+        }
+    }
+    fn on_signal(mut s: Self, move sig: Signal, mut _ctx: Context<RemMsg>) -> Outcome {
+        if sig is .Down { s.downs += 1 }
+        .Continue
+    }
+    fn stopped(move s: Self, _r: ExitReason) {
+        let RemActor { alive_in_stopped, .. } = move s
+        match move alive_in_stopped {
+            .Some(pair) => {
+                let (c, out) = move pair
+                let v: u8 = if c.is_alive() { 1u8 } else { 2u8 }
+                Shared.with(out) { a => a.store(v, .Release) }
+                Cell.release(move c)
+                Shared.release_atomic(move out)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn pool_frame_timer_len<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    pool: Pool<S, M>,
+    id: Id,
+) -> Option<u64> {
+    Shared.with(pool.core) { core =>
+        let si = pool_shard_idx(core, id)
+        Shared.with_mutex(core.shards[si]) { sh =>
+            let .Some(k) = shard_key_of(sh, id) else { return Option<u64>.None }
+            match sh.slots.get_view(k) {
+                .Some(slot) => match slot.body {
+                    .Idle { frame, .. } => match frame.timers {
+                        .Some(b) => .Some(b.view().len())
+                        .None => .Some(0u64)
+                    }
+                    .Running => .None
+                }
+                .None => .None
+            }
+        }
+    }
+}
+
+priv fn pool_staged_len<S: ?Discard + Storable + std.Portable, M: ?Discard + Storable + std.Portable>(
+    pool: Pool<S, M>,
+    id: Id,
+) -> u64 {
+    Shared.with(pool.core) { core =>
+        let si = pool_shard_idx(core, id)
+        Shared.with_mutex(core.shards[si]) { sh =>
+            match std.mem.take(mut sh.staging) {
+                .Some(b) => {
+                    let sl = b.view_of_mut()
+                    let n: u64 = if sl.len() > 0 {
+                        match sl[0].remove(id.raw()) {
+                            .Some(dq) => {
+                                let l = dq.len()
+                                sl[0].insert(id.raw(), move dq)
+                                l
+                            }
+                            .None => 0u64
+                        }
+                    } else { 0u64 }
+                    sh.staging = .Some(move b)
+                    n
+                }
+                .None => 0u64
+            }
+        }
+    }
+}
+
+test "inbox self-notify fairness, DropOldest signal-streak cap, and cached-clock timer rebase" {
+    // P1 #1: self-notifying actor on bounded (.Chan) and unbounded (.Box) Inbox never starves `ask`.
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        for round in 0..2u64 {
+            let cap: Option<u64> = if round == 0 { .Some(8) } else { .None }
+            let (addr, ib) = open<RemMsg>(MailboxConfig { capacity: cap })?
+            defer ib.close()
+            scope {
+                let t = fork { ib.run(rem_actor_new()) }
+                match move addr.tell(.Spin) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+                // First `ask` confirms `.Spin` is already running; second `ask` is guaranteed to
+                // arrive after `frame.mailbox.user` is continuously refilled by `ctx.notify`.
+                let g1 = try addr.ask<RemMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })
+                let n1 = match g1 { .Ok(v) => v, .Err(_) => { assert false; 0u64 } }
+                assert n1 >= 1
+                let g2 = try addr.ask<RemMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })
+                assert g2 is .Ok(n2) && n2 > n1
+                addr.shutdown()
+                let _ = t.join_ok()
+            }
+            addr.release()
+        }
+    }
+
+    // P1 #2: `DropOldest` cap=1 with 20 signals + `A` in `UserBox` dispatches `A` on step 17 (never
+    // resetting `sig_streak` early or staging `A` unread in `frame.mailbox.user`).
+    let clk_st = Shared.new_mutex(StepClockState { now_ns: 1_000, step_ns: 0 })
+    defer Shared.release_mutex(move clk_st)
+    provide { StepClock(clk_st) } {
+        let (a_do, ib_do) = open<u64>(MailboxConfig { capacity: .Some(1), overflow: .DropOldest }, .KeepAlive)?
+        let .Some(st) = inbox_claim(ib_do) else { a_do.release(); ib_do.close(); fail Error.Failed }
+        let ctx = frame_open_context(mut st.frame, 1_000, 0, .Some(st.cell.share()))
+        // Consume `Started`.
+        match move inbox_next_blocking(mut st, ctx) {
+            .Dispatch(d) => assert d.event is .Started
+            .Done => assert false
+        }
+        st.frame.trap_exit = true
+        let fake_peer = next_global_id()
+        for _ in 0..20 {
+            mailbox_push_signal(mut st.frame.mailbox, .PeerExit { from: fake_peer, token: 0, reason: .Normal })
+        }
+        assert a_do.tell(11) is .Ok // A
+        for _ in 0..16 {
+            match move inbox_next_blocking(mut st, ctx) {
+                .Dispatch(d) => assert d.event is .Signal
+                .Done => assert false
+            }
+            assert st.frame.mailbox.user.len == 0
+        }
+        // 17th dispatch MUST be A (11), immediately popped with `mailbox.user` still empty.
+        match move inbox_next_blocking(mut st, ctx) {
+            .Dispatch(d) => match d.event {
+                .Message(v) => assert v == 11
+                .Started | .Restarting | .Stopping | .Signal => assert false
+            }
+            .Done => assert false
+        }
+        assert st.frame.mailbox.user.len == 0
+        assert a_do.queued() == 0
+        // While A is in flight, B then C leaves only C (B evicted, never 2 unread at cap=1).
+        assert a_do.tell(22) is .Ok
+        assert a_do.tell(33) is .Ok
+        assert a_do.queued() == 1 && a_do.dropped() == 1
+        // Drain remaining 4 signals, then C (33).
+        for _ in 0..4 {
+            match move inbox_next_blocking(mut st, ctx) {
+                .Dispatch(d) => assert d.event is .Signal
+                .Done => assert false
+            }
+        }
+        match move inbox_next_blocking(mut st, ctx) {
+            .Dispatch(d) => match d.event {
+                .Message(v) => assert v == 33
+                .Started | .Restarting | .Stopping | .Signal => assert false
+            }
+            .Done => assert false
+        }
+        st.local_seq = frame_close_context(mut st.frame, move ctx)
+        inbox_teardown(move st, .Shutdown)
+        ib_do.close()
+        a_do.release()
+
+        // P1 #4: slow dispatch 1 advances clock from 1_000 to 50_001_000 while `since_ctrl < 64`;
+        // dispatch 2's `schedule_once(20 ms)` must land at 70_001_000, NOT 20_001_000.
+        Shared.with_mutex(clk_st) { s => s.now_ns = 1_000 }
+        let (a_tm, ib_tm) = open<RemMsg>(MailboxConfig { capacity: .Some(8) }, .KeepAlive)?
+        match move a_tm.tell(.Val(1)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+        match move a_tm.tell(.Val(2)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+        let .Some(st2) = inbox_claim(ib_tm) else { a_tm.release(); ib_tm.close(); fail Error.Failed }
+        let ctx2 = frame_open_context(mut st2.frame, 0, 0, .Some(st2.cell.share()))
+        // Started + msg 1 (populates `cached_now_ns = 1_000`, `since_ctrl = 2`).
+        for _ in 0..2 {
+            match move inbox_next_blocking(mut st2, ctx2) {
+                .Dispatch(d) => {
+                    let InboxDispatch { event, is_stopping, now_ns } = move d
+                    match move event { .Message(m) => Message.decline(move m), .Started | .Restarting | .Stopping | .Signal => {} }
+                    frame_prep_context(st2.frame, mut ctx2, now_ns, st2.pending_rel)
+                    assert inbox_commit(mut st2, mut ctx2, is_stopping, .Continue) is .None
+                }
+                .Done => assert false
+            }
+        }
+        // Simulate slow handler 1 advancing real clock by 50 ms.
+        Shared.with_mutex(clk_st) { s => s.now_ns = 50_001_000 }
+        match move inbox_next_blocking(mut st2, ctx2) {
+            .Dispatch(d) => {
+                let InboxDispatch { event, is_stopping, now_ns } = move d
+                match move event { .Message(m) => Message.decline(move m), .Started | .Restarting | .Stopping | .Signal => {} }
+                frame_prep_context(st2.frame, mut ctx2, now_ns, st2.pending_rel)
+                let _ = ctx2.schedule_once(std.time.millis(20), 1)
+                assert inbox_commit(mut st2, mut ctx2, is_stopping, .Continue) is .None
+            }
+            .Done => assert false
+        }
+        assert timer_table_next(st2.timers) == .Some(70_001_000)
+
+        // P1 #6 (Inbox): `cancel_timer` + `terminate` cancels `OnceMessage` immediately in `inbox_commit`
+        // (before `inbox_teardown`, so `run_restarting` never leaks it across restarts).
+        let (rc, pc) = Reply.pair<u64>()
+        frame_prep_context(st2.frame, mut ctx2, 50_001_000, st2.pending_rel)
+        let tid_once = ctx2.notify_later(std.time.millis(500), .Ping(move rc))
+        assert inbox_commit(mut st2, mut ctx2, false, .Continue) is .None
+        frame_prep_context(st2.frame, mut ctx2, 50_001_000, st2.pending_rel)
+        ctx2.cancel_timer(tid_once)
+        ctx2.terminate()
+        assert inbox_commit(mut st2, mut ctx2, false, .Continue) == .Some(.Killed)
+        assert (try Pending.wait(move pc)) == .Err(.NoReply)
+        st2.local_seq = frame_close_context(mut st2.frame, move ctx2)
+        inbox_teardown(move st2, .Killed)
+        ib_tm.close()
+        a_tm.release()
+    }
+}
+
+test "context notify reserves globally before commit and inbox tell_local/notify_later obey capacity" {
+    // P1 #8a: `ctx.notify` reserves a slot on `CellCore.queued` before commit so external `tell`
+    // cannot overshoot `capacity = 1`.
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (addr, ib) = open<RemMsg>(MailboxConfig { capacity: .Some(1), overflow: .Reject })?
+        defer ib.close()
+        let entered = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move entered)
+        let gate = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gate)
+        scope {
+            let t = fork { ib.run(rem_actor_new()) }
+            match move addr.tell(.NotifyAndHold { entered: entered.share(), gate: gate.share() }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            assert (Shared.with(entered) { f => f.wait_timeout(5_000_000_000) })
+            assert addr.queued() == 1
+            match move addr.tell(.Val(2)) {
+                .Err(e) => { assert e.kind() == .Full; Message.decline(e.into_inner()) }
+                .Ok(_) => assert false
+            }
+            Shared.with(gate) { f => f.notify_all() }
+            addr.shutdown()
+            let _ = t.join_ok()
+        }
+        assert addr.queued() == 0
+        addr.release()
+    }
+
+    // P1 #8b: `ctx.notify` flushes batched `pending_rel` on `cap = 64` without drifting `queued`.
+    provide { std.sys.Clock.Live } {
+        let (a64, ib64) = open<u64>(MailboxConfig { capacity: .Some(64), overflow: .Reject }, .KeepAlive)?
+        for i in 0u64..64u64 { assert a64.tell(i) is .Ok }
+        let .Some(st) = inbox_claim(ib64) else { a64.release(); ib64.close(); fail Error.Failed }
+        let ctx = frame_open_context(mut st.frame, 0, 0, .Some(st.cell.share()))
+        // Consume Started + 2 user items (leaving `pending_rel == 2` and `cell.queued() == 64`).
+        for _ in 0..3 {
+            match move inbox_next_blocking(mut st, ctx) {
+                .Dispatch(_) => {}
+                .Done => assert false
+            }
+        }
+        assert st.pending_rel == 2
+        frame_prep_context(st.frame, mut ctx, 0, st.pending_rel)
+        assert ctx.notify(100) is .Ok
+        assert ctx.notify(101) is .Ok
+        assert ctx.notify(102) is .Err
+        assert inbox_commit(mut st, mut ctx, false, .Continue) is .None
+        assert st.pending_rel == 0
+        assert a64.queued() == 64
+        st.local_seq = frame_close_context(mut st.frame, move ctx)
+        inbox_teardown(move st, .Shutdown)
+        assert a64.queued() == 0
+        ib64.close()
+        a64.release()
+
+        // P1 #8c & P1 #17 (Inbox): `tell_local(self)` and `OnceMessage` obey `Reject` and `DropOldest`.
+        let (ar, ibr) = open<RemMsg>(MailboxConfig { capacity: .Some(1), overflow: .Reject }, .KeepAlive)?
+        let .Some(str_) = inbox_claim(ibr) else { ar.release(); ibr.close(); fail Error.Failed }
+        let ctxr = frame_open_context(mut str_.frame, 0, 0, .Some(str_.cell.share()))
+        match move ar.tell(.Val(1)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+        let (rs, ps) = Reply.pair<u64>()
+        frame_prep_context(str_.frame, mut ctxr, 0, 0)
+        ctxr.tell_local(ctxr.id(), .Ping(move rs))
+        assert inbox_commit(mut str_, mut ctxr, false, .Continue) is .None
+        assert ar.queued() == 1
+        assert (try Pending.wait(move ps)) == .Err(.NoReply)
+        // Fired `OnceMessage` also respects `cap = 1`.
+        let (rt, pt) = Reply.pair<u64>()
+        let tid = timer_id_from_nz(next_global_nonzero())
+        frame_timer_insert(mut str_.frame, tid.raw())
+        let dec = Vec.new<RemMsg>()
+        assert timer_table_insert(mut str_.timers, tid, str_.frame.id, 0, .OnceMessage { msg: .Ping(move rt) }, mut dec)
+        let _ = decline_vec(move dec)
+        inbox_pump_ctrl_and_timers(mut str_, 10)
+        assert ar.queued() == 1
+        assert (try Pending.wait(move pt)) == .Err(.NoReply)
+        str_.local_seq = frame_close_context(mut str_.frame, move ctxr)
+        inbox_teardown(move str_, .Shutdown)
+        ibr.close()
+        ar.release()
+
+        // `DropOldest` `tell_local(self)` evicts oldest and keeps `queued == 1`.
+        let (ad, ibd) = open<RemMsg>(MailboxConfig { capacity: .Some(1), overflow: .DropOldest }, .KeepAlive)?
+        let .Some(std_) = inbox_claim(ibd) else { ad.release(); ibd.close(); fail Error.Failed }
+        let ctxd = frame_open_context(mut std_.frame, 0, 0, .Some(std_.cell.share()))
+        let (ro, po) = Reply.pair<u64>()
+        match move ad.tell(.Ping(move ro)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+        frame_prep_context(std_.frame, mut ctxd, 0, 0)
+        ctxd.tell_local(ctxd.id(), .Val(9))
+        assert inbox_commit(mut std_, mut ctxd, false, .Continue) is .None
+        assert ad.queued() == 1 && ad.dropped() == 1
+        assert (try Pending.wait(move po)) == .Err(.NoReply)
+        std_.local_seq = frame_close_context(mut std_.frame, move ctxd)
+        inbox_teardown(move std_, .Shutdown)
+        ibd.close()
+        ad.release()
+    }
+}
+
+priv fn assert_drop_oldest_notify_evict(addr: Address<RemMsg>) {
+    let ent = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move ent)
+    let gt = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gt)
+    let (ra, pa) = Reply.pair<u64>()
+    match move addr.tell(.NotifyReplyAndHold { notify_reply: move ra, entered: ent.share(), gate: gt.share() }) {
+        .Ok(_) => {}
+        .Err(e) => { Message.decline(e.into_inner()); assert false }
+    }
+    assert (Shared.with(ent) { f => f.wait_timeout(5_000_000_000) })
+    assert addr.queued() == 1
+    // External `tell(B)` must keep `queued == 1` (never 2!) and evict/decline `A` immediately at
+    // admission time while the handler is still paused on `gt`, then deliver `B`.
+    let (rb, pb) = Reply.pair<u64>()
+    match move addr.tell(.Ping(move rb)) {
+        .Ok(_) => {}
+        .Err(e) => { Message.decline(e.into_inner()); assert false }
+    }
+    assert addr.queued() == 1 && addr.dropped() == 1
+    assert (try Pending.wait_within(move pa, std.time.millis(0))) == .Err(.NoReply)
+    Shared.with(gt) { f => f.notify_all() }
+    assert (try Pending.wait_within(move pb, std.time.seconds(5))) is .Ok
+}
+
+priv fn assert_drop_oldest_notify_shutdown(addr: Address<RemMsg>) needs { std.sys.Clock } {
+    let ent = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move ent)
+    let gt = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gt)
+    let (ra, pa) = Reply.pair<u64>()
+    match move addr.tell(.NotifyReplyAndHold { notify_reply: move ra, entered: ent.share(), gate: gt.share() }) {
+        .Ok(_) => {}
+        .Err(e) => { Message.decline(e.into_inner()); assert false }
+    }
+    assert (Shared.with(ent) { f => f.wait_timeout(5_000_000_000) })
+    assert addr.queued() == 1
+    // Graceful shutdown between `ctx.notify(A) == Ok` and handler return MUST still drain `A`.
+    addr.shutdown()
+    Shared.with(gt) { f => f.notify_all() }
+    assert (try Pending.wait_within(move pa, std.time.seconds(5))) is .Ok
+    assert (try addr.wait_within(std.time.seconds(5))) == .Ok(.Shutdown)
+}
+
+test "drop_oldest ctx.notify shares authoritative capacity, FIFO eviction, and shutdown drain across runners" {
+    let cfg = MailboxConfig { capacity: .Some(1), overflow: .DropOldest }
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        // 1. Inbox
+        let (ia, iib) = open<RemMsg>(cfg, .KeepAlive)?; defer iib.close()
+        scope {
+            let t = fork { iib.run(rem_actor_new()) }
+            assert_drop_oldest_notify_evict(ia)
+            assert_drop_oldest_notify_shutdown(ia)
+            let _ = t.join_ok()
+        }
+        ia.release()
+
+        // 2. Pool (including `spawn_id` eager `UserBox` and `pool.shutdown()` mid-handler)
+        let pool = Pool.new<RemActor, RemMsg>(Pool.Config { workers: 2, shards: 2, mailbox: cfg })?
+        defer pool.release()
+        let pid = match move pool.spawn_id(rem_actor_new()) {
+            .Ok(i) => i
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); fail Error.Closed }
+        }
+        let .Some(pa) = pool.address(pid) else { fail Error.Closed }
+        let pa2 = match move pool.spawn(rem_actor_new()) {
+            .Ok(a) => a
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); pa.release(); fail Error.Closed }
+        }
+        scope {
+            let t = fork { pool.run() }
+            assert_drop_oldest_notify_evict(pa)
+            assert_drop_oldest_notify_shutdown(pa)
+            // Also verify `pool.shutdown()` itself preserves an accepted `ctx.notify(A)`.
+            let ent = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move ent)
+            let gt = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gt)
+            let (ra, pr) = Reply.pair<u64>()
+            match move pa2.tell(.NotifyReplyAndHold { notify_reply: move ra, entered: ent.share(), gate: gt.share() }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            assert (Shared.with(ent) { f => f.wait_timeout(5_000_000_000) })
+            pool.shutdown()
+            Shared.with(gt) { f => f.notify_all() }
+            assert (try Pending.wait_within(move pr, std.time.seconds(5))) is .Ok
+            t.join_ok()
+        }
+        pa.release()
+        pa2.release()
+
+        // 3. Arbiter.Live
+        let ready = std.sync.Channel.new<(Arbiter.Handle, Address<RemMsg>)>(1)
+        scope {
+            let t = fork {
+                match move try Arbiter.open<RemActor, RemMsg>(Arbiter.Config { mailbox: cfg }) {
+                    .Ok(pair) => {
+                        let (h, live) = move pair
+                        match move live.spawn(rem_actor_new()) {
+                            .Ok(la) => {
+                                match move ready.send((h.share(), move la)) {
+                                    .Ok(_) => {}
+                                    .Err(e) => match move e {
+                                        .Full { item } | .Closed { item } => { let (hh, aa) = move item; hh.release(); aa.release(); h.shutdown() }
+                                    }
+                                }
+                                h.release()
+                                let _ = live.serve()
+                            }
+                            .Err(e) => {
+                                let SpawnError { state, .. } = move e
+                                Actor.stopped(move state, .Shutdown)
+                                h.shutdown(); h.release(); ready.close(); let _ = live.serve()
+                            }
+                        }
+                    }
+                    .Err(_) => ready.close()
+                }
+            }
+            match move try ready.recv() {
+                .Ok(pair) => {
+                    let (h, la) = move pair
+                    assert_drop_oldest_notify_evict(la)
+                    assert_drop_oldest_notify_shutdown(la)
+                    la.release()
+                    h.shutdown()
+                    h.release()
+                }
+                .Err(_) => assert false
+            }
+            t.join_ok()
+        }
+        let rem = std.sync.Channel.into_vec(move ready)
+        for (h, a) in move rem { a.release(); h.release() }
+    }
+}
+
+@derive(Copy, Default)
+priv struct FailWorkerOne {}
+
+impl SyncActor<u64> for FailWorkerOne {
+    fn started(mut _s: Self, mut ctx: SyncContext) -> Outcome {
+        if ctx.worker_index() == 1 {
+            .Fail("w1-boom")
+        } else {
+            .Continue
+        }
+    }
+    fn handle(mut _s: Self, move _m: u64, mut _ctx: SyncContext) -> Outcome { .Continue }
+    fn stopped(move _s: Self, _r: ExitReason) {}
+}
+
+@derive(Copy, Default)
+priv struct StopSyncNow {}
+
+impl SyncActor<u64> for StopSyncNow {
+    fn started(mut _s: Self, mut _ctx: SyncContext) -> Outcome { .Stop }
+    fn handle(mut _s: Self, move _m: u64, mut _ctx: SyncContext) -> Outcome { .Stop }
+    fn stopped(move _s: Self, _r: ExitReason) {}
+}
+
+test "sync_arbiter polls ctrl under saturation, preserves WAKE_MULTI, records LinkedExit, and caps workers" {
+    // P1 #3a: genuinely registered sibling's `.Wake` is re-queued while `.DropMonitor` behind it is
+    // processed, preserving exact `WAKE_MULTI` credit equality.
+    let (a1, s1) = SyncArbiter.open<u64>(SyncArbiter.Config {
+        workers: 2,
+        mailbox: MailboxConfig { capacity: .None },
+        disconnect: .KeepAlive,
+    })?
+    defer s1.close()
+    defer a1.release()
+    let wl_sib = sync_worker_local_new(s1)
+    cell_multi_park_begin(s1.cell)
+    wl_sib.registered = true
+    // First `tell` decrements `sched: 1 -> 0` and pushes `wl_sib`'s real `.Wake` into `s1.ctrl`.
+    for i in 0u64..200u64 { assert a1.tell(i) is .Ok }
+    assert (Shared.with(s1.cell.core) { c => c.sched.load(.SeqCst) }) == 0
+    assert s1.ctrl.len() == 1
+    let (wa, wib) = open<u64>()?; defer wib.close(); defer wa.release()
+    let wc = wa.cell(); defer wc.release()
+    let mid = Cell.monitor(wc, s1.cell)
+    assert cell_rel_counts(s1.cell).1 == 1
+    assert s1.ctrl.try_send(ctrl_signal(s1.cell.id(), .DropMonitor { id: mid })) is .Ok
+    let wl = sync_worker_local_new(s1)
+    assert sync_worker_next(s1, mut wl) == .Ok(0)
+    assert cell_rel_counts(s1.cell).1 == 0
+    // Sibling's `.Wake` was preserved in `s1.ctrl` and reconciles `wl_sib.registered`.
+    assert s1.ctrl.len() == 1
+    assert sync_poll_ctrl(s1, mut wl_sib) is .None
+    assert !wl_sib.registered && s1.ctrl.len() == 0
+    assert (Shared.with(s1.cell.core) { c => c.sched.load(.SeqCst) }) == 0
+
+    // Normal worker retirement while `registered == true` reconciles credit via `orphan_wakes`
+    // when a producer is mid-notify (and absorbs the late `.Wake` in `sync_poll_ctrl`).
+    let wl_ret = sync_worker_local_new(s1)
+    wl_ret.registered = true
+    assert sync_worker_retire(s1, mut wl_ret) is .None
+    assert !wl_ret.registered && s1.orphan_wakes.load(.SeqCst) == 1
+    assert s1.ctrl.try_send(.Wake { target: s1.cell.id() }) is .Ok
+    assert sync_poll_ctrl(s1, mut wl) is .None
+    assert s1.orphan_wakes.load(.SeqCst) == 0 && s1.ctrl.len() == 0
+    // When the `.Wake` is already in `ctrl`, `sync_worker_retire` drains it directly.
+    let wl_ret2 = sync_worker_local_new(s1)
+    wl_ret2.registered = true
+    assert s1.ctrl.try_send(.Wake { target: s1.cell.id() }) is .Ok
+    assert sync_worker_retire(s1, mut wl_ret2) is .None
+    assert !wl_ret2.registered && s1.orphan_wakes.load(.SeqCst) == 0 && s1.ctrl.len() == 0
+
+    // P1 #3b: `.Stop` is observed within `INBOX_CTRL_INTERVAL` items even while `user` is non-empty.
+    a1.stop()
+    let saw_drain = false
+    for _ in 0..70 {
+        let _ = sync_worker_next(s1, mut wl)
+        if s1.phase.load(.Acquire) == SYNC_DRAINING { saw_drain = true; break }
+    }
+    assert saw_drain
+    assert a1.is_closed()
+    sync_worker_flush_idle(s1, mut wl)
+
+    // P1 #3c & P1 #5a: abnormal `.PeerExit` interrupts saturated queue and records `.LinkedExit`
+    // so a sibling exiting last with `.Killed` still finishes `sa.cell` with `.LinkedExit`.
+    let (a2, s2) = SyncArbiter.open<u64>(SyncArbiter.Config {
+        workers: 2,
+        mailbox: MailboxConfig { capacity: .None },
+        disconnect: .KeepAlive,
+    })?
+    defer s2.close()
+    defer a2.release()
+    for i in 0u64..200u64 { assert a2.tell(i) is .Ok }
+    let wl2 = sync_worker_local_new(s2)
+    assert sync_worker_next(s2, mut wl2) == .Ok(0)
+    let dead_peer = next_global_id()
+    assert s2.ctrl.try_send(ctrl_signal(s2.cell.id(), .PeerExit {
+        from: dead_peer, token: 0, reason: .Failed { message: "peer-boom" },
+    })) is .Ok
+    let got_linked = false
+    for _ in 0..70 {
+        match sync_worker_next(s2, mut wl2) {
+            .Err(r) => { assert r is .LinkedExit; got_linked = true; break }
+            .Ok(_) => {}
+        }
+    }
+    assert got_linked
+    assert sync_worker_enter(s2) == .Some(0)
+    assert sync_worker_enter(s2) == .Some(1)
+    assert !sync_worker_leave(s2)
+    assert sync_worker_leave(s2)
+    sync_finish_last_worker(s2, .Killed)
+    assert s2.cell.exit_reason() is .Some(.LinkedExit)
+
+    // P1 #5b: `run_default` returns the recorded root cause even when worker 0 returns `.Killed`.
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        let (a3, s3) = SyncArbiter.open<u64>(SyncArbiter.Config { workers: 2, disconnect: .KeepAlive })?
+        defer s3.close()
+        defer a3.release()
+        let r3 = SyncArbiter.run_default<FailWorkerOne, u64>(s3)
+        assert r3 == .Failed { message: "w1-boom" }
+        assert s3.cell.exit_reason() == .Some(.Failed { message: "w1-boom" })
+    }
+
+    // P2: manual `run_worker` enforces `sa.workers` while configured workers are still active.
+    let (a4, s4) = SyncArbiter.open<u64>(SyncArbiter.Config { workers: 2, disconnect: .KeepAlive })?
+    defer s4.close()
+    defer a4.release()
+    assert a4.tell(42) is .Ok
+    assert sync_worker_enter(s4) == .Some(0)
+    assert sync_worker_enter(s4) == .Some(1)
+    assert sync_worker_enter(s4) is .None
+    let extra_ran = false
+    let extra_stopped = false
+    let _ = SyncArbiter.run_worker_with(
+        s4,
+        0u64,
+        { mut _st, move _m, mut _ctx => extra_ran = true; .Continue },
+        { move _st, _r => extra_stopped = true },
+    )
+    assert !extra_ran && extra_stopped
+    assert a4.queued() == 1 && s4.cell.is_alive()
+    // Overlapping `run_default` must NOT drain `user`, close `ctrl`, or finish `cell` while
+    // admitted manual workers are still running.
+    provide { std.tasks.Tasks.Live } {
+        let _ = SyncArbiter.run_default<FailWorkerOne, u64>(s4)
+    }
+    assert s4.cell.is_alive() && !s4.ctrl.is_closed() && a4.queued() == 1
+    assert !sync_worker_leave(s4)
+    assert sync_worker_leave(s4)
+    sync_finish_last_worker(s4, .Normal)
+    assert s4.cell.exit_reason() == .Some(.Normal)
+
+    // Partial overlap: 1 manual worker active, `run_default` fills slot 1 and stops immediately;
+    // `s5` stays alive until manual worker 0 exits.
+    let (a5, s5) = SyncArbiter.open<u64>(SyncArbiter.Config { workers: 2, disconnect: .KeepAlive })?
+    defer s5.close()
+    defer a5.release()
+    assert a5.tell(77) is .Ok
+    assert sync_worker_enter(s5) == .Some(0)
+    provide { std.tasks.Tasks.Live } {
+        let _ = SyncArbiter.run_default<StopSyncNow, u64>(s5)
+    }
+    assert s5.cell.is_alive() && !s5.ctrl.is_closed() && a5.queued() == 1
+    assert sync_worker_leave(s5)
+    sync_finish_last_worker(s5, .Normal)
+    assert s5.cell.exit_reason() == .Some(.Normal)
+}
+
+priv struct ReleaseOnNowState {
+    priv calls: u64,
+    priv release_at: u64,
+    priv readings: Vec<u64>,
+    priv target: Option<Cell>,
+}
+
+priv layer ReleaseOnNowClock(state: Shared<Mutex<ReleaseOnNowState>>): std.sys.Clock {
+    fn now() -> u64 {
+        let (val, rel) = Shared.with_mutex(state) { st =>
+            let c = st.calls
+            st.calls += 1
+            let v = if c < st.readings.len() { st.readings[c] } else { 60_000_000_000 }
+            let r: Option<Cell> = if c == st.release_at { std.mem.take(mut st.target) } else { .None }
+            (v, move r)
+        }
+        match move rel {
+            .Some(cell) => { cell_release_slots(cell, 1); Cell.release(move cell) }
+            .None => {}
+        }
+        val
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_ts: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "cell shared ask/reserve deadline, link symmetry, and non-blocking watch on full bounded sink" {
+    // P2: `cell_reserve_within_ns` and `Address.ask` subtract initial admission and waiter
+    // registration time from one shared deadline (no 60 s sleep when clock jumps past budget).
+    let clk_st = Shared.new_mutex(StepClockState { now_ns: 0, step_ns: 100_000_000_000 })
+    defer Shared.release_mutex(move clk_st)
+    provide { StepClock(clk_st) } {
+        let (addr, ib) = open<RemMsg>(MailboxConfig { capacity: .Some(1), overflow: .Reject }, .KeepAlive)?
+        defer ib.close()
+        defer addr.release()
+        let cell = addr.cell(); defer cell.release()
+        // Empty mailbox: `start_ns = 0`, post-admit `now = 100 s >= 60 s` -> `left_ns = 0` -> instant Timeout.
+        let r_fast = try addr.ask<RemMsg, u64>(std.time.seconds(60), { move r => .Ping(move r) })
+        assert r_fast == .Err(.Timeout)
+        // Full mailbox: `start_ns = 0`, post-spin `now = 100 s >= 60 s` -> instant Timeout, 0 waiters left.
+        Shared.with_mutex(clk_st) { s => s.now_ns = 0; s.step_ns = 100_000_000_000 }
+        let r_full = try addr.ask<RemMsg, u64>(std.time.seconds(60), { move r => .Ping(move r) })
+        assert r_full == .Err(.Timeout)
+        assert cell_waiter_count(cell) == 0
+        // Expire specifically between spin check (now = 30 s) and post-registration (now = 60 s).
+        Shared.with_mutex(clk_st) { s => s.now_ns = 30_000_000_000; s.step_ns = 30_000_000_000 }
+        assert cell_reserve_within_ns(cell, 0, 60_000_000_000) is .Timeout
+        assert cell_waiter_count(cell) == 0
+    }
+
+    // Immediate reservation inside `core.links` after the deadline expires while contending must
+    // return the reserved slot and report `.Timeout` (never admitting past `budget_ns`).
+    let (ai, ibi) = open<u64>(MailboxConfig { capacity: .Some(1), overflow: .Reject }, .KeepAlive)?
+    defer ibi.close()
+    defer ai.release()
+    let ci = ai.cell(); defer ci.release()
+    assert ai.tell(1) is .Ok
+    let r_st = Shared.new_mutex(ReleaseOnNowState {
+        calls: 0, release_at: 0, readings: [10_000_000_000, 60_000_000_000], target: .Some(ci.share()),
+    })
+    provide { ReleaseOnNowClock(r_st) } {
+        assert cell_reserve_within_ns(ci, 0, 60_000_000_000) is .Timeout
+    }
+    Shared.release_mutex_with(move r_st) { move s =>
+        let ReleaseOnNowState { target, .. } = move s
+        match move target { .Some(c) => Cell.release(move c), .None => {} }
+    }
+    assert ci.queued() == 0 && cell_waiter_count(ci) == 0
+
+    // Fast-path reservation when the shared deadline has already elapsed returns the slot.
+    Shared.with_mutex(clk_st) { s => s.now_ns = 60_000_000_000; s.step_ns = 0 }
+    provide { StepClock(clk_st) } {
+        assert cell_reserve_within_ns(ci, 0, 60_000_000_000) is .Timeout
+    }
+    assert ci.queued() == 0
+
+    // Late grant after `wait_ns` is computed (`woken == true` with `WAIT_GRANTED`, clock now at
+    // deadline) returns the granted slot and reports `.Timeout`.
+    cell_add_queued(ci, 1)
+    let r_late = Shared.new_mutex(ReleaseOnNowState {
+        calls: 0, release_at: 1, readings: [10_000_000_000, 50_000_000_000, 60_000_000_000], target: .Some(ci.share()),
+    })
+    provide { ReleaseOnNowClock(r_late) } {
+        assert cell_reserve_within_ns(ci, 0, 60_000_000_000) is .Timeout
+    }
+    Shared.release_mutex_with(move r_late) { move s =>
+        let ReleaseOnNowState { target, .. } = move s
+        match move target { .Some(c) => Cell.release(move c), .None => {} }
+    }
+    assert ci.queued() == 0 && cell_waiter_count(ci) == 0
+    // Restore `queued` for the 1 item still inside `ibi` so `ibi.close()` stays balanced.
+    cell_add_queued(ci, 1)
+
+    // P2: `Cell.watch` on a full bounded sink never blocks `cell_finish` or immediate watch.
+    let (aw, ibw) = open<u64>()?
+    let bch = std.sync.Channel.new<ExitNotice>(1)
+    let cw = aw.cell()
+    assert bch.try_send(ExitNotice { actor: cw.id(), reason: .Normal }) is .Ok
+    let _ = cw.watch(bch.sink())
+    aw.release()
+    ibw.close()
+    let _ = cw.watch(bch.sink())
+    assert !cw.is_alive()
+    cw.release()
+    std.sync.Channel.release(move bch)
+
+    // P1 #7 (live stress, paired with exhaustive `verify_tests.blood` `MintBeforeLock` proof):
+    // concurrent L1 / L2 / U never leaves a half-link.
+    provide { std.tasks.Tasks.Live } {
+        let (aa, iba) = open<u64>()?; defer iba.close(); defer aa.release()
+        let (ab, ibb) = open<u64>()?; defer ibb.close(); defer ab.release()
+        let ca = aa.cell(); defer ca.release()
+        let cb = ab.cell(); defer cb.release()
+        for _ in 0..100 {
+            scope {
+                let t1 = fork { Cell.link(ca, cb) }
+                let t2 = fork { Cell.link(cb, ca) }
+                let t3 = fork { Cell.unlink(ca, cb) }
+                t1.join_ok(); t2.join_ok(); t3.join_ok()
+            }
+            let ta = Shared.with(ca.core) { c => c.links.with { sl => if sl.len() == 0 { Option<u64>.None } else { cell_links_find_peer_token(sl[0], cb.id()) } } }
+            let tb = Shared.with(cb.core) { c => c.links.with { sl => if sl.len() == 0 { Option<u64>.None } else { cell_links_find_peer_token(sl[0], ca.id()) } } }
+            assert ta == tb
+        }
+    }
+}
+
+test "pool spawn-vs-shutdown, spawn_with_address staging/order, timers, demonitor, runnext, fairness, and reap" {
+    provide { std.tasks.Tasks.Live, std.sys.Clock.Live } {
+        // P0 #1: concurrent `spawn` vs `shutdown` never strands an accepted actor.
+        for _ in 0..20 {
+            let p = Pool.new<RemActor, RemMsg>(Pool.Config { workers: 2, shards: 4 })?
+            let accepted = Shared.new_atomic<u64>(0)
+            scope {
+                let tw = fork { p.run() }
+                let ts = fork {
+                    for _ in 0..32 {
+                        match move p.spawn_id(rem_actor_new()) {
+                            .Ok(_) => { let _ = Shared.with(accepted) { a => a.fetch_add(1, .Relaxed) } }
+                            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown) }
+                        }
+                    }
+                }
+                p.shutdown()
+                ts.join_ok()
+                tw.join_ok()
+            }
+            let st = p.stats()
+            assert st.stopped == (Shared.with(accepted) { a => a.load(.SeqCst) })
+            assert p.len() == 0
+            Shared.release_atomic(move accepted)
+            p.release()
+        }
+
+        // P0 #1 deterministic check: `pool_close_ready_if_drained` refuses to close while `live > 0`.
+        let pd = Pool.new<RemActor, RemMsg>(Pool.Config { workers: 1, shards: 1 })?
+        let pd_id = match move pd.spawn_id(rem_actor_new()) {
+            .Ok(i) => i
+            .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); pd.release(); fail Error.Closed }
+        }
+        let _ = pd_id
+        Shared.with(pd.core) { core =>
+            core.phase.value.store(POOL_DRAINING, .SeqCst)
+            pool_close_ready_if_drained(core)
+            assert !core.ready[0].is_closed()
+        }
+        pd.run_worker()
+        assert pd.len() == 0
+        Shared.with(pd.core) { core => assert core.ready[0].is_closed() }
+        pd.release()
+
+        // P1 #13a: `spawn_with_address` preserves `self_addr.stop()` even after a running worker
+        // already popped the signal from `overflow` during `build`.
+        let ps = Pool.new<RemActor, RemMsg>(Pool.Config { workers: 1, shards: 2 })?
+        defer ps.release()
+        scope {
+            let tw = fork { ps.run() }
+            let addr_res = try ps.spawn_with_address({ move self_addr =>
+                let sid = self_addr.id()
+                self_addr.stop()
+                // Wait until the worker has actually delivered `.Stop` into `sh.staging`.
+                let staged_ok = false
+                for _ in 0..5000 {
+                    if pool_staged_len(ps, sid) >= 1 { staged_ok = true; break }
+                    let wf = std.sync.WaitFlag.new()
+                    let _ = wf.wait_timeout(1_000_000)
+                    std.sync.WaitFlag.close(move wf)
+                }
+                assert staged_ok
+                self_addr.release()
+                rem_actor_new()
+            })
+            match move addr_res {
+                .Ok(addr) => {
+                    assert (try addr.wait_within(std.time.seconds(5))) == .Ok(.Normal)
+                    addr.release()
+                }
+                .Err(_) => assert false
+            }
+            ps.shutdown()
+            tw.join_ok()
+        }
+
+        // P1 #13b: concurrent `shutdown` in `build` runs `Actor.stopped` BEFORE `cell_finish`.
+        let pr = Pool.new<RemActor, RemMsg>(Pool.Config { workers: 1, shards: 1 })?
+        defer pr.release()
+        let alive_flag = Shared.new_atomic<u8>(0); defer Shared.release_atomic(move alive_flag)
+        let saved_c: Option<Cell> = .None
+        let res = try pr.spawn_with_address({ move self_addr =>
+            let c = self_addr.cell()
+            let prev = std.mem.replace(mut saved_c, .Some(c.share()))
+            match move prev { .Some(x) => x.release(), .None => {} }
+            self_addr.release()
+            pr.shutdown()
+            RemActor {
+                spins: 0, downs: 0, t1: .None, t2: .None, demonitor_on_start: .None,
+                alive_in_stopped: .Some((move c, alive_flag.share())),
+            }
+        })
+        match move res { .Ok(a) => { a.release(); assert false }, .Err(e) => assert e == .Closed }
+        assert (Shared.with(alive_flag) { a => a.load(.Acquire) }) == 1u8
+        match move saved_c {
+            .Some(c) => { assert !c.is_alive() && c.exit_reason() == .Some(.Shutdown); c.release() }
+            .None => assert false
+        }
+
+        // P1 #6, P1 #10, P1 #12, P1 #17 (Pool):
+        let pt = Pool.new<RemActor, RemMsg>(Pool.Config { workers: 2, shards: 2, throughput: 8 })?
+        defer pt.release()
+        scope {
+            let tw = fork { pt.run() }
+            // P1 #6: cancel_timer + terminate removes both timers from shared `core.timers`.
+            let ac = match move pt.spawn(rem_actor_new()) { .Ok(x) => x, .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); pt.shutdown(); tw.join_ok(); fail Error.Closed } }
+            let (rc, pc) = Reply.pair<u64>()
+            let (ra, pa) = Reply.pair<()>()
+            match move ac.tell(.ArmBoth { reply: move rc, armed: move ra }) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+            assert (try Pending.wait_within(move pa, std.time.seconds(5))) == .Ok(())
+            // Wait for turn 1 to finish committing `timer_ops` to `core.timers`.
+            for _ in 0..5000 {
+                if (Shared.with(pt.core) { c => c.has_timer.load(.Acquire) }) { break }
+                let wf = std.sync.WaitFlag.new(); let _ = wf.wait_timeout(1_000_000); std.sync.WaitFlag.close(move wf)
+            }
+            assert (Shared.with(pt.core) { c => c.has_timer.load(.Acquire) })
+            match move ac.tell(.CancelBothAndDie) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+            assert (try ac.wait_within(std.time.seconds(5))) == .Ok(.Killed)
+            assert !(Shared.with(pt.core) { c => c.has_timer.load(.Acquire) })
+            assert (try Pending.wait_within(move pc, std.time.seconds(5))) == .Err(.NoReply)
+            ac.release()
+
+            // P1 #10: fired `OnceMessage` retires its ID from `frame.timers` (idle & running).
+            let ao = match move pt.spawn(rem_actor_new()) { .Ok(x) => x, .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); pt.shutdown(); tw.join_ok(); fail Error.Closed } }
+            for _ in 0..10 {
+                let (ro, po) = Reply.pair<u64>()
+                match move ao.tell(.ArmOnce { delay_ns: 0, reply: move ro }) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+                assert (try Pending.wait_within(move po, std.time.seconds(5))) is .Ok
+            }
+            let cleared = false
+            for _ in 0..5000 {
+                if pool_frame_timer_len(pt, ao.id()) == .Some(0) { cleared = true; break }
+                let wf = std.sync.WaitFlag.new(); let _ = wf.wait_timeout(1_000_000); std.sync.WaitFlag.close(move wf)
+            }
+            assert cleared
+            ao.release()
+
+            // P1 #10 + P1 #17 (Pool): genuinely armed `OnceMessage` fired while `af` is `.Running`
+            // with a full `capacity = 1` (`Reject`) mailbox records `.Full` before declining AND
+            // retires its ID from `af.frame.timers` once `af` runs its next turn.
+            let af = match move pt.spawn(rem_actor_new(), .Some(MailboxConfig { capacity: .Some(1), overflow: .Reject })) {
+                .Ok(x) => x
+                .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); pt.shutdown(); tw.join_ok(); fail Error.Closed }
+            }
+            let (rf, pf) = Reply.pair<u64>()
+            match move af.tell(.ArmOnce { delay_ns: 60_000_000_000, reply: move rf }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            let armed_ok = false
+            for _ in 0..5000 {
+                let has_t = Shared.with(pt.core) { c => c.has_timer.load(.Acquire) }
+                if has_t && pool_frame_timer_len(pt, af.id()) == .Some(1) { armed_ok = true; break }
+                let wf = std.sync.WaitFlag.new(); let _ = wf.wait_timeout(1_000_000); std.sync.WaitFlag.close(move wf)
+            }
+            assert armed_ok
+            let ent = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move ent)
+            let gt = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move gt)
+            match move af.tell(.Hold { entered: ent.share(), gate: gt.share() }) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+            assert (Shared.with(ent) { f => f.wait_timeout(5_000_000_000) })
+            match move af.tell(.Val(1)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+            assert af.queued() == 1
+            Shared.with(pt.core) { core => pool_fire_timers(core, std.u64.MAX) }
+            assert af.queued() == 1
+            assert (try Pending.wait_within(move pf, std.time.seconds(5))) == .Err(.NoReply)
+            let dls = pt.dead_letters()
+            let saw_full = false
+            for dl in dls { if dl.target == af.id() && dl.reason == .Full { saw_full = true } }
+            assert saw_full
+            Shared.with(gt) { f => f.notify_all() }
+            let af_cleared = false
+            for _ in 0..5000 {
+                if pool_frame_timer_len(pt, af.id()) == .Some(0) { af_cleared = true; break }
+                let wf = std.sync.WaitFlag.new(); let _ = wf.wait_timeout(1_000_000); std.sync.WaitFlag.close(move wf)
+            }
+            assert af_cleared
+            af.release()
+
+            // P1 #12 (Pool): `demonitor_local` in `Started` suppresses already-queued `Down` in same turn.
+            let dt_id = next_global_id()
+            let mid = monitor_id_from_nz(next_global_nonzero())
+            let adm_res = try pt.spawn_with_address({ move self_addr =>
+                let sid = self_addr.id()
+                let sc = self_addr.cell()
+                cell_monitor_dead(sc, dt_id, mid, .Normal)
+                let staged_ok = false
+                for _ in 0..5000 {
+                    if pool_staged_len(pt, sid) >= 1 { staged_ok = true; break }
+                    let wf = std.sync.WaitFlag.new(); let _ = wf.wait_timeout(1_000_000); std.sync.WaitFlag.close(move wf)
+                }
+                assert staged_ok
+                sc.release()
+                self_addr.release()
+                let st = rem_actor_new()
+                st.demonitor_on_start = .Some((dt_id, mid))
+                move st
+            })
+            match move adm_res {
+                .Ok(adm) => {
+                    assert (try adm.ask<RemMsg, u64>(std.time.seconds(5), { move r => .GetDowns(move r) })) == .Ok(0)
+                    adm.release()
+                }
+                .Err(_) => assert false
+            }
+
+            pt.shutdown()
+            tw.join_ok()
+        }
+
+        // P1 #14: stopping actor A's `tell_local(B)` must NOT check out B via `runnext` before A's `on_stop`.
+        let prn = Pool.new<u64, RemMsg>(Pool.Config { workers: 2, shards: 2 })?
+        let b_ran = Shared.new(std.sync.WaitFlag.new()); defer Shared.release(move b_ran)
+        let a_ok = Shared.new_atomic<u8>(0); defer Shared.release_atomic(move a_ok)
+        let .Ok(id_b) = prn.spawn_id(2u64) else { Pool.release_with(move prn) { move _s, _r => {} }; fail Error.Closed }
+        let .Ok(id_a) = prn.spawn_id(1u64) else { Pool.release_with(move prn) { move _s, _r => {} }; fail Error.Closed }
+        scope {
+            let tw = fork {
+                let _ = std.tasks.run_workers<()>(2) { _i =>
+                    prn.run_worker_with(
+                        { mut st, move ev, mut ctx => match move ev {
+                            .Message(m) => match move m {
+                                .SendAndStop { target } => {
+                                    ctx.tell_local(target, .Val(99))
+                                    ctx.terminate()
+                                    .Continue
+                                }
+                                .Val(_) => {
+                                    if st == 2 { Shared.with(b_ran) { f => f.notify_all() } }
+                                    .Continue
+                                }
+                                other => { Message.decline(move other); .Continue }
+                            }
+                            .Started | .Restarting | .Signal => .Continue
+                            .Stopping => .Stop
+                        } },
+                        { move st, _r =>
+                            if st == 1 {
+                                let ok = Shared.with(b_ran) { f => f.wait_timeout(5_000_000_000) }
+                                Shared.with(a_ok) { x => x.store(if ok { 1u8 } else { 2u8 }, .Release) }
+                            }
+                        },
+                    )
+                }
+            }
+            assert wait_until_parked(prn, 3)
+            match move prn.tell(id_a, .SendAndStop { target: id_b }) {
+                .Ok(_) => {}
+                .Err(e) => { Message.decline(e.into_inner()); assert false }
+            }
+            assert (Shared.with(b_ran) { f => f.wait_timeout(5_000_000_000) })
+            prn.shutdown()
+            tw.join_ok()
+        }
+        assert (Shared.with(a_ok) { x => x.load(.Acquire) }) == 1u8
+        Pool.release_with(move prn) { move _s, _r => {} }
+
+        // P1 #15: `pool_try_pop_any` rotates across siblings and 1 active worker on `workers: 3`
+        // never starves sibling queues behind a spinning home-queue actor.
+        let pf = Pool.new<RemActor, RemMsg>(Pool.Config { workers: 3, shards: 3, throughput: 4 })?
+        defer pf.release()
+        let q0 = next_global_id(); let q1 = next_global_id(); let q2 = next_global_id()
+        Shared.with(pf.core) { core =>
+            assert core.ready[0].try_send(.Wake { target: q0 }) is .Ok
+            assert core.ready[1].try_send(.Wake { target: q1 }) is .Ok
+            assert core.ready[1].try_send(.Wake { target: q1 }) is .Ok
+            assert core.ready[2].try_send(.Wake { target: q2 }) is .Ok
+            let sc: u64 = 0
+            let (e1, _, s1) = pool_try_pop_any(core, 0, false, mut sc, true)
+            assert s1 && (match e1 { .Some(.Wake { target }) => target == q1, _ => false })
+            let (e2, _, s2) = pool_try_pop_any(core, 0, false, mut sc, true)
+            assert s2 && (match e2 { .Some(.Wake { target }) => target == q2, _ => false })
+            // Drain leftovers.
+            let _ = core.ready[0].try_recv()
+            let _ = core.ready[1].try_recv()
+        }
+        let h0: Option<Address<RemMsg>> = .None
+        let h1: Option<Address<RemMsg>> = .None
+        let h2: Option<Address<RemMsg>> = .None
+        for _ in 0..24 {
+            if h0 is .Some && h1 is .Some && h2 is .Some { break }
+            let cand = match move pf.spawn(rem_actor_new()) { .Ok(x) => x, .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); break } }
+            let hm = cand.id().raw() % 3
+            if hm == 0 && h0 is .None {
+                let prev = std.mem.replace(mut h0, .Some(move cand)); match move prev { .Some(x) => x.release(), .None => {} }
+            } else if hm == 1 && h1 is .None {
+                let prev = std.mem.replace(mut h1, .Some(move cand)); match move prev { .Some(x) => x.release(), .None => {} }
+            } else if hm == 2 && h2 is .None {
+                let prev = std.mem.replace(mut h2, .Some(move cand)); match move prev { .Some(x) => x.release(), .None => {} }
+            } else {
+                cand.release()
+            }
+        }
+        scope {
+            let tw = fork { pf.run_worker() } // Only 1 active worker for 3 configured queues!
+            if h0 is .Some(a0) {
+                match move a0.tell(.Spin) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+                // Confirm `a0` is actively spinning on home queue 0 before probing siblings 1 and 2.
+                let p0 = try a0.ask<RemMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })
+                assert p0 is .Ok(v) && v >= 1
+            }
+            if h1 is .Some(a1) {
+                assert (try a1.ask<RemMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })) is .Ok
+            }
+            if h2 is .Some(a2) {
+                assert (try a2.ask<RemMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })) is .Ok
+            }
+            if h0 is .Some(a0) {
+                // Also verifies P1 #1 parity on Pool: self-notify doesn't starve external `ask`.
+                assert (try a0.ask<RemMsg, u64>(std.time.seconds(5), { move r => .Ping(move r) })) is .Ok
+            }
+            pf.shutdown()
+            tw.join_ok()
+        }
+        assert h0 is .Some && h1 is .Some && h2 is .Some
+        match move h0 { .Some(x) => x.release(), .None => {} }
+        match move h1 { .Some(x) => x.release(), .None => {} }
+        match move h2 { .Some(x) => x.release(), .None => {} }
+
+        // P2: batched reap attributes dead letters to each owning actor, not all to `first_id`.
+        let pbatch = Pool.new<RemActor, RemMsg>(Pool.Config { workers: 1, shards: 1, dead_letter_capacity: 16 })?
+        let ba = match move pbatch.spawn_id(rem_actor_new()) { .Ok(i) => i, .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); pbatch.release(); fail Error.Closed } }
+        let bb = match move pbatch.spawn_id(rem_actor_new()) { .Ok(i) => i, .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); pbatch.release(); fail Error.Closed } }
+        let bc = match move pbatch.spawn_id(rem_actor_new()) { .Ok(i) => i, .Err(e) => { let SpawnError { state, .. } = move e; Actor.stopped(move state, .Shutdown); pbatch.release(); fail Error.Closed } }
+        match move pbatch.tell(ba, .Val(1)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+        match move pbatch.tell(bc, .Val(2)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+        match move pbatch.tell(bc, .Val(3)) { .Ok(_) => {}, .Err(e) => { Message.decline(e.into_inner()); assert false } }
+        pbatch.abort()
+        pbatch.run_worker()
+        let ca_n: u64 = 0; let cb_n: u64 = 0; let cc_n: u64 = 0
+        for dl in pbatch.dead_letters() {
+            if dl.target == ba { ca_n += 1 }
+            if dl.target == bb { cb_n += 1 }
+            if dl.target == bc { cc_n += 1 }
+        }
+        assert ca_n == 1 && cb_n == 0 && cc_n == 2
+        pbatch.release()
+    }
+}
