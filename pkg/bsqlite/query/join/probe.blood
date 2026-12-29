@@ -240,8 +240,15 @@ priv fn clear_packed_tuple(packed_locals: [u32], start: u64, bytes: u64, mut tup
 @derive(Copy)
 priv struct LocalHdrCache {
     priv shape: u64 = 0,
-    priv stypes: [u8; 8] = [0u8; 8],
-    priv offs: [u16; 8] = [0u16; 8],
+    priv hdr: ShortHdr8 = ShortHdr8 {},
+}
+
+/// Parses `need` (`<= 8`) 1-byte serial fields via `parse_short_hdr8`, clearing
+/// `c.shape` on entry so failed or uncacheable parses never reuse stale slots.
+@inline(always)
+priv fn LocalHdrCache.parse(mut c: LocalHdrCache, payload: [u8], need: u64) -> bool {
+    c.shape = 0
+    parse_short_hdr8(payload, 0, payload.len, need, mut c.hdr) && c.hdr.fcount.to_u64() == need
 }
 
 @inline(always) @overflow(wrap)
@@ -253,28 +260,8 @@ priv fn load_local_fast_rowid_only(rowid: i64, sscan: SourceScan, start: u64, mu
     true
 }
 
-@inline(always) @overflow(wrap)
-priv fn parse_local_fast_hdr(payload: [u8], need: u64, mut hdr: LocalHdrCache) -> bool {
-    if payload.len == 0 { return false }
-    let hb: u8 = payload[0]
-    if hb == 0u8 || hb >= 0x80u8 { return false }
-    let hlen: u64 = hb.to_u64()
-    if payload.len > 65535 || hlen > payload.len || hlen <= need { return false }
-    let body: u64 = hlen
-    for k in 0..need {
-        let st: u8 = payload[1 + k]
-        if st >= 0x80u8 || st == 10u8 || st == 11u8 { return false }
-        let w: u64 = serial_width_1b(st)
-        if w > payload.len - body { return false }
-        hdr.stypes[k] = st
-        hdr.offs[k] = body.to_u16()
-        body += w
-    }
-    1 + need != hlen || body == payload.len
-}
-
-@inline(always) @overflow(wrap)
-priv fn decode_local_fast_fields(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, hdr: LocalHdrCache, mut tuple: Tuple) fails { Error } {
+@inline @overflow(wrap)
+priv fn decode_local_fast_fields(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, hdr: ShortHdr8, mut tuple: Tuple) fails { Error } {
     if sscan.has_rowid && sscan.need_rowid { tuple.values[start] = Val.Int(rowid) }
     let wide: bool = payload.len >= 8
     for i in 0..sscan.fast_count.to_u64() {
@@ -313,28 +300,25 @@ priv fn decode_local_fast_fields(payload: [u8], rowid: i64, sscan: SourceScan, s
 priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, mut tuple: Tuple) -> bool fails { Error } {
     let need: u64 = sscan.fast_need.to_u64()
     if need == 0 { return load_local_fast_rowid_only(rowid, sscan, start, mut tuple) }
-    let hdr: LocalHdrCache = LocalHdrCache {}
-    if !parse_local_fast_hdr(payload, need, mut hdr) { return false }
+    let hdr: ShortHdr8 = ShortHdr8 {}
+    if !parse_short_hdr8(payload, 0, payload.len, need, mut hdr) || hdr.fcount.to_u64() != need { return false }
     decode_local_fast_fields(payload, rowid, sscan, start, hdr, mut tuple)?
     true
 }
 
 /// `load_local_fast` reusing `cache` across consecutive rows of the same
-/// `SourceScan` when `short_shape` matches. Invalidates `cache.shape` on a
-/// failed header parse so partially written slots are never reused.
+/// `SourceScan` when `short_shape` matches. `LocalHdrCache.parse` clears
+/// `cache.shape` on entry so failed or `sig == 0` parses never reuse stale slots.
 @inline @overflow(wrap)
 priv fn load_local_fast_cached(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, mut cache: LocalHdrCache, mut tuple: Tuple) -> bool fails { Error } {
     let need: u64 = sscan.fast_need.to_u64()
     if need == 0 { return load_local_fast_rowid_only(rowid, sscan, start, mut tuple) }
     let sig: u64 = short_shape(payload, 0, payload.len)
     if sig == 0 || sig != cache.shape {
-        if !parse_local_fast_hdr(payload, need, mut cache) {
-            cache.shape = 0
-            return false
-        }
+        if !cache.parse(payload, need) { return false }
         cache.shape = sig
     }
-    decode_local_fast_fields(payload, rowid, sscan, start, cache, mut tuple)?
+    decode_local_fast_fields(payload, rowid, sscan, start, cache.hdr, mut tuple)?
     true
 }
 
@@ -1455,90 +1439,6 @@ priv fn join_try_loaded(mut p: Pager, mut q: Query, t: TableRef, schema: Schema,
         }
     }
     accept
-}
-
-@derive(Copy)
-priv enum JoinAggTerm {
-    CountStar,
-    CountCol(u32),
-    NumCol(u32),
-}
-
-/// Pre-validated ungrouped scalar aggregates (`COUNT`, `SUM`, `AVG`, `TOTAL`)
-/// over direct `tuple.values` columns. The first matched row still runs through
-/// `emit_join_row` so `emit_group` owns group creation, `key_only`, and
-/// `save_sample` when `q.needs_sample` is set.
-@derive(Copy)
-priv struct JoinScalarAgg {
-    priv len: u8,
-    priv needs_inner: bool,
-    priv terms: [JoinAggTerm; 4],
-}
-
-priv fn plan_join_scalar_agg(q: Query, t: TableRef, tuple: Tuple, inner_start: u64, inner_width: u64) -> Option<JoinScalarAgg> {
-    let n: u64 = q.agg_args.len()
-    if !q.has_agg || q.group_by.len() != 0 || q.defer_key_err || n == 0 || n > 4 { return .None }
-    if !(q.filter is .None || tuple.skip_filter) { return .None }
-    if !(t.rowid_alias is .None) { return .None }
-    let terms: [JoinAggTerm; 4] = [.CountStar; 4]
-    let needs_inner: bool = false
-    let inner_end: u64 = inner_start + inner_width
-    for i in 0..n {
-        let spec: AggArg = q.agg_args[i]
-        if spec.distinct || spec.filter is .Some || spec.separator is .Some { return .None }
-        match spec.arg {
-            .None => {
-                if !(spec.func is .Count) { return .None }
-                terms[i] = .CountStar
-            }
-            .Some(ae) => {
-                let is_count: bool = spec.func is .Count
-                if !is_count && !(spec.func is .Sum | .Avg | .Total) { return .None }
-                let .Col(ci) = q.exprs[gs_target(q, ae).raw].kind else { return .None }
-                let cu: u64 = ci.to_u64()
-                if ci == ROWID_COL || is_rowid_col(t, ci) || cu >= t.cols.len || cu >= tuple.values.len() { return .None }
-                if t.cols[ci].is_json_tvf_val { return .None }
-                if cu >= inner_start && cu < inner_end { needs_inner = true }
-                terms[i] = if is_count { .CountCol(ci) } else { .NumCol(ci) }
-            }
-        }
-    }
-    .Some(JoinScalarAgg { len: n.to_u8(), needs_inner, terms })
-}
-
-@inline
-priv fn join_scalar_agg_ready(acc: Acc, agg: JoinScalarAgg) -> bool {
-    acc.buckets.key_only != KEY_ONLY_UNKNOWN &&
-        acc.buckets.groups.len() > 0 &&
-        !acc.buckets.groups[0].missing &&
-        acc.buckets.groups[0].aggs.len() >= agg.len.to_u64()
-}
-
-/// Folds one matched join row into the already-initialized `groups[0].aggs`,
-/// delegating integer overflow, REAL promotion, and text/blob coercion to
-/// `exact_term` and `add_number`.
-@inline
-priv fn fold_join_scalar_agg(q: Query, agg: JoinScalarAgg, tuple: Tuple, mut acc: Acc) {
-    acc.seen += 1
-    for i in 0..agg.len.to_u64() {
-        match agg.terms[i] {
-            .CountStar => { acc.buckets.groups[0].aggs[i].count += 1 }
-            .CountCol(ci) => {
-                if !(tuple.values[ci] is .Null) { acc.buckets.groups[0].aggs[i].count += 1 }
-            }
-            .NumCol(ci) => {
-                let v: Val = tuple.values[ci]
-                if v is .Null { continue }
-                if v is .Int(iv) && exact_term(mut acc.buckets.groups[0].aggs[i], iv) {
-                    acc.buckets.groups[0].aggs[i].count += 1
-                } else {
-                    acc.buckets.groups[0].aggs[i].count += 1
-                    let buf: Buf = Buf { row: tuple.bytes.view_of(), lits: q.lits.view_of(), agg: b"" }
-                    add_number(mut acc.buckets.groups[0].aggs[i], v, buf)
-                }
-            }
-        }
-    }
 }
 
 @inline
