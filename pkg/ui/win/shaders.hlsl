@@ -930,7 +930,7 @@ float3 txb_ct_gamma_cov(float3 a, float ink_lin, float ink_srgb, float bg_srgb, 
 
 float3 txb_ct_coverage(float3 cov, float luminance, uint pol, float gamma) {
     float3 a = saturate(cov);
-    float g = clamp(gamma, 1.0, 2.2);
+    float g = clamp(gamma, 1.0, 3.0);
     float inv_g = 1.0 / g;
     float ink_lin = saturate(luminance);
     float ink_srgb = txb_srgb_encode(ink_lin);
@@ -944,7 +944,11 @@ float3 txb_ct_coverage(float3 cov, float luminance, uint pol, float gamma) {
     );
 }
 
-// draw_pad packs ClearType contrast in bits 0..15 (1000..2200, 0 -> 1400) and BGR order in bit 16.
+// draw_pad packs DirectWrite ClearType blend params (from IDWriteRenderingParams / GetAlphaBlendParams):
+//   bits  0..11: gamma * 1000 (1000..3000, 0 -> 1800)
+//   bits 12..19: enhancedContrast * 64 (0..255)
+//   bits 20..27: clearTypeLevel * 255 (0..255)
+//   bit  28    : BGR subpixel order
 // Paired with SrcBlend=ONE, DestBlend=INV_SRC1_COLOR, SrcBlendAlpha=ZERO, DestBlendAlpha=ONE so
 // opaque dst.a == 1.0 stays strictly 1.0 for bit-exact DirectComposition pass-through.
 GlyphCtFOut glyph_ct_fs(GlyphVOut inp) {
@@ -964,15 +968,31 @@ GlyphCtFOut glyph_ct_fs(GlyphVOut inp) {
         }
     }
     float3 cov = atlas_ct.SampleLevel(atlas_samp, inp.uv, 0.0).rgb;
-    if ((draw_pad & 0x10000u) != 0u) {
+    float ct_level = (float)((draw_pad >> 20u) & 0xFFu) * (1.0 / 255.0);
+    cov = lerp(cov.ggg, cov, ct_level);
+    if ((draw_pad & 0x10000000u) != 0u) {
         cov = cov.bgr;
     }
     if (max(cov.r, max(cov.g, cov.b)) <= 0.002) { discard; }
-    uint contrast = draw_pad & 0xFFFFu;
-    float gamma = (contrast == 0u) ? 1.4 : ((float)contrast * 0.001);
+    uint gamma_milli = draw_pad & 0xFFFu;
+    float gamma = (gamma_milli == 0u) ? 1.8 : ((float)gamma_milli * 0.001);
+    float ec = (float)((draw_pad >> 12u) & 0xFFu) * (1.0 / 64.0);
     float4 lin = inp.color;
     float alpha = max(lin.a, 1e-6);
-    float luminance = saturate(dot(lin.rgb / alpha, float3(0.2126, 0.7152, 0.0722)));
+    float3 straight = saturate(lin.rgb / alpha);
+    // Match DirectWrite's enhanced-contrast curve: full boost for dark/mid foregrounds (sRGB
+    // BT.601 luma <= 0.5), ramping linearly to zero at luma >= 0.75 so light-on-dark stays crisp.
+    if (ec > 0.0) {
+        float3 fg_srgb = float3(
+            txb_srgb_encode(straight.r),
+            txb_srgb_encode(straight.g),
+            txb_srgb_encode(straight.b)
+        );
+        float fg_luma = dot(fg_srgb, float3(0.299, 0.587, 0.114));
+        float k = ec * saturate((0.75 - fg_luma) * 4.0);
+        cov = (cov * (k + 1.0)) / (cov * k + 1.0);
+    }
+    float luminance = saturate(dot(straight, float3(0.2126, 0.7152, 0.0722)));
     float3 boosted = txb_ct_coverage(cov, luminance, pol, gamma) * coverage_scale;
     if (max(boosted.r, max(boosted.g, boosted.b)) <= 0.002) { discard; }
     GlyphCtFOut outf;

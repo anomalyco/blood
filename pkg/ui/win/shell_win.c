@@ -2264,6 +2264,12 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             }
             return 0;
 
+        case WM_DISPLAYCHANGE:
+            ui_gpu_refresh_cleartype();
+            (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });
+            signal_wake(s);
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
         case WM_DWMCOLORIZATIONCOLORCHANGED:
             apply_dwm_border(s);
             (void)push_event_shell(s, (HostEvent){ .kind = EV_TICK, .t_ns = mono_ns() });

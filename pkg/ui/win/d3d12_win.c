@@ -90,23 +90,11 @@ _Static_assert((MAX_GLYPHS % 32u) == 0u, "MAX_GLYPHS must be a multiple of 32 fo
 #ifndef FE_FONTSMOOTHINGCLEARTYPE
 #define FE_FONTSMOOTHINGCLEARTYPE      0x0002u
 #endif
-#ifndef FE_FONTSMOOTHINGORIENTATIONBGR
-#define FE_FONTSMOOTHINGORIENTATIONBGR 0x0000u
-#endif
-#ifndef FE_FONTSMOOTHINGORIENTATIONRGB
-#define FE_FONTSMOOTHINGORIENTATIONRGB 0x0001u
-#endif
 #ifndef SPI_GETFONTSMOOTHING
 #define SPI_GETFONTSMOOTHING            0x004Au
 #endif
 #ifndef SPI_GETFONTSMOOTHINGTYPE
 #define SPI_GETFONTSMOOTHINGTYPE        0x200Au
-#endif
-#ifndef SPI_GETFONTSMOOTHINGCONTRAST
-#define SPI_GETFONTSMOOTHINGCONTRAST    0x200Cu
-#endif
-#ifndef SPI_GETFONTSMOOTHINGORIENTATION
-#define SPI_GETFONTSMOOTHINGORIENTATION 0x2012u
 #endif
 
 typedef enum UiBlendMode {
@@ -213,41 +201,52 @@ static uint64_t     g_next_gen[2] = { 1uLL, 1uLL };
 static bool         g_debug_layer_init = false;
 static bool         g_debug_layer_on = false;
 
-// Process-wide ClearType settings read from SystemParametersInfoW + BLOOD_UI_CLEARTYPE.
+// Process-wide ClearType enablement (SPI_GETFONTSMOOTHING{,TYPE} + BLOOD_UI_CLEARTYPE) and
+// generation counter invalidating each UiGpu's cached per-monitor DirectWrite rendering params.
 typedef struct UiClearTypeCfg {
-    bool     os_enabled;
-    bool     bgr;
-    uint32_t contrast; // 1000..2200 (gamma = contrast * 0.001f; default 1400)
-    int      env_mode; // -1 = unset, 0 = force off, 1 = force on (including headless)
+    bool              os_enabled;
+    int               env_mode; // -1 = unset, 0 = force off, 1 = force on (including headless)
+    uint64_t          gen;
 #ifdef UI_WIN_TEST
-    bool     test_override;
-    bool     test_enabled;
-    bool     test_bgr;
-    uint32_t test_contrast;
+    bool              test_override;
+    bool              test_enabled;
+    UiClearTypeParams test_params;
 #endif
 } UiClearTypeCfg;
 
 static SRWLOCK        g_ct_lock = SRWLOCK_INIT;
-static UiClearTypeCfg g_ct_cfg = { .contrast = 1400u, .env_mode = -1 };
+static UiClearTypeCfg g_ct_cfg = { .env_mode = -1, .gen = 1uLL };
 
-static uint32_t clamp_ct_contrast(uint32_t fsc) {
-    if (fsc == 0u) return 1400u;
-    if (fsc < 1000u) return 1000u;
-    if (fsc > 2200u) return 2200u;
-    return fsc;
+// Packs DirectWrite ClearType params into DrawCB.draw_pad (matches glyph_ct_fs in shaders.hlsl):
+//   bits  0..11: gamma * 1000 (1000..3000; <= 0 / non-finite -> 1800)
+//   bits 12..19: enhanced_contrast * 64 (0..255, i.e. 0.0..3.984; 0.5 -> 32 exact)
+//   bits 20..27: cleartype_level * 255 (0..255, i.e. 0.0..1.0)
+//   bit  28    : BGR subpixel order
+static uint32_t pack_ct_params(const UiClearTypeParams *p) {
+    float g = (p && isfinite(p->gamma) && p->gamma > 0.0f) ? p->gamma : 1.8f;
+    if (g < 1.0f) g = 1.0f;
+    if (g > 3.0f) g = 3.0f;
+    uint32_t gm = (uint32_t)lroundf(g * 1000.0f);
+
+    float ec = (p && isfinite(p->enhanced_contrast) && p->enhanced_contrast > 0.0f)
+        ? p->enhanced_contrast : 0.0f;
+    if (ec > (255.0f / 64.0f)) ec = 255.0f / 64.0f;
+    uint32_t ec_q6 = (uint32_t)lroundf(ec * 64.0f);
+
+    float ctl = (p && isfinite(p->cleartype_level)) ? p->cleartype_level : 1.0f;
+    if (ctl < 0.0f) ctl = 0.0f;
+    if (ctl > 1.0f) ctl = 1.0f;
+    uint32_t ctl_u8 = (uint32_t)lroundf(ctl * 255.0f);
+
+    uint32_t bgr = (p && p->bgr) ? (1u << 28u) : 0u;
+    return (gm & 0xFFFu) | ((ec_q6 & 0xFFu) << 12u) | ((ctl_u8 & 0xFFu) << 20u) | bgr;
 }
 
 void ui_gpu_refresh_cleartype(void) {
     BOOL fs = FALSE;
     UINT fst = 0u;
-    UINT fsc = 1400u;
-    UINT fso = FE_FONTSMOOTHINGORIENTATIONRGB;
     bool got_fs = SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0u, &fs, 0u) != FALSE;
     bool got_fst = SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0u, &fst, 0u) != FALSE;
-    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHINGCONTRAST, 0u, &fsc, 0u)) fsc = 1400u;
-    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHINGORIENTATION, 0u, &fso, 0u)) {
-        fso = FE_FONTSMOOTHINGORIENTATIONRGB;
-    }
     char buf[8];
     DWORD en = GetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", buf, (DWORD)sizeof(buf));
     int env_mode = -1;
@@ -256,30 +255,34 @@ void ui_gpu_refresh_cleartype(void) {
 
     AcquireSRWLockExclusive(&g_ct_lock);
     g_ct_cfg.os_enabled = got_fs && got_fst && (fs != FALSE) && (fst == FE_FONTSMOOTHINGCLEARTYPE);
-    g_ct_cfg.bgr = (fso == FE_FONTSMOOTHINGORIENTATIONBGR);
-    g_ct_cfg.contrast = clamp_ct_contrast((uint32_t)fsc);
     g_ct_cfg.env_mode = env_mode;
+    g_ct_cfg.gen++;
+    if (g_ct_cfg.gen == 0uLL) g_ct_cfg.gen = 1uLL;
     ReleaseSRWLockExclusive(&g_ct_lock);
 }
 
-static void ct_read_cfg(bool *out_os_en, bool *out_bgr, uint32_t *out_contrast, int *out_env_mode) {
+static bool ct_read_cfg(
+    bool *out_os_en, int *out_env_mode, uint64_t *out_gen, UiClearTypeParams *out_override
+) {
     AcquireSRWLockShared(&g_ct_lock);
     bool os_en = g_ct_cfg.os_enabled;
-    bool bgr = g_ct_cfg.bgr;
-    uint32_t contrast = g_ct_cfg.contrast;
     int env_mode = g_ct_cfg.env_mode;
+    uint64_t gen = g_ct_cfg.gen;
+    bool overridden = false;
 #ifdef UI_WIN_TEST
     if (g_ct_cfg.test_override) {
         os_en = g_ct_cfg.test_enabled;
-        bgr = g_ct_cfg.test_bgr;
-        contrast = g_ct_cfg.test_contrast;
+        *out_override = g_ct_cfg.test_params;
+        overridden = true;
     }
+#else
+    (void)out_override;
 #endif
     ReleaseSRWLockShared(&g_ct_lock);
     *out_os_en = os_en;
-    *out_bgr = bgr;
-    *out_contrast = contrast;
     *out_env_mode = env_mode;
+    *out_gen = gen;
+    return overridden;
 }
 
 static void shared_destroy(UiWinShared *s) {
@@ -824,6 +827,9 @@ struct UiGpu {
     uint32_t                    glyph_ct_bits[MAX_GLYPHS / 32u];
     UiCtQuad                   *ct_quads;
     uint32_t                    ct_quads_cap;
+    uint64_t                    ct_cfg_gen;
+    HMONITOR                    ct_monitor;
+    UiClearTypeParams           ct_params_cached;
     UiLastFrame                 last_frame;
 
     // Per-window async HLSL shader reload state (guarded by pso_mu; worker spawned lazily).
@@ -1781,12 +1787,20 @@ void ui_gpu_test_force_signal_fail(bool enable) { g_test_force_signal_fail = ena
 void ui_gpu_test_set_capture_backbuffer(UiGpu *g, bool enable) {
     if (g) g->test_capture_bb = enable;
 }
-void ui_gpu_test_set_cleartype_params(bool override_on, bool enabled, bool bgr, uint32_t contrast) {
+void ui_gpu_test_set_cleartype_params(
+    bool override_on, bool enabled, bool bgr, uint32_t gamma_milli,
+    float enhanced_contrast, float cleartype_level, bool flat
+) {
     AcquireSRWLockExclusive(&g_ct_lock);
     g_ct_cfg.test_override = override_on;
     g_ct_cfg.test_enabled = enabled;
-    g_ct_cfg.test_bgr = bgr;
-    g_ct_cfg.test_contrast = clamp_ct_contrast(contrast);
+    g_ct_cfg.test_params = (UiClearTypeParams){
+        .gamma = (gamma_milli == 0u) ? 1.8f : ((float)gamma_milli * 0.001f),
+        .enhanced_contrast = enhanced_contrast,
+        .cleartype_level = cleartype_level,
+        .bgr = bgr,
+        .flat = flat,
+    };
     ReleaseSRWLockExclusive(&g_ct_lock);
 }
 bool ui_gpu_test_has_ct_atlas(const UiGpu *g) {
@@ -3333,16 +3347,30 @@ uint64_t ui_gpu_render(
     // 6. Shape DirectWrite text runs into base + overlay glyphs (ascending by band when banded).
     const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
     uint32_t caller_rn = run_count - ic_prefix;
-    bool ct_os_en = false, ct_bgr = false;
-    uint32_t ct_contrast = 1400u;
+    bool ct_os_en = false;
     int ct_env = -1;
-    ct_read_cfg(&ct_os_en, &ct_bgr, &ct_contrast, &ct_env);
+    uint64_t ct_gen = 0uLL;
+    UiClearTypeParams ct_p = { .gamma = 1.8f, .enhanced_contrast = 0.5f, .cleartype_level = 1.0f };
+    bool ct_overridden = ct_read_cfg(&ct_os_en, &ct_env, &ct_gen, &ct_p);
     AcquireSRWLockShared(&g->pso_mu);
     bool shader_allows_ct = (g->override_psos[UI_PSO_GLYPH] == NULL)
                          || (g->override_psos[UI_PSO_GLYPH_CT] != NULL);
     ReleaseSRWLockShared(&g->pso_mu);
-    bool ct_allowed = !g->surf.is_overlay && ct_env != 0 && shader_allows_ct
-                   && (ct_env == 1 || (!g->headless && ct_os_en));
+    bool ct_candidate = !g->surf.is_overlay && ct_env != 0 && shader_allows_ct
+                     && (ct_env == 1 || (!g->headless && ct_os_en));
+    if (ct_candidate && !ct_overridden) {
+        HMONITOR mon = g->surf.hwnd ? MonitorFromWindow((HWND)g->surf.hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+        if (g->ct_cfg_gen != ct_gen || g->ct_monitor != mon) {
+            (void)ui_text_query_cleartype_params(g->text, (void *)mon, &g->ct_params_cached);
+            g->ct_cfg_gen = ct_gen;
+            g->ct_monitor = mon;
+        }
+        ct_p = g->ct_params_cached;
+        // Explicit BLOOD_UI_CLEARTYPE=1 forces subpixel output even on headless/CI hosts where
+        // DirectWrite reports clearTypeLevel == 0.
+        if (ct_env == 1 && ct_p.cleartype_level <= 0.0f) ct_p.cleartype_level = 1.0f;
+    }
+    bool ct_allowed = ct_candidate && (ct_env == 1 || (!ct_p.flat && ct_p.cleartype_level > 0.0f));
     bool bg_opaque = (g->surf.kind != UI_WIN_SURFACE_DCOMP);
     bool ct_frame = false;
     if (!ct_allowed) {
@@ -3597,7 +3625,7 @@ uint64_t ui_gpu_render(
         barrier_transition(g->cmd, g->atlas_ct_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
     lf->ct_ready = ct_ready;
-    lf->ct_params = (ct_contrast & 0xFFFFu) | (ct_bgr ? 0x10000u : 0u);
+    lf->ct_params = pack_ct_params(&ct_p);
 
     UiPsoSet psos = { 0 };
     uint64_t pso_gen = 0uLL;
