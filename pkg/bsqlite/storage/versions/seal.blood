@@ -44,9 +44,32 @@ priv fn overwrite_usable(mut p: Pager, page: PageId, view: [u8]) needs { std.sys
     patch_page(mut p, move w, .Replace(low.to_u32(), view[low..g.usable]))?
 }
 
+/// True when `v` is provably the latest committed version of page `pg` in
+/// `p.snap` without consulting the WAL frame map: either the current `.Main`
+/// epoch (within `main_bytes`) or the final committed frame of the live WAL
+/// generation (no later committed frame can supersede it).
+@inline
+priv fn committed_tip_version(p: Pager, v: VersionKey, pg: u64) -> bool {
+    match v {
+        .Main(ep) => (p.snap.base is .Main) && ep.raw == p.snap.main_epoch.raw &&
+            pg <= p.snap.main_bytes / p.pool.geometry.size,
+        .Wal(ge, wf) => match p.snap.base {
+            .Wal(log) => log.generation is .Some(gen) && ge.raw == gen.id.raw &&
+                wf.raw != 0 && wf.raw == log.committed.frames,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// writable with a caller-held Ticket: skip head_of and the second fetch when
-/// it already names this level's current resident private version.
+/// it already names this level's current resident private version or the
+/// snapshot's committed tip.
 priv fn writable_known(mut p: Pager, move permit: Permit, ticket: Ticket) -> WriteTicket needs { std.sys.Fs } fails { Error } {
+    writable_known_mode(mut p, move permit, ticket, .Copy)?
+}
+
+priv fn writable_known_mode(mut p: Pager, move permit: Permit, ticket: Ticket, mode: ForkMode) -> WriteTicket needs { std.sys.Fs } fails { Error } {
     let Permit { page, cause, revision } = move permit
     require_edit(p)?
     if revision != p.mutation { fail Error.Corrupt }
@@ -74,13 +97,11 @@ priv fn writable_known(mut p: Pager, move permit: Permit, ticket: Ticket) -> Wri
                     }
                 }
             }
-        } else if ticket.tag.version is .Main(ep) && p.edits.heads.count == 0 &&
-            (p.snap.base is .Main) && ep.raw == p.snap.main_epoch.raw {
+        } else if p.edits.heads.count == 0 && committed_tip_version(p, ticket.tag.version, page.raw.to_u64()) {
             let pg = page.raw.to_u64()
             let slot = ticket.slot.raw.to_u64()
             if p.edits.live is .Some(live) && !(live.extent is .Virtual) &&
                 pg != 0 && pg <= extent_pages(live) && pg <= extent_pages(p.snap.head) &&
-                pg <= p.snap.main_bytes / p.pool.geometry.size &&
                 pg != lock_page(p.pool.geometry) && slot < p.pool.frames.len() {
                 if p.pool.frames[slot] is .Some(f) &&
                     f.incarnation.raw == ticket.incarnation.raw && f.content.raw == ticket.content.raw &&
@@ -93,7 +114,8 @@ priv fn writable_known(mut p: Pager, move permit: Permit, ticket: Ticket) -> Wri
                     let id = add_version(mut p.work, mut p.edits.store, VersionNode {
                         page, owner: level, prior: .None, next: first, body: .Resident(.None),
                     })?
-                    let forked = fork_frame(mut p, ticket, id)?
+                    let (forked, stolen) = fork_frame_mode(mut p, ticket, id, mode)?
+                    if stolen { mark_stolen_base(mut p.work, id) }
                     set_head(mut p, page, .Some(id))?
                     p.edits.levels[level.raw].first = .Some(id)
                     edit_memo_note(mut p, forked)
@@ -103,7 +125,7 @@ priv fn writable_known(mut p: Pager, move permit: Permit, ticket: Ticket) -> Wri
             }
         }
     }
-    writable(mut p, Permit { page, cause, revision })?
+    writable_mode(mut p, Permit { page, cause, revision }, mode)?
 }
 
 priv fn vs_extend(mut p: Pager, page: PageId, cause: WriteCause) fails { Error } {
@@ -318,16 +340,23 @@ priv fn release_to(mut p: Pager, level: LevelId) -> ReleaseAction needs { std.sy
 /// only the slots that took a private tag (note_private), never the version
 /// graph or the whole pool.
 priv fn clear_private(mut p: Pager) needs { std.sys.Fs } fails { Error } {
-    for k in 0..p.pool.private_slots.len() {
-        let i = p.pool.private_slots[k].to_u64()
-        if i < p.pool.frames.len() && p.pool.frames[i] is .Some(f) && f.tag.version is .Private {
-            let tag = f.tag
-            invalidate(mut p.pool, tag)
+    if p.pool.private_count != 0 {
+        for k in 0..p.pool.private_slots.len() {
+            let i = p.pool.private_slots[k].to_u64()
+            if i < p.pool.frames.len() && p.pool.frames[i] is .Some(f) && f.tag.version is .Private {
+                let tag = f.tag
+                invalidate(mut p.pool, tag)
+            }
         }
     }
     p.pool.private_slots.clear()
     drop_dir(mut p.work, mut p.edits.heads)?
-    vs_drop_tiles(mut p.work, mut p.edits.store)?
+    if p.edits.store.tail is .Some {
+        vs_drop_tiles(mut p.work, mut p.edits.store)?
+    } else {
+        p.edits.store.used = 0
+        p.edits.store.recycled = .None
+    }
     p.work.nodes.clear()
     reset_bodies(mut p.work)
     clear_levels(mut p.edits)
@@ -427,12 +456,14 @@ priv fn seal(mut p: Pager) -> Option<Sealed> needs { std.sys.Fs } fails { Error 
     if p.edits.superseded.len() != 0 { p.edits.superseded.clear() }
     edit_memo_reset(mut p)
     seq_cache_clear(mut p.edits.seq)
-    let k = p.edits.levels.len()
-    while k > 1 {
-        k -= 1
-        if p.edits.levels[k].first is .Some { fold_level(mut p, k)? }
+    if p.edits.levels.len() > 1 {
+        let k = p.edits.levels.len()
+        while k > 1 {
+            k -= 1
+            if p.edits.levels[k].first is .Some { fold_level(mut p, k)? }
+        }
+        truncate_levels(mut p.edits, 1)
     }
-    truncate_levels(mut p.edits, 1)
     let .Some(live) = p.edits.live else { fail Error.Corrupt }
     let last = extent_pages(live)
     let committed = extent_pages(p.snap.head)
@@ -449,7 +480,7 @@ priv fn seal(mut p: Pager) -> Option<Sealed> needs { std.sys.Fs } fails { Error 
         let keep = if pg > last { false }
             else if pg > committed { true }
             else if pg != 1 && node.proven_changed {
-                if !(p.lease.scope is .PrivateVolume) {
+                if !(p.lease.scope is .PrivateVolume) && !node.stolen_base {
                     let ctag = resolve_tag(mut p, node.page, .Committed)?
                     if resident(p.pool, ctag) is .Some(c) { note_superseded(mut p.edits, p.pool.ceiling, c) }
                 }
@@ -554,16 +585,19 @@ priv fn seal_dirty(mut p: Pager, to: Head, changed: u64, header_only_page1: bool
 priv fn in_transaction(p: Pager) -> bool { p.edits.levels.len() != 0 }
 priv fn is_virtual(p: Pager) -> bool { p.snap.head.extent is .Virtual }
 
-priv fn check_batch(p: Pager, batch: Sealed) fails { Error } {
+@inline
+priv fn check_batch_state(p: Pager, batch: Sealed) fails { Error } {
     if batch.lease != p.lease.id || batch.snapshot != p.snap.id || batch.revision != p.mutation { fail Error.Corrupt }
     let ok = match p.phase {
-        .Sealed => true
-        .Appending => true
-        .Armed => true
-        .Installing => true
+        .Sealed | .Appending | .Armed | .Installing => true
         _ => false
     }
-    if !ok || p.edits.heads.count != batch.changed || p.edits.live != .Some(batch.to) { fail Error.Corrupt }
+    if !ok || p.edits.heads.count != batch.changed || p.edits.live is .None { fail Error.Corrupt }
+}
+
+priv fn check_batch(p: Pager, batch: Sealed) fails { Error } {
+    check_batch_state(p, batch)?
+    if p.edits.live != .Some(batch.to) { fail Error.Corrupt }
 }
 
 priv fn dirty_scan(p: Pager, batch: Sealed) -> DirtyScan fails { Error } {
@@ -574,7 +608,9 @@ priv fn dirty_scan(p: Pager, batch: Sealed) -> DirtyScan fails { Error } {
 /// Strictly increasing non-1 pages, then page 1, when dirty, exactly once and last.
 /// Only page IDs are returned, so a pass may evict and fault bodies.
 priv fn next_dirty(mut p: Pager, batch: Sealed, mut scan: DirtyScan) -> Option<PageId> needs { std.sys.Fs } fails { Error } {
-    check_batch(p, batch)?
+    // dirty_scan verified p.edits.live == .Some(batch.to), and live is frozen
+    // outside .Editing; avoid re-comparing the full Head on every dirty page.
+    check_batch_state(p, batch)?
     let d = p.edits.heads
     loop {
         let it = scan.iter
@@ -589,6 +625,7 @@ priv fn next_dirty(mut p: Pager, batch: Sealed, mut scan: DirtyScan) -> Option<P
                 }
             }
             .None => {
+                if d.count == 1 && scan.last is .Some { return .None }
                 let .Some(one) = head_of(mut p, PageId { raw: 1 })? else { return .None }
                 if scan.last == .Some(one) { return .None }
                 scan.last = .Some(one)
@@ -626,7 +663,11 @@ priv fn all_dirty_resident(mut p: Pager, batch: Sealed) -> bool needs { std.sys.
 }
 
 @derive(Copy)
-priv struct SuccessorOptions { priv header_only_page1: bool = false, priv lazy_memory: bool = false }
+priv struct SuccessorOptions {
+    priv header_only_page1: bool = false,
+    priv lazy_memory: bool = false,
+    priv wal_single_frame: Option<WalFrame> = .None,
+}
 
 /// Install the published head as the new protected snapshot: fresh
 /// snapshot (and main) epochs, retained private frames rekeyed to their
@@ -720,7 +761,12 @@ priv fn install_successor_with(mut p: Pager, to: Head, mode: MainMode, opts: Suc
         } else {
             let .Some(at) = bucket(p.pool, mine) else { continue }
             if p.pool.buckets[at].frame.raw == NO_FRAME { continue }
-            let tag = if private_main { Tag { page, version: .Main(p.snap.main_epoch) } } else {
+            let tag = if private_main {
+                Tag { page, version: .Main(p.snap.main_epoch) }
+            } else if d.count == 1 && opts.wal_single_frame is .Some(wf) && p.snap.base is .Wal(log) &&
+                log.generation is .Some(gen) && wf.raw != 0 && wf.raw == log.committed.frames {
+                Tag { page, version: .Wal(gen.id, wf) }
+            } else {
                 resolve_tag(mut p, page, .Committed)?
             }
             let stamp = tick(mut p.clock)?
@@ -781,6 +827,7 @@ priv fn publish(mut p: Pager, move batch: Sealed, config: Settings) needs { std.
 priv fn publish_after(mut p: Pager, move batch: Sealed, config: Settings, names: NameProof) needs { std.sys.Fs } fails { Error } {
     let mode = publish_mode(p)
     let lazy_memory = false
+    let wal_single_frame: Option<WalFrame> = .None
     try {
         check_batch(p, batch)?
         if !(p.phase is .Sealed) { fail Error.Corrupt }
@@ -790,7 +837,8 @@ priv fn publish_after(mut p: Pager, move batch: Sealed, config: Settings, names:
         if names is .Unproved || !exclusive_wal(p) { check_lease(p)? }
         if mode is .Wal {
             set_phase(mut p, .Appending)?
-            let _ = append_log(mut p, batch, config)?
+            let frontier = append_log(mut p, batch, config)?
+            if batch.changed == 1 { wal_single_frame = .Some(WalFrame { raw: frontier.frames }) }
         } else if p.lease.scope is .PrivateVolume {
             set_phase(mut p, .Installing)?
             let keep_main = (p.snap.base is .Main) && extent_pages(batch.to) >= extent_pages(p.snap.head)
@@ -816,7 +864,7 @@ priv fn publish_after(mut p: Pager, move batch: Sealed, config: Settings, names:
         }
     }
     let Sealed { lease: _, snapshot: _, revision: _, from: _, to, changed: _, header_only_page1 } = move batch
-    try { install_successor_with(mut p, to, mode, SuccessorOptions { header_only_page1, lazy_memory })? } catch {
+    try { install_successor_with(mut p, to, mode, SuccessorOptions { header_only_page1, lazy_memory, wal_single_frame })? } catch {
         e => {
             p.phase = .Poisoned
             release_tx_locks(mut p)
