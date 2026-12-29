@@ -101,6 +101,184 @@ fn clear_link(mut cache: Cache, task: u64) needs { std.sys.Fs } fails { CacheFau
     }
 }
 
+/// Rewire a closed `GroupLink` cycle after removing `dead`, preserving `survivors` in cyclic order
+/// (clearing a lone survivor so no self-loop remains) and clearing every `dead` link. `set_link`
+/// skips unchanged edges, so untouched survivor pages stay clean. Gated on `cache.read_only` (not
+/// `wave.publication`) so callers that temporarily clear `cache.read_only` on a `.ReadOnly` wave
+/// (`seed_clean`, `seed_retire`) still keep surviving rings closed.
+priv fn relink_survivors(
+    mut cache: Cache, survivors: [u64], dead: [u64],
+) needs { std.sys.Fs } fails { CacheFault } {
+    if cache.read_only { return }
+    let n = survivors.len()
+    if n == 1 {
+        clear_link(mut cache, survivors[0])?
+    } else if n > 1 {
+        for i in 0..n {
+            set_link(mut cache, GroupLink { task: survivors[i], next: survivors[(i + 1) % n] })?
+        }
+    }
+    for task in dead { clear_link(mut cache, task)? }
+}
+
+/// Splice every task in `tasks` out of its `GroupLink` component in one pass across the batch,
+/// returning the number of link-walk and relink/clear visits performed (0 for an unlinked task or
+/// when `cache.read_only` is set). Because every task has out-degree at most 1, sharing `visited`
+/// across `tasks` classifies each reachable node once: closed cycles (including a lasso's cycle)
+/// keep survivors closed via `relink_survivors`, while open chains and lasso tails clear only
+/// requested tasks without fabricating a closing edge.
+priv fn splice_links(
+    mut cache: Cache, tasks: [u64],
+) -> u64 needs { std.sys.Fs } fails { CacheFault } {
+    if cache.read_only || tasks.len() == 0 { return 0u64 }
+    let multi = tasks.len() > 1
+    let drop = Set.new<u64>()
+    if multi {
+        for t in tasks { let _ = drop.insert(t) }
+    }
+    let visited = Set.new<u64>()
+    let hops: u64 = 0
+    for task in tasks {
+        if multi && visited.contains(task) { continue }
+        let .Some(head) = link_of(mut cache, task)? else {
+            if multi { let _ = visited.insert(task) }
+            continue
+        }
+        hops += 1
+        let path: Vec<u64> = [task]
+        let pos = Map.new<u64, u64>()
+        pos.insert(task, 0u64)
+        let cursor = head.next
+        let cycle_start: Option<u64> = .None
+        loop {
+            if pos.get_cloned(cursor) is .Some(idx) {
+                cycle_start = .Some(idx)
+                break
+            }
+            if multi && visited.contains(cursor) { break }
+            hops += 1
+            let .Some(link) = link_of(mut cache, cursor)? else {
+                if multi { let _ = visited.insert(cursor) }
+                break
+            }
+            pos.insert(cursor, path.len())
+            path.push(cursor)
+            cursor = link.next
+        }
+        if multi {
+            for node in path { let _ = visited.insert(node) }
+        }
+        let tail_end = cycle_start ?? path.len()
+        for i in 0..tail_end {
+            let node = path[i]
+            if node == task || drop.contains(node) {
+                clear_link(mut cache, node)?
+                hops += 1
+            }
+        }
+        if cycle_start is .Some(idx) {
+            let survivors: Vec<u64> = []
+            let dead: Vec<u64> = []
+            for i in idx..path.len() {
+                let node = path[i]
+                if node == task || drop.contains(node) { dead.push(node) }
+                else { survivors.push(node) }
+            }
+            if dead.len() != 0 {
+                relink_survivors(mut cache, survivors.view_of(), dead.view_of())?
+                hops += survivors.len() + dead.len()
+            }
+        }
+    }
+    hops
+}
+
+/// Batch-splice peerless departures before accepting a multi-member group so an `R`-member ring
+/// splitting into `K >= 2` peerless members walks its prior `GroupLink` cycle once instead of `K`
+/// times inside `store_ticket`. `proposals_rev` is in reverse `members` order (matching `pop()`).
+/// Runs any required `wake_ring(..., .ObserveBatch)` before splicing so surviving peers are still
+/// woken and `wave.cut_frontier` still observes open chains or lassos.
+priv fn splice_group_departures(
+    mut cache: Cache,
+    mut wave: Wave,
+    members: [blood_core.Product],
+    proposals_rev: [blood_core.Proposal],
+) needs { std.sys.Fs } fails { CacheFault } {
+    let n = members.len()
+    if n <= 1 || proposals_rev.len() != n || !may_compact_memos(cache, wave) { return }
+    let ro = wave.publication is .ReadOnly
+    let seed_mode = ro && wave.gap is .None && wave.issues.len() == 0
+    if (ro && !seed_mode) || (!ro && cache.read_only) { return }
+    let departing: Vec<u64> = []
+    let seed_live = seed_mode
+    for i in 0..n {
+        let proposal = proposals_rev[n - 1 - i]
+        if outputs_refused(proposal.outputs.view_of()) { seed_live = false; continue }
+        let .Tracked(entry) = proposal.evidence else { seed_live = false; continue }
+        if entry.peers.len() != 0 || entry.outputs.len() != proposal.outputs.len() { continue }
+        if ro && !(seed_live && clean_for_parent(wave, entry.key.reads.view_of())) { continue }
+        let .Some(task) = find_task_word(mut cache, members[i])? else { continue }
+        if link_of(mut cache, task)? is .Some(_) { departing.push(task) }
+    }
+    if departing.len() <= 1 { return }
+    if cache.parent is .Some {
+        let wake_tasks: Vec<u64> = []
+        let check_changes = !ro && wave.ranked
+        for i in 0..n {
+            let product = members[i]
+            let proposal = proposals_rev[n - 1 - i]
+            if outputs_refused(proposal.outputs.view_of()) {
+                if find_task_word(mut cache, product)? is .Some(task) { wake_tasks.push(task) }
+                continue
+            }
+            if !check_changes { continue }
+            let .Tracked(entry) = proposal.evidence else { continue }
+            if entry.outputs.len() != proposal.outputs.len() { continue }
+            let .Some(task) = find_task_word(mut cache, product)? else { continue }
+            if link_of(mut cache, task)? is .None { continue }
+            let probe = blood_core.Probe { domain: wave.domains.at(product.phase), product }
+            let prior: [CachedFacet] = if read_memo_slot(mut cache, probe)? is .Some((at, si)) {
+                cache.rows[at].memos[si].outputs.view_of()
+            } else { [] }
+            if facet_changes(prior, entry.outputs.view_of()).changed.len() != 0 {
+                wake_tasks.push(task)
+            }
+        }
+        if wake_tasks.len() != 0 {
+            let wake_res = try {
+                for task in wake_tasks { wake_ring(mut cache, mut wave, task, .ObserveBatch)? }
+            }
+            if wave.selection { wave.woken_rings.clear() }
+            if wake_res is .Err(fault) { fail fault }
+        }
+    }
+    let was_ro = cache.read_only
+    if seed_mode { cache.read_only = false }
+    let res = try splice_links(mut cache, departing.view_of())
+    cache.read_only = was_ro
+    match res {
+        .Ok(hops) => wave.ring_splice_hops += hops
+        .Err(fault) => fail fault
+    }
+}
+
+/// Accept `members` by popping `proposals_rev` (stored in reverse `members` order), batch-splicing
+/// any peerless departures first.
+priv fn accept_group_rev(
+    mut cache: Cache,
+    mut wave: Wave,
+    members: [blood_core.Product],
+    mut proposals_rev: Vec<blood_core.Proposal>,
+) needs { std.sys.Fs } fails { QueryFault } {
+    try {
+        splice_group_departures(mut cache, mut wave, members, proposals_rev.view_of())?
+    } catch { fault => fail QueryFault.Cache(fault) }
+    for m in members {
+        let proposal = proposals_rev.pop() ?? fail QueryFault.Invalid
+        accept_task(mut cache, mut wave, m, move proposal)?
+    }
+}
+
 /// Every recorded peer of one task, as task words. A peer site is ordered, so repetitions keep the
 /// order the producer asked for them in.
 fn peer_tasks(mut cache: Cache, task: u64) -> Vec<u64> needs { std.sys.Fs } fails { CacheFault } {
@@ -578,10 +756,7 @@ fn solve_rounds<S: blood_core.Stage<WaveRecorder>>(
             let survivors = move state.loan_survivors
             state.loan_survivors = []
             state.batch.reverse()
-            for m in survivors {
-                let answer = state.batch.pop() ?? fail QueryFault.Invalid
-                accept_task(mut cache, mut wave, m, move answer)?
-            }
+            accept_group_rev(mut cache, mut wave, survivors.view_of(), mut state.batch)?
             return
         }
         if group_len > 1 {
@@ -589,10 +764,7 @@ fn solve_rounds<S: blood_core.Stage<WaveRecorder>>(
             try { prepare_group_ranks(mut cache, mut wave, members, state.batch.view_of())? } catch { fault => fail QueryFault.Cache(fault) }
         }
         state.batch.reverse()
-        for m in members {
-            let answer = state.batch.pop() ?? fail QueryFault.Invalid
-            accept_task(mut cache, mut wave, m, move answer)?
-        }
+        accept_group_rev(mut cache, mut wave, members.view_of(), mut state.batch)?
         return
     }
     fail QueryFault.CycleNoConvergence
@@ -906,10 +1078,7 @@ fn nominal_ring(
     cache.stats.producers += members.len()
     try { prepare_group_ranks(mut cache, mut wave, members, answers.view_of())? } catch { fault => fail QueryFault.Cache(fault) }
     answers.reverse()
-    for member in members {
-        let proposal = answers.pop() ?? fail QueryFault.Invalid
-        accept_task(mut cache, mut wave, member, move proposal)?
-    }
+    accept_group_rev(mut cache, mut wave, members.view_of(), mut answers)?
     true
 }
 
@@ -1080,8 +1249,9 @@ priv fn add_peer_rev(pos: Map<blood_core.Product, u64>, caller: u64, peers: [blo
 /// `solve_access_outcome` without falling back to `.IterateLoans` (where a rejected peer's absent
 /// summary can flip-flop until `CycleNoConvergence`). Rejected members are accepted with
 /// `.Rejected`, callers reachable via `rejection.rev` with `.Blocked`, independent clean members
-/// via `accept_access`, and any remaining non-rejected fallback survivors (e.g. `SccGap`) are
-/// deferred to `.IterateSurvivors` without accepting anything until they settle.
+/// via `accept_access_proposals` (callers have already recorded `RingTiming` for the enclosing
+/// `solve_access_outcome` call), and any remaining non-rejected fallback survivors (e.g. `SccGap`)
+/// are deferred to `.IterateSurvivors` without accepting anything until they settle.
 priv fn settle_access_rejection(
     mut cache: Cache,
     mut owner: blood.store_v2.Session,
@@ -1949,11 +2119,10 @@ priv fn accept_access_proposals(
     try {
         prepare_group_ranks(mut cache, mut wave, members, proposals.view_of())?
     } catch { fault => fail QueryFault.Cache(fault) }
-    for product in members {
-        let proposal = proposals.pop() ?? fail QueryFault.Invalid
+    for proposal in proposals {
         if proposal.fence != cache.pin.fence { fail QueryFault.Source(.Superseded) }
-        accept_task(mut cache, mut wave, product, move proposal)?
     }
+    accept_group_rev(mut cache, mut wave, members.view_of(), mut proposals)?
 }
 
 /// Intern a packed refusal payload so reverse propagation tracks integer ids

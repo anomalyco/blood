@@ -3,7 +3,7 @@
 > [!WARNING]
 > **This is a test harness for `pkg/tls`, which is early pre-alpha and not yet independently audited. Do not use `pkg/tls` in production.** Passing conformance vectors does not constitute a security audit.
 
-`-shim-path` harness running BoringSSL's [BoGo](https://boringssl.googlesource.com/boringssl/+/refs/heads/main/ssl/test/PORTING.md) TLS 1.3 suite against `pkg/tls` (client and server), outside the root bootstrap workspace; `run.sh` caches the pinned BoringSSL commit privately and exports an isolated copy via `git archive`.
+`-shim-path` harness running BoringSSL's [BoGo](https://boringssl.googlesource.com/boringssl/+/refs/heads/main/ssl/test/PORTING.md) TLS 1.3 suite against `pkg/tls` (client and server), outside the root bootstrap workspace; `blood-dev tls-bogo` caches the pinned BoringSSL commit privately and exports an isolated copy via `git archive`.
 
 ## Files
 
@@ -13,22 +13,24 @@
 - `expectations.blood` — peer alerts, handshake checks, runner.
 - `tests.blood` — offline unit tests.
 - `config.json` — `ShimConfiguration` (`ErrorMap`, `DisabledTests`) plus `XFailTests`.
-- `run.sh` — POSIX `sh` runner: disposable build, pinned BoringSSL, strict BoGo, `XFailTests`.
+
+The runner lives in `apps/bdev/tls_bogo/` and is invoked as `blood-dev tls-bogo` (disposable build, pinned BoringSSL, strict BoGo, `XFailTests`).
 
 ## Run
 
-Prerequisites: `awk`, `blood`, `git`, `go`, `jq`, `tar`.
+Prerequisites: `blood`, `git`, `go`.
 
 ```sh
-tools/tls-bogo/run.sh
+blood-dev tls-bogo
 ```
 
-Filter by pattern or enforce strict `xfail`/`xpass`:
+Filter by pattern, pass `--repo DIR` when running outside the checkout, or enforce strict `xfail`/`xpass`:
 
 ```sh
-tools/tls-bogo/run.sh --test 'KeyUpdate-*'
-tools/tls-bogo/run.sh --strict-xfail
-tools/tls-bogo/run.sh --fail-on-xpass
+blood-dev tls-bogo --test 'KeyUpdate-*'
+blood-dev tls-bogo --repo /path/to/blood
+blood-dev tls-bogo --strict-xfail
+blood-dev tls-bogo --fail-on-xpass
 ```
 
 An empty variable, invalid option/value (including `--test ""` or `--skip ""`), or non-executable/directory `BOGO_SHIM_BIN` exits `2`.
@@ -37,7 +39,7 @@ An empty variable, invalid option/value (including `--test ""` or `--skip ""`), 
 | --- | --- | --- |
 | `BLOOD_BIN` | `blood` | Compiler path (canonicalized if it contains `/`) or command name |
 | `BOGO_SHIM_BIN` | unset | Prebuilt shim path (canonicalized; skips `blood build`) |
-| `BOGO_CACHE_DIR` | `${XDG_CACHE_HOME:-${HOME}/.cache}/blood-tls-bogo` | Private BoringSSL cache (`umask 077`; non-symlink dir owned by current UID, mode `0700`). Without `HOME`, uses private temp dirs in `WORKDIR` for cache and (when unset) `GOCACHE`/`GOPATH`, cleaned on exit |
+| `BOGO_CACHE_DIR` | `${XDG_CACHE_HOME:-${HOME}/.cache}/blood-tls-bogo` | Private BoringSSL cache (non-symlink dir owned by current UID, mode `0700`). Without `HOME`, uses private temp dirs in `WORKDIR` for cache and (when unset) `GOCACHE`/`GOPATH`, cleaned on exit |
 | `BOGO_IDLE_TIMEOUT` | `5s` | Positive Go duration (e.g. `5s`, `500ms`) for BoGo `-idle-timeout` |
 | `BOGO_NUM_WORKERS` | unset | Positive integer for BoGo `-num-workers` |
 | `BOGO_PATCH_RFC5280_SAN` | `1` | `0` or `1`; marks empty-subject leaf `subjectAltName` critical in scratch `certs.go` |
@@ -73,6 +75,6 @@ printf 'Workspace { members: ["std", "pkg/verify", "pkg/tls", "tools/tls-bogo"] 
 ## `DisabledTests` vs `XFailTests`
 
 - **`DisabledTests`** in `config.json` lists non-goal/out-of-scope suite areas skipped by BoGo.
-- **`XFailTests`** in `config.json` lists exact expected TLS 1.3 failures evaluated by `run.sh` (distinct from `DisabledTests` non-goals); see that file for rules and test names.
+- **`XFailTests`** in `config.json` lists exact expected TLS 1.3 failures evaluated by `blood-dev tls-bogo` (distinct from `DisabledTests` non-goals); see that file for rules and test names.
 
 See `main.blood` and `expectations.blood` for `KeyUpdate` tail retention, record-open behavior, error tokens, exit-`89` flags.

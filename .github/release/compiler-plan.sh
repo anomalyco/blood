@@ -152,36 +152,54 @@ if [ "$publish" = true ]; then
     die "Input tag '$input_tag' does not match v<BLOOD_VERSION> ('$expected_tag' from compiler/ir/version.blood)."
   check_tag_and_release_absent "$repo" "$expected_tag"
 
-  pending_path="releases/pending/$expected_tag.md"
-  if [ "$target_sha" != "$base_sha" ]; then
-    if fetch_repo_regular_file "$repo" "$target_sha" "$pending_path" \
-      "$plan_tmp/pending.md" "$plan_tmp/pending.err" > /dev/null; then
-      pending_rc=0
+  load_pending_file() {
+    local rel_path=$1 out_file=$2 err_file=$3 hint=$4 rc=0 local_file
+    if [ "$target_sha" != "$base_sha" ]; then
+      if fetch_repo_regular_file "$repo" "$target_sha" "$rel_path" \
+        "$out_file" "$err_file" > /dev/null; then
+        rc=0
+      else
+        rc=$?
+      fi
+      if [ "$rc" -eq 1 ]; then
+        die "Publish requires $rel_path at $target_sha in $repo. $hint"
+      elif [ "$rc" -ne 0 ]; then
+        die "Could not read $rel_path at $target_sha in $repo: $(cat "$err_file")"
+      fi
     else
-      pending_rc=$?
+      local_file="$root/$rel_path"
+      [ -f "$local_file" ] && [ ! -L "$local_file" ] ||
+        die "Publish requires $rel_path to be a regular non-symlink file (missing or symlink). $hint"
+      cp -- "$local_file" "$out_file" || die "Could not read $local_file."
     fi
-    if [ "$pending_rc" -eq 1 ]; then
-      die "Publish requires $pending_path at $target_sha in $repo. Generate it with \`blood-dev release-diff --draft\` and commit it first."
-    elif [ "$pending_rc" -ne 0 ]; then
-      die "Could not read $pending_path at $target_sha in $repo: $(cat "$plan_tmp/pending.err")"
-    fi
-  else
+  }
+
+  if [ "$target_sha" = "$base_sha" ]; then
     [ ! -L "$root/releases" ] ||
       die "Publish requires $root/releases to be a real directory (symlink found)."
     [ ! -L "$root/releases/pending" ] ||
       die "Publish requires $root/releases/pending to be a real directory (symlink found)."
-    pending="$root/$pending_path"
-    [ -f "$pending" ] && [ ! -L "$pending" ] ||
-      die "Publish requires $pending_path to be a regular non-symlink file (missing or symlink). Generate it with \`blood-dev release-diff --draft\` and commit it first."
-    cp -- "$pending" "$plan_tmp/pending.md" || die "Could not read $pending."
   fi
-  pending_size=$(file_size "$plan_tmp/pending.md")
-  [ "$pending_size" -gt 0 ] ||
-    die "$pending_path is empty. Generate a non-empty upgrade guide with \`blood-dev release-diff --draft\`."
-  [ "$pending_size" -le 4096 ] ||
-    die "$pending_path is $pending_size bytes (limit 4096). Shorten it and regenerate with \`blood-dev release-diff --draft\`."
-  LC_ALL=C tr -d '\000' < "$plan_tmp/pending.md" | cmp -s -- - "$plan_tmp/pending.md" ||
-    die "$pending_path contains NUL bytes. Regenerate it with \`blood-dev release-diff --draft\`."
+
+  pending_upgrade_path="releases/pending/$expected_tag.upgrade.md"
+  load_pending_file "$pending_upgrade_path" "$plan_tmp/pending-upgrade.md" "$plan_tmp/pending-upgrade.err" \
+    "Draft it with \`blood-dev release-diff --draft\` and commit it first."
+  pending_upgrade_size=$(file_size "$plan_tmp/pending-upgrade.md")
+  [ "$pending_upgrade_size" -gt 0 ] ||
+    die "$pending_upgrade_path is empty. Generate a non-empty upgrade guide with \`blood-dev release-diff --draft\`."
+  [ "$pending_upgrade_size" -le "$UPGRADE_MAX_BYTES" ] ||
+    die "$pending_upgrade_path is $pending_upgrade_size bytes (limit $UPGRADE_MAX_BYTES). Shorten it and regenerate with \`blood-dev release-diff --draft\`."
+  LC_ALL=C tr -d '\000' < "$plan_tmp/pending-upgrade.md" | cmp -s -- - "$plan_tmp/pending-upgrade.md" ||
+    die "$pending_upgrade_path contains NUL bytes. Regenerate it with \`blood-dev release-diff --draft\`."
+
+  pending_notes_path="releases/pending/$expected_tag.md"
+  load_pending_file "$pending_notes_path" "$plan_tmp/pending-notes.md" "$plan_tmp/pending-notes.err" \
+    "Write the user-facing release notes and commit them first."
+  pending_notes_size=$(file_size "$plan_tmp/pending-notes.md")
+  [ "$pending_notes_size" -gt 0 ] && LC_ALL=C grep -q -- '[^[:space:]]' "$plan_tmp/pending-notes.md" ||
+    die "$pending_notes_path is empty. Write non-empty user-facing release notes before publishing."
+  LC_ALL=C tr -d '\000' < "$plan_tmp/pending-notes.md" | cmp -s -- - "$plan_tmp/pending-notes.md" ||
+    die "$pending_notes_path contains NUL bytes."
 else
   if [ -n "$input_tag" ]; then
     die "The 'tag' input ('$input_tag') is only valid when publish=true; leave it empty for a check run."

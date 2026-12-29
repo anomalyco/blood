@@ -129,15 +129,75 @@ priv fn lsp_fail_reply(msg: str) -> blood.lsp.LspReply needs { std.os.Libc } {
     .ShowMessage { kind: .Error, message: "blood lsp: $msg" }
 }
 
+/// Outcome of a single `lsp_refresh` attempt.
+priv enum RefreshAttempt {
+    Done(blood.lsp.LspReply)
+    Retry
+}
+
+/// Shared user-store anchor observed by a retryable `lsp_refresh` attempt.
+priv struct RefreshRetry {
+    priv store_dir: str
+    priv anchor: blood.store_v2.Anchor
+}
+
+/// True when a `QueryFault` during `lsp_refresh` is retryable and the shared user store's `HEAD`
+/// strictly advanced past the anchor observed when this attempt opened its session.
+priv fn should_retry_refresh_fault(
+    fault: blood.query.QueryFault,
+    retry: Option<RefreshRetry>,
+) -> bool needs { std.sys.Fs } {
+    let .Some(guard) = retry else { return false }
+    qv2_is_retryable_query_fault(fault)
+        && k2_external_head_advanced(guard.store_dir, .Some(guard.anchor))
+}
+
+/// Retries a transient store fault before calling `lsp_fail_reply` so concurrent writers do not
+/// emit spurious stderr or `window/showMessage` errors; otherwise logs and reports the failure.
+priv fn refresh_fault_outcome(
+    label: str,
+    fault: blood.query.QueryFault,
+    retry: Option<RefreshRetry>,
+) -> RefreshAttempt needs { std.os.Libc, std.sys.Fs } {
+    if should_retry_refresh_fault(fault, retry) { return .Retry }
+    .Done(lsp_fail_reply("$label: ${qv2_query_fault_text(fault)}"))
+}
+
 priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let reply = loop (attempt: u64 = 0) {
+        match refresh_once(mut be, attempt < K2_TEST_SUPERSEDED_MAX_RETRIES) {
+            .Done(reply) => break move reply
+            .Retry => continue(attempt + 1)
+        }
+    }
+    if !be.rootless || be.cfg.root.len() == 0 { return reply }
+    match move reply {
+        .Diagnostics { batch, active_uris } => {
+            // Keep open files from other roots in `active_uris` without publishing empty batches.
+            let cwd = blood.drive_core.call_cwd() ?? "/"
+            let kept: Vec<blood.lsp.PublishDiagnosticsParams> = []
+            for item in move batch {
+                let other = item.diagnostics.is_empty()
+                    && be.open_docs.contains_str(item.uri)
+                    && lsp_discover_uri_root(cwd, item.uri) is .Some((_, root))
+                    && root != be.cfg.root
+                if !other { kept.push(move item) }
+            }
+            .Diagnostics { batch: kept, active_uris }
+        }
+        other => other
+    }
+}
+
+priv fn refresh_once(mut be: LspBackend, can_retry: bool) -> RefreshAttempt needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     lsp_ensure_roots(mut be)
     if be.open_docs.len() == 0u64 {
         lsp_clear_index(mut be)
-        return .Diagnostics { batch: [], active_uris: .Some(Set.new()) }
+        return .Done(.Diagnostics { batch: [], active_uris: .Some(Set.new()) })
     }
     if be.cfg.root.len() == 0u64 {
         lsp_clear_index(mut be)
-        return lsp_build_diag_reply(be.open_docs, Map.new())
+        return .Done(lsp_build_diag_reply(be.open_docs, Map.new()))
     }
     // Reuse the sorted-URI winner map so `overlays` and `uri_by_rel` always pick the exact same
     // winner when two client URIs alias one file (external `.blood/pkgs/<hash>` excluded).
@@ -155,7 +215,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     open_rels.sort()
     if open_rels.len() == 0u64 {
         lsp_clear_index(mut be)
-        return lsp_build_diag_reply(be.open_docs, Map.new())
+        return .Done(lsp_build_diag_reply(be.open_docs, Map.new()))
     }
 
     let disk = blood.drive_core.system_disk()
@@ -169,7 +229,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                 .Some(p) if !p.is_empty() => p
                 .Some(_) | .None => open_rels[0].clone()
             }
-            return lsp_single_fault_reply(be, target, open_rels[0], text, blood.Code.ManifestRefused, uri_by_rel, Set.new())
+            return .Done(lsp_single_fault_reply(be, target, open_rels[0], text, blood.Code.ManifestRefused, uri_by_rel, Set.new()))
         }
     }
     let std_err: Option<str> = try {
@@ -185,14 +245,14 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         be.std_stamp = ""
         be.std_lib = QueryStd { frozen: true }
         be.std_cache = .None
-        return lsp_fail_reply(why)
+        return .Done(lsp_fail_reply(why))
     }
     let cmd = Command.Check { names: [] }
     let request = qv2_request(be.cfg.db, cmd, be.cfg.identity)
     request.copy_answers = false
     let std_cache = be.std_lib.pack_path(request.mode)
     if be.std_lib.mount(mut program) is .Some(_) {
-        return lsp_fail_reply("std-store mount collision for ${be.cfg.root}")
+        return .Done(lsp_fail_reply("std-store mount collision for ${be.cfg.root}"))
     }
     let upstream_pkgs = Set.new<str>()
     let upstream_paths = Set.new<str>()
@@ -215,12 +275,20 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     let reuse_capture = request.mode is .Incremental && be.cfg.db.len() > 0u64 && admit_has_head(k2_store_dir(be.cfg.db)) is .Ok(true)
     let capture = query_v2_capture_with_overlays(mut disk, be.cfg.root, program, overlays, mut be.stats, reuse_capture)
     if capture.faults.len() != 0u64 {
-        return lsp_located_faults_reply(be, capture.faults, capture.delta, uri_by_rel, upstream_paths)
+        return .Done(lsp_located_faults_reply(be, capture.faults, capture.delta, uri_by_rel, upstream_paths))
     }
 
     let (owner, using_scratch) = match lsp_open_session(mut be) {
         .Ok(pair) => pair
-        .Err(why) => return lsp_fail_reply("open store failed: $why")
+        .Err(why) => return .Done(lsp_fail_reply("open store failed: $why"))
+    }
+    let retry: Option<RefreshRetry> = if can_retry && !using_scratch {
+        .Some(RefreshRetry {
+            store_dir: k2_store_dir(be.cfg.db),
+            anchor: owner.anchor(),
+        })
+    } else {
+        .None
     }
     if using_scratch {
         request.cache_dir = ""
@@ -259,11 +327,11 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                     let rows = match enrich_migration_hints(disk, .Rejected(move faults)) {
                         .Rejected(enriched) => enriched
                         .Duplicate | .Malformed | .Query =>
-                            return lsp_fail_reply("refresh failed: unexpected import fault")
+                            return .Done(lsp_fail_reply("refresh failed: unexpected import fault"))
                     }
-                    return lsp_located_faults_reply(
+                    return .Done(lsp_located_faults_reply(
                         be, rows, capture.delta, uri_by_rel, upstream_paths,
-                    )
+                    ))
                 }
                 .FallbackParseFault => { fallback_bodies = .Full; .None }
                 .Fallback => .None
@@ -309,7 +377,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         capture = query_v2_capture_with_overlays(mut disk, be.cfg.root, program, overlays, mut be.stats, false)
         if capture.faults.len() != 0u64 {
             let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
-            return lsp_located_faults_reply(be, capture.faults, capture.delta, uri_by_rel, upstream_paths)
+            return .Done(lsp_located_faults_reply(be, capture.faults, capture.delta, uri_by_rel, upstream_paths))
         }
     }
     let overlay_used = false
@@ -347,7 +415,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         }
         if load_err is .Some(why) {
             let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
-            return lsp_fail_reply(why)
+            return .Done(lsp_fail_reply(why))
         }
         sites = ImportSites {}
         let imp_prof = blood.drive_core.RunProfile.off()
@@ -359,14 +427,14 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                     let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
                 }
                 return match enrich_migration_hints(disk, move fault) {
-                    .Rejected(rows) => lsp_located_faults_reply(be, rows, capture.delta, uri_by_rel, upstream_paths)
+                    .Rejected(rows) => .Done(lsp_located_faults_reply(be, rows, capture.delta, uri_by_rel, upstream_paths))
                     .Duplicate(name) => {
                         let label = blood.declared_join(name.ns, name.label)
                         let who = "${name.pkg}:$label"
-                        lsp_single_fault_reply(be, open_rels[0u64], open_rels[0u64], "'$who' is claimed twice or against the wrong branch", blood.Code.DuplicateDefinition, uri_by_rel, upstream_paths)
+                        .Done(lsp_single_fault_reply(be, open_rels[0u64], open_rels[0u64], "'$who' is claimed twice or against the wrong branch", blood.Code.DuplicateDefinition, uri_by_rel, upstream_paths))
                     }
-                    .Malformed(msg) => lsp_single_fault_reply(be, open_rels[0u64], open_rels[0u64], msg, blood.Code.Syntax, uri_by_rel, upstream_paths)
-                    .Query(qf) => lsp_fail_reply("import query fault: ${qv2_query_fault_text(qf)}")
+                    .Malformed(msg) => .Done(lsp_single_fault_reply(be, open_rels[0u64], open_rels[0u64], msg, blood.Code.Syntax, uri_by_rel, upstream_paths))
+                    .Query(qf) => refresh_fault_outcome("import query fault", qf, retry)
                 }
             }
         }
@@ -379,7 +447,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     sites.library.prefix = .None
     if (try blood.query.ingest_mounted(mut owner, move imported, move prefix)) is .Err(qf) {
         return_session_on_fault(mut be.resident, move owner, qf)
-        return lsp_fail_reply("ingest failed: ${qv2_query_fault_text(qf)}")
+        return refresh_fault_outcome("ingest failed", qf, retry)
     }
     let ct_key = blood.query.close_target_key()
     let const_phase: blood_core.Phase = .Access
@@ -395,7 +463,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         .Ok(p) => p
         .Err(qf) => {
             return_session_on_fault(mut be.resident, move owner, qf)
-            return lsp_fail_reply("pin checkout failed: ${qv2_query_fault_text(qf)}")
+            return refresh_fault_outcome("pin checkout failed", qf, retry)
         }
     }
     let lazy_decls = overlay_used || lazy_catalog_used
@@ -418,7 +486,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         .Ok(r) => r
         .Err(qf) => {
             return_session_on_fault(mut be.resident, move owner, qf)
-            return lsp_fail_reply("read open failed: ${qv2_query_fault_text(qf)}")
+            return refresh_fault_outcome("read open failed", qf, retry)
         }
     }
     let idx_err: Option<blood.query.QueryFault> = try {
@@ -429,7 +497,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     }
     if idx_err is .Some(qf) {
         return_session_on_fault(mut be.resident, move owner, qf)
-        return lsp_fail_reply("index failed: ${qv2_query_fault_text(qf)}")
+        return refresh_fault_outcome("index failed", qf, retry)
     }
     for i in 0..std.num.min<u64>(capture.digests.len(), program.files.len()) {
         let rel = cli_path_key(program.files[i].path)
@@ -448,7 +516,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     if open_products.len() == 0u64 {
         be.failing_closed = Set.new()
         let _ = blood.query.ResidentState.put_session(mut be.resident, move owner)
-        return lsp_build_diag_reply(be.open_docs, Map.new())
+        return .Done(lsp_build_diag_reply(be.open_docs, Map.new()))
     }
     let retained_closed = lsp_retained_closed_defs(
         read, be.failing_closed, uri_by_rel, upstream_pkgs, const_phase,
@@ -469,14 +537,14 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     be.std_lib.attach_proof_dir(std_cache, mut request)
     let cs = match (try blood.query.QuerySession.inspect_resident(mut be.resident, move owner, request)) {
         .Ok(s) => s
-        .Err(qf) => return lsp_fail_reply("inspect failed: ${qv2_query_fault_text(qf)}")
+        .Err(qf) => return refresh_fault_outcome("inspect failed", qf, retry)
     }
     let sink = LspDiagSink {}
     if !lsp_collect_wave_diags(
         be, mut cs, read, uri_by_rel, upstream_paths, .Reported, mut sink,
     ) {
         blood.query.QuerySession.into_resident(move cs, mut be.resident)
-        return lsp_fail_reply("refresh failed: malformed fault payload")
+        return .Done(lsp_fail_reply("refresh failed: malformed fault payload"))
     }
     let missing: Vec<blood_core.Product> =
         if retry_owner is .Some && lsp_any_root_refused(cs, saved_open.view_of()) {
@@ -493,13 +561,13 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                 mut be.resident, move extra_owner, request,
             )) {
                 .Ok(s) => s
-                .Err(qf) => return lsp_fail_reply("inspect failed: ${qv2_query_fault_text(qf)}")
+                .Err(qf) => return refresh_fault_outcome("inspect failed", qf, retry)
             }
             let ok = lsp_collect_wave_diags(
                 be, mut cs_closed, read, uri_by_rel, upstream_paths, .RootCausesOnly, mut sink,
             )
             blood.query.QuerySession.into_resident(move cs_closed, mut be.resident)
-            if !ok { return lsp_fail_reply("refresh failed: malformed fault payload") }
+            if !ok { return .Done(lsp_fail_reply("refresh failed: malformed fault payload")) }
         }
         .None => ()
     }
@@ -512,7 +580,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         }
     }
     be.failing_closed = move next_failing_closed
-    lsp_build_diag_reply(be.open_docs, sink.by_uri)
+    .Done(lsp_build_diag_reply(be.open_docs, sink.by_uri))
 }
 
 /// Which issues `lsp_collect_wave_diags` keeps from a completed query wave.
@@ -850,35 +918,162 @@ priv fn lsp_resolve_hover(
     blood.lsp.build_hover(be.defs[ti].sig, be.defs[ti].doc, "", hover_span, snap.line_index, snap.text, be.encoding)
 }
 
-priv fn lsp_handle_initialize(mut be: LspBackend, root_uri: Option<str>, root_path: Option<str>, encoding: blood.lsp.PositionEncoding) needs { std.os.Libc, std.sys.Fs } {
-    be.encoding = encoding
-    let cwd = blood.drive_core.call_cwd() ?? "/"
-    let raw_root = if be.cfg.root.len() > 0u64 {
-        be.cfg.root.clone()
-    } else if root_uri is .Some(u) && (try blood.lsp.uri_to_path(u)) is .Ok(p) {
-        p
-    } else if root_path is .Some(p) && p.len() > 0u64 {
-        p
-    } else {
-        cwd.clone()
+priv fn lsp_reset_bound_root(mut be: LspBackend) needs { std.os.Libc } {
+    blood.query.ResidentState.close(mut be.resident)
+    release_cli_store_lease(
+        std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut be.store_lease, .None),
+    )
+    lsp_clear_index(mut be)
+    be.stats = StatCacheV3 {}
+    if be.scratch_db is .Some(dir) {
+        std.os.remove_all(dir) ?? ()
+        be.scratch_db = .None
     }
+    be.cfg.root = ""
+    be.client_root = ""
+    be.cfg.db = ""
+}
+
+priv fn lsp_discover_dir_root(
+    cwd: str,
+    raw_root: str,
+) -> (str, str, str) needs { std.os.Libc, std.sys.Fs } {
     let abs_raw = lsp_normalize_abs(cwd, raw_root)
     let canon_raw = lsp_resolve_path(abs_raw)
     let disk = blood.drive_core.system_disk()
     let discovered = query_v2_cwd_root_from(mut disk, canon_raw) ?? canon_raw.clone()
     let canon_root = lsp_resolve_path(lsp_normalize_abs(cwd, discovered))
-    if be.cfg.root != canon_root { be.stats = StatCacheV3 {} }
+    (abs_raw, canon_raw, canon_root)
+}
+
+/// Resolves a `file://` URI (following file symlinks before taking the parent, while keeping
+/// `raw_parent` for directory symlinks) to `(parent_for_client, canon_root)`.
+priv fn lsp_discover_uri_root(
+    cwd: str,
+    uri: str,
+) -> Option<(str, str)> needs { std.os.Libc, std.sys.Fs } {
+    let .Ok(raw_path) = (try blood.lsp.uri_to_path(uri)) else { return .None }
+    let flavor = std.path.host_flavor()
+    let resolved = lsp_resolve_path(raw_path)
+    let .Ok(res_parent) = (try std.path.parent_in(flavor, resolved)) else { return .None }
+    if res_parent.len() == 0 { return .None }
+    let parent = if (try std.path.parent_in(flavor, raw_path)) is .Ok(raw_parent)
+        && raw_parent.len() > 0 && lsp_resolve_path(raw_parent) == res_parent
+    {
+        raw_parent
+    } else {
+        res_parent
+    }
+    let (_, _, canon_root) = lsp_discover_dir_root(cwd, parent)
+    .Some((parent, canon_root))
+}
+
+priv fn lsp_rootless_has_open_in_root(
+    be: LspBackend,
+    cwd: str,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if be.cfg.root.len() == 0 { return false }
+    for uri in be.open_docs.keys_view() {
+        if lsp_discover_uri_root(cwd, uri) is .Some((_, root)) && root == be.cfg.root
+            && lsp_rel_path(be.cfg.root, uri) is .Some(rel)
+            && !blood.drive_core.pkg_external_dir(rel)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lsp_bind_root(
+    mut be: LspBackend,
+    cwd: str,
+    raw_root: str,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let (abs_raw, canon_raw, canon_root) = lsp_discover_dir_root(cwd, raw_root)
+    if be.roots_ready && be.cfg.root == canon_root { return false }
+    let changed = be.cfg.root != canon_root
+    if changed {
+        if be.cfg.root.len() > 0 {
+            lsp_reset_bound_root(mut be)
+        } else {
+            be.stats = StatCacheV3 {}
+        }
+    }
     be.cfg.root = canon_root.clone()
     be.client_root = lsp_client_root_for(abs_raw, canon_raw, canon_root)
-    if be.cfg.db.len() == 0 {
-        let (resolved_db, lease) = lsp_resolve_default_db(be.cfg.root, be.cfg.slot, be.cfg.cache_root)
+    if be.configured_db.len() == 0 {
+        let (resolved_db, lease) = lsp_resolve_default_db(
+            be.cfg.root, be.cfg.slot, be.cfg.cache_root,
+        )
         be.cfg.db = resolved_db
-        release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut be.store_lease, move lease))
+        release_cli_store_lease(
+            std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(
+                mut be.store_lease, move lease,
+            ),
+        )
     } else {
-        let abs_db = lsp_normalize_abs(cwd, be.cfg.db)
-        be.cfg.db = if be.cfg.db_from_env { lsp_check_env_db(be.cfg.root, abs_db) } else { abs_db }
+        be.cfg.db = if be.cfg.db_from_env {
+            lsp_check_env_db(be.cfg.root, be.configured_db)
+        } else {
+            be.configured_db.clone()
+        }
     }
     be.roots_ready = true
+    changed
+}
+
+/// In rootless mode, binds `be` to the workspace/package root enclosing `uri` (or its parent
+/// directory when no manifest exists). Returns true when the active root changed.
+priv fn lsp_rootless_bind_uri(
+    mut be: LspBackend,
+    uri: str,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    if !be.rootless { return false }
+    let cwd = blood.drive_core.call_cwd() ?? "/"
+    let .Some((parent, _)) = lsp_discover_uri_root(cwd, uri) else { return false }
+    lsp_bind_root(mut be, cwd, parent)
+}
+
+/// Rebinds and refreshes when a rootless navigation request targets an open file whose discovered
+/// root differs from the currently bound root.
+priv fn lsp_rootless_focus_doc(
+    mut be: LspBackend,
+    uri: str,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if !be.rootless || !be.open_docs.contains_str(uri) { return }
+    if lsp_rootless_bind_uri(mut be, uri) {
+        let _ = lsp_refresh(mut be)
+    }
+}
+
+priv fn lsp_handle_initialize(
+    mut be: LspBackend,
+    root_uri: Option<str>,
+    root_path: Option<str>,
+    encoding: blood.lsp.PositionEncoding,
+) needs { std.os.Libc, std.sys.Fs } {
+    be.encoding = encoding
+    let cwd = blood.drive_core.call_cwd() ?? "/"
+    be.configured_db = if be.cfg.db.len() > 0 { lsp_normalize_abs(cwd, be.cfg.db) } else { "" }
+    let raw_root: Option<str> = if be.cfg.root.len() > 0u64 {
+        .Some(be.cfg.root.clone())
+    } else if root_uri is .Some(u) && (try blood.lsp.uri_to_path(u)) is .Ok(p) {
+        .Some(p)
+    } else if root_path is .Some(p) && p.len() > 0u64 {
+        .Some(p.clone())
+    } else {
+        .None
+    }
+    match raw_root {
+        .Some(raw) => {
+            be.rootless = false
+            let _ = lsp_bind_root(mut be, cwd, raw)
+        }
+        .None => {
+            be.rootless = true
+            be.roots_ready = true
+        }
+    }
 }
 
 /// Executes one `blood.lsp.LspAction` against `be` and returns its matching `LspReply`.
@@ -894,6 +1089,7 @@ priv fn lsp_backend_handle(
         .DidOpen { doc } => {
             let uri = doc.uri.clone()
             be.open_docs.insert(uri.clone(), doc)
+            let _ = lsp_rootless_bind_uri(mut be, uri)
             let reply = lsp_refresh(mut be)
             if be.has_indexed && !be.snapshots.entries.contains_str(uri)
                 && lsp_rel_path(be.cfg.root, uri) is .Some(rel)
@@ -912,10 +1108,15 @@ priv fn lsp_backend_handle(
             reply
         }
         .DidChange { doc } => {
-            be.open_docs.insert(doc.uri.clone(), doc)
+            let uri = doc.uri.clone()
+            be.open_docs.insert(uri.clone(), doc)
+            let _ = lsp_rootless_bind_uri(mut be, uri)
             lsp_refresh(mut be)
         }
-        .DidSave { .. } => lsp_refresh(mut be)
+        .DidSave { uri } => {
+            if be.open_docs.contains_str(uri) { let _ = lsp_rootless_bind_uri(mut be, uri) }
+            lsp_refresh(mut be)
+        }
         .DidClose { uri } => {
             let _ = be.open_docs.remove(uri)
             if !be.open_docs.is_empty()
@@ -936,14 +1137,30 @@ priv fn lsp_backend_handle(
                 }
             }
             if be.open_docs.len() > 0u64 {
+                if be.rootless {
+                    let cwd = blood.drive_core.call_cwd() ?? "/"
+                    if !lsp_rootless_has_open_in_root(be, cwd) {
+                        let rem: Vec<str> = [u.clone() for u in be.open_docs.keys_view()]
+                        rem.sort()
+                        for next_uri in rem {
+                            if lsp_rootless_bind_uri(mut be, next_uri)
+                                && lsp_rootless_has_open_in_root(be, cwd)
+                            {
+                                break
+                            }
+                        }
+                        if !lsp_rootless_has_open_in_root(be, cwd) { lsp_reset_bound_root(mut be) }
+                    }
+                }
                 lsp_refresh(mut be)
             } else {
-                lsp_clear_index(mut be)
+                if be.rootless { lsp_reset_bound_root(mut be) } else { lsp_clear_index(mut be) }
                 .Diagnostics { batch: [], active_uris: .Some(Set.new()) }
             }
         }
         .Hover { id, doc, byte_offset, token } => {
             lsp_ensure_roots(mut be)
+            lsp_rootless_focus_doc(mut be, doc.uri)
             let result: Option<blood.lsp.Hover> = if !be.has_indexed {
                 .None
             } else {
@@ -953,6 +1170,7 @@ priv fn lsp_backend_handle(
         }
         .Definition { id, doc, byte_offset, token } => {
             lsp_ensure_roots(mut be)
+            lsp_rootless_focus_doc(mut be, doc.uri)
             let result: Option<blood.lsp.Location> = if !be.has_indexed {
                 .None
             } else {
@@ -962,6 +1180,7 @@ priv fn lsp_backend_handle(
         }
         .DocumentSymbols { id, doc, token } => {
             lsp_ensure_roots(mut be)
+            lsp_rootless_focus_doc(mut be, doc.uri)
             let open_uris = lsp_open_uri_by_rel(be)
             let result: Vec<blood.lsp.DocumentSymbol> = match lsp_rel_path(be.cfg.root, doc.uri) {
                 .Some(rel) => if open_uris.get_view_str(rel) is .Some(win_uri)
