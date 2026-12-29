@@ -461,3 +461,248 @@ test "node edit free_plan_ok validates bounds, link targets including coalesced 
     assert (try slab_remove(mut buf, 0, 0, 512, 8, 1, 0, ne_test_fp(1, 500, 0, 16))) is .Err(.Corrupt)
     assert buf.view_of().eq(snap.view_of())
 }
+
+priv fn node_edit_integrity_ok(mut db: Database) -> bool needs { std.sys.Fs } fails { Error } {
+    let st = db.prepare("PRAGMA integrity_check")?
+    let res: Result<bool, Error> = try {
+        let first = st.step(mut db)?
+        if !(first is .Row) { false }
+        else {
+            let ok = match st.column(0)? {
+                .Text(b) => b.view_of().eq(b"ok"),
+                _ => false,
+            }
+            let second = st.step(mut db)?
+            ok && second is .Done
+        }
+    }
+    checked_finish(move st, mut db)?
+    res?
+}
+
+test "node edit split settles interior parent in place and keeps sibling leaf cache warm" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, v INT, pad TEXT)")?
+        let _ = db.exec("BEGIN")?
+        let ins = db.prepare("INSERT INTO t(id, v, pad) VALUES (?1, ?2, 'padding-payload-0123456789abcdef')")?
+        let r1: Result<(), Error> = try {
+            for i in 1..61i64 {
+                ins.bind(1, .Int(i * 100))?
+                ins.bind(2, .Int(i))?
+                assert fd_step(mut ins, mut db)? == .Done
+            }
+            // Prime LeafCache on a distant high leaf and on the leftmost leaf (slot 0).
+            ins.bind(1, .Int(5950))?
+            ins.bind(2, .Int(5950))?
+            assert fd_step(mut ins, mut db)? == .Done
+            let high_depth = db.session.tree.path.len()
+            assert high_depth == 2
+            let root_pg = db.session.tree.path[0].page
+            let high_leaf = db.session.tree.path[1].page
+
+            ins.bind(1, .Int(50))?
+            ins.bind(2, .Int(50))?
+            assert fd_step(mut ins, mut db)? == .Done
+            assert db.session.tree.path[0].child == 0
+            let low_leaf = db.session.tree.path[1].page
+            assert (low_leaf.raw & LC_MASK) != (high_leaf.raw & LC_MASK)
+            assert header(db.session.pager).freelist_trunk == 0
+
+            let gen0 = db.session.tree.lc_gen
+            assert gen0 != 0
+            assert db.session.tree.rt_gen == gen0
+            assert db.session.tree.rt_root == root_pg.raw
+
+            // Capture slot 0's cell body offset on root; an in-place gap insert keeps it stationary at slot 1.
+            let rt0 = fetch(mut db.session.pager, root_pg, .Current, .Seek)?
+            let rn0 = tr_head(page_view(db.session.pager, rt0)?, root_pg, db.session.pager.pool.geometry, tt_table(root_pg.raw))?
+            assert rn0.count >= 3
+            let old_cell0_off = be16(page_view(db.session.pager, rt0)?, rn0.first.to_u64())?
+
+            let pages_before = page_count(db.session.pager)
+            let split_at = 0i64
+            let k = 1i64
+            while k < 40 {
+                ins.bind(1, .Int(k))?
+                ins.bind(2, .Int(k))?
+                assert fd_step(mut ins, mut db)? == .Done
+                if page_count(db.session.pager) > pages_before {
+                    split_at = k
+                    break
+                }
+                k += 1
+            }
+            assert split_at > 0
+            assert page_count(db.session.pager) == pages_before + 1
+            let new_leaf = PageId { raw: (pages_before + 1).to_u32() }
+
+            // Untouched sibling leaf stays cached at gen0; split pages and root are dropped.
+            assert db.session.tree.lc_gen == gen0
+            assert db.session.tree.lc_mutation == db.session.pager.mutation
+            assert db.session.tree.rt_gen == 0
+            let he = db.session.tree.lc_entries[(high_leaf.raw & LC_MASK).to_u64()]
+            assert he.page == high_leaf.raw
+            assert he.gen == gen0
+            let le = db.session.tree.lc_entries[(low_leaf.raw & LC_MASK).to_u64()]
+            assert le.page != low_leaf.raw || le.gen != gen0
+            let ne = db.session.tree.lc_entries[(new_leaf.raw & LC_MASK).to_u64()]
+            assert ne.page != new_leaf.raw || ne.gen != gen0
+
+            // Root gained one divider in place and shifted old cell 0's pointer without moving its body.
+            let rt1 = fetch(mut db.session.pager, root_pg, .Current, .Seek)?
+            let rb1 = page_view(db.session.pager, rt1)?
+            let rn1 = tr_head(rb1, root_pg, db.session.pager.pool.geometry, tt_table(root_pg.raw))?
+            assert rn1.count == rn0.count + 1
+            let slot1_off = be16(rb1, rn1.first.to_u64() + 2)?
+            assert slot1_off == old_cell0_off
+            assert be32(rb1, slot1_off.to_u64())? == new_leaf.raw
+            let slot0_off = be16(rb1, rn1.first.to_u64())?
+            assert be32(rb1, slot0_off.to_u64())? == low_leaf.raw
+
+            // Populate the freelist, then verify a split consuming a free page does not keep lc_mutation synced.
+            let _ = db.exec("DELETE FROM t WHERE id >= 2000 AND id <= 5000")?
+            assert header(db.session.pager).freelist_trunk != 0
+            let free_before = header(db.session.pager).freelist_pages
+            assert free_before > 0
+            // Re-prime LeafCache on a non-splitting insert.
+            ins.bind(1, .Int(5850))?
+            ins.bind(2, .Int(5850))?
+            assert fd_step(mut ins, mut db)? == .Done
+            assert db.session.tree.lc_mutation == db.session.pager.mutation
+            let reused = false
+            let m = 51i64
+            while m < 99 {
+                ins.bind(1, .Int(m))?
+                ins.bind(2, .Int(m))?
+                assert fd_step(mut ins, mut db)? == .Done
+                if header(db.session.pager).freelist_pages < free_before {
+                    reused = true
+                    break
+                }
+                m += 1
+            }
+            assert reused
+            assert db.session.tree.lc_mutation != db.session.pager.mutation
+        }
+        checked_finish(move ins, mut db)?
+        if r1 is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert node_edit_integrity_ok(mut db)?
+    }
+}
+
+test "node edit split promotes secondary index and 3-level table dividers cleanly" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, k INT, pad TEXT); CREATE INDEX ix ON t(k, pad)")?
+        let _ = db.exec("BEGIN")?
+        let ins = db.prepare("INSERT INTO t(id, k, pad) VALUES (?1, ?2, 'idx-pad-0123456789abcdef')")?
+        let n = 600i64
+        let ri: Result<(), Error> = try {
+            // 197 is coprime to 600, scattering inserts across interior and right-edge slots.
+            for i in 0..n {
+                let id = ((i * 197 + 41) % n) + 1
+                let kv = ((i * 313 + 7) % n)
+                ins.bind(1, .Int(id))?
+                ins.bind(2, .Int(kv))?
+                assert fd_step(mut ins, mut db)? == .Done
+            }
+        }
+        checked_finish(move ins, mut db)?
+        if ri is .Err(e) { fail e }
+        let _ = db.exec("COMMIT")?
+        assert connection_int(mut db, "SELECT COUNT(*) FROM t")? == n
+        assert connection_int(mut db, "SELECT SUM(id) FROM t")? == n * (n + 1) / 2
+        assert connection_int(mut db, "SELECT COUNT(*) FROM t WHERE k >= 100 AND k < 250")? == 150
+        assert node_edit_integrity_ok(mut db)?
+    }
+}
+
+test "node edit try_insert_parent_divider guards fragmented interior parent and gap bounds" {
+    // Exact node_gap_fits_unfragmented boundaries (first=12, count=2 -> end=16, end+2=18).
+    let n_fit = Node { kind: .TableBranch, first: 12, count: 2, content: 26, right: .Some(pg(9)), free_bytes: 0 }
+    assert node_gap_fits_unfragmented(n_fit, 8)
+    assert !node_gap_fits_unfragmented(n_fit, 9)
+    let n_pad = Node { kind: .TableBranch, first: 12, count: 2, content: 22, right: .Some(pg(9)), free_bytes: 0 }
+    assert node_gap_fits_unfragmented(n_pad, 1)
+    let n_tight = Node { kind: .TableBranch, first: 12, count: 2, content: 21, right: .Some(pg(9)), free_bytes: 0 }
+    assert !node_gap_fits_unfragmented(n_tight, 1)
+    let n_small = Node { kind: .TableBranch, first: 12, count: 0, content: 3, right: .Some(pg(9)), free_bytes: 0 }
+    assert !node_gap_fits_unfragmented(n_small, 4)
+
+    // encode_split_divider rejects malformed promoting cell spans instead of trapping.
+    let bad = neighborhood_new()
+    bad.bytes.push_bytes(b"abcd")
+    bad.cells.push(LocalCell { begin: 0, end: 2, left: .None, rowid: .None })
+    bad.cells.push(LocalCell { begin: 3, end: 2, left: .None, rowid: .None })
+    bad.cuts.push(1)
+    bad.cuts.push(2)
+    let div_out = std.bytes.Bytes.new()
+    assert (try encode_split_divider(bad, .IndexLeaf, pg(3), mut div_out)) is .Err(.Corrupt)
+    bad.cells[1] = LocalCell { begin: 1, end: 5, left: .None, rowid: .None }
+    assert (try encode_split_divider(bad, .IndexLeaf, pg(3), mut div_out)) is .Err(.Corrupt)
+
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory([], .Exclusive)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA page_size=512; CREATE TABLE t(id INTEGER PRIMARY KEY, pad TEXT)")?
+        let _ = db.exec("BEGIN")?
+        let ins = db.prepare("INSERT INTO t(id, pad) VALUES (?1, 'padding-payload-0123456789abcdef')")?
+        let ri: Result<(), Error> = try {
+            for i in 1..60i64 {
+                ins.bind(1, .Int(i * 10))?
+                assert fd_step(mut ins, mut db)? == .Done
+            }
+        }
+        checked_finish(move ins, mut db)?
+        if ri is .Err(e) { fail e }
+
+        let root = pg(2)
+        let spec = tt_table(2)
+        let g = db.session.pager.pool.geometry
+        let t0 = fetch(mut db.session.pager, root, .Current, .Seek)?
+        let n0 = tr_head(page_view(db.session.pager, t0)?, root, g, spec)?
+        assert n0.kind is .TableBranch
+        assert n0.count >= 3
+        let c0 = tr_child(mut db.session.pager, .Current, root, n0, 0)?
+        let out = encoded_new()
+        let div = std.bytes.Bytes.new()
+        div.push_u32_be(c0.raw)
+        put_varint(mut div, 5u64)
+
+        // Mismatched left pointer on an unfragmented interior slot fails Corrupt.
+        let t_chk = fetch(mut db.session.pager, root, .Current, .Seek)?
+        assert (try try_insert_parent_divider(mut db.session.pager, spec, root, t_chk, n0, 0, pg(c0.raw + 1), pg(99), div.view_of(), mut out)) is .Err(.Corrupt)
+
+        // Remove slot 1 (not at content start) to create a nonzero freeblock head on root.
+        let t_rm = fetch(mut db.session.pager, root, .Current, .Seek)?
+        assert plan_node(page_view(db.session.pager, t_rm)?, root, g, spec, n0, .Remove(1), [], mut out)?
+        let w = writable(mut db.session.pager, permit_page(db.session.pager, root, .Existing)?)?
+        patch_page(mut db.session.pager, move w, .Program(out.ops.view_of(), out.bytes.view_of()))?
+
+        let t_frag = fetch(mut db.session.pager, root, .Current, .Seek)?
+        let b_frag = page_view(db.session.pager, t_frag)?
+        assert be16(b_frag, 1)? != 0
+        let n_frag = tr_head(b_frag, root, g, spec)?
+        let mut_before = db.session.pager.mutation
+        // Interior slot must decline in-place patching when a freeblock exists.
+        assert !try_insert_parent_divider(mut db.session.pager, spec, root, t_frag, n_frag, 0, c0, pg(99), div.view_of(), mut out)?
+        assert db.session.pager.mutation == mut_before
+
+        // Right-edge slot (slot == count) may still patch because low + 8 never moves.
+        let .Some(old_right) = n_frag.right else { fail Error.Corrupt }
+        div.clear()
+        div.push_u32_be(old_right.raw)
+        put_varint(mut div, 9999u64)
+        let t_frag2 = fetch(mut db.session.pager, root, .Current, .Seek)?
+        assert try_insert_parent_divider(mut db.session.pager, spec, root, t_frag2, n_frag, n_frag.count, old_right, pg(99), div.view_of(), mut out)?
+        let t_after = fetch(mut db.session.pager, root, .Current, .Seek)?
+        let n_after = tr_head(page_view(db.session.pager, t_after)?, root, g, spec)?
+        assert n_after.count == n_frag.count + 1
+        assert n_after.right == .Some(pg(99))
+        let _ = db.exec("ROLLBACK")?
+    }
+}
