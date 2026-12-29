@@ -1,0 +1,552 @@
+/// Page compression, header emission, page splitting, and column-chunk writing.
+namespace parquet
+
+/// Reusable scratch buffers shared across pages and row groups inside [[Writer]].
+priv struct WriteScratch {
+    priv raw_page: Vec<u8>,
+    priv comp_page: Vec<u8>,
+    priv header_buf: Vec<u8>,
+    priv def_buf: Vec<u8>,
+    priv codes: Vec<u32>,
+    priv snappy: Option<snappy.CompressScratch>,
+    priv deflate: Option<std.compress.deflate.CompressScratch>,
+    priv zstd: Option<std.compress.zstd.CompressScratch>,
+}
+
+priv fn write_scratch_new() -> WriteScratch {
+    WriteScratch {
+        raw_page: [],
+        comp_page: [],
+        header_buf: [],
+        def_buf: [],
+        codes: [],
+        snappy: .None,
+        deflate: .None,
+        zstd: .None,
+    }
+}
+
+/// Compress `src` into `comp_out` (cleared first) using `codec` and lazily initialized scratch.
+/// Caller should skip this for `Uncompressed` to avoid an extra copy.
+priv fn compress_page_into(
+    codec: CompressionCodec,
+    src: [u8],
+    mut snappy_slot: Option<snappy.CompressScratch>,
+    mut deflate_slot: Option<std.compress.deflate.CompressScratch>,
+    mut zstd_slot: Option<std.compress.zstd.CompressScratch>,
+    mut comp_out: Vec<u8>,
+) fails { Writer.Error } {
+    comp_out.clear()
+    errdefer comp_out.clear()
+    match codec {
+        .Uncompressed => {
+            comp_out.reserve_u8(src.len())
+            comp_out.push_bytes(src)
+        },
+        .Snappy => {
+            let taken = std.mem.replace<Option<snappy.CompressScratch>>(mut snappy_slot, .None)
+            let sc = match move taken {
+                .Some(s) => s,
+                .None => snappy.CompressScratch.new(),
+            }
+            defer { snappy_slot = .Some(move sc) }
+            // snappy.compress_into/compress_slice only emit OutputTooLarge; the other 5 are decode-only.
+            let _ = snappy.compress_into(src, mut sc, mut comp_out) catch {
+                snappy.Error.OutputTooLarge
+                | snappy.Error.Truncated
+                | snappy.Error.Corrupt
+                | snappy.Error.BadMagic
+                | snappy.Error.UnsupportedChunk
+                | snappy.Error.ChecksumMismatch => fail .SizeLimit,
+            }
+        },
+        .Gzip => {
+            let taken = std.mem.replace<Option<std.compress.deflate.CompressScratch>>(mut deflate_slot, .None)
+            let sc = match move taken {
+                .Some(s) => s,
+                .None => std.compress.deflate.CompressScratch.new(),
+            }
+            defer { deflate_slot = .Some(move sc) }
+            let _ = std.compress.gzip.compress_with_scratch_into(src, mut sc, mut comp_out)
+        },
+        .Zstd => {
+            let taken = std.mem.replace<Option<std.compress.zstd.CompressScratch>>(mut zstd_slot, .None)
+            let sc = match move taken {
+                .Some(s) => s,
+                .None => std.compress.zstd.CompressScratch.new(),
+            }
+            defer { zstd_slot = .Some(move sc) }
+            let _ = std.compress.zstd.compress_with_scratch_into(src, mut sc, mut comp_out)
+        },
+        .Lzo | .Brotli | .Lz4 | .Lz4Raw => fail .UnsupportedCodec { codec },
+    }
+}
+
+/// Emit a dictionary page from `raw_payload` into `out`, returning `(uncomp_total, comp_total)`
+/// including the serialized Thrift `PageHeader`.
+priv fn emit_dictionary_page(
+    raw_payload: [u8],
+    num_entries: u64,
+    codec: CompressionCodec,
+    page_crc: bool,
+    mut sc: WriteScratch,
+    mut out: Vec<u8>,
+) -> (u64, u64) fails { Writer.Error } {
+    let uncomp_len: u64 = raw_payload.len()
+    if uncomp_len > MAX_PAGE_BYTES {
+        fail .SizeLimit
+    }
+    let use_comp: bool = codec != .Uncompressed
+    if use_comp {
+        compress_page_into(
+            codec,
+            raw_payload,
+            mut sc.snappy,
+            mut sc.deflate,
+            mut sc.zstd,
+            mut sc.comp_page,
+        )?
+    }
+    let body: [u8] = if use_comp { sc.comp_page.view_of() } else { raw_payload }
+    let comp_len: u64 = body.len()
+    if comp_len > MAX_PAGE_BYTES {
+        fail .SizeLimit
+    }
+    let crc: Option<i32> = if page_crc {
+        .Some(std.hash.crc32(body).to_i32())
+    } else {
+        .None
+    }
+    let uncomp_i32: i32 = checked_u64_to_i32(uncomp_len)?
+    let comp_i32: i32 = checked_u64_to_i32(comp_len)?
+    let count_i32: i32 = checked_u64_to_i32(num_entries)?
+    sc.header_buf.clear()
+    encode_dictionary_page_header(mut sc.header_buf, uncomp_i32, comp_i32, crc, count_i32)
+    let hdr_len: u64 = sc.header_buf.len()
+    out.reserve_u8(checked_add_u64(hdr_len, comp_len)?)
+    out.push_bytes(sc.header_buf)
+    out.push_bytes(body)
+    (checked_add_u64(hdr_len, uncomp_len)?, checked_add_u64(hdr_len, comp_len)?)
+}
+
+/// Emit a `DataPageV1` whose uncompressed payload is already in `sc.raw_page`.
+/// Returns `(uncomp_total, comp_total)` including the serialized Thrift `PageHeader`.
+priv fn emit_data_page_v1(
+    num_values: u64,
+    encoding: Encoding,
+    stats: Option<Statistics>,
+    codec: CompressionCodec,
+    page_crc: bool,
+    mut sc: WriteScratch,
+    mut out: Vec<u8>,
+) -> (u64, u64) fails { Writer.Error } {
+    let uncomp_len: u64 = sc.raw_page.len()
+    if uncomp_len > MAX_PAGE_BYTES {
+        fail .SizeLimit
+    }
+    let use_comp: bool = codec != .Uncompressed
+    if use_comp {
+        compress_page_into(
+            codec,
+            sc.raw_page,
+            mut sc.snappy,
+            mut sc.deflate,
+            mut sc.zstd,
+            mut sc.comp_page,
+        )?
+    }
+    let body: [u8] = if use_comp { sc.comp_page.view_of() } else { sc.raw_page.view_of() }
+    let comp_len: u64 = body.len()
+    if comp_len > MAX_PAGE_BYTES {
+        fail .SizeLimit
+    }
+    let crc: Option<i32> = if page_crc {
+        .Some(std.hash.crc32(body).to_i32())
+    } else {
+        .None
+    }
+    let uncomp_i32: i32 = checked_u64_to_i32(uncomp_len)?
+    let comp_i32: i32 = checked_u64_to_i32(comp_len)?
+    let nv_i32: i32 = checked_u64_to_i32(num_values)?
+    sc.header_buf.clear()
+    encode_data_page_v1_header(
+        mut sc.header_buf,
+        uncomp_i32,
+        comp_i32,
+        crc,
+        nv_i32,
+        encoding,
+        stats,
+    )
+    let hdr_len: u64 = sc.header_buf.len()
+    out.reserve_u8(checked_add_u64(hdr_len, comp_len)?)
+    out.push_bytes(sc.header_buf)
+    out.push_bytes(body)
+    (checked_add_u64(hdr_len, uncomp_len)?, checked_add_u64(hdr_len, comp_len)?)
+}
+
+priv fn push_unique_encoding(mut encodings: Vec<Encoding>, enc: Encoding) {
+    for i in 0..encodings.len() {
+        if encodings[i] == enc {
+            return
+        }
+    }
+    encodings.push(enc)
+}
+
+@inline
+priv fn def_level_budget(nullable: bool, rows: u64) -> u64 {
+    if !nullable {
+        0
+    } else {
+        // 4-byte length prefix + worst-case 1-bit packed groups + 1-byte header per 63 groups.
+        let groups: u64 = (rows + 7) / 8
+        4 + groups + (groups + 62) / 63
+    }
+}
+
+/// Choose the exclusive end row for the next `PLAIN` data page starting at `start`.
+/// Always advances by at least 1 row (caller guarantees `start < num_rows`).
+priv fn next_plain_page_end(
+    col: Column,
+    nullable: bool,
+    fixed_len: Option<i32>,
+    start: u64,
+    num_rows: u64,
+    max_page_bytes: u64,
+) -> u64 {
+    let hard_end: u64 = std.num.min(num_rows, start + MAX_PAGE_VALUES)
+    let end: u64 = start
+    let val_bytes: u64 = 0
+    let non_null_bools: u64 = 0
+    while end < hard_end {
+        let next_val_bytes: u64 = if !row_is_valid(col.valid, end) {
+            val_bytes
+        } else {
+            match col.values {
+                .Boolean(_) => {
+                    non_null_bools += 1
+                    (non_null_bools + 7) / 8
+                },
+                .Int32(_) | .Uint32(_) | .Float(_) => std.u64.saturating_add(val_bytes, 4),
+                .Int64(_) | .Uint64(_) | .Double(_) => std.u64.saturating_add(val_bytes, 8),
+                .String(xs) => {
+                    std.u64.saturating_add(val_bytes, std.u64.saturating_add(4, xs[end].len()))
+                },
+                .Binary(xs) => {
+                    let add: u64 = match fixed_len {
+                        .Some(fl) => fl.to_u64(),
+                        .None => std.u64.saturating_add(4, xs[end].len()),
+                    }
+                    std.u64.saturating_add(val_bytes, add)
+                },
+            }
+        }
+        let rows: u64 = end - start + 1
+        let est: u64 = std.u64.saturating_add(next_val_bytes, def_level_budget(nullable, rows))
+        if end > start && est > max_page_bytes {
+            break
+        }
+        val_bytes = next_val_bytes
+        end += 1
+    }
+    end
+}
+
+/// Choose the exclusive end row and non-null count for the next `RLE_DICTIONARY` page.
+/// Always advances by at least 1 row (caller guarantees `start < num_rows`).
+priv fn next_dict_page_end(
+    valid: Option<Vec<bool>>,
+    nullable: bool,
+    bit_width: u8,
+    start: u64,
+    num_rows: u64,
+    max_page_bytes: u64,
+) -> (u64, u64) {
+    let hard_end: u64 = std.num.min(num_rows, start + MAX_PAGE_VALUES)
+    let bw: u64 = bit_width.to_u64()
+    let end: u64 = start
+    let non_null: u64 = 0
+    while end < hard_end {
+        let next_nn: u64 = if row_is_valid(valid, end) { non_null + 1 } else { non_null }
+        let groups: u64 = (next_nn + 7) / 8
+        let code_bytes: u64 = 1 + groups * bw + (groups + 62) / 63
+        let rows: u64 = end - start + 1
+        let est: u64 = std.u64.saturating_add(code_bytes, def_level_budget(nullable, rows))
+        if end > start && est > max_page_bytes {
+            break
+        }
+        non_null = next_nn
+        end += 1
+    }
+    (end, non_null)
+}
+
+/// Append `PLAIN`-encoded non-null values for `col[start..end]` to `out`.
+priv fn encode_plain_values(
+    col: Column,
+    fixed_len: Option<i32>,
+    start: u64,
+    end: u64,
+    mut out: Vec<u8>,
+) fails { Writer.Error } {
+    match col.values {
+        .Boolean(xs) => encode_plain_bools(xs, col.valid, start, end, mut out),
+        .Int32(xs) => {
+            for i in start..end {
+                if row_is_valid(col.valid, i) { out.push_u32_le(xs[i].to_u32()) }
+            }
+        },
+        .Uint32(xs) => {
+            for i in start..end {
+                if row_is_valid(col.valid, i) { out.push_u32_le(xs[i]) }
+            }
+        },
+        .Int64(xs) => {
+            for i in start..end {
+                if row_is_valid(col.valid, i) { out.push_u64_le(xs[i].to_u64()) }
+            }
+        },
+        .Uint64(xs) => {
+            for i in start..end {
+                if row_is_valid(col.valid, i) { out.push_u64_le(xs[i]) }
+            }
+        },
+        .Float(xs) => {
+            for i in start..end {
+                if row_is_valid(col.valid, i) { out.push_u32_le(xs[i].to_bits()) }
+            }
+        },
+        .Double(xs) => {
+            for i in start..end {
+                if row_is_valid(col.valid, i) { out.push_u64_le(xs[i].to_bits()) }
+            }
+        },
+        .String(xs) => {
+            for i in start..end {
+                if !row_is_valid(col.valid, i) { continue }
+                let s = xs[i]
+                if s.len() > MAX_PAGE_BYTES { fail .SizeLimit }
+                out.push_u32_le(s.len().to_u32())
+                out.push_str(s)
+            }
+        },
+        .Binary(xs) => {
+            let is_fixed: bool = fixed_len.is_some()
+            for i in start..end {
+                if !row_is_valid(col.valid, i) { continue }
+                let b: [u8] = xs[i]
+                if b.len() > MAX_PAGE_BYTES { fail .SizeLimit }
+                if !is_fixed {
+                    out.push_u32_le(b.len().to_u32())
+                }
+                out.push_bytes(b)
+            }
+        },
+    }
+}
+
+priv fn build_column_dict(
+    col: Column,
+    fixed_len: Option<i32>,
+    max_entries: u64,
+    max_bytes: u64,
+    mut codes: Vec<u32>,
+) -> Option<BuiltDict> {
+    if max_entries == 0 || max_bytes == 0 {
+        return .None
+    }
+    match col.values {
+        .Boolean(_) => .None,
+        .Int32(xs) => build_dict_u32({ i => xs[i].to_u32() }, xs.len(), col.valid, max_entries, max_bytes, mut codes),
+        .Uint32(xs) => build_dict_u32({ i => xs[i] }, xs.len(), col.valid, max_entries, max_bytes, mut codes),
+        .Float(xs) => build_dict_u32({ i => xs[i].to_bits() }, xs.len(), col.valid, max_entries, max_bytes, mut codes),
+        .Int64(xs) => build_dict_u64({ i => xs[i].to_u64() }, xs.len(), col.valid, max_entries, max_bytes, mut codes),
+        .Uint64(xs) => build_dict_u64({ i => xs[i] }, xs.len(), col.valid, max_entries, max_bytes, mut codes),
+        .Double(xs) => build_dict_u64({ i => xs[i].to_bits() }, xs.len(), col.valid, max_entries, max_bytes, mut codes),
+        .String(xs) => build_dict_strings(xs, col.valid, max_entries, max_bytes, mut codes),
+        .Binary(xs) => build_dict_binary(xs, col.valid, fixed_len.is_none(), max_entries, max_bytes, mut codes),
+    }
+}
+
+/// Encode and append one column chunk to `out`, advancing `file_offset`.
+priv fn write_column_chunk(
+    field: Field,
+    col: Column,
+    num_rows: u64,
+    options: Writer.Options,
+    mut file_offset: u64,
+    mut sc: WriteScratch,
+    mut out: Vec<u8>,
+) -> ColumnChunk fails { Writer.Error } {
+    let pt: PhysicalType = field.column_type.physical_type()
+    let codec: CompressionCodec = field.codec ?? options.codec
+    let use_dict: bool = (field.dictionary ?? options.dictionary) && pt != .Boolean && num_rows > 0
+    let fixed_len: Option<i32> = column_type_fixed_len(field.column_type)
+    let encodings: Vec<Encoding> = []
+    let total_uncomp: u64 = 0
+    let total_comp: u64 = 0
+    let dict_offset: Option<i64> = .None
+    let data_offset: i64 = checked_u64_to_i64(file_offset)?
+
+    let chunk_stats: Option<Statistics> = if options.statistics {
+        .Some(compute_column_stats(field.column_type, col, 0, num_rows, options.max_statistics_bytes))
+    } else {
+        .None
+    }
+
+    if num_rows == 0 {
+        push_unique_encoding(mut encodings, .Plain)
+    } else {
+        let maybe_dict: Option<BuiltDict> = if use_dict {
+            build_column_dict(
+                col,
+                fixed_len,
+                options.max_dictionary_entries,
+                options.max_dictionary_bytes,
+                mut sc.codes,
+            )
+        } else {
+            .None
+        }
+
+        let wrote_dict: bool = false
+        if maybe_dict is .Some(dict) {
+            if dict.num_entries > 0 {
+                wrote_dict = true
+                dict_offset = .Some(checked_u64_to_i64(file_offset)?)
+                let (du, dc) = emit_dictionary_page(
+                    dict.payload,
+                    dict.num_entries,
+                    codec,
+                    options.page_crc,
+                    mut sc,
+                    mut out,
+                )?
+                total_uncomp = checked_add_u64(total_uncomp, du)?
+                total_comp = checked_add_u64(total_comp, dc)?
+                file_offset = checked_add_u64(file_offset, dc)?
+                data_offset = checked_u64_to_i64(file_offset)?
+                push_unique_encoding(mut encodings, .Plain)
+                push_unique_encoding(mut encodings, .Rle)
+
+                let bw: u8 = bit_width_for_max((dict.num_entries - 1).to_u32())
+                let row: u64 = 0
+                let code_pos: u64 = 0
+                while row < num_rows {
+                    let (page_end, page_nn) = next_dict_page_end(
+                        col.valid,
+                        field.nullable,
+                        bw,
+                        row,
+                        num_rows,
+                        options.max_page_bytes,
+                    )
+                    sc.raw_page.clear()
+                    if field.nullable {
+                        encode_def_levels_v1(col.valid, row, page_end, mut sc.def_buf, mut sc.raw_page)?
+                    }
+                    let page_enc: Encoding = if page_nn == 0 {
+                        .Plain
+                    } else {
+                        sc.raw_page.push_byte(bw)
+                        encode_rle_hybrid_u32(sc.codes[code_pos..code_pos + page_nn], bw, mut sc.raw_page)
+                        push_unique_encoding(mut encodings, .RleDictionary)
+                        .RleDictionary
+                    }
+                    let page_stats: Option<Statistics> = if options.statistics {
+                        .Some(compute_column_stats(
+                            field.column_type,
+                            col,
+                            row,
+                            page_end,
+                            options.max_statistics_bytes,
+                        ))
+                    } else {
+                        .None
+                    }
+                    let (pu, pc) = emit_data_page_v1(
+                        page_end - row,
+                        page_enc,
+                        page_stats,
+                        codec,
+                        options.page_crc,
+                        mut sc,
+                        mut out,
+                    )?
+                    total_uncomp = checked_add_u64(total_uncomp, pu)?
+                    total_comp = checked_add_u64(total_comp, pc)?
+                    file_offset = checked_add_u64(file_offset, pc)?
+                    row = page_end
+                    code_pos += page_nn
+                }
+            }
+        }
+
+        if !wrote_dict {
+            data_offset = checked_u64_to_i64(file_offset)?
+            push_unique_encoding(mut encodings, .Plain)
+            push_unique_encoding(mut encodings, .Rle)
+            let row: u64 = 0
+            while row < num_rows {
+                let page_end: u64 = next_plain_page_end(
+                    col,
+                    field.nullable,
+                    fixed_len,
+                    row,
+                    num_rows,
+                    options.max_page_bytes,
+                )
+                sc.raw_page.clear()
+                if field.nullable {
+                    encode_def_levels_v1(col.valid, row, page_end, mut sc.def_buf, mut sc.raw_page)?
+                }
+                encode_plain_values(col, fixed_len, row, page_end, mut sc.raw_page)?
+                let page_stats: Option<Statistics> = if options.statistics {
+                    .Some(compute_column_stats(
+                        field.column_type,
+                        col,
+                        row,
+                        page_end,
+                        options.max_statistics_bytes,
+                    ))
+                } else {
+                    .None
+                }
+                let (pu, pc) = emit_data_page_v1(
+                    page_end - row,
+                    .Plain,
+                    page_stats,
+                    codec,
+                    options.page_crc,
+                    mut sc,
+                    mut out,
+                )?
+                total_uncomp = checked_add_u64(total_uncomp, pu)?
+                total_comp = checked_add_u64(total_comp, pc)?
+                file_offset = checked_add_u64(file_offset, pc)?
+                row = page_end
+            }
+        }
+    }
+
+    let path: Vec<str> = [field.name.clone()]
+    let cm = ColumnMetaData {
+        phys_type: pt,
+        encodings: move encodings,
+        path_in_schema: move path,
+        codec: codec,
+        num_values: checked_u64_to_i64(num_rows)?,
+        total_uncompressed_size: checked_u64_to_i64(total_uncomp)?,
+        total_compressed_size: checked_u64_to_i64(total_comp)?,
+        data_page_offset: data_offset,
+        index_page_offset: .None,
+        dictionary_page_offset: dict_offset,
+        statistics: move chunk_stats,
+    }
+    ColumnChunk {
+        file_path: .None,
+        file_offset: 0,
+        meta_data: .Some(move cm),
+    }
+}

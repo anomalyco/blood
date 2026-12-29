@@ -1,0 +1,583 @@
+/// Schema, option, arithmetic, and row-group input validation for the Parquet writer.
+namespace parquet
+
+/// Exact `floor(log10(2^(8 * len - 1) - 1))` for `len` in `0..=16`.
+priv const MAX_DECIMAL_PRECISION_16: [u32; 17] = [
+    0, 2, 4, 6, 9, 11, 14, 16, 18, 21, 23, 26, 28, 31, 33, 35, 38,
+]
+
+/// Powers of 10 for `0..=9` (`Decimal32` value-range validation).
+priv const POW10_I32: [i64; 10] = [
+    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
+]
+
+/// Powers of 10 for `0..=18` (`Decimal64` value-range validation).
+priv const POW10_I64: [i64; 19] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+]
+
+@inline
+priv fn checked_add_u64(a: u64, b: u64) -> u64 fails { Writer.Error } {
+    std.u64.checked_add(a, b) catch {
+        std.Overflow => fail .Overflow,
+    }
+}
+
+@inline
+priv fn checked_add_i64(a: i64, b: i64) -> i64 fails { Writer.Error } {
+    std.i64.checked_add(a, b) catch {
+        std.Overflow => fail .Overflow,
+    }
+}
+
+@inline
+priv fn checked_u64_to_i32(v: u64) -> i32 fails { Writer.Error } {
+    if v > std.i32.MAX.to_u64() {
+        fail .Overflow
+    }
+    v.to_i32()
+}
+
+@inline
+priv fn checked_u64_to_i64(v: u64) -> i64 fails { Writer.Error } {
+    if v > std.i64.MAX.to_u64() {
+        fail .Overflow
+    }
+    v.to_i64()
+}
+
+priv fn check_write_codec(codec: CompressionCodec) fails { Writer.Error } {
+    match codec {
+        .Uncompressed | .Snappy | .Gzip | .Zstd => (),
+        .Lzo | .Brotli | .Lz4 | .Lz4Raw => fail .UnsupportedCodec { codec },
+    }
+}
+
+priv fn column_type_has_logical(ct: ColumnType) -> bool {
+    match ct {
+        .Boolean | .Float | .Double | .Binary | .FixedBinary => false,
+        .Int8 | .Int16 | .Int32 | .Int64
+        | .Uint8 | .Uint16 | .Uint32 | .Uint64
+        | .String | .Json | .Bson | .Uuid | .Date
+        | .Time | .Timestamp
+        | .Decimal32 | .Decimal64 | .DecimalFixed => true,
+    }
+}
+
+priv fn column_type_fixed_len(ct: ColumnType) -> Option<i32> {
+    match ct {
+        .FixedBinary { len } => .Some(len.to_i32()),
+        .Uuid => .Some(16),
+        .DecimalFixed { len, .. } => .Some(len.to_i32()),
+        .Boolean | .Int8 | .Int16 | .Int32 | .Int64
+        | .Uint8 | .Uint16 | .Uint32 | .Uint64
+        | .Float | .Double | .Binary | .String | .Json | .Bson
+        | .Date | .Time | .Timestamp | .Decimal32 | .Decimal64 => .None,
+    }
+}
+
+/// Return the legacy `ConvertedType` code paired with `ct` per `LogicalTypes.md`, if any.
+/// Per the spec's forward-compatibility tables, `TIME` and `TIMESTAMP` in `MILLIS`/`MICROS`
+/// emit their legacy `ConvertedType` for both `utc = true` and `utc = false`.
+priv fn column_type_converted(ct: ColumnType) -> Option<i32> {
+    match ct {
+        .String => .Some(0), // UTF8
+        .Decimal32 | .Decimal64 | .DecimalFixed => .Some(5), // DECIMAL
+        .Date => .Some(6), // DATE
+        .Time { unit, .. } => match unit {
+            .Millis => .Some(7), // TIME_MILLIS
+            .Micros => .Some(8), // TIME_MICROS
+            .Nanos => .None,
+        },
+        .Timestamp { unit, .. } => match unit {
+            .Millis => .Some(9), // TIMESTAMP_MILLIS
+            .Micros => .Some(10), // TIMESTAMP_MICROS
+            .Nanos => .None,
+        },
+        .Uint8 => .Some(11),
+        .Uint16 => .Some(12),
+        .Uint32 => .Some(13),
+        .Uint64 => .Some(14),
+        .Int8 => .Some(15),
+        .Int16 => .Some(16),
+        .Int32 => .Some(17),
+        .Int64 => .Some(18),
+        .Json => .Some(19),
+        .Bson => .Some(20),
+        .Boolean | .Float | .Double | .Binary | .FixedBinary | .Uuid => .None,
+    }
+}
+
+priv fn column_type_decimal_params(ct: ColumnType) -> Option<(i32, i32)> {
+    match ct {
+        .Decimal32 { precision, scale } => .Some((precision.to_i32(), scale.to_i32())),
+        .Decimal64 { precision, scale } => .Some((precision.to_i32(), scale.to_i32())),
+        .DecimalFixed { precision, scale, .. } => .Some((precision.to_i32(), scale.to_i32())),
+        .Boolean | .Int8 | .Int16 | .Int32 | .Int64
+        | .Uint8 | .Uint16 | .Uint32 | .Uint64
+        | .Float | .Double | .Binary | .String | .Json | .Bson
+        | .FixedBinary | .Uuid | .Date | .Time | .Timestamp => .None,
+    }
+}
+
+/// Return true iff `10^precision - 1 <= 2^(8 * byte_len - 1) - 1` for `byte_len >= 1`.
+priv fn decimal_precision_fits_bytes(precision: u32, byte_len: u32) -> bool {
+    if precision == 0 || byte_len == 0 {
+        return false
+    }
+    if byte_len <= 16 {
+        return precision <= MAX_DECIMAL_PRECISION_16[byte_len.to_u64()]
+    }
+    if precision <= 38 {
+        return true
+    }
+    // `bits = 8 * byte_len - 1 < 2^29` (caller enforces `byte_len <= MAX_PAGE_BYTES`).
+    // 5553023288523357132 / 2^64 < log10(2) < 5553023288523357133 / 2^64.
+    let bits: u64 = byte_len.to_u64() * 8 - 1
+    let p: u64 = precision.to_u64()
+    let k_lo: u64 = 5_553_023_288_523_357_132
+    let k_hi: u64 = 5_553_023_288_523_357_133
+    let lo: u64 = (bits * (k_lo >> 32) + ((bits * (k_lo & 0xffff_ffff)) >> 32)) >> 32
+    let hi: u64 = (bits * (k_hi >> 32) + ((bits * (k_hi & 0xffff_ffff)) >> 32)) >> 32
+    if p <= lo {
+        return true
+    }
+    if p > hi || p > bits || byte_len > 1024 {
+        return false
+    }
+    // Exact tie-breaker when `lo < p <= hi` and `byte_len <= 1024`: test `5^p < 2^(bits - p)`.
+    let max_bits: u64 = bits - p
+    let limbs: Vec<u32> = [1u32]
+    let rem: u64 = p
+    while rem > 0 {
+        let step: u64 = if rem >= 13 { 13 } else { rem }
+        let factor: u64 = 1
+        for _ in 0..step {
+            factor *= 5
+        }
+        let carry: u64 = 0
+        for i in 0..limbs.len() {
+            let prod: u64 = limbs[i].to_u64() * factor + carry
+            limbs[i] = (prod & 0xffff_ffff).to_u32()
+            carry = prod >> 32
+        }
+        if carry > 0 {
+            limbs.push(carry.to_u32())
+        }
+        let top: u32 = limbs[limbs.len() - 1]
+        let cur_bits: u64 = (limbs.len() - 1) * 32 + (32 - top.leading_zeros().to_u64())
+        if cur_bits > max_bits {
+            return false
+        }
+        rem -= step
+    }
+    true
+}
+
+priv fn validate_column_type(ct: ColumnType, name: str) fails { Writer.Error } {
+    match ct {
+        .FixedBinary { len } => {
+            if len == 0 {
+                fail .InvalidSchema { message: "column '$name': fixed binary length must be > 0" }
+            }
+            if len.to_u64() > MAX_PAGE_BYTES {
+                fail .SizeLimit
+            }
+        },
+        .Decimal32 { precision, scale } => {
+            if precision == 0 || precision > 9 || scale > precision {
+                fail .InvalidSchema {
+                    message: "column '$name': Decimal32 requires 1 <= precision <= 9 and scale <= precision",
+                }
+            }
+        },
+        .Decimal64 { precision, scale } => {
+            if precision == 0 || precision > 18 || scale > precision {
+                fail .InvalidSchema {
+                    message: "column '$name': Decimal64 requires 1 <= precision <= 18 and scale <= precision",
+                }
+            }
+        },
+        .DecimalFixed { len, precision, scale } => {
+            if len == 0 {
+                fail .InvalidSchema { message: "column '$name': DecimalFixed length must be > 0" }
+            }
+            if len.to_u64() > MAX_PAGE_BYTES {
+                fail .SizeLimit
+            }
+            if precision == 0 || precision.to_u64() > std.i32.MAX.to_u64() || scale > precision {
+                fail .InvalidSchema {
+                    message: "column '$name': DecimalFixed requires 1 <= precision and scale <= precision",
+                }
+            }
+            if !decimal_precision_fits_bytes(precision, len) {
+                fail .InvalidSchema {
+                    message: "column '$name': DecimalFixed precision $precision does not fit in $len bytes",
+                }
+            }
+        },
+        .Boolean | .Int8 | .Int16 | .Int32 | .Int64
+        | .Uint8 | .Uint16 | .Uint32 | .Uint64
+        | .Float | .Double | .Binary | .String | .Json | .Bson
+        | .Uuid | .Date | .Time | .Timestamp => (),
+    }
+}
+
+priv fn validate_writer_options(options: Writer.Options) fails { Writer.Error } {
+    check_write_codec(options.codec)?
+    if options.max_page_bytes == 0 || options.max_page_bytes > MAX_PAGE_BYTES {
+        fail .InvalidOptions { message: "max_page_bytes must be in 1..=MAX_PAGE_BYTES" }
+    }
+    if options.max_dictionary_bytes > MAX_PAGE_BYTES {
+        fail .InvalidOptions { message: "max_dictionary_bytes must be <= MAX_PAGE_BYTES" }
+    }
+    if options.max_dictionary_entries > MAX_PAGE_VALUES {
+        fail .InvalidOptions { message: "max_dictionary_entries must be <= MAX_PAGE_VALUES" }
+    }
+}
+
+priv fn validate_schema(schema: [Field]) fails { Writer.Error } {
+    if schema.is_empty() {
+        fail .InvalidSchema { message: "schema must contain at least one column" }
+    }
+    // Root element plus leaf elements must fit in MAX_SCHEMA_ELEMENTS.
+    if schema.len() >= MAX_SCHEMA_ELEMENTS {
+        fail .SizeLimit
+    }
+    let seen: std.Set<str> = std.Set.new()
+    for i in 0..schema.len() {
+        let f = schema[i]
+        if f.name.is_empty() {
+            fail .InvalidSchema { message: "column name must not be empty" }
+        }
+        if !seen.insert(f.name.clone()) {
+            fail .InvalidSchema { message: "duplicate column name '${f.name}'" }
+        }
+        validate_column_type(f.column_type, f.name)?
+        if f.codec is .Some(c) {
+            check_write_codec(c)?
+        }
+    }
+}
+
+@inline
+priv fn row_is_valid(valid: Option<Vec<bool>>, idx: u64) -> bool {
+    match valid {
+        .None => true,
+        .Some(mask) => mask[idx],
+    }
+}
+
+priv fn validate_i32_range(
+    values: [i32],
+    valid: Option<Vec<bool>>,
+    lo: i64,
+    hi: i64,
+    name: str,
+) fails { Writer.Error } {
+    for i in 0..values.len() {
+        if !row_is_valid(valid, i) { continue }
+        let v: i64 = values[i].to_i64()
+        if v < lo || v > hi {
+            fail .InvalidData { message: "column '$name': value $v out of range [$lo, $hi]" }
+        }
+    }
+}
+
+priv fn validate_u32_max(
+    values: [u32],
+    valid: Option<Vec<bool>>,
+    hi: u32,
+    name: str,
+) fails { Writer.Error } {
+    for i in 0..values.len() {
+        if !row_is_valid(valid, i) { continue }
+        if values[i] > hi {
+            fail .InvalidData { message: "column '$name': value ${values[i]} exceeds $hi" }
+        }
+    }
+}
+
+priv fn validate_i64_decimal(
+    values: [i64],
+    valid: Option<Vec<bool>>,
+    precision: u32,
+    name: str,
+) fails { Writer.Error } {
+    let bound: i64 = POW10_I64[precision.to_u64()]
+    let lo: i64 = 0 - bound + 1
+    let hi: i64 = bound - 1
+    for i in 0..values.len() {
+        if !row_is_valid(valid, i) { continue }
+        let v: i64 = values[i]
+        if v < lo || v > hi {
+            fail .InvalidData { message: "column '$name': decimal value $v exceeds precision $precision" }
+        }
+    }
+}
+
+priv fn validate_fixed_binary(
+    values: [Vec<u8>],
+    valid: Option<Vec<bool>>,
+    expected_len: u64,
+    name: str,
+) fails { Writer.Error } {
+    for i in 0..values.len() {
+        if !row_is_valid(valid, i) { continue }
+        if values[i].len() != expected_len {
+            fail .InvalidData {
+                message: "column '$name': expected $expected_len bytes, got ${values[i].len()}",
+            }
+        }
+    }
+}
+
+/// Build big-endian two's-complement `(-(10^precision - 1), 10^precision - 1)` of length `len`.
+/// Precondition: `1 <= len <= 1024` and `10^precision < 2^(8 * len - 1)`.
+priv fn decimal_fixed_bounds(len: u64, precision: u32) -> (Vec<u8>, Vec<u8>) {
+    let hi: Vec<u8> = Vec.filled(len, 0u8)
+    hi[len - 1] = 1
+    for _ in 0..precision.to_u64() {
+        let carry: u32 = 0
+        let k: u64 = len
+        while k > 0 {
+            k -= 1
+            let prod: u32 = hi[k].to_u32() * 10 + carry
+            hi[k] = (prod & 0xff).to_u8()
+            carry = prod >> 8
+        }
+    }
+    let k: u64 = len
+    while k > 0 {
+        k -= 1
+        if hi[k] > 0 {
+            hi[k] -= 1
+            break
+        }
+        hi[k] = 0xff
+    }
+    let lo: Vec<u8> = Vec.filled(len, 0u8)
+    let carry: u32 = 1
+    let j: u64 = len
+    while j > 0 {
+        j -= 1
+        let sum: u32 = (hi[j] ^ 0xff).to_u32() + carry
+        lo[j] = (sum & 0xff).to_u8()
+        carry = sum >> 8
+    }
+    (lo, hi)
+}
+
+priv fn validate_decimal_fixed(
+    values: [Vec<u8>],
+    valid: Option<Vec<bool>>,
+    expected_len: u64,
+    precision: u32,
+    name: str,
+) fails { Writer.Error } {
+    validate_fixed_binary(values, valid, expected_len, name)?
+    if expected_len > 1024 || values.is_empty() {
+        return
+    }
+    let (lo, hi) = decimal_fixed_bounds(expected_len, precision)
+    for i in 0..values.len() {
+        if !row_is_valid(valid, i) { continue }
+        if cmp_signed_be(values[i], lo) == .Less || cmp_signed_be(values[i], hi) == .Greater {
+            fail .InvalidData {
+                message: "column '$name': decimal value at row $i exceeds precision $precision",
+            }
+        }
+    }
+}
+
+priv fn validate_utf8_binary(
+    values: [Vec<u8>],
+    valid: Option<Vec<bool>>,
+    name: str,
+) fails { Writer.Error } {
+    for i in 0..values.len() {
+        if !row_is_valid(valid, i) { continue }
+        std.bytes.validate_utf8(values[i]) catch {
+            std.Malformed { .. } => fail .InvalidData {
+                message: "column '$name': invalid UTF-8 at row $i",
+            },
+        }
+    }
+}
+
+priv fn validate_column_data(field: Field, col: Column, expected_rows: u64) fails { Writer.Error } {
+    let n: u64 = col.len()
+    if n != expected_rows {
+        fail .InvalidData {
+            message: "column '${field.name}': expected $expected_rows rows, got $n",
+        }
+    }
+    if col.valid is .Some(mask) {
+        if mask.len() != n {
+            fail .InvalidData {
+                message: "column '${field.name}': validity mask length ${mask.len()} != $n",
+            }
+        }
+        if !field.nullable {
+            for i in 0..n {
+                if !mask[i] {
+                    fail .InvalidData {
+                        message: "column '${field.name}': null value in required column at row $i",
+                    }
+                }
+            }
+        }
+    }
+    let name = field.name
+    match field.column_type {
+        .Boolean => {
+            if !(col.values is .Boolean) {
+                fail .InvalidData { message: "column '$name': expected Boolean values" }
+            }
+        },
+        .Int8 => {
+            let .Int32(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Int32 values for Int8" }
+            }
+            validate_i32_range(xs, col.valid, -128, 127, name)?
+        },
+        .Int16 => {
+            let .Int32(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Int32 values for Int16" }
+            }
+            validate_i32_range(xs, col.valid, -32768, 32767, name)?
+        },
+        .Int32 | .Date => {
+            if !(col.values is .Int32) {
+                fail .InvalidData { message: "column '$name': expected Int32 values" }
+            }
+        },
+        .Time { unit, .. } => match unit {
+            .Millis => {
+                if !(col.values is .Int32) {
+                    fail .InvalidData { message: "column '$name': expected Int32 values for TIME(MILLIS)" }
+                }
+            },
+            .Micros | .Nanos => {
+                if !(col.values is .Int64) {
+                    fail .InvalidData { message: "column '$name': expected Int64 values for TIME" }
+                }
+            },
+        },
+        .Decimal32 { precision, .. } => {
+            let .Int32(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Int32 values for Decimal32" }
+            }
+            let bound: i64 = POW10_I32[precision.to_u64()]
+            validate_i32_range(xs, col.valid, 0 - bound + 1, bound - 1, name)?
+        },
+        .Uint8 => {
+            let .Uint32(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Uint32 values for Uint8" }
+            }
+            validate_u32_max(xs, col.valid, 255, name)?
+        },
+        .Uint16 => {
+            let .Uint32(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Uint32 values for Uint16" }
+            }
+            validate_u32_max(xs, col.valid, 65535, name)?
+        },
+        .Uint32 => {
+            if !(col.values is .Uint32) {
+                fail .InvalidData { message: "column '$name': expected Uint32 values" }
+            }
+        },
+        .Int64 | .Timestamp => {
+            if !(col.values is .Int64) {
+                fail .InvalidData { message: "column '$name': expected Int64 values" }
+            }
+        },
+        .Decimal64 { precision, .. } => {
+            let .Int64(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Int64 values for Decimal64" }
+            }
+            validate_i64_decimal(xs, col.valid, precision, name)?
+        },
+        .Uint64 => {
+            if !(col.values is .Uint64) {
+                fail .InvalidData { message: "column '$name': expected Uint64 values" }
+            }
+        },
+        .Float => {
+            if !(col.values is .Float) {
+                fail .InvalidData { message: "column '$name': expected Float values" }
+            }
+        },
+        .Double => {
+            if !(col.values is .Double) {
+                fail .InvalidData { message: "column '$name': expected Double values" }
+            }
+        },
+        .String | .Json => match col.values {
+            .String(_) => (),
+            .Binary(xs) => validate_utf8_binary(xs, col.valid, name)?,
+            .Boolean | .Int32 | .Int64 | .Uint32 | .Uint64 | .Float | .Double => {
+                fail .InvalidData { message: "column '$name': expected String or Binary values" }
+            },
+        },
+        .Binary | .Bson => {
+            if !(col.values is .Binary) {
+                fail .InvalidData { message: "column '$name': expected Binary values" }
+            }
+        },
+        .FixedBinary { len } => {
+            let .Binary(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Binary values" }
+            }
+            validate_fixed_binary(xs, col.valid, len.to_u64(), name)?
+        },
+        .Uuid => {
+            let .Binary(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Binary values for Uuid" }
+            }
+            validate_fixed_binary(xs, col.valid, 16, name)?
+        },
+        .DecimalFixed { len, precision, .. } => {
+            let .Binary(xs) = col.values else {
+                fail .InvalidData { message: "column '$name': expected Binary values for DecimalFixed" }
+            }
+            validate_decimal_fixed(xs, col.valid, len.to_u64(), precision, name)?
+        },
+    }
+}
+
+/// Validate all columns of a row group against `schema`, returning the row count.
+priv fn validate_row_group(schema: [Field], columns: [Column]) -> u64 fails { Writer.Error } {
+    if columns.len() != schema.len() {
+        fail .InvalidData {
+            message: "expected ${schema.len()} columns, got ${columns.len()}",
+        }
+    }
+    let num_rows: u64 = columns[0].len()
+    if num_rows > MAX_RG_ROWS {
+        fail .SizeLimit
+    }
+    for i in 0..schema.len() {
+        validate_column_data(schema[i], columns[i], num_rows)?
+    }
+    num_rows
+}
