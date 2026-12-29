@@ -1,6 +1,6 @@
 # tls.awslc
 
-AWS-LC TLS 1.3 client backend (`namespace tls.awslc`) implementing
+AWS-LC TLS 1.3 client and server backend (`namespace tls.awslc`) implementing
 [`tls.Tls`](../service.blood) via `tls.awslc.Sys` and `tls.awslc.Live` over a minimal C11
 memory-BIO shim (`tls_shim.c`).
 
@@ -39,7 +39,7 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
 
 - **`allow_ffi: true`:** `tls_shim.c`, `libssl`, and `libcrypto` run as trusted native code with
   full host process privileges. Blood does not sandbox foreign libraries. Blood code in this
-  package uses zero `std.Unsafe`, keeps every `Sys` operation `priv fn`, lists the exact 12
+  package uses zero `std.Unsafe`, keeps every `Sys` operation `priv fn`, lists the exact 18
   `blood_tls_*` symbols with no wildcards, and holds opaque `@repr(transparent)` native handles
   solely inside `Live`'s mutex-guarded `std.SlotMap` (which owns slot generations, lease exclusion,
   deferred close, and context teardown).
@@ -50,7 +50,7 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
 
 ## Behavior and limits
 
-- **Client-only, TLS 1.3 only, sans-I/O:** sets both minimum and maximum protocol version to TLS
+- **Client and server, TLS 1.3 only, sans-I/O:** sets both minimum and maximum protocol version to TLS
   1.3 over memory BIOs, disables session caching (`SSL_SESS_CACHE_OFF`) and `SSL_OP_NO_TICKET`
   (any TLS 1.3 `NewSessionTicket` sent by a server is absorbed and discarded without caching or
   resumption), and restricts cipher suites, groups, and handshake signature schemes to variants
@@ -75,7 +75,8 @@ provide { tls.awslc.Sys, tls.awslc.Live } {
   `Rule.InternalError` and leaves the connection alive when `tx` cannot fit another 27 B record
   (drain `tx` before retrying), while unexpected oversized output after rotation skips draining,
   retires the connection, and fails with `Rule.InternalError`.
-- **`seed` is ignored:** `open_client` ignores its `seed` parameter because OpenSSL uses its own
+- **Server-side TLS 1.3:** `open_server` validates `ServerConfig` via `ServerConfig.validate`, loads Ed25519, P-256, P-384, and RSA (CRT) identities into one `SSL_CTX` per `tls.Server` (wiping `ServerConfig` on every exit path and freeing temporary `BIGNUM`s with `BN_clear_free`), disables session tickets (`SSL_CTX_set_num_tickets(0)`), selects identities by exact SNI then `*.` wildcard matching the client's `signature_algorithms` (falling back to `fallback` or failing `Rule.UnrecognizedName`), and selects ALPN in server-preference order (failing `Rule.NoApplicationProtocol` on no overlap). `accept` calls `SSL_new` and retains a reference to the native server context so `close_server` leaves already-accepted connections valid.
+- **`seed` is ignored:** `open_client` and `accept` ignore `seed` because AWS-LC uses its own
   OS-seeded DRBG. It does not obey a mocked `std.sys.Random`.
 - **No config, no default roots:** AWS-LC has no implicit `OPENSSL_CONF` / `openssl.cnf` loading
   and no `OSSL_LIB_CTX` or provider registry. Each connection gets its own `SSL_CTX` and explicit

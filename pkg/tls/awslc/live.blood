@@ -1,4 +1,4 @@
-/// AWS-LC TLS 1.3 client provider (`Live`) for `tls.Tls`.
+/// AWS-LC TLS 1.3 client and server provider (`Live`) for `tls.Tls`.
 /// Tests: awslc_tests.blood.
 namespace tls.awslc
 
@@ -30,6 +30,7 @@ priv enum FailureKind {
 
 priv enum ConnSlot {
     Handshaking { handle: ConnHandle, roots: Option<std.sync.Shared<tls.TrustStore>> },
+    ServerHandshaking { handle: ConnHandle },
     Open {
         handle: ConnHandle,
         peer_closed: bool,
@@ -122,6 +123,7 @@ priv fn decode_rule(tag: u32) -> tls.Rule {
     if tag == RULE_RENEGOTIATION { return .Renegotiation }
     if tag == RULE_BAD_CHANGE_CIPHER_SPEC { return .BadChangeCipherSpec }
     if tag == RULE_INTERNAL_ERROR { return .InternalError }
+    if tag == RULE_UNRECOGNIZED_NAME { return .UnrecognizedName }
     .InternalError
 }
 
@@ -186,6 +188,7 @@ priv fn dispose_slot(move slot: ConnSlot) needs { Sys } {
             release_roots(move roots)
             Sys.conn_free(handle)
         }
+        .ServerHandshaking { handle } => Sys.conn_free(handle)
         .Open { handle, .. } => Sys.conn_free(handle)
         .Leased | .Closing | .Failed { .. } => ()
     }
@@ -194,10 +197,17 @@ priv fn dispose_slot(move slot: ConnSlot) needs { Sys } {
 priv fn shutdown_state(
     move ctx: OwnedCtx,
     move state: std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    move servers: std.sync.Mutex<std.SlotMap<ServerSlot>>,
 ) needs { Sys } {
     let map = std.sync.Mutex.into_inner<std.SlotMap<ConnSlot>>(move state)
     for slot in move map.into_values() {
         dispose_slot(move slot)
+    }
+    let smap = std.sync.Mutex.into_inner<std.SlotMap<ServerSlot>>(move servers)
+    for slot in smap.into_values() {
+        match slot {
+            .Open { handle, .. } | .Closing { handle, .. } => Sys.server_free(handle),
+        }
     }
     let OwnedCtx { handle } = move ctx
     if handle is .Some(raw_ctx) {
@@ -221,7 +231,7 @@ priv fn claim_slot(
         let out: ConnSlot = .Leased
         let st: ClaimStatus = .Missing
         match (try map.update(key) { mut entry =>
-            if entry is .Handshaking { .. } | .Open { .. } {
+            if entry is .Handshaking { .. } | .ServerHandshaking { .. } | .Open { .. } {
                 std.mem.swap<ConnSlot>(mut entry, mut out)
                 st = .Taken
             } else if entry is .Leased {
@@ -307,6 +317,10 @@ priv fn claim_open(
         }
         .Handshaking { handle, roots } => {
             finish_slot(state, key, .Handshaking { handle, roots })
+            fail internal_error(.ClientHello)
+        }
+        .ServerHandshaking { handle } => {
+            finish_slot(state, key, .ServerHandshaking { handle })
             fail internal_error(.ClientHello)
         }
         .Leased | .Closing | .Failed { .. } => fail internal_error(.Connected)
@@ -780,6 +794,53 @@ priv fn step_handshake(
             retire_slot(state, key, handle, .Handshake)
             fail decode_error(err, .ClientHello)
         }
+        .ServerHandshaking { handle } => {
+            let alpn_buf: Vec<u8> = Vec.filled(MAX_ALPN_PROTO_LEN, 0)
+            let (rc, out, err, bad_rule, consumed_ok) =
+                drive_handshake(handle, mut rx, mut alpn_buf)
+            if !consumed_ok {
+                retire_slot(state, key, handle, .Handshake)
+                fail internal_error(.ClientHello)
+            }
+            if bad_rule is .Some(rule) {
+                if rc != STATUS_ESTABLISHED { let _ = drain_tx(handle, out.tx_pending, mut tx) }
+                retire_slot(state, key, handle, .Handshake)
+                if rc < 0 { fail decode_error(err, .ClientHello) }
+                fail .Protocol { rule, at: decode_phase(err.phase, .ClientHello) }
+            }
+            if rc == STATUS_NEED_MORE {
+                if !drain_tx(handle, out.tx_pending, mut tx) {
+                    retire_slot(state, key, handle, .Handshake)
+                    fail internal_error(.ClientHello)
+                }
+                finish_slot(state, key, .ServerHandshaking { handle })
+                return .NeedMore
+            }
+            if rc == STATUS_ESTABLISHED {
+                let peer = match (try build_server_peer(out, alpn_buf.view_of())) {
+                    .Ok(info) => info,
+                    .Err(peer_err) => {
+                        retire_slot(state, key, handle, .Handshake)
+                        fail peer_err
+                    }
+                }
+                if !drain_tx(handle, out.tx_pending, mut tx) {
+                    retire_slot(state, key, handle, .Handshake)
+                    fail internal_error(.Finished)
+                }
+                let opened = ConnSlot.Open {
+                    handle,
+                    peer_closed: false,
+                    has_pending: false,
+                    key_update_tail: .None,
+                }
+                finish_slot(state, key, move opened)
+                return .ServerEstablished { peer }
+            }
+            let _ = drain_tx(handle, out.tx_pending, mut tx)
+            retire_slot(state, key, handle, .Handshake)
+            fail decode_error(err, .ClientHello)
+        }
         .Open { handle, peer_closed, has_pending, key_update_tail } => {
             finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail })
             fail internal_error(.Connected)
@@ -984,7 +1045,7 @@ priv fn query_flag(
                     .Alive => true
                     .PeerClosed => peer_closed
                 }
-                .Handshaking { .. } | .Leased | .Closing | .Failed { .. } => false
+                .Handshaking { .. } | .ServerHandshaking { .. } | .Leased | .Closing | .Failed { .. } => false
             }
             .None => false
         }
@@ -1026,6 +1087,10 @@ priv fn close_with_notify(
             Sys.conn_free(handle)
             false
         }
+        .ServerHandshaking { handle } => {
+            Sys.conn_free(handle)
+            false
+        }
         .Leased | .Closing | .Failed { .. } => false
     }
 }
@@ -1048,28 +1113,313 @@ priv fn close_now(
     }
 }
 
-/// Linux OpenSSL 3.0+ TLS 1.3 client-only `tls.Tls` layer backed by `Sys` (`tls_shim.c`).
+@derive(Copy)
+priv enum ServerSlot {
+    Open { handle: ServerHandle, active: u64 },
+    Closing { handle: ServerHandle, active: u64 },
+}
+
+priv fn new_servers() -> std.sync.Mutex<std.SlotMap<ServerSlot>> {
+    std.sync.Mutex.new<std.SlotMap<ServerSlot>>(std.SlotMap.new<ServerSlot>())
+}
+
+@inline
+priv fn mint_server(issuer: tls.Conn.Issuer, key: std.SlotMap.Key<ServerSlot>) -> tls.Server {
+    let raw = key.raw()
+    tls.Server.mint(issuer, (raw & 0xffff_ffff).to_u32(), (raw >> 32).to_u32())
+}
+
+@inline
+priv fn server_slot_key(slot: u32, gen: u32) -> Option<std.SlotMap.Key<ServerSlot>> {
+    std.SlotMap.Key.from_raw<ServerSlot>((gen.to_u64() << 32) | slot.to_u64())
+}
+
+@inline
+priv fn encode_key_kind(kind: tls.ServerKeyKind) -> u32 {
+    match kind {
+        .Ed25519 => KEY_KIND_ED25519,
+        .P256 => KEY_KIND_P256,
+        .P384 => KEY_KIND_P384,
+        .Rsa => KEY_KIND_RSA,
+    }
+}
+
+priv fn encode_suite_codes(suites: [tls.CipherSuite]) -> Vec<u16> fails { tls.Error } {
+    if suites.len() > tls.SUITES.len() { fail illegal_param_error() }
+    let out: Vec<u16> = Vec.with_capacity(suites.len())
+    for s in suites {
+        let code = s.code()
+        if out.contains(code) { fail illegal_param_error() }
+        out.push(code)
+    }
+    out
+}
+
+priv fn encode_group_codes(groups: [tls.Group]) -> Vec<u16> fails { tls.Error } {
+    if groups.len() > tls.GROUPS.len() { fail illegal_param_error() }
+    let out: Vec<u16> = Vec.with_capacity(groups.len())
+    for g in groups {
+        let code = g.code()
+        if out.contains(code) { fail illegal_param_error() }
+        out.push(code)
+    }
+    out
+}
+
+priv fn build_server_peer(out: RawStepOut, alpn_buf: [u8]) -> tls.ServerPeer fails { tls.Error } {
+    let .Some(suite) = tls.CipherSuite.from_code(out.suite_code) else {
+        fail .Protocol { rule: .IllegalParameter, at: .ClientHello }
+    }
+    let .Some(group) = tls.Group.from_code(out.group_code) else {
+        fail .Protocol { rule: .IllegalParameter, at: .ClientHello }
+    }
+    let alpn_len = out.alpn_len.to_u64()
+    let alpn: Option<str> = if alpn_len == 0 {
+        .None
+    } else {
+        if alpn_len > alpn_buf.len() {
+            fail .Protocol { rule: .IllegalParameter, at: .EncryptedExtensions }
+        }
+        let text = try {
+            std.text.from_utf8_slice(alpn_buf[0..alpn_len])?
+        } catch {
+            std.Malformed { .. } => {
+                fail .Protocol { rule: .IllegalParameter, at: .EncryptedExtensions }
+            }
+        }
+        .Some(text)
+    }
+    tls.ServerPeer { suite, group, alpn }
+}
+
+priv fn populate_server(
+    raw_ctx: CtxHandle,
+    config: tls.ServerConfig,
+) -> ServerHandle needs { Sys } fails { tls.Error } {
+    let alpn_wire = encode_alpn_wire(config.alpn.view_of())?
+    let suite_codes = encode_suite_codes(config.suites.view_of())?
+    let group_codes = encode_group_codes(config.groups.view_of())?
+    let (fallback_idx, has_fallback): (u64, u32) = match config.fallback {
+        .Some(idx) => (idx, 1u32),
+        .None => (0u64, 0u32),
+    }
+    let err = empty_error()
+    let .Some(srv) = Sys.server_new(
+        raw_ctx,
+        alpn_wire.view_of(),
+        suite_codes.view_of(),
+        group_codes.view_of(),
+        fallback_idx,
+        has_fallback,
+        mut err,
+    ) else {
+        fail decode_error(err, .ClientHello)
+    }
+    let identities: [tls.ServerIdentity] = config.identities.view_linear()
+    for i in 0..identities.len() {
+        let id = identities[i]
+        let id_idx: u64 = 0
+        let id_err = empty_error()
+        let rc = Sys.server_add_identity(
+            srv,
+            encode_key_kind(id.key.kind()),
+            id.key.expose_secret(),
+            id.chain[0].view_of(),
+            mut id_idx,
+            mut id_err,
+        )
+        if rc != STATUS_OK {
+            Sys.server_free(srv)
+            fail decode_error(id_err, .ClientHello)
+        }
+        for ci in 1..id.chain.len() {
+            let c_err = empty_error()
+            if Sys.server_add_chain_cert(srv, id_idx, id.chain[ci].view_of(), mut c_err) != STATUS_OK {
+                Sys.server_free(srv)
+                fail decode_error(c_err, .ClientHello)
+            }
+        }
+        for name in id.names {
+            let n_err = empty_error()
+            let raw_name: [u8] = name
+            if Sys.server_add_name(srv, id_idx, raw_name, mut n_err) != STATUS_OK {
+                Sys.server_free(srv)
+                fail decode_error(n_err, .ClientHello)
+            }
+        }
+    }
+    srv
+}
+
+priv fn start_server(
+    ctx: OwnedCtx,
+    servers: view std.sync.Mutex<std.SlotMap<ServerSlot>>,
+    issuer: tls.Conn.Issuer,
+    move config: tls.ServerConfig,
+) -> tls.Server needs { Sys } fails { tls.Error, tls.ServerConfigError } {
+    try { config.validate()? } catch {
+        err => {
+            config.wipe()
+            fail err
+        }
+    }
+    let .Some(raw_ctx) = ctx.handle else {
+        config.wipe()
+        fail internal_error(.ClientHello)
+    }
+    let built: Result<ServerHandle, tls.Error> = try populate_server(raw_ctx, config)
+    config.wipe()
+    let srv = built?
+    let inserted = std.sync.Mutex.with<
+        std.SlotMap<ServerSlot>,
+        Option<std.SlotMap.Key<ServerSlot>>,
+    >(servers) { mut map =>
+        if map.len() >= std.u32.MAX.to_u64() {
+            .None
+        } else {
+            .Some(map.insert(.Open { handle: srv, active: 0 }))
+        }
+    }
+    match inserted {
+        .Some(key) => mint_server(issuer, key),
+        .None => {
+            Sys.server_free(srv)
+            fail internal_error(.ClientHello)
+        }
+    }
+}
+
+priv fn accept_server(
+    servers: view std.sync.Mutex<std.SlotMap<ServerSlot>>,
+    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    issuer: tls.Conn.Issuer,
+    server: tls.Server,
+) -> tls.Conn needs { Sys } fails { tls.Error } {
+    let .Some((slot, gen)) = server.parts(issuer) else { fail internal_error(.ClientHello) }
+    let .Some(skey) = server_slot_key(slot, gen) else { fail internal_error(.ClientHello) }
+    let pinned: Option<ServerHandle> = std.sync.Mutex.with<
+        std.SlotMap<ServerSlot>,
+        Option<ServerHandle>,
+    >(servers) { mut map =>
+        let found: Option<ServerHandle> = .None
+        match (try map.update(skey) { mut entry =>
+            if entry is .Open { handle, active } && active < std.u64.MAX {
+                entry = .Open { handle, active: active + 1 }
+                found = .Some(handle)
+            }
+        }) {
+            .Ok(()) | .Err(NotFound {}) => ()
+        }
+        found
+    }
+    let .Some(srv_handle) = pinned else { fail internal_error(.ClientHello) }
+    let err = empty_error()
+    let conn_opt = Sys.server_accept(srv_handle, mut err)
+    let to_free: Option<ServerHandle> = std.sync.Mutex.with<
+        std.SlotMap<ServerSlot>,
+        Option<ServerHandle>,
+    >(servers) { mut map =>
+        let drop_now: Option<ServerHandle> = .None
+        match (try map.update(skey) { mut entry =>
+            match entry {
+                .Open { handle, active } => {
+                    entry = .Open { handle, active: active - 1 }
+                }
+                .Closing { handle, active } => {
+                    if active <= 1 {
+                        drop_now = .Some(handle)
+                    } else {
+                        entry = .Closing { handle, active: active - 1 }
+                    }
+                }
+            }
+        }) {
+            .Ok(()) | .Err(NotFound {}) => ()
+        }
+        if drop_now is .Some(_) { let _ = map.remove(skey) }
+        drop_now
+    }
+    if to_free is .Some(dead) { Sys.server_free(dead) }
+    let .Some(handle) = conn_opt else { fail decode_error(err, .ClientHello) }
+    let cslot = ConnSlot.ServerHandshaking { handle }
+    let inserted = std.sync.Mutex.with<
+        std.SlotMap<ConnSlot>,
+        Result<std.SlotMap.Key<ConnSlot>, ConnSlot>,
+    >(state) { mut map =>
+        if map.len() >= std.u32.MAX.to_u64() {
+            .Err(move cslot)
+        } else {
+            .Ok(map.insert(move cslot))
+        }
+    }
+    match move inserted {
+        .Ok(key) => mint_conn(issuer, key),
+        .Err(back) => {
+            dispose_slot(move back)
+            fail internal_error(.ClientHello)
+        }
+    }
+}
+
+priv fn close_server_now(
+    servers: view std.sync.Mutex<std.SlotMap<ServerSlot>>,
+    issuer: tls.Conn.Issuer,
+    move server: tls.Server,
+) needs { Sys } {
+    let (slot, gen) = match server.into_parts(issuer) {
+        .Ok(parts) => parts,
+        .Err(foreign) => {
+            tls.Server.abandon(move foreign)
+            return
+        }
+    }
+    let .Some(skey) = server_slot_key(slot, gen) else { return }
+    let to_free: Option<ServerHandle> = std.sync.Mutex.with<
+        std.SlotMap<ServerSlot>,
+        Option<ServerHandle>,
+    >(servers) { mut map =>
+        let drop_now: Option<ServerHandle> = .None
+        match (try map.update(skey) { mut entry =>
+            if entry is .Open { handle, active } {
+                if active == 0 {
+                    drop_now = .Some(handle)
+                } else {
+                    entry = .Closing { handle, active }
+                }
+            }
+        }) {
+            .Ok(()) | .Err(NotFound {}) => ()
+        }
+        if drop_now is .Some(_) { let _ = map.remove(skey) }
+        drop_now
+    }
+    if to_free is .Some(dead) { Sys.server_free(dead) }
+}
+/// AWS-LC TLS 1.3 client and server `tls.Tls` layer backed by `Sys` (`tls_shim.c`).
 ///
 /// Wire at an authorized root as `provide { tls.awslc.Sys, tls.awslc.Live }` after opting into
 /// `allow_ffi: true` (trusted native code running with host process privileges). There is no
 /// default layer and no silent fallback to `tls.Unaudited` or plaintext.
 ///
-/// Each `provide` scope binds a fresh `tls.Conn.Issuer`, creates an isolated `OSSL_LIB_CTX` (with
-/// no `openssl.cnf` or default CA path loading), and owns opaque connection handles in a
-/// mutex-guarded `std.SlotMap` released across every `Sys` call. Remaining connections and the
-/// provider context are freed on scope exit.
+/// Each `provide` scope binds a fresh `tls.Conn.Issuer` and owns opaque connection and server
+/// handles in mutex-guarded `std.SlotMap`s released across every `Sys` call (no config-file or
+/// default CA path loading). Remaining connections, servers, and the provider context are freed on
+/// scope exit.
 ///
-/// `open_client` ignores `seed` because OpenSSL uses its own OS-seeded DRBG and does not obey a
-/// mocked `std.sys.Random`. Only TLS 1.3 is negotiated, certificate names are checked against SAN
-/// entries only (no CN fallback, no SNI for IP literals), and `TrustStore` deny-set entries are
-/// checked against every certificate in the verified chain before emitting client `Finished` (on a
-/// match, unsent bytes are discarded with no fatal alert sent and the connection fails closed).
+/// `open_client` and `accept` ignore `seed` because AWS-LC uses its own OS-seeded DRBG and does
+/// not obey a mocked `std.sys.Random`. Only TLS 1.3 is negotiated; client certificate names are
+/// checked against SAN entries only (no CN fallback, no SNI for IP literals), and `TrustStore`
+/// deny-set entries are checked against every certificate in the verified chain before emitting
+/// client `Finished`. Server contexts validate `ServerConfig` via `ServerConfig.validate`, own
+/// one `SSL_CTX` per `tls.Server` (refcounted across accepted connections so `close_server` leaves
+/// live connections intact), wipe `ServerConfig` on every exit path, and send no session tickets.
 /// Unlike `tls.Unaudited`, AEAD keys are not rotated automatically at `2^23` records.
 pub layer Live: tls.Tls needs { Sys } {
     let issuer: tls.Conn.Issuer = tls.Conn.Issuer.next()
     let ctx: OwnedCtx = open_ctx()
     let state: std.sync.Mutex<std.SlotMap<ConnSlot>> = new_state()
-    defer shutdown_state(move ctx, move state)
+    let servers: std.sync.Mutex<std.SlotMap<ServerSlot>> = new_servers()
+    defer shutdown_state(move ctx, move state, move servers)
 
     fn open_client(
         server_name: tls.ServerName,
@@ -1082,18 +1432,16 @@ pub layer Live: tls.Tls needs { Sys } {
         start_client(ctx, state, issuer, server_name, roots, alpn, sig_schemes, now)?
     }
 
-    // Client-only backend (being replaced by tls.awslc in #12067): fail closed on server ops.
     fn open_server(move config: tls.ServerConfig) -> tls.Server fails { tls.Error, tls.ServerConfigError } {
-        config.wipe()
-        fail tls.Error.Disabled
+        start_server(ctx, servers, issuer, move config)?
     }
 
-    fn accept(_server: tls.Server, _seed: [u8; 32]) -> tls.Conn fails { tls.Error } {
-        fail tls.Error.Disabled
+    fn accept(server: tls.Server, _seed: [u8; 32]) -> tls.Conn fails { tls.Error } {
+        accept_server(servers, state, issuer, server)?
     }
 
     fn close_server(move server: tls.Server) {
-        tls.Server.abandon(move server)
+        close_server_now(servers, issuer, move server)
     }
 
     fn step(c: tls.Conn, mut rx: Vec<u8>, mut tx: Vec<u8>) -> tls.Step fails { tls.Error } {

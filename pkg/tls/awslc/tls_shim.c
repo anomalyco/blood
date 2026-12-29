@@ -1,4 +1,4 @@
-/* Minimal C11 memory-BIO shim for pkg/tls/awslc (AWS-LC, TLS 1.3 client only).
+/* Minimal C11 memory-BIO shim for pkg/tls/awslc (AWS-LC, TLS 1.3 client and server).
  *
  * Isolation and ownership properties:
  * - AWS-LC has no implicit config-file loading (no OPENSSL_CONF / openssl.cnf) and no OSSL_LIB_CTX
@@ -17,6 +17,7 @@
 #endif
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -25,10 +26,14 @@
 
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
+#include <openssl/bn.h>
 #include <openssl/crypto.h>
+#include <openssl/ec.h>
+#include <openssl/ec_key.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/objects.h>
+#include <openssl/rsa.h>
 #include <openssl/base.h>
 #include <openssl/mem.h>
 #include <openssl/ssl.h>
@@ -125,7 +130,15 @@ enum {
     RULE_CHAIN_TOO_LARGE = 18,
     RULE_RENEGOTIATION = 19,
     RULE_BAD_CHANGE_CIPHER_SPEC = 20,
-    RULE_INTERNAL_ERROR = 21
+    RULE_INTERNAL_ERROR = 21,
+    RULE_UNRECOGNIZED_NAME = 22
+};
+
+enum {
+    KEY_KIND_ED25519 = 0,
+    KEY_KIND_P256 = 1,
+    KEY_KIND_P384 = 2,
+    KEY_KIND_RSA = 3
 };
 
 enum {
@@ -196,8 +209,37 @@ typedef struct blood_tls_ctx {
     uint8_t alive;
 } blood_tls_ctx;
 
-typedef struct blood_tls_conn {
+typedef struct {
+    uint8_t *bytes;
+    size_t len;
+} srv_name;
+
+typedef struct {
+    uint32_t key_kind;
+    X509 *leaf;
+    X509 **chain;
+    size_t chain_count;
+    EVP_PKEY *pkey;
+    srv_name *names;
+    size_t name_count;
+} srv_identity;
+
+typedef struct blood_tls_server {
+    atomic_size_t refs;
     SSL_CTX *ssl_ctx;
+    srv_identity *ids;
+    size_t id_count;
+    size_t fallback;
+    uint8_t has_fallback;
+    uint8_t *alpn_wire;
+    size_t alpn_len;
+} blood_tls_server;
+
+static void server_release(blood_tls_server *srv);
+
+typedef struct blood_tls_conn {
+    blood_tls_server *server; /* retained ref for server connections; NULL for clients */
+    SSL_CTX *ssl_ctx;         /* owned for client connections; NULL for servers */
     SSL *ssl;
     BIO *rbio; /* owned by ssl once SSL_set_bio runs */
     BIO *wbio; /* owned by ssl once SSL_set_bio runs */
@@ -214,6 +256,9 @@ typedef struct blood_tls_conn {
     uint8_t saw_non_app;
     uint8_t saw_rx_record;
     uint8_t hs_phase;
+    uint8_t is_server;
+    uint8_t has_srv_err;
+    uint8_t srv_err_rule;
     uint8_t rx_hs_msgs; /* saturated at MAX_IDLE_RECORDS + 1u */
     uint8_t idle;
     uint8_t peer_closed;
@@ -264,6 +309,7 @@ static void conn_destroy(blood_tls_conn *c) {
     if (c->wbio != NULL) (void)BIO_reset(c->wbio);
     if (c->ssl != NULL) SSL_free(c->ssl);
     if (c->ssl_ctx != NULL) SSL_CTX_free(c->ssl_ctx);
+    if (c->server != NULL) server_release(c->server);
     if (c->alpn_wire != NULL) {
         OPENSSL_cleanse(c->alpn_wire, c->alpn_len);
         free(c->alpn_wire);
@@ -574,11 +620,19 @@ static void msg_record_cb(int write_p, int version, int content_type,
     if (write_p != 0) {
         if (c->state == STATE_HANDSHAKING && content_type == SSL3_RT_HANDSHAKE) {
             if (bytes[0] == SSL3_MT_CLIENT_HELLO) c->hs_phase = PHASE_SERVER_HELLO;
+            else if (bytes[0] == SSL3_MT_SERVER_HELLO) c->hs_phase = PHASE_SERVER_HELLO;
             else if (bytes[0] == SSL3_MT_FINISHED) c->hs_phase = PHASE_FINISHED;
         }
         return;
     }
     if (c->state == STATE_HANDSHAKING) {
+        if (c->is_server) {
+            if (content_type == SSL3_RT_HANDSHAKE) {
+                if (bytes[0] == SSL3_MT_CLIENT_HELLO) c->hs_phase = PHASE_CLIENT_HELLO;
+                else if (bytes[0] == SSL3_MT_FINISHED) c->hs_phase = PHASE_FINISHED;
+            }
+            return;
+        }
         if (content_type == SSL3_RT_HANDSHAKE) {
             switch (bytes[0]) {
                 case SSL3_MT_SERVER_HELLO:
@@ -816,6 +870,10 @@ static void capture_ssl_error(const blood_tls_conn *c, int ssl_err,
         }
         return;
     }
+    if (c->is_server && c->has_srv_err) {
+        set_proto_err(err, (uint32_t)c->srv_err_rule, PHASE_CLIENT_HELLO);
+        return;
+    }
     if (c->state != STATE_ESTABLISHED && c->bad_cert_der) {
         set_cert_err(err, CERT_BAD_ENCODING, (uint32_t)c->bad_cert_depth);
         return;
@@ -865,6 +923,40 @@ static uint16_t map_group_id(uint16_t id) {
 static uint16_t map_peer_sig_scheme(const SSL *ssl) {
     uint16_t alg = SSL_get_peer_signature_algorithm(ssl);
     return sig_code_supported(alg) ? alg : 0u;
+}
+
+static int extract_server_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_cap,
+                                    raw_step_out *out, raw_error *err) {
+    if (SSL_version(c->ssl) != TLS1_3_VERSION) {
+        set_proto_err(err, RULE_VERSION_DOWNGRADE, PHASE_CLIENT_HELLO);
+        return 0;
+    }
+    const SSL_CIPHER *cipher = SSL_get_current_cipher(c->ssl);
+    uint16_t suite = (cipher != NULL) ? SSL_CIPHER_get_protocol_id(cipher) : 0u;
+    if (suite != 0x1301u && suite != 0x1302u && suite != 0x1303u) {
+        set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
+        return 0;
+    }
+    uint16_t group = map_group_id(SSL_get_group_id(c->ssl));
+    if (group == 0u) {
+        set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
+        return 0;
+    }
+    const unsigned char *alpn = NULL;
+    unsigned int alpn_len = 0u;
+    SSL_get0_alpn_selected(c->ssl, &alpn, &alpn_len);
+    if (alpn_len > 0u) {
+        if (alpn == NULL || alpn_len > MAX_ALPN_PROTO_LEN ||
+            alpn_out == NULL || (size_t)alpn_len > alpn_cap) {
+            set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_ENCRYPTED_EXTENSIONS);
+            return 0;
+        }
+        memcpy(alpn_out, alpn, (size_t)alpn_len);
+    }
+    out->suite_code = suite;
+    out->group_code = group;
+    out->alpn_len = (uint16_t)alpn_len;
+    return 1;
 }
 
 static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_cap,
@@ -1136,7 +1228,7 @@ int32_t blood_tls_conn_add_anchor(blood_tls_conn *c,
     }
     ERR_clear_error();
     int32_t rc = STATUS_OK;
-    if (c->state != STATE_INIT) {
+    if (c->is_server || c->state != STATE_INIT) {
         set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
         rc = STATUS_ERR_STATE;
         goto done;
@@ -1221,7 +1313,10 @@ int32_t blood_tls_conn_step(blood_tls_conn *c,
     ERR_clear_error();
     int hr = SSL_do_handshake(c->ssl);
     if (hr == 1) {
-        if (!extract_peer_info(c, alpn_out, alpn_cap, out, err)) {
+        int info_ok = c->is_server
+            ? extract_server_peer_info(c, alpn_out, alpn_cap, out, err)
+            : extract_peer_info(c, alpn_out, alpn_cap, out, err);
+        if (!info_ok) {
             (void)BIO_reset(c->wbio);
             c->state = STATE_FAILED;
             rc = STATUS_ERR_TLS;
@@ -1530,5 +1625,645 @@ void blood_tls_conn_free(blood_tls_conn *c) {
     if (c == NULL) return;
     ERR_clear_error();
     conn_destroy(c);
+    leave_ssl();
+}
+
+/* ---- Server-side TLS 1.3 (one SSL_CTX per blood_tls_server, SSL_new per accept) ---- */
+
+static uint8_t ascii_lower(uint8_t b) {
+    return (b >= 'A' && b <= 'Z') ? (uint8_t)(b + ('a' - 'A')) : b;
+}
+
+static int ascii_eq_ci(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+    if (alen != blen) return 0;
+    for (size_t i = 0u; i < alen; i++) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) return 0;
+    }
+    return 1;
+}
+
+static int looks_like_ipv4_ascii(const uint8_t *s, size_t len) {
+    if (len == 0u) return 0;
+    size_t dots = 0u;
+    size_t part_len = 0u;
+    unsigned part = 0u;
+    for (size_t i = 0u; i <= len; i++) {
+        if (i == len || s[i] == '.') {
+            if (part_len == 0u || part_len > 3u || part > 255u) return 0;
+            if (i < len) dots++;
+            part_len = 0u;
+            part = 0u;
+        } else if (s[i] >= '0' && s[i] <= '9') {
+            part = part * 10u + (unsigned)(s[i] - '0');
+            part_len++;
+        } else {
+            return 0;
+        }
+    }
+    return dots == 3u;
+}
+
+static int host_label_ok(const uint8_t *s, size_t len) {
+    if (len == 0u || len > 63u) return 0;
+    if (s[0] == '-' || s[len - 1u] == '-') return 0;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t b = s[i];
+        int ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+                 (b >= '0' && b <= '9') || b == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+/* Matches pkg/tls dns_name_matches for validated ServerIdentity.names patterns (exact or `*.`). */
+static int srv_dns_matches(const uint8_t *pat, size_t plen, const uint8_t *host, size_t hlen) {
+    if (plen == 0u || plen > MAX_DNS_LEN || hlen == 0u || hlen > MAX_DNS_LEN) return 0;
+    int wild = (plen >= 2u && pat[0] == '*' && pat[1] == '.');
+    if (!wild) {
+        return ascii_eq_ci(pat, plen, host, hlen);
+    }
+    if (looks_like_ipv4_ascii(host, hlen)) return 0;
+    size_t dot = 0u;
+    while (dot < hlen && host[dot] != '.') dot++;
+    if (dot == 0u || dot >= hlen) return 0;
+    if (!host_label_ok(host, dot)) return 0;
+    return ascii_eq_ci(host + dot + 1u, hlen - dot - 1u, pat + 2u, plen - 2u);
+}
+
+static int srv_key_matches_sigalgs(uint32_t key_kind, const uint16_t *sigs, size_t n) {
+    for (size_t i = 0u; i < n; i++) {
+        uint16_t s = sigs[i];
+        if (key_kind == KEY_KIND_ED25519 && s == SSL_SIGN_ED25519) return 1;
+        if (key_kind == KEY_KIND_P256 && s == SSL_SIGN_ECDSA_SECP256R1_SHA256) return 1;
+        if (key_kind == KEY_KIND_P384 && s == SSL_SIGN_ECDSA_SECP384R1_SHA384) return 1;
+        if (key_kind == KEY_KIND_RSA &&
+            (s == SSL_SIGN_RSA_PSS_RSAE_SHA256 ||
+             s == SSL_SIGN_RSA_PSS_RSAE_SHA384 ||
+             s == SSL_SIGN_RSA_PSS_RSAE_SHA512)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int srv_any_name_matches(const blood_tls_server *srv, const uint8_t *host, size_t hlen) {
+    for (size_t i = 0u; i < srv->id_count; i++) {
+        const srv_identity *id = &srv->ids[i];
+        for (size_t j = 0u; j < id->name_count; j++) {
+            if (srv_dns_matches(id->names[j].bytes, id->names[j].len, host, hlen)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int srv_sni_cb(SSL *ssl, int *out_alert, void *arg) {
+    const blood_tls_server *srv = (const blood_tls_server *)arg;
+    blood_tls_conn *c = (ssl != NULL) ? (blood_tls_conn *)SSL_get_app_data(ssl) : NULL;
+    if (srv == NULL || ssl == NULL) {
+        if (out_alert != NULL) *out_alert = SSL_AD_INTERNAL_ERROR;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    const char *sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (sni == NULL) return SSL_TLSEXT_ERR_NOACK;
+    size_t slen = strlen(sni);
+    if (srv_any_name_matches(srv, (const uint8_t *)sni, slen)) {
+        return SSL_TLSEXT_ERR_OK;
+    }
+    if (srv->has_fallback) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    if (c != NULL) {
+        c->has_srv_err = 1u;
+        c->srv_err_rule = RULE_UNRECOGNIZED_NAME;
+    }
+    if (out_alert != NULL) *out_alert = SSL_AD_UNRECOGNIZED_NAME;
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+static int srv_install_identity(SSL *ssl, const srv_identity *id) {
+    if (id->leaf == NULL || id->pkey == NULL) return 0;
+    if (SSL_use_certificate(ssl, id->leaf) != 1) return 0;
+    for (size_t i = 0u; i < id->chain_count; i++) {
+        if (SSL_add1_chain_cert(ssl, id->chain[i]) != 1) return 0;
+    }
+    if (SSL_use_PrivateKey(ssl, id->pkey) != 1) return 0;
+    return 1;
+}
+
+static int srv_cert_cb(SSL *ssl, void *arg) {
+    const blood_tls_server *srv = (const blood_tls_server *)arg;
+    blood_tls_conn *c = (ssl != NULL) ? (blood_tls_conn *)SSL_get_app_data(ssl) : NULL;
+    if (srv == NULL || ssl == NULL || srv->id_count == 0u) return 0;
+    const uint16_t *peer_sigs = NULL;
+    size_t peer_sig_count = SSL_get0_peer_verify_algorithms(ssl, &peer_sigs);
+    const char *sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (sni != NULL) {
+        const uint8_t *host = (const uint8_t *)sni;
+        size_t hlen = strlen(sni);
+        size_t first_matched = srv->id_count;
+        for (int wild = 0; wild <= 1; wild++) {
+            for (size_t i = 0u; i < srv->id_count; i++) {
+                const srv_identity *id = &srv->ids[i];
+                for (size_t j = 0u; j < id->name_count; j++) {
+                    const srv_name *nm = &id->names[j];
+                    int is_wild = (nm->len >= 2u && nm->bytes[0] == '*' && nm->bytes[1] == '.');
+                    if (is_wild != wild) continue;
+                    if (!srv_dns_matches(nm->bytes, nm->len, host, hlen)) continue;
+                    if (first_matched == srv->id_count) first_matched = i;
+                    if (srv_key_matches_sigalgs(id->key_kind, peer_sigs, peer_sig_count)) {
+                        return srv_install_identity(ssl, id);
+                    }
+                }
+            }
+        }
+        if (first_matched < srv->id_count) {
+            /* Install the matched identity so AWS-LC emits handshake_failure for no common sigalg. */
+            if (c != NULL) {
+                c->has_srv_err = 1u;
+                c->srv_err_rule = RULE_NO_COMMON_SIGNATURE;
+            }
+            return srv_install_identity(ssl, &srv->ids[first_matched]);
+        }
+        if (!srv->has_fallback || srv->fallback >= srv->id_count) {
+            if (c != NULL) {
+                c->has_srv_err = 1u;
+                c->srv_err_rule = RULE_UNRECOGNIZED_NAME;
+            }
+            return 0;
+        }
+        return srv_install_identity(ssl, &srv->ids[srv->fallback]);
+    }
+    size_t idx = (srv->has_fallback && srv->fallback < srv->id_count) ? srv->fallback : 0u;
+    return srv_install_identity(ssl, &srv->ids[idx]);
+}
+
+/* RFC 7301 server-preference ALPN selection; no overlap is fatal (no_application_protocol). */
+static int srv_alpn_cb(SSL *ssl, const uint8_t **out, uint8_t *out_len,
+                       const uint8_t *in, unsigned in_len, void *arg) {
+    const blood_tls_server *srv = (const blood_tls_server *)arg;
+    blood_tls_conn *c = (ssl != NULL) ? (blood_tls_conn *)SSL_get_app_data(ssl) : NULL;
+    if (srv == NULL || srv->alpn_len == 0u) return SSL_TLSEXT_ERR_NOACK;
+    size_t soff = 0u;
+    while (soff < srv->alpn_len) {
+        size_t slen = (size_t)srv->alpn_wire[soff];
+        if (slen == 0u || slen > srv->alpn_len - soff - 1u) break;
+        const uint8_t *sproto = srv->alpn_wire + soff + 1u;
+        size_t coff = 0u;
+        while (coff < (size_t)in_len) {
+            size_t clen = (size_t)in[coff];
+            if (clen > (size_t)in_len - coff - 1u) break;
+            if (clen == slen && memcmp(in + coff + 1u, sproto, slen) == 0) {
+                *out = in + coff + 1u;
+                *out_len = (uint8_t)clen;
+                return SSL_TLSEXT_ERR_OK;
+            }
+            coff += 1u + clen;
+        }
+        soff += 1u + slen;
+    }
+    if (c != NULL) {
+        c->has_srv_err = 1u;
+        c->srv_err_rule = RULE_NO_APPLICATION_PROTOCOL;
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+static const char *suite_code_name(uint16_t code) {
+    switch (code) {
+        case 0x1301u: return "TLS_AES_128_GCM_SHA256";
+        case 0x1302u: return "TLS_AES_256_GCM_SHA384";
+        case 0x1303u: return "TLS_CHACHA20_POLY1305_SHA256";
+        default: return NULL;
+    }
+}
+
+static int format_ciphersuites(const uint16_t *codes, size_t count, char *buf, size_t cap) {
+    if (count == 0u) {
+        size_t n = sizeof(TLS13_CIPHERSUITES);
+        if (n > cap) return 0;
+        memcpy(buf, TLS13_CIPHERSUITES, n);
+        return 1;
+    }
+    if (codes == NULL || count > 3u) return 0;
+    size_t pos = 0u;
+    for (size_t i = 0u; i < count; i++) {
+        const char *name = suite_code_name(codes[i]);
+        if (name == NULL) return 0;
+        for (size_t j = 0u; j < i; j++) {
+            if (codes[j] == codes[i]) return 0;
+        }
+        size_t nlen = strlen(name);
+        size_t need = nlen + (i > 0u ? 1u : 0u);
+        if (need >= cap - pos) return 0;
+        if (i > 0u) buf[pos++] = ':';
+        memcpy(buf + pos, name, nlen);
+        pos += nlen;
+    }
+    buf[pos] = '\0';
+    return 1;
+}
+
+static EVP_PKEY *build_ec_pkey(int nid, const uint8_t *scalar, size_t scalar_len) {
+    EC_KEY *ec = EC_KEY_new_by_curve_name(nid);
+    BIGNUM *priv = BN_bin2bn(scalar, scalar_len, NULL);
+    EC_POINT *pub = NULL;
+    EVP_PKEY *pkey = NULL;
+    if (ec == NULL || priv == NULL) goto done;
+    const EC_GROUP *group = EC_KEY_get0_group(ec);
+    if (group == NULL) goto done;
+    pub = EC_POINT_new(group);
+    if (pub == NULL) goto done;
+    if (EC_KEY_set_private_key(ec, priv) != 1 ||
+        EC_POINT_mul(group, pub, priv, NULL, NULL, NULL) != 1 ||
+        EC_KEY_set_public_key(ec, pub) != 1 ||
+        EC_KEY_check_key(ec) != 1) {
+        goto done;
+    }
+    pkey = EVP_PKEY_new();
+    if (pkey == NULL || EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
+        EVP_PKEY_free(pkey);
+        pkey = NULL;
+        goto done;
+    }
+    ec = NULL; /* owned by pkey */
+
+done:
+    EC_POINT_free(pub);
+    BN_clear_free(priv);
+    EC_KEY_free(ec);
+    return pkey;
+}
+
+static EVP_PKEY *build_rsa_pkey(const uint8_t *secret, size_t secret_len) {
+    /* Layout from tls.ServerKey.expose_secret: u16_be(k) || n(k) || e(8) || d,p,q,dp,dq,q_inv(k each) || cache. */
+    if (secret_len < 10u) return NULL;
+    size_t k = ((size_t)secret[0] << 8) | (size_t)secret[1];
+    if (k == 0u || k > (SIZE_MAX - 10u) / 7u || secret_len < 10u + 7u * k) return NULL;
+    size_t off = 2u;
+    BIGNUM *n = BN_bin2bn(secret + off, k, NULL); off += k;
+    BIGNUM *e = BN_bin2bn(secret + off, 8u, NULL); off += 8u;
+    BIGNUM *d = BN_bin2bn(secret + off, k, NULL); off += k;
+    BIGNUM *p = BN_bin2bn(secret + off, k, NULL); off += k;
+    BIGNUM *q = BN_bin2bn(secret + off, k, NULL); off += k;
+    BIGNUM *dp = BN_bin2bn(secret + off, k, NULL); off += k;
+    BIGNUM *dq = BN_bin2bn(secret + off, k, NULL); off += k;
+    BIGNUM *qi = BN_bin2bn(secret + off, k, NULL);
+    RSA *rsa = NULL;
+    EVP_PKEY *pkey = NULL;
+    if (n == NULL || e == NULL || d == NULL || p == NULL ||
+        q == NULL || dp == NULL || dq == NULL || qi == NULL) {
+        goto done;
+    }
+    rsa = RSA_new_private_key(n, e, d, p, q, dp, dq, qi);
+    if (rsa == NULL || RSA_check_key(rsa) != 1) goto done;
+    pkey = EVP_PKEY_new();
+    if (pkey == NULL || EVP_PKEY_assign_RSA(pkey, rsa) != 1) {
+        EVP_PKEY_free(pkey);
+        pkey = NULL;
+        goto done;
+    }
+    rsa = NULL; /* owned by pkey */
+
+done:
+    RSA_free(rsa);
+    BN_clear_free(qi);
+    BN_clear_free(dq);
+    BN_clear_free(dp);
+    BN_clear_free(q);
+    BN_clear_free(p);
+    BN_clear_free(d);
+    BN_free(e);
+    BN_free(n);
+    return pkey;
+}
+
+static EVP_PKEY *build_server_pkey(uint32_t key_kind, const uint8_t *secret, size_t secret_len) {
+    if (secret == NULL) return NULL;
+    switch (key_kind) {
+        case KEY_KIND_ED25519:
+            if (secret_len != 32u) return NULL;
+            return EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, secret, 32u);
+        case KEY_KIND_P256:
+            if (secret_len != 32u) return NULL;
+            return build_ec_pkey(NID_X9_62_prime256v1, secret, 32u);
+        case KEY_KIND_P384:
+            if (secret_len != 48u) return NULL;
+            return build_ec_pkey(NID_secp384r1, secret, 48u);
+        case KEY_KIND_RSA:
+            return build_rsa_pkey(secret, secret_len);
+        default:
+            return NULL;
+    }
+}
+
+static X509 *parse_strict_x509(const uint8_t *der, size_t der_len) {
+    if (der == NULL || der_len == 0u || der_len > (size_t)LONG_MAX) return NULL;
+    if (!cert_has_strict_der_envelope(der, der_len)) return NULL;
+    const unsigned char *p = der;
+    X509 *cert = d2i_X509(NULL, &p, (long)der_len);
+    if (cert == NULL || p != der + der_len) {
+        X509_free(cert);
+        return NULL;
+    }
+    return cert;
+}
+
+static void server_destroy(blood_tls_server *srv) {
+    if (srv == NULL) return;
+    if (srv->ssl_ctx != NULL) SSL_CTX_free(srv->ssl_ctx);
+    for (size_t i = 0u; i < srv->id_count; i++) {
+        srv_identity *id = &srv->ids[i];
+        X509_free(id->leaf);
+        for (size_t j = 0u; j < id->chain_count; j++) X509_free(id->chain[j]);
+        free(id->chain);
+        EVP_PKEY_free(id->pkey);
+        for (size_t j = 0u; j < id->name_count; j++) {
+            if (id->names[j].bytes != NULL) {
+                OPENSSL_cleanse(id->names[j].bytes, id->names[j].len);
+                free(id->names[j].bytes);
+            }
+        }
+        free(id->names);
+    }
+    free(srv->ids);
+    if (srv->alpn_wire != NULL) {
+        OPENSSL_cleanse(srv->alpn_wire, srv->alpn_len);
+        free(srv->alpn_wire);
+    }
+    OPENSSL_cleanse(srv, sizeof(*srv));
+    free(srv);
+}
+
+static void server_release(blood_tls_server *srv) {
+    if (srv == NULL) return;
+    if (atomic_fetch_sub_explicit(&srv->refs, 1u, memory_order_acq_rel) == 1u) {
+        server_destroy(srv);
+    }
+}
+
+blood_tls_server *blood_tls_server_new(blood_tls_ctx *ctx,
+                                       const uint8_t *alpn_wire, size_t alpn_len,
+                                       const uint16_t *suite_codes, size_t suite_count,
+                                       const uint16_t *group_codes, size_t group_count,
+                                       uint64_t fallback_idx, uint32_t has_fallback,
+                                       raw_error *err) {
+    clear_err(err);
+    if (ctx == NULL || ctx->alive == 0u) {
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return NULL;
+    }
+    char suites_str[128];
+    uint16_t groups[3] = { 0x001du, 0x0017u, 0x0018u };
+    size_t groups_len = 3u;
+    if ((alpn_len > 0u && alpn_wire == NULL) ||
+        has_fallback > 1u ||
+        (has_fallback == 1u && fallback_idx > (uint64_t)SIZE_MAX) ||
+        !format_ciphersuites(suite_codes, suite_count, suites_str, sizeof(suites_str))) {
+        set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
+        return NULL;
+    }
+    if (group_count > 0u) {
+        if (group_codes == NULL || group_count > 3u) {
+            set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
+            return NULL;
+        }
+        for (size_t i = 0u; i < group_count; i++) {
+            if (map_group_id(group_codes[i]) == 0u) {
+                set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
+                return NULL;
+            }
+            for (size_t j = 0u; j < i; j++) {
+                if (group_codes[j] == group_codes[i]) {
+                    set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
+                    return NULL;
+                }
+            }
+            groups[i] = group_codes[i];
+        }
+        groups_len = group_count;
+    }
+
+    static const uint16_t SIGN_PREFS[6] = {
+        SSL_SIGN_ECDSA_SECP256R1_SHA256,
+        SSL_SIGN_ECDSA_SECP384R1_SHA384,
+        SSL_SIGN_ED25519,
+        SSL_SIGN_RSA_PSS_RSAE_SHA256,
+        SSL_SIGN_RSA_PSS_RSAE_SHA384,
+        SSL_SIGN_RSA_PSS_RSAE_SHA512,
+    };
+
+    ERR_clear_error();
+    blood_tls_server *srv = calloc(1u, sizeof(*srv));
+    if (srv == NULL) goto fail;
+    atomic_init(&srv->refs, 1u);
+    srv->has_fallback = (uint8_t)has_fallback;
+    srv->fallback = (size_t)fallback_idx;
+
+    if (alpn_len > 0u) {
+        srv->alpn_wire = malloc(alpn_len);
+        if (srv->alpn_wire == NULL) goto fail;
+        memcpy(srv->alpn_wire, alpn_wire, alpn_len);
+        srv->alpn_len = alpn_len;
+    }
+
+    srv->ssl_ctx = SSL_CTX_new(TLS_server_method());
+    if (srv->ssl_ctx == NULL) goto fail;
+    if (SSL_CTX_set_min_proto_version(srv->ssl_ctx, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set_max_proto_version(srv->ssl_ctx, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set_ciphersuites(srv->ssl_ctx, suites_str) != 1 ||
+        SSL_CTX_set1_group_ids(srv->ssl_ctx, groups, groups_len) != 1 ||
+        SSL_CTX_set_signing_algorithm_prefs(srv->ssl_ctx, SIGN_PREFS, 6u) != 1) {
+        goto fail;
+    }
+    (void)SSL_CTX_set_session_cache_mode(srv->ssl_ctx, SSL_SESS_CACHE_OFF);
+    (void)SSL_CTX_set_options(srv->ssl_ctx, SSL_OP_NO_TICKET | SSL_OP_CIPHER_SERVER_PREFERENCE);
+    (void)SSL_CTX_set_num_tickets(srv->ssl_ctx, 0u);
+    (void)SSL_CTX_clear_mode(srv->ssl_ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
+    (void)SSL_CTX_set_tlsext_servername_callback(srv->ssl_ctx, srv_sni_cb);
+    (void)SSL_CTX_set_tlsext_servername_arg(srv->ssl_ctx, srv);
+    SSL_CTX_set_cert_cb(srv->ssl_ctx, srv_cert_cb, srv);
+    if (alpn_len > 0u) {
+        SSL_CTX_set_alpn_select_cb(srv->ssl_ctx, srv_alpn_cb, srv);
+    }
+
+    leave_ssl();
+    return srv;
+
+fail:
+    set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+    server_destroy(srv);
+    leave_ssl();
+    return NULL;
+}
+
+int32_t blood_tls_server_add_identity(blood_tls_server *srv,
+                                      uint32_t key_kind,
+                                      const uint8_t *secret, size_t secret_len,
+                                      const uint8_t *leaf_der, size_t leaf_len,
+                                      uint64_t *out_idx, raw_error *err) {
+    clear_err(err);
+    if (srv == NULL || out_idx == NULL || secret == NULL || leaf_der == NULL) {
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return STATUS_ERR_INVALID_ARG;
+    }
+    ERR_clear_error();
+    X509 *leaf = parse_strict_x509(leaf_der, leaf_len);
+    if (leaf == NULL) {
+        set_cert_err(err, CERT_BAD_ENCODING, 0u);
+        leave_ssl();
+        return STATUS_ERR_TLS;
+    }
+    EVP_PKEY *pkey = build_server_pkey(key_kind, secret, secret_len);
+    if (pkey == NULL || X509_check_private_key(leaf, pkey) != 1) {
+        EVP_PKEY_free(pkey);
+        X509_free(leaf);
+        set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
+        leave_ssl();
+        return STATUS_ERR_TLS;
+    }
+    if (srv->id_count == SIZE_MAX / sizeof(srv_identity)) {
+        EVP_PKEY_free(pkey);
+        X509_free(leaf);
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        leave_ssl();
+        return STATUS_ERR_NOMEM;
+    }
+    srv_identity *grown = realloc(srv->ids, (srv->id_count + 1u) * sizeof(srv_identity));
+    if (grown == NULL) {
+        EVP_PKEY_free(pkey);
+        X509_free(leaf);
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        leave_ssl();
+        return STATUS_ERR_NOMEM;
+    }
+    srv->ids = grown;
+    srv_identity *slot = &srv->ids[srv->id_count];
+    memset(slot, 0, sizeof(*slot));
+    slot->key_kind = key_kind;
+    slot->leaf = leaf;
+    slot->pkey = pkey;
+    *out_idx = (uint64_t)srv->id_count;
+    srv->id_count++;
+    leave_ssl();
+    return STATUS_OK;
+}
+
+int32_t blood_tls_server_add_chain_cert(blood_tls_server *srv, uint64_t id_idx,
+                                        const uint8_t *der, size_t der_len,
+                                        raw_error *err) {
+    clear_err(err);
+    if (srv == NULL || id_idx >= (uint64_t)srv->id_count || der == NULL) {
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return STATUS_ERR_INVALID_ARG;
+    }
+    ERR_clear_error();
+    X509 *cert = parse_strict_x509(der, der_len);
+    if (cert == NULL) {
+        set_cert_err(err, CERT_BAD_ENCODING, 0u);
+        leave_ssl();
+        return STATUS_ERR_TLS;
+    }
+    srv_identity *id = &srv->ids[(size_t)id_idx];
+    if (id->chain_count == SIZE_MAX / sizeof(X509 *)) {
+        X509_free(cert);
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        leave_ssl();
+        return STATUS_ERR_NOMEM;
+    }
+    X509 **grown = realloc(id->chain, (id->chain_count + 1u) * sizeof(X509 *));
+    if (grown == NULL) {
+        X509_free(cert);
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        leave_ssl();
+        return STATUS_ERR_NOMEM;
+    }
+    id->chain = grown;
+    id->chain[id->chain_count++] = cert;
+    leave_ssl();
+    return STATUS_OK;
+}
+
+int32_t blood_tls_server_add_name(blood_tls_server *srv, uint64_t id_idx,
+                                  const uint8_t *name, size_t name_len,
+                                  raw_error *err) {
+    clear_err(err);
+    if (srv == NULL || id_idx >= (uint64_t)srv->id_count ||
+        name == NULL || name_len == 0u || name_len > MAX_DNS_LEN) {
+        set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
+        return STATUS_ERR_INVALID_ARG;
+    }
+    uint8_t *copy = malloc(name_len);
+    if (copy == NULL) {
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return STATUS_ERR_NOMEM;
+    }
+    for (size_t i = 0u; i < name_len; i++) copy[i] = ascii_lower(name[i]);
+    srv_identity *id = &srv->ids[(size_t)id_idx];
+    if (id->name_count == SIZE_MAX / sizeof(srv_name)) {
+        free(copy);
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return STATUS_ERR_NOMEM;
+    }
+    srv_name *grown = realloc(id->names, (id->name_count + 1u) * sizeof(srv_name));
+    if (grown == NULL) {
+        free(copy);
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return STATUS_ERR_NOMEM;
+    }
+    id->names = grown;
+    id->names[id->name_count].bytes = copy;
+    id->names[id->name_count].len = name_len;
+    id->name_count++;
+    return STATUS_OK;
+}
+
+blood_tls_conn *blood_tls_server_accept(blood_tls_server *srv, raw_error *err) {
+    clear_err(err);
+    if (srv == NULL || srv->ssl_ctx == NULL || srv->id_count == 0u) {
+        set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+        return NULL;
+    }
+    ERR_clear_error();
+    blood_tls_conn *c = calloc(1u, sizeof(*c));
+    if (c == NULL) goto fail;
+    (void)atomic_fetch_add_explicit(&srv->refs, 1u, memory_order_relaxed);
+    c->server = srv;
+    c->is_server = 1u;
+    c->verify_err = X509_V_OK;
+    c->hs_phase = PHASE_CLIENT_HELLO;
+    c->state = STATE_INIT;
+
+    c->ssl = SSL_new(srv->ssl_ctx);
+    if (c->ssl == NULL || SSL_set_app_data(c->ssl, c) != 1) goto fail;
+    SSL_set_info_callback(c->ssl, info_alert_cb);
+    SSL_set_msg_callback(c->ssl, msg_record_cb);
+    SSL_set_accept_state(c->ssl);
+
+    BIO *rbio = BIO_new(BIO_s_mem());
+    BIO *wbio = BIO_new(BIO_s_mem());
+    if (rbio == NULL || wbio == NULL) {
+        BIO_free(rbio);
+        BIO_free(wbio);
+        goto fail;
+    }
+    (void)BIO_set_mem_eof_return(rbio, -1);
+    SSL_set_bio(c->ssl, rbio, wbio);
+    c->rbio = rbio;
+    c->wbio = wbio;
+
+    leave_ssl();
+    return c;
+
+fail:
+    set_proto_err(err, RULE_INTERNAL_ERROR, PHASE_CLIENT_HELLO);
+    conn_destroy(c);
+    leave_ssl();
+    return NULL;
+}
+
+void blood_tls_server_free(blood_tls_server *srv) {
+    if (srv == NULL) return;
+    ERR_clear_error();
+    server_release(srv);
     leave_ssl();
 }

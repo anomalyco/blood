@@ -1856,7 +1856,8 @@ test "SlotMap defers close while leased, rejects stale keys, and checks seal ove
         assert ctx.handle is .Some(_)
         let issuer = tls.Conn.Issuer.next()
         let state = new_state()
-        defer shutdown_state(move ctx, move state)
+        let servers = new_servers()
+        defer shutdown_state(move ctx, move state, move servers)
 
         // Closing an established connection removes its slot and rejects reuse.
         let name = tls.ServerName.Dns { name: "example.test" }
@@ -2449,5 +2450,242 @@ test "bounds queued KeyUpdate records while tx is undrained" {
             assert_retired_unexpected(conn, open_srv_ku(conn, mut server, .Requested, mut tx))
             assert tx.len() == MAX_QUEUED_KEY_UPDATE_BYTES
         }
+    }
+}
+
+test "awslc server completes loopback with awslc client, handles close_server and foreign handle" {
+    let fx = make_p256_fixture("example.test", 0x41, 0x42)?
+    let roots = make_roots([fx.ca_der.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    let escaped_srv: tls.Server = provide { Sys, Live } {
+        let cfg = tls.ServerConfig {
+            identities: [tls.ServerIdentity {
+                chain: [fx.leaf_der.clone()],
+                key: tls.ServerKey.p256(fx.leaf_key)?,
+                names: ["example.test"],
+            }],
+            fallback: .Some(0),
+            alpn: ["h2"],
+        }
+        tls.Tls.open_server(move cfg)?
+    }
+
+    provide { Sys, Live } {
+        // Foreign server handle is rejected and safely abandoned.
+        let foreign = try tls.Tls.accept(escaped_srv, [0u8; 32])
+        match move foreign {
+            .Ok(c) => {
+                tls.Tls.close(move c)
+                assert false
+            }
+            .Err(err) => assert err is .Protocol { rule: .InternalError, at: .ClientHello }
+        }
+        tls.Tls.close_server(move escaped_srv)
+
+        // Invalid ServerConfig (empty identities) fails with ServerConfigError.EmptyChain.
+        let bad_empty = try {
+            let s = tls.Tls.open_server(tls.ServerConfig { identities: [] })?
+            tls.Tls.close_server(move s)
+            false
+        } catch {
+            tls.ServerConfigError.EmptyChain => true,
+            _ => ?,
+        }
+        assert bad_empty
+
+        let cfg = tls.ServerConfig {
+            identities: [tls.ServerIdentity {
+                chain: [fx.leaf_der.clone()],
+                key: tls.ServerKey.p256(fx.leaf_key)?,
+                names: ["example.test"],
+            }],
+            fallback: .Some(0),
+            alpn: ["h2", "http/1.1"],
+        }
+        let srv = tls.Tls.open_server(move cfg)?
+        let s_conn_res = try tls.Tls.accept(srv, [0u8; 32])
+        // Closing the listener handle before the handshake runs leaves s_conn valid.
+        tls.Tls.close_server(move srv)
+        let s_conn = s_conn_res?
+        let c_conn_res = try tls.Tls.open_client(
+            .Dns { name: "example.test" }, roots, ["http/1.1", "h2"], [], [0u8; 32], test_now(),
+        )
+        let c_conn = match move c_conn_res {
+            .Ok(c) => c,
+            .Err(err) => {
+                tls.Tls.close(move s_conn)
+                fail err
+            }
+        }
+
+        let c2s: Vec<u8> = []
+        let s2c: Vec<u8> = []
+        let s_plain: Vec<u8> = []
+        let c_plain: Vec<u8> = []
+        let run: Result<(), tls.Error> = try {
+            assert tls.Tls.step(c_conn, mut s2c, mut c2s)? is .NeedMore
+            assert !c2s.is_empty()
+            assert tls.Tls.step(s_conn, mut c2s, mut s2c)? is .NeedMore
+            assert !s2c.is_empty()
+
+            let c_step = tls.Tls.step(c_conn, mut s2c, mut c2s)?
+            assert c_step is .Established { peer: tls.PeerInfo { alpn: .Some("h2"), .. } }
+            assert !c2s.is_empty()
+
+            let s_step = tls.Tls.step(s_conn, mut c2s, mut s2c)?
+            assert s_step is .ServerEstablished { peer: tls.ServerPeer { alpn: .Some("h2"), .. } }
+            assert tls.Tls.is_alive(c_conn)
+            assert tls.Tls.is_alive(s_conn)
+
+            tls.Tls.seal(c_conn, b"ping", mut c2s)?
+            assert tls.Tls.open_record(s_conn, mut c2s, mut s_plain, mut s2c)? is .Data
+            assert s_plain.view_of() == b"ping"
+
+            tls.Tls.seal(s_conn, b"pong", mut s2c)?
+            assert tls.Tls.open_record(c_conn, mut s2c, mut c_plain, mut c2s)? is .Data
+            assert c_plain.view_of() == b"pong"
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        if run is .Err(err) {
+            tls.Tls.close(move c_conn)
+            tls.Tls.close(move s_conn)
+            fail err
+        }
+
+        assert tls.Tls.close_notify(move c_conn, mut c2s)
+        assert (try tls.Tls.open_record(s_conn, mut c2s, mut s_plain, mut s2c)) is .Ok(.PeerClosed)
+        assert tls.Tls.peer_closed(s_conn)
+        tls.Tls.close(move s_conn)
+    }
+}
+
+test "awslc server interoperates with Unaudited client, SNI selection, and ALPN mismatch" {
+    let ed = make_ed_chain("app.example.test", .Some("app.example.test"))
+    let p256 = make_p256_fixture("other.test", 0x51, 0x52)?
+    let roots = make_roots([ed.root_der.clone(), p256.ca_der.clone()], [])?
+    defer std.sync.Shared.release<tls.TrustStore>(move roots)
+
+    provide { Sys, Live } {
+        let cfg = tls.ServerConfig {
+            identities: [
+                tls.ServerIdentity {
+                    chain: [ed.leaf_der.clone(), ed.inter_der.clone()],
+                    key: tls.ServerKey.ed25519(ed.leaf_seed),
+                    names: ["*.example.test"],
+                },
+                tls.ServerIdentity {
+                    chain: [p256.leaf_der.clone()],
+                    key: tls.ServerKey.p256(p256.leaf_key)?,
+                    names: ["other.test"],
+                },
+            ],
+            fallback: .None,
+            alpn: ["h2", "http/1.1"],
+        }
+        let srv = tls.Tls.open_server(move cfg)?
+        defer tls.Tls.close_server(move srv)
+
+        // Pure-Blood (Unaudited) client -> awslc server (wildcard SNI, Ed25519 + intermediate, ALPN h2).
+        let s_conn = tls.Tls.accept(srv, [0u8; 32])?
+        defer tls.Tls.close(move s_conn)
+        let c_roots = tls.TrustStore.new()
+        c_roots.insert_der(ed.root_der.view_of())?
+        let c_hs0 = tls.TlsHandshake.client(
+            tls.ClientConfig {
+                server_name: .Dns { name: "app.example.test" },
+                roots: move c_roots,
+                alpn: ["http/1.1", "h2"],
+            },
+            [0x77u8; 32],
+            test_now(),
+        )
+        let c_rx = std.bytes.Bytes.new()
+        let c_tx = std.bytes.Bytes.new()
+        let c_hs1 = match c_hs0.step(mut c_rx, mut c_tx)? {
+            .NeedMore { hs } => hs,
+            .Established { session, .. } => {
+                abort_server(move session)
+                assert false
+                return
+            }
+        }
+        let c2s: Vec<u8> = c_tx.view_of().to_vec()
+        c_tx.clear()
+        let s2c: Vec<u8> = []
+        let s_step0 = try tls.Tls.step(s_conn, mut c2s, mut s2c)
+        if !(s_step0 is .Ok(.NeedMore)) {
+            let _ = c_hs1.abort()
+            let _ = s_step0?
+            assert false
+            return
+        }
+        c_rx.push_bytes(s2c.view_of())
+        s2c.clear()
+        let (c_sess, c_peer) = match c_hs1.step(mut c_rx, mut c_tx)? {
+            .Established { session, peer } => (session, peer),
+            .NeedMore { hs } => {
+                let _ = hs.abort()
+                assert false
+                return
+            }
+        }
+        defer abort_server(move c_sess)
+        assert c_peer.scheme is .Ed25519
+        assert c_peer.alpn == .Some("h2")
+        c2s.push_bytes(c_tx.view_of())
+        c_tx.clear()
+        let ss1 = tls.Tls.step(s_conn, mut c2s, mut s2c)?
+        assert ss1 is .ServerEstablished { peer: tls.ServerPeer { alpn: .Some("h2"), .. } }
+
+        let s_plain: Vec<u8> = []
+        let c_plain = std.bytes.Bytes.new()
+        c_tx.reserve(128)
+        c_sess.seal(b"from-unaudited", mut c_tx)?
+        c2s.push_bytes(c_tx.view_of())
+        c_tx.clear()
+        assert tls.Tls.open_record(s_conn, mut c2s, mut s_plain, mut s2c)? is .Data
+        assert s_plain.view_of() == b"from-unaudited"
+        tls.Tls.seal(s_conn, b"from-awslc", mut s2c)?
+        c_rx.push_bytes(s2c.view_of())
+        s2c.clear()
+        assert c_sess.open(mut c_rx, mut c_plain, mut c_tx)? is .Data
+        assert c_plain.view_of() == b"from-awslc"
+
+        // Exact SNI selects the P-256 identity.
+        let s2 = tls.Tls.accept(srv, [0u8; 32])?
+        defer tls.Tls.close(move s2)
+        let c2 = tls.Tls.open_client(.Dns { name: "other.test" }, roots, ["http/1.1"], [], [0u8; 32], test_now())?
+        defer tls.Tls.close(move c2)
+        let a2b: Vec<u8> = []
+        let b2a: Vec<u8> = []
+        assert tls.Tls.step(c2, mut b2a, mut a2b)? is .NeedMore
+        assert tls.Tls.step(s2, mut a2b, mut b2a)? is .NeedMore
+        assert tls.Tls.step(c2, mut b2a, mut a2b)? is .Established { peer: tls.PeerInfo { scheme: .EcdsaP256Sha256, alpn: .Some("http/1.1"), .. } }
+        assert tls.Tls.step(s2, mut a2b, mut b2a)? is .ServerEstablished { peer: tls.ServerPeer { alpn: .Some("http/1.1"), .. } }
+
+        // Unmatched SNI with fallback: .None fails with UnrecognizedName.
+        let s_bad = tls.Tls.accept(srv, [0u8; 32])?
+        defer tls.Tls.close(move s_bad)
+        let c_bad = tls.Tls.open_client(.Dns { name: "unknown.test" }, roots, [], [], [0u8; 32], test_now())?
+        defer tls.Tls.close(move c_bad)
+        let u_c2s: Vec<u8> = []
+        let u_s2c: Vec<u8> = []
+        assert tls.Tls.step(c_bad, mut u_s2c, mut u_c2s)? is .NeedMore
+        let sni_err = try tls.Tls.step(s_bad, mut u_c2s, mut u_s2c)
+        assert sni_err is .Err(.Protocol { rule: .UnrecognizedName, .. })
+
+        // ALPN mismatch fails with NoApplicationProtocol.
+        let s_alpn = tls.Tls.accept(srv, [0u8; 32])?
+        defer tls.Tls.close(move s_alpn)
+        let c_alpn = tls.Tls.open_client(.Dns { name: "other.test" }, roots, ["spdy/3"], [], [0u8; 32], test_now())?
+        defer tls.Tls.close(move c_alpn)
+        let p_c2s: Vec<u8> = []
+        let p_s2c: Vec<u8> = []
+        assert tls.Tls.step(c_alpn, mut p_s2c, mut p_c2s)? is .NeedMore
+        let alpn_err = try tls.Tls.step(s_alpn, mut p_c2s, mut p_s2c)
+        assert alpn_err is .Err(.Protocol { rule: .NoApplicationProtocol, .. })
     }
 }
