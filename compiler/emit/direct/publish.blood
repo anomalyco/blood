@@ -238,7 +238,7 @@ priv fn emit_receipt_fence_or_fail(
 /// Resolve a failed `replace_file` at `dst` for `target_os`. POSIX fails closed; on Windows
 /// (`std.os.Os.Windows`), a regular file already at `dst` is accepted when it is byte-identical to `bytes`, or
 /// (only when `allow_receipt_fallback` is true) when `receipts` already binds it for this shard.
-/// Bypassed runs (`cold_oracle`, `remarks`, `LocateMode.Profile`) pass
+/// Bypassed runs (`cold_oracle`, `remarks`, `LocateMode.Profile`, `CcTrust.Unverified`) pass
 /// `allow_receipt_fallback = false` so they never read or accept an ordinary cached receipt.
 priv fn emit_receipt_accept_on_disk(
     target_os: std.os.Os,
@@ -274,7 +274,8 @@ priv fn emit_receipt_accept_on_disk(
 /// accepted only when its on-disk object is byte-identical to `bytes` or (when
 /// `allow_receipt_fallback` is true) already bound by the receipt `receipts` holds for this shard,
 /// so an unreplaceable or corrupt destination is never certified into `.k2r` and bypassed runs
-/// (`cold_oracle`, `remarks`, `LocateMode.Profile`) never read an ordinary cached receipt.
+/// (`cold_oracle`, `remarks`, `LocateMode.Profile`, `CcTrust.Unverified`) never read an ordinary
+/// cached receipt.
 priv fn emit_receipt_publish_obj(
     receipts: ObjectReceipts,
     objs_dir: str,
@@ -330,7 +331,8 @@ priv struct ReceiptMoveShard {
 
 /// One published move's answer: the object length and CAS digest its receipt binds, whether
 /// `src` was renamed into place, and the effective sealed PGO note (the copied note, or the
-/// concurrent winner returned when another writer already published the same key).
+/// concurrent winner returned when `allow_receipt_fallback` is true and another writer already
+/// published the same key).
 priv struct ReceiptMoveDone {
     priv len: u64
     priv cas: blood.Hash
@@ -416,8 +418,28 @@ priv fn emit_receipt_move_one_with(
             if shard.readonly_src {
                 fail EmitFault.BodyGap { item: unit_name.clone(), reason: "backing object is not eligible under PGO use" }
             }
-            let Option.Some { value: copied } = emit_pgo_note_copy_verified(pgo_src, pgo_dst, pk) else {
-                fail EmitFault.BodyGap { item: unit_name.clone(), reason: "PGO note missing or corrupt after compile" }
+            let copied = if dest.allow_receipt_fallback {
+                emit_pgo_note_copy_verified(pgo_src, pgo_dst, pk) ?? fail EmitFault.BodyGap {
+                    item: unit_name.clone(),
+                    reason: "PGO note missing or corrupt after compile",
+                }
+            } else {
+                // Bypassed runs (including `CcTrust.Unverified` and `cold_oracle`) must not adopt a
+                // differing concurrent winner's PGO note; byte-identical `.Ok(.None)` stays valid.
+                let (src_note, src_frame) = emit_pgo_note_read_with_frame(pgo_src, pk)
+                    ?? fail EmitFault.BodyGap {
+                        item: unit_name.clone(),
+                        reason: "PGO note missing or corrupt after compile",
+                    }
+                match emit_pgo_note_write_verified(pgo_dst, src_frame.view_of(), pk) {
+                    .Ok(.None) => src_note
+                    .Ok(.Some(_)) => fail EmitFault.Io {
+                        op: .Write, code: std.os.EEXIST, path: pgo_dst.clone(),
+                    }
+                    .Err(code) => fail EmitFault.Io {
+                        op: .Write, code, path: pgo_dst.clone(),
+                    }
+                }
             }
             pgo_done = Option.Some { value: copied }
         }
@@ -579,6 +601,33 @@ priv struct ReceiptPublishGlue {
     priv host_written_glue: view Set<blood.Hash>
 }
 
+/// Move the first shard's `.opt.yaml` beside its published object, matching
+/// `compile_objects_backed`: a missing staged record (`ENOENT`) always fails closed even when a
+/// stale destination exists, and a non-`ENOENT` rename failure adopts an existing regular file
+/// only when `trust` is `CcTrust.Verified`.
+priv fn emit_receipt_move_remarks(
+    unit_name: str,
+    src: str,
+    dst: str,
+    trust: CcTrust,
+) needs { std.os.Libc } fails { EmitFault } {
+    let yaml_src = "$src.opt.yaml"
+    let yaml_dst = "$dst.opt.yaml"
+    let rec_ren: i32 = try { std.os.rename(yaml_src, yaml_dst)?; 0 } catch {
+        std.os.Errno { code } => code
+    }
+    if rec_ren == 0 { return }
+    if rec_ren == std.os.ENOENT {
+        fail EmitFault.BodyGap {
+            item: unit_name.clone(),
+            reason: "optimization record missing after a remarks compile",
+        }
+    }
+    if !(trust is .Verified && emit_regular_file_present(yaml_dst, false)) {
+        fail EmitFault.Io { op: .Rename, code: rec_ren, path: "$yaml_src -> $yaml_dst" }
+    }
+}
+
 /// Move every distinct compiled object of `batch.units` from `scratch` into `objs_dir` once, then
 /// resolve each shard in input order (re-running a checked publish for a duplicate shard whose
 /// first owner fell back to a rewrite, moving `.opt.yaml` beside the published object when
@@ -714,7 +763,7 @@ priv fn emit_receipt_publish_batch(
         let got_cas = done.cas
         let renamed = done.renamed
         let need_retry = !(is_first || renamed)
-        let src: str = if need_retry || policy.remarks {
+        let src: str = if need_retry || (policy.remarks && is_first) {
             match dup_backed_src.get_view(k) {
                 Option.Some { value: bp } => bp.to_owned()
                 Option.None => moves[ji].src.clone()
@@ -744,9 +793,15 @@ priv fn emit_receipt_publish_batch(
         // remarks compile that wrote none is a broken build, never "no remarks".
         // Two units with the same bytes share one object and one record: the first moved it.
         if policy.remarks {
-            let yaml_moved = try { let _ = std.os.rename("$src.opt.yaml", "$dst.opt.yaml")?; true } catch { std.os.Errno { .. } => false }
-            if !yaml_moved && !emit_regular_file_present("$dst.opt.yaml", false) {
-                fail EmitFault.BodyGap { item: batch.units[k].name.clone(), reason: "optimization record missing after a remarks compile" }
+            if is_first {
+                let use_plain = policy.sanitized && emit_shard_uses_plain_cc(kind)
+                let trust = if use_plain { policy.plain_cc.trust } else { policy.cc.trust }
+                emit_receipt_move_remarks(batch.units[k].name, src, dst, trust)?
+            } else if !emit_regular_file_present("$dst.opt.yaml", false) {
+                fail EmitFault.BodyGap {
+                    item: batch.units[k].name.clone(),
+                    reason: "optimization record missing after a remarks compile",
+                }
             }
         }
         let glue_blob = emit_receipt_shard_glue_key(kind, glue.built_at, glue.glue_keys)
