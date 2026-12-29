@@ -105,8 +105,8 @@ _Static_assert((size_t)GLYPH_MAX_PX * (size_t)GLYPH_MAX_PX * 4u <= LARGE_GLYPH_B
 #define WIDTH_CACHE_SIZE  4096
 #define WIDTH_MAX_BYTES   96
 #define CTFRAME_CACHE_SIZE 128
-// Image ids are 1..MAX_IMAGES; 0 names none.
-#define MAX_IMAGES       256
+// Image ids are 1..UI_MAX_IMAGES; 0 names none.
+#define MAX_IMAGES       UI_MAX_IMAGES
 // TextRun.face slots 0..6 are the system faces; from FACE_USER on an app registers its own.
 #define FACE_MONO         4
 #define FACE_LIGHT        5

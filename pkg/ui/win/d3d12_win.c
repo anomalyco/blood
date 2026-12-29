@@ -2,7 +2,7 @@
 // - 1 shared ID3D12Device across windows, selected via IDXGIFactory6::EnumAdapterByGpuPreference
 //   (DXGI_GPU_PREFERENCE_MINIMUM_POWER) + IDXGIAdapter1::GetDesc1 before D3D12CreateDevice
 //   (zero Optimus dGPU wakes), with clean EnumWarpAdapter fallback for headless CI.
-// - Tightly bounded descriptor heaps: 1302-slot shader-visible SRV heap, 8-slot RTV heap,
+// - Tightly bounded descriptor heaps: shader-visible SRV heap sized from MAX_IMAGES, 8-slot RTV heap,
 //   2 static root-signature samplers (0 sampler heap).
 // - Triple-buffered persistently mapped UPLOAD ring, 7 instanced scene PSOs
 //   (quad, vibrancy, tri, glyph, glyph_ct, stroke, image) plus a DirectComposition premultiplied-alpha
@@ -64,20 +64,20 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define MAX_IMAGE_SHADOW_BYTES (64uLL * 1024uLL * 1024uLL)
 #define MAX_SHADER_SRC_BYTES   (8uLL << 20)
 #define UI_D3DCOMPILE_OPT_L3   (1u << 15) // D3DCOMPILE_OPTIMIZATION_LEVEL3 (no WARNINGS_ARE_ERRORS)
-#define MAX_IMAGES         256u
+#define MAX_IMAGES         UI_MAX_IMAGES
 #define MAX_IMAGE_DIM      16384u
 #define UPLOAD_ALLOC_COUNT 4u
 #define UPLOAD_FLUSH_BYTES (8uLL * 1024uLL * 1024uLL)
 #define UPLOAD_FLUSH_OPS   64u
 #define FENCE_PENDING      UINT64_MAX
 
-// Shader-visible SRV descriptor heap layout (1302 slots total, 0 sampler heap):
+// Shader-visible SRV descriptor heap layout (0 sampler heap):
 //   [0 .. 17]    : RING_COUNT(3) * 6 structured-buffer SRVs (t0..t5 per ring slot)
 //   [18]         : glyph atlas R8_UNORM SRV (t6)
 //   [19]         : dummy 1x1 transparent RGBA8 SRV (safe fallback for t7/t8)
-//   [20 .. 1299] : pooled image/external SRVs (t7), (MAX_IMAGES + UI_MAX_EXTERNAL) * 4 slots
-//   [1300]       : DComp scene target B8G8R8A8_UNORM SRV (t7, presentation resolve pass)
-//   [1301]       : lazy ClearType 3x1 glyph atlas R8G8B8A8_UNORM SRV (t8)
+//   [20 .. 20+SRV_TEX_POOL_CAP-1] : pooled image/external SRVs (t7), (MAX_IMAGES + UI_MAX_EXTERNAL) * 4 slots
+//   [SRV_SLOT_TARGET]    : DComp scene target B8G8R8A8_UNORM SRV (t7, presentation resolve pass)
+//   [SRV_SLOT_ATLAS_CT]  : lazy ClearType 3x1 glyph atlas R8G8B8A8_UNORM SRV (t8)
 #define SRV_RING_STRIDE    6u
 #define SRV_SLOT_ATLAS     (RING_COUNT * SRV_RING_STRIDE)
 #define SRV_SLOT_DUMMY     (SRV_SLOT_ATLAS + 1u)
