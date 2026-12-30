@@ -140,7 +140,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Systems and testing
 
 - `abi`: C, Metal, WGSL and HLSL headers from Blood structs
-- `actor` (early): typed local actors, M:N pool, supervision, FSMs, routing and virtual actors
+- `actor` (early): typed local/virtual actors, M:N pool, supervision, FSMs, routing
 - `binfmt`: ELF, Mach-O, PE, archives and DWARF line tables
 - `blood_core`: shared types for assets, snapshots and caches
 - `git` (early): reads a local Git repository: index, objects, refs, history, diffs and status
