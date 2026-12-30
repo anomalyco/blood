@@ -8,7 +8,7 @@ memory-BIO shim (`tls_shim.c`).
 
 - **Pinned prebuilt archives (`Ffi.archives`):** `linux-x64`, `linux-arm64`, `macos-arm64`,
   `macos-x64`, `windows-x64`, `ios-arm64`, `ios-sim-arm64`, and `android-arm64`, from
-  [`anomalyco/awslc`](https://github.com/anomalyco/awslc) (`v5.19.0-1`). Statically links
+  Thorn's global cache ([`anomalyco/thorn-packages`](https://github.com/anomalyco/thorn-packages/tree/dev/awslc) `awslc@5.19.0`). Statically links
   symbol-prefixed `libanomaly_awslc_ssl` and `libanomaly_awslc_crypto` (no system OpenSSL, no
   dynamic `libssl`/`libcrypto`, and shares the exact same cache entry as `crypto.awslc`).
 

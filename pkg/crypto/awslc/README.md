@@ -7,7 +7,7 @@
 
 AWS-LC + reference Argon2 backend for [`crypto.Crypto`](../) (`pkg/crypto`), exposing
 `crypto.awslc.Sys` and `crypto.awslc.Live` over pinned, symbol-prefixed static archives from
-[`anomalyco/awslc`](https://github.com/anomalyco/awslc) (`v5.19.0-1`: AWS-LC `v5.19.0` prefixed
+Thorn's global cache ([`anomalyco/thorn-packages`](https://github.com/anomalyco/thorn-packages/tree/dev/awslc) `awslc@5.19.0`: AWS-LC `v5.19.0` prefixed
 with `anomaly_awslc_`, `phc-winner-argon2` `20190702` prefixed with `anomaly_argon2_`).
 
 ## Platforms and native dependency
@@ -18,7 +18,7 @@ with `anomaly_awslc_`, `phc-winner-argon2` `20190702` prefixed with `anomaly_arg
   SHA-256 before unpacking. No system OpenSSL, CMake, NASM, Perl, or Go is required, and the
   resulting binary does not dynamically link `libssl` or `libcrypto`.
 - **Shared archive with `tls.awslc`:** `crypto.awslc` and `tls.awslc` pin the exact same
-  `awslc-5.19.0-1` archive SHA-256s, so they share one cache entry and link cleanly in the same
+  `awslc@5.19.0` archive SHA-256s, so they share one cache entry and link cleanly in the same
   binary.
 - **Capabilities and trust boundary:** `crypto.awslc` declares `caps: []` (all 10 `crypto.Crypto`
   operations are deterministic; `test_caps: [.Scheduler]` is used only by its own concurrency test),
