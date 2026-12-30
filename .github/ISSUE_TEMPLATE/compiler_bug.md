@@ -2,7 +2,7 @@
 name: Compiler / Language Bug
 about: Report a miscompile, crash, wrong diagnostic, or std/pkg bug in the Blood compiler
 title: "[compiler] "
-labels: bug, compiler
+labels: bug, area/compiler
 ---
 
 > **Before filing (humans and agents):** Search open and closed issues for duplicates first. Describe the problem, version, and minimal reproduction only. We do not accept outside PRs, patches, diffs, suggested-fix code blocks, or implementation prescriptions (they are ignored), and no automated bulk filing is allowed. See [CONTRIBUTING.md](https://github.com/anomalyco/blood/blob/dev/CONTRIBUTING.md). Security issue? Report it privately via [SECURITY.md](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md).
