@@ -1,278 +1,28 @@
-/// Disposable, authenticated per-definition `UnitSource` digest cache and on-demand loader for
-/// warm `.Traps` builds.
+/// Per-definition `.Traps` `UnitSource` digest resolution (backed by [[CheckoutState]]'s
+/// `trap_digests` facet) and on-demand loader for warm `.Traps` LLVM builds.
 ///
-/// Keyed by `BinaryIdentity.image`, checkout `policy`, `catalog`, `layout`, and mounted `std`
-/// identity (`lib_key`, `lib_sources`), with per-file `ContentDigest` guards parallel to
-/// `PkgProgram.files`. Any file whose digest moved or appears in `changed` drops every cached row
-/// owned by that file on load, so warm builds never read `presentations-v2` pages or unpack
-/// `SourceMap`s for untouched files in hitting shards. Missing or corrupt files are treated as
-/// cache misses; every `UnitSource` fetched later through [[LazyUnitSourceLoader]] is verified
-/// against its committed digest by `blood.emit` before lowering.
+/// Untouched rows whose digest is already stored in `sites.trap_digests` skip reading
+/// `presentations-v2` pages and unpacking `SourceMap`s unless their shard actually misses; every
+/// `UnitSource` fetched later through [[LazyUnitSourceLoader]] is verified against its committed
+/// digest by `blood.emit` before lowering.
 namespace blood.drive;
 
-priv const SOURCE_DIGESTS_DOMAIN: str = "b2.drive.source-digests.v1"
-priv const SOURCE_DIGESTS_CV: [u32; 8] = std.hash.derive_key_cv_short(SOURCE_DIGESTS_DOMAIN)
-priv const SOURCE_DIGEST_NAME_DOMAIN: str = "b2.drive.source-digest-name.v1"
-priv const SOURCE_DIGEST_NAME_CV: [u32; 8] = std.hash.derive_key_cv_short(SOURCE_DIGEST_NAME_DOMAIN)
-
-/// Little-endian `"BLSD"`.
-priv const SOURCE_DIGESTS_MAGIC: u32 = 0x4453_4C42u32
-priv const SOURCE_DIGESTS_VERSION: u32 = 1u32
-priv const SOURCE_DIGESTS_REQ_TRAPS: u32 = 0u32
-priv const SOURCE_DIGESTS_ENV_LEN: u64 = 32u64
-priv const SOURCE_DIGESTS_HDR_LEN: u64 = 216u64
-priv const SOURCE_DIGESTS_FILE_LEN: u64 = 32u64
-priv const SOURCE_DIGESTS_ROW_LEN: u64 = 72u64
-priv const SOURCE_DIGESTS_MOUNTED_FILE: u32 = std.u32.MAX
 priv const CACHED_PRESENTATIONS_INVALIDATED: str = "cached source presentations were invalidated during build; rerun the build"
 
-/// Identity binding one per-target `source-digests` cache file to the running compiler image and
-/// the admitted checkout's source-location inputs.
-priv struct SourceDigestScope {
-    cache_dir: str
-    image: blood.Hash
-    policy: blood_core.ContentDigest
-    catalog: blood_core.ContentDigest
-    layout: blood_core.ContentDigest
-    lib_key: blood_core.ContentDigest
-    lib_sources: blood_core.ContentDigest
-}
-
-@derive(Copy)
-priv struct SourceDigestEntry {
-    file_idx: u32
-    digest: Option<blood.Hash>
-}
-
-priv struct SourceDigestTable {
-    entries: Map<blood.Hash, SourceDigestEntry> = Map.new()
-    dirty: bool = false
-}
-
-/// Resolved `.Traps` source digests for one `LinkInputs`, plus the subset of `UnitSource` payloads
-/// already materialized in memory.
-priv struct ResolvedUnitSources {
-    /// Canonical `blood.emit.unit_source_digest_into` for every present `link.units` row; absent
-    /// keys commit to `blood.emit.unit_source_none_digest()`.
-    digests: Map<blood.link.UnitId, blood.Hash> = Map.new()
-    /// Already-materialized `UnitSource` payloads (edited files, cache misses, or all rows when
-    /// `all_loaded` is true).
-    loaded: Map<blood.link.UnitId, compiler.UnitSource> = Map.new()
-    /// True when `loaded` holds every key present in `digests`, so no on-demand loader is needed.
-    all_loaded: bool = false
-}
-
-priv fn source_digests_file(cache_dir: str) -> CheckoutFile {
-    CheckoutFile { path: "$cache_dir/source-digests", limit: blood.store_v2.MAX_OBJECT }
-}
-
-@inline
-priv fn sd_load_hash(bytes: [u8], at: u64) -> blood.Hash {
-    blood.Hash {
-        a: std.bytes.load_u64_le(bytes, at),
-        b: std.bytes.load_u64_le(bytes, at + 8u64),
-        c: std.bytes.load_u64_le(bytes, at + 16u64),
-        d: std.bytes.load_u64_le(bytes, at + 24u64),
+/// Result of [[collect_traps_sources]] against the currently loaded `ImportSites`.
+priv enum TrapSourcesOutcome {
+    /// Every `link.units` row resolved to a committed `.Traps` digest. `updated` is true when at
+    /// least one entry was inserted or replaced in `sites.trap_digests`.
+    Ready {
+        sources: blood.emit.EmitSources
+        updated: bool
     }
+    /// `is_lazy` was true and these declarations still need their `presentations-v2` pages loaded.
+    NeedPages(Set<blood_core.DefName>)
 }
 
-@inline
-priv fn sd_load_digest(bytes: [u8], at: u64) -> blood_core.ContentDigest {
-    blood.query.as_digest(sd_load_hash(bytes, at))
-}
-
-@inline
-priv fn sd_push_hash(mut out: std.bytes.Bytes, h: blood.Hash) {
-    out.push_u64_le(h.a)
-    out.push_u64_le(h.b)
-    out.push_u64_le(h.c)
-    out.push_u64_le(h.d)
-}
-
-@inline
-priv fn sd_push_digest(mut out: std.bytes.Bytes, d: blood_core.ContentDigest) {
-    out.push_u64_le(d.a)
-    out.push_u64_le(d.b)
-    out.push_u64_le(d.c)
-    out.push_u64_le(d.d)
-}
-
-priv fn sd_body_digest(body: [u8]) -> blood.Hash {
-    let h = std.hash.Blake3.derive_key_from_cv(SOURCE_DIGESTS_CV)
-    h.update(body)
-    blood.hash_from_bytes(h.finish())
-}
-
-@inline
-priv fn source_digest_name_key(
-    name: blood_core.DefName,
-    mut buf: Vec<u8>,
-    mut hasher: std.hash.Blake3,
-) -> blood.Hash {
-    buf.clear()
-    hasher.reset()
-    bind.Pack.pack(name, mut buf.items)
-    hasher.update(buf.view_of())
-    blood.hash_from_bytes(hasher.finish())
-}
-
-/// Decode and authenticate `raw` against `scope` and the current `files`/`digests`/`changed`.
-/// Header and exact-length checks run first strictly as conservative fast-rejects; full-body
-/// BLAKE3 authentication always succeeds before any file digest or row is trusted or allocated.
-priv fn source_digests_decode(
-    raw: [u8],
-    scope: SourceDigestScope,
-    files: [blood.drive_core.ManifestFile],
-    digests: [blood_core.ContentDigest],
-    changed: Set<str>,
-) -> SourceDigestTable {
-    if files.len() != digests.len() || digests.len() >= SOURCE_DIGESTS_MOUNTED_FILE.to_u64() {
-        return SourceDigestTable {}
-    }
-    if raw.len() < SOURCE_DIGESTS_ENV_LEN + SOURCE_DIGESTS_HDR_LEN {
-        return SourceDigestTable {}
-    }
-    let body = raw[SOURCE_DIGESTS_ENV_LEN..raw.len()]
-    if std.bytes.load_u32_le(body, 0u64) != SOURCE_DIGESTS_MAGIC { return SourceDigestTable {} }
-    if std.bytes.load_u32_le(body, 4u64) != SOURCE_DIGESTS_VERSION { return SourceDigestTable {} }
-    if !sd_load_hash(body, 8u64).eq(scope.image) { return SourceDigestTable {} }
-    if sd_load_digest(body, 40u64) != scope.policy { return SourceDigestTable {} }
-    if sd_load_digest(body, 72u64) != scope.catalog { return SourceDigestTable {} }
-    if sd_load_digest(body, 104u64) != scope.layout { return SourceDigestTable {} }
-    if sd_load_digest(body, 136u64) != scope.lib_key { return SourceDigestTable {} }
-    if sd_load_digest(body, 168u64) != scope.lib_sources { return SourceDigestTable {} }
-    if std.bytes.load_u32_le(body, 200u64) != SOURCE_DIGESTS_REQ_TRAPS { return SourceDigestTable {} }
-    let file_count = std.bytes.load_u32_le(body, 204u64).to_u64()
-    let row_count = std.bytes.load_u32_le(body, 208u64).to_u64()
-    if std.bytes.load_u32_le(body, 212u64) != 0u32 { return SourceDigestTable {} }
-    if file_count != digests.len() { return SourceDigestTable {} }
-    let rem_after_hdr = body.len() - SOURCE_DIGESTS_HDR_LEN
-    if file_count > rem_after_hdr / SOURCE_DIGESTS_FILE_LEN { return SourceDigestTable {} }
-    let files_bytes = file_count * SOURCE_DIGESTS_FILE_LEN
-    let rem_after_files = rem_after_hdr - files_bytes
-    if row_count > rem_after_files / SOURCE_DIGESTS_ROW_LEN { return SourceDigestTable {} }
-    if row_count * SOURCE_DIGESTS_ROW_LEN != rem_after_files { return SourceDigestTable {} }
-    if !sd_load_hash(raw, 0u64).eq(sd_body_digest(body)) { return SourceDigestTable {} }
-
-    let file_ok: Vec<u8> = Vec.with_capacity_u8(file_count)
-    for i in 0u64..file_count {
-        let held = sd_load_digest(body, SOURCE_DIGESTS_HDR_LEN + i * SOURCE_DIGESTS_FILE_LEN)
-        let ok = held == digests[i] && !changed.contains(files[i].path)
-        file_ok.push(if ok { 1u8 } else { 0u8 })
-    }
-    let mounted_ok = !scope.lib_key.is_zero()
-    let zero = blood.zero_hash()
-    let rows_base = SOURCE_DIGESTS_HDR_LEN + files_bytes
-    let entries = Map.with_capacity<blood.Hash, SourceDigestEntry>(row_count)
-    let dirty = false
-    for r in 0u64..row_count {
-        let off = rows_base + r * SOURCE_DIGESTS_ROW_LEN
-        let file_idx = std.bytes.load_u32_le(body, off)
-        let present = std.bytes.load_u32_le(body, off + 4u64)
-        let name_key = sd_load_hash(body, off + 8u64)
-        let src_digest = sd_load_hash(body, off + 40u64)
-        if present > 1u32 { return SourceDigestTable {} }
-        if present == 0u32 && !src_digest.eq(zero) { return SourceDigestTable {} }
-        if file_idx == SOURCE_DIGESTS_MOUNTED_FILE {
-            if !mounted_ok { return SourceDigestTable {} }
-        } else {
-            let fi = file_idx.to_u64()
-            if fi >= file_count { return SourceDigestTable {} }
-            if file_ok[fi] == 0u8 {
-                dirty = true
-                continue
-            }
-        }
-        let before = entries.len()
-        let opt_d: Option<blood.Hash> = if present == 1u32 { .Some(src_digest) } else { .None }
-        entries.insert(name_key, SourceDigestEntry { file_idx, digest: opt_d })
-        if entries.len() == before { return SourceDigestTable {} }
-    }
-    SourceDigestTable { entries, dirty }
-}
-
-priv fn source_digests_encode(
-    scope: SourceDigestScope,
-    digests: [blood_core.ContentDigest],
-    table: SourceDigestTable,
-) -> Option<std.bytes.Bytes> {
-    let file_count = digests.len()
-    let row_count = table.entries.len()
-    if file_count >= SOURCE_DIGESTS_MOUNTED_FILE.to_u64() || row_count > std.u32.MAX.to_u64() {
-        return .None
-    }
-    let limit = blood.store_v2.MAX_OBJECT
-    let fixed = SOURCE_DIGESTS_ENV_LEN + SOURCE_DIGESTS_HDR_LEN
-    if file_count > (limit - fixed) / SOURCE_DIGESTS_FILE_LEN { return .None }
-    let after_files = fixed + file_count * SOURCE_DIGESTS_FILE_LEN
-    if row_count > (limit - after_files) / SOURCE_DIGESTS_ROW_LEN { return .None }
-    let total = after_files + row_count * SOURCE_DIGESTS_ROW_LEN
-    let out = std.bytes.Bytes.with_capacity(total)
-    let zero = blood.zero_hash()
-    sd_push_hash(mut out, zero)
-    out.push_u32_le(SOURCE_DIGESTS_MAGIC)
-    out.push_u32_le(SOURCE_DIGESTS_VERSION)
-    sd_push_hash(mut out, scope.image)
-    sd_push_digest(mut out, scope.policy)
-    sd_push_digest(mut out, scope.catalog)
-    sd_push_digest(mut out, scope.layout)
-    sd_push_digest(mut out, scope.lib_key)
-    sd_push_digest(mut out, scope.lib_sources)
-    out.push_u32_le(SOURCE_DIGESTS_REQ_TRAPS)
-    out.push_u32_le(file_count.to_u32())
-    out.push_u32_le(row_count.to_u32())
-    out.push_u32_le(0u32)
-    for d in digests { sd_push_digest(mut out, d) }
-    let keys = table.entries.keys_view()
-    let vals = table.entries.values_view()
-    for i in 0u64..row_count {
-        let entry = vals[i]
-        out.push_u32_le(entry.file_idx)
-        match entry.digest {
-            .Some(d) => {
-                out.push_u32_le(1u32)
-                sd_push_hash(mut out, keys[i])
-                sd_push_hash(mut out, d)
-            }
-            .None => {
-                out.push_u32_le(0u32)
-                sd_push_hash(mut out, keys[i])
-                sd_push_hash(mut out, zero)
-            }
-        }
-    }
-    let env_digest = sd_body_digest(out.view_range(SOURCE_DIGESTS_ENV_LEN, total))
-    out.put_u64_le(0u64, env_digest.a)
-    out.put_u64_le(8u64, env_digest.b)
-    out.put_u64_le(16u64, env_digest.c)
-    out.put_u64_le(24u64, env_digest.d)
-    .Some(move out)
-}
-
-priv fn source_digests_load(
-    scope: SourceDigestScope,
-    program: blood.drive_core.PkgProgram,
-    digests: [blood_core.ContentDigest],
-    changed: Set<str>,
-) -> SourceDigestTable needs { std.sys.Fs } {
-    if checkout_text_real_dir(scope.cache_dir) is .None { return SourceDigestTable {} }
-    let .Some(raw) = source_digests_file(scope.cache_dir).read() else { return SourceDigestTable {} }
-    source_digests_decode(raw.view_of(), scope, program.files.view_of(), digests, changed)
-}
-
-priv fn source_digests_save(
-    scope: SourceDigestScope,
-    digests: [blood_core.ContentDigest],
-    table: SourceDigestTable,
-) needs { std.sys.Fs } {
-    if !table.dirty || table.entries.len() == 0u64 { return }
-    if checkout_text_real_dir(scope.cache_dir) is .None { return }
-    let .Some(encoded) = source_digests_encode(scope, digests, table) else { return }
-    let _ = source_digests_file(scope.cache_dir).save_slice(encoded.view_of())
-}
-
-priv fn sd_file_index_map(files: [blood.drive_core.ManifestFile]) -> Map<str, u32> {
-    if files.len() >= SOURCE_DIGESTS_MOUNTED_FILE.to_u64() { return Map.new() }
+priv fn trap_file_index_map(files: [blood.drive_core.ManifestFile]) -> Map<str, u32> {
+    if files.len() >= TRAP_DIGEST_MOUNTED.to_u64() { return Map.new() }
     let map = Map.with_capacity<str, u32>(files.len())
     for i in 0u64..files.len() {
         map.insert(files[i].path.clone(), i.to_u32())
@@ -280,7 +30,7 @@ priv fn sd_file_index_map(files: [blood.drive_core.ManifestFile]) -> Map<str, u3
     map
 }
 
-priv fn sd_owner_file_idx(
+priv fn trap_owner_file_idx(
     sites: ImportSites,
     name: blood_core.DefName,
     file_idx_map: Map<str, u32>,
@@ -289,165 +39,128 @@ priv fn sd_owner_file_idx(
 ) -> Option<u32> {
     if sites.names.get_view(name) is .Some(site) {
         return match site.origin {
-            .Mounted => if mounted_ok { .Some(SOURCE_DIGESTS_MOUNTED_FILE) } else { .None }
+            .Mounted => if mounted_ok { .Some(TRAP_DIGEST_MOUNTED) } else { .None }
             .Local => file_idx_map.get_cloned_str(site.path)
         }
     }
     if mounted_ok && mounted.contains(name.pkg) {
-        return .Some(SOURCE_DIGESTS_MOUNTED_FILE)
+        return .Some(TRAP_DIGEST_MOUNTED)
     }
     .None
 }
 
-/// Resolve every `.Traps` `UnitSource` and its canonical digest eagerly (cold or post-catalog-edit
-/// builds where `sites` is already in memory), saving `source-digests` so the next warm edit skips
-/// reading untouched `presentations-v2` pages.
-priv fn qv2_resolve_traps_sources_eager(
-    scope: SourceDigestScope,
+/// Resolve canonical `.Traps` digests for `units` using `sites.trap_digests` and in-memory `sites`,
+/// updating `sites.trap_digests` in place so [[save_checkout]] persists them in the `sites` record.
+/// When `is_lazy` is true, rows absent from `sites.names`, `sites.trap_digests`, mounted `std`, and
+/// `textless` are returned in `TrapSourcesOutcome.NeedPages` without touching disk; when `is_lazy`
+/// is false, every unloaded row is treated as absent.
+priv fn collect_traps_sources(
     units: [blood.query.DevRow],
-    sites: ImportSites,
-    program: blood.drive_core.PkgProgram,
-    digests: [blood_core.ContentDigest],
+    image: blood.Hash,
     lib: QueryStd,
-) -> ResolvedUnitSources needs { std.sys.Fs } {
-    let out_digests = Map.with_capacity<blood.link.UnitId, blood.Hash>(units.len())
-    let out_loaded = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(units.len())
-    let spec_memo = Map.new<blood_core.DefName, Option<(compiler.UnitSource, blood.Hash)>>()
-    let file_idx_map = sd_file_index_map(program.files.view_of())
+    files: [blood.drive_core.ManifestFile],
+    is_lazy: bool,
+    textless: Set<blood_core.DefName>,
+    mut sites: ImportSites,
+) -> TrapSourcesOutcome {
+    let mounted_ok = !lib.key.is_zero()
     let mounted = Set.with_capacity<str>(lib.packages.len())
     for pkg in lib.packages { let _ = mounted.insert(pkg.root.clone()) }
-    let mounted_ok = !scope.lib_key.is_zero()
-    let table = SourceDigestTable { entries: Map.with_capacity(units.len()), dirty: false }
-    let src_buf: Vec<u8> = Vec.with_capacity_u8(512u64)
-    let src_hasher = blood.emit.unit_source_hasher()
-    let nk_buf: Vec<u8> = Vec.with_capacity_u8(128u64)
-    let nk_hasher = std.hash.Blake3.derive_key_from_cv(SOURCE_DIGEST_NAME_CV)
+    let td = match std.mem.take(mut sites.trap_digests) {
+        .Some(held) => if held.image.eq(image) && held.lib_sources == lib.sources {
+            move held
+        } else {
+            CheckoutTrapDigests { image, lib_sources: lib.sources }
+        }
+        .None => CheckoutTrapDigests { image, lib_sources: lib.sources }
+    }
+    let had_entries = !td.entries.is_empty()
+    let out_digests = Map.with_capacity<blood.link.UnitId, blood.Hash>(units.len())
+    let out_loaded = if is_lazy || had_entries {
+        Map.new<blood.link.UnitId, compiler.UnitSource>()
+    } else {
+        Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(units.len())
+    }
+    // Memoize monomorphized `DefName`s: `(digest, loaded_copy)` keeps `loaded` complete when a
+    // generic was materialized in memory (e.g. cold build or edited file) without cloning on
+    // cached-digest hits.
+    let spec_memo = Map.new<blood_core.DefName, Option<(blood.Hash, Option<compiler.UnitSource>)>>()
+    let need_pages = Set.new<blood_core.DefName>()
+    let file_idx_map: Option<Map<str, u32>> = .None
+    let src_hasher = blood.emit.UnitSourceHasher.new()
+    let has_live = !sites.names.is_empty()
+    let updated = false
     for row in units {
-        if row.key.specialization is .Some {
+        let is_spec = row.key.specialization is .Some
+        if is_spec {
             if spec_memo.get_cloned(row.name) is .Some(held) {
-                if move held is .Some((src, d)) {
+                if move held is .Some((d, opt_src)) {
                     out_digests.insert(row.id, d)
-                    out_loaded.insert(row.id, move src)
+                    if move opt_src is .Some(src) { out_loaded.insert(row.id, move src) }
                 }
                 continue
             }
         }
+        let in_live = has_live && sites.names.contains(row.name)
+        if !in_live && !td.entries.is_empty() {
+            if td.entries.get_cloned(row.name) is .Some(entry) {
+                if entry.file_idx != TRAP_DIGEST_MOUNTED || mounted_ok {
+                    if entry.digest is .Some(d) { out_digests.insert(row.id, d) }
+                    if is_spec {
+                        let mv: Option<(blood.Hash, Option<compiler.UnitSource>)> = match entry.digest {
+                            .Some(d) => .Some((d, .None))
+                            .None => .None
+                        }
+                        spec_memo.insert(row.name.clone(), move mv)
+                    }
+                    continue
+                }
+            }
+        }
+        let in_mounted = mounted_ok && mounted.contains(row.name.pkg)
+        if is_lazy && !in_live && !in_mounted {
+            if textless.contains(row.name) {
+                if is_spec { spec_memo.insert(row.name.clone(), .None) }
+                continue
+            }
+            if !need_pages.contains(row.name) { let _ = need_pages.insert(row.name.clone()) }
+            continue
+        }
         let found = query_unit_source_with_std(sites, row.name, .Traps, .Traps)
         let opt_d: Option<blood.Hash> = match found {
-            .Some(src) => .Some(blood.emit.unit_source_digest_into(src, mut src_buf, mut src_hasher))
+            .Some(src) => .Some(src_hasher.digest(src))
             .None => .None
         }
-        if sd_owner_file_idx(sites, row.name, file_idx_map, mounted, mounted_ok) is .Some(fi) {
-            let nk = source_digest_name_key(row.name, mut nk_buf, mut nk_hasher)
-            table.entries.insert(nk, SourceDigestEntry { file_idx: fi, digest: opt_d })
-            table.dirty = true
+        if file_idx_map is .None { file_idx_map = .Some(trap_file_index_map(files)) }
+        if file_idx_map is .Some(fmap) {
+            if trap_owner_file_idx(sites, row.name, fmap, mounted, mounted_ok) is .Some(fi) {
+                let next_entry = TrapDigest { file_idx: fi, digest: opt_d }
+                if td.entries.get_cloned(row.name) != .Some(next_entry) {
+                    td.entries.insert(row.name.clone(), next_entry)
+                    updated = true
+                }
+            }
         }
-        if row.key.specialization is .Some {
-            let memo_val: Option<(compiler.UnitSource, blood.Hash)> = match (found, opt_d) {
-                (.Some(src), .Some(d)) => .Some((src.clone(), d))
+        if is_spec {
+            let mv: Option<(blood.Hash, Option<compiler.UnitSource>)> = match (found, opt_d) {
+                (.Some(src), .Some(d)) => .Some((d, .Some(src.clone())))
                 _ => .None
             }
-            spec_memo.insert(row.name.clone(), move memo_val)
+            spec_memo.insert(row.name.clone(), move mv)
         }
         if move found is .Some(src) && opt_d is .Some(d) {
             out_digests.insert(row.id, d)
             out_loaded.insert(row.id, move src)
         }
     }
-    source_digests_save(scope, digests, table)
-    ResolvedUnitSources { digests: out_digests, loaded: out_loaded, all_loaded: true }
-}
-
-/// Resolve canonical `.Traps` source digests for every `units` row on a warm `LazySource` build.
-/// Untouched rows present in `source-digests` reuse their cached 32-byte digest without touching
-/// `presentations-v2`; rows in `sites.names` (edited files) always win and are recomputed fresh,
-/// and cache misses load only their own `presentations-v2` pages. Returns `.None` only when a
-/// required presentation page could not be loaded or restored.
-priv fn qv2_resolve_traps_sources_deferred(
-    scope: SourceDigestScope,
-    units: [blood.query.DevRow],
-    mut lazy: Qv2LazySites,
-    mut disk: blood.drive_core.Disk,
-    root: str,
-    program: blood.drive_core.PkgProgram,
-    digests: Vec<blood_core.ContentDigest>,
-    mut prof: blood.drive_core.RunProfile,
-    mut lib: QueryStd,
-    std_cache: Option<str>,
-    workers: u64,
-    mut sites: ImportSites,
-) -> Option<ResolvedUnitSources> needs { std.os.Libc, std.sys.Fs } {
-    let table = source_digests_load(scope, program, digests.view_of(), lazy.changed)
-    let out_digests = Map.with_capacity<blood.link.UnitId, blood.Hash>(units.len())
-    let out_loaded = Map.new<blood.link.UnitId, compiler.UnitSource>()
-    let spec_memo = Map.new<blood_core.DefName, Option<blood.Hash>>()
-    let missed: Vec<u64> = []
-    let need_pages = Set.new<blood_core.DefName>()
-    let nk_buf: Vec<u8> = Vec.with_capacity_u8(128u64)
-    let nk_hasher = std.hash.Blake3.derive_key_from_cv(SOURCE_DIGEST_NAME_CV)
-    let has_table = table.entries.len() != 0u64
-    let has_live = sites.names.len() != 0u64
-    for i in 0u64..units.len() {
-        let row = units[i]
-        let is_spec = row.key.specialization is .Some
-        if is_spec {
-            if spec_memo.get_cloned(row.name) is .Some(opt_d) {
-                if opt_d is .Some(d) { out_digests.insert(row.id, d) }
-                continue
-            }
-        }
-        if has_table && !(has_live && sites.names.contains(row.name)) {
-            let nk = source_digest_name_key(row.name, mut nk_buf, mut nk_hasher)
-            if table.entries.get_cloned(nk) is .Some(entry) {
-                if entry.digest is .Some(d) { out_digests.insert(row.id, d) }
-                if is_spec { spec_memo.insert(row.name.clone(), entry.digest) }
-                continue
-            }
-        }
-        missed.push(i)
-        if !qv2_lazy_has_source(lazy, sites, row.name) && !need_pages.contains(row.name) {
-            let _ = need_pages.insert(row.name.clone())
-        }
+    sites.trap_digests = if td.entries.is_empty() { .None } else { .Some(move td) }
+    if !need_pages.is_empty() {
+        return .NeedPages(move need_pages)
     }
-    if need_pages.len() != 0u64 {
-        if !qv2_lazy_ensure_or_restore(mut lazy, mut disk, root, program, digests, mut prof, mut lib, std_cache, workers, need_pages, mut sites) {
-            return .None
-        }
+    .Ready {
+        sources: blood.emit.EmitSources.Deferred { digests: move out_digests, loaded: move out_loaded },
+        updated,
     }
-    if missed.len() != 0u64 {
-        let file_idx_map = sd_file_index_map(program.files.view_of())
-        let mounted_ok = !scope.lib_key.is_zero()
-        let src_buf: Vec<u8> = Vec.with_capacity_u8(512u64)
-        let src_hasher = blood.emit.unit_source_hasher()
-        for i in missed {
-            let row = units[i]
-            let is_spec = row.key.specialization is .Some
-            if is_spec {
-                if spec_memo.get_cloned(row.name) is .Some(opt_d) {
-                    if opt_d is .Some(d) { out_digests.insert(row.id, d) }
-                    continue
-                }
-            }
-            let found = query_unit_source_with_std(sites, row.name, .Traps, .Traps)
-            let opt_d: Option<blood.Hash> = match found {
-                .Some(src) => .Some(blood.emit.unit_source_digest_into(src, mut src_buf, mut src_hasher))
-                .None => .None
-            }
-            if is_spec { spec_memo.insert(row.name.clone(), opt_d) }
-            if sd_owner_file_idx(sites, row.name, file_idx_map, lazy.mounted, mounted_ok) is .Some(fi) {
-                let nk = source_digest_name_key(row.name, mut nk_buf, mut nk_hasher)
-                table.entries.insert(nk, SourceDigestEntry { file_idx: fi, digest: opt_d })
-                table.dirty = true
-            }
-            if move found is .Some(src) && opt_d is .Some(d) {
-                out_digests.insert(row.id, d)
-                out_loaded.insert(row.id, move src)
-            }
-        }
-    }
-    source_digests_save(scope, digests.view_of(), table)
-    let all_loaded = out_loaded.len() == out_digests.len()
-    .Some(ResolvedUnitSources { digests: out_digests, loaded: out_loaded, all_loaded })
 }
 
 /// Owned state retained across `emit_with_sources_for_build_archived` when a warm `.Traps` build
@@ -462,6 +175,8 @@ priv struct LazySourceState {
     lib: QueryStd
     std_cache: Option<str>
     workers: u64
+    /// Accepted `sites` `(cache_dir, checkout_digest)` cleared on `EmitFault.SourceDigestMismatch`.
+    sites_pin: Option<(str, blood_core.ContentDigest)> = .None
 }
 
 priv fn release_lazy_source_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<LazySourceState>>>) {
@@ -496,10 +211,7 @@ priv fn lazy_source_state_load(
             mut prof, mut st.lib, st.std_cache, st.workers, need_names, mut st.sites,
         )
         if !ok {
-            fail blood.emit.EmitFault.BodyGap {
-                item: "unit_source",
-                reason: CACHED_PRESENTATIONS_INVALIDATED,
-            }
+            fail blood.emit.EmitFault.SourceUnavailable { message: CACHED_PRESENTATIONS_INVALIDATED }
         }
     }
     let out = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(matched.len())
@@ -528,7 +240,7 @@ priv layer LazyUnitSourceLoader(
             |mut s: Option<LazySourceState>| -> Option<LazySourceState> { std.mem.take(mut s) },
         )
         let .Some(st) = move taken else {
-            fail blood.emit.EmitFault.BodyGap { item: "unit_source", reason: "deferred unit source loader unavailable" }
+            fail blood.emit.EmitFault.SourceUnavailable { message: "deferred unit source loader unavailable" }
         }
         let res = try lazy_source_state_load(mut st, ids)
         std.sync.Shared.with_mutex<Option<LazySourceState>, ()>(

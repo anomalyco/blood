@@ -891,6 +891,10 @@ priv fn qv2_binary_archived(
     defer {
         if archive_stage_dir is Option.Some { value } { let _ = try std.os.remove_all(value) }
     }
+    let sites_pin: Option<(str, blood_core.ContentDigest)> = match lazy_loader {
+        .Some(st) => st.sites_pin.clone()
+        .None => .None
+    }
     let (result, cc) = try {
         match move lazy_loader {
             .Some(st) => {
@@ -903,7 +907,7 @@ priv fn qv2_binary_archived(
                     )?
                 }
             }
-            .None => provide { blood.emit.NoUnitSourceLoader } {
+            .None => provide { blood.emit.UnitSourceLoader.Empty } {
                 blood.emit.emit_with_sources_for_build_archived(
                     move prog, purpose, kind, cc_path, dir, receipts, emitter, eff_host_cache,
                     host_cache_access, sources, locate, cold_oracle, nominal_labels, move debug_labels,
@@ -912,11 +916,16 @@ priv fn qv2_binary_archived(
             }
         }
     } catch {
-        why => {
-            if why is blood.emit.EmitFault.BodyGap { item: "unit_source", reason } && reason == CACHED_PRESENTATIONS_INVALIDATED {
-                fail HostRefusal { text: CACHED_PRESENTATIONS_INVALIDATED, reason: .PresentationsInvalidated }
+        why => match move why {
+            blood.emit.EmitFault.SourceUnavailable { message } =>
+                fail HostRefusal { text: message, reason: .PresentationsInvalidated }
+            blood.emit.EmitFault.SourceDigestMismatch { message } => {
+                if sites_pin is .Some((cache_dir, held)) {
+                    clear_checkout_trap_digests(cache_dir, held)
+                }
+                fail HostRefusal { text: "$message; cleared cached source digests, rerun the build", reason: .PresentationsInvalidated }
             }
-            fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
+            other => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(other, root.name), .Compact) }
         }
     }
     // Assemble `link_objs` before fencing so the embedded stage-id object (built before shard
@@ -1188,10 +1197,28 @@ priv fn qv2_lazy_ensure_or_restore(
             std.sys.Stdio.eprintln("lazy_sites fallback=$reason need=${need.len()}")
         }
     }
+    lazy_clear_index(mut lazy)
+    lazy_restore_from_disk(mut disk, root, program, digests, mut prof, mut lib, std_cache, workers, mut sites)
+}
+
+priv fn lazy_clear_index(mut lazy: Qv2LazySites) {
     lazy.active = false
     lazy.paths = .None
     lazy.textless = Set.new()
     lazy.files = Map.new()
+}
+
+priv fn lazy_restore_from_disk(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    program: blood.drive_core.PkgProgram,
+    digests: Vec<blood_core.ContentDigest>,
+    mut prof: blood.drive_core.RunProfile,
+    mut lib: QueryStd,
+    std_cache: Option<str>,
+    workers: u64,
+    mut sites: ImportSites,
+) -> bool needs { std.os.Libc } {
     let loaded: Option<()> = try lib.load(mut disk, std_cache)
     if loaded is .None { return false }
     let stats = StatCacheV3 {}
@@ -1203,6 +1230,7 @@ priv fn qv2_lazy_ensure_or_restore(
     rebuilt.library = move sites.library
     rebuilt.origin = sites.origin
     rebuilt.sources = move sites.sources
+    rebuilt.trap_digests = move sites.trap_digests
     rebuilt.reuse = move sites.reuse
     rebuilt.reuse_slot = sites.reuse_slot
     rebuilt.reuse_backing = move sites.reuse_backing
@@ -1231,7 +1259,7 @@ priv struct Qv2ArtifactsEnv {
     digests: view Vec<blood_core.ContentDigest>
     priv output_mode: blood.drive_core.LinkOutputMode = .Default
     priv script_source: view Option<ScriptSourceOverride>
-    priv source_digest_scope: Option<SourceDigestScope> = .None
+    priv trap_sites_pin: Option<(str, blood_core.ContentDigest)> = .None
 }
 
 priv fn format_def_display(name: blood_core.DefName) -> str {
@@ -1483,7 +1511,7 @@ fn qv2_artifacts(
     mut phase: blood.drive_core.ProfileSpan,
     mut product: BuildProduct,
     move prefetched: Map<blood_core.Product, blood.query.LinkInputs>,
-    move prefetched_sources: Option<ResolvedUnitSources> = .None,
+    move prefetched_sources: Option<blood.emit.EmitSources> = .None,
 ) -> Artifacts needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
     blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
     let triple = qv2_target_triple(env.cmd)
@@ -1502,6 +1530,7 @@ fn qv2_artifacts(
         } else {
             Option<blood.query.LinkInputs>.None
         }
+        let used_prefetched_link = prefetched_hit is Option.Some(_)
         let link = match move prefetched_hit {
             Option.Some(held) => move held
             Option.None => try { cs.selected_link(root.product)? } catch {
@@ -1531,57 +1560,27 @@ fn qv2_artifacts(
             }
             return .Ir(report)
         }
-        // Populate `sources` directly for unspecialized rows (memoizing only specialized rows
-        // inside `qv2_collect_unit_sources` so the temporary memo drops before emit/close). On
-        // eligible `.Traps` LLVM builds, commit canonical per-unit digests once (reusing the
-        // authenticated `source-digests` cache on warm `LazySource` builds) and defer loading
-        // untouched `UnitSource` payloads until a shard actually misses.
+        // Populate `emit_sources` once for both the build receipt and emission. On eligible
+        // `.Traps` LLVM builds, `execute.blood` already resolved `prefetched_sources` from
+        // `CheckoutState.trap_digests` so untouched `UnitSource` payloads stay unloaded until a
+        // shard actually misses.
         let std_source_request = blood.emit.sealed_std_source_request(env.source_request, triple)
-        let use_digest_cache = !native && !cold_oracle && env.source_request is .Traps && env.script_source is .None && env.source_digest_scope is .Some(_)
-        let source_digests = Map.new<blood.link.UnitId, blood.Hash>()
-        let source_mode = ProductSourceMode.FromSites
-        let need_lazy_loader = false
-        let sources = if use_digest_cache && env.source_digest_scope is .Some(scope) {
-            let resolved = match std.mem.take(mut prefetched_sources) {
-                .Some(pre) => move pre
-                .None => if lazy.active {
-                    let fb_lib = env.lib.to_owned()
-                    let .Some(res) = qv2_resolve_traps_sources_deferred(
-                        scope, link.units.view_of(), mut lazy, mut disk, env.checkout,
-                        env.program, env.digests, mut prof, mut fb_lib, env.std_cache.to_owned(),
-                        env.request.workers, mut sites,
-                    ) else {
-                        fail HostRefusal { text: CACHED_PRESENTATIONS_INVALIDATED, reason: .PresentationsInvalidated }
-                    }
-                    move res
-                } else {
-                    qv2_resolve_traps_sources_eager(scope, link.units.view_of(), sites, env.program, env.digests.view_of(), env.lib)
-                }
-            }
-            let ResolvedUnitSources { digests: rd, loaded: rl, all_loaded } = move resolved
-            source_digests = move rd
-            source_mode = .Digests
-            need_lazy_loader = !all_loaded
-            move rl
+        let taken_pre: Option<blood.emit.EmitSources> = if !native && !cold_oracle && used_prefetched_link {
+            std.mem.take(mut prefetched_sources)
         } else {
-            let src_cap = if native {
-                let n: u64 = 0u64
-                for row in link.units {
-                    if row.name.pkg != "std" { n += 1u64 }
-                }
-                n
-            } else {
-                link.units.len()
-            }
-            let eager = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(src_cap)
-            qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, if native { .SkipStd } else { .All }, mut eager)
-            if env.script_source is .Some(s) {
-                script_source_remap_unit_sources(s, link.units.view_of(), mut eager)
-            }
-            move eager
+            prefetched_sources = .None
+            .None
         }
-        let sources_complete = !native && !need_lazy_loader
-        if native {
+        let emit_sources: Option<blood.emit.EmitSources> = if native {
+            let src_cap: u64 = 0u64
+            for row in link.units {
+                if row.name.pkg != "std" { src_cap += 1u64 }
+            }
+            let sources = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(src_cap)
+            qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, .SkipStd, mut sources)
+            if env.script_source is .Some(s) {
+                script_source_remap_unit_sources(s, link.units.view_of(), mut sources)
+            }
             prefetched = Map.new()
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
             let img_access: blood.emit.HostCacheAccess = if env.inv.read_only_store || cold_oracle || env.request.mode is .Cold || blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD") {
@@ -1617,8 +1616,22 @@ fn qv2_artifacts(
             }
             blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
             qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, .OnlyStd, mut sources)
-            sources_complete = true
+            .Some(blood.emit.EmitSources.Eager { sources: move sources })
+        } else if move taken_pre is .Some(pre) {
+            .Some(move pre)
+        } else {
+            let eager = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(link.units.len())
+            qv2_collect_unit_sources(link.units.view_of(), sites, env.source_request, std_source_request, .All, mut eager)
+            if env.script_source is .Some(s) {
+                script_source_remap_unit_sources(s, link.units.view_of(), mut eager)
+            }
+            .Some(blood.emit.EmitSources.Eager { sources: move eager })
         }
+        let need_lazy_loader = match emit_sources {
+            .Some(.Deferred { digests, loaded }) => loaded.len() < digests.len()
+            _ => false
+        }
+        let receipt_from_sites = false
         blood.drive_core.advance_span(mut prof, mut phase, .Close)
         let prog = try { cs.closed_with_link(root.product, link)? } catch {
             why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
@@ -1661,19 +1674,30 @@ fn qv2_artifacts(
                         if !covered && !need.contains(name) { let _ = need.insert(name.clone()) }
                     }
                     if need.len() != 0 {
-                        let fb_lib = env.lib.to_owned()
-                        closure_ok = qv2_lazy_ensure_or_restore(mut lazy, mut disk, env.checkout, env.program, env.digests, mut prof, mut fb_lib, env.std_cache.to_owned(), env.request.workers, need, mut sites)
-                        sources_complete = false
+                        if need_lazy_loader {
+                            // Keep `lazy` active if a closure-only restore fails so only the receipt
+                            // save is skipped and `LazyUnitSourceLoader` can still read intact pages.
+                            if !qv2_lazy_ensure(mut lazy, env.program, env.digests.view_of(), need, mut sites) {
+                                let fb_lib = env.lib.to_owned()
+                                closure_ok = lazy_restore_from_disk(mut disk, env.checkout, env.program, env.digests, mut prof, mut fb_lib, env.std_cache.to_owned(), env.request.workers, mut sites)
+                                if closure_ok { lazy_clear_index(mut lazy) }
+                            }
+                        } else {
+                            let fb_lib = env.lib.to_owned()
+                            closure_ok = qv2_lazy_ensure_or_restore(mut lazy, mut disk, env.checkout, env.program, env.digests, mut prof, mut fb_lib, env.std_cache.to_owned(), env.request.workers, need, mut sites)
+                            receipt_from_sites = true
+                        }
                     }
                 }
                 pre_closure = .Some(BuildClosurePre { ids: move ids, bindings: move bindings })
             }
             if closure_ok {
                 let empty_paths = Map.new<blood_core.DefName, str>()
+                let no_sources: Option<blood.emit.EmitSources> = .None
                 if lazy.active && lazy.paths is .Some(map) {
-                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, sources, sources_complete, source_mode, source_digests, env.program, link, prog, env.digests, map, move pre_closure)
+                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, if receipt_from_sites { no_sources } else { emit_sources }, env.program, link, prog, env.digests, map, move pre_closure)
                 } else {
-                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, sources, sources_complete, source_mode, source_digests, env.program, link, prog, env.digests, empty_paths, move pre_closure)
+                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, if receipt_from_sites { no_sources } else { emit_sources }, env.program, link, prog, env.digests, empty_paths, move pre_closure)
                 }
             } else {
                 product.slot = .None
@@ -1686,6 +1710,7 @@ fn qv2_artifacts(
         // emission finishes.
         prefetched = Map.new()
         let held_lazy: Option<(Qv2LazySites, ImportSites)> = if need_lazy_loader {
+            sites.trap_digests = .None
             .Some((std.mem.replace<Qv2LazySites>(mut lazy, Qv2LazySites {}), std.mem.replace<ImportSites>(mut sites, ImportSites {})))
         } else {
             lazy = Qv2LazySites {}
@@ -1733,8 +1758,19 @@ fn qv2_artifacts(
             Option.None => "${env.db}/k2-objects"
         }
         let debug_labels: Vec<(blood.link.LayoutId, str)> = []
+        let final_sources = match std.mem.take(mut emit_sources) {
+            .Some(es) => move es
+            .None => blood.emit.EmitSources.Attached
+        }
         if env.source_request is .Lines {
-            locate_layer_methods(library, mut sources)
+            let prev = std.mem.replace<blood.emit.EmitSources>(mut final_sources, blood.emit.EmitSources.Attached)
+            match move prev {
+                .Eager { sources: map } => {
+                    locate_layer_methods(library, mut map)
+                    final_sources = blood.emit.EmitSources.Eager { sources: move map }
+                }
+                other => { final_sources = move other }
+            }
             for id in library.nominal_order {
                 if raw_labels.get_cloned(id) is .Some(name) && nominal_labels.get_cloned(id) != .Some(name.clone()) {
                     debug_labels.push((id, name))
@@ -1758,6 +1794,7 @@ fn qv2_artifacts(
                     lib: env.lib.to_owned(),
                     std_cache: env.std_cache.to_owned(),
                     workers: env.request.workers,
+                    sites_pin: env.trap_sites_pin.clone(),
                 })
             }
             .None => .None
@@ -1775,12 +1812,7 @@ fn qv2_artifacts(
         } else {
             .None
         }
-        let emit_sources = if source_mode is .Digests {
-            blood.emit.EmitSources.Deferred { digests: move source_digests, loaded: move sources }
-        } else {
-            blood.emit.EmitSources.Eager { sources: move sources }
-        }
-        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, emit_sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode, move lazy_loader)?
+        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, final_sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode, move lazy_loader)?
         return .Built { text: "ok: built ${root.name} -> $out\n" }
     }
     fail HostRefusal { text: "expected exactly one build entry" }
