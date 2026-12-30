@@ -79,6 +79,7 @@ enum {
     BLOOD_IOS_EDITOR_SYNC_HEADER_BYTES = 92u,
     BLOOD_IOS_SHEET_SPEC_BYTES         = 16u,
     BLOOD_IOS_ALERT_SLOT_HEADER_BYTES  = 20u,
+    BLOOD_IOS_MAX_MENU_WIRE_BYTES      = 1u + 512u * (14u + 256u),
 
     // Inbound event payload sizes.
     BLOOD_IOS_EDITOR_EDIT_HEADER_BYTES = 40u,
