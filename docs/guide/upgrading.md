@@ -60,7 +60,7 @@ Idempotent passes:
 | `attribute-syntax` | `=`-keyed attr args to `:`; drops empty `@attr()` parens |
 | `drop-batches` | Drops default-equivalent `batches:` in `package.blood` (else refuses; batch) |
 
-`flip-visibility` is disabled (reserved, non-idempotent; not in `--list`, exits 2).
+`strip-priv` is disabled (reserved, idempotent; not in `--list`, exits 2).
 
 `Migration` (`schema_version: 1`; opt `to`, `bridge`, `.Pass.from_before`, `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`):
 
