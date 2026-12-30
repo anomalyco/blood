@@ -17,8 +17,8 @@
 #   test       cold: passed >= N, failed=0, refused=0
 #              warm: executed=0, cached == passed, failed=0, refused=0
 #              warm --json: every picked test is tier Pure or TargetPure (with at least one Pure)
-#              and cached (both tiers are verdict-cached; see #8992 for TargetPure, while
-#              Sandboxed, RunDependent, and HostEffectful are rejected)
+#              and cached (both tiers are verdict-cached, see #8992; Sandboxed, RunDependent,
+#              and HostEffectful remain rejected by this gate)
 #   test --engine vm -k TEXT
 #              the VM still executes and passes a fixed handful of tests (no cache answer)
 #
