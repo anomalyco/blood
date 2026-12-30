@@ -68,13 +68,13 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 
 | Package | Purpose | Authority |
 |---|---|---|
-| `bsqlite` | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio` |
-| `bsqlite.cabi` (workspace-only) | reads and writes SQLite 3 files, also from C and WebAssembly | `Clock`, `Fs`, `Stdio`, `ffi` |
+| `bsqlite` | reads and writes SQLite 3 files (plus C/Wasm) | `Clock`, `Fs`, `Random`, `Stdio` |
+| `bsqlite.cabi` (workspace-only) | reads and writes SQLite 3 files (plus C/Wasm) | `Clock`, `Fs`, `Random`, `Stdio`, `ffi` |
 | `kv` | an embedded key-value store | `Fs` |
 | `pg` | a PostgreSQL client | `Clock`, `Fs`, `Net`, `Random` |
 | `redis` (early) | a Redis client | `Clock`, `Fs`, `Net`, `Random` |
 | `sql` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock` |
-| `sql.sqlite` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Stdio` |
+| `sql.sqlite` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Random`, `Stdio` |
 | `sql.pg` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Net`, `Random` |
 
 ## Networking

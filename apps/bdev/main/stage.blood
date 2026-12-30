@@ -1,6 +1,16 @@
-/// Shared strict-env, private staging-directory, and regular-file atomic-write helpers for
+/// Shared strict-env, private staging-directory, and no-follow regular-file helpers for
 /// `blood-dev` subcommands.
 namespace bdev
+
+/// Default streaming read chunk size for hashing and staged file I/O.
+priv const STAGE_CHUNK_BYTES: u64 = 65_536u64
+
+/// Digest algorithm for [[hash_file_hex]].
+@derive(Copy, Eq)
+priv enum DigestKind {
+    Sha256,
+    Sha3_256,
+}
 
 /// Reads optional environment variable `name`, treating empty as unset while rejecting non-UTF-8
 /// values and embedded NUL bytes.
@@ -55,18 +65,57 @@ priv fn create_stage_dir(tmp_root: str, prefix: str) -> std.r#test.TempDir
     }
 }
 
-/// Rejects an existing symlink, directory, or special file before an atomic replacement.
-priv fn require_regular_or_absent(path: str) needs { std.sys.Fs } fails { ToolError } {
-    match try std.sys.Fs.lstat(path) {
-        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
-        .Ok(st) => if !(st.kind is .File) {
-            fail .Usage {
-                message: "refusing to overwrite non-regular file: ${bdev_escape_path(path)}",
+/// Strips trailing separators and `/.` (or `\.` on Windows) segments while keeping roots and `.`,
+/// so a symlink target such as `link/` or `link/.` is still inspected via `lstat`.
+priv fn strip_trailing_sep_in(flavor: std.path.PathFlavor, path: str) -> str {
+    let end: u64 = path.len()
+    let win: bool = flavor is .Windows
+    loop {
+        if end <= 1u64 { break }
+        let last: u8 = path.byte(end - 1u64)
+        if last == '/' || (win && last == '\\') {
+            if win && end == 3u64 && path.byte(1u64) == ':' { break }
+            end -= 1u64
+        } else if last == '.' && (path.byte(end - 2u64) == '/' || (win && path.byte(end - 2u64) == '\\')) {
+            if win && end == 4u64 && path.byte(1u64) == ':' {
+                end = 3u64
+                break
             }
-        },
-        .Err(std.sys.IoError { kind, .. }) => fail .Runtime {
+            if end == 2u64 { return path[0u64..1u64].clone() }
+            end -= 2u64
+        } else {
+            break
+        }
+    }
+    path[0u64..end].clone()
+}
+
+/// Host-flavor wrapper around [[strip_trailing_sep_in]].
+priv fn strip_trailing_sep(path: str) -> str {
+    strip_trailing_sep_in(std.path.host_flavor(), path)
+}
+
+/// Returns `lstat(path)`, treating `NotFound` as absent and mapping other errors to
+/// [[ToolError.Runtime]].
+priv fn lstat_optional(path: str) -> Option<std.sys.Stat>
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, .. } => fail .Runtime {
             message: "cannot stat ${bdev_escape_path(path)}: $kind",
         },
+    }
+    .Some(st)
+}
+
+/// Rejects an existing symlink, directory, or special file before an atomic replacement.
+priv fn require_regular_or_absent(path: str) needs { std.sys.Fs } fails { ToolError } {
+    if lstat_optional(path)? is .Some(st) && !(st.kind is .File) {
+        fail .Usage {
+            message: "refusing to overwrite non-regular file: ${bdev_escape_path(path)}",
+        }
     }
 }
 
@@ -77,5 +126,88 @@ priv fn write_regular_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails 
         std.sys.IoError { kind, path: p } => fail .Runtime {
             message: "cannot write ${bdev_escape_path(p)}: $kind",
         },
+    }
+}
+
+/// Copies a regular file from `src` to `dst`, preserving mode bits and applying `overwrite`.
+priv fn copy_regular_file(src: str, dst: str, overwrite: std.sys.CopyOverwrite)
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let copy_options = std.sys.CopyOptions { overwrite, mode: .Preserve }
+    let _ = std.sys.Fs.copy_file_with(src, dst, copy_options) catch {
+        std.sys.IoError { kind, path } => fail .Runtime {
+            message: "cannot copy ${bdev_escape_path(path)}: $kind",
+        },
+    }
+}
+
+/// Opens `path` with `ReadNonBlockNoFollow` and verifies the opened descriptor is a regular file.
+priv fn open_regular_nofollow(path: str) -> (std.os.Fd, std.sys.Stat)
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot open ${bdev_escape_path(path)}: $kind",
+        },
+    }
+    match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                std.sys.Fs.close_quiet(move fd)
+                fail .Runtime { message: "expected a regular file: ${bdev_escape_path(path)}" }
+            }
+            (fd, st)
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Runtime { message: "cannot stat ${bdev_escape_path(path)}: $kind" }
+        },
+    }
+}
+
+/// Streams a regular file opened without following links through `kind`, reusing `chunk` and
+/// optionally enforcing `max_bytes` on both the initial stat and streamed total.
+priv fn hash_file_hex(
+    path: str,
+    kind: DigestKind,
+    max_bytes: Option<u64>,
+    mut chunk: std.bytes.Bytes,
+) -> str needs { std.sys.Fs } fails { ToolError } {
+    let (fd, st) = open_regular_nofollow(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if max_bytes is .Some(limit) && st.len > limit {
+        fail .Runtime {
+            message: "file exceeds hash limit ($limit bytes): ${bdev_escape_path(path)}",
+        }
+    }
+    let total: u64 = 0u64
+    let sha2 = std.crypto.Sha256.new()
+    let sha3 = std.crypto.Sha3_256.new()
+    loop {
+        chunk.clear()
+        let n: u64 = std.sys.Fs.read_some(fd, mut chunk) catch {
+            std.sys.IoError { kind: ek, .. } => fail .Runtime {
+                message: "cannot read ${bdev_escape_path(path)}: $ek",
+            },
+        }
+        if n == 0u64 { break }
+        if max_bytes is .Some(limit) {
+            if chunk.len() > limit - total {
+                fail .Runtime {
+                    message: "file exceeds hash limit ($limit bytes): ${bdev_escape_path(path)}",
+                }
+            }
+            total += chunk.len()
+        }
+        match kind {
+            .Sha256 => sha2.update(chunk.view_of()),
+            .Sha3_256 => sha3.update(chunk.view_of()),
+        }
+    }
+    match kind {
+        .Sha256 => std.enc.hex_32(sha2.finish()),
+        .Sha3_256 => std.enc.hex_32(sha3.finish()),
     }
 }

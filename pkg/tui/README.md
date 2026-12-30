@@ -13,7 +13,7 @@ Package {
     entry: "app.main"
     ffi: Ffi {}
     deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
-    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+    grants: [Grant { via: ["tui", "terminal"], source: .Blood, caps: [.Env], allow_ffi: true }]
 }
 ```
 
