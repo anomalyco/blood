@@ -22,7 +22,9 @@ verifies a generated tree byte for byte against the schemas and manifest.
   CLI path arguments and `<files...>` normalize to canonical `/`). Imports load transitively from
   `--proto-path`.
 - `--grpc` adds `<stem>.grpc.blood` for schema files that declare services; generated sidecars
-  need the `grpc` package dependency. Message-only files get no sidecar.
+  need direct `grpc` and `tls` (`Dep { name: "tls", caps: [.Fs] }`) package dependencies because
+  emitted client and call/stream methods declare `tls.Tls` in their `needs` clauses. Message-only
+  files get no sidecar.
 - `--descriptor-set FILE` reads a binary `FileDescriptorSet` instead of `.proto` operands and
   cannot be combined with `<files...>`.
 - `--prune` on `generate` allows replacing a manifest-owned schema set: stale generated
