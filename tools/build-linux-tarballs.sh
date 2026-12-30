@@ -32,7 +32,7 @@
 # the asset instead of shipping a baseline that needs AVX. Every target
 # builds in its own compiler database with BLOOD_OBJ_CACHE=0, so no object crosses an ISA.
 #
-# Needs: <blood-bin> (a release Blood compiler), clang 16+, lld, GNU binutils (readelf, objdump, strip,
+# Needs: <blood-bin> (a release Blood compiler), clang 16+, lld, GNU binutils (strip,
 # aarch64-linux-gnu-strip), qemu-user (qemu-x86_64, qemu-aarch64) and an aarch64 sysroot at
 # $BLOOD_AARCH64_SYSROOT. --strict fails on a skipped check, so qemu and binutils are required
 # up front rather than discovered after a build.
@@ -65,10 +65,7 @@ case $lld in
 esac
 
 rt_need tar "install tar"
-rt_need readelf "install binutils"
-rt_need objdump "install binutils"
 rt_need strip "install binutils"
-rt_need file "install file"
 rt_need gzip "install gzip"
 
 sha256=

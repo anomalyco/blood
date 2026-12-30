@@ -261,6 +261,23 @@ rt_probe() { # errfile args... -> rt_args's exit status, run as if from tools/
     sh -c 'set -eu; rt_prog=probe; . "$(dirname "$0")/release-tarball-lib.sh"; rt_args "$@"' \
         "$here/probe" "$@" >/dev/null 2>"$errf"
 }
+# rt_args delegates its bdev member-manifest preflight to tools/build-bdev.sh --check.
+rt_nostd=$work/rt-no-std
+mkdir -p "$rt_nostd/tools" "$rt_nostd/apps/demo" "$rt_nostd/apps/bdev" "$rt_nostd/pkg/binfmt" "$rt_nostd/pkg/tar"
+cp "$here/release-tarball-lib.sh" "$here/build-bdev.sh" "$rt_nostd/tools/"
+printf '#!/bin/sh\nexit 0\n' > "$rt_nostd/tools/release-readme.sh"
+printf 'Package { name: "demo", entry: "demo.main" }\n' > "$rt_nostd/apps/demo/package.blood"
+: > "$rt_nostd/apps/bdev/package.blood"
+: > "$rt_nostd/pkg/binfmt/package.blood"
+: > "$rt_nostd/pkg/tar/package.blood"
+rt_rc=0
+sh -c 'set -eu; rt_prog=probe; . "$(dirname "$0")/release-tarball-lib.sh"; rt_args "$@"' \
+    "$rt_nostd/tools/probe" --channel dev demo 1.0.0 /bin/sh "$work/out" >/dev/null 2>"$work/rt-nostd.err" || rt_rc=$?
+if [ "$rt_rc" -eq 2 ] && grep -qF 'std/package.blood is missing' "$work/rt-nostd.err"; then
+    pass "the builders refuse a checkout missing std/package.blood before building"
+else
+    bad "the builders did not refuse missing std/package.blood (rc=$rt_rc)"
+fi
 if [ ! -f "$root/apps/bgrep/package.blood" ]; then
     skip "apps/bgrep is absent in this sparse checkout (rt_args probe skipped)"
 else

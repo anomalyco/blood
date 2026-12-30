@@ -1,0 +1,193 @@
+/// Pure, clock-free liveness, poll-interval clamping, and bounded deduplication helpers.
+namespace mcp.events
+
+priv const NS_PER_MS: u64 = 1_000_000
+
+/// Policy bounds for event streaming, polling, replay, and listing.
+///
+/// No `Clock` capability is required; callers pass monotonic `now_ns: u64` readings directly.
+@derive(Copy, Eq, Show)
+pub struct StreamPolicy {
+    /// Consecutive missed heartbeat intervals before a push stream is considered dead.
+    pub missed_heartbeats: u64 = 3
+    /// Assumed heartbeat interval before the first `notifications/events/active` grant arrives
+    /// (default `30s`, giving `90s` of ungranted silence with `missed_heartbeats = 3`).
+    pub ungranted_heartbeat: std.time.Duration = std.time.seconds(30)
+    /// Minimum wait between polls when `hasMore` is `false`, clamping a server's `nextPollMs` up.
+    pub poll_interval_floor: std.time.Duration = std.time.seconds(3)
+    /// Maximum replay age applied by callers when resuming from a persisted cursor.
+    pub max_replay_age: std.time.Duration = std.time.seconds(3_600)
+    /// Maximum `events/list` pages a caller should walk in one discovery pass.
+    pub max_list_pages: u64 = 100
+}
+
+/// Validates that all counts and durations in `p` are strictly positive.
+pub fn StreamPolicy.validate(p: StreamPolicy) fails { Error } {
+    if p.missed_heartbeats == 0 {
+        fail invalid_config("missed_heartbeats must be greater than 0")
+    }
+    if p.ungranted_heartbeat.ns <= 0 {
+        fail invalid_config("ungranted_heartbeat must be greater than 0")
+    }
+    if p.poll_interval_floor.ns <= 0 {
+        fail invalid_config("poll_interval_floor must be greater than 0")
+    }
+    if p.max_replay_age.ns <= 0 {
+        fail invalid_config("max_replay_age must be greater than 0")
+    }
+    if p.max_list_pages == 0 {
+        fail invalid_config("max_list_pages must be greater than 0")
+    }
+}
+
+/// Overflow-safe liveness tracker for one `events/stream` push subscription.
+@derive(Copy, Eq, Show)
+pub struct HeartbeatTracker {
+    priv missed_heartbeats: u64
+    priv interval_ns: u64
+    priv interval_overflow: bool
+    priv last_activity_ns: u64
+    priv granted: bool
+}
+
+/// Creates a `HeartbeatTracker` starting at monotonic timestamp `started_ns`.
+pub fn HeartbeatTracker.new(
+    started_ns: u64,
+    policy: StreamPolicy = StreamPolicy {},
+) -> HeartbeatTracker fails { Error } {
+    policy.validate()?
+    HeartbeatTracker {
+        missed_heartbeats: policy.missed_heartbeats,
+        interval_ns: policy.ungranted_heartbeat.ns.to_u64(),
+        interval_overflow: false,
+        last_activity_ns: started_ns,
+        granted: false,
+    }
+}
+
+/// Records the authoritative `heartbeatMs` grant from `notifications/events/active` and advances
+/// the silence timer monotonically to `max(last_activity_ns, now_ns)`. Fails with
+/// `Error.Kind.InvalidConfig` when `interval_ms == 0`.
+pub fn HeartbeatTracker.on_grant(
+    mut t: HeartbeatTracker,
+    interval_ms: u64,
+    now_ns: u64,
+) fails { Error } {
+    if interval_ms == 0 {
+        fail invalid_config("granted heartbeat interval_ms must be greater than 0")
+    }
+    match try interval_ms.checked_mul(NS_PER_MS) {
+        .Ok(ns) => {
+            t.interval_ns = ns
+            t.interval_overflow = false
+        }
+        .Err(_) => {
+            t.interval_ns = std.u64.MAX
+            t.interval_overflow = true
+        }
+    }
+    t.last_activity_ns = std.num.max<u64>(t.last_activity_ns, now_ns)
+    t.granted = true
+}
+
+/// Records any inbound message on the stream, advancing `last_activity_ns` monotonically so a
+/// backward timestamp never rewinds the silence timer.
+pub fn HeartbeatTracker.on_activity(mut t: HeartbeatTracker, now_ns: u64) {
+    t.last_activity_ns = std.num.max<u64>(t.last_activity_ns, now_ns)
+}
+
+/// Reports whether a server `notifications/events/active` grant has been applied.
+pub fn HeartbeatTracker.is_granted(t: HeartbeatTracker) -> bool {
+    t.granted
+}
+
+/// Returns the monotonic nanosecond deadline at which the stream is considered dead, saturating at
+/// `std.u64.MAX` on overflow.
+pub fn HeartbeatTracker.deadline_ns(t: HeartbeatTracker) -> u64 {
+    let window = t.interval_ns.saturating_mul(t.missed_heartbeats)
+    t.last_activity_ns.saturating_add(window)
+}
+
+/// Reports whether at least `missed_heartbeats * interval` nanoseconds have elapsed since the last
+/// activity at `now_ns`. Returns `false` when the timeout window overflows `u64` or when
+/// `deadline_ns()` saturates at `std.u64.MAX` before the full window has elapsed.
+pub fn HeartbeatTracker.is_dead(t: HeartbeatTracker, now_ns: u64) -> bool {
+    if t.interval_overflow || now_ns < t.last_activity_ns {
+        return false
+    }
+    let .Ok(window) = try t.interval_ns.checked_mul(t.missed_heartbeats) else {
+        return false
+    }
+    (now_ns - t.last_activity_ns) >= window
+}
+
+/// Validates `policy` and clamps a server-suggested `nextPollMs` up to
+/// `policy.poll_interval_floor`, saturating at `std.i64.MAX` nanoseconds so huge values never wrap
+/// negative. Fails with `Error.Kind.InvalidConfig` when `policy` is invalid.
+pub fn clamp_poll_interval(
+    server_ms: u64,
+    policy: StreamPolicy = StreamPolicy {},
+) -> std.time.Duration fails { Error } {
+    policy.validate()?
+    let server_ns = server_ms.saturating_mul(NS_PER_MS)
+    let floor_ns = policy.poll_interval_floor.ns.to_u64()
+    std.time.nanos(std.num.max<u64>(server_ns, floor_ns))
+}
+
+/// Bounded FIFO set for deduplicating `eventId` (or `webhook-id`) values within one subscription
+/// across reconnects and at-least-once retries.
+pub struct EventDeduper {
+    priv cap: u64
+    priv seen: std.BTreeSet<str>
+    priv order: std.VecDeque<str>
+}
+
+/// Creates an `EventDeduper` retaining at most `capacity` distinct IDs (default `1_024`).
+/// Fails with `Error.Kind.InvalidConfig` when `capacity == 0`.
+pub fn EventDeduper.new(capacity: u64 = 1_024) -> EventDeduper fails { Error } {
+    if capacity == 0 {
+        fail invalid_config("EventDeduper capacity must be greater than 0")
+    }
+    EventDeduper {
+        cap: capacity,
+        seen: std.BTreeSet.new(),
+        order: std.VecDeque.new(),
+    }
+}
+
+/// Records `event_id`. Returns `true` when `event_id` was not currently retained (and is now
+/// inserted, evicting the oldest entry if full), or `false` when it is a duplicate.
+pub fn EventDeduper.record(mut d: EventDeduper, event_id: str) -> bool {
+    if d.seen.contains(event_id) {
+        return false
+    }
+    if d.seen.len() >= d.cap {
+        if d.order.pop_front() is .Some(oldest) {
+            let _ = d.seen.remove(oldest)
+        }
+    }
+    let _ = d.seen.insert(event_id.clone())
+    d.order.push_back(event_id.clone())
+    true
+}
+
+/// Reports whether `event_id` is currently retained.
+pub fn EventDeduper.contains(d: EventDeduper, event_id: str) -> bool {
+    d.seen.contains(event_id)
+}
+
+/// Returns the number of currently retained IDs.
+pub fn EventDeduper.len(d: EventDeduper) -> u64 {
+    d.seen.len()
+}
+
+/// Reports whether no IDs are currently retained.
+pub fn EventDeduper.is_empty(d: EventDeduper) -> bool {
+    d.seen.is_empty()
+}
+
+/// Removes all retained IDs.
+pub fn EventDeduper.clear(mut d: EventDeduper) {
+    d.seen.clear()
+    d.order.clear()
+}

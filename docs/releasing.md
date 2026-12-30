@@ -46,8 +46,8 @@ from the AUR or `anomalyco/tap/<tool>` with Homebrew.
 
 Version lives in [`compiler/ir/version.blood`](../compiler/ir/version.blood); tag is `v<version>`.
 
-1. Bump `compiler/ir/version.blood` (`windows.yml` reads it automatically).
-2. Run `blood-dev release-diff --draft`, then write and check both files under `releases/pending/`:
+1. Bump `compiler/ir/version.blood` (read by `windows.yml`) and `SDK_VERSION` in `pkg/otel/attribute.blood`.
+2. Run `blood-dev release-diff --draft`; write and check both files in `releases/pending/`:
    - `v<version>.upgrade.md` (migration sheet for `UPGRADE.md`, max 64 KiB): `blood-dev release-diff --check releases/pending/v<version>.upgrade.md`.
    - `v<version>.md` (user-facing release notes, uncapped): `blood-dev release-diff --check releases/pending/v<version>.md --max-bytes 0`.
 3. Merge, then start the release:
@@ -60,7 +60,7 @@ Version lives in [`compiler/ir/version.blood`](../compiler/ir/version.blood); ta
    `skills/blood/SKILL.md`, archives the notes under `releases/`, and removes both pending files.
 
 Each version can be released once, from `dev` or from `production` (`--ref production`), and GitHub
-marks it as the latest release either way. In the public `anomalyco/blood` repository, a run also
+marks it latest either way. In the public `anomalyco/blood` repository, a run also
 updates the release service: the `dev` channel from `dev`, and `stable` from `production` or a `v*`
 tag. Before publishing, the workflow checks that the commit's `.github/workflows/` matches the default
 branch, so keep `production` in step with it.

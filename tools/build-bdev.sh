@@ -1,12 +1,36 @@
 #!/bin/sh
 # tools/build-bdev.sh <blood-bin> <src-dir> <db-dir> <out-bin> [repo-root]
-# Stage the minimal 4-member bdev workspace from a checkout and build blood-dev
-# with <blood-bin> (--dev). Shared by .github/actions/build-bdev and
-# tools/release-tarball-lib.sh so the bdev member list is stated once.
+# tools/build-bdev.sh --check [repo-root]
+# Stage the minimal bdev workspace from a checkout and build blood-dev with
+# <blood-bin> (--dev), or verify that every required member manifest exists.
+# Shared by .github/actions/build-bdev and tools/release-tarball-lib.sh so the
+# bdev member list is stated once.
 set -eu
+
+bdev_members='std pkg/binfmt pkg/tar apps/bdev'
+
+check_members() {
+    for m in $bdev_members; do
+        if [ ! -f "$1/$m/package.blood" ]; then
+            printf '%s: %s/package.blood is missing\n' "$0" "$m" >&2
+            exit 2
+        fi
+    done
+}
+
+if [ "${1:-}" = --check ]; then
+    if [ $# -gt 2 ]; then
+        printf 'usage: %s --check [repo-root]\n' "$0" >&2
+        exit 2
+    fi
+    root=${2:-$(CDPATH='' cd "$(dirname "$0")/.." && pwd)}
+    check_members "$root"
+    exit 0
+fi
 
 if [ $# -lt 4 ] || [ $# -gt 5 ]; then
     printf 'usage: %s <blood-bin> <src-dir> <db-dir> <out-bin> [repo-root]\n' "$0" >&2
+    printf '       %s --check [repo-root]\n' "$0" >&2
     exit 2
 fi
 
@@ -16,12 +40,15 @@ db=$3
 out=$4
 root=${5:-$(CDPATH='' cd "$(dirname "$0")/.." && pwd)}
 
+check_members "$root"
 rm -rf -- "$src" "$db" "$out"
-mkdir -p "$src/pkg" "$src/apps"
-cp -R "$root/std" "$src/std"
-cp -R "$root/pkg/binfmt" "$root/pkg/tar" "$src/pkg/"
-cp -R "$root/apps/bdev" "$src/apps/bdev"
-printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$src/workspace.blood"
+ws_list=
+for m in $bdev_members; do
+    mkdir -p "$src/$(dirname "$m")"
+    cp -R "$root/$m" "$src/$m"
+    ws_list="${ws_list:+$ws_list, }\"$m\""
+done
+printf 'Workspace { members: [%s] }\n' "$ws_list" > "$src/workspace.blood"
 (
     cd "$src"
     env -u BLOOD_CPU -u BLOOD_NO_RELR -u BLOOD_NATIVE_TARGET BLOOD_STD_STORE=0 \

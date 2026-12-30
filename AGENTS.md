@@ -1,6 +1,6 @@
 # Blood
 
-Self-hosting programming language written in Blood (native host bindings where needed). **Goal:** seconds from edit to complete verdict (types, ownership, reaching tests), through Blood only.
+Self-hosting language written in Blood (native host bindings where needed). **Goal:** seconds from edit to complete verdict (types, ownership, reaching tests), through Blood only.
 
 ## Route
 
@@ -8,35 +8,35 @@ Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.
 
 - **Write Blood (syntax, idioms, CLI, stdlib & `pkg/`):** [skills/blood/SKILL.md](skills/blood/SKILL.md)
 - **Compiler/stdlib/pkg workflow:** [docs/compiler-workflow.md](docs/compiler-workflow.md)
-- **Style, naming, UI & build DSLs:** [Blood style and naming](docs/style.md) (naming, folders, visibility, APIs, [build DSLs](docs/style.md#build-dsls-from-ordinary-functions), lint), [native and terminal UI](docs/guide/ui.md).
-- **Visibility today:** write `pub` on exported items and exported `pub struct` fields, and `priv` on hidden items and fields; never leave new helpers bare. Before changing an existing `priv`, check the [planned visibility rules](docs/style.md#visibility).
+- **Style, naming, UI & build DSLs:** [docs/style.md](docs/style.md) (naming, folders, visibility, APIs, [build DSLs](docs/style.md#build-dsls-from-ordinary-functions), lint), [native and terminal UI](docs/guide/ui.md).
+- **Visibility today:** write `pub` on exported items and exported `pub struct` fields, `priv` on hidden ones; never leave new helpers bare. Before changing an existing `priv`, check the [planned visibility rules](docs/style.md#visibility).
 - **Architecture, owners & PR review:** [docs/invariants.md](docs/invariants.md) (check before adding a helper, parser, walker, or cache).
 - **Defaults & trust boundaries:** [docs/blood-defaults.md](docs/blood-defaults.md)
 - **Profiling & speed:** [docs/guide/perf.md](docs/guide/perf.md)
 - **Releasing:** [docs/releasing.md](docs/releasing.md)
 - **Security:** [.github/SECURITY.md](.github/SECURITY.md)
 - **Open work:** GitHub Issues (`pain`, `debt`)
-- **Doc freshness:** query live symbols/docs via `blood map` / `blood show` (do not copy inventories into markdown); keep `AGENTS.md` <= 8 KiB, zero `file:line` refs or broken paths, and tag slim invariant docs `Status: normative` in lines 1-5.
+- **Doc freshness:** query live symbols/docs via `blood map` / `blood show` (no copied inventories); keep `AGENTS.md` <= 8 KiB, zero `file:line` refs or broken paths, and tag slim invariant docs `Status: normative` in lines 1-5.
 - **Package-local guides:** `compiler/llvm/AGENTS.md`, `pkg/ui/AGENTS.md`, `pkg/ui/linux/AGENTS.md`, `pkg/terminal/AGENTS.md`
 
 ## Workflow
 
-Iterate with `blood test` (auto-syncs default branch unless `--read-only-store`; piped output is compact). Run the finish gate once at the end:
+Iterate with `blood test` (auto-syncs default branch unless `--read-only-store`; piped output is compact). Finish gate (once at end):
 
 ```sh
-blood load --stage-only .                             # once; store is in the user cache (--db / $BLOOD_DB)
-blood test -k 'name' path/to/file_tests.blood         # inner loop; --help / --help-all for all verbs
-blood check compiler/own/ && blood lint compiler/own/ # finish gate (once at end; covers untested code)
-blood build --dev blood.drive.main -o /tmp/blood-new  # omit --dev for a release self-build
+blood load --stage-only .  # once; store in user cache (--db / $BLOOD_DB)
+blood test -k 'name' path/to/file_tests.blood  # inner loop; --help / --help-all for all verbs
+blood check compiler/own/ && blood lint compiler/own/  # finish gate (covers untested code)
+blood build --dev blood.drive.main -o /tmp/blood-new  # omit --dev for release
 ```
 
 Set `BLOOD_STD_STORE=0` (or empty) to disable the sealed `std-store` ([blood-defaults.md](docs/blood-defaults.md)).
 
-**Finish & PR gate:** run `blood check`, `blood lint`, `blood-dev ci ratchet-diff --base REF --ratchet lint --scope std --scope compiler --include-advice`, and `BASE_REF=REF blood-dev kaizen --strict` (plus reaching tests, `blood build` for binaries). Use `blood rewrite` (Linux/macOS) for mechanical sweeps. Tag `pub` breaks with a column-0 `Breaking:` line in the commit and PR body. Wait for review and green CI before merging.
+**Finish & PR gate:** run `blood check`, `blood lint`, `blood-dev ci ratchet-diff --base REF --ratchet lint --scope std --scope compiler --include-advice`, and `BASE_REF=REF blood-dev kaizen --strict` (plus reaching tests, `blood build` for binaries). Use `blood rewrite` (Linux/macOS) for mechanical sweeps. Tag `pub`/behavioral breaks with a column-0 `Breaking:` line in commit and PR body, and add a `.Note`/`.Rename` rule (naming each changed/removed `std`/`pkg` symbol) or `// -` header bullet in unreleased `releases/migrations/to-<next>.blood`. Merge only after review and green CI.
 
 ## Docs in the code
 
-`blood map compiler/own --docs` lists what a directory holds, and `blood show --docs std.Vec.get` prints one definition's docs. Change `///` comments, `Note` text and CLI behavior in the same commit as the code, along with any version or table a drift test compares.
+`blood map compiler/own --docs` lists what a directory holds, and `blood show --docs std.Vec.get` prints one definition's docs. Change `///` comments, `Note` text and CLI behavior in the same commit as the code, plus any version or table a drift test compares.
 
 ## Invariants
 
@@ -46,7 +46,7 @@ Set `BLOOD_STD_STORE=0` (or empty) to disable the sealed `std-store` ([blood-def
   - *Live in-tree exceptions:* `retired_verb_hint` messages for retired verbs (`edit`, `status`, `forge`, `key`, `daemon`, excluded from `VERB_SPECS` and rejected as `UnknownCommand`; legacy `B2_*` fallback was retired after the `v0.0.16` seed pin).
 - **One canonical thing:** one type, API, knob, and flag per concept; never put an unimplemented CLI flag in `--help` (remove when retiring, re-add when implemented).
 - **Extend the owner, never mirror locally:** if `compiler/resolve/`, `compiler/check/`, `compiler/own/`, or another owner lacks an answer or helper, extend it or stop and flag the upstream gap instead of keeping a local copy (even to avoid a cache or wire bump).
-- **Canonical caches only:** for compiler caching, reuse `Stage<R>`, `compiler/store_v2/`, or an existing pruned cache; add no bespoke caches, `*_DOMAIN` constants, or raw `std.hash.Blake3.derive_key` / other raw BLAKE3 calls outside the digest and store owners in [docs/invariants.md](docs/invariants.md) (full rules there).
+- **Canonical caches only:** for compiler caching, reuse `Stage<R>`, `compiler/store_v2/`, or an existing pruned cache; add no bespoke caches, `*_DOMAIN` constants, or raw `std.hash.Blake3.derive_key` / other raw BLAKE3 calls outside the digest and store owners in [docs/invariants.md](docs/invariants.md).
 - **Three-round review stop:** if a PR keeps growing or hitting the same class of edge cases past review round 3, stop patching; simplify or replace the approach, or delegate to the real tool or owner.
 - **Eval-gated DX:** test formatting, diagnostic, or syntax/DX changes on agent evals; keep one canonical AST and pick hard-reject vs. warn-and-normalize by measured eval friction vs. compiler cost.
 - **Measure first:** profile with `blood profile` before optimizing, climb explicit checks (`@budget`) only at measured hotspots, and add no speculative heuristics. Keep `--against` for a rival command (`profile`-only today) and `--compare` for a saved baseline (`bench` offers `--compare`, `--save`, `--twin`; see `VERB_SPECS` in `compiler/drive/cli_parse.blood`).

@@ -87,7 +87,7 @@ fn connect(cfg: ClientConfig, mut rx: std.bytes.Bytes) -> tls.Session
   names or trailing `*`) with optional per-OS link blocks (`common`, `macos`, `linux`, `windows`).
   External dependencies that use FFI require `allow_ffi: true` (and `allow_callbacks` for exported
   callbacks) in the dependent's `Dep` entry, plus a root-only
-  `Grant { via, caps, allow_ffi, allow_callbacks }` (matching by package name and `via` chain; exact
+  `Grant { via, source, caps, allow_ffi, allow_callbacks }` (matching by package name, `source`, and `via` chain; exact
   BLAKE3 tree hashes remain pinned in `package.lock`) for transitive dependencies. As stated in
   `.github/SECURITY.md`, `allow_ffi: true` grants trusted native execution with host-process privileges; it
   is an audit manifest, not an OS sandbox.

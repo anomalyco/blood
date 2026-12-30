@@ -50,6 +50,13 @@ pub struct Session.Config {
     pub tool_changes: ChangePolicy = .Fixed
     pub resource_changes: ChangePolicy = .Fixed
     pub prompt_changes: ChangePolicy = .Fixed
+    /// Whether `2026-07-28` `server/discover` advertises `listChanged: true` for domains set to
+    /// `ChangePolicy.Notify`. Enable only when handling forwarded `subscriptions/listen` requests.
+    pub modern_subscriptions: bool = false
+    /// Whether `2026-07-28` `server/discover` advertises `capabilities.resources.subscribe: true`
+    /// (when the `resources` capability is present). Enable only when handling
+    /// `resourceSubscriptions` on forwarded `subscriptions/listen` requests.
+    pub resource_subscriptions: bool = false
     pub logging: LoggingPolicy = .Disabled
     pub cache: CachePolicy = CachePolicy {}
     /// How `Session` handles request methods it has no built-in handler for (such as
@@ -74,6 +81,8 @@ pub struct Tool.Call {
     /// Validated, compact JSON object string (`"{}"` when `arguments` was omitted).
     pub arguments_raw: str
     pub meta: RequestMetadata
+    /// Optional `2026-07-28` multi-round-trip `inputResponses` / `requestState` from `params`.
+    pub input: Option<InputContinuation> = .None
 }
 
 /// Decodes `call.arguments_raw` into `T`, preserving `std.json.Bad` for diagnostics.
@@ -86,6 +95,8 @@ pub struct Resource.Read {
     pub id: CallId
     pub uri: str
     pub meta: RequestMetadata
+    /// Optional `2026-07-28` multi-round-trip `inputResponses` / `requestState` from `params`.
+    pub input: Option<InputContinuation> = .None
 }
 
 /// Inbound dynamic `resources/list` or `prompts/list` request yielded by `Session.feed`.
@@ -106,6 +117,8 @@ pub struct Prompt.Get {
     pub name: str
     pub arguments: Vec<(str, str)>
     pub meta: RequestMetadata
+    /// Optional `2026-07-28` multi-round-trip `inputResponses` / `requestState` from `params`.
+    pub input: Option<InputContinuation> = .None
 }
 
 /// Inbound request with no built-in `Session` handler, yielded when
@@ -506,20 +519,21 @@ pub fn Session.reply_prompt(mut s: Session, id: CallId, move result: Prompt.Resu
     }
 }
 
-/// Queues the response for a pending `Event.Request`.
+/// Queues a raw JSON-object response for any pending request (such as `Event.Request`, or a
+/// `2026-07-28` `Event.CallTool` returning `result_type: "task"` or `"input_required"`).
 ///
 /// On handshake-era calls, `result` is emitted as-is. On `2026-07-28`, `Session` writes
 /// `"resultType"` from `result_type` (default `"complete"`; empty falls back to `"complete"`),
 /// strips any caller-supplied top-level `resultType` and `_meta` keys (including escaped or
 /// duplicate keys), and merges the last object-valued `_meta` with the server-owned
-/// `io.modelcontextprotocol/serverInfo` (server-owned wins).
+/// `io.modelcontextprotocol/serverInfo` (server-owned wins). Does not inject `ttlMs`/`cacheScope`.
 pub fn Session.reply_raw(
     mut s: Session,
     id: CallId,
     move result: JsonObject,
     result_type: str = "complete",
 ) -> ReplyStatus {
-    match take_pending(mut s, id, .Some(.Raw)) {
+    match take_pending(mut s, id, .None) {
         .Found(call) => {
             if call.version.era() is .Handshake {
                 push_pending_result(mut s, call, result.as_str())
@@ -527,12 +541,33 @@ pub fn Session.reply_raw(
             }
             let (body, extra_meta) = split_modern_raw_result(result)
             let rt = if result_type.is_empty() { "complete" } else { result_type }
-            push_pending_result(mut s, call, body, extra_meta, .None, rt)
+            let out = build_versioned_result_frame(
+                s, call.rpc_id, call.version, .Uncached, body, extra_meta, .None, rt,
+            )
+            push_outbound(mut s, Outbound { kind: .Reply(call.id), bytes: move out })
             .Queued
         }
         .Cancelled => .Cancelled,
         .Unknown => .Unknown,
     }
+}
+
+/// Cancels an active in-flight call locally (for example when a transport stream disconnects),
+/// freeing its `max_in_flight` slot and recording it so a later `reply_*` returns `.Cancelled`.
+/// Returns `true` if `id` was still in flight.
+pub fn Session.cancel(mut s: Session, id: CallId) -> bool {
+    let .Some(idx) = find_pending_call(s, id) else { return false }
+    let .Ok(removed) = try s.pending.swap_remove(idx) else { return false }
+    record_cancelled(mut s, removed.id, removed.kind)
+    true
+}
+
+/// Returns the wire JSON-RPC request `id` for an active in-flight `call`, or `.None` if it is no
+/// longer in flight (useful for extensions such as `events/stream` that correlate notifications by
+/// the opening request's wire ID).
+pub fn Session.request_id(s: Session, id: CallId) -> Option<jsonrpc.Id> {
+    let .Some(idx) = find_pending_call(s, id) else { return .None }
+    .Some(s.pending[idx].rpc_id.clone())
 }
 
 /// Queues a custom JSON-RPC notification scoped to an active in-flight `call`
@@ -989,7 +1024,12 @@ priv fn dispatch_modern_request(
         handle_discover(mut s, id, caps, version)
         return .None
     }
-    if method == "initialize" || method == "ping" || method == "logging/setLevel" {
+    if method == "initialize"
+        || method == "ping"
+        || method == "logging/setLevel"
+        || method == "resources/subscribe"
+        || method == "resources/unsubscribe"
+    {
         push_immediate_error(mut s, id, jsonrpc.RpcError.method_not_found_name(method))
         return .None
     }
@@ -1148,19 +1188,23 @@ priv fn encode_capabilities_into(
     let need_comma = false
     if caps.tools {
         out.push_str("\"tools\":")
-        push_list_changed_cap(mut out, config.tool_changes, era)
+        let lc = advertise_list_changed(config.tool_changes, era, config.modern_subscriptions)
+        push_list_changed_cap(mut out, lc, false)
         need_comma = true
     }
     if caps.resources {
         if need_comma { out.push_byte(',') }
         out.push_str("\"resources\":")
-        push_list_changed_cap(mut out, config.resource_changes, era)
+        let lc = advertise_list_changed(config.resource_changes, era, config.modern_subscriptions)
+        let sub = era is .Modern && config.resource_subscriptions
+        push_list_changed_cap(mut out, lc, sub)
         need_comma = true
     }
     if caps.prompts {
         if need_comma { out.push_byte(',') }
         out.push_str("\"prompts\":")
-        push_list_changed_cap(mut out, config.prompt_changes, era)
+        let lc = advertise_list_changed(config.prompt_changes, era, config.modern_subscriptions)
+        push_list_changed_cap(mut out, lc, false)
         need_comma = true
     }
     if caps.logging {
@@ -1189,10 +1233,20 @@ priv fn encode_initialize_result_into(s: Session, version: Version, mut out: std
     out.push_byte('}')
 }
 
-priv fn push_list_changed_cap(mut out: std.bytes.Bytes, policy: ChangePolicy, era: Version.Era) {
-    match (era, policy) {
-        (.Handshake, .Notify) => out.push_str("{\"listChanged\":true}"),
-        _ => out.push_str("{}"),
+priv fn advertise_list_changed(
+    policy: ChangePolicy,
+    era: Version.Era,
+    modern_subscriptions: bool,
+) -> bool {
+    policy is .Notify && (era is .Handshake || modern_subscriptions)
+}
+
+priv fn push_list_changed_cap(mut out: std.bytes.Bytes, list_changed: bool, subscribe: bool) {
+    match (subscribe, list_changed) {
+        (true, true) => out.push_str("{\"subscribe\":true,\"listChanged\":true}"),
+        (true, false) => out.push_str("{\"subscribe\":true}"),
+        (false, true) => out.push_str("{\"listChanged\":true}"),
+        (false, false) => out.push_str("{}"),
     }
 }
 
@@ -1360,10 +1414,21 @@ priv fn handle_tools_call(
         }
         .None => "{}",
     }
+    let input: Option<InputContinuation> = if version.era() is .Modern {
+        match parse_continuation_from_doc(doc.root(), InputLimits {}) {
+            .Ok(cont) => cont,
+            .Err(msg) => {
+                push_invalid_params(mut s, id, msg)
+                return .None
+            }
+        }
+    } else {
+        .None
+    }
     let .Some(call_id) = register_pending(mut s, move id, .CallTool, version, meta) else {
         return .None
     }
-    .Some(.CallTool(Tool.Call { id: call_id, name, arguments_raw, meta }))
+    .Some(.CallTool(Tool.Call { id: call_id, name, arguments_raw, meta, input }))
 }
 
 priv fn handle_resources_read(
@@ -1382,10 +1447,22 @@ priv fn handle_resources_read(
         push_immediate_error(mut s, id, err)
         return .None
     }
+    let input: Option<InputContinuation> = if version.era() is .Modern {
+        let .Some(doc) = params_doc else { return .None }
+        match parse_continuation_from_doc(doc.root(), InputLimits {}) {
+            .Ok(cont) => cont,
+            .Err(msg) => {
+                push_invalid_params(mut s, id, msg)
+                return .None
+            }
+        }
+    } else {
+        .None
+    }
     let .Some(call_id) = register_pending(mut s, move id, .ReadResource, version, meta) else {
         return .None
     }
-    .Some(.ReadResource(Resource.Read { id: call_id, uri, meta }))
+    .Some(.ReadResource(Resource.Read { id: call_id, uri, meta, input }))
 }
 
 priv fn handle_prompts_get(
@@ -1429,10 +1506,21 @@ priv fn handle_prompts_get(
             }
         }
     }
+    let input: Option<InputContinuation> = if version.era() is .Modern {
+        match parse_continuation_from_doc(doc.root(), InputLimits {}) {
+            .Ok(cont) => cont,
+            .Err(msg) => {
+                push_invalid_params(mut s, id, msg)
+                return .None
+            }
+        }
+    } else {
+        .None
+    }
     let .Some(call_id) = register_pending(mut s, move id, .GetPrompt, version, meta) else {
         return .None
     }
-    .Some(.GetPrompt(Prompt.Get { id: call_id, name, arguments, meta }))
+    .Some(.GetPrompt(Prompt.Get { id: call_id, name, arguments, meta, input }))
 }
 
 priv fn handle_set_log_level(

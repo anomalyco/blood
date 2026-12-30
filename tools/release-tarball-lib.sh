@@ -86,9 +86,8 @@ rt_args() {
 
     pkg=apps/$app/package.blood
     [ -f "$pkg" ] || die "no such app: $pkg (apps/<app>/package.blood is the app's manifest)"
-    for _rt_req in tools/build-bdev.sh apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood; do
-        [ -f "$_rt_req" ] || die "$_rt_req is missing"
-    done
+    [ -f tools/build-bdev.sh ] || die "tools/build-bdev.sh is missing"
+    sh tools/build-bdev.sh --check "$root" || die "bdev workspace member check failed"
     [ -f tools/release-readme.sh ] || die "tools/release-readme.sh is missing"
     # Render one README up front, so a bad channel or registry row fails before any build does;
     # tools/release-readme.sh owns those rules and names the fault on stderr.

@@ -38,11 +38,11 @@ priv fn codec_raw_cap(codec: CompressionCodec, page_cap: u64) -> u64 {
         .Uncompressed => page_cap,
         .Snappy => if page_cap <= 32 { 1 } else { std.num.max(1, ((page_cap - 32) * 6) / 7) },
         .Gzip => {
-            let overhead: u64 = (page_cap / 65_535 + 1) * 5 + 128
+            let overhead: u64 = std.compress.deflate.stored_block_count(page_cap) * 5 + 128
             if page_cap <= overhead { 1 } else { page_cap - overhead }
         },
         .Zstd => {
-            let overhead: u64 = (page_cap / 131_072 + 1) * 3 + 128
+            let overhead: u64 = (page_cap / std.compress.zstd.BLOCK_MAX + 1) * 3 + 128
             if page_cap <= overhead { 1 } else { page_cap - overhead }
         },
         .Lzo | .Brotli | .Lz4 | .Lz4Raw => page_cap,
@@ -50,9 +50,12 @@ priv fn codec_raw_cap(codec: CompressionCodec, page_cap: u64) -> u64 {
 }
 
 /// Compress `src` into `comp_out` (cleared first) using `codec` and lazily initialized scratch.
+/// For `.Gzip`, falls back once to level-0 stored blocks if level-6 output exceeds `page_cap`
+/// while the exact stored-block encoding fits.
 priv fn compress_page_into(
     codec: CompressionCodec,
     src: [u8],
+    page_cap: u64,
     mut snappy_slot: Option<snappy.CompressScratch>,
     mut deflate_slot: Option<std.compress.deflate.CompressScratch>,
     mut zstd_slot: Option<std.compress.zstd.CompressScratch>,
@@ -90,6 +93,16 @@ priv fn compress_page_into(
             }
             defer { deflate_slot = .Some(move sc) }
             let _ = std.compress.gzip.compress_with_scratch_into(src, mut sc, mut comp_out)
+            if comp_out.len() > page_cap {
+                let stored_len: u64 = std.u64.saturating_add(
+                    src.len(),
+                    std.u64.saturating_add(std.compress.deflate.stored_block_count(src.len()) * 5, 18),
+                )
+                if stored_len <= page_cap {
+                    comp_out.clear()
+                    let _ = std.compress.gzip.compress_level_with_scratch_into(src, 0u8, mut sc, mut comp_out)
+                }
+            }
         },
         .Zstd => {
             let taken = std.mem.replace<Option<std.compress.zstd.CompressScratch>>(mut zstd_slot, .None)
@@ -127,7 +140,7 @@ priv fn emit_page(
     }
     let use_comp: bool = codec != .Uncompressed
     if use_comp {
-        compress_page_into(codec, raw_payload, mut snappy_slot, mut deflate_slot, mut zstd_slot, mut comp_page)?
+        compress_page_into(codec, raw_payload, page_cap, mut snappy_slot, mut deflate_slot, mut zstd_slot, mut comp_page)?
     }
     let body: [u8] = if use_comp { comp_page.view_of() } else { raw_payload }
     let comp_len: u64 = body.len()
@@ -170,15 +183,6 @@ priv fn def_level_budget(nullable: bool, rows: u64) -> u64 {
 @inline
 priv fn dict_values_budget(non_null: u64, bit_width: u8) -> u64 {
     if non_null == 0 { 0 } else { 1 + rle_hybrid_bound(non_null, bit_width) }
-}
-
-priv fn count_non_null(valid: Option<Vec<bool>>, start: u64, end: u64) -> u64 {
-    if valid is .None { return end - start }
-    let nn: u64 = 0
-    for i in start..end {
-        if row_is_valid(valid, i) { nn += 1 }
-    }
-    nn
 }
 
 /// Choose `(page_end, non_null)` for the next data page starting at `start` (`start < num_rows`).
@@ -386,59 +390,53 @@ priv fn write_column_chunk(
     let code_pos: u64 = 0
     while row < num_rows {
         let (page_end, page_nn) = next_page_end(col, field.nullable, fixed_len, dict_bw, row, num_rows, target_bytes)
-        loop {
-            sc.raw_page.clear()
-            if field.nullable {
-                encode_def_levels_v1(col.valid, row, page_end, mut sc.def_buf, mut sc.raw_page)?
-            }
-            let page_enc: Encoding = match dict_bw {
-                .Some(bw) if page_nn > 0 => {
-                    sc.raw_page.push_byte(bw)
-                    encode_rle_hybrid_u32(sc.codes[code_pos..code_pos + page_nn], bw, mut sc.raw_page)
-                    .RleDictionary
-                },
-                .Some(_) => .Plain,
-                .None => {
-                    encode_plain_values(col, fixed_len, row, page_end, page_cap, mut sc.raw_page)?
-                    .Plain
-                },
-            }
-            let is_whole: bool = row == 0 && page_end == num_rows
-            let sub_stats: Option<Statistics> = if options.statistics && !is_whole {
-                .Some(compute_column_stats(field.column_type, col, row, page_end, options.max_statistics_bytes))
-            } else {
-                .None
-            }
-            let emitted = emit_page(
-                sc.raw_page,
-                .DataV1 { num_values: page_end - row, encoding: page_enc },
-                if is_whole { chunk_stats } else { sub_stats },
-                codec,
-                options.page_crc,
-                page_cap,
-                mut sc.comp_page,
-                mut sc.header_buf,
-                mut sc.snappy,
-                mut sc.deflate,
-                mut sc.zstd,
-                mut out,
-            )?
-            if emitted is .Some((pu, pc)) {
-                push_unique_encoding(mut encodings, page_enc)
-                total_uncomp = checked_add_u64(total_uncomp, pu)?
-                total_comp = checked_add_u64(total_comp, pc)?
-                file_offset = checked_add_u64(file_offset, pc)?
-                row = page_end
-                code_pos += page_nn
-                break
-            }
-            // Codec expanded a multi-row page past page_cap: halve and retry.
-            if page_end - row <= 1 {
-                fail .SizeLimit
-            }
-            page_end = row + (page_end - row) / 2
-            page_nn = count_non_null(col.valid, row, page_end)
+        sc.raw_page.clear()
+        if field.nullable {
+            encode_def_levels_v1(col.valid, row, page_end, mut sc.def_buf, mut sc.raw_page)?
         }
+        let page_enc: Encoding = match dict_bw {
+            .Some(bw) if page_nn > 0 => {
+                sc.raw_page.push_byte(bw)
+                encode_rle_hybrid_u32(sc.codes[code_pos..code_pos + page_nn], bw, mut sc.raw_page)
+                .RleDictionary
+            },
+            .Some(_) => .Plain,
+            .None => {
+                encode_plain_values(col, fixed_len, row, page_end, page_cap, mut sc.raw_page)?
+                .Plain
+            },
+        }
+        let is_whole: bool = row == 0 && page_end == num_rows
+        let sub_stats: Option<Statistics> = if options.statistics && !is_whole {
+            .Some(compute_column_stats(field.column_type, col, row, page_end, options.max_statistics_bytes))
+        } else {
+            .None
+        }
+        // `codec_raw_cap` (plus the `.Gzip` level-0 fallback) guarantees every multi-row page fits
+        // within `page_cap` (except tiny test-only caps where `target_bytes` clamps to 1 and
+        // splitting a 1-byte required-Boolean page still leaves 1 raw byte), so `.None` fails.
+        let .Some((pu, pc)) = emit_page(
+            sc.raw_page,
+            .DataV1 { num_values: page_end - row, encoding: page_enc },
+            if is_whole { chunk_stats } else { sub_stats },
+            codec,
+            options.page_crc,
+            page_cap,
+            mut sc.comp_page,
+            mut sc.header_buf,
+            mut sc.snappy,
+            mut sc.deflate,
+            mut sc.zstd,
+            mut out,
+        )? else {
+            fail .SizeLimit
+        }
+        push_unique_encoding(mut encodings, page_enc)
+        total_uncomp = checked_add_u64(total_uncomp, pu)?
+        total_comp = checked_add_u64(total_comp, pc)?
+        file_offset = checked_add_u64(file_offset, pc)?
+        row = page_end
+        code_pos += page_nn
     }
 
     let cm = ColumnMetaData {

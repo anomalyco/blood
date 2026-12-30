@@ -35,7 +35,7 @@ Cues that accept external audio (`Track.mix_buffer`, `Track.grains`,
 - `sampler.blood` — pure-buffer `Track.sample` and `Track.sample_hit` one-shot playback
   (via `audio.sinc_stereo_bandlimited` and `audio.Buffer.onset_ns`, zero `Fs`).
 - `grains.blood` — `GrainScan` and `Track.grains` (4-overlap Hann granular scanner over
-  `audio.sinc8_stereo`).
+  `audio.sinc_stereo_bandlimited` when `|step| > 1.0` and `audio.sinc8_stereo` otherwise).
 - `velvet.blood` — `VelvetCue`, `add_bronze_gong`, and `add_velvet_swell` (bowed bass drone,
   sub-drop, and detuned bronze tam-tam).
 - `foley.blood` — `FoleyLevel` (`Hero`, `Accent`, `Tactile`, `Shimmer`, `Bed`) calibrated gain

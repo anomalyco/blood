@@ -1,0 +1,286 @@
+/// Sans-I/O server helpers over `mcp.Session` and a bounded in-memory `Store` for MCP Tasks.
+namespace mcp.tasks
+
+/// Builds the `-32021` `Missing required client capability` JSON-RPC error carrying
+/// `data.requiredCapabilities.extensions["io.modelcontextprotocol/tasks"] = {}`.
+pub fn missing_capability_error(
+    message: str = "Missing required client capability",
+) -> jsonrpc.RpcError {
+    let data = r#"{"requiredCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}}"#
+    jsonrpc.RpcError {
+        code: ERROR_MISSING_CLIENT_CAPABILITY,
+        message: message.clone(),
+        data: .Some(data),
+    }
+}
+
+/// Builds a `-32602` JSON-RPC error for an unknown `taskId` without echoing the ID.
+pub fn task_not_found_error() -> jsonrpc.RpcError {
+    jsonrpc.RpcError.invalid_params("Task not found")
+}
+
+/// Builds a `-32602` JSON-RPC error for an expired `taskId` without echoing the ID.
+pub fn task_expired_error() -> jsonrpc.RpcError {
+    jsonrpc.RpcError.invalid_params("Task has expired")
+}
+
+/// Parses a forwarded `mcp.RawRequest` into a `ServerRequest` when its method starts with
+/// `"tasks/"`.
+///
+/// Returns `.None` for non-`tasks/*` methods so callers can chain multiple extension parsers.
+/// Unknown `tasks/*` methods (such as the removed `2025-11-25` `tasks/list` or `tasks/result`) and
+/// non-modern (handshake-era or missing `protocol_version`) requests fail with `-32601`. Known
+/// modern requests require `io.modelcontextprotocol/tasks` in `req.meta.client_capabilities` and
+/// fail with `-32021` otherwise.
+pub fn parse_request(req: mcp.RawRequest) -> Option<ServerRequest> fails { jsonrpc.RpcError } {
+    if !req.method.starts_with("tasks/") {
+        return .None
+    }
+    let is_get = req.method == METHOD_GET
+    let is_update = req.method == METHOD_UPDATE
+    let is_cancel = req.method == METHOD_CANCEL
+    if !is_get && !is_update && !is_cancel {
+        fail jsonrpc.RpcError.method_not_found()
+    }
+    let is_modern = match req.meta.protocol_version {
+        .Some(v) => v.era() is .Modern,
+        .None => false,
+    }
+    if !is_modern {
+        fail jsonrpc.RpcError.method_not_found()
+    }
+    if !client_supports(req.meta.client_capabilities) {
+        fail missing_capability_error()
+    }
+    let .Some(params_obj) = req.params else {
+        fail jsonrpc.RpcError.invalid_params("missing required params object")
+    }
+    let .Ok(doc) = try std.json.Doc.parse_with(params_obj.as_str(), strict_parse_options()) else {
+        fail jsonrpc.RpcError.invalid_params("invalid params JSON")
+    }
+    let root = doc.root()
+    let .Some(id_node) = root.get("taskId") else {
+        fail jsonrpc.RpcError.invalid_params("missing required 'taskId'")
+    }
+    let .Some(task_id) = id_node.as_str() else {
+        fail jsonrpc.RpcError.invalid_params("'taskId' must be a string")
+    }
+    if task_id.is_empty() {
+        fail jsonrpc.RpcError.invalid_params("'taskId' must not be empty")
+    }
+    if task_id.len() > MAX_TASK_ID_BYTES {
+        fail jsonrpc.RpcError.invalid_params("'taskId' exceeds maximum length")
+    }
+    if is_get {
+        return .Some(.Get { id: req.id, task_id })
+    }
+    if is_cancel {
+        return .Some(.Cancel { id: req.id, task_id })
+    }
+    let .Some(resp_node) = root.get("inputResponses") else {
+        fail jsonrpc.RpcError.invalid_params("missing required 'inputResponses'")
+    }
+    let .Ok(input_responses) = try node_to_object(resp_node, "inputResponses") else {
+        fail jsonrpc.RpcError.invalid_params("'inputResponses' must be an object")
+    }
+    .Some(.Update {
+        id: req.id,
+        params: UpdateParams { task_id, input_responses },
+    })
+}
+
+/// Encodes a flat `CreateTaskResult` body (including `"resultType":"task"`) alongside its
+/// `result_type` discriminator (`"task"`).
+///
+/// The returned tuple fits `mcp.Session.reply_raw(id, body, result_type)` (which strips and
+/// re-writes `resultType` on `2026-07-28`) as well as standalone JSON-RPC response framing.
+pub fn encode_task_created(task: Task) -> (mcp.JsonObject, str) fails { Error } {
+    let body = encode_create_task(task)?
+    (body, RESULT_TYPE_TASK.clone())
+}
+
+/// Replies to a pending `tasks/get` `Event.Request` with `task` and `resultType: "complete"`.
+pub fn reply_task(
+    mut session: mcp.Session,
+    id: mcp.CallId,
+    task: DetailedTask,
+) -> mcp.ReplyStatus fails { Error } {
+    let body = encode_detailed_task(task)?
+    session.reply_raw(id, move body, RESULT_TYPE_COMPLETE)
+}
+
+/// Replies to a pending `tasks/update` or `tasks/cancel` `Event.Request` with an empty
+/// `{"resultType":"complete"}` acknowledgement.
+pub fn reply_ack(mut session: mcp.Session, id: mcp.CallId) -> mcp.ReplyStatus fails { Error } {
+    let body = parse_json_object("{}")?
+    session.reply_raw(id, move body, RESULT_TYPE_COMPLETE)
+}
+
+/// Queues a `notifications/tasks` notification carrying `task` on an active
+/// `subscriptions/listen` `call`, tagged with `_meta["io.modelcontextprotocol/subscriptionId"]`.
+pub fn notify_status(
+    mut session: mcp.Session,
+    call: mcp.CallId,
+    task: DetailedTask,
+) -> bool fails { Error } {
+    let body = encode_detailed_task(task)?
+    session.notify_subscription(call, NOTIFICATION_TASKS, .Some(move body))
+}
+
+/// Configuration for the bounded in-memory `Store`.
+@derive(Copy, Eq, Show)
+pub struct Store.Config {
+    /// Maximum number of retained tasks. Must be greater than 0.
+    pub max_tasks: u64 = 1_024
+    /// Maximum accepted `task_id` length in bytes. Must be greater than 0.
+    pub max_task_id_bytes: u64 = 1_024
+}
+
+priv struct StoreEntry {
+    priv task: DetailedTask
+    priv created_ns: u64
+}
+
+/// Bounded, sans-I/O in-memory task store backed by `std.BTreeMap`.
+///
+/// Callers supply unguessable `task_id` values (for example from a CSPRNG) and monotonic `now_ns`
+/// timestamps so `mcp.tasks` needs neither `Clock` nor `Random` capabilities.
+pub struct Store {
+    priv max_tasks: u64
+    priv max_task_id_bytes: u64
+    priv entries: std.BTreeMap<str, StoreEntry>
+}
+
+/// Creates a new `Store` with `config`. Fails with `Error.Kind.InvalidConfig` if `max_tasks == 0`
+/// or `max_task_id_bytes == 0`.
+pub fn Store.new(config: Store.Config = Store.Config {}) -> Store fails { Error } {
+    if config.max_tasks == 0 {
+        fail invalid_config("max_tasks must be greater than 0")
+    }
+    if config.max_task_id_bytes == 0 {
+        fail invalid_config("max_task_id_bytes must be greater than 0")
+    }
+    Store {
+        max_tasks: config.max_tasks,
+        max_task_id_bytes: config.max_task_id_bytes,
+        entries: std.BTreeMap.new(),
+    }
+}
+
+/// Returns the number of entries currently stored (including any not-yet-evicted expired entries).
+pub fn Store.len(s: Store) -> u64 {
+    s.entries.len()
+}
+
+priv fn entry_expired(entry: StoreEntry, now_ns: u64) -> bool {
+    let .Some(ttl_ms) = entry.task.ttl_ms else { return false }
+    if now_ns < entry.created_ns { return false }
+    (now_ns - entry.created_ns) / NS_PER_MS >= ttl_ms
+}
+
+/// Evicts all tasks whose `ttl_ms` from creation has elapsed at `now_ns`, returning the count
+/// removed.
+pub fn Store.evict_expired(mut s: Store, now_ns: u64) -> u64 {
+    let keys = s.entries.keys_cloned()
+    let removed: u64 = 0
+    for i in 0..keys.len() {
+        let id = keys[i].clone()
+        let expired = match s.entries.get_view(id) {
+            .Some(entry) => entry_expired(entry, now_ns),
+            .None => false,
+        }
+        if expired {
+            let _ = s.entries.remove(id)
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// Inserts a new `task` created at `now_ns`.
+///
+/// Evicts an expired entry with the same `task_id` (and all expired entries when at capacity).
+/// Fails with `InvalidConfig` for invalid fields or a duplicate live `task_id`, and with
+/// `LimitExceeded` when `max_tasks` live entries are already stored.
+pub fn Store.insert(mut s: Store, move task: DetailedTask, now_ns: u64) fails { Error } {
+    validate_task_fields(
+        task.task_id,
+        task.created_at,
+        task.last_updated_at,
+        task.ttl_ms,
+        task.poll_interval_ms,
+        s.max_task_id_bytes,
+    )?
+    let id = task.task_id.clone()
+    let existing_live = match s.entries.get_view(id) {
+        .Some(entry) => !entry_expired(entry, now_ns),
+        .None => false,
+    }
+    if existing_live {
+        fail invalid_config("duplicate taskId")
+    }
+    let _ = s.entries.remove(id)
+    if s.entries.len() >= s.max_tasks {
+        let _ = s.evict_expired(now_ns)
+    }
+    if s.entries.len() >= s.max_tasks {
+        fail Error {
+            kind: .LimitExceeded,
+            message: "task store reached max_tasks (${s.max_tasks})",
+        }
+    }
+    s.entries.insert(id, StoreEntry { task, created_ns: now_ns })
+}
+
+/// Looks up `task_id` at `now_ns`, lazily evicting it and returning `.None` if its TTL elapsed.
+pub fn Store.get(mut s: Store, task_id: str, now_ns: u64) -> Option<DetailedTask> {
+    let .Some(entry) = s.entries.remove(task_id) else { return .None }
+    if entry_expired(entry, now_ns) {
+        return .None
+    }
+    let snapshot = entry.task.clone()
+    s.entries.insert(task_id.clone(), move entry)
+    .Some(snapshot)
+}
+
+/// Replaces an existing live task with `next`, enforcing `Status.can_transition` and preserving
+/// the original creation timestamp used for `ttl_ms` eviction.
+///
+/// Fails with `NotFound` if missing or expired at `now_ns`, and with `InvalidTransition` (leaving
+/// the stored task unchanged) when transitioning out of a terminal status.
+pub fn Store.transition(mut s: Store, move next: DetailedTask, now_ns: u64) fails { Error } {
+    validate_task_fields(
+        next.task_id,
+        next.created_at,
+        next.last_updated_at,
+        next.ttl_ms,
+        next.poll_interval_ms,
+        s.max_task_id_bytes,
+    )?
+    let id = next.task_id.clone()
+    let .Some(entry) = s.entries.remove(id) else {
+        fail Error { kind: .NotFound, message: "Task not found" }
+    }
+    if entry_expired(entry, now_ns) {
+        fail Error { kind: .NotFound, message: "Task has expired" }
+    }
+    let from = entry.task.status()
+    let to = next.status()
+    if !Status.can_transition(from, to) {
+        s.entries.insert(id, move entry)
+        fail Error {
+            kind: .InvalidTransition,
+            message: "cannot transition task from ${from.to_str()} to ${to.to_str()}",
+        }
+    }
+    let created_ns = entry.created_ns
+    s.entries.insert(id, StoreEntry { task: next, created_ns })
+}
+
+/// Removes `task_id` from the store, returning its last stored `DetailedTask` if present.
+pub fn Store.remove(mut s: Store, task_id: str) -> Option<DetailedTask> {
+    match s.entries.remove(task_id) {
+        .Some(entry) => .Some(entry.task),
+        .None => .None,
+    }
+}

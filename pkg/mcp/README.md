@@ -16,8 +16,9 @@ mutable local state, and `std.mem.Arena`.
     carries `params._meta["io.modelcontextprotocol/protocolVersion"]` and required
     `params._meta["io.modelcontextprotocol/clientCapabilities"]` (plus optional `clientInfo` and
     `logLevel`, surfaced on `RequestMetadata` alongside `client_capabilities` and verbatim compact
-    `raw`). Discovery uses `server/discover`; removed methods
-    (`initialize`, `ping`, `logging/setLevel`) return `-32601`. Unknown or handshake-era versions
+    `raw`). Discovery uses `server/discover`; removed methods (`initialize`, `ping`,
+    `logging/setLevel`, `resources/subscribe`, `resources/unsubscribe`) return `-32601`. Unknown or
+    handshake-era versions
     sent in `_meta` return `ERROR_UNSUPPORTED_PROTOCOL_VERSION` (`-32022`) with
     `data: {"supported":[...],"requested":"..."}` (supported modern-era versions, newest to oldest;
     `server/discover`'s `supportedVersions` lists the same modern-era versions).
@@ -59,10 +60,39 @@ mutable local state, and `std.mem.Arena`.
   `Session.log`, per-request `Session.log_call` (emits `Outbound.Kind.CallNotification(call)`;
   modern calls require `_meta["io.modelcontextprotocol/logLevel"]` and are suppressed when absent),
   automatic `*/list_changed` on `Session.set_catalog`, and manual
-  `Session.notify_list_changed(ListKind)` for dynamic lists. `server/discover` omits `listChanged`
-  in `2026-07-28` until `subscriptions/listen` is implemented.
-- **Out of scope for `2026-07-28`:** `subscriptions/listen`, `input_required` multi-round-trip
-  results, and `io.modelcontextprotocol/tasks`.
+  `Session.notify_list_changed(ListKind)` for dynamic lists.
+- **Subscriptions (`2026-07-28` `subscriptions/listen`):** opt-in, sans-I/O helpers layered on
+  `UnhandledRequestPolicy.Forward` + `Event.Request`: `parse_listen_request`, `SubscriptionFilter`
+  (typed `toolsListChanged`, `promptsListChanged`, `resourcesListChanged`, `resourceSubscriptions`,
+  plus open `extra` JSON object fields for extensions such as `taskIds`),
+  `Session.ack_subscription`,
+  `Session.notify_subscription`, `Session.notify_subscription_list_changed`,
+  `Session.notify_subscription_resource_updated`, `Session.close_subscription` (graceful closure
+  with `resultType: "complete"` and `_meta["io.modelcontextprotocol/subscriptionId"]`), and
+  `extract_subscription_id`. `pkg/mcp/client` adds `Client.listen_subscriptions`,
+  `decode_subscription_ack`, `decode_subscription_result`, `decode_resource_updated`, and
+  `subscription_id_matches_call`. `server/discover` omits `listChanged` and `resources.subscribe`
+  on `2026-07-28` by default; set `Session.Config.modern_subscriptions = true` (to advertise
+  `listChanged: true` for `.Notify` domains) and `Session.Config.resource_subscriptions = true`
+  (to advertise `resources.subscribe: true`) when handling forwarded `subscriptions/listen`
+  requests.
+- **Multi-round-trip requests (`input_required`, SEP-2322):** `2026-07-28` `tools/call`,
+  `prompts/get`, and `resources/read` support single-shot `input_required` replies via
+  `encode_input_required` and `Session.reply_input_required` (delegating to `Session.reply_raw`),
+  with typed form and URL `elicitation/create` (`InputRequest.ElicitForm`, `InputRequest.ElicitUrl`)
+  plus open `InputRequest.Other` / `InputResponse.Other` for other methods. `Session` forwards
+  top-level `params.inputResponses` and opaque `params.requestState` on `Tool.Call.input`,
+  `Resource.Read.input`, and `Prompt.Get.input` (rejecting non-object `inputResponses` and
+  non-string `requestState` with `-32602`). `elicitation_support`, `elicitation_capability`, and
+  `missing_client_capability` (`ERROR_MISSING_CLIENT_CAPABILITY`, `-32021`) cover capability
+  checks. There is no hidden retry loop (callers drive each round with a fresh request ID so human
+  wait is never charged to network timers) and no runtime JSON Schema validator (`requestedSchema`
+  is checked only for top-level `"type": "object"` and an object `"properties"` field). URL-mode
+  targets allow `https://` or loopback `http://` only, rejecting userinfo, spaces, and control
+  characters; `requestState` is bounded by `InputLimits` and never echoed in error messages.
+- **Extensions in sibling packages:** `io.modelcontextprotocol/tasks` (`pkg/mcp/tasks`),
+  `io.modelcontextprotocol/events` (`pkg/mcp/events`), and `io.modelcontextprotocol/skills`
+  (`pkg/mcp/skills`).
 - **Framing & safety:** `id: null` and JSON-RPC batches are rejected with `-32600` (malformed
   batches such as `[1, bad` return `-32700`). Invalid UTF-8 and lone UTF-16 surrogates return
   `-32700`. Error responses with an unreadable `id` omit `"id"` once `2025-11-25` is negotiated or

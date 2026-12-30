@@ -28,10 +28,10 @@ Scenario 10 reads process CPU ticks from `/proc/self/stat` (Linux) to stay zero-
 
 ## Build and verify
 
-From a checkout with `blood` on `PATH` (outside the root `workspace.blood`):
+From a checkout with `blood` and `blood-dev` on `PATH` (outside the root `workspace.blood`):
 
 ```sh
-examples/easyracer/build.sh /tmp/easyracer
+blood-dev build-example easyracer -o /tmp/easyracer
 docker run --rm -d --name easyracer-srv --ulimit nofile=65536:65536 -p 8080:8080 -e EASYRACER_SEED=demo ghcr.io/jamesward/easyracer
 ready=0
 for _ in $(seq 1 100); do
