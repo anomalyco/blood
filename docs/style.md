@@ -211,7 +211,7 @@ Keep raw arg bytes for path commands ([`apps/btoml/main.blood`](../apps/btoml/ma
 
 ## 7. Linting and enforcement
 
-`RULE_META` ([`compiler/lint/types.blood`](../compiler/lint/types.blood)) owns codes, tiers, and severities (never copy tables in Markdown); [`ask.blood`](../compiler/lint/ask.blood) caches per-def checks. Warnings gate; advice guides review. No formatting/size lints except `too_many_params` (target; `compiler/print/` owns formatting).
+`RULE_META` ([`compiler/lint/types.blood`](../compiler/lint/types.blood)) owns codes, tiers, and severities (never copy tables in Markdown); [`ask.blood`](../compiler/lint/ask.blood) caches per-def checks. Warnings gate; advice guides review. No formatting/size lints except `too_many_params` (`compiler/print/` owns formatting).
 
 - **Config:** manifest-root `blood-lint.json` takes `{"lexicon": true}` (naming rules in [`std_naming.blood`](../compiler/lint/std_naming.blood), non-test paths outside `blood`/`blood.*`), `{"blood_repo": true}` (Blood-repo path rules, `multi_letter_generic` on `std/`, and `unwired_export` folder skips), `{"cache_keys": true}` (compiler cache keys), `{"affine": ["<decl>"]}` (skip `unmarked_copy`), and `{"allow": ["<rule>"]}`.
 - **Autofix:** `blood lint --fix` edits only named targets (`FILE|DIR|PKG`; whole tree if bare), validated in memory, leaving unrelated dirty files alone. Rewrites stay explicit (`blood lint --fix`; `blood rewrite (--to VERSION | --pass NAME | RULES.blood)`, Linux/macOS), never silent.
