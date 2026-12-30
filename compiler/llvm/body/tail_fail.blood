@@ -7,12 +7,32 @@
 /// return straight to the caller instead of materializing the callee's enum and re-wrapping it.
 /// The direct call returns through `%__sret` for `RetAbi.Sret`, or yields `%callw_`/`%callb_`
 /// directly for `RetAbi.Coerced`/`Scalar`, so LLVM can keep the call as a tail jump (`jmp callee`).
+/// When a `RetAbi.Sret` call's `Ok` arm (variant 0) is transparent but an error arm runs cleanup
+/// (such as `errdefer` or `catch`), partial `sret` forwarding still directs the call into
+/// `%__sret`, keeps the tag `switch`, emits `ret void` on each transparent arm, and lets kept arms
+/// extract their payload into storage disjoint from `%__sret` before anything else runs.
 namespace compiler;
 
 priv struct TailFailPlan {
     active: bool = false,
     tail_blocks: Vec<bool> = Vec.new(),
     skip_blocks: Vec<bool> = Vec.new(),
+    /// Transparent switch arms of a partial `sret`-forwarded call: keep their `bb_<id>:` label,
+    /// run `push_return` (`cleanup_slots` + `ret void`), and skip their unwrap/re-wrap body.
+    ret_blocks: Vec<bool> = Vec.new(),
+    /// Call-result registers (`ScratchAlloca`) redirected to `RegHome.DestSret` (`%__sret`) for
+    /// partial `sret` forwarding; their unused `%areg_<r>` entry allocas get no lifetime marks.
+    sret_regs: Vec<u32> = Vec.new(),
+}
+
+/// Per-function register-use summary computed lazily (at most once per function) when a partial
+/// `sret`-forwarding candidate appears.
+priv struct TailFailPlan.SretScan {
+    priv eligible: bool = false,
+    priv defs: Vec<u32> = Vec.new(),
+    priv reads: Vec<u32> = Vec.new(),
+    priv kills: Vec<u32> = Vec.new(),
+    priv has_field_child: Vec<bool> = Vec.new(),
 }
 
 @derive(Copy)
@@ -197,7 +217,7 @@ priv fn TailFailPlan.Context.match_load_ret(
 /// Match one switch arm `ab` (already verified single-predecessor from `b`) for `variant`.
 priv fn TailFailPlan.Context.match_arm(
     ctx: TailFailPlan.Context, mut abi: AbiMemo, b: u64, ab: u64, ce: u32, r_call: u32, variant: u64,
-    tail_blocks: Vec<bool>, skip_blocks: Vec<bool>,
+    tail_blocks: Vec<bool>, skip_blocks: Vec<bool>, ret_blocks: Vec<bool>,
 ) -> TailFailPlan.ArmMatch {
     if ctx.blocked_skip[ab] || ctx.c.ownership.blocks[ab].dead_on_entry.len() != 0 { return .Reject }
     let abl = ctx.c.f.blocks[ab]
@@ -221,7 +241,7 @@ priv fn TailFailPlan.Context.match_arm(
         let .Some((slot, kind)) = ctx.match_store(mut abi, ab, j1, variant, r_val) else { return .Reject }
         if ctx.skip_drops(mut abi, ab, j1 + 1, .Live(slot)) != n { return .Reject }
         let .Some(jb) = tf_block_idx(ctx.c.f, target) else { return .Reject }
-        if jb == 0 || jb == b || jb == ab || tail_blocks[jb] || skip_blocks[jb] || ctx.blocked_skip[jb] { return .Reject }
+        if jb == 0 || jb == b || jb == ab || tail_blocks[jb] || skip_blocks[jb] || ret_blocks[jb] || ctx.blocked_skip[jb] { return .Reject }
         let jbl = ctx.c.f.blocks[jb]
         let jn = jbl.insts.len()
         if jn < 2 || !(jbl.term is .Return) || ctx.c.ownership.blocks[jb].dead_on_entry.len() != 0 { return .Reject }
@@ -298,6 +318,162 @@ priv fn tf_only_reg(dead_uses: Vec<u32>, reg: u32) -> bool {
     true
 }
 
+priv fn tf_count_reg(regs: Vec<u32>, reg: u32) -> u64 {
+    let n: u64 = 0
+    for r in regs { if r == reg { n += 1 } }
+    n
+}
+
+priv fn tf_bump(mut counts: Vec<u32>, reg: u32) {
+    let ru = reg.to_u64()
+    if ru < counts.len() && counts[ru] < std.u32.MAX {
+        counts[ru] += 1
+    }
+}
+
+/// Walk H6 `DestField` parents to the backing root register, failing closed on out-of-range
+/// parents or chains of 64 or more hops.
+priv fn tf_home_root(frame: ValueFrame, reg: u32) -> Option<u32> {
+    let cur = reg
+    let nr = frame.homes.len()
+    for _ in 0..64 {
+        let cu = cur.to_u64()
+        if cu >= nr { return .None }
+        match frame.homes[cu] {
+            .DestField { parent, .. } => cur = parent
+            _ => return .Some(cur)
+        }
+    }
+    .None
+}
+
+priv fn tf_home_may_touch_sret(frame: ValueFrame, reg: u32) -> bool {
+    let .Some(root) = tf_home_root(frame, reg) else { return true }
+    frame.homes[root.to_u64()] is .DestSret
+}
+
+/// Whether `reg`'s cell is guaranteed disjoint from `%__sret` (and from `r_call`, which is about
+/// to be redirected to `%__sret`). Rejects `DestSret`, `DestField` rooted at `DestSret`, and
+/// `InlinePlace` so `ExtractEnumField` never emits a self-overlapping `llvm.memcpy` or retains a
+/// pointer into `%__sret` across later writes.
+priv fn tf_reg_disjoint_from_sret(frame: ValueFrame, reg: u32, r_call: u32) -> bool {
+    let .Some(root) = tf_home_root(frame, reg) else { return false }
+    if root == r_call { return false }
+    match frame.homes[root.to_u64()] {
+        .ScratchAlloca => true
+        .DestPlace { slot, .. } => {
+            let su = slot.to_u64()
+            su < frame.slots.len()
+                && frame.slots[su] is .Ptr { name }
+                && name.len() > 0
+                && name != "%__sret"
+        }
+        _ => false
+    }
+}
+
+priv fn TailFailPlan.scan_sret(ctx: TailFailPlan.Context, frame: ValueFrame) -> TailFailPlan.SretScan {
+    let f = ctx.c.f
+    let nr = f.reg_types.len()
+    if frame.homes.len() != nr || frame.slots.len() != f.slots.len() || ctx.c.ownership.regs.len() != nr {
+        return TailFailPlan.SretScan {}
+    }
+    // Reject functions with an H3 `SretOut` slot (or a `Join` rooted at one): `%__sret` must not
+    // hold a live slot across a partial-forwarded call or its error-arm extraction.
+    for sl in frame.slots {
+        if sl is .Ptr { name } && name == "%__sret" { return TailFailPlan.SretScan {} }
+    }
+    let has_field_child = Vec.filled(nr, false)
+    for ri in 0..nr {
+        if frame.homes[ri] is .DestField { parent, .. } {
+            let pu = parent.to_u64()
+            if pu >= nr { return TailFailPlan.SretScan {} }
+            has_field_child[pu] = true
+        }
+    }
+    let defs: Vec<u32> = Vec.filled(nr, 0)
+    let reads: Vec<u32> = Vec.filled(nr, 0)
+    let kills: Vec<u32> = Vec.filled(nr, 0)
+    let scratch: Vec<u32> = Vec.new()
+    for bb in 0..f.blocks.len() {
+        let bl = f.blocks[bb]
+        let is_ret = bl.term is .Return
+        let bown = ctx.c.ownership.blocks[bb]
+        for r in bown.dead_on_entry { tf_bump(mut kills, r) }
+        let bstart = ctx.block_starts[bb]
+        for j in 0..bl.insts.len() {
+            let op = ctx.ops[bstart + j]
+            // `setjmp` adds unmodeled edges that can revisit `%__sret` after a later write.
+            if op is .CCall { sig, .. } && is_setjmp_sym(sig.symbol) {
+                return TailFailPlan.SretScan {}
+            }
+            let inst = bl.insts[j]
+            let (d0, d1) = op_defs(op)
+            let (od0, od1) = BirIds.local_defs(inst.ownership)
+            for d in [d0, d1, od0, od1] {
+                if d is .Some(r) {
+                    if !is_ret && tf_home_may_touch_sret(frame, r) {
+                        return TailFailPlan.SretScan {}
+                    }
+                    tf_bump(mut defs, r)
+                }
+            }
+            // Allowed `r_call` sites all have `ownership is .None`, so counting both `op` and
+            // `inst.ownership` is exact there and conservatively rejects any solved-op mention.
+            scratch.clear()
+            BirIds.push_reads(op, mut scratch)
+            BirIds.push_reads(inst.ownership, mut scratch)
+            for r in scratch { tf_bump(mut reads, r) }
+            let iown = bown.insts[j]
+            for r in iown.dead_uses { tf_bump(mut kills, r) }
+            if iown.unused_def is .Some(r) { tf_bump(mut kills, r) }
+        }
+        scratch.clear()
+        BirIds.push_reads(bl.term, mut scratch)
+        for r in scratch { tf_bump(mut reads, r) }
+    }
+    TailFailPlan.SretScan { eligible: true, defs, reads, kills, has_field_child }
+}
+
+/// Check a non-transparent switch arm `ab` (single-predecessor from `b`) of a partial
+/// `sret`-forwarded call. Returns `(reads, kills)` of `r_call` accounted for inside `ab` before
+/// any instruction that could write `%__sret`: either an immediate `ExtractEnumField` (after
+/// optional `Ordinary` `DropSlot`s) into storage disjoint from `%__sret`, or an arm that does
+/// not extract `r_call` at all (dropping it only via `dead_on_entry`, if at all). Any later read
+/// or kill of `r_call` is rejected by the function-wide `SretScan` count check.
+priv fn TailFailPlan.Context.match_sret_kept_arm(
+    ctx: TailFailPlan.Context, mut abi: AbiMemo, frame: ValueFrame,
+    ab: u64, ce: u32, r_call: u32, variant: u64,
+) -> Option<(u64, u64)> {
+    if ctx.blocked_skip[ab] { return .None }
+    let abl = ctx.c.f.blocks[ab]
+    let bown = ctx.c.ownership.blocks[ab]
+    let j0 = ctx.skip_drops(mut abi, ab, 0, .None)
+    if j0 < abl.insts.len() && abl.insts[j0].ownership is .None {
+        if ctx.ops[ctx.block_starts[ab] + j0] is .ExtractEnumField { dst: r_err, enum_hash, variant_idx, field_idx, src }
+            && src == r_call
+        {
+            if enum_hash != ce || variant_idx.to_u64() != variant || field_idx != 0 { return .None }
+            let reu = r_err.to_u64()
+            if r_err == r_call || reu >= ctx.c.f.reg_types.len() { return .None }
+            if uses_reg_cell(ctx.m, mut abi, ctx.c.f.reg_types[reu])
+                && !tf_reg_disjoint_from_sret(frame, r_err, r_call)
+            {
+                return .None
+            }
+            return .Some((1, tf_count_reg(bown.insts[j0].dead_uses, r_call)))
+        }
+    }
+    .Some((0, tf_count_reg(bown.dead_on_entry, r_call)))
+}
+
+priv fn tf_release_join(am: TailFailPlan.ArmMatch, mut rem_preds: Vec<u64>, mut skip_blocks: Vec<bool>) {
+    if am is .Join(jb) && rem_preds[jb] > 0 {
+        rem_preds[jb] -= 1
+        if rem_preds[jb] == 0 { skip_blocks[jb] = true }
+    }
+}
+
 priv fn tf_same_scalar_payload(a: ScalarPayload, b: ScalarPayload) -> bool {
     match (a, b) {
         (ScalarPayload.Int, ScalarPayload.Int) => true
@@ -351,13 +527,15 @@ priv fn tf_same_result_enum(m: BirModule, mut abi: AbiMemo, ce: u32, caller_def:
     true
 }
 
-/// Identify blocks that are transparent fallible tail-call forwards and their skipped arm blocks.
+/// Identify blocks that are transparent fallible tail-call forwards and their skipped arm blocks,
+/// plus `RetAbi.Sret` tail calls whose `Ok` arm returns transparently while error arms run cleanup
+/// (such as `errdefer` or `catch`) after copying their payload out of `%__sret`.
 priv fn plan_tail_fail_calls(
-    m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, ret: RetEmit,
+    m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, frame: ValueFrame, ret: RetEmit,
     buf_pushes: Vec<BufPushPlan>, vec_lits: Vec<VecLitPlan>, loop_pre: LoopPrePlans,
     gate: TailFailPlan.Gate,
 ) -> TailFailPlan {
-    let empty = TailFailPlan { active: false, tail_blocks: Vec.new(), skip_blocks: Vec.new() }
+    let empty = TailFailPlan {}
     if gate is .Off { return empty }
     if !(ret.plan is RetEpilogue.Inline) { return empty }
     let Option.Some(fen) = c.f.fails else { return empty }
@@ -436,9 +614,14 @@ priv fn plan_tail_fail_calls(
     let rem_preds = preds.clone()
     let tail_blocks: Vec<bool> = Vec.filled(nb, false)
     let skip_blocks: Vec<bool> = Vec.filled(nb, false)
+    let ret_blocks: Vec<bool> = Vec.filled(nb, false)
+    let sret_regs: Vec<u32> = Vec.new()
+    let sret_scanned = false
+    let sret_scan = TailFailPlan.SretScan {}
+    let is_sret_ret = c.abi.ret is RetAbi.Sret
     let active = false
     for b in 0..nb {
-        if skip_blocks[b] || blocked_tail[b] { continue }
+        if skip_blocks[b] || ret_blocks[b] || blocked_tail[b] { continue }
         let bl = f.blocks[b]
         let ninst = bl.insts.len()
         if ninst < 2u64 { continue }
@@ -501,27 +684,74 @@ priv fn plan_tail_fail_calls(
         } else {
             continue
         }
-        let arm_joins: Vec<Option<u64>> = Vec.filled(nv, .None)
-        let arms_ok = for i in 0..nv {
+        let arm_matches: Vec<TailFailPlan.ArmMatch> = Vec.filled(nv, .Reject)
+        let all_ok = true
+        for i in 0..nv {
             let ab = arm_idx[i]
-            if ab == 0 || ab == b || preds[ab] != 1 || tail_blocks[ab] || skip_blocks[ab] { break false }
-            match ctx.match_arm(mut abi, b, ab, ce, r_call, i, tail_blocks, skip_blocks) {
-                .Reject => break false
-                .Direct => ()
-                .Join(jb) => arm_joins[i] = .Some(jb)
+            let am = if ab == 0 || ab == b || preds[ab] != 1 || tail_blocks[ab] || skip_blocks[ab] || ret_blocks[ab] {
+                TailFailPlan.ArmMatch.Reject
+            } else {
+                ctx.match_arm(mut abi, b, ab, ce, r_call, i, tail_blocks, skip_blocks, ret_blocks)
+            }
+            if am is .Reject {
+                all_ok = false
+                if i == 0 || !is_sret_ret { break }
+            }
+            arm_matches[i] = am
+        }
+        if all_ok {
+            tail_blocks[b] = true
+            for i in 0..nv {
+                skip_blocks[arm_idx[i]] = true
+                tf_release_join(arm_matches[i], mut rem_preds, mut skip_blocks)
+            }
+            if skip_def { skip_blocks[def_idx] = true }
+            active = true
+            continue
+        }
+        // Partial `sret` forwarding: when the `Ok` arm (variant 0) returns transparently and only
+        // error arms diverge (e.g. `errdefer` or `catch`), write the call straight into `%__sret`,
+        // keep the tag `switch` (and any `default_bb`), turn transparent arms into `ret void`, and
+        // let kept arms extract their payload into storage disjoint from `%__sret`.
+        if arm_matches[0] is .Reject { continue }
+        let RetAbi.Sret { size: sret_sz, align: sret_al, .. } = c.abi.ret else { continue }
+        if !(caller_kind is .LargeAggregate { .. } | .NicheWords { .. }) { continue }
+        if caller_layout.total.size != sret_sz || caller_layout.total.align > sret_al { continue }
+        if !uses_reg_cell(m, mut abi, call_ty) || word_pair(m, mut abi, call_ty) is .Some { continue }
+        if !sret_scanned {
+            sret_scan = TailFailPlan.scan_sret(ctx, frame)
+            sret_scanned = true
+        }
+        if !sret_scan.eligible { continue }
+        if !(frame.homes[rci] is .ScratchAlloca) || sret_scan.has_field_child[rci] { continue }
+        if c.ownership.regs[rci].needs_zero || c.ownership.regs[rci].borrowed { continue }
+        if sret_scan.defs[rci] != 1 { continue }
+        let want_reads: u64 = 1 // `ExtractEnumTag` at `(b, j_tag)`
+        let want_kills: u64 = 0
+        let kept_ok = for i in 0..nv {
+            let ab = arm_idx[i]
+            if arm_matches[i] is .Reject {
+                if ab == 0 || ab == b || preds[ab] != 1 || skip_blocks[ab] || ret_blocks[ab] { break false }
+                let .Some((ar, ak)) = ctx.match_sret_kept_arm(mut abi, frame, ab, ce, r_call, i) else { break false }
+                want_reads += ar
+                want_kills += ak
+            } else {
+                let j0 = ctx.skip_drops(mut abi, ab, 0, .None)
+                want_reads += 1
+                want_kills += tf_count_reg(c.ownership.blocks[ab].insts[j0].dead_uses, r_call)
             }
         } else { true }
-        if !arms_ok { continue }
-        tail_blocks[b] = true
+        if !kept_ok { continue }
+        let max_u32 = std.u32.MAX.to_u64()
+        if want_reads >= max_u32 || want_kills >= max_u32 { continue }
+        if sret_scan.reads[rci].to_u64() != want_reads || sret_scan.kills[rci].to_u64() != want_kills { continue }
+        sret_regs.push(r_call)
         for i in 0..nv {
-            skip_blocks[arm_idx[i]] = true
-            if arm_joins[i] is .Some(jb) && rem_preds[jb] > 0 {
-                rem_preds[jb] -= 1
-                if rem_preds[jb] == 0 { skip_blocks[jb] = true }
-            }
+            if arm_matches[i] is .Reject { continue }
+            ret_blocks[arm_idx[i]] = true
+            tf_release_join(arm_matches[i], mut rem_preds, mut skip_blocks)
         }
-        if skip_def { skip_blocks[def_idx] = true }
         active = true
     }
-    TailFailPlan { active, tail_blocks, skip_blocks }
+    TailFailPlan { active, tail_blocks, skip_blocks, ret_blocks, sret_regs }
 }
