@@ -99,6 +99,36 @@ normalization or §3.3.3 attribute-value whitespace normalization, or strip a le
 stay bounded by `max_buffer_bytes`; with `push`, the caller controls chunk size so the carry holds
 at most one chunk plus one pending token bounded by `max_token_bytes`.
 
+## Writing XML
+
+`Writer` emits bounded, strictly validated XML 1.0 into an owned `Vec<u8>`. Every failing call
+rolls back its partial bytes and leaves the open-element stack unchanged.
+
+```blood
+let w = xml.Writer.new(xml.Writer.Options { indent: .Spaces(2) })
+w.declaration()?
+w.element("root", { mut w =>
+    w.attr("version", "1")?
+    w.text_element("key", "a & b")?
+    w.empty_element("flag")?
+})?
+let doc = w.finish()?
+```
+
+- `Writer.Options` configures `indent` (`Compact`, `Spaces(u8)` where `Spaces(0)` matches
+  `Compact`, or `Tab`), `empty_element` (`SelfClose` vs `Expand`), `root` (`Document` enforces
+  exactly one root element; `Fragment` allows zero or more top-level nodes including text and
+  CDATA), `max_depth` (default `128`), and `max_bytes` (default 64 MiB). `Writer.with_capacity`
+  clamps its reservation to `max_bytes`.
+- Unlike `escape_text` and `escape_attr` (which drop invalid scalars), `Writer` rejects invalid
+  UTF-8, disallowed C0 controls, and `U+FFFE`/`U+FFFF` with `Writer.Error.InvalidChar` across
+  `text`, `attr`, `cdata`, `comment`, and `pi`. It also validates XML 1.0 names, rejects duplicate
+  qualified attributes per start tag (`DuplicateAttr`), and rejects `--`/trailing `-` in comments,
+  `]]>` in CDATA, and ASCII case-insensitive `xml` targets or `?>` in PIs.
+- `text_element` and mixed-content elements stay inline without inserted whitespace. `finish()`
+  returns an owned `str` without copying; `finish_bytes()` returns `Vec<u8>`. `clear()` resets
+  the writer while retaining capacity.
+
 Run `blood test pkg/xml/xml_tests.blood` for the focused suite, including real OOXML parts,
 qualified names, quoted `>`, comments, CDATA, numeric entities, escaping, chunk splits,
 truncation prefixes and bounds.
