@@ -24,8 +24,9 @@ let wire = zip.Archive.to_bytes(out)
   ambiguous classic fallback behind a `PK\x06\x07` signature against an earlier empty EOCD, which
   verifies only the covering entry payload(s) within the caller's `opts` budgets.
 - `Archive.bytes(archive, path, opts)` and `Archive.bytes_at(archive, index, opts)` return
-  verified uncompressed bytes (length and CRC-32 checked). Names are matched exactly; case fold
-  and slash normalization are caller policy.
+  verified uncompressed bytes (length and CRC-32 checked). Names are stored, returned, and matched
+  verbatim; case fold, slash normalization, and filesystem-extraction path validation are caller
+  policy (see [Supported and refused forms](#supported-and-refused-forms)).
 - `Archive.entries(archive)` returns borrowed entry metadata in central-directory order, including
   `version_made_by`, `external_attrs` and `raw_compressed` (the exact stored/deflated payload bytes)
   for lossless rewriting.
@@ -93,7 +94,11 @@ Refused explicitly instead of being misparsed:
 - Split or multi-disk archives and non-zero disk numbers: `Unsupported { feature: SplitArchive }`.
 - Compression methods other than 0 and 8: `Unsupported { feature: CompressionMethod { method } }`.
 - Names that are empty, contain a NUL byte, are longer than 65,535 bytes, or not valid UTF-8
-  (raw CP437 names are not decoded): `InvalidName`; duplicate names: `DuplicateEntry`.
+  (raw CP437 names are not decoded): `InvalidName`; duplicate names on read: `DuplicateEntry`.
+  Entry names are otherwise stored and returned verbatim: `..` segments, leading `/` (absolute
+  paths), backslashes, and drive prefixes are not stripped or rejected. Callers extracting entries
+  to a filesystem must validate and confine each entry name to the destination directory (and
+  handle directory/symlink `external_attrs` per caller policy).
 - Overlapping local-header/payload regions: `Overlap`; inconsistent headers (including a local
   header CRC-32 or size that disagrees with the central directory), a gap between the central
   directory and EOCD, trailing directory bytes, non-zero trailing bytes after the EOCD comment,
