@@ -1,6 +1,6 @@
 # pdf
 
-Foundational pure-Blood PDF 1.4–1.7 library for lexing, parsing, structural validation, bounded raw text extraction, and page split/merge serialization over in-memory byte slices.
+Foundational pure-Blood PDF 1.4–1.7 library for lexing, parsing, structural validation, document info, page box sizing, bounded outline reads, bounded raw text extraction, and page split/merge serialization over in-memory byte slices.
 
 **Status:** `alpha` (early / foundational subset) · `caps: []` · zero `unsafe` · zero FFI
 
@@ -38,6 +38,7 @@ Callers own all file I/O; pass PDF bytes as `[u8]` and reuse `Writer` across mul
 | Parser & xref/trailer | Supported | Classic xref tables, XRef streams, `/Prev` update chains (read-only), indirect objects, and `/Type /ObjStm` |
 | Stream decoding | Partial | `FlateDecode` (`/Fl`) via `std.compress.deflate` with PNG/TIFF predictors, `ASCIIHexDecode` (`/AHx`), chains up to 8 filters |
 | Page tree traversal | Supported | `quick_page_count`, `collect_pages`, `collect_pages_strict`, inherited `/MediaBox`/`/CropBox`/`/Resources`/`/Rotate`, cycle guard, 1-based `parse_page_spec` |
+| Document metadata, boxes & outlines | Supported | `read_info` (`/Info` text fields; PDFDocEncoding, UTF-16BE/UTF-8 BOM), `page_box` (`/CropBox` clipped to `/MediaBox` with `/MediaBox` fallback + `/Rotate`), bounded `read_outlines` (`/Dest` arrays and `/A` `GoTo`; named destinations unresolved; resolved-object cycle keys and `(obj_num, gen)` page matching) |
 | Structural check | Supported | `check_doc` returns version, page, object, stream, and compressed-object counts with typed `Error` variants |
 | Raw text extraction | Partial | `BT`/`ET`, `Tj`/`TJ`/`'`/`"`, `Td`/`TD`/`T*`/`Tm` with cumulative decode/output budgets (ASCII single-byte text; `pdftotext -raw` style) |
 | Page split & merge serialization | Supported | Single-pass PDF 1.7 writer (`Writer`) with dense reference renumbering, `/ObjStm` unpacking, inherited attribute materialization, and cross-page link pruning |
@@ -58,12 +59,13 @@ Inline images are skipped by scanning for a whitespace-delimited `EI`. If that b
 
 Font lookups charge `max(1, len)` entries per dictionary search (1 for empty or non-dictionary objects) plus 1 per indirect-reference hop (including cached and dangling references), up to a combined budget of 16,777,216 charged entries and hops per extraction, and equal-length compared key bytes are capped separately at 67,108,864 bytes (64 MiB) per extraction. Other default bounds live in `obj.blood`:
 
-- `MAX_FILE_SIZE` (512 MiB), `MAX_PREALLOC` (16 MiB), `MAX_PAGES` (1,000,000)
+- `MAX_FILE_SIZE` (512 MiB), `MAX_PREALLOC` (16 MiB), `MAX_PAGES` (1,000,000), `MAX_OUTLINE_ITEMS` (4,096)
 - `MAX_XREF_SIZE` (2,000,000), `MAX_XREF_CHAIN` (128)
 - `MAX_DEPTH` (64), `MAX_PAREN_DEPTH` (256)
 - `MAX_OBJSTM_SIZE` (64 MiB), `MAX_OBJSTM_N` (500,000), `MAX_TOTAL_OBJSTM_SLOTS` (2,000,000 cumulative)
 - `MAX_STREAM_DECODE` (128 MiB), `MAX_DEFLATE_BLOCKS` (1,000,000)
 - `MAX_DOC_TEXT_DECODE` (256 MiB cumulative), `MAX_DOC_TEXT_OUTPUT` (256 MiB cumulative); overridable via `extract_all_text_with_limits`
+- `read_info` and `read_outlines` cap cumulative decoded UTF-8 text at 2 MiB and budget dictionary searches/hops (16,777,216 entries/hops and 67,108,864 compared key bytes cumulative per call), failing `Error.LimitExceeded`
 - Text extraction caps live content-stream and `TJ` operands at 1,048,576 each, independently of output size
 - Object arenas cap objects and array/dict storage at 4,000,000 entries; one array or dictionary caps at 1,048,576 elements
 

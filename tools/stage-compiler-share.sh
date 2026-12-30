@@ -1482,6 +1482,7 @@ mode_stage() {
     _upgrade_max_bytes=65536
     _pending_upgrade=$_root/releases/pending/v$_version.upgrade.md
     _upgrade=$share_out/migrations/UPGRADE.md
+    _has_pending_upgrade=0
     if [ -e "$_pending_upgrade" ] || [ -L "$_pending_upgrade" ]; then
         [ -f "$_pending_upgrade" ] && [ ! -L "$_pending_upgrade" ] || die "pending upgrade guide is not a regular file: $_pending_upgrade"
         [ -s "$_pending_upgrade" ] || die "pending upgrade guide is empty: $_pending_upgrade"
@@ -1489,6 +1490,7 @@ mode_stage() {
         _pending_bdev=$(to_bdev_path "$_pending_upgrade") || die "cannot convert path for bdev"
         "$bdev" release-diff --check "$_pending_bdev" --max-bytes "$_upgrade_max_bytes" || die "release-diff validation failed for $_pending_upgrade"
         copy_file_atomic "$_pending_upgrade" "$_upgrade"
+        _has_pending_upgrade=1
     else
         if [ "$_require_upgrade" = 1 ]; then
             die "missing required upgrade guide: $_pending_upgrade"
@@ -1602,6 +1604,7 @@ mode_stage() {
 
     _api_diff=$share_out/migrations/api-diff.txt
     _made_diff=0
+    _has_prev_pair=0
     if [ -n "$_prev_dir" ]; then
         _prev_root=$(cd_phys "$_prev_dir") || die "cannot resolve prev-dir: $_prev_dir"
         _has_none=0
@@ -1636,6 +1639,7 @@ mode_stage() {
             _diff_dst=$(to_bdev_path "$_api_diff") || die "cannot convert path for bdev"
             "$bdev" release-diff --old "$_old_a" --old "$_old_b" --new "$_new_a" --new "$_new_b" --out "$_diff_dst" || die "release-diff failed"
             _made_diff=1
+            _has_prev_pair=1
         else
             _prev_excl=
             if [ -e "$_prev_root/exclude" ] || [ -L "$_prev_root/exclude" ]; then
@@ -1651,6 +1655,7 @@ mode_stage() {
             _diff_dst=$(to_bdev_path "$_api_diff") || die "cannot convert path for bdev"
             "$bdev" release-diff --old "$_old_a" --old "$_old_b" --new "$_new_a" --new "$_new_b" --out "$_diff_dst" || die "release-diff failed"
             _made_diff=1
+            _has_prev_pair=1
         fi
     else
         printf '%s\n' '# initial release: no prior baseline' '# full API signatures are in std.sig and pkg.sig' > "$_api_diff" || die "cannot write api-diff.txt"
@@ -1658,6 +1663,29 @@ mode_stage() {
     fi
     [ "$_made_diff" = 1 ] || die "api-diff.txt was not staged"
     [ -f "$_api_diff" ] && [ ! -L "$_api_diff" ] || die "missing staged api-diff.txt"
+
+    # Double-check release-wide API coverage with the same `bdev ci api-diff` gate as PR CI.
+    # Enforce --strict on publish (--require-upgrade) and whenever a pending upgrade guide exists;
+    # otherwise warn on stderr (still failing closed on bdev usage/IO/parse errors).
+    if [ "$_has_prev_pair" = 1 ]; then
+        _mig_ver=$share_out/migrations/to-$_version.blood
+        if [ ! -f "$_mig_ver" ]; then
+            _mig_ver=$work/empty-migration.blood
+            : > "$_mig_ver" || die "cannot create empty migration file"
+        fi
+        _mig_ver_bdev=$(to_bdev_path "$_mig_ver") || die "cannot convert path for bdev"
+        set -- ci api-diff --old-std "$_old_a" --new-std "$_new_a" --old-pkg "$_old_b" --new-pkg "$_new_b" --migration "$_mig_ver_bdev"
+        if [ "$_has_pending_upgrade" = 1 ]; then
+            _up_chk_bdev=$(to_bdev_path "$_upgrade") || die "cannot convert path for bdev"
+            set -- "$@" --upgrade "$_up_chk_bdev"
+        fi
+        if [ "$_require_upgrade" = 1 ] || [ "$_has_pending_upgrade" = 1 ]; then
+            set -- "$@" --strict
+            "$bdev" "$@" > "$work/api-diff-check.md" || die "api-diff strict coverage check failed for v$_version"
+        else
+            "$bdev" "$@" > "$work/api-diff-check.md" || die "api-diff check failed for v$_version"
+        fi
+    fi
 
     for _f in "$_api_diff" "$share_out/skill/std.sig" "$share_out/skill/pkg.sig"; do
         _fb=$(to_bdev_path "$_f") || die "cannot convert path for bdev"

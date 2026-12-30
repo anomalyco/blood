@@ -7,14 +7,14 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 Store-backed `.blood` language (user cache; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--read-only-store`.
 
-- **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info` reads `package.lock`/workspace only; preview with `blood pkg add <name> --dry-run`.
+- **Before coding:** check `blood pkg search <kw>` (offline), `blood map --sig 'std.*<kw>*'`, and [Already Exists](#already-exists) before writing helpers. `pkg info` reads `package.lock`/workspace; preview: `blood pkg add <name> --dry-run`.
 - **Inner loop:** edit, run `blood test` (checks reached code; may skip untested `main()`).
 - **Finish gate:** `blood check` + `blood lint`; `blood build` for binaries.
 - **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
 
-> **Pre-alpha:** No back-compat before 1.0. `std.crypto`, `std.hash` BLAKE3, and crypto/TLS packages ([packages.md](references/packages.md)) are unaudited; **not for production**.
+> **Pre-alpha:** No back-compat before 1.0. See [Crypto and TLS](#crypto-and-tls) for backends.
 
-The `v0.0.27` snapshot matches the syntax below.
+The `v0.0.28` snapshot matches the syntax below.
 
 ## Write this
 
@@ -100,13 +100,20 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Do not hand-roll, even small helpers: add matches with `blood pkg add <name>` to inspect via `show`/`map` (if prompted, add printed `Grant`s first, then re-run with printed flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
+Add matches with `blood pkg add <name>` to inspect via `show`/`map` (add printed `Grant`s first, then re-run with printed flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
 
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.sort`, `std.text.ascii_lower_str`, `std.enc` (hex/base64), `std.url`, `std.time`, `std.mime`, `std.rand`, `std.compress.{gzip,deflate,zstd}`, `cli.Command`, `std.Redacted`, `std.SecureMap`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`, `std.sys.MemFs`
-- Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html | Archives: brotli lz4 xz zip tar snappy
+- Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: bibtex csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html epub | Archives: brotli lz4 xz zip tar snappy
 - Net: tls grpc quic jsonrpc jwt mcp | Text: regex diff fuzzy syntax grammar tree_sitter ansi text.font | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
 - Math/crypto/time: math blas uint kmeans bls crypto kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi objc jni walk watch verify lua
+
+## Crypto and TLS
+
+No default backend. Packages like `http`, `grpc`, `pg`, `redis` and `jwt` need `crypto.Crypto` or `tls.Tls`; provide one in `main`:
+- **Real apps:** `crypto.awslc` and `tls.awslc` (`allow_ffi: true`) wrap AWS-LC (audited) + Argon2, downloaded automatically and linked into your binary: `provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }`.
+- **Native (in progress):** `crypto.Unaudited` and `tls.Unaudited` are pure Blood and unaudited; use for tests only (same for `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).
+- **No TLS:** `tls.Disabled` rejects any TLS connection.
 
 ## A project
 
@@ -147,17 +154,16 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 
 ## Install
 
-**Recommended (installer):**
-- **macOS 15+ arm64 / Linux x86-64-v3 (glibc 2.27+):** if [Releases](https://github.com/anomalyco/blood/releases) has your archive, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). Installs `blood` + `std-store` into `~/.blood` (SHA-256, atomic). Run `export PATH="$HOME/.blood/bin:$PATH"` and `blood --version`. Update with `blood update` (`--check`: 0 current/no rollout, 1 available, 2 error; manages `~/.blood/toolchains`); migrate with `blood rewrite --to X.Y.Z` (`blood guide upgrading`).
-- **Linux arm64 (glibc 2.27+):** `install.sh`, `blood update`, and downloads of missing pinned versions use the `linux-arm64` archive when a release has one.
-- **Windows 10/11 x86-64-v3 (experimental in `0.x`):** native builds need Clang 16+, `lld-link`, MSVC C++ Build Tools, Windows SDK. If [Releases](https://github.com/anomalyco/blood/releases) has a Windows ZIP, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` in PowerShell 5.1 or 7 (`powershell -File install.ps1` or `pwsh -File install.ps1`); it adds `$env:LOCALAPPDATA\Programs\Blood\bin` to user `PATH`. Reopen terminal, run `blood --version`; else see `docs/windows-bootstrap.md`.
+**Installer** ([Releases](https://github.com/anomalyco/blood/releases)):
+- **macOS 15+ arm64 / Linux x86-64-v3 & arm64 (glibc 2.27+):** download, inspect, run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). Installs `blood` + `std-store` into `~/.blood` (SHA-256, atomic). `export PATH="$HOME/.blood/bin:$PATH" && blood --version`. Update: `blood update` (`--check`: 0 current, 1 available, 2 error; `~/.blood/toolchains`); migrate: `blood rewrite --to X.Y.Z` (`blood guide upgrading`).
+- **Windows 10/11 x86-64-v3 (experimental `0.x`):** needs Clang 16+, `lld-link`, MSVC Build Tools, Windows SDK. Download, inspect, run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` (`powershell`/`pwsh -File install.ps1`); adds `$env:LOCALAPPDATA\Programs\Blood\bin` to user `PATH`. Reopen terminal, run `blood --version`; else `docs/windows-bootstrap.md`.
 
-**Manual verified archive install (into `~/.local/blood`):** archive + `SHA256SUMS.txt` (keep `blood` and `std-store` together; no GitHub account/`gh` needed):
+**Manual install (`~/.local/blood`):** keep `blood` + `std-store` together (no `gh` needed):
 
 ```sh
 (
   set -eu
-  ver=0.0.27
+  ver=0.0.28
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;

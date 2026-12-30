@@ -1,0 +1,824 @@
+/// Trailing `SurfaceRefs` section of `checkout.index` v5: compact per-file, digest-bound
+/// identifier-segment summaries read lazily when an incremental edit introduces a declaration
+/// that could overlap an existing namespace, or on a catalog-changing incremental republish
+/// (such as a fresh-namespace addition or declaration removal) to carry the section forward.
+///
+/// Wire layout (stored immediately after `packed_index` inside the chunk-authenticated `data`
+/// region of `checkout.index` v5; zero new hash domains):
+/// - Absent:  `[0u8]` (1 byte; `std.catalog.index`, mounted `std`, self-heals, overflows)
+/// - Present: `[1u8][dict_count: u32 LE][dict_bytes_len: u32 LE]`
+///            `[dict_offs: (dict_count + 1) * u32 LE][dict_bytes: dict_bytes_len]`
+///            `[file_count: u32 LE][files...]`
+///   where each file (strictly sorted by UTF-8 `path`) is:
+///            `[path_len: u32 LE][path][digest: 32B LE][flags: u8]`
+///            `[ns_count: u32 LE][ns_ids: ns_count * u32 LE (strictly increasing)]`
+///            `[seg_bytes_len: u32 LE][seg_deltas: bind.Pack u32 (canonical unsigned LEB128)]`
+///   `flags` bit 0 is `has_quote`, bit 1 is `needs_full_dots`; bits 2..7 must be zero.
+///   `seg_deltas` encodes strictly increasing dictionary ids of every non-empty dot-separated
+///   segment in `SurfaceRefs.paths` and `SurfaceRefs.dot_members`.
+namespace blood.drive;
+
+priv const CATALOG_REFS_ABSENT: u8 = 0u8
+priv const CATALOG_REFS_PRESENT: u8 = 1u8
+priv const CATALOG_REFS_FLAG_QUOTE: u8 = 1u8
+priv const CATALOG_REFS_FLAG_FULL_DOTS: u8 = 2u8
+priv const CATALOG_REFS_FLAG_MASK: u8 = 3u8
+/// Per-byte cap on multi-namespace group probes across one `catalog_refs_allow_born` call.
+priv const CATALOG_REFS_PROBE_FACTOR: u64 = 4u64
+/// Minimum byte length of a `Present` section (`dict_count = 0`, `file_count = 0`).
+priv const CATALOG_REFS_MIN_PRESENT: u64 = 17u64
+
+priv fn catalog_refs_section_valid_tag(refs: [u8]) -> bool {
+    (refs.len() == 1u64 && refs[0] == CATALOG_REFS_ABSENT)
+        || (refs.len() >= CATALOG_REFS_MIN_PRESENT && refs[0] == CATALOG_REFS_PRESENT)
+}
+
+/// Byte offset immediately after `row_offsets` (pointing at `index_len: u32 LE`), guaranteeing
+/// room for `index_len` (4 B) plus at least a 1-byte `refs_section`.
+priv fn catalog_index_offsets_end(meta: CatalogIndexFrameMeta, decl_count: u64) -> Option<u64> {
+    if decl_count >= CATALOG_INDEX_MAX_OFFSETS { return .None }
+    let offsets_start = meta.data_lo + 4u64
+    let offsets_end = offsets_start + (decl_count + 1u64) * 4u64
+    if offsets_end > meta.data_hi || meta.data_hi - offsets_end < 5u64 { return .None }
+    .Some(offsets_end)
+}
+
+/// Split `data[offsets_end..data_hi]` into `(index_start, index_end)` given `index_len`,
+/// requiring a non-empty trailing `refs_section` at `index_end..data_hi`.
+priv fn catalog_index_split(offsets_end: u64, data_hi: u64, index_len: u64) -> Option<(u64, u64)> {
+    let index_start = offsets_end + 4u64
+    if index_start >= data_hi || index_len >= data_hi - index_start { return .None }
+    .Some((index_start, index_start + index_len))
+}
+
+/// Choose frame sizes for `base_len` (`decl_count || row_offsets || index_len || packed_index`)
+/// plus `refs_section`, downgrading a `Present` section to 1-byte `Absent` only when the index
+/// itself fits inside `CATALOG_INDEX_MAX_BODY` and the trailing section would push it over.
+priv fn catalog_index_pick_refs(
+    base_len: u64,
+    refs_section: [u8],
+) -> Option<(CatalogIndexSizes, bool)> {
+    if refs_section.len() > 0u64 && !catalog_refs_section_valid_tag(refs_section) {
+        return .None
+    }
+    if refs_section.len() > 1u64 {
+        let with_refs = base_len.saturating_add(refs_section.len())
+        if catalog_index_sizes(with_refs) is .Some(sz) { return .Some((sz, true)) }
+    }
+    let sz = catalog_index_sizes(base_len.saturating_add(1u64))?
+    .Some((sz, false))
+}
+
+/// Dictionary builder used for both fresh encodes (`next_id = 0`, `base_bytes = 0`, `offs = [0]`)
+/// and incremental merges (appending only newly seen strings after a prior dictionary).
+priv struct CatalogRefsDict {
+    priv map: Map<str, u32>
+    priv bytes: std.bytes.Bytes
+    priv offs: Vec<u32>
+    priv next_id: u64
+    priv base_bytes: u64
+}
+
+priv struct CatalogRefsScratch {
+    priv ns_ids: Vec<u32> = []
+    priv seg_ids: Vec<u32> = []
+    priv seg_buf: Vec<u8> = []
+}
+
+priv fn CatalogRefsDict.intern(mut d: CatalogRefsDict, s: str) -> Option<u32> {
+    if d.map.index_of_str_opt(s) is .Some(i) { return .Some(d.map.values_view()[i]) }
+    if d.next_id >= std.u32.MAX.to_u64() { return .None }
+    let cur_len = d.base_bytes.saturating_add(d.bytes.len())
+    if cur_len > CATALOG_INDEX_MAX_BODY || s.len() > CATALOG_INDEX_MAX_BODY - cur_len {
+        return .None
+    }
+    let new_len = cur_len + s.len()
+    if new_len > std.u32.MAX.to_u64() { return .None }
+    d.bytes.push_str(s)
+    d.offs.push(new_len.to_u32())
+    let id = d.next_id.to_u32()
+    d.next_id += 1u64
+    d.map.insert_str_view(s, id)
+    .Some(id)
+}
+
+/// Advance `scan` to the next non-empty dot-separated segment in `raw`, returning `[lo, hi)`.
+priv fn catalog_refs_next_seg(raw: str, mut scan: u64) -> Option<(u64, u64)> {
+    let n = raw.len()
+    while scan < n {
+        let dot = std.text.find_byte_in(raw, scan, n, '.')
+        let lo = scan
+        scan = if dot >= n { n } else { dot + 1u64 }
+        if dot > lo { return .Some((lo, dot)) }
+    }
+    .None
+}
+
+priv fn catalog_refs_push_segs(
+    mut dict: CatalogRefsDict,
+    mut seg_ids: Vec<u32>,
+    raw: str,
+) -> bool {
+    let scan = 0u64
+    while catalog_refs_next_seg(raw, mut scan) is .Some((lo, hi)) {
+        let .Some(id) = dict.intern(raw[lo..hi]) else { return false }
+        seg_ids.push(id)
+    }
+    true
+}
+
+priv fn catalog_refs_sort_rows(mut rows: Vec<blood.ingest.FileSurfaceRefs>) {
+    rows.sort_unstable_by(
+        |a: blood.ingest.FileSurfaceRefs, b: blood.ingest.FileSurfaceRefs| -> Ordering {
+            a.path.cmp(b.path)
+        },
+    )
+}
+
+/// Append one encoded file record to `out`, returning `false` on empty/oversized fields or if
+/// `out` would exceed `CATALOG_INDEX_MAX_BODY`.
+priv fn catalog_refs_encode_row(
+    r: blood.ingest.FileSurfaceRefs,
+    mut dict: CatalogRefsDict,
+    mut scratch: CatalogRefsScratch,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if r.path.len() == 0u64 || r.path.len() > std.u32.MAX.to_u64() { return false }
+    scratch.ns_ids.clear()
+    for ns in r.refs.namespaces {
+        let .Some(id) = dict.intern(ns) else { return false }
+        scratch.ns_ids.push(id)
+    }
+    scratch.ns_ids.sort()
+    scratch.ns_ids.dedup()
+    scratch.seg_ids.clear()
+    for p in r.refs.paths {
+        if !catalog_refs_push_segs(mut dict, mut scratch.seg_ids, p) { return false }
+    }
+    for m in r.refs.dot_members {
+        if !catalog_refs_push_segs(mut dict, mut scratch.seg_ids, m) { return false }
+    }
+    scratch.seg_ids.sort()
+    scratch.seg_ids.dedup()
+    scratch.seg_buf.clear()
+    let prev_id = 0u32
+    for id in scratch.seg_ids {
+        bind.Pack.pack(id - prev_id, mut scratch.seg_buf.items)
+        prev_id = id
+    }
+    let ns_len = scratch.ns_ids.len()
+    let seg_len = scratch.seg_buf.len()
+    let row_len = 4u64.saturating_add(r.path.len()).saturating_add(33u64)
+        .saturating_add(4u64).saturating_add(ns_len.saturating_mul(4u64))
+        .saturating_add(4u64).saturating_add(seg_len)
+    if out.len() > CATALOG_INDEX_MAX_BODY || row_len > CATALOG_INDEX_MAX_BODY - out.len() {
+        return false
+    }
+    if ns_len > std.u32.MAX.to_u64() || seg_len > std.u32.MAX.to_u64() { return false }
+    out.push_u32_le(r.path.len().to_u32())
+    out.push_str(r.path)
+    blood.query.as_digest(r.digest).append_le(mut out)
+    let flags = (if r.refs.has_quote { CATALOG_REFS_FLAG_QUOTE } else { 0u8 })
+        | (if r.refs.needs_full_dots { CATALOG_REFS_FLAG_FULL_DOTS } else { 0u8 })
+    out.push_byte(flags)
+    out.push_u32_le(ns_len.to_u32())
+    for id in scratch.ns_ids { out.push_u32_le(id) }
+    out.push_u32_le(seg_len.to_u32())
+    out.push_bytes(scratch.seg_buf.view_of())
+    true
+}
+
+/// Encode per-file `SurfaceRefs` into a deterministic `Present` v5 `refs_section`.
+/// Returns `.None` on empty/duplicate paths or if the encoded section exceeds
+/// `CATALOG_INDEX_MAX_BODY` (callers then emit `Absent` and fail closed on admission).
+priv fn catalog_refs_encode(move rows: Vec<blood.ingest.FileSurfaceRefs>) -> Option<Vec<u8>> {
+    if rows.len() > std.u32.MAX.to_u64() { return .None }
+    catalog_refs_sort_rows(mut rows)
+    let file_count = rows.len()
+    let dict_cap = std.num.min<u64>(file_count * 16u64 + 16u64, 65536u64)
+    let dict = CatalogRefsDict {
+        map: Map.with_capacity<str, u32>(dict_cap),
+        bytes: std.bytes.Bytes.with_capacity(
+            std.num.min<u64>(file_count * 128u64 + 64u64, 1048576u64),
+        ),
+        offs: [0u32],
+        next_id: 0u64,
+        base_bytes: 0u64,
+    }
+    let file_buf = std.bytes.Bytes.with_capacity(
+        std.num.min<u64>(file_count * 256u64 + 64u64, 4194304u64),
+    )
+    let scratch = CatalogRefsScratch {}
+    let prev_path = ""
+    let has_prev = false
+    for r in move rows {
+        if has_prev && !(prev_path.cmp(r.path) is .Less) { return .None }
+        if !catalog_refs_encode_row(r, mut dict, mut scratch, mut file_buf) { return .None }
+        prev_path = move r.path
+        has_prev = true
+    }
+    let offs_bytes = dict.offs.len().saturating_mul(4u64)
+    let total = 1u64.saturating_add(8u64).saturating_add(offs_bytes)
+        .saturating_add(dict.bytes.len()).saturating_add(4u64).saturating_add(file_buf.len())
+    if total > CATALOG_INDEX_MAX_BODY { return .None }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_byte(CATALOG_REFS_PRESENT)
+    out.push_u32_le(dict.next_id.to_u32())
+    out.push_u32_le(dict.bytes.len().to_u32())
+    for off in dict.offs { out.push_u32_le(off) }
+    out.push_bytes(dict.bytes.view_of())
+    out.push_u32_le(file_count.to_u32())
+    out.push_bytes(file_buf.view_of())
+    .Some(out.into_vec())
+}
+
+/// Extract the trailing `refs_section` slice from an already-authenticated v5 frame.
+priv fn catalog_index_frame_refs_range(
+    view: [u8],
+    catalog: blood_core.ContentDigest,
+) -> Option<(u64, u64)> {
+    let meta = catalog_index_parse_header(view, view.len(), catalog)?
+    let decl_count = std.bytes.load_u32_le(view, meta.data_lo).to_u64()
+    let offsets_end = catalog_index_offsets_end(meta, decl_count)?
+    let index_len = std.bytes.load_u32_le(view, offsets_end).to_u64()
+    let (_, index_end) = catalog_index_split(offsets_end, meta.data_hi, index_len)?
+    .Some((index_end, meta.data_hi))
+}
+
+priv fn catalog_index_frame_refs_eq(
+    view: [u8],
+    catalog: blood_core.ContentDigest,
+    want: [u8],
+) -> bool {
+    let .Some((lo, hi)) = catalog_index_frame_refs_range(view, catalog) else { return false }
+    std.bytes.eq(view[lo..hi], want)
+}
+
+priv fn catalog_index_refs_from_frame(
+    view: [u8],
+    catalog: blood_core.ContentDigest,
+) -> Option<Vec<u8>> {
+    if !catalog_index_frame_ok(view, catalog) { return .None }
+    let (lo, hi) = catalog_index_frame_refs_range(view, catalog)?
+    if hi - lo < CATALOG_REFS_MIN_PRESENT || view[lo] != CATALOG_REFS_PRESENT { return .None }
+    .Some(std.slice.to_vec(view[lo..hi]))
+}
+
+priv fn catalog_index_read_refs_mapped(
+    fd: std.os.Fd,
+    held_len: u64,
+    move map: std.ReadMap,
+    catalog: blood_core.ContentDigest,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let rv = match std.MmapTableBacking.from_map(move map) {
+        .Mapped { rv } => rv
+        .Mem { bytes } => return catalog_index_refs_from_frame(bytes.view_of(), catalog)
+    }
+    defer { let _ = try std.rt.ReadView.close(rv) }
+    let (meta, auth) = catalog_index_mapped_auth(rv, held_len, catalog, .None)?
+    if !auth.verify_range(rv, meta.data_lo, 4u64) { return .None }
+    let decl_count = rv.read_le(meta.data_lo, 4u64)
+    let offsets_end = catalog_index_offsets_end(meta, decl_count)?
+    if !auth.verify_range(rv, offsets_end, 4u64) { return .None }
+    let index_len = rv.read_le(offsets_end, 4u64)
+    let (_, index_end) = catalog_index_split(offsets_end, meta.data_hi, index_len)?
+    let refs_len = meta.data_hi - index_end
+    if refs_len < CATALOG_REFS_MIN_PRESENT { return .None }
+    if !auth.verify_range(rv, index_end, 1u64) { return .None }
+    if rv.read_le(index_end, 1u64) != CATALOG_REFS_PRESENT.to_u64() { return .None }
+    if !auth.verify_range(rv, index_end, refs_len) { return .None }
+    let out = catalog_index_read_rv(rv, index_end, refs_len)?
+    let post = (try std.sys.Fs.stat_fd(fd)).ok() ?? return .None
+    if !(post.kind is std.sys.FileKind.File) || post.len != held_len { return .None }
+    .Some(out.into_vec())
+}
+
+/// Lazily authenticate and read a `Present` trailing `refs_section` from `checkout.index` /
+/// `staged-checkout.index` without hashing `packed_index` slabs on POSIX. Returns `.None` when the
+/// sidecar is missing, corrupt, an older version, or tagged `Absent`.
+priv fn catalog_index_read_refs(
+    dir: str,
+    slot: CatalogSlot,
+    catalog: blood_core.ContentDigest,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let f = catalog_index_file_in(dir, slot)
+    if std.os.target() is .Windows {
+        let raw = f.read()?
+        return catalog_index_refs_from_frame(raw.view_of(), catalog)
+    }
+    let (fd, held_len) = checkout_file_open_read(f)?
+    defer std.sys.close_quiet(move fd)
+    if held_len < CATALOG_INDEX_MIN_LEN { return .None }
+    let .Ok(mapped) = try blood.query.mmap_ro_fd_exact(fd, held_len) else { return .None }
+    if move mapped is .Some(map) {
+        return catalog_index_read_refs_mapped(fd, held_len, move map, catalog)
+    }
+    let bytes = std.bytes.Bytes.with_capacity(held_len)
+    if (try std.sys.Fs.read_at(fd, 0u64, held_len, mut bytes)).ok() != .Some(held_len) {
+        return .None
+    }
+    catalog_index_refs_from_frame(bytes.view_of(), catalog)
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct PrivNsSym {
+    priv pkg: blood.PackageId
+    priv ns_sym: u32
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct PkgNsId {
+    priv pkg: blood.PackageId
+    priv ns_id: u32
+}
+
+priv fn catalog_refs_intern_watch(
+    mut syms: Map<Vec<u8>, u32>,
+    mut dict_id: Vec<Option<u32>>,
+    mut min_len: u64,
+    mut max_len: u64,
+    text: str,
+) -> u32 {
+    let bytes = std.bytes.of_str(text)
+    if syms.index_of_slice_opt(bytes.view_of()) is .Some(at) {
+        return syms.values.get(at)
+    }
+    let n = bytes.len()
+    if n < min_len { min_len = n }
+    if n > max_len { max_len = n }
+    let id = dict_id.len().to_u32()
+    syms.insert(move bytes, id)
+    dict_id.push(.None)
+    id
+}
+
+/// Decode canonical strictly increasing delta-encoded `bind.Pack` `u32` segment ids and report
+/// whether any id appears in `groups[g]` for some `g` in `matched`. When `matched.len() > 1`,
+/// `any_want` skips segments absent from every watched group in O(1) and each per-group probe
+/// consumes one unit of `probe_budget`, returning `.None` on exhaustion so cumulative work stays
+/// linear in the section size. Also returns `.None` on any malformed, non-canonical, or
+/// out-of-range entry, including when `matched` is empty.
+priv fn catalog_refs_segs_hit(
+    bytes: [u8],
+    dict_count: u32,
+    groups: [Set<u32>],
+    matched: [u32],
+    any_want: Set<u32>,
+    mut probe_budget: u64,
+) -> Option<bool> {
+    let r = bind.reader_with_budget(0u64, bytes.len(), 0u64)
+    let prev = 0u32
+    let first = true
+    let mlen = matched.len()
+    let hit = false
+    while r.at < bytes.len() {
+        let delta: u32 = try { bind.Pack.unpack(bytes, mut r)? } catch {
+            std.Malformed { .. } => return .None
+        }
+        if !first && delta == 0u32 { return .None }
+        if delta > std.u32.MAX - prev { return .None }
+        let id = prev + delta
+        if id >= dict_count { return .None }
+        if !hit && mlen == 1u64 {
+            if groups[matched[0].to_u64()].contains(id) { hit = true }
+        } else if !hit && mlen > 1u64 && any_want.contains(id) {
+            for g in matched {
+                if probe_budget == 0u64 { return .None }
+                probe_budget -= 1u64
+                if groups[g.to_u64()].contains(id) { hit = true; break }
+            }
+        }
+        prev = id
+        first = false
+    }
+    .Some(hit)
+}
+
+@derive(Copy)
+priv struct CatalogRefsHeader {
+    priv dict_count: u64
+    priv dict_bytes_len: u64
+    priv dict_start: u64
+    priv dict_end: u64
+    priv file_count: u64
+}
+
+priv struct CatalogRefsRowSpan {
+    priv start: u64
+    priv end: u64
+    priv path: str
+    priv digest: blood_core.ContentDigest
+    priv flags: u8
+    priv ns_start: u64
+    priv ns_count: u64
+    priv seg_start: u64
+    priv seg_end: u64
+}
+
+/// Validate a `Present` v5 `refs_section` header and dictionary offset table in one pass, mapping
+/// each watched entry in `want_syms` into `sym_dict_id` and rejecting duplicate watched strings.
+priv fn catalog_refs_scan_dict(
+    section: [u8],
+    want_syms: Map<Vec<u8>, u32>,
+    mut sym_dict_id: Vec<Option<u32>>,
+    min_sym_len: u64,
+    max_sym_len: u64,
+) -> Option<CatalogRefsHeader> {
+    let end = section.len()
+    if end < CATALOG_REFS_MIN_PRESENT || section[0] != CATALOG_REFS_PRESENT { return .None }
+    let dict_count = std.bytes.load_u32_le(section, 1u64).to_u64()
+    let dict_bytes_len = std.bytes.load_u32_le(section, 5u64).to_u64()
+    let offs_start = 9u64
+    let offs_count = dict_count + 1u64
+    if offs_count > (end - offs_start) / 4u64 { return .None }
+    let dict_start = offs_start + offs_count * 4u64
+    if dict_bytes_len > end - dict_start { return .None }
+    let dict_end = dict_start + dict_bytes_len
+    if end - dict_end < 4u64 { return .None }
+    if std.bytes.load_u32_le(section, offs_start) != 0u32 { return .None }
+    let prev_off = 0u64
+    for i in 0u64..dict_count {
+        let cur_off = std.bytes.load_u32_le(section, offs_start + (i + 1u64) * 4u64).to_u64()
+        if cur_off < prev_off || cur_off > dict_bytes_len { return .None }
+        let elen = cur_off - prev_off
+        if elen >= min_sym_len && elen <= max_sym_len {
+            let entry = section[dict_start + prev_off..dict_start + cur_off]
+            if want_syms.index_of_slice_opt(entry) is .Some(at) {
+                let sid = want_syms.values.get(at).to_u64()
+                // Dictionary strings are deduplicated; reject duplicates so lookup stays unique.
+                if sym_dict_id[sid] is .Some(_) { return .None }
+                sym_dict_id[sid] = .Some(i.to_u32())
+            }
+        }
+        prev_off = cur_off
+    }
+    if prev_off != dict_bytes_len { return .None }
+    let file_count = std.bytes.load_u32_le(section, dict_end).to_u64()
+    .Some(CatalogRefsHeader { dict_count, dict_bytes_len, dict_start, dict_end, file_count })
+}
+
+/// Parse and bounds-check one file record starting at `start` (non-empty UTF-8 `path`, 32-byte
+/// `digest`, zero reserved `flags` bits, `ns_count`, and `seg_bytes_len`).
+priv fn catalog_refs_next_row(section: [u8], start: u64) -> Option<CatalogRefsRowSpan> {
+    let end = section.len()
+    let pos = start
+    if end - pos < 4u64 { return .None }
+    let path_len = std.bytes.load_u32_le(section, pos).to_u64()
+    pos += 4u64
+    if path_len == 0u64 || path_len > end - pos { return .None }
+    let .Ok(path) = try std.bytes.to_str(section[pos..pos + path_len]) else { return .None }
+    pos += path_len
+    if end - pos < 37u64 { return .None }
+    let digest = blood_core.ContentDigest.load_le(section, pos)?
+    let flags = section[pos + 32u64]
+    if flags > CATALOG_REFS_FLAG_MASK { return .None }
+    let ns_count = std.bytes.load_u32_le(section, pos + 33u64).to_u64()
+    pos += 37u64
+    if ns_count > (end - pos) / 4u64 { return .None }
+    let ns_start = pos
+    pos += ns_count * 4u64
+    if end - pos < 4u64 { return .None }
+    let seg_len = std.bytes.load_u32_le(section, pos).to_u64()
+    pos += 4u64
+    if seg_len > end - pos { return .None }
+    let seg_start = pos
+    let seg_end = pos + seg_len
+    .Some(CatalogRefsRowSpan {
+        start, end: seg_end, path: move path, digest, flags,
+        ns_start, ns_count, seg_start, seg_end,
+    })
+}
+
+/// Decode and validate a row's strictly increasing `ns_ids` against `dict_count`. When `scope_pkg`
+/// is `.Some(pkg)`, also reject flagged rows touching a watched namespace and append matching
+/// non-empty group indices into `matched` (kept distinct by strictly increasing `ns_ids` and
+/// unique watched dictionary entries).
+priv fn catalog_refs_scan_ns_ids(
+    section: [u8],
+    row: CatalogRefsRowSpan,
+    dict_count: u32,
+    scope_pkg: Option<blood.PackageId>,
+    ns_to_group: Map<PkgNsId, u32>,
+    group_labels: [Set<u32>],
+    mut matched: Vec<u32>,
+) -> bool {
+    let prev_nid = 0u32
+    for k in 0u64..row.ns_count {
+        let nid = std.bytes.load_u32_le(section, row.ns_start + k * 4u64)
+        if nid >= dict_count || (k != 0u64 && nid <= prev_nid) { return false }
+        prev_nid = nid
+        if scope_pkg is .Some(pkg)
+            && ns_to_group.get_cloned(PkgNsId { pkg, ns_id: nid }) is .Some(g)
+        {
+            if row.flags != 0u8 { return false }
+            if group_labels[g.to_u64()].len() != 0u64 { matched.push(g) }
+        }
+    }
+    true
+}
+
+priv fn catalog_refs_row_ids_ok(
+    section: [u8],
+    row: CatalogRefsRowSpan,
+    dict_count: u32,
+    empty_ns: Map<PkgNsId, u32>,
+    empty_want: Set<u32>,
+) -> bool {
+    let no_groups: Vec<Set<u32>> = []
+    let no_matched: Vec<u32> = []
+    if !catalog_refs_scan_ns_ids(
+        section, row, dict_count, .None, empty_ns, no_groups.view_of(), mut no_matched,
+    ) {
+        return false
+    }
+    let budget = 0u64
+    catalog_refs_segs_hit(
+        section[row.seg_start..row.seg_end], dict_count,
+        no_groups.view_of(), no_matched.view_of(), empty_want, mut budget,
+    ) is .Some(false)
+}
+
+priv fn catalog_refs_watch_segs(
+    mut syms: Map<Vec<u8>, u32>,
+    mut dict_id: Vec<Option<u32>>,
+    mut min_len: u64,
+    mut max_len: u64,
+    raw: str,
+) -> bool {
+    let scan = 0u64
+    while catalog_refs_next_seg(raw, mut scan) is .Some((lo, hi)) {
+        if dict_id.len() >= std.u32.MAX.to_u64() { return false }
+        let seg: str = raw[lo..hi].clone()
+        let _ = catalog_refs_intern_watch(mut syms, mut dict_id, mut min_len, mut max_len, seg)
+    }
+    true
+}
+
+/// Merge `updated` (added or edited files) into an authenticated `Present` v5 `refs_section` in
+/// `O(|prior| + |updated| log |updated|)` without indexing prior dictionary entries. Existing
+/// dictionary ids `0..old_dict_count` stay fixed, new strings are appended in sorted order, and
+/// untouched file records are copied verbatim after validating their framing and ids against
+/// `old_dict_count`. Fails closed to `.None` on `Absent`, malformed, or oversized inputs, or
+/// duplicate `updated` paths.
+priv fn catalog_refs_merge(
+    prior: [u8],
+    move updated: Vec<blood.ingest.FileSurfaceRefs>,
+) -> Option<Vec<u8>> {
+    if prior.len() > CATALOG_INDEX_MAX_BODY { return .None }
+    if prior.len() < CATALOG_REFS_MIN_PRESENT || prior[0] != CATALOG_REFS_PRESENT { return .None }
+    if updated.len() > std.u32.MAX.to_u64() { return .None }
+    catalog_refs_sort_rows(mut updated)
+    let want_syms = Map.new<Vec<u8>, u32>()
+    let sym_dict_id: Vec<Option<u32>> = []
+    let min_sym_len = std.u64.MAX
+    let max_sym_len = 0u64
+    for i in 0u64..updated.len() {
+        let r = updated[i]
+        if r.path.len() == 0u64 || r.path.len() > std.u32.MAX.to_u64() { return .None }
+        if i != 0u64 && !(updated[i - 1u64].path.cmp(r.path) is .Less) { return .None }
+        for ns in r.refs.namespaces {
+            if sym_dict_id.len() >= std.u32.MAX.to_u64() { return .None }
+            let _ = catalog_refs_intern_watch(
+                mut want_syms, mut sym_dict_id, mut min_sym_len, mut max_sym_len, ns,
+            )
+        }
+        for p in r.refs.paths {
+            if !catalog_refs_watch_segs(
+                mut want_syms, mut sym_dict_id, mut min_sym_len, mut max_sym_len, p,
+            ) { return .None }
+        }
+        for m in r.refs.dot_members {
+            if !catalog_refs_watch_segs(
+                mut want_syms, mut sym_dict_id, mut min_sym_len, mut max_sym_len, m,
+            ) { return .None }
+        }
+    }
+    let hdr = catalog_refs_scan_dict(
+        prior, want_syms, mut sym_dict_id, min_sym_len, max_sym_len,
+    )?
+    let dict = CatalogRefsDict {
+        map: Map.with_capacity<str, u32>(want_syms.len()),
+        bytes: std.bytes.Bytes.new(),
+        offs: [],
+        next_id: hdr.dict_count,
+        base_bytes: hdr.dict_bytes_len,
+    }
+    let missing: Vec<str> = []
+    let want_keys = want_syms.keys_view()
+    for at in 0u64..want_keys.len() {
+        let sid = want_syms.values.get(at).to_u64()
+        let .Ok(text) = try std.bytes.to_str(want_keys[at].view_of()) else { return .None }
+        match sym_dict_id[sid] {
+            .Some(id) => dict.map.insert_str_view(text, id)
+            .None => missing.push(move text)
+        }
+    }
+    missing.sort_unstable_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+    for s in missing { let _ = dict.intern(s)? }
+    let new_dict_count = dict.next_id
+    let new_dict_bytes_len = hdr.dict_bytes_len.saturating_add(dict.bytes.len())
+    if new_dict_count > std.u32.MAX.to_u64() || new_dict_bytes_len > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let new_offs_bytes = (new_dict_count + 1u64).saturating_mul(4u64)
+    let prefix_len = 1u64.saturating_add(8u64).saturating_add(new_offs_bytes)
+        .saturating_add(new_dict_bytes_len).saturating_add(4u64)
+    if prefix_len > CATALOG_INDEX_MAX_BODY { return .None }
+    let prior_files_len = prior.len() - (hdr.dict_end + 4u64)
+    let cap = std.num.min<u64>(
+        prefix_len.saturating_add(prior_files_len)
+            .saturating_add(updated.len().saturating_mul(256u64)),
+        CATALOG_INDEX_MAX_BODY,
+    )
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte(CATALOG_REFS_PRESENT)
+    out.push_u32_le(new_dict_count.to_u32())
+    out.push_u32_le(new_dict_bytes_len.to_u32())
+    out.push_bytes(prior[9u64..hdr.dict_start])
+    for off in dict.offs { out.push_u32_le(off) }
+    out.push_bytes(prior[hdr.dict_start..hdr.dict_end])
+    out.push_bytes(dict.bytes.view_of())
+    let file_count_at = out.len()
+    out.push_u32_le(0u32)
+    let old_dict_count = hdr.dict_count.to_u32()
+    let empty_ns = Map.new<PkgNsId, u32>()
+    let empty_want = Set.new<u32>()
+    let scratch = CatalogRefsScratch {}
+    let pos = hdr.dict_end + 4u64
+    let ui = 0u64
+    let out_files = 0u64
+    let prev_path = ""
+    let has_prev = false
+    for _ in 0u64..hdr.file_count {
+        let row = catalog_refs_next_row(prior, pos)?
+        if has_prev && !(prev_path.cmp(row.path) is .Less) { return .None }
+        // Validate prior ids against `old_dict_count` so an out-of-range id cannot become valid
+        // once new dictionary entries are appended.
+        if !catalog_refs_row_ids_ok(prior, row, old_dict_count, empty_ns, empty_want) {
+            return .None
+        }
+        pos = row.end
+        while ui < updated.len() && updated[ui].path.cmp(row.path) is .Less {
+            if !catalog_refs_encode_row(updated[ui], mut dict, mut scratch, mut out) {
+                return .None
+            }
+            if out_files >= std.u32.MAX.to_u64() { return .None }
+            out_files += 1u64
+            ui += 1u64
+        }
+        if ui < updated.len() && updated[ui].path.cmp(row.path) is .Equal {
+            if !catalog_refs_encode_row(updated[ui], mut dict, mut scratch, mut out) {
+                return .None
+            }
+            if out_files >= std.u32.MAX.to_u64() { return .None }
+            out_files += 1u64
+            ui += 1u64
+        } else {
+            let raw_len = row.end - row.start
+            if out.len() > CATALOG_INDEX_MAX_BODY || raw_len > CATALOG_INDEX_MAX_BODY - out.len() {
+                return .None
+            }
+            out.push_bytes(prior[row.start..row.end])
+            if out_files >= std.u32.MAX.to_u64() { return .None }
+            out_files += 1u64
+        }
+        prev_path = move row.path
+        has_prev = true
+    }
+    if pos != prior.len() { return .None }
+    while ui < updated.len() {
+        if !catalog_refs_encode_row(updated[ui], mut dict, mut scratch, mut out) { return .None }
+        if out_files >= std.u32.MAX.to_u64() { return .None }
+        out_files += 1u64
+        ui += 1u64
+    }
+    if dict.next_id != new_dict_count { return .None }
+    let out_vec = out.into_vec()
+    std.bytes.store_u32_le(mut out_vec.items, file_count_at, out_files.to_u32())
+    .Some(move out_vec)
+}
+
+/// Verify that no in-scope unedited file can observe any private declaration in `born` during M2
+/// name projection, given an authenticated `Present` `refs_section` and the live `files` digest
+/// map. Public identifier-like items always return `false` because workspaces containing `std`
+/// carry `quote` and `needs_full_dots` files and mounted `std` fails closed in the caller.
+///
+/// Precondition: `qv2_born_fresh_check` already returned `.NeedsRefs` (no declaration-claim
+/// collision, no reserved/prelude/implicit/quote/testing-alias name, no builtin dot namespace, and
+/// no sealed or born declaration sitting at, under, or as a prefix of a born item's namespace),
+/// and no standard library is mounted. Fails closed on `Absent`, malformed framing or segment
+/// deltas, missing or digest-drifted same-package files, `has_quote`, `needs_full_dots` (which
+/// covers `@deriver`), or any matching path segment or dot member in the same namespace.
+priv fn catalog_refs_allow_born(
+    section: [u8],
+    born: [V2Decl],
+    pkgs: Vec<blood.PkgMeta>,
+    edited: Set<str>,
+    files: Map<str, blood_core.ContentDigest>,
+) -> bool {
+    let end = section.len()
+    if end < CATALOG_REFS_MIN_PRESENT || section[0] != CATALOG_REFS_PRESENT { return false }
+    let want_syms = Map.new<Vec<u8>, u32>()
+    let sym_dict_id: Vec<Option<u32>> = []
+    let min_sym_len = std.u64.MAX
+    let max_sym_len = 0u64
+    let priv_pkgs = Set.new<blood.PackageId>()
+    let group_of = Map.new<PrivNsSym, u32>()
+    let group_keys: Vec<PrivNsSym> = []
+    let group_label_syms: Vec<Vec<u32>> = []
+    for b in born {
+        let .Item { scope, ns, name } = b.key else { return false }
+        if ns != b.name.ns || name != b.name.label { return false }
+        if b.is_test && !qv2_ident_label(b.name.label) { continue }
+        if !(scope is .Private { .. }) { return false }
+        if !qv2_ident_label(b.name.label) { return false }
+        if b.name.label == "std" || b.name.label == "self" || b.name.label == "Self" {
+            return false
+        }
+        let pkg = blood.ingest.pkg_id_of_path(pkgs, b.path)
+        let _ = priv_pkgs.insert(pkg)
+        let ns_sym = catalog_refs_intern_watch(
+            mut want_syms, mut sym_dict_id, mut min_sym_len, mut max_sym_len, b.name.ns,
+        )
+        let lbl_sym = catalog_refs_intern_watch(
+            mut want_syms, mut sym_dict_id, mut min_sym_len, mut max_sym_len, b.name.label,
+        )
+        let gk = PrivNsSym { pkg, ns_sym }
+        let gi = match group_of.get_cloned(gk) {
+            .Some(idx) => idx.to_u64()
+            .None => {
+                let idx = group_keys.len()
+                group_of.insert(gk, idx.to_u32())
+                group_keys.push(gk)
+                group_label_syms.push([])
+                idx
+            }
+        }
+        group_label_syms[gi].push(lbl_sym)
+    }
+    let .Some(hdr) = catalog_refs_scan_dict(
+        section, want_syms, mut sym_dict_id, min_sym_len, max_sym_len,
+    ) else { return false }
+    let ns_to_group = Map.new<PkgNsId, u32>()
+    let group_labels: Vec<Set<u32>> = Vec.with_capacity(group_keys.len())
+    let any_want = Set.new<u32>()
+    let multi_group = group_keys.len() > 1u64
+    for gi in 0u64..group_keys.len() {
+        let gk = group_keys[gi]
+        if sym_dict_id[gk.ns_sym.to_u64()] is .Some(nid) {
+            ns_to_group.insert(PkgNsId { pkg: gk.pkg, ns_id: nid }, gi.to_u32())
+        }
+        let lset = Set.new<u32>()
+        for lsym in group_label_syms[gi] {
+            if sym_dict_id[lsym.to_u64()] is .Some(lid) {
+                let _ = lset.insert(lid)
+                if multi_group { let _ = any_want.insert(lid) }
+            }
+        }
+        group_labels.push(move lset)
+    }
+    let need_in_scope = 0u64
+    if priv_pkgs.len() != 0u64 {
+        for p in files.keys_view() {
+            if !edited.contains_str(p) && priv_pkgs.contains(blood.ingest.pkg_id_of_path(pkgs, p)) {
+                need_in_scope += 1u64
+            }
+        }
+    }
+    let dict_count = hdr.dict_count.to_u32()
+    let pos = hdr.dict_end + 4u64
+    let seen_in_scope = 0u64
+    let prev_path = ""
+    let has_prev = false
+    let matched: Vec<u32> = []
+    let probe_budget = end.saturating_mul(CATALOG_REFS_PROBE_FACTOR)
+    for _ in 0u64..hdr.file_count {
+        let .Some(row) = catalog_refs_next_row(section, pos) else { return false }
+        if has_prev && !(prev_path.cmp(row.path) is .Less) { return false }
+        pos = row.end
+        let scope_pkg: Option<blood.PackageId> = .None
+        if priv_pkgs.len() != 0u64 && !edited.contains_str(row.path) {
+            let f_pkg = blood.ingest.pkg_id_of_path(pkgs, row.path)
+            if priv_pkgs.contains(f_pkg) {
+                let .Some(cur_dig) = files.get_cloned_str(row.path) else { return false }
+                if cur_dig != row.digest { return false }
+                seen_in_scope += 1u64
+                scope_pkg = .Some(f_pkg)
+            }
+        }
+        matched.clear()
+        if !catalog_refs_scan_ns_ids(
+            section, row, dict_count, scope_pkg, ns_to_group, group_labels.view_of(), mut matched,
+        ) {
+            return false
+        }
+        let hit = catalog_refs_segs_hit(
+            section[row.seg_start..row.seg_end], dict_count,
+            group_labels.view_of(), matched.view_of(), any_want, mut probe_budget,
+        )
+        if !(hit is .Some(false)) { return false }
+        prev_path = move row.path
+        has_prev = true
+    }
+    pos == end && seen_in_scope == need_in_scope
+}

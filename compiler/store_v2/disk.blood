@@ -179,17 +179,13 @@ pub fn Session.load_page(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.F
 
 pub fn Session.roots(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let head = s.current()
-    s.load_page(fd, mut bfd, head.image.definitions)?
-    s.load_page(fd, mut bfd, head.image.bindings)?
-    s.load_page(fd, mut bfd, head.image.assets)?
-    s.load_page(fd, mut bfd, head.indexes)?
+    for h in snapshot_roots(head) {
+        s.load_page(fd, mut bfd, h)?
+    }
     let ix = s.store.pages.indexes(head) ?? fail DiskFault.Corrupt
-    s.load_page(fd, mut bfd, ix.names)?
-    s.load_page(fd, mut bfd, ix.candidates)?
-    s.load_page(fd, mut bfd, ix.references)?
-    s.load_page(fd, mut bfd, ix.retired)?
-    s.load_page(fd, mut bfd, ix.asset_paths)?
-    s.load_page(fd, mut bfd, ix.members)?
+    for h in index_roots(ix) {
+        s.load_page(fd, mut bfd, h)?
+    }
 }
 
 /// A scrub needs every byte. Read an adjacent run together and drop its
@@ -335,7 +331,7 @@ priv fn audit_session(
     cached_std_index: Option<view StdIndex> = .None,
 ) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     s.read_epoch += 1
-    let durable_gen = s.anchor.fence.generation.value != 0
+    let durable_gen = s.anchor.log_gen != 0
     errdefer {
         if durable_gen { reset_backing_state(mut s) }
     }
@@ -344,6 +340,20 @@ priv fn audit_session(
     admit_history_with(mut s, fd)?
     if s.history_len > s.store.versions.len() || s.history_len != s.durable_count { fail DiskFault.Corrupt }
     if std.sys.Fs.size(fd)? < s.anchor.extent { fail DiskFault.Corrupt }
+    let std_seed = resolve_std_seed(mut s, fd)?
+    if has_named_heads(s.anchor, s.base, s.tail_heads) {
+        let entries = reconcile_head_table(
+            fd, s.base, s.anchor, s.durable_issued, s.tail_heads,
+            std_seed, mut s.reads,
+        )?
+        for e in entries {
+            let id = e.snapshot.id()
+            if durable_snapshot_at(s.store, s.history_len, id) != .Some(e.snapshot) {
+                fail DiskFault.Corrupt
+            }
+        }
+    }
+    s.heads_verified = true
     s.blocks.clear()
     s.directory.pages.clear()
     let fresh = Forest.new()
@@ -479,20 +489,43 @@ pub fn replay(mut store: Store, frame: Frame, prior: Option<Anchor>, raw: [u8], 
         if store.versions.contains(id) || !reachable(store, s.parents) { fail DiskFault.Corrupt }
         store.versions.insert(id, s)
     }
-    let head = store.versions.get(frame.fence.head) ?? fail DiskFault.Corrupt
-    store_set_tip(mut store, head, frame.fence.head)
-    seal_replay(mut store, frame, prior, raw, end)?
+    let target = store.versions.get(frame.fence.head) ?? fail DiskFault.Corrupt
+    seal_replay(mut store, frame, target, prior, raw, end)?
 }
 
 priv fn seal_replay(
-    mut store: Store, frame: Frame, prior: Option<Anchor>, raw: [u8], end: u64,
+    mut store: Store,
+    frame: Frame,
+    target: blood_core.Snapshot,
+    prior: Option<Anchor>,
+    raw: [u8],
+    end: u64,
 ) -> Anchor fails { DiskFault } {
-    store.writer = frame.writer
-    store.scope = frame.fence.scope
-    store.serial = frame.fence.generation.value
-    store_set_issued(mut store, frame.issued)
-    if store.fence() != frame.fence { fail DiskFault.Corrupt }
-    Anchor { format: layout(prior), serial: frame.serial, fence: frame.fence, journal: end, extent: frame.end, checksum: wal_address(raw) }
+    if prior is .Some(a) && a.log_gen == 0 && frame.std_genesis is .Some(sg) {
+        if !store.versions.contains(sg) { fail DiskFault.Corrupt }
+    }
+    let next_fence = if frame.head is .Default {
+        store.writer = frame.writer
+        store.scope = frame.fence.scope
+        store.serial = frame.fence.generation.value
+        store.issued = frame.issued
+        store_set_tip(mut store, target, frame.fence.head)
+        if store.fence() != frame.fence { fail DiskFault.Corrupt }
+        frame.fence
+    } else {
+        let .Some(a) = prior else { fail DiskFault.Corrupt }
+        if frame.fence.exact != store_exact(target.image, frame.issued) {
+            fail DiskFault.Corrupt
+        }
+        // Advance only the store-wide allocator watermark; keep Default's cursor and exact intact.
+        store.issued = frame.issued
+        a.fence
+    }
+    Anchor {
+        format: layout(prior), serial: frame.serial, fence: next_fence, journal: end,
+        extent: frame.end, checksum: wal_address(raw), log_gen: frame.log_gen,
+        std_genesis: frame.std_genesis, heads: frame.heads,
+    }
 }
 
 priv fn read_frame(wal: std.os.Fd, at: u64, end: u64, mut reads: Reads) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -519,19 +552,27 @@ priv fn read_records(
     raw
 }
 
-/// Recover the store tip at `dir`. `backing` supplies the running toolchain's immutable
-/// `backing.pack` / `genesis.k2` directory and verification mode when `dir` holds a digest-only
-/// `backing.seal` (never resolved from `dir` itself). Under `BackingVerify.Audit`, a published
-/// `backing.seal` store is audited in full while holding the shared `$dir/owner` lock.
+/// Recover the tip of `head` at `dir` (defaulting to `HeadId.Default`). `backing` supplies the
+/// running toolchain's immutable `backing.pack` / `genesis.k2` directory and verification mode
+/// when `dir` holds a digest-only `backing.seal` (never resolved from `dir` itself). Under
+/// `BackingVerify.Audit`, a published `backing.seal` store is audited in full while holding the
+/// shared `$dir/owner` lock. For `HeadId.Default`, reads no `HeadTable` except on that sealed
+/// `BackingVerify.Audit` path, which runs `audit_session` and reconciles the table; the first
+/// `prepare`, `checkout`, or `publish` on a `Default` session whose store has named heads
+/// reconciles `HeadTable` before allocating or advancing `HEAD`. For an absent
+/// named head, returns a session at generation 0 seeded from `std_genesis` (when recorded) or
+/// `genesis()`, preserving the store-wide `issued` watermark so new `DefId`s never collide with
+/// other heads.
 pub fn recover_tip(
     dir: str,
     backing: StdBacking = blood.store_v2.StdBacking.empty(),
+    head: HeadId = .Default,
 ) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let lock = lock_owner(dir, .Shared, .None)?
     defer std.sys.close_quiet(move lock)
     let ledger = std.bytes.Bytes.new()
-    let session = session_at(dir, disk_anchor(dir)?, true, backing.dir, mut ledger)?
-    if backing.verify is .Audit && session.anchor.fence.generation.value != 0 {
+    let session = session_at(dir, disk_anchor(dir)?, true, backing.dir, mut ledger, head)?
+    if backing.verify is .Audit && session.anchor.log_gen != 0 {
         let is_sealed = match open_backing_pin(dir)? {
             .Absent => false
             .Local(fd, _) => { std.sys.close_quiet(move fd); false }
@@ -548,18 +589,24 @@ priv fn session_at(
     thin: bool,
     std_backing_dir: Option<str>,
     mut ledger: std.bytes.Bytes,
+    head: HeadId = .Default,
 ) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let fd = read_part(dir, anchor.format, "objects")?
     defer std.sys.close_quiet(move fd)
     let reads = Reads { pages: 1, bytes: head_bytes(anchor).len() }
-    let inv = inventory(dir, anchor, fd, thin, mut ledger, mut reads)?
+    let inv = inventory(dir, anchor, fd, thin, mut ledger, mut reads, head)?
     let history_len = inv.store.versions.len()
     let sparse = thin && (inv.count > history_len || inv.base is .Some(_))
+    let durable_issued = inv.store.issued
+    let heads_verified = !(head is .Default) || !has_named_heads(anchor, inv.base, inv.tail_heads)
     let session = Session {
-        dir: dir.clone(), store: move inv.store, anchor, history_len,
-        base: move inv.base, directory: Directory { pages: [] }, frames: move inv.frames,
-        durable_count: inv.count, std_backing_dir: normalize_std_backing_dir(std_backing_dir),
-        sparse, latest: inv.latest, blocks: [], reads
+        dir: dir.clone(), store: move inv.store, anchor, head, head_fence: inv.head_fence,
+        default_issued: inv.default_issued, durable_issued,
+        tail_heads: move inv.tail_heads, heads_verified,
+        history_len, base: move inv.base, directory: Directory { pages: [] },
+        frames: move inv.frames, durable_count: inv.count,
+        std_backing_dir: normalize_std_backing_dir(std_backing_dir),
+        sparse, latest: inv.latest, blocks: [], reads,
     }
     let bfd: Option<std.os.Fd> = .None
     defer close_backing_fd(move bfd)

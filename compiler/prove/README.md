@@ -5,9 +5,12 @@
 `compiler/prove` is a certificate-checking verifier, not a proof assistant. Entry points in
 `compiler/prove/verify_bir.blood` (with helpers under `compiler/prove/bir/`) share one `BirCfg` across structural/SSA/type checks, numeric
 abstract interpretation (`compiler/prove/kernel.blood`, `compiler/prove/domain.blood`),
-and ownership checks (`compiler/prove/verify_bir_own.blood`), discharging provable bounds, overflow,
+and ownership checks (`compiler/prove/verify_bir_own.blood`, helpers under `compiler/prove/own/`), discharging provable bounds, overflow,
 negation, division, and shift guards. Planning (`compiler/link/plan_unit.blood`) runs
-`infer_and_verify_unit` (`Mode.Infer`); direct emission (`compiler/emit/direct/bucket.blood`) requires
+`infer_and_verify_unit` (`Mode.Infer`) for specializations and `plan_unit_bir`, while `Access`
+concrete planning runs `verify_unit_defer_infer` (`Mode.Check` on `has_proof_sites` plus ownership)
+and `Instance` completes `Mode.Infer` via `infer_verified_unit` from captured `InferHints`; direct
+emission (`compiler/emit/direct/bucket.blood`) requires
 a `VerifiedUnit` token minted solely by `verify_direct_unit` after checking the body and attached
 leaves in `Mode.Check`; non-emitting callers (`compiler/link/link.blood`) scan `types`, `structs`, and
 `enums` (checking `def`/enum-group indices against `refs.len()`, without inspecting `refs` rows) once

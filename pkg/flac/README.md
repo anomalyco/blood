@@ -24,7 +24,8 @@ encoded channel order (RFC 9639 §9.1.3; `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` in
 Vorbis comments is not parsed, §8.6.2). `audio.format.frame_bytes()` gives this
 stride. The byte limit applies
 to decoded PCM, including streams with an unknown sample count. The decoder also
-uses up to one block of scratch per channel. `flac.decode_into(file, byte_limit,
+uses up to one block of scratch per channel (8 bytes per sample as `i64`, up to
+about 4 MiB for 8 channels of 65,535 samples). `flac.decode_into(file, byte_limit,
 mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on error.
 
 - **Input:** one `fLaC` stream, 4–32 bits per sample with one to eight channels and a constant format
@@ -49,8 +50,9 @@ mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on erro
   the integer coefficients it writes. It chooses order 12 only when the
   entire subframe takes fewer bits than the initial choice, including the
   warm-up samples and coefficients. Blood checks every prediction error
-  for the twelve-tap filter. If any magnitude reaches 2^31, it keeps the
-  initial choice (RFC 9639 §9.2.7).
+  for the twelve-tap filter, and for 32-bit and non-byte-multiple depths
+  it also checks fixed (orders 0-4) and eight-tap linear candidates. If
+  any magnitude reaches 2^31, it rejects that candidate (RFC 9639 §9.2.7).
   Blood estimates stereo layouts from first differences. On blocks of
   at least 128 samples per channel, it rechecks close calls that favor
   independent channels. It samples up to 128 positions. Second differences
@@ -81,8 +83,9 @@ sample count and `FramePosition`). Packets may be decoded in any order after
 seeking; when `STREAMINFO` declares a nonzero total sample count, single-frame
 calls verify that the frame lies within `total` and that a block shorter than
 `min_block` ends at `total` (when total is zero, any block shorter than
-`min_block` is allowed). Single-frame calls reject trailing bytes and do not
-verify the stream-wide MD5.
+`min_block` is allowed). The first valid frame latches the blocking-strategy bit
+and later packets that flip it fail with `Error.Malformed` (RFC 9639 §9.1).
+Single-frame calls reject trailing bytes and do not verify the stream-wide MD5.
 
 For streaming or container-framed encoding, construct a reusable `flac.Encoder`
 with `Encoder.new(format)` and call `encode_frame` or `encode_frame_into` (which

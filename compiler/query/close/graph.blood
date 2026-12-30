@@ -135,21 +135,56 @@ pub fn close_cold_walk(roots: RootSpec, target: str, summaries: Map<CloseNode, U
     (nodes, test_cones)
 }
 
-/// Allocator boundaries whose native host probes or `mmap`/`munmap` paths are bypassed under the
-/// BIR VM, so cones reaching host effects only through them drop to uncached `.RunDependent`.
-priv fn is_run_dependent_alloc_boundary(s: UnitSummary) -> bool {
-    (s.flags.bits & UNIT_FLAG_VM_STRING_ALLOC) != 0 || is_rt_scratch_boundary(s.id)
+/// Trusted, ABI-checked `std.rt.str_with_capacity` / `std.rt.str_reserve` boundary intercepted by
+/// the BIR VM and deterministic per `(engine, target, guard, BLOOD_RT_*)`.
+@inline
+priv fn is_vm_string_alloc_boundary(s: UnitSummary) -> bool {
+    (s.flags.bits & UNIT_FLAG_VM_STRING_ALLOC) != 0
 }
 
-/// The VM implements `str_with_capacity` and `str_reserve`, and `ScratchU{32,64}.{new,wipe}`
-/// take their portable `std.buf.filled` branch when `std.perf.steps() != 0`. Keep their native
-/// bodies in the cone digest, but count their allocator probes only if another path reaches them.
-/// Neither verdict can be cached, and ordinary tests still default to native execution.
+/// Runtime boundaries whose native host probes, pool/lockdep/scheduler hooks, or `mmap`/`munmap`
+/// paths are bypassed under the BIR VM. String allocators drop to engine-bound `.TargetPure` (or
+/// `.Sandboxed`/`.RunDependent` when reached alongside independent effects); `std.rt`
+/// run-dependent boundaries (`enter_blocking`, `exit_blocking`, `lockdep_dispatch`,
+/// `det_sched_dispatch`, and `ScratchU{32,64}.{new,wipe}`, whose `mapped` field `std.rt` callers
+/// can inspect after a `MAP_FAILED` fallback) stay uncached `.RunDependent`.
+@inline
+priv fn is_vm_bypassed_boundary(s: UnitSummary) -> bool {
+    is_vm_string_alloc_boundary(s) || is_rt_run_dependent_boundary(s.id)
+}
+
+/// The VM implements `str_with_capacity` and `str_reserve`; `enter_blocking`, `exit_blocking`,
+/// `lockdep_dispatch`, and `det_sched_dispatch` return immediately when `std.perf.steps() != 0`;
+/// and `ScratchU{32,64}.{new,wipe}` take their portable `std.buf.filled` branch when
+/// `std.perf.steps() != 0`. Keep their native bodies in the cone digest, but count their host
+/// effects only if another path reaches them.
 priv fn native_effects(nodes: Vec<ClosedNodeEntry>, tests: Vec<blood.ingest.Lineage>) -> Vec<bool> {
     close_test_reaches(nodes, tests, |s: UnitSummary| -> TestReach {
-        if is_run_dependent_alloc_boundary(s) { return .Boundary }
+        if is_vm_bypassed_boundary(s) { return .Boundary }
         if TestTier.from_flags(s.flags.bits) is .HostEffectful { return .Source }
         for edge in s.callees { if edge is .Runtime { return .Source } }
+        .Follow
+    })
+}
+
+/// Whether each test reaches a `RunDependent` unit (or a `std.rt` run-dependent boundary) along a
+/// path that does not pass through a VM-handled string allocator.
+priv fn run_dependent_effects(nodes: Vec<ClosedNodeEntry>, tests: Vec<blood.ingest.Lineage>) -> Vec<bool> {
+    close_test_reaches(nodes, tests, |s: UnitSummary| -> TestReach {
+        if is_vm_string_alloc_boundary(s) { return .Boundary }
+        if is_rt_run_dependent_boundary(s.id) || (s.flags.bits & UNIT_FLAG_RUN_DEPENDENT) != 0 {
+            return .Source
+        }
+        .Follow
+    })
+}
+
+/// Whether each test reaches a `Sandboxed` capability along a path that does not pass through a
+/// VM-handled string allocator.
+priv fn sandbox_effects(nodes: Vec<ClosedNodeEntry>, tests: Vec<blood.ingest.Lineage>) -> Vec<bool> {
+    close_test_reaches(nodes, tests, |s: UnitSummary| -> TestReach {
+        if is_vm_string_alloc_boundary(s) { return .Boundary }
+        if (s.flags.bits & UNIT_FLAG_SANDBOX_CAP) != 0 { return .Source }
         .Follow
     })
 }
@@ -202,9 +237,11 @@ pub fn test_cone_digest(units: Vec<(blood.link.UnitId, blood.Hash)>, layers: Vec
 
 /// Per-test `TestConeSpec` rows: empty for `Main`; for `Tests`, each test's reachable subset of
 /// `nodes`, its worst `TestTier` from the reached `UnitFlags`, and `test_cone_digest` over the cone.
-/// If the cohort includes a VM-handled string allocator or a `std.rt` scratch-buffer boundary,
-/// one shared reverse walk distinguishes its own host probes from effects reachable independently,
-/// dropping cones with no other host effect from `.HostEffectful` to uncached `.RunDependent`.
+/// If the cohort includes a VM-handled string allocator or a `std.rt` run-dependent boundary,
+/// shared reverse walks distinguish their own host effects from effects reachable independently:
+/// `std.rt` run-dependent boundary cones drop to uncached `.RunDependent`, while cones whose only
+/// host effects sit behind `UNIT_FLAG_VM_STRING_ALLOC` drop to their worst independent tier floored
+/// at `.TargetPure` (`.RunDependent`, `.Sandboxed`, or `.TargetPure`, paired with `engine_bound`).
 /// One bottom-up pass: components are condensed sinks first (`compiler.csr_sccs`), a component's cone is
 /// its members' bits OR its successors' cones (a successor's bits are freed once its last reacher
 /// has read them), and a test's digest streams its cone's set bits, which rank order makes the
@@ -222,14 +259,38 @@ pub fn close_build_test_cones(roots: RootSpec, target: str, nodes: Vec<ClosedNod
     if tests.len() == 0 { return Vec.new<TestConeSpec>() }
     let g = cone_graph(nodes, layout_digests, tests)
     let cones = cone_specs(g, tests, target)
-    let has_alloc_boundary = for e in nodes {
-        if is_run_dependent_alloc_boundary(e.summary) { break true }
-    } else { false }
-    if has_alloc_boundary {
+    let has_str_alloc = false
+    let has_rt_run_dep = false
+    for e in nodes {
+        if is_vm_string_alloc_boundary(e.summary) { has_str_alloc = true }
+        else if is_rt_run_dependent_boundary(e.summary.id) { has_rt_run_dep = true }
+        if has_str_alloc && has_rt_run_dep { break }
+    }
+    if has_str_alloc || has_rt_run_dep {
         let host = native_effects(nodes, tests)
-        for i in 0..cones.len() {
-            if g.roots[i] != std.u64.MAX && cones[i].tier is .HostEffectful && !host[i] {
-                cones[i].tier = .RunDependent
+        let any_drop = for i in 0..cones.len() {
+            if g.roots[i] != std.u64.MAX && cones[i].tier is .HostEffectful | .RunDependent && !host[i] {
+                break true
+            }
+        } else { false }
+        if any_drop && has_str_alloc {
+            let run_dep = run_dependent_effects(nodes, tests)
+            let sandbox = sandbox_effects(nodes, tests)
+            for i in 0..cones.len() {
+                if g.roots[i] != std.u64.MAX && cones[i].tier is .HostEffectful | .RunDependent && !host[i] {
+                    let next: TestTier = if run_dep[i] { .RunDependent }
+                        else if sandbox[i] { .Sandboxed }
+                        else { .TargetPure }
+                    if next != cones[i].tier {
+                        cones[i] = TestConeSpec.of(next, target, cones[i].test_def, cones[i].cone_obj_digest)
+                    }
+                }
+            }
+        } else if any_drop {
+            for i in 0..cones.len() {
+                if g.roots[i] != std.u64.MAX && cones[i].tier is .HostEffectful && !host[i] {
+                    cones[i] = TestConeSpec.of(.RunDependent, target, cones[i].test_def, cones[i].cone_obj_digest)
+                }
             }
         }
     }

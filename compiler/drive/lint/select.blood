@@ -606,6 +606,65 @@ priv fn lint_k2_finish_duplicate_domains(
     }
 }
 
+/// Selected-definition state for `SharedCoreFanIn`: scoped to the selected set so targeted
+/// single-file runs never emit findings on unselected files or force-load unselected CFGs.
+priv struct LintSharedCoreState {
+    priv enabled: bool = false
+    priv selected_priv_fns: Set<blood_core.DefId> = Set.new()
+    priv edges: Vec<(blood_core.DefId, str)> = []
+}
+
+/// Group recorded thin-wrapper edges by selected non-public helper `DefId` and emit deterministic
+/// `shared_core_fan_in` findings anchored on each helper with 3 or more distinct public wrappers.
+priv fn lint_finish_shared_core(
+    move state: LintSharedCoreState,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+    cfg: blood.lint.LintConfig,
+    mut report: blood.lint.LintReport,
+    mut contexts: Map<str, blood.diag.DiagSpanContext>,
+    mut finding_paths: Map<str, str>,
+) {
+    if !state.enabled || state.edges.is_empty() || state.selected_priv_fns.is_empty() { return }
+    let LintSharedCoreState { selected_priv_fns, edges, .. } = move state
+    let grouped = Map.new<blood_core.DefId, Vec<str>>()
+    for (helper_id, wrapper_label) in move edges {
+        if !selected_priv_fns.contains(helper_id) { continue }
+        grouped.push_entry(helper_id, move wrapper_label)
+    }
+    if grouped.is_empty() { return }
+    let candidates: Vec<(str, str, str, blood_core.DefId)> = []
+    for helper_id in grouped.keys_view() {
+        let .Some(ei) = entry_at.get_cloned(helper_id) else { continue }
+        let entry = entries[ei]
+        let path = lint_k2_entry_path(sites, decls, entry.name, decl_at)
+        let full = blood.declared_join(entry.name.ns, entry.name.label)
+        let key = lint_k2_key(.Private, path, full)
+        let label = blood.ingest.vis_label(key)
+        if !blood.lint.shared_core_covers_helper(cfg, path, label) { continue }
+        candidates.push((key, label, path, helper_id))
+    }
+    candidates.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    for (key, label, path, helper_id) in move candidates {
+        let .Some(wrappers) = grouped.get_view(helper_id) else { continue }
+        let .Some(finding) = blood.lint.shared_core_finding(key, label, wrappers.view_of()) else { continue }
+        if !finding_paths.contains(key) {
+            finding_paths.insert(key.clone(), move path)
+        }
+        if !contexts.contains(key) {
+            if entry_at.get_cloned(helper_id) is .Some(ei) {
+                if sites.context(entries[ei].name) is .Some(ctx) {
+                    contexts.insert(key.clone(), .Store { ctx })
+                }
+            }
+        }
+        blood.lint.LintReport.push(mut report, move finding)
+    }
+}
+
 /// Everything Wave 2 needs to lint one decoded member without touching the session.
 priv struct LintWave2Input {
     priv id: blood_core.DefId
@@ -634,6 +693,7 @@ priv struct LintBatchDone {
     priv rcpt: blood.lint.LintReceipt
     priv ctx_opt: Option<blood.diag.StoreSpanContext>
     priv domains: Vec<blood.lint.CacheDomainSite> = []
+    priv shared_core_target: Option<blood_core.DefId> = .None
 }
 
 /// One batched stream-lint slot spanning fetch, wave 1 decode, wave 2 lint, and ordered merge.
@@ -889,6 +949,77 @@ priv fn lint_env_priv_read_rows(
     rows
 }
 
+/// Whether `cfg` enables `lexicon` and at least one forwarding rule reading
+/// `LintSubject.env_same_pkg_pub_rows`.
+@inline
+priv fn lint_needs_same_pkg_pub_rows(cfg: blood.lint.LintConfig) -> bool {
+    cfg.lexicon
+        && (!blood.lint.LintConfig.is_allowed(cfg, .ForwardingTwin)
+            || !blood.lint.LintConfig.is_allowed(cfg, .StrToBytesForwarder)
+            || !blood.lint.LintConfig.is_allowed(cfg, .TrivialAlias))
+}
+
+/// Resolve `subject`'s thin-wrapper target row to a same-package callee `DefId`, failing closed
+/// when lineage or entry is missing. `lint_finish_shared_core` filters against `selected_priv_fns`
+/// to restrict targets to selected non-public helper functions without loading unselected forms.
+priv fn lint_resolve_shared_core_target(
+    subject: blood.lint.LintSubject,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    own_name: blood_core.DefName,
+    cfg: blood.lint.LintConfig,
+) -> Option<blood_core.DefId> {
+    let .Some(row) = blood.lint.shared_core_target_row(subject, cfg) else { return .None }
+    if row >= subject.env.lineages.len() { return .None }
+    let .Some(l) = blood.query.inst_lineage(subject.env.lineages[row]) else { return .None }
+    let cid = blood.query.as_id(l)
+    let .Some(ei) = entry_at.get_cloned(cid) else { return .None }
+    if entries[ei].name.pkg != own_name.pkg { return .None }
+    .Some(cid)
+}
+
+/// Record whether `entry` is a public definition in `pub_vis` (skipping entries already cached).
+priv fn lint_record_pub_vis(
+    mut cs: blood.query.QuerySession,
+    entry: blood_core.DefEntry,
+    mut pub_vis: Map<blood_core.DefId, bool>,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if pub_vis.contains(entry.id) { return }
+    if blood.ingest.vis_is_private(entry.name.label) {
+        pub_vis.insert(entry.id, false)
+        return
+    }
+    let is_pub = cs.member_at(entry.id)? is .Some(mi) && mi.visibility is .Public
+    pub_vis.insert(entry.id, is_pub)
+}
+
+/// Strictly ascending row indices in `env` resolving to a public definition in the same package
+/// as `own_name` (missing entries or missing visibility fail closed).
+priv fn lint_env_same_pkg_pub_rows(
+    env: blood.Sigs,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    pub_vis: Map<blood_core.DefId, bool>,
+    own_name: blood_core.DefName,
+    vis: blood.lint.Visibility,
+    cfg: blood.lint.LintConfig,
+) -> Vec<u64> {
+    if !lint_needs_same_pkg_pub_rows(cfg) || !(vis is .Public) || env.lineages.is_empty() {
+        return []
+    }
+    let rows: Vec<u64> = []
+    for r in 0..env.lineages.len() {
+        let .Some(l) = blood.query.inst_lineage(env.lineages[r]) else { continue }
+        let cid = blood.query.as_id(l)
+        let .Some(ei) = entry_at.get_cloned(cid) else { continue }
+        if entries[ei].name.pkg != own_name.pkg { continue }
+        if pub_vis.get_cloned(cid) is .Some(true) {
+            rows.push(r)
+        }
+    }
+    rows
+}
+
 /// Lint one decoded slot on a worker: cache-backed env assembly, presentation, and
 /// `lint_intrinsic_with_domains`, writing a finished done record without touching report state.
 priv fn lint_k2_batch_wave2(
@@ -900,6 +1031,7 @@ priv fn lint_k2_batch_wave2(
     wiring: Map<blood_core.DefId, blood.lint.Wiring>,
     trusted_ascii_fns: Set<blood_core.DefId>,
     pkg_infos: Map<str, Option<LintPkgInfo>>,
+    pub_vis: Map<blood_core.DefId, bool>,
     cfg: blood.lint.LintConfig,
     mut names: Map<blood_core.DefId, str>,
 ) {
@@ -951,6 +1083,9 @@ priv fn lint_k2_batch_wave2(
     let env_priv_read_rows = lint_env_priv_read_rows(
         env, entries, entry_at, pkg_infos, name, full, trust, source, expr_spans, cfg,
     )
+    let env_same_pkg_pub_rows = lint_env_same_pkg_pub_rows(
+        env, entries, entry_at, pub_vis, name, vis, cfg,
+    )
     let subject = blood.lint.LintSubject {
         def_name: key.clone(), path: path.clone(), visibility: vis,
         def, sig, checked,
@@ -959,8 +1094,10 @@ priv fn lint_k2_batch_wave2(
         callees,
         env_trusted_ascii_fns,
         env_priv_read_rows,
+        env_same_pkg_pub_rows,
     }
     let (rcpt, domains) = blood.lint.lint_intrinsic_with_domains(subject, cfg, fallback_slots.view_of())
+    let shared_core_target = lint_resolve_shared_core_target(subject, entries, entry_at, name, cfg)
     let may_emit_unwired = wired is blood.lint.Wiring.TestOnly && !blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport)
     let ctx_opt: Option<blood.diag.StoreSpanContext> = if rcpt.findings.len() != 0 || may_emit_unwired || domains.len() != 0 {
         match (move ctx, move subject.presentation) {
@@ -969,7 +1106,7 @@ priv fn lint_k2_batch_wave2(
         }
     } else { Option.None }
     job.done = Option.Some(LintBatchDone {
-        id, name, path, key, full, vis, wired, rcpt, ctx_opt, domains,
+        id, name, path, key, full, vis, wired, rcpt, ctx_opt, domains, shared_core_target,
     })
 }
 
@@ -982,10 +1119,19 @@ priv fn lint_k2_apply_one(
     mut contexts: Map<str, blood.diag.DiagSpanContext>,
     mut finding_paths: Map<str, str>,
     mut domain_state: LintDomainState,
+    mut shared_core: LintSharedCoreState,
 ) {
-    let LintBatchDone { id: m_id, name: dname, path, key, full, vis, wired, rcpt, ctx_opt, domains } = move done
+    let LintBatchDone { id: m_id, name: dname, path, key, full, vis, wired, rcpt, ctx_opt, domains, shared_core_target } = move done
     if domain_state.enabled {
         let _ = domain_state.selected_ids.insert(m_id)
+    }
+    if shared_core.enabled {
+        if vis is .Private && rcpt.is_fn {
+            let _ = shared_core.selected_priv_fns.insert(m_id)
+        }
+        if shared_core_target is .Some(helper_id) {
+            shared_core.edges.push((helper_id, blood.ingest.vis_label(key)))
+        }
     }
     let before_findings = report.findings.len()
     blood.lint.LintReceipt.apply(rcpt, key, vis, wired, cfg, mut report)
@@ -1120,6 +1266,16 @@ priv fn lint_k2_stream_one(
             m.env, entries, entry_at, pkg_infos, dname, full, m.trust, m.source, expr_spans, cfg,
         )
     } else { [] }
+    let env_same_pkg_pub_rows = if lint_needs_same_pkg_pub_rows(cfg) && vis is .Public && !m.env.lineages.is_empty() {
+        let pub_vis = Map.new<blood_core.DefId, bool>()
+        for subject in m.env.lineages {
+            let .Some(l) = blood.query.inst_lineage(subject) else { continue }
+            let .Some(ei) = entry_at.get_cloned(blood.query.as_id(l)) else { continue }
+            if entries[ei].name.pkg != dname.pkg { continue }
+            lint_record_pub_vis(mut cs, entries[ei], mut pub_vis)?
+        }
+        lint_env_same_pkg_pub_rows(m.env, entries, entry_at, pub_vis, dname, vis, cfg)
+    } else { [] }
     let subject = blood.lint.LintSubject {
         def_name: key.clone(), path: m.path, visibility: vis,
         def: m.def, sig: m.sig, checked: m.checked,
@@ -1128,6 +1284,7 @@ priv fn lint_k2_stream_one(
         callees,
         env_trusted_ascii_fns,
         env_priv_read_rows,
+        env_same_pkg_pub_rows,
     }
     if subject.path != "" {
         if test_body is Option.Some(body) && blood.lint.test_needs_callee_checks(subject, body, cfg) {
@@ -1150,7 +1307,8 @@ priv fn lint_k2_stream_one(
     } else { [] }
     let done_path = subject.path.clone()
     let (rcpt, domains) = blood.lint.lint_intrinsic_with_domains(subject, cfg, fallback_slots.view_of())
-    .Some(LintBatchDone { id: m_id, name: dname, path: done_path, key, full, vis, wired, rcpt, ctx_opt, domains })
+    let shared_core_target = lint_resolve_shared_core_target(subject, entries, entry_at, dname, cfg)
+    .Some(LintBatchDone { id: m_id, name: dname, path: done_path, key, full, vis, wired, rcpt, ctx_opt, domains, shared_core_target })
 }
 
 /// Stream-decode and lint every selected definition through `lint_k2_stream_report_with`'s
@@ -1202,6 +1360,7 @@ priv fn lint_k2_stream_report_with(
     let callee_facts = Map.new<blood_core.DefId, blood.lint.LintCalleeFacts>()
     let helper_facts = Map.new<blood_core.DefId, blood.lint.HelperFacts>()
     let domain_state = LintDomainState { enabled: cfg.cache_keys && !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyDuplicateDomain) }
+    let shared_core = LintSharedCoreState { enabled: blood.lint.shared_core_enabled(cfg) }
     let domain_scan: LintDomainScan = if target_paths is .Some || sel_names is .Some { .Scoped } else { .FullBranch }
     let cands: Vec<u64> = []
     for i in 0..entries.len() {
@@ -1238,16 +1397,22 @@ priv fn lint_k2_stream_report_with(
                 mut helper_facts,
             )?
             let Option.Some(done) = done_opt else { continue }
-            lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state)
+            lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
         }
         lint_k2_finish_duplicate_domains(
             mut domain_state, mut cs, sites, entries, decls, mounted_std, domain_scan,
             entry_at, decl_at, mut names, mut report, mut contexts, mut finding_paths,
         )?
+        lint_finish_shared_core(
+            move shared_core, sites, entries, decls, entry_at, decl_at, cfg,
+            mut report, mut contexts, mut finding_paths,
+        )
         return (report, expr_fixes, contexts, finding_paths)
     }
     let contracts = Map.with_capacity<blood_core.DefId, Option<blood.query.FrontSigRow>>(std.num.min(cands.len(), 131_072u64))
     let env_closed = Set.new<blood_core.DefId>()
+    let need_same_pkg_pub = lint_needs_same_pkg_pub_rows(cfg)
+    let pub_vis = Map.new<blood_core.DefId, bool>()
     let pkg_infos = Map.new<str, Option<LintPkgInfo>>()
     if !blood.lint.LintConfig.is_allowed(cfg, .BareInterpAccess) {
         for e in entries {
@@ -1418,6 +1583,27 @@ priv fn lint_k2_stream_report_with(
             w2_jobs.push(LintWave2Job { slot_idx: si, w2, slins, shashes, callees: job_callees, done: .None })
         }
         if fetch_err is Option.Some(fault) { fail fault }
+        if need_same_pkg_pub && !w2_jobs.is_empty() {
+            for j in w2_jobs {
+                if j.w2 is .Some(item) && !pub_vis.contains(item.id) {
+                    pub_vis.insert(item.id, item.vis is .Public && !blood.ingest.vis_is_private(item.name.label))
+                }
+            }
+            // Populate only from each public job's direct slot lineages (forwarding rules inspect
+            // direct callees), keeping work linear across batches instead of rescanning `env_closed`.
+            for j in w2_jobs {
+                if j.w2 is .Some(item) && item.vis is .Public {
+                    for opt in j.slins {
+                        let .Some(l) = opt else { continue }
+                        let cid = blood.query.as_id(l)
+                        if pub_vis.contains(cid) { continue }
+                        let .Some(ei) = entry_at.get_cloned(cid) else { continue }
+                        if entries[ei].name.pkg != item.name.pkg { continue }
+                        lint_record_pub_vis(mut cs, entries[ei], mut pub_vis)?
+                    }
+                }
+            }
+        }
         if width > 1 && w2_jobs.len() >= LINT_PAR_MIN {
             let all: [LintWave2Job] = w2_jobs.view_of_mut()
             let chunk = lint_chunk_len(width, all.len())
@@ -1427,7 +1613,7 @@ priv fn lint_k2_stream_report_with(
                     for job in mut part {
                         lint_k2_batch_wave2(
                             mut job, contracts, sites, entries, entry_at, wiring,
-                            trusted_ascii_fns, pkg_infos, cfg, mut local_names,
+                            trusted_ascii_fns, pkg_infos, pub_vis, cfg, mut local_names,
                         )
                     }
                 })
@@ -1437,7 +1623,7 @@ priv fn lint_k2_stream_report_with(
             for job in mut w2_jobs {
                 lint_k2_batch_wave2(
                     mut job, contracts, sites, entries, entry_at, wiring,
-                    trusted_ascii_fns, pkg_infos, cfg, mut local_names,
+                    trusted_ascii_fns, pkg_infos, pub_vis, cfg, mut local_names,
                 )
             }
         }
@@ -1449,7 +1635,7 @@ priv fn lint_k2_stream_report_with(
         for si in 0..slots.len() {
             let done_opt = std.mem.replace<Option<LintBatchDone>>(mut slots[si].done, Option.None)
             let Option.Some(done) = done_opt else { continue }
-            lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state)
+            lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
         }
         lo = hi
     }
@@ -1457,6 +1643,10 @@ priv fn lint_k2_stream_report_with(
         mut domain_state, mut cs, sites, entries, decls, mounted_std, domain_scan,
         entry_at, decl_at, mut names, mut report, mut contexts, mut finding_paths,
     )?
+    lint_finish_shared_core(
+        move shared_core, sites, entries, decls, entry_at, decl_at, cfg,
+        mut report, mut contexts, mut finding_paths,
+    )
     (report, expr_fixes, contexts, finding_paths)
 }
 
