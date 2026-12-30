@@ -55,7 +55,9 @@ with no capabilities and `tls` with `caps: [.Fs]` are test-only dependencies).
 - `Content-Type` and `Content-Encoding` are managed by the transport; caller-supplied headers
   with those names are still syntax-checked by `Config.validate` (rejecting malformed values such
   as CR/LF), then ignored in favor of the transport-managed values (case-insensitively).
-  Duplicate custom headers are kept.
+  Duplicate custom headers are kept. `User-Agent` defaults to `otel.USER_AGENT` when no caller
+  header sets `User-Agent` (case-insensitively); caller-supplied `User-Agent` headers are kept as
+  given.
 - Responses are read in chunks up to `http.CLIENT_READ_CHUNK_BYTES` (16 KiB) and capped at
   `max_response_bytes`. A 2xx response exceeding `max_response_bytes` fails immediately without
   retrying (`"OTLP response too large"`).
