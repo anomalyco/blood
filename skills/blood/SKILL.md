@@ -91,9 +91,14 @@ std.sys.Stdio/Env/Process (in Host) | std.os (Libc NOT in Host):
 std.json (@derive(std.Json); field @std.Json(omit_empty)): encode<T:std.Json>(T)->str decode<T:std.Json>(str)->T fails { std.json.Bad }
   Cursor.new([u8])->Cursor | fails { std.json.Bad }: .field(str)->Cursor .as_u64()->u64
   format_pretty(str)/format_pretty_with(str,PrettyOptions)->str fails { std.json.Bad } encode_pretty_into<T:std.Json>(T,PrettyOptions,mut std.bytes.Bytes)
-  push_str_with(mut std.bytes.Bytes,str,PutStrOptions)
+  push_str_with(mut std.bytes.Bytes,str,PutStrOptions) | @derive(std.JsonSchema): json_schema()->std.json.Value
 std.path: join(str,str)->str parent(str)->str fails { NotFound } normalize(str)->str relative(base:str,p:str)->str OsPath.from_str(str)->OsPath | cli.RawOperand
-more: std.sort.sort_by_key | std.text.ascii_lower_str/eq_ignore_ascii_case | std.enc.{hex_str,base64_str} | std.time | std.mime | std.rand | std.url | std.compress.{gzip,deflate,zstd} | @derive(cli.Command)
+std.Log (default Null; needs { std.Log }): trace/debug/info/warn/error(str,fields=[]) log(Level,str,str,fields,ctx) span(str)->Span .end(move s) with_span
+std.Redacted<T>: .new(move T) .expose()->view T .into_inner(move r)->T .eq_bytes/.eq_str->bool | std.SecureMap<K,V>: .new()/.with_key(SipKey) .insert/.remove/.get/.get_cloned/.get_view/.contains
+std.time: seconds/millis(i64)/nanos(u64)->Duration wall_ns()->i64 sleep(Duration) Timer.start()/.elapsed_ns()/.elapsed_ms() add/between utc/local parse_rfc3339(str)->Timestamp fails { Malformed } format_rfc3339(Timestamp)->str
+std.tasks (PoolTasks, Tasks.Deterministic): scope/fork/all/race/with_timeout Task.join/join_ok/cancel scope_token() sleep(Duration) par_map for_n_bounded | std.sync.SingleFlight<K,V,E>: .new/.share/.release/.forget/.run_shared/.run_cloned
+std.sim: SimHost (+ Sim{Tape,Clock,Net,Env}Store, SimDisk) | Env.{seed,replay,advance,partition,heal,disk_crash,set_var}
+more: std.sort.sort_by_key | std.text.ascii_lower_str/eq_ignore_ascii_case | std.enc.{hex_str,base64_str} | std.mime | std.rand | std.url | std.compress.{gzip,deflate,zstd} | @derive(cli.Command)
 tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } .close(move t) needs { std.sys.Fs } fails { std.sys.IoError } | provide { std.sys.MemFs } | UI: pkg/ui/app ui.app.run
 ```
 <!-- END GENERATED: guide-std -->
