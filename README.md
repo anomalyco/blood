@@ -167,7 +167,7 @@ On macOS, `ui` needs Xcode Command Line Tools 16.3 or newer. On Linux, it needs 
 struct Order { customer: str, total: i64 }
 
 test "find orders over 100" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE orders(customer TEXT, total INTEGER)")?
         let _ = sql.exec(
             "INSERT INTO orders(customer, total) VALUES(?, ?), (?, ?)",

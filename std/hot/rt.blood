@@ -43,9 +43,67 @@ priv const HOT_SLOT_SHARED_MAGIC: u64 = 0x424C_4F4F_4453_4852u64;
 pub const HOT_SLOT_DEAD_MAGIC: u64 = 0xDEAD_DEAD_DEAD_DEADu64;
 priv const HOT_OWNER_ANY: u64 = 0u64;
 priv const HOT_OWNER_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64;
+/// Largest assignable thread-lifetime ID; keeps `0` ([[HOT_OWNER_ANY]] / unset) and
+/// `0xFFFF_FFFF_FFFF_FFFF` ([[HOT_OWNER_NONE]]) strictly reserved.
+priv const HOT_TID_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFEu64;
 
-/// Non-zero unique per-thread ID from `current_tid` (the VM answers the running fiber's id).
-@inline priv fn hot_self_tid() -> u64 = @intrinsic("current_tid");
+/// Returns this thread's cached non-recycling lifetime ID, or `0` before its first mint.
+@inline(always) @overflow(wrap)
+priv fn hot_tid_peek() -> u64 {
+    rt_load_u64(rt_tls_addr<RtTls>(), TLS_HOT_TID)
+}
+
+/// True when `owner` matches this thread's already-minted lifetime ID. A thread whose
+/// [[TLS_HOT_TID]] is `0` cannot own any slot, so owner checks never mint or touch
+/// [[ROOT_HOT_TID_NEXT]].
+@inline(always) @overflow(wrap)
+priv fn hot_owner_is_self(owner: u64) -> bool {
+    let tid: u64 = hot_tid_peek()
+    tid != 0u64 && owner == tid
+}
+
+/// Mints a fresh non-recycling lifetime ID in `1..=HOT_TID_MAX` from [[ROOT_HOT_TID_NEXT]] via
+/// checked CAS and caches it in `tls + TLS_HOT_TID`. Returns `0` without modifying the counter or
+/// TLS on exhaustion.
+@cold @overflow(wrap)
+priv fn hot_tid_mint_at(tls: u64) -> u64 {
+    let addr: u64 = rt_root_addr<RtRoot>() + ROOT_HOT_TID_NEXT
+    let cur: u64 = std.rt.atomic_load_at<u64>(addr, std.sync.Ordering.Relaxed)
+    loop {
+        if cur >= HOT_TID_MAX { return 0u64 }
+        let next: u64 = cur + 1u64
+        let (seen, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+            addr, cur, next, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed,
+        )
+        if won {
+            rt_store_u64(tls, TLS_HOT_TID, next)
+            return next
+        }
+        cur = seen
+    }
+}
+
+/// Returns this thread's cached non-recycling lifetime ID, minting one on first use, or `0` if
+/// [[ROOT_HOT_TID_NEXT]] is exhausted.
+@inline(always) @overflow(wrap)
+priv fn hot_tid_try_get() -> u64 {
+    let tls: u64 = rt_tls_addr<RtTls>()
+    let cur: u64 = rt_load_u64(tls, TLS_HOT_TID)
+    if cur != 0u64 { return cur }
+    hot_tid_mint_at(tls)
+}
+
+/// Non-zero, non-recycling per-thread lifetime ID in `1..=HOT_TID_MAX` cached in [[TLS_HOT_TID]]
+/// (per-fiber in the BIR VM, whose TLS block resets on fiber-slot reuse). Traps fatally on
+/// exhaustion, leaving [[ROOT_HOT_TID_NEXT]] at [[HOT_TID_MAX]].
+@inline @overflow(wrap)
+priv fn hot_self_tid() -> u64 {
+    let tid: u64 = hot_tid_try_get()
+    if tid == 0u64 {
+        rt_trap(TRAP_INTEGER_OVERFLOW | TRAP_FLAG_FATAL, 0u64)
+    }
+    tid
+}
 
 pub fn hot_current_tid() -> u64 { hot_self_tid() }
 
@@ -347,7 +405,7 @@ priv fn hot_claim_entry(raw: u64) -> u64 {
 priv fn hot_claim_owner(entry: u64, expected_state: u64, magic: u64) -> bool {
     if magic != HOT_SLOT_SHARED_MAGIC { return true }
     let owner = std.rt.atomic_load_at<u64>(entry + 40, std.sync.Ordering.Relaxed)
-    owner == (if expected_state == HOT_STATE_IDLE { HOT_OWNER_ANY } else { hot_self_tid() })
+    if expected_state == HOT_STATE_IDLE { owner == HOT_OWNER_ANY } else { hot_owner_is_self(owner) }
 }
 
 /// What stands in a cell before its payload; a handle opens the cell only if every word matches.
@@ -363,13 +421,13 @@ priv fn hot_cell_hdr_ok(ptr: u64, gen: u64, size: u64, align: u64) -> bool {
 }
 
 /// Out-of-line slow path for non-`SHARED`, `TAKEN`, contended `BUSY`, or lost-CAS claims.
-/// Keeps `hot_self_tid()` and the C11/ARM64 `Acquire` fence off the uncontended `SHARED` `IDLE`
+/// Keeps owner-ID TLS reads and the C11/ARM64 `Acquire` fence off the uncontended `SHARED` `IDLE`
 /// fast path while preserving exact seqlock and ownership semantics on every other state.
 @cold @overflow(trap)
 priv fn hot_slot_claim_slow(entry: u64, gen: u64, expected_state: u64, off: u64, size: u64, align: u64, tag_lo: u64, tag_hi: u64, node_a: u64, depth: u64) -> (u64, u64) {
     let skip: u64 = std.hot.HOT_LEASE_UNWIND_SKIP
     let track: bool = depth != 0u64 && expected_state == HOT_STATE_IDLE
-    if track && !hot_lease_unwind_compatible() { return (HOT_CLAIM_INVALID, skip) }
+    if track && !hot_lease_unwind_ready() { return (HOT_CLAIM_INVALID, skip) }
     let want: u64 = (gen << HOT_GEN_SHIFT) | expected_state
     let busy: u64 = (gen << HOT_GEN_SHIFT) | HOT_STATE_BUSY
     let shape: HotSlotWant = HotSlotWant { off, size, align, tag_lo, tag_hi }
@@ -380,9 +438,11 @@ priv fn hot_slot_claim_slow(entry: u64, gen: u64, expected_state: u64, off: u64,
         if tag_state == HOT_STATE_FREE { return (HOT_CLAIM_INVALID, skip) }
         let pre = hot_read_slot_meta(entry)
         let pre_ok_owner: bool = if expected_state == HOT_STATE_IDLE {
-            pre.magic == HOT_SLOT_SHARED_MAGIC || (pre.magic == HOT_SLOT_LIVE_MAGIC && pre.owner == hot_self_tid())
+            pre.magic == HOT_SLOT_SHARED_MAGIC
+                || (pre.magic == HOT_SLOT_LIVE_MAGIC && hot_owner_is_self(pre.owner))
         } else {
-            (pre.magic == HOT_SLOT_LIVE_MAGIC || pre.magic == HOT_SLOT_SHARED_MAGIC) && pre.owner == hot_self_tid()
+            (pre.magic == HOT_SLOT_LIVE_MAGIC || pre.magic == HOT_SLOT_SHARED_MAGIC)
+                && hot_owner_is_self(pre.owner)
         }
         if tag_state != expected_state {
             // Order pre's relaxed loads before tag2 on ARM64/C11 so a recycled slot
@@ -439,7 +499,7 @@ priv fn hot_slot_claim_slow(entry: u64, gen: u64, expected_state: u64, off: u64,
 @inline(always) @overflow(wrap)
 pub fn hot_slot_lease_idle_scoped(raw: u64, off: u64, size: u64, align: u64, tag_lo: u64, tag_hi: u64, node_a: u64, depth: u64) -> (u64, u64, u64) {
     let skip: u64 = std.hot.HOT_LEASE_UNWIND_SKIP
-    if depth != 0u64 && !hot_lease_unwind_compatible() { return (HOT_CLAIM_INVALID, 0u64, skip) }
+    if depth != 0u64 && !hot_lease_unwind_ready() { return (HOT_CLAIM_INVALID, 0u64, skip) }
     let entry: u64 = hot_claim_entry(raw)
     if entry == HOT_CLAIM_INVALID { return (HOT_CLAIM_INVALID, 0u64, skip) }
     let gen: u64 = raw >> HOT_GEN_SHIFT
@@ -536,8 +596,8 @@ pub fn hot_slot_mark_taken(raw: u64) {
 
 /// Re-verifies an active `BUSY` lease before a scoped borrow restores its payload and publishes
 /// `IDLE`: checks handle/table bounds, matching `entry` and `gen`, `BUSY` state, slot metadata,
-/// owner invariant (`HOT_OWNER_ANY` for shared, `hot_self_tid()` for thread-pinned), cached `ptr`,
-/// and the 32-byte cell header.
+/// owner invariant (`HOT_OWNER_ANY` for shared, this thread's [[TLS_HOT_TID]] for thread-pinned),
+/// cached `ptr`, and the 32-byte cell header.
 @overflow(trap)
 pub fn hot_slot_leased_ok(raw: u64, entry: u64, ptr: u64, gen: u64, off: u64, size: u64, align: u64, box_tag: (u64, u64)) -> bool {
     let want_entry: u64 = hot_claim_entry(raw)
@@ -549,7 +609,7 @@ pub fn hot_slot_leased_ok(raw: u64, entry: u64, ptr: u64, gen: u64, off: u64, si
     let (tag_lo, tag_hi) = box_tag
     let meta: HotSlotMeta = hot_read_slot_meta(entry)
     let owner_ok: bool = (meta.magic == HOT_SLOT_SHARED_MAGIC && meta.owner == HOT_OWNER_ANY)
-        || (meta.magic == HOT_SLOT_LIVE_MAGIC && meta.owner == hot_self_tid())
+        || (meta.magic == HOT_SLOT_LIVE_MAGIC && hot_owner_is_self(meta.owner))
     let shape: HotSlotWant = HotSlotWant { off, size, align, tag_lo, tag_hi }
     if meta.ptr != ptr || !hot_slot_meta_ok(shape, meta, owner_ok) { return false }
     std.sync.fence(std.sync.Ordering.Acquire)
@@ -573,25 +633,30 @@ pub fn hot_slot_unclaim_leased(entry: u64, gen: u64) {
 }
 
 /// Whether the active runtime stamped [[std.hot.TLS_HOT_LEASE_UNWIND_ABI]] with
-/// [[std.hot.HOT_LEASE_UNWIND_ABI]], confirming its `@__blood_export_unwind` invokes
-/// `@__blood_hot_unwind` on [[std.hot.TLS_HELD_HOT_LEASE]].
+/// [[std.hot.HOT_LEASE_UNWIND_ABI]] (confirming `@__blood_export_unwind` invokes
+/// `@__blood_hot_unwind` reading [[TLS_HOT_TID]]) and this thread holds a minted lifetime ID.
+/// Short-circuits before minting on ABI mismatch, and refuses before the claim loop on ID
+/// exhaustion so [[hot_slot_claim_slow]] never spins.
 @inline(always) @overflow(wrap)
-priv fn hot_lease_unwind_compatible() -> bool {
+priv fn hot_lease_unwind_ready() -> bool {
     tls_get(std.hot.TLS_HOT_LEASE_UNWIND_ABI) == std.hot.HOT_LEASE_UNWIND_ABI
+        && hot_tid_try_get() != 0u64
 }
 
 /// Attempts the `IDLE -> BUSY` `AcqRel`/`Acquire` CAS for `(entry, gen)` and, on success when
 /// `depth != 0 && node_a != 0`, fills the 5-word caller-frame unwind node at `node_a` and links it
-/// onto [[std.hot.TLS_HELD_HOT_LEASE]], returning `(true, prev_head)`. When `depth != 0`, reads
-/// [[std.hot.TLS_HOT_LEASE_UNWIND_ABI]] and refuses before the CAS on any ABI mismatch so neither
-/// the slot nor [[std.hot.TLS_HELD_HOT_LEASE]] is touched. On CAS failure or mismatch returns
+/// onto [[std.hot.TLS_HELD_HOT_LEASE]], returning `(true, prev_head)`. When `depth != 0`, checks
+/// [[std.hot.TLS_HOT_LEASE_UNWIND_ABI]] and ensures [[TLS_HOT_TID]] is minted (for
+/// `@__blood_hot_unwind`), refusing before the CAS on ABI mismatch or ID exhaustion so neither the
+/// slot nor [[std.hot.TLS_HELD_HOT_LEASE]] is touched. On CAS failure or refusal returns
 /// `(false, std.hot.HOT_LEASE_UNWIND_SKIP)`.
 ///
 /// Matched by `SymbolHash` in `compiler.unit_name_is_step_uncounted` (never step-counted, even
 /// inside a `@budget(max_steps)` cone); `@cold` emits `cold noinline` and prevents leaf mirroring.
-/// Uses direct `@intrinsic`s only (`rt_tls_addr` plus `rt_load_u64`/`rt_store_u64`) under
-/// `@overflow(wrap)` with zero helper calls so no out-of-line `StepCount.Shared` check,
-/// heap/copy check, or trap can intervene between the CAS and the TLS publish.
+/// [[hot_tid_mint_at]] runs only before the CAS when [[TLS_HOT_TID]] is `0`; from the CAS through
+/// the TLS publish, only direct `@intrinsic`s (`rt_load_u64`/`rt_store_u64`) run under
+/// `@overflow(wrap)` with zero helper calls so no out-of-line `StepCount.Shared` check, heap/copy
+/// check, or trap can intervene between the CAS and the TLS publish.
 @cold @overflow(wrap)
 pub fn hot_slot_claim_and_link(entry: u64, gen: u64, node_a: u64, depth: u64) -> (bool, u64) {
     let skip: u64 = std.hot.HOT_LEASE_UNWIND_SKIP
@@ -599,6 +664,9 @@ pub fn hot_slot_claim_and_link(entry: u64, gen: u64, node_a: u64, depth: u64) ->
     if depth != 0u64 {
         tls = rt_tls_addr<RtTls>()
         if rt_load_u64(tls, std.hot.TLS_HOT_LEASE_UNWIND_ABI) != std.hot.HOT_LEASE_UNWIND_ABI {
+            return (false, skip)
+        }
+        if rt_load_u64(tls, TLS_HOT_TID) == 0u64 && hot_tid_mint_at(tls) == 0u64 {
             return (false, skip)
         }
     }
