@@ -18,6 +18,10 @@ priv struct ReactorSlot<H: ServerHandler> {
     priv conn_failed: bool = false
     close_deadline: u64 = 0
     stall_deadline: u64 = 0
+    priv idle_deadline: u64 = 0
+    priv retained_metadata_bytes: u64 = 0
+    priv max_retained_metadata_bytes: u64 = SERVER_MAX_RETAINED_METADATA_BYTES
+    priv worker_metadata_limit: u64 = RC_WORKER_MAX_METADATA_BYTES
     conn: http.H2Conn
     calls: Vec<ServerCall>
     /// Dense stream IDs matching `calls` indices (4-byte stride for single-cache-line lookup).
@@ -187,6 +191,7 @@ priv fn ReactorSlot.take_call_at_counted<H: ServerHandler>(
         }
         if had_deadline && s.active_deadlines > 0 { s.active_deadlines -= 1 }
         if had_early && s.early_pending > 0 { s.early_pending -= 1 }
+        s.retained_metadata_bytes = s.retained_metadata_bytes.saturating_sub(server_call_metadata_bytes(call))
         Option.Some { value: move call }
     } catch {
         NotFound { .. } => Option.None,
@@ -212,6 +217,7 @@ priv fn ReactorSlot.retire_call<H: ServerHandler>(mut s: ReactorSlot<H>, move ca
         let cid: u32 = call.id()
         if call.deadline_ns() is .Some { s.active_deadlines += 1 }
         if call.is_closed() && call.is_request_open() { s.early_pending += 1 }
+        s.retained_metadata_bytes = s.retained_metadata_bytes.saturating_add(server_call_metadata_bytes(call))
         let slot: u64 = s.calls.len()
         s.calls.push(move call)
         s.call_ids.push(cid)
@@ -326,6 +332,17 @@ priv fn ReactorSlot.on_headers<H: ServerHandler>(
     }
     let .Some { value: head } = move parsed else { return }
     let RequestHead { path, encoding, timeout_ns, accepted_encodings, metadata, .. } = move head
+    let meta_bytes: u64 = metadata.wire_bytes.saturating_add(path.len())
+    let meta_cap: u64 = std.num.min<u64>(s.max_retained_metadata_bytes, s.worker_metadata_limit)
+    if meta_bytes > meta_cap.saturating_sub(s.retained_metadata_bytes) {
+        server_send_early_error<ReactorSlot<H>>(
+            mut s,
+            stream,
+            Status.resource_exhausted("connection metadata budget exceeded"),
+            request,
+        )
+        return
+    }
     let now: u64 = match timeout_ns {
         .Some(_) => std.sys.Clock.now(),
         .None => 0,
@@ -703,6 +720,8 @@ priv fn ReactorSlot.disconnect<H: ServerHandler>(mut s: ReactorSlot<H>) {
     }
     s.active_deadlines = 0
     s.early_pending = 0
+    s.retained_metadata_bytes = 0
+    s.idle_deadline = 0
 }
 
 priv fn ReactorSlot.handle_event<H: ServerHandler>(
@@ -730,13 +749,17 @@ priv struct ReactorWorker<H: ServerHandler> {
     worker_id: u64
     gen_next: u64
     accept: RcAcceptState = RcAcceptState {}
+    priv retained_metadata_bytes: u64 = 0
+    priv max_metadata_bytes: u64 = RC_WORKER_MAX_METADATA_BYTES
+    priv max_conns: u64 = RC_MAX_CONNS_PER_WORKER
+    priv idle_ns: u64 = RC_DEFAULT_IDLE_NS
 }
 
 priv fn ReactorWorker.add_connection<H: ServerHandler>(
     mut w: ReactorWorker<H>,
     move fd: std.os.Fd,
     move handler: H,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let idx: u64 = w.slots.len()
     let found: Option<u64> = Option.None
     for i in 0..w.slots.len() {
@@ -751,6 +774,10 @@ priv fn ReactorWorker.add_connection<H: ServerHandler>(
     match found {
         .Some(i) => idx = i,
         .None => {
+            if !rc_can_admit_conn(false, w.slots.len(), w.max_conns) {
+                rc_close(move fd)
+                return false
+            }
             let none_slot: Option<ReactorSlot<H>> = Option.None
             w.slots.push(move none_slot)
         },
@@ -766,6 +793,9 @@ priv fn ReactorWorker.add_connection<H: ServerHandler>(
     if !registered {
         reactor_slot_drop<H>(move s)
         return false
+    }
+    if w.idle_ns > 0 {
+        s.idle_deadline = rc_saturating_add(std.sys.Clock.now(), w.idle_ns)
     }
     reactor_slot_put<H>(mut w.slots[idx], move s)
     true
@@ -807,7 +837,7 @@ priv fn ReactorWorker.drain_inbox<H: ServerHandler>(
     mut w: ReactorWorker<H>,
     inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
     make_handler: |u64| -> H from {},
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let wid: u64 = w.worker_id
     let fds: Vec<std.os.Fd> = rc_inbox_drain(inboxes, wid)
     for fd in move fds {
@@ -852,6 +882,7 @@ priv fn ReactorWorker.close_slot_at<H: ServerHandler>(mut w: ReactorWorker<H>, i
     let taken: Option<ReactorSlot<H>> = rc_take<ReactorSlot<H>>(mut w.slots[idx])
     match move taken {
         .Some { value: found } => {
+            w.retained_metadata_bytes = w.retained_metadata_bytes.saturating_sub(found.retained_metadata_bytes)
             let _ = reactor_slot_close<H>(move found, mut w.poll)
         },
         .None => (),
@@ -891,6 +922,12 @@ priv fn reactor_scan<H: ServerHandler>(w: ReactorWorker<H>) -> (Option<u64>, boo
                             .Some(e) => if s.stall_deadline < e { earliest = Option.Some { value: s.stall_deadline } },
                         }
                     }
+                    if s.idle_deadline > 0 {
+                        match earliest {
+                            .None => earliest = Option.Some { value: s.idle_deadline },
+                            .Some(e) => if s.idle_deadline < e { earliest = Option.Some { value: s.idle_deadline } },
+                        }
+                    }
                     if s.active_deadlines > 0 {
                         for j in 0..s.calls.len() {
                             match s.calls[j].deadline_ns() {
@@ -917,6 +954,7 @@ priv fn ReactorWorker.expire_slot<H: ServerHandler>(mut w: ReactorWorker<H>, i: 
         .Some(found) => found,
         .None => return Option.None,
     }
+    w.retained_metadata_bytes = w.retained_metadata_bytes.saturating_sub(s.retained_metadata_bytes)
     if slot_due {
         s.expire_due(now)
     } else {
@@ -944,6 +982,12 @@ priv fn ReactorWorker.expire_slot<H: ServerHandler>(mut w: ReactorWorker<H>, i: 
         }
     }
     if ok {
+        if s.closing || w.idle_ns == 0 {
+            s.idle_deadline = 0
+        } else if s.idle_deadline == 0 {
+            s.idle_deadline = rc_saturating_add(now, w.idle_ns)
+        }
+        w.retained_metadata_bytes = w.retained_metadata_bytes.saturating_add(s.retained_metadata_bytes)
         reactor_slot_put<H>(mut w.slots[i], move s)
         return Option.None
     }
@@ -968,6 +1012,7 @@ priv fn ReactorWorker.expire_all<H: ServerHandler>(mut w: ReactorWorker<H>)
             .Some { value: s } => {
                 if s.closing { (due && s.close_deadline > 0 && s.close_deadline <= now, false, false) }
                 else if due && s.stall_deadline > 0 && s.stall_deadline <= now { (true, false, false) }
+                else if due && s.idle_deadline > 0 && s.idle_deadline <= now { (true, false, false) }
                 else { (false, due && s.active_deadlines > 0, s.early_pending > 0) }
             },
             .None => (false, false, false),
@@ -1023,9 +1068,12 @@ priv fn ReactorWorker.handle_readable<H: ServerHandler>(mut w: ReactorWorker<H>,
         reactor_slot_put<H>(mut w.slots[idx], move s)
         return
     }
+    w.retained_metadata_bytes = w.retained_metadata_bytes.saturating_sub(s.retained_metadata_bytes)
+    s.worker_metadata_limit = w.max_metadata_bytes.saturating_sub(w.retained_metadata_bytes)
     let eof: bool = false
     let io_failed: bool = false
     let conn_failed: bool = false
+    let got_bytes: bool = false
     if rc_queued_len(s.in_at, s.input) < RC_READ_BATCH_MAX {
         let first: bool = true
         loop {
@@ -1038,6 +1086,7 @@ priv fn ReactorWorker.handle_readable<H: ServerHandler>(mut w: ReactorWorker<H>,
                         eof = true
                         break
                     }
+                    got_bytes = true
                     first = false
                     if n < RC_READ_CHUNK || rc_queued_len(s.in_at, s.input) >= RC_READ_BATCH_MAX { break }
                 },
@@ -1146,6 +1195,12 @@ priv fn ReactorWorker.handle_readable<H: ServerHandler>(mut w: ReactorWorker<H>,
         let _ = reactor_slot_close<H>(move s, mut w.poll)
         return
     }
+    if s.closing || w.idle_ns == 0 {
+        s.idle_deadline = 0
+    } else if got_bytes || s.idle_deadline == 0 {
+        s.idle_deadline = rc_saturating_add(std.sys.Clock.now(), w.idle_ns)
+    }
+    w.retained_metadata_bytes = w.retained_metadata_bytes.saturating_add(s.retained_metadata_bytes)
     reactor_slot_put<H>(mut w.slots[idx], move s)
 }
 
@@ -1160,25 +1215,33 @@ priv fn ReactorWorker.handle_writable<H: ServerHandler>(mut w: ReactorWorker<H>,
         reactor_slot_put<H>(mut w.slots[idx], move s)
         return
     }
+    w.retained_metadata_bytes = w.retained_metadata_bytes.saturating_sub(s.retained_metadata_bytes)
     let before_queued: u64 = rc_queued_len(s.out_at, s.output)
     if s.flush() is .Failed {
         let _ = reactor_slot_close<H>(move s, mut w.poll)
         return
     }
     let queued: u64 = rc_queued_len(s.out_at, s.output)
+    let progressed: bool = queued < before_queued
     if queued == 0 && s.closing {
         let _ = reactor_slot_close<H>(move s, mut w.poll)
         return
     }
-    if !reactor_slot_sync_interest<H>(mut w.poll, mut s, idx, queued, queued < before_queued) {
+    if !reactor_slot_sync_interest<H>(mut w.poll, mut s, idx, queued, progressed) {
         let _ = reactor_slot_close<H>(move s, mut w.poll)
         return
     }
+    if s.closing || w.idle_ns == 0 {
+        s.idle_deadline = 0
+    } else if progressed || s.idle_deadline == 0 {
+        s.idle_deadline = rc_saturating_add(std.sys.Clock.now(), w.idle_ns)
+    }
+    w.retained_metadata_bytes = w.retained_metadata_bytes.saturating_add(s.retained_metadata_bytes)
     reactor_slot_put<H>(mut w.slots[idx], move s)
 }
 
 priv fn reactor_worker_shutdown<H: ServerHandler>(move w: ReactorWorker<H>) needs { std.sys.Net, std.sys.Poll } {
-    let ReactorWorker { poll, events, slots, worker_id, gen_next, accept } = move w
+    let ReactorWorker { poll, events, slots, worker_id, gen_next, accept, .. } = move w
     let _ = (events, worker_id, gen_next, accept)
     let p = poll
     for item in move slots {
@@ -1201,13 +1264,17 @@ priv fn run_reactor_worker<H: ServerHandler + std.Storable>(
     acc_wake: Vec<std.sys.Waker>,
     publish: bool,
     make_handler: |u64| -> H from {},
+    options: ReactorOptions = ReactorOptions {},
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let (max_conns, idle_ns) = rc_validate_options(options)?
     let .Some(poll) = rc_open_worker_poll(worker_id, listener, wakers, stop, root_err, publish)? else { return }
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
     let slots: Vec<Option<ReactorSlot<H>>> = Vec.with_capacity(64)
     let w = ReactorWorker {
         poll, events, slots, worker_id, gen_next: 1,
         accept: RcAcceptState { armed: listener is .Some },
+        max_conns,
+        idle_ns,
     }
     let loop_err: Option<std.sys.IoError> = Option.None
     loop {
@@ -1261,13 +1328,18 @@ priv fn run_reactor_worker<H: ServerHandler + std.Storable>(
                 }
                 if alive {
                     w.handle_readable(idx, gen)
-                    let may_have_dl: bool = match w.slots[idx] {
-                        .Some { value: s } => s.active_deadlines > 0 || s.closing || s.stall_deadline > 0,
-                        .None => false,
+                    let (may_have_dl, idle_dl): (bool, u64) = match w.slots[idx] {
+                        .Some { value: s } => (s.active_deadlines > 0 || s.closing || s.stall_deadline > 0, s.idle_deadline),
+                        .None => (false, 0u64),
                     }
                     if may_have_dl {
                         let (e4, _) = reactor_scan<H>(w)
                         next_earliest = e4
+                    } else if idle_dl > 0 {
+                        next_earliest = match next_earliest {
+                            .None => Option.Some { value: idle_dl },
+                            .Some(e) => Option.Some { value: if idle_dl < e { idle_dl } else { e } },
+                        }
                     }
                 }
             }
@@ -1300,13 +1372,14 @@ priv fn reactor_worker_shared<H: ServerHandler + std.Storable>(
     root_err: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
     publish: bool,
     make_handler: |u64| -> H from {},
+    options: ReactorOptions = ReactorOptions {},
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let inboxes = rc_inboxes_new(1u64)
     let no_wake: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
     let outcome: std.Result<(), std.sys.IoError> = try {
         run_reactor_worker<H>(
             worker_id, .Some(listener), inboxes, wakers, stop, root_err,
-            no_wake, publish, make_handler,
+            no_wake, publish, make_handler, options,
         )?
         std.Result.Ok { value: () }
     } catch {
@@ -1319,12 +1392,13 @@ priv fn reactor_worker_in_place<H: ServerHandler + std.Storable>(
     worker_id: u64,
     listener: std.os.BorrowedFd,
     make_handler: |u64| -> H from {},
+    options: ReactorOptions = ReactorOptions {},
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     let wakers = std.sync.Channel.new<RcWorkerWake>(0u64)
     let stop = std.sync.WaitFlag.new()
     let root_err = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(Option.None)
     let outcome: std.Result<(), std.sys.IoError> = try {
-        reactor_worker_shared<H>(worker_id, listener, wakers, stop, root_err, false, make_handler)?
+        reactor_worker_shared<H>(worker_id, listener, wakers, stop, root_err, false, make_handler, options)?
         std.Result.Ok { value: () }
     } catch {
         err => std.Result.Err { error: err }
@@ -1339,6 +1413,7 @@ priv fn reactor_worker_in_place<H: ServerHandler + std.Storable>(
 priv fn serve_reactor_shards<H: ServerHandler + std.Storable>(
     listeners: Vec<std.os.BorrowedFd>,
     make_handler: |u64| -> H from {},
+    options: ReactorOptions = ReactorOptions {},
 ) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let count: u64 = listeners.len()
     if count == 0u64 { return }
@@ -1351,7 +1426,7 @@ priv fn serve_reactor_shards<H: ServerHandler + std.Storable>(
             let lid: std.os.BorrowedFd = listeners[i]
             let job: std.tasks.Task<(), std.sys.IoError> = fork {
                 let res: std.Result<(), std.sys.IoError> = try {
-                    reactor_worker_shared<H>(i, lid, wakers, stop, root_err, true, make_handler)?
+                    reactor_worker_shared<H>(i, lid, wakers, stop, root_err, true, make_handler, options)?
                     std.Result.Ok { value: () }
                 } catch {
                     err => std.Result.Err { error: err }
@@ -1383,7 +1458,7 @@ priv fn rc_t_reactor_add_conn<H: ServerHandler>(
     mut w: ReactorWorker<H>,
     move fd: std.os.Fd,
     move handler: H,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     w.add_connection(move fd, move handler)
 }
 priv fn rc_t_reactor_expire_slot<H: ServerHandler>(mut w: ReactorWorker<H>, i: u64, now: u64, slot_due: bool) -> Option<H> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

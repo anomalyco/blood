@@ -1583,7 +1583,7 @@ test "P1 #10: read-paused connections expire after RC_WRITE_STALL_NS without wri
             let nv: bool = true
             rc_t_unary_readable<RtEchoHandler>(mut w, 0, 1, mut now, mut nv)
             assert w.slots[0].read_paused && w.slots[0].stall_deadline == 1_000u64 + RC_WRITE_STALL_NS
-            assert w.total_deadlines == 1 && RtCtrl.closed_count() == 0
+            assert w.total_deadlines == 2 && RtCtrl.closed_count() == 0
             rc_t_unary_expire_all<RtEchoHandler>(mut w, 1_000u64 + RC_WRITE_STALL_NS)
             assert w.slots[0].fd is .None
             assert w.total_deadlines == 0
@@ -3868,6 +3868,223 @@ test "rc_compact_input and ur_swap_out_rx amortize prefix compaction and preserv
             }
             let tx3 = RtCtrl.tx_copy()
             assert tx3.len() == 17u64 && tx3[3] == 6u8 && tx3[4] == 1u8 && tx3[9] == 0x61u8 && tx3[16] == 0x68u8
+        }
+    }
+}
+
+@derive(Copy)
+priv struct RtMetaHoldSvc { priv starts: u64 = 0 }
+
+impl ServerHandler for RtMetaHoldSvc {
+    fn start(mut h: Self, mut _call: ServerCall) fails { Status } { h.starts += 1 }
+    fn message(mut _h: Self, mut _call: ServerCall, _payload: Vec<u8>) fails { Status } {}
+    fn half_close(mut _h: Self, mut call: ServerCall) fails { Status } { call.finish(Status.ok()) }
+    fn cancel(mut _h: Self, mut _call: ServerCall, _cause: CancelCause) {}
+}
+
+priv fn rt_meta_headers(pad: str) -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":method", "POST"), http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "x"), http.H2Field.new(":path", "/svc/Hold"),
+        http.H2Field.new("content-type", "application/grpc"), http.H2Field.new("te", "trailers"),
+        http.H2Field.new("x-pad", pad),
+    ]
+}
+
+priv fn rt_pump_slot(mut s: ReactorSlot<RtMetaHoldSvc>, mut cw: std.bytes.Bytes) fails { http.H2Error } {
+    let at: u64 = 0
+    provide { std.sys.Clock.Fixed } {
+        while at < cw.len() {
+            let ev_o = s.conn.receive_stream(cw.view_of(), mut at, mut s.output)?
+            let .Some(ev) = move ev_o else { break }
+            rc_t_reactor_handle_event<RtMetaHoldSvc>(mut s, move ev)
+        }
+    }
+    cw.clear()
+}
+
+priv fn rt_drain_status(mut client: http.H2Conn, mut s: ReactorSlot<RtMetaHoldSvc>, target: u32, mut cw: std.bytes.Bytes) -> Option<str> fails { http.H2Error } {
+    let at: u64 = 0
+    let found: Option<str> = .None
+    while at < s.output.len() {
+        match client.receive_stream(s.output.view_of(), mut at, mut cw)? {
+            .Some(.Headers { stream, headers, end_stream }) if stream == target && end_stream => {
+                for f in headers { if f.named("grpc-status") { found = .Some(rt_str_of(f.value)) } }
+            },
+            .Some => (),
+            .None => break,
+        }
+    }
+    s.output.clear()
+    found
+}
+
+test "ReactorSlot enforces per-connection and worker retained metadata budgets and releases on reset" {
+    let cw = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw)
+    let s = reactor_slot_new<RtMetaHoldSvc>(1u64, .None, RtMetaHoldSvc {})
+    defer rt_drop_reactor_slot<RtMetaHoldSvc>(move s)
+    s.max_retained_metadata_bytes = 512
+    rt_pump_slot(mut s, mut cw)?
+    let _ = rt_drain_status(mut client, mut s, 0u32, mut cw)?
+    rt_pump_slot(mut s, mut cw)?
+    s.output.clear()
+
+    let pad = std.text.repeat("m", 250)
+    // 32 + 5 ("x-pad") + 250 + 9 ("/svc/Hold") = 296 bytes.
+    let s1 = client.open_stream(rt_meta_headers(pad), false, mut cw)?
+    rt_pump_slot(mut s, mut cw)?
+    assert s.handler.starts == 1 && s.calls.len() == 1 && s.retained_metadata_bytes == 296
+
+    // Second open call (296 + 296 = 592 > 512) fails with ResourceExhausted (8).
+    let s2 = client.open_stream(rt_meta_headers(pad), false, mut cw)?
+    rt_pump_slot(mut s, mut cw)?
+    assert rt_drain_status(mut client, mut s, s2, mut cw)? == .Some("8")
+    assert s.handler.starts == 1 && s.calls.len() == 1 && s.retained_metadata_bytes == 296
+
+    // Resetting stream 1 releases its retained metadata bytes.
+    client.reset(s1, .Cancel, mut cw)
+    rt_pump_slot(mut s, mut cw)?
+    assert s.calls.len() == 0 && s.retained_metadata_bytes == 0
+
+    // Tight worker-level limit also rejects with ResourceExhausted (8).
+    s.worker_metadata_limit = 200
+    let s3 = client.open_stream(rt_meta_headers(pad), false, mut cw)?
+    rt_pump_slot(mut s, mut cw)?
+    assert rt_drain_status(mut client, mut s, s3, mut cw)? == .Some("8")
+    assert s.handler.starts == 1 && s.retained_metadata_bytes == 0
+
+    // Once worker budget is available again, a new call is accepted.
+    s.worker_metadata_limit = RC_WORKER_MAX_METADATA_BYTES
+    let _s4 = client.open_stream(rt_meta_headers(pad), false, mut cw)?
+    rt_pump_slot(mut s, mut cw)?
+    assert s.handler.starts == 2 && s.calls.len() == 1 && s.retained_metadata_bytes == 296
+}
+
+test "ReactorWorker enforces shared metadata budget across slots and expires idle open requests" {
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            RtCtrl.set_now(1_000u64)
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtMetaHoldSvc> {
+                poll, events: [], slots: Vec.new_linear(), worker_id: 0, gen_next: 3,
+                max_metadata_bytes: 512,
+            }
+            defer reactor_worker_shutdown<RtMetaHoldSvc>(move w)
+            let pad = std.text.repeat("m", 250)
+
+            // Slot 0 opens a 296-byte-metadata call at t=1_000.
+            let cw0 = std.bytes.Bytes.new()
+            let cl0 = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw0)
+            let _s0 = cl0.open_stream(rt_meta_headers(pad), false, mut cw0)?
+            let rs0 = reactor_slot_new<RtMetaHoldSvc>(1u64, .Some(rt_vfd(31u32)), RtMetaHoldSvc {})
+            rs0.input.push_bytes(cw0.view_of())
+            w.slots.push(Option.Some { value: move rs0 })
+            std.sys.Poll.register(mut w.poll, rt_vfd_raw(31u32), std.sys.Token { raw: (1u64 << 32) }, std.sys.Interest.of(.Readable))?
+            rc_t_reactor_readable<RtMetaHoldSvc>(mut w, 0, 1)
+            assert w.retained_metadata_bytes == 296
+            let .Some(s0_ref) = w.slots[0] else { assert false; return }
+            assert s0_ref.idle_deadline == 1_000u64 + RC_DEFAULT_IDLE_NS
+
+            // Slot 1 tries to open another 296-byte-metadata call: exceeds worker budget (512).
+            let cw1 = std.bytes.Bytes.new()
+            let cl1 = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cw1)
+            let _s1 = cl1.open_stream(rt_meta_headers(pad), false, mut cw1)?
+            let rs1 = reactor_slot_new<RtMetaHoldSvc>(2u64, .Some(rt_vfd(32u32)), RtMetaHoldSvc {})
+            rs1.input.push_bytes(cw1.view_of())
+            w.slots.push(Option.Some { value: move rs1 })
+            std.sys.Poll.register(mut w.poll, rt_vfd_raw(32u32), std.sys.Token { raw: (2u64 << 32) | 1u64 }, std.sys.Interest.of(.Readable))?
+            rc_t_reactor_readable<RtMetaHoldSvc>(mut w, 1, 2)
+            assert w.retained_metadata_bytes == 296
+            let .Some(s1_ref) = w.slots[1] else { assert false; return }
+            assert s1_ref.calls.len() == 0 && s1_ref.handler.starts == 0
+
+            // Advancing past RC_DEFAULT_IDLE_NS closes both idle slots (open-call and call-free)
+            // and frees the worker metadata budget.
+            RtCtrl.set_now(1_000u64 + RC_DEFAULT_IDLE_NS)
+            rc_t_reactor_expire_all<RtMetaHoldSvc>(mut w)
+            assert w.slots[0] is .None && w.slots[1] is .None && w.retained_metadata_bytes == 0
+        }
+    }
+}
+
+test "reactor and unary workers enforce max_conns, reclaim call-free slots, and reuse freed slots" {
+    // Shared admission predicate (also used by uring_reactor TAG_ACCEPT).
+    assert rc_can_admit_conn(false, RC_MAX_CONNS_PER_WORKER - 1u64, RC_MAX_CONNS_PER_WORKER)
+    assert !rc_can_admit_conn(false, RC_MAX_CONNS_PER_WORKER, RC_MAX_CONNS_PER_WORKER)
+    assert rc_can_admit_conn(true, RC_MAX_CONNS_PER_WORKER, RC_MAX_CONNS_PER_WORKER)
+    assert rc_validate_options(ReactorOptions {})? == (RC_MAX_CONNS_PER_WORKER, RC_DEFAULT_IDLE_NS)
+    assert rc_validate_options(ReactorOptions { max_conns: 7u64, idle_timeout: .None })? == (7u64, 0u64)
+    assert (try rc_validate_options(ReactorOptions { max_conns: 0u64 })) is .Err(_)
+    assert (try rc_validate_options(ReactorOptions { idle_timeout: .Some(std.time.seconds(0)) })) is .Err(_)
+    assert (try rc_validate_options(ReactorOptions { idle_timeout: .Some(std.time.seconds(-1)) })) is .Err(_)
+
+    // 1. ReactorWorker: rejects and closes fd at cap, reclaims silent call-free slots on idle_ns,
+    //    and reuses the freed slot; idle_ns == 0 disables the idle deadline.
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            RtCtrl.set_now(10_000u64)
+            let poll = std.sys.Poll.open()?
+            let w = ReactorWorker<RtSvc> {
+                poll, events: [], slots: Vec.new_linear(), worker_id: 0, gen_next: 1,
+                max_conns: 2, idle_ns: 5_000u64,
+            }
+            defer reactor_worker_shutdown<RtSvc>(move w)
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, rt_vfd(50u32), RtSvc {})
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, rt_vfd(51u32), RtSvc {})
+            let .Some(r0) = w.slots[0] else { assert false; return }
+            assert r0.calls.len() == 0 && r0.idle_deadline == 15_000u64
+            assert !rc_t_reactor_add_conn<RtSvc>(mut w, rt_vfd(52u32), RtSvc {})
+            assert RtCtrl.closed_count() == 1 && w.slots.len() == 2
+
+            RtCtrl.set_now(15_000u64)
+            rc_t_reactor_expire_all<RtSvc>(mut w)
+            assert w.slots[0] is .None && w.slots[1] is .None
+            assert RtCtrl.closed_count() == 3
+
+            w.idle_ns = 0
+            assert rc_t_reactor_add_conn<RtSvc>(mut w, rt_vfd(53u32), RtSvc {})
+            assert w.slots.len() == 2
+            let .Some(r1) = w.slots[0] else { assert false; return }
+            assert rt_fd_vid(r1.fd) == .Some(53u32) && r1.idle_deadline == 0
+        }
+    }
+
+    // 2. UnaryWorker: rejects at cap, refreshes idle_deadline on I/O progress, and expires both
+    //    sub-high-water unsent output and stalled deadline-less open calls so slots are reused.
+    provide { RtCtrlMem } {
+        provide { RtNet, RtClock, RtPoll } {
+            RtCtrl.set_now(10_000u64)
+            let poll = std.sys.Poll.open()?
+            let w = UnaryWorker<RtEchoHandler> {
+                poll, events: [], slots: Vec.new_linear(), scratch: std.bytes.Bytes.new(),
+                read_buf: std.bytes.Bytes.with_capacity(4096), write_buf: std.bytes.Bytes.with_capacity(4096),
+                worker_id: 0, gen_next: 1,
+                max_conns: 2, idle_ns: 5_000u64,
+            }
+            defer unary_worker_shutdown<RtEchoHandler>(move w)
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, rt_vfd(60u32), RtEchoHandler {})
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, rt_vfd(61u32), RtEchoHandler {})
+            assert w.total_deadlines == 2 && w.earliest_deadline == 15_000u64
+            assert !rc_t_unary_add_conn<RtEchoHandler>(mut w, rt_vfd(62u32), RtEchoHandler {})
+            assert RtCtrl.closed_count() == 1 && w.slots.len() == 2
+
+            // Slot 0: < 1 MiB unsent output (refreshed at t=12_000). Slot 1: stalled deadline-less call.
+            w.slots[0].output.push_bytes(b"x")
+            w.slots[1].calls.push(UnaryReq { stream: 1u32, encoding: .Identity, deframer: Deframer.new(.Identity, EnvelopeLimits.default()), deadline: .None, request_open: true, payload: [], messages: 0 })
+            RtCtrl.set_now(12_000u64)
+            rc_t_unary_writable<RtEchoHandler>(mut w, 0, 1)
+            assert w.slots[0].idle_deadline == 17_000u64
+            w.slots[0].output.push_bytes(b"y")
+            RtCtrl.set_send_mode(1)
+            rc_t_unary_expire_all<RtEchoHandler>(mut w, 15_000u64)
+            assert rt_fd_vid(w.slots[0].fd) == .Some(60u32) && w.slots[1].fd is .None && w.total_deadlines == 1 && w.earliest_deadline == 17_000u64
+            rc_t_unary_expire_all<RtEchoHandler>(mut w, 17_000u64)
+            assert w.slots[0].fd is .None && w.total_deadlines == 0 && RtCtrl.closed_count() == 3
+
+            RtCtrl.set_send_mode(0)
+            assert rc_t_unary_add_conn<RtEchoHandler>(mut w, rt_vfd(63u32), RtEchoHandler {})
+            assert w.slots.len() == 2 && rt_fd_vid(w.slots[0].fd) == .Some(63u32)
         }
     }
 }

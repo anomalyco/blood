@@ -30,6 +30,7 @@ priv struct UnarySlot<H: FastUnaryHandler> {
     closing: bool = false
     close_deadline: u64 = 0
     stall_deadline: u64 = 0
+    priv idle_deadline: u64 = 0
     conn: http.H2Conn
     calls: Vec<UnaryReq>
     active_deadlines: u64
@@ -684,6 +685,8 @@ priv struct UnaryWorker<H: FastUnaryHandler> {
     /// Lower bound on the earliest live call deadline across every slot; refreshed by expire_all.
     earliest_deadline: u64 = 0
     accept: RcAcceptState = RcAcceptState {}
+    priv max_conns: u64 = RC_MAX_CONNS_PER_WORKER
+    priv idle_ns: u64 = RC_DEFAULT_IDLE_NS
 }
 
 priv struct UnaryReadOutcome {
@@ -691,6 +694,7 @@ priv struct UnaryReadOutcome {
     io_failed: bool = false
     conn_failed: bool = false
     flush_failed: bool = false
+    priv got_bytes: bool = false
 }
 
 priv fn unary_slot_flush_place<H: FastUnaryHandler>(mut s: UnarySlot<H>) -> RcFlush needs { std.sys.Net } {
@@ -701,11 +705,31 @@ priv fn unary_slot_expire<H: FastUnaryHandler>(mut s: UnarySlot<H>, now: u64) {
     s.expire_due(now)
 }
 
+priv fn unary_arm_idle_deadline<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>, now: u64, idle_ns: u64,
+    mut total_deadlines: u64, mut earliest_deadline: u64,
+) {
+    if idle_ns == 0u64 || s.closing || s.idle_deadline > 0u64 { return }
+    let dl: u64 = rc_saturating_add(now, idle_ns)
+    s.idle_deadline = dl
+    s.active_deadlines += 1u64
+    if total_deadlines == 0u64 || dl < earliest_deadline { earliest_deadline = dl }
+    total_deadlines += 1u64
+}
+
+priv fn unary_refresh_idle<H: FastUnaryHandler>(
+    mut s: UnarySlot<H>, idle_ns: u64, mut now_ns: u64, mut now_valid: bool,
+) needs { std.sys.Clock } {
+    if s.idle_deadline == 0u64 || idle_ns == 0u64 || s.closing { return }
+    if !now_valid { now_ns = std.sys.Clock.now(); now_valid = true }
+    s.idle_deadline = rc_saturating_add(now_ns, idle_ns)
+}
+
 priv fn UnaryWorker.add_connection<H: FastUnaryHandler>(
     mut w: UnaryWorker<H>,
     move fd: std.os.Fd,
     move handler: H,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let idx: u64 = w.slots.len()
     let reused: bool = false
     for i in 0..w.slots.len() {
@@ -714,6 +738,10 @@ priv fn UnaryWorker.add_connection<H: FastUnaryHandler>(
             reused = true
             break
         }
+    }
+    if !rc_can_admit_conn(reused, w.slots.len(), w.max_conns) {
+        rc_close(move fd)
+        return false
     }
     let gen: u64 = rc_next_gen(mut w.gen_next)
     let raw_fd: i32 = fd.borrow().raw_fd()
@@ -727,6 +755,7 @@ priv fn UnaryWorker.add_connection<H: FastUnaryHandler>(
         unary_slot_drop<H>(move s)
         return false
     }
+    unary_arm_idle_deadline<H>(mut s, std.sys.Clock.now(), w.idle_ns, mut w.total_deadlines, mut w.earliest_deadline)
     if reused {
         let old = rc_replace<UnarySlot<H>>(mut w.slots[idx], move s)
         unary_slot_drop<H>(move old)
@@ -772,7 +801,7 @@ priv fn UnaryWorker.drain_inbox<H: FastUnaryHandler>(
     mut w: UnaryWorker<H>,
     inboxes: std.sync.Shared<std.sync.Mutex<Vec<Vec<std.os.Fd>>>>,
     make_handler: |u64| -> H from {},
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let wid: u64 = w.worker_id
     let fds: Vec<std.os.Fd> = rc_inbox_drain(inboxes, wid)
     for fd in move fds {
@@ -790,6 +819,7 @@ priv fn UnaryWorker.close_slot_at<H: FastUnaryHandler>(mut w: UnaryWorker<H>, id
     w.slots[idx].closing = false
     w.slots[idx].close_deadline = 0
     w.slots[idx].stall_deadline = 0
+    w.slots[idx].idle_deadline = 0
     w.slots[idx].active_deadlines = 0
     w.slots[idx].last_path_refs = 0
     w.slots[idx].calls.clear()
@@ -832,7 +862,9 @@ priv fn unary_slot_min_deadline<H: FastUnaryHandler>(s: UnarySlot<H>) -> Option<
         return if s.close_deadline > 0 { Option.Some { value: s.close_deadline } } else { Option.None }
     }
     if s.active_deadlines == 0 { return Option.None }
-    let earliest: Option<u64> = if s.stall_deadline > 0 { Option.Some { value: s.stall_deadline } } else { Option.None }
+    let earliest: Option<u64> = if s.stall_deadline > 0 && (s.idle_deadline == 0 || s.stall_deadline < s.idle_deadline) {
+        .Some(s.stall_deadline)
+    } else if s.idle_deadline > 0 { .Some(s.idle_deadline) } else { .None }
     for j in 0..s.calls.len() {
         match s.calls[j].deadline {
             .Some(d) => match earliest {
@@ -857,7 +889,9 @@ priv fn UnaryWorker.expire_all<H: FastUnaryHandler>(mut w: UnaryWorker<H>, now: 
             }
             continue
         }
-        if w.slots[i].stall_deadline > 0 && now >= w.slots[i].stall_deadline {
+        if (w.slots[i].stall_deadline > 0 && now >= w.slots[i].stall_deadline)
+            || (w.slots[i].idle_deadline > 0 && now >= w.slots[i].idle_deadline)
+        {
             w.close_slot_at(i)
             continue
         }
@@ -993,7 +1027,7 @@ priv fn unary_slot_parse<H: FastUnaryHandler>(
             if ev is .None {
                 stop_loop = true
             } else {
-                if s.active_deadlines > 0 {
+                if s.active_deadlines > (if s.idle_deadline > 0 { 1u64 } else { 0u64 }) && !s.calls.is_empty() {
                     now_ns = std.sys.Clock.now()
                     now_valid = true
                     unary_slot_expire<H>(mut s, now_ns)
@@ -1060,6 +1094,7 @@ priv fn unary_slot_readable<H: FastUnaryHandler>(
     let eof: bool = false
     let io_failed: bool = false
     let conn_failed: bool = false
+    let got_bytes: bool = false
     if rc_queued_len(s.in_at, s.input) < RC_READ_BATCH_MAX {
         let first: bool = true
         loop {
@@ -1078,6 +1113,7 @@ priv fn unary_slot_readable<H: FastUnaryHandler>(
                         eof = true
                         break
                     }
+                    got_bytes = true
                     first = false
                     if n < spare || rc_queued_len(s.in_at, s.input) >= RC_READ_BATCH_MAX { break }
                 },
@@ -1143,7 +1179,7 @@ priv fn unary_slot_readable<H: FastUnaryHandler>(
     if eof && !io_failed && !conn_failed && !flush_failed {
         let _: bool = try { s.conn.finish()?; true } catch { http.H2Error { .. } => false }
     }
-    UnaryReadOutcome { eof: eof, io_failed: io_failed, conn_failed: conn_failed, flush_failed: flush_failed }
+    UnaryReadOutcome { eof, io_failed, conn_failed, flush_failed, got_bytes }
 }
 
 priv fn UnaryWorker.handle_readable<H: FastUnaryHandler>(
@@ -1195,12 +1231,15 @@ priv fn UnaryWorker.handle_readable<H: FastUnaryHandler>(
         let drain_dl: u64 = rc_saturating_add(std.sys.Clock.now(), RC_CLOSE_DRAIN_NS)
         w.slots[idx].closing = true
         w.slots[idx].stall_deadline = 0
+        w.slots[idx].idle_deadline = 0
         w.slots[idx].close_deadline = drain_dl
         w.slots[idx].active_deadlines = 1
         if w.total_deadlines == 0 || drain_dl < w.earliest_deadline {
             w.earliest_deadline = drain_dl
         }
         w.total_deadlines += 1
+    } else if outcome.got_bytes {
+        unary_refresh_idle<H>(mut w.slots[idx], w.idle_ns, mut now_ns, mut now_valid)
     }
     w.sync_slot_interest(idx, queued, false)
 }
@@ -1223,6 +1262,10 @@ priv fn UnaryWorker.handle_writable<H: FastUnaryHandler>(mut w: UnaryWorker<H>, 
         if queued == 0 && w.slots[idx].closing {
             w.close_slot_at(idx)
             return
+        }
+        if queued < before_queued {
+            let (wn, wv) = (0u64, false)
+            unary_refresh_idle<H>(mut w.slots[idx], w.idle_ns, mut wn, mut wv)
         }
         if queued == 0 && w.slots[idx].output.cap() > 4096 {
             w.slots[idx].output = std.bytes.Bytes.new()
@@ -1254,7 +1297,7 @@ priv fn UnaryWorker.sync_slot_interest<H: FastUnaryHandler>(mut w: UnaryWorker<H
 priv fn unary_worker_shutdown<H: FastUnaryHandler>(move w: UnaryWorker<H>) needs { std.sys.Net, std.sys.Poll } {
     let UnaryWorker {
         poll, events, slots, scratch, read_buf, write_buf, worker_id, gen_next,
-        total_deadlines, earliest_deadline, accept,
+        total_deadlines, earliest_deadline, accept, ..
     } = move w
     let _ = (
         events, scratch, read_buf, write_buf, worker_id, gen_next,
@@ -1512,7 +1555,7 @@ priv fn rc_t_unary_add_conn<H: FastUnaryHandler>(
     mut w: UnaryWorker<H>,
     move fd: std.os.Fd,
     move handler: H,
-) -> bool needs { std.sys.Net, std.sys.Poll } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     w.add_connection(move fd, move handler)
 }
 priv fn rc_t_unary_readable<H: FastUnaryHandler>(mut w: UnaryWorker<H>, idx: u64, gen: u64, mut now: u64, mut nv: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

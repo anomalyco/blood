@@ -35,6 +35,41 @@ priv const RC_OUT_HIGH_WATER: u64 = 1_048_576u64
 priv const RC_CLOSE_DRAIN_NS: u64 = 5_000_000_000u64
 /// Maximum time a read-paused (high-water) connection may go without write progress before close.
 priv const RC_WRITE_STALL_NS: u64 = 30_000_000_000u64
+/// Default idle timeout in nanoseconds for a reactor connection with no I/O progress (5 min).
+priv const RC_DEFAULT_IDLE_NS: u64 = 300_000_000_000u64
+/// Default maximum live connections tracked by one reactor worker.
+priv const RC_MAX_CONNS_PER_WORKER: u64 = 1024u64
+/// Aggregate retained request metadata (plus `:path`) byte budget across all connections on one worker.
+priv const RC_WORKER_MAX_METADATA_BYTES: u64 = 16_777_216u64
+
+/// Connection-cap and idle-timeout options for [[serve_reactor]].
+///
+/// `max_conns` caps live connections per worker and must be at least `1`.
+/// `idle_timeout` closes a connection (call-free or holding open streams) after that duration
+/// without I/O progress; `.None` disables it, and `.Some(d)` must be positive.
+@derive(Copy, Eq, Show)
+pub struct ReactorOptions {
+    pub max_conns: u64 = RC_MAX_CONNS_PER_WORKER,
+    pub idle_timeout: Option<std.time.Duration> = .Some(std.time.seconds(300)),
+}
+
+priv fn rc_validate_options(options: ReactorOptions) -> (u64, u64) fails { std.sys.IoError } {
+    if options.max_conns == 0u64 { fail std.sys.io(std.sys.IoKind.Invalid, "ReactorOptions.max_conns must be at least 1") }
+    let idle_ns: u64 = match options.idle_timeout {
+        .None => 0u64,
+        .Some(d) => {
+            if d.ns <= 0 { fail std.sys.io(std.sys.IoKind.Invalid, "ReactorOptions.idle_timeout must be positive") }
+            d.ns.to_u64()
+        },
+    }
+    (options.max_conns, idle_ns)
+}
+
+/// Returns `true` when a worker may admit a new connection, either by reusing a free slot or by
+/// appending below `max_conns`. Shared by `ReactorWorker`, `UnaryWorker`, and `io_uring` accept.
+priv fn rc_can_admit_conn(has_free_slot: bool, slots_len: u64, max_conns: u64) -> bool {
+    has_free_slot || slots_len < max_conns
+}
 /// Bytes reserved ahead of an inline gRPC reply payload (9-byte DATA header + 5-byte envelope).
 priv const RC_GRPC_FRAME_PREFIX: u64 = 14u64
 
@@ -1072,17 +1107,23 @@ priv fn rc_acceptor_close(
 /// still use uncompressed frames. For `workers > 1`, prefer
 /// [[std.tasks.PoolTasks]] (with `width >= workers` on Linux
 /// `SO_REUSEPORT`, and `width > workers` on the acceptor-plus-workers path).
+/// Retained request metadata (plus `:path`) is capped at 1 MiB per connection and 16 MiB per
+/// worker (excess calls fail with `ResourceExhausted`). `options` configures the per-worker live
+/// connection cap (default `1024`, must be `>= 1`) and connection idle timeout (default 300 s;
+/// `.None` disables; `.Some` must be positive), failing with `IoKind.Invalid` otherwise.
 pub fn serve_reactor<H: ServerHandler + std.Storable>(
     addr: u32,
     port: u16,
     workers: u64,
+    options: ReactorOptions = ReactorOptions {},
     make_handler: |u64| -> H from {},
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let _ = rc_validate_options(options)?
     let count: u64 = if workers < 1 { 1 } else { workers }
     if count <= 1 {
         let lfd = rc_single_setup(addr, port)?
         defer std.sys.Net.close_quiet(move lfd)
-        reactor_worker_in_place<H>(0, lfd.borrow(), make_handler)?
+        reactor_worker_in_place<H>(0, lfd.borrow(), make_handler, options)?
         return
     }
     if std.os.SO_REUSEPORT == 15 {
@@ -1090,7 +1131,7 @@ pub fn serve_reactor<H: ServerHandler + std.Storable>(
         defer shards.close()
         let fds: Vec<std.os.BorrowedFd> = shards.borrowed()
         fds.truncate(count)
-        serve_reactor_shards<H>(fds, make_handler)?
+        serve_reactor_shards<H>(fds, make_handler, options)?
         return
     }
     let (lfd, acceptor, acc_wake) = rc_acceptor_open(addr, port)?
@@ -1103,7 +1144,7 @@ pub fn serve_reactor<H: ServerHandler + std.Storable>(
         for i in 0..count {
             let job: std.tasks.Task<(), std.sys.IoError> = fork {
                 run_reactor_worker<H>(
-                    i, .None, inboxes, ready_ch, stop, root_err, acc_wake, true, make_handler,
+                    i, .None, inboxes, ready_ch, stop, root_err, acc_wake, true, make_handler, options,
                 )?
             }
             jobs.push_linear(move job)
@@ -1123,6 +1164,8 @@ pub fn serve_reactor<H: ServerHandler + std.Storable>(
 /// Linux, falling back to [[std.sys.Poll]]), as long as [[serve_reactor]] does. For `workers > 1`, prefer
 /// [[std.tasks.PoolTasks]] (with `width >= workers` on Linux
 /// `SO_REUSEPORT`, and `width > workers` on the acceptor-plus-workers path).
+/// Caps live connections at 1024 per worker and closes connections (call-free or holding open
+/// calls) after 5 minutes without I/O progress on both the `io_uring` and [[std.sys.Poll]] paths.
 pub fn serve_unary_reactor<H: FastUnaryHandler + std.Storable>(
     addr: u32,
     port: u16,
