@@ -110,9 +110,10 @@ Add matches with `blood pkg add <name>` to inspect via `show`/`map` (add printed
 
 ## Crypto and TLS
 
-`crypto.Crypto` and `tls.Tls` have no default; `http`, `grpc`, `pg`, `redis`, `jwt`, `mcp.events` declare `needs`, and `main` chooses once via `provide`.
-- **Real apps:** `crypto.awslc` (AWS-LC + Argon2) and `tls.awslc` (TLS 1.3 client/server), `allow_ffi: true`: `provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }`. Static archives fetch on demand; bindings not yet audited, no FIPS.
-- **Plaintext / tests:** `tls.Disabled` fails closed (no FFI). `*.Unaudited` is pure Blood for tests only (`std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1` not yet audited).
+No default backend. Packages like `http`, `grpc`, `pg`, `redis` and `jwt` need `crypto.Crypto` or `tls.Tls`; provide one in `main`:
+- **Real apps:** `crypto.awslc` and `tls.awslc` (`allow_ffi: true`) wrap AWS-LC (audited) + Argon2, downloaded automatically and linked into your binary: `provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }`.
+- **Native (in progress):** `crypto.Unaudited` and `tls.Unaudited` are pure Blood and unaudited; use for tests only (same for `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).
+- **No TLS:** `tls.Disabled` rejects any TLS connection.
 
 ## A project
 

@@ -21,9 +21,9 @@ fetched as external `.Blood` dependencies. In the `Authority` column, `ffi` mean
 declares its own `ffi:` block (not transitive `Dep { allow_ffi: true }`), and `ffi (via dep)`
 marks a wrapper that forwards a dependency's `extern service` in its `needs`.
 
-> **Crypto and TLS:** `crypto.Crypto` and `tls.Tls` have no default. Use `crypto.awslc` /
-> `tls.awslc` (`allow_ffi: true`) for real apps, `tls.Disabled` for plaintext-only, and
-> `*.Unaudited` for tests. Pure-Blood `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1` are not yet audited.
+> **Crypto and TLS:** No default backend. Provide `crypto.awslc` and `tls.awslc` (`allow_ffi: true`,
+> backed by AWS-LC + Argon2) for real apps, `tls.Disabled` for no TLS, or our in-progress
+> pure-Blood `*.Unaudited` for tests (unaudited; same for `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).
 
 **Already in `std` (no `pkg add`):** `std.Redacted` (secrets), `std.sync.SingleFlight` (in-flight
 dedup), `std.tasks` (structured concurrency, `SimClock`; also `std.sim.SimClock`),

@@ -2,7 +2,7 @@
 
 Blood's packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. *Early* ones are less tested; expect more bugs and changes.
 
-> **Crypto and TLS:** `crypto.Crypto` and `tls.Tls` have no default. Use `crypto.awslc` / `tls.awslc` (`allow_ffi: true`, AWS-LC + Argon2; bindings unaudited) for real apps, `tls.Disabled` for plaintext, and `*.Unaudited` for tests. Pure-Blood `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1` are unaudited.
+> **Crypto and TLS:** No default backend. Provide `crypto.awslc` and `tls.awslc` (`allow_ffi: true`, backed by AWS-LC + Argon2) for real apps, `tls.Disabled` for no TLS, or our in-progress pure-Blood `*.Unaudited` for tests (unaudited, along with `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).
 
 ## Data formats
 

@@ -224,27 +224,17 @@ The `blood` command builds, checks, lints, tests, benchmarks and profiles code. 
 
 ## Cryptography and TLS
 
-Cryptography and TLS are pluggable services (`crypto.Crypto` and `tls.Tls`) with no default backend. Libraries such as `http`, `http.tls`, `grpc`, `pg`, `sql.pg`, `redis`, `jwt` and `mcp.events` declare `needs { tls.Tls }` or `needs { crypto.Crypto }` instead of choosing one for you, so you pick the backend once in `main` with `provide`.
+Blood doesn't pick a crypto or TLS library for you. Packages like `http`, `grpc`, `pg`, `redis` and `jwt` ask for `crypto.Crypto` or `tls.Tls`, and you provide one in `main`:
 
-| Use case | Backend | Notes |
-|---|---|---|
-| Real apps and production | [`crypto.awslc`](pkg/crypto/awslc/), [`tls.awslc`](pkg/tls/awslc/) | Wraps [AWS-LC](https://github.com/aws/aws-lc) and the reference Argon2 C library (`allow_ffi: true`). Pinned, SHA-256-verified, symbol-prefixed static archives download on demand and link into your single binary for Linux, macOS, Windows, iOS and Android (no system OpenSSL, CMake or NASM needed). |
-| Plaintext-only apps | `tls.Disabled` | Fails closed on any TLS connection, with no FFI (for local `http://` or unencrypted Postgres/Redis). |
-| Tests and pure-Blood experiments | `crypto.Unaudited`, `tls.Unaudited` | Pure Blood, no FFI. Not yet independently audited; do not use in production. |
-
-Add `crypto.awslc` and/or `tls.awslc` with `allow_ffi: true` in `package.blood`, then provide them at your entry point:
+- **AWS-LC (use this for real apps):** [`crypto.awslc`](pkg/crypto/awslc/) and [`tls.awslc`](pkg/tls/awslc/) wrap [AWS-LC](https://github.com/aws/aws-lc), an audited, production-proven fork of BoringSSL, plus the reference Argon2 library. Blood downloads it automatically and links it into your single binary, with nothing extra to install. Add them with `allow_ffi: true` in `package.blood`. (Our thin wrapper around them is new and hasn't been audited separately.)
+- **Native Blood (in progress, unaudited):** `crypto.Unaudited` and `tls.Unaudited` are our own pure-Blood versions, with no C code. They're still in progress and haven't been audited yet, so use them for tests and experiments only (same for `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle` and `secp256k1`).
+- **No TLS:** `tls.Disabled` turns TLS off and rejects any TLS connection, for apps that only talk plain local `http://` or to an unencrypted database.
 
 ```rust
 provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
-    // http, grpc, pg, redis, jwt and mcp.events all use AWS-LC here
+    // http, grpc, pg, redis and jwt all use AWS-LC here
 }
 ```
-
-**Current status and limits:**
-
-- Upstream AWS-LC and reference Argon2 are maintained separately; Blood's thin C11 bindings and shims are new, have not been independently audited yet, and make no FIPS claim.
-- `crypto.Crypto` covers HMAC-SHA2, PBKDF2-SHA256, Argon2d/i/id, Ed25519 and AES-128/256-GCM. `tls.Tls` covers TLS 1.3 client and server (not TLS 1.2, mTLS or DTLS yet). [`quic`](pkg/quic/) still links `ngtcp2` and system OpenSSL separately.
-- Blood's own pure-Blood implementations (`std.crypto`, BLAKE3 in `std.hash`, `crypto.Unaudited`, `tls.Unaudited`, and standalone packages [`bls`](pkg/bls/), [`kzg`](pkg/kzg/), [`merkle`](pkg/merkle/) and [`secp256k1`](pkg/secp256k1/)) have not been independently audited yet.
 
 ## Repository
 
