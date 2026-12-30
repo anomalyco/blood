@@ -263,7 +263,7 @@
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
-//   (0 in headless stub builds or while a scripted --headless-render shell runs its simulated timeline).
+//   (0 in headless stub builds or while a scripted or frame-counted --headless-render --frames N shell is open).
 // - blood_ui_close: returns 0 when the host was closed, deferred on a re-entrant same-thread borrow,
 //   or already closed/unknown. Enforced by macOS (closing a windowed surface off the main thread)
 //   and Windows (off its owning UI thread; also sets ERROR_ACCESS_DENIED): both return
@@ -314,7 +314,7 @@
 //   (Linux/Windows).
 // - blood_ui_wait: waits up to wait_ms (capped at 2000 ms per call) for app-level wakeups when
 //   zero windows are open; returns immediately on wait_ms == 0, inside a live-poll callback, in
-//   stub builds, or on macOS when a scripted headless shell exists or any live shell inbox has
+//   stub builds, or on macOS/Windows when a scripted or frame-counted headless shell exists or any live shell inbox has
 //   pending events. macOS pumps NSApp only on the main thread when initialized, not inside
 //   sendEvent:, and no windowed shell is open (otherwise sleeps via poll(NULL, 0, capped)); Linux
 //   (UI_LINUX_HAS_SHELL) waits via poll(NULL, 0, capped) (no-op in stub builds); Windows waits via

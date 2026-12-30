@@ -34,13 +34,15 @@ with no capabilities and `tls` with `caps: [.Fs]` are test-only dependencies).
   is set (`.Exact` for signal overrides, `.Base` with trailing slashes stripped for generic).
   Values are trimmed of ASCII space and tab (OWS) only so CR/LF are caught by `Config.validate`;
   OWS-only values count as unset.
-- `LogSink.Config` holds separate `logs: Config` and `traces: Config` fields (both defaulting to
-  `Config {}`). `LogSink.Config.from_env` loads `logs` from `LOGS_*` / `OTLP_*` and `traces` from
-  `TRACES_*` / `OTLP_*` independently (plus `OTEL_SERVICE_NAME`), so trace-scoped headers and
-  settings are never sent to the logs collector and vice versa. Both log and trace exports merge a
-  non-empty `service_name` over `otel.Resource.standard()` (adding `telemetry.sdk.*` and falling
-  back to `service.name = "unknown_service"` when `service_name` is empty; `service_name` itself
-  still defaults to `"blood"`).
+- `LogSink.Config` holds `resource: otel.Resource = otel.Resource {}` plus separate `logs: Config`
+  and `traces: Config` fields (both defaulting to `Config {}`). `LogSink.Config.from_env()` takes
+  no arguments and loads `resource` via `otel.resource_from_env()` (`OTEL_SERVICE_NAME` and
+  `OTEL_RESOURCE_ATTRIBUTES`), `logs` from `LOGS_*` / `OTLP_*`, and `traces` from
+  `TRACES_*` / `OTLP_*` independently, so trace-scoped headers and settings are never sent to the
+  logs collector and vice versa. Both log and trace exports merge `resource` over
+  `otel.Resource.standard()` once per drain or worker via `otel.Resource.merge`, defaulting
+  `service.name` to `"unknown_service"`, keeping `telemetry.sdk.*`, and preserving `schema_url`
+  and `dropped_attributes_count`; an explicit empty `service.name` in `resource` wins as `""`.
 - `Config.validate` rejects non-HTTP(S) schemes, userinfo (including `http://@host`), empty
   hosts, port 0, query strings, fragments, invalid durations (including `timeout <= 0` and
   `max_backoff < initial_backoff`), and invalid request headers via `http.is_valid_request_header`

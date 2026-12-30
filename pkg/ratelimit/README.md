@@ -22,7 +22,9 @@ if lim.allow(now_ns) {
 }
 
 match lim.check_n(now_ns, 4) {
-    .Allowed => { /* consumed 4 tokens */ },
+    .Allowed => {
+        // consumed 4 tokens
+    },
     .Denied { retry_after_ns } => {
         // Overflow-safe ceiling to HTTP Retry-After seconds (safe for 0 and std.u64.MAX).
         let retry_after_s = if retry_after_ns == 0 {
@@ -32,14 +34,18 @@ match lim.check_n(now_ns, 4) {
         }
         // retry at max(now_ns, last_ns) + retry_after_ns (see Semantics below)
     },
-    .ExceedsBurst => { /* weight > burst or depleted zero-rate bucket */ },
+    .ExceedsBurst => {
+        // weight > burst or depleted zero-rate bucket
+    },
 }
 
 match lim.reserve_n(now_ns, 2, 50 * ratelimit.NS_PER_MS) {
     .Reserved(res) => {
         // wait `res.wait_ns` (until `res.ready_at_ns`), or abort via `lim.cancel(now_ns, res)`
     },
-    .Denied { retry_after_ns } => { /* wait would exceed max_wait_ns */ },
+    .Denied { retry_after_ns } => {
+        // wait would exceed max_wait_ns
+    },
     .ExceedsBurst => {},
 }
 ```
@@ -78,5 +84,5 @@ match lim.reserve_n(now_ns, 2, 50 * ratelimit.NS_PER_MS) {
 blood check pkg/ratelimit/
 blood lint pkg/ratelimit/
 blood test pkg/ratelimit/
-blood test --engine release pkg/ratelimit/
+blood test --release pkg/ratelimit/
 ```
