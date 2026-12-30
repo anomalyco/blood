@@ -148,26 +148,10 @@ pub struct Wave {
     // round of the same ring or another task reuses the bytes instead of reading the page again.
     admitted: Map<blood_core.InputKey, AdmittedInput> = Map.new()
     admitted_fence: Option<blood_core.PublishFence> = .None
-    // While `run_frontier_dag` lends the owner's image to its workers: the raw `Shared<Store>`
-    // Thread 0 admits from instead of the owner (0 otherwise), and the fence it was lent at.
-    dag_store: u64 = 0
     // Raw `Shared<Mutex<StdFrontState>>` owned by `run_wave_seeded` (0 when absent or eager).
     priv front_raw: u64 = 0
-    dag_fence: Option<blood_core.PublishFence> = .None
-    // Fence at which `run_frontier_dag` already ran best-effort `Session.admit_image` on this wave.
-    dag_image_fence: Option<blood_core.PublishFence> = .None
-    // True when the active `run_wave` request selects workspace-wide roots (`workspace_roots`).
-    dag_workspace: bool = false
-    // While `run_frontier_dag` runs, lent or not: the newest published `DagState.computed` view
-    // (0 while nothing is lent), products whose `computed` row changed in place (`open_facet`),
-    // and products `accept_ticket` settled again, for the next epoch to restage. Empty outside it.
-    dag_live: bool = false
-    priv dag_computed: EbrView = EbrView {}
-    dag_dirty: Vec<blood_core.Product> = []
-    dag_retired: Vec<blood_core.Product> = []
-    // While `run_frontier` runs a cold reconcile wave, at any width: gaps and issues are kept so
-    // the wave's last ones never hang on admission order (`wave_note_gap`, `dag_canonical_issues`).
-    dag_canonical: bool = false
+    // Per-wave DAG scheduler overlay (lent store, live EBR `computed` tracking, canonical order).
+    priv dag: DagOverlay = DagOverlay {}
     // Each provider the replay walk has already proved clean in this wave, so one surviving
     // subject is re-walked once instead of once per caller it has.
     verified_clean: Set<blood_core.Product> = Set.new()
@@ -237,19 +221,17 @@ pub struct Wave {
     // `wake_ring(.Splice | .Detach)`, and entries scanned by `drain_explicit_invalidated`.
     priv ring_wake_hops: u64 = 0
     priv ring_splice_hops: u64 = 0
+    // Active `SplitRing` nesting depth and peerless tasks awaiting one batched `splice_links`.
+    priv ring_splice_defer: u64 = 0
+    priv deferred_splices: Vec<u64> = []
     priv drain_visits: u64 = 0
     // A read-only wave answers its roots alone and records nothing: no reader outside the request
     // is scheduled on the old graph's say-so (except `ExplicitRoots` draining woken non-`Verify`,
     // non-`demand_only` phases of requested members), demand revalidates each read top-down, and
     // no memo or frame is staged.
     publication: Publication = .WhenClean
-    // True when this check wave evaluates settled `const` definitions through `Phase.Bake`.
-    priv bake_consts: bool = false
-    priv bake_workspace: bool = false
-    priv bake_library_skip: bool = false
-    priv bake_explicit_members: Set<blood_core.DefId> = Set.new()
-    priv bake_skip_pkgs: Set<str> = Set.new()
-    priv bake_skip_ids: Set<blood_core.DefId> = Set.new()
+    // Constant-baking scope and skip-set state for `Phase.Bake` on this wave.
+    priv bake: BakePolicy = BakePolicy {}
     priv sealed_bakes: SealedBakeCoverage = .Absent
     priv const_bakes: Vec<blood_core.Product> = []
 }
@@ -315,18 +297,19 @@ priv fn cached_facet(mut cache: Cache, domains: StageDomains, key: blood_core.Ou
 /// Whether `p`'s entry in `wave.computed` changed in place or settled again since the last
 /// `dag_sync`, so an empty local vector is authoritative rather than a lent stub.
 priv fn wave_computed_pending(wave: Wave, p: blood_core.Product) -> bool {
-    (wave.dag_dirty.len() != 0 && wave.dag_dirty.contains(p)) ||
-        (wave.dag_retired.len() != 0 && wave.dag_retired.contains(p))
+    (wave.dag.dirty.len() != 0 && wave.dag.dirty.contains(p)) ||
+        (wave.dag.retired.len() != 0 && wave.dag.retired.contains(p))
 }
 
 /// Borrow `p`'s settled output rows while `run_frontier_dag` may own them in `DagState.computed`,
 /// returning `false` when `p` is absent from `wave.computed`. A non-empty local row is always
-/// authoritative; an empty one reads `wave.dag_computed` unless `p` is pending locally, still
+/// authoritative; an empty one reads `wave.dag.computed` unless `p` is pending locally, still
 /// invoking `f` on `[]` for an un-synced empty row so absent stays distinct from empty.
 priv fn wave_computed_with(wave: Wave, p: blood_core.Product, f: |[blood_core.Output]| -> () from {}) -> bool {
     let .Some(rows) = wave.computed.get_view(p) else { return false }
-    if rows.len() == 0 && wave.dag_computed.table != 0 && !wave_computed_pending(wave, p) {
-        let hit = ebr_with<blood_core.Product, Vec<blood_core.Output>, ()>(wave.dag_computed, p, |lent: Vec<blood_core.Output>| {
+    if rows.len() == 0 && wave.dag.computed.table != 0 && !wave_computed_pending(wave, p) {
+        let hit = ebr_with<blood_core.Product, Vec<blood_core.Output>, ()>(
+            wave.dag.computed, p, |lent: Vec<blood_core.Output>| {
             f(lent.view_of())
         })
         if hit is .Some(_) { return true }
@@ -338,9 +321,12 @@ priv fn wave_computed_with(wave: Wave, p: blood_core.Product, f: |[blood_core.Ou
 /// Clone `p`'s lent row back into slot `i` of `wave.computed` before an in-place append
 /// (`open_facet`), leaving the sealed chunk intact for any older pinned epoch.
 priv fn wave_restore_computed_at(mut wave: Wave, p: blood_core.Product, i: u64) {
-    if wave.dag_computed.table == 0 || wave.computed.values_view()[i].len() != 0 || wave_computed_pending(wave, p) { return }
+    if wave.dag.computed.table == 0 || wave.computed.values_view()[i].len() != 0
+        || wave_computed_pending(wave, p)
+    { return }
     let restored: Option<Vec<blood_core.Output>> = .None
-    let _ = ebr_with<blood_core.Product, Vec<blood_core.Output>, ()>(wave.dag_computed, p, |lent: Vec<blood_core.Output>| {
+    let _ = ebr_with<blood_core.Product, Vec<blood_core.Output>, ()>(
+        wave.dag.computed, p, |lent: Vec<blood_core.Output>| {
         if lent.len() != 0 { restored = .Some(lent.clone()) }
     })
     match move restored {
@@ -359,7 +345,7 @@ priv fn open_facet(mut cache: Cache, mut wave: Wave, key: blood_core.OutputKey) 
     let _ = wave.lazy_facets.remove(key)
     wave_restore_computed_at(mut wave, key.provider, i)
     wave.computed.push_at<blood_core.Product, blood_core.Output>(i, move row)
-    if wave.dag_live { wave.dag_dirty.push(key.provider) }
+    if wave.dag.live { wave.dag.dirty.push(key.provider) }
 }
 
 priv fn has_lazy_facet(wave: Wave, product: blood_core.Product) -> bool {
@@ -1519,9 +1505,9 @@ priv fn finish_settle_product(
     wave.computed.insert(product, move outputs)
     wave.settled_epoch += 1
     // Mark only after the new row replaces any lent stub so a fault above never hides the old row.
-    if wave.dag_live {
-        if retire is .Retire { wave.dag_retired.push(product) }
-        else if wave.computed.len() == prev_computed { wave.dag_dirty.push(product) }
+    if wave.dag.live {
+        if retire is .Retire { wave.dag.retired.push(product) }
+        else if wave.computed.len() == prev_computed { wave.dag.dirty.push(product) }
     }
     cache.stats.prof.lap(PROF_STORE, t1)
 }
@@ -1543,7 +1529,7 @@ priv fn accept_ticket(
             .Group(digest) => QueryIssue.for_group(GroupRefusal { digest, phase: product.phase }, blocked, bytes)
             _ => fail QueryFault.Invalid
         }
-        if !blocked || wave.issues.len() == 0 || wave.dag_canonical {
+        if !blocked || wave.issues.len() == 0 || wave.dag.canonical {
             wave.issues.push(issue)
         }
         failed = true
@@ -1813,6 +1799,46 @@ priv enum MemoInstallMode {
     PatchedInPlace
 }
 
+/// Whether `replace_memo_of` clears a peerless memo's `GroupLink` now or keeps it for a batch.
+@derive(Copy, Eq)
+priv enum MemoLink { Clear, Keep }
+
+/// Installs `memo` for `task`, splicing or deferring a peerless departure's `GroupLink` removal
+/// when `cache` is writable.
+priv fn replace_memo_spliced(
+    mut cache: Cache, mut wave: Wave, task: u64, product: blood_core.Product, move memo: Memo,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if memo.peers.len() == 0 && !cache.read_only {
+        if wave.ring_splice_defer != 0 {
+            let keep = link_of(mut cache, task)? is .Some(_)
+            let link: MemoLink = if keep { .Keep } else { .Clear }
+            replace_memo_of(mut cache, task, product, .Some(move memo), link)?
+            if keep { wave.deferred_splices.push(task) }
+            return
+        }
+        wave.ring_splice_hops += splice_links(mut cache, [task])?
+    }
+    replace_memo_of(mut cache, task, product, .Some(move memo))?
+}
+
+/// Splices every peerless singleton queued during a `SplitRing` in one pass. Temporarily clears
+/// `cache.read_only` because `SeedClean` callers already installed their peerless memo with
+/// `MemoLink.Keep`, while `Standard` callers only queue when `cache` is writable.
+priv fn flush_deferred_splices(
+    mut cache: Cache, mut wave: Wave,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if wave.deferred_splices.len() == 0 { return }
+    let tasks = std.mem.replace<Vec<u64>>(mut wave.deferred_splices, [])
+    let was_ro = cache.read_only
+    cache.read_only = false
+    let res = try splice_links(mut cache, tasks.view_of())
+    cache.read_only = was_ro
+    match res {
+        .Ok(hops) => wave.ring_splice_hops += hops
+        .Err(fault) => fail fault
+    }
+}
+
 /// Certifies `memo`, wakes ring peers before splicing/replacing `GroupLink`, installs `memo`,
 /// clears `suspect_reads`, and wakes readers of every changed facet. Single owner of this ordering
 /// for both `store_ticket` and `try_link_delta_in`.
@@ -1833,12 +1859,7 @@ priv fn commit_memo_of(
     if mode is .SeedClean {
         let was_ro = cache.read_only
         cache.read_only = false
-        let res = try {
-            if memo.peers.len() == 0 {
-                wave.ring_splice_hops += splice_links(mut cache, [task])?
-            }
-            replace_memo_of(mut cache, task, product, .Some(move memo))?
-        }
+        let res = try replace_memo_spliced(mut cache, mut wave, task, product, move memo)
         cache.read_only = was_ro
         if res is .Err(fault) { fail fault }
         return
@@ -1863,10 +1884,11 @@ priv fn commit_memo_of(
         wake_ring(mut cache, mut wave, task, .Observe)?
     }
     let t2 = cache.stats.prof.now()
-    if memo.peers.len() == 0 && !subset_detach {
-        wave.ring_splice_hops += splice_links(mut cache, [task])?
+    if subset_detach {
+        replace_memo_of(mut cache, task, product, .Some(move memo))?
+    } else {
+        replace_memo_spliced(mut cache, mut wave, task, product, move memo)?
     }
-    replace_memo_of(mut cache, task, product, .Some(move memo))?
     cache.stats.prof.lap(PROF_STORE, t2)
     if !notify { return }
     if wave.selection { let _ = wave.suspect_reads.remove(product) }
@@ -2000,7 +2022,7 @@ priv fn retire_deferred_batch(
         if was_exact && wave.cut_frontier is .Broken { wave.unverified_ranks = true }
         withdraw(mut cache, mut wave, word, old)?
         words.push(word)
-        if wave.bake_workspace && has_deferred_bake_from(wave.deferred.view_of(), tail) {
+        if wave.bake.mode is .Workspace && has_deferred_bake_from(wave.deferred.view_of(), tail) {
             woke_bake = true
             break
         }
@@ -2038,7 +2060,7 @@ priv struct CutEntry { rank: u32, idx: u64 }
 
 /// Lazy min-heap of `(rank, idx)` into insertion-ordered `wave.invalidated`, armed only for the
 /// dynamic extent of `run_frontier` on a ranked, non-selection wave and dropped by its `defer` on
-/// every exit (matching `wave.dag_canonical`). Each entry is pushed and popped at most once in
+/// every exit (matching `wave.dag.canonical`). Each entry is pushed and popped at most once in
 /// `O(log |invalidated|)` time; one `clean_prefix` call may drain many settled tops, and rewind
 /// closure still scans `cache.graph.rewinds`.
 ///
@@ -2087,7 +2109,7 @@ priv fn clean_prefix_allowed(wave: Wave) -> bool {
 
 /// On an `ExplicitRoots` ranked read-only wave, `wake_task` records woken readers in
 /// `wave.invalidated` without scheduling them. Schedule every unsettled entry only when all of
-/// them are unspecialized, non-`demand_only`, non-`Verify` products of `bake_explicit_members`
+/// them are unspecialized, non-`demand_only`, non-`Verify` products of `bake.explicit_members`
 /// not yet in `wave.scheduled`; otherwise return `.Fallback` so `run_frontier` flushes `questions`
 /// with `clean_prefix` still active (avoiding out-of-scope diagnostics and never skipping
 /// `demand_only` entries such as `.Bake` that can feed const-bake or `.Access` roots).
@@ -2114,7 +2136,7 @@ priv fn drain_explicit_invalidated(mut wave: Wave) -> ExplicitDrain {
             return .Fallback
         }
         let .Member(id) = p.subject else { return .Fallback }
-        if !wave.bake_explicit_members.contains(id) { return .Fallback }
+        if !wave.bake.explicit_members.contains(id) { return .Fallback }
         batch.push(p)
     }
     if settled != start {
@@ -3704,7 +3726,7 @@ priv fn wave_roots(mut cache: Cache, mut owner: blood.store_v2.Session, request:
                 } else { include.insert(id, false) }
             }
             if include.get_cloned(id) ?? false { kept.push(p) }
-            else { let _ = wave.bake_skip_ids.insert(id) }
+            else { let _ = wave.bake.skip_ids.insert(id) }
         }
         return kept
     }
@@ -4317,28 +4339,8 @@ priv fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         // `trusted_roots` or silently clear `unverified_roots`.
         wave.unverified_roots = true
     }
-    wave.bake_consts = bakes_consts
-    wave.bake_workspace = bakes_consts && workspace_roots(bake_scope)
     if bakes_consts {
-        match bake_scope {
-            .Default(skip) => {
-                for pkg in skip { let _ = wave.bake_skip_pkgs.insert(pkg.clone()) }
-                wave.bake_library_skip = cache.library != 0 && skip.view_of() == bake_durable
-            }
-            .Workspace(products) => for p in products {
-                if p.phase is .Access && p.subject is .Member(id) {
-                    let _ = wave.bake_explicit_members.insert(id)
-                }
-            }
-            .Roots(products) => {
-                wave.bake_library_skip = cache.library != 0
-                for p in products {
-                    if p.phase is .Access && p.subject is .Member(id) {
-                        let _ = wave.bake_explicit_members.insert(id)
-                    }
-                }
-            }
-        }
+        wave.bake = BakePolicy.for_scope(bake_scope, cache.library, bake_durable)
     }
     if wave.ranked && roots_ranked && events_empty && publication is .ReadOnly && !wave.selection &&
         !request.copy_answers && !request.collect_dependencies && !cache.ancestor && cache.dirty.len() == 0
@@ -4352,7 +4354,7 @@ priv fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(
                 .Some(.SkipLibrary) => if cache.library != 0 { .Some(.SkipLibrary) } else { .None }
                 .None => .None
             }
-            if wave.bake_consts {
+            if !(wave.bake.mode is .Off) {
                 wave.sealed_bakes = match wave.ws_access {
                     .Some(.All) => .WorkspaceAll
                     .Some(.SkipLibrary) => .WorkspaceSkipLibrary
@@ -4461,7 +4463,7 @@ priv fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         }
     }
     populate_exact_roots(cache, request, delta_empty, seeds.view_of(), mut wave)
-    if wave.exact_roots.len() != 0 { wave.bake_consts = false }
+    if wave.exact_roots.len() != 0 { wave.bake.mode = .Off }
     // A scoped request can also advance edits to the workspace. Settle
     // the directly dirtied readers first. An explicit question can then
     // cut off at their equal projections, rather than speculating that an
@@ -4507,7 +4509,7 @@ priv fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     }
     cache.stats.root_ns = std.rt.monotonic_ns() - start_wave
     let start_pending = std.rt.monotonic_ns()
-    wave.dag_workspace = workspace_roots(request.scope)
+    wave.dag.workspace = workspace_roots(request.scope)
     let frontier_res = try run_frontier(
         mut cache, mut owner, mut wave, stage, request.workers, move questions,
     )
@@ -4535,7 +4537,7 @@ priv fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(
             if wave.const_bakes.len() != 0 {
                 retire_unclean_seeds(mut cache, mut wave, wave.const_bakes.view_of())?
             }
-            if wave.bake_consts && !wave.unverified_roots {
+            if !(wave.bake.mode is .Off) && !wave.unverified_roots {
                 for p in wave.computed.keys_view() {
                     if p.phase is .Bake && p.specialization is .None &&
                         !wave.clean_at_parent.contains(p) && !wave.verified_clean.contains(p)
@@ -4596,13 +4598,15 @@ priv fn finish_wave_scratch(mut wave: Wave, is_roots: bool) {
     // Admission stubs and wait queues are attempt-local, not cache data.
     // Later reads (e.g. close) still go through the pinned source.
     wave.admitted = Map.new()
-    wave.dag_image_fence = .None
+    wave.dag.image_fence = .None
     wave.obs = ObsTables {}
     wave.scheduled = Set.new()
     wave.exact_roots = Set.new()
     wave.subset_roots = Set.new()
     wave.suspect_reads = Map.new()
     wave.failed = FailedReads {}
+    wave.ring_splice_defer = 0
+    wave.deferred_splices = []
     // Keep `wave.trusted_roots` for post-wave `output_memo_slot` reads on this pinned session
     // (including converged `.Access` rings wider than `REPLAY_RING_LIMIT`); `release_for_emit`
     // and `into_resident` drop it with the rest of `wave`.
@@ -4635,7 +4639,7 @@ priv fn continue_readonly_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     move to_run: Vec<blood_core.Product>,
     prior_count: u64,
     single_prior: Option<blood_core.Subject>,
-) needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+) needs { std.sys.Fs } fails { QueryFault } {
     if cache.pin != CacheStamp.of(owner) { fail QueryFault.Source(.Superseded) }
     if !(wave.publication is .ReadOnly) || !cache.read_only || wave.selection || cache.seed is .Some(_) || cache.seed_parent { fail QueryFault.Invalid }
     if wave.had_issues || wave.issues.len() != 0 || wave.gap is .Some(_) { fail QueryFault.Invalid }
@@ -4670,7 +4674,7 @@ priv fn continue_readonly_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         }
         cache.stats.root_ns += std.rt.monotonic_ns() - start_wave
         let start_pending = std.rt.monotonic_ns()
-        wave.dag_workspace = false
+        wave.dag.workspace = false
         try {
             run_frontier(mut cache, mut owner, mut wave, stage, workers, move questions)?
         } catch {
@@ -4755,6 +4759,7 @@ struct PendingClaim {
 }
 
 /// Where a claim that has not run stands with waits taken before its first pass.
+@derive(Copy)
 enum Ahead {
     // May still take lookahead waits.
     Open
@@ -4767,6 +4772,7 @@ enum Ahead {
 }
 
 /// Whether a claim reaches another through lookahead waits alone, within `FRONTIER_AHEAD_SCAN`.
+@derive(Copy)
 enum EarlyReach { Found, Clear, Unknown }
 
 /// Claims and early edges one lookahead reach check may visit before it stops and answers `Unknown`.
@@ -5786,7 +5792,7 @@ fn ReadyFrontier.restore(mut f: ReadyFrontier, mut cache: Cache, mut wave: Wave,
 
 priv fn can_pre_admit_prior(cache: Cache, wave: Wave) -> bool {
     cache.parent is .Some(_) && !(cache.mode is .Cold) && !wave.reconcile &&
-        !wave_is_dirty(wave) && wave.gap is .None && wave.dag_store == 0
+        !wave_is_dirty(wave) && wave.gap is .None && wave.dag.loan is .None
 }
 
 priv fn can_pre_admit_link(cache: Cache, wave: Wave) -> bool {
@@ -6844,7 +6850,7 @@ priv fn frontier_tasks<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier, 
 
 /// The fence the frontier admits at: the owner's, or the one its image was lent at to a DAG pool.
 priv fn frontier_fence(owner: blood.store_v2.Session, wave: Wave) -> blood_core.PublishFence {
-    wave.dag_fence ?? owner.view().fence()
+    match wave.dag.loan { .Some(loan) => loan.fence, .None => owner.view().fence() }
 }
 
 /// Admission is the only place allowed to fault a K2 page. Host volatility
@@ -6865,10 +6871,9 @@ priv fn frontier_input_in(mut owner: blood.store_v2.Session, mut scope: blood.st
         return
     }
     let paged = false
-    let value = if wave.dag_store == 0 {
-        fetch_input_in(mut owner, mut scope, fence, key)?
-    } else {
-        match (try dag_store_input(wave.dag_store, fence.head, key)) {
+    let value = match wave.dag.loan {
+        .None => fetch_input_in(mut owner, mut scope, fence, key)?
+        .Some(loan) => match (try dag_store_input(loan.store, fence.head, key)) {
             .Ok(held) => match move held {
                 .Some(value) => move value
                 .None => {
@@ -7042,8 +7047,8 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
                 let t0 = cache.stats.prof.now()
                 if cache.parent is .Some(_) {
                     f.record_warm_lookahead(wave, stage, at, owner.view().genesis_table(at), p, move hints)
-                } else if wave.dag_store != 0 {
-                    dag_lookahead(mut f, wave, stage, at, p, move hints)
+                } else if wave.dag.loan is .Some(loan) {
+                    dag_lookahead(mut f, wave, stage, loan, p, move hints)
                 } else {
                     f.lookahead(wave, stage, at, owner.view().genesis_table(at), p, move hints)
                 }
@@ -7178,11 +7183,11 @@ priv fn frontier_round<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut f: Read
     cache.stats.phases[2].attempts += groups.len()
     if round.active > cache.stats.work.frontier_width { cache.stats.work.frontier_width = round.active }
     let split = tasks.len() - groups.len()
-    round.slots.reverse()
     wave.obs.begin_round()
     let accepted: Option<QueryFault> = try {
-        for i in 0..tasks.len {
-            let t = (round.slots.pop() ?? fail QueryFault.SchedulerFault) ?? fail QueryFault.SchedulerFault
+        for i in 0..tasks.len() {
+            if i >= round.slots.len() { fail QueryFault.SchedulerFault }
+            let t = round.slots[i].take() ?? fail QueryFault.SchedulerFault
             if t.index != i { fail QueryFault.Invalid }
             if i >= split {
                 let t0 = cache.stats.prof.now()
@@ -7499,13 +7504,16 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
     }
     // A cold reconcile wave keeps its gap and its issues canonically at every width, so one
     // worker and a wide pool report the same ones whatever order they settled in.
-    wave.dag_canonical = wave.reconcile && cache.parent is .None
-    if wave.dag_canonical { cache.ordinals.seed_base = cache.ordinals.prefix + cache.ordinals.from_ord.len().to_u32() }
+    wave.dag.canonical = wave.reconcile && cache.parent is .None
+    if wave.dag.canonical {
+        let len = cache.ordinals.from_ord.len().to_u32()
+        cache.ordinals.seed_base = cache.ordinals.prefix + len
+    }
     wave.cut_queue = if wave.ranked && !wave.selection { .Some(CutQueue {}) } else { .None }
     defer {
         wave.cut_queue = .None
-        if wave.dag_canonical { dag_canonical_issues(mut wave) }
-        wave.dag_canonical = false
+        if wave.dag.canonical { dag_canonical_issues(mut wave) }
+        wave.dag.canonical = false
     }
     // A cold reconcile wave only appends settled answers, so its workers need no round barrier:
     // they read overlapping immutable epochs while Thread 0 admits (`run_frontier_dag`). Once a
@@ -7523,9 +7531,9 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
     defer blood.store_v2.Session.ReadScope.close(move read_scope)
     let tile = frontier_tile(width)
     let check_band = member_rank(.Check)
-    let target_bakes_pending = wave.bake_workspace && wave.target_affected.len() != 0
+    let target_bakes_pending = wave.bake.mode is .Workspace && wave.target_affected.len() != 0
     let woken_bakes_dirty = target_bakes_pending ||
-        (wave.bake_workspace && wave.deferred.len() != 0)
+        (wave.bake.mode is .Workspace && wave.deferred.len() != 0)
     loop {
         let t0 = cache.stats.prof.now()
         f.wake(wave)?
@@ -7564,10 +7572,10 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                 for k in 0..sinks.len() { tasks.push(Claim { product: sinks[k].members[0], gap: .None }) }
                 frontier_round(mut f, mut cache, mut owner, mut read_scope, mut wave, stage, tasks.view_of(), sinks.view_of())?
             }
-            if wave.bake_workspace && wave.deferred.len() != 0 { woken_bakes_dirty = true }
+            if wave.bake.mode is .Workspace && wave.deferred.len() != 0 { woken_bakes_dirty = true }
         } else if f.first != f.todo.len() {
             frontier_stall(mut f, mut cache, mut owner, mut wave, stage)?
-            if wave.bake_workspace && wave.deferred.len() != 0 { woken_bakes_dirty = true }
+            if wave.bake.mode is .Workspace && wave.deferred.len() != 0 { woken_bakes_dirty = true }
         } else if questions.len() != 0 {
             let explicit_sealed = wave.sealed_bakes is .ExplicitRoots && cache.dirty.len() == 0
             let ws_clean = wave.ws_access is .Some(_) && !wave_is_dirty(wave) && wave.gap is .None
@@ -7598,7 +7606,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                         // domains, library, parameters, and zero delta events. Because
                         // `publish_seal` marks any seal omitting a delta-deleted explicit root as
                         // `unverified_roots` (`omits_removed_root`), every member in
-                        // `bake_explicit_members` (and its `.Bake`, if any) has a stored clean memo
+                        // `bake.explicit_members` (and its `.Bake`, if any) has a stored clean memo
                         // at the parent pin. With `cut_frontier is .Exact` (`!seed_parent` excludes
                         // `seed_clean`), every direct reader of `wave.changed`, every reader of a
                         // changed or refused facet (including `.Absent`), and every prior ring peer
@@ -7607,7 +7615,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                         // hold without loading leaf pages; `wave.trusted_roots` stays retained so
                         // `output_memo_slot` serves them directly without re-walking converged
                         // rings (including rings wider than `REPLAY_RING_LIMIT`), and
-                        // `continue_readonly_wave` additions outside `bake_explicit_members` stay
+                        // `continue_readonly_wave` additions outside `bake.explicit_members` stay
                         // in `keep`.
                         if wave.trusted_roots.len() == 0 {
                             wave.trusted_roots = Set.with_capacity<blood_core.Product>(questions.len())
@@ -7616,7 +7624,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                         for p in questions {
                             if wave.computed.contains(p) || wave.scheduled.contains(p) { continue }
                             if p.phase is .Access && p.specialization is .None &&
-                                p.subject is .Member(id) && wave.bake_explicit_members.contains(id)
+                                p.subject is .Member(id) && wave.bake.explicit_members.contains(id)
                             {
                                 if wave.trusted_roots.insert(p) { wave.trusted_root_count += 1 }
                             } else {
@@ -7706,6 +7714,54 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
     }
 }
 
+/// Whether and at what scope a check wave evaluates settled `const` definitions via `Phase.Bake`.
+@derive(Copy, Eq)
+priv enum BakeMode {
+    Off
+    Scoped
+    Workspace
+}
+
+/// Constant-baking scope and skip-set state for `Phase.Bake` on one wave.
+/// `Wave.sealed_bakes` (parent-seal coverage) and `Wave.const_bakes` (enqueued `.Bake` products)
+/// stay separate because `sealed_bakes` also governs `ExplicitRoots` invalidation draining.
+priv struct BakePolicy {
+    priv mode: BakeMode = .Off
+    priv library_skip: bool = false
+    priv explicit_members: Set<blood_core.DefId> = Set.new()
+    priv skip_pkgs: Set<str> = Set.new()
+    priv skip_ids: Set<blood_core.DefId> = Set.new()
+}
+
+priv fn BakePolicy.for_scope(scope: QueryScope, library: u32, durable: [str]) -> BakePolicy {
+    let mode: BakeMode = if workspace_roots(scope) { .Workspace } else { .Scoped }
+    let library_skip = false
+    let explicit_members = Set.new<blood_core.DefId>()
+    let skip_pkgs = Set.new<str>()
+    match scope {
+        .Default(skip) => {
+            for pkg in skip { let _ = skip_pkgs.insert(pkg.clone()) }
+            library_skip = library != 0 && skip.view_of() == durable
+        }
+        .Workspace(products) | .Roots(products) => {
+            library_skip = mode is .Scoped && library != 0
+            for p in products {
+                if p.phase is .Access && p.subject is .Member(id) {
+                    let _ = explicit_members.insert(id)
+                }
+            }
+        }
+    }
+    BakePolicy { mode, library_skip, explicit_members, skip_pkgs, skip_ids: Set.new() }
+}
+
+/// Return whether `pkg` is in `skip_pkgs`, memoizing skipped members in `skip_ids`.
+priv fn BakePolicy.skip_pkg(mut b: BakePolicy, id: blood_core.DefId, pkg: str) -> bool {
+    let skip = b.skip_pkgs.contains(pkg)
+    if skip { let _ = b.skip_ids.insert(id) }
+    skip
+}
+
 /// Which untouched members a verified parent seal already baked through `Phase.Bake`.
 @derive(Copy, Eq)
 priv enum SealedBakeCoverage {
@@ -7743,34 +7799,24 @@ priv fn access_outputs_ready_for_const(wave: Wave, product: blood_core.Product, 
 }
 
 priv fn wave_skip_const_bake(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, id: blood_core.DefId) -> bool needs { std.sys.Fs } fails { QueryFault } {
-    if wave.bake_explicit_members.contains(id) { return false }
-    if wave.bake_skip_ids.contains(id) { return true }
-    if wave.bake_library_skip {
+    if wave.bake.explicit_members.contains(id) { return false }
+    if wave.bake.skip_ids.contains(id) { return true }
+    if wave.bake.library_skip {
         let high = try { is_library(mut cache, id)? } catch { fault => fail QueryFault.Cache(fault) }
         if high { return true }
     }
-    if wave.bake_skip_pkgs.len() == 0 { return false }
+    if wave.bake.skip_pkgs.len() == 0 { return false }
     if wave.shared_front.bindings.get_view(id) is .Some(hot) {
-        if hot.name is .Some(name) {
-            let skip = wave.bake_skip_pkgs.contains(name.pkg)
-            if skip { let _ = wave.bake_skip_ids.insert(id) }
-            return skip
-        }
+        if hot.name is .Some(name) { return wave.bake.skip_pkg(id, name.pkg) }
     }
     if wave.memo.bindings.get_view(id) is .Some(hot) {
-        if hot.name is .Some(name) {
-            let skip = wave.bake_skip_pkgs.contains(name.pkg)
-            if skip { let _ = wave.bake_skip_ids.insert(id) }
-            return skip
-        }
+        if hot.name is .Some(name) { return wave.bake.skip_pkg(id, name.pkg) }
     }
     let fence = owner.view().fence()
     let binding = fetch_input(mut owner, fence, blood.store_v2.member(id, .Binding))?
     if binding.bytes is .Some(bytes) {
         if (try decode_answer<blood_core.DefName>(bytes)).ok() is .Some(name) {
-            let skip = wave.bake_skip_pkgs.contains(name.pkg)
-            if skip { let _ = wave.bake_skip_ids.insert(id) }
-            return skip
+            return wave.bake.skip_pkg(id, name.pkg)
         }
     }
     false
@@ -7890,7 +7936,7 @@ priv fn schedule_woken_const_bakes(
     mut wave: Wave,
     sources: WokenBakeSources,
 ) needs { std.sys.Fs } fails { QueryFault } {
-    if !wave.bake_consts || !wave.bake_workspace || wave.gap is .Some { return }
+    if !(wave.bake.mode is .Workspace) || wave.gap is .Some { return }
     let candidates: Vec<blood_core.DefId> = []
     collect_woken_const_bakes(wave, wave.deferred.view_of(), mut candidates)
     if sources is .DeferredAndTarget {
@@ -7912,7 +7958,7 @@ priv fn sealed_bakes_covers(
 ) -> bool needs { std.sys.Fs } fails { CacheFault } {
     match wave.sealed_bakes {
         .Absent => false
-        .ExplicitRoots => wave.bake_explicit_members.contains(id)
+        .ExplicitRoots => wave.bake.explicit_members.contains(id)
         .WorkspaceAll => true
         .WorkspaceSkipLibrary => !is_library(mut cache, id)?
     }
@@ -7940,7 +7986,7 @@ priv fn sealed_const_bake_settled(
 priv fn schedule_checked_const_bakes(
     mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, mut cursor: u64,
 ) -> bool needs { std.sys.Fs } fails { QueryFault } {
-    if !wave.bake_consts || wave.gap is .Some { return false }
+    if wave.bake.mode is .Off || wave.gap is .Some { return false }
     let from = cursor
     let to = wave.computed.len()
     cursor = to

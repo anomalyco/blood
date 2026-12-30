@@ -19,9 +19,11 @@ blood build bdev.main -o target/bdev
 | `ci` | Run CI suite helpers (`pkg-tests`, `clean-room`, `api-diff`, `ratchet-diff`, `refusals`, `select-tests`; see `bdev ci --help`) |
 | `release-check` | Hermetic ELF64, Mach-O 64, and PE32+ release asset inspection via `pkg/binfmt`, the compiler's `std-store/` modes, and a qemu boot of `-baseline`/`arm64` Linux binaries |
 | `release-diff` | Diff `gen-std-sig` outputs (`--old` / `--new` / `--out`), draft a release bundle (`api-diff.txt`, `commits.txt`, `breaking.txt`) against a prior `v*` tag (`--draft` / `--from` / `--root` / `--out`), or validate an `UPGRADE.md` or release-notes draft for UTF-8, NUL bytes, non-emptiness, size, private references, and unreleased tooling (`--check` / `--max-bytes`) |
+| `stage-compiler-share` | Stamp compiler release `README.md` and `SKILL.md` documents (`--stamp-doc`) and fetch prior-release signatures or sources (`--fetch-prev`; see `blood-dev stage-compiler-share --help`) |
 | `pkg-snapshot` | Opt-in deterministic first-party package date-snapshot builder, verifier, and `nightly`/`stable` channel promoter (`build`, `verify`, `promote`) |
 | `receipt` | Capture and inspect build/test receipts |
 | `bench-validate`, `bench-run`, `bench-cli-suite`, `bench-rebuild` | Benchmark manifest validation, execution, and standalone `--dev` rebuild timing |
+| `bench-blood-test` | `blood test` latency, RSS, phase-breakdown, `self-edit-build`, and optional 51-test `rivals` runner (all 21 cases) |
 | `bench-bsqlite`, `bench-bsqlite-native`, `bench-io-uring`, `bench-scheduler-eval`, `bench-tui-stack` | Dedicated benchmark suite runners for `bsqlite` (vs SQLite and native), `io-uring`, `scheduler-eval`, and `tui-stack` |
 | `ab` | Run isolated, interleaved AB/BA benchmarks for two `blood` binaries |
 | `strobe` | Interleaved ABBA statistical regression benchmarking over `std.perf.stats` |

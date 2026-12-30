@@ -36,9 +36,11 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | Package | Purpose | Authority |
 |---|---|---|
 | `arrow` (early) | Apache Arrow arrays, record batches, compute kernels and IPC files | pure |
+| `bibtex` (early) | BibTeX database reader | pure |
 | `cbor` (early) | CBOR encoding and decoding | pure |
 | `config` | settings from `.env` (dotenv) and TOML, secrets kept out of errors | `Env`, `Fs` |
 | `csv` | CSV and TSV reading and writing | pure |
+| `epub` (early) | EPUB container reading and writing | pure |
 | `gguf` (early) | GGUF model headers, metadata and tensor tables | pure |
 | `html` (early) | entities and escaping | pure |
 | `md` | Markdown and GFM to HTML or terminal text | pure |

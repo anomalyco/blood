@@ -441,6 +441,11 @@ case $cmd in
         printf '# stub api diff\n' > "$out" || exit 1
         printf 'old=%s,%s new=%s,%s\n' "$old1" "$old2" "$new1" "$new2" >> "$out"
         ;;
+    ci)
+        if [ "${1:-}" = api-diff ]; then
+            exit "${STUB_BDEV_API_DIFF_RC:-0}"
+        fi
+        exit 0 ;;
     *)
         exit 0 ;;
 esac
@@ -1180,6 +1185,33 @@ r_prev_diff_fail=$(new_root prev-diff-fail)
 run_bad "--stage fails when release-diff comparison fails" env STUB_BDEV_DIFF_FAIL=1 sh "$stage" --stage --root "$r_prev_diff_fail" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-diff-fail-share" --readme-out "$work/prev-diff-fail/README.md" --prev-dir "$prev_sigs"
 assert_ok "release-diff failure names release-diff failed" grep -q 'release-diff failed' "$last_err"
 
+# Release-wide `bdev ci api-diff` double-check (dry-run vs pending upgrade vs --require-upgrade).
+assert_ok "dry-run sigs mode calls ci api-diff without --strict" awk '/^CALL \[ci\] \[api-diff\]/ { n++; if ($0 ~ /\[--strict\]/) bad = 1 } END { exit (bad || n != 1) ? 1 : 0 }' "$log_prev_sigs"
+run_bad "dry-run sigs mode fails closed when ci api-diff exits 2" env STUB_BDEV_API_DIFF_RC=2 sh "$stage" --stage --root "$r_prev_sigs" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-ad-err-share" --readme-out "$work/prev-ad-err/README.md" --prev-dir "$prev_sigs"
+assert_ok "dry-run ci api-diff error names api-diff check failed" grep -q 'api-diff check failed for v9.8.7' "$last_err"
+
+r_prev_req=$(new_root prev-req)
+mkdir -p "$r_prev_req/releases/pending" "$r_prev_req/releases/migrations" || exit 2
+printf '# Upgrading to 9.8.7\n' > "$r_prev_req/releases/pending/v9.8.7.upgrade.md" || exit 2
+printf '# Blood 9.8.7\n' > "$r_prev_req/releases/pending/v9.8.7.md" || exit 2
+log_prev_req_nomig=$work/prev-req-nomig.log
+: > "$log_prev_req_nomig"
+run_ok "--require-upgrade + prev-dir passes without to-9.8.7.blood when api-diff exits 0" env STUB_BDEV_LOG="$log_prev_req_nomig" sh "$stage" --stage --root "$r_prev_req" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-req-nomig-share" --readme-out "$work/prev-req-nomig/README.md" --prev-dir "$prev_sigs" --require-upgrade
+assert_ok "--require-upgrade without to-9.8.7.blood passes empty --migration, --upgrade, and --strict" awk '/^CALL \[ci\] \[api-diff\]/ && /\[--migration\]/ && /empty-migration\.blood\]/ && /\[--upgrade\]/ && /\[--strict\]/ { n++ } END { exit (n == 1) ? 0 : 1 }' "$log_prev_req_nomig"
+run_bad "--require-upgrade without to-9.8.7.blood fails when api-diff exits 1" env STUB_BDEV_API_DIFF_RC=1 sh "$stage" --stage --root "$r_prev_req" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-req-nomig-fail-share" --readme-out "$work/prev-req-nomig-fail/README.md" --prev-dir "$prev_sigs" --require-upgrade
+assert_ok "strict api-diff failure names strict coverage check" grep -q 'api-diff strict coverage check failed for v9.8.7' "$last_err"
+
+printf 'Migration { to: "9.8.7", rules: [] }\n' > "$r_prev_req/releases/migrations/to-9.8.7.blood" || exit 2
+log_prev_req_mig=$work/prev-req-mig.log
+: > "$log_prev_req_mig"
+run_ok "--require-upgrade + prev-dir checks staged to-9.8.7.blood and UPGRADE.md" env STUB_BDEV_LOG="$log_prev_req_mig" sh "$stage" --stage --root "$r_prev_req" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-req-mig-share" --readme-out "$work/prev-req-mig/README.md" --prev-dir "$prev_sigs" --require-upgrade
+assert_ok "--require-upgrade passes staged to-9.8.7.blood, UPGRADE.md, and --strict" grep -qF "[$work/prev-req-mig-share/migrations/to-9.8.7.blood] [--upgrade] [$work/prev-req-mig-share/migrations/UPGRADE.md] [--strict]" "$log_prev_req_mig"
+log_prev_pend=$work/prev-pend.log
+: > "$log_prev_pend"
+run_bad "dry-run with pending upgrade.md enforces --strict when api-diff exits 1" env STUB_BDEV_LOG="$log_prev_pend" STUB_BDEV_API_DIFF_RC=1 sh "$stage" --stage --root "$r_prev_req" --version 9.8.7 --bdev "$bdev" --share-out "$work/prev-pend-fail-share" --readme-out "$work/prev-pend-fail/README.md" --prev-dir "$prev_sigs"
+assert_ok "dry-run with pending upgrade.md passes --strict and reports strict failure" grep -q 'api-diff strict coverage check failed for v9.8.7' "$last_err"
+assert_ok "dry-run with pending upgrade.md logs --strict" awk '/^CALL \[ci\] \[api-diff\]/ && /\[--strict\]/ { n++ } END { exit (n == 1) ? 0 : 1 }' "$log_prev_pend"
+
 prev_src_excl=$work/prev-src-excl
 mkdir -p "$prev_src_excl/src/std" "$prev_src_excl/src/pkg" || exit 2
 printf 'old std\n' > "$prev_src_excl/src/std/a.blood" || exit 2
@@ -1238,6 +1270,7 @@ log_prev_none=$work/prev-none.log
 run_ok "--stage --prev-dir works in none mode" env STUB_BDEV_LOG="$log_prev_none" sh "$stage" --stage --root "$r_prev_none" --version 9.8.7 --bdev "$bdev" --share-out "$share_prev_none" --readme-out "$work/prev-none/README.md" --prev-dir "$prev_none"
 assert_ok "none mode writes the initial-release api diff" cmp -s "$share_prev_none/migrations/api-diff.txt" "$work/want-initial-diff.txt"
 assert_ok "none mode calls no release-diff comparison" awk '/^CALL \[release-diff\] \[--old\]/ { n++ } END { exit (n == 0) ? 0 : 1 }' "$log_prev_none"
+assert_ok "none mode calls no ci api-diff check" awk '/^CALL \[ci\] \[api-diff\]/ { n++ } END { exit (n == 0) ? 0 : 1 }' "$log_prev_none"
 
 prev_empty=$work/prev-empty
 mkdir -p "$prev_empty" || exit 2

@@ -7,9 +7,11 @@ Blood's packages. `blood pkg add csv` fetches the matching release; `blood map '
 ## Data formats
 
 - `arrow` (early): Apache Arrow arrays, record batches, compute kernels and IPC files
+- `bibtex` (early): BibTeX database reader
 - `cbor` (early): CBOR encoding and decoding
 - `config`: settings from `.env` (dotenv) and TOML, secrets kept out of errors
 - `csv`: CSV and TSV reading and writing
+- `epub` (early): EPUB container reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
 - `md`: Markdown and GFM to HTML or terminal text

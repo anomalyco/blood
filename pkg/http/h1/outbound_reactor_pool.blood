@@ -418,9 +418,36 @@ priv fn pool_evict_slot(mut c: ClientReactorState, mut poll: std.sys.Poller, slo
     }
 }
 
+/// Returns `true` when `t` is a live TLS transport with no peer close or pending write, so
+/// `pool_ask_open` may drain buffered or queued zero-plaintext post-handshake records.
+priv fn pool_tls_can_drain(t: LiveTransport) -> bool {
+    match t {
+        LiveTransport.Clear { .. } => false,
+        LiveTransport.Tls { stream } =>
+            stream.is_alive() && !stream.peer_closed() && !stream.wants_write(),
+    }
+}
+
+/// Returns `true` when `c.ready` holds an unconsumed event for `(slot, gen)` that is not a plain
+/// readable notification (for example `error`, `hangup`, or non-readable).
+priv fn pool_slot_ready_blocks_tls(c: ClientReactorState, slot: u64, gen: u32) -> bool {
+    let target: u64 = slot_token(slot, gen).raw
+    for i in 0u64..c.ready.len() {
+        let ev: std.sys.PollEvent = c.ready[i]
+        if ev.token.raw == std.sys.WAKE_TOKEN.raw || std.sys.Token.timer_slot(ev.token) is .Some(_) {
+            continue
+        }
+        if ev.token.raw == target && (!ev.readable || ev.error || ev.hangup) {
+            return true
+        }
+    }
+    false
+}
+
 /// Inserts an idle, unwatched, cleanly completed transport into its own `IdlePooled` slot.
 /// Returns `None` on insertion, or `Some(transport)` back to the caller if the pool is disabled,
-/// the socket is not quiet, or a slot/poll registration cannot be obtained.
+/// the socket is not quiet (after draining any zero-plaintext TLS post-handshake records), or a
+/// slot/poll registration cannot be obtained.
 priv fn pool_insert(
     mut c: ClientReactorState, mut poll: std.sys.Poller,
     move key: PoolKey,
@@ -429,7 +456,13 @@ priv fn pool_insert(
 ) -> Option<LiveTransport> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     if !pool_enabled(c.cfg) { return Option.Some(move t) }
     prune_idle_inner(mut c, mut poll, now_ns)
-    if !pool_transport_quiet(t) { return Option.Some(move t) }
+    let cur: LiveTransport = move t
+    if !pool_transport_quiet(cur) {
+        if !pool_tls_can_drain(cur) { return Option.Some(move cur) }
+        let (asked, is_open) = pool_ask_open(move cur, mut c.tls_rx_scratch)
+        if !is_open { return Option.Some(move asked) }
+        cur = move asked
+    }
 
     // Evict oldest per-origin entries until below `max_idle_per_host`.
     loop {
@@ -443,10 +476,10 @@ priv fn pool_insert(
         pool_evict_slot(mut c, mut poll, ev.to_u64(), now_ns)
     }
 
-    let .Some(idle_slot) = alloc_slot(mut c) else { return Option.Some(move t) }
-    if !watch_transport(mut c, mut poll, idle_slot, t, std.sys.Interest.of(.Readable)) {
+    let .Some(idle_slot) = alloc_slot(mut c) else { return Option.Some(move cur) }
+    if !watch_transport(mut c, mut poll, idle_slot, cur, std.sys.Interest.of(.Readable)) {
         release_slot(mut c, idle_slot)
-        return Option.Some(move t)
+        return Option.Some(move cur)
     }
     let expires_ns: u64 = http.read_deadline(now_ns, c.cfg.idle_pool_timeout_ms)
     let raw_slot: u32 = idle_slot.to_u32()
@@ -455,7 +488,7 @@ priv fn pool_insert(
     c.slots[idle_slot].counts_host_active = false
     c.slots[idle_slot].deadline = Option.None
     set_slot_timer_at(mut c, idle_slot, Option.Some(expires_ns))
-    put_slot_phase_tls(mut c, idle_slot, ClientSlotPhase.IdlePooled { key, transport: t, expires_ns })
+    put_slot_phase_tls(mut c, idle_slot, ClientSlotPhase.IdlePooled { key, transport: cur, expires_ns })
 
     let mi: u64 = c.host_idle.ensure_str(c.slots[idle_slot].origin, [])
     c.host_idle.with_value_mut(mi, |mut bucket: Vec<u32>| {
@@ -560,7 +593,12 @@ priv fn pool_checkout(mut c: ClientReactorState, mut poll: std.sys.Poller, key: 
             ClientSlotPhase.IdlePooled { key: _, transport, expires_ns } => {
                 unwatch_transport(mut c, mut poll, s, transport)
                 release_slot(mut c, s)
-                if !has_ready && expires_ns > now_ns && pool_transport_quiet(transport) {
+                let can_probe: bool = expires_ns > now_ns && if pool_tls_can_drain(transport) {
+                    !has_ready || !pool_slot_ready_blocks_tls(c, s, raw_g)
+                } else {
+                    !has_ready && pool_transport_quiet(transport)
+                }
+                if can_probe {
                     let (asked, is_open) = pool_ask_open(move transport, mut c.tls_rx_scratch)
                     if is_open {
                         if need_host_compact { pool_host_maybe_compact(mut c, key.origin) }
@@ -579,11 +617,30 @@ priv fn pool_checkout(mut c: ClientReactorState, mut poll: std.sys.Poller, key: 
     }
 }
 
-priv fn pool_on_idle_event(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, key: PoolKey, move t: LiveTransport)
-    needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+priv fn pool_on_idle_event(
+    mut c: ClientReactorState, mut poll: std.sys.Poller,
+    slot: u64,
+    move key: PoolKey,
+    move t: LiveTransport,
+    expires_ns: u64,
+    ev: std.sys.PollEvent,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let cur: LiveTransport = move t
+    if ev.readable && !ev.error && !ev.hangup && expires_ns > now_ns && pool_tls_can_drain(cur) {
+        // `ReactorTlsStream.read` never closes the underlying fd, so the persistent
+        // level-triggered `.Readable` watch and idle timer stay intact while draining
+        // zero-plaintext TLS post-handshake records.
+        let (asked, is_open) = pool_ask_open(move cur, mut c.tls_rx_scratch)
+        if is_open {
+            put_slot_phase_tls(mut c, slot, ClientSlotPhase.IdlePooled { key, transport: asked, expires_ns })
+            return
+        }
+        cur = move asked
+    }
     pool_untrack_slot(mut c, key.origin, slot.to_u32(), c.gens[slot])
-    // Peer FIN/RST or unsolicited bytes: retire immediately with no `close_notify`.
-    pool_close_idle_slot(mut c, mut poll, slot, move t, true, 0u64)
+    // Peer FIN/RST, unsolicited bytes, partial record, or error: retire immediately with no `close_notify`.
+    pool_close_idle_slot(mut c, mut poll, slot, move cur, true, 0u64)
 }
 
 priv fn pool_on_idle_timer(mut c: ClientReactorState, mut poll: std.sys.Poller, slot: u64, key: PoolKey, move t: LiveTransport, now_ns: u64)
