@@ -3784,7 +3784,7 @@ static bool match_scripted_headless(void *ptr, void *ctx) {
     WinShell *cand = (WinShell *)ptr;
     if (!cand->headless) return false;
     AcquireSRWLockShared(&cand->mu);
-    bool scripted = !cand->custom_headless;
+    bool scripted = !cand->custom_headless || cand->max_frames > 0;
     ReleaseSRWLockShared(&cand->mu);
     return scripted;
 }
