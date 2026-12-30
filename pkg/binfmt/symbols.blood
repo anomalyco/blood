@@ -2,10 +2,11 @@
 /// linked ELF64 (little-endian), thin Mach-O 64 (including `.dSYM`), and PE32+ images.
 ///
 /// Returned symbol names are raw, undemangled strings from the image (including any Mach-O leading
-/// underscore); callers own demangling. Every entry carries a non-empty half-open virtual-address
-/// range `[start, start + size)` that never overflows `u64` and never crosses its containing
-/// section, so alignment padding, ELF `.plt` / `.plt.*` / `.iplt`, and Mach-O stub sections are
-/// never attributed to a neighboring function.
+/// underscore), with invalid UTF-8 bytes replaced by `U+FFFD`; callers own demangling. Every entry
+/// carries a non-empty half-open virtual-address range `[start, start + size)` that never overflows
+/// `u64` and never crosses its containing section. ELF `.plt` / `.plt.*` / `.iplt` and Mach-O stub
+/// sections are always excluded, and `Exact` bounds exclude trailing alignment padding; `Inferred`
+/// bounds extend to the next known boundary or section end and may include trailing padding.
 namespace binfmt
 
 priv const SHT_STRTAB: u32 = 3
@@ -52,10 +53,11 @@ priv const PE_SYM_DTYPE_FUNCTION: u16 = 0x20
 priv const PE_EXPORT_DIR_LEN: u64 = 40
 priv const PE_PDATA_AMD64_LEN: u64 = 12
 priv const PE_PDATA_ARM64_LEN: u64 = 8
+priv const PE_UNW_FLAG_CHAININFO: u8 = 0x20
+priv const PE_RUNTIME_FUNCTION_INDIRECT: u32 = 1
 priv const PE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080
 
 priv const MAX_BUILD_ID_BYTES: u64 = 128
-priv const MAX_ELF_NOTES: u64 = 1_024
 priv const MAX_PE_DEBUG_DIRS: u64 = 1_024
 priv const EXTRA_BOUNDARY_SLACK: u64 = 4_096
 
@@ -77,22 +79,25 @@ pub struct Symbols.Options {
     /// Maximum accepted `image.len()` in bytes (default 512 MiB).
     pub max_file_bytes: u64 = 536_870_912
     /// Maximum candidate function symbols collected before deduplication (also caps Mach-O
-    /// `LC_FUNCTION_STARTS` and PE32+ `.pdata` entry counts, plus PE32+ export-name and extra
-    /// boundary counts with a fixed 4,096-entry slack).
+    /// `LC_FUNCTION_STARTS` and PE32+ `.pdata` entry counts, plus PE32+ export-table function/name
+    /// and extra boundary counts with a fixed 4,096-entry slack).
     pub max_symbols: u64 = 2_000_000
     /// Maximum cumulative decoded UTF-8 bytes of candidate symbol names before deduplication
     /// (default 64 MiB).
     pub max_name_bytes: u64 = 67_108_864
     /// Maximum uncompressed `.debug_line` / `__DWARF,__debug_line` bytes decoded when
-    /// `include_lines` is `true` (default 16 MiB). Larger sections fail with
-    /// [[Symbols.Error.TooLarge]]; pass `include_lines: false` to skip decoding.
+    /// `include_lines` is `true` (default 16 MiB), checked before inspecting the DWARF version.
+    /// Larger sections fail with [[Symbols.Error.TooLarge]]; pass `include_lines: false` to skip
+    /// locating, validating, and decoding the line section.
     pub max_debug_line_bytes: u64 = 16_777_216
-    /// Whether to decode an embedded 32-bit DWARF v2-v4 line table for [[Symbols.find_line]].
+    /// Whether to locate, validate, and decode an embedded 32-bit DWARF v2-v4 line table for
+    /// [[Symbols.find_line]].
     pub include_lines: bool = true
 }
 
 /// One resolved function symbol covering the half-open virtual-address range
-/// `[start, start + size)`. `name` is the raw, undemangled symbol string from the image.
+/// `[start, start + size)`. `name` is the raw, undemangled symbol string from the image (invalid
+/// UTF-8 bytes replaced with `U+FFFD`).
 @derive(Eq, Show)
 pub struct Symbols.Hit {
     pub name: str
@@ -114,7 +119,8 @@ pub enum Symbols.Error {
     /// ID when present and non-zero, or is empty otherwise.
     Stripped { build_id: Vec<u8> }
     /// A configured ceiling in [[Symbols.Options]] (or a fixed cap: 128-byte ELF build ID, 1,024
-    /// ELF notes, or 1,024 PE debug-directory entries) was hit.
+    /// ELF notes per `PT_NOTE` or allocated `SHT_NOTE` pass, or 1,024 PE debug-directory entries)
+    /// was hit.
     TooLarge { message: str }
 }
 
@@ -180,6 +186,13 @@ priv struct PdataRange {
 }
 
 @derive(Copy)
+priv struct PdataEntry {
+    priv start: u64
+    priv end: u64
+    priv parent: Option<u64>
+}
+
+@derive(Copy)
 priv struct Interval {
     priv start: u64
     priv end: u64
@@ -222,31 +235,37 @@ priv struct SymbolCollector {
 }
 
 priv struct PeLookup {
+    priv winners: Vec<FlatSpan>
     priv sorted: Vec<PeRvaSpan>
     priv slot: PeRvaSlot
 }
 
-/// Parses a linked little-endian ELF64 (`ET_EXEC` / `ET_DYN`, including `--only-keep-debug`),
-/// thin Mach-O 64 (`MH_EXECUTE`, `MH_DYLIB`, `MH_DYLINKER`, `MH_BUNDLE`, `MH_DSYM`), or PE32+
-/// image into a [[Symbols]] table.
+/// Parses a linked little-endian ELF64 (`ET_EXEC` / `ET_DYN`, including `objcopy
+/// --only-keep-debug`), thin Mach-O 64 (`MH_EXECUTE`, `MH_DYLIB`, `MH_DYLINKER`, `MH_BUNDLE`,
+/// `MH_DSYM`), or PE32+ image into a [[Symbols]] table.
 ///
 /// - **ELF64:** reads `.symtab` and `.dynsym` (preferring `.symtab`), keeps defined `STT_FUNC` and
 ///   `STT_GNU_IFUNC` symbols in executable non-PLT sections (excluding `.plt`, `.plt.*`, `.iplt`,
-///   and `SHN_UNDEF` canonical-PLT entries), and extracts `NT_GNU_BUILD_ID`.
+///   and `SHN_UNDEF` canonical-PLT entries), and extracts `NT_GNU_BUILD_ID` from `PT_NOTE` and
+///   `SHF_ALLOC` `SHT_NOTE` sections (non-alloc note sections such as `.note.stapsdt` are ignored).
+///   Separate debug files produced by `eu-strip -f` that retain stale non-zero `PT_LOAD` /
+///   `PT_NOTE` file offsets are not supported and fail as [[Symbols.Error.Malformed]].
 /// - **Mach-O 64:** reads `LC_SYMTAB` `N_SECT` entries (external, private-external, and local;
 ///   excluding `N_STAB`) in executable non-stub sections (excluding `S_SYMBOL_STUBS`, `__stubs`,
 ///   `__auth_stubs`, `__stub_helper`, `__symbol_stub`, `__symbol_stub1`), bounds them with
 ///   `LC_FUNCTION_STARTS`, sibling symbols, and section ends, and extracts `LC_UUID`.
-/// - **PE32+:** reads COFF symbols and named non-forwarder exports in executable sections, assigns
-///   `Exact` bounds from `.pdata` (`RUNTIME_FUNCTION` on x86-64 and ARM64) and `Inferred` bounds
-///   to leaf functions without `.pdata`, and extracts CodeView `RSDS` (16-byte GUID + 4-byte
-///   little-endian age) as the build ID.
-/// - **Line tables:** when `options.include_lines` is `true`, validates bounds on `.debug_line` /
-///   `__DWARF,__debug_line`, fails with [[Symbols.Error.TooLarge]] if it exceeds
-///   `options.max_debug_line_bytes` (pass `include_lines: false` to skip), and delegates to
-///   [[parse_debug_line]]. Compressed, unsupported (such as DWARF v5 or 64-bit DWARF), or
-///   undecodable line tables leave [[Symbols.find_line]] returning `.None` without failing symbol
-///   parsing.
+/// - **PE32+:** reads COFF symbols and named non-forwarder exports in executable sections (and
+///   records ordinal-only executable export-table entries as boundaries), assigns `Exact` bounds
+///   from `.pdata` (`RUNTIME_FUNCTION` on x86-64, merging contiguous `UNW_FLAG_CHAININFO` /
+///   `RUNTIME_FUNCTION_INDIRECT` fragments chaining into the preceding range, and ARM64) and
+///   `Inferred` bounds to leaf functions without `.pdata`, and extracts CodeView `RSDS` (16-byte
+///   GUID + 4-byte little-endian age) as the build ID.
+/// - **Line tables:** when `options.include_lines` is `true`, locates and validates bounds on
+///   `.debug_line` / `__DWARF,__debug_line`, fails with [[Symbols.Error.TooLarge]] if it exceeds
+///   `options.max_debug_line_bytes` (checked before inspecting DWARF version), and delegates to
+///   [[parse_debug_line]]. When `include_lines` is `false`, line-section lookup and validation are
+///   skipped. Compressed, unsupported (such as DWARF v5 or 64-bit DWARF), or undecodable line
+///   tables leave [[Symbols.find_line]] returning `.None` without failing symbol parsing.
 pub fn Symbols.parse(image: [u8], options: Symbols.Options = Symbols.Options {}) -> Symbols fails { Symbols.Error } {
     if image.len() > options.max_file_bytes {
         fail .TooLarge { message: "image exceeds max_file_bytes" }
@@ -276,12 +295,7 @@ pub fn Symbols.build_id(s: Symbols) -> [u8] from { s } {
 /// image's link-time virtual address in `O(log S)` without allocating, or `.None` when no
 /// file-backed segment covers `file_offset`.
 pub fn Symbols.offset_to_vaddr(s: Symbols, file_offset: u64) -> Option<u64> {
-    let lo: u64 = 0
-    let hi: u64 = s.segments.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if s.segments[mid].file_off <= file_offset { lo = mid + 1 } else { hi = mid }
-    }
+    let lo = upper_bound_by(s.segments.view_of(), file_offset, { seg => seg.file_off })
     if lo == 0 { return .None }
     let seg = s.segments[lo - 1]
     let delta = file_offset - seg.file_off
@@ -291,19 +305,15 @@ pub fn Symbols.offset_to_vaddr(s: Symbols, file_offset: u64) -> Option<u64> {
 
 /// Finds the function symbol covering `vaddr` in `O(log N)` without allocating or cloning its
 /// name. When ranges overlap or nest, the symbol with the largest `start` wins (then `Exact` over
-/// `Inferred`, then smallest `size`). Returns `.None` for padding, gaps, PLT/stub sections, and
-/// addresses outside every symbol.
+/// `Inferred`, then smallest `size`). Returns `.None` for gaps after `Exact` symbols, PLT/stub
+/// sections, and addresses outside every symbol; `Inferred` entries extend to the next boundary or
+/// section end and may include trailing alignment padding.
 pub fn Symbols.find(s: Symbols, vaddr: u64) -> Option<view Symbols.Hit> from { s } {
     if !s.spans.is_empty() {
         let idx = find_flat_span(s.spans.view_of(), vaddr)?
         return s.entries.get_view(idx)
     }
-    let lo: u64 = 0
-    let hi: u64 = s.entries.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if s.entries[mid].start <= vaddr { lo = mid + 1 } else { hi = mid }
-    }
+    let lo = upper_bound_by(s.entries.view_of(), vaddr, { e => e.start })
     if lo == 0 { return .None }
     let idx = lo - 1
     if vaddr - s.entries[idx].start >= s.entries[idx].size { return .None }
@@ -312,6 +322,8 @@ pub fn Symbols.find(s: Symbols, vaddr: u64) -> Option<view Symbols.Hit> from { s
 
 /// Resolves `vaddr` to a source position using the decoded DWARF v2-v4 line table via
 /// [[line_for_address]], or `.None` when no line table was decoded or no sequence covers `vaddr`.
+/// Unlike [[Symbols.find]], [[line_for_address]] scans decoded compile-unit programs linearly, so
+/// cost grows with the number of compile units per lookup.
 pub fn Symbols.find_line(s: Symbols, vaddr: u64) -> Option<LineHit> {
     if s.line_programs.is_empty() { return .None }
     line_for_address(s.line_programs, vaddr)
@@ -392,13 +404,6 @@ priv fn read_symbol_name(strtab: [u8], entry_at: u64, off: u64, mut c: SymbolCol
     decode_name_bytes(strtab[off..nul], mut c)?
 }
 
-priv fn has_nonzero(bytes: [u8]) -> bool {
-    for i in 0..bytes.len() {
-        if bytes[i] != 0u8 { return true }
-    }
-    false
-}
-
 priv fn record_build_id(mut out: Vec<u8>, id: [u8], at: u64) fails { Symbols.Error } {
     if out.is_empty() {
         out.push_bytes(id)
@@ -435,13 +440,19 @@ priv fn compare_raw_symbol(a: RawSymbol, b: RawSymbol) -> Ordering {
         .then(a.name.cmp(b.name))
 }
 
-priv fn find_flat_span(spans: [FlatSpan], key: u64) -> Option<u64> {
+@inline
+priv fn upper_bound_by<T>(xs: [T], key: u64, get: T -> u64) -> u64 {
     let lo: u64 = 0
-    let hi: u64 = spans.len()
+    let hi: u64 = xs.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if spans[mid].start <= key { lo = mid + 1 } else { hi = mid }
+        if get(xs[mid]) <= key { lo = mid + 1 } else { hi = mid }
     }
+    lo
+}
+
+priv fn find_flat_span(spans: [FlatSpan], key: u64) -> Option<u64> {
+    let lo = upper_bound_by(spans, key, { sp => sp.start })
     if lo == 0 { return .None }
     let sp = spans[lo - 1]
     if key < sp.end { .Some(sp.idx) } else { .None }
@@ -646,36 +657,23 @@ priv fn scan_elf_notes(
     mut build_id: Vec<u8>,
 ) fails { Symbols.Error } {
     let at: u64 = 0
-    while at < notes.len() {
-        if note_budget == 0 {
-            fail .TooLarge { message: "ELF notes exceed 1024 entries" }
+    loop {
+        match next_elf_note(notes, mut at, use_align8, mut note_budget) {
+            .Done => break,
+            .BudgetExhausted => fail .TooLarge { message: "ELF notes exceed 1024 entries" },
+            .Malformed { at: rel } => fail .Malformed { at: base_off + rel },
+            .Note { note } => {
+                if note.kind == NT_GNU_BUILD_ID && elf_note_is_gnu(notes, note) {
+                    if note.desc_len > MAX_BUILD_ID_BYTES {
+                        fail .TooLarge { message: "ELF build ID exceeds 128 bytes" }
+                    }
+                    let desc = notes[note.desc_off..note.desc_off + note.desc_len]
+                    if note.desc_len > 0 && !all_zero(desc) {
+                        record_build_id(mut build_id, desc, base_off + note.at)?
+                    }
+                }
+            },
         }
-        note_budget -= 1
-        if notes.len() - at < 12 { fail .Malformed { at: base_off + at } }
-        let namesz = std.bytes.load_u32_le(notes, at).to_u64()
-        let descsz = std.bytes.load_u32_le(notes, at + 4).to_u64()
-        let kind = std.bytes.load_u32_le(notes, at + 8)
-        let name_off = at + 12
-        if namesz > notes.len() - name_off { fail .Malformed { at: base_off + at } }
-        if descsz == 0 && name_off + namesz == notes.len() { break }
-        let desc_off = if use_align8 { align8(name_off + namesz) } else { align4(name_off + namesz) }
-        if desc_off > notes.len() || descsz > notes.len() - desc_off {
-            fail .Malformed { at: base_off + at }
-        }
-        if kind == NT_GNU_BUILD_ID && namesz == 4 && std.bytes.eq(notes[name_off..name_off + 4], b"GNU\x00") {
-            if descsz > MAX_BUILD_ID_BYTES {
-                fail .TooLarge { message: "ELF build ID exceeds 128 bytes" }
-            }
-            let desc = notes[desc_off..desc_off + descsz]
-            if descsz > 0 && has_nonzero(desc) {
-                record_build_id(mut build_id, desc, base_off + at)?
-            }
-        }
-        let desc_end = desc_off + descsz
-        if desc_end == notes.len() { break }
-        let next = if use_align8 { align8(desc_end) } else { align4(desc_end) }
-        if next > notes.len() { fail .Malformed { at: base_off + at } }
-        at = next
     }
 }
 
@@ -838,6 +836,10 @@ priv fn parse_elf_symbols(image: [u8], options: Symbols.Options) -> Symbols fail
     let secs: Vec<ExecSection> = Vec.with_capacity(file.shdrs.len())
     let symtab_idx: Option<u64> = .None
     let dynsym_idx: Option<u64> = .None
+    // Separate budget from `PT_NOTE` so allocated notes present in both tables are not charged
+    // twice; non-alloc note sections (for example `.note.stapsdt` / `.gnu.build.attributes`) are
+    // skipped because `.note.gnu.build-id` is always `SHF_ALLOC`.
+    let sh_note_budget: u64 = MAX_ELF_NOTES
     for i in 0..file.shdrs.len() {
         let sh = file.shdrs[i]
         let shdr_at = elf_shdr_at(file.ehdr, i)
@@ -847,9 +849,10 @@ priv fn parse_elf_symbols(image: [u8], options: Symbols.Options) -> Symbols fail
         } else if sh.sh_type == SHT_DYNSYM {
             if dynsym_idx is .Some { fail .Malformed { at: shdr_at } }
             dynsym_idx = .Some(i)
-        } else if sh.sh_type == SHT_NOTE && sh.sh_size > 0 && (sh.sh_flags & SHF_COMPRESSED) == 0 {
+        } else if sh.sh_type == SHT_NOTE && sh.sh_size > 0
+            && (sh.sh_flags & SHF_ALLOC) != 0 && (sh.sh_flags & SHF_COMPRESSED) == 0 {
             let .Some(notes) = section_bytes(image, file, i) else { fail .Malformed { at: shdr_at } }
-            scan_elf_notes(notes, sh.sh_offset, sh.sh_addralign == 8, mut note_budget, mut build_id)?
+            scan_elf_notes(notes, sh.sh_offset, sh.sh_addralign == 8, mut sh_note_budget, mut build_id)?
         }
         let is_exec = sh.sh_type != 0 && sh.sh_size > 0 && (sh.sh_flags & (SHF_ALLOC | SHF_EXECINSTR)) == (SHF_ALLOC | SHF_EXECINSTR)
         if is_exec {
@@ -872,7 +875,7 @@ priv fn parse_elf_symbols(image: [u8], options: Symbols.Options) -> Symbols fail
         read_elf_symtab(image, file, si, 1u8, secs.view_of(), mut c)?
     }
 
-    let debug_line: Option<[u8]> = if find_section(image, file, ".debug_line") is .Some(di) {
+    let debug_line: Option<[u8]> = if options.include_lines && find_section(image, file, ".debug_line") is .Some(di) {
         let dsh = file.shdrs[di]
         if dsh.sh_type != SHT_NOBITS && (dsh.sh_flags & SHF_COMPRESSED) == 0 && dsh.sh_size > 0 {
             let .Some(raw) = section_bytes(image, file, di) else { fail .Malformed { at: elf_shdr_at(file.ehdr, di) } }
@@ -965,7 +968,7 @@ priv fn parse_macho_symbols(image: [u8], options: Symbols.Options) -> Symbols fa
         fail .UnknownFormat
     }
     let build_id: Vec<u8> = []
-    if file.uuid is .Some(uuid) && has_nonzero(uuid) {
+    if file.uuid is .Some(uuid) && !all_zero(uuid) {
         build_id.push_bytes(uuid)
     }
     let segments: Vec<SegmentRange> = []
@@ -1035,7 +1038,7 @@ priv fn parse_macho_symbols(image: [u8], options: Symbols.Options) -> Symbols fa
             })?
         }
     }
-    let debug_line: Option<[u8]> = if section_by_name(file, "__DWARF", "__debug_line") is .Some(dsec) {
+    let debug_line: Option<[u8]> = if options.include_lines && section_by_name(file, "__DWARF", "__debug_line") is .Some(dsec) {
         let stype = dsec.flags & SECTION_TYPE_MASK
         if stype != S_ZEROFILL && stype != S_GB_ZEROFILL && dsec.size > 0 {
             let off = dsec.offset.to_u64()
@@ -1099,12 +1102,44 @@ priv fn read_pe_build_id(image: [u8], file: view PeFile, mut lookup: PeLookup) -
         }
         if data_size >= 4 && std.bytes.eq(payload[0..4], b"RSDS") {
             if data_size < 24 { fail .Malformed { at: eat } }
-            if has_nonzero(payload[4..20]) {
+            if !all_zero(payload[4..20]) {
                 record_build_id(mut build_id, payload[4..24], eat)?
             }
         }
     }
     build_id
+}
+
+/// Returns the parent `BeginAddress` virtual address for an x64 chained (`UNW_FLAG_CHAININFO`) or
+/// indirect (`RUNTIME_FUNCTION_INDIRECT`) `RUNTIME_FUNCTION`, or `.None` for a primary entry.
+priv fn pe_x64_chain_parent(
+    image: [u8],
+    file: view PeFile,
+    mut lookup: PeLookup,
+    unwind: u32,
+    eat: u64,
+) -> Option<u64> fails { Symbols.Error } {
+    if unwind == 0 { fail .Malformed { at: eat } }
+    let parent_off: u64 = if (unwind & PE_RUNTIME_FUNCTION_INDIRECT) != 0 {
+        let target_rva = unwind & 0xFFFF_FFFEu32
+        if target_rva == 0 { fail .Malformed { at: eat } }
+        pe_map_rva(image, file, mut lookup, target_rva, PE_PDATA_AMD64_LEN, eat)?
+    } else {
+        let uoff = pe_map_rva(image, file, mut lookup, unwind, 4, eat)?
+        let b0 = image[uoff]
+        let ver = b0 & 7u8
+        if (ver != 1u8 && ver != 2u8) || (b0 & PE_UNW_FLAG_CHAININFO) == 0 { return .None }
+        // `UNWIND_CODE` slots (2 bytes each) pad to an even count before the chained entry.
+        let code_count = image[uoff + 2].to_u64()
+        let parent_rel = 4 + ((code_count + 1) & 0xFFFF_FFFF_FFFF_FFFEu64) * 2
+        let full_off = pe_map_rva(image, file, mut lookup, unwind, parent_rel + PE_PDATA_AMD64_LEN, eat)?
+        full_off + parent_rel
+    }
+    let parent_begin = std.bytes.load_u32_le(image, parent_off)
+    let parent_end = std.bytes.load_u32_le(image, parent_off + 4)
+    if parent_end < parent_begin { fail .Malformed { at: eat } }
+    if parent_end == parent_begin { return .None }
+    .Some(checked_add(file.header.image_base, parent_begin.to_u64()) ?? fail .Malformed { at: eat })
 }
 
 priv fn read_pe_pdata(image: [u8], file: view PeFile, mut lookup: PeLookup, mut c: SymbolCollector) -> Vec<PdataRange> fails { Symbols.Error } {
@@ -1121,7 +1156,7 @@ priv fn read_pe_pdata(image: [u8], file: view PeFile, mut lookup: PeLookup, mut 
         fail .TooLarge { message: "PE exception table exceeds max_symbols" }
     }
     let base = file.header.image_base
-    let out: Vec<PdataRange> = Vec.with_capacity(count)
+    let raw: Vec<PdataEntry> = Vec.with_capacity(count)
     for i in 0..count {
         let eat = exc_off + i * stride
         let begin = std.bytes.load_u32_le(image, eat)
@@ -1133,8 +1168,8 @@ priv fn read_pe_pdata(image: [u8], file: view PeFile, mut lookup: PeLookup, mut 
             if end_rva == begin { continue }
             let start = checked_add(base, begin.to_u64()) ?? fail .Malformed { at: eat }
             let end = checked_add(base, end_rva.to_u64()) ?? fail .Malformed { at: eat }
-            c.boundaries.push(start)
-            out.push(PdataRange { start, end })
+            let parent = pe_x64_chain_parent(image, file, mut lookup, unwind, eat)?
+            raw.push(PdataEntry { start, end, parent })
         } else {
             let unwind = std.bytes.load_u32_le(image, eat + 4)
             if begin == 0 && unwind == 0 { continue }
@@ -1150,24 +1185,35 @@ priv fn read_pe_pdata(image: [u8], file: view PeFile, mut lookup: PeLookup, mut 
             } else {
                 fail .Malformed { at: eat }
             }
-            c.boundaries.push(start)
             if fn_len > 0 {
                 let end = checked_add(start, fn_len) ?? fail .Malformed { at: eat }
-                out.push(PdataRange { start, end })
+                raw.push(PdataEntry { start, end, parent: .None })
+            } else {
+                c.boundaries.push(start)
             }
         }
     }
-    out.sort_by({ a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) })
+    raw.sort_by({ a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) })
+    let out: Vec<PdataRange> = Vec.with_capacity(raw.len())
+    for r in raw {
+        // Merge contiguous x64 chained fragments only when their parent sits inside the preceding
+        // range, so an adjacent cold fragment of an unrelated function stays separate.
+        if !out.is_empty() && r.parent is .Some(parent) {
+            let last = out.len() - 1
+            let prev = out[last]
+            if r.start == prev.end && parent >= prev.start && parent < prev.end {
+                out[last] = PdataRange { start: prev.start, end: r.end }
+                continue
+            }
+        }
+        c.boundaries.push(r.start)
+        out.push(PdataRange { start: r.start, end: r.end })
+    }
     out
 }
 
 priv fn pe_symbol_bound(pdata: [PdataRange], start: u64, sec_end: u64) -> (u64, Symbols.Bound) {
-    let lo: u64 = 0
-    let hi: u64 = pdata.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if pdata[mid].start <= start { lo = mid + 1 } else { hi = mid }
-    }
+    let lo = upper_bound_by(pdata, start, { p => p.start })
     if lo == 0 || pdata[lo - 1].start != start { return (0, .Inferred) }
     let p_end = pdata[lo - 1].end
     if p_end <= sec_end { (p_end - start, .Exact) } else { (sec_end - start, .Inferred) }
@@ -1193,8 +1239,13 @@ priv fn read_pe_coff_symbols(
     let str_off = sym_ptr + sym_bytes
     let strtab: [u8] = if str_off < image.len() {
         let str_size = (u32_le(image, str_off) ?? fail .Malformed { at: str_off }).to_u64()
-        if str_size < 4 { fail .Malformed { at: str_off } }
-        span(image, str_off, str_size) ?? fail .Malformed { at: str_off }
+        if str_size == 0 {
+            image[0..0]
+        } else if str_size < 4 {
+            fail .Malformed { at: str_off }
+        } else {
+            span(image, str_off, str_size) ?? fail .Malformed { at: str_off }
+        }
     } else {
         image[0..0]
     }
@@ -1246,27 +1297,31 @@ priv fn read_pe_coff_symbols(
     if strtab.is_empty() { (0, 0) } else { (str_off, strtab.len()) }
 }
 
-priv fn build_pe_section_spans(secs: [ExecSection]) -> Vec<FlatSpan> {
-    if secs.len() <= PE_RVA_INDEX_THRESHOLD { return [] }
-    let items: Vec<Interval> = Vec.with_capacity(secs.len())
-    for i in 0..secs.len() {
-        if secs[i].end > secs[i].start {
-            items.push(Interval { start: secs[i].start, end: secs[i].end, prio: 0, tie: i, idx: i })
-        }
-    }
-    items.sort_by({ a, b => a.start.cmp(b.start) })
-    flatten_intervals(items.view_of())
-}
-
-priv fn pe_section_for_va(secs: [ExecSection], spans: [FlatSpan], va: u64) -> Option<ExecSection> {
+priv fn pe_section_for_rva(secs: [ExecSection], winners: [FlatSpan], rva: u32, va: u64) -> Option<ExecSection> {
     if secs.len() <= PE_RVA_INDEX_THRESHOLD {
         for sec in secs {
             if va >= sec.start && va < sec.end { return .Some(sec) }
         }
         return .None
     }
-    let idx = find_flat_span(spans, va)?
+    let idx = find_flat_span(winners, rva.to_u64())?
     .Some(secs[idx])
+}
+
+priv fn pe_export_exec_target(
+    base: u64,
+    secs: [ExecSection],
+    winners: [FlatSpan],
+    fn_rva: u32,
+    exp_rva: u32,
+    exp_size: u32,
+) -> Option<(u64, ExecSection)> {
+    // Skip empty slots and forwarder RVAs pointing inside the export directory itself.
+    if fn_rva == 0 || (fn_rva >= exp_rva && fn_rva - exp_rva < exp_size) { return .None }
+    let start = checked_add(base, fn_rva.to_u64())?
+    let sec = pe_section_for_rva(secs, winners, fn_rva, start)?
+    if !sec.usable { return .None }
+    .Some((start, sec))
 }
 
 priv fn read_pe_exports(
@@ -1283,39 +1338,48 @@ priv fn read_pe_exports(
     let exp_off = pe_map_rva(image, file, mut lookup, exp_rva, exp_size.to_u64(), dir_at)?
     let num_funcs = std.bytes.load_u32_le(image, exp_off + 20).to_u64()
     let num_names = std.bytes.load_u32_le(image, exp_off + 24).to_u64()
-    if num_names == 0 { return }
-    if num_funcs == 0 || num_funcs > image.len() / 4 { fail .Malformed { at: exp_off + 20 } }
-    if num_names > image.len() / 4 { fail .Malformed { at: exp_off + 24 } }
-    if num_names > extra_limit(c.options.max_symbols) {
-        fail .TooLarge { message: "PE export names exceed max_symbols" }
+    if num_funcs == 0 {
+        if num_names > 0 { fail .Malformed { at: exp_off + 20 } }
+        return
     }
+    if num_funcs > image.len() / 4 { fail .Malformed { at: exp_off + 20 } }
     let funcs_rva = std.bytes.load_u32_le(image, exp_off + 28)
+    let funcs_off = pe_map_rva(image, file, mut lookup, funcs_rva, num_funcs * 4, exp_off + 28)?
+    let limit = extra_limit(c.options.max_symbols)
+    if num_funcs > limit {
+        fail .TooLarge { message: "PE export functions exceed max_symbols" }
+    }
+    // Collect every executable, non-forwarder EAT entry as a boundary before reading names so
+    // ordinal-only leaf exports (including when `NumberOfNames == 0`) stop prior inferred ranges.
+    let base = file.header.image_base
+    for ord in 0..num_funcs {
+        let fn_rva = std.bytes.load_u32_le(image, funcs_off + ord * 4)
+        if pe_export_exec_target(base, secs, lookup.winners.view_of(), fn_rva, exp_rva, exp_size) is .Some((start, _)) {
+            // Already bounded by `num_funcs <= limit` above; avoid charging named exports to `extra_boundaries`.
+            c.boundaries.push(start)
+        }
+    }
+    if num_names == 0 { return }
+    if num_names > image.len() / 4 { fail .Malformed { at: exp_off + 24 } }
     let names_rva = std.bytes.load_u32_le(image, exp_off + 32)
     let ords_rva = std.bytes.load_u32_le(image, exp_off + 36)
-    let funcs_off = pe_map_rva(image, file, mut lookup, funcs_rva, num_funcs * 4, exp_off + 28)?
     let names_off = pe_map_rva(image, file, mut lookup, names_rva, num_names * 4, exp_off + 32)?
     let ords_off = pe_map_rva(image, file, mut lookup, ords_rva, num_names * 2, exp_off + 36)?
-    let sec_spans = build_pe_section_spans(secs)
-    let base = file.header.image_base
+    if num_names > limit {
+        fail .TooLarge { message: "PE export names exceed max_symbols" }
+    }
     for i in 0..num_names {
         let ord = std.bytes.load_u16_le(image, ords_off + i * 2).to_u64()
         if ord >= num_funcs { fail .Malformed { at: ords_off + i * 2 } }
         let fn_rva = std.bytes.load_u32_le(image, funcs_off + ord * 4)
-        // Skip empty slots and forwarder RVAs pointing inside the export directory itself.
-        if fn_rva == 0 || (fn_rva >= exp_rva && fn_rva - exp_rva < exp_size) { continue }
-        let .Some(start) = checked_add(base, fn_rva.to_u64()) else { continue }
-        let .Some(sec) = pe_section_for_va(secs, sec_spans.view_of(), start) else { continue }
-        if !sec.usable { continue }
+        let .Some((start, sec)) = pe_export_exec_target(base, secs, lookup.winners.view_of(), fn_rva, exp_rva, exp_size) else { continue }
         let name_entry_at = names_off + i * 4
         let name_rva = std.bytes.load_u32_le(image, name_entry_at)
         let .Some((name_off, name_avail)) = rva_contiguous_span(image, file, lookup.sorted.view_of(), mut lookup.slot, name_rva) else {
             fail .Malformed { at: name_entry_at }
         }
         let name = read_symbol_name(image[name_off..name_off + name_avail], name_entry_at, 0, mut c)?
-        if name.is_empty() {
-            push_extra_boundary(mut c, start)?
-            continue
-        }
+        if name.is_empty() { continue }
         let (size, bound) = pe_symbol_bound(pdata, start, sec.end)
         push_raw_symbol(mut c, RawSymbol { name: move name, start, size, sec_end: sec.end, bound, rank: 1u8 })?
     }
@@ -1384,8 +1448,11 @@ priv fn parse_pe_symbols(image: [u8], options: Symbols.Options) -> Symbols fails
         secs.push(ExecSection { start: sec_va, end: sec_end, usable: vlen > 0 && sec.executable() })
     }
 
+    let winners = build_pe_section_winners(file)
+    let sorted = pe_rva_spans_from_winners(file.sections.view_of(), winners.view_of())
     let lookup = PeLookup {
-        sorted: build_sorted_pe_sections(file),
+        winners: move winners,
+        sorted: move sorted,
         slot: make_pe_rva_slot(file),
     }
     let build_id = read_pe_build_id(image, file, mut lookup)?
@@ -1393,6 +1460,10 @@ priv fn parse_pe_symbols(image: [u8], options: Symbols.Options) -> Symbols fails
     let pdata = read_pe_pdata(image, file, mut lookup, mut c)?
     let (str_off, str_len) = read_pe_coff_symbols(image, file.header, pe_off, secs.view_of(), pdata.view_of(), mut c)?
     read_pe_exports(image, file, mut lookup, secs.view_of(), pdata.view_of(), mut c)?
-    let debug_line = find_pe_debug_line(image, file, image[str_off..str_off + str_len], sec_table_at)?
+    let debug_line: Option<[u8]> = if options.include_lines {
+        find_pe_debug_line(image, file, image[str_off..str_off + str_len], sec_table_at)?
+    } else {
+        .None
+    }
     finalize_symbols(move c, move segments, move build_id, debug_line)?
 }
