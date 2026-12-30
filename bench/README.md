@@ -7,7 +7,7 @@ Declarative benchmark registry and unified `blood-dev bench-run` runner for Bloo
 - `bench/manifest.json` — schema 1 registry of every benchmark suite (`active` and `planned`), its target path, thread policy, rivals, corpus ID, fairness environment, parity mode, regression gates, and metrics.
 - `blood-dev bench-run` (`apps/bdev/bench/run/`) — runner that lists, validates, executes active suites, writes a single schema 1 JSON report, and compares reports against a baseline.
 - `blood-dev bench-validate` (`apps/bdev/bench/validate.blood`) — schema and invariant checker for `bench/manifest.json`.
-- `apps/bdev/bench/**/*_tests.blood` - unit tests for the `blood-dev bench-*` commands (`bench-validate`, `bench-run`, `bench-bsqlite`, `bench-bsqlite-native`, `bench-cli-suite`, `bench-io-uring`, `bench-rebuild`, `bench-scheduler-eval`, and `bench-tui-stack`); `bench/tests/manifest_test.sh` - self-tests for the shell harness `bench/blood-test/run.sh`.
+- `apps/bdev/bench/**/*_tests.blood` - unit tests for the `blood-dev bench-*` commands (`bench-validate`, `bench-run`, `bench-bsqlite`, `bench-bsqlite-native`, `bench-cli-suite`, `bench-io-uring`, `bench-rebuild`, `bench-scheduler-eval`, and `bench-tui-stack`); `apps/bdev/bench/blood_test_tests.blood` - self-tests for the shell harness `bench/blood-test/run.sh`.
 
 ## Usage
 
