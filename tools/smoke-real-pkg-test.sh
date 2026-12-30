@@ -335,5 +335,83 @@ else
     cat "$tmp/e2e-diff.out" >&2
 fi
 
+# End-to-end warm --json tier gate checks (Pure and TargetPure allowed, >= 1 Pure, all cached).
+expect_tiers() {
+    label=$1 count=$2 json=$3 want_rc=$4 want_msg=$5
+    slug=$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '_')
+    fb=$tmp/fake-blood-tier-$slug
+    jf=$tmp/tier-json-$slug
+    st=$tmp/tier-state-$slug
+    printf '%s\n' "$json" > "$jf"
+    cat > "$fb" <<EOF
+#!/bin/sh
+case "\$*" in
+    *--version*) printf 'blood 0.0.0 (stub)\n' ;;
+    *" check") printf 'ok: check\n' ;;
+    *" show --sig "*) printf 'pub fn toml.parse(s: str) -> u64\n' ;;
+    *" map --sig"*) i=0; while [ "\$i" -lt 10 ]; do printf 'pub fn f%d()\n' "\$i"; i=\$((i + 1)); done ;;
+    *" lint") printf 'ok: 0 lint findings\n' ;;
+    *" --json test") cat "$jf" ;;
+    *" test --list .") printf 'listed=$count picked=$count skipped=0\n' ;;
+    *" test --engine vm "*) printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n' ;;
+    *" test")
+        if [ ! -f "$st" ]; then
+            : > "$st"
+            printf 'ok listed=0 picked=$count executed=$count passed=$count failed=0 skipped=0 refused=0\n'
+        else
+            printf 'ok listed=0 picked=$count executed=0 passed=$count failed=0 skipped=0 refused=0 cached=$count\n'
+        fi
+        ;;
+esac
+EOF
+    chmod +x "$fb"
+    rc=0
+    "$test_sh" "$ok_patched" --min-passed "$count" "$fb" "$fake_pkg" > "$tmp/tier-$slug.out" 2>&1 || rc=$?
+    if [ "$rc" -eq "$want_rc" ] && grep -qF "$want_msg" "$tmp/tier-$slug.out"; then
+        pass=$((pass + 1))
+        printf 'ok   %s\n' "$label"
+    else
+        fail=$((fail + 1))
+        printf 'FAIL %s: rc=%s want=%s msg=%s\n' "$label" "$rc" "$want_rc" "$want_msg" >&2
+        cat "$tmp/tier-$slug.out" >&2
+    fi
+}
+
+expect_tiers "tiers all Pure passes" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"Pure","cached":true}],"executed":0,"ok":true}' \
+    0 'warm tiers: Pure=2 (cached 2/2)'
+
+expect_tiers "tiers Pure plus TargetPure passes and prints breakdown" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"TargetPure","cached":true}],"executed":0,"ok":true}' \
+    0 'warm tiers: Pure=1 TargetPure=1 (cached 2/2)'
+
+expect_tiers "tiers all TargetPure fails closed (0 Pure)" 2 \
+    '{"choices":[{"tier":"TargetPure","cached":true},{"tier":"TargetPure","cached":true}],"executed":0,"ok":true}' \
+    1 '0/2 Pure (want >= 1)'
+
+expect_tiers "tiers Sandboxed fails closed" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"Sandboxed","cached":true}],"executed":0,"ok":true}' \
+    1 'only 1/2 Pure or TargetPure'
+
+expect_tiers "tiers RunDependent fails closed" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"RunDependent","cached":true}],"executed":0,"ok":true}' \
+    1 'only 1/2 Pure or TargetPure'
+
+expect_tiers "tiers HostEffectful fails closed" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"HostEffectful","cached":true}],"executed":0,"ok":true}' \
+    1 'only 1/2 Pure or TargetPure'
+
+expect_tiers "tiers unknown tier fails closed" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"Other","cached":true}],"executed":0,"ok":true}' \
+    1 'only 1/2 Pure or TargetPure'
+
+expect_tiers "tiers uncached TargetPure fails closed" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"TargetPure","cached":false}],"executed":0,"ok":true}' \
+    1 'only 1/2 choices cached'
+
+expect_tiers "tiers executed nonzero fails closed" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"TargetPure","cached":true}],"executed":1,"ok":true}' \
+    1 'executed != 0'
+
 printf 'smoke-real-pkg-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
