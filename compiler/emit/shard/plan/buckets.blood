@@ -386,26 +386,205 @@ priv fn emit_fn_cut_pieces(n: u64, per: u64, b: u64, per_b: u64, w: u64, per_w: 
     p
 }
 
-/// Highest ancestor on `j`'s collapsed dominant-caller path inside the same bucket key whose
-/// accumulated cohort still fits one shard target, keeping small caller+helper cohorts together
-/// when a large namespace splits.
-priv fn emit_cohort_rep(
-    units: [DirectFnUnit], eligible: std.BitSet, parent: Vec<u64>, keys: [u32],
-    pn: Vec<u64>, pb: Vec<u64>, pw: Vec<u64>, j: u64, per: u64, mut path: Vec<u64>,
-) -> u64 {
-    emit_parent_steps_into(units, eligible, parent, j, EMIT_FN_RELEASE_COLOCATE_HOPS, mut path)
-    let chosen = j
-    for u in path {
-        if keys[u] != keys[j] { break }
-        if pn[u] <= per && pb[u] <= EMIT_FN_RELEASE_BYTES_PER_KEY
-            && pw[u] <= EMIT_FN_RELEASE_WOPS_PER_SHARD
+/// One candidate `(caller, callee)` edge for greedy Release cohort packing.
+@derive(Copy)
+priv struct CohortEdge {
+    caller: u64
+    callee: u64
+    weight: u64
+}
+
+/// Find `x`'s current union-find root with path halving.
+priv fn emit_cohort_find(mut dsu: Vec<u64>, x: u64) -> u64 {
+    let cur = x
+    while dsu[cur] != cur {
+        let gp = dsu[dsu[cur]]
+        dsu[cur] = gp
+        cur = gp
+    }
+    cur
+}
+
+/// Greedily merge `(caller, callee)` edges whose combined cohort fits one Release shard target
+/// (`per` units, `EMIT_FN_RELEASE_BYTES_PER_KEY` bytes, `EMIT_FN_RELEASE_WOPS_PER_SHARD` weighted
+/// ops). Ordering by highest call weight, then smallest callee weighted ops, then
+/// `(caller.fname, callee.fname)` detaches an oversized slow-path subtree on its own instead of
+/// scattering a caller's smaller or loop-hot helpers across shards. Each merged cohort keeps its
+/// caller-side root as representative; cycles skip their closing edge and stay invariant to input
+/// order because the edge order is total on distinct `fname`s.
+priv fn emit_pack_cohorts(
+    units: [DirectFnUnit], u_wops: [u64], move edges: Vec<CohortEdge>, per: u64,
+) -> Vec<u64> {
+    let n = units.len
+    let dsu: Vec<u64> = [i for i in 0..n]
+    if edges.len() == 0u64 { return dsu }
+    edges.sort_unstable_by(|a: CohortEdge, b: CohortEdge| -> Ordering {
+        if a.weight != b.weight { return b.weight.cmp(a.weight) }
+        let aw = u_wops[a.callee]; let bw = u_wops[b.callee]
+        if aw != bw { return aw.cmp(bw) }
+        let cc = units[a.caller].fname.cmp(units[b.caller].fname)
+        if !(cc is Ordering.Equal) { return cc }
+        units[a.callee].fname.cmp(units[b.callee].fname)
+    })
+    let cn: Vec<u64> = Vec.filled(n, 1u64)
+    let cb: Vec<u64> = [units[i].unit.body.len() + 64u64 for i in 0..n]
+    let cw: Vec<u64> = [u_wops[i] for i in 0..n]
+    for e in edges {
+        let ru = emit_cohort_find(mut dsu, e.caller)
+        let rv = emit_cohort_find(mut dsu, e.callee)
+        if ru == rv { continue }
+        if cn[ru] <= per && cn[rv] <= per - cn[ru]
+            && cb[ru] <= EMIT_FN_RELEASE_BYTES_PER_KEY
+            && cb[rv] <= EMIT_FN_RELEASE_BYTES_PER_KEY - cb[ru]
+            && cw[ru] <= EMIT_FN_RELEASE_WOPS_PER_SHARD
+            && cw[rv] <= EMIT_FN_RELEASE_WOPS_PER_SHARD - cw[ru]
         {
-            chosen = u
-        } else {
-            break
+            dsu[rv] = ru
+            cn[ru] = cn[ru] + cn[rv]
+            cb[ru] = cb[ru] + cb[rv]
+            cw[ru] = cw[ru] + cw[rv]
         }
     }
-    chosen
+    for i in 0..n {
+        let r = emit_cohort_find(mut dsu, i)
+        dsu[i] = r
+    }
+    dsu
+}
+
+/// Pack the `active` `(parent[c], c)` edges into bounded caller+helper cohorts via
+/// `emit_pack_cohorts`. Reads each active parent's `calls` row once (`O(n + |calls|)`), matching
+/// `emit_fn_anchors_release_ranked` (first positive `calls` weight wins; ref-only defaults to `1`).
+priv fn emit_pack_parent_cohorts(
+    units: [DirectFnUnit],
+    u_wops: [u64],
+    parent: [u64],
+    active: std.BitSet,
+    n_active: u64,
+    calls: Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64)>>,
+    per: u64,
+) -> Vec<u64> {
+    let n = units.len
+    if n_active == 0u64 { return [i for i in 0..n] }
+    let ew: Vec<u64> = Vec.filled(n, 0u64)
+    if calls.len() > 0u64 {
+        let at = Map.with_capacity<blood.link.UnitId, u64>(n_active)
+        let is_parent = std.BitSet.with_capacity(n)
+        for c in 0..n {
+            if active.get(c) {
+                at.insert(units[c].id, c)
+                let _ = is_parent.set(parent[c])
+            }
+        }
+        for p in 0..n {
+            if !is_parent.get(p) { continue }
+            let .Some(cw) = calls.get_view(units[p].id) else { continue }
+            for ci in 0..cw.len() {
+                let (cid, w) = cw[ci]
+                if w > 0u64 && at.get_cloned(cid) is .Some(c) && parent[c] == p && ew[c] == 0u64 {
+                    ew[c] = w
+                }
+            }
+        }
+    }
+    let edges: Vec<CohortEdge> = Vec.with_capacity(n_active)
+    for j in 0..n {
+        if active.get(j) {
+            let w = if ew[j] > 0u64 { ew[j] } else { 1u64 }
+            edges.push(CohortEdge { caller: parent[j], callee: j, weight: w })
+        }
+    }
+    emit_pack_cohorts(units, u_wops, move edges, per)
+}
+
+/// Under ThinLTO, fold strictly sole-caller local (`Hub`/`Body`) helpers into an intrinsic `Body`
+/// ancestor's bounded cohort (`emit_pack_cohorts`). A helper with exactly one referencing unit in
+/// `units` (counting `StdArchive` and `StdMono` callers, plus both `calls` and `refs`) cannot be
+/// called by another function shard, so co-locating it lets leaf planning keep it `internal` and
+/// restores single-caller inlining without widening `Hub` cache invalidation. Multi-caller helpers,
+/// `Hub`-only chains, `@inline(never)`/`@cold`/`counted` units, and helpers whose cohort would
+/// exceed one Release shard target stay in their intrinsic class and bucket key.
+priv fn emit_lto_sole_caller_cohorts(
+    units: [DirectFnUnit],
+    u_wops: [u64],
+    eligible: std.BitSet,
+    hints: ReleaseShardHints,
+    per: u64,
+    mut u_class: Vec<ShardClass>,
+    mut anchors: Vec<u64>,
+    mut rel_parent: Vec<u64>,
+    mut anchor_eligible: std.BitSet,
+) {
+    let n = units.len
+    let at = Map.with_capacity<blood.link.UnitId, u64>(n)
+    for i in 0..n { at.insert(units[i].id, i) }
+    let none: u64 = std.u64.MAX; let many: u64 = none - 1u64
+    let caller: Vec<u64> = Vec.filled(n, none)
+    let call_w: Vec<u64> = Vec.filled(n, 0u64)
+    let mark: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let tag = i + 1u64
+        if hints.calls.get_view(units[i].id) is .Some(cw) {
+            for ci in 0..cw.len() {
+                let (cid, w) = cw[ci]
+                if w > 0u64 && at.get_cloned(cid) is .Some(c) && c != i && mark[c] != tag {
+                    mark[c] = tag
+                    if caller[c] == none { caller[c] = i; call_w[c] = w } else { caller[c] = many }
+                }
+            }
+        }
+        for r in units[i].refs {
+            if r is .Some(blood.link.DefRef.Unit { id }) && at.get_cloned(id) is .Some(c)
+                && c != i && mark[c] != tag
+            {
+                mark[c] = tag
+                if caller[c] == none { caller[c] = i; call_w[c] = 1u64 } else { caller[c] = many }
+            }
+        }
+    }
+    let has_ic = hints.inline_class.len() > 0u64
+    let can_follow = std.BitSet.with_capacity(n)
+    for v in 0..n {
+        let vc = u_class[v]
+        if !(vc == ShardClass.Body || vc == ShardClass.Hub) { continue }
+        if !eligible.get(v) || units[v].counted { continue }
+        let ic = if has_ic {
+            hints.inline_class.get_cloned(units[v].id) ?? ScanInlineClass.Plain
+        } else { ScanInlineClass.Plain }
+        if ic is ScanInlineClass.Never | ScanInlineClass.Cold { continue }
+        let u = caller[v]
+        if u >= many { continue }
+        let uc = u_class[u]
+        if uc == ShardClass.Body || uc == ShardClass.Hub { let _ = can_follow.set(v) }
+    }
+    let edges: Vec<CohortEdge> = []
+    for v in 0..n {
+        if !can_follow.get(v) { continue }
+        let cur = caller[v]
+        let reaches_body = false
+        for _: u32 in 0u32..EMIT_FN_RELEASE_COLOCATE_HOPS {
+            if u_class[cur] == ShardClass.Body { reaches_body = true; break }
+            if !can_follow.get(cur) { break }
+            let nxt = caller[cur]
+            if nxt == v { break }
+            cur = nxt
+        }
+        if reaches_body {
+            edges.push(CohortEdge { caller: caller[v], callee: v, weight: call_w[v] })
+        }
+    }
+    if edges.len() == 0u64 { return }
+    let reps = emit_pack_cohorts(units, u_wops, move edges, per)
+    // Roots satisfy `reps[r] == r`, so `u_class[r]` retains its intrinsic class throughout.
+    for j in 0..n {
+        let r = reps[j]
+        if r != j && u_class[r] == ShardClass.Body {
+            u_class[j] = ShardClass.Body
+            anchors[j] = r
+            rel_parent[j] = caller[j]
+            let _ = anchor_eligible.set(j)
+        }
+    }
 }
 
 /// Pieces one dense Release bucket cuts into: the smallest power of two whose byte and weighted-op
