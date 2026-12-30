@@ -90,9 +90,10 @@ blood-dev bench-run --compare /tmp/base.json /tmp/cand.json --fail-on-regression
   `cold-load` rows report `"warm"` only when `--warm-home` is active, `warm-*` / `edit-*` /
   `self-edit-build` / Blood
   warm and edit rival rows report `"warm"`, and `rival-50-cold-blood` always uses `"fresh"`.
-- **`--dev-stats`**: sets `BLOOD_DEV_STATS` on untimed `--self-profile-json` test probes only (never on
-  timed runs, `--warm-home` priming, rival runs, or `self-edit-build` build probes, because `BLOOD_DEV_STATS`
-  bypasses the build-product cache). When an untimed probe passes parity and writes a non-empty
+- **`--dev-stats`**: sets `BLOOD_DEV_STATS` on untimed `--self-profile-json` test probes only, including
+  untimed `--self-profile-json` probes on Blood rival rows (never on timed Blood runs, `--warm-home`
+  priming, `self-edit-build`, or external non-Blood rival runs, because `BLOOD_DEV_STATS` bypasses the
+  build-product cache). When an untimed probe passes parity and writes a non-empty
   `.declines` sidecar or `BLOOD_DEV_STATS` file, the row includes
   `dev_declines: { count, lines, complete, source }` (total lines and deduplicated lines; omitted
   otherwise), preferring a non-blank `.declines` sidecar (`source: "declines_sidecar"`,
