@@ -140,7 +140,7 @@ With `col_rev` and `row_rev`, change `rev` whenever anything inside changes, inc
 | `v.toggle(key, label, checked, on_toggle)` | an on/off button. `on_toggle` is a plain function; `v.toggle_on` takes a closure. |
 | `v.field(key, label, value, spec, send)` | a single-line text field. `spec` is a `ui.FieldSpec`, and `send` turns the new text into a message. |
 | `v.text_field(key, label, field, spec, send)` | a text field that keeps a `ui.TextField` with undo and selection. `send` gets a `ui.FieldChange`. |
-| `v.editor(key, label, doc, owner, spec, send)` | a multi-line editor over a `ui.SharedDocument`. `spec` defaults to `ui.EditorSpec {}`; `Scene.input` (keys, `Enter`/`Shift+Enter`, clipboard, IME) and focused `Scene.edit_field` (requiring `basis == .Some(doc.rev())`) deliver a `ui.EditorChange` to `send` for `doc.apply_change` (plain `Up`/`Down`, 2D pointer selection, and 2D caret/selection/preedit painting are not yet wired). |
+| `v.editor(key, label, doc, owner, spec, send)` | a multi-line editor over a `ui.SharedDocument`. `spec` defaults to `ui.EditorSpec {}`; `Scene.input` (keys, `Enter`/`Shift+Enter`, `.Select` caret moves, clipboard, and injected `Preedit`/`Commit`) and focused `Scene.edit_field` (requiring `basis == .Some(doc.rev())`) deliver a `ui.EditorChange` to `send` for `doc.apply_change`. Native shells do not activate IME until an IME cursor is published; plain `Up`/`Down`, 2D pointer selection, and 2D caret/selection/preedit painting are not yet wired. |
 | `v.image(key, size, image)`, `v.icon(key, name, size, spec)` | an image or an icon |
 | `v.canvas(key, size, paint)` | vector strokes and shapes from a paint function |
 | `v.rect(key, box)` | an empty styled box |
