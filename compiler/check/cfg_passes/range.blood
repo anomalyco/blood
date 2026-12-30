@@ -130,6 +130,17 @@ priv struct PatBindOp {
     priv op: blood.cfg.OpId
 }
 
+/// Switch-arm count above which `cfg_range_switch_arm_span` builds a per-block target index.
+priv const RANGE_SWITCH_LINEAR_MAX: u64 = 32
+
+/// Cold side tables for `CfgRangeMemo`, boxed so `RefineSnapshot` stays under its size cap.
+priv struct CfgRangeAux {
+    priv guard_aliases: Map<u32, u32> = Map.new()
+    /// Per switch block: `arm.to` -> joined tag span, or `.None` if any targeting arm has an
+    /// out-of-width tag.
+    priv switch_arms: Map<u32, Map<u32, Option<IntSpan>>> = Map.new()
+}
+
 /// Each temp is evaluated at its definition, each block from the same seed facts.
 /// Use-site facts narrow local reads separately; a cached value never captures a caller's path.
 pub struct CfgRangeMemo {
@@ -138,7 +149,7 @@ pub struct CfgRangeMemo {
     active_values: Vec<bool>
     active_blocks: Vec<bool>
     seed: Vec<Fact>
-    priv guard_aliases: Map<u32, u32> = Map.new()
+    priv aux: Option<Box<CfgRangeAux>> = .None
 }
 
 /// Result of querying a temp or operand without pushing a new frame onto the iterative work stack.
@@ -216,17 +227,9 @@ priv fn cfg_range_single_fill(
     arg: blood.cfg.Arg,
 ) -> Option<blood.cfg.TempId> {
     if ix.multi_def_locals.contains(local) { return .None }
-    let (rl, raw_pi) = cfg_range_local_place(g, ix, arg) ?? return .None
-    if rl != local { return .None }
-    let pi = if g.places.rows[raw_pi].steps.len() == 0 {
-        raw_pi
-    } else {
-        for k in 0..g.places.rows.len() {
-            let p = g.places.rows[k]
-            if p.steps.len() == 0 && p.root is .Local { local: kl } && kl == local {
-                break k
-            }
-        } else { return .None }
+    let (rl, pi) = cfg_range_local_place(g, ix, arg) ?? return .None
+    if rl != local || !(g.places.rows[pi].root is .Local { local: kl } && kl == local) {
+        return .None
     }
     if pi >= ix.fills.len() || ix.fills[pi].len() != 1 { return .None }
     let .Fill { src, .. } = g.ops.rows[blood.Ordinal.index(ix.fills[pi][0])] else { return .None }
@@ -252,7 +255,7 @@ priv fn cfg_range_push_fact(
         let li = blood.Ordinal.index(cur)
         let lid = li.to_u32()
         facts.push(Fact { local: lid, span })
-        if memo.guard_aliases.get_cloned(lid) is .Some(arm_local) {
+        if memo.aux is .Some(aux) && aux.view().guard_aliases.get_cloned(lid) is .Some(arm_local) {
             facts.push(Fact { local: arm_local, span })
         }
         if li >= g.locals.rows.len() || !(g.locals.rows[li].role is .PatternRoot) { break }
@@ -316,19 +319,85 @@ priv fn cfg_range_compare_now(
     .None
 }
 
-/// Narrow `facts` for the edge from a `Term.Switch` on `on` into successor `bb`, or return `on`
-/// when it must be evaluated first (leaving `facts` untouched when suspending).
+priv fn cfg_range_span_add(prev: IntSpan, rank: u64) -> IntSpan {
+    IntSpan {
+        lo: if rank < prev.lo { rank } else { prev.lo },
+        hi: if rank > prev.hi { rank } else { prev.hi },
+    }
+}
+
+/// Joined tag span for every arm of `from`'s `Term.Switch` targeting non-default block `bb`, or
+/// `.None` if no arm targets `bb` or any such arm carries an out-of-width tag. Indexes switches
+/// larger than `RANGE_SWITCH_LINEAR_MAX` once per `from` block to keep large matches linear.
+priv fn cfg_range_switch_arm_span(
+    mut memo: CfgRangeMemo,
+    from: blood.cfg.BlockId,
+    kind: RangeKind,
+    arms: Vec<blood.cfg.Arm>,
+    bb: blood.cfg.BlockId,
+) -> Option<IntSpan> {
+    if arms.len() <= RANGE_SWITCH_LINEAR_MAX {
+        let matched: Option<IntSpan> = .None
+        for arm in arms {
+            if arm.to != bb { continue }
+            let rank = cfg_range_bits_rank(kind, arm.tag) ?? return .None
+            matched = match matched {
+                .Some(prev) => .Some(cfg_range_span_add(prev, rank))
+                .None => .Some(IntSpan { lo: rank, hi: rank })
+            }
+        }
+        return matched
+    }
+    let fk = blood.Ordinal.index(from).to_u32()
+    let bk = blood.Ordinal.index(bb).to_u32()
+    if memo.aux is .Some(aux) && aux.view().switch_arms.get_view(fk) is .Some(by_to) {
+        return by_to.get_cloned(bk) ?? .None
+    }
+    let by_to: Map<u32, Option<IntSpan>> = Map.with_capacity(arms.len())
+    for arm in arms {
+        let tk = blood.Ordinal.index(arm.to).to_u32()
+        let next: Option<IntSpan> = match cfg_range_bits_rank(kind, arm.tag) {
+            .None => .None
+            .Some(rank) => match by_to.get_cloned(tk) {
+                .None => .Some(IntSpan { lo: rank, hi: rank })
+                .Some(.Some(prev)) => .Some(cfg_range_span_add(prev, rank))
+                .Some(.None) => .None
+            }
+        }
+        by_to.insert(tk, next)
+    }
+    let hit = by_to.get_cloned(bk) ?? .None
+    let boxed = match std.mem.take(mut memo.aux) {
+        .Some(b) => {
+            let inner = b.take()
+            inner.switch_arms.insert(fk, move by_to)
+            b.set(move inner)
+            b
+        }
+        .None => {
+            let inner = CfgRangeAux {}
+            inner.switch_arms.insert(fk, move by_to)
+            Box.new(move inner)
+        }
+    }
+    memo.aux = .Some(move boxed)
+    hit
+}
+
+/// Narrow `facts` for the edge from `from`'s `Term.Switch` into successor `bb`, or return the
+/// scrutinee temp when it must be evaluated first (leaving `facts` untouched when suspending).
 priv fn cfg_range_switch_now(
     env: Env,
     g: blood.cfg.Cfg,
     ix: CfgPassIndex,
-    memo: CfgRangeMemo,
-    on: blood.cfg.TempId,
-    arms: Vec<blood.cfg.Arm>,
-    default: Option<blood.cfg.BlockId>,
+    mut memo: CfgRangeMemo,
+    from: blood.cfg.BlockId,
     bb: blood.cfg.BlockId,
     mut facts: Vec<Fact>,
 ) -> Option<(blood.cfg.TempId, RangeWhole)> fails { blood.Unsupported } {
+    let .Switch { on, arms, default } = g.blocks.rows[blood.Ordinal.index(from)].term else {
+        return .None
+    }
     let local = cfg_range_local(g, ix, .Temp { temp: on }) ?? return .None
     if ix.written_locals.contains(local) { return .None }
     let kind = cfg_range_arg_kind(env, g, .Temp { temp: on })? ?? return .None
@@ -339,19 +408,9 @@ priv fn cfg_range_switch_now(
     }
     let is_default = default is .Some(d) && d == bb
     if !is_default {
-        let matched: Option<IntSpan> = .None
-        for arm in arms {
-            if arm.to != bb { continue }
-            let rank = cfg_range_bits_rank(kind, arm.tag) ?? return .None
-            matched = match matched {
-                .Some(prev) => .Some(IntSpan {
-                    lo: if rank < prev.lo { rank } else { prev.lo },
-                    hi: if rank > prev.hi { rank } else { prev.hi },
-                })
-                .None => .Some(IntSpan { lo: rank, hi: rank })
-            }
+        let .Some(hit) = cfg_range_switch_arm_span(mut memo, from, kind, arms, bb) else {
+            return .None
         }
-        let .Some(hit) = matched else { return .None }
         let narrowed = range_meet(cur, hit) ?? range_empty_span()
         cfg_range_push_fact(env, g, ix, memo, local, .Temp { temp: on }, kind, narrowed, mut facts)?
         return .None
@@ -506,23 +565,26 @@ priv fn cfg_range_step_block(
     let cur_in = incoming
     while cur_pi < preds.len() {
         let from = preds[cur_pi]
+        let fi = blood.Ordinal.index(from)
+        if cur_pi > 0 && preds[cur_pi - 1] == from && fi < g.blocks.rows.len()
+            && g.blocks.rows[fi].term is .Switch
+        {
+            cur_pi += 1
+            continue
+        }
         let .Some(next) = cfg_range_block_now(g, memo, from) else {
             stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
             cfg_range_push_block(mut memo, mut stack, from)
             return
         }
-        match g.blocks.rows[blood.Ordinal.index(from)].term {
+        match g.blocks.rows[fi].term {
             .Branch { cond, yes, no } if yes != no => {
                 stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
                 stack.push(.Cond { temp: cond, truth: if yes == bb { .True } else { .False }, facts: move next, depth: 0 })
                 return
             }
-            .Switch { on, arms, default } => {
-                if cur_pi > 0 && preds[cur_pi - 1] == from {
-                    cur_pi += 1
-                    continue
-                }
-                let need = cfg_range_switch_now(env, g, ix, memo, on, arms, default, bb, mut next)?
+            .Switch { .. } => {
+                let need = cfg_range_switch_now(env, g, ix, mut memo, from, bb, mut next)?
                 if need is .Some((nt, nw)) {
                     stack.push(.Block { bb, pi: cur_pi, incoming: move cur_in })
                     cfg_range_push_eval(mut memo, mut stack, nt, nw)
@@ -639,12 +701,9 @@ priv fn cfg_range_step_eval_start(
     }
     match g.ops.rows[blood.Ordinal.index(id)] {
         .Pure { scalar: .Lit { bits }, .. } => {
-            let span: RangeFact = match whole.kind {
-                .Unsigned { .. } => .Span { span: IntSpan { lo: bits, hi: bits } }
-                .Signed { bits: width } => match law_signed_bits_rank(bits, width) {
-                    .Some(rank) => .Span { span: IntSpan { lo: rank, hi: rank } }
-                    .None => .Unknown
-                }
+            let span: RangeFact = match cfg_range_bits_rank(whole.kind, bits) {
+                .Some(rank) => .Span { span: IntSpan { lo: rank, hi: rank } }
+                .None => .Unknown
             }
             cfg_range_finish_eval(mut memo, temp, whole.span, span)
         }
@@ -660,23 +719,15 @@ priv fn cfg_range_step_eval_start(
             cfg_range_finish_eval(mut memo, temp, whole.span, span)
         }
         .Pure { scalar: .Binary { op }, args, .. } if args.len() == 2 => {
-            let is_arith = op is .Add | .Sub | .Mul | .Div | .Rem
-            if !is_arith
-                || cfg_range_arg_kind(env, g, args[0])? != .Some(whole.kind)
-                || cfg_range_arg_kind(env, g, args[1])? != .Some(whole.kind)
-            {
-                cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
-            } else {
-                let phase = RangeEvalPhase.Binary {
-                    op, a0: args[0], a1: args[1], facts: move facts, left: .None,
-                }
-                stack.push(.Eval { temp, whole, phase })
+            let phase = RangeEvalPhase.Binary {
+                op, a0: args[0], a1: args[1], facts: move facts, left: .None,
             }
+            stack.push(.Eval { temp, whole, phase })
         }
         .Read { site, .. } => {
             let p = g.use_site(site).place
             let pi = blood.Ordinal.index(p)
-            if !cfg_place_view_derefs(g, p) {
+            if cfg_place_view_root(g, p) is .None {
                 cfg_range_finish_eval(mut memo, temp, whole.span, .Unknown)
                 return
             }
@@ -798,9 +849,15 @@ priv fn cfg_range_step_eval(
             let span: RangeFact = match (lhs, rhs) {
                 (.Empty, _) | (_, .Empty) => .Empty
                 (.Span { span: a }, .Span { span: b }) => {
-                    let folded = match whole.kind {
-                        .Unsigned { bits } => range_arith(op, a, b, law_word_max(bits))
-                        .Signed { bits } => range_arith_signed(op, a, b, bits)
+                    let same_kind = cfg_range_arg_kind(env, g, a0)? == .Some(whole.kind)
+                        && cfg_range_arg_kind(env, g, a1)? == .Some(whole.kind)
+                    let folded: Option<IntSpan> = if !same_kind {
+                        .None
+                    } else {
+                        match whole.kind {
+                            .Unsigned { bits } => range_arith(op, a, b, law_word_max(bits))
+                            .Signed { bits } => range_arith_signed(op, a, b, bits)
+                        }
                     }
                     match folded {
                         .Some(value) => .Span { span: value }
@@ -1047,12 +1104,16 @@ priv fn refine_snapshot(s: State, env: Env, key: RefineKey) -> RefineSnapshot {
     }
     let memo = cfg_range_memo_new(snapshot, ix, [])
     if s.guard_aliases is .Some(aliases) {
+        let ga: Map<u32, u32> = Map.new()
         for alias in aliases.view().view_of() {
             if !ix.written_locals.contains(blood.Ordinal.of(alias.view_local.to_u64()))
                 && !ix.written_locals.contains(blood.Ordinal.of(alias.arm_local.to_u64()))
             {
-                memo.guard_aliases.insert(alias.view_local, alias.arm_local)
+                ga.insert(alias.view_local, alias.arm_local)
             }
+        }
+        if ga.len() != 0 {
+            memo.aux = .Some(Box.new(CfgRangeAux { guard_aliases: move ga }))
         }
     }
     RefineSnapshot { key, infer_epoch: s.elab.inf.epoch, graph: snapshot, index: ix, memo }
