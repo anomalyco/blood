@@ -1071,8 +1071,9 @@ pub fn OrdinalInterner.resolve(mut ix: OrdinalInterner, ord: u32) -> Option<Inte
     fail CacheFault.Damaged
 }
 
-priv const INTERN_PREFETCH_PAR_MIN: u64 = 16u64
 priv const INTERN_PREFETCH_MAX_PAGES: u64 = 1_048_576u64
+/// Aggregate inflated-byte cap per parallel intern prefetch batch (64 MiB).
+priv const INTERN_PREFETCH_BATCH_PLAIN_MAX: u64 = PACK_SCRATCH_MAX * 4u64
 
 @derive(Copy)
 priv struct InternPrefetchJob {
@@ -1107,42 +1108,6 @@ priv fn intern_decode_value_slice(
     .Some(move decoded)
 }
 
-priv fn intern_stage_prefetch_batch(
-    m: PackMap,
-    val_pages: [(u64, InternPage)],
-    jobs: [InternPrefetchJob],
-    batch_bytes: u64,
-    mut slab: std.bytes.Bytes,
-    mut page_buf: std.bytes.Bytes,
-) needs { std.sys.Fs } fails { CacheFault } {
-    match m.backing {
-        .Mapped { rv } => {
-            if slab.len() < batch_bytes { slab.resize(batch_bytes, 0u8) }
-            else { slab.truncate(batch_bytes) }
-            for job in jobs {
-                let (at, page) = val_pages[job.pidx.to_u64()]
-                if page.size == 0u64 { continue }
-                let off = job.off.to_u64()
-                let dst: [u8] = slab.slice_mut(off, off + page.size)
-                if !rv.read_into(at, mut dst) { fail CacheFault.Damaged }
-            }
-        }
-        _ => {
-            slab.clear()
-            try {
-                for job in jobs {
-                    let (at, page) = val_pages[job.pidx.to_u64()]
-                    pack_map_read_into(m, at, page.size, mut page_buf)?
-                    slab.push_bytes(page_buf.view_of())
-                }
-            } catch {
-                fault => { pack_scratch_release(mut page_buf); fail fault }
-            }
-            pack_scratch_release(mut page_buf)
-        }
-    }
-}
-
 priv fn intern_prefetch_frame(
     mut ix: OrdinalInterner, fi: u64, ords: [u32], skip_ord: u32, width: u64,
 ) needs { std.sys.Fs } fails { CacheFault } {
@@ -1150,7 +1115,7 @@ priv fn intern_prefetch_frame(
     let f_count = ix.frames[fi].count
     if f_count == 0u32 { return }
     let width_pages = page_count(f_count)
-    if width_pages < INTERN_PREFETCH_PAR_MIN || width_pages > INTERN_PREFETCH_MAX_PAGES { return }
+    if width_pages < PAGE_PARALLEL_MIN || width_pages > INTERN_PREFETCH_MAX_PAGES { return }
     let seen = std.BitSet.with_capacity(width_pages)
     let want = std.BitSet.with_capacity(width_pages)
     let missing_count: u64 = 0u64
@@ -1169,49 +1134,57 @@ priv fn intern_prefetch_frame(
             missing_count += 1u64
         }
     }
-    if missing_count < INTERN_PREFETCH_PAR_MIN { return }
-    let missing: Vec<u64> = Vec.with_capacity(missing_count)
-    for pidx in 0..width_pages {
-        if want.get(pidx) { missing.push(pidx) }
-    }
+    if missing_count < PAGE_PARALLEL_MIN { return }
+    let missing = want.to_vec()
     let use_base = fi == 0u64 || ix.base_path == ix.path
     intern_ensure_map(mut ix, use_base)?
-    let map_len = if use_base { ix.base_map.id.len } else { ix.tail_map.id.len }
     let slab = std.bytes.Bytes.new()
+    defer pack_scratch_release(mut slab)
+    defer pack_scratch_release(mut ix.page_buf)
     let jobs: Vec<InternPrefetchJob> = []
     let cur: u64 = 0u64
     while cur < missing.len() {
         jobs.clear()
         let batch_bytes: u64 = 0u64
+        let batch_plain: u64 = 0u64
         while cur < missing.len() {
             let pidx = missing[cur]
-            let (at, page) = ix.frames[fi].pages[width_pages + pidx]
-            if !fits_block(page.size, page.plain) || at > map_len || page.size > map_len - at {
-                fail CacheFault.Damaged
-            }
-            if page.size > PACK_SCRATCH_MAX {
+            let (_, page) = ix.frames[fi].pages[width_pages + pidx]
+            if !fits_block(page.size, page.plain) { fail CacheFault.Damaged }
+            let plain_len = if page.plain != 0 { page.plain } else { page.size }
+            if page.size > PACK_SCRATCH_MAX || plain_len > PACK_SCRATCH_MAX {
                 if jobs.is_empty() { cur += 1u64; continue }
                 break
             }
-            if page.size > PACK_SCRATCH_MAX - batch_bytes { break }
+            if page.size > PACK_SCRATCH_MAX - batch_bytes ||
+                plain_len > INTERN_PREFETCH_BATCH_PLAIN_MAX - batch_plain
+            {
+                break
+            }
             // `pidx < INTERN_PREFETCH_MAX_PAGES` and `batch_bytes <= PACK_SCRATCH_MAX` both fit `u32`.
             jobs.push(InternPrefetchJob { pidx: pidx.to_u32(), off: batch_bytes.to_u32() })
             batch_bytes += page.size
+            batch_plain += plain_len
             cur += 1u64
         }
-        if jobs.len() < INTERN_PREFETCH_PAR_MIN {
+        if jobs.len() < PAGE_PARALLEL_MIN {
             if cur >= missing.len() { break }
             continue
         }
         let all_pages = ix.frames[fi].pages.view_of()
         let val_pages = all_pages[width_pages..all_pages.len()]
         let jobs_view = jobs.view_of()
-        if use_base {
-            intern_stage_prefetch_batch(ix.base_map, val_pages, jobs_view, batch_bytes, mut slab, mut ix.page_buf)?
-        } else {
-            intern_stage_prefetch_batch(ix.tail_map, val_pages, jobs_view, batch_bytes, mut slab, mut ix.page_buf)?
+        if slab.cap() < batch_bytes { slab.reserve(batch_bytes - slab.len()) }
+        let slab_len: u64 = 0u64
+        for job in jobs_view {
+            let (at, page) = val_pages[job.pidx.to_u64()]
+            slab_len = if use_base {
+                pack_map_append_span(ix.base_map, at, page.size, mut ix.page_buf, mut slab, slab_len)?
+            } else {
+                pack_map_append_span(ix.tail_map, at, page.size, mut ix.page_buf, mut slab, slab_len)?
+            }
         }
-        let slab_view = slab.view_of()
+        let slab_view = slab.view_of()[0..slab_len]
         let parts: Vec<Option<Vec<(u64, Vec<InternSubject>)>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             let slices = work_slices(jobs_view.len(), std.num.min<u64>(width, jobs_view.len()))
             std.tasks.par_map(slices.view_of(), { s: WorkSlice =>
@@ -1231,16 +1204,17 @@ priv fn intern_prefetch_frame(
 }
 
 /// Prefetches and decodes distinct missing value pages referenced by `ords` in parallel on
-/// `PoolTasks` for every frame with at least `INTERN_PREFETCH_PAR_MIN` pages (covering both a
-/// standalone `frames[0]` and a project tail frame behind a pinned std prefix; `0`, `skip_ord`,
-/// dense std ordinals, and small edit tail frames stay lazy in `resolve`). Stages compressed page
-/// bytes in ascending page order into a reusable slab capped at `PACK_SCRATCH_MAX` so `!Portable`
+/// `PoolTasks` for every frame with at least `PAGE_PARALLEL_MIN` pages (covering both a standalone
+/// `frames[0]` and a project tail frame behind a pinned std prefix; `0`, `skip_ord`, dense std
+/// ordinals, and small edit tail frames stay lazy in `resolve`). Stages compressed page bytes in
+/// ascending page order via `pack_map_append_span` into a reusable slab capped at `PACK_SCRATCH_MAX`
+/// (with aggregate inflated bytes capped at `INTERN_PREFETCH_BATCH_PLAIN_MAX`) so `!Portable`
 /// `ReadView` mappings stay on the caller thread and the buffer stays below the 32 MiB Linux `mmap`
 /// threshold.
 priv fn intern_prefetch_values(
     mut ix: OrdinalInterner, ords: [u32], skip_ord: u32,
 ) needs { std.sys.Fs } fails { CacheFault } {
-    if ix.frames.is_empty() || ords.len() < INTERN_PREFETCH_PAR_MIN { return }
+    if ix.frames.is_empty() || ords.len() < PAGE_PARALLEL_MIN { return }
     let width = std.num.min<u64>(dag_pool_width(), LINK_OPERAND_VERIFY_WORKERS_MAX)
     if width < 2u64 { return }
     let nframes = ix.frames.len()
