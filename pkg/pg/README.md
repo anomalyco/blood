@@ -8,7 +8,7 @@
 > via `pkg/tls/io` and [Blood's TLS 1.3 implementation](../tls/README.md) for optional
 > `SSLRequest` upgrades. See the [security policy](../../.github/SECURITY.md).
 
-PostgreSQL v3.0 wire-protocol client (`namespace pg`). Depends on `std`, `pkg/crypto`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`SSLRequest`) upgrades. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`, and SCRAM-SHA-256 key derivation and HMAC flow through `crypto.Crypto` (callers explicitly `provide` a backend such as `crypto.Unaudited` or `crypto.openssl.Live`).
+PostgreSQL v3.0 wire-protocol client (`namespace pg`). Depends on `std`, `pkg/crypto`, `pkg/tls`, and `pkg/tls/io` for optional TLS 1.3 (`SSLRequest`) upgrades. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random, TlsRoots}`, and SCRAM-SHA-256 key derivation and HMAC flow through `crypto.Crypto` (callers explicitly `provide` a backend such as `crypto.Unaudited` or `crypto.awslc.Live`).
 
 ## Modules
 

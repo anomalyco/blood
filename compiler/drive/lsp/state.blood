@@ -20,10 +20,12 @@
 ///   `blood.lsp.map_unchanged_offset_to_old` and `blood.lsp.map_offset_to_old`.
 ///   Transient/infrastructure failures fail closed by returning `LspReply.ShowMessage` with
 ///   `MessageType.Error` (never publishing an empty diagnostic batch, and leaving the last-good
-///   index untouched on any pre-index failure) and log a short note to stderr. A `BackingRefused`
-///   `std-store` (such as a sealed sysroot replaced by a toolchain update) instead drops the cached
-///   `QueryStd`, closes `resident`, and clears the last-good index so stale symbols are not served
-///   until a matching `std-store` loads or `blood lsp` restarts.
+///   index untouched on any pre-index failure) and log a short note to stderr; a transient
+///   `IoFailed` reset keeps the last resolved `std` identity so recovering to the same key (or
+///   no `std-store`) keeps the index. A `BackingRefused` `std-store` (such as a sealed sysroot
+///   replaced by a toolchain update) instead drops the cached `QueryStd`, closes `resident`, and
+///   clears the last-good index so stale symbols are not served until a matching `std-store`
+///   loads or `blood lsp` restarts.
 /// - **Reuse:** shares `resolve_std_store_with`,
 ///   `query_std`, `QueryStd.overlay`, `query_v2_capture_with_overlays`, `qv2_runtime`, `k2_read_open_with`,
 ///   `k2_need`, `k2_take_or_build_dot_index`, `k2_populate_dot_row`, `extract_def_sig_with`,
@@ -88,6 +90,15 @@ priv struct LspStdCache {
     priv nav: Option<LspStdNav> = .None
 }
 
+/// Last resolved `std-store` identity, retained across transient `lsp_reset_std` calls while
+/// indexed so recovering to the same key (or no `std-store`) preserves the symbol index.
+@derive(Copy, std.Eq)
+priv enum LspLastStd {
+    Unknown
+    NoStore
+    Store(blood_core.ContentDigest)
+}
+
 /// Resident in-process LSP backend holding `ResidentState`, frozen stamp-validated `QueryStd`,
 /// live unsaved `OpenDoc` overlays, and last-good `SnapshotStore` / `LspDefInfo` snapshot.
 priv struct LspBackend {
@@ -110,6 +121,7 @@ priv struct LspBackend {
     priv std_stamp: str = ""
     priv std_lib: QueryStd = QueryStd { frozen: true }
     priv std_cache: Option<LspStdCache> = .None
+    priv last_std: LspLastStd = .Unknown
     /// In-memory discovery and file-stat cache reused across refreshes (never written to `--db`).
     priv stats: StatCacheV3 = StatCacheV3 {}
     priv open_docs: Map<str, blood.lsp.OpenDoc> = Map.new()
@@ -148,6 +160,7 @@ priv fn lsp_reset_std(mut be: LspBackend) {
     be.std_stamp = ""
     be.std_lib = QueryStd { frozen: true }
     be.std_cache = .None
+    if !be.has_indexed { be.last_std = .Unknown }
 }
 
 /// Drops the cached `QueryStd`, any resident store session, and the last-good symbol index after a
@@ -155,6 +168,7 @@ priv fn lsp_reset_std(mut be: LspBackend) {
 priv fn lsp_drop_refused_std(mut be: LspBackend) {
     blood.query.ResidentState.close(mut be.resident)
     lsp_reset_std(mut be)
+    be.last_std = .Unknown
     lsp_clear_index(mut be)
 }
 
@@ -166,6 +180,7 @@ priv fn lsp_backend_close(mut be: LspBackend) needs { std.os.Libc } {
     blood.query.ResidentState.close(mut be.resident)
     release_cli_store_lease(std.mem.replace<Option<blood.drive_core.WorkspaceStore.Lease>>(mut be.store_lease, .None))
     lsp_reset_std(mut be)
+    be.last_std = .Unknown
     be.stats = StatCacheV3 {}
     if be.scratch_db is .Some(dir) {
         std.os.remove_all(dir) ?? ()
@@ -577,7 +592,9 @@ priv fn std_store_stamp(dir_opt: Option<str>) -> str needs { std.os.Libc } {
 
 /// Resolves and caches the `QueryStd` sysroot for `be.cfg.root` (never probing process CWD `"."`).
 /// Sets `frozen = true` so warm genesis/proof reads work while host-cache writes, exclusive locks,
-/// and auto-prune are strictly suppressed. Fails closed on `IoFailed` / `BackingRefused`.
+/// and auto-prune are strictly suppressed. Fails closed on `IoFailed` / `BackingRefused`, and
+/// clears `resident` and the symbol index only when the resolved `std` identity differs from
+/// `be.last_std` (preserving it across a transient `IoFailed` reset that resolves unchanged).
 priv fn lsp_ensure_std(mut be: LspBackend, mut disk: blood.drive_core.Disk) needs { std.os.Libc } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused } {
     let dir_opt: Option<str> = if !disk.is_system() || checkout_has_local_std(mut disk, be.cfg.root) {
         .None
@@ -592,11 +609,9 @@ priv fn lsp_ensure_std(mut be: LspBackend, mut disk: blood.drive_core.Disk) need
     let stamp = std_store_stamp(dir_opt)
     if be.std_loaded && be.std_dir == dir_opt && be.std_stamp == stamp {
         be.std_lib.frozen = true
+        query_std_bind_checkout_root(mut be.std_lib, be.cfg.root)
         return
     }
-    let was_loaded = be.std_loaded
-    let had_dir = be.std_dir is .Some(_)
-    let prev_key = be.std_lib.key
     let lib = match dir_opt {
         .Some(dir) => try {
             query_std(mut disk, dir, be.cfg.identity.image)?
@@ -611,16 +626,19 @@ priv fn lsp_ensure_std(mut be: LspBackend, mut disk: blood.drive_core.Disk) need
         }
         .None => QueryStd {}
     }
-    let std_changed = match dir_opt {
-        .None => !was_loaded || had_dir
-        .Some(_) => !was_loaded || !had_dir || lib.key != prev_key
+    let next_std: LspLastStd = match dir_opt {
+        .None => .NoStore
+        .Some(_) => .Store(lib.key)
     }
+    let std_changed = be.last_std != next_std
     lib.frozen = true
+    query_std_bind_checkout_root(mut lib, be.cfg.root)
     be.std_dir = dir_opt
     be.std_stamp = move stamp
     be.std_lib = move lib
     be.std_cache = .None
     be.std_loaded = true
+    be.last_std = next_std
     if be.has_indexed && std_changed {
         blood.query.ResidentState.close(mut be.resident)
         lsp_clear_index(mut be)

@@ -20,13 +20,13 @@ Pure-Blood, zero-`unsafe` Model Context Protocol (MCP) Streamable HTTP package
 `pkg/mcp/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` to match its
 `pkg/http` dependency, and has no `provide` sites of its own.
 
-## TLS providers (`http.Tls`, `http.tls`, `tls.openssl`)
+## TLS providers (`http.Tls`, `http.tls`, `tls.awslc`)
 
 `mcp.http.Client` depends only on the `http.Client` service. Callers choose the transport and TLS
 layer in `provide { ... }`:
 
 - `http.ClientFetch` / `http.Client.Live` / `http.Client.Reactor` require `tls.Tls` (for example
-  `tls.Unaudited` from `pkg/tls` for non-production use, or `pkg/tls/openssl` where an OpenSSL
+  `tls.Unaudited` from `pkg/tls` for non-production use, or `pkg/tls/awslc` where the AWS-LC
   backend is provided).
 - Lower-level `http.HttpStream` callers use `http.Tls` (`http.tls.Live` or `http.TlsNone`).
 - `Client.Config.client_fetch_config()` enables `allow_http` and `allow_private_ips` only for a

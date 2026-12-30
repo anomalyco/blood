@@ -9,7 +9,7 @@ callers provide `http.Client`, `std.sys.Clock`, and (for `with_worker`) `std.tas
 `package.blood` declares `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]`.
 `otel.http` itself uses `.Clock`, `.Env`, and `.Scheduler` (for `std.tasks.Tasks`); the remaining
 capabilities are declared for its `otel`, `http`, `log`, and `schedule` dependencies (`proto`
-is a test-only dependency with no capabilities).
+with no capabilities and `tls` with `caps: [.Fs]` are test-only dependencies).
 
 ## Config and fetch policy
 
@@ -55,7 +55,9 @@ is a test-only dependency with no capabilities).
 - `Content-Type` and `Content-Encoding` are managed by the transport; caller-supplied headers
   with those names are still syntax-checked by `Config.validate` (rejecting malformed values such
   as CR/LF), then ignored in favor of the transport-managed values (case-insensitively).
-  Duplicate custom headers are kept.
+  Duplicate custom headers are kept. `User-Agent` defaults to `otel.USER_AGENT` when no caller
+  header sets `User-Agent` (case-insensitively); caller-supplied `User-Agent` headers are kept as
+  given.
 - Responses are read in chunks up to `http.CLIENT_READ_CHUNK_BYTES` (16 KiB) and capped at
   `max_response_bytes`. A 2xx response exceeding `max_response_bytes` fails immediately without
   retrying (`"OTLP response too large"`).
@@ -77,8 +79,10 @@ destinations. Every other endpoint keeps the fail-closed default policy (includi
 `http`'s live transports currently reject IPv6 addresses). The returned `ClientFetchConfig` widens
 `allow_http` and `allow_private_ips` **scope-wide** for that `ClientFetch` layer, not as a
 per-host allowlist, so keep it dedicated to OTLP or shadow it with `http.Client.Live` inside
-`body` for outbound application calls. For remote HTTPS collectors, use `http.Client.Live` (note
-that `pkg/tls` is unaudited).
+`body` for outbound application calls. Both `http.ClientFetch` and `http.Client.Live` require a
+`tls.Tls` layer (no default): provide `tls.Disabled` for cleartext loopback, or a TLS backend
+such as `tls.Unaudited` with `http.Client.Live` for remote HTTPS collectors (note that `pkg/tls`
+is unaudited).
 
 ## Exporter
 
@@ -136,7 +140,7 @@ inside a single `provide { ... }`, always provide `std.Log.Null` and `http.Clien
 logging `http.Client` cannot wire to `LogSink` and recurse:
 
 ```blood
-provide { std.sys.Host, std.Log.Null, http.DnsLookup, http.ClientFetch(config.client_fetch_config()), std.tasks.PoolTasks } {
+provide { std.sys.Host, std.Log.Null, tls.Disabled, http.DnsLookup, http.ClientFetch(config.client_fetch_config()), std.tasks.PoolTasks } {
     otel.http.with_worker<u64>(queue, config, { =>
         provide { otel.http.LogSink(queue, config.min_level) } {
             std.Log.info("hello")
@@ -145,6 +149,9 @@ provide { std.sys.Host, std.Log.Null, http.DnsLookup, http.ClientFetch(config.cl
     })?
 }
 ```
+
+Replace `tls.Disabled` with a TLS backend such as `tls.Unaudited` (unaudited) when exporting over
+HTTPS; callers must declare a direct `tls` dependency to name `tls.Disabled` or `tls.Unaudited`.
 
 Active spans are tracked per job (`std.tasks.job_id()`, falling back to `std.perf.thread_id()`
 only when `job_id()` returns `0`); spans crossing `fork` need an explicit `std.Log.span_at`

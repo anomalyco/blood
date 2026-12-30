@@ -14,7 +14,7 @@ Practices).
 
 **Supported:**
 - JWS Compact Serialization (`header.payload.signature`, 3 unpadded base64url segments).
-- Algorithms backed by `crypto.Crypto` (callers explicitly `provide` a backend such as `crypto.Unaudited` or `crypto.openssl.Live`; `pkg/jwt` never provides one):
+- Algorithms backed by `crypto.Crypto` (callers explicitly `provide` a backend such as `crypto.Unaudited` or `crypto.awslc.Live`; `pkg/jwt` never provides one):
   - `HS256` (HMAC-SHA-256, 32-byte tag, minimum 32-byte key per RFC 7518 §3.2)
   - `HS384` (HMAC-SHA-384, 48-byte tag, minimum 48-byte key per RFC 7518 §3.2)
   - `HS512` (HMAC-SHA-512, 64-byte tag, minimum 64-byte key per RFC 7518 §3.2)

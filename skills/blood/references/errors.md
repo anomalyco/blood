@@ -47,7 +47,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `region_escape_loop_control` | a slice carried out of a loop by `break` or `continue`, or a `break` / `continue` inside a closure or inline closure trying to leave an enclosing loop | carry an owned value, or move the `break` / `continue` out of the closure |
 | `worker_violation` | a thread worker takes or returns something that cannot cross a thread | pass scalars or owned values |
 | `totality_violation` | a `requires`, `ensures` or `where` rule calls a function the compiler cannot show always returns | keep the helper pure and bounded: no recursion, closures, failing or mutating calls, or loops other than `for x in xs` and `for i in a..b` |
-| `contract_violation_static` | a trivially broken unsigned `requires` literal/widening bound, a disjoint unsigned `where` range, or a `mut`/`move` use inside a contract clause | fix the law or the call |
+| `contract_violation_static` | a trivially broken unsigned `requires` literal/widening bound, a disjoint integer `where` range, or a `mut`/`move` use inside a contract clause | fix the law or the call |
 | `loop_arity_mismatch` | `continue(..)` passes a different number of state values than the loop holds | pass every state value, in order |
 | `loop_break_type_mismatch` | `break` values of different types in one loop | make every `break` one type |
 | `for_break_value_without_else` | a `for` yields a value on `break` but has no `else` | add `else`, or bare `break` |
@@ -111,7 +111,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `invalid_pattern_guard` | a `match` guard assigns, mutates, moves, defers, fails or calls a function with `needs` | keep the guard pure and read-only; move the effect into the arm body |
 | `test_engine_unavailable` | the selected engine cannot run this test | drop `--engine` to let the runner choose, or use `--engine vm` (dropping native-only `--release`, `--guard`, `--update`, `--show-output`, `--asan`, `--tsan`, `--ubsan`) for fibers, extra-param tapes, taped `--replay`, `--fuzz` and `--trace` |
 | `blanket_impl` | a blanket `impl<T> Trait for T` (bounded or not) is declared; it would overlap every other impl of the trait | write a helper `fn Trait.helper<T: Bound>(x: T)` or a default trait method; `impl<T> Trait for Vec<T>` keeps a head and is fine |
-| `privacy_violation` | code outside a type's package, namespace or realm constructs, matches or calls a `priv` or `linear` sealed member | use a `pub` constructor or helper in the type's own home namespace |
+| `privacy_violation` | code outside an item's package, namespace or realm constructs, matches, implements or calls a `priv`, `linear` or `@sealed` item or member | use a `pub` constructor, helper or layer in the item's own home namespace |
 | `sealed_field_read` | a private field read without the declaring package's authority or the std/compiler bridge | read it through a `pub` method in the type's namespace |
 | `dbg_in_external` | an external dependency calls `dbg` or `std.dbg` | remove the debug call, or accept `needs { std.Log }` and log through `std.Log` |
 | `undeclared_dep` | a direct reference names a package missing from `deps` (or `test_deps` for tests), or `std` names another package | add `Dep { name: "..." }` to `deps` or `test_deps` in `package.blood` (include `source`/`caps` for external deps; remove any prior `Grant` when promoting a transitive dep) |

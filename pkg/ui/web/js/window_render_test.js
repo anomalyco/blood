@@ -1734,10 +1734,10 @@ await withGpuTextureUsage(async () => {
     const fake = makeFakeWasm({
       open_surface() { live.add(44n); return 44n },
       close_surface(h) { closeCalls++; live.delete(h); throw Error('close boom') },
-      blood_alloc() { throw Error('alloc boom') },
+      blood_alloc() { return 0 },
     })
     await withMockWasm(fake.exports, async () => {
-      await assert.rejects(() => openWindow(new Uint8Array(0), 100, 100, false), /alloc boom/)
+      await assert.rejects(() => openWindow(new Uint8Array(0), 100, 100, false), /Wasm allocation failed/)
     })
     assert.equal(closeCalls, 1)
     assert.equal(live.size, 0)

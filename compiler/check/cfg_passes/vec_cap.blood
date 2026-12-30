@@ -1,0 +1,643 @@
+/// Pre-size fresh `std.Vec` locals filled once per turn by an exact-length, total, acyclic
+/// `u64`-counted `for` loop (including lowered `Vec` comprehensions and matching `for` + `push`
+/// loops) by emitting `BufGrowU8` in the loop preheader after zonking. Running post-zonk keeps
+/// sealed definition bytes unchanged and keeps draft and sealed-recheck CFGs identical even when
+/// the element type is inferred late.
+namespace blood.check;
+
+/// Total block/op/edge/use work allowed across all candidate loops in one CFG body.
+priv const VEC_CAP_BODY_BUDGET: u64 = 4096
+
+/// Source kind recorded by `for_loop` for an exclusive, `else`-free `ForStep.Count` loop.
+@derive(Copy, Eq)
+priv enum CountedForKind {
+    /// Live collection (`[T]`, `Vec<T>`, `move Vec<T>`, `[T; N]`): starts at 0.
+    Seq { seq_expr: u32 }
+    /// Exclusive range `start..end`: `init_zero` when `start` is a literal `0`.
+    Range { init_zero: bool }
+}
+
+/// One exclusive, `else`-free counted `for` loop recorded during checking, keyed by its `Expr` id
+/// (which matches `Block.loop_head` across root, closure, and specialized bodies).
+@derive(Copy, Eq)
+priv struct CountedFor { expr: u32, kind: CountedForKind }
+
+/// Per-local initialization count for fresh-`Vec` tracking (no sentinel values).
+@derive(Copy)
+priv enum VecCapInit { None, One(blood.cfg.OpId), Many }
+
+/// One verified pre-sizing site in a single CFG body.
+@derive(Copy)
+priv struct VecCapHit {
+    pre: blood.cfg.BlockId
+    head: blood.cfg.BlockId
+    items_place: blood.cfg.PlaceId
+    cursor_place: blood.cfg.PlaceId
+    limit_place: blood.cfg.PlaceId
+    elem_ty: blood.TyId
+    u64_ty: blood.TyId
+    bool_ty: blood.TyId
+    unit_ty: blood.TyId
+    init_zero: bool
+    span: Option<u32>
+}
+
+/// Reusable per-body scan state layered on top of `CfgPassIndex`.
+priv struct VecCapState {
+    ix: CfgPassIndex
+    inits: Vec<VecCapInit>
+    /// Deferred `UseSite`s (`u.op != consumer`), bucketed by acquisition block; empty when none.
+    held_acq: Vec<Vec<blood.cfg.UseId>>
+    block_calls: Set<blood.cfg.OpId>
+    marked: Set<blood.cfg.OpId>
+    body_mark: Vec<u32>
+    back_mark: Vec<u32>
+    indeg: Vec<u32>
+    stamp: u32
+    budget: u64
+}
+
+/// `RoleSink` over `Cfg.each_role` checking whether an op touches `target` (ignoring `allow_site`)
+/// or accesses an indexed place that may fail a bounds check.
+@derive(Copy)
+priv struct VecCapOpScan {
+    target: blood.LocalId
+    allow_site: Option<blood.cfg.UseId>
+    touched: bool = false
+    indexed: bool = false
+}
+
+impl blood.cfg.RoleSink for VecCapOpScan {
+    fn role(mut s: VecCapOpScan, g: blood.cfg.Cfg, r: blood.cfg.Role) {
+        let opnd = match r {
+            .AsWritten { site } => blood.cfg.Operand.Site { site }
+            .Stated { touch } => touch.operand
+        }
+        let pid: Option<blood.cfg.PlaceId> = match opnd {
+            .Site { site } => {
+                if s.allow_site is .Some(ok) && ok == site { return }
+                .Some(g.uses.rows[blood.Ordinal.index(site)].place)
+            }
+            .Place { place } => .Some(place)
+            .Local { local } => { if local == s.target { s.touched = true }; .None }
+            .Temp => .None
+        }
+        if pid is .Some(id) {
+            let p = g.places.rows[blood.Ordinal.index(id)]
+            if p.root is .Local { local } && local == s.target { s.touched = true }
+            if p.indexes() { s.indexed = true }
+        }
+    }
+}
+
+@inline
+priv fn vec_cap_charge(mut st: VecCapState, n: u64) -> bool {
+    if st.budget < n { st.budget = 0; return false }
+    st.budget -= n
+    true
+}
+
+priv fn vec_cap_is_std_vec_new(env: Env, slot: u16) -> bool {
+    let path = blood.SlotPath { slots: [slot] }
+    if !call_sig_is(env, path, "std.Vec.new") { return false }
+    let .Some(row) = blood.row_at(env.sigs, path) else { return false }
+    let ru = row.to_u64()
+    if ru >= env.sigs.sig_count() { return false }
+    let sig = env.sigs.sig_view(ru)
+    sig.generics.len() == 1
+        && sig.node is blood.SigNode.Fn {
+            params, needs, fails: errors, has_requires: false, budget: .None, ..
+        }
+        && params.len() == 0 && needs.len() == 0 && errors.len() == 0
+}
+
+priv fn vec_cap_has_candidate(env: Env, g: blood.cfg.Cfg, fors: Map<u32, CountedForKind>) -> bool {
+    if g.spliced_calls.len() != 0 { return false }
+    let has_loop = for blk in g.blocks.rows {
+        if blk.loop_head is .Some(id) && fors.contains(id) { break true }
+    } else { false }
+    if !has_loop { return false }
+    let has_push = false
+    let has_new = false
+    for op in g.ops.rows {
+        match op {
+            .Intrinsic { row: .BufPush, .. } => has_push = true
+            .Call { callee: .Slot { slot }, args, .. } if !has_new && args.len() == 0 => {
+                if vec_cap_is_std_vec_new(env, slot) { has_new = true }
+            }
+            _ => ()
+        }
+        if has_push && has_new { return true }
+    }
+    false
+}
+
+priv fn vec_cap_state_new(
+    g: blood.cfg.Cfg, marked_ops: Vec<blood.cfg.OpId>, extra_blocked: Vec<blood.LocalId>,
+) -> VecCapState {
+    let ix = cfg_pass_index(g, .None)
+    let nb = g.blocks.rows.len()
+    let nl = g.locals.rows.len()
+    let inits: Vec<VecCapInit> = Vec.filled(nl, .None)
+    for li in 0..std.num.min(g.header.param_count.to_u64(), nl) { inits[li] = .Many }
+    for loc in extra_blocked {
+        let li = blood.Ordinal.index(loc)
+        if li < nl { inits[li] = .Many }
+    }
+    for oi in 0..g.ops.rows.len() {
+        match g.ops.rows[oi] {
+            .Fill { dst, .. } => {
+                let p = g.places.rows[blood.Ordinal.index(dst)]
+                if p.root is .Local { local } {
+                    let li = blood.Ordinal.index(local)
+                    if li < nl {
+                        inits[li] = if p.steps.len() == 0 && inits[li] is .None {
+                            .One(blood.Ordinal.of(oi))
+                        } else { .Many }
+                    }
+                }
+            }
+            .Bind { local, .. } => {
+                let li = blood.Ordinal.index(local)
+                if li < nl { inits[li] = .Many }
+            }
+            _ => ()
+        }
+    }
+    let consumers = g.use_consumers()
+    let held_acq: Vec<Vec<blood.cfg.UseId>> = []
+    for ui in 0..g.uses.rows.len() {
+        let acq = g.uses.rows[ui].op
+        if acq != consumers[ui] {
+            if held_acq.len() == 0 { held_acq = Vec.filled(nb, Vec.new<blood.cfg.UseId>()) }
+            let bi = blood.Ordinal.index(ix.blocks[blood.Ordinal.index(acq)])
+            held_acq[bi].push(blood.Ordinal.of(ui))
+        }
+    }
+    let block_calls: Set<blood.cfg.OpId> = []
+    for bc in g.block_calls { let _ = block_calls.insert(bc.op) }
+    let marked: Set<blood.cfg.OpId> = []
+    for id in marked_ops { let _ = marked.insert(id) }
+    VecCapState {
+        ix, inits, held_acq, block_calls, marked,
+        body_mark: Vec.filled(nb, 0u32),
+        back_mark: Vec.filled(nb, 0u32),
+        indeg: Vec.filled(nb, 0u32),
+        stamp: 0u32,
+        budget: VEC_CAP_BODY_BUDGET,
+    }
+}
+
+priv fn vec_cap_read_u64_place(
+    g: blood.cfg.Cfg, ix: CfgPassIndex, t: blood.cfg.TempId, in_bb: blood.cfg.BlockId,
+) -> Option<(blood.cfg.PlaceId, blood.TyId)> {
+    let oi = ix.defs[blood.Ordinal.index(t)] ?? return .None
+    if ix.blocks[blood.Ordinal.index(oi)] != in_bb { return .None }
+    let .Read { site, .. } = g.ops.rows[blood.Ordinal.index(oi)] else { return .None }
+    let u = g.uses.rows[blood.Ordinal.index(site)]
+    let p = g.places.rows[blood.Ordinal.index(u.place)]
+    if p.steps.len() != 0 || !(p.root is .Local) { return .None }
+    let ti = blood.Ordinal.index(p.ty)
+    if ti >= g.types.nodes.len() || !(g.types.nodes[ti] is .Int { signed: false, bits: 64 }) {
+        return .None
+    }
+    .Some((u.place, p.ty))
+}
+
+/// Collects blocks reachable from `yes` without crossing `head`, refusing early exits, fallible or
+/// trapping terminators, inner loop heads, and any cycle (Kahn's check proves each turn is a DAG).
+priv fn vec_cap_collect_dag(
+    g: blood.cfg.Cfg, mut st: VecCapState, head: u64, yes: u64, no_bb: u64, mark: u32,
+) -> Option<Vec<u64>> {
+    let body: Vec<u64> = [yes]
+    st.body_mark[yes] = mark
+    st.indeg[yes] = 0u32
+    let qi: u64 = 0
+    while qi < body.len() {
+        if !vec_cap_charge(mut st, 1) { return .None }
+        let bi = body[qi]
+        qi += 1
+        if bi == no_bb { return .None }
+        let blk = g.blocks.rows[bi]
+        if blk.loop_head is .Some(_) || !(blk.term is .Goto | .Branch | .Switch) { return .None }
+        for tgt in blood.cfg.term_targets(blk.term) {
+            if !vec_cap_charge(mut st, 1) { return .None }
+            let ti = blood.Ordinal.index(tgt)
+            if ti == head { continue }
+            if st.body_mark[ti] != mark {
+                st.body_mark[ti] = mark
+                st.indeg[ti] = 0u32
+                body.push(ti)
+            }
+            st.indeg[ti] += 1u32
+        }
+    }
+    if st.indeg[yes] != 0u32 { return .None }
+    let ready: Vec<u64> = [yes]
+    let ri: u64 = 0
+    while ri < ready.len() {
+        let bi = ready[ri]
+        ri += 1
+        for tgt in blood.cfg.term_targets(g.blocks.rows[bi].term) {
+            let ti = blood.Ordinal.index(tgt)
+            if ti == head { continue }
+            st.indeg[ti] -= 1u32
+            if st.indeg[ti] == 0u32 { ready.push(ti) }
+        }
+    }
+    if ready.len() != body.len() { return .None }
+    .Some(body)
+}
+
+/// Walks backwards from `cont` along single-predecessor `Goto` blocks in `body` to find the
+/// unconditional once-per-turn `BufPush` on `v.items`.
+priv fn vec_cap_find_push(
+    g: blood.cfg.Cfg, mut st: VecCapState, cont: u64, mark: u32,
+) -> Option<(blood.cfg.OpId, blood.cfg.UseId, blood.LocalId, blood.cfg.PlaceId, blood.TyId, blood.TyId)> {
+    let cur = cont
+    loop {
+        if !vec_cap_charge(mut st, 1) { return .None }
+        let blk = g.blocks.rows[cur]
+        if !(blk.term is .Goto) { return .None }
+        let k = blk.ops.len()
+        while k > 0 {
+            k -= 1
+            if !vec_cap_charge(mut st, 1) { return .None }
+            let op_id = blk.ops[k]
+            if g.ops.rows[blood.Ordinal.index(op_id)] is .Intrinsic {
+                dst, row: .BufPush, args, type_args, ..
+            } {
+                if args.len() != 2 || type_args.len() != 1 { return .None }
+                let .Site { site } = args[0] else { return .None }
+                let u = g.uses.rows[blood.Ordinal.index(site)]
+                if !(u.how is .Mut) { return .None }
+                let p = g.places.rows[blood.Ordinal.index(u.place)]
+                if p.steps.len() != 1 || !(p.steps[0] is .Field { index: 0 }) { return .None }
+                let .Local { local } = p.root else { return .None }
+                return .Some((op_id, site, local, u.place, type_args[0], g.temp_ty(dst)))
+            }
+        }
+        let ps = st.ix.predecessors[cur]
+        if ps.len() != 1 { return .None }
+        let prev = blood.Ordinal.index(ps[0])
+        if st.body_mark[prev] != mark { return .None }
+        if !(g.blocks.rows[prev].term is .Goto { to } && blood.Ordinal.index(to) == cur) {
+            return .None
+        }
+        cur = prev
+    }
+}
+
+priv fn vec_cap_intrinsic_total(
+    g: blood.cfg.Cfg, dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId, args: Vec<blood.cfg.Arg>,
+) -> bool {
+    if row is .Cast { return lossless_int_cast_cfg(g, dst, args) }
+    let ir = blood.intrinsics.row_at(row)
+    if !ir.total || !ir.deterministic || ir.caps != 0 || ir.writes_elements { return false }
+    if !blood.intrinsics.accepts_id(row, args.len()) { return false }
+    for j in 0..args.len() {
+        if !(blood.intrinsics.binder_at(row, args.len(), j) is .View) { return false }
+    }
+    true
+}
+
+priv fn vec_cap_block_no_held_v(
+    g: blood.cfg.Cfg, mut st: VecCapState, bi: u64, v: blood.LocalId, allow: Option<blood.cfg.UseId>,
+) -> bool {
+    if st.held_acq.len() == 0 { return true }
+    let n = st.held_acq[bi].len()
+    for k in 0..n {
+        if !vec_cap_charge(mut st, 1) { return false }
+        let uid = st.held_acq[bi][k]
+        if allow is .Some(ok) && ok == uid { continue }
+        let p = g.places.rows[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(uid)].place)]
+        if p.root is .Local { local } && local == v { return false }
+    }
+    true
+}
+
+/// Verifies every op in the acyclic loop body is pure, total, and non-exiting (so hoisting
+/// `BufGrowU8` cannot trap ahead of an exit, panic, assertion, overflow, bounds trap, or I/O),
+/// and never touches or ends `v` other than `push_site` on `push_op`.
+priv fn vec_cap_check_body_ops(
+    env: Env, g: blood.cfg.Cfg, mut st: VecCapState, inline_closures: Vec<bool>,
+    body: Vec<u64>, yes: u64, for_id: u32, kind: CountedForKind,
+    v: blood.LocalId, push_op: blood.cfg.OpId, push_site: blood.cfg.UseId,
+) -> bool {
+    let acq_bb = blood.Ordinal.index(st.ix.blocks[blood.Ordinal.index(g.uses.rows[blood.Ordinal.index(push_site)].op)])
+    if st.body_mark[acq_bb] != st.stamp { return false }
+    for bi in body {
+        if !vec_cap_block_no_held_v(g, mut st, bi, v, .Some(push_site)) { return false }
+        for op_id in g.blocks.rows[bi].ops {
+            if !vec_cap_charge(mut st, 1) { return false }
+            if st.block_calls.contains(op_id) || st.marked.contains(op_id) { return false }
+            let op = g.ops.rows[blood.Ordinal.index(op_id)]
+            let span = g.op_span(op_id)
+            let seq_scaffold = kind is .Seq { seq_expr }
+                && (span == .Some(for_id) || span == .Some(seq_expr))
+            let ok = match op {
+                .Read | .Fill | .Bind | .SpliceMut => true
+                .ScopeEnd { locals } => !locals.contains(v)
+                .Make => !blood.cfg.op_mints_arena_in(g, g.types, op)
+                .Pure { scalar, traps, .. } => {
+                    // `for_count_turn` emits `cursor + 1` in `yes` after proving `cursor < limit`.
+                    !traps || (bi == yes && span == .Some(for_id) && scalar is .Binary { op: .Add })
+                }
+                .Call { callee: .Slot { slot }, args, .. } => {
+                    args.len() == 0 && vec_cap_is_std_vec_new(env, slot)
+                }
+                .Intrinsic { dst, row, args, .. } => {
+                    if op_id == push_op { true }
+                    else if seq_scaffold && row is .BufGet | .BufTake { true }
+                    else { vec_cap_intrinsic_total(g, dst, row, args) }
+                }
+                .Closure { closure, .. } => {
+                    let ci = blood.Ordinal.index(closure)
+                    ci >= inline_closures.len() || !inline_closures[ci]
+                }
+                .Call | .Assert | .Enter | .Leave => false
+            }
+            if !ok { return false }
+            let allow: Option<blood.cfg.UseId> = if op_id == push_op { .Some(push_site) } else { .None }
+            let scan = VecCapOpScan { target: v, allow_site: allow }
+            g.each_role(op, mut scan)
+            if scan.touched { return false }
+            if scan.indexed && !(seq_scaffold && op is .Read | .Bind | .Intrinsic) { return false }
+        }
+    }
+    true
+}
+
+priv fn vec_cap_ops_untouched(
+    g: blood.cfg.Cfg, mut st: VecCapState, bi: u64, from: u64, v: blood.LocalId,
+) -> bool {
+    if !vec_cap_block_no_held_v(g, mut st, bi, v, .None) { return false }
+    let ops = g.blocks.rows[bi].ops
+    for k in from..ops.len() {
+        if !vec_cap_charge(mut st, 1) { return false }
+        let op = g.ops.rows[blood.Ordinal.index(ops[k])]
+        match op {
+            .ScopeEnd { locals } => if locals.contains(v) { return false }
+            .Enter | .Leave => return false
+            _ => {
+                let scan = VecCapOpScan { target: v, allow_site: .None }
+                g.each_role(op, mut scan)
+                if scan.touched { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Proves via one bounded backward walk from `pre` stopping at `init_bb` that `init_fill`
+/// dominates `pre`, `head` cannot loop back to `pre` without re-running `init_fill`, and `v` is
+/// untouched across `init_fill..pre` and `head` (never visiting sibling branches).
+priv fn vec_cap_check_fresh(
+    g: blood.cfg.Cfg, mut st: VecCapState, v: blood.LocalId,
+    init_fill: blood.cfg.OpId, pre: u64, head: u64, mark: u32,
+) -> bool {
+    let init_bb = blood.Ordinal.index(st.ix.blocks[blood.Ordinal.index(init_fill)])
+    if init_bb == head || st.body_mark[init_bb] == mark { return false }
+    let init_ops = g.blocks.rows[init_bb].ops
+    let init_pos: u64 = loop (k: u64 = init_ops.len()) {
+        if k == 0 || !vec_cap_charge(mut st, 1) { return false }
+        let i = k - 1
+        if init_ops[i] == init_fill { break i }
+        continue(i)
+    }
+    if !vec_cap_ops_untouched(g, mut st, init_bb, init_pos + 1, v) { return false }
+    if !vec_cap_ops_untouched(g, mut st, head, 0, v) { return false }
+    if init_bb == pre { return true }
+    let entry = blood.Ordinal.index(g.entry)
+    let work: Vec<u64> = [pre]
+    st.back_mark[pre] = mark
+    let qi: u64 = 0
+    while qi < work.len() {
+        if !vec_cap_charge(mut st, 1) { return false }
+        let bi = work[qi]
+        qi += 1
+        if bi == entry || bi == head || st.body_mark[bi] == mark { return false }
+        if !vec_cap_ops_untouched(g, mut st, bi, 0, v) { return false }
+        let np = st.ix.predecessors[bi].len()
+        if np == 0 { return false }
+        for k in 0..np {
+            if !vec_cap_charge(mut st, 1) { return false }
+            let pi = blood.Ordinal.index(st.ix.predecessors[bi][k])
+            if pi == init_bb || st.back_mark[pi] == mark { continue }
+            st.back_mark[pi] = mark
+            work.push(pi)
+        }
+    }
+    true
+}
+
+priv fn vec_cap_match_loop(
+    env: Env, g: blood.cfg.Cfg, mut st: VecCapState, inline_closures: Vec<bool>,
+    head: u64, for_id: u32, kind: CountedForKind,
+) -> Option<VecCapHit> fails { blood.Unsupported } {
+    let head_id: blood.cfg.BlockId = blood.Ordinal.of(head)
+    let hblk = g.blocks.rows[head]
+    if hblk.params.len() != 0 || st.ix.predecessors[head].len() != 2 { return .None }
+    let p0 = blood.Ordinal.index(st.ix.predecessors[head][0])
+    let p1 = blood.Ordinal.index(st.ix.predecessors[head][1])
+    if p0 == p1 { return .None }
+    let .Branch { cond, yes: yes_id, no: no_id } = hblk.term else { return .None }
+    let yes = blood.Ordinal.index(yes_id)
+    let no_bb = blood.Ordinal.index(no_id)
+    if yes == head || no_bb == head || yes == no_bb { return .None }
+    let bool_ty = g.temp_ty(cond)
+    if !(g.types.nodes[blood.Ordinal.index(bool_ty)] is .Bool) { return .None }
+    let ci = st.ix.defs[blood.Ordinal.index(cond)] ?? return .None
+    if st.ix.blocks[blood.Ordinal.index(ci)] != head_id { return .None }
+    let .Pure { scalar: .Binary { op: .Lt }, args: cargs, .. } = g.ops.rows[blood.Ordinal.index(ci)] else { return .None }
+    if cargs.len() != 2 { return .None }
+    let (.Temp { temp: i_t }, .Temp { temp: lim_t }) = (cargs[0], cargs[1]) else { return .None }
+    let (cursor_place, u64_ty) = vec_cap_read_u64_place(g, st.ix, i_t, head_id) ?? return .None
+    let (limit_place, _) = vec_cap_read_u64_place(g, st.ix, lim_t, head_id) ?? return .None
+    st.stamp += 1u32
+    let mark = st.stamp
+    let body = vec_cap_collect_dag(g, mut st, head, yes, no_bb, mark) ?? return .None
+    let p0_in = st.body_mark[p0] == mark
+    if p0_in == (st.body_mark[p1] == mark) { return .None }
+    let (pre, cont) = if p0_in { (p1, p0) } else { (p0, p1) }
+    let pblk = g.blocks.rows[pre]
+    if pblk.loop_head is .Some(_) || pblk.edge_args.len() != 0 { return .None }
+    if !(pblk.term is .Goto { to } && to == head_id) { return .None }
+    if !(g.blocks.rows[cont].term is .Goto { to } && to == head_id) { return .None }
+    let (push_op, push_site, v, items_place, push_elem, unit_ty) =
+        vec_cap_find_push(g, mut st, cont, mark) ?? return .None
+    if !(g.types.nodes[blood.Ordinal.index(unit_ty)] is .Unit) { return .None }
+    let vi = blood.Ordinal.index(v)
+    let .One(init_fill) = st.inits[vi] else { return .None }
+    if st.marked.contains(init_fill) { return .None }
+    let .Fill { src: new_tmp, .. } = g.ops.rows[blood.Ordinal.index(init_fill)] else { return .None }
+    let ni = st.ix.defs[blood.Ordinal.index(new_tmp)] ?? return .None
+    if st.marked.contains(ni) { return .None }
+    let .Call { callee: .Slot { slot }, args: nargs, type_args: ntargs, .. } =
+        g.ops.rows[blood.Ordinal.index(ni)] else { return .None }
+    if nargs.len() != 0 || ntargs.len() != 1 || !vec_cap_is_std_vec_new(env, slot) { return .None }
+    let elem_ty = std_vec_in(env, g.types, g.locals.rows[vi].ty, .Whole)? ?? return .None
+    let buf_ty = g.places.rows[blood.Ordinal.index(items_place)].ty
+    if elem_ty != push_elem || !(g.types.nodes[blood.Ordinal.index(buf_ty)] is .Buf { elem: be } && be == elem_ty) {
+        return .None
+    }
+    if elem_may_be_u8(env.sigs, g.types, elem_ty) { return .None }
+    if !vec_cap_check_body_ops(env, g, mut st, inline_closures, body, yes, for_id, kind, v, push_op, push_site) {
+        return .None
+    }
+    if !vec_cap_check_fresh(g, mut st, v, init_fill, pre, head, mark) { return .None }
+    let init_zero = match kind { .Seq => true, .Range { init_zero } => init_zero }
+    .Some(VecCapHit {
+        pre: blood.Ordinal.of(pre), head: head_id,
+        items_place, cursor_place, limit_place,
+        elem_ty, u64_ty, bool_ty, unit_ty, init_zero, span: .Some(for_id),
+    })
+}
+
+priv fn vec_cap_emit_read(
+    mut g: blood.cfg.Cfg, place: blood.cfg.PlaceId, ty: blood.TyId,
+    span: Option<u32>, mut ops: Vec<blood.cfg.OpId>,
+) -> blood.cfg.TempId {
+    let dst: blood.cfg.TempId = blood.push_id(mut g.temps, ty)
+    let oi: blood.cfg.OpId = blood.Ordinal.of(g.ops.rows.len())
+    let site: blood.cfg.UseId = blood.push_id(mut g.uses, blood.cfg.UseSite { place, how: .Value, op: oi })
+    let emitted = blood.cfg.cfg_append_op(mut g, .Read { dst, site }, span)
+    assert emitted == oi
+    ops.push(oi)
+    dst
+}
+
+priv fn vec_cap_emit_grow(
+    mut g: blood.cfg.Cfg, hit: VecCapHit, cap_tmp: blood.cfg.TempId, mut ops: Vec<blood.cfg.OpId>,
+) {
+    let zero_tmp: blood.cfg.TempId = blood.push_id(mut g.temps, hit.u64_ty)
+    ops.push(blood.cfg.cfg_append_op(mut g, .Pure {
+        dst: zero_tmp, scalar: .Lit { bits: 0 }, args: [], traps: false,
+    }, hit.span))
+    let dst: blood.cfg.TempId = blood.push_id(mut g.temps, hit.unit_ty)
+    let grow_oi: blood.cfg.OpId = blood.Ordinal.of(g.ops.rows.len())
+    let site: blood.cfg.UseId = blood.push_id(mut g.uses, blood.cfg.UseSite {
+        place: hit.items_place, how: .Mut, op: grow_oi,
+    })
+    let emitted = blood.cfg.cfg_append_op(mut g, .Intrinsic {
+        dst, row: .BufGrowU8,
+        args: [.Site { site }, .Temp { temp: zero_tmp }, .Temp { temp: cap_tmp }],
+        type_args: [hit.elem_ty],
+    }, hit.span)
+    assert emitted == grow_oi
+    ops.push(grow_oi)
+}
+
+priv fn vec_cap_apply(mut g: blood.cfg.Cfg, hit: VecCapHit) {
+    let blk = g.block(hit.pre)
+    let ops = blk.ops
+    if hit.init_zero {
+        let cap_tmp = vec_cap_emit_read(mut g, hit.limit_place, hit.u64_ty, hit.span, mut ops)
+        vec_cap_emit_grow(mut g, hit, cap_tmp, mut ops)
+        blood.cfg.cfg_set_row(mut g.blocks, hit.pre, blood.cfg.Block { ops, ..blk })
+        return
+    }
+    // Guard `b - a` with `a < b` so empty/inverted ranges never underflow, and rejoin through one
+    // block so `head` keeps a single preheader predecessor.
+    let lo = vec_cap_emit_read(mut g, hit.cursor_place, hit.u64_ty, hit.span, mut ops)
+    let hi = vec_cap_emit_read(mut g, hit.limit_place, hit.u64_ty, hit.span, mut ops)
+    let cmp: blood.cfg.TempId = blood.push_id(mut g.temps, hit.bool_ty)
+    ops.push(blood.cfg.cfg_append_op(mut g, .Pure {
+        dst: cmp, scalar: .Binary { op: .Lt }, args: [.Temp { temp: lo }, .Temp { temp: hi }], traps: false,
+    }, hit.span))
+    let grow_ops: Vec<blood.cfg.OpId> = []
+    let lo2 = vec_cap_emit_read(mut g, hit.cursor_place, hit.u64_ty, hit.span, mut grow_ops)
+    let hi2 = vec_cap_emit_read(mut g, hit.limit_place, hit.u64_ty, hit.span, mut grow_ops)
+    let cap_tmp: blood.cfg.TempId = blood.push_id(mut g.temps, hit.u64_ty)
+    grow_ops.push(blood.cfg.cfg_append_op(mut g, .Pure {
+        dst: cap_tmp, scalar: .Binary { op: .Sub }, args: [.Temp { temp: hi2 }, .Temp { temp: lo2 }], traps: false,
+    }, hit.span))
+    vec_cap_emit_grow(mut g, hit, cap_tmp, mut grow_ops)
+    let join_bb: blood.cfg.BlockId = blood.Ordinal.of(g.blocks.rows.len() + 1)
+    let grow_bb: blood.cfg.BlockId = blood.push_id(mut g.blocks, blood.cfg.Block {
+        ops: grow_ops, term: .Goto { to: join_bb }, loop_head: .None, term_span: hit.span,
+    })
+    let emitted_join: blood.cfg.BlockId = blood.push_id(mut g.blocks, blood.cfg.Block {
+        ops: [], term: .Goto { to: hit.head }, loop_head: .None, term_span: blk.term_span,
+    })
+    assert emitted_join == join_bb
+    blood.cfg.cfg_set_row(mut g.blocks, hit.pre, blood.cfg.Block {
+        ops, term: .Branch { cond: cmp, yes: grow_bb, no: join_bb }, term_span: hit.span, ..blk
+    })
+}
+
+priv fn vec_cap_lower_body(
+    env: Env, mut g: blood.cfg.Cfg, fors: Map<u32, CountedForKind>, inline_closures: Vec<bool>,
+    marked: Vec<blood.cfg.OpId>, extra_blocked: Vec<blood.LocalId>,
+) -> bool fails { blood.Unsupported } {
+    if !vec_cap_has_candidate(env, g, fors) { return false }
+    let st = vec_cap_state_new(g, marked, extra_blocked)
+    let hits: Vec<VecCapHit> = []
+    for bi in 0..g.blocks.rows.len() {
+        if st.budget == 0 { break }
+        if g.blocks.rows[bi].loop_head is .Some(for_id) && fors.get_cloned(for_id) is .Some(kind) {
+            if vec_cap_match_loop(env, g, mut st, inline_closures, bi, for_id, kind)? is .Some(hit) {
+                hits.push(hit)
+            }
+        }
+    }
+    if hits.len() == 0 { return false }
+    for hit in hits { vec_cap_apply(mut g, hit) }
+    true
+}
+
+priv fn vec_cap_marked_closures(g: blood.cfg.Cfg, marked: Vec<blood.cfg.OpId>) -> Vec<bool> {
+    let nc = g.closures.rows.len()
+    if nc == 0 || marked.len() == 0 { return [] }
+    let skip: Vec<bool> = Vec.filled(nc, false)
+    let work: Vec<u64> = []
+    for id in marked {
+        let oi = blood.Ordinal.index(id)
+        if oi < g.ops.rows.len() && g.ops.rows[oi].closure_id() is .Some(cid) {
+            let ci = blood.Ordinal.index(cid)
+            if ci < nc && !skip[ci] { skip[ci] = true; work.push(ci) }
+        }
+    }
+    while work.len() > 0 {
+        let ci = work.pop() ?? break
+        for op in g.closures.rows[ci].body.ops.rows {
+            if op.closure_id() is .Some(cid) {
+                let ni = blood.Ordinal.index(cid)
+                if ni < nc && !skip[ni] { skip[ni] = true; work.push(ni) }
+            }
+        }
+    }
+    skip
+}
+
+/// Insert a preheader `BufGrowU8` on fresh vouched `std.Vec.new()` locals filled once per turn by
+/// an exclusive, `else`-free, total, acyclic `u64`-counted `for` loop (skipping `u8`, refined `u8`,
+/// generic, and contract-clause loops).
+priv fn lower_vec_comp_cap_cfg(
+    env: Env, mut g: blood.cfg.Cfg, marked: Vec<blood.cfg.OpId>, counted_fors: Vec<CountedFor>,
+) fails { blood.Unsupported } {
+    if counted_fors.len() == 0 || env.own.node is blood.SigNode.Const { return }
+    if env.row_pkgs.len() == 0 || env.row_trusts.len() == 0 { return }
+    let fors: Map<u32, CountedForKind> = Map.new()
+    for cf in counted_fors { fors.insert(cf.expr, cf.kind) }
+    let inline_closures: Vec<bool> = [cl.inline is .Some(_) for cl in g.closures.rows]
+    let skip = vec_cap_marked_closures(g, marked)
+    let changed = vec_cap_lower_body(env, mut g, fors, inline_closures, marked, [])?
+    if g.closures.rows.len() != 0 {
+        let closures = blood.Column.take_rows(mut g.closures)
+        for ci in 0..closures.len() {
+            if ci < skip.len() && skip[ci] { continue }
+            let blocked: Vec<blood.LocalId> =
+                Vec.with_capacity(closures[ci].params.len() + closures[ci].captures.len())
+            for p in closures[ci].params { blocked.push(p) }
+            for c in closures[ci].captures { blocked.push(c) }
+            if vec_cap_lower_body(env, mut closures[ci].body, fors, inline_closures, [], blocked)? {
+                changed = true
+            }
+        }
+        g.closures = blood.Column.from_rows(move closures)
+    }
+    if !changed { return }
+    g.validate_shape()?
+    if !blood.cfg.planned_graph(g) { fail missing(blood.Site.Whole, blood.Construct.Malformed) }
+}

@@ -3735,3 +3735,219 @@ test "Session.ReadScope owns fds, survives Session.clone, invalidates on commit/
         assert scope_counts(counts).all_opens == scope_counts(counts).all_closes
     }
 }
+
+priv fn stage_checkpoint_fault(s: Session, want: DiskFault, mut cuts: Cuts) -> bool
+needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    try {
+        let staged = stage_checkpoint(s, false, .None, mut cuts)?
+        let _ = try std.sys.Fs.remove(staged.objects_tmp)
+        false
+    } catch {
+        DiskFault.Corrupt => if want == .Corrupt { true } else { fail DiskFault.Corrupt }
+        DiskFault.Superseded => if want == .Superseded { true } else { fail DiskFault.Superseded }
+        DiskFault.Unavailable => {
+            if want == .Unavailable { true } else { fail DiskFault.Unavailable }
+        }
+        err => fail err
+    }
+}
+
+test "sealed-backing compaction skips full pack read, preserves mixed pairs, and fails closed" {
+    provide { std.sim.SimDisk, SgProbeStore, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        let shared: Set<blood_core.DraftId> = []
+        let _ = shared.insert(blood_core.DraftId { index: 0 })
+        let _ = shared.insert(blood_core.DraftId { index: 1 })
+        let big_len = PART_SIZE + 64u64
+
+        // Build a sealed toolchain genesis pack with one large untouched payload and one small def.
+        initialize("/sc-seed", 11, "other", mut cuts)?
+        let seed = recover_tip("/sc-seed")?
+        let .Ok(tree) = seed.prepare_layers([
+            k2_create(0, "big", Vec.filled(big_len, 0x5au8), [])
+            k2_create(1, "small", b"small-v1".to_vec(), [])
+        ], shared, 29)? else { fail damaged() }
+        let key = blood_core.digest("blood.test.sealed-compact", b"sys")
+        std.sys.Fs.make_dir_all("/sc-sys")?
+        seed.save_genesis("/sc-sys", key, 29, tree.id().root)?
+
+        let big_id = blood_core.DefId { hi: 29, lo: 1 }
+        let small_id = blood_core.DefId { hi: 29, lo: 2 }
+        let big_blob = (seed.store.pages.definition(tree, big_id)? ?? fail damaged()).content.blob
+        let small_blob = (seed.store.pages.definition(tree, small_id)? ?? fail damaged()).content.blob
+        let small_route = route(blood_core.packed(small_id).view_of())
+        let .Some(small_bind_leaf) =
+            seed.store.pages.route_leaf_any(tree.image.bindings, small_route)?
+            else { fail damaged() }
+        let orig_pack = std.sys.Fs.read("/sc-sys/backing.pack")?
+        let bk = StdBacking.new(.Some("/sc-sys"))
+
+        // 1. Auto-compacting 8th publish on a warm sealed-backing session skips reading `big`
+        //    and reuses the cached `std_backing_index` without reopening `genesis.k2`.
+        initialize("/sc-app", 7, "main", mut cuts)?
+        let app = recover_tip("/sc-app", bk)?
+        let g = StdGenesis.open_lazy("/sc-sys", key, 29)?
+        let .Some((big_at, _)) =
+            std_index_slot(g.index, g.index.stamp.len, big_blob)? else { fail damaged() }
+        assert std_index_slot(g.index, g.index.stamp.len, small_bind_leaf)? is .Some(_)
+        let .Ok(_) = app.prepare_genesis(
+            move g, [k2_create(0, "main", b"v1".to_vec(), [.Bound(small_id)])],
+        )? else { fail damaged() }
+        app.publish(mut cuts)?
+        assert app.std_backing_index is .Some(_)
+        assert app.anchor().format == WAL_FORMAT
+        let main_id = blood_core.DefId { hi: 7, lo: 1 }
+        for step in 2u64..COMPACT_L0_LIMIT {
+            let body = Vec.filled(64u64 + step, 0x31u8)
+            let .Ok(_) = app.prepare(app.current(), [k2_update(main_id, move body)])?
+                else { fail damaged() }
+            app.publish(mut cuts)?
+            assert app.anchor().format == WAL_FORMAT
+        }
+        let .Ok(_) = app.prepare(app.current(), [k2_update(main_id, Vec.filled(2048u64, 0x39u8))])?
+            else { fail damaged() }
+        SgProbe.reset(.None)
+        provide { SgProbeFs } { app.publish(mut cuts)? }
+        let auto_probe = SgProbe.snapshot()
+        assert app.anchor().format == BASE_FORMAT + 1u64
+        assert auto_probe.pack_opens == 1u64
+        assert SgProbe.meta_opens() == 0u64
+        assert auto_probe.read_bytes < PART_SIZE
+        assert auto_probe.read_bytes < orig_pack.len()
+        let obj_st = std.sys.Fs.lstat(part_path("/sc-app", app.anchor().format, "objects"))?
+        assert obj_st.len < PART_SIZE
+
+        // Cold `stage_checkpoint` reads `genesis.k2` once and still skips reading `big`.
+        let cold = recover_tip("/sc-app", bk)?
+        assert cold.std_backing_index is .None
+        SgProbe.reset(.None)
+        let cold_staged = provide { SgProbeFs } { stage_checkpoint(cold, false, .None, mut cuts)? }
+        let cold_probe = SgProbe.snapshot()
+        std.sys.Fs.remove(cold_staged.objects_tmp)?
+        assert cold_probe.pack_opens == 1u64
+        assert SgProbe.meta_opens() == 1u64
+        assert cold_probe.read_bytes < PART_SIZE
+
+        // Full `Session.audit()` succeeds and confirms backing blobs stayed out of `objects.1`.
+        let audited = recover_tip("/sc-app", bk)?
+        audited.audit()?
+        assert !audited.store.pages.objects.contains(big_blob)
+        assert !audited.store.pages.objects.contains(small_blob)
+
+        // 2. Mixed local/sealed paired `.Definitions`/`.Bindings` page: updating `small_id`
+        //    writes a new local `definitions` leaf while leaving `small_bind_leaf` sealed.
+        let mix = recover_tip("/sc-app", bk)?
+        let .Ok(mix_tip) = mix.prepare(
+            mix.current(), [k2_update(small_id, b"small-edited".to_vec())],
+        )? else { fail damaged() }
+        mix.publish(mut cuts)?
+        let mix_pre = recover_tip("/sc-app", bk)?
+        mix_pre.audit()?
+        let .Some(mix_bind_leaf) =
+            mix_pre.store.pages.route_leaf_any(mix_tip.image.bindings, small_route)?
+            else { fail damaged() }
+        assert mix_bind_leaf == small_bind_leaf
+        assert !mix_pre.store.pages.objects.contains(small_bind_leaf)
+        let mix_compact = recover_tip("/sc-app", bk)?
+        SgProbe.reset(.None)
+        provide { SgProbeFs } { mix_compact.compact(mut cuts)? }
+        let mix_probe = SgProbe.snapshot()
+        assert mix_probe.pack_opens == 1u64
+        assert mix_probe.read_bytes < PART_SIZE
+        let mix_after = recover_tip("/sc-app", bk)?
+        mix_after.audit()?
+        assert !mix_after.store.pages.objects.contains(small_bind_leaf)
+        assert !mix_after.store.pages.objects.contains(big_blob)
+        assert !mix_after.store.pages.objects.contains(small_blob)
+
+        // 3. Non-zero root paired with zero bindings still fails `damaged: true`.
+        let empty_f = Forest.new()
+        let seen_z: Set<ScrubKey> = []
+        let zero_pair_damaged = try {
+            scrub_map(empty_f, big_blob, .Some(blood_core.ContentDigest.zero()), .Definitions, TREE_DEPTH, 0, mut seen_z)?
+            false
+        } catch {
+            Demand { damaged, .. } => damaged
+        }
+        assert zero_pair_damaged
+
+        // 4. Missing `std_backing_dir`, corrupt `backing.seal`, and mismatched `backing.pack`
+        //    header/footer (including dual header+footer tamper) fail closed in `stage_checkpoint`.
+        for miss in [Option<str>.None, .Some(""), .Some("/sc-missing")] {
+            let s_miss = recover_tip("/sc-app", StdBacking.new(miss))?
+            assert stage_checkpoint_fault(s_miss, .Unavailable, mut cuts)?
+        }
+        let orig_seal = std.sys.Fs.read("/sc-app/backing.seal")?
+        let bad_seal = orig_seal.clone()
+        bad_seal[bad_seal.len() - 1u64] = bad_seal[bad_seal.len() - 1u64] ^ 1u8
+        std.sys.Fs.write("/sc-app/backing.seal", bad_seal)?
+        let s_seal = recover_tip("/sc-app", bk)?
+        assert stage_checkpoint_fault(s_seal, .Corrupt, mut cuts)?
+        std.sys.Fs.write("/sc-app/backing.seal", orig_seal)?
+
+        let bad_hdr = orig_pack.clone()
+        bad_hdr[0u64] = bad_hdr[0u64] ^ 1u8
+        let bad_ftr = orig_pack.clone()
+        bad_ftr[bad_ftr.len() - 1u64] = bad_ftr[bad_ftr.len() - 1u64] ^ 1u8
+        let bad_both = orig_pack.clone()
+        bad_both[0u64] = bad_both[0u64] ^ 1u8
+        bad_both[bad_both.len() - 1u64] = bad_both[bad_both.len() - 1u64] ^ 1u8
+        for bad_raw in [bad_hdr, bad_ftr, bad_both] {
+            std.sys.Fs.write("/sc-sys/backing.pack", bad_raw)?
+            let s_bad = recover_tip("/sc-app", bk)?
+            assert stage_checkpoint_fault(s_bad, .Corrupt, mut cuts)?
+        }
+        std.sys.Fs.write("/sc-sys/backing.pack", orig_pack)?
+
+        // 5. Dangling links, wrong-kind sealed frames (`DefContent` in an `assets` directory),
+        //    and mismatched sealed `(definitions, bindings)` pairs all fail `Corrupt`.
+        let missing = blood_core.digest("blood.test.sealed-compact", b"absent-from-std-index")
+        for case_idx in 0u64..3u64 {
+            let ddir = "/sc-dangle-$case_idx"
+            initialize(ddir, 7, "main", mut cuts)?
+            let d = recover_tip(ddir, bk)?
+            let gd = StdGenesis.open_lazy("/sc-sys", key, 29)?
+            let .Ok(_) = d.prepare_genesis(
+                move gd, [k2_create(0, "main", b"v1".to_vec(), [.Bound(small_id)])],
+            )? else { fail damaged() }
+            d.publish(mut cuts)?
+            let cur = d.current()
+            let bad_image = if case_idx < 2u64 {
+                let target = if case_idx == 0u64 { missing } else { small_blob }
+                let bad_assets = d.store.pages.stage(
+                    blood_core.packed<Vec<Link>>([Link { slot: 0u64, address: target }]),
+                )
+                blood_core.WorkspaceImage {
+                    definitions: cur.image.definitions,
+                    bindings: cur.image.bindings,
+                    assets: bad_assets,
+                }
+            } else {
+                blood_core.WorkspaceImage {
+                    definitions: tree.image.definitions,
+                    bindings: small_bind_leaf,
+                    assets: cur.image.assets,
+                }
+            }
+            let bad_snap = blood_core.Snapshot {
+                image: bad_image,
+                indexes: cur.indexes,
+                parents: .One(cur.id()),
+            }
+            let bad_id = bad_snap.id()
+            d.store.versions.insert(bad_id, bad_snap)
+            d.store.serial += 1u64
+            store_set_tip(mut d.store, bad_snap, bad_id)
+            d.publish(mut cuts)?
+            let d_re = recover_tip(ddir, bk)?
+            assert stage_checkpoint_fault(d_re, .Corrupt, mut cuts)?
+        }
+
+        // 6. Full `Session.audit()` still detects a mid-pack bit-flip in a sealed `backing.pack`.
+        let bad_mid = orig_pack.clone()
+        bad_mid[big_at + BACKING_FRAME_PREFIX] = bad_mid[big_at + BACKING_FRAME_PREFIX] ^ 1u8
+        std.sys.Fs.write("/sc-sys/backing.pack", bad_mid)?
+        let s_mid = recover_tip("/sc-app", bk)?
+        assert audit_fault(mut s_mid, .Corrupt)?
+    }
+}
