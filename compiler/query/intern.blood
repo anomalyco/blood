@@ -646,12 +646,7 @@ priv fn intern_scratch_release(mut ix: OrdinalInterner, peak: u64) {
     vec_scratch_release(mut ix.page_out, peak)
 }
 
-priv fn intern_load_page(mut ix: OrdinalInterner, is_base: bool, at: u64, page: InternPage) needs { std.sys.Fs } fails { CacheFault } {
-    if !fits_block(page.size, page.plain) {
-        intern_scratch_release(mut ix, page.plain)
-        fail CacheFault.Damaged
-    }
-    let use_base = is_base || ix.base_path == ix.path
+priv fn intern_ensure_map(mut ix: OrdinalInterner, use_base: bool) needs { std.sys.Fs } fails { CacheFault } {
     if use_base {
         if !pack_map_is_open(ix.base_map) || ix.base_map.path != ix.base_path {
             pack_map_close(mut ix.base_map)
@@ -660,30 +655,48 @@ priv fn intern_load_page(mut ix: OrdinalInterner, is_base: bool, at: u64, page: 
             } else { PackExpect { min_len: INTERN_HEADER } }
             ix.base_map = pack_map_open(ix.base_path, base_expect)?
         }
-        try { pack_map_read_into(ix.base_map, at, page.size, mut ix.page_buf)? } catch {
-            fault => { intern_scratch_release(mut ix, page.plain); fail fault }
-        }
-    } else {
-        if !pack_map_is_open(ix.tail_map) || ix.tail_map.path != ix.path {
-            pack_map_close(mut ix.tail_map)
-            ix.tail_map = pack_map_open(ix.path, PackExpect { min_len: INTERN_HEADER })?
-        }
-        try { pack_map_read_into(ix.tail_map, at, page.size, mut ix.page_buf)? } catch {
-            fault => { intern_scratch_release(mut ix, page.plain); fail fault }
-        }
+    } else if !pack_map_is_open(ix.tail_map) || ix.tail_map.path != ix.path {
+        pack_map_close(mut ix.tail_map)
+        ix.tail_map = pack_map_open(ix.path, PackExpect { min_len: INTERN_HEADER })?
     }
-    if blood_core.digest(INTERN_PAGE_TAG, ix.page_buf.view_of()) != page.digest {
+}
+
+/// Authenticates one stored intern page against `INTERN_PAGE_TAG` and inflates it into `out` when
+/// compressed (`page.plain != 0`). Shared by `intern_load_page` and `intern_prefetch_values`.
+priv fn intern_verify_inflate_page(
+    raw: [u8],
+    page: InternPage,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut out: Vec<u8>,
+) fails { CacheFault } {
+    if blood_core.digest(INTERN_PAGE_TAG, raw) != page.digest { fail CacheFault.Damaged }
+    if page.plain != 0 {
+        zstd_decode_reused(raw, page.plain, mut scratch, mut out)?
+    }
+}
+
+priv fn intern_load_page(mut ix: OrdinalInterner, is_base: bool, at: u64, page: InternPage) needs { std.sys.Fs } fails { CacheFault } {
+    if !fits_block(page.size, page.plain) {
         intern_scratch_release(mut ix, page.plain)
         fail CacheFault.Damaged
     }
-    if page.plain != 0 {
-        try {
-            zstd_decode_reused(ix.page_buf.view_of(), page.plain, mut ix.zstd_scratch, mut ix.page_out)?
-        } catch {
-            fault => { intern_scratch_release(mut ix, page.plain); fail fault }
+    let use_base = is_base || ix.base_path == ix.path
+    intern_ensure_map(mut ix, use_base)?
+    try {
+        if use_base {
+            pack_map_read_into(ix.base_map, at, page.size, mut ix.page_buf)?
+        } else {
+            pack_map_read_into(ix.tail_map, at, page.size, mut ix.page_buf)?
         }
-        pack_scratch_release(mut ix.page_buf)
+    } catch {
+        fault => { intern_scratch_release(mut ix, page.plain); fail fault }
     }
+    try {
+        intern_verify_inflate_page(ix.page_buf.view_of(), page, mut ix.zstd_scratch, mut ix.page_out)?
+    } catch {
+        fault => { intern_scratch_release(mut ix, page.plain); fail fault }
+    }
+    if page.plain != 0 { pack_scratch_release(mut ix.page_buf) }
 }
 
 /// The in-flight ordinal suffix is append-only. Zero is an unused bucket;
@@ -1056,6 +1069,184 @@ pub fn OrdinalInterner.resolve(mut ix: OrdinalInterner, ord: u32) -> Option<Inte
         return .Some(hit)
     }
     fail CacheFault.Damaged
+}
+
+priv const INTERN_PREFETCH_PAR_MIN: u64 = 16u64
+priv const INTERN_PREFETCH_MAX_PAGES: u64 = 1_048_576u64
+
+@derive(Copy)
+priv struct InternPrefetchJob {
+    priv pidx: u32
+    priv off: u32
+}
+
+priv fn intern_decode_value_slice(
+    slab: [u8],
+    val_pages: [(u64, InternPage)],
+    base_u64: u64,
+    jobs: [InternPrefetchJob],
+    slice: WorkSlice,
+) -> Option<Vec<(u64, Vec<InternSubject>)>> {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let out_buf: Vec<u8> = []
+    let decoded: Vec<(u64, Vec<InternSubject>)> = Vec.with_capacity(slice.hi - slice.lo)
+    for i in slice.lo..slice.hi {
+        let job = jobs[i]
+        let pidx = job.pidx.to_u64()
+        let off = job.off.to_u64()
+        let (_, page) = val_pages[pidx]
+        let raw = slab[off..off + page.size]
+        if (try intern_verify_inflate_page(raw, page, mut scratch, mut out_buf)).is_err() {
+            return .None
+        }
+        let plain = if page.plain != 0 { out_buf.view_of() } else { raw }
+        let .Ok(rows) = try unpack_intern_subjects(plain, QUERY_UNPACK_LIMIT) else { return .None }
+        vec_scratch_release(mut out_buf, page.plain)
+        decoded.push((base_u64 + pidx, move rows))
+    }
+    .Some(move decoded)
+}
+
+priv fn intern_stage_prefetch_batch(
+    m: PackMap,
+    val_pages: [(u64, InternPage)],
+    jobs: [InternPrefetchJob],
+    batch_bytes: u64,
+    mut slab: std.bytes.Bytes,
+    mut page_buf: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { CacheFault } {
+    match m.backing {
+        .Mapped { rv } => {
+            if slab.len() < batch_bytes { slab.resize(batch_bytes, 0u8) }
+            else { slab.truncate(batch_bytes) }
+            for job in jobs {
+                let (at, page) = val_pages[job.pidx.to_u64()]
+                if page.size == 0u64 { continue }
+                let off = job.off.to_u64()
+                let dst: [u8] = slab.slice_mut(off, off + page.size)
+                if !rv.read_into(at, mut dst) { fail CacheFault.Damaged }
+            }
+        }
+        _ => {
+            slab.clear()
+            try {
+                for job in jobs {
+                    let (at, page) = val_pages[job.pidx.to_u64()]
+                    pack_map_read_into(m, at, page.size, mut page_buf)?
+                    slab.push_bytes(page_buf.view_of())
+                }
+            } catch {
+                fault => { pack_scratch_release(mut page_buf); fail fault }
+            }
+            pack_scratch_release(mut page_buf)
+        }
+    }
+}
+
+priv fn intern_prefetch_frame(
+    mut ix: OrdinalInterner, fi: u64, ords: [u32], skip_ord: u32, width: u64,
+) needs { std.sys.Fs } fails { CacheFault } {
+    let f_base = ix.frames[fi].base
+    let f_count = ix.frames[fi].count
+    if f_count == 0u32 { return }
+    let width_pages = page_count(f_count)
+    if width_pages < INTERN_PREFETCH_PAR_MIN || width_pages > INTERN_PREFETCH_MAX_PAGES { return }
+    let seen = std.BitSet.with_capacity(width_pages)
+    let want = std.BitSet.with_capacity(width_pages)
+    let missing_count: u64 = 0u64
+    let base_u64 = f_base.to_u64()
+    let prefix = ix.prefix
+    for ord in ords {
+        if ord == 0u32 || ord == skip_ord || ord > prefix || ord <= f_base || ord - f_base > f_count {
+            continue
+        }
+        if fi == 0u64 && intern_dense_std_subject(ix, ord) is .Some(_) { continue }
+        let pidx = (ord - f_base - 1u32).to_u64() / INTERN_ROWS
+        if seen.get(pidx) { continue }
+        let _ = seen.set(pidx)
+        if !ix.values.contains(base_u64 + pidx) {
+            let _ = want.set(pidx)
+            missing_count += 1u64
+        }
+    }
+    if missing_count < INTERN_PREFETCH_PAR_MIN { return }
+    let missing: Vec<u64> = Vec.with_capacity(missing_count)
+    for pidx in 0..width_pages {
+        if want.get(pidx) { missing.push(pidx) }
+    }
+    let use_base = fi == 0u64 || ix.base_path == ix.path
+    intern_ensure_map(mut ix, use_base)?
+    let map_len = if use_base { ix.base_map.id.len } else { ix.tail_map.id.len }
+    let slab = std.bytes.Bytes.new()
+    let jobs: Vec<InternPrefetchJob> = []
+    let cur: u64 = 0u64
+    while cur < missing.len() {
+        jobs.clear()
+        let batch_bytes: u64 = 0u64
+        while cur < missing.len() {
+            let pidx = missing[cur]
+            let (at, page) = ix.frames[fi].pages[width_pages + pidx]
+            if !fits_block(page.size, page.plain) || at > map_len || page.size > map_len - at {
+                fail CacheFault.Damaged
+            }
+            if page.size > PACK_SCRATCH_MAX {
+                if jobs.is_empty() { cur += 1u64; continue }
+                break
+            }
+            if page.size > PACK_SCRATCH_MAX - batch_bytes { break }
+            // `pidx < INTERN_PREFETCH_MAX_PAGES` and `batch_bytes <= PACK_SCRATCH_MAX` both fit `u32`.
+            jobs.push(InternPrefetchJob { pidx: pidx.to_u32(), off: batch_bytes.to_u32() })
+            batch_bytes += page.size
+            cur += 1u64
+        }
+        if jobs.len() < INTERN_PREFETCH_PAR_MIN {
+            if cur >= missing.len() { break }
+            continue
+        }
+        let all_pages = ix.frames[fi].pages.view_of()
+        let val_pages = all_pages[width_pages..all_pages.len()]
+        let jobs_view = jobs.view_of()
+        if use_base {
+            intern_stage_prefetch_batch(ix.base_map, val_pages, jobs_view, batch_bytes, mut slab, mut ix.page_buf)?
+        } else {
+            intern_stage_prefetch_batch(ix.tail_map, val_pages, jobs_view, batch_bytes, mut slab, mut ix.page_buf)?
+        }
+        let slab_view = slab.view_of()
+        let parts: Vec<Option<Vec<(u64, Vec<InternSubject>)>>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let slices = work_slices(jobs_view.len(), std.num.min<u64>(width, jobs_view.len()))
+            std.tasks.par_map(slices.view_of(), { s: WorkSlice =>
+                intern_decode_value_slice(slab_view, val_pages, base_u64, jobs_view, s)
+            })
+        }
+        for part in parts {
+            if part is .None { fail CacheFault.Damaged }
+        }
+        ix.values.reserve(jobs.len())
+        for part in move parts {
+            if move part is .Some(rows) {
+                for (number, vals) in move rows { ix.values.insert(number, move vals) }
+            }
+        }
+    }
+}
+
+/// Prefetches and decodes distinct missing value pages referenced by `ords` in parallel on
+/// `PoolTasks` for every frame with at least `INTERN_PREFETCH_PAR_MIN` pages (covering both a
+/// standalone `frames[0]` and a project tail frame behind a pinned std prefix; `0`, `skip_ord`,
+/// dense std ordinals, and small edit tail frames stay lazy in `resolve`). Stages compressed page
+/// bytes in ascending page order into a reusable slab capped at `PACK_SCRATCH_MAX` so `!Portable`
+/// `ReadView` mappings stay on the caller thread and the buffer stays below the 32 MiB Linux `mmap`
+/// threshold.
+priv fn intern_prefetch_values(
+    mut ix: OrdinalInterner, ords: [u32], skip_ord: u32,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if ix.frames.is_empty() || ords.len() < INTERN_PREFETCH_PAR_MIN { return }
+    let width = std.num.min<u64>(dag_pool_width(), LINK_OPERAND_VERIFY_WORKERS_MAX)
+    if width < 2u64 { return }
+    let nframes = ix.frames.len()
+    for fi in 0..nframes {
+        intern_prefetch_frame(mut ix, fi, ords, skip_ord, width)?
+    }
 }
 
 /// A task is `(ordinal << 4) | phase_code`. The ordinal already pins the complete subject and

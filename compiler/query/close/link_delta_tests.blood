@@ -94,7 +94,7 @@ test "link_delta: build_link_row_patch accepts body-only fields and rejects ever
     assert build_link_row_patch(dep, ld_rec(1), move bad_consts) is .None
 }
 
-test "link_delta: patch_link_inputs_bytes is byte-identical, preserves step_impure, and rejects drift" {
+test "link_delta: patch_link_inputs is byte-identical, preserves step_impure, and rejects drift" {
     let r1 = ld_rec(1)
     let r2 = ld_rec(2)
     let r3 = ld_rec(3) // unreached runtime unit: in `units`, absent from `graph`
@@ -386,6 +386,24 @@ test "link_delta: decoded LinkInputs handoff is single-use, guarded by product/l
         let got2 = read_dev_link(mut w1.reader, link_p)?
         assert blood_core.packed(got2) == want_bytes
 
+        // Poison the resident `.LinkInputs` payload with same-length garbage while keeping the
+        // recorded digest: a handoff hit must return the stored `LinkInputs` without decoding, and
+        // the next read must fail with `.LinkFrame`.
+        if !bypass && w1.reader.cache.cache_cap_bytes != 0 {
+            let saved_rows = w1.reader.wave.computed.remove(link_p) ?? fail std.NotFound {}
+            w1.reader.wave.computed.insert(link_p, [blood_core.Output {
+                facet: .LinkInputs, answer: .Ready(Vec.filled(want_bytes.len(), 0xFFu8)),
+            }])
+            w1.reader.wave.patched_link = .Some(PatchedLinkHandoff {
+                product: link_p, digest: want_digest, byte_len: want_bytes.len(), inputs: got.clone(),
+            })
+            let from_slot = read_dev_link(mut w1.reader, link_p)?
+            assert blood_core.packed(from_slot) == want_bytes
+            assert w1.reader.wave.patched_link is .None
+            assert (try read_dev_link(mut w1.reader, link_p)) is .Err(.LinkFrame)
+            w1.reader.wave.computed.insert(link_p, move saved_rows)
+        }
+
         // Length mismatch and digest mismatch drop the slot and fall back to decoding.
         w1.reader.wave.patched_link = .Some(PatchedLinkHandoff {
             product: link_p, digest: want_digest, byte_len: want_bytes.len() + 1u64, inputs: got.clone(),
@@ -417,5 +435,160 @@ test "link_delta: decoded LinkInputs handoff is single-use, guarded by product/l
         w1.release_for_emit()
         assert w1.reader.wave.patched_link is .None
         w1.close()
+    }
+}
+
+test "link_delta: collect_link_delta_dirty_tasks skips clean tasks and bails on removed or Group" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let pin = log_pin()?
+        let req = cutoff_request()
+        let cache = engine_fresh(pin, req)
+        defer cache.close()
+        let p_aff = member_product(as_id(cd_lin(11)), .Unit)
+        let p_tgt = member_product(as_id(cd_lin(12)), .Unit)
+        let p_cmp = member_product(as_id(cd_lin(13)), .Unit)
+        let p_clean = member_product(as_id(cd_lin(14)), .Unit)
+        let p_new = member_product(as_id(cd_lin(15)), .Unit)
+        let w_aff = cache.ordinals.task(p_aff)?.to_u32()
+        let w_tgt = cache.ordinals.task(p_tgt)?.to_u32()
+        let w_cmp = cache.ordinals.task(p_cmp)?.to_u32()
+        let w_clean = cache.ordinals.task(p_clean)?.to_u32()
+        let before_len = cache.ordinals.from_ord.len()
+
+        let wave = Wave { selection: true, domains: req.domains, parameters: Map.new() }
+        assert collect_link_delta_dirty_tasks(mut cache, wave)? is .None
+        wave.selection_from_parent = true
+        let _ = wave.affected.insert(p_aff)
+        let _ = wave.target_affected.insert(p_tgt)
+        wave.computed.insert(p_cmp, [])
+        wave.computed.insert(p_new, [])
+
+        let dt = collect_link_delta_dirty_tasks(mut cache, wave)? ?? fail std.NotFound {}
+        // Non-interning: `p_new` must not be appended to `from_ord`.
+        assert cache.ordinals.from_ord.len() == before_len
+        assert dt.contains(w_aff) && dt.contains(w_tgt) && dt.contains(w_cmp)
+        assert !dt.contains(w_clean) && dt.len() == 3u64
+
+        // Non-empty `removed` or any `.Group` subject falls back to `.None`.
+        let _ = wave.removed.insert(as_id(cd_lin(99)))
+        assert collect_link_delta_dirty_tasks(mut cache, wave)? is .None
+        let _ = wave.removed.remove(as_id(cd_lin(99)))
+        let grp = blood_core.Product { subject: .Group(blood_core.input_digest(b"g")), phase: .Unit }
+        let _ = wave.affected.insert(grp)
+        assert collect_link_delta_dirty_tasks(mut cache, wave)? is .None
+    }
+}
+
+test "intern_prefetch_values: matches serial resolve, skips skip_ord, and fails closed on corrupt page" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir(pack_test_tmp_root(), "blood-qintern-prefetch")?
+        defer { std.os.remove_all(dir) ?? () }
+        let pages = INTERN_PREFETCH_PAR_MIN + 4u64
+        let n = pages * INTERN_ROWS
+        let rows: Vec<InternSubject> = Vec.with_capacity(n)
+        for i in 0..n {
+            let spec = blood_core.ContentDigest {
+                a: i, b: 0x1111111111111111u64, c: 0x2222222222222222u64, d: 0x3333333333333333u64,
+            }
+            rows.push(.Specialized { subject: .Member(blood_core.DefId { hi: 1, lo: 1 }), spec })
+        }
+        let ix = OrdinalInterner { from_ord: rows.clone() }
+        flush_ordinals(mut ix, dir)?
+        let total_len = ix.flushed_len
+        let digest = ix.digest
+        ix.close()
+
+        // Request one ordinal per page in reverse order with duplicates; skip the final page via `skip_ord`.
+        let skip_ord = ((pages - 1u64) * INTERN_ROWS + 1u64).to_u32()
+        let ords: Vec<u32> = [0u32, skip_ord]
+        let k = pages - 1u64
+        while k > 0u64 {
+            k -= 1u64
+            let o = (k * INTERN_ROWS + 3u64).to_u32()
+            ords.push(o)
+            ords.push(o)
+        }
+
+        let r = qi_open_interner(dir, total_len, digest)?
+        defer r.close()
+        intern_prefetch_values(mut r, ords.view_of(), skip_ord)?
+        let par = dag_pool_width() >= 2u64
+        if par {
+            assert r.values.len() == pages - 1u64
+            assert !r.values.contains(pages - 1u64)
+        }
+        for i in 0..n {
+            assert r.resolve((i + 1u64).to_u32())? == .Some(rows[i])
+        }
+
+        // Tamper one page digest in the batch: must fail `.Damaged` without inserting partial pages.
+        if par {
+            let bad = qi_open_interner(dir, total_len, digest)?
+            defer bad.close()
+            let wp = page_count(bad.frames[0].count)
+            let (at, pg) = bad.frames[0].pages[wp + 5u64]
+            bad.frames[0].pages[wp + 5u64] = (at, InternPage {
+                digest: blood_core.input_digest(b"bad-intern-page"), ..pg
+            })
+            assert (try intern_prefetch_values(mut bad, ords.view_of(), skip_ord)) is .Err(.Damaged)
+            assert bad.values.is_empty()
+        }
+
+        // Append a second frame in a tail slot (`frames[1]`, `tail_map`) and verify prefetch covers it.
+        let tail_rows: Vec<InternSubject> = Vec.with_capacity(n)
+        for i in 0..n {
+            let spec = blood_core.ContentDigest {
+                a: i, b: 0x5555555555555555u64, c: 0x6666666666666666u64, d: 0x7777777777777777u64,
+            }
+            tail_rows.push(.Specialized { subject: .Member(blood_core.DefId { hi: 1, lo: 2 }), spec })
+        }
+        let w2 = qi_open_interner(dir, total_len, digest)?
+        for row in tail_rows { w2.from_ord.push(row) }
+        w2.close()
+        let staged = w2.staged(dir, .Some(.Main), .None, .None)?
+        let len2 = staged.flushed_len
+        let dig2 = staged.digest
+        staged.close()
+
+        let tail_ords: Vec<u32> = []
+        for p in 0..pages { tail_ords.push((n + p * INTERN_ROWS + 1u64).to_u32()) }
+        let r2 = open_ordinals(dir, .Some(.Main), len2, dig2, .None, .None)?
+        defer r2.close()
+        assert r2.frames.len() == 2u64
+        intern_prefetch_values(mut r2, tail_ords.view_of(), 0u32)?
+        if par { assert r2.values.len() == pages }
+        for i in 0..n {
+            assert r2.resolve((n + i + 1u64).to_u32())? == .Some(tail_rows[i])
+        }
+    }
+
+    // Exercise the non-mapped (`.ReadAt`) staging branch under `SimFs`.
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let dir = "/prefetch-sim"
+        std.sys.Fs.make_dir_all(dir)?
+        let pages = INTERN_PREFETCH_PAR_MIN + 2u64
+        let n = pages * INTERN_ROWS
+        let rows: Vec<InternSubject> = Vec.with_capacity(n)
+        for i in 0..n {
+            let spec = blood_core.ContentDigest {
+                a: i, b: 0x9999999999999999u64, c: 0xaaaaaaaaaaaaaaaau64, d: 0xbbbbbbbbbbbbbbbbu64,
+            }
+            rows.push(.Specialized { subject: .Member(blood_core.DefId { hi: 2, lo: 1 }), spec })
+        }
+        let ix = OrdinalInterner { from_ord: rows.clone() }
+        flush_ordinals(mut ix, dir)?
+        let total_len = ix.flushed_len
+        let digest = ix.digest
+        ix.close()
+        let ords: Vec<u32> = []
+        for p in 0..pages { ords.push((p * INTERN_ROWS + 1u64).to_u32()) }
+        let r = qi_open_interner(dir, total_len, digest)?
+        defer r.close()
+        intern_prefetch_values(mut r, ords.view_of(), 0u32)?
+        if dag_pool_width() >= 2u64 { assert r.values.len() == pages }
+        assert r.page_buf.len() == 0u64
+        for i in 0..n {
+            assert r.resolve((i + 1u64).to_u32())? == .Some(rows[i])
+        }
     }
 }
