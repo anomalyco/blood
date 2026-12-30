@@ -170,7 +170,8 @@ Every ZIP entry decode still verifies declared size and CRC-32. XML scanning is 
   document and sequential `chapterN.xhtml` names; it does not preserve existing container
   layout, styles, cover images, fonts or media.
 - Archive paths are matched exactly as ZIP names, as OCF 3.3 requires case-sensitive file names;
-  percent-decoding of rootfile, href and resource paths is performed but case folding is not.
+  percent-decoding of rootfile and manifest href paths is performed (`read_resource` takes an
+  already-decoded path), and case folding is not.
 - If `container.xml` is missing, malformed or has no usable rootfile, reading fails instead of
   scanning the archive for another `.opf` entry.
 
