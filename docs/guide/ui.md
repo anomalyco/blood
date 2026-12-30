@@ -38,7 +38,7 @@ pub fn main() -> u8 { provide { ui.WindowHost } { ui.app.run("Prefs", 320.0, 200
 ## Text fields
 
 - Simple: `v.field(key, label, value, spec, send)` (`ui.FieldSpec`; keyed by `ui.Id`). Full: `ui.TextField`, `v.text_field(key, label, f, spec, send)`, `f.apply_change(change)`.
-- Multiline: `v.editor(key, label, s, owner, spec, send)` (`SharedDocument`, `EditorSpec`), `s.apply_change`; `Scene.edit_field` calls `send` (`Scene.input` is single-line only); `Scene.{edit,mark,reconcile}_document`.
+- Multiline: `v.editor(key, label, s, owner, spec, send)` (`SharedDocument`, `EditorSpec`), `s.apply_change`; routes keys/IME/clip & `edit_field` (no 2D paint/Up/Down/hit yet); `Scene.{edit,mark,reconcile}_document`.
 
 ## Window loop and tests
 
