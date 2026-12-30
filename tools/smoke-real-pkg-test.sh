@@ -160,5 +160,180 @@ else
     cat "$tmp/e2e.out" >&2
 fi
 
+# Extract lint_output_ok() verbatim from the production script.
+lint_fn_file=$tmp/lint_output_ok.sh
+awk '/^lint_output_ok\(\)/ { on = 1 } on { print } on && /^}$/ { exit }' "$script" > "$lint_fn_file"
+[ -s "$lint_fn_file" ] || { printf 'FAIL could not extract lint_output_ok()\n' >&2; exit 1; }
+
+run_lint_ok() {
+    "$test_sh" -c '. "$1"; lint_output_ok "$2"' _ "$lint_fn_file" "$1"
+}
+
+expect_lint() {
+    label=$1 want_rc=$2 file=$tmp/in.lint
+    cat > "$file"
+    rc=0
+    run_lint_ok "$file" 2>"$tmp/err" || rc=$?
+    if { [ "$want_rc" -eq 0 ] && [ "$rc" -eq 0 ]; } || { [ "$want_rc" -ne 0 ] && [ "$rc" -ne 0 ]; }; then
+        pass=$((pass + 1))
+        printf 'ok   %s\n' "$label"
+    else
+        fail=$((fail + 1))
+        printf 'FAIL %s: rc=%s want=%s\n' "$label" "$rc" "$want_rc" >&2
+        cat "$tmp/err" >&2
+    fi
+}
+
+expect_lint "lint zero findings" 0 <<'EOF'
+ok: 0 lint findings
+EOF
+
+expect_lint "lint advice-only lines (with and without span/symbol)" 0 <<'EOF'
+cst.blood:807:1: advice lint[bool_param_flag] (toml.build_cst_validated): function `toml.build_cst_validated` takes 2 `bool` parameters | fix: group flags
+parse/value.blood:12: advice lint[needless_clone] (toml.test (case 1)): copy passed to read param
+toml.helper: advice lint[too_many_params]: takes 12 parameters
+EOF
+
+rm -f "$tmp/missing.lint"
+rc=0
+run_lint_ok "$tmp/missing.lint" 2>/dev/null || rc=$?
+if [ "$rc" -ne 0 ]; then
+    pass=$((pass + 1))
+    printf 'ok   lint missing file fails closed\n'
+else
+    fail=$((fail + 1))
+    printf 'FAIL lint missing file unexpectedly passed\n' >&2
+fi
+
+expect_lint "lint empty file fails closed" 1 <<'EOF'
+EOF
+
+expect_lint "lint blank line fails closed" 1 <<'EOF'
+
+EOF
+
+expect_lint "lint garbage fails closed" 1 <<'EOF'
+unexpected output
+EOF
+
+expect_lint "lint warning fails closed" 1 <<'EOF'
+cst.blood:1:1: warning lint[unused_local] (toml.f): unused local `x`
+EOF
+
+expect_lint "lint error fails closed" 1 <<'EOF'
+cst.blood:1:1: error check[type_mismatch] (toml.f): expected u64
+EOF
+
+expect_lint "lint warning mentioning advice fails closed" 1 <<'EOF'
+cst.blood:1:1: warning lint[unused_local] (toml.f): advice lint[bool_param_flag]: spoof
+EOF
+
+expect_lint "lint advice plus warning fails closed" 1 <<'EOF'
+cst.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools
+cst.blood:2:1: warning lint[unused_local] (toml.f): unused local `x`
+EOF
+
+expect_lint "lint advice plus trailing garbage fails closed" 1 <<'EOF'
+cst.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools
+stderr noise
+EOF
+
+expect_lint "lint ok line plus extra line fails closed" 1 <<'EOF'
+ok: 0 lint findings
+cst.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools
+EOF
+
+expect_lint "lint duplicate ok line fails closed" 1 <<'EOF'
+ok: 0 lint findings
+ok: 0 lint findings
+EOF
+
+# End-to-end lint cold/warm parity check using a stub /usr/bin/time that writes valid stats.
+ok_time=$tmp/ok-time
+cat > "$ok_time" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "--version" ]; then
+    printf 'GNU time (stub)\n'
+    exit 0
+fi
+flag=$1
+tfile=$3
+shift 3
+rc=0
+"$@" || rc=$?
+if [ "$flag" = -l ]; then
+    printf '        0.01 real         0.00 user         0.00 sys\n             1048576  maximum resident set size\n' > "$tfile"
+else
+    printf '\tElapsed (wall clock) time (h:mm:ss or m:ss): 0:00.01\n\tMaximum resident set size (kbytes): 1024\n' > "$tfile"
+fi
+exit "$rc"
+EOF
+chmod +x "$ok_time"
+
+ok_patched=$tmp/smoke-real-pkg-oktime.sh
+sed "s|/usr/bin/time|$ok_time|g" "$script" > "$ok_patched"
+
+make_lint_blood() {
+    mode=$1
+    target=$tmp/fake-blood-$mode
+    cat > "$target" <<EOF
+#!/bin/sh
+mode=$mode
+state=$tmp/lint-calls-$mode
+case "\$*" in
+    *--version*) printf 'blood 0.0.0 (stub)\n' ;;
+    *" check") printf 'ok: check\n' ;;
+    *" show --sig "*) printf 'pub fn toml.parse(s: str) -> u64\n' ;;
+    *" map --sig"*) i=0; while [ "\$i" -lt 10 ]; do printf 'pub fn f%d()\n' "\$i"; i=\$((i + 1)); done ;;
+    *" lint")
+        if [ "\$mode" = same ]; then
+            printf 'a.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools\n'
+        elif [ ! -f "\$state" ]; then
+            : > "\$state"
+            printf 'a.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools\n'
+        else
+            printf 'a.blood:2:1: advice lint[bool_param_flag] (toml.g): two bools\n'
+        fi
+        ;;
+    *" --json test") printf '{"tier":"Pure","cached":true,"executed":0,}\n' ;;
+    *" test --list .") printf 'listed=1 picked=1 skipped=0\n' ;;
+    *" test --engine vm "*) printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n' ;;
+    *" test")
+        if [ ! -f "\$state.t" ]; then
+            : > "\$state.t"
+            printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n'
+        else
+            printf 'ok listed=0 picked=1 executed=0 passed=1 failed=0 skipped=0 refused=0 cached=1\n'
+        fi
+        ;;
+esac
+EOF
+    chmod +x "$target"
+}
+
+make_lint_blood same
+rc=0
+"$test_sh" "$ok_patched" --min-passed 1 "$tmp/fake-blood-same" "$fake_pkg" > "$tmp/e2e-same.out" 2>&1 || rc=$?
+if [ "$rc" -eq 0 ] && grep -q 'smoke-real-pkg: ok' "$tmp/e2e-same.out"; then
+    pass=$((pass + 1))
+    printf 'ok   end-to-end matching advice-only cold/warm lint passes\n'
+else
+    fail=$((fail + 1))
+    printf 'FAIL end-to-end matching advice-only lint: rc=%s\n' "$rc" >&2
+    cat "$tmp/e2e-same.out" >&2
+fi
+
+make_lint_blood diff
+rc=0
+"$test_sh" "$ok_patched" --min-passed 1 "$tmp/fake-blood-diff" "$fake_pkg" > "$tmp/e2e-diff.out" 2>&1 || rc=$?
+if [ "$rc" -eq 1 ] && grep -q 'warm lint output differs from cold' "$tmp/e2e-diff.out"; then
+    pass=$((pass + 1))
+    printf 'ok   end-to-end differing warm lint output fails closed\n'
+else
+    fail=$((fail + 1))
+    printf 'FAIL end-to-end differing warm lint: rc=%s\n' "$rc" >&2
+    cat "$tmp/e2e-diff.out" >&2
+fi
+
 printf 'smoke-real-pkg-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
