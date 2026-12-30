@@ -14,7 +14,7 @@ Blood's packages. `blood pkg add csv` fetches the matching release; `blood map '
 - `epub` (early): EPUB container reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
-- `jsonschema` (early): JSON Schema Draft 2020-12 validation
+- `jsonschema`, `jsonschema.gen` (early): JSON Schema Draft 2020-12 validation and codegen
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
