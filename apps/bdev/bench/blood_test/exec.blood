@@ -1,0 +1,242 @@
+/// Monotonic bounded execution, environment scrubbing, locale selection, and fsync probe
+/// for `blood-dev bench-blood-test`.
+namespace bdev
+
+priv const TEST_BENCH_FSYNC_SAMPLES: u64 = 50u64
+priv const TEST_BENCH_FSYNC_BYTES: u64 = 4096u64
+priv const TEST_BENCH_PROBE_TIMEOUT_CAP_SEC: u64 = 30u64
+priv const TEST_BENCH_NS_PER_SEC: u64 = 1_000_000_000u64
+priv const TEST_BENCH_UTF8_CANDIDATES: [str; 4] = ["C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"]
+
+@derive(Copy, std.Eq, std.Show)
+priv struct TestBenchExec {
+    priv rc: u64,
+    priv ms: Option<f64>,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct TestBenchFsyncProbe {
+    priv samples: u64,
+    priv median_ms: f64,
+    priv p95_ms: f64,
+}
+
+priv struct TestBenchDirs {
+    priv ws: str,
+    priv db: str,
+    priv home: str,
+}
+
+priv fn test_bench_note(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bench/blood-test: $msg")
+}
+
+priv fn test_bench_probe_timeout_sec(timeout_sec: u64) -> u64 {
+    std.num.min<u64>(timeout_sec, TEST_BENCH_PROBE_TIMEOUT_CAP_SEC)
+}
+
+priv fn test_bench_elapsed_ms(t0: u64, t1: u64) -> Option<f64> {
+    if t1 < t0 { return .None }
+    .Some(io_uring_round_scaled((t1 - t0).to_f64() / 1_000_000.0, 1000.0))
+}
+
+priv fn test_bench_tool_err_to_die(err: ToolError) -> BenchDie {
+    match err {
+        .Usage { message } => bench_die(message),
+        .Runtime { message } => bench_die_code(1u8, message),
+        .Interrupted { sig } => bench_die_code(signal_exit_code(sig), "interrupted by signal"),
+    }
+}
+
+/// Runs `argv` in its own process group with monotonic wall timing, bounded timeout (`124`),
+/// and signal watching (`128 + sig`). Uses `IoChild.wait_within` (no `SIGALRM`).
+priv fn test_bench_run_bounded(
+    argv: [str], cwd: str, env: Vec<str>,
+    move stdout: std.sys.Stream, move stderr: std.sys.Stream,
+    timeout_sec: u64, watch: Option<std.sys.SignalWatcher>,
+) -> TestBenchExec needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { BenchDie } {
+    iu_check_signals(watch)?
+    let limit_ns: u64 = timeout_sec * TEST_BENCH_NS_PER_SEC
+    let spawn_options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null, stdout, stderr, own_group: true, reset_sigpipe: true,
+    }
+    let cmd: std.sys.Command = br_command(argv, cwd, .Some(env.clone()))
+    let t0: u64 = std.sys.Clock.now()
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, spawn_options)? } catch {
+        std.sys.IoError { kind, .. } => {
+            let rc: u64 = if kind is .NotFound { 127u64 } else { 126u64 }
+            return TestBenchExec { rc, ms: .None }
+        },
+    }
+    loop {
+        if (try iu_check_signals(watch)) is .Err(sig_err) {
+            std.sys.IoChild.abort(move child)
+            fail sig_err
+        }
+        let now: u64 = std.sys.Clock.now()
+        let elapsed: u64 = if now >= t0 { now - t0 } else { 0u64 }
+        if elapsed >= limit_ns {
+            std.sys.IoChild.abort(move child)
+            let t1: u64 = std.sys.Clock.now()
+            return TestBenchExec { rc: 124u64, ms: test_bench_elapsed_ms(t0, t1) }
+        }
+        let slice: u64 = std.num.min<u64>(limit_ns - elapsed, IU_POLL_SLICE_NS)
+        match try child.wait_within(slice) {
+            .Ok(.Some(ex)) => {
+                let t1: u64 = std.sys.Clock.now()
+                std.sys.IoChild.abort(move child)
+                return TestBenchExec { rc: exit_code_of(ex).to_u64(), ms: test_bench_elapsed_ms(t0, t1) }
+            },
+            .Ok(.None) => (),
+            .Err(std.sys.IoError { kind, .. }) => {
+                std.sys.IoChild.abort(move child)
+                iu_check_signals(watch)?
+                fail bench_die_code(1u8, "failed waiting on child process ($kind)")
+            },
+        }
+    }
+}
+
+/// Runs a 50-sample 4 KiB `Fs.sync(..., .Stable)` latency probe and always removes the probe file.
+priv fn test_bench_fsync_probe(work: str) -> Option<TestBenchFsyncProbe> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let path: str = std.path.join(work, "tmp/fsync-probe.bin")
+    ci_remove_tree_quiet(path)
+    let fd: std.os.Fd = match try std.sys.Fs.open(path, .CreateNew) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let payload: str = std.text.repeat("x", TEST_BENCH_FSYNC_BYTES)
+    let samples: Vec<f64> = Vec.with_capacity(TEST_BENCH_FSYNC_SAMPLES)
+    let ok: bool = for _ in 0u64..TEST_BENCH_FSYNC_SAMPLES {
+        let t0: u64 = std.sys.Clock.now()
+        let step: std.Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(fd, payload)?
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        let t1: u64 = std.sys.Clock.now()
+        if step is .Err(_) || t1 < t0 { break false }
+        samples.push((t1 - t0).to_f64() / 1_000_000.0)
+    } else { true }
+    std.sys.Fs.close_quiet(move fd)
+    ci_remove_tree_quiet(path)
+    if !ok || samples.len() != TEST_BENCH_FSYNC_SAMPLES { return .None }
+    std.perf.stats.sort_f64(mut samples)
+    let n: u64 = samples.len()
+    let med: f64 = std.perf.stats.median_sorted(samples)
+    let rank: u64 = std.f64.ceil(0.95 * n.to_f64()).to_u64()
+    let idx: u64 = if rank == 0u64 { 0u64 } else if rank > n { n - 1u64 } else { rank - 1u64 }
+    .Some(TestBenchFsyncProbe {
+        samples: n,
+        median_ms: io_uring_round_scaled(med, 1000.0),
+        p95_ms: io_uring_round_scaled(samples[idx], 1000.0),
+    })
+}
+
+priv fn test_bench_first_nonempty_env(keys: [str]) -> str needs { std.sys.Env } {
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(v) && !v.is_empty() { return v }
+    }
+    ""
+}
+
+/// Resolves a UTF-8 locale for `blood test` runs (e.g. `apps/bwc -m` tests).
+priv fn test_bench_pick_utf8_locale() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cur: str = test_bench_first_nonempty_env(["LC_ALL", "LC_CTYPE", "LANG"])
+    if !cur.is_empty() {
+        let low: str = std.text.ascii_lower_str(cur)
+        if low.contains("utf-8") || low.contains("utf8") { return cur }
+    }
+    if std.sys.which("locale", .AllowScripts).is_some() && br_cmd_out(["locale", "-a"]) is .Some(out) {
+        let lines: Vec<str> = bench_lines(out)
+        for i in 0u64..TEST_BENCH_UTF8_CANDIDATES.len() {
+            let cand: str = TEST_BENCH_UTF8_CANDIDATES[i]
+            if lines.contains(cand) { return cand }
+        }
+    }
+    "C.UTF-8"
+}
+
+/// Snapshots the inherited environment, removing all `BLOOD_*` entries unless `keep_env` is set.
+priv fn test_bench_base_env(keep_env: bool) -> Vec<str> needs { std.sys.Env } {
+    let raw: Vec<str> = bdev_inherited_env()
+    if keep_env { return raw }
+    let casing: EnvCase = host_env_case()
+    let out: Vec<str> = Vec.with_capacity(raw.len())
+    for entry in raw {
+        if !ci_clean_room_is_blood_env(entry, casing) { out.push(entry.clone()) }
+    }
+    out
+}
+
+/// Builds a child `blood` environment from `base_env`. `BLOOD_DEV_STATS` is set (with
+/// `BLOOD_DEV_CAPTURE_PID` unset) only when `dev_stats` is `.Some`; otherwise `BLOOD_DEV_STATS`
+/// is always unset, even under `--keep-env`.
+priv fn test_bench_child_env(
+    base_env: [str], std_store: Option<str>, home: str, locale: str, dev_stats: Option<str>,
+) -> Vec<str> {
+    let unsets: Vec<str> = ["CDPATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "LC_ALL"]
+    let keys: Vec<str> = ["HOME", "TMPDIR", "XDG_CACHE_HOME"]
+    let vals: Vec<str> = [home.clone(), std.path.join(home, "tmp"), std.path.join(home, ".cache")]
+    if !locale.is_empty() {
+        keys.push("LC_CTYPE"); vals.push(locale.clone())
+        keys.push("LANG"); vals.push(locale.clone())
+    }
+    if std_store is .Some(s) {
+        keys.push("BLOOD_STD_STORE"); vals.push(s.clone())
+    }
+    match dev_stats {
+        .Some(path) => {
+            unsets.push("BLOOD_DEV_CAPTURE_PID")
+            keys.push("BLOOD_DEV_STATS"); vals.push(path.clone())
+        },
+        .None => unsets.push("BLOOD_DEV_STATS"),
+    }
+    merge_env_overrides(base_env, unsets.view_of(), keys.view_of(), vals.view_of(), host_env_case())
+}
+
+priv fn test_bench_ensure_home_dirs(home: str) needs { std.sys.Fs } fails { BenchDie } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.join(home, ".cache"))?
+        std.sys.Fs.make_dir_all(std.path.join(home, "tmp"))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail bench_die("cannot create isolated HOME dirs ($kind)"),
+    }
+}
+
+/// Runs `ctx.blood_bin --db <dirs.db> <args...>` with the environment prepared before the timer starts.
+priv fn test_bench_run_blood(
+    ctx: TestBenchContext, dirs: TestBenchDirs, log: str,
+    args: [str], dev_stats: Option<str>, watch: Option<std.sys.SignalWatcher>,
+) -> TestBenchExec needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals } fails { BenchDie } {
+    test_bench_ensure_home_dirs(dirs.home)?
+    let argv: Vec<str> = Vec.with_capacity(args.len() + 3u64)
+    argv.push(ctx.blood_bin.clone())
+    argv.push("--db")
+    argv.push(dirs.db.clone())
+    for a in args { argv.push(a.clone()) }
+    let env: Vec<str> = test_bench_child_env(ctx.base_env.view_of(), ctx.std_store, dirs.home, ctx.locale, dev_stats)
+    test_bench_run_bounded(
+        argv.view_of(), dirs.ws, env,
+        .File { path: log.clone() }, .MergeStdout,
+        ctx.cfg.timeout_sec, watch,
+    )?
+}
+
+/// Runs an untimed `--self-profile` probe, routing `BLOOD_DEV_STATS` sidecars to a fresh
+/// per-probe path when `--dev-stats` is active.
+priv fn test_bench_run_profile_probe(
+    ctx: TestBenchContext, step_id: u64, dirs: TestBenchDirs, log: str,
+    args: [str], watch: Option<std.sys.SignalWatcher>,
+) -> (TestBenchExec, Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { BenchDie } {
+    let stats_opt: Option<str> = if ctx.cfg.dev_stats {
+        let p: str = std.path.join(ctx.work, "tmp/dev-stats-$step_id")
+        for suffix in ["", ".miss", ".declines", ".runner"] {
+            ci_remove_tree_quiet("${p}${suffix}")
+        }
+        .Some(p)
+    } else {
+        .None
+    }
+    let res: TestBenchExec = test_bench_run_blood(ctx, dirs, log, args, stats_opt, watch)?
+    (res, stats_opt)
+}
