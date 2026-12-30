@@ -273,20 +273,25 @@ chmod +x "$ok_time"
 ok_patched=$tmp/smoke-real-pkg-oktime.sh
 sed "s|/usr/bin/time|$ok_time|g" "$script" > "$ok_patched"
 
-make_lint_blood() {
-    mode=$1
-    target=$tmp/fake-blood-$mode
+make_fake_blood() {
+    id=$1 mode=$2 count=${3:-1}
+    json=${4:-'{"tier":"Pure","cached":true,"executed":0,}'}
+    target=$tmp/fake-blood-$id
+    jf=$tmp/fake-json-$id
+    printf '%s\n' "$json" > "$jf"
     cat > "$target" <<EOF
 #!/bin/sh
 mode=$mode
-state=$tmp/lint-calls-$mode
+state=$tmp/fake-calls-$id
 case "\$*" in
     *--version*) printf 'blood 0.0.0 (stub)\n' ;;
     *" check") printf 'ok: check\n' ;;
     *" show --sig "*) printf 'pub fn toml.parse(s: str) -> u64\n' ;;
     *" map --sig"*) i=0; while [ "\$i" -lt 10 ]; do printf 'pub fn f%d()\n' "\$i"; i=\$((i + 1)); done ;;
     *" lint")
-        if [ "\$mode" = same ]; then
+        if [ "\$mode" = ok ]; then
+            printf 'ok: 0 lint findings\n'
+        elif [ "\$mode" = same ]; then
             printf 'a.blood:1:1: advice lint[bool_param_flag] (toml.f): two bools\n'
         elif [ ! -f "\$state" ]; then
             : > "\$state"
@@ -295,15 +300,15 @@ case "\$*" in
             printf 'a.blood:2:1: advice lint[bool_param_flag] (toml.g): two bools\n'
         fi
         ;;
-    *" --json test") printf '{"tier":"Pure","cached":true,"executed":0,}\n' ;;
-    *" test --list .") printf 'listed=1 picked=1 skipped=0\n' ;;
+    *" --json test") cat "$jf" ;;
+    *" test --list .") printf 'listed=$count picked=$count skipped=0\n' ;;
     *" test --engine vm "*) printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n' ;;
     *" test")
         if [ ! -f "\$state.t" ]; then
             : > "\$state.t"
-            printf 'ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0\n'
+            printf 'ok listed=0 picked=$count executed=$count passed=$count failed=0 skipped=0 refused=0\n'
         else
-            printf 'ok listed=0 picked=1 executed=0 passed=1 failed=0 skipped=0 refused=0 cached=1\n'
+            printf 'ok listed=0 picked=$count executed=0 passed=$count failed=0 skipped=0 refused=0 cached=$count\n'
         fi
         ;;
 esac
@@ -311,7 +316,7 @@ EOF
     chmod +x "$target"
 }
 
-make_lint_blood same
+make_fake_blood same same
 rc=0
 "$test_sh" "$ok_patched" --min-passed 1 "$tmp/fake-blood-same" "$fake_pkg" > "$tmp/e2e-same.out" 2>&1 || rc=$?
 if [ "$rc" -eq 0 ] && grep -q 'smoke-real-pkg: ok' "$tmp/e2e-same.out"; then
@@ -323,7 +328,7 @@ else
     cat "$tmp/e2e-same.out" >&2
 fi
 
-make_lint_blood diff
+make_fake_blood diff diff
 rc=0
 "$test_sh" "$ok_patched" --min-passed 1 "$tmp/fake-blood-diff" "$fake_pkg" > "$tmp/e2e-diff.out" 2>&1 || rc=$?
 if [ "$rc" -eq 1 ] && grep -q 'warm lint output differs from cold' "$tmp/e2e-diff.out"; then
@@ -334,6 +339,49 @@ else
     printf 'FAIL end-to-end differing warm lint: rc=%s\n' "$rc" >&2
     cat "$tmp/e2e-diff.out" >&2
 fi
+
+# End-to-end warm --json tier gate checks (Pure and TargetPure allowed, >= 1 Pure, all cached).
+expect_tiers() {
+    label=$1 count=$2 json=$3 want_rc=$4 want_msg=$5
+    slug=tier-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '_')
+    make_fake_blood "$slug" ok "$count" "$json"
+    rc=0
+    "$test_sh" "$ok_patched" --min-passed "$count" "$tmp/fake-blood-$slug" "$fake_pkg" > "$tmp/$slug.out" 2>&1 || rc=$?
+    if [ "$rc" -eq "$want_rc" ] && grep -qF "$want_msg" "$tmp/$slug.out"; then
+        pass=$((pass + 1))
+        printf 'ok   %s\n' "$label"
+    else
+        fail=$((fail + 1))
+        printf 'FAIL %s: rc=%s want=%s msg=%s\n' "$label" "$rc" "$want_rc" "$want_msg" >&2
+        cat "$tmp/$slug.out" >&2
+    fi
+}
+
+expect_tiers "tiers all Pure passes" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"Pure","cached":true}],"executed":0,"ok":true}' \
+    0 'warm tiers: Pure=2 (cached 2/2)'
+
+expect_tiers "tiers Pure plus TargetPure passes and prints breakdown" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"TargetPure","cached":true}],"executed":0,"ok":true}' \
+    0 'warm tiers: Pure=1 TargetPure=1 (cached 2/2)'
+
+expect_tiers "tiers all TargetPure fails closed (0 Pure)" 2 \
+    '{"choices":[{"tier":"TargetPure","cached":true},{"tier":"TargetPure","cached":true}],"executed":0,"ok":true}' \
+    1 '0/2 Pure (want >= 1)'
+
+for bad in Sandboxed RunDependent HostEffectful Other; do
+    expect_tiers "tiers $bad fails closed" 2 \
+        "{\"choices\":[{\"tier\":\"Pure\",\"cached\":true},{\"tier\":\"$bad\",\"cached\":true}],\"executed\":0,\"ok\":true}" \
+        1 'only 1/2 Pure or TargetPure'
+done
+
+expect_tiers "tiers uncached TargetPure fails closed" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"TargetPure","cached":false}],"executed":0,"ok":true}' \
+    1 'only 1/2 choices cached'
+
+expect_tiers "tiers executed nonzero fails closed" 2 \
+    '{"choices":[{"tier":"Pure","cached":true},{"tier":"TargetPure","cached":true}],"executed":1,"ok":true}' \
+    1 'executed != 0'
 
 printf 'smoke-real-pkg-test: %d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

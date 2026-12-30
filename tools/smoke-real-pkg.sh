@@ -16,8 +16,9 @@
 #   lint       cold, then warm: exit 0, 0 errors/warnings (advice allowed), warm == cold
 #   test       cold: passed >= N, failed=0, refused=0
 #              warm: executed=0, cached == passed, failed=0, refused=0
-#              warm --json: every picked test is tier Pure and cached (a test that loses
-#              TestTier.Pure is never cached, so the warm loop silently pays for every test again)
+#              warm --json: every picked test is tier Pure or TargetPure (with at least one Pure)
+#              and cached (both tiers are verdict-cached, see #8992; Sandboxed, RunDependent,
+#              and HostEffectful remain rejected by this gate)
 #   test --engine vm -k TEXT
 #              the VM still executes and passes a fixed handful of tests (no cache answer)
 #
@@ -316,15 +317,18 @@ want_clean_tests
 finish
 warm_summary=$(summary_line)
 
-# test, warm, --json: the cache answers because every test is tier Pure
+# test, warm, --json: the cache answers because every test is tier Pure or TargetPure
 run 'test (warm, --json)' 1500 512 -- --json test
 [ "$rc" -eq 0 ] || want "exit $rc"
 tiers=$(grep -o '"tier":"[A-Za-z]*"' "$out" | sort | uniq -c | awk '{ sub(/"tier":/, "", $2); gsub(/"/, "", $2); printf "%s%s=%s", sep, $2, $1; sep = " " }')
 total=$(grep -o '"tier":"' "$out" | wc -l | tr -d ' ')
 pure=$(grep -o '"tier":"Pure"' "$out" | wc -l | tr -d ' ')
+target_pure=$(grep -o '"tier":"TargetPure"' "$out" | wc -l | tr -d ' ')
+cacheable=$((pure + target_pure))
 hits=$(grep -o '"cached":true' "$out" | wc -l | tr -d ' ')
 [ "$total" = "$cold_passed" ] || want "$total test choices, cold run passed $cold_passed"
-[ "$pure" = "$total" ] || want "tiers $tiers: only $pure/$total Pure"
+[ "$cacheable" -eq "$total" ] || want "tiers $tiers: only $cacheable/$total Pure or TargetPure"
+[ "$pure" -ge 1 ] || want "tiers $tiers: 0/$total Pure (want >= 1)"
 [ "$hits" = "$total" ] || want "only $hits/$total choices cached"
 grep -q '"executed":0,' "$out" || want "executed != 0"
 finish
