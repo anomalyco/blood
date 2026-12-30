@@ -66,6 +66,8 @@ enum {
 //   if HAS_EDITOR: EditorSync header (92 B) + text + placeholder + content_type + accessory_label
 //   if HAS_SHEET:  SheetSpec (16 B)
 //   if HAS_ALERT:  AlertSlot header (20 B) + title + message + confirm + cancel
+// Records after variable-length payloads are byte-aligned (unaligned for wider
+// integers/floats); C readers must decode with memcpy or byte loads, not casts.
 enum {
     BLOOD_IOS_SEAM_MAGIC   = 0x4D534942u, // "BISM" in little-endian
     BLOOD_IOS_SEAM_VERSION = 1u,
