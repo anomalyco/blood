@@ -257,9 +257,13 @@ test "clicking Add counts up" {
 - `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Ctx.dropped()`
   (and `Rec.dropped`) and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
 - Key order is `v.on_key`, then `v.on_input` (unless it returns `.Pass`; `Hotkey` skips it), then a
-  focused editable single-line `v.field` or `v.text_field`'s own typing, caret (including Up and
-  Down on macOS), delete, select-all, paste, undo, redo, and selected-text copy and cut keys, then
-  `v.key`, then Tab, Enter, Escape, and other defaults. Empty-selection copy and cut fall through
+  focused editable `v.field`, `v.text_field`, or `v.editor`'s own typing (plus `Enter` and
+  `Shift+Enter` on `v.editor`), caret (unmodified or shifted Up and Down on macOS for single-line
+  fields only; `Cmd+Up`/`Down` on macOS and `Ctrl+Home`/`End` elsewhere, with or without `Shift`,
+  for `v.editor` document edges), delete, select-all, paste, undo, redo, and selected-text copy and
+  cut keys, then `v.key`, then Tab, Enter (outside `v.editor`), Escape, and other defaults.
+  Empty-selection
+  copy and cut fall through
   to `v.key`, as do keys on `v.platform_field`. `Backspace` and `Delete` stay claimed even when the
   field is empty, so holding a key does not spill into a window-level `v.key`. Attach `v.on_key`
   right after the field to override it (for example, `.Up` and `.Down` for a picker, or
