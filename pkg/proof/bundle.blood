@@ -1,0 +1,2084 @@
+/// Sealed, tamper-evident `.bproof` v2 binary proof bundle and canonical
+/// `--show` statement printer (modeled on `object_receipt.blood` framing and
+/// `antt-core --show`).
+///
+/// Frame layout (48-byte header + body):
+///   [0..8)   magic       = "BPROOF02"
+///   [8..40)  body_digest = BLAKE3-derive-key("blood.proof.bproof.v2", body)
+///   [40..48) body_len    = u64 little-endian (must equal `bytes.len() - 48`)
+///   [48..)   body        = compact LEB128-encoded stream of shared names,
+///                          levels, expressions, and declarations (NO exported
+///                          `quot` types or `rec`s — always re-derived by the
+///                          kernel!). Each `Thm` (tag 32) stores its proof body
+///                          as a length-prefixed, scoped local DAG slice over
+///                          the preceding shared prefix so theorem bodies can be
+///                          checked in parallel on zero-copy `Arena` overlays
+///                          and discarded when `keep_proofs: false`.
+///
+/// Any truncation, trailing byte, bit flip, or splice fails closed before a
+/// single declaration is decoded; decoding always rechecks every declaration
+/// with strict prefix-bounded `ConstScope` (no forward references or cycles)
+/// and rolls back atomically on any error.
+namespace proof
+
+pub const BPROOF_MAGIC: str = "BPROOF02"
+pub const BPROOF_DOMAIN: str = "blood.proof.bproof.v2"
+pub const BPROOF_HEADER_LEN: u64 = 48u64
+pub const BPROOF_MAX_BYTES: u64 = 536_870_912u64 // 512 MiB
+
+pub fn is_bproof_bytes(bs: [u8]) -> bool {
+    if bs.len() < 8 { return false }
+    let m: [u8] = BPROOF_MAGIC
+    for i in 0u64..8u64 { if bs[i] != m[i] { return false } }
+    true
+}
+
+priv fn w_u8(mut out: Vec<u8>, v: u8) { out.push(v) }
+
+priv fn w_var(mut out: Vec<u8>, v0: u64) {
+    let v = v0
+    while v >= 0x80 {
+        out.push(((v & 0x7f) | 0x80).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+priv fn w_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    w_var(mut out, bs.len())
+    for b in bs { out.push(b) }
+}
+
+priv fn r_u8(bs: [u8], mut pos: u64) -> u8 fails { WireErr } {
+    if pos >= bs.len() { fail .BadFrame { msg: "unexpected EOF in .bproof" } }
+    let b = bs[pos]; pos += 1; b
+}
+
+priv fn r_var(bs: [u8], mut pos: u64) -> u64 fails { WireErr } {
+    let acc: u64 = 0
+    let shift: u64 = 0
+    loop () {
+        if shift > 63 { fail .BadFrame { msg: "varint overflow in .bproof" } }
+        let b = r_u8(bs, mut pos)?
+        let lo = (b & 0x7fu8).to_u64()
+        if shift == 63 && lo > 1 { fail .BadFrame { msg: "varint exceeds u64" } }
+        acc = acc | (lo << shift)
+        if (b & 0x80u8) == 0 {
+            // Reject non-canonical trailing zero byte.
+            if shift > 0 && lo == 0 { fail .BadFrame { msg: "non-canonical varint" } }
+            return acc
+        }
+        shift += 7
+    }
+}
+
+priv fn r_u32(bs: [u8], mut pos: u64) -> u32 fails { WireErr } {
+    let v = r_var(bs, mut pos)?
+    if v > 0xffff_ffffu64 { fail .BadFrame { msg: "u32 overflow in .bproof" } }
+    v.to_u32()
+}
+
+priv fn r_str(bs: [u8], mut pos: u64) -> str fails { WireErr } {
+    let ln = r_var(bs, mut pos)?
+    if ln > bs.len() - pos { fail .BadFrame { msg: "string length exceeds .bproof body" } }
+    let out = std.text.from_utf8_slice(bs[pos..(pos + ln)]) catch {
+        std.Malformed => fail .BadFrame { msg: "invalid UTF-8 in .bproof" }
+    }
+    pos += ln
+    out
+}
+
+priv struct BinEnc {
+    pub names: Map<u32, u64>,
+    pub levels: Map<u32, u64>,
+    pub exprs: Map<u32, u64>,
+    pub next_n: u64,
+    pub next_l: u64,
+    pub next_e: u64,
+    pub out: Vec<u8>,
+}
+
+priv fn BinEnc.new() -> BinEnc {
+    let be = BinEnc { names: Map.new(), levels: Map.new(), exprs: Map.new(), next_n: 1, next_l: 1, next_e: 0, out: [] }
+    be.names.insert(NAME_ANON.raw, 0)
+    be.levels.insert(LEVEL_ZERO.raw, 0)
+    be
+}
+
+// Record tags:
+//  1=NameStr, 2=NameNum, 3=LvlSucc, 4=LvlMax, 5=LvlIMax, 6=LvlParam,
+//  10=BVar, 11=Sort, 12=Const, 13=App, 14=Lam, 15=Pi, 16=Let, 17=Proj, 18=NatLit, 19=StrLit,
+//  30=Axiom, 31=Def, 32=Thm, 33=Opaque, 34=Quot, 35=Inductive.
+
+priv fn BinEnc.enc_name(mut be: BinEnc, a: Arena, n0: NameId) -> u64 {
+    if be.names.lookup(n0.raw) is .Some(i) { return i }
+    let chain: Vec<NameId> = []
+    let cur = n0
+    while !be.names.contains(cur.raw) {
+        chain.push(cur)
+        cur = match a.name_at(cur) { .Str { pre, .. } | .Num { pre, .. } => pre, .Anon => NAME_ANON }
+    }
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let n = chain[k]
+        let id = be.next_n; be.next_n += 1
+        match a.name_at(n) {
+            .Str { pre, s } => { w_u8(mut be.out, 1u8); w_var(mut be.out, be.names.lookup(pre.raw) ?? 0); w_str(mut be.out, s) }
+            .Num { pre, n: v } => { w_u8(mut be.out, 2u8); w_var(mut be.out, be.names.lookup(pre.raw) ?? 0); w_var(mut be.out, v) }
+            .Anon => ()
+        }
+        be.names.insert(n.raw, id)
+    }
+    be.names.lookup(n0.raw) ?? 0
+}
+
+priv fn BinEnc.enc_level(mut be: BinEnc, a: Arena, l0: LevelId) -> u64 {
+    if be.levels.lookup(l0.raw) is .Some(i) { return i }
+    let stack: Vec<(LevelId, bool)> = [(l0, false)]
+    while stack.len() > 0 {
+        let (l, done) = stack.pop() catch { std.NotFound => break }
+        if be.levels.contains(l.raw) { continue }
+        let nd = a.level_at(l)
+        if !done {
+            match nd {
+                .Succ { l: x } => { stack.push((l, true)); stack.push((x, false)); continue }
+                .Max { a: x, b: y } | .IMax { a: x, b: y } => { stack.push((l, true)); stack.push((y, false)); stack.push((x, false)); continue }
+                _ => ()
+            }
+        }
+        let id = be.next_l; be.next_l += 1
+        match nd {
+            .Zero => ()
+            .Succ { l: x } => { w_u8(mut be.out, 3u8); w_var(mut be.out, be.levels.lookup(x.raw) ?? 0) }
+            .Max { a: x, b: y } => { w_u8(mut be.out, 4u8); w_var(mut be.out, be.levels.lookup(x.raw) ?? 0); w_var(mut be.out, be.levels.lookup(y.raw) ?? 0) }
+            .IMax { a: x, b: y } => { w_u8(mut be.out, 5u8); w_var(mut be.out, be.levels.lookup(x.raw) ?? 0); w_var(mut be.out, be.levels.lookup(y.raw) ?? 0) }
+            .Param { name } => { let ni = be.enc_name(a, name); w_u8(mut be.out, 6u8); w_var(mut be.out, ni) }
+        }
+        be.levels.insert(l.raw, id)
+    }
+    be.levels.lookup(l0.raw) ?? 0
+}
+
+priv fn BinEnc.enc_expr(mut be: BinEnc, a: Arena, e0: ExprId) -> u64 {
+    if be.exprs.lookup(e0.raw) is .Some(i) { return i }
+    let stack: Vec<(ExprId, bool)> = [(e0, false)]
+    while stack.len() > 0 {
+        let (e, done) = stack.pop() catch { std.NotFound => break }
+        if be.exprs.contains(e.raw) { continue }
+        let nd = a.node(e)
+        if !done {
+            match nd {
+                .App { fn_e, arg } => { stack.push((e, true)); stack.push((arg, false)); stack.push((fn_e, false)); continue }
+                .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push((e, true)); stack.push((body, false)); stack.push((ty, false)); continue }
+                .Let { ty, val, body, .. } => { stack.push((e, true)); stack.push((body, false)); stack.push((val, false)); stack.push((ty, false)); continue }
+                .Proj { expr, .. } => { stack.push((e, true)); stack.push((expr, false)); continue }
+                _ => ()
+            }
+        }
+        let id = be.next_e; be.next_e += 1
+        match nd {
+            .BVar { idx } => { w_u8(mut be.out, 10u8); w_var(mut be.out, idx.to_u64()) }
+            .FVar { .. } => ()
+            .Sort { lvl } => { let li = be.enc_level(a, lvl); w_u8(mut be.out, 11u8); w_var(mut be.out, li) }
+            .Const { name, levels_off, levels_len } => {
+                let ni = be.enc_name(a, name)
+                let us: Vec<u64> = []
+                for k in 0..levels_len.to_u64() { us.push(be.enc_level(a, a.lpool_at(levels_off.to_u64() + k))) }
+                w_u8(mut be.out, 12u8); w_var(mut be.out, ni); w_var(mut be.out, us.len())
+                for u in us { w_var(mut be.out, u) }
+            }
+            .App { fn_e, arg } => {
+                w_u8(mut be.out, 13u8)
+                w_var(mut be.out, be.exprs.lookup(fn_e.raw) ?? 0)
+                w_var(mut be.out, be.exprs.lookup(arg.raw) ?? 0)
+            }
+            .Lam { name, ty, body, bi } => {
+                let ni = be.enc_name(a, name)
+                w_u8(mut be.out, 14u8); w_u8(mut be.out, bi.tag()); w_var(mut be.out, ni)
+                w_var(mut be.out, be.exprs.lookup(ty.raw) ?? 0); w_var(mut be.out, be.exprs.lookup(body.raw) ?? 0)
+            }
+            .Pi { name, ty, body, bi } => {
+                let ni = be.enc_name(a, name)
+                w_u8(mut be.out, 15u8); w_u8(mut be.out, bi.tag()); w_var(mut be.out, ni)
+                w_var(mut be.out, be.exprs.lookup(ty.raw) ?? 0); w_var(mut be.out, be.exprs.lookup(body.raw) ?? 0)
+            }
+            .Let { name, ty, val, body } => {
+                let ni = be.enc_name(a, name)
+                w_u8(mut be.out, 16u8); w_var(mut be.out, ni)
+                w_var(mut be.out, be.exprs.lookup(ty.raw) ?? 0)
+                w_var(mut be.out, be.exprs.lookup(val.raw) ?? 0)
+                w_var(mut be.out, be.exprs.lookup(body.raw) ?? 0)
+            }
+            .Proj { type_name, idx, expr } => {
+                let ni = be.enc_name(a, type_name)
+                w_u8(mut be.out, 17u8); w_var(mut be.out, ni); w_var(mut be.out, idx.to_u64())
+                w_var(mut be.out, be.exprs.lookup(expr.raw) ?? 0)
+            }
+            .NatLit { idx } => { w_u8(mut be.out, 18u8); w_str(mut be.out, a.nat_at(idx).to_str()) }
+            .StrLit { idx } => { w_u8(mut be.out, 19u8); w_str(mut be.out, a.str_at(idx)) }
+        }
+        be.exprs.insert(e.raw, id)
+    }
+    be.exprs.lookup(e0.raw) ?? 0
+}
+
+@inline
+priv fn map2_get(base: Map<u32, u64>, loc: Map<u32, u64>, k: u32) -> Option<u64> {
+    if base.lookup(k) is .Some(v) { return .Some(v) }
+    loc.lookup(k)
+}
+
+priv fn enc_scoped_name(base: BinEnc, mut loc: BinEnc, a: Arena, n0: NameId) -> u64 {
+    if map2_get(base.names, loc.names, n0.raw) is .Some(i) { return i }
+    let chain: Vec<NameId> = []
+    let cur = n0
+    while map2_get(base.names, loc.names, cur.raw) is .None {
+        chain.push(cur)
+        cur = match a.name_at(cur) { .Str { pre, .. } | .Num { pre, .. } => pre, .Anon => NAME_ANON }
+    }
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        let n = chain[k]
+        let id = loc.next_n; loc.next_n += 1
+        match a.name_at(n) {
+            .Str { pre, s } => { w_u8(mut loc.out, 1u8); w_var(mut loc.out, map2_get(base.names, loc.names, pre.raw) ?? 0); w_str(mut loc.out, s) }
+            .Num { pre, n: v } => { w_u8(mut loc.out, 2u8); w_var(mut loc.out, map2_get(base.names, loc.names, pre.raw) ?? 0); w_var(mut loc.out, v) }
+            .Anon => ()
+        }
+        loc.names.insert(n.raw, id)
+    }
+    map2_get(base.names, loc.names, n0.raw) ?? 0
+}
+
+priv fn enc_scoped_level(base: BinEnc, mut loc: BinEnc, a: Arena, l0: LevelId) -> u64 {
+    if map2_get(base.levels, loc.levels, l0.raw) is .Some(i) { return i }
+    let stack: Vec<(LevelId, bool)> = [(l0, false)]
+    while stack.len() > 0 {
+        let (l, done) = stack.pop() catch { std.NotFound => break }
+        if map2_get(base.levels, loc.levels, l.raw) is .Some(_) { continue }
+        let nd = a.level_at(l)
+        if !done {
+            match nd {
+                .Succ { l: x } => { stack.push((l, true)); stack.push((x, false)); continue }
+                .Max { a: x, b: y } | .IMax { a: x, b: y } => { stack.push((l, true)); stack.push((y, false)); stack.push((x, false)); continue }
+                _ => ()
+            }
+        }
+        let id = loc.next_l; loc.next_l += 1
+        match nd {
+            .Zero => ()
+            .Succ { l: x } => { w_u8(mut loc.out, 3u8); w_var(mut loc.out, map2_get(base.levels, loc.levels, x.raw) ?? 0) }
+            .Max { a: x, b: y } => { w_u8(mut loc.out, 4u8); w_var(mut loc.out, map2_get(base.levels, loc.levels, x.raw) ?? 0); w_var(mut loc.out, map2_get(base.levels, loc.levels, y.raw) ?? 0) }
+            .IMax { a: x, b: y } => { w_u8(mut loc.out, 5u8); w_var(mut loc.out, map2_get(base.levels, loc.levels, x.raw) ?? 0); w_var(mut loc.out, map2_get(base.levels, loc.levels, y.raw) ?? 0) }
+            .Param { name } => { let ni = enc_scoped_name(base, mut loc, a, name); w_u8(mut loc.out, 6u8); w_var(mut loc.out, ni) }
+        }
+        loc.levels.insert(l.raw, id)
+    }
+    map2_get(base.levels, loc.levels, l0.raw) ?? 0
+}
+
+/// Encode a theorem proof body referencing `base`'s shared prefix without mutating `base`.
+priv fn enc_scoped_expr(base: BinEnc, a: Arena, e0: ExprId) -> (Vec<u8>, u64) {
+    if base.exprs.lookup(e0.raw) is .Some(i) { return ([], i) }
+    let loc = BinEnc {
+        names: Map.new(), levels: Map.new(), exprs: Map.new(),
+        next_n: base.next_n, next_l: base.next_l, next_e: base.next_e, out: [],
+    }
+    let stack: Vec<(ExprId, bool)> = [(e0, false)]
+    while stack.len() > 0 {
+        let (e, done) = stack.pop() catch { std.NotFound => break }
+        if map2_get(base.exprs, loc.exprs, e.raw) is .Some(_) { continue }
+        let nd = a.node(e)
+        if !done {
+            match nd {
+                .App { fn_e, arg } => { stack.push((e, true)); stack.push((arg, false)); stack.push((fn_e, false)); continue }
+                .Lam { ty, body, .. } | .Pi { ty, body, .. } => { stack.push((e, true)); stack.push((body, false)); stack.push((ty, false)); continue }
+                .Let { ty, val, body, .. } => { stack.push((e, true)); stack.push((body, false)); stack.push((val, false)); stack.push((ty, false)); continue }
+                .Proj { expr, .. } => { stack.push((e, true)); stack.push((expr, false)); continue }
+                _ => ()
+            }
+        }
+        let id = loc.next_e; loc.next_e += 1
+        match nd {
+            .BVar { idx } => { w_u8(mut loc.out, 10u8); w_var(mut loc.out, idx.to_u64()) }
+            .FVar { .. } => ()
+            .Sort { lvl } => { let li = enc_scoped_level(base, mut loc, a, lvl); w_u8(mut loc.out, 11u8); w_var(mut loc.out, li) }
+            .Const { name, levels_off, levels_len } => {
+                let ni = enc_scoped_name(base, mut loc, a, name)
+                let us: Vec<u64> = []
+                for k in 0..levels_len.to_u64() { us.push(enc_scoped_level(base, mut loc, a, a.lpool_at(levels_off.to_u64() + k))) }
+                w_u8(mut loc.out, 12u8); w_var(mut loc.out, ni); w_var(mut loc.out, us.len())
+                for u in us { w_var(mut loc.out, u) }
+            }
+            .App { fn_e, arg } => {
+                w_u8(mut loc.out, 13u8)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, fn_e.raw) ?? 0)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, arg.raw) ?? 0)
+            }
+            .Lam { name, ty, body, bi } => {
+                let ni = enc_scoped_name(base, mut loc, a, name)
+                w_u8(mut loc.out, 14u8); w_u8(mut loc.out, bi.tag()); w_var(mut loc.out, ni)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, ty.raw) ?? 0)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, body.raw) ?? 0)
+            }
+            .Pi { name, ty, body, bi } => {
+                let ni = enc_scoped_name(base, mut loc, a, name)
+                w_u8(mut loc.out, 15u8); w_u8(mut loc.out, bi.tag()); w_var(mut loc.out, ni)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, ty.raw) ?? 0)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, body.raw) ?? 0)
+            }
+            .Let { name, ty, val, body } => {
+                let ni = enc_scoped_name(base, mut loc, a, name)
+                w_u8(mut loc.out, 16u8); w_var(mut loc.out, ni)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, ty.raw) ?? 0)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, val.raw) ?? 0)
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, body.raw) ?? 0)
+            }
+            .Proj { type_name, idx, expr } => {
+                let ni = enc_scoped_name(base, mut loc, a, type_name)
+                w_u8(mut loc.out, 17u8); w_var(mut loc.out, ni); w_var(mut loc.out, idx.to_u64())
+                w_var(mut loc.out, map2_get(base.exprs, loc.exprs, expr.raw) ?? 0)
+            }
+            .NatLit { idx } => { w_u8(mut loc.out, 18u8); w_str(mut loc.out, a.nat_at(idx).to_str()) }
+            .StrLit { idx } => { w_u8(mut loc.out, 19u8); w_str(mut loc.out, a.str_at(idx)) }
+        }
+        loc.exprs.insert(e.raw, id)
+    }
+    let root = map2_get(base.exprs, loc.exprs, e0.raw) ?? 0
+    (move loc.out, root)
+}
+
+priv fn BinEnc.enc_names(mut be: BinEnc, a: Arena, ns: [NameId]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in ns { out.push(be.enc_name(a, n)) }
+    out
+}
+
+/// Seal all checked declarations of `env` into a tamper-evident `.bproof` v2 frame.
+/// Fails closed if any theorem's proof body was discarded (`keep_proofs: false`).
+pub fn encode_bproof(env: Env) -> Vec<u8> fails { WireErr } {
+    encode_bproof_from(env, 0u64)?
+}
+
+/// Seal the suffix `start_idx..env.len()` into a modular `.bproof` v2 delta frame
+/// (replayed via `decode_bproof_into` after loading the matching prefix bundle(s)).
+/// Fails closed if `start_idx > env.len()` or any theorem in the suffix lacks a proof body.
+pub fn encode_bproof_from(env: Env, start_idx: u64) -> Vec<u8> fails { WireErr } {
+    let ct = env.consts
+    if start_idx > ct.len() {
+        fail .BadFrame { msg: "encode_bproof_from: start_idx $start_idx > env.len() ${ct.len()}" }
+    }
+    let be = BinEnc.new()
+    let seen: Set<u32> = Set.new()
+    let wrote_quot = false
+    let a = env.arena
+    for i in start_idx..ct.len() {
+        let ci = ct.entry(i)
+        if seen.contains(ci.name.raw) { continue }
+        match ci.kind {
+            .Axiom => {
+                let _ = seen.insert(ci.name.raw)
+                let ni = be.enc_name(a, ci.name); let lps = be.enc_names(a, ci.lparams.view_of()); let ti = be.enc_expr(a, ci.ty)
+                w_u8(mut be.out, 30u8); w_var(mut be.out, ni); w_var(mut be.out, lps.len())
+                for lp in lps { w_var(mut be.out, lp) }
+                w_var(mut be.out, ti)
+            }
+            .Def { value, hints } => {
+                let _ = seen.insert(ci.name.raw)
+                let ni = be.enc_name(a, ci.name); let lps = be.enc_names(a, ci.lparams.view_of())
+                let ti = be.enc_expr(a, ci.ty); let vi = be.enc_expr(a, value)
+                w_u8(mut be.out, 31u8); w_var(mut be.out, ni); w_var(mut be.out, lps.len())
+                for lp in lps { w_var(mut be.out, lp) }
+                w_var(mut be.out, ti); w_var(mut be.out, vi)
+                match hints {
+                    .Opaque => w_u8(mut be.out, 0u8)
+                    .Abbrev => w_u8(mut be.out, 1u8)
+                    .Regular { height } => { w_u8(mut be.out, 2u8); w_var(mut be.out, height.to_u64()) }
+                }
+            }
+            .Thm { value: v_opt } => {
+                let .Some(value) = v_opt else {
+                    fail .Unsupported { line: 0, msg: "cannot encode theorem `${a.format_name(ci.name)}` whose proof body was discarded (keep_proofs=false)" }
+                }
+                let _ = seen.insert(ci.name.raw)
+                let ni = be.enc_name(a, ci.name); let lps = be.enc_names(a, ci.lparams.view_of())
+                let ti = be.enc_expr(a, ci.ty)
+                let (pbytes, root_ei) = enc_scoped_expr(be, a, value)
+                w_u8(mut be.out, 32u8); w_var(mut be.out, ni); w_var(mut be.out, lps.len())
+                for lp in lps { w_var(mut be.out, lp) }
+                w_var(mut be.out, ti)
+                w_var(mut be.out, pbytes.len())
+                for pb in pbytes { be.out.push(pb) }
+                w_var(mut be.out, root_ei)
+            }
+            .Opaque { value } => {
+                let _ = seen.insert(ci.name.raw)
+                let ni = be.enc_name(a, ci.name); let lps = be.enc_names(a, ci.lparams.view_of())
+                let ti = be.enc_expr(a, ci.ty); let vi = be.enc_expr(a, value)
+                w_u8(mut be.out, 33u8); w_var(mut be.out, ni); w_var(mut be.out, lps.len())
+                for lp in lps { w_var(mut be.out, lp) }
+                w_var(mut be.out, ti); w_var(mut be.out, vi)
+            }
+            .Quot { .. } => {
+                let _ = seen.insert(ci.name.raw)
+                if !wrote_quot { wrote_quot = true; w_u8(mut be.out, 34u8) }
+            }
+            .Inductive { num_params, all, .. } => {
+                let lps = be.enc_names(a, ci.lparams.view_of())
+                let rows: Vec<(u64, u64, Vec<(u64, u64)>)> = []
+                for tn in all {
+                    let _ = seen.insert(tn.raw)
+                    let .Some(tidx) = ct.find_idx(tn) else { continue }
+                    let tci = ct.entry(tidx)
+                    let .Inductive { ctors, .. } = tci.kind else { continue }
+                    let tni = be.enc_name(a, tn); let tty = be.enc_expr(a, tci.ty)
+                    let cs: Vec<(u64, u64)> = []
+                    for cn in ctors {
+                        let _ = seen.insert(cn.raw)
+                        let .Some(cidx) = ct.find_idx(cn) else { continue }
+                        let cci = ct.entry(cidx)
+                        cs.push((be.enc_name(a, cn), be.enc_expr(a, cci.ty)))
+                    }
+                    rows.push((tni, tty, move cs))
+                }
+                w_u8(mut be.out, 35u8)
+                w_var(mut be.out, num_params.to_u64())
+                w_var(mut be.out, lps.len())
+                for lp in lps { w_var(mut be.out, lp) }
+                w_var(mut be.out, rows.len())
+                for (tni, tty, cs) in rows {
+                    w_var(mut be.out, tni); w_var(mut be.out, tty); w_var(mut be.out, cs.len())
+                    for (cni, cty) in cs { w_var(mut be.out, cni); w_var(mut be.out, cty) }
+                }
+            }
+            .Ctor { .. } | .Rec { .. } => ()
+        }
+    }
+    let body = move be.out
+    let dig = std.hash.blake3_derive_key(BPROOF_DOMAIN, body.view_of())
+    let frame: Vec<u8> = Vec.with_capacity(BPROOF_HEADER_LEN + body.len())
+    let magic: [u8] = BPROOF_MAGIC
+    for b in magic { frame.push(b) }
+    for b in dig { frame.push(b) }
+    let bl = body.len()
+    for k in 0u64..8u64 { frame.push(((bl >> (k * 8)) & 0xff).to_u8()) }
+    for b in body { frame.push(b) }
+    frame
+}
+
+@inline
+priv fn lookup_name_s(base: [NameId], loc: [NameId], i: u64, rec_no: u64) -> NameId fails { WireErr } {
+    if i < base.len() { return base[i] }
+    let j = i - base.len()
+    if j < loc.len() { return loc[j] }
+    fail .BadFrame { msg: "name index $i oob at record $rec_no" }
+}
+@inline
+priv fn lookup_level_s(base: [LevelId], loc: [LevelId], i: u64, rec_no: u64) -> LevelId fails { WireErr } {
+    if i < base.len() { return base[i] }
+    let j = i - base.len()
+    if j < loc.len() { return loc[j] }
+    fail .BadFrame { msg: "level index $i oob at record $rec_no" }
+}
+@inline
+priv fn lookup_expr_s(base: [ExprId], loc: [ExprId], i: u64, rec_no: u64) -> ExprId fails { WireErr } {
+    if i < base.len() { return base[i] }
+    let j = i - base.len()
+    if j < loc.len() { return loc[j] }
+    fail .BadFrame { msg: "expr index $i oob at record $rec_no" }
+}
+
+/// Decode one name/level/expr DAG record (tags `1..=6`, `10..=19`) into `a` (root or overlay),
+/// indexing `base_*` followed by `loc_*`. Returns `false` if `tag` is outside the DAG range.
+priv fn decode_dag_record_scoped(
+    mut a: Arena,
+    body: [u8],
+    mut pos: u64,
+    tag: u8,
+    rec_no: u64,
+    cap: u64,
+    mut budget: Budget,
+    base_names: [NameId],
+    base_levels: [LevelId],
+    base_exprs: [ExprId],
+    mut loc_names: Vec<NameId>,
+    mut loc_levels: Vec<LevelId>,
+    mut loc_exprs: Vec<ExprId>,
+) -> bool fails { WireErr } {
+    if (tag >= 1u8 && tag <= 6u8) || (tag >= 10u8 && tag <= 19u8) {
+        budget.tick() catch { e => fail kerr(rec_no, "<dag>", e) }
+    }
+    let max_e = budget.max_exprs.to_u64()
+    if (tag == 1u8 || tag == 2u8) && base_names.len() + loc_names.len() >= max_e {
+        fail kerr(rec_no, "<name>", .BudgetExceeded { what: "max_names (${budget.max_exprs})" })
+    }
+    if (tag >= 3u8 && tag <= 6u8) && (base_levels.len() + loc_levels.len() >= max_e || a.level_len() >= max_e) {
+        fail kerr(rec_no, "<level>", .BudgetExceeded { what: "max_levels (${budget.max_exprs})" })
+    }
+    if tag == 1u8 {
+        let pre = lookup_name_s(base_names, loc_names.view_of(), r_var(body, mut pos)?, rec_no)?
+        let s = r_str(body, mut pos)?
+        loc_names.push(a.name_str(pre, s))
+    } else if tag == 2u8 {
+        let pre = lookup_name_s(base_names, loc_names.view_of(), r_var(body, mut pos)?, rec_no)?
+        let v = r_var(body, mut pos)?
+        loc_names.push(a.name_num(pre, v))
+    } else if tag == 3u8 {
+        let l = lookup_level_s(base_levels, loc_levels.view_of(), r_var(body, mut pos)?, rec_no)?
+        if a.level_depth(l) >= budget.max_depth {
+            fail kerr(rec_no, "<level>", .BudgetExceeded { what: "max_level_depth (${budget.max_depth})" })
+        }
+        loc_levels.push(a.mk_succ(l))
+    } else if tag == 4u8 {
+        let x = lookup_level_s(base_levels, loc_levels.view_of(), r_var(body, mut pos)?, rec_no)?
+        let y = lookup_level_s(base_levels, loc_levels.view_of(), r_var(body, mut pos)?, rec_no)?
+        if a.level_depth(x) >= budget.max_depth || a.level_depth(y) >= budget.max_depth {
+            fail kerr(rec_no, "<level>", .BudgetExceeded { what: "max_level_depth (${budget.max_depth})" })
+        }
+        loc_levels.push(a.mk_max_raw(x, y))
+    } else if tag == 5u8 {
+        let x = lookup_level_s(base_levels, loc_levels.view_of(), r_var(body, mut pos)?, rec_no)?
+        let y = lookup_level_s(base_levels, loc_levels.view_of(), r_var(body, mut pos)?, rec_no)?
+        if a.level_depth(x) >= budget.max_depth || a.level_depth(y) >= budget.max_depth {
+            fail kerr(rec_no, "<level>", .BudgetExceeded { what: "max_level_depth (${budget.max_depth})" })
+        }
+        loc_levels.push(a.mk_imax_raw(x, y))
+    } else if tag == 6u8 {
+        let nm = lookup_name_s(base_names, loc_names.view_of(), r_var(body, mut pos)?, rec_no)?
+        loc_levels.push(a.mk_param(nm))
+    } else if tag == 10u8 {
+        let i = r_u32(body, mut pos)?
+        loc_exprs.push(a.mk_bvar(i) catch { e => fail kerr(rec_no, "<bvar>", e) })
+    } else if tag == 11u8 {
+        let l = lookup_level_s(base_levels, loc_levels.view_of(), r_var(body, mut pos)?, rec_no)?
+        loc_exprs.push(a.mk_sort(l) catch { e => fail kerr(rec_no, "<sort>", e) })
+    } else if tag == 12u8 {
+        let nm = lookup_name_s(base_names, loc_names.view_of(), r_var(body, mut pos)?, rec_no)?
+        let ln = r_var(body, mut pos)?
+        if ln > body.len() - pos { fail .BadFrame { msg: "const level count oob" } }
+        let us: Vec<LevelId> = []
+        for _ in 0..ln { us.push(lookup_level_s(base_levels, loc_levels.view_of(), r_var(body, mut pos)?, rec_no)?) }
+        loc_exprs.push(a.mk_const(nm, us.view_of()) catch { e => fail kerr(rec_no, "<const>", e) })
+    } else if tag == 13u8 {
+        let f = lookup_expr_s(base_exprs, loc_exprs.view_of(), r_var(body, mut pos)?, rec_no)?
+        let x = lookup_expr_s(base_exprs, loc_exprs.view_of(), r_var(body, mut pos)?, rec_no)?
+        loc_exprs.push(a.mk_app(f, x) catch { e => fail kerr(rec_no, "<app>", e) })
+    } else if tag == 14u8 || tag == 15u8 {
+        let bi = BinderInfo.from_tag(r_u8(body, mut pos)?) ?? fail .BadFrame { msg: "bad binderInfo tag" }
+        let nm = lookup_name_s(base_names, loc_names.view_of(), r_var(body, mut pos)?, rec_no)?
+        let ty = lookup_expr_s(base_exprs, loc_exprs.view_of(), r_var(body, mut pos)?, rec_no)?
+        let bd = lookup_expr_s(base_exprs, loc_exprs.view_of(), r_var(body, mut pos)?, rec_no)?
+        let e = if tag == 14u8 { a.mk_lam(nm, ty, bd, bi) catch { er => fail kerr(rec_no, "<lam>", er) } }
+            else { a.mk_pi(nm, ty, bd, bi) catch { er => fail kerr(rec_no, "<pi>", er) } }
+        loc_exprs.push(e)
+    } else if tag == 16u8 {
+        let nm = lookup_name_s(base_names, loc_names.view_of(), r_var(body, mut pos)?, rec_no)?
+        let ty = lookup_expr_s(base_exprs, loc_exprs.view_of(), r_var(body, mut pos)?, rec_no)?
+        let vl = lookup_expr_s(base_exprs, loc_exprs.view_of(), r_var(body, mut pos)?, rec_no)?
+        let bd = lookup_expr_s(base_exprs, loc_exprs.view_of(), r_var(body, mut pos)?, rec_no)?
+        loc_exprs.push(a.mk_let(nm, ty, vl, bd) catch { e => fail kerr(rec_no, "<let>", e) })
+    } else if tag == 17u8 {
+        let tn = lookup_name_s(base_names, loc_names.view_of(), r_var(body, mut pos)?, rec_no)?
+        let idx = r_u32(body, mut pos)?
+        let st = lookup_expr_s(base_exprs, loc_exprs.view_of(), r_var(body, mut pos)?, rec_no)?
+        loc_exprs.push(a.mk_proj(tn, idx, st) catch { e => fail kerr(rec_no, "<proj>", e) })
+    } else if tag == 18u8 {
+        let s = r_str(body, mut pos)?
+        let v = parse_nat_dec(s, rec_no, cap)?
+        loc_exprs.push(a.mk_nat_lit(v) catch { e => fail kerr(rec_no, "<nat>", e) })
+    } else if tag == 19u8 {
+        let s = r_str(body, mut pos)?
+        loc_exprs.push(a.mk_str_lit(s) catch { e => fail kerr(rec_no, "<str>", e) })
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn decode_scoped_expr(
+    mut a: Arena,
+    bytes: [u8],
+    base_names: [NameId],
+    base_levels: [LevelId],
+    base_exprs: [ExprId],
+    root_ei: Option<u64>,
+    rec_no: u64,
+    cap: u64,
+    mut budget: Budget,
+) -> ExprId fails { WireErr } {
+    let ln: Vec<NameId> = []
+    let ll: Vec<LevelId> = []
+    let le: Vec<ExprId> = []
+    let pos: u64 = 0
+    let sub_no: u64 = 0
+    while pos < bytes.len() {
+        sub_no += 1
+        let tag = r_u8(bytes, mut pos)?
+        let rn = if rec_no == 0u64 { sub_no } else { rec_no }
+        if !decode_dag_record_scoped(mut a, bytes, mut pos, tag, rn, cap, mut budget, base_names, base_levels, base_exprs, mut ln, mut ll, mut le)? {
+            fail .BadFrame { msg: "unexpected tag $tag in expr DAG at record $rn" }
+        }
+    }
+    let root = match root_ei {
+        .Some(ri) => lookup_expr_s(base_exprs, le.view_of(), ri, rec_no)?
+        .None => {
+            if le.len() == 0 { fail .BadFrame { msg: "empty expr DAG" } }
+            le[le.len() - 1]
+        }
+    }
+    if a.has_loose_bvars(root) || a.has_fvar(root) {
+        fail .BadFrame { msg: "expr DAG root is not closed" }
+    }
+    root
+}
+
+/// Encode a single closed `ExprId` (no loose `BVar`s or `FVar`s) using `.bproof`'s
+/// compact LEB128 DAG stream (tags `1..=6`, `10..=19`; root is the final expr record).
+/// Used to store replayable proof-term certificates outside `Env`.
+pub fn encode_expr_dag(env: Env, e: ExprId) -> Vec<u8> fails { KernelErr } {
+    check_closed(env.arena, NAME_ANON, e)?
+    let be = BinEnc.new()
+    let _ = be.enc_expr(env.arena, e)
+    be.out
+}
+
+/// Decode a single closed candidate `ExprId` produced by `encode_expr_dag`.
+/// Never adds a declaration to `env` (declaration tags are rejected) and rolls
+/// back temporary arena nodes on failure; callers still must check the returned
+/// term through `Env.add_thm` / `Env.add_def`.
+pub fn decode_expr_dag(mut env: Env, bytes: [u8], budget: Budget) -> ExprId fails { WireErr } {
+    if bytes.len() > BPROOF_MAX_BYTES { fail .BadFrame { msg: "expr DAG exceeds BPROOF_MAX_BYTES" } }
+    let mark = arena_save(env.arena)
+    let cap = if budget.max_nat_bits > MAX_NAT_BITS_HARD { MAX_NAT_BITS_HARD } else { budget.max_nat_bits }
+    let db = budget
+    let bn: [NameId; 1] = [NAME_ANON]
+    let bl: [LevelId; 1] = [LEVEL_ZERO]
+    let res = try decode_scoped_expr(mut env.arena, bytes, bn, bl, [], .None, 0u64, cap, mut db)
+    match res {
+        .Ok(r) => r
+        .Err(e) => { arena_rollback(mut env.arena, mark); fail e }
+    }
+}
+
+/// Options controlling `.bproof` v2 decoding.
+@derive(Copy, Eq, Show)
+pub struct BproofOptions {
+    /// Retain checked theorem proof bodies in `env` (required for `encode_bproof` /
+    /// `export_ndjson`). When `false`, each theorem body is checked in a scratch
+    /// overlay and immediately discarded to keep persistent arena size small.
+    pub keep_proofs: bool = true,
+}
+
+priv struct PendingThm {
+    pub const_idx: u64,
+    pub rec_idx: u64,
+    pub rec_no: u64,
+    pub scope: ConstScope,
+    pub body_off: u64,
+    pub body_len: u64,
+    pub root_ei: u64,
+    pub shared_n: u64,
+    pub shared_l: u64,
+    pub shared_e: u64,
+    pub ty_ed: [u8; 32],
+    pub ty_steps: u64,
+    pub ty_unfolded: Vec<u32>,
+    pub ty_nat: bool,
+    pub ty_unpinned: bool,
+}
+
+priv struct ThmWorkerOk {
+    pub val_ed: [u8; 32],
+    pub direct_consts: Vec<u32>,
+    pub unfolded: Vec<u32>,
+    pub used_nat_reduce: bool,
+    pub used_unpinned_nat: bool,
+    pub steps: u64,
+}
+
+priv fn check_thm_worker(
+    base_store: view ArenaStore,
+    wk: WellKnown,
+    ct: ConstTable,
+    pbytes: [u8],
+    shared_names: [NameId],
+    shared_levels: [LevelId],
+    shared_exprs: [ExprId],
+    name: NameId,
+    lparams: [NameId],
+    ty: ExprId,
+    scope: ConstScope,
+    root_ei: Option<u64>,
+    rec_no: u64,
+    rem_steps: u64,
+    max_depth: u32,
+    max_exprs: u32,
+    max_nat_bits: u64,
+    check_ty_too: bool,
+) -> ThmWorkerOk fails { WireErr } {
+    if pbytes.len() > BPROOF_MAX_BYTES { fail .BadFrame { msg: "expr DAG exceeds BPROOF_MAX_BYTES" } }
+    let ov = arena_overlay(base_store, wk, max_exprs)
+    let wb = Budget { max_steps: rem_steps, max_depth, max_exprs, max_nat_bits }
+    let cap = if max_nat_bits > MAX_NAT_BITS_HARD { MAX_NAT_BITS_HARD } else { max_nat_bits }
+    // Bounds-check `name`, `lparams`, and `ty` strictly against the immutable
+    // `base_store` BEFORE `decode_scoped_expr` allocates overlay IDs; otherwise a
+    // caller-supplied `ty` at `base_exprs + k` could alias a proof-local node in
+    // `ov` and a different node later decoded into `env.arena` at commit time.
+    let base_names = base_store.names.len()
+    let base_exprs = base_store.exprs.len()
+    if name.raw.to_u64() >= base_names {
+        fail kerr(rec_no, "<invalid-name:${name.raw}>", .InvalidId { what: "name id ${name.raw} oob (base $base_names)" })
+    }
+    let dn = ov.format_name(name)
+    if name == NAME_ANON {
+        fail kerr(rec_no, dn, .InvalidId { what: "anonymous declaration name" })
+    }
+    for lp in lparams {
+        if lp.raw.to_u64() >= base_names {
+            fail kerr(rec_no, dn, .InvalidId { what: "lparam name id ${lp.raw} oob (base $base_names)" })
+        }
+    }
+    check_dup_lparams(ov, name, lparams) catch { e => fail kerr(rec_no, dn, e) }
+    if ty.raw.to_u64() >= base_exprs {
+        fail kerr(rec_no, dn, .InvalidId { what: "thm type expr id ${ty.raw} oob (base $base_exprs)" })
+    }
+    check_closed(ov, name, ty) catch { e => fail kerr(rec_no, dn, e) }
+    let value = decode_scoped_expr(mut ov, pbytes, shared_names, shared_levels, shared_exprs, root_ei, rec_no, cap, mut wb)?
+    check_closed(ov, name, value) catch { e => fail kerr(rec_no, dn, e) }
+    let lps: Vec<NameId> = [x for x in lparams]
+    let tc = checker_new_scoped(move lps, .All, scope)
+    if check_ty_too {
+        let sort = tc.check(ct, mut ov, mut wb, ty) catch { e => fail kerr(rec_no, dn, e) }
+        let _ = tc.ensure_sort(ct, mut ov, mut wb, sort, dn) catch { e => fail kerr(rec_no, dn, e) }
+        let is_p = tc.is_prop(ct, mut ov, mut wb, ty) catch { e => fail kerr(rec_no, dn, e) }
+        if !is_p { fail kerr(rec_no, dn.clone(), .ExpectedProp { decl: dn }) }
+    }
+    let val_ty = tc.check(ct, mut ov, mut wb, value) catch { e => fail kerr(rec_no, dn, e) }
+    let eq_ok = tc.is_def_eq(ct, mut ov, mut wb, val_ty, ty) catch { e => fail kerr(rec_no, dn, e) }
+    if !eq_ok {
+        fail kerr(rec_no, dn, .TypeMismatch { ctx: "thm `$dn` proof type does not match statement" })
+    }
+    let seen_e: Set<u32> = Set.new()
+    let used: Set<u32> = Set.new()
+    ov.collect_consts(value, mut seen_e, mut used)
+    let direct_consts: Vec<u32> = Vec.with_capacity(used.len())
+    for cid in used.items_view() {
+        // Defense in depth: every constant in a checked proof body must strictly precede `scope.max_idx`.
+        let .Some(ci_idx) = ct.find_idx(NameId { raw: cid }) else {
+            fail kerr(rec_no, dn, .UnknownConst { name: ov.format_name(NameId { raw: cid }) })
+        }
+        if ci_idx >= scope.max_idx {
+            fail kerr(rec_no, dn, .UnknownConst { name: ov.format_name(NameId { raw: cid }) })
+        }
+        direct_consts.push(cid)
+    }
+    let val_ed = expr_digest_scoped(ct, ov, value, scope.max_idx)
+    let unfolded: Vec<u32> = [x for x in tc.unfolded.items_view()]
+    ThmWorkerOk {
+        val_ed, direct_consts: move direct_consts, unfolded: move unfolded,
+        used_nat_reduce: tc.used_nat_reduce, used_unpinned_nat: tc.used_unpinned_nat,
+        steps: wb.steps,
+    }
+}
+
+priv fn collect_deps_from_ty_and_ids(ct: ConstTable, a: Arena, ty: ExprId, extra_cids: [u32]) -> (Vec<NameId>, bool) {
+    let seen_e: Set<u32> = Set.new()
+    let used: Set<u32> = Set.new()
+    a.collect_consts(ty, mut seen_e, mut used)
+    let ax_set: Set<u32> = Set.new()
+    let unpinned = false
+    for cid in used.items_view() {
+        if ct.find_idx(NameId { raw: cid }) is .Some(i) {
+            if ct.entries[i].used_unpinned_nat { unpinned = true }
+            for ax in ct.entries[i].axioms { let _ = ax_set.insert(ax.raw) }
+        }
+    }
+    for cid in extra_cids {
+        if ct.find_idx(NameId { raw: cid }) is .Some(i) {
+            if ct.entries[i].used_unpinned_nat { unpinned = true }
+            for ax in ct.entries[i].axioms { let _ = ax_set.insert(ax.raw) }
+        }
+    }
+    let out: Vec<NameId> = [NameId { raw: id } for id in ax_set.items_view()]
+    out.sort_by(|x, y| std.Ord.cmp(x.raw, y.raw))
+    (move out, unpinned)
+}
+
+priv fn placeholder_receipt(name: NameId, td: [u8; 32]) -> Receipt {
+    Receipt {
+        name, type_digest: td, full_digest: [0u8; 32], axioms: [], unfolded: [],
+        used_nat_reduce: false, used_unpinned_nat: false, steps: 0u64, cache_key: [0u8; 32],
+    }
+}
+
+priv fn check_and_reserve_thm_ty(
+    mut env: Env,
+    name: NameId,
+    move lparams: Vec<NameId>,
+    ty: ExprId,
+    mut budget: Budget,
+) -> (u64, u64, ConstScope, [u8; 32], u64, Vec<u32>, bool, bool) fails { KernelErr } {
+    check_fresh_name(env.consts, env.arena, name)?
+    check_dup_lparams(env.arena, name, lparams.view_of())?
+    check_closed(env.arena, name, ty)?
+    let scope = ct_scope_snap(env.consts)
+    let s0 = budget.steps
+    let dname = env.arena.format_name(name)
+    let mark = arena_save(env.arena)
+    let tc = Checker.new(lparams.clone(), .All)
+    let chk: Result<(), KernelErr> = try {
+        let sort = tc.check(env.consts, mut env.arena, mut budget, ty)?
+        let _ = tc.ensure_sort(env.consts, mut env.arena, mut budget, sort, dname)?
+        if !tc.is_prop(env.consts, mut env.arena, mut budget, ty)? {
+            fail .ExpectedProp { decl: dname }
+        }
+    }
+    arena_rollback(mut env.arena, mark)
+    if chk is .Err(e) { fail e }
+    let ty_ed = env.consts.expr_digest(env.arena, ty)
+    let td = compute_decl_digest(env.arena, 3u8, name, lparams.view_of(), ty_ed, .None)
+    let const_idx = env.consts.len()
+    let rec_idx = env.receipts.len()
+    let (_, ty_dep_uup) = collect_transitive_deps(env.consts, env.arena, [ty], .None)
+    let ty_uup = tc.used_unpinned_nat || ty_dep_uup
+    ct_push_raw(mut env.consts, ConstInfo {
+        name, lparams: move lparams, ty, kind: .Thm { value: .None },
+        type_digest: td, full_digest: [0u8; 32], axioms: [],
+        used_unpinned_nat: ty_uup,
+    })
+    env.receipts.push(placeholder_receipt(name, td))
+    let unf: Vec<u32> = [x for x in tc.unfolded.items_view()]
+    (const_idx, rec_idx, scope, ty_ed, budget.steps - s0, move unf, tc.used_nat_reduce, ty_uup)
+}
+
+/// Mint a fresh non-zero process-unique batch nonce without requiring any capability.
+priv fn fresh_batch_id() -> u64 {
+    let id = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+/// View-free representation of a root `Env` so sealed batch handles can be shared
+/// across caller-managed worker threads (such as `std.tasks.par_map_dynamic`) without
+/// exposing a half-reserved `Env` or carrying `Arena.base: Option<view ArenaStore>`.
+priv struct FrozenEnv {
+    pub store: ArenaStore,
+    pub max_exprs: u32,
+    pub wk: WellKnown,
+    pub consts: ConstTable,
+    pub receipts: Vec<Receipt>,
+    pub marks: Vec<EnvMark>,
+    pub next_mark_id: u64,
+}
+
+priv fn freeze_env(move env: Env) -> FrozenEnv {
+    let Env { arena, consts, receipts, marks, next_mark_id } = move env
+    let Arena { store, max_exprs, wk, .. } = move arena
+    FrozenEnv { store, max_exprs, wk, consts, receipts, marks, next_mark_id }
+}
+
+priv fn thaw_env(move fe: FrozenEnv) -> Env {
+    let FrozenEnv { store, max_exprs, wk, consts, receipts, marks, next_mark_id } = move fe
+    let arena = Arena {
+        base: .None,
+        base_names: 0u64, base_levels: 0u64, base_lpool: 0u64,
+        base_exprs: 0u64, base_nats: 0u64, base_strs: 0u64,
+        store, max_exprs, wk,
+    }
+    Env { arena, consts, receipts, marks, next_mark_id }
+}
+
+/// Roll `env` back to `mark`. If rollback ever failed (unreachable for a batch-owned
+/// `Env` whose `mark` was just saved), discard `env` and return an empty `Env` so an
+/// unverified placeholder theorem can never escape the sealed LCF boundary.
+priv fn rollback_or_empty(move env: Env, mark: EnvMark, move err: WireErr) -> (Env, WireErr) {
+    match (try env.rollback_to(mark)) {
+        .Ok(()) => (move env, move err)
+        .Err(re) => (Env.new(0u32), kerr(0u64, "<rollback>", re))
+    }
+}
+
+/// Sealed, unforgeable outcome of checking one theorem item in a [[BproofBatch]],
+/// [[ThmIndepBatch]], or [[ThmChainBatch]].
+///
+/// Bound to a single batch nonce and item index; cannot be constructed, mutated,
+/// or cloned outside `pkg/proof`. Outcomes may be submitted in any order; commits
+/// and error reporting always follow strict declaration order.
+pub struct ThmOutcome {
+    priv batch_id: u64,
+    priv index: u64,
+    priv res: Result<ThmWorkerOk, WireErr>,
+}
+
+/// Validate a permutation of `ThmOutcome`s against `(batch_id, 0..n)` and place
+/// them in strict declaration order `0..n`. Rejects wrong-batch, out-of-range,
+/// duplicate, missing, or wrong-length submissions.
+priv fn unpack_outcomes(
+    batch_id: u64,
+    n: u64,
+    move outcomes: Vec<ThmOutcome>,
+) -> Vec<Result<ThmWorkerOk, WireErr>> fails { WireErr } {
+    if outcomes.len() != n {
+        fail .BadFrame { msg: "batch outcome count mismatch (expected $n, got ${outcomes.len()})" }
+    }
+    let by_idx: Vec<Option<Result<ThmWorkerOk, WireErr>>> = Vec.with_capacity(n)
+    for _ in 0..n { by_idx.push(.None) }
+    for item in move outcomes {
+        let ThmOutcome { batch_id: bid, index, res } = move item
+        if bid != batch_id {
+            fail .BadFrame { msg: "foreign or stale ThmOutcome (batch mismatch)" }
+        }
+        if index >= n {
+            fail .BadFrame { msg: "ThmOutcome index $index out of range (len $n)" }
+        }
+        if by_idx[index] is .Some(_) {
+            fail .BadFrame { msg: "duplicate ThmOutcome for index $index" }
+        }
+        by_idx[index] = .Some(move res)
+    }
+    let out: Vec<Result<ThmWorkerOk, WireErr>> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    for slot in move by_idx {
+        let .Some(res) = move slot else {
+            fail .BadFrame { msg: "missing ThmOutcome for index $k" }
+        }
+        out.push(move res)
+        k += 1u64
+    }
+    out
+}
+
+/// Longest-body-first scheduling order to avoid tail stragglers when callers run
+/// `check_item` across workers; ties break by ascending index.
+priv fn pending_schedule_order(pending: [PendingThm]) -> Vec<u64> {
+    let n = pending.len()
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by(|x, y| {
+        let c = std.Ord.cmp(pending[y].body_len, pending[x].body_len)
+        if c is .Equal { std.Ord.cmp(x, y) } else { c }
+    })
+    order
+}
+
+priv fn check_bproof_pending_item(
+    bs: view ArenaStore,
+    wk: WellKnown,
+    ct: ConstTable,
+    body: [u8],
+    names: [NameId],
+    levels: [LevelId],
+    exprs: [ExprId],
+    pt: PendingThm,
+    budget: Budget,
+) -> Result<ThmWorkerOk, WireErr> {
+    let rem_steps = if budget.steps >= budget.max_steps { 0u64 } else { budget.max_steps - budget.steps }
+    let ci = ct.entry(pt.const_idx)
+    let slice = body[pt.body_off..(pt.body_off + pt.body_len)]
+    try check_thm_worker(
+        bs, wk, ct, slice,
+        names[0..pt.shared_n], levels[0..pt.shared_l], exprs[0..pt.shared_e],
+        ci.name, ci.lparams.view_of(), ci.ty, pt.scope, .Some(pt.root_ei),
+        pt.rec_no, rem_steps, budget.max_depth, budget.max_exprs, budget.max_nat_bits, false,
+    )
+}
+
+priv fn commit_pending_thms(
+    mut env: Env,
+    body: [u8],
+    names: [NameId],
+    levels: [LevelId],
+    exprs: [ExprId],
+    batch_start: u64,
+    mut pending: Vec<PendingThm>,
+    mut rec_of_const: Map<u64, u64>,
+    move ordered: Vec<Result<ThmWorkerOk, WireErr>>,
+    keep_proofs: bool,
+    mut budget: Budget,
+    mut rep: ImportReport,
+) fails { WireErr } {
+    let n = pending.len()
+    if n == 0u64 { return }
+    let max_depth = budget.max_depth
+    let max_exprs = budget.max_exprs
+    let max_nat_bits = budget.max_nat_bits
+    // Validate & charge steps in exact declaration order (deterministic regardless of thread count).
+    let oks: Vec<ThmWorkerOk> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    for res in move ordered {
+        let pt = pending[k]
+        let ok = match move res { .Ok(v) => v, .Err(e) => fail e }
+        if budget.steps > budget.max_steps || ok.steps > budget.max_steps - budget.steps {
+            let dn = env.arena.format_name(env.consts.entries[pt.const_idx].name)
+            fail kerr(pt.rec_no, dn, .BudgetExceeded { what: "max_steps (${budget.max_steps})" })
+        }
+        budget.steps += ok.steps
+        oks.push(move ok)
+        k += 1u64
+    }
+    // Forward-propagate transitive axioms, finalize full_digest, and mint Receipts in declaration order.
+    let p_at: u64 = 0u64
+    let end_idx = env.consts.len()
+    for ci in batch_start..end_idx {
+        if p_at < n && pending[p_at].const_idx == ci {
+            let pt = pending[p_at]
+            let ok = oks[p_at]
+            let nm = env.consts.entries[ci].name
+            let ty = env.consts.entries[ci].ty
+            let td = env.consts.entries[ci].type_digest
+            let lps = env.consts.entries[ci].lparams.clone()
+            let (axs, dep_uup) = collect_deps_from_ty_and_ids(env.consts, env.arena, ty, ok.direct_consts.view_of())
+            let fd = compute_decl_digest(env.arena, 3u8, nm, lps.view_of(), pt.ty_ed, .Some(ok.val_ed))
+            let unf: Set<u32> = Set.new()
+            for u in pt.ty_unfolded { let _ = unf.insert(u) }
+            for u in ok.unfolded { let _ = unf.insert(u) }
+            let unr = pt.ty_nat || ok.used_nat_reduce
+            let uup = pt.ty_unpinned || ok.used_unpinned_nat || dep_uup
+            if unr { rep.used_nat_reduce = true }
+            if uup { rep.used_unpinned_nat = true }
+            let rec = mint_receipt(env.consts, env.arena, nm, td, fd, axs.view_of(), unf, unr, uup, pt.ty_steps + ok.steps)
+            env.consts.entries[ci].full_digest = fd
+            env.consts.entries[ci].axioms = move axs
+            env.consts.entries[ci].used_unpinned_nat = uup
+            env.receipts[pt.rec_idx] = move rec
+            p_at += 1u64
+        } else {
+            let nm = env.consts.entries[ci].name
+            let ty = env.consts.entries[ci].ty
+            let kind_c = env.consts.entries[ci].kind.clone()
+            match kind_c {
+                .Def { value, .. } | .Opaque { value } => {
+                    let (new_axs, dep_uup) = collect_transitive_deps(env.consts, env.arena, [ty, value], .None)
+                    let new_uup = env.consts.entries[ci].used_unpinned_nat || dep_uup
+                    if new_uup { rep.used_unpinned_nat = true }
+                    if new_axs != env.consts.entries[ci].axioms || new_uup != env.consts.entries[ci].used_unpinned_nat {
+                        let td = env.consts.entries[ci].type_digest
+                        let fd = env.consts.entries[ci].full_digest
+                        if rec_of_const.lookup(ci) is .Some(ri) {
+                            let old = env.receipts[ri].clone()
+                            let unf: Set<u32> = Set.new()
+                            for u in old.unfolded { let _ = unf.insert(u.raw) }
+                            env.receipts[ri] = mint_receipt(env.consts, env.arena, nm, td, fd, new_axs.view_of(), unf, old.used_nat_reduce, new_uup, old.steps)
+                        }
+                        env.consts.entries[ci].axioms = move new_axs
+                        env.consts.entries[ci].used_unpinned_nat = new_uup
+                    }
+                }
+                .Inductive { all, .. } => {
+                    if all.len() > 0 && all[0] == nm {
+                        let es: Vec<ExprId> = []
+                        let members: Vec<u64> = []
+                        for tn in all {
+                            if env.consts.find_idx(tn) is .Some(ti) {
+                                members.push(ti)
+                                es.push(env.consts.entries[ti].ty)
+                                if env.consts.entries[ti].kind is .Inductive { ctors, .. } {
+                                    for cn in ctors {
+                                        if env.consts.find_idx(cn) is .Some(cidx) {
+                                            members.push(cidx)
+                                            es.push(env.consts.entries[cidx].ty)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let (baxs, dep_uup) = collect_transitive_deps(env.consts, env.arena, es.view_of(), .None)
+                        let buup = dep_uup
+                        for mi in members { if env.consts.entries[mi].used_unpinned_nat { buup = true } }
+                        if buup { rep.used_unpinned_nat = true }
+                        for mi in members {
+                            env.consts.entries[mi].axioms = baxs.clone()
+                            env.consts.entries[mi].used_unpinned_nat = buup
+                        }
+                    }
+                }
+                .Rec { all, rules, .. } => {
+                    let es: Vec<ExprId> = [ty]
+                    for rl in rules { es.push(rl.rhs) }
+                    let (raxs, dep_uup) = collect_transitive_deps(env.consts, env.arena, es.view_of(), .None)
+                    let ruup = env.consts.entries[ci].used_unpinned_nat || dep_uup
+                    let ax_set: Set<u32> = Set.new()
+                    for ax in raxs { let _ = ax_set.insert(ax.raw) }
+                    if all.len() > 0 {
+                        if env.consts.find_idx(all[0]) is .Some(ti) {
+                            if env.consts.entries[ti].used_unpinned_nat { ruup = true }
+                            for ax in env.consts.entries[ti].axioms { let _ = ax_set.insert(ax.raw) }
+                        }
+                    }
+                    if ruup { rep.used_unpinned_nat = true }
+                    let merged: Vec<NameId> = [NameId { raw: id } for id in ax_set.items_view()]
+                    merged.sort_by(|x, y| std.Ord.cmp(x.raw, y.raw))
+                    env.consts.entries[ci].axioms = move merged
+                    env.consts.entries[ci].used_unpinned_nat = ruup
+                }
+                .Axiom | .Thm { .. } | .Ctor { .. } | .Quot { .. } => ()
+            }
+        }
+    }
+    if keep_proofs {
+        let cap = if max_nat_bits > MAX_NAT_BITS_HARD { MAX_NAT_BITS_HARD } else { max_nat_bits }
+        for pi in 0..n {
+            let pt = pending[pi]
+            let slice = body[pt.body_off..(pt.body_off + pt.body_len)]
+            // Decode ticks were already charged once in the worker; keep depth/expr/nat caps enforced.
+            let db = Budget { max_steps: std.u64.MAX, max_depth, max_exprs, max_nat_bits }
+            let v = decode_scoped_expr(
+                mut env.arena, slice,
+                names[0..pt.shared_n], levels[0..pt.shared_l], exprs[0..pt.shared_e],
+                .Some(pt.root_ei), pt.rec_no, cap, mut db,
+            )?
+            env.consts.entries[pt.const_idx].kind = .Thm { value: .Some(v) }
+        }
+    }
+    pending.clear()
+    rec_of_const = Map.new()
+}
+
+priv fn bproof_verify_frame(bytes: [u8]) fails { WireErr } {
+    if bytes.len() < BPROOF_HEADER_LEN { fail .BadFrame { msg: ".bproof shorter than 48-byte header" } }
+    if bytes.len() > BPROOF_MAX_BYTES { fail .BadFrame { msg: ".bproof exceeds BPROOF_MAX_BYTES" } }
+    if !is_bproof_bytes(bytes) { fail .BadFrame { msg: "bad .bproof magic (expected BPROOF02)" } }
+    let want_len: u64 = 0
+    for k in 0u64..8u64 { want_len = want_len | (bytes[40 + k].to_u64() << (k * 8)) }
+    if want_len != bytes.len() - BPROOF_HEADER_LEN {
+        fail .BadFrame { msg: ".bproof length mismatch (header=$want_len, actual=${bytes.len() - BPROOF_HEADER_LEN})" }
+    }
+    let body = bytes[BPROOF_HEADER_LEN..bytes.len()]
+    let got_dig = std.hash.blake3_derive_key(BPROOF_DOMAIN, body)
+    let diff: u8 = 0
+    for i in 0u64..32u64 { diff = diff | (got_dig[i] ^ bytes[8 + i]) }
+    if diff != 0 { fail .BadFrame { msg: ".bproof BLAKE3 frame digest mismatch (corrupt or tampered)" } }
+}
+
+priv struct BproofCursor {
+    pub names: Vec<NameId>,
+    pub levels: Vec<LevelId>,
+    pub exprs: Vec<ExprId>,
+    pub rep: ImportReport,
+    pub s0: u64,
+    pub cap: u64,
+    pub pending: Vec<PendingThm>,
+    pub rec_of_const: Map<u64, u64>,
+    pub batch_start: u64,
+    pub pos: u64,
+}
+
+priv fn bproof_cursor_new(consts_len: u64, budget: Budget) -> BproofCursor {
+    BproofCursor {
+        names: [NAME_ANON],
+        levels: [LEVEL_ZERO],
+        exprs: [],
+        rep: ImportReport {
+            lines: 0, format_version: "bproof.v2", lean_version: "",
+            axioms: 0, defs: 0, thms: 0, opaques: 0, inductives: 0, quot_decls: 0,
+            used_nat_reduce: false, used_unpinned_nat: false, steps: 0,
+        },
+        s0: budget.steps,
+        cap: if budget.max_nat_bits > MAX_NAT_BITS_HARD { MAX_NAT_BITS_HARD } else { budget.max_nat_bits },
+        pending: [],
+        rec_of_const: Map.new(),
+        batch_start: consts_len,
+        pos: 0u64,
+    }
+}
+
+/// Advance `cur` through `body` until either a non-empty batch of reserved theorems
+/// must be checked (`true`) or EOF is reached with no pending theorems (`false`).
+/// On a flush barrier before an axiom or a `String`-relevant def/inductive, `cur.pos`
+/// rewinds to the start of that record (before any `env` or `budget` mutation) so
+/// the next call re-reads it once `cur.pending` has been committed.
+priv fn bproof_advance(
+    mut env: Env,
+    body: [u8],
+    mut cur: BproofCursor,
+    mut budget: Budget,
+) -> bool fails { WireErr } {
+    let wk = env.arena.wk.clone()
+    while cur.pos < body.len() {
+        let rec_start = cur.pos
+        let rec_no = cur.rep.lines + 1u64
+        let tag = r_u8(body, mut cur.pos)?
+        if decode_dag_record_scoped(mut env.arena, body, mut cur.pos, tag, rec_no, cur.cap, mut budget, [], [], [], mut cur.names, mut cur.levels, mut cur.exprs)? {
+            ()
+        } else if tag == 30u8 {
+            if cur.pending.len() > 0 {
+                cur.pos = rec_start
+                return true
+            }
+            let nm = lookup_name(cur.names.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let lps = r_name_vec(body, mut cur.pos, cur.names.view_of(), rec_no)?
+            let ty = lookup_expr(cur.exprs.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let dn = env.arena.format_name(nm)
+            let rec = env.add_axiom(nm, move lps, ty, false, .All, mut budget) catch { e => fail kerr(rec_no, dn, e) }
+            if rec.used_nat_reduce() { cur.rep.used_nat_reduce = true }
+            if rec.used_unpinned_nat() { cur.rep.used_unpinned_nat = true }
+            cur.rep.axioms += 1
+        } else if tag == 31u8 {
+            let nm = lookup_name(cur.names.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let lps = r_name_vec(body, mut cur.pos, cur.names.view_of(), rec_no)?
+            let ty = lookup_expr(cur.exprs.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let vl = lookup_expr(cur.exprs.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let ht = r_u8(body, mut cur.pos)?
+            let hints: ReducibilityHints = if ht == 0u8 { .Opaque }
+                else if ht == 1u8 { .Abbrev }
+                else if ht == 2u8 { .Regular { height: r_u32(body, mut cur.pos)? } }
+                else { fail .BadFrame { msg: "bad hints tag" } }
+            // `check_canonical_string` and `is_verified_type_annot` inspect finalized
+            // transitive axioms and `used_unpinned_nat` on these builtin defs.
+            let is_str_def = !env.consts.str_ok && (nm == wk.string_of_list || nm == wk.char_of_nat)
+            let is_annot_def = nm == wk.out_param || nm == wk.semi_out_param || nm == wk.opt_param || nm == wk.auto_param
+            let is_nat_def = nat_op_bit(wk, nm) < 14u8 && env.has_unpinned_nat()
+            if cur.pending.len() > 0 && (is_str_def || is_annot_def || is_nat_def) {
+                cur.pos = rec_start
+                return true
+            }
+            let ci = env.consts.len()
+            let ri = env.receipts.len()
+            let dn = env.arena.format_name(nm)
+            let rec = env.add_def(nm, move lps, ty, vl, hints, .Safe, .All, mut budget) catch { e => fail kerr(rec_no, dn, e) }
+            if cur.pending.len() > 0 { cur.rec_of_const.insert(ci, ri) }
+            if rec.used_nat_reduce() { cur.rep.used_nat_reduce = true }
+            if rec.used_unpinned_nat() { cur.rep.used_unpinned_nat = true }
+            cur.rep.defs += 1
+        } else if tag == 32u8 {
+            let nm = lookup_name(cur.names.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let lps = r_name_vec(body, mut cur.pos, cur.names.view_of(), rec_no)?
+            let ty = lookup_expr(cur.exprs.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let blen = r_var(body, mut cur.pos)?
+            if blen > body.len() - cur.pos { fail .BadFrame { msg: "thm proof body truncated at record $rec_no" } }
+            let boff = cur.pos
+            cur.pos += blen
+            let root_ei = r_var(body, mut cur.pos)?
+            let dn = env.arena.format_name(nm)
+            if cur.pending.len() == 0 { cur.batch_start = env.consts.len() }
+            let (const_idx, rec_idx, scope, ty_ed, ty_steps, ty_unfolded, ty_nat, ty_unpinned) =
+                check_and_reserve_thm_ty(mut env, nm, move lps, ty, mut budget) catch { e => fail kerr(rec_no, dn, e) }
+            cur.pending.push(PendingThm {
+                const_idx, rec_idx, rec_no, scope, body_off: boff, body_len: blen, root_ei,
+                shared_n: cur.names.len(), shared_l: cur.levels.len(), shared_e: cur.exprs.len(),
+                ty_ed, ty_steps, ty_unfolded: move ty_unfolded, ty_nat, ty_unpinned,
+            })
+            cur.rep.thms += 1
+        } else if tag == 33u8 {
+            let nm = lookup_name(cur.names.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let lps = r_name_vec(body, mut cur.pos, cur.names.view_of(), rec_no)?
+            let ty = lookup_expr(cur.exprs.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let vl = lookup_expr(cur.exprs.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+            let ci = env.consts.len()
+            let ri = env.receipts.len()
+            let dn = env.arena.format_name(nm)
+            let rec = env.add_opaque(nm, move lps, ty, vl, false, .All, mut budget) catch { e => fail kerr(rec_no, dn, e) }
+            if cur.pending.len() > 0 { cur.rec_of_const.insert(ci, ri) }
+            if rec.used_nat_reduce() { cur.rep.used_nat_reduce = true }
+            if rec.used_unpinned_nat() { cur.rep.used_unpinned_nat = true }
+            cur.rep.opaques += 1
+        } else if tag == 34u8 {
+            env.add_quot() catch { e => fail kerr(rec_no, "Quot", e) }
+            cur.rep.quot_decls += 1
+        } else if tag == 35u8 {
+            let np = r_u32(body, mut cur.pos)?
+            let lps = r_name_vec(body, mut cur.pos, cur.names.view_of(), rec_no)?
+            let nt = r_var(body, mut cur.pos)?
+            if nt == 0 || nt > body.len() - cur.pos { fail .BadFrame { msg: "bad inductive type count" } }
+            let specs: Vec<IndTypeSpec> = []
+            let touches_str = false
+            for _ in 0..nt {
+                let tn = lookup_name(cur.names.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+                if tn == wk.nat || tn == wk.string_ty || tn == wk.char_ty || tn == wk.list_ty { touches_str = true }
+                let tty = lookup_expr(cur.exprs.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+                let nc = r_var(body, mut cur.pos)?
+                if nc > body.len() - cur.pos { fail .BadFrame { msg: "bad ctor count" } }
+                let cs: Vec<CtorSpec> = []
+                for _ in 0..nc {
+                    let cn = lookup_name(cur.names.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+                    let cty = lookup_expr(cur.exprs.view_of(), r_var(body, mut cur.pos)?, rec_no)?
+                    cs.push(CtorSpec { name: cn, ty: cty })
+                }
+                specs.push(IndTypeSpec { name: tn, ty: tty, ctors: move cs })
+            }
+            if cur.pending.len() > 0 && !env.consts.str_ok && touches_str {
+                cur.pos = rec_start
+                return true
+            }
+            let dn = env.arena.format_name(specs[0].name)
+            let prev_len = env.consts.len()
+            env.add_inductive(move lps, np, specs.view_of(), false, .All, mut budget) catch { e => fail kerr(rec_no, dn, e) }
+            for i in prev_len..env.consts.len() {
+                if env.consts.entries[i].used_unpinned_nat { cur.rep.used_unpinned_nat = true }
+            }
+            cur.rep.inductives += 1
+        } else {
+            fail .BadFrame { msg: "unknown .bproof record tag $tag" }
+        }
+        cur.rep.lines = rec_no
+    }
+    cur.pending.len() > 0
+}
+
+/// Sealed, capability-free `.bproof` v2 decode session paused at a batch of reserved
+/// theorem bodies. Owns both `Env` and the verified bundle `bytes` so callers can
+/// evaluate [[BproofBatch.check_item]] concurrently on any scheduler without ever
+/// observing unverified placeholder theorems or swapping input bytes mid-decode.
+pub struct BproofBatch {
+    priv batch_id: u64,
+    priv frozen: FrozenEnv,
+    priv mark: EnvMark,
+    priv bytes: Vec<u8>,
+    priv options: BproofOptions,
+    priv budget: Budget,
+    priv cur: BproofCursor,
+}
+
+/// Step returned by [[BproofBatch.open]] and [[BproofBatch.submit]].
+pub enum BproofStep {
+    /// A non-empty batch of theorem bodies is ready for [[BproofBatch.check_item]].
+    Pending(BproofBatch),
+    /// The entire bundle was verified and committed into `env`.
+    Done { env: Env, report: ImportReport, budget: Budget },
+    /// Decoding or checking failed; `env` is atomically rolled back to its entry state.
+    Failed { env: Env, err: WireErr, budget: Budget },
+}
+
+priv fn bproof_step_owned(
+    move env: Env,
+    move mark: EnvMark,
+    move bytes: Vec<u8>,
+    options: BproofOptions,
+    budget_in: Budget,
+    move cur: BproofCursor,
+) -> BproofStep {
+    let budget = budget_in
+    let adv: Result<bool, WireErr> = {
+        let bv = bytes.view_of()
+        let body = bv[BPROOF_HEADER_LEN..bv.len()]
+        try bproof_advance(mut env, body, mut cur, mut budget)
+    }
+    match move adv {
+        .Ok(true) => .Pending(BproofBatch {
+            batch_id: fresh_batch_id(),
+            frozen: freeze_env(move env),
+            mark: move mark,
+            bytes: move bytes,
+            options,
+            budget,
+            cur: move cur,
+        })
+        .Ok(false) => {
+            cur.rep.steps = budget.steps - cur.s0
+            env_release_mark(mut env, mark)
+            .Done { env: move env, report: move cur.rep, budget }
+        }
+        .Err(e) => {
+            let (clean, err) = rollback_or_empty(move env, mark, e.clone())
+            .Failed { env: move clean, err, budget }
+        }
+    }
+}
+
+/// Verify the `.bproof` v2 frame and advance to the first pending theorem batch (or
+/// `Done` / `Failed`). Pure (`caps: []`); callers drive each `Pending` batch serially
+/// or in parallel (for example via `std.tasks.par_map_dynamic`).
+pub fn BproofBatch.open(
+    move env: Env,
+    move bytes: Vec<u8>,
+    options: BproofOptions,
+    budget: Budget,
+) -> BproofStep {
+    if (try bproof_verify_frame(bytes.view_of())) is .Err(err) {
+        return .Failed { env: move env, err, budget }
+    }
+    let mark = env.save_mark()
+    let cur = bproof_cursor_new(env.consts.len(), budget)
+    bproof_step_owned(move env, move mark, move bytes, options, budget, move cur)
+}
+
+/// Number of pending theorem bodies in this batch.
+pub fn BproofBatch.len(b: BproofBatch) -> u64 { b.cur.pending.len() }
+
+/// Longest-body-first permutation of `0..b.len()` for balanced parallel dispatch.
+pub fn BproofBatch.schedule_order(b: BproofBatch) -> Vec<u64> {
+    pending_schedule_order(b.cur.pending.view_of())
+}
+
+/// Purely check pending theorem `index` in an isolated scratch overlay. Safe to call
+/// concurrently from multiple workers holding a shared `view BproofBatch`.
+pub fn BproofBatch.check_item(b: BproofBatch, index: u64) -> ThmOutcome {
+    let n = b.cur.pending.len()
+    if index >= n {
+        return ThmOutcome {
+            batch_id: b.batch_id, index,
+            res: .Err(.BadFrame { msg: "BproofBatch index $index out of range (len $n)" }),
+        }
+    }
+    let bv = b.bytes.view_of()
+    let body = bv[BPROOF_HEADER_LEN..bv.len()]
+    let res = check_bproof_pending_item(
+        b.frozen.store, b.frozen.wk, b.frozen.consts, body,
+        b.cur.names.view_of(), b.cur.levels.view_of(), b.cur.exprs.view_of(),
+        b.cur.pending[index], b.budget,
+    )
+    ThmOutcome { batch_id: b.batch_id, index, res: move res }
+}
+
+/// Commit all checked outcomes for this batch (in any order) and advance to the next
+/// batch or completion. Any error or missing/duplicate/foreign token atomically rolls
+/// `env` back to its state before [[BproofBatch.open]].
+pub fn BproofBatch.submit(move b: BproofBatch, move outcomes: Vec<ThmOutcome>) -> BproofStep {
+    let BproofBatch { batch_id, frozen, mark, bytes, options, budget, cur } = move b
+    let env = thaw_env(move frozen)
+    let n = cur.pending.len()
+    let cm: Result<(), WireErr> = try {
+        let ordered = unpack_outcomes(batch_id, n, move outcomes)?
+        let bv = bytes.view_of()
+        let body = bv[BPROOF_HEADER_LEN..bv.len()]
+        commit_pending_thms(
+            mut env, body, cur.names.view_of(), cur.levels.view_of(), cur.exprs.view_of(),
+            cur.batch_start, mut cur.pending, mut cur.rec_of_const,
+            move ordered, options.keep_proofs, mut budget, mut cur.rep,
+        )?
+    }
+    if cm is .Err(e) {
+        let (clean, err) = rollback_or_empty(move env, mark, move e)
+        return .Failed { env: move clean, err, budget }
+    }
+    bproof_step_owned(move env, move mark, move bytes, options, budget, move cur)
+}
+
+/// Cancel decoding, atomically roll `env` back to its state before [[BproofBatch.open]],
+/// and return `(env, budget)`.
+pub fn BproofBatch.abort(move b: BproofBatch) -> (Env, Budget) {
+    let BproofBatch { frozen, mark, budget, .. } = move b
+    let env = thaw_env(move frozen)
+    let (clean, _) = rollback_or_empty(move env, mark, .BadFrame { msg: "aborted" })
+    (move clean, budget)
+}
+
+/// Verify and replay a sealed `.bproof` v2 bundle into `env` serially without copying
+/// `bytes` or requiring any capability (atomic on any error). Produces identical
+/// verdicts, `steps`, digests, axioms, and `Receipt`s to driving [[BproofBatch]] in
+/// parallel.
+pub fn decode_bproof_into(
+    mut env: Env,
+    bytes: [u8],
+    options: BproofOptions,
+    mut budget: Budget,
+) -> ImportReport fails { WireErr } {
+    bproof_verify_frame(bytes)?
+    let body = bytes[BPROOF_HEADER_LEN..bytes.len()]
+    let mark = env.save_mark()
+    let res: Result<ImportReport, WireErr> = try {
+        let cur = bproof_cursor_new(env.consts.len(), budget)
+        while bproof_advance(mut env, body, mut cur, mut budget)? {
+            let n = cur.pending.len()
+            let ordered: Vec<Result<ThmWorkerOk, WireErr>> = Vec.with_capacity(n)
+            for pi in 0..n {
+                ordered.push(check_bproof_pending_item(
+                    env.arena.store, env.arena.wk, env.consts, body,
+                    cur.names.view_of(), cur.levels.view_of(), cur.exprs.view_of(),
+                    cur.pending[pi], budget,
+                ))
+            }
+            commit_pending_thms(
+                mut env, body, cur.names.view_of(), cur.levels.view_of(), cur.exprs.view_of(),
+                cur.batch_start, mut cur.pending, mut cur.rec_of_const,
+                move ordered, options.keep_proofs, mut budget, mut cur.rep,
+            )?
+        }
+        cur.rep.steps = budget.steps - cur.s0
+        move cur.rep
+    }
+    match res {
+        .Ok(rep) => { env_release_mark(mut env, mark); rep }
+        .Err(e) => {
+            env.rollback_to(mark) catch { re => fail kerr(0, "<rollback>", re) }
+            fail e
+        }
+    }
+}
+
+/// One 0-lparam candidate theorem whose proof body is encoded via `encode_expr_dag`.
+pub struct ThmDagJob {
+    pub name: NameId,
+    pub ty: ExprId,
+    pub proof_bytes: Vec<u8>,
+}
+
+/// Error returned by [[ThmChainBatch.open]] and [[ThmChainBatch.finish]], carrying the
+/// atomically rolled-back `env` and updated `budget`.
+pub struct ThmBatchErr {
+    pub env: Env,
+    pub budget: Budget,
+    pub err: WireErr,
+}
+
+priv fn check_indep_item(
+    bs: view ArenaStore,
+    wk: WellKnown,
+    ct: ConstTable,
+    jb: ThmDagJob,
+    scope: ConstScope,
+    index: u64,
+    budget: Budget,
+) -> Result<ThmWorkerOk, WireErr> {
+    let rem_steps = if budget.steps >= budget.max_steps { 0u64 } else { budget.max_steps - budget.steps }
+    let bn: [NameId; 1] = [NAME_ANON]
+    let bl: [LevelId; 1] = [LEVEL_ZERO]
+    try check_thm_worker(
+        bs, wk, ct, jb.proof_bytes.view_of(), bn, bl, [],
+        jb.name, [], jb.ty, scope, .None, index + 1u64,
+        rem_steps, budget.max_depth, budget.max_exprs, budget.max_nat_bits, true,
+    )
+}
+
+priv fn commit_indep_thms(
+    mut env: Env,
+    jobs: [ThmDagJob],
+    move ordered: Vec<Result<ThmWorkerOk, WireErr>>,
+    keep_proofs: bool,
+    mut budget: Budget,
+) -> Vec<Result<Receipt, WireErr>> {
+    let n = jobs.len()
+    let base_names = env.arena.name_len()
+    let base_exprs = env.arena.expr_len()
+    let max_depth = budget.max_depth
+    let max_exprs = budget.max_exprs
+    let max_nat_bits = budget.max_nat_bits
+    let out: Vec<Result<Receipt, WireErr>> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    for res in move ordered {
+        let jb = jobs[k]
+        let ok = match move res {
+            .Ok(v) => v
+            .Err(e) => { out.push(.Err(e)); k += 1u64; continue }
+        }
+        if jb.name.raw.to_u64() >= base_names {
+            out.push(.Err(kerr(k + 1u64, "<invalid-name:${jb.name.raw}>", .InvalidId { what: "name id ${jb.name.raw} oob (base $base_names)" }))); k += 1u64; continue
+        }
+        let dn = env.arena.format_name(jb.name)
+        if jb.ty.raw.to_u64() >= base_exprs {
+            out.push(.Err(kerr(k + 1u64, dn, .InvalidId { what: "thm type expr id ${jb.ty.raw} oob (base $base_exprs)" }))); k += 1u64; continue
+        }
+        if (try check_fresh_name(env.consts, env.arena, jb.name)) is .Err(ke) {
+            out.push(.Err(kerr(k + 1u64, dn, ke))); k += 1u64; continue
+        }
+        if (try check_closed(env.arena, jb.name, jb.ty)) is .Err(ke) {
+            out.push(.Err(kerr(k + 1u64, dn, ke))); k += 1u64; continue
+        }
+        if budget.steps > budget.max_steps || ok.steps > budget.max_steps - budget.steps {
+            out.push(.Err(kerr(k + 1u64, dn, .BudgetExceeded { what: "max_steps (${budget.max_steps})" }))); k += 1u64; continue
+        }
+        let val_opt: Option<ExprId> = if keep_proofs {
+            let db = Budget { max_steps: std.u64.MAX, max_depth, max_exprs, max_nat_bits }
+            match (try decode_expr_dag(mut env, jb.proof_bytes.view_of(), db)) {
+                .Ok(v) => .Some(v)
+                .Err(we) => { out.push(.Err(we)); k += 1u64; continue }
+            }
+        } else { .None }
+        budget.steps += ok.steps
+        let ty_ed = env.consts.expr_digest(env.arena, jb.ty)
+        let td = compute_decl_digest(env.arena, 3u8, jb.name, [], ty_ed, .None)
+        let fd = compute_decl_digest(env.arena, 3u8, jb.name, [], ty_ed, .Some(ok.val_ed))
+        let (axs, dep_uup) = collect_deps_from_ty_and_ids(env.consts, env.arena, jb.ty, ok.direct_consts.view_of())
+        let uup = ok.used_unpinned_nat || dep_uup
+        let unf: Set<u32> = Set.new()
+        for u in ok.unfolded { let _ = unf.insert(u) }
+        let rec = mint_receipt(env.consts, env.arena, jb.name, td, fd, axs.view_of(), unf, ok.used_nat_reduce, uup, ok.steps)
+        ct_push_raw(mut env.consts, ConstInfo {
+            name: jb.name, lparams: [], ty: jb.ty, kind: .Thm { value: val_opt },
+            type_digest: td, full_digest: fd, axioms: move axs,
+            used_unpinned_nat: uup,
+        })
+        env.receipts.push(rec.clone())
+        out.push(.Ok(rec))
+        k += 1u64
+    }
+    out
+}
+
+/// Sealed, capability-free batch of mutually independent 0-lparam theorems (each
+/// checked strictly against `env`'s state on entry). Owns `env` and `jobs` so neither
+/// can change between [[ThmIndepBatch.check_item]] and [[ThmIndepBatch.finish]].
+pub struct ThmIndepBatch {
+    priv batch_id: u64,
+    priv frozen: FrozenEnv,
+    priv scope: ConstScope,
+    priv jobs: Vec<ThmDagJob>,
+    priv keep_proofs: bool,
+    priv budget: Budget,
+}
+
+/// Freeze `env` and `jobs` into a sealed independent-theorem batch.
+pub fn ThmIndepBatch.open(
+    move env: Env,
+    move jobs: Vec<ThmDagJob>,
+    keep_proofs: bool,
+    budget: Budget,
+) -> ThmIndepBatch {
+    let scope = ct_scope_snap(env.consts)
+    ThmIndepBatch {
+        batch_id: fresh_batch_id(),
+        frozen: freeze_env(move env),
+        scope,
+        jobs: move jobs,
+        keep_proofs,
+        budget,
+    }
+}
+
+/// Number of jobs in this batch.
+pub fn ThmIndepBatch.len(b: ThmIndepBatch) -> u64 { b.jobs.len() }
+
+/// Longest-body-first permutation of `0..b.len()` for balanced parallel dispatch.
+pub fn ThmIndepBatch.schedule_order(b: ThmIndepBatch) -> Vec<u64> {
+    let n = b.jobs.len()
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_by(|x, y| {
+        let c = std.Ord.cmp(b.jobs[y].proof_bytes.len(), b.jobs[x].proof_bytes.len())
+        if c is .Equal { std.Ord.cmp(x, y) } else { c }
+    })
+    order
+}
+
+/// Purely check job `index` against the frozen entry environment.
+pub fn ThmIndepBatch.check_item(b: ThmIndepBatch, index: u64) -> ThmOutcome {
+    let n = b.jobs.len()
+    if index >= n {
+        return ThmOutcome {
+            batch_id: b.batch_id, index,
+            res: .Err(.BadFrame { msg: "ThmIndepBatch index $index out of range (len $n)" }),
+        }
+    }
+    let res = check_indep_item(
+        b.frozen.store, b.frozen.wk, b.frozen.consts,
+        b.jobs[index], b.scope, index, b.budget,
+    )
+    ThmOutcome { batch_id: b.batch_id, index, res: move res }
+}
+
+/// Commit accepted jobs in input order, isolating per-job check errors. If `outcomes`
+/// itself is malformed (missing, duplicate, out-of-range, or foreign token), nothing
+/// is committed and every slot receives that `.Err`.
+pub fn ThmIndepBatch.finish(
+    move b: ThmIndepBatch,
+    move outcomes: Vec<ThmOutcome>,
+) -> (Env, Budget, Vec<Result<Receipt, WireErr>>) {
+    let ThmIndepBatch { batch_id, frozen, jobs, keep_proofs, budget, .. } = move b
+    let env = thaw_env(move frozen)
+    let n = jobs.len()
+    let ordered = match (try unpack_outcomes(batch_id, n, move outcomes)) {
+        .Ok(v) => v
+        .Err(e) => {
+            let errs: Vec<Result<Receipt, WireErr>> = Vec.with_capacity(n)
+            for _ in 0..n { errs.push(.Err(e.clone())) }
+            return (move env, budget, move errs)
+        }
+    }
+    let out = commit_indep_thms(mut env, jobs.view_of(), move ordered, keep_proofs, mut budget)
+    (move env, budget, move out)
+}
+
+/// Cancel the batch and return the unmodified `(env, budget)`.
+pub fn ThmIndepBatch.abort(move b: ThmIndepBatch) -> (Env, Budget) {
+    let ThmIndepBatch { frozen, budget, .. } = move b
+    (thaw_env(move frozen), budget)
+}
+
+/// Check and commit a batch of mutually independent 0-lparam theorems serially
+/// (each checked strictly against `env`'s state on entry). Accepted jobs are committed
+/// in input order; a failed job leaves `env` unaffected and returns `.Err` in its slot.
+/// For parallel checking, use [[ThmIndepBatch]].
+pub fn add_thm_dags_independent(
+    mut env: Env,
+    jobs: [ThmDagJob],
+    keep_proofs: bool,
+    mut budget: Budget,
+) -> Vec<Result<Receipt, WireErr>> {
+    let n = jobs.len()
+    if n == 0u64 { return [] }
+    let scope = ct_scope_snap(env.consts)
+    let ordered: Vec<Result<ThmWorkerOk, WireErr>> = Vec.with_capacity(n)
+    for ji in 0..n {
+        ordered.push(check_indep_item(env.arena.store, env.arena.wk, env.consts, jobs[ji], scope, ji, budget))
+    }
+    commit_indep_thms(mut env, jobs, move ordered, keep_proofs, mut budget)
+}
+
+priv fn reserve_chain_pending(
+    mut env: Env,
+    jobs: [ThmDagJob],
+    mut budget: Budget,
+) -> Vec<PendingThm> fails { WireErr } {
+    let n = jobs.len()
+    let base_names = env.arena.name_len()
+    let base_exprs = env.arena.expr_len()
+    let pending: Vec<PendingThm> = Vec.with_capacity(n)
+    for k in 0..n {
+        let jb = jobs[k]
+        if jb.name.raw.to_u64() >= base_names {
+            fail kerr(k + 1u64, "<invalid-name:${jb.name.raw}>", .InvalidId { what: "name id ${jb.name.raw} oob (base $base_names)" })
+        }
+        let dn = env.arena.format_name(jb.name)
+        if jb.ty.raw.to_u64() >= base_exprs {
+            fail kerr(k + 1u64, dn, .InvalidId { what: "thm type expr id ${jb.ty.raw} oob (base $base_exprs)" })
+        }
+        let (const_idx, rec_idx, scope, ty_ed, ty_steps, ty_unfolded, ty_nat, ty_unpinned) =
+            check_and_reserve_thm_ty(mut env, jb.name, [], jb.ty, mut budget) catch { e => fail kerr(k + 1u64, dn, e) }
+        pending.push(PendingThm {
+            const_idx, rec_idx, rec_no: k + 1u64, scope,
+            body_off: 0u64, body_len: jb.proof_bytes.len(), root_ei: 0u64,
+            shared_n: 1u64, shared_l: 1u64, shared_e: 0u64,
+            ty_ed, ty_steps, ty_unfolded: move ty_unfolded, ty_nat, ty_unpinned,
+        })
+    }
+    pending
+}
+
+priv fn check_chain_item(
+    bs: view ArenaStore,
+    wk: WellKnown,
+    ct: ConstTable,
+    pt: PendingThm,
+    jb: ThmDagJob,
+    budget: Budget,
+) -> Result<ThmWorkerOk, WireErr> {
+    let rem_steps = if budget.steps >= budget.max_steps { 0u64 } else { budget.max_steps - budget.steps }
+    let bn: [NameId; 1] = [NAME_ANON]
+    let bl: [LevelId; 1] = [LEVEL_ZERO]
+    try check_thm_worker(
+        bs, wk, ct, jb.proof_bytes.view_of(), bn, bl, [],
+        jb.name, [], jb.ty, pt.scope, .None, pt.rec_no,
+        rem_steps, budget.max_depth, budget.max_exprs, budget.max_nat_bits, false,
+    )
+}
+
+priv fn commit_chain_thms(
+    mut env: Env,
+    jobs: [ThmDagJob],
+    pending: [PendingThm],
+    move ordered: Vec<Result<ThmWorkerOk, WireErr>>,
+    keep_proofs: bool,
+    mut budget: Budget,
+) -> Vec<Receipt> fails { WireErr } {
+    let n = jobs.len()
+    let max_depth = budget.max_depth
+    let max_exprs = budget.max_exprs
+    let max_nat_bits = budget.max_nat_bits
+    let recs: Vec<Receipt> = Vec.with_capacity(n)
+    let k: u64 = 0u64
+    for r in move ordered {
+        let pt = pending[k]
+        let jb = jobs[k]
+        let dn = env.arena.format_name(jb.name)
+        let ok = match move r { .Ok(v) => v, .Err(e) => fail e }
+        if budget.steps > budget.max_steps || ok.steps > budget.max_steps - budget.steps {
+            fail kerr(pt.rec_no, dn, .BudgetExceeded { what: "max_steps (${budget.max_steps})" })
+        }
+        budget.steps += ok.steps
+        let val_opt: Option<ExprId> = if keep_proofs {
+            let db = Budget { max_steps: std.u64.MAX, max_depth, max_exprs, max_nat_bits }
+            .Some(decode_expr_dag(mut env, jb.proof_bytes.view_of(), db)?)
+        } else { .None }
+        let ci = pt.const_idx
+        let td = env.consts.entries[ci].type_digest
+        let fd = compute_decl_digest(env.arena, 3u8, jb.name, [], pt.ty_ed, .Some(ok.val_ed))
+        let (axs, dep_uup) = collect_deps_from_ty_and_ids(env.consts, env.arena, jb.ty, ok.direct_consts.view_of())
+        let uup = pt.ty_unpinned || ok.used_unpinned_nat || dep_uup
+        let unf: Set<u32> = Set.new()
+        for u in pt.ty_unfolded { let _ = unf.insert(u) }
+        for u in ok.unfolded { let _ = unf.insert(u) }
+        let rec = mint_receipt(env.consts, env.arena, jb.name, td, fd, axs.view_of(), unf, pt.ty_nat || ok.used_nat_reduce, uup, pt.ty_steps + ok.steps)
+        env.consts.entries[ci].kind = .Thm { value: val_opt }
+        env.consts.entries[ci].full_digest = fd
+        env.consts.entries[ci].axioms = move axs
+        env.consts.entries[ci].used_unpinned_nat = uup
+        env.receipts[pt.rec_idx] = rec.clone()
+        recs.push(move rec)
+        k += 1u64
+    }
+    recs
+}
+
+/// Sealed, capability-free ordered chain of 0-lparam theorems where `jobs[k]` may
+/// reference `jobs[0..k]` (never `jobs[k..]`). Owns `env` while placeholder types are
+/// reserved and rolls back atomically on error or [[ThmChainBatch.abort]].
+pub struct ThmChainBatch {
+    priv batch_id: u64,
+    priv frozen: FrozenEnv,
+    priv mark: EnvMark,
+    priv jobs: Vec<ThmDagJob>,
+    priv pending: Vec<PendingThm>,
+    priv keep_proofs: bool,
+    priv budget: Budget,
+}
+
+/// Typecheck and reserve all chain statements inside a sealed handle; rolls back `env`
+/// and returns `.Err(ThmBatchErr)` if any statement fails.
+pub fn ThmChainBatch.open(
+    move env: Env,
+    move jobs: Vec<ThmDagJob>,
+    keep_proofs: bool,
+    budget: Budget,
+) -> Result<ThmChainBatch, ThmBatchErr> {
+    let cur_budget = budget
+    let mark = env.save_mark()
+    match (try reserve_chain_pending(mut env, jobs.view_of(), mut cur_budget)) {
+        .Ok(pending) => .Ok(ThmChainBatch {
+            batch_id: fresh_batch_id(),
+            frozen: freeze_env(move env),
+            mark,
+            jobs: move jobs,
+            pending: move pending,
+            keep_proofs,
+            budget: cur_budget,
+        })
+        .Err(e) => {
+            let (clean, err) = rollback_or_empty(move env, mark, move e)
+            .Err(ThmBatchErr { env: move clean, budget: cur_budget, err })
+        }
+    }
+}
+
+/// Number of theorems in this chain.
+pub fn ThmChainBatch.len(b: ThmChainBatch) -> u64 { b.pending.len() }
+
+/// Longest-body-first permutation of `0..b.len()` for balanced parallel dispatch.
+pub fn ThmChainBatch.schedule_order(b: ThmChainBatch) -> Vec<u64> {
+    pending_schedule_order(b.pending.view_of())
+}
+
+/// Purely check chain theorem `index` against its strict prefix `0..index`.
+pub fn ThmChainBatch.check_item(b: ThmChainBatch, index: u64) -> ThmOutcome {
+    let n = b.pending.len()
+    if index >= n {
+        return ThmOutcome {
+            batch_id: b.batch_id, index,
+            res: .Err(.BadFrame { msg: "ThmChainBatch index $index out of range (len $n)" }),
+        }
+    }
+    let res = check_chain_item(
+        b.frozen.store, b.frozen.wk, b.frozen.consts,
+        b.pending[index], b.jobs[index], b.budget,
+    )
+    ThmOutcome { batch_id: b.batch_id, index, res: move res }
+}
+
+/// Atomically commit the entire chain in declaration order, or roll back `env` on any
+/// error or missing/duplicate/foreign `ThmOutcome`.
+pub fn ThmChainBatch.finish(
+    move b: ThmChainBatch,
+    move outcomes: Vec<ThmOutcome>,
+) -> Result<(Env, Budget, Vec<Receipt>), ThmBatchErr> {
+    let ThmChainBatch { batch_id, frozen, mark, jobs, pending, keep_proofs, budget } = move b
+    let env = thaw_env(move frozen)
+    let n = pending.len()
+    let res: Result<Vec<Receipt>, WireErr> = try {
+        let ordered = unpack_outcomes(batch_id, n, move outcomes)?
+        commit_chain_thms(mut env, jobs.view_of(), pending.view_of(), move ordered, keep_proofs, mut budget)?
+    }
+    match res {
+        .Ok(recs) => {
+            env_release_mark(mut env, mark)
+            .Ok((move env, budget, move recs))
+        }
+        .Err(e) => {
+            let (clean, err) = rollback_or_empty(move env, mark, move e)
+            .Err(ThmBatchErr { env: move clean, budget, err })
+        }
+    }
+}
+
+/// Cancel the chain, atomically roll `env` back to its entry state, and return `(env, budget)`.
+pub fn ThmChainBatch.abort(move b: ThmChainBatch) -> (Env, Budget) {
+    let ThmChainBatch { frozen, mark, budget, .. } = move b
+    let env = thaw_env(move frozen)
+    let (clean, _) = rollback_or_empty(move env, mark, .BadFrame { msg: "aborted" })
+    (move clean, budget)
+}
+
+/// Check and atomically commit an ordered chain of 0-lparam theorems serially
+/// (where `jobs[k]` may reference `jobs[0..k]`, never `jobs[k..]`). Rolls back `env`
+/// on any error. For parallel checking, use [[ThmChainBatch]].
+pub fn add_thm_dags_chain(
+    mut env: Env,
+    jobs: [ThmDagJob],
+    keep_proofs: bool,
+    mut budget: Budget,
+) -> Vec<Receipt> fails { WireErr } {
+    let n = jobs.len()
+    if n == 0u64 { return [] }
+    let mark = env.save_mark()
+    let res: Result<Vec<Receipt>, WireErr> = try {
+        let pending = reserve_chain_pending(mut env, jobs, mut budget)?
+        let ordered: Vec<Result<ThmWorkerOk, WireErr>> = Vec.with_capacity(n)
+        for pi in 0..n {
+            ordered.push(check_chain_item(env.arena.store, env.arena.wk, env.consts, pending[pi], jobs[pi], budget))
+        }
+        commit_chain_thms(mut env, jobs, pending.view_of(), move ordered, keep_proofs, mut budget)?
+    }
+    match res {
+        .Ok(recs) => { env_release_mark(mut env, mark); recs }
+        .Err(e) => {
+            env.rollback_to(mark) catch { re => fail kerr(0, "<rollback>", re) }
+            fail e
+        }
+    }
+}
+
+priv fn r_name_vec(bs: [u8], mut pos: u64, names: [NameId], rec_no: u64) -> Vec<NameId> fails { WireErr } {
+    let ln = r_var(bs, mut pos)?
+    if ln > bs.len() - pos { fail .BadFrame { msg: "name list length oob" } }
+    let out: Vec<NameId> = []
+    for _ in 0..ln { out.push(lookup_name(names, r_var(bs, mut pos)?, rec_no)?) }
+    out
+}
+
+// --- Canonical, unambiguous `--show` statement printer ---
+
+/// Format `e` with fully-qualified `@Const.{u}` names and unique `#depth` suffixes
+/// on every binder so shadowing (like `Some LIMIT`) can never mislead a reviewer.
+pub fn format_expr(a: Arena, e: ExprId, max_depth: u32) -> str {
+    let ctx: Vec<str> = []
+    let out = ""
+    fmt_expr_go(a, e, mut ctx, 0, max_depth, mut out)
+    out
+}
+
+priv fn fmt_binder_label(a: Arena, name: NameId, depth: u64) -> str {
+    let base = if name == NAME_ANON { "_" } else { a.format_name(name) }
+    "${base}#${depth}"
+}
+
+priv fn fmt_expr_go(a: Arena, e: ExprId, mut ctx: Vec<str>, depth: u32, max_depth: u32, mut out: str) {
+    if depth > max_depth { out.push("…"); return }
+    match a.node(e) {
+        .BVar { idx } => {
+            let i = idx.to_u64()
+            if i < ctx.len() { out.push(ctx[ctx.len() - 1 - i]) }
+            else { out.push("#bvar$idx") }
+        }
+        .FVar { id } => out.push("#fvar$id")
+        .Sort { lvl } => {
+            if lvl == LEVEL_ZERO { out.push("Prop") }
+            else if lvl == LEVEL_ONE { out.push("Type") }
+            else { out.push("Sort ${a.format_level(lvl)}") }
+        }
+        .Const { name, levels_off, levels_len } => {
+            out.push("@")
+            out.push(a.format_name(name))
+            if levels_len > 0 {
+                out.push(".{")
+                for k in 0..levels_len.to_u64() {
+                    if k > 0 { out.push(", ") }
+                    out.push(a.format_level(a.lpool_at(levels_off.to_u64() + k)))
+                }
+                out.push("}")
+            }
+        }
+        .App { .. } => {
+            let args: Vec<ExprId> = []
+            let f = a.get_app_args(e, mut args)
+            out.push("(")
+            fmt_expr_go(a, f, mut ctx, depth + 1, max_depth, mut out)
+            for arg in args {
+                out.push(" ")
+                fmt_expr_go(a, arg, mut ctx, depth + 1, max_depth, mut out)
+            }
+            out.push(")")
+        }
+        .Lam { name, ty, body, bi } => {
+            let lbl = fmt_binder_label(a, name, ctx.len())
+            let (op, cl) = binder_delims(bi)
+            out.push("(fun $op$lbl : ")
+            fmt_expr_go(a, ty, mut ctx, depth + 1, max_depth, mut out)
+            out.push("$cl => ")
+            ctx.push(lbl)
+            fmt_expr_go(a, body, mut ctx, depth + 1, max_depth, mut out)
+            ctx.truncate(ctx.len() - 1)
+            out.push(")")
+        }
+        .Pi { name, ty, body, bi } => {
+            if !a.has_loose_bvar(body, 0) && (bi is .Default) {
+                out.push("(")
+                fmt_expr_go(a, ty, mut ctx, depth + 1, max_depth, mut out)
+                out.push(" -> ")
+                ctx.push("_")
+                fmt_expr_go(a, body, mut ctx, depth + 1, max_depth, mut out)
+                ctx.truncate(ctx.len() - 1)
+                out.push(")")
+            } else {
+                let lbl = fmt_binder_label(a, name, ctx.len())
+                let (op, cl) = binder_delims(bi)
+                out.push("(forall $op$lbl : ")
+                fmt_expr_go(a, ty, mut ctx, depth + 1, max_depth, mut out)
+                out.push("$cl, ")
+                ctx.push(lbl)
+                fmt_expr_go(a, body, mut ctx, depth + 1, max_depth, mut out)
+                ctx.truncate(ctx.len() - 1)
+                out.push(")")
+            }
+        }
+        .Let { name, ty, val, body } => {
+            let lbl = fmt_binder_label(a, name, ctx.len())
+            out.push("(let $lbl : ")
+            fmt_expr_go(a, ty, mut ctx, depth + 1, max_depth, mut out)
+            out.push(" := ")
+            fmt_expr_go(a, val, mut ctx, depth + 1, max_depth, mut out)
+            out.push("; ")
+            ctx.push(lbl)
+            fmt_expr_go(a, body, mut ctx, depth + 1, max_depth, mut out)
+            ctx.truncate(ctx.len() - 1)
+            out.push(")")
+        }
+        .NatLit { idx } => out.push(a.nat_at(idx).to_str())
+        .StrLit { idx } => json_push_str(mut out, a.str_at(idx))
+        .Proj { type_name, idx, expr } => {
+            out.push("(")
+            fmt_expr_go(a, expr, mut ctx, depth + 1, max_depth, mut out)
+            out.push(").${a.format_name(type_name)}#$idx")
+        }
+    }
+}
+
+priv fn binder_delims(bi: BinderInfo) -> (str, str) {
+    match bi {
+        .Default => ("(", ")")
+        .Implicit => ("{", "}")
+        .StrictImplicit => ("{{", "}}")
+        .InstImplicit => ("[", "]")
+    }
+}
+
+/// Render a canonical audit block for declaration `name` (kind, universe params,
+/// `type_digest`, `full_digest`, transitive axioms, and elaborated type + value for `Def`).
+pub fn show_decl(env: Env, name: NameId, include_def_value: bool, max_depth: u32) -> Option<str> {
+    let .Some(idx) = env.consts.find_idx(name) else { return .None }
+    let ci = env.consts.entry(idx)
+    let a = env.arena
+    let kind_s = match ci.kind {
+        .Axiom => "axiom", .Def { .. } => "def", .Thm { .. } => "theorem",
+        .Opaque { .. } => "opaque", .Quot { .. } => "quot", .Inductive { .. } => "inductive",
+        .Ctor { .. } => "ctor", .Rec { .. } => "recursor",
+    }
+    let out = "$kind_s ${a.format_name(ci.name)}"
+    if ci.lparams.len() > 0 {
+        out.push(".{")
+        for i in 0..ci.lparams.len() {
+            if i > 0 { out.push(", ") }
+            out.push(a.format_name(ci.lparams[i]))
+        }
+        out.push("}")
+    }
+    out.push("\n  type_digest: ${digest_hex(ci.type_digest)}\n")
+    out.push("  full_digest: ${digest_hex(ci.full_digest)}\n")
+    out.push("  axioms: [")
+    for i in 0..ci.axioms.len() {
+        if i > 0 { out.push(", ") }
+        out.push(a.format_name(ci.axioms[i]))
+    }
+    out.push("]\n  type: ${format_expr(a, ci.ty, max_depth)}\n")
+    if include_def_value && ci.kind is .Def { value, .. } {
+        out.push("  value: ${format_expr(a, value, max_depth)}\n")
+    }
+    .Some(out)
+}

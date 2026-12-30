@@ -10,6 +10,7 @@ For people working on Blood itself. To learn or use the language, start with [`b
 | [`pkg/ui`](../pkg/ui/README.md) and [`pkg/tui`](../pkg/tui/README.md) | Building native windows and terminal UIs |
 | [`blood-defaults.md`](blood-defaults.md) | Runtime and `std` defaults, what each one trades away and how to override it |
 | [`features/ownership-spec.md`](features/ownership-spec.md) | The sixteen ownership rules, with programs the checker accepts and refuses |
+| [`features/proof-spec.md`](features/proof-spec.md) | Proof architecture, pCIC kernel invariants, assurance tiers and roadmap |
 | [`releasing.md`](releasing.md) | Releasing the compiler and the command-line tools |
 | [`targets.md`](targets.md) | Supported `--target` values, outputs and status |
 | [`windows-bootstrap.md`](windows-bootstrap.md) | Building Blood on Windows |

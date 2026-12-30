@@ -204,6 +204,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `otel` (early) | OpenTelemetry tracing and codecs | `Clock`, `Env`, `Random` |
 | `otel.grpc` (early) | OTLP/gRPC export for traces, metrics and logs | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `otel.http` (early) | OTLP/HTTP export and `std.Log` sink | `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `Stdio` |
+| `proof` (early) | pCIC kernel and `.bproof` | pure |
 | `verify` | property tests, model checking and simulation | pure |
 | `walk` | walks directories, following `.gitignore` | `Env`, `Fs`, `ffi` |
 | `watch` | watches a directory tree for changes, also from C | `Clock`, `Env`, `Fs`, `ffi` |

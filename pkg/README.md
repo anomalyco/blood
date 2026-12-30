@@ -137,6 +137,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `otel` (early): OpenTelemetry tracing and codecs
 - `otel.grpc` (early): OTLP/gRPC export for traces, metrics and logs
 - `otel.http` (early): OTLP/HTTP export and `std.Log` sink
+- `proof` (early): pCIC kernel and `.bproof`
 - `verify`: property tests, model checking and simulation
 - `walk`: walks directories, following `.gitignore`
 - `watch`, `watch.cabi`: watches a directory tree for changes, also from C
