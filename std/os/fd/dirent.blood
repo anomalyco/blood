@@ -17,7 +17,7 @@ pub struct std.os.RawDirent {
     pub ino: u64 = 0u64,
 }
 
-/// Streaming zero-allocation cursor over raw `getdents64` / `__getdirentries64` chunks read into a
+/// Streaming zero-allocation cursor over packed `getdents64` / Darwin `getattrlistbulk` chunks read into a
 /// caller-owned `std.bytes.Bytes` scratch buffer. Skips `.` and `..`, validates record framing and
 /// trailing NUL bytes, and supports arbitrary non-UTF-8 entry names.
 @derive(Copy)
@@ -50,21 +50,325 @@ pub fn std.os.DirCursor.at(cur: std.os.DirCursor) -> u64 {
     cur.at
 }
 
-priv fn read_dents_raw_fd(raw_fd: i32, mut buf: [u8], mut seek: std.sys.DirSeek) -> i64 fails { std.os.Errno } {
+/// Darwin `struct attrlist` (24 bytes) passed to public `getattrlistbulk(2)`.
+@derive(Copy)
+@repr(C)
+priv struct DarwinDirAttrList {
+    bitmapcount: u16,
+    reserved: u16,
+    commonattr: u32,
+    volattr: u32,
+    dirattr: u32,
+    fileattr: u32,
+    forkattr: u32,
+}
+
+priv const DARWIN_DIR_ATTR_BIT_MAP_COUNT: u16 = 5u16
+priv const DARWIN_DIR_FSOPT_NOFOLLOW: u64 = 0x0000_0001u64
+priv const DARWIN_DIR_ATTR_CMN_NAME: u32 = 0x0000_0001u32
+priv const DARWIN_DIR_ATTR_CMN_OBJTYPE: u32 = 0x0000_0008u32
+priv const DARWIN_DIR_ATTR_CMN_FILEID: u32 = 0x0200_0000u32
+priv const DARWIN_DIR_ATTR_CMN_ERROR: u32 = 0x2000_0000u32
+priv const DARWIN_DIR_ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000u32
+priv const DARWIN_DIR_F_DUPFD_CLOEXEC: i32 = 67i32
+/// Darwin `struct dirent.d_name` capacity (`__DARWIN_MAXPATHLEN`).
+priv const DARWIN_DIR_MAX_NAME_BYTES: u64 = 1024u64
+/// Darwin `struct dirent` header length before `d_name` (`std.sys.dirent_layout().name_at`).
+priv const DARWIN_DIRENT_NAME_AT: u64 = 21u64
+
+/// Public Darwin directory-reading entry points (macOS 10.10+ / iOS 8+), avoiding private
+/// `__getdirentries64`. `fdopendir`/`readdir` are used only when a volume rejects
+/// `getattrlistbulk(2)` with `ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`, and always on a call-local
+/// `DIR *` wrapping a `F_DUPFD_CLOEXEC` duplicate so concurrent `fork` workers never share a stream.
+@target(os: "macos")
+priv shareable extern service DarwinDirSys {
+    fn getattrlistbulk(
+        dirfd: i32, mut attr_list: DarwinDirAttrList, mut buf: [u8], options: u64,
+    ) -> i32 fails { std.os.Errno } = "getattrlistbulk";
+    fn fcntl_dup(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn fdopendir(fd: i32) -> Option<std.ffi.Ptr<u8>> = "fdopendir";
+    fn readdir(dirp: std.ffi.Ptr<u8>) -> Option<std.ffi.Ptr<u8>> = "readdir";
+    fn closedir(dirp: std.ffi.Ptr<u8>) -> i32 = "closedir";
+    fn close_fd(fd: i32) -> i32 = "close";
+    fn errno_ptr() -> Option<std.ffi.Ptr<i32>> = "__error";
+}
+
+priv fn dirent_rt_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
+priv fn dirent_rt_store_u8(base: u64, off: u64, val: u8) = @intrinsic("rt_store_u8");
+
+@inline
+priv fn darwin_vtype_to_dtype(objtype: u32) -> u8 {
+    match objtype {
+        1u32 => 8u8,  // VREG -> DT_REG
+        2u32 => 4u8,  // VDIR -> DT_DIR
+        3u32 => 6u8,  // VBLK -> DT_BLK
+        4u32 => 2u8,  // VCHR -> DT_CHR
+        5u32 => 10u8, // VLNK -> DT_LNK
+        6u32 => 12u8, // VSOCK -> DT_SOCK
+        7u32 => 1u8,  // VFIFO -> DT_FIFO
+        _ => 0u8,     // DT_UNKNOWN
+    }
+}
+
+@inline
+priv fn darwin_dirent_reclen(namlen: u64) -> u64 {
+    (DARWIN_DIRENT_NAME_AT + namlen + 1u64 + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64
+}
+
+@inline
+priv fn write_darwin_dirent_hdr(
+    mut buf: [u8], at: u64, ino: u64, reclen: u64, namlen: u64, dtype: u8,
+) {
+    std.bytes.store_u64_le_slice(mut buf, at, ino)
+    std.bytes.store_u64_le_slice(mut buf, at + 8u64, 0u64)
+    std.bytes.store_u16_le_slice(mut buf, at + 16u64, reclen.to_u16())
+    std.bytes.store_u16_le_slice(mut buf, at + 18u64, namlen.to_u16())
+    buf[at + 20u64] = dtype
+}
+
+/// Repacks `count` `getattrlistbulk(2)` records (requested with `RETURNED_ATTRS | ERROR | NAME |
+/// OBJTYPE | FILEID`) in place into Darwin `struct dirent` records matching
+/// `std.sys.dirent_layout()`, returning the packed byte count.
+///
+/// In-place safety: every valid input record holds a 24-byte header plus an 8-byte
+/// `attrreference_t` before its NUL-terminated name (`noff >= rec_at + 32`,
+/// `rec_len >= 33 + namlen`), while the 8-byte-aligned output record is at most `29 + namlen`
+/// bytes and starts its name at `out_at + 21`. Because `out_at <= rec_at`, each record finishes
+/// strictly inside `rec_end` and the forward name copy never overwrites unread bytes.
+priv fn darwin_repack_attrlistbulk(mut buf: [u8], count: u64) -> u64 fails { std.os.Errno } {
+    let rec_at: u64 = 0u64
+    let out_at: u64 = 0u64
+    for _i in 0u64..count {
+        if buf.len - rec_at < 24u64 { fail std.os.Errno { code: std.os.EINVAL } }
+        let rec_len: u64 = std.bytes.load_u32_le(buf, rec_at).to_u64()
+        if rec_len < 24u64 || rec_len > buf.len - rec_at {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let rec_end: u64 = rec_at + rec_len
+        let ret_cmn: u32 = std.bytes.load_u32_le(buf, rec_at + 4u64)
+        let q: u64 = rec_at + 24u64
+        let e_err: i32 = 0i32
+        if (ret_cmn & DARWIN_DIR_ATTR_CMN_ERROR) != 0u32 {
+            if rec_end - q < 4u64 { fail std.os.Errno { code: std.os.EINVAL } }
+            e_err = std.bytes.load_u32_le(buf, q).to_i32()
+            q += 4u64
+        }
+        if (ret_cmn & DARWIN_DIR_ATTR_CMN_NAME) == 0u32 {
+            let code: i32 = if e_err > 0i32 { e_err } else { std.os.EINVAL }
+            fail std.os.Errno { code }
+        }
+        if rec_end - q < 8u64 { fail std.os.Errno { code: std.os.EINVAL } }
+        let off_i32: i32 = std.bytes.load_u32_le(buf, q).to_i32()
+        let attr_len: u64 = std.bytes.load_u32_le(buf, q + 4u64).to_u64()
+        if off_i32 < 8i32 || attr_len == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
+        let off_u64: u64 = off_i32.to_u64()
+        if off_u64 > rec_end - q { fail std.os.Errno { code: std.os.EINVAL } }
+        let noff: u64 = q + off_u64
+        if attr_len > rec_end - noff { fail std.os.Errno { code: std.os.EINVAL } }
+        let nul_at: u64 = std.bytes.find_byte(buf, noff, noff + attr_len, 0u8)
+        if nul_at >= noff + attr_len || nul_at == noff {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let namlen: u64 = nul_at - noff
+        if namlen > DARWIN_DIR_MAX_NAME_BYTES { fail std.os.Errno { code: std.os.EINVAL } }
+        q += 8u64
+        let dtype: u8 = 0u8
+        if (ret_cmn & DARWIN_DIR_ATTR_CMN_OBJTYPE) != 0u32 {
+            if rec_end - q < 4u64 { fail std.os.Errno { code: std.os.EINVAL } }
+            let ot: u32 = std.bytes.load_u32_le(buf, q)
+            if e_err == 0i32 { dtype = darwin_vtype_to_dtype(ot) }
+            q += 4u64
+        }
+        let ino: u64 = 0u64
+        if (ret_cmn & DARWIN_DIR_ATTR_CMN_FILEID) != 0u32 {
+            if rec_end - q < 8u64 { fail std.os.Errno { code: std.os.EINVAL } }
+            let fid: u64 = std.bytes.load_u64_le(buf, q)
+            if e_err == 0i32 { ino = fid }
+            q += 8u64
+        }
+        // Skip `.` and `..` defensively if a filesystem ever emits them.
+        let is_dot: bool = buf[noff] == 46u8
+            && (namlen == 1u64 || (namlen == 2u64 && buf[noff + 1u64] == 46u8))
+        if !is_dot {
+            let out_reclen: u64 = darwin_dirent_reclen(namlen)
+            if out_reclen > rec_end - out_at || out_at + DARWIN_DIRENT_NAME_AT > noff {
+                fail std.os.Errno { code: std.os.EINVAL }
+            }
+            write_darwin_dirent_hdr(mut buf, out_at, ino, out_reclen, namlen, dtype)
+            for k in 0u64..namlen {
+                buf[out_at + DARWIN_DIRENT_NAME_AT + k] = buf[noff + k]
+            }
+            for k in (DARWIN_DIRENT_NAME_AT + namlen)..out_reclen {
+                buf[out_at + k] = 0u8
+            }
+            out_at += out_reclen
+        }
+        rec_at = rec_end
+    }
+    out_at
+}
+
+priv fn darwin_dir_errno_clear() needs { DarwinDirSys } {
+    if DarwinDirSys.errno_ptr() is .Some(p) {
+        let a: u64 = p.raw()
+        dirent_rt_store_u8(a, 0u64, 0u8)
+        dirent_rt_store_u8(a, 1u64, 0u8)
+        dirent_rt_store_u8(a, 2u64, 0u8)
+        dirent_rt_store_u8(a, 3u64, 0u8)
+    }
+}
+
+priv fn darwin_dir_errno_raw() -> i32 needs { DarwinDirSys } {
+    match DarwinDirSys.errno_ptr() {
+        .Some(p) => {
+            let a: u64 = p.raw()
+            let b0: u32 = dirent_rt_load_u8(a, 0u64).to_u32()
+            let b1: u32 = dirent_rt_load_u8(a, 1u64).to_u32()
+            let b2: u32 = dirent_rt_load_u8(a, 2u64).to_u32()
+            let b3: u32 = dirent_rt_load_u8(a, 3u64).to_u32()
+            (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
+        }
+        .None => std.os.EIO,
+    }
+}
+
+/// Fallback for Darwin volumes that reject `getattrlistbulk(2)` (`ENOTSUP`/`EOPNOTSUPP`/`ENOSYS`).
+/// Because `DirCursor` is `Copy` (cannot own a `DIR *`) and Darwin leaves `d_seekoff == 0`,
+/// `seek` tracks fallback progress: `0` = first fallback chunk, `k > 0` = skip `k - 1` non-dot
+/// entries after rewinding `raw_fd` to offset 0, `-1` = EOF reached.
+priv fn darwin_readdir_chunk(raw_fd: i32, mut buf: [u8], mut seek: i64) -> i64 fails { std.os.Errno } {
+    if !(std.os.target() is .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if seek < 0i64 { return 0i64 }
+    let skip: i64 = if seek > 0i64 { seek - 1i64 } else { 0i64 }
+    provide { std.os.FdAtSys, DarwinDirSys } {
+        let _ = std.os.FdAtSys.lseek(raw_fd, 0i64, std.os.SEEK_SET)?
+        let dfd: i32 = DarwinDirSys.fcntl_dup(raw_fd, DARWIN_DIR_F_DUPFD_CLOEXEC, 0i32)?
+        darwin_dir_errno_clear()
+        let .Some(dirp) = DarwinDirSys.fdopendir(dfd) else {
+            let raw_err: i32 = darwin_dir_errno_raw()
+            let _ = DarwinDirSys.close_fd(dfd)
+            fail std.os.Errno { code: if raw_err > 0i32 { raw_err } else { std.os.EIO } }
+        }
+        let out_at: u64 = 0u64
+        let seen: i64 = 0i64
+        loop {
+            darwin_dir_errno_clear()
+            let .Some(ent) = DarwinDirSys.readdir(dirp) else {
+                let raw_err: i32 = darwin_dir_errno_raw()
+                if raw_err != 0i32 {
+                    let _ = DarwinDirSys.closedir(dirp)
+                    fail std.os.Errno { code: raw_err }
+                }
+                seek = -1i64
+                break
+            }
+            let ep: u64 = ent.raw()
+            let nl0: u64 = dirent_rt_load_u8(ep, 18u64).to_u64()
+            let nl1: u64 = dirent_rt_load_u8(ep, 19u64).to_u64()
+            let namlen: u64 = nl0 | (nl1 << 8u64)
+            if namlen == 0u64 { continue }
+            if namlen > DARWIN_DIR_MAX_NAME_BYTES {
+                let _ = DarwinDirSys.closedir(dirp)
+                fail std.os.Errno { code: std.os.EINVAL }
+            }
+            let b0: u8 = dirent_rt_load_u8(ep, DARWIN_DIRENT_NAME_AT)
+            if b0 == 46u8 && (namlen == 1u64 || (namlen == 2u64 && dirent_rt_load_u8(ep, DARWIN_DIRENT_NAME_AT + 1u64) == 46u8)) {
+                continue
+            }
+            if seen < skip {
+                seen += 1i64
+                continue
+            }
+            let out_reclen: u64 = darwin_dirent_reclen(namlen)
+            if out_reclen > buf.len - out_at {
+                if out_at == 0u64 {
+                    let _ = DarwinDirSys.closedir(dirp)
+                    fail std.os.Errno { code: std.os.EINVAL }
+                }
+                seek = seen + 1i64
+                break
+            }
+            let ino: u64 = dirent_rt_load_u8(ep, 0u64).to_u64()
+                | (dirent_rt_load_u8(ep, 1u64).to_u64() << 8u64)
+                | (dirent_rt_load_u8(ep, 2u64).to_u64() << 16u64)
+                | (dirent_rt_load_u8(ep, 3u64).to_u64() << 24u64)
+                | (dirent_rt_load_u8(ep, 4u64).to_u64() << 32u64)
+                | (dirent_rt_load_u8(ep, 5u64).to_u64() << 40u64)
+                | (dirent_rt_load_u8(ep, 6u64).to_u64() << 48u64)
+                | (dirent_rt_load_u8(ep, 7u64).to_u64() << 56u64)
+            let dtype: u8 = dirent_rt_load_u8(ep, 20u64)
+            write_darwin_dirent_hdr(mut buf, out_at, ino, out_reclen, namlen, dtype)
+            for k in 0u64..namlen {
+                buf[out_at + DARWIN_DIRENT_NAME_AT + k] = dirent_rt_load_u8(ep, DARWIN_DIRENT_NAME_AT + k)
+            }
+            for k in (DARWIN_DIRENT_NAME_AT + namlen)..out_reclen {
+                buf[out_at + k] = 0u8
+            }
+            out_at += out_reclen
+            seen += 1i64
+        }
+        let _ = DarwinDirSys.closedir(dirp)
+        out_at.to_i64()
+    }
+}
+
+priv fn darwin_read_dents(raw_fd: i32, mut buf: [u8], mut seek: i64) -> i64 fails { std.os.Errno } {
+    if !(std.os.target() is .MacOs) { fail std.os.Errno { code: std.os.ENOSYS } }
+    if seek < 0i64 { return 0i64 }
+    if seek > 0i64 { return darwin_readdir_chunk(raw_fd, mut buf, mut seek)? }
+    let al: DarwinDirAttrList = DarwinDirAttrList {
+        bitmapcount: DARWIN_DIR_ATTR_BIT_MAP_COUNT,
+        reserved: 0u16,
+        commonattr: DARWIN_DIR_ATTR_CMN_RETURNED_ATTRS
+            | DARWIN_DIR_ATTR_CMN_ERROR
+            | DARWIN_DIR_ATTR_CMN_NAME
+            | DARWIN_DIR_ATTR_CMN_OBJTYPE
+            | DARWIN_DIR_ATTR_CMN_FILEID,
+        volattr: 0u32,
+        dirattr: 0u32,
+        fileattr: 0u32,
+        forkattr: 0u32,
+    }
+    loop {
+        let got: Result<i32, i32> = try {
+            let count: i32 = provide { DarwinDirSys } {
+                DarwinDirSys.getattrlistbulk(raw_fd, mut al, mut buf, DARWIN_DIR_FSOPT_NOFOLLOW)?
+            }
+            .Ok(count)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match got {
+            .Ok(count) => {
+                if count <= 0i32 { return 0i64 }
+                let packed: u64 = darwin_repack_attrlistbulk(mut buf, count.to_u64())?
+                if packed > 0u64 { return packed.to_i64() }
+            }
+            .Err(code) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.ENOTSUP || code == std.rt.TH_EOPNOTSUPP || code == std.os.ENOSYS {
+                    return darwin_readdir_chunk(raw_fd, mut buf, mut seek)?
+                }
+                fail std.os.Errno { code }
+            }
+        }
+    }
+}
+
+priv fn read_dents_raw_fd(raw_fd: i32, mut buf: [u8], mut seek: i64) -> i64 fails { std.os.Errno } {
+    if std.os.target() is .MacOs {
+        return darwin_read_dents(raw_fd, mut buf, mut seek)?
+    }
     loop {
         let got: std.os.Attempt<i64> = try {
             let n: i64 = if std.os.target() is .Windows {
                 std.rt.win_read_dents(raw_fd, mut buf)?
-            } else {
+            } else if std.os.linux() {
                 provide { std.os.FdAtSys } {
-                    if std.os.linux() {
-                        std.os.getdents64(raw_fd, mut buf)?
-                    } else if std.os.target() is .MacOs {
-                        std.os.FdAtSys.getdirentries(raw_fd, mut buf, mut seek)?
-                    } else {
-                        fail std.os.Errno { code: std.os.ENOSYS }
-                    }
+                    std.os.getdents64(raw_fd, mut buf)?
                 }
+            } else {
+                fail std.os.Errno { code: std.os.ENOSYS }
             }
             std.os.Attempt.Done { value: n }
         } catch {
@@ -96,12 +400,12 @@ pub fn std.os.DirCursor.read_chunk(
 ) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let cap: u64 = dir_cursor_chunk_cap(chunk_cap)
     if buf.len() < cap { buf = std.bytes.Bytes.zeroed(cap) }
-    let seek_box: std.sys.DirSeek = std.sys.DirSeek { pos: cur.seek }
+    let seek: i64 = cur.seek
     let n: i64 = {
         let slice: [u8] = buf.slice_mut(0u64, cap)
-        read_dents_raw_fd(dir.raw, mut slice, mut seek_box)?
+        read_dents_raw_fd(dir.raw, mut slice, mut seek)?
     }
-    cur.seek = seek_box.pos
+    cur.seek = seek
     cur.at = 0u64
     if n <= 0i64 {
         cur.filled = 0u64
@@ -654,7 +958,7 @@ pub fn std.os.DirFd.remove_tree_at_bytes(parent: std.os.DirFd, leaf: [u8])
 }
 
 /// Appends the entries of `dir` to `out` without sorting, skipping `.`, `..`, and non-UTF-8
-/// names, reading directly from `dir` (`getdents64` / `getdirentries`) with zero extra
+/// names, reading directly from `dir` (`getdents64` / `getattrlistbulk`) with zero extra
 /// `open`/`close`. Reads from `dir`'s current cursor (call once right after opening; relative
 /// `*at` calls leave the cursor untouched). `DT_UNKNOWN` entries are classified via
 /// `fstatat(AT_SYMLINK_NOFOLLOW)`. A failure leaves `out` at its prior length.

@@ -13,7 +13,7 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   modification-time filter (`bfd -S`, `--changed-*`), `-t e`/`-t x` and the `-t s|p|b|c` bits read
   the listing instead of one `fstatat` per entry. `RawListConfig.want_meta` turns it on, each
   `RawDirItem` then carries a `BulkMeta`, and a volume that cannot answer bulk (some FUSE and
-  network mounts) falls back to the `getdirentries64` cursor transparently.
+  network mounts) falls back to the `std.os.DirCursor` cursor transparently.
 - **Ignore files come out of that same listing.** `.gitignore`, `.ignore`, and `.rgignore` are found
   by name in the entries already read, so a directory without them costs no probe. Walks also discover
   upward ancestor `.git` directories (including worktree/submodule `.git` pointer files), ancestor
