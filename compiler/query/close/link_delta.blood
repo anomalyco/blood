@@ -12,6 +12,9 @@ priv const LINK_DELTA_MAX_CHANGED: u64 = 64u64
 priv const LINK_DELTA_MAX_PENDING: u64 = 256u64
 /// Maximum speculative wait rounds per `.Link` claim before falling back to `pre_admit_link`.
 priv const LINK_DELTA_MAX_WAITS: u8 = 2u8
+/// Upper bound on `affected + target_affected + computed` for pre-resolving dirty task words
+/// before scanning a prior `.Link` memo's reads (skips `task_product` on clean reads).
+priv const LINK_DELTA_DIRTY_TASKS_MAX: u64 = 1024u64
 
 /// Outcome of attempting an incremental `.Link` settlement in `frontier_tasks`.
 priv enum LinkDeltaOutcome {
@@ -367,6 +370,53 @@ priv fn find_ready_dev_row(outputs: [blood_core.Output]) -> Option<Vec<u8>> {
     .None
 }
 
+priv fn add_link_delta_dirty_task(
+    mut cache: Cache, prod: blood_core.Product, mut out: Set<u32>,
+) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    // `pg_subject_of` maps both `InternSubject.Group` and `.Inst` to `Subject.Group`, so keep
+    // the full `task_product` check whenever any dirty product has a `.Group` subject.
+    if prod.subject is .Group(_) { return false }
+    if find_task_word(mut cache, prod)? is .Some(w) && w <= std.u32.MAX.to_u64() {
+        let _ = out.insert(w.to_u32())
+    }
+    true
+}
+
+/// Pre-resolves the packed `u32` task words of every product in `wave.affected`,
+/// `wave.target_affected`, or `wave.computed` when `wave.removed` is empty and the set is small.
+/// Any prior `.Output` read whose `task` is absent from the returned set is guaranteed
+/// `selection_clean` and absent from `wave.computed`, avoiding `Product` construction and map
+/// lookups on unchanged reads while still validating each distinct provider ordinal via
+/// `pg_subject_of` before returning `.Wait` or `.Settled`.
+priv fn collect_link_delta_dirty_tasks(
+    mut cache: Cache, wave: Wave,
+) -> Option<Set<u32>> needs { std.sys.Fs } fails { CacheFault } {
+    if !wave.selection || !wave.selection_from_parent || !wave.removed.is_empty() { return .None }
+    let total = std.u64.saturating_add(
+        std.u64.saturating_add(wave.affected.len(), wave.target_affected.len()),
+        wave.computed.len(),
+    )
+    if total > LINK_DELTA_DIRTY_TASKS_MAX { return .None }
+    let out = Set.with_capacity<u32>(total)
+    for prod in wave.affected.items_view() {
+        if !add_link_delta_dirty_task(mut cache, prod, mut out)? { return .None }
+    }
+    for prod in wave.target_affected.items_view() {
+        if !add_link_delta_dirty_task(mut cache, prod, mut out)? { return .None }
+    }
+    for prod in wave.computed.keys_view() {
+        if !add_link_delta_dirty_task(mut cache, prod, mut out)? { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn verify_link_delta_task_ordinal(
+    mut cache: Cache, ord: u32,
+) needs { std.sys.Fs } fails { CacheFault } {
+    let subj = cache.ordinals.resolve(ord)? ?? fail CacheFault.Missing
+    let _ = pg_subject_of(subj)?
+}
+
 priv fn try_link_delta_in(
     mut cache: Cache, mut wave: Wave, p: blood_core.Product, waits: u8,
 ) -> LinkDeltaOutcome needs { std.sys.Fs } fails { CacheFault } {
@@ -389,10 +439,14 @@ priv fn try_link_delta_in(
     }
 
     let library = cache.library
+    let dirty_tasks = collect_link_delta_dirty_tasks(mut cache, wave)?
+    intern_prefetch_values(mut cache.ordinals, cache.rows[row].memos[slot].reads.view_of(), library)?
     let had_library = false
     let op_at: u64 = 0u64
     let changed: Vec<ChangedDevRow> = []
     let pending: Vec<blood_core.OutputKey> = []
+    let unchecked_ords: Vec<u32> = []
+    let last_clean_ord: u32 = 0u32
     for j in 0..read_len {
         let ref = cache.rows[row].memos[slot].reads[j]
         if ref != 0 && ref == library {
@@ -406,14 +460,27 @@ priv fn try_link_delta_in(
                 if wave.changed.contains(key) { return .Fallback }
             }
             .Output { task, facet, seen: expected } => {
-                let dep = task_product(mut cache, task.to_u64())?
-                let key = output_key(dep, facet)
-                let retained = expected is .Present(_) && retain_read(p, .Output(key))
+                let retained = expected is .Present(_) && retain_link_facet(facet)
                 let op_idx = op_at
                 if retained {
                     if op_at >= op_len { fail CacheFault.Damaged }
                     op_at += 1
                 }
+                if dirty_tasks is .Some(dt) && !dt.contains(task) {
+                    let ord = pg_ordinal(task.to_u64())?
+                    if code_phase((task & 15u32).to_u64()) is .None { fail CacheFault.Invariant }
+                    if ord != last_clean_ord {
+                        if waits == 0u8 {
+                            unchecked_ords.push(ord)
+                        } else {
+                            verify_link_delta_task_ordinal(mut cache, ord)?
+                        }
+                        last_clean_ord = ord
+                    }
+                    continue
+                }
+                let dep = task_product(mut cache, task.to_u64())?
+                let key = output_key(dep, facet)
                 if dep.subject is .Member(id) && wave.removed.contains(id) { return .Fallback }
                 if wave.computed.get_view(dep) is .Some(outputs) {
                     if outputs_refused(outputs.view_of()) { return .Fallback }
@@ -451,6 +518,12 @@ priv fn try_link_delta_in(
         }
     }
     if op_at != op_len { fail CacheFault.Damaged }
+    if !unchecked_ords.is_empty() {
+        intern_prefetch_values(mut cache.ordinals, unchecked_ords.view_of(), 0u32)?
+        for ord in unchecked_ords {
+            verify_link_delta_task_ordinal(mut cache, ord)?
+        }
+    }
     if pending.len() != 0 { return .Wait(move pending) }
     if changed.len() == 0 { return .Fallback }
 
