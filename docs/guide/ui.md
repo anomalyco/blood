@@ -38,7 +38,7 @@ pub fn main() -> u8 { provide { ui.WindowHost } { ui.app.run("Prefs", 320.0, 200
 ## Text fields
 
 - Simple: `v.field(key, label, value, spec, send)` (`ui.FieldSpec`; keyed by `ui.Id`). Full: `ui.TextField`, `v.text_field(key, label, f, spec, send)`, `f.apply_change(change)`.
-- Multiline `v.editor(key, label, s: SharedDocument, owner)`/`v.editor_in`; `Scene.edit_document`, `mark_document`, `reconcile_document`.
+- Multiline: `v.editor(key, label, s, owner, spec, send)` (`SharedDocument`, `EditorSpec`), `s.apply_change`; `Scene.{edit,mark,reconcile}_document`.
 
 ## Window loop and tests
 
