@@ -219,7 +219,7 @@ Intel macOS is cross-compile only.
 
 | Need | Read |
 |---|---|
-| One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|ui\|perf` |
+| One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|resilience\|http\|telemetry\|testing\|ui\|perf` |
 | A `std` function | Above, or `blood map --sig 'std.text.*'` or `'std.*gzip*'` |
 | One definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339` |
 | A package | `blood pkg search [q]`, `references/packages.md`, or `blood map --sig 'csv.*'` once added |
