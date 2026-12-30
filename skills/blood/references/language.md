@@ -61,9 +61,9 @@ file that declares a private helper can use its qualified name. A private compan
 `priv fn Line.total` is available only in its own file, even for `line.total()`.
 
 Inside a type, `priv` has a different job. If `p.Code` has `priv raw: u64`, keep construction,
-struct updates, struct patterns, writes and `mut` borrows at home: in the same package, bound
-directly in `p` or on `p.Code`. A companion on `p.Other` is outside that home. A test title
-starting with `Name.` can also put it outside. Plain reads can cross namespaces in the
+struct updates, struct patterns, writes and `mut` borrows at home: in the same package and
+`namespace p`, including companions on any type in `p` and dotted test titles. Child namespaces
+(`p.sub`, `p.Code`, `p.Other`) are outside. Plain reads can cross namespaces in the
 declaring package, but cannot cross into another user package or between user and platform
 packages. The vouched standard library and compiler can read each other's private fields.
 
