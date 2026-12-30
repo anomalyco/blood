@@ -3208,6 +3208,289 @@ if [ "$_pr_rc" -eq 2 ] && grep -q 'sysroot probe binary carries DT_RELR' "$last_
 else
     bad "build-linux-compiler-release DT_RELR rejection (rc=$_pr_rc, err=$(cat "$last_err"))"
 fi
+
+# --- build-linux-compiler-release.sh PGO training jobs, topology and parallel steps ------------
+assert_ok "build-linux-compiler-release.sh calls resolve_pgo_train_jobs" \
+    grep -q '^resolve_pgo_train_jobs "\$jobs" "\${BLOOD_PGO_TRAIN_JOBS:-}"$' "$blcr"
+assert_ok "build-linux-compiler-release.sh calls log_cpu_topology" grep -qx 'log_cpu_topology' "$blcr"
+assert_ok "build-linux-compiler-release.sh calls run_pgo_train" grep -qx '    run_pgo_train' "$blcr"
+assert_ok "build-linux-compiler-release.sh unsets BLOOD_PGO_TRAIN_JOBS and BLOOD_THREADS" \
+    grep -q '^unset .*BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS' "$blcr"
+
+pgo_tdir=$work/blcr-pgo
+mkdir -p "$pgo_tdir/bin" || exit 2
+{
+    printf 'set -eu\nkeep=0\npgo_bg_pids=\n'
+    for _fn in die phase pgo_pid_alive pgo_kill_pids stop_pgo_bg cleanup require_pos_int \
+        resolve_pgo_train_jobs log_cpu_topology pgo_lsp_msg pgo_step_tmp pgo_copy_dir \
+        pgo_run_guarded pgo_train_step pgo_train_post_step pgo_train_lane \
+        pgo_train_fail pgo_train_wait_all run_pgo_train; do
+        sed -n "/^${_fn}() {/,/^}$/p" "$blcr"
+    done
+} > "$pgo_tdir/lib.sh" || exit 2
+assert_ok "extracted PGO helpers parse under POSIX sh" sh -n "$pgo_tdir/lib.sh"
+
+for _case in "1::1" "2::2" "3::2" "4::2" "16::2" "32::2" "16:1:1" "16:4:4" "4:8:8" "16:4096:4096"; do
+    _bj=${_case%%:*}
+    _rest=${_case#*:}
+    _ov=${_rest%%:*}
+    _want=${_rest#*:}
+    _got=$(sh -c '. "$1"; require_pos_int BLOOD_JOBS "$2"; resolve_pgo_train_jobs "$2" "$3"; printf "%s" "$pgo_train_jobs"' _ "$pgo_tdir/lib.sh" "$_bj" "$_ov" 2>"$last_err") || _got="ERR:$?"
+    if [ "$_got" = "$_want" ]; then
+        pass "resolve_pgo_train_jobs jobs=$_bj override='${_ov}' -> $_want"
+    else
+        bad "resolve_pgo_train_jobs jobs=$_bj override='${_ov}' got='$_got' want='$_want' err=$(cat "$last_err")"
+    fi
+done
+for _bad in 0 04 -1 abc 4097 99999999999; do
+    _brc=0
+    sh -c '. "$1"; resolve_pgo_train_jobs 8 "$2"' _ "$pgo_tdir/lib.sh" "$_bad" >"$last_out" 2>"$last_err" || _brc=$?
+    if [ "$_brc" -eq 2 ]; then
+        pass "resolve_pgo_train_jobs rejects '$_bad' (exit 2)"
+    else
+        bad "resolve_pgo_train_jobs accepted '$_bad' (rc=$_brc)"
+    fi
+done
+for _bad in 0 02 abc 99999999999; do
+    _brc=0
+    sh -c '. "$1"; require_pos_int BLOOD_JOBS "$2"' _ "$pgo_tdir/lib.sh" "$_bad" >"$last_out" 2>"$last_err" || _brc=$?
+    if [ "$_brc" -eq 2 ]; then
+        pass "require_pos_int rejects BLOOD_JOBS='$_bad' (exit 2)"
+    else
+        bad "require_pos_int accepted BLOOD_JOBS='$_bad' (rc=$_brc)"
+    fi
+done
+
+cat > "$pgo_tdir/bin/nproc" <<'EOF'
+#!/bin/sh
+printf '32\n'
+EOF
+cat > "$pgo_tdir/bin/lscpu" <<'EOF'
+#!/bin/sh
+printf 'Model name:          TestCPU: Rev 2\n'
+printf 'CPU(s):              32\n'
+printf 'L3 cache:            128 MiB (4 instances)\n'
+printf 'NUMA node0 CPU(s):   0-15\n'
+printf 'Flags:               ignored_flag\n'
+EOF
+cat > "$pgo_tdir/bin/timeout" <<'EOF'
+#!/bin/sh
+shift
+exec "$@"
+EOF
+chmod +x "$pgo_tdir/bin/nproc" "$pgo_tdir/bin/lscpu" "$pgo_tdir/bin/timeout" || exit 2
+run_ok "log_cpu_topology prints stubbed nproc and lscpu" \
+    env PATH="$pgo_tdir/bin:$PATH" sh -c '. "$1"; log_cpu_topology' _ "$pgo_tdir/lib.sh"
+assert_ok "log_cpu_topology includes nproc=32" grep -q '^  cpu-topo   nproc=32 ' "$last_out"
+assert_ok "log_cpu_topology preserves colon in Model name" grep -qxF '  lscpu      Model name: TestCPU: Rev 2' "$last_out"
+assert_ok "log_cpu_topology includes L3 cache" grep -qxF '  lscpu      L3 cache: 128 MiB (4 instances)' "$last_out"
+assert_ok "log_cpu_topology omits noisy Flags line" sh -c '! grep -q ignored_flag "$1"' _ "$last_out"
+
+mk_pgo_work() {
+    _pw="$pgo_tdir/$1"
+    chmod -R u+rwX "$_pw" 2>/dev/null || :
+    rm -rf "$_pw"
+    mkdir -p "$_pw/bin" "$_pw/logs" "$_pw/tmp" "$_pw/home" "$_pw/profraw" "$_pw/src" "$_pw/rec" || exit 2
+    printf 'key\n' > "$_pw/home/plan.key"
+    cat > "$_pw/bin/blood-pgo-gen" <<'EOF'
+#!/bin/sh
+set -eu
+rec=$STUB_REC
+# Identify step from LLVM_PROFILE_FILE (blood-<id>-%p-%m.profraw).
+base=${LLVM_PROFILE_FILE##*/}
+id=${base#blood-}
+id=${id%%-%p-*}
+db=$2
+if [ "$id" = check ]; then
+    mkdir -p "$db/k2"
+    printf 'sealed\n' > "$db/k2/sentinel"
+    chmod 0444 "$db/k2/sentinel"
+else
+    if [ ! -f "$rec/check.done" ]; then
+        printf 'ORDER_ERR: %s started before check finished\n' "$id" >&2
+        exit 91
+    fi
+    if [ ! -f "$db/k2/sentinel" ] || [ ! -f "$HOME/plan.key" ]; then
+        printf 'COPY_ERR: %s missing copied db/home sentinel\n' "$id" >&2
+        exit 93
+    fi
+fi
+if [ "$id" = lsp ]; then
+    for s in show-sig show-callers show-expanded map lint test; do
+        if [ ! -f "$rec/$s.done" ]; then
+            printf 'ORDER_ERR: lsp started before %s finished\n' "$s" >&2
+            exit 92
+        fi
+    done
+    cat > "$rec/lsp.stdin"
+fi
+if [ "$id" = map ] || [ "$id" = emit-ir ]; then
+    ls -i "$db/k2/sentinel" | awk '{print $1}' > "$rec/$id.inode"
+fi
+printf 'jobs=%s threads=%s lto=%s pgen=%s puse=%s home=%s tmp=%s args=%s\n' \
+    "${BLOOD_JOBS:-}" "${BLOOD_THREADS:-}" "${BLOOD_LTO:-unset}" \
+    "${BLOOD_PGO_GENERATE:-unset}" "${BLOOD_PGO_USE:-unset}" "${HOME:-}" "${TMPDIR:-}" "$*" > "$rec/$id.env"
+case " ${STUB_SLEEP_STEPS:-} " in
+    *" $id "*)
+        printf '%s\n' "$$" > "$rec/$id.pid.tmp"
+        mv "$rec/$id.pid.tmp" "$rec/$id.pid"
+        exec sleep 30
+        ;;
+esac
+if [ "${STUB_OVERLAP:-0}" = 1 ]; then
+    case $id in
+        emit-ir|map)
+            : > "$rec/$id.running"
+            _i=0
+            while [ "$_i" -lt 100 ]; do
+                if [ -f "$rec/emit-ir.running" ] && [ -f "$rec/map.running" ]; then
+                    : > "$rec/overlapped"
+                    break
+                fi
+                sleep 0.1 2>/dev/null || sleep 1
+                _i=$((_i + 1))
+            done
+            ;;
+    esac
+fi
+if [ "${STUB_FAIL_STEP:-}" = "$id" ]; then
+    for _ws in ${STUB_SLEEP_STEPS:-}; do
+        _i=0
+        while [ ! -s "$rec/$_ws.pid" ] && [ "$_i" -lt 100 ]; do
+            sleep 0.1 2>/dev/null || sleep 1
+            _i=$((_i + 1))
+        done
+    done
+    printf 'boom from %s\n' "$id" >&2
+    exit "${STUB_FAIL_RC:-7}"
+fi
+if [ "$id" = emit-ir ]; then
+    mkdir -p "$TMPDIR/ir" && printf 'ir\n' > "$TMPDIR/ir/a.ll"
+fi
+pfile=$(printf '%s' "$LLVM_PROFILE_FILE" | sed "s/%p/$$/g; s/%m/deadbeef/g")
+if [ "${STUB_EMPTY_PROF:-}" = "$id" ]; then
+    : > "$pfile"
+elif [ "${STUB_SKIP_PROF:-}" != "$id" ]; then
+    printf 'profraw:%s\n' "$id" > "$pfile"
+fi
+: > "$rec/$id.done"
+EOF
+    chmod +x "$_pw/bin/blood-pgo-gen" || exit 2
+}
+
+mk_pgo_work w16
+run_ok "run_pgo_train parallel-2 (jobs=16, train_jobs=2) succeeds" \
+    env PATH="$pgo_tdir/bin:$PATH" STUB_REC="$pgo_tdir/w16/rec" STUB_OVERLAP=1 \
+    BLOOD_LTO=thin BLOOD_PGO_GENERATE=/x BLOOD_PGO_USE=/y BLOOD_JOBS=16 \
+    sh -c '. "$1"; work=$2; jobs=16; resolve_pgo_train_jobs "$jobs" ""; run_pgo_train; printf "COUNT=%s\n" "$profraw_count"' _ "$pgo_tdir/lib.sh" "$pgo_tdir/w16"
+assert_ok "parallel-2 reports 9 profraw files" grep -qxF 'COUNT=9' "$last_out"
+assert_ok "parallel-2 reports mode and train_jobs" grep -qF '(train_jobs=2, post_check=parallel-2)' "$last_out"
+assert_ok "parallel-2 overlaps emit-ir and map concurrently" test -f "$pgo_tdir/w16/rec/overlapped"
+assert_ok "parallel-2 copies train-db to distinct inodes (no shared flocks)" \
+    sh -c '[ "$(cat "$1")" != "$(cat "$2")" ]' _ "$pgo_tdir/w16/rec/emit-ir.inode" "$pgo_tdir/w16/rec/map.inode"
+assert_ok "parallel-2 emits 9 UTC start lines" sh -c '[ "$(grep -cE "^  \[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\] pgo-step   [^ ]+ start \(jobs=2\)$" "$1")" -eq 9 ]' _ "$last_out"
+assert_ok "parallel-2 emits 9 UTC done lines" sh -c '[ "$(grep -cE "^  \[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\] pgo-step   [^ ]+ done rc=0 elapsed=[0-9]+s$" "$1")" -eq 9 ]' _ "$last_out"
+for _s in check emit-ir; do
+    assert_ok "parallel-2 step $_s uses primary db/home and caps jobs=2 threads=2" \
+        grep -qF "jobs=2 threads=2 lto=unset pgen=unset puse=unset home=$pgo_tdir/w16/home tmp=$pgo_tdir/w16/tmp/pgo-train-$_s args=--db $pgo_tdir/w16/train-db " "$pgo_tdir/w16/rec/$_s.env"
+done
+for _s in show-sig show-callers show-expanded map lint test lsp; do
+    assert_ok "parallel-2 aux step $_s uses isolated db/home and caps jobs=2 threads=2" \
+        grep -qF "jobs=2 threads=2 lto=unset pgen=unset puse=unset home=$pgo_tdir/w16/home-aux tmp=$pgo_tdir/w16/tmp/pgo-train-$_s args=--db $pgo_tdir/w16/train-db-aux " "$pgo_tdir/w16/rec/$_s.env"
+done
+for _s in emit-ir show-sig show-callers show-expanded map lint test; do
+    assert_ok "parallel-2 step $_s keeps stock --frozen without --read-only-store" \
+        sh -c 'grep -qF -- " --frozen " "$1" && ! grep -qF -- "--read-only-store" "$1"' _ "$pgo_tdir/w16/rec/$_s.env"
+done
+for _s in check lsp; do
+    assert_ok "parallel-2 step $_s omits --frozen and --read-only-store" \
+        sh -c '! grep -qE -- "--(frozen|read-only-store)" "$1"' _ "$pgo_tdir/w16/rec/$_s.env"
+done
+assert_ok "parallel-2 lsp receives initialize request" \
+    grep -qF '"method":"initialize"' "$pgo_tdir/w16/rec/lsp.stdin"
+assert_ok "parallel-2 lsp receives initialized notification" \
+    grep -qF '{"jsonrpc":"2.0","method":"initialized","params":{}}' "$pgo_tdir/w16/rec/lsp.stdin"
+assert_ok "parallel-2 lsp receives shutdown request" \
+    grep -qF '{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}' "$pgo_tdir/w16/rec/lsp.stdin"
+assert_ok "parallel-2 lsp receives exit notification (no id)" \
+    grep -qF '{"jsonrpc":"2.0","method":"exit","params":null}' "$pgo_tdir/w16/rec/lsp.stdin"
+assert_ok "parallel-2 cleans up per-step TMPDIRs, train-db-aux (0444 file) and home-aux" \
+    sh -c '[ -z "$(find "$1/tmp" -maxdepth 1 -name "pgo-train-*" -print)" ] && [ ! -e "$1/train-db-aux" ] && [ ! -e "$1/home-aux" ]' _ "$pgo_tdir/w16"
+
+for _sj in 1 2 3; do
+    mk_pgo_work "ws$_sj"
+    run_ok "run_pgo_train serial (jobs=$_sj) succeeds" \
+        env PATH="$pgo_tdir/bin:$PATH" STUB_REC="$pgo_tdir/ws$_sj/rec" \
+        sh -c '. "$1"; work=$2; jobs=$3; pgo_train_jobs=$3; run_pgo_train; printf "COUNT=%s\n" "$profraw_count"' _ "$pgo_tdir/lib.sh" "$pgo_tdir/ws$_sj" "$_sj"
+    assert_ok "serial (jobs=$_sj) reports 9 profraw and shares primary train-db" \
+        sh -c 'grep -qxF COUNT=9 "$1" && grep -qF post_check=serial "$1" && grep -qF "args=--db $2/train-db " "$2/rec/map.env"' _ "$last_out" "$pgo_tdir/ws$_sj"
+done
+
+mk_pgo_work wfail_aux
+_frc=0
+env PATH="$pgo_tdir/bin:$PATH" STUB_REC="$pgo_tdir/wfail_aux/rec" STUB_FAIL_STEP=lint STUB_FAIL_RC=5 STUB_SLEEP_STEPS=emit-ir \
+    sh -c '. "$1"; work=$2; jobs=4; pgo_train_jobs=4; run_pgo_train' _ "$pgo_tdir/lib.sh" "$pgo_tdir/wfail_aux" >"$last_out" 2>"$last_err" || _frc=$?
+_spid=$(cat "$pgo_tdir/wfail_aux/rec/emit-ir.pid" 2>/dev/null || true)
+if [ "$_frc" -eq 2 ] && grep -qF "step 'lint' failed (rc=5" "$last_err" && grep -qF 'boom from lint' "$last_err" && [ -n "$_spid" ] && ! kill -0 "$_spid" 2>/dev/null; then
+    pass "parallel-2 reports failing step 'lint' (not lane) and terminates emit-ir (no orphan)"
+else
+    [ -n "$_spid" ] && kill -KILL "$_spid" 2>/dev/null || :
+    bad "parallel-2 aux fail-fast/orphan check failed (rc=$_frc pid=$_spid err=$(cat "$last_err"))"
+fi
+
+mk_pgo_work wfail_ir
+_frc=0
+env PATH="$pgo_tdir/bin:$PATH" STUB_REC="$pgo_tdir/wfail_ir/rec" STUB_FAIL_STEP=emit-ir STUB_FAIL_RC=9 \
+    sh -c '. "$1"; work=$2; jobs=8; pgo_train_jobs=4; run_pgo_train' _ "$pgo_tdir/lib.sh" "$pgo_tdir/wfail_ir" >"$last_out" 2>"$last_err" || _frc=$?
+if [ "$_frc" -eq 2 ] && grep -qF "step 'emit-ir' failed (rc=9" "$last_err" && grep -qF 'boom from emit-ir' "$last_err"; then
+    pass "parallel-2 reports failing emit-ir step and log tail"
+else
+    bad "parallel-2 emit-ir failure check failed (rc=$_frc err=$(cat "$last_err"))"
+fi
+
+mk_pgo_work wchk
+_frc=0
+env PATH="$pgo_tdir/bin:$PATH" STUB_REC="$pgo_tdir/wchk/rec" STUB_FAIL_STEP=check STUB_FAIL_RC=3 \
+    sh -c '. "$1"; work=$2; jobs=8; pgo_train_jobs=4; run_pgo_train' _ "$pgo_tdir/lib.sh" "$pgo_tdir/wchk" >"$last_out" 2>"$last_err" || _frc=$?
+if [ "$_frc" -eq 2 ] && grep -qF "step 'check' failed (rc=3" "$last_err" && [ ! -f "$pgo_tdir/wchk/rec/map.env" ]; then
+    pass "run_pgo_train stops before post-check steps when check fails"
+else
+    bad "run_pgo_train check failure did not stop early (rc=$_frc err=$(cat "$last_err"))"
+fi
+
+mk_pgo_work wempty
+_frc=0
+env PATH="$pgo_tdir/bin:$PATH" STUB_REC="$pgo_tdir/wempty/rec" STUB_EMPTY_PROF=map \
+    sh -c '. "$1"; work=$2; jobs=4; pgo_train_jobs=4; run_pgo_train' _ "$pgo_tdir/lib.sh" "$pgo_tdir/wempty" >"$last_out" 2>"$last_err" || _frc=$?
+if [ "$_frc" -eq 2 ] && grep -qF "step 'map' produced no non-empty .profraw" "$last_err"; then
+    pass "run_pgo_train fails closed when a step writes an empty .profraw"
+else
+    bad "run_pgo_train empty profraw check failed (rc=$_frc err=$(cat "$last_err"))"
+fi
+
+mk_pgo_work wterm
+env PATH="$pgo_tdir/bin:$PATH" STUB_REC="$pgo_tdir/wterm/rec" STUB_SLEEP_STEPS="emit-ir map" \
+    sh -c '. "$1"; work=$2; keep=1; trap cleanup EXIT; trap "exit 143" TERM; jobs=8; pgo_train_jobs=4; run_pgo_train' \
+    _ "$pgo_tdir/lib.sh" "$pgo_tdir/wterm" >"$last_out" 2>"$last_err" &
+_tparent=$!
+_ti=0
+while { [ ! -s "$pgo_tdir/wterm/rec/emit-ir.pid" ] || [ ! -s "$pgo_tdir/wterm/rec/map.pid" ]; } && [ "$_ti" -lt 100 ]; do
+    sleep 0.1 2>/dev/null || sleep 1
+    _ti=$((_ti + 1))
+done
+_spid_ir=$(cat "$pgo_tdir/wterm/rec/emit-ir.pid" 2>/dev/null || true)
+_spid_map=$(cat "$pgo_tdir/wterm/rec/map.pid" 2>/dev/null || true)
+kill -TERM "$_tparent" 2>/dev/null || :
+_trc=0
+wait "$_tparent" || _trc=$?
+if [ "$_trc" -eq 143 ] && [ -n "$_spid_ir" ] && [ -n "$_spid_map" ] && ! kill -0 "$_spid_ir" 2>/dev/null && ! kill -0 "$_spid_map" 2>/dev/null; then
+    pass "SIGTERM to parent mid-parallel-2 exits 143 and terminates both lanes (no orphan)"
+else
+    [ -n "$_spid_ir" ] && kill -KILL "$_spid_ir" 2>/dev/null || :
+    [ -n "$_spid_map" ] && kill -KILL "$_spid_map" 2>/dev/null || :
+    bad "SIGTERM parent cleanup failed (rc=$_trc ir=$_spid_ir map=$_spid_map err=$(cat "$last_err"))"
+fi
+chmod -R u+rwX "$pgo_tdir" 2>/dev/null || :
 # --- ci.yml api-diff --upgrade selection ignores user-facing pending notes -------------------
 ci_yml=$root/.github/workflows/ci.yml
 if [ -f "$ci_yml" ]; then
