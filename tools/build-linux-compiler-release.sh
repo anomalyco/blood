@@ -80,7 +80,12 @@ phase() {
     printf '  [%s] %-10s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$2"
 }
 
-pgo_bg_pids=
+pgo_ir_pid=
+pgo_fg_pid=
+pgo_ir_t0=0
+pgo_fg_t0=0
+pgo_pending_sig=
+
 pgo_pid_alive() { # <pid> (false once exited or zombie)
     kill -0 "$1" 2>/dev/null || return 1
     if [ -r "/proc/$1/stat" ]; then
@@ -91,17 +96,15 @@ pgo_pid_alive() { # <pid> (false once exited or zombie)
     return 0
 }
 
-# Terminate and reap child PIDs, retrying TERM (in case the first landed between
-# fork and exec in dash) and escalating to KILL after <ticks> x 0.05s.
-pgo_kill_pids() { # <ticks> <pid>...
-    _kp_ticks=$1
-    shift
+# Terminate and reap active PGO training children, retrying TERM (in case the
+# first landed between fork and exec in dash) and escalating to KILL after ~2s.
+stop_pgo_bg() {
+    # shellcheck disable=SC2086
+    set -- $pgo_fg_pid $pgo_ir_pid
     [ $# -gt 0 ] || return 0
-    for _kp in "$@"; do
-        kill -TERM "$_kp" 2>/dev/null || :
-    done
+    for _kp in "$@"; do kill -TERM "$_kp" 2>/dev/null || :; done
     _kp_i=0
-    while [ "$_kp_i" -lt "$_kp_ticks" ]; do
+    while [ "$_kp_i" -lt 40 ]; do
         _kp_any=0
         for _kp in "$@"; do
             if pgo_pid_alive "$_kp"; then
@@ -116,25 +119,16 @@ pgo_kill_pids() { # <ticks> <pid>...
         _kp_i=$((_kp_i + 1))
     done
     for _kp in "$@"; do
-        if pgo_pid_alive "$_kp"; then
-            kill -KILL "$_kp" 2>/dev/null || :
-        fi
+        if pgo_pid_alive "$_kp"; then kill -KILL "$_kp" 2>/dev/null || :; fi
     done
-    for _kp in "$@"; do
-        wait "$_kp" 2>/dev/null || :
-    done
-}
-
-stop_pgo_bg() {
-    if [ -n "$pgo_bg_pids" ]; then
-        # shellcheck disable=SC2086
-        pgo_kill_pids 40 $pgo_bg_pids
-        pgo_bg_pids=
-    fi
+    for _kp in "$@"; do wait "$_kp" 2>/dev/null || :; done
+    pgo_fg_pid=
+    pgo_ir_pid=
 }
 
 cleanup() {
     status=$?
+    trap '' HUP INT TERM
     stop_pgo_bg
     if [ -n "$work" ] && [ -d "$work" ]; then
         chmod -R u+rwX "$work" 2>/dev/null || :
@@ -146,10 +140,13 @@ cleanup() {
     fi
     exit "$status"
 }
+install_signal_traps() {
+    trap 'trap "" HUP INT TERM; exit 129' HUP
+    trap 'trap "" HUP INT TERM; exit 130' INT
+    trap 'trap "" HUP INT TERM; exit 143' TERM
+}
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+install_signal_traps
 
 target=linux-x86_64
 while [ $# -gt 0 ]; do
@@ -536,30 +533,32 @@ sha256_file() {
     $sha256 "$1" | awk '{ print $1 }'
 }
 
-require_pos_int() {
-    case $2 in
-        '' | 0* | *[!0-9]*) die "$1 must be a positive integer: '$2'" ;;
-    esac
-    [ "${#2}" -le 9 ] || die "$1 is out of range: '$2'"
-}
-
 resolve_pgo_train_jobs() {
     _rtj_build=$1
     _rtj_raw=$2
     if [ -n "$_rtj_raw" ]; then
-        require_pos_int BLOOD_PGO_TRAIN_JOBS "$_rtj_raw"
+        case $_rtj_raw in
+            *[!0-9]*) die "BLOOD_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'" ;;
+        esac
+        _rtj_val=${_rtj_raw#"${_rtj_raw%%[!0]*}"}
+        [ -n "$_rtj_val" ] || die "BLOOD_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'"
         # PoolTasks ignores BLOOD_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
-        [ "$_rtj_raw" -le 4096 ] || die "BLOOD_PGO_TRAIN_JOBS must be at most 4096: '$_rtj_raw'"
-        pgo_train_jobs=$_rtj_raw
+        if [ "${#_rtj_val}" -gt 4 ] || [ "$_rtj_val" -gt 4096 ]; then
+            die "BLOOD_PGO_TRAIN_JOBS must be at most 4096: '$_rtj_raw'"
+        fi
+        pgo_train_jobs=$_rtj_val
     elif [ "$_rtj_build" -gt 2 ]; then
         pgo_train_jobs=2
     else
-        pgo_train_jobs=$_rtj_build
+        pgo_train_jobs=${_rtj_build#"${_rtj_build%%[!0]*}"}
     fi
 }
 
 jobs=${BLOOD_JOBS:-2}
-require_pos_int BLOOD_JOBS "$jobs"
+case $jobs in
+    '' | *[!0-9]*) die "BLOOD_JOBS must be a positive integer: '$jobs'" ;;
+esac
+[ "$jobs" -ge 1 ] || die "BLOOD_JOBS must be a positive integer: '$jobs'"
 pgo_train_jobs=
 resolve_pgo_train_jobs "$jobs" "${BLOOD_PGO_TRAIN_JOBS:-}"
 
@@ -770,29 +769,12 @@ log_cpu_topology() {
     _nproc=$(nproc 2>/dev/null || printf 'unknown')
     _allowed=$(awk '/^Cpus_allowed_list:/ { print $2; exit }' /proc/self/status 2>/dev/null || :)
     _mem=$(awk '/^MemTotal:/ { printf "%.1f GiB", $2 / 1048576; exit }' /proc/meminfo 2>/dev/null || :)
-    _l3=$(
-        for _d in /sys/devices/system/cpu/cpu*/cache/index*; do
-            [ -r "$_d/level" ] && [ -r "$_d/shared_cpu_list" ] || continue
-            _lvl=
-            IFS= read -r _lvl < "$_d/level" 2>/dev/null || continue
-            [ "$_lvl" = 3 ] || continue
-            _grp=
-            IFS= read -r _grp < "$_d/shared_cpu_list" 2>/dev/null || continue
-            if [ -n "$_grp" ]; then
-                printf '%s\n' "$_grp"
-            fi
-        done | LC_ALL=C sort -u | sort -n | paste -sd ';' -
-    ) || _l3=
+    _l3=$(awk 'FNR==1 && $0=="3" { f=FILENAME; sub(/level$/, "shared_cpu_list", f); if ((getline g < f) > 0 && g != "") print g; close(f) }' \
+        /sys/devices/system/cpu/cpu*/cache/index*/level 2>/dev/null | LC_ALL=C sort -u | sort -n | paste -sd ';' - || :)
     printf '  cpu-topo   nproc=%s allowed=%s mem=%s l3=[%s]\n' \
         "$_nproc" "${_allowed:-unknown}" "${_mem:-unknown}" "${_l3:-unknown}"
     if command -v lscpu >/dev/null 2>&1; then
-        lscpu 2>/dev/null | awk '
-            /^(Model name|CPU\(s\)|On-line CPU\(s\) list|Thread\(s\) per core|Core\(s\) per socket|Socket\(s\)|NUMA node\(s\)|NUMA node[0-9]+ CPU\(s\)|L2 cache|L3 cache):/ {
-                k = $0; sub(/:.*/, "", k)
-                v = $0; sub(/^[^:]*:[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v)
-                printf "  lscpu      %s: %s\n", k, v
-            }
-        ' || :
+        lscpu 2>/dev/null | awk '/^(Model name|Socket\(s\)|Core\(s\) per socket|Thread\(s\) per core|NUMA node[^:]*|L3 cache):/ { sub(/:[[:space:]]*/, ": "); sub(/[[:space:]]+$/, ""); print "  lscpu      " $0 }' || :
     fi
 }
 printf '  jobs       %s\n' "$jobs"
@@ -916,10 +898,6 @@ pgo_lsp_msg() {
     printf 'Content-Length: %s\r\n\r\n%s' "$_len" "$1"
 }
 
-pgo_step_tmp() {
-    printf '%s/tmp/pgo-train-%s' "$work" "$1"
-}
-
 pgo_copy_dir() { # <src> <dst> (distinct inodes so lanes never share flocks or in-place writes)
     if cp --version 2>/dev/null | grep -q 'GNU'; then
         cp -a --reflink=auto -- "$1" "$2"
@@ -928,152 +906,89 @@ pgo_copy_dir() { # <src> <dst> (distinct inodes so lanes never share flocks or i
     fi
 }
 
-# Run a child command in the background and wait, deferring termination across
-# `&` .. `_gpid=$!` so a signal cannot exit before the child PID is recorded.
-# Call in the tracked background process (not an extra subshell).
-pgo_run_guarded() { # <kill-ticks> <cmd...>
-    _rg_ticks=$1
-    shift
-    _term=
-    _gpid=
-    trap '_term=1' HUP INT TERM
-    "$@" &
-    _gpid=$!
-    trap 'trap "" HUP INT TERM; pgo_kill_pids "$_rg_ticks" "$_gpid"; exit 143' HUP INT TERM
-    if [ -n "$_term" ]; then
-        trap '' HUP INT TERM
-        pgo_kill_pids "$_rg_ticks" "$_gpid"
-        exit 143
-    fi
-    _rg_rc=0
-    wait "$_gpid" || _rg_rc=$?
-    trap - HUP INT TERM
-    return "$_rg_rc"
-}
-
-# Run one instrumented training step (own TMPDIR, log, HOME and profraw prefix),
-# forwarding termination signals so stop_pgo_bg leaves no orphans. Invoke with &.
-pgo_train_step() { # <id> <quiet|keep> <home> <cmd...>
-    _id=$1
-    _out_mode=$2
-    _home=$3
-    shift 3
-    _log="$work/logs/pgo-train-$_id.log"
-    _tmp=$(pgo_step_tmp "$_id")
-    rm -rf "$_tmp" && mkdir -p "$_tmp" || exit $?
+# Replace the forked shell directly via exec so the parent's tracked PID is the
+# training command itself (no wrapper shell). Keeps stock --frozen flags (not
+# --read-only-store, which fails `show --expanded` and skips warm-read,
+# lint-cache and test-cohort/object write paths).
+pgo_exec_step() { # <id> <db> <home> <tmp> <log>
+    _gen="$work/bin/blood-pgo-gen"
     unset BLOOD_LTO BLOOD_NO_LTO BLOOD_PGO_GENERATE BLOOD_PGO_USE 2>/dev/null || true
     export BLOOD_JOBS="$pgo_train_jobs" BLOOD_THREADS="$pgo_train_jobs"
-    export HOME="$_home" TMPDIR="$_tmp"
-    export LLVM_PROFILE_FILE="$work/profraw/blood-${_id}-%p-%m.profraw"
-    _t0=$(date -u +%s)
-    phase pgo-step "$_id start (jobs=$pgo_train_jobs)"
-    printf '== pgo-train: %s (jobs=%s) ==\n' "$_id" "$pgo_train_jobs" > "$_log"
-    _rc=0
-    if [ "$_out_mode" = quiet ]; then
-        pgo_run_guarded 10 "$@" >/dev/null 2>>"$_log" || _rc=$?
-    else
-        pgo_run_guarded 10 "$@" >>"$_log" 2>&1 || _rc=$?
-    fi
-    rm -rf "$_tmp" || :
-    _t1=$(date -u +%s)
-    phase pgo-step "$_id done rc=$_rc elapsed=$((_t1 - _t0))s"
-    exit "$_rc"
-}
-
-# Single definition of every post-check training step, keeping stock --frozen flags
-# (not --read-only-store, which fails `show --expanded` and skips warm-read,
-# lint-cache and test-cohort/object write paths).
-pgo_train_post_step() { # <id> <db> <home>
-    _gen="$work/bin/blood-pgo-gen"
+    export HOME="$3" TMPDIR="$4"
+    export LLVM_PROFILE_FILE="$work/profraw/blood-$1-%p-%m.profraw"
     case $1 in
-        emit-ir)       pgo_train_step emit-ir keep "$3" "$_gen" --db "$2" --frozen build --emit ir blood.drive.main -o "$(pgo_step_tmp emit-ir)/ir" ;;
-        show-sig)      pgo_train_step show-sig quiet "$3" "$_gen" --db "$2" --frozen show --sig --docs blood.drive.main ;;
-        show-callers)  pgo_train_step show-callers quiet "$3" "$_gen" --db "$2" --frozen show --callers --kind all blood.cfg.Cfg ;;
-        show-expanded) pgo_train_step show-expanded quiet "$3" "$_gen" --db "$2" --frozen show --expanded blood.cfg.Cfg ;;
-        map)           pgo_train_step map quiet "$3" "$_gen" --db "$2" --frozen map --sig --deps --hotspots compiler/cfg/ ;;
-        lint)          pgo_train_step lint quiet "$3" "$_gen" --db "$2" --frozen lint compiler/cfg/ ;;
-        test)          pgo_train_step test keep "$3" "$_gen" --db "$2" --frozen test compiler/cfg/array_eq_tests.blood ;;
-        lsp)
-            # `blood lsp` does not accept --frozen; redirect stdin inside sh -c because
-            # backgrounded commands in POSIX sh default stdin to /dev/null.
-            # shellcheck disable=SC2016
-            pgo_train_step lsp quiet "$3" sh -c 'exec timeout 60 "$1" --db "$2" lsp --stdio < "$3"' _ "$_gen" "$2" "$work/tmp/pgo-train-lsp.in"
-            ;;
-        *)             die "unknown PGO training step: '$1'" ;;
+        check)         exec "$_gen" --db "$2" check . >>"$5" 2>&1 ;;
+        emit-ir)       exec "$_gen" --db "$2" --frozen build --emit ir blood.drive.main -o "$4/ir" >>"$5" 2>&1 ;;
+        show-sig)      exec "$_gen" --db "$2" --frozen show --sig --docs blood.drive.main >/dev/null 2>>"$5" ;;
+        show-callers)  exec "$_gen" --db "$2" --frozen show --callers --kind all blood.cfg.Cfg >/dev/null 2>>"$5" ;;
+        show-expanded) exec "$_gen" --db "$2" --frozen show --expanded blood.cfg.Cfg >/dev/null 2>>"$5" ;;
+        map)           exec "$_gen" --db "$2" --frozen map --sig --deps --hotspots compiler/cfg/ >/dev/null 2>>"$5" ;;
+        lint)          exec "$_gen" --db "$2" --frozen lint compiler/cfg/ >/dev/null 2>>"$5" ;;
+        test)          exec "$_gen" --db "$2" --frozen test compiler/cfg/array_eq_tests.blood >>"$5" 2>&1 ;;
+        # `blood lsp` does not accept --frozen; redirect stdin after fork (async default is /dev/null).
+        lsp)           exec timeout 60 "$_gen" --db "$2" lsp --stdio <"$work/tmp/pgo-train-lsp.in" >/dev/null 2>>"$5" ;;
+        *)             printf 'unknown PGO training step: %s\n' "$1" >&2; exit 2 ;;
     esac
 }
 
-# Run a sequence of post-check steps in one backgrounded lane; invoke directly with &.
-pgo_train_lane() { # <lane-name> <db> <home> <id>...
-    _lane=$1
-    _ldb=$2
-    _lhome=$3
-    shift 3
-    for _sid in "$@"; do
-        _src=0
-        pgo_run_guarded 22 pgo_train_post_step "$_sid" "$_ldb" "$_lhome" || _src=$?
-        if [ "$_src" -ne 0 ]; then
-            printf '%s\n' "$_sid" > "$work/logs/pgo-train-lane-$_lane.failed"
-            exit "$_src"
-        fi
-    done
-    exit 0
+# Launch one training step into slot `fg` or `ir`, deferring HUP/INT/TERM across
+# `&` and PID registration so cleanup cannot miss the child; first signal wins.
+pgo_start_step() { # <fg|ir> <id> <db> <home>
+    _ps_slot=$1; _ps_id=$2; _ps_db=$3; _ps_home=$4
+    _ps_tmp="$work/tmp/pgo-train-$_ps_id"
+    _ps_log="$work/logs/pgo-train-$_ps_id.log"
+    rm -rf "$_ps_tmp" && mkdir -p "$_ps_tmp" || die "cannot create temp dir: $_ps_tmp"
+    printf '== pgo-train: %s (jobs=%s) ==\n' "$_ps_id" "$pgo_train_jobs" > "$_ps_log"
+    _ps_t0=$(date -u +%s)
+    phase pgo-step "$_ps_id start (jobs=$pgo_train_jobs)"
+    pgo_pending_sig=
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=129' HUP
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=130' INT
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=143' TERM
+    pgo_exec_step "$_ps_id" "$_ps_db" "$_ps_home" "$_ps_tmp" "$_ps_log" &
+    if [ "$_ps_slot" = ir ]; then
+        pgo_ir_pid=$!; pgo_ir_t0=$_ps_t0
+    else
+        pgo_fg_pid=$!; pgo_fg_t0=$_ps_t0
+    fi
+    [ -z "$pgo_pending_sig" ] || { trap '' HUP INT TERM; exit "$pgo_pending_sig"; }
+    install_signal_traps
+    [ -z "$pgo_pending_sig" ] || { trap '' HUP INT TERM; exit "$pgo_pending_sig"; }
 }
 
-pgo_train_fail() { # <id> <rc>
-    _flog="$work/logs/pgo-train-$1.log"
-    if [ -f "$_flog" ]; then
-        tail -n 40 "$_flog" >&2
+pgo_finish_step() { # <fg|ir> <id>
+    _pf_slot=$1; _pf_id=$2
+    if [ "$_pf_slot" = ir ]; then
+        _pf_pid=$pgo_ir_pid; _pf_t0=$pgo_ir_t0
+    else
+        _pf_pid=$pgo_fg_pid; _pf_t0=$pgo_fg_t0
     fi
-    die "PGO training step '$1' failed (rc=$2, log: $_flog)"
+    _pf_rc=0
+    wait "$_pf_pid" || _pf_rc=$?
+    if [ "$_pf_slot" = ir ]; then pgo_ir_pid=; else pgo_fg_pid=; fi
+    rm -rf "$work/tmp/pgo-train-$_pf_id" || :
+    _pf_t1=$(date -u +%s)
+    phase pgo-step "$_pf_id done rc=$_pf_rc elapsed=$((_pf_t1 - _pf_t0))s"
+    if [ "$_pf_rc" -ne 0 ]; then
+        _pf_log="$work/logs/pgo-train-$_pf_id.log"
+        [ ! -f "$_pf_log" ] || tail -n 40 "$_pf_log" >&2
+        die "PGO training step '$_pf_id' failed (rc=$_pf_rc, log: $_pf_log)"
+    fi
 }
 
-# Wait on <id:pid> pairs in caller order (shorter lane first; an early failure in
-# a later-waited lane is reported once earlier-waited lanes finish).
-pgo_train_wait_all() {
-    _failed_id=
-    _failed_rc=0
-    for _entry in "$@"; do
-        _wid=${_entry%%:*}
-        _wpid=${_entry#*:}
-        _wrc=0
-        wait "$_wpid" || _wrc=$?
-        _rem=
-        for _p in $pgo_bg_pids; do
-            [ "$_p" = "$_wpid" ] || _rem="$_rem $_p"
-        done
-        pgo_bg_pids=$_rem
-        if [ "$_wrc" -ne 0 ]; then
-            _failed_id=$_wid
-            _failed_rc=$_wrc
-            break
-        fi
-    done
-    if [ -n "$_failed_id" ]; then
-        stop_pgo_bg
-        if [ -f "$work/logs/pgo-train-lane-$_failed_id.failed" ]; then
-            _failed_id=$(cat "$work/logs/pgo-train-lane-$_failed_id.failed")
-        fi
-        pgo_train_fail "$_failed_id" "$_failed_rc"
-    fi
-    pgo_bg_pids=
+pgo_run_step() { # <id> <db> <home>
+    pgo_start_step fg "$1" "$2" "$3"
+    pgo_finish_step fg "$1"
 }
 
 run_pgo_train() {
     _aux_steps='show-sig show-callers show-expanded map lint test lsp'
-    if [ "$jobs" -ge 4 ]; then
-        _mode=parallel-2
-    else
-        _mode=serial
-    fi
+    _mode=serial
+    [ "$jobs" -lt 4 ] || _mode=parallel-2
     phase pgo-train "blood-pgo-gen check/show/map/lint/emit-ir/test/lsp (train_jobs=$pgo_train_jobs, post_check=$_mode)"
 
     # Keep $work/src strictly read-only: the PGO-use build below reuses it.
-    # Run via pgo_bg_pids so SIGTERM cancels promptly and exits non-zero.
-    pgo_bg_pids=
-    pgo_train_step check keep "$work/home" "$work/bin/blood-pgo-gen" --db "$work/train-db" check . &
-    _p_chk=$!; pgo_bg_pids=$_p_chk
-    pgo_train_wait_all "check:$_p_chk"
+    pgo_run_step check "$work/train-db" "$work/home"
 
     _lsp_in="$work/tmp/pgo-train-lsp.in"
     _root_uri=$(printf 'file://%s' "$work/src" | sed 's/\\/\\\\/g; s/"/\\"/g') || die "cannot format LSP rootUri"
@@ -1084,25 +999,29 @@ run_pgo_train() {
         pgo_lsp_msg '{"jsonrpc":"2.0","method":"exit","params":null}'
     } > "$_lsp_in" || die "cannot write LSP handshake input"
 
-    # Overlap emit-ir (critical path) with the remaining steps on an isolated copy
-    # of train-db and home; each step writes its own .profraw with private counters.
-    pgo_bg_pids=
+    # Overlap emit-ir (critical path) with the parent-driven aux sequence on an
+    # isolated copy of train-db and home; each step writes its own .profraw.
     if [ "$_mode" = parallel-2 ]; then
         chmod -R u+rwX "$work/train-db-aux" "$work/home-aux" 2>/dev/null || :
         rm -rf "$work/train-db-aux" "$work/home-aux"
         pgo_copy_dir "$work/train-db" "$work/train-db-aux" || die "cannot copy PGO training store"
         pgo_copy_dir "$work/home" "$work/home-aux" || die "cannot copy PGO training home"
-        pgo_train_post_step emit-ir "$work/train-db" "$work/home" & _p_ir=$!; pgo_bg_pids=$_p_ir
-        # shellcheck disable=SC2086
-        pgo_train_lane aux "$work/train-db-aux" "$work/home-aux" $_aux_steps & _p_aux=$!; pgo_bg_pids="$pgo_bg_pids $_p_aux"
-        pgo_train_wait_all "aux:$_p_aux" "emit-ir:$_p_ir"
+        pgo_start_step ir emit-ir "$work/train-db" "$work/home"
+        for _sid in $_aux_steps; do
+            pgo_run_step "$_sid" "$work/train-db-aux" "$work/home-aux"
+            # Reap an early emit-ir exit (or failure) at the next step boundary on Linux.
+            if [ -n "$pgo_ir_pid" ] && ! pgo_pid_alive "$pgo_ir_pid"; then
+                pgo_finish_step ir emit-ir
+            fi
+        done
         chmod -R u+rwX "$work/train-db-aux" "$work/home-aux" 2>/dev/null || :
         rm -rf "$work/train-db-aux" "$work/home-aux"
+        [ -z "$pgo_ir_pid" ] || pgo_finish_step ir emit-ir
     else
         # Keep peak RAM to one instrumented compiler on BLOOD_JOBS=1..3 hosts.
-        # shellcheck disable=SC2086
-        pgo_train_lane all "$work/train-db" "$work/home" $_aux_steps emit-ir & _p_all=$!; pgo_bg_pids=$_p_all
-        pgo_train_wait_all "all:$_p_all"
+        for _sid in $_aux_steps emit-ir; do
+            pgo_run_step "$_sid" "$work/train-db" "$work/home"
+        done
     fi
     rm -f "$_lsp_in" || :
 
