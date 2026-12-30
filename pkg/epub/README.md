@@ -35,18 +35,23 @@ let summary: str = "${meta.title}: ${chapter_count} chapters, ${manifest_count} 
   whitespace-only elements are ignored), so a subtitle `dc:title` does not replace the main
   title.
 - Manifest href resolution strips an unencoded query or fragment suffix, percent-decodes the path
-  with `std.enc`, and normalizes `.`/`..` segments. Percent-decoding fails closed on malformed
-  escapes or invalid UTF-8; decoded paths fail `Error.InvalidPath` when empty, absolute,
-  Windows-volume-prefixed, or containing NUL or backslash bytes, and `..` may not escape the
-  container root.
+  with `std.enc`, and normalizes it with POSIX `std.path.normalize` rules. Percent-decoding fails
+  closed on malformed escapes or invalid UTF-8; decoded paths fail `Error.InvalidPath` when empty,
+  absolute, Windows-volume-prefixed, containing NUL or backslash bytes, or when normalization
+  yields `.`, `..` or a `../` escape past the container root. Rootfile and manifest paths also
+  reject raw percent-encoded input over 196,605 bytes (`65,535 * 3`) before decoding and decoded,
+  joined or normalized paths over 65,535 bytes (the ZIP entry-name ceiling).
 - `Book.chapters()` contains every linear XHTML spine item (`application/xhtml+xml` or
   `text/html`) in spine order, with its validated uncompressed `bytes`. Non-XHTML and
   `linear="no"` spine entries are skipped; a spine with no linear XHTML chapters is
   `Error.EmptySpine`.
-- `Book.read_resource(path)` percent-decodes and validates the path with the same rules, then
-  reads verified bytes for that exact archive path. `Book.manifest()` exposes all OPF manifest
-  items (including images/styles/nav) with their resolved `path`, a container-root-relative ZIP
-  entry path such as `OEBPS/Styles/book.css` (query/fragment stripped and percent-decoded).
+- `Book.read_resource(path)` takes an already-decoded container-root-relative ZIP entry path,
+  such as `ManifestItem.path` or `Chapter.path`; it does not percent-decode or strip query or
+  fragment suffixes, so literal `%` characters match archive names verbatim. It validates and
+  normalizes the path with the same POSIX/absolute/Windows/NUL/backslash/traversal rules and the
+  65,535-byte cap, then reads verified bytes for that exact archive path. `Book.manifest()` exposes
+  all OPF manifest items (including images/styles/nav) with their resolved `path`, a
+  container-root-relative ZIP entry path such as `OEBPS/Styles/book.css`.
 - `Metadata {}` supplies deterministic defaults (`identifier` `urn:uuid:00000000-0000-0000-0000-000000000000`,
   `title` `Document`, `language` `en`) when the OPF omits a field or has no non-empty scalar
   value. `Book.metadata()` borrows the decoded metadata as a `view Metadata`, and the OPF path
@@ -121,9 +126,11 @@ Multiple chapters produce `nav` plus `chapterN` manifest items and matching spin
 - `InvalidMimetype` — `mimetype` entry is missing, not the first stored entry, or its bytes are
   not exactly `application/epub+zip`.
 - `MissingRootfile` — container XML has no usable `rootfile full-path`.
-- `InvalidPath` — a percent-encoded rootfile, manifest href or resource path is malformed,
-  non-UTF-8 after decoding, empty, absolute, Windows-volume-prefixed, contains NUL or backslash
-  bytes, or traverses past the container root.
+- `InvalidPath` — a percent-encoded rootfile or manifest href is malformed or non-UTF-8 after
+  decoding; any rootfile, manifest href or resource path is empty, absolute,
+  Windows-volume-prefixed, contains NUL or backslash bytes, traverses past the container root
+  (`.`, `..`, `../` after normalization), or exceeds the path byte caps. `read_resource` takes
+  already-decoded paths, so literal `%` characters are matched verbatim rather than decoded.
 - `DuplicateManifestId`, `MissingManifestItem` — OPF identity/reference validation.
 - `DuplicateSpinePath` — two XHTML spine items resolve to the same archive path (for example
   `Text/ch1.xhtml` and `Text/./ch1.xhtml`).
@@ -171,7 +178,9 @@ Every ZIP entry decode still verifies declared size and CRC-32. XML scanning is 
 
 `pkg/epub/epub_tests.blood` covers deterministic single-chapter output, multi-chapter escaping
 and roundtrip with all Dublin Core fields, container rootfile selection, EPUB 2/3 OPF metadata,
-percent-decoded hrefs and binary resource reads, traversal/NUL/backslash/Windows-prefix/invalid-escape
-rejection, BOM and prefixed package tags, literal percent escapes, spine ordering and path
-resolution, shared spine references, non-XHTML-only spines, malformed/missing container and OPF
-cases, error variants and configurable limits. Run `blood test pkg/epub/epub_tests.blood`.
+percent-decoded hrefs and binary resource reads, decoded-path `read_resource` without re-decoding
+(`%25`, `%2520`, literal `%2e%2e`), POSIX path normalization, 65,535/196,605 path length caps,
+traversal/NUL/backslash/Windows-prefix/invalid-escape rejection, BOM and prefixed package tags,
+spine ordering and path resolution, shared spine references, non-XHTML-only spines,
+malformed/missing container and OPF cases, error variants and configurable limits. Run
+`blood test pkg/epub/epub_tests.blood`.
