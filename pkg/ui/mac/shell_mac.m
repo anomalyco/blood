@@ -368,7 +368,7 @@ static bool match_scripted_headless(void *ptr, void *ctx) {
     MacShell *cand = (MacShell *)ptr;
     if (!cand->headless) return false;
     pthread_mutex_lock(&cand->mu);
-    bool scripted = !cand->custom_headless;
+    bool scripted = !cand->custom_headless || cand->max_frames > 0;
     pthread_mutex_unlock(&cand->mu);
     return scripted;
 }
