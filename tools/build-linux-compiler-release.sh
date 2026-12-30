@@ -81,49 +81,95 @@ phase() {
 }
 
 pgo_ir_pid=
+pgo_ir_start=
 pgo_fg_pid=
+pgo_fg_start=
 pgo_ir_t0=0
 pgo_fg_t0=0
 pgo_pending_sig=
 
-pgo_pid_alive() { # <pid> (false once exited or zombie)
-    kill -0 "$1" 2>/dev/null || return 1
-    if [ -r "/proc/$1/stat" ]; then
-        case $(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null || :) in
-            Z* | X* | '') return 1 ;;
-        esac
+# Read state, ppid and start token for <pid> (builtin-only on Linux /proc;
+# fails closed when /proc/self exists and /proc/<pid>/stat cannot be read).
+pgo_read_proc() { # <pid> -> pgo_ps_state, pgo_ps_ppid, pgo_ps_start
+    pgo_ps_state=; pgo_ps_ppid=; pgo_ps_start=
+    if [ -d /proc/self ]; then
+        [ -r "/proc/$1/stat" ] || return 1
+        { IFS= read -r _pr_line < "/proc/$1/stat"; } 2>/dev/null || return 1
+        case $_pr_line in *') '*) ;; *) return 1 ;; esac
+        _pr_rest=${_pr_line##*) }
+        case $_pr_rest in *[!A-Za-z0-9\ -]*) return 1 ;; esac
+        # shellcheck disable=SC2086
+        set -- $_pr_rest
+        [ $# -ge 20 ] || return 1
+        pgo_ps_state=$1; pgo_ps_ppid=$2
+        shift 19; pgo_ps_start=$1
+        return 0
     fi
+    # Non-/proc fallback (e.g. macOS running stage-compiler-share-test.sh).
+    _pr_line=$(ps -o state=,ppid= -p "$1" 2>/dev/null) || return 1
+    case $_pr_line in *[*?\[]*) return 1 ;; esac
+    # shellcheck disable=SC2086
+    set -- $_pr_line
+    [ $# -ge 2 ] || return 1
+    pgo_ps_state=$1; pgo_ps_ppid=$2; pgo_ps_start=0
+}
+
+# 0: live direct child of $$ matching launch start; 2: our zombie/dead child
+# (reapable, do not signal); 1: missing, already reaped, or reused PID.
+pgo_child_state() { # <pid> <start>
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    pgo_read_proc "$1" || return 1
+    [ "$pgo_ps_ppid" = "$$" ] && [ "$pgo_ps_start" = "$2" ] || return 1
+    case $pgo_ps_state in
+        Z* | X* | x* | '') return 2 ;;
+    esac
     return 0
 }
 
-# Terminate and reap active PGO training children, retrying TERM (in case the
-# first landed between fork and exec in dash) and escalating to KILL after ~2s.
+# Terminate and reap active PGO training children still owned by this shell,
+# verifying ownership before the initial TERM and every retry/KILL (retrying
+# TERM in case the first landed between fork and exec, escalating after ~2s)
+# and retiring exited or stale slots from the kill set.
 stop_pgo_bg() {
-    # shellcheck disable=SC2086
-    set -- $pgo_fg_pid $pgo_ir_pid
-    [ $# -gt 0 ] || return 0
-    for _kp in "$@"; do kill -TERM "$_kp" 2>/dev/null || :; done
+    _kp_live=
+    _kp_wait=
+    for _kp_pair in "${pgo_fg_pid:+$pgo_fg_pid:$pgo_fg_start}" "${pgo_ir_pid:+$pgo_ir_pid:$pgo_ir_start}"; do
+        [ -n "$_kp_pair" ] || continue
+        _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+        _krc=0; pgo_child_state "$_kp" "$_ks" || _krc=$?
+        if [ "$_krc" -eq 0 ]; then
+            kill -TERM "$_kp" 2>/dev/null || :
+            _kp_live="$_kp_live $_kp_pair"
+            _kp_wait="$_kp_wait $_kp"
+        elif [ "$_krc" -eq 2 ]; then
+            _kp_wait="$_kp_wait $_kp"
+        fi
+    done
+    pgo_fg_pid=; pgo_fg_start=; pgo_ir_pid=; pgo_ir_start=
     _kp_i=0
-    while [ "$_kp_i" -lt 40 ]; do
-        _kp_any=0
-        for _kp in "$@"; do
-            if pgo_pid_alive "$_kp"; then
-                _kp_any=1
+    while [ -n "$_kp_live" ] && [ "$_kp_i" -lt 40 ]; do
+        _kp_next=
+        for _kp_pair in $_kp_live; do
+            _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+            if pgo_child_state "$_kp" "$_ks"; then
                 if [ "$_kp_i" -eq 1 ] || [ "$_kp_i" -eq 4 ]; then
                     kill -TERM "$_kp" 2>/dev/null || :
                 fi
+                _kp_next="$_kp_next $_kp_pair"
             fi
         done
-        [ "$_kp_any" -eq 1 ] || break
+        _kp_live=$_kp_next
+        [ -n "$_kp_live" ] || break
         sleep 0.05 2>/dev/null || sleep 1
         _kp_i=$((_kp_i + 1))
     done
-    for _kp in "$@"; do
-        if pgo_pid_alive "$_kp"; then kill -KILL "$_kp" 2>/dev/null || :; fi
+    for _kp_pair in $_kp_live; do
+        _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+        if pgo_child_state "$_kp" "$_ks"; then
+            kill -KILL "$_kp" 2>/dev/null || :
+        fi
     done
-    for _kp in "$@"; do wait "$_kp" 2>/dev/null || :; done
-    pgo_fg_pid=
-    pgo_ir_pid=
+    for _kp in $_kp_wait; do wait "$_kp" 2>/dev/null || :; done
 }
 
 cleanup() {
@@ -946,10 +992,14 @@ pgo_start_step() { # <fg|ir> <id> <db> <home>
     trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=130' INT
     trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=143' TERM
     pgo_exec_step "$_ps_id" "$_ps_db" "$_ps_home" "$_ps_tmp" "$_ps_log" &
+    _ps_pid=$!; _ps_start=
+    if pgo_read_proc "$_ps_pid" && [ "$pgo_ps_ppid" = "$$" ]; then
+        _ps_start=$pgo_ps_start
+    fi
     if [ "$_ps_slot" = ir ]; then
-        pgo_ir_pid=$!; pgo_ir_t0=$_ps_t0
+        pgo_ir_pid=$_ps_pid; pgo_ir_start=$_ps_start; pgo_ir_t0=$_ps_t0
     else
-        pgo_fg_pid=$!; pgo_fg_t0=$_ps_t0
+        pgo_fg_pid=$_ps_pid; pgo_fg_start=$_ps_start; pgo_fg_t0=$_ps_t0
     fi
     [ -z "$pgo_pending_sig" ] || { trap '' HUP INT TERM; exit "$pgo_pending_sig"; }
     install_signal_traps
@@ -965,7 +1015,7 @@ pgo_finish_step() { # <fg|ir> <id>
     fi
     _pf_rc=0
     wait "$_pf_pid" || _pf_rc=$?
-    if [ "$_pf_slot" = ir ]; then pgo_ir_pid=; else pgo_fg_pid=; fi
+    if [ "$_pf_slot" = ir ]; then pgo_ir_pid=; pgo_ir_start=; else pgo_fg_pid=; pgo_fg_start=; fi
     rm -rf "$work/tmp/pgo-train-$_pf_id" || :
     _pf_t1=$(date -u +%s)
     phase pgo-step "$_pf_id done rc=$_pf_rc elapsed=$((_pf_t1 - _pf_t0))s"
@@ -1009,8 +1059,8 @@ run_pgo_train() {
         pgo_start_step ir emit-ir "$work/train-db" "$work/home"
         for _sid in $_aux_steps; do
             pgo_run_step "$_sid" "$work/train-db-aux" "$work/home-aux"
-            # Reap an early emit-ir exit (or failure) at the next step boundary on Linux.
-            if [ -n "$pgo_ir_pid" ] && ! pgo_pid_alive "$pgo_ir_pid"; then
+            # Reap an early emit-ir exit (or failure) at the next step boundary.
+            if [ -n "$pgo_ir_pid" ] && ! pgo_child_state "$pgo_ir_pid" "$pgo_ir_start"; then
                 pgo_finish_step ir emit-ir
             fi
         done

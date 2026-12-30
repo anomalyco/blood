@@ -3320,9 +3320,11 @@ if [ "${STUB_OVERLAP:-0}" = 1 ]; then
         emit-ir|map)
             : > "$rec/$id.running"; _i=0
             while [ "$_i" -lt 100 ]; do
-                if [ -f "$rec/emit-ir.running" ] && [ -f "$rec/map.running" ]; then : > "$rec/overlapped"; break; fi
+                if [ -f "$rec/overlapped" ] || { [ -f "$rec/emit-ir.running" ] && [ -f "$rec/map.running" ]; }; then : > "$rec/overlapped"; break; fi
                 sleep 0.1 2>/dev/null || sleep 1; _i=$((_i + 1))
             done
+            rm -f "$rec/$id.running"
+            [ -f "$rec/overlapped" ] || { printf 'OVERLAP_ERR: %s timed out\n' "$id" >&2; exit 94; }
             ;;
     esac
 fi
@@ -3499,7 +3501,61 @@ for _rcase in "fg:check:HUP TERM:129" "ir:emit-ir:TERM:143"; do
         bad "registration-window signal ($_rslot/$_rsigs) failed (rc=$_rrc want=$_rwant pid=$_rpid exists=$(test -e "$pgo_tdir/wreg_$_rslot" && echo yes || echo no))"
     fi
 done
+# Stale slot pointing at a live non-child (even with matching start token) must stay untouched
+# across initial TERM, retries and KILL escalation, while a stubborn owned child is stopped.
+mkdir -p "$pgo_tdir/wstale" "$pgo_tdir/wstale-rec" || exit 2
+sh -c 'trap ": > \"$1/nc.termed\"; exit 143" TERM; : > "$1/nc.ready"; _k=0; while [ "$_k" -lt 600 ]; do sleep 0.05 2>/dev/null || sleep 1; _k=$((_k + 1)); done' _ "$pgo_tdir/wstale-rec" &
+_nc_pid=$!; _si=0
+while [ ! -f "$pgo_tdir/wstale-rec/nc.ready" ] && [ "$_si" -lt 100 ]; do sleep 0.05 2>/dev/null || sleep 1; _si=$((_si + 1)); done
+_nc_start=$(sh -c '. "$1"; pgo_read_proc "$2" && printf "%s" "$pgo_ps_start"' _ "$pgo_tdir/lib.sh" "$_nc_pid" 2>/dev/null || true)
+_src=0
+sh -c '
+    . "$1"; work=$2; rec=$3
+    sh -c "trap \"\" TERM; : > \"$rec/own.ready\"; _k=0; while [ \"\$_k\" -lt 600 ]; do sleep 0.05 2>/dev/null || sleep 1; _k=\$((_k + 1)); done" &
+    pgo_fg_pid=$!
+    pgo_read_proc "$pgo_fg_pid" && pgo_fg_start=$pgo_ps_start
+    printf "%s\n" "$pgo_fg_pid" > "$rec/own.pid"
+    _k=0; while [ ! -f "$rec/own.ready" ] && [ "$_k" -lt 100 ]; do sleep 0.05 2>/dev/null || sleep 1; _k=$((_k + 1)); done
+    pgo_ir_pid=$4; pgo_ir_start=$5
+    kill -TERM "$$"; :
+' _ "$pgo_tdir/lib.sh" "$pgo_tdir/wstale" "$pgo_tdir/wstale-rec" "$_nc_pid" "$_nc_start" >"$last_out" 2>"$last_err" || _src=$?
+_own_pid=$(cat "$pgo_tdir/wstale-rec/own.pid" 2>/dev/null || true)
+_nc_state=$(sh -c '. "$1"; pgo_read_proc "$2" && printf "%s" "$pgo_ps_state"' _ "$pgo_tdir/lib.sh" "$_nc_pid" 2>/dev/null || true)
+case $_nc_state in '' | Z* | X* | x*) _nc_alive=0 ;; *) _nc_alive=1 ;; esac
+if [ "$_src" -eq 143 ] && [ -n "$_nc_start" ] && [ "$_nc_alive" -eq 1 ] && [ ! -f "$pgo_tdir/wstale-rec/nc.termed" ] && [ -n "$_own_pid" ] && ! kill -0 "$_own_pid" 2>/dev/null && [ ! -e "$pgo_tdir/wstale" ]; then
+    pass "cleanup leaves stale live non-child untouched and SIGKILLs stubborn owned child"
+else
+    [ -n "$_own_pid" ] && kill -KILL "$_own_pid" 2>/dev/null || :
+    bad "stale non-child check failed (rc=$_src nc_start=$_nc_start nc_state=$_nc_state termed=$(test -f "$pgo_tdir/wstale-rec/nc.termed" && echo yes || echo no) own=$_own_pid exists=$(test -e "$pgo_tdir/wstale" && echo yes || echo no))"
+fi
+kill -TERM "$_nc_pid" 2>/dev/null || :; wait "$_nc_pid" 2>/dev/null || :
+
+# Direct child with mismatched or empty start token is also skipped, and retired slots are not re-signaled.
+assert_ok "stop_pgo_bg skips mismatched/empty start token and retires exited slots" \
+    sh -c '
+        . "$1"
+        sleep 30 & _c=$!
+        pgo_read_proc "$_c" && _cs=$pgo_ps_start
+        pgo_ir_pid=$_c; pgo_ir_start="${_cs}9"; pgo_fg_pid=$_c; pgo_fg_start=
+        stop_pgo_bg
+        _ok=0
+        if [ -z "$pgo_ir_pid$pgo_ir_start$pgo_fg_pid$pgo_fg_start" ] && pgo_child_state "$_c" "$_cs"; then _ok=1; fi
+        kill -TERM "$_c" 2>/dev/null || :; wait "$_c" 2>/dev/null || :
+        [ "$_ok" -eq 1 ] || exit 1
+        # Slot retirement: 111 is alive on initial TERM, gone on tick 0, then "alive" again; must get only 1 signal.
+        _n1=0; _n2=0; _k1=0
+        pgo_child_state() {
+            if [ "$1" = 111 ]; then _n1=$((_n1 + 1)); [ "$_n1" -ne 2 ]; return $?; fi
+            _n2=$((_n2 + 1)); [ "$_n2" -le 3 ]
+        }
+        kill() { [ "$2" != 111 ] || _k1=$((_k1 + 1)); }
+        wait() { :; }
+        pgo_fg_pid=111; pgo_fg_start=1; pgo_ir_pid=222; pgo_ir_start=2
+        stop_pgo_bg
+        [ "$_k1" -eq 1 ] && [ "$_n1" -eq 2 ]
+    ' _ "$pgo_tdir/lib.sh"
 chmod -R u+rwX "$pgo_tdir" 2>/dev/null || :
+
 # --- ci.yml api-diff --upgrade selection ignores user-facing pending notes -------------------
 ci_yml=$root/.github/workflows/ci.yml
 if [ -f "$ci_yml" ]; then
