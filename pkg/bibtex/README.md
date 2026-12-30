@@ -28,10 +28,13 @@ from `entry` (`from { entry }`) instead of cloning.
   values retain source bytes. Duplicate fields are preserved in `fields`;
   `Entry.get(name)` expects a lowercase name and returns the first match as a
   borrowed view.
-- Field names, entry types, keys, and bare tokens accept ASCII letters, digits,
-  `_`, `-`, `+`, `:`, `.`, and `/` (so biblatex-style names such as `author+an`
+- Entry types, field names, and bare tokens accept ASCII letters, digits, `_`,
+  `-`, `+`, `:`, `.`, and `/` (so biblatex-style names such as `author+an`
   work); delimiters such as `{`, `}`, `(`, `)`, `,`, `=`, `"`, `#`, `%`, and
   whitespace terminate or reject them, and `%` starts a comment.
+- Citation keys keep all source bytes and stop only at ASCII whitespace or
+  `{}(),="#%`, so keys such as `O'Brien`, `müller`, `k&b`, and `a+b:c.d/e`
+  parse.
 - Value rules:
   - A single-part braced or quoted value is returned between its outer
     delimiters, untouched (inner braces, escapes, whitespace, and `%` included);
@@ -40,8 +43,9 @@ from `entry` (`from { entry }`) instead of cloning.
     the first part's first byte through the last part's last byte, including
     delimiters, `#`, and whitespace or comments between parts.
   - Braced values balance `{}` by raw brace depth with no backslash escape, so
-    `{foo\}` ends at the first `}`; quoted values treat quotes inside `{...}`
-    as literal and honor `\"` escapes.
+    `{foo\}` ends at the first `}`. Inside quoted values, `{...}` groups also
+    balance by pure brace depth with no backslash escape (quotes inside braces
+    are literal); at depth 0 only `\"` and `\\` are skipped as escapes.
   - `@comment` skips a balanced `{...}`/`(...)` body only after spaces or tabs,
     otherwise it skips to end of line (or EOF); `@string` and `@preamble`
     require `{` or `(`, and their bodies skip `%` comments and quoted/braced
