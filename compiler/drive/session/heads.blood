@@ -1,0 +1,206 @@
+/// Named package-head selection, cache/marker layout, frozen-head resolution, `std_genesis`
+/// seeding for `Default`, and stale-backing cache cleanup for `blood.drive`.
+namespace blood.drive
+
+priv const HEADS_LEAF: str = "heads"
+priv const STAGED_HEADS_LEAF: str = "staged-heads"
+
+/// Selected publication head and, for `HeadId.Pkg`, its sorted canonical `PkgMemberKey` roots.
+priv struct SelectedPkgHead {
+    priv head: blood.store_v2.HeadId
+    priv roots: Vec<blood.drive_core.PkgMemberKey>
+}
+
+/// Relative directory segments from `db` to `head`'s disposable query cache root.
+priv fn k2_head_cache_segments(head: blood.store_v2.HeadId) -> Vec<str> {
+    match head {
+        .Default => [K2_CACHE_LEAF]
+        .Pkg(d) => [K2_CACHE_LEAF, HEADS_LEAF, "pkg", qv2_hex(d)]
+        .TargetBuild(d) => [K2_CACHE_LEAF, HEADS_LEAF, "target", qv2_hex(d), "build"]
+    }
+}
+
+/// Disposable query and checkout cache root for `head` inside `db`.
+priv fn k2_head_cache_dir(db: str, head: blood.store_v2.HeadId) -> str {
+    match head {
+        .Default => k2_cache_dir(db)
+        .Pkg(d) => "${k2_cache_dir(db)}/$HEADS_LEAF/pkg/${qv2_hex(d)}"
+        .TargetBuild(d) => "${k2_cache_dir(db)}/$HEADS_LEAF/target/${qv2_hex(d)}/build"
+    }
+}
+
+/// Durable staged-checkout marker path for `head`, kept outside disposable `k2-cache`.
+priv fn k2_staged_head_path(db: str, head: blood.store_v2.HeadId) -> str {
+    match head {
+        .Default => "$db/k2-staged-checkout"
+        .Pkg(d) => "$db/$STAGED_HEADS_LEAF/pkg/${qv2_hex(d)}"
+        .TargetBuild(d) => "$db/$STAGED_HEADS_LEAF/target/${qv2_hex(d)}"
+    }
+}
+
+/// Ensure the parent directory of a named head's staged-checkout marker exists without following
+/// symlinks. Returns `.Some(error_text)` on refusal.
+priv fn ensure_staged_head_parent(
+    db: str,
+    head: blood.store_v2.HeadId,
+) -> Option<str> needs { std.sys.Fs } {
+    let segs: Vec<str> = match head {
+        .Default => return .None
+        .Pkg(_) => [STAGED_HEADS_LEAF, "pkg"]
+        .TargetBuild(_) => [STAGED_HEADS_LEAF, "target"]
+    }
+    try {
+        check_store_subdir(db, segs.view_of(), .CreateMissing)?
+        .None
+    } catch {
+        HostRefusal { text, .. } => .Some(text)
+    }
+}
+
+
+/// Select a scoped `HeadId.Pkg` for `Command.Check` when every target cleanly resolves to a strict
+/// subset of local workspace members, reading only workspace and package manifests (no `.blood`
+/// source reads). All other commands, missing `.blood` operands (including test-title operands),
+/// symbols, and whole-workspace selections stay on `HeadId.Default`.
+priv fn qv2_select_pkg_head(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    cmd: Command,
+) -> SelectedPkgHead needs { std.os.Libc, std.sys.Fs } {
+    let fallback = SelectedPkgHead { head: .Default, roots: [] }
+    let .Check { names } = cmd else { return fallback }
+    if names.len() == 0 { return fallback }
+    let targets: Vec<str> = [qv2_target_for_disk(disk, root, arg) for arg in names]
+    let disk_files = qv2_existing_blood_files(disk, root, targets)
+    for t in targets {
+        if blood.host.has_blood_source_ext(t) && !disk_files.contains(t) { return fallback }
+    }
+    let .Ok(members) = try blood.drive_core.pkg_local_member_keys(mut disk, root) else {
+        return fallback
+    }
+    let .Some(roots) = blood.drive_core.pkg_resolve_check_roots(
+        members.view_of(), targets.view_of(),
+    ) else {
+        return fallback
+    }
+    let pairs: Vec<(str, str)> = [(r.name.clone(), r.root_rel.clone()) for r in roots]
+    let digest = blood.store_v2.head_id_digest(pairs.view_of())
+    SelectedPkgHead { head: .Pkg(digest), roots }
+}
+
+/// Resolve which head a `--frozen` / `--read-only-store` admission should open using one atomic
+/// `disk_head_fence` read and zero disk writes. For a named head, opens `want` when present and
+/// at least as new as `Default`, otherwise falls back to a populated `Default` (including when
+/// `Default` is strictly newer), and fails closed with `.MissingHead` when neither is populated.
+/// When `Default` is requested directly on a store where only named heads have committed
+/// (`generation == 0 && log_gen > 0`), fails closed with `.MissingHead`.
+priv fn admit_resolve_frozen_head(
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    want: blood.store_v2.HeadId,
+) -> Result<blood.store_v2.HeadId, AdmitOpenError> needs { std.sys.Fs } {
+    match move admit_has_head(store_dir) {
+        .Ok(true) => ()
+        .Ok(false) => return .Err(.MissingHead)
+        .Err(err) => return .Err(admit_open_error_owned(err))
+    }
+    let (anchor, head_fence) = try {
+        blood.store_v2.disk_head_fence(store_dir, want)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Err(.MissingHead)
+        std.sys.IoError { kind, path } => return .Err(.OpenFailed {
+            message: blood.drive_core.io_error_text(std.sys.io(kind, path), "$store_dir/HEAD"),
+        })
+        blood.store_v2.DiskFault.Superseded => return .Err(.Superseded)
+        blood.store_v2.DiskFault.Unavailable => return .Err(.StaleBacking)
+        fault => return .Err(.OpenFailed { message: "store recovery failed: $fault" })
+    }
+    if anchor.fence.scope != blood.store_v2.branch_scope(writer, branch) {
+        return .Err(.WrongBranch)
+    }
+    let def_gen = anchor.fence.generation.value
+    match want {
+        .Default => {
+            if def_gen == 0 && anchor.log_gen > 0 { .Err(.MissingHead) } else { .Ok(.Default) }
+        }
+        .Pkg(_) | .TargetBuild(_) => {
+            if head_fence is .Some(pf) && def_gen <= pf.generation.value {
+                .Ok(want)
+            } else if def_gen > 0 {
+                .Ok(.Default)
+            } else {
+                .Err(.MissingHead)
+            }
+        }
+    }
+}
+
+/// Seed an uncommitted `HeadId.Default` session from the store's pinned `std_genesis` snapshot so
+/// `Default` shares the same mounted `std` `DefId`s as earlier named heads. Call only on
+/// non-frozen admissions, strictly after capturing `pre_edit_pin` (since `checkout` advances the
+/// in-memory serial) and before `QueryStd.overlay` or `import_query_edits`.
+priv fn admit_seed_default_std_genesis(
+    mut owner: blood.store_v2.Session,
+) -> Result<(), blood.query.QueryFault> needs { std.sys.Fs } {
+    if !(owner.head_id() is .Default) || owner.current() != blood.store_v2.genesis() {
+        return .Ok(())
+    }
+    let .Some(sg) = owner.anchor().std_genesis else { return .Ok(()) }
+    try {
+        owner.admit_history()?
+        let .Some(snap) = owner.view().version(sg) else { return .Err(.Source(.Corrupt)) }
+        owner.checkout(snap)?
+        .Ok(())
+    } catch {
+        blood.store_v2.DiskFault.Superseded => .Err(.Source(.Superseded))
+        blood.store_v2.DiskFault.Corrupt => .Err(.Source(.Corrupt))
+        blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit
+        | blood.store_v2.DiskFault.Unavailable => .Err(.Unavailable)
+        blood_core.SourceFault.Superseded => .Err(.Source(.Superseded))
+        blood_core.SourceFault.Unavailable => .Err(.Source(.Unavailable))
+        blood_core.SourceFault.Corrupt => .Err(.Source(.Corrupt))
+        blood_core.SourceFault.Conflict => .Err(.Source(.Conflict))
+        blood_core.SourceFault.Exhausted => .Err(.Source(.Exhausted))
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.io(kind, path)))
+    }
+}
+
+priv fn is_real_dir_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+/// Remove `$db/k2-cache/heads` and `$db/staged-heads` after `reset_stale_backing` resets a
+/// workspace store, refusing to follow symlinks. Callers must not hold `k2/owner` because this
+/// acquires `k2-staged-checkout.lock` when either directory is present.
+priv fn admit_wipe_named_head_caches(db: str) needs { std.sys.Fs } {
+    if db == "" { return }
+    let cache = k2_cache_dir(db)
+    let heads_dir = "$cache/$HEADS_LEAF"
+    let staged_dir = "$db/$STAGED_HEADS_LEAF"
+    let has_heads = is_real_dir_nofollow(cache) && is_real_dir_nofollow(heads_dir)
+    let has_staged = is_real_dir_nofollow(staged_dir)
+    if !has_heads && !has_staged { return }
+    let lock = lock_staged_checkout(db) ?? return
+    defer std.sys.close_quiet(move lock)
+    if is_real_dir_nofollow(cache) && is_real_dir_nofollow(heads_dir) {
+        std.sys.Fs.remove_tree(heads_dir) ?? ()
+    }
+    if is_real_dir_nofollow(staged_dir) {
+        std.sys.Fs.remove_tree(staged_dir) ?? ()
+    }
+}
+
+
+/// Wipe named-head caches when `store_dir` is a workspace `$db/k2` store (not a private `cursor`).
+priv fn admit_wipe_named_heads_for_store(store_dir: str) needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    let clean = std.path.trim_dir_in(flavor, store_dir)
+    let db = std.path.parent(clean) ?? return
+    if db == "" { return }
+    if std.path.join_in(flavor, db, K2_STORE_LEAF) != clean { return }
+    admit_wipe_named_head_caches(db)
+}
