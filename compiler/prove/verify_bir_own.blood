@@ -1889,6 +1889,30 @@ priv fn own_view_cell(m: compiler.BirModule, f: compiler.BirFunction, at: compil
     let ty = compiler.place_ty(f, at).to_u64()
     ty < m.types.len() && m.types[ty] is compiler.BirTypeNode.View
 }
+/// Whether `inst` is a whole-slot borrowed `LoadPlace` from a `LendingTemp` slot whose bytes do
+/// not rehome inline `str` headers onto the slot's own cell (failing closed on missing type or
+/// nominal rows). Rebinding the `LendingTemp` later leaves the copied value valid while the
+/// underlying lenders carried in `sloans` stay tracked; paired with the H4 and H1 guards in
+/// `compiler/llvm/home/solve.blood`.
+priv fn own_lending_temp_read(
+    m: compiler.BirModule,
+    f: compiler.BirFunction,
+    mut abi: compiler.AbiMemo,
+    inst: compiler.BirInst,
+    dst: u32,
+    access: compiler.BirMem,
+    at: compiler.BirPlace,
+) -> bool {
+    if !(access is compiler.BirMem.Root { .. }) || at.projections.len() != 0 { return false }
+    let ru = at.root.to_u64()
+    if ru >= f.slots.len() || !(f.slots[ru].ownership is compiler.BirSlotOwn.LendingTemp) {
+        return false
+    }
+    let compiler.BirOp.LoadPlace { dst: od, place } = inst.op else { return false }
+    if od != dst || place.root != at.root || place.projections.len() != 0 { return false }
+    let sty = f.slots[ru].ty
+    own_reg_ty_at(f, dst) == sty && !compiler.holds_inline_str_or_unknown(m, sty, mut abi)
+}
 /// Whether writing `at` overwrites only scalars and shared views in a parameter's own cells: no
 /// `Deref` step writes through a reference the parameter holds, no `Index` step reaches past an
 /// inline array (a slice or buf element lives in storage the cells only point at), no `Variant`
@@ -3062,11 +3086,16 @@ priv fn verify_bir_own_lenders(m: compiler.BirModule, f: compiler.BirFunction, c
                             compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } => {
                                 own_slot_bound(f, bi, ii, at.root, ns)?
                                 // Read borrows both the cell and any lender stored in it. A shared view
-                                // read out of its cell is a copy of the pointer: rebinding the cell
-                                // later leaves the copy pointing where it did, so only the lenders
-                                // stored in the cell carry over.
+                                // read out of its cell, or a whole-slot `LendingTemp` load with no
+                                // inline `str` to rehome, copies the value: rebinding the cell
+                                // later leaves the copy intact, so only the lenders stored in the
+                                // cell carry over.
                                 let (dlo, dhi) = own_reg_range(lay, dst)
-                                if !own_view_cell(m, f, at) {
+                                let skip_cell = own_view_cell(m, f, at)
+                                    || own_lending_temp_read(
+                                        m, f, mut om.abi, inst_cur, dst, access, at,
+                                    )
+                                if !skip_cell {
                                     let kind: LoanKind = .Place {
                                         exclusive: false, storage: false, forwarded: false,
                                     }
@@ -5843,22 +5872,47 @@ pub fn own_inline_cell(m: compiler.BirModule, mut memo: compiler.AbiMemo, ty: u3
     compiler.interior_mut(m, mut memo, ty) && compiler.inline_atomic(m, memo, ty)
 }
 
-/// A borrowed load still snapshots the bytes. Only a take of the same place transfers
-/// them. Repetition is different: even a fresh register can supply multiple copies.
-fn own_copies_cell(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, mut memo: compiler.AbiMemo, inst: compiler.BirInst, cell: bool) -> bool {
-    if inst.op is compiler.BirOp.LoadPlace { dst, place } {
-        return cell && !(inst.ownership is Option.Some { value: compiler.OwnershipOp.Take { dst: r, access: compiler.BirMem.Root { at } } } && r == dst && own_place_eq(at, place))
+/// Whether `ty` owns buffer or unknown-reach storage containing `@interior_mut` (or a
+/// `RuntimeCell`). Queries `owned_interior_mut` first for its cached clean fast path; excludes
+/// 0-byte `[Cell; 0]` and pure `view`/`slice`/`mut` borrows.
+@inline
+priv fn own_mut_owner(m: compiler.BirModule, mut memo: compiler.AbiMemo, ty: u32) -> bool {
+    compiler.owned_interior_mut(m, mut memo, ty)
+        && compiler.owns_buf_or_unknown(m, ty, mut memo)
+}
+
+/// A borrowed load still snapshots inline bytes, so only a matching `Take` transfers an inline
+/// cell. Indirect owned `@interior_mut` values (behind `Buf`, boxed recursive variants, or
+/// `RuntimeCell`) allow a matching non-retaining `Read`, while `Copy` and unannotated loads reject
+/// them when `owns_buf_or_unknown` holds (allowing 0-byte `[Cell; 0]` loads). Non-taking `BufGet`,
+/// `BufFilled`, `ArenaAllocSlice`, and copying `MakeArrayRepeat` reject all `owned_interior_mut`.
+priv fn own_copies_cell(
+    m: compiler.BirModule, own: compiler.FnOwnership, mut memo: compiler.AbiMemo,
+    inst: compiler.BirInst, dst_ty: u32, cell: bool,
+) -> bool {
+    match inst.op {
+        .LoadPlace { dst, place } => match inst.ownership {
+            .Some(.Take { dst: r, access: .Root { at } })
+                if r == dst && own_place_eq(at, place) => false
+            .Some(.Read { dst: r, access, .. })
+                if !cell && r == dst && vb_access_is(access, place) => false
+            _ => cell || own_mut_owner(m, mut memo, dst_ty)
+        }
+        .RtBindBorrow => cell
+        .BufGet { take: false, .. } => cell || compiler.owned_interior_mut(m, mut memo, dst_ty)
+        .MakeArrayRepeat { elem_ty, len, elem, .. } => {
+            let eu = elem.to_u64()
+            let copies = len > 1u32 || (len == 1u32 && (
+                eu >= own.regs.len()
+                || own.regs[eu].borrowed
+                || compiler.owns_buf_or_unknown(m, elem_ty, mut memo)
+            ))
+            copies && compiler.owned_interior_mut(m, mut memo, elem_ty)
+        }
+        .BufFilled { elem_ty, .. } | .ArenaAllocSlice { elem_ty, .. } =>
+            compiler.owned_interior_mut(m, mut memo, elem_ty)
+        _ => false
     }
-    if (inst.op is compiler.BirOp.BufGet { take: false }) || (inst.op is compiler.BirOp.RtBindBorrow) { return cell }
-    if inst.op is compiler.BirOp.MakeArrayRepeat { elem_ty, len } { return len > 1 && own_inline_cell(m, mut memo, elem_ty) }
-    // Buffer and arena counts are registers. Only a proven zero or one rules out duplication.
-    let (elem, count) = match inst.op {
-        compiler.BirOp.BufFilled { elem_ty, count } | compiler.BirOp.ArenaAllocSlice { elem_ty, len: count } => (elem_ty, count)
-        _ => return false
-    }
-    if !own_inline_cell(m, mut memo, elem) { return false }
-    let Option.Some { value: span } = vb_const_reg_span(f, cfg, count) else { return true }
-    !(span_point(span) is Option.Some { value: n } && n >= 0 && n <= 1)
 }
 
 /// Two extra bits in the register liveness row per extracted inline cell.
@@ -5918,17 +5972,23 @@ priv fn own_inline_unknown(m: compiler.BirModule, memo: compiler.AbiMemo, root: 
 /// Index only the fields actually moved. The source's resolved layout must
 /// justify the projection, including its result type, before we split it,
 /// and every extracted field must have a resolved inline layout, whether or
-/// not `cells[dst]` is set.
-fn own_index_cell_field(m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction, cells: Vec<bool>, bi: u64, ii: u64, mut fields: OwnCellFields) fails { OwnInvalid } {
+/// not `dst` carries an inline cell or `own_mut_owner` value.
+priv fn own_index_cell_field(
+    m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction,
+    cells: Vec<bool>, mut_owners: Vec<bool>, bi: u64, ii: u64, mut fields: OwnCellFields,
+) fails { OwnInvalid } {
     let op = f.blocks[bi].insts[ii].op
     let (src, dst) = match op {
         .ExtractField { base, dst } => (base.to_u64(), dst.to_u64())
         .ExtractEnumField { src, dst } => (src.to_u64(), dst.to_u64())
         _ => return
     }
+    let nr = f.reg_types.len()
     let bad = own_fail(f, bi.to_u32(), ii.to_u32(), .Dimensions)
-    if src >= cells.len() || dst >= cells.len() { fail bad }
-    if !cells[src] && !cells[dst] { return }
+    if src >= nr || dst >= nr { fail bad }
+    let src_cell = own_is_tracked(cells, src) || own_is_tracked(mut_owners, src)
+    let dst_cell = own_is_tracked(cells, dst) || own_is_tracked(mut_owners, dst)
+    if !src_cell && !dst_cell { return }
     let ty = f.reg_types[src]
     if ty.to_u64() >= m.types.len() { fail bad }
     let field_ty = match (m.types[ty.to_u64()], op) {
@@ -5952,9 +6012,9 @@ fn own_index_cell_field(m: compiler.BirModule, memo: compiler.AbiMemo, f: compil
     }
     if !compiler.same_bir_ty(m, field_ty, f.reg_types[dst]) { fail bad }
     if own_inline_unknown(m, memo, field_ty) { fail bad }
-    if !cells[dst] { return }
+    if !dst_cell { return }
     let .Field { variant, index } = own_cell_access(op) else { fail bad }
-    if fields.by_reg.len() == 0 { fields.by_reg = Vec.filled(cells.len(), Vec.new<OwnCellField>()) }
+    if fields.by_reg.len() == 0 { fields.by_reg = Vec.filled(nr, Vec.new<OwnCellField>()) }
     for field in fields.by_reg[src] { if field.variant == variant && field.index == index { return } }
     fields.by_reg[src].push(OwnCellField { variant, index, read: fields.bits, moved: fields.bits + 1 })
     fields.bits += 2
@@ -6013,6 +6073,127 @@ fn own_transfers_cell(op: compiler.BirOp, reg: u32) -> bool {
         | .VolatileLoad | .VolatileStore => false
         .Fork { step } => fork_consumed_reg(step) is .Some(r) && r == reg
     }
+}
+
+/// Shared move verdict for a transferring read of an `own_mut_owner` register `reg` (backed by
+/// `own_check_def`, CFG liveness on `dead_uses`, and exact-once `single_use_dead`, including
+/// pre-pack untracked nominals such as `dispatch_verified`'s `std.Tape`). Out-of-range type ids and
+/// non-moving untracked reads fail closed with `Dimensions`. When `sud_epoch != 0`, `sud_stamp`
+/// holds the current instruction's `single_use_dead` set for O(1) lookup matching
+/// `compiler.can_move_reg`.
+@inline
+priv fn own_mut_owner_move_rule(
+    own: compiler.FnOwnership, info: compiler.InstOwnership, tracked: Vec<bool>,
+    ty_in_range: bool, sud_stamp: Vec<u32>, sud_epoch: u32, reg: u32,
+) -> Option<OwnRule> {
+    if !ty_in_range { return .Some(.Dimensions) }
+    let ru = reg.to_u64()
+    let moves = if sud_epoch == 0u32 {
+        compiler.can_move_reg(own, info, reg)
+    } else {
+        !own.regs[ru].borrowed && sud_stamp[ru] == sud_epoch
+    }
+    if moves { return .None }
+    if own_is_tracked(tracked, ru) { .Some(.BorrowedDef) } else { .Some(.Dimensions) }
+}
+
+/// Validates `Call`/`CallFn`/`CCall` arguments and `MakeStackFn` captures once per instruction in
+/// O(args) so repeated `ByValue` occurrences of the same register are never rescanned per read.
+/// `Read` call arguments and borrowed `Read` `MakeStackFn` captures stay allowed. Returns
+/// `(checked, rule)`, with `Dimensions` taking precedence over `BorrowedDef` across arguments.
+priv fn own_mut_owner_args_rule(
+    f: compiler.BirFunction, nt: u64, own: compiler.FnOwnership, info: compiler.InstOwnership,
+    tracked: Vec<bool>, mut_owners: Vec<bool>, sud_stamp: Vec<u32>, sud_epoch: u32,
+    op: compiler.BirOp,
+) -> (bool, Option<OwnRule>) {
+    let (args, stack_cap) = match op {
+        .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. } => (args.view_of(), false)
+        .MakeStackFn { captures, .. } => (captures.view_of(), true)
+        _ => return (false, .None)
+    }
+    let saw_borrowed = false
+    for arg in args {
+        let .ByValue { reg, convention } = arg else { continue }
+        let ru = reg.to_u64()
+        if !own_is_tracked(mut_owners, ru) { continue }
+        if convention is .Read && (!stack_cap || own.regs[ru].borrowed) { continue }
+        let ty_ok = f.reg_types[ru].to_u64() < nt
+        match own_mut_owner_move_rule(own, info, tracked, ty_ok, sud_stamp, sud_epoch, reg) {
+            .Some(.Dimensions) => return (true, .Some(.Dimensions))
+            .Some(_) => saw_borrowed = true
+            .None => ()
+        }
+    }
+    (true, if saw_borrowed { .Some(.BorrowedDef) } else { .None })
+}
+
+/// Rejects a read of an `own_mut_owner` register `reg` when a non-call/non-stack-capture `inst`
+/// may transfer or retain it without a verified move. Non-retaining `CopyReg(Inspect)` into a
+/// borrowed register, unannotated whole-slot stores into a `LendingTemp` slot, and zero-length
+/// `MakeArrayRepeat` stay allowed; `Call`/`CallFn`/`CCall`/`MakeStackFn` are checked once per
+/// instruction by `own_mut_owner_args_rule`; all other transferring ops delegate to
+/// `own_transfers_cell`.
+priv fn own_mut_owner_read_rule(
+    own: compiler.FnOwnership, info: compiler.InstOwnership, tracked: Vec<bool>,
+    ty_in_range: bool, sud_stamp: Vec<u32>, sud_epoch: u32, inst: compiler.BirInst, reg: u32,
+) -> Option<OwnRule> {
+    let needs_move = match inst.op {
+        .Copy { dst, src } if src == reg => {
+            let du = dst.to_u64()
+            !(inst.ownership is .Some(.CopyReg { dst: cd, src: .Inspect { reg: cs } })
+                && cd == dst && cs == src && du < own.regs.len() && own.regs[du].borrowed)
+        }
+        .StorePlace { place, src } if src == reg => {
+            let pr = place.root.to_u64()
+            if pr >= own.slots.len() { return .Some(.Dimensions) }
+            !(inst.ownership is .None && place.projections.len() == 0 && own.slots[pr].borrowed)
+        }
+        .MakeArrayRepeat { len, .. } => len > 0u32
+        .Call | .CallFn | .CCall | .MakeStackFn => false
+        _ => own_transfers_cell(inst.op, reg)
+    }
+    if !needs_move { return .None }
+    own_mut_owner_move_rule(own, info, tracked, ty_in_range, sud_stamp, sud_epoch, reg)
+}
+
+/// Whether extracting an `own_mut_owner` destination field in `op` is allowed. Both parent and
+/// destination must be tracked and unborrowed. Inline extractions also require `can_move_reg` on
+/// the parent so lowering takes the field instead of retaining it; boxed recursive (`is_cell`)
+/// enum variants allow disjoint single-owner destructuring enforced by `own_index_cell_field` and
+/// `own_read_cell_fields`.
+priv fn own_extract_mut_owner_ok(
+    m: compiler.BirModule, memo: compiler.AbiMemo, f: compiler.BirFunction,
+    own: compiler.FnOwnership, info: compiler.InstOwnership,
+    tracked: Vec<bool>, any_tracked: bool, op: compiler.BirOp,
+) -> bool {
+    let (src, dst, boxed) = match op {
+        .ExtractField { dst, base, .. } => (base, dst, false)
+        .ExtractEnumField { dst, enum_hash, variant_idx, src, .. } => {
+            let su = src.to_u64()
+            let is_boxed = if su < f.reg_types.len() {
+                let sty = f.reg_types[su].to_u64()
+                if sty < m.types.len() && m.types[sty] is .Enum { def } && def == enum_hash {
+                    match compiler.memo_enum_row(memo, def) {
+                        .Some(row) => {
+                            let e = m.enums[row.to_u64()]
+                            !(e.repr is .Union) && variant_idx.to_u64() < e.variants.len()
+                                && compiler.is_cell(e, m, variant_idx)
+                        }
+                        .None => false
+                    }
+                } else { false }
+            } else { false }
+            (src, dst, is_boxed)
+        }
+        _ => return true
+    }
+    let su = src.to_u64()
+    let du = dst.to_u64()
+    if !any_tracked || su >= tracked.len() || du >= tracked.len() { return false }
+    if !tracked[su] || !tracked[du] || own.regs[su].borrowed || own.regs[du].borrowed {
+        return false
+    }
+    boxed || compiler.can_move_reg(own, info, src)
 }
 
 /// A field taken out of a borrowed register is part of the storage that register lends: owning it
@@ -6082,10 +6263,10 @@ priv fn own_stamp_pair(nr: u64, mut stamp: Vec<u32>, mut epoch: u32) -> (u32, u3
 /// `single_use_dead`), fills, replaces, and commit edits reject `Inspect`, `CopyReg` rejects
 /// `Consume`, and `DropValue` accepts only `Consume` (and remains refused as `SlotMismatch` in
 /// the slot walk). Untracked `needs_zero` registers are rejected up front. `Fill`, `Replace`,
-/// and `CommitEdit` `Acquire` refuse all linear or unresolved types; `CopyReg(Acquire)`
-/// allows a linear value only when both registers are tracked and `src` satisfies
-/// `compiler.can_move_reg`; `Copy` refuses buffer-owning or unknown-reach linear or unresolved
-/// types.
+/// and `CommitEdit` `Acquire` refuse all linear, unresolved, or `own_mut_owner` types;
+/// `CopyReg(Acquire)` allows those values only when both registers are tracked and `src` satisfies
+/// `compiler.can_move_reg`; `Copy` refuses buffer-owning or unknown-reach linear, unresolved, or
+/// `own_mut_owner` types.
 @inline
 priv fn own_consume_ok(own: compiler.FnOwnership, info: compiler.InstOwnership, nr: u64, tracked: Vec<bool>, any_tracked: bool, reg: u32) -> Option<OwnRule> {
     let ru = reg.to_u64()
@@ -6108,6 +6289,16 @@ priv fn own_linear_dup_rule(lin: Vec<u8>, nt: u64, ty: u32) -> Option<OwnRule> {
     }
 }
 
+/// Rejects duplicating a linear, unresolved, or `own_mut_owner` BIR type. Checks
+/// `own_linear_dup_rule` first so out-of-range and unresolved types stay `Dimensions`.
+@inline
+priv fn own_dup_rule(
+    m: compiler.BirModule, mut om: OwnMemo, nt: u64, ty: u32,
+) -> Option<OwnRule> {
+    if own_linear_dup_rule(om.linear_types, nt, ty) is .Some(rule) { return .Some(rule) }
+    if own_mut_owner(m, mut om.abi, ty) { .Some(.BorrowedDef) } else { .None }
+}
+
 /// Runtime BIR type id addressed by `access` (`at` for both variants, matching
 /// `compiler.access_place`; `Through.path` is coverage-only), or `.None` when the root slot
 /// is out of range.
@@ -6128,14 +6319,14 @@ priv fn own_value_use_ok(m: compiler.BirModule, f: compiler.BirFunction, mut om:
             let du = dst.to_u64()
             if ru >= nr || du >= nr { return .Some(.Dimensions) }
             if src is .Acquire {
-                let sr = own_linear_dup_rule(om.linear_types, nt, f.reg_types[ru])
-                let dr = own_linear_dup_rule(om.linear_types, nt, f.reg_types[du])
+                let sr = own_dup_rule(m, mut om, nt, f.reg_types[ru])
+                let dr = own_dup_rule(m, mut om, nt, f.reg_types[du])
                 if sr is .Some(.Dimensions) || dr is .Some(.Dimensions) { return .Some(.Dimensions) }
                 if sr is .Some || dr is .Some {
                     // `CopyReg` forbids `Consume` (`bir_frames`), so `write_projection_chain`
                     // encodes a dead-owned register move (such as a `match move` catch-all
-                    // arm) as `CopyReg(Acquire)`. Allow it on a linear value only when both
-                    // registers are tracked (so `single_use_dead` is verified against CFG
+                    // arm) as `CopyReg(Acquire)`. Allow it on a non-duplicable value only when
+                    // both registers are tracked (so `single_use_dead` is verified against CFG
                     // liveness) and `src` satisfies `compiler.can_move_reg` (unborrowed and
                     // `single_use_dead`).
                     let moves = any_tracked && tracked[ru] && tracked[du] && compiler.can_move_reg(own, info, reg)
@@ -6144,14 +6335,24 @@ priv fn own_value_use_ok(m: compiler.BirModule, f: compiler.BirFunction, mut om:
             }
             .None
         }
-        .Fill { src, .. } | .Replace { src, .. } | .CommitEdit { src, .. } => match src {
-            .Inspect => .Some(.BorrowedDef)
-            .Acquire(reg) => {
-                let ru = reg.to_u64()
-                if ru >= nr { .Some(.Dimensions) } else { own_linear_dup_rule(om.linear_types, nt, f.reg_types[ru]) }
+        .Fill { access, src } | .Replace { access, src } | .CommitEdit { access, src, .. } =>
+            match src {
+                .Inspect => .Some(.BorrowedDef)
+                .Acquire(reg) => {
+                    let ru = reg.to_u64()
+                    if ru >= nr { return .Some(.Dimensions) }
+                    let sty = f.reg_types[ru]
+                    if own_dup_rule(m, mut om, nt, sty) is .Some(rule) { return .Some(rule) }
+                    let .Some(aty) = own_mem_leaf_ty(f, access) else { return .Some(.Dimensions) }
+                    if aty != sty && own_mut_owner(m, mut om.abi, aty) {
+                        let unk = aty.to_u64() >= nt
+                            || own_linear_kind(om.linear_types, aty) == 2u8
+                        return if unk { .Some(.Dimensions) } else { .Some(.BorrowedDef) }
+                    }
+                    .None
+                }
+                .Consume(reg) => own_consume_ok(own, info, nr, tracked, any_tracked, reg)
             }
-            .Consume(reg) => own_consume_ok(own, info, nr, tracked, any_tracked, reg)
-        }
         .DropValue(src) => match src {
             .Inspect | .Acquire => .Some(.BorrowedDef)
             .Consume(reg) => own_consume_ok(own, info, nr, tracked, any_tracked, reg)
@@ -6161,8 +6362,8 @@ priv fn own_value_use_ok(m: compiler.BirModule, f: compiler.BirFunction, mut om:
             if du >= nr { return .Some(.Dimensions) }
             let dty = f.reg_types[du]
             let .Some(aty) = own_mem_leaf_ty(f, access) else { return .Some(.Dimensions) }
-            let dr = own_linear_dup_rule(om.linear_types, nt, dty)
-            let ar = own_linear_dup_rule(om.linear_types, nt, aty)
+            let dr = own_dup_rule(m, mut om, nt, dty)
+            let ar = own_dup_rule(m, mut om, nt, aty)
             if dr is .Some(.Dimensions) || ar is .Some(.Dimensions) { return .Some(.Dimensions) }
             // Buffer-less linear reads lower through `TempStorage.Bits` as `OwnershipOp.Copy`.
             // Refuse `Copy` on buffer-owning (or unknown-reach) linear values until lowering
@@ -6247,6 +6448,7 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
     } else { VbCapMap { all: [], has_mut: false, regs: [], slots: [] } }
     let tracked: Vec<bool> = []; let any_tracked = false
     let cells: Vec<bool> = []
+    let mut_owners: Vec<bool> = []
     let fields = OwnCellFields { bits: nr }
     let need_lenders = cfg.flags.has_loans
     let has_bor_param = false
@@ -6262,6 +6464,18 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
             tracked[i] = true
         } else if own.regs[i].needs_zero {
             fail own_fail(f, 0, 0, OwnRule.LivenessMismatch)
+        }
+        // Pre-pack `infer_and_verify_unit` (`defer_fork_layouts`) may omit nominal rows, so defer
+        // untracked unknown-reach nominals until concrete verification (matching `Fork` below).
+        let rty = f.reg_types[i]
+        let is_mut_owner = if om.defer_fork_layouts {
+            (ow || rty.to_u64() >= m.types.len()) && compiler.owned_interior_mut(m, mut om.abi, rty)
+        } else {
+            own_mut_owner(m, mut om.abi, rty)
+        }
+        if is_mut_owner {
+            if mut_owners.len() == 0 { mut_owners = Vec.filled(nr, false) }
+            mut_owners[i] = true
         }
         if own_inline_cell(m, mut om.abi, f.reg_types[i]) {
             if cells.len() == 0 { cells = Vec.filled(nr, false) }
@@ -6279,7 +6493,9 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
         for ii: u64 in 0..ni {
             let k = kbase + ii
             let tag = pl.op_tag.get(k)
-            if cells.len() != 0 { own_index_cell_field(m, om.abi, f, cells, bi, ii, mut fields)? }
+            if cells.len() != 0 || mut_owners.len() != 0 {
+                own_index_cell_field(m, om.abi, f, cells, mut_owners, bi, ii, mut fields)?
+            }
             let (d0, d1) = if has_defs {
                 let r0 = cfg.inst_d0.get(k); let r1 = if has_d1 { cfg.inst_d1.get(k) } else { cfg.nr }
                 (if r0 != std.u32.MAX { Option<u32>.Some { value: r0 } } else { Option<u32>.None },
@@ -6289,7 +6505,12 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 let u0 = r0.to_u64()
                 if u0 < nr {
                     if tag is OwnOpTag.StrConst { str_const[u0] = true }
-                    if own_copies_cell(m, f, cfg, mut om.abi, blk.insts[ii], cells.len() != 0 && cells[u0]) || (any_tracked && tracked[u0] && !own_check_def(blk.insts[ii], own, r0)) {
+                    let is_cell = cells.len() != 0 && cells[u0]
+                    let bad_cell = own_copies_cell(
+                        m, own, mut om.abi, blk.insts[ii], f.reg_types[u0], is_cell,
+                    )
+                    let chk0 = (any_tracked && tracked[u0]) || own_is_tracked(mut_owners, u0)
+                    if bad_cell || (chk0 && !own_check_def(blk.insts[ii], own, r0)) {
                         fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.BorrowedDef)
                     }
                     if any_tracked && tracked[u0] && own_extracts_lent_owner(own, tracked, blk.insts[ii]) {
@@ -6301,7 +6522,8 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 let u1 = r1.to_u64()
                 if u1 < nr {
                     if tag is OwnOpTag.StrConst { str_const[u1] = true }
-                    if any_tracked && tracked[u1] && !own_check_def(blk.insts[ii], own, r1) {
+                    let chk1 = (any_tracked && tracked[u1]) || own_is_tracked(mut_owners, u1)
+                    if chk1 && !own_check_def(blk.insts[ii], own, r1) {
                         fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.BorrowedDef)
                     }
                 }
@@ -6326,7 +6548,12 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
             }
         }
     }
-    let (live_in, live_out, reg_words) = if any_tracked || need_lenders || cells.len() != 0 { own_reg_liveness(f, cfg, pl, fields) } else { (Vec.new<u64>(), Vec.new<u64>(), 0u64) }
+    let need_live = any_tracked || need_lenders || cells.len() != 0 || mut_owners.len() != 0
+    let (live_in, live_out, reg_words) = if need_live {
+        own_reg_liveness(f, cfg, pl, fields)
+    } else {
+        (Vec.new<u64>(), Vec.new<u64>(), 0u64)
+    }
     let n_insts = if pl.at.len() > 0 { pl.at.len() - 1 } else { 0u64 }
     let die_vals: Vec<u32> = []
     let die_start = if need_lenders { Vec.filled(n_insts, 0u64) } else { Vec.new<u64>() }
@@ -6365,7 +6592,8 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
             let dead_epoch = seen_epoch
             for u in info.dead_uses {
                 let uu = u.to_u64()
-                if reg_words > 0 && any_tracked && tracked[uu] && own_bit_get(cur.items, 0, uu) {
+                let chk_live = (any_tracked && tracked[uu]) || own_is_tracked(mut_owners, uu)
+                if reg_words > 0 && chk_live && own_bit_get(cur.items, 0, uu) {
                     fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.LivenessMismatch)
                 }
                 let stale = if cfg.def_block.get(uu) != cfg.nb {
@@ -6439,6 +6667,30 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                 }
             }
             if reg_words > 0 {
+                let sud_epoch = 0u32
+                let chk_mut_reads = false
+                if mut_owners.len() != 0 {
+                    if d0 is .Some(d) && own_is_tracked(mut_owners, d.to_u64())
+                        && !own_extract_mut_owner_ok(
+                            m, om.abi, f, own, info, tracked, any_tracked, insts[ii].op,
+                        )
+                    {
+                        fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.BorrowedDef)
+                    }
+                    if n_sud > 8u64 {
+                        let (ep, _) = own_stamp_pair(nr, mut seen_stamp, mut seen_epoch)
+                        for u in info.single_use_dead { seen_stamp[u.to_u64()] = ep }
+                        sud_epoch = ep
+                    }
+                    let (args_done, arg_rule) = own_mut_owner_args_rule(
+                        f, m.types.len(), own, info, tracked, mut_owners,
+                        seen_stamp, sud_epoch, insts[ii].op,
+                    )
+                    if arg_rule is .Some(rule) {
+                        fail own_fail(f, bi.to_u32(), ii.to_u32(), rule)
+                    }
+                    chk_mut_reads = !args_done
+                }
                 let s0 = die_vals.len()
                 if own_clear_def(mut cur, nr, d0, fields) && need_lenders && d0 is .Some(d) { die_vals.push(d) }
                 if own_clear_def(mut cur, nr, d1, fields) && need_lenders && d1 is .Some(d) { die_vals.push(d) }
@@ -6446,6 +6698,14 @@ priv fn verify_bir_own_cfg_stats(m: compiler.BirModule, f: compiler.BirFunction,
                     let r = own_read_reg(cfg, rbuf, ri)
                     let ru = r.to_u64()
                     if ru >= nr { continue }
+                    if chk_mut_reads && mut_owners[ru] {
+                        let ty_ok = f.reg_types[ru].to_u64() < m.types.len()
+                        if own_mut_owner_read_rule(
+                            own, info, tracked, ty_ok, seen_stamp, sud_epoch, insts[ii], r,
+                        ) is .Some(rule) {
+                            fail own_fail(f, bi.to_u32(), ii.to_u32(), rule)
+                        }
+                    }
                     if fields.by_reg.len() != 0 && fields.by_reg[ru].len() != 0
                         && own_read_cell_fields(fields.by_reg[ru], own_cell_access(insts[ii].op), mut cur.items, 0) {
                         fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.BorrowedDef)

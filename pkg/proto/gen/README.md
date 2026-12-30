@@ -10,6 +10,9 @@ no file I/O: CLI handling, import loading from disk, and output writes live in
   enums, message structs with `write`/`encode`/`decode`/`merge_reader` calling
   [`pkg/proto`](../README.md), oneof enums, synthetic map-entry structs, and per-service
   method descriptors (`<SERVICE>_SERVICE`, `proto.MethodDesc` constants, `<SERVICE>_METHODS`).
+  Messages that hold a map field, or reach one through singular, optional, or oneof message
+  fields, also emit an opaque owning `Merger` companion struct (`new`, `merge_reader`, `finish`)
+  so repeated merges reuse one lazy `std.BTreeMap` key index per map field.
   A declared `UNKNOWN` becomes `Unknown_` and a field or oneof named `unknown` becomes
   `unknown_`, leaving `Unknown(i32)` and `unknown` for unrecognized wire data. Enum and
   oneof variants starting with a digit after conversion take a `V` prefix.

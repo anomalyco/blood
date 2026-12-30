@@ -37,9 +37,10 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   slice ingress enforce this across LLVM 64-bit, Wasm 32-bit (`PtrWidth.B32`, adding tighter 32-bit
   pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, and the BIR VM
   (`compiler/eval/value/rt.blood` caps `RtBufFromParts`; `compiler/eval/interp.blood` rejects raw
-  slice/string builders). Writable `Bytes`/`Vec` pointers passed to `extern` C callees are trusted to
-  keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for non-empty static buffers);
-  production `CCall` epilogues do not recheck buffer capacities.
+  slice/string builders). Writable `Bytes` and plain-element `Vec` pointers passed to `extern` C
+  callees are trusted to keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for
+  non-empty static buffers); production `CCall` epilogues recheck headers only for `Vec` out-sinks
+  whose elements carry foreign tags or non-ZST unions (`c_foreign_vec_sink_out`).
 - **No `assume` or bypass flags.** BIR has no `assume` op and no `--unproved`/`--no-prove` flag;
   unproved `Mode.Infer` guards stay `Bounds.Checked` (`compiler/bir/types.blood`) or checked ops.
 - **No SMT in the prover or its CI.** `compiler/prove` stays pure Blood, deterministic, and fast.
