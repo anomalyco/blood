@@ -10,11 +10,11 @@ no FFI).
   `ParseScratch` buffers, plus owned `Doc.parse` and `Doc.parse_into` entry points that retain a
   copy of the source. View-parsed `Doc` values
   track `has_src` and `src_len`, so owned-source calls (`get`, `as_bytes`, `as_str`, `is_null`,
-  `emit`, `emit_with`, `Doc.to_events`, etc.) return `.None`, `false`, or empty when no source is
+  `emit`, `Doc.to_events`, etc.) return `.None`, `false`, or `""` when no source is
   retained (non-empty view parses). Callers must pass the same unmodified `src` to borrowed-source
-  calls (`*_with` accessors, `Doc.bytes_of`, `emit_with_src`, `Doc.to_events_with`). Bounds checks
+  calls (`*_with` accessors, `emit_with_src`, `Doc.to_events_with`). Bounds checks
   prevent out-of-bounds traps without verifying source identity: per-node accessors check only the
-  referenced span (returning `.None`, `false`, or empty for out-of-range spans, and skipping
+  referenced span (returning `.None` or `false` for out-of-range spans, and skipping
   out-of-range keys in `get_with`), while `emit_with_src` and `Doc.to_events_with` return `""` when
   `src.len < doc.src_len`. They do not reject a different buffer that passes those length checks
   (such as a same-length replacement), and per-node accessors still read a `src` truncated past the
@@ -56,4 +56,4 @@ no FFI).
   `child_count`, `pair_count`, `first_child`, `next_sibling`, `next_child`, `subtree_end`, `at`,
   `get`, `get_with`, `as_bytes*`, `as_str*`, `anchor*`, `tag*`, `alias_name*`, `resolve*`,
   `is_null*`, `as_bool*`, `as_i64*`, `as_u64*`, `as_f64*`
-- **Emit:** `emit`, `emit_with`, `emit_with_src`, `Doc.to_events`, `Doc.to_events_with`
+- **Emit:** `emit`, `emit_with_src`, `Doc.to_events`, `Doc.to_events_with`
