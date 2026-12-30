@@ -5,7 +5,7 @@
 `compiler/prove` is a certificate-checking verifier, not a proof assistant. Entry points in
 `compiler/prove/verify_bir.blood` (with helpers under `compiler/prove/bir/`) share one `BirCfg` across structural/SSA/type checks, numeric
 abstract interpretation (`compiler/prove/kernel.blood`, `compiler/prove/domain.blood`),
-and ownership checks (`compiler/prove/verify_bir_own.blood`), discharging provable bounds, overflow,
+and ownership checks (`compiler/prove/verify_bir_own.blood`, helpers under `compiler/prove/own/`), discharging provable bounds, overflow,
 negation, division, and shift guards. Planning (`compiler/link/plan_unit.blood`) runs
 `infer_and_verify_unit` (`Mode.Infer`) for specializations and `plan_unit_bir`, while `Access`
 concrete planning runs `verify_unit_defer_infer` (`Mode.Check` on `has_proof_sites` plus ownership)
