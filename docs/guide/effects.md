@@ -30,18 +30,21 @@ test "clock" {
 
 - Closure types (`T -> R`, `|T| -> R`) have no `needs` clause. Inline callback literals inherit the
   caller's ambient `needs` and run under the caller's `provide` stack (missing wiring is
-  `service_wiring`). A named `fn` with `needs` can also be passed to an inline `T -> R` parameter
+  `service_wiring`). Two exclusions apply: non-`@inline` synchronous callbacks refuse
+  `std.mem.Arena` (`service_wiring`), and parallel callbacks (`par_map`, `par_for`) forward only
+  `shareable` services. A named `fn` with `needs` can also be passed to an inline `T -> R` parameter
   when the caller holds or provides its services.
 - Closure types forward failures only via `fails E`; literals cannot name their own `fails` set.
   Unforwarded failures are `unhandled_failure` or `undeclared_failure`.
 - Stored `fn(...)` values carry no ambient services or failures. Passing or storing a named `fn`
   with `needs` or `fails` as `fn(...)` is `second_class_closure`; calling an ambient service inside
   a stored `fn(...)` body is `service_wiring`.
-- Traits and `impl` blocks are strictly pure: `needs` on an `impl` header or trait/`impl` method is
-  rejected (`old_syntax`), and trait or service ops cannot take a `fails E` callback
-  (`type_mismatch` on `impl`). Trait methods may declare concrete `fails { E }`, and each `impl`
-  must match that exact row. For capability-bearing operations, use a `service` and put `needs` on
-  each `layer` (not on the service op itself, which is `not_built_yet`).
+- Traits and `impl` blocks are strictly pure: `needs` on an `impl` header is `syntax_error`, `needs`
+  on a trait or `impl` method is `old_syntax`, and trait or service ops cannot take a `fails E`
+  callback (`type_mismatch` on `impl`). Trait methods may declare concrete `fails { E }`, and each
+  `impl` must match that exact row. For capability-bearing operations, use a `service` and put
+  `needs` on each `layer` (not on a service op: `not_built_yet` on a signature, `unsupported_type`
+  on a default method body).
 
 ```blood
 fn run_with<T>(f: || -> T fails E) -> T fails E { f()? }

@@ -16,8 +16,8 @@ and `pkg/otel`.
   `.is_active()`, `.set_status(mut s, status)`, `.mark_error(mut s)`). Consume it with
   `Span.end(move s)` or `Span.end_with(move s, status, fields)` under the same `std.Log` provider
   chain that opened it.
-- Forked tasks do not inherit the active span: pass `Span.context(s)` explicitly as the parent when
-  opening a child span.
+- Forked tasks do not inherit the active span: capture `Span.context(s)` and pass it explicitly as
+  the parent when opening a child span (see `blood map --sig 'std.Log.*'`).
 - Wrap secrets in `std.Redacted<T>` so `Show`, `dbg`, and `std.Json` emit `"<REDACTED>"`.
 
 ```blood
@@ -63,18 +63,20 @@ Pure, service-free instruments (`caps: []`):
   and `finish`/`finish_now`.
 - Sampling and batching: `Sampler.{always_on, always_off, trace_id_ratio, parent_based}`,
   `BatchProcessor`, `SharedBatchProcessor`, `MemoryExporter`, plus OTLP protobuf/JSON encoders
-  (`encode_export_trace_proto`, `encode_export_trace_json`, `encode_export_metrics_request`,
+  (`encode_export_trace_request`, `encode_spans_proto`, `encode_export_trace_json`, `encode_export_metrics_request`,
   `encode_export_logs_request`).
 - `pkg/otel/http` (`otel.http`): `Config.from_env(signal = .Traces)`, `Exporter.new(move config)`,
   `export_traces/spans/metrics/logs` and `flush_batch/flush_all/flush_shared_batch/flush_shared_all`
   (need `http.Client, std.sys.Clock`). Bridge `std.Log` with `Queue.new(capacity = 4096)`,
   `LogSink.Config.from_env()`, `layer otel.http.LogSink` (skips exporting unsampled spans while
-  still exporting correlated logs), and `drain_once` / `run_worker` / `with_worker`.
+  still exporting correlated logs), and `drain_once` / `run_worker` / `with_worker`. Put
+  `std.Log.Null` and `http.Client` in an outer `provide` and `LogSink` in a nested inner `provide`
+  (or inside `with_worker`) so a logging client does not wire back to `LogSink` and recurse.
 - Header propagation (`otel.http`): `inject_trace_context`, `extract_trace_context`,
   `inject_baggage`, `extract_baggage` on `http.ClientHeaders`.
 - `pkg/otel/grpc` (`otel.grpc`): `Config.from_env()`, `Exporter.new(move config)`,
   `export_traces/spans/metrics/logs` (need `Net, Poll, Clock, tls.Tls`).
-- Host snapshots: `std.sys.HostTelemetry` (`default HostTelemetry.Live`) exposes `sample()` for
+- Host snapshots: `std.sys.HostTelemetry` (`default HostTelemetry.Live`, needs `std.os.Libc`) exposes `sample()` for
   host CPU, cgroup, and PSI readings.
 
 See also: `blood guide effects`, `blood guide http`, `blood guide concurrency`.
