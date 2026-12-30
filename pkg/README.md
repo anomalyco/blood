@@ -2,7 +2,7 @@
 
 Blood's packages. `blood pkg add csv` fetches the matching release; `blood map 'csv.*' --docs` lists its API. Most have a README. *Early* ones are less tested; expect more bugs and changes.
 
-> **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited: `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`, `secp256k1`, `tls`, and anything built on them, such as `jwt`. Don't use them in production.
+> **Crypto and TLS:** `crypto.Crypto` and `tls.Tls` have no default. Use `crypto.awslc` / `tls.awslc` (`allow_ffi: true`, AWS-LC + Argon2; bindings unaudited) for real apps, `tls.Disabled` for plaintext, and `*.Unaudited` for tests. Pure-Blood `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1` are unaudited.
 
 ## Data formats
 
@@ -47,12 +47,12 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `grpc`: gRPC clients and servers
 - `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
 - `http.h3` (early): HTTP/3 over `quic`
-- `http.tls`: HTTPS for `http` clients (unaudited; not for production)
+- `http.tls`: HTTPS for `http` clients (needs `tls.Tls`)
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
-- `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
+- `tls`, `tls.io`: TLS 1.3 service and certificate checks; only `tls.io` uses sockets
 - `tls.awslc` (early): AWS-LC `tls.Tls`
 
 ## Text and search

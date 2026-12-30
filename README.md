@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
-> The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
+> The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). For cryptography and TLS, see [Cryptography and TLS](#cryptography-and-tls).
 
 Blood is a general-purpose programming language. It compiles to native code and WebAssembly.
 
@@ -212,6 +212,7 @@ test "get a user" {
 | Apps and terminals | [`ui`](pkg/ui/), [`tui`](pkg/tui/), [`terminal`](pkg/terminal/), [`vt`](pkg/vt/), [`motion`](pkg/motion/) |
 | Databases | [`sql`](pkg/sql/), [`bsqlite`](pkg/bsqlite/), [`pg`](pkg/pg/), [`redis`](pkg/redis/), [`kv`](pkg/kv/) |
 | Networking and monitoring | [`http`](pkg/http/), [`grpc`](pkg/grpc/), [`jsonrpc`](pkg/jsonrpc/), [`otel`](pkg/otel/), [`metrics`](pkg/metrics/) |
+| Cryptography and TLS | [`crypto`](pkg/crypto/), [`crypto.awslc`](pkg/crypto/awslc/), [`tls`](pkg/tls/), [`tls.awslc`](pkg/tls/awslc/), [`jwt`](pkg/jwt/) |
 | Data formats | [`toml`](pkg/toml/), [`yaml`](pkg/yaml/), [`csv`](pkg/csv/), [`cbor`](pkg/cbor/), [`msgpack`](pkg/msgpack/), [`proto`](pkg/proto/), [`md`](pkg/md/) |
 | Compression and archives | [`std.compress`](std/compress/) (deflate, gzip, zstd), [`lz4`](pkg/lz4/), [`xz`](pkg/xz/), [`snappy`](pkg/snappy/), [`zip`](pkg/zip/), [`tar`](pkg/tar/) |
 | Text | [`regex`](pkg/regex/), [`diff`](pkg/diff/), [`fuzzy`](pkg/fuzzy/), [`syntax`](pkg/syntax/) |
@@ -220,6 +221,30 @@ test "get a user" {
 ### Tools
 
 The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server. [Editor support](editors/README.md) covers VS Code, Zed, Neovim and Sublime Text.
+
+## Cryptography and TLS
+
+Cryptography and TLS are pluggable services (`crypto.Crypto` and `tls.Tls`) with no default backend. Libraries such as `http`, `http.tls`, `grpc`, `pg`, `sql.pg`, `redis`, `jwt` and `mcp.events` declare `needs { tls.Tls }` or `needs { crypto.Crypto }` instead of choosing one for you, so you pick the backend once in `main` with `provide`.
+
+| Use case | Backend | Notes |
+|---|---|---|
+| Real apps and production | [`crypto.awslc`](pkg/crypto/awslc/), [`tls.awslc`](pkg/tls/awslc/) | Wraps [AWS-LC](https://github.com/aws/aws-lc) and the reference Argon2 C library (`allow_ffi: true`). Pinned, SHA-256-verified, symbol-prefixed static archives download on demand and link into your single binary for Linux, macOS, Windows, iOS and Android (no system OpenSSL, CMake or NASM needed). |
+| Plaintext-only apps | `tls.Disabled` | Fails closed on any TLS connection, with no FFI (for local `http://` or unencrypted Postgres/Redis). |
+| Tests and pure-Blood experiments | `crypto.Unaudited`, `tls.Unaudited` | Pure Blood, no FFI. Not yet independently audited; do not use in production. |
+
+Add `crypto.awslc` and/or `tls.awslc` with `allow_ffi: true` in `package.blood`, then provide them at your entry point:
+
+```rust
+provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+    // http, grpc, pg, redis, jwt and mcp.events all use AWS-LC here
+}
+```
+
+**Current status and limits:**
+
+- Upstream AWS-LC and reference Argon2 are maintained separately; Blood's thin C11 bindings and shims are new, have not been independently audited yet, and make no FIPS claim.
+- `crypto.Crypto` covers HMAC-SHA2, PBKDF2-SHA256, Argon2d/i/id, Ed25519 and AES-128/256-GCM. `tls.Tls` covers TLS 1.3 client and server (not TLS 1.2, mTLS or DTLS yet). [`quic`](pkg/quic/) still links `ngtcp2` and system OpenSSL separately.
+- Blood's own pure-Blood implementations (`std.crypto`, BLAKE3 in `std.hash`, `crypto.Unaudited`, `tls.Unaudited`, and standalone packages [`bls`](pkg/bls/), [`kzg`](pkg/kzg/), [`merkle`](pkg/merkle/) and [`secp256k1`](pkg/secp256k1/)) have not been independently audited yet.
 
 ## Repository
 
