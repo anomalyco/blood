@@ -23,6 +23,7 @@ blood build bdev.main -o target/bdev
 | `pkg-snapshot` | Opt-in deterministic first-party package date-snapshot builder, verifier, and `nightly`/`stable` channel promoter (`build`, `verify`, `promote`) |
 | `receipt` | Capture and inspect build/test receipts |
 | `bench-validate`, `bench-run`, `bench-cli-suite`, `bench-rebuild` | Benchmark manifest validation, execution, and standalone `--dev` rebuild timing |
+| `bench-blood-test` | `blood test` latency, RSS, phase-breakdown, `self-edit-build`, and optional 51-test `rivals` runner (all 21 cases) |
 | `bench-bsqlite`, `bench-bsqlite-native`, `bench-io-uring`, `bench-scheduler-eval`, `bench-tui-stack` | Dedicated benchmark suite runners for `bsqlite` (vs SQLite and native), `io-uring`, `scheduler-eval`, and `tui-stack` |
 | `ab` | Run isolated, interleaved AB/BA benchmarks for two `blood` binaries |
 | `strobe` | Interleaved ABBA statistical regression benchmarking over `std.perf.stats` |

@@ -1,0 +1,621 @@
+/// Differential runner comparing `blood --json check` reports (diagnostics and
+/// `b2.query.answers.v1` facet digests) across two compiler binaries, with warm `--frozen`
+/// narrowing on `ANSWER_DIFF`.
+namespace own_shadow;
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const DEFAULT_TIMEOUT_SEC: u64 = 900u64
+priv const DEFAULT_MAX_DIFFS: u64 = 20u64
+priv const MAX_NARROW_DEPTH: u64 = 16u64
+priv const SCHEMA_VERSION: str = "own-shadow.v1"
+
+/// Writes one line to stdout; POSIX callers must call `std.sys.Process.ignore_sigpipe()` first.
+priv fn emit_line(line: str) needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe("${line}\n")?
+    } catch {
+        std.sys.IoError { kind, .. } =>
+            std.sys.Stdio.eprintln("own-shadow: stdout write failed: ${kind}"),
+    }
+}
+
+/// Read-set counters from `V2Report.work` (no defaults so missing keys fail closed).
+@derive(std.Json, Copy, Eq)
+priv struct CheckWork {
+    priv observations: u64,
+    priv absent: u64,
+}
+
+/// Required wire subset of `blood --json check` (`V2Report`). Fields omit defaults so missing,
+/// duplicate, or mistyped keys fail closed during `std.json.decode`.
+@derive(std.Json, Eq)
+priv struct CheckReport {
+    priv route: str,
+    priv stage: str,
+    priv ok: bool,
+    priv head: str,
+    priv roots: str,
+    priv bindings: str,
+    priv causes: str,
+    priv answers: str,
+    priv defs: u64,
+    priv diagnostics: Vec<str>,
+    priv work: CheckWork,
+}
+
+/// Classification of one baseline-vs-candidate comparison.
+@derive(std.Json, Copy, Eq)
+priv enum Verdict {
+    Match,
+    AnswerDiff,
+    OrderDrift,
+    NewRefusal,
+    NewAcceptance,
+    Error,
+}
+
+priv fn verdict_label(v: Verdict) -> str {
+    match v {
+        .Match => "MATCH",
+        .AnswerDiff => "ANSWER_DIFF",
+        .OrderDrift => "ORDER_DIFF",
+        .NewRefusal => "NEW_REFUSAL",
+        .NewAcceptance => "NEW_ACCEPTANCE",
+        .Error => "ERROR",
+    }
+}
+
+/// One diverging child path found during warm `--frozen` narrowing.
+@derive(std.Json, Eq)
+priv struct FileDiff {
+    priv path: str,
+    priv verdict: Verdict,
+    priv fields: Vec<str>,
+    priv read_diff: bool = false,
+    priv base_answers: str,
+    priv cand_answers: str,
+    priv error: Option<str>,
+}
+
+/// Comparison result for one requested scope.
+@derive(std.Json, Eq)
+priv struct ScopeResult {
+    priv scope: str,
+    priv verdict: Verdict,
+    priv base_ok: bool = false,
+    priv cand_ok: bool = false,
+    priv base_defs: u64 = 0u64,
+    priv cand_defs: u64 = 0u64,
+    priv base_answers: str = "",
+    priv cand_answers: str = "",
+    priv base_causes: str = "",
+    priv cand_causes: str = "",
+    priv fields: Vec<str> = [],
+    priv read_diff: bool = false,
+    priv removed_count: u64 = 0u64,
+    priv added_count: u64 = 0u64,
+    priv removed: Vec<str> = [],
+    priv added: Vec<str> = [],
+    priv narrowed: Vec<FileDiff> = [],
+    priv narrow_truncated: bool = false,
+    priv narrow_note: Option<str> = .None,
+    priv error: Option<str> = .None,
+}
+
+/// Top-level JSON/text report produced by `run_shadow`.
+@derive(std.Json, Eq)
+priv struct ShadowReport {
+    priv schema: str,
+    priv base_bin: str,
+    priv cand_bin: str,
+    priv scopes: Vec<ScopeResult>,
+    priv exit_code: u8,
+}
+
+/// Pair of `--db` store directories (caller-supplied pairs are never deleted).
+priv struct StorePair {
+    priv base_db: str,
+    priv cand_db: str,
+}
+
+/// Validated execution settings for `run_shadow`.
+priv struct RunConfig {
+    priv root: str,
+    priv base_bin: str,
+    priv cand_bin: str,
+    priv stores: Option<StorePair>,
+    priv frozen: bool,
+    priv keep_dbs: bool,
+    priv narrow: bool,
+    priv strict_reads: bool,
+    priv max_diffs: u64,
+    priv timeout_sec: u64,
+}
+
+priv fn first_line_snippet(text: str) -> str {
+    for line in std.text.lines(text) {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        let cr: u64 = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), '\r')
+        let cut: u64 = trimmed.floor_char_boundary(if cr < 160u64 { cr } else { 160u64 })
+        return trimmed[0u64..cut].clone()
+    }
+    ""
+}
+
+priv fn short_hex(s: str) -> str {
+    if s.len() <= 12u64 { s.clone() } else { s[0u64..s.floor_char_boundary(12u64)].clone() }
+}
+
+/// Strictly decodes one `blood --json check` result, failing closed on exit-code drift, signals,
+/// non-`query-v2` routes, or malformed JSON.
+priv fn parse_check_output(side: str, out: std.sys.Output) -> Result<CheckReport, str> {
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { number } => return .Err("${side}: killed by signal ${number}"),
+        .Unknown => return .Err("${side}: ended with unknown status"),
+    }
+    if code > 1u8 {
+        let err: str = first_line_snippet(out.stderr)
+        let snip: str = if err.len() > 0u64 { err } else { first_line_snippet(out.stdout) }
+        let tail: str = if snip.len() > 0u64 { ": ${snip}" } else { "" }
+        return .Err("${side}: exit ${code}${tail}")
+    }
+    let rep: CheckReport = try {
+        std.json.decode<CheckReport>(out.stdout)?
+    } catch {
+        std.json.Bad { field, expected, .. } => return match field {
+            .Some(name) => .Err("${side}: invalid JSON field '${name}' (expected ${expected})"),
+            .None => .Err("${side}: invalid JSON (expected ${expected})"),
+        },
+    }
+    if rep.route != "query-v2" {
+        return .Err("${side}: unexpected route '${rep.route}' (expected query-v2)")
+    }
+    if (code == 0u8) != rep.ok {
+        return .Err("${side}: exit ${code} disagrees with ok=${rep.ok}")
+    }
+    .Ok(rep)
+}
+
+/// Sorted multiset difference of `base` and `cand` diagnostics, keeping at most `max_keep` each.
+priv fn diff_diagnostics(
+    base: [str], cand: [str], max_keep: u64,
+) -> (u64, u64, Vec<str>, Vec<str>) {
+    let bs: Vec<str> = [d.clone() for d in base]
+    let cs: Vec<str> = [d.clone() for d in cand]
+    bs.sort()
+    cs.sort()
+    let rem_n: u64 = 0u64; let add_n: u64 = 0u64
+    let rem: Vec<str> = []; let add: Vec<str> = []
+    let i: u64 = 0u64; let j: u64 = 0u64
+    while i < bs.len() || j < cs.len() {
+        if i < bs.len() && j < cs.len() && bs[i] == cs[j] {
+            i += 1u64; j += 1u64
+        } else if j >= cs.len() || (i < bs.len() && bs[i] < cs[j]) {
+            rem_n += 1u64
+            if rem.len() < max_keep { rem.push(bs[i].clone()) }
+            i += 1u64
+        } else {
+            add_n += 1u64
+            if add.len() < max_keep { add.push(cs[j].clone()) }
+            j += 1u64
+        }
+    }
+    (rem_n, add_n, rem, add)
+}
+
+/// Compares two decoded `V2Report`s. Any dropped or replaced baseline diagnostic is conservatively
+/// classified as `NewAcceptance` (stop-ship) so a suppressed refusal cannot hide behind new text.
+priv fn compare_reports(
+    scope: str, base: CheckReport, cand: CheckReport, strict_reads: bool, max_diffs: u64,
+) -> ScopeResult {
+    let (rem_n, add_n, rem, add) =
+        diff_diagnostics(base.diagnostics.view_of(), cand.diagnostics.view_of(), max_diffs)
+    let order_changed: bool =
+        rem_n == 0u64 && add_n == 0u64 && base.diagnostics != cand.diagnostics
+    let fields: Vec<str> = []
+    if base.stage != cand.stage { fields.push("stage") }
+    if base.head != cand.head { fields.push("head") }
+    if base.roots != cand.roots { fields.push("roots") }
+    if base.bindings != cand.bindings { fields.push("bindings") }
+    if base.defs != cand.defs { fields.push("defs") }
+    if base.causes != cand.causes { fields.push("causes") }
+    if base.answers != cand.answers { fields.push("answers") }
+    let obs_diff: bool = base.work.observations != cand.work.observations
+    let abs_diff: bool = base.work.absent != cand.work.absent
+    if strict_reads {
+        if obs_diff { fields.push("observations") }
+        if abs_diff { fields.push("absent") }
+    }
+    let verdict: Verdict = if (!base.ok && cand.ok) || rem_n > 0u64 {
+        .NewAcceptance
+    } else if (base.ok && !cand.ok) || add_n > 0u64 {
+        .NewRefusal
+    } else if order_changed {
+        .OrderDrift
+    } else if fields.len() > 0u64 {
+        .AnswerDiff
+    } else {
+        .Match
+    }
+    ScopeResult {
+        scope: scope.clone(), verdict,
+        base_ok: base.ok, cand_ok: cand.ok, base_defs: base.defs, cand_defs: cand.defs,
+        base_answers: base.answers.clone(), cand_answers: cand.answers.clone(),
+        base_causes: base.causes.clone(), cand_causes: cand.causes.clone(),
+        fields, read_diff: obs_diff || abs_diff,
+        removed_count: rem_n, added_count: add_n, removed: rem, added: add,
+    }
+}
+
+priv fn error_result(scope: str, move why: str) -> ScopeResult {
+    ScopeResult { scope: scope.clone(), verdict: .Error, error: .Some(why) }
+}
+
+priv fn fold_verdict(v: Verdict, mut has_err: bool, mut has_diff: bool) -> bool {
+    match v {
+        .NewAcceptance => true,
+        .Error => { has_err = true; false },
+        .NewRefusal | .OrderDrift | .AnswerDiff => { has_diff = true; false },
+        .Match => false,
+    }
+}
+
+/// Precedence across every top-level and narrowed verdict:
+/// 3 = new acceptance (stop-ship), 2 = error, 1 = refusal/order/answer diff, 0 = match.
+priv fn scopes_exit_code(scopes: [ScopeResult]) -> u8 {
+    let has_err: bool = false
+    let has_diff: bool = false
+    for s in scopes {
+        if fold_verdict(s.verdict, mut has_err, mut has_diff) { return 3u8 }
+        for f in s.narrowed {
+            if fold_verdict(f.verdict, mut has_err, mut has_diff) { return 3u8 }
+        }
+    }
+    if has_err { 2u8 } else if has_diff { 1u8 } else { 0u8 }
+}
+
+@derive(Copy, Eq)
+priv enum Side { Base, Cand }
+
+/// Runs `<bin> --db <db> [--frozen] --no-color --json check <scope>` in `cfg.root`.
+/// `cmd.env` stays `.None` so `std.sys.Process` keeps raw OS environment bytes and its profiling
+/// filter; `run_shadow` checks `BLOOD_STD_STORE=0` up front.
+priv fn invoke_check(
+    cfg: RunConfig, stores: StorePair, side: Side, scope: str, frozen: bool,
+) -> Result<CheckReport, str> needs { std.sys.Process } {
+    let label: str = match side { .Base => "base", .Cand => "cand" }
+    let cmd: std.sys.Command = match side {
+        .Base => std.sys.command(cfg.base_bin),
+        .Cand => std.sys.command(cfg.cand_bin),
+    }
+    std.sys.in_dir(mut cmd, cfg.root)
+    std.sys.timeout(mut cmd, std.u64.saturating_mul(cfg.timeout_sec, NS_PER_SEC))
+    std.sys.arg(mut cmd, "--db")
+    match side {
+        .Base => std.sys.arg(mut cmd, stores.base_db),
+        .Cand => std.sys.arg(mut cmd, stores.cand_db),
+    }
+    if frozen { std.sys.arg(mut cmd, "--frozen") }
+    for a in ["--no-color", "--json", "check"] { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, scope)
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return if kind is .TimedOut {
+            .Err("${label}: timed out after ${cfg.timeout_sec}s")
+        } else {
+            .Err("${label}: spawn failed: ${kind}")
+        },
+    }
+    parse_check_output(label, out)
+}
+
+priv fn compare_scope(
+    cfg: RunConfig, stores: StorePair, scope: str, frozen: bool,
+) -> (ScopeResult, bool) needs { std.sys.Process } {
+    let base: CheckReport = match invoke_check(cfg, stores, .Base, scope, frozen) {
+        .Ok(r) => r,
+        .Err(why) => return (error_result(scope, why), false),
+    }
+    let cand: CheckReport = match invoke_check(cfg, stores, .Cand, scope, frozen) {
+        .Ok(r) => r,
+        .Err(why) => return (error_result(scope, why), false),
+    }
+    let same_head: bool = base.head == cand.head
+    (compare_reports(scope, base, cand, cfg.strict_reads, cfg.max_diffs), same_head)
+}
+
+priv fn join_scope(parent: str, name: str, is_dir: bool) -> str {
+    let end: u64 = parent.len()
+    let b: [u8] = parent
+    while end > 1u64 && b[end - 1u64] == '/' { end -= 1u64 }
+    let base: str = parent[0u64..end].clone()
+    let rel: str = if base == "." { name.clone() } else { "${base}/${name}" }
+    if is_dir { "${rel}/" } else { rel }
+}
+
+priv fn scope_fs_path(root: str, scope: str) -> str {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let cur: str = root.clone()
+    for seg in scope.split("/") {
+        if seg.len() > 0u64 && seg != "." { cur = std.path.join_in(flavor, cur, seg) }
+    }
+    cur
+}
+
+priv fn note_first(mut note: Option<str>, move msg: str) {
+    if note is .None { note = .Some(msg) }
+}
+
+priv fn list_sorted_children(
+    abs_dir: str, mut note: Option<str>,
+) -> Option<(Vec<str>, Vec<str>)> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs_dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            note_first(mut note, "incomplete narrowing: list '${abs_dir}': ${kind}")
+            return .None
+        },
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let files: Vec<str> = []; let dirs: Vec<str> = []
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") || e.name == "target" { continue }
+        let full: str = std.path.join_in(flavor, abs_dir, e.name)
+        let st: std.sys.Stat = try { std.sys.Fs.lstat(full)? } catch {
+            std.sys.IoError { kind, .. } => {
+                note_first(mut note, "incomplete narrowing: stat '${full}': ${kind}")
+                continue
+            },
+        }
+        if st.kind is .File && e.name.ends_with(".blood")
+            && e.name != "package.blood" && e.name != "workspace.blood"
+        {
+            files.push(e.name.clone())
+        } else if st.kind is .Dir {
+            dirs.push(e.name.clone())
+        }
+    }
+    files.sort()
+    dirs.sort()
+    .Some((files, dirs))
+}
+
+priv fn dir_has_blood(abs_dir: str, depth: u64, mut note: Option<str>) -> bool
+    needs { std.sys.Fs }
+{
+    if depth >= MAX_NARROW_DEPTH {
+        note_first(mut note, "reached max narrowing depth")
+        return false
+    }
+    let .Some((files, dirs)) = list_sorted_children(abs_dir, mut note) else { return false }
+    if files.len() > 0u64 { return true }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    for d in dirs {
+        if self(std.path.join_in(flavor, abs_dir, d), depth + 1u64, mut note) { return true }
+    }
+    false
+}
+
+priv fn to_file_diff(r: ScopeResult) -> FileDiff {
+    FileDiff {
+        path: r.scope.clone(), verdict: r.verdict, fields: r.fields.clone(),
+        read_diff: r.read_diff, base_answers: r.base_answers.clone(),
+        cand_answers: r.cand_answers.clone(), error: r.error.clone(),
+    }
+}
+
+/// Recursively narrows a diverging directory scope using warm `--frozen` reads of both stores.
+priv fn narrow_dir(
+    cfg: RunConfig, stores: StorePair, scope: str, depth: u64,
+    mut out: Vec<FileDiff>, mut truncated: bool, mut note: Option<str>,
+) needs { std.sys.Fs, std.sys.Process } {
+    if depth >= MAX_NARROW_DEPTH {
+        note_first(mut note, "reached max narrowing depth")
+        return
+    }
+    let abs_dir: str = scope_fs_path(cfg.root, scope)
+    let .Some((files, dirs)) = list_sorted_children(abs_dir, mut note) else { return }
+    for f in files {
+        if out.len() >= cfg.max_diffs { truncated = true; return }
+        let (cr, _) = compare_scope(cfg, stores, join_scope(scope, f, false), true)
+        if !(cr.verdict is .Match) { out.push(to_file_diff(cr)) }
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    for d in dirs {
+        if !dir_has_blood(std.path.join_in(flavor, abs_dir, d), depth + 1u64, mut note) { continue }
+        if out.len() >= cfg.max_diffs { truncated = true; return }
+        let child: str = join_scope(scope, d, true)
+        let (cr, same_head) = compare_scope(cfg, stores, child, true)
+        if cr.verdict is .Match { continue }
+        if cr.verdict is .AnswerDiff && same_head {
+            let before: u64 = out.len()
+            self(cfg, stores, child, depth + 1u64, mut out, mut truncated, mut note)
+            if out.len() == before && !truncated { out.push(to_file_diff(cr)) }
+        } else {
+            out.push(to_file_diff(cr))
+        }
+    }
+}
+
+priv fn close_scratch(move tmp: std.r#test.TempDir) needs { std.sys.Fs, std.sys.Stdio } {
+    let dir: str = std.r#test.TempDir.path(tmp)
+    try { std.r#test.TempDir.close(move tmp)? } catch {
+        std.sys.IoError { kind, .. } =>
+            std.sys.Stdio.eprintln("own-shadow: warning: failed to remove '${dir}': ${kind}"),
+    }
+}
+
+priv fn maybe_narrow(
+    cfg: RunConfig, stores: StorePair, scope: str, same_head: bool, mut res: ScopeResult,
+) needs { std.sys.Fs, std.sys.Process } {
+    if !cfg.narrow || !(res.verdict is .AnswerDiff) { return }
+    let abs: str = scope_fs_path(cfg.root, scope)
+    if !((try std.sys.Fs.lstat(abs)) is .Ok(st) && st.kind is .Dir) { return }
+    if !same_head {
+        res.narrow_note = .Some("skipped narrowing: snapshot head differs")
+        return
+    }
+    let found: Vec<FileDiff> = []
+    let trunc: bool = false
+    let note: Option<str> = .None
+    narrow_dir(cfg, stores, scope, 0u64, mut found, mut trunc, mut note)
+    if found.len() == 0u64 && note is .None {
+        note = .Some("no single child diverged; diff is at scope level")
+    }
+    res.narrow_note = note
+    res.narrowed = found
+    res.narrow_truncated = trunc
+}
+
+priv fn run_scopes(cfg: RunConfig, stores: StorePair, scopes: [str]) -> Vec<ScopeResult>
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let results: Vec<ScopeResult> = []
+    for scope in scopes {
+        let (res, same_head) = compare_scope(cfg, stores, scope, cfg.frozen)
+        maybe_narrow(cfg, stores, scope, same_head, mut res)
+        results.push(res)
+    }
+    results
+}
+
+priv fn resolve_store_path(path: str, label: str) -> Result<str, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.resolve(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot resolve ${label} '${path}': ${kind}"),
+    }
+}
+
+/// Ensures a resolved store directory exists (unless `frozen`) and returns its `FileId`, failing
+/// closed on non-directories, I/O errors, or filesystems without directory identity.
+priv fn establish_store_id(
+    path: str, label: str, frozen: bool,
+) -> Result<std.sys.FileId, str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        try { std.sys.Fs.stat(path)? } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } if !frozen => {
+                if (try std.path.parent_in(std.path.host_flavor(), path)) is .Ok(parent) {
+                    std.sys.Fs.make_dir_all(parent)?
+                }
+                if (try std.sys.Fs.create_dir_mode(path, 448u32)) is .Err(e)
+                    && !(e.kind is std.sys.IoKind.Exists)
+                {
+                    fail e
+                }
+                std.sys.Fs.stat(path)?
+            },
+            e => fail e,
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot prepare ${label} '${path}': ${kind}"),
+    }
+    if !(st.kind is .Dir) { return .Err("${label} '${path}' is not a directory") }
+    match st.file_id() {
+        .Some(id) => .Ok(id),
+        .None => .Err("cannot determine directory identity for ${label} '${path}'"),
+    }
+}
+
+/// Resolves caller-supplied stores via `Fs.resolve` (rejecting missing components before `..`),
+/// establishes both directories when not `--frozen`, and rejects equal paths or equal `FileId`s
+/// (catching symlink and case-insensitive aliases before either compiler spawns).
+priv fn prepare_supplied_stores(pair: StorePair, frozen: bool) -> Result<StorePair, str>
+    needs { std.sys.Fs }
+{
+    let base_db: str = match resolve_store_path(pair.base_db, "--base-db") {
+        .Ok(s) => s, .Err(e) => return .Err(e),
+    }
+    let cand_db: str = match resolve_store_path(pair.cand_db, "--cand-db") {
+        .Ok(s) => s, .Err(e) => return .Err(e),
+    }
+    if base_db == cand_db { return .Err("--base-db and --cand-db must differ") }
+    let bid: std.sys.FileId = match establish_store_id(base_db, "--base-db", frozen) {
+        .Ok(id) => id, .Err(e) => return .Err(e),
+    }
+    let cid: std.sys.FileId = match establish_store_id(cand_db, "--cand-db", frozen) {
+        .Ok(id) => id, .Err(e) => return .Err(e),
+    }
+    if bid == cid { return .Err("--base-db and --cand-db must differ") }
+    .Ok(StorePair { base_db, cand_db })
+}
+
+/// Validates `BLOOD_STD_STORE=0`, verifies or provisions canonical isolated stores, and compares
+/// every scope in order. Returns `.Err(msg)` only on setup failures.
+priv fn run_shadow(cfg: RunConfig, scopes: [str]) -> Result<ShadowReport, str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    if !(std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) && v == "0") {
+        return .Err("BLOOD_STD_STORE=0 must be set in the environment")
+    }
+    let results: Vec<ScopeResult> = match cfg.stores {
+        .Some(pair) => match prepare_supplied_stores(pair, cfg.frozen) {
+            .Ok(stores) => run_scopes(cfg, stores, scopes),
+            .Err(why) => return .Err(why),
+        },
+        .None => {
+            let tmp: std.r#test.TempDir = try {
+                std.r#test.TempDir.with_prefix("own-shadow")?
+            } catch {
+                std.sys.IoError { kind, .. } =>
+                    return .Err("cannot create scratch dir (check TMPDIR is absolute): ${kind}"),
+            }
+            let dir: str = std.r#test.TempDir.path(tmp)
+            let stores: StorePair = try {
+                let base_db: str = std.r#test.TempDir.join(tmp, "base-db")?
+                let cand_db: str = std.r#test.TempDir.join(tmp, "cand-db")?
+                std.sys.Fs.create_dir_mode(base_db, 448u32)?
+                std.sys.Fs.create_dir_mode(cand_db, 448u32)?
+                StorePair { base_db, cand_db }
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    close_scratch(move tmp)
+                    return .Err("cannot create store dir under '${dir}': ${kind}")
+                },
+            }
+            if cfg.keep_dbs { std.sys.Stdio.eprintln("own-shadow: keeping stores in ${dir}") }
+            let out: Vec<ScopeResult> = run_scopes(cfg, stores, scopes)
+            if cfg.keep_dbs {
+                let _ = std.r#test.TempDir.keep(move tmp)
+            } else {
+                close_scratch(move tmp)
+            }
+            out
+        },
+    }
+    let exit_code: u8 = scopes_exit_code(results.view_of())
+    .Ok(ShadowReport {
+        schema: SCHEMA_VERSION, base_bin: cfg.base_bin.clone(), cand_bin: cfg.cand_bin.clone(),
+        scopes: results, exit_code,
+    })
+}
+
+priv fn emit_text_report(rep: ShadowReport) needs { std.sys.Stdio } {
+    for s in rep.scopes {
+        let tag: str = verdict_label(s.verdict)
+        if s.error is .Some(why) { emit_line("${tag}  ${s.scope}  ${why}"); continue }
+        let line: str = "${tag}  ${s.scope}  defs=${s.base_defs}/${s.cand_defs}"
+        line.push("  answers=${short_hex(s.base_answers)}/${short_hex(s.cand_answers)}")
+        if s.fields.len() > 0u64 { line.push("  fields=[${std.text.join(s.fields, ",")}]") }
+        if s.read_diff { line.push("  read_diff=true") }
+        if s.removed_count > 0u64 || s.added_count > 0u64 {
+            line.push("  diags=-${s.removed_count}/+${s.added_count}")
+        }
+        emit_line(line)
+        for d in s.removed { emit_line("  - ${d}") }
+        for d in s.added { emit_line("  + ${d}") }
+        for f in s.narrowed {
+            let ftag: str = verdict_label(f.verdict)
+            if f.error is .Some(why) {
+                emit_line("  ~ ${ftag} ${f.path}  ${why}")
+            } else {
+                let fs: str = std.text.join(f.fields, ",")
+                let pair: str = "${short_hex(f.base_answers)}/${short_hex(f.cand_answers)}"
+                let rd: str = if f.read_diff { "  read_diff=true" } else { "" }
+                emit_line("  ~ ${ftag} ${f.path}  [${fs}]  ${pair}${rd}")
+            }
+        }
+        if s.narrow_truncated { emit_line("  ~ (narrowing truncated at --max-diffs)") }
+        if s.narrow_note is .Some(note) { emit_line("  ~ note: ${note}") }
+    }
+}
