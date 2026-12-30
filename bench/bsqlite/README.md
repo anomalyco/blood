@@ -87,10 +87,14 @@ non-empty results and calibration-independent checksums, while cross-engine dige
 `libsqlite3` lives in `bench_v2` above). Use `blood-dev bench-bsqlite-native` to stage it alongside
 `std`, `pkg/bsqlite`, and `pkg/verify` without editing root `workspace.blood`. Wrapper flags
 (`--repo`, `-o`/`--out`) must precede `--`; pass extra arguments forwarded to `blood` after `--`.
-Set `STAGE_DIR` to reuse both `ws/` and `db/` across repeated runs: it must lie strictly outside the
-repository, be owned by the current user and not group- or world-writable on POSIX, and carry
-`bench-bsqlite-native`'s marker (remove any older unmarked directory created by the previous script
-before reusing that path).
+Set `BLOOD` to choose the compiler path or command name (default `blood`; empty is treated as unset).
+The runner forces `BLOOD_STD_STORE=0` and `LC_ALL=C` and unsets `CDPATH` in the child environment.
+Set `STAGE_DIR` (empty is treated as unset) to reuse both `ws/` and `db/` across repeated runs: it
+must lie strictly outside the repository, be owned by the current user and not group- or
+world-writable on POSIX, contain no symlinks or non-UTF-8 entries anywhere under it, and be absent,
+empty, or already marked with `.bsqlite-native-stage` (absent or empty directories are created and
+stamped; remove any older unmarked non-empty directory created by the previous script before reusing
+that path).
 `profile` passes `--release` by default unless `--release`, `--prove`, `--profdata`, or `--static`
 is supplied (`build` likewise omits `--release` when `--dev` is supplied). Bare `--save`/`--compare`
 tags live under `STAGE_DIR/ws/.blood/` (so pass `STAGE_DIR` to persist tags); pass absolute paths

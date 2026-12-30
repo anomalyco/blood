@@ -54,15 +54,20 @@ pub enum Status {
     BadVersion,
     /// A count, string length, array depth, or aligned data offset exceeded safety limits.
     LimitExceeded,
-    /// Unknown metadata value type tag, non-boolean (`> 1`) bool byte, duplicate/mistyped reserved `general.*` key, or (in [[inspect_strict]]) an empty, NUL-containing, or duplicate KV key.
+    /// Unknown metadata value type tag, non-boolean (`> 1`) bool byte, duplicate or mistyped
+    /// reserved `general.*` key (except mistyped `general.alignment`, which returns
+    /// [[Status.BadAlignment]]), or (in [[inspect_strict]]) an empty, NUL-containing, or
+    /// duplicate KV key.
     BadType,
-    /// `general.alignment` is not a power of two or exceeds [[MAX_ALIGNMENT]].
+    /// `general.alignment` is not `Uint32`, is not a power of two, or exceeds [[MAX_ALIGNMENT]].
     BadAlignment,
     /// Invalid tensor descriptor (empty/duplicate name, invalid dims/type, misaligned row or offset, non-contiguous strict offset, or overflow).
     BadTensor,
-    /// Tensor payload or aligned data section extends past `file_size` or overflows `u64`.
+    /// Header, tensor table, aligned data section, or tensor payload extends past `file_size`
+    /// or overflows `u64`.
     TruncatedFile,
-    /// Prefix is valid so far, but the header or tensor table continues past `buf.len()`.
+    /// Prefix is valid so far, but the header or tensor table continues past `buf.len()`
+    /// (when `file_size == 0` or `buf.len() < file_size`).
     NeedMoreBytes,
 }
 
@@ -212,6 +217,7 @@ pub struct TensorInfo {
 @derive(Copy, Eq, Show)
 pub struct TensorIter {
     priv pos: u64,
+    priv end: u64,
     priv remaining: u64,
     priv alignment: u64,
 }
@@ -329,15 +335,8 @@ priv fn span_eq_bytes(buf: [u8], span: Span, target: [u8]) -> bool {
 }
 
 priv fn span_has_nul(buf: [u8], span: Span) -> bool {
-    if span.offset > buf.len() || buf.len() - span.offset < span.len {
-        return false
-    }
-    for i in 0..span.len {
-        if buf[span.offset + i] == 0 {
-            return true
-        }
-    }
-    false
+    let .Some(bytes) = span.slice(buf) else { return true }
+    std.bytes.find_byte_opt(bytes, 0) is .Some(_)
 }
 
 /// Reads a GGUF `u64`-length-prefixed string from `r`, enforcing `max_len`.
@@ -396,13 +395,15 @@ priv fn skip_value_with_limit(mut r: std.bytes.Reader, ty: ValueType, depth: u32
     if depth >= MAX_ARRAY_DEPTH {
         return .LimitExceeded
     }
-    let .Some(elem_tag) = r.u32_le() else { return .NeedMoreBytes }
-    let .Some(count) = r.u64_le() else { return .NeedMoreBytes }
-    if count > MAX_ARRAY_LEN {
+    let elem_ty = match read_kv_value_type(mut r) {
+        .Ok { value_type } => value_type,
+        .Err { status } => return status,
+    }
+    if elem_ty == .Array && (strict || depth + 1 >= MAX_ARRAY_DEPTH) {
         return .LimitExceeded
     }
-    let .Some(elem_ty) = ValueType.from_u32(elem_tag) else { return .BadType }
-    if strict && elem_ty == .Array {
+    let .Some(count) = r.u64_le() else { return .NeedMoreBytes }
+    if count > MAX_ARRAY_LEN {
         return .LimitExceeded
     }
     let esz = elem_ty.scalar_size()
@@ -559,28 +560,41 @@ priv fn inspect_kv(buf: [u8], mut r: std.bytes.Reader, mut info: Info) -> Status
 
 priv fn inspect_kv_strict(buf: [u8], mut r: std.bytes.Reader, mut info: Info) -> Status {
     let seen: u32 = 0
+    let set_at: [u64; 4] = [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX]
     let keys: Vec<SpanEntry> = []
     for i in 0..info.kv_count {
         let key_span = match read_str_checked(mut r, MAX_KEY_LEN) {
             .Ok { span } => span,
-            .LimitExceeded => return finish_strict_kv(buf, mut keys, mut info, .LimitExceeded),
-            .NeedMoreBytes => return finish_strict_kv(buf, mut keys, mut info, .NeedMoreBytes),
+            .LimitExceeded => {
+                return finish_strict_kv(buf, mut keys, mut info, set_at, .LimitExceeded)
+            },
+            .NeedMoreBytes => {
+                return finish_strict_kv(buf, mut keys, mut info, set_at, .NeedMoreBytes)
+            },
         }
         if key_span.len == 0 || span_has_nul(buf, key_span) {
-            return finish_strict_kv(buf, mut keys, mut info, .BadType)
+            return finish_strict_kv(buf, mut keys, mut info, set_at, .BadType)
         }
         keys.push(SpanEntry { span: key_span, index: i.to_u32() })
         let vty = match read_kv_value_type(mut r) {
             .Ok { value_type } => value_type,
-            .Err { status } => return finish_strict_kv(buf, mut keys, mut info, status),
+            .Err { status } => return finish_strict_kv(buf, mut keys, mut info, set_at, status),
         }
+        let prev_seen = seen
         let st = inspect_kv_value(buf, key_span, vty, mut r, mut info, mut seen, true)
         if st != .Ok {
-            return finish_strict_kv(buf, mut keys, mut info, st)
+            return finish_strict_kv(buf, mut keys, mut info, set_at, st)
+        }
+        match seen ^ prev_seen {
+            1u32 => set_at[0] = i,
+            2u32 => set_at[1] = i,
+            4u32 => set_at[2] = i,
+            8u32 => set_at[3] = i,
+            _ => {},
         }
         info.kv_parsed = i + 1
     }
-    finish_strict_kv(buf, mut keys, mut info, .Ok)
+    finish_strict_kv(buf, mut keys, mut info, set_at, .Ok)
 }
 
 @derive(Eq)
@@ -632,10 +646,11 @@ priv fn inspect_header_and_kv(buf: [u8], strict: bool) -> (std.bytes.Reader, Inf
 
 /// Decodes and validates one GGUF tensor descriptor from `r` (caller ensures `is_pow2(alignment)`).
 /// Guarantees `tensor.offset + tensor.byte_len <= std.u64.MAX`.
-priv fn read_tensor_desc(mut r: std.bytes.Reader, alignment: u64) -> TensorOutcome {
-    let name_span = match read_str_checked(mut r, MAX_TENSOR_NAME_LEN) {
+priv fn read_tensor_desc(mut r: std.bytes.Reader, alignment: u64, strict: bool) -> TensorOutcome {
+    let max_name = if strict { STRICT_MAX_TENSOR_NAME_LEN } else { MAX_TENSOR_NAME_LEN }
+    let name_span = match read_str_checked(mut r, max_name) {
         .Ok { span } => span,
-        .LimitExceeded => return .Err { status: .LimitExceeded },
+        .LimitExceeded => return .Err { status: if strict { .BadTensor } else { .LimitExceeded } },
         .NeedMoreBytes => return .Err { status: .NeedMoreBytes },
     }
     if name_span.len == 0 {
@@ -738,9 +753,20 @@ priv fn first_duplicate_span(buf: [u8], mut entries: Vec<SpanEntry>) -> Option<u
     best
 }
 
-priv fn finish_strict_kv(buf: [u8], mut keys: Vec<SpanEntry>, mut info: Info, fallback: Status) -> Status {
+priv fn finish_strict_kv(
+    buf: [u8],
+    mut keys: Vec<SpanEntry>,
+    mut info: Info,
+    set_at: [u64; 4],
+    fallback: Status,
+) -> Status {
     if first_duplicate_span(buf, mut keys) is .Some(dup_idx) {
-        info.kv_parsed = dup_idx.to_u64()
+        let dup = dup_idx.to_u64()
+        info.kv_parsed = dup
+        if set_at[0] >= dup { info.arch = .None }
+        if set_at[1] >= dup { info.name = .None }
+        if set_at[2] >= dup { info.alignment = DEFAULT_ALIGNMENT }
+        if set_at[3] >= dup { info.file_type = .None }
         return .BadType
     }
     fallback
@@ -755,21 +781,31 @@ priv fn apply_strict_dup_or(buf: [u8], mut names: Vec<SpanEntry>, mut info: Info
     info.status = fallback
 }
 
+priv fn finish_truncated(buf_len: u64, file_size: u64, info: Info) -> Info {
+    let out = info
+    if out.status == .NeedMoreBytes && file_size > 0 && buf_len >= file_size {
+        out.status = .TruncatedFile
+    }
+    out
+}
+
 /// Validates a GGUF v2/v3 buffer (full file or leading header prefix) with zero heap allocations.
 ///
 /// Pass `file_size = 0` when inspecting an in-memory header without a known on-disk total size.
 /// Returns `Status.Ok` when the header, KV table, and full tensor table are verified,
-/// `Status.NeedMoreBytes` when the prefix is valid so far (`version`, `tensor_count`, `kv_count`,
-/// `kv_parsed`, `tensor_table_offset` once KV parsing completes, `tensors_checked`, and any
-/// already-read `general.*` fields remain populated), or a specific error `Status` on malformed input.
+/// `Status.NeedMoreBytes` when the prefix is valid so far and more bytes remain (`version`,
+/// `tensor_count`, `kv_count`, `kv_parsed`, `tensor_table_offset` once KV parsing completes,
+/// `tensors_checked`, and any already-read `general.*` fields remain populated),
+/// `Status.TruncatedFile` when the full file (`file_size > 0 && buf.len() >= file_size`) ends
+/// early, or a specific error `Status` on malformed input.
 pub fn inspect(buf: [u8], file_size: u64) -> Info {
     let (r, info) = inspect_header_and_kv(buf, false)
     if info.status != .Ok {
-        return info
+        return finish_truncated(buf.len(), file_size, info)
     }
     let max_tensor_end: u64 = 0
     for ti in 0..info.tensor_count {
-        match read_tensor_desc(mut r, info.alignment) {
+        match read_tensor_desc(mut r, info.alignment, false) {
             .Ok { tensor } => {
                 let end = tensor.offset + tensor.byte_len
                 if end > max_tensor_end {
@@ -778,7 +814,7 @@ pub fn inspect(buf: [u8], file_size: u64) -> Info {
             },
             .Err { status } => {
                 info.status = status
-                return info
+                return finish_truncated(buf.len(), file_size, info)
             },
         }
         info.tensors_checked = (ti + 1).to_u32()
@@ -805,39 +841,35 @@ pub fn inspect(buf: [u8], file_size: u64) -> Info {
 pub fn inspect_strict(buf: [u8], file_size: u64) -> Info {
     let (r, info) = inspect_header_and_kv(buf, true)
     if info.status != .Ok {
-        return info
+        return finish_truncated(buf.len(), file_size, info)
     }
     let names: Vec<SpanEntry> = []
-    let expected_offset: u64 = 0
-    let expected_overflow = false
+    let expected_offset: Option<u64> = .Some(0)
     for ti in 0..info.tensor_count {
-        let tensor = match read_tensor_desc(mut r, info.alignment) {
+        let tensor = match read_tensor_desc(mut r, info.alignment, true) {
             .Ok { tensor } => tensor,
             .Err { status } => {
                 apply_strict_dup_or(buf, mut names, mut info, status)
-                return info
+                return finish_truncated(buf.len(), file_size, info)
             },
         }
         let name_span = tensor.name
         let toff = tensor.offset
         let end = toff + tensor.byte_len
-        if name_span.len > STRICT_MAX_TENSOR_NAME_LEN || span_has_nul(buf, name_span) {
+        if span_has_nul(buf, name_span) {
             apply_strict_dup_or(buf, mut names, mut info, .BadTensor)
             return info
         }
         names.push(SpanEntry { span: name_span, index: ti.to_u32() })
-        if expected_overflow {
+        let .Some(exp) = expected_offset else {
             apply_strict_dup_or(buf, mut names, mut info, .TruncatedFile)
             return info
         }
-        if toff != expected_offset {
+        if toff != exp {
             apply_strict_dup_or(buf, mut names, mut info, .BadTensor)
             return info
         }
-        match align_up(end, info.alignment) {
-            .Some(next_off) => expected_offset = next_off,
-            .None => expected_overflow = true,
-        }
+        expected_offset = align_up(end, info.alignment)
         info.tensors_checked = (ti + 1).to_u32()
     }
     if first_duplicate_span(buf, mut names) is .Some(dup_idx) {
@@ -845,12 +877,11 @@ pub fn inspect_strict(buf: [u8], file_size: u64) -> Info {
         info.status = .BadTensor
         return info
     }
-    if expected_overflow {
-        info.header_end = r.pos()
-        info.status = .TruncatedFile
-        return info
+    let padded_end = match expected_offset {
+        .Some(end) => end,
+        .None => std.u64.MAX,
     }
-    finalize_data_section(r.pos(), file_size, expected_offset, mut info)
+    finalize_data_section(r.pos(), file_size, padded_end, mut info)
     info
 }
 
@@ -866,9 +897,14 @@ pub fn TensorIter.new(info: Info) -> TensorIter {
         || !is_pow2(info.alignment)
         || info.alignment > MAX_ALIGNMENT
     {
-        return TensorIter { pos: 0, remaining: 0, alignment: DEFAULT_ALIGNMENT }
+        return TensorIter { pos: 0, end: 0, remaining: 0, alignment: DEFAULT_ALIGNMENT }
     }
-    TensorIter { pos: info.tensor_table_offset, remaining: info.tensor_count, alignment: info.alignment }
+    TensorIter {
+        pos: info.tensor_table_offset,
+        end: info.header_end,
+        remaining: info.tensor_count,
+        alignment: info.alignment,
+    }
 }
 
 /// Returns how many tensor descriptors remain unread (drops to `0` on exhaustion or error).
@@ -878,17 +914,18 @@ pub fn TensorIter.remaining(it: TensorIter) -> u64 {
 
 /// Decodes and returns the next tensor descriptor from `buf`, advancing `it`.
 ///
-/// Returns `None` and fuses `it` to empty when exhausted or if `buf` is truncated or contains a
-/// malformed descriptor at the current offset.
+/// Returns `None` and fuses `it` to empty when exhausted, if the next descriptor would extend past
+/// `info.header_end`, or if `buf` is truncated or contains a malformed descriptor.
 pub fn TensorIter.next(mut it: TensorIter, buf: [u8]) -> Option<TensorInfo> {
     if it.remaining == 0 {
         return .None
     }
-    let .Some(r) = reader_at(buf, it.pos) else {
+    let limit = if it.end < buf.len() { it.end } else { buf.len() }
+    let .Some(r) = reader_at(buf[0..limit], it.pos) else {
         it.remaining = 0
         return .None
     }
-    match read_tensor_desc(mut r, it.alignment) {
+    match read_tensor_desc(mut r, it.alignment, false) {
         .Ok { tensor } => {
             it.pos = r.pos()
             it.remaining = it.remaining - 1
