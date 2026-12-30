@@ -10,7 +10,7 @@ Offline reference cards in `share/guide/` (`share/blood/guide/` on Windows); wor
 | [`ownership`](ownership.md) | Borrows, mut/move at call sites, linear types, 24-byte buffers, views, clone ladder |
 | [`effects`](effects.md) | needs/fails/provide, try/catch, ?/??, defer/errdefer, diagnostic codes |
 | [`bytes`](bytes.md) | Bytes, [u8], str vs `Vec<u8>`, what copies vs borrows, UTF-8, Reader, bind.Pack |
-| [`packages`](packages.md) | package.blood, workspace.blood, blood pkg, blood toolchain, and a list of Blood's own packages |
+| [`packages`](packages.md) | package.blood, workspace.blood, blood pkg, blood toolchain, and finding Blood's own packages |
 | [`concurrency`](concurrency.md) | Tasks, PoolTasks, scoped parallelism, channels, Mutex, atomics, cancellation |
 | [`testing`](testing.md) | test blocks, assert, dbg(), TempDir, MemFs, blood test flags, --seeds, pkg/verify |
 | [`ui`](ui.md) | pkg/ui native GUI, pkg/tui terminal UI, pkg/terminal (App, Style, tokens) |
@@ -27,4 +27,4 @@ Offline reference cards in `share/guide/` (`share/blood/guide/` on Windows); wor
 2. Put its `blood` code in [`examples_tests.blood`](examples_tests.blood) too, so CI compiles it. Code that needs `pkg/ui` goes in [`guide_tests.blood`](../../pkg/ui/app/guide_tests.blood).
 3. Run `blood-dev gen-guide --check` (releases stage expanded cards to `share/guide/`).
 
-`<!-- include: path -->` on its own line pulls in a whole file. `packages.md` uses it for the package list.
+`<!-- include: path -->` on its own line pulls in a whole file.
