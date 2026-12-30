@@ -157,13 +157,13 @@ enum {
 /* Matches pkg/tls X509_MAX_DEPTH = 8 (1 leaf + up to 7 intermediates below the anchor). */
 #define MAX_VERIFY_DEPTH 7
 #define MAX_SIG_SCHEMES 6u
+#define MAX_GROUPS 3u
 #define MAX_SIG_ALG_DER_DEPTH 8u
 /* Matches pkg/tls HS_MAX_IDLE = 32 (consecutive zero-data records or messages). */
 #define MAX_IDLE_RECORDS 32u
 
 static const char TLS13_CIPHERSUITES[] =
     "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256";
-static const char TLS13_GROUPS[] = "X25519:P-256:P-384";
 /* Matches tls.SIG_CERT_ONLY (RFC 8446 section 4.2.3): offered for certificate signatures only;
  * AWS-LC and map_peer_sig_scheme both reject RSASSA-PKCS1-v1_5 in TLS 1.3 CertificateVerify. */
 static const uint16_t CERT_ONLY_SIGALGS[3] = {
@@ -930,6 +930,27 @@ static uint16_t map_group_id(uint16_t id) {
     return 0u;
 }
 
+static int build_group_prefs(const uint16_t *codes, size_t count,
+                             uint16_t out[MAX_GROUPS], size_t *out_len) {
+    if (count == 0u) {
+        out[0] = 0x001du;
+        out[1] = 0x0017u;
+        out[2] = 0x0018u;
+        *out_len = 3u;
+        return 1;
+    }
+    if (codes == NULL || count > MAX_GROUPS) return 0;
+    for (size_t i = 0u; i < count; i++) {
+        if (map_group_id(codes[i]) == 0u) return 0;
+        for (size_t j = 0u; j < i; j++) {
+            if (codes[j] == codes[i]) return 0;
+        }
+        out[i] = codes[i];
+    }
+    *out_len = count;
+    return 1;
+}
+
 static uint16_t map_peer_sig_scheme(const SSL *ssl) {
     uint16_t alg = SSL_get_peer_signature_algorithm(ssl);
     return sig_code_supported(alg) ? alg : 0u;
@@ -1125,6 +1146,7 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
                                    uint32_t name_kind, const uint8_t *name, size_t name_len,
                                    const uint8_t *alpn_wire, size_t alpn_len,
                                    const uint16_t *sig_codes, size_t sig_count,
+                                   const uint16_t *group_codes, size_t group_count,
                                    int64_t now_secs, raw_error *err) {
     clear_err(err);
     if (ctx == NULL || ctx->alive == 0u) {
@@ -1134,10 +1156,13 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
     time_t check_time = 0;
     uint16_t sigalgs[MAX_SIG_SCHEMES + 3u];
     size_t sigalgs_len = 0u;
+    uint16_t groups[MAX_GROUPS];
+    size_t groups_len = 0u;
     if (name == NULL ||
         (alpn_len > 0u && (alpn_wire == NULL || alpn_len > (size_t)UINT_MAX)) ||
         !fits_time_t(now_secs, &check_time) ||
-        !build_sigalg_prefs(sig_codes, sig_count, sigalgs, MAX_SIG_SCHEMES + 3u, &sigalgs_len)) {
+        !build_sigalg_prefs(sig_codes, sig_count, sigalgs, MAX_SIG_SCHEMES + 3u, &sigalgs_len) ||
+        !build_group_prefs(group_codes, group_count, groups, &groups_len)) {
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
         return NULL;
     }
@@ -1162,7 +1187,7 @@ blood_tls_conn *blood_tls_conn_new(blood_tls_ctx *ctx,
     if (SSL_CTX_set_min_proto_version(c->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_max_proto_version(c->ssl_ctx, TLS1_3_VERSION) != 1 ||
         SSL_CTX_set_ciphersuites(c->ssl_ctx, TLS13_CIPHERSUITES) != 1 ||
-        SSL_CTX_set1_groups_list(c->ssl_ctx, TLS13_GROUPS) != 1) {
+        SSL_CTX_set1_group_ids(c->ssl_ctx, groups, groups_len) != 1) {
         goto fail;
     }
     if (SSL_CTX_set_verify_algorithm_prefs(c->ssl_ctx, sigalgs, sigalgs_len) != 1) {
@@ -2033,34 +2058,15 @@ blood_tls_server *blood_tls_server_new(blood_tls_ctx *ctx,
         return NULL;
     }
     char suites_str[128];
-    uint16_t groups[3] = { 0x001du, 0x0017u, 0x0018u };
-    size_t groups_len = 3u;
+    uint16_t groups[MAX_GROUPS];
+    size_t groups_len = 0u;
     if ((alpn_len > 0u && alpn_wire == NULL) ||
         has_fallback > 1u ||
         (has_fallback == 1u && fallback_idx > (uint64_t)SIZE_MAX) ||
-        !format_ciphersuites(suite_codes, suite_count, suites_str, sizeof(suites_str))) {
+        !format_ciphersuites(suite_codes, suite_count, suites_str, sizeof(suites_str)) ||
+        !build_group_prefs(group_codes, group_count, groups, &groups_len)) {
         set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
         return NULL;
-    }
-    if (group_count > 0u) {
-        if (group_codes == NULL || group_count > 3u) {
-            set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
-            return NULL;
-        }
-        for (size_t i = 0u; i < group_count; i++) {
-            if (map_group_id(group_codes[i]) == 0u) {
-                set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
-                return NULL;
-            }
-            for (size_t j = 0u; j < i; j++) {
-                if (group_codes[j] == group_codes[i]) {
-                    set_proto_err(err, RULE_ILLEGAL_PARAMETER, PHASE_CLIENT_HELLO);
-                    return NULL;
-                }
-            }
-            groups[i] = group_codes[i];
-        }
-        groups_len = group_count;
     }
 
     static const uint16_t SIGN_PREFS[6] = {
