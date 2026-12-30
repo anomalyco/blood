@@ -18,8 +18,9 @@ configuration. Blood's TLS implementation is unaudited.
 
 `Config.call_options()` checks both literal and environment settings. It rejects non-positive
 explicit durations and ASCII-lowercases each key before calling `grpc.Metadata.append`.
-Duplicate keys retain their order. Only text metadata is supported: reserved names, `-bin`
-keys and invalid values fail with `otel.Error.InvalidConfig`.
+Duplicate keys retain their order. When no caller header sets `user-agent` (case-insensitively),
+`call_options()` appends `user-agent` set to `otel.USER_AGENT`. Only text metadata is supported:
+reserved names, `-bin` keys and invalid values fail with `otel.Error.InvalidConfig`.
 
 ## Exporter
 
@@ -41,6 +42,8 @@ export makes at most one unary call, without retries. Configuration and codec er
 
 ## Capabilities
 
-`Config.from_env` needs `std.sys.Env`. Export needs `std.sys.Net`, `std.sys.Poll` and
-`std.sys.Clock`. The package declares `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random` and
-`Scheduler` for `otel` and `grpc`. Only the loopback tests use `http` directly.
+`Config.from_env` needs `std.sys.Env`. Export needs `std.sys.Net`, `std.sys.Poll`,
+`std.sys.Clock` and `tls.Tls` (`tls.Tls` has no default layer; provide `tls.Disabled` for
+cleartext channels, or a TLS backend such as `tls.Unaudited` (unaudited) for TLS). The package
+declares `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random` and `Scheduler` for `otel`, `grpc` and
+`tls`. Only the loopback tests use `http` directly.

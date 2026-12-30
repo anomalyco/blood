@@ -18,7 +18,7 @@ The runner lives in `apps/bdev/tls_bogo/` and is invoked as `blood-dev tls-bogo`
 
 ## Run
 
-Prerequisites: `blood`, `git`, `go`.
+Prerequisites: `blood`, `git`, `go`. On POSIX, when a persistent cache directory is active (`BOGO_CACHE_DIR` set or `HOME` non-empty), ownership checks also require `/usr/bin/id` (or `/bin/id`) and `/usr/bin/stat` (or `/bin/stat`).
 
 ```sh
 blood-dev tls-bogo
@@ -40,8 +40,8 @@ An empty variable, invalid option/value (including `--test ""` or `--skip ""`), 
 | `BLOOD_BIN` | `blood` | Compiler path (canonicalized if it contains `/`) or command name |
 | `BOGO_SHIM_BIN` | unset | Prebuilt shim path (canonicalized; skips `blood build`) |
 | `BOGO_CACHE_DIR` | `${XDG_CACHE_HOME:-${HOME}/.cache}/blood-tls-bogo` | Private BoringSSL cache (non-symlink dir owned by current UID, mode `0700`). Without `HOME`, uses private temp dirs in `WORKDIR` for cache and (when unset) `GOCACHE`/`GOPATH`, cleaned on exit |
-| `BOGO_IDLE_TIMEOUT` | `5s` | Positive Go duration (e.g. `5s`, `500ms`) for BoGo `-idle-timeout` |
-| `BOGO_NUM_WORKERS` | unset | Positive integer for BoGo `-num-workers` |
+| `BOGO_IDLE_TIMEOUT` | `5s` | Positive single-unit integer Go duration within signed 64-bit nanoseconds (e.g. `5s`, `500ms`) for BoGo `-idle-timeout` |
+| `BOGO_NUM_WORKERS` | unset | Positive integer (`1..=2147483647`) for BoGo `-num-workers` |
 | `BOGO_PATCH_RFC5280_SAN` | `1` | `0` or `1`; marks empty-subject leaf `subjectAltName` critical in scratch `certs.go` |
 | `BOGO_STRICT_XFAIL` | `0` | `0` or `1`; exit `1` if any `XFailTests` entry fails |
 | `BOGO_FAIL_ON_XPASS` | `0` | `0` or `1`; exit `1` if any `XFailTests` entry passes unexpectedly |

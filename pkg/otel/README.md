@@ -24,6 +24,7 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
   - OTel `SpanLimits` (128 attributes/events/links defaults, in-place attribute key updates without dropping, UTF-8 code-point boundary truncation, dropped counters) and OTel status precedence (`Ok` locks status).
   - Bounded FIFO `BatchProcessor` (`std.VecDeque`, default 2048 queue / 512 batch, drop-newest on overflow, unsampled filtering, `BatchStats`), thread-safe `SharedBatchProcessor` (`std.sync.Shared<std.sync.Mutex<BatchProcessor>>`), and `MemoryExporter`.
 - **Shared OTLP config & env helpers (`config.blood`)**:
+  - `USER_AGENT` (`OTel-OTLP-Exporter-blood/<version>`, derived from the same release version as `Resource.standard()`).
   - `Compression { Identity, Gzip }` with `Compression.parse` (accepts `"none"` and `"gzip"`, ASCII case-insensitive).
   - `Header` (`name: str`, `value: std.Redacted<str>`, redacted in `std.Show`).
   - `parse_headers_env` (strict comma-separated `key=value` parser requiring RFC 9110 token keys, with static error messages that never echo secrets, literal `+`, raw UTF-8 fallback on malformed `%` or non-UTF-8 decoded bytes), `parse_timeout_env` (positive decimal milliseconds, rejecting `0` and values above `std.i64.MAX / 1_000_000`), and `resource_from_env` (merges OWS-trimmed `OTEL_SERVICE_NAME` and lenient `OTEL_RESOURCE_ATTRIBUTES` over `Resource.standard()`, which sets `service.name = "unknown_service"`, `telemetry.sdk.name = "blood-otel"`, `telemetry.sdk.language = "blood"`, and `telemetry.sdk.version` to the Blood release version, reserving 4 of the 128 attribute slots; combine explicit attributes via `resource_from_env().merge(explicit)` using `Resource.merge`).
@@ -37,7 +38,7 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
     `-0` and quoted leading zeros like `"01"` are rejected).
 - **OTLP/Protobuf metrics and logs (`metrics_proto.blood`, `logs_proto.blood`)**:
   - `encode_export_metrics_request` supports gauges, sums and explicit-bounds histograms, failing with `Error.Encode` on invalid input. `Metric.name` must be non-empty, and `Sum` and `Histogram` require `.Delta` or `.Cumulative` `aggregation_temporality` (the default `.Unspecified` is rejected). Points require a non-zero `time_unix_nano`; `start_time_unix_nano` is optional. A scalar value may be omitted only with `NO_RECORDED_VALUE` (flags bit 0).
-  - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing, with one more bucket than bounds and a bucket total equal to `count` without `u64` overflow. A zero count allows only an absent or zero sum (rejecting NaN), and optional `min`/`max` must not be NaN and must satisfy `min <= max` when both are set.
+  - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing, with one more bucket than bounds and a bucket total equal to `count` without `u64` overflow. A zero count allows only an absent or zero sum (rejecting NaN), and optional `min`/`max` must not be NaN and must satisfy `min <= max` when both are set. `HistogramDataPoint.from_cumulative` converts finite bounds, non-decreasing cumulative counts, and total `count` into a validated point with per-interval `bucket_counts` plus the trailing overflow bucket.
   - `encode_export_logs_request` accepts `LogRecord` bodies drawn from `AttrValue`, and `SeverityNumber.from_level` maps `std.log.Level` to its base OTLP severity. Records carry eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId`. A span ID is encoded only with a trace ID.
   - `decode_export_metrics_response` and `decode_export_logs_response` share the trace decoder for merging repeated `partial_success` messages.
 
@@ -69,7 +70,7 @@ To export batches over OTLP/HTTP or inject/extract directly on `http.ClientHeade
 ## Capabilities
 
 - Production package declares `caps: [.Clock, .Env, .Random]` and `deps: [decimal, proto]`; tests
-  add `test_caps: [.Scheduler]`. All pure ID, W3C propagation, sampling, span recording, batching,
+  add `test_caps: [.Scheduler]` and `test_deps: [metrics]` (with no capabilities). All pure ID, W3C propagation, sampling, span recording, batching,
   config parsing, and OTLP protobuf/JSON codecs need no host services (`needs {}`).
 - `IdGenerator.from_random` / `Tracer.new` need `std.sys.Random`; `start_now` / `finish_now` need `std.sys.Clock`; `resource_from_env` needs `std.sys.Env`.
 
