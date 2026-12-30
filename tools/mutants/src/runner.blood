@@ -1,0 +1,502 @@
+/// Catalog checking, `blood test --json` receipt decoding, and atomic mutate/check/test/restore.
+namespace mutants;
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+priv const DEFAULT_TEST_TIMEOUT_SEC: u64 = 120u64
+priv const DEFAULT_CMD_TIMEOUT_SEC: u64 = 600u64
+
+/// Writes one line to stdout; callers on native POSIX must call `std.sys.Process.ignore_sigpipe()`
+/// first so a closed reader yields `BrokenPipe` instead of terminating the runner.
+priv fn emit_line(line: str) needs { std.sys.Stdio } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe("${line}\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("mutants: stdout write failed: ${kind}"),
+    }
+}
+
+/// Execution settings for `mutants run`.
+priv struct RunConfig {
+    priv root: std.path.OsPath,
+    priv blood_bin: str,
+    priv db_dir: Option<str>,
+    priv test_timeout_sec: u64,
+    priv cmd_timeout_sec: u64,
+}
+
+@derive(std.Json)
+priv struct ObsJson {
+    priv stop: str,
+}
+
+@derive(std.Json)
+priv struct ChoiceJson {
+    priv name: str,
+    priv observation: Option<ObsJson>,
+}
+
+/// Required wire subset of `blood --json test` (`K2ReceiptRow`). Fields omit defaults so missing,
+/// duplicate, or mistyped keys fail closed during `std.json.decode`.
+@derive(std.Json)
+priv struct ReceiptJson {
+    priv ok: bool,
+    priv exit_code: u8,
+    priv passed: u64,
+    priv failed: u64,
+    priv refused: u64,
+    priv choices: Vec<ChoiceJson>,
+}
+
+/// Folded subset of `blood --json test` used to classify baseline and mutant runs.
+@derive(Eq)
+priv struct TestReceipt {
+    priv ok: bool,
+    priv exit_code: u8,
+    priv passed: u64,
+    priv failed: u64,
+    priv refused: u64,
+    priv hard_fails: u64,
+    priv timeouts: u64,
+    priv first_killer: str,
+    priv first_timeout: str,
+}
+
+/// Verdict for one catalog entry.
+@derive(Eq)
+priv enum MutantOutcome {
+    Killed { failed: u64, passed: u64, killer: str },
+    Survived { passed: u64 },
+    Stale { why: str },
+    Uncompilable { why: str },
+    Timeout { why: str },
+    NoTests,
+    Error { why: str },
+}
+
+/// One labeled result line in a `RunReport`.
+@derive(Eq)
+priv struct MutantResult {
+    priv id: str,
+    priv file: str,
+    priv outcome: MutantOutcome,
+}
+
+/// Aggregate result of `run_catalog`.
+priv struct RunReport {
+    priv results: Vec<MutantResult>,
+    priv fatal: Option<str>,
+}
+
+/// Aggregate outcome counts for summary printing and exit-code computation.
+@derive(Copy, Eq)
+priv struct OutcomeCounts {
+    priv killed: u64 = 0u64,
+    priv survived: u64 = 0u64,
+    priv stale: u64 = 0u64,
+    priv uncompilable: u64 = 0u64,
+    priv timeout: u64 = 0u64,
+    priv no_tests: u64 = 0u64,
+    priv error: u64 = 0u64,
+}
+
+priv fn count_outcomes(results: [MutantResult]) -> OutcomeCounts {
+    let c: OutcomeCounts = OutcomeCounts {}
+    for r in results {
+        match r.outcome {
+            .Killed { .. } => c.killed += 1u64,
+            .Survived { .. } => c.survived += 1u64,
+            .Stale { .. } => c.stale += 1u64,
+            .Uncompilable { .. } => c.uncompilable += 1u64,
+            .Timeout { .. } => c.timeout += 1u64,
+            .NoTests => c.no_tests += 1u64,
+            .Error { .. } => c.error += 1u64,
+        }
+    }
+    c
+}
+
+priv fn report_exit_code(rep: RunReport) -> u8 {
+    if rep.fatal is .Some(_) { return 2u8 }
+    let c: OutcomeCounts = count_outcomes(rep.results.view_of())
+    if c.killed == rep.results.len() && rep.results.len() > 0u64 { 0u8 } else { 1u8 }
+}
+
+priv fn format_result_line(r: MutantResult) -> str {
+    match r.outcome {
+        .Killed { failed, passed, killer } =>
+            "KILLED        ${r.id}  ${r.file}  (failed=${failed} passed=${passed} killer=${killer})",
+        .Survived { passed } =>
+            "SURVIVED      ${r.id}  ${r.file}  (passed=${passed})",
+        .Stale { why } =>
+            "STALE         ${r.id}  ${r.file}  (${why})",
+        .Uncompilable { why } =>
+            "UNCOMPILABLE  ${r.id}  ${r.file}  (${why})",
+        .Timeout { why } =>
+            "TIMEOUT       ${r.id}  ${r.file}  (${why})",
+        .NoTests =>
+            "NO_TESTS      ${r.id}  ${r.file}  (0 tests passed)",
+        .Error { why } =>
+            "ERROR         ${r.id}  ${r.file}  (${why})",
+    }
+}
+
+priv fn format_summary(results: [MutantResult]) -> str {
+    let c: OutcomeCounts = count_outcomes(results)
+    "summary: total=${results.len()} killed=${c.killed} survived=${c.survived} stale=${c.stale} uncompilable=${c.uncompilable} timeout=${c.timeout} no_tests=${c.no_tests} error=${c.error}"
+}
+
+/// First non-blank line of `text`, trimmed and truncated to at most 160 bytes on a UTF-8 boundary.
+priv fn first_line_snippet(text: str) -> str {
+    for line in std.text.lines(text) {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        let cr: u64 = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), '\r')
+        let limit: u64 = if cr < 160u64 { cr } else { 160u64 }
+        let cut: u64 = trimmed.floor_char_boundary(limit)
+        return trimmed[0u64..cut].clone()
+    }
+    ""
+}
+
+priv fn output_snippet(out: std.sys.Output) -> str {
+    let err: str = first_line_snippet(out.stderr)
+    if err.len() > 0u64 { err } else { first_line_snippet(out.stdout) }
+}
+
+priv fn check_os_path(p: std.path.OsPath, label: str) -> Result<(), str> {
+    if p.is_empty() { return .Err("${label} must not be empty") }
+    if p.has_nul() { return .Err("${label} must not contain a NUL byte") }
+    .Ok(())
+}
+
+/// Strictly validates `p` as UTF-8 at the text-only `std.sys.Command` boundary so ill-formed OS
+/// paths fail closed instead of aliasing a `U+FFFD` sibling.
+priv fn require_utf8_path(p: std.path.OsPath, label: str) -> Result<str, str> {
+    if check_os_path(p, label) is .Err(msg) { return .Err(msg) }
+    try {
+        .Ok(p.to_str()?)
+    } catch {
+        std.Malformed { .. } => .Err("${label} '${p.display_safe()}' is not valid UTF-8 (required for subprocess execution)"),
+    }
+}
+
+/// Appends a validated POSIX-style relative path onto `root` using the host path separator.
+priv fn join_rel_os(root: std.path.OsPath, rel: str) -> std.path.OsPath {
+    let out: std.path.OsPath = root.clone()
+    for seg in rel.split("/") {
+        if seg.len() > 0u64 { out.push_str(seg) }
+    }
+    out
+}
+
+/// Walks every component of a validated relative path under `root` with `std.sys.Fs.stat_os`
+/// (`lstat`), rejecting symlinks in intermediate directories and the leaf and returning the joined
+/// `OsPath`. Callers subsequently open by name, so this assumes exclusive access to `root`.
+priv fn verify_no_symlink_path(root: std.path.OsPath, rel: str) -> Result<std.path.OsPath, str>
+    needs { std.sys.Fs }
+{
+    let expect_dir: bool = rel.ends_with("/")
+    let trimmed: str = if expect_dir { rel[0u64..rel.len() - 1u64].clone() } else { rel.clone() }
+    if trimmed.len() == 0u64 { return .Err("empty relative path") }
+    let parts: Vec<str> = trimmed.split("/")
+    let cur: std.path.OsPath = root.clone()
+    let prefix: str = ""
+    for i in 0u64..parts.len() {
+        let seg: str = parts[i].clone()
+        cur.push_str(seg)
+        if i > 0u64 { prefix.push("/") }
+        prefix.push(seg)
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat_os(cur)?
+        } catch {
+            std.sys.IoError { kind: ek, .. } => return .Err("${prefix}: ${ek}"),
+        }
+        if st.kind is .Symlink {
+            return .Err("${prefix}: symlink is not allowed")
+        }
+        let is_leaf: bool = i + 1u64 == parts.len()
+        if !is_leaf || expect_dir {
+            if !(st.kind is .Dir) {
+                let label: str = if is_leaf { rel.clone() } else { prefix }
+                return .Err("${label}: expected directory, got ${st.kind}")
+            }
+        } else if !(st.kind is .File) {
+            return .Err("${rel}: expected regular file, got ${st.kind}")
+        }
+    }
+    .Ok(cur)
+}
+
+/// Checks one mutant against `root` without modifying any file.
+/// Returns `.Ok(offset)` when both paths are safe and `old` appears exactly once, else `.Err(why)`.
+priv fn check_entry(root: std.path.OsPath, m: Mutant) -> Result<u64, str> needs { std.sys.Fs } {
+    let full: std.path.OsPath = match verify_no_symlink_path(root, m.file) {
+        .Ok(p) => p,
+        .Err(why) => return .Err("source ${why}"),
+    }
+    if verify_no_symlink_path(root, m.test_target) is .Err(why) {
+        return .Err("test target ${why}")
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read_os(full)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("read failed: ${kind}"),
+    }
+    let needle: [u8] = m.old
+    match find_unique_match(bytes.view_of(), needle) {
+        .Unique { offset } => .Ok(offset),
+        .Missing => .Err("old snippet matched 0 times"),
+        .Ambiguous => .Err("old snippet matched multiple times (expected 1)"),
+    }
+}
+
+/// Decodes the required fields of `blood --json test` stdout strictly (fails closed on drift).
+priv fn parse_test_receipt(stdout: str) -> Result<TestReceipt, str> {
+    let raw: ReceiptJson = try {
+        std.json.decode<ReceiptJson>(stdout)?
+    } catch {
+        std.json.Bad { field, expected, .. } => return match field {
+            .Some(name) => .Err("invalid JSON field '${name}' (expected ${expected})"),
+            .None => .Err("invalid JSON from blood test (expected ${expected})"),
+        },
+    }
+    let hard_fails: u64 = 0u64
+    let timeouts: u64 = 0u64
+    let first_killer: str = ""
+    let first_timeout: str = ""
+    for ch in raw.choices {
+        let .Some(obs) = ch.observation else { continue }
+        if obs.stop == "Failed" || obs.stop == "Crash" {
+            hard_fails += 1u64
+            if first_killer.len() == 0u64 { first_killer = ch.name.clone() }
+        } else if obs.stop == "Timeout" {
+            timeouts += 1u64
+            if first_timeout.len() == 0u64 { first_timeout = ch.name.clone() }
+        }
+    }
+    .Ok(TestReceipt {
+        ok: raw.ok,
+        exit_code: raw.exit_code,
+        passed: raw.passed,
+        failed: raw.failed,
+        refused: raw.refused,
+        hard_fails,
+        timeouts,
+        first_killer,
+        first_timeout,
+    })
+}
+
+/// Classifies a completed `blood --json test` invocation for a mutated file.
+priv fn classify_test_output(out: std.sys.Output) -> MutantOutcome {
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { number } => return .Error { why: "blood test killed by signal ${number}" },
+        .Unknown => return .Error { why: "blood test ended with unknown status" },
+    }
+    let rec: TestReceipt = match parse_test_receipt(out.stdout) {
+        .Ok(r) => r,
+        .Err(why) => {
+            let detail: str = output_snippet(out)
+            if code == 2u8 {
+                return .Uncompilable { why: if detail.len() > 0u64 { detail } else { "blood test exited 2" } }
+            }
+            return .Error { why: if detail.len() > 0u64 { "${why} (exit ${code}): ${detail}" } else { "${why} (exit ${code})" } }
+        },
+    }
+    if rec.exit_code != code {
+        return .Error { why: "exit code ${code} disagrees with JSON exit_code ${rec.exit_code}" }
+    }
+    if rec.refused > 0u64 || code == 2u8 {
+        return .Uncompilable { why: "blood test refused=${rec.refused} exit=${code}" }
+    }
+    if code == 0u8 && rec.ok && rec.failed == 0u64 {
+        if rec.passed == 0u64 { return .NoTests }
+        return .Survived { passed: rec.passed }
+    }
+    if code == 1u8 && !rec.ok && rec.failed > 0u64 {
+        if rec.hard_fails > 0u64 {
+            let killer: str = if rec.first_killer.len() > 0u64 { rec.first_killer } else { "unknown" }
+            return .Killed { failed: rec.failed, passed: rec.passed, killer }
+        }
+        if rec.timeouts > 0u64 {
+            let name: str = if rec.first_timeout.len() > 0u64 { rec.first_timeout } else { "unknown" }
+            return .Timeout { why: "test timed out: ${name}" }
+        }
+        return .Error { why: "failed=${rec.failed} without Failed/Crash/Timeout observation" }
+    }
+    .Error { why: "unexpected receipt: exit=${code} ok=${rec.ok} passed=${rec.passed} failed=${rec.failed}" }
+}
+
+/// Builds a child `blood` command inheriting the host environment (`cmd.env = .None`) so
+/// `std.sys.Process` keeps raw OS environment bytes and applies its own profiling-variable filter.
+/// `run_catalog` requires `BLOOD_STD_STORE=0` from the caller because `std.sys.ChildEnv.InheritWith`
+/// is not yet wired into `std.sys.Command`.
+priv fn make_blood_cmd(cfg: RunConfig, root_cwd: str, args: [str]) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(cfg.blood_bin)
+    std.sys.in_dir(mut cmd, root_cwd)
+    std.sys.timeout(mut cmd, std.u64.saturating_mul(cfg.cmd_timeout_sec, NS_PER_SEC))
+    if cfg.db_dir is .Some(db) {
+        std.sys.arg(mut cmd, "--db")
+        std.sys.arg(mut cmd, db)
+    }
+    std.sys.arg(mut cmd, "--no-color")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// Runs `blood check` then `blood --json test --fail-fast` for an already-applied mutation.
+/// Never fails via `fails` so the caller always reaches the file-restore step.
+priv fn eval_applied_mutant(cfg: RunConfig, root_cwd: str, m: Mutant) -> MutantOutcome
+    needs { std.sys.Process }
+{
+    let chk_cmd: std.sys.Command = make_blood_cmd(cfg, root_cwd, ["check", m.file.clone()])
+    let chk_out: std.sys.Output = try {
+        std.sys.Process.run_status(chk_cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return .Timeout { why: "blood check exceeded ${cfg.cmd_timeout_sec}s" } }
+            return .Error { why: "blood check spawn failed: ${kind}" }
+        },
+    }
+    match chk_out.status {
+        .Code { code: 0u8 } => (),
+        .Code { code } => {
+            let detail: str = output_snippet(chk_out)
+            return .Uncompilable { why: if detail.len() > 0u64 { "check exit ${code}: ${detail}" } else { "check exit ${code}" } }
+        },
+        .Signal { number } => return .Error { why: "blood check killed by signal ${number}" },
+        .Unknown => return .Error { why: "blood check ended with unknown status" },
+    }
+
+    let tmo: str = "${cfg.test_timeout_sec}"
+    let tst_cmd: std.sys.Command = make_blood_cmd(
+        cfg, root_cwd, ["--json", "test", "--fail-fast", "--timeout", tmo, m.test_target.clone()],
+    )
+    let tst_out: std.sys.Output = try {
+        std.sys.Process.run_status(tst_cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { return .Timeout { why: "blood test exceeded ${cfg.cmd_timeout_sec}s" } }
+            return .Error { why: "blood test spawn failed: ${kind}" }
+        },
+    }
+    classify_test_output(tst_out)
+}
+
+/// Runs the unmutated baseline across all unique test targets so a red suite cannot fake a kill.
+priv fn run_baseline(cfg: RunConfig, root_cwd: str, targets: [str]) -> Result<u64, str>
+    needs { std.sys.Process }
+{
+    let args: Vec<str> = ["--json", "test", "--timeout", "${cfg.test_timeout_sec}"]
+    for t in targets { args.push(t.clone()) }
+    let cmd: std.sys.Command = make_blood_cmd(cfg, root_cwd, args.view_of())
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("baseline blood test failed: ${kind}"),
+    }
+    match classify_test_output(out) {
+        .Survived { passed } => .Ok(passed),
+        .NoTests => .Err("baseline selected 0 passing tests"),
+        .Killed { failed, killer, .. } => .Err("baseline is red (failed=${failed}, first=${killer})"),
+        .Uncompilable { why } => .Err("baseline did not compile: ${why}"),
+        .Timeout { why } => .Err("baseline timed out: ${why}"),
+        .Error { why } => .Err("baseline error: ${why}"),
+        .Stale { why } => .Err("baseline error: ${why}"),
+    }
+}
+
+/// Applies, evaluates, and restores a single mutant. Returns `(outcome, fatal_restore_error)`.
+priv fn run_one_mutant(cfg: RunConfig, root_cwd: str, m: Mutant) -> (MutantOutcome, Option<str>)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let full: std.path.OsPath = match verify_no_symlink_path(cfg.root, m.file) {
+        .Ok(p) => p,
+        .Err(why) => return (.Stale { why: "source ${why}" }, .None),
+    }
+    let orig: Vec<u8> = try {
+        std.sys.Fs.read_os(full)?
+    } catch {
+        std.sys.IoError { kind, .. } => return (.Error { why: "read failed: ${kind}" }, .None),
+    }
+    let needle: [u8] = m.old
+    let offset: u64 = match find_unique_match(orig.view_of(), needle) {
+        .Unique { offset } => offset,
+        .Missing => return (.Stale { why: "old snippet matched 0 times" }, .None),
+        .Ambiguous => return (.Stale { why: "old snippet matched multiple times (expected 1)" }, .None),
+    }
+    let repl: [u8] = m.new_text
+    let mutated: Vec<u8> = apply_mutation(orig.view_of(), offset, needle.len(), repl)
+    try {
+        std.sys.Fs.write_atomic_os(full, mutated.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => return (.Error { why: "write mutated file failed: ${kind}" }, .None),
+    }
+    let outcome: MutantOutcome = eval_applied_mutant(cfg, root_cwd, m)
+    let restore_err: Option<str> = try {
+        std.sys.Fs.write_atomic_os(full, orig.view_of())?
+        let back: Vec<u8> = std.sys.Fs.read_os(full)?
+        if back.view_of().eq(orig.view_of()) { .None } else { .Some("restored bytes differ from original") }
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("${kind}"),
+    }
+    let fatal: Option<str> = match restore_err {
+        .Some(why) => .Some("failed to restore ${m.file} after ${m.id}: ${why} (aborting)"),
+        .None => .None,
+    }
+    (outcome, fatal)
+}
+
+/// Validates preconditions and selected mutants, checks the unmutated baseline, and runs each
+/// runnable mutant with atomic write and verified byte-for-byte restore.
+priv fn run_catalog(cfg: RunConfig, mutants: [Mutant]) -> RunReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let root_cwd: str = match require_utf8_path(cfg.root, "--root") {
+        .Ok(s) => s,
+        .Err(why) => return RunReport { results: [], fatal: .Some(why) },
+    }
+    let std_store_off: bool = std.sys.Env.var("BLOOD_STD_STORE") is .Some(v) && v == "0"
+    if !std_store_off {
+        return RunReport {
+            results: [],
+            fatal: .Some("BLOOD_STD_STORE=0 must be set in the environment for `mutants run`"),
+        }
+    }
+
+    let pre: Vec<Result<u64, str>> = []
+    let targets: Vec<str> = []
+    let seen_targets: Set<str> = Set.new<str>()
+    for m in mutants {
+        let chk: Result<u64, str> = check_entry(cfg.root, m)
+        if chk is .Ok(_) && !seen_targets.contains(m.test_target) {
+            let _ = seen_targets.insert_str_view(m.test_target)
+            targets.push(m.test_target.clone())
+        }
+        pre.push(chk)
+    }
+
+    if targets.len() > 0u64 {
+        match run_baseline(cfg, root_cwd, targets.view_of()) {
+            .Ok(passed) => emit_line("baseline: ok (${passed} passed across ${targets.len()} target(s))"),
+            .Err(why) => return RunReport { results: [], fatal: .Some(why) },
+        }
+    }
+
+    let results: Vec<MutantResult> = []
+    for i in 0u64..mutants.len() {
+        let m: Mutant = mutants[i].clone()
+        let (outcome, fatal) = match pre[i] {
+            .Err(why) => (MutantOutcome.Stale { why: why.clone() }, Option<str>.None),
+            .Ok(_) => run_one_mutant(cfg, root_cwd, m),
+        }
+        let res = MutantResult { id: m.id, file: m.file, outcome }
+        emit_line(format_result_line(res))
+        results.push(res)
+        if fatal is .Some(_) {
+            return RunReport { results, fatal }
+        }
+    }
+    RunReport { results, fatal: .None }
+}
