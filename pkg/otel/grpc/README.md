@@ -18,8 +18,9 @@ configuration. Blood's TLS implementation is unaudited.
 
 `Config.call_options()` checks both literal and environment settings. It rejects non-positive
 explicit durations and ASCII-lowercases each key before calling `grpc.Metadata.append`.
-Duplicate keys retain their order. Only text metadata is supported: reserved names, `-bin`
-keys and invalid values fail with `otel.Error.InvalidConfig`.
+Duplicate keys retain their order. When no caller header sets `user-agent` (case-insensitively),
+`call_options()` appends `user-agent` set to `otel.USER_AGENT`. Only text metadata is supported:
+reserved names, `-bin` keys and invalid values fail with `otel.Error.InvalidConfig`.
 
 ## Exporter
 

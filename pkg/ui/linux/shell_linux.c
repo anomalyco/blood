@@ -2223,7 +2223,7 @@ static bool match_scripted_headless(void *ptr, void *ctx) {
     LinuxShell *cand = (LinuxShell *)ptr;
     if (cand->kind != UI_SURFACE_HEADLESS) return false;
     pthread_mutex_lock(&cand->mu);
-    bool scripted = !cand->custom_headless;
+    bool scripted = !cand->custom_headless || cand->max_frames > 0;
     pthread_mutex_unlock(&cand->mu);
     return scripted;
 }
@@ -2732,6 +2732,14 @@ uint64_t blood_ui_show_alert(
     (void)confirm; (void)confirm_len; (void)cancel; (void)cancel_len; (void)flags;
     return 0uLL;
 }
+uint64_t blood_ui_set_traffic_light_inset(uint64_t host, uint64_t mode, float start, float top) {
+    (void)host; (void)mode; (void)start; (void)top;
+    return 0uLL;
+}
+uint64_t blood_ui_titlebar_insets(uint64_t host, float *out, uint64_t out_len) {
+    (void)host; (void)out; (void)out_len;
+    return 0uLL;
+}
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
     int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
@@ -3065,6 +3073,14 @@ uint64_t blood_ui_show_alert(
 ) {
     (void)host; (void)title; (void)title_len; (void)message; (void)message_len;
     (void)confirm; (void)confirm_len; (void)cancel; (void)cancel_len; (void)flags;
+    return 0uLL;
+}
+uint64_t blood_ui_set_traffic_light_inset(uint64_t host, uint64_t mode, float start, float top) {
+    (void)host; (void)mode; (void)start; (void)top;
+    return 0uLL;
+}
+uint64_t blood_ui_titlebar_insets(uint64_t host, float *out, uint64_t out_len) {
+    (void)host; (void)out; (void)out_len;
     return 0uLL;
 }
 void blood_ui_wait(uint64_t wait_ms) { (void)wait_ms; }

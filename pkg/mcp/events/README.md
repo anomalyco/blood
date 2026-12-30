@@ -2,7 +2,7 @@
 
 Pure-Blood, zero-unsafe, sans-I/O implementation of the **MCP Events** extension
 (`io.modelcontextprotocol/events`, `namespace mcp.events`, `caps: []`), layered strictly on the
-public APIs of `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
+public APIs of `pkg/crypto`, `pkg/mcp`, `pkg/mcp/client`, and `pkg/jsonrpc`.
 
 > **Status: Beta (SEP-3415).** Requires MCP protocol revision `2026-07-28` or later (relies on
 > `server/discover`, per-request client capabilities, and `subscriptions/listen`). Webhook HMAC
