@@ -1,0 +1,505 @@
+/// Incremental `.Link` memo patch for `.Selection` `.Main` (program and library) links when only
+/// `.DevRow` outputs changed and every reachability, C-symbol, callback, and data-summary input
+/// stayed identical. Produces byte-identical `.LinkInputs` and preserves `CACHE_FORMAT` with zero
+/// operand cloning or full `stage_link` replay; any mismatch falls back to full `stage_link`.
+namespace blood.query;
+
+/// Maximum changed `.DevRow` reads handled by the incremental patch before falling back to
+/// `pre_admit_link` and full `stage_link`.
+priv const LINK_DELTA_MAX_CHANGED: u64 = 64u64
+/// Maximum unsettled affected prior output reads waited on per round (each affected unit may
+/// contribute `.Calls`, `.StepEdges`, and `.DevRow`, plus callers that cut off on replay).
+priv const LINK_DELTA_MAX_PENDING: u64 = 256u64
+/// Maximum speculative wait rounds per `.Link` claim before falling back to `pre_admit_link`.
+priv const LINK_DELTA_MAX_WAITS: u8 = 2u8
+
+/// Outcome of attempting an incremental `.Link` settlement in `frontier_tasks`.
+priv enum LinkDeltaOutcome {
+    /// `.Link` was patched, stored, and inserted into `wave.computed`.
+    Settled
+    /// A bounded set of affected prior output reads is not yet in `wave.computed`.
+    Wait(Vec<blood_core.OutputKey>)
+    /// Preconditions did not hold; caller must run normal `pre_admit_link` and `stage_link`.
+    Fallback
+}
+
+priv struct ChangedDevRow {
+    priv read_idx: u64
+    priv op_idx: u64
+    priv provider: blood_core.Product
+    priv old_digest: blood_core.ContentDigest
+    priv new_digest: blood_core.ContentDigest
+    priv new_bytes: Vec<u8>
+}
+
+priv struct LinkRowPatch {
+    priv key: DevKey
+    priv node: CloseNode
+    priv old_row: DevRow
+    priv new_row: DevRow
+    priv old_summary: UnitSummary
+    priv new_summary: UnitSummary
+}
+
+priv struct LinkByteEdit {
+    priv start: u64
+    priv end: u64
+    priv bytes: Vec<u8>
+}
+
+/// Cheap eligibility gate before inspecting the prior `.Link` memo.
+priv fn can_try_link_delta(cache: Cache, wave: Wave, p: blood_core.Product) -> bool {
+    p.phase is .Link && p.subject is .Member(_) && p.specialization is .None &&
+        wave.selection && wave.selection_from_parent &&
+        !cache.read_only && !(wave.publication is .ReadOnly) && !cache.certifying &&
+        cache.seed is .None && !wave.dag_live && wave.dag_store == 0 &&
+        !wave.computed.contains(p) &&
+        can_pre_admit_link(cache, wave) &&
+        !close_cache_env_bypass()
+}
+
+/// Compares every `DevRow` field except `step_impure` (which `stage_link_with_budget` overwrites
+/// from `reach.steps`). Exhaustive destructuring keeps future `DevRow` fields checked.
+priv fn dev_row_eq_ignoring_step_impure(a: DevRow, b: DevRow) -> bool {
+    let DevRow {
+        id: a_id, key: a_key, name: a_name, owner: a_owner, memo: a_memo,
+        stamp: a_stamp, signature: a_sig, process: a_proc, counted: a_ct, step_impure: _,
+    } = a
+    let DevRow {
+        id: b_id, key: b_key, name: b_name, owner: b_owner, memo: b_memo,
+        stamp: b_stamp, signature: b_sig, process: b_proc, counted: b_ct, step_impure: _,
+    } = b
+    a_id == b_id && a_key == b_key && a_name == b_name && a_owner == b_owner &&
+        a_memo == b_memo && a_stamp == b_stamp && a_sig == b_sig &&
+        a_proc == b_proc && a_ct == b_ct
+}
+
+/// Checks every `UnitSummary` field that affects `close_native_unit_ids`, `close_is_ccall_seed`,
+/// or `close_reach_sized`. Exhaustive destructuring forces a review if `UnitSummary` grows.
+priv fn unit_summary_delta_compatible(old: UnitSummary, new: UnitSummary) -> bool {
+    let UnitSummary {
+        id: o_id, bucket: _, unit_digest: _, abi: _, failure: _,
+        flags: o_flags, callees: o_callees, consts: o_consts, layouts: _,
+    } = old
+    let UnitSummary {
+        id: n_id, bucket: _, unit_digest: _, abi: _, failure: _,
+        flags: n_flags, callees: n_callees, consts: n_consts, layouts: _,
+    } = new
+    o_id == n_id &&
+        (o_flags.bits & UNIT_FLAG_CCALL) == (n_flags.bits & UNIT_FLAG_CCALL) &&
+        o_callees == n_callees && o_consts == n_consts
+}
+
+priv fn unit_data_eq(
+    a: [(blood.ingest.Lineage, UnitSummary)],
+    b: [(blood.ingest.Lineage, UnitSummary)],
+) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false }
+    }
+    true
+}
+
+/// Builds a `LinkRowPatch` when `old_rec` and `new_rec` agree on every `UnitRecord` field that
+/// `stage_link_with_budget` (`.Main` / library) consults for reachability, C-symbol and native
+/// callback resolution, `close_native_unit_ids`, `data` summaries, and `close_graph_owned`.
+/// Exhaustive destructuring forces a review whenever `UnitRecord` gains a field.
+priv fn build_link_row_patch(
+    dep: blood_core.Product, move old_rec: UnitRecord, move new_rec: UnitRecord,
+) -> Option<LinkRowPatch> {
+    let .Member(mid) = dep.subject else { return .None }
+    if !(dep.phase is .Unit | .CountedUnit) { return .None }
+    let want_key = DevKey { id: mid, specialization: dep.specialization }
+    let want_counted = dep.phase is .CountedUnit
+    let UnitRecord {
+        row: old_row, summary: old_summary, data: old_data, plan: old_plan,
+        c_symbols: old_csym, c_calls: old_ccall,
+    } = move old_rec
+    let UnitRecord {
+        row: new_row, summary: new_summary, data: new_data, plan: new_plan,
+        c_symbols: new_csym, c_calls: new_ccall,
+    } = move new_rec
+    if old_row.key != want_key || new_row.key != want_key { return .None }
+    if old_row.counted != want_counted || new_row.counted != want_counted { return .None }
+    if old_row.id != new_row.id || old_row.memo != new_row.memo { return .None }
+    if old_row.name.pkg != new_row.name.pkg { return .None }
+    if old_csym != new_csym || old_ccall != new_ccall { return .None }
+    if old_plan != new_plan { return .None }
+    if !unit_data_eq(old_data.view_of(), new_data.view_of()) { return .None }
+    if !unit_summary_delta_compatible(old_summary, new_summary) { return .None }
+    let node = close_node(want_key)
+    .Some(LinkRowPatch {
+        key: want_key, node,
+        old_row: move old_row, new_row: move new_row,
+        old_summary: move old_summary, new_summary: move new_summary,
+    })
+}
+
+/// Walks a packed `LinkInputs` frame with `bind.Pack.unpack` (no duplicate field-skipper) and
+/// splices only the changed `DevRow` and `ClosedNodeEntry` spans, returning byte-identical bytes
+/// to repacking the full `LinkInputs`. Returns `.None` on non-`.Main` roots, non-empty test/cohort
+/// fields, duplicate/missing unit rows, or any graph summary modified by `rt_extra`/`user_extra`.
+priv fn patch_link_inputs_bytes_inner(
+    prior_bytes: [u8], patches: [LinkRowPatch],
+) -> Option<Vec<u8>> fails { std.Malformed } {
+    if patches.len() == 0 { return .None }
+    let by_key = Map.with_capacity<DevKey, u64>(patches.len())
+    let by_node = Map.with_capacity<CloseNode, u64>(patches.len())
+    for i in 0..patches.len() {
+        if by_key.contains(patches[i].key) || by_node.contains(patches[i].node) { return .None }
+        by_key.insert(patches[i].key, i)
+        by_node.insert(patches[i].node, i)
+    }
+    let r = query_reader_within(prior_bytes, QUERY_UNPACK_LIMIT)?
+    bind.enter_record(mut r, LINK_INPUTS_RECORD_COST)?
+    let request: LinkRequest = bind.Pack.unpack(prior_bytes, mut r)?
+    if !(request.roots is .Main { .. }) { return .None }
+
+    let edits: Vec<LinkByteEdit> = Vec.with_capacity(patches.len() * 2u64)
+    let unit_hits: Vec<u64> = Vec.filled(patches.len(), 0u64)
+    let n_units = bind.open_vec_header<DevRow>(prior_bytes, mut r)?
+    for _ in 0..n_units {
+        let start = r.at
+        let before = r.budget
+        let row: DevRow = bind.Pack.unpack(prior_bytes, mut r)?
+        bind.charge_empty_item(mut r, start, before)?
+        let end = r.at
+        if by_key.get_cloned(row.key) is .Some(pi) {
+            if unit_hits[pi] != 0 { return .None }
+            let patch = patches[pi]
+            if !dev_row_eq_ignoring_step_impure(row, patch.old_row) { return .None }
+            let rep = patch.new_row.clone()
+            rep.step_impure = row.step_impure
+            edits.push(LinkByteEdit { start, end, bytes: blood_core.packed(rep) })
+            unit_hits[pi] = 1u64
+        }
+    }
+    bind.leave(mut r)
+    for h in unit_hits {
+        if h != 1u64 { return .None }
+    }
+
+    let graph_hits: Vec<u64> = Vec.filled(patches.len(), 0u64)
+    let n_graph = bind.open_vec_header<ClosedNodeEntry>(prior_bytes, mut r)?
+    if n_graph == 0 { return .None }
+    for _ in 0..n_graph {
+        let start = r.at
+        let before = r.budget
+        let entry: ClosedNodeEntry = bind.Pack.unpack(prior_bytes, mut r)?
+        bind.charge_empty_item(mut r, start, before)?
+        let end = r.at
+        if by_node.get_cloned(entry.node) is .Some(pi) {
+            if graph_hits[pi] != 0 { return .None }
+            let patch = patches[pi]
+            // Reject when `close_apply_rt_summaries`, `user_extra`, or a later `data` item
+            // altered the stored summary relative to the prior `.DevRow`'s summary.
+            if entry.summary != patch.old_summary { return .None }
+            let rep = ClosedNodeEntry { node: entry.node, summary: patch.new_summary.clone() }
+            edits.push(LinkByteEdit { start, end, bytes: blood_core.packed(rep) })
+            graph_hits[pi] = 1u64
+        }
+    }
+    bind.leave(mut r)
+
+    let cones: Vec<TestConeSpec> = bind.Pack.unpack(prior_bytes, mut r)?
+    let cases: Vec<TestCasePlanRow> = bind.Pack.unpack(prior_bytes, mut r)?
+    let runtime: Vec<blood.link.UnitId> = bind.Pack.unpack(prior_bytes, mut r)?
+    let _native_roots: Vec<blood.link.UnitId> = bind.Pack.unpack(prior_bytes, mut r)?
+    let native_units: Vec<blood.link.UnitId> = bind.Pack.unpack(prior_bytes, mut r)?
+    let prop_runtime: Vec<RuntimeRoot> = bind.Pack.unpack(prior_bytes, mut r)?
+    let prop_runtime_units: Vec<blood.link.UnitId> = bind.Pack.unpack(prior_bytes, mut r)?
+    bind.leave(mut r)
+    bind.finished(prior_bytes, r)?
+    if cones.len() != 0 || cases.len() != 0 || runtime.len() != 0 ||
+        native_units.len() != 0 || prop_runtime.len() != 0 || prop_runtime_units.len() != 0
+    {
+        return .None
+    }
+
+    let removed: u64 = 0u64
+    let added: u64 = 0u64
+    for ed in edits.view_of() {
+        removed = std.u64.saturating_add(removed, ed.end - ed.start)
+        added = std.u64.saturating_add(added, ed.bytes.len())
+    }
+    if removed > prior_bytes.len() { return .None }
+    let kept = prior_bytes.len() - removed
+    if added > QUERY_UNPACK_LIMIT || kept > QUERY_UNPACK_LIMIT - added { return .None }
+    let out: Vec<u8> = Vec.with_capacity_u8(kept + added)
+    let cursor: u64 = 0u64
+    for ed in edits.view_of() {
+        if ed.start < cursor || ed.end < ed.start || ed.end > prior_bytes.len() { return .None }
+        if ed.start > cursor { out.push_bytes(prior_bytes[cursor..ed.start]) }
+        out.push_bytes(ed.bytes.view_of())
+        cursor = ed.end
+    }
+    if cursor < prior_bytes.len() { out.push_bytes(prior_bytes[cursor..prior_bytes.len()]) }
+    .Some(move out)
+}
+
+priv fn patch_link_inputs_bytes(prior_bytes: [u8], patches: [LinkRowPatch]) -> Option<Vec<u8>> {
+    match (try patch_link_inputs_bytes_inner(prior_bytes, patches)) {
+        .Ok(res) => res
+        .Err(_) => .None
+    }
+}
+
+/// Reads the prior `.LinkInputs` output without inserting a soon-to-be-replaced multi-megabyte
+/// block into `cache.blocks` or cloning it into `cache.objects`.
+priv fn read_prior_link_output(
+    mut cache: Cache, key: blood_core.OutputKey, addr: BlobRef,
+) -> blood_core.Output needs { std.sys.Fs } fails { CacheFault } {
+    if cache.objects.contains(key) || cache.blocks.contains(addr.block) {
+        return read_blob_nocache(mut cache, key, addr)?
+    }
+    let data = blob_load_verified(mut cache, addr)?
+    let start = addr.start.to_u64()
+    let len = addr.len.to_u64()
+    let out = blood_core.unpacked_within<blood_core.Output>(
+        data.view_of()[start..start + len], QUERY_UNPACK_LIMIT,
+    ) ?? fail CacheFault.Damaged
+    if out.facet != key.facet { fail CacheFault.Damaged }
+    cache.stats.work.blobs_read += 1
+    out
+}
+
+priv fn find_ready_dev_row(outputs: [blood_core.Output]) -> Option<Vec<u8>> {
+    let j = outputs.len()
+    while j > 0 {
+        j -= 1
+        if outputs[j].facet is .DevRow {
+            if outputs[j].answer is .Ready(bytes) { return .Some(bytes.clone()) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn try_link_delta_in(
+    mut cache: Cache, mut wave: Wave, p: blood_core.Product, allow_wait: bool,
+) -> LinkDeltaOutcome needs { std.sys.Fs } fails { CacheFault } {
+    let t0 = std.rt.monotonic_ns()
+    let cpu0: Option<u64> = if wave.profile { std.rt.thread_cpu_ns() } else { .None }
+    let probe = blood_core.Probe { domain: wave.domains.at(p.phase), product: p }
+    let .Some((row, slot)) = read_memo_slot(mut cache, probe)? else { return .Fallback }
+    let read_len = cache.rows[row].memos[slot].reads.len()
+    let op_len = cache.rows[row].memos[slot].operands.len()
+    if read_len == 0 || op_len == 0 ||
+        cache.rows[row].memos[slot].peers.len() != 0 ||
+        cache.rows[row].memos[slot].outputs.len() != 1 ||
+        !(cache.rows[row].memos[slot].outputs[0].facet is .LinkInputs)
+    {
+        return .Fallback
+    }
+    let prior_blob = cache.rows[row].memos[slot].outputs[0].blob
+    if prior_blob.block == 0 || prior_blob.block == INLINE_EMPTY_DIAG_BLOCK {
+        return .Fallback
+    }
+
+    let library = cache.library
+    let had_library = false
+    let op_at: u64 = 0u64
+    let changed: Vec<ChangedDevRow> = []
+    let pending: Vec<blood_core.OutputKey> = []
+    for j in 0..read_len {
+        let ref = cache.rows[row].memos[slot].reads[j]
+        if ref != 0 && ref == library {
+            had_library = true
+            continue
+        }
+        match cache.ordinals.observation(ref)? {
+            .Library(_) => return .Fallback
+            .Input(key) => {
+                if key.subject is .Member(id) && wave.removed.contains(id) { return .Fallback }
+                if wave.changed.contains(key) { return .Fallback }
+            }
+            .Output { task, facet, seen: expected } => {
+                let dep = task_product(mut cache, task.to_u64())?
+                let key = output_key(dep, facet)
+                let retained = expected is .Present(_) && retain_read(p, .Output(key))
+                let op_idx = op_at
+                if retained {
+                    if op_at >= op_len { fail CacheFault.Damaged }
+                    op_at += 1
+                }
+                if dep.subject is .Member(id) && wave.removed.contains(id) { return .Fallback }
+                if wave.computed.get_view(dep) is .Some(outputs) {
+                    if outputs_refused(outputs.view_of()) { return .Fallback }
+                    let seen = settled_output_presence(wave, dep, outputs.view_of(), facet)
+                    if seen == expected { continue }
+                    if !retained || !(facet is .DevRow) || !(dep.phase is .Unit | .CountedUnit) {
+                        return .Fallback
+                    }
+                    let .Member(mid) = dep.subject else { return .Fallback }
+                    let .Present(old_digest) = expected else { return .Fallback }
+                    let .Present(new_digest) = seen else { return .Fallback }
+                    if wave.lazy_facets.contains(key) || changed.len() >= LINK_DELTA_MAX_CHANGED {
+                        return .Fallback
+                    }
+                    if cache.certified.contains(dep) { return .Fallback }
+                    let .Some(new_bytes) = find_ready_dev_row(outputs.view_of()) else {
+                        return .Fallback
+                    }
+                    if library != 0 && is_library(mut cache, mid)? { return .Fallback }
+                    changed.push(ChangedDevRow {
+                        read_idx: j, op_idx, provider: dep, old_digest, new_digest,
+                        new_bytes: move new_bytes,
+                    })
+                    continue
+                }
+                if selection_clean(wave, dep) { continue }
+                if !allow_wait || !(expected is .Present(_)) ||
+                    wave.target_affected.contains(dep) ||
+                    pending.len() >= LINK_DELTA_MAX_PENDING
+                {
+                    return .Fallback
+                }
+                pending.push(key)
+            }
+        }
+    }
+    if op_at != op_len { fail CacheFault.Damaged }
+    if pending.len() != 0 { return .Wait(move pending) }
+    if changed.len() == 0 { return .Fallback }
+
+    let patches: Vec<LinkRowPatch> = Vec.with_capacity(changed.len())
+    for i in 0..changed.len() {
+        let ch = changed[i]
+        let old_bytes = cache.rows[row].memos[slot].operands[ch.op_idx].view_of()
+        if blood_core.ready_digest(.DevRow, old_bytes) != ch.old_digest {
+            fail CacheFault.Damaged
+        }
+        let .Ok(old_rec) = try decode_answer<UnitRecord>(old_bytes) else { return .Fallback }
+        let .Ok(new_rec) = try decode_answer<UnitRecord>(ch.new_bytes.view_of()) else {
+            return .Fallback
+        }
+        let .Some(patch) = build_link_row_patch(ch.provider, move old_rec, move new_rec) else {
+            return .Fallback
+        }
+        patches.push(move patch)
+    }
+
+    let link_key = output_key(p, .LinkInputs)
+    let prior_out = read_prior_link_output(mut cache, link_key, prior_blob)?
+    let .Ready(prior_bytes) = prior_out.answer else { return .Fallback }
+    let .Some(patched_bytes) = patch_link_inputs_bytes(prior_bytes.view_of(), patches.view_of()) else {
+        return .Fallback
+    }
+    let new_bytes_len = patched_bytes.len()
+    let new_output = blood_core.Output { facet: .LinkInputs, answer: .Ready(move patched_bytes) }
+    let new_proj = blood_core.projection(new_output)
+
+    // Charge scan, decode, splice, and projection as the `.Link` producer pass (exclusive of
+    // `accept_ns` and `reader_ns` below; `frontier_tasks` runs outside `frontier_ns`).
+    let prod_end = std.rt.monotonic_ns()
+    let prod_elapsed = std.u64.saturating_sub(prod_end, t0)
+    let cpu_delta: Option<u64> = if wave.profile {
+        blood.drive_core.profile_cpu_delta_ns(cpu0, std.rt.thread_cpu_ns())
+    } else { .None }
+
+    let accept_span = accept_span_start(cache.stats, prod_end)
+    let lib_resolved = true
+    let library_task = false
+    let hint_mode: HintMode = if wave.obs.selection && cache.library != 0 { .Keep } else { .Skip }
+    let last: Option<LastTask> = .None
+    let new_ords: Vec<u32> = Vec.with_capacity(changed.len())
+    for i in 0..changed.len() {
+        let ch = changed[i]
+        let read = blood_core.Read {
+            selector: .Output(output_key(ch.provider, .DevRow)),
+            seen: .Present(ch.new_digest),
+        }
+        let (ord, is_high) = resolve_memo_read(
+            mut cache, mut wave.obs, p, mut lib_resolved, mut library_task,
+            mut hint_mode, read, mut last,
+        )?
+        if ord == 0 || is_high { return .Fallback }
+        new_ords.push(ord)
+    }
+
+    let .Some((cur_row, cur_slot)) = read_memo_slot(mut cache, probe)? else { return .Fallback }
+    if cache.rows[cur_row].memos[cur_slot].outputs.len() != 1 ||
+        cache.rows[cur_row].memos[cur_slot].outputs[0].blob != prior_blob ||
+        cache.rows[cur_row].memos[cur_slot].reads.len() != read_len ||
+        cache.rows[cur_row].memos[cur_slot].operands.len() != op_len ||
+        cache.rows[cur_row].memos[cur_slot].peers.len() != 0
+    {
+        return .Fallback
+    }
+
+    let task = cache.ordinals.task(p)?
+    let staged = stage_blob(mut cache, p, new_output, new_proj, .Some(prior_blob))?
+    let output_changed = prior_blob.digest != new_proj.digest
+    if wave.ranked && output_changed {
+        wake_ring(mut cache, mut wave, task, .Observe)?
+    }
+    wave.ring_splice_hops += splice_links(mut cache, [task])?
+
+    // Move `reads` and `operands` in place to avoid cloning unchanged retained operands.
+    let rank = cache.rows[cur_row].memos[cur_slot].rank
+    let ceiling = cache.rows[cur_row].memos[cur_slot].ceiling
+    let reads = std.mem.replace(mut cache.rows[cur_row].memos[cur_slot].reads, [])
+    let operands = std.mem.replace(mut cache.rows[cur_row].memos[cur_slot].operands, [])
+    let k: u64 = 0u64
+    for ch in move changed {
+        reads[ch.read_idx] = new_ords[k]
+        operands[ch.op_idx] = move ch.new_bytes
+        k += 1
+    }
+    let memo = Memo {
+        operands: move operands, rank, ceiling, probe,
+        reads: move reads, peers: [], outputs: [staged],
+    }
+    wave_set_rank(mut wave, p, memo.rank)
+    certify(mut cache, mut wave.obs, memo, wave.task_facets.view_of())
+    let t_store = cache.stats.prof.now()
+    replace_memo_of(mut cache, task, p, .Some(move memo))?
+    cache.stats.prof.lap(PROF_STORE, t_store)
+    let _ = wave.suspect_reads.remove(p)
+    if output_changed {
+        wake_changed_facet_readers(
+            mut cache, mut wave, task, .LinkInputs, .Present(prior_blob.digest),
+        )?
+    }
+
+    wave.cut = .None
+    let _ = wave.produced.insert(p)
+    let has_digests = wave.memo.digests.len() != 0
+    let has_lazy = wave.lazy_facets.len() != 0
+    if has_digests || has_lazy {
+        for facet in wave.task_facets {
+            let key = output_key(p, facet)
+            if has_digests { let _ = wave.memo.digests.remove(key) }
+            if has_lazy { let _ = wave.lazy_facets.remove(key) }
+        }
+    }
+    wave.memo.digests.insert(link_key, new_proj.digest)
+    wave.computed.insert(p, [move new_output])
+    wave.settled_epoch += 1
+
+    accept_span_finish(mut cache.stats, accept_span, std.rt.monotonic_ns())
+    let code = phase_code(.Link)
+    cache.stats.producers += 1
+    cache.stats.passes[code] += 1
+    cache.stats.single[code] += prod_elapsed
+    cache.stats.producer_ns += prod_elapsed
+    if wave.profile {
+        match cpu_delta {
+            .Some(c) => cache.stats.cpu[code] = std.u64.saturating_add(cache.stats.cpu[code], c)
+            .None => cache.stats.cpu_missing_mask = cache.stats.cpu_missing_mask | (1u64 << code)
+        }
+    }
+    cache.stats.work.link_bytes += new_bytes_len
+    cache.stats.work.observations += if had_library && read_len > 0 { read_len - 1 } else { read_len }
+    .Settled
+}
+
+/// Attempts to patch a warm `.Selection` `.Main` `.Link` memo incrementally; propagates
+/// `CacheFault` as `QueryFault.Cache` so `engine` retries cold on corrupted packs.
+priv fn try_link_delta(
+    mut cache: Cache, mut wave: Wave, p: blood_core.Product, allow_wait: bool,
+) -> LinkDeltaOutcome needs { std.sys.Fs } fails { QueryFault } {
+    try { try_link_delta_in(mut cache, mut wave, p, allow_wait)? }
+        catch { fault => fail QueryFault.Cache(fault) }
+}
