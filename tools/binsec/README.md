@@ -41,12 +41,16 @@ public). It sits alongside complementary checks:
   including `.llvm.<digits>` or `.<digits>` LTO suffixes, without its matching latch:
   `__blood_sha256_dispatch`/`__blood_sha256_shani`/`__blood_sha1_x86_dispatch`/`__blood_sha1_shani`
   for `__blood_cpuid_shani`; `__blood_has_aesni`/`__blood_try_aes_ctr`/`__blood_aes_ctr_x86` for
-  `__blood_cpuid_aesni`; or `__blood_has_pclmul`/`__blood_probe_pclmul`/`__blood_try_ghash`/
-  `__blood_try_ghash_pows`/`__blood_ghash_x86`/`__blood_ghash_pows_x86`/`__blood_clmul_u64_x86`/
-  `__blood_clmul_u64_pclmul`/`__blood_crc32_ieee_dispatch`/`__blood_crc32_ieee_x86` for
-  `__blood_cpuid_pclmul`) and latches them
+  `__blood_cpuid_aesni`; `__blood_probe_vaes`/`__blood_aes_ctr_vaes`/`__blood_aes_ctr_x86_run`/
+  `__blood_aes_ctr_x86_probe_run` for `__blood_cpuid_vaes`; `__blood_has_pclmul`/
+  `__blood_probe_pclmul`/`__blood_try_ghash`/`__blood_try_ghash_pows`/`__blood_ghash_x86`/
+  `__blood_ghash_pows_x86`/`__blood_clmul_u64_x86`/`__blood_clmul_u64_pclmul`/
+  `__blood_crc32_ieee_dispatch`/`__blood_crc32_ieee_x86` for `__blood_cpuid_pclmul`; or
+  `__blood_probe_vpclmulqdq`/`__blood_ghash_vpclmul`/`__blood_ghash_pows_vpclmul`/
+  `__blood_ghash_x86_run`/`__blood_ghash_x86_probe_run`/`__blood_ghash_pows_x86_run`/
+  `__blood_ghash_pows_x86_probe_run` for `__blood_cpuid_vpclmulqdq`) and latches them
   to `1` (software path), verifying the pure-Blood/scalar compressors without executing `cpuid`,
-  SHA-NI, AES-NI, or PCLMULQDQ opcodes.
+  `xgetbv`, SHA-NI, AES-NI, VAES, PCLMULQDQ, or VPCLMULQDQ opcodes.
 - **Exported entry points:** built with `blood build --release --symbols --export-rt`, keeping
   every `@export("ct_*")` C-ABI wrapper and runtime symbol without `--cdylib`'s `_setjmp`
   firewall. BINSEC loads the PIE ELF at fixed base `0x0`, matching `nm`/`objdump` addresses.
