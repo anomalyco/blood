@@ -20,7 +20,7 @@ fn word_scanner() -> regex.Scanner fails { regex.Refused } {
 - `Matcher.compile(pattern, options)`, `Matcher.compile_with_unicode(pattern, tables, options)`, and
   `Matcher.from_parsed(parsed, options) -> Matcher` (configured via `CompileOptions`, or trailing
   labeled args such as `word: true`, `ucp: true`, `unicode: false`, `budget: .Runtime`,
-  `longest: true`, `dialect: .PosixEre`) support **whole-input** `matches`, **presence** `is_match` / `is_match_bytes`,
+  `longest: true`, `dialect: .PosixEre`, `max_ops: .Some(n)`) support **whole-input** `matches`, **presence** `is_match` / `is_match_bytes`,
   **spans** `find`, `find_at`, `find_bytes`, `find_all`, `find_all_bytes`, and **captures**
   `captures`, `captures_at`, `captures_all`, `capture_names`, `capture_index`. Pass
   `CompileOptions {}` for defaults (builtin UCD 16.0.0, ASCII POSIX classes, const-bounded DFA).
