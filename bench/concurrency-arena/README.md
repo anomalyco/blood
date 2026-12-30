@@ -2,7 +2,7 @@
 
 Self-contained, zero-`unsafe` Blood concurrency benchmark suite (no external language rivals). Every run emits JSONL receipts with completion counts, peak overlap, latency percentiles, 64-bit order-independent checksums, and Linux `/proc` + cgroup v2 telemetry (`rss_kib`, `cpu_ms`, `cgroup_throttled_us`; reported as `0` on non-Linux hosts).
 
-For cgroup v2 CPU-quota scheduler sweeps (`w1..w16`), use [`../scheduler-eval/run-cgroup.sh`](../scheduler-eval/run-cgroup.sh). Cross-language rival comparisons are maintained outside this repository.
+For cgroup v2 CPU-quota scheduler sweeps (`w1..w16`), use `blood-dev bench-scheduler-eval --cgroup` (see [`../scheduler-eval/README.md`](../scheduler-eval/README.md)). Cross-language rival comparisons are maintained outside this repository.
 
 ## Suites
 

@@ -57,7 +57,7 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 | `--oracle MODE` | unset | Incremental oracle (requires `--incremental`): `fresh` (default, or saved mode from `repro.json` under `--replay`; empty dirs, no bypass vars), `cold` (`BLOOD_QUERY_V2_COLD=1`), or `both`. |
 | `--family LIST` | `""` | Comma-separated incremental families (`refs`, `layers`, `comptime`, `contracts`, `ffi`, `tests`, `recovery`, `cache`, `run`, `mtime`, `x64`, `chains`; requires `--incremental`). |
 | `--filter SUBSTR` | `""` | Run only incremental cases whose id contains `SUBSTR` (requires `--incremental`). |
-| `--jobs N` | `1` | Concurrent incremental cases per wave (`>= 1`; requires `--incremental`). |
+| `--jobs N` | auto | Concurrent incremental cases per wave (`>= 1`; requires `--incremental`). When unset, defaults to `clamp(width / --blood-jobs, 1, 8)`, where `width` is `std.tasks.Tasks.width()` (`BLOOD_THREADS` when set, else affinity-aware CPU count narrowed by Linux cgroup CPU quota when applicable, clamped to the carrier limit; `1` under `Tasks.Deterministic`), sampled only when more than one case runs. Explicit `--jobs N` is uncapped; `0` exits `2`. |
 | `--blood-jobs N` | `2` | `BLOOD_JOBS` passed to each incremental child compiler (`>= 1`; requires `--incremental`). |
 | `--std-store DIR` | unset | Optional non-empty `BLOOD_STD_STORE` path (requires `--incremental`). |
 | `--chains N` | `2` | Number of seeded multi-step edit chains (`0..=1000`; requires `--incremental`). |

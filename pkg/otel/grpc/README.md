@@ -41,6 +41,8 @@ export makes at most one unary call, without retries. Configuration and codec er
 
 ## Capabilities
 
-`Config.from_env` needs `std.sys.Env`. Export needs `std.sys.Net`, `std.sys.Poll` and
-`std.sys.Clock`. The package declares `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random` and
-`Scheduler` for `otel` and `grpc`. Only the loopback tests use `http` directly.
+`Config.from_env` needs `std.sys.Env`. Export needs `std.sys.Net`, `std.sys.Poll`,
+`std.sys.Clock` and `tls.Tls` (`tls.Tls` has no default layer; provide `tls.Disabled` for
+cleartext channels, or a TLS backend such as `tls.Unaudited` (unaudited) for TLS). The package
+declares `Clock`, `Env`, `Fs`, `Net`, `Process`, `Random` and `Scheduler` for `otel`, `grpc` and
+`tls`. Only the loopback tests use `http` directly.

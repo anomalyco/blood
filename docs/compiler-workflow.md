@@ -123,7 +123,7 @@ the checkout).
   `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
 
 `blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
-`toolchain/pgo/`, `v1/pkgs/` and `v1/pkgs/git/` (keeping `.git-*` receipts), `BLOOD_OBJ_CACHE` and
+`toolchain/pgo/`, `v1/pkgs/` (`git/`, `native/`; keeps `.git-*` receipts), `BLOOD_OBJ_CACHE` and
 `BLOOD_PKG_CACHE` overrides, and rebuildable caches in the active store. `--max-gb 0` clears all
 eligible entries; `--dry-run` only reports.
 

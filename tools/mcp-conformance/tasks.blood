@@ -1,0 +1,371 @@
+/// SEP-2663 `pkg/mcp/tasks` fixture state and handlers for the conformance server.
+namespace mcp_conformance
+
+priv const TASK_TS_CREATED: str = "2026-12-29T00:00:00Z"
+priv const TASK_TS_UPDATED: str = "2026-12-29T00:00:01Z"
+priv const TASK_TTL_MS: u64 = 60_000
+priv const TASK_POLL_MS: u64 = 100
+
+@derive(Copy, Eq, Show)
+priv enum JobKind {
+    CompleteOk
+    ToolError
+    ProtocolError
+    AwaitInput
+}
+
+priv struct PendingJob {
+    priv kind: JobKind
+    priv due_ns: u64
+    priv result_text: str
+    priv pending_keys: Vec<(str, str)>
+}
+
+priv fn elicit_entry_json(message: str, prop: str, ty: str) -> str {
+    let out = "{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\","
+    out.push("\"message\":\"$message\",\"requestedSchema\":{\"type\":\"object\",")
+    out.push("\"properties\":{\"$prop\":{\"type\":\"$ty\"}},\"required\":[\"$prop\"]}}}")
+    out
+}
+
+priv fn build_input_requests_obj(entries: [(str, str)]) -> Option<mcp.JsonObject> {
+    let out = "{"
+    for i in 0..entries.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${entries[i].0}\":${entries[i].1}")
+    }
+    out.push("}")
+    match try mcp.JsonObject.parse(out) {
+        .Ok(o) => .Some(o),
+        .Err(_) => .None,
+    }
+}
+
+priv fn parse_seconds_ns(args_raw: str) -> u64 {
+    let .Ok(doc) = try std.json.Doc.parse(args_raw) else { return 0 }
+    let .Some(node) = doc.root().get("seconds") else { return 0 }
+    if node.as_u64() is .Some(n) {
+        return n.saturating_mul(1_000_000_000u64)
+    }
+    if node.as_f64() is .Some(f) {
+        if f <= 0.0 { return 0 }
+        return (f * 1_000_000_000.0).to_u64()
+    }
+    0
+}
+
+priv fn broadcast_task_status(mut st: ServerState, task: mcp.tasks.DetailedTask) {
+    for i in 0..st.subs.len() {
+        let sub = st.subs[i]
+        let wants = match sub.task_ids {
+            .Some(ids) => {
+                let hit = false
+                for j in 0..ids.len() {
+                    if ids[j] == task.task_id { hit = true }
+                }
+                hit
+            }
+            .None => false,
+        }
+        if wants {
+            let sid = sub.stream_id
+            let sent = try st.server.with_session(sid) { mut sess, cid =>
+                mcp.tasks.notify_status(mut sess, cid, task)?
+            }
+            if sent is .Err(_) { continue }
+        }
+    }
+}
+
+priv fn transition_task(
+    mut st: ServerState,
+    cur: mcp.tasks.DetailedTask,
+    move next_state: mcp.tasks.Task.State,
+    now_ns: u64,
+) -> Option<mcp.tasks.DetailedTask> {
+    let next = mcp.tasks.DetailedTask {
+        task_id: cur.task_id.clone(),
+        state: next_state,
+        status_message: .None,
+        created_at: cur.created_at.clone(),
+        last_updated_at: TASK_TS_UPDATED.clone(),
+        ttl_ms: cur.ttl_ms,
+        poll_interval_ms: cur.poll_interval_ms,
+    }
+    if (try st.tasks.transition(next.clone(), now_ns)) is .Err(_) {
+        return .None
+    }
+    broadcast_task_status(mut st, next)
+    .Some(next)
+}
+
+priv fn advance_tasks(mut st: ServerState, now_ns: u64) {
+    let _ = st.tasks.evict_expired(now_ns)
+    let due_ids: Vec<(str, JobKind, str)> = []
+    let keys = st.jobs.keys_cloned()
+    for i in 0..keys.len() {
+        let id = keys[i]
+        if st.jobs.get_view(id) is .Some(job) {
+            if !(job.kind is .AwaitInput) && now_ns >= job.due_ns {
+                due_ids.push((id.clone(), job.kind, job.result_text.clone()))
+            }
+        }
+    }
+    for i in 0..due_ids.len() {
+        let (id, kind, text) = due_ids[i]
+        let _ = st.jobs.remove(id)
+        let .Some(cur) = st.tasks.get(id, now_ns) else { continue }
+        if cur.status().is_terminal() { continue }
+        match kind {
+            .CompleteOk => {
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(r#"{"content":[{"type":"text","text":"#)
+                std.json.push_str(mut buf, text)
+                buf.push_str("}]}")
+                if (try mcp.JsonObject.parse(buf.into_str_lossy())) is .Ok(obj) {
+                    let _ = transition_task(mut st, cur, .Completed { result: obj }, now_ns)
+                }
+            }
+            .ToolError => {
+                let raw = r#"{"content":[{"type":"text","text":"job failed"}],"isError":true}"#
+                if (try mcp.JsonObject.parse(raw)) is .Ok(obj) {
+                    let _ = transition_task(mut st, cur, .Completed { result: obj }, now_ns)
+                }
+            }
+            .ProtocolError => {
+                let err = jsonrpc.RpcError.internal_error("protocol error in task")
+                let _ = transition_task(mut st, cur, .Failed { error: err }, now_ns)
+            }
+            .AwaitInput => {}
+        }
+    }
+}
+
+priv fn create_task_reply(
+    mut st: ServerState,
+    sid: u64,
+    kind: JobKind,
+    delay_ns: u64,
+    move pending_keys: Vec<(str, str)>,
+    now_ns: u64,
+    result_text: str = "computed",
+) {
+    st.next_task_seq += 1
+    let task_id = "task-${st.next_task_seq}"
+    let init_state: mcp.tasks.Task.State = if kind is .AwaitInput {
+        let .Some(obj) = build_input_requests_obj(pending_keys.view_of()) else {
+            let _ = st.server.reply_error(sid, jsonrpc.RpcError.internal_error("inputRequests"))
+            return
+        }
+        .InputRequired { input_requests: obj }
+    } else {
+        .Working
+    }
+    let detailed = mcp.tasks.DetailedTask {
+        task_id: task_id.clone(),
+        state: init_state,
+        status_message: .Some("started"),
+        created_at: TASK_TS_CREATED.clone(),
+        last_updated_at: TASK_TS_CREATED.clone(),
+        ttl_ms: .Some(TASK_TTL_MS),
+        poll_interval_ms: .Some(TASK_POLL_MS),
+    }
+    let base = detailed.to_task()
+    if (try st.tasks.insert(move detailed, now_ns)) is .Err(e) {
+        let _ = st.server.reply_error(sid, jsonrpc.RpcError.internal_error("task insert: $e"))
+        return
+    }
+    st.jobs.insert(task_id, PendingJob {
+        kind,
+        due_ns: now_ns.saturating_add(delay_ns),
+        result_text: result_text.clone(),
+        pending_keys,
+    })
+    match try mcp.tasks.encode_task_created(base) {
+        .Ok((body, rt)) => { let _ = st.server.reply_raw(sid, move body, rt) }
+        .Err(e) => {
+            let _ = st.server.reply_error(sid, jsonrpc.RpcError.internal_error("encode task: $e"))
+        }
+    }
+}
+
+priv fn handle_task_tool(
+    mut st: ServerState,
+    sid: u64,
+    call: mcp.Tool.Call,
+    now_ns: u64,
+) -> bool {
+    let supports_tasks = mcp.tasks.client_supports(call.meta.client_capabilities)
+    if call.name == "greet" {
+        let who = extract_json_str(call.arguments_raw, "name") ?? "World"
+        let _ = st.server.reply_tool(sid, mcp.Tool.Result.text("Hello, $who!"))
+        return true
+    }
+    if call.name == "slow_compute" {
+        if !supports_tasks {
+            let _ = st.server.reply_tool(sid, mcp.Tool.Result.text("computed"))
+            return true
+        }
+        let delay = parse_seconds_ns(call.arguments_raw)
+        create_task_reply(mut st, sid, .CompleteOk, delay, [], now_ns)
+        return true
+    }
+    if call.name == "failing_job" {
+        if !supports_tasks {
+            let _ = st.server.reply_error(sid, mcp.tasks.missing_capability_error())
+            return true
+        }
+        create_task_reply(mut st, sid, .ToolError, 100_000_000u64, [], now_ns)
+        return true
+    }
+    if call.name == "protocol_error_job" {
+        if !supports_tasks {
+            let _ = st.server.reply_error(sid, mcp.tasks.missing_capability_error())
+            return true
+        }
+        create_task_reply(mut st, sid, .ProtocolError, 100_000_000u64, [], now_ns)
+        return true
+    }
+    if call.name == "confirm_delete" {
+        if !supports_tasks {
+            let _ = st.server.reply_error(sid, mcp.tasks.missing_capability_error())
+            return true
+        }
+        let keys: Vec<(str, str)> = [
+            ("confirm", elicit_entry_json("Confirm delete?", "confirmed", "boolean")),
+        ]
+        create_task_reply(mut st, sid, .AwaitInput, 0, move keys, now_ns)
+        return true
+    }
+    if call.name == "multi_input" {
+        if !supports_tasks {
+            let _ = st.server.reply_error(sid, mcp.tasks.missing_capability_error())
+            return true
+        }
+        let keys: Vec<(str, str)> = [
+            ("first", elicit_entry_json("Enter first value", "value", "string")),
+            ("second", elicit_entry_json("Enter second value", "value", "string")),
+        ]
+        create_task_reply(mut st, sid, .AwaitInput, 0, move keys, now_ns)
+        return true
+    }
+    if call.name == "test_tool_with_task" {
+        if !supports_tasks {
+            let _ = st.server.reply_error(sid, mcp.tasks.missing_capability_error())
+            return true
+        }
+        let schema = r#"{"type":"object","properties":{"name":{"type":"string"}}}"#
+        let .Some(cont) = call.input else {
+            reply_elicit_form(mut st.server, sid, "user_name", "Your name?", schema)
+            return true
+        }
+        let .Ok((resps, _)) = try cont.decode() else {
+            let _ = st.server.reply_error(sid, jsonrpc.RpcError.invalid_params("bad input"))
+            return true
+        }
+        let who = match mcp.find_input_response(resps.view_of(), "user_name") {
+            .Some(.Accept { content }) => extract_str_field(content, "name") ?? "world",
+            _ => "world",
+        }
+        create_task_reply(mut st, sid, .CompleteOk, 50_000_000u64, [], now_ns, "Hello, $who!")
+        return true
+    }
+    false
+}
+
+priv fn handle_task_request(
+    mut st: ServerState,
+    sid: u64,
+    req: mcp.RawRequest,
+    now_ns: u64,
+) -> bool {
+    let parsed = match try mcp.tasks.parse_request(req) {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return false,
+        .Err(rpc_err) => {
+            let _ = st.server.reply_error(sid, move rpc_err)
+            return true
+        }
+    }
+    advance_tasks(mut st, now_ns)
+    match parsed {
+        .Get { task_id, .. } => {
+            let .Some(task) = st.tasks.get(task_id, now_ns) else {
+                let _ = st.server.reply_error(sid, mcp.tasks.task_not_found_error())
+                return true
+            }
+            let res = try st.server.with_session(sid) { mut sess, cid =>
+                mcp.tasks.reply_task(mut sess, cid, task)?
+            }
+            if res is .Err(e) {
+                let _ = st.server.reply_error(sid, jsonrpc.RpcError.internal_error("task: $e"))
+            }
+        }
+        .Cancel { task_id, .. } => {
+            let .Some(cur) = st.tasks.get(task_id, now_ns) else {
+                let _ = st.server.reply_error(sid, mcp.tasks.task_not_found_error())
+                return true
+            }
+            let _ = st.jobs.remove(task_id)
+            if !cur.status().is_terminal() {
+                let _ = transition_task(mut st, cur, .Cancelled, now_ns)
+            }
+            let res = try st.server.with_session(sid) { mut sess, cid =>
+                mcp.tasks.reply_ack(mut sess, cid)?
+            }
+            if res is .Err(e) {
+                let _ = st.server.reply_error(sid, jsonrpc.RpcError.internal_error("ack: $e"))
+            }
+        }
+        .Update { params, .. } => {
+            let .Some(cur) = st.tasks.get(params.task_id, now_ns) else {
+                let _ = st.server.reply_error(sid, mcp.tasks.task_not_found_error())
+                return true
+            }
+            if !(cur.state is .InputRequired { .. }) {
+                let err = jsonrpc.RpcError.invalid_params("task is not awaiting input")
+                let _ = st.server.reply_error(sid, move err)
+                return true
+            }
+            let .Ok(doc) = try std.json.Doc.parse(params.input_responses.as_str()) else {
+                let _ = st.server.reply_error(sid, jsonrpc.RpcError.invalid_params("bad JSON"))
+                return true
+            }
+            let remaining: Vec<(str, str)> = []
+            if st.jobs.get_view(params.task_id) is .Some(job) {
+                for i in 0..job.pending_keys.len() {
+                    let (k, v) = job.pending_keys[i]
+                    if doc.root().get(k) is .None {
+                        remaining.push((k.clone(), v.clone()))
+                    }
+                }
+            }
+            if remaining.is_empty() {
+                let _ = st.jobs.remove(params.task_id)
+                let raw = r#"{"content":[{"type":"text","text":"input accepted"}]}"#
+                if (try mcp.JsonObject.parse(raw)) is .Ok(obj) {
+                    let _ = transition_task(mut st, cur, .Completed { result: obj }, now_ns)
+                }
+            } else {
+                if build_input_requests_obj(remaining.view_of()) is .Some(obj) {
+                    let _ = transition_task(
+                        mut st, cur, .InputRequired { input_requests: obj }, now_ns,
+                    )
+                }
+                st.jobs.insert(params.task_id.clone(), PendingJob {
+                    kind: .AwaitInput,
+                    due_ns: 0,
+                    result_text: "input accepted",
+                    pending_keys: remaining,
+                })
+            }
+            let res = try st.server.with_session(sid) { mut sess, cid =>
+                mcp.tasks.reply_ack(mut sess, cid)?
+            }
+            if res is .Err(e) {
+                let _ = st.server.reply_error(sid, jsonrpc.RpcError.internal_error("ack: $e"))
+            }
+        }
+    }
+    true
+}

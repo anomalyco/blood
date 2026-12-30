@@ -1,18 +1,37 @@
-/// ELF modeling (`PT_TLS`, CPUID latches, PLT stubs, abort traps) and aligned leak context.
+/// ELF modeling (`PT_TLS`, CPUID latches, PLT/GOT stubs, abort traps) and aligned leak context.
 namespace blood_binsec;
 
 priv const FS_BASE: u64 = 536870912u64
 /// Scratch buffers in `scripts/*.ini` occupy `0x10000000..0x10030000`; keep TLS above `0x11000000`.
 priv const TLS_MIN_ADDR: u64 = 285212672u64
 priv const MIN_TLS_ZERO_SPAN: u64 = 8192u64
+/// Synthetic target window for undefined `.rela.dyn` `R_X86_64_GLOB_DAT` GOT slots, disjoint from
+/// `PT_LOAD` segments (checked below), scratch buffers, TLS (`<= 0x20000000`), and BINSEC's
+/// concrete stack pointer (`0x7fff000000000000`).
+priv const GOT_SENTINEL_BASE: u64 = 0x30000000u64
+priv const GOT_SENTINEL_STRIDE: u64 = 16u64
+priv const GOT_SENTINEL_LIMIT: u64 = 0x31000000u64
 pub const U64_MAX: u64 = 18446744073709551615u64
 
-pub struct ElfInputs {
-    pub phdrs: str,
-    pub shdrs: str,
-    pub nm: str,
-    pub nms: str,
-    pub plt: str,
+priv struct ElfInputs {
+    priv phdrs: str,
+    priv shdrs: str,
+    priv nm: str,
+    priv nms: str,
+    priv plt: str,
+    priv relocs: str,
+}
+
+priv struct GlobDatEntry {
+    priv slot: u64,
+    priv sym_val: u64,
+    priv sym: str,
+}
+
+priv struct MemStubAddrs {
+    priv memcpy: str,
+    priv memset: str,
+    priv memmove: str,
 }
 
 priv fn has_elf_section(shdrs: str, want: str) -> bool {
@@ -213,8 +232,191 @@ priv fn push_memmove_stub(mut out: str, addr: str) {
     out.push("end\n")
 }
 
+priv fn strip_sym_version(name: str) -> str {
+    let at = std.text.find(name, "@") ?? return name.clone()
+    name[0..at].clone()
+}
+
+/// Parses `R_X86_64_GLOB_DAT` records from the `.rela.dyn` section of `readelf -rW` output.
+priv fn parse_rela_dyn_glob_dat(
+    relocs: str,
+    expect_section: bool,
+    bin_label: str,
+) -> Vec<GlobDatEntry> fails { DriverError } {
+    let in_rela_dyn = false
+    let saw_rela_dyn = false
+    let entries: Vec<GlobDatEntry> = []
+    for raw in std.text.lines(relocs) {
+        let line = trim_ascii(raw)
+        if line.starts_with("Relocation section ") {
+            if line.starts_with("Relocation section '.rela.dyn' ") {
+                if saw_rela_dyn {
+                    fail .Runtime {
+                        message: "duplicate .rela.dyn section in readelf -rW for $bin_label",
+                    }
+                }
+                saw_rela_dyn = true
+                in_rela_dyn = true
+            } else {
+                in_rela_dyn = false
+            }
+            continue
+        }
+        if !in_rela_dyn { continue }
+        if line.len() == 0 {
+            in_rela_dyn = false
+            continue
+        }
+        let cols = split_ws(line)
+        let is_glob_dat = if cols.len() >= 3 {
+            cols[2] == "R_X86_64_GLOB_DAT"
+        } else {
+            line.contains("R_X86_64_GLOB_DAT")
+        }
+        if !is_glob_dat { continue }
+        if cols.len() != 7 || !is_lower_hex(cols[0]) || !is_lower_hex(cols[1])
+            || !is_lower_hex(cols[3]) || (cols[5] != "+" && cols[5] != "-")
+            || !is_lower_hex(cols[6])
+        {
+            fail .Runtime { message: "malformed R_X86_64_GLOB_DAT record in $bin_label: $line" }
+        }
+        let addend = parse_hex_u64(cols[6]) ?? fail .Runtime {
+            message: "invalid R_X86_64_GLOB_DAT addend in $bin_label: $line",
+        }
+        if addend != 0 {
+            fail .Runtime {
+                message: "unsupported nonzero R_X86_64_GLOB_DAT addend in $bin_label: $line",
+            }
+        }
+        let slot = parse_hex_u64(cols[0]) ?? fail .Runtime {
+            message: "invalid R_X86_64_GLOB_DAT offset in $bin_label: $line",
+        }
+        let sym_val = parse_hex_u64(cols[3]) ?? fail .Runtime {
+            message: "invalid R_X86_64_GLOB_DAT symbol value in $bin_label: $line",
+        }
+        let sym = strip_sym_version(cols[4])
+        if sym.len() == 0 {
+            fail .Runtime { message: "empty R_X86_64_GLOB_DAT symbol name in $bin_label: $line" }
+        }
+        entries.push(GlobDatEntry { slot, sym_val, sym })
+    }
+    if expect_section && !saw_rela_dyn {
+        fail .Runtime { message: "missing .rela.dyn section in readelf -rW for $bin_label" }
+    }
+    entries
+}
+
+priv fn check_got_sentinel_window(phdrs: str, bin_label: str) fails { DriverError } {
+    for raw in std.text.lines(phdrs) {
+        let cols = split_ws(raw)
+        if cols.len() == 0 || cols[0] != "LOAD" { continue }
+        if cols.len() < 6 {
+            fail .Runtime { message: "malformed LOAD program header in $bin_label: $raw" }
+        }
+        let vaddr = parse_c_uint(cols[2]) ?? fail .Runtime {
+            message: "invalid LOAD vaddr in $bin_label: ${cols[2]}",
+        }
+        let memsz = parse_c_uint(cols[5]) ?? fail .Runtime {
+            message: "invalid LOAD memsz in $bin_label: ${cols[5]}",
+        }
+        if memsz == 0 { continue }
+        if U64_MAX - vaddr < memsz - 1 {
+            fail .Runtime { message: "LOAD segment overflow in $bin_label: ${cols[2]}" }
+        }
+        let last = vaddr + (memsz - 1)
+        if vaddr < GOT_SENTINEL_LIMIT && last >= GOT_SENTINEL_BASE {
+            fail .Runtime { message: "LOAD segment overlaps GOT sentinel window in $bin_label" }
+        }
+    }
+}
+
+priv fn alloc_got_sentinel(mut next_sentinel: u64, bin_label: str) -> u64 fails { DriverError } {
+    if next_sentinel >= GOT_SENTINEL_LIMIT
+        || GOT_SENTINEL_LIMIT - next_sentinel < GOT_SENTINEL_STRIDE
+    {
+        fail .Runtime { message: "exhausted GOT sentinel window in $bin_label" }
+    }
+    let addr = next_sentinel
+    next_sentinel += GOT_SENTINEL_STRIDE
+    addr
+}
+
+priv fn resolve_mem_stub_addr(
+    mut stub_addr: str,
+    mut next_sentinel: u64,
+    sym: str,
+    bin_label: str,
+) -> u64 fails { DriverError } {
+    if stub_addr.len() > 0 {
+        return parse_hex_u64(stub_addr) ?? fail .Runtime {
+            message: "invalid PLT address for $sym: $stub_addr",
+        }
+    }
+    let sentinel = alloc_got_sentinel(mut next_sentinel, bin_label)?
+    stub_addr = format_hex_u64(sentinel, 16)
+    sentinel
+}
+
+/// Initializes `.rela.dyn` `R_X86_64_GLOB_DAT` GOT slots so GOT-indirect (`nonlazybind`) calls
+/// either hit the `memcpy`/`memset`/`memmove` byte-loop stub, resolve to their in-binary PIE
+/// address (nonzero symbol value), or land on a distinct `abort at` sentinel.
+priv fn emit_glob_dat_got(
+    inp: ElfInputs,
+    bin_label: str,
+    mut stubs: MemStubAddrs,
+    mut aborts: Vec<u64>,
+    mut out: str,
+) fails { DriverError } {
+    let expect_rela_dyn = has_elf_section(inp.shdrs, ".rela.dyn")
+    let entries = parse_rela_dyn_glob_dat(inp.relocs, expect_rela_dyn, bin_label)?
+    if entries.len() == 0 { return }
+
+    let seen_slots: Vec<u64> = Vec.with_capacity(entries.len())
+    let next_sentinel = GOT_SENTINEL_BASE
+    for entry in entries {
+        let slot_hex = format_hex_u64(entry.slot, 16)
+        if entry.slot % 8 != 0 || U64_MAX - entry.slot < 7 {
+            fail .Runtime { message: "invalid R_X86_64_GLOB_DAT slot in $bin_label: 0x$slot_hex" }
+        }
+        if entry.slot < GOT_SENTINEL_LIMIT && entry.slot + 7 >= GOT_SENTINEL_BASE {
+            fail .Runtime {
+                message: "R_X86_64_GLOB_DAT slot overlaps GOT sentinel window in $bin_label",
+            }
+        }
+        seen_slots.push(entry.slot)
+        let target = if entry.sym_val != 0 {
+            if is_abort_blood_sym(entry.sym) {
+                aborts.push(entry.sym_val)
+            }
+            entry.sym_val
+        } else if entry.sym == "memcpy" {
+            resolve_mem_stub_addr(mut stubs.memcpy, mut next_sentinel, entry.sym, bin_label)?
+        } else if entry.sym == "memset" {
+            resolve_mem_stub_addr(mut stubs.memset, mut next_sentinel, entry.sym, bin_label)?
+        } else if entry.sym == "memmove" {
+            resolve_mem_stub_addr(mut stubs.memmove, mut next_sentinel, entry.sym, bin_label)?
+        } else {
+            let sentinel = alloc_got_sentinel(mut next_sentinel, bin_label)?
+            aborts.push(sentinel)
+            sentinel
+        }
+        out.push("@[0x$slot_hex, 8] := 0x${format_hex_u64(target, 16)}\n")
+    }
+
+    seen_slots.sort_u64()
+    for i in 1u64..seen_slots.len() {
+        if seen_slots[i] == seen_slots[i - 1] {
+            let dup = format_hex_u64(seen_slots[i], 16)
+            fail .Runtime { message: "duplicate R_X86_64_GLOB_DAT slot in $bin_label: 0x$dup" }
+        }
+    }
+    if next_sentinel > GOT_SENTINEL_BASE {
+        check_got_sentinel_window(inp.phdrs, bin_label)?
+    }
+}
+
 /// Pure generator for `env.ini` from `readelf`, `nm`, and `objdump` outputs.
-pub fn build_env_ini(inp: ElfInputs, bin_label: str) -> str fails { DriverError } {
+priv fn build_env_ini(inp: ElfInputs, bin_label: str) -> str fails { DriverError } {
     if has_forbidden_plt_section(inp.shdrs) {
         fail .Runtime { message: "unsupported ELF PLT section (.plt.sec or .plt.got) in $bin_label" }
     }
@@ -320,27 +522,29 @@ pub fn build_env_ini(inp: ElfInputs, bin_label: str) -> str fails { DriverError 
         fail .Runtime { message: "no __blood_trap_* handlers found in $bin_label" }
     }
 
-    let memcpy_addr = ""
-    let memset_addr = ""
-    let memmove_addr = ""
+    let stubs = MemStubAddrs { memcpy: "", memset: "", memmove: "" }
     for line in std.text.lines(inp.plt) {
         if parse_plt_header(line) is .Some((addr, sym)) {
             if sym == "memcpy" {
-                if memcpy_addr.len() == 0 { memcpy_addr = addr }
+                if stubs.memcpy.len() == 0 { stubs.memcpy = addr }
             } else if sym == "memset" {
-                if memset_addr.len() == 0 { memset_addr = addr }
+                if stubs.memset.len() == 0 { stubs.memset = addr }
             } else if sym == "memmove" {
-                if memmove_addr.len() == 0 { memmove_addr = addr }
+                if stubs.memmove.len() == 0 { stubs.memmove = addr }
             } else {
-                let v = parse_hex_u64(addr) ?? fail .Runtime { message: "invalid PLT address for $sym: $addr" }
+                let v = parse_hex_u64(addr) ?? fail .Runtime {
+                    message: "invalid PLT address for $sym: $addr",
+                }
                 aborts.push(v)
             }
         }
     }
 
-    if memcpy_addr.len() > 0 { push_memcpy_stub(mut out, memcpy_addr) }
-    if memset_addr.len() > 0 { push_memset_stub(mut out, memset_addr) }
-    if memmove_addr.len() > 0 { push_memmove_stub(mut out, memmove_addr) }
+    emit_glob_dat_got(inp, bin_label, mut stubs, mut aborts, mut out)?
+
+    if stubs.memcpy.len() > 0 { push_memcpy_stub(mut out, stubs.memcpy) }
+    if stubs.memset.len() > 0 { push_memset_stub(mut out, stubs.memset) }
+    if stubs.memmove.len() > 0 { push_memmove_stub(mut out, stubs.memmove) }
 
     aborts.sort_u64()
     aborts.dedup()
@@ -368,8 +572,22 @@ pub fn generate_env_ini(bin_path: str, ini_dir: str) -> (str, str)
     require_exit_zero(nm, "nm -n")?
     let nms = run_capture(env_command("nm", [], ["-nS", "--", bin_path.clone()]), "nm -nS")?
     require_exit_zero(nms, "nm -nS")?
-    let plt = run_capture(env_command("objdump", [], ["-d", "-j", ".plt", "--", bin_path.clone()]), "objdump -d -j .plt")?
-    require_exit_zero(plt, "objdump -d -j .plt")?
+    let plt_text = if has_elf_section(shdrs.stdout, ".plt") {
+        let cmd = env_command("objdump", [], ["-d", "-j", ".plt", "--", bin_path.clone()])
+        let plt = run_capture(cmd, "objdump -d -j .plt")?
+        require_exit_zero(plt, "objdump -d -j .plt")?
+        plt.stdout
+    } else {
+        ""
+    }
+    let relocs_text = if has_elf_section(shdrs.stdout, ".rela.dyn") {
+        let cmd = env_command("readelf", [], ["-rW", "--", bin_path.clone()])
+        let relocs = run_capture(cmd, "readelf -rW")?
+        require_exit_zero(relocs, "readelf -rW")?
+        relocs.stdout
+    } else {
+        ""
+    }
 
     let nm_text = nm.stdout.clone()
     let env_text = build_env_ini(
@@ -378,7 +596,8 @@ pub fn generate_env_ini(bin_path: str, ini_dir: str) -> (str, str)
             shdrs: shdrs.stdout,
             nm: nm.stdout,
             nms: nms.stdout,
-            plt: plt.stdout,
+            plt: plt_text,
+            relocs: relocs_text,
         },
         bin_path,
     )?

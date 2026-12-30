@@ -1,0 +1,1141 @@
+/// Pure, sans-I/O, dual-era MCP client state machine (`2024-11-05`..`2025-11-25` and `2026-07-28`).
+namespace mcp.client
+
+priv const MODERN_VERSION: str = "2026-07-28"
+priv const LEGACY_OFFER_VERSION: str = "2025-11-25"
+
+priv const ACCEPTED_LEGACY_VERSIONS: [str; 4] = [
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+]
+
+priv fn is_accepted_legacy_version(v: str) -> bool {
+    for i in 0..ACCEPTED_LEGACY_VERSIONS.len() {
+        if ACCEPTED_LEGACY_VERSIONS[i] == v {
+            return true
+        }
+    }
+    false
+}
+
+/// Configuration for `Client.new`.
+@derive(Eq, Show)
+pub struct Client.Config {
+    pub client: mcp.Implementation
+    pub mode: ProtocolMode = .Auto
+    /// Optional cached era hint to skip the `Auto` `server/discover` probe.
+    pub prior: Option<Prior> = .None
+    /// Default client capabilities object sent in `initialize` and `2026-07-28`
+    /// `_meta["io.modelcontextprotocol/clientCapabilities"]` (`{}` when `.None`).
+    pub capabilities: Option<mcp.JsonObject> = .None
+    /// Whether to attach `_meta["io.modelcontextprotocol/clientInfo"]` on `2026-07-28` requests.
+    pub send_client_info: bool = true
+    /// Maximum accepted inbound JSON-RPC message size in bytes (default 16 MiB).
+    pub max_message_bytes: u64 = 16_777_216
+    /// Maximum concurrent in-flight requests tracked by `Client` (default 64).
+    pub max_in_flight: u64 = 64
+    /// Maximum queued outbound frames before automatic replies to handshake-era server-initiated
+    /// requests are dropped (default 256). Drain `take_outbound()` after `feed()`.
+    pub max_outbound_messages: u64 = 256
+}
+
+/// Creates a `Client.Config` with default limits and `ProtocolMode.Auto`.
+pub fn Client.Config.new(move name: str, move version: str) -> Client.Config {
+    Client.Config { client: mcp.Implementation { name, version } }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PendingKind {
+    Probe
+    Initialize
+    Discover
+    ListTools
+    CallTool
+    ListResources
+    ListTemplates
+    ReadResource
+    ListPrompts
+    GetPrompt
+    Raw
+}
+
+priv struct PendingRequest {
+    priv kind: PendingKind
+    priv sent: bool
+    priv progress_token: Option<mcp.Progress.Token>
+}
+
+/// Pure, sans-I/O, dual-era MCP client.
+///
+/// Tracks pending requests with monotonic `i64` IDs starting at `1`, yields `Event` values in
+/// strict receive order (one JSON-RPC message per `feed` call; batches are rejected), and performs
+/// no I/O, timers, hidden retries, hidden caching, or hidden `tools/list` calls.
+pub struct Client {
+    priv config: Client.Config
+    priv phase: Phase
+    priv close_stderr_tail: Option<str>
+    priv server_info: Option<mcp.Implementation>
+    priv server_capabilities: Option<mcp.JsonObject>
+    priv instructions: Option<str>
+    priv next_id: i64
+    priv pending: std.BTreeMap<i64, PendingRequest>
+    priv outbound: Vec<Outbound>
+}
+
+/// Validates `config` and constructs a new `Client`.
+///
+/// In `ProtocolMode.Modern` (or when `config.prior` is `.Some(.Modern { .. })` in `.Auto`), the
+/// client starts directly in `Phase.Ready` for `2026-07-28`. Otherwise call `Client.start` to queue
+/// the initial `server/discover` probe or `initialize` request.
+pub fn Client.new(move config: Client.Config) -> Client fails { Error } {
+    if config.client.name.is_empty() {
+        fail invalid_config("client name must not be empty")
+    }
+    if config.client.version.is_empty() {
+        fail invalid_config("client version must not be empty")
+    }
+    if config.max_message_bytes == 0 {
+        fail invalid_config("max_message_bytes must be greater than 0")
+    }
+    if config.max_message_bytes > jsonrpc.MAX_SAFE_PAYLOAD_BYTES {
+        fail invalid_config("max_message_bytes exceeds jsonrpc.MAX_SAFE_PAYLOAD_BYTES")
+    }
+    if config.max_in_flight == 0 {
+        fail invalid_config("max_in_flight must be greater than 0")
+    }
+    if config.max_outbound_messages == 0 {
+        fail invalid_config("max_outbound_messages must be greater than 0")
+    }
+    let phase: Phase = .Idle
+    let server_info: Option<mcp.Implementation> = .None
+    let server_capabilities: Option<mcp.JsonObject> = .None
+    let instructions: Option<str> = .None
+    if config.mode is .Modern {
+        phase = .Ready { version: MODERN_VERSION.clone(), era: .Modern }
+        if config.prior is .Some(.Modern { discover: .Some(d) }) {
+            server_info = d.server_info.clone()
+            server_capabilities = .Some(d.capabilities.clone())
+            instructions = d.instructions.clone()
+        }
+    } else if config.mode is .Auto {
+        if config.prior is .Some(.Modern { discover }) {
+            phase = .Ready { version: MODERN_VERSION.clone(), era: .Modern }
+            if discover is .Some(d) {
+                server_info = d.server_info.clone()
+                server_capabilities = .Some(d.capabilities.clone())
+                instructions = d.instructions.clone()
+            }
+        }
+    }
+    Client {
+        config,
+        phase,
+        close_stderr_tail: .None,
+        server_info,
+        server_capabilities,
+        instructions,
+        next_id: 1,
+        pending: std.BTreeMap.new(),
+        outbound: [],
+    }
+}
+
+/// Starts protocol negotiation when in `Phase.Idle`.
+///
+/// Returns `.Some(call_id)` when a `server/discover` probe (`.Auto` without a legacy `prior`) or
+/// `initialize` request (`.Legacy` or `.Auto` with `Prior.Legacy`) was queued, or `.None` when
+/// already ready (such as `.Modern`).
+pub fn Client.start(mut c: Client) -> Option<CallId> fails { Error } {
+    match c.phase {
+        .Idle => {}
+        .Ready => return .None,
+        .Probing { call } | .Initializing { call } => return .Some(call),
+        .Closed { reason } => {
+            fail Error {
+                kind: .Closed { stderr_tail: c.close_stderr_tail.clone() },
+                execution: .NotStarted,
+                message: "client is closed: $reason",
+            }
+        }
+    }
+    let use_legacy = match c.config.mode {
+        .Legacy => true,
+        .Auto => c.config.prior is .Some(.Legacy),
+        .Modern => false,
+    }
+    if use_legacy {
+        let id = queue_initialize(mut c)?
+        return .Some(id)
+    }
+    let id = queue_request_with_era(
+        mut c,
+        .Probe,
+        "server/discover",
+        .None,
+        .None,
+        RequestOptions {},
+        .Modern,
+        MODERN_VERSION,
+    )?
+    c.phase = .Probing { call: id }
+    .Some(id)
+}
+
+/// Handles a timeout of an in-flight `Auto` `server/discover` probe by falling back to legacy
+/// `initialize`.
+///
+/// On stdio, callers invoke this on the same `Client`; any late reply to the old probe ID is
+/// ignored because IDs are strictly monotonic and never reused. On HTTP, callers should decide
+/// whether to retry legacy on a fresh transport and must never cache silence as `Prior.Legacy`.
+/// Returns `.Some(init_call_id)` if a probe was active and `initialize` was queued, else `.None`.
+pub fn Client.probe_timed_out(mut c: Client) -> Option<CallId> fails { Error } {
+    let .Probing { call } = c.phase else { return .None }
+    let _ = c.pending.remove(call.raw)
+    drop_unsent_outbound(mut c, call)
+    c.phase = .Idle
+    let init_id = queue_initialize(mut c)?
+    .Some(init_id)
+}
+
+/// Borrows the current lifecycle `Phase`.
+pub fn Client.phase(c: Client) -> view Phase from { c } {
+    c.phase
+}
+
+/// Returns the negotiated wire protocol version string when ready, or `.None` otherwise.
+pub fn Client.protocol_version(c: Client) -> Option<str> {
+    match c.phase {
+        .Ready { version, .. } => .Some(version.clone()),
+        .Idle | .Probing | .Initializing | .Closed => .None,
+    }
+}
+
+/// Returns the active lifecycle era when ready, or `.None` otherwise.
+pub fn Client.era(c: Client) -> Option<mcp.Version.Era> {
+    match c.phase {
+        .Ready { era, .. } => .Some(era),
+        .Idle | .Probing | .Initializing | .Closed => .None,
+    }
+}
+
+/// Returns the server's `Implementation` metadata when known.
+pub fn Client.server_info(c: Client) -> Option<mcp.Implementation> {
+    c.server_info.clone()
+}
+
+/// Returns the server's advertised `capabilities` JSON object when known.
+///
+/// `Client` never blocks requests for unadvertised capabilities; callers may inspect this directly.
+pub fn Client.capabilities(c: Client) -> Option<mcp.JsonObject> {
+    c.server_capabilities.clone()
+}
+
+/// Returns the server's optional `instructions` string when known.
+pub fn Client.instructions(c: Client) -> Option<str> {
+    c.instructions.clone()
+}
+
+/// Returns the configured maximum inbound message size in bytes.
+pub fn Client.max_message_bytes(c: Client) -> u64 {
+    c.config.max_message_bytes
+}
+
+/// Returns the number of currently pending in-flight requests.
+pub fn Client.in_flight_len(c: Client) -> u64 {
+    c.pending.len()
+}
+
+/// Reports whether any encoded outbound messages are waiting to be drained.
+pub fn Client.has_outbound(c: Client) -> bool {
+    !c.outbound.is_empty()
+}
+
+/// Drains all queued outbound messages in FIFO order.
+///
+/// Every pending request whose frame is drained here is marked as sent so a subsequent `close`
+/// reports `Execution.MayHaveRun` rather than `Execution.NotStarted`.
+pub fn Client.take_outbound(mut c: Client) -> Vec<Outbound> {
+    let out: Vec<Outbound> = []
+    std.mem.swap(mut c.outbound, mut out)
+    for i in 0..out.len() {
+        if out[i].context.call is .Some(call) {
+            mark_sent(mut c, call.raw)
+        }
+    }
+    out
+}
+
+priv fn mark_sent(mut c: Client, id: i64) {
+    if c.pending.remove(id) is .Some(req) {
+        c.pending.insert(id, PendingRequest {
+            kind: req.kind,
+            sent: true,
+            progress_token: req.progress_token,
+        })
+    }
+}
+
+priv fn drop_unsent_outbound(mut c: Client, call: CallId) {
+    c.outbound.retain(|item| item.context.call != .Some(call))
+}
+
+/// Queues a custom JSON-RPC request and returns its `CallId` synchronously before sending.
+pub fn Client.request(
+    mut c: Client,
+    method: str,
+    params: Option<mcp.JsonObject> = .None,
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    if method.is_empty() {
+        fail invalid_config("request method must not be empty")
+    }
+    queue_ready_request(mut c, .Raw, method, params, .None, move options)?
+}
+
+/// Queues a `server/discover` request (`2026-07-28`) and returns its `CallId`.
+pub fn Client.discover(
+    mut c: Client,
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    queue_ready_request(mut c, .Discover, "server/discover", .None, .None, move options)?
+}
+
+/// Queues one `tools/list` page request and returns its `CallId`.
+pub fn Client.list_tools_page(
+    mut c: Client,
+    cursor: Option<str> = .None,
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    let params = cursor_params(cursor)?
+    queue_ready_request(mut c, .ListTools, "tools/list", params, .None, move options)?
+}
+
+/// Queues a `tools/call` request, forwarding `arguments` verbatim without client-side JSON Schema
+/// validation or coercion, and returns its `CallId`.
+pub fn Client.call_tool(
+    mut c: Client,
+    name: str,
+    arguments: Option<mcp.JsonObject> = .None,
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(name.len() + 32)
+    body.push_str("{\"name\":")
+    std.json.push_str(mut body, name)
+    if arguments is .Some(args) {
+        body.push_str(",\"arguments\":")
+        body.push_bytes(args.as_bytes())
+    }
+    body.push_byte('}')
+    let params = parse_internal_object(body.into_str_lossy())?
+    queue_ready_request(
+        mut c,
+        .CallTool,
+        "tools/call",
+        .Some(params),
+        .Some(name.clone()),
+        move options,
+    )?
+}
+
+/// Queues one `resources/list` page request and returns its `CallId`.
+pub fn Client.list_resources_page(
+    mut c: Client,
+    cursor: Option<str> = .None,
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    let params = cursor_params(cursor)?
+    queue_ready_request(mut c, .ListResources, "resources/list", params, .None, move options)?
+}
+
+/// Queues one `resources/templates/list` page request and returns its `CallId`.
+pub fn Client.list_resource_templates_page(
+    mut c: Client,
+    cursor: Option<str> = .None,
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    let params = cursor_params(cursor)?
+    queue_ready_request(
+        mut c,
+        .ListTemplates,
+        "resources/templates/list",
+        params,
+        .None,
+        move options,
+    )?
+}
+
+/// Queues a `resources/read` request and returns its `CallId`.
+pub fn Client.read_resource(
+    mut c: Client,
+    uri: str,
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(uri.len() + 12)
+    body.push_str("{\"uri\":")
+    std.json.push_str(mut body, uri)
+    body.push_byte('}')
+    let params = parse_internal_object(body.into_str_lossy())?
+    queue_ready_request(
+        mut c,
+        .ReadResource,
+        "resources/read",
+        .Some(params),
+        .Some(uri.clone()),
+        move options,
+    )?
+}
+
+/// Queues one `prompts/list` page request and returns its `CallId`.
+pub fn Client.list_prompts_page(
+    mut c: Client,
+    cursor: Option<str> = .None,
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    let params = cursor_params(cursor)?
+    queue_ready_request(mut c, .ListPrompts, "prompts/list", params, .None, move options)?
+}
+
+/// Queues a `prompts/get` request and returns its `CallId`.
+pub fn Client.get_prompt(
+    mut c: Client,
+    name: str,
+    arguments: [(str, str)] = [],
+    move options: RequestOptions = RequestOptions {},
+) -> CallId fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(name.len() + 32)
+    body.push_str("{\"name\":")
+    std.json.push_str(mut body, name)
+    if !arguments.is_empty() {
+        body.push_str(",\"arguments\":{")
+        for i in 0..arguments.len() {
+            if i > 0 { body.push_byte(',') }
+            let (k, v) = arguments[i]
+            std.json.push_str(mut body, k)
+            body.push_byte(':')
+            std.json.push_str(mut body, v)
+        }
+        body.push_byte('}')
+    }
+    body.push_byte('}')
+    let params = parse_internal_object(body.into_str_lossy())?
+    queue_ready_request(
+        mut c,
+        .GetPrompt,
+        "prompts/get",
+        .Some(params),
+        .Some(name.clone()),
+        move options,
+    )?
+}
+
+priv fn clear_handshake_phase(mut c: Client, id: CallId) {
+    if c.phase is .Probing { call } && call == id {
+        c.phase = .Idle
+    } else if c.phase is .Initializing { call } && call == id {
+        c.phase = .Idle
+    }
+}
+
+/// Cancels a pending request.
+///
+/// Removes `id` from the pending table and resets `Phase` to `.Idle` if `id` was the active probe
+/// or `initialize` request. Drops an unsent frame without sending `notifications/cancelled`, and
+/// never sends `notifications/cancelled` for `initialize` (per the MCP spec). Returns `true` if
+/// `id` was pending.
+pub fn Client.cancel(mut c: Client, id: CallId, reason: Option<str> = .None) -> bool {
+    let .Some(req) = c.pending.remove(id.raw) else { return false }
+    clear_handshake_phase(mut c, id)
+    if !req.sent {
+        drop_unsent_outbound(mut c, id)
+        return true
+    }
+    // MCP forbids sending notifications/cancelled for the initialize request.
+    if req.kind is .Initialize {
+        return true
+    }
+    let body = std.bytes.Bytes.with_capacity(48)
+    body.push_str("{\"requestId\":")
+    body.push_i64(id.raw)
+    if reason is .Some(r) {
+        body.push_str(",\"reason\":")
+        std.json.push_str(mut body, r)
+    }
+    body.push_byte('}')
+    let frame = std.bytes.Bytes.new()
+    let ok = try jsonrpc.encode_notification_raw_into(
+        "notifications/cancelled",
+        .Some(body.into_str_lossy()),
+        mut frame,
+    )
+    if ok is .Ok {
+        c.outbound.push(Outbound {
+            bytes: frame.into_vec(),
+            context: SendContext {
+                call: .Some(id),
+                method: .Some("notifications/cancelled"),
+                protocol_version: c.protocol_version(),
+            },
+        })
+    }
+    true
+}
+
+/// Immediately fails a pending call with `err`, returning `Event.Failed` if `id` was pending.
+pub fn Client.fail_call(mut c: Client, id: CallId, move err: Error) -> Option<Event> {
+    let .Some(_) = c.pending.remove(id.raw) else { return .None }
+    drop_unsent_outbound(mut c, id)
+    clear_handshake_phase(mut c, id)
+    .Some(.Failed { call: id, error: err })
+}
+
+/// Immediately fails a pending call with `Error.Kind.ReplyLost` when its HTTP or SSE response
+/// stream ends before delivering a JSON-RPC reply. Sets `Execution.MayHaveRun` if the request was
+/// already drained via `take_outbound`, or `Execution.NotStarted` if it was still unsent.
+pub fn Client.stream_ended(mut c: Client, id: CallId) -> Option<Event> {
+    let execution: Execution = match c.pending.get_view(id.raw) {
+        .Some(req) => if req.sent { .MayHaveRun } else { .NotStarted },
+        .None => return .None,
+    }
+    c.fail_call(id, Error {
+        kind: .ReplyLost,
+        execution,
+        message: "response stream ended without a reply",
+    })
+}
+
+/// Closes the client and fails every pending call once in ascending `CallId` order.
+///
+/// Calls already drained via `take_outbound` are marked `Execution.MayHaveRun`; unsent calls still
+/// in the outbound queue are dropped and marked `Execution.NotStarted`. Calling `close` again
+/// returns an empty `Vec`.
+pub fn Client.close(
+    mut c: Client,
+    reason: str,
+    stderr_tail: Option<str> = .None,
+) -> Vec<Event> {
+    if c.phase is .Closed {
+        return []
+    }
+    c.outbound.clear()
+    let events: Vec<Event> = []
+    loop {
+        let .Some((raw_id, req)) = c.pending.pop_first() else { break }
+        let execution: Execution = if req.sent { .MayHaveRun } else { .NotStarted }
+        events.push(.Failed {
+            call: CallId { raw: raw_id },
+            error: Error {
+                kind: .Closed { stderr_tail: stderr_tail.clone() },
+                execution,
+                message: reason.clone(),
+            },
+        })
+    }
+    c.close_stderr_tail = stderr_tail.clone()
+    c.phase = .Closed { reason: reason.clone() }
+    events
+}
+
+/// Feeds one inbound JSON-RPC message (without framing newline) and returns at most one `Event`.
+///
+/// Callers pass messages in exact arrival order; a `notifications/progress` arriving immediately
+/// before a response in the same read batch is always yielded before the response settles.
+/// JSON-RPC batches are rejected with `Event.InvalidMessage`. Returns `.None` once closed. Callers
+/// should drain `take_outbound()` after `feed()` so handshake-era replies to server-initiated
+/// requests are flushed.
+pub fn Client.feed(mut c: Client, message: [u8]) -> Option<Event> {
+    if c.phase is .Closed {
+        return .None
+    }
+    if message.len() > c.config.max_message_bytes {
+        return .Some(.InvalidMessage {
+            error: limit_exceeded(
+                "inbound message (${message.len()} bytes) exceeds max_message_bytes",
+            ),
+        })
+    }
+    let opts = jsonrpc.Options {
+        max_payload_bytes: c.config.max_message_bytes,
+        max_batch_len: 1,
+    }
+    let msg = jsonrpc.parse_message_bytes_with(message, opts) catch {
+        err => {
+            let kind: Error.Kind = if err.kind is .PayloadTooLarge {
+                .LimitExceeded
+            } else {
+                .InvalidMessage
+            }
+            return .Some(.InvalidMessage {
+                error: Error { kind, execution: .NotStarted, message: err.message },
+            })
+        }
+    }
+    match msg {
+        .Response { response } => handle_response(mut c, move response),
+        .Notification { notification } => handle_notification(c, move notification),
+        .Request { request } => {
+            handle_server_request(mut c, move request)
+            .None
+        }
+    }
+}
+
+priv fn handle_server_request(mut c: Client, move req: jsonrpc.Request) {
+    // Only handshake-era sessions accept server-initiated requests; MCP 2026-07-28 drops them.
+    let allow_reply = match c.phase {
+        .Initializing => true,
+        .Ready { era, .. } => era is .Handshake,
+        .Idle | .Probing | .Closed => false,
+    }
+    if !allow_reply || req.id.is_null() {
+        return
+    }
+    if c.outbound.len() >= c.config.max_outbound_messages {
+        return
+    }
+    let frame = std.bytes.Bytes.new()
+    if req.method == "ping" {
+        let ok = try jsonrpc.encode_result_raw_into(req.id, "{}", mut frame)
+        if ok is .Err { return }
+    } else {
+        // Fixed message avoids echoing an arbitrarily large untrusted method name.
+        jsonrpc.encode_error_into(req.id, jsonrpc.RpcError.method_not_found(), mut frame)
+    }
+    c.outbound.push(Outbound {
+        bytes: frame.into_vec(),
+        context: SendContext { protocol_version: c.protocol_version() },
+    })
+}
+
+priv fn find_call_by_progress_token(c: Client, token: mcp.Progress.Token) -> Option<CallId> {
+    let found: Option<CallId> = .None
+    let keys = c.pending.keys_cloned()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if c.pending.get_view(k) is .Some(req) {
+            if req.progress_token is .Some(t) && t == token {
+                found = .Some(CallId { raw: k })
+                break
+            }
+        }
+    }
+    found
+}
+
+priv fn handle_notification(c: Client, move note: jsonrpc.Notification) -> Option<Event> {
+    if note.method == "notifications/progress" {
+        let .Some((token, progress)) = decode_progress(note.params) else {
+            return .Some(.InvalidMessage {
+                error: invalid_message("malformed notifications/progress params", .NotStarted),
+            })
+        }
+        let call = find_call_by_progress_token(c, token)
+        return .Some(.Progress { call, token, progress })
+    }
+    if note.method == "notifications/tools/list_changed" {
+        return .Some(.ListChanged { kind: .Tools })
+    }
+    if note.method == "notifications/resources/list_changed" {
+        return .Some(.ListChanged { kind: .Resources })
+    }
+    if note.method == "notifications/prompts/list_changed" {
+        return .Some(.ListChanged { kind: .Prompts })
+    }
+    let params: Option<mcp.JsonValue> = match note.params {
+        .Some(raw) => match try mcp.JsonValue.parse(raw) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    .Some(.Notification { method: note.method, params })
+}
+
+priv fn handle_response(mut c: Client, move resp: jsonrpc.Response) -> Option<Event> {
+    let .Some(raw_id) = resp.id.as_i64() else { return .None }
+    let is_sent = match c.pending.get_view(raw_id) {
+        .Some(pending) => pending.sent,
+        .None => return .None,
+    }
+    if !is_sent { return .None }
+    let .Some(req) = c.pending.remove(raw_id) else { return .None }
+    let call = CallId { raw: raw_id }
+    let execution: Execution = if req.sent { .MayHaveRun } else { .NotStarted }
+    match resp.outcome {
+        .Error { error } => handle_error_response(mut c, call, req.kind, execution, move error),
+        .Result { raw } => handle_ok_response(mut c, call, req.kind, raw),
+    }
+}
+
+priv fn handle_error_response(
+    mut c: Client,
+    call: CallId,
+    kind: PendingKind,
+    execution: Execution,
+    move err: jsonrpc.RpcError,
+) -> Option<Event> {
+    if kind is .Probe {
+        if is_legacy_probe_error_code(err.code) {
+            let reason = "server/discover returned ${err.code}: ${err.message}"
+            c.phase = .Idle
+            let init_id = queue_initialize(mut c) catch {
+                qerr => return .Some(.Failed { call, error: qerr }),
+            }
+            return .Some(.ProbeFallback { call: init_id, reason })
+        }
+        c.phase = .Idle
+        return .Some(.Failed { call, error: rpc_error_to_error(move err, .NotStarted) })
+    }
+    if kind is .Initialize {
+        c.phase = .Idle
+    }
+    .Some(.Failed { call, error: rpc_error_to_error(move err, execution) })
+}
+
+priv fn contains_version(versions: [str], want: str) -> bool {
+    for i in 0..versions.len() {
+        if versions[i] == want { return true }
+    }
+    false
+}
+
+priv fn handle_ok_response(
+    mut c: Client,
+    call: CallId,
+    kind: PendingKind,
+    raw: str,
+) -> Option<Event> {
+    match kind {
+        .Probe => {
+            let disc = match decode_discover_result(raw) {
+                .Ok(d) => d,
+                .Err(msg) => {
+                    c.phase = .Idle
+                    return .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) })
+                }
+            }
+            if !contains_version(disc.supported_versions, MODERN_VERSION) {
+                c.phase = .Idle
+                return .Some(.Failed {
+                    call,
+                    error: Error {
+                        kind: .VersionMismatch { supported: disc.supported_versions },
+                        execution: .NotStarted,
+                        message: "server/discover does not list supported version $MODERN_VERSION",
+                    },
+                })
+            }
+            c.server_capabilities = .Some(disc.capabilities.clone())
+            if disc.server_info is .Some(info) {
+                c.server_info = .Some(info.clone())
+            }
+            c.instructions = disc.instructions.clone()
+            c.phase = .Ready { version: MODERN_VERSION.clone(), era: .Modern }
+            .Some(.Ready {
+                version: MODERN_VERSION.clone(),
+                era: .Modern,
+                discover: .Some(disc),
+            })
+        }
+        .Initialize => {
+            let init = match decode_initialize_result(raw) {
+                .Ok(r) => r,
+                .Err(msg) => {
+                    c.phase = .Idle
+                    return .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) })
+                }
+            }
+            if !is_accepted_legacy_version(init.protocol_version) {
+                let offered = init.protocol_version
+                c.phase = .Idle
+                return .Some(.Failed {
+                    call,
+                    error: Error {
+                        kind: .VersionMismatch { supported: [offered.clone()] },
+                        execution: .NotStarted,
+                        message: "unsupported legacy protocolVersion: $offered",
+                    },
+                })
+            }
+            let version = init.protocol_version
+            c.server_capabilities = .Some(init.capabilities)
+            c.server_info = .Some(init.server_info)
+            c.instructions = init.instructions
+            c.phase = .Ready { version: version.clone(), era: .Handshake }
+            let frame = std.bytes.Bytes.new()
+            jsonrpc.encode_notification_no_params_into("notifications/initialized", mut frame)
+            c.outbound.push(Outbound {
+                bytes: frame.into_vec(),
+                context: SendContext {
+                    method: .Some("notifications/initialized"),
+                    protocol_version: .Some(version.clone()),
+                },
+            })
+            .Some(.Ready { version, era: .Handshake, discover: .None })
+        }
+        .Discover => match decode_discover_result(raw) {
+            .Ok(result) => {
+                c.server_capabilities = .Some(result.capabilities.clone())
+                if result.server_info is .Some(info) {
+                    c.server_info = .Some(info.clone())
+                }
+                c.instructions = result.instructions.clone()
+                .Some(.Response { call, response: .Discover { result } })
+            }
+            .Err(msg) => .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) }),
+        },
+        .ListTools => match decode_tool_page(raw) {
+            .Ok(page) => .Some(.Response { call, response: .Tools { page } }),
+            .Err(msg) => .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) }),
+        },
+        .CallTool => match decode_call_outcome(call, raw) {
+            .Ok(outcome) => .Some(.Response { call, response: .CallTool { outcome } }),
+            .Err(msg) => .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) }),
+        },
+        .ListResources => match decode_resource_page(raw) {
+            .Ok(page) => .Some(.Response { call, response: .Resources { page } }),
+            .Err(msg) => .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) }),
+        },
+        .ListTemplates => match decode_template_page(raw) {
+            .Ok(page) => .Some(.Response { call, response: .ResourceTemplates { page } }),
+            .Err(msg) => .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) }),
+        },
+        .ReadResource => match decode_resource_read(call, raw) {
+            .Ok(response) => .Some(.Response { call, response }),
+            .Err(msg) => .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) }),
+        },
+        .ListPrompts => match decode_prompt_page(raw) {
+            .Ok(page) => .Some(.Response { call, response: .Prompts { page } }),
+            .Err(msg) => .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) }),
+        },
+        .GetPrompt => match decode_prompt_result(call, raw) {
+            .Ok(response) => .Some(.Response { call, response }),
+            .Err(msg) => .Some(.Failed { call, error: invalid_message(msg, .MayHaveRun) }),
+        },
+        .Raw => match try mcp.JsonValue.parse(raw) {
+            .Ok(value) => .Some(.Response { call, response: .Raw { value } }),
+            .Err(err) => .Some(.Failed { call, error: invalid_message(err.message, .MayHaveRun) }),
+        },
+    }
+}
+
+priv fn queue_initialize(mut c: Client) -> CallId fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(128)
+    body.push_str("{\"protocolVersion\":")
+    std.json.push_str(mut body, LEGACY_OFFER_VERSION)
+    body.push_str(",\"capabilities\":")
+    match c.config.capabilities {
+        .Some(caps) => body.push_bytes(caps.as_bytes()),
+        .None => body.push_str("{}"),
+    }
+    body.push_str(",\"clientInfo\":")
+    jsonrpc.write_json_value_into<mcp.Implementation>(c.config.client, mut body)
+    body.push_byte('}')
+    let params = parse_internal_object(body.into_str_lossy())?
+    let id = queue_request_with_era(
+        mut c,
+        .Initialize,
+        "initialize",
+        .Some(params),
+        .None,
+        RequestOptions {},
+        .Handshake,
+        LEGACY_OFFER_VERSION,
+    )?
+    c.phase = .Initializing { call: id }
+    id
+}
+
+priv fn queue_ready_request(
+    mut c: Client,
+    kind: PendingKind,
+    method: str,
+    params: Option<mcp.JsonObject>,
+    default_mcp_name: Option<str>,
+    move options: RequestOptions,
+) -> CallId fails { Error } {
+    let (version, era) = match c.phase {
+        .Ready { version, era } => (version.clone(), era),
+        .Closed { reason } => {
+            fail Error {
+                kind: .Closed { stderr_tail: c.close_stderr_tail.clone() },
+                execution: .NotStarted,
+                message: "client is closed: $reason",
+            }
+        }
+        .Idle | .Probing | .Initializing => {
+            fail invalid_config("client is not ready; complete Client.start negotiation first")
+        }
+    }
+    queue_request_with_era(
+        mut c, kind, method, params, default_mcp_name, move options, era, version,
+    )?
+}
+
+priv fn queue_request_with_era(
+    mut c: Client,
+    kind: PendingKind,
+    method: str,
+    params: Option<mcp.JsonObject>,
+    default_mcp_name: Option<str>,
+    move options: RequestOptions,
+    era: mcp.Version.Era,
+    version: str,
+) -> CallId fails { Error } {
+    if options.input is .Some(cont)
+        && (cont.input_responses is .Some || cont.request_state is .Some)
+    {
+        if era is .Handshake {
+            fail Error {
+                kind: .VersionMismatch { supported: [MODERN_VERSION.clone()] },
+                execution: .NotStarted,
+                message: "input_required continuation requires MCP $MODERN_VERSION",
+            }
+        }
+        if !(kind is .CallTool | .ReadResource | .GetPrompt | .Raw) {
+            fail invalid_config("input_required continuation is not allowed on this method")
+        }
+        if cont.request_state is .Some(state) && state.is_empty() {
+            fail invalid_config("requestState must not be empty")
+        }
+    }
+    if c.pending.len() >= c.config.max_in_flight {
+        fail limit_exceeded("max_in_flight (${c.config.max_in_flight}) reached")
+    }
+    if c.next_id == std.i64.MAX {
+        fail limit_exceeded("JSON-RPC request ID space exhausted")
+    }
+    let raw_id = c.next_id
+    let params_json = build_params_json(c.config, params, options, era, version)?
+    let frame = std.bytes.Bytes.with_capacity(128)
+    jsonrpc.encode_request_raw_into(jsonrpc.Id.int(raw_id), method, params_json, mut frame) catch {
+        err => fail invalid_message(err.message, .NotStarted),
+    }
+    c.next_id += 1
+    let call = CallId { raw: raw_id }
+    let mcp_name: Option<str> = match options.mcp_name {
+        .Some(custom) => .Some(custom.clone()),
+        .None => default_mcp_name.clone(),
+    }
+    c.pending.insert(raw_id, PendingRequest {
+        kind,
+        sent: false,
+        progress_token: options.progress_token,
+    })
+    c.outbound.push(Outbound {
+        bytes: frame.into_vec(),
+        context: SendContext {
+            call: .Some(call),
+            method: .Some(method.clone()),
+            mcp_name,
+            protocol_version: .Some(version.clone()),
+            headers: options.headers,
+        },
+    })
+    call
+}
+
+priv fn collect_meta_fields(
+    src: [u8],
+    mut merged: std.BTreeMap<str, str>,
+) fails { Error } {
+    let cur = std.json.Cursor.new(src)
+    loop {
+        let step = cur.next_field() catch {
+            err => fail invalid_message("invalid _meta JSON: ${err.format()}", .NotStarted),
+        }
+        let .Some(field) = step else { break }
+        let key = field.key_str() catch {
+            err => fail invalid_message("invalid _meta key: ${err.format()}", .NotStarted),
+        }
+        let val_raw = field.value.raw() catch {
+            err => fail invalid_message("invalid _meta value: ${err.format()}", .NotStarted),
+        }
+        merged.insert(key, bytes_to_str(val_raw))
+    }
+}
+
+priv fn build_meta_json(
+    config: Client.Config,
+    params_meta: Option<str>,
+    options: RequestOptions,
+    era: mcp.Version.Era,
+    version: str,
+) -> Option<str> fails { Error } {
+    let is_modern = era is .Modern
+    let has_params_meta = params_meta is .Some
+    let has_extra = options.meta is .Some
+    let has_progress = options.progress_token is .Some
+    if !is_modern && !has_params_meta && !has_extra && !has_progress {
+        return .None
+    }
+    let merged: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if params_meta is .Some(pm) {
+        collect_meta_fields(pm, mut merged)?
+    }
+    if options.meta is .Some(extra) {
+        collect_meta_fields(extra.as_bytes(), mut merged)?
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    let wrote = false
+    if is_modern {
+        std.json.push_str(mut out, META_PROTOCOL_VERSION)
+        out.push_byte(':')
+        std.json.push_str(mut out, version)
+        out.push_byte(',')
+        std.json.push_str(mut out, META_CLIENT_CAPABILITIES)
+        out.push_byte(':')
+        match options.capabilities {
+            .Some(caps) => out.push_bytes(caps.as_bytes()),
+            .None => match config.capabilities {
+                .Some(caps) => out.push_bytes(caps.as_bytes()),
+                .None => out.push_str("{}"),
+            },
+        }
+        if config.send_client_info {
+            out.push_byte(',')
+            std.json.push_str(mut out, META_CLIENT_INFO)
+            out.push_byte(':')
+            jsonrpc.write_json_value_into<mcp.Implementation>(config.client, mut out)
+        }
+        wrote = true
+    }
+    if options.progress_token is .Some(tok) {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"progressToken\":")
+        match tok {
+            .Int { value } => out.push_i64(value),
+            .Str { value } => std.json.push_str(mut out, value),
+        }
+        wrote = true
+    }
+    let keys = merged.keys_cloned()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if is_modern && (
+            key == META_PROTOCOL_VERSION
+                || key == META_CLIENT_CAPABILITIES
+                || (config.send_client_info && key == META_CLIENT_INFO)
+        ) {
+            continue
+        }
+        if has_progress && key == "progressToken" {
+            continue
+        }
+        if merged.get_view(key) is .Some(val_raw) {
+            if wrote { out.push_byte(',') }
+            std.json.push_str(mut out, key)
+            out.push_byte(':')
+            out.push_str(val_raw)
+            wrote = true
+        }
+    }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+priv fn build_params_json(
+    config: Client.Config,
+    params: Option<mcp.JsonObject>,
+    options: RequestOptions,
+    era: mcp.Version.Era,
+    version: str,
+) -> Option<str> fails { Error } {
+    let has_in_resp = options.input is .Some(c) && c.input_responses is .Some
+    let has_in_state = options.input is .Some(c) && c.request_state is .Some
+    if params is .None && !has_in_resp && !has_in_state {
+        return match build_meta_json(config, .None, options, era, version)? {
+            .Some(m) => .Some("{\"_meta\":$m}"),
+            .None => .None,
+        }
+    }
+    let cap = match params {
+        .Some(p) => p.as_bytes().len() + 64,
+        .None => 64,
+    }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_byte('{')
+    let wrote = false
+    let last_meta: Option<str> = .None
+    if params is .Some(p) {
+        let cur = std.json.Cursor.new(p.as_bytes())
+        loop {
+            let step = cur.next_field() catch {
+                err => fail invalid_message("invalid params JSON: ${err.format()}", .NotStarted),
+            }
+            let .Some(field) = step else { break }
+            if field.key_eq("_meta") {
+                let kind = field.value.kind() catch {
+                    err => fail invalid_message(
+                        "invalid params._meta: ${err.format()}",
+                        .NotStarted,
+                    ),
+                }
+                if !(kind is .Object) {
+                    fail invalid_message("params._meta must be a JSON object", .NotStarted)
+                }
+                let val_raw = field.value.raw() catch {
+                    err => fail invalid_message(
+                        "invalid params._meta: ${err.format()}",
+                        .NotStarted,
+                    ),
+                }
+                last_meta = .Some(bytes_to_str(val_raw))
+                continue
+            }
+            if (has_in_resp && field.key_eq("inputResponses"))
+                || (has_in_state && field.key_eq("requestState"))
+            {
+                continue
+            }
+            let val_raw = field.value.raw() catch {
+                err => fail invalid_message("invalid params value: ${err.format()}", .NotStarted),
+            }
+            if wrote { out.push_byte(',') }
+            out.push_byte('"')
+            out.push_bytes(field.key_raw)
+            out.push_str("\":")
+            out.push_bytes(val_raw)
+            wrote = true
+        }
+    }
+    if options.input is .Some(cont) {
+        if cont.input_responses is .Some(resps) {
+            if wrote { out.push_byte(',') }
+            out.push_str("\"inputResponses\":")
+            out.push_bytes(resps.as_bytes())
+            wrote = true
+        }
+        if cont.request_state is .Some(state) {
+            if wrote { out.push_byte(',') }
+            out.push_str("\"requestState\":")
+            std.json.push_str(mut out, state)
+            wrote = true
+        }
+    }
+    let meta_json = build_meta_json(config, last_meta, options, era, version)?
+    if meta_json is .Some(m) {
+        if wrote { out.push_byte(',') }
+        out.push_str("\"_meta\":")
+        out.push_str(m)
+    }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+priv fn cursor_params(cursor: Option<str>) -> Option<mcp.JsonObject> fails { Error } {
+    let .Some(cur) = cursor else { return .None }
+    let body = std.bytes.Bytes.with_capacity(cur.len() + 16)
+    body.push_str("{\"cursor\":")
+    std.json.push_str(mut body, cur)
+    body.push_byte('}')
+    .Some(parse_internal_object(body.into_str_lossy())?)
+}
+
+priv fn parse_internal_object(raw: str) -> mcp.JsonObject fails { Error } {
+    mcp.JsonObject.parse(raw) catch {
+        err => fail invalid_message(err.message, .NotStarted),
+    }
+}

@@ -342,6 +342,264 @@ priv fn push_read_rec_tag(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut me
     } else { emit_ir4(mut out, fe, "  ~0 = load ~1, ptr ~2, align ~3\n", 0, d, ty, ptr, ir_id("", layout.tag_size)) }
 }
 
+/// Layout of a non-union struct whose `MakeStruct` must pre-zero its cell with `llvm.memset` before
+/// storing fields: `BirRepr.C` (and `BirRepr.Transparent` if padded in raw BIR) with layout holes.
+/// `push_cached_plan_fields` leaves padding implicit, so `store zeroinitializer` would skip it.
+/// `BirRepr.Default` is excluded so default structs pay zero extra cost; shared with H6 `DestField`
+/// and `collect_op_decls_isa`.
+priv fn struct_prezero_layout(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<TypeLayout> {
+    let at = memo_struct_row(memo, def) ?? return .None
+    let repr = m.structs[at.to_u64()].repr
+    if !(repr is BirRepr.C | BirRepr.Transparent) { return .None }
+    let idx = ensure_struct_plan(m, mut memo, def) ?? return .None
+    let plan = memo.struct_plans.values_view()[idx].plan
+    if plan.holes > 0 && plan.total.size > 0 { .Some(plan.total) } else { .None }
+}
+
+priv const ZERO_PAD_PREFIX: str = "@__blood_zero_pad_"
+
+@derive(Copy)
+priv enum ZeroPadKind { Struct, Enum }
+
+priv struct ZeroPadState {
+    priv active: Vec<u32> = []
+    priv done: Set<str> = Set.new<str>()
+    priv rows: Vec<EmitRow> = []
+}
+
+/// Content-keyed symbol for a memoized per-nominal padding-zeroing helper so units merged into one
+/// shard share byte-identical `internal fastcc` definitions without colliding on local `def` ids.
+priv fn zero_pad_sym(m: BirModule, memo: EmitMemo, kind: ZeroPadKind, def: u32) -> str {
+    let tag = match kind { .Struct => "S", .Enum => "E" }
+    let hex = if memo.mode is LlvmEmitMode.Unit {
+        if kind is .Enum && memo.syms.result_enum_tags.lookup(def) is .Some(rtag) {
+            rtag
+        } else {
+            glue_nominal_hex(m, memo.syms.nominal_layouts, def, 64)
+        }
+    } else {
+        nominal_hex(m, def, 64)
+    }
+    "${ZERO_PAD_PREFIX}${tag}_${hex}"
+}
+
+priv fn zero_pad_gep(mut out: str, mut fe: FnEmitter, base: str, off: u64) -> str {
+    if off == 0 { return base.clone() }
+    let name = ir_id("%zpp_", fresh_tmp(mut fe))
+    out.push("  "); out.push(name); out.push(" = "); out.push(unsigned_gep_op(fe.ptr_width))
+    out.push("i8, ptr "); out.push(base); out.push(", "); out.push(ptr_idx_ty(fe.ptr_width))
+    out.push(" "); out.push_u64(off); push_inst_end(mut out, fe)
+    name
+}
+
+priv fn zero_pad_span(mut out: str, mut fe: FnEmitter, base: str, base_align: u64, off: u64, len: u64) {
+    if len == 0 { return }
+    let p = zero_pad_gep(mut out, mut fe, base, off)
+    push_ir_memset_zero(mut out, fe, p, offset_align(base_align, off), len)
+}
+
+/// Zeroes every gap in `[start_off, end_off)` not occupied by `fields` placed at `field_base +
+/// plan.offsets[src]` (using [[member_layout]] for 32-bit compact C handles), and recurses into
+/// non-compact fields that may themselves hold padding.
+priv fn zero_pad_fields(
+    mut out: str, mut fe: FnEmitter, mut st: ZeroPadState,
+    m: BirModule, mut memo: EmitMemo,
+    fields: Vec<BirField>, plan: LayoutPlan, repr: BirRepr,
+    start_off: u64, field_base: u64, end_off: u64, base_align: u64, depth: u32,
+) fails { BodyGap } {
+    let cursor = start_off
+    for pos in 0..fields.len() {
+        let src = if plan.order.len() > 0 { plan.order[pos] } else { pos }
+        if src >= fields.len() || src >= plan.offsets.len() {
+            fail BodyGap { reason: "padding-zero plan index out of range" }
+        }
+        let foff = checked_add(field_base, plan.offsets[src]) ?? fail BodyGap { reason: "padding-zero field offset overflow" }
+        let fty = fields[src].ty
+        let (fl, _) = member_layout(m, mut memo.abi, repr, fty) ?? fail BodyGap { reason: "padding-zero field layout missing" }
+        if foff > cursor { zero_pad_span(mut out, mut fe, "%p", base_align, cursor, foff - cursor) }
+        if fl.size > 0 && compact_c_words(m, memo.abi, repr, fty) is .None && ty_may_have_padding(m, mut memo.abi, fty, 0) {
+            let fp = zero_pad_gep(mut out, mut fe, "%p", foff)
+            zero_pad_emit_at(mut out, mut fe, mut st, m, mut memo, fty, fp, offset_align(base_align, foff), depth + 1u32)?
+        }
+        let fend = checked_add(foff, fl.size) ?? fail BodyGap { reason: "padding-zero field end overflow" }
+        if fend > cursor { cursor = fend }
+    }
+    if end_off > cursor { zero_pad_span(mut out, mut fe, "%p", base_align, cursor, end_off - cursor) }
+}
+
+priv fn zero_pad_struct_body(
+    mut body: str, mut hfe: FnEmitter, mut st: ZeroPadState,
+    m: BirModule, mut memo: EmitMemo, def: u32, depth: u32,
+) fails { BodyGap } {
+    let at = memo_struct_row(memo.abi, def) ?? fail BodyGap { reason: "padding-zero struct missing" }
+    let s = m.structs[at.to_u64()]
+    let plan = struct_plan(m, mut memo.abi, def) ?? fail BodyGap { reason: "padding-zero struct layout missing" }
+    if s.repr is BirRepr.Union {
+        // Only tail bytes past the widest member (`plan.first_hole`) are unreachable by all fields.
+        if plan.holes > 0 && plan.total.size > plan.first_hole {
+            zero_pad_span(mut body, mut hfe, "%p", plan.total.align, plan.first_hole, plan.total.size - plan.first_hole)
+        }
+    } else {
+        zero_pad_fields(mut body, mut hfe, mut st, m, mut memo, s.fields, plan, s.repr, 0u64, 0u64, plan.total.size, plan.total.align, depth)?
+    }
+    body.push("  ret void\n")
+}
+
+priv fn zero_pad_enum_body(
+    mut body: str, mut hfe: FnEmitter, mut st: ZeroPadState,
+    m: BirModule, mut memo: EmitMemo, def: u32, depth: u32,
+) fails { BodyGap } {
+    let at = memo_enum_row(memo.abi, def) ?? fail BodyGap { reason: "padding-zero enum missing" }
+    let e = m.enums[at.to_u64()]
+    let el = enum_layout(m, mut memo.abi, def) ?? fail BodyGap { reason: "padding-zero enum layout missing" }
+    match el.encoding {
+        EnumEncoding.Uninhabited => body.push("  ret void\n")
+        EnumEncoding.Fieldless => {
+            if el.total.size > el.tag_size {
+                zero_pad_span(mut body, mut hfe, "%p", el.total.align, el.tag_size, el.total.size - el.tag_size)
+            }
+            body.push("  ret void\n")
+        }
+        EnumEncoding.Niche => {
+            if el.total.size > el.tag_size {
+                fail BodyGap { reason: "multi-byte niche enum in union padding zeroing" }
+            }
+            body.push("  ret void\n")
+        }
+        EnumEncoding.Tagged => {
+            if el.total.size <= el.tag_size { body.push("  ret void\n"); return }
+            let dataful: Vec<u32> = Vec.new()
+            for i in 0..e.variants.len() {
+                let vi = i.to_u32()
+                if is_cell(e, m, vi) {
+                    dataful.push(vi)
+                } else if e.variants[i].fields.len() > 0 {
+                    let idx = ensure_variant_plan(m, mut memo.abi, def, vi) ?? fail BodyGap { reason: "padding-zero variant layout missing" }
+                    if memo.abi.variant_plans.values_view()[idx].plan.total.size > 0 { dataful.push(vi) }
+                }
+            }
+            if dataful.len() == 0 {
+                zero_pad_span(mut body, mut hfe, "%p", el.total.align, el.tag_size, el.total.size - el.tag_size)
+                body.push("  ret void\n")
+                return
+            }
+            let tag_ty = llvm_scalar(el.tag)
+            let tag_al = scalar_layout(el.tag).align
+            body.push("  %zpt_raw = load "); body.push(tag_ty); body.push(", ptr %p, align "); body.push_u64(tag_al); body.push("\n")
+            body.push("  %zpt = freeze "); body.push(tag_ty); body.push(" %zpt_raw\n")
+            body.push("  switch "); body.push(tag_ty); body.push(" %zpt, label %zp_def [")
+            for vi in dataful {
+                body.push(" "); body.push(tag_ty); body.push(" "); body.push_u64(vi.to_u64())
+                body.push(", label %zp_v"); body.push_u64(vi.to_u64())
+            }
+            body.push(" ]\n")
+            for vi in dataful {
+                body.push("zp_v"); body.push_u64(vi.to_u64()); body.push(":\n")
+                if is_cell(e, m, vi) {
+                    let pw = ptr_bytes(memo.abi.ptr)
+                    let voff = variant_payload_offset_in(el, pw) ?? fail BodyGap { reason: "padding-zero cell offset overflow" }
+                    if voff > el.tag_size { zero_pad_span(mut body, mut hfe, "%p", el.total.align, el.tag_size, voff - el.tag_size) }
+                    let vend = checked_add(voff, pw) ?? fail BodyGap { reason: "padding-zero cell end overflow" }
+                    if el.total.size > vend { zero_pad_span(mut body, mut hfe, "%p", el.total.align, vend, el.total.size - vend) }
+                } else {
+                    let idx = ensure_variant_plan(m, mut memo.abi, def, vi) ?? fail BodyGap { reason: "padding-zero variant layout missing" }
+                    let vplan = memo.abi.variant_plans.values_view()[idx].plan.clone()
+                    let voff = variant_payload_offset_in(el, vplan.total.align) ?? fail BodyGap { reason: "padding-zero variant offset overflow" }
+                    let vrepr = variant_layout_repr(m, e, vi)
+                    zero_pad_fields(mut body, mut hfe, mut st, m, mut memo, e.variants[vi.to_u64()].fields, vplan, vrepr, el.tag_size, voff, el.total.size, el.total.align, depth)?
+                }
+                body.push("  ret void\n")
+            }
+            body.push("zp_def:\n")
+            zero_pad_span(mut body, mut hfe, "%p", el.total.align, el.tag_size, el.total.size - el.tag_size)
+            body.push("  ret void\n")
+        }
+    }
+}
+
+/// Ensures one memoized `internal fastcc` padding-zeroing helper exists for nominal `def` (no
+/// `alwaysinline`, so deep diamond DAGs stay linear in IR size and let LLVM's inliner decide).
+priv fn zero_pad_ensure_def(
+    mut st: ZeroPadState, m: BirModule, mut memo: EmitMemo,
+    kind: ZeroPadKind, def: u32, pw: PtrWidth, depth: u32,
+) -> str fails { BodyGap } {
+    if has_index(st.active, def) { fail BodyGap { reason: "cyclic type in union padding zeroing" } }
+    let sym = zero_pad_sym(m, memo, kind, def)
+    if st.done.contains_str(sym) { return sym }
+    if depth > UNION_WALK_DEPTH { fail BodyGap { reason: "union member nesting exceeds padding-zero depth limit" } }
+    st.active.push(def)
+    let hfe = plain_frame()
+    hfe.ptr_width = pw
+    let body: str = ""
+    match kind {
+        .Struct => zero_pad_struct_body(mut body, mut hfe, mut st, m, mut memo, def, depth)?
+        .Enum => zero_pad_enum_body(mut body, mut hfe, mut st, m, mut memo, def, depth)?
+    }
+    let _ = st.active.pop() ?? 0u32
+    let fn_ir = "define internal fastcc void ${sym}(ptr nocapture nonnull %p) ${loop_align(hfe.looped)}nofree nosync nounwind willreturn memory(argmem: readwrite) #0 {\nentry:\n${body}}\n"
+    let _ = st.done.insert_str_view(sym)
+    st.rows.push(text_def_row(sym, move fn_ir, true))
+    sym
+}
+
+priv fn zero_pad_emit_at(
+    mut out: str, mut fe: FnEmitter, mut st: ZeroPadState,
+    m: BirModule, mut memo: EmitMemo, ty: u32, ptr: str, align: u64, depth: u32,
+) fails { BodyGap } {
+    if depth > UNION_WALK_DEPTH { fail BodyGap { reason: "union member nesting exceeds padding-zero depth limit" } }
+    if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "padding-zero type index out of range" } }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar | BirTypeNode.Simd
+        | BirTypeNode.Slice | BirTypeNode.View | BirTypeNode.Mut => ()
+        BirTypeNode.Struct { def } => {
+            let sym = zero_pad_ensure_def(mut st, m, mut memo, .Struct, def, fe.ptr_width, depth)?
+            out.push("  call fastcc void "); out.push(sym); out.push("(ptr nonnull "); out.push(ptr); out.push(")")
+            push_inst_end(mut out, fe)
+        }
+        BirTypeNode.Enum { def } => {
+            if enum_layout(m, mut memo.abi, def) is .Some(el) && el.total.size <= el.tag_size { return }
+            let sym = zero_pad_ensure_def(mut st, m, mut memo, .Enum, def, fe.ptr_width, depth)?
+            out.push("  call fastcc void "); out.push(sym); out.push("(ptr nonnull "); out.push(ptr); out.push(")")
+            push_inst_end(mut out, fe)
+        }
+        BirTypeNode.Array { elem, len } => {
+            if len == 0 { return }
+            let esa = type_size_align(m, mut memo.abi, elem)
+            if esa.size == 0 || !ty_may_have_padding(m, mut memo.abi, elem, 0) { return }
+            if len == 1 {
+                zero_pad_emit_at(mut out, mut fe, mut st, m, mut memo, elem, ptr, align, depth + 1u32)?
+                return
+            }
+            fe.looped = true
+            let n = fresh_tmp(mut fe)
+            let idx_ty = ptr_idx_ty(fe.ptr_width)
+            let gep_op = unsigned_gep_op(fe.ptr_width)
+            let ep = ir_id("%zpe_", n)
+            emit_ir3(mut out, fe, "  br label %zp_pre_~n\nzp_pre_~:  br label %zp_hdr_~n\nzp_hdr_~:  %zpi_~n = phi ~1 [ 0, %zp_pre_~n ], [ %zpn_~n, %zp_latch_~n ]\n  %zpc_~n = icmp ult ~1 %zpi_~n, ~0\n  br i1 %zpc_~n, label %zp_body_~n, label %zp_done_~n\nzp_body_~:  %zpo_~n = mul nuw ~1 %zpi_~n, ~2\n", n, ir_id("", len.to_u64()), idx_ty, ir_id("", esa.size))
+            out.push("  "); out.push(ep); out.push(" = "); out.push(gep_op); out.push("i8, ptr "); out.push(ptr); out.push(", "); out.push(idx_ty); out.push(" %zpo_"); out.push_u64(n); push_inst_end(mut out, fe)
+            zero_pad_emit_at(mut out, mut fe, mut st, m, mut memo, elem, ep, offset_align(align, esa.size), depth + 1u32)?
+            emit_ir1(mut out, fe, "  br label %zp_latch_~n\nzp_latch_~:  %zpn_~n = add nuw ~0 %zpi_~n, 1\n  br label %zp_hdr_~n\nzp_done_~:", n, idx_ty)
+        }
+        BirTypeNode.Tuple | BirTypeNode.Buf | BirTypeNode.Str | BirTypeNode.Fn
+        | BirTypeNode.Closure | BirTypeNode.RuntimeCell =>
+            fail BodyGap { reason: "unsupported non-plain type in union padding zeroing" }
+    }
+}
+
+/// Zeroes all padding and inactive-variant bytes of a `ty` value stored at `ptr` (aligned to at
+/// least `align`), emitting memoized per-nominal `internal fastcc` helpers into `fe.traps.allocs`.
+priv fn push_zero_padding(
+    mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo,
+    ty: u32, ptr: str, align: u64,
+) fails { BodyGap } {
+    let st = ZeroPadState {}
+    for r in fe.traps.allocs {
+        if r.key.starts_with(ZERO_PAD_PREFIX) { let _ = st.done.insert_str_view(r.key) }
+    }
+    zero_pad_emit_at(mut out, mut fe, mut st, m, mut memo, ty, ptr, align, 0u32)?
+    if st.rows.len() > 0 { fe.traps.allocs.append_move(move st.rows) }
+}
+
 priv fn push_make_struct(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut memo: EmitMemo, dst: u32, fields: Vec<u32>) fails { BodyGap } {
     let dty = body_reg_ty(ctx.c, dst)
     let is_union = ty_is_union(ctx.m, memo.abi, dty)
@@ -351,17 +609,26 @@ priv fn push_make_struct(mut out: str, mut fe: FnEmitter, ctx: PlaceCtx, mut mem
             out.push("  store "); push_ty_fast(mut out, ctx.m, mut memo, dty); out.push(" zeroinitializer, ptr "); push_reg_cell(mut out, fe, dst); out.push(", align "); out.push_u64(sa.align); push_inst_end(mut out, fe)
         }
         sa.align
-    } else { 1u64 }
+    } else {
+        if ctx.m.types[dty.to_u64()] is BirTypeNode.Struct { def }
+            && struct_prezero_layout(ctx.m, mut memo.abi, def) is .Some(sa)
+        {
+            push_ir_memset_zero(mut out, fe, reg_cell(fe, dst), sa.align, sa.size)
+        }
+        1u64
+    }
     push_fields(mut out, mut fe, ctx.c, ctx.m, mut memo, dst, fields, "msf")?
     if is_union && fields.len() > 0 {
-        // `zeroinitializer` covers inactive bytes; freeze the stored member's span in place
-        // when its type can carry unwritten padding or inactive variant bytes.
+        // `zeroinitializer` covers inactive bytes; freeze the stored member's span in place and
+        // clear its padding and inactive variant bytes so union reads stay deterministic even when
+        // the member value arrived from C or raw memory.
         let reg_ty = body_reg_ty(ctx.c, fields[0])
         if compact_field(ctx.m, memo.abi, dty, reg_ty) is .None && ty_may_have_padding(ctx.m, mut memo.abi, reg_ty, 0) {
             let reg_sa = type_size_align(ctx.m, mut memo.abi, reg_ty)
             if reg_sa.size > 0 {
                 let cell = reg_cell(fe, dst)
                 push_frozen_copy(mut out, mut fe, cell, u_align, cell, u_align, reg_sa.size)
+                push_zero_padding(mut out, mut fe, ctx.m, mut memo, reg_ty, cell, u_align)?
             }
         }
     }

@@ -218,13 +218,14 @@ are tracked separately (alongside `fault_eio_or_enospc`).
 `tools/bsqlite-trust/oracle/` holds the standalone SQLite interop and crash
 oracle (`acid.sh`, driving the pure-Blood `bsqlite.acid` package in
 `oracle/acid/` inside a disposable workspace like `dst_pkg` and `fuzz_pkg`),
-the WAL/query oracle scripts (`gen_oracle.sh`, `oracle.sh`, `wal_oracle.sh`),
-and the pinned SQLite fetcher and Linux sync-count check (`bench_acid_fetch.sh`,
-`sync.sh`; see [oracle/bench_acid_README.md](oracle/bench_acid_README.md)).
-`acid.sh`, `bench_acid_fetch.sh`, and `sync.sh` read the pinned SQLite
+plus the query lists (`queries.txt`, `wal_queries.txt`) and `sqlite.pin`.
+The WAL/query oracle (`gen-oracle`, `oracle [--wal]`), pinned SQLite fetcher
+(`fetch-oracle`), and Linux sync-count check (`sync`) live in
+`blood-dev bsqlite-trust` (see [oracle/bench_acid_README.md](oracle/bench_acid_README.md)).
+`acid.sh`, `fetch-oracle`, and `sync` read the pinned SQLite
 release (version, amalgamation name, SHA-256,
 `sqlite3.c` SHA3-256, and source ID) from `oracle/sqlite.pin`;
-`gen_oracle.sh`, `oracle.sh`, and `wal_oracle.sh` invoke `sqlite3` from `PATH`.
+`gen-oracle` and `oracle` invoke `sqlite3` from `PATH`.
 
 ```sh
 sh tools/bsqlite-trust/oracle/acid.sh --build-only

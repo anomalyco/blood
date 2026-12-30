@@ -1,0 +1,1606 @@
+/// Dual-era, sans-I/O MCP Streamable HTTP server state machine (no I/O effects).
+namespace mcp.http
+
+/// Result of feeding one HTTP `Request` into `Server.handle`.
+pub struct Outcome {
+    /// HTTP response to send (or begin streaming when `response.body` is `.Sse`).
+    pub response: Response
+    /// Application-level MCP event yielded by the request, if any.
+    pub event: Option<mcp.Event> = .None
+    /// Stream ID opened for a pending call or legacy `GET` stream, if any.
+    pub stream_id: Option<u64> = .None
+    /// Legacy `Mcp-Session-Id` associated with this outcome, if any.
+    pub session_id: Option<str> = .None
+    /// Active stream IDs closed by `DELETE` or lazy session expiration during this call.
+    pub closed_streams: Vec<u64> = []
+}
+
+/// Drained SSE bytes for one active stream.
+@derive(Eq, Show)
+pub struct StreamFrames {
+    /// SSE-formatted bytes ready to write to the response body (may be empty).
+    pub bytes: Vec<u8>
+    /// `true` once the final JSON-RPC response for a call stream has been drained (or the stream
+    /// no longer exists). When `true`, the stream has been removed from `Server`.
+    pub finished: bool
+}
+
+priv struct LegacySession {
+    priv session: mcp.Session
+    priv version: mcp.Version
+    priv last_seen_ns: u64
+}
+
+priv enum StreamKind {
+    Stateless { session: mcp.Session, call_id: mcp.CallId }
+    LegacyCall { session_id: str, call_id: mcp.CallId }
+    LegacyListen { session_id: str }
+}
+
+priv struct StreamEntry {
+    priv kind: StreamKind
+    /// Buffered SSE-formatted notification frames (capped by `max_stream_buffer_bytes`).
+    priv sse_buf: Vec<u8>
+    /// Unframed final JSON-RPC reply, formatted lazily in `take_stream_frames` to avoid storing
+    /// two copies of the response and to keep `take_json_reply` zero-copy.
+    priv raw_reply: Option<Vec<u8>>
+    priv saw_notification: bool
+    priv finished: bool
+    priv omit_null_id: bool
+}
+
+priv enum CallOp {
+    ReplyTool { result: mcp.Tool.Result }
+    ReplyResources { page: mcp.Page<mcp.Resource> }
+    ReplyResourceContents {
+        contents: Vec<mcp.Resource.Contents>
+        cache: Option<mcp.CachePolicy>
+    }
+    ReplyPrompts { page: mcp.Page<mcp.Prompt> }
+    ReplyPrompt { result: mcp.Prompt.Result }
+    ReplyRaw { result: mcp.JsonObject, result_type: str }
+    ReplyError { error: jsonrpc.RpcError }
+    NotifyProgress { progress: mcp.Progress }
+    NotifyCall { method: str, params: Option<mcp.JsonObject> }
+}
+
+@derive(Copy)
+priv enum CallOpResult {
+    Reply { status: mcp.ReplyStatus }
+    Notify { ok: bool }
+    Missing
+}
+
+/// Dual-era, sans-I/O MCP Streamable HTTP server.
+///
+/// - **Modern (`2026-07-28`):** every `POST` runs against its own fresh `mcp.Session` so concurrent
+///   clients sharing JSON-RPC IDs never collide and `saw_modern` never leaks across requests.
+///   `Mcp-Session-Id` is never minted or required.
+/// - **Legacy (`2025-06-18`, `2025-11-25`):** sessions are keyed by caller-minted `Mcp-Session-Id`
+///   in a `std.BTreeMap`, bounded by `max_sessions` and `session_ttl_ns`.
+///
+/// Because `Server` is sans-I/O (no `needs`), callers supply monotonic `now_ns` timestamps and
+/// CSPRNG-generated `new_session_id` values (for example, 128+ bits from `std.sys.Random`).
+pub struct Server {
+    priv config: Server.Config
+    priv catalog: mcp.Catalog
+    priv sessions: std.BTreeMap<str, LegacySession>
+    priv streams: std.BTreeMap<u64, StreamEntry>
+    priv next_stream_id: u64
+}
+
+priv fn require_positive_cfg(value: u64, name: str) fails { Error } {
+    if value == 0 {
+        fail Error { kind: .InvalidConfig, message: "$name must be greater than 0" }
+    }
+}
+
+/// Validates `config` and constructs a new `Server`.
+pub fn Server.new(move config: Server.Config, move catalog: mcp.Catalog) -> Server fails { Error } {
+    require_positive_cfg(config.max_message_bytes, "max_message_bytes")?
+    require_positive_cfg(config.max_headers, "max_headers")?
+    require_positive_cfg(config.max_header_bytes, "max_header_bytes")?
+    require_positive_cfg(config.max_sessions, "max_sessions")?
+    require_positive_cfg(config.session_ttl_ns, "session_ttl_ns")?
+    require_positive_cfg(config.max_streams, "max_streams")?
+    require_positive_cfg(
+        config.max_listen_streams_per_session,
+        "max_listen_streams_per_session",
+    )?
+    require_positive_cfg(config.max_stream_buffer_bytes, "max_stream_buffer_bytes")?
+    let cfg = move config
+    cfg.session.max_message_bytes = cfg.max_message_bytes
+    // Validate the embedded mcp.Session.Config eagerly.
+    let _ = mcp.Session.new(cfg.session.clone(), catalog.clone()) catch {
+        err => fail Error { kind: .InvalidConfig, message: err.message },
+    }
+    Server {
+        config: cfg,
+        catalog,
+        sessions: std.BTreeMap.new(),
+        streams: std.BTreeMap.new(),
+        next_stream_id: 1,
+    }
+}
+
+/// Returns the number of currently stored legacy sessions (including any not yet evicted).
+pub fn Server.session_count(s: Server) -> u64 {
+    s.sessions.len()
+}
+
+/// Returns the number of currently open SSE streams.
+pub fn Server.stream_count(s: Server) -> u64 {
+    s.streams.len()
+}
+
+/// Replaces the `Catalog` used for future requests and existing legacy sessions, routing any
+/// emitted `*/list_changed` notifications to one open legacy `GET` stream per session.
+pub fn Server.set_catalog(mut s: Server, move catalog: mcp.Catalog) {
+    s.catalog = catalog
+    let keys = s.sessions.keys_cloned()
+    for i in 0..keys.len() {
+        let sid = keys[i].clone()
+        if s.sessions.remove(sid) is .Some(entry) {
+            let e = move entry
+            e.session.set_catalog(s.catalog.clone())
+            let frames = e.session.take_outbound()
+            s.sessions.insert(sid.clone(), move e)
+            let _ = route_legacy_outbound(mut s, sid, move frames)
+        }
+    }
+}
+
+/// Evicts all legacy sessions whose idle time at `now_ns` is at least `session_ttl_ns`, returning
+/// the IDs of any streams closed as a result.
+pub fn Server.evict_expired(mut s: Server, now_ns: u64) -> Vec<u64> {
+    let closed: Vec<u64> = []
+    let keys = s.sessions.keys_cloned()
+    for i in 0..keys.len() {
+        let sid = keys[i].clone()
+        let expired = match s.sessions.get_view(sid) {
+            .Some(entry) => is_expired(entry.last_seen_ns, now_ns, s.config.session_ttl_ns),
+            .None => false,
+        }
+        if expired {
+            let _ = s.sessions.remove(sid)
+            close_session_streams(mut s, sid, mut closed)
+        }
+    }
+    closed
+}
+
+/// Handles one inbound HTTP request at monotonic timestamp `now_ns`.
+///
+/// When a legacy `initialize` request arrives, `new_session_id` must be `.Some` containing a
+/// CSPRNG-generated visible-ASCII string (`0x21..=0x7E`, length `1..=256`) that does not collide
+/// with a live session; otherwise `Server.handle` fails with `Error.Kind.InvalidSessionId`.
+/// Ignored for all other requests (including `2026-07-28` requests).
+pub fn Server.handle(
+    mut s: Server,
+    req: Request,
+    now_ns: u64 = 0,
+    new_session_id: Option<str> = .None,
+) -> Outcome fails { Error } {
+    let omit = default_omit_null_id(s.config.era)
+    if !headers_within_limits(req.headers, s.config.max_headers, s.config.max_header_bytes) {
+        return simple_outcome(json_error_response(
+            431,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Request Header Fields Too Large"),
+        ))
+    }
+    if !origin_allowed(req.headers, s.config.origin) {
+        return simple_outcome(json_error_response(
+            403,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Forbidden: invalid Origin header"),
+        ))
+    }
+    if !host_allowed(req.headers, s.config.allowed_hosts, s.config.origin) {
+        return simple_outcome(json_error_response(
+            403,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Forbidden: invalid Host header"),
+        ))
+    }
+    match req.method {
+        .Post => handle_post(mut s, req, now_ns, new_session_id)?,
+        .Get => handle_get(mut s, req, now_ns),
+        .Delete => handle_delete(mut s, req, now_ns),
+        .Other => simple_outcome(method_not_allowed(allow_header_value(s.config.era))),
+    }
+}
+
+/// Removes an active stream on client disconnect and returns the cancelled `mcp.CallId` when the
+/// stream represented an in-flight, unreplied request.
+///
+/// On `2026-07-28`, closing the SSE response stream is the cancellation signal. On legacy sessions,
+/// an unfinished call is also cancelled inside the underlying `mcp.Session` to free its in-flight
+/// slot.
+pub fn Server.disconnect(mut s: Server, stream_id: u64) -> Option<mcp.CallId> {
+    let .Some(entry) = s.streams.remove(stream_id) else { return .None }
+    if entry.finished {
+        return .None
+    }
+    match move entry.kind {
+        .Stateless { call_id, .. } => .Some(call_id),
+        .LegacyCall { session_id, call_id } => {
+            cancel_legacy_session_call(mut s, session_id, call_id)
+            .Some(call_id)
+        }
+        .LegacyListen => .None,
+    }
+}
+
+/// Removes `stream_id` without reporting cancellation (cancelling any unfinished legacy call in
+/// its `mcp.Session` so its in-flight slot is freed). Returns `true` if the stream existed.
+pub fn Server.finish_stream(mut s: Server, stream_id: u64) -> bool {
+    let .Some(entry) = s.streams.remove(stream_id) else { return false }
+    if !entry.finished {
+        if entry.kind is .LegacyCall { session_id, call_id } {
+            cancel_legacy_session_call(mut s, session_id, call_id)
+        }
+    }
+    true
+}
+
+/// Drains queued SSE-formatted bytes for `stream_id`, lazily formatting the final JSON-RPC reply
+/// when present. Removes the stream once `finished` is `true`.
+pub fn Server.take_stream_frames(mut s: Server, stream_id: u64) -> StreamFrames {
+    let .Some(entry) = s.streams.remove(stream_id) else {
+        return StreamFrames { bytes: [], finished: true }
+    }
+    let e = move entry
+    let bytes = std.mem.replace(mut e.sse_buf, [])
+    let finished = e.finished
+    if std.mem.replace(mut e.raw_reply, .None) is .Some(raw) {
+        let framed = format_sse_message(raw) catch {
+            Error { .. } => {
+                let fallback = json_error_bytes(
+                    jsonrpc.Id.null(),
+                    e.omit_null_id,
+                    jsonrpc.RpcError.internal_error("response contained embedded newline"),
+                )
+                format_sse_message(fallback) ?? []
+            }
+        }
+        bytes.append_move(move framed)
+    }
+    if !finished {
+        s.streams.insert(stream_id, move e)
+    }
+    StreamFrames { bytes, finished }
+}
+
+/// Takes the raw JSON-RPC response bytes for a finished call stream that never emitted any
+/// `CallNotification`s, removing the stream so the caller may send `200 application/json` instead
+/// of opening an SSE stream. Returns `.None` (leaving the stream intact) if the stream is still
+/// pending, unknown, or already emitted notifications.
+pub fn Server.take_json_reply(mut s: Server, stream_id: u64) -> Option<Vec<u8>> {
+    let .Some(entry) = s.streams.remove(stream_id) else { return .None }
+    let e = move entry
+    if e.finished && !e.saw_notification {
+        if std.mem.replace(mut e.raw_reply, .None) is .Some(raw) {
+            return .Some(move raw)
+        }
+    }
+    s.streams.insert(stream_id, move e)
+    .None
+}
+
+/// Queues the response for a pending `mcp.Event.CallTool` on `stream_id`.
+pub fn Server.reply_tool(
+    mut s: Server,
+    stream_id: u64,
+    move result: mcp.Tool.Result,
+) -> mcp.ReplyStatus {
+    run_reply_op(mut s, stream_id, .ReplyTool { result })
+}
+
+/// Queues the response for a pending `mcp.Event.ListResources` on `stream_id`.
+pub fn Server.reply_resources(
+    mut s: Server,
+    stream_id: u64,
+    move page: mcp.Page<mcp.Resource>,
+) -> mcp.ReplyStatus {
+    run_reply_op(mut s, stream_id, .ReplyResources { page })
+}
+
+/// Queues the response for a pending `mcp.Event.ReadResource` on `stream_id`.
+pub fn Server.reply_resource_contents(
+    mut s: Server,
+    stream_id: u64,
+    move contents: Vec<mcp.Resource.Contents>,
+    cache: Option<mcp.CachePolicy> = .None,
+) -> mcp.ReplyStatus fails { mcp.Error } {
+    match run_call_op(mut s, stream_id, .ReplyResourceContents { contents, cache })? {
+        .Reply { status } => status,
+        .Notify | .Missing => .Unknown,
+    }
+}
+
+/// Queues the response for a pending `mcp.Event.ListPrompts` on `stream_id`.
+pub fn Server.reply_prompts(
+    mut s: Server,
+    stream_id: u64,
+    move page: mcp.Page<mcp.Prompt>,
+) -> mcp.ReplyStatus {
+    run_reply_op(mut s, stream_id, .ReplyPrompts { page })
+}
+
+/// Queues the response for a pending `mcp.Event.GetPrompt` on `stream_id`.
+pub fn Server.reply_prompt(
+    mut s: Server,
+    stream_id: u64,
+    move result: mcp.Prompt.Result,
+) -> mcp.ReplyStatus {
+    run_reply_op(mut s, stream_id, .ReplyPrompt { result })
+}
+
+/// Queues the response for a pending `mcp.Event.Request` on `stream_id`.
+pub fn Server.reply_raw(
+    mut s: Server,
+    stream_id: u64,
+    move result: mcp.JsonObject,
+    result_type: str = "complete",
+) -> mcp.ReplyStatus {
+    run_reply_op(mut s, stream_id, .ReplyRaw { result, result_type: result_type.clone() })
+}
+
+/// Queues a JSON-RPC error response for any pending request on `stream_id`.
+pub fn Server.reply_error(
+    mut s: Server,
+    stream_id: u64,
+    move error: jsonrpc.RpcError,
+) -> mcp.ReplyStatus {
+    run_reply_op(mut s, stream_id, .ReplyError { error })
+}
+
+/// Queues `notifications/progress` for the active call on `stream_id`. Returns `false` when
+/// rejected by `mcp.Session` or dropped because `max_stream_buffer_bytes` would be exceeded.
+pub fn Server.notify_progress(mut s: Server, stream_id: u64, progress: mcp.Progress) -> bool {
+    run_notify_op(mut s, stream_id, .NotifyProgress { progress: progress.clone() })
+}
+
+/// Queues a custom JSON-RPC notification scoped to the active call on `stream_id`. Returns `false`
+/// when rejected by `mcp.Session` or dropped because `max_stream_buffer_bytes` would be exceeded.
+pub fn Server.notify_call(
+    mut s: Server,
+    stream_id: u64,
+    method: str,
+    params: Option<mcp.JsonObject> = .None,
+) -> bool {
+    run_notify_op(mut s, stream_id, .NotifyCall { method: method.clone(), params: params.clone() })
+}
+
+/// Returns the opening JSON-RPC wire `id` for an active, unfinished call stream, or `.None` when
+/// `stream_id` is unknown, already finished, or a legacy `GET` listen stream.
+pub fn Server.request_id(s: Server, stream_id: u64) -> Option<jsonrpc.Id> {
+    let .Some(entry) = s.streams.get_view(stream_id) else { return .None }
+    if entry.finished {
+        return .None
+    }
+    match entry.kind {
+        .Stateless { session, call_id } => session.request_id(call_id),
+        .LegacyCall { session_id, call_id } => match s.sessions.get_view(session_id) {
+            .Some(ls) => ls.session.request_id(call_id),
+            .None => .None,
+        },
+        .LegacyListen => .None,
+    }
+}
+
+/// Runs `f` against the underlying `mcp.Session` and `mcp.CallId` for an active, unfinished call
+/// stream, then drains and routes any emitted outbound frames (marking the stream finished when a
+/// reply for the call was queued) before returning or propagating `f`'s failure.
+///
+/// Returns `.None` without calling `f` when `stream_id` is unknown, already finished, or a legacy
+/// `GET` listen stream (or when its legacy session is no longer present).
+pub fn Server.with_session<R>(
+    mut s: Server,
+    stream_id: u64,
+    f: (mut mcp.Session, mcp.CallId) -> R fails E,
+) -> Option<R> fails E {
+    let .Some(entry) = s.streams.remove(stream_id) else { return .None }
+    let e = move entry
+    if e.finished {
+        s.streams.insert(stream_id, move e)
+        return .None
+    }
+    let max_buf = s.config.max_stream_buffer_bytes
+    match e.kind {
+        .Stateless { call_id, .. } => {
+            let .Stateless { session, .. } = move e.kind else { return .None }
+            let sess = move session
+            let sse_buf = move e.sse_buf
+            let raw_reply = move e.raw_reply
+            let saw_notification = e.saw_notification
+            let finished = e.finished
+            let omit_null_id = e.omit_null_id
+            defer {
+                let frames = sess.take_outbound()
+                let next = StreamEntry {
+                    kind: .Stateless { session: move sess, call_id },
+                    sse_buf: move sse_buf,
+                    raw_reply: move raw_reply,
+                    saw_notification,
+                    finished,
+                    omit_null_id,
+                }
+                let _ = apply_call_frames(mut next, call_id, move frames, max_buf)
+                s.streams.insert(stream_id, move next)
+            }
+            .Some(f(mut sess, call_id)?)
+        }
+        .LegacyCall { session_id, call_id, .. } => {
+            let sid = session_id.clone()
+            s.streams.insert(stream_id, move e)
+            let .Some(ls) = s.sessions.remove(sid) else { return .None }
+            let l = move ls
+            defer {
+                let frames = l.session.take_outbound()
+                s.sessions.insert(sid.clone(), move l)
+                let _ = route_legacy_outbound(mut s, sid, move frames)
+            }
+            .Some(f(mut l.session, call_id)?)
+        }
+        .LegacyListen => {
+            s.streams.insert(stream_id, move e)
+            .None
+        }
+    }
+}
+
+priv fn run_reply_op(mut s: Server, stream_id: u64, move op: CallOp) -> mcp.ReplyStatus {
+    let res = run_call_op(mut s, stream_id, move op) ?? .Missing
+    match res {
+        .Reply { status } => status,
+        .Notify | .Missing => .Unknown,
+    }
+}
+
+priv fn run_notify_op(mut s: Server, stream_id: u64, move op: CallOp) -> bool {
+    let res = run_call_op(mut s, stream_id, move op) ?? .Missing
+    match res {
+        .Notify { ok } => ok,
+        .Reply | .Missing => false,
+    }
+}
+
+priv fn exec_call_op(
+    mut sess: mcp.Session,
+    call_id: mcp.CallId,
+    move op: CallOp,
+) -> CallOpResult fails { mcp.Error } {
+    match move op {
+        .ReplyTool { result } => .Reply { status: sess.reply_tool(call_id, move result) },
+        .ReplyResources { page } => .Reply { status: sess.reply_resources(call_id, move page) },
+        .ReplyResourceContents { contents, cache } => {
+            .Reply { status: sess.reply_resource_contents(call_id, move contents, cache)? }
+        }
+        .ReplyPrompts { page } => .Reply { status: sess.reply_prompts(call_id, move page) },
+        .ReplyPrompt { result } => .Reply { status: sess.reply_prompt(call_id, move result) },
+        .ReplyRaw { result, result_type } => {
+            .Reply { status: sess.reply_raw(call_id, move result, result_type) }
+        }
+        .ReplyError { error } => .Reply { status: sess.reply_error(call_id, move error) },
+        .NotifyProgress { progress } => .Notify { ok: sess.notify_progress(call_id, progress) },
+        .NotifyCall { method, params } => {
+            .Notify { ok: sess.notify_call(call_id, method, params) }
+        }
+    }
+}
+
+priv fn run_call_op(
+    mut s: Server,
+    stream_id: u64,
+    move op: CallOp,
+) -> CallOpResult fails { mcp.Error } {
+    let .Some(entry) = s.streams.remove(stream_id) else { return .Missing }
+    let e = move entry
+    let max_buf = s.config.max_stream_buffer_bytes
+    match e.kind {
+        .Stateless { call_id, .. } => {
+            let .Stateless { session, .. } = move e.kind else { return .Missing }
+            let sess = move session
+            let res = try exec_call_op(mut sess, call_id, move op)
+            let frames = sess.take_outbound()
+            let next = StreamEntry {
+                kind: .Stateless { session: move sess, call_id },
+                sse_buf: e.sse_buf,
+                raw_reply: e.raw_reply,
+                saw_notification: e.saw_notification,
+                finished: e.finished,
+                omit_null_id: e.omit_null_id,
+            }
+            let kept = apply_call_frames(mut next, call_id, move frames, max_buf)
+            s.streams.insert(stream_id, move next)
+            match res {
+                .Ok(out) => match out {
+                    .Notify { ok } => .Notify { ok: ok && kept },
+                    other => other,
+                },
+                .Err(err) => fail err,
+            }
+        }
+        .LegacyCall { session_id, call_id, .. } => {
+            let sid = session_id.clone()
+            s.streams.insert(stream_id, move e)
+            let .Some(ls) = s.sessions.remove(sid) else { return .Missing }
+            let l = move ls
+            let res = try exec_call_op(mut l.session, call_id, move op)
+            let frames = l.session.take_outbound()
+            s.sessions.insert(sid.clone(), move l)
+            let kept = route_legacy_outbound(mut s, sid, move frames)
+            match res {
+                .Ok(out) => match out {
+                    .Notify { ok } => .Notify { ok: ok && kept },
+                    other => other,
+                },
+                .Err(err) => fail err,
+            }
+        }
+        .LegacyListen => {
+            s.streams.insert(stream_id, move e)
+            .Missing
+        }
+    }
+}
+
+priv fn handle_post(
+    mut s: Server,
+    req: Request,
+    now_ns: u64,
+    new_session_id: Option<str>,
+) -> Outcome fails { Error } {
+    let omit = default_omit_null_id(s.config.era)
+    if req.body.len() > s.config.max_message_bytes {
+        return simple_outcome(json_error_response(
+            413,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("message exceeds max_message_bytes"),
+        ))
+    }
+    if !has_json_content_type(req.headers) {
+        return simple_outcome(json_error_response(
+            415,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg(
+                "Unsupported Media Type: Content-Type must be application/json",
+            ),
+        ))
+    }
+    if !accepts_media_type(req.headers, "application", "json")
+        || !accepts_media_type(req.headers, "text", "event-stream")
+    {
+        return simple_outcome(json_error_response(
+            406,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg(
+                "Not Acceptable: Accept must include application/json and text/event-stream",
+            ),
+        ))
+    }
+
+    let options = jsonrpc.Options {
+        max_payload_bytes: s.config.max_message_bytes,
+        max_batch_len: 0,
+    }
+    let incoming = match try jsonrpc.parse_incoming_bytes_with(req.body, options) {
+        .Ok(v) => v,
+        .Err(err) => {
+            let rpc_err = if err.kind is .ParseError {
+                jsonrpc.RpcError.parse_error()
+            } else {
+                jsonrpc.RpcError.invalid_request_msg(err.message)
+            }
+            return simple_outcome(json_error_response(400, jsonrpc.Id.null(), omit, rpc_err))
+        }
+    }
+
+    match move incoming {
+        .Batch => simple_outcome(json_error_response(
+            400,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("batch requests are not supported"),
+        )),
+        .Single(item) => match move item {
+            .Invalid { id, error } => simple_outcome(json_error_response(400, id, omit, error)),
+            .Notification(note) => handle_post_notification(mut s, req, note, now_ns),
+            .Request(rpc_req) => handle_post_request(mut s, req, rpc_req, now_ns, new_session_id)?,
+        },
+    }
+}
+
+priv fn handle_post_notification(
+    mut s: Server,
+    req: Request,
+    note: jsonrpc.Notification,
+    now_ns: u64,
+) -> Outcome {
+    let hdr_ver = match parse_version_header(req.headers, jsonrpc.Id.null(), true) {
+        .Ok(v) => v,
+        .Err(resp) => return simple_outcome(move resp),
+    }
+    let meta_ver: Option<str> = match extract_meta_protocol_version(note.params) {
+        .Absent => .None,
+        .Str { value } => .Some(value),
+        .Invalid => return simple_outcome(json_error_response(
+            400,
+            jsonrpc.Id.null(),
+            true,
+            jsonrpc.RpcError.invalid_params(
+                "params._meta[\"io.modelcontextprotocol/protocolVersion\"] must be a string",
+            ),
+        )),
+    }
+    let is_modern_hdr = match hdr_ver {
+        .Some(v) => is_modern_version(v),
+        .None => false,
+    }
+    if s.config.era is .ModernOnly || meta_ver is .Some || is_modern_hdr {
+        if meta_ver is .Some(mv) {
+            if hdr_ver is .Some(hv) && hv != mv {
+                return simple_outcome(header_mismatch_response(
+                    jsonrpc.Id.null(),
+                    "Header mismatch: MCP-Protocol-Version does not match _meta",
+                ))
+            }
+            if !is_modern_version(mv) {
+                return simple_outcome(json_error_response(
+                    400,
+                    jsonrpc.Id.null(),
+                    true,
+                    mcp.unsupported_protocol_version(mv),
+                ))
+            }
+        } else if hdr_ver is .Some(hv) && !is_modern_version(hv) {
+            return simple_outcome(json_error_response(
+                400,
+                jsonrpc.Id.null(),
+                true,
+                mcp.unsupported_protocol_version(hv),
+            ))
+        }
+        return simple_outcome(empty_response(202))
+    }
+
+    let sid = match require_session_id_header(req.headers, jsonrpc.Id.null(), false) {
+        .Ok(v) => v,
+        .Err(resp) => return simple_outcome(move resp),
+    }
+    let closed: Vec<u64> = []
+    let .Some(ls) = take_live_session(mut s, sid, now_ns, mut closed) else {
+        return not_found_session(jsonrpc.Id.null(), false, move closed)
+    }
+    let l = move ls
+    let omit = legacy_omit_null_id(l.version)
+    if check_legacy_version_header(req.headers, l.version, jsonrpc.Id.null(), omit) is .Some(resp) {
+        s.sessions.insert(sid, move l)
+        return Outcome { response: move resp, closed_streams: closed }
+    }
+    let event = l.session.feed(req.body)
+    let frames = l.session.take_outbound()
+    s.sessions.insert(sid.clone(), move l)
+    let _ = route_legacy_outbound(mut s, sid, move frames)
+    Outcome {
+        response: empty_response(202),
+        event,
+        session_id: .Some(sid),
+        closed_streams: closed,
+    }
+}
+
+priv fn handle_post_request(
+    mut s: Server,
+    req: Request,
+    rpc_req: jsonrpc.Request,
+    now_ns: u64,
+    new_session_id: Option<str>,
+) -> Outcome fails { Error } {
+    let hdr_ver = match parse_version_header(req.headers, rpc_req.id, true) {
+        .Ok(v) => v,
+        .Err(resp) => return simple_outcome(move resp),
+    }
+    let meta_ver: Option<str> = match extract_meta_protocol_version(rpc_req.params) {
+        .Absent => .None,
+        .Str { value } => .Some(value),
+        .Invalid => return simple_outcome(json_error_response(
+            400,
+            rpc_req.id,
+            true,
+            jsonrpc.RpcError.invalid_params(
+                "params._meta[\"io.modelcontextprotocol/protocolVersion\"] must be a string",
+            ),
+        )),
+    }
+    let is_modern_hdr = match hdr_ver {
+        .Some(v) => is_modern_version(v),
+        .None => false,
+    }
+
+    if meta_ver is .Some || is_modern_hdr || s.config.era is .ModernOnly {
+        return handle_modern_request(mut s, req, rpc_req, hdr_ver, meta_ver, now_ns)
+    }
+
+    if rpc_req.method == "initialize" {
+        return handle_legacy_initialize(mut s, req, rpc_req, hdr_ver, now_ns, new_session_id)?
+    }
+
+    if hdr_ver is .Some(hv) && mcp.Version.parse(hv) is .None {
+        return simple_outcome(json_error_response(
+            400,
+            rpc_req.id,
+            true,
+            mcp.unsupported_protocol_version(hv),
+        ))
+    }
+    handle_legacy_request(mut s, req, rpc_req, now_ns)
+}
+
+priv fn handle_modern_request(
+    mut s: Server,
+    req: Request,
+    rpc_req: jsonrpc.Request,
+    hdr_ver: Option<str>,
+    meta_ver: Option<str>,
+    now_ns: u64,
+) -> Outcome {
+    match meta_ver {
+        .Some(mv) => {
+            match hdr_ver {
+                .Some(hv) => {
+                    if hv != mv {
+                        return simple_outcome(header_mismatch_response(
+                            rpc_req.id,
+                            "Header mismatch: MCP-Protocol-Version does not match _meta",
+                        ))
+                    }
+                }
+                .None => {
+                    if s.config.require_standard_headers is .Strict {
+                        return simple_outcome(header_mismatch_response(
+                            rpc_req.id,
+                            "Header mismatch: missing required MCP-Protocol-Version header",
+                        ))
+                    }
+                }
+            }
+            if !is_modern_version(mv) {
+                return simple_outcome(json_error_response(
+                    400,
+                    rpc_req.id,
+                    true,
+                    mcp.unsupported_protocol_version(mv),
+                ))
+            }
+        }
+        .None => {
+            if hdr_ver is .Some(hv) {
+                if !is_modern_version(hv) {
+                    return simple_outcome(json_error_response(
+                        400,
+                        rpc_req.id,
+                        true,
+                        mcp.unsupported_protocol_version(hv),
+                    ))
+                }
+            } else if s.config.require_standard_headers is .Strict {
+                return simple_outcome(header_mismatch_response(
+                    rpc_req.id,
+                    "Header mismatch: missing required MCP-Protocol-Version header",
+                ))
+            }
+            return simple_outcome(json_error_response(
+                400,
+                rpc_req.id,
+                true,
+                jsonrpc.RpcError.invalid_params(
+                    "missing params._meta[\"io.modelcontextprotocol/protocolVersion\"]",
+                ),
+            ))
+        }
+    }
+
+    if validate_modern_headers(
+        req.headers,
+        rpc_req.method,
+        rpc_req.params,
+        s.config.require_standard_headers,
+        s.config.extra_name_mappings,
+        s.catalog,
+    ) is .Some(msg)
+    {
+        return simple_outcome(header_mismatch_response(rpc_req.id, msg))
+    }
+
+    let .Some(session) = make_session(s) else {
+        return simple_outcome(json_error_response(
+            500,
+            rpc_req.id,
+            true,
+            jsonrpc.RpcError.internal_error("failed to initialize session"),
+        ))
+    }
+    let event = session.feed(req.body)
+    let frames = session.take_outbound()
+    if take_immediate_reply(move frames) is .Some(reply_bytes) {
+        let status = modern_immediate_status(reply_bytes, rpc_req.params)
+        return Outcome {
+            response: json_response(status, move reply_bytes, .None),
+            event,
+        }
+    }
+    if event is .Some(ev) {
+        if event_call_id(ev) is .Some(call_id) {
+            let closed: Vec<u64> = []
+            if !ensure_stream_capacity(mut s, now_ns, mut closed) {
+                return Outcome {
+                    response: too_many_streams_response(rpc_req.id, true),
+                    closed_streams: closed,
+                }
+            }
+            let stream_id = alloc_stream_id(mut s)
+            s.streams.insert(
+                stream_id,
+                new_stream_entry(.Stateless { session: move session, call_id }, true),
+            )
+            return Outcome {
+                response: sse_response(stream_id),
+                event: .Some(move ev),
+                stream_id: .Some(stream_id),
+                closed_streams: closed,
+            }
+        }
+        return Outcome { response: empty_response(202), event: .Some(move ev) }
+    }
+    simple_outcome(empty_response(202))
+}
+
+priv fn handle_legacy_initialize(
+    mut s: Server,
+    req: Request,
+    rpc_req: jsonrpc.Request,
+    hdr_ver: Option<str>,
+    now_ns: u64,
+    new_session_id: Option<str>,
+) -> Outcome fails { Error } {
+    if hdr_ver is .Some(hv) {
+        let ok = match mcp.Version.parse(hv) {
+            .Some(ver) => ver.era() is .Handshake,
+            .None => false,
+        }
+        if !ok {
+            return simple_outcome(json_error_response(
+                400,
+                rpc_req.id,
+                true,
+                mcp.unsupported_protocol_version(hv),
+            ))
+        }
+    }
+    let .Some(raw_sid) = new_session_id else {
+        fail Error {
+            kind: .InvalidSessionId,
+            message: "new_session_id is required for legacy initialize requests",
+        }
+    }
+    let validated_sid = SessionId.parse(raw_sid)?
+    let sid = validated_sid.as_str().to_owned()
+
+    // Check for a live collision BEFORE evicting so a failure never drops evicted stream IDs.
+    if s.sessions.get_view(sid) is .Some(existing) {
+        if !is_expired(existing.last_seen_ns, now_ns, s.config.session_ttl_ns) {
+            fail Error {
+                kind: .InvalidSessionId,
+                message: "new_session_id collides with an active session",
+            }
+        }
+    }
+
+    let closed = s.evict_expired(now_ns)
+    if s.sessions.len() >= s.config.max_sessions {
+        return Outcome {
+            response: json_error_response(
+                503,
+                rpc_req.id,
+                false,
+                jsonrpc.RpcError.internal_error("Service Unavailable: too many active sessions"),
+            ),
+            closed_streams: closed,
+        }
+    }
+
+    let .Some(session) = make_session(s) else {
+        return Outcome {
+            response: json_error_response(
+                500,
+                rpc_req.id,
+                false,
+                jsonrpc.RpcError.internal_error("failed to initialize session"),
+            ),
+            closed_streams: closed,
+        }
+    }
+    let event = session.feed(req.body)
+    let frames = session.take_outbound()
+    let reply_bytes = take_immediate_reply(move frames) ?? []
+    let negotiated: Option<mcp.Version> = match session.phase() {
+        .Initializing { version, .. } => .Some(version),
+        .Ready { version, .. } => .Some(version),
+        .Uninitialized => .None,
+    }
+    if negotiated is .Some(version) {
+        s.sessions.insert(
+            sid.clone(),
+            LegacySession { session: move session, version, last_seen_ns: now_ns },
+        )
+        return Outcome {
+            response: json_response(200, move reply_bytes, .Some(sid.clone())),
+            event,
+            session_id: .Some(sid),
+            closed_streams: closed,
+        }
+    }
+    Outcome {
+        response: json_response(400, move reply_bytes, .None),
+        event,
+        closed_streams: closed,
+    }
+}
+
+priv fn handle_legacy_request(
+    mut s: Server,
+    req: Request,
+    rpc_req: jsonrpc.Request,
+    now_ns: u64,
+) -> Outcome {
+    let sid = match require_session_id_header(req.headers, rpc_req.id, false) {
+        .Ok(v) => v,
+        .Err(resp) => return simple_outcome(move resp),
+    }
+    let closed: Vec<u64> = []
+    let .Some(ls) = take_live_session(mut s, sid, now_ns, mut closed) else {
+        return not_found_session(rpc_req.id, false, move closed)
+    }
+    let l = move ls
+    let omit = legacy_omit_null_id(l.version)
+    if check_legacy_version_header(req.headers, l.version, rpc_req.id, omit) is .Some(resp) {
+        s.sessions.insert(sid, move l)
+        return Outcome { response: move resp, closed_streams: closed }
+    }
+    let event = l.session.feed(req.body)
+    let frames = l.session.take_outbound()
+    s.sessions.insert(sid.clone(), move l)
+
+    let immediate: Option<Vec<u8>> = .None
+    let rest: Vec<mcp.Outbound> = []
+    for i in 0..frames.len() {
+        let f = frames[i].clone()
+        if f.kind is .ImmediateReply && immediate is .None {
+            immediate = .Some(std.bytes.Bytes.into_vec(move f.bytes))
+        } else {
+            rest.push(move f)
+        }
+    }
+    let _ = route_legacy_outbound(mut s, sid, move rest)
+
+    if immediate is .Some(reply_bytes) {
+        return Outcome {
+            response: json_response(200, move reply_bytes, .None),
+            event,
+            session_id: .Some(sid),
+            closed_streams: closed,
+        }
+    }
+    if event is .Some(ev) {
+        if event_call_id(ev) is .Some(call_id) {
+            if !ensure_stream_capacity(mut s, now_ns, mut closed) {
+                cancel_legacy_session_call(mut s, sid, call_id)
+                return Outcome {
+                    response: too_many_streams_response(rpc_req.id, omit),
+                    closed_streams: closed,
+                }
+            }
+            let stream_id = alloc_stream_id(mut s)
+            let kind = StreamKind.LegacyCall {
+                session_id: sid.clone(),
+                call_id,
+            }
+            s.streams.insert(stream_id, new_stream_entry(move kind, omit))
+            return Outcome {
+                response: sse_response(stream_id),
+                event: .Some(move ev),
+                stream_id: .Some(stream_id),
+                session_id: .Some(sid),
+                closed_streams: closed,
+            }
+        }
+        return Outcome {
+            response: empty_response(202),
+            event: .Some(move ev),
+            session_id: .Some(sid),
+            closed_streams: closed,
+        }
+    }
+    Outcome {
+        response: empty_response(202),
+        session_id: .Some(sid),
+        closed_streams: closed,
+    }
+}
+
+priv fn handle_get(mut s: Server, req: Request, now_ns: u64) -> Outcome {
+    if s.config.era is .ModernOnly {
+        return simple_outcome(method_not_allowed("POST"))
+    }
+    if !accepts_media_type(req.headers, "text", "event-stream") {
+        return simple_outcome(json_error_response(
+            406,
+            jsonrpc.Id.null(),
+            false,
+            jsonrpc.RpcError.invalid_request_msg(
+                "Not Acceptable: Accept must include text/event-stream",
+            ),
+        ))
+    }
+    let sid = match lookup_single_header(req.headers, "mcp-session-id") {
+        .Absent => return simple_outcome(method_not_allowed("POST, DELETE")),
+        .Duplicate => return simple_outcome(json_error_response(
+            400,
+            jsonrpc.Id.null(),
+            false,
+            jsonrpc.RpcError.invalid_request_msg("Bad Request: duplicate Mcp-Session-Id header"),
+        )),
+        .One { value } => value,
+    }
+    let closed: Vec<u64> = []
+    let .Some(ls) = take_live_session(mut s, sid, now_ns, mut closed) else {
+        return not_found_session(jsonrpc.Id.null(), false, move closed)
+    }
+    let l = move ls
+    let omit = legacy_omit_null_id(l.version)
+    if check_legacy_version_header(req.headers, l.version, jsonrpc.Id.null(), omit) is .Some(resp) {
+        s.sessions.insert(sid, move l)
+        return Outcome { response: move resp, closed_streams: closed }
+    }
+    s.sessions.insert(sid.clone(), move l)
+    if count_listen_streams(s, sid) >= s.config.max_listen_streams_per_session {
+        return Outcome {
+            response: json_error_response(
+                429,
+                jsonrpc.Id.null(),
+                omit,
+                jsonrpc.RpcError.invalid_request_msg(
+                    "Too Many Requests: too many open GET streams for session",
+                ),
+            ),
+            closed_streams: closed,
+        }
+    }
+    if !ensure_stream_capacity(mut s, now_ns, mut closed) {
+        return Outcome {
+            response: too_many_streams_response(jsonrpc.Id.null(), omit),
+            closed_streams: closed,
+        }
+    }
+    let stream_id = alloc_stream_id(mut s)
+    s.streams.insert(
+        stream_id,
+        new_stream_entry(.LegacyListen { session_id: sid.clone() }, omit),
+    )
+    Outcome {
+        response: sse_response(stream_id),
+        stream_id: .Some(stream_id),
+        session_id: .Some(sid),
+        closed_streams: closed,
+    }
+}
+
+priv fn handle_delete(mut s: Server, req: Request, now_ns: u64) -> Outcome {
+    if s.config.era is .ModernOnly {
+        return simple_outcome(method_not_allowed("POST"))
+    }
+    let sid = match require_session_id_header(req.headers, jsonrpc.Id.null(), false) {
+        .Ok(v) => v,
+        .Err(resp) => return simple_outcome(move resp),
+    }
+    let closed: Vec<u64> = []
+    let .Some(ls) = take_live_session(mut s, sid, now_ns, mut closed) else {
+        return not_found_session(jsonrpc.Id.null(), false, move closed)
+    }
+    let l = move ls
+    let omit = legacy_omit_null_id(l.version)
+    if check_legacy_version_header(req.headers, l.version, jsonrpc.Id.null(), omit) is .Some(resp) {
+        s.sessions.insert(sid, move l)
+        return Outcome { response: move resp, closed_streams: closed }
+    }
+    close_session_streams(mut s, sid, mut closed)
+    Outcome {
+        response: empty_response(204),
+        session_id: .Some(sid),
+        closed_streams: closed,
+    }
+}
+
+priv fn parse_version_header(
+    headers: [Header],
+    id: jsonrpc.Id,
+    omit_null_id: bool,
+) -> std.Result<Option<str>, Response> {
+    match lookup_single_header(headers, "mcp-protocol-version") {
+        .Absent => .Ok(.None),
+        .One { value } => .Ok(.Some(value)),
+        .Duplicate => .Err(json_error_response(
+            400,
+            id,
+            omit_null_id,
+            jsonrpc.RpcError.new(
+                ERROR_HEADER_MISMATCH,
+                "Header mismatch: duplicate MCP-Protocol-Version header",
+            ),
+        )),
+    }
+}
+
+priv fn require_session_id_header(
+    headers: [Header],
+    id: jsonrpc.Id,
+    omit_null_id: bool,
+) -> std.Result<str, Response> {
+    match lookup_single_header(headers, "mcp-session-id") {
+        .Absent => .Err(json_error_response(
+            400,
+            id,
+            omit_null_id,
+            jsonrpc.RpcError.invalid_request_msg("Bad Request: No valid session ID provided"),
+        )),
+        .Duplicate => .Err(json_error_response(
+            400,
+            id,
+            omit_null_id,
+            jsonrpc.RpcError.invalid_request_msg("Bad Request: duplicate Mcp-Session-Id header"),
+        )),
+        .One { value } => .Ok(value),
+    }
+}
+
+priv fn check_legacy_version_header(
+    headers: [Header],
+    negotiated: mcp.Version,
+    id: jsonrpc.Id,
+    omit_null_id: bool,
+) -> Option<Response> {
+    match lookup_single_header(headers, "mcp-protocol-version") {
+        .Absent => .None,
+        .Duplicate => .Some(json_error_response(
+            400,
+            id,
+            omit_null_id,
+            jsonrpc.RpcError.invalid_request_msg(
+                "Bad Request: duplicate MCP-Protocol-Version header",
+            ),
+        )),
+        .One { value } => {
+            if legacy_version_matches(value, negotiated) {
+                .None
+            } else {
+                .Some(json_error_response(
+                    400,
+                    id,
+                    omit_null_id,
+                    jsonrpc.RpcError.invalid_request_msg(
+                        "Bad Request: MCP-Protocol-Version does not match session",
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+priv fn new_stream_entry(move kind: StreamKind, omit_null_id: bool) -> StreamEntry {
+    StreamEntry {
+        kind,
+        sse_buf: [],
+        raw_reply: .None,
+        saw_notification: false,
+        finished: false,
+        omit_null_id,
+    }
+}
+
+priv fn ensure_stream_capacity(mut s: Server, now_ns: u64, mut closed: Vec<u64>) -> bool {
+    if s.streams.len() < s.config.max_streams {
+        return true
+    }
+    let evicted = s.evict_expired(now_ns)
+    closed.append_move(move evicted)
+    s.streams.len() < s.config.max_streams
+}
+
+priv fn count_listen_streams(s: Server, sid: str) -> u64 {
+    let ids = s.streams.keys_cloned()
+    let count: u64 = 0
+    for i in 0..ids.len() {
+        if s.streams.get_view(ids[i]) is .Some(entry) {
+            if entry.kind is .LegacyListen { session_id } && session_id == sid {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn cancel_legacy_session_call(mut s: Server, sid: str, call_id: mcp.CallId) {
+    let .Some(ls) = s.sessions.remove(sid) else { return }
+    let l = move ls
+    let _ = l.session.cancel(call_id)
+    s.sessions.insert(sid.clone(), move l)
+}
+
+priv fn make_session(s: Server) -> Option<mcp.Session> {
+    match try mcp.Session.new(s.config.session.clone(), s.catalog.clone()) {
+        .Ok(sess) => .Some(sess),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_expired(last_seen_ns: u64, now_ns: u64, ttl_ns: u64) -> bool {
+    now_ns >= last_seen_ns && (now_ns - last_seen_ns) >= ttl_ns
+}
+
+priv fn take_live_session(
+    mut s: Server,
+    sid: str,
+    now_ns: u64,
+    mut closed: Vec<u64>,
+) -> Option<LegacySession> {
+    let .Some(entry) = s.sessions.remove(sid) else { return .None }
+    if is_expired(entry.last_seen_ns, now_ns, s.config.session_ttl_ns) {
+        close_session_streams(mut s, sid, mut closed)
+        return .None
+    }
+    let e = move entry
+    if now_ns > e.last_seen_ns {
+        e.last_seen_ns = now_ns
+    }
+    .Some(e)
+}
+
+priv fn close_session_streams(mut s: Server, sid: str, mut closed: Vec<u64>) {
+    let ids = s.streams.keys_cloned()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let belongs = match s.streams.get_view(id) {
+            .Some(entry) => match entry.kind {
+                .LegacyCall { session_id, .. } => session_id == sid,
+                .LegacyListen { session_id } => session_id == sid,
+                .Stateless => false,
+            },
+            .None => false,
+        }
+        if belongs {
+            let _ = s.streams.remove(id)
+            closed.push(id)
+        }
+    }
+}
+
+priv fn alloc_stream_id(mut s: Server) -> u64 {
+    let id = s.next_stream_id
+    s.next_stream_id += 1
+    id
+}
+
+priv fn is_modern_version(raw: str) -> bool {
+    match mcp.Version.parse(raw) {
+        .Some(v) => v.era() is .Modern,
+        .None => false,
+    }
+}
+
+priv fn legacy_version_matches(raw: str, negotiated: mcp.Version) -> bool {
+    match mcp.Version.parse(raw) {
+        .Some(v) => v.era() is .Handshake && v == negotiated,
+        .None => false,
+    }
+}
+
+priv fn legacy_omit_null_id(v: mcp.Version) -> bool {
+    v == .V2025_11_25
+}
+
+priv fn default_omit_null_id(era: EraPolicy) -> bool {
+    era is .ModernOnly
+}
+
+priv fn event_call_id(ev: mcp.Event) -> Option<mcp.CallId> {
+    match ev {
+        .CallTool { call } => .Some(call.id),
+        .ListResources { request } => .Some(request.id),
+        .ReadResource { request } => .Some(request.id),
+        .ListPrompts { request } => .Some(request.id),
+        .GetPrompt { request } => .Some(request.id),
+        .Request { request } => .Some(request.id),
+        .Initialized | .Cancelled | .LogLevelChanged => .None,
+    }
+}
+
+priv fn take_immediate_reply(move frames: Vec<mcp.Outbound>) -> Option<Vec<u8>> {
+    for i in 0..frames.len() {
+        if frames[i].kind is .ImmediateReply {
+            return .Some(frames[i].bytes.view_of().to_vec())
+        }
+    }
+    .None
+}
+
+/// Appends one SSE-framed notification if it has no embedded CR/LF and fits within `max_buf`.
+priv fn push_sse_notification(mut dst: Vec<u8>, json_line: [u8], max_buf: u64) -> bool {
+    let .Ok(framed) = try format_sse_message(json_line) else { return false }
+    if dst.len().saturating_add(framed.len()) > max_buf {
+        return false
+    }
+    dst.append_move(move framed)
+    true
+}
+
+/// Applies outbound frames to a stateless call stream. Returns `false` if any `CallNotification`
+/// for `call_id` was dropped (final `Reply` is never dropped).
+priv fn apply_call_frames(
+    mut entry: StreamEntry,
+    call_id: mcp.CallId,
+    move frames: Vec<mcp.Outbound>,
+    max_buf: u64,
+) -> bool {
+    let all_kept = true
+    for i in 0..frames.len() {
+        let line = frames[i].bytes.view_of()
+        match frames[i].kind {
+            .CallNotification { call } => {
+                if call == call_id {
+                    if push_sse_notification(mut entry.sse_buf, line, max_buf) {
+                        entry.saw_notification = true
+                    } else {
+                        all_kept = false
+                    }
+                }
+            }
+            .Reply { call } => {
+                if call == call_id {
+                    entry.raw_reply = .Some(line.to_vec())
+                    entry.finished = true
+                }
+            }
+            .ImmediateReply | .Notification => {}
+        }
+    }
+    all_kept
+}
+
+/// Routes outbound frames for a legacy session. Unsolicited `.Notification` frames are delivered
+/// to at most one open `LegacyListen` stream (never broadcast). Returns `false` if any
+/// `CallNotification` was dropped.
+priv fn route_legacy_outbound(mut s: Server, sid: str, move frames: Vec<mcp.Outbound>) -> bool {
+    if frames.is_empty() {
+        return true
+    }
+    let max_buf = s.config.max_stream_buffer_bytes
+    let all_kept = true
+    let ids = s.streams.keys_cloned()
+    for i in 0..frames.len() {
+        let line = frames[i].bytes.view_of()
+        match frames[i].kind {
+            .CallNotification { call } => {
+                for j in 0..ids.len() {
+                    let id = ids[j]
+                    if is_legacy_call_stream(s, id, sid, call) {
+                        if s.streams.remove(id) is .Some(entry) {
+                            let e = move entry
+                            if push_sse_notification(mut e.sse_buf, line, max_buf) {
+                                e.saw_notification = true
+                            } else {
+                                all_kept = false
+                            }
+                            s.streams.insert(id, move e)
+                        }
+                        break
+                    }
+                }
+            }
+            .Reply { call } => {
+                for j in 0..ids.len() {
+                    let id = ids[j]
+                    if is_legacy_call_stream(s, id, sid, call) {
+                        if s.streams.remove(id) is .Some(entry) {
+                            let e = move entry
+                            e.raw_reply = .Some(line.to_vec())
+                            e.finished = true
+                            s.streams.insert(id, move e)
+                        }
+                        break
+                    }
+                }
+            }
+            .Notification => {
+                // Deliver to a single connected GET stream per MCP 2025-06-18 / 2025-11-25.
+                for j in 0..ids.len() {
+                    let id = ids[j]
+                    let is_listen = match s.streams.get_view(id) {
+                        .Some(e) => e.kind is .LegacyListen { session_id } && session_id == sid,
+                        .None => false,
+                    }
+                    if is_listen {
+                        if s.streams.remove(id) is .Some(entry) {
+                            let e = move entry
+                            let _ = push_sse_notification(mut e.sse_buf, line, max_buf)
+                            s.streams.insert(id, move e)
+                        }
+                        break
+                    }
+                }
+            }
+            .ImmediateReply => {}
+        }
+    }
+    all_kept
+}
+
+priv fn is_legacy_call_stream(s: Server, id: u64, sid: str, call: mcp.CallId) -> bool {
+    match s.streams.get_view(id) {
+        .Some(e) => match e.kind {
+            .LegacyCall { session_id, call_id, .. } => session_id == sid && call_id == call,
+            .Stateless | .LegacyListen => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn is_modern_stream(s: Server, id: u64) -> bool {
+    match s.streams.get_view(id) {
+        .Some(e) => e.kind is .Stateless,
+        .None => false,
+    }
+}
+
+priv fn reply_error_code(reply_bytes: [u8]) -> Option<i64> {
+    let .Some(err_raw) = json_last_field_slice(reply_bytes, "error") else { return .None }
+    let .Some(code_raw) = json_last_field_slice(err_raw, "code") else { return .None }
+    let cur = std.json.Cursor.new(code_raw)
+    let .Ok(code) = try cur.as_i64() else { return .None }
+    .Some(code)
+}
+
+priv fn modern_error_status(code: i64) -> u16 {
+    if code == -32601 {
+        404
+    } else if code == -32022 || code == -32021 || code == -32020
+        || code == -32600 || code == -32700
+    {
+        400
+    } else {
+        200
+    }
+}
+
+priv fn modern_reply_status(reply_bytes: [u8]) -> u16 {
+    match reply_error_code(reply_bytes) {
+        .Some(code) => modern_error_status(code),
+        .None => 200,
+    }
+}
+
+priv fn modern_immediate_status(reply_bytes: [u8], params: Option<str>) -> u16 {
+    let .Some(code) = reply_error_code(reply_bytes) else { return 200 }
+    // Missing or non-object required _meta fields must return HTTP 400; other -32602 errors
+    // (such as SEP-2164 resource-not-found) stay in-band on HTTP 200.
+    if code == -32602 && !has_meta_client_capabilities(params) {
+        return 400
+    }
+    modern_error_status(code)
+}
+
+priv fn allow_header_value(era: EraPolicy) -> str {
+    match era {
+        .ModernOnly => "POST",
+        .Dual => "GET, POST, DELETE",
+    }
+}
+
+priv fn simple_outcome(move response: Response) -> Outcome {
+    Outcome { response }
+}
+
+priv fn empty_response(status: u16) -> Response {
+    Response { status, headers: [], body: .Empty }
+}
+
+priv fn method_not_allowed(allow: str) -> Response {
+    Response {
+        status: 405,
+        headers: [Header { name: "Allow", value: allow.clone() }],
+        body: .Empty,
+    }
+}
+
+priv fn header_mismatch_response(id: jsonrpc.Id, message: str) -> Response {
+    json_error_response(
+        400,
+        id,
+        true,
+        jsonrpc.RpcError.new(ERROR_HEADER_MISMATCH, message.clone()),
+    )
+}
+
+priv fn too_many_streams_response(id: jsonrpc.Id, omit_null_id: bool) -> Response {
+    json_error_response(
+        503,
+        id,
+        omit_null_id,
+        jsonrpc.RpcError.internal_error("Service Unavailable: too many open streams"),
+    )
+}
+
+priv fn not_found_session(id: jsonrpc.Id, omit_null_id: bool, move closed: Vec<u64>) -> Outcome {
+    Outcome {
+        response: json_error_response(
+            404,
+            id,
+            omit_null_id,
+            jsonrpc.RpcError.invalid_request_msg("Session not found"),
+        ),
+        closed_streams: closed,
+    }
+}
+
+priv fn json_response(status: u16, move bytes: Vec<u8>, session_id: Option<str>) -> Response {
+    let headers: Vec<Header> = [Header { name: "Content-Type", value: "application/json" }]
+    if session_id is .Some(sid) {
+        headers.push(Header { name: "Mcp-Session-Id", value: sid.clone() })
+    }
+    Response { status, headers, body: .Json { bytes } }
+}
+
+priv fn sse_response(stream_id: u64) -> Response {
+    Response {
+        status: 200,
+        headers: [
+            Header { name: "Content-Type", value: "text/event-stream" },
+            Header { name: "Cache-Control", value: "no-cache" },
+            Header { name: "X-Accel-Buffering", value: "no" },
+        ],
+        body: .Sse { stream_id, initial: [] },
+    }
+}
+
+priv fn json_error_bytes(
+    id: jsonrpc.Id,
+    omit_null_id: bool,
+    error: jsonrpc.RpcError,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if id.is_null() && omit_null_id {
+        out.push_str("{\"jsonrpc\":\"2.0\",\"error\":")
+        jsonrpc.encode_rpc_error_object_into(error, mut out)
+        out.push_byte('}')
+    } else {
+        jsonrpc.encode_error_into(id, error, mut out)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn json_error_response(
+    status: u16,
+    id: jsonrpc.Id,
+    omit_null_id: bool,
+    error: jsonrpc.RpcError,
+) -> Response {
+    json_response(status, json_error_bytes(id, omit_null_id, error), .None)
+}

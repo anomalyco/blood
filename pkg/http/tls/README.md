@@ -51,7 +51,7 @@ package-private helpers.
   without calling `std.sys.Net.close`, so the caller retains ownership of the
   underlying descriptor or token as promised by `http.Tls.connect`.
 - `connect_start(fd_raw_or_token, config)` performs the same validation, setup,
-  and `tls.TlsHandshake.client` construction without blocking on handshake I/O,
+  and `tls.Tls.open_client` construction without blocking on handshake I/O,
   leaving descriptor ownership with the caller on error and transferring it to
   the returned linear `http.TlsStream` on success. `handshake_within(s,
   timeout_ns)` advances that single in-progress handshake (and flushes the
