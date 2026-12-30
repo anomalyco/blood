@@ -18,7 +18,7 @@ The runner lives in `apps/bdev/tls_bogo/` and is invoked as `blood-dev tls-bogo`
 
 ## Run
 
-Prerequisites: `blood`, `git`, `go`.
+Prerequisites: `blood`, `git`, `go`. On POSIX, when a persistent cache directory is active (`BOGO_CACHE_DIR` set or `HOME` non-empty), ownership checks also require `/usr/bin/id` (or `/bin/id`) and `/usr/bin/stat` (or `/bin/stat`).
 
 ```sh
 blood-dev tls-bogo
