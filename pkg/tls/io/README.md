@@ -5,7 +5,7 @@
 >
 > `tls.io` wraps [Blood's TLS 1.3 implementation](../README.md). See the [security policy](../../../.github/SECURITY.md).
 
-`tls.io` connects the sans-I/O TLS state machines in `pkg/tls` to non-blocking sockets. It owns each `std.os.Fd` until the handshake or stream closes.
+`tls.io` connects the sans-I/O TLS state machines in `pkg/tls` to non-blocking sockets and loads OS root certificates via `system_trust_store()` (`needs { std.sys.TlsRoots }`, keeping `pkg/tls` at `caps: []`). It owns each `std.os.Fd` until the handshake or stream closes.
 
 ## Handshake
 

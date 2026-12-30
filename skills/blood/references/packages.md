@@ -98,9 +98,9 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `mcp.tasks` (early) | MCP server, client and extensions | pure |
 | `mcp.testing` (early) | MCP server, client and extensions | pure |
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
-| `tls` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs` |
+| `tls` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | pure |
 | `tls.io` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs`, `Net` |
-| `tls.awslc` (early) | AWS-LC `tls.Tls` | `Fs`, `Random`, `ffi` |
+| `tls.awslc` (early) | AWS-LC `tls.Tls` | `Random`, `ffi` |
 
 ## Text and search
 
