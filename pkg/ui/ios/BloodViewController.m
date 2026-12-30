@@ -336,6 +336,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     _link.paused = YES;
+    [self updateLinkFrameRate];
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     [self resume:nil];
 }
@@ -370,15 +371,29 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     return YES;
 }
 
+- (void)updateLinkFrameRate {
+    if (!_link) return;
+    NSInteger maxHz = self.window.screen.maximumFramesPerSecond;
+    if (maxHz > 60) {
+        float maxFps = (float)maxHz;
+        // Match shell_mac.m's 80 Hz floor, clamped so min <= preferred <= max.
+        float minFps = fminf(80.0f, maxFps);
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(minFps, maxFps, maxFps);
+    } else {
+        _link.preferredFrameRateRange = CAFrameRateRangeDefault;
+    }
+}
+
 - (void)updateLinkPaused {
     _link.paused = _suspended ||
         (!_retry && !_pendingResize && !_flingActive && !_wantsFrame);
 }
 
-// Returns NO only when a pending terminal Scroll was attempted and send: returned NO.
+// Returns NO when a pending terminal Scroll could not be sent (suspended or send: returned NO).
 - (BOOL)flushPendingScrollEnd {
     uint32_t mods = _pendingScrollEndMods;
     if (!mods) return YES;
+    if (_suspended) return NO;
     _pendingScrollEndMods = 0;
     if (!_renderer) return YES;
     if (![self send:Scroll mods:mods a:0 b:0 text:nil]) {
@@ -411,6 +426,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 - (void)resume:(NSNotification *)notification {
     (void)notification;
     _suspended = NO;
+    [self updateLinkFrameRate];
     _size = CGSizeZero;
     [self setNeedsLayout];
 }
@@ -830,6 +846,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
+    if (_suspended) return;
     UITouch *touch = touches.anyObject;
     if (!touch) return;
     CGPoint p = [touch locationInView:self];
