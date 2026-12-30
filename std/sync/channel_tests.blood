@@ -4403,126 +4403,197 @@ priv fn unb_churn_backoff(
     true
 }
 
+/// Atomically latches either `64` (startup skip) or `128` (startup go) in `gate` — strictly
+/// mutually exclusive — returning `true` iff `bit` is the winning decision.
+priv fn unb_churn_latch_start(gate: Atomic<u32>, gate_a: u64, bit: u32) -> bool {
+    loop {
+        let g = gate.load(.Acquire)
+        if (g & 192u32) != 0u32 { return (g & bit) != 0u32 }
+        let (_, won) = gate.compare_exchange(g, g | bit, .AcqRel, .Acquire)
+        if won {
+            std.rt.wake_all_u32(gate_a)
+            return true
+        }
+    }
+}
+
+/// Abortable startup handshake for an `OffPoolTasks` consumer/drainer fork. Returns `true` only
+/// once both workers are simultaneously executing on OS threads distinct from `caller_tid` and the
+/// producer latches `128` (go). Returns `false` (latching `64`, skip) immediately if the fork ran
+/// inline on `caller_tid`, or if the peer failed to start within 2 s before any item was sent.
+priv fn unb_churn_worker_ready(gate: Atomic<u32>, gate_a: u64, ready_bit: u32, caller_tid: u64) -> bool {
+    if std.perf.thread_id() == caller_tid {
+        let _ = unb_churn_latch_start(gate, gate_a, 64u32)
+        return false
+    }
+    if (gate.load(.Acquire) & 64u32) != 0u32 { return false }
+    let _ = std.rt.atomic_fetch_or_at<u32>(gate_a, ready_bit, .Release)
+    std.rt.wake_all_u32(gate_a)
+    let s0 = std.rt.monotonic_ns()
+    let parks: u32 = 0
+    loop {
+        let g = gate.load(.Acquire)
+        if (g & 128u32) != 0u32 { return true }
+        if (g & 64u32) != 0u32 { return false }
+        if parks >= 20_000u32 || (s0 != 0 && std.rt.monotonic_ns().saturating_sub(s0) >= 2_000_000_000) {
+            return !unb_churn_latch_start(gate, gate_a, 64u32)
+        }
+        std.rt.park_point(gate_a, g, .Some(100_000))
+        parks += 1
+    }
+}
+
 test "Channel.unbounded segmented list: drain under churn reserves at most observed occupancy" {
     if std.perf.steps() != 0 || std.os.target_os() == 3 { return }
     // `OffPoolTasks` is backed by the bounded blocking pool (subject to the shared OS-thread
-    // budget), so fork only `c` and `d`, run the producer on the calling thread, and skip when
-    // fewer than two blocking-worker slots are free.
-    let (blk_tot, blk_idle, blk_queued) = std.rt.blocking_counts()
-    let blk_busy = blk_tot.saturating_sub(blk_idle)
-    if std.rt.blocking_width().saturating_sub(blk_busy) < 2 || blk_queued != 0 {
-        std.test.skip("requires at least 2 free OffPoolTasks blocking workers")
-    }
+    // budget) and may queue or run a fork inline on overload/spawn failure. Fork only `c` and `d`,
+    // run the producer on the calling thread, and use an abortable startup handshake (before
+    // sending item 1) so unavailable concurrency skips cleanly while mid-test watchdog timeouts
+    // (bit 8) always fail.
+    let caller_tid = std.perf.thread_id()
+    // Verify inline-fallback abort and `64`/`128` latch mutual exclusion directly.
+    let g_probe = Atomic.new<u32>(0)
+    let g_probe_a = atomic_addr_of(g_probe)
+    assert !unb_churn_worker_ready(g_probe, g_probe_a, 16u32, caller_tid)
+    assert !unb_churn_latch_start(g_probe, g_probe_a, 128u32)
+    assert Atomic.into_inner(move g_probe) == 64u32
+    let g_go = Atomic.new<u32>(0)
+    let g_go_a = atomic_addr_of(g_go)
+    assert unb_churn_latch_start(g_go, g_go_a, 128u32)
+    assert !unb_churn_latch_start(g_go, g_go_a, 64u32)
+    assert Atomic.into_inner(move g_go) == 128u32
     let ch = Channel.unbounded<u64>()
     let n: u64 = 4_000
-    let t0 = std.rt.monotonic_ns()
     let max_cap_seen = Atomic.new<u64>(0)
     let got_sum = Atomic.new<u64>(0)
     let recv_n = Atomic.new<u64>(0)
     let drained_n = Atomic.new<u64>(0)
-    // Bits: 1 = consumer popped >= 1, 2 = drainer drained >= 1, 4 = producer done, 8 = timed out.
+    // Bits: 1 = consumer popped >= 1, 2 = drainer drained >= 1, 4 = producer done, 8 = timed out,
+    // 16 = consumer ready, 32 = drainer ready, 64 = startup skip, 128 = startup go.
     let gate = Atomic.new<u32>(0)
     let gate_a = atomic_addr_of(gate)
     let sent: u64 = 0
     provide { std.tasks.Tasks = std.rt.OffPoolTasks } {
         scope {
             let c = fork {
-                let ln: u64 = 0
-                let ls: u64 = 0
-                let spins: u32 = 0
-                let parks: u32 = 0
-                let peer_seen = false
-                loop {
-                    match ch.try_recv() {
-                        .Ok(v) => {
+                if unb_churn_worker_ready(gate, gate_a, 16u32, caller_tid) {
+                    let t0 = std.rt.monotonic_ns()
+                    let ln: u64 = 0
+                    let ls: u64 = 0
+                    let spins: u32 = 0
+                    let parks: u32 = 0
+                    let peer_seen = false
+                    loop {
+                        match ch.try_recv() {
+                            .Ok(v) => {
+                                if ln == 0 {
+                                    let _ = std.rt.atomic_fetch_or_at<u32>(gate_a, 1u32, .Release)
+                                    std.rt.wake_all_u32(gate_a)
+                                }
+                                ln += 1
+                                ls += v
+                                spins = 0
+                                if !peer_seen {
+                                    loop {
+                                        let g = gate.load(.Acquire)
+                                        if (g & 14u32) != 0u32 { peer_seen = true; break }
+                                        if !unb_churn_backoff(gate_a, g, t0, mut spins, mut parks) {
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            .Err(_) => {
+                                let g = gate.load(.Acquire)
+                                if (g & 8u32) != 0u32 { break }
+                                if (g & 4u32) != 0u32 && ch.len() == 0 { break }
+                                if !unb_churn_backoff(gate_a, g, t0, mut spins, mut parks) { break }
+                            }
+                        }
+                    }
+                    recv_n.store(ln, .Release)
+                    let _ = got_sum.fetch_add(ls, .Relaxed)
+                }
+            }
+            let d = fork {
+                if unb_churn_worker_ready(gate, gate_a, 32u32, caller_tid) {
+                    let t0 = std.rt.monotonic_ns()
+                    let ln: u64 = 0
+                    let ls: u64 = 0
+                    let mc: u64 = 0
+                    let spins: u32 = 0
+                    let parks: u32 = 0
+                    let peer_seen = false
+                    loop {
+                        let batch: Vec<u64> = []
+                        let k = ch.drain(mut batch)
+                        if batch.cap() > mc { mc = batch.cap() }
+                        for i in 0..k { ls += batch[i] }
+                        if k > 0 {
                             if ln == 0 {
-                                let _ = std.rt.atomic_fetch_or_at<u32>(gate_a, 1u32, .Release)
+                                let _ = std.rt.atomic_fetch_or_at<u32>(gate_a, 2u32, .Release)
                                 std.rt.wake_all_u32(gate_a)
                             }
-                            ln += 1
-                            ls += v
+                            ln += k
                             spins = 0
                             if !peer_seen {
                                 loop {
                                     let g = gate.load(.Acquire)
-                                    if (g & 14u32) != 0u32 { peer_seen = true; break }
-                                    if !unb_churn_backoff(gate_a, g, t0, mut spins, mut parks) {
-                                        break
-                                    }
+                                    if (g & 13u32) != 0u32 { peer_seen = true; break }
+                                    if !unb_churn_backoff(gate_a, g, t0, mut spins, mut parks) { break }
                                 }
                             }
-                        }
-                        .Err(_) => {
+                        } else {
                             let g = gate.load(.Acquire)
                             if (g & 8u32) != 0u32 { break }
                             if (g & 4u32) != 0u32 && ch.len() == 0 { break }
                             if !unb_churn_backoff(gate_a, g, t0, mut spins, mut parks) { break }
                         }
                     }
+                    max_cap_seen.store(mc, .Release)
+                    drained_n.store(ln, .Release)
+                    let _ = got_sum.fetch_add(ls, .Relaxed)
                 }
-                recv_n.store(ln, .Release)
-                let _ = got_sum.fetch_add(ls, .Relaxed)
             }
-            let d = fork {
-                let ln: u64 = 0
-                let ls: u64 = 0
-                let mc: u64 = 0
-                let spins: u32 = 0
-                let parks: u32 = 0
-                let peer_seen = false
-                loop {
-                    let batch: Vec<u64> = []
-                    let k = ch.drain(mut batch)
-                    if batch.cap() > mc { mc = batch.cap() }
-                    for i in 0..k { ls += batch[i] }
-                    if k > 0 {
-                        if ln == 0 {
-                            let _ = std.rt.atomic_fetch_or_at<u32>(gate_a, 2u32, .Release)
-                            std.rt.wake_all_u32(gate_a)
+            // Wait for both `c` and `d` to be concurrently live off-thread before sending item 1.
+            let s0 = std.rt.monotonic_ns()
+            let s_parks: u32 = 0
+            let started = loop {
+                let g = gate.load(.Acquire)
+                if (g & 64u32) != 0u32 { break false }
+                if (g & 48u32) == 48u32 { break unb_churn_latch_start(gate, gate_a, 128u32) }
+                if s_parks >= 20_000u32 || (s0 != 0 && std.rt.monotonic_ns().saturating_sub(s0) >= 2_000_000_000) {
+                    break !unb_churn_latch_start(gate, gate_a, 64u32)
+                }
+                std.rt.park_point(gate_a, g, .Some(100_000))
+                s_parks += 1
+            }
+            if started {
+                // Bounded producer runs on the calling thread and keeps at most 64 items live while
+                // advancing head/tail. Both `c` and `d` pause after their first hit until the other
+                // also consumes (at most 1 item for `c` and 128 items across two 64-item drain
+                // passes for `d`), so both are active well before `i == 257` of 4,000.
+                let t0 = std.rt.monotonic_ns()
+                let p_spins: u32 = 0
+                let p_parks: u32 = 0
+                for i in 1u64..=n {
+                    if i == 257 {
+                        loop {
+                            let g = gate.load(.Acquire)
+                            if (g & 8u32) != 0u32 || (g & 3u32) == 3u32 { break }
+                            if !unb_churn_backoff(gate_a, g, t0, mut p_spins, mut p_parks) { break }
                         }
-                        ln += k
-                        spins = 0
-                        if !peer_seen {
-                            loop {
-                                let g = gate.load(.Acquire)
-                                if (g & 13u32) != 0u32 { peer_seen = true; break }
-                                if !unb_churn_backoff(gate_a, g, t0, mut spins, mut parks) { break }
-                            }
-                        }
-                    } else {
+                    }
+                    while ch.len() >= 64 {
                         let g = gate.load(.Acquire)
                         if (g & 8u32) != 0u32 { break }
-                        if (g & 4u32) != 0u32 && ch.len() == 0 { break }
-                        if !unb_churn_backoff(gate_a, g, t0, mut spins, mut parks) { break }
-                    }
-                }
-                max_cap_seen.store(mc, .Release)
-                drained_n.store(ln, .Release)
-                let _ = got_sum.fetch_add(ls, .Relaxed)
-            }
-            // Bounded producer runs on the calling thread and keeps at most 64 items live while
-            // advancing head/tail. Both `c` and `d` pause after their first hit until the other
-            // also consumes (at most 1 item for `c` and 128 items across two 64-item drain passes
-            // for `d`), so both are active well before `i == 257` of 4,000.
-            let p_spins: u32 = 0
-            let p_parks: u32 = 0
-            for i in 1u64..=n {
-                if i == 257 {
-                    loop {
-                        let g = gate.load(.Acquire)
-                        if (g & 8u32) != 0u32 || (g & 3u32) == 3u32 { break }
                         if !unb_churn_backoff(gate_a, g, t0, mut p_spins, mut p_parks) { break }
                     }
+                    if (gate.load(.Acquire) & 8u32) != 0u32 { break }
+                    assert ch.try_send(i).is_ok()
+                    sent += 1
+                    p_spins = 0
                 }
-                while ch.len() >= 64 {
-                    let g = gate.load(.Acquire)
-                    if (g & 8u32) != 0u32 { break }
-                    if !unb_churn_backoff(gate_a, g, t0, mut p_spins, mut p_parks) { break }
-                }
-                if (gate.load(.Acquire) & 8u32) != 0u32 { break }
-                assert ch.try_send(i).is_ok()
-                sent += 1
-                p_spins = 0
             }
             let _ = std.rt.atomic_fetch_or_at<u32>(gate_a, 4u32, .Release)
             std.rt.wake_all_u32(gate_a)
@@ -4534,12 +4605,18 @@ test "Channel.unbounded segmented list: drain under churn reserves at most obser
     let rn = Atomic.into_inner(move recv_n)
     let dn = Atomic.into_inner(move drained_n)
     let mc = Atomic.into_inner(move max_cap_seen)
+    let gs = Atomic.into_inner(move got_sum)
+    Channel.release(move ch)
+    if (final_gate & 64u32) != 0u32 {
+        std.test.skip("requires 2 concurrent OffPoolTasks blocking workers")
+        return
+    }
+    assert (final_gate & 128u32) != 0u32
     assert (final_gate & 8u32) == 0u32
     assert sent == n
     assert rn > 0 && dn > 0
     assert rn + dn == n
-    assert Atomic.into_inner(move got_sum) == n * (n + 1) / 2
+    assert gs == n * (n + 1) / 2
     // Peak live occupancy is <= 64 (two drain passes <= 128); never inflated toward `n` (4,000).
     assert mc > 0 && mc <= 512
-    Channel.release(move ch)
 }
