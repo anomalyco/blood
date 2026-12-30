@@ -189,6 +189,56 @@ test "shared JSON flush accumulates quoted rejections across batches" {
     }
 }
 
+test "invalid config fails before draining batch or shared batch" {
+    let bad = Exporter.new(Config { headers: [header("Host", "x")] })
+    let good = Exporter.new()
+    let batch = otel.BatchProcessor.new(
+        otel.Resource {}, otel.BatchConfig { max_export_batch_size: 2 },
+    )
+    let shared = shared_batch()
+    defer otel.SharedBatchProcessor.release(move shared)
+    provide { std.sys.Clock.Fixed, http.Client.Stub(stub(reply(200))) } {
+        assert bad.flush_batch(mut batch)?.partial_success is .None
+        assert bad.flush_shared_batch(shared)?.partial_success is .None
+        assert bad.flush_shared_all(shared)? == otel.BatchStats {}
+        for name in ["first", "second", "third"] {
+            assert batch.on_end(span(name))
+            assert shared.on_end(span(name))
+        }
+        assert try { let _ = bad.flush_batch(mut batch)?; false } catch {
+            Error.InvalidHeader => true,
+            err => fail err,
+        }
+        assert try { let _ = bad.flush_shared_batch(shared)?; false } catch {
+            Error.InvalidHeader => true,
+            err => fail err,
+        }
+        assert try { let _ = bad.flush_shared_all(shared)?; false } catch {
+            Error.InvalidHeader => true,
+            err => fail err,
+        }
+        let expected = otel.BatchStats { enqueued: 3, queued: 3 }
+        assert batch.stats() == expected
+        assert shared.stats() == expected
+        check_calls(0)
+        assert good.flush_all(mut batch)? == otel.BatchStats { enqueued: 3, exported: 3 }
+        assert good.flush_shared_all(shared)? == otel.BatchStats { enqueued: 3, exported: 3 }
+        check_calls(4)
+    }
+}
+
+test "flush_all stops when max_export_batch_size is zero" {
+    let batch = otel.BatchProcessor.new(otel.Resource {}, otel.BatchConfig {})
+    assert batch.on_end(span("kept"))
+    batch.config.max_export_batch_size = 0
+    let exp = Exporter.new()
+    provide { std.sys.Clock.Fixed, http.Client.Stub(stub(reply(200))) } {
+        let stats = exp.flush_all(mut batch)?
+        assert stats == otel.BatchStats { enqueued: 1, queued: 1 }
+        check_calls(0)
+    }
+}
+
 test "partial trace success is terminal for protobuf and JSON" {
     for protocol in [Protocol.Protobuf, .Json] {
         let data = if protocol is .Json { json_partial() } else { partial(1) }
@@ -494,7 +544,7 @@ priv layer RefuseDial(dials: std.sync.Shared<std.sync.Mutex<Vec<str>>>)
 }
 
 test "ClientFetch only dials for policies derived from cleartext IPv4 loopback" {
-    provide { tls.Unaudited } {
+    provide { tls.Disabled } {
     let dials = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move dials)
     let plain = "http://127.0.0.1:4318/v1/traces"
@@ -585,7 +635,7 @@ priv fn send_loopback(port: u16) -> Vec<otel.ExportTraceResponse>
 }
 
 test "loopback receives a gzip protobuf span and a plain JSON span" {
-    provide { tls.Unaudited } {
+    provide { tls.Disabled } {
     provide {
         std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
         std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup,
@@ -696,6 +746,116 @@ test "response errors normalize status zero and never expose collector details" 
                 }
                 check_calls(1)
             }
+        }
+    }
+}
+
+priv fn send_err(
+    cfg: Config,
+    deadline_ns: Option<u64>,
+    mode: SleepMode,
+    poll_close: (u64) -> Option<u64>,
+) -> Error needs { http.Client, std.sys.Clock } fails { NotFound } {
+    let gz: Vec<u8> = []
+    let scratch = std.compress.deflate.CompressScratch.new()
+    let url = cfg.url(.Traces)
+    match try send_payload(cfg, url, b"x", mut gz, mut scratch, deadline_ns, mode, poll_close) {
+        .Ok(_) => fail NotFound {},
+        .Err(err) => err,
+    }
+}
+
+test "send_payload marks shutdown deadline exits non-retryable" {
+    let ms = 1_000_000u64
+    // Post-attempt expiry: start=0, attempt=10ms, send=20ms, post=30ms.
+    let post_cases: [(i64, Option<u64>, bool); 2] = [
+        (100, .Some(25u64 * ms), false), (25, .None, true),
+    ]
+    for (timeout_ms, shut, want_retry) in post_cases {
+        let cfg = Config { timeout: std.time.millis(timeout_ms), max_retries: 2, jitter: false }
+        provide { std.sys.Clock.Test, http.Client.Stub(stub(reply(503))) } {
+            std.sys.Clock.Test.set_step(std.time.millis(10))
+            let err = send_err(cfg, shut, .Single, { _now => .None })?
+            assert err == .Transport {
+                status: .Some(503), retryable: want_retry, message: "HTTP 503",
+            }
+            check_calls(1)
+        }
+    }
+    // Pre-sleep backoff expiry for both Single and Sliced modes.
+    for mode in [SleepMode.Single, .Sliced] {
+        let sleep_cases: [(i64, Option<u64>, bool); 3] = [
+            (100, .Some(50u64 * ms), false), (50, .None, true), (50, .Some(200u64 * ms), true),
+        ]
+        for (timeout_ms, shut, want_retry) in sleep_cases {
+            let cfg = Config {
+                timeout: std.time.millis(timeout_ms), max_retries: 1, jitter: false,
+                initial_backoff: std.time.millis(80), max_backoff: std.time.millis(80),
+            }
+            provide { std.sys.Clock.Test, http.Client.Stub(stub(reply(503))) } {
+                let err = send_err(cfg, shut, mode, { _now => .None })?
+                assert err is .Transport { status: .Some(503), retryable: r, .. } && r == want_retry
+                check_calls(1)
+            }
+        }
+    }
+    // Mid-sleep shutdown observed via poll_close after the first 50ms slice.
+    let cfg = Config {
+        timeout: std.time.millis(200), max_retries: 1, jitter: false,
+        initial_backoff: std.time.millis(100), max_backoff: std.time.millis(100),
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(stub(reply(503))) } {
+        let err = send_err(cfg, .None, .Sliced, { now =>
+            if now >= 50u64 * ms { .Some(80u64 * ms) } else { .None }
+        })?
+        assert err == .Transport { status: .Some(503), retryable: false, message: "HTTP 503" }
+        assert std.sys.Clock.Test.reading() == 50u64 * ms
+        check_calls(1)
+    }
+}
+
+priv layer EmptyReads(
+    reads: std.sync.Shared<std.sync.Mutex<u32>>, before: u32, after: u32,
+): http.Client needs { http.Client } {
+    fn read_body(mut h: http.BodyHandle, max_bytes: u64)
+        -> http.ClientBodyChunk fails { http.ClientError } {
+        let n = std.sync.Shared.with_mutex<u32, u32>(reads) { mut c =>
+            let cur = c
+            c += 1u32
+            cur
+        }
+        if n < before { return http.ClientBodyChunk { data: [], done: false } }
+        if after > 0u32 && n == before {
+            return http.ClientBodyChunk { data: partial(1), done: false }
+        }
+        if after > 0u32 && n <= before + after {
+            return http.ClientBodyChunk { data: [], done: false }
+        }
+        http.Client.read_body(mut h, max_bytes)?
+    }
+    ..
+}
+
+test "export bounds consecutive empty non-EOF body reads and resets on progress" {
+    let reads = std.sync.Shared.new_mutex<u32>(0u32)
+    defer std.sync.Shared.release_mutex(move reads)
+    let exp = Exporter.new(Config { max_retries: 0 })
+    provide { std.sys.Clock.Fixed, http.Client.Stub(stub(reply(200))) } {
+        provide { EmptyReads(reads, 200u32, 0u32) } {
+            assert call_error(mut exp)? == .Transport {
+                status: .Some(200), retryable: true, message: "OTLP response read error",
+            }
+            assert std.sync.Shared.with_mutex<u32, u32>(reads) { mut c => c } == 64u32
+            check_calls(1)
+        }
+        std.sync.Shared.with_mutex<u32, ()>(reads) { mut c => c = 0u32 }
+        provide { EmptyReads(reads, 63u32, 63u32) } {
+            let resp = exp.export_spans(otel.Resource {}, [span()])?
+            assert resp.partial_success == .Some(otel.TracePartialSuccess {
+                rejected_spans: 1, error_message: "secret",
+            })
+            assert std.sync.Shared.with_mutex<u32, u32>(reads) { mut c => c } == 128u32
+            check_calls(2)
         }
     }
 }

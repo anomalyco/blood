@@ -1,6 +1,6 @@
 namespace blood.store_v2
 
-/// The v4 frame ends with a packed Vec<Snapshot>. Read its count, not a Vec. Keep verified
+/// A WAL frame ends with a packed Vec<Snapshot>. Read its count, not a Vec. Keep verified
 /// suffix descriptors only during replay; the base history stays on disk until a cross-base
 /// edge or explicit expansion.
 @derive(bind.Pack)
@@ -15,6 +15,10 @@ priv struct Prefix {
     priv start: u64
     priv end: u64
     priv directory: Vec<Block>
+    priv head: HeadId
+    priv log_gen: u64
+    priv std_genesis: Option<blood_core.SnapshotId>
+    priv heads: Option<Locator>
     priv count: u64
 }
 
@@ -24,7 +28,14 @@ priv struct Frontier {
     priv history: IndexTree = IndexTree {}
 }
 
-priv struct Part { priv seal: Anchor, priv segment: Segment }
+priv struct Part {
+    priv seal: Anchor
+    priv segment: Segment
+    priv head: HeadId
+    priv expected: Option<blood_core.PublishFence>
+    priv fence: blood_core.PublishFence
+    priv issued: u64
+}
 
 priv fn part_value<T: bind.Pack>(data: [u8], mut cursor: bind.Reader) -> T fails { Malformed } {
     let value: T = bind.Pack.unpack(data, mut cursor)?
@@ -41,7 +52,8 @@ priv fn as_frame(move p: Prefix) -> Frame {
     Frame {
         format: p.format, serial: p.serial, previous: p.previous, expected: p.expected,
         fence: p.fence, writer: p.writer, issued: p.issued, start: p.start, end: p.end,
-        directory: move p.directory, added: []
+        directory: move p.directory, head: p.head, log_gen: p.log_gen,
+        std_genesis: p.std_genesis, heads: p.heads, added: [],
     }
 }
 
@@ -94,14 +106,20 @@ priv fn tip_replay(mut store: Store, mut frontier: Frontier, fd: std.os.Fd, offs
         frontier.count += 1
     }
     bind.finished(data, cursor) ?? fail DiskFault.Corrupt
-    if frame.fence.head == latest { store_set_tip(mut store, frontier.last, latest) }
-    else if frame.fence.head != store.tip_id {
-        let head = earlier(store, fd, frontier, frame.fence.head, mut reads)? ?? fail DiskFault.Corrupt
-        store_set_tip(mut store, head, frame.fence.head)
+    let target_snap = if frame.fence.head == latest {
+        frontier.last
+    } else if frame.fence.head == store.tip_id {
+        store.tip
+    } else {
+        earlier(store, fd, frontier, frame.fence.head, mut reads)? ?? fail DiskFault.Corrupt
     }
-    let seal = seal_replay(mut store, frame, prior, raw, offset + raw.len)?
+    let seal = seal_replay(mut store, frame, target_snap, prior, raw, offset + raw.len)?
+    let f_head = frame.head
+    let f_expected = frame.expected
+    let f_fence = frame.fence
+    let f_issued = frame.issued
     let segment = Segment { start: frame.start, directory: move frame.directory }
-    Part { seal, segment }
+    Part { seal, segment, head: f_head, expected: f_expected, fence: f_fence, issued: f_issued }
 }
 
 priv struct Inventory {
@@ -110,14 +128,18 @@ priv struct Inventory {
     priv frames: Vec<Segment>
     priv count: u64
     priv latest: bool
+    priv head_fence: Option<blood_core.PublishFence>
+    priv default_issued: u64
+    priv tail_heads: std.BTreeMap<HeadId, TailHead>
 }
 
 /// The checkpoint seal commits to the header, the two paged indexes and the exact ticket ledger.
-/// Only the bounded suffix is a v4 frame stream. History expansion reuses this reducer on the
-/// ORIGINAL anchored prefix.
+/// Only the bounded suffix is a WAL frame stream. History expansion reuses this reducer on the
+/// ORIGINAL anchored prefix. When `head` is `.Default`, `HeadTable` is never read.
 priv fn inventory(
     dir: str, anchor: Anchor, fd: std.os.Fd, thin: bool,
     mut ledger: std.bytes.Bytes, mut reads: Reads,
+    head: HeadId = .Default,
 ) -> Inventory needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let wal = read_part(dir, anchor.format, "journal")?
     defer std.sys.close_quiet(move wal)
@@ -125,6 +147,8 @@ priv fn inventory(
     let store = Store.new(0, "")
     let prior: Option<Anchor> = .None
     let frames: Vec<Segment> = []
+    let seen_heads: std.BTreeMap<HeadId, TailHead> = std.BTreeMap.new()
+    let default_issued = 0u64
     let frontier = Frontier { last: genesis(), count: 1 }
     let at = 0u64
     let base: Option<Base> = .None
@@ -148,25 +172,102 @@ priv fn inventory(
             store.scope = b.fence.scope
             store.serial = b.fence.generation.value
             store.issued = b.issued
-            store_set_tip(mut store, b.tip, b.tip.id())
+            store.tip = b.tip
+            store.tip_id = b.tip.id()
+            // `base_anchor` verifies both `b.default_issued` against `b.fence.exact`
+            // and store-wide `b.issued` against `(b.latest_image, b.latest_exact)`.
+            default_issued = b.default_issued
+            store.exact = store_exact(b.tip.image, b.default_issued)
             if store.fence() != b.fence { fail DiskFault.Corrupt }
             if !thin { restore_archive(fd, b, mut store, mut ledger, mut reads)? }
             frontier = Frontier { last: b.last, count: b.count, history: b.history.clone() }
             base = .Some(move b)
             prior = .Some(seal)
         } else if thin {
-            let part = tip_replay(mut store, mut frontier, fd, offset, FRAME_DOMAIN, raw, prior, mut reads)?
+            let prior_sg: Option<blood_core.SnapshotId> = match prior {
+                .Some(a) => a.std_genesis
+                .None => .None
+            }
+            let part = tip_replay(
+                mut store, mut frontier, fd, offset, FRAME_DOMAIN, raw, prior, mut reads,
+            )?
+            if part.head is .Default {
+                default_issued = part.issued
+            } else {
+                track_tail_head(
+                    mut seen_heads, part.head, part.expected, prior_sg, part.fence, part.issued,
+                )?
+            }
             prior = .Some(part.seal)
             frames.push(move part.segment)
         } else {
+            let prior_sg: Option<blood_core.SnapshotId> = match prior {
+                .Some(a) => a.std_genesis
+                .None => .None
+            }
             let frame = open_envelope<Frame>(FRAME_DOMAIN, raw)?
             let seal = replay(mut store, frame, prior, raw, at)?
+            if frame.head is .Default {
+                default_issued = frame.issued
+            } else {
+                track_tail_head(
+                    mut seen_heads, frame.head, frame.expected, prior_sg,
+                    frame.fence, frame.issued,
+                )?
+            }
             if prior is .Some(a) { record_ticket(mut ledger, a, seal) }
             prior = .Some(seal)
             frames.push(Segment { start: frame.start, directory: move frame.directory })
         }
     }
     if prior != Option.Some(anchor) { fail DiskFault.Corrupt }
+    let has_base_heads = base_has_heads(base)
+    if anchor.heads is .None && (!seen_heads.is_empty() || has_base_heads) {
+        fail DiskFault.Corrupt
+    }
+    let head_fence: Option<blood_core.PublishFence> = if head is .Default {
+        if !has_base_heads && !seen_heads.is_empty() {
+            let std_seed: Option<blood_core.Snapshot> = .None
+            for id in seen_heads.keys_cloned() {
+                let .Some(th) = seen_heads.get_view(id) else { fail DiskFault.Corrupt }
+                if th.prior_std_genesis is .Some(sg) && std_seed is .None {
+                    let snap = earlier(store, fd, frontier, sg, mut reads)?
+                        ?? fail DiskFault.Corrupt
+                    std_seed = .Some(snap)
+                }
+                check_absent_first_expected(anchor.fence.scope, id, th, std_seed)?
+            }
+        }
+        .None
+    } else {
+        let std_seed: Option<blood_core.Snapshot> = match anchor.std_genesis {
+            .Some(sg) => {
+                .Some(earlier(store, fd, frontier, sg, mut reads)? ?? fail DiskFault.Corrupt)
+            }
+            .None => .None
+        }
+        let entries = reconcile_head_table(
+            fd, base, anchor, store.issued, seen_heads, std_seed, mut reads,
+        )?
+        if find_head_entry(entries.view_of(), head) is .Some(entry) {
+            let id = entry.snapshot.id()
+            if !thin && store.version(id) != .Some(entry.snapshot) { fail DiskFault.Corrupt }
+            store.scope = entry.fence.scope
+            store.serial = entry.fence.generation.value
+            store.tip = entry.snapshot
+            store.tip_id = id
+            store.exact = entry.fence.exact
+            .Some(entry.fence)
+        } else {
+            let seed = std_seed ?? genesis()
+            store.scope = head_scope_of(anchor.fence.scope, head)
+            store.serial = 0
+            store.tip = seed
+            store.tip_id = seed.id()
+            store.exact = store_exact(seed.image, 0)
+            .Some(store.fence())
+        }
+    }
     if thin {
         store.versions = []
         store.versions.insert(genesis().id(), genesis())
@@ -174,7 +275,10 @@ priv fn inventory(
     }
     let count = if thin { frontier.count } else { store.versions.len() }
     let latest = !thin || store.tip == frontier.last
-    Inventory { store, base, frames, count, latest }
+    Inventory {
+        store, base, frames, count, latest, head_fence, default_issued,
+        tail_heads: move seen_heads,
+    }
 }
 
 /// Explicitly expand a thin view to the full DAG for arbitrary historical Catalog access,
@@ -219,12 +323,18 @@ priv struct Base {
     priv fence: blood_core.PublishFence
     priv writer: u64
     priv issued: u64
+    priv default_issued: u64
+    priv latest_image: blood_core.WorkspaceImage
+    priv latest_exact: blood_core.ContentDigest
     priv count: u64
     priv tip: blood_core.Snapshot
     priv last: blood_core.Snapshot
     priv objects: IndexTree
     priv history: IndexTree
     priv tickets: Locator
+    priv log_gen: u64
+    priv std_genesis: Option<blood_core.SnapshotId>
+    priv heads: Option<Locator>
 }
 
 @derive(bind.Pack)
@@ -284,7 +394,7 @@ priv fn archived(
 /// prior and exact frame hash, even for a publication folded into a checkpoint at the same commit
 /// point.
 priv fn ticket_id(ticket: PublishTicket) -> blood_core.ContentDigest {
-    blood_core.digest("k2.base.ticket.v1", blood_core.packed(ticket))
+    blood_core.digest(BASE_TICKET_DOMAIN, blood_core.packed(ticket))
 }
 
 priv fn record_ticket(mut ledger: std.bytes.Bytes, prior: Anchor, installed: Anchor) {
@@ -309,6 +419,7 @@ priv fn restore_archive(
         store.versions.insert(id, s)
     }
     if !store.knows(b.tip) { fail DiskFault.Corrupt }
+    if b.std_genesis is .Some(sg) && !store.versions.contains(sg) { fail DiskFault.Corrupt }
     ledger.push_bytes(read_checked(fd, b.tickets, mut reads)?)
 }
 
@@ -316,18 +427,52 @@ priv fn base_anchor(b: Base, raw: [u8]) -> Anchor fails { DiskFault } {
     let tickets = b.tickets
     if b.serial == 0 || b.serial - 1 > MAX_OBJECT / 32 || tickets.len != (b.serial - 1) * 32 { fail DiskFault.Corrupt }
     if tickets.at > std.i64.MAX.to_u64() - tickets.len || b.history.root is .None { fail DiskFault.Corrupt }
-    let gen = b.fence.generation.value
-    if b.serial - 1 > gen || b.count == 0 || b.count - 1 > gen || b.tip.id() != b.fence.head { fail DiskFault.Corrupt }
+    let gen = b.log_gen
+    let max_added = if b.std_genesis is .Some(_) { std.u64.saturating_add(gen, 1) } else { gen }
+    if b.fence.generation.value > gen || b.serial - 1 > gen { fail DiskFault.Corrupt }
+    if b.count == 0 || b.count - 1 > max_added || b.tip.id() != b.fence.head {
+        fail DiskFault.Corrupt
+    }
+    if b.std_genesis is .Some(sg) && sg == genesis().id() { fail DiskFault.Corrupt }
+    if b.default_issued > b.issued { fail DiskFault.Corrupt }
+    if b.fence.generation.value == 0 && (b.tip != genesis() || b.default_issued != 0) {
+        fail DiskFault.Corrupt
+    }
+    if store_exact(b.tip.image, b.default_issued) != b.fence.exact { fail DiskFault.Corrupt }
+    if b.fence.generation.value == gen {
+        if b.default_issued != b.issued
+            || b.latest_image != b.tip.image
+            || b.latest_exact != b.fence.exact
+        {
+            fail DiskFault.Corrupt
+        }
+    } else if b.heads is .None || store_exact(b.latest_image, b.issued) != b.latest_exact {
+        fail DiskFault.Corrupt
+    }
     if b.count == 1 {
         if b.last != genesis() || b.tip != genesis() || b.issued != 0 { fail DiskFault.Corrupt }
     } else if b.last.parents is .Genesis { fail DiskFault.Corrupt }
+    let tickets_end = tickets.at + tickets.len
+    let extent = match b.heads {
+        .None => tickets_end
+        .Some(loc) => {
+            if loc.at != tickets_end || loc.len < ENVELOPE_OVERHEAD || loc.len > MAX_HEAD_TABLE {
+                fail DiskFault.Corrupt
+            }
+            if loc.at > std.i64.MAX.to_u64() - loc.len { fail DiskFault.Corrupt }
+            loc.at + loc.len
+        }
+    }
     check_tree(b.history, tickets.at)?
     let .Some(root) = b.history.root else { fail DiskFault.Corrupt }
     check_tree(b.objects, root.start)?
-    Anchor {
-        format: b.format, fence: b.fence, serial: b.serial, extent: tickets.at + tickets.len,
-        journal: raw.len, checksum: blood_core.digest("k2.base.link.v1", raw)
+    let anchor = Anchor {
+        format: b.format, fence: b.fence, serial: b.serial, extent,
+        journal: raw.len, checksum: blood_core.digest("k2.base.link.v1", raw),
+        log_gen: b.log_gen, std_genesis: b.std_genesis, heads: b.heads,
     }
+    if !anchor_valid(anchor) { fail DiskFault.Corrupt }
+    anchor
 }
 
 /// What a cell of each committed tree holds. The two image halves pair in
