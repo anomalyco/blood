@@ -1,16 +1,16 @@
 # FFI, C ABI and WebAssembly
 
-`extern service`, `@export`/`@c_fn`, `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact/trailing `*`; `Libc` alone: `Ffi {}`). List Obj-C selectors/classes, `"_Block_copy"` (`@objc_block`), `"@indirect"` (not matched by `*`). External FFI deps need `Dep { allow_ffi: true }` or root `Grant { via, source, allow_ffi: true }`; callbacks in `allow_callbacks`. With `allow_ffi`, `main`/tests can `provide` a direct dep's service without `ffi`.
+`extern service`, `@export`/`@c_fn`, `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact/trailing `*`; `Libc` alone: `Ffi {}`). List Obj-C selectors/classes, `"_Block_copy"` (`@objc_block`), `"@indirect"` (not matched by `*`). External FFI deps need `Dep { allow_ffi: true }` or root `Grant { via, source, allow_ffi: true }`; callbacks in `allow_callbacks`. With `allow_ffi`, `main`/tests `provide` a direct dep's service without `ffi`.
 
-C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks`, `ld_flags`. Prebuilt archives: `Ffi.archives: [Archive { target, url, sha256 }]` (short target, `https://` `.tar.gz`/`.zip`, 64-hex SHA-256), fetched on demand (or `blood pkg fetch`; blocked by `--offline`/`--frozen`/`BLOOD_OFFLINE=1`) into `v1/pkgs/native/<sha256>/`, verified, no symlinks/`..`, wiring `include/` and `lib/`. Native `ld_flags`: `-pthread`, `-L<dir>` (no space; in-package `vendor/lib` or system), `-Wl,-rpath,<dir>` (system only: `/usr/lib`, `/usr/local/lib`, `/opt/homebrew/lib`); `windows`: `-Wl,/SUBSYSTEM:WINDOWS`, `-Wl,/DELAYLOAD:<name>.dll` (bare ASCII basename, <=64 B; auto-links `delayimp`). macOS: `-Wl,-rpath,@loader_path/lib` loads sibling `lib/`; Linux `$ORIGIN` refused.
+`Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks`, `ld_flags`. Prebuilt: `Ffi.archives: [Archive { target, url, sha256 }]` (canonical target: short name or Linux musl triple; `https://` `.tar.gz`/`.zip`, no userinfo/query/frag/`\`/space/ctrl; lowercase 64-hex SHA-256; non-empty fails link if target missing). Fetched lazily (or `blood pkg fetch`: host only, needs `package.lock`; downloads blocked by `--offline`/`--frozen`/`BLOOD_OFFLINE=1`) into `v1/pkgs/native/<sha256>/` (`BLOOD_PKG_CACHE` replaces `v1/pkgs`), verified, no symlinks/`..`, wires `include/`, `lib/`. Native `ld_flags`: `-pthread`, `-L<dir>` (no space; in-pkg `vendor/lib`/system), `-Wl,-rpath,<dir>` (system only: `/usr/lib`, `/usr/local/lib`, `/opt/homebrew/lib`); `windows`: `-Wl,/SUBSYSTEM:WINDOWS`, `-Wl,/DELAYLOAD:<name>.dll` (bare ASCII, <=64 B; links `delayimp`). macOS: `-Wl,-rpath,@loader_path/lib` loads sibling `lib/`; Linux `$ORIGIN` refused.
 
 ## Imports: `extern service`
 
-`extern service S { fn op(p: T) -> R = "c_symbol" }`. Write `shareable extern service` to call from workers (thread-safe C only).
+`extern service S { fn op(p: T) -> R = "c_symbol" }`. `shareable extern service` for workers (thread-safe C only).
 
-- `x: [T]`/`mut x: [T]`: `(ptr, size_t)`. Prefix either or `x: Option<[T]>` with `@ptr`: flat `T *` (`.None` = `NULL`).
+- `x: [T]`/`mut x: [T]`: `(ptr, size_t)`. `@ptr` on either or `Option<[T]>`: flat `T *` (`.None`=`NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` `const S *`, `mut s: S` `S *`, `move s: S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (`@export` too).
-- Scalar out-params: `mut x: T` passes non-null `T *` (no `std.Unsafe`) for ints, floats, `bool`, and non-generic, non-linear, non-overaligned fieldless `@repr(uN|iN)`/`@repr(C, uN|iN)` enums (`@export` too). Imports lend a stack copy, written back on success; `@export` checks `NULL`, disjointness and enum tags on entry. `Option<T>` is refused for scalars/fieldless enums: use `Option<MutPtr<T>>` for nullable `T *`, or `MutPtr<T>` for raw, aliased or C-retained non-null `T *`. Target-width ints like `CSize`: `mut` on imports only; not `MutPtr` pointees.
+- Scalar out-params: `mut x: T` passes non-null `T *` (no `std.Unsafe`) for ints, floats, `bool`, and non-generic, non-linear, non-overaligned fieldless `@repr(uN|iN)`/`@repr(C, uN|iN)` enums (`@export` too). Imports lend a stack copy (written back on success); `@export` checks `NULL`, disjointness, enum tags on entry. `Option<T>` refused for scalars/fieldless enums: `Option<MutPtr<T>>` for nullable, `MutPtr<T>` for raw/aliased/C-retained non-null `T *`. Target-width ints (`CSize`): `mut` on imports only, not `MutPtr` pointees.
 - Buffers free after last use even if C holds ptr; pin: `defer keep(v)` (`fn keep<T>(_v: T) {}`).
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
 - `fails { std.os.Errno }`: `< 0` fails with errno.
@@ -25,8 +25,8 @@ C build: `Ffi.{common,macos,linux,windows}` `Link`s: `c_sources`, `include_dirs`
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Signal handlers: `@c_fn` with `signal_safe: true`.
-- `NULL` for `CStr`, `Ptr`, `MutPtr` or struct traps on entry (wasm32 too). Nullable: `Option<Ptr<T>>` (`MutPtr`, `CStr` too). Native `staticlib`/`cdylib` (except `signal_safe`) return 0 on trap; check `blood_last_trap_code()` at once on same thread (0 = ok).
-- State across calls: no mutable globals. Pass caller `mut s: S` (flat `@repr(C)`) or `mut [u8]`, or store `std.Storable` in `std.hot` behind opaque `u64` (no `std.Unsafe`): `try_box_new` (thread-pinned) / `try_box_new_shared` (`std.Portable`, cross-thread exclusive) -> `Result<u64, T>`; use `try_with_box`/`try_with_box_mut`, or `try_box_take`/`try_box_put` for services (`try_box_claim` splits `Busy`/`Invalid`); free with `try_box_drop` (`try_box_into_inner` for `linear` `T`).
+- `NULL` `CStr`/`Ptr`/`MutPtr`/struct traps on entry (wasm32 too). Nullable: `Option<Ptr<T>>` (`MutPtr`, `CStr` too). Native `staticlib`/`cdylib` (not `signal_safe`) return 0 on trap; check `blood_last_trap_code()` at once, same thread (0=ok).
+- No mutable globals: pass caller `mut s: S` (flat `@repr(C)`)/`mut [u8]`, or store `std.Storable` in `std.hot` behind opaque `u64` (no `std.Unsafe`): `try_box_new` (thread-pinned)/`try_box_new_shared` (`std.Portable`, cross-thread exclusive) -> `Result<u64, T>`; `try_with_box`/`try_with_box_mut`, or `try_box_take`/`try_box_put` for services (`try_box_claim` splits `Busy`/`Invalid`); free: `try_box_drop` (`try_box_into_inner` for `linear` `T`).
 
 ## `abi.C`, `bind.Pack`
 
@@ -60,6 +60,6 @@ pub struct Quad {
 - Buffers: `[T]`/`mut [T]`, `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` `x >>> 0`, `u64` `BigInt`; refresh views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0=fail), `e.blood_free(p, n)`; run `__wasm_call_ctors()` once if exported.
 - Host `bool`: `0`/`1` (`@export`/`@c_fn`, by-val unpadded 1-leaf record: bit 0; import/cb/`mut`: low byte != 0); narrow ints/tags cut to width.
-- Traps: after a trap, framed exports, `main`, `blood_alloc`/`blood_free` reject re-entry. Discard the instance on any escaping trap/exception (no Wasm EH: an outer host-import throw stays unlatched).
+- Traps: after a trap, framed exports, `main`, `blood_alloc`/`blood_free` reject re-entry. Discard instance on escaping trap/exception (no Wasm EH: outer host-import throw stays unlatched).
 
 See also: `blood guide std`, `blood map --sig 'abi.*'`.

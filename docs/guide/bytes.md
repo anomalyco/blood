@@ -27,8 +27,14 @@ One owner. 64-bit `buf<T>`: 24B `{ptr,len,cap}`; `str` 24B, up to 23B inline. Re
 
 ## Reader, bind.Pack
 `std.bytes.Reader.new(src)` borrows `[u8]` (zero alloc, `Copy`): `u8()`, `u{16,32,64}_{le,be}()`, `take(n) -> Option<[u8]>`, `skip(n) -> Option<()>`, `pos()`, `remaining()`. `take`/`skip` guard overflow, allow `0` at EOF, leave cursor on `.None`; copy bookmarks.
-`Vec.new<u8>()` / `Vec.with_capacity<u8>(cap)`: `push`, `push_u{16,32,64}_{le,be}`, `push_bytes`, `push_hex(x, width, std.enc.Case)`, `view_of() -> [u8]`. No LEB128: use `binfmt` (`read_uleb128`/`read_sleb128` on `std.bytes.Reader`; `push_uleb128`/`push_sleb128` on `Vec<u8>`).
-`bind.Pack`: canonical unsigned varints for `u16`/`u32`/`u64` (rejects `80 00`, `std.Malformed`); ZigZag for `i8`–`i64` (`-1` = `0x01`, not LEB128 `0x7F`). In-place: `bind.varint_len(x)`, `bind.put_u64_varint(mut dst, at, x) -> u64`.
+`Vec.new<u8>()`/`Vec.with_capacity<u8>(cap)`: `push`, `push_u{16,32,64}_{le,be}`, `push_bytes`,
+`push_hex(x, width, std.enc.Case)`, `view_of() -> [u8]`.
+- `bind.Pack`: canonical ULEB128 (`u{16,32,64}`; `80 00` fails `std.Malformed`), ZigZag
+  (`i8`-`i64`: `-1` = `0x01`, vs SLEB128 `0x7F`).
+- `bind.varint_len(x)`, `bind.put_u64_varint(mut dst, at, x) -> u64`.
+- `bind.read_uleb128(bytes, at) -> bind.VarintStatus`: accepts `80 00` (10B max).
+- `pkg/binfmt`: `binfmt.read_{u,s}leb128` (`std.bytes.Reader`),
+  `binfmt.push_{u,s}leb128` (`Vec<u8>`).
 
 ## Framing
 `Vec<u8>`/`Bytes`: `push_u{16,32,64}_{le,be}(x)`, `put_u{16,32,64}_{le,be}(at, x)` (only within `0..len()`, else `bounds_check`). Frame: `let at = out.len()`, `out.push_u32_be(0)`, payload, `out.put_u32_be(at, length)`. `b.consume(count)` drops a prefix and moves the tail to 0 (all of it: O(1)); subtract `count` from offsets and `Span`s you saved.
