@@ -671,11 +671,12 @@ static void msg_record_cb(int write_p, int version, int content_type,
     if (c->state != STATE_ESTABLISHED) return;
     if (content_type == SSL3_RT_HEADER && len >= 5u) {
         c->saw_rx_record = 1u;
-        /* AWS-LC does not emit OpenSSL's SSL3_RT_INNER_CONTENT_TYPE. All three TLS 1.3 suites use
-         * a 16-byte AEAD tag and RFC 8446 forbids empty handshake/alert fragments, so an outer
-         * application_data record with payload length 17 (1-byte inner content type + 16-byte tag)
-         * is unambiguously an unpadded empty application-data record. Padded empty app-data and
-         * partial post-handshake fragments both report STATUS_HANDLED and still charge idle. */
+        /* AWS-LC does not emit SSL3_RT_INNER_CONTENT_TYPE and discards empty inner handshake
+         * records without calling msg_record_cb, so a 17-byte outer application_data record
+         * (1-byte inner content type + 16-byte AEAD tag) cannot be distinguished from an empty
+         * inner handshake record via the public API. Both report 0-byte STATUS_DATA (preserving
+         * Opened.Data for unpadded empty app-data) and both charge MAX_IDLE_RECORDS. Padded empty
+         * app-data and partial post-handshake fragments report STATUS_HANDLED and charge idle. */
         uint16_t rlen = (uint16_t)(((uint16_t)bytes[3] << 8) | (uint16_t)bytes[4]);
         if (bytes[0] == SSL3_RT_APPLICATION_DATA && rlen == 17u) c->saw_app_header = 1u;
         else c->saw_non_app = 1u;
@@ -785,6 +786,7 @@ static uint32_t map_ssl_reason(int reason, uint32_t phase) {
         case SSL_R_BAD_CHANGE_CIPHER_SPEC:
             return RULE_BAD_CHANGE_CIPHER_SPEC;
         case SSL_R_UNEXPECTED_MESSAGE:
+        case SSL_R_EXCESS_HANDSHAKE_DATA:
         case SSL_R_TOO_MANY_KEY_UPDATES:
         case SSL_R_TOO_MANY_WARNING_ALERTS:
         case SSL_R_TOO_MANY_EMPTY_FRAGMENTS:
@@ -888,6 +890,14 @@ static void capture_ssl_error(const blood_tls_conn *c, int ssl_err,
     if (ssl_reason >= SSL_AD_REASON_OFFSET && ssl_reason <= SSL_AD_REASON_OFFSET + 255) {
         set_alert_err(err, (uint8_t)(ssl_reason - SSL_AD_REASON_OFFSET), phase);
         return;
+    }
+    /* msg_record_cb advances hs_phase to PHASE_CERTIFICATE only once a complete Certificate
+     * arrives, so an oversized Certificate after EncryptedExtensions fails while phase is still
+     * PHASE_ENCRYPTED_EXTENSIONS. Because AWS-LC rejects before msg_record_cb sees the type byte,
+     * any other oversized handshake message right after EncryptedExtensions also maps here. */
+    if (!c->is_server && ssl_reason == SSL_R_EXCESSIVE_MESSAGE_SIZE &&
+        phase == PHASE_ENCRYPTED_EXTENSIONS) {
+        phase = PHASE_CERTIFICATE;
     }
     set_proto_err(err, map_ssl_reason(ssl_reason, phase), phase);
 }
@@ -1328,7 +1338,7 @@ int32_t blood_tls_conn_step(blood_tls_conn *c,
                 c->alpn_len = 0u;
             }
             c->state = STATE_ESTABLISHED;
-            /* Leave wbio buffered so the caller checks the deny set before draining. */
+            /* Leave wbio buffered so the caller checks the verified chain before draining. */
             rc = STATUS_ESTABLISHED;
         }
     } else {
@@ -1381,6 +1391,20 @@ int32_t blood_tls_conn_chain_cert(blood_tls_conn *c, uint32_t index,
 done:
     leave_ssl();
     return rc;
+}
+
+/* AWS-LC queues a peer-requested KeyUpdate until SSL_write; flush it with a zero-length write. */
+static int flush_pending_key_update(blood_tls_conn *c, raw_error *err) {
+    if (SSL_get_key_update_type(c->ssl) == SSL_KEY_UPDATE_NONE) return 1;
+    ERR_clear_error();
+    int wr = SSL_write(c->ssl, NULL, 0);
+    if (wr < 0 || SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
+        int ke = SSL_get_error(c->ssl, wr);
+        capture_ssl_error(c, ke, PHASE_CONNECTED, err);
+        c->state = STATE_FAILED;
+        return 0;
+    }
+    return 1;
 }
 
 /* Feeds at most one caller-framed record (or offending 5-byte header) unless data is buffered. */
@@ -1443,12 +1467,17 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
             c->idle = 0u;
             out->plain_len = (uint64_t)read_n;
             rc = STATUS_DATA;
-        } else if (!charge_idle(c, 1u, err)) {
+        } else if (c->rx_hs_msgs == 0u && !charge_idle(c, 1u, err)) {
             OPENSSL_cleanse(plain_out, read_cap);
             rc = STATUS_ERR_TLS;
         } else {
             out->plain_len = 0u;
             rc = STATUS_DATA;
+        }
+        if (rc == STATUS_DATA && !flush_pending_key_update(c, err)) {
+            OPENSSL_cleanse(plain_out, read_cap);
+            out->plain_len = 0u;
+            rc = STATUS_ERR_TLS;
         }
     } else {
         int se = SSL_get_error(c->ssl, rr);
@@ -1457,21 +1486,12 @@ int32_t blood_tls_conn_open_record(blood_tls_conn *c,
             c->peer_closed = 1u;
             rc = STATUS_PEER_CLOSED;
         } else if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE) {
-            if (c->saw_rx_record) {
+            if (c->saw_rx_record || c->rx_hs_msgs > 0u) {
                 uint32_t charge = (c->rx_hs_msgs > 0u) ? (uint32_t)c->rx_hs_msgs : 1u;
                 if (!charge_idle(c, charge, err)) rc = STATUS_ERR_TLS;
             }
-            int kut = (rc == STATUS_OK) ? SSL_get_key_update_type(c->ssl) : SSL_KEY_UPDATE_NONE;
-            if (kut != SSL_KEY_UPDATE_NONE) {
-                /* AWS-LC queues a peer-requested KeyUpdate until SSL_write; flush with len 0. */
-                ERR_clear_error();
-                int wr = SSL_write(c->ssl, NULL, 0);
-                if (wr < 0 || SSL_get_key_update_type(c->ssl) != SSL_KEY_UPDATE_NONE) {
-                    int ke = SSL_get_error(c->ssl, wr);
-                    capture_ssl_error(c, ke, PHASE_CONNECTED, err);
-                    c->state = STATE_FAILED;
-                    rc = STATUS_ERR_TLS;
-                }
+            if (rc == STATUS_OK && !flush_pending_key_update(c, err)) {
+                rc = STATUS_ERR_TLS;
             }
             if (rc == STATUS_OK) {
                 int rbio_empty = (BIO_ctrl_pending(c->rbio) == 0u);
@@ -1895,10 +1915,10 @@ done:
 }
 
 static EVP_PKEY *build_rsa_pkey(const uint8_t *secret, size_t secret_len) {
-    /* Layout from tls.ServerKey.expose_secret: u16_be(k) || n(k) || e(8) || d,p,q,dp,dq,q_inv(k each) || cache. */
+    /* Layout from tls.internal.expose_server_key_secret: u16_be(k) || n(k) || e(8) || d,p,q,dp,dq,q_inv(k each). */
     if (secret_len < 10u) return NULL;
     size_t k = ((size_t)secret[0] << 8) | (size_t)secret[1];
-    if (k == 0u || k > (SIZE_MAX - 10u) / 7u || secret_len < 10u + 7u * k) return NULL;
+    if (k == 0u || k > (SIZE_MAX - 10u) / 7u || secret_len != 10u + 7u * k) return NULL;
     size_t off = 2u;
     BIGNUM *n = BN_bin2bn(secret + off, k, NULL); off += k;
     BIGNUM *e = BN_bin2bn(secret + off, 8u, NULL); off += 8u;
