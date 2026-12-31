@@ -331,6 +331,148 @@ priv fn v_ops_mutate_range(types: blood.Types, b: CfgBuilder, lo: u64, hi: u64, 
     false
 }
 
+/// Half-open CFG region of one checked sub-expression in the current body, stopping at
+/// `end_bb.ops[0..end_pos]`, blocks allocated before `start_bb`, and lazily allocated exits of
+/// enclosing joins (`0..outer_joins`) or open `try` handlers (`0..outer_open_arms`).
+@derive(Copy)
+priv struct VRegion {
+    priv start_bb: blood.cfg.BlockId
+    priv end_bb: Option<blood.cfg.BlockId>
+    priv end_pos: u64
+    priv outer_joins: u64
+    priv outer_open_arms: u64
+}
+
+priv fn v_region_ty_may_move(mut s: State, raw_ty: blood.TyId) -> bool {
+    let head = elab_head(mut s, raw_ty)
+    let hi = blood.Ordinal.index(head)
+    hi >= s.b.g.types.nodes.len() || v_ty_may_move(s.b.g.types, head)
+}
+
+/// Whether a closed inline closure (or an inline closure nested inside it) may move or mutate
+/// `root`, or call a local callable. `v_captures` records a once-inline body's moved capture as
+/// `Binder.View`, so `capture_modes` alone misses `once() { eat(move owned) }`. Closed child
+/// closures are hoisted into `s.b.g.closures` with shared `LocalId`s and types in `s.b.g.types`.
+priv fn v_inline_closure_mutates(mut s: State, start: blood.ClosureId, root: u32) -> bool {
+    let first = blood.Ordinal.index(start)
+    if first >= s.b.g.closures.rows.len() { return true }
+    if s.b.g.closures.rows[first].inline is .None { return false }
+    let seen: Set<u64> = Set.new()
+    let work: Vec<u64> = [first]
+    let wi: u64 = 0
+    while wi < work.len() {
+        let ci = work[wi]
+        wi += 1
+        if ci >= s.b.g.closures.rows.len() { return true }
+        if s.b.g.closures.rows[ci].inline is .None || !seen.insert(ci) { continue }
+        let nu = s.b.g.closures.rows[ci].body.uses.rows.len()
+        for ui in 0..nu {
+            let (how, place_root, raw_ty) = {
+                let body = s.b.g.closures.rows[ci].body
+                let u = body.uses.rows[ui]
+                (u.how, v_cfg_root(body, u.place), body.place_view(u.place).ty)
+            }
+            if !(place_root is .Some(r) && r == root) { continue }
+            match how {
+                .Move | .Mut => return true
+                .Value => if v_region_ty_may_move(mut s, raw_ty) { return true }
+                .View | .Copy => ()
+            }
+        }
+        let no = s.b.g.closures.rows[ci].body.ops.rows.len()
+        for oi in 0..no {
+            match s.b.g.closures.rows[ci].body.ops.rows[oi] {
+                .Call { callee: .Local, .. } => return true
+                .Closure { closure, .. } => work.push(blood.Ordinal.index(closure))
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn v_region_op_mutates(mut s: State, oi: u64, root: u32) -> bool {
+    if oi >= s.b.g.ops.rows.len() { return false }
+    if s.b.g.ops.rows[oi] is .Read { site, .. } {
+        let ui = blood.Ordinal.index(site)
+        if ui >= s.b.uses.len() { return false }
+        let u = s.b.uses[ui]
+        // Skip reservation-exit echo reads; their acquiring `Op.Read` owns `u.op`.
+        if blood.Ordinal.index(u.op) != oi { return false }
+        if u.how is .Value {
+            if !(v_cfg_root(s.b.g, u.place) is .Some(r) && r == root) { return false }
+            let raw_ty = s.b.g.place_view(u.place).ty
+            return v_region_ty_may_move(mut s, raw_ty)
+        }
+    } else if s.b.g.ops.rows[oi] is .Closure { closure, .. } {
+        if v_inline_closure_mutates(mut s, closure, root) { return true }
+    }
+    v_ops_mutate_range(s.b.g.types, s.b, oi, oi + 1, root)
+}
+
+priv fn v_region_block_mutates(mut s: State, bi: u64, limit: u64, root: u32) -> bool {
+    let n = std.num.min(limit, s.b.blocks[bi].ops.len())
+    for k in 0..n {
+        if v_region_op_mutates(mut s, blood.Ordinal.index(s.b.blocks[bi].ops[k]), root) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v_region_is_outer_exit(b: CfgBuilder, span: VRegion, bi: u64) -> bool {
+    let jn = std.num.min(span.outer_joins, b.joins.len())
+    for ji in 0..jn {
+        if b.joins[ji].edge is .Some((to, _)) && blood.Ordinal.index(to) == bi { return true }
+    }
+    let hn = std.num.min(span.outer_open_arms, b.open_arms.len())
+    for hi in 0..hn {
+        for arm in b.open_arms[hi] {
+            if blood.Ordinal.index(arm.to) == bi { return true }
+        }
+    }
+    false
+}
+
+/// Whether settled `span` in the current body may mutate or move `root`. Called from
+/// `v_close_bodies` once elaboration, shared guard copies, and child closures have closed; any
+/// remaining non-defer `Term.Open` block fails closed as `true`.
+priv fn v_region_mutates(mut s: State, span: VRegion, root: u32) -> bool {
+    let base = blood.Ordinal.index(span.start_bb)
+    if base >= s.b.blocks.len() { return true }
+    if span.end_bb is .Some(eb) && eb == span.start_bb {
+        return v_region_block_mutates(mut s, base, span.end_pos, root)
+    }
+    let seen: Set<u64> = Set.new()
+    let queue: Vec<u64> = [base]
+    let qpos: u64 = 0
+    while qpos < queue.len() {
+        let bi = queue[qpos]
+        qpos += 1
+        if bi < base || bi >= s.b.blocks.len() { continue }
+        if bi != base && v_region_is_outer_exit(s.b, span, bi) { continue }
+        if !seen.insert(bi) { continue }
+        let is_end = span.end_bb is .Some(eb) && bi == blood.Ordinal.index(eb)
+        let limit = if is_end { span.end_pos } else { s.b.blocks[bi].ops.len() }
+        if v_region_block_mutates(mut s, bi, limit, root) { return true }
+        if is_end { continue }
+        if s.b.blocks[bi].term is .Open {
+            let .Some((did, cont)) = find_defer_expansion(s.b, blood.Ordinal.of(bi)) else {
+                return true
+            }
+            let di = did.raw.to_u64()
+            if di < s.b.defers.len() {
+                queue.push(blood.Ordinal.index(s.b.defers[di].entry))
+            }
+            queue.push(blood.Ordinal.index(cont))
+            for succ in s.b.side_successors(bi) { queue.push(blood.Ordinal.index(succ)) }
+        } else {
+            for succ in s.b.successors(bi) { queue.push(blood.Ordinal.index(succ)) }
+        }
+    }
+    false
+}
+
 /// Whether code not yet written, which fills a gap of the current body opened at or after block
 /// `block`, may mutate or move `root`: a closure or block literal's body (and the bodies inside
 /// it), a deferred call passing it `mut` or by move or calling a local, a deferred enum initializer
