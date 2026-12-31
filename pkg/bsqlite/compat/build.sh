@@ -342,7 +342,7 @@ if [ "$OS" = "Darwin" ]; then
             "$INC/blood_sqlite.h" >>"$EXP"
     fi
     "$CLANG" -dynamiclib -flto=thin $SHARED_FLAGS \
-        -Wl,-dead_strip \
+        -Wl,-dead_strip -Wl,-x \
         -Wl,-install_name,"$INSTALL_NAME" \
         -Wl,-compatibility_version,9.0.0 \
         -Wl,-current_version,9.6.0 \
@@ -375,14 +375,20 @@ else
     fi
 
     if [ -n "$FUSE_LD" ]; then
+        EXTRA_LD="$EXTRA_LD -Wl,--icf=safe"
         case " $BASE_CFLAGS " in
             *" -O3 "*) EXTRA_LD="$EXTRA_LD -Wl,--lto-O3" ;;
         esac
     fi
+    if [ "${BLOOD_NO_RELR:-0}" = "1" ]; then
+        RELR_LD="-Wl,-z,nopack-relative-relocs"
+    else
+        RELR_LD="-Wl,-z,pack-relative-relocs"
+    fi
 
     echo "build.sh: linking $OUT (dual=$DUAL_EXPORT)"
     "$CLANG" -shared $FUSE_LD -flto=thin $SHARED_FLAGS \
-        -Wl,-O2 -Wl,--gc-sections \
+        -Wl,-O2 -Wl,--gc-sections "$RELR_LD" -Wl,-s \
         -Wl,-soname,"$SONAME" \
         -Wl,-z,nodelete \
         -Wl,--no-undefined \
