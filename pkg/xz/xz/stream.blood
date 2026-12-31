@@ -50,15 +50,6 @@ priv enum LzmaSalvage {
     CszOverrun,
     UszOverrun,
 }
-/// Shared streaming work preallocation ceiling: declared-size blocks allocate their bounded
-/// target up front; unsized blocks reserve up to this ceiling once work history plus the next
-/// chunk or stored slice reaches the small-history threshold, while tiny or many-small unsized
-/// blocks stay demand-grown.
-priv const LZMA_STREAM_PREALLOC_MAX: u64 = 8u64 * 1024u64 * 1024u64
-/// Smallest unsized work history plus next compressed chunk claim or stored slice that enables
-/// one bounded preallocation above demand growth.
-priv const LZMA_STREAM_PREALLOC_MIN: u64 = 65_536u64
-
 /// Incremental XZ stream decoder. Construct with Options limits and policy, feed arbitrary
 /// input fragments with feed, draining the bytes appended to out after each call, and call
 /// finish once at EOF. Strict decode: trailing mismatches fail immediately, a failed call
@@ -101,8 +92,6 @@ pub struct StreamDecoder {
     priv block_csz: u64,
     priv block_actual_csz: u64,
     priv block_pad_remaining: u64,
-    priv block_work_target: u64,
-    priv block_work_ready: bool,
     priv check_len: u64,
     priv check_buf: [u8; 64],
     priv crc32v: u32,
@@ -178,8 +167,6 @@ priv fn stream_decoder_new(options: Options) -> StreamDecoder {
         block_csz: 0u64,
         block_actual_csz: 0u64,
         block_pad_remaining: 0u64,
-        block_work_target: 0u64,
-        block_work_ready: true,
         check_len: 0u64,
         check_buf: [0u8; 64],
         crc32v: 0u32,
@@ -369,69 +356,6 @@ priv fn stream_block_work_cap_limit(
     std.num.min<u64>(block_limit, useful)
 }
 
-/// Shared bounded ceiling for streaming work preallocation: remaining output budget,
-/// max_dict, max_memusage, and the fixed streaming preallocation ceiling.
-priv fn stream_work_ceiling(d: StreamDecoder) -> u64 {
-    let ceiling: u64 = LZMA_STREAM_PREALLOC_MAX
-    let remaining_out: u64 = std.u64.saturating_add(
-        std.u64.saturating_sub(d.options.max_out, d.total_decoded), d.block_decoded)
-    if remaining_out < ceiling { ceiling = remaining_out }
-    if d.options.max_dict < ceiling { ceiling = d.options.max_dict }
-    match d.options.max_memusage {
-        .Some(limit) => { if limit < ceiling { ceiling = limit } },
-        .None => (),
-    }
-    ceiling
-}
-
-/// Bounded one-step work-capacity target for an unsized block once real history or a large
-/// pending chunk/slice reaches the small-history threshold.
-priv fn stream_unsized_work_target(d: StreamDecoder, cap_limit: u64) -> u64 {
-    let target: u64 = if cap_limit < LZMA_STREAM_PREALLOC_MAX { cap_limit } else { LZMA_STREAM_PREALLOC_MAX }
-    std.num.min<u64>(target, stream_work_ceiling(d))
-}
-
-/// Resizes the streaming work buffer to an exact preallocation target while preserving
-/// retained dictionary history, without the runtime's doubling rounding on a reserve.
-priv fn stream_prealloc_work(mut d: StreamDecoder, target: u64) {
-    let used: u64 = d.lz.work.len()
-    if target < used || target == d.lz.work.cap() { return }
-    if used == 0u64 {
-        d.lz.work = Vec.with_capacity_u8(target)
-    } else {
-        let fresh: Vec<u8> = Vec.with_capacity_u8(target)
-        fresh.push_bytes(d.lz.work.view_of())
-        d.lz.work = fresh
-    }
-}
-
-/// Applies a declared block's bounded work preallocation only after a chunk has validated.
-priv fn stream_apply_block_work_target(mut d: StreamDecoder) {
-    if !d.block_work_ready {
-        d.block_work_ready = true
-        if d.block_work_target > 0u64 {
-            stream_prealloc_work(mut d, d.block_work_target)
-        }
-    }
-}
-
-/// Whether unsized work history plus the next compressed chunk claim or stored slice has reached
-/// the small-history preallocation threshold without overflowing.
-priv fn stream_work_prealloc_due(d: StreamDecoder, add: u64) -> bool {
-    let len: u64 = d.lz.work.len()
-    if len >= LZMA_STREAM_PREALLOC_MIN { return true }
-    add >= LZMA_STREAM_PREALLOC_MIN - len
-}
-
-/// Bounded work-capacity target for a declared-size block: the block useful cap clamped by
-/// the shared ceiling (remaining max_out, max_dict, max_memusage, and prealloc ceiling).
-/// Zero means demand-grown.
-priv fn stream_declared_work_target(d: StreamDecoder, cap_limit: u64) -> u64 {
-    if cap_limit == 0u64 || cap_limit > LZMA_STREAM_PREALLOC_MAX { return 0u64 }
-    let ceiling: u64 = std.num.min<u64>(stream_work_ceiling(d), LZMA_STREAM_PREALLOC_MAX)
-    std.num.min<u64>(cap_limit, ceiling)
-}
-
 priv fn stream_parse_block_header(mut d: StreamDecoder) -> () fails { Error } {
     let header_size: u64 = d.block_header_size
     let hv: [u8] = d.hdr.view_of()
@@ -458,24 +382,22 @@ priv fn stream_parse_block_header(mut d: StreamDecoder) -> () fails { Error } {
     d.crc32v = 0u32
     d.crc64v = 0u64
     d.sha = std.crypto.Sha256.new()
-    let work_target: u64 = 0u64
-    let keep_cap: u64 = dict_size
-    if hd.has_usz {
-        let slack: u64 = lzma_stream_trim_slack(dict_size)
-        let cap_limit: u64 = stream_block_work_cap_limit(dict_size, hd.declared_usz, slack, LZMA2_MAX_UNPACK)
-        work_target = stream_declared_work_target(d, cap_limit)
-        if work_target > keep_cap { keep_cap = work_target }
-        // Demand-grown blocks (> the exact prealloc ceiling) can round capacity up to geometric
-        // growth headroom; retain that bounded allowance so equal blocks reuse it instead of
-        // freeing and reallocating a second work buffer.
-        if cap_limit > LZMA_STREAM_PREALLOC_MAX {
-            let reuse_limit: u64 = if cap_limit > std.u64.MAX / 2u64 { std.u64.MAX } else { cap_limit * 2u64 }
-            if reuse_limit > keep_cap { keep_cap = reuse_limit }
-        }
+    let slack: u64 = lzma_stream_trim_slack(dict_size)
+    let block_limit: u64 = if hd.has_usz {
+        hd.declared_usz
+    } else {
+        std.u64.saturating_sub(d.options.max_out, d.total_decoded)
     }
+    let cap_limit: u64 = stream_block_work_cap_limit(dict_size, block_limit, slack, LZMA2_MAX_UNPACK)
+    let keep_cap: u64 = if cap_limit > dict_size {
+        if cap_limit > std.u64.MAX / 2u64 { std.u64.MAX } else { cap_limit * 2u64 }
+    } else {
+        dict_size
+    }
+    // Work grows on demand through lzma_ensure_cap_limited; retain only bounded geometric
+    // headroom for blocks whose useful cap exceeds the dictionary, or the dictionary itself,
+    // clearing history without resize copies.
     lzma_reset_block(mut d.lz, dict_size, keep_cap)
-    d.block_work_target = work_target
-    d.block_work_ready = false
     d.lz_need_dict_reset = true
     d.lz_mode = .Control
     d.lz_control = 0u8
@@ -598,11 +520,6 @@ priv fn stream_handle_block_data(
             d.lz_remaining -= take
             if d.lz_remaining == 0u64 {
                 d.lz_mode = .Control
-                stream_apply_block_work_target(mut d)
-                if !d.has_usz && stream_work_prealloc_due(d, take) {
-                    let prealloc_target: u64 = stream_unsized_work_target(d, stored_cap_limit)
-                    stream_prealloc_work(mut d, prealloc_target)
-                }
             }
             stream_feed_filtered(mut d, part, mut out)
             continue
@@ -662,11 +579,6 @@ priv fn stream_handle_block_data(
                                     stream_feed_filtered(mut d, decoded, mut out)
                                     lzma_state_trim_chunk(mut d.lz)
                                     d.lz_mode = .Control
-                                    stream_apply_block_work_target(mut d)
-                                    if !d.has_usz && stream_work_prealloc_due(d, unpack) {
-                                        let prealloc_target: u64 = stream_unsized_work_target(d, work_cap_limit)
-                                        stream_prealloc_work(mut d, prealloc_target)
-                                    }
                                     ok_fast = true
                                 }
                             },
