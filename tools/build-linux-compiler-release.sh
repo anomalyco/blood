@@ -470,7 +470,10 @@ esac
 clang_version=$("$clang" --version 2>/dev/null | head -n 1) || die "cannot run $clang --version"
 clang_major=$(printf '%s\n' "$clang_version" | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
 [ -n "$clang_major" ] || die "cannot read the clang major version from: $clang_version"
-[ "$clang_major" -ge 16 ] || die "Blood needs Clang 16+, found: $clang_version"
+min_clang_major=16
+if [ "$target" = linux-arm64 ]; then min_clang_major=18; fi
+[ "$clang_major" -ge "$min_clang_major" ] ||
+    die "Blood needs Clang ${min_clang_major}+ for $target, found: $clang_version"
 
 need() {
     command -v "$1" >/dev/null 2>&1 || die "missing $1; $2"
