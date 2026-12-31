@@ -15,9 +15,10 @@ priv enum StubSkipReason {
     LiveRefinedCheck
     LiveTraitImpl
     AmbiguousOwner
+    UnresolvedSig
 }
 
-priv fn StubSkipReason.text(reason: StubSkipReason) -> str {
+priv fn stub_skip_reason_text(reason: StubSkipReason) -> str {
     match reason {
         .LivePublic => "a live public definition already exists (same-name reshape is not supported yet)"
         .LivePrivate => "a live private definition already claims that name in the owning package"
@@ -26,6 +27,7 @@ priv fn StubSkipReason.text(reason: StubSkipReason) -> str {
         .LiveRefinedCheck => "it would shadow a refined type's built-in `.check`"
         .LiveTraitImpl => "it would shadow a live trait implementation or trait helper on the owner type"
         .AmbiguousOwner => "its owning package is ambiguous across present packages or namespaces"
+        .UnresolvedSig => "its signature failed to stage or resolve in the current workspace"
     }
 }
 
@@ -42,8 +44,7 @@ priv struct PlannedStub {
     priv leaf: str
     priv kind: blood.rewrite.Migration.OldSigKind
     priv trimmed: str
-    priv origin: blood.rewrite.Migration.Origin
-    priv pkg_name: str
+    priv pkg_id: blood.PackageId
     priv unit: blood.ingest.SourceUnit
     priv rules: Vec<u64>
 }
@@ -52,6 +53,8 @@ priv struct StubPlan {
     priv stubs: Vec<PlannedStub> = []
     priv skip_rules: Set<u64> = Set.new()
     priv skips: Vec<StubSkip> = []
+    priv absent_rules: Vec<(u64, str)> = []
+    priv rule_stubs: Map<u64, (str, blood.rewrite.Migration.OldSigKind)> = Map.new()
     priv stub_origins: std.BTreeMap<str, blood.rewrite.Migration.Origin> = std.BTreeMap.new()
     priv stub_paths: Set<str> = Set.new()
     priv ws_claimed: std.BTreeSet<str> = std.BTreeSet.new()
@@ -84,56 +87,41 @@ priv fn has_replace_stubs(m: blood.rewrite.Migration) -> bool {
     false
 }
 
+/// Whether `pat` binds `target_id` at least once as a `.Call` (for `pub fn`) or `.Ref` (for
+/// `pub fn` or `pub const`), and never mixes `target_id` with another target at the same node.
+priv fn pattern_binds_stub_only(
+    pat: blood.find.Pattern,
+    target_id: blood_core.DefId,
+    kind: blood.rewrite.Migration.OldSigKind,
+) -> bool {
+    let saw = false
+    for node in pat.nodes {
+        let targets: Option<[blood.find.RefTarget]> = match node {
+            .Call { targets, .. } if kind is .Fn => .Some(targets.view_of())
+            .Ref { targets } => .Some(targets.view_of())
+            _ => .None
+        }
+        let .Some(ts) = targets else { continue }
+        let hit = for t in ts { if t.id == target_id { break true } } else { false }
+        if hit {
+            if ts.len() != 1 { return false }
+            saw = true
+        }
+    }
+    saw
+}
+
 /// Whether `pattern` references `sig.symbol` as a bound `.Call` (for `pub fn`) or `.Ref` (for
-/// `pub fn` or `pub const`), reusing `blood.find.Pattern.parse_with` so `r#` segments,
+/// `pub fn` or `pub const`) in one pass via `blood.find.Pattern.parse_partial`, so `r#` segments,
 /// `std.test`/`std.testing` aliases, and `const` field/`.clone()` chains follow one rule.
 priv fn pattern_references_stub(pattern: str, sig: blood.rewrite.Migration.OldSig) -> bool {
     let target_id = blood_core.DefId { hi: 0u64, lo: 1u64 }
-    let kind: blood.find.NameEntry.Kind = match sig.kind {
-        .Fn => .Item
-        .Const => .Const
+    let kind: blood.find.NameEntry.Kind = match sig.kind { .Fn => .Item, .Const => .Const }
+    let entry = blood.find.NameEntry {
+        display: sig.symbol.clone(), id: target_id, stem: blood.zero_hash(), kind,
     }
-    let entries: Vec<blood.find.NameEntry> = [
-        blood.find.NameEntry {
-            display: sig.symbol.clone(), id: target_id, stem: blood.zero_hash(), kind,
-        },
-    ]
-    let seen = Set.new<str>()
-    let _ = seen.insert(sig.symbol.clone())
-    if blood.testing_alias(sig.symbol) is .Some(alt) { let _ = seen.insert(alt) }
-    let next_id: u64 = 2u64
-    let limit = pattern.len() + 1u64
-    for _ in 0..limit {
-        let ns = blood.find.NameSpace.of(entries, .Exact)
-        match (try blood.find.Pattern.parse_with(pattern, ns)) {
-            .Ok(pat) => {
-                for node in pat.nodes {
-                    match node {
-                        .Call { targets, .. } if sig.kind is .Fn => {
-                            for t in targets { if t.id == target_id { return true } }
-                        }
-                        .Ref { targets } => {
-                            for t in targets { if t.id == target_id { return true } }
-                        }
-                        _ => ()
-                    }
-                }
-                return false
-            }
-            .Err(blood.find.PatFault { why: .Unbound { name } }) => {
-                if !seen.insert(name.clone()) { return false }
-                entries.push(blood.find.NameEntry {
-                    display: name,
-                    id: blood_core.DefId { hi: 0u64, lo: next_id },
-                    stem: blood.zero_hash(),
-                    kind: .Item,
-                })
-                next_id += 1u64
-            }
-            .Err(_) => return false
-        }
-    }
-    false
+    let .Ok(pat) = (try blood.find.Pattern.parse_partial(pattern, [entry])) else { return false }
+    pattern_binds_stub_only(pat, target_id, sig.kind)
 }
 
 /// Parse `raw_sig` with `Migration.parse_old_sig` and confirm `pattern` references its symbol.
@@ -368,40 +356,32 @@ priv fn mounted_row_for_lineage(
     .None
 }
 
-priv fn is_refined_owner(
-    lib: QueryStd,
-    capture: QueryCapture,
-    owner_path: Option<str>,
+priv fn owner_member_collision(
+    cand: blood.ingest.Candidate,
     owner_lin: blood.ingest.Lineage,
-    owner_full: str,
-) -> bool {
-    if mounted_row_for_lineage(lib, owner_lin) is .Some((tag, _, _)) {
-        return tag is .Some(.Refined)
+    leaf: str,
+) -> Option<StubSkipReason> {
+    if cand.index.service_ops.get_view(owner_lin) is .Some(ops) && ops.contains(leaf) {
+        return .Some(.LiveServiceOp)
     }
-    let .Some(path) = owner_path else { return false }
-    if path == "" { return false }
-    let owner_key = canon_symbol_key(owner_full)
-    for op in capture.delta.ops {
-        let .Upsert { unit } = op else { continue }
-        if unit.path != path { continue }
-        let .Ok(tree) = (try blood.resolve.parse_for_unit(unit.path, unit.batch, unit.text, unit.default_ns)) else {
-            return false
-        }
-        blood.mark_local_companions(mut tree)
-        for it in tree.items {
-            if !(it.kind is .Alias { rule: .Some(_), .. }) { continue }
-            let (bind_ns, short) = if it.ns != "" {
-                blood.declared_binding(it, it.ns, it.name)
-            } else {
-                blood.declared_binding(it, tree.ns, it.name)
-            }
-            if canon_symbol_key(blood.declared_join(bind_ns, short)) == owner_key {
-                return true
-            }
-        }
-        return false
+    if cand.index.reserved_members.get_view(owner_lin) is .Some(res) && res.contains(leaf) {
+        return .Some(.LiveReservedMember)
     }
-    false
+    .None
+}
+
+/// Check whether `symbol` names a live `service` op, `trait` op, or `enum` variant on a live
+/// public owner (returning the collision reason and the owner's `owner_path` for origin checks).
+priv fn check_public_owner_member_collision(
+    cand: blood.ingest.Candidate,
+    symbol: str,
+) -> Option<(StubSkipReason, Option<str>)> {
+    let .Some(owner) = symbol_owner(symbol) else { return .None }
+    let leaf = symbol[owner.len() + 1..symbol.len()]
+    if leaf == "" { return .None }
+    let .Some(sym) = cand.find_public(owner) else { return .None }
+    let .Some(reason) = owner_member_collision(cand, sym.lineage, leaf) else { return .None }
+    .Some((reason, sym.owner_path))
 }
 
 /// Check staged non-public collisions for an absent `symbol` in `pkg_id` (same-package `priv`,
@@ -416,24 +396,14 @@ priv fn check_stub_member_collision(
     if lookup_private_claim(priv_claims, pkg_id, symbol) is .Some {
         return .Some(.LivePrivate)
     }
+    if check_public_owner_member_collision(cand, symbol) is .Some((reason, _)) {
+        return .Some(reason)
+    }
     let .Some(owner) = symbol_owner(symbol) else { return .None }
     let leaf = symbol[owner.len() + 1..symbol.len()]
     if leaf == "" { return .None }
-    let owner_lin: Option<blood.ingest.Lineage> = match cand.find_public(owner) {
-        .Some(sym) => .Some(sym.lineage)
-        .None => match lookup_private_claim(priv_claims, pkg_id, owner) {
-            .Some((lin, _)) => .Some(lin)
-            .None => .None
-        }
-    }
-    let .Some(olin) = owner_lin else { return .None }
-    if cand.index.service_ops.get_view(olin) is .Some(ops) && ops.contains(leaf) {
-        return .Some(.LiveServiceOp)
-    }
-    if cand.index.reserved_members.get_view(olin) is .Some(res) && res.contains(leaf) {
-        return .Some(.LiveReservedMember)
-    }
-    .None
+    let .Some((olin, _)) = lookup_private_claim(priv_claims, pkg_id, owner) else { return .None }
+    owner_member_collision(cand, olin, leaf)
 }
 
 /// Choose `(emit_ns, emit_name)` for `sig` so companions on a live nominal owner project into the
@@ -531,23 +501,11 @@ priv fn push_want_name(mut want: Set<str>, name: str) {
     if blood.testing_alias(name) is .Some(alt) { let _ = want.insert(alt) }
 }
 
-/// Probe the post-`.Rename`/post-`bytes-to-vec` workspace and synthesize miss-only `SourceUnit`
-/// stubs for every `.Replace` rule carrying `old_sig`. Returns an empty plan immediately without
-/// staging when no rule carries `old_sig`.
-priv fn plan_replace_stubs(
-    mut disk: blood.drive_core.Disk,
-    root: str,
-    env: RewriteCheckEnv,
-    program: blood.drive_core.PkgProgram,
-    lock: Option<blood.drive_core.PackageLock>,
+/// Extract `.Replace` rules and parse/validate their `old_sig` entries in one pass per rule.
+priv fn collect_replace_rules_and_sigs(
     loaded: LoadedMigration,
-    overrides: [Qv2Override],
-    digest_mode: DigestMode,
     fmt: blood.diag.RenderFormat,
-    mut rp: RewritePlan,
-    mut prof: blood.drive_core.RunProfile,
-) -> Result<(Vec<ReplaceRuleSpec>, StubPlan), blood.diag.Rendered> needs { std.os.Libc } {
-    let migration_path = loaded.path
+) -> Result<(Vec<ReplaceRuleSpec>, Vec<(u64, blood.rewrite.Migration.OldSig)>, Set<str>), blood.diag.Rendered> {
     let raw_rules: Vec<ReplaceRuleSpec> = []
     for rule in loaded.migration.rules {
         if rule is .Replace { pattern, to, origin, old_sig } {
@@ -556,12 +514,11 @@ priv fn plan_replace_stubs(
             })
         }
     }
-    let plan = StubPlan { ws_claimed: collect_workspace_claimed_symbols(loaded.migration) }
     let parsed: Vec<(u64, blood.rewrite.Migration.OldSig)> = []
     let want_names = Set.new<str>()
     for ri in 0..raw_rules.len() {
         let .Some(raw_sig) = raw_rules[ri].old_sig else { continue }
-        let sig = match validate_replace_old_sig(migration_path, raw_rules[ri].pattern, raw_sig) {
+        let sig = match validate_replace_old_sig(loaded.path, raw_rules[ri].pattern, raw_sig) {
             .Ok(v) => v
             .Err(msg) => return .Err(rewrite_error("invalid_migration", msg, fmt, 2))
         }
@@ -569,37 +526,46 @@ priv fn plan_replace_stubs(
         if symbol_owner(sig.symbol) is .Some(owner) { push_want_name(mut want_names, owner) }
         parsed.push((ri, move sig))
     }
-    if parsed.len() == 0 { return .Ok((move raw_rules, move plan)) }
+    .Ok((move raw_rules, move parsed, move want_names))
+}
 
-    let (stage_prog, capture, cand) = match stage_rewrite_projection(
-        mut disk, root, env, program.clone(), overrides, fmt, mut rp, mut prof,
-        digest_mode, .KeepAfterIndex,
-    ) {
-        .Ok(triple) => triple
-        .Err(err) => return .Err(err)
-    }
-    if digest_mode is .Seed { plan.seeded_digests = true }
-    plan.probe_had_faults = cand.faults.len() > 0
-
-    let frozen_origin: blood.rewrite.Migration.Origin = if env.lib.paths.len() != 0 { .Std } else { .Workspace }
-    let pkg_origins = build_package_origins_from_lock(stage_prog.pkgs.view_of(), stage_prog.names, lock)
+/// Populate `plan` with miss-only `SourceUnit` stubs against an already-staged `cand` and caller-
+/// supplied `pkg_origins` (shared by `plan_replace_stubs` and the tracked-release test guard).
+priv fn plan_replace_stubs_on_stage(
+    stage_prog: blood.drive_core.PkgProgram,
+    cand: blood.ingest.Candidate,
+    lib: QueryStd,
+    pkg_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    frozen_origin: blood.rewrite.Migration.Origin,
+    migration_path: str,
+    raw_rules: [ReplaceRuleSpec],
+    move parsed: Vec<(u64, blood.rewrite.Migration.OldSig)>,
+    want_names: Set<str>,
+    fmt: blood.diag.RenderFormat,
+    mut plan: StubPlan,
+) -> Result<(), blood.diag.Rendered> {
     let priv_claims = collect_private_claims(cand, stage_prog.pkgs, want_names)
     let taken_paths = Set.new<str>()
     for mf in stage_prog.files { let _ = taken_paths.insert(mf.path.clone()) }
-    for mp in env.lib.paths { let _ = taken_paths.insert(mp.clone()) }
+    for mp in lib.paths { let _ = taken_paths.insert(mp.clone()) }
     let stub_by_key: Map<str, u64> = Map.new()
     let next_path_idx: u64 = 0
 
     for (ri, sig) in move parsed {
         let want_origin = raw_rules[ri].origin
         let canon_key = canon_symbol_key(sig.symbol)
-        // Check live public symbols before package-prefix lookup so a local package whose declared
-        // namespace differs from its package name cannot slip past the live-public guard.
-        if cand.find_public(sig.symbol) is .Some(pub_sym) {
-            let live_origin = classify_symbol_origin(stage_prog.pkgs, pkg_origins, frozen_origin, pub_sym.owner_path)
+        // Check live public symbols and public-owner service/trait/enum members before
+        // package-prefix lookup so a package whose declared namespace differs from its package
+        // name cannot slip past the live-collision guard.
+        let live_hit: Option<(StubSkipReason, Option<str>)> = match cand.find_public(sig.symbol) {
+            .Some(pub_sym) => .Some((.LivePublic, pub_sym.owner_path))
+            .None => check_public_owner_member_collision(cand, sig.symbol)
+        }
+        if live_hit is .Some((reason, owner_path)) {
+            let live_origin = classify_symbol_origin(stage_prog.pkgs, pkg_origins, frozen_origin, owner_path)
             let _ = plan.skip_rules.insert(ri)
             if !(want_origin is .Some(w) && w != live_origin) {
-                plan.skips.push(StubSkip { rule: ri, symbol: sig.symbol.clone(), reason: .LivePublic })
+                plan.skips.push(StubSkip { rule: ri, symbol: sig.symbol.clone(), reason })
             }
             continue
         }
@@ -607,7 +573,12 @@ priv fn plan_replace_stubs(
             stage_prog.pkgs.view_of(), stage_prog.names, pkg_origins, sig.symbol, want_origin,
         ) {
             .Found { idx } => idx
-            .Absent => continue
+            .Absent => {
+                // Never leave an unstubbed `old_sig` rule active to bind a live catalog entry.
+                let _ = plan.skip_rules.insert(ri)
+                plan.absent_rules.push((ri, sig.symbol.clone()))
+                continue
+            }
             .Ambiguous => {
                 let _ = plan.skip_rules.insert(ri)
                 plan.skips.push(StubSkip { rule: ri, symbol: sig.symbol.clone(), reason: .AmbiguousOwner })
@@ -627,24 +598,8 @@ priv fn plan_replace_stubs(
             plan.skips.push(StubSkip { rule: ri, symbol: sig.symbol.clone(), reason })
             continue
         }
-        let .Some(owner) = symbol_owner(sig.symbol) else { continue }
-        let leaf = sig.symbol[owner.len() + 1..sig.symbol.len()].clone()
-        if leaf == "check" {
-            let owner_hit: Option<(blood.ingest.Lineage, Option<str>)> = match cand.find_public(owner) {
-                .Some(s) => .Some((s.lineage, s.owner_path))
-                .None => match lookup_private_claim(priv_claims, pkg.id, owner) {
-                    .Some((lin, p)) => .Some((lin, .Some(p)))
-                    .None => .None
-                }
-            }
-            if owner_hit is .Some((olin, opath)) && is_refined_owner(env.lib, capture, opath, olin, owner) {
-                let _ = plan.skip_rules.insert(ri)
-                plan.skips.push(StubSkip { rule: ri, symbol: sig.symbol.clone(), reason: .LiveRefinedCheck })
-                continue
-            }
-        }
         if stub_by_key.get_cloned(canon_key) is .Some(si) {
-            if plan.stubs[si].trimmed != sig.trimmed || plan.stubs[si].origin != eff_origin {
+            if plan.stubs[si].trimmed != sig.trimmed || plan.stubs[si].pkg_id != pkg.id {
                 return .Err(rewrite_error(
                     "invalid_migration",
                     "$migration_path: conflicting `old_sig` for `${sig.symbol}`",
@@ -652,8 +607,12 @@ priv fn plan_replace_stubs(
                 ))
             }
             plan.stubs[si].rules.push(ri)
+            plan.rule_stubs.insert(ri, (canon_key, sig.kind))
+            if want_origin is .Some { plan.stub_origins.insert(plan.stubs[si].canon_key.clone(), eff_origin) }
             continue
         }
+        let .Some(owner) = symbol_owner(sig.symbol) else { continue }
+        let leaf = sig.symbol[owner.len() + 1..sig.symbol.len()].clone()
         let pname = stage_prog.names.get_cloned(pkg.id) ?? pkg.name.clone()
         let .Some(unit_path) = alloc_stub_path(stage_prog.pkgs, pkg, mut taken_paths, mut next_path_idx) else {
             return .Err(rewrite_error(
@@ -662,13 +621,14 @@ priv fn plan_replace_stubs(
                 fmt, 1,
             ))
         }
-        let (emit_ns, emit_name) = stub_emit_coords(cand, env.lib, stage_prog.pkgs, pkg.id, sig.symbol, owner, leaf)
+        let (emit_ns, emit_name) = stub_emit_coords(cand, lib, stage_prog.pkgs, pkg.id, sig.symbol, owner, leaf)
         let text = render_stub_source(sig, emit_ns, emit_name)
         let batch = if pkg.trust is .Std { "std" } else { pname.clone() }
         let unit = blood.ingest.SourceUnit { path: unit_path.clone(), batch, text }
         let idx = plan.stubs.len()
         stub_by_key.insert(canon_key.clone(), idx)
         plan.stub_origins.insert(canon_key.clone(), eff_origin)
+        plan.rule_stubs.insert(ri, (canon_key.clone(), sig.kind))
         let _ = plan.stub_paths.insert(unit_path)
         plan.stubs.push(PlannedStub {
             symbol: sig.symbol,
@@ -677,180 +637,102 @@ priv fn plan_replace_stubs(
             leaf,
             kind: sig.kind,
             trimmed: sig.trimmed,
-            origin: eff_origin,
-            pkg_name: pname,
+            pkg_id: pkg.id,
             unit,
             rules: [ri],
         })
     }
+    .Ok(())
+}
+
+/// Probe the post-`.Rename`/post-`bytes-to-vec` workspace and synthesize miss-only `SourceUnit`
+/// stubs for every `.Replace` rule carrying `old_sig`. Returns an empty plan immediately without
+/// staging when no rule carries `old_sig`.
+priv fn plan_replace_stubs(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    env: RewriteCheckEnv,
+    program: blood.drive_core.PkgProgram,
+    lock: Option<blood.drive_core.PackageLock>,
+    loaded: LoadedMigration,
+    overrides: [Qv2Override],
+    digest_mode: DigestMode,
+    fmt: blood.diag.RenderFormat,
+    mut rp: RewritePlan,
+    mut prof: blood.drive_core.RunProfile,
+) -> Result<(Vec<ReplaceRuleSpec>, StubPlan), blood.diag.Rendered> needs { std.os.Libc } {
+    let (raw_rules, parsed, want_names) = match collect_replace_rules_and_sigs(loaded, fmt) {
+        .Ok(triple) => triple
+        .Err(err) => return .Err(err)
+    }
+    let plan = StubPlan { ws_claimed: collect_workspace_claimed_symbols(loaded.migration) }
+    if parsed.len() == 0 { return .Ok((move raw_rules, move plan)) }
+
+    let (stage_prog, _, cand) = match stage_rewrite_projection(
+        mut disk, root, env, program.clone(), overrides, fmt, mut rp, mut prof,
+        digest_mode, .KeepAfterIndex,
+    ) {
+        .Ok(triple) => triple
+        .Err(err) => return .Err(err)
+    }
+    if digest_mode is .Seed { plan.seeded_digests = true }
+    plan.probe_had_faults = cand.faults.len() > 0
+
+    let frozen_origin: blood.rewrite.Migration.Origin = if env.lib.paths.len() != 0 { .Std } else { .Workspace }
+    let pkg_origins = build_package_origins_from_lock(stage_prog.pkgs.view_of(), stage_prog.names, lock)
+    if plan_replace_stubs_on_stage(
+        stage_prog, cand, env.lib, pkg_origins, frozen_origin, loaded.path,
+        raw_rules.view_of(), move parsed, want_names, fmt, mut plan,
+    ) is .Err(err) {
+        return .Err(err)
+    }
     .Ok((move raw_rules, move plan))
 }
 
-@derive(Copy)
-priv enum CompanionTarget {
-    Nominal { id: blood_core.DefId }
-    Builtin { head: blood.DotBuiltin }
-}
-
-priv fn builtin_matches_self_ty(head: blood.DotBuiltin, self_node: std.meta.TyNode) -> bool {
-    if head is .Simd { return self_node is .Simd }
-    let .Some(got) = blood.query.ImplHead.written(self_node) else { return false }
-    let want: blood.query.ImplHead = match head {
-        .Text => .Str
-        .Slice | .Bytes => .Slice
-        .Buf => .Buf
-        .Bool => .Bool
-        .Scalar { kind } => match blood.query.ImplHead.typed(blood.check.sig_type_scalar(kind)) {
-            .Some(h) => h
-            .None => return false
-        }
-        .Simd => return false
-    }
-    got == want || (head is .Slice && got is .Array)
-}
-
-priv fn impl_matches_target(
-    def: blood.Def,
-    targets: [blood.ingest.Target],
-    self_node: std.meta.TyNode,
-    target: CompanionTarget,
-) -> bool {
-    if self_node is .Param | .Any { return true }
-    match target {
-        .Nominal { id } => match self_node {
-            .Named { def: sref, .. } => bytes_to_vec_ref_id(def, targets, sref) == .Some(id)
-            _ => false
-        }
-        .Builtin { head } => builtin_matches_self_ty(head, self_node)
-    }
-}
-
-priv fn trait_provides_leaf(
-    mut cs: blood.query.QuerySession,
-    trait_id: blood_core.DefId,
-    leaf: str,
-    display_by_id: Map<blood_core.DefId, str>,
-    live_displays: Set<str>,
-    mut trait_ops_cache: Map<blood_core.DefId, Vec<str>>,
-) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    if display_by_id.get_view(trait_id) is .Some(tdisp) {
-        if live_displays.contains("$tdisp.$leaf") { return true }
-    }
-    if trait_ops_cache.get_view(trait_id) is .Some(ops) {
-        return ops.contains(leaf)
-    }
-    let ops: Vec<str> = match cs.member_at(trait_id)? {
-        .Some(inp) if blood.ingest.form_template_tag(inp.form.canon) is .Some(.Trait) => {
-            match hydrate_replace_def(inp)? {
-                .Some(tdef) => static_owner_op_names(tdef.kind)
-                .None => []
-            }
-        }
-        _ => []
-    }
-    let hit = ops.contains(leaf)
-    trait_ops_cache.insert(trait_id, move ops)
-    hit
-}
-
-/// Detect injected companion `pub fn` stubs that would shadow a live refined `.check`, a live
-/// trait implementation method (including default methods, `@derive`d impls, and blanket impls),
-/// or a trait-namespace helper on their owner type. Returns `(stub_index, reason)` pairs.
+/// Detect injected companion `pub fn` stubs that could shadow a live refined `.check` or a live
+/// `Method`/`TraitHelper` dispatch candidate via `QuerySession.companion_shadow`.
 priv fn find_shadowing_stubs(
     mut read: Qv2Read,
     stubs: [PlannedStub],
     stub_paths: Set<str>,
 ) -> Vec<(u64, StubSkipReason)> needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    if stubs.len() == 0 { return [] }
     let has_fn = for s in stubs { if s.kind is .Fn { break true } } else { false }
     if !has_fn { return [] }
-
     let stub_names = Set.new<blood_core.DefName>()
     for d in read.decls {
         if stub_paths.contains(d.path) { let _ = stub_names.insert(d.name.clone()) }
     }
-    let display_by_id = Map.with_capacity<blood_core.DefId, str>(read.entries.len())
-    let id_by_pkg_display = Map.new<str, blood_core.DefId>()
-    let live_displays = Set.new<str>()
+    let stub_ids = Set.new<blood_core.DefId>()
     for e in read.entries {
-        if e.name.label == "" || stub_names.contains(e.name) { continue }
-        let disp = blood.declared_join(e.name.ns, e.name.label)
-        display_by_id.insert(e.id, disp.clone())
-        let _ = live_displays.insert(disp.clone())
-        let pkey = "${e.name.pkg}:$disp"
-        if !id_by_pkg_display.contains(pkey) { id_by_pkg_display.insert(pkey, e.id) }
-    }
-
-    let targets: Vec<(u64, CompanionTarget)> = []
-    let flagged: Map<u64, StubSkipReason> = Map.new()
-    for si in 0..stubs.len() {
-        let s = stubs[si]
-        if !(s.kind is .Fn) { continue }
-        match blood.resolve.dot_owner_class(s.owner) {
-            .Excluded => ()
-            .Builtin { head } => targets.push((si, .Builtin { head }))
-            .NominalCandidate => {
-                let oid_opt: Option<blood_core.DefId> = match id_by_pkg_display.get_cloned("${s.pkg_name}:${s.owner}") {
-                    .Some(id) => .Some(id)
-                    .None => match blood.testing_alias(s.owner) {
-                        .Some(alt) => id_by_pkg_display.get_cloned("${s.pkg_name}:$alt")
-                        .None => .None
-                    }
-                }
-                let .Some(oid) = oid_opt else { continue }
-                let .Some(inp) = read.cs.member_at(oid)? else { continue }
-                let tag = blood.ingest.form_template_tag(inp.form.canon)
-                if s.leaf == "check" && tag is .Some(.Refined) {
-                    flagged.insert(si, .LiveRefinedCheck)
-                    continue
-                }
-                if tag is .Some(.Struct | .Enum | .Refined) {
-                    targets.push((si, .Nominal { id: oid }))
-                }
-            }
-        }
-    }
-    if targets.len() > 0 {
-        let trait_ops_cache: Map<blood_core.DefId, Vec<str>> = Map.new()
-        for e in read.entries {
-            if stub_names.contains(e.name) { continue }
-            let .Some(inp) = read.cs.member_at(e.id)? else { continue }
-            if !(blood.ingest.form_template_tag(inp.form.canon) is .Some(.Impl)) { continue }
-            let .Some(def) = hydrate_replace_def(inp)? else { continue }
-            let .Impl { target: trait_ref, self_type, ops, derive_site, .. } = def.kind else { continue }
-            if derive_site is .Some(site) && blood.ingest.parse_companion_derive_site(site) is .Some {
-                continue
-            }
-            if self_type.id >= def.types.len() { continue }
-            let self_node = def.types[self_type.id]
-            let trait_id = bytes_to_vec_ref_id(def, inp.targets.view_of(), trait_ref)
-            for (si, ct) in targets {
-                if flagged.contains(si) { continue }
-                if !impl_matches_target(def, inp.targets.view_of(), self_node, ct) { continue }
-                let leaf = stubs[si].leaf
-                let in_ops = for op in ops { if op.name == leaf { break true } } else { false }
-                let in_trait = if in_ops {
-                    true
-                } else if trait_id is .Some(tid) {
-                    trait_provides_leaf(mut read.cs, tid, leaf, display_by_id, live_displays, mut trait_ops_cache)?
-                } else {
-                    false
-                }
-                if in_trait { flagged.insert(si, .LiveTraitImpl) }
-            }
-        }
+        if stub_names.contains(e.name) { let _ = stub_ids.insert(e.id) }
     }
     let out: Vec<(u64, StubSkipReason)> = []
     for si in 0..stubs.len() {
-        if flagged.get_cloned(si) is .Some(reason) { out.push((si, reason)) }
+        let s = stubs[si]
+        if !(s.kind is .Fn) { continue }
+        match read.cs.companion_shadow(s.unit.batch, s.owner, s.leaf, stub_ids)? {
+            .Some(.RefinedCheck) => out.push((si, .LiveRefinedCheck))
+            .Some(.DispatchCandidate) => out.push((si, .LiveTraitImpl))
+            .None => ()
+        }
     }
     out
 }
 
-priv fn drop_shadowing_stubs(mut plan: StubPlan, shadowed: [(u64, StubSkipReason)]) {
-    if shadowed.len() == 0 { return }
+priv fn faulted_stub_indices(
+    stubs: [PlannedStub],
+    faulted_paths: [str],
+) -> Vec<(u64, StubSkipReason)> {
+    if stubs.len() == 0 || faulted_paths.len() == 0 { return [] }
+    let faulted = Set.new<str>()
+    for p in faulted_paths { let _ = faulted.insert(p.clone()) }
+    [(si, StubSkipReason.UnresolvedSig) for si in 0..stubs.len() if faulted.contains(stubs[si].unit.path)]
+}
+
+priv fn drop_planned_stubs(mut plan: StubPlan, dropped: [(u64, StubSkipReason)]) {
+    if dropped.len() == 0 { return }
     let drop_map: Map<u64, StubSkipReason> = Map.new()
-    for (si, reason) in shadowed { drop_map.insert(si, reason) }
+    for (si, reason) in dropped { drop_map.insert(si, reason) }
     let kept: Vec<PlannedStub> = []
     let old = std.mem.take(mut plan.stubs)
     for si in 0..old.len() {
@@ -859,6 +741,7 @@ priv fn drop_shadowing_stubs(mut plan: StubPlan, shadowed: [(u64, StubSkipReason
             let _ = plan.stub_origins.remove(s.canon_key)
             let _ = plan.stub_paths.remove(s.unit.path)
             for ri in s.rules {
+                let _ = plan.rule_stubs.remove(ri)
                 let _ = plan.skip_rules.insert(ri)
                 plan.skips.push(StubSkip { rule: ri, symbol: s.symbol.clone(), reason })
             }
@@ -880,7 +763,7 @@ priv fn record_stub_skips(
         let pat = if sk.rule < raw_rules.len() { raw_rules[sk.rule].pattern.clone() } else { sk.symbol.clone() }
         rp.notes.push(RewriteNoteJson {
             path: migration_path.clone(), line: 1, col: 1, symbol: sk.symbol.clone(),
-            message: "skipped `.Replace` `$pat`: cannot inject `old_sig` stub for `${sk.symbol}` because ${sk.reason.text()}",
+            message: "skipped `.Replace` `$pat`: cannot inject `old_sig` stub for `${sk.symbol}` because ${stub_skip_reason_text(sk.reason)}",
         })
         if is_release_to && !rp.replace_hold.stub_conflicts.contains(sk.symbol) {
             rp.replace_hold.stub_conflicts.push(sk.symbol.clone())
