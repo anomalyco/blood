@@ -11,6 +11,8 @@
 #include "third_party/xdg-shell-client-protocol.h"
 #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
 #include "third_party/cursor-shape-v1-client-protocol.h"
+#include "third_party/viewporter-client-protocol.h"
+#include "third_party/fractional-scale-v1-client-protocol.h"
 #if UI_LINUX_HAS_TEXT_INPUT
 #include "third_party/text-input-unstable-v3-client-protocol.h"
 #endif
@@ -132,7 +134,15 @@ typedef struct LinuxShell {
     struct wl_compositor *wl_comp;
     uint32_t              wl_comp_ver;
     int32_t               wl_buffer_scale;
-    bool                  wl_scale_pending; // new buffer scale, bounded configure, or blocked commit awaits a buffer
+    int32_t               wl_pref_buf_scale; // clamped [1, 4] from wl_surface v6; 0 = none
+    uint32_t              wl_frac_scale_120; // clamped [120, 480] from preferred_scale; 0 = inactive
+    float                 wl_render_scale;   // applied fractional surface scale; 0 = integer/unset
+    int32_t               wl_vp_w, wl_vp_h;  // last wp_viewport_set_destination sent (0 = unset)
+    struct wp_viewporter                  *wl_viewporter;
+    struct wp_viewport                    *wl_viewport;
+    struct wp_fractional_scale_manager_v1 *wl_frac_mgr;
+    struct wp_fractional_scale_v1         *wl_frac_scale;
+    bool                  wl_scale_pending; // new buffer scale, viewport, bounded configure, or blocked commit awaits a buffer
     bool                  wl_exact_oversize; // acked exact configure exceeds GPU max_dim even at 1x
     struct xdg_wm_base   *xdg_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
