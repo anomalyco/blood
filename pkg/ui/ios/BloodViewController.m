@@ -56,6 +56,7 @@ static const double kScrollMaxVelocity = 8000.0;
 @property(nonatomic) BOOL flushingMeta;
 @property(nonatomic) uint32_t lastEnvFlags;
 @property(nonatomic) int32_t lastEnvScaleMilli;
+@property(nonatomic) UIView *keyboardProbe;
 @property(nonatomic) BloodIosCallbacks callbacks;
 @property(nonatomic) uint32_t pendingScrollEndMods;
 @property(nonatomic) CGSize size, pendingSize;
@@ -66,6 +67,18 @@ static const double kScrollMaxVelocity = 8000.0;
 - (void)clearActiveTextInputResponder;
 - (void)syncActiveTextInputResponder;
 - (void)envDidChange:(NSNotification *)notification;
+- (void)keyboardProbeDidLayout;
+@end
+
+@interface BloodKeyboardProbe : UIView
+@property(nonatomic, weak) BloodSurface *owner;
+@end
+
+@implementation BloodKeyboardProbe
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self.owner keyboardProbeDidLayout];
+}
 @end
 
 @interface BloodElement : UIAccessibilityElement
@@ -454,6 +467,35 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     return self;
 }
 
+- (void)setLayoutMode:(BloodIosLayoutMode)layoutMode {
+    _layoutMode = (layoutMode == BloodIosLayoutModeEdgeToEdge)
+        ? BloodIosLayoutModeEdgeToEdge
+        : BloodIosLayoutModeSafeArea;
+    if (_layoutMode != BloodIosLayoutModeEdgeToEdge || _keyboardProbe) return;
+    // Track only docked keyboard overlap through UIKeyboardLayoutGuide so
+    // dismissal, rotation, interactive drag, undocked/floating iPad keyboards,
+    // other displays, and Stage Manager window moves stay in sync with UIKit.
+    UIKeyboardLayoutGuide *guide = self.keyboardLayoutGuide;
+    guide.followsUndockedKeyboard = NO;
+    if (@available(iOS 17.0, *)) {
+        guide.usesBottomSafeArea = NO;
+    }
+    BloodKeyboardProbe *probe = [[BloodKeyboardProbe alloc] initWithFrame:CGRectZero];
+    probe.owner = self;
+    probe.hidden = YES;
+    probe.userInteractionEnabled = NO;
+    probe.isAccessibilityElement = NO;
+    probe.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:probe];
+    [NSLayoutConstraint activateConstraints:@[
+        [probe.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [probe.trailingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [probe.topAnchor constraintEqualToAnchor:guide.topAnchor],
+        [probe.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+    ]];
+    _keyboardProbe = probe;
+}
+
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     [_link invalidate];
@@ -498,6 +540,25 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     return (BloodEnvSnapshot){ .flags = flags, .scaleMilli = textScaleMilliForTraits(traits) };
 }
 
+- (float)currentKeyboardHeight {
+    if (_layoutMode != BloodIosLayoutModeEdgeToEdge || !_keyboardProbe || !self.window) return 0.0f;
+    CGFloat maxH = self.bounds.size.height;
+    if (!isfinite(maxH) || maxH <= 0.0) return 0.0f;
+    CGFloat h = _keyboardProbe.bounds.size.height;
+    if (!isfinite(h) || h <= 0.0) return 0.0f;
+    if (h > maxH) h = maxH;
+    if (@available(iOS 17.0, *)) {
+        return sanitizeInset(h);
+    }
+    // Before iOS 17 usesBottomSafeArea is unavailable, so an offscreen guide
+    // rests at safeAreaLayoutGuide.bottomAnchor instead of the bottom edge.
+    CGFloat safeBottom = self.safeAreaInsets.bottom;
+    if (isfinite(safeBottom) && safeBottom > 0.0 && h <= safeBottom + 0.5) {
+        return 0.0f;
+    }
+    return sanitizeInset(h);
+}
+
 - (BloodInsetsSnapshot)currentInsets {
     UIEdgeInsets sa = self.safeAreaInsets;
     return (BloodInsetsSnapshot){
@@ -505,7 +566,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         .top = sanitizeInset(sa.top),
         .right = sanitizeInset(sa.right),
         .bottom = sanitizeInset(sa.bottom),
-        .keyboardHeight = 0.0f,
+        .keyboardHeight = [self currentKeyboardHeight],
     };
 }
 
@@ -567,6 +628,12 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 - (void)safeAreaInsetsDidChange {
     [super safeAreaInsetsDidChange];
     if (_layoutMode != BloodIosLayoutModeEdgeToEdge) return;
+    _pendingInsets = YES;
+    [self flushPendingEnvAndInsets];
+}
+
+- (void)keyboardProbeDidLayout {
+    if (_layoutMode != BloodIosLayoutModeEdgeToEdge || lastTrapCode(&_callbacks)) return;
     _pendingInsets = YES;
     [self flushPendingEnvAndInsets];
 }
@@ -1047,8 +1114,12 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
             NSLog(@"Cannot save Blood snapshot: %@", error);
     }
     _editorBytes = requests >> 8;
+    // UIKit may have ended editing before the final keyboard guide update.
+    BOOL repeatedRequest = _wantsKeyboard && (requests & WantsKeyboard);
     _wantsKeyboard = (requests & WantsKeyboard) != 0;
-    [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
+    if (kind != BLOOD_IOS_EV_INSETS || !repeatedRequest || _input.isFirstResponder) {
+        [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
+    }
     if (_pendingResize && !_suspended && !_flushingResize && !_deferResizeFlush) {
         [self flushPendingResize];
     }

@@ -16,6 +16,11 @@ typedef NS_ENUM(NSInteger, BloodIosLayoutMode) {
 /// Edge-to-edge insets (`BLOOD_IOS_EV_INSETS`): in
 /// `BloodIosLayoutModeEdgeToEdge`, the surface fills the controller's view and
 /// reports `left`, `top`, `right`, `bottom`, and `keyboard_height` in points.
+/// `keyboard_height` is measured from the bottom edge of the surface (via
+/// `keyboardLayoutGuide` with `followsUndockedKeyboard = NO`, and
+/// `usesBottomSafeArea = NO` on iOS 17+) and includes the `bottom` safe-area
+/// inset; consumers should use `max(bottom, keyboard_height)` rather than
+/// adding the two values.
 @interface BloodViewController : UIViewController
 @property(nonatomic, readonly) BloodIosLayoutMode layoutMode;
 - (instancetype)initWithSnapshotURL:(NSURL *)url;
