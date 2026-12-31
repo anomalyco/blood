@@ -52,8 +52,12 @@ public). It sits alongside complementary checks:
   firewall. BINSEC loads the PIE ELF at fixed base `0x0`, matching `nm`/`objdump` addresses.
 - **TLS, PLT & GOT boundaries:** `blood-binsec` checks the ELF x86-64 Variant II `PT_TLS` layout
   from `readelf -lW` (requiring power-of-two alignment and zero alignment residue), zeroes `.tbss`,
-  loads `.rodata` from file when present (so curve descriptors and round-constant tables stay
-  concrete), and copies `.tdata` below `fs_base` (`0x20000000`). Secondary PLT layouts (`.plt.sec`,
+  loads `.rodata` and non-empty `.data.rel.ro` from file when present (so curve descriptors,
+  round-constant tables, and constant-global `str` literal handles stay concrete; `.relr.dyn`
+  stores relative addends in place, already exact at PIE base `0x0`, while explicit `.rela.dyn`
+  `R_X86_64_RELATIVE` entries inside `.data.rel.ro` are written at base `0x0` and any other
+  non-`R_X86_64_GLOB_DAT` `.rela.dyn` relocation targeting `.data.rel.ro` is rejected), and copies `.tdata` below
+  `fs_base` (`0x20000000`). Secondary PLT layouts (`.plt.sec`,
   `.plt.got`, which non-`ld.lld` linkers can emit when PLT and GOT references mix) are rejected.
   `objdump -d -j .plt` runs only when `.plt` is present, and `readelf -rW` reads `.rela.dyn`
   `R_X86_64_GLOB_DAT` entries when `.rela.dyn` is present (covering 64-bit Linux `nonlazybind`
