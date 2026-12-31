@@ -8,7 +8,7 @@
 /// and `@std.Json(transparent: true)` newtypes for named scalars and fallbacks.
 namespace jsonschema.gen
 
-/// Header metadata passed to [[Planner.render_file]].
+/// Header metadata passed to `planner_render_file`.
 @derive(Eq, Show)
 priv struct FileHeader {
     priv generator_line: str
@@ -18,6 +18,9 @@ priv struct FileHeader {
 
 /// Conservative upper bound on `Copy` struct/newtype size (per `docs/style.md`).
 priv const MAX_COPY_BYTES: u64 = 64
+
+/// Hard cap on inlined named array-alias nesting depth.
+priv const MAX_INLINE_ARRAY_DEPTH: u64 = 128
 
 @derive(Copy, Eq)
 priv enum Copyability {
@@ -76,89 +79,181 @@ priv enum EmittedDecl {
 }
 
 /// Stateful type-name planner that hoists inline objects, string enums, and
-/// tagged unions into deterministic top-level declarations.
+/// tagged unions into deterministic top-level declarations, memoized per
+/// `TypeId` and bounded by `max_nodes`, `max_depth`, and `steps_left`.
 priv struct Planner {
-    priv extra_reserved: std.BTreeSet<str>
     priv types: NameScope
     priv named_blood: std.BTreeMap<str, str>
     priv named_ids: std.BTreeMap<str, TypeId>
     priv inlined_arrays: std.BTreeSet<str>
     priv inlined_exprs: std.BTreeMap<str, str>
+    priv expr_cache: std.BTreeMap<u32, PlannedType>
+    priv copy_cache: std.BTreeMap<u32, Option<u64>>
     priv decls: Vec<EmittedDecl>
+    priv max_nodes: u64
+    priv max_depth: u64
+    priv steps_left: u64
 }
 
-/// Creates a [[Planner]] and plans all named schemas in `arena`.
-/// Names in `reserved` (for example `["Client", "http"]`) are suffixed with `Type`.
-priv fn planner_new(arena: SchemaSet, reserved: [str] = []) -> Planner {
-    let extra = std.BTreeSet.new<str>()
-    for i in 0..reserved.len() {
-        let _ = extra.insert(reserved[i].clone())
+priv fn plan_charge(mut p: Planner, cost: u64) fails { Error } {
+    if cost > p.steps_left {
+        p.steps_left = 0
+        fail Error {
+            kind: .LimitExceeded,
+            pointer: "",
+            message: "type planning exceeded max_steps",
+        }
     }
+    p.steps_left -= cost
+}
+
+priv fn push_decl(mut p: Planner, move d: EmittedDecl) fails { Error } {
+    if p.decls.len() >= p.max_nodes {
+        fail Error {
+            kind: .LimitExceeded,
+            pointer: "",
+            message: "emitted declaration count exceeds limit ${p.max_nodes}",
+        }
+    }
+    p.decls.push(move d)
+}
+
+/// Returns `true` when following named array aliases from `item` stays within
+/// `cap` hops and does not loop back to `owner`.
+priv fn can_inline_array(
+    mut p: Planner,
+    arena: SchemaSet,
+    item: TypeId,
+    owner: str,
+    cap: u64,
+) -> bool fails { Error } {
+    let cur = item
+    let depth: u64 = 1
+    loop {
+        if depth > cap { return false }
+        plan_charge(mut p, 1)?
+        match arena.nodes[cur.raw.to_u64()].kind {
+            .Array { item: inner } => { cur = inner; depth += 1 },
+            .Nullable { inner } => { cur = inner; depth += 1 },
+            .Ref { name } => {
+                if name == owner { return false }
+                let .Some(tid) = p.named_ids.get_cloned(name) else { break }
+                if arena.nodes[tid.raw.to_u64()].kind is .Array { item: inner } {
+                    cur = inner
+                    depth += 1
+                } else {
+                    break
+                }
+            },
+            .Any | .Null | .Primitive { .. } | .StringEnum { .. }
+            | .Map { .. } | .Object { .. } | .Union { .. } => break,
+        }
+    }
+    !reaches_named(mut p, arena, item, owner, .Any)?
+}
+
+priv fn planner_new(arena: SchemaSet) -> Planner fails { Error } {
     let p = Planner {
-        extra_reserved: extra,
         types: scope_new(),
         named_blood: std.BTreeMap.new<str, str>(),
         named_ids: std.BTreeMap.new<str, TypeId>(),
         inlined_arrays: std.BTreeSet.new<str>(),
         inlined_exprs: std.BTreeMap.new<str, str>(),
+        expr_cache: std.BTreeMap.new<u32, PlannedType>(),
+        copy_cache: std.BTreeMap.new<u32, Option<u64>>(),
         decls: [],
+        max_nodes: arena.options.max_nodes,
+        max_depth: arena.options.max_depth,
+        steps_left: arena.steps_left,
     }
+    plan_charge(mut p, arena.named.len())?
     for i in 0..arena.named.len() {
         let entry = arena.named[i]
         p.named_ids.insert(entry.name.clone(), entry.id)
     }
+    let inline_cap = std.num.min<u64>(p.max_depth, MAX_INLINE_ARRAY_DEPTH)
     for i in 0..arena.named.len() {
         let entry = arena.named[i]
         if arena.nodes[entry.id.raw.to_u64()].kind is .Array { item } {
-            if !reaches_named(p, arena, item, entry.name, .Any) {
+            if can_inline_array(mut p, arena, item, entry.name, inline_cap)? {
                 let _ = p.inlined_arrays.insert(entry.name.clone())
                 continue
             }
         }
-        let bname = scope_claim_type(mut p.types, entry.name, p.extra_reserved)
+        let bname = scope_claim_type(mut p.types, entry.name)
         p.named_blood.insert(entry.name.clone(), bname)
     }
     for i in 0..arena.named.len() {
         let entry = arena.named[i]
         if p.inlined_arrays.contains(entry.name) { continue }
         let bname = p.named_blood.get_cloned(entry.name) ?? entry.name.clone()
-        plan_named(mut p, arena, .Some(entry.name.clone()), bname, entry.id)
+        plan_named(mut p, arena, .Some(entry.name.clone()), bname, entry.id)?
     }
     p
 }
 
-/// One-call helper generating a complete Blood module from a parsed JSON Schema.
-/// If `root_name` collides with a `$defs` entry, the root declaration gets a
-/// disambiguated suffix so `#/$defs/<root_name>` references stay intact.
+priv fn load_named_map(
+    mut arena: SchemaSet,
+    root: std.json.Value,
+    map_val: std.json.Value,
+    map_ptr: u32,
+) fails { Error } {
+    let .Object { keys, values } = map_val else { return }
+    charge(mut arena, map_ptr, std.num.min<u64>(keys.len(), values.len()))?
+    let entries = jsonschema.internal.sorted_object_indices(keys.view_of(), values.len())
+    for i in 0..entries.len() {
+        schema_set_register(mut arena, entries[i].0.clone())
+    }
+    for i in 0..entries.len() {
+        let (k, vi) = entries[i]
+        let kptr = arena.ptrs.intern(map_ptr, k)
+        let id = lower_schema(mut arena, root, values.get(vi), kptr, 0, 0)?
+        schema_set_insert(mut arena, k.clone(), id)
+    }
+}
+
+/// Generates a complete, deterministic Blood module from a parsed JSON Schema.
+///
+/// Validates `target_namespace` as a dot-separated list of non-keyword ASCII
+/// identifiers (`<= 128` bytes each). Named schemas are loaded from `#/$defs`
+/// (or `#/components/schemas` when `options.ref_root` is `.OpenApiComponents`)
+/// before `root_name`, so a colliding root receives a disambiguated suffix and
+/// named `$ref` targets stay intact.
 pub fn generate(
     root: std.json.Value,
     target_namespace: str,
     root_name: str,
     options: Options = Options {},
 ) -> str fails { Error } {
+    if !is_valid_namespace(target_namespace) {
+        fail Error {
+            kind: .InvalidSchema,
+            pointer: "",
+            message: "invalid target namespace '${target_namespace}'",
+        }
+    }
     let arena = schema_set_new(options)
     if root.is_object() {
-        if root.get_view("$$defs") is .Some(defs) {
-            if defs is .Object { keys, values } {
-                let entries = sorted_object_entries(keys.view_of(), values.len())
-                for i in 0..entries.len() {
-                    let (k, _) = entries[i]
-                    schema_set_register(mut arena, k.clone())
+        match options.ref_root {
+            .Defs => if root.get_view("$$defs") is .Some(defs) {
+                let defs_ptr = arena.ptrs.intern(0u32, "$$defs")
+                load_named_map(mut arena, root, defs, defs_ptr)?
+            },
+            .OpenApiComponents => if root.get_view("components") is .Some(comps) {
+                if comps.is_object() {
+                    if comps.get_view("schemas") is .Some(schemas) {
+                        let cptr = arena.ptrs.intern(0u32, "components")
+                        let sptr = arena.ptrs.intern(cptr, "schemas")
+                        load_named_map(mut arena, root, schemas, sptr)?
+                    }
                 }
-                let defs_ptr = ptr_intern(mut arena.ptrs, 0u32, "$$defs")
-                for i in 0..entries.len() {
-                    let (k, vi) = entries[i]
-                    let kptr = ptr_intern(mut arena.ptrs, defs_ptr, k)
-                    let id = lower_schema(mut arena, root, values.get(vi), kptr, 0, 0)?
-                    schema_set_insert(mut arena, k.clone(), id)
-                }
-            }
+            },
         }
     }
     let root_id = lower_schema(mut arena, root, root, 0u32, 0, 0)?
-    let planner = planner_new(arena)
-    let root_bname = scope_claim_type(mut planner.types, root_name, planner.extra_reserved)
-    plan_named(mut planner, arena, .None, root_bname, root_id)
+    let planner = planner_new(arena)?
+    let root_bname = scope_claim_type(mut planner.types, root_name)
+    plan_named(mut planner, arena, .None, root_bname, root_id)?
     planner_render_file(planner, FileHeader {
         generator_line: "// @generated by jsonschema.gen v1",
         target_namespace: target_namespace.clone(),
@@ -185,13 +280,16 @@ priv fn align8(n: u64) -> u64 {
 
 /// Conservative byte size of `id` when every reachable field is `Copy` and
 /// `<= MAX_COPY_BYTES`; `.None` otherwise (including `str`, heap containers,
-/// `std.json.Value`, unions, and cycles).
+/// empty/open objects emitted as `std.json.Value`, unions, and cycles).
+/// Memoized per `TypeId` in `p.copy_cache`.
 priv fn copy_bytes(
-    p: Planner,
+    mut p: Planner,
     arena: SchemaSet,
     id: TypeId,
     mut seen: std.BTreeSet<u32>,
-) -> Option<u64> {
+) -> Option<u64> fails { Error } {
+    plan_charge(mut p, 1)?
+    if p.copy_cache.get_cloned(id.raw) is .Some(cached) { return cached }
     if !seen.insert(id.raw) { return .None }
     let res: Option<u64> = match arena.nodes[id.raw.to_u64()].kind {
         .Primitive { kind } => prim_copy_bytes(kind),
@@ -204,7 +302,7 @@ priv fn copy_bytes(
                 .Some(4)
             }
         },
-        .Nullable { inner } => match copy_bytes(p, arena, inner, mut seen) {
+        .Nullable { inner } => match copy_bytes(mut p, arena, inner, mut seen)? {
             .Some(sz) => {
                 let total = align8(sz) + 8
                 if total <= MAX_COPY_BYTES { .Some(total) } else { .None }
@@ -216,19 +314,22 @@ priv fn copy_bytes(
                 .None
             } else {
                 match p.named_ids.get_cloned(name) {
-                    .Some(tid) => copy_bytes(p, arena, tid, mut seen),
+                    .Some(tid) => copy_bytes(mut p, arena, tid, mut seen)?,
                     .None => .None,
                 }
             }
         },
-        .Object { properties, .. } => {
-            if has_empty_wire(properties.view_of()) {
+        .Object { properties, additional } => {
+            if properties.len() == 0
+                || (additional is .Some(_))
+                || has_empty_wire(properties.view_of())
+            {
                 .None
             } else {
                 let total: u64 = 0
                 let ok = for i in 0..properties.len() {
                     let pr = properties[i]
-                    let fsz = copy_bytes(p, arena, pr.schema, mut seen) ?? break false
+                    let fsz = copy_bytes(mut p, arena, pr.schema, mut seen)? ?? break false
                     let is_null = arena.nodes[pr.schema.raw.to_u64()].kind is .Nullable { .. }
                     let slot = if (pr.presence is .Optional) && !is_null {
                         align8(fsz) + 8
@@ -246,21 +347,26 @@ priv fn copy_bytes(
         .Any | .Null | .Array { .. } | .Map { .. } | .Union { .. } => .None,
     }
     let _ = seen.remove(id.raw)
+    p.copy_cache.insert(id.raw, res)
     res
 }
 
-priv fn copyability_of(p: Planner, arena: SchemaSet, id: TypeId) -> Copyability {
+priv fn copyability_of(
+    mut p: Planner,
+    arena: SchemaSet,
+    id: TypeId,
+) -> Copyability fails { Error } {
     let seen = std.BTreeSet.new<u32>()
-    if copy_bytes(p, arena, id, mut seen) is .Some(_) { .Copy } else { .Owned }
+    if copy_bytes(mut p, arena, id, mut seen)? is .Some(_) { .Copy } else { .Owned }
 }
 
-priv fn push_value_newtype(mut p: Planner, name: str, desc: str) {
-    p.decls.push(.Newtype {
+priv fn push_value_newtype(mut p: Planner, name: str, desc: str) fails { Error } {
+    push_decl(mut p, .Newtype {
         name: name.clone(),
         description: desc.clone(),
         target: "std.json.Value",
         copy: .Owned,
-    })
+    })?
 }
 
 priv fn plan_named(
@@ -269,69 +375,73 @@ priv fn plan_named(
     wire_owner: Option<str>,
     bname: str,
     id: TypeId,
-) {
+) fails { Error } {
+    plan_charge(mut p, 1)?
     let node = arena.nodes[id.raw.to_u64()]
     match node.kind {
-        .Object { properties, .. } => {
-            if has_empty_wire(properties.view_of()) {
-                push_value_newtype(mut p, bname, node.description)
+        .Object { properties, additional } => {
+            if (additional is .Some(_)) || has_empty_wire(properties.view_of()) {
+                push_value_newtype(mut p, bname, node.description)?
                 return
             }
             let fields = plan_fields(
-                mut p, arena, bname, wire_owner, properties.view_of(), .None,
-            )
-            p.decls.push(.Struct {
+                mut p, arena, bname, wire_owner, properties.view_of(), .None, 1,
+            )?
+            let copy = copyability_of(mut p, arena, id)?
+            push_decl(mut p, .Struct {
                 name: bname.clone(),
                 description: node.description.clone(),
                 fields,
-                copy: copyability_of(p, arena, id),
-            })
+                copy,
+            })?
         },
         .StringEnum { values } => {
             if has_empty_str(values.view_of()) {
-                p.decls.push(.Newtype {
+                push_decl(mut p, .Newtype {
                     name: bname.clone(),
                     description: node.description.clone(),
                     target: "str",
                     copy: .Owned,
-                })
+                })?
                 return
             }
-            p.decls.push(.StringEnum {
+            plan_charge(mut p, values.len())?
+            push_decl(mut p, .StringEnum {
                 name: bname.clone(),
                 description: node.description.clone(),
                 variants: plan_str_variants(values.view_of()),
-            })
+            })?
         },
         .Union { variants, discriminator } => {
             if try_plan_tagged_union(
-                mut p, arena, bname, wire_owner, variants.view_of(), discriminator,
-            ) is .Some((tag_field, tvs)) {
-                p.decls.push(.TaggedEnum {
+                mut p, arena, bname, wire_owner, variants.view_of(), discriminator, 1,
+            )? is .Some((tag_field, tvs)) {
+                push_decl(mut p, .TaggedEnum {
                     name: bname.clone(),
                     tag_field,
                     description: node.description.clone(),
                     variants: tvs,
-                })
+                })?
             } else {
-                push_value_newtype(mut p, bname, node.description)
+                push_value_newtype(mut p, bname, node.description)?
             }
         },
         .Any | .Null | .Primitive { .. } | .Array { .. } | .Map { .. }
         | .Ref { .. } | .Nullable { .. } => {
             if wire_owner is .Some(wo) {
-                if reaches_named(p, arena, id, wo, .Direct) {
-                    push_value_newtype(mut p, bname, node.description)
+                if reaches_named(mut p, arena, id, wo, .Direct)? {
+                    push_value_newtype(mut p, bname, node.description)?
                     return
                 }
             }
-            let pt = plan_type_expr(mut p, arena, id, "${bname}Value", wire_owner)
-            p.decls.push(.Newtype {
+            let pt = plan_type_expr(mut p, arena, id, "${bname}Value", wire_owner, 1)?
+            let copy = copyability_of(mut p, arena, id)?
+            push_decl(mut p, .Newtype {
                 name: bname.clone(),
                 description: node.description.clone(),
                 target: pt.expr,
-                copy: copyability_of(p, arena, id),
-            })
+                copy,
+            })?
         },
     }
 }
@@ -342,28 +452,40 @@ priv fn plan_type_expr(
     id: TypeId,
     hint: str,
     wire_owner: Option<str>,
-) -> PlannedType {
-    if wire_owner is .Some(wo) {
-        if reaches_named(p, arena, id, wo, .Direct) {
-            return PlannedType { expr: "std.json.Value", nullability: .NonNull }
+    depth: u64,
+) -> PlannedType fails { Error } {
+    plan_charge(mut p, 1)?
+    if depth > p.max_depth {
+        return PlannedType { expr: "std.json.Value", nullability: .NonNull }
+    }
+    let cacheable = match wire_owner {
+        .None => true,
+        .Some(wo) => {
+            if reaches_named(mut p, arena, id, wo, .Direct)? {
+                return PlannedType { expr: "std.json.Value", nullability: .NonNull }
+            }
+            !reaches_named(mut p, arena, id, wo, .Any)?
+        },
+    }
+    if cacheable {
+        if p.expr_cache.get_cloned(id.raw) is .Some(cached) {
+            return cached
         }
     }
     let node = arena.nodes[id.raw.to_u64()]
-    match node.kind {
+    let res = match node.kind {
         .Any | .Null => PlannedType { expr: "std.json.Value", nullability: .NonNull },
         .Primitive { kind } => PlannedType { expr: prim_blood_type(kind), nullability: .NonNull },
         .Array { item } => {
-            // `Vec<T>` breaks direct value-size recursion.
-            let inner = plan_type_expr(mut p, arena, item, "${hint}Item", .None)
+            let inner = plan_type_expr(mut p, arena, item, "${hint}Item", .None, depth + 1)?
             PlannedType { expr: "Vec<${inner.expr}>", nullability: .NonNull }
         },
         .Map { value } => {
-            // `std.BTreeMap<str, T>` is comparison-based (no HashDoS) and heap-indirected.
-            let inner = plan_type_expr(mut p, arena, value, "${hint}Value", .None)
+            let inner = plan_type_expr(mut p, arena, value, "${hint}Value", .None, depth + 1)?
             PlannedType { expr: "std.BTreeMap<str, ${inner.expr}>", nullability: .NonNull }
         },
         .Nullable { inner } => {
-            let pt = plan_type_expr(mut p, arena, inner, hint, wire_owner)
+            let pt = plan_type_expr(mut p, arena, inner, hint, wire_owner, depth + 1)?
             match pt.nullability {
                 .Nullable => pt,
                 .NonNull => PlannedType { expr: "Option<${pt.expr}>", nullability: .Nullable },
@@ -372,58 +494,67 @@ priv fn plan_type_expr(
         .Ref { name } => {
             if p.inlined_arrays.contains(name) {
                 if p.inlined_exprs.get_cloned(name) is .Some(cached) {
-                    return PlannedType { expr: cached, nullability: .NonNull }
-                }
-                if p.named_ids.get_cloned(name) is .Some(tid) {
+                    PlannedType { expr: cached, nullability: .NonNull }
+                } else if p.named_ids.get_cloned(name) is .Some(tid) {
                     let pt = plan_type_expr(
-                        mut p, arena, tid, to_upper_camel(name, "Items"), .None,
-                    )
+                        mut p, arena, tid, to_upper_camel(name, "Items"), .None, depth + 1,
+                    )?
                     p.inlined_exprs.insert(name.clone(), pt.expr.clone())
-                    return pt
+                    pt
+                } else {
+                    PlannedType { expr: "std.json.Value", nullability: .NonNull }
                 }
+            } else {
+                let bname = p.named_blood.get_cloned(name) ?? "std.json.Value"
+                PlannedType { expr: bname, nullability: .NonNull }
             }
-            let bname = p.named_blood.get_cloned(name) ?? "std.json.Value"
-            PlannedType { expr: bname, nullability: .NonNull }
         },
-        .Object { properties, .. } => {
-            if properties.len() == 0 || has_empty_wire(properties.view_of()) {
-                return PlannedType { expr: "std.json.Value", nullability: .NonNull }
+        .Object { properties, additional } => {
+            if properties.len() == 0
+                || (additional is .Some(_))
+                || has_empty_wire(properties.view_of())
+            {
+                PlannedType { expr: "std.json.Value", nullability: .NonNull }
+            } else {
+                let name = scope_claim_type(mut p.types, hint)
+                let fields = plan_fields(
+                    mut p, arena, name, wire_owner, properties.view_of(), .None, depth + 1,
+                )?
+                let copy = copyability_of(mut p, arena, id)?
+                push_decl(mut p, .Struct {
+                    name: name.clone(),
+                    description: node.description.clone(),
+                    fields,
+                    copy,
+                })?
+                PlannedType { expr: name, nullability: .NonNull }
             }
-            let name = scope_claim_type(mut p.types, hint, p.extra_reserved)
-            let fields = plan_fields(
-                mut p, arena, name, wire_owner, properties.view_of(), .None,
-            )
-            p.decls.push(.Struct {
-                name: name.clone(),
-                description: node.description.clone(),
-                fields,
-                copy: copyability_of(p, arena, id),
-            })
-            PlannedType { expr: name, nullability: .NonNull }
         },
         .StringEnum { values } => {
             if has_empty_str(values.view_of()) {
-                return PlannedType { expr: "str", nullability: .NonNull }
+                PlannedType { expr: "str", nullability: .NonNull }
+            } else {
+                plan_charge(mut p, values.len())?
+                let name = scope_claim_type(mut p.types, hint)
+                push_decl(mut p, .StringEnum {
+                    name: name.clone(),
+                    description: node.description.clone(),
+                    variants: plan_str_variants(values.view_of()),
+                })?
+                PlannedType { expr: name, nullability: .NonNull }
             }
-            let name = scope_claim_type(mut p.types, hint, p.extra_reserved)
-            p.decls.push(.StringEnum {
-                name: name.clone(),
-                description: node.description.clone(),
-                variants: plan_str_variants(values.view_of()),
-            })
-            PlannedType { expr: name, nullability: .NonNull }
         },
         .Union { variants, discriminator } => {
-            let name = scope_claim_type(mut p.types, hint, p.extra_reserved)
+            let name = scope_claim_type(mut p.types, hint)
             if try_plan_tagged_union(
-                mut p, arena, name, wire_owner, variants.view_of(), discriminator,
-            ) is .Some((tag_field, tvs)) {
-                p.decls.push(.TaggedEnum {
+                mut p, arena, name, wire_owner, variants.view_of(), discriminator, depth + 1,
+            )? is .Some((tag_field, tvs)) {
+                push_decl(mut p, .TaggedEnum {
                     name: name.clone(),
                     tag_field,
                     description: node.description.clone(),
                     variants: tvs,
-                })
+                })?
                 PlannedType { expr: name, nullability: .NonNull }
             } else {
                 scope_release(mut p.types, name)
@@ -431,6 +562,10 @@ priv fn plan_type_expr(
             }
         },
     }
+    if cacheable {
+        p.expr_cache.insert(id.raw, res.clone())
+    }
+    res
 }
 
 priv fn plan_fields(
@@ -440,7 +575,9 @@ priv fn plan_fields(
     wire_owner: Option<str>,
     props: [Property],
     skip_wire: Option<str>,
-) -> Vec<EmittedField> {
+    depth: u64,
+) -> Vec<EmittedField> fails { Error } {
+    plan_charge(mut p, props.len())?
     let used = scope_new()
     let out: Vec<EmittedField> = Vec.with_capacity<EmittedField>(props.len())
     for i in 0..props.len() {
@@ -450,7 +587,7 @@ priv fn plan_fields(
         }
         let bname = scope_claim_field(mut used, prop.wire_name)
         let hint = "${owner}${to_upper_camel(prop.wire_name, "Field")}"
-        let pt = plan_type_expr(mut p, arena, prop.schema, hint, wire_owner)
+        let pt = plan_type_expr(mut p, arena, prop.schema, hint, wire_owner, depth)?
         let expr = match (prop.presence, pt.nullability) {
             (.Optional, .NonNull) => "Option<${pt.expr}>",
             (.Optional, .Nullable) | (.Required, .Nullable) | (.Required, .NonNull) => pt.expr,
@@ -487,19 +624,20 @@ priv enum ReachMode {
     Direct,
 }
 
-/// Iterative reachability check from `start` to named schema `target`.
+/// Iterative, step-charged reachability check from `start` to named schema `target`.
 priv fn reaches_named(
-    p: Planner,
+    mut p: Planner,
     arena: SchemaSet,
     start: TypeId,
     target: str,
     mode: ReachMode,
-) -> bool {
+) -> bool fails { Error } {
     let visited = std.BTreeSet.new<u32>()
     let stack: Vec<u32> = [start.raw]
     while stack.len() > 0 {
         let raw = stack.pop() ?? break
         if !visited.insert(raw) { continue }
+        plan_charge(mut p, 1)?
         match arena.nodes[raw.to_u64()].kind {
             .Ref { name } => {
                 if name == target { return true }
@@ -526,8 +664,8 @@ priv fn reaches_named(
     false
 }
 
-/// Resolves a branch to `(ref_name, properties, description)` if it is an
-/// object (or `$ref` chain to an object) with no empty-string property names.
+/// Resolves a branch to `(ref_name, properties, description)` if it is a closed
+/// object (or `$ref` chain to one) with no empty-string property names.
 priv fn resolve_object_branch(
     p: Planner,
     arena: SchemaSet,
@@ -538,8 +676,10 @@ priv fn resolve_object_branch(
     for _ in 0..16u64 {
         let node = arena.nodes[cur.raw.to_u64()]
         match node.kind {
-            .Object { properties, .. } => {
-                if has_empty_wire(properties.view_of()) { return .None }
+            .Object { properties, additional } => {
+                if (additional is .Some(_)) || has_empty_wire(properties.view_of()) {
+                    return .None
+                }
                 return .Some((ref_name, properties.clone(), node.description.clone()))
             },
             .Ref { name } => {
@@ -578,7 +718,6 @@ priv fn mapped_tag(mapping: [(str, str)], ref_name: Option<str>) -> Option<str> 
     for i in 0..mapping.len() {
         let (tv, target) = mapping[i]
         if target == rn {
-            // Two distinct tag values mapped to one variant cannot share one `@std.Json(rename:)`.
             if hit is .Some(_) { return .None }
             hit = .Some(tv.clone())
         }
@@ -622,11 +761,13 @@ priv fn try_plan_tagged_union(
     self_wire: Option<str>,
     variants: [TypeId],
     discriminator: Option<Discriminator>,
-) -> Option<(str, Vec<EmittedTaggedVariant>)> {
+    depth: u64,
+) -> Option<(str, Vec<EmittedTaggedVariant>)> fails { Error } {
     if variants.len() < 2 { return .None }
+    plan_charge(mut p, variants.len())?
     if self_wire is .Some(sw) {
         for i in 0..variants.len() {
-            if reaches_named(p, arena, variants[i], sw, .Any) { return .None }
+            if reaches_named(mut p, arena, variants[i], sw, .Any)? { return .None }
         }
     }
     let branches: Vec<(Option<str>, Vec<Property>, str)> = Vec.with_capacity(variants.len())
@@ -642,6 +783,7 @@ priv fn try_plan_tagged_union(
         },
         .None => {
             let (_, first_props, _) = branches[0]
+            plan_charge(mut p, first_props.len())?
             let hit: Option<(str, Vec<str>)> = .None
             for i in 0..first_props.len() {
                 let cand = first_props[i]
@@ -666,8 +808,8 @@ priv fn try_plan_tagged_union(
         let vname = claim_variant_name(mut used_vars, tv)
         let fields = plan_fields(
             mut p, arena, "${enum_name}${vname}", self_wire,
-            props.view_of(), .Some(tag_field.clone()),
-        )
+            props.view_of(), .Some(tag_field.clone()), depth,
+        )?
         out.push(EmittedTaggedVariant {
             blood_name: vname,
             tag_value: tv.clone(),
@@ -733,7 +875,6 @@ priv fn render_field(mut b: std.text.Builder, indent: str, f: EmittedField, owne
     }
 }
 
-/// Renders all planned declarations into a deterministic Blood source file.
 priv fn planner_render_file(p: Planner, header: FileHeader) -> str {
     let b = std.text.Builder.with_capacity(p.decls.len() * 200 + 256)
     b.push_str(header.generator_line)
