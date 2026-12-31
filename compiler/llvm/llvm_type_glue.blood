@@ -285,6 +285,7 @@ priv enum ElemRetain {
     Flat,
     Direct,
     Scheduled,
+    Clone,
 }
 
 priv fn elem_retain_uses(mode: ElemRetain, copy_sym: str, etag: str) -> Vec<str> {
@@ -292,6 +293,7 @@ priv fn elem_retain_uses(mode: ElemRetain, copy_sym: str, etag: str) -> Vec<str>
         .Flat => [copy_sym.clone()]
         .Direct => [copy_sym.clone(), "@__blood_retain_${etag}"]
         .Scheduled => [copy_sym.clone(), "@__blood_schedule_clone", "@__blood_retain_${etag}"]
+        .Clone => [copy_sym.clone(), "@__blood_clone_${etag}"]
     }
 }
 
@@ -300,18 +302,39 @@ priv fn elem_retain_call_ir(mode: ElemRetain, ptr: str, etag: str) -> str {
         .Flat => ""
         .Direct => "call void @__blood_retain_${etag}(ptr nonnull ${ptr})"
         .Scheduled => "call void @__blood_schedule_clone(ptr nonnull ${ptr}, ptr nonnull @__blood_retain_${etag})"
+        .Clone => "call void @__blood_clone_${etag}(ptr nonnull ${ptr}, ptr nonnull %sep)"
     }
 }
 
 /// Trailing element-retain loop shared by `__blood_retain_*` (`from_lbl = "clone"`) and
 /// `__blood_buf_cow_*` (`from_lbl = "entry"`). Bounded by `%nl` (the `kept` count returned by
-/// `buf_copy_val_aligned` and stored in `%p`), never raw `%len` / `%copy_len`, so corrupt
-/// null-data or clamped copies cannot retain uninitialized slots. Cyclic owned buffers schedule
-/// each copied slot onto `@__blood_schedule_clone` so recursive containers clone iteratively.
+/// `buf_copy_val_aligned` and stored in `%p`, or clamped `min(want, %nc)` for `.Clone`), never raw
+/// `%len` / `%copy_len`, so corrupt null-data or clamped copies cannot retain uninitialized slots.
+/// Cyclic owned buffers schedule each copied slot onto `@__blood_schedule_clone` so recursive
+/// containers clone iteratively; `.Clone` calls two-pointer `__blood_clone_` from `%old_ptr`
+/// without `memcpy`ing inline foreign-clone elements.
 priv fn buf_elem_retain_tail(mode: ElemRetain, from_lbl: str, elem_lty: str, etag: str) -> str {
     if mode is .Flat { return "  br label %done\n" }
+    let src_gep = if mode is .Clone { "%sep = getelementptr inbounds ${elem_lty}, ptr %old_ptr, i64 %ri\n" } else { "" }
     let call_ir = elem_retain_call_ir(mode, "%rep", etag)
-    "  br label %rloop\nrloop:\n%ri = phi i64 [ 0, %${from_lbl} ], [ %rn, %rbody ]\n%rcmp = icmp ult i64 %ri, %nl\nbr i1 %rcmp, label %rbody, label %done\nrbody:\n%rep = getelementptr inbounds ${elem_lty}, ptr %new_items, i64 %ri\n${call_ir}\n%rn = add nuw i64 %ri, 1\nbr label %rloop\n"
+    "  br label %rloop\nrloop:\n%ri = phi i64 [ 0, %${from_lbl} ], [ %rn, %rbody ]\n%rcmp = icmp ult i64 %ri, %nl\nbr i1 %rcmp, label %rbody, label %done\nrbody:\n%rep = getelementptr inbounds ${elem_lty}, ptr %new_items, i64 %ri\n${src_gep}${call_ir}\n%rn = add nuw i64 %ri, 1\nbr label %rloop\n"
+}
+
+@derive(Copy)
+priv enum BufLenSource { FromCopy, Clamped }
+
+priv fn buf_store_handle_ir(ptr: PtrWidth, ht: str, len_src: BufLenSource, want_len: str) -> str {
+    let head = match len_src {
+        .FromCopy =>
+            "  %ni = extractvalue { i64, i64, i64 } %cv, 0\n  %nl = extractvalue { i64, i64, i64 } %cv, 1\n  %nc = extractvalue { i64, i64, i64 } %cv, 2\n"
+        .Clamped =>
+            "  %ni = extractvalue { i64, i64, i64 } %cv, 0\n  %nc = extractvalue { i64, i64, i64 } %cv, 2\n  %cl_le = icmp ule i64 ${want_len}, %nc\n  %cl_min = select i1 %cl_le, i64 ${want_len}, i64 %nc\n  %cl_null = icmp eq ptr %old_ptr, null\n  %nl = select i1 %cl_null, i64 0, i64 %cl_min\n"
+    }
+    if ptr is PtrWidth.B32 {
+        "${head}  %new_items = inttoptr i64 %ni to ptr\n  %nh0 = insertvalue { ptr, i32, i64, i64 } poison, ptr %new_items, 0\n  %nh1 = insertvalue { ptr, i32, i64, i64 } %nh0, i32 0, 1\n  %nh2 = insertvalue { ptr, i32, i64, i64 } %nh1, i64 %nl, 2\n  %nh3 = insertvalue { ptr, i32, i64, i64 } %nh2, i64 %nc, 3\n  store { ptr, i32, i64, i64 } %nh3, ptr %p, align 8\n"
+    } else {
+        "${head}  %new_items = inttoptr i64 %ni to ptr\n  %nh0 = insertvalue $ht poison, ptr %new_items, 0\n  %nh1 = insertvalue $ht %nh0, i64 %nl, 1\n  %nh2 = insertvalue $ht %nh1, i64 %nc, 2\n  store $ht %nh2, ptr %p, align 8\n"
+    }
 }
 
 /// A flat (`!owned`) buffer's retain and drop are a cap test and one runtime call, so they are
@@ -342,15 +365,10 @@ priv fn write_buf_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMem
     let free_sym: str = if need_drop { rt_symbol_in(m, memo, "std.rt.buf_free_sized")? } else { "" }
     let copy_align: u64 = if esa.align == 0 { 1 } else { esa.align }
     let copy_sym: str = if need_copy { rt_symbol_in(m, memo, "std.rt.buf_copy_val_aligned")? } else { "" }
-    let store_buf: str = if !need_copy {
-        ""
-    } else if memo.abi.ptr is PtrWidth.B32 {
-        "  %ni = extractvalue { i64, i64, i64 } %cv, 0\n  %nl = extractvalue { i64, i64, i64 } %cv, 1\n  %nc = extractvalue { i64, i64, i64 } %cv, 2\n  %new_items = inttoptr i64 %ni to ptr\n  %nh0 = insertvalue { ptr, i32, i64, i64 } poison, ptr %new_items, 0\n  %nh1 = insertvalue { ptr, i32, i64, i64 } %nh0, i32 0, 1\n  %nh2 = insertvalue { ptr, i32, i64, i64 } %nh1, i64 %nl, 2\n  %nh3 = insertvalue { ptr, i32, i64, i64 } %nh2, i64 %nc, 3\n  store { ptr, i32, i64, i64 } %nh3, ptr %p, align 8\n"
-    } else {
-        "  %ni = extractvalue { i64, i64, i64 } %cv, 0\n  %nl = extractvalue { i64, i64, i64 } %cv, 1\n  %nc = extractvalue { i64, i64, i64 } %cv, 2\n  %new_items = inttoptr i64 %ni to ptr\n  %nh0 = insertvalue $ht poison, ptr %new_items, 0\n  %nh1 = insertvalue $ht %nh0, i64 %nl, 1\n  %nh2 = insertvalue $ht %nh1, i64 %nc, 2\n  store $ht %nh2, ptr %p, align 8\n"
-    }
+    let elem_clone = owned && has_inline_foreign_clone(m, elem, mut memo.abi)
+    let store_buf: str = if !need_copy { "" } else { buf_store_handle_ir(memo.abi.ptr, ht, if elem_clone { .Clamped } else { .FromCopy }, "%len") }
     let cyclic = owned && type_is_cyclic_or_unknown(m, memo.abi, ids[id])
-    let retain_mode: ElemRetain = if cyclic { .Scheduled } else if owned { .Direct } else { .Flat }
+    let retain_mode: ElemRetain = if elem_clone { .Clone } else if cyclic { .Scheduled } else if owned { .Direct } else { .Flat }
     let hint: str = if owned { "noinline" } else { "alwaysinline" }
     let copy_uses: Vec<str> = if need_copy { elem_retain_uses(retain_mode, copy_sym, etag) } else { [] }
     if need_ret {
@@ -369,8 +387,13 @@ priv fn write_buf_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMem
             "  %stat = icmp eq i64 %cap, 0\n  br i1 %stat, label %done, label %chk_len\nchk_len:\n  %z = icmp eq i64 %len, 0\n  br i1 %z, label %clear, label %clone\n"
         }
         let retain_entry: str = "entry:\n  %hv = load $ht, ptr %p, align 8\n  %len = extractvalue $ht %hv, 1\n  %cap = extractvalue $ht %hv, 2\n${retain_guard}clear:\n  store ${clear_ty} zeroinitializer, ptr %p, align 8\n  br label %done\n"
+        let alloc_call = if elem_clone {
+            "  %old_ptr = extractvalue $ht %hv, 0\n  %cv = call fastcc { i64, i64, i64 } ${copy_sym}(i64 0, i64 %len, i64 0, i64 $sz, i64 $copy_align, i64 $RT_SITE_CHARGE_ONLY) noinline\n"
+        } else {
+            "  %old_ptr = extractvalue $ht %hv, 0\n  %oi = ptrtoint ptr %old_ptr to i64\n  %cv = call fastcc { i64, i64, i64 } ${copy_sym}(i64 %oi, i64 %len, i64 %len, i64 $sz, i64 $copy_align, i64 $RT_SITE_CHARGE_ONLY) noinline\n"
+        }
         glue_fn(mut out, mut memo, glue_looping(glue_ptr_nocap_head("__blood_retain_${tag}", "${hint} "), owned), copy_uses,
-            "${retain_entry}clone:\n  %old_ptr = extractvalue $ht %hv, 0\n  %oi = ptrtoint ptr %old_ptr to i64\n  %cv = call fastcc { i64, i64, i64 } ${copy_sym}(i64 %oi, i64 %len, i64 %len, i64 $sz, i64 $copy_align, i64 $RT_SITE_CHARGE_ONLY) noinline\n${store_buf}${retain_loop}done:\n  ret void\n}\n\n")
+            "${retain_entry}clone:\n${alloc_call}${store_buf}${retain_loop}done:\n  ret void\n}\n\n")
     }
     if need_drop {
         glue_open(mut out, mut memo, glue_looping(glue_ptr_nocap_head("__blood_drop_${tag}", "${hint} "), owned && !cyclic))
@@ -398,8 +421,14 @@ priv fn write_buf_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMem
     }
     if need_cow {
         let cow_tail = buf_elem_retain_tail(retain_mode, "entry", elem_lty, etag)
+        let cow_store = if elem_clone { buf_store_handle_ir(memo.abi.ptr, ht, .Clamped, "%copy_len") } else { store_buf }
+        let cow_alloc = if elem_clone {
+            "  %old_ptr = load ptr, ptr %p, align 8\n  %sitei = ptrtoint ptr %site to i64\n  %cv = call fastcc { i64, i64, i64 } ${copy_sym}(i64 0, i64 %alloc_len, i64 0, i64 $sz, i64 $copy_align, i64 %sitei) noinline\n"
+        } else {
+            "  %old_ptr = load ptr, ptr %p, align 8\n  %oi = ptrtoint ptr %old_ptr to i64\n  %sitei = ptrtoint ptr %site to i64\n  %cv = call fastcc { i64, i64, i64 } ${copy_sym}(i64 %oi, i64 %alloc_len, i64 %copy_len, i64 $sz, i64 $copy_align, i64 %sitei) noinline\n"
+        }
         glue_fn(mut out, mut memo, IrGlueHead { sym: "__blood_buf_cow_${tag}", ret: "nonnull ptr", looped: owned, params: [IrParam { ty: "ptr nonnull nocapture", name: "%p" }, IrParam { ty: "i64", name: "%alloc_len" }, IrParam { ty: "i64", name: "%copy_len" }, IrParam { ty: "ptr", name: "%site" }], attrs: "noinline " }, copy_uses,
-            "entry:\n  %old_ptr = load ptr, ptr %p, align 8\n  %oi = ptrtoint ptr %old_ptr to i64\n  %sitei = ptrtoint ptr %site to i64\n  %cv = call fastcc { i64, i64, i64 } ${copy_sym}(i64 %oi, i64 %alloc_len, i64 %copy_len, i64 $sz, i64 $copy_align, i64 %sitei) noinline\n${store_buf}${cow_tail}done:\n  ret ptr %new_items\n}\n\n")
+            "entry:\n${cow_alloc}${cow_store}${cow_tail}done:\n  ret ptr %new_items\n}\n\n")
     }
 }
 
@@ -407,13 +436,28 @@ pub fn write_type_glue(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: 
     let seen: Vec<u32> = Vec.new()
     let spill = SpillU32Set {}
     let index = GlueIndex {}
-    write_type_glue_in(mut out, m, mut memo, ids, mut index, id, std.Flags8.all<TypeGlueOp>(), mut seen, mut spill)?
+    let need = if id < ids.len() && ids[id].to_u64() < m.types.len() {
+        applicable_glue_ops(m, mut memo.abi, ids[id])
+    } else {
+        std.Flags8.all<TypeGlueOp>()
+    }
+    write_type_glue_in(mut out, m, mut memo, ids, mut index, id, need, mut seen, mut spill)?
 }
 
 priv fn write_type_glue_in(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, id: u64, need: std.Flags8<TypeGlueOp>, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
     if id >= ids.len() { fail BodyGap { reason: "type glue index ${id} out of bounds (len ${ids.len()})" } }
     let ty = ids[id]
     if ty.to_u64() >= m.types.len() { fail BodyGap { reason: "type glue type ${ty.to_u64()} is out of bounds" } }
+    if memo_has_foreign_struct(m, mut memo.abi) {
+        if (need.contains(.Retain) || need.contains(.Clone) || need.contains(.BufCow))
+            && has_uncloneable_foreign(m, ty, mut memo.abi)
+        {
+            fail BodyGap { reason: "cannot emit clone or retain glue for uncloneable foreign type" }
+        }
+        if need.contains(.Retain) && has_inline_foreign_clone(m, ty, mut memo.abi) {
+            fail BodyGap { reason: "single-pointer retain of type with inline foreign clone; use two-pointer clone" }
+        }
+    }
     let tag = memo_glue_tag(m, memo, id, ty)?
     let node = m.types[ty.to_u64()]
     match node {
@@ -500,8 +544,13 @@ priv fn write_composite_rehome(mut out: GlueOut, m: BirModule, mut memo: EmitMem
                 if holds_inline_str(m, fs[fidx], mut memo.abi) {
                     let ftag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, fs[fidx])?, fs[fidx])?
                     uses.push("@__blood_rehome_${ftag}")
-                    let slot = field_slot(m, mut memo.abi, ty, fidx)
-                    body.push("  %fd_${fidx} = getelementptr inbounds ${agg_ty}, ptr %d, i64 0, i32 ${slot}\n  %fs_${fidx} = getelementptr inbounds ${agg_ty}, ptr %s, i64 0, i32 ${slot}\n  call void @__blood_rehome_${ftag}(ptr nonnull %fd_${fidx}, ptr nonnull %fs_${fidx})\n")
+                    if ty_is_foreign_struct(m, memo.abi, ty) {
+                        let off = field_offset(m, mut memo.abi, ty, fidx) ?? fail BodyGap { reason: "foreign struct rehome field missing offset" }
+                        body.push("  %fd_${fidx} = getelementptr inbounds i8, ptr %d, i64 ${off}\n  %fs_${fidx} = getelementptr inbounds i8, ptr %s, i64 ${off}\n  call void @__blood_rehome_${ftag}(ptr nonnull %fd_${fidx}, ptr nonnull %fs_${fidx})\n")
+                    } else {
+                        let slot = field_slot(m, mut memo.abi, ty, fidx)
+                        body.push("  %fd_${fidx} = getelementptr inbounds ${agg_ty}, ptr %d, i64 0, i32 ${slot}\n  %fs_${fidx} = getelementptr inbounds ${agg_ty}, ptr %s, i64 0, i32 ${slot}\n  call void @__blood_rehome_${ftag}(ptr nonnull %fd_${fidx}, ptr nonnull %fs_${fidx})\n")
+                    }
                 }
             }
             body.push("  ret void\n}\n\n")
@@ -647,6 +696,7 @@ priv fn is_flat_leaf_glue(m: BirModule, mut memo: AbiMemo, ty: u32, depth: u32) 
         BirTypeNode.Tuple { items } => is_flat_leaf_fields(m, mut memo, items.clone(), depth)
         BirTypeNode.Struct { def } => match memo_struct_row(memo, def) {
             Option.Some(at) => {
+                if m.structs[at.to_u64()].repr is BirRepr.Foreign { return false }
                 let fs = [f.ty for f in m.structs[at.to_u64()].fields]
                 is_flat_leaf_fields(m, mut memo, fs, depth)
             }
@@ -700,6 +750,14 @@ priv fn glue_op_escape_walk(m: BirModule, mut abi: AbiMemo, ty: u32, op: GlueOp,
         BirTypeNode.Struct { def } => match memo_struct_row(abi, def) {
             Option.Some(row) => {
                 let s = m.structs[row.to_u64()]
+                if s.repr is BirRepr.Foreign {
+                    let has_thunk = match (op, s.foreign) {
+                        (GlueOp.Drop, .Some(sp)) => sp.drop_sym is .Some
+                        (GlueOp.Retain, .Some(sp)) => sp.clone_sym is .Some
+                        (_, .None) => true
+                    }
+                    return if has_thunk { PtrEscape.May } else { PtrEscape.Cannot }
+                }
                 for fi in 0..s.fields.len() {
                     if glue_op_escape_walk(m, mut abi, s.fields[fi].ty, op, mut seen, mut spill) is PtrEscape.May { return PtrEscape.May }
                 }
@@ -767,7 +825,7 @@ priv fn specialized_box_tree_drop_plan(m: BirModule, mut abi: AbiMemo, box_ty: u
     let BirTypeNode.Struct { def: elem_def } = m.types[elem_ty.to_u64()] else { return Option.None }
     let Option.Some(erow) = memo_struct_row(abi, elem_def) else { return Option.None }
     let es = m.structs[erow.to_u64()]
-    if es.repr is BirRepr.Union || es.interior_mut { return Option.None }
+    if es.repr is BirRepr.Union | BirRepr.Foreign || es.interior_mut { return Option.None }
     let Option.Some(eplan) = struct_plan(m, mut abi, elem_def) else { return Option.None }
     if eplan.offsets.len() != es.fields.len() { return Option.None }
     let self_offsets: Vec<u64> = Vec.new()
@@ -963,19 +1021,23 @@ priv fn write_box_type_glue_in(
         } else {
             "  store i64 %lni, ptr %p, align 8\n"
         }
-        let retain_mode: ElemRetain = if cyclic { .Scheduled } else if owned { .Direct } else { .Flat }
+        let elem_clone = owned && has_inline_foreign_clone(m, elem, mut memo.abi)
+        let retain_mode: ElemRetain = if elem_clone { .Clone } else if cyclic { .Scheduled } else if owned { .Direct } else { .Flat }
         let ret_uses = elem_retain_uses(retain_mode, copy_sym, etag)
-        let ret_elem = if retain_mode is .Flat {
-            ""
-        } else {
-            let call_ir = elem_retain_call_ir(retain_mode, "%lptr", etag)
-            "  %lptr = inttoptr i64 %lni to ptr\n  ${call_ir}\n"
+        let live_src = if elem_clone { "0" } else { "%raw64" }
+        let ret_elem = match retain_mode {
+            .Flat => ""
+            .Clone => "  %lptr = inttoptr i64 %lni to ptr\n  %sep = inttoptr i64 %raw64 to ptr\n  call void @__blood_clone_${etag}(ptr nonnull %lptr, ptr nonnull %sep)\n"
+            .Direct | .Scheduled => {
+                let call_ir = elem_retain_call_ir(retain_mode, "%lptr", etag)
+                "  %lptr = inttoptr i64 %lni to ptr\n  ${call_ir}\n"
+            }
         }
         glue_fn(
             mut out, mut memo,
             glue_ptr_nocap_head("__blood_retain_${tag}", hint),
             ret_uses,
-            "entry:\n${load_raw64}  %null = icmp eq i64 %raw64, 0\n  br i1 %null, label %done, label %chk\nchk:\n  %tk = and i64 %raw64, 1\n  %istk = icmp ne i64 %tk, 0\n  br i1 %istk, label %ret_empty, label %ret_live\nret_empty:\n  %eni = call fastcc i64 ${copy_sym}(i64 0, i64 ${sz}, i64 ${copy_align}, i64 ${RT_SITE_CHARGE_ONLY}) noinline\n  %etag_raw = or i64 %eni, 1\n${store_empty}  br label %done\nret_live:\n  %lni = call fastcc i64 ${copy_sym}(i64 %raw64, i64 ${sz}, i64 ${copy_align}, i64 ${RT_SITE_CHARGE_ONLY}) noinline\n${store_live}${ret_elem}  br label %done\ndone:\n  ret void\n}\n\n",
+            "entry:\n${load_raw64}  %null = icmp eq i64 %raw64, 0\n  br i1 %null, label %done, label %chk\nchk:\n  %tk = and i64 %raw64, 1\n  %istk = icmp ne i64 %tk, 0\n  br i1 %istk, label %ret_empty, label %ret_live\nret_empty:\n  %eni = call fastcc i64 ${copy_sym}(i64 0, i64 ${sz}, i64 ${copy_align}, i64 ${RT_SITE_CHARGE_ONLY}) noinline\n  %etag_raw = or i64 %eni, 1\n${store_empty}  br label %done\nret_live:\n  %lni = call fastcc i64 ${copy_sym}(i64 ${live_src}, i64 ${sz}, i64 ${copy_align}, i64 ${RT_SITE_CHARGE_ONLY}) noinline\n${store_live}${ret_elem}  br label %done\ndone:\n  ret void\n}\n\n",
         )
     }
     if !need_drop { return }
@@ -1018,15 +1080,153 @@ priv fn write_box_type_glue_in(
         "entry:\n${load_raw64}  %null = icmp eq i64 %raw64, 0\n  br i1 %null, label %done, label %chk\nchk:\n  %tk = and i64 %raw64, 1\n  %cln = and i64 %raw64, -2\n  %live = icmp eq i64 %tk, 0\n  br i1 %live, label %drop_el, label %free_blk\ndrop_el:\n  %cptr = inttoptr i64 %cln to ptr\n  call void @__blood_drop_${etag}(ptr nonnull %cptr)\n  br label %free_blk\nfree_blk:\n  call fastcc i8 ${free_sym}(i64 %cln, i64 ${box_cap}, i64 ${sz})\n  br label %done\ndone:\n  ret void\n}\n\n",
     )
 }
+/// Validates a foreign drop/clone symbol before emitting an unquoted LLVM `call` or `declare`.
+priv fn require_foreign_glue_sym(sym: str) fails { BodyGap } {
+    if !bir_foreign_sym_ok(sym) {
+        fail BodyGap { reason: "invalid foreign glue symbol: $sym" }
+    }
+    let raw = "@$sym"
+    if is_reserved_glue_sym(raw) || is_reserved_global_sym(raw) {
+        fail BodyGap { reason: "reserved foreign glue symbol: $sym" }
+    }
+}
+
+/// Emits `__blood_clone_<tag>(dst, src)` and `__blood_drop_<tag>(p)` for a `BirRepr.Foreign`
+/// struct, forwarding to its `extern "C"` thunks with `ccc` and `PtrEscape.May` (no `nocapture`,
+/// no `readonly` on `src` so `!Freeze` Rust `Clone` impls may mutate `src`).
+priv fn write_foreign_struct_glue(
+    mut out: GlueOut, mut memo: EmitMemo, s: BirStructDef, tag: str, need: std.Flags8<TypeGlueOp>,
+) fails { BodyGap } {
+    let .Some(spec) = s.foreign else { fail BodyGap { reason: "foreign struct missing BirForeignSpec" } }
+    if need.contains(.Retain) {
+        fail BodyGap { reason: "single-pointer retain of foreign struct; use two-pointer clone" }
+    }
+    if need.contains(.Clone) {
+        let .Some(cs) = spec.clone_sym else {
+            fail BodyGap { reason: "cannot clone foreign struct without clone_sym" }
+        }
+        require_foreign_glue_sym(cs)?
+        glue_fn(
+            mut out, mut memo,
+            glue_pair_head("__blood_clone_${tag}", "inlinehint "),
+            ["@${cs}"],
+            "entry:\n  call ccc void @${cs}(ptr nonnull %d, ptr nonnull %s)\n  ret void\n}\n\n",
+        )
+    }
+    if need.contains(.Drop) {
+        match spec.drop_sym {
+            .Some(ds) => {
+                require_foreign_glue_sym(ds)?
+                glue_fn(
+                    mut out, mut memo,
+                    glue_ptr_head_for("__blood_drop_${tag}", "inlinehint ", PtrEscape.May),
+                    ["@${ds}"],
+                    "entry:\n  call ccc void @${ds}(ptr nonnull %p)\n  ret void\n}\n\n",
+                )
+            }
+            .None => glue_fn(
+                mut out, mut memo,
+                glue_ptr_nocap_head("__blood_drop_${tag}", "alwaysinline "),
+                [],
+                "entry:\n  ret void\n}\n\n",
+            )
+        }
+    }
+}
+
+/// Appends IR cloning or copying one field/payload of type `fty` from `src_ptr` into disjoint
+/// uninitialized `dst_ptr`, never `memcpy`ing any `has_inline_foreign_clone` value.
+priv fn push_clone_value_ir(
+    mut body: str, mut uses: Vec<str>, m: BirModule, mut memo: EmitMemo,
+    ids: Vec<u32>, mut index: GlueIndex, fty: u32, dst_ptr: str, src_ptr: str,
+) fails { BodyGap } {
+    if has_inline_foreign_clone(m, fty, mut memo.abi) {
+        let ftag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, fty)?, fty)?
+        uses.push("@__blood_clone_${ftag}")
+        body.push("  call void @__blood_clone_${ftag}(ptr nonnull ${dst_ptr}, ptr nonnull ${src_ptr})\n")
+        return
+    }
+    let fsa = layout_or_gap(m, mut memo.abi, fty, "clone field")?
+    if fsa.size > 0u64 {
+        let al = if fsa.align == 0u64 { 1u64 } else { fsa.align }
+        uses.push("@llvm.memcpy.p0.p0.i64")
+        body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align ${al} ${dst_ptr}, ptr nonnull align ${al} ${src_ptr}, i64 ${fsa.size}, i1 false)\n")
+    }
+    if require_owns_buf(m, fty, mut memo.abi, "clone field")? {
+        let ftag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, fty)?, fty)?
+        uses.push("@__blood_retain_${ftag}")
+        body.push("  call void @__blood_retain_${ftag}(ptr nonnull ${dst_ptr})\n")
+    }
+}
+
+/// Emits two-pointer `__blood_clone_<tag>(ptr nonnull %d, ptr nonnull %s)` for a composite type
+/// holding at least one inline `BirRepr.Foreign` struct with `clone_sym`.
+priv fn write_composite_clone(
+    mut out: GlueOut, m: BirModule, mut memo: EmitMemo,
+    ids: Vec<u32>, mut index: GlueIndex, ty: u32, tag: str, node: BirTypeNode,
+) fails { BodyGap } {
+    let sym = "__blood_clone_${tag}"
+    let gh = glue_pair_head(sym, "noinline ")
+    match node {
+        BirTypeNode.Array { elem, len } => {
+            if len == 0u32 {
+                glue_fn(mut out, mut memo, gh, [], "entry:\n  ret void\n}\n\n")
+                return
+            }
+            let aty = llvm_ty(m, mut memo, ty)
+            let step: str = ""
+            let uses: Vec<str> = []
+            push_clone_value_ir(mut step, mut uses, m, mut memo, ids, mut index, elem, "%ed", "%es")?
+            glue_fn(
+                mut out, mut memo, glue_looping(gh, true), uses,
+                "entry:\n  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %n, %body ]\n  %c = icmp ult i64 %i, ${len}\n  br i1 %c, label %body, label %done\nbody:\n  %ed = getelementptr inbounds ${aty}, ptr %d, i64 0, i64 %i\n  %es = getelementptr inbounds ${aty}, ptr %s, i64 0, i64 %i\n${step}  %n = add nuw i64 %i, 1\n  br label %loop\ndone:\n  ret void\n}\n\n",
+            )
+        }
+        BirTypeNode.Tuple | BirTypeNode.Struct => {
+            let agg_ty = llvm_ty(m, mut memo, ty)
+            let fs = glue_aggregate_fields(m, memo.abi, ty)?
+            let body: str = "entry:\n"
+            let uses: Vec<str> = []
+            for fidx in 0..fs.len() {
+                let fty = fs[fidx]
+                let fsa = layout_or_gap(m, mut memo.abi, fty, "clone field")?
+                let f_owns = require_owns_buf(m, fty, mut memo.abi, "clone field")?
+                if fsa.size == 0u64 && !f_owns { continue }
+                let slot = field_slot(m, mut memo.abi, ty, fidx)
+                let dp = "%fd_${fidx}"
+                let sp = "%fs_${fidx}"
+                body.push("  ${dp} = getelementptr inbounds ${agg_ty}, ptr %d, i64 0, i32 ${slot}\n")
+                if fsa.size > 0u64 || has_inline_foreign_clone(m, fty, mut memo.abi) {
+                    body.push("  ${sp} = getelementptr inbounds ${agg_ty}, ptr %s, i64 0, i32 ${slot}\n")
+                }
+                push_clone_value_ir(mut body, mut uses, m, mut memo, ids, mut index, fty, dp, sp)?
+            }
+            body.push("  ret void\n}\n\n")
+            glue_fn(mut out, mut memo, gh, uses, body)
+        }
+        BirTypeNode.Enum { def } => write_enum_clone_glue(mut out, m, mut memo, ids, mut index, ty, def, tag, gh)?
+        _ => fail BodyGap { reason: "non-composite foreign clone glue" }
+    }
+}
+
 priv fn write_composite_glue(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, ids: Vec<u32>, mut index: GlueIndex, ty: u32, tag: str, node: BirTypeNode, need: std.Flags8<TypeGlueOp>, mut seen: Vec<u32>, mut spill: SpillU32Set) fails { BodyGap } {
     check_type_ids_with_seen(m, mut memo.abi, ty, "composite glue", mut seen, mut spill)?
     let _ = layout_or_gap(m, mut memo.abi, ty, "composite glue")?
     if !(node is BirTypeNode.Array || node is BirTypeNode.Tuple || node is BirTypeNode.Struct || node is BirTypeNode.Enum) {
         fail BodyGap { reason: "non-owning type glue" }
     }
+    if node is BirTypeNode.Struct { def } && memo_struct_row(memo.abi, def) is .Some(srow)
+        && m.structs[srow.to_u64()].repr is BirRepr.Foreign
+    {
+        write_foreign_struct_glue(mut out, mut memo, m.structs[srow.to_u64()], tag, need)?
+        return
+    }
     if memo_std_box_elem(m, memo.abi, ty) is Option.Some(elem_ty) {
         write_box_type_glue_in(mut out, m, mut memo, ids, mut index, ty, tag, elem_ty, need, mut seen, mut spill)?
         return
+    }
+    if need.contains(.Clone) && has_inline_foreign_clone(m, ty, mut memo.abi) {
+        write_composite_clone(mut out, m, mut memo, ids, mut index, ty, tag, node)?
     }
     for gop in [GlueOp.Retain, GlueOp.Drop] {
         let bit = match gop { GlueOp.Retain => TypeGlueOp.Retain, GlueOp.Drop => TypeGlueOp.Drop }
