@@ -58,6 +58,7 @@ priv fn snap_default_pack_limits() -> SnapPackLimits {
 @derive(std.Eq, std.Show, Copy)
 priv enum SnapDirMode {
     Create,
+    CreateChild,
     Require,
     CheckIfPresent,
 }
@@ -258,23 +259,122 @@ priv fn snap_require_real_dir(path: str, st: std.sys.Stat) fails { SnapError } {
     }
 }
 
-/// Checks `path` is a real directory (not a link), creating or allowing absence per `mode`, and
-/// re-checks the entry after creation. `std.sys.Fs` operates on paths rather than directory
-/// handles, so callers remain path-based.
+priv fn parent_dir_in(flavor: std.path.PathFlavor, path: str) -> Option<str> {
+    match try std.path.parent_in(flavor, path) {
+        .Ok(p) => .Some(if p.len() == 0u64 { "." } else { p }),
+        .Err(_) => .None,
+    }
+}
+
+priv fn sync_dir_path(dir: str) needs { std.sys.Fs } fails { SnapError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch {
+        std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(dir)}: ${kind}"),
+    }
+}
+
+/// Flushes `path`'s parent directory so a newly created or previously renamed entry is durable.
+/// Does nothing when `path` is empty or at a filesystem root.
+priv fn sync_parent_dir(flavor: std.path.PathFlavor, path: str) needs { std.sys.Fs } fails { SnapError } {
+    if parent_dir_in(flavor, path) is .Some(parent) {
+        sync_dir_path(parent)?
+    }
+}
+
+/// Flushes every existing ancestor directory of `path` on the same filesystem (`leaf_dev`),
+/// shallowest-first, so retries stay durable even when an earlier interrupted or concurrent build
+/// left a newly created ancestor in place. Stops at the root or a mount-point boundary.
+priv fn sync_ancestor_dirs(flavor: std.path.PathFlavor, path: str, leaf_dev: u64) needs { std.sys.Fs } fails { SnapError } {
+    let ancestors: Vec<str> = []
+    let cur: str = path.clone()
+    loop {
+        let .Some(parent) = parent_dir_in(flavor, cur) else { break }
+        if parent == cur { break }
+        let pst: std.sys.Stat = std.sys.Fs.stat(parent) catch {
+            std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(parent)}: ${kind}"),
+        }
+        if pst.dev != leaf_dev { break }
+        ancestors.push(parent.clone())
+        cur = parent
+    }
+    let i: u64 = ancestors.len()
+    while i > 0u64 {
+        i -= 1u64
+        sync_dir_path(ancestors[i])?
+    }
+}
+
+/// Collects `missing` and any missing ancestors, deepest first, so `snap_check_dir` can create and
+/// flush each level from shallowest to deepest (and remove newly created empty dirs on sync error).
+priv fn missing_dir_chain(flavor: std.path.PathFlavor, missing: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [missing.clone()]
+    let cur: str = missing.clone()
+    loop {
+        let .Some(parent) = parent_dir_in(flavor, cur) else { break }
+        if parent == cur { break }
+        if (try std.sys.Fs.stat(parent)) is .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) {
+            out.push(parent.clone())
+            cur = parent
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Checks `path` is a real directory (not a link), creating or allowing absence per `mode`. In
+/// `.Create` mode, existing same-filesystem ancestors are flushed shallowest-first (independent of
+/// whether an earlier rollback succeeded), and missing components are created and parent-flushed
+/// shallowest-first (removing empty directories created by this call if a parent flush fails).
+/// `.CreateChild` flushes only the immediate parent once the enclosing root was already checked.
+/// `std.sys.Fs` operates on paths rather than directory handles, so callers remain path-based.
 priv fn snap_check_dir(flavor: std.path.PathFlavor, path: str, mode: SnapDirMode) needs { std.sys.Fs } fails { SnapError } {
     let clean: str = snap_trim_dir_in(flavor, path)
     match try std.sys.Fs.stat(clean) {
-        .Ok(st) => snap_require_real_dir(clean, st)?,
+        .Ok(st) => {
+            snap_require_real_dir(clean, st)?
+            match mode {
+                SnapDirMode.Create => sync_ancestor_dirs(flavor, clean, st.dev)?,
+                SnapDirMode.CreateChild => sync_parent_dir(flavor, clean)?,
+                SnapDirMode.Require | SnapDirMode.CheckIfPresent => {},
+            }
+        },
         .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => match mode {
-            SnapDirMode.Create => {
-                match try std.sys.Fs.make_dir_all(clean) {
-                    .Ok(()) | .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {},
-                    .Err(std.sys.IoError { kind, .. }) => fail snap_error("${bdev_escape_path(clean)}: ${kind}"),
+            SnapDirMode.Create | SnapDirMode.CreateChild => {
+                let chain: Vec<str> = missing_dir_chain(flavor, clean)
+                if (mode is SnapDirMode.Create) && chain.len() > 0u64 {
+                    if parent_dir_in(flavor, chain[chain.len() - 1u64]) is .Some(existing_parent) {
+                        let pst: std.sys.Stat = std.sys.Fs.stat(existing_parent) catch {
+                            std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(existing_parent)}: ${kind}"),
+                        }
+                        sync_ancestor_dirs(flavor, existing_parent, pst.dev)?
+                    }
                 }
-                let after: std.sys.Stat = std.sys.Fs.stat(clean) catch {
-                    std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(clean)}: ${kind}"),
+                let created: Vec<str> = []
+                let i: u64 = chain.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    let dir: str = chain[i].clone()
+                    match try std.sys.Fs.create_dir(dir) {
+                        .Ok(()) => created.push(dir.clone()),
+                        .Err(std.sys.IoError { kind: std.sys.IoKind.Exists, .. }) => {},
+                        .Err(std.sys.IoError { kind, .. }) => fail snap_error("${bdev_escape_path(dir)}: ${kind}"),
+                    }
+                    let after: std.sys.Stat = std.sys.Fs.stat(dir) catch {
+                        std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(dir)}: ${kind}"),
+                    }
+                    snap_require_real_dir(dir, after)?
+                    match try sync_parent_dir(flavor, dir) {
+                        .Ok(()) => {},
+                        .Err(err) => {
+                            let j: u64 = created.len()
+                            while j > 0u64 {
+                                j -= 1u64
+                                let _ = try std.sys.Fs.remove(created[j])
+                            }
+                            fail err
+                        },
+                    }
                 }
-                snap_require_real_dir(clean, after)?
             },
             SnapDirMode.Require => fail snap_error("${bdev_escape_path(clean)}: not found"),
             SnapDirMode.CheckIfPresent => {},
@@ -285,8 +385,9 @@ priv fn snap_check_dir(flavor: std.path.PathFlavor, path: str, mode: SnapDirMode
 
 priv fn snap_check_layout_dirs(flavor: std.path.PathFlavor, out_dir: str, rels: [str], mode: SnapDirMode) needs { std.sys.Fs } fails { SnapError } {
     snap_check_dir(flavor, out_dir, mode)?
+    let child_mode: SnapDirMode = if mode is SnapDirMode.Create { SnapDirMode.CreateChild } else { mode }
     for rel in rels {
-        snap_check_dir(flavor, join_rel_in(flavor, out_dir, rel), mode)?
+        snap_check_dir(flavor, join_rel_in(flavor, out_dir, rel), child_mode)?
     }
 }
 
@@ -576,9 +677,11 @@ priv fn snap_check_existing_bytes(path: str, expected: [u8], max_bytes: u64, lab
     true
 }
 
-/// Enforces `max_bytes` on outgoing content (including dry runs), then checks or atomically
-/// publishes `expected` at `path`. When `mode` is `.Write`, the existence check, byte comparison,
-/// and `write_atomic` are serialized under `Fs.lock_path(join_in(flavor, out_dir, "v1"))`.
+/// Enforces `max_bytes` on outgoing content (including dry runs), then checks or durably
+/// publishes `expected` at `path` with `SyncMode.Stable`. When `mode` is `.Write`, the existence
+/// check, byte comparison, and `write_durable` are serialized under
+/// `Fs.lock_path(join_in(flavor, out_dir, "v1"))`; an existing byte-identical file still flushes
+/// its parent directory so a retry after a failed post-rename `sync_dir_os` becomes durable.
 priv fn snap_write_immutable(
     flavor: std.path.PathFlavor,
     out_dir: str,
@@ -600,9 +703,10 @@ priv fn snap_write_immutable(
     }
     defer { std.sys.Fs.Lock.release(move lock) }
     if snap_check_existing_bytes(path, expected, max_bytes, label)? {
+        sync_parent_dir(flavor, path)?
         return true
     }
-    std.sys.Fs.write_atomic(path, expected) catch {
+    std.sys.Fs.write_durable(path, expected, std.os.SyncMode.Stable) catch {
         std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(path)}: ${kind}"),
     }
     false
@@ -803,6 +907,10 @@ priv fn snap_promote_in(flavor: std.path.PathFlavor, out_dir: str, id: str, ch: 
             std.sys.IoError { kind, .. } => fail snap_error("cannot lock '${bdev_escape_path(lock_target)}': ${kind}"),
         }
         defer { std.sys.Fs.Lock.release(move lock) }
+        // Flush blob and manifest directories before publishing the channel pointer so promoting
+        // directly after a failed post-rename `sync_dir_os` cannot point at an un-flushed entry.
+        sync_dir_path(join_rel_in(flavor, out_dir, "v1/pkgs/sha256"))?
+        sync_dir_path(join_rel_in(flavor, out_dir, "v1/snapshots"))?
         let doc: SnapChannelDoc = SnapChannelDoc {
             schema_version: SNAP_SCHEMA_VERSION,
             channel: cname.clone(),
@@ -810,7 +918,7 @@ priv fn snap_promote_in(flavor: std.path.PathFlavor, out_dir: str, id: str, ch: 
             hash: rep.hash.clone(),
         }
         let cpath: str = snap_channel_path_in(flavor, out_dir, ch)
-        std.sys.Fs.write_atomic(cpath, snap_render_json(doc)) catch {
+        std.sys.Fs.write_durable(cpath, snap_render_json(doc), std.os.SyncMode.Stable) catch {
             std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(cpath)}: ${kind}"),
         }
     }
