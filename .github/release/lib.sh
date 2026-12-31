@@ -53,10 +53,48 @@ version_of() {
 
 # manifest <tool> <channel> <version>: the channel's published manifest, checked to be <version>.
 manifest() {
-  local m
-  m=$(curl -fsS "https://anoma.ly/release/$1/cli/$2.json") || die "Could not read the $2 manifest of $1."
-  [ "$(jq -r .release.version <<< "$m")" = "$3" ] || die "The $2 channel of $1 does not serve $3."
+  local m got LC_ALL=C
+  is_tool_name "$1" || die "Invalid tool name '$1'."
+  is_channel "$2" || die "Invalid channel '$2'."
+  is_semver "$3" || die "Invalid version '$3'."
+  m=$(curl -q --proto '=https' --proto-redir '=https' -fsS "https://anoma.ly/release/$1/cli/$2.json" |
+    jq -esc 'select(length == 1 and (.[0] | type == "object")) | .[0]') ||
+    die "Could not read the $2 manifest of $1."
+  got=$(jq -esr 'select(length == 1 and (.[0] | type == "object")) | .[0].release.version | select(type == "string" and (contains("\n") | not) and (contains("\r") | not) and (contains("\u0000") | not))' <<< "$m") ||
+    die "The $2 manifest of $1 has no valid release.version."
+  [ "$got" = "$3" ] || die "The $2 channel of $1 does not serve $3."
   printf '%s' "$m"
+}
+
+# read_manifest_file <path> <version>: read a local manifest file, checked to be <version>.
+read_manifest_file() {
+  local path=$1 version=$2 m got
+  is_semver "$version" || die "Invalid version '$version'."
+  [ -f "$path" ] && [ ! -L "$path" ] || die "Manifest file is missing or not a regular file: $path."
+  m=$(jq -esc 'select(length == 1 and (.[0] | type == "object")) | .[0]' < "$path") ||
+    die "Manifest file $path is not a single valid JSON object."
+  got=$(jq -esr 'select(length == 1 and (.[0] | type == "object")) | .[0].release.version | select(type == "string" and (contains("\n") | not) and (contains("\r") | not) and (contains("\u0000") | not))' <<< "$m") ||
+    die "Manifest file $path has no valid release.version."
+  [ "$got" = "$version" ] || die "Manifest file $path is version $got, expected $version."
+  printf '%s' "$m"
+}
+
+# manifest_target_url <manifest-json> <target>: validated leading-'/' asset path for <target>.
+manifest_target_url() {
+  local url
+  url=$(jq -esr --arg t "$2" 'select(length == 1 and (.[0] | type == "object")) | .[0].release.targets[$t].url | select(type == "string" and (contains("\n") | not) and (contains("\r") | not) and (contains("\u0000") | not))' <<< "$1") ||
+    die "Manifest is missing a valid url for target $2."
+  is_release_url_path "$url" || die "Manifest has invalid url for target $2."
+  printf '%s' "$url"
+}
+
+# manifest_target_sha256 <manifest-json> <target>: validated 64-hex SHA-256 for <target>.
+manifest_target_sha256() {
+  local sha
+  sha=$(jq -esr --arg t "$2" 'select(length == 1 and (.[0] | type == "object")) | .[0].release.targets[$t].sha256 | select(type == "string" and (contains("\n") | not) and (contains("\r") | not) and (contains("\u0000") | not))' <<< "$1") ||
+    die "Manifest is missing a valid sha256 for target $2."
+  is_sha256 "$sha" || die "Manifest has invalid sha256 for target $2."
+  printf '%s' "$sha"
 }
 
 # sha256_of <file>: lowercase hex SHA-256 (Linux sha256sum or macOS shasum).
@@ -107,6 +145,7 @@ file_size() {
 
 # is_semver <value>: true for canonical X.Y.Z without leading zeros or suffixes.
 is_semver() {
+  local LC_ALL=C
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
 }
 
@@ -145,12 +184,46 @@ semver_cmp() {
 
 # is_git_sha <value>: true for 40 lowercase hex characters.
 is_git_sha() {
+  local LC_ALL=C
   [[ "$1" =~ ^[0-9a-f]{40}$ ]]
 }
 
 # is_sha256 <value>: true for 64 lowercase hex characters.
 is_sha256() {
+  local LC_ALL=C
   [[ "$1" =~ ^[0-9a-f]{64}$ ]]
+}
+
+# is_channel <value>: true for lowercase hyphenated release channel names (e.g. stable, dev).
+is_channel() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]
+}
+
+# is_tool_name <value>: true for lowercase hyphenated tool identifiers (e.g. bgrep, blood-tools).
+is_tool_name() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[a-z][a-z0-9]*(-[a-z0-9]+)*$ ]]
+}
+
+# is_repo_slug <value>: true for owner/repo without '.' or '..' segments.
+is_repo_slug() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+    && [[ "${1%%/*}" != "." && "${1%%/*}" != ".." ]] \
+    && [[ "${1#*/}" != "." && "${1#*/}" != ".." ]]
+}
+
+# is_release_url_path <value>: true for a leading-'/' asset path with safe characters and no
+# '//', '..', or '/./' segments.
+is_release_url_path() {
+  local LC_ALL=C
+  [[ "$1" =~ ^/[A-Za-z0-9._/+-]+$ ]] \
+    && [[ "$1" != *//* ]] \
+    && [[ "$1" != *..* ]] \
+    && [[ "$1" != */./* ]] \
+    && [[ "$1" != */. ]] \
+    && [[ "$1" != */ ]]
 }
 
 # verify_commit_ancestor <repo> <ancestor-sha> <head-sha>: require ancestor-sha to be equal to or
@@ -204,10 +277,7 @@ verify_workflows_unchanged() {
 # landing during the build or release-environment approval window).
 verify_workflows_match_main() {
   local repo=$1 target=$2 default_branch live_main
-  [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
-    && [[ "${repo%%/*}" != "." && "${repo%%/*}" != ".." ]] \
-    && [[ "${repo#*/}" != "." && "${repo#*/}" != ".." ]] \
-    || die "Invalid repository '$repo'."
+  is_repo_slug "$repo" || die "Invalid repository '$repo'."
   is_git_sha "$target" || die "Invalid target SHA '$target'."
   [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required to resolve the live default branch."
   default_branch=$(gh api "repos/$repo" --jq '.default_branch // empty') || die "Could not resolve default branch for $repo."

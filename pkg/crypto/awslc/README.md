@@ -82,8 +82,9 @@ provide { crypto.awslc.Sys, crypto.awslc.Live } {
 
 ## Ed25519 strictness vs `crypto.Unaudited`
 
-`ed25519_verify` delegates directly to AWS-LC's `ED25519_verify` (cofactorless `S * B - k * A == R`
-check, returning `true` strictly when AWS-LC returns `1`). It rejects `S >= L`, non-canonical `R`,
-and cofactored-only signatures; callers that require rejecting identity, small-order, mixed-order,
-or non-canonical public keys `A` identically to `crypto.Unaudited` should validate public keys
-before calling `verify`.
+`ed25519_verify` first validates the public key `A` with `std.crypto.ed25519_public_key_valid`
+(an unaudited pure-Blood check rejecting identity, small-order, mixed-order, and non-canonical
+encodings identically to `crypto.Unaudited`), then delegates to AWS-LC's `ED25519_verify`
+(cofactorless `S * B - k * A == R`
+check, returning `true` strictly when AWS-LC returns `1`), which also rejects `S >= L`,
+non-canonical `R`, and cofactored-only signatures.

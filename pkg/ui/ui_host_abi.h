@@ -94,6 +94,19 @@
 #define UI_TRAFFIC_LIGHT_DEFAULT      0uLL
 #define UI_TRAFFIC_LIGHT_CUSTOM       1uLL
 #define UI_TRAFFIC_LIGHT_MAX_INSET_PT 512.0f
+// blood_ui_set_ui_scale bounds in milli-units (1000 = 1.0x). Floating panels and overlays stop at
+// UI_SCALE_PANEL_MAX_MILLI; standard document windows allow up to UI_SCALE_MAX_MILLI.
+// Matches ui.UI_SCALE_{MIN,PANEL_MAX,MAX}_MILLI in pkg/ui/host/abi.blood.
+#define UI_SCALE_MIN_MILLI       750uLL
+#define UI_SCALE_PANEL_MAX_MILLI 1600uLL
+#define UI_SCALE_MAX_MILLI       2000uLL
+
+static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel) {
+    uint64_t hi = is_panel ? UI_SCALE_PANEL_MAX_MILLI : UI_SCALE_MAX_MILLI;
+    if (scale_milli < UI_SCALE_MIN_MILLI) return UI_SCALE_MIN_MILLI;
+    if (scale_milli > hi) return hi;
+    return scale_milli;
+}
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.
