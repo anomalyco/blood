@@ -877,6 +877,7 @@ void ui_gpu_test_set_cleartype_params(
     float enhanced_contrast, float cleartype_level, bool flat
 );
 bool ui_gpu_test_has_ct_atlas(const UiGpu *g);
+bool ui_gpu_test_has_color_atlas(const UiGpu *g);
 #endif
 
 // -----------------------------------------------------------------------------
@@ -2863,6 +2864,134 @@ static bool test_cleartype_render(bool prefer_warp) {
     return ok;
 }
 
+static bool test_color_emoji(bool prefer_warp) {
+    const uint32_t W = 320u, H = 96u;
+    const size_t nbytes = (size_t)W * (size_t)H * 4u;
+    uint8_t *px = calloc(1u, nbytes);
+    uint8_t *px2 = calloc(1u, nbytes);
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .prefer_warp = prefer_warp };
+    UiGpu *g = (px && px2) ? ui_gpu_create(&surf, W, H, 1.0f) : NULL;
+    if (!g) {
+        free(px);
+        free(px2);
+        return false;
+    }
+    bool is_warp = ui_gpu_is_warp(g);
+    UiText *t = ui_gpu_text(g);
+    QuadInst bg = make_quad(0.0f, 0.0f, (float)W, (float)H, 16u, 16u, 16u, 0.0f);
+
+    // 1. Plain ASCII keeps both CPU and GPU color atlases at 0 bytes.
+    static const char ascii[] = "hello";
+    TextRun ra = make_run(8.0f, 8.0f, 100.0f, 24.0f, 0u, 5u, 16u, 0u);
+    (void)ui_gpu_render(g, &bg, 1u, NULL, 0u, &ra, 1u, (const uint8_t *)ascii, 5u, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    bool lazy_ok = (ui_text_atlas_color(t) == NULL);
+#ifdef UI_WIN_TEST
+    lazy_ok = lazy_ok && !ui_gpu_test_has_color_atlas(g);
+#endif
+
+    // 2. Mixed text + COLRv0 emoji (raised_hands, heart+VS16, fire, thumb+tone, family ZWJ, keycap 1),
+    //    plus lowered icon-run heart+VS16 and VS15 text-presentation heart (must stay monochrome).
+    static const char mixed[] =
+        "hi \xF0\x9F\x99\x8C \xE2\x9D\xA4\xEF\xB8\x8F \xF0\x9F\x94\xA5 "
+        "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD "
+        "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7 "
+        "1\xEF\xB8\x8F\xE2\x83\xA3 ok";
+    static const char heart_vs16[] = "\xE2\x9D\xA4\xEF\xB8\x8F";
+    static const char heart_vs15[] = "\xE2\x9D\xA4\xEF\xB8\x8E";
+    static const char keycap1[] = "1\xEF\xB8\x8F\xE2\x83\xA3";
+    uint8_t pool[256];
+    uint32_t m_len = (uint32_t)(sizeof(mixed) - 1u);
+    uint32_t h16_off = m_len, h16_len = (uint32_t)(sizeof(heart_vs16) - 1u);
+    uint32_t h15_off = h16_off + h16_len, h15_len = (uint32_t)(sizeof(heart_vs15) - 1u);
+    uint32_t kc_off = h15_off + h15_len, kc_len = (uint32_t)(sizeof(keycap1) - 1u);
+    uint32_t plen = kc_off + kc_len;
+    memcpy(pool, mixed, m_len);
+    memcpy(pool + h16_off, heart_vs16, h16_len);
+    memcpy(pool + h15_off, heart_vs15, h15_len);
+    memcpy(pool + kc_off, keycap1, kc_len);
+
+    // Run 0 is a lowered icon run (heart+VS16); runs 1..3 are caller text runs.
+    TextRun rs[4] = {
+        make_run(8.0f, 52.0f, 36.0f, 36.0f, h16_off, h16_len, 22u, 0u),
+        make_run(8.0f, 6.0f, 304.0f, 38.0f, 0u, m_len, 22u, 0u),
+        make_run(64.0f, 52.0f, 36.0f, 36.0f, h15_off, h15_len, 22u, 0u),
+        make_run(120.0f, 52.0f, 36.0f, 36.0f, kc_off, kc_len, 22u, 0u),
+    };
+    ui_gpu_set_icon_run_prefix(g, 1u);
+    (void)ui_gpu_render(g, &bg, 1u, NULL, 0u, rs, 4u, pool, plen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+    bool rd = (ui_gpu_read_pixels(g, px, nbytes) == nbytes);
+
+    uint32_t m_lit = 0u, m_ch = 0u, ic_red = 0u, kc_blue = 0u, v15_lit = 0u, v15_ch = 0u;
+    count_chroma_bgra(px, W, H, 8u, 6u, 312u, 44u, 16u, 16u, 16u, &m_lit, &m_ch, NULL, NULL);
+    count_chroma_bgra(px, W, H, 64u, 52u, 100u, 88u, 16u, 16u, 16u, &v15_lit, &v15_ch, NULL, NULL);
+    for (uint32_t y = 52u; y < 88u; y++) {
+        for (uint32_t x = 8u; x < 44u; x++) {
+            const uint8_t *p = px_at(px, W, x, y);
+            if (p[2] > 160u && p[1] < 90u && p[0] < 90u) ic_red++;
+        }
+        for (uint32_t x = 120u; x < 156u; x++) {
+            const uint8_t *p = px_at(px, W, x, y);
+            if (p[0] > 160u && p[2] < 90u) kc_blue++;
+        }
+    }
+    bool color_ok = rd && ui_text_atlas_color(t) != NULL && m_lit > 200u && m_ch > 150u;
+    bool icon_ok = rd && ic_red > 40u;
+    bool keycap_ok = rd && kc_blue > 40u;
+    bool vs15_ok = rd && v15_lit > 20u && v15_ch == 0u;
+
+    // 3. Premultiplied invariant (B, G, R <= A) across the entire color atlas.
+    bool premul_ok = false;
+    const uint8_t *ca = ui_text_atlas_color(t);
+    if (ca) {
+        premul_ok = true;
+        size_t npx = (size_t)UI_COLOR_ATLAS_DIM * UI_COLOR_ATLAS_DIM;
+        for (size_t i = 0u; i < npx; i++) {
+            const uint8_t *p = ca + i * 4u;
+            if (p[0] > p[3] || p[1] > p[3] || p[2] > p[3]) { premul_ok = false; break; }
+        }
+    }
+
+    // 4. Warm frame and subpixel-shifted color glyph reuse the single cached bin (no dirty rows).
+    uint32_t dy0 = 0u, dy1 = 0u;
+    bool warm_ok = !ui_text_take_dirty_color(t, &dy0, &dy1);
+    GlyphInst gi0[4], gi1[4];
+    ClipRect cl0[4];
+    uint32_t cn0 = 0u;
+    TextRun sh0 = make_run(10.0f, 10.0f, 40.0f, 40.0f, h16_off, h16_len, 22u, 0u);
+    TextRun sh1 = make_run(10.5f, 10.0f, 40.0f, 40.0f, h16_off, h16_len, 22u, 0u);
+    uint32_t n0 = ui_text_shape(t, &sh0, 1u, pool, plen, false, gi0, 0u, 4u, cl0, &cn0, 4u, 0u);
+    cn0 = 0u;
+    uint32_t n1 = ui_text_shape(t, &sh1, 1u, pool, plen, false, gi1, 0u, 4u, cl0, &cn0, 4u, 0u);
+    bool bin_ok = (n0 == 1u && n1 == 1u && memcmp(&gi0[0].uv_pos, &gi1[0].uv_pos, sizeof(gi0[0].uv_pos)) == 0)
+               && gi1[0].pos[0] - gi0[0].pos[0] == 1.0f
+               && !ui_text_take_dirty_color(t, &dy0, &dy1);
+
+    // 5. TDR recovery re-uploads the lazy color atlas and reproduces identical pixels.
+    bool tdr_ok = false;
+    if (ui_gpu_recover_device_removed(g)) {
+        ui_gpu_set_icon_run_prefix(g, 1u);
+        (void)ui_gpu_render(g, &bg, 1u, NULL, 0u, rs, 4u, pool, plen, NULL, 0u, NULL, 0u, NULL, 0u, 0.0f, 0u);
+        tdr_ok = (ui_gpu_read_pixels(g, px2, nbytes) == nbytes) && (memcmp(px, px2, nbytes) == 0);
+    }
+
+    // 6. Scale change marks the color atlas dirty and resets cleanly on begin_frame.
+    ui_text_set_scale(t, 1.5f);
+    ui_text_begin_frame(t);
+    bool reset_ok = ui_text_take_dirty_color(t, &dy0, &dy1) && dy0 == 0u && dy1 == UI_COLOR_ATLAS_DIM;
+
+    uint64_t errs = ui_gpu_debug_error_count(g);
+    ui_gpu_destroy(g);
+    free(px2);
+    free(px);
+    bool ok = lazy_ok && color_ok && icon_ok && keycap_ok && vs15_ok && premul_ok
+           && warm_ok && bin_ok && tdr_ok && reset_ok && (errs == 0uLL);
+    printf("smoke_win[color_emoji,%s]: lazy=%d color=%d(ch=%u) icon=%d(r=%u) kc=%d(b=%u) vs15=%d(ch=%u) premul=%d warm=%d bin=%d tdr=%d reset=%d d3d12_errs=%llu -> %s\n",
+           is_warp ? "WARP" : "HW", lazy_ok, color_ok, m_ch, icon_ok, ic_red, keycap_ok, kc_blue,
+           vs15_ok, v15_ch, premul_ok, warm_ok, bin_ok, tdr_ok, reset_ok,
+           (unsigned long long)errs, ok ? "ok" : "FAILED");
+    return ok;
+}
+
 static bool test_cleartype_shader_reload(bool prefer_warp) {
     char prev_env[32] = { 0 };
     DWORD prev_n = GetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", prev_env, (DWORD)sizeof(prev_env));
@@ -3006,6 +3135,7 @@ int main(int argc, char **argv) {
         all_ok = test_live_readback_dcomp_alpha_and_png(true) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(true) && all_ok;
         all_ok = test_cleartype_render(true) && all_ok;
+        all_ok = test_color_emoji(true) && all_ok;
     }
     if (run_hw) {
         all_ok = test_odd_width_257x193(false) && all_ok;
@@ -3018,6 +3148,7 @@ int main(int argc, char **argv) {
         all_ok = test_live_readback_dcomp_alpha_and_png(false) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(false) && all_ok;
         all_ok = test_cleartype_render(false) && all_ok;
+        all_ok = test_color_emoji(false) && all_ok;
     }
     all_ok = test_text_opsz_offsets_and_growth() && all_ok;
     all_ok = test_cleartype_atlas_and_union_bounds() && all_ok;

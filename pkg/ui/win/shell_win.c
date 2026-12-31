@@ -5043,7 +5043,7 @@ static void win_lower_icons(
             float req_pt = (float)ic->size_milli / 64.0f;
             pt = req_pt < cap_pt ? req_pt : cap_pt;
         } else {
-            pt = side * ((base_kind == UI_ICON_EMOJI) ? 0.65f : 0.8f);
+            pt = side * 0.8f;
         }
         if (face == 0u && side > 1.0f) {
             const uint8_t *gb = glyph ? (const uint8_t *)glyph : name;

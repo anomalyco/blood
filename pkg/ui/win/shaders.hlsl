@@ -640,6 +640,46 @@ float4 glyph_fs(GlyphVOut inp) : SV_Target0 {
     return lin * boosted;
 }
 
+// One color-glyph instance (e.g. Segoe UI Emoji COLRv0) from the sRGB-premultiplied BGRA8 color
+// atlas bound on t7 (image_tex), sharing glyph_vs, clip/feather handling, and fractional-pixel
+// motion with glyph_fs while preserving the glyph's own colors scaled by run opacity (inp.color.a).
+float4 color_glyph_fs(GlyphVOut inp) : SV_Target0 {
+    float coverage_scale = 1.0;
+    uint slot = inp.clip_ix & 0xFFFFu;
+    if (slot < clip_count) {
+        ClipRect cr = clips[slot];
+        float cc = clip_coverage(cr, inp.pt, 0.5 / max(scale, 1.0));
+        if (cc <= 0.0005) { discard; }
+        coverage_scale = cc;
+        float4 box = cr.rect;
+        uint feather = (inp.clip_ix >> 16u) & 0x3FFFu;
+        if (feather != 0u) {
+            float edge = min(inp.pt.y - box.y, box.y + box.w - inp.pt.y);
+            coverage_scale *= saturate(edge * (64.0 / (float)feather));
+            if (coverage_scale <= 0.0005) { discard; }
+        }
+    }
+    float4 tex = image_tex.SampleLevel(atlas_samp, inp.uv, 0.0);
+    if (inp.frac_px.x > 0.0 || inp.frac_px.y > 0.0) {
+        uint aw, ah;
+        image_tex.GetDimensions(aw, ah);
+        float2 texel = 1.0 / max(float2((float)aw, (float)ah), float2(1.0, 1.0));
+        float2 here = step(inp.cell, inp.size);
+        float2 back = step(float2(1.0, 1.0), inp.cell);
+        float4 c00 = tex * (here.x * here.y);
+        float4 c10 = image_tex.SampleLevel(atlas_samp, inp.uv - float2(texel.x, 0.0), 0.0) * (back.x * here.y);
+        float4 c01 = image_tex.SampleLevel(atlas_samp, inp.uv - float2(0.0, texel.y), 0.0) * (here.x * back.y);
+        float4 c11 = image_tex.SampleLevel(atlas_samp, inp.uv - texel, 0.0) * (back.x * back.y);
+        tex = lerp(lerp(c00, c10, inp.frac_px.x), lerp(c01, c11, inp.frac_px.x), inp.frac_px.y);
+    }
+    if (tex.a <= 0.002) { discard; }
+    float out_scale = saturate(inp.color.a) * coverage_scale;
+    if (tex.a * out_scale <= 0.002) { discard; }
+    float3 sr = saturate(tex.rgb / tex.a);
+    float3 tex_lin = float3(txb_srgb_decode(sr.r), txb_srgb_decode(sr.g), txb_srgb_decode(sr.b)) * tex.a;
+    return float4(tex_lin, tex.a) * out_scale;
+}
+
 // -----------------------------------------------------------------------------
 // Stroke pipeline
 // -----------------------------------------------------------------------------

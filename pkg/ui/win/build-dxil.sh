@@ -209,6 +209,7 @@ for spec in \
     tri_fs:ps_6_0 \
     glyph_vs:vs_6_0 \
     glyph_fs:ps_6_0 \
+    color_glyph_fs:ps_6_0 \
     stroke_vs:vs_6_0 \
     stroke_fs:ps_6_0 \
     image_vs:vs_6_0 \

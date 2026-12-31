@@ -78,15 +78,17 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 //   [19]         : dummy 1x1 transparent RGBA8 SRV (safe fallback for t7/t8)
 //   [20 .. 20+SRV_TEX_POOL_CAP-1] : pooled image/external SRVs (t7), (MAX_IMAGES + UI_MAX_EXTERNAL) * 4 slots
 //   [SRV_SLOT_TARGET]    : DComp scene target B8G8R8A8_UNORM SRV (t7, presentation resolve pass)
-//   [SRV_SLOT_ATLAS_CT]  : lazy ClearType 3x1 glyph atlas R8G8B8A8_UNORM SRV (t8)
-#define SRV_RING_STRIDE    6u
-#define SRV_SLOT_ATLAS     (RING_COUNT * SRV_RING_STRIDE)
-#define SRV_SLOT_DUMMY     (SRV_SLOT_ATLAS + 1u)
-#define SRV_SLOT_TEX_POOL  (SRV_SLOT_DUMMY + 1u)
-#define SRV_TEX_POOL_CAP   ((MAX_IMAGES + UI_MAX_EXTERNAL) * (RING_COUNT + 1u))
-#define SRV_SLOT_TARGET    (SRV_SLOT_TEX_POOL + SRV_TEX_POOL_CAP)
-#define SRV_SLOT_ATLAS_CT  (SRV_SLOT_TARGET + 1u)
-#define SRV_HEAP_CAP       (SRV_SLOT_ATLAS_CT + 1u)
+//   [SRV_SLOT_ATLAS_CT]    : lazy ClearType 3x1 glyph atlas R8G8B8A8_UNORM SRV (t8)
+//   [SRV_SLOT_ATLAS_COLOR] : lazy color-glyph (COLRv0 emoji) atlas B8G8R8A8_UNORM SRV (t7)
+#define SRV_RING_STRIDE      6u
+#define SRV_SLOT_ATLAS       (RING_COUNT * SRV_RING_STRIDE)
+#define SRV_SLOT_DUMMY       (SRV_SLOT_ATLAS + 1u)
+#define SRV_SLOT_TEX_POOL    (SRV_SLOT_DUMMY + 1u)
+#define SRV_TEX_POOL_CAP     ((MAX_IMAGES + UI_MAX_EXTERNAL) * (RING_COUNT + 1u))
+#define SRV_SLOT_TARGET      (SRV_SLOT_TEX_POOL + SRV_TEX_POOL_CAP)
+#define SRV_SLOT_ATLAS_CT    (SRV_SLOT_TARGET + 1u)
+#define SRV_SLOT_ATLAS_COLOR (SRV_SLOT_ATLAS_CT + 1u)
+#define SRV_HEAP_CAP         (SRV_SLOT_ATLAS_COLOR + 1u)
 _Static_assert(SRV_SLOT_TEX_POOL > 0u, "SRV_SLOT_TEX_POOL must be nonzero");
 #define RTV_HEAP_CAP       8u
 #define RTV_SLOT_HEADLESS  3u
@@ -118,6 +120,7 @@ enum {
     UI_PSO_STROKE,
     UI_PSO_IMAGE,
     UI_PSO_GLYPH_CT,
+    UI_PSO_GLYPH_COLOR,
     UI_PSO_COUNT
 };
 
@@ -135,6 +138,7 @@ enum {
     UI_SH_IMAGE_FS,
     UI_SH_GLYPH_CT_VS,
     UI_SH_GLYPH_CT_FS,
+    UI_SH_COLOR_GLYPH_FS,
     UI_SH_COUNT
 };
 
@@ -198,6 +202,7 @@ typedef struct UiWinShared {
     ID3D12PipelineState *tri_pso;
     ID3D12PipelineState *glyph_pso;
     ID3D12PipelineState *glyph_ct_pso;
+    ID3D12PipelineState *glyph_color_pso;
     ID3D12PipelineState *stroke_pso;
     ID3D12PipelineState *image_pso;
     ID3D12PipelineState *dcomp_pso;
@@ -320,6 +325,7 @@ static void shared_destroy(UiWinShared *s) {
     COM_RELEASE(s->dcomp_pso);
     COM_RELEASE(s->image_pso);
     COM_RELEASE(s->stroke_pso);
+    COM_RELEASE(s->glyph_color_pso);
     COM_RELEASE(s->glyph_ct_pso);
     COM_RELEASE(s->glyph_pso);
     COM_RELEASE(s->tri_pso);
@@ -521,6 +527,7 @@ static bool shared_create_pipelines(UiWinShared *s) {
     s->tri_pso      = make_pso(s->device, s->root_sig, ui_dxil_tri_vs, sizeof(ui_dxil_tri_vs), ui_dxil_tri_fs, sizeof(ui_dxil_tri_fs), UI_BLEND_PREMUL);
     s->glyph_pso    = make_pso(s->device, s->root_sig, ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs), ui_dxil_glyph_fs, sizeof(ui_dxil_glyph_fs), UI_BLEND_PREMUL);
     s->glyph_ct_pso = make_pso(s->device, s->root_sig, ui_dxil_glyph_ct_vs, sizeof(ui_dxil_glyph_ct_vs), ui_dxil_glyph_ct_fs, sizeof(ui_dxil_glyph_ct_fs), UI_BLEND_CLEARTYPE);
+    s->glyph_color_pso = make_pso(s->device, s->root_sig, ui_dxil_glyph_vs, sizeof(ui_dxil_glyph_vs), ui_dxil_color_glyph_fs, sizeof(ui_dxil_color_glyph_fs), UI_BLEND_PREMUL);
     s->stroke_pso   = make_pso(s->device, s->root_sig, ui_dxil_stroke_vs, sizeof(ui_dxil_stroke_vs), ui_dxil_stroke_fs, sizeof(ui_dxil_stroke_fs), UI_BLEND_PREMUL);
     s->image_pso    = make_pso(s->device, s->root_sig, ui_dxil_image_vs, sizeof(ui_dxil_image_vs), ui_dxil_image_fs, sizeof(ui_dxil_image_fs), UI_BLEND_PREMUL);
     s->dcomp_pso    = make_pso_ex(
@@ -530,7 +537,7 @@ static bool shared_create_pipelines(UiWinShared *s) {
         DXGI_FORMAT_B8G8R8A8_UNORM, UI_BLEND_NONE, true, NULL
     );
     return s->quad_pso && s->vibrancy_pso && s->tri_pso && s->glyph_pso && s->glyph_ct_pso &&
-           s->stroke_pso && s->image_pso && s->dcomp_pso;
+           s->glyph_color_pso && s->stroke_pso && s->image_pso && s->dcomp_pso;
 }
 
 static bool env_is_one(const char *name) {
@@ -759,6 +766,8 @@ typedef struct UiLastFrame {
     bool        valid;
     bool        theme_light;
     bool        ct_ready;
+    bool        has_color;
+    bool        color_ready;
     bool        bg_opaque;
     uint32_t    ct_params;
     uint32_t    gray_params;
@@ -838,6 +847,10 @@ struct UiGpu {
     ID3D12Resource             *atlas_ct_tex;
     ID3D12Resource             *atlas_ct_upload;
     uint8_t                    *atlas_ct_upload_ptr;
+    // Lazily allocated B8G8R8A8_UNORM color-glyph (COLRv0 emoji) atlas (0 B until first color glyph).
+    ID3D12Resource             *atlas_color_tex;
+    ID3D12Resource             *atlas_color_upload;
+    uint8_t                    *atlas_color_upload_ptr;
     ID3D12Resource             *dummy_tex;
 
     // Uploaded & external image slots.
@@ -904,6 +917,7 @@ struct UiGpu {
     uint32_t                    icon_run_prefix;
     uint32_t                    glyph_ct_bits[MAX_GLYPHS / 32u];
     uint32_t                    glyph_op_bits[MAX_GLYPHS / 32u];
+    uint32_t                    glyph_color_bits[MAX_GLYPHS / 32u];
     UiCtQuad                   *ct_quads;
     uint32_t                    ct_quads_cap;
     uint64_t                    ct_cfg_gen;
@@ -982,7 +996,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(UiGpu *g, uint32_t slot) {
     return h;
 }
 
-static D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu(UiGpu *g, uint32_t slot) {
+static D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu(const UiGpu *g, uint32_t slot) {
     D3D12_GPU_DESCRIPTOR_HANDLE h = heap_gpu_start(g->srv_heap);
     h.ptr += (UINT64)slot * (UINT64)g->srv_inc;
     return h;
@@ -1105,6 +1119,7 @@ static void acquire_frame_psos(UiGpu *g, UiPsoSet *out, uint64_t *out_gen) {
         g->shared->stroke_pso,
         g->shared->image_pso,
         g->shared->glyph_ct_pso,
+        g->shared->glyph_color_pso,
     };
     AcquireSRWLockShared(&g->pso_mu);
     for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) {
@@ -1936,6 +1951,12 @@ static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     }
     COM_RELEASE(g->atlas_ct_upload);
     COM_RELEASE(g->atlas_ct_tex);
+    if (g->atlas_color_upload && g->atlas_color_upload_ptr) {
+        ID3D12Resource_Unmap(g->atlas_color_upload, 0u, NULL);
+        g->atlas_color_upload_ptr = NULL;
+    }
+    COM_RELEASE(g->atlas_color_upload);
+    COM_RELEASE(g->atlas_color_tex);
     if (g->atlas_upload && g->atlas_upload_ptr) {
         ID3D12Resource_Unmap(g->atlas_upload, 0u, NULL);
         g->atlas_upload_ptr = NULL;
@@ -2182,6 +2203,8 @@ static bool create_gpu_objects(UiGpu *g) {
     // SRV_SLOT_ATLAS_CT is never bound while atlas_ct_tex == NULL (encode_scene_pass binds
     // SRV_SLOT_DUMMY instead), so lazily writing it later cannot race in-flight command lists.
     write_tex_srv(dev, g->dummy_tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_ATLAS_CT));
+    // SRV_SLOT_ATLAS_COLOR is likewise never bound while atlas_color_tex == NULL.
+    write_tex_srv(dev, g->dummy_tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_ATLAS_COLOR));
     if (!flush_uploads(g)) { g->device_lost = true; return false; }
     uint64_t dummy_sig = last_upload_fence(g);
     g->device_lost = prev_lost;
@@ -2218,6 +2241,34 @@ static bool ensure_ct_atlas_gpu(UiGpu *g) {
     g->atlas_ct_tex = tex;
     g->atlas_ct_upload = up;
     g->atlas_ct_upload_ptr = ptr;
+    return true;
+}
+
+static bool ensure_color_atlas_gpu(UiGpu *g) {
+    if (!g || !g->shared || !g->shared->device || !g->srv_heap) return false;
+    if (g->atlas_color_tex && g->atlas_color_upload && g->atlas_color_upload_ptr) return true;
+    ID3D12Device *dev = g->shared->device;
+    uint64_t bytes = (uint64_t)UI_COLOR_ATLAS_DIM * UI_COLOR_ATLAS_DIM * 4uLL;
+    ID3D12Resource *tex = create_tex2d(
+        dev, UI_COLOR_ATLAS_DIM, UI_COLOR_ATLAS_DIM, DXGI_FORMAT_B8G8R8A8_UNORM,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, NULL
+    );
+    ID3D12Resource *up = tex
+        ? create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ)
+        : NULL;
+    uint8_t *ptr = NULL;
+    D3D12_RANGE zero_r = { 0u, 0u };
+    HRESULT mhr = up ? ID3D12Resource_Map(up, 0u, &zero_r, (void **)&ptr) : E_OUTOFMEMORY;
+    if (!tex || !up || FAILED(mhr) || !ptr) {
+        if (up && SUCCEEDED(mhr)) ID3D12Resource_Unmap(up, 0u, &zero_r);
+        COM_RELEASE(up);
+        COM_RELEASE(tex);
+        return false;
+    }
+    write_tex_srv(dev, tex, DXGI_FORMAT_B8G8R8A8_UNORM, srv_cpu(g, SRV_SLOT_ATLAS_COLOR));
+    g->atlas_color_tex = tex;
+    g->atlas_color_upload = up;
+    g->atlas_color_upload_ptr = ptr;
     return true;
 }
 
@@ -2359,6 +2410,9 @@ void ui_gpu_test_set_cleartype_params(
 }
 bool ui_gpu_test_has_ct_atlas(const UiGpu *g) {
     return g && (g->atlas_ct_tex != NULL || g->atlas_ct_upload != NULL);
+}
+bool ui_gpu_test_has_color_atlas(const UiGpu *g) {
+    return g && (g->atlas_color_tex != NULL || g->atlas_color_upload != NULL);
 }
 #endif
 
@@ -2679,7 +2733,8 @@ static const UiPsoSpec k_ui_pso_specs[UI_PSO_COUNT] = {
     [UI_PSO_GLYPH]    = { "glyph",    "glyph_vs",    "glyph_fs",    UI_SH_GLYPH_VS,    UI_SH_GLYPH_FS,    UI_BLEND_PREMUL    },
     [UI_PSO_STROKE]   = { "stroke",   "stroke_vs",   "stroke_fs",   UI_SH_STROKE_VS,   UI_SH_STROKE_FS,   UI_BLEND_PREMUL    },
     [UI_PSO_IMAGE]    = { "image",    "image_vs",    "image_fs",    UI_SH_IMAGE_VS,    UI_SH_IMAGE_FS,    UI_BLEND_PREMUL    },
-    [UI_PSO_GLYPH_CT] = { "glyph_ct", "glyph_ct_vs", "glyph_ct_fs", UI_SH_GLYPH_CT_VS, UI_SH_GLYPH_CT_FS, UI_BLEND_CLEARTYPE },
+    [UI_PSO_GLYPH_CT]    = { "glyph_ct",    "glyph_ct_vs", "glyph_ct_fs",    UI_SH_GLYPH_CT_VS, UI_SH_GLYPH_CT_FS,    UI_BLEND_CLEARTYPE },
+    [UI_PSO_GLYPH_COLOR] = { "glyph_color", "glyph_vs",    "color_glyph_fs", UI_SH_GLYPH_VS,    UI_SH_COLOR_GLYPH_FS, UI_BLEND_PREMUL    },
 };
 
 static bool compile_hlsl_blobs(
@@ -2710,8 +2765,9 @@ static bool compile_hlsl_blobs(
         [UI_SH_STROKE_FS]   = { "stroke_fs",   "ps_5_1" },
         [UI_SH_IMAGE_VS]    = { "image_vs",    "vs_5_1" },
         [UI_SH_IMAGE_FS]    = { "image_fs",    "ps_5_1" },
-        [UI_SH_GLYPH_CT_VS] = { "glyph_ct_vs", "vs_5_1" },
-        [UI_SH_GLYPH_CT_FS] = { "glyph_ct_fs", "ps_5_1" },
+        [UI_SH_GLYPH_CT_VS]    = { "glyph_ct_vs",    "vs_5_1" },
+        [UI_SH_GLYPH_CT_FS]    = { "glyph_ct_fs",    "ps_5_1" },
+        [UI_SH_COLOR_GLYPH_FS] = { "color_glyph_fs", "ps_5_1" },
     };
 
     for (uint32_t i = 0u; i < UI_SH_COUNT; i++) {
@@ -2737,6 +2793,11 @@ static bool compile_hlsl_blobs(
         shader_blobs_release(out);
         return false;
     }
+    if (out->b[UI_SH_GLYPH_VS] && !out->b[UI_SH_GLYPH_FS] && !out->b[UI_SH_COLOR_GLYPH_FS]) {
+        copy_shader_diag("glyph_vs requires matching glyph_fs or color_glyph_fs in the same HLSL source", diag, diag_cap);
+        shader_blobs_release(out);
+        return false;
+    }
     bool any_pso = false;
     for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) {
         const UiPsoSpec *sp = &k_ui_pso_specs[i];
@@ -2749,7 +2810,7 @@ static bool compile_hlsl_blobs(
             shader_blobs_release(out);
             return false;
         }
-        if (has_vs && !has_ps && sp->vs_slot != UI_SH_QUAD_VS) {
+        if (has_vs && !has_ps && sp->vs_slot != UI_SH_QUAD_VS && sp->vs_slot != UI_SH_GLYPH_VS) {
             if (diag && diag_cap > 0u) {
                 snprintf(diag, diag_cap, "%s requires matching %s in the same HLSL source", sp->vs_name, sp->ps_name);
             }
@@ -3044,7 +3105,8 @@ static void draw_simple(
     ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, count, 0u, first);
 }
 
-static inline uint32_t glyph_draw_mode(const UiGpu *g, uint32_t i, bool use_ct, bool bg_opaque) {
+static inline uint32_t glyph_draw_mode(const UiGpu *g, uint32_t i, bool use_ct, bool has_color, bool bg_opaque) {
+    if (has_color && glyph_ct_get(g->glyph_color_bits, i)) return 3u;
     if (use_ct && glyph_ct_get(g->glyph_ct_bits, i)) return 2u;
     if (bg_opaque || glyph_ct_get(g->glyph_op_bits, i)) return 1u;
     return 0u;
@@ -3053,20 +3115,35 @@ static inline uint32_t glyph_draw_mode(const UiGpu *g, uint32_t i, bool use_ct, 
 static void draw_glyphs(
     const UiGpu *g, ID3D12GraphicsCommandList *cmd, const UiPsoSet *psos,
     uint32_t first, uint32_t count, uint32_t clip_cnt,
-    bool use_ct, uint32_t ct_params, bool bg_opaque, uint32_t gray_params
+    bool use_ct, uint32_t ct_params, bool has_color, bool use_color,
+    bool bg_opaque, uint32_t gray_params
 ) {
     if (count == 0u) return;
-    if (!use_ct && bg_opaque) {
+    if (!use_ct && !has_color && bg_opaque) {
         ID3D12GraphicsCommandList_SetPipelineState(cmd, psos->pso[UI_PSO_GLYPH]);
         set_draw_cb(cmd, first, clip_cnt, 0u, gray_params);
         ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, count, 0u, first);
         return;
     }
+    bool color_bound = false;
     uint32_t i = first, end = first + count;
     while (i < end) {
-        uint32_t mode = glyph_draw_mode(g, i, use_ct, bg_opaque);
+        uint32_t mode = glyph_draw_mode(g, i, use_ct, has_color, bg_opaque);
         uint32_t j = i + 1u;
-        while (j < end && glyph_draw_mode(g, j, use_ct, bg_opaque) == mode) j++;
+        while (j < end && glyph_draw_mode(g, j, use_ct, has_color, bg_opaque) == mode) j++;
+        if (mode == 3u) {
+            if (use_color) {
+                if (!color_bound) {
+                    ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cmd, 4u, srv_gpu(g, SRV_SLOT_ATLAS_COLOR));
+                    color_bound = true;
+                }
+                ID3D12GraphicsCommandList_SetPipelineState(cmd, psos->pso[UI_PSO_GLYPH_COLOR]);
+                set_draw_cb(cmd, i, clip_cnt, 0u, 0u);
+                ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
+            }
+            i = j;
+            continue;
+        }
         ID3D12GraphicsCommandList_SetPipelineState(
             cmd, (mode == 2u) ? psos->pso[UI_PSO_GLYPH_CT] : psos->pso[UI_PSO_GLYPH]
         );
@@ -3213,15 +3290,16 @@ static void draw_layer(
     const UiGlyphBand *ig_bands, uint32_t ig_band_n,
     uint32_t g_first, uint32_t g_count,
     const UiGlyphBand *g_bands, uint32_t g_band_n,
-    uint32_t clip_cnt, bool use_ct, uint32_t ct_params, bool bg_opaque, uint32_t gray_params
+    uint32_t clip_cnt, bool use_ct, uint32_t ct_params, bool has_color, bool use_color,
+    bool bg_opaque, uint32_t gray_params
 ) {
     if (max_band == 0u) {
         draw_quads(g, cmd, psos, q_first, q_count, clip_cnt);
         draw_simple(cmd, psos->pso[UI_PSO_TRI], t_first, t_count, clip_cnt);
         draw_images(g, cmd, psos, i_first, i_count, clip_cnt);
         draw_simple(cmd, psos->pso[UI_PSO_STROKE], s_first, s_count, clip_cnt);
-        draw_glyphs(g, cmd, psos, ig_first, ig_count, clip_cnt, false, 0u, bg_opaque, gray_params);
-        draw_glyphs(g, cmd, psos, g_first, g_count, clip_cnt, use_ct, ct_params, bg_opaque, gray_params);
+        draw_glyphs(g, cmd, psos, ig_first, ig_count, clip_cnt, false, 0u, has_color, use_color, bg_opaque, gray_params);
+        draw_glyphs(g, cmd, psos, g_first, g_count, clip_cnt, use_ct, ct_params, has_color, use_color, bg_opaque, gray_params);
         return;
     }
     uint32_t qi = q_first, qe = q_first + q_count;
@@ -3249,11 +3327,11 @@ static void draw_layer(
             si++;
         }
         if (igi < ig_band_n && ig_bands[igi].band == b) {
-            draw_glyphs(g, cmd, psos, ig_bands[igi].first, ig_bands[igi].count, clip_cnt, false, 0u, bg_opaque, gray_params);
+            draw_glyphs(g, cmd, psos, ig_bands[igi].first, ig_bands[igi].count, clip_cnt, false, 0u, has_color, use_color, bg_opaque, gray_params);
             igi++;
         }
         if (gi < g_band_n && g_bands[gi].band == b) {
-            draw_glyphs(g, cmd, psos, g_bands[gi].first, g_bands[gi].count, clip_cnt, use_ct, ct_params, bg_opaque, gray_params);
+            draw_glyphs(g, cmd, psos, g_bands[gi].first, g_bands[gi].count, clip_cnt, use_ct, ct_params, has_color, use_color, bg_opaque, gray_params);
             gi++;
         }
     }
@@ -3290,6 +3368,7 @@ static void encode_scene_pass(
     // route every glyph (including last_frame replays) through the custom glyph_pso.
     bool use_ct = f->ct_ready && g->atlas_ct_tex != NULL
                && (!psos->owned[UI_PSO_GLYPH] || psos->owned[UI_PSO_GLYPH_CT]);
+    bool use_color = f->color_ready && g->atlas_color_tex != NULL;
 
     // Base layer, then modal overlay layer: quads -> tris -> images -> strokes -> glyphs per band.
     memset(g->drawn_img_mask, 0, sizeof(g->drawn_img_mask));
@@ -3300,7 +3379,7 @@ static void encode_scene_pass(
         0u, f->base_s, f->base_s_bands, f->base_s_band_n,
         f->base_g + f->ov_g, f->base_ig, f->base_ig_bands, f->base_ig_band_n,
         0u, f->base_g, f->base_g_bands, f->base_g_band_n, f->clip_cnt,
-        use_ct, f->ct_params, f->bg_opaque, f->gray_params
+        use_ct, f->ct_params, f->has_color, use_color, f->bg_opaque, f->gray_params
     );
     draw_layer(
         g, cmd, psos, f->ov_max_band, f->ov_mask,
@@ -3308,7 +3387,7 @@ static void encode_scene_pass(
         f->base_s, f->ov_s, f->ov_s_bands, f->ov_s_band_n,
         f->base_g + f->ov_g + f->base_ig, f->ov_ig, f->ov_ig_bands, f->ov_ig_band_n,
         f->base_g, f->ov_g, f->ov_g_bands, f->ov_g_band_n, f->clip_cnt,
-        use_ct, f->ct_params, f->bg_opaque, f->gray_params
+        use_ct, f->ct_params, f->has_color, use_color, f->bg_opaque, f->gray_params
     );
 }
 
@@ -3834,6 +3913,8 @@ uint64_t ui_gpu_render(
     lf->valid = false;
     lf->theme_light = theme_light;
     lf->ct_ready = false;
+    lf->has_color = false;
+    lf->color_ready = false;
     lf->ct_params = 0u;
 
     // 1. Partition quads (base then overlay, band-sorted), prepending opaque sidebar backing on
@@ -3992,6 +4073,7 @@ uint64_t ui_gpu_render(
     uint32_t cn = fb_cn;
     lf->base_g_band_n = 0u;
     lf->ov_g_band_n = 0u;
+    ui_text_set_color_mask(g->text, g->glyph_color_bits, MAX_GLYPHS);
     if (ct_frame) ui_text_set_ct_mask(g->text, g->glyph_ct_bits, MAX_GLYPHS);
     uint32_t base_g = shape_layer_glyphs(
         g->text, caller_runs, caller_rn, text_bytes, text_len, false, base_max_band, base_r_mask,
@@ -4015,7 +4097,21 @@ uint64_t ui_gpu_render(
             g->glyphs, base_g + ov_g + base_ig, g->clips, &cn, fb_cn, lf->ov_ig_bands, &lf->ov_ig_band_n
         );
     }
+    ui_text_set_color_mask(g->text, NULL, 0u);
     uint32_t gn = base_g + ov_g + base_ig + ov_ig;
+    bool any_color_glyph = false;
+    const uint8_t *color_bgra = (gn > 0u) ? ui_text_atlas_color(g->text) : NULL;
+    if (color_bgra) {
+        uint32_t full_words = gn >> 5u;
+        for (uint32_t wi = 0u; wi < full_words; wi++) {
+            if (g->glyph_color_bits[wi] != 0u) { any_color_glyph = true; break; }
+        }
+        uint32_t tail_bits = gn & 31u;
+        if (!any_color_glyph && tail_bits > 0u) {
+            uint32_t tmask = (1u << tail_bits) - 1u;
+            if ((g->glyph_color_bits[full_words] & tmask) != 0u) any_color_glyph = true;
+        }
+    }
     uint32_t upload_cn = cn;
     if (cn < g->prev_clip_count) {
         memset(g->clips + cn, 0, (size_t)(g->prev_clip_count - cn) * sizeof(ClipRect));
@@ -4194,10 +4290,26 @@ uint64_t ui_gpu_render(
             ct_ready = true;
         }
     }
-    if (need_r8 || need_ct) {
+    uint32_t ey0 = 0u, ey1 = 0u;
+    bool need_color = false;
+    bool color_ready = false;
+    if (any_color_glyph && color_bgra) {
+        bool had_color_tex = (g->atlas_color_tex != NULL);
+        if (ensure_color_atlas_gpu(g)) {
+            need_color = ui_text_take_dirty_color(g->text, &ey0, &ey1) && ey1 > ey0;
+            if (!had_color_tex) {
+                ey0 = 0u;
+                ey1 = UI_COLOR_ATLAS_DIM;
+                need_color = true;
+            }
+            color_ready = true;
+        }
+    }
+    if (need_r8 || need_ct || need_color) {
         if (!wait_fence_value(g, g->atlas_fence)) {
             if (need_r8) ui_text_mark_dirty_range(g->text, dy0, dy1);
             if (need_ct) ui_text_mark_dirty_rgba_range(g->text, cy0, cy1);
+            if (need_color) ui_text_mark_dirty_color_range(g->text, ey0, ey1);
             g->target_state = prev_target_state;
             (void)ID3D12GraphicsCommandList_Close(g->cmd);
             g->device_lost = true;
@@ -4258,7 +4370,36 @@ uint64_t ui_gpu_render(
         ID3D12GraphicsCommandList_CopyTextureRegion(g->cmd, &dst_loc, 0u, cy0, 0u, &src_loc, NULL);
         barrier_transition(g->cmd, g->atlas_ct_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
+    if (need_color) {
+        uint32_t rows = ey1 - ey0;
+        const uint32_t pitch = UI_COLOR_ATLAS_DIM * 4u;
+        memcpy(g->atlas_color_upload_ptr + (size_t)ey0 * pitch, color_bgra + (size_t)ey0 * pitch, (size_t)rows * pitch);
+        barrier_transition(g->cmd, g->atlas_color_tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION dst_loc = {
+            .pResource = g->atlas_color_tex,
+            .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            .SubresourceIndex = 0u,
+        };
+        D3D12_TEXTURE_COPY_LOCATION src_loc = {
+            .pResource = g->atlas_color_upload,
+            .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint = {
+                .Offset = (uint64_t)ey0 * pitch,
+                .Footprint = {
+                    .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+                    .Width = UI_COLOR_ATLAS_DIM,
+                    .Height = rows,
+                    .Depth = 1u,
+                    .RowPitch = pitch,
+                },
+            },
+        };
+        ID3D12GraphicsCommandList_CopyTextureRegion(g->cmd, &dst_loc, 0u, ey0, 0u, &src_loc, NULL);
+        barrier_transition(g->cmd, g->atlas_color_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
     lf->ct_ready = ct_ready;
+    lf->has_color = any_color_glyph;
+    lf->color_ready = color_ready;
     lf->bg_opaque = bg_opaque;
     lf->ct_params = pack_ct_params(&ct_p);
     lf->gray_params = pack_gray_params(&ct_p);
@@ -4330,6 +4471,7 @@ uint64_t ui_gpu_render(
     if (FAILED(ID3D12GraphicsCommandList_Close(g->cmd))) {
         if (need_r8) ui_text_mark_dirty_range(g->text, dy0, dy1);
         if (need_ct) ui_text_mark_dirty_rgba_range(g->text, cy0, cy1);
+        if (need_color) ui_text_mark_dirty_color_range(g->text, ey0, ey1);
         g->target_state = prev_target_state;
         pso_set_release(&psos);
         return 0uLL;
@@ -4373,7 +4515,7 @@ uint64_t ui_gpu_render(
         g->target_fresh = false;
         if (!wait_gpu_idle(g)) {
             g->ring_fence[ri] = FENCE_PENDING;
-            if (need_r8 || need_ct) g->atlas_fence = FENCE_PENDING;
+            if (need_r8 || need_ct || need_color) g->atlas_fence = FENCE_PENDING;
             mark_drawn_tex_fence(g, FENCE_PENDING);
         }
         note_recover_failed(g);
@@ -4381,7 +4523,7 @@ uint64_t ui_gpu_render(
     }
     g->fence_next = sig;
     g->ring_fence[ri] = sig;
-    if (need_r8 || need_ct) g->atlas_fence = sig;
+    if (need_r8 || need_ct || need_color) g->atlas_fence = sig;
     mark_drawn_tex_fence(g, sig);
     lf->valid = true;
     if (render_to_target) {

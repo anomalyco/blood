@@ -35,6 +35,7 @@ static inline uint32_t ui_win_sanitize_caller_face(uint32_t face) {
 // QuadInst.flags, ImageInst.flags, TriInst.meta[1], and StrokeInst.meta[2] overlay bit.
 #define UI_FLAG_OVERLAY      4u
 #define UI_ATLAS_DIM         2048u
+#define UI_COLOR_ATLAS_DIM   1024u
 #ifndef UI_NO_CLIP
 #define UI_NO_CLIP           0xFFFFFFFFu
 #endif
@@ -155,6 +156,14 @@ void           ui_text_mark_dirty_rgba_range(UiText *t, uint32_t y0, uint32_t y1
 // Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
 // flag glyphs eligible for ClearType (non-icon, non-PUA/symbol/emoji, unzoomed, has 3x1 bitmap).
 void           ui_text_set_ct_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
+// Returns the lazily allocated 1024x1024 sRGB-premultiplied BGRA8 color-glyph atlas (COLRv0 emoji),
+// or NULL (0 bytes allocated) until the first color glyph is rasterized.
+const uint8_t *ui_text_atlas_color(const UiText *t);
+bool           ui_text_take_dirty_color(UiText *t, uint32_t *y0, uint32_t *y1);
+void           ui_text_mark_dirty_color_range(UiText *t, uint32_t y0, uint32_t y1);
+// Optional caller-owned bitset (1 bit per emitted GlyphInst index) written by ui_text_shape* to
+// flag glyphs stored in ui_text_atlas_color (drawn via color_glyph_fs instead of the R8/CT atlas).
+void           ui_text_set_color_mask(UiText *t, uint32_t *bits, uint32_t bit_cap);
 
 // DirectWrite ClearType blend parameters resolved from IDWriteRenderingParams (per-monitor when
 // hmonitor is non-NULL, otherwise the system default) and IDWriteGlyphRunAnalysis::GetAlphaBlendParams.
