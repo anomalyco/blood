@@ -1,0 +1,400 @@
+/// Deterministic `pkg/verify` random-AST property and algebraic-law suite for `pkg/schedule`.
+namespace schedule
+
+@derive(Copy)
+priv enum JitterMode {
+    Pure,
+    Any,
+}
+
+priv struct Oracle {
+    priv d: Driver,
+    priv next_w: u64,
+    priv rng: std.rand.Rng,
+}
+
+priv const NS_POOL: [u64; 10] = [
+    0, 1, 2, 7, 10, 50, 100, 9_223_372_036_854_775_807,
+    18_446_744_073_709_551_610, 18_446_744_073_709_551_615,
+]
+
+priv fn gen_ns(mut t: std.Tape) -> u64 { NS_POOL[t.pick(10)] }
+
+priv fn gen_word(mut t: std.Tape) -> u64 {
+    match t.pick(4) { 0 => 0, 1 => std.u64.MAX, 2 => 1u64 << 63, _ => t.pick_any() }
+}
+
+priv fn gen_jitter(mut t: std.Tape) -> Jitter {
+    let k = t.pick(4)
+    if k == 0 { return .Full }
+    if k == 1 { return .Equal }
+    if k == 2 { return .Decorrelated }
+    let lo = t.pick(21)
+    let hi = lo + t.pick(21 - lo)
+    .Range { min_bps: (lo * 1_000).to_u16(), max_bps: (hi * 1_000).to_u16() }
+}
+
+priv fn gen_sched(mut t: std.Tape, depth: u64, mode: JitterMode) -> Schedule fails { Error } {
+    let tag = t.pick(if depth == 0 { 10 } else if mode is .Pure { 17 } else { 18 })
+    if tag == 0 { return never() }
+    if tag == 1 { return forever() }
+    if tag == 2 { return recurs(t.pick(5)) }
+    if tag == 3 { return spaced(gen_ns(mut t)) }
+    if tag == 4 { return fixed(gen_ns(mut t)) }
+    if tag == 5 { return windowed(gen_ns(mut t)) }
+    if tag == 6 { return linear(gen_ns(mut t)) }
+    if tag == 7 { return exponential(gen_ns(mut t)) }
+    if tag == 8 { return fibonacci(gen_ns(mut t)) }
+    if tag == 9 { return exponential_ratio(gen_ns(mut t), t.pick(5), t.pick(4) + 1)? }
+    let l = gen_sched(mut t, depth - 1, mode)?
+    match tag {
+        10 => l.capped(gen_ns(mut t))?,
+        11 => l.min_delay(gen_ns(mut t))?,
+        12 => l.max_elapsed(gen_ns(mut t))?,
+        13 => l.reset_after(gen_ns(mut t))?,
+        14 => l.intersect(gen_sched(mut t, depth - 1, mode)?)?,
+        15 => l.union(gen_sched(mut t, depth - 1, mode)?)?,
+        16 => l.and_then(gen_sched(mut t, depth - 1, mode)?)?,
+        _ => l.jittered(gen_jitter(mut t))?,
+    }
+}
+
+priv fn gen_inputs(mut t: std.Tape, start: u64) -> Vec<(u64, u64, Option<u64>)> {
+    let (count, cur) = (t.pick(9) + 1, start)
+    let out: Vec<(u64, u64, Option<u64>)> = []
+    for _i in 0..count {
+        let now = match t.pick(5) {
+            0 => cur,
+            1 => cur.saturating_sub(gen_ns(mut t)),
+            2 => cur.saturating_add(t.pick(5) + 1),
+            3 => cur.saturating_add(gen_ns(mut t)),
+            _ => gen_ns(mut t),
+        }
+        let ent = gen_word(mut t)
+        let hint: Option<u64> = if t.bool() { .Some(gen_ns(mut t)) } else { .None }
+        out.push((now, ent, hint))
+        if now > cur { cur = now }
+    }
+    out
+}
+
+priv fn at_node(c: EvalCtx, node: u8) -> EvalCtx { EvalCtx { node, ..c } }
+priv fn uncap(c: EvalCtx, node: u8) -> EvalCtx { EvalCtx { node, cap_ns: std.u64.MAX, ..c } }
+
+priv fn ref_leaf(ns: u64, c: EvalCtx, m: u32) -> Option<(u64, u32)> {
+    .Some((apply_hint_raw(ns, c.has_hint, c.hint_ns), m))
+}
+
+priv fn ref_bps(ns: u64, bps: u16) -> u64 {
+    (std.u64.div_rem_wide(ns.mul_wide(bps.to_u64()), 10_000) ?? (std.u64.MAX, 0u64)).0
+}
+
+priv fn ref_jitter(prev: Slot, kind: Jitter, ns: u64, w: u64, c: EvalCtx) -> (u64, Slot) {
+    let last = if prev.epoch == c.epoch { prev.a } else { ns }
+    let (lo, hi) = match kind {
+        .Full => (0u64, ns),
+        .Equal => (ns / 2, ns),
+        .Decorrelated => (ns, std.num.max<u64>(ns, last.saturating_mul(3))),
+        .Range { min_bps, max_bps } => (ref_bps(ns, min_bps), ref_bps(ns, max_bps)),
+    }
+    let drawn = if hi - lo == std.u64.MAX { w } else { lo + (hi - lo + 1).mul_hi(w) }
+    if !(kind is .Decorrelated) { return (drawn, prev) }
+    let out = std.num.min<u64>(c.cap_ns, drawn)
+    (out, Slot { a: out, b: 0, c: 0, epoch: c.epoch })
+}
+
+priv fn ref_branch(mut o: Oracle, c: EvalCtx) -> Option<(u64, u32)> {
+    let (snap, ep): ([Slot; 32], u64) = (o.d.slots, o.d.next_epoch)
+    let res = ref_eval(mut o, c)
+    if res is .None {
+        o.d.slots = snap
+        o.d.next_epoch = ep
+    }
+    res
+}
+
+priv fn ref_eval(mut o: Oracle, c: EvalCtx) -> Option<(u64, u32)> {
+    let now = o.d.last_now_ns
+    let nh = EvalCtx { has_hint: false, hint_ns: 0, ..c }
+    match o.d.schedule.nodes[c.node.to_u64()] {
+        .Never => .None,
+        .Forever => ref_leaf(0, c, 0),
+        .Recurs { limit } => if c.step < limit { ref_leaf(0, c, 0) } else { .None },
+        .Spaced { delay_ns } => ref_leaf(delay_ns, c, 0),
+        .Fixed { interval_ns, slot } => {
+            let st = eval_fixed(o.d.slots[slot.to_u64()], interval_ns, c.origin_ns, now, c.epoch)
+            o.d.slots[slot.to_u64()] = st.slot
+            ref_leaf(st.delay_ns, c, if st.slot.b != 0 { 1u32 << slot.to_u32() } else { 0 })
+        },
+        .Windowed { interval_ns: iv } => ref_leaf(iv - now.saturating_sub(c.origin_ns) % iv, c, 0),
+        .Linear { base_ns } => ref_leaf(base_ns.saturating_mul(c.step.saturating_add(1)), c, 0),
+        .Exponential { base_ns } => ref_leaf(sat_shl_u64(base_ns, c.step), c, 0),
+        .ExponentialRatio { base_ns, num, den, slot } => {
+            let st = eval_exp_ratio(o.d.slots[slot.to_u64()], base_ns, num, den, c.epoch)
+            o.d.slots[slot.to_u64()] = st.slot
+            ref_leaf(st.delay_ns, c, 0)
+        },
+        .Fibonacci { one_ns } => ref_leaf(eval_fibonacci(one_ns, c.step), c, 0),
+        .Capped { child, max_ns } => {
+            let sub = EvalCtx { node: child, cap_ns: std.num.min<u64>(c.cap_ns, max_ns), ..c }
+            let .Some((ns, m)) = ref_eval(mut o, sub) else { return .None }
+            .Some((std.num.min<u64>(ns, max_ns), m))
+        },
+        .MinDelay { child, min_ns } => {
+            let .Some((ns, m)) = ref_eval(mut o, at_node(c, child)) else { return .None }
+            if min_ns > ns { raise_fixed_due(mut o.d, m, now.saturating_add(min_ns)) }
+            .Some((std.num.max<u64>(ns, min_ns), m))
+        },
+        .MaxElapsed { child, limit_ns } => {
+            let .Some((ns, m)) = ref_eval(mut o, uncap(c, child)) else { return .None }
+            let el = now.saturating_sub(c.origin_ns)
+            if el > limit_ns || ns > limit_ns - el { .None } else { .Some((ns, m)) }
+        },
+        .Jittered { child, kind, slot } => {
+            let .Some((ns, m)) = ref_eval(mut o, uncap(nh, child)) else { return .None }
+            let prev = if slot == NO_SLOT { EMPTY_SLOT } else { o.d.slots[slot.to_u64()] }
+            let w = o.next_w
+            o.next_w = o.rng.next()
+            let (jns, jslot) = ref_jitter(prev, kind, ns, w, c)
+            if slot != NO_SLOT { o.d.slots[slot.to_u64()] = jslot }
+            let out = apply_hint_raw(jns, c.has_hint, c.hint_ns)
+            if out < ns && !(kind is .Decorrelated) {
+                lower_fixed_due(mut o.d, m, now.saturating_add(ns), now.saturating_add(out))
+            } else if out > ns { raise_fixed_due(mut o.d, m, now.saturating_add(out)) }
+            .Some((out, m))
+        },
+        .ResetAfter { child, idle_ns, slot } => {
+            let (si, s0) = (slot.to_u64(), o.d.slots[slot.to_u64()])
+            let fresh = s0.epoch != c.epoch
+            let (orig, base, ce) = if fresh || now.saturating_sub(s0.c) >= idle_ns {
+                let ne = o.d.next_epoch
+                o.d.next_epoch = if ne == std.u64.MAX { 2 } else { ne + 1 }
+                o.d.slots[si + 1] = Slot { a: ne, b: 0, c: 0, epoch: c.epoch }
+                (if fresh { c.origin_ns } else { now }, c.step, ne)
+            } else { (s0.a, s0.b, o.d.slots[si + 1].a) }
+            o.d.slots[si] = Slot { a: orig, b: base, c: now, epoch: c.epoch }
+            let st = c.step.saturating_sub(base)
+            ref_eval(mut o, EvalCtx { node: child, origin_ns: orig, step: st, epoch: ce, ..c })
+        },
+        .Intersect { left, right } => {
+            let .Some((ln, lm)) = ref_eval(mut o, at_node(nh, left)) else { return .None }
+            let .Some((rn, rm)) = ref_eval(mut o, at_node(nh, right)) else { return .None }
+            let out = apply_hint_raw(std.num.max<u64>(ln, rn), c.has_hint, c.hint_ns)
+            raise_fixed_due(mut o.d, lm | rm, now.saturating_add(out))
+            .Some((out, lm | rm))
+        },
+        .Union { left, right, slot } => {
+            let si = slot.to_u64()
+            let mk: u64 = if o.d.slots[si].epoch == c.epoch { o.d.slots[si].a } else { 0u64 }
+            let none: Option<(u64, u32)> = .None
+            let lr = if (mk & 1) == 0 { ref_branch(mut o, at_node(nh, left)) } else { none }
+            let rr = if (mk & 2) == 0 { ref_branch(mut o, at_node(nh, right)) } else { none }
+            let (ch, wm, lm, nm) = match (lr, rr) {
+                (.None, .None) => return .None,
+                (.None, .Some((rn, rm))) => (rn, rm, 0u32, 1u64),
+                (.Some((ln, lm)), .None) => (ln, lm, 0u32, 2u64),
+                (.Some((ln, lm)), .Some((rn, rm))) => if ln < rn { (ln, lm, rm, 0u64) }
+                    else if rn < ln { (rn, rm, lm, 0u64) } else { (ln, lm | rm, 0u32, 0u64) },
+            }
+            if nm != 0 { o.d.slots[si] = Slot { a: nm, b: 0, c: 0, epoch: c.epoch } }
+            raise_fixed_due(mut o.d, lm, std.u64.MAX)
+            let out = apply_hint_raw(ch, c.has_hint, c.hint_ns)
+            if out > ch { raise_fixed_due(mut o.d, wm, now.saturating_add(out)) }
+            .Some((out, wm))
+        },
+        .AndThen { first, second, slot } => {
+            let (si, sl) = (slot.to_u64(), o.d.slots[slot.to_u64()])
+            if sl.epoch == c.epoch && sl.a == 1 {
+                let st = c.step.saturating_sub(sl.c)
+                return ref_eval(mut o, EvalCtx { node: second, origin_ns: sl.b, step: st, ..c })
+            }
+            if ref_branch(mut o, at_node(c, first)) is .Some(v) { return .Some(v) }
+            o.d.slots[si] = Slot { a: 1, b: now, c: c.step, epoch: c.epoch }
+            ref_eval(mut o, EvalCtx { node: second, origin_ns: now, step: 0, ..c })
+        },
+    }
+}
+
+priv fn slots_equal(a: [Slot], b: [Slot]) -> bool {
+    for i in 0..MAX_SLOTS { if !slot_eq(a[i], b[i]) { return false } }
+    true
+}
+
+priv fn same_trace(a: Schedule, b: Schedule, start: u64, xs: [(u64, u64, Option<u64>)]) -> bool {
+    let (da, db) = (a.start_at(start), b.start_at(start))
+    for (n, e, h) in xs { if da.step(n, e, h) != db.step(n, e, h) { return false } }
+    true
+}
+
+priv fn oracle_trial(mut t: std.Tape) -> bool fails { Error } {
+    let (s, start, anchored) = (gen_sched(mut t, 4, .Any)?, gen_ns(mut t), t.bool())
+    let d = if anchored { s.start_at(start) } else { s.start() }
+    let od = if anchored { s.start_at(start) } else { s.start() }
+    let o = Oracle { d: move od, next_w: 0, rng: std.rand.seeded(0) }
+    d.next_epoch = if t.bool() { std.u64.MAX } else { 2u64 }
+    o.d.next_epoch = d.next_epoch
+    for (now, ent, hint) in gen_inputs(mut t, start) {
+        if !o.d.has_origin { o.d.origin_ns = now }
+        if !o.d.has_origin || now > o.d.last_now_ns { o.d.last_now_ns = now }
+        o.d.has_origin = true
+        o.next_w = ent
+        o.rng = std.rand.seeded(ent)
+        let (has_hint, hint_ns) = match hint { .Some(h) => (true, h), .None => (false, 0u64) }
+        let c = EvalCtx { origin_ns: o.d.origin_ns, step: o.d.step_count, epoch: 1,
+            cap_ns: std.u64.MAX, hint_ns, node: s.len - 1, has_hint }
+        let (pre, pre_ep): ([Slot; 32], u64) = (d.slots, d.next_epoch)
+        let got = d.step(now, ent, hint)
+        let want = if ref_branch(mut o, c) is .Some((ns, _)) {
+            let step = o.d.step_count
+            o.d.step_count = step.saturating_add(1)
+            Step.Continue { delay_ns: ns, next_at_ns: o.d.last_now_ns.saturating_add(ns), step }
+        } else { Step.Done }
+        let rb = !(got is .Done)
+            || (slots_equal(d.slots[0..32], pre[0..32]) && d.next_epoch == pre_ep)
+        let same = slots_equal(d.slots[0..32], o.d.slots[0..32]) && d.next_epoch == o.d.next_epoch
+            && d.steps() == o.d.step_count && d.last_now_ns == o.d.last_now_ns
+        if got != want || !rb || !same || d.origin_ns != o.d.origin_ns { return false }
+    }
+    true
+}
+
+priv fn algebra_trial(mut t: std.Tape) -> bool fails { Error } {
+    let start = gen_ns(mut t)
+    let (a, b) = (gen_sched(mut t, 2, .Pure)?, gen_sched(mut t, 2, .Pure)?)
+    let (ja, jb) = (gen_sched(mut t, 2, .Any)?, gen_sched(mut t, 2, .Any)?)
+    let jc = gen_sched(mut t, 2, .Any)?
+    let xs = gen_inputs(mut t, start)
+    let pairs: [(Schedule, Schedule); 7] = [
+        (a.union(b)?, b.union(a)?),
+        (a.intersect(b)?, b.intersect(a)?),
+        (ja.union(jb)?.union(jc)?, ja.union(jb.union(jc)?)?),
+        (ja.intersect(jb)?.intersect(jc)?, ja.intersect(jb.intersect(jc)?)?),
+        (ja.and_then(jb)?.and_then(jc)?, ja.and_then(jb.and_then(jc)?)?),
+        (ja.intersect(never())?, never()),
+        (ja.union(forever())?, forever()),
+    ]
+    for i in 0..7 { if !same_trace(pairs[i].0, pairs[i].1, start, xs.view_of()) { return false } }
+    for i in 0..xs.len() { xs[i] = (xs[i].0, xs[i].1, .None) }
+    same_trace(ja.union(never())?, ja, start, xs.view_of())
+        && same_trace(ja.intersect(forever())?, ja, start, xs.view_of())
+}
+
+priv fn bounds_trial(mut t: std.Tape) -> bool fails { Error } {
+    let (s, p) = (gen_sched(mut t, 3, .Any)?, gen_sched(mut t, 3, .Pure)?)
+    let (t0, bnd, r) = (gen_ns(mut t), gen_ns(mut t), t.pick(5))
+    let (de, dj) = (s.max_elapsed(bnd)?.start_at(t0), s.jittered(gen_jitter(mut t))?.start_at(t0))
+    let xs = gen_inputs(mut t, t0)
+    let wr = s.with_recurs(r)?
+    if !same_trace(wr, s.intersect(recurs(r))?, t0, xs.view_of()) { return false }
+    let (dr, seen) = (wr.start_at(t0), 0u64)
+    let (dc, df) = (s.capped(bnd)?.start_at(t0), s.min_delay(bnd)?.start_at(t0))
+    let (dp, di) = (p.start_at(t0), p.intersect(forever())?.start_at(t0))
+    let (du, eff) = (p.union(never())?.start_at(t0), t0)
+    for (n, e, h) in xs {
+        if n > eff { eff = n }
+        let el = eff.saturating_sub(t0)
+        if !(dr.step(n, e, h) is .Done) { seen += 1 }
+        if dc.step(n, e, h) is .Continue { delay_ns, .. } && delay_ns > bnd { return false }
+        if df.step(n, e, h) is .Continue { delay_ns, .. } && delay_ns < bnd { return false }
+        if de.step(n, e, h) is .Continue { delay_ns, .. }
+            && (el > bnd || delay_ns > bnd - el) { return false }
+        if dj.step(n, e, h) is .Continue { delay_ns: d, .. }
+            && h is .Some(v) && d < v { return false }
+        let base = dp.step(n, e, .None)
+        let want = if base is .Continue { delay_ns, step, .. } && h is .Some(hv) {
+            let hi = std.num.max<u64>(delay_ns, hv)
+            Step.Continue { delay_ns: hi, next_at_ns: eff.saturating_add(hi), step }
+        } else { base }
+        if di.step(n, e, h) != want || du.step(n, e, h) != want { return false }
+    }
+    seen < r || (seen == r && dr.step(eff, 0, .None) is .Done)
+}
+
+priv fn zeno_trial(mut t: std.Tape) -> bool fails { Error } {
+    let (iv, start) = (std.num.max<u64>(1, gen_ns(mut t)), gen_ns(mut t))
+    let d = fixed(iv).jittered(gen_jitter(mut t))?.start_at(start)
+    let (now, prev, prev_b) = (start, start, 1u64)
+    for _i in 0..12 {
+        let .Continue { next_at_ns, .. } = d.step(now, gen_word(mut t), .None) else { return false }
+        let (tick, b) = (d.slots[0].a, d.slots[0].b)
+        if prev == std.u64.MAX || (prev_b != 0 && iv > std.u64.MAX - prev) {
+            if tick != std.u64.MAX || (now < std.u64.MAX) != (b == 1) { return false }
+        } else {
+            let want = if prev_b != 0 { prev + iv } else { prev }
+            if tick < want || (tick == prev && b == 0) { return false }
+        }
+        if b != 0 && now < d.slots[0].c && t.bool() {
+            let mid = now + (d.slots[0].c - now) / 2
+            let .Continue { next_at_ns: n2, .. } = d.step(mid, gen_word(mut t), .None)
+                else { return false }
+            if d.slots[0].a != tick { return false }
+            now = n2
+        } else { now = next_at_ns }
+        prev = tick
+        prev_b = d.slots[0].b
+    }
+    true
+}
+
+priv fn runner_trial(mut t: std.Tape) -> bool fails { Error } {
+    let (s, start) = (gen_sched(mut t, 3, .Any)?, gen_ns(mut t))
+    let (cap, seed) = (t.pick(8), t.pick_any())
+    let want = dry_run(s, start, cap, seed)
+    let (rts, pts): (Vec<u64>, Vec<u64>) = ([], [])
+    let (rres, plast): (Result<u64, u64>, u64) = (Result.Err(0), 0)
+    provide { std.sys.Clock.Test } {
+        sleep_delay(start)
+        rres = retry(s, seed, { k: u64 =>
+            rts.push(std.sys.Clock.Test.reading())
+            if k == cap { Result.Ok(k) } else { Result.Err(k) }
+        })
+        std.sys.Clock.Test.reset()
+        sleep_delay(start)
+        plast = repeat_while(s, seed, { k: u64 =>
+            pts.push(std.sys.Clock.Test.reading())
+            k
+        }, { k: u64 => k < cap })
+    }
+    let wres: Result<u64, u64> = if want.len() == cap { .Ok(cap) } else { .Err(want.len()) }
+    if rres != wres || plast != want.len() || rts.len() != want.len() + 1
+        || pts.len() != want.len() + 1 || rts[0] != start || pts[0] != start { return false }
+    for i in 0..want.len() {
+        let .Continue { next_at_ns, step, .. } = want[i] else { return false }
+        if step != i || rts[i + 1] != next_at_ns || pts[i + 1] != next_at_ns { return false }
+    }
+    true
+}
+
+priv fn ok_r(r: Result<bool, Error>) -> bool { r is .Ok(true) }
+
+test "schedule random-AST oracle, rollback, algebraic laws, bounds, hints, zeno, and runners" {
+    verify.property(name: "sched_oracle", trials: 250u64) { mut t => ok_r(try oracle_trial(mut t)) }
+    verify.property(name: "sched_alg", trials: 200u64) { mut t => ok_r(try algebra_trial(mut t)) }
+    verify.property(name: "sched_bnd", trials: 250u64) { mut t => ok_r(try bounds_trial(mut t)) }
+    verify.property(name: "sched_zeno", trials: 250u64) { mut t => ok_r(try zeno_trial(mut t)) }
+    verify.property(name: "sched_runner", trials: 150u64) { mut t => ok_r(try runner_trial(mut t)) }
+}
+
+test "fixed jittered grid stays pinned at u64.MAX when range rounds remainder to 0" {
+    let t0 = std.u64.MAX - 5
+    let d = fixed(t0).jittered(.Range { min_bps: 0, max_bps: 1_000 })?.start_at(t0)
+    for step in 0u64..4 {
+        assert d.step(t0, std.u64.MAX, .None) == Step.Continue { delay_ns: 0, next_at_ns: t0, step }
+        assert d.slots[0].a == std.u64.MAX
+    }
+}
+
+test "verify shrinks a falsified random-AST property" {
+    let proof = verify.check(name: "sched_shrink", trials: 100u64) { mut t =>
+        let assert .Ok(s) = try gen_sched(mut t, 3, .Pure)
+        let (d, ok) = (s.start_at(0), true)
+        for (n, e, _) in gen_inputs(mut t, 0) {
+            if d.step(n, e, .None) is .Continue { delay_ns, .. } && delay_ns > 50 { ok = false }
+        }
+        ok
+    }
+    let assert .Violated { witness: .Tape { witness: tw }, .. } = proof
+    assert tw.shrink.replays > 0
+    assert tw.shrink.draws_after < tw.shrink.draws_before
+    verify.breaks("gt50", proof, .{}).assert_caught()
+}
