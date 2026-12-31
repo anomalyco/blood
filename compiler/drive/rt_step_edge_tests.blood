@@ -187,7 +187,7 @@ priv fn is_allowed_counted_edge(caller: str, callee: str) -> bool {
 
 /// Raw unpaired lock, unlock, and unwind-link primitives that no counted unit may call directly
 /// (including via a spliced `@inline` closure-taking wrapper).
-priv const FORBIDDEN_RAW_LOCK_CALLEES: [str; 19] = [
+priv const FORBIDDEN_RAW_LOCK_CALLEES: [str; 21] = [
     "std.sync.mutex_lock_impl",
     "std.sync.mutex_lock_slow_inner",
     "std.sync.mutex_lock_raw_slow",
@@ -198,7 +198,9 @@ priv const FORBIDDEN_RAW_LOCK_CALLEES: [str; 19] = [
     "std.rt.mutex_lock_at",
     "std.rt.mutex_lock_no_hint_at",
     "std.rt.mutex_try_lock_at",
+    "std.rt.mutex_try_lock_leaf_at",
     "std.rt.mutex_unlock_at",
+    "std.rt.mutex_unlock_leaf_at",
     "std.rt.mutex_lock_raw",
     "std.rt.mutex_unlock_raw",
     "std.sync.mutex_unwind_link_slot",
@@ -855,5 +857,237 @@ Package {
         let run_rc = blood.drive_core.exit_code(out.status)
         std.os.eprint("te_host rc=$run_rc: ${out.stderr}") ?? ()
         assert run_rc == 0
+    }
+}
+
+priv const IOS_REACH_PROBE_RT: str = """
+namespace std.rt;
+
+priv fn ios_reach_probe_inner() -> u64 {
+    let a = guard_fallback_env()
+    let b = if lockdep_probe_env() is .Unavailable { 0u64 } else { 1u64 }
+    let c = if lockdep_ensure_atfork_impl() { 1u64 } else { 0u64 }
+    let d = if std.rt.trim_heap() { 1u64 } else { 0u64 }
+    let e = malloc_trim_resolve()
+    let f = rt_dlsym_optional(0, "free")
+    a + b + c + d + e + f
+}
+
+pub fn std.ios_reach_probe.run() -> u64 {
+    std.rt.ios_reach_probe_inner()
+}
+"""
+
+priv struct TargetReach {
+    priv units: Set<str>
+    priv c_syms: Set<str>
+}
+
+priv fn ref_unit_idx(
+    prog: blood.query.ClosedBundle,
+    lu: blood.link.LinkUnit,
+    at: u64,
+) -> Option<u64> {
+    if at >= lu.refs.len() { return .None }
+    if at < lu.unit.refs.len() && lu.unit.refs[at] is blood.UnitRef.QuoteDef { return .None }
+    let .Some(h) = lu.refs[at] else { return .None }
+    prog.unit_by_hash.lookup(h)
+}
+
+/// Transitively collects unit labels and `CCall` symbols reachable from `root_idx` through blocks
+/// surviving `compiler.target_live_blocks` on `on` (with `std.rt.is_apple_app` folded).
+priv fn collect_target_reach(
+    prog: blood.query.ClosedBundle,
+    labels: Vec<str>,
+    root_idx: u64,
+    on: compiler.LlvmTarget,
+) -> TargetReach fails { blood.emit.EmitFault } {
+    let units = Set.new<str>()
+    let c_syms = Set.new<str>()
+    let seen = Set.new<u64>()
+    let queue: Vec<u64> = [root_idx]
+    let _ = seen.insert(root_idx)
+    let ops_buf: Vec<compiler.OpOperand> = []
+    let head = 0u64
+    while head < queue.len() {
+        let cu = prog.units[queue[head]]
+        head += 1
+        if cu.unit.stub_marks is .Some { continue }
+        let (f, types) = blood.emit.emit_decode_unit_body_only(cu.unit)?
+        let app_def: Option<u32> = .None
+        for ri in 0..cu.unit.refs.len() {
+            if ref_unit_idx(prog, cu.unit, ri) is .Some(ci)
+                && prog.units[ci].id is .Symbol { sym }
+                && sym == compiler.APPLE_APP_SYM
+            {
+                app_def = .Some(ri.to_u32())
+                break
+            }
+        }
+        let live_opt = compiler.target_live_blocks(f, types, on, app_def)
+        for bi in 0..f.blocks.len() {
+            if live_opt is .Some(mask) && !(bi < mask.len() && mask[bi]) { continue }
+            for inst in f.blocks[bi].insts {
+                ops_buf.truncate(0u64)
+                compiler.bir_op_operands(inst.op, mut ops_buf)
+                for operand in ops_buf {
+                    if operand is compiler.OpOperand.Callee(idx)
+                        && ref_unit_idx(prog, cu.unit, idx.to_u64()) is .Some(ci)
+                    {
+                        let _ = units.insert(labels[ci].clone())
+                        if seen.insert(ci) { queue.push(ci) }
+                    }
+                }
+                if inst.op is compiler.BirOp.CCall { sig, .. } {
+                    let _ = c_syms.insert(sig.symbol.clone())
+                }
+            }
+        }
+    }
+    TargetReach { units, c_syms }
+}
+
+priv fn find_real_unit(
+    prog: blood.query.ClosedBundle,
+    labels: Vec<str>,
+    want: str,
+) -> Option<u64> {
+    for i in 0..prog.units.len() {
+        let lu = prog.units[i].unit
+        if lu.stub_marks is .None && lu.origin is .Plain && labels[i] == want { return .Some(i) }
+    }
+    .None
+}
+
+@timeout(secs: 240)
+test "iOS target reach: prunes guard env, lockdep, and trim dlsym while keeping rt_dlsym_optional" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_env = bp_save_env(["BLOOD_STD_STORE"])
+        defer { bp_restore_env(saved_env) }
+        blood.drive_core.host_set_knob("STD_STORE", "0")
+
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        std.os.mkdir_all("$dir/src")?
+        drive_copy_std(dir)?
+        hot_build_write("$dir/workspace.blood", "Workspace { members: [\".\", \"std\"] }\n")?
+        hot_build_write(
+            "$dir/package.blood",
+            "Package {\n    name: \"ios_probe\"\n    src: \"src\"\n}\n",
+        )?
+        hot_build_write("$dir/std/ios_reach_probe.blood", IOS_REACH_PROBE_RT)?
+        hot_build_write(
+            "$dir/src/lib.blood",
+            "namespace ios_probe\n\npub fn main() -> u64 { std.ios_reach_probe.run() }\n",
+        )?
+
+        let db = "$dir/db"
+        let fmt = blood.diag.RenderFormat.Compact
+        let load_rep = tgt_run(parse_args(["load", "--stage-only", "."], db, fmt)?, dir)?
+        if load_rep.code != 0 { std.os.eprint("load: ${load_rep.text}") ?? () }
+        assert load_rep.code == 0
+
+        let id = blood.emit.BinaryIdentity.from_hash(
+            blood.Hash { a: 961, b: 962, c: 963, d: 964 }, "",
+        )?
+        let lib = QueryStd {}
+        let chk_inv = parse_args(["check", "src/lib.blood"], db, fmt)?
+        let prep = match qv2_prepare(chk_inv, dir, mut lib, id) {
+            .Ok(value) => value
+            .Err(error) => {
+                std.os.eprint("prepare: ${error.text}") ?? ()
+                assert false
+                return
+            }
+        }
+        let entry_id: Option<blood_core.DefId> = .None
+        for e in prep.pin.entries()? {
+            if e.name.pkg == "ios_probe" && e.name.ns == "ios_probe" && e.name.label == "main" {
+                entry_id = .Some(e.id)
+                break
+            }
+        }
+        let prod = blood.query.member_product(entry_id ?? fail NotFound {}, .Link)
+        let req = prep.request
+        let tkey = blood.query.close_target_key()
+        let raw_tgt = req.parameters.get_cloned(tkey) ?? fail NotFound {}
+        let base_tgt = (try blood_core.unpacked<blood.query.CloseTarget>(raw_tgt.view_of())).ok()
+            ?? fail NotFound {}
+        let tgt = blood.query.CloseTarget { triple: "aarch64-apple-darwin", ..base_tgt }
+        req.parameters.insert(tkey, blood_core.packed(tgt))
+        req.parameters.insert(
+            blood.query.close_root_mode_key(),
+            blood_core.packed<blood.query.LinkRootMode>(.FunctionCone),
+        )
+        req.scope = .Roots([prod])
+        req.index = .Selection
+        req.copy_answers = true
+        std.sys.Fs.make_dir_all(req.cache_dir)?
+
+        let owner = blood.query.QuerySession.open(k2_store_dir(db))?
+        let cs = blood.query.QuerySession.inspect(move owner, req)?
+        defer cs.close()
+        if !cs.is_clean() {
+            for issue in blood.query.reported_issues(cs.result.issues.view_of()) {
+                let raw = issue.fault.view_of()
+                if (try blood_core.unpacked<blood.drive_core.Fault>(raw)).ok() is .Some(f) {
+                    std.os.eprint("issue ${f.item}: ${fault_why_text(f.why)}\n") ?? ()
+                }
+            }
+        }
+        assert cs.is_clean()
+        let prog = cs.closed(prod)?
+        let labels = Vec.with_capacity<str>(prog.units.len())
+        for cu in prog.units {
+            labels.push(match cu.unit.symbol {
+                .Some(sym) => strip_spec_and_priv(sym)
+                .None => "<unnamed>"
+            })
+        }
+
+        let ios = compiler.LlvmTarget.Aarch64Ios
+        let sim = compiler.LlvmTarget.Aarch64IosSimulator
+        let mac = compiler.LlvmTarget.Aarch64MacOs
+
+        let guard_i = find_real_unit(prog, labels, "std.rt.guard_fallback_env") ?? fail NotFound {}
+        let guard_ios = collect_target_reach(prog, labels, guard_i, ios)?
+        let guard_mac = collect_target_reach(prog, labels, guard_i, mac)?
+        assert !guard_ios.units.contains("std.rt.rt_knob_env")
+        assert !guard_ios.units.contains("std.rt.host_multi_threaded")
+        assert guard_mac.units.contains("std.rt.rt_knob_env")
+        assert guard_mac.units.contains("std.rt.host_multi_threaded")
+
+        let ld_env_i = find_real_unit(prog, labels, "std.rt.lockdep_probe_env") ?? fail NotFound {}
+        let ld_env_ios = collect_target_reach(prog, labels, ld_env_i, ios)?
+        let ld_env_mac = collect_target_reach(prog, labels, ld_env_i, mac)?
+        assert !ld_env_ios.units.contains("std.rt.rt_env_secure")
+        assert !ld_env_ios.units.contains("std.rt.host_multi_threaded")
+        assert ld_env_mac.units.contains("std.rt.rt_env_secure")
+        assert ld_env_mac.units.contains("std.rt.host_multi_threaded")
+
+        let atfork_i = find_real_unit(prog, labels, "std.rt.lockdep_ensure_atfork_impl")
+            ?? fail NotFound {}
+        let atfork_ios = collect_target_reach(prog, labels, atfork_i, ios)?
+        let atfork_mac = collect_target_reach(prog, labels, atfork_i, mac)?
+        assert !atfork_ios.c_syms.contains("pthread_atfork")
+        assert !atfork_ios.units.contains("std.rt.rt_once_commit_u32")
+        assert atfork_mac.c_syms.contains("pthread_atfork")
+        assert atfork_mac.units.contains("std.rt.rt_once_commit_u32")
+
+        let trim_i = find_real_unit(prog, labels, "std.rt.trim_heap") ?? fail NotFound {}
+        let res_i = find_real_unit(prog, labels, "std.rt.malloc_trim_resolve") ?? fail NotFound {}
+        for on in [ios, mac] {
+            let trim_r = collect_target_reach(prog, labels, trim_i, on)?
+            assert trim_r.c_syms.contains("malloc_zone_pressure_relief")
+            assert !trim_r.units.contains("std.rt.rt_dlsym_optional")
+            assert !trim_r.c_syms.contains("dlsym")
+            let res_r = collect_target_reach(prog, labels, res_i, on)?
+            assert !res_r.units.contains("std.rt.rt_dlsym_optional")
+            assert !res_r.c_syms.contains("dlsym")
+        }
+
+        let dl_i = find_real_unit(prog, labels, "std.rt.rt_dlsym_optional") ?? fail NotFound {}
+        let dl_sim = collect_target_reach(prog, labels, dl_i, sim)?
+        assert dl_sim.c_syms.contains("dlsym")
     }
 }
