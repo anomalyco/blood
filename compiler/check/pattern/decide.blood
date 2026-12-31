@@ -5,7 +5,7 @@ pub struct PatRead { local: u32, place: PatPlace }
 pub struct PatBindAt { path: Vec<VStep>, local: u32, borrow: bool = false }
 /// Where a decision leaf goes once its binds run: a block already written (an arm's body, the
 /// failure side of a condition), or through the row's guard.
-pub struct PatLeaf { to: blood.cfg.BlockId, binds: Vec<PatBindAt> = [], reads: Vec<PatRead> = [] }
+pub struct PatLeaf { to: blood.cfg.BlockId, binds: Vec<PatBindAt> = [], reads: Vec<PatRead> = [], priv opened_linear: Vec<Vec<VStep>> = [] }
 /// A row's guard: its PatGuard id, and the views of the row's bindings it reads, bound before it
 /// runs (the leaf's own binds wait until it holds).
 pub struct RowGuard { id: u32, views: PatLeaf }
@@ -70,7 +70,7 @@ pub fn pat_leaf(plan: PatRow, bindings: Vec<PatBind>, to: blood.cfg.BlockId, at:
         if p.local is Option.Some { reads.push(PatRead { local: bindings[i].binding.local, place: p }) }
         else { binds.push(PatBindAt { path: p.path, local: bindings[i].binding.local, borrow: p.borrow }) }
     }
-    PatLeaf { to, binds, reads }
+    PatLeaf { to, binds, reads, opened_linear: plan.opened_linear.clone() }
 }
 
 priv fn pat_same_local(a: Option<u32>, b: Option<u32>) -> bool {
@@ -371,7 +371,7 @@ priv fn pat_rows_share_local(rows: Vec<DecisionRow>) -> bool {
     false
 }
 
-/// Whether a non-linear tag switch should bypass `PatCase` register extraction and bind from its
+/// Whether a tag switch should bypass `PatCase` register extraction and bind from its
 /// staged slot via `pat_read` + `v_bind` (matching structs, tuples, and guarded arms). Multiple
 /// projections (or a nested projection like `.A(Wrap { x, .. })`) off one `PatCase` register emit
 /// repeated `ExtractEnumField` ops, so every non-final extraction clones the field because the
@@ -398,6 +398,69 @@ priv fn pat_switch_needs_slot_binds(env: Env, mut s: State, rows: Vec<DecisionRo
         if needed { break }
     }
     needed && !blood.own.enum_ty_has_cells(s.b.g.types, env.sigs, on_ty)
+}
+
+priv fn pat_path_crosses_linear_nominal(env: Env, s: State, path: Vec<VStep>, start: u64, end: u64) -> bool {
+    for k in start..end {
+        if blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, match_step_ty(path[k])) { return true }
+    }
+    false
+}
+
+/// Whether an unguarded consuming (`PatInput.Consume`) tag switch may bind from its staged
+/// `PatternRoot` local instead of a `PatCase` register: the switched place must be a whole,
+/// non-parameter, non-`linear` enum `PatternRoot` slot disjoint from active `cases`, and no arm
+/// may switch on a nested linear enum or test/bind across a nested `linear` nominal below `probe`
+/// (since `BodyDomains.opened_roots` only opens nominal `linear` types at a zero-step local root).
+priv fn pat_consume_can_slot_bind(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    rows: Vec<DecisionRow>,
+    probe: PatTest,
+    cases: Vec<PatCase>,
+    on_ty: blood.TyId,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    if probe.place.local is Option.Some { return false }
+    let plen = probe.place.path.len()
+    let root_local: u32 = if plen == 0 {
+        d.root
+    } else if pat_find_col(d.columns, probe.place.path, true) is .Some(ci) {
+        d.columns[ci].local
+    } else {
+        return false
+    }
+    let rli = root_local.to_u64()
+    if rli < s.b.g.header.param_count.to_u64() || rli >= s.b.g.locals.rows.len() { return false }
+    if !(s.b.g.locals.rows[rli].role is blood.LocalRole.PatternRoot) { return false }
+    if !pat_view_is_enum(env, s.b.g.types, on_ty) || blood.own.ty_is_linear_nominal(s.b.g.types, env.sigs, on_ty) { return false }
+    for c in cases {
+        if pat_same_local(c.place.local, probe.place.local)
+            && (pat_prefix(c.place.path, probe.place.path) || pat_prefix(probe.place.path, c.place.path))
+        {
+            return false
+        }
+    }
+    for row in rows {
+        for t in row.tests {
+            if t.place.local is .None && t.place.path.len() > plen && pat_prefix(probe.place.path, t.place.path) {
+                if pat_path_crosses_linear_nominal(env, s, t.place.path, plen, t.place.path.len()) { return false }
+                if t.op is PatTestOp.Tag && ref_linear(env, mut s, t.place.t, at)? { return false }
+            }
+        }
+        for b in row.leaf.binds {
+            if b.path.len() > plen + 1 && pat_prefix(probe.place.path, b.path)
+                && pat_path_crosses_linear_nominal(env, s, b.path, plen, b.path.len() - 1)
+            {
+                return false
+            }
+        }
+        for p in row.leaf.opened_linear {
+            if p.len() > plen && pat_prefix(probe.place.path, p) { return false }
+        }
+    }
+    true
 }
 
 /// Consumed-column `PatCase`s that lie in a different split tuple column than `probe`:
@@ -453,6 +516,10 @@ priv fn pat_switch(
     let guarded = pat_rows_have_guard(rows)
     let probe_borrow = d.borrow || probe.place.borrow
     let consumes = !probe_borrow && probe.place.input is .Consume
+    let at = site(d.origin)
+    let slot_bind = tagged && !probe_borrow
+        && (!consumes || (!guarded && pat_consume_can_slot_bind(env, mut s, d, rows, probe, cases, probe.place.t, at)?))
+        && pat_switch_needs_slot_binds(env, mut s, rows, probe, probe.place.t, at)?
     // A tag switch with no guard and no borrow reads through the switched values above it, but only
     // when the match consumes its scrutinee: a consumed root is emptied by the outer switch, so a
     // nested switch must read the value the outer one took. A viewed root is never emptied, and
@@ -460,18 +527,31 @@ priv fn pat_switch(
     // loan, held at the value's root): a nested value read through a field of it would not carry
     // that loan, so the element's window would close under the binding taken from it. It reads
     // the root again instead.
-    let stacked = tagged && consumes && !guarded
+    let stacked = tagged && consumes && !guarded && !slot_bind
     let (temp, on_ty): (blood.cfg.TempId, blood.TyId) = if stacked {
         let .Some(pair) = pat_read_temp(env, mut s, d, probe.place, cases)? else { return .None }
         pair
     } else {
         let on = pat_read_place(mut s, d, probe.place)
-        let .Some(t) = v_value(env, mut s, on)? else { return .None }
-        (t, v_ty(s, on))
+        let raw_ty = v_ty(s, on)
+        // Slot-bound arms keep the staged slot live past the switch, so a by-value tag read
+        // cannot take it (failing `not_copyable` on inline-cell payloads, or loading a consumed
+        // linear enum by value). Lend a `view` instead; `ExtractEnumTag` reads through it.
+        if slot_bind && pat_view_is_enum(env, s.b.g.types, raw_ty)
+            && (consumes || pat_view_has_inline_cell(env, s.b.g.types, raw_ty, true))
+        {
+            let vt = ty(mut s, blood.TyNode.View { elem: raw_ty }, at)?
+            v_at(mut s, d.origin.id.to_u32())
+            let .Some(t) = v_lend(env, mut s, on, vt)? else { return .None }
+            (t, vt)
+        } else {
+            let .Some(t) = v_value(env, mut s, on)? else { return .None }
+            (t, raw_ty)
+        }
     }
     let arms: Vec<blood.cfg.Arm> = Vec.with_capacity(g.members.len())
     for m in g.members {
-        let tag = pat_discr(rows[m[0]].tests[0]) ?? fail missing(site(d.origin), blood.Construct.Malformed)
+        let tag = pat_discr(rows[m[0]].tests[0]) ?? fail missing(at, blood.Construct.Malformed)
         arms.push(blood.cfg.Arm { tag, to: s.b.new_block() })
     }
     let fallback: Option<blood.cfg.BlockId> = if g.rest.len() == 0 { .None } else { .Some(s.b.new_block()) }
@@ -481,15 +561,9 @@ priv fn pat_switch(
     // A tag switch that cannot stack reads only its own switched value; a borrow reads none.
     // Consumed cases from disjoint split tuple columns stay live across an unguarded switch.
     let lone = tagged && !stacked
-    let slot_bind = tagged && !probe_borrow && !(probe.place.input is PatInput.Consume)
-        && pat_switch_needs_slot_binds(env, mut s, rows, probe, on_ty, site(d.origin))?
     let disjoint = if probe_borrow || slot_bind || lone { pat_disjoint_consume_cases(cases, probe.place, d.columns, guarded) } else { [] }
-    let arm_cases: Vec<PatCase> = if probe_borrow || slot_bind { disjoint.clone() } else if lone {
-        let next = disjoint.clone()
-        next.push(PatCase { place: probe.place.clone(), whole, stacked })
-        next
-    } else {
-        let next = cases.clone()
+    let arm_cases: Vec<PatCase> = if probe_borrow || slot_bind { disjoint.clone() } else {
+        let next = if lone { disjoint.clone() } else { cases.clone() }
         next.push(PatCase { place: probe.place.clone(), whole, stacked })
         next
     }

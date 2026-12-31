@@ -1,6 +1,7 @@
 namespace blood.query;
 
-// The overlapping-epoch scheduler for cold reconcile waves (`run_frontier` routes them here). A
+// The overlapping-epoch scheduler for cold reconcile waves (`run_frontier` routes them here when
+// `dag_worth_staging` holds). A
 // cold reconcile wave only appends settled answers, so its workers need no round barrier: each
 // packet runs on the newest immutable epoch (`dag.blood`) while Thread 0 admits earlier packets,
 // claims what they freed and publishes the next epoch. Admission is `frontier_ticket` and
@@ -26,7 +27,9 @@ priv const DAG_SIDECAR_MAX_REFILLS: u64 = 3
 priv const DAG_PROGRAMS_MAX: u64 = 64
 
 /// Epochs without any `.Expand` claim dispatched or in flight before shared decoded deriver
-/// programs are retired. Each burst of `.Expand` work re-warms only the programs it reads.
+/// programs are retired. On a later `.Expand` burst, `dag_warm_programs` drains newly settled
+/// `wave.pending_programs` and queued `sched.warm` requests; previously retired programs decode
+/// per lane on the first miss before sharing resumes on a later `.Expand` dispatch.
 priv const DAG_PROGRAMS_IDLE_EPOCHS: u64 = 64
 
 /// How long Thread 0 waits on its packets before it checks that none of them trapped.
@@ -394,6 +397,8 @@ priv fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     {
         dag_admit_wave_image(mut owner, mut wave, mut cache)
     }
+    // Return freed import/staging pages before a fresh cold DAG wave grows its own arenas.
+    if wave.computed.len() == 0 { dag_trim_heap() }
     let sched = DagSched { width, profile: wave.profile }
     let state = DagState.new()
     let read_scope = blood.store_v2.Session.ReadScope.new()
@@ -456,6 +461,7 @@ priv fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     std.sync.Channel.release<u64>(move jobs)
     std.sync.Channel.release<u64>(move done)
     sched.backlog = []
+    sched.lanes = []
     let finished = sched.finished
     let fault = std.mem.replace<Option<QueryFault>>(mut sched.fault, .None)
     if fault is .None { fault = move step_fault }
@@ -470,6 +476,8 @@ priv fn run_frontier_dag<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         dag_front_back(sched, mut state, mut wave)
     }
     DagState.close_par(move state, width)
+    // Return freed EBR and lane pages before const baking, follow-on waves, or downstream passes.
+    dag_trim_heap()
     wave.obs.track_delta = prev_track
     wave.obs.delta_outs.clear()
     wave.obs.delta_ins.clear()
@@ -679,7 +687,8 @@ priv fn dag_turn<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         // Defer full-frontier Tarjan sink pairing until no ordinary claims are ready and at most a
         // quarter of the pool is still busy (always scanning once `in_flight == 0` before any
         // stall), and skip repeat scans when neither `f.loops`, completed packets, nor settled
-        // count advanced since an empty scan.
+        // count advanced since an empty scan. While `in_flight != 0`, `dag_pair` also skips when
+        // `f.loops == f.scanned` to avoid repeat full-frontier scans until the pool drains.
         let done_count = sched.seq - sched.in_flight
         let pair_changed = !sched.pair_tried || f.loops != sched.pair_loops || done_count != sched.pair_done || wave.computed.len() != sched.pair_settled
         let released = if ready == 0 && packets.len() == 0 && sched.in_flight <= sched.width / 4 && (sched.in_flight == 0 || pair_changed) {
@@ -1044,14 +1053,24 @@ priv fn dag_deal(
 /// holds other claims at a long joint solve here, so neither its round nor its ring bound
 /// applies. A sink touching a running packet waits for the next scan or the stall, and is never
 /// released early either. The scan counts as done only when it skipped nothing and released
-/// nothing. `true` when it released a sink, so the caller looks at the frontier again.
+/// nothing. Once `sched.in_flight == 0`, always rescans a non-empty frontier before the caller
+/// falls back to `frontier_stall`, even if `f.loops == f.scanned` from an earlier scan whose
+/// external blocker later settled without bumping `f.loops`; if that idle rescan finds more sinks
+/// than remaining free slots, it returns `false` untouched so `frontier_stall` handles the whole
+/// batch in one scan instead of rescanning `N, N - free, ...` across idle turns. `true` when it
+/// released a sink, so the caller looks at the frontier again.
 priv fn dag_pair(
     mut f: ReadyFrontier, mut sched: DagSched, wave: Wave, free: u64,
     fence: blood_core.PublishFence, mut packets: Vec<DagPacket>,
 ) -> bool fails { QueryFault } {
-    if f.loops == f.scanned { return false }
+    if f.first == f.todo.len() { return false }
+    let idle_rescan = f.loops == f.scanned
+    if idle_rescan && sched.in_flight != 0 { return false }
     let loops = f.loops
     let sinks = frontier_ready_sinks(f, wave)?
+    if idle_rescan && (packets.len() >= free || sinks.len() > free - packets.len()) {
+        return false
+    }
     let released = false
     let skipped = false
     for group in move sinks {
@@ -1097,7 +1116,7 @@ priv fn dag_dispatch(
     let expand_count = dag_expand_count(packets.view_of())
     if sched.share {
         if expand_count != 0 {
-            dag_warm_programs(mut sched, mut state, mut wave, head, true)
+            dag_warm_programs(mut sched, mut state, mut wave, head)
         } else if sched.expand_flight != 0 {
             sched.last_expand_ep = sched.epoch
         } else if dag_programs_idle(sched) {
@@ -1293,13 +1312,13 @@ priv fn dag_promote_front(mut sched: DagSched, mut state: DagState, mut memo: Fr
     let evicted = std.mem.replace(mut sched.evicted, Set.new())
     promote_dag_def_map(mut front.signatures, evicted, mut memo.signatures, SHARED_SIG_LIMIT,
         { hit => hit.verified == ep }) { id, move hit =>
-        dag_sig_stage(mut sched, mut state, false, id, hit.row.row.sig)
-        state.signatures.put(id, dag_pooled_new((hit.read, move hit.row)))
+        let flags = dag_sig_stage(mut sched, mut state, false, id, hit.row.row.sig)
+        state.signatures.put(id, dag_pooled_new((hit.read, move hit.row), flags))
     }
     promote_dag_def_map(mut front.fields, evicted, mut memo.fields, SHARED_FIELDS_LIMIT,
         { hit => hit.verified == ep }) { id, move hit =>
-        dag_sig_stage(mut sched, mut state, true, id, hit.row.sig)
-        state.fields.put(id, dag_pooled_new((hit.read, move hit.row)))
+        let flags = dag_sig_stage(mut sched, mut state, true, id, hit.row.sig)
+        state.fields.put(id, dag_pooled_new((hit.read, move hit.row), flags))
     }
     promote_dag_def_map(mut front.loans, evicted, mut memo.loans, SHARED_LOANS_LIMIT,
         { hit => hit.verified == ep }) { id, move hit =>
@@ -1326,12 +1345,21 @@ priv fn dag_promote_front(mut sched: DagSched, mut state: DagState, mut memo: Fr
 /// Stage a copy of `sig`, the signature of the `signatures` row (or, `is_field`, the `fields`
 /// row) just shared for `id`, for the next `sig_chunks` chunk, while the wave's pool has room.
 /// A row past the room keeps its owned path.
-priv fn dag_sig_stage(mut sched: DagSched, mut state: DagState, is_field: bool, id: blood_core.DefId, sig: blood.Sig) {
-    if sched.sig_pooled >= SHARED_SIG_POOL_LIMIT || sched.sig_chunk_count >= DAG_SIG_POOL_MAX_CHUNKS { return }
+priv fn dag_sig_stage(
+    mut sched: DagSched, mut state: DagState, is_field: bool,
+    id: blood_core.DefId, sig: blood.Sig,
+) -> u8 {
+    if sched.sig_pooled >= SHARED_SIG_POOL_LIMIT
+        || sched.sig_chunk_count >= DAG_SIG_POOL_MAX_CHUNKS
+    {
+        return 0u8
+    }
     let at = state.sig_buf.len().to_u32()
+    let flags = sig_row_flags(sig)
     state.sig_buf.push(sig.clone())
     sched.sig_pooled += 1
     if is_field { state.field_pending.insert(id, at) } else { state.sig_pending.insert(id, at) }
+    flags
 }
 
 /// Whether staged signatures should seal on this `dag_publish`, dropping `sig_buf` when every
@@ -1366,15 +1394,15 @@ priv fn dag_front_seed(mut sched: DagSched, mut state: DagState, mut wave: Wave)
     for e in move signatures.into_entries() {
         let (id, row) = move e
         if sched.front.signatures.insert(id) {
-            dag_sig_stage(mut sched, mut state, false, id, row.1.row.sig)
-            state.signatures.put(id, dag_pooled_new(move row))
+            let flags = dag_sig_stage(mut sched, mut state, false, id, row.1.row.sig)
+            state.signatures.put(id, dag_pooled_new(move row, flags))
         }
     }
     for e in move fields.into_entries() {
         let (id, row) = move e
         if sched.front.fields.insert(id) {
-            dag_sig_stage(mut sched, mut state, true, id, row.1.sig)
-            state.fields.put(id, dag_pooled_new(move row))
+            let flags = dag_sig_stage(mut sched, mut state, true, id, row.1.sig)
+            state.fields.put(id, dag_pooled_new(move row, flags))
         }
     }
     for e in move loans.into_entries() {
@@ -1494,24 +1522,24 @@ priv fn dag_retire_programs(mut sched: DagSched, mut state: DagState) {
     sched.warm.clear()
     for i in 0..sched.lanes.len() { dag_clear_lane_programs(mut sched.lanes[i]) }
     if sched.programs.len() == 0 && sched.by_digest.len() == 0 { return }
-    for id in sched.programs.keys_view() { state.programs.remove(id) }
+    // Reset retires the entire program table and its sealed chunks at `sched.epoch` instead of
+    // leaving tombstoned entries behind across repeated idle/re-warm cycles.
+    if state.programs.reset(sched.epoch) { sched.republish = true }
     for alias in sched.by_digest.values_view() { state.progs.retire(alias.item, sched.epoch) }
     sched.programs.clear()
     sched.by_digest.clear()
 }
 
-/// Decode each deriver program a lane asked for, and on an Expand dispatch each one newly
-/// settled, once into a box every later epoch shares (`horizon_warm_program`), seeded `std.front`
-/// derivers included.
+/// Decode each deriver program a lane asked for and each one newly settled in
+/// `wave.pending_programs`, once into a box every later epoch shares (`horizon_warm_program`),
+/// seeded `std.front` derivers included. Called only on `.Expand` dispatches.
 priv fn dag_warm_programs(
     mut sched: DagSched, mut state: DagState, mut wave: Wave,
-    head: blood_core.SnapshotId, expand: bool,
+    head: blood_core.SnapshotId,
 ) {
     let ids = std.mem.replace<Vec<blood_core.DefId>>(mut sched.warm, [])
-    if expand {
-        for pid in wave.pending_programs { if !ids.contains(pid) { ids.push(pid) } }
-        wave.pending_programs = []
-    }
+    for pid in wave.pending_programs { if !ids.contains(pid) { ids.push(pid) } }
+    wave.pending_programs = []
     if ids.len() == 0 { return }
     for pid in ids {
         if sched.programs.contains(pid) { continue }
@@ -1660,11 +1688,19 @@ priv fn dag_obs_drop(
     true
 }
 
-/// Release every box no running packet's epoch can still see.
+/// Return freed heap pages to the OS once RSS reaches `RELEASE_TRIM_MIN_RSS`, matching
+/// `QuerySession.release_for_emit` and `compiler/drive/lint/run.blood`.
+priv fn dag_trim_heap() {
+    if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+}
+
+/// Release every box no running packet's epoch can still see, trimming freed heap pages when
+/// decoded deriver programs were actually released above `RELEASE_TRIM_MIN_RSS`.
 priv fn dag_reclaim(sched: DagSched, mut state: DagState) {
     let oldest = sched.epoch
     let eps = sched.ep_live.keys_view()
     for i in 0..eps.len() { if eps[i] < oldest { oldest = eps[i] } }
+    let progs_before = state.progs.raws.len()
     state.computed.reclaim(oldest)
     state.digests.reclaim(oldest)
     state.admitted.reclaim(oldest)
@@ -1681,6 +1717,8 @@ priv fn dag_reclaim(sched: DagSched, mut state: DagState) {
     state.obs_ins.reclaim(oldest)
     state.obs_buckets.reclaim(oldest)
     state.views.reclaim(oldest)
+    // Check the count first so ordinary epochs skip reading process RSS.
+    if state.progs.raws.len() < progs_before { dag_trim_heap() }
 }
 
 /// Lend the owner's image to the pool, if it is home, with the front rows pooled while it was.
