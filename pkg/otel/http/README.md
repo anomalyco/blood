@@ -118,7 +118,7 @@ keeping `dropped()`, `failed()`, and `last_error()` readable.
 completed sampled spans while forwarding every operation downstream. Unsampled spans (W3C sampled
 flag clear) stay tracked for child-span and log correlation and are skipped at enqueue without
 incrementing `Queue.dropped()`, matching `otel.BatchProcessor.on_end`. Spans are encoded with core
-`otel`'s Protobuf or JSON trace codec (mapping `std.Log.span_at`'s remote-parent flag to `parent_locality`);
+`otel`'s Protobuf or JSON trace codec (mapping `std.Log.span`'s `parent` remote flag to `parent_locality` and `kind` to `otel.SpanKind`);
 log events are encoded with core `otel.encode_export_logs_request` (and responses decoded with
 `otel.decode_export_logs_response`). Collector `partial_success`
 `error_message` text is discarded so redacted headers cannot be echoed into `Queue.last_error()`.
@@ -158,5 +158,5 @@ Replace `tls.Disabled` with a TLS backend such as `tls.Unaudited` (unaudited) wh
 HTTPS; callers must declare a direct `tls` dependency to name `tls.Disabled` or `tls.Unaudited`.
 
 Active spans are tracked per job (`std.tasks.job_id()`, falling back to `std.perf.thread_id()`
-only when `job_id()` returns `0`); spans crossing `fork` need an explicit `std.Log.span_at`
-parent.
+only when `job_id()` returns `0`); spans crossing `fork` need an explicit `std.Log.span`
+`parent:` option.
