@@ -20,6 +20,50 @@ priv layer Fs.BstOpenEio(target: str): std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv struct BstDictReadProbe {
+    priv target: str
+    priv target_ino: u64
+    priv target_len: u64
+    priv dict_off: u64
+    priv dict_end: u64
+    priv fail_open_at: Option<u64> = .None
+    priv opens: u64 = 0u64
+    priv dict_reads: u64 = 0u64
+}
+
+priv layer Fs.BstDictReadProbe(
+    move probe: std.sync.Shared<std.sync.Mutex<BstDictReadProbe>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fail_now = std.sync.Shared.with_mutex(probe) { st =>
+            if path == st.target {
+                st.opens += 1u64
+                st.fail_open_at == .Some(st.opens)
+            } else {
+                false
+            }
+        }
+        if fail_now { fail std.sys.io_of(std.os.EIO, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if got > 0u64 {
+            if (try std.sys.Fs.stat_fd(fd)) is .Ok(fst) {
+                std.sync.Shared.with_mutex(probe) { st =>
+                    if fst.inode == st.target_ino && fst.len == st.target_len &&
+                        at < st.dict_end && at + got > st.dict_off
+                    {
+                        st.dict_reads += 1u64
+                    }
+                }
+            }
+        }
+        got
+    }
+    ..
+}
+
 @derive(Copy, Eq)
 priv enum BstQuotes { None, Two }
 
@@ -56,6 +100,19 @@ priv fn bst_unit(seed: u64, body_len: u64, quotes: BstQuotes) -> FinalUnit {
             refs: move rrefs,
         },
     }
+}
+
+priv fn bst_shared_ref_bucket(shared: [blood.Hash], seed_base: u64, cnt: u64) -> (Vec<FinalUnit>, Vec<u64>) {
+    let us: Vec<FinalUnit> = Vec.with_capacity(cnt)
+    let ix: Vec<u64> = Vec.with_capacity(cnt)
+    for i in 0..cnt {
+        let u = bst_unit(seed_base + i, 64u64, .None)
+        u.unit.refs = [.Some(shared[i % shared.len()]), .Some(shared[(i + 1u64) % shared.len()])]
+        u.unit.unit.refs = [.Here, .Here]
+        us.push(move u)
+        ix.push(i)
+    }
+    (move us, move ix)
 }
 
 priv fn bst_bref(digest: blood_core.ContentDigest, hdr_len: u32, file_len: u32, count: u32) -> CloseBucketRef {
@@ -461,6 +518,88 @@ test "body_store: closed_with_link_lazy keeps clean buckets lazy, skips closed_f
             assert (try rw_prog.materialize_units([first_lazy])) is .Err(BodyFault.Damaged)
             assert rw_prog.units[first_lazy].is_lazy()
             assert (try std.sys.Fs.lstat(mpath)).is_err()
+
+            // Mixed unchanged/replaced-bucket invalidation: bucket 0 holds 16 ref-bearing units
+            // sharing a `.RefDict`, bucket 1 is concurrently replaced and unlinked, and bucket 2
+            // stays intact. `load_verified` must skip superseded bucket 1, keep the newer manifest,
+            // and read bucket 0's `.RefDict` once in the batched `.ProbeRefs` check (3 total:
+            // initial load + `close_file_matches_bucket` + 1 batched probe, not 1 per unit).
+            let mkey = "kmix"
+            let mmpath = close_manifest_path("/cache", mkey)
+            let mshared: Vec<blood.Hash> = [
+                blood.digest("bst.mix", std.bytes.of_str("m$i")) for i in 0..16u64
+            ]
+            let (ua, ixa) = bst_shared_ref_bucket(mshared.view_of(), 9000u64, 16u64)
+            let (ub, ixb) = bst_shared_ref_bucket(mshared.view_of(), 9100u64, 2u64)
+            let (uc, ixc) = bst_shared_ref_bucket(mshared.view_of(), 9200u64, 2u64)
+            let (fa, da, hla) = close_encode_bucket(ua.view_of(), ixa.view_of()) ?? fail NotFound {}
+            let (fb, db, hlb) = close_encode_bucket(ub.view_of(), ixb.view_of()) ?? fail NotFound {}
+            let (fc, dc, hlc) = close_encode_bucket(uc.view_of(), ixc.view_of()) ?? fail NotFound {}
+            let bra = bst_bref(da, hla, fa.len().to_u32(), 16u32)
+            let brb = bst_bref(db, hlb, fb.len().to_u32(), 2u32)
+            let brc = bst_bref(dc, hlc, fc.len().to_u32(), 2u32)
+            let pa = close_bucket_path("/cache", mkey, 0u64, da)
+            let pc = close_bucket_path("/cache", mkey, 2u64, dc)
+            std.sys.Fs.write_atomic(pa, fa.view_of())?
+            std.sys.Fs.write_atomic(pc, fc.view_of())?
+            // Bucket 1 is intentionally absent on disk (unlinked by a concurrent writer).
+            let mdsc = std.compress.zstd.DecompressScratch.new()
+            let mplain: Vec<u8> = []
+            let (_, ha) = close_decode_bucket_header_with(fa.view_of()[0..hla.to_u64()], da, hla, fa.len().to_u32(), 16u32, mut mdsc, mut mplain) ?? fail NotFound {}
+            let (_, hb) = close_decode_bucket_header_with(fb.view_of()[0..hlb.to_u64()], db, hlb, fb.len().to_u32(), 2u32, mut mdsc, mut mplain) ?? fail NotFound {}
+            let (_, hc) = close_decode_bucket_header_with(fc.view_of()[0..hlc.to_u64()], dc, hlc, fc.len().to_u32(), 2u32, mut mdsc, mut mplain) ?? fail NotFound {}
+            let .Some(dca) = ha.ref_dict else { fail NotFound {} }
+            let doff_a = fa.len() - dca.raw_len.to_u64()
+            let sta = std.sys.Fs.stat(pa)?
+            let mbkts: Vec<CloseBucketRef> = [close_empty_bucket_ref() for _ in 0..CLOSE_BUCKETS]
+            mbkts[0] = bra.clone()
+            mbkts[1] = CloseBucketRef { digest: blood_core.digest("bst.mix.new", b"b"), ..brb.clone() }
+            mbkts[2] = brc.clone()
+            let mm = CloseManifest { buckets: move mbkts, total_units: 20u64, ..m2.clone() }
+            assert close_write_manifest_atomic(mmpath, mm)
+            let ms = close_body_store_new(.Some(("/cache", mkey.clone())))
+            close_body_store_insert(mut ms, "/cache", mkey, 0u64, bra, ha.chunks.view_of(), ha.ref_dict)
+            close_body_store_insert(mut ms, "/cache", mkey, 1u64, brb, hb.chunks.view_of(), hb.ref_dict)
+            close_body_store_insert(mut ms, "/cache", mkey, 2u64, brc, hc.chunks.view_of(), hc.ref_dict)
+            let mreq: Vec<LazyUnitBody> = []
+            for h in ha.heads {
+                mreq.push(LazyUnitBody { handle: close_lazy_ref_of(0u8, h), refs_digest: h.refs_digest, quote_refs: [] })
+            }
+            mreq.push(LazyUnitBody { handle: close_lazy_ref_of(1u8, hb.heads[0]), refs_digest: hb.heads[0].refs_digest, quote_refs: [] })
+            mreq.push(LazyUnitBody { handle: close_lazy_ref_of(2u8, hc.heads[0]), refs_digest: hc.heads[0].refs_digest, quote_refs: [] })
+            let pr0 = std.sync.Shared.new_mutex(BstDictReadProbe {
+                target: pa.clone(), target_ino: sta.inode, target_len: sta.len,
+                dict_off: doff_a, dict_end: fa.len(),
+            })
+            defer std.sync.Shared.release_mutex(move pr0)
+            let lp0 = pr0.share()
+            let r_mix = provide { Fs.BstDictReadProbe(move lp0) } { try ms.load_verified(mreq.view_of()) }
+            assert r_mix is .Err(BodyFault.Missing)
+            assert (try std.sys.Fs.lstat(mmpath)).is_ok()
+            let (opens0, dreads0) = std.sync.Shared.with_mutex(pr0) { st => (st.opens, st.dict_reads) }
+            assert opens0 == 3u64 && dreads0 == 3u64
+
+            // A `.Storage` fault on bucket 0's batched probe (open #3) alone does not evict,
+            // and does not mask a `.Damaged` item in matching bucket 2.
+            let pr1 = std.sync.Shared.new_mutex(BstDictReadProbe {
+                target: pa.clone(), target_ino: sta.inode, target_len: sta.len,
+                dict_off: doff_a, dict_end: fa.len(), fail_open_at: .Some(3u64),
+            })
+            defer std.sync.Shared.release_mutex(move pr1)
+            let lp1 = pr1.share()
+            assert (provide { Fs.BstDictReadProbe(move lp1) } { try ms.load_verified(mreq.view_of()) }) is .Err(BodyFault.Missing)
+            assert (try std.sys.Fs.lstat(mmpath)).is_ok()
+            let mreq_bad = mreq.clone()
+            let last_i = mreq_bad.len() - 1u64
+            mreq_bad[last_i].refs_digest = blood.digest("bst.mix.bad", b"c")
+            let pr2 = std.sync.Shared.new_mutex(BstDictReadProbe {
+                target: pa.clone(), target_ino: sta.inode, target_len: sta.len,
+                dict_off: doff_a, dict_end: fa.len(), fail_open_at: .Some(3u64),
+            })
+            defer std.sync.Shared.release_mutex(move pr2)
+            let lp2 = pr2.share()
+            assert (provide { Fs.BstDictReadProbe(move lp2) } { try ms.load_verified(mreq_bad.view_of()) }) is .Err(BodyFault.Missing)
+            assert (try std.sys.Fs.lstat(mmpath)).is_err()
         }
     }
 }
@@ -655,8 +794,16 @@ test "body_store: v16 RefDict dedup, reuse invalidation, corruption checks, and 
         bind.Pack.pack(2u64, mut oob_raw.items)
         let oob_r = query_reader_within(oob_raw.view_of(), QUERY_UNPACK_LIMIT)?
         assert (try close_unpack_dict_refs(oob_raw.view_of(), mut oob_r, b"", 1u64)).is_err()
-        let len_r = query_reader_within(oob_raw.view_of(), QUERY_UNPACK_LIMIT)?
-        assert (try close_unpack_dict_refs(oob_raw.view_of(), mut len_r, b"", 0u64)).is_err()
+        // Isolate count != want_len using a valid single-.None payload.
+        let one_none: Vec<u8> = []
+        bind.Pack.pack(1u64, mut one_none.items)
+        bind.Pack.pack(0u64, mut one_none.items)
+        let ok_r = query_reader_within(one_none.view_of(), QUERY_UNPACK_LIMIT)?
+        assert close_unpack_dict_refs(one_none.view_of(), mut ok_r, b"", 1u64)? == [Option<blood.Hash>.None]
+        for bad_want in [0u64, 2u64] {
+            let len_r = query_reader_within(one_none.view_of(), QUERY_UNPACK_LIMIT)?
+            assert (try close_unpack_dict_refs(one_none.view_of(), mut len_r, b"", bad_want)).is_err()
+        }
 
         // 5. Parallel close_load_many (>= CLOSE_PAR_BUCKETS_MIN buckets, >= CLOSE_PAR_UNITS_MIN items,
         //    with duplicates and out-of-order requests) matches serial (max_workers = 1) identically,
