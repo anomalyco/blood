@@ -31,6 +31,7 @@ priv struct ReactorWire {
     priv rx: std.bytes.Bytes,
     priv tx: std.bytes.Bytes,
     priv tx_at: u64,
+    priv tx_failed: bool,
 }
 
 priv fn reactor_wire_new(move fd: std.os.Fd) -> ReactorWire {
@@ -39,6 +40,7 @@ priv fn reactor_wire_new(move fd: std.os.Fd) -> ReactorWire {
         rx: std.bytes.Bytes.new(),
         tx: std.bytes.Bytes.new(),
         tx_at: 0u64,
+        tx_failed: false,
     }
 }
 
@@ -81,6 +83,12 @@ priv enum ReactorRxMode {
     Buffered,
     Lent,
     InPlace,
+}
+
+@derive(Copy)
+priv enum ReactorTxDrain {
+    Drain,
+    Skip,
 }
 
 /// Prepares `w.rx` for one socket-reading turn. An empty `w.rx` borrows `scratch` for
@@ -161,12 +169,13 @@ priv fn reactor_wire_clear(mut w: ReactorWire) {
     w.rx.zeroize()
     reactor_bytes_release(mut w.tx)
     w.tx_at = 0u64
+    w.tx_failed = true
 }
 
-priv fn ReactorWire.wants_write(w: ReactorWire) -> bool { w.tx_at < w.tx.len() }
+priv fn ReactorWire.wants_write(w: ReactorWire) -> bool { !w.tx_failed && w.tx_at < w.tx.len() }
 
 priv fn ReactorWire.pending_write(w: ReactorWire) -> u64 {
-    if w.tx_at < w.tx.len() { w.tx.len() - w.tx_at } else { 0u64 }
+    if !w.tx_failed && w.tx_at < w.tx.len() { w.tx.len() - w.tx_at } else { 0u64 }
 }
 
 priv fn ReactorWire.needs_recv(w: ReactorWire) -> bool {
@@ -179,6 +188,9 @@ priv fn ReactorWire.needs_recv(w: ReactorWire) -> bool {
 }
 
 priv fn ReactorWire.drain(mut w: ReactorWire) -> Result<bool, tls.Error> needs { std.sys.Net } {
+    if w.tx_failed {
+        return Result.Err(tls.Error.Io { fault: std.sys.io(.BrokenPipe, "tls write side failed") })
+    }
     while w.tx_at < w.tx.len() {
         try {
             let n: u64 = std.sys.Net.send_from(w.fd, w.tx, w.tx_at)?
@@ -239,7 +251,7 @@ priv fn reactor_wire_recv_more(
 }
 
 priv fn ReactorWire.close(move w: ReactorWire) needs { std.sys.Net } {
-    let ReactorWire { fd, rx, tx, tx_at: _ } = move w
+    let ReactorWire { fd, rx, tx, tx_at: _, tx_failed: _ } = move w
     rx.zeroize()
     tx.zeroize()
     std.sys.Net.close_quiet(move fd)
@@ -264,7 +276,7 @@ pub fn ReactorTlsHandshake.open(
     now: std.time.Timestamp,
 ) -> ReactorTlsHandshake needs { std.sys.Net, tls.Tls } fails { tls.Error } {
     let res: Result<tls.Conn, tls.Error> = try tls.Tls.open_client(
-        server_name, roots, alpn, [], seed, now,
+        server_name, roots, alpn, [], [], seed, now,
     )
     match move res {
         .Ok(handle) => ReactorTlsHandshake { handle, wire: reactor_wire_new(move fd) },
@@ -418,12 +430,21 @@ priv fn reactor_tls_fail_stream(mut s: ReactorTlsStream) {
     reactor_wire_clear(mut s.wire)
 }
 
+/// Marks the write side dead after a socket send I/O error and wipes `tx`, while leaving `rx`
+/// readable for a `ReactorTxDrain.Skip` early-response probe. `is_alive()` and `wants_write()`
+/// both become `false` so the stream can never be written again or re-pooled; `close()` wipes `rx`.
+priv fn reactor_tls_fail_tx(mut s: ReactorTlsStream) {
+    s.wire.tx_failed = true
+    reactor_bytes_release(mut s.wire.tx)
+    s.wire.tx_at = 0u64
+}
+
 pub fn ReactorTlsStream.borrow_fd(s: ReactorTlsStream) -> std.os.BorrowedFd from { s } { s.wire.fd.borrow() }
 pub fn ReactorTlsStream.wants_write(s: ReactorTlsStream) -> bool { s.wire.wants_write() }
 pub fn ReactorTlsStream.pending_write(s: ReactorTlsStream) -> u64 { s.wire.pending_write() }
 pub fn ReactorTlsStream.buffered_read(s: ReactorTlsStream) -> u64 { s.wire.rx.len() }
 pub fn ReactorTlsStream.needs_recv(s: ReactorTlsStream) -> bool { s.wire.needs_recv() }
-pub fn ReactorTlsStream.is_alive(s: ReactorTlsStream) -> bool { s.alive }
+pub fn ReactorTlsStream.is_alive(s: ReactorTlsStream) -> bool { s.alive && !s.wire.tx_failed }
 pub fn ReactorTlsStream.peer_closed(s: ReactorTlsStream) -> bool { s.peer_closed }
 pub fn ReactorTlsStream.alpn(s: ReactorTlsStream) -> Option<str> { s.alpn.clone() }
 
@@ -436,15 +457,21 @@ priv fn reactor_tls_read_inner(
     mut plain: std.bytes.Bytes,
     mut scratch: std.bytes.Bytes,
     mode: ReactorRxMode,
+    tx_drain: ReactorTxDrain,
 ) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
     let allow_socket: bool = !(mode is ReactorRxMode.Buffered)
+    let drain_tx: bool = allow_socket && tx_drain is ReactorTxDrain.Drain
     if !s.alive {
         return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } })
+    }
+    if s.wire.tx_failed && tx_drain is ReactorTxDrain.Drain {
+        reactor_tls_fail_stream(mut s)
+        return (s, tls.io.Flow.Failed { error: tls.Error.Io { fault: std.sys.io(.BrokenPipe, "tls write side failed") } })
     }
     if s.peer_closed {
         return (s, tls.io.Flow.Ended)
     }
-    if allow_socket && s.wire.wants_write() {
+    if drain_tx && s.wire.wants_write() {
         if s.wire.drain() is .Err(error) {
             reactor_tls_fail_stream(mut s)
             return (s, tls.io.Flow.Failed { error: error.clone() })
@@ -467,13 +494,16 @@ priv fn reactor_tls_read_inner(
             let res: Result<tls.Opened, tls.Error> = reactor_tls_open_wire(s.handle, mut s.wire, mut plain)
             match move res {
                 .Err(err) => {
-                    if allow_socket { let _ = s.wire.drain() }
+                    if drain_tx { let _ = s.wire.drain() }
                     reactor_tls_fail_stream(mut s)
                     return (s, tls.io.Flow.Failed { error: err.clone() })
                 },
                 .Ok(opened) => {
                     let queued_tx: bool = s.wire.tx.len() > before_tx
-                    if allow_socket && s.wire.wants_write() {
+                    if s.wire.tx_failed && s.wire.tx.len() > 0u64 {
+                        reactor_bytes_release(mut s.wire.tx)
+                        s.wire.tx_at = 0u64
+                    } else if drain_tx && s.wire.wants_write() {
                         if s.wire.drain() is .Err(error) {
                             reactor_tls_fail_stream(mut s)
                             return (s, tls.io.Flow.Failed { error: error.clone() })
@@ -555,25 +585,42 @@ priv fn reactor_tls_read_inner(
     }
 }
 
-pub fn ReactorTlsStream.read(
+priv fn reactor_tls_read_with_drain(
     move s: ReactorTlsStream,
     mut plain: std.bytes.Bytes,
     mut scratch: std.bytes.Bytes,
+    tx_drain: ReactorTxDrain,
 ) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
     let mode: ReactorRxMode = reactor_wire_begin_rx(mut s.wire, mut scratch)
-    let (next, flow) = reactor_tls_read_inner(move s, mut plain, mut scratch, mode)
+    let (next, flow) = reactor_tls_read_inner(move s, mut plain, mut scratch, mode, tx_drain)
     if flow is tls.io.Flow.Failed { .. } { scratch.zeroize() }
     reactor_wire_end_rx(mut next.wire, mut scratch, mode)
     reactor_wire_release_idle_tx(mut next.wire)
     (next, flow)
 }
 
-pub fn ReactorTlsStream.read_buffered(move s: ReactorTlsStream, mut plain: std.bytes.Bytes) -> (ReactorTlsStream, tls.io.Flow)
-    needs { std.sys.Net, tls.Tls } {
+priv fn reactor_tls_read_buffered_with_drain(
+    move s: ReactorTlsStream,
+    mut plain: std.bytes.Bytes,
+    tx_drain: ReactorTxDrain,
+) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
     let unused: std.bytes.Bytes = std.bytes.Bytes.new()
-    let (next, flow) = reactor_tls_read_inner(move s, mut plain, mut unused, ReactorRxMode.Buffered)
+    let (next, flow) = reactor_tls_read_inner(move s, mut plain, mut unused, ReactorRxMode.Buffered, tx_drain)
     reactor_wire_compact_rx(mut next.wire)
     (next, flow)
+}
+
+pub fn ReactorTlsStream.read(
+    move s: ReactorTlsStream,
+    mut plain: std.bytes.Bytes,
+    mut scratch: std.bytes.Bytes,
+) -> (ReactorTlsStream, tls.io.Flow) needs { std.sys.Net, tls.Tls } {
+    reactor_tls_read_with_drain(move s, mut plain, mut scratch, ReactorTxDrain.Drain)
+}
+
+pub fn ReactorTlsStream.read_buffered(move s: ReactorTlsStream, mut plain: std.bytes.Bytes) -> (ReactorTlsStream, tls.io.Flow)
+    needs { std.sys.Net, tls.Tls } {
+    reactor_tls_read_buffered_with_drain(move s, mut plain, ReactorTxDrain.Drain)
 }
 
 pub fn ReactorTlsStream.write(move s: ReactorTlsStream, data: [u8]) -> (ReactorTlsStream, tls.io.Flow)
@@ -583,7 +630,7 @@ pub fn ReactorTlsStream.write(move s: ReactorTlsStream, data: [u8]) -> (ReactorT
 
 pub fn ReactorTlsStream.write_pair(move s: ReactorTlsStream, head: [u8], body: [u8]) -> (ReactorTlsStream, tls.io.Flow)
     needs { std.sys.Net, tls.Tls } {
-    if !s.alive {
+    if !s.alive || s.wire.tx_failed {
         return (s, tls.io.Flow.Failed { error: tls.Error.Protocol { rule: tls.Rule.SeqOverflow, at: tls.Phase.Connected } })
     }
     if s.wire.wants_write() {
@@ -591,7 +638,7 @@ pub fn ReactorTlsStream.write_pair(move s: ReactorTlsStream, head: [u8], body: [
             .Ok(true) => (),
             .Ok(false) => return (s, tls.io.Flow.Blocked),
             .Err(error) => {
-                reactor_tls_fail_stream(mut s)
+                reactor_tls_fail_tx(mut s)
                 return (s, tls.io.Flow.Failed { error: error.clone() })
             },
         }
@@ -608,7 +655,7 @@ pub fn ReactorTlsStream.write_pair(move s: ReactorTlsStream, head: [u8], body: [
         return (s, tls.io.Flow.Failed { error: err.clone() })
     }
     if s.wire.drain() is .Err(error) {
-        reactor_tls_fail_stream(mut s)
+        reactor_tls_fail_tx(mut s)
         return (s, tls.io.Flow.Failed { error: error.clone() })
     }
     (s, tls.io.Flow.Moved { n: total })
@@ -619,7 +666,7 @@ pub fn ReactorTlsStream.flush(mut s: ReactorTlsStream) -> tls.io.Flush needs { s
         .Ok(true) => tls.io.Flush.Done,
         .Ok(false) => tls.io.Flush.Pending,
         .Err(error) => {
-            reactor_tls_fail_stream(mut s)
+            reactor_tls_fail_tx(mut s)
             tls.io.Flush.Failed { error: error.clone() }
         },
     }
@@ -667,7 +714,7 @@ pub fn ReactorTlsClosing.finish(move c: ReactorTlsClosing) -> ReactorTlsShutdown
 
 pub fn ReactorTlsStream.shutdown_write(move s: ReactorTlsStream) -> ReactorTlsShutdown needs { std.sys.Net, tls.Tls } {
     let ReactorTlsStream { handle, wire, alpn: _, alive, peer_closed: _ } = move s
-    let queued: bool = if alive {
+    let queued: bool = if alive && !wire.tx_failed {
         let tx_vec = std.mem.replace<std.bytes.Bytes>(mut wire.tx, std.bytes.Bytes.new()).into_vec()
         let ok = tls.Tls.close_notify(move handle, mut tx_vec)
         wire.tx = std.bytes.Bytes.from_vec(move tx_vec)

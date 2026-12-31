@@ -696,9 +696,8 @@ priv struct LintBatchDone {
     priv shared_core_target: Option<blood_core.DefId> = .None
 }
 
-/// One batched stream-lint slot spanning fetch, wave 1 decode, wave 2 lint, and ordered merge.
+/// One batched stream-lint slot spanning fetch, wave 1 decode, and ordered env/callee setup.
 priv struct LintK2Slot {
-    priv entry_idx: u64
     priv id: blood_core.DefId
     priv name: blood_core.DefName
     priv raw_form: Option<Vec<u8>>
@@ -713,22 +712,52 @@ priv struct LintK2Slot {
     priv w2: Option<LintWave2Input>
     priv err: Option<blood.query.QueryFault>
     priv skip: bool
-    priv run_serial: bool
     priv need_env: bool
     priv skip_lint: bool
     priv slins: Vec<Option<blood.ingest.Lineage>>
     priv shashes: Vec<blood.Hash>
-    priv done: Option<LintBatchDone>
 }
 
-/// One active Wave 2 lint job, compacted so pool chunks cover only real work.
+/// Assembled Wave 2 subject awaiting intrinsic lint (immediately on the worker, or after the main
+/// thread attaches same-file assertion-helper summaries for a `test` without a direct check).
+priv struct LintPendingSubject {
+    priv id: blood_core.DefId
+    priv name: blood_core.DefName
+    priv path: str
+    priv key: str
+    priv full: str
+    priv vis: blood.lint.Visibility
+    priv wired: blood.lint.Wiring
+    priv subject: blood.lint.LintSubject
+    priv ctx: Option<blood.diag.StoreSpanContext>
+    priv fallback_slots: Vec<str>
+    priv test_body: Option<std.meta.Expr> = .None
+}
+
+/// Outcome of one Wave 2 job before ordered merge. A `NeedTestCallees` payload's `subject.env`
+/// may borrow `LintContractCache.sigs`, so it must be finished or dropped before the next insert.
+priv enum LintWave2Out {
+    Empty
+    Done(LintBatchDone)
+    NeedTestCallees(LintPendingSubject)
+}
+
+/// One active Wave 2 lint job, compacted in ascending candidate order so pool chunks cover only
+/// real work and results merge in order without copying back through `LintK2Slot`.
 priv struct LintWave2Job {
-    priv slot_idx: u64
     priv w2: Option<LintWave2Input>
     priv slins: Vec<Option<blood.ingest.Lineage>>
     priv shashes: Vec<blood.Hash>
     priv callees: Vec<blood.lint.LintCalleeSummary> = []
-    priv done: Option<LintBatchDone>
+    priv out: LintWave2Out = .Empty
+}
+
+/// Caller metadata for [[lint_attach_wrap_callees]].
+priv struct LintWrapCaller {
+    priv id: blood_core.DefId
+    priv path: str
+    priv mounted_std: bool
+    priv self_facts: blood.lint.LintCalleeFacts
 }
 
 /// Decode one member slot on a worker: same trust, hydrate, contract, and core rules as
@@ -766,11 +795,6 @@ priv fn lint_k2_batch_wave1(
         blood.drive_core.Corrupt { .. } => { slot.err = Option.Some(blood.query.QueryFault.Invalid); return }
     }
     let derived = match draft.def.kind { blood.DefKind.Impl { derive_site, .. } => derive_site is Option.Some, _ => false }
-    let is_wrap = match draft.def.kind {
-        blood.DefKind.Fn { func } => func.overflow is std.meta.OverflowMode.Wrap
-        _ => false
-    }
-    let is_test_def = match draft.def.kind { blood.DefKind.Test { .. } => true, _ => false }
     match con_err {
         Option.Some(fault) => { slot.err = Option.Some(fault); return }
         Option.None => ()
@@ -786,10 +810,8 @@ priv fn lint_k2_batch_wave1(
                 }
                 match decoded {
                     Result.Ok(row) => {
-                        if !(is_wrap || is_test_def) {
-                            slot.is_header = row.sig.node is blood.SigNode.Struct | blood.SigNode.Enum
-                            slot.def_hash = row.def_hash
-                        }
+                        slot.is_header = row.sig.node is blood.SigNode.Struct | blood.SigNode.Enum
+                        slot.def_hash = row.def_hash
                         slot.decoded_contract = Option.Some(row)
                     }
                     Result.Err(fault) => { slot.err = Option.Some(fault); return }
@@ -801,10 +823,6 @@ priv fn lint_k2_batch_wave1(
     match core_err {
         Option.Some(fault) => { slot.err = Option.Some(fault); return }
         Option.None => ()
-    }
-    if is_wrap || is_test_def {
-        slot.run_serial = true
-        return
     }
     if derived {
         slot.skip_lint = true
@@ -852,7 +870,8 @@ priv fn lint_k2_batch_wave1(
 }
 
 /// Collects `DefId`s of public `std.text` ASCII byte helpers (`is_ascii_*`, `ascii_lower`,
-/// `ascii_upper`) declared in a trusted `PackageTrust.Std` `std` package so
+/// `ascii_upper`) and `std.enc` ASCII hex-digit helpers (`hex_digit_in`, `hex_digit_lower`,
+/// `hex_digit_upper`) declared in a trusted `PackageTrust.Std` `std` package so
 /// `unsafe_text_push_byte` never trusts a private or user-package binding sharing the same name.
 priv fn lint_trusted_std_ascii_fns(
     mut cs: blood.query.QuerySession,
@@ -860,7 +879,9 @@ priv fn lint_trusted_std_ascii_fns(
 ) -> Set<blood_core.DefId> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let trusted = Set.new<blood_core.DefId>()
     for e in entries {
-        if e.name.pkg != "std" || !e.name.label.contains("ascii_") { continue }
+        if e.name.pkg != "std" { continue }
+        // Coarse superset of `blood.lint.is_std_ascii_fn_name` to skip `declared_join` allocs.
+        if !e.name.label.contains("ascii_") && !e.name.label.contains("hex_digit_") { continue }
         let full = blood.declared_join(e.name.ns, e.name.label)
         if !blood.lint.is_std_ascii_fn_name(full) { continue }
         if cs.member_at(e.id)? is .Some(mi)
@@ -1024,7 +1045,7 @@ priv fn lint_env_same_pkg_pub_rows(
 /// `lint_intrinsic_with_domains`, writing a finished done record without touching report state.
 priv fn lint_k2_batch_wave2(
     mut job: LintWave2Job,
-    contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>>,
+    contracts: LintContractCache,
     sites: ImportSites,
     entries: [blood_core.DefEntry],
     entry_at: Map<blood_core.DefId, u64>,
@@ -1046,9 +1067,9 @@ priv fn lint_k2_batch_wave2(
     job.callees = []
     let LintWave2Input { id, name, key, full, path, vis, trust, def, open, checked, targets, def_hash } = move w2
     let sig: Option<blood.Sig> = Option.None
-    if contracts.get_view(id) is Option.Some(opt) {
+    if contracts.rows.get_view(id) is Option.Some(opt) {
         if opt is Option.Some(r) {
-            sig = Option.Some(r.sig.clone())
+            sig = Option.Some(contracts.sigs[r.sig_idx].clone())
         }
     }
     let header = match sig { Option.Some(s) => s.node is blood.SigNode.Struct | blood.SigNode.Enum, Option.None => false }
@@ -1096,6 +1117,30 @@ priv fn lint_k2_batch_wave2(
         env_priv_read_rows,
         env_same_pkg_pub_rows,
     }
+    let need_test_body: Option<std.meta.Expr> = if subject.path != "" {
+        match subject.def.kind {
+            blood.DefKind.Test { body, .. } if blood.lint.test_needs_callee_checks(subject, body, cfg) => .Some(body)
+            _ => .None
+        }
+    } else { .None }
+    let pending = LintPendingSubject {
+        id, name, path, key, full, vis, wired, subject, ctx, fallback_slots, test_body: need_test_body,
+    }
+    if need_test_body is .Some {
+        job.out = .NeedTestCallees(move pending)
+        return
+    }
+    job.out = .Done(lint_finish_wave2_subject(move pending, entries, entry_at, cfg))
+}
+
+/// Run intrinsic lint and finalize the span context for an assembled [[LintPendingSubject]].
+priv fn lint_finish_wave2_subject(
+    move pending: LintPendingSubject,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    cfg: blood.lint.LintConfig,
+) -> LintBatchDone {
+    let LintPendingSubject { id, name, path, key, full, vis, wired, subject, ctx, fallback_slots, .. } = move pending
     let (rcpt, domains) = blood.lint.lint_intrinsic_with_domains(subject, cfg, fallback_slots.view_of())
     let shared_core_target = lint_resolve_shared_core_target(subject, entries, entry_at, name, cfg)
     let may_emit_unwired = wired is blood.lint.Wiring.TestOnly && !blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport)
@@ -1105,9 +1150,50 @@ priv fn lint_k2_batch_wave2(
             _ => Option.None,
         }
     } else { Option.None }
-    job.done = Option.Some(LintBatchDone {
+    LintBatchDone {
         id, name, path, key, full, vis, wired, rcpt, ctx_opt, domains, shared_core_target,
-    })
+    }
+}
+
+/// Attach same-file `@inline` checked-arithmetic callee summaries for an `@overflow(wrap)` caller,
+/// shared by the serial path and the batched pre-Wave-2 pass. `caller.self_facts` avoids building
+/// an env for self-recursion because a wrapping function is never eligible for `checked_arith`.
+priv fn lint_attach_wrap_callees(
+    mut callees: Vec<blood.lint.LintCalleeSummary>,
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    caller: LintWrapCaller,
+    pairs: [(u16, blood_core.DefId)],
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+    mut names: Map<blood_core.DefId, str>,
+    mut callee_facts: Map<blood_core.DefId, blood.lint.LintCalleeFacts>,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    for (slot, cid) in pairs {
+        let .Some(ci) = entry_at.get_cloned(cid) else { continue }
+        let centry = entries[ci]
+        if caller.mounted_std && centry.id.hi == blood.query.LIBRARY_WRITER { continue }
+        let cpath = lint_k2_entry_path(sites, decls, centry.name, decl_at)
+        if cpath != caller.path { continue }
+        let cname = blood.declared_join(centry.name.ns, centry.name.label)
+        if cname == "" { continue }
+        let facts = if callee_facts.get_cloned(cid) is .Some(f) { f } else {
+            let f = if cid == caller.id {
+                caller.self_facts
+            } else {
+                let ctest = match decl_at.get_cloned(centry.name) { .Some(idx) => decls[idx].is_test, .None => false }
+                let .Some(callee) = lint_k2_decode_member(mut cs, sites, entries, centry, caller.mounted_std, ctest, entry_at, mut names)? else { continue }
+                blood.lint.def_callee_facts(callee.def, callee.checked, callee.env)
+            }
+            callee_facts.insert(cid, f)
+            f
+        }
+        if blood.lint.def_callee_summary_from_facts(slot, cname, cpath, facts) is .Some(csum) {
+            callees.push(csum)
+        }
+    }
 }
 
 /// Merge one finished definition's receipt, fixes, and spans into the report in order.
@@ -1173,8 +1259,7 @@ priv fn lint_k2_apply_one(
     }
 }
 
-/// Decode and lint one selected entry: the exact serial body shared by the serial path and
-/// batched `is_wrap`/`test` entries.
+/// Decode and lint one selected entry on the serial path (below `LINT_PAR_MIN`).
 priv fn lint_k2_stream_one(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -1204,37 +1289,17 @@ priv fn lint_k2_stream_one(
         blood.DefKind.Fn { func } => func.overflow is std.meta.OverflowMode.Wrap
         _ => false
     }
-    if is_wrap {
-        if m.checked is Option.Some(c) {
-            for slot in blood.lint.resolved_callee_slots(c) {
-                let si = slot.to_u64()
-                if si >= m.env.slot.len() { continue }
-                let row = m.env.slot[si].to_u64()
-                if row >= m.env.lineages.len() { continue }
-                let Option.Some(lin) = blood.query.inst_lineage(m.env.lineages[row]) else { continue }
-                let cid = blood.query.as_id(lin)
-                let Option.Some(ci) = entry_at.get_cloned(cid) else { continue }
-                let centry = entries[ci]
-                if mounted_std && centry.id.hi == blood.query.LIBRARY_WRITER { continue }
-                let cpath = lint_k2_entry_path(sites, decls, centry.name, decl_at)
-                if cpath != m.path { continue }
-                let cname = blood.declared_join(centry.name.ns, centry.name.label)
-                if cname != "" {
-                    let facts = if callee_facts.get_cloned(cid) is Option.Some(f) { f } else {
-                        let f = if cid == m.id {
-                            blood.lint.def_callee_facts(m.def, m.checked, m.env)
-                        } else {
-                            let ctest = match decl_at.get_cloned(centry.name) { Option.Some(idx) => decls[idx].is_test, Option.None => false }
-                            let Option.Some(callee) = lint_k2_decode_member(mut cs, sites, entries, centry, mounted_std, ctest, entry_at, mut names)? else { continue }
-                            blood.lint.def_callee_facts(callee.def, callee.checked, callee.env)
-                        }
-                        callee_facts.insert(cid, f)
-                        f
-                    }
-                    if blood.lint.def_callee_summary_from_facts(slot, cname, cpath, facts) is Option.Some(csum) { callees.push(csum) }
-                }
-            }
+    if is_wrap && m.checked is .Some(c) {
+        let wrap_slots = blood.lint.resolved_callee_slots(c)
+        let pairs = lint_k2_slot_pairs(wrap_slots.view_of(), { index => lint_k2_env_lineage(m.env, index) })
+        let caller = LintWrapCaller {
+            id: m.id, path: m.path.clone(), mounted_std,
+            self_facts: blood.lint.def_callee_facts(m.def, .None, blood.Sigs.empty()),
         }
+        lint_attach_wrap_callees(
+            mut callees, mut cs, sites, entries, decls, caller, pairs.view_of(),
+            entry_at, decl_at, mut names, mut callee_facts,
+        )?
     }
     let m_id = m.id
     let key = m.key
@@ -1409,7 +1474,9 @@ priv fn lint_k2_stream_report_with(
         )
         return (report, expr_fixes, contexts, finding_paths)
     }
-    let contracts = Map.with_capacity<blood_core.DefId, Option<blood.query.FrontSigRow>>(std.num.min(cands.len(), 131_072u64))
+    let contracts = LintContractCache {
+        rows: Map.with_capacity<blood_core.DefId, Option<LintContractRow>>(std.num.min(cands.len(), 131_072u64)),
+    }
     let env_closed = Set.new<blood_core.DefId>()
     let need_same_pkg_pub = lint_needs_same_pkg_pub_rows(cfg)
     let pub_vis = Map.new<blood_core.DefId, bool>()
@@ -1429,7 +1496,7 @@ priv fn lint_k2_stream_report_with(
             for ci in lo..hi {
                 let eid = entries[cands[ci]].id
                 prefetch_prods.push(blood.query.member_product(eid, blood_core.Phase.Check))
-                if !contracts.contains(eid) {
+                if !contracts.rows.contains(eid) {
                     prefetch_prods.push(blood.query.member_product(eid, blood_core.Phase.Contract))
                 }
             }
@@ -1455,9 +1522,9 @@ priv fn lint_k2_stream_report_with(
             let con_raw: Option<(Vec<u8>, Option<Vec<u8>>)> = Option.None
             let con_err: Option<blood.query.QueryFault> = Option.None
             let con_fetched = false
-            if contracts.get_view(entry.id) is Option.Some(opt) {
+            if contracts.rows.get_view(entry.id) is Option.Some(opt) {
                 if opt is Option.Some(row) {
-                    is_header = row.sig.node is blood.SigNode.Struct | blood.SigNode.Enum
+                    is_header = contracts.sigs[row.sig_idx].node is blood.SigNode.Struct | blood.SigNode.Enum
                     def_hash = row.def_hash
                 }
             } else {
@@ -1484,7 +1551,6 @@ priv fn lint_k2_stream_report_with(
                 Result.Err(fault) => core_err = Option.Some(fault),
             }
             slots.push(LintK2Slot {
-                entry_idx,
                 id: entry.id,
                 name: entry.name.clone(),
                 raw_form: Option.Some(raw_form),
@@ -1499,12 +1565,10 @@ priv fn lint_k2_stream_report_with(
                 w2: Option.None,
                 err: Option.None,
                 skip: false,
-                run_serial: false,
                 need_env: false,
                 skip_lint: false,
                 slins: [],
                 shashes: [],
-                done: Option.None,
             })
         }
         if width > 1 && slots.len() >= LINT_PAR_MIN {
@@ -1530,20 +1594,9 @@ priv fn lint_k2_stream_report_with(
                 Option.None => ()
             }
             if slots[si].skip { continue }
-            if slots[si].con_fetched && !contracts.contains(slots[si].id) {
+            if slots[si].con_fetched && !contracts.rows.contains(slots[si].id) {
                 let dec = std.mem.replace<Option<blood.query.FrontSigRow>>(mut slots[si].decoded_contract, Option.None)
-                contracts.insert(slots[si].id, move dec)
-            }
-            if slots[si].run_serial {
-                let entry = entries[slots[si].entry_idx]
-                let is_test = match decl_at.get_cloned(entry.name) { Option.Some(idx) => decls[idx].is_test, Option.None => false }
-                let done_opt = lint_k2_stream_one(
-                    mut cs, sites, entries, decls, entry, mounted_std, is_test, entry_at, decl_at,
-                    mut names, wiring, trusted_ascii_fns, sel_names, cfg,
-                    mut callee_facts, mut helper_facts,
-                )?
-                slots[si].done = done_opt
-                continue
+                lint_contracts_insert(mut contracts, slots[si].id, move dec)
             }
             if slots[si].skip_lint {
                 slots[si].w2 = Option.None
@@ -1554,12 +1607,12 @@ priv fn lint_k2_stream_report_with(
             if slots[si].need_env {
                 lint_ensure_env_contracts(mut cs, mut contracts, mut env_closed, slots[si].id, slots[si].slins.view_of())?
             } else if cfg.lexicon && !blood.lint.LintConfig.is_allowed(cfg, .ResultStrReturn) && slots[si].w2 is .Some(item) && item.vis is .Public && item.checked is .None {
-                let rs_ids: Vec<blood_core.DefId> = if contracts.get_view(item.id) is .Some(opt) && opt is .Some(row) {
-                    lint_result_str_ids(row.sig, item.targets.view_of())
+                let rs_ids: Vec<blood_core.DefId> = if contracts.rows.get_view(item.id) is .Some(opt) && opt is .Some(row) {
+                    lint_result_str_ids(contracts.sigs[row.sig_idx], item.targets.view_of())
                 } else { [] }
                 for tid in rs_ids {
-                    if !contracts.contains(tid) {
-                        contracts.insert(tid, cs.contract_row(tid)?)
+                    if !contracts.rows.contains(tid) {
+                        lint_contracts_insert(mut contracts, tid, cs.contract_row(tid)?)
                     }
                 }
             }
@@ -1569,6 +1622,25 @@ priv fn lint_k2_stream_report_with(
             let shashes = std.mem.replace<Vec<blood.Hash>>(mut slots[si].shashes, Vec.new<blood.Hash>())
             let job_callees: Vec<blood.lint.LintCalleeSummary> = []
             if w2 is .Some(item) {
+                if item.def.kind is .Fn { func } && func.overflow is .Wrap && item.checked is .Some(c) {
+                    let wrap_slots = blood.lint.resolved_callee_slots(c)
+                    // Match `RowsEnvBuilder.finish` / `lint_k2_env_lineage`: omit slots whose
+                    // contract row is absent from `contracts`.
+                    let pairs = lint_k2_slot_pairs(wrap_slots.view_of(), { index =>
+                        match lint_k2_slice_lineage(slins.view_of(), index) {
+                            .Some(lin) if contracts.rows.get_view(blood.query.as_id(lin)) is .Some(.Some(_)) => .Some(lin)
+                            _ => .None
+                        }
+                    })
+                    let caller = LintWrapCaller {
+                        id: item.id, path: item.path.clone(), mounted_std,
+                        self_facts: blood.lint.def_callee_facts(item.def, .None, blood.Sigs.empty()),
+                    }
+                    lint_attach_wrap_callees(
+                        mut job_callees, mut cs, sites, entries, decls, caller, pairs.view_of(),
+                        entry_at, decl_at, mut names, mut callee_facts,
+                    )?
+                }
                 if blood.lint.cache_key_needs_callees(cfg, item.path, item.def) {
                     let file = LintFileKey { path: item.path.clone(), pkg: item.name.pkg.clone() }
                     let pairs = lint_k2_cache_key_call_pairs(item.def, item.checked, { index =>
@@ -1580,8 +1652,9 @@ priv fn lint_k2_stream_report_with(
                     )?
                 }
             }
-            w2_jobs.push(LintWave2Job { slot_idx: si, w2, slins, shashes, callees: job_callees, done: .None })
+            w2_jobs.push(LintWave2Job { w2, slins, shashes, callees: job_callees })
         }
+        slots = []
         if fetch_err is Option.Some(fault) { fail fault }
         if need_same_pkg_pub && !w2_jobs.is_empty() {
             for j in w2_jobs {
@@ -1604,6 +1677,8 @@ priv fn lint_k2_stream_report_with(
                 }
             }
         }
+        // Keep `contracts` immutable until `w2_jobs` (including every deferred
+        // `NeedTestCallees` subject) is consumed below: Wave 2 envs borrow `contracts.sigs`.
         if width > 1 && w2_jobs.len() >= LINT_PAR_MIN {
             let all: [LintWave2Job] = w2_jobs.view_of_mut()
             let chunk = lint_chunk_len(width, all.len())
@@ -1627,15 +1702,44 @@ priv fn lint_k2_stream_report_with(
                 )
             }
         }
+        let pending_tests: Vec<(u64, LintWave2Out)> = []
         for ji in 0..w2_jobs.len() {
-            let si = w2_jobs[ji].slot_idx
-            let done_opt = std.mem.replace<Option<LintBatchDone>>(mut w2_jobs[ji].done, Option.None)
-            slots[si].done = done_opt
+            if !(w2_jobs[ji].out is .NeedTestCallees) { continue }
+            let .NeedTestCallees(pt) = std.mem.replace(mut w2_jobs[ji].out, .Empty) else { continue }
+            if pt.test_body is .Some(body) {
+                let file = LintFileKey { path: pt.subject.path.clone(), pkg: pt.name.pkg.clone() }
+                let mode = blood.lint.cache_key_helper_mode(cfg, file.path)
+                pt.subject.callees = lint_k2_test_check_callees(
+                    mut cs, sites, entries, decls, mounted_std, file, mode,
+                    entry_at, decl_at, mut names, mut helper_facts, pt.subject, body,
+                )?
+            }
+            pending_tests.push((ji, .NeedTestCallees(move pt)))
         }
-        for si in 0..slots.len() {
-            let done_opt = std.mem.replace<Option<LintBatchDone>>(mut slots[si].done, Option.None)
-            let Option.Some(done) = done_opt else { continue }
-            lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+        if width > 1 && pending_tests.len() >= LINT_PAR_MIN {
+            let all_pt: [(u64, LintWave2Out)] = pending_tests.view_of_mut()
+            let chunk = lint_chunk_len(width, all_pt.len())
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<(u64, LintWave2Out)>(mut all_pt, chunk, |_c: u64, mut part: [(u64, LintWave2Out)]| -> () {
+                    for row in mut part {
+                        if std.mem.replace(mut row.1, .Empty) is .NeedTestCallees(pt) {
+                            row.1 = .Done(lint_finish_wave2_subject(move pt, entries, entry_at, cfg))
+                        }
+                    }
+                })
+            }
+            for (ji, out) in move pending_tests { w2_jobs[ji].out = move out }
+        } else {
+            for (ji, out) in move pending_tests {
+                if move out is .NeedTestCallees(pt) {
+                    w2_jobs[ji].out = .Done(lint_finish_wave2_subject(move pt, entries, entry_at, cfg))
+                }
+            }
+        }
+        for job in move w2_jobs {
+            if move job.out is .Done(done) {
+                lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+            }
         }
         lo = hi
     }

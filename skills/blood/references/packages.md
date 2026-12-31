@@ -43,6 +43,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `epub` (early) | EPUB container reading and writing | pure |
 | `gguf` (early) | GGUF model headers, metadata and tensor tables | pure |
 | `html` (early) | entities and escaping | pure |
+| `jsonschema` (early) | JSON Schema Draft 2020-12 validation | pure |
 | `md` | Markdown and GFM to HTML or terminal text | pure |
 | `mermaid` | Mermaid diagrams, laid out and exported as SVG | pure |
 | `msgpack` (early) | MessagePack encoding and decoding | pure |
@@ -145,7 +146,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 |---|---|---|
 | `bls` (early) | BLS12-381 signatures, through the native `blst` library | `ffi` |
 | `crypto` (early) | swappable `Crypto` service | pure |
-| `crypto.awslc` (early) | AWS-LC and Argon2 `crypto.Crypto` | `ffi` |
+| `crypto.awslc` (early) | AWS-LC and Argon2 `crypto.Crypto` | `Random`, `ffi` |
 | `kzg` (early) | KZG polynomial commitments, through `blst` | `ffi` |
 | `merkle` (early) | Merkle trees and inclusion proofs | pure |
 | `secp256k1` (early) | ECDSA verification and key recovery, through `libsecp256k1` | `ffi` |
