@@ -2868,7 +2868,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         editor.afterTyping(() -> {
             if (owner == null || worker != owner || !ready || !owner.post(() -> {
                 try {
-                    if (worker == owner && ready) handleMoves(earlier, last);
+                    handleMoves(earlier, last);
                 } finally {
                     recycleMoves(earlier, last);
                 }
