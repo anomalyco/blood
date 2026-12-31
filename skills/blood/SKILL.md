@@ -5,14 +5,15 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 # Blood
 
-Store-backed `.blood` language (user cache; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--read-only-store`.
+Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits on default branch unless `--read-only-store`.
 
-- **Before coding:** check `blood pkg search <kw>` (offline), `blood map --sig 'std.*<kw>*'`, and [Already Exists](#already-exists) before writing helpers. `pkg info` reads `package.lock`/workspace; preview: `blood pkg add <name> --dry-run`.
-- **Inner loop:** edit, run `blood test` (checks reached code; may skip untested `main()`).
-- **Finish gate:** `blood check` + `blood lint`; `blood build` for binaries.
-- **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
+- **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info` reads `package.lock`/workspace (+ cached manifests); preview with `blood pkg add <name> --dry-run`.
+- **No upfront dump:** do NOT `cat`/read whole `references/*.md` or `blood guide <topic>` upfront; grep one section when stuck.
+- **Inner loop:** edit, `blood test` (reached code; may skip untested `main()`).
+- **Finish:** `blood check` + `blood lint`; `blood build` for binaries.
+- **Compiler/repo:** `AGENTS.md`, `docs/{compiler-workflow,style,invariants}.md`.
 
-> **Pre-alpha:** No back-compat before 1.0. See [Crypto and TLS](#crypto-and-tls) for backends.
+> **Pre-alpha:** no back-compat pre-1.0. Backends: [Crypto and TLS](#crypto-and-tls).
 
 The `v0.0.28` snapshot matches the syntax below.
 
@@ -21,32 +22,38 @@ The `v0.0.28` snapshot matches the syntax below.
 | Write | Not |
 |---|---|
 | `pub` exported items/fields; `priv` hidden | bare new items |
-| `@derive(Copy)` / `linear struct` | `copy struct` |
+| `@derive(Copy)`/`linear struct` | `copy struct` |
 | `let i: u64 = 0`; `i += 1` | `let mut` |
 | `loop (i: u64 = 0) { ... continue(i + 1) }` | `recur(..)` |
 | `provide { std.mem.Arena } { .. }` | `region { .. }` |
 | `s.len()`, `v.len()`, `m.len()` | `s.len` |
-| `get_view` / `get_cloned` (`get` fails, `[i]` traps) | `v.get(i)?` |
+| `get_view`/`get_cloned` (`get` fails, `[i]` traps) | `v.get(i)?` |
 | `dbg(expr)` (stderr; banned in external deps) | ad-hoc prints |
 | `std.sys.Stdio.write_out(s)?` (in `Host`) | `std.os.print` (FFI) |
 | `pub fn main() -> u8` (exit code) | `std.os.exit(1)` (FFI) |
 | `std.os.args()[0]` (first arg) | `std.os.args()[1]` |
 | `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)` | `Option.Some { value: x }` |
 | `f()?`, `f() catch { E { .. } => v }`, `f() ?? v` | `match (try f())`, `catch { _ => () }` |
-| `f(mut x)`, `f(move x)` (dot `mut` is automatic) | `f(x)` for `mut`/`move` |
+| `f(mut x)`, `f(move x)` (dot `mut` auto) | `f(x)` for `mut`/`move` |
 | `fn f(x: T) -> U needs { S } fails { E }` | `needs`/`fails` before `-> U` |
 | `if x is .Some(v)`, `let .Some(v) = x else { return }` | 2-arm `match` |
 | `std.u64.MAX`, `fail .BadInput`, `Malformed { at: 0 }` | `u64::MAX`, `fail MyError.BadInput` |
 | `'\n'`, `x + 1`, `[]`, `Vec.filled(n, 0)`, `Map.new()` | `10u8`, `[0; n]` for `Vec`, `Vec.new<T>()` |
 | `x.to_u64()`, `"hi $name (${u.age + 1})"`, `s.push(t)` | `as`, `"$u.age"`, `+` on `str` |
-| `for i in 0..n`, `1..=n`; guard `x if ...` | typed binder / range pat |
+| `for i in 0..n`, `1..=n`; guard `x if ...` | typed binder/range pat |
 | `xs.filter { x => x.ok }`, `A -> B`, `ensures { r => r > 0 }` | `\|x\|`, `\|A\| -> B` |
 
-Closures (`v0.0.17`+): `retry() { ... }` (0-arg); parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude`: `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`. `match` works on `str` (with `|`). Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `defer`/`errdefer`, `@ptr`, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` (wrap only), `@budget(max_heap_allocs: 0)` on test wrappers, `.clear()` reuse. No trailing `;`.
+Closures (`v0.0.17`+): `retry() { .. }` (0-arg); parens in `if`/`while`/`match`/`for` headers ([language.md](references/language.md#closures)). `@prelude`: `Vec`, `Box`, `Option`, `Map`, `Ordering`, `NotFound`. `match` on `str` (with `|`). Idioms: `std.mem.take`/`replace`, `Vec.replace`/`take`, `defer`/`errdefer`, `@ptr`, `std.bytes.validate_utf8`, `to_str()` owns, `r"..."`/`"""`, `@overflow(wrap)` (wrap only), `@budget(max_heap_allocs: 0)` on test wrappers, `.clear()` reuse. No trailing `;`.
+
+**First-try rules:**
+- `let` (no `let mut`); bare params borrow (`.clone()`/`move` to own; no `@derive(Clone)`).
+- `str`: `s.push(t)` (not `.push_str`). `s[a..b]` is owned `str` (`: view str` borrows); `.to_owned()` is for `view str`/`view T`.
+- `fails` calls need `?` (even in `try { f()? } catch { .. }`), `??`, `catch`, or `try f()`. No `.unwrap()` (`?`, `??`, `.unwrap_or`).
+- Struct error: `fail E {}` (`fail NotFound {}`); enum error: `fail .V`.
+- `catch` arms: qualify enum variants (unit `E.V`, not `E.V {}`; record `E.V { .. }`); no trailing `_ =>` when exhaustive.
+- `test "..."` shares the `fn` namespace; keep test and `fn` names distinct.
 
 ## Everyday `std` signatures
-
-Same as `blood guide std`:
 
 <!-- BEGIN GENERATED: guide-std -->
 ```text
@@ -100,7 +107,7 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Add matches with `blood pkg add <name>` to inspect via `show`/`map` (add printed `Grant`s first, then re-run with printed flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
+Do not hand-roll, even small helpers: add matches with `blood pkg add <name>` to inspect via `show`/`map` (if prompted, add printed `Grant`s first, then re-run with printed flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
 
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.Redacted`, `std.SecureMap`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`
@@ -110,20 +117,20 @@ Add matches with `blood pkg add <name>` to inspect via `show`/`map` (add printed
 
 ## Crypto and TLS
 
-No default backend. Packages like `http`, `grpc`, `pg`, `redis` and `jwt` need `crypto.Crypto` or `tls.Tls`; provide one in `main`:
-- **Real apps:** `crypto.awslc` and `tls.awslc` (`allow_ffi: true`) wrap AWS-LC (audited) + Argon2, downloaded automatically and linked into your binary: `provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }`.
-- **Native (in progress):** `crypto.Unaudited` and `tls.Unaudited` are pure Blood and unaudited; use for tests only (same for `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).
-- **No TLS:** `tls.Disabled` rejects any TLS connection.
+No default backend. `http`, `grpc`, `pg`, `redis`, `jwt` need `crypto.Crypto`/`tls.Tls` in `main`:
+- **Real apps:** `crypto.awslc` + `tls.awslc` (`allow_ffi: true`, AWS-LC (audited) + Argon2, auto-downloaded/linked): `provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }`.
+- **Tests only:** `crypto.Unaudited`/`tls.Unaudited` (pure Blood, unaudited; also `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).
+- **No TLS:** `tls.Disabled` rejects TLS.
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`; Linux arm64: `BLOOD_CPU=generic` drops dotprod). Start: `blood new app && cd app && blood test` (`Package { name: "app" }`; official deps use `source: .Blood`). Single-file `std`-only script: `blood run script.blood -- args` (add `namespace` or `unloaded` in a package root). Guides: `blood guide packages|ffi|effects`.
+Needs **Clang 16+** (`$BLOOD_CC`; older Linux arm64 CPUs: `BLOOD_CPU=generic`). Start: `blood new app && cd app && blood test` (official deps: `source: .Blood`). Single-file `std` script: `blood run script.blood -- args` (add `namespace`/`unloaded` in pkg root).
 
 ## Ownership
 
-- **Zero-RC 24B buffers:** `buf<T>`/`Vec<T>` and `str` (<=23B inline); `Box<T>` is 8B (4B on 32-bit); recursive enum cells are uniquely owned (no RC/CoW).
-- **Sharing:** `Shared<T>`, `Channel<T>`/`Sink<T>`, `std.sys.Waker` use atomic RC. `Shared<T>` is `linear` (`release*`, `try_unwrap_mutex`); call `x.share()` inside `fork { ... }`. Linear `Vec`: `Vec.new_linear<T>()`, `push_linear`/`pop_linear`, `drain_with`.
-- **Modes:** bare borrows; `mut` exclusive; `move` takes ownership. Views do not keep buffers alive; own `view T` via `.to_owned()` (`.clone()` keeps the view), `[T]` via `.to_vec()`.
+- **Zero-RC 24B buffers:** `buf<T>`/`Vec<T>`/`str` (<=23B inline); `Box<T>` 8B (4B on 32-bit); recursive enum cells uniquely owned (no RC/CoW).
+- **Sharing:** `Shared<T>`, `Channel<T>`/`Sink<T>`, `std.sys.Waker` use atomic RC. `Shared<T>` `linear` (`release*`, `try_unwrap_mutex`); `x.share()` inside `fork { .. }`. Linear `Vec`: `Vec.new_linear<T>()`, `push_linear`/`pop_linear`, `drain_with`.
+- **Modes:** bare borrows; `mut` exclusive; `move` owns. Views don't keep buffers alive; own `view T` via `.to_owned()` (`.clone()` keeps view), `[T]` via `.to_vec()`.
 
 ## Naming
 
@@ -131,34 +138,34 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Options`/`Config`, `as_`/`
 
 ## Pitfalls
 
-- `Map`/`Set`/`OrderedMap` are unseeded (not HashDoS-safe); use `std.SecureMap` for untrusted keys.
-- `//`/`///` only (`/* */` refused); one statement/line; empty block is `{}`. `for x in mut xs` forbids aliasing `xs`.
-- Stored closures (`fn(..)`) can't capture; `layer` can't capture `mut` borrow. `defer` runs on structured exits, not traps.
-- `callee_facts` cascades (fix first fault); annotate untyped literals; `match` copies enum payloads (`std.crypto.Secret` for `volatile_zero`); `match move` on implicitly recursive enums deep-clones tails (use `Box<T>` + `.take()` or index arena); generic `.clone()` via `get_view` -> `get_cloned(i)`; `blood test` exits `2` on 0 matches. [traps.md](references/traps.md).
+- `Map`/`Set`/`OrderedMap` unseeded; use `std.SecureMap` for untrusted keys.
+- `//`/`///` only (`/* */` refused); one stmt/line; empty block `{}`. `for x in mut xs` forbids aliasing `xs`.
+- Stored closures (`fn(..)`) can't capture; `layer` can't capture `mut` borrow. `defer`: structured exits, not traps.
+- `callee_facts` cascades (fix first fault); annotate untyped literals; `match` copies enum payloads (`std.crypto.Secret` for `volatile_zero`); `match move` on unboxed recursive enums deep-clones tails (`Box<T>` + `.take()` or index arena); generic `.clone()` via `get_view` -> `get_cloned(i)`; `blood test` exits `2` on 0 matches. [traps.md](references/traps.md).
 
 ## The CLI
 
-`blood --help` / `--help-all` / `blood VERB -h`. `check`/`test` (no `--update`)/`build` never edit files. Non-test files run sibling `*_tests.blood` + 1-hop callers (widening if none match and none refused). A bare name picking `>500` tests, or widening by `>500`, needs `--all-reaching` (`BLOOD_TEST_ALL_REACHING=1`); outside `--list`, cache hits can lift it.
+`blood --help`/`--help-all`/`VERB -h`. `check`/`test` (no `--update`)/`build` never edit files. Non-test files run sibling `*_tests.blood` + 1-hop callers (widens if none match and none refused). Bare name picking `>500` tests, or widening by `>500`, needs `--all-reaching` (`BLOOD_TEST_ALL_REACHING=1`); outside `--list`, cache hits can lift it.
 
 | Question | Command (`blood [--db DIR] [--store-branch NAME] ...`) |
 |---|---|
 | Start, learn, inspect | `new [PATH] [--name PKG] [--lib \| --workspace]` / `guide [topic\|list]` / `show [--sig \| --docs \| --callers \| --expanded] SYM...` |
-| Bind the checkout | `load DIR` |
+| Bind checkout | `load DIR` |
 | Check, lint, migrate | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite (--to VER [--from VER]\|--pass NAME\|RULES.blood) [--apply]` |
-| Signatures and structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
+| Signatures, structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
 | Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev \| --release] [--guard[=underflow]] [--seed N \| --seeds N\|START:COUNT \| --fuzz N\|Ns \| --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
-| Build and measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
-| Packages, cache and toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info\|search` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `lsp` |
+| Build, measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
+| Packages, cache, toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info\|search` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `lsp` |
 
 Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen` (locked/offline), `--read-only-store`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`.
 
 ## Install
 
 **Installer** ([Releases](https://github.com/anomalyco/blood/releases)):
-- **macOS 15+ arm64 / Linux x86-64-v3 & arm64 (glibc 2.27+):** download, inspect, run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). Installs `blood` + `std-store` into `~/.blood` (SHA-256, atomic). `export PATH="$HOME/.blood/bin:$PATH" && blood --version`. Update: `blood update` (`--check`: 0 current, 1 available, 2 error; `~/.blood/toolchains`); migrate: `blood rewrite --to X.Y.Z` (`blood guide upgrading`).
-- **Windows 10/11 x86-64-v3 (experimental `0.x`):** needs Clang 16+, `lld-link`, MSVC Build Tools, Windows SDK. Download, inspect, run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` (`powershell`/`pwsh -File install.ps1`); adds `$env:LOCALAPPDATA\Programs\Blood\bin` to user `PATH`. Reopen terminal, run `blood --version`; else `docs/windows-bootstrap.md`.
+- **macOS 15+ arm64 / Linux x86-64-v3 & arm64 (glibc 2.27+):** inspect/run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`; `~/.blood`, SHA-256, atomic). `export PATH="$HOME/.blood/bin:$PATH" && blood --version`. Update: `blood update` (`--check`: 0 current, 1 available, 2 error); migrate: `blood rewrite --to X.Y.Z`.
+- **Windows 10/11 x86-64-v3 (experimental `0.x`):** Clang 16+, `lld-link`, MSVC Build Tools, Windows SDK. Inspect/run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` (`powershell`/`pwsh -File install.ps1`; adds `$env:LOCALAPPDATA\Programs\Blood\bin` to `PATH`), reopen, `blood --version`; else `docs/windows-bootstrap.md`.
 
-**Manual install (`~/.local/blood`):** keep `blood` + `std-store` together (no `gh` needed):
+**Manual (`~/.local/blood`):** keep `blood` + `std-store` together:
 
 ```sh
 (
@@ -208,17 +215,17 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ); [ $? -eq 0 ] && export PATH="$HOME/.local/blood:$PATH" && "$HOME/.local/blood/blood" --version
 ```
 
-Intel macOS is cross-compile only.
+Intel macOS: cross-compile only.
 
 ## Where to read next
 
 | Need | Read |
 |---|---|
-| One topic, offline | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|ui\|perf` |
-| A `std` function | Above, or `blood map --sig 'std.text.*'` or `'std.*gzip*'` |
-| One definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339` |
-| A package | `blood pkg search [q]`, `references/packages.md`, or `blood map --sig 'csv.*'` once added |
-| A whole program | `examples/` |
-| Language rules, errors, surprises | `references/{language,errors,traps}.md` |
-| Style and naming | `blood guide style\|naming` |
-| Upgrading Blood | `blood guide upgrading` (`blood pkg update`, `blood rewrite --to X.Y.Z [--from A.B.C] [--apply]`) |
+| Topic (offline) | `blood guide packages\|ffi\|effects\|bytes\|concurrency\|testing\|ui\|perf` |
+| `std` fn | Above, `blood map --sig 'std.text.*'`/`'std.*gzip*'` |
+| Definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339` |
+| Package | `blood pkg search [q]`, `references/packages.md`, `blood map --sig 'csv.*'` |
+| Whole program | `examples/` |
+| Rules, errors, traps | grep `references/{language,errors,traps}.md` (when stuck) |
+| Style, naming | `blood guide style\|naming` |
+| Upgrading | `blood guide upgrading` (`blood rewrite --to X.Y.Z [--apply]`) |
