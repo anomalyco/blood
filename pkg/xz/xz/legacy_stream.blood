@@ -1,0 +1,965 @@
+/// Bounded incremental decoders for raw LZMA1/LZMA2 and legacy .lzma/lzip streams.
+/// Callers feed bounded input fragments with feed or pump, drain returned bytes after each
+/// call, and finish at EOF; state, dictionaries, and partial outputs remain bounded by the
+/// caller's feed sizes and the configured dictionary/output limits.
+namespace xz
+
+/// Hard limits and policy for incremental legacy/raw decoding.
+@derive(Eq, Show, Copy)
+pub struct LegacyStreamOptions {
+    /// Hard cap on decoded bytes emitted by this decoder.
+    pub max_out: u64 = DEFAULT_MAX_OUT
+    /// Hard cap on a declared/configured LZMA dictionary size.
+    pub max_dict: u64 = DEFAULT_MAX_DICT
+    /// Hard cap on lzip members / streams processed by this call.
+    pub max_streams: u64 = 65_536u64
+    /// Hard cap on decoder memory (dictionary plus fixed LZMA base overhead); .None is
+    /// unlimited.
+    pub max_memusage: Option<u64> = .None
+    /// Decode only the first raw/LZMA_Alone stream or lzip member and ignore trailing bytes.
+    pub single_stream: bool = false
+    /// Skip lzip CRC32 verification (size fields are still checked).
+    pub ignore_check: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum LegacyStreamKind {
+    LzmaAlone,
+    Lzip,
+    RawLzma1,
+    RawLzma2,
+}
+
+@derive(Copy, Eq, Show)
+priv enum LegacyPhase {
+    LzmaHeader,
+    LzipMagic,
+    LzipNextMagic,
+    LzipHeader,
+    LzipFooter,
+    RawLzma1,
+    RawLzma2,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RawLzma2Phase {
+    Control,
+    StoredHeader,
+    StoredData,
+    CompressedHeader,
+    CompressedData,
+    Done,
+}
+
+/// Bytes of decoded output produced by one incremental call before returning to the caller.
+priv const LEGACY_STREAM_OUTPUT_CHUNK: u64 = 65_536u64
+
+priv const LZMA1_MEMORY_BASE: u64 = 65_984u64
+priv const LZMA2_MEMORY_BASE: u64 = 66_168u64
+priv const LZMA1_LOOKAHEAD: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+priv enum Lzma1Step {
+    Bytes { count: u64 },
+    BytesSizeMismatch { count: u64 },
+    Eos,
+}
+
+/// Incremental decoder for raw LZMA1/LZMA2 streams and LZMA_Alone/lzip containers.
+pub struct LegacyStreamDecoder {
+    priv kind: LegacyStreamKind,
+    priv options: LegacyStreamOptions,
+    priv phase: LegacyPhase,
+    priv in_buf: Vec<u8>,
+    priv consumed: u64,
+    priv output_total: u64,
+    priv finished: bool,
+    priv failed: bool,
+    priv waiting_eof: bool,
+    priv lz: LzmaDecoderState,
+    priv rc: RangeDec,
+    priv raw_started: bool,
+    priv raw_complete: bool,
+    priv raw_known_size: Option<u64>,
+    priv lzip_version: u8,
+    priv lzip_members: u64,
+    priv lzip_member_start: u64,
+    priv lzip_member_out: u64,
+    priv lzip_crc: u32,
+    priv r2_phase: RawLzma2Phase,
+    priv r2_control: u8,
+    priv r2_need_dict_reset: bool,
+    priv r2_stored_rem: u64,
+    priv r2_unpack: u64,
+    priv r2_comp: u64,
+    priv r2_deferred: bool,
+    priv r2_rollback: LzmaRollback,
+}
+
+/// Final decoder counters returned by finish: cumulative input bytes consumed and bytes
+/// appended to out by the finishing call.
+@derive(Eq, Show, Copy)
+pub struct LegacyStreamDecoder.Summary {
+    pub consumed: u64,
+    pub written: u64,
+}
+
+priv fn legacy_range_reset() -> RangeDec {
+    RangeDec {
+        range: 0u32,
+        code: 0u32,
+        at: 0u64,
+        end: 0u64,
+        overrun: false,
+        corrupt: false,
+        lookahead: .None,
+    }
+}
+
+priv fn new_legacy_decoder(
+    options: LegacyStreamOptions, kind: LegacyStreamKind, phase: LegacyPhase,
+) -> LegacyStreamDecoder {
+    LegacyStreamDecoder {
+        kind: kind,
+        options: options,
+        phase: phase,
+        in_buf: Vec.new<u8>(),
+        consumed: 0u64,
+        output_total: 0u64,
+        finished: false,
+        failed: false,
+        waiting_eof: false,
+        lz: lzma_state_new(4096u64),
+        rc: legacy_range_reset(),
+        raw_started: false,
+        raw_complete: false,
+        raw_known_size: .None,
+        lzip_version: 0u8,
+        lzip_members: 0u64,
+        lzip_member_start: 0u64,
+        lzip_member_out: 0u64,
+        lzip_crc: 0u32,
+        r2_phase: .Control,
+        r2_control: 0u8,
+        r2_need_dict_reset: true,
+        r2_stored_rem: 0u64,
+        r2_unpack: 0u64,
+        r2_comp: 0u64,
+        r2_deferred: false,
+        r2_rollback: .Restore,
+    }
+}
+
+priv fn legacy_memory_fits(required: u64, cap: Option<u64>) -> bool {
+    match cap {
+        .None => true,
+        .Some(limit) => required <= limit,
+    }
+}
+
+/// Creates an incremental LZMA_Alone (.lzma) decoder. The 13-byte header is supplied via feed.
+pub fn LegacyStreamDecoder.new_lzma(options: LegacyStreamOptions = LegacyStreamOptions {}) -> LegacyStreamDecoder {
+    new_legacy_decoder(options, .LzmaAlone, .LzmaHeader)
+}
+
+/// Creates an incremental lzip (.lz) decoder for concatenated v0/v1 members.
+pub fn LegacyStreamDecoder.new_lzip(options: LegacyStreamOptions = LegacyStreamOptions {}) -> LegacyStreamDecoder {
+    new_legacy_decoder(options, .Lzip, .LzipMagic)
+}
+
+/// Creates an incremental raw LZMA1 decoder. `.None` known size requires an end-of-payload
+/// marker; props validate lc + lp <= 4 and pb <= 4; dict_size is checked after effective
+/// 4096-byte minimum/16-byte rounding against max_dict and max_memusage.
+pub fn LegacyStreamDecoder.new_raw_lzma1(
+    dict_size: u64,
+    lc: u8 = 3u8,
+    lp: u8 = 0u8,
+    pb: u8 = 2u8,
+    known_size: Option<u64> = .None,
+    options: LegacyStreamOptions = LegacyStreamOptions {},
+) -> LegacyStreamDecoder fails { Error } {
+    let prop: u8 = lzma1_props_byte(lc, lp, pb)?
+    let props: Lzma1Props = lzma1_props_decode(prop)?
+    if dict_size == 0u64 { fail Error.Malformed }
+    let eff: u64 = lzma_effective_dict_size(dict_size)
+    if eff > options.max_dict { fail Error.DictionaryTooLarge }
+    if !legacy_memory_fits(
+        std.u64.saturating_add(eff, LZMA1_MEMORY_BASE), options.max_memusage) {
+        fail Error.DictionaryTooLarge
+    }
+    if known_size is .Some(size) {
+        if size > options.max_out { fail Error.OutputTooLarge }
+    }
+    let d: LegacyStreamDecoder = new_legacy_decoder(options, .RawLzma1, .RawLzma1)
+    reset_raw_decoder(mut d, eff, props, known_size)
+    d
+}
+
+/// Creates an incremental raw LZMA2 decoder; input starts at the first LZMA2 control byte.
+/// dict_size is checked after effective 4096-byte minimum/16-byte rounding against max_dict
+/// and max_memusage.
+pub fn LegacyStreamDecoder.new_raw_lzma2(
+    dict_size: u64, options: LegacyStreamOptions = LegacyStreamOptions {},
+) -> LegacyStreamDecoder fails { Error } {
+    if dict_size == 0u64 { fail Error.Malformed }
+    let eff: u64 = lzma_effective_dict_size(dict_size)
+    if eff > options.max_dict { fail Error.DictionaryTooLarge }
+    if !legacy_memory_fits(
+        std.u64.saturating_add(eff, LZMA2_MEMORY_BASE), options.max_memusage) {
+        fail Error.DictionaryTooLarge
+    }
+    let d: LegacyStreamDecoder = new_legacy_decoder(options, .RawLzma2, .RawLzma2)
+    d.lz = lzma_state_new(eff)
+    d
+}
+
+/// Bytes consumed monotonically by the parser so far (never decreases across calls); unread
+/// trailing input is not included. A deferred raw LZMA2 compressed chunk counts committed framing
+/// only until resolved; partial control/header bytes at EOF truncation count their available
+/// bytes. A failed or truncated raw LZMA2 compressed chunk commits payload bytes actually
+/// advanced by the range decoder: a valid 1..4-byte payload prefix counts its available bytes, a
+/// nonzero first range byte counts none, and a supplied lookahead byte counts only when range
+/// normalization consumes it. Unread/read-ahead payload bytes are excluded.
+pub fn LegacyStreamDecoder.consumed(d: LegacyStreamDecoder) -> u64 {
+    d.consumed
+}
+
+/// True once no further input should be supplied (stream complete, or strict EOF confirmed).
+pub fn LegacyStreamDecoder.is_finished(d: LegacyStreamDecoder) -> bool {
+    d.finished
+}
+
+priv fn drop_consumed_input(mut d: LegacyStreamDecoder, n: u64) {
+    if n == 0u64 { return }
+    let len: u64 = d.in_buf.len()
+    if n >= len {
+        d.in_buf.clear()
+    } else {
+        let keep: u64 = len - n
+        let dst: [u8] = d.in_buf.items.slice_u8_mut(0u64, len)
+        std.slice.copy_within(mut dst, 0u64, n, keep)
+        d.in_buf.truncate(keep)
+    }
+    d.consumed += n
+}
+
+priv fn compact_raw_range_coder(mut d: LegacyStreamDecoder) {
+    let n: u64 = d.rc.at
+    if n > 0u64 {
+        drop_consumed_input(mut d, n)
+        d.rc.at = 0u64
+    }
+    d.rc.end = d.in_buf.len()
+}
+
+priv fn reset_raw_decoder(
+    mut d: LegacyStreamDecoder, dict_size: u64, props: Lzma1Props, known_size: Option<u64>,
+) {
+    let eff: u64 = lzma_effective_dict_size(dict_size)
+    lzma_reset_block(mut d.lz, eff, eff)
+    lzma_apply_props(mut d.lz.st, props)
+    lzma2_reset_state(mut d.lz.probs, mut d.lz.st)
+    d.rc = legacy_range_reset()
+    d.raw_started = false
+    d.raw_complete = false
+    d.raw_known_size = known_size
+}
+
+/// Decodes one incremental raw LZMA1 symbol into the retained work history using the shared
+/// range coder and literal/distance/rep helpers. Known-size matches clip to the remaining
+/// declared size and still return their emitted prefix with SizeMismatch.
+@overflow(wrap)
+priv fn decode_raw_lzma1_symbol(
+    src: [u8],
+    mut rc: RangeDec,
+    mut probs: Lzma2,
+    mut st: LzmaState,
+    mut work: Vec<u8>,
+    produced: u64,
+    max_remaining: u64,
+    known_remaining: u64,
+    known: bool,
+) -> Lzma1Step fails { Error } {
+    let state: u64 = st.state
+    let pos_state: u64 = produced & ((1u64 << st.pb) - 1u64)
+    let is_match: u64 = rc_bit(src, mut rc, mut probs, OFF_IS_MATCH + state * 16u64 + pos_state)
+    lzma1_require_ok(src, mut rc)?
+    if is_match == 0u64 {
+        if known {
+            if known_remaining == 0u64 { fail Error.SizeMismatch }
+        } else if max_remaining == 0u64 {
+            fail Error.OutputTooLarge
+        }
+        let dst: [u8] = work.view_of()
+        let byte: u8 = lzma_decode_literal(
+            src, mut rc, mut probs, dst, work.len(), produced, work.len(),
+            state, st.lc, st.lp, st.rep0, st.dict_size)?
+        lzma1_require_ok(src, mut rc)?
+        st.state = STATE_LIT_NEXT[state & 15u64]
+        lzma_ensure_cap(mut work, work.len() + 1u64)
+        work.push(byte)
+        return .Bytes { count: 1u64 }
+    }
+    let is_rep: u64 = rc_bit(src, mut rc, mut probs, OFF_IS_REP + state)
+    lzma1_require_ok(src, mut rc)?
+    let len: u64 = 0u64
+    let dist: u64 = 0u64
+    if is_rep == 0u64 {
+        st.state = STATE_MATCH_NEXT[state & 15u64]
+        len = lzma2_decode_len(src, mut rc, mut probs, OFF_LEN, pos_state)
+        lzma1_require_ok(src, mut rc)?
+        dist = lzma_decode_distance(src, mut rc, mut probs, len)
+        lzma1_require_ok(src, mut rc)?
+        if dist == LZMA_EOS_DIST {
+            if known { fail Error.SizeMismatch }
+            return .Eos
+        }
+        st.rep3 = st.rep2
+        st.rep2 = st.rep1
+        st.rep1 = st.rep0
+        st.rep0 = dist
+    } else {
+        let rep: LzmaRep = lzma_decode_rep(
+            src, mut rc, mut probs, state, pos_state,
+            mut st.rep0, mut st.rep1, mut st.rep2, mut st.rep3)
+        lzma1_require_ok(src, mut rc)?
+        st.state = rep.state
+        len = rep.len
+        dist = rep.dist
+    }
+    if dist >= work.len() || dist >= st.dict_size { fail Error.Corrupt }
+    raw_lzma1_copy_match(mut work, dist, len, max_remaining, known_remaining, known)?
+}
+
+/// Copies a decoded LZMA1 match while clipping it to the declared remaining size.
+/// A clipped match still returns its emitted prefix, followed by SizeMismatch.
+priv fn legacy_partial_work_cap_limit(d: LegacyStreamDecoder, cap: u64) -> u64 {
+    let dict: u64 = lzma_state_dict_size(d.lz)
+    let slack: u64 = lzma_stream_trim_slack(dict)
+    let block_limit: u64 = std.u64.saturating_sub(d.options.max_out, d.output_total)
+    stream_block_work_cap_limit(dict, block_limit, slack, cap)
+}
+
+priv fn raw_lzma1_copy_match(
+    mut work: Vec<u8>,
+    dist: u64,
+    len: u64,
+    max_remaining: u64,
+    known_remaining: u64,
+    known: bool,
+) -> Lzma1Step fails { Error } {
+    let clipped: bool = known && len > known_remaining
+    let copy_len: u64 = if clipped { known_remaining } else { len }
+    if copy_len > max_remaining { fail Error.OutputTooLarge }
+    if copy_len > 0u64 {
+        let pos: u64 = work.len()
+        if copy_len > std.u64.MAX - pos { fail Error.OutputTooLarge }
+        lzma_ensure_cap(mut work, pos + copy_len)
+        lzma_extend_output(mut work, copy_len)
+        let dst: [u8] = work.items.slice_u8_mut(0u64, work.len())
+        lzma_copy_match(mut dst, pos, dist, copy_len)
+    }
+    if clipped { return .BytesSizeMismatch { count: copy_len } }
+    .Bytes { count: copy_len }
+}
+
+priv fn emit_raw_lzma1_output(mut d: LegacyStreamDecoder, mut out: Vec<u8>, count: u64) {
+    if count > 0u64 {
+        let start: u64 = d.lz.work.len() - count
+        let chunk: [u8] = d.lz.work.view_of()[start..d.lz.work.len()]
+        out.push_bytes(chunk)
+        d.output_total += count
+        if d.kind is .Lzip {
+            if !d.options.ignore_check { d.lzip_crc = std.hash.crc32_from(d.lzip_crc, chunk) }
+            d.lzip_member_out += count
+        }
+    }
+    d.lz.total += count
+    if count > 0u64 { lzma_state_trim_chunk(mut d.lz) }
+}
+
+priv fn finish_strict_raw(mut d: LegacyStreamDecoder) fails { Error } {
+    if d.options.single_stream {
+        d.finished = true
+        return
+    }
+    if d.in_buf.len() > 0u64 { fail Error.TrailingData }
+    d.waiting_eof = true
+}
+
+priv fn process_raw_lzma1(
+    mut d: LegacyStreamDecoder, mut out: Vec<u8>, eof: bool, out_start: u64,
+) -> () fails { Error } {
+    errdefer { compact_raw_range_coder(mut d) }
+    while !d.raw_complete {
+        if !d.raw_started {
+            if d.in_buf.len() < 5u64 {
+                if eof { fail Error.Truncated }
+                compact_raw_range_coder(mut d)
+                return
+            }
+            let started: RangeDec = rc_init(d.in_buf.view_of(), 0u64, d.in_buf.len())?
+            d.rc = started
+            d.raw_started = true
+            d.rc.at = 5u64
+            compact_raw_range_coder(mut d)
+        }
+        d.rc.end = d.in_buf.len()
+        let produced: u64 = d.lz.total
+        match d.raw_known_size {
+            .Some(size) => {
+                if produced > size { fail Error.SizeMismatch }
+                if produced == size {
+                    let avail: u64 = d.in_buf.len() - d.rc.at
+                    if !eof && avail < LZMA1_LOOKAHEAD {
+                        compact_raw_range_coder(mut d)
+                        return
+                    }
+                    rc_normalize_final(d.in_buf.view_of(), mut d.rc)?
+                    if d.rc.code == 0u32 {
+                        d.raw_complete = true
+                        compact_raw_range_coder(mut d)
+                        return
+                    }
+                    lzma1_expect_eos(
+                        d.in_buf.view_of(), mut d.rc, mut d.lz.probs, mut d.lz.st, produced)?
+                    rc_require_finished(d.in_buf.view_of(), mut d.rc)?
+                    d.raw_complete = true
+                    compact_raw_range_coder(mut d)
+                    return
+                }
+            },
+            .None => {},
+        }
+        let avail: u64 = d.in_buf.len() - d.rc.at
+        if !eof && avail < LZMA1_LOOKAHEAD {
+            compact_raw_range_coder(mut d)
+            return
+        }
+        let known: bool = d.raw_known_size is .Some(_)
+        let known_remaining: u64 = match d.raw_known_size {
+            .Some(size) => size - produced,
+            .None => 0u64,
+        }
+        let max_remaining: u64 = if d.options.max_out > d.output_total {
+            d.options.max_out - d.output_total
+        } else {
+            0u64
+        }
+        let step: Lzma1Step = decode_raw_lzma1_symbol(
+            d.in_buf.view_of(), mut d.rc, mut d.lz.probs, mut d.lz.st, mut d.lz.work,
+            produced, max_remaining, known_remaining, known)?
+        match step {
+            .Eos => {
+                rc_require_finished(d.in_buf.view_of(), mut d.rc)?
+                d.raw_complete = true
+                compact_raw_range_coder(mut d)
+                return
+            },
+            .Bytes { count } => {
+                emit_raw_lzma1_output(mut d, mut out, count)
+                if out.len() - out_start >= LEGACY_STREAM_OUTPUT_CHUNK {
+                    compact_raw_range_coder(mut d)
+                    return
+                }
+            },
+            .BytesSizeMismatch { count } => {
+                emit_raw_lzma1_output(mut d, mut out, count)
+                fail Error.SizeMismatch
+            },
+        }
+    }
+}
+
+priv fn legacy_raw2_corrupt_fallback(
+    mut d: LegacyStreamDecoder, mut out: Vec<u8>, lookahead: Option<u8>,
+) -> () fails { Error } {
+    let comp_len: u64 = d.r2_comp
+    let unpack: u64 = d.r2_unpack
+    let remaining: u64 = std.u64.saturating_sub(d.options.max_out, d.output_total)
+    let cap: u64 = std.num.min<u64>(unpack, remaining)
+    let data: [u8] = d.in_buf.view_of()
+    let work_cap_limit: u64 = legacy_partial_work_cap_limit(d, cap)
+    let progress: LzmaPartialProgress = lzma_decode_chunk_partial_lookahead_progress(
+        mut d.lz, data, 0u64, comp_len, cap, work_cap_limit, lookahead, mut out)
+    let res: LzmaPartialResult = progress.result
+    d.r2_deferred = false
+    drop_consumed_input(mut d, progress.consumed)
+    d.output_total += res.written
+    if !res.corrupt && lookahead is .None && res.written < unpack {
+        fail Error.Truncated
+    }
+    fail Error.Corrupt
+}
+
+priv fn process_raw_lzma2(
+    mut d: LegacyStreamDecoder, mut out: Vec<u8>, eof: bool, out_start: u64,
+) -> bool fails { Error } {
+    while true {
+        if d.r2_phase is .Control {
+            if d.in_buf.len() == 0u64 {
+                if eof { fail Error.Truncated }
+                return false
+            }
+            let b: u8 = d.in_buf[0u64]
+            drop_consumed_input(mut d, 1u64)
+            if b == 0u8 {
+                d.r2_phase = .Done
+                return true
+            }
+            if b == 1u8 || b == 2u8 {
+                d.r2_control = b
+                d.r2_phase = .StoredHeader
+                continue
+            }
+            if b < 0x80u8 { fail Error.Corrupt }
+            d.r2_control = b
+            d.r2_phase = .CompressedHeader
+            continue
+        }
+        if d.r2_phase is .StoredHeader {
+            if d.in_buf.len() < 2u64 {
+                if eof {
+                    drop_consumed_input(mut d, d.in_buf.len())
+                    fail Error.Truncated
+                }
+                return false
+            }
+            let size: u64 = ((d.in_buf[0u64].to_u64() << 8u64) | d.in_buf[1u64].to_u64()) + 1u64
+            drop_consumed_input(mut d, 2u64)
+            if d.r2_control == 1u8 {
+                lzma_state_reset_dictionary(mut d.lz)
+                lzma_state_clear_props_and_state(mut d.lz)
+                d.r2_need_dict_reset = false
+            } else if d.r2_need_dict_reset {
+                fail Error.Corrupt
+            }
+            if d.output_total > d.options.max_out || size > d.options.max_out - d.output_total {
+                fail Error.OutputTooLarge
+            }
+            d.r2_stored_rem = size
+            d.r2_phase = .StoredData
+            continue
+        }
+        if d.r2_phase is .StoredData {
+            if d.r2_stored_rem == 0u64 {
+                d.r2_phase = .Control
+                continue
+            }
+            if d.in_buf.len() == 0u64 {
+                if eof { fail Error.Truncated }
+                return false
+            }
+            let added: u64 = out.len() - out_start
+            if added >= LEGACY_STREAM_OUTPUT_CHUNK { return false }
+            let take: u64 = std.num.min<u64>(d.r2_stored_rem, d.in_buf.len())
+            let room: u64 = LEGACY_STREAM_OUTPUT_CHUNK - added
+            if take > room { take = room }
+            let part: [u8] = d.in_buf.view_of()[0u64..take]
+            let dict: u64 = lzma_state_dict_size(d.lz)
+            let slack: u64 = lzma_stream_trim_slack(dict)
+            let block_limit: u64 = if d.options.max_out > d.output_total {
+                d.options.max_out - d.output_total
+            } else {
+                0u64
+            }
+            let cap_limit: u64 = stream_block_work_cap_limit(
+                dict, block_limit, slack, 65_536u64)
+            lzma_append_stored_history_limited(mut d.lz, part, cap_limit, slack)?
+            out.push_bytes(part)
+            d.output_total += take
+            drop_consumed_input(mut d, take)
+            d.r2_stored_rem -= take
+            if d.r2_stored_rem == 0u64 { d.r2_phase = .Control }
+            if out.len() - out_start >= LEGACY_STREAM_OUTPUT_CHUNK { return false }
+            continue
+        }
+        if d.r2_phase is .CompressedHeader {
+            let control: u64 = d.r2_control.to_u64()
+            let reset: u64 = (control >> 5u64) & 3u64
+            let need: u64 = if reset >= 2u64 { 5u64 } else { 4u64 }
+            if d.in_buf.len() < need {
+                if eof {
+                    drop_consumed_input(mut d, d.in_buf.len())
+                    fail Error.Truncated
+                }
+                return false
+            }
+            let unpack: u64 = ((control & 0x1fu64) << 16u64)
+                + ((d.in_buf[0u64].to_u64() << 8u64) | d.in_buf[1u64].to_u64()) + 1u64
+            let comp: u64 = ((d.in_buf[2u64].to_u64() << 8u64) | d.in_buf[3u64].to_u64()) + 1u64
+            let prop: u8 = if reset >= 2u64 { d.in_buf[4u64] } else { 0u8 }
+            drop_consumed_input(mut d, need)
+            if reset >= 2u64 { lzma_state_set_props(mut d.lz, prop)? }
+            if reset == 3u64 {
+                lzma_state_reset_dictionary(mut d.lz)
+                d.r2_need_dict_reset = false
+            } else if d.r2_need_dict_reset {
+                fail Error.Corrupt
+            }
+            if reset == 0u64 {
+                if !lzma_state_state_set(d.lz) || !lzma_state_props_set(d.lz) { fail Error.Corrupt }
+            } else {
+                if !lzma_state_props_set(d.lz) { fail Error.Corrupt }
+                lzma_state_reset_state(mut d.lz)?
+            }
+            if d.output_total > d.options.max_out || unpack > d.options.max_out - d.output_total {
+                fail Error.OutputTooLarge
+            }
+            d.r2_unpack = unpack
+            d.r2_comp = comp
+            d.r2_rollback = if reset == 0u64 { .Restore } else { .Reset }
+            d.r2_phase = .CompressedData
+            continue
+        }
+        if d.r2_phase is .CompressedData {
+            if d.r2_deferred {
+                let comp_len: u64 = d.r2_comp
+                if d.in_buf.len() <= comp_len {
+                    if !eof { return false }
+                    legacy_raw2_corrupt_fallback(mut d, mut out, .None)?
+                } else {
+                    let data: [u8] = d.in_buf.view_of()
+                    legacy_raw2_corrupt_fallback(
+                        mut d, mut out, .Some { value: data[comp_len] })?
+                }
+                return false
+            }
+            if d.in_buf.len() < d.r2_comp {
+                if !eof { return false }
+                let remaining: u64 = if d.options.max_out > d.output_total {
+                    d.options.max_out - d.output_total
+                } else {
+                    0u64
+                }
+                let cap: u64 = std.num.min<u64>(d.r2_unpack, remaining)
+                // Declared chunk payload is incomplete: no byte follows its declared end yet,
+                // so keep the isolated partial decode (no lookahead).
+                if d.in_buf.len() > 0u64 && cap > 0u64 {
+                    let work_cap_limit: u64 = legacy_partial_work_cap_limit(d, cap)
+                    let progress: LzmaPartialProgress = lzma_decode_chunk_partial_lookahead_progress(
+                        mut d.lz, d.in_buf.view_of(), 0u64, d.in_buf.len(), cap, work_cap_limit, .None, mut out)
+                    let res: LzmaPartialResult = progress.result
+                    let leftover: bool = progress.consumed < d.in_buf.len()
+                    drop_consumed_input(mut d, progress.consumed)
+                    d.output_total += res.written
+                    if res.corrupt || (res.written == cap && leftover) { fail Error.Corrupt }
+                }
+                fail Error.Truncated
+            }
+            let comp_len: u64 = d.r2_comp
+            let unpack: u64 = d.r2_unpack
+            let remaining: u64 = if d.options.max_out > d.output_total {
+                d.options.max_out - d.output_total
+            } else {
+                0u64
+            }
+            if remaining < unpack { fail Error.OutputTooLarge }
+            let data: [u8] = d.in_buf.view_of()
+            let chunk_src: [u8] = data[0u64..comp_len]
+            let old_work_len: u64 = d.lz.work.len()
+            let old_total: u64 = d.lz.total
+            let origin: u64 = old_total - old_work_len
+            let chunk_dict: u64 = lzma_state_dict_size(d.lz)
+            let chunk_slack: u64 = lzma_stream_trim_slack(chunk_dict)
+            let cap_limit: u64 = stream_block_work_cap_limit(
+                chunk_dict, remaining, chunk_slack, LZMA2_MAX_UNPACK)
+            let rollback: LzmaRollback = d.r2_rollback
+            let derr: Result<(), Error> = lzma_decode_chunk_attempt(
+                mut d.lz, chunk_src, unpack, origin, cap_limit, rollback)
+            match derr {
+                .Ok { value: _ } => {
+                    let new_len: u64 = d.lz.work.len()
+                    d.lz.total = old_total + unpack
+                    let decoded: [u8] = d.lz.work.view_of()[old_work_len..new_len]
+                    out.push_bytes(decoded)
+                    d.output_total += unpack
+                    drop_consumed_input(mut d, comp_len)
+                    d.r2_phase = .Control
+                    lzma_state_trim_chunk(mut d.lz)
+                    if out.len() - out_start >= LEGACY_STREAM_OUTPUT_CHUNK { return false }
+                    continue
+                },
+                .Err { error: _ } => {
+                    // Raw LZMA2 has no outer block csz. When the chunk payload ends at the
+                    // input buffer boundary, defer until the next nonempty feed or EOF instead
+                    // of resolving with no lookahead.
+                    if comp_len < data.len {
+                        legacy_raw2_corrupt_fallback(
+                            mut d, mut out, .Some { value: data[comp_len] })?
+                    } else if !eof {
+                        d.r2_deferred = true
+                        return false
+                    } else {
+                        legacy_raw2_corrupt_fallback(mut d, mut out, .None)?
+                    }
+                    return false
+                },
+            }
+        }
+        if d.r2_phase is .Done { return true }
+    }
+    false
+}
+
+priv fn parse_lzma_header(mut d: LegacyStreamDecoder) fails { Error } {
+    if d.options.max_streams == 0u64 { fail Error.TooManyBlocks }
+    let props: Lzma1Props = lzma1_props_decode(d.in_buf[0u64])?
+    let dict_size: u64 = std.bytes.load_u32_le(d.in_buf.view_of(), 1u64).to_u64()
+    if !lzma_dict_size_valid(dict_size) { fail Error.Malformed }
+    let eff: u64 = lzma_effective_dict_size(dict_size)
+    if eff > d.options.max_dict { fail Error.DictionaryTooLarge }
+    if !legacy_memory_fits(
+        std.u64.saturating_add(eff, LZMA1_MEMORY_BASE), d.options.max_memusage) {
+        fail Error.DictionaryTooLarge
+    }
+    let declared: u64 = std.bytes.load_u64_le(d.in_buf.view_of(), 5u64)
+    let known_size: Option<u64> = .None
+    if declared != LZMA_UNKNOWN_SIZE {
+        if declared >= (1u64 << 38u64) { fail Error.Malformed }
+        if declared > d.options.max_out { fail Error.OutputTooLarge }
+        known_size = .Some { value: declared }
+    }
+    drop_consumed_input(mut d, 13u64)
+    reset_raw_decoder(mut d, dict_size, props, known_size)
+    d.phase = .RawLzma1
+}
+
+priv fn process_legacy_input(mut d: LegacyStreamDecoder, mut out: Vec<u8>, eof: bool) -> u64 fails { Error } {
+    let out_start: u64 = out.len()
+    if d.failed { fail Error.Corrupt }
+    if d.finished { return 0u64 }
+    if d.waiting_eof {
+        if eof {
+            d.finished = true
+            return 0u64
+        }
+        if d.in_buf.len() > 0u64 { fail Error.TrailingData }
+        return 0u64
+    }
+    while !d.finished && !d.waiting_eof {
+        if d.kind is .LzmaAlone && d.phase is .LzmaHeader {
+            if d.in_buf.len() < 13u64 {
+                if eof { fail Error.Truncated }
+                return out.len() - out_start
+            }
+            parse_lzma_header(mut d)?
+            continue
+        }
+        if d.kind is .Lzip {
+            if d.phase is .LzipMagic {
+                if d.in_buf.len() < 4u64 {
+                    if eof { fail Error.Truncated }
+                    return out.len() - out_start
+                }
+                let i: u64 = 0u64
+                while i < 4u64 {
+                    if d.in_buf[i] != LZIP_MAGIC[i] { fail Error.BadMagic }
+                    i += 1u64
+                }
+                d.lzip_member_start = d.consumed
+                drop_consumed_input(mut d, 4u64)
+                if d.options.max_streams == 0u64 || d.lzip_members >= d.options.max_streams {
+                    fail Error.TooManyBlocks
+                }
+                d.phase = .LzipHeader
+                continue
+            }
+            if d.phase is .LzipHeader {
+                if d.in_buf.len() < 2u64 {
+                    if eof {
+                        drop_consumed_input(mut d, d.in_buf.len())
+                        fail Error.Truncated
+                    }
+                    return out.len() - out_start
+                }
+                if d.options.max_streams == 0u64 || d.lzip_members >= d.options.max_streams {
+                    fail Error.TooManyBlocks
+                }
+                let version: u8 = d.in_buf[0u64]
+                let coded: u8 = d.in_buf[1u64]
+                // Native liblzma consumes the version byte before rejecting an unsupported
+                // member version, then consumes the coded dictionary byte before validating it.
+                drop_consumed_input(mut d, 1u64)
+                if version > 1u8 { fail Error.UnsupportedFilter }
+                drop_consumed_input(mut d, 1u64)
+                let dict_size: u64 = lzip_dict_size(coded)?
+                let eff: u64 = lzma_effective_dict_size(dict_size)
+                if eff > d.options.max_dict { fail Error.DictionaryTooLarge }
+                if !legacy_memory_fits(
+                    std.u64.saturating_add(eff, LZMA1_MEMORY_BASE), d.options.max_memusage) {
+                    fail Error.DictionaryTooLarge
+                }
+                d.lzip_version = version
+                d.lzip_members += 1u64
+                d.lzip_member_out = 0u64
+                d.lzip_crc = 0u32
+                reset_raw_decoder(mut d, dict_size, Lzma1Props { lc: 3u8, lp: 0u8, pb: 2u8 }, .None)
+                d.phase = .RawLzma1
+                continue
+            }
+            if d.phase is .LzipFooter {
+                let footer_size: u64 = if d.lzip_version == 0u8 { 12u64 } else { 20u64 }
+                if d.in_buf.len() < footer_size {
+                    if eof {
+                        drop_consumed_input(mut d, d.in_buf.len())
+                        fail Error.Truncated
+                    }
+                    return out.len() - out_start
+                }
+                let footer: [u8] = d.in_buf.view_of()
+                let stored_crc: u32 = std.bytes.load_u32_le(footer, 0u64)
+                let stored_usize: u64 = std.bytes.load_u64_le(footer, 4u64)
+                let stored_msize: u64 = if d.lzip_version > 0u8 {
+                    std.bytes.load_u64_le(footer, 12u64)
+                } else {
+                    0u64
+                }
+                let actual_msize: u64 = (d.consumed + footer_size) - d.lzip_member_start
+                drop_consumed_input(mut d, footer_size)
+                if stored_usize != d.lzip_member_out { fail Error.SizeMismatch }
+                if !d.options.ignore_check && stored_crc != d.lzip_crc { fail Error.ChecksumMismatch }
+                if d.lzip_version > 0u8 && stored_msize != actual_msize { fail Error.SizeMismatch }
+                if d.options.single_stream {
+                    d.finished = true
+                    continue
+                }
+                d.phase = .LzipNextMagic
+                continue
+            }
+            if d.phase is .LzipNextMagic {
+                if d.in_buf.len() == 0u64 {
+                    if eof {
+                        d.finished = true
+                        return out.len() - out_start
+                    }
+                    return out.len() - out_start
+                }
+                let n: u64 = std.num.min<u64>(4u64, d.in_buf.len())
+                let i: u64 = 0u64
+                while i < n {
+                    if d.in_buf[i] != LZIP_MAGIC[i] {
+                        if i > 0u64 { drop_consumed_input(mut d, i) }
+                        d.finished = true
+                        return out.len() - out_start
+                    }
+                    i += 1u64
+                }
+                if n < 4u64 {
+                    if eof {
+                        drop_consumed_input(mut d, n)
+                        d.finished = true
+                        return out.len() - out_start
+                    }
+                    return out.len() - out_start
+                }
+                d.lzip_member_start = d.consumed
+                drop_consumed_input(mut d, 4u64)
+                if d.options.max_streams == 0u64 || d.lzip_members >= d.options.max_streams {
+                    fail Error.TooManyBlocks
+                }
+                d.phase = .LzipHeader
+                continue
+            }
+        }
+        if d.phase is .RawLzma1 {
+            process_raw_lzma1(mut d, mut out, eof, out_start)?
+            if !d.raw_complete { return out.len() - out_start }
+            if d.kind is .LzmaAlone {
+                finish_strict_raw(mut d)?
+                continue
+            }
+            if d.kind is .RawLzma1 {
+                finish_strict_raw(mut d)?
+                continue
+            }
+            if d.kind is .Lzip {
+                d.phase = .LzipFooter
+                continue
+            }
+        }
+        if d.phase is .RawLzma2 {
+            let ended: bool = process_raw_lzma2(mut d, mut out, eof, out_start)?
+            if !ended { return out.len() - out_start }
+            finish_strict_raw(mut d)?
+            continue
+        }
+        break
+    }
+    if eof && d.waiting_eof {
+        d.waiting_eof = false
+        d.finished = true
+    }
+    out.len() - out_start
+}
+
+/// Feeds one input fragment and decodes at most one output batch (or until input is exhausted).
+/// Unprocessed input stays buffered for pump; complete output before any error is appended to
+/// out and retained. At an exact-end corrupt compressed chunk, fallback waits without
+/// allocating or consuming a fake byte until the next nonempty feed supplies a real lookahead
+/// byte or finish resolves EOF; an empty feed or pump does not resolve the wait.
+pub fn LegacyStreamDecoder.feed(
+    mut d: LegacyStreamDecoder, input: [u8], mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    if d.failed { fail Error.Corrupt }
+    if d.finished { return 0u64 }
+    if input.len > 0u64 {
+        if d.waiting_eof {
+            d.failed = true
+            fail Error.TrailingData
+        }
+        d.in_buf.push_bytes(input)
+    }
+    let r: Result<u64, Error> = try {
+        .Ok(process_legacy_input(mut d, mut out, false)?)
+    } catch { e => .Err { error: e } }
+    match r {
+        .Ok { value: n } => n,
+        .Err { error: e } => {
+            d.failed = true
+            fail e
+        },
+    }
+}
+
+/// Continues decoding retained input without adding more input; returns bytes appended. Does not
+/// resolve a deferred exact-end corrupt compressed chunk (no new lookahead byte is supplied).
+pub fn LegacyStreamDecoder.pump(
+    mut d: LegacyStreamDecoder, mut out: Vec<u8>,
+) -> u64 fails { Error } {
+    if d.failed { fail Error.Corrupt }
+    if d.finished { return 0u64 }
+    let r: Result<u64, Error> = try {
+        .Ok(process_legacy_input(mut d, mut out, false)?)
+    } catch { e => .Err { error: e } }
+    match r {
+        .Ok { value: n } => n,
+        .Err { error: e } => {
+            d.failed = true
+            fail e
+        },
+    }
+}
+
+/// Declares EOF: resolves a deferred exact-end corrupt compressed chunk with no lookahead, decodes
+/// remaining complete symbols/payload before failing on truncation/corruption or bad checks, or
+/// confirms a strict stream EOF/trailing policy. Consumes the decoder and returns cumulative
+/// consumed bytes plus bytes appended by this call; complete output before an error stays in out.
+pub fn LegacyStreamDecoder.finish(
+    move d: LegacyStreamDecoder, mut out: Vec<u8>,
+) -> LegacyStreamDecoder.Summary fails { Error } {
+    if d.failed { fail Error.Corrupt }
+    if d.finished {
+        return LegacyStreamDecoder.Summary { consumed: d.consumed, written: 0u64 }
+    }
+    let r: Result<u64, Error> = try {
+        .Ok(process_legacy_input(mut d, mut out, true)?)
+    } catch { e => .Err { error: e } }
+    match r {
+        .Ok { value: n } => LegacyStreamDecoder.Summary { consumed: d.consumed, written: n },
+        .Err { error: e } => {
+            d.failed = true
+            fail e
+        },
+    }
+}
