@@ -501,7 +501,10 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     [_link invalidate];
     _link = nil;
     if (!self.window) {
-        if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
+        if (_layoutMode == BloodIosLayoutModeEdgeToEdge) {
+            _keyboardProbe.bounds = CGRectZero;
+            if (!lastTrapCode(&_callbacks)) _pendingInsets = YES;
+        }
         [self clearActiveTextInputResponder];
         [self suspend:nil];
         return;
