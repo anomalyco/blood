@@ -211,7 +211,7 @@ Head limits default to 8 KiB (`Config.max_head`) and 32 fields (`Config.max_head
 
 ## HTTP/2
 
-For HTTPS the client verifies the certificate and requires ALPN `h2`; cleartext prior knowledge requires `H2Policy { allow_http: true }`; private addresses opt in separately. The dialer connects to IPv4 only; synchronous `HostLookup` is outside the deadline.
+For HTTPS the client verifies the certificate and requires ALPN `h2`; cleartext prior knowledge requires `H2Policy { allow_http: true }`; private addresses opt in separately. The dialer connects to IPv4 and IPv6; synchronous `HostLookup` is outside the deadline.
 
 Call `socket.next(deadline)` until streams complete; match replies by stream ID. `Informational` is not final, `Reset` ends one exchange, `GoAway` reports the last stream the peer might have processed, and a nonzero `H2Error.stream` is local. Close after a connection/transport error or EOF; drain with `drain`, finish active streams, `flush`, then `close`.
 
@@ -236,4 +236,4 @@ TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStrea
 blood test pkg/http/
 ```
 
-Caveats: TLS and cryptography are pre-alpha and unaudited; WebSocket handshakes use `std.crypto` even without TLS. `ClientFetch` is single-hop and dials IPv4 only. gRPC framing and compression live outside `pkg/http`.
+Caveats: TLS and cryptography are pre-alpha and unaudited; WebSocket handshakes use `std.crypto` even without TLS. `ClientFetch` is single-hop and dials IPv4 and IPv6. gRPC framing and compression live outside `pkg/http`.

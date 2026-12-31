@@ -48,9 +48,11 @@ struct StdProof {
     summary_size: u64
     /// Packed 32-byte-per-chunk `ChunkAuth` digest table for the trailing hint slab.
     hints: Vec<u8>
+    /// Authenticated trailing slab of transitive `close_target_key`/`instance_target_key` readers.
+    targets: StdTargetSpan
 }
 
-priv const STD_PROOF_DOMAIN: str = "blood.query.std-proof.v11"
+priv const STD_PROOF_DOMAIN: str = "blood.query.std-proof.v12"
 priv const STD_PROOF_ENV_MAX: u64 = 4 * 1024 * 1024
 priv const STD_PROOF_HEAD_READ: u64 = 8192u64
 priv const STD_PROOF_CHUNK_LEN: u64 = blood.ingest.CHUNK_AUTH_MAX_BYTES
@@ -436,11 +438,24 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
             extra.push(member_product(id, .Emit))
         }
     }
+    // Seed direct runtime roots in the main wave so they instantiate alongside
+    // the rest of the library; `run_frontier` drains their live transitive
+    // `.Calls` cone before clearing wave scratch.
+    let follow: Option<FollowInstances> = if target.runtime.len() != 0 {
+        .Some(follow_instances_from_runtime(
+            target.runtime.view_of(), close_target_mask(target), members, mut extra,
+        )?)
+    } else {
+        .None
+    }
     roots.append_move(move extra)
     q.scope = .Roots(move roots)
     let view = pin_delta(mut owner, .None)?
-    let wave = run_wave(mut cache, mut owner, QueryStage<WaveRecorder> {}, q, .WhenClean, move view)?
-    if wave.issues.len() != 0 || wave.pending.len() != 0 || wave.gap is .Some(_) || cache.stats.completed != members || cache.stats.failed_roots != 0 {
+    let wave = run_wave_seeded(
+        mut cache, mut owner, QueryStage<WaveRecorder> {}, q, q.scope, q.durable.view_of(),
+        .WhenClean, move view, false, move follow,
+    )?
+    if wave.follow.unsettled || wave.issues.len() != 0 || wave.pending.len() != 0 || wave.gap is .Some(_) || cache.stats.completed != members || cache.stats.failed_roots != 0 {
         if cache.stats.prof.on {
             let sample = ""
             let shown: u64 = 0
@@ -475,7 +490,7 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
                 if shown >= 3 { break }
             }
             provide { std.sys.SystemStdio } {
-                std.sys.Stdio.eprintln("certify std unsettled: issues=${wave.issues.len()} pending=${wave.pending.len()} gap=${wave.gap is .Some(_)} completed=${cache.stats.completed}/$members failed_roots=${cache.stats.failed_roots} sample=[$sample]")
+                std.sys.Stdio.eprintln("certify std unsettled: rt_unsettled=${wave.follow.unsettled} issues=${wave.issues.len()} pending=${wave.pending.len()} gap=${wave.gap is .Some(_)} completed=${cache.stats.completed}/$members failed_roots=${cache.stats.failed_roots} sample=[$sample]")
             }
         }
         fail QueryFault.Unsettled
@@ -522,8 +537,10 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
     if owner.owner() != pin.fence { fail QueryFault.Source(.Superseded) }
     let moved: Vec<Relocation> = []
     try { install_log(mut cache, q, owner.owner(), mut wave, mut moved)? } catch { fault => { cache.close(); fail QueryFault.Cache(fault) } }
+    let (targets, target_data) = try { std_target_readers(mut cache, q.domains)? } catch { fault => { cache.close(); fail QueryFault.Cache(fault) } }
     // Release active pack mappings before renaming `$work/*.pack` (required on Windows).
     cache.close()
+    if target_data.len() > blood.codec.DERIVED_FRAME_MAX - hints_data.len() { fail QueryFault.Cache(.Exhausted) }
     let seal = cache.parent ?? fail QueryFault.MissingSeal
     if seal.pin != CacheStamp.of(owner) || !seal_shape_ok(seal) || seal.image.length != seal.image.base { fail QueryFault.Invalid }
     let st = std.sys.Fs.lstat("$work/intern.pack") ?? fail QueryFault.Cache(.Storage)
@@ -539,9 +556,9 @@ pub fn StdSource.certify(s: StdSource, move owner: blood.store_v2.Session, reque
     let proof = StdProof {
         key: s.key, tree: base.id(), prefix, library: seal.library, root: seal.image.root,
         programs, summaries: summary_digest, summary_size: stat.len,
-        hints: hints_table,
+        hints: hints_table, targets,
     }
-    let body = std_proof_frame(proof, hints_data.view_of())
+    let body = std_proof_frame(proof, hints_data.view_of(), target_data.view_of())
     try { std_require_dir(s.dir)? } catch { fault => fail QueryFault.Cache(fault) }
     // Rename atomically so concurrent readers of prior packs are never mutated in place.
     for name in staged.view_of() {
@@ -678,7 +695,7 @@ priv const STD_PROOF_LEASE_NONE: i32 = -1i32
 /// (always a real host descriptor verified via `Fs.native_fd`). Safe to call repeatedly.
 priv fn std_proof_lease_release(mut raw: i32) {
     if raw < 0i32 { return }
-    let fd = std.os.from_raw(raw)
+    let fd = provide { std.os.Libc } { std.os.from_raw(raw) }
     raw = STD_PROOF_LEASE_NONE
     provide { std.sys.SystemFs } {
         std.sys.Fs.lock(fd, .Unlock) ?? ()
@@ -802,6 +819,7 @@ fn seed_std(
     let hint_digests = std.mem.replace<Vec<u8>>(mut proof.hints, [])
     let .Some(hints) = open_std_hints_fd(
         proof_fd, proof_st, hints_off, hints_slots, move hint_digests, map_mode,
+        std_target_byte_len(proof.targets),
     ) else {
         owner.clear_backing_genesis_table()
         ordinals.close()
@@ -817,6 +835,20 @@ fn seed_std(
         ordinals.close()
         return .None
     }
+    let seeded_mask: PrefixMaskState = if options_changed || instance_changed {
+        let select: StdTargetSelect = if instance_changed { .CloseAndInstance } else { .Close }
+        let target_off = hints_off + hints_slots * 8u64
+        let .Some(words) = read_std_target_words(
+            proof_fd, proof_st, target_off, proof.targets, p.intern_len, select,
+        ) else {
+            owner.clear_backing_genesis_table()
+            ordinals.close()
+            return .None
+        }
+        .Seeded { words: move words }
+    } else {
+        .Idle
+    }
     if request.staged_genesis is .Some(_) && std_source_root(source.dir) is .None && source.genesis_dir == "" {
         owner.clear_backing_genesis_table()
         front_spec = .None
@@ -829,6 +861,7 @@ fn seed_std(
     cache.std_proof_lease = lease_guard
     lease_guard = STD_PROOF_LEASE_NONE
     cache.std_front = move front_spec
+    cache.prefix_mask = move seeded_mask
     cache.seed = .Some(p)
     // Match `borrow_workspace_seal_at`: the caller's live wave keeps its own
     // `CloseTarget`, while `std.proof` was certified at `dev_image: false, exports: [], ffi_packages: [], native_callbacks: [], state: .None`.
@@ -1018,11 +1051,12 @@ priv fn std_hints(
     (move table, move digests)
 }
 
-/// Encode `std.proof` as `[envelope(STD_PROOF_DOMAIN, packed(proof))][hints_data]` so the header
-/// (including the `ChunkAuth` digest table) and trailing hint slab publish in one atomic write.
-priv fn std_proof_frame(proof: StdProof, hints_data: [u8]) -> Vec<u8> {
+/// Encode `std.proof` as `[envelope(STD_PROOF_DOMAIN, packed(proof))][hints_data][target_data]` so
+/// the header (including `ChunkAuth` and `StdTargetSpan`) and trailing slabs publish atomically.
+priv fn std_proof_frame(proof: StdProof, hints_data: [u8], target_data: [u8] = []) -> Vec<u8> {
     let body = blood.store_v2.envelope(STD_PROOF_DOMAIN, blood_core.packed(proof))
     body.push_bytes(hints_data)
+    if target_data.len != 0u64 { body.push_bytes(target_data) }
     body
 }
 
@@ -1086,9 +1120,14 @@ priv fn read_std_proof_header(
         fail CacheFault.Stale
     }
     if proof.root != p.memo_root { fail CacheFault.Damaged }
+    if !std_target_valid(proof.targets, p.intern_len) { fail CacheFault.Damaged }
+    let target_len = std_target_byte_len(proof.targets)
     let (slots, data_len, table_len) = std_hints_layout(p.intern_len, p.members)
         ?? fail CacheFault.Damaged
-    if proof.hints.len() != table_len || before.len - env_len != data_len {
+    if proof.hints.len() != table_len ||
+        target_len > blood.codec.DERIVED_FRAME_MAX - data_len ||
+        before.len - env_len != data_len + target_len
+    {
         fail CacheFault.Damaged
     }
     let after = std.sys.Fs.stat_fd(fd) ?? fail CacheFault.Damaged
@@ -1142,7 +1181,7 @@ priv fn std_try_map_ro_fd(fd: std.os.Fd, st: std.sys.Stat) -> Option<std.ReadMap
     .Some(move map)
 }
 
-/// Open the trailing `[data_lo, st.len)` hint slab from an already-validated `std.proof`
+/// Open the `[data_lo, st.len - tail_len)` hint slab from an already-validated `std.proof`
 /// descriptor against the envelope-authenticated `digests` table. Maps lazily via
 /// [[std_try_map_ro_fd]] and [[blood.ingest.ChunkAuth]] when [[std_can_lazy_map]] holds; otherwise
 /// reads and verifies every chunk eagerly from the same `fd`.
@@ -1153,14 +1192,13 @@ priv fn open_std_hints_fd(
     slots: u64,
     move digests: Vec<u8>,
     mode: StdMapMode,
+    tail_len: u64 = 0u64,
 ) -> Option<StdHints> needs { std.sys.Fs } {
-    if !(st.kind is .File) || slots == 0u64 || data_lo >= st.len ||
-        slots > (st.len - data_lo) / 8u64
-    {
-        return .None
-    }
+    if !(st.kind is .File) || slots == 0u64 || tail_len > st.len { return .None }
+    let data_hi = st.len - tail_len
+    if data_lo >= data_hi || slots > (data_hi - data_lo) / 8u64 { return .None }
     let data_len = slots * 8u64
-    if st.len - data_lo != data_len { return .None }
+    if data_hi - data_lo != data_len { return .None }
     if std_can_lazy_map(fd, st, mode) {
         let .Ok(mapped) = try std_try_map_ro_fd(fd, st) else { return .None }
         if move mapped is .Some(map) {
@@ -1169,7 +1207,7 @@ priv fn open_std_hints_fd(
                 defer { if !keep { let _ = try std.rt.ReadView.close(rv) } }
                 if rv.len() != st.len { return .None }
                 let auth = blood.ingest.ChunkAuth.new(
-                    blood.STD_PROOF_CHUNK_DOMAIN, data_lo, st.len,
+                    blood.STD_PROOF_CHUNK_DOMAIN, data_lo, data_hi,
                     STD_PROOF_CHUNK_LEN, std.bytes.Bytes.from_vec(move digests),
                 )?
                 keep = true

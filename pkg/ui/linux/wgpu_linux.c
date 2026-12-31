@@ -41,6 +41,7 @@ UI_LINUX_DEP_LIB("wgpu_native");
 // C23 embeds shaders.wgsl.inc as the NUL-terminated ui_shaders_wgsl array.
 #include "shaders_wgsl.h"
 #include "../ui_clips.h"
+#include "../ui_png.h"
 
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.
 #define INITIAL_QUADS   4096u
@@ -148,6 +149,7 @@ struct UiGpu {
     bool                headless;
     bool                theme_light;
     uint32_t            width_pt, height_pt;
+    uint32_t            target_px_w, target_px_h; // 0 = derive roundf(pt * scale)
     uint32_t            px_w, px_h;
     float               scale;
     uint32_t            frame_ix;
@@ -443,12 +445,24 @@ static bool probe_device_lost(UiGpu *g) {
     return is_device_lost(g);
 }
 
+static uint32_t resolve_target_px(uint32_t pt, float scale, uint32_t explicit_px, uint32_t max_dim) {
+    if (explicit_px > 0u) return explicit_px > max_dim ? max_dim : explicit_px;
+    float f = roundf((float)pt * scale);
+    return !(f >= 1.0f) ? 1u : (f > (float)max_dim ? max_dim : (uint32_t)f);
+}
+
+static float resolve_viewport_pt(uint32_t pt, float scale, uint32_t explicit_px, float actual_px) {
+    if (explicit_px > 0u && isfinite(scale) && scale > 0.0f && actual_px > 0.0f) {
+        return actual_px / scale;
+    }
+    return (float)pt;
+}
+
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
     if (is_device_lost(g)) return false;
-    float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
-    uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)g->max_dim ? g->max_dim : (uint32_t)fw);
-    uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)g->max_dim ? g->max_dim : (uint32_t)fh);
+    uint32_t pw = resolve_target_px(g->width_pt, g->scale, g->target_px_w, g->max_dim);
+    uint32_t ph = resolve_target_px(g->height_pt, g->scale, g->target_px_h, g->max_dim);
     if (g->headless) {
         if (g->target_tex && g->px_w == pw && g->px_h == ph) return true;
         if (g->target_view) wgpuTextureViewRelease(g->target_view);
@@ -912,15 +926,23 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
     return g ? g->max_dim : UI_MAX_IMAGE_DIM;
 }
 
-void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+void ui_gpu_resize_px(
+    UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale
+) {
     if (!g) return;
     uint32_t next_w = width_pt > 0 ? width_pt : g->width_pt;
     uint32_t next_h = height_pt > 0 ? height_pt : g->height_pt;
+    uint32_t next_pw = px_w > g->max_dim ? g->max_dim : px_w;
+    uint32_t next_ph = px_h > g->max_dim ? g->max_dim : px_h;
     float next_sc = (isfinite(scale) && scale >= 0.25f) ? scale : g->scale;
     bool target_ready = g->headless ? (g->target_view != NULL) : g->surface_ok;
-    if (next_w == g->width_pt && next_h == g->height_pt && next_sc == g->scale && target_ready) return;
+    if (next_w == g->width_pt && next_h == g->height_pt
+        && next_pw == g->target_px_w && next_ph == g->target_px_h
+        && next_sc == g->scale && target_ready) return;
     g->width_pt = next_w;
     g->height_pt = next_h;
+    g->target_px_w = next_pw;
+    g->target_px_h = next_ph;
     if (next_sc != g->scale) {
         g->scale = next_sc;
         ui_text_set_scale(g->text, next_sc);
@@ -929,6 +951,10 @@ void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
     // Windowed surfaces reconfigure once in ui_gpu_render_scene so bursts of resize events
     // coalesce instead of recreating the swapchain on every configure.
     if (g->headless) configure_targets(g);
+}
+
+void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
+    ui_gpu_resize_px(g, width_pt, height_pt, 0u, 0u, scale);
 }
 
 void ui_gpu_retire_swapchain(UiGpu *g) {
@@ -1369,7 +1395,8 @@ uint64_t ui_gpu_render_scene(
     if (sidebar) {
         QuadInst bg;
         memset(&bg, 0, sizeof(bg));
-        bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, (float)g->height_pt };
+        float side_h = resolve_viewport_pt(g->height_pt, g->scale, g->target_px_h, (float)g->px_h);
+        bg.rect = (blood_f32x4){ 0.0f, 0.0f, sidebar_w_pt, side_h };
         bg.fill = (blood_f16x4){ (_Float16)srgb_to_lin(24), (_Float16)srgb_to_lin(24), (_Float16)srgb_to_lin(26), (_Float16)1.0f };
         g->quads[qn++] = bg;
         ui_band_mask_set(base_mask, 0u);
@@ -1558,7 +1585,14 @@ uint64_t ui_gpu_render_scene(
         wgpuQueueWriteTexture(g->queue, &dst, color_px + (size_t)cy0 * row_bytes,
                               (size_t)(cy1 - cy0) * row_bytes, &lay, &ext);
     }
-    FrameUniforms u = { .viewport_pt = { (float)g->width_pt, (float)g->height_pt }, .scale = g->scale, .frame_ix = g->frame_ix++ };
+    FrameUniforms u = {
+        .viewport_pt = {
+            resolve_viewport_pt(g->width_pt, g->scale, g->target_px_w, target_px[0]),
+            resolve_viewport_pt(g->height_pt, g->scale, g->target_px_h, target_px[1]),
+        },
+        .scale = g->scale,
+        .frame_ix = g->frame_ix++,
+    };
     wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, &u, sizeof(u));
     if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
@@ -1669,207 +1703,15 @@ uint64_t ui_gpu_render_scene(
     return present_elapsed_us(presented, t0, t1);
 }
 
-// PNG writing without a PNG library: rows filtered Sub (1), wrapped in single-block fixed-Huffman
-// deflate (falling back to stored blocks when incompressible), so the bytes need no external zlib.
-static uint32_t crc32_of(uint32_t crc, const uint8_t *p, size_t n) {
-    crc = ~crc;
-    for (size_t i = 0; i < n; i++) {
-        crc ^= p[i];
-        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
-}
-
-static void put_be32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
-
-static bool write_chunk(FILE *fp, const char *type, const uint8_t *data, uint32_t len) {
-    uint8_t head[8];
-    put_be32(head, len);
-    memcpy(head + 4, type, 4);
-    uint32_t crc = crc32_of(crc32_of(0, head + 4, 4), data, len);
-    uint8_t tail[4];
-    put_be32(tail, crc);
-    return fwrite(head, 1, 8, fp) == 8 && (len == 0 || fwrite(data, 1, len, fp) == len) && fwrite(tail, 1, 4, fp) == 4;
-}
-
-typedef struct {
-    uint8_t *out;
-    size_t   cap;
-    size_t   len;
-    uint32_t bits;
-    uint32_t nbits;
-    bool     full;
-} PngBitW;
-
-static void png_bw_put(PngBitW *bw, uint32_t val, uint32_t n) {
-    if (bw->full) return;
-    bw->bits |= val << bw->nbits;
-    bw->nbits += n;
-    while (bw->nbits >= 8u) {
-        if (bw->len >= bw->cap) { bw->full = true; bw->nbits = 0u; bw->bits = 0u; return; }
-        bw->out[bw->len++] = (uint8_t)bw->bits;
-        bw->bits >>= 8u;
-        bw->nbits -= 8u;
-    }
-}
-
-static void png_bw_huff(PngBitW *bw, uint32_t code, uint32_t n) {
-    uint32_t rev = 0u;
-    for (uint32_t i = 0u; i < n; i++) rev = (rev << 1u) | ((code >> i) & 1u);
-    png_bw_put(bw, rev, n);
-}
-
-static void png_bw_sym(PngBitW *bw, uint32_t sym) {
-    if (sym <= 143u)      png_bw_huff(bw, 0x30u + sym, 8u);
-    else if (sym <= 255u) png_bw_huff(bw, 0x190u + (sym - 144u), 9u);
-    else if (sym <= 279u) png_bw_huff(bw, sym - 256u, 7u);
-    else                  png_bw_huff(bw, 0xC0u + (sym - 280u), 8u);
-}
-
-static uint32_t adler32_of(const uint8_t *p, size_t n) {
-    uint32_t a = 1u, b = 0u;
-    size_t i = 0u;
-    while (i < n) {
-        size_t chunk = n - i;
-        if (chunk > 5552u) chunk = 5552u;
-        for (size_t k = 0u; k < chunk; k++) { a += p[i + k]; b += a; }
-        a %= 65521u;
-        b %= 65521u;
-        i += chunk;
-    }
-    return (b << 16u) | a;
-}
-
-// Single-block RFC 1950/1951 fixed-Huffman LZ77 deflate; keeps zero extra shared-library deps
-// (no libz/libpng link entry). Returns 0 if cap is reached or hash allocation fails.
-static size_t zlib_deflate_fixed(const uint8_t *src, size_t n, uint8_t *out, size_t cap, uint32_t adler) {
-    static const uint16_t lbase[29] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
-    };
-    static const uint8_t lext[29] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
-    };
-    static const uint16_t dbase[30] = {
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-    };
-    static const uint8_t dext[30] = {
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-    };
-    enum { HASH_BITS = 14, HASH_SIZE = 1 << HASH_BITS, HASH_MASK = HASH_SIZE - 1 };
-    if (cap < 10u) return 0u;
-    uint32_t *ht = calloc((size_t)HASH_SIZE, sizeof(uint32_t));
-    if (!ht) return 0u;
-    out[0] = 0x78u;
-    out[1] = 0x01u;
-    PngBitW bw = { .out = out + 2, .cap = cap - 6u };
-    png_bw_put(&bw, 3u, 3u); // BFINAL=1, BTYPE=01 (fixed Huffman)
-    size_t i = 0u;
-    while (i < n && !bw.full) {
-        size_t best_len = 0u, best_dist = 0u;
-        if (i + 3u <= n) {
-            uint32_t h = ((uint32_t)src[i] << 16u) | ((uint32_t)src[i + 1u] << 8u) | src[i + 2u];
-            h = (h * 0x1E35A7BDu) >> (32u - HASH_BITS);
-            uint32_t prev1 = ht[h & HASH_MASK];
-            ht[h & HASH_MASK] = (uint32_t)(i + 1u); // 1-based so 0 marks empty; n <= 0x7FFFFFFF
-            if (prev1 > 0u) {
-                size_t p = (size_t)(prev1 - 1u);
-                size_t dist = i - p;
-                if (dist >= 1u && dist <= 32768u &&
-                    src[p] == src[i] && src[p + 1u] == src[i + 1u] && src[p + 2u] == src[i + 2u]) {
-                    size_t lim = n - i;
-                    if (lim > 258u) lim = 258u;
-                    size_t ml = 3u;
-                    while (ml < lim && src[p + ml] == src[i + ml]) ml++;
-                    best_len = ml;
-                    best_dist = dist;
-                }
-            }
-        }
-        if (best_len >= 3u) {
-            uint32_t li = 0u;
-            while (li < 28u && best_len >= (size_t)lbase[li + 1u]) li++;
-            png_bw_sym(&bw, 257u + li);
-            if (lext[li]) png_bw_put(&bw, (uint32_t)(best_len - lbase[li]), lext[li]);
-            uint32_t di = 0u;
-            while (di < 29u && best_dist >= (size_t)dbase[di + 1u]) di++;
-            png_bw_huff(&bw, di, 5u);
-            if (dext[di]) png_bw_put(&bw, (uint32_t)(best_dist - dbase[di]), dext[di]);
-            i += best_len;
-        } else {
-            png_bw_sym(&bw, src[i++]);
-        }
-    }
-    free(ht);
-    png_bw_sym(&bw, 256u);
-    if (bw.nbits > 0u) png_bw_put(&bw, 0u, 8u - bw.nbits);
-    if (bw.full) return 0u;
-    size_t total = 2u + bw.len;
-    put_be32(out + total, adler);
-    return total + 4u;
-}
-
 static bool write_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
-    if (!path || !rgba || w == 0u || h == 0u || (size_t)w > (SIZE_MAX - 1u) / 4u) return false;
-    size_t bpr = (size_t)w * 4u;
-    size_t row = bpr + 1u;
-    if ((size_t)h > SIZE_MAX / row) return false;
-    size_t raw_len = row * (size_t)h;
-    if (raw_len > 0x7FFFFFFFu) return false;
-    size_t blocks = (raw_len + 65534u) / 65535u;
-    size_t z_cap = 2u + raw_len + blocks * 5u + 4u;
-    if (z_cap > 0x7FFFFFFFu) return false;
-    uint8_t *raw = malloc(raw_len);
-    uint8_t *z = malloc(z_cap);
-    if (!raw || !z) { free(raw); free(z); return false; }
-    // PNG Sub filter (1): turns flat UI fills and horizontal gradients into zero runs.
-    for (uint32_t y = 0u; y < h; y++) {
-        uint8_t *dst = raw + (size_t)y * row;
-        const uint8_t *src = rgba + (size_t)y * bpr;
-        dst[0] = 1u;
-        for (size_t x = 0u; x < bpr; x++) {
-            dst[1u + x] = (uint8_t)(src[x] - (x >= 4u ? src[x - 4u] : 0u));
-        }
-    }
-    uint32_t adler = adler32_of(raw, raw_len);
-    size_t o = zlib_deflate_fixed(raw, raw_len, z, z_cap, adler);
-    if (o == 0u) {
-        z[0] = 0x78u;
-        z[1] = 0x01u;
-        o = 2u;
-        size_t left = raw_len, pos = 0u;
-        while (left > 0u) {
-            uint16_t n = (uint16_t)(left > 65535u ? 65535u : left);
-            z[o++] = left <= 65535u ? 1u : 0u;
-            uint16_t nn = (uint16_t)~n;
-            z[o++] = (uint8_t)n; z[o++] = (uint8_t)(n >> 8u);
-            z[o++] = (uint8_t)nn; z[o++] = (uint8_t)(nn >> 8u);
-            memcpy(z + o, raw + pos, n);
-            o += n;
-            pos += n;
-            left -= n;
-        }
-        put_be32(z + o, adler);
-        o += 4u;
-    }
-    free(raw);
+    if (!path) return false;
+    uint8_t *z = NULL;
+    uint32_t z_len = 0u;
+    if (!ui_png_encode_zlib(rgba, w, h, &z, &z_len)) return false;
     FILE *fp = fopen(path, "wb");
     bool ok = fp != NULL;
     if (ok) {
-        static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
-        uint8_t ihdr[13];
-        put_be32(ihdr, w);
-        put_be32(ihdr + 4, h);
-        ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-        static const uint8_t srgb_intent[1] = { 0 }; // Perceptual sRGB
-        ok = fwrite(sig, 1, 8, fp) == 8 && write_chunk(fp, "IHDR", ihdr, 13) &&
-             write_chunk(fp, "sRGB", srgb_intent, 1) &&
-             write_chunk(fp, "IDAT", z, (uint32_t)o) && write_chunk(fp, "IEND", NULL, 0);
+        ok = ui_png_write_stream(fp, w, h, z, z_len);
         ok = fclose(fp) == 0 && ok;
     }
     free(z);
@@ -2128,6 +1970,12 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 
 void ui_gpu_set_theme(UiGpu *g, bool light) { (void)g; (void)light; }
+
+void ui_gpu_resize_px(
+    UiGpu *g, uint32_t width_pt, uint32_t height_pt, uint32_t px_w, uint32_t px_h, float scale
+) {
+    (void)g; (void)width_pt; (void)height_pt; (void)px_w; (void)px_h; (void)scale;
+}
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;
@@ -2667,6 +2515,8 @@ float ui_text_measure(
     MeasureSizedFont *ef = NULL;
     bool ef_tried = false;
     bool has_emoji = g_measure.emoji.set && g_measure.emoji_buf != NULL;
+    uint32_t failed_emoji_start = 0u;
+    uint32_t failed_emoji_end = 0u;
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; ) {
         uint32_t cl = info[i].cluster;
@@ -2686,7 +2536,7 @@ float ui_text_measure(
             i++;
             continue;
         }
-        if (has_emoji) {
+        if (has_emoji && !(cl >= failed_emoji_start && cl < failed_emoji_end)) {
             uint32_t b1 = ui_emoji_span_end(text, tlen, cl, info[i].codepoint == 0u);
             uint32_t next_off = ui_utf8_next_off(text, tlen, cl);
             bool ltr_ok = i == 0u || info[i - 1u].cluster <= cl;
@@ -2703,7 +2553,8 @@ float ui_text_measure(
                     unsigned int en = 0;
                     const hb_glyph_info_t *ei = hb_buffer_get_glyph_infos(g_measure.emoji_buf, &en);
                     const hb_glyph_position_t *ep = hb_buffer_get_glyph_positions(g_measure.emoji_buf, &en);
-                    if (ui_emoji_shaped_ok(ei, en, text + cl, b1 - cl)) {
+                    uint32_t fail_end = ui_emoji_shape_fail_end(ei, en, text + cl, b1 - cl);
+                    if (fail_end == 0u) {
                         for (unsigned int k = 0; k < en; k++) {
                             if (ei[k].codepoint != 0u) {
                                 w_px += ((double)ep[k].x_advance / 64.0) * (double)ef->bitmap_scale;
@@ -2713,6 +2564,8 @@ float ui_text_measure(
                         while (i < count && info[i].cluster >= cl && info[i].cluster < b1) i++;
                         continue;
                     }
+                    failed_emoji_start = cl;
+                    failed_emoji_end = cl + fail_end;
                 }
             }
         }
