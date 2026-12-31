@@ -808,11 +808,11 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         legacyStableLeft = legacyStableTop = legacyStableRight = legacyStableBottom = 0;
     }
 
-    // On API 28-29, DecorView consumes stable insets before onApplyWindowInsets.
-    private WindowInsets legacyStableInsets(WindowInsets current) {
-        if (current.hasStableInsets()) return current;
-        WindowInsets root = getRootWindowInsets();
-        return root != null ? root : current;
+    // On API 28-29, DecorView and parents may consume stable insets before
+    // onApplyWindowInsets; drop any system-window inset already consumed above.
+    private static int legacyStableEdge(int rootStable, int rootSys, int currentSys) {
+        long consumed = Math.max(0L, (long) rootSys - currentSys);
+        return (int) Math.max(0L, (long) rootStable - consumed);
     }
 
     private void updateEdges(WindowInsets current) {
@@ -822,11 +822,26 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     private void updateEdges(WindowInsets current, boolean allowStep) {
         if (!ready || current == null) return;
         if (Build.VERSION.SDK_INT < 30) {
-            WindowInsets stable = legacyStableInsets(current);
-            int left = stable.getStableInsetLeft();
-            int top = stable.getStableInsetTop();
-            int right = stable.getStableInsetRight();
-            int bottom = stable.getStableInsetBottom();
+            int left = 0, top = 0, right = 0, bottom = 0;
+            if (current.hasStableInsets()) {
+                left = current.getStableInsetLeft();
+                top = current.getStableInsetTop();
+                right = current.getStableInsetRight();
+                bottom = current.getStableInsetBottom();
+            } else {
+                WindowInsets root = getRootWindowInsets();
+                if (root != null) {
+                    left = legacyStableEdge(root.getStableInsetLeft(),
+                            root.getSystemWindowInsetLeft(), current.getSystemWindowInsetLeft());
+                    top = legacyStableEdge(root.getStableInsetTop(),
+                            root.getSystemWindowInsetTop(), current.getSystemWindowInsetTop());
+                    right = legacyStableEdge(root.getStableInsetRight(),
+                            root.getSystemWindowInsetRight(), current.getSystemWindowInsetRight());
+                    bottom = legacyStableEdge(root.getStableInsetBottom(),
+                            root.getSystemWindowInsetBottom(),
+                            current.getSystemWindowInsetBottom());
+                }
+            }
             if (current.equals(edges)
                     && left == legacyStableLeft && top == legacyStableTop
                     && right == legacyStableRight && bottom == legacyStableBottom) {
