@@ -2,7 +2,8 @@
 
 > [!WARNING]
 > **EARLY PRE-ALPHA and UNAUDITED bindings.** APIs will change. Upstream AWS-LC and reference
-> Argon2 are maintained separately; these Blood bindings and `crypto_shim.c` are unaudited. This
+> Argon2 are maintained separately; these Blood bindings, `crypto_shim.c`, and
+> `crypto_asym_shim.c` are unaudited. This
 > package makes **no FIPS validation claim**.
 
 AWS-LC + reference Argon2 backend for [`crypto.Crypto`](../) (`pkg/crypto`), exposing
@@ -20,12 +21,14 @@ with `anomaly_awslc_`, `phc-winner-argon2` `20190702` prefixed with `anomaly_arg
 - **Shared archive with `tls.awslc`:** `crypto.awslc` and `tls.awslc` pin the exact same
   `awslc-5.19.0-1` archive SHA-256s, so they share one cache entry and link cleanly in the same
   binary.
-- **Capabilities and trust boundary:** `crypto.awslc` declares `caps: []` (all 10 `crypto.Crypto`
-  operations are deterministic; `test_caps: [.Scheduler]` is used only by its own concurrency test),
-  uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 8 `blood_crypto_*` functions. All raw
+- **Capabilities and trust boundary:** `crypto.awslc` declares `caps: [.Random]` for AWS-LC's own
+  OS-seeded DRBG (used for ECDSA nonces, RSA-PSS salt, and RSA blinding; `Live` does not add
+  `std.sys.Random` to `needs` and does not obey a mocked `std.sys.Random`). It implements all 19
+  `crypto.Crypto` operations (`test_caps: [.Scheduler]` is used only by its own concurrency test),
+  uses zero `std.Unsafe`, and restricts `ffi.symbols` to the 14 `blood_crypto_*` functions. All raw
   operations on `Sys` are `priv fn`. Linking this package executes trusted native C code from
-  `crypto_shim.c`, `libanomaly_awslc_crypto`, and `libanomaly_argon2` with host process privileges;
-  Blood does not sandbox foreign code.
+  `crypto_shim.c`, `crypto_asym_shim.c`, `libanomaly_awslc_crypto`, and `libanomaly_argon2` with
+  host process privileges; Blood does not sandbox foreign code.
 
 ## Wiring
 
@@ -35,10 +38,10 @@ There is no `default` layer and no silent fallback to `crypto.Unaudited`. Opt in
 ```blood
 Package {
     name: "my_app"
-    caps: []
+    caps: [.Random]
     deps: [
         Dep { name: "crypto" },
-        Dep { name: "crypto.awslc", allow_ffi: true },
+        Dep { name: "crypto.awslc", allow_ffi: true, caps: [.Random] },
     ]
 }
 ```
@@ -60,14 +63,16 @@ provide { crypto.awslc.Sys, crypto.awslc.Live } {
 | `argon2_hash_into` | `argon2_ctx` (`libanomaly_argon2`) | Argon2d/i/id, v`0x13`, `lanes = parallelism`, `threads = 1` |
 | `ed25519_{public_key,sign,verify}` | `ED25519_keypair_from_seed`, `ED25519_sign`, `ED25519_verify` | Stack-only; see strictness note below |
 | `aes_gcm_{seal,open}_into` | `EVP_AEAD_CTX_seal`, `EVP_AEAD_CTX_open_gather` | 12 B nonce, 16 B tag, `size_t` lengths |
+| `rsa_{public_key,sign,verify}` | `EVP_parse_private_key`, `EVP_DigestSign`, `EVP_DigestVerify` | Strict PKCS#8 DER, `2048..=8192`-bit odd `n`, odd `65537 <= e < 2^33`, PKCS#1 v1.5 and PSS (MGF1 = digest, `salt_len = digest_len`) |
+| `p256_{public_key,sign,verify}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}` | SHA-256, 64 B IEEE P1363 `r \|\| s`, on-curve and non-identity check |
+| `p384_{public_key,sign,verify}` | `EC_POINT_mul`, `EC_POINT_oct2point`, `ECDSA_do_{sign,verify}` | SHA-384, 96 B IEEE P1363 `r \|\| s`, on-curve and non-identity check |
 
 - **Stateless and thread-safe:** unlike OpenSSL 3, AWS-LC needs no `OSSL_LIB_CTX`, provider
   fetching, or `OPENSSL_CONF` suppression. Every C call clears `ERR_clear_error()` on entry and exit
   and zeroizes temporary secret buffers (such as the 64-byte expanded Ed25519 private key) and
   failed outputs with `OPENSSL_cleanse`.
 - **Argon2:** runs all `parallelism` lanes sequentially on the calling thread (`threads = 1`) so
-  output matches RFC 9106 identically without spawning hidden OS threads inside a `caps: []`
-  package.
+  output matches RFC 9106 identically without spawning hidden OS threads.
 - **PBKDF2 iterations:** AWS-LC's `PKCS5_PBKDF2_HMAC` rejects `iterations > INT_MAX`
   (`2_147_483_647`); `live.blood` fails `crypto.Error.InvalidParams` before calling `Sys`.
 - **AES-GCM error hygiene:** `live.blood` enforces 16/32-byte keys, `sealed.len() >= 16`, NIST

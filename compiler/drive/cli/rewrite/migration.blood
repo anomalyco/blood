@@ -43,6 +43,8 @@ priv struct BlockerSites {
     priv local_owners: Map<blood.Hash, (blood.ingest.Lineage, str)>
     priv decl_sites: Map<blood.Hash, (str, u64)>
     priv op_by_path: Map<str, u64>
+    /// Empty by default so callers that omit it skip no post-stage faults.
+    priv prior_outside_faults: Set<Vec<u8>> = Set.new()
 }
 
 /// Open `path` with `O_NOFOLLOW | O_NONBLOCK`, verify it is a regular UTF-8 file within
@@ -157,6 +159,66 @@ priv fn faults_have_unbound(faults: [blood.ingest.LocatedFault]) -> bool {
         }
     }
     false
+}
+
+/// Canonical byte key for matching a post-stage `LocatedFault` against a pre-existing M2 fault
+/// outside `--in`. For standard `UnboundName` diagnostics recognized by `UnboundHint.parse`,
+/// clears trailing did-you-mean suggestions via `UnboundHint.apply` because they can change when
+/// `assumed_public` overlays differ between pre-stage, candidate stage, and the no-overlay probe;
+/// custom second arguments (such as visibility messages) and `UnboundHint.Kind.Layer` stay
+/// distinct from plain `.Name` diagnostics.
+priv fn pack_located_fault(lf: blood.ingest.LocatedFault) -> Vec<u8> {
+    let out: Vec<u8> = []
+    bind.Pack.pack(lf.path, mut out.items)
+    bind.Pack.pack(lf.span.lo.to_u64(), mut out.items)
+    bind.Pack.pack(lf.span.hi.to_u64(), mut out.items)
+    bind.Pack.pack(lf.whole_file, mut out.items)
+    bind.Pack.pack(lf.diags.len(), mut out.items)
+    for d in lf.diags {
+        if d.code is .UnboundName && d.args.len() > 1 && blood.resolve.UnboundHint.parse(d) is .Some(hint) {
+            let trimmed = d.clone()
+            let body = match hint.kind {
+                .Name => ""
+                .Layer => blood.resolve.unknown_layer_message(hint.missed, "")
+            }
+            hint.apply(mut trimmed, body)
+            bind.Pack.pack(trimmed, mut out.items)
+        } else {
+            bind.Pack.pack(d, mut out.items)
+        }
+    }
+    out
+}
+
+priv fn has_unseen_fault(faults: [blood.ingest.LocatedFault], prior: Set<Vec<u8>>) -> bool {
+    if prior.is_empty() { return faults.len() > 0 }
+    for lf in faults {
+        if !prior.contains(pack_located_fault(lf)) { return true }
+    }
+    false
+}
+
+/// Splits M2-only staging faults (caller must have checked `Candidate.has_projection_meta()`) into
+/// `(in_scope, outside)` when `--in` filters are active. Whole-file, duplicate-owner, unattributed,
+/// and non-local faults stay in `in_scope` so they always fail closed.
+priv fn split_scoped_m2_faults(
+    move faults: Vec<blood.ingest.LocatedFault>,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    filters: [(str, str)],
+) -> (Vec<blood.ingest.LocatedFault>, Vec<blood.ingest.LocatedFault>) {
+    if filters.len() == 0 { return (move faults, []) }
+    let in_scope: Vec<blood.ingest.LocatedFault> = []
+    let outside: Vec<blood.ingest.LocatedFault> = []
+    for lf in move faults {
+        if lf.path != "" && !lf.whole_file && lf.duplicate_owner() is .None
+            && digests.contains(lf.path) && !matches_any_filter(lf.path, filters)
+        {
+            outside.push(move lf)
+        } else {
+            in_scope.push(move lf)
+        }
+    }
+    (in_scope, outside)
 }
 
 /// Discovered package with the longest `name.` prefix matching `symbol`.
@@ -969,7 +1031,12 @@ priv fn verify_staged_plan(
         }
         if !edits_changed {
             if post_collision is .Some(name) { blocked.push(std_collision_blocker(locs.migration_path, name)) }
-            for lf in post_faults { blocked.push(fault_to_blocked(lf, ops, drafts, locs)) }
+            for lf in post_faults {
+                if !locs.prior_outside_faults.is_empty() && locs.prior_outside_faults.contains(pack_located_fault(lf)) {
+                    continue
+                }
+                blocked.push(fault_to_blocked(lf, ops, drafts, locs))
+            }
             return .Ok(blocked)
         }
     }
@@ -1071,11 +1138,14 @@ priv fn build_rewrite_plan_with_std(
     }
     let retired = RetiredExternals {}
     let used_retired_overlay = false
+    let overlay_cleared_fault = false
+    let outside_faults: Vec<blood.ingest.LocatedFault> = []
     let orig_faults = std.mem.replace(mut pre_cand.faults, [])
-    let had_unbound = faults_have_unbound(orig_faults.view_of())
     // `stage_v3` stops before M2 (no projection metadata) on any M1 or derive-planning fault,
     // which overlays cannot fix; any M2-only fault set (including `UnboundName`, `NotBuiltYet`,
-    // `TypeArgument`, and non-whole-file `Syntax`) may retry.
+    // `TypeArgument`, and non-whole-file `Syntax`) may retry, and M2-only faults in local files
+    // outside `--in` are held aside until `plan.local_moves` is known (M1 already finalized the
+    // whole-workspace `NameIndex` for cross-file resolution inside `--in`).
     let allow_absent: Option<bool> = match retired_policy {
         .OverlayExternal { allow_absent_std_dest, .. } if pre_cand.has_projection_meta() =>
             .Some(allow_absent_std_dest)
@@ -1083,7 +1153,14 @@ priv fn build_rewrite_plan_with_std(
     }
     match allow_absent {
         .None => if orig_faults.len() > 0 {
-            return .Err(rewrite_stage_error(disk, move orig_faults, capture.delta, fmt, hints_dir, current_version, hint_cmd))
+            if !pre_cand.has_projection_meta() {
+                return .Err(rewrite_stage_error(disk, move orig_faults, capture.delta, fmt, hints_dir, current_version, hint_cmd))
+            }
+            let (in_scope, out_scope) = split_scoped_m2_faults(move orig_faults, digests, filters)
+            if in_scope.len() > 0 {
+                return .Err(rewrite_stage_error(disk, move in_scope, capture.delta, fmt, hints_dir, current_version, hint_cmd))
+            }
+            outside_faults = move out_scope
         }
         .Some(allow_std) => {
             // Also collect on fault-free stages: retired external companions on a surviving
@@ -1093,21 +1170,44 @@ priv fn build_rewrite_plan_with_std(
             )
             if orig_faults.len() > 0 {
                 if retired.ext_names.len() == 0 && retired.local_names.len() == 0 {
-                    return .Err(rewrite_stage_error(disk, move orig_faults, capture.delta, fmt, hints_dir, current_version, hint_cmd))
-                }
-                used_retired_overlay = true
-                let meta = blood.ingest.StageMeta.Projection {
-                    assumed_public: retired.ext_names.clone(), fallback: fallback_meta(retired.local_names.view_of()),
-                }
-                pre_cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers(), meta)? } catch {
-                    blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
-                    blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
-                }
-                if pre_cand.faults.len() > 0 {
-                    // When retrying without `UnboundName`, keep the original staging faults so
-                    // unrelated M2 errors are reported without overlay noise.
-                    let shown = if had_unbound { std.mem.take(mut pre_cand.faults) } else { move orig_faults }
-                    return .Err(rewrite_stage_error(disk, move shown, capture.delta, fmt, hints_dir, current_version, hint_cmd))
+                    let (in_scope, out_scope) = split_scoped_m2_faults(move orig_faults, digests, filters)
+                    if in_scope.len() > 0 {
+                        return .Err(rewrite_stage_error(disk, move in_scope, capture.delta, fmt, hints_dir, current_version, hint_cmd))
+                    }
+                    outside_faults = move out_scope
+                } else {
+                    used_retired_overlay = true
+                    let (orig_in, orig_out) = split_scoped_m2_faults(move orig_faults, digests, filters)
+                    let had_unbound_in = faults_have_unbound(orig_in.view_of())
+                    let meta = blood.ingest.StageMeta.Projection {
+                        assumed_public: retired.ext_names.clone(), fallback: fallback_meta(retired.local_names.view_of()),
+                    }
+                    pre_cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers(), meta)? } catch {
+                        blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
+                        blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
+                    }
+                    if pre_cand.faults.len() > 0 {
+                        if !pre_cand.has_projection_meta() {
+                            return .Err(rewrite_stage_error(disk, std.mem.take(mut pre_cand.faults), capture.delta, fmt, hints_dir, current_version, hint_cmd))
+                        }
+                        let (in_scope, out_scope) = split_scoped_m2_faults(std.mem.take(mut pre_cand.faults), digests, filters)
+                        if in_scope.len() > 0 {
+                            // When retrying without `UnboundName`, keep the original staging faults
+                            // so unrelated M2 errors are reported without overlay noise.
+                            let shown = if had_unbound_in || orig_in.len() == 0 { move in_scope } else { move orig_in }
+                            return .Err(rewrite_stage_error(disk, move shown, capture.delta, fmt, hints_dir, current_version, hint_cmd))
+                        }
+                        overlay_cleared_fault = if !orig_in.is_empty() {
+                            true
+                        } else {
+                            let post_out_keys: Set<Vec<u8>> = Set.new()
+                            for lf in out_scope { let _ = post_out_keys.insert(pack_located_fault(lf)) }
+                            has_unseen_fault(orig_out.view_of(), post_out_keys)
+                        }
+                        outside_faults = move out_scope
+                    } else {
+                        overlay_cleared_fault = true
+                    }
                 }
             }
         }
@@ -1186,15 +1286,28 @@ priv fn build_rewrite_plan_with_std(
         .Ok(p) => p
         .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_migration", message, fmt, 2))
     }
-    if plan.is_empty() { return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), blocked: [], notes: [], used_retired_overlay, retired_remaining: used_retired_overlay }) }
+    // A local declaration move must resolve every file outside `--in` to rule out hidden references
+    // or name capture, so fail closed with the outside M2 diagnostics when any outside file failed.
+    if outside_faults.len() > 0 && plan.local_moves.len() > 0 {
+        return .Err(rewrite_stage_error(disk, move outside_faults, capture.delta, fmt, hints_dir, current_version, hint_cmd))
+    }
+    if plan.is_empty() { return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), blocked: [], notes: [], used_retired_overlay, retired_remaining: overlay_cleared_fault }) }
 
+    let prior_outside_faults: Set<Vec<u8>> = Set.new()
+    let faulted_outside: Set<str> = Set.new()
+    for lf in outside_faults {
+        let _ = prior_outside_faults.insert(pack_located_fault(lf))
+        let _ = faulted_outside.insert(lf.path.clone())
+    }
     let ops = capture.delta.ops.view_of()
     let op_by_path: Map<str, u64> = Map.with_capacity(ops.len())
     let scan_order: Vec<u64> = []
     for oi in 0..ops.len() {
         if ops[oi] is .Upsert { unit } {
             op_by_path.insert(unit.path.clone(), oi)
-            if digests.contains(unit.path) && plan.may_match(unit.text) { scan_order.push(oi) }
+            if digests.contains(unit.path) && !faulted_outside.contains(unit.path) && plan.may_match(unit.text) {
+                scan_order.push(oi)
+            }
         }
     }
 
@@ -1239,7 +1352,7 @@ priv fn build_rewrite_plan_with_std(
         drafts.insert(oi, move fp)
     }
 
-    let locs = BlockerSites { migration_path: migration_path.clone(), local_owners, decl_sites, op_by_path }
+    let locs = BlockerSites { migration_path: migration_path.clone(), local_owners, decl_sites, op_by_path, prior_outside_faults }
     for b in plan.blocked {
         push_rule_blocker(mut blocked, target_by_from.get_cloned(b.symbol), b.symbol, b.message, ops, locs)
     }
@@ -1280,15 +1393,15 @@ priv fn build_rewrite_plan_with_std(
         let has_absent_dest = for dest in plan.external_destinations {
             if pre_proj.find_public(dest) is .None || retired.origins.contains(canon_symbol_key(dest)) { break true }
         } else { false }
-        if used_retired_overlay || has_absent_dest {
+        if overlay_cleared_fault || has_absent_dest {
             match splice_candidate_delta(capture.delta, drafts, filters, fmt) {
-                .Ok(.None) => { retired_remaining = used_retired_overlay }
+                .Ok(.None) => { retired_remaining = overlay_cleared_fault }
                 .Ok(.Some(cand_delta)) => {
                     let probe = try { lib.stage(cand_delta, .WhenClean, ingest_workers(), .Projection {})? } catch {
                         blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "candidate staging failed: $what", fmt, 1))
                         blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "candidate staging hit an unsupported construct", fmt, 1))
                     }
-                    retired_remaining = probe.faults.len() > 0
+                    retired_remaining = has_unseen_fault(probe.faults.view_of(), locs.prior_outside_faults)
                 }
                 .Err(err) => return .Err(err)
             }

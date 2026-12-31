@@ -146,6 +146,21 @@ enum {
     BLOOD_IOS_MENU_FLAG_HAS_CLIP           = 1u << 7,
 };
 
+// ui.Menu v1 wire constants (pkg/ui/menu.blood), pinned in seams_tests.blood.
+enum {
+    BLOOD_IOS_MENU_WIRE_VERSION      = 1u,
+    BLOOD_IOS_MENU_TAG_ITEM          = 1u,
+    BLOOD_IOS_MENU_TAG_LINE          = 2u,
+    BLOOD_IOS_MENU_TAG_SUBMENU_START = 3u,
+    BLOOD_IOS_MENU_TAG_SUBMENU_END   = 4u,
+    BLOOD_IOS_MENU_ITEM_ENABLED      = 1u,
+    BLOOD_IOS_MENU_ITEM_CHECKED      = 2u,
+    BLOOD_IOS_MENU_ITEM_HAS_KEY      = 4u,
+    BLOOD_IOS_MAX_MENU_DEPTH         = 8u,
+    BLOOD_IOS_MAX_MENU_NODES         = 512u,
+    BLOOD_IOS_MAX_MENU_LABEL_BYTES   = 256u,
+};
+
 // EditorSync flags (u16 at offset 72; bits 14..15 are wire-only presence bits).
 enum {
     BLOOD_IOS_EDITOR_FLAG_SECRET             = 1u << 0,

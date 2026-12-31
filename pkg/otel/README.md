@@ -85,7 +85,7 @@ blood test --release pkg/otel/
 
 ## Scope & limitations
 
-- **Signals**: Metrics and logs provide request models and protobuf codecs, not recording SDKs. Exemplars, exponential histograms, summaries, and log bodies with key-value lists or heterogeneous arrays are not modeled.
+- **Signals**: Metrics and logs provide request models and protobuf codecs, not recording SDKs. Exemplars, exponential histograms, summaries, and log bodies with key-value lists are not modeled.
 - **Transport**: Core `pkg/otel` contains no network transport. OTLP/gRPC export of traces, metrics, and logs lives in [`pkg/otel/grpc`](grpc/) (`otel.grpc`); OTLP/HTTP export of traces, metrics, and logs, retries, and `http.ClientHeaders` adapters live in [`pkg/otel/http`](http/) (`otel.http`).
 - **Batch scheduling**: `BatchProcessor` and `SharedBatchProcessor` provide explicit `should_flush`, `take_batch`, `take_batch_into`, and `take_batch_up_to_into` primitives rather than spawning a hidden background thread; callers running periodic background export drive `SharedBatchProcessor` from their own `std.tasks` scope.
 - **Propagation**: W3C Trace Context and W3C Baggage are supported; legacy B3 / Jaeger header formats are not included.
