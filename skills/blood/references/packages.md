@@ -43,6 +43,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `epub` (early) | EPUB container reading and writing | pure |
 | `gguf` (early) | GGUF model headers, metadata and tensor tables | pure |
 | `html` (early) | entities and escaping | pure |
+| `jsonschema` (early) | JSON Schema Draft 2020-12 validation | pure |
 | `md` | Markdown and GFM to HTML or terminal text | pure |
 | `mermaid` | Mermaid diagrams, laid out and exported as SVG | pure |
 | `msgpack` (early) | MessagePack encoding and decoding | pure |
