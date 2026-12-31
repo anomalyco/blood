@@ -616,16 +616,65 @@ priv fn assert_no_evex_regs(body: str) needs { std.test.Asserts } {
     }
 }
 
+@derive(Copy, Eq)
+priv enum FramePtr { Absent, Active }
+
+@derive(Copy, Eq)
+priv enum SpillPolicy { PolyConst, Win64Callee, Win64CalleeAndPoly }
+
+priv fn asm_strip_comment(t: str) -> str {
+    let end = t.find("#") ?? t.len()
+    t[0..end].trim().clone()
+}
+
+priv fn asm_frame_ptr(body: str) -> FramePtr {
+    for line in body.lines() {
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") { continue }
+        let code = asm_strip_comment(t)
+        if (code.starts_with("movq") && code.contains("%rsp, %rbp"))
+            || (code.starts_with("leaq") && code.contains("(%rsp), %rbp"))
+            || code.starts_with(".cfi_def_cfa_register %rbp")
+            || code.starts_with(".cfi_def_cfa %rbp")
+            || code.starts_with(".seh_setframe %rbp")
+        {
+            return .Active
+        }
+    }
+    .Absent
+}
+
+priv fn asm_has_stack_mem(code: str, fp: FramePtr) -> bool {
+    code.contains("(%rsp") || (fp is .Active && code.contains("(%rbp"))
+}
+
+priv fn assert_no_egpr_vbroadcast(body: str) needs { std.test.Asserts } {
+    for line in body.lines() {
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") || t.starts_with(".") { continue }
+        let code = asm_strip_comment(t)
+        if code.starts_with("vbroadcasti128") {
+            for r in 16u64..32 {
+                assert !code.contains("%r$r")
+            }
+        }
+    }
+}
+
 priv fn assert_vaes_ctr_no_spills(asm: str) needs { std.test.Asserts } {
     let body = vaes_asm_fn_body(asm, "__blood_aes_ctr_vaes:")
     assert body.contains("vaesenc") && body.contains("vaesenclast") && body.contains("%ymm")
     assert body.contains("vbroadcasti128") && body.contains("vzeroupper")
     assert_no_evex_regs(body)
+    assert_no_egpr_vbroadcast(body)
     assert !body.contains("Spill") && !body.contains("Reload")
+    let fp = asm_frame_ptr(body)
     for line in body.lines() {
-        let has_vec = line.contains("%xmm") || line.contains("%ymm")
-        let has_stack = line.contains("(%rsp") || line.contains("(%rbp")
-        assert !(has_vec && has_stack)
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") || t.starts_with(".") { continue }
+        let code = asm_strip_comment(t)
+        let has_vec = code.contains("%xmm") || code.contains("%ymm")
+        assert !(has_vec && asm_has_stack_mem(code, fp))
     }
 }
 
@@ -633,132 +682,123 @@ priv fn asm_line_mentions_reg(t: str, reg: str) -> bool {
     t.ends_with(reg) || t.contains("${reg},") || t.contains("${reg} ") || t.contains("${reg}\t")
 }
 
-priv fn assert_ghash_only_poly_const_spill(asm: str, label: str) needs { std.test.Asserts } {
+priv fn is_xmm_mov16(code: str) -> bool {
+    code.starts_with("vmovaps") || code.starts_with("vmovups")
+        || code.starts_with("vmovdqa") || code.starts_with("vmovdqu")
+        || code.starts_with("movaps") || code.starts_with("movups")
+        || code.starts_with("movdqa") || code.starts_with("movdqu")
+}
+
+priv fn asm_second_operand(code: str) -> str {
+    let ci = code.find(", ") ?? code.len()
+    if ci + 2 >= code.len() { return "" }
+    code[ci + 2..code.len()].trim().clone()
+}
+
+priv fn asm_src_matches_slot(code: str, slot: str) -> bool {
+    (code.contains("\t${slot},") || code.contains(" ${slot},")) && !code.ends_with(", ${slot}")
+}
+
+/// Checks that `label` spills zero `%ymm` or secret values to the stack, permitting only
+/// `policy`-selected entries: at most one 16-byte slot holding the public `0xc200000000000000`
+/// reduction constant (`movabsq $-4467570830351532032, %r..` then `vmovq %r.., %xmm..`), and/or
+/// single prologue 16-byte saves and matching-slot restores of Win64 callee-saved `XMM6..XMM15`.
+priv fn assert_no_secret_spills(asm: str, label: str, policy: SpillPolicy) needs { std.test.Asserts } {
     let body = vaes_asm_fn_body(asm, label)
-    assert body.contains("vpclmulqdq") && body.contains("%ymm") && body.contains("vzeroupper")
     assert_no_evex_regs(body)
-    // Allow at most one 16-byte stack slot holding the public 0xc200000000000000 reduction
-    // constant (materialized via `movabsq $-4467570830351532032, %r..` then `vmovq %r.., %xmm..`).
+    assert body.contains("vzeroupper")
+    let allow_poly = policy is .PolyConst | .Win64CalleeAndPoly
+    let allow_callee = policy is .Win64Callee | .Win64CalleeAndPoly
+    let fp = asm_frame_ptr(body)
     let const_gpr = ""
     let const_xmm = ""
     let const_slot = ""
-    let spills: u64 = 0
+    let poly_spills: u64 = 0
+    let saved_mask: u32 = 0
+    let saved_slots: [str; 10] = ["", "", "", "", "", "", "", "", "", ""]
+    let saw_crypto = false
     for line in body.lines() {
         let t = line.trim()
         if t.len() == 0 || t.starts_with("#") || t.starts_with(".") { continue }
-        assert !(t.contains("%ymm") && (t.contains("(%rsp") || t.contains("(%rbp")))
-        if t.starts_with("movabsq") && t.contains("-4467570830351532032") {
-            let ci = t.find(", ") ?? t.len()
-            if ci + 2 < t.len() {
-                let tail = t[ci + 2..t.len()]
-                let end = tail.find(" ") ?? tail.len()
-                const_gpr = tail[0..end].trim()
+        let code = asm_strip_comment(t)
+        if code.starts_with("vaes") || code.starts_with("vpclmulqdq") { saw_crypto = true }
+        let is_spill = t.contains("Spill")
+        let is_reload = t.contains("Reload")
+        let has_vec = code.contains("%xmm") || code.contains("%ymm")
+        let has_stack = asm_has_stack_mem(code, fp)
+        assert !(code.contains("%ymm") && has_stack)
+        if allow_poly && code.starts_with("movabsq") && code.contains("-4467570830351532032") {
+            assert !is_spill && !is_reload
+            const_gpr = asm_second_operand(code)
+        } else if allow_poly && const_gpr != "" && code.starts_with("vmovq") && code.contains("${const_gpr}, %xmm") {
+            assert !is_spill && !is_reload
+            const_xmm = asm_second_operand(code)
+        } else if is_spill || is_reload || (has_vec && has_stack) {
+            assert !code.contains("%ymm")
+            if is_spill || is_reload { assert t.contains("16-byte") }
+            if allow_poly && is_spill && const_xmm != "" && is_xmm_mov16(code) && code.contains("${const_xmm}, ") {
+                poly_spills += 1
+                assert poly_spills == 1
+                let slot = asm_second_operand(code)
+                assert slot.ends_with(")") && asm_has_stack_mem(slot, fp)
+                const_slot = slot
+            } else if allow_poly && !is_spill && const_slot != "" && asm_src_matches_slot(code, const_slot) {
+                if const_xmm != "" && asm_line_mentions_reg(code, const_xmm) { const_xmm = "" }
+            } else if allow_callee && is_xmm_mov16(code) {
+                let callee_reg: Option<u64> = for r in 6u64..16 {
+                    if asm_line_mentions_reg(code, "%xmm$r") { break .Some(r) }
+                } else { .None }
+                let .Some(r) = callee_reg else { assert false; return }
+                let bit = 1u32 << r.to_u32()
+                if code.contains("%xmm$r,") {
+                    assert !saw_crypto && (saved_mask & bit) == 0
+                    let slot = asm_second_operand(code)
+                    assert slot.ends_with(")") && asm_has_stack_mem(slot, fp)
+                    saved_slots[r - 6] = slot
+                    saved_mask = saved_mask | bit
+                } else {
+                    assert (saved_mask & bit) != 0 && asm_src_matches_slot(code, saved_slots[r - 6])
+                }
+            } else {
+                assert false
             }
-        } else if const_gpr != "" && t.starts_with("vmovq") && t.contains("${const_gpr}, %xmm") {
-            let ci = t.find(", ") ?? t.len()
-            if ci + 2 < t.len() {
-                let tail = t[ci + 2..t.len()]
-                let end = tail.find(" ") ?? tail.len()
-                const_xmm = tail[0..end].trim()
-            }
-        } else if t.contains("Spill") {
-            spills += 1
-            assert spills == 1 && const_xmm != "" && t.contains("16-byte Spill") && t.contains("${const_xmm}, ")
-            let ci = t.find(", ") ?? t.len()
-            let tail = t[ci + 2..t.len()]
-            let end = tail.find(")") ?? tail.len()
-            assert end < tail.len()
-            const_slot = tail[0..end + 1].trim()
-        } else if t.contains("Reload") || ((t.contains("%xmm") || t.contains("%ymm")) && (t.contains("(%rsp") || t.contains("(%rbp"))) {
-            assert const_slot != "" && t.contains(const_slot) && !t.contains(", ${const_slot}")
         } else {
-            if const_xmm != "" && asm_line_mentions_reg(t, const_xmm) { const_xmm = "" }
-            if const_gpr != "" && t.contains(", ${const_gpr}") { const_gpr = "" }
+            if const_xmm != "" {
+                let ymm = "%y${const_xmm[2..const_xmm.len()]}"
+                if asm_line_mentions_reg(code, const_xmm) || asm_line_mentions_reg(code, ymm) { const_xmm = "" }
+            }
+            if const_gpr != "" && code.contains(", ${const_gpr}") { const_gpr = "" }
         }
     }
 }
 
 priv fn assert_ghash_vpcl_no_secret_spills(asm: str) needs { std.test.Asserts } {
-    assert_ghash_only_poly_const_spill(asm, "__blood_ghash_vpclmul:")
-    assert_ghash_only_poly_const_spill(asm, "__blood_ghash_pows_vpclmul:")
-}
-
-priv fn assert_win64_only_callee_xmm_spills(asm: str, label: str) needs { std.test.Asserts } {
-    let body = vaes_asm_fn_body(asm, label)
-    assert_no_evex_regs(body)
-    assert body.contains("vzeroupper")
-    let saved_mask: u32 = 0
-    let saw_crypto = false
-    for line in body.lines() {
-        let t = line.trim()
-        if t.len() == 0 || t.starts_with("#") || t.starts_with(".") { continue }
-        let code_end = t.find("#") ?? t.len()
-        let code = t[0..code_end].trim()
-        if code.starts_with("vaes") || code.starts_with("vpclmulqdq") { saw_crypto = true }
-        let is_spill = t.contains("Spill") || t.contains("Reload")
-        let has_vec_stack = (code.contains("%xmm") || code.contains("%ymm"))
-            && (code.contains("(%rsp") || code.contains("(%rbp"))
-        if is_spill || has_vec_stack {
-            assert !code.contains("%ymm")
-            if is_spill { assert t.contains("16-byte") }
-            let is_mov16 = code.starts_with("vmovaps") || code.starts_with("vmovups")
-                || code.starts_with("vmovdqa") || code.starts_with("vmovdqu")
-                || code.starts_with("movaps") || code.starts_with("movups")
-                || code.starts_with("movdqa") || code.starts_with("movdqu")
-            assert is_mov16
-            let callee_reg: Option<u64> = for r in 6u64..16 {
-                if asm_line_mentions_reg(code, "%xmm$r") { break .Some(r) }
-            } else { .None }
-            let .Some(r) = callee_reg else { assert false; return }
-            let bit = 1u32 << r.to_u32()
-            if code.contains("%xmm$r,") {
-                // Callee-saved XMM6..XMM15 are stored once in the prologue, before crypto work.
-                assert !saw_crypto && (saved_mask & bit) == 0
-                saved_mask = saved_mask | bit
-            } else {
-                assert (saved_mask & bit) != 0
-            }
-        }
+    for label in ["__blood_ghash_vpclmul:", "__blood_ghash_pows_vpclmul:"] {
+        let body = vaes_asm_fn_body(asm, label)
+        assert body.contains("vpclmulqdq") && body.contains("%ymm")
+        assert_no_secret_spills(asm, label, .PolyConst)
     }
 }
 
-priv fn assert_generic_x86_isolates_256(asm: str) needs { std.test.Asserts } {
-    let cur_fn = ""
-    let saw_vaes = false
-    let saw_gh = false
-    let saw_ghp = false
+priv fn assert_no_vex_asm(asm: str) needs { std.test.Asserts } {
+    assert_no_evex_regs(asm)
     let saw_ctr128 = false
     let saw_gh128 = false
-    let narrow_lines: u64 = 0
+    let insn_lines: u64 = 0
     for line in asm.lines() {
-        if line.len() > 0 && !line.starts_with("\t") && !line.starts_with(" ") && !line.starts_with(".") && !line.starts_with("#") {
-            let ci = line.find(":") ?? line.len()
-            if ci < line.len() {
-                cur_fn = line[0..ci].clone()
-                if cur_fn == "__blood_aes_ctr_vaes" { saw_vaes = true }
-                else if cur_fn == "__blood_ghash_vpclmul" { saw_gh = true }
-                else if cur_fn == "__blood_ghash_pows_vpclmul" { saw_ghp = true }
-                else if cur_fn == "__blood_aes_ctr_x86" { saw_ctr128 = true }
-                else if cur_fn == "__blood_ghash_x86" { saw_gh128 = true }
-                continue
-            }
+        let t = line.trim()
+        if t.len() == 0 || t.starts_with("#") || t.starts_with(".") { continue }
+        let code = asm_strip_comment(t)
+        if !line.starts_with("\t") && !line.starts_with(" ") {
+            if code == "__blood_aes_ctr_x86:" { saw_ctr128 = true }
+            else if code == "__blood_ghash_x86:" { saw_gh128 = true }
+            continue
         }
-        if line.contains("End function") { cur_fn = ""; continue }
-        if cur_fn == "" { continue }
-        let is_wide = cur_fn == "__blood_aes_ctr_vaes"
-            || cur_fn == "__blood_ghash_vpclmul"
-            || cur_fn == "__blood_ghash_pows_vpclmul"
-        if !is_wide {
-            let t = line.trim()
-            if t.len() == 0 || t.starts_with("#") || t.starts_with(".") { continue }
-            narrow_lines += 1
-            // Reject every VEX/EVEX instruction mnemonic outside the 3 CPUID-gated wide helpers
-            // (matching mnemonics, not symbol names such as `__blood_cpuid_vpclmulqdq`).
-            assert !(t.starts_with("v") && !t.starts_with("verr") && !t.starts_with("verw"))
-            assert !t.contains("%ymm") && !t.contains("%zmm")
-        }
+        insn_lines += 1
+        assert !(code.starts_with("v") && !code.starts_with("verr") && !code.starts_with("verw"))
+        assert !code.contains("%ymm") && !code.contains("%zmm")
     }
-    assert saw_vaes && saw_gh && saw_ghp && saw_ctr128 && saw_gh128 && narrow_lines > 20
+    assert saw_ctr128 && saw_gh128 && insn_lines > 20
 }
 
 test "aes_gcm emits gated 256-bit VAES and VPCLMULQDQ helpers with zero CTR spills" {
@@ -779,7 +819,28 @@ test "aes_gcm emits gated 256-bit VAES and VPCLMULQDQ helpers with zero CTR spil
         assert ir.contains("tail call fastcc void @__blood_ghash_vpclmul(")
         assert ir.contains("tail call fastcc void @__blood_ghash_pows_vpclmul(")
         assert ir.contains("vp16_loop:") && ir.contains("vp8_loop:") && ir.contains("vp4_loop:")
+        assert ir.contains(r#"asm sideeffect "vbroadcasti128 ($1), $0", "=x,R"(ptr "#)
+        assert ir.contains(r#"asm sideeffect "vbroadcasti128 16($1), $0", "=x,R"(ptr %rk)"#)
+        assert !ir.contains("=x,*m") && !ir.contains("elementtype(<2 x i64>)")
+        let vaes_ir = aes_ctr_vaes_ir()
+        assert vaes_ir.contains("r1_12:") && vaes_ir.contains("r1_14:") && !vaes_ir.contains("\nr1:\n")
+        assert !vaes_ir.contains("memory(")
         assert !ir.contains("or disjoint") && !ir.contains("getelementptr nuw")
+
+        // Frame-pointer detection distinguishes `%rbp` as a plain GPR from an active frame pointer.
+        assert asm_frame_ptr("\tpushq\t%rbp\n\tmovq\t%r11, %rbp\n\tvbroadcasti128\t(%rbp), %ymm0\n\t# movq %rsp, %rbp\n") == .Absent
+        for fp_line in [
+            "\tmovq\t%rsp, %rbp\n",
+            "\tleaq\t16(%rsp), %rbp\n",
+            "\t.cfi_def_cfa_register %rbp\n",
+            "\t.cfi_def_cfa %rbp, 16\n",
+            "\t.seh_setframe %rbp, 0\n",
+        ] {
+            assert asm_frame_ptr(fp_line) == .Active
+        }
+        assert !asm_has_stack_mem("vbroadcasti128 (%rbp), %ymm0", .Absent)
+        assert asm_has_stack_mem("vmovdqa %xmm0, -16(%rbp)", .Active)
+        assert asm_has_stack_mem("vmovdqa %xmm0, (%rsp)", .Absent)
         assert std.text.count(ir, "attributes #7 =") == 1 && std.text.count(ir, "attributes #8 =") == 1
         assert std.text.count(ir, "@__blood_cpuid_vaes = internal global") == 1
         assert std.text.count(ir, "@__blood_cpuid_vpclmulqdq = internal global") == 1
@@ -809,6 +870,13 @@ test "aes_gcm emits gated 256-bit VAES and VPCLMULQDQ helpers with zero CTR spil
         assert_vaes_ctr_no_spills(asm_v3)
         assert_ghash_vpcl_no_secret_spills(asm_v3)
 
+        let u_v3_attr = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
+        u_v3_attr.simd_isa = .X86Avx2
+        u_v3_attr.target_attrs = TargetCpuAttrs { cpu: "x86-64-v3" }
+        let asm_v3_attr = simd_compile_asm(cc, "aesgcm_vaes_v3_attr", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64-v3"], emit_fn_unit(u_v3_attr)?)?
+        assert_vaes_ctr_no_spills(asm_v3_attr)
+        assert_ghash_vpcl_no_secret_spills(asm_v3_attr)
+
         // Even with `-march=znver4` and `target-cpu="znver4"`, `-avx512f` keeps #7/#8 in ymm0..15.
         let u_zn4 = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
         u_zn4.simd_isa = .X86Avx512Bw
@@ -817,24 +885,29 @@ test "aes_gcm emits gated 256-bit VAES and VPCLMULQDQ helpers with zero CTR spil
         assert_vaes_ctr_no_spills(asm_zn4)
         assert_ghash_vpcl_no_secret_spills(asm_zn4)
 
-        let u_gen = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
-        u_gen.simd_isa = .Generic
-        let asm_gen = simd_compile_asm(cc, "aesgcm_vaes_gen", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64"], emit_fn_unit(u_gen)?)?
-        assert_vaes_ctr_no_spills(asm_gen)
-        assert_ghash_vpcl_no_secret_spills(asm_gen)
-        assert_generic_x86_isolates_256(asm_gen)
-
-        // Win64: raw `H` must not be promoted onto a caller stack slot in `__blood_ghash_x86_run`,
-        // and wide CTR / GHASH helpers may only save/restore callee-saved XMM6..XMM15.
+        // Win64 (AVX2+): raw `H` must not be promoted onto a caller stack slot in
+        // `__blood_ghash_x86_run`, and wide CTR / GHASH helpers may only save/restore callee-saved
+        // XMM6..XMM15 (plus the single public 0xc200000000000000 constant in `ghash_pows` on v3).
         let u_win = ir_probe_unit(aes_gcm_probe_wire("x86_64-pc-windows-msvc"), [])?
-        let asm_win = simd_compile_asm(cc, "aesgcm_vaes_win", "x86_64-pc-windows-msvc", ["-O3", "-masm=att"], emit_fn_unit(u_win)?)?
-        let win_gh_run = vaes_asm_fn_body(asm_win, "__blood_ghash_x86_run:")
-        assert !win_gh_run.contains("(%rsp") && !win_gh_run.contains("subq")
-        assert_win64_only_callee_xmm_spills(asm_win, "__blood_aes_ctr_vaes:")
-        assert_win64_only_callee_xmm_spills(asm_win, "__blood_ghash_vpclmul:")
-        assert_win64_only_callee_xmm_spills(asm_win, "__blood_ghash_pows_vpclmul:")
+        u_win.simd_isa = .X86Avx2
+        let ir_win = emit_fn_unit(u_win)?
+        let win_def_flags: Vec<str> = ["-O3", "-masm=att"]
+        let win_v3_flags: Vec<str> = ["-O3", "-march=x86-64-v3", "-masm=att"]
+        for (tag, flags, pows_policy) in [
+            ("win", win_def_flags, SpillPolicy.Win64Callee),
+            ("win_v3", win_v3_flags, .Win64CalleeAndPoly),
+        ] {
+            let asm_win = simd_compile_asm(cc, "aesgcm_vaes_$tag", "x86_64-pc-windows-msvc", flags, ir_win)?
+            let win_gh_run = vaes_asm_fn_body(asm_win, "__blood_ghash_x86_run:")
+            assert !win_gh_run.contains("(%rsp") && !win_gh_run.contains("subq")
+            assert_no_egpr_vbroadcast(vaes_asm_fn_body(asm_win, "__blood_aes_ctr_vaes:"))
+            assert_no_secret_spills(asm_win, "__blood_aes_ctr_vaes:", .Win64Callee)
+            assert_no_secret_spills(asm_win, "__blood_ghash_vpclmul:", .Win64Callee)
+            assert_no_secret_spills(asm_win, "__blood_ghash_pows_vpclmul:", pows_policy)
+        }
 
-        // Non-x86 targets never emit #7, #8, or 256-bit helpers, routers, probes, or latches.
+        // Pre-AVX2 x86-64 baselines (Linux and Win64) and non-x86 targets never emit #7, #8, or
+        // 256-bit helpers, routers, probes, or latches; baseline x86-64 stays strictly VEX-free.
         let wide_syms = [
             "__blood_cpuid_vaes", "__blood_cpuid_vpclmulqdq",
             "__blood_probe_vaes", "__blood_probe_vpclmulqdq",
@@ -843,6 +916,20 @@ test "aes_gcm emits gated 256-bit VAES and VPCLMULQDQ helpers with zero CTR spil
             "__blood_ghash_x86_run", "__blood_ghash_x86_probe_run",
             "__blood_ghash_pows_x86_run", "__blood_ghash_pows_x86_probe_run",
         ]
+        for (ttag, triple) in [("lx", "x86_64-unknown-linux-gnu"), ("win", "x86_64-pc-windows-msvc")] {
+            for (itag, isa) in [("gen", SimdIsa.Generic), ("ssse3", .X86Ssse3)] {
+                let ub = ir_probe_unit(aes_gcm_probe_wire(triple), [])?
+                ub.simd_isa = isa
+                let irb = emit_fn_unit(ub)?
+                assert irb.contains("@__blood_aes_ctr_x86") && irb.contains("@__blood_ghash_x86")
+                assert !irb.contains("attributes #7 =") && !irb.contains("attributes #8 =")
+                for sym in wide_syms { assert !irb.contains(sym) }
+                let asm_b = simd_compile_asm(cc, "aesgcm_base_${ttag}_${itag}", triple, ["-O3", "-march=x86-64", "-masm=att"], irb)?
+                assert_no_vex_asm(asm_b)
+                let asm_noavx = simd_compile_asm(cc, "aesgcm_noavx_${ttag}_${itag}", triple, ["-O3", "-march=x86-64", "-mno-avx", "-mno-avx2", "-masm=att"], irb)?
+                assert_no_vex_asm(asm_noavx)
+            }
+        }
         for (triple, isa) in [("aarch64-apple-darwin", SimdIsa.NeonCrypto), ("aarch64-unknown-linux-gnu", .Neon), ("wasm32-unknown-unknown", .Generic)] {
             let un = ir_probe_unit(aes_gcm_probe_wire(triple), [])?
             un.simd_isa = isa
@@ -883,6 +970,41 @@ test "aes_gcm emits gated 256-bit VAES and VPCLMULQDQ helpers with zero CTR spil
             assert irg.contains("@__blood_ghash_pows_vpclmul") == want_vpcl
             assert irg.contains("@__blood_probe_vpclmulqdq") == want_vpcl
             assert irg.contains("@__blood_cpuid_vpclmulqdq") == want_vpcl
+        }
+    }
+}
+
+test "aes_gcm 256-bit VAES and VPCLMULQDQ compile and assemble on APX diamondrapids" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = blood.drive_core.scratch_work_dir("blood-vaes-dmr")?
+        defer { std.os.remove_all(dir) ?? () }
+        shard_test_write("$dir/probe.ll", "")?
+        let pcmd = std.sys.command(cc)
+        for a in ["--target=x86_64-unknown-linux-gnu", "-march=diamondrapids", "-x", "ir", "-Wno-override-module", "-c", "$dir/probe.ll", "-o", ir_judge_null_out()] {
+            std.sys.arg(mut pcmd, a)
+        }
+        let pres = provide { std.sys.SystemProcess } { std.sys.Process.run_status(pcmd)? }
+        let has_dmr = pres.status is .Code { code: 0 }
+        if std.os.target() is .Linux && ir_judge_major(cc) >= 21 { assert has_dmr }
+        if !has_dmr { return }
+
+        for (tag, feat) in [("dmr", ""), ("dmr_egpr", "+egpr")] {
+            let u_dmr = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
+            u_dmr.simd_isa = .X86Avx512Bw
+            u_dmr.target_attrs = TargetCpuAttrs { cpu: "diamondrapids", features: feat.clone() }
+            let ir_dmr = emit_fn_unit(u_dmr)?
+            let asm_dmr = simd_compile_asm(cc, "aesgcm_vaes_$tag", "x86_64-unknown-linux-gnu", ["-O3", "-march=diamondrapids", "-masm=att"], ir_dmr)?
+            assert_vaes_ctr_no_spills(asm_dmr)
+            assert_ghash_vpcl_no_secret_spills(asm_dmr)
+            shard_test_write("$dir/$tag.ll", ir_dmr)?
+            let ocmd = std.sys.command(cc)
+            for a in ["--target=x86_64-unknown-linux-gnu", "-O3", "-march=diamondrapids", "-x", "ir", "-Wno-override-module", "-c", "$dir/$tag.ll", "-o", "$dir/$tag.o"] {
+                std.sys.arg(mut ocmd, a)
+            }
+            let ores = provide { std.sys.SystemProcess } { std.sys.Process.run_status(ocmd)? }
+            if !(ores.status is .Code { code: 0 }) { fail std.sys.Nonzero { output: ores } }
         }
     }
 }
@@ -1020,7 +1142,7 @@ test "clang native 256-bit VAES CTR and VPCLMULQDQ GHASH match reference includi
         if ures.stdout.trim() != "x86_64" { return }
 
         let u = ir_probe_unit(aes_gcm_probe_wire("x86_64-unknown-linux-gnu"), [])?
-        u.simd_isa = .Generic
+        u.simd_isa = .X86Avx2
         let ir = std.text.replace(emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0")
         ir.push("\ndefine void @t_ctr_vaes(ptr %d, ptr %rk, i64 %r, ptr %iv, ptr %s, i64 %n) {\n  call fastcc void @__blood_aes_ctr_vaes(ptr %d, ptr %rk, i64 %r, ptr %iv, ptr %s, i64 %n)\n  ret void\n}\n")
         ir.push("define zeroext i8 @t_try_ctr(ptr %d, ptr %rk, i64 %r, ptr %iv, ptr %s, i64 %n) {\n  %x = call fastcc i1 @__blood_try_aes_ctr(ptr %d, ptr %rk, i64 %r, ptr %iv, ptr %s, i64 %n)\n  %z = zext i1 %x to i8\n  ret i8 %z\n}\n")
