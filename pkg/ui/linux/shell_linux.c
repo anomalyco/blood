@@ -484,8 +484,8 @@ static uint64_t wayland_frac_px(uint32_t surf, uint32_t scale_120) {
 }
 
 // Computes surface-local (sw, sh) and buffer pixel (pw, ph) extents for wp_fractional_scale_v1 +
-// wp_viewport. Steps eff_120 down toward 120 when an exact axis exceeds max_dim at scale_120, and
-// returns false when an exact axis exceeds max_dim even at 1x (120/120).
+// wp_viewport. Steps eff_120 down toward 120 when either axis exceeds max_dim at scale_120,
+// preserving logical surface geometry; returns false when an exact axis exceeds max_dim at 1x.
 static bool compute_wayland_frac_dims(
     uint32_t w_pt, uint32_t h_pt, float ui_scale, uint32_t scale_120,
     uint32_t max_dim, uint32_t cap_w, uint32_t cap_h, bool exact_w, bool exact_h,
@@ -497,26 +497,18 @@ static bool compute_wayland_frac_dims(
     float ui_sc = (isfinite(ui_scale) && ui_scale >= 0.25f) ? ui_scale : 1.0f;
     uint32_t eff_120 = scale_120 < 120u ? 120u : (scale_120 > 480u ? 480u : scale_120);
     uint32_t lim = max_dim < 1u ? 1u : (max_dim > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : max_dim);
-    uint32_t max_exact = 0u;
-    if (exact_w && cap_w > max_exact) max_exact = cap_w;
-    if (exact_h && cap_h > max_exact) max_exact = cap_h;
-    bool fits = max_exact <= lim;
-    if (max_exact > 0u) {
-        if (!fits) {
-            eff_120 = 120u;
-        } else if (wayland_frac_px(max_exact, eff_120) > (uint64_t)lim) {
-            uint64_t cand = ((uint64_t)lim * 120uLL) / (uint64_t)max_exact;
-            eff_120 = cand < 120uLL ? 120u : (cand > (uint64_t)eff_120 ? eff_120 : (uint32_t)cand);
-            while (eff_120 > 120u && wayland_frac_px(max_exact, eff_120) > (uint64_t)lim) {
-                eff_120--;
-            }
-        }
+    bool fits = (!exact_w || cap_w <= lim) && (!exact_h || cap_h <= lim);
+    uint32_t sw = wayland_axis_px(gw, ui_sc, 1u, lim, cap_w, exact_w);
+    uint32_t sh = wayland_axis_px(gh, ui_sc, 1u, lim, cap_h, exact_h);
+    uint32_t max_surf = sw > sh ? sw : sh;
+    if (!fits) {
+        eff_120 = 120u;
+    } else if (wayland_frac_px(max_surf, eff_120) > (uint64_t)lim) {
+        // Since 1 <= max_surf <= lim and max_surf * eff_120 >= lim * 120 + 60,
+        // cand = floor(lim * 120 / max_surf) satisfies 120 <= cand < eff_120 and
+        // (max_surf * cand + 60) / 120 <= lim.
+        eff_120 = (uint32_t)(((uint64_t)lim * 120uLL) / (uint64_t)max_surf);
     }
-    // Largest surface extent whose round-half-up buffer size stays <= lim at eff_120.
-    uint64_t ms64 = ((uint64_t)lim * 120uLL + 59uLL) / (uint64_t)eff_120;
-    uint32_t max_surf = ms64 < 1uLL ? 1u : (ms64 > (uint64_t)lim ? lim : (uint32_t)ms64);
-    uint32_t sw = wayland_axis_px(gw, ui_sc, 1u, max_surf, cap_w, exact_w);
-    uint32_t sh = wayland_axis_px(gh, ui_sc, 1u, max_surf, cap_h, exact_h);
     uint64_t pw = wayland_frac_px(sw, eff_120);
     uint64_t ph = wayland_frac_px(sh, eff_120);
     *sw_out = sw;

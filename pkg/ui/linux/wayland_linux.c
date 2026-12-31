@@ -1488,7 +1488,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         state->manager = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4u ? ver : 4u);
     } else if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
 #ifdef WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
-        uint32_t max_ver = 6u;
+        uint32_t max_ver =
+            (wl_compositor_interface.version >= 6 && wl_surface_interface.version >= 6) ? 6u : 4u;
 #else
         uint32_t max_ver = 4u;
 #endif
@@ -1972,15 +1973,24 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
         w_px = h_px;
         h_px = tmp;
     }
-    float sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
-    float w_pt = (float)w_px / sc;
-    float h_pt = (float)h_px / sc;
+    float geom_sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
+    float back_sc = geom_sc;
+    if (s->wl_viewport && s->wl_frac_scale_120 > 0u) {
+        geom_sc = (float)s->wl_frac_scale_120 / 120.0f;
+        back_sc = s->wl_render_scale > 0.0f ? s->wl_render_scale : geom_sc;
+    } else if (s->wl_comp_ver >= 3u && s->wl_pref_buf_scale >= 1) {
+        back_sc = (s->gpu && s->wl_buffer_scale >= 1)
+            ? (float)s->wl_buffer_scale
+            : (float)s->wl_pref_buf_scale;
+    }
+    float w_pt = (float)w_px / geom_sc;
+    float h_pt = (float)h_px / geom_sc;
     memset(out, 0, sizeof(*out));
     blood_f32x4 fr = { (float)s->out_x[idx], (float)s->out_y[idx], w_pt, h_pt };
     out->frame = fr;
     out->visible = fr;
     out->safe_insets = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
-    out->scale = sc;
+    out->scale = back_sc;
     out->flags = UI_DISPLAY_TOP_LEFT_ORIGIN | (idx == 0u ? UI_DISPLAY_IS_PRIMARY : 0u);
     return 1u;
 }
