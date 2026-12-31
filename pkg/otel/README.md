@@ -22,7 +22,7 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
   - `Tracer` (`start_span`, `start_root`, `start_now`) and `Span` (`set_attribute`, `set_str`, `set_int`, `set_float`, `set_bool`, `add_event`, `record_error`, `add_link`, `set_status`, `finish`, `finish_now`).
   - Non-recording spans incur zero heap allocations (except cloning a non-empty parent `trace_state` when propagating) and skip `Clock.wall()` on `start_now`.
   - OTel `SpanLimits` (128 attributes/events/links defaults, in-place attribute key updates without dropping, UTF-8 code-point boundary truncation, dropped counters) and OTel status precedence (`Ok` locks status).
-  - Bounded FIFO `BatchProcessor` (`std.VecDeque`, default 2048 queue / 512 batch, drop-newest on overflow, unsampled filtering, `BatchStats`), thread-safe `SharedBatchProcessor` (`std.sync.Shared<std.sync.Mutex<BatchProcessor>>`), and `MemoryExporter`.
+  - Bounded FIFO `BatchProcessor` (`std.VecDeque`, default 2048 queue / 512 batch, drop-newest on overflow, unsampled filtering, `BatchStats`), thread-safe `SharedBatchProcessor` (`std.sync.Shared<std.sync.Mutex<BatchProcessor>>`), and pure multi-signal `MemoryExporter` (`export`/`spans`, `export_traces`/`traces`, validated `export_metrics`/`metrics`, `export_logs`/`logs`, `len`, `is_empty`, `clear`).
 - **Shared OTLP config & env helpers (`config.blood`)**:
   - `USER_AGENT` (`OTel-OTLP-Exporter-blood/<version>`, derived from the same release version as `Resource.standard()`).
   - `Compression { Identity, Gzip }` with `Compression.parse` (accepts `"none"` and `"gzip"`, ASCII case-insensitive).
