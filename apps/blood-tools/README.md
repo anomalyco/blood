@@ -74,23 +74,26 @@ files so both interactive terminals and non-interactive subprocesses pick up `DI
   - **zsh:** `${ZDOTDIR:-$HOME}/.zshenv` (read by non-interactive and interactive zsh shells), plus
     `${ZDOTDIR:-$HOME}/.zprofile` on macOS (where `/etc/zprofile` runs `path_helper` and can
     reorder `PATH`) or whenever `.zprofile` already exists.
-  - **bash / POSIX:** `$HOME/.profile`, plus `$HOME/.bash_profile` if it exists, plus
-    `$HOME/.bashrc` when it exists, when `$SHELL` is `bash`, or when `--shell bash` / `--shell all`
-    is passed.
+  - **bash / POSIX:** `$HOME/.profile`, plus `$HOME/.bash_profile` and `$HOME/.bash_login` if they
+    exist, plus `$HOME/.bashrc` when it exists, when `$SHELL` is `bash`, or when `--shell bash` /
+    `--shell all` is passed.
   - **fish:** `${XDG_CONFIG_HOME:-$HOME/.config}/fish/conf.d/blood-tools.fish`.
   - When `--shell` is omitted, `setup` targets `$HOME/.profile` (and matching bash files) plus zsh
     and fish when detected via `$SHELL` or existing config files. Pass `--shell zsh|bash|fish|all`
     to choose explicitly, or `--no-modify-path` to install shims only.
-- **Symlinked dotfiles:** if a startup file is a symlink, `setup` resolves it, verifies the target
-  is an existing regular file, writes atomically beside the resolved target preserving its `0777`
-  permission bits, and leaves the symlink itself intact (printing `path -> resolved`). Dangling
-  symlinks and non-regular targets are refused with exit `1`.
+- **Symlinked dotfiles & permissions:** if a startup file is a symlink, `setup` resolves it,
+  verifies the target is an existing regular file, writes atomically via `Fs.write` beside the
+  resolved target, and leaves the symlink itself intact (printing `path -> resolved`). Existing
+  regular files keep their `0777` mode bits; newly created startup files use mode `0600` masked by
+  `umask`. Dangling symlinks and non-regular targets are refused with exit `1`. If shim installation
+  fails, `setup` returns exit `1` without editing any shell startup files.
 - **Safe block edits:** re-running `setup` is a no-op when the block is already identical and
   replaces it in place if `DIR` changed. Files with unclosed, unmatched, or duplicate markers are
   refused with exit `1` without modification.
 - **Undo (`--remove`):** strips the managed block from target startup files (deleting
   `conf.d/blood-tools.fish` when removing the block leaves it empty or whitespace-only) and removes
-  all `blood-tools` shims in `DIR`, leaving foreign files untouched. A missing `DIR` is not an
+  all registered `blood-tools` shims in `DIR`, leaving foreign files and unregistered symlinks
+  (such as `blood-tools` itself) untouched. A missing `DIR` is not an
   error. `--remove` conflicts with `--all`, `--no-fallback`, `--no-modify-path`, and positional
   tool names.
 - **Windows:** installs (or removes) `.exe` shims and prints a `PATH` hint without editing POSIX
@@ -107,6 +110,8 @@ Installs native pure-Blood multicall shims into `DIR` (default: `$BLOOD_SHIM_DIR
 - **POSIX:** each shim is a symlink `DIR/<tool>` pointing to `blood-tools`. When invoked through a
   symlinked installation (such as `/opt/homebrew/bin/blood-tools`) whose resolved `FileId` matches
   the running binary, `blood-tools` records that non-dereferenced path so shims survive upgrades.
+  Installing symlink shims requires the binary to be invoked or installed with basename
+  `blood-tools` (otherwise `shim` and `setup` refuse with exit `1` before creating any link).
   New shims are created atomically with `symlink` (failing if a concurrent entry appears); existing
   shims are swapped via a unique sibling temporary symlink and `rename`, followed by a parent
   directory sync.
@@ -127,14 +132,15 @@ Installs native pure-Blood multicall shims into `DIR` (default: `$BLOOD_SHIM_DIR
   sorted standard names (one per line) in `DIR/.blood-tools-no-fallback`. The file is created only
   when at least one tool has `--no-fallback`, and deleted automatically when empty (either when
   re-shimming with fallback enabled or on `unshim`). The default runtime path is a single `ENOENT`
-  probe.
+  probe; if the file exists but cannot be read or contains invalid UTF-8, the shim reports the
+  error to stderr and fails closed with fallback disabled.
 
 ### `blood-tools unshim [tool...] [--all] [--dir DIR]`
 
 Removes shims installed by `blood-tools` from `DIR` (including legacy `0.2.1` shell shims on
 POSIX), updates `.blood-tools-no-fallback` (and `.blood-tools-shims` on Windows), and leaves any
-non-shim files untouched. With no tool names (or `--all`), removes every `blood-tools` shim in
-`DIR`.
+non-shim files and unregistered filenames (such as `blood-tools` or custom launcher symlinks)
+untouched. With no tool names (or `--all`), removes every registered `blood-tools` shim in `DIR`.
 
 ### `blood-tools status [--json] [--dir DIR] [--log FILE]`
 
@@ -169,21 +175,23 @@ when you want automatic fallback and coverage for coding agents and subprocesses
   output redirections.)
 - **TTY direct-exec:** When `is_tty(0)` or `is_tty(1)` is true, the shim skips exit-2/3 guarded
   fallback and `exec`s the Blood binary directly to preserve `isatty(1)` (color, paging,
-  interactive prompts) and never replay interactive input. Missing-binary fallback and pre-exec
-  flag fallback still run before the direct `exec`. Non-seekable stdin (pipes, FIFOs, sockets),
+  interactive prompts) and never replay interactive input. Missing-binary fallback still runs
+  before the direct `exec`. Non-seekable stdin (pipes, FIFOs, sockets),
   `--no-fallback`, and non-UTF-8 arguments also take the direct path (non-UTF-8 arguments are
   passed verbatim as raw bytes).
 - **`jq` also falls back on pre-I/O exit 3:** `bjq` answers a missing builtin or a filter it cannot
   compile with `3`, so the `jq` shim applies the same pre-I/O fallback gate to `3` and logs
   `reason=exit3`. Every other shim keeps `3` as the Blood tool's own answer.
 - **Live stdout streaming & bounded stderr parking:** On the guarded path, stdout streams live in
-  process (even a single NUL byte marks stdout as non-empty and blocks replay). Stderr is parked in
-  memory up to 256 KiB: a run the real tool ends up answering drops Blood's parked diagnostics,
-  while any run that does not fall back writes stderr verbatim. Once stdout produces a byte or
-  stderr exceeds 256 KiB, parked stderr flushes immediately and streams through, blocking fallback.
-  Any stdout write error (such as `ENOSPC` on `/dev/full`) blocks fallback and exits nonzero when
-  the Blood tool exited `0`. `SIGPIPE` is suppressed per write rather than ignored process-wide, so
-  children never inherit `SIG_IGN`.
+  process (even a single NUL byte marks stdout as non-empty and blocks replay). The shim's parked
+  stderr buffer is capped at 256 KiB (while `IoChild` drains ready sibling stderr internally during
+  each 50 ms stdout poll slice): a run the real tool ends up answering drops Blood's parked
+  diagnostics, while any run that does not fall back writes stderr verbatim. Once stdout produces a
+  byte or parked stderr exceeds 256 KiB, parked stderr flushes immediately and streams through,
+  blocking fallback. On the first stdout write error, the shim flushes any parked stderr, aborts
+  the child immediately without draining to EOF, and never falls back (exiting `0` quietly on
+  `BrokenPipe`, or `1` on other errors such as `ENOSPC` on `/dev/full`). `SIGPIPE` is suppressed per
+  write rather than ignored process-wide, so children never inherit `SIG_IGN`.
 - **No-match exit 1 is preserved:** Normal non-zero outcomes such as `rg` no-match (`1`), `fd -q`
   no-match (`1`), `jq -e` false (`1`), or `awk` `exit 1` (`1`) are returned as-is and never retried.
 - **Instant bypass (`BLOOD_SHIM_OFF=1`):** Setting `BLOOD_SHIM_OFF=1` in the environment skips every
