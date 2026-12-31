@@ -380,15 +380,10 @@ else
             *" -O3 "*) EXTRA_LD="$EXTRA_LD -Wl,--lto-O3" ;;
         esac
     fi
-    if [ "${BLOOD_NO_RELR:-0}" = "1" ]; then
-        RELR_LD="-Wl,-z,nopack-relative-relocs"
-    else
-        RELR_LD="-Wl,-z,pack-relative-relocs"
-    fi
 
     echo "build.sh: linking $OUT (dual=$DUAL_EXPORT)"
     "$CLANG" -shared $FUSE_LD -flto=thin $SHARED_FLAGS \
-        -Wl,-O2 -Wl,--gc-sections "$RELR_LD" -Wl,-s \
+        -Wl,-O2 -Wl,--gc-sections -Wl,-s \
         -Wl,-soname,"$SONAME" \
         -Wl,-z,nodelete \
         -Wl,--no-undefined \
