@@ -2503,10 +2503,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         touching = touchStationary = flinging = false;
         flingSpeedDpPerSec = 0f;
         if (refresh) updateRate();
-        if (latestMove != null) {
-            latestMove.recycle();
-            latestMove = null;
-        }
+        clearMoves();
         long ns = System.nanoTime();
         if (worker != null) worker.post(() -> cancelTouch(ns));
     }
@@ -2672,13 +2669,34 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     // Keep the samples for VelocityTracker, but deliver a single displacement
     // to Blood per refresh. A terminal event must never pass a pending move.
+    // Retain unmodified copies instead of calling MotionEvent.addBatch, which
+    // double-transforms coordinates on rotated or scaled Android 13-14 displays
+    // (AOSP 342349872). Cap above VelocityTracker's 20-sample history window.
+    private static final int MAX_QUEUED_MOVES = 64;
     private MotionEvent latestMove;
+    private ArrayDeque<MotionEvent> earlierMoves;
+
+    private void clearMoves() {
+        if (earlierMoves != null) {
+            while (!earlierMoves.isEmpty()) earlierMoves.removeFirst().recycle();
+        }
+        if (latestMove != null) {
+            latestMove.recycle();
+            latestMove = null;
+        }
+    }
 
     private void flushMove() {
         if (latestMove == null) return;
-        MotionEvent move = latestMove;
+        MotionEvent last = latestMove;
         latestMove = null;
-        postTouch(move, false);
+        if (earlierMoves == null || earlierMoves.isEmpty()) {
+            postMoves(null, last);
+            return;
+        }
+        MotionEvent[] earlier = earlierMoves.toArray(new MotionEvent[earlierMoves.size()]);
+        earlierMoves.clear();
+        postMoves(earlier, last);
     }
 
     private static final float SELECTION_HANDLE_REACH_DP = 24f;
@@ -2790,11 +2808,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         noteTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1) {
             if (latestMove != null && latestMove.getPointerId(0) == e.getPointerId(0)) {
-                for (int i = 0; i < e.getHistorySize(); i++) {
-                    latestMove.addBatch(e.getHistoricalEventTime(i), e.getHistoricalX(i),
-                            e.getHistoricalY(i), e.getHistoricalPressure(i), e.getHistoricalSize(i), e.getMetaState());
+                MotionEvent copy = MotionEvent.obtain(e);
+                if (earlierMoves == null) earlierMoves = new ArrayDeque<>();
+                if (earlierMoves.size() == MAX_QUEUED_MOVES - 1) {
+                    earlierMoves.removeFirst().recycle();
                 }
-                latestMove.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
+                earlierMoves.addLast(latestMove);
+                latestMove = copy;
                 return true;
             }
             flushMove();
@@ -2808,17 +2828,68 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return true;
     }
 
+    private static void recycleMoves(MotionEvent[] earlier, MotionEvent last) {
+        if (earlier != null) {
+            for (MotionEvent ev : earlier) ev.recycle();
+        }
+        last.recycle();
+    }
+
+    private static boolean hasFiniteHistory(MotionEvent e) {
+        for (int i = 0, n = e.getHistorySize(); i < n; i++) {
+            if (!Float.isFinite(e.getHistoricalX(i)) || !Float.isFinite(e.getHistoricalY(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void handleMoves(MotionEvent[] earlier, MotionEvent last) {
+        if (velocity == null) return;
+        if (earlier != null) {
+            for (MotionEvent ev : earlier) {
+                if (Float.isFinite(ev.getX()) && Float.isFinite(ev.getY())
+                        && hasFiniteHistory(ev)) {
+                    velocity.addMovement(ev);
+                }
+            }
+        }
+        float ex = last.getX(), ey = last.getY();
+        if (!Float.isFinite(ex) || !Float.isFinite(ey)) return;
+        if (hasFiniteHistory(last)) velocity.addMovement(last);
+        float d = density;
+        if (d > 0f && Float.isFinite(d)) {
+            moveTouch(ex, ey, d, last.getEventTime() * 1000000L);
+        }
+    }
+
+    private void postMoves(MotionEvent[] earlier, MotionEvent last) {
+        Handler owner = worker;
+        editor.afterTyping(() -> {
+            if (owner == null || worker != owner || !ready || !owner.post(() -> {
+                try {
+                    handleMoves(earlier, last);
+                } finally {
+                    recycleMoves(earlier, last);
+                }
+            })) {
+                recycleMoves(earlier, last);
+            }
+        });
+    }
+
     private void postTouch(MotionEvent copy, boolean fromEditor) {
         Handler owner = worker;
         editor.afterTyping(() -> {
-            if (worker != owner || !ready) {
+            if (owner == null || worker != owner || !ready || !owner.post(() -> {
+                try {
+                    handleTouch(owner, copy, fromEditor);
+                } finally {
+                    copy.recycle();
+                }
+            })) {
                 copy.recycle();
-                return;
             }
-            owner.post(() -> {
-                handleTouch(owner, copy, fromEditor);
-                copy.recycle();
-            });
         });
     }
 
