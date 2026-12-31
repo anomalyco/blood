@@ -176,3 +176,103 @@ test "relation names follow env.hash_key and match across distinct SipKeys" {
         view_keyed_probe(mut db_b, "SELECT * FROM v", view_names, seven_values)?
     }
 }
+
+priv fn patch_view_sql(path: str, view_name: str, new_sql: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "/")?
+    defer Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+    let rows = catalog_lines(cat)?
+    let view_id = ObjectRef { rowid: 0 }
+    for row in rows {
+        if name_eq(row.kind, "view") && name_eq(row.name, view_name) {
+            view_id = row.id
+        }
+    }
+    if view_id.rowid == 0 { fail Error.NotFound }
+    let edits = [
+        LineEdit.Replace(view_id, SchemaLine {
+            id: view_id, kind: "view", name: view_name.clone(), owner: view_name.clone(),
+            root: 0, sql: .Some(new_sql.clone()),
+        }),
+    ]
+    edit_catalog_rows(mut db.session.pager, edits, mut db.session.tree)?
+    ss_bump_cookie(mut db.session.pager)?
+    let _ = db.exec("COMMIT")?
+}
+
+test "stored unsupported view does not block writer open or table writes and fails closed on use" {
+    let cases = [
+        "CREATE VIEW v_unsup AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3) SELECT x FROM c",
+        "CREATE VIEW v_unsup AS SELECT c.value FROM t, generate_series(1, 3) AS c",
+        "CREATE VIEW v_unsup AS SELECT 1 FROM other.t",
+    ]
+    for i in 0..cases.len {
+        let view_sql = cases[i]
+        assert (try bind_view(view_sql)) is .Err(.Unsupported)
+        assert (try bind_view_mode(view_sql, .DeferUnsupported)) is .Ok(_)
+        provide { std.sys.MemFs } {
+            let path = "/unsup_view_${i}.db"
+            {
+                let db = Database.open_writer(path, "/")?
+                defer Database.close(move db)
+                let _ = db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT); INSERT INTO t VALUES (1, 10, 100)")?
+                let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY, v INT); INSERT INTO u VALUES (1, 5)")?
+                let _ = db.exec("CREATE VIEW v_ok AS SELECT id, a FROM t")?
+                let _ = db.exec("CREATE VIEW v_unsup AS SELECT 1")?
+                // Live CREATE VIEW stays strict.
+                assert (try db.exec(view_sql)) is .Err(.Unsupported)
+            }
+            patch_view_sql(path, "v_unsup", view_sql)?
+
+            let db = Database.open_writer(path, "/")?
+            defer Database.close(move db)
+            // Unrelated and base-table writes, supported views, and ADD COLUMN keep working.
+            let _ = db.exec("INSERT INTO u VALUES (2, 6); UPDATE u SET v = 7 WHERE id = 1; DELETE FROM u WHERE id = 2")?
+            let _ = db.exec("INSERT INTO t VALUES (2, 20, 200)")?
+            assert db.query("SELECT id, a FROM v_ok ORDER BY id")?.rows.len() == 2
+            let _ = db.exec("ALTER TABLE u ADD COLUMN note TEXT")?
+            let _ = db.exec("CREATE VIEW IF NOT EXISTS v_unsup AS SELECT 9")?
+            assert (try db.exec("CREATE TABLE v_unsup(x INT)")) is .Err(_)
+            let ic = db.query("PRAGMA integrity_check")?
+            assert ic.rows.len() == 1 && ic.rows[0].vals[0] is .Text(ok_b) && ok_b == own_bytes("ok")
+
+            // Touching the unsupported view or running dependency-checked ALTER fails closed.
+            assert (try db.query("SELECT * FROM v_unsup")) is .Err(.Unsupported)
+            assert (try db.query("PRAGMA table_info(v_unsup)")) is .Err(.Unsupported)
+            assert (try db.exec("INSERT INTO v_unsup VALUES (1)")) is .Err(.Unsupported)
+            assert (try db.exec("ALTER TABLE t DROP COLUMN b")) is .Err(.Unsupported)
+            assert (try db.exec("ALTER TABLE t RENAME TO t2")) is .Err(.Unsupported | .Sql { .. })
+            assert !db.is_poisoned()
+
+            // VACUUM keeps the stored view intact, and DROP VIEW removes it cleanly.
+            let _ = db.exec("VACUUM MAIN")?
+            let stored = db.query("SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = 'v_unsup'")?
+            assert stored.rows.len() == 1 && stored.rows[0].vals[0] is .Text(sql_b) && sql_b == own_bytes(view_sql)
+            let _ = db.exec("DROP VIEW v_unsup")?
+            let _ = db.exec("ALTER TABLE t RENAME TO t2")?
+            assert db.query("SELECT count(*) FROM t2")?.rows[0].vals[0] is .Int(2)
+        }
+    }
+}
+
+test "bind_view_mode DeferUnsupported still rejects invalid headers, syntax errors, and resource limits" {
+    assert (try bind_view_mode("CREATE VIEW aux.v AS SELECT 1", .DeferUnsupported)) is .Err(.Unsupported)
+    assert (try bind_view_mode("CREATE TEMP VIEW v AS SELECT 1", .DeferUnsupported)) is .Err(.Sql { .. })
+    assert (try bind_view_mode("CREATE VIEW v AS SELECT FROM", .DeferUnsupported)) is .Err(.Sql { .. })
+    assert (try bind_view_mode("CREATE VIEW v AS SELECT 1; SELECT 2", .DeferUnsupported)) is .Err(.Sql { .. })
+    assert (try bind_view_mode("CREATE VIEW v AS DELETE FROM t", .DeferUnsupported)) is .Err(.Sql { .. })
+    assert (try bind_view_mode("CREATE VIEW v AS SELECT (SELECT FROM t)", .DeferUnsupported)) is .Err(.Sql { .. })
+    let args = "1"
+    for _ in 1..128u64 { args.push(",1") }
+    assert (try bind_view_mode("CREATE VIEW v AS SELECT my_udf(${args})", .DeferUnsupported)) is .Err(.ResourceLimit)
+    let wide = "CREATE VIEW v AS WITH RECURSIVE c(x) AS (SELECT 1"
+    for _ in 0..MAX_STORED_READ_TOKENS { wide.push(",1") }
+    wide.push(") SELECT x FROM c")
+    assert (try bind_view_mode(wide, .DeferUnsupported)) is .Err(.ResourceLimit)
+    let oversized = "CREATE VIEW v AS SELECT '"
+    let pad = std.text.repeat("a", 1_048_576)
+    oversized.push(pad)
+    oversized.push("'")
+    assert (try bind_view_mode(oversized, .DeferUnsupported)) is .Err(.Unsupported)
+}
