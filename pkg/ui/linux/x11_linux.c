@@ -1352,6 +1352,43 @@ static void x11_finish_withdraw(LinuxShell *s) {
     }
 }
 
+// Clears the X11 SHAPE 1.1 input region so ignores_mouse windows pass pointer input through to
+// windows beneath them (including override-redirect HUDs under XWayland) with no new link deps.
+static void x11_apply_empty_input_shape(LinuxShell *s) {
+    static xcb_extension_t shape_ext = { "SHAPE", 0 };
+    if (!s || !s->xcb || s->xwin == XCB_WINDOW_NONE) return;
+    const xcb_query_extension_reply_t *qr = xcb_get_extension_data(s->xcb, &shape_ext);
+    if (!qr || !qr->present) return;
+    struct { uint8_t major, minor; uint16_t len; } qv_req = { qr->major_opcode, 0u, 1u };
+    _Static_assert(sizeof(qv_req) == 4u, "ShapeQueryVersion size");
+    const xcb_protocol_request_t qv_meta = { .count = 1u, .ext = &shape_ext, .opcode = 0u, .isvoid = 0u };
+    struct iovec qvp[3] = { { 0 }, { 0 }, { &qv_req, sizeof(qv_req) } };
+    xcb_generic_error_t *qerr = NULL;
+    uint8_t *qrep = (uint8_t *)xcb_wait_for_reply(
+        s->xcb, xcb_send_request(s->xcb, XCB_REQUEST_CHECKED, &qvp[2], &qv_meta), &qerr);
+    uint16_t maj = 0u, min = 0u;
+    bool ok = (!qerr && qrep && qrep[0] == 1u);
+    if (ok) {
+        memcpy(&maj, qrep + 8, sizeof(maj));
+        memcpy(&min, qrep + 10, sizeof(min));
+    }
+    free(qrep);
+    free(qerr);
+    // ShapeInput (XCB_SHAPE_SK_INPUT = 2) requires SHAPE 1.1+.
+    if (!ok || (maj < 1u || (maj == 1u && min < 1u))) return;
+    struct {
+        uint8_t major, minor;
+        uint16_t len;
+        uint8_t op, kind, ordering, pad0;
+        uint32_t win;
+        int16_t x_off, y_off;
+    } req = { qr->major_opcode, 1u, 4u, 0u /* SO_SET */, 2u /* SK_INPUT */, 0u, 0u, s->xwin, 0, 0 };
+    _Static_assert(sizeof(req) == 16u, "ShapeRectangles size");
+    const xcb_protocol_request_t meta = { .count = 1u, .ext = &shape_ext, .opcode = 1u, .isvoid = 1u };
+    struct iovec rp[3] = { { 0 }, { 0 }, { &req, sizeof(req) } };
+    (void)xcb_send_request(s->xcb, 0, &rp[2], &meta);
+}
+
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
@@ -1392,6 +1429,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     xcb_visualid_t argb = s->is_panel ? x11_argb_visual(scr) : XCB_NONE;
     bool created = argb && x11_create_window(s, scr, ev_mask, override_redirect, argb);
     if (!created && !x11_create_window(s, scr, ev_mask, override_redirect, XCB_NONE)) return false;
+    if (s->ignores_mouse) x11_apply_empty_input_shape(s);
     uint32_t tlen = (uint32_t)strlen(s->title);
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, tlen, s->title);
     xcb_atom_t net_wm_name = intern(s->xcb, "_NET_WM_NAME");

@@ -13,4 +13,12 @@ uint64_t blood_linux_layer_active(uint64_t handle) {
     (void)handle;
     return 0;
 }
+#ifdef __linux__
+uint64_t blood_linux_set_layer(uint64_t handle, const LayerRequest *request, uint64_t count) {
+#else
+uint64_t blood_linux_set_layer(uint64_t handle, const void *request, uint64_t count) {
+#endif
+    (void)handle; (void)request; (void)count;
+    return 0;
+}
 #endif

@@ -2421,6 +2421,7 @@ uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_
     if (rects_len > (uint64_t)UI_OVERLAY_HIT_CAP || (rects_len > 0uLL && !rects)) return 0uLL;
     BORROW_SHELL(s, host);
     if (!s || s->dead) return 0uLL;
+    if (s->kind == UI_SURFACE_WAYLAND) return wayland_set_overlay_hits(s, rects, rects_len);
     return 1uLL;
 }
 
@@ -2563,6 +2564,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     if (fabsf(next_ui - ui_scale_of(s)) < 0.0005f) return 1u;
     s->ui_scale = next_ui;
     sync_wayland_min_size(s);
+    wayland_sync_input_region(s);
     sync_x11_min_size(s);
     configure_x11_window_size(s);
     resize_gpu_for_shell(s);

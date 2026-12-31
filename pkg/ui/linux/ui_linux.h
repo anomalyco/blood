@@ -132,6 +132,14 @@ uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap);
 uint64_t blood_linux_display_at_pointer(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
 uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
 
+// Matches ui.LayerRequest (pkg/ui/window/wayland.blood) for Wayland layer-shell placement.
+typedef struct LayerRequest {
+    uint32_t layer, anchors;
+    int32_t top, right, bottom, left, zone;
+    uint32_t keyboard, output;
+} LayerRequest;
+uint64_t blood_linux_set_layer(uint64_t handle, const LayerRequest *request, uint64_t count);
+
 // TextRun.face slots 0..3 are the system sans at regular, medium, semibold and bold, 4 the system
 // monospace, 5 light sans, 6 tabular-digits mono; from UI_FACE_USER on an app registers its own.
 #define UI_FACE_MONO         4u

@@ -15,7 +15,7 @@ the render check skips without those or `libwgpu_native.so`. The smoke also need
 
 ## Wayland panels and HUDs
 
-`Window.open` uses `zwlr_layer_shell_v1` when advertised: `FloatingPanel` defaults to Top with on-demand focus and `OverlayHud` to Overlay without focus. `PanelFocus.NoKey` and HUDs always disable keyboard input. On protocol versions before v4, on-demand becomes None; exclusive focus requires an explicit request. Standard windows keep xdg-shell. Without layer-shell (e.g. GNOME), panels and HUDs also use xdg-shell: the compositor controls placement and stacking, and layer options have no effect. The existing X11 fallback still applies if Wayland opening fails.
+`Window.open` uses `zwlr_layer_shell_v1` when advertised: `FloatingPanel` defaults to Top with on-demand focus and `OverlayHud` to Overlay without focus. `PanelFocus.NoKey` and HUDs always disable keyboard input. On protocol versions before v4, on-demand becomes None; exclusive focus requires an explicit request. Standard windows keep xdg-shell. Without layer-shell (e.g. GNOME), `OverlayHud` falls back to override-redirect X11/XWayland when `DISPLAY` is set; otherwise panels and HUDs use xdg-shell (the compositor controls placement and stacking, and layer options have no effect). The existing X11 fallback still applies if Wayland opening fails.
 
 To pin a 32-point bar across the top of the first output, in a scope providing `ui.WindowHost` and `ui.WaylandHost`:
 

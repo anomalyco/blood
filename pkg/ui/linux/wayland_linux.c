@@ -15,13 +15,8 @@ UI_LINUX_DEP_LIB("wayland-client");
 #include "protocols/wlr-layer-shell-unstable-v1-protocol.c"
 #undef WL_PRIVATE
 
-// Matches ui.LayerRequest. Window.open_layer scopes this copy to one synchronous
-// Window.open, clearing it even if the host never tries Wayland.
-typedef struct {
-    uint32_t layer, anchors;
-    int32_t top, right, bottom, left, zone;
-    uint32_t keyboard, output;
-} LayerRequest;
+// Window.open_layer scopes this copy to one synchronous Window.open, clearing it
+// even if the host never tries Wayland.
 static _Thread_local LayerRequest staged_layer;
 static _Thread_local bool has_staged_layer;
 
@@ -29,6 +24,8 @@ void blood_linux_stage_layer(const LayerRequest *request, uint64_t count) {
     has_staged_layer = request && count == 1;
     if (has_staged_layer) staged_layer = *request;
 }
+
+typedef struct { float x, y, w, h; } WlInputRect;
 
 // One registry per window. Keep the role and its remap state with that registry.
 typedef struct {
@@ -40,7 +37,10 @@ typedef struct {
     bool closed;
     bool remapping;
     uint64_t remap_retry_ns;
-    char app_id[256]; // from the opening title: later titles do not rename the app
+    bool has_input_rects;
+    uint32_t input_rects_len;
+    WlInputRect *input_rects; // logical UI points, scaled by ui_scale_of(s) on apply
+    char app_id[256]; // from BLOOD_UI_APP_ID or the opening title: later titles do not rename the app
 } WaylandRegistry;
 
 #define WL_LAYER_REMAP_BACKOFF_NS 1000000000uLL
@@ -1295,13 +1295,84 @@ static bool create_layer(LinuxShell *s, WaylandRegistry *reg) {
     return true;
 }
 
-static void apply_empty_input_region(LinuxShell *s) {
-    if (!s->ignores_mouse || !s->wl_comp || !s->wl_surf) return;
+// Applies the surface-local logical input region (buffer_scale is applied by the compositor).
+// Standard/panel windows without ignores_mouse keep their full input region; only ignores_mouse
+// windows and OverlayHud surfaces with explicit overlay hit rects restrict wl_surface input.
+static void apply_input_region(LinuxShell *s) {
+    if (!s->wl_comp || !s->wl_surf) return;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!s->ignores_mouse && s->is_overlay && reg && reg->has_input_rects && reg->input_rects_len > 0u) {
+        struct wl_region *region = wl_compositor_create_region(s->wl_comp);
+        if (!region) return;
+        double sc = (double)ui_scale_of(s);
+        const double limit = (double)(INT32_MAX / 2);
+        for (uint32_t i = 0u; i < reg->input_rects_len; i++) {
+            WlInputRect r = reg->input_rects[i];
+            double x0 = floor((double)r.x * sc);
+            double y0 = floor((double)r.y * sc);
+            double x1 = ceil(((double)r.x + (double)r.w) * sc);
+            double y1 = ceil(((double)r.y + (double)r.h) * sc);
+            if (x0 < 0.0) x0 = 0.0;
+            if (y0 < 0.0) y0 = 0.0;
+            if (x1 > limit) x1 = limit;
+            if (y1 > limit) y1 = limit;
+            if (x1 > x0 && y1 > y0) {
+                wl_region_add(region, (int32_t)x0, (int32_t)y0, (int32_t)(x1 - x0), (int32_t)(y1 - y0));
+            }
+        }
+        wl_surface_set_input_region(s->wl_surf, region);
+        wl_region_destroy(region);
+        return;
+    }
+    if (!s->ignores_mouse && !(s->is_overlay && reg && reg->has_input_rects)) return;
     struct wl_region *empty = wl_compositor_create_region(s->wl_comp);
     if (empty) {
         wl_surface_set_input_region(s->wl_surf, empty);
         wl_region_destroy(empty);
     }
+}
+
+UI_LINUX_INTERNAL void wayland_sync_input_region(LinuxShell *s) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->wl_surf || !s->configured) return;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!s->is_overlay || !reg || !reg->has_input_rects || s->ignores_mouse) return;
+    apply_input_region(s);
+    wl_surface_commit(s->wl_surf);
+    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
+}
+
+UI_LINUX_INTERNAL uint64_t wayland_set_overlay_hits(LinuxShell *s, const ClipRect *rects, uint64_t rects_len) {
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!reg) return 0uLL;
+    if (!s->is_overlay && !s->ignores_mouse) return 1uLL;
+    WlInputRect *next = NULL;
+    uint32_t valid_n = 0u;
+    if (rects_len > 0uLL) {
+        next = malloc((size_t)rects_len * sizeof(*next));
+        if (!next) return 0uLL;
+        for (uint64_t i = 0uLL; i < rects_len; i++) {
+            float x = rects[i].rect[0];
+            float y = rects[i].rect[1];
+            float w = rects[i].rect[2];
+            float h = rects[i].rect[3];
+            if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) || !(w > 0.0f) || !(h > 0.0f)) continue;
+            next[valid_n++] = (WlInputRect){ .x = x, .y = y, .w = w, .h = h };
+        }
+        if (valid_n == 0u) {
+            free(next);
+            next = NULL;
+        }
+    }
+    free(reg->input_rects);
+    reg->input_rects = next;
+    reg->input_rects_len = valid_n;
+    reg->has_input_rects = true;
+    if (s->wl_surf && s->configured) {
+        apply_input_region(s);
+        wl_surface_commit(s->wl_surf);
+        if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0uLL; }
+    }
+    return 1uLL;
 }
 
 static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
@@ -1386,8 +1457,16 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name) {
 }
 static const struct wl_registry_listener reg_l = { .global = reg_global, .global_remove = reg_remove };
 
-// The lowercase, dash-joined title as the window's app id.
+// BLOOD_UI_APP_ID when set and non-empty, otherwise the lowercase, dash-joined title.
 static void app_id_of(const char *title, char *out, size_t cap) {
+    const char *env_id = getenv("BLOOD_UI_APP_ID");
+    if (env_id && env_id[0]) {
+        size_t n = strlen(env_id);
+        if (n + 1 > cap) n = cap - 1;
+        memcpy(out, env_id, n);
+        out[n] = 0;
+        return;
+    }
     size_t o = 0;
     for (size_t i = 0; title[i] && o + 1 < cap; i++) {
         char c = title[i];
@@ -1471,6 +1550,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->wl_buffer_scale = 0;
     s->wl_scale_pending = false;
     if (s->wl_reg) { wl_registry_destroy(s->wl_reg); s->wl_reg = NULL; }
+    if (reg) free(reg->input_rects);
     free(reg);
     if (s->wl_dpy) { wl_display_disconnect(s->wl_dpy); s->wl_dpy = NULL; }
     if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
@@ -1493,6 +1573,12 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     if (wl_registry_add_listener(s->wl_reg, &reg_l, reg) < 0) { free(reg); goto fail; }
     if (wl_display_roundtrip(s->wl_dpy) < 0 || wl_display_roundtrip(s->wl_dpy) < 0) goto fail;
     if (!s->wl_comp || (!reg->manager && !s->xdg_base)) goto fail;
+    if (s->is_overlay && !reg->manager) {
+        // Without zwlr_layer_shell_v1 (e.g. GNOME Mutter), an xdg_toplevel HUD would steal focus
+        // and ignore placement; fall back to override-redirect X11/XWayland when DISPLAY is set.
+        const char *x = getenv("DISPLAY");
+        if (x && x[0]) goto fail;
+    }
     int32_t sc = 1;
     if (s->wl_comp_ver >= 3u) {
         for (uint32_t i = 0; i < s->out_n; i++) if (s->out_scale[i] > sc) sc = s->out_scale[i];
@@ -1525,7 +1611,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         if (s->ti) zwp_text_input_v3_add_listener(s->ti, &ti_l, s);
     }
 #endif
-    apply_empty_input_region(s);
+    apply_input_region(s);
     wl_surface_commit(s->wl_surf);
     for (int i = 0; i < 50 && !s->configured; i++) {
         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
@@ -1701,7 +1787,7 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         } else if (!create_toplevel(s, reg->app_id)) {
             goto fail;
         }
-        apply_empty_input_region(s);
+        apply_input_region(s);
         wl_surface_commit(s->wl_surf);
         for (int i = 0; i < 50 && !s->configured; i++) {
             if (wl_display_roundtrip(s->wl_dpy) < 0 ||
@@ -1726,6 +1812,56 @@ fail:
     if (!s->dead && s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
     return 0;
 }
+
+#ifdef UI_LINUX_SHELL_UNITY
+uint64_t blood_linux_set_layer(uint64_t handle, const LayerRequest *request, uint64_t count) {
+    if (!request || count != 1uLL) return 0uLL;
+    BORROW_SHELL(s, handle);
+    if (!s || s->dead || s->kind != UI_SURFACE_WAYLAND) return 0uLL;
+    WaylandRegistry *reg = wayland_registry(s);
+    if (!reg || !reg->manager) return 0uLL;
+    bool output_changed = reg->request.output != request->output;
+    reg->request = *request;
+    if (!ui_shell_core_is_visible(&s->core)) {
+        if (output_changed && reg->surface) {
+            destroy_layer(reg);
+            s->configured = false;
+        }
+        return 1uLL;
+    }
+    if (output_changed || !reg->surface) {
+        if (reg->surface) {
+            if (!wayland_frame_ready(s)) ui_gpu_retire_swapchain(s->gpu);
+            if (s->dead) return 0uLL;
+            wayland_drop_frame(s);
+            if (s->ptr_inside) pointer_left(s);
+            destroy_layer(reg);
+            wl_surface_attach(s->wl_surf, NULL, 0, 0);
+            wl_surface_commit(s->wl_surf);
+        }
+        s->configured = false;
+        if (!create_layer(s, reg)) goto fail;
+        apply_input_region(s);
+        wl_surface_commit(s->wl_surf);
+        for (int i = 0; i < 50 && !s->configured; i++) {
+            if (wl_display_roundtrip(s->wl_dpy) < 0 || s->dead) { shell_die(s); goto fail; }
+            if (reg->closed) goto fail;
+        }
+        if (!s->configured) goto fail;
+        ui_linux_request_repaint(s);
+        return 1uLL;
+    }
+    layer_apply(s, reg);
+    wl_surface_commit(s->wl_surf);
+    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0uLL; }
+    return 1uLL;
+fail:
+    ui_shell_core_set_visible(&s->core, false);
+    destroy_layer(reg);
+    if (!s->dead && s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) shell_die(s);
+    return 0uLL;
+}
+#endif
 
 UI_LINUX_INTERNAL void wayland_set_title(LinuxShell *s) {
     if (!s || !s->xdg_top) return;
