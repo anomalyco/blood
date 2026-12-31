@@ -55,15 +55,24 @@ priv enum TargetKind {
     NonRegular,
 }
 
-/// Open raw descriptor paired with its cached regular-file classification.
-@derive(Copy, Eq)
+/// Open descriptor paired with its cached regular-file classification.
 priv struct OpenTarget {
-    priv fd: i32,
+    priv fd: std.os.Fd,
     priv kind: TargetKind,
 }
 
 priv fn open_target(move h: std.os.Fd, kind: TargetKind) -> OpenTarget {
-    OpenTarget { fd: std.os.into_raw(move h), kind }
+    OpenTarget { fd: move h, kind }
+}
+
+priv fn close_open_opt(move open: Option<OpenTarget>) needs { std.sys.Fs } {
+    match move open {
+        .Some(ot) => {
+            let OpenTarget { fd, .. } = move ot
+            std.sys.close_quiet(move fd)
+        },
+        .None => (),
+    }
 }
 
 priv fn target_kind_of(kind: std.sys.FileKind) -> TargetKind {
@@ -88,7 +97,6 @@ priv enum FlushStatus {
 }
 
 /// Result returned by `flush_one` after attempting to write one leased line.
-@derive(Copy)
 priv struct FlushOutcome {
     priv open: Option<OpenTarget>,
     priv written: u64,
@@ -227,7 +235,7 @@ priv fn file_open(move config: File.Config) -> std.sync.Mutex<FileState> needs {
     let wall_ns: u64 = std.sys.Clock.wall().ns.to_u64()
     let mono_ns: u64 = std.sys.Clock.now()
     std.sync.Mutex.new<FileState>(FileState {
-        open: .Some(open),
+        open: .Some(move open),
         line_boundary: boundary,
         closed: false,
         in_flight: false,
@@ -255,20 +263,22 @@ priv fn file_close(move m: std.sync.Mutex<FileState>) needs { std.sys.Fs } {
             let tag = item.tag
             let lease = make_lease(mut st, move item.line, tag)
             let out = flush_one(move lease)
-            let line_dropped = record_flush_outcome(mut st, out)
+            let (line_dropped, prev_open) = record_flush_outcome(mut st, move out)
+            close_open_opt(move prev_open)
             if line_dropped && tag is .Begin(ctx) {
                 st.dropped += drop_pending_end(mut st.pending, ctx)
             }
         }
     }
-    if st.open is .Some(ot) {
-        let h = std.os.from_raw(ot.fd)
-        if !was_closed && !st.in_flight && st.line_boundary is .AfterWriteError {
-            let needs_nl: bool = if ot.kind is .NonRegular {
+    let FileState { open, in_flight, line_boundary, path, .. } = move st
+    if move open is .Some(ot) {
+        let OpenTarget { fd: h, kind } = move ot
+        if !was_closed && !in_flight && line_boundary is .AfterWriteError {
+            let needs_nl: bool = if kind is .NonRegular {
                 true
             } else {
                 match (try std.sys.Fs.stat_fd(h)) {
-                    .Ok { value } => tail_needs_newline(value, std.path.OsPath.from_str(st.path)),
+                    .Ok { value } => tail_needs_newline(value, std.path.OsPath.from_str(path)),
                     .Err => true,
                 }
             }
@@ -310,19 +320,21 @@ priv fn file_enter_shadow(m: std.sync.Mutex<FileState>, meta: SpanTracker.Meta, 
 }
 
 priv fn make_lease(mut st: FileState, move line: std.bytes.Bytes, tag: SpanLineTag) -> WriteLease {
-    let open = st.open
-    st.open = .None
-    let needs_path = match open {
-        .None => true,
-        .Some(ot) => !(ot.kind is .NonRegular)
-            && (!(st.line_boundary is .Aligned)
-                || (st.max_bytes > 0
-                    && st.keep > 0
-                    && reaches_limit(st.written, line.len(), st.max_bytes))),
+    let taken = st.open.take()
+    let (open, needs_path): (Option<OpenTarget>, bool) = match move taken {
+        .None => (.None, true),
+        .Some(ot) => {
+            let want = !(ot.kind is .NonRegular)
+                && (!(st.line_boundary is .Aligned)
+                    || (st.max_bytes > 0
+                        && st.keep > 0
+                        && reaches_limit(st.written, line.len(), st.max_bytes)))
+            (.Some(move ot), want)
+        },
     }
     let rot_path: str = if needs_path { st.path.clone() } else { "" }
     WriteLease {
-        open, boundary: st.line_boundary, path: rot_path, mode: st.mode,
+        open: move open, boundary: st.line_boundary, path: rot_path, mode: st.mode,
         max_bytes: st.max_bytes, keep: st.keep, written: st.written, line: move line, tag,
     }
 }
@@ -519,11 +531,15 @@ priv fn write_or_drop(
     }
 }
 
-/// Applies `out` to `st` and returns whether the flushed line was dropped.
-priv fn record_flush_outcome(mut st: FileState, out: FlushOutcome) -> bool {
-    st.open = out.open
-    st.written = out.written
-    match out.status {
+/// Applies `out` to `st`, returning whether the line was dropped and any displaced target.
+priv fn record_flush_outcome(
+    mut st: FileState,
+    move out: FlushOutcome,
+) -> (bool, Option<OpenTarget>) {
+    let FlushOutcome { open, written, status } = move out
+    let prev = std.mem.replace<Option<OpenTarget>>(mut st.open, move open)
+    st.written = written
+    let dropped = match status {
         .Written => {
             st.line_boundary = .Aligned
             false
@@ -534,6 +550,7 @@ priv fn record_flush_outcome(mut st: FileState, out: FlushOutcome) -> bool {
             true
         },
     }
+    (dropped, move prev)
 }
 
 priv fn drop_pending_end(mut pending: std.VecDeque<PendingLine>, ctx: std.log.SpanContext) -> u64 {
@@ -551,29 +568,43 @@ priv fn drop_pending_end(mut pending: std.VecDeque<PendingLine>, ctx: std.log.Sp
 }
 
 priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
-    let drop_status: FlushStatus = FlushStatus.Dropped(lease.boundary)
-    let check_tail = !(lease.boundary is .Aligned)
-    let (h, target, reopened): (std.os.Fd, TargetKind, bool) = match lease.open {
-        .Some(ot) => (std.os.from_raw(ot.fd), ot.kind, false),
+    let WriteLease {
+        open: lease_open,
+        boundary,
+        path,
+        mode,
+        max_bytes,
+        keep,
+        written: lease_written,
+        line,
+        ..
+    } = move lease
+    let drop_status: FlushStatus = FlushStatus.Dropped(boundary)
+    let check_tail = !(boundary is .Aligned)
+    let (h, target, reopened): (std.os.Fd, TargetKind, bool) = match move lease_open {
+        .Some(ot) => {
+            let OpenTarget { fd, kind } = move ot
+            (move fd, kind, false)
+        },
         .None => {
-            let os_path = std.path.OsPath.from_str(lease.path)
-            match move (try std.sys.Fs.open_mode_os(os_path, .Append, lease.mode)) {
+            let os_path = std.path.OsPath.from_str(path)
+            match move (try std.sys.Fs.open_mode_os(os_path, .Append, mode)) {
                 .Ok { value } => (move value, TargetKind.Unknown, true),
                 .Err => return FlushOutcome { open: .None, written: 0, status: drop_status },
             }
         },
     }
-    let written: u64 = if reopened || (target is .NonRegular) { 0 } else { lease.written }
+    let written: u64 = if reopened || (target is .NonRegular) { 0 } else { lease_written }
     let h_stat: Option<std.sys.Stat> = .None
-    if (reopened && lease.max_bytes > 0) || (check_tail && !(target is .NonRegular)) {
+    if (reopened && max_bytes > 0) || (check_tail && !(target is .NonRegular)) {
         match (try std.sys.Fs.stat_fd(h)) {
             .Ok { value } => {
                 target = target_kind_of(value.kind)
-                written = if lease.max_bytes > 0 && (target is .Regular) { value.len } else { 0 }
+                written = if max_bytes > 0 && (target is .Regular) { value.len } else { 0 }
                 h_stat = .Some(value)
             },
             .Err => {
-                if lease.max_bytes > 0 {
+                if max_bytes > 0 {
                     if reopened {
                         std.sys.close_quiet(move h)
                         return FlushOutcome { open: .None, written: 0, status: drop_status }
@@ -587,22 +618,22 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
             },
         }
     }
-    let n = lease.line.len()
+    let n = line.len()
     let truncate_now = false
-    if lease.max_bytes > 0 && lease.keep == 0 && !(target is .NonRegular)
-        && written > 0 && reaches_limit(written, n, lease.max_bytes)
+    if max_bytes > 0 && keep == 0 && !(target is .NonRegular)
+        && written > 0 && reaches_limit(written, n, max_bytes)
     {
         target = resolve_target(h, target)
         truncate_now = target is .Regular
     }
     if check_tail && !truncate_now {
         let needs_nl = match h_stat {
-            .Some(st) => tail_needs_newline(st, std.path.OsPath.from_str(lease.path)),
+            .Some(st) => tail_needs_newline(st, std.path.OsPath.from_str(path)),
             .None => true,
         }
         if needs_nl {
-            if lease.max_bytes > 0 && lease.keep == 0 && (target is .Regular) && written > 0
-                && reaches_limit(written.saturating_add(1), n, lease.max_bytes)
+            if max_bytes > 0 && keep == 0 && (target is .Regular) && written > 0
+                && reaches_limit(written.saturating_add(1), n, max_bytes)
             {
                 truncate_now = true
             } else {
@@ -616,20 +647,20 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
                         status: drop_status,
                     }
                 }
-                if lease.max_bytes > 0 && (target is .Regular) {
+                if max_bytes > 0 && (target is .Regular) {
                     written = written.saturating_add(1)
                 }
             }
         }
     }
-    let rotate_enabled = lease.max_bytes > 0 && !(target is .NonRegular)
-    if rotate_enabled && lease.keep == 0 {
+    let rotate_enabled = max_bytes > 0 && !(target is .NonRegular)
+    if rotate_enabled && keep == 0 {
         if truncate_now {
             let truncated = try { std.sys.Fs.truncate(h, 0)?; true } catch {
                 std.sys.IoError => false,
             }
             if truncated {
-                write_or_drop(move h, .Regular, lease.line, n)
+                write_or_drop(move h, .Regular, line, n)
             } else {
                 FlushOutcome {
                     open: .Some(open_target(move h, .Regular)),
@@ -638,18 +669,18 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
                 }
             }
         } else {
-            write_or_drop(move h, target, lease.line, written.saturating_add(n))
+            write_or_drop(move h, target, line, written.saturating_add(n))
         }
     } else {
-        if !write_lease_line(h, lease.line) {
+        if !write_lease_line(h, line) {
             drop_after_write_error(move h, target)
-        } else if rotate_enabled && reaches_limit(written, n, lease.max_bytes) {
+        } else if rotate_enabled && reaches_limit(written, n, max_bytes) {
             target = resolve_target(h, target)
             if target is .Regular {
                 let (ropen, rwritten) = rotate_file(
-                    move h, lease.path, lease.mode, lease.keep, written.saturating_add(n),
+                    move h, path, mode, keep, written.saturating_add(n),
                 )
-                FlushOutcome { open: ropen, written: rwritten, status: .Written }
+                FlushOutcome { open: move ropen, written: rwritten, status: .Written }
             } else {
                 let next_w: u64 = if target is .NonRegular { 0 } else { written.saturating_add(n) }
                 FlushOutcome {
@@ -671,11 +702,10 @@ priv fn flush_one(move lease: WriteLease) -> FlushOutcome needs { std.sys.Fs } {
 
 priv fn clear_take_locked(mut st: FileState) -> ClearSlot {
     while st.pending.pop_front() is .Some(_) { }
-    let open = st.open
-    st.open = .None
+    let open = st.open.take()
     st.written = 0u64
     st.in_flight = true
-    .Acquired { open, path: st.path.clone(), keep: st.keep }
+    .Acquired { open: move open, path: st.path.clone(), keep: st.keep }
 }
 
 priv fn file_pop_lease(m: std.sync.Mutex<FileState>) -> (Option<WriteLease>, bool) {
@@ -704,11 +734,11 @@ priv fn file_pop_lease(m: std.sync.Mutex<FileState>) -> (Option<WriteLease>, boo
 
 priv fn flush_lease_step(
     mut st: FileState,
-    out: FlushOutcome,
+    move out: FlushOutcome,
     tag: SpanLineTag,
     flushed: u64,
-) -> (Option<WriteLease>, u64, bool) {
-    let line_dropped = record_flush_outcome(mut st, out)
+) -> (Option<WriteLease>, Option<OpenTarget>, u64, bool) {
+    let (line_dropped, prev_open) = record_flush_outcome(mut st, move out)
     if line_dropped && tag is .Begin(ctx) {
         demote_shadow(mut st.spans, ctx)
         st.dropped += drop_pending_end(mut st.pending, ctx)
@@ -717,21 +747,24 @@ priv fn flush_lease_step(
     if st.closed {
         while st.pending.pop_front() is .Some(_) { st.dropped += 1u64 }
         st.in_flight = false
-        return (.None, next_flushed, false)
+        return (.None, move prev_open, next_flushed, false)
     }
     if st.clear_waiters > 0u64 {
         st.in_flight = false
-        return (.None, next_flushed, false)
+        return (.None, move prev_open, next_flushed, false)
     }
     if next_flushed >= MAX_DRAIN_PER_CALL {
         st.in_flight = false
-        return (.None, next_flushed, false)
+        return (.None, move prev_open, next_flushed, false)
     }
     match move st.pending.pop_front() {
-        .Some(next) => (.Some(make_lease(mut st, move next.line, next.tag)), next_flushed, false),
+        .Some(next) => {
+            let lease = make_lease(mut st, move next.line, next.tag)
+            (.Some(move lease), move prev_open, next_flushed, false)
+        },
         .None => {
             st.in_flight = false
-            (.None, next_flushed, true)
+            (.None, move prev_open, next_flushed, true)
         },
     }
 }
@@ -746,12 +779,19 @@ priv fn flush_lease_locked(m: std.sync.Mutex<FileState>, move first: WriteLease,
         }
         let tag = lease.tag
         let out = flush_one(move lease)
-        let (next, next_flushed, recheck) = std.sync.Mutex.with<FileState, (Option<WriteLease>, u64, bool)>(m, |mut st: FileState| -> (Option<WriteLease>, u64, bool) {
-            flush_lease_step(mut st, out, tag, flushed)
+        let (next, prev_open, next_flushed, recheck) = std.sync.Mutex.with<
+            FileState, (Option<WriteLease>, Option<OpenTarget>, u64, bool),
+        >(m, { mut st =>
+            flush_lease_step(mut st, move out, tag, flushed)
         })
-        if next is .None { return (next_flushed, recheck) }
-        cur = move next
-        flushed = next_flushed
+        close_open_opt(move prev_open)
+        match move next {
+            .None => return (next_flushed, recheck),
+            .Some(nl) => {
+                cur = .Some(move nl)
+                flushed = next_flushed
+            },
+        }
     }
 }
 
@@ -806,14 +846,15 @@ priv fn clear_remove_attempt(path: str) -> Option<std.sys.IoError> needs { std.s
 }
 
 priv fn clear_files(
-    open: Option<OpenTarget>,
+    move open: Option<OpenTarget>,
     path: str,
     keep: u8,
 ) -> Option<std.sys.IoError> needs { std.sys.Fs } {
     let first_err: Option<std.sys.IoError> = .None
-    if open is .Some(ot) {
+    if move open is .Some(ot) {
+        let OpenTarget { fd, .. } = move ot
         let _closed: bool = try {
-            std.sys.Fs.close(std.os.from_raw(ot.fd))?
+            std.sys.Fs.close(move fd)?
             true
         } catch {
             std.sys.IoError { kind, path: failed } => {
@@ -869,7 +910,7 @@ priv fn file_clear_run(state: std.sync.Mutex<FileState>, io_lock: std.sync.Semap
         match move slot {
             .Closed => (Option<std.sys.IoError>.None, 0u64, false),
             .Acquired { open, path, keep } => {
-                let err = clear_files(open, path, keep)
+                let err = clear_files(move open, path, keep)
                 let clear_ok = err is .None
                 let (first_lease, recheck_if_none) = std.sync.Mutex.with<FileState, (Option<WriteLease>, bool)>(state, |mut st: FileState| -> (Option<WriteLease>, bool) {
                     if clear_ok { st.line_boundary = .Aligned }
