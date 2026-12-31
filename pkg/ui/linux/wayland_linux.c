@@ -1043,6 +1043,21 @@ static const struct wl_surface_listener wl_surf_l = { .enter = wl_surf_enter, .l
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t ser) { (void)d; xdg_wm_base_pong(b, ser); }
 static const struct xdg_wm_base_listener wm_l = { .ping = wm_ping };
 
+static bool xdg_state_bounds_size(uint32_t st) {
+    switch (st) {
+        case XDG_TOPLEVEL_STATE_MAXIMIZED:
+        case XDG_TOPLEVEL_STATE_FULLSCREEN:
+        case XDG_TOPLEVEL_STATE_RESIZING:
+        case XDG_TOPLEVEL_STATE_TILED_LEFT:
+        case XDG_TOPLEVEL_STATE_TILED_RIGHT:
+        case XDG_TOPLEVEL_STATE_TILED_TOP:
+        case XDG_TOPLEVEL_STATE_TILED_BOTTOM:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // A configure names the size and states the compositor wants; they take effect when it is acked.
 static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h, struct wl_array *states) {
     (void)t;
@@ -1050,9 +1065,13 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
     s->pending_w = w;
     s->pending_h = h;
     s->pending_full = false;
+    s->pending_fixed = false;
+    s->pending_exact = false;
     const uint32_t *st;
     wl_array_for_each(st, states) {
         if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN) s->pending_full = true;
+        if (*st == XDG_TOPLEVEL_STATE_MAXIMIZED) s->pending_exact = true;
+        if (xdg_state_bounds_size(*st)) s->pending_fixed = true;
     }
 }
 static void top_close(void *d, struct xdg_toplevel *t) {
@@ -1061,9 +1080,61 @@ static void top_close(void *d, struct xdg_toplevel *t) {
 }
 static const struct xdg_toplevel_listener top_l = { .configure = top_configure, .close = top_close };
 
-static uint32_t wayland_points(const LinuxShell *s, uint32_t size) {
-    long pt = lroundf((float)size / ui_scale_of(s));
-    return pt < 1L ? 1u : (pt > 16384L ? 16384u : (uint32_t)pt);
+UI_LINUX_INTERNAL uint32_t wayland_points_for(const LinuxShell *s, uint32_t size, bool bounded) {
+    double ui_sc = (double)ui_scale_of(s);
+    long long raw = llround((double)size / ui_sc);
+    uint32_t pt = raw < 1LL ? 1u : (raw > 16384LL ? 16384u : (uint32_t)raw);
+    if (bounded) {
+        // Keep reported logical points inside actual_px / scale while tolerating float rounding
+        // on exact quotients (for example 960 / 1.2f == 800).
+        while (pt > 1u && (double)pt * ui_sc > (double)size + (double)pt * 1e-6) pt--;
+    }
+    return pt;
+}
+
+// Constrains a requested logical size against the last acked bounded Wayland configure so shell
+// dimensions, resize notifications, and GPU targets agree. Exact configures (maximized and
+// opposite-anchored layer axes) pin the axis; other bounded configures cap it from above.
+UI_LINUX_INTERNAL void clamp_wayland_logical_size(const LinuxShell *s, uint32_t *w_pt, uint32_t *h_pt) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->configured || !s->acked_fixed) return;
+    if (w_pt && s->acked_w > 0) {
+        uint32_t bound = wayland_points_for(s, (uint32_t)s->acked_w, true);
+        if (s->acked_exact || *w_pt > bound) *w_pt = bound;
+    }
+    if (h_pt && s->acked_h > 0) {
+        uint32_t bound = wayland_points_for(s, (uint32_t)s->acked_h, true);
+        if (s->acked_exact || *h_pt > bound) *h_pt = bound;
+    }
+}
+
+static void apply_wayland_configure(
+    LinuxShell *s, int32_t aw, int32_t ah, bool fixed, bool exact,
+    uint32_t cfg_w, uint32_t cfg_h, bool bound_w, bool bound_h
+) {
+    bool was_configured = s->configured;
+    bool cap_changed = (fixed != s->acked_fixed)
+        || (exact != s->acked_exact)
+        || (fixed && (aw != s->acked_w || ah != s->acked_h));
+    s->acked_w = aw;
+    s->acked_h = ah;
+    s->acked_fixed = fixed;
+    s->acked_exact = exact;
+    s->configured = true;
+    // Defer bare min-size commits until a presented frame attaches a buffer matching the newly
+    // acked bounded/exact geometry, even when wl_buffer_scale stays unchanged.
+    if (fixed && (cap_changed || !was_configured)) s->wl_scale_pending = true;
+    uint32_t old_w = s->w_pt, old_h = s->h_pt;
+    if (cfg_w > 0u || cfg_h > 0u) {
+        uint32_t nw = cfg_w > 0u ? wayland_points_for(s, cfg_w, bound_w) : s->w_pt;
+        uint32_t nh = cfg_h > 0u ? wayland_points_for(s, cfg_h, bound_h) : s->h_pt;
+        set_size(s, nw, nh);
+    }
+    // Re-size and wake an idle window when the surface-size bound changes (or a remap finishes)
+    // without altering integer logical points (for example 1365 -> 1366 at 1.75x).
+    if (s->w_pt == old_w && s->h_pt == old_h && (cap_changed || !was_configured) && s->gpu) {
+        resize_gpu_for_shell(s);
+        if (!s->wl_exact_oversize) ui_linux_request_repaint(s);
+    }
 }
 
 static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
@@ -1071,12 +1142,26 @@ static void surf_configure(void *d, struct xdg_surface *xs, uint32_t ser) {
     xdg_surface_ack_configure(xs, ser);
     // Only a change is news: a configure sent before a fullscreen request repeats the old state.
     if (s->acked_full != s->pending_full) s->fullscreen = s->acked_full = s->pending_full;
-    s->configured = true;
-    if (s->pending_w > 0 && s->pending_h > 0) {
-        set_size(s, wayland_points(s, s->pending_w), wayland_points(s, s->pending_h));
-    }
+    int32_t aw = s->pending_w > 0 ? s->pending_w : 0;
+    int32_t ah = s->pending_h > 0 ? s->pending_h : 0;
+    apply_wayland_configure(
+        s, aw, ah, s->pending_fixed, s->pending_exact,
+        (uint32_t)aw, (uint32_t)ah, s->pending_fixed, s->pending_fixed
+    );
 }
 static const struct xdg_surface_listener surf_l = { .configure = surf_configure };
+
+// Recomputes logical size from the last acked bounded configure (tiled, maximized, fullscreen,
+// resizing, or opposite-anchored layer axis) so set_ui_scale zooms in place instead of attaching
+// a buffer larger than the configured surface. Returns true when set_size already resized the GPU.
+UI_LINUX_INTERNAL bool sync_wayland_ui_scale(LinuxShell *s) {
+    if (!s || s->kind != UI_SURFACE_WAYLAND || !s->configured || !s->acked_fixed) return false;
+    uint32_t nw = s->acked_w > 0 ? wayland_points_for(s, (uint32_t)s->acked_w, true) : s->w_pt;
+    uint32_t nh = s->acked_h > 0 ? wayland_points_for(s, (uint32_t)s->acked_h, true) : s->h_pt;
+    uint32_t old_w = s->w_pt, old_h = s->h_pt;
+    set_size(s, nw, nh);
+    return s->w_pt != old_w || s->h_pt != old_h;
+}
 
 #if UI_LINUX_HAS_TEXT_INPUT
 static bool ti_copy_str(UiImeBuf *dst, const char *src) {
@@ -1202,10 +1287,17 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
                             uint32_t serial, uint32_t width, uint32_t height) {
     LinuxShell *s = data;
     zwlr_layer_surface_v1_ack_configure(surface, serial);
-    s->configured = true;
+    WaylandRegistry *reg = wayland_registry(s);
+    uint32_t edges = reg ? reg->request.anchors : 0u;
+    uint32_t horiz = ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT;
+    uint32_t vert = ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM;
+    bool fix_w = (edges & horiz) == horiz && width > 0u;
+    bool fix_h = (edges & vert) == vert && height > 0u;
+    int32_t aw = fix_w ? (int32_t)(width > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : width) : 0;
+    int32_t ah = fix_h ? (int32_t)(height > (uint32_t)INT32_MAX ? (uint32_t)INT32_MAX : height) : 0;
+    bool fixed = fix_w || fix_h;
     // Each zero dimension independently leaves the size up to the client.
-    set_size(s, width ? wayland_points(s, width) : s->w_pt,
-                height ? wayland_points(s, height) : s->h_pt);
+    apply_wayland_configure(s, aw, ah, fixed, fixed, width, height, fix_w, fix_h);
 }
 
 static void destroy_layer(WaylandRegistry *reg) {
@@ -1224,6 +1316,11 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     bool was_configured = s->configured;
     reg->closed = true;
     destroy_layer(reg);
+    s->acked_w = 0;
+    s->acked_h = 0;
+    s->acked_fixed = false;
+    s->acked_exact = false;
+    s->wl_exact_oversize = false;
     s->configured = false;
     if (!s->gpu || atomic_load_explicit(&s->dead, memory_order_acquire)) return;
     // Keep the shell alive across output unplug/DPMS so a later show recreates the layer surface.
@@ -1403,8 +1500,15 @@ static void destroy_toplevel(LinuxShell *s) {
     if (s->xdg_surf) { xdg_surface_destroy(s->xdg_surf); s->xdg_surf = NULL; }
     s->pending_w = 0;
     s->pending_h = 0;
+    s->acked_w = 0;
+    s->acked_h = 0;
     s->pending_full = false;
     s->acked_full = false;
+    s->pending_fixed = false;
+    s->acked_fixed = false;
+    s->pending_exact = false;
+    s->acked_exact = false;
+    s->wl_exact_oversize = false;
 }
 
 // Gives the surface its xdg-shell window; the caller commits. On false, destroy_toplevel cleans up.
@@ -1470,6 +1574,7 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->wl_comp_ver = 0u;
     s->wl_buffer_scale = 0;
     s->wl_scale_pending = false;
+    s->wl_exact_oversize = false;
     if (s->wl_reg) { wl_registry_destroy(s->wl_reg); s->wl_reg = NULL; }
     free(reg);
     if (s->wl_dpy) { wl_display_disconnect(s->wl_dpy); s->wl_dpy = NULL; }
@@ -1531,21 +1636,13 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
         if (wl_display_roundtrip(s->wl_dpy) < 0 || reg->closed) goto fail;
     }
     if (!s->configured) goto fail;
-    float es = effective_scale(s);
-    uint32_t gw = s->w_pt, gh = s->h_pt;
-    ui_linux_wayland_gpu_dims(s, es, &gw, &gh, &es);
     UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
-    s->gpu = ui_gpu_create(&sd, gw, gh, es);
+    s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, effective_scale(s));
     if (!s->gpu) goto fail;
     s->kind = UI_SURFACE_WAYLAND;
-    // The size above assumed the largest limit; a smaller one can break its fit to buffer_scale.
-    // Re-check without eagerly configuring the swapchain when (gw, gh, es) did not change.
-    if (ui_gpu_max_dim(s->gpu) < UI_MAX_IMAGE_DIM) {
-        float es2 = effective_scale(s);
-        uint32_t gw2 = s->w_pt, gh2 = s->h_pt;
-        ui_linux_wayland_gpu_dims(s, es2, &gw2, &gh2, &es2);
-        if (gw2 != gw || gh2 != gh || es2 != es) ui_gpu_resize(s->gpu, gw2, gh2, es2);
-    }
+    // Record the exact buffer_scale-aligned pixel extent against the real GPU max_dim; windowed
+    // ui_gpu_resize_px is lazy and configures the swapchain once on the first rendered frame.
+    resize_gpu_for_shell(s);
     return true;
 fail:
     teardown_wayland(s);
