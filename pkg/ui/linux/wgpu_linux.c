@@ -2667,6 +2667,8 @@ float ui_text_measure(
     MeasureSizedFont *ef = NULL;
     bool ef_tried = false;
     bool has_emoji = g_measure.emoji.set && g_measure.emoji_buf != NULL;
+    uint32_t failed_emoji_start = 0u;
+    uint32_t failed_emoji_end = 0u;
     double w_px = 0.0;
     for (unsigned int i = 0; i < count; ) {
         uint32_t cl = info[i].cluster;
@@ -2686,7 +2688,7 @@ float ui_text_measure(
             i++;
             continue;
         }
-        if (has_emoji) {
+        if (has_emoji && !(cl >= failed_emoji_start && cl < failed_emoji_end)) {
             uint32_t b1 = ui_emoji_span_end(text, tlen, cl, info[i].codepoint == 0u);
             uint32_t next_off = ui_utf8_next_off(text, tlen, cl);
             bool ltr_ok = i == 0u || info[i - 1u].cluster <= cl;
@@ -2703,7 +2705,8 @@ float ui_text_measure(
                     unsigned int en = 0;
                     const hb_glyph_info_t *ei = hb_buffer_get_glyph_infos(g_measure.emoji_buf, &en);
                     const hb_glyph_position_t *ep = hb_buffer_get_glyph_positions(g_measure.emoji_buf, &en);
-                    if (ui_emoji_shaped_ok(ei, en, text + cl, b1 - cl)) {
+                    uint32_t fail_end = ui_emoji_shape_fail_end(ei, en, text + cl, b1 - cl);
+                    if (fail_end == 0u) {
                         for (unsigned int k = 0; k < en; k++) {
                             if (ei[k].codepoint != 0u) {
                                 w_px += ((double)ep[k].x_advance / 64.0) * (double)ef->bitmap_scale;
@@ -2713,6 +2716,8 @@ float ui_text_measure(
                         while (i < count && info[i].cluster >= cl && info[i].cluster < b1) i++;
                         continue;
                     }
+                    failed_emoji_start = cl;
+                    failed_emoji_end = cl + fail_end;
                 }
             }
         }

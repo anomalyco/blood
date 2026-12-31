@@ -44,7 +44,9 @@ usage: blood-dev ci ratchet-diff --base REF [--head REF] [--root DIR]
 Compares debt-ratchet findings against the Git merge base without mutating the
 live working tree. Exits 0 when no new findings were added (or under --shadow),
 1 when enforce mode sees at least one new finding, and 2 on usage, git, tool,
-or I/O errors.
+or I/O errors. In live --ratchet lint, if BASE returns a query-v2 load/check
+source refusal (exit 1), only newly added non-split files remain blocking;
+other HEAD findings report as non-blocking with base_refusal set.
   --base REF         Base ref to compute the merge base against (required)
   --head REF         Compare against commit REF instead of the live working tree
   --root DIR         Repository root (default: git top-level of current directory)
@@ -144,6 +146,7 @@ priv struct JsonEnvelope {
     priv status: str,
     priv enforced_rules: Vec<str>,
     priv enforced_added: u64,
+    priv base_refusal: Option<str>,
     priv report: RatchetDiffReport,
 }
 
@@ -1604,35 +1607,86 @@ priv fn ParsedLintReport.str_field(root: std.json.DocNode, key: str) -> str {
     }
 }
 
-/// Formats a `blood --json` refusal payload (`{"ok":false,"diagnostics":[...]}` or
-/// `{"ok":false,"error":...,"message":...}`) so callers see the underlying compiler diagnostic
-/// instead of a generic missing-`findings` parse error.
-priv fn ParsedLintReport.refusal_error(root: std.json.DocNode, label: str) -> Option<str> {
+priv enum LintRunError {
+    /// Strict `V2Report` source refusal (`route: "query-v2"`, `ok: false`, `stage: "load"|"check"`,
+    /// no non-null `error`, all-string `diagnostics` with at least one non-empty line).
+    SourceRefusal { msg: str },
+    /// Spawn, timeout, truncation, invalid JSON, config/host refusal, or unexpected exit code.
+    Fatal { msg: str },
+}
+
+priv fn LintRunError.message(move err: LintRunError) -> str {
+    match move err {
+        .SourceRefusal { msg } | .Fatal { msg } => msg,
+    }
+}
+
+priv struct BaseRefusal {
+    priv msg: str,
+    /// Normalized `plan.added_files` that are not ancestor-split children; enforced findings in
+    /// these files are provably absent from BASE and stay blocking even when BASE is refused.
+    priv new_files: std.BTreeSet<str>,
+}
+
+priv struct LintLivePair {
+    priv base: Vec<RatchetFinding>,
+    priv head: Vec<RatchetFinding>,
+    priv base_refusal: Option<str>,
+}
+
+/// Formats and classifies a `blood --json` refusal payload (`{"ok":false,"diagnostics":[...]}` or
+/// `{"ok":false,"error":...,"message":...}`) in one pass so callers see the underlying compiler
+/// diagnostic instead of a generic missing-`findings` parse error, and can distinguish a strict
+/// `V2Report` `load`/`check` source refusal from tool, config, or host errors.
+priv fn ParsedLintReport.refusal_error(root: std.json.DocNode, label: str) -> Option<LintRunError> {
     let .Some(ok_node) = root.get("ok") else { return .None }
     if ok_node.as_bool() != .Some(false) { return .None }
-    let stage: str = std.text.trim(ParsedLintReport.str_field(root, "stage"))
+    let raw_stage: str = ParsedLintReport.str_field(root, "stage")
+    let stage: str = std.text.trim(raw_stage)
     let prefix: str = if stage.len() > 0u64 {
         "${label}: blood ${stage} refused"
     } else {
         "${label}: blood refused"
     }
+    let has_error: bool = root.get("error") is .Some(en) && !en.is_null()
+    let is_qv2: bool = root.get("route") is .Some(rn) && rn.as_str() == .Some("query-v2")
+    let is_source_stage: bool = raw_stage == "load" || raw_stage == "check"
+    let first_diag: str = ""
+    let all_diag_str: bool = false
     if root.get("diagnostics") is .Some(diags) && diags.is_array() {
+        all_diag_str = true
         let it: std.json.DocElems = diags.elems()
         while it.next(diags) is .Some(item) {
-            if item.as_str() is .Some(raw) {
-                let line: str = ParsedLintReport.first_nonempty_line(raw)
-                if line.len() > 0u64 { return .Some("${prefix}: ${line}") }
+            match item.as_str() {
+                .Some(raw) => {
+                    if first_diag.len() == 0u64 {
+                        let line: str = ParsedLintReport.first_nonempty_line(raw)
+                        if line.len() > 0u64 { first_diag = line }
+                    }
+                },
+                .None => { all_diag_str = false },
             }
         }
     }
+    if first_diag.len() > 0u64 {
+        let formatted: str = "${prefix}: ${first_diag}"
+        if is_qv2 && is_source_stage && !has_error && all_diag_str {
+            return .Some(.SourceRefusal { msg: formatted })
+        }
+        return .Some(.Fatal { msg: formatted })
+    }
     let err_kind: str = std.text.trim(ParsedLintReport.str_field(root, "error"))
     let msg: str = ParsedLintReport.first_nonempty_line(ParsedLintReport.str_field(root, "message"))
-    if err_kind.len() > 0u64 && msg.len() > 0u64 {
-        return .Some("${prefix} (${err_kind}): ${msg}")
+    let formatted: str = if err_kind.len() > 0u64 && msg.len() > 0u64 {
+        "${prefix} (${err_kind}): ${msg}"
+    } else if msg.len() > 0u64 {
+        "${prefix}: ${msg}"
+    } else if err_kind.len() > 0u64 {
+        "${prefix} (${err_kind})"
+    } else {
+        prefix
     }
-    if msg.len() > 0u64 { return .Some("${prefix}: ${msg}") }
-    if err_kind.len() > 0u64 { return .Some("${prefix} (${err_kind})") }
-    .Some(prefix)
+    .Some(.Fatal { msg: formatted })
 }
 
 /// Returns the refused operand when `bytes` is a `blood lint --json` `not_found` refusal
@@ -1658,15 +1712,26 @@ priv fn ParsedLintReport.parse(
     bytes: [u8],
     filter: LintFilter,
     label: str,
-) -> Result<ParsedLintReport, str> {
+) -> Result<ParsedLintReport, LintRunError> {
     let doc: std.json.Doc = try { std.json.Doc.parse_bytes(bytes)? } catch {
-        std.json.Bad => return .Err("${label}: expected a single valid JSON object"),
+        std.json.Bad => return .Err(.Fatal { msg: "${label}: expected a single valid JSON object" }),
     }
     let root: std.json.DocNode = doc.root()
-    if !root.is_object() { return .Err("${label}: root must be a JSON object") }
+    if !root.is_object() { return .Err(.Fatal { msg: "${label}: root must be a JSON object" }) }
     if ParsedLintReport.refusal_error(root, label) is .Some(refused) {
         return .Err(refused)
     }
+    match ParsedLintReport.parse_findings(root, filter, label) {
+        .Ok(p) => .Ok(p),
+        .Err(msg) => .Err(.Fatal { msg }),
+    }
+}
+
+priv fn ParsedLintReport.parse_findings(
+    root: std.json.DocNode,
+    filter: LintFilter,
+    label: str,
+) -> Result<ParsedLintReport, str> {
     let .Some(arr) = root.get("findings") else {
         return .Err("${label}: missing 'findings' array")
     }
@@ -1756,7 +1821,10 @@ priv fn LintOptions.read_json_file(
             return .Err("${label} '${path}': cannot read regular file (${kind})")
         },
     }
-    ParsedLintReport.parse(bytes.view_of(), filter, label)
+    match ParsedLintReport.parse(bytes.view_of(), filter, label) {
+        .Ok(p) => .Ok(p),
+        .Err(e) => .Err(LintRunError.message(move e)),
+    }
 }
 
 @derive(Copy)
@@ -1798,7 +1866,7 @@ priv fn LintOptions.run_blood(
     move targets: LintRunTargets,
     filter: LintFilter,
     side: LintSide,
-) -> Result<Vec<RatchetFinding>, str> needs { std.sys.Process } {
+) -> Result<Vec<RatchetFinding>, LintRunError> needs { std.sys.Process } {
     let label: str = side.label()
     let prefix: Vec<str> = ["--db", db.clone(), "lint", "--json"]
     let (operands, drop_not_found, required_files): (Vec<str>, bool, Vec<str>) = match move targets {
@@ -1813,7 +1881,7 @@ priv fn LintOptions.run_blood(
     }
     for f in operands {
         if f.starts_with("-") {
-            return .Err("${label} lint: refusing path starting with '-': ${f}")
+            return .Err(.Fatal { msg: "${label} lint: refusing path starting with '-': ${f}" })
         }
     }
     let batches: Vec<Vec<str>> = match ci_pkg_batch_raw(
@@ -1823,7 +1891,7 @@ priv fn LintOptions.run_blood(
         VERIFY_CMDLINE_MAX_BYTES,
     ) {
         .Ok(b) => b,
-        .Err(e) => return .Err("${label} lint: ${e}"),
+        .Err(e) => return .Err(.Fatal { msg: "${label} lint: ${e}" }),
     }
     let all_findings: Vec<RatchetFinding> = []
     for batch in move batches {
@@ -1834,10 +1902,10 @@ priv fn LintOptions.run_blood(
             for f in active { args.push(f.clone()) }
             let run: CiBytesRun = ci_exec_bytes(blood_abs, args.view_of(), cwd, .None)
             if !run.spawned {
-                return .Err("${label} lint failed to spawn: ${ci_first_output(run.stderr, "")}")
+                return .Err(.Fatal { msg: "${label} lint failed to spawn: ${ci_first_output(run.stderr, "")}" })
             }
             if run.truncated {
-                return .Err("${label} lint output was truncated or timed out")
+                return .Err(.Fatal { msg: "${label} lint output was truncated or timed out" })
             }
             if drop_not_found && run.code == 2u64 {
                 if ParsedLintReport.not_found_target(run.stdout.view_of()) is .Some(missing) {
@@ -1864,19 +1932,26 @@ priv fn LintOptions.run_blood(
                 "${label} lint",
             ) {
                 .Ok(p) => p,
-                .Err(e) => {
+                .Err(err) => {
+                    let is_src: bool = err is .SourceRefusal && run.code == 1u64
+                    let e: str = LintRunError.message(move err)
                     let detail: str = ci_first_output(run.stderr, "")
-                    if detail.len() > 0u64 {
-                        return .Err("${e} (exit ${run.code}): ${detail}")
+                    let msg: str = if detail.len() > 0u64 {
+                        "${e} (exit ${run.code}): ${detail}"
+                    } else {
+                        "${e} (exit ${run.code})"
                     }
-                    return .Err("${e} (exit ${run.code})")
+                    if is_src {
+                        return .Err(.SourceRefusal { msg })
+                    }
+                    return .Err(.Fatal { msg })
                 },
             }
             // `render_lint_with_contexts` exits 0 iff 0 warnings, and 1 iff >= 1 warning.
             let rc_ok: bool = (run.code == 0u64 && parsed.warnings == 0u64)
                 || (run.code == 1u64 && parsed.warnings > 0u64)
             if !rc_ok {
-                return .Err("${label} lint exited ${run.code} with ${parsed.warnings} warning(s) (expected 0 with 0 warnings, or 1 with >=1 warning)")
+                return .Err(.Fatal { msg: "${label} lint exited ${run.code} with ${parsed.warnings} warning(s) (expected 0 with 0 warnings, or 1 with >=1 warning)" })
             }
             all_findings.append_move(move parsed.findings)
             break
@@ -1972,9 +2047,9 @@ priv fn LintWorktree.add(
 }
 
 priv fn LintWorktree.merge_cleanup(
-    move res: Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str>,
+    move res: Result<LintLivePair, str>,
     move cleanup_error: Option<str>,
-) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str> {
+) -> Result<LintLivePair, str> {
     match move cleanup_error {
         .None => move res,
         .Some(cleanup) => match move res {
@@ -2033,7 +2108,7 @@ priv fn LintOptions.run_live_side(
     scopes: [str],
     filter: LintFilter,
     side: LintSide,
-) -> Result<Vec<RatchetFinding>, str> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<Vec<RatchetFinding>, LintRunError> needs { std.sys.Fs, std.sys.Process } {
     if !plan.config_changed {
         let files: Vec<str> = match side {
             .Head => plan.head_files.clone(),
@@ -2045,10 +2120,10 @@ priv fn LintOptions.run_live_side(
     }
     let manifest: str = match LintOptions.root_manifest_target(cwd) {
         .Ok(.Some(m)) => m,
-        .Ok(.None) => return .Err(
-            "${side.label()} lint: cannot anchor root ${LINT_CONFIG_FILE} without a root workspace.blood or package.blood at '${cwd}'",
-        ),
-        .Err(e) => return .Err(e),
+        .Ok(.None) => return .Err(.Fatal {
+            msg: "${side.label()} lint: cannot anchor root ${LINT_CONFIG_FILE} without a root workspace.blood or package.blood at '${cwd}'",
+        }),
+        .Err(e) => return .Err(.Fatal { msg: e }),
     }
     let scope_ops: Vec<str> = if scopes.len() == 0u64 {
         ["."]
@@ -2097,7 +2172,7 @@ priv fn LintOptions.run_live_inner(
     resolved: ResolvedDiff,
     scopes: [str],
     filter: LintFilter,
-) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str>
+) -> Result<LintLivePair, str>
     needs { std.sys.Fs, std.sys.Process }
 {
     let flavor: std.path.PathFlavor = std.path.host_flavor()
@@ -2114,16 +2189,17 @@ priv fn LintOptions.run_live_inner(
         ),
     }
 
+    // HEAD refusals (including source refusals) always stay fail-closed (exit 2).
     let head_findings: Vec<RatchetFinding> = match LintOptions.run_live_side(
         blood_abs, head_cwd, head_db, resolved.plan, scopes, filter, .Head,
     ) {
         .Ok(found) => found,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(LintRunError.message(move e)),
     }
     if head_findings.len() == 0u64
         || (!resolved.plan.config_changed && resolved.plan.base_files.len() == 0u64)
     {
-        return .Ok(([], head_findings))
+        return .Ok(LintLivePair { base: [], head: head_findings, base_refusal: .None })
     }
 
     let prep_base: Result<(), str> = if worktree.registered {
@@ -2133,13 +2209,16 @@ priv fn LintOptions.run_live_inner(
     }
     if prep_base is .Err(e) { return .Err(e) }
 
-    let base_findings: Vec<RatchetFinding> = match LintOptions.run_live_side(
+    // When a breaking compiler/std change makes HEAD's compiler reject BASE source (exit 1
+    // `query-v2` `load`/`check` `V2Report` refusal), BASE is not comparable: record `base_refusal`
+    // instead of exiting 2. All other BASE errors remain fail-closed.
+    match LintOptions.run_live_side(
         blood_abs, worktree.path, base_db, resolved.plan, scopes, filter, .Base,
     ) {
-        .Ok(found) => found,
-        .Err(e) => return .Err(e),
+        .Ok(base_findings) => .Ok(LintLivePair { base: base_findings, head: head_findings, base_refusal: .None }),
+        .Err(.SourceRefusal { msg }) => .Ok(LintLivePair { base: [], head: head_findings, base_refusal: .Some(msg) }),
+        .Err(.Fatal { msg }) => .Err(msg),
     }
-    .Ok((base_findings, head_findings))
 }
 
 /// Runs `blood lint --json` on HEAD (and on BASE only when HEAD has active findings and BASE has
@@ -2155,11 +2234,11 @@ priv fn LintOptions.run_live(
     blood_bin: str,
     db_dir: Option<str>,
     filter: LintFilter,
-) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str>
+) -> Result<LintLivePair, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     if resolved.plan.head_files.len() == 0u64 && !resolved.plan.config_changed {
-        return .Ok(([], []))
+        return .Ok(LintLivePair { base: [], head: [], base_refusal: .None })
     }
     let blood_abs: str = match ci_resolve_tool_bin(blood_bin) {
         .Ok(path) => path,
@@ -2191,7 +2270,7 @@ priv fn LintOptions.run_live(
         path: std.path.join_in(std.path.host_flavor(), tmp, "wt"),
         registered: false,
     }
-    let res: Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str> = LintOptions.run_live_inner(
+    let res: Result<LintLivePair, str> = LintOptions.run_live_inner(
         mut worktree, db_root, blood_abs, resolved, scopes, filter,
     )
     let cleanup_error: Option<str> = if worktree.registered { worktree.remove() } else { .None }
@@ -2267,7 +2346,7 @@ priv fn LintOptions.run_json(
 priv fn LintOptions.run(
     options: LintOptions,
     req: RatchetDiffRequest,
-) -> Result<RatchetDiffReport, str>
+) -> Result<(RatchetDiffReport, Option<BaseRefusal>), str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     let resolved: ResolvedDiff = match ResolvedDiff.prepare(
@@ -2277,22 +2356,41 @@ priv fn LintOptions.run(
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let (base_findings, head_findings): (Vec<RatchetFinding>, Vec<RatchetFinding>) =
-        match options.source {
-            .Live { blood_bin, db_dir } => match LintOptions.run_live(
-                req.root, resolved, options.scopes.view_of(), blood_bin, db_dir, options.filter,
-            ) {
-                .Ok(pair) => pair,
-                .Err(e) => return .Err(e),
-            },
-            .Json { head_path, base_path } => match LintOptions.run_json(
-                resolved, options.scopes.view_of(), head_path, base_path, options.filter,
-            ) {
-                .Ok(pair) => pair,
-                .Err(e) => return .Err(e),
-            },
-        }
-    .Ok(resolved.finish(LINT_RATCHET_RULE, base_findings.view_of(), head_findings.view_of()))
+    let pair: LintLivePair = match options.source {
+        .Live { blood_bin, db_dir } => match LintOptions.run_live(
+            req.root, resolved, options.scopes.view_of(), blood_bin, db_dir, options.filter,
+        ) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        },
+        .Json { head_path, base_path } => match LintOptions.run_json(
+            resolved, options.scopes.view_of(), head_path, base_path, options.filter,
+        ) {
+            .Ok((base, head)) => LintLivePair { base, head, base_refusal: .None },
+            .Err(e) => return .Err(e),
+        },
+    }
+    let refusal: Option<BaseRefusal> = match pair.base_refusal {
+        .Some(msg) => {
+            let split_children: std.BTreeSet<str> = std.BTreeSet.new()
+            for sp in resolved.splits {
+                let _ = split_children.insert(HeadItem.norm_path(sp.from))
+            }
+            let new_files: std.BTreeSet<str> = std.BTreeSet.new()
+            for af in resolved.plan.added_files {
+                let norm: str = HeadItem.norm_path(af)
+                if !split_children.contains(norm) {
+                    let _ = new_files.insert(move norm)
+                }
+            }
+            .Some(BaseRefusal { msg, new_files })
+        },
+        .None => .None,
+    }
+    let report: RatchetDiffReport = resolved.finish(
+        LINT_RATCHET_RULE, pair.base.view_of(), pair.head.view_of(),
+    )
+    .Ok((report, refusal))
 }
 
 /// Renders `report` as human-readable text or pretty JSON, paired with its process exit code.
@@ -2306,17 +2404,33 @@ pub fn RatchetDiffReport.render(
     format: OutputFormat,
     enforce_rules: [str],
 ) -> (u8, str) {
+    report.render_inner(mode, format, enforce_rules, .None)
+}
+
+priv fn RatchetDiffReport.render_inner(
+    report: RatchetDiffReport,
+    mode: RatchetDiffMode,
+    format: OutputFormat,
+    enforce_rules: [str],
+    base_refusal: Option<BaseRefusal>,
+) -> (u8, str) {
     let scoped: bool = enforce_rules.len() > 0u64
-    let enforced_added: u64 = if !scoped {
-        report.added
-    } else {
-        let n: u64 = 0u64
-        for reg in report.regressions {
-            if ci_vec_contains(enforce_rules, reg.rule) { n += 1u64 }
+    let enforced_added: u64 = 0u64
+    let blocking_added: u64 = 0u64
+    for reg in report.regressions {
+        if scoped && !ci_vec_contains(enforce_rules, reg.rule) { continue }
+        enforced_added += 1u64
+        let is_blocking: bool = match base_refusal {
+            .None => true,
+            .Some(refused) => refused.new_files.contains(HeadItem.norm_path(reg.file)),
         }
-        n
+        if is_blocking { blocking_added += 1u64 }
     }
-    let exit_code: u8 = if enforced_added > 0u64 && mode == .Enforce { 1u8 } else { 0u8 }
+    if !scoped && (base_refusal is .None) {
+        enforced_added = report.added
+        blocking_added = report.added
+    }
+    let exit_code: u8 = if blocking_added > 0u64 && mode == .Enforce { 1u8 } else { 0u8 }
     let mode_name: str = if mode == .Shadow { "shadow" } else { "enforce" }
     let status: str = if report.added == 0u64 {
         "pass"
@@ -2334,6 +2448,10 @@ pub fn RatchetDiffReport.render(
                 status,
                 enforced_rules: rules_out,
                 enforced_added,
+                base_refusal: match base_refusal {
+                    .Some(refused) => .Some(refused.msg.clone()),
+                    .None => .None,
+                },
                 report: report.clone(),
             }
             (exit_code, "${std.json.encode_pretty(env)}\n")
@@ -2349,7 +2467,10 @@ pub fn RatchetDiffReport.render(
                 line.push(" -${report.resolved} resolved; ${report.changed_files} file(s))\n")
                 return (exit_code, line)
             }
-            let out: str = ""
+            let out: str = match base_refusal {
+                .Some(refused) => "warning: base not comparable (${refused.msg}); only newly added non-split files block\n",
+                .None => "",
+            }
             for reg in report.regressions {
                 let tag: str = if !scoped {
                     ""
@@ -2603,10 +2724,17 @@ pub fn run_ci_ratchet_diff(
         .Lint { options: lint_options } => lint_options.filter.enforce_rules.clone(),
         _ => [],
     }
+    let base_refusal: Option<BaseRefusal> = .None
     let res: Result<RatchetDiffReport, str> = match options.spec {
         .StdSilentClone => ratchet_diff_std_silent_clone(req),
         .FolderShape => ratchet_diff_folder_shape(req),
-        .Lint { options: lint_options } => lint_options.run(req),
+        .Lint { options: lint_options } => match lint_options.run(req) {
+            .Ok((r, refused)) => {
+                base_refusal = refused
+                .Ok(r)
+            },
+            .Err(e) => .Err(e),
+        },
         .Symbol { symbols, scopes } => ratchet_diff_symbol(req, symbols.view_of(), scopes.view_of()),
         .PubBytes { scopes } => ratchet_diff_pub_bytes(req, scopes.view_of()),
     }
@@ -2617,7 +2745,13 @@ pub fn run_ci_ratchet_diff(
             return 2u8
         },
     }
-    let (code, text): (u8, str) = report.render(options.mode, options.format, enforce_rules.view_of())
+    let (code, text): (u8, str) = match base_refusal {
+        .Some(refused) => {
+            std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: warning: base not comparable (${refused.msg}); only newly added non-split files block")
+            report.render_inner(options.mode, options.format, enforce_rules.view_of(), .Some(refused))
+        },
+        .None => report.render(options.mode, options.format, enforce_rules.view_of()),
+    }
     let wrote: u8 = ci_write_out(text)
     if wrote != 0u8 { return wrote }
     code
