@@ -129,6 +129,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     };
     private Boolean darkIcons;
     private WindowInsets edges;
+    private int legacyStableLeft, legacyStableTop, legacyStableRight, legacyStableBottom;
     private int animations;
     // Only accessed by the render thread, including during save and detach.
     private long token;
@@ -537,7 +538,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         });
         accessChanged();
         cancelImeStep();
-        edges = null;
+        resetEdges();
         updateEdges(getRootWindowInsets());
         requestFrame();
     }
@@ -653,6 +654,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
         imeAnimations = 0;
         cancelImeStep();
+        resetEdges();
         editor.commitImeMove(false);
         animations = 0;
         rateHintKind = RATE_AUTO;
@@ -801,12 +803,42 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    private void resetEdges() {
+        edges = null;
+        legacyStableLeft = legacyStableTop = legacyStableRight = legacyStableBottom = 0;
+    }
+
+    // On API 28-29, DecorView consumes stable insets before onApplyWindowInsets.
+    private WindowInsets legacyStableInsets(WindowInsets current) {
+        if (current.hasStableInsets()) return current;
+        WindowInsets root = getRootWindowInsets();
+        return root != null ? root : current;
+    }
+
     private void updateEdges(WindowInsets current) {
         updateEdges(current, false);
     }
 
     private void updateEdges(WindowInsets current, boolean allowStep) {
-        if (!ready || current == null || current.equals(edges)) return;
+        if (!ready || current == null) return;
+        if (Build.VERSION.SDK_INT < 30) {
+            WindowInsets stable = legacyStableInsets(current);
+            int left = stable.getStableInsetLeft();
+            int top = stable.getStableInsetTop();
+            int right = stable.getStableInsetRight();
+            int bottom = stable.getStableInsetBottom();
+            if (current.equals(edges)
+                    && left == legacyStableLeft && top == legacyStableTop
+                    && right == legacyStableRight && bottom == legacyStableBottom) {
+                return;
+            }
+            legacyStableLeft = left;
+            legacyStableTop = top;
+            legacyStableRight = right;
+            legacyStableBottom = bottom;
+        } else if (current.equals(edges)) {
+            return;
+        }
         WindowInsets previous = edges;
         edges = current;
         boolean startedStep = false;
@@ -910,17 +942,17 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void putLegacyEdges(ByteBuffer data, WindowInsets current) {
         data.position(4);
-        data.putInt(dp(current.getStableInsetTop()));
+        data.putInt(dp(legacyStableTop));
         data.position(16);
-        data.putInt(dp(current.getStableInsetLeft())).putInt(0)
-                .putInt(dp(current.getStableInsetRight())).putInt(dp(current.getStableInsetBottom()));
+        data.putInt(dp(legacyStableLeft)).putInt(0)
+                .putInt(dp(legacyStableRight)).putInt(dp(legacyStableBottom));
         DisplayCutout cutout = current.getDisplayCutout();
         if (cutout != null) {
             data.putInt(dp(cutout.getSafeInsetLeft())).putInt(dp(cutout.getSafeInsetTop()))
                     .putInt(dp(cutout.getSafeInsetRight())).putInt(dp(cutout.getSafeInsetBottom()));
         }
-        if (current.getSystemWindowInsetBottom() > current.getStableInsetBottom())
-            data.putInt(60, dp(current.getSystemWindowInsetBottom()));
+        int bottom = current.getSystemWindowInsetBottom();
+        if (bottom > legacyStableBottom) data.putInt(60, dp(bottom));
     }
 
     private void putEdges(ByteBuffer data, WindowInsets current, int imeHoldPx) {
