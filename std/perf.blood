@@ -29,6 +29,8 @@ pub fn std.perf.now_ns() -> u64 = @intrinsic("now_ns");
 priv const PERF_TYPE_HARDWARE: u32 = 0u32;
 priv const PERF_TYPE_HW_CACHE: u32 = 3u32;
 priv const PERF_TYPE_RAW: u32 = 4u32;
+/// Shift for the Linux extended `PERF_TYPE_HARDWARE` PMU type in `perf_event_attr.config`.
+priv const PERF_PMU_TYPE_SHIFT: u64 = 32;
 priv const PERF_COUNT_HW_CPU_CYCLES: u64 = 0u64;
 priv const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1u64;
 priv const PERF_COUNT_HW_CACHE_MISSES: u64 = 3u64;
@@ -1086,7 +1088,9 @@ pub fn std.perf.HwExtended.diff(after: std.perf.HwExtSnap, before: std.perf.HwEx
 /// Linear handle to user-space hardware performance counters.
 /// Open once (`open`), sample cheaply (`read`), and release explicitly (`close(move hw)`).
 /// Linux reads calling-thread counters atomically via a `PERF_FORMAT_GROUP` leader
-/// (`perf_event_open` with `pid = 0`); macOS reads unprivileged **process-wide** instructions and
+/// (`perf_event_open` with `pid = 0`, binding the kernel's default PMU on hybrid hosts; see
+/// [[std.perf.InstCounter]] for summed `cpu_core` + `cpu_atom` instructions); macOS reads
+/// unprivileged **process-wide** instructions and
 /// cycles via `proc_pid_rusage(getpid(), RUSAGE_INFO_V4)` (so sibling threads contribute when
 /// multi-threaded). Unavailable counters return `Option.None`, never `0`.
 pub linear struct std.perf.HwCounters {
@@ -1452,32 +1456,138 @@ pub fn std.perf.HwCounters.close(move hw: std.perf.HwCounters) {
     }
 }
 
+/// Linux core-PMU selection for [[std.perf.InstCounter]]; `Single(0)` selects the kernel's default
+/// PMU on homogeneous hosts or when `/sys` does not expose `cpu_core`/`cpu_atom`.
+@derive(Copy, Eq)
+priv enum InstPmuPlan {
+    Single(u32),
+    Hybrid { core: u32, atom: u32 },
+}
+
+@inline
+priv fn inst_counter_inactive() -> std.perf.InstCounter {
+    std.perf.InstCounter { fd: -1, fd_alt: -1 }
+}
+
+/// Parses a non-zero `u32` PMU type from `/sys/bus/event_source/devices/<pmu>/type`, rejecting
+/// empty, truncated (`len >= 128`), overflowing, zero, or trailing-junk reads.
+@overflow(trap)
+priv fn parse_pmu_type(bytes: [u8; 128], len: u64) -> Option<u32> {
+    if len == 0 || len >= 128 { return .None }
+    let at: u64 = 0
+    while at < len && is_ascii_ws(bytes[at]) { at += 1 }
+    let .Some(val) = parse_statm_uint(bytes, len, mut at) else { return .None }
+    while at < len && is_ascii_ws(bytes[at]) { at += 1 }
+    if at != len || val == 0 || val > std.u32.MAX.to_u64() { return .None }
+    .Some(val.to_u32())
+}
+
+@overflow(trap)
+priv fn read_pmu_type(path: str) -> Option<u32> {
+    let buf = StatmBuf { bytes: [0; 128] }
+    let n = read_proc_small(path, mut buf)
+    if n <= 0 { return .None }
+    parse_pmu_type(buf.bytes, n.to_u64())
+}
+
+priv fn select_inst_pmu_plan(core: Option<u32>, atom: Option<u32>) -> InstPmuPlan {
+    match (core, atom) {
+        (.Some(c), .Some(a)) => if c == a { .Single(c) } else { .Hybrid { core: c, atom: a } }
+        (.Some(c), .None) => .Single(c)
+        (.None, .Some(a)) => .Single(a)
+        (.None, .None) => .Single(0)
+    }
+}
+
+/// Encodes a Linux extended `PERF_TYPE_HARDWARE` config targeting one PMU (`pmu_type == 0` picks
+/// the kernel's default PMU).
+@inline
+priv fn perf_hw_config(pmu_type: u32, event: u64) -> u64 {
+    (pmu_type.to_u64() << PERF_PMU_TYPE_SHIFT) | event
+}
+
+/// Sums two cumulative per-PMU readings, returning `None` when either read failed or overflows.
+@overflow(trap)
+priv fn sum_inst_counts(primary: Option<u64>, alt: Option<u64>) -> Option<u64> {
+    match (primary, alt) {
+        (.Some(a), .Some(b)) => if a > U64_MAX - b { .None } else { .Some(a + b) }
+        _ => .None
+    }
+}
+
+/// Opens the descriptor(s) for `plan` against the process-wide self-PMU FD budget. On `.Hybrid`,
+/// both PMUs must open together so a thread migrated onto the other core type never silently reads
+/// zero; any partial open closes the first descriptor and refunds both slots.
+@overflow(trap)
+priv fn open_inst_counter_for(plan: InstPmuPlan, open_cfg: |u64| -> i32) -> std.perf.InstCounter {
+    match plan {
+        .Hybrid { core, atom } => {
+            if !std.rt.perf_self_fd_try_acquire(2) { return inst_counter_inactive() }
+            let fd = open_cfg(perf_hw_config(core, PERF_COUNT_HW_INSTRUCTIONS))
+            if fd < 0 {
+                std.rt.perf_self_fd_release(2)
+                return inst_counter_inactive()
+            }
+            let fd_alt = open_cfg(perf_hw_config(atom, PERF_COUNT_HW_INSTRUCTIONS))
+            if fd_alt < 0 {
+                perf_close_raw(fd)
+                std.rt.perf_self_fd_release(2)
+                return inst_counter_inactive()
+            }
+            std.perf.InstCounter { fd, fd_alt }
+        }
+        .Single(pmu) => {
+            if !std.rt.perf_self_fd_try_acquire(1) { return inst_counter_inactive() }
+            let fd = open_cfg(perf_hw_config(pmu, PERF_COUNT_HW_INSTRUCTIONS))
+            if fd < 0 {
+                std.rt.perf_self_fd_release(1)
+                return inst_counter_inactive()
+            }
+            std.perf.InstCounter { fd, fd_alt: -1 }
+        }
+    }
+}
+
 /// Linear handle to the calling thread's user-space retired-instruction hardware counter.
-/// Preserved for existing callers (`bench/bvr`); new code should prefer `HwCounters`.
+/// Preserved for existing callers (`bench/bvr`); prefer `HwCounters` for multi-counter groups,
+/// noting that `HwCounters` and `PerfSampler` currently bind only the default PMU on hybrid Linux
+/// hosts whereas `InstCounter` sums `cpu_core` and `cpu_atom`.
 pub linear struct std.perf.InstCounter {
     priv fd: i32,
+    priv fd_alt: i32,
 }
 
 /// Opens a user-space hardware instruction counter for the calling thread (capped at 16 concurrent
 /// self-profiling descriptors per process so untrusted `needs {}` callers cannot exhaust FDs).
+/// On hybrid x86-64 Linux hosts exposing both `/sys/bus/event_source/devices/cpu_core/type` and
+/// `cpu_atom/type`, opens one extended-type descriptor per PMU (charging 2 of the 16 slots, and
+/// returning an inactive handle if either PMU or the 2-slot budget is unavailable) so execution on
+/// either core type or across migrations is counted.
 @overflow(trap)
 pub fn std.perf.InstCounter.open() -> std.perf.InstCounter {
-    if !std.os.linux() || !std.rt.perf_self_fd_try_acquire(1u32) {
-        return std.perf.InstCounter { fd: -1i32 }
+    if !(std.os.target() is .Linux) { return inst_counter_inactive() }
+    let plan: InstPmuPlan = if std.os.host_cpu() is .X86_64 {
+        // Gate the sequential transient sysfs reads on one budget slot so an exhausted 16-FD
+        // budget opens zero descriptors.
+        if !std.rt.perf_self_fd_try_acquire(1) { return inst_counter_inactive() }
+        let core = read_pmu_type("/sys/bus/event_source/devices/cpu_core/type")
+        let atom = read_pmu_type("/sys/bus/event_source/devices/cpu_atom/type")
+        std.rt.perf_self_fd_release(1)
+        select_inst_pmu_plan(core, atom)
+    } else {
+        .Single(0)
     }
-    let fd: i32 = perf_open_event(PERF_COUNT_HW_INSTRUCTIONS, -1i32, 0u64)
-    if fd < 0i32 {
-        std.rt.perf_self_fd_release(1u32)
-    }
-    std.perf.InstCounter { fd }
+    open_inst_counter_for(plan, |cfg: u64| -> i32 { perf_open_event(cfg, -1, 0) })
 }
 
 /// Reads the cumulative retired user-space instruction count, or `None` when the counter could
-/// not be opened (no PMU, another host, or an exhausted self-PMU budget). A caller that must tell
-/// "no instructions retired" from "the counter is unavailable" asks this.
+/// not be opened (no PMU, another host, or an exhausted self-PMU budget), a read failed, or a
+/// hybrid `cpu_core` + `cpu_atom` sum overflowed `u64`. A caller that must tell "no instructions
+/// retired" from "the counter is unavailable" asks this.
 @overflow(trap)
 pub fn std.perf.InstCounter.try_read(c: std.perf.InstCounter) -> Option<u64> {
-    perf_read_opt(c.fd)
+    let primary = perf_read_opt(c.fd)
+    if c.fd_alt < 0 { primary } else { sum_inst_counts(primary, perf_read_opt(c.fd_alt)) }
 }
 
 /// Reads the cumulative retired user-space instruction count, or `0` when unavailable: the lossy
@@ -1485,18 +1595,18 @@ pub fn std.perf.InstCounter.try_read(c: std.perf.InstCounter) -> Option<u64> {
 /// [[std.perf.InstCounter.try_read]] keeps the unavailable state.
 @overflow(trap)
 pub fn std.perf.InstCounter.read(c: std.perf.InstCounter) -> u64 {
-    perf_read_opt(c.fd) ?? 0u64
+    std.perf.InstCounter.try_read(c) ?? 0
 }
 
-/// Closes the counter descriptor, consuming the linear handle.
+/// Closes the counter descriptor(s), consuming the linear handle.
 @overflow(trap)
 pub fn std.perf.InstCounter.close(move c: std.perf.InstCounter) {
     match c {
-        std.perf.InstCounter { fd } => {
-            if fd >= 0i32 {
-                perf_close_raw(fd)
-                std.rt.perf_self_fd_release(1u32)
-            }
+        std.perf.InstCounter { fd, fd_alt } => {
+            let released: u32 = (if fd >= 0 { 1 } else { 0 }) + (if fd_alt >= 0 { 1 } else { 0 })
+            perf_close_raw(fd_alt)
+            perf_close_raw(fd)
+            std.rt.perf_self_fd_release(released)
         }
     }
 }
