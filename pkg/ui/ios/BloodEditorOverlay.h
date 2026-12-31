@@ -68,8 +68,9 @@ NS_ASSUME_NONNULL_BEGIN
 ///   UTF-16 length before setting `selectedTextRange`.
 /// - `maxBytes` is enforced in UTF-8 bytes (including `maxBytes == 0`, which
 ///   permits only the empty string); committed IME text exceeding `maxBytes` is
-///   clamped to a valid UTF-8 prefix via `ui_utf8_clamp` before emitting, and
-///   replacements containing unpaired surrogates are rejected.
+///   normalized and clamped to a valid UTF-8 prefix via `ui_utf8_clamp` before
+///   emitting, and unmarked replacements containing unpaired surrogates are
+///   rejected (active IME composition is validated on commit).
 /// - `contentType` maps common names (`username`, `password`, `newPassword`,
 ///   `oneTimeCode`, `emailAddress`/`email`, `url`, `name`, `telephoneNumber`)
 ///   to UIKit `UITextContentType` constants and passes other non-empty strings

@@ -250,6 +250,10 @@ static void set_text_input_selection(id<UITextInput> input,
     BOOL _isClippedOut;
     BOOL _applying;
     BOOL _pendingFocus;
+    BOOL _hasPendingSelection;
+    BOOL _pendingSelectAll;
+    uint32_t _pendingSelFrom;
+    uint32_t _pendingSelTo;
     BOOL _endingEditing;
     CGFloat _lastReportedHeight;
 }
@@ -582,8 +586,31 @@ static void set_text_input_selection(id<UITextInput> input,
     _isMultiline = NO;
     _isClippedOut = NO;
     _pendingFocus = NO;
+    _hasPendingSelection = NO;
+    _pendingSelectAll = NO;
+    _pendingSelFrom = 0u;
+    _pendingSelTo = 0u;
     _endingEditing = NO;
     _lastReportedHeight = 0.0;
+    _applying = NO;
+}
+
+- (void)consumePendingSelectionOn:(nullable UIView *)resp {
+    if (!_hasPendingSelection || !resp || !resp.isFirstResponder) return;
+    BOOL selAll = _pendingSelectAll;
+    uint32_t from = _pendingSelFrom;
+    uint32_t to = _pendingSelTo;
+    _hasPendingSelection = NO;
+    _applying = YES;
+    if ([resp isKindOfClass:UITextField.class]) {
+        UITextField *tf = (UITextField *)resp;
+        NSUInteger len = tf.text.length;
+        set_text_input_selection(tf, len, selAll ? 0u : from, selAll ? (uint32_t)len : to);
+    } else if ([resp isKindOfClass:UITextView.class]) {
+        UITextView *tv = (UITextView *)resp;
+        NSUInteger len = tv.text.length;
+        set_text_input_selection(tv, len, selAll ? 0u : from, selAll ? (uint32_t)len : to);
+    }
     _applying = NO;
 }
 
@@ -819,9 +846,18 @@ static void set_text_input_selection(id<UITextInput> input,
     _applying = NO;
 
     uint64_t expectedId = _activeId;
-    uint64_t expectedRev = _activeRev;
-    uint32_t reqFrom = editor.selectionFromUtf16;
-    uint32_t reqTo = editor.selectionToUtf16;
+    if (syncText) {
+        // UITextField drops selectedTextRange assigned while unfocused; store
+        // the latest requested selection until focus actually succeeds.
+        if (!targetResponder.isFirstResponder) {
+            _hasPendingSelection = YES;
+            _pendingSelectAll = selectAll;
+            _pendingSelFrom = editor.selectionFromUtf16;
+            _pendingSelTo = editor.selectionToUtf16;
+        } else {
+            _hasPendingSelection = NO;
+        }
+    }
     if (idChanged || secretChanged || responderChanged) {
         _pendingFocus = YES;
         _endingEditing = NO;
@@ -834,23 +870,6 @@ static void set_text_input_selection(id<UITextInput> input,
     uint64_t desiredReady = clippedOut ? 0u : expectedId;
     BOOL needsReady = (!_endingEditing && _readySentForId != desiredReady);
 
-    // UITextField drops selectedTextRange assigned while unfocused, so reapply
-    // the clamped requested selection (or full range for SELECT_ALL) post-focus.
-    void (^applyPostFocusSelection)(BloodEditorOverlay *, UIView *) = ^(BloodEditorOverlay *s, UIView *resp) {
-        if (!syncText || !resp || s->_activeId != expectedId || s->_activeRev != expectedRev) return;
-        s->_applying = YES;
-        if ([resp isKindOfClass:UITextField.class]) {
-            UITextField *tf = (UITextField *)resp;
-            NSUInteger len = tf.text.length;
-            set_text_input_selection(tf, len, selectAll ? 0u : reqFrom, selectAll ? (uint32_t)len : reqTo);
-        } else if ([resp isKindOfClass:UITextView.class]) {
-            UITextView *tv = (UITextView *)resp;
-            NSUInteger len = tv.text.length;
-            set_text_input_selection(tv, len, selectAll ? 0u : reqFrom, selectAll ? (uint32_t)len : reqTo);
-        }
-        s->_applying = NO;
-    };
-
     if (needsFocus || needsReady) {
         if (inLayoutPass || !self.window) {
             __weak typeof(self) weakSelf = self;
@@ -862,10 +881,13 @@ static void set_text_input_selection(id<UITextInput> input,
                     s->_applying = YES;
                     [resp becomeFirstResponder];
                     s->_applying = NO;
-                    if (resp.isFirstResponder) s->_pendingFocus = NO;
-                    applyPostFocusSelection(s, resp);
+                    if (resp.isFirstResponder) {
+                        s->_pendingFocus = NO;
+                        [s consumePendingSelectionOn:resp];
+                    }
                 } else if (resp && resp.isFirstResponder) {
                     s->_pendingFocus = NO;
+                    [s consumePendingSelectionOn:resp];
                 }
                 if (s->_activeId == expectedId) {
                     uint64_t readyNow = s->_isClippedOut ? 0u : expectedId;
@@ -880,8 +902,10 @@ static void set_text_input_selection(id<UITextInput> input,
                 _applying = YES;
                 [targetResponder becomeFirstResponder];
                 _applying = NO;
-                if (targetResponder.isFirstResponder) _pendingFocus = NO;
-                applyPostFocusSelection(self, targetResponder);
+                if (targetResponder.isFirstResponder) {
+                    _pendingFocus = NO;
+                    [self consumePendingSelectionOn:targetResponder];
+                }
             }
             if (_activeId == expectedId) {
                 uint64_t readyNow = _isClippedOut ? 0u : expectedId;
