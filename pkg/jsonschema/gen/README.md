@@ -27,14 +27,14 @@ Pure-Blood, zero-`unsafe` deterministic JSON Schema to Blood type generator
   `std.BTreeMap<str, T>` (comparison-based, no unseeded hash maps on untrusted
   keys).
 - **Arrays and newtypes:** non-recursive named array aliases within
-  `min(max_depth, 128)` inline directly as `Vec<T>`. Named scalars and fallback
+  `min(max_depth, 127) - 1` (total generic nesting capped at 127 wrappers) inline directly as `Vec<T>`. Named scalars and fallback
   types emit `@std.Json(transparent: true)` single-field `pub raw: T` newtypes
   (with `Copy` on `Copy` scalars). Direct value-size recursion, recursive tagged
   unions, conflicting `allOf`s (including conflicting `additionalProperties`),
   sibling schema keywords on `$ref` (Draft 2020-12) or `oneOf`/`anyOf`, and
   untagged unions fall back to `std.json.Value`.
 - **Bounds and validation:** `target_namespace` is validated as dot-separated
-  non-keyword ASCII identifiers (`<= 128` bytes each). Identifiers are clamped
+  non-keyword ASCII identifiers (`<= 128` bytes per segment, `<= 1024` bytes total). Identifiers are clamped
   to `<= 128` bytes with amortized O(log n) collision suffixes. Local `$ref`s,
   planned type expressions, and `Copy` sizes are memoized per node so diamond
   `$ref`s stay linear, bounded by `max_depth`, `max_nodes`, `max_ref_hops`, and
