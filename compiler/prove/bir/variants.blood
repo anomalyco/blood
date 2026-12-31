@@ -1,0 +1,1129 @@
+/// Active-variant provenance check for `ExtractEnumField`, `TakeRec`, and `BirProj.Variant` on
+/// multi-variant enums that reach a refined unsigned `BirTypeNode.Scalar.range`.
+/// Runs at the end of `build_bir_cfg_structural_cbs` so `domain` never trusts a ranged scalar
+/// payload extracted from an inactive variant, and no store/lend through an inactive variant can
+/// overwrite a sibling variant's ranged scalar.
+namespace blood.prove
+
+priv const VARIANT_MAX_DEPTH: u32 = 4
+priv const VARIANT_MAX_COPY_HOPS: u64 = 16
+
+@derive(Copy)
+priv struct VariantCx {
+    priv m: view compiler.BirModule,
+    priv f: view compiler.BirFunction,
+    priv cfg: view BirCfg,
+    priv abi: view compiler.AbiMemo,
+}
+
+@derive(Copy)
+priv struct VariantGoal {
+    priv enum_hash: u32,
+    priv enum_row: u32,
+    priv variant: u32,
+}
+
+@derive(Copy)
+priv enum VariantNeed { Skip, Missing, Check { enum_row: u32 } }
+
+@derive(Copy)
+priv enum VariantBlockScan {
+    Clear,
+    Blocked,
+    Stored { src: u32, inst: u64 },
+}
+
+@derive(Copy)
+priv struct VariantPlaceFlags {
+    priv has_deref: bool,
+    priv has_indirect: bool,
+    priv has_union: bool,
+}
+
+/// Target slot + projection prefix and its cached indirection flags.
+@derive(Copy)
+priv struct VariantTarget {
+    priv goal: VariantGoal,
+    priv root: u32,
+    priv flags: VariantPlaceFlags,
+}
+
+/// Lazily populated per-function exposure and read-clean caches, reusing `vb_scan_blind_slots` and
+/// `vb_compute_read_clean_tys` only when a check crosses a dereference, recursive cell, or call.
+priv struct VariantScratch {
+    priv lent_ready: bool,
+    priv lent_slots: Vec<bool>,
+    priv call_ready: bool,
+    priv has_raw_alias: bool,
+    priv blind_slots: Vec<u32>,
+    priv rt_bound: Vec<bool>,
+    priv read_clean: Vec<u32>,
+    priv clean_memo: Map<u32, u8>,
+}
+
+priv fn variant_scratch_new() -> VariantScratch {
+    VariantScratch {
+        lent_ready: false,
+        lent_slots: [],
+        call_ready: false,
+        has_raw_alias: false,
+        blind_slots: [],
+        rt_bound: [],
+        read_clean: [],
+        clean_memo: Map.new(),
+    }
+}
+
+priv fn variant_need(
+    m: compiler.BirModule,
+    mut abi: compiler.AbiMemo,
+    enum_hash: u32,
+    enum_ty: u32,
+    field_ty: u32,
+) -> VariantNeed {
+    match compiler.memo_enum_row(abi, enum_hash) {
+        .Some(ei) => {
+            if m.enums[ei.to_u64()].variants.len() <= 1 { return .Skip }
+            if vb_ty_reaches_ranged_scalar(m, mut abi, enum_ty)
+                || vb_ty_reaches_ranged_scalar(m, mut abi, field_ty)
+            {
+                .Check { enum_row: ei }
+            } else {
+                .Skip
+            }
+        }
+        .None => {
+            if vb_ty_reaches_ranged_scalar(m, mut abi, enum_ty)
+                || vb_ty_reaches_ranged_scalar(m, mut abi, field_ty)
+            {
+                .Missing
+            } else {
+                .Skip
+            }
+        }
+    }
+}
+
+priv fn variant_peel_copy(f: compiler.BirFunction, cfg: BirCfg, start: u32) -> u32 {
+    let cur = start
+    for _ in 0..VARIANT_MAX_COPY_HOPS {
+        if !cfg_single_def(cfg, cur) { break }
+        let db = cfg.def_block.get(cur.to_u64()).to_u64()
+        let di = cfg.def_inst.get(cur.to_u64()).to_u64()
+        if db >= f.blocks.len() || di >= f.blocks[db].insts.len() { break }
+        let .Copy { dst, src } = f.blocks[db].insts[di].op else { break }
+        if dst != cur || src == cur { break }
+        cur = src
+    }
+    cur
+}
+
+priv fn variant_reg_is_view(cx: VariantCx, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    if ru >= cx.f.reg_types.len() { return false }
+    let tu = cx.f.reg_types[ru].to_u64()
+    tu < cx.m.types.len() && cx.m.types[tu] is compiler.BirTypeNode.View { .. }
+}
+
+priv fn variant_place_flags(
+    cx: VariantCx, root: u32, projs: [compiler.BirProj],
+) -> VariantPlaceFlags {
+    variant_projs_flags(cx, cx.f.slots[root.to_u64()].ty, projs)
+}
+
+priv fn variant_projs_flags(
+    cx: VariantCx, start_ty: u32, projs: [compiler.BirProj],
+) -> VariantPlaceFlags {
+    let has_deref = false
+    let has_indirect = false
+    let has_union = false
+    let cur_ty = start_ty
+    for p in projs {
+        match p {
+            .Deref { .. } => {
+                has_deref = true
+                has_indirect = true
+            }
+            .Variant { .. } => {
+                if !variant_enum_is_inline(cx, cur_ty) { has_indirect = true }
+            }
+            .Index { .. } => {
+                if vb_ty_is_dyn_seq_deep(cx.m.types, cur_ty, false) { has_indirect = true }
+            }
+            .UnionField { .. } => { has_union = true }
+            .Field { .. } => {
+                let tu = cur_ty.to_u64()
+                if tu >= cx.m.types.len() {
+                    has_union = true
+                } else if cx.m.types[tu] is .Struct { def } {
+                    match compiler.memo_struct_row(cx.abi, def) {
+                        .Some(si) => if cx.m.structs[si.to_u64()].repr is .Union {
+                            has_union = true
+                        }
+                        .None => { has_union = true }
+                    }
+                }
+            }
+        }
+        cur_ty = compiler.proj_ty(p)
+    }
+    VariantPlaceFlags { has_deref, has_indirect, has_union }
+}
+
+priv fn variant_proj_eq(
+    f: compiler.BirFunction, cfg: BirCfg, a: compiler.BirProj, b: compiler.BirProj,
+) -> bool {
+    match (a, b) {
+        (.Field { field_idx: ia, .. }, .Field { field_idx: ib, .. }) => ia == ib
+        (
+            .Variant { variant_idx: va, field_idx: fa, .. },
+            .Variant { variant_idx: vb, field_idx: fb, .. },
+        ) => va == vb && fa == fb
+        (.Deref { mutable: ma, .. }, .Deref { mutable: mb, .. }) => ma == mb
+        (.Index { index: ia, .. }, .Index { index: ib, .. }) => {
+            let pa = variant_peel_copy(f, cfg, ia)
+            cfg_single_def(cfg, pa) && pa == variant_peel_copy(f, cfg, ib)
+        }
+        _ => false
+    }
+}
+
+priv fn variant_projs_eq(
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    a: [compiler.BirProj],
+    b: [compiler.BirProj],
+) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !variant_proj_eq(f, cfg, a[i], b[i]) { return false }
+    }
+    true
+}
+
+priv fn variant_place_eq(
+    cx: VariantCx, place: compiler.BirPlace, root: u32, projs: [compiler.BirProj],
+) -> bool {
+    place.root == root && variant_projs_eq(cx.f, cx.cfg, place.projections.view_of(), projs)
+}
+
+/// Whether `(root, projs)` is `place` followed by a single shared `Deref { mutable: false }`.
+priv fn variant_place_is_view_deref(
+    cx: VariantCx, place: compiler.BirPlace, root: u32, projs: [compiler.BirProj],
+) -> bool {
+    if place.root != root || projs.len() != place.projections.len() + 1 { return false }
+    let last = projs[projs.len() - 1]
+    if !(last is .Deref { mutable: false, .. }) { return false }
+    for i in 0..place.projections.len() {
+        if !variant_proj_eq(cx.f, cx.cfg, place.projections[i], projs[i]) { return false }
+    }
+    true
+}
+
+priv fn variant_ensure_lent_slots(cx: VariantCx, mut scratch: VariantScratch) {
+    if scratch.lent_ready { return }
+    let (_, addr_exposed) = vb_scan_blind_slots(cx.m.types, cx.f, true)
+    scratch.lent_slots = addr_exposed
+    scratch.lent_ready = true
+}
+
+priv fn variant_ensure_call_info(cx: VariantCx, mut scratch: VariantScratch) {
+    if scratch.call_ready { return }
+    let raw = cx.cfg.flags.has_field_alias_hazard
+    let ns = cx.f.slots.len()
+    let rt_bound: Vec<bool> = []
+    for blk in cx.f.blocks {
+        for inst in blk.insts {
+            if !raw && vb_op_field_alias_hazard(inst.op) { raw = true }
+            if inst.op is .RtBindBorrow { place, .. } {
+                vb_mark_exp(mut rt_bound, ns, place.root.to_u64())
+            }
+        }
+    }
+    scratch.has_raw_alias = raw
+    scratch.rt_bound = rt_bound
+    if !raw {
+        let (blind, _) = vb_scan_blind_slots(cx.m.types, cx.f, false)
+        scratch.blind_slots = blind
+        scratch.read_clean = vb_compute_read_clean_tys(cx.m, cx.f, cx.abi)
+    }
+    scratch.call_ready = true
+}
+
+/// Whether `inst` is a read-only call in a function free of raw-address/FFI alias hazards, matching
+/// `transfer.blood`'s `field_epoch` preservation rule.
+priv fn variant_is_read_only_call(
+    cx: VariantCx, mut scratch: VariantScratch, inst: compiler.BirInst,
+) -> bool {
+    if vb_inst_deref_mut_write(inst) { return false }
+    variant_ensure_call_info(cx, mut scratch)
+    !scratch.has_raw_alias
+        && vb_call_read_only_with(cx.m.types, cx.f, inst.op, scratch.read_clean)
+}
+
+/// Whether an opaque write `inst` (such as a `match`-guard call) cannot mutate `tgt`.
+/// Reuses `vb_call_read_only_with` for read-only calls, and the `vb_compute_slot_field_local_with`
+/// invariants for frame-owned, unexposed, read-clean inline slots across unrelated calls or
+/// `mut`-deref writes. Callers still check direct writes and ownership overlays on `tgt.root`.
+priv fn variant_opaque_spares_place(
+    cx: VariantCx, mut scratch: VariantScratch, tgt: VariantTarget, inst: compiler.BirInst,
+) -> bool {
+    if cx.cfg.flags.has_field_alias_hazard { return false }
+    let ru = tgt.root.to_u64()
+    if ru >= cx.f.slots.len() { return false }
+    variant_ensure_call_info(cx, mut scratch)
+    if scratch.has_raw_alias { return false }
+    if vb_u32_sorted_has(scratch.blind_slots, tgt.root) { return false }
+    if ru < scratch.rt_bound.len() && scratch.rt_bound[ru] { return false }
+    let sl = cx.f.slots[ru]
+    if vb_ty_read_clean_in(cx.m, cx.abi, sl.ty, 0u32, mut scratch.clean_memo) != 1u8 {
+        return false
+    }
+    if !vb_inst_deref_mut_write(inst)
+        && vb_call_read_only_with(cx.m.types, cx.f, inst.op, scratch.read_clean)
+    {
+        return true
+    }
+    if tgt.flags.has_deref || tgt.flags.has_indirect || tgt.flags.has_union { return false }
+    if !(sl.kind is .Local | .Temp | .ParamValue) { return false }
+    if !vb_ty_no_inline_borrow(cx.m, cx.abi, sl.ty, 0u32) { return false }
+    !bir_opaque_write(inst.op)
+        || inst.op is .Call { .. } | .CallFn { .. } | .PerfCounter { counter: .NowNs, .. }
+}
+
+priv fn variant_deref_hazard(
+    cx: VariantCx, mut scratch: VariantScratch, inst: compiler.BirInst,
+) -> bool {
+    if vb_inst_opaque_write(inst) {
+        if cx.cfg.flags.has_interior_mut_reg || !variant_is_read_only_call(cx, mut scratch, inst) {
+            return true
+        }
+    }
+    if vb_inst_writes_raw_seq(cx.m.types, cx.f, inst) { return true }
+    variant_ensure_lent_slots(cx, mut scratch)
+    vb_inst_writes_addr_exposed(cx.m.types, cx.f, inst, scratch.lent_slots)
+}
+
+/// Whether `enum_row` belongs to a recursive group or carries a self-recursive heap-cell variant.
+priv fn variant_enum_is_rec(cx: VariantCx, enum_row: u32) -> bool {
+    let e = cx.m.enums[enum_row.to_u64()]
+    e.group.len() > 0 || compiler.has_cells(e, cx.m)
+}
+
+priv fn variant_enum_is_inline(cx: VariantCx, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= cx.m.types.len() { return false }
+    let .Enum { def } = cx.m.types[tu] else { return false }
+    let .Some(ei) = compiler.memo_enum_row(cx.abi, def) else { return false }
+    !variant_enum_is_rec(cx, ei)
+}
+
+/// Whether `place` stays inside `place.root`'s inline storage (no `Deref`, `UnionField`,
+/// dynamic-sequence `Index`, or recursive-enum `Variant` cell).
+priv fn variant_place_is_inline(cx: VariantCx, place: compiler.BirPlace) -> bool {
+    let fl = variant_place_flags(cx, place.root, place.projections.view_of())
+    !fl.has_deref && !fl.has_indirect && !fl.has_union
+}
+
+/// Whether `taken` and `access` share prefix `0..prefix_len`, enter `variant` at `prefix_len`, and
+/// diverge on a distinct `Field` or same-variant `Variant` field index (so zeroing `taken` in a
+/// projected `LoadPlace` `Take` cannot touch `access`).
+priv fn variant_take_is_disjoint(
+    cx: VariantCx,
+    taken: [compiler.BirProj],
+    access: [compiler.BirProj],
+    prefix_len: u64,
+    variant: u32,
+) -> bool {
+    if taken.len() <= prefix_len || access.len() <= prefix_len { return false }
+    for i in 0..prefix_len {
+        if !variant_proj_eq(cx.f, cx.cfg, taken[i], access[i]) { return false }
+    }
+    if !(taken[prefix_len] is .Variant { variant_idx, .. } && variant_idx == variant) {
+        return false
+    }
+    let lim = if taken.len() < access.len() { taken.len() } else { access.len() }
+    for i in prefix_len..lim {
+        match (taken[i], access[i]) {
+            (.Field { field_idx: fa, .. }, .Field { field_idx: fb, .. }) => {
+                if fa != fb { return true }
+            }
+            (
+                .Variant { variant_idx: va, field_idx: fa, .. },
+                .Variant { variant_idx: vb, field_idx: fb, .. },
+            ) => {
+                if va != vb { return false }
+                if fa != fb { return true }
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
+/// Whether `slot_ty`'s inline bytes (stopping at `View`/`Mut`/`Buf`/`Slice` indirections) may hold
+/// a value of `want_ty`, reusing `own_type_shape` and failing closed on unions, `RuntimeCell`, and
+/// opaque/callable/unresolved types.
+priv fn variant_ty_contains_inline(cx: VariantCx, slot_ty: u32, want_ty: u32) -> bool {
+    let nt = cx.m.types.len()
+    let wu = want_ty.to_u64()
+    if wu >= nt { return true }
+    let want_ref = cx.m.types[wu] is .View { .. } | .Mut { .. }
+    let seen = Set.new<u32>()
+    let work: Vec<u32> = [slot_ty]
+    while work.len() > 0 {
+        let cur = work.pop() ?? break
+        if !seen.insert(cur) { continue }
+        let cu = cur.to_u64()
+        if cu >= nt { return true }
+        if compiler.same_bir_ty(cx.m, cur, want_ty)
+            || compiler.bir_scalar_widens(cx.m.types, cur, want_ty)
+        {
+            return true
+        }
+        match cx.m.types[cu] {
+            .View { .. } | .Mut { .. } => {
+                if want_ref { return true }
+                continue
+            }
+            .Buf { .. } | .Slice { .. } => continue
+            .RuntimeCell { .. } => return true
+            _ => ()
+        }
+        let shape = own_type_shape(cx.m, cx.abi, .ByValue, cu)
+        match shape {
+            .Opaque => return true
+            .Struct(si) => if cx.m.structs[si].repr is .Union { return true }
+            .Leaf | .Single(_) | .Tuple(_) | .Enum(_) => ()
+        }
+        own_type_push_shape(cx.m, shape, mut work)
+    }
+    false
+}
+
+/// Whether `(root, projs)` dereferences an unwritten, non-escaped thin `View` `ParamBorrow`
+/// parameter (passed directly as `RefVia.ThinView`) followed only by inline projections. Its
+/// pointee existed before `f`'s stack frame and cannot overlap any frame-local slot of `f`.
+priv fn variant_is_caller_param_deref(
+    cx: VariantCx, tgt: VariantTarget, projs: [compiler.BirProj],
+) -> bool {
+    let root = tgt.root
+    let ru = root.to_u64()
+    if ru >= cx.f.slots.len() { return false }
+    let sl = cx.f.slots[ru]
+    if !(sl.kind is .ParamBorrow) { return false }
+    let is_param = for p in cx.f.params {
+        if p.slot == root && p.convention is .Read { break true }
+    } else { false }
+    if !is_param { return false }
+    let tu = sl.ty.to_u64()
+    if tu >= cx.m.types.len() { return false }
+    let .View { elem } = cx.m.types[tu] else { return false }
+    let eu = elem.to_u64()
+    if eu >= cx.m.types.len() || cx.m.types[eu] is .Str | .Slice { .. } { return false }
+    if variant_enum_is_rec(cx, tgt.goal.enum_row) || projs.len() == 0 { return false }
+    let .Deref { elem_ty, mutable: false } = projs[0] else { return false }
+    let tail = variant_projs_flags(cx, elem_ty, projs[1..projs.len()])
+    if tail.has_deref || tail.has_indirect || tail.has_union { return false }
+    for blk in cx.f.blocks {
+        for inst in blk.insts {
+            if vb_inst_writes_slot(cx.m.types, cx.f, inst, |s| s == root) { return false }
+            let bare_esc = compiler.any_op_place(inst.op, |p, acc| {
+                p.root == root && p.projections.len() == 0 && match acc {
+                    .Lend | .Call { .. } | .StackCapture { .. }
+                    | .BufSliceWrite | .AtomicAddr => true
+                    .Read | .Write | .AtomicWrite => false
+                }
+            })
+            if bare_esc { return false }
+            match inst.op {
+                .RtBindBorrow { place, .. } | .RtSliceFromParts { place, .. } =>
+                    if place.root == root && place.projections.len() == 0 { return false }
+                _ => ()
+            }
+            match inst.ownership {
+                .Some(.Lend { access, .. }) | .Some(.BeginEdit { access, .. }) => match access {
+                    .Root { at } | .Through { at, .. } =>
+                        if at.root == root && at.projections.len() == 0 { return false }
+                }
+                _ => ()
+            }
+        }
+    }
+    true
+}
+
+/// Whether a non-dropping inline `StorePlace` into a frame-local slot (such as binding an earlier
+/// pattern field while matching a `view` enum) cannot overlap any `Deref` target in `projs`.
+priv fn variant_store_spares_deref(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    tgt: VariantTarget,
+    projs: [compiler.BirProj],
+    inst: compiler.BirInst,
+) -> bool {
+    let .StorePlace { place: sp, src } = inst.op else { return false }
+    if !(inst.ownership is .None || inst.ownership is .Some(.Fill { .. })) { return false }
+    if !variant_store_own_matches(cx, inst, sp, src) { return false }
+    if sp.root == tgt.root || !variant_place_is_inline(cx, sp) { return false }
+    let su = sp.root.to_u64()
+    if su >= cx.f.slots.len() { return false }
+    let sl = cx.f.slots[su]
+    if !(sl.kind is .Local | .Temp | .ParamValue) { return false }
+    if variant_is_caller_param_deref(cx, tgt, projs) { return true }
+    variant_ensure_call_info(cx, mut scratch)
+    if scratch.has_raw_alias { return false }
+    if su < scratch.rt_bound.len() && scratch.rt_bound[su] { return false }
+    for p in projs {
+        if p is .Deref { elem_ty, .. } && variant_ty_contains_inline(cx, sl.ty, elem_ty) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `inst` may overwrite `(tgt.root, projs)`'s tag or the accessed sub-place `access`.
+/// Shared `View` lends do not write memory. When `access` strictly extends `projs` (only after a
+/// `Switch` guard, never inside `variant_range_clear` before one), an inline `LoadPlace` `Take` of
+/// a disjoint sibling field inside `tgt.goal.variant` leaves `access` untouched even when the
+/// backend zeroes the moved-out field's own bytes.
+priv fn variant_place_hazard(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    tgt: VariantTarget,
+    projs: [compiler.BirProj],
+    access: [compiler.BirProj],
+    inst: compiler.BirInst,
+) -> bool {
+    let root = tgt.root
+    if inst.ownership is .Some(.Take { dst: td, access: .Root { at } })
+        && inst.op is .LoadPlace { dst, place: lp }
+        && td == dst
+        && at.root == root
+        && lp.root == root
+        && variant_projs_eq(cx.f, cx.cfg, lp.projections.view_of(), at.projections.view_of())
+        && variant_place_is_inline(cx, at)
+        && variant_take_is_disjoint(
+            cx, at.projections.view_of(), access, projs.len(), tgt.goal.variant,
+        )
+    {
+        return false
+    }
+    if vb_inst_opaque_write(inst) && !variant_opaque_spares_place(cx, mut scratch, tgt, inst) {
+        return true
+    }
+    if vb_inst_writes_slot(cx.m.types, cx.f, inst, |s| s == root) { return true }
+    if inst.ownership is .Some(.ScopeEnd { slots }) && slots.contains(root) { return true }
+    let alias_haz = cx.cfg.flags.has_field_alias_hazard
+    if (tgt.flags.has_indirect || alias_haz) && vb_inst_writes_raw_seq(cx.m.types, cx.f, inst) {
+        return true
+    }
+    if alias_haz && vb_slot_is_param_ref(cx.m.types, cx.f, root)
+        && vb_inst_writes_slot(
+            cx.m.types, cx.f, inst, |s| vb_slot_is_param_ref(cx.m.types, cx.f, s),
+        )
+    {
+        return true
+    }
+    if tgt.flags.has_deref {
+        variant_ensure_lent_slots(cx, mut scratch)
+        if vb_inst_writes_addr_exposed(cx.m.types, cx.f, inst, scratch.lent_slots)
+            && !variant_store_spares_deref(cx, mut scratch, tgt, projs, inst)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn variant_range_clear(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    tgt: VariantTarget,
+    projs: [compiler.BirProj],
+    bi: u64,
+    from: u64,
+    to: u64,
+) -> bool {
+    let insts = cx.f.blocks[bi].insts
+    for k in from..to {
+        if variant_place_hazard(cx, mut scratch, tgt, projs, projs, insts[k]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Return the sole variant index in `0..e.variants.len()` that can traverse `Switch` edge to
+/// `target`, or `.None` when multiple, zero, or out-of-range tags can reach `target`.
+priv fn variant_switch_edge_tag(
+    e: compiler.BirEnumDef,
+    discr_ty: compiler.BirScalar,
+    cases: Vec<compiler.BirSwitchCase>,
+    default_bb: u32,
+    target: u64,
+) -> Option<u32> {
+    let nv = e.variants.len()
+    if nv < 2 || nv > std.u32.MAX.to_u64() { return .None }
+    if !compiler.is_int(discr_ty) || compiler.is_signed_int(discr_ty) { return .None }
+    if !compiler.scalar_is(discr_ty, compiler.enum_tag_reg_scalar(e)) { return .None }
+    if !vb_int_scalar_bits_fit(discr_ty, nv - 1) { return .None }
+    let only: Option<u32> = .None
+    for c in cases {
+        if !vb_int_scalar_bits_fit(discr_ty, c.case) { return .None }
+        if c.block.to_u64() == target {
+            if c.case >= nv { return .None }
+            let vi = c.case.to_u32()
+            match only {
+                .None => { only = .Some(vi) }
+                .Some(prev) => if prev != vi { return .None }
+            }
+        }
+    }
+    if default_bb.to_u64() == target {
+        if cases.len() + 1 < nv { return .None }
+        let covered = Vec.filled(nv, false)
+        for c in cases {
+            if c.case < nv { covered[c.case] = true }
+        }
+        let saw_uncovered = false
+        for vi in 0..nv {
+            if covered[vi] { continue }
+            saw_uncovered = true
+            let vu = vi.to_u32()
+            match only {
+                .None => { only = .Some(vu) }
+                .Some(prev) => if prev != vu { return .None }
+            }
+        }
+        if !saw_uncovered { return .None }
+    }
+    only
+}
+
+/// Return the canonical defining `(block, inst)` of `pred`'s `Switch` discriminant when edge
+/// `pred -> target` selects `goal.variant` exclusively.
+priv fn variant_switch_discr_def(
+    cx: VariantCx, goal: VariantGoal, pred: u64, target: u64,
+) -> Option<(u64, u64)> {
+    let .Switch { discr, discr_ty, cases, default_bb } = cx.f.blocks[pred].term else {
+        return .None
+    }
+    let e = cx.m.enums[goal.enum_row.to_u64()]
+    let .Some(tag) = variant_switch_edge_tag(e, discr_ty, cases, default_bb, target) else {
+        return .None
+    }
+    if tag != goal.variant { return .None }
+    let d = variant_peel_copy(cx.f, cx.cfg, discr)
+    if !cfg_single_def(cx.cfg, d) { return .None }
+    let db = cx.cfg.def_block.get(d.to_u64()).to_u64()
+    let di = cx.cfg.def_inst.get(d.to_u64()).to_u64()
+    if db >= cx.f.blocks.len() || di >= cx.f.blocks[db].insts.len() { return .None }
+    .Some((db, di))
+}
+
+priv fn variant_edge_guards_reg(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    goal: VariantGoal,
+    reg: u32,
+    check_deref: bool,
+    pred: u64,
+    target: u64,
+) -> bool {
+    let .Some((tb, ti)) = variant_switch_discr_def(cx, goal, pred, target) else { return false }
+    let .ExtractEnumTag { enum_hash, src, .. } = cx.f.blocks[tb].insts[ti].op else {
+        return false
+    }
+    if enum_hash != goal.enum_hash { return false }
+    if variant_peel_copy(cx.f, cx.cfg, src) != reg { return false }
+    if !check_deref { return true }
+    if tb != pred { return false }
+    let insts = cx.f.blocks[pred].insts
+    for k in (ti + 1)..insts.len() {
+        if variant_deref_hazard(cx, mut scratch, insts[k]) { return false }
+    }
+    true
+}
+
+priv fn variant_edge_guards_place(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    tgt: VariantTarget,
+    projs: [compiler.BirProj],
+    pred: u64,
+    target: u64,
+) -> bool {
+    let goal = tgt.goal
+    let root = tgt.root
+    let .Some((tb, ti)) = variant_switch_discr_def(cx, goal, pred, target) else { return false }
+    if tb != pred { return false }
+    let insts = cx.f.blocks[pred].insts
+    let plen = insts.len()
+    match insts[ti].op {
+        .ReadRecTag { enum_hash, place, .. } if enum_hash == goal.enum_hash => {
+            let pty = compiler.place_ty(cx.f, place).to_u64()
+            let is_view = pty < cx.m.types.len() && cx.m.types[pty] is .View { .. }
+            let same = if is_view {
+                variant_place_is_view_deref(cx, place, root, projs)
+            } else {
+                variant_place_eq(cx, place, root, projs)
+            }
+            same && variant_range_clear(cx, mut scratch, tgt, projs, pred, ti, plen)
+        }
+        .ExtractEnumTag { enum_hash, src, .. } if enum_hash == goal.enum_hash => {
+            let s = variant_peel_copy(cx.f, cx.cfg, src)
+            let s_view = variant_reg_is_view(cx, s)
+            if cfg_single_def(cx.cfg, s) && cx.cfg.def_block.get(s.to_u64()).to_u64() == pred {
+                let si = cx.cfg.def_inst.get(s.to_u64()).to_u64()
+                if si < ti {
+                    let matched = match insts[si].op {
+                        .LoadPlace { place, .. } => if s_view {
+                            variant_place_is_view_deref(cx, place, root, projs)
+                        } else {
+                            variant_place_eq(cx, place, root, projs)
+                        }
+                        .LendPlace { place, .. } =>
+                            s_view && variant_place_eq(cx, place, root, projs)
+                        _ => false
+                    }
+                    if matched {
+                        // Start at `si` so a `LoadPlace` paired with `Take` (which may zero the
+                        // slot) or a `Mut` lend cannot prove the post-load slot still holds `s`.
+                        return variant_range_clear(cx, mut scratch, tgt, projs, pred, si, plen)
+                    }
+                }
+            }
+            // Also match `StorePlace place = s` followed by `Switch` on `ExtractEnumTag(s)` with
+            // no intervening write to `place` (or `StorePlace slot = s` for a staged `view E`).
+            let non_rec = !variant_enum_is_rec(cx, goal.enum_row)
+            let k = plen
+            while k > 0 {
+                k -= 1
+                let inst = insts[k]
+                if inst.op is .StorePlace { place: sp, src: stored }
+                    && variant_store_own_matches(cx, inst, sp, stored)
+                {
+                    let st = variant_peel_copy(cx.f, cx.cfg, stored)
+                    if !s_view && non_rec && variant_place_eq(cx, sp, root, projs) {
+                        return st == s
+                            && (!tgt.flags.has_deref || !cx.cfg.flags.has_field_alias_hazard)
+                    }
+                    if s_view && variant_place_is_view_deref(cx, sp, root, projs) {
+                        if st != s { return false }
+                        let start = if ti < k { ti + 1 } else { k + 1 }
+                        for j in start..plen {
+                            if variant_deref_hazard(cx, mut scratch, insts[j]) { return false }
+                        }
+                        return true
+                    }
+                }
+                if variant_place_hazard(cx, mut scratch, tgt, projs, projs, inst) {
+                    return false
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn variant_reg_guarded_bfs(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    goal: VariantGoal,
+    reg: u32,
+    def_block: u64,
+    check_deref: bool,
+    start: (u64, u64),
+) -> bool {
+    let seen = Set.new<u32>()
+    let queue: Vec<u32> = []
+    let qi: u64 = 0
+    let first = true
+    while first || qi < queue.len() {
+        let at = if first { start.0 } else { queue[qi].to_u64() }
+        let limit = if first { start.1 } else { cx.f.blocks[at].insts.len() }
+        if !first { qi += 1 }
+        first = false
+        if check_deref {
+            let insts = cx.f.blocks[at].insts
+            let k = limit
+            while k > 0 {
+                k -= 1
+                if variant_deref_hazard(cx, mut scratch, insts[k]) { return false }
+            }
+        }
+        if at == 0 || at == def_block { return false }
+        let lo = cx.cfg.pred_off.get(at).to_u64()
+        let hi = cx.cfg.pred_off.get(at + 1).to_u64()
+        for pi in lo..hi {
+            let pred = cx.cfg.pred_from.get(pi)
+            let pu = pred.to_u64()
+            if seen.contains(pred) { continue }
+            if variant_edge_guards_reg(cx, mut scratch, goal, reg, check_deref, pu, at) {
+                continue
+            }
+            let _ = seen.insert(pred)
+            queue.push(pred)
+        }
+    }
+    true
+}
+
+/// Whether a `StorePlace`'s optional ownership overlay writes the same `(sp, src)` pair.
+priv fn variant_store_own_matches(
+    cx: VariantCx, inst: compiler.BirInst, sp: compiler.BirPlace, src: u32,
+) -> bool {
+    match inst.ownership {
+        .None => true
+        .Some(.Fill { access, src: os }) | .Some(.Replace { access, src: os })
+        | .Some(.CommitEdit { access, src: os, .. }) => {
+            if compiler.operand_reg(os) != src { return false }
+            match access {
+                .Root { at } | .Through { at, .. } =>
+                    variant_place_eq(cx, at, sp.root, sp.projections.view_of())
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn variant_clear_since(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    place_tgt: Option<VariantTarget>,
+    projs: [compiler.BirProj],
+    def_at: (u64, u64),
+    use_at: (u64, u64),
+) -> bool {
+    let seen = Set.new<u32>()
+    let queue: Vec<u32> = []
+    let qi: u64 = 0
+    let first = true
+    while first || qi < queue.len() {
+        let at = if first { use_at.0 } else { queue[qi].to_u64() }
+        let limit = if first { use_at.1 } else { cx.f.blocks[at].insts.len() }
+        if !first { qi += 1 }
+        first = false
+        let stop = if at == def_at.0 && def_at.1 < limit { def_at.1 + 1 } else { 0 }
+        let insts = cx.f.blocks[at].insts
+        for k in stop..limit {
+            let hit = match place_tgt {
+                .Some(tgt) => variant_place_hazard(cx, mut scratch, tgt, projs, projs, insts[k])
+                .None => variant_deref_hazard(cx, mut scratch, insts[k])
+            }
+            if hit { return false }
+        }
+        if at == def_at.0 && def_at.1 < limit { continue }
+        if at == 0 { return false }
+        let lo = cx.cfg.pred_off.get(at).to_u64()
+        let hi = cx.cfg.pred_off.get(at + 1).to_u64()
+        for pi in lo..hi {
+            let pred = cx.cfg.pred_from.get(pi)
+            if seen.insert(pred) { queue.push(pred) }
+        }
+    }
+    true
+}
+
+priv fn variant_deref_clear_since(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    def_at: (u64, u64),
+    use_at: (u64, u64),
+) -> bool {
+    let empty: Vec<compiler.BirProj> = []
+    variant_clear_since(cx, mut scratch, .None, empty.view_of(), def_at, use_at)
+}
+
+priv fn variant_place_scan_block(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    tgt: VariantTarget,
+    projs: [compiler.BirProj],
+    access: [compiler.BirProj],
+    bi: u64,
+    limit: u64,
+) -> VariantBlockScan {
+    let insts = cx.f.blocks[bi].insts
+    let alias_haz = cx.cfg.flags.has_field_alias_hazard
+    let k = limit
+    while k > 0 {
+        k -= 1
+        let inst = insts[k]
+        if inst.op is .StorePlace { place: sp, src }
+            && variant_store_own_matches(cx, inst, sp, src)
+        {
+            if variant_place_eq(cx, sp, tgt.root, projs) {
+                if tgt.flags.has_deref && alias_haz { return .Blocked }
+                return .Stored { src, inst: k }
+            }
+            if variant_place_is_view_deref(cx, sp, tgt.root, projs)
+                && variant_reg_is_view(cx, src)
+                && !vb_inst_opaque_write(inst)
+                && !vb_inst_writes_raw_seq(cx.m.types, cx.f, inst)
+                && !alias_haz
+            {
+                return .Stored { src, inst: k }
+            }
+        }
+        if variant_place_hazard(cx, mut scratch, tgt, projs, access, inst) {
+            return .Blocked
+        }
+    }
+    .Clear
+}
+
+priv fn variant_reg_active(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    goal: VariantGoal,
+    raw_reg: u32,
+    at: (u64, u64),
+    depth: u32,
+) -> bool {
+    let r = variant_peel_copy(cx.f, cx.cfg, raw_reg)
+    if !cfg_single_def(cx.cfg, r) { return false }
+    let db = cx.cfg.def_block.get(r.to_u64()).to_u64()
+    let di = cx.cfg.def_inst.get(r.to_u64()).to_u64()
+    if db >= cx.f.blocks.len() || di >= cx.f.blocks[db].insts.len() { return false }
+    let is_view = variant_reg_is_view(cx, r)
+    let is_rec = variant_enum_is_rec(cx, goal.enum_row)
+    if !is_view {
+        match cx.f.blocks[db].insts[di].op {
+            .MakeEnum { enum_hash, variant_idx, .. } =>
+                return enum_hash == goal.enum_hash && variant_idx == goal.variant
+                    && (!is_rec || variant_deref_clear_since(cx, mut scratch, (db, di), at))
+            .ConstructRec { enum_hash, variant_idx, .. } =>
+                return enum_hash == goal.enum_hash && variant_idx == goal.variant
+                    && variant_deref_clear_since(cx, mut scratch, (db, di), at)
+            _ => ()
+        }
+    }
+    let check_deref = is_view || is_rec
+    if variant_reg_guarded_bfs(cx, mut scratch, goal, r, db, check_deref, at) {
+        return true
+    }
+    if depth >= VARIANT_MAX_DEPTH { return false }
+    match cx.f.blocks[db].insts[di].op {
+        .LendPlace { place, .. } if is_view => {
+            let pv = place.projections.view_of()
+            let fl = variant_place_flags(cx, place.root, pv)
+            if fl.has_union { return false }
+            // An indirect `LendPlace` captures the pointee address at `(db, di)`, so rebinding a
+            // pointer or buffer along `place` before `at` must not redirect the proof.
+            if fl.has_deref || fl.has_indirect {
+                let tgt = VariantTarget { goal, root: place.root, flags: fl }
+                if !variant_clear_since(cx, mut scratch, .Some(tgt), pv, (db, di), at) {
+                    return false
+                }
+            }
+            variant_place_active(cx, mut scratch, goal, place.root, pv, pv, at, depth + 1)
+        }
+        .LoadPlace { place, .. } if !is_view => {
+            if is_rec && !variant_deref_clear_since(cx, mut scratch, (db, di), at) {
+                return false
+            }
+            let pv = place.projections.view_of()
+            variant_place_active(cx, mut scratch, goal, place.root, pv, pv, (db, di), depth + 1)
+        }
+        .LoadPlace { place, .. } if is_view => {
+            let rty = cx.f.reg_types[r.to_u64()].to_u64()
+            let .View { elem } = cx.m.types[rty] else { return false }
+            if !variant_deref_clear_since(cx, mut scratch, (db, di), at) { return false }
+            let ext = place.projections.clone()
+            ext.push(.Deref { elem_ty: elem, mutable: false })
+            let ev = ext.view_of()
+            variant_place_active(cx, mut scratch, goal, place.root, ev, ev, (db, di), depth + 1)
+        }
+        .TakeSlot { slot, .. } if !is_view && !is_rec => {
+            let empty: Vec<compiler.BirProj> = []
+            let ev = empty.view_of()
+            variant_place_active(cx, mut scratch, goal, slot, ev, ev, (db, di), depth + 1)
+        }
+        _ => false
+    }
+}
+
+priv fn variant_place_active(
+    cx: VariantCx,
+    mut scratch: VariantScratch,
+    goal: VariantGoal,
+    root: u32,
+    projs: [compiler.BirProj],
+    access: [compiler.BirProj],
+    start: (u64, u64),
+    depth: u32,
+) -> bool {
+    let flags = variant_place_flags(cx, root, projs)
+    if flags.has_union { return false }
+    if variant_enum_is_rec(cx, goal.enum_row) { flags.has_indirect = true }
+    let tgt = VariantTarget { goal, root, flags }
+    let seen = Set.new<u32>()
+    let queue: Vec<u32> = []
+    let qi: u64 = 0
+    let first = true
+    while first || qi < queue.len() {
+        let at = if first { start.0 } else { queue[qi].to_u64() }
+        let limit = if first { start.1 } else { cx.f.blocks[at].insts.len() }
+        if !first { qi += 1 }
+        first = false
+        match variant_place_scan_block(cx, mut scratch, tgt, projs, access, at, limit) {
+            .Blocked => return false
+            .Stored { src, inst } => {
+                if depth >= VARIANT_MAX_DEPTH { return false }
+                if !variant_reg_active(cx, mut scratch, goal, src, (at, inst), depth + 1) {
+                    return false
+                }
+                continue
+            }
+            .Clear => ()
+        }
+        if at == 0 { return false }
+        let lo = cx.cfg.pred_off.get(at).to_u64()
+        let hi = cx.cfg.pred_off.get(at + 1).to_u64()
+        for pi in lo..hi {
+            let pred = cx.cfg.pred_from.get(pi)
+            let pu = pred.to_u64()
+            if seen.contains(pred) { continue }
+            if variant_edge_guards_place(cx, mut scratch, tgt, projs, pu, at) {
+                continue
+            }
+            let _ = seen.insert(pred)
+            queue.push(pred)
+        }
+    }
+    true
+}
+
+priv fn variant_has_proj(place: compiler.BirPlace) -> bool {
+    for p in place.projections {
+        if p is .Variant { .. } { return true }
+    }
+    false
+}
+
+priv fn variant_push_own_place(
+    own: Option<compiler.OwnershipOp>, mut out: Vec<compiler.BirPlace>,
+) {
+    match own {
+        .Some(.Read { access, .. }) | .Some(.Take { access, .. })
+        | .Some(.Copy { access, .. }) | .Some(.Lend { access, .. })
+        | .Some(.Fill { access, .. }) | .Some(.Replace { access, .. })
+        | .Some(.Drop { access, .. }) | .Some(.BeginEdit { access, .. })
+        | .Some(.CommitEdit { access, .. }) => match access {
+            .Root { at } | .Through { at, .. } => if variant_has_proj(at) { out.push(at.clone()) }
+        }
+        .Some(.CopyReg | .LendValue | .End | .DropValue | .ScopeEnd) | .None => ()
+    }
+}
+
+/// Verify that every reachable `ExtractEnumField`, `TakeRec`, and `BirProj.Variant` touching a
+/// multi-variant enum that reaches a ranged scalar is guarded by an active-variant `Switch` edge
+/// or dominating constructor store with no intervening write hazard.
+priv fn verify_ranged_enum_variants(
+    m: compiler.BirModule,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    mut abi: compiler.AbiMemo,
+) fails { BirFault } {
+    if !compiler.memo_has_ranged_scalar(m, mut abi) { return }
+    let scratch = variant_scratch_new()
+    let places: Vec<compiler.BirPlace> = []
+    let prefix: Vec<compiler.BirProj> = []
+    let empty: Vec<compiler.BirProj> = []
+    for bi in 0..f.blocks.len() {
+        if !cfg.reachable.get(bi) { continue }
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let inst = insts[ii]
+            match inst.op {
+                .ExtractEnumField { dst, enum_hash, variant_idx, src, .. } => {
+                    let src_ty = f.reg_types[src.to_u64()]
+                    let dst_ty = f.reg_types[dst.to_u64()]
+                    match variant_need(m, mut abi, enum_hash, src_ty, dst_ty) {
+                        .Skip => ()
+                        .Missing =>
+                            fail struct_fault(bi, ii, compiler.VerifyRule.VariantRange, inst.origin)
+                        .Check { enum_row } => {
+                            let goal = VariantGoal { enum_hash, enum_row, variant: variant_idx }
+                            let cx = VariantCx { m, f, cfg, abi }
+                            if !variant_reg_active(cx, mut scratch, goal, src, (bi, ii), 0) {
+                                fail struct_fault(
+                                    bi, ii, compiler.VerifyRule.VariantRange, inst.origin,
+                                )
+                            }
+                        }
+                    }
+                }
+                .TakeRec { dst, owner, enum_hash, variant_idx, .. } => {
+                    let slot_ty = f.slots[owner.to_u64()].ty
+                    let dst_ty = f.reg_types[dst.to_u64()]
+                    match variant_need(m, mut abi, enum_hash, slot_ty, dst_ty) {
+                        .Skip => ()
+                        .Missing =>
+                            fail struct_fault(bi, ii, compiler.VerifyRule.VariantRange, inst.origin)
+                        .Check { enum_row } => {
+                            let goal = VariantGoal { enum_hash, enum_row, variant: variant_idx }
+                            let cx = VariantCx { m, f, cfg, abi }
+                            let ev = empty.view_of()
+                            let ok = variant_place_active(
+                                cx, mut scratch, goal, owner, ev, ev, (bi, ii), 0,
+                            )
+                            if !ok {
+                                fail struct_fault(
+                                    bi, ii, compiler.VerifyRule.VariantRange, inst.origin,
+                                )
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+            places.clear()
+            if compiler.any_op_place(inst.op, |p, _| variant_has_proj(p)) {
+                compiler.for_each_op_place(inst.op, |p, _| {
+                    if variant_has_proj(p) { places.push(p.clone()) }
+                })
+            }
+            variant_push_own_place(inst.ownership, mut places)
+            if places.len() == 0 { continue }
+            for place in places {
+                let cur_ty = f.slots[place.root.to_u64()].ty
+                for pi in 0..place.projections.len() {
+                    let proj = place.projections[pi]
+                    if proj is .Variant { variant_idx, field_ty, .. } {
+                        let .Enum { def } = m.types[cur_ty.to_u64()] else {
+                            fail struct_fault(bi, ii, compiler.VerifyRule.VariantRange, inst.origin)
+                        }
+                        match variant_need(m, mut abi, def, cur_ty, field_ty) {
+                            .Skip => ()
+                            .Missing => fail struct_fault(
+                                bi, ii, compiler.VerifyRule.VariantRange, inst.origin,
+                            )
+                            .Check { enum_row } => {
+                                prefix.clear()
+                                for j in 0..pi { prefix.push(place.projections[j]) }
+                                let goal = VariantGoal {
+                                    enum_hash: def, enum_row, variant: variant_idx,
+                                }
+                                let cx = VariantCx { m, f, cfg, abi }
+                                let ok = variant_place_active(
+                                    cx, mut scratch, goal, place.root, prefix.view_of(),
+                                    place.projections.view_of(), (bi, ii), 0,
+                                )
+                                if !ok {
+                                    fail struct_fault(
+                                        bi, ii, compiler.VerifyRule.VariantRange, inst.origin,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    cur_ty = compiler.proj_ty(proj)
+                }
+            }
+        }
+    }
+}
