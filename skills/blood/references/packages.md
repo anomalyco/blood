@@ -12,7 +12,8 @@ blood map '<name>.*' --docs
 ```
 
 When a package needs capabilities, FFI, callbacks, or transitive grants, `blood pkg add` prints
-the exact `--caps`, `--allow-ffi`, `--allow-callback`, and `Grant` lines without modifying files.
+the exact `--caps`, `--allow-ffi`, `--allow-callbacks`, `--allow-export`,
+and `Grant` lines without modifying files.
 Add any printed `Grant`s first, then re-run `blood pkg add` with the printed flags (or add both
 the printed `Dep` and `Grant` snippets and run `blood pkg lock`; see `blood guide packages`).
 Inside the Blood workspace itself, add `Dep { name: "<name>" }` with no `source`. Packages marked

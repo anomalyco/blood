@@ -42,7 +42,12 @@ pub fn main() -> u8 { provide { ui.WindowHost } { ui.app.run("Prefs", 320.0, 200
 
 ## Window loop and tests
 
-`ui.app.run(title, w, h, move state, draw, on) -> u8` (`0` clean, `2` open failed; dark standard window). Multi-window: `ui.app.Runner.open<WinId, Msg>()`, `defer r.close()`, `r.next(mut state, shell, draw, update) -> bool`. Manifest: `Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }`, `Dep { name: "ui.app", source: .Blood, allow_ffi: true }` (`.Dark` skips `ui.tokens`). Low-level: `ui.Scene.open`, `ui.Window.open`, `sh.run_app`, `poll_inputs`/`step_host`.
+`ui.app.run(title, w, h, move state, draw, on) -> u8` (`0` clean, `2` open failed; dark standard
+window). Multi-window: `ui.app.Runner.open<WinId, Msg>()`, `defer r.close()`, `r.next(mut state,
+shell, draw, update) -> bool`. Manifest: `Dep { name: "ui", source: .Blood, allow_ffi: true,
+allow_exports: ["blood_ui_live_relayout_cb"] }`, `Dep { name: "ui.app", source: .Blood, allow_ffi:
+true }` (`.Dark` skips `ui.tokens`). Low-level: `ui.Scene.open`, `ui.Window.open`, `sh.run_app`,
+`poll_inputs`/`step_host`.
 
 Tests: `ui.FakeShell {}`, `ui.Window.headless(.Dark)`, `ui.OutlineText {}`; warm twice + `invalidate()` before `std.perf.heap_allocs() == before`.
 

@@ -112,14 +112,14 @@ A package you fetch gets nothing until you grant it:
   `Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }`. Only root grants count. A new chain, source, or
   wider request needs a new grant.
 - **C code:** `allow_ffi: true` on the `Dep` or `Grant`. This runs **trusted native code** with all of
-  your program's rights. It isn't a sandbox. `ffi.symbols` lists what the package links, so read it first.
-- **C callbacks:** a fetched package may define `@export` or `@c_fn` functions only if you list each
-  exact name in `allow_callbacks`.
+  your program's rights (not a sandbox). Read `ffi.symbols` first.
+- **C callbacks/exports:** fetched packages need `allow_callbacks: true` for C callbacks and
+  exact names in `allow_exports` for `@export`/`@c_fn` (both beside `allow_ffi: true`).
 
 `package.lock` pins every fetched package's contents. Blood verifies and reads them directly from
 the read-only per-user package cache (`~/.cache/blood/v1/pkgs`,
 `%LOCALAPPDATA%\blood\cache\v1\pkgs` on Windows) without copying them into the checkout, and
-refuses any entry not matching the lock.
+rejects any entry not matching the lock.
 
 ### Using a dependency's C service
 
