@@ -73,6 +73,9 @@ priv struct FileEditPlan {
     priv identity: Option<std.sys.FileId> = .None
     priv target: EditTarget = .Source
     priv op: FileEditOp = .Replace
+    /// For `.Remove`, optional index of an earlier `.Create`/`.Replace` entry in the same batch
+    /// whose published stat stamp is re-checked right before unlinking this consumed input.
+    priv requires_output: Option<u64> = .None
 }
 
 /// Why a batch commit aborted before publishing every planned file.
@@ -195,6 +198,8 @@ priv enum UncertainState {
 priv enum ReplaceStatus {
     Published { id: Option<std.sys.FileId>, mode: u32 = CHECKOUT_DEFAULT_MODE }
     Stale
+    /// A `.Remove`'s guarded earlier output changed before unlinking; the input was left intact.
+    GuardStale
     NotAFile
     /// Failed without publishing any change (read-only, pre-publish error, pre-hook, or an errno
     /// POSIX guarantees leaves the destination untouched).
@@ -660,6 +665,8 @@ priv fn replace_one_fallback(
     let full = cli_disk_for_rel(root, plan.path)
     if FileReplaceHook.before_publish(full) is .Fail { return .Unpublished }
     if !checkout_no_symlink_under(root, plan.path) { return .NotAFile }
+    let again = read_checkout_text_bounded(mut disk, root, plan.path, .Some(plan.base.len()))
+    if !(again is .Ready { snap } && snap.text == plan.base) { return .Stale }
     if !k2_replace_regular_file(full, plan.next) { return .FailedUncertain }
     if FileReplaceHook.after_publish(full) is .Fail { return .FailedUncertain }
     .Published { id: .None }
@@ -778,11 +785,65 @@ priv fn finish_unlink_posix(
     .Published { id: .None, mode }
 }
 
+/// Metadata captured for an earlier published `.Create`/`.Replace` entry in a batch containing
+/// `.Remove`, used for `O(1)` pre-unlink checks and full-byte verification before finalizing.
+priv struct OutputGuard {
+    priv index: u64
+    priv path: str
+    priv parts: Vec<str>
+    priv snap_id: Option<std.sys.FileId>
+    priv stat_id: Option<std.sys.FileId>
+    priv len: u64
+    priv modified_ns: i64
+    priv changed_ns: i64
+}
+
+priv fn capture_output_guard(
+    root: str,
+    index: u64,
+    path: str,
+    parts: [str],
+    want_len: u64,
+    snap_id: Option<std.sys.FileId>,
+    mode: EditIoMode,
+) -> Option<OutputGuard> needs { std.os.Libc, std.sys.Fs } {
+    let .Present { st } = probe_leaf(root, path, parts, mode) else { return .None }
+    if !(st.kind is .File) || st.len != want_len { return .None }
+    let stat_id = st.file_id()
+    if snap_id is .Some(want) && stat_id != .Some(want) { return .None }
+    .Some(OutputGuard {
+        index,
+        path: path.clone(),
+        parts: [p.clone() for p in parts],
+        snap_id,
+        stat_id,
+        len: st.len,
+        modified_ns: st.modified.ns,
+        changed_ns: st.changed.ns,
+    })
+}
+
+priv fn output_guard_holds(
+    root: str,
+    guard: Option<OutputGuard>,
+    mode: EditIoMode,
+) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Some(g) = guard else { return true }
+    let .Present { st } = probe_leaf(root, g.path, g.parts.view_of(), mode) else { return false }
+    if !(st.kind is .File) || st.len != g.len { return false }
+    if st.modified.ns != g.modified_ns || st.changed.ns != g.changed_ns { return false }
+    match g.stat_id {
+        .Some(want) => st.file_id() == .Some(want)
+        .None => true
+    }
+}
+
 priv fn remove_one_posix(
     root: str,
     parts: [str],
     plan: FileEditPlan,
-) -> ReplaceStatus needs { std.os.Libc, FileReplaceHook } {
+    guard: Option<OutputGuard> = .None,
+) -> ReplaceStatus needs { std.os.Libc, std.sys.Fs, FileReplaceHook } {
     let parent = match open_parent_status(root, parts) {
         .Ok(fd) => move fd
         .Err(st) => return st
@@ -796,8 +857,9 @@ priv fn remove_one_posix(
     let full = cli_disk_for_rel(root, plan.path)
     if FileReplaceHook.before_publish(full) is .Fail { return .Unpublished }
     // Re-read identity and bytes immediately before `unlinkat` so even same-length, same-tick edits
-    // during `before_publish` are refused as stale.
+    // during `before_publish` are refused as stale, and re-check the guarded destination stamp.
     if read_removable_posix(parent, leaf, plan.base, .Some(orig_id)) is .Err(st) { return st }
+    if !output_guard_holds(root, guard, .DirFd) { return .GuardStale }
     finish_unlink_posix(parent, leaf, full, orig_mode, 0, .Some(orig_id))
 }
 
@@ -893,6 +955,7 @@ priv fn apply_extra_fallback(
     root: str,
     parts: [str],
     plan: FileEditPlan,
+    guard: Option<OutputGuard> = .None,
 ) -> ReplaceStatus needs { std.os.Libc, std.sys.Fs, FileReplaceHook } {
     if !disk.is_system() { return .Unpublished }
     let full = cli_disk_for_rel(root, plan.path)
@@ -917,9 +980,9 @@ priv fn apply_extra_fallback(
                 std.sys.Fs.sync(fd, .Stable)?
             }).is_ok()
             let closed = (try std.sys.Fs.close(move fd)).is_ok()
-            if !wrote || !closed {
-                return if (try std.os.unlink(full)).is_ok() { .Unpublished } else { .FailedUncertain }
-            }
+            // Report uncertainty instead of unlinking by path so a concurrent replacement between
+            // close and cleanup is never deleted.
+            if !wrote || !closed { return .FailedUncertain }
             if FileReplaceHook.after_publish(full) is .Fail { return .FailedUncertain }
             .Published { id: .None, mode: perms }
         }
@@ -930,6 +993,7 @@ priv fn apply_extra_fallback(
             }
             if FileReplaceHook.before_publish(full) is .Fail { return .Unpublished }
             if check_removable_fallback(mut disk, root, parts, plan) is .Err(st) { return st }
+            if !output_guard_holds(root, guard, .FsFallback) { return .GuardStale }
             if (try std.os.unlink(full)) is .Err(std.os.Errno { code }) {
                 if code == std.os.ENOENT { return .Stale }
                 return if checkout_rename_keeps_target(code) { .Unpublished } else { .FailedUncertain }
@@ -977,16 +1041,17 @@ priv fn replace_one(
     plan: FileEditPlan,
     temp_prefix: str,
     mode: EditIoMode,
+    guard: Option<OutputGuard> = .None,
 ) -> ReplaceStatus needs { std.os.Libc, std.sys.Fs, FileReplaceHook, CheckoutStageHook } {
     match mode {
         .DirFd => match plan.op {
             .Replace => replace_one_posix(root, parts, plan, temp_prefix)
             .Create { mode: cm } => create_one_posix(root, parts, plan, cm, temp_prefix)
-            .Remove => remove_one_posix(root, parts, plan)
+            .Remove => remove_one_posix(root, parts, plan, guard)
             .RemoveEmptyDir => remove_empty_dir_posix(root, parts, plan)
             .CreateDir { mode: dm } => create_dir_posix(root, parts, plan, dm)
         }
-        .FsFallback => apply_extra_fallback(mut disk, root, parts, plan)
+        .FsFallback => apply_extra_fallback(mut disk, root, parts, plan, guard)
     }
 }
 
@@ -1002,37 +1067,48 @@ priv fn snapshot_matches(
     }
 }
 
+@derive(Copy, Eq)
+priv enum RollbackPreserve {
+    Normal
+    /// A removed input could not be confirmed restored; keep earlier published `.Create` and
+    /// `.Replace` outputs (reporting them as unrestored) so their contents stay recoverable.
+    KeepOutputs
+}
+
 /// Best-effort rollback of inverse `restore` plans in reverse commit order, refusing to overwrite
 /// any entry that became a symlink or FIFO or no longer matches the expected bytes and identity.
-/// Returns the paths that could not be confirmed restored.
+/// Once any removed input cannot be confirmed restored (either via `KeepOutputs` or a failed
+/// inverse `.Create`), earlier `.Create`/`.Replace` outputs are preserved and reported as
+/// unrestored so the only remaining copy of consumed data is not deleted.
 priv fn rollback_files_hooked(
     mut disk: blood.drive_core.Disk,
     root: str,
     restore: [FileEditPlan],
     temp_prefix: str,
+    preserve: RollbackPreserve = .Normal,
 ) -> Vec<str> needs { std.os.Libc, std.sys.Fs, FileReplaceHook, CheckoutStageHook } {
     let mode = edit_io_mode(disk)
     let lost: Vec<str> = []
+    let keep_outputs = preserve is .KeepOutputs
     let idx = restore.len()
     while idx > 0 {
         idx -= 1
         let entry = restore[idx]
-        let parts = match check_plan_path(entry.path, entry.target, entry.op) {
-            .Ok(p) => p
-            .Err(_) => {
-                lost.push(entry.path.clone())
-                continue
-            }
+        if keep_outputs && entry.op is .Remove | .Replace {
+            lost.push(entry.path.clone())
+            continue
         }
-        match replace_one(mut disk, root, parts.view_of(), entry, temp_prefix, mode) {
-            .Published { .. } => ()
-            .Stale | .NotAFile | .Unpublished | .PostPublishFailed { .. }
-                | .PostRemoveFailed { .. } | .FailedUncertain => {
-                lost.push(entry.path.clone())
+        let restored = match check_plan_path(entry.path, entry.target, entry.op) {
+            .Ok(parts) => match replace_one(mut disk, root, parts.view_of(), entry, temp_prefix, mode) {
+                .Published { .. } | .RenameUncertain { state: .Ours, .. } => true
+                .Stale | .GuardStale | .NotAFile | .Unpublished | .PostPublishFailed { .. }
+                    | .PostRemoveFailed { .. } | .FailedUncertain | .RenameUncertain { .. } => false
             }
-            .RenameUncertain { state, .. } => {
-                if !(state is .Ours) { lost.push(entry.path.clone()) }
-            }
+            .Err(_) => false
+        }
+        if !restored {
+            if entry.op is .Create { keep_outputs = true }
+            lost.push(entry.path.clone())
         }
     }
     lost
@@ -1127,6 +1203,25 @@ priv fn reconcile_failed_uncertain(
     }
 }
 
+priv fn verify_published_outputs(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    changes: [FileEditPlan],
+    outputs: [OutputGuard],
+    mode: EditIoMode,
+) -> Option<CommitAbort> needs { std.os.Libc, std.sys.Fs } {
+    for g in outputs {
+        let out = changes[g.index]
+        match read_snapshot_parts(mut disk, root, g.path, g.parts.view_of(), mode, .Some(out.next.len())) {
+            .Ready { snap } if snapshot_matches(snap, out.next, g.snap_id) => ()
+            .Ready | .TooBig | .PathDenied | .Unreadable => {
+                return .Some(.Stale { path: g.path.clone() })
+            }
+        }
+    }
+    .None
+}
+
 priv fn abort_with_rollback(
     mut disk: blood.drive_core.Disk,
     root: str,
@@ -1134,8 +1229,9 @@ priv fn abort_with_rollback(
     temp_prefix: str,
     move abort: CommitAbort,
     unverified: Option<str>,
+    preserve: RollbackPreserve = .Normal,
 ) -> CommitOutcome needs { std.os.Libc, std.sys.Fs, FileReplaceHook, CheckoutStageHook } {
-    let unrestored = rollback_files_hooked(mut disk, root, undo, temp_prefix)
+    let unrestored = rollback_files_hooked(mut disk, root, undo, temp_prefix, preserve)
     if unverified is .Some(p) { unrestored.push(p.clone()) }
     .Aborted { abort: move abort, unrestored }
 }
@@ -1181,13 +1277,25 @@ priv fn commit_file_edits_staged(
             unrestored: [],
         }
     }
+    let has_remove = false
     for i in 0..changes.len() {
-        if preflight_entry(root, parsed[i].view_of(), changes[i], mode) is .Some(abort) {
+        let entry = changes[i]
+        if entry.op is .Remove { has_remove = true }
+        if entry.requires_output is .Some(gi)
+            && (!(entry.op is .Remove) || gi >= i || !(changes[gi].op is .Create | .Replace))
+        {
+            return .Aborted { abort: .WriteFailed { path: entry.path.clone() }, unrestored: [] }
+        }
+        if preflight_entry(root, parsed[i].view_of(), entry, mode) is .Some(abort) {
             return .Aborted { abort, unrestored: [] }
         }
     }
     let undo: Vec<FileEditPlan> = []
     let names: Vec<str> = []
+    let outputs: Vec<OutputGuard> = []
+    let output_slot: Map<u64, u64> = Map.new()
+    let removed_any = false
+    let checked_before_rmdir = false
     for i in 0..changes.len() {
         let entry = changes[i]
         let parts = parsed[i].view_of()
@@ -1195,7 +1303,19 @@ priv fn commit_file_edits_staged(
             // Still verify the snapshot before later batch entries (such as fragment removals) run,
             // without touching inode or mode.
             match read_snapshot_parts(mut disk, root, entry.path, parts, mode, .Some(entry.base.len())) {
-                .Ready { snap } if snapshot_matches(snap, entry.base, entry.identity) => continue
+                .Ready { snap } if snapshot_matches(snap, entry.base, entry.identity) => {
+                    if has_remove {
+                        let .Some(g) = capture_output_guard(root, i, entry.path, parts, entry.next.len(), snap.identity, mode) else {
+                            return abort_with_rollback(
+                                mut disk, root, undo.view_of(), temp_prefix,
+                                .Stale { path: entry.path.clone() }, .None,
+                            )
+                        }
+                        output_slot.insert(i, outputs.len())
+                        outputs.push(move g)
+                    }
+                    continue
+                }
                 .Ready | .TooBig => return abort_with_rollback(
                     mut disk, root, undo.view_of(), temp_prefix,
                     .Stale { path: entry.path.clone() }, .None,
@@ -1206,10 +1326,41 @@ priv fn commit_file_edits_staged(
                 )
             }
         }
-        match replace_one(mut disk, root, parts, entry, temp_prefix, mode) {
+        // Full-byte + identity check of earlier outputs at most 3 times per batch (before the first
+        // `.Remove`, before the first `.RemoveEmptyDir` after a `.Remove`, and after the loop) so
+        // large batches stay linear while still catching same-length, same-tick in-place edits.
+        let check_now = outputs.len() > 0
+            && ((entry.op is .Remove && !removed_any)
+                || (entry.op is .RemoveEmptyDir && removed_any && !checked_before_rmdir))
+        if check_now {
+            if entry.op is .RemoveEmptyDir { checked_before_rmdir = true }
+            if verify_published_outputs(mut disk, root, changes, outputs.view_of(), mode) is .Some(abort) {
+                return abort_with_rollback(mut disk, root, undo.view_of(), temp_prefix, move abort, .None)
+            }
+        }
+        let guard: Option<OutputGuard> = match entry.requires_output {
+            .Some(gi) => match output_slot.get_cloned(gi) {
+                .Some(si) => .Some(outputs[si].clone())
+                .None => .None
+            }
+            .None => .None
+        }
+        match replace_one(mut disk, root, parts, entry, temp_prefix, mode, guard) {
             .Published { id, mode: pub_mode } => {
                 undo.push(inverse_plan(entry, id, pub_mode))
                 names.push(entry.path.clone())
+                if entry.op is .Remove {
+                    removed_any = true
+                } else if has_remove && entry.op is .Create | .Replace {
+                    let .Some(g) = capture_output_guard(root, i, entry.path, parts, entry.next.len(), id, mode) else {
+                        return abort_with_rollback(
+                            mut disk, root, undo.view_of(), temp_prefix,
+                            .Stale { path: entry.path.clone() }, .None,
+                        )
+                    }
+                    output_slot.insert(i, outputs.len())
+                    outputs.push(move g)
+                }
             }
             .NotAFile => return abort_with_rollback(
                 mut disk, root, undo.view_of(), temp_prefix,
@@ -1219,6 +1370,16 @@ priv fn commit_file_edits_staged(
                 mut disk, root, undo.view_of(), temp_prefix,
                 .Stale { path: entry.path.clone() }, .None,
             )
+            .GuardStale => {
+                let stale_path = match entry.requires_output {
+                    .Some(gi) => changes[gi].path.clone()
+                    .None => entry.path.clone()
+                }
+                return abort_with_rollback(
+                    mut disk, root, undo.view_of(), temp_prefix,
+                    .Stale { path: stale_path }, .None,
+                )
+            }
             .Unpublished => return abort_with_rollback(
                 mut disk, root, undo.view_of(), temp_prefix,
                 .WriteFailed { path: entry.path.clone() }, .None,
@@ -1257,20 +1418,35 @@ priv fn commit_file_edits_staged(
                 } else {
                     .Some(entry.path.clone())
                 }
+                let preserve: RollbackPreserve = if entry.op is .Remove && unverified is .Some {
+                    .KeepOutputs
+                } else {
+                    .Normal
+                }
                 return abort_with_rollback(
                     mut disk, root, undo.view_of(), temp_prefix,
-                    .WriteFailed { path: entry.path.clone() }, unverified,
+                    .WriteFailed { path: entry.path.clone() }, unverified, preserve,
                 )
             }
             .FailedUncertain => {
                 let unverified = reconcile_failed_uncertain(
                     mut disk, root, parts, entry, mode, mut undo,
                 )
+                let preserve: RollbackPreserve = if entry.op is .Remove && unverified is .Some {
+                    .KeepOutputs
+                } else {
+                    .Normal
+                }
                 return abort_with_rollback(
                     mut disk, root, undo.view_of(), temp_prefix,
-                    .WriteFailed { path: entry.path.clone() }, unverified,
+                    .WriteFailed { path: entry.path.clone() }, unverified, preserve,
                 )
             }
+        }
+    }
+    if removed_any && outputs.len() > 0 {
+        if verify_published_outputs(mut disk, root, changes, outputs.view_of(), mode) is .Some(abort) {
+            return abort_with_rollback(mut disk, root, undo.view_of(), temp_prefix, move abort, .None)
         }
     }
     .Applied { committed: names }
