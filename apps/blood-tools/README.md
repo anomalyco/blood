@@ -1,8 +1,8 @@
 # blood-tools
 
-Adoption switcher for the Blood CLI suite (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk`). Installs native
-pure-Blood `PATH` shims or interactive shell aliases so everyday Unix commands (`rg`, `fd`, `du`,
-`jq`, `awk`) route to their Blood replacements with automatic fallback (`0` `unsafe`).
+Adoption switcher for the Blood CLI suite (14 commands across 12 pure-Blood binaries). Installs
+native pure-Blood `PATH` shims or interactive shell aliases so everyday Unix commands route to their
+Blood replacements with automatic fallback (`0` `unsafe`).
 
 ## Why `PATH` shims work for coding agents
 
@@ -13,7 +13,8 @@ through `PATH`.
 `blood-tools shim` installs native pure-Blood multicall shims into `~/.blood/shims` (no `/bin/sh`
 wrapper scripts, no `mktemp`/`dd`/`cat` helpers). When invoked under a standard tool name via
 `argv[0]`, `blood-tools` dispatches directly into its native shim runtime. Once `~/.blood/shims`
-sits first on `PATH`, every agent tool call (`rg`, `fd`, and optionally `du`, `jq`, and `awk`) uses
+sits first on `PATH`, every agent tool call (the 7 `ready` tools by default, and optionally the 7
+`preview` tools) uses
 the Blood drop-in automatically with zero system-prompt instructions.
 
 ## Quick start
@@ -21,7 +22,8 @@ the Blood drop-in automatically with zero system-prompt instructions.
 Install the suite with Homebrew (`brew install anomalyco/tap/blood-tools`, which pulls in every
 tool), the AUR (`yay -S blood-tools-bin` plus the tools' `-bin` packages), or an archive from
 [Anomaly Releases](https://anoma.ly/release/blood-tools/cli/stable.json), then install the default
-drop-in shims (`rg`, `fd`) and configure your shell startup files in one step:
+drop-in shims (`rg`, `fd`, `jq`, `sort`, `wc`, `bat`, `hyperfine`) and configure your shell startup
+files in one step:
 
 ```sh
 blood-tools setup
@@ -35,7 +37,7 @@ blood-tools shim
 export PATH="$HOME/.blood/shims:$PATH"
 ```
 
-To include preview tools (`du`, `jq`, and `awk`) as well:
+To include preview tools (`du`, `dust`, `dua`, `awk`, `diff`, `sed`, and `sd`) as well:
 
 ```sh
 blood-tools setup --all
@@ -47,18 +49,31 @@ blood-tools setup --all
 |---|---|---|---|
 | `rg` | `bgrep` | `ready` | yes |
 | `fd` | `bfd` | `ready` | yes |
+| `jq` | `bjq` | `ready` | yes |
+| `sort` | `bsort` | `ready` | yes |
+| `wc` | `bwc` | `ready` | yes |
+| `bat` | `bbat` | `ready` | yes |
+| `hyperfine` | `bbench` | `ready` | yes |
 | `du` | `bdu` | `preview` | `--all` or explicit name |
-| `jq` | `bjq` | `preview` | `--all` or explicit name |
+| `dust` | `bdu` | `preview` | `--all` or explicit name |
+| `dua` | `bdu` | `preview` | `--all` or explicit name |
 | `awk` | `bawk` | `preview` | `--all` or explicit name |
+| `diff` | `bdiff` | `preview` | `--all` or explicit name |
+| `sed` | `bsed` | `preview` | `--all` or explicit name |
+| `sd` | `blood-sd` | `preview` | `--all` or explicit name |
 
-**`du` opt-in caveat:** `du` is a `preview` tool and stays opt-in (`--all` or explicit `du`) because
-`bdu` output formatting and flags are not yet a strict drop-in for every script expecting POSIX or
-GNU `du`. If you previously shimmed `du` and want to revert it to the system `du` when upgrading,
-run:
+**Preview tools:** `du`, `dust`, `dua`, `awk` (POSIX-only), `diff`, `sed`, and `sd` are `preview`
+and stay opt-in (`--all` or explicit command name). In particular, `bdu` output formatting and flags
+are not yet a strict drop-in for every script expecting POSIX or GNU `du`. If you previously shimmed
+`du` and want to revert it to the system `du` when upgrading, run:
 
 ```sh
 blood-tools unshim du
 ```
+
+**Ambiguous `bdu` name:** Because `bdu` backs three commands (`du`, `dust`, and `dua`), passing
+`bdu` to `shim`, `setup`, `unshim`, or `init --only` is refused as ambiguous with exit `2`. Name
+`du`, `dust`, or `dua` explicitly (for example, `blood-tools shim du dust`).
 
 ## Commands
 
@@ -104,9 +119,11 @@ files so both interactive terminals and non-interactive subprocesses pick up `DI
 Installs native pure-Blood multicall shims into `DIR` (default: `$BLOOD_SHIM_DIR`, else
 `$HOME/.blood/shims`).
 
-- With no tool arguments and no `--all`, installs the `ready` set (`rg`, `fd`).
-- Pass tool names (either standard names like `rg jq` or Blood names like `bgrep bjq`) to install a
-  specific subset, or `--all` for all five tools.
+- With no tool arguments and no `--all`, installs the 7-tool `ready` set (`rg`, `fd`, `jq`, `sort`,
+  `wc`, `bat`, `hyperfine`).
+- Pass tool names (either standard names like `rg jq` or unique Blood names like `bgrep bjq`) to
+  install a specific subset, or `--all` for all 14 tools. Passing `bdu` is refused as ambiguous;
+  name `du`, `dust`, or `dua` explicitly.
 - **POSIX:** each shim is a symlink `DIR/<tool>` pointing to `blood-tools`. When invoked through a
   symlinked installation (such as `/opt/homebrew/bin/blood-tools`) whose resolved `FileId` matches
   the running binary, `blood-tools` records that non-dereferenced path so shims survive upgrades.
@@ -173,10 +190,21 @@ when you want automatic fallback and coverage for coding agents and subprocesses
   stdout output or stdin consumption keep the Blood tool's output, stderr, and exit code without
   replaying. (A process wrapper cannot observe arbitrary filesystem side effects such as `awk`
   output redirections.)
+- **Pre-exec flag fallback (`reason=flag`):** Before checking TTY or stdin replayability (so TTY
+  output and piped stdin are preserved), shims with fallback enabled inspect UTF-8 arguments up to
+  `--` and exec the upstream binary directly, logging `reason=flag`, for:
+  - `diff`: `-x`/`--exclude`, `-X`/`--exclude-from`, `-I`/`--ignore-matching-lines`,
+    `-S`/`--starting-file`, and `-p`/`--show-c-function` (including bundled short flags, while
+    skipping values of `-U`/`--unified`, `-C`/`--context`, `-W`/`--width`, `-L`/`--label`, and
+    `-o`/`--output`).
+  - `sed` on macOS: bare `-i` without an attached suffix (such as `sed -i ''`, `sed -i .bak`,
+    `-Ei`, or `-ni`), because BSD `sed` takes a separate suffix argument while `bsed` uses attached
+    `-i[SUFFIX]`. Attached suffixes such as `-i.bak` and values after `-e`/`--expression`,
+    `-f`/`--file`, and `-l`/`--line-length` stay on `bsed`.
 - **TTY direct-exec:** When `is_tty(0)` or `is_tty(1)` is true, the shim skips exit-2/3 guarded
   fallback and `exec`s the Blood binary directly to preserve `isatty(1)` (color, paging,
-  interactive prompts) and never replay interactive input. Missing-binary fallback still runs
-  before the direct `exec`. Non-seekable stdin (pipes, FIFOs, sockets),
+  interactive prompts) and never replay interactive input. Missing-binary fallback and pre-exec
+  flag fallback still run before the direct `exec`. Non-seekable stdin (pipes, FIFOs, sockets),
   `--no-fallback`, and non-UTF-8 arguments also take the direct path (non-UTF-8 arguments are
   passed verbatim as raw bytes).
 - **`jq` also falls back on pre-I/O exit 3:** `bjq` answers a missing builtin or a filter it cannot
