@@ -73,7 +73,8 @@ is still used is `live_view`. **Assigning `r.n` changes your local copy and leav
 `v`. The first argument must be a local, a `mut` parameter or a field of one. An element such as `xs[0]`,
 or a `mut` argument in a later position, is locked from the start, so later arguments can't change it.
 
-Passing the same place twice, once as `mut`, is `call_aliases` or `aliased_call_arguments`.
+Passing the same place twice, once as `mut`, is `call_aliases`, `aliased_call_arguments` or
+`live_view`.
 ([`r7`](examples/ownership-spec/r7.blood))
 
 ### 8. A `mut` place can be empty for a while
