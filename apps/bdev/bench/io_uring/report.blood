@@ -1,0 +1,379 @@
+/// `/proc` parsers, backend classification, strict `probe`/`load` JSON parsing,
+/// schema 1 report aggregation, and summary table formatting for `blood-dev bench-io-uring`.
+namespace bdev
+
+@derive(Copy, std.Eq, std.Show)
+priv struct IuProcInfo {
+    priv fd_inspected: bool, priv server_alive: bool,
+    priv uring_fds: u64, priv epoll_fds: u64, priv rss_kib: u64,
+}
+
+@derive(std.Eq, std.Show)
+priv struct IuBackendClass { priv verified: bool, priv actual: str }
+
+priv fn iu_classify_backend(info: IuProcInfo, shards: u64) -> IuBackendClass {
+    let total: u64 = info.uring_fds + info.epoll_fds
+    if info.fd_inspected && total >= shards {
+        let actual: str = if info.uring_fds >= shards && info.epoll_fds == 0 { "io_uring" }
+            else if info.uring_fds == 0 { "poll" } else { "mixed" }
+        IuBackendClass { verified: true, actual }
+    } else if info.fd_inspected && total > 0 {
+        IuBackendClass { verified: false, actual: "partial" }
+    } else {
+        IuBackendClass { verified: false, actual: "unknown" }
+    }
+}
+
+/// Scans raw `/proc/<pid>/status` bytes so a truncated non-UTF-8 `Name:` line never hides `State:`/`VmHWM:`.
+priv fn iu_parse_proc_field(status: [u8], prefix: [u8]) -> str {
+    let (i, n, pn): (u64, u64, u64) = (0, status.len, prefix.len)
+    while i < n {
+        let end: u64 = i
+        while end < n && status[end] != '\n' { end += 1 }
+        if end - i >= pn && status[i..(i + pn)] == prefix {
+            let k: u64 = i + pn
+            while k < end && (status[k] == ' ' || status[k] == '\t') { k += 1 }
+            let te: u64 = k
+            while te < end && status[te] > 32u8 && status[te] < 127u8 { te += 1 }
+            return (try std.bytes.to_str(status[k..te])).ok() ?? ""
+        }
+        i = end + 1
+    }
+    ""
+}
+
+priv fn iu_is_dead_state(state: str) -> bool {
+    state.is_empty() || state.byte(0) == 'Z' || state.byte(0) == 'X' || state.byte(0) == 'x'
+}
+
+priv fn iu_parse_proc_vmhwm(status: [u8]) -> u64 {
+    ci_parse_u64(iu_parse_proc_field(status, b"VmHWM:")).ok() ?? 0
+}
+
+/// Parses the soft limit from `/proc/self/limits`'s `Max open files` row, or `.None` if unlimited/absent.
+priv fn iu_parse_nofile_soft(limits: str) -> Option<u64> {
+    let prefix: str = "Max open files"
+    for line in bench_lines(limits) {
+        if !line.starts_with(prefix) { continue }
+        let parts: Vec<str> = std.text.split_whitespace(line[prefix.len()..line.len()])
+        let .Some(tok) = parts.get_cloned(0u64) else { return .None }
+        return if tok == "unlimited" { .None } else { ci_parse_u64(tok).ok() }
+    }
+    .None
+}
+
+priv fn iu_parse_ready_port(text: str) -> Option<u16> {
+    let prefix: str = "READY port="
+    for line in bench_lines(text) {
+        if !line.starts_with(prefix) { continue }
+        let .Ok(p) = ci_parse_u64(line[prefix.len()..line.len()]) else { return .None }
+        return if p >= 1 && p <= 65535 { .Some(p.to_u16()) } else { .None }
+    }
+    .None
+}
+
+/// Parses a single JSON object and rejects duplicate top-level keys fail-closed.
+priv fn iu_parse_unique_object(text: str) -> Option<std.json.Value> {
+    if text.is_empty() { return .None }
+    let .Ok(v) = (try std.json.Value.parse(text)) else { return .None }
+    let .Object { keys, .. } = v else { return .None }
+    if jkeys(v).len() != keys.len() { return .None }
+    .Some(v)
+}
+
+priv fn iu_parse_probe_json(text: str) -> Option<bool> {
+    let .Some(v) = iu_parse_unique_object(text) else { return .None }
+    jget(v, "uring_available").as_bool()
+}
+
+priv struct IuExpectedLoad {
+    priv workload: str, priv conns: u64, priv threads: u64,
+    priv streams: u64, priv warmup: u64, priv requests: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct IuTrial {
+    priv workload: str, priv conns: u64, priv threads: u64, priv streams: u64,
+    priv warmup: u64, priv requests: u64, priv completed: u64, priv errors: u64,
+    priv elapsed_ns: f64, priv rps: f64, priv p50_us: f64, priv p95_us: f64,
+    priv p99_us: f64, priv min_us: f64, priv max_us: f64,
+    priv digest: str, priv expected_digest: str, priv outcome: str,
+    priv parity_ok: bool, priv error: Option<str>,
+    priv round: u64, priv client_rc: u64, priv requested_backend: str, priv actual_backend: str,
+    priv server_alive: bool, priv fd_inspected: bool, priv backend_verified: bool,
+    priv uring_fds: u64, priv epoll_fds: u64, priv peak_rss_mib: f64,
+}
+
+priv fn iu_jf64(v: std.json.Value, key: str) -> Option<f64> {
+    let .Some(x) = jget(v, key).as_f64() else { return .None }
+    if std.f64.is_finite(x) && x >= 0.0 { .Some(if x == 0.0 { 0.0 } else { x }) } else { .None }
+}
+
+/// Strictly validates a single-object `io-uring-bench load` JSON report against `exp`
+/// (rejecting duplicate keys) and returns an `IuTrial` with zeroed server metadata.
+priv fn iu_parse_load_report(text: str, exp: IuExpectedLoad) -> Option<IuTrial> {
+    let .Some(v) = iu_parse_unique_object(text) else { return .None }
+    if !jstr_is(jget(v, "workload"), exp.workload)
+        || jget(v, "conns").as_u64() != .Some(exp.conns)
+        || jget(v, "threads").as_u64() != .Some(exp.threads)
+        || jget(v, "streams").as_u64() != .Some(exp.streams)
+        || jget(v, "warmup").as_u64() != .Some(exp.warmup)
+        || jget(v, "requests").as_u64() != .Some(exp.requests) { return .None }
+    let .Some(outcome) = jstr(jget(v, "outcome")) else { return .None }
+    if outcome != "ok" && outcome != "error" && outcome != "parity_failed" { return .None }
+    let (.Some(errors), .Some(completed)) = (jget(v, "errors").as_u64(), jget(v, "completed").as_u64())
+        else { return .None }
+    if completed > exp.requests { return .None }
+    let .Some(parity_ok) = jget(v, "parity_ok").as_bool() else { return .None }
+    let (.Some(digest), .Some(expected_digest)) = (jstr(jget(v, "digest")), jstr(jget(v, "expected_digest")))
+        else { return .None }
+    if !ci_is_lower_hex_len(digest, 16u64) || !ci_is_lower_hex_len(expected_digest, 16u64) { return .None }
+    let (.Some(elapsed_ns), .Some(rps)) = (iu_jf64(v, "elapsed_ns"), iu_jf64(v, "rps")) else { return .None }
+    let (.Some(p50_us), .Some(p95_us), .Some(p99_us)) =
+        (iu_jf64(v, "p50_us"), iu_jf64(v, "p95_us"), iu_jf64(v, "p99_us")) else { return .None }
+    let (.Some(min_us), .Some(max_us)) = (iu_jf64(v, "min_us"), iu_jf64(v, "max_us")) else { return .None }
+    let error: Option<str> = match jget(v, "error") {
+        .Null => .None,
+        .Str { value } => .Some(value),
+        _ => return .None,
+    }
+    .Some(IuTrial {
+        workload: exp.workload.clone(), conns: exp.conns, threads: exp.threads, streams: exp.streams,
+        warmup: exp.warmup, requests: exp.requests, completed, errors,
+        elapsed_ns, rps, p50_us, p95_us, p99_us, min_us, max_us,
+        digest, expected_digest, outcome, parity_ok, error,
+        round: 0, client_rc: 0, requested_backend: "", actual_backend: "",
+        server_alive: false, fd_inspected: false, backend_verified: false,
+        uring_fds: 0, epoll_fds: 0, peak_rss_mib: 0.0,
+    })
+}
+
+priv fn iu_attach_trial_meta(
+    move t: IuTrial, round: u64, client_rc: u64, backend: IuBackend, info: IuProcInfo, cls: IuBackendClass,
+) -> IuTrial {
+    IuTrial {
+        round, client_rc, requested_backend: backend.name(), actual_backend: cls.actual.clone(),
+        server_alive: info.server_alive, fd_inspected: info.fd_inspected, backend_verified: cls.verified,
+        uring_fds: info.uring_fds, epoll_fds: info.epoll_fds, peak_rss_mib: iu_rss_kib_to_mib(info.rss_kib),
+        ..t
+    }
+}
+
+priv fn io_uring_round_scaled(x: f64, scale: f64) -> f64 {
+    if !std.f64.is_finite(x) || x.abs() >= 4_503_599_627_370_496.0 { return x }
+    let r: f64 = std.f64.round(x * scale) / scale
+    if r == 0.0 { 0.0 } else { r }
+}
+priv fn iu_r2(x: f64) -> f64 { io_uring_round_scaled(x, 100.0) }
+priv fn iu_r2_opt(x: Option<f64>) -> Option<f64> { match x { .Some(v) => .Some(iu_r2(v)), .None => .None } }
+priv fn iu_rss_kib_to_mib(kib: u64) -> f64 { iu_r2(kib.to_f64() / 1024.0) }
+
+priv fn iu_med_opt(mut xs: Vec<f64>) -> Option<f64> {
+    if xs.is_empty() { return .None }
+    std.perf.stats.sort_f64(mut xs)
+    .Some(std.perf.stats.median_sorted(xs))
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct IuSideSummary {
+    priv runs: u64, priv ok_runs: u64, priv actual_backends: Vec<str>,
+    priv uring_fds: Option<f64>, priv epoll_fds: Option<f64>,
+    priv median_rps: Option<f64>, priv min_rps: Option<f64>, priv max_rps: Option<f64>,
+    priv p50_us: Option<f64>, priv p95_us: Option<f64>, priv p99_us: Option<f64>,
+    priv peak_rss_mib: Option<f64>, priv digests: Vec<str>, priv all_parity_ok: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct IuWorkloadSummary {
+    priv workload: str, priv poll: IuSideSummary, priv uring: IuSideSummary,
+    priv backend_verified: bool, priv fallback_to_poll: Option<bool>,
+    priv poll_isolated: bool, priv require_uring: bool,
+    priv ratio_uring_over_poll: Option<f64>, priv parity_ok: Option<bool>,
+    priv digest: Option<str>, priv status: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct IuMachineInfo {
+    priv os: str, priv arch: str, priv kernel: str, priv cpu: str, priv cores: u64,
+    priv load_1m_start: Option<f64>, priv load_1m_end: Option<f64>,
+    priv io_uring_disabled: str, priv uring_available: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct IuRunnerInfo {
+    priv tier: str, priv order: str, priv rounds: u64, priv shards: u64,
+    priv workers: u64, priv client_threads: u64, priv streams: u64,
+    priv server_cpus: Option<str>, priv client_cpus: Option<str>, priv require_uring: Vec<str>,
+}
+
+@derive(Copy, std.Json, std.Eq, std.Show)
+priv struct IuParitySummary { priv comparisons: u64, priv mismatches: u64, priv incomplete: u64, priv ok: bool }
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct IuReport {
+    priv schema: u64, priv suite: str, priv status: str, priv machine: IuMachineInfo,
+    priv runner: IuRunnerInfo, priv parity: IuParitySummary,
+    priv workloads: Vec<IuWorkloadSummary>, priv trials: Vec<IuTrial>,
+}
+
+priv fn iu_is_completed_ok(t: IuTrial) -> bool {
+    t.outcome == "ok" && t.client_rc == 0 && t.errors == 0
+        && t.completed == t.requests && t.parity_ok && t.digest == t.expected_digest
+}
+
+priv fn iu_is_parity_mismatch(t: IuTrial) -> bool {
+    t.outcome == "parity_failed"
+        || (t.outcome != "error" && t.errors == 0 && t.completed == t.requests
+            && (!t.parity_ok || t.digest != t.expected_digest))
+}
+
+priv fn iu_is_poll_clean(t: IuTrial, shards: u64) -> bool {
+    t.backend_verified && t.actual_backend == "poll" && t.uring_fds == 0 && t.epoll_fds >= shards
+}
+
+priv fn iu_is_valid_perf(t: IuTrial, shards: u64, must_uring: bool) -> bool {
+    if !iu_is_completed_ok(t) || !t.backend_verified { return false }
+    if t.requested_backend == "poll" { return iu_is_poll_clean(t, shards) }
+    !must_uring || t.actual_backend == "io_uring"
+}
+
+priv fn iu_summarize_side(rows: [IuTrial], shards: u64, must_uring: bool) -> IuSideSummary {
+    let (backends, digests): (Vec<str>, Vec<str>) = ([], [])
+    let (u_fds, e_fds, rps, rss): (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [], [])
+    let (p50, p95, p99): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+    let (all_ok, ok_runs): (bool, u64) = (!rows.is_empty(), 0)
+    for t in rows {
+        backends.push(t.actual_backend.clone())
+        if !iu_is_completed_ok(t) { all_ok = false }
+        if t.fd_inspected { u_fds.push(t.uring_fds.to_f64()); e_fds.push(t.epoll_fds.to_f64()) }
+        if iu_is_valid_perf(t, shards, must_uring) {
+            ok_runs += 1
+            rps.push(t.rps); p50.push(t.p50_us); p95.push(t.p95_us); p99.push(t.p99_us)
+            rss.push(t.peak_rss_mib); digests.push(t.digest.clone())
+        }
+    }
+    let (min_rps, max_rps, median_rps): (Option<f64>, Option<f64>, Option<f64>) = if rps.is_empty() {
+        (.None, .None, .None)
+    } else {
+        std.perf.stats.sort_f64(mut rps)
+        (.Some(iu_r2(rps[0])), .Some(iu_r2(rps[rps.len() - 1])), .Some(iu_r2(std.perf.stats.median_sorted(rps))))
+    }
+    backends.sort()
+    backends.dedup()
+    digests.sort()
+    digests.dedup()
+    IuSideSummary {
+        runs: rows.len(), ok_runs, actual_backends: backends,
+        uring_fds: iu_med_opt(mut u_fds), epoll_fds: iu_med_opt(mut e_fds), median_rps, min_rps, max_rps,
+        p50_us: iu_r2_opt(iu_med_opt(mut p50)), p95_us: iu_r2_opt(iu_med_opt(mut p95)),
+        p99_us: iu_r2_opt(iu_med_opt(mut p99)), peak_rss_mib: iu_r2_opt(iu_med_opt(mut rss)),
+        digests, all_parity_ok: all_ok,
+    }
+}
+
+priv fn iu_summarize_workload(cfg: IuRunConfig, w: IuWorkload, trials: [IuTrial]) -> IuWorkloadSummary {
+    let wl: str = w.name()
+    let (p, u, ok_d): (Vec<IuTrial>, Vec<IuTrial>, Vec<str>) = ([], [], [])
+    let (any_mm, all_comp_r, all_ver_r, poll_clean_r, any_u_fb): (bool, bool, bool, bool, bool) =
+        (false, true, true, true, false)
+    for t in trials {
+        if t.workload != wl || (t.requested_backend != "poll" && t.requested_backend != "uring") { continue }
+        if iu_is_completed_ok(t) { ok_d.push(t.digest.clone()) } else { all_comp_r = false }
+        if iu_is_parity_mismatch(t) { any_mm = true }
+        if !t.backend_verified { all_ver_r = false }
+        if t.requested_backend == "poll" {
+            if !iu_is_poll_clean(t, cfg.shards) { poll_clean_r = false }
+            p.push(t.clone())
+        } else {
+            if t.actual_backend != "io_uring" { any_u_fb = true }
+            u.push(t.clone())
+        }
+    }
+    let must_uring: bool = cfg.require_uring.contains(w)
+    let (ps, us): (IuSideSummary, IuSideSummary) =
+        (iu_summarize_side(p, cfg.shards, must_uring), iu_summarize_side(u, cfg.shards, must_uring))
+    ok_d.sort()
+    ok_d.dedup()
+    let any_mismatch: bool = any_mm || ok_d.len() > 1
+    let all_present: bool = p.len() == cfg.rounds && u.len() == cfg.rounds
+    let (all_completed, all_verified, poll_clean): (bool, bool, bool) =
+        (all_present && all_comp_r, all_present && all_ver_r, all_present && poll_clean_r)
+    let fallback: Option<bool> = if all_verified { .Some(any_u_fb) } else { .None }
+    let pok: Option<bool> = if any_mismatch { .Some(false) }
+        else if all_completed && all_verified && poll_clean { .Some(true) } else { .None }
+    let ratio: Option<f64> = match (ps.median_rps, us.median_rps) {
+        (.Some(pm), .Some(um)) => if pm > 0.0 && std.f64.is_finite(um / pm) {
+            .Some(io_uring_round_scaled(um / pm, 1000.0))
+        } else { .None },
+        _ => .None,
+    }
+    let digest: Option<str> = if pok == .Some(true) && ok_d.len() == 1 { .Some(ok_d[0].clone()) } else { .None }
+    let status: str = if any_mismatch { "parity_failed" }
+        else if !all_completed || !all_verified || !poll_clean { "error" }
+        else if must_uring && fallback == .Some(true) { "fallback_error" }
+        else if fallback == .Some(true) { "fallback" } else { "ok" }
+    IuWorkloadSummary {
+        workload: wl, poll: ps, uring: us, backend_verified: all_verified,
+        fallback_to_poll: fallback, poll_isolated: poll_clean, require_uring: must_uring,
+        ratio_uring_over_poll: ratio, parity_ok: pok, digest, status,
+    }
+}
+
+priv fn iu_build_report(
+    cfg: IuRunConfig, move machine: IuMachineInfo, move trials: Vec<IuTrial>, hard_fail: bool,
+) -> IuReport {
+    let summary: Vec<IuWorkloadSummary> = Vec.with_capacity(cfg.workloads.len())
+    let (comparisons, mismatches, incomplete): (u64, u64, u64) = (0, 0, 0)
+    let (all_ok, any_pf): (bool, bool) = (!hard_fail, false)
+    for w in cfg.workloads {
+        let ws: IuWorkloadSummary = iu_summarize_workload(cfg, w, trials)
+        match ws.parity_ok {
+            .Some(true) => comparisons += 1,
+            .Some(false) => { comparisons += 1; mismatches += 1 },
+            .None => incomplete += 1,
+        }
+        if ws.status != "ok" && ws.status != "fallback" { all_ok = false }
+        if ws.status == "parity_failed" { any_pf = true }
+        summary.push(ws)
+    }
+    let req_names: Vec<str> = Vec.with_capacity(cfg.require_uring.len())
+    for w in cfg.require_uring { req_names.push(w.name()) }
+    let status: str = if all_ok { "ok" } else if any_pf { "parity_failed" } else { "error" }
+    let parity_ok: bool = mismatches == 0 && incomplete == 0 && !summary.is_empty()
+    IuReport {
+        schema: 1, suite: "io-uring", status, machine,
+        runner: IuRunnerInfo {
+            tier: cfg.tier.name(), order: "abba", rounds: cfg.rounds, shards: cfg.shards,
+            workers: cfg.workers, client_threads: cfg.client_threads, streams: cfg.streams,
+            server_cpus: cfg.server_cpus.clone(), client_cpus: cfg.client_cpus.clone(), require_uring: req_names,
+        },
+        parity: IuParitySummary { comparisons, mismatches, incomplete, ok: parity_ok },
+        workloads: summary, trials,
+    }
+}
+
+priv fn iu_fmt_opt_num(v: Option<f64>) -> str {
+    let .Some(x) = v else { return "n/a" }
+    if !std.f64.is_finite(x) { return "n/a" }
+    if std.f64.floor(x) == x && x >= 0.0 && x < 1.0e15 { "${x.to_u64()}" } else { "$x" }
+}
+
+priv fn iu_format_table(r: IuReport, out_display: str) -> str {
+    let out: str = "workload       status         poll_rps    uring_rps   ratio  "
+    out.push("uring_fds  poll_p99_us  uring_p99_us  parity\n")
+    for w in r.workloads {
+        let ratio: str = match w.ratio_uring_over_poll {
+            .Some(v) => if std.f64.is_finite(v) { "${iu_fmt_opt_num(.Some(v))}x" } else { "n/a" },
+            .None => "n/a",
+        }
+        let par: str = match w.parity_ok { .Some(true) => "ok", .Some(false) => "FAIL", .None => "n/a" }
+        out.push("${br_pad_right(w.workload, 14)} ${br_pad_right(w.status, 14)} ")
+        out.push("${br_pad_right(iu_fmt_opt_num(w.poll.median_rps), 11)} ")
+        out.push("${br_pad_right(iu_fmt_opt_num(w.uring.median_rps), 11)} ")
+        out.push("${br_pad_right(ratio, 6)} ${br_pad_right(iu_fmt_opt_num(w.uring.uring_fds), 10)} ")
+        out.push("${br_pad_right(iu_fmt_opt_num(w.poll.p99_us), 12)} ")
+        out.push("${br_pad_right(iu_fmt_opt_num(w.uring.p99_us), 13)} $par\n")
+    }
+    out.push("report: $out_display\n")
+    out
+}

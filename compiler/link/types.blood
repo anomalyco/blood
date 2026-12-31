@@ -17,22 +17,30 @@ pub enum LayoutState {
 @derive(Copy)
 pub enum PlanRole { Code, Layout }
 
-pub struct PlanNomUse { def: u32, args: Vec<u32> }
+pub struct PlanNomUse { def: u32, args: Vec<u32>, priv row: u32 }
 
-/// A unit plan's nominal ids (`plan_nominal`): `by_hash` heads a chain through `entries`/`next`
-/// per def and type-argument hash, and `zero_arg` holds each non-generic def's interned type.
+/// One completed nominal entry in [[PlanNomCache]], published only after its BIR type is interned.
+@derive(Copy)
+struct PlanNomEntry { def: u32, ty: u32, next: Option<u32> }
+
+/// A unit plan's completed nominal entries (`plan_nominal`): `zero_arg` indexes 0-arg entries with
+/// `row < env.defs.len()` and empty `trees`; `by_hash` heads a chain through `entries` for all
+/// other (generic or short-`env.defs`) entries.
 struct PlanNomCache {
-    by_hash: Map<u64, u32> = Map.new<u64, u32>(), entries: Vec<u32> = [], next: Vec<Option<u32>> = [],
+    by_hash: Map<u64, u32> = Map.new<u64, u32>(), entries: Vec<PlanNomEntry> = [],
     zero_arg: Map<blood.Hash, u32> = Map.new<blood.Hash, u32>(), queued: Set<u32> = Set.new<u32>(),
 }
 
 pub struct PlanTyState {
     refs: Vec<blood.UnitRef> = []
     mod_refs: Vec<compiler.BirRef> = []
-    /// Ref ids by plan_ref_key, so interning a ref compares only inside its own bucket.
-    ref_index: Map<Vec<u32>, Vec<u32>> = Map.new<Vec<u32>, Vec<u32>>()
+    /// Head ref id by `plan_ref_key`, chained through `ref_next` (`std.u32.MAX` terminates).
+    ref_index: Map<u64, u32> = Map.new<u64, u32>()
+    priv ref_next: Vec<u32> = []
     pending: Vec<PlanNomUse> = []
-    laid: Set<u32> = Set.new<u32>()
+    /// Prefix of `pending` (whose `def`s are unique via `nom.queued`) already consumed by
+    /// `plan_lay_out`.
+    priv laid_len: u64 = 0
     has_linear: bool = false
     linear_defs: Set<u32> = Set.new<u32>()
     ty_map: Vec<u32> = []
@@ -68,6 +76,8 @@ pub struct PlanTyState {
 pub struct TypeSubst {
     row: u64 = 0
     prefix: blood.SlotPath = blood.SlotPath { slots: [] }
+    /// Pre-resolved `blood.row_at(env, prefix)` when `prefix` is non-empty and not forwarded.
+    priv prefix_row: Option<u32> = .None
     param_bir: Vec<u32> = []
     param_trees: Vec<blood.TyTree> = []
     priv param_heights: Vec<u32> = []
@@ -87,11 +97,12 @@ priv enum PlanForeignMemo {
     Done { ty: u32, height: u32, alias_height: u32, call_height: u32 }
 }
 
-/// Per-`(row, idx)` memo entry for `TypeMode.Compact` DAG lowering.
+/// Per-`(row, idx)` completed memo entry for `TypeMode.Compact` DAG lowering; active
+/// ancestors are tracked in [[CallbackCache]]'s `active_nodes` stack.
 @derive(Copy)
-priv enum CompactMemo {
-    Visiting
-    Done { ty: u32, height: u32 }
+priv struct CompactMemo {
+    ty: u32
+    height: u32
 }
 
 /// Cached canonical `CallbackResult` identity and return-type subtree height for one forwarding
@@ -106,9 +117,10 @@ priv enum CallbackCache.Entry {
 priv struct CallbackCache {
     priv entries: Map<(u64, u64), CallbackCache.Entry> = Map.new<(u64, u64), CallbackCache.Entry>()
     priv layouts: Vec<NominalLayout> = []
-    /// Active `(row, idx)` nodes on the current traversal stack, shared across callback scratch
-    /// contexts so cycles through forwarding closures report `BadIndex` even at exact depth 64.
-    priv active_nodes: Set<(u64, u64)> = Set.new<(u64, u64)>()
+    /// Active `(row, idx)` nodes on the current LIFO traversal stack (bounded by
+    /// `MAX_TYPE_DEPTH`), shared across callback scratch contexts so cycles through forwarding
+    /// closures report `BadIndex` even at exact depth 64.
+    priv active_nodes: Vec<(u64, u64)> = []
 }
 
 /// Single `TyNode -> BirTypeNode` translator context shared by `types`, `prepare`, `nominal`, and `plan_unit`.
@@ -284,21 +296,38 @@ priv struct CxNamedCtx {
     priv named_ids: view Map<(u64, u64), blood.Hash>
 }
 
+/// Resolve `sig_prefix_path(subst.prefix, slot)` in `env` without allocating the joined path.
+priv fn plan_resolve_prefixed_row(
+    env: blood.Sigs,
+    subst: TypeSubst,
+    slot: blood.SlotPath,
+) -> Option<u32> {
+    if subst.prefix.forwarded || slot.forwarded { return .None }
+    if subst.prefix.slots.len() == 0 { return blood.row_at(env, slot) }
+    let start = match subst.prefix_row {
+        .Some(pr) => pr
+        .None => blood.row_at(env, subst.prefix) ?? return .None
+    }
+    blood.sig_walk(env, start, slot, 0)
+}
+
 priv fn cx_named(ctx: CxNamedCtx, idx: u64, slot: blood.SlotPath, args: Vec<blood.TyId>, mut cx: TypeCx) -> u32 fails { blood.Unsupported, NotFound } {
     match ctx.mode {
         TypeMode.PlanCore => fail link_stop(LinkStop.UnsupportedType)
         .PlanForeign => {
-            let raw_path = if ctx.subst.prefix.slots.len() == 0 && (!ctx.subst.prefix.forwarded || slot.forwarded) {
-                slot
-            } else if slot.slots.len() == 0 && (!slot.forwarded || ctx.subst.prefix.forwarded) {
-                ctx.subst.prefix
-            } else {
-                blood.check.sig_prefix_path(ctx.subst.prefix, slot)
+            let target_row_opt = plan_resolve_prefixed_row(ctx.env, ctx.subst, slot)
+            if args.len() == 0 {
+                let .Some(tr) = target_row_opt else {
+                    if ctx.depth >= MAX_TYPE_DEPTH { fail link_stop(cx.plan.depth_stop) }
+                    fail NotFound {}
+                }
+                plan_note_short_prefixed(mut cx.plan.row_paths, tr, ctx.subst.prefix, slot)
+                return plan_nominal_resolved(mut cx, ctx.env, tr, [], [], ctx.depth)?
             }
-            let target_row_opt = blood.row_at(ctx.env, raw_path)
-            let target_path = match target_row_opt {
-                .Some(tr) if tr.to_u64() < ctx.env.sig_count() => plan_short_path(mut cx.plan.row_paths, tr, raw_path)
-                _ => raw_path
+            if target_row_opt is .Some(tr) {
+                plan_note_short_prefixed(mut cx.plan.row_paths, tr, ctx.subst.prefix, slot)
+                let tsig = ctx.env.sig_view(tr.to_u64())
+                if tsig.node is .Refined { fail link_stop(.GenericInConcrete) }
             }
             // Detach and depth-bound `trees` before descending into `args` so an acyclic deep
             // `A<A<...>>` chain cannot recurse past `MAX_TYPE_DEPTH`. Arguments of a `Named`
@@ -312,12 +341,7 @@ priv fn cx_named(ctx: CxNamedCtx, idx: u64, slot: blood.SlotPath, args: Vec<bloo
             let saved_ch = cx.plan.foreign_call_height
             let saved_ds = cx.plan.depth_stop
             let saved_impure = cx.plan.foreign_impure
-            let target_is_refined = match target_row_opt {
-                .Some(tr) if tr.to_u64() < ctx.env.sig_count() => ctx.env.sig_view(tr.to_u64()).node is .Refined
-                _ => false
-            }
-            if target_is_refined && args.len() != 0 { fail link_stop(.GenericInConcrete) }
-            if args.len() > 0 { cx.plan.depth_stop = .NominalDepth }
+            cx.plan.depth_stop = .NominalDepth
             let trees: Vec<blood.TyTree> = Vec.with_capacity(args.len())
             for x in args {
                 let detached = try {
@@ -375,9 +399,11 @@ priv fn cx_named(ctx: CxNamedCtx, idx: u64, slot: blood.SlotPath, args: Vec<bloo
             cx.plan.foreign_call_height = max_ch
             cx.plan.depth_stop = saved_ds
             // A non-refined nominal interns a pure Struct/Enum BIR reference; argument impurity
-            // does not make the enclosing nominal reference impure.
-            if !target_is_refined { cx.plan.foreign_impure = saved_impure }
-            plan_nominal(mut cx, ctx.env, target_path, ids, trees, ctx.depth)?
+            // does not make the enclosing nominal reference impure (refined targets failed above).
+            cx.plan.foreign_impure = saved_impure
+            if ctx.depth >= MAX_TYPE_DEPTH { fail link_stop(cx.plan.depth_stop) }
+            let .Some(tr) = target_row_opt else { fail NotFound {} }
+            plan_nominal_resolved(mut cx, ctx.env, tr, move ids, move trees, ctx.depth)?
         }
         TypeMode.Compact => match resolve_compact_named(ctx.subst.row, slot, ctx.src, args, idx, ctx.named_ids, ctx.env)? {
             .Refined { at, base } => {
@@ -431,30 +457,24 @@ priv fn cx_translate_inner(mode: TypeMode, env: blood.Sigs, src: blood.Types, id
         }
         if cacheable {
             if cx.cb_cache.active_nodes.contains(memo_key) { fail link_stop(.BadIndex) }
-            match cx.compact_memo.lookup(memo_key) {
-                .Some(.Visiting) => fail link_stop(.BadIndex)
-                .Some(.Done { ty, height }) => {
-                    if depth >= MAX_TYPE_DEPTH || depth + height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
-                    if height + 1 > cx.compact_height { cx.compact_height = height + 1 }
-                    return ty
-                }
-                .None => ()
+            if cx.compact_memo.len() != 0 && cx.compact_memo.lookup(memo_key) is .Some(hit) {
+                if depth >= MAX_TYPE_DEPTH || depth + hit.height >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
+                if hit.height + 1 > cx.compact_height { cx.compact_height = hit.height + 1 }
+                return hit.ty
             }
         }
         if depth >= MAX_TYPE_DEPTH { fail link_stop(depth_stop) }
         let outer_h = cx.compact_height
         cx.compact_height = 0
         if cacheable {
-            cx.compact_memo.insert(memo_key, .Visiting)
-            let _ = cx.cb_cache.active_nodes.insert(memo_key)
+            cx.cb_cache.active_nodes.push(memo_key)
         }
         let ty = try {
             cx_translate_node(mode, env, src, idx, subst, mut cx, depth, collect_cb, named_ids)?
         } catch {
             err => {
                 if cacheable {
-                    let _ = cx.compact_memo.remove(memo_key)
-                    let _ = cx.cb_cache.active_nodes.remove(memo_key)
+                    cx.cb_cache.active_nodes.truncate(cx.cb_cache.active_nodes.len() - 1)
                 }
                 cx.compact_height = outer_h
                 fail err
@@ -462,8 +482,9 @@ priv fn cx_translate_inner(mode: TypeMode, env: blood.Sigs, src: blood.Types, id
         }
         let my_h = cx.compact_height
         if cacheable {
-            let _ = cx.cb_cache.active_nodes.remove(memo_key)
-            cx.compact_memo.insert(memo_key, .Done { ty, height: my_h })
+            cx.cb_cache.active_nodes.truncate(cx.cb_cache.active_nodes.len() - 1)
+            // The next depth-0 Compact call clears compact_memo, so a root entry is never read.
+            if depth > 0 { cx.compact_memo.insert(memo_key, CompactMemo { ty, height: my_h }) }
         }
         cx.compact_height = if my_h + 1 > outer_h { my_h + 1 } else { outer_h }
         return ty
@@ -830,6 +851,7 @@ pub fn intern_node_indexed(n: compiler.BirTypeNode, mut module: Vec<compiler.Bir
 /// width. `lo <= self && self <= hi` is the inclusive `WrappingRange { start: lo, end: hi }`, the
 /// form [[compiler.complement]] reads (`end` is the last valid value). `Option.None` for any other
 /// type, a law that states no span or allows every value, or one that allows nothing.
+/// Keep `refined_range_allows_bir` in sync if another base type can return `Option.Some`.
 pub fn refined_range(env: blood.Sigs, row: u64) -> Option<compiler.WrappingRange> {
     let lo: u64 = 0
     let hi: u64 = std.u64.MAX
@@ -862,6 +884,15 @@ pub fn refined_range(env: blood.Sigs, row: u64) -> Option<compiler.WrappingRange
     } else { Option.None }
 }
 
+/// Whether a translated BIR type can match `refined_range`'s unsigned-integer base arm.
+/// Empty `bir_types` or out-of-bounds `bir_ty` returns `true` so callers without a translated
+/// type (or with an unmapped index) still run the full lookup.
+@inline
+priv fn refined_range_allows_bir(bir_types: [compiler.BirTypeNode], bir_ty: u32) -> bool {
+    let bt = bir_ty.to_u64()
+    bt >= bir_types.len() || bir_types[bt] is .Scalar { scalar: .U8 | .U16 | .U32 | .U64 }
+}
+
 /// The range a field of type `t` holds, `t` read from the pool of concrete sig row `row`: a
 /// refined integer's ([[blood.link.refined_range]]), else `Option.None`.
 pub fn sig_field_range(types: blood.Types, t: blood.TyId, row: u64, env: blood.Sigs) -> Option<compiler.WrappingRange> {
@@ -875,20 +906,19 @@ pub fn sig_field_range(types: blood.Types, t: blood.TyId, row: u64, env: blood.S
 /// [[blood.link.sig_field_range]] for a unit plan's field, whose pool is a generic sig's under
 /// `subst`: a named type resolves under the subst's path prefix, a type parameter through the
 /// detached tree of its argument, so `Option<Ascii>`'s `value` gets `Ascii`'s range.
-pub fn plan_field_range(types: blood.Types, t: blood.TyId, subst: TypeSubst, env: blood.Sigs) -> Option<compiler.WrappingRange> {
+/// When `bir_types` is supplied, `.Named` skips path resolution and `sig_view` whenever `bir_ty`
+/// cannot match `refined_range`; `.Param` stays checked in case a caller passed placeholder
+/// `param_bir` entries alongside `param_trees`.
+pub fn plan_field_range(
+    types: blood.Types, t: blood.TyId, subst: TypeSubst, env: blood.Sigs,
+    bir_types: [compiler.BirTypeNode] = [], bir_ty: u32 = std.u32.MAX,
+) -> Option<compiler.WrappingRange> {
     let i = blood.Ordinal.index(t)
     if i >= types.nodes.len() { return .None }
     let row: u32 = match types.nodes[i] {
         blood.TyNode.Named { slot, args } => {
-            if args.len() != 0 || subst.prefix.forwarded || slot.forwarded { return .None }
-            if subst.prefix.slots.len() == 0 {
-                blood.row_at(env, slot) ?? return .None
-            } else if slot.slots.len() == 0 {
-                blood.row_at(env, subst.prefix) ?? return .None
-            } else {
-                let full = blood.check.sig_prefix_path(subst.prefix, slot)
-                blood.row_at(env, full) ?? return .None
-            }
+            if args.len() != 0 || !refined_range_allows_bir(bir_types, bir_ty) { return .None }
+            plan_resolve_prefixed_row(env, subst, slot) ?? return .None
         }
         blood.TyNode.Param { index } => {
             if index.to_u64() >= subst.param_trees.len() { return .None }
@@ -905,4 +935,20 @@ pub fn plan_field_range(types: blood.Types, t: blood.TyId, subst: TypeSubst, env
         | blood.TyNode.Variant | blood.TyNode.Infer => return .None
     }
     refined_range(env, row.to_u64())
+}
+
+/// Collects per-field wrapping ranges for a completed layout via `plan_field_range`, passing each
+/// field's translated BIR type so non-unsigned `.Named` fields skip path resolution.
+priv fn plan_field_ranges(
+    bir_types: Vec<compiler.BirTypeNode>, pool: blood.Types, fields: Vec<blood.SigField>,
+    bfields: Vec<compiler.BirField>, subst: TypeSubst, env: blood.Sigs,
+) -> Vec<Option<compiler.WrappingRange>> {
+    let n = fields.len()
+    let rs = Vec.filled(n, Option<compiler.WrappingRange>.None)
+    let bview = bir_types.view_of()
+    for fi in 0..n {
+        let r = plan_field_range(pool, fields[fi].ty, subst, env, bview, bfields[fi].ty)
+        if r is .Some(_) { rs[fi] = r }
+    }
+    rs
 }

@@ -14,6 +14,18 @@ pub struct Rule {
     into: Into,
     paths: Vec<str> = [],
     @std.Json(omit_empty: true) only_exprs: Option<Vec<u32>> = .None,
+    /// When `.Some`, keep only hits whose body-relative span matches an entry (applied before
+    /// enclosing-match filtering; `.Some([])` matches nothing, `.None` is unfiltered). Like
+    /// `only_exprs`, spans carry no `DefId`, so pass a single-row `only` slice to `plan`.
+    @std.Json(omit_empty: true) pub only_spans: Option<Vec<Rule.Span>> = .None,
+}
+
+/// Half-open UTF-8 byte range `[from, to)` into an item body (after its synthetic namespace line,
+/// matching `Edit.{lo, hi}`).
+@derive(Copy, std.Json, std.Eq)
+pub struct Rule.Span {
+    pub from: u64
+    pub to: u64
 }
 
 pub enum RewriteWhy {
@@ -51,15 +63,50 @@ pub struct Edit {
     expr: u64
 }
 
+/// Why `plan` skipped a candidate match without emitting an `Edit`.
+@derive(Copy, std.Eq)
+pub enum Plan.SkipKind {
+    /// Open dot call matches a pattern target but lacks one unambiguous routed target.
+    AmbiguousDot
+    /// Call carries explicit or synthesized type arguments while the pattern omitted them.
+    TypeArgs
+    /// Match is inside, equal to, or straddling a `quote` (or a `quote`/hit span is missing).
+    InQuote
+    /// A typed hole captured an expression whose type could not be determined statically.
+    UnknownHoleType
+}
+
+/// One candidate match skipped by a `plan` rewrite safety guard. `expr` is always the first
+/// matched `Def.exprs` index (never a sentinel); `span` is `.None` when unmapped in source.
+pub struct Plan.Skip {
+    pub rule: u64
+    pub id: blood_core.DefId
+    pub symbol: str
+    pub path: str
+    pub span: Option<Rule.Span>
+    pub expr: u64
+    pub kind: Plan.SkipKind
+}
+
 pub struct Plan {
     edits: Vec<Edit> = []
     /// Edits dropped because a `//` or `///` comment in `before` is not preserved in `after`, or
     /// conservatively because a `//`-bearing fragment failed `blood.parse_lex_hole` (disjoint from
-    /// `skipped`, which counts scan-skipped defs from `scan_with`, and `unmapped`).
+    /// `skipped`, which counts whole-definition scan skips, and `unmapped`).
     pub comment_skipped: Vec<Edit> = []
     unmapped: u32 = 0
     candidates: u32 = 0
     skipped: u32 = 0
+    /// Strictly enclosing same-rule matches dropped by `split_kept_matches` in favor of an inner
+    /// match (collected before `loses_comment` filtering, deduplicated per `(rule, id, lo, hi)`
+    /// keeping the first match and excluding exact-span duplicates of a kept match; disjoint from
+    /// `skipped`, `comment_skipped`, and `unmapped`).
+    pub deferred: Vec<Edit> = []
+    /// Candidate matches declined by a `Plan.SkipKind` rewrite safety guard, filtered by
+    /// `Rule.only_exprs` and `Rule.only_spans` (unspanned entries are omitted when `only_spans` is
+    /// set). Disjoint from `edits`, `comment_skipped`, `deferred`, `skipped` (whole-def scan
+    /// skips), and `unmapped`.
+    pub skipped_sites: Vec<Plan.Skip> = []
 }
 
 /// Index the immediate enclosing-expression context and inherited parser gates of every expression
@@ -461,7 +508,7 @@ priv fn is_ident_paste_byte(b: u8) -> bool {
 }
 
 /// The first template hole whose name the hit has no capture for, when fill refuses.
-fn missing_capture(tpl: Template, hit: Hit) -> Option<str> {
+priv fn missing_capture(tpl: Template, hit: Hit) -> Option<str> {
     for s in tpl.slots {
         let .Hole { name, .. } = s.fill else { continue }
         let found = for c in hit.caps { if c.name == name { break true } } else { false }
@@ -477,17 +524,29 @@ fn missing_capture(tpl: Template, hit: Hit) -> Option<str> {
 /// order on ties) ensures each definition's kept spans have strictly increasing `lo` and `hi`
 /// with `prev.hi <= next.lo`, so only the most recently kept span for `item.id` can witness an
 /// enclosure or overlap.
-fn kept_matches(placed: Vec<Edit>) -> Vec<Edit> fails { RewriteFault } {
+priv fn split_kept_matches(placed: Vec<Edit>) -> (Vec<Edit>, Vec<Edit>) fails { RewriteFault } {
     let order: Vec<u64> = [i for i in 0..placed.len()]
     order.sort_by(|a: u64, b: u64| -> Ordering {
         placed[a].hi.cmp(placed[b].hi).then(placed[b].lo.cmp(placed[a].lo))
     })
     let kept: Vec<Edit> = []
+    let deferred: Vec<Edit> = []
     let last: Map<blood_core.DefId, (u64, u64)> = Map.new()
+    // Because `order` is sorted by `(hi asc, lo desc)`, equal `(lo, hi)` entries for a given
+    // `item.id` are contiguous, so tracking only the last deferred span per `DefId` deduplicates.
+    let last_deferred: Map<blood_core.DefId, (u64, u64)> = Map.new()
     for idx in order {
         let item = placed[idx]
         if last.get_cloned(item.id) is .Some((prev_lo, prev_hi)) {
-            if item.lo <= prev_lo && prev_hi <= item.hi { continue }
+            if item.lo <= prev_lo && prev_hi <= item.hi {
+                if (item.lo < prev_lo || prev_hi < item.hi)
+                    && last_deferred.get_cloned(item.id) != .Some((item.lo, item.hi))
+                {
+                    last_deferred.insert(item.id, (item.lo, item.hi))
+                    deferred.push(item.clone())
+                }
+                continue
+            }
             if item.lo < prev_hi && prev_lo < item.hi {
                 fail RewriteFault { why: RewriteWhy.Overlap { symbol: item.symbol.clone() } }
             }
@@ -495,7 +554,7 @@ fn kept_matches(placed: Vec<Edit>) -> Vec<Edit> fails { RewriteFault } {
         last.insert(item.id, (item.lo, item.hi))
         kept.push(item.clone())
     }
-    kept
+    (kept, deferred)
 }
 
 /// Collect every `//` line comment and `///` doc comment in an expression fragment `code`
@@ -574,14 +633,17 @@ priv fn has_unclosed_generic_lt(code: str) -> bool {
 /// Edits of different rules over one definition must be disjoint: an edit inside or across another
 /// rule's would write over bytes that rule already replaced. Each rule's own edits are disjoint
 /// (`kept_matches`), so any overlap here is between two rules, and dry-run and commit both see it.
-fn disjoint_rules(edits: Vec<Edit>) fails { RewriteFault } {
+priv fn disjoint_rules(edits: Vec<PlannedEdit>) fails { RewriteFault } {
+    if edits.len() <= 1u64 { return }
     let order: Vec<u64> = [i for i in 0..edits.len()]
-    order.sort_by(|a: u64, b: u64| -> Ordering { edits[a].lo.cmp(edits[b].lo) })
+    order.sort_by(|a: u64, b: u64| -> Ordering { edits[a].edit.lo.cmp(edits[b].edit.lo) })
     let reach: Map<blood_core.DefId, u64> = Map.new()
     for i in order {
-        let e = edits[i]
+        let e = edits[i].edit
         let held = reach.get_cloned(e.id) ?? 0u64
-        if held > e.lo { fail RewriteFault { why: RewriteWhy.Overlap { symbol: e.symbol.clone() } } }
+        if held > e.lo {
+            fail RewriteFault { why: RewriteWhy.Overlap { symbol: e.symbol.clone() } }
+        }
         reach.insert(e.id, e.hi)
     }
 }
@@ -781,41 +843,34 @@ priv fn guard_adjacent_lparen_edits(
     cur_edits
 }
 
+/// Per-definition rewrite state accumulated across rules in `plan`.
+priv struct DefPlan {
+    priv ctx: DefRewriteCtx
+    priv interp: InterpIndex = InterpIndex {}
+    priv planned: Vec<PlannedEdit> = []
+    priv stmt_sep_los: Set<u64> = Set.new<u64>()
+    priv stmt_sep_los_ready: bool = false
+    priv pat_run_los: Set<u64> = Set.new<u64>()
+    priv direct_hit_spans: Set<(u64, u64)> = Set.new<(u64, u64)>()
+    priv direct_sep_spans: Set<(u64, u64)> = Set.new<(u64, u64)>()
+}
+
 /// Plan every rule over `scope`, refusing an absent source span, a moved byte or a cross-rule
 /// overlap. A rule's own contained matches keep the innermost; edits whose `before` comment
 /// multiset is not preserved in `after` move to `Plan.comment_skipped`, and edits dropped by
-/// generic-angle or interpolation finalization count in `Plan.unmapped`.
+/// generic-angle or interpolation finalization count in `Plan.unmapped`, and candidate matches
+/// skipped by rewrite safety guards are recorded in `Plan.skipped_sites`.
 pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fails { RewriteFault } {
     let plan = Plan {}
-    let ctxs: Vec<DefRewriteCtx> = []
-    let interps: Vec<InterpIndex> = []
-    let ctx_by_row: Map<u64, u64> = Map.new()
-    let edits_by_ci: Vec<Vec<Edit>> = []
-    let planned_by_ci: Vec<Vec<PlannedEdit>> = []
-    let stmt_sep_los_by_ci: Vec<Set<u64>> = []
-    let stmt_sep_los_ready_by_ci: Vec<bool> = []
-    let pat_run_los_by_ci: Vec<Set<u64>> = []
-    let fill_sep_los_by_ci: Vec<Set<u64>> = []
-    let direct_hit_spans_by_ci: Vec<Set<(u64, u64)>> = []
-    let direct_sep_spans_by_ci: Vec<Set<(u64, u64)>> = []
-    let single_row: Option<u64> = match only {
-        .Some(rs) => if rs.len() == 1u64 { Option.Some(rs[0]) } else { Option.None }
-        .None => Option.None
-    }
+    let defs: Vec<DefPlan> = []
+    let def_by_row: Map<u64, u64> = Map.new()
+    let empty_exprs: Vec<std.meta.ExprNode> = []
     for ri in 0..rules.len() {
         let rule = rules[ri]
         let p = try { Pattern.parse_with(rule.pattern, scope.names)? } catch { fault => fail RewriteFault { why: RewriteWhy.Pattern { text: rule.pattern.clone(), why: fault.why } } }
         let Into.Each { to } = rule.into
         let tpl = compile_template(to, p)?
-        let (rows, read, skipped) = if single_row is .Some(srow) {
-            // Keep the `pub fn scan_with` wrapper wired for single-row plans.
-            let (found, read, skipped) = scan_with(scope, p, rule.paths, only, ScanMode.Rewrite, false)
-            let rows: Vec<ScanRow> = []
-            for f in move found { rows.push(ScanRow { found: f, row: srow }) }
-            (rows, read, skipped)
-        } else {
-            scan_with_rows(scope, p, rule.paths, only, ScanMode.Rewrite, false)
-        }
+        let (rows, read, skipped, raw_skips) = scan_with_rows(scope, p, rule.paths, only)
         plan.candidates = plan.candidates + read
         plan.skipped = plan.skipped + skipped
         let only_expr_set: Option<Set<u32>> = match rule.only_exprs {
@@ -826,92 +881,109 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
             }
             .None => Option.None
         }
+        let only_span_set: Option<Set<(u64, u64)>> = match rule.only_spans {
+            .Some(os) => {
+                let s = Set.new<(u64, u64)>()
+                for sp in os { let _ = s.insert((sp.from, sp.to)) }
+                Option.Some(s)
+            }
+            .None => Option.None
+        }
+        for sk in move raw_skips {
+            if only_expr_set is .Some(oes) {
+                if sk.expr > std.u32.MAX.to_u64() || !oes.contains(sk.expr.to_u32()) { continue }
+            }
+            if only_span_set is .Some(oss) {
+                let .Some(sp) = sk.span else { continue }
+                if !oss.contains((sp.from, sp.to)) { continue }
+            }
+            let item = move sk
+            item.rule = ri
+            plan.skipped_sites.push(move item)
+        }
         for sr in rows {
             let f = sr.found
             let row = sr.row
             if f.spans.len() == 0 { fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } } }
+            if f.hits.len() == 0u64 { continue }
             let body: view str = item_body_view(f.source, f.prefix)
             let def_row = Option<u64>.Some(row)
             let eol = def_eol(scope, def_row)
-            if ctx_by_row.get_cloned(row) is .None && f.hits.len() > 0u64 {
-                ctx_by_row.insert(row, ctxs.len())
-                ctxs.push(DefRewriteCtx { id: f.id, body: body.to_owned(), spans: f.spans.clone(), row: def_row })
-                interps.push(InterpIndex {})
-                edits_by_ci.push([])
-                planned_by_ci.push([])
-                stmt_sep_los_by_ci.push(Set.new<u64>())
-                stmt_sep_los_ready_by_ci.push(false)
-                pat_run_los_by_ci.push(Set.new<u64>())
-                fill_sep_los_by_ci.push(Set.new<u64>())
-                direct_hit_spans_by_ci.push(Set.new<(u64, u64)>())
-                direct_sep_spans_by_ci.push(Set.new<(u64, u64)>())
+            let ci = match def_by_row.get_cloned(row) {
+                .Some(idx) => idx
+                .None => {
+                    let idx = defs.len()
+                    def_by_row.insert(row, idx)
+                    let ctx = DefRewriteCtx {
+                        id: f.id,
+                        body: body.to_owned(),
+                        spans: f.spans.clone(),
+                        row: def_row,
+                    }
+                    defs.push(DefPlan { ctx })
+                    idx
+                }
             }
-            let ci: u64 = ctx_by_row.get_cloned(row) ?? 0u64
             let outer_ctxs: Vec<OuterSlot> = if row < scope.defs.len() {
                 let has_single = for h in f.hits { if h.first == h.last { break true } } else { false }
                 if has_single {
                     let built = build_outer_ctx(scope.defs[row].def, f.spans, scope.defs[row].open.view_of(), body)
-                    if ci < stmt_sep_los_ready_by_ci.len() && !stmt_sep_los_ready_by_ci[ci] {
+                    if !defs[ci].stmt_sep_los_ready {
                         for oi in 0..built.len() {
                             if built[oi].gates.allow_stmt_sep {
                                 if span_of(f.spans, oi, oi) is .Some((olo, _)) {
-                                    let _ = stmt_sep_los_by_ci[ci].insert(olo)
+                                    let _ = defs[ci].stmt_sep_los.insert(olo)
                                 }
                             }
                         }
-                        stmt_sep_los_ready_by_ci[ci] = true
+                        defs[ci].stmt_sep_los_ready = true
                     }
                     built
                 } else { [] }
             } else { [] }
-            let empty_exprs: Vec<std.meta.ExprNode> = []
             let row_placed: Vec<Edit> = []
             let row_meta: Map<(u64, u64, u64), EditMeta> = Map.new()
-            let row_allow_sep: Map<(u64, u64, u64), bool> = Map.new()
-            let row_fill_sep: Set<u64> = Set.new<u64>()
             for i in 0..f.hits.len() {
                 let hit = f.hits[i]
                 if only_expr_set is .Some(oes) {
                     if hit.first > std.u32.MAX.to_u64() || !oes.contains(hit.first.to_u32()) { continue }
                 }
-                let .Some((lo, hi)) = span_of(f.spans, hit.first, hit.last) else { fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } } }
+                let .Some((lo, hi)) = span_of(f.spans, hit.first, hit.last) else {
+                    if only_span_set is .Some(_) { continue }
+                    fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } }
+                }
+                if only_span_set is .Some(oss) && !oss.contains((lo, hi)) { continue }
                 let .Some(before) = slice_span(body, lo, hi) else { fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } } }
                 let is_single = hit.first == hit.last
                 let slot = if is_single && hit.first < outer_ctxs.len() { outer_ctxs[hit.first] } else { OuterSlot { ctx: OuterCtx.Free, gates: OuterGates {} } }
                 let is_shorthand = is_single && before.len >= 2u64 && before.byte(0u64) == '$'
-                    && ci < interps.len() && interp_is_shorthand_name(mut interps[ci], body, lo, hi)
-                // Keep the bare `fill` compatibility-preserving wrapper wired via a reachable zero-slot,
-                // single-line, `${`-free template filling the sole hit of the sole rule at a
-                // statement-separator site in a body without braced interpolation.
-                let stmt_refused = false
-                let filled = if tpl.slots.len() == 0u64 && !is_shorthand && rules.len() == 1u64 && f.hits.len() == 1u64
-                    && slot.gates.allow_stmt_sep && !tpl.text.contains("\n") && !tpl.text.contains("\r")
-                    && ci < interps.len() && !interp_has_braced(mut interps[ci], body)
-                    && !tpl.text.contains(r"${") {
-                    fill(body, f.spans, hit, tpl, lo, hi, slot, eol)
-                } else if row < scope.defs.len() {
-                    interps[ci].stmt_head_refused = false
-                    let out = fill_with(body, f.spans, hit, tpl, FillRange { lo: lo, hi: hi, shorthand: is_shorthand }, slot, eol, scope.defs[row].def.exprs, mut interps[ci])
-                    stmt_refused = interps[ci].stmt_head_refused
-                    out
+                    && interp_is_shorthand_name(mut defs[ci].interp, body, lo, hi)
+                let range = FillRange { lo, hi, shorthand: is_shorthand }
+                let filled = if row < scope.defs.len() {
+                    fill_with(
+                        body, f.spans, hit, tpl, range, slot, eol,
+                        scope.defs[row].def.exprs, mut defs[ci].interp,
+                    )
                 } else {
-                    interps[ci].stmt_head_refused = false
-                    let out = fill_with(body, f.spans, hit, tpl, FillRange { lo: lo, hi: hi, shorthand: is_shorthand }, slot, eol, empty_exprs, mut interps[ci])
-                    stmt_refused = interps[ci].stmt_head_refused
-                    out
+                    fill_with(
+                        body, f.spans, hit, tpl, range, slot, eol,
+                        empty_exprs, mut defs[ci].interp,
+                    )
                 }
-                if stmt_refused {
-                    // `fill_with`/`finish_fill` refuse a malformed template slot span, a
-                    // newline-lparen consumer at a non-statement site, or an invalid rendered or
-                    // enclosing braced interpolation; leave source unchanged.
-                    plan.unmapped = plan.unmapped + 1u32
-                    continue
-                }
-                let after = match filled {
-                    .Some(code) => code,
-                    .None => match missing_capture(tpl, hit) {
+                let (after, needs_stmt_sep) = match filled {
+                    .Filled { text, needs_stmt_sep } => (text, needs_stmt_sep)
+                    .Refused => {
+                        // `fill_with`/`finish_fill` refuse a malformed template slot span, a
+                        // newline-lparen consumer at a non-statement site, or an invalid rendered
+                        // or enclosing braced interpolation; leave source unchanged.
+                        plan.unmapped = plan.unmapped + 1u32
+                        continue
+                    }
+                    .Unmapped => match missing_capture(tpl, hit) {
                         .Some(name) => fail RewriteFault { why: RewriteWhy.Unfilled { name } }
-                        .None => fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } }
+                        .None => fail RewriteFault {
+                            why: RewriteWhy.Unmapped { symbol: f.symbol.clone() },
+                        }
                     }
                 }
                 let (allowed, allowed_nl) = if after.contains("<") && after.contains(">") {
@@ -923,160 +995,169 @@ pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fail
                 let meta = EditMeta {
                     single: is_single && !is_shorthand,
                     no_struct: slot.gates.no_struct && !is_shorthand,
+                    allow_stmt_sep: slot.gates.allow_stmt_sep,
+                    needs_stmt_sep,
                     allowed_generics: allowed,
                     allowed_nl_calls: allowed_nl,
                 }
                 let meta_key = (lo, hi, hit.first)
                 if !row_meta.contains(meta_key) {
                     row_meta.insert(meta_key, meta)
-                    row_allow_sep.insert(meta_key, slot.gates.allow_stmt_sep)
-                }
-                if is_single && !is_shorthand && slot.gates.allow_stmt_sep && after.starts_with("; ") {
-                    let _ = row_fill_sep.insert(lo)
                 }
                 row_placed.push(Edit { rule: ri, id: f.id, symbol: f.symbol.clone(), path: f.path.clone(), lo, hi, before, after, expr: hit.first })
             }
-            let kept = kept_matches(row_placed)?
-            if ci < edits_by_ci.len() {
-                for e in move kept {
-                    if loses_comment(e.before, e.after) {
-                        plan.comment_skipped.push(move e)
-                        continue
-                    }
-                    let meta_key = (e.lo, e.hi, e.expr)
-                    let meta = match row_meta.get_cloned(meta_key) {
-                        .Some(m) => m
-                        .None => EditMeta { single: false, no_struct: false, allowed_generics: 0u64, allowed_nl_calls: 0u64 }
-                    }
-                    planned_by_ci[ci].push(PlannedEdit { edit: e.clone(), single: meta.single, allowed_generics: meta.allowed_generics, allowed_nl_calls: meta.allowed_nl_calls, no_struct: meta.no_struct })
-                    if meta.single && ci < direct_hit_spans_by_ci.len() {
-                        let _ = direct_hit_spans_by_ci[ci].insert((e.lo, e.hi))
-                        if row_allow_sep.get_cloned(meta_key) ?? false {
-                            let _ = direct_sep_spans_by_ci[ci].insert((e.lo, e.hi))
-                        }
-                    }
-                    if ci < fill_sep_los_by_ci.len() && row_fill_sep.contains(e.lo) {
-                        let _ = fill_sep_los_by_ci[ci].insert(e.lo)
-                    }
-                    if ci < pat_run_los_by_ci.len() && !meta.single {
-                        let _ = pat_run_los_by_ci[ci].insert(e.lo)
-                    }
-                    edits_by_ci[ci].push(e)
+            let (kept, row_deferred) = split_kept_matches(row_placed)?
+            for de in move row_deferred {
+                if row_meta.get_cloned((de.lo, de.hi, de.expr)) is .Some(m) && m.needs_stmt_sep {
+                    de.after = with_stmt_sep(move de.after, true)
                 }
+                plan.deferred.push(move de)
+            }
+            for e in move kept {
+                let meta = row_meta.get_cloned((e.lo, e.hi, e.expr)) ?? EditMeta {
+                    single: false,
+                    no_struct: false,
+                    allowed_generics: 0u64,
+                    allowed_nl_calls: 0u64,
+                }
+                if loses_comment(e.before, e.after) {
+                    if meta.needs_stmt_sep {
+                        e.after = with_stmt_sep(move e.after, true)
+                    }
+                    plan.comment_skipped.push(move e)
+                    continue
+                }
+                let elo = e.lo
+                let ehi = e.hi
+                if meta.single {
+                    let _ = defs[ci].direct_hit_spans.insert((elo, ehi))
+                    if meta.allow_stmt_sep {
+                        let _ = defs[ci].direct_sep_spans.insert((elo, ehi))
+                    }
+                } else {
+                    let _ = defs[ci].pat_run_los.insert(elo)
+                }
+                defs[ci].planned.push(PlannedEdit {
+                    edit: e,
+                    single: meta.single,
+                    allowed_generics: meta.allowed_generics,
+                    allowed_nl_calls: meta.allowed_nl_calls,
+                    no_struct: meta.no_struct,
+                    needs_stmt_sep: meta.needs_stmt_sep,
+                })
             }
         }
     }
-    for ci in 0..edits_by_ci.len() {
-        disjoint_rules(edits_by_ci[ci])?
+    for dp in defs {
+        disjoint_rules(dp.planned)?
     }
-    let body_has_angle = for c in ctxs {
-        if c.body.contains("<") || c.body.contains(">") { break true }
+    let any_edits = for dp in defs {
+        if dp.planned.len() > 0u64 { break true }
     } else { false }
-    let edit_has_angle = false
-    for ci in 0..planned_by_ci.len() {
-        if edit_has_angle { break }
-        for pe in planned_by_ci[ci] {
-            if pe.edit.after.contains("<") || pe.edit.after.contains(">") { edit_has_angle = true; break }
-        }
-    }
-    let any_edits = for ci in 0..planned_by_ci.len() {
-        if planned_by_ci[ci].len() > 0u64 { break true }
-    } else { false }
-    let needs_generic_pass = any_edits && (body_has_angle || edit_has_angle)
-    let final_edits: Vec<Edit> = if needs_generic_pass && ctxs.len() > 0u64 {
-        let out: Vec<Edit> = []
-        let ci: u64 = 0u64
-        for grp in move planned_by_ci {
-            grp.sort_by(|a: PlannedEdit, b: PlannedEdit| -> Ordering { a.edit.lo.cmp(b.edit.lo) })
-            // `finish_fill` may prefix `"; "` onto single edits before generic finalization would
-            // wrap them as `"(; ...)"`; strip it for the finalizer and restore it by original `lo`.
-            let stripped_sep: Set<u64> = Set.new<u64>()
-            let stripped_los: Vec<u64> = []
-            for k in 0..grp.len() {
-                let slo = grp[k].edit.lo
-                if ci < fill_sep_los_by_ci.len() && fill_sep_los_by_ci[ci].contains(slo) && grp[k].edit.after.starts_with("; ") {
-                    let old_after = grp[k].edit.after
-                    let stripped_after: str = if old_after.len > 2u64 { slice_span(old_after, 2u64, old_after.len) ?? "" } else { "" }
-                    grp[k].edit.after = stripped_after
-                    let _ = stripped_sep.insert(slo)
-                    stripped_los.push(slo)
+    let needs_generic_pass = if !any_edits {
+        false
+    } else {
+        let body_has_angle = for dp in defs {
+            if dp.ctx.body.contains("<") || dp.ctx.body.contains(">") { break true }
+        } else { false }
+        if body_has_angle {
+            true
+        } else {
+            let edit_has_angle = false
+            for dp in defs {
+                if edit_has_angle { break }
+                for pe in dp.planned {
+                    if pe.edit.after.contains("<") || pe.edit.after.contains(">") {
+                        edit_has_angle = true
+                        break
+                    }
                 }
             }
-            let fixed = finalize_def_generic_edits(scope, ctxs[ci], move grp, mut plan.unmapped)
-            let grp_edits: Vec<Edit> = []
-            let grp_counts: Vec<u32> = []
-            let guarded_sep: Set<u64> = Set.new<u64>()
+            edit_has_angle
+        }
+    }
+    let final_edits: Vec<Edit> = []
+    let min_guard_len = if needs_generic_pass { 1u64 } else { 2u64 }
+    for dp in move defs {
+        let DefPlan {
+            ctx,
+            interp,
+            planned: grp,
+            stmt_sep_los,
+            pat_run_los,
+            direct_hit_spans,
+            direct_sep_spans,
+            ..
+        } = dp
+        if grp.len() == 0u64 { continue }
+        grp.sort_by(|a: PlannedEdit, b: PlannedEdit| -> Ordering { a.edit.lo.cmp(b.edit.lo) })
+        let grp_edits = Vec.with_capacity<Edit>(grp.len())
+        let grp_counts = Vec.with_capacity<u32>(grp.len())
+        let guarded_sep: Set<u64> = Set.new<u64>()
+        if needs_generic_pass {
+            let sep_los: Vec<u64> = []
+            for pe in grp {
+                if pe.needs_stmt_sep { sep_los.push(pe.edit.lo) }
+            }
+            let fixed = finalize_def_generic_edits(scope, ctx, move grp, mut plan.unmapped)
             for pe in move fixed {
-                // Fail closed if finalization swallowed a stripped separator strictly inside a
+                // Fail closed if finalization swallowed a deferred separator strictly inside a
                 // wider edit; preserving it there would inject `; ` mid-expression.
-                let swallowed = sorted_has_in_range(stripped_los, pe.edit.lo, pe.edit.hi, false, false)
-                if swallowed {
+                if sorted_has_in_range(sep_los, pe.edit.lo, pe.edit.hi, false, false) {
                     plan.unmapped = plan.unmapped + pe.orig_count
                     continue
                 }
-                if stripped_sep.contains(pe.edit.lo) && !pe.edit.after.starts_with("; ") {
-                    let old_after = pe.edit.after
-                    pe.edit.after = "; $old_after"
+                let PlannedEdit { edit: e, orig_count, .. } = pe
+                if sorted_has_in_range(sep_los, e.lo, e.lo, true, true) {
+                    e.after = with_stmt_sep(move e.after, true)
                 }
-                let direct = ci < direct_hit_spans_by_ci.len() && direct_hit_spans_by_ci[ci].contains((pe.edit.lo, pe.edit.hi))
-                let marked = if direct {
-                    ci < direct_sep_spans_by_ci.len() && direct_sep_spans_by_ci[ci].contains((pe.edit.lo, pe.edit.hi))
+                let marked = if direct_hit_spans.contains((e.lo, e.hi)) {
+                    direct_sep_spans.contains((e.lo, e.hi))
                 } else {
-                    ci < stmt_sep_los_by_ci.len() && stmt_sep_los_by_ci[ci].contains(pe.edit.lo)
-                        && !(ci < pat_run_los_by_ci.len() && pat_run_los_by_ci[ci].contains(pe.edit.lo))
+                    stmt_sep_los.contains(e.lo) && !pat_run_los.contains(e.lo)
                 }
-                if marked { let _ = guarded_sep.insert(pe.edit.lo) }
-                grp_edits.push(pe.edit)
-                grp_counts.push(pe.orig_count)
+                if marked { let _ = guarded_sep.insert(e.lo) }
+                grp_edits.push(e)
+                grp_counts.push(orig_count)
             }
-            let (hole_edits, hole_counts) = if grp_edits.len() > 0u64 && ci < ctxs.len() && ci < interps.len() {
-                validate_hole_edits(ctxs[ci].body, mut interps[ci], move grp_edits, move grp_counts, mut plan.unmapped)
-            } else {
-                (grp_edits, grp_counts)
-            }
-            let guarded = if hole_edits.len() > 0u64 && ci < ctxs.len() {
-                guard_adjacent_lparen_edits(ctxs[ci].body, move hole_edits, move hole_counts, guarded_sep, mut plan.unmapped)
-            } else {
-                hole_edits
-            }
-            for e in move guarded { out.push(e) }
-            ci = ci + 1u64
-        }
-        out
-    } else {
-        let out: Vec<Edit> = []
-        let ci: u64 = 0u64
-        for bucket in move edits_by_ci {
-            let grp = bucket
-            grp.sort_by(|a: Edit, b: Edit| -> Ordering { a.lo.cmp(b.lo) })
-            let guarded_sep: Set<u64> = Set.new<u64>()
-            for gi in 0..grp.len() {
-                let elo = grp[gi].lo
-                if ci < direct_sep_spans_by_ci.len() && direct_sep_spans_by_ci[ci].contains((elo, grp[gi].hi)) {
-                    let _ = guarded_sep.insert(elo)
+        } else {
+            for pe in move grp {
+                let PlannedEdit { edit: e, needs_stmt_sep, .. } = pe
+                if needs_stmt_sep {
+                    e.after = with_stmt_sep(move e.after, true)
                 }
+                if direct_sep_spans.contains((e.lo, e.hi)) {
+                    let _ = guarded_sep.insert(e.lo)
+                }
+                grp_edits.push(e)
+                grp_counts.push(1u32)
             }
-            let orig_counts = Vec.filled(grp.len(), 1u32)
-            let (hole_edits, hole_counts) = if grp.len() > 0u64 && ci < ctxs.len() && ci < interps.len() {
-                validate_hole_edits(ctxs[ci].body, mut interps[ci], move grp, move orig_counts, mut plan.unmapped)
-            } else {
-                (grp, orig_counts)
-            }
-            let guarded = if hole_edits.len() >= 2u64 && ci < ctxs.len() {
-                guard_adjacent_lparen_edits(ctxs[ci].body, move hole_edits, move hole_counts, guarded_sep, mut plan.unmapped)
-            } else {
-                hole_edits
-            }
-            for e in move guarded { out.push(e) }
-            ci = ci + 1u64
         }
-        out
+        let (hole_edits, hole_counts) = if grp_edits.len() > 0u64 {
+            validate_hole_edits(
+                ctx.body, mut interp, move grp_edits, move grp_counts, mut plan.unmapped,
+            )
+        } else {
+            (grp_edits, grp_counts)
+        }
+        let guarded = if hole_edits.len() >= min_guard_len {
+            guard_adjacent_lparen_edits(
+                ctx.body, move hole_edits, move hole_counts, guarded_sep, mut plan.unmapped,
+            )
+        } else {
+            hole_edits
+        }
+        for e in move guarded { final_edits.push(e) }
     }
     final_edits.sort_by(|a: Edit, b: Edit| -> Ordering {
         a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo))
     })
     plan.comment_skipped.sort_by { a: Edit, b: Edit =>
         a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo))
+    }
+    plan.deferred.sort_by { a: Edit, b: Edit =>
+        a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo)).then(a.hi.cmp(b.hi))
+            .then(a.id.hi.cmp(b.id.hi)).then(a.id.lo.cmp(b.id.lo))
     }
     plan.edits = final_edits
     plan

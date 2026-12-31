@@ -11,6 +11,13 @@ priv const SERVER_MAX_QUEUED_BYTES: u64 = 8_388_608;
 priv const SERVER_RECV_MAX_MESSAGES: u64 = 64;
 priv const SERVER_RECV_MIN_BYTES: u64 = 16_777_216;
 priv const SERVER_RECV_MULTIPLIER: u64 = 4
+/// Default per-connection retained request metadata (plus `:path`) byte budget across open calls.
+priv const SERVER_MAX_RETAINED_METADATA_BYTES: u64 = http.H2_MAX_BUFFERED_HEADERS
+
+@inline(always)
+priv fn server_call_metadata_bytes(c: ServerCall) -> u64 {
+    c.request_metadata.wire_bytes.saturating_add(c.path.len())
+}
 
 /// Per-feed decoded-byte queue budget for a call: `max(16 MiB, 4 * max_recv)`.
 priv fn server_recv_max_bytes(max_recv: u64) -> u64 {
@@ -41,7 +48,7 @@ pub struct ServerCall {
     priv request_metadata: Metadata
     priv encoding: Compression
     priv response_encoding: Compression
-    priv peer_accepts_gzip: bool
+    priv accepted_encodings: AcceptedEncodings
     priv deadline: Option<u64>
     priv deframer: Deframer
     priv request_open: bool
@@ -76,7 +83,7 @@ pub fn ServerCall.new(
         request_metadata,
         encoding,
         response_encoding: .Identity,
-        peer_accepts_gzip: false,
+        accepted_encodings: AcceptedEncodings {},
         deadline,
         deframer: Deframer.new(encoding, limits),
         request_open: request is .Open,
@@ -118,32 +125,36 @@ pub fn ServerCall.metadata(c: ServerCall) -> Metadata { c.request_metadata.clone
 @inline(always)
 pub fn ServerCall.encoding(c: ServerCall) -> Compression { c.encoding }
 
-/// Negotiates the response message encoding from the peer's `grpc-accept-encoding`.
-pub fn ServerCall.negotiate_response_encoding(mut c: ServerCall, accepted: AcceptedEncodings) {
-    c.peer_accepts_gzip = accepted is .IdentityOrGzip
+/// Negotiates `preferred` as the response message encoding from the peer's `grpc-accept-encoding`.
+pub fn ServerCall.negotiate_response_encoding(
+    mut c: ServerCall,
+    preferred: Compression,
+    accepted: AcceptedEncodings,
+) {
+    c.accepted_encodings = accepted
     if !c.headers_sent {
-        c.response_encoding = negotiate_accepts(.Gzip, accepted)
+        c.response_encoding = negotiate_accepts(preferred, accepted)
     }
 }
 
 /// Records the peer's advertised `grpc-accept-encoding` without enabling compression.
 priv fn server_call_set_accepted_encodings(mut c: ServerCall, accepted: AcceptedEncodings) {
-    c.peer_accepts_gzip = accepted is .IdentityOrGzip
+    c.accepted_encodings = accepted
 }
 
-/// Whether the peer advertised `gzip` in its request `grpc-accept-encoding` header.
-pub fn ServerCall.peer_accepts_gzip(c: ServerCall) -> bool { c.peer_accepts_gzip }
+/// The peer's advertised response encodings. Identity is always available.
+pub fn ServerCall.accepted_encodings(c: ServerCall) -> AcceptedEncodings { c.accepted_encodings }
 
-/// Opts this call's response stream into `gzip` when initial headers have not yet been sent and
-/// the peer advertised `gzip` support. Returns `true` if gzip response encoding is active.
-pub fn ServerCall.enable_gzip_response(mut c: ServerCall) -> bool {
-    if !c.headers_sent && c.peer_accepts_gzip {
-        c.response_encoding = .Gzip
+/// Before headers, selects an advertised encoding or disables compression with `.Identity`.
+/// Unsupported or late requests keep the selection. Returns whether `encoding` is active.
+pub fn ServerCall.enable_response_encoding(mut c: ServerCall, encoding: Compression) -> bool {
+    if !c.headers_sent && negotiate_accepts(encoding, c.accepted_encodings) == encoding {
+        c.response_encoding = encoding
     }
-    c.response_encoding is .Gzip
+    c.response_encoding == encoding
 }
 
-/// Negotiated response message encoding (identity until the peer allows gzip).
+/// Negotiated response message encoding (identity until the peer allows compression).
 @inline(always)
 pub fn ServerCall.response_encoding(c: ServerCall) -> Compression { c.response_encoding }
 
@@ -400,7 +411,7 @@ pub struct ServerConnection<H: ServerHandler> {
     priv calls: Vec<ServerCall>
     // Stream-id -> index bijection in `calls`; stays empty until `calls.len()` exceeds
     // `CHANNEL_INDEX_MIN`, then stays populated until `calls` drains to 0.
-    priv call_index: Map<u32, u64>
+    priv call_index: std.BTreeMap<u32, u64>
     priv limits: EnvelopeLimits
     priv closed: bool
     priv conn_failed: bool
@@ -411,6 +422,8 @@ pub struct ServerConnection<H: ServerHandler> {
     priv earliest_exact: bool
     priv early_pending: u64
     priv early_ids: Vec<u32>
+    priv retained_metadata_bytes: u64 = 0
+    priv max_retained_metadata_bytes: u64 = SERVER_MAX_RETAINED_METADATA_BYTES
 }
 
 pub fn ServerConnection.new<H: ServerHandler>(move socket: http.H2Socket, move handler: H) -> ServerConnection<H> {
@@ -426,7 +439,7 @@ pub fn ServerConnection.new_with_limits<H: ServerHandler>(
         socket,
         handler,
         calls: [],
-        call_index: Map.new(),
+        call_index: std.BTreeMap.new(),
         limits,
         closed: false,
         conn_failed: false,
@@ -446,9 +459,9 @@ pub fn ServerConnection.is_closed<H: ServerHandler>(c: ServerConnection<H>) -> b
 /// cancelled with `CancelCause.ConnectionClosed` first so handler cleanup hooks run exactly
 /// once on this explicit close path too.
 pub fn ServerConnection.close<H: ServerHandler>(move c: ServerConnection<H>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids } = move c
-    let conn = ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids, retained_metadata_bytes, max_retained_metadata_bytes } = move c
+    let conn = ServerConnection { socket, handler, calls, call_index, limits, closed, conn_failed, active_deadlines, earliest_deadline, earliest_exact, early_pending, early_ids, retained_metadata_bytes, max_retained_metadata_bytes }
     conn.disconnect()
     let ServerConnection { socket, .. } = move conn
     http.H2Socket.close(move socket)
@@ -482,6 +495,7 @@ priv fn ServerConnection.take_call_at<H: ServerHandler>(
         if call.outgoing_closed && call.request_open {
             if c.early_pending > 0 { c.early_pending -= 1 }
         }
+        c.retained_metadata_bytes = c.retained_metadata_bytes.saturating_sub(server_call_metadata_bytes(call))
         .Some(move call)
     } catch {
         NotFound { .. } => .None,
@@ -543,6 +557,7 @@ priv fn ServerConnection.retire_call<H: ServerHandler>(mut c: ServerConnection<H
         } else {
             entry.early_pos = std.u64.MAX
         }
+        c.retained_metadata_bytes = c.retained_metadata_bytes.saturating_add(server_call_metadata_bytes(entry))
         let idx: u64 = c.calls.len()
         c.calls.push(move entry)
         let n: u64 = c.calls.len()
@@ -725,14 +740,17 @@ priv fn server_send_status_block<S: ServerResponseSink + ?Discard>(
     move metadata: Metadata,
     headers_sent: bool,
 ) -> bool {
-    let fallback: Status = Status.from_code(status.code)
     let fields: Vec<http.H2Field> = if headers_sent { response_trailers(status, move metadata) } else { trailers_only_headers(status, move metadata) }
     let sent: bool = try {
         if headers_sent { sink.send_trailers(sid, move fields)? } else { sink.send_headers(sid, move fields, true)? }
         true
     } catch { err => { let _ = server_note_send_error<S>(mut sink, err); false } }
     if sent || sink.is_conn_failed() { return sent }
-    let minimal: Vec<http.H2Field> = if headers_sent { response_trailers(fallback, Metadata.new()) } else { trailers_only_headers(fallback, Metadata.new()) }
+    let minimal = if headers_sent {
+        response_trailers(Status.from_code(status.code), Metadata.new())
+    } else {
+        minimal_trailers_only(status.code)
+    }
     let fallback_sent: bool = try {
         if headers_sent { sink.send_trailers(sid, move minimal)? } else { sink.send_headers(sid, move minimal, true)? }
         true
@@ -761,26 +779,26 @@ priv fn server_send_early_error<S: ServerResponseSink + ?Discard>(mut sink: S, s
     }
 }
 
-/// RFC 1952 minimum gzip member is 10B header + >=2B deflate block + 8B trailer = 20B, so any
-/// payload <= 20B can never shrink under gzip.
-priv const SERVER_GZIP_MIN_BYTES: u64 = 21
+/// RFC 1952's 20-byte minimum gzip member is a conservative framing floor for every codec:
+/// payloads at or below it are sent identity rather than paying for compression.
+priv const SERVER_COMPRESSION_MIN_BYTES: u64 = 21
 
 @inline(always)
 priv fn server_send_uncompressed(encoding: Compression, len: u64) -> bool {
-    encoding is .Identity || len < SERVER_GZIP_MIN_BYTES
+    encoding is .Identity || len < SERVER_COMPRESSION_MIN_BYTES
 }
 
 /// Frames one response payload with the negotiated encoding, bounded by the envelope limits.
-/// A gzip-encoded stream may carry uncompressed frames; when compression expands the payload,
-/// pass through the smaller bounded identity frame.
+/// A compressed stream may carry uncompressed frames; tiny or expanding output uses the smaller
+/// bounded identity frame while the initial headers retain the negotiated encoding.
 priv fn server_frame_response(payload: [u8], encoding: Compression, limits: EnvelopeLimits) -> Vec<u8> fails { Status } {
-    if server_send_uncompressed(encoding, payload.len) { return frame_message(payload, .Identity, limits)? }
-    if payload.len > limits.max_send_message_bytes { fail Status.resource_exhausted("message exceeds send limit") }
-    let zipped: Vec<u8> = std.compress.gzip.compress(payload)
-    if zipped.len() > payload.len {
+    if server_send_uncompressed(encoding, payload.len()) { return frame_message(payload, .Identity, limits)? }
+    if payload.len() > limits.max_send_message_bytes { fail Status.resource_exhausted("message exceeds send limit") }
+    let compressed = compress(encoding, payload)
+    if compressed.len() >= payload.len() {
         return envelope_wire(payload, 0)?
     }
-    envelope_wire(zipped.view_of(), 1)?
+    envelope_wire(compressed.view_of(), 1)?
 }
 
 /// Sends the deferred final trailers for a message framing/send failure, preferring trailing
@@ -1064,7 +1082,17 @@ priv fn ServerConnection.on_headers<H: ServerHandler>(
         },
     }
     let .Some(head) = move parsed else { return }
-    let RequestHead { path, encoding, timeout_ns, accepts_gzip, metadata, .. } = move head
+    let RequestHead { path, encoding, timeout_ns, accepted_encodings, metadata, .. } = move head
+    let meta_bytes: u64 = metadata.wire_bytes.saturating_add(path.len())
+    if meta_bytes > c.max_retained_metadata_bytes.saturating_sub(c.retained_metadata_bytes) {
+        server_send_early_error<ServerConnection<H>>(
+            mut c,
+            stream,
+            Status.resource_exhausted("connection metadata budget exceeded"),
+            request,
+        )
+        return
+    }
     let now: u64 = match timeout_ns {
         .Some(_) => std.sys.Clock.now(),
         .None => 0,
@@ -1082,8 +1110,16 @@ priv fn ServerConnection.on_headers<H: ServerHandler>(
         c.limits,
         request,
     )
-    let accepted: AcceptedEncodings = if accepts_gzip { .IdentityOrGzip } else { .IdentityOnly }
-    call.negotiate_response_encoding(accepted)
+    let preferred = if accepted_encodings.gzip {
+        Compression.Gzip
+    } else if accepted_encodings.deflate {
+        Compression.Deflate
+    } else if accepted_encodings.zstd {
+        Compression.Zstd
+    } else {
+        Compression.Identity
+    }
+    call.negotiate_response_encoding(preferred, accepted_encodings)
     if call.is_deadline_due(now) {
         call.finish(Status.deadline_exceeded("deadline exceeded"))
         c.apply_call_actions(mut call)
@@ -1276,6 +1312,7 @@ priv fn ServerConnection.disconnect<H: ServerHandler>(mut c: ServerConnection<H>
     c.earliest_exact = true
     c.early_pending = 0
     c.early_ids.clear()
+    c.retained_metadata_bytes = 0
     c.mark_closed()
 }
 
@@ -1283,7 +1320,7 @@ priv fn ServerConnection.disconnect<H: ServerHandler>(mut c: ServerConnection<H>
 priv fn ServerConnection.finish_conn_failure<H: ServerHandler>(
     mut c: ServerConnection<H>,
     deadline: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let now: u64 = std.sys.Clock.now()
     let flush_dl: u64 = if deadline <= now { now.saturating_add(1_000_000) } else { deadline }
     match (try c.socket.flush(flush_dl)) {
@@ -1330,7 +1367,7 @@ priv fn server_poll_deadline<H: ServerHandler>(mut c: ServerConnection<H>, wait_
 pub fn ServerConnection.poll<H: ServerHandler>(
     mut c: ServerConnection<H>,
     wait_until: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if c.closed { return }
     let now: u64 = std.sys.Clock.now()
     if c.active_deadlines > 0 {

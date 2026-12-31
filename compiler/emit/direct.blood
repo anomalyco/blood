@@ -13,6 +13,7 @@ pub struct DirectFnUnit {
     unit_refs: Vec<Option<blood.Hash>>
     refs: Vec<Option<blood.link.DefRef>>
     counted: bool
+    pub step_impure: bool
     source: Option<compiler.UnitSource> = Option<compiler.UnitSource>.None
     /// A release move specialization retains the base function's expression and binder indices.
     source_base: Option<blood.link.UnitId> = .None
@@ -20,11 +21,27 @@ pub struct DirectFnUnit {
     uses_frame_cone: bool = true
     elide_heap_deadline: bool = false
     content_digest: blood.Hash = blood.zero_hash()
+    /// When `.Some`, `unit` carries only `hash` and `unit_refs`/`refs` are empty until materialized.
+    pub lazy: Option<blood.query.LazyUnitBody> = .None
+}
+
+priv fn emit_fn_body_len(fu: DirectFnUnit) -> u64 {
+    match fu.lazy {
+        .Some(lb) => lb.handle.body_len.to_u64()
+        .None => fu.unit.body.len()
+    }
+}
+
+priv fn emit_fn_strings_len(fu: DirectFnUnit) -> u64 {
+    match fu.lazy {
+        .Some(lb) => lb.handle.strings_len.to_u64()
+        .None => fu.unit.strings.len()
+    }
 }
 
 /// What the shard emitter works over: the roots and reachable graph a close walked
 /// (`ClosedBundle.graph_nodes`), which prove a unit shard-private, and the object shards
-/// `emit_build_fn_shards` cut it into. A link keeps one for its next patch.
+/// `emit_finish_complete` cut it into. A link keeps one for its next patch.
 @derive(bind.Pack)
 pub struct ShardPlan {
     roots: blood.query.RootSpec
@@ -70,7 +87,7 @@ pub struct DirectEmitInput {
     locate: compiler.LocateMode = compiler.LocateMode.Off
     /// Active sanitizer threaded into each `UnitInput` and folded into shard/receipt/cc keys.
     sanitizer: compiler.Sanitizer = compiler.Sanitizer.None
-    /// Pre-built `ShardDepIndex` from `emit_build_fn_shards` (avoids rebuilding it for release leaves).
+    /// Pre-built `ShardDepIndex` from `emit_finish_prepare` (avoids rebuilding it for release leaves).
     dep_index: Option<ShardDepIndex> = Option.None
     /// Pre-scanned eligible release leaf summaries from `emit_scan_flags` (avoids re-decoding 13k units).
     leaf_cands: Option<Vec<LeafCandSummary>> = Option.None
@@ -91,6 +108,10 @@ pub struct DirectEmitInput {
     /// (preserving `export_is_pure_leaf` and `export_is_trap_free_leaf_opt` for C wrappers).
     /// Empty outside Release LTO or when none exist.
     export_units: Vec<blood.link.UnitId> = []
+    /// Units omitted from `fn_units` by `emit_target_dead_units`, populated in Release builds so
+    /// closed-world `GlobalBufFacts` skips their dead `plan.nodes` edges and treats calls to them
+    /// (which only sit in blocks `prune_target_blocks` removes) as clean.
+    priv target_dead_units: Set<blood.link.UnitId> = Set.new()
     /// Read-only archived `std` units removed from `plan.shards` and `fn_units` by
     /// `apply_std_archive_filter`. Kept out of emitted shards so canonical definitions link from
     /// `libblood_std.a`, while release leaf planning treats them as a distinct foreign bucket
@@ -104,6 +125,10 @@ pub struct DirectEmitInput {
     /// Ephemeral banks (`blood emit-ir`) and `BLOOD_KEEP_STAGE=1` also preserve IR; production
     /// builds clear `.ll` strings immediately so linking does not hold megabytes of IR live.
     keep_ir: bool = false
+    /// Backing reader for any `DirectFnUnit` in `fn_units` whose `lazy` handle is `.Some`.
+    priv body_store: Option<blood.query.CloseBodyStore> = .None
+    /// Lookup tables resolving deferred `LinkUnit.refs` when `body_store` materializes a unit.
+    priv lazy_ref_env: Option<LazyRefEnv> = .None
 }
 
 /// Minimum fresh shard count at which `emit_closed_shards` trims freed wave/table heap pages
@@ -149,20 +174,21 @@ pub struct DirectEmitResult {
     pgo: PgoReport = PgoReport {}
 }
 
-priv const EMIT_SHARD_LOCATE_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.locate.v1")
+priv const EMIT_SHARD_LOCATE_CV: [u32; 8] = std.hash.derive_key_cv_short("blood.shard.locate.v2")
 
-/// Stream-fold `locate` and (for `LocateMode.Profile`) member/leaf `UnitSource` payloads into
-/// `spec_digest` without cloning `spec.members` or `UnitSource` entries.
+/// Stream-fold `locate` and (for `LocateMode.Profile`) member/leaf canonical `UnitSource` digests
+/// into `spec_digest` without cloning `spec.members` or `UnitSource` entries.
 priv fn emit_shard_digest_with_locate_sources(
     spec_digest: blood.Hash,
     spec: ShardSpec,
     locate: compiler.LocateMode,
     fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
     rl: Option<ReleaseLeafPlan>,
-    sources: Map<blood.link.UnitId, compiler.UnitSource>,
-    has_sources: bool,
+    sources: EmitSources,
     mut buf: Vec<u8>,
     mut hasher: std.hash.Blake3,
+    mut src_hasher: UnitSourceHasher,
+    none_digest: blood.Hash,
 ) -> blood.Hash {
     buf.clear()
     hasher.reset()
@@ -173,7 +199,7 @@ priv fn emit_shard_digest_with_locate_sources(
         for m in spec.members {
             if fn_units.get_view(m) is Option.Some { value: fu } {
                 bind.Pack.pack(fu.fname, mut buf.items)
-                emit_pack_unit_source(fu, sources, has_sources, mut buf)
+                emit_pack_unit_source_digest(fu, sources, mut buf, mut src_hasher, none_digest)
                 emit_stream_flush(mut buf, mut hasher)
             }
         }
@@ -183,7 +209,7 @@ priv fn emit_shard_digest_with_locate_sources(
                     if pi.to_u64() < rlp.leaf_pool.len() {
                         let lfu = rlp.leaf_pool[pi.to_u64()]
                         bind.Pack.pack(lfu.fname, mut buf.items)
-                        emit_pack_unit_source(lfu, sources, has_sources, mut buf)
+                        emit_pack_unit_source_digest(lfu, sources, mut buf, mut src_hasher, none_digest)
                         emit_stream_flush(mut buf, mut hasher)
                     }
                 }
@@ -194,12 +220,13 @@ priv fn emit_shard_digest_with_locate_sources(
     blood.hash_from_bytes(hasher.finish())
 }
 
-/// Fold `locate` and member/leaf `UnitSource` payloads into a `FnShard`'s `spec_digest`.
+/// Fold `locate` and member/leaf canonical `UnitSource` digests into a `FnShard`'s `spec_digest`.
 priv fn emit_shard_spec_with_locate(spec: ShardSpec, locate: compiler.LocateMode, fn_units: Map<blood.query.CloseNode, DirectFnUnit>, rl: Option<ReleaseLeafPlan>) -> ShardSpec {
-    let empty = Map.new<blood.link.UnitId, compiler.UnitSource>()
     let buf: Vec<u8> = []
     let hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SHARD_LOCATE_CV)
-    emit_shard_spec_with_digest(spec, emit_shard_digest_with_locate_sources(spec.spec_digest, spec, locate, fn_units, rl, empty, false, mut buf, mut hasher))
+    let src_hasher = UnitSourceHasher.new()
+    let none_digest = blood.unit_source_none_digest()
+    emit_shard_spec_with_digest(spec, emit_shard_digest_with_locate_sources(spec.spec_digest, spec, locate, fn_units, rl, EmitSources.Attached, mut buf, mut hasher, mut src_hasher, none_digest))
 }
 
 /// Fold `sanitizer` into `spec_digest` so sanitized receipts never collide with unsanitized ones
@@ -582,10 +609,11 @@ priv fn emit_receipt_spec_digest(
     sanitizer: compiler.Sanitizer,
     fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
     release_leaves: Option<ReleaseLeafPlan>,
-    sources: Map<blood.link.UnitId, compiler.UnitSource>,
-    has_sources: bool,
+    sources: EmitSources,
     mut buf: Vec<u8>,
     mut loc_hasher: std.hash.Blake3,
+    mut src_hasher: UnitSourceHasher,
+    none_digest: blood.Hash,
 ) -> blood.Hash {
     if spec.kind is ShardKind.GlueShard { .. } { return spec.spec_digest }
     let base_digest = if release_leaves is Option.Some { value: rlp } && spec.kind is ShardKind.FnShard { bucket } {
@@ -594,7 +622,7 @@ priv fn emit_receipt_spec_digest(
         spec.spec_digest
     }
     let loc_digest = if emit_receipt_shard_relocated(spec, locate) {
-        emit_shard_digest_with_locate_sources(base_digest, spec, locate, fn_units, release_leaves, sources, has_sources, mut buf, mut loc_hasher)
+        emit_shard_digest_with_locate_sources(base_digest, spec, locate, fn_units, release_leaves, sources, mut buf, mut loc_hasher, mut src_hasher, none_digest)
     } else {
         base_digest
     }
@@ -608,10 +636,11 @@ priv fn emit_receipt_spec_digest(
 /// Fold all receipt-relevant digests for one `ShardSpec`, cloning `spec.members` once.
 priv fn emit_receipt_spec_one(spec: ShardSpec, locate: compiler.LocateMode, sanitizer: compiler.Sanitizer, fn_units: Map<blood.query.CloseNode, DirectFnUnit>, release_leaves: Option<ReleaseLeafPlan>) -> ShardSpec {
     if spec.kind is ShardKind.GlueShard { .. } { return spec.clone() }
-    let empty = Map.new<blood.link.UnitId, compiler.UnitSource>()
     let buf: Vec<u8> = []
     let loc_hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SHARD_LOCATE_CV)
-    emit_shard_spec_with_digest(spec, emit_receipt_spec_digest(spec, locate, sanitizer, fn_units, release_leaves, empty, false, mut buf, mut loc_hasher))
+    let src_hasher = UnitSourceHasher.new()
+    let none_digest = blood.unit_source_none_digest()
+    emit_shard_spec_with_digest(spec, emit_receipt_spec_digest(spec, locate, sanitizer, fn_units, release_leaves, EmitSources.Attached, mut buf, mut loc_hasher, mut src_hasher, none_digest))
 }
 
 priv fn emit_receipt_spec_digests_range(
@@ -621,15 +650,17 @@ priv fn emit_receipt_spec_digests_range(
     sanitizer: compiler.Sanitizer,
     fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
     release_leaves: Option<ReleaseLeafPlan>,
-    sources: Map<blood.link.UnitId, compiler.UnitSource>,
-    has_sources: bool,
+    sources: EmitSources,
+    none_digest: blood.Hash,
 ) -> Vec<blood.Hash> {
     let out: Vec<blood.Hash> = Vec.with_capacity(span.end.to_u64() - span.start.to_u64())
-    let buf_cap = if locate is compiler.LocateMode.Profile { EMIT_SHARD_STREAM_FLUSH + 256u64 } else { 64u64 }
+    let is_prof = locate is compiler.LocateMode.Profile
+    let buf_cap = if is_prof { EMIT_SHARD_STREAM_FLUSH + 256u64 } else { 64u64 }
     let buf: Vec<u8> = Vec.with_capacity_u8(buf_cap)
     let loc_hasher = std.hash.Blake3.derive_key_from_cv(EMIT_SHARD_LOCATE_CV)
+    let src_hasher = UnitSourceHasher.new()
     for k: u64 in span.start.to_u64()..span.end.to_u64() {
-        out.push(emit_receipt_spec_digest(shards[k], locate, sanitizer, fn_units, release_leaves, sources, has_sources, mut buf, mut loc_hasher))
+        out.push(emit_receipt_spec_digest(shards[k], locate, sanitizer, fn_units, release_leaves, sources, mut buf, mut loc_hasher, mut src_hasher, none_digest))
     }
     out
 }
@@ -643,15 +674,15 @@ priv fn emit_receipt_specs_in_place(
     sanitizer: compiler.Sanitizer,
     fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
     release_leaves: Option<ReleaseLeafPlan>,
-    sources: Map<blood.link.UnitId, compiler.UnitSource>,
+    sources: EmitSources,
     workers: u64,
 ) {
     let n = shards.len()
     if n == 0u64 { return }
-    let has_sources = sources.len() > 0u64
+    let none_digest = blood.unit_source_none_digest()
     let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
     if n == 1u64 || w_n <= 1u64 {
-        let digests = emit_receipt_spec_digests_range(shards, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }, locate, sanitizer, fn_units, release_leaves, sources, has_sources)
+        let digests = emit_receipt_spec_digests_range(shards, ChunkSpan { worker: 0u32, start: 0u32, end: n.to_u32() }, locate, sanitizer, fn_units, release_leaves, sources, none_digest)
         for k: u64 in 0u64..n { shards[k].spec_digest = digests[k] }
         return
     }
@@ -660,7 +691,7 @@ priv fn emit_receipt_specs_in_place(
     let spans = balance_spans(weights, w_n)
     let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Vec<blood.Hash> {
-            emit_receipt_spec_digests_range(shards, span, locate, sanitizer, fn_units, release_leaves, sources, has_sources)
+            emit_receipt_spec_digests_range(shards, span, locate, sanitizer, fn_units, release_leaves, sources, none_digest)
         })
     }
     let at: u64 = 0u64
@@ -697,7 +728,6 @@ priv fn emit_receipt_shards(plan: ShardPlan, mut inp: DirectEmitInput, receipts:
 /// compile; once the lowering corpus is released, a post-compile or post-publish fence failure
 /// fails closed with `EmitFault.BodyGap`.
 pub fn emit_closed_shards(plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts) -> DirectEmitResult needs { std.os.Libc } fails { EmitFault } {
-    let empty_sources = Map.new<blood.link.UnitId, compiler.UnitSource>()
     let need_nodes = inp.purpose is blood.drive_core.EmitPurpose.Release && inp.leaf_plan is Option.None
     let owned = ShardPlan {
         roots: plan.roots.clone(),
@@ -705,14 +735,16 @@ pub fn emit_closed_shards(plan: ShardPlan, mut inp: DirectEmitInput, receipts: O
         nodes: if need_nodes { plan.nodes.clone() } else { [] },
         shards: plan.shards.clone(),
     }
-    emit_closed_shards_in_place(move owned, mut inp, receipts, empty_sources)?
+    provide { UnitSourceLoader.Empty } {
+        emit_closed_shards_in_place(move owned, mut inp, receipts, EmitSources.Attached)?
+    }
 }
 
 /// Owned, in-place entry for [[emit_closed_shards]]: folds receipt digests without cloning `plan`
 /// and borrows `sources` lazily, attaching `UnitSource` only to missed function buckets (and
 /// their release leaves) on the partial path, or to all units before a cold or bypassed emit.
 /// Callers passing a non-empty `sources` map must leave every unit's `source` as `Option.None`.
-priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts, sources: Map<blood.link.UnitId, compiler.UnitSource>) -> DirectEmitResult needs { std.os.Libc } fails { EmitFault } {
+priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts, sources: EmitSources) -> DirectEmitResult needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
     let sanitized = inp.sanitizer.is_enabled()
     let plain_cc = if sanitized {
         if inp.cc.backend is CcBackend.LibLlvm {
@@ -753,6 +785,9 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
             }
         }
     }
+    if inp.purpose is blood.drive_core.EmitPurpose.Release {
+        emit_materialize_all_fn_units(mut inp)?
+    }
     let t_leaves = std.rt.monotonic_ns()
     let taken_leaf_plan: Option<ReleaseLeafPlan> = std.mem.replace<Option<ReleaseLeafPlan>>(mut inp.leaf_plan, Option.None)
     let release_leaves: Option<ReleaseLeafPlan> = match inp.purpose {
@@ -791,6 +826,12 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
                 let res = result
                 res.leaves = leaves
                 emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
+                // Release the lowering corpus across `PoolTasks` like the `Compile` and cold paths
+                // instead of dropping `inp` serially on the caller thread.
+                inp.leaf_plan = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None)
+                folded.shards = []
+                folded.target = ""
+                emit_release_direct_input(mut inp)
                 emit_history_commit(move hist_save, history, mut res.breakdown)
                 return res
             }
@@ -811,7 +852,8 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
         }
         emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
     }
-    emit_attach_all_sources(mut inp, mut release_leaves, sources)
+    emit_materialize_all_fn_units(mut inp)?
+    emit_attach_all_sources(mut inp, mut release_leaves, sources)?
     inp.leaf_plan = release_leaves
     let cold = emit_receipt_cold(folded, mut inp, receipts, scope, !bypass, plain_cc, sanitized, host_corrupt)?
     cold.leaves = leaves

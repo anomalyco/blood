@@ -38,14 +38,16 @@ priv struct LpPreflight {
     priv env_lib_dirs: Vec<str>
 }
 
-priv struct LpToolchain { priv resolved_cc_hash: Option<blood.Hash> = .None, priv win_tc_lib_dirs: Vec<str> = [] }
+priv struct LpToolchain { priv resolved_cc: Option<PinnedCc> = .None, priv win_tc_lib_dirs: Vec<str> = [] }
 
 priv struct LpInspectState {
     priv deplibs: Vec<str> = []
     priv dep_seen: Set<str>
     priv win_crt_libs: Vec<str> = []
     priv win_crt_seen: Set<str>
-    priv lib_cache: Map<str, LpCandidateRead>
+    priv lib_cache: Map<str, CachedLibRead>
+    priv resolved_libs: Map<str, str>
+    priv implicit_hits: Vec<str> = []
     priv init_sections: NativeBuildProof.InitSections = .Absent
 }
 
@@ -107,8 +109,15 @@ priv fn lp_classify_ld_flag(f: str, next: Option<str>, wasm: bool, windows: bool
     }
     if f == "-F" { return if apple && (next is .Some(_)) { .Some(.FrameworkDir(.Next)) } else { .None } }
     if f.starts_with("-F") && f.len() > 2 { return if apple { .Some(.FrameworkDir(.Inline(2u64))) } else { .None } }
-    if f == "-l" { return if next is .Some(_) { .Some(.Lib(.Next)) } else { .None } }
-    if f.starts_with("-l") && f.len() > 2 { return .Some(.Lib(.Inline(2u64))) }
+    if f == "-l" {
+        return match next {
+            .Some(nv) if blood.drive_core.link_lib_name_ok(nv) => .Some(.Lib(.Next))
+            _ => .None
+        }
+    }
+    if f.starts_with("-l") && f.len() > 2 {
+        return if blood.drive_core.link_lib_name_ok(f[2..f.len()]) { .Some(.Lib(.Inline(2u64))) } else { .None }
+    }
     if f == "-framework" || f == "-weak_framework" {
         return if apple && (next is .Some(_)) { .Some(.Framework) } else { .None }
     }
@@ -214,6 +223,7 @@ priv fn lp_preflight(
         .None
     }
     let ins = eff_spec.inputs
+    if blood.drive_core.link_inputs_refused(ins) is .Some(_) { return .None }
     if !lp_preflight_ld_flags(ins.ld_flags, wasm, windows, apple) { return .None }
 
     let env_lib_dirs: Vec<str> = []
@@ -282,38 +292,43 @@ priv fn lp_prove_elf_lld(
     prove_elf_linker(cache_dir, req, .LldOnly)
 }
 
-/// Hash the link driver's default Clang config state into `m`: non-Clang, disabled, and absent
-/// configs record their tags, a hashed config appends its digest, and an unverified probe or a
-/// Clang-named alias resolving to a non-Clang target fails closed (without spawning the target).
+/// Proved `wasm-ld` executable identity shared by `prove_native_inputs` and shared ThinLTO:
+/// selected invoked path (`argv[0]`), canonical target, and 256-bit tool identity digest from
+/// [[tool_content]] (trusted-toolchain contract).
+priv struct ProvedWasmLd {
+    priv program: str
+    priv real_path: str
+    priv digest: blood.Hash
+}
+
+/// Resolve, canonicalize, and identify the `wasm-ld` executable selected by
+/// [[blood.drive_core.link_wasm_ld_program]] via [[resolve_cc_no_xcrun_invoked]] and
+/// [[tool_content]] (trusted-toolchain contract). Fails closed when resolution or hashing fails.
+priv fn prove_wasm_ld(cache_dir: str) -> Option<ProvedWasmLd> needs { std.os.Libc } {
+    let wasm_ld = blood.drive_core.link_wasm_ld_program()
+    let (lookup, invoked) = resolve_cc_no_xcrun_invoked(wasm_ld)
+    let .Resolved(real_path) = lookup else { return .None }
+    let .Some(program) = invoked else { return .None }
+    let .Some(digest) = tool_content(cache_dir, real_path, "wasm-ld") else { return .None }
+    .Some(ProvedWasmLd { program, real_path, digest })
+}
+
+/// Hash the link driver's default Clang config state from [[c_driver_clang_config]] into `m`,
+/// returning `false` when classification fails closed.
 priv fn lp_hash_clang_config(
     cache_dir: str,
     raw_prog: str,
     resolved_prog: str,
+    probe_prog: str,
     content: blood.Hash,
     target_flag: str,
     mut m: std.bytes.Bytes,
 ) -> bool needs { std.os.Libc } {
-    if !blood.drive_core.link_cc_is_clang(resolved_prog) {
-        if blood.drive_core.link_cc_is_clang(raw_prog) { return false }
-        native_field(mut m, "clang-cfg:non-clang")
-        return true
+    let .Some(cfg) = c_driver_clang_config(cache_dir, raw_prog, resolved_prog, probe_prog, content, target_flag) else {
+        return false
     }
-    if blood.drive_core.clang_default_config_disabled() {
-        native_field(mut m, "clang-cfg:disabled")
-        return true
-    }
-    let probe_prog = c_driver_probe_program(raw_prog, resolved_prog)
-    match probe_cc_clang_config_cached(cache_dir, probe_prog, content, target_flag) {
-        .Absent => {
-            native_field(mut m, "clang-cfg:absent")
-            true
-        }
-        .Hashed { digest, .. } => {
-            native_field(mut m, "clang-cfg:${digest.hex()}")
-            true
-        }
-        .Unverified => false
-    }
+    native_field(mut m, "clang-cfg:${c_driver_clang_config_label(cfg)}")
+    true
 }
 
 priv fn lp_hash_system_toolchain(
@@ -321,39 +336,41 @@ priv fn lp_hash_system_toolchain(
 ) -> Option<LpToolchain> needs { std.os.Libc } {
     let win_tc_lib_dirs: Vec<str> = []
     let cache_dir = emit_toolchain_cache_dir()
-    let .Some(resolved_cc) = np_resolve_cc_no_xcrun(pf.eff_cc) else { return .None }
+    let (.Resolved(resolved_cc), .Some(invoked_cc)) = resolve_cc_no_xcrun_invoked(pf.eff_cc) else { return .None }
     let .Some(ch) = tool_content(cache_dir, resolved_cc, "clang") else { return .None }
     native_field(mut m, resolved_cc)
     native_field(mut m, ch.hex())
     if pf.apple {
         let (link_prog, link_lto) = lp_apple_link_program(kind, pf.parsed_target, pf.eff_cc, pf.tcc.flags)
-        let (apple_driver, apple_ch): (str, blood.Hash) = if link_prog != pf.eff_cc {
-            let .Some(usr_clang) = np_resolve_cc_no_xcrun(link_prog) else { return .None }
+        let (apple_driver, apple_invoked, apple_ch): (str, str, blood.Hash) = if link_prog != pf.eff_cc {
+            let (.Resolved(usr_clang), .Some(usr_inv)) = resolve_cc_no_xcrun_invoked(link_prog) else { return .None }
             let .Some(ach) = tool_content(cache_dir, usr_clang, "apple-ld-clang") else { return .None }
             native_field(mut m, "apple-clang:$usr_clang:${ach.hex()}")
-            (usr_clang, ach)
+            (usr_clang, usr_inv, ach)
         } else {
-            (resolved_cc.clone(), ch)
+            (resolved_cc.clone(), invoked_cc.clone(), ch)
         }
         if !(kind is .StaticLib) {
-            if !lp_hash_clang_config(cache_dir, link_prog, apple_driver, apple_ch, cc_target_flag_for_identity(pf.tcc, pf.parsed_target), mut m) {
+            if !lp_hash_clang_config(cache_dir, link_prog, apple_driver, apple_invoked, apple_ch, cc_target_flag_for_identity(pf.tcc, pf.parsed_target), mut m) {
                 return .None
             }
         }
-        if !(kind is .StaticLib) && !(link_lto is blood.drive_core.LtoMode.Off) && !lp_hash_darwin_lto_library(cache_dir, apple_driver.clone(), mut m) {
+        if kind is .StaticLib && !std.os.macos() { return .None }
+        let lto_presence: DarwinLtoPresence = if kind is .StaticLib { .RequirePresent } else { .AllowAbsent }
+        if !(link_lto is .Off) && !hash_darwin_lto_library(cache_dir, apple_driver, lto_presence, mut m) {
             return .None
         }
         if kind is .StaticLib {
-            if !std.os.macos() { return .None }
             if !lp_hash_darwin_tools(cache_dir, "/usr/bin/libtool", "libtool", mut m) { return .None }
+            // Hash `ld` unconditionally for Apple `StaticLib` (matching ELF) because both LTO and
+            // non-LTO `--rt-prefix` archives run `ld -r`, and `rt_prefix` is not passed here.
+            if !lp_hash_darwin_tools(cache_dir, "/usr/bin/ld", "ld", mut m) { return .None }
         } else if !lp_hash_darwin_tools(cache_dir, apple_driver, "ld", mut m) {
             return .None
         }
     } else if pf.wasm {
-        let wasm_ld = blood.drive_core.link_wasm_ld_program()
-        let .Some(res_wld) = np_resolve_cc_no_xcrun(wasm_ld) else { return .None }
-        let .Some(wh) = tool_content(cache_dir, res_wld, "wasm-ld") else { return .None }
-        native_field(mut m, "wld:$res_wld:${wh.hex()}")
+        let .Some(wld) = prove_wasm_ld(cache_dir) else { return .None }
+        native_field(mut m, "wld:${wld.real_path}:${wld.digest.hex()}")
     } else if pf.elf {
         if kind is .StaticLib {
             let .Some(ar_prog) = blood.drive_core.elf_staticlib_ar_program(pf.eff_cc) else { return .None }
@@ -380,7 +397,19 @@ priv fn lp_hash_system_toolchain(
                 }
                 .None => native_field(mut m, "prelink-lld:none")
             }
-            return .Some(LpToolchain { resolved_cc_hash: .Some(ch), win_tc_lib_dirs })
+            // Plain (unprefixed, non-LTO) ELF staticlibs bundling `.a` libs from `lib_dirs` run
+            // `elf_staticlib_ld_program(..., false)`; hash it when `libs` is non-empty so existing
+            // no-lib `StaticLib` digests stay unchanged while covering hosts without `objcopy`/`lld`.
+            if pf.ins.libs.len() > 0 {
+                match blood.drive_core.elf_staticlib_ld_program(pf.parsed_target, pf.eff_cc, false) {
+                    .Some(ldp) => {
+                        let .Some(lh) = tool_content(cache_dir, ldp.path, "elf-bundle-ld") else { return .None }
+                        native_field(mut m, "bundle-ld:${ldp.path}:${lh.hex()}")
+                    }
+                    .None => native_field(mut m, "bundle-ld:none")
+                }
+            }
+            return .Some(LpToolchain { resolved_cc: .Some(PinnedCc { canon: resolved_cc, invoked: invoked_cc, hash: ch }), win_tc_lib_dirs })
         }
         let .Some(proved) = prove_elf_linker(cache_dir, blood.drive_core.ElfLldRequest {
             target: pf.parsed_target,
@@ -389,7 +418,7 @@ priv fn lp_hash_system_toolchain(
             ld_flags: pf.ins.ld_flags.clone(),
             target_triple: .Some(pf.eff_target.clone()),
         }, .AllowDefault) else { return .None }
-        if !lp_hash_clang_config(cache_dir, pf.eff_cc, resolved_cc, ch, blood.drive_core.link_effective_target_flag(pf.parsed_target), mut m) {
+        if !lp_hash_clang_config(cache_dir, pf.eff_cc, resolved_cc, invoked_cc, ch, blood.drive_core.link_effective_target_flag(pf.parsed_target), mut m) {
             return .None
         }
         native_field(mut m, lp_lld_tag(proved.lld))
@@ -413,9 +442,14 @@ priv fn lp_hash_system_toolchain(
         }
     } else if pf.windows {
         if !(kind is .StaticLib) {
-            if !lp_hash_clang_config(cache_dir, pf.eff_cc, resolved_cc, ch, blood.drive_core.link_effective_target_flag(pf.parsed_target), mut m) {
+            let tf = blood.drive_core.link_effective_target_flag(pf.parsed_target)
+            let .Some(cfg) = c_driver_clang_config(cache_dir, pf.eff_cc, resolved_cc, invoked_cc, ch, tf) else {
                 return .None
             }
+            // `discover_win_lld_toolchain_cached` accepts only `.Absent` default configs, so fail
+            // closed instead of building a proof with empty `win_tc_lib_dirs` (or spawning `-###`).
+            if cfg is .Hashed { return .None }
+            native_field(mut m, "clang-cfg:${c_driver_clang_config_label(cfg)}")
         }
         if blood.drive_core.discover_win_lld_toolchain_cached(cache_dir, pf.eff_cc, pf.parsed_target) is .Some(wtc) {
             lp_extend_unique(mut win_tc_lib_dirs, wtc.lib_paths)
@@ -444,7 +478,7 @@ priv fn lp_hash_system_toolchain(
         // No linker above was hashed (COFF for an OS other than Windows): no proof.
         return .None
     }
-    .Some(LpToolchain { resolved_cc_hash: .Some(ch), win_tc_lib_dirs })
+    .Some(LpToolchain { resolved_cc: .Some(PinnedCc { canon: resolved_cc, invoked: invoked_cc, hash: ch }), win_tc_lib_dirs })
 }
 
 priv fn lp_hash_toolchain_and_env(
@@ -476,8 +510,8 @@ priv fn lp_hash_toolchain_and_env(
             .None => m.push_byte(0)
         }
     }
-    for knob in NATIVE_LINK_KNOBS {
-        native_field(mut m, "$knob=${blood.drive_core.env_text(knob)}")
+    for (knob, val) in native_link_knob_values() {
+        native_field(mut m, "$knob=$val")
     }
     .Some(tc)
 }
@@ -489,21 +523,22 @@ priv fn reuse_prior_c_snapshot(
     prior: Option<NativeBuildProof>,
     pf: LpPreflight,
     nplan: NativePlan,
-    snap_cdrv: str,
+    resolved_cc: Option<PinnedCc>,
     purpose: blood.drive_core.EmitPurpose,
     kind: blood.drive_core.LinkKind,
     cc: CcIdentity,
     mut disk: blood.drive_core.Disk,
-) -> Option<NativeProofSnapshot> needs { std.os.Libc } {
+) -> Option<(NativeProofSnapshot, str)> needs { std.os.Libc } {
     let .Some(p) = prior else { return .None }
-    if snap_cdrv == "" || p.c_driver_id != snap_cdrv { return .None }
+    if p.c_driver_id == "" { return .None }
     for s in nplan.sources {
         if s.external { return .None }
     }
-    if !lp_proof_inputs_hold(p, pf.spec_digest, nplan, pf.parsed_target, purpose, kind, cc, mut disk) {
+    if !lp_proof_inputs_hold(p, pf.spec_digest, nplan, pf.parsed_target, purpose, kind, cc, mut disk, resolved_cc) {
         return .None
     }
-    .Some(NativeProofSnapshot {
+    let cdrv = p.c_driver_id.clone()
+    .Some((NativeProofSnapshot {
         jobs: p.jobs.clone(),
         spawned_probes: 0,
         file_digests: p.file_digests.clone(),
@@ -516,38 +551,38 @@ priv fn reuse_prior_c_snapshot(
         dirs_digest: p.dirs_digest,
         sys_sdk_exempt: p.sys_sdk_exempt.clone(),
         snapshot_ok: true,
-    })
+        c_driver: CDriverId { id: cdrv.clone(), trust: .Verified },
+    }, cdrv))
 }
 
 priv fn lp_probe_c_snapshot(
-    pf: LpPreflight, nplan_opt: Option<NativePlan>, resolved_cc_hash: Option<blood.Hash>,
+    pf: LpPreflight, nplan_opt: Option<NativePlan>, resolved_cc: Option<PinnedCc>,
     purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind, cc: CcIdentity,
     prior: Option<NativeBuildProof>, is_system: bool, mut disk: blood.drive_core.Disk,
 ) -> Option<(NativeProofSnapshot, str)> needs { std.os.Libc } {
     let .Some(nplan) = nplan_opt else {
-        return .Some((NativeProofSnapshot { jobs: [], spawned_probes: 0 }, ""))
+        return .Some((NativeProofSnapshot { jobs: [], spawned_probes: 0, c_driver: CDriverId { id: "", trust: .Verified } }, ""))
     }
-    if is_system && resolved_cc_hash is .None { return .None }
-    let drv = c_driver_id_status(nplan, disk)
-    if drv.trust is .Unverified { return .None }
-    let snap_cdrv = drv.id
+    if is_system && resolved_cc is .None { return .None }
     if is_system {
-        if reuse_prior_c_snapshot(prior, pf, nplan, snap_cdrv, purpose, kind, cc, mut disk) is .Some(snap) {
-            return .Some((snap, snap_cdrv))
+        if reuse_prior_c_snapshot(prior, pf, nplan, resolved_cc, purpose, kind, cc, mut disk) is .Some(reused) {
+            return .Some(reused)
         }
     }
     let probed: Option<NativeProofSnapshot> = try {
-        .Some(native_jobs_with_proof_snapshot(nplan, mut disk, NativeJobsMode.ProofSnapshot)?)
+        .Some(native_jobs_with_proof_snapshot(nplan, mut disk, NativeJobsMode.ProofSnapshot, resolved_cc)?)
     } catch {
         NotFound { .. } => .None
         blood.drive_core.IoFailed { .. } => .None
+        NativeExternalRefusal { .. } => .None
     }
     let .Some(snap) = probed else { return .None }
-    if !snap.snapshot_ok { return .None }
+    if snap.c_driver.trust is .Unverified || !snap.snapshot_ok { return .None }
     if is_system && (snap.dirs_digest is .None) { return .None }
     for j in snap.jobs {
         if j.force || j.uncertain { return .None }
     }
+    let snap_cdrv = snap.c_driver.id.clone()
     .Some((snap, snap_cdrv))
 }
 
@@ -565,11 +600,11 @@ priv fn lp_new_inspect_state(windows: bool, libs: Vec<str>) -> LpInspectState {
             let _ = dep_seen.insert(l.clone())
         }
     }
-    LpInspectState { dep_seen, win_crt_libs, win_crt_seen, lib_cache: Map.new() }
+    LpInspectState { dep_seen, win_crt_libs, win_crt_seen, lib_cache: Map.new(), resolved_libs: Map.new() }
 }
 
 /// Read, inspect, and digest one `native_objs` input bounded to `max_bytes` (checked before
-/// allocation on host disks via `obj_receipt_read_bounded`). Returns `.Uncertain` when missing,
+/// allocation on host disks via `obj_receipt_read_bounded`). Returns `.None` when missing,
 /// symlinked, empty, oversized, or rejected by `lp_inspect_link_input_bytes`.
 priv fn lp_probe_native_obj(
     mut disk: blood.drive_core.Disk,
@@ -577,25 +612,25 @@ priv fn lp_probe_native_obj(
     fmt: compiler.ObjFormat,
     mut ist: LpInspectState,
     max_bytes: u64 = EMIT_MAX_OBJ_BYTES,
-) -> LpCandidateRead needs { std.os.Libc } {
+) -> Option<blood.Hash> needs { std.os.Libc } {
     let ob = if disk.is_system() {
-        let .Some(raw_ob) = obj_receipt_read_bounded(path, max_bytes) else { return .Uncertain }
+        let .Some(raw_ob) = obj_receipt_read_bounded(path, max_bytes) else { return .None }
         raw_ob
     } else {
         try { np_disk_read_regular_bounded(mut disk, path, max_bytes)? } catch {
-            NotFound { .. } => return .Uncertain
-            blood.drive_core.IoFailed { .. } => return .Uncertain
+            NotFound { .. } => return .None
+            blood.drive_core.IoFailed { .. } => return .None
         }
     }
-    if ob.len() == 0 { return .Uncertain }
-    if !lp_inspect_link_input_bytes(
+    if ob.len() == 0 { return .None }
+    if lp_inspect_link_input_bytes(
         path, ob.view_of(), fmt, false,
         mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen,
-    ) {
-        return .Uncertain
+    ) is .Reject {
+        return .None
     }
     record_init_sections(mut ist.init_sections, path, ob.view_of(), fmt)
-    .Hit { digest: blood.digest("b2.native.file.v1", ob.view_of()) }
+    .Some(blood.digest("b2.native.file.v1", ob.view_of()))
 }
 
 /// Hash, authenticate (`.o.rcpt`), and inspect `jobs` and `native_objs` bytes across all targets
@@ -628,10 +663,10 @@ priv fn lp_hash_object_inputs(
                     let dh = blood.digest("b2.native.obj-bytes.v1", raw_jb.view_of())
                     (raw_jb, dh)
                 }
-                if !lp_inspect_link_input_bytes(
+                if lp_inspect_link_input_bytes(
                     j.obj, jb.view_of(), pf.parsed_target.obj_format(), true,
                     mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen,
-                ) {
+                ) is .Reject {
                     return .None
                 }
                 record_init_sections(mut ist.init_sections, j.obj, jb.view_of(), pf.parsed_target.obj_format())
@@ -649,9 +684,8 @@ priv fn lp_hash_object_inputs(
         let h: blood.Hash = match nobj_cache.get_cloned(o) {
             .Some(ch) => ch
             .None => {
-                let dh = match lp_probe_native_obj(mut disk, o, pf.parsed_target.obj_format(), mut ist) {
-                    .Hit { digest } => digest
-                    .Absent | .Uncertain => return .None
+                let .Some(dh) = lp_probe_native_obj(mut disk, o, pf.parsed_target.obj_format(), mut ist) else {
+                    return .None
                 }
                 nobj_cache.insert(o.clone(), dh)
                 dh
@@ -715,7 +749,7 @@ priv fn lp_hash_ld_flags(
             mut disk, ef, pf.parsed_target.obj_format(),
             mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen, mut ist.lib_cache,
         ) {
-            .Hit { digest } => native_field(mut m, "ldfile:$ef:${digest.hex()}")
+            .Hit { digest, .. } => native_field(mut m, "ldfile:$ef:${digest.hex()}")
             .Absent | .Uncertain => return .None
         }
     }
@@ -776,8 +810,17 @@ priv fn lp_hash_libraries(
             return false
         }
     }
-    // Drain transitive ELF `.deplibs` worklist recursively (archives resolved here may push more!).
-    let dl_idx: u64 = 0
+    drain_elf_deplibs(pf, ldirs, 0u64, mut disk, mut ist, mut m)
+}
+
+/// Drain transitive ELF `.deplibs` entries starting at `start_idx` (archives resolved here may push
+/// more), failing closed past 256 total entries. Init-section folding for dependencies reachable
+/// from implicit-library hits is handled solely by [[fold_implicit_deplib_inits]].
+priv fn drain_elf_deplibs(
+    pf: LpPreflight, ldirs: Vec<str>, start_idx: u64,
+    mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    let dl_idx: u64 = start_idx
     while dl_idx < ist.deplibs.len() {
         if dl_idx >= 256 { return false }
         let dl = ist.deplibs[dl_idx].clone()
@@ -879,14 +922,68 @@ priv const ELF_IMPLICIT_LIB_STEMS: [str; 9] = [
 /// Implicit Mach-O link-time library stems passed by Clang's macOS driver (`-lSystem`) and
 /// `darwin_direct_ld_argv` when rewriting `-pthread` to `-lpthread`.
 priv const MACHO_IMPLICIT_LIB_STEMS: [str; 2] = ["System", "pthread"]
+/// Additional implicit C++ standard-library stems linked by C++-mode POSIX drivers (`clang++`,
+/// `c++`, `g++`) under libstdc++ and libc++ defaults.
+priv const POSIX_CXX_IMPLICIT_LIB_STEMS: [str; 3] = ["stdc++", "c++", "c++abi"]
 
-/// On ELF and Mach-O, verify every non-explicit implicit system/driver library (and on ELF,
-/// `libgcc_s.so.1`, which GCC's `libgcc_s.so` linker script names as a bare relative file in
-/// `GROUP ( libgcc_s.so.1 -lgcc )`) is absent across `user_ldirs`, failing closed on shadowing
-/// or unreadable probes.
+priv fn hash_posix_implicit_candidate(
+    cand: str, fmt: compiler.ObjFormat,
+    mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    match lp_probe_lib_file_inspect(
+        mut disk, cand, fmt,
+        mut ist.deplibs, mut ist.dep_seen, mut ist.win_crt_libs, mut ist.win_crt_seen, mut ist.lib_cache,
+    ) {
+        .Hit { digest, init, unproved_reexport } => {
+            if unproved_reexport { return false }
+            fold_init_sections(mut ist.init_sections, cand, init)
+            if ist.lib_cache.get_view(cand) is .Some(cached) && cached.deplibs.len() != 0 {
+                ist.implicit_hits.push(cand.clone())
+            }
+            native_field(mut m, "implib-hit:$cand:${digest.hex()}")
+            true
+        }
+        .Absent => {
+            native_field(mut m, "implib-miss:$cand")
+            true
+        }
+        .Uncertain => false
+    }
+}
+
+priv fn hash_posix_implicit_stems(
+    stems: [str], explicit: Set<str>, lib_os: NativeLibOs, user_ldirs: Vec<str>,
+    style: blood.drive_core.PathStyle, fmt: compiler.ObjFormat,
+    mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
+) -> bool needs { std.os.Libc } {
+    for stem in stems {
+        if explicit.contains_str(stem) { continue }
+        let cands = lp_lib_cands(stem, lib_os)
+        for ud in user_ldirs {
+            for rel in cands {
+                let cand = lp_join_search_cand(ud, rel, style)
+                if !hash_posix_implicit_candidate(cand, fmt, mut disk, mut ist, mut m) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// On ELF and Mach-O, probe every non-explicit implicit system/driver library (plus C++ stdlib
+/// stems when the effective link driver is in C++ mode via [[blood.drive_core.link_cc_is_cxx]], and
+/// on ELF `libgcc_s.so.1` and, in C++ mode, `libc++.so.1`, which system `libgcc_s.so` and
+/// `libc++.so` linker scripts name as bare relative files) across `user_ldirs`. Regular
+/// ELF/Mach-O/archive hits are
+/// inspected and hashed at every candidate position (so `.so`/`.a`/`.dylib` precedence changes,
+/// edits, and removals invalidate the proof), their init-section classification is folded into
+/// `ist.init_sections` (including cached hits), and any newly discovered ELF `.deplibs` are drained
+/// across `ldirs` with init-section folding. Fails closed on GNU ld scripts, thin archives,
+/// bitcode, `LC_LINKER_OPTION`, Mach-O `.tbd` stubs or umbrella/re-export load commands, and
+/// unreadable/oversized probes.
 priv fn lp_hash_posix_implicit_libs(
-    pf: LpPreflight, user_ldirs: Vec<str>, extra_ld_libs: Vec<str>,
-    mut disk: blood.drive_core.Disk, ist: LpInspectState, mut m: std.bytes.Bytes,
+    pf: LpPreflight, kind: blood.drive_core.LinkKind, resolved_cc: Option<PinnedCc>,
+    ldirs: Vec<str>, user_ldirs: Vec<str>, extra_ld_libs: Vec<str>,
+    mut disk: blood.drive_core.Disk, mut ist: LpInspectState, mut m: std.bytes.Bytes,
 ) -> bool needs { std.os.Libc } {
     if user_ldirs.len() == 0 { return true }
     let stems: [str] = if pf.elf {
@@ -905,26 +1002,85 @@ priv fn lp_hash_posix_implicit_libs(
     }
     for xl in extra_ld_libs { let _ = explicit.insert(xl.clone()) }
     for dl in ist.deplibs { let _ = explicit.insert(dl.clone()) }
+    let fmt = pf.parsed_target.obj_format()
+    let dl_start = ist.deplibs.len()
+    // `ist.dep_seen` excludes `optional=` entries (which may remain unresolved), so only a
+    // required explicit stem (or `:lib*.so.1`) skips the versioned linker-script member probe.
+    // Snapshot before probing so an implicit candidate's `.deplibs` cannot suppress it.
+    let check_gcc_s_so1 = pf.elf && !ist.dep_seen.contains_str("gcc_s") && !ist.dep_seen.contains_str(":libgcc_s.so.1")
+    let check_libcxx_so1 = pf.elf && !ist.dep_seen.contains_str("c++") && !ist.dep_seen.contains_str(":libc++.so.1")
     let style: blood.drive_core.PathStyle = if disk.is_system() { blood.drive_core.host_path_style() } else { .Posix }
-    for stem in stems {
-        if explicit.contains_str(stem) { continue }
-        let cands = lp_lib_cands(stem, pf.lib_os)
+    if !hash_posix_implicit_stems(stems, explicit, pf.lib_os, user_ldirs, style, fmt, mut disk, mut ist, mut m) {
+        return false
+    }
+    let link_prog = if pf.apple {
+        let (prog, _) = lp_apple_link_program(kind, pf.parsed_target, pf.eff_cc, pf.tcc.flags)
+        prog
+    } else {
+        pf.eff_cc.clone()
+    }
+    // Also inspect the resolved binary when it is the active link driver, because GCC selects C++
+    // mode from the binary itself rather than `argv[0]` (e.g. a `cc -> g++-14` symlink).
+    let resolved_is_cxx = link_prog == pf.eff_cc
+        && resolved_cc is .Some(pin)
+        && blood.drive_core.link_cc_is_cxx(pin.canon)
+    let is_cxx = blood.drive_core.link_cc_is_cxx(link_prog) || resolved_is_cxx
+    if is_cxx {
+        let cxx_stems: [str] = POSIX_CXX_IMPLICIT_LIB_STEMS
+        if !hash_posix_implicit_stems(cxx_stems, explicit, pf.lib_os, user_ldirs, style, fmt, mut disk, mut ist, mut m) {
+            return false
+        }
+    }
+    for (enabled, leaf) in [(check_gcc_s_so1, "libgcc_s.so.1"), (is_cxx && check_libcxx_so1, "libc++.so.1")] {
+        if !enabled { continue }
         for ud in user_ldirs {
-            for rel in cands {
-                let cand = lp_join_search_cand(ud, rel, style)
-                if !lp_file_absent_for_win_crt(mut disk, cand) { return false }
-                native_field(mut m, "implib-miss:$cand")
+            let cand = lp_join_search_cand(ud, leaf, style)
+            if !hash_posix_implicit_candidate(cand, fmt, mut disk, mut ist, mut m) { return false }
+        }
+    }
+    if !drain_elf_deplibs(pf, ldirs, dl_start, mut disk, mut ist, mut m) {
+        return false
+    }
+    fold_implicit_deplib_inits(mut ist)
+}
+
+/// Sole owner of transitive `init_sections` folding for ELF dependencies reachable from an
+/// implicit-library hit. Uses dedicated visited sets and borrows cached edge lists so each
+/// candidate and dependency is visited once, even when already hashed as an explicit `libs` entry,
+/// `extra_ld_libs` flag, positional input, or cached `lib_cache` hit. Unrelated explicit libraries
+/// keep their existing policy.
+priv fn fold_implicit_deplib_inits(mut ist: LpInspectState) -> bool {
+    if ist.implicit_hits.len() == 0 { return true }
+    let seen_cands = Set.new<str>()
+    let seen_names = Set.new<str>()
+    let work: Vec<str> = []
+    for hit in ist.implicit_hits {
+        if !seen_cands.insert(hit.clone()) { continue }
+        if ist.lib_cache.get_view(hit) is .Some(cached) {
+            for d in cached.deplibs {
+                if seen_names.insert(d.clone()) { work.push(d.clone()) }
             }
         }
     }
-    // `ist.dep_seen` excludes `optional=` entries (which may remain unresolved), so only a
-    // required explicit `gcc_s` (or `:libgcc_s.so.1`) skips the `libgcc_s.so.1` probe.
-    if pf.elf && !ist.dep_seen.contains_str("gcc_s") && !ist.dep_seen.contains_str(":libgcc_s.so.1") {
-        for ud in user_ldirs {
-            let cand = lp_join_search_cand(ud, "libgcc_s.so.1", style)
-            if !lp_file_absent_for_win_crt(mut disk, cand) { return false }
-            native_field(mut m, "implib-miss:$cand")
+    let i: u64 = 0u64
+    while i < work.len() {
+        let name = work[i].clone()
+        i += 1u64
+        let .Some(cand) = ist.resolved_libs.get_cloned(name) else { return false }
+        if !seen_cands.insert(cand.clone()) { continue }
+        let init: ObjectInitSections = match ist.lib_cache.get_view(cand) {
+            .Some(cached) => match cached.read {
+                .Hit { init, .. } => {
+                    for next in cached.deplibs {
+                        if seen_names.insert(next.clone()) { work.push(next.clone()) }
+                    }
+                    init
+                }
+                .Absent | .Uncertain => return false
+            }
+            .None => return false
         }
+        fold_init_sections(mut ist.init_sections, cand, init)
     }
     true
 }
@@ -1022,7 +1178,7 @@ pub fn prove_native_inputs(
     let m = std.bytes.Bytes.new()
 
     let .Some(tc) = lp_hash_toolchain_and_env(pf, purpose, kind, cc_path, cc, is_system, mut m) else { return .None }
-    let .Some((snap, snap_cdrv)) = lp_probe_c_snapshot(pf, nplan_opt, tc.resolved_cc_hash, purpose, kind, cc, prior, is_system, mut disk) else {
+    let .Some((snap, snap_cdrv)) = lp_probe_c_snapshot(pf, nplan_opt, tc.resolved_cc, purpose, kind, cc, prior, is_system, mut disk) else {
         return .None
     }
 
@@ -1038,7 +1194,7 @@ pub fn prove_native_inputs(
     if pf.windows && !lp_hash_win_res(pf, mut disk, mut m) {
         return .None
     }
-    if (pf.elf || pf.apple) && !lp_hash_posix_implicit_libs(pf, ld.user_ldirs, ld.extra_ld_libs, mut disk, ist, mut m) {
+    if (pf.elf || pf.apple) && !(kind is .StaticLib) && !lp_hash_posix_implicit_libs(pf, kind, tc.resolved_cc, dirs.ldirs, ld.user_ldirs, ld.extra_ld_libs, mut disk, mut ist, mut m) {
         return .None
     }
     if !lp_hash_frameworks(pf, dirs.apple_sdk, mut ld.fdirs, ld.extra_ld_frameworks, mut disk, mut ist, mut m) {

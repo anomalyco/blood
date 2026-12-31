@@ -1,0 +1,492 @@
+/// Fail-open `CheckCore` refinement for non-blocking untyped open-dot `Migration.Note`s.
+///
+/// `collect_open_dot_notes` matches receiver dot calls by member name alone (after package-dep
+/// gating in `OpenDotGate`). When an unblocked plan carries candidate `open_dot` notes, this pass
+/// checks only the files holding those notes (sharing `find_hydrate_draft`, `find_scan_core_dots`,
+/// and `static_owner_op_names` with `lint --fix` and `.Replace`) and drops a note solely when
+/// `CheckCore` uniquely resolves its exact byte span to a different, non-fallback callee.
+namespace blood.drive
+
+@derive(Copy, Eq)
+priv enum DotCheckSnapshot { PreRename, PostRename }
+
+@derive(Eq, Ord)
+priv struct DotSiteKey {
+    priv from: u64
+    priv to: u64
+    priv member: str
+}
+
+@derive(Copy, Eq)
+priv enum DotCalleeKind { SlotFn, ServiceOp, StaticTraitOp, TraitOp }
+
+@derive(Eq)
+priv enum DotResolution {
+    Unique { callee: str, kind: DotCalleeKind }
+    Ambiguous
+}
+
+priv struct DotOwnerCache {
+    priv probed: Set<blood_core.DefId> = Set.new()
+    priv owner_ops: Map<blood_core.DefId, Vec<str>> = Map.new()
+    priv service_owners: Set<blood_core.DefId> = Set.new()
+    /// Hydrated `.Trait` defs only (excludes unreadable/untagged defs) for static `Trait.op` calls.
+    priv confirmed_traits: Set<blood_core.DefId> = Set.new()
+    /// Includes `.Trait` defs as well as unreadable/untagged defs so trait-helper checks fail open.
+    priv trait_owners: Set<blood_core.DefId> = Set.new()
+    priv pub_trait_or_service: Set<blood_core.DefId> = Set.new()
+}
+
+priv struct DotCandidates {
+    priv paths: Set<str> = Set.new()
+    priv members: Set<str> = Set.new()
+    priv wanted_by_file: std.BTreeMap<str, std.BTreeSet<DotSiteKey>> = std.BTreeMap.new()
+    priv edit_indexes: std.BTreeMap<str, FileEditIndex> = std.BTreeMap.new()
+}
+
+priv struct DotScanResult {
+    priv resolved: std.BTreeMap<str, std.BTreeMap<DotSiteKey, DotResolution>>
+    priv trait_owner_names: std.BTreeSet<str>
+    priv live_targets: std.BTreeSet<str>
+}
+
+/// Whether `rp` holds at least one non-blocking note tagged with `Migration.OpenDot`.
+priv fn has_open_dot_notes(rp: RewritePlan) -> bool {
+    for rel in rp.files.keys_cloned() {
+        if rp.files.get_view(rel) is .Some(pf) && pf.notes.any({ n => n.open_dot is .Some }) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_any_rename_edit(rp: RewritePlan) -> bool {
+    for rel in rp.files.keys_cloned() {
+        if rp.files.get_view(rel) is .Some(pf) && pf.edits.len() > 0 { return true }
+    }
+    false
+}
+
+priv fn symbol_owner(path: str) -> Option<str> {
+    try {
+        let p = std.text.rfind(path, ".")?
+        if p == 0 { .None } else { .Some(path[0..p].clone()) }
+    } catch {
+        NotFound {} => .None
+    }
+}
+
+priv fn collect_dot_candidates(rp: RewritePlan, snapshot: DotCheckSnapshot) -> DotCandidates {
+    let out = DotCandidates {}
+    for rel in rp.files.keys_cloned() {
+        let .Some(pf) = rp.files.get_view(rel) else { continue }
+        if !pf.notes.any({ n => n.open_dot is .Some }) { continue }
+        let has_edits = snapshot is .PostRename && pf.edits.len() > 0
+        // `shift_deferred_span` requires non-empty edits; keep this file's notes if any is empty.
+        if has_edits && pf.edits.any({ e => e.lo >= e.hi }) { continue }
+        let idx = if has_edits { build_file_edit_index(pf.edits.view_of()) } else { FileEditIndex {} }
+        let sites: std.BTreeSet<DotSiteKey> = std.BTreeSet.new()
+        for n in pf.notes {
+            let .Some(od) = n.open_dot else { continue }
+            let .Some((from, to)) = shift_deferred_span(idx, od.from, od.to) else { continue }
+            let _ = out.members.insert(od.member.clone())
+            let _ = sites.insert(DotSiteKey { from, to, member: od.member.clone() })
+        }
+        if sites.len() == 0 { continue }
+        let _ = out.paths.insert(rel.clone())
+        out.wanted_by_file.insert(rel.clone(), move sites)
+        if has_edits { out.edit_indexes.insert(rel.clone(), move idx) }
+    }
+    out
+}
+
+priv fn probe_one_dot_owner(
+    mut cs: blood.query.QuerySession, tid: blood_core.DefId, mut cache: DotOwnerCache,
+) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if !cache.probed.insert(tid) { return }
+    let .Some(input) = cs.member_at(tid)? else {
+        let _ = cache.trait_owners.insert(tid)
+        return
+    }
+    let tag = blood.ingest.form_template_tag(input.form.canon)
+    if tag is .Some(.Trait) | .None { let _ = cache.trait_owners.insert(tid) }
+    if !is_static_owner_tag(tag) { return }
+    let is_pub = input.visibility is .Public
+    let .Some(def) = hydrate_replace_def(input)? else { return }
+    if def.kind is .Service { let _ = cache.service_owners.insert(tid) }
+    if def.kind is .Trait { let _ = cache.confirmed_traits.insert(tid) }
+    if is_pub && def.kind is .Trait | .Service { let _ = cache.pub_trait_or_service.insert(tid) }
+    let op_names = static_owner_op_names(def.kind)
+    if op_names.len() > 0 { cache.owner_ops.insert(tid, move op_names) }
+}
+
+priv fn record_dot_resolution(
+    mut resolved: std.BTreeMap<str, std.BTreeMap<DotSiteKey, DotResolution>>,
+    path: str, move key: DotSiteKey, move res: DotResolution,
+) {
+    let file_map = resolved.remove(path) ?? std.BTreeMap.new()
+    let next: DotResolution = match file_map.get_view(key) {
+        .Some(prev) => if prev == res { move res } else { .Ambiguous }
+        .None => move res
+    }
+    file_map.insert(move key, move next)
+    resolved.insert(path.clone(), move file_map)
+}
+
+/// Return the external `DefId` when unsealed open dot call `expr` names a definition directly as
+/// its static owner (via [[blood.check.dot_owner_call_ref]], for example `Trait.op(...)` or
+/// `Trait.op<T>(...)`).
+priv fn static_dot_receiver_def(draft: blood.Draft, expr: u32) -> Option<blood_core.DefId> {
+    let ei = expr.to_u64()
+    if ei >= draft.def.exprs.len() { return .None }
+    let .Some(target) = blood.check.dot_owner_call_ref(draft.def.exprs[ei], draft.def.exprs) else {
+        return .None
+    }
+    if target.id >= draft.def.refs.len() { return .None }
+    let .External { slot } = draft.def.refs[target.id] else { return .None }
+    let si = slot.to_u64()
+    if si >= draft.def.slots.len() { return .None }
+    let .Some((hi, lo)) = blood.slot_lineage_words(draft.def.slots[si].target) else { return .None }
+    .Some(blood_core.DefId { hi, lo })
+}
+
+priv fn resolve_dot_candidate(
+    cand: blood.DotCandidate, member: str, entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>, cache: DotOwnerCache,
+    static_recv: Option<blood_core.DefId>, mut names: Map<blood_core.DefId, str>,
+) -> DotResolution {
+    let .Some((hi, lo)) = blood.slot_lineage_words(cand.target) else { return .Ambiguous }
+    let tid = blood_core.DefId { hi, lo }
+    let cname = lint_k2_name(entries, entry_at, tid, mut names)
+    if cname == "" { return .Ambiguous }
+    if blood.resolve.dot_is_trait_fallback(cand) {
+        // Static `Service.op(...)` and qualified `Trait.op(...)` calls name their owner directly
+        // and cannot be a fallback for a removed inherent method on another type. Value-receiver
+        // `x.op(...)` and concrete-type `Type.op(...)` calls stay marked `.TraitOp`.
+        let kind: DotCalleeKind = if cache.service_owners.contains(tid) {
+            .ServiceOp
+        } else if cache.confirmed_traits.contains(tid) && static_recv == .Some(tid) {
+            .StaticTraitOp
+        } else {
+            .TraitOp
+        }
+        .Unique { callee: canon_symbol_key("$cname.$member"), kind }
+    } else {
+        .Unique { callee: canon_symbol_key(cname), kind: .SlotFn }
+    }
+}
+
+/// Range-probe `file_wanted` in `[base, item_hi)` for any contained site (disjoint top-level
+/// item spans keep total visits across a file linear in `file_wanted.len()`).
+priv fn item_contains_wanted_site(
+    file_wanted: std.BTreeSet<DotSiteKey>, base: u64, item_text_len: u64, prefix_bytes: u32,
+) -> bool {
+    let pfx = prefix_bytes.to_u64()
+    if pfx >= item_text_len { return true }
+    let item_hi = std.u64.saturating_add(base, item_text_len - pfx)
+    if base >= item_hi { return false }
+    let lo = DotSiteKey { from: base, to: 0u64, member: "" }
+    let hi = DotSiteKey { from: item_hi, to: 0u64, member: "" }
+    let hit = false
+    file_wanted.for_each_range(.Included(lo), .Excluded(hi), { k =>
+        if k.to <= item_hi { hit = true }
+    })
+    hit
+}
+
+/// Identify which resolved `Callee.Slot` owners are traits (`DotTier.TraitHelper`, e.g.
+/// `fn Trait.helper<T: Trait>(x: T)`), and, when any trait op or trait helper was seen, collect
+/// canonical `open_dot.target` names that remain live in `entries`.
+priv fn classify_dot_catalog(
+    mut cs: blood.query.QuerySession, entries: [blood_core.DefEntry],
+    slot_owners: std.BTreeSet<str>, saw_trait_op: bool, rp: RewritePlan,
+    mut cache: DotOwnerCache,
+) -> (std.BTreeSet<str>, std.BTreeSet<str>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let trait_owner_names: std.BTreeSet<str> = std.BTreeSet.new()
+    if slot_owners.len() > 0 {
+        for e in entries {
+            if e.name.label == "" { continue }
+            let key = canon_symbol_key(blood.declared_join(e.name.ns, e.name.label))
+            if !slot_owners.contains(key) { continue }
+            probe_one_dot_owner(mut cs, e.id, mut cache)?
+            if cache.trait_owners.contains(e.id) { let _ = trait_owner_names.insert(key) }
+        }
+    }
+    let live: std.BTreeSet<str> = std.BTreeSet.new()
+    if !saw_trait_op && trait_owner_names.len() == 0 { return (trait_owner_names, live) }
+    let want_targets: std.BTreeSet<str> = std.BTreeSet.new()
+    let want_owners: std.BTreeMap<str, Vec<(str, str)>> = std.BTreeMap.new()
+    for rel in rp.files.keys_cloned() {
+        let .Some(pf) = rp.files.get_view(rel) else { continue }
+        for n in pf.notes {
+            let .Some(od) = n.open_dot else { continue }
+            let target = canon_symbol_key(od.target)
+            if !want_targets.insert(target.clone()) { continue }
+            if symbol_owner(target) is .Some(ow) {
+                let list = want_owners.remove(ow) ?? []
+                list.push((target, od.member.clone()))
+                want_owners.insert(ow, move list)
+            }
+        }
+    }
+    for e in entries {
+        if e.name.label == "" { continue }
+        let key = canon_symbol_key(blood.declared_join(e.name.ns, e.name.label))
+        if want_targets.contains(key) {
+            if cs.member_at(e.id)? is .Some(input) && input.visibility is .Public
+                && blood.ingest.form_template_tag(input.form.canon) is .Some(.Fn)
+            {
+                let _ = live.insert(key.clone())
+            }
+        }
+        if want_owners.get_view(key) is .Some(pairs) {
+            probe_one_dot_owner(mut cs, e.id, mut cache)?
+            if cache.pub_trait_or_service.contains(e.id) && cache.owner_ops.get_view(e.id) is .Some(ops) {
+                for (target, member) in pairs.view_of() {
+                    if ops.contains(member) { let _ = live.insert(target.clone()) }
+                }
+            }
+        }
+    }
+    (trait_owner_names, live)
+}
+
+priv fn collect_resolved_dot_sites(
+    mut read: Qv2Read, mounted_std: bool, cands: DotCandidates, rp: RewritePlan,
+) -> DotScanResult needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let entry_at = Map.with_capacity<blood_core.DefId, u64>(read.entries.len())
+    for i in 0..read.entries.len() { entry_at.insert(read.entries[i].id, i) }
+    let decl_at = lint_wanted_decl_at(read.decls.view_of(), cands.paths)
+    let names = Map.new<blood_core.DefId, str>()
+    let cache = DotOwnerCache {}
+    let mode_members = cands.members.clone()
+    let resolved: std.BTreeMap<str, std.BTreeMap<DotSiteKey, DotResolution>> = std.BTreeMap.new()
+    let slot_owners: std.BTreeSet<str> = std.BTreeSet.new()
+    let saw_trait_op = false
+
+    for entry in read.entries {
+        if mounted_std && entry.id.hi == blood.query.LIBRARY_WRITER { continue }
+        if !lint_k2_entry_in_paths(read.sites, read.decls.view_of(), entry.name, decl_at, cands.paths) {
+            continue
+        }
+        let .Some(ctx) = read.sites.context(entry.name) else { continue }
+        let .Some(anchor) = ctx.anchor else { continue }
+        let .Some(file_wanted) = cands.wanted_by_file.get_view(ctx.path) else { continue }
+        let base = anchor.file_byte_lo.to_u64()
+        if !item_contains_wanted_site(file_wanted, base, ctx.item_text.len(), ctx.smap.prefix_bytes) {
+            continue
+        }
+        let .Some(input) = read.cs.member_at(entry.id)? else { continue }
+        let blood.query.MemberInput { form, targets, .. } = move input
+        let .Some(draft) = find_hydrate_draft(move form, targets)? else { continue }
+        if draft.def.kind is .Impl { derive_site: .Some(_), .. } { continue }
+        let want = Map.new<u32, str>()
+        let key_by_expr: Vec<(u32, DotSiteKey)> = []
+        for o in draft.open {
+            let .DotCall { expr, member } = o else { continue }
+            let ei = expr.to_u64()
+            if ei >= ctx.smap.expr_spans.len() { continue }
+            let es = ctx.smap.expr_spans[ei]
+            if es.len == 0u32 { continue }
+            // `ExprSpan.rel_lo` is relative to `doc_lo` (`anchor.file_byte_lo`), excluding the
+            // synthetic `namespace` header counted in `prefix_bytes`.
+            let from = std.u64.saturating_add(base, es.rel_lo.to_u64())
+            let to = std.u64.saturating_add(from, es.len.to_u64())
+            let key = DotSiteKey { from, to, member: member.clone() }
+            if file_wanted.contains(key) {
+                want.insert(expr, member.clone())
+                key_by_expr.push((expr, move key))
+            }
+        }
+        if want.len() == 0 { continue }
+        let acc = FindDotAcc {}
+        let checked = match lint_k2_core(mut read.cs, entry.id)? {
+            .Some(core) => {
+                if core.types is .Checked { slot_lineages, .. } {
+                    for lin_opt in slot_lineages {
+                        if lin_opt is .Some(lin) {
+                            probe_one_dot_owner(mut read.cs, blood.query.as_id(lin), mut cache)?
+                        }
+                    }
+                }
+                let mode = FindDotMode.CheckedMembers {
+                    members: std.mem.take(mut mode_members),
+                    owner_ops: std.mem.take(mut cache.owner_ops),
+                }
+                let ok = find_scan_core_dots(
+                    core, entry.id, draft.def.stem, read.entries.view_of(),
+                    entry_at, mode, want, mut names, mut acc,
+                )
+                match move mode {
+                    .CheckedMembers { members: mb, owner_ops: ob, .. } => {
+                        mode_members = move mb
+                        cache.owner_ops = move ob
+                    }
+                    _ => ()
+                }
+                ok
+            }
+            .None => false
+        }
+        for (expr, key) in move key_by_expr {
+            let res: DotResolution = if checked {
+                match acc.site_idx.get_cloned(expr) {
+                    .Some(di) if acc.dot_sites[di].dots.len() == 1 => resolve_dot_candidate(
+                        acc.dot_sites[di].dots[0], key.member, read.entries.view_of(),
+                        entry_at, cache, static_dot_receiver_def(draft, expr), mut names,
+                    )
+                    _ => .Ambiguous
+                }
+            } else {
+                .Ambiguous
+            }
+            match res {
+                .Unique { kind: .TraitOp, .. } => { saw_trait_op = true }
+                .Unique { callee, kind: .SlotFn } => {
+                    if symbol_owner(callee) is .Some(ow) { let _ = slot_owners.insert(ow) }
+                }
+                _ => ()
+            }
+            record_dot_resolution(mut resolved, ctx.path, move key, move res)
+        }
+    }
+
+    let (trait_owner_names, live_targets) = classify_dot_catalog(
+        mut read.cs, read.entries.view_of(), slot_owners, saw_trait_op, rp, mut cache,
+    )?
+    DotScanResult { resolved, trait_owner_names, live_targets }
+}
+
+priv fn should_keep_open_dot(
+    od: blood.rewrite.Migration.OpenDot, res: Option<DotResolution>,
+    renames: std.BTreeMap<str, Vec<str>>, scan: DotScanResult,
+) -> bool {
+    let .Some(.Unique { callee, kind }) = res else { return true }
+    let target = canon_symbol_key(od.target)
+    if callee == target { return true }
+    // Check renamed targets and owners in both `.PreRename` and `.PostRename`: an already-upgraded
+    // dependency can return the new owner type on a fault-free stage without spelling the old name.
+    if renames.get_view(target) is .Some(tos) && tos.contains(callee) { return true }
+    let owner_renamed = false
+    if symbol_owner(target) is .Some(ow) && renames.get_view(ow) is .Some(tos) {
+        owner_renamed = true
+        for to in tos.view_of() {
+            if callee == canon_symbol_key("$to.${od.member}") { return true }
+        }
+    }
+    let is_trait_fallback = match kind {
+        .TraitOp => true
+        .SlotFn => symbol_owner(callee) is .Some(co) && scan.trait_owner_names.contains(co)
+        .ServiceOp | .StaticTraitOp => false
+    }
+    // A removed inherent method, removed trait op, or renamed owner can silently fall through to a
+    // trait op (`DotTier.TraitMethod`) or trait helper (`DotTier.TraitHelper`) on the receiver.
+    is_trait_fallback && (owner_renamed || !scan.live_targets.contains(target))
+}
+
+priv fn apply_dot_note_filter(
+    mut rp: RewritePlan, cands: DotCandidates, scan: DotScanResult,
+    migration: blood.rewrite.Migration,
+) {
+    let renames: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for rule in migration.rules {
+        if rule is .Rename { from, to, .. } {
+            let fk = canon_symbol_key(from)
+            let list = renames.remove(fk) ?? []
+            list.push(canon_symbol_key(to))
+            renames.insert(fk, move list)
+        }
+    }
+    let empty_idx = FileEditIndex {}
+    for rel in cands.paths.items_view() {
+        let .Some(file_res) = scan.resolved.get_view(rel) else { continue }
+        let .Some(pf) = rp.files.remove(rel) else { continue }
+        let idx_opt = cands.edit_indexes.get_view(rel)
+        let kept: Vec<blood.rewrite.Migration.Note> = Vec.with_capacity(pf.notes.len())
+        for n in move pf.notes {
+            let keep = match n.open_dot {
+                .None => true
+                .Some(od) => {
+                    let shifted = match idx_opt {
+                        .Some(idx) => shift_deferred_span(idx, od.from, od.to)
+                        .None => shift_deferred_span(empty_idx, od.from, od.to)
+                    }
+                    let res: Option<DotResolution> = match shifted {
+                        .Some((from, to)) => file_res.get_cloned(DotSiteKey { from, to, member: od.member.clone() })
+                        .None => .None
+                    }
+                    should_keep_open_dot(od, res, renames, scan)
+                }
+            }
+            if keep { kept.push(move n) }
+        }
+        pf.notes = move kept
+        if pf.edits.len() > 0 || pf.replace_passes.len() > 0 || pf.leading_dot_edits.len() > 0 || pf.notes.len() > 0 {
+            rp.files.insert(rel.clone(), move pf)
+        }
+    }
+}
+
+/// Drop non-blocking open-dot notes in `rp` whose call site uniquely resolves in `CheckCore` to a
+/// different callee.
+///
+/// Uses the pre-rename snapshot when it staged without a retired-symbol overlay, or the
+/// post-rename snapshot when `.Rename` edits may clear the retired symbols. Strictly fail-open on
+/// store-open, staging (`StageRejected`), or query failures so an unstageable workspace or
+/// incompatible pre-upgrade `.blood` store never aborts `.Rename`/`.Note`; only concurrent
+/// `stale_file` digest drift and `invalid_edit` override failures return `.Err`.
+priv fn refine_open_dot_notes(
+    mut disk: blood.drive_core.Disk, root: str, move program: blood.drive_core.PkgProgram,
+    migration: blood.rewrite.Migration, filters: [(str, str)], opts: RewriteOptions,
+    fmt: blood.diag.RenderFormat, mut rp: RewritePlan, mut prof: blood.drive_core.RunProfile,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
+    if rp.blocked.len() > 0 { return .Ok(()) }
+    let snapshot: DotCheckSnapshot = if rp.used_retired_overlay {
+        if rp.retired_remaining || !has_any_rename_edit(rp) { return .Ok(()) }
+        .PostRename
+    } else {
+        .PreRename
+    }
+    let cands = collect_dot_candidates(rp, snapshot)
+    if cands.paths.len() == 0 { return .Ok(()) }
+
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let overrides: Vec<Qv2Override> = if snapshot is .PostRename {
+            match build_planned_overrides(mut disk, root, opts.max_file_bytes, fmt, rp, .PostRename) {
+                .Ok((ovs, _)) => ovs
+                .Err(err) => return .Err(err)
+            }
+        } else {
+            []
+        }
+        let sp_open = blood.drive_core.start_span(mut prof, .OpenStore)
+        let opened = open_rewrite_check_env(mut disk, root, opts, fmt, rewrite_check_names(filters))
+        let _ = blood.drive_core.finish_span(mut prof, sp_open)
+        let (env, store_lease, scratch_db) = match move opened {
+            .Ok(triple) => move triple
+            .Err(_) => return .Ok(())
+        }
+        defer release_cli_store_lease(move store_lease)
+        defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
+
+        let prepared = prepare_rewrite_read_profiled(
+            mut env, root, move program, overrides, fmt, mut prof, .Some(cands.paths.clone()),
+        )
+        let read = match move prepared {
+            .Ok(r) => move r
+            .Err(_) => return .Ok(())
+        }
+        if reconcile_rewrite_digests(read.program, read.observed, .Verify, fmt, mut rp) is .Err(err) {
+            read.cs.close()
+            return .Err(err)
+        }
+        let mounted_std = env.lib.paths.len() != 0
+        let sp_scan = blood.drive_core.start_span(mut prof, .Prepare)
+        let scan_res = try collect_resolved_dot_sites(mut read, mounted_std, cands, rp)
+        let _ = blood.drive_core.finish_span(mut prof, sp_scan)
+        read.cs.close()
+        let .Ok(scan) = move scan_res else { return .Ok(()) }
+        apply_dot_note_filter(mut rp, cands, scan, migration)
+        .Ok(())
+    }
+}

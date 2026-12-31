@@ -43,12 +43,17 @@ priv fn provide_callee_is_export(env: Env, path: blood.SlotPath) -> bool {
     sig.node is blood.SigNode.Fn { needs, export_name: Option.Some { .. }, .. } && needs.len() == 0
 }
 
-/// Whether `env` may call a same-package needs-free `@export` root: only another root (a test, the
-/// manifest's `main`, or a needs-free `@export`, `provide_primary_root`). An `@export` with
-/// `needs` is no root, since any same-package function may call it, so letting it call a root would
-/// let a plain helper reach a root's `provide { std.Unsafe }` (D4) through it.
+/// Whether `env` may call a same-package needs-free `@export` root: another primary root (a test,
+/// the manifest's `main`, or an FFI-enabled needs-free `@export`, `provide_primary_root`), or a
+/// top-level needs-free `@export` in the same non-external package
+/// (`provide_is_local_needs_free_export`). A depended-on workspace member without an incoming
+/// `allow_ffi: true` edge gets `allow_ffi: false`, so neither sibling export holds ambient
+/// `pkg.caps`, `Cap.Ffi`, or `std.Unsafe`, while both stay behind the same caller guard
+/// (externally derived items are narrowed to `is_external: true`). An `@export` with `needs` is
+/// no root, since any same-package function may call it, so letting it call a root would let a
+/// plain helper reach a root's `provide { std.Unsafe }` (D4) through it.
 priv fn provide_may_call_same_pkg_export(env: Env) -> bool {
-    provide_primary_root(env)
+    provide_primary_root(env) || provide_is_local_needs_free_export(env)
 }
 
 pub fn cstr_text_ok(s: str) -> bool {
@@ -66,7 +71,8 @@ pub fn cstr_static_sig_args_ok(env: Env, owner_sig: blood.Sig, callee: Target, a
 }
 
 /// Whether the callee at `path` is a program-root `main` function (`provide_fn_is_entry`):
-/// parameterless, non-generic, unexported `Fn` whose raw bound name satisfies `provide_entry_name`.
+/// public, parameterless, non-generic, unexported `Fn` whose raw bound name satisfies
+/// `provide_entry_name`. Missing `env.row_vis` entries fail closed as public.
 priv fn provide_callee_is_main_root(env: Env, path: blood.SlotPath) -> bool {
     if path.slots.len() == 0 {
         return env.subject_kind is .TopFn && provide_is_entry(env)
@@ -74,6 +80,7 @@ priv fn provide_callee_is_main_root(env: Env, path: blood.SlotPath) -> bool {
     let .Some(row) = blood.row_at(env.sigs, path) else { return false }
     let r = row.to_u64()
     if r >= env.sigs.names.len() { return false }
+    if r < env.row_vis.len() && env.row_vis[r] is .Private { return false }
     provide_fn_is_entry(env.sigs.sig_view(r), env.sigs.names[r])
 }
 
@@ -204,35 +211,90 @@ priv fn provide_authority(env: Env, s: State, r: Request, at: blood.Site) -> Pro
     ProvideAuth { avail: eff, check_avail: check_eff, ceiling, outer }
 }
 
-/// Law S1: whether layer `p` charges `Ffi` only for raw `extern service`s this body's caller
-/// handed it (`provide_held`, never `r.provided`, where a lazy bundle member sits unattained):
-/// wiring `layer Host: S needs { S, Raw }` inside `needs { Raw }` hands out nothing beyond `Raw`.
-/// A platform bridge layer (its `Ffi` an `@intrinsic` op's, written only in std or the
-/// compiler), one that needs `std.os.Libc`, an unheld or `@indirect` extern (its `Unsafe` no held
-/// raw extern grants), or no raw extern never qualifies.
-priv fn provide_layer_ffi_held(env: Env, p: blood.SlotPath, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
-    if provide_is_platform_bridge(env, p) { return false }
+/// Effective authority at `(env, r)` widened by `Cap.Unsafe` when `providers` directly names an
+/// allowed `std.Unsafe` entry admitted by both `ceiling` and `r.cap_clamp`.
+priv fn provide_sibling_authority(
+    env: Env,
+    s: State,
+    r: Request,
+    providers: Vec<Provided>,
+    at: blood.Site,
+) -> ProvideAuth fails { blood.Rejected, blood.Unsupported } {
+    let auth = provide_authority(env, s, r, at)?
+    let bit = blood.Cap.Unsafe.bit()
+    let no_authority = r.in_plain_fn || body_no_authority(s)
+    if no_authority || (auth.avail & bit) != 0 || (auth.ceiling & bit) == 0
+        || !provide_unsafe_root(env)
+    {
+        return auth
+    }
+    if r.cap_clamp is .Some(clamp) && (clamp & bit) == 0 { return auth }
+    let in_nested_body = body_is_nested(s)
+    for entry in providers {
+        let p = entry.path
+        if !provide_is_std_unsafe(env, p, at)? { continue }
+        if (provide_entry_caps(env, entry, at)?.0 & bit) == 0 { continue }
+        if provide_one_allowed(
+            env, no_authority, in_nested_body, auth.avail, auth.ceiling, r.cap_clamp, p, at,
+        )? {
+            auth.avail |= bit
+            auth.check_avail |= bit
+            return auth
+        }
+    }
+    auth
+}
+
+/// Law S1: classifies a layer's foreign `needs` relative to the enclosing body's own declared
+/// `needs` (`provide_held`, never `r.provided`, where a lazy bundle member sits unattained).
+/// Platform-bridge layers and layers with no raw (non-bridge) `extern service` return `.None`;
+/// a non-bridge layer with raw externs separates held non-`@indirect` raw externs (alone or mixed
+/// with platform-bridge foreign services such as `std.os.Libc`) from any unheld or `@indirect`
+/// raw extern, so a bridge's `Cap.Ffi` bit in `avail` cannot authorize an unheld raw extern
+/// outside an authorized root entry.
+priv fn provide_layer_ffi(env: Env, p: blood.SlotPath, at: blood.Site) -> blood.LayerFfi fails { blood.Rejected, blood.Unsupported } {
+    if provide_is_platform_bridge(env, p) { return .None }
     let sig = nominal_sig_view(env, p, at)?
-    let blood.SigNode.Layer { needs, .. } = sig.node else { return false }
+    let blood.SigNode.Layer { needs, .. } = sig.node else { return .None }
     let saw_raw = false
+    let saw_bridge = false
     for q in needs {
         let rq = need_path(env, p, q, at)?
         if nominal_sig_view(env, rq, at)?.node is blood.SigNode.Service { foreign, .. } && foreign {
-            if !provide_raw_extern(env, rq, at)? || provide_indirect(env, rq, at)? || !provide_held(env, rq, at)? { return false }
-            saw_raw = true
+            if provide_raw_extern(env, rq, at)? {
+                if provide_indirect(env, rq, at)? || !provide_held(env, rq, at)? { return .RawUnheld }
+                saw_raw = true
+            } else if provide_is_platform_bridge(env, rq) {
+                saw_bridge = true
+            } else {
+                return .RawUnheld
+            }
         }
     }
-    saw_raw
+    if !saw_raw { .None }
+    else if saw_bridge { .RawHeldAndBridge }
+    else { .RawHeld }
 }
 
 /// Whether a layer provider costing `cost` is allowed under Law S1 at a site with `(avail, ceiling, cap_clamp)`.
 /// Shared by `Check` (`provide_one_allowed`) and `Access` (transitive `FactsSig.host_reach` check).
-pub fn provide_layer_cost_allowed(no_authority: bool, avail: u32, ceiling: u32, cap_clamp: Option<u32>, cost: u32, ffi_held: bool) -> bool {
+/// Outside an authorized root entry (`entry_allowed && !no_authority`), `avail`'s `Cap.Ffi` covers
+/// platform-bridge foreign needs only; every raw (non-bridge) `extern service` in a non-bridge
+/// layer's `needs` must be non-`@indirect` and held by the enclosing body.
+pub fn provide_layer_cost_allowed(no_authority: bool, entry_allowed: bool, avail: u32, ceiling: u32, cap_clamp: Option<u32>, cost: u32, ffi: blood.LayerFfi) -> bool {
+    let ffi_bit = blood.Cap.Ffi.bit()
+    if !(entry_allowed && !no_authority) {
+        match ffi {
+            .None => ()
+            .RawUnheld => return false
+            .RawHeld | .RawHeldAndBridge => if no_authority { return false }
+        }
+    }
     if cost == 0u32 || (cost & avail) == cost { return true }
     if no_authority || (cost & ceiling) != cost { return false }
-    let non_ffi = cost & ~blood.Cap.Ffi.bit()
+    let non_ffi = cost & ~ffi_bit
     if cap_clamp is Option.Some(clamp) && (non_ffi & clamp) != non_ffi { return false }
-    ffi_held && (cost & blood.Cap.Ffi.bit()) != 0u32 && (non_ffi & avail) == non_ffi
+    ffi is .RawHeld && (cost & ffi_bit) != 0u32 && (non_ffi & avail) == non_ffi
 }
 
 /// Typed `ServiceRefusal` for a layer provider that failed `provide_layer_cost_allowed`.
@@ -256,11 +318,13 @@ pub fn provide_layer_refusal(has_pkg: bool, is_test: bool, external: bool, test_
 
 priv fn provide_one_allowed(env: Env, in_plain_fn: bool, in_nested_body: bool, avail: u32, ceiling: u32, cap_clamp: Option<u32>, p: blood.SlotPath, at: blood.Site) -> bool fails { blood.Rejected, blood.Unsupported } {
     let cost = provide_charge(env, in_plain_fn, in_nested_body, p, at)?
+    if provide_is_layer(env, p, at)? {
+        return provide_layer_cost_allowed(in_plain_fn, provide_entry_allowed(env), avail, ceiling, cap_clamp, cost, provide_layer_ffi(env, p, at)?)
+    }
     if cost == 0u32 || (cost & avail) == cost { return true }
     if !in_plain_fn && provide_unsafe_root(env) && provide_is_std_unsafe(env, p, at)? { return true }
     if in_plain_fn || (cost & ceiling) != cost { return false }
-    if provide_held(env, p, at)? { return true }
-    provide_layer_cost_allowed(false, avail, ceiling, cap_clamp, cost, provide_layer_ffi_held(env, p, at)?)
+    provide_held(env, p, at)?
 }
 
 priv fn provide_layer_service_names(env: Env, p: blood.SlotPath, at: blood.Site) -> Vec<str> fails { blood.Unsupported } {
@@ -296,15 +360,16 @@ priv fn provide_unattained_refusal(env: Env, s: State, in_plain_fn: bool, p: blo
     Option<blood.ServiceRefusal>.None
 }
 
-/// Law S1: a definition cannot provide a provider whose charge exceeds own_needs ∪ outer_provided. A
-/// root holds every host capability but never `Unsafe`: only std and the compiler, the trusted
-/// homes, provide `std.Unsafe` without asking a caller for it, and a library wires a raw
-/// `extern service` only with one its caller handed it.
+/// Law S1: a definition cannot provide a provider whose charge exceeds own_needs union
+/// outer_provided (plus `Cap.Unsafe` when an allowed `std.Unsafe` sits in the same `provide`).
+/// A root holds every allowed host capability except `Unsafe`: only std, the compiler, and a
+/// local `ffi` primary root (`provide_unsafe_root`) open `std.Unsafe` without a caller handing
+/// it over, and a library wires a raw `extern service` only with one its caller handed it.
 priv fn provide_check_attainable(env: Env, s: State, r: Request, providers: Vec<Provided>, at: blood.Site) fails { blood.Rejected, blood.Unsupported } {
     if provide_platform_home(env) || providers.len() == 0 { return }
     let no_authority = r.in_plain_fn || body_no_authority(s)
     let in_nested_body = body_is_nested(s)
-    let auth = provide_authority(env, s, r, at)?
+    let auth = provide_sibling_authority(env, s, r, providers, at)?
     let ceiling = auth.ceiling
     for entry in providers {
         let p = entry.path

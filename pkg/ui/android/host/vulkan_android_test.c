@@ -33,18 +33,30 @@ typedef jobject jclass;
 typedef jobject jstring;
 typedef jobject jintArray;
 typedef jobject jfloatArray;
+typedef jobject jbyteArray;
+typedef jobject jbooleanArray;
+typedef int8_t jbyte;
 typedef int32_t jint;
+typedef int64_t jlong;
 typedef int32_t jsize;
 typedef uint16_t jchar;
 typedef float jfloat;
 typedef uint8_t jboolean;
 typedef struct _jmethodID *jmethodID;
 typedef struct _jfieldID *jfieldID;
+typedef struct {
+    const char *name;
+    const char *signature;
+    void *fnPtr;
+} JNINativeMethod;
 typedef const struct JNINativeInterface_ *JNIEnv;
 
 #define JNI_FALSE 0u
+#define JNI_TRUE 1u
 #define JNI_OK 0
+#define JNI_ERR (-1)
 #define JNI_EDETACHED (-2)
+#define JNI_ABORT 2
 #define JNI_VERSION_1_6 0x00010006
 
 struct JNIInvokeInterface_ {
@@ -81,11 +93,35 @@ struct JNINativeInterface_ {
     void (*GetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, jint *);
     jfloatArray (*NewFloatArray)(JNIEnv *, jsize);
     void (*GetFloatArrayRegion)(JNIEnv *, jfloatArray, jsize, jsize, jfloat *);
+    jobject (*NewLocalRef)(JNIEnv *, jobject);
+    jclass (*GetObjectClass)(JNIEnv *, jobject);
+    jstring (*NewStringUTF)(JNIEnv *, const char *);
+    jboolean (*CallBooleanMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jsize (*GetArrayLength)(JNIEnv *, jobject);
+    jbyte *(*GetByteArrayElements)(JNIEnv *, jbyteArray, jboolean *);
+    void (*ReleaseByteArrayElements)(JNIEnv *, jbyteArray, jbyte *, jint);
+    jbyteArray (*NewByteArray)(JNIEnv *, jsize);
+    void (*SetByteArrayRegion)(JNIEnv *, jbyteArray, jsize, jsize, const jbyte *);
+    void (*GetBooleanArrayRegion)(JNIEnv *, jbooleanArray, jsize, jsize, jboolean *);
+    void (*SetBooleanArrayRegion)(JNIEnv *, jbooleanArray, jsize, jsize, const jboolean *);
+    jint (*MonitorEnter)(JNIEnv *, jobject);
+    jint (*MonitorExit)(JNIEnv *, jobject);
+    jint (*RegisterNatives)(JNIEnv *, jclass, const JNINativeMethod *, jint);
 };
 
 #include "text_android.h"
 #include "text_android.c"
+#include "text_atlas_android.h"
+#include "../../ui_clips.h"
+
+static bool g_fail_atlas_malloc = false;
+static void *test_atlas_malloc(size_t size) {
+    if (g_fail_atlas_malloc) return NULL;
+    return malloc(size);
+}
+#define malloc test_atlas_malloc
 #include "text_atlas_android.c"
+#undef malloc
 
 typedef enum FakeKind {
     FK_CLASS,
@@ -805,8 +841,11 @@ static int run_android_text_tests(void) {
     int calls = g_width_calls;
     const uint8_t word[] = "one";
     CHECK(blood_android_text_measure(text, word, 3, 14, 0, NULL, 0) > 0);
-    CHECK(blood_android_text_measure(text, word, 3, 14.01f, 0, NULL, 0) > 0);
+    CHECK(blood_android_text_measure(text, word, 3, 14.005f, 0, NULL, 0) > 0);
     CHECK(g_width_calls == calls + 1);
+    CHECK(blood_android_text_measure(text, word, 3, 14.01f, 0, NULL, 0) > 0);
+    CHECK(g_width_calls == calls + 2 && g_fake_paint->as.paint.size == 897.0f / 64.0f);
+    calls = g_width_calls - 1;
     CHECK(blood_android_text_measure(text, word, 3, 14, 1, NULL, 0) > 0);
     CHECK(blood_android_text_measure(text, word, 3, 15, 1, NULL, 0) > 0);
     CHECK(blood_android_text_measure(text, (const uint8_t *)"ony", 3, 15, 1, NULL, 0) > 0);
@@ -832,6 +871,21 @@ static int run_android_text_tests(void) {
     blood_android_text_free_bitmap(&tracked);
     CHECK(blood_android_text_measure(text, word, 3, 14, 384u << 8, NULL, 0) > 0);
     CHECK(!g_features && nearf(g_spacing, 640.0f / 4096.0f));
+
+    // Encoded handles receive pre-quantized dp * scale (physical px): do not
+    // re-quantize across an integer-px boundary and clamp at 4096 px, not 1023.98.
+    BloodAndroidText *enc_text = blood_android_text_create_for_target(&g_fake_vm, true);
+    CHECK(enc_text != NULL);
+    CHECK(blood_android_text_measure(enc_text, word, 3, 52.996f, 0, NULL, 0) > 0);
+    CHECK(g_fake_paint->as.paint.size == 52.996f);
+    CHECK(blood_android_text_measure(enc_text, word, 3, 1312.5f, 0, NULL, 0) > 0);
+    CHECK(g_fake_paint->as.paint.size == 1312.5f);
+    CHECK(blood_android_text_measure(enc_text, word, 3, 9000.0f, 0, NULL, 0) > 0);
+    CHECK(g_fake_paint->as.paint.size == (float)BLOOD_TEXT_MAX_PX_SIZE);
+    CHECK(blood_android_text_measure(enc_text, word, 3, NAN, 0, NULL, 0) == 0.0f);
+    CHECK(blood_android_text_measure(enc_text, word, 3, INFINITY, 0, NULL, 0) == 0.0f);
+    CHECK(blood_android_text_measure(enc_text, word, 3, -1.0f, 0, NULL, 0) == 0.0f);
+    blood_android_text_destroy(enc_text);
 
     // Fractional word and space advances are not rounded up to whole pixels/dp,
     // so summing words matches measuring the whole phrase (including >256 UTF-16 units).
@@ -1028,7 +1082,7 @@ static int run_text_scratch_tests(void) {
     g_ink_rgb = 0xffb520;
     BloodAndroidTextBitmap b1;
     CHECK(blood_android_text_rasterize(
-        t1, (const uint8_t *)"wide color", 10u, 16.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b1));
+        t1, (const uint8_t *)"wide col😀", 12u, 16.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b1));
     CHECK(b1.argb != NULL && b1.alpha == NULL);
     CHECK(g_bitmap_creates == bmp0 + 1);
     CHECK(g_canvas_creates == cnv0 + 1);
@@ -1036,12 +1090,12 @@ static int run_text_scratch_tests(void) {
     CHECK(g_draw_rect_clears == clr0);
     blood_android_text_free_bitmap(&b1);
 
-    // Smaller run with positive left bearing reuses scratch and sees zero stale color pixels.
+    // Smaller non-ASCII run with positive left bearing reuses scratch and sees zero stale color pixels.
     g_ink_rgb = 0xffffff;
     g_bounds_left = 4;
     BloodAndroidTextBitmap b2;
     CHECK(blood_android_text_rasterize(
-        t1, (const uint8_t *)"hi", 2u, 12.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b2));
+        t1, (const uint8_t *)"h\xc3\xad", 3u, 12.0f, 0u, NULL, 0u, 2.0f, UINT32_MAX, &b2));
     CHECK(b2.alpha != NULL && b2.argb == NULL);
     CHECK(g_bitmap_creates == bmp0 + 1);
     CHECK(g_canvas_creates == cnv0 + 1);
@@ -1184,8 +1238,9 @@ static int run_text_atlas_perf_tests(void) {
     CHECK(atlas_get_or_insert(a, 0u, 224u, (const uint8_t *)"zz", 2u, NULL, 0u, white, &out_e, &out_p) == LOOKUP_FULL);
     CHECK(fc.raster_calls == raster_before);
 
-    // 4. In shape(), LOOKUP_FULL clears plane, rasterizes only once, keeps metrics cache,
-    //    and resets dirty rect to full width.
+    // 4. In shape(), LOOKUP_FULL compacts the two live entries from the previous
+    //    frame plus the new run, rasterizes only once, keeps metrics cache, and
+    //    marks only the repacked bounding box dirty (3 x 10x12 -> [0, 34) x [0, 14)).
     uint32_t metrics_before = fc.metrics_calls;
     uint64_t gen_before = blood_android_text_atlas_generation(a);
     TextRun rnew = make_test_run(0u, 2u, 224u, 12u, 34u, 56u);
@@ -1195,7 +1250,7 @@ static int run_text_atlas_perf_tests(void) {
     CHECK(fc.raster_calls == raster_before + 1u);
     CHECK(fc.metrics_calls == metrics_before);
     CHECK(blood_android_text_atlas_take_dirty_rect(a, &x0, &y0, &x1, &y1));
-    CHECK(x0 == 0u && x1 == 256u && y0 == 0u && y1 == 14u);
+    CHECK(x0 == 0u && x1 == 34u && y0 == 0u && y1 == 14u);
     // 1 px outer border remains zeroed after clear_plane.
     const uint8_t *px = blood_android_text_atlas_pixels(a, NULL);
     CHECK(px[0] == 0u && px[256u] == 0u && px[256u + 11u] == 0u && px[13u * 256u + 1u] == 0u);
@@ -1436,7 +1491,7 @@ static int run_text_locale_tests(void) {
 }
 
 static int run_text_atlas_descender_clip_tests(void) {
-    // At 15 pt (size_milli 240), fake primary metrics are asc=12, desc=3 (h=15).
+    // At 15 pt (size_milli 960), fake primary metrics are asc=12, desc=3 (h=15).
     // At scale 2.0, simulate a fallback glyph bitmap extending to asc=13 dp and
     // desc=9 dp (h=44 px, baseline_y=26 px), overhanging both edges of rh=15.
     AtlasFakeCtx fc = { .w = 40u, .h = 44u, .baseline_y = 26 };
@@ -1457,7 +1512,7 @@ static int run_text_atlas_descender_clip_tests(void) {
 
     // 1. No parent clip: vertical clip expands to cover the full quad while
     //    horizontal [rx, rx + rw] stays exact.
-    TextRun tr = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    TextRun tr = make_test_run(0u, wlen, 960u, 0u, 0u, 0u);
     tr.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 15.0f };
     CHECK(blood_android_text_atlas_shape(a, &tr, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
     CHECK(bn == 1u && on == 0u);
@@ -1486,7 +1541,7 @@ static int run_text_atlas_descender_clip_tests(void) {
         .rect = { 10.0f, 40.0f, 80.0f, 28.0f },
         .radii = { 4.0f, 4.0f, 4.0f, 4.0f },
     };
-    TextRun itr = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    TextRun itr = make_test_run(0u, wlen, 960u, 0u, 0u, 0u);
     itr.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 15.0f };
     itr.align = UI_RUN_CLIP_INDEX | UI_RUN_BANDED;
     uint32_t ref_ix = 0u;
@@ -1500,7 +1555,7 @@ static int run_text_atlas_descender_clip_tests(void) {
     CHECK(nearf(q[0].clip_radii[2], 4.0f) && nearf(q[0].clip_radii[3], 4.0f));
 
     // 5. Run fitting inside rh stays at [ry, ry + rh].
-    TextRun fit = make_test_run(0u, wlen, 240u, 0u, 0u, 0u);
+    TextRun fit = make_test_run(0u, wlen, 960u, 0u, 0u, 0u);
     fit.rect = (blood_f32x4){ 10.0f, 50.0f, 100.0f, 40.0f };
     CHECK(blood_android_text_atlas_shape(a, &fit, 1u, word, wlen, NULL, 0u, q, 1u, &bn, &on));
     CHECK(bn == 1u);
@@ -1521,12 +1576,676 @@ static int run_text_atlas_descender_clip_tests(void) {
     return 0;
 }
 
+static void sim_gpu_upload(uint8_t *gpu, const BloodAndroidTextAtlas *p,
+                           uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    if (p->stride == 1u) {
+        x0 &= ~3u;
+        uint32_t ax1 = (x1 + 3u) & ~3u;
+        x1 = ax1 > p->dim ? p->dim : ax1;
+    }
+    size_t row_bytes = (size_t)p->dim * p->stride;
+    size_t copy_bytes = (size_t)(x1 - x0) * p->stride;
+    for (uint32_t y = y0; y < y1; ++y) {
+        memcpy(gpu + (size_t)y * row_bytes + (size_t)x0 * p->stride,
+               p->pixels + (size_t)y * row_bytes + (size_t)x0 * p->stride,
+               copy_bytes);
+    }
+}
+
+static bool sim_gpu_border_zero(const uint8_t *gpu, const BloodAndroidTextAtlas *p,
+                                uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (x == 0u || y == 0u || x + w >= p->dim || y + h >= p->height) return false;
+    size_t row_bytes = (size_t)p->dim * p->stride;
+    for (uint32_t cx = x - 1u; cx <= x + w; ++cx) {
+        for (uint32_t c = 0u; c < p->stride; ++c) {
+            if (gpu[(size_t)(y - 1u) * row_bytes + (size_t)cx * p->stride + c] != 0u) return false;
+            if (gpu[(size_t)(y + h) * row_bytes + (size_t)cx * p->stride + c] != 0u) return false;
+        }
+    }
+    for (uint32_t cy = y; cy < y + h; ++cy) {
+        for (uint32_t c = 0u; c < p->stride; ++c) {
+            if (gpu[(size_t)cy * row_bytes + (size_t)(x - 1u) * p->stride + c] != 0u) return false;
+            if (gpu[(size_t)cy * row_bytes + (size_t)(x + w) * p->stride + c] != 0u) return false;
+        }
+    }
+    return true;
+}
+
+static int run_text_atlas_compact_tests(void) {
+    const uint8_t keys[] = "s0s1s2s3s4l0n0n1";
+    const uint32_t klen = (uint32_t)(sizeof(keys) - 1u);
+    BloodAndroidTextQuad q[2];
+    uint32_t bn = 0u, on = 0u;
+
+    for (uint32_t is_color = 0u; is_color < 2u; ++is_color) {
+        AtlasFakeCtx fc = { .w = 200u, .h = 20u, .color = is_color != 0u };
+        BloodAndroidTextSource src = {
+            .ctx = &fc,
+            .rasterize = atlas_fake_rasterize,
+            .font_metrics = atlas_fake_metrics,
+            .free_bitmap = blood_android_text_free_bitmap,
+            .encoded = is_color == 0u,
+        };
+        BloodAndroidTextAtlas *a = blood_android_text_atlas_create(256u, 1.0f, &src);
+        CHECK(a != NULL);
+
+        // Fill 5 stale shelves (each 200x20 occupies its own shelf in 256-wide atlas).
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            TextRun tr = make_test_run(i * 2u, 2u, 224u, 200u, 50u, (uint8_t)(10u + i));
+            CHECK(blood_android_text_atlas_shape(a, &tr, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+            CHECK(bn == 1u);
+        }
+        BloodAndroidTextAtlas *p = is_color ? blood_android_text_atlas_color(a, NULL) : a;
+        CHECK(p != NULL);
+        CHECK(p->stride == (is_color ? 4u : 1u));
+
+        // Advance frame_seq past the 5 stale entries, then insert one narrow live entry.
+        a->frame_seq += 5u;
+        if (a->color) a->color->frame_seq = a->frame_seq;
+        fc.w = 24u;
+        fc.h = 12u;
+        TextRun live = make_test_run(10u, 2u, 224u, 30u, 180u, 90u);
+        CHECK(blood_android_text_atlas_shape(a, &live, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        CHECK(bn == 1u);
+        uint32_t old_used = p->shelf_y + p->shelf_h + 1u;
+        CHECK(old_used > 100u);
+        (void)blood_android_text_atlas_take_dirty_rect(p, NULL, NULL, NULL, NULL);
+
+        // Simulate a GPU image holding stale 0xFF texels everywhere before compaction.
+        size_t gpu_bytes = (size_t)p->dim * p->height * p->stride;
+        uint8_t *gpu = (uint8_t *)malloc(gpu_bytes);
+        CHECK(gpu != NULL);
+        memset(gpu, 0xFF, gpu_bytes);
+
+        // 1. Compaction keeps only the live 24x12 entry at (1, 1) and marks only
+        //    [0, 26) x [0, 14) dirty instead of [0, 256) x [0, old_used).
+        uint64_t gen0 = p->generation;
+        CHECK(compact_plane(p, a->frame_seq));
+        CHECK(p->generation == gen0 + 1u);
+        CHECK(p->entry_count == 1u);
+        uint32_t x0 = 0u, y0 = 0u, x1 = 0u, y1 = 0u;
+        CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        CHECK(x0 == 0u && x1 == 26u && y0 == 0u && y1 == 14u);
+        CHECK(y1 < old_used && x1 < p->dim);
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        CHECK(sim_gpu_border_zero(gpu, p, 1u, 1u, 24u, 12u));
+        // Rows >= new_used were not uploaded and still hold stale 0xFF in the simulated GPU.
+        CHECK(gpu[(size_t)20u * p->dim * p->stride + 4u * p->stride] == 0xFFu);
+
+        // 2. Next allocation on the same shelf past dirty_right (x=26) and a wide
+        //    allocation on a new shelf past new_used (y=14) both upload their full
+        //    1 px zero gutter over the stale GPU texels.
+        fc.w = 16u;
+        fc.h = 10u;
+        TextRun n0 = make_test_run(12u, 2u, 224u, 90u, 40u, 210u);
+        CHECK(blood_android_text_atlas_shape(a, &n0, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        CHECK(bn == 1u);
+        CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        CHECK(x0 == 25u && x1 == 43u && y0 == 0u && y1 == 12u);
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        CHECK(sim_gpu_border_zero(gpu, p, 26u, 1u, 16u, 10u));
+
+        fc.w = 220u;
+        fc.h = 16u;
+        TextRun n1 = make_test_run(14u, 2u, 224u, 120u, 120u, 10u);
+        CHECK(blood_android_text_atlas_shape(a, &n1, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        CHECK(bn == 1u);
+        CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        CHECK(x0 == 0u && x1 == 222u && y0 == 13u && y1 == 31u);
+        sim_gpu_upload(gpu, p, x0, y0, x1, y1);
+        CHECK(sim_gpu_border_zero(gpu, p, 1u, 14u, 220u, 16u));
+        free(gpu);
+
+        // 3. OOM fallback clears the plane with clear_plane's dirty-rect contract.
+        uint64_t gen_oom = p->generation;
+        g_fail_atlas_malloc = true;
+        CHECK(!compact_plane(p, a->frame_seq));
+        g_fail_atlas_malloc = false;
+        CHECK(p->generation == gen_oom + 1u && p->entry_count == 0u);
+        if (is_color) {
+            CHECK(!blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        } else {
+            CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+            CHECK(x0 == 0u && x1 == 256u && y0 == 0u && y1 == 1u);
+        }
+
+        // 4. Empty repack (all entries stale, new_used == 0) clears cleanly.
+        fc.w = 12u;
+        fc.h = 8u;
+        CHECK(blood_android_text_atlas_shape(a, &live, 1u, keys, klen, NULL, 0u, q, 2u, &bn, &on));
+        (void)blood_android_text_atlas_take_dirty_rect(p, NULL, NULL, NULL, NULL);
+        uint64_t gen_empty = p->generation;
+        CHECK(!compact_plane(p, a->frame_seq + 10u));
+        CHECK(p->generation == gen_empty + 1u && p->entry_count == 0u);
+        if (is_color) {
+            CHECK(!blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+        } else {
+            CHECK(blood_android_text_atlas_take_dirty_rect(p, &x0, &y0, &x1, &y1));
+            CHECK(x0 == 0u && x1 == 256u && y0 == 0u && y1 == 1u);
+        }
+
+        blood_android_text_atlas_destroy(a);
+    }
+    return 0;
+}
+
+static int run_text_color_probe_tests(void) {
+    // Pure-ASCII detection (keycap sequences include U+FE0F/U+20E3 >= 0x80).
+    CHECK(text_is_ascii((const uint8_t *)"", 0u));
+    CHECK(text_is_ascii((const uint8_t *)"hello, world! 0-9 #*", 20u));
+    for (unsigned b = 0u; b < 256u; ++b) {
+        uint8_t byte = (uint8_t)b;
+        CHECK(text_is_ascii(&byte, 1u) == (b < 0x80u));
+    }
+    const uint8_t keycap[] = "1\xef\xb8\x8f\xe2\x83\xa3";
+    const uint8_t keycap_bare[] = "1\xe2\x83\xa3";
+    const uint8_t grin[] = "\xf0\x9f\x98\x80";
+    const uint8_t cafe[] = "caf\xc3\xa9";
+    CHECK(!text_is_ascii(keycap, sizeof(keycap) - 1u));
+    CHECK(!text_is_ascii(keycap_bare, sizeof(keycap_bare) - 1u));
+    CHECK(!text_is_ascii(grin, sizeof(grin) - 1u));
+    CHECK(!text_is_ascii(cafe, sizeof(cafe) - 1u));
+
+    // Transparent pixels are never treated as color regardless of RGB.
+    CHECK(!text_pixel_is_color(0x00ff0000u, 0xff161616u, true));
+    CHECK(!text_pixel_is_color(0x0000ff00u, 0xffedededu, true));
+    CHECK(!text_pixel_is_color(0x00000000u, 0xffffffffu, false));
+
+    // Exhaustive 256 x 255 check: zero false positives across SkAlpha255To256
+    // and c * a / 255 premultiply paired with rounded or truncated un-premultiply.
+    for (uint32_t c = 0u; c < 256u; ++c) {
+        uint32_t ink = 0xff000000u | (c << 16) | (c << 8) | c;
+        for (uint32_t a = 1u; a < 256u; ++a) {
+            uint32_t premul[3] = {
+                (c * (a + 1u)) >> 8,
+                (c * a) / 255u,
+                (c * a + 127u) / 255u,
+            };
+            for (size_t m = 0u; m < 3u; ++m) {
+                uint32_t pm = premul[m];
+                uint32_t unpremul[2] = {
+                    (pm * 255u + a / 2u) / a,
+                    (pm * 255u) / a,
+                };
+                for (size_t r = 0u; r < 2u; ++r) {
+                    uint32_t u = unpremul[r] > 255u ? 255u : unpremul[r];
+                    uint32_t gray = (a << 24) | (u << 16) | (u << 8) | u;
+                    CHECK(!text_pixel_is_color(gray, ink, true));
+                    for (unsigned shift = 0u; shift < 24u; shift += 8u) {
+                        uint32_t rgb = (ink & 0xffffffu) & ~(0xffu << shift);
+                        uint32_t px = (a << 24) | rgb | (u << shift);
+                        CHECK(!text_pixel_is_color(px, ink, true));
+                    }
+                }
+            }
+        }
+    }
+
+    // Regression case: default light text 0x161616 at a=150 -> p=12 -> u=20 (|d|*a = 300).
+    CHECK(!text_pixel_is_color(0x96141414u, 0xff161616u, true));
+    // Exact 510 boundary (2 * 255).
+    CHECK(!text_pixel_is_color(0xff181616u, 0xff161616u, true));
+    CHECK(text_pixel_is_color(0xff191616u, 0xff161616u, true));
+    CHECK(!text_pixel_is_color(0x661b1616u, 0xff161616u, true));
+    CHECK(text_pixel_is_color(0x661c1616u, 0xff161616u, true));
+    // Linear probe (!encoded) stays exact against white.
+    CHECK(text_pixel_is_color(0xfffeffffu, 0xffffffffu, false));
+
+    // Real color and monochrome-ish emoji pixels stay classified as color.
+    const uint32_t inks[2] = { 0xff161616u, 0xffedededu };
+    const uint32_t emoji_px[] = {
+        0xffe53935u, 0xffffb520u, 0xff1e88e5u, 0xff43a047u,
+        0xffffffffu, 0xff000000u, 0xff212121u, 0xff424242u,
+        0xffe0e0e0u, 0xff9e9e9eu, 0x40ffb520u,
+    };
+    for (size_t i = 0u; i < 2u; ++i) {
+        for (size_t j = 0u; j < sizeof(emoji_px) / sizeof(emoji_px[0]); ++j) {
+            CHECK(text_pixel_is_color(emoji_px[j], inks[i], true));
+        }
+    }
+
+    // End-to-end rasterize on an encoded handle.
+    BloodAndroidText *enc = blood_android_text_create_for_target(&g_fake_vm, true);
+    CHECK(enc != NULL);
+    BloodAndroidTextBitmap bmp;
+
+    // Pure-ASCII skips the color probe even if fake pixels differ from ink.
+    g_ink_rgb = 0xffb520;
+    CHECK(blood_android_text_rasterize(
+        enc, (const uint8_t *)"hello", 5u, 16.0f, 0u, NULL, 0u, 2.0f, 0xff161616u, &bmp));
+    CHECK(bmp.alpha != NULL && bmp.argb == NULL);
+    blood_android_text_free_bitmap(&bmp);
+
+    // Non-ASCII within Skia rounding (|0x11 - 0x16| * 0x40 = 320, in (255, 510]) stays alpha-only.
+    g_ink_rgb = 0x111111;
+    CHECK(blood_android_text_rasterize(
+        enc, cafe, sizeof(cafe) - 1u, 16.0f, 0u, NULL, 0u, 2.0f, 0xff161616u, &bmp));
+    CHECK(bmp.alpha != NULL && bmp.argb == NULL);
+    blood_android_text_free_bitmap(&bmp);
+
+    // Keycap and color emoji runs produce ARGB.
+    g_ink_rgb = 0x1e88e5;
+    CHECK(blood_android_text_rasterize(
+        enc, keycap, sizeof(keycap) - 1u, 16.0f, 0u, NULL, 0u, 2.0f, 0xff161616u, &bmp));
+    CHECK(bmp.argb != NULL && bmp.alpha == NULL);
+    blood_android_text_free_bitmap(&bmp);
+
+    g_ink_rgb = 0xffb520;
+    CHECK(blood_android_text_rasterize(
+        enc, grin, sizeof(grin) - 1u, 16.0f, 0u, NULL, 0u, 2.0f, 0xff161616u, &bmp));
+    CHECK(bmp.argb != NULL && bmp.alpha == NULL);
+    blood_android_text_free_bitmap(&bmp);
+
+    g_ink_rgb = 0xffffff;
+    blood_android_text_destroy(enc);
+    return 0;
+}
+
+#include "a11y_announce.h"
+
+static int run_a11y_announce_tests(void) {
+    BloodAndroidAnnouncements q = { 0 };
+    const uint8_t hi[] = "Hi";
+    CHECK(!blood_android_announce_push(NULL, hi, 2u, true));
+    CHECK(!blood_android_announce_push(&q, NULL, 0u, true));
+    CHECK(!blood_android_announce_push(&q, NULL, 4u, true));
+    CHECK(!blood_android_announce_push(&q, hi, 0u, true));
+    CHECK(!blood_android_announce_push(&q, hi, UINT64_MAX, true));
+    CHECK(!blood_android_announce_push(&q, hi, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES + 1u, true));
+    CHECK(q.len == 0u && q.count == 0u && q.buf == NULL);
+
+    // Reject ill-formed RFC 3629 UTF-8 (stray, overlong, surrogate, > U+10FFFF, truncated).
+    const struct { const uint8_t *bytes; size_t len; } bad[] = {
+        { (const uint8_t *)"\x80", 1u },
+        { (const uint8_t *)"\xC0\xAF", 2u },
+        { (const uint8_t *)"\xC1\xBF", 2u },
+        { (const uint8_t *)"\xE0\x9F\xBF", 3u },
+        { (const uint8_t *)"\xED\xA0\x80", 3u },
+        { (const uint8_t *)"\xED\xBF\xBF", 3u },
+        { (const uint8_t *)"\xF0\x8F\xBF\xBF", 4u },
+        { (const uint8_t *)"\xF4\x90\x80\x80", 4u },
+        { (const uint8_t *)"\xF5\x80\x80\x80", 4u },
+        { (const uint8_t *)"\xC2", 1u },
+        { (const uint8_t *)"\xE2\x82", 2u },
+        { (const uint8_t *)"\xF0\x9F\x98", 3u },
+        { (const uint8_t *)"ok\xFF", 3u },
+    };
+    for (size_t i = 0u; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        CHECK(!blood_android_announce_push(&q, bad[i].bytes, bad[i].len, true));
+    }
+    CHECK(q.len == 0u && q.count == 0u);
+
+    // Preserve raw UTF-8 (2/3/4-byte scalars, U+10FFFF, embedded NUL) in FIFO wire order.
+    const uint8_t multi[] = "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\xF4\x8F\xBF\xBF";
+    const uint8_t with_nul[] = { 'a', 0x00u, 'b' };
+    CHECK(blood_android_announce_push(&q, multi, sizeof(multi) - 1u, true));
+    CHECK(blood_android_announce_push(&q, with_nul, sizeof(with_nul), false));
+    CHECK(q.count == 2u);
+    CHECK(q.payload_bytes == (sizeof(multi) - 1u) + sizeof(with_nul));
+    CHECK(q.len == 2u * BLOOD_ANDROID_ANNOUNCE_HEADER_BYTES + q.payload_bytes);
+    CHECK(q.buf[0] == 1u && q.buf[1] == 13u && q.buf[2] == 0u && q.buf[3] == 0u && q.buf[4] == 0u);
+    CHECK(memcmp(q.buf + 5u, multi, 13u) == 0);
+    CHECK(q.buf[18] == 0u && q.buf[19] == 3u && q.buf[20] == 0u);
+    CHECK(q.buf[21] == 0u && q.buf[22] == 0u);
+    CHECK(memcmp(q.buf + 23u, with_nul, 3u) == 0);
+
+    // Clear resets queue and enforces the per-event count cap without corrupting prior items.
+    blood_android_announce_clear(&q);
+    CHECK(q.len == 0u && q.payload_bytes == 0u && q.count == 0u);
+    for (uint32_t i = 0u; i < BLOOD_ANDROID_MAX_ANNOUNCE_QUEUE; ++i) {
+        CHECK(blood_android_announce_push(&q, hi, 2u, (i & 1u) != 0u));
+    }
+    size_t saved_len = q.len;
+    CHECK(!blood_android_announce_push(&q, hi, 1u, true));
+    CHECK(q.count == BLOOD_ANDROID_MAX_ANNOUNCE_QUEUE && q.len == saved_len);
+
+    // Enforce exact total payload byte cap (64 KiB) and verify LE length encoding.
+    blood_android_announce_clear(&q);
+    uint8_t *big = malloc(BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    CHECK(big != NULL);
+    memset(big, 'x', BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    CHECK(blood_android_announce_push(&q, big, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES, true));
+    CHECK(q.buf[1] == 0x00u && q.buf[2] == 0x00u && q.buf[3] == 0x01u && q.buf[4] == 0x00u);
+    CHECK(!blood_android_announce_push(&q, hi, 1u, true));
+    CHECK(q.count == 1u && q.payload_bytes == BLOOD_ANDROID_MAX_ANNOUNCE_BYTES);
+    free(big);
+
+    blood_android_announce_close(&q);
+    CHECK(q.buf == NULL && q.len == 0u && q.cap == 0u && q.payload_bytes == 0u && q.count == 0u);
+    return 0;
+}
+
+// Host regression probe for the exported blood_ui_a11y_announce symbol and
+// BloodView JNI registration/delivery in native_activity.c + view_jni.inc.
+#define BLOOD_ANDROID_VIEW
+#include "native_activity.c"
+
+// Minimal NDK, Vulkan, and Blood app stubs required to link native_activity.c.
+AChoreographer *AChoreographer_getInstance(void) { return NULL; }
+void AChoreographer_postFrameCallback(AChoreographer *, AChoreographer_frameCallback, void *) {}
+AConfiguration *AConfiguration_new(void) { return NULL; }
+void AConfiguration_delete(AConfiguration *) {}
+void AConfiguration_fromAssetManager(AConfiguration *, struct AAssetManager *) {}
+int32_t AConfiguration_getDensity(AConfiguration *) { return ACONFIGURATION_DENSITY_DEFAULT; }
+int32_t AInputEvent_getType(const AInputEvent *) { return 0; }
+int32_t AInputQueue_getEvent(AInputQueue *, AInputEvent **) { return -1; }
+int32_t AInputQueue_preDispatchEvent(AInputQueue *, AInputEvent *) { return 0; }
+void AInputQueue_finishEvent(AInputQueue *, AInputEvent *, int) {}
+void AInputQueue_attachLooper(AInputQueue *, ALooper *, int, ALooper_callbackFunc, void *) {}
+void AInputQueue_detachLooper(AInputQueue *) {}
+int32_t AKeyEvent_getAction(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getFlags(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getKeyCode(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getMetaState(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getScanCode(const AInputEvent *) { return 0; }
+int32_t AKeyEvent_getRepeatCount(const AInputEvent *) { return 0; }
+int64_t AKeyEvent_getEventTime(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getAction(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getFlags(const AInputEvent *) { return 0; }
+size_t AMotionEvent_getPointerCount(const AInputEvent *) { return 0; }
+int32_t AMotionEvent_getPointerId(const AInputEvent *, size_t) { return 0; }
+float AMotionEvent_getX(const AInputEvent *, size_t) { return 0.0f; }
+float AMotionEvent_getY(const AInputEvent *, size_t) { return 0.0f; }
+float AMotionEvent_getAxisValue(const AInputEvent *, int32_t, size_t) { return 0.0f; }
+int64_t AMotionEvent_getEventTime(const AInputEvent *) { return 0; }
+int __android_log_print(int, const char *, const char *, ...) { return 0; }
+void __android_log_assert(const char *, const char *, const char *, ...) { abort(); }
+ALooper *ALooper_forThread(void) { return NULL; }
+void ANativeActivity_showSoftInput(ANativeActivity *, uint32_t) {}
+void ANativeActivity_hideSoftInput(ANativeActivity *, uint32_t) {}
+int32_t ANativeWindow_getWidth(ANativeWindow *) { return 0; }
+int32_t ANativeWindow_getHeight(ANativeWindow *) { return 0; }
+void ANativeWindow_acquire(ANativeWindow *) {}
+void ANativeWindow_release(ANativeWindow *) {}
+ANativeWindow *ANativeWindow_fromSurface(JNIEnv *, jobject) { return NULL; }
+
+static const BloodAndroidRendererOps g_a11y_probe_renderer_ops = { 0 };
+const BloodAndroidRendererOps *blood_android_vulkan_renderer_ops(void) {
+    return &g_a11y_probe_renderer_ops;
+}
+BloodAndroidRenderer *blood_android_vulkan_create_view(
+    ANativeWindow *, uint32_t, uint32_t, float, bool, bool) {
+    return NULL;
+}
+uint64_t blood_android_vulkan_take_wait_ns(BloodAndroidRenderer *) { return 0uLL; }
+void blood_android_vulkan_set_jvm(JavaVM *) {}
+
+static uint32_t (*g_a11y_event_cb)(uint64_t handle, uint32_t kind) = NULL;
+static const uint64_t g_a11y_app_handle = 0x100000001uLL;
+static int g_a11y_close_calls = 0;
+static int g_a11y_cb_failures = 0;
+
+uint64_t blood_android_open(const uint8_t *, size_t) { return g_a11y_app_handle; }
+bool blood_android_close(uint64_t handle) {
+    if (handle == g_a11y_app_handle) g_a11y_close_calls++;
+    return true;
+}
+uint32_t blood_android_event(uint64_t handle, uint32_t kind, uint32_t, int32_t, int32_t,
+                             uint64_t, bool, const uint8_t *, size_t) {
+    return g_a11y_event_cb ? g_a11y_event_cb(handle, kind) : 0u;
+}
+uint64_t blood_android_snapshot(uint64_t, uint8_t *, size_t) { return 0uLL; }
+uint64_t blood_android_reader(uint64_t, uint8_t *, uint64_t) { return 0uLL; }
+uint64_t blood_android_editor(uint64_t, uint8_t *, uint64_t) { return 0uLL; }
+int32_t blood_last_trap_code(void) { return 0; }
+const char *blood_last_trap_msg(void) { return ""; }
+
+typedef jlong (*A11yOpenFn)(JNIEnv *, jclass, jobject, jbyteArray, jboolean, jboolean);
+typedef void (*A11yCloseFn)(JNIEnv *, jclass, jlong);
+typedef jint (*A11yEventFn)(JNIEnv *, jclass, jlong, jint, jint, jint, jint, jlong,
+                            jbyteArray, jbooleanArray, jboolean, jboolean);
+typedef jbyteArray (*A11yTakeFn)(JNIEnv *, jclass, jlong);
+
+static struct {
+    bool exc;
+    int exc_clears;
+    int fail_new_array; // 0 = ok, 1 = throw + NULL, 2 = throw + non-NULL ref
+    bool fail_set_region;
+    int live_local;
+    int live_global;
+    uint8_t *bytes;
+    size_t len;
+    A11yOpenFn open_fn;
+    A11yCloseFn close_fn;
+    A11yEventFn event_fn;
+    A11yTakeFn take_fn;
+} g_a11y_jni;
+
+static FakeObject g_a11y_cls_tag;
+static FakeObject g_a11y_ctx_tag;
+static FakeObject g_a11y_arr_tag;
+
+static jboolean a11y_ExceptionCheck(JNIEnv *) { return g_a11y_jni.exc ? JNI_TRUE : JNI_FALSE; }
+static void a11y_ExceptionClear(JNIEnv *) {
+    g_a11y_jni.exc = false;
+    g_a11y_jni.exc_clears++;
+}
+static jobject a11y_NewGlobalRef(JNIEnv *, jobject obj) {
+    if (obj) g_a11y_jni.live_global++;
+    return obj;
+}
+static void a11y_DeleteGlobalRef(JNIEnv *, jobject obj) {
+    if (obj) g_a11y_jni.live_global--;
+}
+static void a11y_DeleteLocalRef(JNIEnv *, jobject obj) {
+    if (obj == &g_a11y_arr_tag) g_a11y_jni.live_local--;
+}
+static jclass a11y_FindClass(JNIEnv *, const char *name) {
+    return strcmp(name, "org/bloodlang/ui/BloodView") == 0 ? &g_a11y_cls_tag : NULL;
+}
+static jbyteArray a11y_NewByteArray(JNIEnv *, jsize len) {
+    if (g_a11y_jni.fail_new_array == 1) {
+        g_a11y_jni.exc = true;
+        return NULL;
+    }
+    if (g_a11y_jni.fail_new_array == 2) {
+        g_a11y_jni.exc = true;
+        g_a11y_jni.live_local++;
+        return &g_a11y_arr_tag;
+    }
+    free(g_a11y_jni.bytes);
+    g_a11y_jni.bytes = calloc(1u, (size_t)len);
+    g_a11y_jni.len = (size_t)len;
+    if (!g_a11y_jni.bytes) return NULL;
+    g_a11y_jni.live_local++;
+    return &g_a11y_arr_tag;
+}
+static void a11y_SetByteArrayRegion(JNIEnv *, jbyteArray arr, jsize start, jsize len,
+                                    const jbyte *buf) {
+    if (g_a11y_jni.fail_set_region) {
+        g_a11y_jni.exc = true;
+        return;
+    }
+    if (arr != &g_a11y_arr_tag || start != 0 || (size_t)len != g_a11y_jni.len) {
+        g_a11y_cb_failures++;
+        return;
+    }
+    memcpy(g_a11y_jni.bytes, buf, (size_t)len);
+}
+static jint a11y_RegisterNatives(JNIEnv *, jclass cls, const JNINativeMethod *methods, jint n) {
+    if (cls != &g_a11y_cls_tag) return JNI_ERR;
+    for (jint i = 0; i < n; ++i) {
+        if (strcmp(methods[i].name, "open") == 0 &&
+            strcmp(methods[i].signature, "(Landroid/content/Context;[BZZ)J") == 0) {
+            g_a11y_jni.open_fn = (A11yOpenFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "close") == 0 &&
+                   strcmp(methods[i].signature, "(J)V") == 0) {
+            g_a11y_jni.close_fn = (A11yCloseFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "event") == 0 &&
+                   strcmp(methods[i].signature, "(JIIIIJ[B[ZZZ)I") == 0) {
+            g_a11y_jni.event_fn = (A11yEventFn)methods[i].fnPtr;
+        } else if (strcmp(methods[i].name, "takeAnnouncements") == 0 &&
+                   strcmp(methods[i].signature, "(J)[B") == 0) {
+            g_a11y_jni.take_fn = (A11yTakeFn)methods[i].fnPtr;
+        }
+    }
+    return JNI_OK;
+}
+
+static const struct JNINativeInterface_ g_a11y_env_table = {
+    .ExceptionCheck = a11y_ExceptionCheck,
+    .ExceptionClear = a11y_ExceptionClear,
+    .DeleteLocalRef = a11y_DeleteLocalRef,
+    .DeleteGlobalRef = a11y_DeleteGlobalRef,
+    .NewGlobalRef = a11y_NewGlobalRef,
+    .FindClass = a11y_FindClass,
+    .NewByteArray = a11y_NewByteArray,
+    .SetByteArrayRegion = a11y_SetByteArrayRegion,
+    .RegisterNatives = a11y_RegisterNatives,
+};
+static JNIEnv g_a11y_env = &g_a11y_env_table;
+
+static jint a11y_GetEnv(JavaVM *, void **out_env, jint version) {
+    if (version != JNI_VERSION_1_6) return JNI_ERR;
+    *out_env = &g_a11y_env;
+    return JNI_OK;
+}
+static const struct JNIInvokeInterface_ g_a11y_vm_table = {
+    .GetEnv = a11y_GetEnv,
+};
+
+static uint64_t (*const g_a11y_announce_export)(
+    uint64_t, const uint8_t *, uint64_t, uint64_t) = blood_ui_a11y_announce;
+
+static uint32_t a11y_cb_expect_rejected(uint64_t handle, uint32_t) {
+    const uint8_t msg[] = "Saved";
+    if (g_a11y_announce_export(handle, msg, 5u, 1u) != 0uLL) g_a11y_cb_failures++;
+    return 0u;
+}
+
+static uint32_t a11y_cb_enqueue_batch(uint64_t handle, uint32_t) {
+    const uint8_t first[] = "Ok \xF0\x9F\x98\x80";
+    const uint8_t second[] = { 'a', 0x00u, 'b' };
+    const uint8_t bad_utf8[] = "\xED\xA0\x80";
+    if (g_a11y_announce_export(0uLL, first, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle + 1uLL, first, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, NULL, 2u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, 0u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, BLOOD_ANDROID_MAX_ANNOUNCE_BYTES + 1u, 1u) != 0uLL) {
+        g_a11y_cb_failures++;
+    }
+    if (g_a11y_announce_export(handle, bad_utf8, 3u, 1u) != 0uLL) g_a11y_cb_failures++;
+    if (g_a11y_announce_export(handle, first, sizeof(first) - 1u, 1u) != 1uLL) {
+        g_a11y_cb_failures++;
+    }
+    if (g_a11y_announce_export(handle, second, sizeof(second), 0u) != 1uLL) {
+        g_a11y_cb_failures++;
+    }
+    return 0u;
+}
+
+static uint32_t a11y_cb_enqueue_one(uint64_t handle, uint32_t) {
+    const uint8_t msg[] = "Hi";
+    if (g_a11y_announce_export(handle, msg, 2u, 1u) != 1uLL) g_a11y_cb_failures++;
+    return 0u;
+}
+
+static int run_a11y_announce_host_tests(void) {
+    memset(&g_a11y_jni, 0, sizeof(g_a11y_jni));
+    g_a11y_close_calls = 0;
+    g_a11y_cb_failures = 0;
+    g_a11y_event_cb = NULL;
+
+    JavaVM vm = &g_a11y_vm_table;
+    CHECK(blood_android_register_view((uint64_t)(uintptr_t)&vm) == JNI_VERSION_1_6);
+    CHECK(g_a11y_jni.open_fn != NULL && g_a11y_jni.close_fn != NULL);
+    CHECK(g_a11y_jni.event_fn != NULL && g_a11y_jni.take_fn != NULL);
+
+    JNIEnv *env = &g_a11y_env;
+    jlong token = g_a11y_jni.open_fn(env, &g_a11y_cls_tag, &g_a11y_ctx_tag, NULL,
+                                     JNI_FALSE, JNI_FALSE);
+    CHECK(token != 0 && g_a11y_jni.live_global == 1);
+
+    // Rejected outside an active event.
+    const uint8_t hi[] = "Hi";
+    CHECK(g_a11y_announce_export(g_a11y_app_handle, hi, 2u, 1u) == 0uLL);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Rejected while accessibility is disabled (or gated off by BloodView).
+    g_a11y_event_cb = a11y_cb_expect_rejected;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 1, NULL, NULL, JNI_FALSE, JNI_FALSE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Enabled event queues valid UTF-8 in FIFO order, rejects invalid calls, and drains once.
+    g_a11y_event_cb = a11y_cb_enqueue_batch;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 2, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_announce_export(g_a11y_app_handle, hi, 2u, 1u) == 0uLL);
+
+    jbyteArray packed = g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token);
+    const uint8_t expected[] = {
+        1u, 7u, 0u, 0u, 0u, 'O', 'k', ' ', 0xF0u, 0x9Fu, 0x98u, 0x80u,
+        0u, 3u, 0u, 0u, 0u, 'a', 0x00u, 'b',
+    };
+    CHECK(packed == &g_a11y_arr_tag && g_a11y_jni.live_local == 1);
+    CHECK(g_a11y_jni.len == sizeof(expected));
+    CHECK(memcmp(g_a11y_jni.bytes, expected, sizeof(expected)) == 0);
+    a11y_DeleteLocalRef(env, packed);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // Undrained announcements are cleared at the start of the next event.
+    g_a11y_event_cb = a11y_cb_enqueue_one;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 3, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    g_a11y_event_cb = NULL;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 4, NULL, NULL, JNI_FALSE, JNI_FALSE);
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    // JNI exceptions in NewByteArray / SetByteArrayRegion clear the exception,
+    // release any local ref, and drop the failed batch without replay.
+    g_a11y_event_cb = a11y_cb_enqueue_one;
+    for (int mode = 1; mode <= 3; ++mode) {
+        g_a11y_jni.fail_new_array = mode <= 2 ? mode : 0;
+        g_a11y_jni.fail_set_region = mode == 3;
+        g_a11y_jni.exc_clears = 0;
+        (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                                  0, 0, 0, 5, NULL, NULL, JNI_FALSE, JNI_TRUE);
+        CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+        CHECK(!g_a11y_jni.exc && g_a11y_jni.exc_clears == 1);
+        CHECK(g_a11y_jni.live_local == 0);
+        g_a11y_jni.fail_new_array = 0;
+        g_a11y_jni.fail_set_region = false;
+        CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+    }
+
+    // Stopped and trapped hosts reject announcements even when a11y is enabled.
+    BloodAndroidHost *host = blood_android_host_from_token((uint64_t)token);
+    CHECK(host != NULL);
+    g_a11y_event_cb = a11y_cb_expect_rejected;
+    host->stopped = true;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 6, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    host->stopped = false;
+    host->trapped = true;
+    (void)g_a11y_jni.event_fn(env, &g_a11y_cls_tag, token, BLOOD_ANDROID_EV_TICK,
+                              0, 0, 0, 7, NULL, NULL, JNI_FALSE, JNI_TRUE);
+    host->trapped = false;
+    CHECK(g_a11y_cb_failures == 0);
+    CHECK(g_a11y_jni.take_fn(env, &g_a11y_cls_tag, token) == NULL);
+
+    g_a11y_jni.close_fn(env, &g_a11y_cls_tag, token);
+    CHECK(g_a11y_close_calls == 1 && g_a11y_jni.live_global == 0 && g_a11y_jni.live_local == 0);
+    free(g_a11y_jni.bytes);
+    g_a11y_jni.bytes = NULL;
+    g_a11y_event_cb = NULL;
+    return 0;
+}
+
 int main(void) {
     if (run_android_text_tests() != 0) return 1;
     if (run_text_scratch_tests() != 0) return 1;
     if (run_text_atlas_perf_tests() != 0) return 1;
+    if (run_text_atlas_compact_tests() != 0) return 1;
     if (run_text_locale_tests() != 0) return 1;
     if (run_text_atlas_descender_clip_tests() != 0) return 1;
+    if (run_text_color_probe_tests() != 0) return 1;
+    if (run_a11y_announce_tests() != 0) return 1;
+    if (run_a11y_announce_host_tests() != 0) return 1;
     printf("vulkan_android_test[android-text]: ok\n");
     return 0;
 }
@@ -2961,7 +3680,7 @@ static int run_text_tests(void) {
     CHECK(g_gpu_destroy_calls == gpu_before);
     CHECK(g_live_host_allocs == 0);
 
-    // blood_vk_text_measure quantizes finite positive pt to 1/16 pt before
+    // blood_vk_text_measure quantizes finite positive pt to 1/64 pt before
     // multiplying by measure_scale, matching TextRun's size_pt_to_milli.
     BloodVkTextVk vk_enc = vk;
     vk_enc.encoded = true;
@@ -2972,25 +3691,31 @@ static int run_text_tests(void) {
     const uint8_t mword[] = "abc";
     g_measure_calls = 0;
     float mw = blood_vk_text_measure(vt_enc, mword, 3u, 12.0f * 1.3f, 0u, NULL, 0u);
-    CHECK(g_measure_calls == 1 && g_measure_last_size == 15.625f * 2.625f);
+    CHECK(g_measure_calls == 1 && g_measure_last_size == (998.0f / 64.0f) * 2.625f);
     CHECK(fabsf(mw - 11.0f / 2.625f) < 1e-6f);
-    (void)blood_vk_text_measure(vt_enc, mword, 3u, 15.625f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == 15.625f * 2.625f);
-    // Exact 1/16 pt sizes (including 1.0x UI sizes) do not shift.
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 998.0f / 64.0f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (998.0f / 64.0f) * 2.625f);
+    // 16 sp at 1.3x (20.2 dp) stays above 53.0 px at 420 dpi (2.625 px/dp).
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 20.2f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (1293.0f / 64.0f) * 2.625f && g_measure_last_size > 53.0f);
+    float enc_fm[4] = { 0 };
+    CHECK(blood_vk_text_font_metrics(vt_enc, 20.2f, 0u, enc_fm));
+    CHECK(g_font_metrics_size == (1293.0f / 64.0f) * 2.625f);
+    // Exact 1/64 pt sizes (including 1.0x UI sizes) do not shift.
     const float exact_pts[] = { 11.0f, 12.0f, 12.5f, 14.0f, 15.0f, 16.0f, 19.5f, 28.0f };
     for (size_t i = 0u; i < sizeof(exact_pts) / sizeof(exact_pts[0]); ++i) {
         (void)blood_vk_text_measure(vt_enc, mword, 3u, exact_pts[i], 0u, NULL, 0u);
         CHECK(g_measure_last_size == exact_pts[i] * 2.625f);
     }
-    // Clamp boundaries match size_pt_to_milli ([1, 65535] / 16).
+    // Clamp boundaries match size_pt_to_milli ([1, 65535] / 64).
     (void)blood_vk_text_measure(vt_enc, mword, 3u, FLT_TRUE_MIN, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == (1.0f / 16.0f) * 2.625f);
+    CHECK(g_measure_last_size == (1.0f / 64.0f) * 2.625f);
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 0.001f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == (1.0f / 16.0f) * 2.625f);
-    (void)blood_vk_text_measure(vt_enc, mword, 3u, 4095.9375f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == (65535.0f / 16.0f) * 2.625f);
+    CHECK(g_measure_last_size == (1.0f / 64.0f) * 2.625f);
+    (void)blood_vk_text_measure(vt_enc, mword, 3u, 1023.984375f, 0u, NULL, 0u);
+    CHECK(g_measure_last_size == (65535.0f / 64.0f) * 2.625f);
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 5000.0f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == (65535.0f / 16.0f) * 2.625f);
+    CHECK(g_measure_last_size == (65535.0f / 64.0f) * 2.625f);
     // Non-positive and non-finite sizes pass through unquantized.
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 0.0f, 0u, NULL, 0u);
     CHECK(g_measure_last_size == 0.0f);
@@ -3007,7 +3732,7 @@ static int run_text_tests(void) {
     blood_vk_text_set_scale(vt_enc, 3.0f);
     g_atlas_set_scale_ok = false;
     (void)blood_vk_text_measure(vt_enc, mword, 3u, 12.0f * 1.3f, 0u, NULL, 0u);
-    CHECK(g_measure_last_size == 15.625f * 3.0f);
+    CHECK(g_measure_last_size == (998.0f / 64.0f) * 3.0f);
     blood_vk_text_destroy(vt_enc, false);
     CHECK(g_live_host_allocs == 0);
     CHECK(g_stub_errors == 0);
@@ -3081,6 +3806,8 @@ static VkFence g_img_fences[1];
 static VkQuadGpu g_vb_storage[2][9];
 static uint32_t draw_first[8], draw_vertices[8];
 static bool saw_icon;
+static TextRun g_last_runs[4];
+static uint32_t g_last_run_count;
 
 BloodVkText *blood_vk_text_create(
     JavaVM *vm, float scale, uint32_t max_image_dim_2d,
@@ -3121,6 +3848,11 @@ bool blood_vk_text_prepare(
     BloodVkTextFramePrep *out) {
     (void)vt; (void)frame_idx; (void)runs; (void)nr;
     (void)bytes; (void)nb; (void)clips; (void)nc;
+    g_last_run_count = nr;
+    if (runs != NULL && nr > 0u) {
+        uint32_t keep = nr < 4u ? nr : 4u;
+        memcpy(g_last_runs, runs, (size_t)keep * sizeof(TextRun));
+    }
     if (nr == 2 && runs[0].byte_len == 3 && runs[0].byte_off + 3 <= nb) {
         saw_icon = !memcmp(bytes + runs[0].byte_off, "★", 3) && runs[1].byte_off == 0 &&
             ui_run_band(runs) == 2 && nc == 2 && clips[1].rect[2] == 40;
@@ -3726,10 +4458,11 @@ static int test_card(void) {
     int waits_before = g_wait_fences_calls;
     g_card_destroy_calls = 0;
     CHECK(card_prepare_one(&r, &f, &draws, &text, 2.625f, &range));
-    // Reuses larger 120x100 texture for 58x48 card without waiting or freeing.
+    // Reuses larger 120x100 texture for snapped 59x48 card (x: floor(10.5)=10..ceil(52.5)=53 + 2*8)
+    // without waiting or freeing.
     CHECK(g_wait_fences_calls == waits_before && g_card_destroy_calls == 0);
-    CHECK(range.size.width == 58u && range.size.height == 48u);
-    CHECK(fabsf(range.pose.uv_scale[0] - (58.0f / 120.0f)) < 1e-6f);
+    CHECK(range.size.width == 59u && range.size.height == 48u);
+    CHECK(fabsf(range.pose.uv_scale[0] - (59.0f / 120.0f)) < 1e-6f);
     CHECK(fabsf(range.pose.uv_scale[1] - (48.0f / 100.0f)) < 1e-6f);
     CHECK(range.pose.alpha == 0.5f);
     uint64_t gkey = r.card.slots[0].pending;
@@ -4054,15 +4787,234 @@ static int test_multi_card(void) {
     g_rp_count = g_vp_count = g_sc_count = 0u;
     CHECK(vk_record_frame(&rr, &rr.frames[0], 0u, 0u, &rd, &text));
     CHECK(g_rp_count == 2u && g_vp_count == 2u && g_sc_count == 2u);
-    CHECK(g_rp_areas[0].width == 59u && g_rp_areas[0].height == 49u);
-    CHECK(g_rp_viewports[0].width == 58.0f && g_rp_viewports[0].height == 48.0f);
-    CHECK(g_rp_scissors[0].width == 58u && g_rp_scissors[0].height == 48u);
+    CHECK(g_rp_areas[0].width == 60u && g_rp_areas[0].height == 49u);
+    CHECK(g_rp_viewports[0].width == 59.0f && g_rp_viewports[0].height == 48.0f);
+    CHECK(g_rp_scissors[0].width == 59u && g_rp_scissors[0].height == 48u);
     // Exact-fit backing image clamps renderArea to slot size (no out-of-bounds +1).
-    rr.card.slots[0].size = (VkExtent2D){ 58u, 48u };
+    rr.card.slots[0].size = (VkExtent2D){ 59u, 48u };
     rr.card.slots[0].content = 0u;
     g_rp_count = g_vp_count = g_sc_count = 0u;
     CHECK(vk_record_frame(&rr, &rr.frames[0], 0u, 0u, &rd, &text));
-    CHECK(g_rp_areas[0].width == 58u && g_rp_areas[0].height == 48u);
+    CHECK(g_rp_areas[0].width == 59u && g_rp_areas[0].height == 48u);
+    return 0;
+}
+
+static TextRun make_banded_run(float x, float y, float sx, float sy, uint32_t band, bool overlay) {
+    TextRun tr = {
+        .rect = { x, y, 40.0f, 12.0f },
+        .shift = { sx, sy },
+        .align = (uint8_t)(UI_RUN_BANDED | UI_RUN_CLIP_INDEX | (overlay ? 0x80u : 0u)),
+        .size_milli = 16u * 64u,
+        .byte_len = 9u,
+    };
+    uint32_t lanes[4] = { UI_NO_CLIP, band, 0u, 0u };
+    memcpy(&tr.clip, lanes, sizeof(lanes));
+    return tr;
+}
+
+static int test_card_pixel_snap(void) {
+    const float s = 2.625f;
+    BloodAndroidRenderer r = {
+        .scale = s,
+        .max_image_dim_2d = 2048u,
+        .max_fb_width = 2048u,
+        .max_fb_height = 2048u,
+        .card = { .pass = FAKE_HANDLE(VkRenderPass, 9u), .pipeline = FAKE_HANDLE(VkPipeline, 10u) },
+    };
+    r.vk.GetPhysicalDeviceFormatProperties = sampled_format;
+    r.vk.CreateImage = no_card_memory;
+    r.vk.WaitForFences = stub_WaitForFences;
+    r.vk.DestroyImage = free_card_image;
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+
+    // 1. Fractional axis-aligned VK_CARD_ROTATE (angle == 0) snaps to integer physical pixels:
+    //    box = {10.0, 20.3, 100.0, 50.0} at s = 2.625, pad = ceil(2 * 2.625) + 2 = 8.
+    //    x: floor(26.25) = 26, ceil(288.75) = 289 -> ox = 18 px, w = 263 + 16 = 279 px.
+    //    y: floor(53.2875) = 53, ceil(184.5375) = 185 -> oy = 45 px, h = 132 + 16 = 148 px.
+    QuadInst m = make_card_marker(VK_CARD_ROTATE, 2u, 3u, false, 0x4000u, 0x3800u); // alpha 0.5
+    m.rect = (blood_f32x4){ 10.0f, 20.3f, 100.0f, 50.0f };
+    VkQuadGpu rect = { .rect = { 10.0f, 20.3f, 100.0f, 50.0f }, .fill = { 1, 1, 1, 1 } };
+    VkTextQuadGpu glyph = { .rect = { 68.0f / s, 90.0f / s, 10.0f, 10.0f }, .color = { 0, 0, 0, 1 } };
+    BloodVkFrame f = { .vb_mapped = &rect };
+    BloodVkTextFramePrep text = { .vertices = &glyph };
+    text.band_counts[2] = 1u;
+    VkDraws draws = { .cards = { .items = { m }, .count = 1u } };
+    draws.counts[RECT][2] = 1u;
+    CardRange range = {0};
+    CHECK(card_prepare_one(&r, &f, &draws, &text, s, &range));
+    CHECK(fabsf(range.pose.rect[0] * s - 18.0f) < 1e-4f);
+    CHECK(fabsf(range.pose.rect[1] * s - 45.0f) < 1e-4f);
+    CHECK(range.size.width == 279u && range.size.height == 148u);
+    CHECK(fabsf(range.pose.rect[2] * s - 279.0f) < 1e-4f);
+    CHECK(fabsf(range.pose.rect[3] * s - 148.0f) < 1e-4f);
+    CHECK(fabsf(range.pose.uv_scale[0] - (279.0f / 300.0f)) < 1e-6f);
+    CHECK(fabsf(range.pose.uv_scale[1] - (148.0f / 200.0f)) < 1e-6f);
+    // Screen-pixel-snapped glyph (68, 90) lands on exact local texel (50, 45) within card_point eps.
+    CHECK(fabsf(glyph.rect[0] * s - 50.0f) < 0.002f);
+    CHECK(fabsf(glyph.rect[1] * s - 45.0f) < 0.002f);
+    uint64_t key = r.card.slots[0].pending;
+
+    // 2. Stationary card hits the cache across alpha changes and -0.0f angle.
+    set_f16_lane0(&draws.cards.items[0].border, 0x3400u); // 0.25
+    draws.cards.items[0].clip[0] = -0.0f;
+    rect.rect[0] = 10.0f; rect.rect[1] = 20.3f;
+    glyph.rect[0] = 68.0f / s; glyph.rect[1] = 90.0f / s;
+    CHECK(card_prepare_one(&r, &f, &draws, &text, s, &range));
+    CHECK(range.pose.alpha == 0.25f && r.card.slots[0].pending == key);
+
+    // 3. Negative fractional origin floors toward -infinity.
+    draws.cards.items[0].rect = (blood_f32x4){ -10.0f, -20.3f, 30.0f, 20.0f };
+    rect.rect[0] = -10.0f; rect.rect[1] = -20.3f;
+    glyph.rect[0] = 0.0f; glyph.rect[1] = 0.0f;
+    CHECK(card_prepare_one(&r, &f, &draws, &text, s, &range));
+    CHECK(fabsf(range.pose.rect[0] * s - (-35.0f)) < 1e-4f); // floor(-26.25) - 8
+    CHECK(fabsf(range.pose.rect[1] * s - (-62.0f)) < 1e-4f); // floor(-53.2875) - 8
+    CHECK(range.size.width == (uint32_t)(53 - (-27) + 16)); // ceil(52.5) = 53
+    CHECK(range.size.height == (uint32_t)(0 - (-54) + 16)); // ceil(-0.7875) = 0
+
+    // 4. vk_prepare_text shifts icons and re-bases encode.blood-shifted TextRuns to the
+    //    same snapped origin (26/s, 53/s), matching direct-draw glyph pixel snapping.
+    int saved_calls = g_text_prepare_calls;
+    bool saved_ok = g_text_ok, saved_lost = g_text_device_lost, saved_saw = saw_icon;
+    g_text_ok = true;
+    g_text_device_lost = false;
+    const float want_sx = (float)(26.0 / (double)s);
+    const float want_sy = (float)(53.0 / (double)s);
+    const uint8_t *label = (const uint8_t *)"star.fill";
+    CardMarkers cm = { .items = { m }, .count = 1u };
+    IconRun ic = { .rect = { 26.0f, 30.0f, 20.0f, 20.0f }, .kind = 2u << UI_ICON_BAND_LO_SHIFT,
+        .byte_len = 9u, .rgba = { 1, 2, 3, 255 } };
+    TextRun runs[3] = {
+        make_banded_run(26.0f - 10.0f, 30.0f - 20.3f, 10.0f, 20.3f, 2u, false),
+        make_banded_run(26.0f - 10.0f, 30.0f - 20.3f, 10.0f, 20.3f, 2u, true),  // overlay mismatch
+        make_banded_run(50.0f, 60.0f, 0.0f, 0.0f, 5u, false),                   // outside card
+    };
+    BloodVkTextFramePrep prep = {0};
+    CHECK(vk_prepare_text(&r, &ic, 1u, runs, 3u, label, 9u, NULL, 0u, &cm, &prep));
+    CHECK(g_last_run_count == 4u);
+    CHECK(fabsf(g_last_runs[0].shift[0] - want_sx) < 1e-6f && fabsf(g_last_runs[0].shift[1] - want_sy) < 1e-6f);
+    CHECK(fabsf((g_last_runs[0].rect[0] + g_last_runs[0].shift[0]) - 26.0f) < 1e-5f);
+    CHECK(fabsf(g_last_runs[1].shift[0] - want_sx) < 1e-6f && fabsf(g_last_runs[1].shift[1] - want_sy) < 1e-6f);
+    CHECK(fabsf((g_last_runs[1].rect[0] + g_last_runs[1].shift[0]) - 26.0f) < 1e-5f);
+    CHECK(fabsf((floorf(g_last_runs[1].rect[0] * s + 2e-3f) + g_last_runs[1].shift[0] * s) - 68.0f) < 1e-4f);
+    CHECK(g_last_runs[2].shift[0] == 10.0f && g_last_runs[2].shift[1] == 20.3f);
+    CHECK(g_last_runs[3].rect[0] == 50.0f && g_last_runs[3].shift[0] == 0.0f);
+
+    // Text-only frame (ni == 0) also snaps and reuses text_run_scratch in place.
+    // r0 = 26.3 dp -> 69.0375 px (direct draw 69 px, vs un-snapped 68.25 px).
+    TextRun *prev_scratch = r.text_run_scratch;
+    TextRun tr_only = make_banded_run(26.3f - 10.0f, 30.0f - 20.3f, 10.0f, 20.3f, 3u, false);
+    CHECK(vk_prepare_text(&r, NULL, 0u, &tr_only, 1u, label, 9u, NULL, 0u, &cm, &prep));
+    CHECK(g_last_run_count == 1u && r.text_run_scratch == prev_scratch);
+    CHECK(fabsf(g_last_runs[0].shift[0] - want_sx) < 1e-6f);
+    CHECK(fabsf((floorf(g_last_runs[0].rect[0] * s + 2e-3f) + g_last_runs[0].shift[0] * s) - 69.0f) < 1e-4f);
+
+    // Hardening: clamp cards->count to VK_MAX_CARDS and reject invalid clip[3] via card_marker_bands.
+    CardMarkers bad_cm = {0};
+    bad_cm.count = 99u;
+    bad_cm.items[0] = m; bad_cm.items[0].clip[3] = NAN;
+    bad_cm.items[1] = m; bad_cm.items[1].clip[3] = -1.0f;
+    bad_cm.items[2] = m; bad_cm.items[2].clip[3] = 300.0f;
+    bad_cm.items[3] = m; bad_cm.items[3].clip[3] = 1.0f; // last < first (2)
+    CHECK(vk_prepare_text(&r, &ic, 1u, &tr_only, 1u, label, 9u, NULL, 0u, &bad_cm, &prep));
+    CHECK(g_last_runs[0].shift[0] == 0.0f && g_last_runs[1].shift[0] == 10.0f);
+
+    // Invalid box/data markers do not shadow a later valid marker, and overlapping markers
+    // are skipped for icons just like text runs.
+    CardMarkers ov_cm = {0};
+    ov_cm.count = 3u;
+    ov_cm.items[0] = m; ov_cm.items[0].rect[2] = 0.0f;
+    ov_cm.items[1] = m; // bands [2, 3]
+    ov_cm.items[2] = make_card_marker(VK_CARD_ROTATE, 3u, 5u, false, 0x4100u, 0x3800u);
+    ov_cm.items[2].rect = (blood_f32x4){ 12.0f, 14.0f, 50.0f, 50.0f };
+    IconRun ics[2] = { ic, ic };
+    ics[1].kind = 4u << UI_ICON_BAND_LO_SHIFT; // only inside rejected overlapping marker
+    CHECK(vk_prepare_text(&r, ics, 2u, &tr_only, 1u, label, 9u, NULL, 0u, &ov_cm, &prep));
+    CHECK(g_last_run_count == 3u);
+    CHECK(fabsf(g_last_runs[0].shift[0] - want_sx) < 1e-6f);
+    CHECK(g_last_runs[1].shift[0] == 0.0f && g_last_runs[1].shift[1] == 0.0f);
+    CHECK(fabsf(g_last_runs[2].shift[0] - want_sx) < 1e-6f);
+
+    // Rotated VK_CARD_ROTATE (angle != 0) keeps raw origin shift and leaves TextRun untouched.
+    cm.items[0].clip[0] = 5.0f;
+    CHECK(vk_prepare_text(&r, &ic, 1u, &tr_only, 1u, label, 9u, NULL, 0u, &cm, &prep));
+    CHECK(g_last_runs[0].shift[0] == 10.0f && g_last_runs[0].shift[1] == 20.3f);
+    CHECK(g_last_runs[1].shift[0] == 10.0f && g_last_runs[1].shift[1] == 20.3f);
+
+    // 5. NaN / Inf / huge-coord / 2^24 edge / tiny-scale / VK_CARD_MAX_PIXELS fall back cleanly
+    //    with alpha scaling, without hitting CreateImage (no_card_memory).
+    const float bad_x[6] = { NAN, INFINITY, -INFINITY, 1e8f, -1e8f, 1e38f };
+    for (int i = 0; i < 6; i++) {
+        r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+        r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+        g_card_create_calls = 0;
+        draws.cards.items[0] = m;
+        draws.cards.items[0].rect[0] = bad_x[i];
+        rect.fill[3] = 1.0f;
+        glyph.color[3] = 1.0f;
+        CHECK(!card_prepare_one(&r, &f, &draws, &text, s, &range));
+        CHECK(g_card_create_calls == 0);
+        CHECK(fabsf(rect.fill[3] - 0.5f) < 1e-6f && fabsf(glyph.color[3] - 0.5f) < 1e-6f);
+    }
+    // x0 = 2^24 + 4 with pad = 4 (ox_px = 2^24) is rejected by both origin and bounds checks.
+    float dummy_sx = 0.0f, dummy_sy = 0.0f;
+    CHECK(!card_snap_origin(16777220.0f, 0.0f, 1.0f, &dummy_sx, &dummy_sy));
+    CHECK(!card_snap_origin(-1.0f, 0.0f, 1e-40f, &dummy_sx, &dummy_sy));
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+    g_card_create_calls = 0;
+    draws.cards.items[0] = m;
+    draws.cards.items[0].rect[0] = 16777220.0f;
+    rect.fill[3] = 1.0f;
+    CHECK(!card_prepare_one(&r, &f, &draws, &text, 1.0f, &range));
+    CHECK(g_card_create_calls == 0 && fabsf(rect.fill[3] - 0.5f) < 1e-6f);
+
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+    g_card_create_calls = 0;
+    draws.cards.items[0] = m;
+    rect.fill[3] = 1.0f;
+    CHECK(!card_prepare_one(&r, &f, &draws, &text, 1e-38f, &range));
+    CHECK(g_card_create_calls == 0 && fabsf(rect.fill[3] - 0.5f) < 1e-6f);
+
+    r.max_image_dim_2d = r.max_fb_width = r.max_fb_height = 16384u;
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 1u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+    g_card_create_calls = 0;
+    draws.cards.items[0].rect = (blood_f32x4){ 0.5f, 0.0f, 4096.0f, 4096.0f };
+    rect.fill[3] = 1.0f;
+    CHECK(!card_prepare_one(&r, &f, &draws, &text, 1.0f, &range));
+    CHECK(g_card_create_calls == 0 && fabsf(rect.fill[3] - 0.5f) < 1e-6f);
+
+    // 6. VK_CARD_STRETCH is untouched (raw fractional origin, zero gutter, raw text shift).
+    r.card.slots[0].image = FAKE_HANDLE(VkImage, 2u);
+    r.card.slots[0].size = (VkExtent2D){ 300u, 200u };
+    QuadInst sm = make_card_marker(VK_CARD_STRETCH, 2u, 3u, false, 0x4200u, 0x0000u);
+    sm.rect = (blood_f32x4){ 10.0f, 20.3f, 16.0f, 12.0f };
+    sm.clip = (blood_f32x4){ 0.02f, 0.0f, 0.0f, 3.0f };
+    draws.cards.items[0] = sm;
+    rect.rect[0] = 10.0f; rect.rect[1] = 20.3f;
+    glyph.rect[0] = 12.0f; glyph.rect[1] = 22.3f;
+    CHECK(card_prepare_one(&r, &f, &draws, &text, s, &range));
+    CHECK(range.pose.rect[0] == 10.0f && range.pose.rect[1] == 20.3f);
+    CHECK(range.pose.rect[2] == 16.0f && range.pose.rect[3] == 12.0f);
+    CHECK(range.size.width == 42u && range.size.height == 32u);
+    CHECK(fabsf(range.pose.uv_scale[0] - (42.0f / 300.0f)) < 1e-6f);
+    CHECK(fabsf(range.pose.uv_scale[1] - (31.5f / 200.0f)) < 1e-6f);
+    CHECK(rect.rect[0] == 0.0f && rect.rect[1] == 0.0f);
+    cm.items[0] = sm;
+    CHECK(vk_prepare_text(&r, &ic, 1u, &tr_only, 1u, label, 9u, NULL, 0u, &cm, &prep));
+    CHECK(g_last_runs[0].shift[0] == 10.0f && g_last_runs[0].shift[1] == 20.3f);
+    CHECK(g_last_runs[1].shift[0] == 10.0f && g_last_runs[1].shift[1] == 20.3f);
+
+    free(r.text_clip_scratch);
+    free(r.text_byte_scratch);
+    free(r.text_run_scratch);
+    g_text_prepare_calls = saved_calls;
+    g_text_ok = saved_ok;
+    g_text_device_lost = saved_lost;
+    saw_icon = saved_saw;
     return 0;
 }
 
@@ -4649,6 +5601,7 @@ static int run_scene_tests(void) {
 int main(void) {
     if (test_card()) return 1;
     if (test_multi_card()) return 1;
+    if (test_card_pixel_snap()) return 1;
     if (run_renderer_tests()) return 1;
     return run_scene_tests();
 }

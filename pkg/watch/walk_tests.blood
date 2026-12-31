@@ -1,0 +1,814 @@
+namespace watch
+
+priv layer WatchHost = {
+    std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live
+}
+
+priv fn create_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file(path, .CreateNew, b"x")?
+}
+
+priv fn next_events(mut w: Watch) -> Vec<Event>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let events: Vec<Event> = Vec.new()
+    let n = w.next_batch(mut events, 2000)?
+    assert n == events.len()
+    assert n > 0
+    events
+}
+
+priv fn walk_child(s: DirSlab, parent: u32, name: str) -> u32 needs { std.test.Asserts } {
+    let id = s.find_child(parent, name) ?? NO_DIR
+    assert s.is_live(id)
+    assert s.record(id).parent == parent
+    assert std.bytes.eq(s.name(id), name)
+    id
+}
+
+priv fn walk_at(lw: LinuxWatch, index: u64, rel: str) -> u32 needs { std.test.Asserts } {
+    let id = lw.roots[index].slab_id
+    for name in std.text.split(rel, "/") {
+        id = walk_child(lw.dirs, id, name)
+    }
+    id
+}
+
+priv fn walk_wd(lw: LinuxWatch, index: u64, rel: str) -> i32 needs { std.test.Asserts } {
+    let id = walk_at(lw, index, rel)
+    let wd = lw.dirs.record(id).wd
+    assert wd >= 0
+    let owners: Vec<u32> = Vec.new()
+    lw.dirs.dirs_of_wd(wd, mut owners)
+    assert owners.len() == 1
+    assert owners[0] == id
+    wd
+}
+
+/// Construct only the in-memory watch state for slab operations.
+priv fn offline_watch() -> LinuxWatch {
+    LinuxWatch {
+        ifd: -1, ep: -1, guard_ep: -1, guard_token: 0,
+        allow_proc: false, allow_reopen: false,
+        dirs: DirSlab.new(), roots: Vec.new(), root_slots: Vec.new(),
+        scratch: std.text.into_bytes(""), full: std.text.into_bytes(""),
+        rel: std.text.into_bytes(""), tmp: std.text.into_bytes(""),
+        renamed: Vec.new(), reconcile: Vec.new(), deferred_new: Vec.new(),
+        read_buf: Vec.new(), wd_hits: Vec.new(), parked_evs: Vec.new(),
+        parked_names: std.text.into_bytes(""), landed: Vec.new(),
+        ambig_buf: std.text.into_bytes(""), has_reconcile_fresh: false,
+        has_overflow_synced: false, has_sync_pending: false, has_inner_untracked: false,
+        deferred_root_policy: .SamePath, need_overflow: false, has_blind_root: false,
+        pruned_wds: empty_wd_table(), pruned_arrived: Vec.new(),
+        pending_ignored: empty_wd_table(), batch_keep_wds: Vec.new(),
+        batch_deferred_rm: Vec.new(),
+    }
+}
+
+test "childless foreign roots leave the destination unchanged" {
+    let lw = offline_watch()
+    let c = Core.new(Config.new())
+    let base = lw.dirs.add_root("/dst", 10)
+    let dst = lw.dirs.add(base, "M", 0, 20)
+    let src = lw.dirs.add_root("/src", 20)
+    assert !slab_has_child(lw.dirs, src)
+    let n = lw.dirs.recs.len()
+    clone_direct_foreign_subtrees(mut lw, mut c, 1, base, dst, 1, "M", 20, 77)
+    assert lw.dirs.recs.len() == n
+    assert lw.count() == 3
+    assert !slab_has_child(lw.dirs, dst)
+}
+
+test "foreign clones preserve intact chains and per-record recovery flags" {
+    let lw = offline_watch()
+    let c = Core.new(Config.new())
+    let base = lw.dirs.add_root("/dst", 10)
+    let dst = lw.dirs.add(base, "M", 0, 20)
+    let src = lw.dirs.add_root("/src", 20)
+    let other = lw.dirs.add_root("/other", 50)
+    let untouched = lw.dirs.add(other, "outside", 0, 51)
+    let existing = lw.dirs.add(base, "existing", 0, 52)
+    let intact = lw.dirs.add(src, "ok", 0, 21)
+    let keep = DIR_FROM_RECONCILE | DIR_OVERFLOW_SYNCED
+    assert lw.dirs.add(intact, "sub", keep | DIR_SEEN, 22) != NO_DIR
+    assert lw.dirs.add(src, "peer", 0, 23) != NO_DIR
+    let flags: Vec<u16> = [0, DIR_MOVING, DIR_ROTATED, DIR_ROOT, DIR_SYNC_PENDING]
+    for i in 0..flags.len() {
+        let wd: i32 = if i == 0 { -1 } else { 30 + i.to_i32() }
+        let bad = lw.dirs.add(src, "bad$i", flags[i], wd)
+        assert lw.dirs.add(bad, "nested", 0, 40 + i.to_i32()) != NO_DIR
+    }
+    let n = lw.count()
+    assert !lw.has_reconcile_fresh
+    assert !lw.has_overflow_synced
+    clone_direct_foreign_subtrees(mut lw, mut c, 1, base, dst, 1, "M", 20, 77)
+    assert lw.count() == n + 3
+    for i in 0..flags.len() { assert lw.dirs.find_child(dst, "bad$i") is .None }
+    let child = walk_child(lw.dirs, dst, "ok")
+    let leaf = walk_child(lw.dirs, child, "sub")
+    assert lw.dirs.record(child).wd == 21
+    assert lw.dirs.record(child).flags == DIR_LIVE
+    assert lw.dirs.record(leaf).wd == 22
+    assert lw.dirs.record(leaf).flags == (DIR_LIVE | keep)
+    assert lw.has_reconcile_fresh
+    assert lw.has_overflow_synced
+    assert lw.dirs.record(walk_child(lw.dirs, dst, "peer")).wd == 23
+    assert walk_child(lw.dirs, other, "outside") == untouched
+    assert walk_child(lw.dirs, base, "existing") == existing
+    assert lw.dirs.find_child(dst, "outside") is .None
+    assert lw.dirs.find_child(dst, "existing") is .None
+}
+
+test "foreign moving records require matching generation, cookie and intact state" {
+    let lw = offline_watch()
+    let c = Core.new(Config.new())
+    let base = lw.dirs.add_root("/dst", 10)
+    let dst = lw.dirs.add(base, "M", 0, 20)
+    let foreign = lw.dirs.add_root("/from", 15)
+    let src = lw.dirs.add(foreign, "x", DIR_MOVING, 20)
+    assert lw.dirs.add(src, "sub", 0, 21) != NO_DIR
+    let gen = slab_gen(lw.dirs, src)
+    lw.renamed.push(Renamed {
+        cookie: 76, slab_root: foreign, dir: src, gen, state: .Moving, overflowed: false,
+    })
+    clone_direct_foreign_subtrees(mut lw, mut c, 1, base, dst, 1, "M", 20, 77)
+    assert !slab_has_child(lw.dirs, dst)
+    lw.renamed[0].cookie = 77
+    lw.renamed[0].gen = gen + 1
+    clone_direct_foreign_subtrees(mut lw, mut c, 1, base, dst, 1, "M", 20, 77)
+    assert !slab_has_child(lw.dirs, dst)
+    lw.renamed[0].gen = gen
+    lw.renamed[0].overflowed = true
+    clone_direct_foreign_subtrees(mut lw, mut c, 1, base, dst, 1, "M", 20, 77)
+    assert !slab_has_child(lw.dirs, dst)
+    lw.renamed[0].overflowed = false
+    for state in [RenameState.Moving, RenameState.MovingSeen, RenameState.Claimed] {
+        lw.renamed[0].state = state
+        clone_direct_foreign_subtrees(mut lw, mut c, 1, base, dst, 1, "M", 20, 77)
+        let sub = walk_child(lw.dirs, dst, "sub")
+        assert lw.dirs.record(sub).wd == 21
+        assert lw.dirs.detach(sub)
+    }
+}
+
+test "duplicate clone names prefer the higher recycled slot over list order" {
+    let lw = offline_watch()
+    let c = Core.new(Config.new())
+    let base = lw.dirs.add_root("/dst", 10)
+    let dst = lw.dirs.add(base, "M", 0, 20)
+    let src = lw.dirs.add_root("/src", 20)
+    let low = lw.dirs.add(src, "first", 0, 40)
+    let high = lw.dirs.add(src, "second", 0, 41)
+    assert lw.dirs.detach(low)
+    assert lw.dirs.detach(high)
+    assert lw.dirs.add(src, "D", 0, 22) == high
+    assert lw.dirs.add(src, "D", 0, 21) == low
+    assert low < high
+    assert lw.dirs.add(low, "lose", 0, 31) != NO_DIR
+    assert lw.dirs.add(high, "win", 0, 32) != NO_DIR
+    let before = lw.count()
+    clone_direct_foreign_subtrees(mut lw, mut c, 1, base, dst, 1, "M", 20, 77)
+    assert lw.count() == before + 2
+    let owners: Vec<u32> = Vec.new()
+    for wd in [21i32, 31] {
+        lw.dirs.dirs_of_wd(wd, mut owners)
+        assert owners.len() == 1
+    }
+    let chosen = walk_child(lw.dirs, dst, "D")
+    assert lw.dirs.record(chosen).wd == 22
+    assert lw.dirs.record(walk_child(lw.dirs, chosen, "win")).wd == 32
+    assert lw.dirs.find_child(chosen, "lose") is .None
+}
+
+test "clone pruning matches the destination-relative directory" {
+    let lw = offline_watch()
+    let c = Core.new(Config.new())
+    let base = lw.dirs.add_root("/dst", 10)
+    let dst = lw.dirs.add(base, "M", 0, 20)
+    let src = lw.dirs.add_root("/src", 20)
+    let ig = walk.Ignore.empty()
+    ig.add("", "M/I")
+    c.igs.push(RootIgn { root: 1, ig })
+    let ignored = lw.dirs.add(src, "I", 0, 21)
+    assert lw.dirs.add(ignored, "child", 0, 22) != NO_DIR
+    assert lw.dirs.add(src, "allow", 0, 23) != NO_DIR
+    let n = lw.count()
+    clone_direct_foreign_subtrees(mut lw, mut c, 1, base, dst, 1, "M", 20, 77)
+    assert lw.count() == n + 1
+    assert lw.dirs.find_child(dst, "I") is .None
+    assert lw.dirs.record(walk_child(lw.dirs, dst, "allow")).wd == 23
+}
+
+test "recursive filtering checks ancestors and the leaf" {
+    let ig = walk.Ignore.empty()
+    ig.add("", "node_modules\n/build\n*.tmp")
+    assert is_ignored_with_ancestors(ig, "build/x.o", false)
+    assert is_ignored_with_ancestors(ig, "node_modules/pkg/x.js", false)
+    assert is_ignored_with_ancestors(ig, "a/node_modules/pkg/y.js", false)
+    assert is_ignored_with_ancestors(ig, "build/sub/x.js", false)
+    assert !is_ignored_with_ancestors(ig, "src/build/sub/x.js", false)
+    assert is_ignored_with_ancestors(ig, "src/scratch.tmp", false)
+    assert !is_ignored_with_ancestors(ig, "src/main.blood", false)
+}
+
+test "directory-only rules and repeated forget stay scoped to each root" {
+    let c = Core.new(Config.new())
+    let dirs = walk.Ignore.empty()
+    dirs.add("", "dist/\n/build")
+    let logs = walk.Ignore.empty()
+    logs.add("", "*.log")
+    c.igs.push(RootIgn { root: 10, ig: dirs })
+    c.igs.push(RootIgn { root: 20, ig: logs })
+    assert !c.is_ignored_ancestors(10, "", false)
+    assert !c.is_ignored_ancestors(10, "dist", false)
+    assert c.is_ignored_ancestors(10, "dist", true)
+    assert c.is_ignored_ancestors(10, "dist/bundle.js", false)
+    assert c.is_ignored_ancestors(10, "pkg/dist/sub/a.js", false)
+    assert !c.is_ignored_ancestors(10, "src/build/x.o", false)
+    assert c.is_ignored_ancestors(20, "app.log", false)
+    assert !c.is_ignored_ancestors(99, "app.log", false)
+    c.forget_root(10)
+    c.forget_root(10)
+    assert c.igs.len() == 1
+    assert !c.is_ignored_ancestors(10, "dist", true)
+    assert c.is_ignored_ancestors(20, "app.log", false)
+}
+
+@target(os: "linux")
+test "directory and glob ignores filter both attach and later creates" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.os.mkdir_all("$root/node_modules/pkg")?
+        create_file("$root/node_modules/pkg/x.js")?
+        let cfg = Config.new()
+        cfg.ignore = ["node_modules", "*.tmp"]
+        let w = Watch.open(move cfg)?
+        defer w.close()
+        assert w.attach(root) is .Some
+        assert w.count() == 1
+        std.os.mkdir_all("$root/node_modules/deep")?
+        create_file("$root/node_modules/deep/y.js")?
+        create_file("$root/scratch.tmp")?
+        assert w.pump()? > 0
+        assert w.core.pend.len() == 0
+        assert w.count() == 1
+        create_file("$root/real.txt")?
+        let batch = next_events(mut w)?
+        assert batch.len() == 1
+        assert has_event(batch, "$root/real.txt", .Create)
+    }
+}
+
+@target(os: "linux")
+test "anchored pruning stays at the root across rescan" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.os.mkdir_all("$root/ignored_root/sub")?
+        std.os.mkdir_all("$root/a/b")?
+        std.os.mkdir_all("$root/nested/ignored_root")?
+        std.os.mkdir_all("$root/nested/a/b")?
+        let cfg = Config.new()
+        cfg.ignore = ["/ignored_root", "a/b"]
+        let w = Watch.open(move cfg)?
+        defer w.close()
+        assert w.attach(root) is .Some
+        assert w.count() == 6
+        assert w.rescan() == 0
+        assert w.count() == 6
+        std.os.mkdir_all("$root/ignored_root/late")?
+        create_file("$root/nested/ignored_root/keep.txt")?
+        let batch = next_events(mut w)?
+        assert batch.len() == 1
+        assert has_event(batch, "$root/nested/ignored_root/keep.txt", .Create)
+        assert w.count() == 6
+    }
+}
+
+@target(os: "linux")
+test "OpenCode prunes exactly its five configured directory names" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let cfg = Config.opencode()
+        assert cfg.ignore.len() == 5
+        for name in ["node_modules", ".git", ".venv", "venv", "__pycache__"] {
+            std.sys.Fs.create_dir("$root/$name")?
+        }
+        std.os.mkdir_all("$root/src/app")?
+        let w = Watch.open(move cfg)?
+        defer w.close()
+        assert w.attach(root) is .Some
+        assert w.count() == 3
+        for name in ["node_modules", ".git", ".venv", "venv", "__pycache__"] {
+            assert w.is_ignored(1, name, true)
+        }
+        create_file("$root/src/app/file")?
+        assert has_event(next_events(mut w)?, "$root/src/app/file", .Create)
+    }
+}
+
+@target(os: "linux")
+test "independent roots report absolute paths and close before removal" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.os.mkdir_all("$root/one")?
+        std.os.mkdir_all("$root/two")?
+        {
+            let w = Watch.open(Config.new())?
+            defer w.close()
+            assert w.attach("$root/one") is .Some
+            assert w.count() == 1
+            assert w.attach("$root/two") is .Some
+            assert w.count() == 2
+            create_file("$root/two/only.txt")?
+            assert has_event(next_events(mut w)?, "$root/two/only.txt", .Create)
+        }
+        std.sys.Fs.remove_tree("$root/one")?
+        std.sys.Fs.remove_tree("$root/two")?
+    }
+}
+
+@target(os: "linux")
+test "new directory discovery refuses a symlink to a watched tree" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.os.mkdir_all("$root/real/sub")?
+        std.os.symlink("$root/real", "$root/link")?
+        let lw = LinuxWatch.open()?
+        defer lw.close()
+        let c = Core.new(Config.new())
+        let id = lw.attach(mut c, root) ?? 0
+        assert id != 0
+        let base = lw.roots[0].slab_id
+        assert lw.count() == 3
+        assert lw.new_dir(mut c, id, base, base, "link") is .None
+        assert lw.dirs.find_child(base, "link") is .None
+        assert lw.count() == 3
+    }
+}
+
+@target(os: "linux")
+test "unreadable children count as errors without phantom watches" {
+    provide { WatchHost } {
+        if std.os.current_euid() is .Some(0) { return }
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.os.mkdir_all("$root/ok")?
+        std.os.mkdir_all("$root/locked")?
+        let locked = "$root/locked"
+        let fd = std.sys.Fs.open(locked, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0)?
+        defer { let _ = try std.os.fchmod(fd.borrow().raw_fd(), 448) }
+        let w = Watch.open(Config.new())?
+        defer w.close()
+        assert w.attach(root) is .Some
+        assert w.count() == 2
+        assert w.watch_errors() >= 1
+        w.overflow()
+        assert w.count() == 2
+    }
+}
+
+@target(os: "linux")
+test "directory admission stops at depth 256" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        assert MAX_PATH_DEPTH == 256
+        let tail = std.text.repeat("/d", 258)
+        std.os.mkdir_all("$root$tail")?
+        let lw = LinuxWatch.open()?
+        defer lw.close()
+        let c = Core.new(Config.new())
+        let id = lw.attach(mut c, root) ?? 0
+        assert id != 0
+        let base = lw.roots[0].slab_id
+        assert lw.count() == 256
+        let deepest = base
+        for i in 1..256 { deepest = walk_child(lw.dirs, deepest, "d") }
+        assert lw.dirs.depth(deepest) == 256
+        assert lw.new_dir(mut c, id, base, deepest, "d") is .None
+        assert lw.count() == 256
+    }
+}
+
+@target(os: "linux")
+test "closed inotify fails both drain entry points and retains the root" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let w = Watch.open(Config.new())?
+        defer w.close()
+        assert w.attach(root) is .Some
+        assert w.count() == 1
+        if w.backend is .Linux { state } {
+            let wd = state.dirs.record(state.roots[0].slab_id).wd
+            assert wd >= 0
+            std.sys.pal_watch_linux_close(state.ifd, -1)
+            assert (try w.pump()) is .Err
+            assert w.count() == 1
+            let out: Vec<Event> = Vec.new()
+            assert (try w.next_batch(mut out, 25)) is .Err
+            assert w.count() == 1
+            if w.backend is .Linux { state: after } {
+                assert after.dirs.dir_of_wd(wd) is .Some(id) && id == after.roots[0].slab_id
+            } else { assert false }
+        } else { assert false }
+    }
+}
+
+@target(os: "wasm")
+test "unsupported targets fail open with ENOSYS" {
+    provide { WatchHost } {
+        match try Watch.open(Config.new()) {
+            .Ok(w) => { w.close(); assert false },
+            .Err(e) => assert e.kind is .Other { code } && code == std.os.ENOSYS,
+        }
+    }
+}
+
+priv fn walk_deadline(window: u64, wait: u64, id: u32)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    let cfg = Config.new()
+    cfg.coalesce_ms = window
+    let w = Watch { backend: .Unsupported, core: Core.new(move cfg) }
+    defer w.close()
+    let events: Vec<Event> = Vec.new()
+    let start = std.sys.Clock.now()
+    w.core.record(start, "pending", .Create)
+    assert w.next_batch(mut events, 0)? == 0
+    assert std.sys.Clock.now() - start < 500_000_000
+    assert w.core.pend.len() == 1
+    w.core.push_overflow(id)
+    let before = std.sys.Clock.now()
+    assert w.next_batch(mut events, wait)? == 0
+    assert std.sys.Clock.now() - before < 500_000_000
+    assert w.core.pend.len() == 1
+    assert events.len() == 0
+    drain_overflow(mut w, id)
+}
+
+test "zero wait and overflow preserve pending normal and saturated windows" {
+    provide { WatchHost } {
+        walk_deadline(10_000, 5000, 7)?
+        walk_deadline(std.u64.MAX, std.u64.MAX, 3)?
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "zero wait preserves a coalescing edit for the next batch" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let path = "$root/file"
+        if std.os.target() is .Linux { create_file(path)? }
+        let cfg = Config.new()
+        cfg.coalesce_ms = 200
+        let w = Watch.open(move cfg)?
+        defer w.close()
+        assert w.attach(root) is .Some
+        if std.os.target() is .MacOs {
+            create_file(path)?
+            let _ = wait_for(mut w, path, .Create)?
+        }
+        write_file(path, .Append, b"edit")?
+        let out: Vec<Event> = Vec.new()
+        let start = std.sys.Clock.now()
+        assert w.next_batch(mut out, 0)? == 0
+        let bound: u64 = if std.os.target() is .Linux { 20_000_000 } else { 50_000_000 }
+        assert std.sys.Clock.now() - start < bound
+        if std.os.target() is .Linux { assert w.core.pend.len() == 1 }
+        let _ = wait_for(mut w, path, .Update)?
+    }
+}
+
+@target(os: "linux", os: "macos", os: "windows")
+test "queued loss wakes an idle live watcher" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let w = Watch.open(Config.new())?
+        defer w.close()
+        let id = w.attach(root) ?? 0
+        assert id != 0
+        w.core.push_overflow(id)
+        let batch: Vec<Event> = Vec.new()
+        let start = std.sys.Clock.now()
+        assert w.next_batch(mut batch, 400)? == 0
+        assert std.sys.Clock.now() - start < 50_000_000
+        drain_overflow(mut w, id)
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "anchored ancestor filtering leaves nested build trees visible" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.os.mkdir_all("$root/node_modules/pkg")?
+        std.os.mkdir_all("$root/build/sub")?
+        std.os.mkdir_all("$root/src/build/sub")?
+        let cfg = Config.new()
+        cfg.ignore = ["node_modules", "/build"]
+        let w = Watch.open(move cfg)?
+        defer w.close()
+        assert w.attach(root) is .Some
+        create_file("$root/node_modules/pkg/y.js")?
+        create_file("$root/build/sub/z.js")?
+        create_file("$root/src/build/sub/ok.js")?
+        let batch = wait_for(mut w, "$root/src/build/sub/ok.js", .Create)?
+        for e in batch {
+            assert !std.text.contains(e.path, "node_modules")
+            assert !e.path.starts_with("$root/build")
+        }
+        assert has_event(batch, "$root/src/build/sub/ok.js", .Create)
+    }
+}
+
+@target(os: "macos")
+test "FSEvents filters ignored descendants and glob leaves" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let cfg = Config.new()
+        cfg.ignore = ["node_modules", "*.tmp"]
+        let w = Watch.open(move cfg)?
+        defer w.close()
+        assert w.attach(root) is .Some
+        std.os.mkdir_all("$root/node_modules/pkg")?
+        std.os.mkdir_all("$root/src/app")?
+        create_file("$root/node_modules/pkg/x.js")?
+        create_file("$root/scratch.tmp")?
+        create_file("$root/src/app/real.txt")?
+        let batch = wait_for(mut w, "$root/src/app/real.txt", .Create)?
+        assert has_event(batch, "$root/src/app/real.txt", .Create)
+        for e in batch {
+            assert !std.text.contains(e.path, "node_modules")
+            assert e.path != "$root/scratch.tmp"
+        }
+    }
+}
+
+@target(os: "macos")
+test "FSEvents loads both ignore files on attach" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.sys.Fs.write("$root/.gitignore", std.bytes.of_str("build\n*.log\n"))?
+        std.sys.Fs.write("$root/.ignore", std.bytes.of_str("cache\n"))?
+        let cfg = Config.new()
+        cfg.gitignore = true
+        cfg.coalesce_ms = 5
+        let w = Watch.open(move cfg)?
+        defer w.close()
+        assert w.attach(root) is .Some
+        std.os.mkdir_all("$root/build")?
+        std.os.mkdir_all("$root/cache")?
+        create_file("$root/build/out.bin")?
+        create_file("$root/cache/hidden")?
+        create_file("$root/run.log")?
+        create_file("$root/src.txt")?
+        let batch = wait_for(mut w, "$root/src.txt", .Create)?
+        assert has_event(batch, "$root/src.txt", .Create)
+        for e in batch {
+            assert !e.path.starts_with("$root/build")
+            assert !e.path.starts_with("$root/cache")
+            assert e.path != "$root/run.log"
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "nonregular gitignore files leave ordinary ignore rules usable" {
+    provide { WatchHost, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let path = "$root/.gitignore"
+        std.sys.Fs.write("$root/.ignore", std.bytes.of_str("skip\n"))?
+        let cmd = std.sys.argv_command(["mkfifo", path.clone()])
+        assert std.sys.Process.run(cmd)?.status is .Code(0)
+        for i in 0..2 {
+            if i == 1 {
+                std.sys.Fs.remove(path)?
+                std.os.symlink("/dev/zero", path)?
+            }
+            assert !(std.sys.Fs.stat(path)?.kind is .File)
+            let cfg = Config.new()
+            cfg.gitignore = true
+            let start = std.sys.Clock.now()
+            let ig = build_ignore(root, cfg)
+            assert std.sys.Clock.now() - start < 500_000_000
+            assert ig.ignored_bytes("skip", .File)
+            assert !ig.ignored_bytes("keep", .File)
+        }
+    }
+}
+
+test "invalid UTF-8 discards just the malformed ignore line" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let gitignore = std.path.join(root, ".gitignore")
+        let ignore = std.path.join(root, ".ignore")
+        std.sys.Fs.write(gitignore, std.slice.to_vec(b"a\nbad-\xff-line\nb\n"))?
+        std.sys.Fs.write(ignore, std.slice.to_vec(b"c\nalso-\xfe\nd\n"))?
+        let cfg = Config.new()
+        cfg.gitignore = true
+        let ig = build_ignore(root, cfg)
+        for path in ["a", "b", "c", "d"] { assert ig.ignored_bytes(path, .File) }
+        assert !ig.ignored_bytes("keep", .File)
+        assert !ig.ignored_bytes("bad-�-line", .File)
+        assert !ig.ignored_bytes("also-�", .File)
+    }
+}
+
+@target(os: "linux")
+test "an exposed parent rotates incoming watches before later writes" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.os.mkdir_all("$root/a/b")?
+        std.os.mkdir_all("$root/a/x/sub")?
+        let lw = LinuxWatch.open()?
+        defer lw.close()
+        let c = Core.new(Config.new())
+        c.cfg.ignore.push("a/b")
+        assert lw.attach(mut c, root) is .Some
+        assert lw.count() == 4
+        let old = walk_wd(lw, 0, "a/x")
+        let old_sub = walk_wd(lw, 0, "a/x/sub")
+        std.sys.Fs.rename("$root/a", "$root/c")?
+        wd_begin_move(mut lw, mut c)
+        std.sys.Fs.rename("$root/c/x", "$root/c/b/y")?
+        create_file("$root/c/b/y/secret")?
+        create_file("$root/c/b/y/sub/secret")?
+        after_batch(mut lw, mut c)
+        let fresh = walk_wd(lw, 0, "c/b/y")
+        assert fresh != old
+        create_file("$root/c/b/y/after")?
+        create_file("$root/c/b/y/sub/child")?
+        assert lw.pump(mut c, false)? > 0
+        let events = wd_flush(mut c)
+        wd_no_secret(events)
+        assert has_event(events, "$root/c/b/y/after", .Create)
+        assert has_event(events, "$root/c/b/y/sub/child", .Create)
+        assert lw.dirs.dir_of_wd(old) is .None
+        assert walk_wd(lw, 0, "c/b/y") == fresh
+        assert lw.count() == 5
+        assert lw.dirs.dir_of_wd(old_sub) is .None
+        assert c.watch_errors == 0
+        let outside = std.test.TempDir.new()?
+        defer outside.close_quiet()
+        std.sys.Fs.rename("$root/c/b/y", "${outside.path()}/out")?
+        assert lw.pump(mut c, false)? > 0
+        assert lw.count() == 3
+        assert lw.dirs.dir_of_wd(fresh) is .None
+        assert c.watch_errors == 0
+    }
+}
+
+@target(os: "linux")
+test "reconciliation verifies a replaced directory before pruning ignored siblings" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        std.os.mkdir_all("$root/a/x")?
+        std.os.mkdir_all("$root/a/y")?
+        std.os.mkdir_all("$root/a/drop")?
+        let lw = LinuxWatch.open()?
+        defer lw.close()
+        let c = Core.new(Config.new())
+        c.cfg.ignore = ["c/x", "c/drop"]
+        assert lw.attach(mut c, root) is .Some
+        assert lw.count() == 5
+        let x = walk_at(lw, 0, "a/x")
+        let old = walk_wd(lw, 0, "a/y")
+        let source = walk_wd(lw, 0, "a/x")
+        let wd_drop = walk_wd(lw, 0, "a/drop")
+        std.sys.Fs.rename("$root/a", "$root/c")?
+        wd_begin_move(mut lw, mut c)
+        create_file("$root/c/x/secret")?
+        std.sys.Fs.rename("$root/c/x", "$root/c/y")?
+        create_file("$root/c/y/visible")?
+        after_batch(mut lw, mut c)
+        assert lw.dirs.dir_of_wd(wd_drop) is .None
+        assert lw.reconcile.len() == 1
+        assert lw.count() == 4
+        assert lw.dirs.find_child(walk_at(lw, 0, "c"), "drop") is .None
+        let owners: Vec<u32> = Vec.new()
+        lw.dirs.dirs_of_wd(source, mut owners)
+        assert owners.len() == 1
+        assert owners[0] == x
+        assert lw.pump(mut c, false)? > 0
+        let events = wd_flush(mut c)
+        wd_no_secret(events)
+        assert has_event(events, "$root/c/y/visible", .Create)
+        assert walk_at(lw, 0, "c/y") == x
+        assert lw.dirs.dir_of_wd(old) is .None
+        assert lw.count() == 3
+        assert lw.reconcile.is_empty()
+        assert lw.dirs.find_child(walk_at(lw, 0, "c"), "x") is .None
+        assert walk_wd(lw, 0, "c/y") == source
+        assert c.watch_errors == 0
+    }
+}
+
+@target(os: "linux")
+test "pending recovery gates ready events until handles can be replaced" {
+    provide { WatchHost } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let state = LinuxWatch.open()?
+        let c = Core.new(Config.new())
+        let id = state.attach(mut c, root) ?? 0
+        assert id != 0
+        let base = state.roots[0].slab_id
+        let next = state.dirs.record(base).wd + 1
+        let ghost = state.dirs.add(base, "gone", 0, next)
+        assert state.dirs.add(ghost, "child", 0, next + 1) != NO_DIR
+        let bg = slab_gen(state.dirs, base)
+        let gg = slab_gen(state.dirs, ghost)
+        let ifd = state.ifd
+        let ep = state.ep
+        state.allow_reopen = false
+        let w = Watch { backend: .Linux { state }, core: c }
+        defer w.close()
+        std.sys.Fs.create_dir("$root/new")?
+        assert w.pump()? > 0
+        if w.backend is .Linux { state: pending } {
+            assert pending.needs_recovery()
+            let s = pending.dirs
+            assert s.is_live(base)
+            assert slab_gen(s, base) == bg
+            assert !s.is_live(ghost) || slab_gen(s, ghost) != gg
+            assert s.find_child(base, "new") is .Some
+        } else { assert false }
+        assert recovery_notified(w.core, id)
+        assert w.core.pend.len() == 0
+        assert w.core.overflows.len() >= 1
+        w.core.overflows.clear()
+        w.core.pend.record(1, 0, "ready", .Update)
+        let out: Vec<Event> = Vec.new()
+        for wait in [0u64, 5000] {
+            let start = std.sys.Clock.now()
+            let before = w.watch_errors()
+            assert w.next_batch(mut out, wait)? == 0
+            assert std.sys.Clock.now() - start < 500_000_000
+            assert w.watch_errors() == before + 1
+            assert out.len() == 0
+            assert w.core.pend.len() == 1
+            drain_overflow(mut w, id)
+            if w.backend is .Linux { state: live } {
+                assert live.need_overflow
+                assert live.ifd == ifd
+                assert live.ep == ep
+            } else { assert false }
+        }
+        let unit = ()
+        with_watch_backend(mut w, mut unit,
+            { mut s, mut _core, mut _out => s.allow_reopen = true },
+            { mut _s, mut _core, mut _out => () },
+            { mut _s, mut _core, mut _out => () },
+        )
+        assert w.next_batch(mut out, 0)? == 1
+        assert w.core.pend.len() == 0
+        for e in out { assert !std.text.contains(e.path, "new") }
+        assert has_event(out, "ready", .Update)
+        drain_overflow(mut w, id)
+        if w.backend is .Linux { state: live } {
+            assert !live.needs_recovery()
+            assert live.ifd >= 0
+            assert live.ep >= 0
+            assert live.ifd != ifd
+            assert live.ep != ep
+        } else { assert false }
+        create_file("$root/new/after")?
+        assert has_event(next_events(mut w)?, "$root/new/after", .Create)
+    }
+}

@@ -4,7 +4,7 @@
 > **Blood's cryptography and TLS are early pre-alpha and unaudited. Do not use them in
 > production.** APIs will change.
 >
-> SCRAM-SHA-256 authentication uses `std.crypto` even without TLS. `sql.pg` inherits that
+> SCRAM-SHA-256 authentication requires `crypto.Crypto` even without TLS. `sql.pg` inherits that
 > behavior via `pkg/pg`, and optional TLS 1.3 via `pkg/tls/io` and [Blood's TLS 1.3
 > implementation](../../tls/README.md). See the
 > [security policy](../../../.github/SECURITY.md).
@@ -31,7 +31,7 @@ pub struct Item {
 
 let pool = sql.pg.Pool.open_url("postgres://alice:secret@127.0.0.1:5432/app")?
 defer pool.close()
-provide { sql.pg.Pooled(pool) } {
+provide { crypto.Unaudited, sql.pg.Pooled(pool) } {
     let created = sql.returning_one<Item>(
         "INSERT INTO items(name) VALUES($1) RETURNING id, name",
         [sql.text("alpha")],
@@ -50,7 +50,7 @@ provide { sql.pg.Pooled(pool) } {
 - Connections are opened lazily on first `acquire` (call `Pool.warmup` or `Pool.warmup_with_roots` to pre-open up to `min_idle`). All network dials, probes, and closes execute outside the pool mutex.
 - `acquire_timeout_ms = 0` performs an immediate non-blocking acquire and fails with `sql.Error.Busy` when full; non-zero timeouts fail with `sql.Error.Timeout`.
 - **Health and discard on release:** a connection is returned to the idle stack only when `!conn.is_closed() && conn.tx_status() is .Idle` and it has not exceeded `max_lifetime_ns`. Closed, `.InTx`, and `.Failed` connections are closed and discarded immediately.
-- Reused idle connections undergo a bounded, best-effort non-blocking check before checkout via `pg.Conn.check_idle` (no query round trip; replacing a discarded connection may still dial and authenticate). It records up to 64 async frames across up to 8 reads, capping fresh bytes read and unread buffered bytes separately at 64 KiB (or `Config.max_pipeline_rx_bytes` when non-zero and smaller; up to one TLS record over on TLS), and leaves in-budget partial async frames buffered. Currently observable closure, unexpected or fatal frames (including partial non-async tags), and excess async traffic evict the connection abortively without sending `Terminate`. Optional `test_on_checkout: true` additionally runs `SELECT 1` to catch half-open connections where no EOF or reset has arrived yet.
+- Reused idle connections undergo a bounded, best-effort non-blocking check before checkout via `pg.Conn.check_idle` (no query round trip; replacing a discarded connection may still dial and authenticate). It records up to 64 async frames across up to 8 reads, capping fresh bytes read and unread buffered bytes separately at `min(65_536, Config.max_pipeline_rx_bytes)` (up to one TLS record over on TLS; at `0`, it performs a single 1-byte non-blocking probe on plain TCP or up to one non-empty application-data record on TLS, retains 0 buffered plaintext bytes in `Conn`'s receive buffer while `tls.io.Stream.read` may still absorb zero-plaintext records and retain a partial ciphertext record internally, returns `true` only on `WouldBlock`, and discards any unread or waiting plaintext byte, including async frames, while marking the connection closed), and leaves in-budget partial async frames buffered. Currently observable closure, unexpected or fatal frames (including partial non-async tags), and excess async traffic evict the connection abortively without sending `Terminate`. Optional `test_on_checkout: true` additionally runs `SELECT 1` to catch half-open connections where no EOF or reset has arrived yet.
 - Non-transaction `run` (`TxScope.Auto`), `exec_script`, and `run_batch` calls that leave a connection outside `Idle` (for example running a bare `BEGIN`) discard the connection and fail with `sql.Error.Transaction`.
 - Direct `Pool.acquire` / `Pool.acquire_with_roots` exposes a linear `Lease { conn, .. }` for dedicated session-scoped features such as `LISTEN` or `COPY`. Call `conn.unlisten_all()` or `Pool.discard` before releasing a connection that ran `LISTEN`.
 - `Pool.close` rolls back (best-effort) and closes all uncommitted active transactions, drains and closes all idle and retired connections, and traps if an external `Lease` is still checked out (matching `pkg/pool.Pool.into_idle`).

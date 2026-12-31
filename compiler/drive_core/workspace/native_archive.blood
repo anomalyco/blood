@@ -1,0 +1,489 @@
+/// On-demand download, SHA-256 verification, safe extraction, and caching of pinned per-target
+/// prebuilt native archives declared in `Ffi.archives`.
+///
+/// Archives unpack into `<pkg_cache>/native/<sha256>/` (the canonical package cache, shared across
+/// packages and workspaces that pin the same SHA-256, and pruned by explicit `blood cache prune`).
+/// Reuses `toolchain/manage.blood`'s hardened `curl` flags, streaming SHA-256 staging, member-path
+/// safety check, and `paths.blood`'s `acquire_lock_file`.
+namespace blood.drive_core;
+
+/// Subdirectory under the package cache (`v1/pkgs` or `BLOOD_PKG_CACHE`) holding unpacked
+/// SHA-256-keyed prebuilt native archives.
+pub const NATIVE_ARCHIVE_SUBDIR: str = "native"
+
+/// Whether resolving a package's `Ffi.archives` may download a missing archive.
+@derive(Copy, Eq)
+pub enum NativeArchiveFetch {
+    /// Download and unpack on a cache miss unless `BLOOD_OFFLINE` is enabled.
+    OnDemand
+    /// Use only already-cached archives; fail closed on a miss.
+    Offline
+}
+
+@derive(Copy, Eq)
+priv enum NativeArchiveFormat {
+    TarGz
+    Zip
+}
+
+/// Canonical target spelling for `Ffi.archives` entries, matching [[Target.parse]]: the canonical
+/// LLVM triple for Linux musl (triple-only in `docs/targets.md`) and `t.profile().spelling()`
+/// otherwise.
+pub fn native_archive_target_name(t: Target) -> str {
+    if t.is_musl() { t.triple() } else { t.profile().spelling() }
+}
+
+/// Whether `s` is an exact 64-character lowercase ASCII hexadecimal SHA-256 digest.
+pub fn native_archive_sha256_ok(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn native_archive_format(url: str) -> Option<NativeArchiveFormat> {
+    if url.ends_with(".tar.gz") { return .Some(.TarGz) }
+    if url.ends_with(".zip") { return .Some(.Zip) }
+    .None
+}
+
+/// Whether `url` is an `https://` archive URL with a non-empty authority (no userinfo), no
+/// whitespace/control/backslash bytes, no query/fragment, and a `.tar.gz` or `.zip` suffix.
+pub fn native_archive_url_ok(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8u64 { return false }
+    if native_archive_format(url) is .None { return false }
+    let slash: u64 = url.len()
+    for i in 8u64..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 || b == '\\' || b == '?' || b == '#' { return false }
+        if slash == url.len() {
+            if b == '@' { return false }
+            if b == '/' { slash = i }
+        }
+    }
+    slash > 8u64 && slash + 1u64 < url.len()
+}
+
+/// Whether `fetch` and `BLOOD_OFFLINE` forbid downloading missing native archives.
+pub fn native_archive_is_offline(fetch: NativeArchiveFetch) -> bool needs { std.os.Libc } {
+    fetch is .Offline || env_switch_on(env_text(TOOLCHAIN_OFFLINE_ENV))
+}
+
+/// Whether `slot` is a complete, non-symlink unpacked native archive matching `sha256`.
+priv fn native_archive_complete(slot: str, sha256: str) -> bool needs { std.os.Libc } {
+    if !tc_is_dir_nofollow(slot) { return false }
+    let receipt = join_root_rel(slot, TC_ARCHIVE_SHA_FILE)
+    if !tc_is_regular_file_nofollow(receipt) { return false }
+    let text: Option<str> = provide { std.sys.SystemFs } {
+        try {
+            let st = std.sys.Fs.lstat(receipt)?
+            if !(st.kind is .File) || st.len > 128u64 { .None } else { .Some(std.sys.Fs.read_text(receipt)?) }
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+    }
+    let .Some(body) = text else { return false }
+    if body.trim() != sha256 { return false }
+    let inc = join_root_rel(slot, "include")
+    let lib = join_root_rel(slot, "lib")
+    tc_is_dir_nofollow(inc) || tc_is_dir_nofollow(lib)
+}
+
+/// Download `url` into `dest` using `toolchain/manage.blood`'s hardened `curl` flags.
+priv fn native_archive_download(url: str, dest: str, max_bytes: u64) -> Result<(), str> needs { std.os.Libc } {
+    let argv: Vec<str> = ["curl"]
+    for a in tc_curl_base_args(false) { argv.push(a.clone()) }
+    argv.push("-fsSL")
+    argv.push("--connect-timeout")
+    argv.push("30")
+    argv.push("--max-time")
+    argv.push("600")
+    argv.push("--max-filesize")
+    argv.push("$max_bytes")
+    argv.push("--retry")
+    argv.push("3")
+    argv.push("--retry-delay")
+    argv.push("2")
+    argv.push("-o")
+    argv.push(dest.clone())
+    argv.push("--")
+    argv.push(url.clone())
+    let code = tc_run_exit_code(argv)
+    if code is .Some(0u32) {
+        if tc_lstat_opt(dest) is .Some(st) {
+            if !(st.kind is .File) {
+                std.os.unlink_quiet(dest)
+                return .Err("failed to download native archive '$url': output is not a regular file")
+            }
+            if st.len > max_bytes {
+                std.os.unlink_quiet(dest)
+                return .Err("native archive '$url' exceeds maximum allowed size ($max_bytes bytes)")
+            }
+            return .Ok(())
+        }
+        return .Err("failed to download native archive '$url' via curl")
+    }
+    std.os.unlink_quiet(dest)
+    if code is .Some(63u32) {
+        return .Err("native archive '$url' exceeds maximum allowed size ($max_bytes bytes)")
+    }
+    .Err("failed to download native archive '$url' via curl")
+}
+
+priv fn native_archive_run_stdout(prog: str, args: [str], label: str) -> Result<str, str> needs { std.os.Libc } {
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command(prog)
+        for a in args { std.sys.arg(mut cmd, a) }
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            if exit_code(out.status) != 0u32 { return .Err("failed to $label") }
+            .Ok(out.stdout.clone())
+        } catch {
+            std.sys.IoError { kind, .. } => .Err("failed to $label: $kind")
+        }
+    }
+}
+
+priv fn native_archive_check_members(list_out: str, label: str) -> Result<(), str> {
+    for raw_member in list_out.split("\n") {
+        let m = raw_member.trim()
+        if m == "" { continue }
+        if !toolchain_archive_member_safe(m) {
+            return .Err("native archive '$label' contains unsafe member path '$m'")
+        }
+    }
+    .Ok(())
+}
+
+priv fn native_archive_check_tar_types(verb_out: str, label: str) -> Result<(), str> {
+    for raw_line in verb_out.split("\n") {
+        let line = raw_line.trim()
+        if line == "" { continue }
+        let kind_ch = line.byte(0u64)
+        if kind_ch != '-' && kind_ch != 'd' {
+            return .Err("native archive '$label' contains a non-regular entry (only files and directories are permitted)")
+        }
+    }
+    .Ok(())
+}
+
+priv struct TarExtract {
+    priv prog: str
+    priv archive: str
+    priv gzip: bool
+    priv dest: str
+    priv label: str
+}
+
+priv fn native_archive_extract_with_tar(req: TarExtract) -> Result<(), str> needs { std.os.Libc } {
+    let z = if req.gzip { "z" } else { "" }
+    let list_out = native_archive_run_stdout(req.prog, ["-t${z}f", req.archive.clone()], "inspect native archive '${req.label}'")?
+    native_archive_check_members(list_out, req.label)?
+    let verb_out = native_archive_run_stdout(req.prog, ["-tv${z}f", req.archive.clone()], "inspect native archive '${req.label}' entry types")?
+    native_archive_check_tar_types(verb_out, req.label)?
+    if !tc_run_ok([req.prog.clone(), "-x${z}f", req.archive.clone(), "-C", req.dest.clone()]) {
+        return .Err("failed to extract native archive '${req.label}'")
+    }
+    .Ok(())
+}
+
+priv fn native_archive_extract_zip(
+    verified_archive: str,
+    dest: str,
+    label: str,
+) -> Result<(), str> needs { std.os.Libc } {
+    // Windows 10/11 `tar.exe` and macOS `tar` are both bsdtar (libarchive) and read `.zip` directly.
+    if std.os.target() is .Windows | .MacOs {
+        return native_archive_extract_with_tar(TarExtract { prog: "tar", archive: verified_archive.clone(), gzip: false, dest: dest.clone(), label: label.clone() })
+    }
+    if tc_run_ok(["bsdtar", "--version"]) {
+        return native_archive_extract_with_tar(TarExtract { prog: "bsdtar", archive: verified_archive.clone(), gzip: false, dest: dest.clone(), label: label.clone() })
+    }
+    let list_out = native_archive_run_stdout("unzip", ["-Z1", "--", verified_archive.clone()], "inspect native archive '$label'")?
+    native_archive_check_members(list_out, label)?
+    let info_out = native_archive_run_stdout("unzip", ["-Z", "-s-h-t", "--", verified_archive.clone()], "inspect native archive '$label' entry types")?
+    native_archive_check_tar_types(info_out, label)?
+    if !tc_run_ok(["unzip", "-q", "-o", "--", verified_archive.clone(), "-d", dest.clone()]) {
+        return .Err("failed to extract native archive '$label'")
+    }
+    .Ok(())
+}
+
+/// Special mode bits rejected on extracted regular files (setuid, setgid, sticky).
+priv const NATIVE_ARCHIVE_FILE_SPECIAL_BITS: u16 = 0o7000u16
+/// Special mode bits rejected on extracted directories (setuid, sticky). Directory setgid
+/// (`0o2000`, such as inherited setgid on Linux) is tolerated (matching [[link_dir_stat_ok]]) and
+/// cleared to `0700` via `fchmod`.
+priv const NATIVE_ARCHIVE_DIR_FORBIDDEN_BITS: u16 = 0o4000u16 | blood.host.STICKY_BIT
+
+priv fn native_archive_normalize_dir_mode(path: str, label: str) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .Ok(()) }
+    let fd = try {
+        std.os.open(path, std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow(), 0u32)?
+    } catch {
+        std.os.Errno { code } => return .Err("failed to open extracted directory '$path' in native archive '$label': errno $code")
+    }
+    defer std.os.close_quiet(move fd)
+    let st = try { std.sys.stat_meta(fd.borrow().fstat()?) } catch {
+        std.os.Errno { code } => return .Err("failed to stat extracted directory '$path' in native archive '$label': errno $code")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("native archive '$label' extracted a non-directory entry '$path'")
+    }
+    if (st.mode & NATIVE_ARCHIVE_DIR_FORBIDDEN_BITS) != 0u16 {
+        return .Err("native archive '$label' extracted a directory with special mode bits")
+    }
+    try { std.os.fchmod(fd.borrow().raw_fd(), blood.host.PRIVATE_DIR_CREATE_MODE)? } catch {
+        std.os.Errno { code } => return .Err("failed to normalize mode on '$path' in native archive '$label': errno $code")
+    }
+    .Ok(())
+}
+
+priv fn native_archive_normalize_file_mode(path: str, label: str) -> Result<(), str> needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return .Ok(()) }
+    let fd = try {
+        std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow(), 0u32)?
+    } catch {
+        std.os.Errno { code } => return .Err("failed to open extracted file '$path' in native archive '$label': errno $code")
+    }
+    defer std.os.close_quiet(move fd)
+    let st = try { std.sys.stat_meta(fd.borrow().fstat()?) } catch {
+        std.os.Errno { code } => return .Err("failed to stat extracted file '$path' in native archive '$label': errno $code")
+    }
+    if !(st.kind is .File) {
+        return .Err("native archive '$label' extracted a non-regular entry '$path'")
+    }
+    if st.nlink > 1u64 {
+        return .Err("native archive '$label' extracted a hard-linked file '$path'")
+    }
+    if (st.mode & NATIVE_ARCHIVE_FILE_SPECIAL_BITS) != 0u16 {
+        return .Err("native archive '$label' extracted a file with special mode bits")
+    }
+    let want: u32 = if (st.mode & 0o111u16) != 0u16 { 0o700u32 } else { 0o600u32 }
+    try { std.os.fchmod(fd.borrow().raw_fd(), want)? } catch {
+        std.os.Errno { code } => return .Err("failed to normalize mode on '$path' in native archive '$label': errno $code")
+    }
+    .Ok(())
+}
+
+/// Defense-in-depth post-extract walk ensuring every entry in `root` has a valid UTF-8 name and is
+/// a regular file (`nlink <= 1`, no `0o7000` special bits) or directory (no setuid/sticky bits;
+/// directory setgid `0o2000` is cleared), never a symlink, FIFO, socket, or device node, and
+/// normalizing POSIX modes to owner-private `0700` (dirs) or `0600`/`0700` (files).
+priv fn native_archive_check_tree(root: str, label: str) -> Result<(), str> needs { std.os.Libc } {
+    native_archive_normalize_dir_mode(root, label)?
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0u64 {
+        let dir = stack.pop() ?? break
+        let listing: std.os.DirListing = provide { std.sys.SystemFs } {
+            try { std.sys.Fs.list_lossless(dir)? } catch {
+                std.sys.IoError { kind, .. } => return .Err("failed to inspect extracted native archive '$label': $kind")
+            }
+        }
+        if !listing.invalid.is_empty() {
+            return .Err("native archive '$label' extracted a non-UTF-8 entry name")
+        }
+        for e in listing.entries {
+            let child = join_root_rel(dir, e.name)
+            let .Some(st) = tc_lstat_opt(child) else {
+                return .Err("failed to stat extracted entry '$child' in native archive '$label'")
+            }
+            if st.kind is .Dir {
+                if !(std.os.target() is .Windows | .Wasm) && (st.mode & NATIVE_ARCHIVE_DIR_FORBIDDEN_BITS) != 0u16 {
+                    return .Err("native archive '$label' extracted a directory with special mode bits '${e.name}'")
+                }
+                native_archive_normalize_dir_mode(child, label)?
+                stack.push(child)
+            } else if st.kind is .File {
+                if st.nlink > 1u64 {
+                    return .Err("native archive '$label' extracted a hard-linked file '$child'")
+                }
+                if !(std.os.target() is .Windows | .Wasm) && (st.mode & NATIVE_ARCHIVE_FILE_SPECIAL_BITS) != 0u16 {
+                    return .Err("native archive '$label' extracted a file with special mode bits '${e.name}'")
+                }
+                native_archive_normalize_file_mode(child, label)?
+            } else {
+                return .Err("native archive '$label' extracted a non-regular entry '${e.name}'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Pick the archive payload root inside `raw`: `raw` itself when it directly contains `include/` or
+/// `lib/`, otherwise its sole non-symlink child directory when wrapped in a single top-level folder.
+priv fn native_archive_payload_root(raw: str, label: str) -> Result<str, str> needs { std.os.Libc } {
+    if tc_is_dir_nofollow(join_root_rel(raw, "include")) || tc_is_dir_nofollow(join_root_rel(raw, "lib")) {
+        return .Ok(raw.clone())
+    }
+    let entries: Vec<std.sys.DirEntry> = provide { std.sys.SystemFs } {
+        try { std.sys.Fs.list(raw)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("failed to list extracted native archive '$label': $kind")
+        }
+    }
+    if entries.len() == 1u64 {
+        let only = join_root_rel(raw, entries[0].name)
+        if tc_is_dir_nofollow(only)
+            && (tc_is_dir_nofollow(join_root_rel(only, "include")) || tc_is_dir_nofollow(join_root_rel(only, "lib")))
+        {
+            return .Ok(only)
+        }
+    }
+    .Err("native archive '$label' must contain an 'include' or 'lib' directory (at root or under one top-level directory)")
+}
+
+/// Verify SHA-256 of an already-downloaded `archive_path`, inspect and unpack it safely, and
+/// atomically install it into `<pkg_cache>/native/<sha256>`. Caller holds the per-archive lock (or
+/// calls `native_archive_install_file` directly in single-threaded tests).
+priv struct NativeArchiveInstall {
+    priv native_dir: str
+    priv slot: str
+    priv archive_path: str
+    priv sha256: str
+    priv fmt: NativeArchiveFormat
+    priv label: str
+}
+
+priv fn native_archive_install_locked(req: NativeArchiveInstall) -> Result<str, str> needs { std.os.Libc } {
+    let native_dir = req.native_dir
+    let slot = req.slot
+    let sha256 = req.sha256
+    let label = req.label
+    let verify_dir = try {
+        std.os.temp_dir(native_dir, ".verify-")?
+    } catch {
+        std.os.Errno { code } => return .Err("failed to create verification dir in '$native_dir': errno $code")
+    }
+    defer tc_rm_tree_best_effort(verify_dir)
+    tc_require_real_dir(verify_dir, "native archive verification directory")?
+
+    let ext = match req.fmt { .TarGz => "archive.tar.gz", .Zip => "archive.zip" }
+    let verified = join_root_rel(verify_dir, ext)
+    tc_stage_verified_archive(req.archive_path, verified, sha256, TC_ARCHIVE_MAX_BYTES)?
+
+    let stage = try {
+        std.os.temp_dir(native_dir, ".stage-")?
+    } catch {
+        std.os.Errno { code } => return .Err("failed to create staging dir in '$native_dir': errno $code")
+    }
+    let stage_kept = false
+    defer { if !stage_kept { tc_rm_tree_best_effort(stage) } }
+    tc_require_real_dir(stage, "native archive staging directory")?
+    // Clear any inherited directory setgid (02000) before extracting into `stage`.
+    native_archive_normalize_dir_mode(stage, label)?
+
+    let is_posix = !(std.os.target() is .Windows)
+    match req.fmt {
+        .TarGz => {
+            let plain_tar = join_root_rel(verify_dir, "archive.tar")
+            let gz_arg = if !verified.starts_with("/") && is_posix { "./$verified" } else { verified.clone() }
+            let unpacked = tc_run_ok(["gzip", "-d", "-n", "-k", "--", gz_arg]) && tc_is_regular_file_nofollow(plain_tar)
+            if unpacked { std.os.unlink_quiet(verified) } else { std.os.unlink_quiet(plain_tar) }
+            let staged_tar = if unpacked { plain_tar } else { verified.clone() }
+            let tar_arg = if !staged_tar.starts_with("/") && is_posix { "./$staged_tar" } else { staged_tar }
+            native_archive_extract_with_tar(TarExtract { prog: "tar", archive: tar_arg, gzip: !unpacked, dest: stage.clone(), label: label.clone() })?
+        }
+        .Zip => {
+            let zip_arg = if !verified.starts_with("/") && is_posix { "./$verified" } else { verified.clone() }
+            native_archive_extract_zip(zip_arg, stage, label)?
+        }
+    }
+
+    native_archive_check_tree(stage, label)?
+    let payload = native_archive_payload_root(stage, label)?
+
+    let receipt = join_root_rel(payload, TC_ARCHIVE_SHA_FILE)
+    tc_remove_bundled_entry(receipt)?
+    try {
+        provide { std.sys.SystemFs } { std.sys.Fs.write(receipt, std.bytes.of_str("$sha256\n"))? }
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to write '$receipt': $kind")
+    }
+
+    if tc_lstat_opt(slot) is .Some(st) {
+        if st.kind is .Symlink {
+            let rm = try { provide { std.sys.SystemFs } { std.sys.Fs.remove(slot)? } }
+            if rm is .Err(std.sys.IoError { kind, .. }) && !(kind is .NotFound) {
+                return .Err("failed to remove symlinked native archive directory '$slot': $kind")
+            }
+        } else {
+            tc_rm_tree_best_effort(slot)
+        }
+    }
+    try {
+        provide { std.sys.SystemFs } { std.sys.Fs.rename(payload, slot)? }
+        if payload == stage { stage_kept = true }
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("failed to move native archive into '$slot': $kind")
+    }
+    .Ok(slot.clone())
+}
+
+/// Install a local archive file into `<pkg_cache>/native/<sha256>` with full SHA-256 and extraction
+/// validation (used by unit tests in `native_archive_tests.blood`).
+priv fn native_archive_install_file(
+    pkg_cache: str,
+    archive_path: str,
+    sha256: str,
+    fmt: NativeArchiveFormat,
+) -> Result<str, str> needs { std.os.Libc } {
+    if !native_archive_sha256_ok(sha256) {
+        return .Err("invalid native archive SHA-256 digest '$sha256'")
+    }
+    let native_dir = join_root_rel(pkg_cache, NATIVE_ARCHIVE_SUBDIR)
+    let slot = join_root_rel(native_dir, sha256)
+    if native_archive_complete(slot, sha256) { return .Ok(slot) }
+    tc_ensure_real_dir(native_dir, "native archive cache directory")?
+    let lock_path = join_root_rel(native_dir, ".install-$sha256.lock")
+    let lock_fd = acquire_lock_file(lock_path)?
+    defer provide { std.sys.SystemFs } { std.sys.close_quiet(move lock_fd) }
+    if native_archive_complete(slot, sha256) { return .Ok(slot) }
+    native_archive_install_locked(NativeArchiveInstall { native_dir, slot, archive_path: archive_path.clone(), sha256: sha256.clone(), fmt, label: path_basename(archive_path) })
+}
+
+/// Ensure `spec` is unpacked and verified at `<pkg_cache>/native/<spec.sha256>`, returning that
+/// directory path. Downloads on a cache miss only when `fetch` is `.OnDemand` and `BLOOD_OFFLINE`
+/// is not enabled.
+pub fn native_archive_ensure(
+    pkg_cache: str,
+    spec: NativeArchiveSpec,
+    fetch: NativeArchiveFetch,
+) -> Result<str, str> needs { std.os.Libc } {
+    if !native_archive_sha256_ok(spec.sha256) {
+        return .Err("invalid native archive SHA-256 digest '${spec.sha256}'")
+    }
+    if !native_archive_url_ok(spec.url) {
+        return .Err("invalid native archive URL '${spec.url}' (expected https:// ending in .tar.gz or .zip)")
+    }
+    let .Some(fmt) = native_archive_format(spec.url) else {
+        return .Err("unsupported native archive format for '${spec.url}'")
+    }
+    let native_dir = join_root_rel(pkg_cache, NATIVE_ARCHIVE_SUBDIR)
+    let slot = join_root_rel(native_dir, spec.sha256)
+    if native_archive_complete(slot, spec.sha256) {
+        return .Ok(slot)
+    }
+    if native_archive_is_offline(fetch) {
+        return .Err("prebuilt native archive '${spec.sha256}' for target '${spec.target}' is not cached in '$native_dir'; cannot download while offline (--offline, --frozen, or BLOOD_OFFLINE=1)")
+    }
+    tc_ensure_real_dir(native_dir, "native archive cache directory")?
+    let lock_path = join_root_rel(native_dir, ".install-${spec.sha256}.lock")
+    let lock_fd = acquire_lock_file(lock_path)?
+    defer provide { std.sys.SystemFs } { std.sys.close_quiet(move lock_fd) }
+    if native_archive_complete(slot, spec.sha256) {
+        return .Ok(slot)
+    }
+    let dl_dir = try {
+        std.os.temp_dir(native_dir, ".dl-")?
+    } catch {
+        std.os.Errno { code } => return .Err("failed to create download dir in '$native_dir': errno $code")
+    }
+    defer tc_rm_tree_best_effort(dl_dir)
+    tc_require_real_dir(dl_dir, "native archive download directory")?
+    let dl_name = match fmt { .TarGz => "download.tar.gz", .Zip => "download.zip" }
+    let dl_path = join_root_rel(dl_dir, dl_name)
+    native_archive_download(spec.url, dl_path, TC_ARCHIVE_MAX_BYTES)?
+    native_archive_install_locked(NativeArchiveInstall { native_dir, slot, archive_path: dl_path, sha256: spec.sha256.clone(), fmt, label: spec.url.clone() })
+}

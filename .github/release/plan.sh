@@ -14,7 +14,13 @@ long=$(jq -r 'to_entries[] | select((.value.summary | length) >= 80) | .key' .gi
 [ -z "$long" ] || die "tools.json summaries must be under 80 characters (Homebrew): $long"
 
 if [ "$want" = changed ]; then
-  changed=$(git diff --name-only HEAD^1 HEAD)
+  raw_changed=$(git diff --name-only --no-renames HEAD^1 HEAD)
+  # Match release-tool.yml: suffixed test-only .blood files (conservative subset of inferred
+  # .Test batches; omits non-suffixed files under tests/) and Markdown under
+  # apps/ and pkg/ never enter release archives (tools/win-release-readme.md stays included).
+  filter_rc=0
+  changed=$(LC_ALL=C grep -Ev '^(apps|pkg)/((.*/)?([^/]*_(tests|test|spec)|tests)\.blood$|.*\.md$)' <<< "$raw_changed") || filter_rc=$?
+  [ "$filter_rc" -le 1 ] || die "Could not filter changed files (grep exit $filter_rc)"
   declare -A seen=()
   tools=()
   add_tool() {
@@ -54,7 +60,7 @@ if [ "$want" = changed ]; then
   # Shared tool-release workflow/script or seed.json changes ensure at least one full-target
   # canary (bgrep: Linux x64, baseline, arm64, macOS arm64, Windows x64) is planned, avoiding
   # 63-job PR matrix fan-out while still exercising every target end-to-end.
-  if grep -Eq '^(\.github/release/(build|lib|plan|publish|push-aur|push-homebrew|release-client|seed|stage-aur|stage-homebrew|with-secrets)\.sh$|\.github/release/seed\.json$|\.github/workflows/(release-tool|tool-windows-release)\.yml$|tools/(build-linux-tarballs|build-macos-tarball|release-tarball-lib|check-release-tarball|release-readme|win-release-smoke)\.sh$|tools/win-release-)' <<< "$changed"; then
+  if grep -Eq '^(\.github/release/(build|lib|plan|publish|push-aur|push-homebrew|release-client|seed|stage-aur|stage-homebrew|with-secrets)\.sh$|\.github/release/seed\.json$|\.github/workflows/(release-tool|tool-windows-release)\.yml$|\.github/actions/build-bdev/|apps/bdev/(package\.blood$|main\.blood$|main/|release/)|pkg/(binfmt|tar)/|tools/(build-bdev|build-linux-tarballs|build-macos-tarball|release-tarball-lib|release-readme|win-release-smoke)\.sh$|tools/win-release-)' <<< "$changed"; then
     has_win=false
     for tool in "${tools[@]}"; do
       if jq -e --arg t "$tool" '.[$t].targets | index("windows-x64") != null' .github/release/tools.json > /dev/null; then

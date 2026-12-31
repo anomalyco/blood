@@ -57,7 +57,7 @@ priv fn checkout_content_digest(backing: blood_core.ContentDigest, delta: blood.
         bind.Pack.pack(is_test, mut bytes.items)
     }
     bind.Pack.pack(digests, mut bytes.items)
-    .Some(blood_core.digest("b2.drive.checkout-content.v6", bytes))
+    .Some(blood_core.digest("blood.drive.checkout-content.v9", bytes))
 }
 
 /// Build the `CheckoutIndex` for `delta`, or `.None` when files mismatch or any unit carries a
@@ -83,7 +83,7 @@ priv fn checkout_index(backing: blood_core.ContentDigest, delta: blood.ingest.In
     }
     for meta in delta.pkgs { bind.Pack.pack(names.get_cloned(meta.id), mut bytes.items) }
     bind.Pack.pack(delta.pkgs, mut bytes.items)
-    let policy = blood_core.digest("blood.drive.checkout-policy.v4", bytes)
+    let policy = blood_core.digest("blood.drive.checkout-policy.v7", bytes)
     let units: Vec<CheckoutUnit> = Vec.with_capacity<CheckoutUnit>(delta.ops.len())
     for i in 0..delta.ops.len() {
         let .Upsert { unit } = delta.ops[i] else { return .None }
@@ -116,7 +116,7 @@ priv fn checkout_alignment(old: CheckoutIndex, now: CheckoutIndex) -> Option<Vec
     .Some(kept)
 }
 
-priv const SITES_DOMAIN: str = "b2.drive.sites.v6"
+priv const SITES_DOMAIN: str = "blood.drive.sites.v7"
 /// Leading slack before the packed body in `save_checkout_in`: `ContentDigest` (4 varint `u64`s,
 /// <= 40 bytes) plus `body_len` (<= 10 bytes) fits in <= 50 bytes, so the outer `(digest, body)`
 /// envelope is patched in place without copying `body`.
@@ -124,13 +124,19 @@ priv const SITES_ENVELOPE_PAD: u64 = 64u64
 /// Minimum packed wire bytes per `(DefName, UnitSource)` entry: `DefName` has 3 strings (>= 3) and
 /// `UnitSource` has 3 strings, two `u32`s, and five vectors (>= 10).
 priv const SITES_SOURCE_MIN_WIRE_BYTES: u64 = 13u64
-/// Absolute initial entry reservation ceiling when unpacking `CheckoutState.sources`: fits a
-/// large checkout (~100k–262k entries, ~46 MiB inline storage) in one allocation while bounding
+/// Minimum packed wire bytes per `(DefName, TrapDigest)` entry: `DefName` (>= 3), `file_idx` (>= 1),
+/// and `Option<Hash>` tag (>= 1).
+priv const SITES_TRAP_MIN_WIRE_BYTES: u64 = 5u64
+/// Absolute initial entry reservation ceiling when unpacking `CheckoutState` `DefName` maps: fits a
+/// large checkout (~100k-262k entries, ~46 MiB inline storage) in one allocation while bounding
 /// pre-validation allocation on a digest-valid malformed file (larger valid maps still grow).
 priv const SITES_SOURCE_RESERVE_MAX: u64 = 262_144u64
+/// `@derive(bind.Pack)` recursive inline record cost for `CheckoutTrapDigests`:
+/// `1 + Hash (5) + ContentDigest (5) + Map (7) = 18`.
+priv const SITES_TRAP_DIGESTS_RECORD_COST: u64 = 18u64
 /// `@derive(bind.Pack)` recursive inline record cost for `CheckoutState`:
-/// `1 + CheckoutIndex (1 + 5 + 5 + 5 + 5 = 21) + SourceRequest (max(1, 1 + 4) = 5) + Map (7) = 34`.
-priv const SITES_STATE_RECORD_COST: u64 = 34u64
+/// `1 + CheckoutIndex (21) + SourceRequest (5) + Map (7) + Option<CheckoutTrapDigests> (1 + 18) = 53`.
+priv const SITES_STATE_RECORD_COST: u64 = 53u64
 
 priv fn sites_read_verified(f: CheckoutFile) -> Option<(Vec<u8>, u64)> needs { std.sys.Fs } {
     let raw = f.read() ?? return .None
@@ -139,12 +145,9 @@ priv fn sites_read_verified(f: CheckoutFile) -> Option<(Vec<u8>, u64)> needs { s
         let r = (try bind.reader_with_limit(view, blood.codec.DERIVED_FRAME_MAX)).ok() ?? return .None
         let parsed = try {
             let key: blood_core.ContentDigest = bind.Pack.unpack(view, mut r)?
-            bind.enter(mut r)?
-            defer bind.leave(mut r)
-            let body_len: u64 = bind.Pack.unpack(view, mut r)?
-            bind.charge(mut r, if body_len == 0u64 { 1u64 } else { body_len })?
-            if r.at > view.len() || body_len != view.len() - r.at { fail std.Malformed { at: r.at } }
-            (key, r.at)
+            let (start, _) = bind.unpack_u8_span(view, mut r)?
+            bind.finished(view, r)?
+            (key, start)
         }
         let .Some((key, start)) = parsed.ok() else { return .None }
         if key != blood_core.digest(SITES_DOMAIN, view[start..view.len()]) { return .None }
@@ -153,23 +156,24 @@ priv fn sites_read_verified(f: CheckoutFile) -> Option<(Vec<u8>, u64)> needs { s
     .Some((move raw, body_start))
 }
 
-priv fn sites_source_reserve_cap(count: u64, rem: u64) -> u64 {
-    std.num.min<u64>(std.num.min<u64>(count, rem / SITES_SOURCE_MIN_WIRE_BYTES), SITES_SOURCE_RESERVE_MAX)
+priv fn sites_map_reserve_cap(count: u64, rem: u64, min_wire_bytes: u64) -> u64 {
+    std.num.min<u64>(std.num.min<u64>(count, rem / min_wire_bytes), SITES_SOURCE_RESERVE_MAX)
 }
 
-/// Unpack `CheckoutState.sources` from a `sites_read_verified` body, sizing the map from `count`
-/// and remaining wire bytes (rather than `bind`'s 64 KiB untrusted `reserve_hint` cap) while
-/// preserving `Map`'s depth, budget, strict ascending-key, and duplicate-key checks.
-priv fn sites_unpack_sources(body: [u8], mut r: bind.Reader) -> Map<blood_core.DefName, compiler.UnitSource> fails { std.Malformed } {
+
+/// Unpack a `DefName`-keyed map from a `sites_read_verified` body, sizing the map from `count`
+/// and remaining wire bytes (rather than `bind`'s 64 KiB `reserve_hint` cap) while preserving
+/// `Map`'s depth, budget, strict ascending-key, and duplicate-key checks.
+priv fn sites_unpack_def_map<V: bind.Pack>(body: [u8], mut r: bind.Reader, min_wire_bytes: u64) -> Map<blood_core.DefName, V> fails { std.Malformed } {
     bind.enter(mut r)?
     defer bind.leave(mut r)
     let count: u64 = bind.Pack.unpack(body, mut r)?
-    let entry: u64 = std.mem.size_of<blood_core.DefName>() + std.mem.size_of<compiler.UnitSource>()
+    let entry: u64 = std.mem.size_of<blood_core.DefName>() + std.mem.size_of<V>()
     let w: u64 = if entry < 8u64 { 1u64 } else { (entry + 7u64) / 8u64 }
     if count > bind.remaining_budget(r) / w { fail std.Malformed { at: r.at } }
     bind.charge(mut r, if count == 0u64 { 1u64 } else { count * w })?
     let rem: u64 = if r.at <= body.len() { body.len() - r.at } else { 0u64 }
-    let m: Map<blood_core.DefName, compiler.UnitSource> = if count == 0u64 { Map.new() } else { Map.with_capacity(sites_source_reserve_cap(count, rem)) }
+    let m: Map<blood_core.DefName, V> = if count == 0u64 { Map.new() } else { Map.with_capacity(sites_map_reserve_cap(count, rem, min_wire_bytes)) }
     for i in 0u64..count {
         let start = r.at
         let before = bind.remaining_budget(r)
@@ -181,7 +185,7 @@ priv fn sites_unpack_sources(body: [u8], mut r: bind.Reader) -> Map<blood_core.D
             }
             if !ordered { fail std.Malformed { at: start } }
         }
-        let v: compiler.UnitSource = bind.Pack.unpack(body, mut r)?
+        let v: V = bind.Pack.unpack(body, mut r)?
         bind.charge_empty_item(mut r, start, before)?
         let before_len = m.len()
         m.insert(k, v)
@@ -190,8 +194,25 @@ priv fn sites_unpack_sources(body: [u8], mut r: bind.Reader) -> Map<blood_core.D
     m
 }
 
+priv fn sites_unpack_trap_digests(body: [u8], mut r: bind.Reader, file_count: u64) -> Option<CheckoutTrapDigests> fails { std.Malformed } {
+    let tag = bind.open_tagged(body, mut r)?
+    defer bind.leave(mut r)
+    if tag == 0u8 { return .None }
+    bind.enter_record(mut r, SITES_TRAP_DIGESTS_RECORD_COST)?
+    defer bind.leave(mut r)
+    let image: blood.Hash = bind.Pack.unpack(body, mut r)?
+    let lib_sources: blood_core.ContentDigest = bind.Pack.unpack(body, mut r)?
+    let entries = sites_unpack_def_map<TrapDigest>(body, mut r, SITES_TRAP_MIN_WIRE_BYTES)?
+    for e in entries.values_view() {
+        if e.file_idx != TRAP_DIGEST_MOUNTED && e.file_idx.to_u64() >= file_count {
+            fail std.Malformed { at: r.at }
+        }
+    }
+    .Some(CheckoutTrapDigests { image, lib_sources, entries })
+}
+
 /// The observed checkout index recorded in the accepted `sites` file, when `held` names it.
-/// Verifies the full-file `b2.drive.sites.v6` digest and exact outer body length via
+/// Verifies the full-file `blood.drive.sites.v7` digest and exact outer body length via
 /// `sites_read_verified`, then decodes only the leading `observed` field without decoding
 /// `request` or the `sources` map.
 priv fn qv2_checkout_observed(dir: str, held: blood_core.ContentDigest) -> Option<CheckoutIndex> needs { std.sys.Fs } {
@@ -250,15 +271,17 @@ priv struct StagedMarker {
 @derive(Copy, Eq)
 priv enum StagedCheckout { Absent, Matches, Differs }
 
-fn staged_checkout_path(db: str) -> str { "$db/k2-staged-checkout" }
+priv fn staged_checkout_path(db: str, head: blood.store_v2.HeadId = .Default) -> str {
+    staged_head_path(db, head)
+}
 fn staged_checkout_lock_path(db: str) -> str { "$db/k2-staged-checkout.lock" }
 
 /// Up to two `(stamp, digest)` pairs (16 packed u64s, at most ten bytes each, plus one `Option`
 /// tag byte) wrapped in `blood.store_v2.envelope`, kept beside `$db/k2` so it survives clearing
 /// the disposable `k2-cache` and stays separate from `k2-cache/HEAD`.
-fn staged_checkout_file(db: str) -> CheckoutFile {
+priv fn staged_checkout_file(db: str, head: blood.store_v2.HeadId = .Default) -> CheckoutFile {
     CheckoutFile {
-        path: staged_checkout_path(db),
+        path: staged_checkout_path(db, head),
         limit: 16 * 10 + 1 + blood.store_v2.ENVELOPE_OVERHEAD,
     }
 }
@@ -269,7 +292,11 @@ priv fn save_staged_checkout(
     digest: blood_core.ContentDigest,
     mode: std.os.SyncMode,
     prior: Option<(blood.query.CacheStamp, blood_core.ContentDigest)> = .None,
+    head: blood.store_v2.HeadId = .Default,
 ) -> CheckoutWrite needs { std.sys.Fs } {
+    if ensure_staged_head_parent(db, head) is .Some(why) {
+        return CheckoutWrite { miss: .Some(why) }
+    }
     let prior_entry: Option<(blood_core.ContentDigest, blood_core.ContentDigest)> = match prior {
         .Some((p, d)) => .Some((blood.query.CacheStamp.digest(p), d))
         .None => .None
@@ -280,7 +307,7 @@ priv fn save_staged_checkout(
         prior: prior_entry,
     })
     let bytes = blood.store_v2.envelope(STAGED_CHECKOUT_TAG, body)
-    let f = staged_checkout_file(db)
+    let f = staged_checkout_file(db, head)
     if bytes.len() > f.limit {
         return CheckoutWrite { miss: .Some("${f.path}: ${bytes.len()} bytes exceeds ${f.limit}") }
     }
@@ -323,9 +350,14 @@ priv fn staged_lock_file_id(
     fid
 }
 
-priv fn remove_staged_checkout_unlocked(db: str) needs { std.sys.Fs } {
-    if (try std.sys.Fs.remove(staged_checkout_path(db))).is_ok() {
-        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(db))
+priv fn remove_staged_checkout_unlocked(
+    db: str,
+    head: blood.store_v2.HeadId = .Default,
+) needs { std.sys.Fs } {
+    let path = staged_checkout_path(db, head)
+    if (try std.sys.Fs.remove(path)).is_ok() {
+        let parent = if head is .Default { db.clone() } else { std.path.parent(path) ?? db.clone() }
+        let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent))
     }
 }
 
@@ -334,11 +366,15 @@ fn staged_path_absent(path: str) -> bool needs { std.sys.Fs } {
     st is .Err(e) && e.kind is .NotFound
 }
 
-/// Remove `k2-staged-checkout` under the staged-checkout lock only when the committed
-/// `k2/HEAD` fence still matches the caller's evaluated `expected` stamp. A paused older
+/// Remove `head`'s staged-checkout marker under the staged-checkout lock only when the committed
+/// head fence still matches the caller's evaluated `expected` stamp. A paused older
 /// acceptance (for example, a generation-0 check racing against a generation-1 cold stage)
 /// leaves the winner's marker intact.
-fn clear_staged_checkout(db: str, expected: blood.query.CacheStamp) needs { std.sys.Fs } {
+priv fn clear_staged_checkout(
+    db: str,
+    expected: blood.query.CacheStamp,
+    head: blood.store_v2.HeadId = .Default,
+) needs { std.sys.Fs } {
     if expected.snapshot.id() != expected.fence.head { return }
     // A cold writer can hold the lock after verifying generation zero (or a staged-only
     // writer after verifying a matching marker) before writing its new marker. Wait for it
@@ -350,15 +386,19 @@ fn clear_staged_checkout(db: str, expected: blood.query.CacheStamp) needs { std.
     // lock-free readers completing a read of either full marker before `k2/HEAD` moves still
     // recognize N as staged-only and verify `--frozen` against N's digest (a read whose `lstat`
     // and `open` straddle the rename still fails closed via `checkout_file_open_read`).
-    let marker = staged_checkout_path(db)
+    let marker = staged_checkout_path(db, head)
     if expected.fence.generation.value != 0 && staged_path_absent(staged_checkout_lock_path(db)) && staged_path_absent(marker) { return }
     let _: Option<()> = try {
         let lock = lock_staged_checkout(db)?
         defer std.sys.close_quiet(move lock)
         if staged_path_absent(marker) { return }
-        let anchor = blood.store_v2.disk_anchor(k2_store_dir(db))?
-        if anchor.fence == expected.fence {
-            remove_staged_checkout_unlocked(db)
+        let (_, live) = blood.store_v2.disk_head_fence(k2_store_dir(db), head)?
+        let matches = match live {
+            .Some(fence) => fence == expected.fence
+            .None => expected.fence.generation.value == 0
+        }
+        if matches {
+            remove_staged_checkout_unlocked(db, head)
         }
     }
 }
@@ -367,14 +407,15 @@ priv fn restore_staged_checkout_unlocked(
     db: str,
     prior: Option<(blood.query.CacheStamp, blood_core.ContentDigest)>,
     mode: std.os.SyncMode,
+    head: blood.store_v2.HeadId = .Default,
 ) needs { std.sys.Fs } {
     match prior {
         .Some((prev_pin, prev_digest)) => {
             // Best-effort: drops the uncommitted candidate entry. The caller already returns
             // the primary failure, and the in-flight marker still retains `prior` if this fails.
-            let _ = save_staged_checkout(db, prev_pin, prev_digest, mode)
+            let _ = save_staged_checkout(db, prev_pin, prev_digest, mode, .None, head)
         }
-        .None => remove_staged_checkout_unlocked(db)
+        .None => remove_staged_checkout_unlocked(db, head)
     }
 }
 
@@ -434,12 +475,31 @@ priv fn qv2_seal_absent_or_other(
 priv fn staged_only_digest(
     db: str,
     pin: blood.query.CacheStamp,
+    head: blood.store_v2.HeadId = .Default,
 ) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } {
     if db == "" || pin.fence.generation.value == 0 { return .None }
-    let raw = staged_checkout_file(db).read() ?? return .None
+    let raw = staged_checkout_file(db, head).read() ?? return .None
     let held = staged_checkout_held(raw.view_of(), pin) ?? return .None
-    if !qv2_seal_absent_or_other(k2_cache_dir(db), pin) { return .None }
+    if !qv2_seal_absent_or_other(head_cache_dir(db, head), pin) { return .None }
     .Some(held)
+}
+
+/// Return the held checkout digest of `pin` when `fallback` is a `checkout_edit` fallback eligible
+/// to advance an existing staged-only head (`LayoutChanged`, `NonFnEdit`, `PendingDecl`, or
+/// `CatalogMismatch`, which also covers untagged `checkout_edit` bailouts) and `pin` is still
+/// staged-only per [[staged_only_digest]].
+priv fn staged_fallback_digest(
+    db: str,
+    pin: blood.query.CacheStamp,
+    fallback: blood.drive_core.QueryFallback,
+    head: blood.store_v2.HeadId = .Default,
+) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } {
+    match fallback {
+        .LayoutChanged | .NonFnEdit | .PendingDecl | .CatalogMismatch =>
+            staged_only_digest(db, pin, head)
+        .NoFallback | .LibraryChanged | .ReadonlyWorkspace | .EvidenceMiss | .ColdStore =>
+            .None
+    }
 }
 
 /// Stage an empty candidate snapshot on `owner` so a zero-edit staged checkout receives its own
@@ -459,6 +519,38 @@ priv fn prepare_empty_staged_candidate(
         .Ok(next) => if next != owner.current() { fail .Invalid }
         .Err(conflict) => fail .Conflict(move conflict)
     }
+}
+
+/// Return the candidate `CacheStamp` to commit for a cold or fallback-advanced staged-only head,
+/// or `.None` when `owner` moved off `pre_edit_pin` or produced no new fence. On a zero-edit
+/// fallback whose `staged_digest` differs from `fallback_held` (such as a pure rename, split, or
+/// empty-file removal), best-effort stages an empty candidate so the new marker gets its own
+/// fence; callers keep running if that fails.
+priv fn staged_commit_pin(
+    mut owner: blood.store_v2.Session,
+    pre_edit_pin: blood.query.CacheStamp,
+    fallback_held: Option<blood_core.ContentDigest>,
+    staged_digest: blood_core.ContentDigest,
+) -> Option<blood.query.CacheStamp> needs { std.sys.Fs } {
+    if owner.owner() != pre_edit_pin.fence { return .None }
+    let pin = blood.query.CacheStamp.of(owner)
+    if fallback_held is .Some(held) && owner.owner() == pin.fence &&
+        staged_digest != held &&
+        (try prepare_empty_staged_candidate(mut owner)) is .Ok {
+        pin = blood.query.CacheStamp.of(owner)
+    }
+    if owner.owner() != pin.fence { .Some(pin) } else { .None }
+}
+
+/// Capture the pre-commit `std` genesis delta for a cold `gen 0 -> 1` staged commit, if `owner`
+/// carries a mounted `upstream` delta.
+priv fn staged_genesis_for(
+    owner: blood.store_v2.Session,
+    upstream: Option<blood_core.ContentDigest>,
+) -> Option<blood.query.StagedGenesis> {
+    let up = upstream ?? return .None
+    let (base, delta) = owner.genesis_delta(up) ?? return .None
+    .Some(blood.query.StagedGenesis { upstream: up, target: owner.current().id(), base, delta })
 }
 
 /// Serialize the staged-head currency check (generation 0, or a current staged-only head with
@@ -485,6 +577,7 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
     let lock_id = try { staged_lock_file_id(db, lock)? } catch {
         err => return .Some(blood.drive_core.io_error_text(err, lock_path))
     }
+    let head = owner.head_id()
     let prev_fence = owner.owner()
     let current = try {
         owner.current_on_disk()?
@@ -503,16 +596,16 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
                 return .Some(qv2_query_fault_text(.Source(.Superseded)))
             }
             let prev_pin = blood.query.CacheStamp { snapshot: prev_snap, fence: prev_fence }
-            let .Some(prev_digest) = staged_only_digest(db, prev_pin) else {
+            let .Some(prev_digest) = staged_only_digest(db, prev_pin, head) else {
                 return .Some(qv2_query_fault_text(.Source(.Superseded)))
             }
             .Some((prev_pin, prev_digest))
         }
-    let saved = save_staged_checkout(db, pin, digest, cuts.mode, prior_marker)
+    let saved = save_staged_checkout(db, pin, digest, cuts.mode, prior_marker, head)
     if saved.miss is .Some(why) {
         // `write_durable` may fail on the trailing `sync_dir_os` after rename; restore the
         // prior marker (or remove ours at generation 0) since `owner.publish` has not run.
-        restore_staged_checkout_unlocked(db, prior_marker, cuts.mode)
+        restore_staged_checkout_unlocked(db, prior_marker, cuts.mode, head)
         return .Some(why)
     }
     if seal_backing is .Some(key) && owner.has_backing_prefix() {
@@ -529,21 +622,26 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
         blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit | blood.store_v2.DiskFault.Unavailable => .Some((qv2_query_fault_text(.Unavailable), false))
     }
     if pub_err is .Some((why, superseded)) {
-        match (try blood.store_v2.disk_anchor(k2_store_dir(db))).ok() {
-            .Some(a) => {
-                if a.fence == prev_fence {
-                    restore_staged_checkout_unlocked(db, prior_marker, cuts.mode)
-                } else if superseded || a.fence != pin.fence {
-                    remove_staged_checkout_unlocked(db)
+        match (try blood.store_v2.disk_head_fence(k2_store_dir(db), head)).ok() {
+            .Some((_, live)) => {
+                let at_prev = match live {
+                    .Some(fence) => fence == prev_fence
+                    .None => prev_fence.generation.value == 0
+                }
+                if at_prev {
+                    restore_staged_checkout_unlocked(db, prior_marker, cuts.mode, head)
+                } else if superseded || live != .Some(pin.fence) {
+                    remove_staged_checkout_unlocked(db, head)
                 }
             }
             .None => {
-                // Same-fence compaction can return `Superseded` without moving `k2/HEAD`, so
-                // restore the prior marker (removing it only at generation 0) instead of erasing
-                // a live staged-only marker and letting `--frozen` miss zero-record drift. If
-                // `k2/HEAD` did move, the stale prior marker still fails closed (`.Differs`).
+                // Same-fence compaction or a sibling-head commit can return `Superseded` without
+                // moving this head, so restore the prior marker (removing it only at generation 0)
+                // instead of erasing a live staged-only marker and letting `--frozen` miss
+                // zero-record drift. If this head did move, the stale prior marker still fails
+                // closed (`.Differs`).
                 if superseded {
-                    restore_staged_checkout_unlocked(db, prior_marker, cuts.mode)
+                    restore_staged_checkout_unlocked(db, prior_marker, cuts.mode, head)
                 }
             }
         }
@@ -557,8 +655,15 @@ fn publish_staged_checkout(db: str, mut owner: blood.store_v2.Session, pin: bloo
 /// installed `BranchGreen` seal while keeping unmarked checked stores compatible; a present
 /// entry that is unreadable, non-regular, corrupt/truncated, lacks a matching `file_id()`,
 /// is pinned to another head, or has a different checkout content digest fails closed.
-priv fn staged_checkout_check(db: str, pin: blood.query.CacheStamp, lib: QueryStd, capture: QueryCapture, program: blood.drive_core.PkgProgram) -> StagedCheckout needs { std.sys.Fs } {
-    let held = match probe_staged_marker(db, pin) {
+priv fn staged_checkout_check(
+    db: str,
+    pin: blood.query.CacheStamp,
+    lib: QueryStd,
+    capture: QueryCapture,
+    program: blood.drive_core.PkgProgram,
+    head: blood.store_v2.HeadId = .Default,
+) -> StagedCheckout needs { std.sys.Fs } {
+    let held = match probe_staged_marker(db, pin, head) {
         .Absent => return .Absent
         .Matches(d) => d
         .OtherPin | .Unreadable => return .Differs
@@ -570,10 +675,12 @@ priv fn staged_checkout_check(db: str, pin: blood.query.CacheStamp, lib: QuerySt
 @derive(Copy, Eq)
 priv enum StagedMarkerProbe { Absent, Matches(blood_core.ContentDigest), OtherPin, Unreadable }
 
-priv fn probe_staged_marker(db: str, pin: blood.query.CacheStamp) -> StagedMarkerProbe needs {
-    std.sys.Fs
-} {
-    let file = staged_checkout_file(db)
+priv fn probe_staged_marker(
+    db: str,
+    pin: blood.query.CacheStamp,
+    head: blood.store_v2.HeadId = .Default,
+) -> StagedMarkerProbe needs { std.sys.Fs } {
+    let file = staged_checkout_file(db, head)
     match try std.sys.Fs.lstat(file.path) {
         .Ok(_) => ()
         .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Absent
@@ -619,12 +726,13 @@ priv fn qv2_seal_checkout_differs(dir: str, seal: blood.query.QueryIndex, lib: Q
 /// re-checking `BranchGreen` (and `owner.current_on_disk()`) if the marker is
 /// absent so a concurrent acceptance cannot hide drift between the two reads.
 priv fn qv2_frozen_checkout_differs(db: str, owner: blood.store_v2.Session, lib: QueryStd, capture: QueryCapture, program: blood.drive_core.PkgProgram, request: blood.query.QueryRequest, cmd: Command, root: str) -> bool needs { std.os.Libc, std.sys.Fs } {
-    let dir = k2_cache_dir(db)
+    let head = owner.head_id()
+    let dir = head_cache_dir(db, head)
     let pin = blood.query.CacheStamp.of(owner)
     if qv2_read_matching_seal(dir, pin) is .Some(seal) {
         return qv2_seal_checkout_differs(dir, seal, lib, capture, program, request, cmd, root)
     }
-    match staged_checkout_check(db, pin, lib, capture, program) {
+    match staged_checkout_check(db, pin, lib, capture, program, head) {
         .Differs => true
         .Matches => false
         .Absent => {
@@ -640,6 +748,50 @@ priv fn checkout_digest(ix: CheckoutIndex) -> blood_core.ContentDigest {
     blood_core.digest("b2.drive.checkout.v1", blood_core.packed((ix.layout, ix.files.clone())))
 }
 
+/// Sentinel `TrapDigest.file_idx` for a declaration owned by the mounted `std` store.
+priv const TRAP_DIGEST_MOUNTED: u32 = std.u32.MAX
+
+/// Cached canonical `.Traps` `UnitSource` digest for one `DefName` in [[CheckoutState]].
+@derive(Copy, Eq, bind.Pack)
+pub struct TrapDigest {
+    /// Index into `CheckoutState.observed.files`, or [[TRAP_DIGEST_MOUNTED]] for mounted `std`.
+    pub file_idx: u32
+    /// Canonical `blood.emit.UnitSourceHasher.digest` result, or `.None` when absent.
+    pub digest: Option<blood.Hash>
+}
+
+/// Optional per-definition `.Traps` digest facet carried by an accepted non-image build's `sites`
+/// file. `observed` (`policy`, `layout`, `files`, including `lib.key`) and the seal's `catalog`
+/// already bind checkout and backing identity; `image` and `lib_sources` additionally guard
+/// compiler trap-location logic and the mounted `std.sources` table (neither is in `policy`).
+@derive(bind.Pack)
+pub struct CheckoutTrapDigests {
+    pub image: blood.Hash
+    pub lib_sources: blood_core.ContentDigest
+    pub entries: Map<blood_core.DefName, TrapDigest> = Map.new()
+}
+
+/// Drop every cached `.Traps` digest owned by a file in `changed`, keeping untouched and mounted
+/// rows intact across a same-layout, same-catalog incremental edit.
+priv fn trap_digests_evict_changed(
+    move td: CheckoutTrapDigests,
+    units: [CheckoutUnit],
+    changed: Set<str>,
+) -> CheckoutTrapDigests {
+    if changed.is_empty() || td.entries.is_empty() { return td }
+    let dirty_files = Set.with_capacity<u32>(changed.len())
+    for i in 0u64..units.len() {
+        if i < TRAP_DIGEST_MOUNTED.to_u64() && changed.contains(units[i].path) {
+            let _ = dirty_files.insert(i.to_u32())
+        }
+    }
+    if dirty_files.is_empty() { return td }
+    // `retain` preserves the strictly ascending key order of surviving entries so `bind.Pack`
+    // only sorts newly appended entries when saving `sites`.
+    td.entries.retain(|_k: blood_core.DefName, v: TrapDigest| -> bool { !dirty_files.contains(v.file_idx) })
+    td
+}
+
 /// File digests are part of the accepted checkout, even when the stat
 /// cache could not safely remember a recent write. The source request
 /// (trap sites or line tables under their compile directory) and the source
@@ -649,6 +801,7 @@ struct CheckoutState {
     observed: CheckoutIndex
     request: blood.emit.SourceRequest
     sources: Map<blood_core.DefName, compiler.UnitSource> = Map.new()
+    pub trap_digests: Option<CheckoutTrapDigests> = .None
 }
 
 /// The same bound applies before a read allocates and before a writer
@@ -665,8 +818,9 @@ enum CatalogSlot { Accepted, Staged }
 
 priv const CATALOG_MAX_BODY: u64 = 64 * 1024 * 1024
 priv const CATALOG_MAGIC: u32 = 0x50433242u32
-priv const CATALOG_VERSION: u32 = 8u32
-const CATALOG_HEADER_LEN: u64 = 88u64
+priv const CATALOG_VERSION: u32 = 11u32
+const CATALOG_HEADER_LEN: u64 = 160u64
+priv const CATALOG_FLAG_STD_BASE: u64 = 1u64
 const CATALOG_DECLS_CHUNK_LEN: u64 = blood.ingest.CHUNK_AUTH_MAX_BYTES
 priv const CATALOG_MAX_TABLE: u64 = ((CATALOG_MAX_BODY - 1u64) / CATALOG_DECLS_CHUNK_LEN + 1u64) * 32u64
 priv const CATALOG_RUNTIME_PROBE_LEN: u64 = 4096u64
@@ -690,22 +844,11 @@ fn sites_file_in(dir: str, slot: CatalogSlot) -> CheckoutFile {
 }
 
 fn checkout_file(dir: str) -> CheckoutFile { checkout_file_in(dir, .Accepted) }
-priv fn sites_file(dir: str) -> CheckoutFile { sites_file_in(dir, .Accepted) }
 
 priv struct CheckoutHeader {
     runtime: Vec<blood.query.RuntimeRoot>
     decl_count: u64
     decls_start: u64
-}
-
-priv fn checkout_runtime_end(body: [u8]) -> Option<u64> {
-    let cursor = (try bind.reader_with_limit(body, blood.codec.DERIVED_FRAME_MAX)).ok() ?? return .None
-    let result = try {
-        let _: Vec<blood.query.RuntimeRoot> = bind.Pack.unpack(body, mut cursor)?
-        if cursor.at > body.len() { fail std.Malformed { at: cursor.at } }
-        cursor.at
-    }
-    match result { .Ok(at) => .Some(at), .Err(_) => .None }
 }
 
 priv fn checkout_runtime_unpack(raw: [u8]) -> Option<Vec<blood.query.RuntimeRoot>> {
@@ -745,16 +888,16 @@ priv fn catalog_read_exact_at(fd: std.os.Fd, at: u64, n: u64, mut into: std.byte
     got == n && into.len() == before + n
 }
 
-/// An unchanged bare check authenticates the `b2.drive.catalog.v8` 88-byte
+/// An unchanged bare check authenticates the `blood.drive.catalog.v11` 160-byte
 /// header against `digest` (binding magic, version, exact section lengths, and
 /// both section digests), reads and verifies only the leading runtime prefix
 /// (`b2.drive.catalog-runtime.v1`) into an owned buffer, and re-stats the held
 /// descriptor so both pre- and post-read sizes equal
-/// `88 + runtime_len + decls_len + chunk_count * 32` without reading or hashing
+/// `160 + runtime_len + decls_len + chunk_count * 32` without reading or hashing
 /// the unread `decls` tail or trailing chunk-digest table. Eager readers and
 /// `Staged -> Accepted` promotion call `catalog_bytes_in`, which verifies
-/// `runtime`, the chunk-digest table (`b2.drive.catalog-decls.v2`), and every
-/// 8 KiB `decls` chunk (`b2.drive.catalog-decls-chunk.v1`).
+/// `runtime`, the chunk-digest table (`blood.drive.catalog-decls.v3`), and every
+/// 8 KiB `decls` chunk (`blood.drive.catalog-decls-chunk.v2`).
 fn checkout_runtime(dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest) -> Option<Vec<blood.query.RuntimeRoot>> needs { std.sys.Fs } {
     let f = checkout_file_in(dir, slot)
     let (fd, file_len) = checkout_file_open_read(f) ?? return .None
@@ -921,10 +1064,11 @@ priv fn sites_pack_merged_sources(
     assert written == total
 }
 
-priv fn sites_save_capacity(observed_files: u64, source_count: u64, limit: u64) -> u64 {
+priv fn sites_save_capacity(observed_files: u64, source_count: u64, limit: u64, trap_count: u64 = 0u64) -> u64 {
     let f_est = std.u64.saturating_mul(observed_files, 96u64)
     let s_est = std.u64.saturating_mul(source_count, 192u64)
-    let est = std.u64.saturating_add(std.u64.saturating_add(SITES_ENVELOPE_PAD + 4096u64, f_est), s_est)
+    let t_est = std.u64.saturating_mul(trap_count, 88u64)
+    let est = std.u64.saturating_add(std.u64.saturating_add(std.u64.saturating_add(SITES_ENVELOPE_PAD + 4096u64, f_est), s_est), t_est)
     let max_cap = std.u64.saturating_add(limit, SITES_ENVELOPE_PAD)
     std.num.min<u64>(est, max_cap)
 }
@@ -936,9 +1080,10 @@ priv fn sites_unpack_state(body: [u8], mut r: bind.Reader, digest: blood_core.Co
     if checkout_digest(observed) != digest { return .None }
     let req: blood.emit.SourceRequest = bind.Pack.unpack(body, mut r)?
     if require_request && !req.eq(request) { return .None }
-    let sources = sites_unpack_sources(body, mut r)?
+    let sources = sites_unpack_def_map<compiler.UnitSource>(body, mut r, SITES_SOURCE_MIN_WIRE_BYTES)?
+    let trap_digests = sites_unpack_trap_digests(body, mut r, observed.files.len())?
     bind.finished(body, r)?
-    .Some(CheckoutState { observed, request: req, sources })
+    .Some(CheckoutState { observed, request: req, sources, trap_digests })
 }
 
 fn checkout_state(dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest, request: blood.emit.SourceRequest, require_request: bool) -> Option<CheckoutState> needs { std.sys.Fs } {
@@ -970,8 +1115,15 @@ fn save_checkout_in(dir: str, slot: CatalogSlot, observed: CheckoutIndex, reques
         }
         (sites.sources.len() - replaced) + overrides.len()
     }
+    let keep_traps = !image && slot is .Accepted
+    let trap_count: u64 = if keep_traps {
+        match sites.trap_digests {
+            .Some(td) => td.entries.len()
+            .None => 0u64
+        }
+    } else { 0u64 }
     let target = sites_file_in(dir, slot)
-    let out: Vec<u8> = Vec.with_capacity_u8(sites_save_capacity(observed.files.len(), total_sources, target.limit))
+    let out: Vec<u8> = Vec.with_capacity_u8(sites_save_capacity(observed.files.len(), total_sources, target.limit, trap_count))
     for _ in 0u64..SITES_ENVELOPE_PAD { out.push(0u8) }
     bind.Pack.pack(observed, mut out.items)
     bind.Pack.pack(request, mut out.items)
@@ -979,6 +1131,11 @@ fn save_checkout_in(dir: str, slot: CatalogSlot, observed: CheckoutIndex, reques
         bind.Pack.pack(0u64, mut out.items)
     } else {
         sites_pack_merged_sources(sites.sources, overrides, total_sources, mut out.items)
+    }
+    if keep_traps && trap_count != 0u64 {
+        bind.Pack.pack(sites.trap_digests, mut out.items)
+    } else {
+        out.push(0u8)
     }
     let body_len = out.len() - SITES_ENVELOPE_PAD
     let digest = blood_core.digest(SITES_DOMAIN, out.view_of()[SITES_ENVELOPE_PAD..out.len()])
@@ -993,6 +1150,14 @@ fn save_checkout_in(dir: str, slot: CatalogSlot, observed: CheckoutIndex, reques
 
 fn save_checkout(dir: str, observed: CheckoutIndex, request: blood.emit.SourceRequest, image: bool, sites: ImportSites) -> CheckoutWrite needs { std.sys.Fs } {
     save_checkout_in(dir, .Accepted, observed, request, image, sites)
+}
+
+/// Discard the disposable `trap_digests` facet from an accepted non-image `sites` record matching
+/// `held` while keeping `observed` and `request` intact, so the next build recomputes it cleanly.
+priv fn clear_checkout_trap_digests(dir: str, held: blood_core.ContentDigest) needs { std.sys.Fs } {
+    let .Some(state) = checkout_state(dir, .Accepted, held, .Traps, false) else { return }
+    if state.trap_digests is .None || !state.sources.is_empty() { return }
+    let _ = save_checkout_in(dir, .Accepted, state.observed, state.request, false, ImportSites {})
 }
 
 /// A verb that accepts a bare workspace check or fully checked load without explicit targets.
@@ -1017,9 +1182,13 @@ fn qv2_accepts_checkout(cmd: Command) -> bool {
 
 /// An accepted head can outlive the compiler and its seal. Former paths
 /// still require the exact stamp and the authenticated, complete table.
-fn accepted_catalog(dir: str, pin: blood.query.CacheStamp) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
+fn accepted_catalog(
+    dir: str,
+    pin: blood.query.CacheStamp,
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
     let key = accepted_catalog_key(dir, pin) ?? return .None
-    checkout_directory(dir, key)
+    checkout_directory(dir, key, std_backing)
 }
 
 priv const STAGED_CATALOG_TAG: str = "blood.drive.staged-catalog.v3"
@@ -1084,6 +1253,24 @@ priv fn read_matching_staged_catalog(
     if staged.pin != pin { return .None }
     if !(staged.origin is .PendingAccept) && !staged.opened.permits(ban, space) { return .None }
     .Some(move staged)
+}
+
+/// Read the accepted catalog for `pin`, falling back to a matching `staged-catalog` entry
+/// (`.PendingAccept` or a `.Disposable` entry permitted by `q.ban` and `q.domains.check.space`).
+/// Returns the catalog and the slot it came from; a `.Staged` result is not certified as checked.
+priv fn accepted_or_staged_catalog(
+    dir: str,
+    pin: blood.query.CacheStamp,
+    q: blood.query.QueryRequest,
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Option<(CheckoutCatalog, CatalogSlot)> needs { std.sys.Fs } {
+    if accepted_catalog(dir, pin, std_backing) is .Some(catalog) {
+        return .Some((move catalog, .Accepted))
+    }
+    let staged = read_matching_staged_catalog(dir, pin, q.ban, q.domains.check.space) ?? return .None
+    let catalog = checkout_directory_or_accepted(dir, .Staged, staged.catalog, std_backing)
+        ?? return .None
+    .Some((move catalog, .Staged))
 }
 
 /// Return the persisted `pkg_meta_key` parameters recorded for `pin` in `accepted-catalog`,
@@ -1170,44 +1357,46 @@ priv fn qv2_root_matches_recorded(mut disk: blood.drive_core.Disk, db: str, bran
 }
 
 /// Publish `staged-checkout.pack`, `staged-sites`, unpruned `presentations-v2` pages,
-/// `staged-catalog`, and `sources.stat` into the workspace `k2-cache` when `pin` is still the live
-/// committed K2 head and no matching `BranchGreen` seal exists. Writes the pointer last and never
-/// touches `checkout.pack`, `sites`, or `accepted-catalog`, nor prunes `presentations-v2`.
+/// `staged-catalog`, and `sources.stat` into the workspace `k2-cache` when `input.pin` is still
+/// the live committed K2 head and no matching `BranchGreen` seal exists. Writes the pointer last
+/// and never touches `checkout.pack`, `sites`, or `accepted-catalog`, nor prunes
+/// `presentations-v2`.
 priv fn qv2_publish_staged_catalog(
     mut disk: blood.drive_core.Disk,
     cache_root: str,
-    db: str,
-    pin: blood.query.CacheStamp,
-    request: blood.query.QueryRequest,
+    input: StagedCatalogInput,
     ix: CheckoutIndex,
     move table: CatalogImage,
-    sites: ImportSites,
-    program: blood.drive_core.PkgProgram,
-    digests: Vec<blood_core.ContentDigest>,
-    changed: Set<str>,
-    lib: QueryStd,
     stat_path: str,
-    stat_key: Option<blood.Hash>,
-    stats: StatCacheV3,
     mut prof: blood.drive_core.RunProfile,
 ) -> bool needs { std.os.Libc, std.sys.Fs } {
-    if pin.fence.generation.value == 0 || pin.snapshot.id() != pin.fence.head { return false }
-    let live = match (try blood.store_v2.disk_anchor(k2_store_dir(db))).ok() {
-        .Some(a) => a.fence == pin.fence
-        .None => false
+    if input.pin.fence.generation.value == 0 || input.pin.snapshot.id() != input.pin.fence.head {
+        return false
     }
-    if !live || qv2_read_matching_seal(cache_root, pin) is .Some(_) { return false }
+    let live = match (try blood.store_v2.disk_head_fence(k2_store_dir(input.db), input.head)).ok() {
+        .Some((_, .Some(fence))) => fence == input.pin.fence
+        _ => false
+    }
+    if !live || qv2_read_matching_seal(cache_root, input.pin) is .Some { return false }
     qv2_mkdir(mut disk, cache_root)
-    let CatalogImage { key, fresh, decls, offsets, pkg_params } = move table
+    let CatalogImage { key, fresh, decls, offsets, pkg_params, refs } = move table
     let catalog_t0 = qv2_sub_begin(prof)
     let cat_w = match move fresh {
         .Some(frame) => {
             let w = save_catalog_frame(cache_root, .Staged, key, frame.view_of())
             if w.miss is .None {
-                let body = catalog_frame_body(frame.view_of())
-                let idx_w = catalog_index_save_fresh(
-                    cache_root, .Staged, key, body, move decls, move offsets,
-                )
+                // Two branches avoid cloning the borrowed buffer (a match-bound view cannot escape).
+                let refs_buf: Vec<u8> = move refs ?? []
+                let idx_w = if refs_buf.len() == 0u64 && input.sites.catalog_refs is .Some(r) {
+                    catalog_index_save_fresh(
+                        cache_root, .Staged, key, move frame, move decls, move offsets, r.view_of(),
+                    )
+                } else {
+                    catalog_index_save_fresh(
+                        cache_root, .Staged, key, move frame, move decls, move offsets,
+                        refs_buf.view_of(),
+                    )
+                }
                 w.written += idx_w.written
             }
             w
@@ -1215,7 +1404,7 @@ priv fn qv2_publish_staged_catalog(
         .None => if catalog_bytes_in(cache_root, .Staged, key) is .Some(raw) {
             let w = CheckoutWrite {}
             if !catalog_index_header_matches(cache_root, .Staged, key) {
-                let idx_w = catalog_index_save_from_bytes(cache_root, .Staged, key, catalog_frame_body(raw.view_of()), .Verified)
+                let idx_w = catalog_index_save_fresh(cache_root, .Staged, key, move raw, .None, .None)
                 w.written += idx_w.written
             }
             w
@@ -1225,13 +1414,16 @@ priv fn qv2_publish_staged_catalog(
     let cat_ok = cat_w.miss is .None
     checkout_written(mut prof, cat_w)
     if !cat_ok { return false }
-    let chk_w = save_checkout_in(cache_root, .Staged, ix, .Traps, false, sites)
+    let chk_w = save_checkout_in(cache_root, .Staged, ix, .Traps, false, input.sites)
     let chk_ok = chk_w.miss is .None
     checkout_written(mut prof, chk_w)
     if !chk_ok { return false }
-    if sites.reuse is .None || sites.names.len() != 0 || changed.len() != 0 {
+    if input.sites.reuse is .None || input.sites.names.len() != 0 || input.changed.len() != 0 {
         let text_t0 = qv2_sub_begin(prof)
-        let text_w = checkout_text_save_unpruned(cache_root, ix.policy, key, sites, qv2_source_map(program, digests), changed, lib)
+        let text_w = checkout_text_save_unpruned(
+            cache_root, ix.policy, key, input.sites,
+            qv2_source_map(input.program, input.digests), input.changed, input.lib,
+        )
         qv2_sub_end(mut prof, blood.drive_core.ProfileStage.PublishText, text_t0)
         let text_ok = text_w.miss is .None
         checkout_written(mut prof, text_w)
@@ -1239,19 +1431,19 @@ priv fn qv2_publish_staged_catalog(
     }
     let saved_pkgs: Option<Vec<(blood_core.InputKey, blood.PkgMeta)>> = match move pkg_params {
         .Some(ps) => .Some(move ps)
-        .None => catalog_pkg_params(request.parameters)
+        .None => catalog_pkg_params(input.request.parameters)
     }
     let ptr_w = save_staged_catalog(cache_root, StagedCatalog {
-        pin, domains: request.domains, opened: request.ban,
+        pin: input.pin, domains: input.request.domains, opened: input.request.ban,
         origin: .Disposable(checkout_digest(ix)), catalog: key, pkg_params: move saved_pkgs,
     })
     let ptr_ok = ptr_w.miss is .None
     checkout_written(mut prof, ptr_w)
-    if ptr_ok { stat_v3_save(mut disk, stat_path, stat_key, stats) }
+    if ptr_ok { stat_v3_save(mut disk, stat_path, input.stat_key, input.stats) }
     ptr_ok
 }
 
-/// Check only the 88-byte authenticated header and total file length of `slot`'s catalog pack
+/// Check only the 160-byte authenticated header and total file length of `slot`'s catalog pack
 /// against `digest`, avoiding reading or hashing the full declaration body on warm checks.
 priv fn catalog_header_matches(
     dir: str,
@@ -1267,11 +1459,39 @@ priv fn catalog_header_matches(
     catalog_header_parse(buf.view_of(), file_len, f.limit, digest) is .Some(_)
 }
 
-/// Read and authenticate the complete framed v8 `checkout.pack` / `staged-checkout.pack`
-/// bytes into one owned buffer, checking the header digest, `runtime_digest`, the trailing
-/// chunk-digest table (`decls_digest`), and every 8 KiB declaration chunk.
-fn catalog_bytes_in(dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let f = checkout_file_in(dir, slot)
+priv fn std_catalog_file(dir: str) -> CheckoutFile {
+    CheckoutFile { path: "$dir/std.catalog", limit: STD_PACK_LIMIT }
+}
+
+priv fn catalog_frame_body_ok(view: [u8], hdr: CatalogFrameHeader) -> bool {
+    let rt_end = CATALOG_HEADER_LEN + hdr.runtime_len
+    let decls_end = rt_end + hdr.decls_len
+    blood_core.digest(CATALOG_RUNTIME_DOMAIN, view[CATALOG_HEADER_LEN..rt_end]) ==
+        hdr.runtime_digest &&
+        catalog_decls_verify_all(
+            view[rt_end..decls_end], view[decls_end..view.len()], hdr.decls_digest,
+        )
+}
+
+/// Verify an already-loaded framed v10 catalog buffer against `digest`, returning its parsed
+/// header when header, `runtime_digest`, `decls_digest`, and every 8 KiB chunk match.
+priv fn catalog_frame_verify(
+    view: [u8],
+    limit: u64,
+    digest: blood_core.ContentDigest,
+) -> Option<CatalogFrameHeader> {
+    let hdr = catalog_header_parse(view, view.len(), limit, digest)?
+    if !catalog_frame_body_ok(view, hdr) { return .None }
+    .Some(hdr)
+}
+
+/// Read and authenticate a complete framed v10 catalog file via `checkout_file_open_read`
+/// (`ReadNonBlockNoFollow` + `file_id` match), checking the header digest, `runtime_digest`,
+/// `decls_digest`, and every 8 KiB declaration chunk.
+priv fn catalog_bytes_file(
+    f: CheckoutFile,
+    digest: blood_core.ContentDigest,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let (fd, file_len) = checkout_file_open_read(f) ?? return .None
     defer std.sys.close_quiet(move fd)
     if file_len < CATALOG_HEADER_LEN { return .None }
@@ -1279,32 +1499,200 @@ fn catalog_bytes_in(dir: str, slot: CatalogSlot, digest: blood_core.ContentDiges
     let buf = std.bytes.Bytes.with_capacity(initial)
     if !catalog_read_exact_at(fd, 0u64, initial, mut buf) { return .None }
     let hdr = catalog_header_parse(buf.view_of(), file_len, f.limit, digest) ?? return .None
-    if file_len > initial && !catalog_read_exact_at(fd, initial, file_len - initial, mut buf) { return .None }
-    let rt_end = CATALOG_HEADER_LEN + hdr.runtime_len
-    let decls_end = rt_end + hdr.decls_len
-    let view = buf.view_of()
-    if blood_core.digest(CATALOG_RUNTIME_DOMAIN, view[CATALOG_HEADER_LEN..rt_end]) != hdr.runtime_digest { return .None }
-    if !catalog_decls_verify_all(view[rt_end..decls_end], view[decls_end..file_len], hdr.decls_digest) { return .None }
+    if file_len > initial && !catalog_read_exact_at(fd, initial, file_len - initial, mut buf) {
+        return .None
+    }
+    if !catalog_frame_body_ok(buf.view_of(), hdr) { return .None }
     .Some(buf.into_vec())
 }
 
-fn catalog_bytes(dir: str, digest: blood_core.ContentDigest) -> Option<Vec<u8>> needs { std.sys.Fs } {
+/// Read and authenticate the complete framed v10 `checkout.pack` / `staged-checkout.pack`
+/// bytes into one owned buffer.
+fn catalog_bytes_in(
+    dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    catalog_bytes_file(checkout_file_in(dir, slot), digest)
+}
+
+fn catalog_bytes(
+    dir: str,
+    digest: blood_core.ContentDigest,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
     catalog_bytes_in(dir, .Accepted, digest)
 }
 
-fn checkout_directory_in(dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
+/// Validate the header, flat (no nested base) flag, empty runtime, and optional `expected_count`
+/// of an already-authenticated flat v10 `std.catalog` frame (chunk-verified by
+/// `std_catalog_read_frame`, or embedded inside a `STD_NAMES_DOMAIN`-verified `std.names` capsule).
+/// Returns `(count, decls_start, body_len)`.
+priv fn std_catalog_frame_meta(
+    frame: [u8],
+    digest: blood_core.ContentDigest,
+    expected_count: Option<u64>,
+) -> Option<(u64, u64, u64)> {
+    if digest.is_zero() { return .None }
+    let fhdr = catalog_header_parse(frame, frame.len(), STD_PACK_LIMIT, digest)?
+    if fhdr.base is .Some(_) { return .None }
+    let body = catalog_frame_body(frame)
+    let body_len = body.len()
+    let hdr = checkout_header_unpack(body)?
+    if hdr.runtime.len() != 0u64 { return .None }
+    if expected_count is .Some(want) && hdr.decl_count != want { return .None }
+    .Some((hdr.decl_count, hdr.decls_start, body_len))
+}
+
+/// Read and authenticate a flat shared `std.catalog` frame from `dir` (never resolved from
+/// `.blood/`) without unpacking `V2Decl` rows. Returns `(frame, count, decls_start, body_len)`.
+/// Rejects nested bases, non-empty runtime roots, and any `expected_count` mismatch.
+priv fn std_catalog_read_frame(
+    dir: str,
+    digest: blood_core.ContentDigest,
+    expected_count: Option<u64>,
+) -> Option<(Vec<u8>, u64, u64, u64)> needs { std.sys.Fs } {
+    if digest.is_zero() { return .None }
+    let raw = catalog_bytes_file(std_catalog_file(dir), digest)?
+    let (count, decls_start, body_len) =
+        std_catalog_frame_meta(raw.view_of(), digest, expected_count)?
+    .Some((move raw, count, decls_start, body_len))
+}
+
+/// Unpack an already-authenticated flat `std.catalog` frame, checking empty runtime and count.
+priv fn std_catalog_unpack_frame(frame: [u8], expected_count: Option<u64>) -> Option<Vec<V2Decl>> {
+    let cat = checkout_catalog_unpack(catalog_frame_body(frame))?
+    if cat.runtime.len() != 0u64 { return .None }
+    if expected_count is .Some(want) && cat.declarations.len() != want { return .None }
+    .Some(move cat.declarations)
+}
+
+/// Read, verify, and unpack a flat shared `std.catalog` from `dir` (never resolved from `.blood/`).
+priv fn std_catalog_read_decls(
+    dir: str,
+    digest: blood_core.ContentDigest,
+    expected_count: Option<u64>,
+) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+    let (raw, _, _, _) = std_catalog_read_frame(dir, digest, expected_count)?
+    std_catalog_unpack_frame(raw.view_of(), expected_count)
+}
+
+/// Eagerly verify `dir/std.catalog.index` (trailer, every 8 KiB chunk, header, and `decl_count`).
+priv fn std_catalog_verify_index(
+    dir: str,
+    catalog: blood_core.ContentDigest,
+    index: blood_core.ContentDigest,
+    expected_count: u64,
+) -> bool needs { std.sys.Fs } {
+    if catalog.is_zero() || index.is_zero() { return false }
+    let .Some(loaded) = catalog_index_load_file(
+        std_catalog_index_file(dir), catalog, .Some(index), expected_count, .None,
+    ) else { return false }
+    blood.ingest.frozen_checkout_index_close(loaded.frozen)
+    true
+}
+
+/// Under `BackingVerify.Audit`, eagerly verify a layered frame's shared `std.catalog` and
+/// `std.catalog.index` (including matching `decl_count`). No-op under `.OnDemand` or flat frames.
+priv fn std_catalog_audit_base(
+    base: Option<CatalogBase>,
+    std_backing: blood.store_v2.StdBacking,
+) -> bool needs { std.sys.Fs } {
+    if !(std_backing.verify() is .Audit) { return true }
+    let .Some(b) = base else { return true }
+    let .Some(base_dir) = std_backing.dir() else { return false }
+    let .Some((_, count, _, _)) = std_catalog_read_frame(base_dir, b.catalog, .None) else {
+        return false
+    }
+    std_catalog_verify_index(base_dir, b.catalog, b.index, count)
+}
+
+/// Header-only wrapper around `std_catalog_audit_base` for zero-edit `checkout_runtime` fast paths.
+priv fn catalog_audit_base_in(
+    dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+    std_backing: blood.store_v2.StdBacking,
+) -> bool needs { std.sys.Fs } {
+    if !(std_backing.verify() is .Audit) { return true }
+    let f = checkout_file_in(dir, slot)
+    let (fd, file_len) = checkout_file_open_read(f) ?? return false
+    defer std.sys.close_quiet(move fd)
+    if file_len < CATALOG_HEADER_LEN { return false }
+    let buf = std.bytes.Bytes.with_capacity(CATALOG_HEADER_LEN)
+    if !catalog_read_exact_at(fd, 0u64, CATALOG_HEADER_LEN, mut buf) { return false }
+    let hdr = catalog_header_parse(buf.view_of(), file_len, f.limit, digest) ?? return false
+    std_catalog_audit_base(hdr.base, std_backing)
+}
+
+/// Append the shared `std.catalog` declarations named by `base` onto `decls` at `[L..L+S)`
+/// (matching `FrozenCheckoutIndex.with_base` row numbering). Fails closed without mutating
+/// `decls` if `std_backing` has no directory, `std.catalog` fails verification, `Audit` rejects
+/// `std.catalog.index`, or the combined length overflows `u64`.
+priv fn checkout_catalog_append_base(
+    mut decls: Vec<V2Decl>,
+    base: CatalogBase,
+    std_backing: blood.store_v2.StdBacking,
+) -> bool needs { std.sys.Fs } {
+    let .Some(base_dir) = std_backing.dir() else { return false }
+    let .Some(base_decls) = std_catalog_read_decls(base_dir, base.catalog, .None) else {
+        return false
+    }
+    if std_backing.verify() is .Audit &&
+        !std_catalog_verify_index(base_dir, base.catalog, base.index, base_decls.len())
+    {
+        return false
+    }
+    if decls.len() > std.u64.MAX - base_decls.len() { return false }
+    decls.append_move(move base_decls)
+    true
+}
+
+/// Unpack an already-authenticated v10 catalog frame, appending any shared `std.catalog` base
+/// declarations at `[L..L+S)` via [[checkout_catalog_append_base]]. Returns `(catalog, local_count)`.
+priv fn checkout_catalog_from_frame(
+    frame: [u8],
+    std_backing: blood.store_v2.StdBacking,
+) -> Option<(CheckoutCatalog, u64)> needs { std.sys.Fs } {
+    let local = checkout_catalog_unpack(catalog_frame_body(frame))?
+    let local_count = local.declarations.len()
+    if catalog_frame_base(frame) is .Some(base) &&
+        !checkout_catalog_append_base(mut local.declarations, base, std_backing)
+    {
+        return .None
+    }
+    .Some((move local, local_count))
+}
+
+fn checkout_directory_in(
+    dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
     let raw = catalog_bytes_in(dir, slot, digest) ?? return .None
-    checkout_catalog_unpack(catalog_frame_body(raw.view_of()))
+    let (cat, _) = checkout_catalog_from_frame(raw.view_of(), std_backing)?
+    .Some(move cat)
 }
 
 /// Read `digest` from `slot`, retrying `.Accepted` when `slot` is `.Staged` and a
 /// concurrent promotion replaced `staged-checkout.pack` with `checkout.pack`.
-fn checkout_directory_or_accepted(dir: str, slot: CatalogSlot, digest: blood_core.ContentDigest) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
-    if checkout_directory_in(dir, slot, digest) is .Some(table) { return .Some(move table) }
-    if slot is .Staged { return checkout_directory_in(dir, .Accepted, digest) }
+fn checkout_directory_or_accepted(
+    dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
+    if checkout_directory_in(dir, slot, digest, std_backing) is .Some(table) {
+        return .Some(move table)
+    }
+    if slot is .Staged { return checkout_directory_in(dir, .Accepted, digest, std_backing) }
     .None
 }
 
-fn checkout_directory(dir: str, digest: blood_core.ContentDigest) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
-    checkout_directory_in(dir, .Accepted, digest)
+fn checkout_directory(
+    dir: str,
+    digest: blood_core.ContentDigest,
+    std_backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+) -> Option<CheckoutCatalog> needs { std.sys.Fs } {
+    checkout_directory_in(dir, .Accepted, digest, std_backing)
 }

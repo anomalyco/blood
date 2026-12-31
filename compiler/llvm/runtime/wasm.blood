@@ -21,7 +21,9 @@ priv fn wasm_rt_ir(rt: RtInput) -> str fails { BodyGap } {
     if rt.mode is RtMode.Shared {
         fail BodyGap { reason: "shared runtime is supplied by the host" }
     }
-    if rt.target != "wasm32-unknown-unknown" && rt.target != "wasm32-unknown" && rt.target != "wasm32" {
+    if rt.target.trim() != rt.target
+        || !(target_from_name_or_triple(rt.target) is .Some(.Wasm32(.Freestanding)))
+    {
         fail BodyGap { reason: "freestanding Wasm runtime requires wasm32-unknown-unknown, got ${rt.target}" }
     }
     freestanding_rt_ir(rt, LlvmTarget.Wasm32Unknown, wasm_linear_memory_page_source())?
@@ -44,6 +46,10 @@ priv fn wasm_linear_memory_page_source() -> FreestandingPageSource {
             ("ok", ["ret i1 true"]),
             ("fail", ["ret i1 false"]),
         ],
+        // Initial and `memory.grow` pages are zero-initialized and manifests refuse
+        // `--import-memory`; hosts must not write into unallocated pages above `@__blood_wasm_bump`
+        // (including pages added directly via an exported `memory.grow`).
+        fresh_pages: FreestandingPageZero.Zeroed,
     }
 }
 
@@ -59,10 +65,103 @@ pub fn push_wasi_weak_libc_fallbacks(mut out: str) {
     push_freestanding_alloc_globals(mut out, pages)
     out.push("@environ = weak global ptr null, align 4\n\n")
     push_freestanding_alloc_core(mut out, pages)
-    push_freestanding_alloc_libc(mut out, "weak ")
+    push_freestanding_alloc_libc(mut out, "weak ", pages.fresh_pages)
     push_freestanding_libc_primitives(mut out, "weak ")
     push_freestanding_libc_stubs(mut out, "weak ", FreestandingWriteStubs.Omitted)
-    out.push("define weak void @_exit(i32 %code) noreturn #0 {\nentry:\n  call void @__wasi_proc_exit(i32 %code)\n  unreachable\n}\n")
-    push_freestanding_reset_clone_stack(mut out, FreestandingCloneFree.Direct)
-    out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  call void @__blood_wasm_reset_clone_stack()\n  call void @llvm.trap()\n  unreachable\n}\n\n")
+    ensure_wasm_latch_runtime(mut out, "hidden ")
+    out.push("define weak void @_exit(i32 %code) noreturn #0 {\nentry:\n  $WASM_LATCH_RETIRE_IR\n  call void @__wasi_proc_exit(i32 %code)\n  unreachable\n}\n")
+    out.push("define weak void @_longjmp(ptr %env, i32 %val) noreturn #0 {\nentry:\n  $WASM_LATCH_RETIRE_IR\n  call void @llvm.trap()\n  unreachable\n}\n\n")
+}
+
+/// Permanently retire the wasm32 instance before trapping or exiting without touching
+/// `@__blood_last_trap`.
+priv const WASM_LATCH_RETIRE_IR: str = "store volatile i32 2, ptr @__blood_wasm_latch, align 4"
+
+/// Emit the single-word wasm32 instance-entry latch and its four helpers once per runtime unit.
+///
+/// Bit 0 marks an active Blood frame (stays set if a trap or engine exception unwinds out of Blood
+/// code while no host call is open); bit 1 permanently retires the instance; bits 2..31 count
+/// nested foreign/host calls (step 4) so returning from an outer host call catches an inner trap or
+/// abandoned deeper host call. Without Wasm exception handling, `host_enter` clears bit 0 and adds
+/// 4 before calling out, so a host import throwing straight out of the outermost export leaves the
+/// latch at 4 (indistinguishable from a live re-entrant callback); hosts must discard the instance
+/// whenever any trap or exception escapes an export. Volatile accesses and single-thread compiler
+/// fences keep LLVM and ThinLTO from folding or reordering memory operations across `enter`/`leave`
+/// and `nounwind` calls (with zero emitted Wasm instructions for the fence).
+priv fn ensure_wasm_latch_runtime(mut out: str, link: str) {
+    if out.contains("@__blood_wasm_latch = ") { return }
+    ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
+    out.push("@__blood_wasm_latch = ${link}global i32 0, align 4\n")
+    push_ir_fn(mut out, "define ${link}void @__blood_wasm_enter() #0", [
+        ("entry", [
+            "%s = load volatile i32, ptr @__blood_wasm_latch, align 4",
+            "%tag = and i32 %s, 3",
+            "%bad = icmp ne i32 %tag, 0",
+            "br i1 %bad, label %dead, label %ok",
+        ]),
+        ("dead", [WASM_LATCH_RETIRE_IR, "call void @llvm.trap()", "unreachable"]),
+        ("ok", [
+            "%next = or i32 %s, 1",
+            "store volatile i32 %next, ptr @__blood_wasm_latch, align 4",
+            "fence syncscope(\"singlethread\") seq_cst",
+            "ret void",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__blood_wasm_leave() #0", [
+        ("entry", [
+            "fence syncscope(\"singlethread\") seq_cst",
+            "%s = load volatile i32, ptr @__blood_wasm_latch, align 4",
+            "%next = and i32 %s, -2",
+            "store volatile i32 %next, ptr @__blood_wasm_latch, align 4",
+            "ret void",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}i32 @__blood_wasm_host_enter() #0", [
+        ("entry", [
+            "fence syncscope(\"singlethread\") seq_cst",
+            "%prev = load volatile i32, ptr @__blood_wasm_latch, align 4",
+            "%clr = and i32 %prev, -2",
+            "%next = add i32 %clr, 4",
+            "store volatile i32 %next, ptr @__blood_wasm_latch, align 4",
+            "ret i32 %prev",
+        ]),
+    ])
+    push_ir_fn(mut out, "define ${link}void @__blood_wasm_host_leave(i32 %prev) #0", [
+        ("entry", [
+            "%cur = load volatile i32, ptr @__blood_wasm_latch, align 4",
+            "%base = and i32 %prev, -4",
+            "%want = add i32 %base, 4",
+            "%ok = icmp eq i32 %cur, %want",
+            "br i1 %ok, label %restore, label %dead",
+        ]),
+        ("dead", [WASM_LATCH_RETIRE_IR, "call void @llvm.trap()", "unreachable"]),
+        ("restore", [
+            "store volatile i32 %prev, ptr @__blood_wasm_latch, align 4",
+            "fence syncscope(\"singlethread\") seq_cst",
+            "ret void",
+        ]),
+    ])
+}
+
+/// Declare `@__blood_wasm_enter` and `@__blood_wasm_leave` without bumping `trap_interns`.
+priv fn push_wasm_entry_latch_decls(mut traps: TrapSiteTable, rt_mode: RtMode) {
+    let link = rt_visibility(rt_mode)
+    if !trap_has_site_key(mut traps, "@__blood_wasm_enter") {
+        trap_push_site(mut traps, decl_row("@__blood_wasm_enter", "declare ${link}void @__blood_wasm_enter() nounwind"))
+    }
+    if !trap_has_site_key(mut traps, "@__blood_wasm_leave") {
+        trap_push_site(mut traps, decl_row("@__blood_wasm_leave", "declare ${link}void @__blood_wasm_leave() nounwind"))
+    }
+}
+
+/// Declare `@__blood_wasm_host_enter` and `@__blood_wasm_host_leave` without bumping
+/// `trap_interns`.
+priv fn push_wasm_host_latch_decls(mut traps: TrapSiteTable, rt_mode: RtMode) {
+    let link = rt_visibility(rt_mode)
+    if !trap_has_site_key(mut traps, "@__blood_wasm_host_enter") {
+        trap_push_site(mut traps, decl_row("@__blood_wasm_host_enter", "declare ${link}i32 @__blood_wasm_host_enter() nounwind"))
+    }
+    if !trap_has_site_key(mut traps, "@__blood_wasm_host_leave") {
+        trap_push_site(mut traps, decl_row("@__blood_wasm_host_leave", "declare ${link}void @__blood_wasm_host_leave(i32) nounwind"))
+    }
 }

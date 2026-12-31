@@ -166,6 +166,27 @@ priv fn fts_insert_row(
     (id, bytes)
 }
 
+/// Lazily open shadow specs, config, and averages for the active pending batch.
+priv fn fts_ensure_batch(
+    mut p: Pager, cat: Catalog, fi: u64, ft: FtsTable, kind: FtsBatchKind,
+    mut pending: FtsPending, mut tmp: TreeWork,
+) needs { std.sys.Fs } fails { Error } {
+    if pending.prior.setup is .Some {
+        if pending.prior.slot != fi || pending.prior.terms.delete != (kind is .Delete) {
+            fail .Corrupt
+        }
+        return
+    }
+    let sh = fts_open_shadows_cat(cat, ft)?
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut tmp.decode)?
+    pending.prior.slot = fi
+    pending.prior.avg = move avg
+    pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
+    pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key)
+    pending.prior.terms.delete = kind is .Delete
+}
+
 /// Apply one `INSERT` (normal row insert, `'delete'`, or `'pgsz'` command) to an
 /// FTS5 virtual table. Returns the rowid for counter updates (`0` for commands).
 priv fn fts_apply_insert(
@@ -181,15 +202,8 @@ priv fn fts_apply_insert(
     let ft = cat.schema.fts[fi]
     let ncols = ft.cols.len()
     let cmd = if ncols < row.vals.len() { row.vals[ncols].clone() } else { OwnedVal.Null }
-    if pending.batch && cmd is .Null {
-        if pending.prior.setup is .None {
-            let sh = fts_open_shadows_cat(cat, ft)?
-            let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
-            pending.prior.slot = fi
-            pending.prior.avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
-            pending.prior.setup = .Some(Box.new(FtsSetup { sh, cfg }))
-            pending.prior.terms.ids = std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key)
-        }
+    if pending.batch is .Active && cmd is .Null {
+        fts_ensure_batch(mut p, cat, fi, ft, .Insert, mut pending, mut tmp)?
         let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
         let ctx = ctx_box.view()
         let before = p.mutation
@@ -264,12 +278,33 @@ priv fn fts_apply_insert(
 priv fn fts_apply_delete(
     mut p: Pager,
     cat: Catalog,
-    ft: FtsTable,
+    fi: u64,
+    mut pending: FtsPending,
     id: i64,
     mut facts: Evidence,
     mut tmp: TreeWork,
 ) -> bool needs { std.sys.Fs } fails { Error } {
+    let ft = cat.schema.fts[fi]
     if ft.content is .External | .Contentless { fail Error.Sql { at: 0 } }
+    if pending.batch is .Active && ft.content is .Normal {
+        fts_ensure_batch(mut p, cat, fi, ft, .Delete, mut pending, mut tmp)?
+        let .Some(ctx_box) = pending.prior.setup else { fail .Corrupt }
+        let ctx = ctx_box.view()
+        let .Some(cs) = ctx.sh.content else { fail .Corrupt }
+        let before = p.mutation
+        let .Some(bytes) = fts_delete_normal(
+            mut p, ft, ctx.sh, cs, id, mut pending.prior.avg, mut pending.prior.terms, mut tmp,
+        )? else {
+            if pending.prior.bytes == 0 { pending.prior = FtsBatch {} }
+            return false
+        }
+        fts_advance_facts(cat, ctx.sh, before, p.mutation, mut facts)
+        pending.prior.bytes += bytes
+        if pending.prior.bytes >= FTS_BATCH_BYTES {
+            fts_spill(mut p, cat, mut pending, mut facts, mut tmp)?
+        }
+        return true
+    }
     let sh = fts_open_shadows_cat(cat, ft)?
     let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
     let ncols = ft.cols.len()
@@ -303,8 +338,9 @@ priv fn fts_apply_delete(
         }
         .Normal => {
             let .Some(cs) = sh.content else { fail Error.Corrupt }
+            let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
             let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-            let .Some(avg) = fts_delete_normal(mut p, ft, sh, cs, id, mut terms, mut tmp)? else {
+            if fts_delete_normal(mut p, ft, sh, cs, id, mut avg, mut terms, mut tmp)? is .None {
                 return false
             }
             fts_write_avg(mut p, sh, avg, mut tmp)?
@@ -317,19 +353,18 @@ priv fn fts_apply_delete(
 }
 
 /// Remove one `.Normal` FTS5 row from `docsize` and `content`, recording its
-/// delete postings in `terms` and returning the decremented `FtsAvg`, or `.None`
-/// when `id` is absent.
+/// delete postings in `terms` and decrementing `avg`. Returns the estimated
+/// batch byte count, or `.None` when `id` is absent.
 priv fn fts_delete_normal(
     mut p: Pager, ft: FtsTable, sh: FtsShadows, cs: TreeSpec, id: i64,
-    mut terms: FtsTerms, mut tmp: TreeWork,
-) -> Option<FtsAvg> needs { std.sys.Fs } fails { Error } {
+    mut avg: FtsAvg, mut terms: FtsTerms, mut tmp: TreeWork,
+) -> Option<u64> needs { std.sys.Fs } fails { Error } {
     let ncols = ft.cols.len()
     let .Some(vals) = fts_get_content_row(mut p, cs, id, ncols, mut tmp.decode)? else {
         return .None
     }
     let lens: Vec<u64> = Vec.with_capacity(ncols)
-    let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
-    let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+    let bytes = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
     if avg.n_row < 1 { fail Error.Corrupt }
     for ci in 0..ncols {
         if avg.sums[ci] < lens[ci] { fail Error.Corrupt }
@@ -338,7 +373,7 @@ priv fn fts_delete_normal(
     avg.n_row -= 1
     fts_del_rowid(mut p, sh.docsize, id, mut tmp)?
     fts_del_rowid(mut p, cs, id, mut tmp)?
-    .Some(move avg)
+    .Some(bytes)
 }
 
 /// Reject `UPDATE` on non-content-bearing FTS5 tables (`content='...'`,
@@ -371,8 +406,9 @@ priv fn fts_apply_update(
         }
     }
     let before_rev = p.mutation
+    let avg = fts_read_avg(mut p, sh, ft.cols.len(), mut tmp.decode)?
     let del_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
-    let .Some(avg) = fts_delete_normal(mut p, ft, sh, cs, old_id, mut del_terms, mut tmp)? else {
+    if fts_delete_normal(mut p, ft, sh, cs, old_id, mut avg, mut del_terms, mut tmp)? is .None {
         return false
     }
     let ins_terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key) }
@@ -497,71 +533,245 @@ priv fn fts_parse_match(tok_cfg: FtsTokenizer, raw: [u8], mut retained: u64) -> 
 }
 
 priv fn fts_cmp_hit(a: FtsTokenHit, b: FtsTokenHit) -> std.Ordering { a.rowid.cmp(b.rowid) }
-priv fn fts_cmp_u64(a: u64, b: u64) -> std.Ordering { a.cmp(b) }
 
+@derive(Copy)
+priv struct Bm25PrefixCount {
+    priv rowid: i64,
+    priv count: u64,
+    priv column: u32,
+}
+
+priv fn cmp_bm25_prefix_count(a: Bm25PrefixCount, b: Bm25PrefixCount) -> std.Ordering {
+    match a.rowid.cmp(b.rowid) {
+        .Equal => a.column.cmp(b.column),
+        ord => ord,
+    }
+}
+
+priv fn bm25_phrase_cap_bytes(docs: Vec<Bm25Document>, counts: Vec<Bm25ColumnCount>) -> u64 {
+    vec_alloc_bytes(docs.cap(), std.mem.size_of<Bm25Document>())
+        .saturating_add(vec_alloc_bytes(counts.cap(), std.mem.size_of<Bm25ColumnCount>()))
+}
+
+/// Stream-merge all live hits for one exact or prefix token across `segs` (ordered newest first),
+/// returning sorted, deduplicated hits and their retained byte charge.
 priv fn fts_lookup_token(
     mut p: Pager,
     sh: FtsShadows,
     segs: [FtsSeg],
-    key: [u8],
-    is_prefix: bool,
+    bound: TermBound,
     col_filter: Option<u32>,
-    want_pos: bool,
+    mode: FtsPhraseMode,
+    base_retained: u64,
     mut d: Decode,
-) -> Vec<FtsTokenHit> needs { std.sys.Fs } fails { Error } {
+) -> (Vec<FtsTokenHit>, u64) needs { std.sys.Fs } fails { Error } {
+    let want_pos = mode is .Positions
     let keep_pos = want_pos || col_filter is .Some
-    let raw: Vec<FtsRawPosting> = []
-    let retained: u64 = 0
-    let si: u64 = 0
-    while si < segs.len {
-        fts_scan_segment(mut p, sh, segs[si], si.to_u32(), key, is_prefix, keep_pos, mut retained, mut raw, mut d)?
-        si += 1
-    }
-    if raw.len() == 0 { return [] }
-    raw.sort_by(fts_cmp_raw)
+    let pos_mode = if keep_pos { PoslistMode.Keep } else { PoslistMode.Skip }
+    let collect = if want_pos { PoslistCollect.Positions } else { PoslistCollect.MatchOnly }
+    let merge = open_token_cursors(mut p, sh, segs, bound, pos_mode, base_retained, mut d)?
     let hits: Vec<FtsTokenHit> = []
-    let has_prev = false
-    let prev_term: Vec<u8> = []
-    let prev_rowid: i64 = 0
-    for r in move raw {
-        let same_key = has_prev && r.rowid == prev_rowid &&
-            (std.slice.cmp<u8>(r.term.view_of(), prev_term.view_of()) is .Equal)
-        if same_key { continue }
-        has_prev = true
-        prev_term = r.term
-        prev_rowid = r.rowid
+    let hits_bytes: u64 = 0
+    let unused_counts: Vec<Bm25ColumnCount> = []
+    loop {
+        let .Some(bi) = peek_next_cursor(merge) else { break }
         // In FTS5 v4, bit 0 marks an override/delete of older segments; an entry
         // is live whenever its position list is non-empty (e.g. merged UPDATEs).
-        if !r.has_pos { continue }
-        let positions: Vec<u64> = []
-        if keep_pos {
-            let ok = fts_decode_poslist(r.poslist.view_of(), col_filter, want_pos, mut retained, mut positions)?
-            if !ok { continue }
+        if merge.cursors[bi].has_pos {
+            let win_rowid = merge.cursors[bi].rowid
+            let (_, used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
+            charge(mut used, hits_bytes)?
+            let before = used
+            let positions: Vec<u64> = []
+            let ok = if keep_pos {
+                scan_poslist(merge.cursors[bi].poslist.view_of(), col_filter, collect, mut used, mut positions, mut unused_counts)?
+            } else {
+                true
+            }
+            if ok {
+                let _ = push_charged(mut hits, FtsTokenHit { rowid: win_rowid, positions: move positions }, mut used)?
+                hits_bytes += used - before
+            }
         }
-        charge(mut retained, 48)?
-        if retained > MAX_RETAINED { fail Error.ResourceLimit }
-        hits.push(FtsTokenHit { rowid: r.rowid, positions })
+        let hold = base_retained
+        charge(mut hold, hits_bytes)?
+        advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .Next, hold, mut d)?
     }
-    if hits.len() <= 1 { return hits }
-    hits.sort_by(fts_cmp_hit)
-    let merged: Vec<FtsTokenHit> = []
-    for h in move hits {
-        if merged.len() > 0 && merged[merged.len() - 1].rowid == h.rowid {
+    // Exact bounds already yield strictly ascending, distinct rowids with sorted positions.
+    if (bound is .Exact) || hits.len() <= 1 { return (hits, hits_bytes) }
+    merge.cursors = []
+    merge.heap = []
+    hits.sort_unstable_by(fts_cmp_hit)
+    let w: u64 = 0
+    let dirty = false
+    for r in 1..hits.len() {
+        if hits[r].rowid == hits[w].rowid {
             if want_pos {
-                for ps in h.positions { merged[merged.len() - 1].positions.push(ps) }
+                let extra = std.mem.replace(mut hits[r].positions, [])
+                let extra_bytes = vec_alloc_bytes(extra.cap(), 8)
+                let cap0 = hits[w].positions.cap()
+                let check = base_retained
+                charge(mut check, hits_bytes)?
+                charge_vec_grow(mut check, hits[w].positions.len(), cap0, extra.len(), 8)?
+                hits[w].positions.append_move(move extra)
+                hits_bytes = hits_bytes - extra_bytes + vec_cap_delta(cap0, hits[w].positions.cap(), 8)
+                dirty = true
             }
         } else {
-            merged.push(move h)
+            if dirty {
+                hits[w].positions.sort_unstable()
+                dirty = false
+            }
+            w += 1
+            if w != r {
+                hits[w] = std.mem.replace(mut hits[r], FtsTokenHit { rowid: 0, positions: [] })
+            }
         }
     }
-    if want_pos {
-        let mi: u64 = 0
-        while mi < merged.len() {
-            merged[mi].positions.sort_by(fts_cmp_u64)
-            mi += 1
+    if dirty { hits[w].positions.sort_unstable() }
+    hits.truncate(w + 1)
+    (hits, hits_bytes)
+}
+
+/// Collapse per-`(term, rowid, column)` prefix counts into one [[Bm25Phrase]] and rowid list.
+priv fn finish_prefix_bm25(
+    move raw_counts: Vec<Bm25PrefixCount>,
+    other_n: u64,
+    repeats: u64,
+    base_retained: u64,
+) -> (Vec<i64>, Bm25Phrase, u64) fails { Error } {
+    if raw_counts.len() == 0 {
+        return ([], Bm25Phrase { n_hit: 0, repeats, docs: [], counts: [] }, 0)
+    }
+    let live = base_retained
+    charge(mut live, vec_alloc_bytes(raw_counts.cap(), std.mem.size_of<Bm25PrefixCount>()))?
+    raw_counts.sort_unstable_by(cmp_bm25_prefix_count)
+    let next_ids: Vec<i64> = []
+    let docs: Vec<Bm25Document> = []
+    let counts: Vec<Bm25ColumnCount> = []
+    for rc in raw_counts {
+        if docs.len() == 0 || docs[docs.len() - 1].rowid != rc.rowid {
+            let start = counts.len()
+            let _ = push_charged(mut counts, Bm25ColumnCount { count: rc.count, column: rc.column }, mut live)?
+            let _ = push_charged(mut docs, Bm25Document { rowid: rc.rowid, start, end: start + 1 }, mut live)?
+            let _ = push_charged(mut next_ids, rc.rowid, mut live)?
+        } else if counts[counts.len() - 1].column == rc.column {
+            let last = counts.len() - 1
+            counts[last].count = checked_add_corrupt(counts[last].count, rc.count)?
+        } else {
+            let _ = push_charged(mut counts, Bm25ColumnCount { count: rc.count, column: rc.column }, mut live)?
+            let last_doc = docs.len() - 1
+            docs[last_doc].end = counts.len()
         }
     }
-    merged
+    let n_hit = checked_add_corrupt(docs.len(), other_n)?
+    let packed_bytes = bm25_phrase_cap_bytes(docs, counts)
+    (next_ids, Bm25Phrase { n_hit, repeats, docs: move docs, counts: move counts }, packed_bytes)
+}
+
+/// Stream-merge a single-token phrase for `bm25()`, counting per-column hits directly without
+/// materializing per-occurrence position vectors. When `prev_ids` is present, non-surviving
+/// matching rows still increment `n_hit` for IDF without retaining column counts; `.Exact` stops
+/// early without decoding remaining postings once past the last candidate with zero matches.
+priv fn lookup_token_bm25(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    bound: TermBound,
+    col_filter: Option<u32>,
+    prev_ids: Option<[i64]>,
+    ncols: u64,
+    repeats: u64,
+    base_retained: u64,
+    mut d: Decode,
+) -> (Vec<i64>, Bm25Phrase, u64) needs { std.sys.Fs } fails { Error } {
+    let is_exact = bound is .Exact
+    let merge = open_token_cursors(mut p, sh, segs, bound, .Keep, base_retained, mut d)?
+    let next_ids: Vec<i64> = []
+    let docs: Vec<Bm25Document> = []
+    let counts: Vec<Bm25ColumnCount> = []
+    let raw_counts: Vec<Bm25PrefixCount> = []
+    let other_ids: Vec<i64> = []
+    let scratch_counts: Vec<Bm25ColumnCount> = []
+    let unused_pos: Vec<u64> = []
+    let out_bytes: u64 = 0
+    let n_hit: u64 = 0
+    let ki: u64 = 0
+    loop {
+        let .Some(bi) = peek_next_cursor(merge) else { break }
+        if merge.cursors[bi].has_pos {
+            let win_rowid = merge.cursors[bi].rowid
+            let keep = match prev_ids {
+                .None => true,
+                .Some(prev) => if is_exact {
+                    while ki < prev.len() && prev[ki] < win_rowid { ki += 1 }
+                    if ki == prev.len() && next_ids.len() == 0 { break }
+                    ki < prev.len() && prev[ki] == win_rowid
+                } else {
+                    (try prev.binary_search_by({ x => x.cmp(win_rowid) })) is .Ok
+                },
+            }
+            let (_, used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
+            charge(mut used, out_bytes)?
+            if !is_exact {
+                charge(mut used, vec_alloc_bytes(scratch_counts.cap(), std.mem.size_of<Bm25ColumnCount>()))?
+            }
+            let pl = merge.cursors[bi].poslist.view_of()
+            if !keep {
+                if scan_poslist(pl, col_filter, .MatchOnly, mut used, mut unused_pos, mut scratch_counts)? {
+                    if is_exact {
+                        n_hit += 1
+                    } else {
+                        out_bytes += push_charged(mut other_ids, win_rowid, mut used)?
+                    }
+                }
+            } else if is_exact {
+                let start = counts.len()
+                let before = used
+                if scan_poslist(pl, col_filter, .ColumnCounts, mut used, mut unused_pos, mut counts)? {
+                    for ci in start..counts.len() {
+                        if counts[ci].column.to_u64() >= ncols { fail .Corrupt }
+                    }
+                    let _ = push_charged(mut docs, Bm25Document { rowid: win_rowid, start, end: counts.len() }, mut used)?
+                    let _ = push_charged(mut next_ids, win_rowid, mut used)?
+                    out_bytes += used - before
+                    n_hit += 1
+                }
+            } else {
+                scratch_counts.clear()
+                if scan_poslist(pl, col_filter, .ColumnCounts, mut used, mut unused_pos, mut scratch_counts)? {
+                    for cc in scratch_counts {
+                        if cc.column.to_u64() >= ncols { fail .Corrupt }
+                        let entry = Bm25PrefixCount { rowid: win_rowid, count: cc.count, column: cc.column }
+                        out_bytes += push_charged(mut raw_counts, entry, mut used)?
+                    }
+                }
+                if scratch_counts.cap() > 64 { scratch_counts = [] }
+            }
+        }
+        let hold = base_retained
+        charge(mut hold, out_bytes)?
+        if !is_exact {
+            charge(mut hold, vec_alloc_bytes(scratch_counts.cap(), std.mem.size_of<Bm25ColumnCount>()))?
+        }
+        advance_matching_cursors(mut p, sh, mut merge, bi, bound, .Keep, .Next, hold, mut d)?
+    }
+    if is_exact {
+        let packed_bytes = bm25_phrase_cap_bytes(docs, counts)
+        return (next_ids, Bm25Phrase { n_hit, repeats, docs: move docs, counts: move counts }, packed_bytes)
+    }
+    merge.cursors = []
+    merge.heap = []
+    scratch_counts = []
+    let other_n = if raw_counts.len() == 0 || other_ids.len() == 0 {
+        0u64
+    } else {
+        other_ids.sort_unstable()
+        other_ids.dedup()
+        other_ids.len()
+    }
+    other_ids = []
+    finish_prefix_bm25(move raw_counts, other_n, repeats, base_retained)?
 }
 
 priv fn fts_eval_phrase_hits(
@@ -571,16 +781,24 @@ priv fn fts_eval_phrase_hits(
     phrase: FtsPhrase,
     col_filter: Option<u32>,
     mode: FtsPhraseMode,
+    base_retained: u64,
     mut d: Decode,
-) -> Vec<FtsTokenHit> needs { std.sys.Fs } fails { Error } {
+) -> (Vec<FtsTokenHit>, u64) needs { std.sys.Fs } fails { Error } {
     let m = phrase.tokens.len()
-    if m == 0 { return [] }
-    let want_pos = m > 1 || mode is .Positions
-    let cur = fts_lookup_token(mut p, sh, segs, phrase.tokens[0].view_of(), m == 1 && phrase.prefix, col_filter, want_pos, mut d)?
+    if m == 0 { return ([], 0) }
+    let first_mode = if m > 1 { FtsPhraseMode.Positions } else { mode }
+    let first_key = phrase.tokens[0].view_of()
+    let first_bound = if m == 1 && phrase.prefix { TermBound.Prefix(first_key) } else { TermBound.Exact(first_key) }
+    let (cur, cur_bytes) = fts_lookup_token(mut p, sh, segs, first_bound, col_filter, first_mode, base_retained, mut d)?
     let ti: u64 = 1
     while ti < m && cur.len() > 0 {
-        let is_pref = ti + 1 == m && phrase.prefix
-        let nxt = fts_lookup_token(mut p, sh, segs, phrase.tokens[ti].view_of(), is_pref, col_filter, true, mut d)?
+        let key = phrase.tokens[ti].view_of()
+        let bound = if ti + 1 == m && phrase.prefix { TermBound.Prefix(key) } else { TermBound.Exact(key) }
+        let step_base = base_retained
+        charge(mut step_base, cur_bytes)?
+        let (nxt, nxt_bytes) = fts_lookup_token(mut p, sh, segs, bound, col_filter, .Positions, step_base, mut d)?
+        let join_live = step_base
+        charge(mut join_live, nxt_bytes)?
         let joined: Vec<FtsTokenHit> = []
         let keep_ret: u64 = 0
         let a: u64 = 0
@@ -597,22 +815,22 @@ priv fn fts_eval_phrase_hits(
                     if ps < 0xffff_ffffu64 {
                         let want = (col << 32u64) | (ps + 1u64)
                         if (try npos.binary_search_by({ x => x.cmp(want) })) is .Ok {
-                            charge(mut keep_ret, 8)?
-                            keep.push(want)
+                            keep_ret += push_charged(mut keep, want, mut join_live)?
                         }
                     }
                 }
                 if keep.len() > 0 {
-                    joined.push(FtsTokenHit { rowid: cur[a].rowid, positions: move keep })
+                    keep_ret += push_charged(mut joined, FtsTokenHit { rowid: cur[a].rowid, positions: move keep }, mut join_live)?
                 }
                 a += 1
                 b += 1
             }
         }
         cur = move joined
+        cur_bytes = keep_ret
         ti += 1
     }
-    cur
+    (cur, cur_bytes)
 }
 
 priv fn fts_intersect_ids(a: [i64], b: [i64]) -> Vec<i64> {
@@ -667,6 +885,188 @@ priv fn step_bounded_cursor(
     charge(mut used, next_self)?
     tomb_ret = next_tomb
     cursor_bytes = other + next_self
+}
+
+priv struct FtsCursorMerge {
+    priv cursors: Vec<FtsSegCursor>,
+    /// Binary min-heap of live indices into `cursors` ordered by [[fts_sc_better]] when
+    /// `cursors.len() > 1` (empty for 0 or 1 cursors to avoid extra allocation). Uses `u32`
+    /// indices rather than `std.BinaryHeap` so sifts avoid moving full `FtsSegCursor` values
+    /// and equal winners can be staged in the popped tail with zero allocation.
+    priv heap: Vec<u32>,
+    /// Live cursor buffers plus `cursors` and `heap` backing-capacity bytes.
+    priv cursor_bytes: u64,
+    priv tomb_ret: u64,
+}
+
+@inline
+priv fn cursor_before(a: FtsSegCursor, b: FtsSegCursor, bound: TermBound) -> bool {
+    if bound is .Exact {
+        return if a.rowid != b.rowid { a.rowid < b.rowid } else { a.rank < b.rank }
+    }
+    fts_sc_better(a, b)
+}
+
+@inline
+priv fn cursor_matches(a: FtsSegCursor, b: FtsSegCursor, bound: TermBound, step: CursorStep) -> bool {
+    if !(step is .SkipTerm) && a.rowid != b.rowid { return false }
+    (bound is .Exact) || (std.slice.cmp<u8>(a.cur_term.view_of(), b.cur_term.view_of()) is .Equal)
+}
+
+priv fn cursor_heap_sift_up(cursors: [FtsSegCursor], mut heap: Vec<u32>, start: u64, bound: TermBound) {
+    let i = start
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !cursor_before(cursors[heap[i].to_u64()], cursors[heap[parent].to_u64()], bound) { break }
+        let tmp = heap[i]
+        heap[i] = heap[parent]
+        heap[parent] = tmp
+        i = parent
+    }
+}
+
+priv fn cursor_heap_sift_down(cursors: [FtsSegCursor], mut heap: Vec<u32>, start: u64, len: u64, bound: TermBound) {
+    let i = start
+    loop {
+        let left = i * 2 + 1
+        if left >= len { break }
+        let right = left + 1
+        let best = if right < len && cursor_before(cursors[heap[right].to_u64()], cursors[heap[left].to_u64()], bound) {
+            right
+        } else {
+            left
+        }
+        if !cursor_before(cursors[heap[best].to_u64()], cursors[heap[i].to_u64()], bound) { break }
+        let tmp = heap[i]
+        heap[i] = heap[best]
+        heap[best] = tmp
+        i = best
+    }
+}
+
+@inline
+priv fn peek_next_cursor(merge: FtsCursorMerge) -> Option<u64> {
+    if merge.cursors.len() == 1 {
+        return if merge.cursors[0].done { .None } else { .Some(0) }
+    }
+    if merge.heap.len() == 0 { .None } else { .Some(merge.heap[0].to_u64()) }
+}
+
+/// Open live segment cursors for `bound` across `segs` (ordered newest first), skipping
+/// exhausted segments and charging cursor buffers plus backing-capacity growth.
+priv fn open_token_cursors(
+    mut p: Pager,
+    sh: FtsShadows,
+    segs: [FtsSeg],
+    bound: TermBound,
+    pos_mode: PoslistMode,
+    base_retained: u64,
+    mut d: Decode,
+) -> FtsCursorMerge needs { std.sys.Fs } fails { Error } {
+    let _ = cursor_step_budget(0, base_retained, 0)?
+    let tomb_ret = 0u64
+    let cursor_bytes = 0u64
+    let cursors: Vec<FtsSegCursor> = []
+    for si in 0..segs.len() {
+        let (base, budget) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        let sc = fts_sc_open(mut p, sh, segs[si], si.to_u32(), bound, pos_mode, mut budget, mut d)?
+        tomb_ret = budget - base
+        if !sc.done {
+            let sc_bytes = fts_sc_bytes(sc)
+            let used = budget
+            charge(mut used, sc_bytes)?
+            let delta = push_charged(mut cursors, move sc, mut used)?
+            cursor_bytes += sc_bytes + delta
+        }
+    }
+    let n = cursors.len()
+    let heap: Vec<u32> = if n > 1 {
+        let (_, used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        let (h, h_bytes) = alloc_vec_charged<u32>(n, mut used)?
+        cursor_bytes += h_bytes
+        for i in 0..n { h.push(i.to_u32()) }
+        let i = n / 2
+        while i > 0 {
+            i -= 1
+            cursor_heap_sift_down(cursors.view_of(), mut h, i, n, bound)
+        }
+        move h
+    } else {
+        []
+    }
+    FtsCursorMerge { cursors: move cursors, heap: move heap, cursor_bytes, tomb_ret }
+}
+
+/// Pop the heap root `bi` and every live sibling at the same `(term, rowid)` (for `.Next`)
+/// or on the same `term` (for `.SkipTerm`) into the heap tail, step each once, and reinsert
+/// survivors in `O(k log N)` without cloning `cur_term` or allocating.
+priv fn advance_matching_cursors(
+    mut p: Pager,
+    sh: FtsShadows,
+    mut merge: FtsCursorMerge,
+    bi: u64,
+    bound: TermBound,
+    pos_mode: PoslistMode,
+    step: CursorStep,
+    hold: u64,
+    mut d: Decode,
+) needs { std.sys.Fs } fails { Error } {
+    if merge.cursors.len() == 1 {
+        step_bounded_cursor(
+            mut p, sh, mut merge.cursors[0], bound, pos_mode, step,
+            hold, mut merge.cursor_bytes, mut merge.tomb_ret, mut d,
+        )?
+        return
+    }
+    let total = merge.heap.len()
+    // Any node tied with the min-heap root has a tied parent, so checking the direct children
+    // suffices to take the single-sift in-place replacement path when no sibling matches.
+    let tied = (total > 1 && cursor_matches(merge.cursors[merge.heap[1].to_u64()], merge.cursors[bi], bound, step))
+        || (total > 2 && cursor_matches(merge.cursors[merge.heap[2].to_u64()], merge.cursors[bi], bound, step))
+    if !tied {
+        step_bounded_cursor(
+            mut p, sh, mut merge.cursors[bi], bound, pos_mode, step,
+            hold, mut merge.cursor_bytes, mut merge.tomb_ret, mut d,
+        )?
+        if merge.cursors[bi].done {
+            let live = total - 1
+            if live > 0 { merge.heap[0] = merge.heap[live] }
+            merge.heap.truncate(live)
+            if live > 1 { cursor_heap_sift_down(merge.cursors.view_of(), mut merge.heap, 0, live, bound) }
+        } else if total > 1 {
+            cursor_heap_sift_down(merge.cursors.view_of(), mut merge.heap, 0, total, bound)
+        }
+        return
+    }
+    let live = total - 1
+    let root = merge.heap[0]
+    merge.heap[0] = merge.heap[live]
+    merge.heap[live] = root
+    if live > 1 { cursor_heap_sift_down(merge.cursors.view_of(), mut merge.heap, 0, live, bound) }
+    while live > 0 {
+        let oi = merge.heap[0].to_u64()
+        if !cursor_matches(merge.cursors[oi], merge.cursors[bi], bound, step) { break }
+        live -= 1
+        let popped = merge.heap[0]
+        merge.heap[0] = merge.heap[live]
+        merge.heap[live] = popped
+        if live > 1 { cursor_heap_sift_down(merge.cursors.view_of(), mut merge.heap, 0, live, bound) }
+    }
+    // Invariant: live <= idx throughout, so reinserting at heap[live] never clobbers unread slots.
+    let start = live
+    for idx in start..total {
+        let ci = merge.heap[idx].to_u64()
+        step_bounded_cursor(
+            mut p, sh, mut merge.cursors[ci], bound, pos_mode, step,
+            hold, mut merge.cursor_bytes, mut merge.tomb_ret, mut d,
+        )?
+        if !merge.cursors[ci].done {
+            merge.heap[live] = ci.to_u32()
+            cursor_heap_sift_up(merge.cursors.view_of(), mut merge.heap, live, bound)
+            live += 1
+        }
+    }
+    merge.heap.truncate(live)
 }
 
 /// Merge `pending` into the sorted, distinct `best` vector, keeping at most
@@ -735,81 +1135,34 @@ priv fn lookup_token_bounded(
     } else {
         (std.i64.MIN, std.i64.MAX)
     }
-    let _ = cursor_step_budget(0, base_retained, 0)?
     let pos_mode = if col_filter is .Some { PoslistMode.Keep } else { PoslistMode.Skip }
-    let tomb_ret = 0u64
-    // Live cursor buffers plus Vec<FtsSegCursor> backing-capacity growth.
-    let cursor_bytes = 0u64
-    let cursor_elem = std.mem.size_of<FtsSegCursor>()
-    let cursors: Vec<FtsSegCursor> = []
-    let si = 0u64
-    while si < segs.len() {
-        let (base, budget) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
-        let sc = fts_sc_open(mut p, sh, segs[si], si.to_u32(), bound, pos_mode, mut budget, mut d)?
-        tomb_ret = budget - base
-        if !sc.done {
-            let sc_bytes = fts_sc_bytes(sc)
-            let cap0 = cursors.cap()
-            let .Some(grow) = vec_grow_delta_bytes(cursors.len(), cap0, 1, cursor_elem) else {
-                fail Error.ResourceLimit
-            }
-            let used = budget
-            charge(mut used, sc_bytes)?
-            charge(mut used, grow)?
-            cursors.push(move sc)
-            cursor_bytes += sc_bytes + vec_cap_delta(cap0, cursors.cap(), cursor_elem)
-        }
-        si += 1
-    }
+    let merge = open_token_cursors(mut p, sh, segs, bound, pos_mode, base_retained, mut d)?
     let best: Vec<i64> = []
     let pending: Vec<i64> = []
     let unused_pos: Vec<u64> = []
+    let unused_counts: Vec<Bm25ColumnCount> = []
     loop {
-        let pick: Option<u64> = .None
-        let ci = 0u64
-        while ci < cursors.len() {
-            if !cursors[ci].done {
-                match pick {
-                    .None => pick = .Some(ci),
-                    .Some(bi) => if fts_sc_better(cursors[ci], cursors[bi]) { pick = .Some(ci) },
-                }
-            }
-            ci += 1
-        }
-        let .Some(bi) = pick else { break }
-        let win_rowid = cursors[bi].rowid
+        let .Some(bi) = peek_next_cursor(merge) else { break }
+        let win_rowid = merge.cursors[bi].rowid
         let ids_bytes = (best.len() + pending.len()) * 8u64
         let past_cap = best.len() == cap && win_rowid >= best[cap - 1]
         if past_cap || win_rowid > hi {
             if bound is .Exact { break }
-            let skip_term = cursors[bi].cur_term.clone()
-            let hold = 0u64
-            charge(mut hold, base_retained)?
+            let hold = base_retained
             charge(mut hold, ids_bytes)?
-            charge(mut hold, skip_term.len())?
-            let oi = 0u64
-            while oi < cursors.len() {
-                if !cursors[oi].done &&
-                    (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), skip_term.view_of()) is .Equal) {
-                    step_bounded_cursor(
-                        mut p, sh, mut cursors[oi], bound, pos_mode, .SkipTerm,
-                        hold, mut cursor_bytes, mut tomb_ret, mut d,
-                    )?
-                }
-                oi += 1
-            }
+            advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .SkipTerm, hold, mut d)?
             continue
         }
-        let live = cursors[bi].has_pos && win_rowid >= lo
+        let live = merge.cursors[bi].has_pos && win_rowid >= lo
         if live && (col_filter is .Some) {
             let pos_ret = 0u64
-            live = fts_decode_poslist(cursors[bi].poslist.view_of(), col_filter, false, mut pos_ret, mut unused_pos)?
+            live = scan_poslist(merge.cursors[bi].poslist.view_of(), col_filter, .MatchOnly, mut pos_ret, mut unused_pos, mut unused_counts)?
         }
         if live && preds.len() > 0 {
             live = fts_rowid_matches_preds(win_rowid, preds)
         }
         if live {
-            let (_, used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+            let (_, used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
             charge(mut used, ids_bytes)?
             charge(mut used, 8u64)?
             if bound is .Exact {
@@ -822,29 +1175,12 @@ priv fn lookup_token_bounded(
                 }
             }
         }
-        let win_term = cursors[bi].cur_term.clone()
-        let hold = 0u64
-        charge(mut hold, base_retained)?
+        let hold = base_retained
         charge(mut hold, (best.len() + pending.len()) * 8u64)?
-        charge(mut hold, win_term.len())?
-        step_bounded_cursor(
-            mut p, sh, mut cursors[bi], bound, pos_mode, .Next,
-            hold, mut cursor_bytes, mut tomb_ret, mut d,
-        )?
-        let oi = 0u64
-        while oi < cursors.len() {
-            if oi != bi && !cursors[oi].done && cursors[oi].rowid == win_rowid &&
-                (std.slice.cmp<u8>(cursors[oi].cur_term.view_of(), win_term.view_of()) is .Equal) {
-                step_bounded_cursor(
-                    mut p, sh, mut cursors[oi], bound, pos_mode, .Next,
-                    hold, mut cursor_bytes, mut tomb_ret, mut d,
-                )?
-            }
-            oi += 1
-        }
+        advance_matching_cursors(mut p, sh, mut merge, bi, bound, pos_mode, .Next, hold, mut d)?
     }
     if pending.len() > 0 {
-        let (_, end_used) = cursor_step_budget(cursor_bytes, base_retained, tomb_ret)?
+        let (_, end_used) = cursor_step_budget(merge.cursor_bytes, base_retained, merge.tomb_ret)?
         charge(mut end_used, (best.len() + pending.len()) * 8u64)?
         merge_pending_ids(mut best, mut pending, cap, end_used)?
     }
@@ -929,32 +1265,70 @@ priv fn fts_eval_constraints(
     for con in constraints {
         let .Some(slot) = parsed_map[con.query_idx] else { fail .Corrupt }
         for phrase in parsed_pool[slot].0 {
-            let hits = fts_eval_phrase_hits(mut p, sh, segs.view_of(), phrase, con.col_filter, mode, mut d)?
-            if hits.len() == 0 { return fts_empty_match() }
-            if mode is .Positions {
-                let step_live = retained
-                charge(mut step_live, checked_mul_retained(hits.len(), 8)?)?
-                if acc is .Some(prev) {
-                    charge(mut step_live, checked_mul_retained(std.num.min(prev.len(), hits.len()), 8)?)?
+            let direct_bm: Option<(Bm25Phrase, u64)> = .None
+            let hits: Vec<FtsTokenHit> = []
+            let ph_bytes: u64 = 0
+            let next_ids: Vec<i64> = if mode is .Positions && phrase.tokens.len() == 1 {
+                let key = phrase.tokens[0].view_of()
+                let bound = if phrase.prefix { TermBound.Prefix(key) } else { TermBound.Exact(key) }
+                let (ids, packed, packed_bytes) = match acc {
+                    .Some(prev) => lookup_token_bm25(
+                        mut p, sh, segs.view_of(), bound, con.col_filter,
+                        .Some(prev.view_of()), ncols, con.repeats, retained, mut d,
+                    )?,
+                    .None => lookup_token_bm25(
+                        mut p, sh, segs.view_of(), bound, con.col_filter,
+                        .None, ncols, con.repeats, retained, mut d,
+                    )?,
                 }
-            }
-            let ids: Vec<i64> = Vec.with_capacity(hits.len())
-            for h in hits { ids.push(h.rowid) }
-            let next_ids = match move acc {
-                .None => move ids,
-                .Some(prev) => fts_intersect_ids(prev.view_of(), ids.view_of()),
+                acc = .None
+                direct_bm = .Some((move packed, packed_bytes))
+                move ids
+            } else {
+                let (ph_hits, hits_bytes) = fts_eval_phrase_hits(mut p, sh, segs.view_of(), phrase, con.col_filter, mode, retained, mut d)?
+                if ph_hits.len() == 0 { return fts_empty_match() }
+                if mode is .Positions {
+                    let step_live = retained
+                    charge(mut step_live, hits_bytes)?
+                    charge_vec_grow(mut step_live, 0, 0, ph_hits.len(), 8)?
+                    if acc is .Some(prev) {
+                        let inter_max = std.num.min(prev.len(), ph_hits.len())
+                        charge_vec_grow(mut step_live, 0, 0, inter_max, 8)?
+                    }
+                }
+                let ids: Vec<i64> = Vec.with_capacity(ph_hits.len())
+                for h in ph_hits { ids.push(h.rowid) }
+                hits = move ph_hits
+                ph_bytes = hits_bytes
+                match move acc {
+                    .None => move ids,
+                    .Some(prev) => fts_intersect_ids(prev.view_of(), ids.view_of()),
+                }
             }
             if next_ids.len() == 0 { return fts_empty_match() }
             if mode is .Positions {
-                let next_bytes = checked_mul_retained(next_ids.len(), 8)?
+                let next_bytes = vec_alloc_bytes(next_ids.cap(), 8)
                 retained -= acc_bytes
                 charge(mut retained, next_bytes)?
                 acc_bytes = next_bytes
                 let before_bm = retained
-                charge(mut retained, 64)?
-                let packed = compact_phrase_hits(hits.view_of(), next_ids.view_of(), ncols, con.repeats, mut retained)?
+                let packed = match move direct_bm {
+                    .Some((bm, bm_bytes)) => {
+                        charge(mut retained, bm_bytes)?
+                        move bm
+                    }
+                    .None => {
+                        let pack_live = retained
+                        charge(mut pack_live, ph_bytes)?
+                        let pack_base = pack_live
+                        let bm = compact_phrase_hits(hits.view_of(), next_ids.view_of(), ncols, con.repeats, mut pack_live)?
+                        charge(mut retained, pack_live - pack_base)?
+                        move bm
+                    }
+                }
+                hits = []
+                let _ = push_charged(mut scored, move packed, mut retained)?
                 bm25_retained += retained - before_bm
-                scored.push(move packed)
             }
             acc = .Some(move next_ids)
         }
@@ -971,44 +1345,11 @@ priv fn fts_eval_constraints(
 
 priv fn fts_neutralize_expr(mut q: Query, e: ExprId, depth: u32) {
     if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return }
-    let node = q.exprs[e.raw]
-    match node.kind {
-        .Neg(a) | .Not(a) | .Alias(a) | .Positive(a) => fts_neutralize_expr(mut q, a, depth + 1),
-        .Bin(bn) => {
-            fts_neutralize_expr(mut q, bn.lhs, depth + 1)
-            fts_neutralize_expr(mut q, bn.rhs, depth + 1)
+    if expr_std_children(q.exprs[e.raw].kind) is .Some(ch) {
+        for i in 0..expr_children_len(ch) {
+            let c = expr_child_at(ch, q.args.view_of(), i)
+            fts_neutralize_expr(mut q, c, depth + 1)
         }
-        .And(a, b) | .Or(a, b) => {
-            fts_neutralize_expr(mut q, a, depth + 1)
-            fts_neutralize_expr(mut q, b, depth + 1)
-        }
-        .IsNull(ba) => fts_neutralize_expr(mut q, ba.operand, depth + 1),
-        .Between(bt) => {
-            fts_neutralize_expr(mut q, bt.operand, depth + 1)
-            fts_neutralize_expr(mut q, bt.lo, depth + 1)
-            fts_neutralize_expr(mut q, bt.hi, depth + 1)
-        }
-        .Like(lk) => {
-            fts_neutralize_expr(mut q, lk.operand, depth + 1)
-            fts_neutralize_expr(mut q, lk.pattern, depth + 1)
-            if lk.escape is .Some(es) { fts_neutralize_expr(mut q, es, depth + 1) }
-        }
-        .InList(il) => {
-            fts_neutralize_expr(mut q, il.operand, depth + 1)
-            let k: u64 = 0
-            while k < il.count.to_u64() {
-                fts_neutralize_expr(mut q, q.args[il.first.to_u64() + k], depth + 1)
-                k += 1
-            }
-        }
-        .Call(c) => {
-            let k: u64 = 0
-            while k < c.count.to_u64() {
-                fts_neutralize_expr(mut q, q.args[c.first.to_u64() + k], depth + 1)
-                k += 1
-            }
-        }
-        _ => (),
     }
     q.exprs[e.raw].kind = .Truth(true)
     q.exprs[e.raw].qualifier = .None
@@ -1046,13 +1387,9 @@ priv struct FtsSrcCols {
     priv is_main: bool,
 }
 
-priv fn fts_is_magic_rowid(name: str) -> bool {
-    name_eq(name, "rowid") || name_eq(name, "_rowid_") || name_eq(name, "oid")
-}
-
 priv fn fts_visible_col_names(mut p: Pager, s: Schema, mut env: Scope, src: Source, depth: u64) -> Option<FtsSrcCols> needs { std.sys.Fs } {
     if src.sql.len == 0 && src.tvf_kind is .None && (src.in_main || lookup_cte(env, src.name) is .None) {
-        if name_eq(src.name, "sqlite_schema") || name_eq(src.name, "sqlite_master") {
+        if is_schema_table(src.name) {
             let names: Vec<str> = []
             for c in schema_columns() {
                 if c.visibility is .Visible { names.push(c.name.clone()) }
@@ -1165,7 +1502,7 @@ priv fn fts_inner_has_col(q: Query, src_cols: [Option<FtsSrcCols>], name: str, q
         .Some(qs) => .Some(span_str(q.lits.view_of(), qs)),
         .None => .None,
     }
-    let magic = allow_rowid && fts_is_magic_rowid(name)
+    let magic = allow_rowid && is_rowid_alias(name)
     let is_rank = name_eq(name, "rank")
     let si: u64 = 0
     while si < q.sources.len() && si < src_cols.len {
@@ -1201,7 +1538,9 @@ priv fn fts_expr_has_bad_rhs(q: Query, src_cols: [Option<FtsSrcCols>], e: ExprId
                 used_outer = true
                 if !m.from_trigger && m.depth < min_non_trig { min_non_trig = m.depth }
                 if m.depth < min_outer_depth { min_outer_depth = m.depth }
-                if m.parent_col != std.u32.MAX { outer_refs.push((m.depth, m.parent_col)) }
+                if m.parent_col != std.u32.MAX || q.lexical_probe {
+                    outer_refs.push((m.depth, m.parent_col))
+                }
                 if q.sites.len() > 0 && m.track_table is .Some(ti) {
                     outer_track.push(OuterTrackSite { expr: e.raw, table: ti, col: m.track_col, aliased: m.track_aliased })
                 }
@@ -1271,7 +1610,7 @@ priv fn fts_intern_val(
 ) -> u64 fails { Error } {
     match v {
         .Null => fail Error.Sql { at: 0 },
-        .LitText { off, len } | .LitBlob { off, len } => {
+        .LitText { off, len } | .LitJsonText { off, len } | .LitBlob { off, len } => {
             if allow_lit_cache {
                 for entry in lit_cache {
                     if entry.0 == off && entry.1 == len { return entry.2 }
@@ -1280,7 +1619,7 @@ priv fn fts_intern_val(
             }
             fts_intern_query_bytes(val_bytes(v, buf), .None, mut queries, mut lit_cache, mut retained, limit)?
         }
-        .Text | .Blob | .AggText | .JsonText | .AggBlob => {
+        .Text | .JsonText | .Blob | .AggText | .AggJsonText | .AggBlob => {
             fts_intern_query_bytes(val_bytes(v, buf), .None, mut queries, mut lit_cache, mut retained, limit)?
         }
         .Int | .Real => {

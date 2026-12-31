@@ -1,0 +1,529 @@
+/// Disposable staging, pinned BoringSSL export, and BoGo execution for `blood-dev tls-bogo`.
+namespace bdev
+
+priv layer TlsBogoRunner = {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals,
+}
+
+priv struct TlsBogoTools {
+    priv repo_root: str,
+    priv config_path: str,
+    priv git_bin: str,
+    priv go_bin: str,
+    priv blood_bin: Option<str>,
+    priv shim_bin: Option<str>,
+    priv cache_dir: Option<str>,
+}
+
+priv fn tls_bogo_write_stdout(text: str) needs { std.sys.Stdio } fails { BenchDie } {
+    try {
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(text)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail tls_bogo_fail("<stdout>: $kind"),
+    }
+}
+
+priv fn tls_bogo_read_utf8_nofollow(path: str, max_bytes: u64, label: str) -> str
+    needs { std.sys.Fs }
+    fails { BenchDie }
+{
+    bdev_read_regular_utf8_nofollow(path, max_bytes) catch {
+        BdevReadUtf8Error.Io { kind } =>
+            fail tls_bogo_fail("cannot read $label (${bdev_escape_diag(path)}): $kind"),
+        BdevReadUtf8Error.NotUtf8 { .. } =>
+            fail tls_bogo_fail("$label is not valid UTF-8: ${bdev_escape_diag(path)}"),
+    }
+}
+
+priv fn tls_bogo_read_log_nofollow(path: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, TLS_BOGO_LOG_MAX_BYTES)?
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Resolves a command or path to an absolute executable path under `flavor`, anchoring path-like
+/// or `.PathOnly` specs to `call_dir` and delegating lookup and parent resolution to
+/// [[resolve_tool]].
+priv fn tls_bogo_resolve_cmd_in(
+    flavor: std.path.PathFlavor,
+    spec: str,
+    label: str,
+    call_dir: str,
+    kind: TlsBogoCmdKind,
+    err_code: u8,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { BenchDie } {
+    let as_path = (kind is .PathOnly) || bench_is_path_like_in(flavor, spec)
+    let query = if as_path { bench_abs_from_in(flavor, call_dir, spec) } else { spec.clone() }
+    let resolved = resolve_tool(query, label, flavor, .BinaryOnly) catch {
+        ToolError.Usage { message } | ToolError.Runtime { message } => fail bench_die_code(err_code, message),
+        ToolError.Interrupted { sig } => fail bench_die_code(signal_exit_code(sig), "interrupted"),
+    }
+    bench_abs_from_in(flavor, call_dir, resolved)
+}
+
+/// Resolves a command or path to an absolute executable path under the host path flavor.
+priv fn tls_bogo_resolve_cmd(
+    spec: str,
+    label: str,
+    call_dir: str,
+    kind: TlsBogoCmdKind,
+    err_code: u8,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { BenchDie } {
+    tls_bogo_resolve_cmd_in(std.path.host_flavor(), spec, label, call_dir, kind, err_code)?
+}
+
+/// Creates `path` and any missing ancestors with mode `0o700` under `flavor`.
+priv fn tls_bogo_mkdir_p_private_in(flavor: std.path.PathFlavor, path: str)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if path.is_empty() || std.path.is_root_in(flavor, path) { return }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind is .Dir { return }
+            if st.kind is .Symlink {
+                let target = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+                if target.kind is .Dir { return }
+            }
+            fail std.sys.io(.NotDir, path)
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(e) => fail e,
+    }
+    if (try std.path.parent_in(flavor, path)) is .Ok(parent) && !parent.is_empty() && parent != path {
+        tls_bogo_mkdir_p_private_in(flavor, parent)?
+    }
+    match try std.sys.Fs.create_dir_mode(path, 0o700u32) {
+        .Ok(()) | .Err(std.sys.IoError { kind: .Exists, .. }) => (),
+        .Err(e) => fail e,
+    }
+}
+
+/// Creates `path` and any missing ancestors with mode `0o700`.
+priv fn tls_bogo_mkdir_p_private(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    tls_bogo_mkdir_p_private_in(std.path.host_flavor(), path)?
+}
+
+/// Creates (if absent) and verifies an owned directory matching `policy`, rejecting links.
+priv fn prepare_owned_dir(raw: str, label: str, policy: DirModePolicy) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { BenchDie }
+{
+    let d = strip_trailing_sep(raw)
+    let shown = bdev_escape_diag(d)
+    if d == "." || d == ".." || d.ends_with("/..") {
+        fail bench_die("$label directory must not end in . or ..: $shown")
+    }
+    match try std.sys.Fs.lstat(d) {
+        .Ok(st) => {
+            if st.kind is .Symlink { fail bench_die("$label directory must not be a symlink: $shown") }
+            if !(st.kind is .Dir) { fail bench_die("$label directory must be a directory: $shown") }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            try { tls_bogo_mkdir_p_private(d)? } catch {
+                std.sys.IoError { kind, .. } =>
+                    fail tls_bogo_fail("failed to create $label directory: $shown ($kind)"),
+            }
+        },
+        .Err(std.sys.IoError { kind, .. }) =>
+            fail bench_die("cannot inspect $label directory: $shown ($kind)"),
+    }
+    let st = try { std.sys.Fs.lstat(d)? } catch {
+        std.sys.IoError { kind, .. } => fail tls_bogo_fail("$label directory does not exist: $shown ($kind)"),
+    }
+    if st.kind is .Symlink { fail bench_die("$label directory must not be a symlink: $shown") }
+    if !(st.kind is .Dir) { fail bench_die("$label directory must be a directory: $shown") }
+    if verify_dir_owner_mode(shown, d, st, label, policy) is .Err(msg) {
+        fail bench_die(msg)
+    }
+    let resolved = try { std.sys.Fs.resolve(d)? } catch {
+        std.sys.IoError { kind, .. } =>
+            fail tls_bogo_fail("failed to resolve $label directory: $shown ($kind)"),
+    }
+    if !std.os.windows() {
+        let st3 = try { std.sys.Fs.lstat(resolved)? } catch {
+            std.sys.IoError { kind, .. } =>
+                fail bench_die("cannot re-inspect resolved $label directory: $shown ($kind)"),
+        }
+        if !(st3.kind is .Dir) || st3.dev != st.dev || st3.inode != st.inode {
+            fail bench_die("$label directory changed during verification: $shown")
+        }
+    }
+    resolved
+}
+
+priv fn tls_bogo_add_owner_write(path: str) needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return }
+    let mode = st.mode.to_u32() & 0o7777u32
+    if (mode & 0o200u32) == 0u32 {
+        std.sys.set_file_mode(fd, mode | 0o200u32) ?? ()
+    }
+}
+
+priv fn tls_bogo_make_writable_rec(path: str, depth: u64) needs { std.sys.Fs } {
+    if std.os.windows() || depth >= TLS_BOGO_CHMOD_MAX_DEPTH { return }
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return }
+    match st.kind {
+        .Dir => {
+            tls_bogo_add_owner_write(path)
+            let .Ok(entries) = (try std.sys.Fs.list(path)) else { return }
+            for e in entries {
+                tls_bogo_make_writable_rec(std.path.join(path, e.name), depth + 1u64)
+            }
+        },
+        .File => tls_bogo_add_owner_write(path),
+        _ => (),
+    }
+}
+
+priv fn tls_bogo_finish_workdir(move td: std.r#test.TempDir, policy: TlsBogoWorkdirPolicy)
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    if policy is .Keep {
+        let kept = std.r#test.TempDir.keep(move td)
+        std.sys.Stdio.eprintln("tls-bogo: kept workdir ${bdev_escape_diag(kept)}")
+        return
+    }
+    let gopath = std.path.join(std.r#test.TempDir.path(td), "gopath")
+    tls_bogo_make_writable_rec(gopath, 0u64)
+    std.r#test.TempDir.close_quiet(move td)
+}
+
+priv fn tls_bogo_child_env(kind: TlsBogoEnvKind, workdir: str, home_state: TlsBogoHomeState) -> Vec<str>
+    needs { std.sys.Env }
+{
+    let keys: Vec<str> = ["LC_ALL"]
+    let vals: Vec<str> = ["C"]
+    if kind is .Blood {
+        keys.push("BLOOD_STD_STORE")
+        vals.push("0")
+    }
+    if home_state is .Empty {
+        if std.sys.Env.var_bytes("GOCACHE") is .None {
+            keys.push("GOCACHE")
+            vals.push(std.path.join(workdir, "gocache"))
+        }
+        if std.sys.Env.var_bytes("GOPATH") is .None {
+            keys.push("GOPATH")
+            vals.push(std.path.join(workdir, "gopath"))
+        }
+    }
+    let base = env_with_overrides(["CDPATH"], keys.view_of(), vals.view_of())
+    if kind is .Git {
+        return git_isolated_env_from(base.view_of(), .Allow)
+    }
+    base
+}
+
+priv fn tls_bogo_run_watched(
+    argv: [str],
+    cwd: str,
+    env: Vec<str>,
+    move stdout: std.sys.Stream,
+    move stderr: std.sys.Stream,
+    watch: Option<std.sys.SignalWatcher>,
+) -> u64 needs { std.sys.Process, std.sys.Signals } fails { BenchDie } {
+    try { iu_run_watched(argv, cwd, env, move stdout, move stderr, watch)? } catch {
+        BenchDie { code, msg } => {
+            let mapped = if code >= 128u8 { code } else { 1u8 }
+            fail bench_die_code(mapped, msg)
+        },
+    }
+}
+
+priv const TLS_BOGO_STAGE_MEMBERS: [str; 4] = ["std", "pkg/verify", "pkg/tls", "tools/tls-bogo"]
+
+priv fn tls_bogo_stage_member(src: str, dst: str) needs { std.sys.Fs } fails { BenchDie } {
+    try {
+        copy_tree_filtered(src, dst, [".blood", ".git"])?
+        for e in std.sys.Fs.list(dst)? {
+            if !e.name.starts_with(".blood") { continue }
+            let p = std.path.join(dst, e.name)
+            let st = std.sys.Fs.lstat(p)?
+            if st.kind is .Dir { std.sys.Fs.remove_tree(p)? } else { std.sys.Fs.remove(p)? }
+        }
+    } catch {
+        std.sys.IoError { kind, path } =>
+            fail tls_bogo_fail("failed to stage ${bdev_escape_diag(path)}: $kind"),
+    }
+}
+
+priv fn tls_bogo_build_shim(
+    repo_root: str,
+    blood_bin: str,
+    workdir: str,
+    home_state: TlsBogoHomeState,
+    watch: Option<std.sys.SignalWatcher>,
+) -> str needs { TlsBogoRunner } fails { BenchDie } {
+    let stage = std.path.join(workdir, "ws")
+    let quoted: Vec<str> = []
+    for rel in TLS_BOGO_STAGE_MEMBERS {
+        tls_bogo_stage_member(std.path.join(repo_root, rel), std.path.join(stage, rel))?
+        quoted.push("\"$rel\"")
+    }
+    let ws_file = std.path.join(stage, "workspace.blood")
+    let ws_body = "Workspace { members: [${std.text.join(quoted, ", ")}] }\n"
+    try { std.sys.Fs.write_atomic(ws_file, ws_body)? } catch {
+        std.sys.IoError { kind, .. } => fail tls_bogo_fail("failed to write staged workspace.blood: $kind"),
+    }
+    let db = std.path.join(workdir, "db")
+    let shim = std.path.join(workdir, "tls-bogo")
+    tls_bogo_write_stdout("tls-bogo: building shim with ${bdev_escape_diag(blood_bin)}...\n")?
+    let env = tls_bogo_child_env(.Blood, workdir, home_state)
+    let load_rc = tls_bogo_run_watched(
+        [blood_bin.clone(), "load", "--db", db.clone(), "."],
+        stage, env, .Inherit, .Inherit, watch,
+    )?
+    if load_rc != 0u64 { fail tls_bogo_fail("failed to build tls_bogo.main") }
+    let build_rc = tls_bogo_run_watched(
+        [blood_bin.clone(), "build", "--db", db, "--release", "tls_bogo.main", "-o", shim.clone()],
+        stage, env, .Inherit, .Inherit, watch,
+    )?
+    if build_rc != 0u64 { fail tls_bogo_fail("failed to build tls_bogo.main") }
+    shim
+}
+
+/// Extracts a `git archive --format=tar` file with `O_NOFOLLOW`, strict bounds, and no links.
+priv fn tls_bogo_extract_tar(tar_path: str, dst_root: str) needs { std.sys.Fs } fails { BenchDie } {
+    let limits = GitArchiveLimits {
+        max_entries: TLS_BOGO_TAR_MAX_ENTRIES,
+        max_file_bytes: TLS_BOGO_TAR_MAX_FILE_BYTES,
+        max_total_bytes: .Some(TLS_BOGO_TAR_MAX_TOTAL_BYTES),
+    }
+    if unpack_git_archive_tar(tar_path, dst_root, limits, .AllRegular, .Private) is .Err(msg) {
+        fail tls_bogo_fail(bdev_escape_diag(msg))
+    }
+}
+
+priv fn tls_bogo_fetch_and_export(
+    git_bin: str,
+    cache_dir: str,
+    workdir: str,
+    home_state: TlsBogoHomeState,
+    watch: Option<std.sys.SignalWatcher>,
+) -> str needs { TlsBogoRunner } fails { BenchDie } {
+    let bssl_dir = std.path.join(cache_dir, "boringssl")
+    if (try std.sys.Fs.lstat(bssl_dir)) is .Ok(st) && (st.kind is .Symlink) {
+        fail bench_die("cached BoringSSL path must not be a symlink: ${bdev_escape_diag(bssl_dir)}")
+    }
+    let env = tls_bogo_child_env(.Git, workdir, home_state)
+    let sha = TLS_BOGO_BORINGSSL_SHA
+    let repo = TLS_BOGO_BORINGSSL_REPO
+    let commit_ref = "${sha}^{commit}"
+    if !bench_is_dir(std.path.join(bssl_dir, ".git")) {
+        tls_bogo_write_stdout("tls-bogo: cloning BoringSSL ($sha) into ${bdev_escape_diag(bssl_dir)}...\n")?
+        let rc = tls_bogo_run_watched(
+            [git_bin.clone(), "clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--", repo.clone(), bssl_dir.clone()],
+            workdir, env, .Inherit, .Inherit, watch,
+        )?
+        if rc != 0u64 { fail tls_bogo_fail("failed to clone BoringSSL") }
+    }
+    let config_rc = tls_bogo_run_watched(
+        [git_bin.clone(), "-C", bssl_dir.clone(), "config", "--local", "--replace-all", "remote.origin.url", repo.clone()],
+        workdir, env, .Inherit, .Inherit, watch,
+    )?
+    if config_rc != 0u64 { fail tls_bogo_fail("failed to set BoringSSL remote URL") }
+    let has_rc = tls_bogo_run_watched(
+        [git_bin.clone(), "-C", bssl_dir.clone(), "cat-file", "-e", commit_ref.clone()],
+        workdir, env, .Null, .Null, watch,
+    )?
+    if has_rc != 0u64 {
+        let fetch_rc = tls_bogo_run_watched(
+            [git_bin.clone(), "-C", bssl_dir.clone(), "fetch", "--depth", "1", "--", repo.clone(), sha.clone()],
+            workdir, env, .Inherit, .Inherit, watch,
+        )?
+        if fetch_rc != 0u64 { fail tls_bogo_fail("failed to fetch BoringSSL commit $sha") }
+    }
+    let rev_file = std.path.join(workdir, "bssl.rev")
+    let rev_rc = tls_bogo_run_watched(
+        [git_bin.clone(), "-C", bssl_dir.clone(), "rev-parse", "--verify", commit_ref],
+        workdir, env, .File { path: rev_file.clone() }, .Inherit, watch,
+    )?
+    if rev_rc != 0u64 { fail tls_bogo_fail("failed to verify BoringSSL commit $sha") }
+    let verified = tls_bogo_read_utf8_nofollow(rev_file, TLS_BOGO_REV_MAX_BYTES, "rev-parse output")?.trim()
+    std.sys.Fs.remove(rev_file) ?? ()
+    if verified != sha {
+        fail tls_bogo_fail("BoringSSL pin mismatch: got ${bdev_escape_diag(verified)} want $sha")
+    }
+
+    let archive = std.path.join(workdir, "bssl.tar")
+    let export_dir = std.path.join(workdir, "bssl")
+    try { std.sys.Fs.create_dir_mode(export_dir, 0o700u32)? } catch {
+        std.sys.IoError { kind, .. } => fail tls_bogo_fail("failed to create export dir: $kind"),
+    }
+    let arc_rc = tls_bogo_run_watched(
+        [git_bin.clone(), "-C", bssl_dir, "archive", "--format=tar", "-o", archive.clone(), sha.clone(), "--", "go.mod", "go.sum", "ssl/test/runner", "util"],
+        workdir, env, .Inherit, .Inherit, watch,
+    )?
+    if arc_rc != 0u64 { fail tls_bogo_fail("failed to archive BoringSSL at $sha") }
+    let ext = try tls_bogo_extract_tar(archive, export_dir)
+    std.sys.Fs.remove(archive) ?? ()
+    ext?
+    export_dir
+}
+
+priv fn tls_bogo_run_in_workdir(
+    config: TlsBogoConfig,
+    tools: TlsBogoTools,
+    workdir: str,
+    watch: Option<std.sys.SignalWatcher>,
+) needs { TlsBogoRunner } fails { BenchDie } {
+    let cache_dir = match tools.cache_dir {
+        .Some(d) => d.clone(),
+        .None => {
+            let tmp_cache = std.path.join(workdir, "cache")
+            try { std.sys.Fs.create_dir_mode(tmp_cache, 0o700u32)? } catch {
+                std.sys.IoError { kind, .. } => fail tls_bogo_fail("failed to create private temp cache: $kind"),
+            }
+            tmp_cache
+        },
+    }
+    let shim_bin = match tools.shim_bin {
+        .Some(s) => s.clone(),
+        .None => {
+            let blood = tools.blood_bin ?? fail bench_die("BLOOD_BIN is required")
+            tls_bogo_build_shim(tools.repo_root, blood, workdir, config.home_state, watch)?
+        },
+    }
+    let export_dir = tls_bogo_fetch_and_export(tools.git_bin, cache_dir, workdir, config.home_state, watch)?
+    if config.san_patch is .Apply {
+        let certs_go = std.path.join(export_dir, "ssl/test/runner/certs.go")
+        let src = tls_bogo_read_utf8_nofollow(certs_go, TLS_BOGO_CERTS_MAX_BYTES, "certs.go")?
+        let patched = tls_bogo_patch_certs_go(src)?
+        try { std.sys.Fs.write_atomic(certs_go, patched)? } catch {
+            std.sys.IoError { kind, .. } =>
+                fail tls_bogo_fail("failed to write patched certs.go: $kind"),
+        }
+    }
+
+    let results_json = std.path.join(workdir, "results.json")
+    let runner_log = std.path.join(workdir, "runner.log")
+    let argv: Vec<str> = [
+        tools.go_bin.clone(), "test", "-timeout", "10m", ".",
+        "-shim-path", shim_bin,
+        "-shim-config", tools.config_path.clone(),
+        "-allow-unimplemented",
+        "-pipe",
+        "-idle-timeout", config.idle_timeout.clone(),
+        "-json-output", results_json.clone(),
+    ]
+    if config.num_workers is .Some(w) {
+        argv.push("-num-workers")
+        argv.push(w.clone())
+    }
+    if config.test_filter is .Some(t) {
+        argv.push("-test")
+        argv.push(t.clone())
+    }
+    if config.skip_filter is .Some(s) {
+        argv.push("-skip")
+        argv.push(s.clone())
+    }
+    let patch_flag = if config.san_patch is .Apply { "1" } else { "0" }
+    tls_bogo_write_stdout("tls-bogo: running BoGo (${TLS_BOGO_BORINGSSL_SHA}, rfc5280_san_patch=${patch_flag})...\n")?
+    let runner_dir = std.path.join(export_dir, "ssl/test/runner")
+    let go_env = tls_bogo_child_env(.General, workdir, config.home_state)
+    let runner_rc = tls_bogo_run_watched(
+        argv.view_of(), runner_dir, go_env,
+        .File { path: runner_log.clone() }, .MergeStdout, watch,
+    )?
+
+    let log_res = try tls_bogo_read_log_nofollow(runner_log)
+    let results_bytes = match try std.sys.Fs.read_regular_bounded_nofollow(results_json, TLS_BOGO_RESULTS_MAX_BYTES) {
+        .Ok(b) if !b.is_empty() => b,
+        .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            tls_bogo_dump_log(log_res)
+            fail tls_bogo_fail("BoGo runner exited (${runner_rc}) without writing ${bdev_escape_diag(results_json)}")
+        },
+        .Err(std.sys.IoError { kind, .. }) => {
+            tls_bogo_dump_log(log_res)
+            fail tls_bogo_fail("cannot read ${bdev_escape_diag(results_json)}: $kind")
+        },
+    }
+    let results_text = try { results_bytes.to_str()? } catch {
+        std.Malformed { .. } => fail tls_bogo_fail("results.json is not valid UTF-8"),
+    }
+    let config_text = tls_bogo_read_utf8_nofollow(tools.config_path, TLS_BOGO_CONFIG_MAX_BYTES, "config.json")?
+    let report = tls_bogo_classify(config_text, results_text)?
+    let filter_mode: TlsBogoFilterMode =
+        if (config.test_filter is .Some(_)) || (config.skip_filter is .Some(_)) { .Filtered } else { .Unfiltered }
+    tls_bogo_write_stdout(tls_bogo_format_summary(report, filter_mode))?
+    tls_bogo_evaluate(report, config.xfail_policy, config.xpass_policy, runner_rc, log_res)?
+}
+
+priv fn tls_bogo_execute(config: TlsBogoConfig) needs { TlsBogoRunner } fails { BenchDie } {
+    let call_dir = try { std.sys.Fs.resolve(".")? } catch {
+        std.sys.IoError { kind, .. } => fail tls_bogo_fail("failed to resolve working directory: $kind"),
+    }
+    let repo_root = bench_discover_repo(call_dir, config.repo_arg, "tools/tls-bogo/config.json", .Exists)?
+    let config_path = std.path.join(repo_root, "tools/tls-bogo/config.json")
+    match try std.sys.Fs.lstat(config_path) {
+        .Ok(st) if st.kind is .File => (),
+        .Ok(st) if st.kind is .Symlink =>
+            fail tls_bogo_fail("config.json must not be a symlink: ${bdev_escape_diag(config_path)}"),
+        _ => fail tls_bogo_fail("missing ${bdev_escape_diag(config_path)}"),
+    }
+    for rel in TLS_BOGO_STAGE_MEMBERS {
+        let p = std.path.join(repo_root, rel)
+        if !bench_is_dir(p) { fail tls_bogo_fail("missing ${bdev_escape_diag(p)}") }
+    }
+    let git_bin = tls_bogo_resolve_cmd("git", "git", call_dir, .CommandOrPath, 1u8)?
+    let go_bin = tls_bogo_resolve_cmd("go", "go", call_dir, .CommandOrPath, 1u8)?
+    let (blood_bin, shim_bin): (Option<str>, Option<str>) = match config.shim_bin {
+        .Some(s) => (.None, .Some(tls_bogo_resolve_cmd(s, "BOGO_SHIM_BIN", call_dir, .PathOnly, 2u8)?)),
+        .None => (.Some(tls_bogo_resolve_cmd(config.blood_bin, "BLOOD_BIN", call_dir, .CommandOrPath, 2u8)?), .None),
+    }
+    let cache_dir: Option<str> = match config.cache_dir {
+        .Some(d) => .Some(prepare_owned_dir(d, "cache", .ExactPrivate)?),
+        .None => .None,
+    }
+    let watch = iu_open_signals()?
+    defer bench_close_signals(move watch)
+    let td = try { std.r#test.TempDir.with_prefix("tls-bogo-run")? } catch {
+        std.sys.IoError { kind, .. } => fail tls_bogo_fail("failed to create workdir: $kind"),
+    }
+    let workdir = std.r#test.TempDir.path(td)
+    let policy = config.workdir_policy
+    defer tls_bogo_finish_workdir(move td, policy)
+    let tools = TlsBogoTools { repo_root, config_path, git_bin, go_bin, blood_bin, shim_bin, cache_dir }
+    tls_bogo_run_in_workdir(config, tools, workdir, watch)?
+}
+
+priv fn tls_bogo_raw(raw: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    let parsed = try { tls_bogo_parse_args_bytes(raw)? } catch {
+        BenchDie { code, msg } => {
+            if !msg.is_empty() { std.sys.Stdio.eprintln("tls-bogo: $msg") }
+            return code
+        },
+    }
+    let config = match parsed {
+        .Help { text } => {
+            let out = if text.ends_with("\n") { text } else { "${text}\n" }
+            return write_stdout_or_err(out, 0u8)
+        },
+        .Run { config } => config,
+    }
+    provide { std.sys.Signals.Live } {
+        try {
+            tls_bogo_execute(config)?
+            0u8
+        } catch {
+            BenchDie { code, msg } => {
+                if !msg.is_empty() { std.sys.Stdio.eprintln("tls-bogo: $msg") }
+                code
+            },
+        }
+    }
+}
+
+priv fn tls_bogo_words(words: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    tls_bogo_raw(bench_words_to_bytes(words).view_of())
+}

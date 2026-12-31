@@ -135,7 +135,7 @@ pub fn op_alloc_kind(m: BirModule, mut memo: EmitMemo, f: BirFunction, clean: Ve
         }
         BirOp.BufTruncate { place, .. } => {
             if place_crosses_buf_in(m.types.view_of(), f, place) { return AllocKind.Maybe }
-            let ty = place_type(f, place)
+            let ty = place_ty(f, place)
             if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Buf { elem } {
                 return if !owns_buf_or_unknown(m, elem, mut memo.abi) { AllocKind.Never } else { AllocKind.Maybe }
             }
@@ -193,13 +193,57 @@ pub fn effective_unit_steps(unit_name: str, steps: StepCount) -> StepCount {
     if !(steps is StepCount.Off) && unit_name_is_step_uncounted(unit_name) { StepCount.Off } else { steps }
 }
 
+/// Whether `mode` can unwind through `@__blood_export_unwind` and therefore maintains
+/// `TLS_STEPS_RESERVE` and `TLS_CONTRACT_STEPS` in `RtTls`.
+priv fn tracks_step_reserve(mode: RtMode) -> bool {
+    mode is .Library | .HostExport | .Shared
+}
+
+/// Emits `%__rt_tls_p` once in a function's entry block and registers the `RtTls` declaration.
+priv fn emit_rt_tls_base(mut out: str, mut fe: FnEmitter) {
+    let rc = rt_singleton(.Tls)
+    fe.traps.sites.push(rt_cell_row(fe.rt_mode, fe.target, .Tls))
+    let tls_call = rt_tls_addr_call(fe.rt_mode, fe.target, rc.sym)
+    inst_ir1(mut out, fe, "  %__rt_tls_p = ~0", tls_call)
+}
+
+/// Emits a pointer `dst` to the `RtTls` word at byte offset `off` from entry-block `%__rt_tls_p`.
+priv fn emit_rt_tls_word_ptr(mut out: str, fe: FnEmitter, dst: str, off: u64) {
+    let idx_ty = if target_ptr_width(fe.target) is .B32 { "i32" } else { "i64" }
+    inst_ir3(
+        mut out, fe,
+        "  ~0 = getelementptr inbounds i8, ptr %__rt_tls_p, ~1 ~2",
+        dst, idx_ty, "${off}",
+    )
+}
+
 pub fn step_entry(mut out: str, mut fe: FnEmitter, steps: StepCount, ops: Vec<BirOp>) {
+    let track = tracks_step_reserve(fe.rt_mode)
+    let has_contract = false
+    fe.saves_contract = false
     if !(steps is StepCount.Off) {
         if fe.monotonic_contracts {
             fe.traps.sites.push(c_decl("__blood_step_n", "declare hidden fastcc void @__blood_step_n(i64) nounwind"))
         } else {
-            for i in 0..ops.len() { if ops[i] is BirOp.ContractBegin { inst_push(mut out, fe, "  %__contract_sl = alloca i64, align 8"); break () } }
+            for i in 0..ops.len() {
+                if ops[i] is BirOp.ContractBegin {
+                    has_contract = true
+                    fe.saves_contract = true
+                    inst_push(mut out, fe, "  %__contract_sl = alloca i64, align 8")
+                    inst_push(mut out, fe, "  %__contract_on = alloca i1, align 1")
+                    if track {
+                        inst_push(mut out, fe, "  %__contract_cs = alloca i64, align 8")
+                    }
+                    inst_push(mut out, fe, "  store i1 false, ptr %__contract_on, align 1")
+                    break
+                }
+            }
         }
+    }
+    let is_own = steps is StepCount.Own
+    if track && (is_own || has_contract) {
+        emit_rt_tls_base(mut out, mut fe)
+        emit_rt_tls_word_ptr(mut out, fe, "%__cs_p", std.rt.TLS_CONTRACT_STEPS)
     }
     match steps {
         StepCount.Own { limit } => {
@@ -208,6 +252,24 @@ pub fn step_entry(mut out: str, mut fe: FnEmitter, steps: StepCount, ops: Vec<Bi
             inst_ir1(mut out, fe, "  %__entry_sl = call i64 @llvm.umin.i64(i64 %__saved_sl, i64 ~0)", "${limit.to_i64()}")
             let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
             push_ir_store(mut out, fe, "i64", "%__entry_sl", l2, 8)
+            if track {
+                emit_rt_tls_word_ptr(mut out, fe, "%__sr_p", std.rt.TLS_STEPS_RESERVE)
+                inst_push(mut out, fe, "  %__saved_sr = load i64, ptr %__sr_p, align 8")
+                inst_push(mut out, fe, "  %__cur_cs = load i64, ptr %__cs_p, align 8")
+                inst_push(mut out, fe, "  %__in_cs = icmp ne i64 %__cur_cs, 0")
+                inst_push(mut out, fe, "  %__raw_delta_sr = sub i64 %__saved_sl, %__entry_sl")
+                inst_push(
+                    mut out, fe,
+                    "  %__delta_sr = select i1 %__in_cs, i64 0, i64 %__raw_delta_sr",
+                )
+                inst_push(mut out, fe, "  %__sum_sr = add i64 %__saved_sr, %__delta_sr")
+                inst_push(mut out, fe, "  %__ov_sr = icmp ult i64 %__sum_sr, %__saved_sr")
+                inst_push(
+                    mut out, fe,
+                    "  %__next_sr = select i1 %__ov_sr, i64 -1, i64 %__sum_sr",
+                )
+                inst_push(mut out, fe, "  store i64 %__next_sr, ptr %__sr_p, align 8")
+            }
         }
         _ => ()
     }
@@ -253,11 +315,27 @@ pub fn step_charge(mut out: str, mut fe: FnEmitter, origin: Option<u32>) {
     step_charge_n(mut out, mut fe, 1u64, origin)
 }
 
+/// Restores `STEPS_LEFT_GLOBAL` (and `TLS_CONTRACT_STEPS` in tracked modes) from the entry-block
+/// contract save slots and clears `%__contract_on`.
+priv fn emit_contract_restore(mut out: str, mut fe: FnEmitter, nid: str) {
+    inst_ir1(mut out, fe, "  %ce_~0 = load i64, ptr %__contract_sl, align 8", nid)
+    let l = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
+    inst_ir2(mut out, fe, "  store i64 %ce_~0, ptr ~1, align 8", nid, l)
+    if tracks_step_reserve(fe.rt_mode) {
+        inst_ir1(mut out, fe, "  %ce_cs_~0 = load i64, ptr %__contract_cs, align 8", nid)
+        inst_ir1(mut out, fe, "  store i64 %ce_cs_~0, ptr %__cs_p, align 8", nid)
+    }
+    inst_push(mut out, fe, "  store i1 false, ptr %__contract_on, align 1")
+}
+
 /// One step per instruction. An ordinary build suspends the countdown across a contract
-/// (`ContractBegin` saves it and stores `-1`, `ContractEnd` restores it). A comptime library
-/// (`fe.monotonic_contracts`) charges the markers a step like any other, as the VM's `eval_inst`
-/// does, so a contract body that returns before its `ContractEnd` never hands its caller an
-/// unlimited countdown.
+/// (`ContractBegin` saves it, stores `-1`, and sets `%__contract_on`; `ContractEnd` and
+/// [[step_restore]] restore it and clear `%__contract_on`, so an early return or interrupt before
+/// `ContractEnd` never leaves `STEPS_LEFT_GLOBAL` suspended or `TLS_CONTRACT_STEPS` armed). A
+/// comptime library (`fe.monotonic_contracts`) charges the markers a step like any other, as the
+/// VM's `eval_inst` does, so contract bodies stay strictly bounded. `ContractBegin`/`ContractEnd`
+/// pairs must not nest within a single function activation (separate callees, sequential pairs,
+/// and balanced loop iterations are supported; no production lowering emits them today).
 pub fn step_inst(mut out: str, mut fe: FnEmitter, op: BirOp, origin: Option<u32>) {
     if !(fe.steps is StepCount.Off) {
         match op {
@@ -267,15 +345,27 @@ pub fn step_inst(mut out: str, mut fe: FnEmitter, op: BirOp, origin: Option<u32>
                 let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
                 inst_ir2(mut out, fe, "  %cb_~0 = load i64, ptr ~1, align 8", nid, l1)
                 inst_ir1(mut out, fe, "  store i64 %cb_~0, ptr %__contract_sl, align 8", nid)
+                if tracks_step_reserve(fe.rt_mode) {
+                    inst_ir1(mut out, fe, "  %cb_cs_~0 = load i64, ptr %__cs_p, align 8", nid)
+                    inst_ir1(
+                        mut out, fe, "  store i64 %cb_cs_~0, ptr %__contract_cs, align 8", nid,
+                    )
+                    inst_ir1(mut out, fe, "  %cb_arm_~0 = icmp ne i64 %cb_cs_~0, 0", nid)
+                    inst_ir1(mut out, fe, "  %cb_enc_~0 = xor i64 %cb_~0, -1", nid)
+                    inst_ir1(
+                        mut out, fe,
+                        "  %cb_ncs_~0 = select i1 %cb_arm_~0, i64 %cb_cs_~0, i64 %cb_enc_~0",
+                        nid,
+                    )
+                    inst_ir1(mut out, fe, "  store i64 %cb_ncs_~0, ptr %__cs_p, align 8", nid)
+                }
                 let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
                 push_ir_store(mut out, fe, "i64", "-1", l2, 8)
+                inst_push(mut out, fe, "  store i1 true, ptr %__contract_on, align 1")
             }
             BirOp.ContractEnd if !fe.monotonic_contracts => {
                 let n = fresh_tmp(mut fe)
-                let nid = ir_id("", n)
-                inst_ir1(mut out, fe, "  %ce_~0 = load i64, ptr %__contract_sl, align 8", nid)
-                let l = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-                inst_ir2(mut out, fe, "  store i64 %ce_~0, ptr ~1, align 8", nid, l)
+                emit_contract_restore(mut out, mut fe, ir_id("", n))
             }
             BirOp.UnwindBegin { dst: _ } | BirOp.UnwindEnd { prev: _ } | BirOp.InterruptTake { dst: _ } => ()
             _ => step_charge(mut out, mut fe, origin)
@@ -284,6 +374,16 @@ pub fn step_inst(mut out: str, mut fe: FnEmitter, op: BirOp, origin: Option<u32>
 }
 
 pub fn step_restore(mut out: str, mut fe: FnEmitter) {
+    if fe.saves_contract {
+        let cn = fresh_tmp(mut fe)
+        let cnid = ir_id("", cn)
+        inst_ir1(mut out, fe, "  %sr_co_~0 = load i1, ptr %__contract_on, align 1", cnid)
+        inst_ir1(mut out, fe, "  br i1 %sr_co_~0, label %sr_cr_~0, label %sr_cd_~0", cnid)
+        out.push("sr_cr_$cn:\n")
+        emit_contract_restore(mut out, mut fe, cnid)
+        inst_ir1(mut out, fe, "  br label %sr_cd_~0", cnid)
+        out.push("sr_cd_$cn:\n")
+    }
     if fe.steps is StepCount.Own {
         let n = fresh_tmp(mut fe)
         let nid = ir_id("", n)
@@ -293,5 +393,8 @@ pub fn step_restore(mut out: str, mut fe: FnEmitter) {
         inst_ir1(mut out, fe, "  %sr2_~0 = sub i64 %__saved_sl, %sr1_~0", nid)
         let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
         inst_ir2(mut out, fe, "  store i64 %sr2_~0, ptr ~1, align 8", nid, l2)
+        if tracks_step_reserve(fe.rt_mode) {
+            inst_push(mut out, fe, "  store i64 %__saved_sr, ptr %__sr_p, align 8")
+        }
     }
 }

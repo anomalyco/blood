@@ -26,9 +26,19 @@ pub struct ExpandCfgBody {
 }
 
 /// The expanded graph, its environment, and the slot rows expansion appended to that environment.
-pub struct ExpandedCfg { cfg: Cfg, env: blood.Sigs, closing: Vec<u32> }
+pub struct ExpandedCfg {
+    cfg: Cfg
+    env: blood.Sigs
+    closing: Vec<u32>
+    /// Committed `(ExpandCfgBody.def, op_graph)` pairs actually spliced into `cfg` (empty when
+    /// expansion only stripped unexpanded inline-block metadata).
+    spliced_targets: Vec<(blood.Hash, Option<u32>)> = []
+}
 
 priv const X_SPLICE_CAP: u64 = 256
+/// Maximum active re-entrant `x_splice` frames, bounding host stack growth when
+/// `x_splice_capture_facts` expands capturing block literals mid-splice.
+priv const X_SPLICE_DEPTH_CAP: u64 = 64
 
 /// What a callee local becomes at its splice: a fresh local, a caller place (a `mut`
 /// argument or a view of inline atomic storage), or a block literal.
@@ -52,12 +62,18 @@ priv struct XOut {
     /// without being affected by spliced callees.
     priv storable_params: Vec<bool> = []
     priv spliced: Vec<blood.Hash> = []
+    priv spliced_targets: Vec<(blood.Hash, Option<u32>)> = []
+    /// Active `x_splice` calls whose `spliced` entry is not yet pushed (post-order).
+    priv in_flight: u64 = 0
     /// Block literal bodies a spliced call keeps for its capture rows (`Cfg.capture_facts`), one
     /// per literal: snapshots, not closures any op makes.
     priv capture_facts: Vec<CfgClosure> = []
     /// True once splicing adds or upgrades a capture on a closure (or splices an inline block
     /// containing a `Callee.Local` call), so `x_propagate_closure_caps` closes enclosing closures.
     priv added_closure_cap: bool = false
+    /// Per-closure bit recording whether `x_expand_closure` has already expanded `closures[i]`, so
+    /// splice-added block literals expanded before `x_capture_facts` are not expanded twice.
+    priv expanded: Vec<bool> = []
 }
 
 /// One graph being expanded, open (its blocks and use sites beside it until finished): the ops a
@@ -104,10 +120,13 @@ priv struct XMap {
     priv alias_targets: Vec<Option<XAlias>> = []
     priv types: Vec<blood.TyId> = []
     priv evidence: Vec<blood.EvidenceId> = []
-    priv ev_state: Vec<Vec<PlaceId>> = []
-    /// Caller root local for each unprojected `ev_state` place (`None` when projected), so a
-    /// callee closure copied in `x_copy_body` can materialize and capture inherited layer state.
-    priv ev_state_locals: Vec<Vec<Option<blood.LocalId>>> = []
+    /// `x.evidence.len()` before `x_splice` appended this callee's own `Evidence.Impl` rows.
+    priv caller_ev_len: u64 = 0
+    /// Inherited `(start, len)` into `ev_state_pool` keyed by caller `x.evidence` index.
+    priv ev_state_at: Map<u64, (u64, u64)> = Map.new()
+    /// Inherited `(place, root_local)` entries (`None` when projected), so a callee closure copied
+    /// in `x_copy_body` can materialize and capture inherited layer state.
+    priv ev_state_pool: Vec<(PlaceId, Option<blood.LocalId>)> = []
     priv origin: XMapOrigin = XMapOrigin.BlockLiteral
     priv table: blood.Column<blood.ClosureId, CfgClosure> = blood.Column.new<blood.ClosureId, CfgClosure>()
     /// Caller closure literals bound to callee `XLocal.Block` formals `(callee_local, closure_id)`.
@@ -239,13 +258,14 @@ pub fn expand_cfg(caller: Cfg, env: blood.Sigs, own_def: blood.Hash, kind: blood
         g.types = cl.body.types.clone()
         blood.put(mut g.closures, blood.Ordinal.of<blood.ClosureId>(i), move cl) ?? fail x_bad()
     }
+    peel_op_self_views(mut g, x.env)
     lower_array_eq_calls(mut g, x.env)
     x_settle(mut g, x.env)
     try { g.prune_closures()? } catch { blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site } }
     g.header.hash = x_fold(caller.header.hash, x.spliced)
     try { g.validate()? } catch { blood.Unsupported { feature, site } => fail ExpandCfgStop.Gap { feature, site } }
     let closing = [x.env.slot[i] for i: u64 in env.slot.len()..x.env.slot.len()]
-    Option.Some { value: ExpandedCfg { cfg: g, env: x.env, closing } }
+    Option.Some { value: ExpandedCfg { cfg: g, env: x.env, closing, spliced_targets: x.spliced_targets } }
 }
 
 priv fn x_has_closure(g: Cfg) -> bool {
@@ -264,14 +284,23 @@ priv fn x_settle(mut g: Cfg, env: blood.Sigs) {
 
 /// Which closures the expanded graph still makes, as prune_closures keeps them: each an Op.Closure
 /// of `top` that no splice killed, then each such closure's body's own. A closure a splice added
-/// (index `first` on) is expanded when it is reached, outer first, so a block literal a splice took
-/// is never expanded: nested splices cost one expansion per live closure, not one per copy.
+/// (index `first` on) is expanded when reached, outer first, so a capture-free block literal a
+/// splice took is never expanded; capturing ones are expanded once before `x_capture_facts`.
 priv fn x_expand_made(mut x: XOut, top: XG, first: u64, own_def: blood.Hash) -> Vec<bool> fails { ExpandCfgStop } {
     let made: Vec<bool> = []
     let work: Vec<blood.ClosureId> = []
     for i: u64 in 0..top.g.ops.rows.len() {
-        if !top.dead.contains(blood.Ordinal.of(i)) && top.g.ops.rows[i] is Op.Closure { closure } { work.push(closure) }
+        if !top.dead.contains(blood.Ordinal.of(i))
+            && top.g.ops.rows[i].closure_id() is .Some(closure) { work.push(closure) }
     }
+    x_expand_reachable(mut x, move work, first, own_def, mut made)?
+    made
+}
+
+/// Indexed worklist expanding every closure at `>= first` reachable from `work` (at most once via
+/// `x.expanded`), marking visited closures in `made`. Shared by `x_expand_made` and
+/// `x_splice_capture_facts` (so snapshots see post-expansion ops and `x_bind` rewrites).
+priv fn x_expand_reachable(mut x: XOut, move work: Vec<blood.ClosureId>, first: u64, own_def: blood.Hash, mut made: Vec<bool>) fails { ExpandCfgStop } {
     while work.len() != 0 {
         let c = work.pop() ?? break
         let ci = blood.Ordinal.index(c)
@@ -279,13 +308,17 @@ priv fn x_expand_made(mut x: XOut, top: XG, first: u64, own_def: blood.Hash) -> 
         if ci >= made.len() || made[ci] { continue }
         made[ci] = true
         if ci >= first { x_expand_closure(mut x, ci, own_def)? }
-        for op in x.closures.rows[ci].body.ops.rows { if op is Op.Closure { closure } { work.push(closure) } }
+        for op in x.closures.rows[ci].body.ops.rows {
+            if op.closure_id() is .Some(closure) { work.push(closure) }
+        }
     }
     compiler.grow_to(mut made, x.closures.rows.len(), false)
-    made
 }
 
 priv fn x_expand_closure(mut x: XOut, i: u64, own_def: blood.Hash) fails { ExpandCfgStop } {
+    compiler.grow_to(mut x.expanded, x.closures.rows.len(), false)
+    if i >= x.expanded.len() || x.expanded[i] { return }
+    x.expanded[i] = true
     if !x_has_closure(x.closures.rows[i].body) { return }
     let d = XG.of(x.closures.rows[i].body)
     x_expand_graph(mut x, mut d, own_def)?
@@ -297,7 +330,7 @@ priv fn x_expand_closure(mut x: XOut, i: u64, own_def: blood.Hash) fails { Expan
 
 priv fn x_fold(own: blood.Hash, spliced: Vec<blood.Hash>) -> blood.Hash {
     let bytes: buf<u8> = std.buf.new<u8>()
-    std.buf.push_str(mut bytes, "b2.block.expand.cfg.v8")
+    std.buf.push_str(mut bytes, "b2.block.expand.cfg.v11")
     bind.Pack.pack(own, mut bytes)
     for h in spliced { bind.Pack.pack(h, mut bytes) }
     blood.hash_from_bytes(std.hash.blake3(bytes.view_of()))
@@ -305,7 +338,7 @@ priv fn x_fold(own: blood.Hash, spliced: Vec<blood.Hash>) -> blood.Hash {
 
 priv fn x_arg_fold(h: blood.Hash, targs: Vec<blood.TyId>, evs: Vec<blood.EvidenceId>) -> blood.Hash {
     let bytes: buf<u8> = std.buf.new<u8>()
-    std.buf.push_str(mut bytes, "b2.block.inst.cfg.v8")
+    std.buf.push_str(mut bytes, "b2.block.inst.cfg.v11")
     bind.Pack.pack(h, mut bytes)
     for a in targs { bind.Pack.pack(blood.Ordinal.index(a).to_u32(), mut bytes) }
     for e in evs { bind.Pack.pack(blood.Ordinal.index(e).to_u32(), mut bytes) }
@@ -550,10 +583,11 @@ priv struct XReadyCall {
     priv method: Option<MethodTarget>
     priv body: ExpandCfgBody
     priv cfg: Cfg
+    priv op_graph: Option<u32>
 }
 
 priv fn x_splice_ready(mut x: XOut, mut d: XG, args: Vec<Arg>, move rc: XReadyCall) -> Option<BlockId> fails { ExpandCfgStop } {
-    let XReadyCall { bi, k, remaining, own_def, id, oi, callee, type_args, evidence, site, method, body, cfg } = move rc
+    let XReadyCall { bi, k, remaining, own_def, id, oi, callee, type_args, evidence, site, method, body, cfg, op_graph } = move rc
     let resolved: Option<(u16, Vec<blood.TyId>, Vec<blood.EvidenceId>)> = match callee {
         blood.Callee.Slot { slot } => Option.Some { value: (slot, type_args.clone(), evidence.clone()) }
         blood.Callee.Op { .. } => {
@@ -581,8 +615,11 @@ priv fn x_splice_ready(mut x: XOut, mut d: XG, args: Vec<Arg>, move rc: XReadyCa
         let layout = evidence_layout(x.env, x.evidence, evidence[0], 0) ?? fail x_bad()
         layout.caps
     } else { 0u32 }
-    let sc = SpliceCall { at, targs: move targs, evs: move evs, forwarded_caps: caps, site_evidence: move evidence }
-    .Some(x_splice(mut x, mut d, bi, k, remaining, body, cfg, move sc)?)
+    let body_def = body.def
+    let sc = SpliceCall { at, targs: move targs, evs: move evs, forwarded_caps: caps, site_evidence: move evidence, own_def }
+    let cont = x_splice(mut x, mut d, bi, k, remaining, body, cfg, move sc)?
+    x.spliced_targets.push((body_def, op_graph))
+    .Some(cont)
 }
 
 priv fn x_try_call(mut x: XOut, mut d: XG, bi: u64, k: u64, remaining: u64, own_def: blood.Hash) -> Option<BlockId> fails { ExpandCfgStop } {
@@ -614,14 +651,14 @@ priv fn x_try_call(mut x: XOut, mut d: XG, bi: u64, k: u64, remaining: u64, own_
     let has_slot_adapter = x_has_slot_adapter_arg(x, d, args)
     let splice_needs: Option<ExpandCfgStop> = Option.None
     match move status {
-        XExpandable.Ready { body, cfg } if has_slot_adapter => {
+        XExpandable.Ready { body, cfg, op_graph } if has_slot_adapter => {
             // Calls carrying a publish_local slot adapter can stay lifted when splicing hits a
             // recoverable ExpandCfgStop.Needs refusal (for example a callee-local closure
             // capturing an aliased mut parameter). Clone before splicing so
             // x and d stay untouched on fallback; always propagate ExpandCfgStop.Gap unchanged.
             let x_try = x.clone()
             let d_try = d.clone()
-            let rc = XReadyCall { bi, k, remaining, own_def, id, oi, callee, type_args, evidence, site, method, body, cfg }
+            let rc = XReadyCall { bi, k, remaining, own_def, id, oi, callee, type_args, evidence, site, method, body, cfg, op_graph }
             let res: Option<BlockId> = try {
                 x_splice_ready(mut x_try, mut d_try, args, move rc)?
             } catch {
@@ -637,8 +674,8 @@ priv fn x_try_call(mut x: XOut, mut d: XG, bi: u64, k: u64, remaining: u64, own_
                 return res
             }
         }
-        XExpandable.Ready { body, cfg } => {
-            let rc = XReadyCall { bi, k, remaining, own_def, id, oi, callee, type_args, evidence, site, method, body, cfg }
+        XExpandable.Ready { body, cfg, op_graph } => {
+            let rc = XReadyCall { bi, k, remaining, own_def, id, oi, callee, type_args, evidence, site, method, body, cfg, op_graph }
             if x_splice_ready(mut x, mut d, args, move rc)? is .Some(cont) { return .Some(cont) }
         }
         XExpandable.CallbackCeiling => { kept = XKept.CallbackCeiling }

@@ -1,0 +1,158 @@
+/// Bounded, wakeable input queue for driving `Runner.next_from` from a caller-spawned stdin reader.
+namespace mcp.stdio
+
+/// One item delivered to `Runner.next_from` through an `Inbox`.
+@derive(Eq, Show)
+pub enum Input {
+    Chunk { bytes: Vec<u8> }
+    Eof
+    Error { error: Error }
+    Wake
+}
+
+/// Outcome of one `Runner.next_from` step.
+pub enum Step {
+    Event { event: mcp.Event }
+    Woken
+    /// The calling task scope was cancelled while the inbox stayed open (distinct from inbound MCP
+    /// `Step.Event(.Cancelled { .. })`). Leaves `stop_reason()` as `.Running` and buffered/partial
+    /// input intact; exit the loop instead of retrying inside the cancelled scope.
+    Cancelled
+    Stopped { reason: StopReason }
+}
+
+priv struct InboxState {
+    priv channel: std.sync.Channel<Input>
+    priv wake_flag: std.sync.Atomic<u32>
+}
+
+/// Bounded queue of `Input` items paired with a coalesced atomic wake flag.
+///
+/// `Waker.wake` and `Inbox.wake` latch the flag before a non-blocking `Input.Wake` push, and
+/// `Runner.next_from` checks it before draining buffered or queued input so a full queue cannot
+/// drop or starve a wake. `Waker` handles do not count as channel `Sink` senders, so releasing a
+/// `Waker` never closes the inbox and holding a live `Waker` never suppresses EOF when the last
+/// `Sink` is released. Call `Inbox.release` when done.
+pub linear struct Inbox {
+    priv state: std.sync.Shared<InboxState>
+}
+
+/// Shareable handle that wakes a `Runner.next_from` call waiting on its `Inbox`.
+///
+/// Multiple wakes before `Runner.next_from` observes them coalesce. Non-discardable and move-only;
+/// call `Waker.release` on every handle when done.
+pub struct Waker {
+    priv state: std.sync.Shared<InboxState>
+}
+
+/// Creates a bounded `Inbox` holding at most `capacity` items (default 8; 0 fails `InvalidConfig`).
+pub fn Inbox.new(capacity: u64 = 8) -> Inbox fails { Error } {
+    if capacity == 0 {
+        fail Error { kind: .InvalidConfig, message: "inbox capacity must be greater than 0" }
+    }
+    let state = InboxState {
+        channel: std.sync.Channel.new<Input>(capacity),
+        wake_flag: std.sync.Atomic.new<u32>(0u32),
+    }
+    Inbox { state: std.sync.Shared.new<InboxState>(move state) }
+}
+
+/// Mints a producer handle for `pump_stdin` or a custom reader thread; caller must release it.
+pub fn Inbox.sink(inbox: Inbox) -> std.sync.Sink<Input> {
+    inbox.state.with { s => s.channel.sink() }
+}
+
+/// Mints a `Waker` that can be shared or moved to another thread to interrupt `Runner.next_from`.
+pub fn Inbox.waker(inbox: Inbox) -> Waker { Waker { state: inbox.state.share() } }
+
+/// Latches a coalesced wake on `inbox` without blocking, even when the queue is full.
+pub fn Inbox.wake(inbox: Inbox) { wake_state(inbox.state) }
+
+/// Closes the channel so blocked producers unblock; queued items stay readable, then act as EOF.
+pub fn Inbox.close(inbox: Inbox) { inbox.state.with { s => s.channel.close() } }
+
+/// Closes and drains `inbox`, then releases its shared-state reference.
+pub fn Inbox.release(move inbox: Inbox) {
+    let Inbox { state } = move inbox
+    state.with { s =>
+        s.channel.close()
+        let dropped: Vec<Input> = []
+        let _ = s.channel.drain(mut dropped)
+    }
+    release_state(move state)
+}
+
+/// Mints another `Waker` targeting the same `Inbox`.
+pub fn Waker.share(w: Waker) -> Waker { Waker { state: w.state.share() } }
+
+/// Latches a coalesced wake on the target `Inbox` without blocking, even when the queue is full.
+pub fn Waker.wake(w: Waker) { wake_state(w.state) }
+
+/// Releases this `Waker` handle.
+pub fn Waker.release(move w: Waker) {
+    let Waker { state } = move w
+    release_state(move state)
+}
+
+/// Reads chunks from `std.sys.Stdio` into `sink` until EOF, a read error, or a closed inbox.
+///
+/// Run on a caller-spawned thread while the main loop calls `Runner.next_from` (keeps `mcp.stdio`
+/// at `caps: [.Stdio]`). Sends `Input.Error` and returns on `read_chunk_bytes == 0` or a read
+/// error, and `Input.Eof` on EOF. Does not release `sink`.
+///
+/// **Shutdown caveat:** `std.sys.Stdio.read_in_max` blocks and retries `EINTR`, and
+/// `std.sys.Thread` has no `detach`, so joining a reader thread waits for stdin EOF if the client
+/// keeps stdin open (`Inbox.close` only unblocks a full-queue send).
+pub fn pump_stdin(sink: std.sync.Sink<Input>, config: Config = Config {}) needs { std.sys.Stdio } {
+    if config.read_chunk_bytes == 0 {
+        let _ = sink.send(.Error { error: zero_chunk_error() })
+        return
+    }
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut buf, config.read_chunk_bytes) catch {
+            std.sys.IoError { kind, path } => {
+                let _ = sink.send(.Error { error: io_error(path, kind) })
+                return
+            }
+        }
+        if n == 0 { let _ = sink.send(.Eof); return }
+        if sink.send(.Chunk { bytes: buf.into_vec() }) is .Err(_) { return }
+    }
+}
+
+priv fn wake_state(state: std.sync.Shared<InboxState>) {
+    state.with { s =>
+        if s.wake_flag.swap(1u32, std.sync.Ordering.SeqCst) == 0u32 {
+            let _ = s.channel.try_send(.Wake)
+        }
+    }
+}
+
+priv fn take_wake(inbox: Inbox) -> bool {
+    inbox.state.with { s => s.wake_flag.swap(0u32, std.sync.Ordering.SeqCst) != 0u32 }
+}
+
+priv enum RecvOutcome {
+    Item { item: Input }
+    Closed
+    Cancelled
+}
+
+priv fn recv_inbox(inbox: Inbox) -> RecvOutcome {
+    let first = inbox.state.with { s => try s.channel.recv() }
+    if move first is .Ok(item) { return .Item { item } }
+    let retry = inbox.state.with { s => s.channel.try_recv() }
+    match move retry {
+        .Ok(item) => .Item { item },
+        .Err(err) => if err is .Closed { .Closed } else { .Cancelled },
+    }
+}
+
+priv fn release_state(move state: std.sync.Shared<InboxState>) {
+    std.sync.Shared.release_with(move state) { move s =>
+        let InboxState { channel, wake_flag } = move s
+        std.sync.Channel.release<Input>(move channel)
+        let _ = std.sync.Atomic.into_inner<u32>(move wake_flag)
+    }
+}

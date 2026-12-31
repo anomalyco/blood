@@ -35,11 +35,11 @@ Check before adding a helper; query live symbols via `blood map` / `blood show`.
 | Lex, parse | `compiler/syntax/` | `parse`, `parse_lex`, `string_frame`, `declared_binding` |
 | Resolve, privacy | `compiler/resolve/resolve.blood`, `compiler/resolve/privacy.blood` | `RefSite`, `Session`, `resolve_session_item`, `privacy_at_home` |
 | Type check, sealing | `compiler/check/stage.blood`, `compiler/check/seal.blood`, `compiler/check/call/dot.blood` | `check_subject_with_sig`, `SealPatch`, `dot_build_entries` |
-| Ownership, liveness | `compiler/own/` | `LiveResult`, `FlowResult`, `plan_cfg`, `solve_scc_sigs_with` |
+| Ownership, liveness | `compiler/own/` | `LiveResult`, `FlowResult`, `plan_cfg_with_memo`, `solve_scc_sigs_with` |
 | Layout, ABI | `compiler/codegen/layout.blood`, `compiler/codegen/abi.blood`, `compiler/codegen/cabi.blood` | `type_layout`, `struct_plan`, `param_abi`, `return_abi` |
 | Tracked queries, cache keys | `pkg/core/query.blood`, `pkg/core/cache.blood`, `compiler/query/` | `Stage<R>`, `Reads`, `CacheKey`, `cache_key` |
 | Digests, cache format | `pkg/core/identity.blood`, `compiler/ir/hash.blood`, `std/hash.blood` | `blood_core.digest`, `ContentDigest`, `CACHE_FORMAT`, `blood.Hash` |
-| Store, WAL, envelopes, packs | `compiler/store_v2/wal.blood`, `compiler/store_v2/backing/pin.blood` | `envelope`, `open_envelope`, `detach_shared_pack_at`, `verify_and_sync_private_copy` |
+| Store, WAL, envelopes, packs | `compiler/store_v2/wal.blood`, `compiler/store_v2/backing/pin.blood` | `envelope`, `open_envelope`, `detach_shared_pack_at` |
 | Cache roots, access, pruning | `compiler/host/cache_paths.blood`, `compiler/drive_core/paths.blood`, `compiler/drive/cache/` | `CacheEnv`, `CacheAccess`, `cache_override_dir`, `WorkspaceStore`, `is_cache_dir_usable` |
 | Private dirs, POSIX masks | `compiler/dev/worker.blood`, `compiler/drive_core/paths.blood` | `GROUP_OTHER_WRITE_MASK`, `verify_private_dir`, `private_worker_dir_path` |
 | Stage IDs, object cache | `compiler/drive_core/identity/stage_identity.blood`, `compiler/emit/cc/objcache.blood` | `StageIds`, `ObjCacheSelection`, `emit_host_obj_cache_select` |

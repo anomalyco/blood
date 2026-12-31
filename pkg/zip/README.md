@@ -24,8 +24,10 @@ let wire = zip.Archive.to_bytes(out)
   ambiguous classic fallback behind a `PK\x06\x07` signature against an earlier empty EOCD, which
   verifies only the covering entry payload(s) within the caller's `opts` budgets.
 - `Archive.bytes(archive, path, opts)` and `Archive.bytes_at(archive, index, opts)` return
-  verified uncompressed bytes (length and CRC-32 checked). Names are matched exactly; case fold
-  and slash normalization are caller policy.
+  verified uncompressed bytes (length and CRC-32 checked). Names are stored, returned, and matched
+  verbatim; `Options.validate_paths` (default `true`) rejects unsafe paths and Unix symlinks on
+  read, while case fold and slash normalization remain caller policy (see
+  [Supported and refused forms](#supported-and-refused-forms)).
 - `Archive.entries(archive)` returns borrowed entry metadata in central-directory order, including
   `version_made_by`, `external_attrs` and `raw_compressed` (the exact stored/deflated payload bytes)
   for lossless rewriting.
@@ -59,6 +61,7 @@ call:
 | `max_entry_bytes` | 64 MiB | one entry's declared uncompressed size |
 | `max_inflated_bytes` | 128 MiB | sum of declared uncompressed sizes across all entries |
 | `max_inflate_bytes` | 64 MiB | actual output cap for one entry decode |
+| `validate_paths` | `true` | rejects `..` segments, leading `/`, `\`, `X:` drive prefixes on any segment, and Unix/Darwin `S_IFLNK` entries on read |
 
 One entry decode is capped at `max_inflate_bytes` (and for DEFLATE, the smaller of the entry's
 declared size and `max_inflate_bytes`), so an entry whose output exceeds either is refused with
@@ -72,8 +75,17 @@ Supported: stored (0) and raw DEFLATE (8); single-disk archives; ZIP64 end/locat
 central/local ZIP64 extra fields; data descriptors (bit 3 must match in both local and central
 headers per APPNOTE 4.4.4; the local header's CRC-32 and sizes are zero or repeat the central
 directory values, with Zip64 sentinels resolved from the local extra
-field); archive comments; unknown extra fields (ignored unless central fields require ZIP64);
-UTF-8 entry names without NUL bytes.
+field); archive comments; trailing zero (`0x00`) padding after the archive comment (such as piped
+`tar --format=zip` output, still counted toward `max_archive_bytes`); unknown extra fields
+(ignored unless central fields require ZIP64); UTF-8 entry names without NUL bytes. When an input
+ends in `0x00`, exact-EOF primary EOCD candidates (exact, non-empty ZIP64 fallback, and
+coincidental-locator classic fallback) resolve first under the usual same-EOF precedence, so
+unpadded archives (including `comment_len == 0` and NUL-terminated comments) keep their result.
+Only when none ends at exact EOF does the reader fall back to primary candidates ending strictly
+before EOF in the trailing-zero region, resolving a single shared end offset with the same
+precedence (so a padded primary candidate such as a padded exact EOCD beats an exact-EOF empty
+fallback or split-archive EOCD); with no primary candidate anywhere, exact-EOF split and
+empty-fallback candidates resolve before padded ones.
 
 Refused explicitly instead of being misparsed:
 
@@ -84,11 +96,21 @@ Refused explicitly instead of being misparsed:
 - Split or multi-disk archives and non-zero disk numbers: `Unsupported { feature: SplitArchive }`.
 - Compression methods other than 0 and 8: `Unsupported { feature: CompressionMethod { method } }`.
 - Names that are empty, contain a NUL byte, are longer than 65,535 bytes, or not valid UTF-8
-  (raw CP437 names are not decoded): `InvalidName`; duplicate names: `DuplicateEntry`.
+  (raw CP437 names are not decoded): `InvalidName`; duplicate names on read: `DuplicateEntry`.
+  With `Options.validate_paths = true` (the default), `..` segments, leading `/` (absolute paths),
+  backslashes, and Windows `X:` drive prefixes on any segment (including `./C:/...`) are also
+  refused with `InvalidName`, and Unix/Darwin symlink entries (`version_made_by` host OS 3 or 19,
+  `S_IFLNK`) are refused with
+  `Unsupported { feature: Symlink }`. Pass `Options { validate_paths: false }` for raw inspection
+  or lossless rewriting; callers extracting to a filesystem should still confine paths to the
+  destination directory.
 - Overlapping local-header/payload regions: `Overlap`; inconsistent headers (including a local
   header CRC-32 or size that disagrees with the central directory), a gap between the central
-  directory and EOCD, trailing directory bytes, trailing compressed bytes inside a deflated stream,
-  or missing EOCD: `Malformed`; buffers too short for the EOCD: `Truncated`.
+  directory and EOCD, trailing directory bytes, non-zero trailing bytes after the EOCD comment,
+  competing padded primary EOCD candidates (exact, non-empty ZIP64 fallback, or coincidental-locator
+  classic fallback) at distinct end offsets in the trailing-zero region when no primary candidate
+  ends at exact EOF, trailing compressed bytes inside a deflated stream, or missing EOCD:
+  `Malformed`; buffers too short for the EOCD: `Truncated`.
 - Payload length or CRC-32 mismatch on access: `SizeMismatch`, `CrcMismatch`.
 
 Foreign local/central metadata (timestamps, internal attributes, extra fields, comments) is not

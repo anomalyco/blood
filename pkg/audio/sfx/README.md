@@ -1,8 +1,7 @@
 # audio.sfx
 
 Deterministic procedural sound effects, calibrated foley, modal strikes, granular scanning, and
-production cues in pure Blood (zero FFI, zero filesystem access). It declares `caps: [.Fs]` only
-because `pkg/audio` does.
+production cues in pure Blood (`caps: []`, zero FFI, zero filesystem access).
 
 ## Audio Stack Position
 
@@ -24,7 +23,8 @@ Cues that accept external audio (`Track.mix_buffer`, `Track.grains`,
 
 - `track.blood` — `Track` interleaved stereo accumulator, zero-copy `to_buffer`,
   `master_clean` / `master_loop` (via `audio.master_buffer_lufs` / `audio.master_loop`),
-  `mix_buffer` (via `audio.sinc8_stereo`), `white_noise`, and 64-bit arbitrary-rate `Biquad`.
+  `mix_buffer` (via `audio.sinc_stereo_bandlimited` when downsampling, `audio.sinc8_stereo` when
+  upsampling), `white_noise`, and 64-bit arbitrary-rate `Biquad`.
 - `synth.blood` — `tap`, `chime`, `sweep`, `brush`, `glide_tone`, `sub_lock`, tactile UI/document
   foley presets (`key_tick`, `mouse_click`, `stamp_thunk`, `wipe_zip`, `modal_pop`, `tab_switch`,
   `ticker_tick`, `cha_ching`, `page_flip`, `highlighter_swipe`), `add_room_tone` (Paul Kellet
@@ -33,9 +33,9 @@ Cues that accept external audio (`Track.mix_buffer`, `Track.grains`,
   `clack`, `friction`) with arbitrary sample rates, explicit `dur_ms` T60, `Felt`, and `> 8 kHz`
   contact-air excitation (complementing `audio.ModalVoice`'s fixed-48 kHz 16-mode SIMD voice).
 - `sampler.blood` — pure-buffer `Track.sample` and `Track.sample_hit` one-shot playback
-  (via `audio.sinc_stereo_bandlimited` and `audio.Buffer.onset_ns`, zero `Fs`).
+  (via `audio.sinc_stereo_bandlimited` and `audio.stereo_onset_frame`, zero `Fs`).
 - `grains.blood` — `GrainScan` and `Track.grains` (4-overlap Hann granular scanner over
-  `audio.sinc8_stereo`).
+  `audio.sinc_stereo_bandlimited` when `|step| > 1.0` and `audio.sinc8_stereo` otherwise).
 - `velvet.blood` — `VelvetCue`, `add_bronze_gong`, and `add_velvet_swell` (bowed bass drone,
   sub-drop, and detuned bronze tam-tam).
 - `foley.blood` — `FoleyLevel` (`Hero`, `Accent`, `Tactile`, `Shimmer`, `Bed`) calibrated gain
@@ -56,3 +56,21 @@ tr.add_cinema_impact(0.5, 1.0, -6.0)
 tr.add_harmonic_tick(0.75, audio.sfx.harmonic_tick_hz(3), 0.15, -14.0)
 let mastered: audio.Buffer = tr.master_clean(-16.5, -1.6)
 ```
+
+## Select one hit from a recording
+
+To place the transient from 120–190 ms of a decoded `clip` at 500 ms on `tr`:
+
+```blood
+tr.sample_hit(clip, audio.ms_to_ns(500.0), -6.0, 0.0, 1.0, audio.sfx.Track.SampleOptions {
+    src_in_ns: audio.ms_to_ns(120.0)
+    src_out_ns: .Some(audio.ms_to_ns(190.0))
+    fade_in_ms: 0.5
+    fade_out_ms: 5.0
+})
+```
+
+The start is inclusive and the end exclusive, rounded to source frames before pitch changes.
+Omit either bound to use the corresponding end of the recording. Onset detection and filtering
+use only that slice. Fades measure playback time; set either to zero to disable it. Omitting
+the options plays the whole recording with the usual 3 ms fades.

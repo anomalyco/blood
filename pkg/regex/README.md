@@ -20,7 +20,7 @@ fn word_scanner() -> regex.Scanner fails { regex.Refused } {
 - `Matcher.compile(pattern, options)`, `Matcher.compile_with_unicode(pattern, tables, options)`, and
   `Matcher.from_parsed(parsed, options) -> Matcher` (configured via `CompileOptions`, or trailing
   labeled args such as `word: true`, `ucp: true`, `unicode: false`, `budget: .Runtime`,
-  `longest: true`, `dialect: .PosixEre`) support **whole-input** `matches`, **presence** `is_match` / `is_match_bytes`,
+  `longest: true`, `dialect: .PosixEre`, `max_ops: .Some(n)`) support **whole-input** `matches`, **presence** `is_match` / `is_match_bytes`,
   **spans** `find`, `find_at`, `find_bytes`, `find_all`, `find_all_bytes`, and **captures**
   `captures`, `captures_at`, `captures_all`, `capture_names`, `capture_index`. Pass
   `CompileOptions {}` for defaults (builtin UCD 16.0.0, ASCII POSIX classes, const-bounded DFA).
@@ -30,7 +30,9 @@ fn word_scanner() -> regex.Scanner fails { regex.Refused } {
 - `compile_pcre(pattern)` / `compile_pcre_with(pattern, opts) -> PcreMatcher` (`pcre.blood`, with `PcreOptions` and reusable `PcreScratch`) runs the separate backtracking PCRE engine for patterns that need backreferences, lookaround, or possessive quantifiers. All `PcreMatcher` searches enforce the same per-attempt and search-wide budgets: `is_match`, `find`, and `captures_at` return `false` / `.None` on exhaustion (setting `PcreScratch.budget_exceeded` on `*_scratch` calls), while the fallible `try_*` variants surface `MatchLimitExceeded`.
 
 Spans are half-open byte offsets. DFA searches prefer the longest match at the earliest start:
-`find` on `a|ab` in `ab` returns `0..2`. Pike searches and captures prefer the first successful
+`find` on `a|ab` in `ab` returns `0..2`. Eligible pure-byte patterns (`unicode: false` or `(?-u)`
+with no Unicode scalars above 127) also use the flat DFA and follow this rule. Pike searches and
+captures prefer the first successful
 alternative (`0..1`). Lazy, multiline-anchor, mixed-anchor, wide literal alternation and runtime
 Pike fallback searches also use first priority. `matches` asks whether the entire input belongs
 to the language, regardless of which prefix would win a search. Iterators suppress an empty
@@ -45,8 +47,10 @@ ill-formed UTF-8 byte (e.g. `a(?!b)` returns `false` on `b"a\xff"`); byte mode
 ## How a search runs
 
 `parse_unicode` / `parse_runtime` produce a `Parsed` tree. `Parsed.info()` exposes its
-`PatternInfo`, including `has_lookaround` for callers that reject lookaround. The default
-engine never backtracks.
+`PatternInfo`, including `has_lookaround` for callers that reject lookaround. In the default engine
+(`Matcher`), whole-input, presence, and span searches never backtrack; capture extraction may use
+a bounded, memoized `O(m * n)` bit-state DFS with capture-slot undo before falling back to the
+Pike VM.
 
 - For positive runs such as `a{1000}`, `[a-z]{200}` or `(ab){100}`, `engine/run.blood` can
   store one counted transition instead of a state per copy. A nonmember at the last required

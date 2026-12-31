@@ -15,13 +15,13 @@
 
 Groups (`defer`-scoped blocks): `v.col`/`row`/`stack`/`scroll(key, ui.Box{..}) { mut v => ... }`, indexed `row_ix`/`col_ix`, auto-keyed `vstack`/`hstack`/`zstack` (`_box`), borrowed-context `*_ctx`, `grid`, `list`, memoized `col_rev`/`row_rev` (skips capture around `v.canvas` or live text fields); keep manual `open_*`/`end(move g)` in primitives with immediate `defer` and direct `body(mut v)`.
 
-Leaves: `v.text`, `button`, `label`, `toggle`, `field`/`text_field`, `editor`, `image`, `canvas`, `rect` (unstyled leaves have `*_styled` except `field`/`text_field`); `v.on_click(move msg)`, `v.key(key, mods, msg)`, `ui.key("a").child("b")`.
+Leaves: `v.text`, `button`, `label`, `toggle`, `field`/`text_field`, `editor`, `image`, `canvas`, `rect` (unstyled leaves have `*_styled` except `field`/`text_field`/`editor`); `v.on_click(move msg)`, `v.key(key, mods, msg)`, `ui.key("a").child("b")`.
 
 `ui.Box` is layout-only (`w`, `h = .Hug`, `gap`, `align`, `justify`, `pad = ui.Insets.unset()`, `style`; `with_pad{,_all,_xy}`; set `Box.pad` overrides `Style.pad`); `h: .Fill` fills vertically. `ui.Style` (`@derive(Eq, Hash, Copy)`) owns `pad`, `bg`, `hover_bg`, `pressed_bg`, `border`, `color`, `font`, `radius`, `corners`, `opacity`, `clip_children`, `transition`, overlays.
 
-`ui.Box` defaults to `w: .Fill, h: .Hug` (contrast `tui.Box` below). `pressed_bg` wins when pressed or keyboard-focus-visible (falling back to `hover_bg`); explicit `bg: .Some(c)` disables auto-tinting, and there is no `hover_color`/`hover_border`. Derive via `with_*` or `ui.Style { ..., ..base }`; inline `style: v.style(...)` for one use, hoist `let st = v.style(...)` outside loops when reused, and never cache a `StyleId` across frames (no post-hoc setters; use `Scene.intern_style` outside `draw`). `ui.Color` stores linear RGBA: blend in encoded sRGB with `Color.over_srgb`/`mix_srgb` (plus `with_alpha`/`scale_alpha`) rather than interpolating linear channels. `ui.tokens.TextOverflow.FadeEnd { width }` sets `RichLine.fade_width` in raw `Pt64` (`1/64` pt) only on overflow.
+`ui.Box` defaults to `w: .Fill, h: .Hug` (contrast `tui.Box` below). `pressed_bg` wins when pressed or keyboard-focus-visible (else `hover_bg`); explicit `bg: .Some(c)` disables auto-tinting; no `hover_color`/`hover_border`. Derive via `with_*` or `ui.Style { ..., ..base }`; inline `style: v.style(...)` for one use, hoist `let st = v.style(...)` outside loops when reused, and never cache a `StyleId` across frames (no post-hoc setters; use `Scene.intern_style` outside `draw`). `ui.Color` stores linear RGBA: blend in encoded sRGB with `Color.over_srgb`/`mix_srgb` (plus `with_alpha`/`scale_alpha`) (not linear). `ui.tokens.TextOverflow.FadeEnd { width }` sets `RichLine.fade_width` in raw `Pt64` (`1/64` pt) only on overflow.
 
-A whole app, to paste below `namespace app`:
+Minimal app (below `namespace app`):
 
 ```blood
 @derive(Copy, Eq) pub enum Msg { Flip }
@@ -33,12 +33,12 @@ fn on(mut s: Prefs, move msg: Msg, mut _cmds: ui.Cmds<Msg>) { match move msg { M
 pub fn main() -> u8 { provide { ui.WindowHost } { ui.app.run("Prefs", 320.0, 200.0, Prefs {}, draw, on) } }
 ```
 
-`ui.Cmds`: `push`, `send`, `after`, `focus`, `animate`, `quit`, `fullscreen`. Motion: `Style.animate`, `transition`, `fade_enter`/`exit`, `snap_children`, `v.spring_size()`, `v.spring(name, target, token)` (a moving number for `draw`), `slide_text`, `shared(tag)`; `w.prefer(.Full|.Reduced|.Instant)`.
+`ui.Cmds`: `push`, `send`, `after`, `focus`, `animate`, `quit`, `fullscreen`. Motion: `Style.animate`, `transition`, `fade_enter`/`exit`, `snap_children`, `v.spring_size()`, `v.spring(name, target, token)` (animated value), `slide_text`, `shared(tag)`; `w.prefer(.Full|.Reduced|.Instant)`.
 
 ## Text fields
 
 - Simple: `v.field(key, label, value, spec, send)` (`ui.FieldSpec`; keyed by `ui.Id`). Full: `ui.TextField`, `v.text_field(key, label, f, spec, send)`, `f.apply_change(change)`.
-- Multiline `v.editor(key, label, s: SharedDocument, owner)`/`v.editor_in`; `Scene.edit_document`, `mark_document`, `reconcile_document`.
+- Multiline: `v.editor(key, label, s, owner, spec, send)` (`SharedDocument`, `EditorSpec`), `s.apply_change`; routes keys/clip/IME & `edit_field`, 2D chrome/Up-Down/hit (no wheel); `Scene.{edit,mark,reconcile}_document`.
 
 ## Window loop and tests
 

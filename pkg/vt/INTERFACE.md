@@ -11,7 +11,7 @@ Depends only on `std` and `ui.tokens` (for `ATTR_*`, `COLOR_TAG_*`, `MOD_*`, `KE
 - `size_of<Style>() == 16`. `Style.attrs` stores only `STYLE_ATTR_MASK`
   (`bold | dim | italic | blink | reverse | hidden | strike | overline`). Underline state lives
   solely in `Style.underline: Underline` (never mirrored into `ATTR_UNDERLINE` / `ATTR_UNDERCURL`).
-- `PackedColor.raw`, `RowId.raw`, `RowGen.raw`, and `KittyFlags.bits` are `priv`.
+- `RowId.raw`, `RowGen.raw`, and `KittyFlags.bits` are `priv` (packed colors use `ui.tokens.PackedColor`).
 - `feed.blood` keeps the `u8x32` SIMD printable-ASCII fast path (`widen_ascii_cells`) and zero-alloc
   steady-state page recycling (`vt_warm_feed_zero_alloc` budget: `max_heap_allocs: 0`).
   - `feed_active` falls back to `feed_one_byte` whenever `!(p.state is .Ground)`, `utf8_need != 0`,
@@ -201,8 +201,9 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
     Only `Extra(0..=1)` are encoded (codes `128..=129`); higher `Extra` indices are rejected without aliasing.
   - Encode per `modes.mouse_encoding` (`X10`, `Utf8`, `Sgr`, `Urxvt`, `SgrPixel`). Coordinates in `MouseEvent`
     are 0-based; cell wire formats validate before `+1`/`+32` (omitting `X10` coords `>= 223`, `Utf8` coords `>= 2015`,
-    and `Sgr`/`Urxvt` coords `== u64::MAX`), while `SgrPixel` ignores cell coords and emits 0-based pixel
-    coordinates matching `libghostty-vt`.
+    and `Sgr`/`Urxvt` coords `== u64::MAX`), while `SgrPixel` ignores cell coords and emits 1-based
+    pixel coordinates (`px_x + 1`, `px_y + 1`) matching xterm mode 1016 and `pkg/terminal`
+    (`kitty` and `libghostty-vt` 1.1.0 emit 0-based).
 - `encode_paste_into(text, bracketed, mut out)`:
   - Replaces unsafe termios/C0 control bytes (including `NUL`, `ESC`, `DEL`) and UTF-8 C1 controls
     (`U+0080..=U+009F`, `0xC2 0x80..0x9F`) with spaces, normalizes `\r\n` and `\n` to `\r` when
@@ -285,8 +286,8 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - `screen_put_scalar(mut s: Screen, modes: Modes, cp_in: u32)`
   - `screen_apply_sgr(mut s: Screen, csi: CsiParams)`
   - `apply_sgr_basic(mut st: Style, code: u64)`
-  - `decode_sgr_ext_semi(kind: u64, rem: u64, a: u64, b: u64, c: u64, mut target: PackedColor) -> u64` and
-    `set_sgr_ext_color(mut st: Style, code: u64, col: PackedColor)`: shared semicolon-form extended-color
+  - `decode_sgr_ext_semi(kind: u64, rem: u64, a: u64, b: u64, c: u64, mut target: ui.tokens.PackedColor) -> u64` and
+    `set_sgr_ext_color(mut st: Style, code: u64, col: ui.tokens.PackedColor)`: shared semicolon-form extended-color
     decoder used by `parse_sgr_ext_color` (`ops.blood`) and `try_fast_csi` (`feed.blood`). Truncated
     colon-indexed forms (`38:5;1m`, `48:5;1m`, `58:5;1m`) stop the colon subparameter group at `;`,
     intentionally leaving the existing color unchanged and applying the trailing `;` attribute (unlike
@@ -328,7 +329,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   6. `OSC 133 ; A / B / C / D[;exit]`: for `A`, when `s.cursor.col > 0 && s.cursor.col != s.effective_left(modes)`,
      first emit a fresh line (`CR` + `LF` respecting horizontal margins, matching `libghostty-vt`). Update `s.semantic`, call `s.invalidate_style_cache()`,
      record `PromptMark` in `s.marks`, and emit `Event.PromptMark(...)`.
-  7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `cluster_width_with` (and ZWJ/VS16/flag/GB9c width promotion
+  7. Respect `modes.width_method()` via `ui.tokens.scalar_width` / `str_width_with` (and ZWJ/VS16/flag/GB9c width promotion
      when `modes.grapheme_cluster` is true, scanning past zero-width extenders after an `InCB=Linker` for GB9c conjuncts).
      Under `?2027h`, nonzero-width `SpacingMark` scalars (e.g. Devanagari `U+093E`) remain in their own cell rather than
      collapsing `क + U+093E` into 1 cell under `WidthMethod.Unicode`, preserving `libghostty-vt` cursor advance (`काX` -> `col == 3`).
@@ -361,7 +362,7 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
   - 46-byte header: magic `BVTP`, version `1u8`, reserved `0u8`, little-endian `cols`, `rows_cap`, `start_row`, `row_count`, `epoch`.
   - Followed by live cells (`start_row..row_count`, raw `u64` LE), live `RowMeta` (`id`, `gen`,
     `flags`, `used_cols`), `StyleTable.entries` (at most `MAX_STYLE_ID + 1` entries; rejecting
-    non-canonical `PackedColor` encodings via `PackedColor.from_canonical_raw`, `attrs` bits outside
+    non-canonical `ui.tokens.PackedColor` encodings via `canonical_packed_color`, `attrs` bits outside
     `STYLE_ATTR_MASK`, invalid underline tags, a non-default entry at index `0` or any default style
     at index `>= 1`, and duplicate entries in `1..len` when rebuilding buckets via
     `StyleTable.rebuild_buckets`), `GraphemePool` (`scalars` + `spans`, at most

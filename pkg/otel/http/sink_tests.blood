@@ -1,0 +1,844 @@
+namespace otel.http
+
+test "sink filters levels, batches logs and prevents recursive client logging" {
+    for comp in [otel.Compression.Identity, .Gzip] {
+        let q = Queue.new(4)?
+        defer Queue.close(move q)
+        let cfg = LogSink.Config {
+            batch_size: 2, logs: Config { compression: comp, headers: caller_headers() },
+        }
+        provide { std.sys.Clock.Fixed, std.Log.Null, http.Client.Stub(stub(reply(200))) } {
+            provide { LoggingClient } {
+                provide { LogSink(q, .Info) } {
+                    std.Log.debug("hidden")
+                    std.Log.info("first", [.Str("k", "v")])
+                    std.Log.warn("second")
+                    std.Log.info("third")
+                    assert q.len() == 3
+                    assert drain_once(q, cfg)? == 2
+                    assert q.len() == 1
+                    assert drain_once(q, cfg)? == 1
+                    assert q.len() == 0
+                }
+                assert q.dropped() == 0
+                assert q.failed() == 0
+                check_calls(2)
+                let calls = http.ClientStubCtrl.requests()
+                for req in calls {
+                    assert req.url == "http://127.0.0.1:4318/v1/logs"
+                    check_headers(req.headers, .Protobuf, comp)?
+                }
+                let first = body(calls[0])?
+                let wire = if comp is .Gzip {
+                    assert first[0] == 31
+                    assert first[1] == 139
+                    std.compress.gzip.decompress(first, 8192)?
+                } else { move first }
+                let a = event("first")
+                a.ts_ns = 0
+                a.target = ""
+                let second = a.clone()
+                a.fields = std.log.own_fields([.Str("k", "v")])
+                second.level = .Warn
+                second.msg = "second"
+                assert wire == encode_logs(otel.Resource.standard(), [move a, move second])
+            }
+        }
+    }
+}
+
+test "sink exports span end timing and fields and skips spans without context" {
+    let q = Queue.new(4)?
+    defer Queue.close(move q)
+    provide { std.sys.Clock.Test, std.Log.Null, http.Client.Stub(stub(reply(200))) } {
+        let missing = ended("missing")?
+        missing.record.ctx = .None
+        queue_push(q, .Span(move missing))
+        assert drain_once(q, LogSink.Config {})? == 1
+        check_calls(0)
+        std.sys.Clock.Test.advance(std.time.millis(2))
+        provide { LogSink(q, .Info) } {
+            let s = std.Log.span("work", [.Int("begin", 7)])
+            std.sys.Clock.Test.advance(std.time.millis(3))
+            std.log.Span.end_with(move s, .Ok, [.Bool("end", true)])
+        }
+        assert drain_once(q, LogSink.Config {})? == 1
+        check_calls(1)
+        let req = http.ClientStubCtrl.requests().get(0)?
+        assert req.url == "http://127.0.0.1:4318/v1/traces"
+        let decoded = otel.decode_export_trace_request(body(req)?)?
+        let data = decoded.resource_spans[0].scope_spans[0].spans[0]
+        assert data.name == "work"
+        assert data.start_time_unix_nano == 2_000_000
+        assert data.end_time_unix_nano == 5_000_000
+        assert data.status == .Ok
+        assert data.attributes.len() == 2
+        assert data.attributes[0] == otel.Attribute.int("begin", 7)
+        assert data.attributes[1] == otel.Attribute.bool("end", true)
+    }
+}
+
+test "sink keeps signal settings isolated and requires two loopback endpoints" {
+    let cfg = provide { std.sys.Env.Test } {
+        setting("ENDPOINT", "invalid")
+        setting("HEADERS", "X-Key=logs")
+        setting("LOGS_ENDPOINT", " http://127.0.0.1:9000/l ")
+        setting("TRACES_ENDPOINT", " http://127.0.0.1:9000/t ")
+        setting("TRACES_HEADERS", "X-Key=traces")
+        setting("TRACES_PROTOCOL", "http/json")
+        setting("TRACES_COMPRESSION", "gzip")
+        setting("LOGS_TIMEOUT", "300")
+        setting("TRACES_TIMEOUT", "700")
+        LogSink.Config.from_env()?
+    }
+    assert cfg.logs.timeout.ns == 300_000_000
+    assert cfg.traces.timeout.ns == 700_000_000
+    assert cfg.logs.protocol == .Protobuf
+    assert cfg.traces.protocol == .Json
+    assert cfg.logs.compression == .Identity
+    assert cfg.traces.compression == .Gzip
+    assert cfg.client_fetch_config().allow_http
+    assert cfg.client_fetch_config().allow_private_ips
+    let q = Queue.new(4)?
+    defer Queue.close(move q)
+    let server = http.ClientStubConfig { routes: [
+        http.StubRoute { matcher: .Url("http://127.0.0.1:9000/l"), reply: reply(200) },
+        http.StubRoute {
+            matcher: .Url("http://127.0.0.1:9000/t"), reply: reply(200, json_partial()),
+        },
+    ] }
+    provide { std.sys.Clock.Fixed, std.Log.Null, http.Client.Stub(move server) } {
+        queue_push(q, .Log(event("log")))
+        queue_push(q, .Span(ended("trace")?))
+        assert drain_once(q, cfg)? == 2
+        check_calls(2)
+        let calls = http.ClientStubCtrl.requests()
+        assert calls[0].url == "http://127.0.0.1:9000/l"
+        assert calls[1].url == "http://127.0.0.1:9000/t"
+        assert calls[0].headers.get("X-Key") == .Some("logs")
+        assert calls[1].headers.get("X-Key") == .Some("traces")
+        assert calls[0].headers.get("Content-Encoding") is .None
+        assert calls[1].headers.get("Content-Encoding") == .Some("gzip")
+        let json = std.compress.gzip.decompress(body(calls[1])?, 8192)?
+        let _ = std.json.Doc.parse_bytes(json)?
+        assert json.to_str()?.contains(r#""name":"trace""#)
+        assert q.failed() == 1
+        assert q.last_error() == .Some("OTLP partial rejection (1 rejected)")
+    }
+    for ep in [
+        Config.Endpoint.Base("https://example.org"), .Exact("https://example.org"),
+        .Base("http://10.0.0.5:4318"), .Exact("http://10.0.0.5:4318/v1/traces"),
+    ] {
+        cfg.logs.endpoint = ep.clone()
+        cfg.traces = Config {}
+        assert !cfg.client_fetch_config().allow_http
+        assert !cfg.client_fetch_config().allow_private_ips
+        cfg.logs = Config {}
+        cfg.traces.endpoint = ep.clone()
+        assert !cfg.client_fetch_config().allow_http
+        assert !cfg.client_fetch_config().allow_private_ips
+    }
+}
+
+priv fn nested_spans(q: Queue) needs { std.Log, std.sys.Clock } fails { NotFound } {
+    let parent = remote_context()?.span
+    parent.flags = 1
+    provide { LogSink(q, .Info) } {
+        let outer = std.Log.span_at(.Info, "app", .Some(parent), "remote")
+        let child = std.Log.span_at(.Info, "app", .None, "local")
+        std.log.Span.end(move child)
+        std.log.Span.end(move outer)
+    }
+}
+
+test "remote parent flags survive nested local spans" {
+    let q = Queue.new(4)?
+    defer Queue.close(move q)
+    provide { std.sys.Clock.Test, std.Log.Null, http.Client.Stub(stub(reply(200))) } {
+        nested_spans(q)?
+        assert drain_once(q, LogSink.Config {})? == 2
+        let ring = log.Ring.Buffer.new(16)
+        defer log.Ring.Buffer.close(move ring)
+        provide { log.Ring(ring) } { nested_spans(q)? }
+        assert drain_once(q, LogSink.Config {})? == 2
+        check_calls(2)
+        for req in http.ClientStubCtrl.requests() {
+            let wire = body(req)?
+            let decoded = otel.decode_export_trace_request(wire)?
+            let spans = decoded.resource_spans[0].scope_spans[0].spans
+            assert spans.len() == 2
+            assert spans[0].name == "local"
+            assert spans[0].parent_locality == .Local
+            assert spans[0].parent_span_id == .Some(spans[1].context.span.span_id)
+            assert spans[1].name == "remote"
+            assert spans[1].parent_locality == .Remote
+            let hex = std.enc.hex_str(wire)
+            assert hex.contains("850101010000")
+            assert hex.contains("850101030000")
+        }
+    }
+}
+
+priv layer RejectBegin(ends: std.sync.Shared<std.sync.Mutex<u64>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { false }
+    fn emit(_level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, _msg: str, _fields: [std.log.Field]) {}
+    fn begin_span(
+        _level: std.log.Level,
+        _target: str,
+        _parent: Option<std.log.SpanContext>,
+        _name: str,
+        _fields: [std.log.Field],
+    ) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+        std.sync.Shared.with_mutex<u64, ()>(ends) { mut n => n += 1u64 }
+    }
+}
+
+test "sink skips unsampled spans while keeping correlation and forwarding" {
+    let q = Queue.new(8)?
+    defer Queue.close(move q)
+    provide { std.sys.Clock.Fixed, std.Log.Null, http.Client.Stub(stub(reply(200))) } {
+        let expected_calls: u64 = 0
+        for flags in [0u8, 2u8] {
+            let parent = remote_context()?.span
+            parent.flags = flags
+            let captured: Option<std.log.SpanContext> = .None
+            provide { LogSink(q, .Info) } {
+                let outer = std.Log.span_at(.Info, "app", .Some(parent), "outer", [.Str("k", "v")])
+                defer std.log.Span.end(move outer)
+                let outer_ctx = outer.context().get()?
+                assert outer_ctx.trace_id == parent.trace_id
+                assert outer_ctx.flags == flags
+                assert !outer_ctx.is_sampled()
+                assert !outer_ctx.is_remote
+                let child = std.Log.span_at(.Info, "app", .None, "child", [.Int("n", 1)])
+                let child_opt = child.context()
+                std.Log.log(.Info, "app", "inside")
+                std.log.Span.end_with(move child, .Error, [.Bool("end", true)])
+                let child_ctx = child_opt.get()?
+                assert child_ctx.trace_id == parent.trace_id
+                assert child_ctx.span_id != outer_ctx.span_id
+                assert child_ctx.flags == flags
+                assert !child_ctx.is_sampled()
+                captured = .Some(child_ctx)
+            }
+            assert q.len() == 1
+            assert q.dropped() == 0
+            assert drain_once(q, LogSink.Config {})? == 1
+            expected_calls += 1
+            check_calls(expected_calls)
+            let req = http.ClientStubCtrl.requests().get(expected_calls - 1)?
+            assert req.url == "http://127.0.0.1:4318/v1/logs"
+            let want = event("inside")
+            want.ts_ns = 0
+            want.ctx = captured
+            assert body(req)? == encode_logs(otel.Resource.standard(), [move want])
+        }
+
+        // An explicit sampled span inside an unsampled outer span still exports, while a later
+        // implicit child of the unsampled outer stays unsampled and skipped.
+        let unsampled = remote_context()?.span
+        unsampled.flags = 0
+        for sampled_flags in [1u8, 3u8] {
+            let sampled = remote_context()?.span
+            sampled.flags = sampled_flags
+            provide { LogSink(q, .Info) } {
+                let outer = std.Log.span_at(.Info, "app", .Some(unsampled), "outer")
+                defer std.log.Span.end(move outer)
+                let kept = std.Log.span_at(.Info, "app", .Some(sampled), "kept", [.Int("f", sampled_flags.to_i64())])
+                std.log.Span.end(move kept)
+                let after = std.Log.span_at(.Info, "app", .None, "after")
+                defer std.log.Span.end(move after)
+                assert !(after.context().get()?.is_sampled())
+            }
+            assert q.len() == 1
+            assert q.dropped() == 0
+            assert drain_once(q, LogSink.Config {})? == 1
+            expected_calls += 1
+            check_calls(expected_calls)
+            let req = http.ClientStubCtrl.requests().get(expected_calls - 1)?
+            assert req.url == "http://127.0.0.1:4318/v1/traces"
+            let decoded = otel.decode_export_trace_request(body(req)?)?
+            let spans = decoded.resource_spans[0].scope_spans[0].spans
+            assert spans.len() == 1
+            assert spans[0].name == "kept"
+            assert spans[0].context.span.flags == sampled_flags
+        }
+
+        // Unsampled spans never increment dropped() on a full or closed queue.
+        let tiny = Queue.new(1)?
+        defer Queue.close(move tiny)
+        queue_push(tiny, .Log(event("fill")))
+        provide { LogSink(tiny, .Info) } {
+            let s = std.Log.span_at(.Info, "app", .Some(unsampled), "full")
+            std.log.Span.end(move s)
+        }
+        assert tiny.len() == 1
+        assert tiny.dropped() == 0
+        tiny.shutdown()
+        provide { LogSink(tiny, .Info) } {
+            let s = std.Log.span_at(.Info, "app", .Some(unsampled), "closed")
+            std.log.Span.end(move s)
+        }
+        assert tiny.dropped() == 0
+
+        // Downstream sinks that opened the span still receive begin and end, including when an
+        // outer unsampled span sits below LogSink's min_level as a shadow entry.
+        let ring = log.Ring.Buffer.new(16)
+        defer log.Ring.Buffer.close(move ring)
+        provide { log.Ring(ring) } {
+            provide { LogSink(q, .Info) } {
+                let outer = std.Log.span_at(.Info, "app", .Some(unsampled), "ring-outer")
+                let child = std.Log.span_at(.Info, "app", .None, "ring-child")
+                std.log.Span.end(move child)
+                std.log.Span.end(move outer)
+            }
+            provide { LogSink(q, .Warn) } {
+                let shadow = std.Log.span_at(.Info, "app", .Some(unsampled), "shadow")
+                defer std.log.Span.end(move shadow)
+                let warn_child = std.Log.span_at(.Warn, "app", .None, "warn-child")
+                defer std.log.Span.end(move warn_child)
+                assert !(warn_child.context().get()?.is_sampled())
+            }
+        }
+        assert q.len() == 0
+        assert q.dropped() == 0
+        let rows = ring.snapshot()
+        assert rows.len() == 8
+        assert rows[0].kind == .SpanBegin && rows[0].msg == "ring-outer"
+        assert rows[3].kind == .SpanEnd && rows[3].msg == "ring-outer"
+        assert rows[7].kind == .SpanEnd && rows[7].msg == "shadow"
+    }
+
+    // Locally minted unsampled spans must not forward end_span to a downstream sink that
+    // returned None from begin_span.
+    let ends = std.sync.Shared.new_mutex<u64>(0u64)
+    defer std.sync.Shared.release_mutex<u64>(move ends)
+    let unsampled = remote_context()?.span
+    unsampled.flags = 0
+    provide { std.sys.Clock.Fixed, RejectBegin(ends) } {
+        provide { LogSink(q, .Info) } {
+            let s = std.Log.span_at(.Info, "app", .Some(unsampled), "local-only")
+            defer std.log.Span.end(move s)
+            assert s.context().get()?.flags == 0
+        }
+    }
+    assert q.len() == 0
+    assert q.dropped() == 0
+    assert std.sync.Shared.with_mutex<u64, u64>(ends) { mut n => n } == 0
+}
+
+priv fn event(msg: str) -> std.log.Record {
+    std.log.Record {
+        kind: .Event, level: .Info, target: "app", ts_ns: 50, ctx: .None, parent_id: .None,
+        msg: msg.clone(), fields: [], duration_ns: 0, status: .Unset,
+    }
+}
+
+priv fn ended(name: str) -> QueuedSpan fails { NotFound } {
+    let record = event(name)
+    record.kind = .SpanEnd
+    record.ctx = .Some(remote_context()?.span)
+    record.duration_ns = 12
+    record.status = .Error
+    QueuedSpan { record: move record, parent_is_remote: false }
+}
+
+test "sink defaults and environment validate both signals" {
+    let cfg = LogSink.Config {}
+    assert cfg.resource == otel.Resource {}
+    assert cfg.min_level == .Info
+    assert cfg.batch_size == 256
+    assert cfg.flush_interval.ns == 1_000_000_000
+    assert cfg.shutdown_timeout.ns == 2_000_000_000
+    defaults(cfg.logs)
+    defaults(cfg.traces)
+    cfg.shutdown_timeout = std.time.millis(0)
+    cfg.traces.protocol = .Json
+    cfg.validate()?
+    let neg = LogSink.Config { flush_interval: std.time.millis(-1) }
+    assert (try neg.validate()) is .Err(.InvalidDuration { field: "flush_interval" })
+    cfg.logs.endpoint = .Base("bad")
+    assert (try cfg.validate()) is .Err(.InvalidEndpoint)
+    cfg.logs = Config {}
+    cfg.traces.endpoint = .Base("bad")
+    assert (try cfg.validate()) is .Err(.InvalidEndpoint)
+    provide { std.sys.Env.Test } {
+        assert LogSink.Config.from_env()?.resource == otel.Resource.standard()
+        std.sys.Env.Test.set("OTEL_SERVICE_NAME", "\t ")
+        assert LogSink.Config.from_env()?.resource == otel.Resource.standard()
+        std.sys.Env.Test.set("OTEL_RESOURCE_ATTRIBUTES", "service.name=from-attrs,deployment.env=prod")
+        let from_attrs = LogSink.Config.from_env()?
+        assert from_attrs.resource == otel.Resource.standard().merge(otel.Resource.new([
+            otel.Attribute.str("service.name", "from-attrs"),
+            otel.Attribute.str("deployment.env", "prod"),
+        ]))
+        from_attrs.resource = from_attrs.resource.merge(otel.Resource.with_service_name("app"))
+        assert from_attrs.resource.attributes[0] == otel.Attribute.str("service.name", "app")
+        std.sys.Env.Test.set("OTEL_SERVICE_NAME", " trace \t")
+        setting("HEADERS", "Auth=secret")
+        setting("COMPRESSION", " gzip ")
+        let env = LogSink.Config.from_env()?
+        assert env.resource == otel.Resource.standard().merge(otel.Resource.new([
+            otel.Attribute.str("service.name", "trace"),
+            otel.Attribute.str("deployment.env", "prod"),
+        ]))
+        assert env.logs.compression == .Gzip
+        assert env.traces.compression == .Gzip
+        let text = std.text.show(env)
+        assert text.contains("Auth")
+        assert !text.contains("secret")
+        assert text.contains("<REDACTED>")
+        setting("PROTOCOL", "http/json")
+        assert try { let _ = LogSink.Config.from_env()?; false } catch {
+            Error.UnsupportedProtocol => true,
+            err => fail err,
+        }
+    }
+}
+
+test "log grouping preserves typed zero fields, IDs and oversized unsigned integers" {
+    let svc_res = resolved_resource(otel.Resource.with_service_name("svc"))
+    let out = std.bytes.Bytes.new()
+    assert encode_logs(svc_res, []).is_empty()
+    assert encode_traces_into(svc_res, [], .Protobuf, mut out) == 0
+    assert out.is_empty()
+    let e = QueuedSpan { record: event("skip"), parent_is_remote: false }
+    assert encode_traces_into(svc_res, [move e], .Protobuf, mut out) == 0
+    assert out.is_empty()
+    let ctx = remote_context()?.span
+    let first = event("msg")
+    first.ctx = .Some(ctx)
+    first.fields = std.log.own_fields([
+        .Str("s", ""), .Bool("b", false), .Int("i", 0), .Uint("u", 0), .Float("f", 0.0),
+        .Int("n", -5), .Uint("large", std.u64.MAX),
+        .Uint("imax", std.i64.MAX.to_u64()), .Uint("over", std.i64.MAX.to_u64() + 1),
+    ])
+    let last = event("")
+    last.target = ""
+    let got = encode_logs(svc_res, [move first, event("second"), move last])
+    let expected = otel.LogRecord {
+        time_unix_nano: 50, observed_time_unix_nano: 50, severity_number: .Info,
+        severity_text: "INFO", body: .Some(.Str("msg")), flags: 3, trace_id: .Some(ctx.trace_id),
+        span_id: .Some(ctx.span_id), attributes: [
+            otel.Attribute.str("s", ""), otel.Attribute.bool("b", false),
+            otel.Attribute.int("i", 0), otel.Attribute.int("u", 0),
+            otel.Attribute.float("f", 0.0), otel.Attribute.int("n", -5),
+            otel.Attribute.str("large", "18446744073709551615"),
+            otel.Attribute.int("imax", std.i64.MAX),
+            otel.Attribute.str("over", "9223372036854775808"),
+        ],
+    }
+    let second = otel.LogRecord {
+        time_unix_nano: 50, observed_time_unix_nano: 50, severity_number: .Info,
+        severity_text: "INFO", body: .Some(.Str("second")),
+    }
+    let empty = second.clone()
+    empty.body = .Some(.Str(""))
+    let res = otel.ResourceLogs {
+        resource: otel.Resource.standard().merge(otel.Resource.with_service_name("svc")),
+        scope_logs: [
+            otel.ScopeLogs { scope: otel.Scope.new("app"), log_records: [expected, second] },
+            otel.ScopeLogs { log_records: [empty] },
+        ],
+    }
+    assert got == otel.encode_export_logs_request(otel.ExportLogsRequest { resource_logs: [res] })
+    let fallback_rec = otel.LogRecord {
+        time_unix_nano: 50, observed_time_unix_nano: 50, severity_number: .Info,
+        severity_text: "INFO", body: .Some(.Str("second")),
+    }
+    let fallback = otel.ResourceLogs {
+        resource: otel.Resource.standard(),
+        scope_logs: [otel.ScopeLogs { scope: otel.Scope.new("app"), log_records: [fallback_rec] }],
+    }
+    let want_fallback = otel.ExportLogsRequest { resource_logs: [fallback] }
+    let default_res = resolved_resource(otel.Resource {})
+    assert encode_logs(default_res, [event("second")]) == otel.encode_export_logs_request(want_fallback)
+}
+
+test "span ends merge fields, skip absent context and preserve parent and timing" {
+    let svc_res = resolved_resource(otel.Resource.with_service_name("svc"))
+    let out = std.bytes.Bytes.new()
+    let missing = ended("skip")?
+    missing.record.ctx = .None
+    assert encode_traces_into(svc_res, [move missing], .Protobuf, mut out) == 0
+    assert out.is_empty()
+    let first = ended("failed")?
+    first.record.parent_id = std.log.SpanId.from_u64(77)
+    first.record.fields = std.log.own_fields([.Int("n", 1), .Uint("n", std.u64.MAX)])
+    let second = ended("ok")?
+    second.record.status = .Ok
+    let records = [move first, move second]
+    assert encode_traces_into(svc_res, records, .Protobuf, mut out) == 2
+    let req = otel.decode_export_trace_request(out)?
+    let want_res = otel.Resource.standard().merge(otel.Resource.with_service_name("svc"))
+    assert req.resource_spans[0].resource == want_res
+    let fb_out = std.bytes.Bytes.new()
+    assert encode_traces_into(resolved_resource(otel.Resource {}), records[1..], .Protobuf, mut fb_out) == 1
+    let fb_req = otel.decode_export_trace_request(fb_out)?
+    assert fb_req.resource_spans[0].resource == otel.Resource.standard()
+    let group = req.resource_spans[0].scope_spans[0]
+    assert group.scope.name == "app"
+    assert group.spans.len() == 2
+    let s = group.spans[0]
+    let ctx = remote_context()?.span
+    assert s.name == "failed"
+    assert s.context.span.trace_id == ctx.trace_id
+    assert s.context.span.span_id == ctx.span_id
+    assert s.parent_span_id.get()?.as_u64() == 77
+    assert s.kind == .Internal
+    assert s.start_time_unix_nano == 38
+    assert s.end_time_unix_nano == 50
+    assert s.status == .Error("")
+    assert s.attributes.len() == 1
+    assert s.attributes[0] == otel.Attribute.str("n", "18446744073709551615")
+    assert group.spans[1].status == .Ok
+    assert group.spans[1].parent_span_id is .None
+    assert group.spans[1].context.span.flags == 3
+    assert group.spans[1].parent_locality == .Local
+    out.clear()
+    assert encode_traces_into(svc_res, records[1..], .Protobuf, mut out) == 1
+    let reader = proto.Reader.new(out, proto.Options.standard())?
+    // Descend through resource_spans, scope_spans and spans.
+    let path: [u32; 3] = [1, 2, 2]
+    for number in path {
+        let field = loop {
+            let f = reader.next(out)?.get()?
+            if f.number() == number { break f }
+        }
+        reader = reader.child(out, field)?
+    }
+    let flags: u32 = 0
+    while reader.next(out)? is .Some(f) {
+        assert f.number() != 4
+        if f.number() == 16 { flags = reader.fixed32(out, f)? }
+    }
+    assert flags == 0x103
+    let dup = event("x")
+    dup.fields = std.log.own_fields([.Int("x", 1), .Int("x", 2)])
+    let clean = event("x")
+    clean.fields = std.log.own_fields([.Int("x", 2)])
+    let empty_res = resolved_resource(otel.Resource {})
+    assert encode_logs(empty_res, [move dup]) == encode_logs(empty_res, [move clean])
+}
+
+test "sink merges configured resource and keeps explicit empty service.name" {
+    let custom = otel.Resource {
+        attributes: [otel.Attribute.str("service.name", ""), otel.Attribute.str("env", "prod")],
+        schema_url: "https://opentelemetry.io/schemas/1.26.0",
+        dropped_attributes_count: 2,
+    }
+    let merged = resolved_resource(custom)
+    assert merged.attributes[0] == otel.Attribute.str("service.name", "")
+    assert merged.attributes[4] == otel.Attribute.str("env", "prod")
+    assert merged.schema_url == "https://opentelemetry.io/schemas/1.26.0"
+    assert merged.dropped_attributes_count == 2
+
+    let q = Queue.new(4)?
+    defer Queue.close(move q)
+    provide { std.sys.Clock.Fixed, std.Log.Null, http.Client.Stub(stub(reply(200))) } {
+        provide { LogSink(q, .Info) } {
+            std.Log.info("hello")
+        }
+        assert drain_once(q, LogSink.Config { resource: move custom })? == 1
+        let calls = http.ClientStubCtrl.requests()
+        assert calls.len() == 1
+        let wire = body(calls[0])?
+        let want_rec = otel.LogRecord {
+            time_unix_nano: 0, observed_time_unix_nano: 0, severity_number: .Info,
+            severity_text: "INFO", body: .Some(.Str("hello")),
+        }
+        let want_req = otel.ExportLogsRequest {
+            resource_logs: [otel.ResourceLogs {
+                resource: merged.clone(),
+                scope_logs: [otel.ScopeLogs { log_records: [want_rec] }],
+                schema_url: "https://opentelemetry.io/schemas/1.26.0",
+            }],
+        }
+        assert wire == otel.encode_export_logs_request(want_req)
+        assert std.bytes.find(wire, 0, wire.len(), b"https://opentelemetry.io/schemas/1.26.0") < wire.len()
+    }
+
+    let trace_out = std.bytes.Bytes.new()
+    assert encode_traces_into(merged, [ended("op")?], .Protobuf, mut trace_out) == 1
+    let decoded = otel.decode_export_trace_request(trace_out)?
+    assert decoded.resource_spans[0].resource == merged
+    assert decoded.resource_spans[0].schema_url == "https://opentelemetry.io/schemas/1.26.0"
+}
+
+test "bounded queue drops newest and rejects pushes after idempotent shutdown" {
+    let q = Queue.new()?
+    assert q.capacity() == 4096
+    assert q.len() == 0
+    assert !q.is_closed()
+    assert q.failed() == 0
+    assert q.dropped() == 0
+    assert q.last_error() is .None
+    Queue.close(move q)
+    let result = try Queue.new(0)
+    match move result {
+        .Ok(unexpected) => {
+            Queue.close(move unexpected)
+            std.test.fail_msg("zero capacity queue was accepted")
+        },
+        .Err(e) => { assert e == .InvalidQueueCapacity },
+    }
+    let small = Queue.new(1)?
+    defer Queue.close(move small)
+    queue_push(small, .Log(event("first")))
+    queue_push(small, .Log(event("second")))
+    assert small.dropped() == 1
+    assert queue_pop(small) is .Some(.Log(record)) && record.msg == "first"
+    assert small.len() == 0
+    small.shutdown()
+    queue_push(small, .Log(event("third")))
+    small.shutdown()
+    assert small.dropped() == 2
+    assert small.is_closed()
+    assert small.len() == 0
+}
+
+test "tracker mints distinct high-bit IDs even before the epoch" {
+    let state = std.sync.Mutex.new<log.SpanTracker>(log.SpanTracker.new())
+    defer tracker_close(move state)
+    let a = tracker_begin(state, 1, 8, .Info, "app", .None, .None, "a", []).get()?.ctx
+    let b = tracker_begin(state, 2, -1, .Info, "app", .None, .None, "b", []).get()?.ctx
+    assert a.trace_id != b.trace_id
+    assert a.span_id != b.span_id
+    for ctx in [a, b] {
+        assert ctx.span_id.as_u64() >> 63 == 1
+        assert (ctx.trace_id.hi() | ctx.trace_id.lo()) != 0
+    }
+}
+
+priv fn sink_failure(
+    move response: http.StubReply, count: u64, attempts: u64, message: str,
+    cap: u64 = 65_536, failures: Option<u64> = .None,
+) needs { std.test.Asserts } fails { Error } {
+    let q = Queue.new(4)?
+    defer Queue.close(move q)
+    for i in 0..count { queue_push(q, .Log(event("log$i"))) }
+    let cfg = LogSink.Config { logs: Config { max_retries: 2, max_response_bytes: cap } }
+    provide { std.sys.Clock.Fixed, std.Log.Null, http.Client.Stub(stub(move response)) } {
+        provide { BoundedReads } {
+            assert drain_once(q, cfg)? == count
+            assert q.len() == 0
+            assert q.failed() == (failures ?? count)
+            assert q.last_error() == .Some(message.clone())
+            check_calls(attempts)
+        }
+    }
+}
+
+test "sink retries 429 and 503 but stops on 400 and 501" {
+    let retry: [u16; 4] = [429, 502, 503, 504]
+    let terminal: [u16; 3] = [400, 500, 501]
+    for status in retry { assert is_retryable_status(status) }
+    for status in terminal { assert !is_retryable_status(status) }
+    sink_failure(reply(503), 2, 3, "HTTP 503")?
+    sink_failure(reply(400), 1, 1, "HTTP 400")?
+    sink_failure(reply(429), 1, 3, "HTTP 429")?
+    sink_failure(reply(501), 1, 1, "HTTP 501")?
+}
+
+test "sink sanitizes request and mid-body failures and retries only transient kinds" {
+    let transport = http.StubReply.Err { kind: .Transport { detail: "secret" } }
+    let timeout = http.StubReply.Err { kind: .Timeout { phase: .Connect } }
+    let tls = http.StubReply.Err { kind: .Tls { kind: .Handshake, detail: "secret" } }
+    let read = http.StubReply.BodyErr {
+        prefix: std.bytes.of_str("partial"), kind: .BodyRead { detail: "secret" },
+    }
+    sink_failure(move transport, 1, 3, "OTLP transport error")?
+    sink_failure(move timeout, 1, 3, "OTLP request timeout")?
+    sink_failure(move tls, 1, 1, "OTLP TLS error")?
+    sink_failure(move read, 1, 3, "OTLP response read error")?
+}
+
+test "one byte over the response cap fails the entire batch without retry" {
+    let exact = partial(1)
+    assert exact.len() == 12
+    sink_failure(reply(200, move exact), 2, 1, "OTLP partial rejection (1 rejected)", 12, .Some(1))?
+    let data = std.bytes.of_str(std.text.repeat("x", 65_537))
+    assert data.len() == 65_537
+    sink_failure(reply(200, move data), 3, 1, "OTLP response too large")?
+}
+
+test "partial failures clamp to sent count and discard collector messages" {
+    sink_failure(reply(200, partial(2)), 2, 1, "OTLP partial rejection (2 rejected)")?
+    for raw in ["ff", "0a0b08ffffffffffffffffff01", "0a0b08ffffffffffffffffff02"] {
+        let bytes = std.enc.hex_decode_vec(raw)?
+        assert decode_logs_partial_success(bytes) == 0
+    }
+    let q = Queue.new(2)?
+    defer Queue.close(move q)
+    queue_push(q, .Span(ended("one")?))
+    let server = stub(reply(200, partial(9)))
+    provide { std.sys.Clock.Fixed, std.Log.Null, http.Client.Stub(move server) } {
+        assert drain_once(q, LogSink.Config {})? == 1
+        assert q.failed() == 1
+        assert q.last_error() == .Some("OTLP partial rejection (1 rejected)")
+        check_calls(1)
+    }
+}
+
+test "shutdown discards queued work once the original deadline expires" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, http.Client.Stub(stub(reply(200))) } {
+        for n in 1..3 {
+            let q = Queue.new(2)?
+            defer Queue.close(move q)
+            for i in 0..n { queue_push(q, .Log(event("pending"))) }
+            let cfg = LogSink.Config { shutdown_timeout: std.time.millis(10_000) }
+            if n == 1 { queue_shutdown_with_deadline(q, 0) }
+            else {
+                cfg.shutdown_timeout = std.time.millis(0)
+                q.shutdown()
+            }
+            drain_remaining(q, cfg)
+            assert q.len() == 0
+            assert q.failed() == n
+            assert q.last_error() == .Some("shutdown deadline exceeded")
+            check_calls(0)
+        }
+    }
+}
+
+test "sink caps a maximal retry delay at thirty seconds" {
+    let r = std.sync.Shared.new_mutex<Vec<i64>>([])
+    defer std.sync.Shared.release_mutex(move r)
+    let q = Queue.new(1)?
+    defer Queue.close(move q)
+    queue_push(q, .Log(event("pending")))
+    let max = std.time.Duration { ns: std.i64.MAX }
+    let cfg = LogSink.Config {
+        batch_size: 4,
+        logs: Config {
+            timeout: std.time.millis(60_000), max_retries: 1,
+            initial_backoff: max, max_backoff: max, jitter: false,
+        },
+    }
+    provide { std.sys.Clock.Test, std.Log.Null, http.Client.Stub(stub(reply(503))) } {
+        provide { SleepLog(r) } {
+            assert drain_once(q, cfg)? == 1
+            assert std.sys.Clock.now() == 30_000_000_000
+            let sleeps = recorded_sleeps(r)
+            assert sleeps.len() == 600
+            for ns in sleeps { assert ns == 50_000_000 }
+            check_calls(2)
+
+            // #11048: the five-second shutdown deadline preempts the longer export timeout.
+            http.ClientStubCtrl.clear_requests()
+            let closing = Queue.new(4)?
+            defer Queue.close(move closing)
+            queue_push(closing, .Log(event("closing")))
+            let start = std.sys.Clock.now()
+            queue_shutdown_with_deadline(closing, 5_000_000_000)
+            drain_remaining(closing, cfg)
+            assert std.sys.Clock.now() == start
+            check_calls(1)
+        }
+    }
+}
+
+priv fn worker_failure()
+    needs { std.test.Asserts, std.tasks.Tasks, std.Log, std.sys.Clock,
+        http.Client, http.ClientStubCtrl }
+    fails { Error } {
+    let q = Queue.new(4)?
+    defer Queue.close(move q)
+    http.ClientStubCtrl.clear_requests()
+    let failed = try {
+        let _ = with_worker<u64>(q, LogSink.Config {}, { =>
+            provide { LogSink(q, .Info) } { std.Log.info("on failure") }
+            fail NotFound {}
+        })?
+        false
+    } catch {
+        NotFound {} => true,
+        err => fail err,
+    }
+    assert failed
+    assert q.dropped() == 0
+    assert q.is_closed()
+    assert q.len() == 0
+    assert q.failed() == 0
+    check_calls(1)
+}
+
+test "worker returns the body value and drains on normal pool exit" {
+    let q = Queue.new(4)?
+    defer Queue.close(move q)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.Log.Null } {
+        provide { http.Client.Stub(stub(reply(200))) } {
+            let result = with_worker<u64>(q, LogSink.Config {}, { =>
+                provide { LogSink(q, .Info) } { std.Log.info("on success") }
+                42
+            })?
+            assert result == 42
+            assert q.dropped() == 0
+            assert q.is_closed()
+            assert q.len() == 0
+            assert q.failed() == 0
+            check_calls(1)
+        }
+    }
+}
+
+test "pool and deterministic workers drain before propagating body failure" {
+    provide { std.sys.Clock.Fixed, std.Log.Null, http.Client.Stub(stub(reply(200))) } {
+        provide { std.tasks.PoolTasks } { worker_failure()? }
+        provide { std.tasks.Tasks.Deterministic } { worker_failure()? }
+    }
+}
+
+priv fn check_invalid(q: Queue, cfg: LogSink.Config, expected: Error)
+    needs { std.test.Asserts, std.tasks.Tasks, http.Client, std.sys.Clock } {
+    let tid = std.perf.thread_id()
+    assert (try drain_once(q, cfg)) is .Err(e) && e == expected
+    assert (try run_worker(q, cfg, .Some(tid))) is .Err(e) && e == expected
+    let result = try with_worker<u64>(q, cfg, { =>
+        queue_push(q, .Log(event("should not run")))
+        0
+    })
+    assert result is .Err(e) && e == expected
+    assert q.len() == 1
+    assert q.failed() == 0
+    assert q.dropped() == 0
+    assert q.last_error() is .None
+    assert !q.is_closed()
+}
+
+test "sink validates every entry point before consuming work or invoking the body" {
+    let q = Queue.new(4)?
+    defer Queue.close(move q)
+    queue_push(q, .Log(event("pending")))
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.Log.Null } {
+        provide { http.Client.Stub(stub(reply(200))) } {
+            check_invalid(q, LogSink.Config { batch_size: 0 }, .InvalidBatchSize)
+            let zero = LogSink.Config { flush_interval: std.time.millis(0) }
+            check_invalid(q, zero, .InvalidDuration { field: "flush_interval" })
+            let neg = LogSink.Config { shutdown_timeout: std.time.millis(-1) }
+            check_invalid(q, neg, .InvalidDuration { field: "shutdown_timeout" })
+            let json = LogSink.Config { logs: Config { protocol: .Json } }
+            check_invalid(q, json, .UnsupportedProtocol)
+            let invalid = LogSink.Config {}
+            invalid.traces.headers = [header("Content-Length", "secret")]
+            check_invalid(q, invalid, .InvalidHeader { name: "Content-Length" })
+            let bad_cfg = LogSink.Config {}
+            bad_cfg.logs.endpoint = .Base("https://secret@example.org/path?token")
+            check_invalid(q, bad_cfg, .UserinfoNotAllowed)
+            let bad = LogSink.Config {}
+            bad.logs.headers = [header("bad name", "secret")]
+            check_invalid(q, bad, .InvalidHeader { name: "bad name" })
+            check_calls(0)
+            let result = try with_worker<u64>(q, LogSink.Config {}, { =>
+                fail Error.UnsupportedProtocol
+            })
+            assert result is .Err(.UnsupportedProtocol)
+            assert q.is_closed()
+            assert q.len() == 0
+            assert q.failed() == 0
+            check_calls(1)
+        }
+    }
+}

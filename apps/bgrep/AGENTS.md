@@ -74,7 +74,10 @@ pinned UCD 16.0.0 tables.
   (not `-U`, `--passthru`, `-c`, `--count-matches`, `--files-without-match`) search them and
   print `WARNING: stopped searching binary file after match (found "\0" byte around offset N)`;
   otherwise (including `at < peek_len`, `peek_len == 0`, or `--mmap`) the file is skipped.
-  Named binary files print `binary file matches (found "\0" byte around offset N)` in line output;
+  Named binary files print `binary file matches (found "\0" byte around offset N)` in line output
+  (and buffered explicit streams — stdin, pipes/FIFOs, and `--no-mmap` files — likewise print
+  matching complete lines inside the unstripped `BOM_PEEK` first, stopping without a notice if `-m`
+  is exhausted there; mapped regular files print only the notice);
   `-c`, `-l` and `--json` print a count, path or records instead (`emit_explicit_binary_hit`).
 - Flushing: `SinkMode.LineFlush` (TTY or `--line-buffered`) flushes per line only for `--json`
   and `--vimgrep`; other output flushes per rendered chunk. `SinkMode.Flush` uses 64 KiB
@@ -87,8 +90,9 @@ pinned UCD 16.0.0 tables.
   unknown preset names and non-`file://` templates) fail with `Fault.Usage` (exit 2). Every
   accepted value except `none` maps to `HyperlinkFormat.Default`, so custom `file://` hosts and
   templates are ignored; link targets are percent-encoded `file://<path>` URLs (Windows `\`
-  mapped to `/`, relative paths unresolved, while the displayed path stays verbatim) and only
-  appear when colour is on (`push_path_styled` / `push_osc8_url_byte`).
+  mapped to `/`, drive-absolute paths emitted as `file:///C:/...`, relative paths unresolved, while
+  the displayed path stays verbatim) and only appear when colour is on (`push_path_styled` /
+  `push_osc8_url_byte`).
 - `--sort created` on Linux reads `stat` (not `statx`), so it always sorts by `st_ctim`
   (`main.blood` `stat_time`).
 - `-z` on Windows: a walked bzip2/xz/lz4/`.Z` file goes through `spawn_tool`, which fails with

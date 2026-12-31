@@ -1,27 +1,59 @@
 /// Git tree and entry validation, promisor detection and batched blob prefetch, staged
-/// read-tree/checkout, `ls-tree` record parsing, byte-scan helpers, and manifest blob extraction.
+/// streaming blob export, `ls-tree` record parsing, byte-scan helpers, and manifest extraction.
 namespace blood.drive;
 
-priv fn pkg_git_tree_rel_check(rel: str) fails { PkgFault } {
-    if rel == "" || rel.starts_with("/") || rel.contains("\\") {
+priv fn pkg_git_tree_rel_check_for(rel: str, is_win: bool) fails { PkgFault } {
+    if rel.len() > PKG_GIT_MAX_REL_PATH_BYTES {
+        fail PkgFault { why: "Git tree path exceeds maximum length ($PKG_GIT_MAX_REL_PATH_BYTES bytes)" }
+    }
+    if rel == "" || rel.starts_with("/") || rel.contains("\\")
+        || std.text.find_byte_in(rel, 0, rel.len(), 0u8) < rel.len()
+        || blood.drive_core.path_is_drive_prefix(rel) {
         fail PkgFault { why: "refusing unsafe path in Git tree: $rel" }
     }
+    let segments: u64 = 0u64
     for seg in rel.split("/") {
-        if blood.drive_core.ascii_eq_ignore_case(seg, ".git") {
+        segments += 1u64
+        // `PKG_SEAL_MAX_DEPTH` rejects child directories at depth >= 64 (at most 63 parent
+        // directories plus 1 file segment = 64 segments total).
+        if segments > PKG_SEAL_MAX_DEPTH {
+            fail PkgFault { why: "Git tree path exceeds maximum depth ($PKG_SEAL_MAX_DEPTH): $rel" }
+        }
+        if std.text.eq_ignore_ascii_case(seg, ".git") {
             fail PkgFault { why: "refusing .git segment in Git tree: $rel" }
         }
         if seg == "" || seg == "." || seg == ".." {
             fail PkgFault { why: "refusing unsafe path in Git tree: $rel" }
         }
+        if seg.ends_with(".") || seg.ends_with(" ")
+            || std.text.eq_ignore_ascii_case(seg, "git~1") {
+            fail PkgFault { why: "refusing unsafe path in Git tree: $rel" }
+        }
+        if is_win && (seg.contains(":") || blood.drive_core.win_reserved_device(seg) is .Some) {
+            fail PkgFault { why: "refusing unsafe path in Git tree: $rel" }
+        }
     }
 }
 
-priv fn pkg_git_record_tree_path(rel: str, mut seen_files: Set<str>, mut seen_dirs: Set<str>) fails { PkgFault } {
+priv fn pkg_git_tree_rel_check(rel: str) fails { PkgFault } {
+    pkg_git_tree_rel_check_for(rel, blood.drive_core.host_path_style() is blood.drive_core.PathStyle.Windows)?
+}
+
+priv fn pkg_git_record_tree_path(
+    rel: str,
+    mut seen_files: std.BTreeSet<str>,
+    mut seen_dirs: std.BTreeSet<str>,
+    mut seen_exact_dirs: std.BTreeSet<str>,
+    max_dirs: u64 = PKG_GIT_MAX_EXPORT_DIRS,
+) fails { PkgFault } {
+    if rel.len() > PKG_GIT_MAX_REL_PATH_BYTES {
+        fail PkgFault { why: "Git tree path exceeds maximum length ($PKG_GIT_MAX_REL_PATH_BYTES bytes)" }
+    }
     let lower = blood.drive_core.ascii_lower(rel)
-    if seen_files.contains_str(lower) {
+    if seen_files.contains(lower) {
         fail PkgFault { why: "refusing duplicate or case-colliding path in Git tree: $rel" }
     }
-    if seen_dirs.contains_str(lower) {
+    if seen_dirs.contains(lower) {
         fail PkgFault { why: "refusing file/directory path collision in Git tree: $rel" }
     }
     let scan: u64 = 0
@@ -29,10 +61,20 @@ priv fn pkg_git_record_tree_path(rel: str, mut seen_files: Set<str>, mut seen_di
         let slash = std.text.find_byte_in(lower, scan, lower.len(), '/')
         if slash >= lower.len() { break }
         let prefix = lower[0..slash]
-        if seen_files.contains_str(prefix) {
+        if seen_files.contains(prefix) {
             fail PkgFault { why: "refusing file/directory path collision in Git tree: $rel" }
         }
-        if !seen_dirs.contains_str(prefix) {
+        // ascii_lower is 1:1 on bytes, so slash matches the same boundary in rel.
+        // Charge max_dirs on exact-case prefixes for case-sensitive filesystems while
+        // keeping seen_dirs lowercased for collision checks.
+        let exact_prefix = rel[0..slash]
+        if !seen_exact_dirs.contains(exact_prefix) {
+            if seen_exact_dirs.len() >= max_dirs {
+                fail PkgFault { why: "Git tree exceeds maximum directory count ($max_dirs)" }
+            }
+            let _ = seen_exact_dirs.insert(exact_prefix.clone())
+        }
+        if !seen_dirs.contains(prefix) {
             let _ = seen_dirs.insert(prefix.clone())
         }
         scan = slash + 1
@@ -40,12 +82,17 @@ priv fn pkg_git_record_tree_path(rel: str, mut seen_files: Set<str>, mut seen_di
     let _ = seen_files.insert(move lower)
 }
 
-/// Validate `git ls-tree -r -z` output: only regular files (`100644` and `100755`) are permitted;
-/// symlinks (`120000`), submodules (`160000`), `.git` segments (case-insensitive), escaping
-/// paths, exact duplicates, ASCII case collisions, and file-vs-directory collisions fail closed.
-priv fn pkg_git_validate_tree_entries(raw: str) fails { PkgFault } {
-    let seen_files = Set.new<str>()
-    let seen_dirs = Set.new<str>()
+/// Validate `git ls-tree -r -z` output and return its regular-file entries: only regular files
+/// (`100644` and `100755`) with `blob` kind and a full hex OID are permitted; symlinks (`120000`),
+/// submodules (`160000`), `.git` segments (case-insensitive), escaping paths, paths exceeding
+/// `PKG_GIT_MAX_REL_PATH_BYTES` or `PKG_SEAL_MAX_DEPTH`, trees exceeding
+/// `PKG_GIT_MAX_EXPORT_ENTRIES` or `PKG_GIT_MAX_EXPORT_DIRS`, exact duplicates, ASCII case
+/// collisions, and file-vs-directory collisions fail closed.
+priv fn pkg_git_collect_tree_entries(raw: str) -> Vec<PkgGitManifestEntry> fails { PkgFault } {
+    let out: Vec<PkgGitManifestEntry> = []
+    let seen_files = std.BTreeSet.new<str>()
+    let seen_dirs = std.BTreeSet.new<str>()
+    let seen_exact_dirs = std.BTreeSet.new<str>()
     let count: u64 = 0
     let pos: u64 = 0
     let total = raw.len()
@@ -58,24 +105,40 @@ priv fn pkg_git_validate_tree_entries(raw: str) fails { PkgFault } {
         if count > PKG_GIT_MAX_EXPORT_ENTRIES {
             fail PkgFault { why: "Git tree exceeds maximum entry count ($PKG_GIT_MAX_EXPORT_ENTRIES)" }
         }
-        let sp = std.text.find_byte_in(rec, 0, rec.len(), ' ')
-        let tab = std.text.find_byte_in(rec, 0, rec.len(), '\t')
-        if sp >= rec.len() || tab >= rec.len() || sp >= tab {
+        let (mode, kind, oid, rel) = pkg_git_parse_ls_tree_entry(rec)?
+        pkg_git_check_manifest_entry_mode(mode, rel)?
+        if kind != "blob" || !pkg_git_is_commit_sha(oid) {
             fail PkgFault { why: "malformed Git tree listing entry" }
         }
-        let mode = rec[0..sp]
-        let rel = rec[tab + 1..rec.len()]
-        if mode == "120000" {
-            fail PkgFault { why: "refusing to export symbolic link from Git tree: $rel" }
-        }
-        if mode == "160000" {
-            fail PkgFault { why: "refusing to export submodule from Git tree: $rel" }
-        }
-        if mode != "100644" && mode != "100755" {
-            fail PkgFault { why: "refusing to export unsupported Git entry mode $mode: $rel" }
-        }
         pkg_git_tree_rel_check(rel)?
-        pkg_git_record_tree_path(rel, mut seen_files, mut seen_dirs)?
+        pkg_git_record_tree_path(rel, mut seen_files, mut seen_dirs, mut seen_exact_dirs)?
+        out.push(PkgGitManifestEntry { rel, mode, oid })
+    }
+    out
+}
+
+/// Run `git ls-tree -z` and decode stdout strictly as UTF-8, failing closed on timeout, capture
+/// truncation, non-zero exit, or invalid UTF-8 bytes so filenames are never rewritten to U+FFFD.
+priv fn pkg_git_ls_tree_utf8(args: Vec<str>) -> str needs { std.os.Libc } fails { PkgFault } {
+    let exe = pkg_git_exe()?
+    let cmd = pkg_cache_git_command(exe, args, PkgGitProto.None)?
+    let out = provide { std.sys.SystemProcess } {
+        try { std.sys.run_bytes(cmd, std.sys.MAX_CAPTURE_BYTES)? } catch {
+            std.sys.IoError { kind, path } => fail pkg_git_io_fault(exe, "ls-tree", std.sys.io(kind, path))
+        }
+    }
+    if out.timed_out {
+        fail pkg_git_io_fault(exe, "ls-tree", std.sys.io(std.sys.IoKind.TimedOut, exe))
+    }
+    if out.truncated {
+        fail PkgFault { why: "$exe ls-tree output exceeds capture limit (${std.sys.MAX_CAPTURE_BYTES} bytes)" }
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0 => ()
+        _ => fail pkg_git_nonzero_fault(exe, std.text.from_utf8_lossy(out.stderr.view_of()), PkgGitProto.None)
+    }
+    try { std.bytes.to_str(out.stdout.view_of())? } catch {
+        std.Malformed { .. } => fail PkgFault { why: "refusing non-UTF-8 path in Git tree" }
     }
 }
 
@@ -125,7 +188,7 @@ priv fn pkg_git_parse_nul_records(raw: str, label: str) -> Vec<str> fails { PkgF
 
 priv fn pkg_git_config_c_opt(args: Vec<str>) -> Option<str> needs { std.os.Libc } fails { PkgFault } {
     let exe = pkg_git_exe()?
-    let cmd = pkg_cache_git_command(exe, args, PkgGitProto.None, .None)?
+    let cmd = pkg_cache_git_command(exe, args, PkgGitProto.None)?
     let is_win = blood.drive_core.host_path_style() is blood.drive_core.PathStyle.Windows
     let orig_env = match cmd.env {
         .Some(e) => e,
@@ -141,7 +204,7 @@ priv fn pkg_git_config_c_opt(args: Vec<str>) -> Option<str> needs { std.os.Libc 
     cmd.env = .Some(env)
     let out = provide { std.sys.SystemProcess } {
         try { std.sys.Process.run_status(cmd)? } catch {
-            std.sys.IoError { .. } => fail PkgFault { why: "$exe failed" }
+            std.sys.IoError { kind, path } => fail pkg_git_io_fault(exe, "config", std.sys.io(kind, path))
         }
     }
     match out.status {
@@ -228,8 +291,8 @@ priv fn pkg_git_is_promisor(mirror: str) -> bool needs { std.os.Libc } fails { P
 priv fn pkg_git_collect_missing_oids(raw: str, mut seen: Set<str>, mut out: Vec<str>) {
     for raw_line in raw.split("\n") {
         let line = raw_line.trim()
-        if line.len() != 41u64 || line.byte(0) != '?' { continue }
-        let oid = line[1u64..41u64]
+        if line.len() < 2 || line.byte(0) != '?' { continue }
+        let oid = line[1..line.len()]
         if pkg_git_is_commit_sha(oid) && seen.insert_str_view(oid) {
             out.push(oid.clone())
         }
@@ -241,7 +304,7 @@ priv fn pkg_git_collect_missing_oids(raw: str, mut seen: Set<str>, mut out: Vec<
 /// promisors fail closed in `pkg_git_is_promisor`), find all missing blob OIDs under `tree_spec`
 /// (optionally limited to literal `paths`) using `rev-list --missing=print` with
 /// `GIT_NO_LAZY_FETCH=1` and fetch them in
-/// batches (up to `PKG_GIT_PREFETCH_CHUNK` OIDs per `git fetch --stdin` call) so `checkout-index`
+/// batches (up to `PKG_GIT_PREFETCH_CHUNK` OIDs per `git fetch --stdin` call) so blob export
 /// never spawns one fetch subprocess per file.
 priv fn pkg_git_prefetch_missing_blobs(mirror: str, tree_spec: str, paths: Option<Vec<str>>, proto: PkgGitProto) needs { std.os.Libc } fails { PkgFault } {
     if proto is PkgGitProto.None || !pkg_git_is_promisor(mirror)? { return }
@@ -252,7 +315,6 @@ priv fn pkg_git_prefetch_missing_blobs(mirror: str, tree_spec: str, paths: Optio
             let raw = pkg_cache_git_raw(
                 ["--git-dir", mirror.clone(), "rev-list", "--objects", "--missing=print", "--no-object-names", "--end-of-options", tree_spec.clone()],
                 PkgGitProto.None,
-                .None,
             )?
             pkg_git_collect_missing_oids(raw, mut seen, mut missing)
         }
@@ -264,13 +326,13 @@ priv fn pkg_git_prefetch_missing_blobs(mirror: str, tree_spec: str, paths: Optio
             for p in ps {
                 args.push(p.clone())
                 if args.len() >= max_args {
-                    let raw = pkg_cache_git_raw(args, PkgGitProto.None, .None)?
+                    let raw = pkg_cache_git_raw(args, PkgGitProto.None)?
                     pkg_git_collect_missing_oids(raw, mut seen, mut missing)
                     args.truncate(header_len)
                 }
             }
             if args.len() > header_len {
-                let raw = pkg_cache_git_raw(args, PkgGitProto.None, .None)?
+                let raw = pkg_cache_git_raw(args, PkgGitProto.None)?
                 pkg_git_collect_missing_oids(raw, mut seen, mut missing)
             }
         }
@@ -290,20 +352,37 @@ priv fn pkg_git_prefetch_missing_blobs(mirror: str, tree_spec: str, paths: Optio
             payload.push(missing[i])
             payload.push("\n")
         }
-        let _ = pkg_cache_git_stdin_bytes(fetch_args, proto, .None, payload)?
+        let _ = pkg_cache_git_stdin_bytes(fetch_args, proto, payload)?
         pos = end
     }
 }
 
-priv fn pkg_git_read_tree_staged(mirror: str, tree_spec: str, idx: str) needs { std.os.Libc } fails { PkgFault } {
-    let _ = pkg_cache_git_raw(["--git-dir", mirror.clone(), "read-tree", "--end-of-options", tree_spec.clone()], PkgGitProto.None, .Some(idx.clone()))?
-}
+/// Maximum byte length of a single `git cat-file` response header line (64-hex OID + ` blob ` +
+/// 20-digit `u64` is 90 bytes; the cap stops an unterminated line from growing the read buffer).
+priv const PKG_GIT_CAT_FILE_MAX_HEADER: u64 = 256u64
+/// Maximum OIDs queued per `stdin` write (at most 32 * 65 = 2,080 bytes, below a 4 KiB pipe
+/// buffer) so each window writes into an empty pipe before draining its responses.
+priv const PKG_GIT_CAT_FILE_WINDOW: u64 = 32u64
+/// Soft per-window expanded-byte target during `cat-file --batch`; a single larger blob runs alone
+/// in its own window and streams straight to disk in bounded read chunks.
+priv const PKG_GIT_CAT_FILE_WINDOW_BYTES: u64 = 1_048_576u64
+priv const PKG_GIT_CAT_FILE_BUF_INIT: u64 = 65_536u64
 
-priv fn pkg_git_checkout_into_staged(mirror: str, tree_spec: str, wt: str, idx: str, proto: PkgGitProto) needs { std.os.Libc } fails { PkgFault } {
+priv fn pkg_git_checkout_into_staged(
+    mirror: str,
+    tree_spec: str,
+    wt: str,
+    entries: Vec<PkgGitManifestEntry>,
+    proto: PkgGitProto,
+    max_bytes: u64,
+) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
     pkg_git_prefetch_missing_blobs(mirror, tree_spec, .None, proto)?
-    pkg_git_read_tree_staged(mirror, tree_spec, idx)?
-    // All required blobs were prefetched above when online, so keep lazy fetch off here.
-    let _ = pkg_cache_git_raw(["--git-dir", mirror.clone(), "--work-tree", wt.clone(), "checkout-index", "-a", "-f"], PkgGitProto.None, .Some(idx.clone()))?
+    if entries.len() == 0u64 { return }
+    // All required blobs were prefetched above when online, so keep lazy fetch off and materialize
+    // raw blob bytes directly after preflighting the expanded byte total per destination path.
+    let sizes = pkg_git_preflight_blob_sizes(mirror, entries, max_bytes)?
+    let written: u64 = 0u64
+    pkg_git_stream_blobs(mirror, wt, entries, .Some(sizes), max_bytes, max_bytes, mut written, "tree")?
 }
 
 priv struct PkgGitManifestEntry {
@@ -325,7 +404,7 @@ priv fn pkg_git_parse_ls_tree_entry(rec: str) -> (str, str, str, str) fails { Pk
     (rec[0..sp1].clone(), rec[sp1 + 1..sp2].clone(), rec[sp2 + 1..tab].clone(), rec[tab + 1..rec.len()].clone())
 }
 
-priv fn pkg_git_bytes_find(raw: Vec<u8>, start: u64, end: u64, needle: u8) -> u64 {
+priv fn pkg_git_bytes_find(raw: [u8], start: u64, end: u64, needle: u8) -> u64 {
     let i = start
     while i < end {
         if raw[i] == needle { return i }
@@ -334,7 +413,7 @@ priv fn pkg_git_bytes_find(raw: Vec<u8>, start: u64, end: u64, needle: u8) -> u6
     end
 }
 
-priv fn pkg_git_bytes_eq_str(raw: Vec<u8>, start: u64, end: u64, want: str) -> bool {
+priv fn pkg_git_bytes_eq_str(raw: [u8], start: u64, end: u64, want: str) -> bool {
     if end - start != want.len() { return false }
     for i in 0u64..want.len() {
         if raw[start + i] != want.byte(i) { return false }
@@ -342,7 +421,7 @@ priv fn pkg_git_bytes_eq_str(raw: Vec<u8>, start: u64, end: u64, want: str) -> b
     true
 }
 
-priv fn pkg_git_parse_u64_ascii(raw: Vec<u8>, start: u64, end: u64) -> Option<u64> {
+priv fn pkg_git_parse_u64_ascii(raw: [u8], start: u64, end: u64) -> Option<u64> {
     if start >= end { return .None }
     let acc: u64 = 0u64
     for i in start..end {
@@ -355,94 +434,410 @@ priv fn pkg_git_parse_u64_ascii(raw: Vec<u8>, start: u64, end: u64) -> Option<u6
     .Some(acc)
 }
 
-priv fn pkg_git_write_manifest_file(dest_path: str, mode: str, body: [u8]) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
-    let parent = blood.drive_core.path_parent_dir(dest_path)
-    if parent != "" {
-        try { std.sys.Fs.make_dir_all(parent)? } catch {
-            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create manifest directory $path: $kind" }
-        }
+priv fn pkg_git_budget_fault(max_bytes: u64) -> PkgFault {
+    PkgFault { why: "package tree exceeds byte limit ($max_bytes bytes)" }
+}
+
+/// Add `size * count` bytes to `used` without overflowing `u64`, failing when the total would
+/// exceed `max_bytes`.
+priv fn pkg_git_charge_bytes(mut used: u64, size: u64, count: u64, max_bytes: u64) fails { PkgFault } {
+    if used > max_bytes { fail pkg_git_budget_fault(max_bytes) }
+    if count == 0u64 || size == 0u64 { return }
+    if size > (max_bytes - used) / count {
+        fail pkg_git_budget_fault(max_bytes)
     }
-    let fd = try { std.sys.Fs.open(dest_path, .CreateNew)? } catch {
-        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create manifest file $path: $kind" }
+    used = used + size * count
+}
+
+priv fn pkg_git_parse_cat_file_blob_header(raw: [u8], start: u64, nl: u64, want_oid: str, label: str, what: str) -> u64 fails { PkgFault } {
+    let sp1 = pkg_git_bytes_find(raw, start, nl, ' ')
+    if sp1 >= nl || !pkg_git_bytes_eq_str(raw, start, sp1, want_oid) {
+        fail PkgFault { why: "malformed Git cat-file header for $label" }
     }
-    let write_err: Option<std.sys.IoError> = if body.len > 0u64 {
-        try {
-            std.sys.Fs.write_all(fd, body)?
-            .None
-        } catch { e => .Some(e) }
-    } else {
-        .None
+    let sp2 = pkg_git_bytes_find(raw, sp1 + 1u64, nl, ' ')
+    if sp2 >= nl || !pkg_git_bytes_eq_str(raw, sp1 + 1u64, sp2, "blob") {
+        fail PkgFault { why: "Git $what blob missing from mirror: $label" }
     }
-    if write_err is .None && mode == "100755" && !std.os.windows() {
-        let _ = try std.os.fchmod(fd.borrow().raw_fd(), 493u32)
+    let .Some(size) = pkg_git_parse_u64_ascii(raw, sp2 + 1u64, nl) else {
+        fail PkgFault { why: "malformed Git cat-file size for $label" }
     }
-    std.sys.Fs.close_quiet(move fd)
-    if write_err is .Some(e) {
-        fail PkgFault { why: "cannot write manifest file ${e.path}: ${e.kind}" }
+    size
+}
+
+priv enum PkgGitPipeErr {
+    Fault(PkgFault),
+    Eof(PkgFault),
+    BrokenPipe,
+}
+
+priv fn pkg_git_pipe_compact(mut buf: std.bytes.Bytes, mut pos: u64) {
+    if pos == 0u64 { return }
+    let rem = buf.len() - pos
+    if rem == 0u64 {
+        buf.clear()
+        pos = 0u64
+    } else if pos >= rem {
+        buf.copy_within(0u64, pos, rem)
+        buf.truncate(rem)
+        pos = 0u64
     }
 }
 
-/// Extract validated manifest blobs directly via `git cat-file --batch --buffer` with
-/// `GIT_NO_LAZY_FETCH=1` (avoiding `checkout-index` reading unmaterialized tracked `.gitattributes`
-/// or applying smudge/EOL filters on blobless mirrors).
-priv fn pkg_git_extract_manifest_blobs(mirror: str, wt: str, entries: Vec<PkgGitManifestEntry>) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
-    if entries.len() == 0u64 { return }
-    let chunk: u64 = 256u64
-    let base: u64 = 0u64
-    while base < entries.len() {
-        let limit = if base + chunk < entries.len() { base + chunk } else { entries.len() }
-        let payload = ""
-        for i in base..limit {
-            let e = entries[i]
-            pkg_git_check_manifest_entry_mode(e.mode, e.rel)?
-            pkg_git_tree_rel_check(e.rel)?
-            if !pkg_git_is_commit_sha(e.oid) {
-                fail PkgFault { why: "malformed Git blob object id for ${e.rel}" }
+priv fn pkg_git_pipe_refill(
+    mut child: std.sys.PipeChild,
+    exe: str,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    rel: str,
+) needs { std.sys.Process } fails { PkgGitPipeErr } {
+    if pos < buf.len() { return }
+    buf.clear()
+    pos = 0u64
+    let n = try { std.sys.PipeChild.read_some(mut child, mut buf)? } catch {
+        std.sys.IoError { kind, path } => fail PkgGitPipeErr.Fault(pkg_git_io_fault(exe, "cat-file", std.sys.io(kind, path)))
+    }
+    if n == 0u64 {
+        fail PkgGitPipeErr.Eof(PkgFault { why: "truncated Git cat-file payload for $rel" })
+    }
+}
+
+priv fn pkg_git_pipe_write_window(mut child: std.sys.PipeChild, exe: str, payload: str) needs { std.sys.Process } fails { PkgGitPipeErr } {
+    let raw = std.bytes.of_str(payload)
+    try {
+        std.sys.PipeChild.write_all(mut child, raw.view_of())?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.BrokenPipe { fail PkgGitPipeErr.BrokenPipe }
+            fail PkgGitPipeErr.Fault(pkg_git_io_fault(exe, "cat-file", std.sys.io(kind, path)))
+        }
+    }
+}
+
+priv fn pkg_git_pipe_read_header(
+    mut child: std.sys.PipeChild,
+    exe: str,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    label: str,
+) -> u64 needs { std.sys.Process } fails { PkgGitPipeErr } {
+    loop {
+        let len = buf.len()
+        let nl = pkg_git_bytes_find(buf.view_of(), pos, len, '\n')
+        if nl < len {
+            if nl - pos > PKG_GIT_CAT_FILE_MAX_HEADER {
+                fail PkgGitPipeErr.Fault(PkgFault { why: "malformed Git cat-file header for $label" })
             }
+            return nl
+        }
+        if len - pos > PKG_GIT_CAT_FILE_MAX_HEADER {
+            fail PkgGitPipeErr.Fault(PkgFault { why: "malformed Git cat-file header for $label" })
+        }
+        pkg_git_pipe_compact(mut buf, mut pos)
+        let n = try { std.sys.PipeChild.read_some(mut child, mut buf)? } catch {
+            std.sys.IoError { kind, path } => fail PkgGitPipeErr.Fault(pkg_git_io_fault(exe, "cat-file", std.sys.io(kind, path)))
+        }
+        if n == 0u64 {
+            fail PkgGitPipeErr.Eof(PkgFault { why: "truncated Git cat-file header for $label" })
+        }
+    }
+}
+
+priv fn pkg_git_spawn_cat_file(mirror: str) -> (str, std.sys.PipeChild) needs { std.os.Libc, std.sys.Process } fails { PkgFault } {
+    let exe = pkg_git_exe()?
+    let args: Vec<str> = ["--git-dir", mirror.clone(), "cat-file", "--batch"]
+    let cmd = pkg_cache_git_command(exe, args, PkgGitProto.None)?
+    let child = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { kind, path } => fail pkg_git_io_fault(exe, "cat-file", std.sys.io(kind, path))
+    }
+    (exe, child)
+}
+
+/// Finish a `git cat-file` child, aborting immediately on protocol/budget errors or unexpected
+/// trailing stdout so `PipeChild.close` never drains unbounded remaining output. On mid-stream EOF
+/// (stdout already closed), closes the child so a non-zero exit preserves Git's stderr and reports
+/// truncation only when Git exits 0.
+priv fn pkg_git_finish_cat_file(
+    move child: std.sys.PipeChild,
+    exe: str,
+    mut buf: std.bytes.Bytes,
+    pos: u64,
+    move res: Result<(), PkgGitPipeErr>,
+) needs { std.sys.Process } fails { PkgFault } {
+    let broken = false
+    let eof_fault: Option<PkgFault> = .None
+    match move res {
+        .Ok(()) => ()
+        .Err(.BrokenPipe) => broken = true
+        .Err(.Eof(f)) => eof_fault = .Some(f)
+        .Err(.Fault(f)) => {
+            std.sys.PipeChild.abort(move child)
+            fail f
+        }
+    }
+    std.sys.PipeChild.close_stdin(mut child)
+    if eof_fault is .None {
+        if pos < buf.len() {
+            std.sys.PipeChild.abort(move child)
+            fail PkgFault { why: "unexpected trailing bytes in Git cat-file output" }
+        }
+        buf.clear()
+        let extra = try std.sys.PipeChild.read_some(mut child, mut buf)
+        match extra {
+            .Err(e) => {
+                std.sys.PipeChild.abort(move child)
+                fail pkg_git_io_fault(exe, "cat-file", e)
+            }
+            .Ok(n) if n > 0u64 => {
+                std.sys.PipeChild.abort(move child)
+                fail PkgFault { why: "unexpected trailing bytes in Git cat-file output" }
+            }
+            .Ok(_) => ()
+        }
+    }
+    let done = try { std.sys.PipeChild.close(move child)? } catch {
+        std.sys.IoError { kind, path } => fail pkg_git_io_fault(exe, "cat-file", std.sys.io(kind, path))
+    }
+    if broken {
+        fail pkg_git_nonzero_fault(exe, done.stderr, PkgGitProto.None)
+    }
+    match done.status {
+        std.sys.Exit.Code { code } if code == 0 => {
+            if eof_fault is .Some(f) { fail f }
+        }
+        _ => fail pkg_git_nonzero_fault(exe, done.stderr, PkgGitProto.None)
+    }
+}
+
+/// Query each distinct blob's uncompressed size via `git cat-file --batch-check --buffer` (at most
+/// `PKG_GIT_MAX_EXPORT_ENTRIES` short header lines, well under `MAX_CAPTURE_BYTES`) and charge it
+/// once per destination pathname in `entries` against `max_bytes` before writing any file.
+priv fn pkg_git_preflight_blob_sizes(mirror: str, entries: Vec<PkgGitManifestEntry>, max_bytes: u64) -> Map<str, u64> needs { std.os.Libc } fails { PkgFault } {
+    let sizes = Map.new<str, u64>()
+    if entries.len() == 0u64 { return sizes }
+    let counts = Map.new<str, u64>()
+    let unique: Vec<(str, str)> = []
+    let payload = ""
+    for e in entries {
+        if counts.get_cloned_str(e.oid) is .Some(prev) {
+            counts.insert(e.oid.clone(), prev + 1u64)
+        } else {
+            counts.insert(e.oid.clone(), 1u64)
+            unique.push((e.oid.clone(), e.rel.clone()))
             payload.push(e.oid)
             payload.push("\n")
         }
-        let raw = pkg_cache_git_stdin_bytes(
-            ["--git-dir", mirror.clone(), "cat-file", "--batch", "--buffer"],
-            PkgGitProto.None,
-            .None,
-            payload,
-        )?
-        let total = raw.len()
-        let pos: u64 = 0u64
+    }
+    let raw = pkg_cache_git_stdin_bytes(
+        ["--git-dir", mirror.clone(), "cat-file", "--batch-check", "--buffer"],
+        PkgGitProto.None,
+        payload,
+    )?
+    let view = raw.view_of()
+    let total = view.len()
+    let pos: u64 = 0u64
+    let planned: u64 = 0u64
+    for (oid, first_rel) in unique {
+        let nl = pkg_git_bytes_find(view, pos, total, '\n')
+        if nl >= total {
+            fail PkgFault { why: "truncated Git cat-file header for $first_rel" }
+        }
+        if nl - pos > PKG_GIT_CAT_FILE_MAX_HEADER {
+            fail PkgFault { why: "malformed Git cat-file header for $first_rel" }
+        }
+        let size = pkg_git_parse_cat_file_blob_header(view, pos, nl, oid, first_rel, "tree")?
+        pos = nl + 1u64
+        let count = counts.get_cloned_str(oid) ?? 0u64
+        pkg_git_charge_bytes(mut planned, size, count, max_bytes)?
+        sizes.insert(oid.clone(), size)
+    }
+    if pos != total {
+        fail PkgFault { why: "unexpected trailing bytes in Git cat-file output" }
+    }
+    sizes
+}
+
+priv fn pkg_git_stream_blob_to_file(
+    mut child: std.sys.PipeChild,
+    exe: str,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    dest_path: str,
+    rel: str,
+    mode: str,
+    size: u64,
+    max_total_bytes: u64,
+    mut written_total: u64,
+    mut created_dirs: std.BTreeSet<str>,
+    what: str,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { PkgGitPipeErr } {
+    let parent = blood.drive_core.path_parent_dir(dest_path)
+    if parent != "" && !created_dirs.contains(parent) {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, path } => fail PkgGitPipeErr.Fault(PkgFault { why: "cannot create $what directory $path: $kind" })
+        }
+        let _ = created_dirs.insert(parent)
+    }
+    let fd = try { std.sys.Fs.open(dest_path, .CreateNew)? } catch {
+        std.sys.IoError { kind, path } => fail PkgGitPipeErr.Fault(PkgFault { why: "cannot create $what file $path: $kind" })
+    }
+    let body_res: Result<(), PkgGitPipeErr> = try {
+        let rem = size
+        while rem > 0u64 {
+            pkg_git_pipe_refill(mut child, exe, mut buf, mut pos, rel)?
+            let avail = buf.len() - pos
+            let take = if avail < rem { avail } else { rem }
+            try { pkg_git_charge_bytes(mut written_total, take, 1u64, max_total_bytes)? } catch {
+                PkgFault { why } => fail PkgGitPipeErr.Fault(PkgFault { why })
+            }
+            try { std.sys.Fs.write_all(fd, buf.view_range(pos, pos + take))? } catch {
+                std.sys.IoError { kind, path } => fail PkgGitPipeErr.Fault(PkgFault { why: "cannot write $what file $path: $kind" })
+            }
+            pos = pos + take
+            rem = rem - take
+        }
+        if mode == "100755" && !std.os.windows() {
+            try { std.os.fchmod(fd.borrow().raw_fd(), 493u32)? } catch {
+                std.os.Errno { code } => fail PkgGitPipeErr.Fault(PkgFault { why: "cannot set mode on $what file $dest_path: ${blood.drive_core.io_code_text(dest_path, code)}" })
+            }
+        }
+        pkg_git_pipe_refill(mut child, exe, mut buf, mut pos, rel)?
+        if buf.byte(pos) != '\n' {
+            fail PkgGitPipeErr.Fault(PkgFault { why: "truncated Git cat-file payload for $rel" })
+        }
+        pos = pos + 1u64
+        if pos == buf.len() { buf.clear(); pos = 0u64 }
+    }
+    if body_res is .Err(err) {
+        std.sys.Fs.close_quiet(move fd)
+        fail err
+    }
+    try { std.sys.Fs.close(move fd)? } catch {
+        std.sys.IoError { kind, path } => fail PkgGitPipeErr.Fault(PkgFault { why: "cannot close $what file $path: $kind" })
+    }
+}
+
+priv fn pkg_git_stream_blobs_loop(
+    mut child: std.sys.PipeChild,
+    exe: str,
+    wt: str,
+    entries: Vec<PkgGitManifestEntry>,
+    expected_sizes: Option<Map<str, u64>>,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    mut written_total: u64,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    what: str,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { PkgGitPipeErr } {
+    let created_dirs = std.BTreeSet.new<str>()
+    let base: u64 = 0u64
+    while base < entries.len() {
+        let limit = base
+        let win_bytes: u64 = 0u64
+        let payload = ""
+        while limit < entries.len() && limit - base < PKG_GIT_CAT_FILE_WINDOW {
+            let e = entries[limit]
+            if limit > base && expected_sizes is .Some(sizes) {
+                let sz = sizes.get_cloned_str(e.oid) ?? PKG_GIT_CAT_FILE_WINDOW_BYTES
+                if win_bytes >= PKG_GIT_CAT_FILE_WINDOW_BYTES || sz > PKG_GIT_CAT_FILE_WINDOW_BYTES - win_bytes {
+                    break
+                }
+                win_bytes = win_bytes + sz
+            } else if expected_sizes is .Some(sizes) {
+                win_bytes = sizes.get_cloned_str(e.oid) ?? PKG_GIT_CAT_FILE_WINDOW_BYTES
+            }
+            payload.push(e.oid)
+            payload.push("\n")
+            limit = limit + 1u64
+        }
+        pkg_git_pipe_write_window(mut child, exe, payload)?
         for i in base..limit {
             let e = entries[i]
-            let nl = pkg_git_bytes_find(raw, pos, total, '\n')
-            if nl >= total {
-                fail PkgFault { why: "truncated Git cat-file header for ${e.rel}" }
+            let nl = pkg_git_pipe_read_header(mut child, exe, mut buf, mut pos, e.rel)?
+            let size = try {
+                let sz = pkg_git_parse_cat_file_blob_header(buf.view_of(), pos, nl, e.oid, e.rel, what)?
+                if sz > max_file_bytes {
+                    if max_file_bytes < max_total_bytes {
+                        fail PkgFault { why: "Git $what exceeds maximum size ($max_file_bytes bytes): ${e.rel}" }
+                    }
+                    fail pkg_git_budget_fault(max_total_bytes)
+                }
+                if written_total > max_total_bytes || sz > max_total_bytes - written_total {
+                    fail pkg_git_budget_fault(max_total_bytes)
+                }
+                if expected_sizes is .Some(sizes) {
+                    let .Some(exp) = sizes.get_cloned_str(e.oid) else {
+                        fail PkgFault { why: "missing preflight size for Git blob: ${e.rel}" }
+                    }
+                    if sz != exp {
+                        fail PkgFault { why: "Git blob size changed during export for ${e.rel} (expected $exp, got $sz)" }
+                    }
+                }
+                sz
+            } catch {
+                PkgFault { why } => fail PkgGitPipeErr.Fault(PkgFault { why })
             }
-            let sp1 = pkg_git_bytes_find(raw, pos, nl, ' ')
-            if sp1 >= nl || !pkg_git_bytes_eq_str(raw, pos, sp1, e.oid) {
-                fail PkgFault { why: "malformed Git cat-file header for ${e.rel}" }
-            }
-            let sp2 = pkg_git_bytes_find(raw, sp1 + 1u64, nl, ' ')
-            if sp2 >= nl || !pkg_git_bytes_eq_str(raw, sp1 + 1u64, sp2, "blob") {
-                fail PkgFault { why: "Git manifest blob missing from mirror: ${e.rel}" }
-            }
-            let .Some(size) = pkg_git_parse_u64_ascii(raw, sp2 + 1u64, nl) else {
-                fail PkgFault { why: "malformed Git cat-file size for ${e.rel}" }
-            }
-            if size > blood.drive_core.PKG_MANIFEST_MAX_BYTES {
-                fail PkgFault { why: "Git manifest exceeds maximum size (${blood.drive_core.PKG_MANIFEST_MAX_BYTES} bytes): ${e.rel}" }
-            }
-            let body_start = nl + 1u64
-            if body_start > total || size >= total - body_start || raw[body_start + size] != '\n' {
-                fail PkgFault { why: "truncated Git cat-file payload for ${e.rel}" }
-            }
-            let body = raw.view_of()[body_start..body_start + size]
-            pkg_git_write_manifest_file("$wt/${e.rel}", e.mode, body)?
-            pos = body_start + size + 1u64
-        }
-        if pos != total {
-            fail PkgFault { why: "unexpected trailing bytes in Git cat-file output" }
+            pos = nl + 1u64
+            pkg_git_stream_blob_to_file(
+                mut child, exe, mut buf, mut pos, "$wt/${e.rel}", e.rel, e.mode,
+                size, max_total_bytes, mut written_total, mut created_dirs, what,
+            )?
         }
         base = limit
     }
+}
+
+/// Stream validated blobs directly into `wt` via a single `git cat-file --batch` process with
+/// `GIT_NO_LAZY_FETCH=1`, avoiding `checkout-index` `.gitattributes`/smudge/EOL expansion and
+/// enforcing both `max_file_bytes` and the cumulative `max_total_bytes` budget on every file and
+/// chunk written (and matching `expected_sizes` when preflighted).
+priv fn pkg_git_stream_blobs(
+    mirror: str,
+    wt: str,
+    entries: Vec<PkgGitManifestEntry>,
+    expected_sizes: Option<Map<str, u64>>,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+    mut written_total: u64,
+    what: str,
+) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    if entries.len() == 0u64 { return }
+    let seen_files = std.BTreeSet.new<str>()
+    let seen_dirs = std.BTreeSet.new<str>()
+    let seen_exact_dirs = std.BTreeSet.new<str>()
+    for e in entries {
+        pkg_git_check_manifest_entry_mode(e.mode, e.rel)?
+        pkg_git_tree_rel_check(e.rel)?
+        pkg_git_record_tree_path(e.rel, mut seen_files, mut seen_dirs, mut seen_exact_dirs)?
+        if !pkg_git_is_commit_sha(e.oid) {
+            fail PkgFault { why: "malformed Git blob object id for ${e.rel}" }
+        }
+    }
+    provide { std.sys.SystemProcess } {
+        let (exe, child) = pkg_git_spawn_cat_file(mirror)?
+        let buf = std.bytes.Bytes.with_capacity(PKG_GIT_CAT_FILE_BUF_INIT)
+        let pos: u64 = 0u64
+        let res: Result<(), PkgGitPipeErr> = try pkg_git_stream_blobs_loop(
+            mut child, exe, wt, entries, expected_sizes, max_file_bytes, max_total_bytes,
+            mut written_total, mut buf, mut pos, what,
+        )
+        pkg_git_finish_cat_file(move child, exe, mut buf, pos, move res)?
+    }
+}
+
+/// Extract validated manifest blobs directly via [[pkg_git_stream_blobs]], enforcing both
+/// `PKG_MANIFEST_MAX_BYTES` per manifest and `max_total_bytes` cumulatively across `written_total`.
+priv fn pkg_git_extract_manifest_blobs(
+    mirror: str,
+    wt: str,
+    entries: Vec<PkgGitManifestEntry>,
+    mut written_total: u64,
+    max_total_bytes: u64 = PKG_TREE_MAX_BYTES,
+) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    pkg_git_stream_blobs(
+        mirror, wt, entries, .None, blood.drive_core.PKG_MANIFEST_MAX_BYTES,
+        max_total_bytes, mut written_total, "manifest",
+    )?
 }
 
 priv fn pkg_git_check_manifest_entry_mode(mode: str, rel: str) fails { PkgFault } {
@@ -457,7 +852,7 @@ priv fn pkg_git_check_manifest_entry_mode(mode: str, rel: str) fails { PkgFault 
     }
 }
 
-priv fn pkg_git_collect_root_manifest_entries(raw: str, mut seen_files: Set<str>, mut seen_dirs: Set<str>) -> (Vec<PkgGitManifestEntry>, bool) fails { PkgFault } {
+priv fn pkg_git_collect_root_manifest_entries(raw: str, mut seen_files: std.BTreeSet<str>, mut seen_dirs: std.BTreeSet<str>, mut seen_exact_dirs: std.BTreeSet<str>) -> (Vec<PkgGitManifestEntry>, bool) fails { PkgFault } {
     let out: Vec<PkgGitManifestEntry> = []
     let has_ws = false
     let pos: u64 = 0
@@ -475,7 +870,7 @@ priv fn pkg_git_collect_root_manifest_entries(raw: str, mut seen_files: Set<str>
             fail PkgFault { why: "malformed Git tree listing entry" }
         }
         pkg_git_tree_rel_check(rel)?
-        pkg_git_record_tree_path(rel, mut seen_files, mut seen_dirs)?
+        pkg_git_record_tree_path(rel, mut seen_files, mut seen_dirs, mut seen_exact_dirs)?
         if rel == "workspace.blood" { has_ws = true }
         out.push(PkgGitManifestEntry { rel, mode, oid })
     }

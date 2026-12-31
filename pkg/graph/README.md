@@ -42,7 +42,14 @@ let sccs: graph.Components = g.tarjan_scc()                // 3 singleton SCCs (
 - Node and edge indices are `u32`: `MAX_NODES = u32.MAX`, `MAX_UNDIRECTED_EDGES = (u32.MAX - 1) / 2`. Removing a node or edge swap-removes the last live element into the freed slot, invalidating saved IDs of the moved last element; there is no generational `StableGraph` yet.
 - All-pairs shortest paths (Floyd-Warshall / Johnson), minimum spanning trees, and max-flow are not included.
 - `astar_u64` requires a deterministic, admissible heuristic (`h(v) <= d*(v, goal)`) for optimality and reopens closed nodes when a strictly shorter `g`-score is found, so inconsistent admissible heuristics stay optimal; with a consistent heuristic, nodes reopen only when `g + h` saturates at `u64.MAX - 1` and creates a priority tie.
-- `dijkstra_f64_to` assumes non-negative finite weights and stops as soon as `start == goal` or `goal` is popped; only edges scanned before stopping are checked for negative, non-finite, or overflowing weights (use `dijkstra_f64` for full reachable validation or `bellman_ford_f64` for negative weights).
+- `dijkstra_f64_to` assumes non-negative finite weights and stops as soon as `start == goal` or
+  `goal` is popped; only edges scanned before stopping are checked for negative or non-finite
+  weights, and `Error.DistanceOverflow` is deferred until `goal` is shown reachable with no finite
+  path (use `dijkstra_f64` for full reachable validation or `bellman_ford_f64` for negative
+  weights). `dijkstra_f64`, `dijkstra_distances_f64`, and `bellman_ford_{i64,f64}` likewise defer
+  positive sum overflow and fail `Error.DistanceOverflow` only when a reachable node stays without
+  a finite distance (including when a downstream path or negative cycle is reachable only through
+  an overflowing prefix); negative overflow in `bellman_ford_{i64,f64}` still fails immediately.
 
 ## Verification
 

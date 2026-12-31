@@ -1,0 +1,273 @@
+/// CLI entrypoint and shared I/O, environment, and subprocess helpers for `blood-dev ui`
+/// (replacing `pkg/ui/build-shaders.sh` and `pkg/ui/mac/build-metallib.sh`).
+namespace bdev
+
+priv const UI_PROG: str = "blood-dev ui"
+priv const UI_MAX_CMD_OUT_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+priv const UI_MAX_SMALL_OUT_BYTES: u64 = 64u64 * 1024u64
+
+priv const UI_ENV_BASE_KEYS: [str; 11] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SystemRoot",
+    "SystemDrive",
+    "WINDIR",
+    "PATHEXT",
+    "COMSPEC",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+]
+
+priv const UI_ENV_TEMP_KEYS: [str; 3] = ["TMPDIR", "TMP", "TEMP"]
+
+priv const UI_ENV_METAL_KEYS: [str; 3] = ["DEVELOPER_DIR", "SDKROOT", "TOOLCHAINS"]
+
+@derive(Copy, std.Eq)
+priv enum UiEnvKind {
+    Base,
+    Metal,
+}
+
+/// Validate `pkg/ui` shaders and build the macOS Metal library.
+@derive(cli.Command)
+@cli.Command(
+    name: "blood-dev ui",
+    about: "Validate pkg/ui shaders and build the macOS Metal library",
+)
+priv enum UiCommand {
+    /// Verify shader ABI/clip parity across Metal, WGSL, and HLSL, plus embedded shader artifacts.
+    @cli.Command(help: "Verify Metal/WGSL/HLSL shader parity, metallib, DXIL, and optional naga")
+    CheckShaders {
+        @cli.Command(
+            last_wins: true,
+            value_name: "DIR",
+            help: "pkg/ui directory (default: <repo>/pkg/ui)",
+        )
+        dir: Option<str>,
+    },
+    /// Build (or with `--check`, verify) `pkg/ui/mac/shaders.metallib` and its SHA-256 manifest.
+    @cli.Command(help: "Build or verify pkg/ui/mac/shaders.metallib and shaders_metallib.inc")
+    BuildMetallib {
+        @cli.Command(help: "Verify checked-in shaders.metallib and manifest without xcrun")
+        check: bool,
+        @cli.Command(
+            last_wins: true,
+            value_name: "DIR",
+            help: "pkg/ui/mac directory (default: <repo>/pkg/ui/mac)",
+        )
+        dir: Option<str>,
+    },
+}
+
+/// Prints `text` to stderr line by line with terminal-hazard scalars escaped on each line.
+priv fn ui_eprintln_escaped(text: str) needs { std.sys.Stdio } {
+    for line in kaizen_raw_lines(text) {
+        std.sys.Stdio.eprintln(bdev_escape_diag(line))
+    }
+}
+
+/// Creates a brand-new `0o600` regular file at `path` (`CreateNew` / `O_EXCL`) and writes `bytes`.
+priv fn ui_write_stage_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { ToolError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot create ${bdev_escape_path(path)}: $kind",
+        },
+    }
+    let wrote: Result<(), std.sys.IoKind> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    let closed: Result<(), std.sys.IoKind> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(kind),
+    }
+    if wrote is .Err(kind) {
+        fail .Runtime { message: "cannot write ${bdev_escape_path(path)}: $kind" }
+    }
+    if closed is .Err(kind) {
+        fail .Runtime { message: "cannot close ${bdev_escape_path(path)}: $kind" }
+    }
+}
+
+/// Reads a regular file without following a trailing symlink, bounded to `max_bytes`.
+priv fn ui_read_bytes_nofollow(path: str, max_bytes: u64) -> std.bytes.Bytes
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot read ${bdev_escape_path(path)}: $kind",
+        },
+    }
+}
+
+/// Resolves an existing directory argument (rejecting empty and NUL-containing strings).
+priv fn ui_resolve_existing_dir(raw: str, label: str) -> str
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    if raw.is_empty() {
+        fail .Usage { message: "$label must not be empty" }
+    }
+    if std.text.find_byte_in(raw, 0u64, raw.len(), 0u8) < raw.len() {
+        fail .Usage { message: "$label must not contain NUL bytes" }
+    }
+    let resolved = std.sys.Fs.resolve(raw) catch {
+        std.sys.IoError { kind, .. } => fail .Usage {
+            message: "cannot resolve $label (${bdev_escape_path(raw)}): $kind",
+        },
+    }
+    let st = std.sys.Fs.lstat(resolved) catch {
+        std.sys.IoError { kind, .. } => fail .Usage {
+            message: "cannot stat $label (${bdev_escape_path(raw)}): $kind",
+        },
+    }
+    if !(st.kind is .Dir) {
+        fail .Usage { message: "$label is not a directory: ${bdev_escape_path(raw)}" }
+    }
+    resolved
+}
+
+/// Resolves `--dir` when supplied, or locates `<repo>/<repo_rel>` from the current directory.
+priv fn ui_resolve_target_dir(explicit: Option<str>, repo_rel: str) -> str
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    if explicit is .Some(raw) {
+        return ui_resolve_existing_dir(raw, "--dir")?
+    }
+    let cwd = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot resolve current directory: $kind",
+        },
+    }
+    let repo = bench_discover_repo(cwd, .None, "pkg/ui", .Dir) catch {
+        _ => fail .Usage {
+            message: "cannot locate repository root containing pkg/ui (pass --dir DIR)",
+        },
+    }
+    ui_resolve_existing_dir(std.path.join(repo, repo_rel), repo_rel)?
+}
+
+priv fn ui_env_matches_any(entry: str, keys: [str], casing: EnvCase) -> bool {
+    for k in keys {
+        if env_entry_matches_key(entry, k, casing) { return true }
+    }
+    false
+}
+
+/// Builds a scrubbed allowlist child environment from `base`, forcing `LC_ALL=C` and `NO_COLOR=1`
+/// and pinning `TMPDIR`/`TMP`/`TEMP` to `stage_dir`.
+priv fn ui_child_env_from(
+    base: [str],
+    kind: UiEnvKind,
+    stage_dir: str,
+    casing: EnvCase,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for entry in base {
+        let keep = ui_env_matches_any(entry, UI_ENV_BASE_KEYS, casing)
+            || match kind {
+                .Base => false,
+                .Metal => ui_env_matches_any(entry, UI_ENV_METAL_KEYS, casing),
+            }
+        if keep {
+            out.push(entry.clone())
+        }
+    }
+    for k in UI_ENV_TEMP_KEYS {
+        out.push("${k}=${stage_dir}")
+    }
+    out.push("LC_ALL=C")
+    out.push("NO_COLOR=1")
+    out
+}
+
+priv fn ui_child_env(kind: UiEnvKind, stage_dir: str) -> Vec<str> needs { std.sys.Env } {
+    let base = bdev_inherited_env()
+    ui_child_env_from(base.view_of(), kind, stage_dir, host_env_case())
+}
+
+/// Runs `program` with bounded output capture and polls `watch` before and after exit.
+priv fn ui_exec_bounded(
+    program: str,
+    args: [str],
+    cwd: str,
+    env: [str],
+    max_bytes: u64,
+    watch: std.sys.SignalWatcher,
+) -> CiBytesRun needs { std.sys.Process, std.sys.Signals } fails { ToolError } {
+    check_signal(watch)?
+    let run = ci_exec_bytes_bounded(program, args, cwd, .Some(env), .Some(max_bytes))
+    check_signal(watch)?
+    run
+}
+
+/// Runs `program` with bounded capture and requires spawn success, no truncation, and exit 0.
+priv fn ui_exec_checked(
+    label: str,
+    program: str,
+    args: [str],
+    cwd: str,
+    env: [str],
+    max_bytes: u64,
+    watch: std.sys.SignalWatcher,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { ToolError } {
+    let run = ui_exec_bounded(program, args, cwd, env, max_bytes, watch)?
+    if !run.spawned {
+        fail .Runtime { message: "$label failed to start: ${bdev_escape_diag(run.stderr)}" }
+    }
+    if run.truncated {
+        fail .Runtime { message: "$label output exceeded $max_bytes bytes" }
+    }
+    if run.code != 0u64 {
+        if !run.stderr.is_empty() {
+            ui_eprintln_escaped(run.stderr)
+        }
+        fail .Runtime { message: "$label exited with status ${run.code}" }
+    }
+    run.stdout
+}
+
+priv fn ui_dispatch(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+{
+    let owned: Vec<str> = Vec.with_capacity(args.len())
+    for a in args { owned.push(a.clone()) }
+    let cmd: UiCommand = try { cli.parse<UiCommand>(owned)? } catch {
+        u => return match u.kind {
+            cli.UsageKind.Help | cli.UsageKind.Version | cli.UsageKind.Completion => {
+                let text = if u.message.ends_with("\n") { u.message } else { "${u.message}\n" }
+                write_stdout_or_err(text, 0u8)
+            },
+            cli.UsageKind.Error => {
+                ui_eprintln_escaped(u.message)
+                2u8
+            },
+        },
+    }
+    try {
+        match cmd {
+            .CheckShaders { dir } => ui_run_check_shaders(dir)?,
+            .BuildMetallib { check, dir } => {
+                let mode: UiMetallibMode = if check { .Check } else { .Build }
+                ui_run_build_metallib(mode, dir)?
+            },
+        }
+    } catch { err => report_tool_error(UI_PROG, err) }
+}
+
+/// Entrypoint for `blood-dev ui` called from [[exec_words]].
+priv fn run_ui(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    provide { std.sys.Signals.Live } {
+        ui_dispatch(args)
+    }
+}

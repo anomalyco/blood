@@ -24,27 +24,27 @@ No capabilities required, no FFI (`caps: []`).
   `NullBuffer.and`), `NullView`, `BitmapBuilder`, `NullBuilder` (lazy allocation until first null),
   `count_set_bits`, `copy_bit_slice`
 - **Schema & Batches:** `DataType`, `TimeUnit`, `DictKeyType`, `Field`, `MetadataEntry`, `Schema`
-  (`index_of`, `project`, `validate`), `RecordBatch` (`new`, `with_row_count`, `new_empty`,
+  (`index_of`, `project`, `validate`), `RecordBatch` (`new` with optional `num_rows`, `new_empty`,
   `column`, `column_by_name`, `project`, zero-copy `into_slice` (O(columns) with column-vector
   allocation across top-level and nested structs, plus O(len) per partially null column
   including nested struct children), compact `slice`), `BatchLayout`
 - **Arrays & Builders:** `Array`, `NullArray`, `BooleanArray`, `PrimitiveArray`, `BinaryArray`,
   `FixedSizeBinaryArray`, `ListArray`, `FixedSizeListArray`, `StructArray`, `DictionaryArray`,
   `PrimitiveView`, `BoolView`, `BinaryView`, `FixedSizeBinaryView`, typed builders
-  (`Int8Builder`, `Int16Builder`, `Int32Builder`, `Int64Builder`, `UInt8Builder`, `UInt16Builder`,
-  `UInt32Builder`, `UInt64Builder`, `Float32Builder`, `Float64Builder`, `BooleanBuilder`,
+  (`PrimitiveBuilder<T: Primitive + std.Storable>` over the sealed `Primitive` trait for
+  `i8`..`i64`, `u8`..`u64`, `f32`, and `f64`, plus `BooleanBuilder`,
   `StringBuilder`, `LargeStringBuilder`, `BinaryBuilder`, `FixedSizeBinaryBuilder`) and bulk
-  `Array.from_*` constructors
+  `Array.from_slice<T>` (e.g. `Array.from_slice<i32>([1, 2])`), `Array.from_options<T>`, `Array.from_bools`, `Array.from_strs`, and `Array.from_str_options` constructors
 - **Compute Kernels:** `sum_i64`, `sum_i64_view`, `sum_i32`, `sum_i32_view`,
   `sum_i32_wrapping_view`, `sum_f64`, `sum_f64_view`, `min_i64_view`, `max_i64_view`,
   `gt_i64_view`, `ge_i64_view`, `lt_i64_view`, `eq_i64_view`, `gt_f64_view`, `filter_sum_i64_view`, `filter_primitive`, `filter_binary`,
   `filter_boolean`, `filter_array`, `filter_batch`, `count_bytes_eq_view`, `total_bytes_len_view`
 - **Interoperable Arrow IPC (v5 FlatBuffers):**
   - **Streaming format:** `StreamWriter`, `StreamReader` (`next_batch` owned and `next_layout`
-    zero-copy over `[u8]`), `write_stream`, `write_stream_with`, `read_stream`, `read_stream_with`
+    zero-copy over `[u8]`), `write_stream`, `read_stream` (all accepting defaulted options)
   - **File format (Feather v2):** `FileWriter`, `FileReader` (`num_batches`, `read_batch`,
-    `read_batch_layout`), `write_file`, `write_file_with`, `read_file`, `read_file_with`
-  - **Options:** `IpcWriteOptions` (`alignment: 8 | 64` (other values coerce to `8`),
+    `read_batch_layout`), `write_file`, `read_file` (all accepting defaulted options)
+  - **Options:** `IpcWriteOptions` (`alignment: IpcAlignment` (`.Align8` | `.Align64`, default `.Align8`),
     `compression: .None | .Lz4Frame | .Zstd`),
     `IpcReadOptions` (`max_message_bytes`, `max_decompressed_bytes`)
 
@@ -67,8 +67,8 @@ No capabilities required, no FFI (`caps: []`).
   nonzero metadata lengths and nonoverlapping ranges, or open fails with `Error.InvalidHeader`.
 - **Owned IPC reads:** `max_decompressed_bytes` (256 MiB by default) limits the bytes
   materialized by each `decode_record_batch_ipc`, `StreamReader.next_batch`, or
-  `FileReader.read_batch` call, and cumulatively across all batches returned by `read_stream`,
-  `read_stream_with`, `read_file`, or `read_file_with`. Uncompressed, compressed, and raw-fallback
+  `FileReader.read_batch` call, and cumulatively across all batches returned by `read_stream`
+  or `read_file`. Uncompressed, compressed, and raw-fallback
   buffers count at their decoded size; each use of a dictionary value array counts its own
   data and nested metadata. Each record also costs a fixed 16-byte base plus its cloned
   schema and nested field/timezone metadata: 16 bytes per field node and metadata entry,

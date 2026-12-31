@@ -73,8 +73,9 @@ blood build --dev bterm.main -o /tmp/bterm
 - **Routing (`bt_run_app` vs `dm_run_single`):** interactive local sessions and `--demo` (both
   interactive and `--screenshot`, with `--headless-mode`) run the full multi-window, multi-tab,
   split-pane host (`bt_run_app`) backed by a single multiplexed `std.sys.Poll` PTY worker on
-  POSIX (with an automatic inline polling fallback on Windows, single-worker pools, failed
-  `Poll` setup, or inline-executed forks). `--ws` (keeping strict remote lockout:
+  Linux, macOS, and Windows (ConPTY pipes poll on the worker thread with 2 ms active / 10 ms idle
+  timeouts and wake the UI via `blood_ui_post_event`, with an automatic inline polling fallback on
+  single-worker pools, failed `Poll` setup, or inline-executed forks). `--ws` (keeping strict remote lockout:
   `allow_local_reveal = false` and no local Kitty `t=f`/`t=t`/`t=s` transfers) and `--cmd --screenshot`
   (non-demo `--screenshot`) runs use the dedicated single-pane runner (`dm_run_single`), which
   reads only `clipboard_write` from `--config` (or the default config path) and ignores other
@@ -93,6 +94,12 @@ blood build --dev bterm.main -o /tmp/bterm
   font metrics (applying `font_size`, `line_height`, `cell_width`, `padding_x`, and `padding_y`)
   so the PTY grid matches the requested dimensions. On macOS, windows use `tabbed: true` so
   `Cmd+W` is delivered to the app as `EV_KEY` to close panes/tabs instead of closing the window.
+  On Windows, `bterm` links with `/SUBSYSTEM:WINDOWS` (attaching to the parent console only for
+  `--help`, `--version`, parse and fatal startup errors, and `--screenshot` when stdio is not redirected), reserves a
+  40 pt unified titlebar clear of the 138 pt host caption buttons with `HTCLIENT` cutouts for tabs
+  and actions, and registers global Quick Terminal hotkeys via Win32 virtual key codes.
+  `package.blood` embeds the multi-size `assets/bterm.ico` icon and `VERSIONINFO` metadata
+  (`Blood Terminal`, `Anomaly`) via `Package.windows`.
 - **Exit behavior:** in the multi-pane host, a pane whose child exits with status `0` closes
   automatically (closing its tab if last, its window if last, and exiting when no windows remain).
   Non-zero exits keep the pane open with an inline status banner until `Enter`, `Space`, or the
@@ -106,7 +113,9 @@ blood build --dev bterm.main -o /tmp/bterm
   `Authorization` header value from `<var>` on both the WebSocket upgrade handshake and HTTP
   resize requests; `bterm` rejects invalid names, unset/empty values, leading/trailing whitespace,
   and control bytes without printing the name or value, and best-effort zeroizes its own copy on
-  close/error.
+  close/error. For `wss://` sessions and `https://` resize requests, `bterm.main` currently provides
+  `tls.Unaudited`, the unaudited pure-Blood TLS 1.3 backend (not for production), rather than an
+  audited TLS backend.
 - **Password prompts, emoji icons & profiling:** local PTY sessions sample `line_mode()` every
   50 ms and enable `PaneState.set_password_input(true)` only for `LineMode.CanonicalNoEcho`.
   Color emoji `IconKind.Emoji` runs are gated on `Window.has_cap(ui.CAP_ICONS)`. In single-pane

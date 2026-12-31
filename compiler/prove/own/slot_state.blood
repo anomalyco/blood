@@ -1,0 +1,637 @@
+/// Packed slot-state lattice, shape counting, and sorted projection-path helpers.
+namespace blood.prove
+
+// --- Hole sets, slot state lattice & linear consumption rules ---
+
+@inline
+priv fn own_slot_bound(f: compiler.BirFunction, bi: u64, ii: u64, slot: u32, ns: u64) fails { OwnInvalid } {
+    if slot.to_u64() >= ns { fail own_fail(f, bi.to_u32(), ii.to_u32(), OwnRule.Dimensions) }
+}
+pub const ST_UNINIT: u8 = 0u8
+pub const ST_INIT: u8 = 1u8
+pub const ST_MAYBE: u8 = 2u8
+
+@inline
+priv fn own_slot_words(n: u64) -> u64 { if n == 0 { 0u64 } else { ((n - 1) >> 6) + 1 } }
+
+@inline
+priv fn own_slot_tail_mask(n: u64) -> u64 {
+    let rem = n & 63u64
+    if rem == 0u64 { std.u64.MAX } else { (1u64 << rem) - 1u64 }
+}
+
+@inline
+priv fn own_decode_slot_state(iw: u64, uw: u64, sh: u64) -> u8 {
+    let ib = (iw >> sh) & 1u64
+    let ub = (uw >> sh) & 1u64
+    (ib + (ib & ub)).to_u8()
+}
+
+/// Two-bitplane per-slot initialization state: Uninit=(0,1), Init=(1,0), Maybe=(1,1).
+/// Join is bitwise OR on both planes; tail bits at or above `n` stay zero in both planes.
+priv struct OwnSlotStates {
+    priv init: buf<u64>
+    priv uninit: buf<u64>
+    priv n: u64
+}
+
+priv fn own_slot_states_filled(n: u64, st: u8) -> OwnSlotStates {
+    let sw = own_slot_words(n)
+    let init = std.buf.filled<u64>(sw, if st == ST_UNINIT { 0u64 } else { std.u64.MAX })
+    let uninit = std.buf.filled<u64>(sw, if st == ST_INIT { 0u64 } else { std.u64.MAX })
+    if sw > 0 && (n & 63u64) != 0u64 {
+        let tail = own_slot_tail_mask(n)
+        if st != ST_UNINIT { init.set(sw - 1, tail) }
+        if st != ST_INIT { uninit.set(sw - 1, tail) }
+    }
+    OwnSlotStates { init, uninit, n }
+}
+
+@inline
+priv fn own_state_get(ss: OwnSlotStates, s: u64) -> u8 {
+    assert s < ss.n
+    let w = s >> 6
+    own_decode_slot_state(ss.init.get(w), ss.uninit.get(w), s & 63u64)
+}
+
+@inline
+priv fn own_state_set(mut ss: OwnSlotStates, s: u64, st: u8) {
+    assert s < ss.n
+    let w = s >> 6; let bit = 1u64 << (s & 63u64); let mask = bit ^ std.u64.MAX
+    let iw = ss.init.get(w); let uw = ss.uninit.get(w)
+    ss.init.set(w, if st == ST_UNINIT { iw & mask } else { iw | bit })
+    ss.uninit.set(w, if st == ST_INIT { uw & mask } else { uw | bit })
+}
+
+/// Bitmask of slots in word `w` that are definitely `ST_INIT` (tail bits >= `n` are 0).
+@inline
+priv fn own_state_init_only(ss: OwnSlotStates, w: u64) -> u64 {
+    ss.init.get(w) & (ss.uninit.get(w) ^ std.u64.MAX)
+}
+
+/// Record the first order-sensitive fault on block `bi`'s current walk so it is judged only after
+/// the fixpoint converges (cleared whenever `bi` is re-walked with a larger entry state).
+@inline
+priv fn own_defer_fail(mut deferred: Vec<Option<(u32, OwnRule)>>, nb: u64, bi: u64, ii: u64, rule: OwnRule) {
+    if deferred.len() == 0 { deferred = Vec.filled(nb, Option<(u32, OwnRule)>.None) }
+    if deferred[bi] is Option.None { deferred[bi] = Option.Some { value: (ii.to_u32(), rule) } }
+}
+
+/// Invert `cfg.rank` (dense ascending RPO in `0..placed`, `>= nb` for unreachable, as built by
+/// `cfg_build_dom`) in O(nb). Returns an empty buffer when `0..nb` is already RPO, `nb <= 2`, or
+/// `rank` has no reachable entry (e.g. `cfg_empty_dom`), so callers walk `0..nb` without allocating.
+priv fn own_rpo_order(rank: buf<u32>, nb: u64) -> buf<u32> {
+    if nb <= 2 || rank.len() != nb || rank.get(0) != 0u32 { return std.buf.new<u32>() }
+    let sorted = for bi: u64 in 1..nb { if rank.get(bi).to_u64() != bi { break false } } else { true }
+    if sorted { return std.buf.new<u32>() }
+    let order = std.buf.filled<u32>(nb, std.u32.MAX)
+    let placed: u64 = 0
+    for bi: u64 in 0..nb {
+        let r = rank.get(bi).to_u64()
+        if r < nb {
+            order.set(r, bi.to_u32())
+            placed += 1
+        }
+    }
+    if placed < nb {
+        let tail = placed
+        for bi: u64 in 0..nb {
+            if rank.get(bi).to_u64() >= nb { order.set(tail, bi.to_u32()); tail += 1 }
+        }
+    }
+    order
+}
+
+priv fn own_state_code(s: compiler.SlotState) -> u8 {
+    match s { compiler.SlotState.Uninit => ST_UNINIT, compiler.SlotState.Init => ST_INIT, compiler.SlotState.Maybe => ST_MAYBE }
+}
+priv fn own_start_state_u8(kind: compiler.BirSlotKind) -> u8 {
+    match kind {
+        compiler.BirSlotKind.ParamValue | compiler.BirSlotKind.ParamSink | compiler.BirSlotKind.ParamBorrow | compiler.BirSlotKind.ParamInout => ST_INIT
+        _ => ST_UNINIT
+    }
+}
+@inline
+priv fn own_bit_get(b: buf<u64>, base: u64, s: u64) -> bool { (b.get(base + (s >> 6)) & (1u64 << (s & 63))) != 0 }
+@inline
+priv fn own_bit_set(mut b: buf<u64>, base: u64, s: u64) { let wi = base + (s >> 6); b.set(wi, b.get(wi) | (1u64 << (s & 63))) }
+@inline
+priv fn own_bit_clr(mut b: buf<u64>, base: u64, s: u64) { let wi = base + (s >> 6); let bit = 1u64 << (s & 63); b.set(wi, (b.get(wi) | bit) ^ bit) }
+priv fn own_trap_filler(blk: compiler.BirBlock, entry: Vec<compiler.SlotState>) -> bool {
+    blk.insts.len() == 0 && blk.term is compiler.BirTerminator.Trap && for s in entry { if !(s is compiler.SlotState.Maybe) { break false } } else { true }
+}
+@inline
+priv fn own_slot_emptied(own: compiler.FnOwnership, slot_flags: buf<u8>, states: OwnSlotStates, slot: u32) -> bool {
+    let i = slot.to_u64()
+    !own.slots[i].borrowed && own_state_get(states, i) == ST_UNINIT && own_slot_owns(slot_flags, i)
+}
+/// Confined fork spill slots may only be whole-dropped while definitely initialized, regardless of
+/// `owns_buf`, `borrowed`, or `Drop.flag`.
+@inline
+priv fn own_fork_spill_drop_bad(cfg: BirCfg, states: OwnSlotStates, slot: u32, projected: bool) -> bool {
+    let i = slot.to_u64()
+    i < cfg.fork_spill_slots.len() && cfg.fork_spill_slots[i]
+        && (projected || own_state_get(states, i) != ST_INIT)
+}
+priv fn own_direct_path(at: compiler.BirPlace) -> bool { for p in at.projections { if p is compiler.BirProj.Deref || p is compiler.BirProj.Index { break false } } else { true } }
+priv fn own_lending_bind(inst: compiler.BirInst, own: compiler.FnOwnership, tracked: Vec<bool>, nr: u64) -> bool {
+    inst.ownership is Option.None && inst.op is compiler.BirOp.StorePlace { place, src } && place.projections.len() == 0 && !(src.to_u64() < nr && own_is_tracked(tracked, src.to_u64()) && !own.regs[src.to_u64()].borrowed)
+}
+
+priv const OWN_COUNT_UNKNOWN: i64 = -2i64
+priv const OWN_COUNT_INVALID: i64 = -1i64
+priv const OWN_MAX_I64_U64: u64 = 9_223_372_036_854_775_807u64
+priv const OWN_TOP_WHOLE: u64 = std.u64.MAX
+priv const OWN_FNV_BASIS: u64 = 0xcbf29ce484222325u64
+priv const OWN_FNV_PRIME: u64 = 0x100000001b3u64
+
+@inline
+@overflow(wrap)
+priv fn own_mix64(h: u64, x: u64) -> u64 { (h ^ x) * OWN_FNV_PRIME }
+
+priv fn own_shape_nfields(m: compiler.BirModule, memo: compiler.AbiMemo, ty: u32, is_variant: bool, variant: u32) -> u64 {
+    if ty.to_u64() >= m.types.len() { return 0 }
+    if !is_variant {
+        match m.types[ty.to_u64()] {
+            compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) {
+                Option.Some { value: si } => m.structs[si.to_u64()].fields.len()
+                Option.None => 0
+            }
+            compiler.BirTypeNode.Tuple { items } => items.len()
+            _ => 0
+        }
+    } else {
+        match m.types[ty.to_u64()] {
+            compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) {
+                Option.Some { value: ei } if variant.to_u64() < m.enums[ei.to_u64()].variants.len() => m.enums[ei.to_u64()].variants[variant.to_u64()].fields.len()
+                _ => 0
+            }
+            _ => 0
+        }
+    }
+}
+
+/// Direct field type of `ty` at `idx` under a struct/tuple (`!is_variant`) or enum variant,
+/// without allocating a copied field-type vector.
+priv fn own_shape_field_ty(m: compiler.BirModule, memo: compiler.AbiMemo, ty: u32, is_variant: bool, variant: u32, idx: u64) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return Option.None }
+    if !is_variant {
+        match m.types[ty.to_u64()] {
+            compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) {
+                Option.Some { value: si } if idx < m.structs[si.to_u64()].fields.len() => Option.Some { value: m.structs[si.to_u64()].fields[idx].ty }
+                _ => Option.None
+            }
+            compiler.BirTypeNode.Tuple { items } if idx < items.len() => Option.Some { value: items[idx] }
+            _ => Option.None
+        }
+    } else {
+        match m.types[ty.to_u64()] {
+            compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) {
+                Option.Some { value: ei } if variant.to_u64() < m.enums[ei.to_u64()].variants.len() && idx < m.enums[ei.to_u64()].variants[variant.to_u64()].fields.len() =>
+                    Option.Some { value: m.enums[ei.to_u64()].variants[variant.to_u64()].fields[idx].ty }
+                _ => Option.None
+            }
+            _ => Option.None
+        }
+    }
+}
+
+/// Count the owning-or-linear children of `ty` under a struct/tuple or enum variant without
+/// allocating, returning `(OWN_COUNT_INVALID, 0)` when the shape or any child type is missing.
+priv fn own_shape_count_raw(m: compiler.BirModule, mut memo: compiler.AbiMemo, lin: Vec<u8>, ty: u32, is_variant: bool, variant: u32) -> (i64, u64) {
+    let nt = m.types.len()
+    let tu = ty.to_u64()
+    if tu >= nt { return (OWN_COUNT_INVALID, 0) }
+    if !is_variant {
+        match m.types[tu] {
+            compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(memo, def) {
+                Option.Some { value: si } => {
+                    let fs = m.structs[si.to_u64()].fields
+                    let nf = fs.len()
+                    let cnt: u64 = 0
+                    for k in 0..nf {
+                        let ft = fs[k].ty
+                        if ft.to_u64() >= nt { return (OWN_COUNT_INVALID, 0) }
+                        if owns_or_linear(m, mut memo, lin, ft) { cnt += 1 }
+                    }
+                    if cnt > OWN_MAX_I64_U64 { return (OWN_COUNT_INVALID, 0) }
+                    (cnt.to_i64(), nf)
+                }
+                Option.None => (OWN_COUNT_INVALID, 0)
+            }
+            compiler.BirTypeNode.Tuple { items } => {
+                let nf = items.len()
+                let cnt: u64 = 0
+                for k in 0..nf {
+                    let ft = items[k]
+                    if ft.to_u64() >= nt { return (OWN_COUNT_INVALID, 0) }
+                    if owns_or_linear(m, mut memo, lin, ft) { cnt += 1 }
+                }
+                if cnt > OWN_MAX_I64_U64 { return (OWN_COUNT_INVALID, 0) }
+                (cnt.to_i64(), nf)
+            }
+            _ => (OWN_COUNT_INVALID, 0)
+        }
+    } else {
+        match m.types[tu] {
+            compiler.BirTypeNode.Enum { def } => match compiler.memo_enum_row(memo, def) {
+                Option.Some { value: ei } if variant.to_u64() < m.enums[ei.to_u64()].variants.len() => {
+                    let fs = m.enums[ei.to_u64()].variants[variant.to_u64()].fields
+                    let nf = fs.len()
+                    let cnt: u64 = 0
+                    for k in 0..nf {
+                        let ft = fs[k].ty
+                        if ft.to_u64() >= nt { return (OWN_COUNT_INVALID, 0) }
+                        if owns_or_linear(m, mut memo, lin, ft) { cnt += 1 }
+                    }
+                    if cnt > OWN_MAX_I64_U64 { return (OWN_COUNT_INVALID, 0) }
+                    (cnt.to_i64(), nf)
+                }
+                _ => (OWN_COUNT_INVALID, 0)
+            }
+            _ => (OWN_COUNT_INVALID, 0)
+        }
+    }
+}
+
+priv fn own_counted_child_count_memo(m: compiler.BirModule, mut om: OwnMemo, ty: u32, is_variant: bool, variant: u32) -> i64 {
+    let nt = m.types.len()
+    let tu = ty.to_u64()
+    if tu >= nt { return OWN_COUNT_INVALID }
+    if !is_variant {
+        if om.counted_kids.len() != nt { om.counted_kids = Vec.filled(nt, OWN_COUNT_UNKNOWN) }
+        let cached = om.counted_kids[tu]
+        if cached != OWN_COUNT_UNKNOWN { return cached }
+        let (cnt, _) = own_shape_count_raw(m, mut om.abi, om.linear_types, ty, false, 0u32)
+        om.counted_kids[tu] = cnt
+        cnt
+    } else {
+        if om.counted_var_types_len != nt {
+            if om.counted_var_kids.len() > 0 { om.counted_var_kids = Map.new() }
+            om.counted_var_types_len = nt
+        }
+        let key = (tu << 32) | variant.to_u64()
+        if om.counted_var_kids.get_cloned(key) is Option.Some { value } { return value }
+        let (cnt, _) = own_shape_count_raw(m, mut om.abi, om.linear_types, ty, true, variant)
+        om.counted_var_kids.insert(key, cnt)
+        cnt
+    }
+}
+
+priv fn own_pure_owning_memo(m: compiler.BirModule, mut om: OwnMemo, ty: u32) -> bool {
+    let nt = m.types.len()
+    let tu = ty.to_u64()
+    if tu >= nt { return false }
+    if om.pure_owning.len() != nt { om.pure_owning = Vec.filled(nt, 0u8) }
+    let cached = om.pure_owning[tu]
+    if cached != 0u8 { return cached == 2u8 }
+    let res = own_pure_owning(m, mut om.abi, ty, 0)
+    om.pure_owning[tu] = if res { 2u8 } else { 1u8 }
+    res
+}
+
+priv fn own_seen_reset(mut words: Vec<u64>, nbits: u64) {
+    let nw = (nbits + 63) >> 6
+    let old = words.len()
+    if old < nw {
+        for i in 0..old { words[i] = 0u64 }
+        for _ in old..nw { words.push(0u64) }
+    } else {
+        for i in 0..nw { words[i] = 0u64 }
+    }
+}
+
+@inline
+priv fn own_seen_mark(mut words: Vec<u64>, mut mask: u64, nfields: u64, idx: u64) -> bool {
+    if nfields <= 64 {
+        let bit = 1u64 << idx
+        if (mask & bit) != 0u64 { return false }
+        mask = mask | bit
+        true
+    } else {
+        let wi = idx >> 6
+        let bit = 1u64 << (idx & 63)
+        let cur = words[wi]
+        if (cur & bit) != 0u64 { return false }
+        words[wi] = cur | bit
+        true
+    }
+}
+
+
+/// Whether `a` is a prefix of `b` under the verifier's exact projection equality.
+priv fn own_bir_path_prefix(a: [compiler.BirProj], b: [compiler.BirProj]) -> bool {
+    if a.len > b.len { return false }
+    for i in 0..a.len { if !own_proj_eq(a[i], b[i]) { break false } } else { true }
+}
+
+priv fn own_bir_path_eq(a: [compiler.BirProj], b: [compiler.BirProj]) -> bool {
+    a.len == b.len && own_bir_path_prefix(a, b)
+}
+
+priv fn own_bir_hole_prefix(a: [compiler.BirProj], b: [compiler.BirProj]) -> bool {
+    if a.len > b.len { return false }
+    for i in 0..a.len {
+        if !blood.place.hole_step_eq(blood.place.bir_hole_step(a[i]), blood.place.bir_hole_step(b[i])) { break false }
+    } else { true }
+}
+
+/// Strict total order on `BirProj` matching `own_proj_eq` (ignoring `Index.bounds`).
+priv fn own_proj_cmp(a: compiler.BirProj, b: compiler.BirProj) -> Ordering {
+    let ta: u8 = match a {
+        compiler.BirProj.Field { .. } => 0u8
+        compiler.BirProj.UnionField { .. } => 1u8
+        compiler.BirProj.Variant { .. } => 2u8
+        compiler.BirProj.Index { .. } => 3u8
+        compiler.BirProj.Deref { .. } => 4u8
+    }
+    let tb: u8 = match b {
+        compiler.BirProj.Field { .. } => 0u8
+        compiler.BirProj.UnionField { .. } => 1u8
+        compiler.BirProj.Variant { .. } => 2u8
+        compiler.BirProj.Index { .. } => 3u8
+        compiler.BirProj.Deref { .. } => 4u8
+    }
+    if ta != tb { return ta.cmp(tb) }
+    match (a, b) {
+        (compiler.BirProj.Field { field_idx: i, field_ty: t }, compiler.BirProj.Field { field_idx: j, field_ty: u }) =>
+            if i != j { i.cmp(j) } else { t.cmp(u) }
+        (compiler.BirProj.UnionField { field_idx: i, field_ty: t }, compiler.BirProj.UnionField { field_idx: j, field_ty: u }) =>
+            if i != j { i.cmp(j) } else { t.cmp(u) }
+        (compiler.BirProj.Variant { variant_idx: v, field_idx: i, field_ty: t }, compiler.BirProj.Variant { variant_idx: w, field_idx: j, field_ty: u }) =>
+            if v != w { v.cmp(w) } else if i != j { i.cmp(j) } else { t.cmp(u) }
+        (compiler.BirProj.Index { index: i, elem_ty: t, .. }, compiler.BirProj.Index { index: j, elem_ty: u, .. }) =>
+            if i != j { i.cmp(j) } else { t.cmp(u) }
+        (compiler.BirProj.Deref { elem_ty: t, mutable: m1 }, compiler.BirProj.Deref { elem_ty: u, mutable: m2 }) =>
+            if t != u { t.cmp(u) } else if m1 == m2 { Ordering.Equal } else if m1 { Ordering.Greater } else { Ordering.Less }
+        _ => Ordering.Equal
+    }
+}
+
+priv fn own_projs_cmp(a: [compiler.BirProj], b: [compiler.BirProj]) -> Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let c = own_proj_cmp(a[i], b[i])
+        if !(c is Ordering.Equal) { return c }
+    }
+    a.len.cmp(b.len)
+}
+
+@inline
+priv fn own_field_u32(p: compiler.BirProj) -> u64 {
+    match p { compiler.BirProj.Field { field_idx, .. } => field_idx.to_u32().to_u64(), _ => std.u64.MAX }
+}
+
+priv fn own_bir_is_field_u32(projs: [compiler.BirProj]) -> bool {
+    let max32 = std.u32.MAX.to_u64()
+    for i in 0..projs.len {
+        match projs[i] {
+            compiler.BirProj.Field { field_idx, .. } if field_idx <= max32 => ()
+            _ => return false
+        }
+    }
+    true
+}
+
+priv fn own_field_idx_cmp(a: [compiler.BirProj], b: [compiler.BirProj]) -> Ordering {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let ia = own_field_u32(a[i])
+        let ib = own_field_u32(b[i])
+        if ia != ib { return ia.cmp(ib) }
+    }
+    a.len.cmp(b.len)
+}
+
+priv fn own_field_idx_prefix(a: [compiler.BirProj], b: [compiler.BirProj]) -> bool {
+    if a.len > b.len { return false }
+    for i in 0..a.len {
+        if own_field_u32(a[i]) != own_field_u32(b[i]) { return false }
+    }
+    true
+}
+
+/// True when every step of `projs` is a `Field` within `u32` whose `field_ty` matches the
+/// actual struct or tuple field resolved from `root_ty`. Inside such a slot, `field_idx`
+/// uniquely determines `field_ty`, so `own_proj_eq` and `bir_step` agree on all stored paths.
+priv fn own_is_canonical_field_path(m: compiler.BirModule, memo: compiler.AbiMemo, root_ty: u32, projs: [compiler.BirProj]) -> bool {
+    let nt = m.types.len()
+    let max32 = std.u32.MAX.to_u64()
+    let cur = root_ty
+    for i in 0..projs.len {
+        let compiler.BirProj.Field { field_idx, field_ty } = projs[i] else { return false }
+        if field_idx > max32 { return false }
+        let Option.Some { value: expected } = own_shape_field_ty(m, memo, cur, false, 0u32, field_idx) else { return false }
+        if expected != field_ty || expected.to_u64() >= nt { return false }
+        cur = expected
+    }
+    true
+}
+
+priv fn own_is_counted_field_step(m: compiler.BirModule, mut om: OwnMemo, parent_ty: u32, step: compiler.BirProj) -> bool {
+    let compiler.BirProj.Field { field_idx, .. } = step else { return false }
+    let Option.Some { value: ft } = own_shape_field_ty(m, om.abi, parent_ty, false, 0u32, field_idx) else { return false }
+    owns_or_linear(m, mut om.abi, om.linear_types, ft)
+}
+
+priv fn own_is_canonical_counted_prefix(m: compiler.BirModule, mut om: OwnMemo, root_ty: u32, projs: [compiler.BirProj]) -> bool {
+    if projs.len == 0 { return false }
+    let compiler.BirProj.Field { field_idx, field_ty } = projs[0] else { return false }
+    if field_idx > std.u32.MAX.to_u64() { return false }
+    let Option.Some { value: expected } = own_shape_field_ty(m, om.abi, root_ty, false, 0u32, field_idx) else { return false }
+    expected == field_ty && owns_or_linear(m, mut om.abi, om.linear_types, expected)
+}
+
+/// Whether `projs` aliases at least one canonical depth-1 counted field of a struct/tuple
+/// `root_ty` known to have at least one counted field.
+priv fn own_all_counted_aliases(m: compiler.BirModule, mut om: OwnMemo, root_ty: u32, projs: [compiler.BirProj]) -> bool {
+    if projs.len == 0 { return true }
+    match projs[0] {
+        compiler.BirProj.Field { field_idx, .. } => {
+            let idx = field_idx.to_u32().to_u64()
+            match own_shape_field_ty(m, om.abi, root_ty, false, 0u32, idx) {
+                Option.Some { value: ft } => owns_or_linear(m, mut om.abi, om.linear_types, ft)
+                Option.None => false
+            }
+        }
+        _ => true
+    }
+}
+
+priv fn own_paths_lower_bound(paths: [Vec<compiler.BirProj>], at: [compiler.BirProj]) -> u64 {
+    let lo: u64 = 0
+    let hi = paths.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if own_projs_cmp(paths[mid].view_of(), at) is Ordering.Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn own_paths_lower_bound_field(paths: [Vec<compiler.BirProj>], at: [compiler.BirProj]) -> u64 {
+    let lo: u64 = 0
+    let hi = paths.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if own_field_idx_cmp(paths[mid].view_of(), at) is Ordering.Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn own_paths_in_sorted(paths: [Vec<compiler.BirProj>], at: [compiler.BirProj]) -> bool {
+    if paths.len == 0 { return false }
+    let last = paths[paths.len - 1].view_of()
+    let c_last = own_projs_cmp(last, at)
+    if c_last is Ordering.Less { return own_bir_path_prefix(last, at) }
+    if c_last is Ordering.Equal { return true }
+    let pos = own_paths_lower_bound(paths, at)
+    (pos > 0 && own_bir_path_prefix(paths[pos - 1].view_of(), at)) || (pos < paths.len && own_bir_path_eq(paths[pos].view_of(), at))
+}
+
+priv fn own_paths_find_prefix(paths: [Vec<compiler.BirProj>], at: [compiler.BirProj]) -> Option<u64> {
+    if paths.len == 0 { return Option.None }
+    let pos = own_paths_lower_bound(paths, at)
+    if pos > 0 && own_bir_path_prefix(paths[pos - 1].view_of(), at) { return Option.Some { value: pos - 1 } }
+    if pos < paths.len && own_bir_path_eq(paths[pos].view_of(), at) { return Option.Some { value: pos } }
+    Option.None
+}
+
+priv fn own_paths_has_prefix_match(paths: [Vec<compiler.BirProj>], at: [compiler.BirProj]) -> bool {
+    if paths.len == 0 { return false }
+    let pos = own_paths_lower_bound(paths, at)
+    pos < paths.len && own_bir_path_prefix(at, paths[pos].view_of())
+}
+
+priv fn own_paths_has_exact(paths: [Vec<compiler.BirProj>], at: [compiler.BirProj]) -> bool {
+    if paths.len == 0 { return false }
+    let pos = own_paths_lower_bound(paths, at)
+    pos < paths.len && own_bir_path_eq(paths[pos].view_of(), at)
+}
+
+priv fn own_paths_hits_sorted(paths: [Vec<compiler.BirProj>], at: [compiler.BirProj], canon: bool) -> bool {
+    if paths.len == 0 { return false }
+    if canon && own_bir_is_field_u32(at) {
+        let pos = own_paths_lower_bound_field(paths, at)
+        if pos > 0 && own_field_idx_prefix(paths[pos - 1].view_of(), at) { return true }
+        return pos < paths.len && own_field_idx_prefix(at, paths[pos].view_of())
+    }
+    for i in 0..paths.len {
+        if blood.place.bir_steps_alias(paths[i].view_of(), at) { return true }
+    }
+    false
+}
+
+priv fn own_paths_insert_at(mut paths: Vec<Vec<compiler.BirProj>>, pos: u64, move item: Vec<compiler.BirProj>) {
+    let n = paths.len()
+    paths.push(move item)
+    let i = n
+    while i > pos {
+        paths.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+priv fn own_paths_remove_range(mut paths: Vec<Vec<compiler.BirProj>>, start: u64, end: u64) {
+    if start >= end { return }
+    let n = paths.len()
+    let drop_n = end - start
+    let i = end
+    while i < n {
+        paths.swap(i - drop_n, i)
+        i += 1
+    }
+    paths.truncate(n - drop_n)
+}
+
+priv fn own_paths_drop_prefix_mut(mut paths: Vec<Vec<compiler.BirProj>>, at: [compiler.BirProj]) -> bool {
+    let n = paths.len()
+    if n == 0 { return false }
+    let pos = own_paths_lower_bound(paths.view_of(), at)
+    if pos >= n || !own_bir_path_prefix(at, paths[pos].view_of()) { return false }
+    let end = pos + 1
+    while end < n && own_bir_path_prefix(at, paths[end].view_of()) { end += 1 }
+    own_paths_remove_range(mut paths, pos, end)
+    true
+}
+
+/// Precondition: callers ensure no existing entry in `paths` is already a proper prefix of `item`.
+priv fn own_paths_replace_prefix_mut(mut paths: Vec<Vec<compiler.BirProj>>, move item: Vec<compiler.BirProj>) -> bool {
+    let n = paths.len()
+    if n == 0 {
+        paths.push(move item)
+        return true
+    }
+    let last_cmp = own_projs_cmp(paths[n - 1].view_of(), item.view_of())
+    if last_cmp is Ordering.Less {
+        paths.push(move item)
+        return true
+    }
+    if last_cmp is Ordering.Equal { return false }
+    let pos = own_paths_lower_bound(paths.view_of(), item.view_of())
+    if pos < n && own_bir_path_eq(paths[pos].view_of(), item.view_of()) { return false }
+    let end = pos
+    while end < n && own_bir_path_prefix(item.view_of(), paths[end].view_of()) { end += 1 }
+    if end > pos {
+        paths[pos] = move item
+        if end > pos + 1 { own_paths_remove_range(mut paths, pos + 1, end) }
+        return true
+    }
+    own_paths_insert_at(mut paths, pos, move item)
+    true
+}
+
+priv fn own_clone_paths(paths: [Vec<compiler.BirProj>]) -> Vec<Vec<compiler.BirProj>> {
+    let out: Vec<Vec<compiler.BirProj>> = Vec.with_capacity(paths.len)
+    for i in 0..paths.len { out.push(paths[i].clone()) }
+    out
+}
+
+/// Moves the `n` surviving paths out of `paths` into a fresh `Vec.with_capacity(n)` (or `[]`
+/// when empty) without cloning inner `Vec`s, releasing excess backing capacity.
+priv fn own_paths_move_to_fresh(mut paths: Vec<Vec<compiler.BirProj>>) -> Vec<Vec<compiler.BirProj>> {
+    let n = paths.len()
+    if n == 0u64 { return [] }
+    let fresh: Vec<Vec<compiler.BirProj>> = Vec.with_capacity(n)
+    for i in 0..n {
+        paths.push([])
+        paths.swap(i, n)
+        fresh.push(paths.items.pop())
+    }
+    fresh
+}
+
+priv fn own_paths_hash(paths: [Vec<compiler.BirProj>]) -> u64 {
+    let h = own_mix64(OWN_FNV_BASIS, paths.len)
+    for i in 0..paths.len {
+        let pv = paths[i].view_of()
+        h = own_mix64(h, pv.len)
+        for j in 0..pv.len {
+            match pv[j] {
+                compiler.BirProj.Field { field_idx, field_ty } => {
+                    h = own_mix64(h, 1u64); h = own_mix64(h, field_idx); h = own_mix64(h, field_ty.to_u64())
+                }
+                compiler.BirProj.UnionField { field_idx, field_ty } => {
+                    h = own_mix64(h, 2u64); h = own_mix64(h, field_idx); h = own_mix64(h, field_ty.to_u64())
+                }
+                compiler.BirProj.Variant { variant_idx, field_idx, field_ty } => {
+                    h = own_mix64(h, 3u64); h = own_mix64(h, variant_idx.to_u64()); h = own_mix64(h, field_idx); h = own_mix64(h, field_ty.to_u64())
+                }
+                compiler.BirProj.Index { index, elem_ty, .. } => {
+                    h = own_mix64(h, 4u64); h = own_mix64(h, index.to_u64()); h = own_mix64(h, elem_ty.to_u64())
+                }
+                compiler.BirProj.Deref { elem_ty, mutable } => {
+                    h = own_mix64(h, if mutable { 6u64 } else { 5u64 }); h = own_mix64(h, elem_ty.to_u64())
+                }
+            }
+        }
+    }
+    h
+}
+
+priv fn own_paths_eq(a: [Vec<compiler.BirProj>], b: [Vec<compiler.BirProj>]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if !own_bir_path_eq(a[i].view_of(), b[i].view_of()) { return false }
+    }
+    true
+}

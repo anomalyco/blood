@@ -1,0 +1,459 @@
+/// Staging and Linux ABBA benchmark runner for `blood-dev bench-io-uring`.
+namespace bdev
+
+priv layer IuRunner = {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals,
+}
+
+priv const IU_POLL_SLICE_NS: u64 = 50_000_000
+priv const IU_STOP_WAIT_NS: u64 = 2_000_000_000
+priv const IU_READY_TRIES: u64 = 200
+priv const IU_READY_SLEEP_MS: i64 = 25i64
+
+priv fn iu_note_err(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("error: $msg") }
+priv fn iu_clamp_exit(rc: u64) -> u8 { if rc == 0 { 0u8 } else if rc <= 255 { rc.to_u8() } else { 1u8 } }
+
+priv fn iu_write_stdout(text: str) needs { std.sys.Stdio } fails { BenchDie } {
+    let _ = try { std.sys.Stdio.write_out_or_broken_pipe(text)? }
+        catch { std.sys.IoError { .. } => fail bench_die_code(1u8, "stdout write failed") }
+}
+
+priv fn iu_open_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } fails { BenchDie } {
+    try { .Some(open_interrupt_signals()?) } catch {
+        std.sys.IoError { kind, .. } => {
+            if std.os.linux() { fail bench_die_code(1u8, "failed to open signal watcher ($kind)") }
+            .None
+        },
+    }
+}
+
+priv fn iu_check_signals(watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } fails { BenchDie } {
+    let .Some(w) = watch else { return }
+    let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch {
+        std.sys.IoError { kind, .. } => fail bench_die_code(1u8, "signal watcher read failed ($kind)"),
+    }
+    if got is .Some(sig) { fail bench_die_code(signal_exit_code(sig), "interrupted by signal") }
+}
+
+/// Rejects any existing non-regular `--out` target (directory, FIFO, device, socket, or symlink)
+/// via `lstat` (`stat_os`) so `write_atomic_os` can never rename over it.
+priv fn iu_check_out_target(path: std.path.OsPath) needs { std.sys.Fs } fails { BenchDie } {
+    match try std.sys.Fs.stat_os(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Ok(st) => if !(st.kind is .File) {
+            fail bench_die("--out must not be an existing directory, symlink, or special file")
+        },
+        .Err(_) => fail bench_die("cannot inspect --out"),
+    }
+}
+
+priv fn iu_write_report_os(path: std.path.OsPath, text: str) needs { std.sys.Fs } fails { BenchDie } {
+    iu_check_out_target(path)?
+    bench_ensure_parent_os(path, "--out", .Create)?
+    iu_check_out_target(path)?
+    try { std.sys.Fs.write_atomic_os(path, text)? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot write to --out") }
+}
+
+priv fn iu_child_env(mode: IuEnvMode) -> Vec<str> needs { std.sys.Env } {
+    match mode {
+        .Bench => env_with_overrides(["CDPATH"], ["LC_ALL"], ["C"]),
+        .StagedCompiler => env_with_overrides(["CDPATH"], ["LC_ALL", "BLOOD_STD_STORE"], ["C", "0"]),
+    }
+}
+
+priv fn iu_parse_load_1m(raw: Option<str>) -> Option<f64> {
+    let .Some(s) = raw else { return .None }
+    (try iu_parse_max_load(s)).ok()
+}
+
+priv fn iu_load_1m() -> Option<f64> needs { std.sys.Fs, std.sys.Process } {
+    iu_parse_load_1m(br_read_load())
+}
+
+priv fn iu_require_quiet(load: Option<f64>, max_load: f64) fails { BenchDie } {
+    let .Some(cur) = load else {
+        fail bench_die_code(3u8, "cannot read 1-minute load average for --check-quiet")
+    }
+    if cur > max_load {
+        fail bench_die_code(3u8, "host 1-minute load $cur exceeds --max-load $max_load")
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum WatchStopMode { Abort, Graceful }
+
+@derive(Copy, std.Eq)
+priv enum WatchedOutcome {
+    Exited { rc: u64, elapsed_ns: Option<u64> },
+    TimedOut { elapsed_ns: Option<u64> },
+    SpawnFailed { kind: std.sys.IoKind },
+}
+
+priv fn iu_stop_watched(move child: std.sys.IoChild, stop_mode: WatchStopMode) needs { std.sys.Process } {
+    match stop_mode {
+        .Abort => std.sys.IoChild.abort(move child),
+        .Graceful => iu_stop_server(move child),
+    }
+}
+
+priv fn iu_elapsed_since(t0: u64) -> Option<u64> needs { std.sys.Clock } {
+    let t1: u64 = std.sys.Clock.now()
+    if t1 >= t0 { .Some(t1 - t0) } else { .None }
+}
+
+/// Runs `argv` in its own process group, polling `watch` and an optional monotonic `timeout_ns`
+/// so signals and timeouts stop the child promptly via `stop_mode`.
+priv fn iu_run_watched_timed(
+    argv: [str], cwd: str, env: Vec<str>,
+    move stdout: std.sys.Stream, move stderr: std.sys.Stream,
+    watch: Option<std.sys.SignalWatcher>, stop_mode: WatchStopMode, timeout_ns: Option<u64>,
+) -> WatchedOutcome needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { BenchDie } {
+    iu_check_signals(watch)?
+    let spawn_options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null, stdout, stderr, own_group: true, reset_sigpipe: true,
+    }
+    let cmd: std.sys.Command = br_command(argv, cwd, .Some(env.clone()))
+    let t0: u64 = std.sys.Clock.now()
+    let child: std.sys.IoChild = try { std.sys.spawn_io(cmd, spawn_options)? } catch {
+        std.sys.IoError { kind, .. } => return .SpawnFailed { kind },
+    }
+    loop {
+        if (try iu_check_signals(watch)) is .Err(sig_err) {
+            iu_stop_watched(move child, stop_mode)
+            fail sig_err
+        }
+        let slice: u64 = match timeout_ns {
+            .Some(limit) => {
+                let elapsed: u64 = iu_elapsed_since(t0) ?? 0u64
+                if elapsed >= limit {
+                    iu_stop_watched(move child, stop_mode)
+                    return .TimedOut { elapsed_ns: iu_elapsed_since(t0) }
+                }
+                std.num.min<u64>(limit - elapsed, IU_POLL_SLICE_NS)
+            },
+            .None => IU_POLL_SLICE_NS,
+        }
+        match try child.wait_within(slice) {
+            .Ok(.Some(ex)) => {
+                let elapsed_ns: Option<u64> = iu_elapsed_since(t0)
+                std.sys.IoChild.abort(move child)
+                return .Exited { rc: exit_code_of(ex).to_u64(), elapsed_ns }
+            },
+            .Ok(.None) => (),
+            .Err(std.sys.IoError { kind, .. }) => {
+                std.sys.IoChild.abort(move child)
+                iu_check_signals(watch)?
+                fail bench_die_code(1u8, "failed waiting on child process ($kind)")
+            },
+        }
+    }
+}
+
+/// Runs `argv` in its own process group, polling `watch` so signals stop the child promptly.
+priv fn iu_run_watched_mode(
+    argv: [str], cwd: str, env: Vec<str>,
+    move stdout: std.sys.Stream, move stderr: std.sys.Stream,
+    watch: Option<std.sys.SignalWatcher>, stop_mode: WatchStopMode,
+) -> u64 needs { std.sys.Process, std.sys.Signals } fails { BenchDie } {
+    let outcome: WatchedOutcome = provide { std.sys.Clock.Fixed } {
+        iu_run_watched_timed(argv, cwd, env, move stdout, move stderr, watch, stop_mode, .None)?
+    }
+    match outcome {
+        .Exited { rc, .. } => rc,
+        .TimedOut { .. } => 124u64,
+        .SpawnFailed { kind } => fail bench_die_code(127u8, "failed to start child process ($kind)"),
+    }
+}
+
+/// Runs `argv` in its own process group, polling `watch` so signals abort the child promptly.
+priv fn iu_run_watched(
+    argv: [str], cwd: str, env: Vec<str>,
+    move stdout: std.sys.Stream, move stderr: std.sys.Stream,
+    watch: Option<std.sys.SignalWatcher>,
+) -> u64 needs { std.sys.Process, std.sys.Signals } fails { BenchDie } {
+    iu_run_watched_mode(argv, cwd, env, move stdout, move stderr, watch, .Abort)?
+}
+
+priv fn iu_proc_status_alive(status_path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.read(status_path) {
+        .Ok(bs) => !iu_is_dead_state(iu_parse_proc_field(bs.view_of(), b"State:")),
+        .Err(_) => false,
+    }
+}
+
+/// Inspects a `/proc/<pid>`-shaped directory without reaping the child so its PID cannot recycle.
+priv fn iu_inspect_proc_dir(proc_dir: str, check_pid: Option<u32>) -> IuProcInfo needs { std.sys.Fs, std.sys.Process } {
+    let dead: IuProcInfo =
+        IuProcInfo { fd_inspected: false, server_alive: false, uring_fds: 0, epoll_fds: 0, rss_kib: 0 }
+    if check_pid is .Some(pid) && (pid == 0u32 || (try std.sys.Process.kill(pid.to_u64(), 0i32)) is .Err(_)) {
+        return dead
+    }
+    let status_path: str = std.path.join(proc_dir, "status")
+    let .Ok(status) = (try std.sys.Fs.read(status_path)) else { return dead }
+    if iu_is_dead_state(iu_parse_proc_field(status.view_of(), b"State:")) { return dead }
+    let rss: u64 = iu_parse_proc_vmhwm(status.view_of())
+    let fd_dir: str = std.path.join(proc_dir, "fd")
+    let .Ok(entries) = (try std.sys.Fs.list(fd_dir)) else {
+        return IuProcInfo { fd_inspected: false, server_alive: true, uring_fds: 0, epoll_fds: 0, rss_kib: rss }
+    }
+    let (u_cnt, e_cnt, seen_any): (u64, u64, u64) = (0, 0, 0)
+    for e in entries {
+        let link: str = std.path.join(fd_dir, e.name)
+        let is_link: bool = (e.kind is .Symlink)
+            || ((e.kind is .Other) && (try std.sys.Fs.lstat(link)) is .Ok(st) && (st.kind is .Symlink))
+        if !is_link { continue }
+        let .Ok(target) = (try std.sys.Fs.read_link(link)) else { continue }
+        seen_any += 1
+        if target == "anon_inode:[io_uring]" { u_cnt += 1 }
+        else if target == "anon_inode:[eventpoll]" { e_cnt += 1 }
+    }
+    if !iu_proc_status_alive(status_path) {
+        return IuProcInfo { fd_inspected: false, server_alive: false, uring_fds: 0, epoll_fds: 0, rss_kib: rss }
+    }
+    if seen_any == 0 {
+        return IuProcInfo { fd_inspected: false, server_alive: true, uring_fds: 0, epoll_fds: 0, rss_kib: rss }
+    }
+    IuProcInfo { fd_inspected: true, server_alive: true, uring_fds: u_cnt, epoll_fds: e_cnt, rss_kib: rss }
+}
+
+priv fn iu_stop_server(move srv: std.sys.IoChild) needs { std.sys.Process } {
+    let pid: u32 = srv.pid()
+    if pid > 0u32 {
+        let sent: bool = try { std.sys.Process.kill(pid.to_u64(), 15i32)?; true }
+            catch { std.os.Errno { .. } => false }
+        if sent {
+            let _ = try { srv.wait_within(IU_STOP_WAIT_NS)? } catch { std.sys.IoError { .. } => .None }
+        }
+    }
+    std.sys.IoChild.abort(move srv)
+}
+
+priv fn iu_dump_log(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if bench_read_text(path) is .Ok(t) && !t.is_empty() { std.sys.Stdio.eprintln(t) }
+}
+
+priv fn iu_with_taskset(cpus: Option<str>, argv: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    if cpus is .Some(spec) { out.push("taskset"); out.push("-c"); out.push(spec.clone()) }
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+priv fn iu_run_trial(
+    cfg: IuRunConfig, bin: str, tmp: str, proc_root: str, env: Vec<str>, w: IuWorkload,
+    round: u64, backend: IuBackend, mut hard_fail: bool, watch: Option<std.sys.SignalWatcher>,
+) -> Option<IuTrial> needs { IuRunner } fails { BenchDie } {
+    iu_check_signals(watch)?
+    let (wl, bname): (str, str) = (w.name(), backend.name())
+    let (conns, warmup, requests): (u64, u64, u64) = iu_workload_preset(cfg, w)
+    let (rf, slog, serr, cout): (str, str, str, str) = (
+        std.path.join(tmp, "ready"), std.path.join(tmp, "srv.log"),
+        std.path.join(tmp, "srv.err"), std.path.join(tmp, "cli.out"),
+    )
+    for f in [rf.clone(), slog.clone(), serr.clone(), cout.clone()] { std.sys.Fs.remove(f) ?? () }
+
+    let srv_args: Vec<str> = [
+        bin.clone(), "serve", "--workload", wl.clone(), "--backend", bname.clone(),
+        "--port", "0", "--shards", "${cfg.shards}",
+    ]
+    if w is .HttpWorker { srv_args.push("--workers"); srv_args.push("${cfg.workers}") }
+    if !(w is .GrpcUnary) { srv_args.push("--max-conns"); srv_args.push("${iu_max_conns(conns)}") }
+    srv_args.push("--ready-file"); srv_args.push(rf.clone())
+    let srv_opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: slog.clone() }, stderr: .File { path: serr.clone() },
+        own_group: true, reset_sigpipe: true,
+    }
+    let srv_cmd: std.sys.Command = br_command(iu_with_taskset(cfg.server_cpus, srv_args), "", .Some(env.clone()))
+    let .Ok(srv) = (try std.sys.spawn_io(srv_cmd, srv_opts)) else {
+        iu_note_err("$wl ($bname, round $round) failed to start server"); hard_fail = true; return .None
+    }
+    let pid: u32 = srv.pid()
+    let (ready_text, tries): (str, u64) = ("", 0)
+    while tries < IU_READY_TRIES {
+        if (try iu_check_signals(watch)) is .Err(sig_err) { iu_stop_server(move srv); fail sig_err }
+        if bench_read_utf8(rf) is .Some(t) && !t.is_empty() { ready_text = t; break () }
+        // Check real liveness without try_wait so the child PID cannot be reaped before inspection.
+        let alive: bool = pid > 0u32 && (try std.sys.Process.kill(pid.to_u64(), 0i32)).is_ok()
+            && iu_proc_status_alive("/proc/$pid/status")
+        if !alive { break () }
+        std.sys.Clock.sleep(std.time.millis(IU_READY_SLEEP_MS))
+        tries += 1
+    }
+    if ready_text.is_empty() { ready_text = bench_read_utf8(rf) ?? "" }
+    if ready_text.is_empty() {
+        iu_note_err("$wl ($bname, round $round) server did not become ready")
+        iu_dump_log(slog); iu_dump_log(serr); iu_stop_server(move srv); hard_fail = true; return .None
+    }
+    let .Some(port) = iu_parse_ready_port(ready_text) else {
+        iu_note_err("malformed ready file for $wl ($bname, round $round)")
+        iu_stop_server(move srv); hard_fail = true; return .None
+    }
+
+    let cli_args: Vec<str> = [
+        bin.clone(), "load", "--workload", wl.clone(), "--port", "$port",
+        "--conns", "$conns", "--threads", "${cfg.client_threads}",
+    ]
+    if w is .GrpcUnary { cli_args.push("--streams"); cli_args.push("${cfg.streams}") }
+    for a in ["--warmup", "$warmup", "--requests", "$requests", "--timeout-ms", "${cfg.timeout_ms}"] {
+        cli_args.push(a.clone())
+    }
+    let cli_rc: u64 = match try iu_run_watched(
+        iu_with_taskset(cfg.client_cpus, cli_args), "", env, .File { path: cout.clone() }, .Inherit, watch,
+    ) {
+        .Ok(rc) => rc,
+        .Err(e) => {
+            if e.code >= 128u8 { iu_stop_server(move srv); fail e }
+            if !e.msg.is_empty() { iu_note_err("$wl ($bname, round $round) client: ${e.msg}") }
+            e.code.to_u64()
+        },
+    }
+    let info: IuProcInfo = iu_inspect_proc_dir(std.path.join(proc_root, "$pid"), .Some(pid))
+    iu_stop_server(move srv)
+    iu_check_signals(watch)?
+
+    let cls: IuBackendClass = iu_classify_backend(info, cfg.shards)
+    let exp: IuExpectedLoad = IuExpectedLoad {
+        workload: wl.clone(), conns, threads: std.num.min<u64>(cfg.client_threads, conns),
+        streams: if w is .GrpcUnary { cfg.streams } else { 1 }, warmup, requests,
+    }
+    let .Some(parsed) = iu_parse_load_report(bench_read_utf8(cout) ?? "", exp) else {
+        iu_note_err("$wl ($bname, round $round) client failed without valid report JSON (rc=$cli_rc)")
+        iu_dump_log(slog); iu_dump_log(serr); hard_fail = true; return .None
+    }
+    let fds: str = "uring_fds=${info.uring_fds}, epoll_fds=${info.epoll_fds}"
+    if !cls.verified {
+        let detail: str = "actual_backend=${cls.actual} alive=${info.server_alive} inspected=${info.fd_inspected}"
+        iu_note_err("$wl ($bname, round $round) missing backend evidence for ${cfg.shards} shard(s): $detail ($fds)")
+        hard_fail = true
+    } else if backend is .Poll && (info.uring_fds > 0 || info.epoll_fds < cfg.shards) {
+        iu_note_err("$wl requested poll for ${cfg.shards} shard(s) but observed ${cls.actual} ($fds)")
+        hard_fail = true
+    } else if backend is .Uring && cls.actual != "io_uring" && cfg.require_uring.contains(w) {
+        iu_note_err("$wl requested uring (--require-uring, ${cfg.shards} shard(s)), observed ${cls.actual} ($fds)")
+        hard_fail = true
+    }
+    if cli_rc != 0 { iu_note_err("$wl ($bname, round $round) client exited $cli_rc"); hard_fail = true }
+    .Some(iu_attach_trial_meta(move parsed, round, cli_rc, backend, info, cls))
+}
+
+priv fn iu_run_bench_in(
+    call_dir: str, cfg: IuRunConfig, proc_root: str, watch: Option<std.sys.SignalWatcher>,
+) needs { IuRunner } fails { BenchDie } {
+    if !std.os.linux() { fail bench_die_code(3u8, "bench/io-uring requires Linux") }
+    if (cfg.server_cpus.is_some() || cfg.client_cpus.is_some()) && std.sys.which("taskset", .BinaryOnly).is_none() {
+        fail bench_die_code(3u8, "taskset is required for --server-cpus/--client-cpus")
+    }
+    let need_repo: bool = cfg.repo_arg.is_some() || cfg.bin_arg.is_none() || (cfg.out is .Default)
+    let repo: str = if need_repo { bench_discover_repo(call_dir, cfg.repo_arg, "bench/io-uring/package.blood", .Exists)? } else { "" }
+    let (out_path, out_display): (std.path.OsPath, str) = match cfg.out {
+        .Default => (std.path.OsPath.from_str(std.path.join(repo, "bench/io-uring/out/run.json")), "run.json"),
+        .File { path, display } => (
+            if path.is_absolute() { path.clone() } else { std.path.OsPath.from_str(call_dir).join_path(path) },
+            display.clone(),
+        ),
+    }
+    iu_check_out_target(out_path)?
+    bench_ensure_parent_os(out_path, "--out", .CheckOnly)?
+
+    let bin: str = match cfg.bin_arg {
+        .Some(raw) => if raw.contains("/") { raw.clone() } else { "./$raw" },
+        .None => std.path.join(repo, "bench/io-uring/io-uring-bench"),
+    }
+    if !bench_is_file(bin) || std.sys.which(bin, .BinaryOnly).is_none() {
+        fail bench_die_code(1u8, "binary not executable (run blood-dev bench-io-uring build first)")
+    }
+    let load_start: Option<f64> = iu_load_1m()
+    if cfg.check_quiet { iu_require_quiet(load_start, cfg.max_load)? }
+    let max_c: u64 = 0
+    for w in cfg.workloads { max_c = std.num.max<u64>(max_c, iu_workload_preset(cfg, w).0) }
+    let need_fds: u64 = iu_max_conns(max_c) + 64
+    if bench_read_text("/proc/self/limits") is .Ok(lim) && iu_parse_nofile_soft(lim) is .Some(soft) && soft < need_fds {
+        std.sys.Stdio.eprintln("warning: open-file soft limit $soft is below $need_fds; run 'ulimit -n $need_fds'")
+    }
+
+    let td: std.r#test.TempDir = try { std.r#test.TempDir.with_prefix("io-uring-run")? } catch {
+        std.sys.IoError { .. } => fail bench_die("cannot create temp directory (check TMPDIR)"),
+    }
+    defer std.r#test.TempDir.close_quiet(move td)
+    let (tmp, env): (str, Vec<str>) = (td.path(), iu_child_env(.Bench))
+    let probe_file: str = std.path.join(tmp, "probe.json")
+    let prc: u64 = iu_run_watched([bin.clone(), "probe"], "", env, .File { path: probe_file.clone() }, .Inherit, watch)?
+    if prc != 0 { fail bench_die_code(1u8, "probe failed (rc=$prc)") }
+    let .Some(uring_avail) = iu_parse_probe_json(bench_read_utf8(probe_file) ?? "") else {
+        fail bench_die_code(1u8, "invalid probe JSON from benchmark binary")
+    }
+    if !uring_avail && !cfg.require_uring.is_empty() { fail bench_die_code(3u8, "io_uring is unavailable on this host") }
+
+    let (trials, hard_fail): (Vec<IuTrial>, bool) = ([], false)
+    for w in cfg.workloads {
+        for r in 1..=cfg.rounds {
+            let (first, second): (u64, u64) = std.perf.stats.abba_order(r - 1)
+            for idx in [first, second] {
+                let b: IuBackend = if idx == 0 { .Poll } else { .Uring }
+                if iu_run_trial(cfg, bin, tmp, proc_root, env, w, r, b, mut hard_fail, watch)? is .Some(t) {
+                    trials.push(t)
+                }
+            }
+        }
+    }
+
+    let arch_raw: str = match host_uname_arch() {
+        .Some(a) => a,
+        .None => (br_cmd_out(["uname", "-m"]) ?? "").trim(),
+    }
+    let arch: str = if arch_raw.is_empty() { "unknown" } else { arch_raw }
+    let (kr, cpu_raw): (str, str) = (bench_kernel_release().trim(), bench_cpu_model_raw().trim())
+    let ud: str = (bench_read_text("/proc/sys/kernel/io_uring_disabled").ok() ?? "unknown").trim()
+    let machine: IuMachineInfo = IuMachineInfo {
+        os: "Linux", arch, kernel: if kr.is_empty() { "unknown" } else { kr },
+        cpu: if cpu_raw.is_empty() { "unknown" } else { cpu_raw },
+        cores: bench_online_cores(), load_1m_start: load_start, load_1m_end: iu_load_1m(),
+        io_uring_disabled: if ud.is_empty() { "unknown" } else { ud }, uring_available: uring_avail,
+    }
+    let report: IuReport = iu_build_report(cfg, move machine, move trials, hard_fail)
+    let ok: bool = report.status == "ok"
+    iu_write_report_os(out_path, "${std.json.encode_pretty(report)}\n")?
+    if cfg.show_table { iu_write_stdout(iu_format_table(report, out_display))? }
+    if !ok { fail bench_die_code(1u8, "") }
+}
+
+priv fn iu_run_cli(args: [std.bytes.Bytes]) needs { IuRunner } fails { BenchDie } {
+    let env: IuEnvInputs = IuEnvInputs {
+        blood: std.sys.Env.var_bytes("BLOOD"),
+        stage_dir: std.sys.Env.var_bytes("STAGE_DIR"),
+        bench_bin: std.sys.Env.var_bytes("BENCH_BIN"),
+    }
+    match iu_parse_args_bytes(args, env)? {
+        .Help { text } => iu_write_stdout(text)?,
+        .List => {
+            let out: str = ""
+            for i in 0..IU_ALL_WORKLOADS.len() { out.push("${IU_ALL_WORKLOADS[i].name()}\n") }
+            iu_write_stdout(out)?
+        },
+        other => {
+            let call_dir: str = iu_resolve_or_die(".", "cannot determine working directory")?
+            let watch: Option<std.sys.SignalWatcher> = iu_open_signals()?
+            let res: std.Result<(), BenchDie> = match move other {
+                .Stage { cfg } => try iu_run_stage(call_dir, cfg, watch),
+                .Run { cfg } => try iu_run_bench_in(call_dir, cfg, "/proc", watch),
+                _ => .Ok(()),
+            }
+            bench_close_signals(move watch)
+            if res is .Err(e) { fail e }
+        },
+    }
+}
+
+priv fn bench_io_uring_raw(raw: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { std.sys.Signals.Live } {
+        try { iu_run_cli(raw)?; 0u8 }
+            catch { BenchDie { code, msg } => { if !msg.is_empty() { iu_note_err(msg) }; code } }
+    }
+}
+
+priv fn bench_io_uring_words(words: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    bench_io_uring_raw(bench_words_to_bytes(words).view_of())
+}

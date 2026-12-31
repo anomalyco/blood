@@ -9,13 +9,18 @@ no file I/O: CLI handling, import loading from disk, and output writes live in
 - **`<stem>.pb.blood`** (`generate/generate.blood`, `generate/types.blood`, `generate/codec.blood`): open
   enums, message structs with `write`/`encode`/`decode`/`merge_reader` calling
   [`pkg/proto`](../README.md), oneof enums, synthetic map-entry structs, and per-service
-  method descriptors (`<SERVICE>_SERVICE`, `<Service>MethodDesc`, `<SERVICE>_METHODS`).
+  method descriptors (`<SERVICE>_SERVICE`, `proto.MethodDesc` constants, `<SERVICE>_METHODS`).
+  Messages that hold a map field, or reach one through singular, optional, or oneof message
+  fields, also emit an opaque owning `Merger` companion struct (`new`, `merge_reader`, `finish`)
+  so repeated merges reuse one lazy `std.BTreeMap` key index per map field.
   A declared `UNKNOWN` becomes `Unknown_` and a field or oneof named `unknown` becomes
   `unknown_`, leaving `Unknown(i32)` and `unknown` for unrecognized wire data. Enum and
   oneof variants starting with a digit after conversion take a `V` prefix.
 - **`<stem>.grpc.blood`** (`generate/grpc.blood`): optional typed gRPC sidecars for files declaring
   services (client, call/stream handles, server trait, and `grpc.ServerHandler` dispatcher calling
-  [`pkg/grpc`](../../grpc/README.md)). Message-only files emit no sidecar.
+  [`pkg/grpc`](../../grpc/README.md)). Consuming packages need direct `grpc` and `tls`
+  (`Dep { name: "tls", caps: [.Fs] }`) dependencies because emitted client and call/stream methods
+  declare `tls.Tls` in `needs`. Message-only files emit no sidecar.
 - **`bproto.manifest`** (`render_manifest`): sorted tab-separated rows of `source_sha256`,
   `source_path`, and `output_path`. For descriptor inputs, `render_descriptor_manifest`
   uses a distinct header and prepends the SHA-256 of each output to its row.

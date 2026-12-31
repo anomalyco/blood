@@ -1,0 +1,602 @@
+/// Read-time integrity and YAML frontmatter verification for MCP-served skill files.
+namespace mcp.skills
+
+priv const MAX_FRONTMATTER_NODES: u64 = 4_096
+priv const MAX_FRONTMATTER_ALIASES: u64 = 64
+priv const MAX_EXACT_F64_I64: i64 = 9_007_199_254_740_992
+priv const MAX_EXACT_F64_U64: u64 = 9_007_199_254_740_992
+
+@derive(Copy, Eq)
+priv enum FrontmatterSpan {
+    Found { start: u64, end: u64 }
+    Missing
+    TooLarge
+}
+
+@derive(Copy, Eq)
+priv enum EqOutcome {
+    Equal
+    Mismatch
+    LimitExceeded
+}
+
+priv fn is_fence_line_end(bytes: [u8], pos: u64) -> Option<u64> {
+    let i = pos
+    while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t') {
+        i = i + 1
+    }
+    if i == bytes.len() {
+        return .Some(i)
+    }
+    if bytes[i] == '\n' {
+        return .Some(i + 1)
+    }
+    if bytes[i] == '\r' && i + 1 < bytes.len() && bytes[i + 1] == '\n' {
+        return .Some(i + 2)
+    }
+    .None
+}
+
+priv fn starts_with_triple(bytes: [u8], pos: u64, ch: u8) -> bool {
+    pos + 3 <= bytes.len()
+        && bytes[pos] == ch
+        && bytes[pos + 1] == ch
+        && bytes[pos + 2] == ch
+}
+
+/// Extracts the byte range `(start, end)` of a leading `---`-delimited YAML frontmatter block
+/// (closed by `---` or `...`), tolerating an optional UTF-8 BOM and trailing spaces/tabs on both
+/// fences. Stops scanning once past `max_bytes`.
+priv fn find_frontmatter_span(bytes: [u8], max_bytes: u64) -> FrontmatterSpan {
+    let start: u64 = if bytes.len() >= 3
+        && bytes[0] == 0xef
+        && bytes[1] == 0xbb
+        && bytes[2] == 0xbf
+    {
+        3
+    } else {
+        0
+    }
+    if !starts_with_triple(bytes, start, '-') {
+        return .Missing
+    }
+    let .Some(body_start) = is_fence_line_end(bytes, start + 3) else {
+        return .Missing
+    }
+    if body_start >= bytes.len() {
+        return .Missing
+    }
+    let rem = bytes.len() - body_start
+    let scan_end = if rem > max_bytes { body_start + max_bytes } else { bytes.len() }
+    let line_start = body_start
+    while line_start <= bytes.len() {
+        if line_start - body_start > max_bytes {
+            return .TooLarge
+        }
+        if (starts_with_triple(bytes, line_start, '-')
+            || starts_with_triple(bytes, line_start, '.'))
+            && is_fence_line_end(bytes, line_start + 3) is .Some
+        {
+            return .Found { start: body_start, end: line_start }
+        }
+        let nl = std.bytes.find(bytes, line_start, scan_end, "\n")
+        if nl >= scan_end {
+            if rem > max_bytes {
+                return .TooLarge
+            }
+            return .Missing
+        }
+        line_start = nl + 1
+    }
+    .Missing
+}
+
+priv fn is_allowed_tag_for_kind(tag: [u8], kind: yaml.NodeKind) -> bool {
+    if std.bytes.eq(tag, "!") {
+        return true
+    }
+    match kind {
+        .Scalar => {
+            std.bytes.eq(tag, "tag:yaml.org,2002:str")
+                || std.bytes.eq(tag, "tag:yaml.org,2002:null")
+                || std.bytes.eq(tag, "tag:yaml.org,2002:bool")
+                || std.bytes.eq(tag, "tag:yaml.org,2002:int")
+                || std.bytes.eq(tag, "tag:yaml.org,2002:float")
+        }
+        .Seq => std.bytes.eq(tag, "tag:yaml.org,2002:seq"),
+        .Map => std.bytes.eq(tag, "tag:yaml.org,2002:map"),
+        .Doc | .Alias => false,
+    }
+}
+
+/// Matches YAML 1.2.2 Core Schema integer syntax of arbitrary width:
+/// `[-+]?[0-9]+`, `0o[0-7]+`, or `0x[0-9a-fA-F]+`.
+priv fn is_plain_yaml_int(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 {
+        return false
+    }
+    if n >= 3 && bs[0] == '0' && bs[1] == 'o' {
+        for i in 2..n {
+            if bs[i] < '0' || bs[i] > '7' {
+                return false
+            }
+        }
+        return true
+    }
+    if n >= 3 && bs[0] == '0' && bs[1] == 'x' {
+        for i in 2..n {
+            if !std.text.is_ascii_hexdigit(bs[i]) {
+                return false
+            }
+        }
+        return true
+    }
+    let at: u64 = if bs[0] == '-' || bs[0] == '+' { 1 } else { 0 }
+    if at >= n {
+        return false
+    }
+    for i in at..n {
+        if !std.text.is_ascii_digit(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Matches YAML 1.2.2 Core Schema float syntax (including arbitrary-width exponents and
+/// `.inf`/`.nan`) so overflowing plain floats are never misclassified as strings.
+priv fn is_plain_yaml_float(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 {
+        return false
+    }
+    if std.bytes.eq(bs, ".nan") || std.bytes.eq(bs, ".NaN") || std.bytes.eq(bs, ".NAN") {
+        return true
+    }
+    let at: u64 = if bs[0] == '-' || bs[0] == '+' { 1 } else { 0 }
+    if at >= n {
+        return false
+    }
+    let rest = bs[at..n]
+    if std.bytes.eq(rest, ".inf") || std.bytes.eq(rest, ".Inf") || std.bytes.eq(rest, ".INF") {
+        return true
+    }
+    let i = at
+    let saw_digit = false
+    while i < n && std.text.is_ascii_digit(bs[i]) {
+        saw_digit = true
+        i = i + 1
+    }
+    if i < n && bs[i] == '.' {
+        i = i + 1
+        while i < n && std.text.is_ascii_digit(bs[i]) {
+            saw_digit = true
+            i = i + 1
+        }
+    }
+    if !saw_digit {
+        return false
+    }
+    if i < n && (bs[i] == 'e' || bs[i] == 'E') {
+        i = i + 1
+        if i < n && (bs[i] == '-' || bs[i] == '+') {
+            i = i + 1
+        }
+        let exp_start = i
+        while i < n && std.text.is_ascii_digit(bs[i]) {
+            i = i + 1
+        }
+        if i == exp_start {
+            return false
+        }
+    }
+    i == n
+}
+
+priv fn is_json_int_lexeme(bs: [u8]) -> bool {
+    let n = bs.len()
+    if n == 0 {
+        return false
+    }
+    let at: u64 = if bs[0] == '-' { 1 } else { 0 }
+    if at >= n {
+        return false
+    }
+    for i in at..n {
+        if !std.text.is_ascii_digit(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Reports whether a YAML `Scalar` node genuinely resolves to `!!str` under YAML 1.2.2 Core
+/// Schema (never true for failed explicit non-string tags or overflowing plain numbers).
+priv fn yaml_scalar_is_str(ydoc: yaml.Doc, id: yaml.NodeId) -> bool {
+    if ydoc.tag(id) is .Some(tag) {
+        return std.bytes.eq(tag, "!") || std.bytes.eq(tag, "tag:yaml.org,2002:str")
+    }
+    if !(ydoc.scalar_style(id) is .Plain) {
+        return true
+    }
+    if ydoc.is_null(id)
+        || ydoc.as_bool(id) is .Some
+        || ydoc.as_i64(id) is .Some
+        || ydoc.as_u64(id) is .Some
+        || ydoc.as_f64(id) is .Some
+    {
+        return false
+    }
+    let .Some(bs) = ydoc.as_bytes(id) else { return false }
+    !is_plain_yaml_int(bs) && !is_plain_yaml_float(bs)
+}
+
+priv fn i64_eq_json_number(iv: i64, jnode: std.json.DocNode) -> bool {
+    if !jnode.is_number() {
+        return false
+    }
+    if jnode.as_i64() is .Some(ji) {
+        return iv == ji
+    }
+    if jnode.as_u64() is .Some(ju) {
+        return iv >= 0 && iv.to_u64() == ju
+    }
+    if is_json_int_lexeme(jnode.raw_bytes()) {
+        return false
+    }
+    if iv < -MAX_EXACT_F64_I64 || iv > MAX_EXACT_F64_I64 {
+        return false
+    }
+    let .Some(jf) = jnode.as_f64() else { return false }
+    jf.is_finite() && iv.to_f64() == jf
+}
+
+priv fn u64_eq_json_number(uv: u64, jnode: std.json.DocNode) -> bool {
+    if !jnode.is_number() {
+        return false
+    }
+    if jnode.as_u64() is .Some(ju) {
+        return uv == ju
+    }
+    if jnode.as_i64() is .Some(ji) {
+        return ji >= 0 && ji.to_u64() == uv
+    }
+    if is_json_int_lexeme(jnode.raw_bytes()) {
+        return false
+    }
+    if uv > MAX_EXACT_F64_U64 {
+        return false
+    }
+    let .Some(jf) = jnode.as_f64() else { return false }
+    jf.is_finite() && uv.to_f64() == jf
+}
+
+priv fn f64_eq_json_number(fv: f64, jnode: std.json.DocNode) -> bool {
+    if !fv.is_finite() || !jnode.is_number() {
+        return false
+    }
+    if jnode.as_i64() is .Some(ji) {
+        if ji < -MAX_EXACT_F64_I64 || ji > MAX_EXACT_F64_I64 {
+            return false
+        }
+        return fv == ji.to_f64()
+    }
+    if jnode.as_u64() is .Some(ju) {
+        if ju > MAX_EXACT_F64_U64 {
+            return false
+        }
+        return fv == ju.to_f64()
+    }
+    if is_json_int_lexeme(jnode.raw_bytes()) {
+        return false
+    }
+    let .Some(jf) = jnode.as_f64() else { return false }
+    jf.is_finite() && fv == jf
+}
+
+priv fn yaml_scalar_eq_json(ydoc: yaml.Doc, yid: yaml.NodeId, jnode: std.json.DocNode) -> bool {
+    if yaml_scalar_is_str(ydoc, yid) {
+        let .Some(ys) = ydoc.as_str(yid) else { return false }
+        let .Some(js) = jnode.as_str() else { return false }
+        return ys == js
+    }
+    if ydoc.is_null(yid) {
+        return jnode.is_null()
+    }
+    if ydoc.as_bool(yid) is .Some(b) {
+        return jnode.as_bool() == .Some(b)
+    }
+    if ydoc.as_i64(yid) is .Some(iv) {
+        return i64_eq_json_number(iv, jnode)
+    }
+    if ydoc.as_u64(yid) is .Some(uv) {
+        return u64_eq_json_number(uv, jnode)
+    }
+    if ydoc.as_f64(yid) is .Some(fv) {
+        return f64_eq_json_number(fv, jnode)
+    }
+    false
+}
+
+priv fn yaml_eq_json(
+    ydoc: yaml.Doc,
+    raw_id: yaml.NodeId,
+    jnode: std.json.DocNode,
+    depth: u64,
+    max_depth: u64,
+    mut alias_budget: u64,
+    mut node_budget: u64,
+) -> EqOutcome {
+    if node_budget == 0 {
+        return .LimitExceeded
+    }
+    node_budget = node_budget - 1
+    let yid = if ydoc.kind(raw_id) is .Alias {
+        if alias_budget == 0 {
+            return .LimitExceeded
+        }
+        let .Some(target) = ydoc.resolve_with_budget(raw_id, mut alias_budget) else {
+            return if alias_budget == 0 { .LimitExceeded } else { .Mismatch }
+        }
+        target
+    } else {
+        raw_id
+    }
+    let kind = ydoc.kind(yid)
+    if ydoc.tag(yid) is .Some(tag) && !is_allowed_tag_for_kind(tag, kind) {
+        return .Mismatch
+    }
+    match kind {
+        .Scalar => if yaml_scalar_eq_json(ydoc, yid, jnode) { .Equal } else { .Mismatch },
+        .Seq => {
+            if depth > max_depth {
+                return .LimitExceeded
+            }
+            if !jnode.is_array() || ydoc.child_count(yid) != jnode.len() {
+                return .Mismatch
+            }
+            let cur = ydoc.first_child(yid)
+            let idx: u64 = 0
+            while cur is .Some(child) {
+                let .Some(jelem) = jnode.at(idx) else { return .Mismatch }
+                let out = yaml_eq_json(
+                    ydoc, child, jelem, depth + 1, max_depth, mut alias_budget, mut node_budget,
+                )
+                if out != .Equal {
+                    return out
+                }
+                cur = ydoc.next_child(yid, child)
+                idx = idx + 1
+            }
+            if idx == jnode.len() { .Equal } else { .Mismatch }
+        }
+        .Map => {
+            if depth > max_depth {
+                return .LimitExceeded
+            }
+            if !jnode.is_object() || ydoc.pair_count(yid) != jnode.len() {
+                return .Mismatch
+            }
+            let seen: std.BTreeSet<str> = std.BTreeSet.new()
+            let cur = ydoc.first_child(yid)
+            while cur is .Some(key_raw) {
+                let .Some(val_id) = ydoc.next_child(yid, key_raw) else { return .Mismatch }
+                if node_budget == 0 {
+                    return .LimitExceeded
+                }
+                node_budget = node_budget - 1
+                let key_id = if ydoc.kind(key_raw) is .Alias {
+                    if alias_budget == 0 {
+                        return .LimitExceeded
+                    }
+                    let .Some(t) = ydoc.resolve_with_budget(key_raw, mut alias_budget) else {
+                        return if alias_budget == 0 { .LimitExceeded } else { .Mismatch }
+                    }
+                    t
+                } else {
+                    key_raw
+                }
+                if !(ydoc.kind(key_id) is .Scalar) || !yaml_scalar_is_str(ydoc, key_id) {
+                    return .Mismatch
+                }
+                let .Some(key) = ydoc.as_str(key_id) else { return .Mismatch }
+                if !seen.insert(key.clone()) {
+                    return .Mismatch
+                }
+                let .Some(jval) = jnode.get(key) else { return .Mismatch }
+                let out = yaml_eq_json(
+                    ydoc, val_id, jval, depth + 1, max_depth, mut alias_budget, mut node_budget,
+                )
+                if out != .Equal {
+                    return out
+                }
+                cur = ydoc.next_child(yid, val_id)
+            }
+            if seen.len() == jnode.len() { .Equal } else { .Mismatch }
+        }
+        .Doc | .Alias => .Mismatch,
+    }
+}
+
+priv fn verify_frontmatter(
+    skill: Skill,
+    uri: str,
+    contents: [u8],
+    limits: VerifyLimits,
+) fails { Error } {
+    if skill.frontmatter.as_bytes().len() > limits.max_frontmatter_bytes {
+        fail limit_exceeded("skill frontmatter exceeds max_frontmatter_bytes")
+    }
+    let (fm_start, fm_end) = match find_frontmatter_span(contents, limits.max_frontmatter_bytes) {
+        .Found { start, end } => (start, end),
+        .Missing => fail mismatch(
+            .Frontmatter, uri, "SKILL.md is missing leading YAML frontmatter",
+        ),
+        .TooLarge => fail limit_exceeded("SKILL.md frontmatter exceeds max_frontmatter_bytes"),
+    }
+    let opts = yaml.Options {
+        max_depth: limits.max_frontmatter_depth,
+        max_nodes: MAX_FRONTMATTER_NODES,
+        max_alias_expansions: MAX_FRONTMATTER_ALIASES,
+        max_decoded_bytes: limits.max_frontmatter_bytes,
+        max_input_bytes: limits.max_frontmatter_bytes,
+        allow_duplicate_keys: false,
+        validate_aliases: true,
+    }
+    let ydoc = match try yaml.Doc.parse(contents[fm_start..fm_end], opts) {
+        .Ok(doc) => doc,
+        .Err(err) => match err.kind {
+            .DepthLimit | .NodeLimit | .AliasLimit | .DecodedLimit | .InputTooLarge => {
+                fail limit_exceeded("SKILL.md YAML frontmatter exceeds configured limits")
+            }
+            _ => fail mismatch(.Frontmatter, uri, "SKILL.md YAML frontmatter failed to parse"),
+        },
+    }
+    if ydoc.doc_count() != 1 {
+        fail mismatch(.Frontmatter, uri, "SKILL.md frontmatter must be a single YAML document")
+    }
+    let .Some(yroot) = ydoc.root_id() else {
+        fail mismatch(.Frontmatter, uri, "SKILL.md frontmatter must be a YAML mapping")
+    }
+    if !(ydoc.kind(yroot) is .Map) {
+        fail mismatch(.Frontmatter, uri, "SKILL.md frontmatter must be a YAML mapping")
+    }
+    let .Ok(jdoc) = try std.json.Doc.parse_with(
+        skill.frontmatter.as_str(),
+        frontmatter_json_options(limits),
+    ) else {
+        fail frontmatter_json_parse_error(limits)
+    }
+    check_json_no_dup_keys(jdoc.root(), 1, limits.max_frontmatter_depth)?
+    let alias_budget = MAX_FRONTMATTER_ALIASES
+    let node_budget = MAX_FRONTMATTER_NODES
+    match yaml_eq_json(
+        ydoc,
+        yroot,
+        jdoc.root(),
+        1,
+        limits.max_frontmatter_depth,
+        mut alias_budget,
+        mut node_budget,
+    ) {
+        .Equal => {}
+        .Mismatch => fail mismatch(
+            .Frontmatter,
+            uri,
+            "SKILL.md frontmatter does not match the held skill entry",
+        ),
+        .LimitExceeded => fail limit_exceeded(
+            "SKILL.md YAML frontmatter exceeds configured limits",
+        ),
+    }
+}
+
+priv fn find_manifest_entry(items: [SkillResource], uri: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].uri == uri {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn check_uri_in_skill(skill: Skill, uri: str) -> Vec<Vec<u8>> fails { Error } {
+    let (root, _) = match parse_skill_uri(skill.uri) {
+        .Ok(pair) => pair,
+        .Err(msg) => fail invalid_skill(msg),
+    }
+    match validate_manifest_file_uri(root, uri) {
+        .Ok(segs) => segs,
+        .Err(_) => fail mismatch(.Unlisted, uri, "file URI is outside the skill root directory"),
+    }
+}
+
+/// Verifies raw `contents` retrieved for `uri` against the held `skill` entry.
+///
+/// Always checks that `uri` stays within `skill`'s root directory. For manifest-backed skills,
+/// also checks manifest membership, exact byte size, and constant-time SHA-256 digest equality.
+/// Whenever `uri` resolves to the skill's root `SKILL.md` (including percent-encoded aliases),
+/// parses the YAML frontmatter and compares it field-by-field against `skill.frontmatter`.
+pub fn verify_file(
+    skill: Skill,
+    uri: str,
+    contents: [u8],
+    limits: VerifyLimits = VerifyLimits {},
+) fails { Error } {
+    validate_limits(limits)?
+    if contents.len() > limits.max_file_bytes {
+        fail limit_exceeded("retrieved skill file exceeds max_file_bytes")
+    }
+    let segs = check_uri_in_skill(skill, uri)?
+    if skill.resources is .Manifest { items } {
+        let .Some(idx) = find_manifest_entry(items, uri) else {
+            fail mismatch(.Unlisted, uri, "file URI is not listed in the held skill manifest")
+        }
+        let entry = items[idx]
+        if !is_valid_digest(entry.digest) {
+            fail invalid_skill("manifest digest must be sha256: plus 64 lowercase hex chars")
+        }
+        if contents.len() != entry.size {
+            fail mismatch(.Size, uri, "retrieved file byte length does not match manifest size")
+        }
+        let actual = digest_sha256(contents)
+        if !std.crypto.ct_eq(actual, entry.digest) {
+            fail mismatch(.Digest, uri, "retrieved file SHA-256 digest does not match manifest")
+        }
+    }
+    if is_root_skill_md(segs) {
+        verify_frontmatter(skill, uri, contents, limits)?
+    }
+}
+
+/// Verifies one `mcp.Resource.Contents` item (`.Text` UTF-8 bytes or `.Blob` standard base64)
+/// against `skill` and returns the verified raw bytes.
+pub fn verify_resource_contents(
+    skill: Skill,
+    item: mcp.Resource.Contents,
+    limits: VerifyLimits = VerifyLimits {},
+) -> Vec<u8> fails { Error } {
+    validate_limits(limits)?
+    match item {
+        .Text { uri, text, .. } => {
+            verify_file(skill, uri, text, limits)?
+            let raw: [u8] = text
+            raw.to_vec()
+        }
+        .Blob { uri, blob_base64, .. } => {
+            let _ = check_uri_in_skill(skill, uri)?
+            let min_decoded = (blob_base64.len() / 4).saturating_mul(3).saturating_sub(2)
+            let max_decoded = ((blob_base64.len() + 3) / 4).saturating_mul(3)
+            if min_decoded > limits.max_file_bytes {
+                fail limit_exceeded("decoded resource blob exceeds max_file_bytes")
+            }
+            if skill.resources is .Manifest { items } {
+                let .Some(idx) = find_manifest_entry(items, uri) else {
+                    fail mismatch(
+                        .Unlisted, uri, "file URI is not listed in the held skill manifest",
+                    )
+                }
+                let entry = items[idx]
+                if !is_valid_digest(entry.digest) {
+                    fail invalid_skill(
+                        "manifest digest must be sha256: plus 64 lowercase hex chars",
+                    )
+                }
+                if entry.size > limits.max_file_bytes {
+                    fail limit_exceeded("manifest file size exceeds max_file_bytes")
+                }
+                if min_decoded > entry.size || max_decoded < entry.size {
+                    fail mismatch(
+                        .Size, uri, "retrieved file byte length does not match manifest size",
+                    )
+                }
+            }
+            let decoded = std.enc.base64_decode_vec(blob_base64, .Standard) catch {
+                _ => fail invalid_message("resource blob is not valid standard base64"),
+            }
+            verify_file(skill, uri, decoded, limits)?
+            decoded
+        }
+    }
+}

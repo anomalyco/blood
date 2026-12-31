@@ -11,7 +11,9 @@ fn NativeCode.call_c(mut c: NativeCode, b: NativeBody, name: str) {
 /// SysV's two banks roll back together for a record. SSEUP lives in
 /// the upper half of the *same* register. AAPCS instead closes a bank
 /// when the whole record would not fit, and passes large records by copy.
-priv fn NativeCode.c_record(mut c: NativeCode, b: NativeBody, ty: u32, def: u32) -> NativeShape fails { NativeGap } {
+priv fn NativeCode.c_record(
+    mut c: NativeCode, b: NativeBody, ty: u32, def: u32, move half_gap: NativeCallGap,
+) -> NativeShape fails { NativeGap } {
     match b.m.types[ty.to_u64()] {
         .Struct { def: actual } | .Enum { def: actual } if actual == def => ()
         _ => fail NativeGap.Layout(ty)
@@ -21,6 +23,9 @@ priv fn NativeCode.c_record(mut c: NativeCode, b: NativeBody, ty: u32, def: u32)
     let l = b.layout(mut c.memo, ty)?
     if l.align > 16 { fail NativeGap.Frame(.OverAlignedCRecord) }
     let a = sysv_classify(b.m, mut c.memo, def, l)
+    // Clang/LLVM counts this pair with pre-pair SSE banks for byval, then widens low `<2 x half>`
+    // to `i64` (GPR, even splitting across GPR/stack when GPRs are full); leave it to LLVM.
+    if sysv_pair_widens_lo_half2(a) { fail NativeGap.Call(move half_gap) }
     NativeShape { size: l.size, n: a.gprs + a.sses, fp: a.sse_mask, skip: a.skip,
         sret: a.pass is .ByVal, vector: a.regs == 16 && a.sses == 1 && a.gprs == 0 }
 }
@@ -31,7 +36,7 @@ priv fn NativeCode.c_ret(mut c: NativeCode, b: NativeBody, ty: u32, ret: CRet) -
         .Float => fail NativeGap.Call(.HalfCResult)
         .Int if b.m.types[ty.to_u64()] is .Bool => return native_int(1)
         .Int | .TargetInt => native_int(c.size(b, ty)?)
-        .StructVal { def } => c.c_record(b, ty, def)?
+        .StructVal { def } => c.c_record(b, ty, def, .HalfCResult)?
     }
     if has_foreign_tags(b.m, mut c.memo, ty, 0) { fail NativeGap.Call(.ValidatedCResult) }
     s
@@ -52,7 +57,7 @@ fn NativeCode.c_plan(mut c: NativeCode, b: NativeBody, ty: u32, sig: CSignature,
             .Int if i == 0 && sig.kind is .Indirect => ()
             .StructVal { def } => {
                 if stack { fail NativeGap.Call(.VariadicRecord) }
-                let s = c.c_record(b, t, def)?
+                let s = c.c_record(b, t, def, .HalfCArg)?
                 let l = b.layout(mut c.memo, t)?
                 a.shape = s
                 let fps = (s.fp & 1) + ((s.fp >> 1) & 1)
@@ -163,11 +168,20 @@ fn NativeCode.c_arg(mut c: NativeCode, b: NativeBody, p: NativeSig, a: NativeArg
             c.stage(p, a.lanes[1], .A3, if cp is .IoVecs { 4 } else { 8 })
         }
         .SlicePtr { writable, nullable } => {
-            // One pointer: a `None` leaves its zero tag in `Acc`, which C reads as `NULL`.
+            // One pointer: a `None` leaves zero in `Acc`, which C reads as `NULL`.
             let done = c.label()
             let inner = ty
             if nullable {
-                c.c_tag(b, ty)?
+                let layout = c.c_option(b, ty)?
+                if niche_in_payload(layout) {
+                    let none = encoded_unit(layout, 0) ?? fail NativeGap.Layout(ty)
+                    c.read(.Acc, .Ptr, niche_offset(layout).to_i32(), layout.tag_size)
+                    c.imm(.Tmp, none)
+                    // Subtracting the sentinel leaves 0 in `Acc` and sets `.Eq` on `None`.
+                    c.sub(.Acc, .Tmp)
+                } else {
+                    c.c_tag(b, ty)?
+                }
                 c.branch(.Eq, done)
                 inner = native_c_inner(b, c.memo, ty)?
                 let off = c.offset(b, ty, .Some(1), 0)?
@@ -197,8 +211,16 @@ fn NativeCode.c_arg(mut c: NativeCode, b: NativeBody, p: NativeSig, a: NativeArg
                 c.addr(.Acc, .Sp, tmp)
             } else {
                 if c_layout_target_int_mismatch(b.m, c.on, inner, 0) is Option.Some { fail NativeGap.Call(.TargetWidthCPointer) }
-                if cp is .StructPtr { writable: true } && (is_string_pool_ty(b.m, inner) || has_foreign_tags(b.m, mut c.memo, inner, 0)) {
-                    fail NativeGap.Call(.ValidatedCPointer)
+                if cp is .StructPtr { writable: true } {
+                    let checked_vec = c_vec_sink_elem(b.m, c.memo, inner) is .Some(elem)
+                        && (has_foreign_tags(b.m, mut c.memo, elem, 0)
+                            || ty_contains_union(b.m, c.memo, elem, 0))
+                    if is_string_pool_ty(b.m, inner)
+                        || checked_vec
+                        || has_foreign_tags(b.m, mut c.memo, inner, 0)
+                    {
+                        fail NativeGap.Call(.ValidatedCPointer)
+                    }
                 }
                 c.mov(.Acc, .Ptr)
             }
@@ -283,7 +305,19 @@ fn NativeCode.c_errno(mut c: NativeCode, b: NativeBody, errno: u32, ret: CRet, f
     c.bind(ok)
 }
 
+/// Whether [[NativeCode.c_invoke]] must zero `dst`'s cell before loading outgoing argument
+/// registers: `sret` callees may skip padding or inactive bytes, and partial/`skip > 0` returns
+/// (or records narrower than their staged cell) leave part of the cell unwritten.
+priv fn native_c_ret_needs_prezero(s: NativeShape, cell_size: u64) -> bool {
+    if cell_size == 0 { return false }
+    if s.sret || s.skip > 0 || s.size < cell_size { return true }
+    !s.vector && s.n * s.width < s.size
+}
+
 priv fn NativeCode.c_invoke(mut c: NativeCode, b: NativeBody, dst: u32, p: NativeSig, sig: CSignature) {
+    if sig.ret is .StructVal && native_c_ret_needs_prezero(p.ret, b.frame.homes.cells[dst.to_u64()].size) {
+        c.clear_reg(b, dst)
+    }
     c.arguments(b, p, dst)
     if c.x86() {
         for a in p.args {

@@ -1,0 +1,245 @@
+/// Per-definition `.Traps` `UnitSource` digest resolution (backed by [[CheckoutState]]'s
+/// `trap_digests` facet) and on-demand loader for warm `.Traps` LLVM builds.
+///
+/// Untouched rows whose digest is already stored in `sites.trap_digests` skip reading
+/// `presentations-v2` pages and unpacking `SourceMap`s unless their shard actually misses; every
+/// `UnitSource` fetched later through [[LazyUnitSourceLoader]] is verified against its committed
+/// digest by `blood.emit` before lowering.
+namespace blood.drive
+
+priv const CACHED_PRESENTATIONS_INVALIDATED: str = "cached source presentations were invalidated during build; rerun the build"
+
+/// Result of [[collect_traps_sources]] against the currently loaded `ImportSites`.
+priv enum TrapSourcesOutcome {
+    /// Every `link.units` row resolved to a committed `.Traps` digest. `updated` is true when at
+    /// least one entry was inserted or replaced in `sites.trap_digests`.
+    Ready {
+        sources: blood.emit.EmitSources
+        updated: bool
+    }
+    /// `is_lazy` was true and these declarations still need their `presentations-v2` pages loaded.
+    NeedPages(Set<blood_core.DefName>)
+}
+
+priv fn trap_file_index_map(files: [blood.drive_core.ManifestFile]) -> Map<str, u32> {
+    if files.len() >= TRAP_DIGEST_MOUNTED.to_u64() { return Map.new() }
+    let map = Map.with_capacity<str, u32>(files.len())
+    for i in 0u64..files.len() {
+        map.insert(files[i].path.clone(), i.to_u32())
+    }
+    map
+}
+
+priv fn trap_owner_file_idx(
+    sites: ImportSites,
+    name: blood_core.DefName,
+    file_idx_map: Map<str, u32>,
+    mounted: Set<str>,
+    mounted_ok: bool,
+) -> Option<u32> {
+    if sites.names.get_view(name) is .Some(site) {
+        return match site.origin {
+            .Mounted => if mounted_ok { .Some(TRAP_DIGEST_MOUNTED) } else { .None }
+            .Local => file_idx_map.get_cloned_str(site.path)
+        }
+    }
+    if mounted_ok && mounted.contains(name.pkg) {
+        return .Some(TRAP_DIGEST_MOUNTED)
+    }
+    .None
+}
+
+/// Resolve canonical `.Traps` digests for `units` using `sites.trap_digests` and in-memory `sites`,
+/// updating `sites.trap_digests` in place so [[save_checkout]] persists them in the `sites` record.
+/// When `is_lazy` is true, rows absent from `sites.names`, `sites.trap_digests`, mounted `std`, and
+/// `textless` are returned in `TrapSourcesOutcome.NeedPages` without touching disk; when `is_lazy`
+/// is false, every unloaded row is treated as absent.
+priv fn collect_traps_sources(
+    units: [blood.query.DevRow],
+    image: blood.Hash,
+    lib: QueryStd,
+    files: [blood.drive_core.ManifestFile],
+    is_lazy: bool,
+    textless: Set<blood_core.DefName>,
+    mut sites: ImportSites,
+) -> TrapSourcesOutcome {
+    let mounted_ok = !lib.key.is_zero()
+    let mounted = Set.with_capacity<str>(lib.packages.len())
+    for pkg in lib.packages { let _ = mounted.insert(pkg.root.clone()) }
+    let td = match std.mem.take(mut sites.trap_digests) {
+        .Some(held) => if held.image.eq(image) && held.lib_sources == lib.sources {
+            move held
+        } else {
+            CheckoutTrapDigests { image, lib_sources: lib.sources }
+        }
+        .None => CheckoutTrapDigests { image, lib_sources: lib.sources }
+    }
+    let had_entries = !td.entries.is_empty()
+    let out_digests = Map.with_capacity<blood.link.UnitId, blood.Hash>(units.len())
+    let out_loaded = if is_lazy || had_entries {
+        Map.new<blood.link.UnitId, compiler.UnitSource>()
+    } else {
+        Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(units.len())
+    }
+    // Memoize only monomorphized `DefName`s materialized via `query_unit_source_with_std` (cold
+    // build or edited file); cached-digest and `textless` hits are already O(1) in `td.entries` and
+    // `textless`, so inserting them here would only copy `DefName` keys and add a second probe.
+    let spec_memo = Map.new<blood_core.DefName, Option<(blood.Hash, compiler.UnitSource)>>()
+    let need_pages = Set.new<blood_core.DefName>()
+    let file_idx_map: Option<Map<str, u32>> = .None
+    let src_hasher = blood.emit.UnitSourceHasher.new()
+    let has_live = !sites.names.is_empty()
+    let updated = false
+    for row in units {
+        let is_spec = row.key.specialization is .Some
+        if is_spec && !spec_memo.is_empty() {
+            if spec_memo.get_cloned(row.name) is .Some(held) {
+                if move held is .Some((d, src)) {
+                    out_digests.insert(row.id, d)
+                    out_loaded.insert(row.id, move src)
+                }
+                continue
+            }
+        }
+        let in_live = has_live && sites.names.contains(row.name)
+        if !in_live && !td.entries.is_empty() {
+            if td.entries.get_cloned(row.name) is .Some(entry) {
+                if entry.file_idx != TRAP_DIGEST_MOUNTED || mounted_ok {
+                    if entry.digest is .Some(d) { out_digests.insert(row.id, d) }
+                    continue
+                }
+            }
+        }
+        let in_mounted = mounted_ok && mounted.contains(row.name.pkg)
+        if is_lazy && !in_live && !in_mounted {
+            if textless.contains(row.name) { continue }
+            if !need_pages.contains(row.name) { let _ = need_pages.insert(row.name.clone()) }
+            continue
+        }
+        let found = query_unit_source_with_std(sites, row.name, .Traps, .Traps)
+        let opt_d: Option<blood.Hash> = match found {
+            .Some(src) => .Some(src_hasher.digest(src))
+            .None => .None
+        }
+        if file_idx_map is .None { file_idx_map = .Some(trap_file_index_map(files)) }
+        if file_idx_map is .Some(fmap) {
+            if trap_owner_file_idx(sites, row.name, fmap, mounted, mounted_ok) is .Some(fi) {
+                let next_entry = TrapDigest { file_idx: fi, digest: opt_d }
+                if td.entries.get_cloned(row.name) != .Some(next_entry) {
+                    td.entries.insert(row.name.clone(), next_entry)
+                    updated = true
+                }
+            }
+        }
+        if is_spec {
+            let mv: Option<(blood.Hash, compiler.UnitSource)> = match (found, opt_d) {
+                (.Some(src), .Some(d)) => .Some((d, src.clone()))
+                _ => .None
+            }
+            spec_memo.insert(row.name.clone(), move mv)
+        }
+        if move found is .Some(src) && opt_d is .Some(d) {
+            out_digests.insert(row.id, d)
+            out_loaded.insert(row.id, move src)
+        }
+    }
+    sites.trap_digests = if td.entries.is_empty() { .None } else { .Some(move td) }
+    if !need_pages.is_empty() {
+        return .NeedPages(move need_pages)
+    }
+    .Ready {
+        sources: blood.emit.EmitSources.Deferred { digests: move out_digests, loaded: move out_loaded },
+        updated,
+    }
+}
+
+/// Owned state retained across `emit_with_sources_for_build_archived` when a warm `.Traps` build
+/// defers untouched `UnitSource` payloads until a shard actually misses.
+priv struct LazySourceState {
+    lazy: Qv2LazySites
+    sites: ImportSites
+    unit_names: Vec<(blood.link.UnitId, blood_core.DefName)>
+    checkout: str
+    program: blood.drive_core.PkgProgram
+    digests: Vec<blood_core.ContentDigest>
+    lib: QueryStd
+    std_cache: Option<str>
+    workers: u64
+    /// Accepted `sites` `(cache_dir, checkout_digest)` cleared on `EmitFault.SourceDigestMismatch`.
+    sites_pin: Option<(str, blood_core.ContentDigest)> = .None
+}
+
+priv fn release_lazy_source_slot(move slot: std.sync.Shared<std.sync.Mutex<Option<LazySourceState>>>) {
+    std.sync.Shared.release_mutex<Option<LazySourceState>>(move slot)
+}
+
+priv fn lazy_source_state_load(
+    mut st: LazySourceState,
+    ids: [blood.link.UnitId],
+) -> Map<blood.link.UnitId, compiler.UnitSource> needs { std.os.Libc, std.sys.Fs } fails { blood.emit.EmitFault } {
+    if ids.len() == 0u64 { return Map.new() }
+    let want = Set.with_capacity<blood.link.UnitId>(ids.len())
+    for id in ids { let _ = want.insert(id) }
+    let found_ids = Set.with_capacity<blood.link.UnitId>(want.len())
+    let matched: Vec<u64> = Vec.with_capacity(want.len())
+    let need_names = Set.new<blood_core.DefName>()
+    for i in 0u64..st.unit_names.len() {
+        let uid = st.unit_names[i].0
+        if want.contains(uid) && found_ids.insert(uid) {
+            matched.push(i)
+            if st.lazy.active && !qv2_lazy_has_source(st.lazy, st.sites, st.unit_names[i].1) && !need_names.contains(st.unit_names[i].1) {
+                let _ = need_names.insert(st.unit_names[i].1.clone())
+            }
+            if matched.len() == want.len() { break }
+        }
+    }
+    if need_names.len() != 0u64 {
+        let disk = blood.drive_core.system_disk()
+        let prof = blood.drive_core.RunProfile.off()
+        let ok = qv2_lazy_ensure_or_restore(
+            mut st.lazy, mut disk, st.checkout, st.program, st.digests,
+            mut prof, mut st.lib, st.std_cache, st.workers, need_names, mut st.sites,
+        )
+        if !ok {
+            fail blood.emit.EmitFault.SourceUnavailable { message: CACHED_PRESENTATIONS_INVALIDATED }
+        }
+    }
+    let out = Map.with_capacity<blood.link.UnitId, compiler.UnitSource>(matched.len())
+    let memo = Map.new<blood_core.DefName, Option<compiler.UnitSource>>()
+    for i in matched {
+        let uid = st.unit_names[i].0
+        if unit_source_memo_with_std(mut memo, st.sites, st.unit_names[i].1, .Traps, .Traps) is .Some(src) {
+            out.insert(uid, move src)
+        }
+    }
+    out
+}
+
+/// On-demand [[blood.emit.UnitSourceLoader]] backed by `presentations-v2` pages (with
+/// `qv2_lazy_ensure_or_restore` fallback when a page is missing). Called sequentially from the
+/// emit driver thread; borrows state out of `slot` across the `Fs`/`Libc` load and always restores
+/// it before returning or failing.
+priv layer LazyUnitSourceLoader(
+    move slot: std.sync.Shared<std.sync.Mutex<Option<LazySourceState>>>,
+): blood.emit.UnitSourceLoader needs { std.os.Libc, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<Option<LazySourceState>>> = move slot
+    defer release_lazy_source_slot(move state)
+    fn load(ids: [blood.link.UnitId]) -> Map<blood.link.UnitId, compiler.UnitSource> fails { blood.emit.EmitFault } {
+        let taken = std.sync.Shared.with_mutex<Option<LazySourceState>, Option<LazySourceState>>(
+            state,
+            |mut s: Option<LazySourceState>| -> Option<LazySourceState> { std.mem.take(mut s) },
+        )
+        let .Some(st) = move taken else {
+            fail blood.emit.EmitFault.SourceUnavailable { message: "deferred unit source loader unavailable" }
+        }
+        let res = try lazy_source_state_load(mut st, ids)
+        std.sync.Shared.with_mutex<Option<LazySourceState>, ()>(
+            state,
+            |mut s: Option<LazySourceState>| { s = .Some(move st) },
+        )
+        match move res {
+            .Ok(map) => map
+            .Err(err) => fail err
+        }
+    }
+}

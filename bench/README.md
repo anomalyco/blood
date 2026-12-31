@@ -7,7 +7,7 @@ Declarative benchmark registry and unified `blood-dev bench-run` runner for Bloo
 - `bench/manifest.json` — schema 1 registry of every benchmark suite (`active` and `planned`), its target path, thread policy, rivals, corpus ID, fairness environment, parity mode, regression gates, and metrics.
 - `blood-dev bench-run` (`apps/bdev/bench/run/`) — runner that lists, validates, executes active suites, writes a single schema 1 JSON report, and compares reports against a baseline.
 - `blood-dev bench-validate` (`apps/bdev/bench/validate.blood`) — schema and invariant checker for `bench/manifest.json`.
-- `apps/bdev/bench/run/run_tests.blood` and `apps/bdev/bench/cli/suite_tests.blood` — unit tests for `bench-run` and `bench-cli-suite`; `bench/tests/manifest_test.sh` — self-tests for the remaining `bsqlite` and `blood-test` shell harnesses.
+- `apps/bdev/bench/**/*_tests.blood` - unit and end-to-end tests for the `blood-dev bench-*` commands (`bench-validate`, `bench-run`, `bench-blood-test`, `bench-bsqlite`, `bench-bsqlite-native`, `bench-cli-suite`, `bench-io-uring`, `bench-rebuild`, `bench-scheduler-eval`, and `bench-tui-stack`).
 
 ## Usage
 
@@ -34,7 +34,7 @@ blood-dev bench-run --check-rivals bench/out/rivals.lock
 blood-dev bench-run --check-rivals --suite bsed,bsort,bdu,bhash bench/out/rivals.lock
 
 # Attach separate 1-shot untimed libcnt.so counters (Linux, cli-suite only)
-sh tools/prof/build.sh
+blood-dev build-prof
 blood-dev bench-run --suite bhash --runs 10 --collect-counters --out bench/out/bhash.json
 
 # Compare against a baseline report
@@ -47,10 +47,11 @@ blood-dev bench-run --compare baseline.json candidate.json --fail-on-regression
 ## Relationship to underlying harnesses
 
 - `cli-suite` (`cli-bgrep`, `cli-bfd`, `cli-bjq`, `cli-bawk`, `cli-bdiff`, `cli-bwc`, `bsed`, `bsort`, `bdu`, `bhash`): delegates to `blood-dev bench-cli-suite --tool <name> --runs <N>` with `BENCH_BIN` isolated to a per-run temporary directory (unless `BENCH_BIN` is set explicitly) so edits and `--blood` overrides never reuse stale binaries, and folds its full schema 1 JSON payload into `suites[].data`. See [CLI suite](#cli-suite-blood-dev-bench-cli-suite) for its corpus, workloads, parity gate and JSON.
-- `bsqlite`: delegates to `bench/bsqlite/run.sh --rounds <N>` (default `3`, or `--runs` when set) with `--out-dir` isolated to a per-run temporary directory (unless `BENCH_BSQLITE_OUT_DIR` is set), builds `libbsqlite.so` and the C11 harness against `libsqlite3`, and folds its schema 1 JSON and `parity.ok` into `suites[].data`.
+- `bsqlite`: delegates to `blood-dev bench-bsqlite --rounds <N>` (default `3`, or `--runs` when set) with `--out-dir` isolated to a per-run temporary directory (unless `BENCH_BSQLITE_OUT_DIR` is set), builds `libbsqlite.so` and the C11 harness against `libsqlite3`, and folds its schema 1 JSON and `parity.ok` into `suites[].data`.
 - `compress`: builds and runs the workspace package `bench/compress` (`bench.compress.run.main`), captures its TSV rows, CRC-32 values, retired instructions, and peak RSS into `suites[].data`. Set `COMPRESS_BENCH_CHECK=1` to enable `--check` against `bench/compress/results/<label>.tsv`.
 - `ui` (`blood-pkg`): builds and runs `bench/ui` (`bench.ui.main`) headless and validates its JSON payload.
-- `blood-test`: delegates to `bench/blood-test/run.sh` (default `--runs 3`) and validates its JSON output.
+- `blood-test`: delegates to `blood-dev bench-blood-test` (default `--runs 3`) and validates its JSON output.
+- `rebuild` (`rebuild-http-sqlite`): delegates to `blood-dev bench-rebuild` (default `--runs 5`), staging an isolated copy of `bench/everyday/todobackend` (`http` + `sql.sqlite`, excluding `pkg/http/h3` and `pkg/sql/pg`) and checking cache-contract and SHA-256 parity across `cold`, `noop`, `noop_newout`, `edit_main`, `revert_main`, `edit_dep`, and `revert_dep` (plus untimed no-op warmups). `--settle-ms` pauses run before and after the no-op warmups; edit and revert runs start immediately after writing with no settle pause. `bench-run --compare` gates `median_wall_ns` against `max_wall_regression_pct` with a 5 ms noise floor (matching `blood-test`).
 - Opt-in suites outside `workspace.blood` (`1brc`, `jsonbench`, `tasks`, `ingress`, [`io-uring`](io-uring/README.md), `wasm`, `bvr`, [`zoekt`](zoekt/README.md)) and not-yet-wired tool/engine suites remain `status: "planned"` until automated runners are attached.
 
 ## CLI suite (`blood-dev bench-cli-suite`)
@@ -85,7 +86,7 @@ blood-dev bench-cli-suite --tool bwc --runs 6 --out -
 ```
 
 Optional flags and environment variables (`blood-dev bench-cli-suite --help` lists them all):
-- `--pin-core SPEC` (`BENCH_PIN_CORE`): pin timed runs and counter runs via `taskset -c SPEC` (on Unix, each timed child is pinned after a `taskset` probe so `bbench`'s pipe drainer is free to run on other cores, with `--bin` preserving candidate metadata; exit `2` on invalid spec, `3` if `taskset` is missing).
+- `--pin-core SPEC` (`BENCH_PIN_CORE`): pin timed runs and counter runs via `taskset -c SPEC` (on Unix, each timed child is pinned after a `taskset` probe so `bbench`'s pipe drainer is free to run on other cores, with `--bin` preserving candidate metadata; exit `2` on invalid spec, `3` if `taskset` is missing). Single-core specs (including `02`, `2-2`, and `2,02`) are skipped on multi-threaded (`*_mt`) workloads such as `bgrep/tree_count_mt` (with a stderr note and `pin_core: null` on that workload); multi-core specs such as `0-3` or `0,2` still apply.
 - `--collect-counters LIBCNT` (`BENCH_LIBCNT`): after a passing `bbench` run, run each candidate once untimed under `LD_PRELOAD=LIBCNT` (`CNT_FORMAT=json`) and attach `counters` to `candidates[]`. Linux only; path must not contain `:` or whitespace.
 - `BENCH_WARMUP` (default `3`), `BENCH_REBUILD=1` (regenerate the corpus), `BENCH_KEEP=1` (keep the per-run work directory).
 
@@ -146,7 +147,9 @@ a SHA-256 over the sorted relative path list.
 Every command runs from the same process environment, on the same corpus, with no TTY (the tools'
 redirected-output formatting). On Unix, timed stdout is drained through `bbench --output pipe`;
 when `--pin-core` is set, `taskset` is probed first and applied to each timed child (with `--bin`
-set to the candidate binary) so the pipe drainer is free to run on other cores. For `bgrep`
+set to the candidate binary) so the pipe drainer is free to run on other cores, except that
+single-core specs are skipped on `*_mt` workloads (`tree_count_mt`) so they are not forced onto one
+core. For `bgrep`
 (`tree_count_1t`, `tree_count_mt`), `bfd` (`tree_ext`, `tree_match`) and `bdu` (`tree_b_1t`),
 the runner sorts stdout lines under `LC_ALL=C` before comparing digests, preserves duplicate
 lines, and times the commands with `bbench --verify-sort` (avoiding `--sort path`, which disables
@@ -207,11 +210,12 @@ The document is chart-ready and self-describing:
 
 - `schema: 1`, `generated_at`, `machine` (`os`, `arch`, `kernel`, `cpu`, `cores`).
 - `runner`: `name` and `script` (both `"blood-dev bench-cli-suite"`), report `version`, engine
-  (`bbench`), `runs`, `warmup`, `order`, `pin_core` (`null` when unset), `counters`
+  (`bbench`), `runs`, `warmup`, `order`, `pin_core` (requested spec, `null` when unset), `counters`
   (`"libcnt.so"` or `null`), and the exact compiler and `bbench` paths and versions.
 - `corpus`: every artifact's path, bytes and SHA-256.
 - `tools[]`: each Blood binary and rival binary (path, version, SHA-256), then `workloads[]`.
-- Each workload: `id`, `command`, `corpus`, `verify_sort`, `status` (`"ok"`,
+- Each workload: `id`, `command`, `corpus`, `verify_sort`, `ignore_failure`, `pin_core` (effective
+  spec applied to this workload, `null` when unpinned or skipped on `*_mt`), `status` (`"ok"`,
   `"parity_failed"`, or `"error"` when `bbench` exits nonzero or its report does not match the
   candidates), `winner`, `parity` (the SHA-256 gate's candidate list), and `candidates[]`
   with `median_ms`, `mean_ms`, `peak_rss_mib`, `speedup {verdict, ratio, ci_lo, ci_hi, reason}`,
@@ -271,7 +275,7 @@ Example skeleton (paths shortened):
 - Every active entry must declare at least one rival, unless tagged `self-only`.
 - Every entry tagged `compress` or `image-encode` must declare `gates.max_size_delta_pct`.
 - `--check-quiet` checks the 1-minute host load average and exits `3` when it exceeds `--max-load` (default `0.5`). Reports record `load_1m`, `cpu_governor` (Linux `cpu<N>/cpufreq/scaling_governor` for the first pinned core or `cpu0` when unpinned, else `null`), and `pin_core` under `machine`.
-- `--pin-core SPEC` pins benchmark execution with `taskset -c SPEC` (exits `2` on invalid spec, `3` if `taskset` is unavailable) and records `pin_core`. When omitted, `cli-suite`, `blood-pkg`, and `blood-test` run unpinned (`BENCH_PIN_CORE`, `BENCH_LIBCNT`, and caller `LD_PRELOAD` are cleared for `cli-suite` workload runs to keep provenance accurate), while `bsqlite` retains its own default CPU pin (`bench/bsqlite/bench_v2.c`).
+- `--pin-core SPEC` pins benchmark execution with `taskset -c SPEC` (exits `2` on invalid spec, `3` if `taskset` is unavailable) and records `pin_core` (in `cli-suite`, single-core specs are skipped on `*_mt` workloads, which record `pin_core: null` while `runner.pin_core` keeps the requested spec). When omitted, `cli-suite`, `blood-pkg`, and `blood-test` run unpinned (`BENCH_PIN_CORE`, `BENCH_LIBCNT`, and caller `LD_PRELOAD` are cleared for `cli-suite` workload runs to keep provenance accurate), while `bsqlite` retains its own default CPU pin (`bench/bsqlite/bench_v2.c`).
 - `--lock-rivals [FILE]` emits a deterministic, sorted schema 1 lockfile (honoring `umask`) of every manifest rival plus `cc`, `jq`, `rustc`, `uname -srm`, Linux `ldd --version` first line (stored under `host.glibc`, `null` off Linux), and sanitized CPU model (home paths, `/home/<user>`, `/Users/<user>`, hostname, and username — including `id -un` fallback and case-insensitive word matching — are redacted before 200-char truncation; `--manifest` is treated as trusted because `version_cmd` runs via `sh -c`). `--check-rivals FILE` exits `1` on missing rivals or version drift across active suites' required rivals (or the `--suite` selection, plus installed optional rivals), and exits `2` on malformed lockfiles.
 - `--collect-counters` resolves `libcnt.so` (from `$PROF_LIBCNT`, `target/prof/libcnt.so`, or `tools/prof/libcnt.so`; exits `2` with a build hint if missing) and runs a separate 1-shot untimed `LD_PRELOAD` pass per `cli-suite` candidate so wall-clock timings stay unpolluted. `libcnt.so` records `libc` allocator and memory-copy counts (`malloc`, `calloc`, `realloc`, `free`, `allocB`, `memcpy`, `memcpyB`, `memmove`, `memmoveB`, `memset`, `memsetB`), not hardware retired instructions or cycles.
 - `blood-dev bench-run` exits `1` whenever any suite records `parity_failed` or `error`.

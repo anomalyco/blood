@@ -112,36 +112,10 @@ priv fn try_write_owned_row(row: [OwnedVal], dst: u64, mut tags: [u8], mut vals:
         return false
     }
     let bp = byte_pos
+    let need_bytes = false
     for j in 0..w {
-        let out_idx = dst + j
-        match row[j] {
-            .Text(b) | .Blob(b) => {
-                tags[out_idx] = if row[j] is .Text { ABI_TEXT.to_u8() } else { ABI_BLOB.to_u8() }
-                let s = b.view_of()
-                let n = s.len
-                if n == 0 {
-                    vals[out_idx] = 0u64
-                } else {
-                    if n >= bytes.len - bp { return false }
-                    let end = bp + n
-                    copy_bytes_exact(mut bytes[bp..end], s)
-                    bytes[end] = 0u8
-                    vals[out_idx] = (bp << 32) | n
-                    bp = end + 1
-                }
-            }
-            .Int(i) => {
-                tags[out_idx] = ABI_INTEGER.to_u8()
-                vals[out_idx] = i.to_u64()
-            }
-            .Null => {
-                tags[out_idx] = ABI_NULL.to_u8()
-                vals[out_idx] = 0u64
-            }
-            .Real(f) => {
-                tags[out_idx] = ABI_FLOAT.to_u8()
-                vals[out_idx] = f.to_bits()
-            }
+        if !try_write_owned_val(row[j], dst + j, mut tags, mut vals, mut bytes, bytes.len, mut bp, mut need_bytes) {
+            return false
         }
     }
     byte_pos = bp
@@ -299,41 +273,6 @@ priv fn drain_flat_cursor(mut c: ReadCursor, w: u64, max_rows: u32,
     DRAIN_ROWS
 }
 
-@overflow(wrap)
-priv fn drain_stored_cursor(mut c: ReadCursor, w: u64, max_rows: u32,
-                            mut tags: [u8], mut vals: [u64], mut bytes: [u8],
-                            mut out_rows: u32, mut out_bytes: u32) -> i32 {
-    if w == 0 || c.rows.len() == 0 || c.remaining == 0 {
-        return DRAIN_FALLBACK_KEEP
-    }
-    let cap = std.num.min(std.num.min(c.rows.len(), c.remaining), max_rows.to_u64())
-    let byte_cap = std.num.min(bytes.len, 0xffff_ffffu64)
-    let bp = 0u64
-    let n = 0u64
-    let need_bytes = false
-    while n < cap {
-        let top = c.rows.len() - 1
-        if c.rows[top].vals.len() != w { break }
-        if !try_write_owned_row(c.rows[top].vals.view_of(), n * w,
-                                mut tags, mut vals, mut bytes[0..byte_cap], mut bp) {
-            if byte_cap == 0 { need_bytes = true }
-            break
-        }
-        let _ = (try c.rows.pop()).ok()
-        n += 1
-    }
-    if n == 0 {
-        return if need_bytes { DRAIN_NEED_BYTES } else { DRAIN_FALLBACK_KEEP }
-    }
-    c.remaining -= n
-    out_rows = n.to_u32()
-    out_bytes = bp.to_u32()
-    if c.rows.len() == 0 || c.remaining == 0 {
-        return DRAIN_ROWS_STEP_NEXT
-    }
-    DRAIN_ROWS
-}
-
 /// Resume one 2-column `FastRange` row (flushing any previously committed
 /// `rb_pos` first) and copy up to `max_rows - 1` pre-decoded successor rows
 /// from `st.rb_vals` without advancing `st.rb_pos`. Row 0 is already committed
@@ -376,6 +315,95 @@ priv fn drain_range2_with_db(mut db: Database, mut st: Statement, max_rows: u32,
     DRAIN_RANGE_B1_STEP_NEXT
 }
 
+@inline(always)
+priv fn drain_child_on_conn(mut conn: AbiConnection, mut child: AbiPrepared, w: u64, max_rows: u32,
+                            next_pos: u32, mut tags: [u8], mut vals: [u64], mut bytes: [u8],
+                            mut out_rows: u32, mut out_bytes: u32, mut out_status: i32) -> i32 {
+    let saved_gate = conn.gate_val
+    db_gate_set(conn, saved_gate | GATE_BUSY)
+    if conn.db.session.pager.phase is .Poisoned {
+        db_gate_sync(mut conn, true)
+        return ABI_IO
+    }
+    if child.stmt.rb_pos != next_pos { child.stmt.rb_pos = next_pos }
+    let eligible = drain_stmt_eligible(child.stmt, conn.db)
+    let is_range = false
+    if eligible {
+        if child.stmt.plan.body is .Select(plan_box) {
+            let plan = plan_box.view()
+            if plan.range.count == w && w > 0 && w <= LOCAL_FIELDS {
+                is_range = true
+                let is_idx = conn.db.session.frame_owner == child.stmt.serial &&
+                    conn.db.session.frame.len() == 1 &&
+                    conn.db.session.frame[0].resume is .Index
+                if w == 2 && !is_idx {
+                    out_status = drain_range2_with_db(mut conn.db, mut child.stmt, max_rows,
+                                                      mut tags, mut vals, mut out_rows)
+                } else {
+                    flush_range_buf(mut conn.db.session, mut child.stmt)
+                }
+                if out_rows == 0 && conn.db.session.frame_owner == child.stmt.serial &&
+                    conn.db.session.frame.len() == 1 {
+                    match conn.db.session.frame[0].resume {
+                        .Ordered => {
+                            out_status = drain_range_batch(
+                                mut conn.db, mut child.stmt, plan.range, max_rows,
+                                mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes,
+                            )
+                        }
+                        .Index => {
+                            out_status = drain_index_batch(
+                                mut conn.db, mut child.stmt, plan, max_rows,
+                                mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes,
+                            )
+                        }
+                        _ => { out_status = DRAIN_INELIGIBLE }
+                    }
+                }
+            }
+        } else if child.stmt.reading.len() == 1 {
+            flush_range_buf(mut conn.db.session, mut child.stmt)
+            if child.stmt.reading[0].cursor.resume is .Flat {
+                out_status = drain_flat_cursor(mut child.stmt.reading[0].cursor, w, max_rows,
+                                               mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes)
+            } else if child.stmt.reading[0].cursor.resume is .Stored {
+                let bp = 0u64
+                let byte_cap = std.num.min(bytes.len, 0xffff_ffffu64)
+                out_status = drain_stored_cursor_at(mut child.stmt.reading[0].cursor, w, 0u64, max_rows.to_u64(),
+                                                    mut tags, mut vals, mut bytes, byte_cap, mut bp,
+                                                    mut out_rows, mut out_bytes)
+            }
+        }
+        if out_rows > 0 {
+            clear_pager_err(mut conn.db.session.pager)
+            if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+            if !(conn.last is .Good) { clear_db_diag_cold(mut conn) }
+        }
+    }
+    if is_range && out_rows > 0 {
+        if child.stmt.rb_len != 0 && child.stmt.rb_kind is .Int2 {
+            let next_gate = db_gate_write(mut conn, 0, true)
+            child.stmt.rb_gate = if (next_gate & GATE_STEP_MASK) == 0 { next_gate } else { 1 }
+        } else {
+            if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
+            if (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
+                db_gate_set(conn, saved_gate)
+            } else {
+                let _ = db_gate_write(mut conn, GATE_STEP_SLOW, true)
+            }
+        }
+    } else if is_range {
+        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
+        db_gate_sync(mut conn, true)
+    } else {
+        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
+        let flags = db_gate_flags(conn)
+        let changed = flags != (saved_gate & GATE_STEP_MASK)
+        let _ = db_gate_write(mut conn, flags, changed)
+    }
+    ABI_OK
+}
+
 priv fn drain_child_with_db(mut child: AbiPrepared, w: u64, max_rows: u32, next_pos: u32,
                             mut tags: [u8], mut vals: [u64], mut bytes: [u8],
                             mut out_rows: u32, mut out_bytes: u32, mut out_status: i32) -> i32 {
@@ -385,96 +413,10 @@ priv fn drain_child_with_db(mut child: AbiPrepared, w: u64, max_rows: u32, next_
         .Claimed(t) => move t,
     }
     let (owner, dbs) = std.hot.box_open(move dt)
-    let saved_gate = dbs[0].gate_val
-    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
-    if dbs[0].db.session.pager.phase is .Poisoned {
-        db_gate_sync(mut dbs[0], true)
-        std.hot.box_restore(move owner, move dbs)
-        return ABI_IO
-    }
-    if child.stmt.rb_pos != next_pos { child.stmt.rb_pos = next_pos }
-    let p = dbs[0].db.session.pager
-    let eligible = leased_owner(child.stmt, dbs[0].db) &&
-        child.stmt.active_kind == .Reader &&
-        p.fast_paths && !(p.phase is .Opening | .Poisoned) &&
-        !(p.lease.guard is .Watch | .Absent) &&
-        p.live_sql is .None && p.real_now_ns is .None &&
-        dbs[0].db.session.active_readers != 0 &&
-        dbs[0].db.session.draining.len() == 0 &&
-        catalog_current(dbs[0].db.session)
-    let is_range = false
-    if eligible {
-        if child.stmt.plan.body is .Select(plan_box) {
-            let plan = plan_box.view()
-            if plan.range.count == w && w > 0 && w <= LOCAL_FIELDS {
-                is_range = true
-                let is_idx = dbs[0].db.session.frame_owner == child.stmt.serial &&
-                    dbs[0].db.session.frame.len() == 1 &&
-                    dbs[0].db.session.frame[0].resume is .Index
-                if w == 2 && !is_idx {
-                    out_status = drain_range2_with_db(mut dbs[0].db, mut child.stmt, max_rows,
-                                                      mut tags, mut vals, mut out_rows)
-                } else {
-                    flush_range_buf(mut dbs[0].db.session, mut child.stmt)
-                }
-                if out_rows == 0 && dbs[0].db.session.frame_owner == child.stmt.serial &&
-                    dbs[0].db.session.frame.len() == 1 {
-                    match dbs[0].db.session.frame[0].resume {
-                        .Ordered => {
-                            out_status = drain_range_batch(
-                                mut dbs[0].db, mut child.stmt, plan.range, max_rows,
-                                mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes,
-                            )
-                        }
-                        .Index => {
-                            out_status = drain_index_batch(
-                                mut dbs[0].db, mut child.stmt, plan, max_rows,
-                                mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes,
-                            )
-                        }
-                        _ => { out_status = DRAIN_INELIGIBLE }
-                    }
-                }
-            }
-        } else if child.stmt.reading.len() == 1 {
-            flush_range_buf(mut dbs[0].db.session, mut child.stmt)
-            if child.stmt.reading[0].cursor.resume is .Flat {
-                out_status = drain_flat_cursor(mut child.stmt.reading[0].cursor, w, max_rows,
-                                               mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes)
-            } else if child.stmt.reading[0].cursor.resume is .Stored {
-                out_status = drain_stored_cursor(mut child.stmt.reading[0].cursor, w, max_rows,
-                                                 mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes)
-            }
-        }
-        if out_rows > 0 {
-            clear_pager_err(mut dbs[0].db.session.pager)
-            if !(child.last is .Good) { clear_diag(mut child.last, mut child.meta) }
-            if !(dbs[0].last is .Good) { clear_diag(mut dbs[0].last, mut dbs[0].meta) }
-        }
-    }
-    if is_range && out_rows > 0 {
-        if child.stmt.rb_len != 0 && child.stmt.rb_kind is .Int2 {
-            let next_gate = db_gate_write(mut dbs[0], 0, true)
-            child.stmt.rb_gate = if (next_gate & GATE_STEP_MASK) == 0 { next_gate } else { 1 }
-        } else {
-            if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
-            if (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
-                db_gate_set(dbs[0], saved_gate)
-            } else {
-                let _ = db_gate_write(mut dbs[0], GATE_STEP_SLOW, true)
-            }
-        }
-    } else if is_range {
-        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
-        db_gate_sync(mut dbs[0], true)
-    } else {
-        if child.stmt.rb_len != 0 { child.stmt.rb_gate = 1 }
-        let flags = db_gate_flags(dbs[0])
-        let changed = flags != (saved_gate & GATE_STEP_MASK)
-        let _ = db_gate_write(mut dbs[0], flags, changed)
-    }
+    let rc = drain_child_on_conn(mut dbs[0], mut child, w, max_rows, next_pos,
+                                 mut tags, mut vals, mut bytes, mut out_rows, mut out_bytes, mut out_status)
     std.hot.box_restore(move owner, move dbs)
-    ABI_OK
+    rc
 }
 
 priv fn drain_child(handle: u64, ncol: u32, max_rows: u32, advance: u32,
@@ -742,7 +684,7 @@ priv fn take_bas_step_out_flags(mut st: Statement, status: i32, final_gate: u64)
     }
 }
 
-@inline
+@inline(always)
 priv fn bas_finish_gate(mut c: AbiConnection, mut child: AbiPrepared, saved_gate: u64,
                         mode: StepGateMode, force_bump: bool) {
     if mode is .RangeRow && child.stmt.rb_len != 0 && drain_buf_is_int2(child.stmt.rb_kind) {
@@ -760,6 +702,14 @@ priv fn bas_finish_gate(mut c: AbiConnection, mut child: AbiPrepared, saved_gate
     }
 }
 
+@inline(always)
+priv fn bas_step_on_conn(mut conn: AbiConnection, mut child: AbiPrepared, mut out_flags: u32) -> i32
+    needs { std.sys.Fs, std.sys.Clock } {
+    let status = step_child_on_conn(mut conn, mut child)
+    out_flags = take_bas_step_out_flags(mut child.stmt, status, conn.gate_val)
+    status
+}
+
 @inline
 priv fn bas_step_with_db(mut child: AbiPrepared, mut out_flags: u32) -> i32
     needs { std.sys.Fs, std.sys.Clock } {
@@ -767,12 +717,39 @@ priv fn bas_step_with_db(mut child: AbiPrepared, mut out_flags: u32) -> i32
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (owner, dbs) = std.hot.box_open(move dt)
-    let saved_gate = dbs[0].gate_val
-    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
-    let (status, mode) = step_child_body(mut dbs[0], mut child)
-    bas_finish_gate(mut dbs[0], mut child, saved_gate, mode, false)
-    out_flags = take_bas_step_out_flags(mut child.stmt, status, dbs[0].gate_val)
+    let status = bas_step_on_conn(mut dbs[0], mut child, mut out_flags)
     std.hot.box_restore(move owner, move dbs)
+    status
+}
+
+@inline(always)
+priv fn bas_reset_bind_step_on_conn(mut conn: AbiConnection, mut child: AbiPrepared, binds: [u8],
+                                    mut out_flags: u32, mut applied: u32) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let saved_gate = conn.gate_val
+    db_gate_set(conn, saved_gate | GATE_BUSY)
+    let inline_row = reset_row_inline(mut conn, mut child)
+    let rrc = if inline_row { ABI_OK } else { reset_child_slow(mut conn, mut child) }
+    if rrc != ABI_OK {
+        db_gate_sync(mut conn, true)
+        return rrc
+    }
+    out_flags |= BAS_OUT_RESET_DONE
+    if !(child.last is .Good) { clear_child_diag_cold(mut child) }
+    if !(conn.last is .Good) { clear_db_diag_cold(mut conn) }
+    if binds.len() != 0u64 {
+        let brc = bas_apply_binds_slow(mut child, binds, mut applied)
+        if brc != ABI_OK {
+            if inline_row && (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
+                db_gate_set(conn, saved_gate)
+            } else {
+                db_gate_sync(mut conn, true)
+            }
+            return brc
+        }
+    }
+    let (status, mode) = step_child_body(mut conn, mut child)
+    bas_finish_gate(mut conn, mut child, saved_gate, mode, !inline_row)
+    out_flags |= take_bas_step_out_flags(mut child.stmt, status, conn.gate_val)
     status
 }
 
@@ -783,33 +760,7 @@ priv fn bas_reset_bind_step_with_db(mut child: AbiPrepared, binds: [u8],
         .Busy => return ABI_BUSY, .Invalid => return ABI_MISUSE, .Claimed(t) => move t,
     }
     let (owner, dbs) = std.hot.box_open(move dt)
-    let saved_gate = dbs[0].gate_val
-    db_gate_set(dbs[0], saved_gate | GATE_BUSY)
-    let inline_row = reset_row_inline(mut dbs[0], mut child)
-    let rrc = if inline_row { ABI_OK } else { reset_child_slow(mut dbs[0], mut child) }
-    if rrc != ABI_OK {
-        db_gate_sync(mut dbs[0], true)
-        std.hot.box_restore(move owner, move dbs)
-        return rrc
-    }
-    out_flags |= BAS_OUT_RESET_DONE
-    if !(child.last is .Good) { clear_child_diag_cold(mut child) }
-    if !(dbs[0].last is .Good) { clear_db_diag_cold(mut dbs[0]) }
-    if binds.len != 0u64 {
-        let brc = bas_apply_binds_slow(mut child, binds, mut applied)
-        if brc != ABI_OK {
-            if inline_row && (saved_gate & GATE_STEP_MASK) == GATE_STEP_SLOW {
-                db_gate_set(dbs[0], saved_gate)
-            } else {
-                db_gate_sync(mut dbs[0], true)
-            }
-            std.hot.box_restore(move owner, move dbs)
-            return brc
-        }
-    }
-    let (status, mode) = step_child_body(mut dbs[0], mut child)
-    bas_finish_gate(mut dbs[0], mut child, saved_gate, mode, !inline_row)
-    out_flags |= take_bas_step_out_flags(mut child.stmt, status, dbs[0].gate_val)
+    let status = bas_reset_bind_step_on_conn(mut dbs[0], mut child, binds, mut out_flags, mut applied)
     std.hot.box_restore(move owner, move dbs)
     status
 }

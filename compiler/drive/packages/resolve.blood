@@ -13,11 +13,26 @@ priv fn pkg_resolve_sibling_path(
     dep_name: str,
     sib_commit: str,
 ) -> str needs { std.os.Libc } fails { PkgFault } {
-    pkg_resolve_member_path(mut pass, cache, origin, dep_name, sib_commit, false, false)?
+    let rel = pkg_resolve_member_path(mut pass, cache, origin, dep_name, sib_commit, false, false)?
+    if blood.drive_core.pkg_internal_refusal(dep_name, rel, Option.Some(origin.path.clone())) is Option.Some(why) {
+        fail PkgFault { why }
+    }
+    rel
 }
 
 priv fn pkg_readonly_cache_fault(cache: str) -> PkgFault {
     PkgFault { why: "cannot write to read-only cache '$cache'; make the cache writable or run blood pkg fetch with a writable BLOOD_PKG_CACHE" }
+}
+
+@derive(Copy)
+priv enum PkgDirKind { Cache, Temp }
+
+priv fn pkg_dir_errno_fault(kind: PkgDirKind, dir: str, code: i32) -> PkgFault {
+    let label = match kind {
+        .Cache => "package cache"
+        .Temp => "package temp directory"
+    }
+    PkgFault { why: "$label '$dir': ${blood.drive_core.io_code_text("", code)}" }
 }
 
 priv fn ensure_writable_pkg_cache(cache: str) needs { std.os.Libc } fails { PkgFault, std.os.Errno } {
@@ -67,8 +82,10 @@ priv fn pkg_resolve_member_path(
     let allow_file = pkg_checkout_allow_file(probe, is_direct, if is_direct { "" } else { origin.name })?
     let local = if allow_file { PkgGitLocal.Allow } else { PkgGitLocal.Deny }
     provide { std.sys.SystemFs } { try {
-        if is_official { pkg_official_tag_check(cache, probe, pass.offline, allow_file)? }
-        ensure_writable_pkg_cache(cache)?
+        if is_official {
+            pkg_official_tag_check(cache, probe, pass.offline, allow_file, pass.access)?
+        }
+        if pass.access is .ReadWrite { ensure_writable_pkg_cache(cache)? }
         let hi = pkg_checkout_index(mut pass, cache, probe, allow_file)?
         let commit = pass.held[hi].commit.clone()
         match pkg_ws_receipt_read(cache, origin.url, commit, dep_name) {
@@ -78,22 +95,35 @@ priv fn pkg_resolve_member_path(
         }
         if !pass.held[hi].ws_checked {
             let mirror = pass.held[hi].repo.clone()
-            if pass.scratch == "" { pass.scratch = std.os.temp_dir(cache, "fetch")? }
+            if pass.scratch == "" {
+                pass.scratch = pkg_pass_temp_dir(cache, pass.access, "fetch")?
+            }
             let ws_dir = "${pass.scratch}/ws-${pass.next}"
             pass.next = pass.next + 1u64
-            let has_ws = pkg_git_redacted(origin.url, pkg_fetch_url(origin.url), "failed to export workspace manifests from ${PKG_OFFICIAL_OVERRIDE_LABEL}", try pkg_git_export_workspace_manifests(mirror, commit, ws_dir, pass.offline, local))?
+            let ws_why = "failed to export workspace manifests from ${PKG_OFFICIAL_OVERRIDE_LABEL}"
+            let has_ws = pkg_git_redacted(
+                origin.url, pkg_fetch_url(origin.url), ws_why,
+                try pkg_git_export_workspace_manifests(
+                    mirror, commit, ws_dir, pass.offline, local, pass.access,
+                ),
+            )?
             pass.held[hi].ws_checked = true
             if has_ws { pass.held[hi].ws_root = ws_dir }
         }
         let ws_root = pass.held[hi].ws_root.clone()
         if ws_root == "" {
-            pkg_ws_absent_receipt_write(cache, origin.url, commit)?
+            if pass.access is .ReadWrite {
+                pkg_ws_absent_receipt_write(cache, origin.url, commit)?
+            }
             fail pkg_ws_absent_fault(dep_name)
         }
         match pkg_resolve_monorepo_member(ws_root, dep_name)? {
             .Some(rel) => {
                 if !pkg_ws_member_path_ok(rel) {
                     fail PkgFault { why: "workspace dependency '$dep_name' must resolve to a subdirectory inside the fetched repository" }
+                }
+                if pass.access is .ReadOnly {
+                    fail pkg_readonly_pass_fault(cache, dep_name)
                 }
                 pkg_ws_member_receipt_write(cache, origin.url, commit, dep_name, rel)?
                 rel
@@ -120,25 +150,46 @@ priv fn pkg_resolve_member_path(
     } catch {
         PkgFault { why } => fail PkgFault { why }
         std.sys.IoError { kind, path } => fail PkgFault { why: "package filesystem $path: $kind" }
-        std.os.Errno { code } => fail PkgFault { why: "package errno $code" }
+        std.os.Errno { code } => fail pkg_dir_errno_fault(.Cache, cache, code)
     } }
 }
 
 /// Shortest dependency chain `[direct, ..., target]` from `seeds` through `found` matching `lock`.
-priv fn pkg_find_via(cache: str, seeds: Vec<blood.drive_core.DepSpec>, lock: blood.drive_core.PackageLock, found: Vec<blood.drive_core.PkgFound>, target: view str) -> Vec<str> needs { std.os.Libc } {
+/// When `require_owner` is true, every hop must also stay within `target`'s prod/test scope and own
+/// its next locked entry's pin via `pkg_edge_owns_locked_pin`.
+priv fn pkg_find_via(
+    cache: str,
+    seeds: Vec<blood.drive_core.DepSpec>,
+    lock: blood.drive_core.PackageLock,
+    found: Vec<blood.drive_core.PkgFound>,
+    target: view str,
+    require_owner: bool = false,
+) -> Vec<str> needs { std.os.Libc } {
     let found_n = found.len()
     if found_n == 0u64 { return [] }
+    let lock_by_name = pkg_lock_index(lock)
+    let target_test_only = if require_owner {
+        let Option.Some(ti) = lock_by_name.get_cloned_str(target) else { return [] }
+        lock.deps[ti].test_only
+    } else {
+        true
+    }
     let seen = Set.new<str>()
     let names: Vec<str> = []
     // 1-based parent index into `names`; 0 marks a root seed.
     let parents: Vec<u64> = []
     for e in seeds {
-        if !pkg_dep_is_external(e.source) || e.name == target || !seen.insert_str_view(e.name) { continue }
+        if !pkg_dep_is_external(e.source) || e.name == target { continue }
+        if require_owner {
+            let Option.Some(si) = lock_by_name.get_cloned_str(e.name) else { continue }
+            if !target_test_only && lock.deps[si].test_only { continue }
+            if !blood.drive_core.pkg_edge_owns_locked_pin(.None, e, lock.deps[si]) { continue }
+        }
+        if !seen.insert_str_view(e.name) { continue }
         names.push(e.name.clone())
         parents.push(0u64)
     }
     if names.len() == 0u64 { return [] }
-    let lock_by_name = pkg_lock_index(lock)
     let (found_heads, found_next) = pkg_found_index(found)
     let qi: u64 = 0u64
     while qi < names.len() {
@@ -150,6 +201,12 @@ priv fn pkg_find_via(cache: str, seeds: Vec<blood.drive_core.DepSpec>, lock: blo
         while fi < found_n {
             for child in found[fi].manifest.deps {
                 if !pkg_edge_matches_locked_at(cache, lock, lock_by_name, parent_idx, child) { continue }
+                if require_owner {
+                    let Option.Some(pi) = parent_idx else { continue }
+                    let Option.Some(ci) = lock_by_name.get_cloned_str(child.name) else { continue }
+                    if !target_test_only && lock.deps[ci].test_only { continue }
+                    if !blood.drive_core.pkg_edge_owns_locked_pin(.Some(lock.deps[pi].clone()), child, lock.deps[ci]) { continue }
+                }
                 if child.name == target {
                     let out: Vec<str> = [child.name.clone()]
                     let walk = cur_idx + 1u64
@@ -172,10 +229,27 @@ priv fn pkg_find_via(cache: str, seeds: Vec<blood.drive_core.DepSpec>, lock: blo
     []
 }
 
+/// Choose the `via` chain for a root `Grant` targeting `name`: keep an existing `Grant`'s `via`
+/// when present, otherwise prefer the shortest pin-owning chain and fall back to any matching chain
+/// only when no owning chain exists in scope.
+priv fn pkg_grant_via_for(
+    cache: str,
+    grant_root: blood.drive_core.PackageManifest,
+    lock: blood.drive_core.PackageLock,
+    found: Vec<blood.drive_core.PkgFound>,
+    name: view str,
+) -> Vec<str> needs { std.os.Libc } {
+    if blood.drive_core.root_grant_by_name(grant_root, name) is Option.Some(g) && g.via.len() >= 2u64 {
+        return g.via.clone()
+    }
+    let owned = pkg_find_via(cache, grant_root.deps, lock, found, name, true)
+    if owned.len() >= 2u64 { owned } else { pkg_find_via(cache, grant_root.deps, lock, found, name, false) }
+}
+
 priv fn pkg_cached_ffi_summary(cache: str, hash: str) -> Option<str> needs { std.os.Libc } {
     (try {
         let dir = pkg_cached(cache, hash)?
-        let m = pkg_read("$dir/package.blood")?
+        let m = pkg_read_external("$dir/package.blood")?
         match m.ffi {
             Option.Some(ffi) => blood.drive_core.pkg_ffi_summary(ffi)
             Option.None => blood.drive_core.pkg_ffi_summary(blood.drive_core.FfiSpec {})
@@ -201,16 +275,16 @@ priv fn pkg_lock_refusal_why(
     let declared: bool = for e in grant_root.deps { if e.name == d.name { break true } } else { false }
     if declared || !blood.drive_core.pkg_pin_hash_ok(d.hash) { return plain }
     let missing_grant = what.contains("unless a root Grant approves")
+    let source_mismatch = what.contains("does not match its root Grant source")
     let beyond_grant = what.ends_with("beyond its root Grant")
-    if !missing_grant && !beyond_grant { return plain }
+    if !missing_grant && !source_mismatch && !beyond_grant { return plain }
     let existing = blood.drive_core.root_grant_for(grant_root, d)
-    let via: Vec<str> = match existing {
-        Option.Some(g) => if g.via.len() >= 2 { g.via.clone() } else { pkg_find_via(cache, grant_root.deps, lock, found, d.name) }
-        Option.None => pkg_find_via(cache, grant_root.deps, lock, found, d.name)
-    }
+    let by_name = blood.drive_core.root_grant_by_name(grant_root, d.name)
+    let via = pkg_grant_via_for(cache, grant_root, lock, found, d.name)
     if include_hint && missing_grant && via.len() < 2 && !(d.allow_ffi && cache != "") {
         return plain
     }
+    // Only merge prior authority when `existing` matched both name and source.
     let need_ffi = d.allow_ffi || match existing { Option.Some(g) => g.allow_ffi, Option.None => false }
     let ffi_part: str = if need_ffi && cache != "" {
         match pkg_cached_ffi_summary(cache, d.hash) {
@@ -219,22 +293,36 @@ priv fn pkg_lock_refusal_why(
         }
     } else { "" }
     let via_part = if via.len() >= 2 { " (via ${std.text.join(via, " -> ")})" } else { "" }
+    let src_opt = blood.drive_core.locked_grant_source(grant_root, lock, found, d)
     let hint_suffix: str = if include_hint {
-        let caps: Vec<blood.drive_core.Cap> = d.caps.clone()
-        let cbs: Vec<str> = d.allow_callbacks.clone()
-        if existing is Option.Some(g) {
-            pkg_merge_caps(mut caps, g.caps)
-            for cb in g.allow_callbacks { if !cbs.contains(cb) { cbs.push(cb.clone()) } }
+        match src_opt {
+            Option.Some(src) => {
+                let caps: Vec<blood.drive_core.Cap> = d.caps.clone()
+                let cbs: Vec<str> = d.allow_callbacks.clone()
+                if existing is Option.Some(g) {
+                    pkg_merge_caps(mut caps, g.caps)
+                    for cb in g.allow_callbacks { if !cbs.contains(cb) { cbs.push(cb.clone()) } }
+                }
+                caps = pkg_sort_caps(caps)
+                cbs.sort()
+                let hint_cbs: Vec<str> = if need_ffi { cbs } else { [] }
+                let hint = blood.drive_core.lock_grant_hint(d.name, caps, need_ffi, hint_cbs, via, src)
+                if missing_grant { "; add to grants: $hint" } else { "; update grant to: $hint" }
+            }
+            Option.None => "; locked entry has no source URL"
         }
-        caps = pkg_sort_caps(caps)
-        cbs.sort()
-        let hint_cbs: Vec<str> = if need_ffi { cbs } else { [] }
-        let hint = blood.drive_core.lock_grant_hint(d.name, caps, need_ffi, hint_cbs, via)
-        if missing_grant { "; add to grants: $hint" } else { "; update grant to: $hint" }
     } else { "" }
     if missing_grant {
         let req = if what.contains("allow_callbacks: []") { "allow_callbacks: []" } else { "caps: [] and allow_ffi: false" }
         "`$dep` exceeds its package.blood edge: transitive dep '$dep'$via_part requires $req unless a root Grant approves this tree (${d.hash})$ffi_part$hint_suffix"
+    } else if source_mismatch {
+        if by_name is Option.Some(prev) && src_opt is Option.Some(new_src) {
+            let old_s = blood.drive_core.grant_source_render(prev.source)
+            let new_s = blood.drive_core.grant_source_render(new_src)
+            "`$dep` exceeds its package.blood edge: transitive dep '$dep'$via_part source $new_s does not match its root Grant source $old_s (${d.hash})$ffi_part$hint_suffix"
+        } else {
+            plain
+        }
     } else {
         "$plain$via_part (${d.hash})$ffi_part$hint_suffix"
     }
@@ -290,7 +378,7 @@ priv fn pkg_apply_prior(
                     continue
                 }
             }
-            if want.commit != "" && d.commit != want.commit && (d.commit != "" || d.rev != want.commit) { continue }
+            if want.commit != "" && d.effective_rev() != want.commit { continue }
             if want.hash != "" && d.hash != want.hash { continue }
             if want.version != "" && !blood.drive_core.lock_version_satisfies_floor(want.version, d.version) { continue }
             if !blood.drive_core.pkg_pin_hash_ok(d.hash) {
@@ -618,11 +706,10 @@ priv fn pkg_dep_has_scope_authority_deficit(
     let declared = for e in scope.deps { if e.name == d.name { break true } } else { false }
     if !declared {
         if d.caps.len() == 0 && !d.allow_ffi && d.allow_callbacks.len() == 0 { return false }
-        let Option.Some(g) = blood.drive_core.root_grant_for(scope, d) else { return true }
-        for c in d.caps { if !g.caps.contains(c) { return true } }
-        if d.allow_ffi && !g.allow_ffi { return true }
-        for cb in d.allow_callbacks { if !g.allow_callbacks.contains(cb) { return true } }
-        return false
+        let matched = blood.drive_core.root_grant_for(scope, d)
+        if matched is Option.None { return true }
+        let def = blood.drive_core.grant_deficit(matched, d.caps, d.allow_ffi, d.allow_callbacks)
+        return def.missing_caps.len() != 0 || def.missing_ffi || def.missing_callbacks.len() != 0
     }
     for e in scope.deps {
         if e.name != d.name { continue }

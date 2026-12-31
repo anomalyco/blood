@@ -2,7 +2,7 @@
 // - 1 shared ID3D12Device across windows, selected via IDXGIFactory6::EnumAdapterByGpuPreference
 //   (DXGI_GPU_PREFERENCE_MINIMUM_POWER) + IDXGIAdapter1::GetDesc1 before D3D12CreateDevice
 //   (zero Optimus dGPU wakes), with clean EnumWarpAdapter fallback for headless CI.
-// - Tightly bounded descriptor heaps: 342-slot shader-visible SRV heap, 8-slot RTV heap,
+// - Tightly bounded descriptor heaps: shader-visible SRV heap sized from MAX_IMAGES, 8-slot RTV heap,
 //   2 static root-signature samplers (0 sampler heap).
 // - Triple-buffered persistently mapped UPLOAD ring, 7 instanced scene PSOs
 //   (quad, vibrancy, tri, glyph, glyph_ct, stroke, image) plus a DirectComposition premultiplied-alpha
@@ -29,6 +29,7 @@
 #endif
 #include "ui_win.h"
 #include "../ui_clips.h"
+#include "../ui_png.h"
 #include "shaders_dxil.inc"
 
 #include <windows.h>
@@ -39,43 +40,54 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Exact IID_IDXGIFactory6 from Windows SDK dxgi1_6.h (older Windows 10 SDKs such as
+// 10.0.19041.0 may not export it from dxguid.lib).
+static const GUID UI_IID_IDXGIFactory6 = {
+    0xc1b6694fu, 0xff09u, 0x44a9u, { 0xb0u, 0x3cu, 0x77u, 0x90u, 0x0au, 0x0au, 0x1du, 0x17u }
+};
+
 #define RING_COUNT            3u
 #define SWAPCHAIN_BUFFERS     3u
 #define SWAPCHAIN_MAX_LATENCY 1u
 #define FRAME_LATENCY_WAIT_MS  100u
 #define FENCE_WAIT_TIMEOUT_MS  5000u
 #define MAX_QUADS          4096u
-#define MAX_TRIS           4096u
 #define MAX_GLYPHS         32768u
 #define MAX_CLIPS          16384u
 _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLIP_CAP");
 #define MAX_STROKES        4096u
-// Initial image-instance capacity; grows dynamically per ring slot up to MAX_IMAGE_INST_BYTES.
+// Initial triangle/image capacities; each grows per ring slot up to its byte ceiling.
+#define INITIAL_TRIS           4096u
+#define MAX_TRI_INST_BYTES     (2048uLL * 1024uLL * 1024uLL)
 #define INITIAL_IMAGE_INSTS    1024u
 #define MAX_IMAGE_INST_BYTES   (2048uLL * 1024uLL * 1024uLL)
 // Per-window CPU shadow-copy budget for re-uploading images[] across DXGI_ERROR_DEVICE_REMOVED.
 #define MAX_IMAGE_SHADOW_BYTES (64uLL * 1024uLL * 1024uLL)
 #define MAX_SHADER_SRC_BYTES   (8uLL << 20)
 #define UI_D3DCOMPILE_OPT_L3   (1u << 15) // D3DCOMPILE_OPTIMIZATION_LEVEL3 (no WARNINGS_ARE_ERRORS)
-#define MAX_IMAGES         256u
+#define MAX_IMAGES         UI_MAX_IMAGES
 #define MAX_IMAGE_DIM      16384u
+#define UPLOAD_ALLOC_COUNT 4u
+#define UPLOAD_FLUSH_BYTES (8uLL * 1024uLL * 1024uLL)
+#define UPLOAD_FLUSH_OPS   64u
+#define FENCE_PENDING      UINT64_MAX
 
-// Shader-visible SRV descriptor heap layout (342 slots total, 0 sampler heap):
-//   [0 .. 17]   : RING_COUNT(3) * 6 structured-buffer SRVs (t0..t5 per ring slot)
-//   [18]        : glyph atlas R8_UNORM SRV (t6)
-//   [19]        : dummy 1x1 transparent RGBA8 SRV (safe fallback for t7/t8)
-//   [20 .. 275] : MAX_IMAGES(256) uploaded image SRVs (t7)
-//   [276 .. 339]: UI_MAX_EXTERNAL(64) external texture SRVs (t7)
-//   [340]       : DComp scene target B8G8R8A8_UNORM SRV (t7, presentation resolve pass)
-//   [341]       : lazy ClearType 3x1 glyph atlas R8G8B8A8_UNORM SRV (t8)
+// Shader-visible SRV descriptor heap layout (0 sampler heap):
+//   [0 .. 17]    : RING_COUNT(3) * 6 structured-buffer SRVs (t0..t5 per ring slot)
+//   [18]         : glyph atlas R8_UNORM SRV (t6)
+//   [19]         : dummy 1x1 transparent RGBA8 SRV (safe fallback for t7/t8)
+//   [20 .. 20+SRV_TEX_POOL_CAP-1] : pooled image/external SRVs (t7), (MAX_IMAGES + UI_MAX_EXTERNAL) * 4 slots
+//   [SRV_SLOT_TARGET]    : DComp scene target B8G8R8A8_UNORM SRV (t7, presentation resolve pass)
+//   [SRV_SLOT_ATLAS_CT]  : lazy ClearType 3x1 glyph atlas R8G8B8A8_UNORM SRV (t8)
 #define SRV_RING_STRIDE    6u
 #define SRV_SLOT_ATLAS     (RING_COUNT * SRV_RING_STRIDE)
 #define SRV_SLOT_DUMMY     (SRV_SLOT_ATLAS + 1u)
-#define SRV_SLOT_IMAGES    (SRV_SLOT_DUMMY + 1u)
-#define SRV_SLOT_EXTERNALS (SRV_SLOT_IMAGES + MAX_IMAGES)
-#define SRV_SLOT_TARGET    (SRV_SLOT_EXTERNALS + UI_MAX_EXTERNAL)
+#define SRV_SLOT_TEX_POOL  (SRV_SLOT_DUMMY + 1u)
+#define SRV_TEX_POOL_CAP   ((MAX_IMAGES + UI_MAX_EXTERNAL) * (RING_COUNT + 1u))
+#define SRV_SLOT_TARGET    (SRV_SLOT_TEX_POOL + SRV_TEX_POOL_CAP)
 #define SRV_SLOT_ATLAS_CT  (SRV_SLOT_TARGET + 1u)
 #define SRV_HEAP_CAP       (SRV_SLOT_ATLAS_CT + 1u)
+_Static_assert(SRV_SLOT_TEX_POOL > 0u, "SRV_SLOT_TEX_POOL must be nonzero");
 #define RTV_HEAP_CAP       8u
 #define RTV_SLOT_HEADLESS  3u
 
@@ -84,23 +96,11 @@ _Static_assert((MAX_GLYPHS % 32u) == 0u, "MAX_GLYPHS must be a multiple of 32 fo
 #ifndef FE_FONTSMOOTHINGCLEARTYPE
 #define FE_FONTSMOOTHINGCLEARTYPE      0x0002u
 #endif
-#ifndef FE_FONTSMOOTHINGORIENTATIONBGR
-#define FE_FONTSMOOTHINGORIENTATIONBGR 0x0000u
-#endif
-#ifndef FE_FONTSMOOTHINGORIENTATIONRGB
-#define FE_FONTSMOOTHINGORIENTATIONRGB 0x0001u
-#endif
 #ifndef SPI_GETFONTSMOOTHING
 #define SPI_GETFONTSMOOTHING            0x004Au
 #endif
 #ifndef SPI_GETFONTSMOOTHINGTYPE
 #define SPI_GETFONTSMOOTHINGTYPE        0x200Au
-#endif
-#ifndef SPI_GETFONTSMOOTHINGCONTRAST
-#define SPI_GETFONTSMOOTHINGCONTRAST    0x200Cu
-#endif
-#ifndef SPI_GETFONTSMOOTHINGORIENTATION
-#define SPI_GETFONTSMOOTHINGORIENTATION 0x2012u
 #endif
 
 typedef enum UiBlendMode {
@@ -156,6 +156,11 @@ static uint64_t align_up(uint64_t v, uint64_t a) {
     return (v + a - 1uLL) & ~(a - 1uLL);
 }
 
+static uint64_t align_up_sat(uint64_t v, uint64_t a) {
+    if (v > UINT64_MAX - (a - 1uLL)) return UINT64_MAX;
+    return align_up(v, a);
+}
+
 static uint64_t align_up_any(uint64_t v, uint64_t a) {
     uint64_t rem = v % a;
     return rem == 0uLL ? v : (v + (a - rem));
@@ -207,41 +212,71 @@ static uint64_t     g_next_gen[2] = { 1uLL, 1uLL };
 static bool         g_debug_layer_init = false;
 static bool         g_debug_layer_on = false;
 
-// Process-wide ClearType settings read from SystemParametersInfoW + BLOOD_UI_CLEARTYPE.
+// Process-wide ClearType enablement (SPI_GETFONTSMOOTHING{,TYPE} + BLOOD_UI_CLEARTYPE) and
+// generation counter invalidating each UiGpu's cached per-monitor DirectWrite rendering params.
 typedef struct UiClearTypeCfg {
-    bool     os_enabled;
-    bool     bgr;
-    uint32_t contrast; // 1000..2200 (gamma = contrast * 0.001f; default 1400)
-    int      env_mode; // -1 = unset, 0 = force off, 1 = force on (including headless)
+    bool              os_enabled;
+    int               env_mode; // -1 = unset, 0 = force off, 1 = force on (including headless)
+    uint64_t          gen;
 #ifdef UI_WIN_TEST
-    bool     test_override;
-    bool     test_enabled;
-    bool     test_bgr;
-    uint32_t test_contrast;
+    bool              test_override;
+    bool              test_enabled;
+    UiClearTypeParams test_params;
 #endif
 } UiClearTypeCfg;
 
 static SRWLOCK        g_ct_lock = SRWLOCK_INIT;
-static UiClearTypeCfg g_ct_cfg = { .contrast = 1400u, .env_mode = -1 };
+static UiClearTypeCfg g_ct_cfg = { .env_mode = -1, .gen = 1uLL };
 
-static uint32_t clamp_ct_contrast(uint32_t fsc) {
-    if (fsc == 0u) return 1400u;
-    if (fsc < 1000u) return 1000u;
-    if (fsc > 2200u) return 2200u;
-    return fsc;
+// Packs DirectWrite ClearType params into DrawCB.draw_pad (matches glyph_ct_fs in shaders.hlsl):
+//   bits  0..11: gamma * 1000 (1000..3000; <= 0 / non-finite -> 1800)
+//   bits 12..19: enhanced_contrast * 64 (0..255, i.e. 0.0..3.984; 0.5 -> 32 exact)
+//   bits 20..27: cleartype_level * 255 (0..255, i.e. 0.0..1.0)
+//   bit  28    : BGR subpixel order
+static uint32_t pack_ct_params(const UiClearTypeParams *p) {
+    float g = (p && isfinite(p->gamma) && p->gamma > 0.0f) ? p->gamma : 1.8f;
+    if (g < 1.0f) g = 1.0f;
+    if (g > 3.0f) g = 3.0f;
+    uint32_t gm = (uint32_t)lroundf(g * 1000.0f);
+
+    float ec = (p && isfinite(p->enhanced_contrast) && p->enhanced_contrast > 0.0f)
+        ? p->enhanced_contrast : 0.0f;
+    if (ec > (255.0f / 64.0f)) ec = 255.0f / 64.0f;
+    uint32_t ec_q6 = (uint32_t)lroundf(ec * 64.0f);
+
+    float ctl = (p && isfinite(p->cleartype_level)) ? p->cleartype_level : 1.0f;
+    if (ctl < 0.0f) ctl = 0.0f;
+    if (ctl > 1.0f) ctl = 1.0f;
+    uint32_t ctl_u8 = (uint32_t)lroundf(ctl * 255.0f);
+
+    uint32_t bgr = (p && p->bgr) ? (1u << 28u) : 0u;
+    return (gm & 0xFFFu) | ((ec_q6 & 0xFFu) << 12u) | ((ctl_u8 & 0xFFu) << 20u) | bgr;
+}
+
+// Bit 29 of DrawCB.draw_pad tells glyph_fs to emit sRGB-space alpha (for non-opaque-backed glyphs
+// on DirectComposition, where dcomp_fs outputs gamma-premultiplied bytes for DWM to composite)
+// instead of a linear-light *_SRGB blend factor.
+#define UI_GRAY_SRGB_ALPHA_BIT (1u << 29u)
+
+static uint32_t pack_gray_params(const UiClearTypeParams *p) {
+    float g = (p && isfinite(p->gamma) && p->gamma > 0.0f) ? p->gamma : 1.8f;
+    if (g < 1.0f) g = 1.0f;
+    if (g > 3.0f) g = 3.0f;
+    uint32_t gm = (uint32_t)lroundf(g * 1000.0f);
+
+    float ec = (p && isfinite(p->grayscale_enhanced_contrast) && p->grayscale_enhanced_contrast >= 0.0f)
+        ? p->grayscale_enhanced_contrast : 1.0f;
+    if (ec > (255.0f / 64.0f)) ec = 255.0f / 64.0f;
+    uint32_t ec_q6 = (uint32_t)lroundf(ec * 64.0f);
+
+    return (gm & 0xFFFu) | ((ec_q6 & 0xFFu) << 12u);
 }
 
 void ui_gpu_refresh_cleartype(void) {
     BOOL fs = FALSE;
     UINT fst = 0u;
-    UINT fsc = 1400u;
-    UINT fso = FE_FONTSMOOTHINGORIENTATIONRGB;
     bool got_fs = SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0u, &fs, 0u) != FALSE;
     bool got_fst = SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0u, &fst, 0u) != FALSE;
-    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHINGCONTRAST, 0u, &fsc, 0u)) fsc = 1400u;
-    if (!SystemParametersInfoW(SPI_GETFONTSMOOTHINGORIENTATION, 0u, &fso, 0u)) {
-        fso = FE_FONTSMOOTHINGORIENTATIONRGB;
-    }
     char buf[8];
     DWORD en = GetEnvironmentVariableA("BLOOD_UI_CLEARTYPE", buf, (DWORD)sizeof(buf));
     int env_mode = -1;
@@ -250,30 +285,34 @@ void ui_gpu_refresh_cleartype(void) {
 
     AcquireSRWLockExclusive(&g_ct_lock);
     g_ct_cfg.os_enabled = got_fs && got_fst && (fs != FALSE) && (fst == FE_FONTSMOOTHINGCLEARTYPE);
-    g_ct_cfg.bgr = (fso == FE_FONTSMOOTHINGORIENTATIONBGR);
-    g_ct_cfg.contrast = clamp_ct_contrast((uint32_t)fsc);
     g_ct_cfg.env_mode = env_mode;
+    g_ct_cfg.gen++;
+    if (g_ct_cfg.gen == 0uLL) g_ct_cfg.gen = 1uLL;
     ReleaseSRWLockExclusive(&g_ct_lock);
 }
 
-static void ct_read_cfg(bool *out_os_en, bool *out_bgr, uint32_t *out_contrast, int *out_env_mode) {
+static bool ct_read_cfg(
+    bool *out_os_en, int *out_env_mode, uint64_t *out_gen, UiClearTypeParams *out_override
+) {
     AcquireSRWLockShared(&g_ct_lock);
     bool os_en = g_ct_cfg.os_enabled;
-    bool bgr = g_ct_cfg.bgr;
-    uint32_t contrast = g_ct_cfg.contrast;
     int env_mode = g_ct_cfg.env_mode;
+    uint64_t gen = g_ct_cfg.gen;
+    bool overridden = false;
 #ifdef UI_WIN_TEST
     if (g_ct_cfg.test_override) {
         os_en = g_ct_cfg.test_enabled;
-        bgr = g_ct_cfg.test_bgr;
-        contrast = g_ct_cfg.test_contrast;
+        *out_override = g_ct_cfg.test_params;
+        overridden = true;
     }
+#else
+    (void)out_override;
 #endif
     ReleaseSRWLockShared(&g_ct_lock);
     *out_os_en = os_en;
-    *out_bgr = bgr;
-    *out_contrast = contrast;
     *out_env_mode = env_mode;
+    *out_gen = gen;
+    return overridden;
 }
 
 static void shared_destroy(UiWinShared *s) {
@@ -521,10 +560,10 @@ static UiWinShared *shared_create_new(bool prefer_warp, uint64_t generation) {
     UINT dxgi_flags = g_debug_layer_on ? DXGI_CREATE_FACTORY_DEBUG : 0u;
     if (env_is_one("BLOOD_UI_FORCE_WARP")) prefer_warp = true;
 
-    HRESULT hr = CreateDXGIFactory2(dxgi_flags, &IID_IDXGIFactory6, (void **)&s->factory);
+    HRESULT hr = CreateDXGIFactory2(dxgi_flags, &UI_IID_IDXGIFactory6, (void **)&s->factory);
     if (FAILED(hr) || !s->factory) {
         if (dxgi_flags != 0u) {
-            hr = CreateDXGIFactory2(0u, &IID_IDXGIFactory6, (void **)&s->factory);
+            hr = CreateDXGIFactory2(0u, &UI_IID_IDXGIFactory6, (void **)&s->factory);
         }
         if (FAILED(hr) || !s->factory) {
             shared_destroy(s);
@@ -675,8 +714,27 @@ typedef struct TexSlot {
     size_t          shadow_bytes;
     uint32_t        w;
     uint32_t        h;
+    uint32_t        srv_slot;
+    uint64_t        upload_batch_id;
+    uint64_t        upload_fence;
+    uint64_t        draw_fence;
     bool            premul;
 } TexSlot;
+
+typedef enum UploadState {
+    UPLOAD_IDLE      = 0,
+    UPLOAD_RECORDING = 1,
+} UploadState;
+
+typedef struct RetiredRes {
+    ID3D12Resource *res;
+    uint64_t        fence;
+} RetiredRes;
+
+typedef struct RetiredSrv {
+    uint32_t slot;
+    uint64_t fence;
+} RetiredSrv;
 
 typedef struct UiGlyphBand {
     uint32_t band;
@@ -699,8 +757,11 @@ typedef struct UiCtQuad {
 
 typedef struct UiLastFrame {
     bool        valid;
+    bool        theme_light;
     bool        ct_ready;
+    bool        bg_opaque;
     uint32_t    ct_params;
+    uint32_t    gray_params;
     uint32_t    ri;
     uint32_t    clip_cnt;
     uint32_t    base_max_band;
@@ -729,6 +790,7 @@ struct UiGpu {
     uint64_t                    dev_gen;
     UiWinSurface                surf;
     bool                        headless;
+    bool                        theme_light;
     uint32_t                    width_pt, height_pt;
     uint32_t                    px_w, px_h;
     float                       scale;
@@ -740,7 +802,7 @@ struct UiGpu {
     bool                        device_lost;
     uint64_t                    swapchain_gen;
 
-    // Descriptor heaps (tightly bounded: 342 SRV + 8 RTV, 0 sampler heap).
+    // Descriptor heaps (tightly bounded: SRV_HEAP_CAP SRV + 8 RTV, 0 sampler heap).
     ID3D12DescriptorHeap       *srv_heap;
     ID3D12DescriptorHeap       *rtv_heap;
     uint32_t                    srv_inc;
@@ -765,7 +827,6 @@ struct UiGpu {
     uint64_t                    ring_slot_bytes;
     uint64_t                    off_uni;
     uint64_t                    off_quads;
-    uint64_t                    off_tris;
     uint64_t                    off_glyphs;
     uint64_t                    off_clips;
     uint64_t                    off_strokes;
@@ -784,12 +845,32 @@ struct UiGpu {
     uint64_t                    image_shadow_total;
     TexSlot                     externals[UI_MAX_EXTERNAL];
 
+    // Async texture upload command list, allocator ring, SRV pool, and deferred retire lists.
+    ID3D12CommandAllocator     *upload_allocs[UPLOAD_ALLOC_COUNT];
+    uint64_t                    upload_fence[UPLOAD_ALLOC_COUNT];
+    ID3D12GraphicsCommandList  *upload_cmd;
+    uint32_t                    upload_ix;
+    UploadState                 upload_state;
+    uint64_t                    upload_batch_id;
+    uint64_t                    upload_pending_bytes;
+    uint32_t                    upload_pending_ops;
+    uint32_t                    srv_free[SRV_TEX_POOL_CAP];
+    uint32_t                    srv_free_len;
+    RetiredRes                 *retired_res;
+    size_t                      retired_res_len;
+    size_t                      retired_res_cap;
+    RetiredSrv                  retired_srv[SRV_TEX_POOL_CAP];
+    size_t                      retired_srv_len;
+    uint64_t                    drawn_img_mask[(MAX_IMAGES + 63u) / 64u];
+    uint64_t                    drawn_ext_mask[(UI_MAX_EXTERNAL + 63u) / 64u];
+
     // Render targets: linear-premul sRGB scene/offscreen target + optional swapchain backbuffers.
     // DComp always renders into target_tex (B8G8R8A8_UNORM_SRGB) and resolves into sc_bufs[bb]
     // (B8G8R8A8_UNORM) with gamma-premultiplied alpha; HWND allocates target_tex only on demand.
     ID3D12Resource             *target_tex;
     D3D12_RESOURCE_STATES       target_state;
     bool                        target_fresh;
+    bool                        target_theme_light;
     uint64_t                    target_pso_gen;
     ID3D12Resource             *readback_buf;
     uint64_t                    readback_cap;
@@ -803,6 +884,12 @@ struct UiGpu {
     UiText                     *text;
     QuadInst                   *quads;
     TriInst                    *tris;
+    uint32_t                    tris_cap;
+    uint64_t                    tri_max_bytes;
+    ID3D12Resource             *tri_buf[RING_COUNT];
+    uint8_t                    *tri_ptr[RING_COUNT];
+    uint32_t                    tri_cap[RING_COUNT];
+    bool                        tri_short_reported;
     GlyphInst                  *glyphs;
     ClipRect                   *clips;
     StrokeInst                 *strokes;
@@ -816,8 +903,12 @@ struct UiGpu {
     uint32_t                    prev_clip_count;
     uint32_t                    icon_run_prefix;
     uint32_t                    glyph_ct_bits[MAX_GLYPHS / 32u];
+    uint32_t                    glyph_op_bits[MAX_GLYPHS / 32u];
     UiCtQuad                   *ct_quads;
     uint32_t                    ct_quads_cap;
+    uint64_t                    ct_cfg_gen;
+    HMONITOR                    ct_monitor;
+    UiClearTypeParams           ct_params_cached;
     UiLastFrame                 last_frame;
 
     // Per-window async HLSL shader reload state (guarded by pso_mu; worker spawned lazily).
@@ -849,20 +940,40 @@ struct UiGpu {
 #endif
 };
 
-// Call the explicit out-parameter vtable slot directly: both the Windows SDK
-// (DirectX-Headers under _WIN32) and MinGW-w64 (v10+) declare the 2-argument
-// hidden-sret signature, while MinGW-w64's COBJMACROS wrapper takes 1 argument
-// (and fails to compile without WIDL_C_INLINE_WRAPPERS).
+// Call the explicit out-parameter vtable slot directly using the Windows COM
+// hidden-sret ABI. Newer Windows SDKs and MinGW-w64 (v10+) declare this 2-argument
+// signature (while MinGW-w64's COBJMACROS wrapper takes 1 argument without
+// WIDL_C_INLINE_WRAPPERS); Windows 10 SDK 10.0.19041.0 declares the C vtable slot
+// as 1-argument returning the struct by value, so cast through void * (matching
+// GetProcAddress casts in pkg/ui/win) to match the actual ABI cleanly.
 static D3D12_CPU_DESCRIPTOR_HANDLE heap_cpu_start(ID3D12DescriptorHeap *heap) {
+    typedef D3D12_CPU_DESCRIPTOR_HANDLE *(STDMETHODCALLTYPE *UiPfnGetCpuHandle)(
+        ID3D12DescriptorHeap *, D3D12_CPU_DESCRIPTOR_HANDLE *);
     D3D12_CPU_DESCRIPTOR_HANDLE h = {0};
-    (void)heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &h);
+    UiPfnGetCpuHandle fn =
+        (UiPfnGetCpuHandle)(void *)heap->lpVtbl->GetCPUDescriptorHandleForHeapStart;
+    (void)fn(heap, &h);
     return h;
 }
 
 static D3D12_GPU_DESCRIPTOR_HANDLE heap_gpu_start(ID3D12DescriptorHeap *heap) {
+    typedef D3D12_GPU_DESCRIPTOR_HANDLE *(STDMETHODCALLTYPE *UiPfnGetGpuHandle)(
+        ID3D12DescriptorHeap *, D3D12_GPU_DESCRIPTOR_HANDLE *);
     D3D12_GPU_DESCRIPTOR_HANDLE h = {0};
-    (void)heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, &h);
+    UiPfnGetGpuHandle fn =
+        (UiPfnGetGpuHandle)(void *)heap->lpVtbl->GetGPUDescriptorHandleForHeapStart;
+    (void)fn(heap, &h);
     return h;
+}
+
+static D3D12_RESOURCE_ALLOCATION_INFO device_alloc_info(
+    ID3D12Device *dev, const D3D12_RESOURCE_DESC *rd) {
+    typedef D3D12_RESOURCE_ALLOCATION_INFO *(STDMETHODCALLTYPE *UiPfnGetAllocInfo)(
+        ID3D12Device *, D3D12_RESOURCE_ALLOCATION_INFO *, UINT, UINT, const D3D12_RESOURCE_DESC *);
+    D3D12_RESOURCE_ALLOCATION_INFO info = {0};
+    UiPfnGetAllocInfo fn = (UiPfnGetAllocInfo)(void *)dev->lpVtbl->GetResourceAllocationInfo;
+    (void)fn(dev, &info, 0u, 1u, rd);
+    return info;
 }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(UiGpu *g, uint32_t slot) {
@@ -889,37 +1000,44 @@ uint64_t ui_gpu_pending_fence(UiGpu *g, uint64_t token) {
     return ID3D12Fence_GetCompletedValue(g->fence) < token ? token : 0;
 }
 
+static bool device_is_removed(const UiGpu *g) {
+    if (!g || !g->shared || !g->shared->device) return true;
+    if (g->dev_gen != g->shared->generation) return true;
+    return ID3D12Device_GetDeviceRemovedReason(g->shared->device) != S_OK;
+}
+
+// Returns true once val has completed on a live device; returns false on
+// FENCE_PENDING, device removal, timeout, or event/wait failure.
 static bool wait_fence_value(UiGpu *g, uint64_t val) {
     if (!g || !g->fence || val == 0uLL) return true;
+    if (val == FENCE_PENDING) return false;
     uint64_t cur = ID3D12Fence_GetCompletedValue(g->fence);
     if (cur == UINT64_MAX) return false;
     if (cur >= val) return true;
+    if (device_is_removed(g) || !g->fence_ev) return false;
 
     uint64_t deadline_us = now_us() + (uint64_t)FENCE_WAIT_TIMEOUT_MS * 1000uLL;
-    bool armed = g->fence_ev && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(g->fence, val, g->fence_ev));
+    (void)ResetEvent(g->fence_ev);
+    if (FAILED(ID3D12Fence_SetEventOnCompletion(g->fence, val, g->fence_ev))) {
+        cur = ID3D12Fence_GetCompletedValue(g->fence);
+        return cur != UINT64_MAX && cur >= val;
+    }
     for (;;) {
         cur = ID3D12Fence_GetCompletedValue(g->fence);
         if (cur == UINT64_MAX) return false;
         if (cur >= val) return true;
-        if (g->shared && g->shared->device &&
-            ID3D12Device_GetDeviceRemovedReason(g->shared->device) != S_OK) {
-            return false;
-        }
+        if (device_is_removed(g)) return false;
         uint64_t now = now_us();
         if (now >= deadline_us) return false;
-        if (armed) {
-            uint64_t rem_us = deadline_us - now;
-            DWORD rem_ms = (DWORD)((rem_us + 999uLL) / 1000uLL);
-            if (rem_ms == 0u) rem_ms = 1u;
-            DWORD wr = WaitForSingleObject(g->fence_ev, rem_ms);
-            if (wr == WAIT_TIMEOUT || wr == WAIT_FAILED) {
-                cur = ID3D12Fence_GetCompletedValue(g->fence);
-                return cur != UINT64_MAX && cur >= val;
-            }
-            // Loop to re-verify cur >= val in case a stale signal from an earlier wait woke us.
-        } else {
-            Sleep(1u);
+        uint64_t rem_us = deadline_us - now;
+        DWORD rem_ms = (DWORD)((rem_us + 999uLL) / 1000uLL);
+        if (rem_ms == 0u) rem_ms = 1u;
+        DWORD wr = WaitForSingleObject(g->fence_ev, rem_ms);
+        if (wr != WAIT_OBJECT_0) {
+            cur = ID3D12Fence_GetCompletedValue(g->fence);
+            return cur != UINT64_MAX && cur >= val;
         }
+        // Loop to re-verify cur >= val in case a stale signal from an earlier wait woke us.
     }
 }
 
@@ -930,8 +1048,7 @@ static bool wait_gpu_idle(UiGpu *g) {
         return false;
     }
     // Never signal/wait on a removed device or a mismatched generation.
-    if (g->dev_gen != g->shared->generation ||
-        ID3D12Device_GetDeviceRemovedReason(g->shared->device) != S_OK) {
+    if (device_is_removed(g)) {
         g->device_lost = true;
         return false;
     }
@@ -1056,6 +1173,23 @@ static ID3D12Resource *create_buffer(
     return SUCCEEDED(hr) ? res : NULL;
 }
 
+static D3D12_RESOURCE_DESC make_tex2d_desc(
+    uint32_t w, uint32_t h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags
+) {
+    return (D3D12_RESOURCE_DESC){
+        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        .Alignment = 0uLL,
+        .Width = w,
+        .Height = h,
+        .DepthOrArraySize = 1u,
+        .MipLevels = 1u,
+        .Format = fmt,
+        .SampleDesc = { 1u, 0u },
+        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        .Flags = flags,
+    };
+}
+
 static ID3D12Resource *create_tex2d(
     ID3D12Device *dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt,
     D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES init_state,
@@ -1068,18 +1202,7 @@ static ID3D12Resource *create_tex2d(
         .CreationNodeMask = 1u,
         .VisibleNodeMask = 1u,
     };
-    D3D12_RESOURCE_DESC rd = {
-        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        .Alignment = 0uLL,
-        .Width = w,
-        .Height = h,
-        .DepthOrArraySize = 1u,
-        .MipLevels = 1u,
-        .Format = fmt,
-        .SampleDesc = { 1u, 0u },
-        .Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN,
-        .Flags = flags,
-    };
+    D3D12_RESOURCE_DESC rd = make_tex2d_desc(w, h, fmt, flags);
     ID3D12Resource *res = NULL;
     HRESULT hr = ID3D12Device_CreateCommittedResource(
         dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, init_state, clear_val, &IID_ID3D12Resource, (void **)&res
@@ -1110,14 +1233,15 @@ static void write_tex_srv(ID3D12Device *dev, ID3D12Resource *tex, DXGI_FORMAT fm
     ID3D12Device_CreateShaderResourceView(dev, tex, &d, dst);
 }
 
-static void fill_target_clear_rgba(const UiGpu *g, float out[4]) {
+static void fill_target_clear_rgba(const UiGpu *g, bool theme_light, float out[4]) {
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
         out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 0.0f;
+    } else if (theme_light) {
+        float v = ui_win_srgb_to_lin(236u);
+        out[0] = v; out[1] = v; out[2] = v; out[3] = 1.0f;
     } else {
-        out[0] = ui_win_srgb_to_lin(22u);
-        out[1] = ui_win_srgb_to_lin(22u);
-        out[2] = ui_win_srgb_to_lin(24u);
-        out[3] = 1.0f;
+        float d = ui_win_srgb_to_lin(22u);
+        out[0] = d; out[1] = d; out[2] = ui_win_srgb_to_lin(24u); out[3] = 1.0f;
     }
 }
 
@@ -1130,17 +1254,23 @@ static void drop_offscreen_target(UiGpu *g) {
     COM_RELEASE(g->target_tex);
     g->target_state = D3D12_RESOURCE_STATE_COMMON;
     g->target_fresh = false;
+    g->target_theme_light = false;
     g->target_pso_gen = 0uLL;
 }
 
-static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph) {
-    if (g->target_tex) return true;
+static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph, bool theme_light) {
+    bool want_light = (g->surf.kind != UI_WIN_SURFACE_DCOMP) && theme_light;
+    if (g->target_tex) {
+        if (g->target_theme_light == want_light) return true;
+        if (g->fence && g->fence_next > 0uLL && !wait_gpu_idle(g)) return false;
+        drop_offscreen_target(g);
+    }
     if (!g->shared || !g->shared->device || pw == 0u || ph == 0u) return false;
     ID3D12Device *dev = g->shared->device;
     D3D12_CLEAR_VALUE cv;
     memset(&cv, 0, sizeof(cv));
     cv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    fill_target_clear_rgba(g, cv.Color);
+    fill_target_clear_rgba(g, want_light, cv.Color);
     g->target_tex = create_tex2d(
         dev, pw, ph, DXGI_FORMAT_B8G8R8A8_TYPELESS,
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv
@@ -1152,6 +1282,7 @@ static bool ensure_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph) {
     rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
     g->target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
     g->target_fresh = false;
+    g->target_theme_light = want_light;
     g->target_pso_gen = 0uLL;
     ID3D12Device_CreateRenderTargetView(dev, g->target_tex, &rtvd, rtv_cpu(g, RTV_SLOT_HEADLESS));
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP) {
@@ -1247,7 +1378,7 @@ static bool configure_targets(UiGpu *g) {
     g->px_h = 0u;
 
     if (g->headless) {
-        if (!ensure_offscreen_target(g, pw, ph)) return false;
+        if (!ensure_offscreen_target(g, pw, ph, g->theme_light)) return false;
         g->px_w = pw;
         g->px_h = ph;
         return true;
@@ -1324,7 +1455,7 @@ static bool configure_targets(UiGpu *g) {
         }
         ID3D12Device_CreateRenderTargetView(dev, g->sc_bufs[i], &rtvd, rtv_cpu(g, i));
     }
-    if (is_dcomp && !ensure_offscreen_target(g, pw, ph)) {
+    if (is_dcomp && !ensure_offscreen_target(g, pw, ph, g->theme_light)) {
         drop_swapchain_bufs(g);
         return false;
     }
@@ -1333,21 +1464,285 @@ static bool configure_targets(UiGpu *g) {
     return true;
 }
 
-static bool upload_rgba_to_tex(
-    UiGpu *g, const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t src_row_bytes,
-    DXGI_FORMAT tex_fmt, ID3D12Resource **out_tex
+static uint64_t completed_fence(const UiGpu *g) {
+    return (g && g->fence) ? ID3D12Fence_GetCompletedValue(g->fence) : UINT64_MAX;
+}
+
+static bool fence_done(const UiGpu *g, uint64_t val) {
+    return val != FENCE_PENDING && (val == 0uLL || completed_fence(g) >= val);
+}
+
+static uint64_t last_upload_fence(const UiGpu *g) {
+    return g->upload_fence[(g->upload_ix + UPLOAD_ALLOC_COUNT - 1u) % UPLOAD_ALLOC_COUNT];
+}
+
+static bool upload_batch_full(const UiGpu *g, uint64_t extra) {
+    return g->upload_state == UPLOAD_RECORDING &&
+        (g->upload_pending_ops >= UPLOAD_FLUSH_OPS ||
+         g->upload_pending_bytes >= UPLOAD_FLUSH_BYTES ||
+         UPLOAD_FLUSH_BYTES - g->upload_pending_bytes < extra);
+}
+
+static void free_srv_slot_now(UiGpu *g, uint32_t slot) {
+    if (slot >= SRV_SLOT_TEX_POOL && slot < SRV_SLOT_TEX_POOL + SRV_TEX_POOL_CAP &&
+        g->srv_free_len < SRV_TEX_POOL_CAP) {
+        g->srv_free[g->srv_free_len++] = slot;
+    }
+}
+
+static void reap_retired(UiGpu *g) {
+    if (!g || (g->retired_res_len == 0u && g->retired_srv_len == 0u)) return;
+    uint64_t done = completed_fence(g);
+    bool removed = (done == UINT64_MAX) || device_is_removed(g);
+    if (!removed && done == 0uLL) return;
+    size_t wr = 0u, ws = 0u;
+    for (size_t i = 0u; i < g->retired_res_len; i++) {
+        RetiredRes it = g->retired_res[i];
+        if (it.fence != FENCE_PENDING && (removed || it.fence <= done)) COM_RELEASE(it.res);
+        else g->retired_res[wr++] = it;
+    }
+    for (size_t i = 0u; i < g->retired_srv_len; i++) {
+        RetiredSrv it = g->retired_srv[i];
+        if (removed || it.fence <= done) free_srv_slot_now(g, it.slot);
+        else g->retired_srv[ws++] = it;
+    }
+    g->retired_res_len = wr;
+    g->retired_srv_len = ws;
+}
+
+static bool reserve_retired_res(UiGpu *g, size_t extra) {
+    reap_retired(g);
+    size_t len = g->retired_res_len, cap = g->retired_res_cap;
+    if (extra == 0u || (len <= cap && extra <= cap - len)) return true;
+    if (extra > SIZE_MAX - len) return false;
+    size_t need = len + extra, next_cap = cap ? cap : 64u;
+    while (next_cap < need) {
+        if (next_cap > SIZE_MAX / 2u) { next_cap = need; break; }
+        next_cap *= 2u;
+    }
+    if (next_cap > SIZE_MAX / sizeof(RetiredRes)) return false;
+    RetiredRes *next = realloc(g->retired_res, next_cap * sizeof(RetiredRes));
+    if (!next) return false;
+    g->retired_res = next;
+    g->retired_res_cap = next_cap;
+    return true;
+}
+
+static void stamp_slots_batch(TexSlot *slots, uint32_t n, uint64_t batch_id, uint64_t sig) {
+    for (uint32_t i = 0u; i < n; i++) {
+        if (slots[i].upload_batch_id != batch_id) continue;
+        slots[i].upload_batch_id = 0uLL;
+        slots[i].upload_fence = sig;
+    }
+}
+
+static void stamp_upload_batch_fence(UiGpu *g, uint64_t batch_id, uint64_t sig) {
+    for (size_t i = 0u; i < g->retired_res_len; i++) {
+        if (g->retired_res[i].fence == FENCE_PENDING) g->retired_res[i].fence = sig;
+    }
+    stamp_slots_batch(g->images, MAX_IMAGES, batch_id, sig);
+    stamp_slots_batch(g->externals, UI_MAX_EXTERNAL, batch_id, sig);
+}
+
+static void stamp_mask_fence(
+    TexSlot *slots, uint32_t count, const uint64_t *mask, uint64_t sig
 ) {
-    *out_tex = NULL;
-    if (!g || !g->shared || !g->shared->device || !pixels || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+    for (uint32_t wi = 0u, words = (count + 63u) / 64u; wi < words; wi++) {
+        for (uint64_t m = mask[wi], b = 0u; m != 0uLL; b++, m >>= 1u) {
+            if ((m & 1uLL) == 0uLL) continue;
+            uint32_t idx = wi * 64u + (uint32_t)b;
+            if (idx < count && slots[idx].tex) slots[idx].draw_fence = sig;
+        }
+    }
+}
+
+static void mark_drawn_tex_fence(UiGpu *g, uint64_t sig) {
+    if (!g || sig == 0uLL) return;
+    stamp_mask_fence(g->images, MAX_IMAGES, g->drawn_img_mask, sig);
+    stamp_mask_fence(g->externals, UI_MAX_EXTERNAL, g->drawn_ext_mask, sig);
+}
+
+static bool flush_uploads(UiGpu *g) {
+    if (!g || g->upload_state != UPLOAD_RECORDING) return true;
+    g->upload_state = UPLOAD_IDLE;
+    uint64_t batch_id = g->upload_batch_id;
+    uint32_t ui = g->upload_ix;
+    g->upload_pending_bytes = 0uLL;
+    g->upload_pending_ops = 0u;
+
+    if (!g->upload_cmd || !g->shared || !g->shared->queue || !g->fence ||
+        g->device_lost || device_is_removed(g)) {
+        if (g->upload_cmd) (void)ID3D12GraphicsCommandList_Close(g->upload_cmd);
+        g->device_lost = true;
         return false;
     }
-    ID3D12Device *dev = g->shared->device;
-    ID3D12Resource *tex = create_tex2d(dev, w, h, tex_fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, NULL);
-    if (!tex) return false;
+    if (FAILED(ID3D12GraphicsCommandList_Close(g->upload_cmd))) {
+        g->device_lost = true;
+        (void)wait_gpu_idle(g);
+        return false;
+    }
+    ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->upload_cmd };
+    ID3D12CommandQueue_ExecuteCommandLists(g->shared->queue, 1u, lists);
+    uint64_t sig = ++g->fence_next;
+    if (FAILED(ID3D12CommandQueue_Signal(g->shared->queue, g->fence, sig))) {
+        g->fence_next--;
+        g->device_lost = true;
+        g->upload_fence[ui] = FENCE_PENDING;
+        if (wait_gpu_idle(g)) {
+            g->upload_fence[ui] = 0uLL;
+            stamp_upload_batch_fence(g, batch_id, g->fence_next);
+            reap_retired(g);
+        }
+        return false;
+    }
+    g->upload_fence[ui] = sig;
+    g->upload_ix = (ui + 1u) % UPLOAD_ALLOC_COUNT;
+    stamp_upload_batch_fence(g, batch_id, sig);
+    reap_retired(g);
+    return true;
+}
 
-    uint32_t aligned_pitch = (uint32_t)align_up((uint64_t)w * 4uLL, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
-    uint64_t stage_bytes = (uint64_t)aligned_pitch * (uint64_t)h;
-    ID3D12Resource *stage = create_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, stage_bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+static bool drain_uploads_and_reap(UiGpu *g) {
+    if (!g) return true;
+    reap_retired(g);
+    if (g->upload_state == UPLOAD_RECORDING && !flush_uploads(g)) return false;
+    if (!wait_gpu_idle(g)) { g->device_lost = true; return false; }
+    reap_retired(g);
+    return true;
+}
+
+// Returns true when ownership of res was queued or released; returns false (with
+// device_lost set) if host OOM and a failed live-device wait left res owned by the caller.
+static bool retire_res(
+    UiGpu *g, ID3D12Resource *res, uint64_t batch_id, uint64_t upload_fence, uint64_t draw_fence
+) {
+    if (!res) return true;
+    bool in_open = (batch_id != 0uLL && g->upload_state == UPLOAD_RECORDING &&
+                    batch_id == g->upload_batch_id);
+    uint64_t need = upload_fence > draw_fence ? upload_fence : draw_fence;
+    if (!g->device_lost && !in_open && (device_is_removed(g) || fence_done(g, need))) {
+        COM_RELEASE(res);
+        return true;
+    }
+    uint64_t tag = (g->device_lost || in_open) ? FENCE_PENDING : need;
+    if (reserve_retired_res(g, 1u)) {
+        g->retired_res[g->retired_res_len++] = (RetiredRes){ .res = res, .fence = tag };
+        return true;
+    }
+    // Host OOM while growing retire list: only release once the owning work is known idle.
+    bool safe = (in_open && !g->device_lost && flush_uploads(g))
+        ? wait_fence_value(g, last_upload_fence(g))
+        : (tag == FENCE_PENDING ? wait_gpu_idle(g) : wait_fence_value(g, tag));
+    reap_retired(g);
+    if (safe || device_is_removed(g)) { COM_RELEASE(res); return true; }
+    g->device_lost = true;
+    return false;
+}
+
+static void retire_srv(UiGpu *g, uint32_t slot, uint64_t draw_fence) {
+    if (slot < SRV_SLOT_TEX_POOL || g->device_lost) return;
+    if (fence_done(g, draw_fence)) {
+        free_srv_slot_now(g, slot);
+    } else if (g->retired_srv_len < SRV_TEX_POOL_CAP) {
+        g->retired_srv[g->retired_srv_len++] = (RetiredSrv){ .slot = slot, .fence = draw_fence };
+    }
+}
+
+static uint32_t alloc_srv_slot(UiGpu *g) {
+    reap_retired(g);
+    while (g->srv_free_len == 0u) {
+        if (g->retired_srv_len == 0u || g->device_lost || device_is_removed(g)) return 0u;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0u; i < g->retired_srv_len; i++) {
+            if (g->retired_srv[i].fence < oldest) oldest = g->retired_srv[i].fence;
+        }
+        if (oldest == UINT64_MAX) return 0u;
+        size_t before = g->retired_srv_len;
+        if (!wait_fence_value(g, oldest)) { g->device_lost = true; return 0u; }
+        reap_retired(g);
+        if (g->srv_free_len == 0u && g->retired_srv_len >= before) return 0u;
+    }
+    return g->srv_free[--g->srv_free_len];
+}
+
+static bool ensure_upload_cmd_open(UiGpu *g) {
+    if (g->upload_state == UPLOAD_RECORDING) return true;
+    uint32_t ui = g->upload_ix;
+    if (!g->upload_allocs[ui] || !g->upload_cmd || g->device_lost) return false;
+    reap_retired(g);
+    if (g->upload_fence[ui] != 0uLL) {
+        if (!wait_fence_value(g, g->upload_fence[ui])) { g->device_lost = true; return false; }
+        reap_retired(g);
+        if (g->device_lost || device_is_removed(g)) { g->device_lost = true; return false; }
+    }
+    if (FAILED(ID3D12CommandAllocator_Reset(g->upload_allocs[ui])) ||
+        FAILED(ID3D12GraphicsCommandList_Reset(g->upload_cmd, g->upload_allocs[ui], NULL))) {
+        return false;
+    }
+    g->upload_state = UPLOAD_RECORDING;
+    if (++g->upload_batch_id == 0uLL) g->upload_batch_id = 1uLL;
+    g->upload_pending_bytes = 0uLL;
+    g->upload_pending_ops = 0u;
+    return true;
+}
+
+static ID3D12Resource *create_upload_res(
+    UiGpu *g, uint32_t w, uint32_t h, DXGI_FORMAT fmt, uint64_t stage_bytes
+) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        ID3D12Resource *r = stage_bytes
+            ? create_buffer(g->shared->device, D3D12_HEAP_TYPE_UPLOAD, stage_bytes,
+                            D3D12_RESOURCE_STATE_GENERIC_READ)
+            : create_tex2d(g->shared->device, w, h, fmt, D3D12_RESOURCE_FLAG_NONE,
+                           D3D12_RESOURCE_STATE_COPY_DEST, NULL);
+        if (r || attempt == 1 || g->device_lost) return r;
+        uint64_t done = completed_fence(g);
+        bool inflight = g->retired_res_len > 0u || g->retired_srv_len > 0u ||
+            g->upload_state == UPLOAD_RECORDING || (done != UINT64_MAX && done < g->fence_next);
+        if (!inflight || !drain_uploads_and_reap(g) || device_is_removed(g)) return NULL;
+    }
+    return NULL;
+}
+
+// Accounts for 64 KiB-aligned staging buffer plus driver-reported texture footprint.
+static uint64_t upload_commit_bytes(
+    ID3D12Device *dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt, uint64_t stage_bytes
+) {
+    const uint64_t align = (uint64_t)D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    uint64_t stage_commit = align_up_sat(stage_bytes, align);
+    D3D12_RESOURCE_DESC rd = make_tex2d_desc(w, h, fmt, D3D12_RESOURCE_FLAG_NONE);
+    D3D12_RESOURCE_ALLOCATION_INFO info = device_alloc_info(dev, &rd);
+    uint64_t tex_commit = (info.SizeInBytes != 0uLL && info.SizeInBytes != UINT64_MAX)
+        ? align_up_sat(info.SizeInBytes, align)
+        : stage_commit;
+    if (tex_commit < stage_commit) tex_commit = stage_commit;
+    if (tex_commit > UINT64_MAX - stage_commit) return UINT64_MAX;
+    return stage_commit + tex_commit;
+}
+
+static bool upload_rgba_to_tex(
+    UiGpu *g, const uint8_t *pixels, uint32_t w, uint32_t h, uint32_t src_row_bytes,
+    DXGI_FORMAT tex_fmt, size_t extra_retire, ID3D12Resource **out_tex, uint64_t *out_batch_id
+) {
+    *out_tex = NULL;
+    if (out_batch_id) *out_batch_id = 0uLL;
+    if (!g || g->device_lost || device_is_removed(g) || !g->shared->queue || !g->fence ||
+        !g->upload_cmd || !pixels || w == 0u || h == 0u ||
+        w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) {
+        return false;
+    }
+    reap_retired(g);
+
+    uint64_t pitch = align_up((uint64_t)w * 4uLL, (uint64_t)D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    uint32_t aligned_pitch = (uint32_t)pitch;
+    uint64_t stage_bytes = pitch * (uint64_t)h;
+    uint64_t est_bytes = upload_commit_bytes(g->shared->device, w, h, tex_fmt, stage_bytes);
+
+    if (upload_batch_full(g, est_bytes) && !flush_uploads(g)) return false;
+
+    ID3D12Resource *tex = create_upload_res(g, w, h, tex_fmt, 0uLL);
+    if (!tex) return false;
+    ID3D12Resource *stage = create_upload_res(g, 0u, 0u, DXGI_FORMAT_UNKNOWN, stage_bytes);
     if (!stage) {
         COM_RELEASE(tex);
         return false;
@@ -1366,18 +1761,14 @@ static bool upload_rgba_to_tex(
     }
     ID3D12Resource_Unmap(stage, 0u, NULL);
 
-    // Wait for GPU idle and execute a quick copy+transition using ring slot 0 allocator.
-    if (!wait_gpu_idle(g)) {
+    bool reserved = reserve_retired_res(g, 1u + extra_retire) ||
+        (drain_uploads_and_reap(g) && reserve_retired_res(g, 1u + extra_retire));
+    if (!reserved || !ensure_upload_cmd_open(g)) {
         COM_RELEASE(stage);
         COM_RELEASE(tex);
         return false;
     }
-    ID3D12CommandAllocator *alloc = g->allocs[0];
-    if (FAILED(ID3D12CommandAllocator_Reset(alloc)) || FAILED(ID3D12GraphicsCommandList_Reset(g->cmd, alloc, NULL))) {
-        COM_RELEASE(stage);
-        COM_RELEASE(tex);
-        return false;
-    }
+
     D3D12_TEXTURE_COPY_LOCATION dst_loc = {
         .pResource = tex,
         .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -1397,28 +1788,98 @@ static bool upload_rgba_to_tex(
             },
         },
     };
-    ID3D12GraphicsCommandList_CopyTextureRegion(g->cmd, &dst_loc, 0u, 0u, 0u, &src_loc, NULL);
-    barrier_transition(g->cmd, tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    if (FAILED(ID3D12GraphicsCommandList_Close(g->cmd))) {
-        COM_RELEASE(stage);
-        COM_RELEASE(tex);
-        return false;
-    }
-    ID3D12CommandList *lists[1] = { (ID3D12CommandList *)g->cmd };
-    ID3D12CommandQueue_ExecuteCommandLists(g->shared->queue, 1u, lists);
-    bool done = wait_gpu_idle(g);
-    COM_RELEASE(stage);
-    if (!done) {
-        g->device_lost = true;
-        COM_RELEASE(tex);
-        return false;
-    }
+    ID3D12GraphicsCommandList_CopyTextureRegion(
+        g->upload_cmd, &dst_loc, 0u, 0u, 0u, &src_loc, NULL);
+    barrier_transition(g->upload_cmd, tex, D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    g->retired_res[g->retired_res_len++] = (RetiredRes){ .res = stage, .fence = FENCE_PENDING };
+    g->upload_pending_bytes = (est_bytes > UINT64_MAX - g->upload_pending_bytes)
+        ? UINT64_MAX : (g->upload_pending_bytes + est_bytes);
+    g->upload_pending_ops++;
     *out_tex = tex;
+    if (out_batch_id) *out_batch_id = g->upload_batch_id;
     return true;
 }
 
-static void release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
-    if (!skip_wait) (void)wait_gpu_idle(g);
+static bool upload_and_bind_slot(
+    UiGpu *g, TexSlot *slot, const uint8_t *pixels,
+    uint32_t w, uint32_t h, uint32_t row_bytes, DXGI_FORMAT fmt
+) {
+    if (!g || g->device_lost || device_is_removed(g) || !g->srv_heap || !g->fence) return false;
+    reap_retired(g);
+    bool reuse_srv = slot->tex != NULL && slot->srv_slot >= SRV_SLOT_TEX_POOL &&
+                     fence_done(g, slot->draw_fence);
+    uint32_t new_srv = reuse_srv ? slot->srv_slot : alloc_srv_slot(g);
+    if (new_srv == 0u) return false;
+
+    ID3D12Resource *tex = NULL;
+    uint64_t batch_id = 0uLL, upload_fence = 0uLL;
+    if (!upload_rgba_to_tex(g, pixels, w, h, row_bytes, fmt, 1u, &tex, &batch_id)) {
+        if (!reuse_srv) free_srv_slot_now(g, new_srv);
+        return false;
+    }
+    if (upload_batch_full(g, 0uLL)) {
+        if (!flush_uploads(g)) {
+            // Capacity for 1 extra entry was reserved by upload_rgba_to_tex above.
+            (void)retire_res(g, tex, batch_id, 0uLL, 0uLL);
+            if (!reuse_srv) free_srv_slot_now(g, new_srv);
+            return false;
+        }
+        upload_fence = last_upload_fence(g);
+        batch_id = 0uLL;
+    }
+
+    TexSlot old = *slot;
+    *slot = (TexSlot){
+        .tex = tex, .shadow = old.shadow, .shadow_bytes = old.shadow_bytes,
+        .w = w, .h = h, .srv_slot = new_srv,
+        .upload_batch_id = batch_id, .upload_fence = upload_fence,
+    };
+    write_tex_srv(g->shared->device, tex, fmt, srv_cpu(g, new_srv));
+    // Capacity for 1 extra entry was reserved by upload_rgba_to_tex above.
+    if (old.tex)
+        (void)retire_res(g, old.tex, old.upload_batch_id, old.upload_fence, old.draw_fence);
+    if (!reuse_srv) retire_srv(g, old.srv_slot, old.draw_fence);
+    return true;
+}
+
+static void release_tex_slot(UiGpu *g, TexSlot *slot) {
+    reap_retired(g);
+    if (!slot->tex && slot->srv_slot == 0u) return;
+    TexSlot old = *slot;
+    memset(slot, 0, sizeof(*slot));
+    if (old.tex &&
+        !retire_res(g, old.tex, old.upload_batch_id, old.upload_fence, old.draw_fence)) {
+        // Retain ownership in the slot (device_lost is set) until recovery/teardown drains it.
+        slot->tex = old.tex;
+        slot->upload_fence = FENCE_PENDING;
+        slot->draw_fence = FENCE_PENDING;
+        return;
+    }
+    retire_srv(g, old.srv_slot, old.draw_fence);
+}
+
+static void release_ring_buf(ID3D12Resource **buf, uint8_t **ptr, uint32_t *cap) {
+    if (*buf && *ptr) ID3D12Resource_Unmap(*buf, 0u, NULL);
+    *ptr = NULL;
+    COM_RELEASE(*buf);
+    *cap = 0u;
+}
+
+// Returns false without releasing live GPU objects when draining fails on a live device.
+static bool release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
+    if (g->upload_state == UPLOAD_RECORDING) {
+        if (g->upload_cmd) (void)ID3D12GraphicsCommandList_Close(g->upload_cmd);
+        g->upload_state = UPLOAD_IDLE;
+    }
+    g->upload_pending_bytes = 0uLL;
+    g->upload_pending_ops = 0u;
+    bool can_drain = g->shared && g->shared->device && g->shared->queue && g->fence;
+    if (!skip_wait && can_drain && !device_is_removed(g) &&
+        !wait_gpu_idle(g) && !device_is_removed(g)) {
+        reap_retired(g);
+        return false;
+    }
     for (uint32_t ri = 0u; ri < RING_COUNT; ri++) release_ring_psos(g, ri);
     ID3D12PipelineState *old_ov[UI_PSO_COUNT] = { 0 };
     UiShaderBlobs old_blobs = { 0 };
@@ -1435,6 +1896,18 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) COM_RELEASE(old_ov[i]);
     shader_blobs_release(&old_blobs);
 
+    g->upload_batch_id = 0uLL;
+    // Drop upload command list and allocators before releasing queued/unsubmitted resources.
+    COM_RELEASE(g->upload_cmd);
+    for (uint32_t i = 0u; i < UPLOAD_ALLOC_COUNT; i++) COM_RELEASE(g->upload_allocs[i]);
+    memset(g->upload_fence, 0, sizeof(g->upload_fence));
+    g->upload_ix = 0u;
+    for (size_t i = 0u; i < g->retired_res_len; i++) COM_RELEASE(g->retired_res[i].res);
+    free(g->retired_res);
+    g->retired_res = NULL;
+    g->retired_res_len = g->retired_res_cap = 0u;
+    g->retired_srv_len = 0u;
+    g->srv_free_len = 0u;
     drop_targets(g);
     release_swapchain(g);
     for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
@@ -1445,6 +1918,11 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
                 free(g->images[i].shadow);
             }
             memset(&g->images[i], 0, sizeof(g->images[i]));
+        } else {
+            g->images[i].srv_slot = 0u;
+            g->images[i].upload_batch_id = 0uLL;
+            g->images[i].upload_fence = 0uLL;
+            g->images[i].draw_fence = 0uLL;
         }
     }
     for (uint32_t i = 0u; i < UI_MAX_EXTERNAL; i++) {
@@ -1470,61 +1948,105 @@ static void release_gpu_objects(UiGpu *g, bool skip_wait, bool keep_retained) {
     }
     COM_RELEASE(g->ring_buf);
     for (uint32_t i = 0u; i < RING_COUNT; i++) {
-        if (g->img_buf[i] && g->img_ptr[i]) {
-            ID3D12Resource_Unmap(g->img_buf[i], 0u, NULL);
-        }
-        g->img_ptr[i] = NULL;
-        COM_RELEASE(g->img_buf[i]);
-        g->img_cap[i] = 0u;
+        release_ring_buf(&g->tri_buf[i], &g->tri_ptr[i], &g->tri_cap[i]);
+        release_ring_buf(&g->img_buf[i], &g->img_ptr[i], &g->img_cap[i]);
     }
     COM_RELEASE(g->cmd);
     for (uint32_t i = 0u; i < RING_COUNT; i++) COM_RELEASE(g->allocs[i]);
     COM_RELEASE(g->fence);
     COM_RELEASE(g->rtv_heap);
     COM_RELEASE(g->srv_heap);
+    return true;
 }
 
-static uint32_t next_image_inst_cap(uint32_t cur, uint32_t need, uint64_t max_bytes) {
-    if (need <= cur) return cur;
+typedef struct UiInstSpec {
+    uint32_t    initial;
+    uint32_t    stride;
+    uint32_t    srv_off;
+    uint64_t    max_bytes;
+    const char *label;
+} UiInstSpec;
+
+static UiInstSpec tri_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_TRIS,
+        .stride = (uint32_t)sizeof(TriInst),
+        .srv_off = 1u,
+        .max_bytes = g->tri_max_bytes,
+        .label = "triangles",
+    };
+}
+
+static UiInstSpec image_inst_spec(const UiGpu *g) {
+    return (UiInstSpec){
+        .initial = INITIAL_IMAGE_INSTS,
+        .stride = (uint32_t)sizeof(ImageInst),
+        .srv_off = 5u,
+        .max_bytes = g->image_max_bytes,
+        .label = "images",
+    };
+}
+
+static uint32_t next_inst_cap(
+    uint32_t cur, uint32_t need, uint32_t initial, uint32_t stride, uint64_t max_bytes
+) {
+    if (need <= cur || stride == 0u) return cur;
     uint64_t bound = max_bytes < (uint64_t)SIZE_MAX ? max_bytes : (uint64_t)SIZE_MAX;
-    uint64_t limit = bound / sizeof(ImageInst);
+    uint64_t limit = bound / (uint64_t)stride;
     if (limit > UINT32_MAX) limit = UINT32_MAX;
     if (cur >= limit) return cur;
-    uint64_t next = cur > 0u ? (uint64_t)cur : (uint64_t)INITIAL_IMAGE_INSTS;
+    uint64_t next = cur > 0u ? (uint64_t)cur : (uint64_t)initial;
+    if (next == 0u) return cur;
     while (next < (uint64_t)need && next < limit) next *= 2uLL;
     if (next > limit) next = limit;
     return (uint32_t)next;
 }
 
-static void report_image_short(UiGpu *g, uint32_t cap, uint32_t need) {
-    if (g->image_short_reported) return;
-    g->image_short_reported = true;
+static void report_inst_short(bool *reported, const char *label, uint32_t cap, uint32_t need) {
+    if (*reported) return;
+    *reported = true;
     fprintf(
         stderr,
-        "ui d3d12: a frame is too large to draw all images: room for %u of %u\n",
-        cap, need
+        "ui d3d12: a frame is too large to draw all %s: room for %u of %u\n",
+        label, cap, need
     );
 }
 
-static void reserve_image_scratch(UiGpu *g, uint32_t need) {
-    uint32_t next = next_image_inst_cap(g->imgs_cap, need, g->image_max_bytes);
-    if (next <= g->imgs_cap) return;
-    ImageInst *items = calloc((size_t)next, sizeof(ImageInst));
-    if (!items) return;
-    free(g->imgs);
-    g->imgs = items;
-    g->imgs_cap = next;
+static void *reserve_inst_scratch(
+    void *items, uint32_t *cap, uint32_t need, const UiInstSpec *spec
+) {
+    uint32_t next = next_inst_cap(*cap, need, spec->initial, spec->stride, spec->max_bytes);
+    if (next <= *cap) return items;
+    void *grown = calloc((size_t)next, (size_t)spec->stride);
+    if (!grown) return items;
+    free(items);
+    *cap = next;
+    return grown;
 }
 
-// Grows ring slot `ri`'s image upload buffer and rewrites its t5 SRV. Call only while `ri` is
-// idle (from create_gpu_objects or after wait_fence_value on ring_fence[ri]). On failure, leaves
-// the previous buffer and SRV intact; returns true iff the slot now holds at least `need` items.
-static bool grow_image_ring_buf(UiGpu *g, uint32_t ri, uint32_t need) {
-    if (need <= g->img_cap[ri]) return true;
+static uint32_t clamp_layer_counts(uint32_t cap, uint32_t *base_n, uint32_t *ov_n) {
+    if (*base_n > cap) {
+        *base_n = cap;
+        *ov_n = 0u;
+    } else {
+        *ov_n = cap - *base_n;
+    }
+    return *base_n + *ov_n;
+}
+
+// Grows ring slot `ri`'s upload buffer and rewrites its SRV at `ri * SRV_RING_STRIDE + srv_off`.
+// Call only while `ri` is idle (from create_gpu_objects or after wait_fence_value on
+// ring_fence[ri]). On failure, leaves the previous buffer and SRV intact; returns true iff the
+// slot now holds at least `need` items.
+static bool grow_inst_ring_buf(
+    UiGpu *g, uint32_t ri, uint32_t need, const UiInstSpec *spec,
+    ID3D12Resource **buf_slot, uint8_t **ptr_slot, uint32_t *cap_slot
+) {
+    if (need <= *cap_slot) return true;
     if (!g->shared || !g->shared->device || !g->srv_heap) return false;
-    uint32_t next = next_image_inst_cap(g->img_cap[ri], need, g->image_max_bytes);
-    if (next <= g->img_cap[ri]) return false;
-    uint64_t bytes = (uint64_t)next * sizeof(ImageInst);
+    uint32_t next = next_inst_cap(*cap_slot, need, spec->initial, spec->stride, spec->max_bytes);
+    if (next <= *cap_slot) return false;
+    uint64_t bytes = (uint64_t)next * (uint64_t)spec->stride;
     ID3D12Resource *buf = create_buffer(
         g->shared->device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ
     );
@@ -1538,16 +2060,13 @@ static bool grow_image_ring_buf(UiGpu *g, uint32_t ri, uint32_t need) {
         return false;
     }
     write_buf_srv(
-        g->shared->device, buf, 0uLL, next, sizeof(ImageInst),
-        srv_cpu(g, ri * SRV_RING_STRIDE + 5u)
+        g->shared->device, buf, 0uLL, next, spec->stride,
+        srv_cpu(g, ri * SRV_RING_STRIDE + spec->srv_off)
     );
-    if (g->img_buf[ri] && g->img_ptr[ri]) {
-        ID3D12Resource_Unmap(g->img_buf[ri], 0u, NULL);
-    }
-    COM_RELEASE(g->img_buf[ri]);
-    g->img_buf[ri] = buf;
-    g->img_ptr[ri] = ptr;
-    g->img_cap[ri] = next;
+    release_ring_buf(buf_slot, ptr_slot, cap_slot);
+    *buf_slot = buf;
+    *ptr_slot = ptr;
+    *cap_slot = next;
     return next >= need;
 }
 
@@ -1555,7 +2074,7 @@ static bool create_gpu_objects(UiGpu *g) {
     ID3D12Device *dev = g->shared->device;
     g->dev_gen = g->shared->generation;
 
-    // 1. Tightly bounded SRV heap (342 slots) & RTV heap (8 slots). 0 sampler heap!
+    // 1. Tightly bounded SRV heap (SRV_HEAP_CAP slots) & RTV heap (8 slots). 0 sampler heap!
     D3D12_DESCRIPTOR_HEAP_DESC srvd = {
         .Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
         .NumDescriptors = SRV_HEAP_CAP,
@@ -1589,11 +2108,27 @@ static bool create_gpu_objects(UiGpu *g) {
     }
     (void)ID3D12GraphicsCommandList_Close(g->cmd);
 
+    // Upload ring counters/fences start zeroed (calloc or release_gpu_objects).
+    for (uint32_t i = 0u; i < UPLOAD_ALLOC_COUNT; i++) {
+        if (FAILED(ID3D12Device_CreateCommandAllocator(
+            dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &IID_ID3D12CommandAllocator, (void **)&g->upload_allocs[i]
+        ))) return false;
+    }
+    if (FAILED(ID3D12Device_CreateCommandList(
+        dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, g->upload_allocs[0], NULL,
+        &IID_ID3D12GraphicsCommandList, (void **)&g->upload_cmd
+    ))) return false;
+    (void)ID3D12GraphicsCommandList_Close(g->upload_cmd);
+    for (uint32_t i = 0u; i < SRV_TEX_POOL_CAP; i++) {
+        g->srv_free[i] = SRV_SLOT_TEX_POOL + (SRV_TEX_POOL_CAP - 1u - i);
+    }
+    g->srv_free_len = SRV_TEX_POOL_CAP;
+
     // 3. Persistent triple-buffered UPLOAD ring (every section aligned to 1280 bytes).
     uint64_t off = 0uLL;
     g->off_uni     = off; off = align_up_any(off + 256uLL, RING_ALIGN);
     g->off_quads   = off; off = align_up_any(off + (uint64_t)MAX_QUADS * sizeof(QuadInst), RING_ALIGN);
-    g->off_tris    = off; off = align_up_any(off + (uint64_t)MAX_TRIS * sizeof(TriInst), RING_ALIGN);
     g->off_glyphs  = off; off = align_up_any(off + (uint64_t)MAX_GLYPHS * sizeof(GlyphInst), RING_ALIGN);
     g->off_clips   = off; off = align_up_any(off + (uint64_t)MAX_CLIPS * sizeof(ClipRect), RING_ALIGN);
     g->off_strokes = off; off = align_up_any(off + (uint64_t)MAX_STROKES * sizeof(StrokeInst), RING_ALIGN);
@@ -1605,16 +2140,24 @@ static bool create_gpu_objects(UiGpu *g) {
     if (FAILED(ID3D12Resource_Map(g->ring_buf, 0u, &zero_r, (void **)&g->ring_ptr)) || !g->ring_ptr) return false;
     g->ring_gpu = ID3D12Resource_GetGPUVirtualAddress(g->ring_buf);
 
+    UiInstSpec tri_spec = tri_inst_spec(g);
+    UiInstSpec img_spec = image_inst_spec(g);
     for (uint32_t ri = 0u; ri < RING_COUNT; ri++) {
         uint64_t base = (uint64_t)ri * g->ring_slot_bytes;
         uint32_t s = ri * SRV_RING_STRIDE;
         write_buf_srv(dev, g->ring_buf, base + g->off_quads,   MAX_QUADS,       sizeof(QuadInst),    srv_cpu(g, s + 0u));
-        write_buf_srv(dev, g->ring_buf, base + g->off_tris,    MAX_TRIS,        sizeof(TriInst),     srv_cpu(g, s + 1u));
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_TRIS, &tri_spec, &g->tri_buf[ri], &g->tri_ptr[ri], &g->tri_cap[ri]
+        )) return false;
         write_buf_srv(dev, g->ring_buf, base + g->off_glyphs,  MAX_GLYPHS,      sizeof(GlyphInst),   srv_cpu(g, s + 2u));
         write_buf_srv(dev, g->ring_buf, base + g->off_clips,   MAX_CLIPS,       sizeof(ClipRect),    srv_cpu(g, s + 3u));
         write_buf_srv(dev, g->ring_buf, base + g->off_strokes, MAX_STROKES,     sizeof(StrokeInst),  srv_cpu(g, s + 4u));
-        if (!grow_image_ring_buf(g, ri, INITIAL_IMAGE_INSTS)) return false;
+        if (!grow_inst_ring_buf(
+            g, ri, INITIAL_IMAGE_INSTS, &img_spec,
+            &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri]
+        )) return false;
     }
+    g->tri_short_reported = false;
     g->image_short_reported = false;
 
     // 4. R8 2048x2048 glyph atlas texture + upload buffer.
@@ -1626,14 +2169,28 @@ static bool create_gpu_objects(UiGpu *g) {
 
     // 5. Dummy 1x1 transparent RGBA8 texture (bound when no image slot is selected).
     static const uint8_t zero_px[4] = { 0u, 0u, 0u, 0u };
-    if (!upload_rgba_to_tex(g, zero_px, 1u, 1u, 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &g->dummy_tex)) return false;
+    bool prev_lost = g->device_lost;
+    g->device_lost = false;
+    if (!upload_rgba_to_tex(
+        g, zero_px, 1u, 1u, 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 0u, &g->dummy_tex, NULL
+    )) {
+        g->device_lost = prev_lost;
+        return false;
+    }
     write_tex_srv(dev, g->dummy_tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_DUMMY));
     write_tex_srv(dev, g->dummy_tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_TARGET));
     // SRV_SLOT_ATLAS_CT is never bound while atlas_ct_tex == NULL (encode_scene_pass binds
     // SRV_SLOT_DUMMY instead), so lazily writing it later cannot race in-flight command lists.
     write_tex_srv(dev, g->dummy_tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_ATLAS_CT));
+    if (!flush_uploads(g)) { g->device_lost = true; return false; }
+    uint64_t dummy_sig = last_upload_fence(g);
+    g->device_lost = prev_lost;
 
-    return configure_targets(g);
+    bool cfg_ok = configure_targets(g);
+    bool waited = wait_fence_value(g, dummy_sig);
+    reap_retired(g);
+    if (!waited) { g->device_lost = true; return false; }
+    return cfg_ok;
 }
 
 static bool ensure_ct_atlas_gpu(UiGpu *g) {
@@ -1673,13 +2230,16 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     if (env_is_one("BLOOD_UI_FORCE_WARP")) g->surf.prefer_warp = true;
     ui_gpu_refresh_cleartype();
     g->headless = (!surf || surf->kind == UI_WIN_SURFACE_HEADLESS);
+    g->theme_light = g->surf.theme_light;
     g->width_pt = width_pt > 0u ? width_pt : 1u;
     g->height_pt = height_pt > 0u ? height_pt : 1u;
     g->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
 
     g->fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     g->quads    = calloc(MAX_QUADS, sizeof(QuadInst));
-    g->tris     = calloc(MAX_TRIS, sizeof(TriInst));
+    g->tris     = calloc(INITIAL_TRIS, sizeof(TriInst));
+    if (g->tris) g->tris_cap = INITIAL_TRIS;
+    g->tri_max_bytes = MAX_TRI_INST_BYTES;
     g->glyphs   = calloc(MAX_GLYPHS, sizeof(GlyphInst));
     g->clips    = calloc(MAX_CLIPS, sizeof(ClipRect));
     g->imgs     = calloc(INITIAL_IMAGE_INSTS, sizeof(ImageInst));
@@ -1719,10 +2279,18 @@ void ui_gpu_destroy(UiGpu *g) {
         CloseHandle(worker);
     }
 
-    release_gpu_objects(g, false, false);
-    if (g->shared) {
-        shared_release(g->shared, g->surf.prefer_warp);
-        g->shared = NULL;
+    if (release_gpu_objects(g, false, false)) {
+        if (g->shared) {
+            shared_release(g->shared, g->surf.prefer_warp);
+            g->shared = NULL;
+        }
+    } else {
+        // Live device failed to drain: free CPU-only metadata and keep live
+        // D3D12 COM references (and the shared queue) alive rather than risking GPU UAF.
+        for (uint32_t i = 0u; i < MAX_IMAGES; i++) free(g->images[i].shadow);
+        shader_blobs_release(&g->override_blobs);
+        free(g->retired_res);
+        if (g->frame_waitable) CloseHandle(g->frame_waitable);
     }
     if (g->fence_ev) {
         CloseHandle(g->fence_ev);
@@ -1742,6 +2310,12 @@ void ui_gpu_destroy(UiGpu *g) {
     free(g);
 }
 
+void ui_gpu_set_theme(UiGpu *g, bool light) {
+    if (!g) return;
+    g->theme_light = light;
+    g->surf.theme_light = light;
+}
+
 bool ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     if (!g) return false;
     g->width_pt = width_pt > 0u ? width_pt : 1u;
@@ -1750,6 +2324,7 @@ bool ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale)
         g->scale = scale;
         ui_text_set_scale(g->text, scale);
     }
+    if (g->device_lost) return false;
     return configure_targets(g);
 }
 
@@ -1765,12 +2340,21 @@ void ui_gpu_test_force_signal_fail(bool enable) { g_test_force_signal_fail = ena
 void ui_gpu_test_set_capture_backbuffer(UiGpu *g, bool enable) {
     if (g) g->test_capture_bb = enable;
 }
-void ui_gpu_test_set_cleartype_params(bool override_on, bool enabled, bool bgr, uint32_t contrast) {
+void ui_gpu_test_set_cleartype_params(
+    bool override_on, bool enabled, bool bgr, uint32_t gamma_milli,
+    float enhanced_contrast, float cleartype_level, bool flat
+) {
     AcquireSRWLockExclusive(&g_ct_lock);
     g_ct_cfg.test_override = override_on;
     g_ct_cfg.test_enabled = enabled;
-    g_ct_cfg.test_bgr = bgr;
-    g_ct_cfg.test_contrast = clamp_ct_contrast(contrast);
+    g_ct_cfg.test_params = (UiClearTypeParams){
+        .gamma = (gamma_milli == 0u) ? 1.8f : ((float)gamma_milli * 0.001f),
+        .enhanced_contrast = enhanced_contrast,
+        .grayscale_enhanced_contrast = 1.0f,
+        .cleartype_level = cleartype_level,
+        .bgr = bgr,
+        .flat = flat,
+    };
     ReleaseSRWLockExclusive(&g_ct_lock);
 }
 bool ui_gpu_test_has_ct_atlas(const UiGpu *g) {
@@ -1799,7 +2383,11 @@ bool ui_gpu_recover_device_removed(UiGpu *g) {
 
     // Release per-window objects while old_shared is still ref-held (skips fence wait if device is removed).
     // Retain bounded CPU shadow copies of images[] and compiled override DXBC blobs for restore.
-    release_gpu_objects(g, old_removed, true);
+    if (!release_gpu_objects(g, old_removed, true)) {
+        g->device_lost = true;
+        note_recover_failed(g);
+        return false;
+    }
 
     // Acquire or create a brand-new refcounted generation without mutating old_shared for other windows.
     UiWinShared *fresh = NULL;
@@ -1834,18 +2422,19 @@ bool ui_gpu_recover_device_removed(UiGpu *g) {
     }
 
     if (!create_gpu_objects(g)) {
-        release_gpu_objects(g, true, true);
-        ID3D12PipelineState *fail_ov[UI_PSO_COUNT] = { 0 };
-        AcquireSRWLockExclusive(&g->pso_mu);
-        UiWinShared *drop = g->shared;
-        g->shared = NULL;
-        for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) {
-            fail_ov[i] = g->override_psos[i];
-            g->override_psos[i] = NULL;
+        if (release_gpu_objects(g, device_is_removed(g), true)) {
+            ID3D12PipelineState *fail_ov[UI_PSO_COUNT] = { 0 };
+            AcquireSRWLockExclusive(&g->pso_mu);
+            UiWinShared *drop = g->shared;
+            g->shared = NULL;
+            for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) {
+                fail_ov[i] = g->override_psos[i];
+                g->override_psos[i] = NULL;
+            }
+            ReleaseSRWLockExclusive(&g->pso_mu);
+            for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) COM_RELEASE(fail_ov[i]);
+            if (drop) shared_release(drop, g->surf.prefer_warp);
         }
-        ReleaseSRWLockExclusive(&g->pso_mu);
-        for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) COM_RELEASE(fail_ov[i]);
-        if (drop) shared_release(drop, g->surf.prefer_warp);
         g->device_lost = true;
         note_recover_failed(g);
         return false;
@@ -1853,17 +2442,22 @@ bool ui_gpu_recover_device_removed(UiGpu *g) {
 
     // Re-upload retained images[] from their CPU shadow copies.
     g->device_lost = false;
+    bool restored_any = false;
     for (uint32_t i = 0u; i < MAX_IMAGES; i++) {
         TexSlot *ts = &g->images[i];
         if (!ts->shadow || ts->w == 0u || ts->h == 0u) continue;
-        ID3D12Resource *tex = NULL;
-        if (upload_rgba_to_tex(g, ts->shadow, ts->w, ts->h, ts->w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &tex)) {
-            ts->tex = tex;
-            write_tex_srv(g->shared->device, tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_IMAGES + i));
+        if (upload_and_bind_slot(
+            g, ts, ts->shadow, ts->w, ts->h, ts->w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        )) {
+            restored_any = true;
         } else if (g->device_lost) {
             note_recover_failed(g);
             return false;
         }
+    }
+    if (restored_any && !drain_uploads_and_reap(g)) {
+        note_recover_failed(g);
+        return false;
     }
 
     // Rebuild active per-window override PSOs from retained SM 5.1 DXBC blobs on the new device.
@@ -2412,6 +3006,10 @@ static inline void glyph_ct_clear(uint32_t *bits, uint32_t i) {
     bits[i >> 5u] &= ~(1u << (i & 31u));
 }
 
+static inline void glyph_bit_set(uint32_t *bits, uint32_t i) {
+    bits[i >> 5u] |= (1u << (i & 31u));
+}
+
 static void set_draw_cb(
     ID3D12GraphicsCommandList *cmd, uint32_t base_inst, uint32_t clip_cnt,
     uint32_t img_flags, uint32_t draw_pad
@@ -2446,25 +3044,35 @@ static void draw_simple(
     ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, count, 0u, first);
 }
 
+static inline uint32_t glyph_draw_mode(const UiGpu *g, uint32_t i, bool use_ct, bool bg_opaque) {
+    if (use_ct && glyph_ct_get(g->glyph_ct_bits, i)) return 2u;
+    if (bg_opaque || glyph_ct_get(g->glyph_op_bits, i)) return 1u;
+    return 0u;
+}
+
 static void draw_glyphs(
     const UiGpu *g, ID3D12GraphicsCommandList *cmd, const UiPsoSet *psos,
     uint32_t first, uint32_t count, uint32_t clip_cnt,
-    bool use_ct, uint32_t ct_params
+    bool use_ct, uint32_t ct_params, bool bg_opaque, uint32_t gray_params
 ) {
     if (count == 0u) return;
-    if (!use_ct) {
-        draw_simple(cmd, psos->pso[UI_PSO_GLYPH], first, count, clip_cnt);
+    if (!use_ct && bg_opaque) {
+        ID3D12GraphicsCommandList_SetPipelineState(cmd, psos->pso[UI_PSO_GLYPH]);
+        set_draw_cb(cmd, first, clip_cnt, 0u, gray_params);
+        ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, count, 0u, first);
         return;
     }
     uint32_t i = first, end = first + count;
     while (i < end) {
-        bool is_ct = glyph_ct_get(g->glyph_ct_bits, i);
+        uint32_t mode = glyph_draw_mode(g, i, use_ct, bg_opaque);
         uint32_t j = i + 1u;
-        while (j < end && glyph_ct_get(g->glyph_ct_bits, j) == is_ct) j++;
+        while (j < end && glyph_draw_mode(g, j, use_ct, bg_opaque) == mode) j++;
         ID3D12GraphicsCommandList_SetPipelineState(
-            cmd, is_ct ? psos->pso[UI_PSO_GLYPH_CT] : psos->pso[UI_PSO_GLYPH]
+            cmd, (mode == 2u) ? psos->pso[UI_PSO_GLYPH_CT] : psos->pso[UI_PSO_GLYPH]
         );
-        set_draw_cb(cmd, i, clip_cnt, 0u, is_ct ? ct_params : 0u);
+        uint32_t pad = (mode == 2u) ? ct_params
+                     : ((mode == 1u) ? gray_params : (gray_params | UI_GRAY_SRGB_ALPHA_BIT));
+        set_draw_cb(cmd, i, clip_cnt, 0u, pad);
         ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
         i = j;
     }
@@ -2481,18 +3089,20 @@ static void draw_images(
         uint32_t raw = g->imgs[i].image;
         uint32_t j = i + 1u;
         while (j < end && g->imgs[j].image == raw) j++;
-        uint32_t srv_slot = UINT32_MAX;
+        uint32_t srv_slot = 0u;
         uint32_t img_flags = 0u;
         if ((raw & UI_IMAGE_EXTERNAL) != 0u) {
             uint32_t es = raw & ~UI_IMAGE_EXTERNAL;
             if (es >= 1u && es <= UI_MAX_EXTERNAL && g->externals[es - 1u].tex) {
-                srv_slot = SRV_SLOT_EXTERNALS + (es - 1u);
+                srv_slot = g->externals[es - 1u].srv_slot;
                 img_flags = g->externals[es - 1u].premul ? 1u : 0u;
+                g->drawn_ext_mask[(es - 1u) >> 6] |= 1uLL << ((es - 1u) & 63u);
             }
         } else if (raw >= 1u && raw <= MAX_IMAGES && g->images[raw - 1u].tex) {
-            srv_slot = SRV_SLOT_IMAGES + (raw - 1u);
+            srv_slot = g->images[raw - 1u].srv_slot;
+            g->drawn_img_mask[(raw - 1u) >> 6] |= 1uLL << ((raw - 1u) & 63u);
         }
-        if (srv_slot != UINT32_MAX) {
+        if (srv_slot != 0u) {
             ID3D12GraphicsCommandList_SetGraphicsRootDescriptorTable(cmd, 4u, srv_gpu(g, srv_slot));
             set_draw_cb(cmd, i, clip_cnt, img_flags, 0u);
             ID3D12GraphicsCommandList_DrawInstanced(cmd, 6u, j - i, 0u, i);
@@ -2603,15 +3213,15 @@ static void draw_layer(
     const UiGlyphBand *ig_bands, uint32_t ig_band_n,
     uint32_t g_first, uint32_t g_count,
     const UiGlyphBand *g_bands, uint32_t g_band_n,
-    uint32_t clip_cnt, bool use_ct, uint32_t ct_params
+    uint32_t clip_cnt, bool use_ct, uint32_t ct_params, bool bg_opaque, uint32_t gray_params
 ) {
     if (max_band == 0u) {
         draw_quads(g, cmd, psos, q_first, q_count, clip_cnt);
         draw_simple(cmd, psos->pso[UI_PSO_TRI], t_first, t_count, clip_cnt);
         draw_images(g, cmd, psos, i_first, i_count, clip_cnt);
         draw_simple(cmd, psos->pso[UI_PSO_STROKE], s_first, s_count, clip_cnt);
-        draw_simple(cmd, psos->pso[UI_PSO_GLYPH], ig_first, ig_count, clip_cnt);
-        draw_glyphs(g, cmd, psos, g_first, g_count, clip_cnt, use_ct, ct_params);
+        draw_glyphs(g, cmd, psos, ig_first, ig_count, clip_cnt, false, 0u, bg_opaque, gray_params);
+        draw_glyphs(g, cmd, psos, g_first, g_count, clip_cnt, use_ct, ct_params, bg_opaque, gray_params);
         return;
     }
     uint32_t qi = q_first, qe = q_first + q_count;
@@ -2639,11 +3249,11 @@ static void draw_layer(
             si++;
         }
         if (igi < ig_band_n && ig_bands[igi].band == b) {
-            draw_simple(cmd, psos->pso[UI_PSO_GLYPH], ig_bands[igi].first, ig_bands[igi].count, clip_cnt);
+            draw_glyphs(g, cmd, psos, ig_bands[igi].first, ig_bands[igi].count, clip_cnt, false, 0u, bg_opaque, gray_params);
             igi++;
         }
         if (gi < g_band_n && g_bands[gi].band == b) {
-            draw_glyphs(g, cmd, psos, g_bands[gi].first, g_bands[gi].count, clip_cnt, use_ct, ct_params);
+            draw_glyphs(g, cmd, psos, g_bands[gi].first, g_bands[gi].count, clip_cnt, use_ct, ct_params, bg_opaque, gray_params);
             gi++;
         }
     }
@@ -2655,7 +3265,7 @@ static void encode_scene_pass(
     const UiLastFrame *f, const UiPsoSet *psos
 ) {
     float clear_rgba[4];
-    fill_target_clear_rgba(g, clear_rgba);
+    fill_target_clear_rgba(g, f->theme_light, clear_rgba);
     ID3D12GraphicsCommandList_OMSetRenderTargets(cmd, 1u, &rtv, FALSE, NULL);
     ID3D12GraphicsCommandList_ClearRenderTargetView(cmd, rtv, clear_rgba, 0u, NULL);
 
@@ -2682,13 +3292,15 @@ static void encode_scene_pass(
                && (!psos->owned[UI_PSO_GLYPH] || psos->owned[UI_PSO_GLYPH_CT]);
 
     // Base layer, then modal overlay layer: quads -> tris -> images -> strokes -> glyphs per band.
+    memset(g->drawn_img_mask, 0, sizeof(g->drawn_img_mask));
+    memset(g->drawn_ext_mask, 0, sizeof(g->drawn_ext_mask));
     draw_layer(
         g, cmd, psos, f->base_max_band, f->base_mask,
         0u, f->base_q, 0u, f->base_t, 0u, f->base_i,
         0u, f->base_s, f->base_s_bands, f->base_s_band_n,
         f->base_g + f->ov_g, f->base_ig, f->base_ig_bands, f->base_ig_band_n,
         0u, f->base_g, f->base_g_bands, f->base_g_band_n, f->clip_cnt,
-        use_ct, f->ct_params
+        use_ct, f->ct_params, f->bg_opaque, f->gray_params
     );
     draw_layer(
         g, cmd, psos, f->ov_max_band, f->ov_mask,
@@ -2696,7 +3308,7 @@ static void encode_scene_pass(
         f->base_s, f->ov_s, f->ov_s_bands, f->ov_s_band_n,
         f->base_g + f->ov_g + f->base_ig, f->ov_ig, f->ov_ig_bands, f->ov_ig_band_n,
         f->base_g, f->ov_g, f->ov_g_bands, f->ov_g_band_n, f->clip_cnt,
-        use_ct, f->ct_params
+        use_ct, f->ct_params, f->bg_opaque, f->gray_params
     );
 }
 
@@ -2955,6 +3567,7 @@ static bool classify_glyph_span_ct(
     UiGpu *g, uint32_t first, uint32_t count,
     const UiCtQuad *cqs, uint32_t cq_end, uint32_t last_occ_k,
     uint32_t clip_cnt, float inv_scale, float aa_pad, bool bg_opaque,
+    bool check_ct, bool mark_op,
     uint32_t *last_hit_k, uint32_t *probes_left
 ) {
     bool any = false;
@@ -2963,13 +3576,20 @@ static bool classify_glyph_span_ct(
     float lcx0 = 0.0f, lcy0 = 0.0f, lcx1 = 0.0f, lcy1 = 0.0f;
     uint32_t end = first + count;
     for (uint32_t i = first; i < end; i++) {
-        if (!glyph_ct_get(g->glyph_ct_bits, i)) continue;
+        bool want_ct = check_ct && glyph_ct_get(g->glyph_ct_bits, i);
+        if (!want_ct && !mark_op) continue;
         const GlyphInst *gl = &g->glyphs[i];
         float px = gl->pos[0], py = gl->pos[1];
-        // Subpixel-shifted (spring-animated) glyphs stay grayscale to avoid bilinear RGB fringing.
-        if (!isfinite(px) || !isfinite(py) || px != floorf(px) || py != floorf(py)) {
-            glyph_ct_clear(g->glyph_ct_bits, i);
+        if (!isfinite(px) || !isfinite(py)) {
+            if (want_ct) glyph_ct_clear(g->glyph_ct_bits, i);
             continue;
+        }
+        // Subpixel-shifted (spring-animated) glyphs stay grayscale to avoid bilinear RGB fringing,
+        // but still record opaque backing so DComp avoids emitting sRGB-space alpha over dst.a == 1.
+        if (want_ct && (px != floorf(px) || py != floorf(py))) {
+            glyph_ct_clear(g->glyph_ct_bits, i);
+            want_ct = false;
+            if (!mark_op) continue;
         }
         uint32_t slot = gl->clip_ix & 0xFFFFu;
         bool has_clip = false;
@@ -2999,11 +3619,12 @@ static bool classify_glyph_span_ct(
                 }
             }
             if (last_slot_empty || last_slot_none) {
-                glyph_ct_clear(g->glyph_ct_bits, i);
+                if (want_ct) glyph_ct_clear(g->glyph_ct_bits, i);
                 continue;
             }
             if (last_slot_ok) {
-                any = true;
+                if (mark_op) glyph_bit_set(g->glyph_op_bits, i);
+                if (want_ct) any = true;
                 continue;
             }
             has_clip = last_slot_has_rect;
@@ -3011,7 +3632,7 @@ static bool classify_glyph_span_ct(
         float sz[2];
         unpack_f16x2_cpu(&gl->size, sz);
         if (!(sz[0] > 0.0f && sz[1] > 0.0f)) {
-            glyph_ct_clear(g->glyph_ct_bits, i);
+            if (want_ct) glyph_ct_clear(g->glyph_ct_bits, i);
             continue;
         }
         float rx0 = px * inv_scale, ry0 = py * inv_scale;
@@ -3024,10 +3645,11 @@ static bool classify_glyph_span_ct(
             !rect_is_opaque_backed(
                 cqs, cq_end, last_occ_k, rx0, ry0, rx1, ry1,
                 aa_pad, bg_opaque, last_hit_k, probes_left, NULL)) {
-            glyph_ct_clear(g->glyph_ct_bits, i);
+            if (want_ct) glyph_ct_clear(g->glyph_ct_bits, i);
             continue;
         }
-        any = true;
+        if (mark_op) glyph_bit_set(g->glyph_op_bits, i);
+        if (want_ct) any = true;
     }
     return any;
 }
@@ -3038,9 +3660,10 @@ static bool classify_layer_glyphs_ct(
     uint32_t g_first, uint32_t g_count,
     const UiGlyphBand *g_bands, uint32_t g_band_n,
     uint32_t clip_cnt, float inv_scale, float aa_pad, bool bg_opaque,
+    bool check_ct, bool mark_op,
     uint32_t *probes_left
 ) {
-    if (g_count == 0u) return false;
+    if (g_count == 0u || (!check_ct && !mark_op)) return false;
     uint32_t qe = q_first + q_count;
     uint32_t cq_end = 0u;
     uint32_t last_occ_k = UINT32_MAX;
@@ -3052,7 +3675,8 @@ static bool classify_layer_glyphs_ct(
         }
         return classify_glyph_span_ct(
             g, g_first, g_count, cqs, cq_end, last_occ_k,
-            clip_cnt, inv_scale, aa_pad, bg_opaque, &last_hit_k, probes_left
+            clip_cnt, inv_scale, aa_pad, bg_opaque, check_ct, mark_op,
+            &last_hit_k, probes_left
         );
     }
     bool any = false;
@@ -3067,7 +3691,7 @@ static bool classify_layer_glyphs_ct(
         if (classify_glyph_span_ct(
                 g, g_bands[bi].first, g_bands[bi].count,
                 cqs, cq_end, last_occ_k, clip_cnt, inv_scale, aa_pad, bg_opaque,
-                &last_hit_k, probes_left)) {
+                check_ct, mark_op, &last_hit_k, probes_left)) {
             any = true;
         }
     }
@@ -3201,12 +3825,14 @@ uint64_t ui_gpu_render(
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
+    bool theme_light = g->theme_light;
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
     if (!use_offscreen) {
         wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);
     }
     UiLastFrame *lf = &g->last_frame;
     lf->valid = false;
+    lf->theme_light = theme_light;
     lf->ct_ready = false;
     lf->ct_params = 0u;
 
@@ -3236,9 +3862,12 @@ uint64_t ui_gpu_render(
     qn = base_q + ov_q;
 
     // 2. Partition images (base then overlay, band-sorted).
+    UiInstSpec img_spec = image_inst_spec(g);
     uint32_t img_need = images ? image_count : 0u;
-    reserve_image_scratch(g, img_need);
-    if (img_need > g->imgs_cap) report_image_short(g, g->imgs_cap, img_need);
+    g->imgs = reserve_inst_scratch(g->imgs, &g->imgs_cap, img_need, &img_spec);
+    if (img_need > g->imgs_cap) {
+        report_inst_short(&g->image_short_reported, img_spec.label, g->imgs_cap, img_need);
+    }
     uint32_t base_i = 0u, base_i_max = 0u, ov_i = 0u, ov_i_max = 0u;
     ui_partition_images_banded(images, img_need, fb_cn, g->imgs, g->imgs_cap,
         &base_i, &base_i_max, part_base_m, &ov_i, &ov_i_max, part_ov_m);
@@ -3247,8 +3876,14 @@ uint64_t ui_gpu_render(
     uint32_t in_n = base_i + ov_i;
 
     // 3. Partition triangles (base then overlay, band-sorted, dropping out-of-range clip slots).
+    UiInstSpec tri_spec = tri_inst_spec(g);
+    uint32_t tri_need = tris ? tri_count : 0u;
+    g->tris = reserve_inst_scratch(g->tris, &g->tris_cap, tri_need, &tri_spec);
+    if (tri_need > g->tris_cap) {
+        report_inst_short(&g->tri_short_reported, tri_spec.label, g->tris_cap, tri_need);
+    }
     uint32_t base_t = 0u, base_t_max = 0u, ov_t = 0u, ov_t_max = 0u;
-    ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, MAX_TRIS,
+    ui_partition_tris_banded(tris, tri_need, fb_cn, g->tris, g->tris_cap,
         &base_t, &base_t_max, part_base_m, &ov_t, &ov_t_max, part_ov_m);
     ui_band_mask_or(base_mask, part_base_m);
     ui_band_mask_or(ov_mask, part_ov_m);
@@ -3317,16 +3952,33 @@ uint64_t ui_gpu_render(
     // 6. Shape DirectWrite text runs into base + overlay glyphs (ascending by band when banded).
     const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
     uint32_t caller_rn = run_count - ic_prefix;
-    bool ct_os_en = false, ct_bgr = false;
-    uint32_t ct_contrast = 1400u;
+    bool ct_os_en = false;
     int ct_env = -1;
-    ct_read_cfg(&ct_os_en, &ct_bgr, &ct_contrast, &ct_env);
+    uint64_t ct_gen = 0uLL;
+    UiClearTypeParams ct_p = {
+        .gamma = 1.8f, .enhanced_contrast = 0.5f,
+        .grayscale_enhanced_contrast = 1.0f, .cleartype_level = 1.0f,
+    };
+    bool ct_overridden = ct_read_cfg(&ct_os_en, &ct_env, &ct_gen, &ct_p);
     AcquireSRWLockShared(&g->pso_mu);
     bool shader_allows_ct = (g->override_psos[UI_PSO_GLYPH] == NULL)
                          || (g->override_psos[UI_PSO_GLYPH_CT] != NULL);
     ReleaseSRWLockShared(&g->pso_mu);
-    bool ct_allowed = !g->surf.is_overlay && ct_env != 0 && shader_allows_ct
-                   && (ct_env == 1 || (!g->headless && ct_os_en));
+    bool ct_candidate = !g->surf.is_overlay && ct_env != 0 && shader_allows_ct
+                     && (ct_env == 1 || (!g->headless && ct_os_en));
+    if (!ct_overridden && (ct_candidate || (!g->headless && run_count > 0u))) {
+        HMONITOR mon = g->surf.hwnd ? MonitorFromWindow((HWND)g->surf.hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+        if (g->ct_cfg_gen != ct_gen || g->ct_monitor != mon) {
+            (void)ui_text_query_cleartype_params(g->text, (void *)mon, &g->ct_params_cached);
+            g->ct_cfg_gen = ct_gen;
+            g->ct_monitor = mon;
+        }
+        ct_p = g->ct_params_cached;
+        // Explicit BLOOD_UI_CLEARTYPE=1 forces subpixel output even on headless/CI hosts where
+        // DirectWrite reports clearTypeLevel == 0.
+        if (ct_env == 1 && ct_p.cleartype_level <= 0.0f) ct_p.cleartype_level = 1.0f;
+    }
+    bool ct_allowed = ct_candidate && (ct_env == 1 || (!ct_p.flat && ct_p.cleartype_level > 0.0f));
     bool bg_opaque = (g->surf.kind != UI_WIN_SURFACE_DCOMP);
     bool ct_frame = false;
     if (!ct_allowed) {
@@ -3381,6 +4033,11 @@ uint64_t ui_gpu_render(
     }
     // Slot ri is now GPU-idle: retire any override PSO refs held by its previous submission.
     release_ring_psos(g, ri);
+    reap_retired(g);
+    if (!flush_uploads(g)) {
+        note_recover_failed(g);
+        return 0uLL;
+    }
     g->ring_ix = (g->ring_ix + 1u) % RING_COUNT;
 
     // Copy frame data directly into the persistently mapped UPLOAD ring slot.
@@ -3400,26 +4057,51 @@ uint64_t ui_gpu_render(
         memcpy(slot_cpu + g->off_quads, g->quads, (size_t)qn * sizeof(QuadInst));
     }
     bool any_ct_glyph = false;
-    if (ct_frame && (base_g + ov_g) > 0u) {
+    if (!bg_opaque && gn > 0u) {
+        memset(g->glyph_op_bits, 0, (size_t)((gn + 31u) >> 5u) * sizeof(uint32_t));
+    }
+    if ((ct_frame && (base_g + ov_g) > 0u) || (!bg_opaque && gn > 0u && qn > 0u)) {
         uint32_t cq_n = 0u;
         if (build_ct_quads(g, qn, fb_cn, bg_opaque, &cq_n)) {
             float inv_scale = 1.0f / fmaxf(g->scale, 1e-4f);
             float aa_pad = 1.0f / fmaxf(g->scale, 1.0f);
             uint32_t probes_left = UI_CT_MAX_PROBES;
+            bool mark_op = !bg_opaque;
             bool b_any = classify_layer_glyphs_ct(
                 g, g->ct_quads, cq_n, base_max_band, 0u, base_q,
                 0u, base_g, lf->base_g_bands, lf->base_g_band_n,
-                cn, inv_scale, aa_pad, bg_opaque, &probes_left
+                cn, inv_scale, aa_pad, bg_opaque, ct_frame, mark_op, &probes_left
             );
             bool o_any = classify_layer_glyphs_ct(
                 g, g->ct_quads, cq_n, ov_max_band, base_q, ov_q,
                 base_g, ov_g, lf->ov_g_bands, lf->ov_g_band_n,
-                cn, inv_scale, aa_pad, bg_opaque, &probes_left
+                cn, inv_scale, aa_pad, bg_opaque, ct_frame, mark_op, &probes_left
             );
+            if (mark_op && (base_ig + ov_ig) > 0u) {
+                (void)classify_layer_glyphs_ct(
+                    g, g->ct_quads, cq_n, base_max_band, 0u, base_q,
+                    base_g + ov_g, base_ig, lf->base_ig_bands, lf->base_ig_band_n,
+                    cn, inv_scale, aa_pad, bg_opaque, false, true, &probes_left
+                );
+                (void)classify_layer_glyphs_ct(
+                    g, g->ct_quads, cq_n, ov_max_band, base_q, ov_q,
+                    base_g + ov_g + base_ig, ov_ig, lf->ov_ig_bands, lf->ov_ig_band_n,
+                    cn, inv_scale, aa_pad, bg_opaque, false, true, &probes_left
+                );
+            }
             any_ct_glyph = b_any || o_any;
         }
     }
-    if (tn > 0u) memcpy(slot_cpu + g->off_tris, g->tris, (size_t)tn * sizeof(TriInst));
+    if (tn > 0u) {
+        if (tn > g->tri_cap[ri] && !grow_inst_ring_buf(
+            g, ri, tn, &tri_spec, &g->tri_buf[ri], &g->tri_ptr[ri], &g->tri_cap[ri]
+        )) {
+            uint32_t cap = g->tri_cap[ri];
+            report_inst_short(&g->tri_short_reported, tri_spec.label, cap, tn);
+            tn = clamp_layer_counts(cap, &base_t, &ov_t);
+        }
+        if (tn > 0u) memcpy(g->tri_ptr[ri], g->tris, (size_t)tn * sizeof(TriInst));
+    }
     if (gn > 0u) memcpy(slot_cpu + g->off_glyphs, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn > 0u) memcpy(slot_cpu + g->off_clips, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
@@ -3427,16 +4109,12 @@ uint64_t ui_gpu_render(
     lf->base_s_band_n = collect_stroke_bands(s_src, 0u, base_s, base_max_band, lf->base_s_bands);
     lf->ov_s_band_n = collect_stroke_bands(s_src, base_s, ov_s, ov_max_band, lf->ov_s_bands);
     if (in_n > 0u) {
-        if (in_n > g->img_cap[ri] && !grow_image_ring_buf(g, ri, in_n)) {
+        if (in_n > g->img_cap[ri] && !grow_inst_ring_buf(
+            g, ri, in_n, &img_spec, &g->img_buf[ri], &g->img_ptr[ri], &g->img_cap[ri]
+        )) {
             uint32_t cap = g->img_cap[ri];
-            report_image_short(g, cap, in_n);
-            if (base_i > cap) {
-                base_i = cap;
-                ov_i = 0u;
-            } else {
-                ov_i = cap - base_i;
-            }
-            in_n = base_i + ov_i;
+            report_inst_short(&g->image_short_reported, img_spec.label, cap, in_n);
+            in_n = clamp_layer_counts(cap, &base_i, &ov_i);
         }
         if (in_n > 0u) {
             snap_1to1_images(g, g->imgs, in_n, kx, ky);
@@ -3466,7 +4144,7 @@ uint64_t ui_gpu_render(
     // Choose & validate render targets BEFORE consuming dirty atlas rows.
     bool is_dcomp = (g->surf.kind == UI_WIN_SURFACE_DCOMP);
     bool render_to_target = use_offscreen || is_dcomp;
-    if (render_to_target && !ensure_offscreen_target(g, g->px_w, g->px_h)) {
+    if (render_to_target && !ensure_offscreen_target(g, g->px_w, g->px_h, theme_light)) {
         (void)ID3D12GraphicsCommandList_Close(g->cmd);
         return 0uLL;
     }
@@ -3581,7 +4259,9 @@ uint64_t ui_gpu_render(
         barrier_transition(g->cmd, g->atlas_ct_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
     lf->ct_ready = ct_ready;
-    lf->ct_params = (ct_contrast & 0xFFFFu) | (ct_bgr ? 0x10000u : 0u);
+    lf->bg_opaque = bg_opaque;
+    lf->ct_params = pack_ct_params(&ct_p);
+    lf->gray_params = pack_gray_params(&ct_p);
 
     UiPsoSet psos = { 0 };
     uint64_t pso_gen = 0uLL;
@@ -3691,12 +4371,18 @@ uint64_t ui_gpu_render(
         // would block until timeout or reuse an in-flight allocator. Trigger clean recovery.
         g->device_lost = true;
         g->target_fresh = false;
+        if (!wait_gpu_idle(g)) {
+            g->ring_fence[ri] = FENCE_PENDING;
+            if (need_r8 || need_ct) g->atlas_fence = FENCE_PENDING;
+            mark_drawn_tex_fence(g, FENCE_PENDING);
+        }
         note_recover_failed(g);
         return 0uLL;
     }
     g->fence_next = sig;
     g->ring_fence[ri] = sig;
     if (need_r8 || need_ct) g->atlas_fence = sig;
+    mark_drawn_tex_fence(g, sig);
     lf->valid = true;
     if (render_to_target) {
         g->target_fresh = true;
@@ -3706,12 +4392,15 @@ uint64_t ui_gpu_render(
     }
 
     uint64_t t1 = now_us();
-    if (g->headless && !wait_fence_value(g, sig)) {
-        g->device_lost = true;
-        g->target_fresh = false;
-        lf->valid = false;
-        note_recover_failed(g);
-        return 0uLL;
+    if (g->headless) {
+        if (!wait_fence_value(g, sig)) {
+            g->device_lost = true;
+            g->target_fresh = false;
+            lf->valid = false;
+            note_recover_failed(g);
+            return 0uLL;
+        }
+        reap_retired(g);
     }
     if (g->recover_backoff_us != 0uLL) {
         g->healthy_presents++;
@@ -3731,6 +4420,19 @@ bool ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t
     return g ? ui_text_register_face(g->text, face, spec, spec_len, weight) : false;
 }
 
+// last_frame stores only image IDs, so drop replay when a referenced slot changes.
+// Leave target_fresh intact so an already-rendered offscreen target stays readable.
+static void invalidate_last_frame_for_image(UiGpu *g, uint32_t img) {
+    const UiLastFrame *f = &g->last_frame;
+    if (!f->valid) return;
+    uint64_t total = (uint64_t)f->base_i + (uint64_t)f->ov_i;
+    if (total == 0uLL) return;
+    if (!g->imgs || total > g->imgs_cap) { g->last_frame.valid = false; return; }
+    for (uint64_t i = 0uLL; i < total; i++) {
+        if (g->imgs[i].image == img) { g->last_frame.valid = false; return; }
+    }
+}
+
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
     if (!g || !rgba || w == 0u || h == 0u || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0u;
     uint64_t need = (uint64_t)w * (uint64_t)h * 4uLL;
@@ -3748,43 +4450,41 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
         return 0u;
     }
 
-    ID3D12Resource *tex = NULL;
-    if (!upload_rgba_to_tex(g, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, &tex)) return 0u;
-    // upload_rgba_to_tex already synchronized the queue before returning.
     TexSlot *ts = &g->images[slot - 1u];
-    COM_RELEASE(ts->tex);
+    if (!upload_and_bind_slot(g, ts, rgba, w, h, w * 4u, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
+        return 0u;
+    invalidate_last_frame_for_image(g, slot);
     if (ts->shadow) {
         g->image_shadow_total -= (uint64_t)ts->shadow_bytes;
         free(ts->shadow);
         ts->shadow = NULL;
         ts->shadow_bytes = 0u;
     }
-    uint8_t *shadow = NULL;
-    size_t shadow_bytes = 0u;
     if (need <= MAX_IMAGE_SHADOW_BYTES && need <= (uint64_t)SIZE_MAX &&
         g->image_shadow_total <= MAX_IMAGE_SHADOW_BYTES - need) {
-        shadow = malloc((size_t)need);
+        uint8_t *shadow = malloc((size_t)need);
         if (shadow) {
             memcpy(shadow, rgba, (size_t)need);
-            shadow_bytes = (size_t)need;
+            ts->shadow = shadow;
+            ts->shadow_bytes = (size_t)need;
             g->image_shadow_total += need;
         }
     }
-    *ts = (TexSlot){ .tex = tex, .shadow = shadow, .shadow_bytes = shadow_bytes, .w = w, .h = h, .premul = false };
-    write_tex_srv(g->shared->device, tex, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, srv_cpu(g, SRV_SLOT_IMAGES + (slot - 1u)));
     return slot;
 }
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     if (!g || image == 0u || image > MAX_IMAGES) return;
-    (void)wait_gpu_idle(g);
     TexSlot *ts = &g->images[image - 1u];
-    COM_RELEASE(ts->tex);
+    bool had = ts->tex != NULL || ts->srv_slot != 0u;
     if (ts->shadow) {
         g->image_shadow_total -= (uint64_t)ts->shadow_bytes;
         free(ts->shadow);
+        ts->shadow = NULL;
+        ts->shadow_bytes = 0u;
     }
-    memset(ts, 0, sizeof(*ts));
+    release_tex_slot(g, ts);
+    if (had) invalidate_last_frame_for_image(g, image);
 }
 
 bool ui_gpu_upload_external_pixels(
@@ -3800,20 +4500,18 @@ bool ui_gpu_upload_external_pixels(
     if (min_len > pixels_len) return false;
     if (!check_device_ok(g)) return false;
     DXGI_FORMAT fmt = (order == PixelOrder_Bgra8) ? DXGI_FORMAT_B8G8R8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    ID3D12Resource *tex = NULL;
-    if (!upload_rgba_to_tex(g, pixels, w, h, rb, fmt, &tex)) return false;
-    // upload_rgba_to_tex already synchronized the queue before returning.
-    COM_RELEASE(g->externals[slot - 1u].tex);
-    g->externals[slot - 1u] = (TexSlot){ .tex = tex, .w = w, .h = h, .premul = false };
-    write_tex_srv(g->shared->device, tex, fmt, srv_cpu(g, SRV_SLOT_EXTERNALS + (slot - 1u)));
+    if (!upload_and_bind_slot(g, &g->externals[slot - 1u], pixels, w, h, rb, fmt))
+        return false;
+    invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
     return true;
 }
 
 bool ui_gpu_clear_external_texture(UiGpu *g, uint32_t slot) {
     if (!g || slot == 0u || slot > UI_MAX_EXTERNAL) return false;
-    (void)wait_gpu_idle(g);
-    COM_RELEASE(g->externals[slot - 1u].tex);
-    memset(&g->externals[slot - 1u], 0, sizeof(g->externals[slot - 1u]));
+    TexSlot *ts = &g->externals[slot - 1u];
+    bool had = ts->tex != NULL || ts->srv_slot != 0u;
+    release_tex_slot(g, ts);
+    if (had) invalidate_last_frame_for_image(g, UI_IMAGE_EXTERNAL | slot);
     return true;
 }
 
@@ -3840,10 +4538,12 @@ static bool ensure_offscreen_rendered(UiGpu *g, bool *out_gpu_idle) {
         return true;
     }
     if (!g->last_frame.valid) return false;
+    if (!flush_uploads(g)) return false;
     if (!wait_gpu_idle(g)) return false;
+    reap_retired(g);
     *out_gpu_idle = true;
     release_ring_psos(g, 0u);
-    if (!ensure_offscreen_target(g, g->px_w, g->px_h)) return false;
+    if (!ensure_offscreen_target(g, g->px_w, g->px_h, g->last_frame.theme_light)) return false;
 
     ID3D12CommandAllocator *alloc = g->allocs[0];
     if (FAILED(ID3D12CommandAllocator_Reset(alloc)) || FAILED(ID3D12GraphicsCommandList_Reset(g->cmd, alloc, NULL))) {
@@ -3871,6 +4571,8 @@ static bool ensure_offscreen_rendered(UiGpu *g, bool *out_gpu_idle) {
         for (uint32_t i = 0u; i < UI_PSO_COUNT; i++) {
             g->ring_psos[0][i] = psos.owned[i] ? psos.pso[i] : NULL;
         }
+        g->ring_fence[0] = FENCE_PENDING;
+        mark_drawn_tex_fence(g, FENCE_PENDING);
         g->device_lost = true;
         g->target_fresh = false;
         return false;
@@ -3898,6 +4600,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     if (stage_total > (uint64_t)SIZE_MAX) return 0uLL;
 
     if (!check_device_ok(g)) return 0uLL;
+    if (!g->allocs[0] || !g->cmd) return 0uLL;
     bool gpu_idle = false;
     if (!ensure_offscreen_rendered(g, &gpu_idle) || !g->target_tex) {
         if (gpu_idle && !g->device_lost) release_transient_readback(g);
@@ -4005,212 +4708,28 @@ uint64_t ui_gpu_test_read_backbuffer(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
 }
 #endif
 
-static uint32_t crc32_of(uint32_t crc, const uint8_t *p, size_t n) {
-    crc = ~crc;
-    for (size_t i = 0u; i < n; i++) {
-        crc ^= p[i];
-        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
-}
-
-static void put_be32(uint8_t *p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
-
-static bool write_chunk(FILE *fp, const char *type, const uint8_t *data, uint32_t len) {
-    uint8_t head[8];
-    put_be32(head, len);
-    memcpy(head + 4, type, 4u);
-    uint32_t crc = crc32_of(crc32_of(0u, head + 4, 4u), data, len);
-    uint8_t tail[4];
-    put_be32(tail, crc);
-    return fwrite(head, 1u, 8u, fp) == 8u && (len == 0u || fwrite(data, 1u, len, fp) == len) && fwrite(tail, 1u, 4u, fp) == 4u;
-}
-
-typedef struct {
-    uint8_t *out;
-    size_t   cap;
-    size_t   len;
-    uint32_t bits;
-    uint32_t nbits;
-    bool     full;
-} PngBitW;
-
-static void png_bw_put(PngBitW *bw, uint32_t val, uint32_t n) {
-    if (bw->full) return;
-    bw->bits |= val << bw->nbits;
-    bw->nbits += n;
-    while (bw->nbits >= 8u) {
-        if (bw->len >= bw->cap) { bw->full = true; bw->nbits = 0u; bw->bits = 0u; return; }
-        bw->out[bw->len++] = (uint8_t)bw->bits;
-        bw->bits >>= 8u;
-        bw->nbits -= 8u;
-    }
-}
-
-static void png_bw_huff(PngBitW *bw, uint32_t code, uint32_t n) {
-    uint32_t rev = 0u;
-    for (uint32_t i = 0u; i < n; i++) rev = (rev << 1u) | ((code >> i) & 1u);
-    png_bw_put(bw, rev, n);
-}
-
-static void png_bw_sym(PngBitW *bw, uint32_t sym) {
-    if (sym <= 143u)      png_bw_huff(bw, 0x30u + sym, 8u);
-    else if (sym <= 255u) png_bw_huff(bw, 0x190u + (sym - 144u), 9u);
-    else if (sym <= 279u) png_bw_huff(bw, sym - 256u, 7u);
-    else                  png_bw_huff(bw, 0xC0u + (sym - 280u), 8u);
-}
-
-static uint32_t adler32_of(const uint8_t *p, size_t n) {
-    uint32_t a = 1u, b = 0u;
-    size_t i = 0u;
-    while (i < n) {
-        size_t chunk = n - i;
-        if (chunk > 5552u) chunk = 5552u;
-        for (size_t k = 0u; k < chunk; k++) { a += p[i + k]; b += a; }
-        a %= 65521u;
-        b %= 65521u;
-        i += chunk;
-    }
-    return (b << 16u) | a;
-}
-
-// Single-block RFC 1950/1951 fixed-Huffman LZ77 deflate; avoids loading WIC (which keeps DLL/COM
-// handles open across the first call) and preserves zero extra SDK libs. Returns 0 if cap is hit.
-static size_t zlib_deflate_fixed(const uint8_t *src, size_t n, uint8_t *out, size_t cap, uint32_t adler) {
-    static const uint16_t lbase[29] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
-    };
-    static const uint8_t lext[29] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
-    };
-    static const uint16_t dbase[30] = {
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-    };
-    static const uint8_t dext[30] = {
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-    };
-    enum { HASH_BITS = 14, HASH_SIZE = 1 << HASH_BITS, HASH_MASK = HASH_SIZE - 1 };
-    if (cap < 10u) return 0u;
-    uint32_t *ht = calloc((size_t)HASH_SIZE, sizeof(uint32_t));
-    if (!ht) return 0u;
-    out[0] = 0x78u;
-    out[1] = 0x01u;
-    PngBitW bw = { .out = out + 2, .cap = cap - 6u };
-    png_bw_put(&bw, 3u, 3u); // BFINAL=1, BTYPE=01 (fixed Huffman)
-    size_t i = 0u;
-    while (i < n && !bw.full) {
-        size_t best_len = 0u, best_dist = 0u;
-        if (i + 3u <= n) {
-            uint32_t h = ((uint32_t)src[i] << 16u) | ((uint32_t)src[i + 1u] << 8u) | src[i + 2u];
-            h = (h * 0x1E35A7BDu) >> (32u - HASH_BITS);
-            uint32_t prev1 = ht[h & HASH_MASK];
-            ht[h & HASH_MASK] = (uint32_t)(i + 1u); // 1-based so 0 marks empty; n <= 0x7FFFFFFF
-            if (prev1 > 0u) {
-                size_t p = (size_t)(prev1 - 1u);
-                size_t dist = i - p;
-                if (dist >= 1u && dist <= 32768u &&
-                    src[p] == src[i] && src[p + 1u] == src[i + 1u] && src[p + 2u] == src[i + 2u]) {
-                    size_t lim = n - i;
-                    if (lim > 258u) lim = 258u;
-                    size_t ml = 3u;
-                    while (ml < lim && src[p + ml] == src[i + ml]) ml++;
-                    best_len = ml;
-                    best_dist = dist;
-                }
-            }
-        }
-        if (best_len >= 3u) {
-            uint32_t li = 0u;
-            while (li < 28u && best_len >= (size_t)lbase[li + 1u]) li++;
-            png_bw_sym(&bw, 257u + li);
-            if (lext[li]) png_bw_put(&bw, (uint32_t)(best_len - lbase[li]), lext[li]);
-            uint32_t di = 0u;
-            while (di < 29u && best_dist >= (size_t)dbase[di + 1u]) di++;
-            png_bw_huff(&bw, di, 5u);
-            if (dext[di]) png_bw_put(&bw, (uint32_t)(best_dist - dbase[di]), dext[di]);
-            i += best_len;
-        } else {
-            png_bw_sym(&bw, src[i++]);
-        }
-    }
-    free(ht);
-    png_bw_sym(&bw, 256u);
-    if (bw.nbits > 0u) png_bw_put(&bw, 0u, 8u - bw.nbits);
-    if (bw.full) return 0u;
-    size_t total = 2u + bw.len;
-    put_be32(out + total, adler);
-    return total + 4u;
-}
-
 static bool write_png_rgba(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
-    if (!path || !rgba || w == 0u || h == 0u || (size_t)w > (SIZE_MAX - 1u) / 4u) return false;
+    if (!path || !rgba || w == 0u || h == 0u) return false;
     int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
     if (wlen <= 0) return false;
-    size_t bpr = (size_t)w * 4u;
-    size_t row = bpr + 1u;
-    if ((size_t)h > SIZE_MAX / row) return false;
-    size_t raw_len = row * (size_t)h;
-    if (raw_len > 0x7FFFFFFFu) return false;
-    size_t blocks = (raw_len + 65534u) / 65535u;
-    size_t z_cap = 2u + raw_len + blocks * 5u + 4u;
-    if (z_cap > 0x7FFFFFFFu) return false;
-    uint8_t *raw = malloc(raw_len);
-    uint8_t *z = malloc(z_cap);
     wchar_t *wpath = malloc((size_t)wlen * sizeof(wchar_t));
-    if (!raw || !z || !wpath) { free(raw); free(z); free(wpath); return false; }
+    if (!wpath) return false;
     if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, wlen) <= 0) {
-        free(raw); free(z); free(wpath);
+        free(wpath);
         return false;
     }
-    // PNG Sub filter (1): turns flat UI fills and horizontal gradients into zero runs.
-    for (uint32_t y = 0u; y < h; y++) {
-        uint8_t *dst = raw + (size_t)y * row;
-        const uint8_t *src = rgba + (size_t)y * bpr;
-        dst[0] = 1u;
-        for (size_t x = 0u; x < bpr; x++) dst[1u + x] = (uint8_t)(src[x] - (x >= 4u ? src[x - 4u] : 0u));
+    uint8_t *z = NULL;
+    uint32_t z_len = 0u;
+    if (!ui_png_encode_zlib(rgba, w, h, &z, &z_len)) {
+        free(wpath);
+        return false;
     }
-    uint32_t adler = adler32_of(raw, raw_len);
-    size_t o = zlib_deflate_fixed(raw, raw_len, z, z_cap, adler);
-    if (o == 0u) {
-        z[0] = 0x78u;
-        z[1] = 0x01u;
-        o = 2u;
-        size_t left = raw_len, pos = 0u;
-        while (left > 0u) {
-            uint16_t n = (uint16_t)(left > 65535u ? 65535u : left);
-            z[o++] = left <= 65535u ? 1u : 0u;
-            uint16_t nn = (uint16_t)~n;
-            z[o++] = (uint8_t)n; z[o++] = (uint8_t)(n >> 8u);
-            z[o++] = (uint8_t)nn; z[o++] = (uint8_t)(nn >> 8u);
-            memcpy(z + o, raw + pos, n);
-            o += n;
-            pos += n;
-            left -= n;
-        }
-        put_be32(z + o, adler);
-        o += 4u;
-    }
-    free(raw);
     FILE *fp = NULL;
     (void)_wfopen_s(&fp, wpath, L"wb");
     free(wpath);
     bool ok = fp != NULL;
     if (ok) {
-        static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
-        uint8_t ihdr[13];
-        put_be32(ihdr, w);
-        put_be32(ihdr + 4, h);
-        ihdr[8] = 8u; ihdr[9] = 6u; ihdr[10] = 0u; ihdr[11] = 0u; ihdr[12] = 0u;
-        static const uint8_t srgb_intent[1] = { 0u };
-        ok = fwrite(sig, 1u, 8u, fp) == 8u && write_chunk(fp, "IHDR", ihdr, 13u) &&
-             write_chunk(fp, "sRGB", srgb_intent, 1u) &&
-             write_chunk(fp, "IDAT", z, (uint32_t)o) && write_chunk(fp, "IEND", NULL, 0u);
+        ok = ui_png_write_stream(fp, w, h, z, z_len);
         ok = fclose(fp) == 0 && ok;
     }
     free(z);

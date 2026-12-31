@@ -1,6 +1,6 @@
 # decimal
 
-Exact base-10 money-grade 96-bit `Decimal` arithmetic with explicit scale, rounding modes, overflow policies, and buffer-backed zero-allocation text, binary, and JSON codecs (`to_str` and `encode_json_number` return owned `str`). `caps: []`; no FFI, no `unsafe`.
+Exact base-10 money-grade 96-bit `Decimal` arithmetic with explicit scale, rounding modes, overflow policies, and buffer-backed zero-allocation text, binary, and JSON codecs (`to_str` returns owned `str`). `caps: []`; no FFI, no `unsafe`.
 
 ```sh
 blood test pkg/decimal/
@@ -24,21 +24,20 @@ Rounding (`decimal.Rounding`): `HalfEven` (banker's), `HalfAwayFromZero`, `HalfT
 Constructors/conversions: `from_i64`, `from_u64`, `from_i64_scale`, `from_u64_scale`, `from_parts`, `from_parts_u32`, `from_u128_scale`, `from_f64`, `to_parts`, `to_i64_trunc`, `to_u64_trunc`, `to_f64`.
 
 Arithmetic:
-- `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`: checked ops; intermediate scale/precision reduction uses `HalfEven`; `checked_rem` is exact at `max(a.scale(), b.scale())` and never overflows.
-- `add_with`, `sub_with`, `mul_with`, `div_with`: explicit `Rounding`.
+- `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `checked_rem`: checked ops; the first four take an optional `rounding: Rounding = .HalfEven` for intermediate scale/precision reduction; `checked_rem` is exact at `max(a.scale(), b.scale())` and never overflows.
 - `mul_rounded(a, b, scale, rounding)` and `div_rounded(a, b, scale, rounding)`: single-rounding exact 192-/283-bit product or quotient directly to `scale`, eliminating double rounding.
 - `div_exact`: fails `Inexact` if the exact quotient does not terminate within 96 bits and `scale <= 28`.
 - `saturating_add`, `saturating_sub`, `saturating_mul`: clamp to `Decimal.MIN`/`Decimal.MAX`.
 - `neg`, `abs`: infallible sign-magnitude ops.
 
-Scale/rounding: `round`, `round_dp`, `round_dp_with`, `trunc`, `trunc_dp`, `floor`, `ceil`, `fract`, `rescale`, `rescale_exact` (fails `Inexact` if any non-zero digit would be lost), `quantize`, `normalize`, `is_integer`.
+Scale/rounding: `round`, `round_dp` (optional `rounding: Rounding = .HalfEven`), `trunc`, `trunc_dp`, `floor`, `ceil`, `fract`, `rescale`, `rescale_exact` (fails `Inexact` if any non-zero digit would be lost), `quantize`, `normalize`, `is_integer`.
 
 Money helpers: `Decimal.sum(xs: [Decimal])` (fast homogeneous-scale accumulator); `Decimal.allocate(amount, weights, scale)` (largest-remainder penny-exact allocation whose shares sum exactly to `amount`).
 
 Codecs:
-- Text: `parse`, `parse_bytes`, `parse_with`, `parse_bytes_with`, `parse_exact`, `parse_bytes_exact` accept plain decimal and scientific `e`/`E` notation. `format_into`, `format_fixed_into`, `format_scientific_into`, `to_str` (inline SSO for lengths `<= 23`).
+- Text: `parse` (optional `rounding: Rounding = .HalfEven`) and `parse_exact` accept `str` or ASCII `[u8]` in plain decimal and scientific `e`/`E` notation. `format_into`, `format_fixed_into`, `format_scientific_into`, `to_str` (inline SSO for lengths `<= 23`).
 - 16-byte binary wire: `to_le_bytes`, `from_le_bytes`, `write_le_into`, `from_le_slice_exact`; big-endian `to_be_bytes`, `from_be_bytes`, `write_be_into`, `from_be_slice_exact`. Strict reserved-bit and `scale <= 28` validation. Little-endian layout is `[flags_le(4), lo_le(8), hi_le(4)]`, where `flags = (neg << 31) | (scale << 16)` holds the scale in bits `16..23` (matching `rust_decimal::Decimal::serialize()`; note `.NET Decimal.GetBits` orders `[lo, mid, hi, flags]`, so reorder words when interchanging with .NET).
-- JSON (`impl std.Json for Decimal`): encodes as a quoted decimal string (`"123.45"`) to preserve precision and scale; decodes quoted strings and unquoted RFC 8259 numbers from raw bytes without `f64` loss; `absent()` fails `std.json.Bad { found: .Missing }`. `to_json_number` / `encode_json_number` emit unquoted JSON numbers.
+- JSON (`impl std.Json for Decimal`): encodes as a quoted decimal string (`"123.45"`) to preserve precision and scale; decodes quoted strings and unquoted RFC 8259 numbers from raw bytes without `f64` loss; `absent()` fails `std.json.Bad { found: .Missing }`. `to_json_number` writes an unquoted RFC 8259 JSON number into a buffer, and `to_str()` emits the same unquoted RFC 8259 JSON number text as an owned `str`.
 
 ## Example
 

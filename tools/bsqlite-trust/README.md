@@ -213,6 +213,25 @@ Options: `--suite dst2|dst3|all`, `--epochs N`, `--steps N`, `--seed U64`,
 `--selftest-drop-sync` is set. `fault_eio`, `fault_enospc`, and `fault_eintr`
 are tracked separately (alongside `fault_eio_or_enospc`).
 
+## Interop, crash, and ACID oracle
+
+`tools/bsqlite-trust/oracle/` holds the standalone SQLite interop and crash
+oracle (`acid.sh`, driving the pure-Blood `bsqlite.acid` package in
+`oracle/acid/` inside a disposable workspace like `dst_pkg` and `fuzz_pkg`),
+plus the query lists (`queries.txt`, `wal_queries.txt`) and `sqlite.pin`.
+The WAL/query oracle (`gen-oracle`, `oracle [--wal]`), pinned SQLite fetcher
+(`fetch-oracle`), and Linux sync-count check (`sync`) live in
+`blood-dev bsqlite-trust` (see [oracle/bench_acid_README.md](oracle/bench_acid_README.md)).
+`acid.sh`, `fetch-oracle`, and `sync` read the pinned SQLite
+release (version, amalgamation name, SHA-256,
+`sqlite3.c` SHA3-256, and source ID) from `oracle/sqlite.pin`;
+`gen-oracle` and `oracle` invoke `sqlite3` from `PATH`.
+
+```sh
+sh tools/bsqlite-trust/oracle/acid.sh --build-only
+sh tools/bsqlite-trust/oracle/acid.sh BSQLITE SQLITE3
+```
+
 ## Runner (`nightly.sh`) and CI
 
 `tools/bsqlite-trust/nightly.sh` is a POSIX `sh` entry point that runs the trust

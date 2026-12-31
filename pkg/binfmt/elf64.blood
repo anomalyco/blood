@@ -1,7 +1,7 @@
 /// The ELF64 little-endian reader behind the release gates: headers (including the extended
 /// `e_shnum == 0` / `SHN_XINDEX` forms), program headers, section names, `PT_INTERP`, the dynamic
 /// table (`DT_NEEDED`, `DT_SONAME`, `DT_RELR`/`DT_RELRSZ`), `.gnu.version_r` GLIBC symbol versions,
-/// `.note.gnu.property` `GNU_PROPERTY_X86_ISA_1_NEEDED`, and the
+/// `DT_GNU_HASH` dynamic exports, `.note.gnu.property` `GNU_PROPERTY_X86_ISA_1_NEEDED`, and the
 /// `ar` / thin-`ar` archive header walker. Every read is bounded; a malformed image answers `None`.
 namespace binfmt
 
@@ -51,12 +51,28 @@ priv const MAX_ELF_NEEDED: u64 = 4_096
 priv const MAX_VERNAUX_TOTAL: u64 = 16_384
 priv const MAX_ELF_NAME_BYTES: u64 = 4_096
 priv const MAX_ELF_STRING_BYTES: u64 = 4_194_304
-priv const AR_MAX_NAME_BYTES: u64 = 4_096
-priv const AR_MAX_TOTAL_NAME_BYTES: u64 = 4_194_304
+/// Byte length of the `!<arch>\n` and `!<thin>\n` archive magic headers.
+pub const AR_MAGIC_BYTES: u64 = 8
+/// Byte length of one fixed-width `ar` member header.
+pub const AR_HEADER_BYTES: u64 = 60
+/// Maximum decoded byte length of one `ar` member name accepted by [[parse_ar]].
+pub const AR_MAX_NAME_BYTES: u64 = 4_096
+/// Maximum combined decoded byte length of all member names in one `ar` archive.
+pub const AR_MAX_TOTAL_NAME_BYTES: u64 = 4_194_304
+/// Maximum number of member headers accepted in one `ar` archive.
+pub const AR_MAX_MEMBERS: u64 = 100_000
 /// `DT_RELRSZ`: the size in bytes of the `DT_RELR` table.
 pub const DT_RELRSZ: i64 = 35
 /// `DT_RELR`: the packed relative relocation table's virtual address.
 pub const DT_RELR: i64 = 36
+priv const DT_SYMTAB: i64 = 6
+priv const DT_SYMENT: i64 = 11
+priv const DT_GNU_HASH: i64 = 0x6FFF_FEF5
+priv const DT_VERSYM: i64 = 0x6FFF_FFF0
+priv const ELF64_SYM_BYTES: u64 = 24
+priv const MAX_ELF_DYN_BYTES: u64 = 65_536
+priv const MAX_ELF_GNU_CHAIN: u64 = 4_096
+priv const ELF_VERSYM_HIDDEN: u16 = 0x8000
 
 /// `SHT_NOTE`: an ELF note section.
 pub const SHT_NOTE: u32 = 7
@@ -157,6 +173,31 @@ pub struct GlibcNeeds {
 pub struct X86IsaNote {
     pub present: bool
     pub needed: u32
+}
+
+/// How a 60-byte `ar` member header encodes its member name.
+@derive(Copy, Eq, Show)
+pub enum ArName {
+    /// `/` 32-bit symbol table.
+    SymbolTable
+    /// `/SYM64/` 64-bit symbol table.
+    SymbolTable64
+    /// GNU `//` extended-name string table.
+    StringTable
+    /// GNU `/<offset>` byte offset into the preceding `//` string table.
+    GnuLong { offset: u64 }
+    /// BSD `#1/<len>` inline name stored before the payload (`len <= size` and `len <= AR_MAX_NAME_BYTES`).
+    BsdInline { len: u64 }
+    /// Short inline name at `header[start..end]` (`0 <= start <= end <= 16`), with surrounding
+    /// spaces/NULs trimmed and one trailing `/` stripped when the trimmed field is longer than 1 byte.
+    Short { start: u8, end: u8 }
+}
+
+/// One decoded 60-byte `ar` member header (pure, zero-allocation).
+@derive(Copy, Eq, Show)
+pub struct ArHeader {
+    pub name: ArName
+    pub size: u64
 }
 
 /// One member of an `ar` archive.
@@ -482,10 +523,29 @@ priv fn elf64_vaddr_range_offset(bytes: [u8], file: Elf64File, vaddr: u64, size:
     elf64_vaddr_range_offset_mem(bytes, file, vaddr, size, size)
 }
 
-/// The dynamic linking facts: `DT_NEEDED` names, `DT_SONAME`, and the `DT_RELR` presence gate, or
-/// `None` when a `PT_LOAD` or the single `PT_DYNAMIC` table fails validation, lacks `DT_NULL`,
-/// repeats `DT_STRTAB`/`DT_STRSZ`/`DT_SONAME`, or any name cannot be resolved.
-pub fn dynamic_info(bytes: [u8], file: Elf64File) -> Option<DynamicInfo> {
+priv struct Elf64DynTags {
+    priv strtab_vaddr: Option<u64> = .None
+    priv strtab_sz: Option<u64> = .None
+    priv soname_off: Option<u64> = .None
+    priv needed_offsets: Vec<u64> = []
+    priv has_relr: bool = false
+    priv relr_size: u64 = 0
+    priv symtab_vaddr: Option<u64> = .None
+    priv syment: Option<u64> = .None
+    priv gnu_hash_vaddr: Option<u64> = .None
+    priv versym_vaddr: Option<u64> = .None
+    priv dup_sym_tag: bool = false
+}
+
+priv fn elf64_set_sym_tag(mut slot: Option<u64>, val: u64, mut dup: bool) {
+    if slot is .Some { dup = true }
+    slot = .Some(val)
+}
+
+/// Shared `PT_LOAD` and single-`PT_DYNAMIC` validator and tag decoder for [[dynamic_info]] and
+/// [[exports_dynamic_symbols]]. Duplicate symbol-table tags set `dup_sym_tag` so `dynamic_info`
+/// keeps its existing contract while export lookup fails closed.
+priv fn elf64_dynamic_tags(bytes: [u8], file: Elf64File, max_bytes: u64) -> Option<Elf64DynTags> {
     if !elf64_load_segments_ok(bytes.len, file) { return .None }
     let dyn_ph: Option<Phdr> = .None
     let dyn_count: u64 = 0u64
@@ -497,7 +557,7 @@ pub fn dynamic_info(bytes: [u8], file: Elf64File) -> Option<DynamicInfo> {
     }
     if dyn_count != 1u64 { return .None }
     let ph: Phdr = dyn_ph?
-    if ph.p_filesz == 0u64 || ph.p_filesz % 16u64 != 0u64 || ph.p_memsz < ph.p_filesz { return .None }
+    if ph.p_filesz == 0u64 || ph.p_filesz > max_bytes || ph.p_filesz % 16u64 != 0u64 || ph.p_memsz < ph.p_filesz { return .None }
     if ph.p_offset > bytes.len || ph.p_filesz > bytes.len - ph.p_offset { return .None }
     if ph.p_memsz > std.u64.MAX - ph.p_vaddr { return .None }
     if elf64_vaddr_range_offset_mem(bytes, file, ph.p_vaddr, ph.p_filesz, ph.p_memsz) != .Some(ph.p_offset) { return .None }
@@ -508,6 +568,8 @@ pub fn dynamic_info(bytes: [u8], file: Elf64File) -> Option<DynamicInfo> {
     let needed_offsets: Vec<u64> = []
     let has_relr: bool = false
     let relr_size: u64 = 0
+    let (symtab_vaddr, syment, gnu_hash_vaddr, versym_vaddr): (Option<u64>, Option<u64>, Option<u64>, Option<u64>) = (.None, .None, .None, .None)
+    let dup_sym_tag: bool = false
     let saw_null: bool = false
     let i: u64 = 0u64
     while i + 16u64 <= table.len {
@@ -530,10 +592,26 @@ pub fn dynamic_info(bytes: [u8], file: Elf64File) -> Option<DynamicInfo> {
             has_relr = true
         } else if tag == DT_RELRSZ {
             relr_size = val
+        } else if tag == DT_SYMTAB {
+            elf64_set_sym_tag(mut symtab_vaddr, val, mut dup_sym_tag)
+        } else if tag == DT_SYMENT {
+            elf64_set_sym_tag(mut syment, val, mut dup_sym_tag)
+        } else if tag == DT_GNU_HASH {
+            elf64_set_sym_tag(mut gnu_hash_vaddr, val, mut dup_sym_tag)
+        } else if tag == DT_VERSYM {
+            elf64_set_sym_tag(mut versym_vaddr, val, mut dup_sym_tag)
         }
         i += 16u64
     }
     if !saw_null { return .None }
+    .Some(Elf64DynTags { strtab_vaddr, strtab_sz, soname_off, needed_offsets, has_relr, relr_size, symtab_vaddr, syment, gnu_hash_vaddr, versym_vaddr, dup_sym_tag })
+}
+
+/// The dynamic linking facts: `DT_NEEDED` names, `DT_SONAME`, and the `DT_RELR` presence gate, or
+/// `None` when a `PT_LOAD` or the single `PT_DYNAMIC` table fails validation, lacks `DT_NULL`,
+/// repeats `DT_STRTAB`/`DT_STRSZ`/`DT_SONAME`, or any name cannot be resolved.
+pub fn dynamic_info(bytes: [u8], file: Elf64File) -> Option<DynamicInfo> {
+    let Elf64DynTags { strtab_vaddr, strtab_sz, soname_off, needed_offsets, has_relr, relr_size, .. } = elf64_dynamic_tags(bytes, file, std.u64.MAX)?
     if soname_off is .None && needed_offsets.len() == 0 {
         return .Some(DynamicInfo { needed: [], soname: .None, has_relr: has_relr, relr_size: relr_size })
     }
@@ -560,6 +638,76 @@ pub fn dynamic_info(bytes: [u8], file: Elf64File) -> Option<DynamicInfo> {
         needed.push(s)
     }
     .Some(DynamicInfo { needed: needed, soname: soname, has_relr: has_relr, relr_size: relr_size })
+}
+
+priv fn elf64_gnu_sym_matches(
+    bytes: [u8], file: Elf64File, symtab_va: u64, versym_va: Option<u64>,
+    strtab_off: u64, strtab_limit: u64, idx: u64, name: str,
+) -> Option<bool> {
+    let sym_off = elf64_vaddr_range_offset(bytes, file, symtab_va, (idx + 1u64) * ELF64_SYM_BYTES)? + idx * ELF64_SYM_BYTES
+    let bind = bytes[sym_off + 4u64] >> 4u8
+    let vis = bytes[sym_off + 5u64] & 3u8
+    if (bind != 1u8 && bind != 2u8) || (vis != 0u8 && vis != 3u8) || u16_le(bytes, sym_off + 6u64)? == 0u16 {
+        return .Some(false)
+    }
+    if versym_va is .Some(vva) {
+        let ver_off = elf64_vaddr_range_offset(bytes, file, vva, (idx + 1u64) * 2u64)? + idx * 2u64
+        let ver = u16_le(bytes, ver_off)?
+        if ver == 0u16 || (ver & ELF_VERSYM_HIDDEN) != 0u16 { return .Some(false) }
+    }
+    let got = elf64_cstr_checked(bytes, strtab_off, strtab_limit, u32_le(bytes, sym_off)?.to_u64())?
+    .Some(got == name)
+}
+
+/// Whether `file`'s `DT_GNU_HASH` table directly exports every name in `names` as a defined,
+/// default-version, `GLOBAL`/`WEAK`, `DEFAULT`/`PROTECTED` symbol (only `DT_GNU_HASH` is read;
+/// `DT_HASH`-only images answer `.None`). Shares `PT_LOAD`/`PT_DYNAMIC` validation with
+/// [[dynamic_info]] and answers `.None` when required headers, tags, or a probed chain, symbol,
+/// version, or string entry are absent, duplicated, malformed, or over bounds (`PT_DYNAMIC` >
+/// 64 KiB, chain > 4,096). Validates the table before returning `.Some(true)` on empty `names`,
+/// and returns `.Some(false)` on the first missing or non-exported name.
+pub fn exports_dynamic_symbols(bytes: [u8], file: Elf64File, names: [str]) -> Option<bool> {
+    let tags = elf64_dynamic_tags(bytes, file, MAX_ELF_DYN_BYTES)?
+    if tags.dup_sym_tag || tags.syment != .Some(ELF64_SYM_BYTES) { return .None }
+    let (symtab_va, gnu_va, str_sz) = (tags.symtab_vaddr?, tags.gnu_hash_vaddr?, tags.strtab_sz?)
+    let strtab_off = elf64_vaddr_range_offset(bytes, file, tags.strtab_vaddr?, str_sz)?
+    let _ = elf64_vaddr_range_offset(bytes, file, symtab_va, ELF64_SYM_BYTES)?
+    if tags.versym_vaddr is .Some(vva) { let _ = elf64_vaddr_range_offset(bytes, file, vva, 2u64)? }
+    let gh_off = elf64_vaddr_range_offset(bytes, file, gnu_va, 16u64)?
+    let nbuckets = u32_le(bytes, gh_off)?.to_u64()
+    let symoffset = u32_le(bytes, gh_off + 4u64)?.to_u64()
+    let bloom_size = u32_le(bytes, gh_off + 8u64)?.to_u64()
+    let bloom_shift = u32_le(bytes, gh_off + 12u64)?
+    if nbuckets == 0u64 || bloom_size == 0u64 || (bloom_size & (bloom_size - 1u64)) != 0u64 || bloom_shift >= 32u32 { return .None }
+    let buckets_rel = 16u64 + bloom_size * 8u64
+    let chains_rel = buckets_rel + nbuckets * 4u64
+    if elf64_vaddr_range_offset(bytes, file, gnu_va, chains_rel)? != gh_off { return .None }
+    for name in names {
+        let h64: u64 = 5381u64
+        for i in 0u64..name.len() { h64 = (h64 * 33u64 + name.byte(i).to_u64()) & 0xFFFF_FFFFu64 }
+        let h = h64.to_u32()
+        let word = u64_le(bytes, gh_off + 16u64 + ((h64 >> 6u64) & (bloom_size - 1u64)) * 8u64)?
+        let mask = (1u64 << (h64 & 63u64)) | (1u64 << ((h >> bloom_shift).to_u64() & 63u64))
+        if (word & mask) != mask { return .Some(false) }
+        let idx = u32_le(bytes, gh_off + buckets_rel + (h64 % nbuckets) * 4u64)?.to_u64()
+        if idx == 0u64 { return .Some(false) }
+        if idx < symoffset { return .None }
+        let (found, ended, steps) = (false, false, 0u64)
+        while steps < MAX_ELF_GNU_CHAIN {
+            let delta = idx - symoffset
+            if elf64_vaddr_range_offset(bytes, file, gnu_va, chains_rel + (delta + 1u64) * 4u64)? != gh_off { return .None }
+            let ch = u32_le(bytes, gh_off + chains_rel + delta * 4u64)?
+            if (ch | 1u32) == (h | 1u32) && elf64_gnu_sym_matches(bytes, file, symtab_va, tags.versym_vaddr, strtab_off, strtab_off + str_sz, idx, name)? {
+                found = true
+                break
+            }
+            if (ch & 1u32) != 0u32 { ended = true; break }
+            idx += 1u64
+            steps += 1u64
+        }
+        if !found { return if ended { .Some(false) } else { .None } }
+    }
+    .Some(true)
 }
 
 /// Strips a leading `GLIBC_` from `name`.
@@ -690,7 +838,7 @@ pub fn find_section_by_type(file: Elf64File, sh_type: u32) -> Option<u64> {
 /// kind; `None` means a note segment, section, header or property entry is out of bounds,
 /// truncated, overflowing or exceeds the note scan bound.
 pub fn x86_isa_needed(bytes: [u8], file: Elf64File) -> Option<X86IsaNote> {
-    let note_budget: u64 = 1024u64
+    let note_budget: u64 = MAX_ELF_NOTES
     let prop_budget: u64 = 1024u64
     let present: bool = false
     let needed: u32 = 0u32
@@ -738,8 +886,61 @@ pub fn scan_property_notes(notes: [u8]) -> Option<X86IsaNote> {
     }
 }
 
+priv const MAX_ELF_NOTES: u64 = 1_024
+
+/// One decoded ELF note header and its byte ranges inside the scanned note slice.
+@derive(Copy)
+priv struct ElfNote {
+    priv at: u64
+    priv name_off: u64
+    priv name_len: u64
+    priv desc_off: u64
+    priv desc_len: u64
+    priv kind: u32
+}
+
+@derive(Copy)
+priv enum ElfNoteStep {
+    Note { note: ElfNote }
+    Done
+    BudgetExhausted
+    Malformed { at: u64 }
+}
+
+priv fn elf_note_is_gnu(notes: [u8], note: ElfNote) -> bool {
+    note.name_len == 4u64 && std.bytes.eq(notes[note.name_off..note.name_off + 4u64], b"GNU\x00")
+}
+
+/// Advances `at` across one 4- or 8-byte-aligned ELF note record in `notes`, decrementing `budget`.
+/// Requires aligned name padding inside `notes` and rejects partial trailing descriptor padding;
+/// descriptor policy and budget-exhaustion error mapping stay with the caller.
+priv fn next_elf_note(notes: [u8], mut at: u64, use_align8: bool, mut budget: u64) -> ElfNoteStep {
+    if at >= notes.len() { return .Done }
+    if budget == 0u64 { return .BudgetExhausted }
+    budget -= 1u64
+    let start: u64 = at
+    if notes.len() - start < 12u64 { return .Malformed { at: start } }
+    let namesz: u64 = std.bytes.load_u32_le(notes, start).to_u64()
+    let descsz: u64 = std.bytes.load_u32_le(notes, start + 4u64).to_u64()
+    let kind: u32 = std.bytes.load_u32_le(notes, start + 8u64)
+    let name_off: u64 = start + 12u64
+    if namesz > notes.len() - name_off { return .Malformed { at: start } }
+    let desc_off: u64 = if use_align8 { align8(name_off + namesz) } else { align4(name_off + namesz) }
+    if desc_off > notes.len() || descsz > notes.len() - desc_off { return .Malformed { at: start } }
+    let desc_end: u64 = desc_off + descsz
+    let next: u64 = if desc_end == notes.len() {
+        desc_end
+    } else {
+        let aligned: u64 = if use_align8 { align8(desc_end) } else { align4(desc_end) }
+        if aligned > notes.len() { return .Malformed { at: start } }
+        aligned
+    }
+    at = next
+    .Note { note: ElfNote { at: start, name_off, name_len: namesz, desc_off, desc_len: descsz, kind } }
+}
+
 priv fn scan_property_notes_checked(notes: [u8], use_align8: bool) -> NoteScan {
-    let note_budget: u64 = 1024u64
+    let note_budget: u64 = MAX_ELF_NOTES
     let prop_budget: u64 = 1024u64
     scan_property_notes_budgeted(notes, use_align8, mut note_budget, mut prop_budget)
 }
@@ -748,29 +949,21 @@ priv fn scan_property_notes_budgeted(notes: [u8], use_align8: bool, mut note_bud
     let present: bool = false
     let needed: u32 = 0u32
     let at: u64 = 0
-    while at < notes.len {
-        if note_budget == 0u64 { return .Malformed }
-        note_budget -= 1u64
-        if notes.len - at < 12 { return .Malformed }
-        let .Some(namesz_u32) = u32_le(notes, at) else { return .Malformed }
-        let .Some(descsz_u32) = u32_le(notes, at + 4) else { return .Malformed }
-        let .Some(kind) = u32_le(notes, at + 8) else { return .Malformed }
-        let namesz: u64 = namesz_u32.to_u64()
-        let descsz: u64 = descsz_u32.to_u64()
-        let name_off: u64 = at + 12
-        if namesz > notes.len - name_off { return .Malformed }
-        let name: [u8] = notes[name_off..name_off + namesz]
-        let desc_off: u64 = if use_align8 { align8(name_off + namesz) } else { align4(name_off + namesz) }
-        if desc_off > notes.len || descsz > notes.len - desc_off { return .Malformed }
-        let desc: [u8] = notes[desc_off..desc_off + descsz]
-        if kind == NT_GNU_PROPERTY_TYPE_0 && name.len == 4 && name[0] == 'G' && name[1] == 'N' && name[2] == 'U' && name[3] == 0u8 {
-            match scan_properties_budgeted(desc, mut prop_budget) {
-                .Found { note } => { present = true; needed = needed | note.needed },
-                .Malformed => return .Malformed,
-                .Absent => (),
-            }
+    loop {
+        match next_elf_note(notes, mut at, use_align8, mut note_budget) {
+            .Done => break,
+            .BudgetExhausted | .Malformed => return .Malformed,
+            .Note { note } => {
+                if note.kind == NT_GNU_PROPERTY_TYPE_0 && elf_note_is_gnu(notes, note) {
+                    let desc: [u8] = notes[note.desc_off..note.desc_off + note.desc_len]
+                    match scan_properties_budgeted(desc, mut prop_budget) {
+                        .Found { note: isa } => { present = true; needed = needed | isa.needed },
+                        .Malformed => return .Malformed,
+                        .Absent => (),
+                    }
+                }
+            },
         }
-        at = if use_align8 { align8(desc_off + descsz) } else { align4(desc_off + descsz) }
     }
     if present { .Found { note: X86IsaNote { present: true, needed } } } else { .Absent }
 }
@@ -829,17 +1022,63 @@ pub fn align8(v: u64) -> u64 {
     if v > std.u64.MAX - 7u64 { std.u64.MAX } else { (v + 7u64) & 0xFFFF_FFFF_FFFF_FFF8u64 }
 }
 
+/// Parses one 60-byte `ar` member header, returning `None` when `header.len != AR_HEADER_BYTES`,
+/// the trailing `` `\n `` marker is missing, the decimal size field is invalid, or the name field
+/// is malformed (including BSD `#1/<len>` with `len > size` or `len > AR_MAX_NAME_BYTES`).
+pub fn parse_ar_header(header: [u8]) -> Option<ArHeader> {
+    if header.len != AR_HEADER_BYTES { return .None }
+    if header[58] != 96u8 || header[59] != 10u8 { return .None }
+    let size: u64 = parse_decimal(header[48u64..58u64])?
+    let t0: u64 = 0u64
+    let t1: u64 = 16u64
+    while t0 < t1 && (header[t0] == 32u8 || header[t0] == 0u8) { t0 += 1u64 }
+    while t1 > t0 && (header[t1 - 1u64] == 32u8 || header[t1 - 1u64] == 0u8) { t1 -= 1u64 }
+    let tlen: u64 = t1 - t0
+    let first_slash: bool = tlen > 0u64 && header[t0] == 47u8
+    let name: ArName = if first_slash && tlen == 2u64 && header[t0 + 1u64] == 47u8 {
+        .StringTable
+    } else if first_slash && tlen == 1u64 {
+        .SymbolTable
+    } else if first_slash && tlen == 7u64 && std.bytes.eq(header[t0..t1], "/SYM64/") {
+        .SymbolTable64
+    } else if first_slash {
+        .GnuLong { offset: parse_decimal_bytes(header, t0 + 1u64, t1)? }
+    } else if tlen >= 3u64 && header[t0] == 35u8 && header[t0 + 1u64] == 49u8 && header[t0 + 2u64] == 47u8 {
+        let len: u64 = parse_decimal_bytes(header, t0 + 3u64, t1)?
+        if len > size || len > AR_MAX_NAME_BYTES { return .None }
+        .BsdInline { len }
+    } else {
+        let ne: u64 = if tlen > 1u64 && header[t1 - 1u64] == 47u8 { t1 - 1u64 } else { t1 }
+        .Short { start: t0.to_u8(), end: ne.to_u8() }
+    }
+    .Some(ArHeader { name, size })
+}
+
+/// Trimmed raw byte length of a GNU `//` long name starting at `raw[0]`, scanning at most
+/// `AR_MAX_NAME_BYTES + 2` bytes up to `\n` or NUL and stripping one trailing `/` when longer than
+/// 1 byte. Returns `None` when the trimmed raw slice exceeds `AR_MAX_NAME_BYTES`. Callers must pass
+/// at least `min(remaining, AR_MAX_NAME_BYTES + 2)` bytes from the string table so a truncated
+/// prefix is not mistaken for an EOF-terminated name (4096 bytes plus `/\n` returns `Some(4096)`,
+/// while 4097 bytes plus `/` returns `None`).
+pub fn ar_gnu_name_len(raw: [u8]) -> Option<u64> {
+    let scan_end: u64 = std.num.min<u64>(raw.len, AR_MAX_NAME_BYTES + 2u64)
+    let end: u64 = std.bytes.find_byte2(raw, 0u64, scan_end, 10u8, 0u8)
+    if end > 1u64 && raw[end - 1u64] == 47u8 { end -= 1u64 }
+    if end > AR_MAX_NAME_BYTES { return .None }
+    .Some(end)
+}
+
 /// Parses an `ar` or thin-`ar` archive, resolving GNU `//` long names, `/N` offsets, BSD `#1/N`
 /// inline names, and the `/` symbol table.
 pub fn parse_ar(bytes: [u8]) -> Option<ArArchive> {
-    if bytes.len < 8u64 { return .None }
+    if bytes.len < AR_MAGIC_BYTES { return .None }
     let magic: u64 = std.bytes.load_u64_le(bytes, 0u64)
     let thin: bool = magic == 0x0A3E_6E69_6874_3C21u64
     if !thin && magic != 0x0A3E_6863_7261_3C21u64 { return .None }
     let init_cap: u64 = if bytes.len >= 4096u64 { std.num.min<u64>(bytes.len / 4096u64, 4096u64) } else { 0u64 }
     let members: Vec<ArMember> = Vec.with_capacity<ArMember>(init_cap)
     let sv: [u8] = bytes[0u64..0u64]
-    let at: u64 = 8u64
+    let at: u64 = AR_MAGIC_BYTES
     let guard: u64 = 0u64
     let total_name_bytes: u64 = 0u64
     while at < bytes.len {
@@ -848,54 +1087,44 @@ pub fn parse_ar(bytes: [u8]) -> Option<ArArchive> {
             at += 1u64
             break
         }
-        if bytes.len - at < 60u64 { return .None }
-        let header: [u8] = bytes[at..at + 60u64]
-        if header[58] != 96u8 || header[59] != 10u8 { return .None }
-        let size: u64 = parse_decimal(header[48u64..58u64])?
-        let data_at: u64 = at + 60u64
-        let t0: u64 = 0u64
-        let t1: u64 = 16u64
-        while t0 < t1 && (header[t0] == 32u8 || header[t0] == 0u8) { t0 += 1u64 }
-        while t1 > t0 && (header[t1 - 1u64] == 32u8 || header[t1 - 1u64] == 0u8) { t1 -= 1u64 }
-        let tlen: u64 = t1 - t0
-        let first_slash: bool = tlen > 0u64 && header[t0] == 47u8
-        let is_symtab: bool = first_slash && (tlen == 1u64 || (tlen == 7u64 && std.bytes.eq(header[t0..t1], "/SYM64/")))
-        let is_strtab: bool = first_slash && tlen == 2u64 && header[t0 + 1u64] == 47u8
+        if bytes.len - at < AR_HEADER_BYTES { return .None }
+        let header: [u8] = bytes[at..at + AR_HEADER_BYTES]
+        let hdr: ArHeader = parse_ar_header(header)?
+        let data_at: u64 = at + AR_HEADER_BYTES
+        let is_symtab: bool = hdr.name is .SymbolTable | .SymbolTable64
+        let is_strtab: bool = hdr.name is .StringTable
         let data_off: u64 = data_at
-        let data_size: u64 = size
+        let data_size: u64 = hdr.size
         let inline_name_len: u64 = 0u64
         // A thin archive stores a header per ordinary member and nothing else: its size is the
         // external file's size, so it says nothing about how many bytes the archive holds. The
         // symbol and string tables are the two members that still carry their payload.
         let has_payload: bool = !thin || is_symtab || is_strtab
-        if has_payload && size > bytes.len - data_at { return .None }
-        let name: str = if is_strtab {
-            sv = span(bytes, data_at, size)?
-            "//"
-        } else if is_symtab {
-            if tlen == 1u64 { "/" } else { "/SYM64/" }
-        } else if first_slash {
-            let off: u64 = parse_decimal_bytes(header, t0 + 1u64, t1)?
-            if off >= sv.len { return .None }
-            let scan_end: u64 = if sv.len - off > AR_MAX_NAME_BYTES + 2u64 { off + AR_MAX_NAME_BYTES + 2u64 } else { sv.len }
-            let end: u64 = std.bytes.find_byte2(sv, off, scan_end, 10u8, 0u8)
-            if end - off > 1u64 && sv[end - 1u64] == 47u8 { end -= 1u64 }
-            if end - off > AR_MAX_NAME_BYTES { return .None }
-            let decoded: str = std.text.from_utf8_lossy(sv[off..end])
-            if decoded.len > AR_MAX_NAME_BYTES { return .None }
-            move decoded
-        } else if tlen >= 3u64 && header[t0] == 35u8 && header[t0 + 1u64] == 49u8 && header[t0 + 2u64] == 47u8 {
-            let n: u64 = parse_decimal_bytes(header, t0 + 3u64, t1)?
-            if n > size || n > bytes.len - data_at || n > AR_MAX_NAME_BYTES { return .None }
-            data_off = data_at + n
-            data_size = size - n
-            inline_name_len = n
-            let decoded: str = cstr(bytes, data_at, n) ?? ""
-            if decoded.len > AR_MAX_NAME_BYTES { return .None }
-            move decoded
-        } else {
-            let ne: u64 = if tlen > 1u64 && header[t1 - 1u64] == 47u8 { t1 - 1u64 } else { t1 }
-            std.text.from_utf8_lossy(header[t0..ne])
+        if has_payload && hdr.size > bytes.len - data_at { return .None }
+        let name: str = match hdr.name {
+            .StringTable => {
+                sv = span(bytes, data_at, hdr.size)?
+                "//"
+            }
+            .SymbolTable => "/"
+            .SymbolTable64 => "/SYM64/"
+            .GnuLong { offset } => {
+                if offset >= sv.len { return .None }
+                let raw_len: u64 = ar_gnu_name_len(sv[offset..sv.len])?
+                let decoded: str = std.text.from_utf8_lossy(sv[offset..offset + raw_len])
+                if decoded.len > AR_MAX_NAME_BYTES { return .None }
+                move decoded
+            }
+            .BsdInline { len } => {
+                if len > bytes.len - data_at { return .None }
+                data_off = data_at + len
+                data_size = hdr.size - len
+                inline_name_len = len
+                let decoded: str = cstr(bytes, data_at, len) ?? ""
+                if decoded.len > AR_MAX_NAME_BYTES { return .None }
+                move decoded
+            }
+            .Short { start, end } => std.text.from_utf8_lossy(header[start.to_u64()..end.to_u64()])
         }
         if name.len > AR_MAX_TOTAL_NAME_BYTES - total_name_bytes { return .None }
         total_name_bytes += name.len
@@ -908,14 +1137,14 @@ pub fn parse_ar(bytes: [u8]) -> Option<ArArchive> {
             is_string_table: is_strtab
         })
         let advance: u64 = if thin && !has_payload {
-            60 + inline_name_len + (inline_name_len & 1)
+            AR_HEADER_BYTES + inline_name_len + (inline_name_len & 1)
         } else {
-            60 + size + (size & 1)
+            AR_HEADER_BYTES + hdr.size + (hdr.size & 1)
         }
         if advance == 0 || advance > bytes.len - at { return .None }
         at += advance
         guard += 1
-        if guard > 100_000 { return .None }
+        if guard > AR_MAX_MEMBERS { return .None }
     }
     .Some(ArArchive { thin: thin, members: members })
 }

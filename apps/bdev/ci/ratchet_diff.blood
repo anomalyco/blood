@@ -1,5 +1,6 @@
 /// Git merge-base diff ratchet replacing static shrinking `.tsv` baselines
-/// (supports `std-silent-clone`, `folder-shape`, and `lint` over `blood lint --json`).
+/// (supports `std-silent-clone`, `folder-shape`, `lint`, `symbol`, and `pub-bytes` over
+/// `.blood` files).
 ///
 /// Findings are compared as multisets keyed by `(rule, bucket_file, definition)` with deterministic
 /// 1-based `occurrence` ordinals:
@@ -11,30 +12,47 @@
 ///     when `dir/foo.blood` was deleted or lost lines) preserve baseline credit without letting
 ///     unrelated cross-file additions borrow credit.
 ///   - `std-silent-clone` reads baseline and commit-mode blobs via `git cat-file blob`;
-///     `folder-shape` compares active violating breadth/prefix buckets from `kaizen_scan_shape`
+///     `folder-shape` compares active violating prefix-family buckets from `kaizen_scan_shape`
 ///     (where `base_total`/`head_total` count active violating buckets, `added`/`resolved` count
 ///     buckets whose count grew or shrank, and `changed_files == 0` fast-paths `0 -> 0`); `lint`
 ///     runs `blood lint --json` in a temporary detached worktree (reused across HEAD and BASE in
 ///     commit mode) or compares pre-computed `--head-json` / `--base-json` reports, never mutating
-///     the live working tree.
+///     the live working tree, and remaps unambiguous intra-package moved `def_name` findings (one
+///     file on BASE, one file on HEAD, same nearest enclosing `package.blood`) before calling
+///     `ratchet_diff_findings`; `symbol` reuses `kaizen_count_symbols_in_text` (both production and
+///     `*_tests.blood` files) and pools occurrences across touched files within the selected scope
+///     via `ratchet_diff_findings` so intra-scope moves, renames, and drains never false-fail;
+///     `pub-bytes` scans each touched production file's public signatures with `sig_scan_text` and
+///     `ci_api_parse_sig_line` and compares `std.bytes.Bytes` occurrences per definition so new or
+///     widened public signatures fail while drains, renames, and 1-to-N subfolder splits pass.
 namespace bdev
 
 priv const FOLDER_SHAPE_RATCHET_RULE: str = "folder-shape"
 priv const LINT_RATCHET_RULE: str = "lint"
+priv const SYMBOL_RATCHET_RULE: str = "symbol"
+priv const PUB_BYTES_RATCHET_RULE: str = "pub-bytes"
+priv const PUB_BYTES_SYMBOL: str = "std.bytes.Bytes"
+priv const PUB_BYTES_BARE: str = "Bytes"
+priv const PUB_BYTES_NS_PREFIX: str = "std.bytes."
+priv const PUB_BYTES_DEFAULT_ROOTS: [str; 2] = ["std/", "pkg/"]
+priv const PUB_BYTES_ERROR_MAX_BYTES: u64 = 240u64
+priv const SYMBOL_POOL_BUCKET: str = "<touched>"
 priv const LINT_CONFIG_FILE: str = "blood-lint.json"
 
 priv const CI_RATCHET_DIFF_USAGE: str = """
 usage: blood-dev ci ratchet-diff --base REF [--head REF] [--root DIR]
-       [--ratchet NAME] [--shadow] [--json] [lint options]
+       [--ratchet NAME] [--shadow] [--json] [ratchet options]
 
 Compares debt-ratchet findings against the Git merge base without mutating the
 live working tree. Exits 0 when no new findings were added (or under --shadow),
 1 when enforce mode sees at least one new finding, and 2 on usage, git, tool,
-or I/O errors.
+or I/O errors. In live --ratchet lint, if BASE returns a query-v2 load/check
+source refusal (exit 1), only newly added non-split files remain blocking;
+other HEAD findings report as non-blocking with base_refusal set.
   --base REF         Base ref to compute the merge base against (required)
   --head REF         Compare against commit REF instead of the live working tree
   --root DIR         Repository root (default: git top-level of current directory)
-  --ratchet NAME     Ratchet to evaluate: std-silent-clone (default), folder-shape, or lint
+  --ratchet NAME     Ratchet to evaluate: std-silent-clone (default), folder-shape, lint, symbol, or pub-bytes
   --shadow           Report regressions without failing (exit 0 on added findings)
   --json             Emit a machine-readable JSON report
   -h, --help         Show this help
@@ -44,8 +62,18 @@ Options for --ratchet lint:
   --db-dir DIR       Directory for scratch Blood stores (default: temp dir)
   --scope DIR        Restrict selected .blood files (and JSON findings) to DIR (repeatable)
   --include-advice   Ratchet advice findings in addition to warnings
+  --enforce-rule ID  Fail only on new findings of rule ID (repeatable; includes advice rule ID;
+                     other tracked findings still report as shadow-fail with exit 0;
+                     spelling-checked only until blood lint exposes a rule list)
   --head-json FILE   Compare a pre-computed HEAD `blood lint --json` report
   --base-json FILE   Compare a pre-computed BASE report (requires --head-json)
+
+Options for --ratchet symbol (counts both prod and *_tests.blood files):
+  --symbol SYM       Symbol path to ratchet (repeatable; required for --ratchet symbol)
+  --scope DIR        Restrict checked .blood files to DIR (repeatable; default: std, pkg, compiler, apps)
+
+Options for --ratchet pub-bytes (checks public signatures via gen-std-sig):
+  --scope DIR        Restrict checked .blood files to DIR (repeatable; default: std, pkg)
 
 """
 
@@ -92,6 +120,8 @@ pub struct PathRewrite {
 }
 
 /// Deterministic comparison result between a base snapshot and a candidate snapshot.
+/// For count-bearing lint rules, `added` also counts magnitude growth on an already-flagged
+/// definition, so `base_total + added - resolved` can exceed `head_total`.
 @derive(std.Json)
 pub struct RatchetDiffReport {
     pub rule: str,
@@ -116,6 +146,9 @@ pub struct RatchetDiffRequest {
 priv struct JsonEnvelope {
     priv mode: str,
     priv status: str,
+    priv enforced_rules: Vec<str>,
+    priv enforced_added: u64,
+    priv base_refusal: Option<str>,
     priv report: RatchetDiffReport,
 }
 
@@ -128,6 +161,7 @@ priv struct HeadItem {
     priv line: u64,
     priv message: str,
     priv key: str,
+    priv mag: Option<u64>,
 }
 
 @derive(std.Eq, Copy)
@@ -141,23 +175,225 @@ priv enum LintSource {
     Json { head_path: str, base_path: Option<str> },
 }
 
+priv struct LintFilter {
+    priv severity: LintSeverity,
+    /// Sorted, deduplicated rule codes passed via `--enforce-rule`.
+    priv enforce_rules: Vec<str>,
+}
+
+priv fn LintFilter.keeps(filter: LintFilter, is_warn: bool, rule: str) -> bool {
+    is_warn || filter.severity == .IncludeAdvice || ci_vec_contains(filter.enforce_rules.view_of(), rule)
+}
+
+/// Validates a `blood lint` rule code (`^[a-z][a-z0-9_]*$`, matching `RuleId.code`).
+priv fn LintFilter.is_valid_rule_code(rule: str) -> bool {
+    let n: u64 = rule.len()
+    if n == 0u64 { return false }
+    let b0: u8 = rule.byte(0u64)
+    if b0 < 'a' || b0 > 'z' { return false }
+    for i in 1u64..n {
+        let b: u8 = rule.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv struct LintMetricSpec {
+    priv rule: str,
+    priv prefix: str,
+    priv mid: str,
+    priv suffix: str,
+}
+
+/// Count-bearing `blood lint --json` (`schema_version: 1`) rules that emit one finding per
+/// definition with the measured magnitude embedded in `message` (no structured metric field exists
+/// in `schema_version: 1` yet). Keep aligned with `compiler/lint/rules.blood`,
+/// `compiler/lint/idiom_rules.blood`, `compiler/lint/rules/copy_size.blood`, and
+/// `compiler/lint/rules/canon.blood`; `ParsedLintReport.parse` fails closed when a retained finding
+/// drifts from its template.
+priv const LINT_METRIC_SPECS: [LintMetricSpec; 4] = [
+    // Transitional v0.0.26/v0.0.27 seed wording; remove once the pinned seed includes the
+    // `function`/`operation` wording parsed by `LintMetricSpec.parse_bool_param_flag`.
+    LintMetricSpec {
+        rule: "bool_param_flag",
+        prefix: "public function `",
+        mid: "` takes ",
+        suffix: " `bool` parameters ",
+    },
+    LintMetricSpec {
+        rule: "swappable_str_params",
+        prefix: "function `",
+        mid: "` takes ",
+        suffix: " consecutive `str` parameters;",
+    },
+    LintMetricSpec {
+        rule: "large_copy_struct",
+        prefix: "`@derive(Copy)` struct `",
+        mid: "` is ",
+        suffix: " bytes (limit ",
+    },
+    LintMetricSpec {
+        rule: "too_many_params",
+        prefix: "function `",
+        mid: "` takes ",
+        suffix: " parameters (advice threshold is ",
+    },
+]
+
+priv fn LintMetricSpec.after_target(message: str, prefix: str, mid: str) -> Option<u64> {
+    if !message.starts_with(prefix) { return .None }
+    let n: u64 = message.len()
+    let bt: u64 = std.text.find_byte_in(message, prefix.len(), n, '`')
+    if bt > prefix.len() && bt < n && std.text.matches_at(message, bt, mid) {
+        .Some(bt + mid.len())
+    } else {
+        .None
+    }
+}
+
+priv fn LintMetricSpec.parse_dec(message: str, mut at: u64) -> Option<u64> {
+    try {
+        .Some(std.bytes.parse_u64(message, 10u8, mut at)?)
+    } catch {
+        std.Malformed | std.Overflow => .None,
+    }
+}
+
+/// Parses the `function`/`operation` `bool_param_flag` template, returning the checked total of
+/// flagged `bool` and `mut bool` parameters (`read + mutable` when both are reported; returns
+/// `.None` on mismatch or `u64` overflow).
+priv fn LintMetricSpec.parse_bool_param_flag(message: str) -> Option<u64> {
+    let prefixes: [str; 2] = ["function `", "operation `"]
+    let start: Option<u64> = for p in prefixes {
+        if LintMetricSpec.after_target(message, p, "` takes ") is .Some(pos) {
+            break .Some(pos)
+        }
+    } else {
+        .None
+    }
+    let .Some(at) = start else { return .None }
+    let .Some(first) = LintMetricSpec.parse_dec(message, mut at) else { return .None }
+    let both_sep: str = " `bool` and "
+    if std.text.matches_at(message, at, both_sep) {
+        at += both_sep.len()
+        let .Some(second) = LintMetricSpec.parse_dec(message, mut at) else { return .None }
+        if !std.text.matches_at(message, at, " `mut bool` parameters;") { return .None }
+        if first > 0xffff_ffff_ffff_ffffu64 - second { return .None }
+        return .Some(first + second)
+    }
+    if std.text.matches_at(message, at, " `bool` parameters;")
+        || std.text.matches_at(message, at, " `mut bool` parameters;")
+    {
+        return .Some(first)
+    }
+    .None
+}
+
+/// Returns `.Ok(.None)` for non-metric rules, `.Ok(.Some(n))` for a matching count-bearing rule,
+/// and `.Err(...)` when a count-bearing rule's message no longer matches its template or overflows.
+priv fn LintMetricSpec.parse(rule: str, message: str) -> Result<Option<u64>, str> {
+    if rule == "bool_param_flag" {
+        if LintMetricSpec.parse_bool_param_flag(message) is .Some(val) {
+            return .Ok(.Some(val))
+        }
+    }
+    for spec in LINT_METRIC_SPECS {
+        if spec.rule != rule { continue }
+        if LintMetricSpec.after_target(message, spec.prefix, spec.mid) is .Some(pos) {
+            let at: u64 = pos
+            if LintMetricSpec.parse_dec(message, mut at) is .Some(val)
+                && std.text.matches_at(message, at, spec.suffix)
+            {
+                return .Ok(.Some(val))
+            }
+        }
+        return .Err(
+            "rule '${rule}' message did not match expected count template: ${std.text.fmt_quoted(message)}",
+        )
+    }
+    .Ok(.None)
+}
+
+/// Matches one metric bucket's `head` magnitudes (paired with their index in sorted `head_items`)
+/// against `base` magnitudes so growth (e.g. 6 -> 7) is flagged while equal (6 -> 6) and shrinking
+/// (7 -> 6) stay covered. Pass 1 pairs exact equalities so unchanged findings are not blamed when a
+/// smaller new finding is added; pass 2 greedily pairs remaining `head` items ascending with the
+/// smallest unused `base >= head` (maximum cardinality). Returns the count of unmatched head items.
+priv fn LintMetricSpec.match_bucket(
+    mut base_mags: Vec<u64>,
+    mut head_mags: Vec<(u64, u64)>,
+    mut unmatched: Vec<bool>,
+) -> u64 {
+    base_mags.sort_by() { a, b => std.Ord.cmp(a, b) }
+    head_mags.sort_by() { a, b =>
+        let c: std.Ordering = std.Ord.cmp(a.0, b.0)
+        if c != .Equal { c } else { std.Ord.cmp(a.1, b.1) }
+    }
+    let bn: u64 = base_mags.len()
+    let hn: u64 = head_mags.len()
+    let base_used: Vec<bool> = [false for _ in 0u64..bn]
+    let head_matched: Vec<bool> = [false for _ in 0u64..hn]
+    let bi: u64 = 0u64
+    let hi: u64 = 0u64
+    while bi < bn && hi < hn {
+        if base_mags[bi] == head_mags[hi].0 {
+            base_used[bi] = true
+            head_matched[hi] = true
+            bi += 1u64
+            hi += 1u64
+        } else if base_mags[bi] < head_mags[hi].0 {
+            bi += 1u64
+        } else {
+            hi += 1u64
+        }
+    }
+    bi = 0u64
+    hi = 0u64
+    let added: u64 = 0u64
+    while hi < hn {
+        if head_matched[hi] {
+            hi += 1u64
+            continue
+        }
+        while bi < bn && (base_used[bi] || base_mags[bi] < head_mags[hi].0) {
+            bi += 1u64
+        }
+        if bi < bn {
+            base_used[bi] = true
+            head_matched[hi] = true
+            bi += 1u64
+        } else {
+            unmatched[head_mags[hi].1] = true
+            added += 1u64
+        }
+        hi += 1u64
+    }
+    added
+}
+
 priv struct LintOptions {
     priv source: LintSource,
     priv scopes: Vec<str>,
-    priv severity: LintSeverity,
+    priv filter: LintFilter,
 }
 
 priv enum RatchetSpec {
     StdSilentClone,
     FolderShape,
     Lint { options: LintOptions },
+    Symbol { symbols: Vec<str>, scopes: Vec<str> },
+    PubBytes { scopes: Vec<str> },
 }
 
 priv enum DiffScope {
     StdSilentClone,
     FolderShape,
     Lint { scopes: Vec<str> },
+    Symbol { scopes: Vec<str> },
+    PubBytes { scopes: Vec<str> },
 }
+
 
 priv struct ParsedLintReport {
     priv warnings: u64,
@@ -216,9 +452,9 @@ priv fn HeadItem.msg_key(bucket_key: str, message: str) -> str {
     "${bucket_key.len()}:${bucket_key}|${message}"
 }
 
-priv fn HeadItem.inc_count(mut counts: Map<str, u64>, key: str) {
+priv fn HeadItem.inc_count(mut counts: std.BTreeMap<str, u64>, key: str) {
     let prev: u64 = counts.get_cloned(key) ?? 0u64
-    counts.insert_str_view(key, prev + 1u64)
+    counts.insert(key.clone(), prev + 1u64)
 }
 
 priv fn HeadItem.cmp(a: HeadItem, b: HeadItem) -> std.Ordering {
@@ -243,33 +479,48 @@ priv fn HeadItem.cmp(a: HeadItem, b: HeadItem) -> std.Ordering {
 /// `renames` maps base paths to head paths; `splits` maps added child paths to their ancestor
 /// bucket when `definition` is non-empty, while keeping real head paths on reported regressions.
 /// Each finding carries its own `rule`; `report.rule` is left empty here and filled by callers
-/// running a single named ratchet.
+/// running a single named ratchet. Count-bearing lint rules are matched monotonically by
+/// magnitude; `ParsedLintReport.parse` rejects malformed messages, while direct callers passing
+/// an unparseable message in a metric bucket fall back to count-only matching for that bucket.
 pub fn ratchet_diff_findings(
     base: [RatchetFinding],
     head: [RatchetFinding],
     renames: [PathRewrite],
     splits: [PathRewrite],
 ) -> RatchetDiffReport {
-    let rename_map: Map<str, str> = Map.new<str, str>()
+    let rename_map: std.BTreeMap<str, str> = std.BTreeMap.new()
     for r in renames {
-        rename_map.insert_str_view(HeadItem.norm_path(r.from), HeadItem.norm_path(r.to))
+        rename_map.insert(HeadItem.norm_path(r.from), HeadItem.norm_path(r.to))
     }
-    let split_map: Map<str, str> = Map.new<str, str>()
+    let split_map: std.BTreeMap<str, str> = std.BTreeMap.new()
     for s in splits {
-        split_map.insert_str_view(HeadItem.norm_path(s.from), HeadItem.norm_path(s.to))
+        split_map.insert(HeadItem.norm_path(s.from), HeadItem.norm_path(s.to))
     }
 
-    let base_counts: Map<str, u64> = Map.new<str, u64>()
+    let base_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let base_keys: Vec<str> = Vec.with_capacity(base.len())
+    let base_mags: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new()
+    let metric_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let metric_invalid: std.BTreeSet<str> = std.BTreeSet.new()
     for bf in base {
         let raw: str = HeadItem.norm_path(bf.file)
         let bucket: str = rename_map.get_cloned(raw) ?? raw
         let k: str = HeadItem.bucket_key(bf.rule, bucket, bf.definition)
         HeadItem.inc_count(mut base_counts, k)
+        match LintMetricSpec.parse(bf.rule, bf.message) {
+            .Ok(.Some(m)) => {
+                let _ = metric_keys.insert(k.clone())
+                let list: Vec<u64> = base_mags.remove(k) ?? []
+                list.push(m)
+                base_mags.insert(k.clone(), move list)
+            },
+            .Ok(.None) => {},
+            .Err(_) => { let _ = metric_invalid.insert(k.clone()) },
+        }
         base_keys.push(k)
     }
 
-    let head_counts: Map<str, u64> = Map.new<str, u64>()
+    let head_counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let head_items: Vec<HeadItem> = Vec.with_capacity(head.len())
     let head_keys: Vec<str> = Vec.with_capacity(head.len())
     for hf in head {
@@ -281,6 +532,17 @@ pub fn ratchet_diff_findings(
         }
         let is_split: bool = bucket != raw
         let k: str = HeadItem.bucket_key(hf.rule, bucket, hf.definition)
+        let mag: Option<u64> = match LintMetricSpec.parse(hf.rule, hf.message) {
+            .Ok(.Some(m)) => {
+                let _ = metric_keys.insert(k.clone())
+                .Some(m)
+            },
+            .Ok(.None) => .None,
+            .Err(_) => {
+                let _ = metric_invalid.insert(k.clone())
+                .None
+            },
+        }
         HeadItem.inc_count(mut head_counts, k)
         head_keys.push(k.clone())
         head_items.push(HeadItem {
@@ -292,19 +554,38 @@ pub fn ratchet_diff_findings(
             line: hf.line,
             message: hf.message.clone(),
             key: k,
+            mag,
         })
     }
 
+    head_items.sort_by() { a, b => HeadItem.cmp(a, b) }
+
     let unique_head: Vec<str> = head_keys
     ci_sort_dedup(mut unique_head)
-    let excess: Map<str, u64> = Map.new<str, u64>()
+    let excess: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let added: u64 = 0u64
+    let head_mags: std.BTreeMap<str, Vec<(u64, u64)>> = std.BTreeMap.new()
+    let metric_unmatched: Vec<bool> = [false for _ in 0u64..head_items.len()]
+    for idx in 0u64..head_items.len() {
+        let item: HeadItem = head_items[idx]
+        if item.mag is .Some(m) && !metric_invalid.contains(item.key) {
+            let list: Vec<(u64, u64)> = head_mags.remove(item.key) ?? []
+            list.push((m, idx))
+            head_mags.insert(item.key.clone(), move list)
+        }
+    }
     for k in unique_head {
+        if metric_keys.contains(k) && !metric_invalid.contains(k) {
+            let bm: Vec<u64> = base_mags.remove(k) ?? []
+            let hm: Vec<(u64, u64)> = head_mags.remove(k) ?? []
+            added += LintMetricSpec.match_bucket(mut bm, mut hm, mut metric_unmatched)
+            continue
+        }
         let hc: u64 = head_counts.get_cloned(k) ?? 0u64
         let bc: u64 = base_counts.get_cloned(k) ?? 0u64
         if hc > bc {
             let delta: u64 = hc - bc
-            excess.insert_str_view(k, delta)
+            excess.insert(k.clone(), delta)
             added += delta
         }
     }
@@ -320,7 +601,7 @@ pub fn ratchet_diff_findings(
         }
     }
 
-    let base_msgs: Map<str, u64> = Map.new<str, u64>()
+    let base_msgs: std.BTreeMap<str, u64> = std.BTreeMap.new()
     if added > 0u64 {
         let i: u64 = 0u64
         while i < base.len() {
@@ -332,20 +613,31 @@ pub fn ratchet_diff_findings(
         }
     }
 
-    head_items.sort_by() { a, b => HeadItem.cmp(a, b) }
-    let seen_occ: Map<str, u64> = Map.new<str, u64>()
+    let seen_occ: std.BTreeMap<str, u64> = std.BTreeMap.new()
     let regressions: Vec<RatchetRegression> = Vec.with_capacity(added)
-    for item in head_items {
+    for idx in 0u64..head_items.len() {
+        let item: HeadItem = head_items[idx]
         let occ: u64 = (seen_occ.get_cloned(item.key) ?? 0u64) + 1u64
-        seen_occ.insert_str_view(item.key, occ)
-        let rem: u64 = excess.get_cloned(item.key) ?? 0u64
-        if rem == 0u64 { continue }
-        let mk: str = HeadItem.msg_key(item.key, item.message)
-        let matched: u64 = base_msgs.get_cloned(mk) ?? 0u64
-        if matched > 0u64 {
-            base_msgs.insert_str_view(mk, matched - 1u64)
+        seen_occ.insert(item.key.clone(), occ)
+        let emit: bool = if metric_keys.contains(item.key) && !metric_invalid.contains(item.key) {
+            metric_unmatched[idx]
         } else {
-            excess.insert_str_view(item.key, rem - 1u64)
+            let rem: u64 = excess.get_cloned(item.key) ?? 0u64
+            if rem == 0u64 {
+                false
+            } else {
+                let mk: str = HeadItem.msg_key(item.key, item.message)
+                let matched: u64 = base_msgs.get_cloned(mk) ?? 0u64
+                if matched > 0u64 {
+                    base_msgs.insert(mk, matched - 1u64)
+                    false
+                } else {
+                    excess.insert(item.key.clone(), rem - 1u64)
+                    true
+                }
+            }
+        }
+        if emit {
             regressions.push(RatchetRegression {
                 rule: item.rule.clone(),
                 file: item.raw_file.clone(),
@@ -531,11 +823,49 @@ priv fn DiffScope.is_lint_path(path: str, scopes: [str]) -> Result<bool, str> {
     .Ok(DiffScope.in_scopes(path, scopes))
 }
 
+priv fn DiffScope.in_scopes_or_roots(path: str, scopes: [str], default_roots: [str]) -> bool {
+    if scopes.len() == 0u64 {
+        for r in default_roots {
+            if path.starts_with(r) { return true }
+        }
+        return false
+    }
+    DiffScope.in_scopes(path, scopes)
+}
+
+priv fn DiffScope.push_scoped_pathspecs(scopes: [str], default_roots: [str], mut args: Vec<str>) {
+    args.push("--")
+    if scopes.len() == 0u64 {
+        for r in default_roots { args.push(r.clone()) }
+    } else {
+        for s in scopes { args.push("${s}/") }
+    }
+}
+
+priv fn DiffScope.is_symbol_path(path: str, scopes: [str]) -> Result<bool, str> {
+    if !path.ends_with(".blood") { return .Ok(false) }
+    if !ci_pkg_path_no_traversal(path) {
+        return .Err("invalid path in diff: ${std.text.fmt_quoted(path)}")
+    }
+    .Ok(DiffScope.in_scopes_or_roots(path, scopes, SH_COUNTED_ROOTS))
+}
+
+priv fn DiffScope.is_pub_bytes_path(path: str, scopes: [str]) -> Result<bool, str> {
+    if !path.ends_with(".blood") { return .Ok(false) }
+    if !ci_pkg_path_no_traversal(path) {
+        return .Err("invalid path in diff: ${std.text.fmt_quoted(path)}")
+    }
+    if !kaizen_is_shipped_source(path) { return .Ok(false) }
+    .Ok(DiffScope.in_scopes_or_roots(path, scopes, PUB_BYTES_DEFAULT_ROOTS))
+}
+
 priv fn DiffScope.matches(scope: DiffScope, path: str) -> Result<bool, str> {
     match scope {
         .StdSilentClone => .Ok(cl_is_std_path(path)),
         .FolderShape => .Ok(sh_is_counted_blood(path)),
         .Lint { scopes } => DiffScope.is_lint_path(path, scopes.view_of()),
+        .Symbol { scopes } => DiffScope.is_symbol_path(path, scopes.view_of()),
+        .PubBytes { scopes } => DiffScope.is_pub_bytes_path(path, scopes.view_of()),
     }
 }
 
@@ -556,6 +886,8 @@ priv fn DiffScope.push_pathspecs(scope: DiffScope, mut args: Vec<str>) {
                 for s in scopes { args.push("${s}/") }
             }
         },
+        .Symbol { scopes } => DiffScope.push_scoped_pathspecs(scopes.view_of(), SH_COUNTED_ROOTS, mut args),
+        .PubBytes { scopes } => DiffScope.push_scoped_pathspecs(scopes.view_of(), PUB_BYTES_DEFAULT_ROOTS, mut args),
     }
 }
 
@@ -827,7 +1159,7 @@ priv fn ResolvedDiff.prepare(
         .Ok(p) => p,
         .Err(e) => return .Err(e),
     }
-    let splits: Vec<PathRewrite> = if scope is .FolderShape {
+    let splits: Vec<PathRewrite> = if scope is .FolderShape || scope is .Symbol {
         []
     } else {
         match plan.splits(req.root, base_sha, head) {
@@ -869,6 +1201,21 @@ priv fn ResolvedDiff.finish(
     report
 }
 
+priv fn ResolvedDiff.read_head_file(
+    root: str,
+    head: RatchetHead,
+    path: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    match head {
+        .Worktree => RatchetHead.read_worktree(root, path),
+        .Commit { rev } => match RatchetHead.read_regular_blob(root, rev, path) {
+            .Ok(.Some(s)) => .Ok(s),
+            .Ok(.None) => .Err("${rev}:${path}: expected a regular file blob"),
+            .Err(e) => .Err(e),
+        },
+    }
+}
+
 /// Evaluates `std-silent-clone` regressions between the merge base of `req.base_ref` and `req.head`
 /// without mutating the working tree. Resolves `origin/<base_ref>` before local `<base_ref>` via
 /// `kaizen_resolve_base`.
@@ -882,16 +1229,9 @@ pub fn ratchet_diff_std_silent_clone(
 
     let head_findings: Vec<RatchetFinding> = []
     for f in resolved.plan.head_files {
-        let text: str = match resolved.head {
-            .Worktree => match RatchetHead.read_worktree(req.root, f) {
-                .Ok(s) => s,
-                .Err(e) => return .Err(e),
-            },
-            .Commit { rev } => match RatchetHead.read_regular_blob(req.root, rev, f) {
-                .Ok(.Some(s)) => s,
-                .Ok(.None) => return .Err("${rev}:${f}: expected a regular file blob"),
-                .Err(e) => return .Err(e),
-            },
+        let text: str = match ResolvedDiff.read_head_file(req.root, resolved.head, f) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
         }
         ratchet_scan_std_silent_clone(f, text, mut head_findings)
     }
@@ -909,12 +1249,154 @@ pub fn ratchet_diff_std_silent_clone(
     .Ok(resolved.finish(STD_SILENT_CLONE_RULE, base_findings.view_of(), head_findings.view_of()))
 }
 
-priv fn folder_shape_rule(kind: KaizenShapeKind) -> str {
-    match kind {
-        .Breadth => "${FOLDER_SHAPE_RATCHET_RULE}/breadth",
-        .Prefix => "${FOLDER_SHAPE_RATCHET_RULE}/prefix",
+priv fn ratchet_push_symbol_findings(
+    file: str,
+    msg_path: str,
+    text: str,
+    symbols: [str],
+    mut out: Vec<RatchetFinding>,
+) {
+    let counts: Vec<u64> = kaizen_count_symbols_in_text(text, symbols)
+    for i in 0u64..symbols.len() {
+        for _ in 0u64..counts[i] {
+            out.push(RatchetFinding {
+                rule: SYMBOL_RATCHET_RULE,
+                file: file.clone(),
+                definition: symbols[i].clone(),
+                line: 0u64,
+                message: "in ${msg_path}",
+            })
+        }
     }
 }
+
+/// Evaluates net symbol-occurrence regressions across touched `.blood` files within the selected
+/// scope between the merge base of `req.base_ref` and `req.head`. Reuses
+/// `kaizen_count_symbols_in_text` and pools all touched files into one shared bucket via
+/// `ResolvedDiff.finish` so intra-scope moves, renames, and drains never false-fail.
+priv fn ratchet_diff_symbol(
+    req: RatchetDiffRequest,
+    symbols: [str],
+    scopes: [str],
+) -> Result<RatchetDiffReport, str> needs { std.sys.Fs, std.sys.Process } {
+    let scope_vec: Vec<str> = []
+    for s in scopes { scope_vec.push(s.clone()) }
+    let resolved: ResolvedDiff = match ResolvedDiff.prepare(req, .Symbol { scopes: scope_vec }) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let head_findings: Vec<RatchetFinding> = []
+    for f in resolved.plan.head_files {
+        let text: str = match ResolvedDiff.read_head_file(req.root, resolved.head, f) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        ratchet_push_symbol_findings(f, f, text, symbols, mut head_findings)
+        resolved.splits.push(PathRewrite { from: f.clone(), to: SYMBOL_POOL_BUCKET })
+    }
+
+    let base_findings: Vec<RatchetFinding> = []
+    resolved.plan.renames.clear()
+    for f in resolved.plan.base_files {
+        let text: str = match RatchetHead.read_regular_blob(req.root, resolved.base_sha, f) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => continue,
+            .Err(e) => return .Err(e),
+        }
+        let msg_path: str = resolved.plan.rename_from.get_cloned(f) ?? f.clone()
+        ratchet_push_symbol_findings(f, msg_path, text, symbols, mut base_findings)
+        resolved.plan.renames.push(PathRewrite { from: f.clone(), to: SYMBOL_POOL_BUCKET })
+    }
+
+    .Ok(resolved.finish(SYMBOL_RATCHET_RULE, base_findings.view_of(), head_findings.view_of()))
+}
+
+/// Scans one production file's public signatures with [[sig_scan_text]] and emits one finding per
+/// `std.bytes.Bytes` reference (plus unqualified `Bytes` on declarations under `std.bytes.`),
+/// failing closed when signature extraction or key parsing reports an error.
+priv fn ratchet_scan_pub_bytes(
+    file: str,
+    text: str,
+    mut out: Vec<RatchetFinding>,
+) -> Result<(), str> {
+    let sc: SigScan = sig_scan_new()
+    sig_scan_text(mut sc, file, text)
+    sig_finish_file(mut sc)
+    if !(sc.status is .Clean) {
+        let detail: str = if sc.errs.len() > 0u64 {
+            ": ${clip_utf8_line(sc.errs[0u64], PUB_BYTES_ERROR_MAX_BYTES)}"
+        } else {
+            ""
+        }
+        return .Err("${file}: signature scan failed (${sc.errs.len()} error(s))${detail}")
+    }
+    for raw in std.text.lines(sc.out) {
+        let line: str = std.text.trim(raw)
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let entry: CiApiEntry = match ci_api_parse_sig_line(line) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${file}: ${clip_utf8_line(e, PUB_BYTES_ERROR_MAX_BYTES)}"),
+        }
+        let count: u64 = if !entry.is_impl && entry.qualified.starts_with(PUB_BYTES_NS_PREFIX) {
+            let counts: Vec<u64> = kaizen_count_symbols_with_boundary(
+                line,
+                [PUB_BYTES_SYMBOL, PUB_BYTES_BARE],
+                .Path,
+            )
+            counts[0u64] + counts[1u64]
+        } else {
+            kaizen_count_symbols_with_boundary(line, [PUB_BYTES_SYMBOL], .Path)[0u64]
+        }
+        for _ in 0u64..count {
+            out.push(RatchetFinding {
+                rule: PUB_BYTES_RATCHET_RULE,
+                file: file.clone(),
+                definition: entry.key.clone(),
+                line: 0u64,
+                message: "public signature references std.bytes.Bytes; prefer Vec<u8> or [u8]",
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Evaluates newly added or widened public signatures referencing `std.bytes.Bytes` between the
+/// merge base of `req.base_ref` and `req.head` without mutating the working tree.
+priv fn ratchet_diff_pub_bytes(
+    req: RatchetDiffRequest,
+    scopes: [str],
+) -> Result<RatchetDiffReport, str> needs { std.sys.Fs, std.sys.Process } {
+    let scope_vec: Vec<str> = []
+    for s in scopes { scope_vec.push(s.clone()) }
+    let resolved: ResolvedDiff = match ResolvedDiff.prepare(req, .PubBytes { scopes: scope_vec }) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+
+    let head_findings: Vec<RatchetFinding> = []
+    for f in resolved.plan.head_files {
+        let text: str = match ResolvedDiff.read_head_file(req.root, resolved.head, f) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        if ratchet_scan_pub_bytes(f, text, mut head_findings) is .Err(e) { return .Err(e) }
+    }
+
+    let base_findings: Vec<RatchetFinding> = []
+    for f in resolved.plan.base_files {
+        let text: str = match RatchetHead.read_regular_blob(req.root, resolved.base_sha, f) {
+            .Ok(.Some(s)) => s,
+            .Ok(.None) => continue,
+            .Err(e) => return .Err(e),
+        }
+        if ratchet_scan_pub_bytes(f, text, mut base_findings) is .Err(e) { return .Err(e) }
+    }
+
+    .Ok(resolved.finish(PUB_BYTES_RATCHET_RULE, base_findings.view_of(), head_findings.view_of()))
+}
+
+priv const FOLDER_SHAPE_PREFIX_RULE: str = "folder-shape/prefix"
 
 priv fn folder_shape_reg_order(a: RatchetRegression, b: RatchetRegression) -> std.Ordering {
     let c1: std.Ordering = kz_str_order(a.file, b.file)
@@ -935,27 +1417,23 @@ priv fn ratchet_diff_folder_shape_scans(
 ) -> RatchetDiffReport {
     let base_counts: Map<str, u64> = Map.new<str, u64>()
     for bv in base_scan.violations.view_of() {
-        base_counts.insert(HeadItem.bucket_key(folder_shape_rule(bv.kind), bv.dir, bv.prefix), bv.count)
+        base_counts.insert(HeadItem.bucket_key(FOLDER_SHAPE_PREFIX_RULE, bv.dir, bv.prefix), bv.count)
     }
     let head_counts: Map<str, u64> = Map.new<str, u64>()
     let regressions: Vec<RatchetRegression> = []
     for hv in head_scan.violations.view_of() {
-        let rule: str = folder_shape_rule(hv.kind)
-        let key: str = HeadItem.bucket_key(rule, hv.dir, hv.prefix)
+        let key: str = HeadItem.bucket_key(FOLDER_SHAPE_PREFIX_RULE, hv.dir, hv.prefix)
         head_counts.insert_str_view(key, hv.count)
         let bc: u64 = base_counts.get_cloned(key) ?? 0u64
         if hv.count > bc {
-            let summary: str = match hv.kind {
-                .Breadth => hv.detail.clone(),
-                .Prefix => "${hv.prefix}_* = ${hv.count} (${hv.detail})",
-            }
+            let summary: str = "${hv.prefix}_* = ${hv.count} (${hv.detail})"
             let message: str = if bc > 0u64 {
                 "${summary} (was ${bc}, +${hv.count - bc})"
             } else {
                 "${summary} (new violation)"
             }
             regressions.push(RatchetRegression {
-                rule,
+                rule: FOLDER_SHAPE_PREFIX_RULE,
                 file: hv.dir.clone(),
                 definition: hv.prefix.clone(),
                 occurrence: hv.count,
@@ -966,7 +1444,7 @@ priv fn ratchet_diff_folder_shape_scans(
     }
     let resolved: u64 = 0u64
     for bv in base_scan.violations.view_of() {
-        let hc: u64 = head_counts.get_cloned(HeadItem.bucket_key(folder_shape_rule(bv.kind), bv.dir, bv.prefix)) ?? 0u64
+        let hc: u64 = head_counts.get_cloned(HeadItem.bucket_key(FOLDER_SHAPE_PREFIX_RULE, bv.dir, bv.prefix)) ?? 0u64
         if hc < bv.count { resolved += 1u64 }
     }
     regressions.sort_by(folder_shape_reg_order)
@@ -1083,32 +1561,6 @@ priv fn ratchet_diff_folder_shape(
     .Ok(report)
 }
 
-priv fn ParsedLintReport.req_str(
-    obj: std.json.DocNode,
-    key: str,
-    label: str,
-) -> Result<str, str> {
-    let .Some(node) = obj.get(key) else {
-        return .Err("${label}: missing '${key}'")
-    }
-    match node.as_str() {
-        .Some(s) => .Ok(s),
-        .None => .Err("${label}: '${key}' must be a string"),
-    }
-}
-
-priv fn ParsedLintReport.opt_str(
-    obj: std.json.DocNode,
-    key: str,
-    label: str,
-) -> Result<str, str> {
-    let .Some(node) = obj.get(key) else { return .Ok("") }
-    if node.is_null() { return .Ok("") }
-    match node.as_str() {
-        .Some(s) => .Ok(s),
-        .None => .Err("${label}: '${key}' must be a string or null"),
-    }
-}
 
 priv fn ParsedLintReport.opt_nullable_u64(
     obj: std.json.DocNode,
@@ -1151,41 +1603,92 @@ priv fn ParsedLintReport.first_nonempty_line(text: str) -> str {
 }
 
 priv fn ParsedLintReport.str_field(root: std.json.DocNode, key: str) -> str {
-    match ParsedLintReport.opt_str(root, key, "") {
+    match ci_json_opt_str(root, key, "") {
         .Ok(v) => v,
         .Err(_) => "",
     }
 }
 
-/// Formats a `blood --json` refusal payload (`{"ok":false,"diagnostics":[...]}` or
-/// `{"ok":false,"error":...,"message":...}`) so callers see the underlying compiler diagnostic
-/// instead of a generic missing-`findings` parse error.
-priv fn ParsedLintReport.refusal_error(root: std.json.DocNode, label: str) -> Option<str> {
+priv enum LintRunError {
+    /// Strict `V2Report` source refusal (`route: "query-v2"`, `ok: false`, `stage: "load"|"check"`,
+    /// no non-null `error`, all-string `diagnostics` with at least one non-empty line).
+    SourceRefusal { msg: str },
+    /// Spawn, timeout, truncation, invalid JSON, config/host refusal, or unexpected exit code.
+    Fatal { msg: str },
+}
+
+priv fn LintRunError.message(move err: LintRunError) -> str {
+    match move err {
+        .SourceRefusal { msg } | .Fatal { msg } => msg,
+    }
+}
+
+priv struct BaseRefusal {
+    priv msg: str,
+    /// Normalized `plan.added_files` that are not ancestor-split children; enforced findings in
+    /// these files are provably absent from BASE and stay blocking even when BASE is refused.
+    priv new_files: std.BTreeSet<str>,
+}
+
+priv struct LintLivePair {
+    priv base: Vec<RatchetFinding>,
+    priv head: Vec<RatchetFinding>,
+    priv base_refusal: Option<str>,
+}
+
+/// Formats and classifies a `blood --json` refusal payload (`{"ok":false,"diagnostics":[...]}` or
+/// `{"ok":false,"error":...,"message":...}`) in one pass so callers see the underlying compiler
+/// diagnostic instead of a generic missing-`findings` parse error, and can distinguish a strict
+/// `V2Report` `load`/`check` source refusal from tool, config, or host errors.
+priv fn ParsedLintReport.refusal_error(root: std.json.DocNode, label: str) -> Option<LintRunError> {
     let .Some(ok_node) = root.get("ok") else { return .None }
     if ok_node.as_bool() != .Some(false) { return .None }
-    let stage: str = std.text.trim(ParsedLintReport.str_field(root, "stage"))
+    let raw_stage: str = ParsedLintReport.str_field(root, "stage")
+    let stage: str = std.text.trim(raw_stage)
     let prefix: str = if stage.len() > 0u64 {
         "${label}: blood ${stage} refused"
     } else {
         "${label}: blood refused"
     }
+    let has_error: bool = root.get("error") is .Some(en) && !en.is_null()
+    let is_qv2: bool = root.get("route") is .Some(rn) && rn.as_str() == .Some("query-v2")
+    let is_source_stage: bool = raw_stage == "load" || raw_stage == "check"
+    let first_diag: str = ""
+    let all_diag_str: bool = false
     if root.get("diagnostics") is .Some(diags) && diags.is_array() {
+        all_diag_str = true
         let it: std.json.DocElems = diags.elems()
         while it.next(diags) is .Some(item) {
-            if item.as_str() is .Some(raw) {
-                let line: str = ParsedLintReport.first_nonempty_line(raw)
-                if line.len() > 0u64 { return .Some("${prefix}: ${line}") }
+            match item.as_str() {
+                .Some(raw) => {
+                    if first_diag.len() == 0u64 {
+                        let line: str = ParsedLintReport.first_nonempty_line(raw)
+                        if line.len() > 0u64 { first_diag = line }
+                    }
+                },
+                .None => { all_diag_str = false },
             }
         }
     }
+    if first_diag.len() > 0u64 {
+        let formatted: str = "${prefix}: ${first_diag}"
+        if is_qv2 && is_source_stage && !has_error && all_diag_str {
+            return .Some(.SourceRefusal { msg: formatted })
+        }
+        return .Some(.Fatal { msg: formatted })
+    }
     let err_kind: str = std.text.trim(ParsedLintReport.str_field(root, "error"))
     let msg: str = ParsedLintReport.first_nonempty_line(ParsedLintReport.str_field(root, "message"))
-    if err_kind.len() > 0u64 && msg.len() > 0u64 {
-        return .Some("${prefix} (${err_kind}): ${msg}")
+    let formatted: str = if err_kind.len() > 0u64 && msg.len() > 0u64 {
+        "${prefix} (${err_kind}): ${msg}"
+    } else if msg.len() > 0u64 {
+        "${prefix}: ${msg}"
+    } else if err_kind.len() > 0u64 {
+        "${prefix} (${err_kind})"
+    } else {
+        prefix
     }
-    if msg.len() > 0u64 { return .Some("${prefix}: ${msg}") }
-    if err_kind.len() > 0u64 { return .Some("${prefix} (${err_kind})") }
-    .Some(prefix)
+    .Some(.Fatal { msg: formatted })
 }
 
 /// Returns the refused operand when `bytes` is a `blood lint --json` `not_found` refusal
@@ -1209,17 +1712,28 @@ priv fn ParsedLintReport.not_found_target(bytes: [u8]) -> Option<str> {
 /// alongside the findings retained by `severity`.
 priv fn ParsedLintReport.parse(
     bytes: [u8],
-    severity: LintSeverity,
+    filter: LintFilter,
     label: str,
-) -> Result<ParsedLintReport, str> {
+) -> Result<ParsedLintReport, LintRunError> {
     let doc: std.json.Doc = try { std.json.Doc.parse_bytes(bytes)? } catch {
-        std.json.Bad => return .Err("${label}: expected a single valid JSON object"),
+        std.json.Bad => return .Err(.Fatal { msg: "${label}: expected a single valid JSON object" }),
     }
     let root: std.json.DocNode = doc.root()
-    if !root.is_object() { return .Err("${label}: root must be a JSON object") }
+    if !root.is_object() { return .Err(.Fatal { msg: "${label}: root must be a JSON object" }) }
     if ParsedLintReport.refusal_error(root, label) is .Some(refused) {
         return .Err(refused)
     }
+    match ParsedLintReport.parse_findings(root, filter, label) {
+        .Ok(p) => .Ok(p),
+        .Err(msg) => .Err(.Fatal { msg }),
+    }
+}
+
+priv fn ParsedLintReport.parse_findings(
+    root: std.json.DocNode,
+    filter: LintFilter,
+    label: str,
+) -> Result<ParsedLintReport, str> {
     let .Some(arr) = root.get("findings") else {
         return .Err("${label}: missing 'findings' array")
     }
@@ -1233,12 +1747,12 @@ priv fn ParsedLintReport.parse(
     while it.next(arr) is .Some(item) {
         let location: str = "${label} findings[${total}]"
         if !item.is_object() { return .Err("${location}: must be a JSON object") }
-        let rule: str = match ParsedLintReport.req_str(item, "rule", location) {
+        let rule: str = match ci_json_req_str(item, "rule", location) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
         if rule.len() == 0u64 { return .Err("${location}: 'rule' must be non-empty") }
-        let sev: str = match ParsedLintReport.req_str(item, "severity", location) {
+        let sev: str = match ci_json_req_str(item, "severity", location) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
@@ -1249,15 +1763,15 @@ priv fn ParsedLintReport.parse(
         } else {
             return .Err("${location}: unsupported severity '${sev}'")
         }
-        let definition: str = match ParsedLintReport.opt_str(item, "def_name", location) {
+        let definition: str = match ci_json_opt_str(item, "def_name", location) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
-        let message: str = match ParsedLintReport.opt_str(item, "message", location) {
+        let message: str = match ci_json_opt_str(item, "message", location) {
             .Ok(v) => v,
             .Err(e) => return .Err(e),
         }
-        if ParsedLintReport.opt_str(item, "suggestion", location) is .Err(e) {
+        if ci_json_opt_str(item, "suggestion", location) is .Err(e) {
             return .Err(e)
         }
         let file: str = ""
@@ -1265,7 +1779,7 @@ priv fn ParsedLintReport.parse(
         if item.get("span") is .Some(span) && !span.is_null() {
             let span_location: str = "${location}.span"
             if !span.is_object() { return .Err("${span_location}: must be an object or null") }
-            file = match ParsedLintReport.opt_str(span, "file", span_location) {
+            file = match ci_json_opt_str(span, "file", span_location) {
                 .Ok(v) => v,
                 .Err(e) => return .Err(e),
             }
@@ -1279,7 +1793,10 @@ priv fn ParsedLintReport.parse(
         }
         total += 1u64
         if is_warn { warnings += 1u64 } else { advices += 1u64 }
-        if is_warn || severity == .IncludeAdvice {
+        if filter.keeps(is_warn, rule) {
+            if LintMetricSpec.parse(rule, message) is .Err(e) {
+                return .Err("${location}: ${e}")
+            }
             findings.push(RatchetFinding { rule, file, definition, line, message })
         }
     }
@@ -1296,7 +1813,7 @@ priv const LINT_JSON_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
 priv fn LintOptions.read_json_file(
     path: str,
-    severity: LintSeverity,
+    filter: LintFilter,
     label: str,
 ) -> Result<ParsedLintReport, str> needs { std.sys.Fs } {
     let bytes: std.bytes.Bytes = try {
@@ -1306,7 +1823,10 @@ priv fn LintOptions.read_json_file(
             return .Err("${label} '${path}': cannot read regular file (${kind})")
         },
     }
-    ParsedLintReport.parse(bytes.view_of(), severity, label)
+    match ParsedLintReport.parse(bytes.view_of(), filter, label) {
+        .Ok(p) => .Ok(p),
+        .Err(e) => .Err(LintRunError.message(move e)),
+    }
 }
 
 @derive(Copy)
@@ -1346,9 +1866,9 @@ priv fn LintOptions.run_blood(
     cwd: str,
     db: str,
     move targets: LintRunTargets,
-    severity: LintSeverity,
+    filter: LintFilter,
     side: LintSide,
-) -> Result<Vec<RatchetFinding>, str> needs { std.sys.Process } {
+) -> Result<Vec<RatchetFinding>, LintRunError> needs { std.sys.Process } {
     let label: str = side.label()
     let prefix: Vec<str> = ["--db", db.clone(), "lint", "--json"]
     let (operands, drop_not_found, required_files): (Vec<str>, bool, Vec<str>) = match move targets {
@@ -1363,7 +1883,7 @@ priv fn LintOptions.run_blood(
     }
     for f in operands {
         if f.starts_with("-") {
-            return .Err("${label} lint: refusing path starting with '-': ${f}")
+            return .Err(.Fatal { msg: "${label} lint: refusing path starting with '-': ${f}" })
         }
     }
     let batches: Vec<Vec<str>> = match ci_pkg_batch_raw(
@@ -1373,7 +1893,7 @@ priv fn LintOptions.run_blood(
         VERIFY_CMDLINE_MAX_BYTES,
     ) {
         .Ok(b) => b,
-        .Err(e) => return .Err("${label} lint: ${e}"),
+        .Err(e) => return .Err(.Fatal { msg: "${label} lint: ${e}" }),
     }
     let all_findings: Vec<RatchetFinding> = []
     for batch in move batches {
@@ -1384,10 +1904,10 @@ priv fn LintOptions.run_blood(
             for f in active { args.push(f.clone()) }
             let run: CiBytesRun = ci_exec_bytes(blood_abs, args.view_of(), cwd, .None)
             if !run.spawned {
-                return .Err("${label} lint failed to spawn: ${ci_first_output(run.stderr, "")}")
+                return .Err(.Fatal { msg: "${label} lint failed to spawn: ${ci_first_output(run.stderr, "")}" })
             }
             if run.truncated {
-                return .Err("${label} lint output was truncated or timed out")
+                return .Err(.Fatal { msg: "${label} lint output was truncated or timed out" })
             }
             if drop_not_found && run.code == 2u64 {
                 if ParsedLintReport.not_found_target(run.stdout.view_of()) is .Some(missing) {
@@ -1410,23 +1930,30 @@ priv fn LintOptions.run_blood(
             }
             let parsed: ParsedLintReport = match ParsedLintReport.parse(
                 run.stdout.view_of(),
-                severity,
+                filter,
                 "${label} lint",
             ) {
                 .Ok(p) => p,
-                .Err(e) => {
+                .Err(err) => {
+                    let is_src: bool = err is .SourceRefusal && run.code == 1u64
+                    let e: str = LintRunError.message(move err)
                     let detail: str = ci_first_output(run.stderr, "")
-                    if detail.len() > 0u64 {
-                        return .Err("${e} (exit ${run.code}): ${detail}")
+                    let msg: str = if detail.len() > 0u64 {
+                        "${e} (exit ${run.code}): ${detail}"
+                    } else {
+                        "${e} (exit ${run.code})"
                     }
-                    return .Err("${e} (exit ${run.code})")
+                    if is_src {
+                        return .Err(.SourceRefusal { msg })
+                    }
+                    return .Err(.Fatal { msg })
                 },
             }
             // `render_lint_with_contexts` exits 0 iff 0 warnings, and 1 iff >= 1 warning.
             let rc_ok: bool = (run.code == 0u64 && parsed.warnings == 0u64)
                 || (run.code == 1u64 && parsed.warnings > 0u64)
             if !rc_ok {
-                return .Err("${label} lint exited ${run.code} with ${parsed.warnings} warning(s) (expected 0 with 0 warnings, or 1 with >=1 warning)")
+                return .Err(.Fatal { msg: "${label} lint exited ${run.code} with ${parsed.warnings} warning(s) (expected 0 with 0 warnings, or 1 with >=1 warning)" })
             }
             all_findings.append_move(move parsed.findings)
             break
@@ -1522,9 +2049,9 @@ priv fn LintWorktree.add(
 }
 
 priv fn LintWorktree.merge_cleanup(
-    move res: Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str>,
+    move res: Result<LintLivePair, str>,
     move cleanup_error: Option<str>,
-) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str> {
+) -> Result<LintLivePair, str> {
     match move cleanup_error {
         .None => move res,
         .Some(cleanup) => match move res {
@@ -1581,24 +2108,24 @@ priv fn LintOptions.run_live_side(
     db: str,
     plan: DiffPlan,
     scopes: [str],
-    severity: LintSeverity,
+    filter: LintFilter,
     side: LintSide,
-) -> Result<Vec<RatchetFinding>, str> needs { std.sys.Fs, std.sys.Process } {
+) -> Result<Vec<RatchetFinding>, LintRunError> needs { std.sys.Fs, std.sys.Process } {
     if !plan.config_changed {
         let files: Vec<str> = match side {
             .Head => plan.head_files.clone(),
             .Base => plan.base_files.clone(),
         }
         return LintOptions.run_blood(
-            blood_abs, cwd, db, move .ChangedFiles { manifest: .None, files }, severity, side,
+            blood_abs, cwd, db, move .ChangedFiles { manifest: .None, files }, filter, side,
         )
     }
     let manifest: str = match LintOptions.root_manifest_target(cwd) {
         .Ok(.Some(m)) => m,
-        .Ok(.None) => return .Err(
-            "${side.label()} lint: cannot anchor root ${LINT_CONFIG_FILE} without a root workspace.blood or package.blood at '${cwd}'",
-        ),
-        .Err(e) => return .Err(e),
+        .Ok(.None) => return .Err(.Fatal {
+            msg: "${side.label()} lint: cannot anchor root ${LINT_CONFIG_FILE} without a root workspace.blood or package.blood at '${cwd}'",
+        }),
+        .Err(e) => return .Err(.Fatal { msg: e }),
     }
     let scope_ops: Vec<str> = if scopes.len() == 0u64 {
         ["."]
@@ -1616,7 +2143,7 @@ priv fn LintOptions.run_live_side(
         cwd,
         db,
         move .ConfigScopes { manifest: manifest.clone(), scopes: scope_ops, required_files },
-        severity,
+        filter,
         side,
     ) {
         .Ok(found) => found,
@@ -1631,7 +2158,7 @@ priv fn LintOptions.run_live_side(
             cwd,
             db,
             move .ChangedFiles { manifest: .Some(manifest), files: plan.head_files.clone() },
-            severity,
+            filter,
             side,
         ) is .Err(e) {
             return .Err(e)
@@ -1646,8 +2173,8 @@ priv fn LintOptions.run_live_inner(
     blood_abs: str,
     resolved: ResolvedDiff,
     scopes: [str],
-    severity: LintSeverity,
-) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str>
+    filter: LintFilter,
+) -> Result<LintLivePair, str>
     needs { std.sys.Fs, std.sys.Process }
 {
     let flavor: std.path.PathFlavor = std.path.host_flavor()
@@ -1664,16 +2191,17 @@ priv fn LintOptions.run_live_inner(
         ),
     }
 
+    // HEAD refusals (including source refusals) always stay fail-closed (exit 2).
     let head_findings: Vec<RatchetFinding> = match LintOptions.run_live_side(
-        blood_abs, head_cwd, head_db, resolved.plan, scopes, severity, .Head,
+        blood_abs, head_cwd, head_db, resolved.plan, scopes, filter, .Head,
     ) {
         .Ok(found) => found,
-        .Err(e) => return .Err(e),
+        .Err(e) => return .Err(LintRunError.message(move e)),
     }
     if head_findings.len() == 0u64
         || (!resolved.plan.config_changed && resolved.plan.base_files.len() == 0u64)
     {
-        return .Ok(([], head_findings))
+        return .Ok(LintLivePair { base: [], head: head_findings, base_refusal: .None })
     }
 
     let prep_base: Result<(), str> = if worktree.registered {
@@ -1683,13 +2211,16 @@ priv fn LintOptions.run_live_inner(
     }
     if prep_base is .Err(e) { return .Err(e) }
 
-    let base_findings: Vec<RatchetFinding> = match LintOptions.run_live_side(
-        blood_abs, worktree.path, base_db, resolved.plan, scopes, severity, .Base,
+    // When a breaking compiler/std change makes HEAD's compiler reject BASE source (exit 1
+    // `query-v2` `load`/`check` `V2Report` refusal), BASE is not comparable: record `base_refusal`
+    // instead of exiting 2. All other BASE errors remain fail-closed.
+    match LintOptions.run_live_side(
+        blood_abs, worktree.path, base_db, resolved.plan, scopes, filter, .Base,
     ) {
-        .Ok(found) => found,
-        .Err(e) => return .Err(e),
+        .Ok(base_findings) => .Ok(LintLivePair { base: base_findings, head: head_findings, base_refusal: .None }),
+        .Err(.SourceRefusal { msg }) => .Ok(LintLivePair { base: [], head: head_findings, base_refusal: .Some(msg) }),
+        .Err(.Fatal { msg }) => .Err(msg),
     }
-    .Ok((base_findings, head_findings))
 }
 
 /// Runs `blood lint --json` on HEAD (and on BASE only when HEAD has active findings and BASE has
@@ -1704,12 +2235,12 @@ priv fn LintOptions.run_live(
     scopes: [str],
     blood_bin: str,
     db_dir: Option<str>,
-    severity: LintSeverity,
-) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str>
+    filter: LintFilter,
+) -> Result<LintLivePair, str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     if resolved.plan.head_files.len() == 0u64 && !resolved.plan.config_changed {
-        return .Ok(([], []))
+        return .Ok(LintLivePair { base: [], head: [], base_refusal: .None })
     }
     let blood_abs: str = match ci_resolve_tool_bin(blood_bin) {
         .Ok(path) => path,
@@ -1741,8 +2272,8 @@ priv fn LintOptions.run_live(
         path: std.path.join_in(std.path.host_flavor(), tmp, "wt"),
         registered: false,
     }
-    let res: Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str> = LintOptions.run_live_inner(
-        mut worktree, db_root, blood_abs, resolved, scopes, severity,
+    let res: Result<LintLivePair, str> = LintOptions.run_live_inner(
+        mut worktree, db_root, blood_abs, resolved, scopes, filter,
     )
     let cleanup_error: Option<str> = if worktree.registered { worktree.remove() } else { .None }
     ci_remove_tree_quiet(tmp)
@@ -1774,10 +2305,10 @@ priv fn LintOptions.run_json(
     scopes: [str],
     head_path: str,
     base_path: Option<str>,
-    severity: LintSeverity,
+    filter: LintFilter,
 ) -> Result<(Vec<RatchetFinding>, Vec<RatchetFinding>), str> needs { std.sys.Fs } {
     let head_parsed: ParsedLintReport = match LintOptions.read_json_file(
-        head_path, severity, "--head-json",
+        head_path, filter, "--head-json",
     ) {
         .Ok(parsed) => parsed,
         .Err(e) => return .Err(e),
@@ -1791,7 +2322,7 @@ priv fn LintOptions.run_json(
         )
     }
     let base_findings: Vec<RatchetFinding> = match base_path {
-        .Some(base_file) => match LintOptions.read_json_file(base_file, severity, "--base-json") {
+        .Some(base_file) => match LintOptions.read_json_file(base_file, filter, "--base-json") {
             .Ok(parsed) => if resolved.plan.config_changed {
                 LintOptions.filter_scope(parsed.findings.view_of(), scopes)
             } else {
@@ -1814,10 +2345,214 @@ priv fn LintOptions.run_json(
     .Ok((base_findings, head_findings))
 }
 
+/// Lists every directory containing a regular `package.blood` manifest at `oid` (one `git ls-tree`
+/// call), returning `(subdir_roots, has_root_manifest)`.
+priv fn LintOptions.commit_pkg_roots(
+    root: str,
+    oid: str,
+) -> Result<(std.BTreeSet<str>, bool), str> needs { std.sys.Process } {
+    let run: CiBytesRun = ci_git_exec_bytes(
+        ["-c", "core.quotepath=false", "ls-tree", "-r", "--full-tree", "-z", oid.clone()],
+        root,
+        .None,
+    )
+    if !run.spawned || run.truncated || run.code != 0u64 {
+        return .Err("git ls-tree package.blood failed at ${oid}: ${ci_first_output(run.stderr, "")}")
+    }
+    let recs: Vec<str> = match ci_split_nul_strings(run.stdout.view_of()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("git ls-tree parse error at ${oid}: ${e}"),
+    }
+    let files: std.BTreeSet<str> = std.BTreeSet.new()
+    let has_root: bool = false
+    for rec in recs {
+        // `git ls-tree -r -z` emits `<mode> <type> <oid>\t<path>`; keep only regular blobs.
+        if !(rec.starts_with("100644 blob ") || rec.starts_with("100755 blob ")) { continue }
+        if !(rec.ends_with("\tpackage.blood") || rec.ends_with("/package.blood")) { continue }
+        let tab: u64 = 0u64
+        while tab < rec.len() && rec.byte(tab) != '\t' { tab += 1u64 }
+        if tab >= rec.len() { continue }
+        let entry: str = rec[(tab + 1u64)..rec.len()].clone()
+        if entry == "package.blood" {
+            has_root = true
+        } else {
+            let _ = files.insert(move entry)
+        }
+    }
+    .Ok((ci_select_package_roots(files), has_root))
+}
+
+/// Resolves the nearest enclosing `package.blood` directory for `rel_path` in the live worktree,
+/// returning `""` when none exists (or `"."` for a repository-root `package.blood`).
+priv fn LintOptions.worktree_owning_pkg(
+    root: str,
+    rel_path: str,
+    mut cache: std.BTreeMap<str, bool>,
+) -> str needs { std.sys.Fs } {
+    let cur: str = ci_select_parent_dir(rel_path)
+    loop {
+        let manifest: str = if cur.len() == 0u64 {
+            "${root}/package.blood"
+        } else {
+            "${root}/${cur}/package.blood"
+        }
+        let exists: bool = match cache.get_cloned(cur) {
+            .Some(v) => v,
+            .None => {
+                let v: bool = kz_is_regular_file(manifest)
+                cache.insert(cur.clone(), v)
+                v
+            },
+        }
+        if exists {
+            return if cur.len() == 0u64 { "." } else { cur }
+        }
+        if cur.len() == 0u64 { return "" }
+        cur = ci_select_parent_dir(cur)
+    }
+}
+
+priv fn LintOptions.commit_owning_pkg(
+    rel_path: str,
+    roots: std.BTreeSet<str>,
+    has_root: bool,
+) -> str {
+    let found: str = ci_select_owning_pkg_root(rel_path, roots)
+    if found.len() > 0u64 { found } else if has_root { "." } else { "" }
+}
+
+/// Records the sole bucket file for `key`, or `""` once `key` appears in two distinct buckets.
+priv fn LintOptions.record_unique_bucket(
+    mut seen: std.BTreeMap<str, str>,
+    key: str,
+    bucket: str,
+) {
+    match seen.get_cloned(key) {
+        .None => { seen.insert(key.clone(), bucket.clone()) },
+        .Some(prev) => {
+            if prev.len() > 0u64 && prev != bucket {
+                seen.insert(key.clone(), "")
+            }
+        },
+    }
+}
+
+/// Remaps `base_findings` for unambiguous intra-package definition moves (a non-empty `def_name`
+/// and `rule` appearing in exactly one BASE bucket and exactly one distinct HEAD bucket under the
+/// same nearest enclosing regular `package.blood`) onto the HEAD bucket so `ratchet_diff_findings`
+/// and `LintMetricSpec.match_bucket` credit sibling and non-descendant splits unchanged.
+/// Ambiguous labels (present in multiple files on either side, such as duplicate `priv` labels or
+/// an in-place growth alongside a new copy), empty `def_name`, spanless findings, manifest-less
+/// files, files whose enclosing `package.blood` changed, and cross-package renames stay untouched
+/// so ordinary file/rename/ancestor-split matching applies.
+priv fn LintOptions.remap_moved_defs(
+    root: str,
+    resolved: ResolvedDiff,
+    mut base_findings: Vec<RatchetFinding>,
+    head_findings: [RatchetFinding],
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    if base_findings.len() == 0u64 || head_findings.len() == 0u64 { return .Ok(()) }
+    let (base_roots, base_has_root): (std.BTreeSet<str>, bool) =
+        match LintOptions.commit_pkg_roots(root, resolved.base_sha) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+    let head_commit_roots: Option<(std.BTreeSet<str>, bool)> = match resolved.head {
+        .Commit { rev } => match LintOptions.commit_pkg_roots(root, rev) {
+            .Ok(v) => .Some(v),
+            .Err(e) => return .Err(e),
+        },
+        .Worktree => .None,
+    }
+    let wt_cache: std.BTreeMap<str, bool> = std.BTreeMap.new()
+    let split_map: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for sp in resolved.splits {
+        split_map.insert(HeadItem.norm_path(sp.from), HeadItem.norm_path(sp.to))
+    }
+    let cross_pkg_base: std.BTreeSet<str> = std.BTreeSet.new()
+    let cross_pkg_head: std.BTreeSet<str> = std.BTreeSet.new()
+    for ren in resolved.plan.renames {
+        let bp: str = LintOptions.commit_owning_pkg(ren.from, base_roots, base_has_root)
+        let hp: str = match head_commit_roots {
+            .Some((hr, hroot)) => LintOptions.commit_owning_pkg(ren.to, hr, hroot),
+            .None => LintOptions.worktree_owning_pkg(root, ren.to, mut wt_cache),
+        }
+        if bp != hp {
+            let _ = cross_pkg_base.insert(HeadItem.norm_path(ren.from))
+            let _ = cross_pkg_head.insert(HeadItem.norm_path(ren.to))
+        }
+    }
+
+    let base_sole: std.BTreeMap<str, str> = std.BTreeMap.new()
+    // Reserve every (rule, bucket, definition) with BASE credit after ordinary rename
+    // normalization (regardless of BASE package, including removed nested manifests,
+    // cross-package renames, and manifest-less files) so a remap cannot stack onto it.
+    let base_occupied: std.BTreeSet<str> = std.BTreeSet.new()
+    let base_item_keys: Vec<str> = Vec.with_capacity(base_findings.len())
+    for bf in base_findings {
+        if bf.definition.len() == 0u64 || bf.file.len() == 0u64 {
+            base_item_keys.push("")
+            continue
+        }
+        let raw: str = HeadItem.norm_path(bf.file)
+        let bucket: str = resolved.plan.rename_from.get_cloned(raw) ?? raw.clone()
+        let _ = base_occupied.insert(HeadItem.bucket_key(bf.rule, bucket, bf.definition))
+        if cross_pkg_base.contains(raw) {
+            base_item_keys.push("")
+            continue
+        }
+        let pkg: str = LintOptions.commit_owning_pkg(raw, base_roots, base_has_root)
+        if pkg.len() == 0u64 {
+            base_item_keys.push("")
+            continue
+        }
+        let k: str = HeadItem.bucket_key(bf.rule, pkg, bf.definition)
+        LintOptions.record_unique_bucket(mut base_sole, k, bucket)
+        base_item_keys.push(k)
+    }
+
+    let head_sole: std.BTreeMap<str, str> = std.BTreeMap.new()
+    // Reserve every (rule, bucket, definition) still present in HEAD (regardless of HEAD package)
+    // so adding a nested manifest cannot steal in-place BASE credit away to a sibling file.
+    let head_occupied: std.BTreeSet<str> = std.BTreeSet.new()
+    for hf in head_findings {
+        if hf.definition.len() == 0u64 || hf.file.len() == 0u64 { continue }
+        let raw: str = HeadItem.norm_path(hf.file)
+        let bucket: str = split_map.get_cloned(raw) ?? raw.clone()
+        let _ = head_occupied.insert(HeadItem.bucket_key(hf.rule, bucket, hf.definition))
+        if cross_pkg_head.contains(raw) { continue }
+        let pkg: str = match head_commit_roots {
+            .Some((hr, hroot)) => LintOptions.commit_owning_pkg(raw, hr, hroot),
+            .None => LintOptions.worktree_owning_pkg(root, raw, mut wt_cache),
+        }
+        if pkg.len() == 0u64 { continue }
+        let k: str = HeadItem.bucket_key(hf.rule, pkg, hf.definition)
+        LintOptions.record_unique_bucket(mut head_sole, k, bucket)
+    }
+
+    for i in 0u64..base_findings.len() {
+        let k: str = base_item_keys[i]
+        if k.len() == 0u64 { continue }
+        let bb: str = base_sole.get_cloned(k) ?? ""
+        let hb: str = head_sole.get_cloned(k) ?? ""
+        // Skip if `hb` is the source of an unrelated rename (so `ratchet_diff_findings` does not
+        // redirect the remapped base finding through `rename_map`), if `hb` already holds BASE
+        // credit for the same (rule, definition), or if `bb` still holds a HEAD finding for it.
+        if bb.len() > 0u64 && hb.len() > 0u64 && bb != hb
+            && resolved.plan.rename_from.get_view(hb) is .None
+            && !base_occupied.contains(HeadItem.bucket_key(base_findings[i].rule, hb, base_findings[i].definition))
+            && !head_occupied.contains(HeadItem.bucket_key(base_findings[i].rule, bb, base_findings[i].definition))
+        {
+            base_findings[i].file = hb
+        }
+    }
+    .Ok(())
+}
+
 priv fn LintOptions.run(
     options: LintOptions,
     req: RatchetDiffRequest,
-) -> Result<RatchetDiffReport, str>
+) -> Result<(RatchetDiffReport, Option<BaseRefusal>), str>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
 {
     let resolved: ResolvedDiff = match ResolvedDiff.prepare(
@@ -1827,50 +2562,114 @@ priv fn LintOptions.run(
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let (base_findings, head_findings): (Vec<RatchetFinding>, Vec<RatchetFinding>) =
-        match options.source {
-            .Live { blood_bin, db_dir } => match LintOptions.run_live(
-                req.root, resolved, options.scopes.view_of(), blood_bin, db_dir, options.severity,
-            ) {
-                .Ok(pair) => pair,
-                .Err(e) => return .Err(e),
-            },
-            .Json { head_path, base_path } => match LintOptions.run_json(
-                resolved, options.scopes.view_of(), head_path, base_path, options.severity,
-            ) {
-                .Ok(pair) => pair,
-                .Err(e) => return .Err(e),
-            },
-        }
-    .Ok(resolved.finish(LINT_RATCHET_RULE, base_findings.view_of(), head_findings.view_of()))
+    let pair: LintLivePair = match options.source {
+        .Live { blood_bin, db_dir } => match LintOptions.run_live(
+            req.root, resolved, options.scopes.view_of(), blood_bin, db_dir, options.filter,
+        ) {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        },
+        .Json { head_path, base_path } => match LintOptions.run_json(
+            resolved, options.scopes.view_of(), head_path, base_path, options.filter,
+        ) {
+            .Ok((base, head)) => LintLivePair { base, head, base_refusal: .None },
+            .Err(e) => return .Err(e),
+        },
+    }
+    let refusal: Option<BaseRefusal> = match pair.base_refusal {
+        .Some(msg) => {
+            let split_children: std.BTreeSet<str> = std.BTreeSet.new()
+            for sp in resolved.splits {
+                let _ = split_children.insert(HeadItem.norm_path(sp.from))
+            }
+            let new_files: std.BTreeSet<str> = std.BTreeSet.new()
+            for af in resolved.plan.added_files {
+                let norm: str = HeadItem.norm_path(af)
+                if !split_children.contains(norm) {
+                    let _ = new_files.insert(move norm)
+                }
+            }
+            .Some(BaseRefusal { msg, new_files })
+        },
+        .None => .None,
+    }
+    let base_findings: Vec<RatchetFinding> = pair.base
+    let head_findings: Vec<RatchetFinding> = pair.head
+    if LintOptions.remap_moved_defs(req.root, resolved, mut base_findings, head_findings.view_of()) is .Err(e) {
+        return .Err(e)
+    }
+    let report: RatchetDiffReport = resolved.finish(
+        LINT_RATCHET_RULE, base_findings.view_of(), head_findings.view_of(),
+    )
+    .Ok((report, refusal))
 }
 
 /// Renders `report` as human-readable text or pretty JSON, paired with its process exit code.
+/// When `enforce_rules` is non-empty, `mode == .Enforce` exits 1 (`status: "fail"`) iff at least
+/// one regression matches `enforce_rules`; other tracked regressions still render as
+/// `status: "shadow-fail"` with exit 0. Under `mode == .Shadow`, always exits 0 while still
+/// reporting `enforced_added` for dry-runs.
 pub fn RatchetDiffReport.render(
     report: RatchetDiffReport,
     mode: RatchetDiffMode,
     format: OutputFormat,
+    enforce_rules: [str],
 ) -> (u8, str) {
-    let exit_code: u8 = if report.added > 0u64 && mode == .Enforce { 1u8 } else { 0u8 }
+    report.render_inner(mode, format, enforce_rules, .None)
+}
+
+priv fn RatchetDiffReport.render_inner(
+    report: RatchetDiffReport,
+    mode: RatchetDiffMode,
+    format: OutputFormat,
+    enforce_rules: [str],
+    base_refusal: Option<BaseRefusal>,
+) -> (u8, str) {
+    let scoped: bool = enforce_rules.len() > 0u64
+    let enforced_added: u64 = 0u64
+    let blocking_added: u64 = 0u64
+    for reg in report.regressions {
+        if scoped && !ci_vec_contains(enforce_rules, reg.rule) { continue }
+        enforced_added += 1u64
+        let is_blocking: bool = match base_refusal {
+            .None => true,
+            .Some(refused) => refused.new_files.contains(HeadItem.norm_path(reg.file)),
+        }
+        if is_blocking { blocking_added += 1u64 }
+    }
+    if !scoped && (base_refusal is .None) {
+        enforced_added = report.added
+        blocking_added = report.added
+    }
+    let exit_code: u8 = if blocking_added > 0u64 && mode == .Enforce { 1u8 } else { 0u8 }
     let mode_name: str = if mode == .Shadow { "shadow" } else { "enforce" }
     let status: str = if report.added == 0u64 {
         "pass"
-    } else if mode == .Shadow {
-        "shadow-fail"
-    } else {
+    } else if exit_code == 1u8 {
         "fail"
+    } else {
+        "shadow-fail"
     }
     match format {
         .Json => {
+            let rules_out: Vec<str> = Vec.with_capacity(enforce_rules.len())
+            for r in enforce_rules { rules_out.push(r.clone()) }
             let env: JsonEnvelope = JsonEnvelope {
                 mode: mode_name,
                 status,
+                enforced_rules: rules_out,
+                enforced_added,
+                base_refusal: match base_refusal {
+                    .Some(refused) => .Some(refused.msg.clone()),
+                    .None => .None,
+                },
                 report: report.clone(),
             }
             (exit_code, "${std.json.encode_pretty(env)}\n")
         },
         .Human => {
-            let prefix: str = if mode == .Shadow { "shadow: " } else { "" }
+            let is_shadow_out: bool = mode == .Shadow || (report.added > 0u64 && exit_code == 0u8)
+            let prefix: str = if is_shadow_out { "shadow: " } else { "" }
             let short: str = RatchetHead.short_sha(report.base_sha)
             let label: str = if report.rule.len() > 0u64 { report.rule.clone() } else { "ratchet" }
             if report.added == 0u64 {
@@ -1879,12 +2678,27 @@ pub fn RatchetDiffReport.render(
                 line.push(" -${report.resolved} resolved; ${report.changed_files} file(s))\n")
                 return (exit_code, line)
             }
-            let out: str = ""
+            let out: str = match base_refusal {
+                .Some(refused) => "warning: base not comparable (${refused.msg}); only newly added non-split files block\n",
+                .None => "",
+            }
             for reg in report.regressions {
-                out.push("${reg.file}:${reg.line}: [${reg.rule}] ${reg.definition}")
+                let tag: str = if !scoped {
+                    ""
+                } else if ci_vec_contains(enforce_rules, reg.rule) {
+                    "(enforced) "
+                } else {
+                    "(shadow) "
+                }
+                out.push("${reg.file}:${reg.line}: [${reg.rule}] ${tag}${reg.definition}")
                 out.push(" (occurrence ${reg.occurrence}): ${reg.message}\n")
             }
-            out.push("${prefix}ratchet: ${report.added} new ${label} finding(s) vs ${short}")
+            out.push("${prefix}ratchet: ${report.added} new ${label} finding(s)")
+            if scoped {
+                let shadow_added: u64 = report.added - enforced_added
+                out.push(" (${enforced_added} enforced, ${shadow_added} shadow)")
+            }
+            out.push(" vs ${short}")
             out.push(" (${report.base_total} -> ${report.head_total},")
             out.push(" -${report.resolved} resolved; ${report.changed_files} file(s))\n")
             (exit_code, out)
@@ -1926,6 +2740,8 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
     let head_json: Option<str> = .None
     let base_json: Option<str> = .None
     let scopes: Vec<str> = []
+    let symbols: Vec<str> = []
+    let enforce_rules: Vec<str> = []
     let severity: LintSeverity = .WarningsOnly
     let i: u64 = 0u64
     while i < args.len() {
@@ -1991,21 +2807,53 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
                 .Ok(.Some(v)) => { base_json = .Some(v); continue },
                 .Ok(.None) => {},
             }
+            match CliOptions.take_value(args, tok, "--enforce-rule", mut i) {
+                .Err(msg) => return .Err { msg },
+                .Ok(.Some(v)) => {
+                    if !LintFilter.is_valid_rule_code(v) {
+                        return .Err { msg: "invalid --enforce-rule '${v}' (expected lowercase snake_case rule code)" }
+                    }
+                    enforce_rules.push(v)
+                    continue
+                },
+                .Ok(.None) => {},
+            }
+            match CliOptions.take_value(args, tok, "--symbol", mut i) {
+                .Err(msg) => return .Err { msg },
+                .Ok(.Some(v)) => {
+                    if !sym_is_valid_symbol(v) {
+                        return .Err { msg: "invalid --symbol '${v}' (expected dotted ASCII identifier path)" }
+                    }
+                    symbols.push(v)
+                    continue
+                },
+                .Ok(.None) => {},
+            }
             return .Err { msg: "unknown option '${tok}'" }
         }
     }
     if base_ref.len() == 0u64 { return .Err { msg: "--base REF is required" } }
-    let has_lint_flag: bool = blood_bin is .Some(_) || db_dir is .Some(_)
+    let has_lint_only_flag: bool = blood_bin is .Some(_) || db_dir is .Some(_)
         || head_json is .Some(_) || base_json is .Some(_)
-        || scopes.len() > 0u64 || severity == .IncludeAdvice
+        || severity == .IncludeAdvice
+        || enforce_rules.len() > 0u64
+    if symbols.len() > 0u64 && ratchet != SYMBOL_RATCHET_RULE {
+        return .Err { msg: "--symbol requires --ratchet ${SYMBOL_RATCHET_RULE}" }
+    }
     let spec: RatchetSpec = if ratchet == STD_SILENT_CLONE_RULE {
-        if has_lint_flag {
+        if has_lint_only_flag {
             return .Err { msg: "lint options require --ratchet ${LINT_RATCHET_RULE}" }
+        }
+        if scopes.len() > 0u64 {
+            return .Err { msg: "--scope requires --ratchet ${LINT_RATCHET_RULE}, ${SYMBOL_RATCHET_RULE}, or ${PUB_BYTES_RATCHET_RULE}" }
         }
         .StdSilentClone
     } else if ratchet == FOLDER_SHAPE_RATCHET_RULE {
-        if has_lint_flag {
+        if has_lint_only_flag {
             return .Err { msg: "lint options require --ratchet ${LINT_RATCHET_RULE}" }
+        }
+        if scopes.len() > 0u64 {
+            return .Err { msg: "--scope requires --ratchet ${LINT_RATCHET_RULE}, ${SYMBOL_RATCHET_RULE}, or ${PUB_BYTES_RATCHET_RULE}" }
         }
         .FolderShape
     } else if ratchet == LINT_RATCHET_RULE {
@@ -2025,10 +2873,29 @@ priv fn CliOptions.parse(args: [str]) -> ParseResult {
         }
         ci_sort_dedup(mut scopes)
         scopes = DiffScope.collapse_scopes(scopes.view_of())
-        .Lint { options: LintOptions { source, scopes, severity } }
+        ci_sort_dedup(mut enforce_rules)
+        .Lint { options: LintOptions { source, scopes, filter: LintFilter { severity, enforce_rules } } }
+    } else if ratchet == SYMBOL_RATCHET_RULE {
+        if has_lint_only_flag {
+            return .Err { msg: "lint options require --ratchet ${LINT_RATCHET_RULE}" }
+        }
+        if symbols.len() == 0u64 {
+            return .Err { msg: "--symbol SYM is required for --ratchet ${SYMBOL_RATCHET_RULE}" }
+        }
+        ci_sort_dedup(mut symbols)
+        ci_sort_dedup(mut scopes)
+        scopes = DiffScope.collapse_scopes(scopes.view_of())
+        .Symbol { symbols, scopes }
+    } else if ratchet == PUB_BYTES_RATCHET_RULE {
+        if has_lint_only_flag {
+            return .Err { msg: "lint options require --ratchet ${LINT_RATCHET_RULE}" }
+        }
+        ci_sort_dedup(mut scopes)
+        scopes = DiffScope.collapse_scopes(scopes.view_of())
+        .PubBytes { scopes }
     } else {
         return .Err {
-            msg: "unknown ratchet '${ratchet}' (supported: ${STD_SILENT_CLONE_RULE}, ${FOLDER_SHAPE_RATCHET_RULE}, ${LINT_RATCHET_RULE})",
+            msg: "unknown ratchet '${ratchet}' (supported: ${STD_SILENT_CLONE_RULE}, ${FOLDER_SHAPE_RATCHET_RULE}, ${LINT_RATCHET_RULE}, ${SYMBOL_RATCHET_RULE}, ${PUB_BYTES_RATCHET_RULE})",
         }
     }
     .Run { options: CliOptions { base_ref, head_rev, root_dir, spec, mode, format } }
@@ -2052,36 +2919,11 @@ pub fn run_ci_ratchet_diff(
             return 2u8
         }
     }
-    let root: str = match options.root_dir {
-        .Some(dir) => {
-            let top: CiRun = ci_git_exec(["rev-parse", "--is-inside-work-tree", "--show-prefix"], dir, .None)
-            if !top.spawned || top.code != 0u64 {
-                std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: --root ${std.text.fmt_quoted(dir)} is not a git work tree")
-                return 2u8
-            }
-            let .Some(pair) = (try std.text.split_once(top.stdout, "\n")).ok() else {
-                std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: --root ${std.text.fmt_quoted(dir)} is not a git work tree")
-                return 2u8
-            }
-            if kz_trim_nl(pair.before) != "true" || pair.after.len() == 0u64 {
-                std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: --root ${std.text.fmt_quoted(dir)} is not a git work tree")
-                return 2u8
-            }
-            if pair.after != "\n" && pair.after != "\r\n" {
-                let prefix: str = kz_trim_nl(pair.after)
-                std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: --root ${std.text.fmt_quoted(dir)} must be the git repository top-level (inside ${std.text.fmt_quoted(prefix)})")
-                return 2u8
-            }
-            dir
-        },
-        .None => {
-            let top: CiRun = ci_git_exec(["rev-parse", "--show-toplevel"], "", .None)
-            let trimmed: str = kz_trim_nl(top.stdout)
-            if !top.spawned || top.code != 0u64 || trimmed.len() == 0u64 {
-                std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: not inside a git work tree")
-                return 2u8
-            }
-            trimmed
+    let root: str = match ci_resolve_git_toplevel(options.root_dir, "blood-dev ci ratchet-diff", .None) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln(msg)
+            return 2u8
         },
     }
     let head: RatchetHead = match options.head_rev {
@@ -2089,10 +2931,23 @@ pub fn run_ci_ratchet_diff(
         .None => .Worktree,
     }
     let req: RatchetDiffRequest = RatchetDiffRequest { root, base_ref: options.base_ref, head }
+    let enforce_rules: Vec<str> = match options.spec {
+        .Lint { options: lint_options } => lint_options.filter.enforce_rules.clone(),
+        _ => [],
+    }
+    let base_refusal: Option<BaseRefusal> = .None
     let res: Result<RatchetDiffReport, str> = match options.spec {
         .StdSilentClone => ratchet_diff_std_silent_clone(req),
         .FolderShape => ratchet_diff_folder_shape(req),
-        .Lint { options: lint_options } => lint_options.run(req),
+        .Lint { options: lint_options } => match lint_options.run(req) {
+            .Ok((r, refused)) => {
+                base_refusal = refused
+                .Ok(r)
+            },
+            .Err(e) => .Err(e),
+        },
+        .Symbol { symbols, scopes } => ratchet_diff_symbol(req, symbols.view_of(), scopes.view_of()),
+        .PubBytes { scopes } => ratchet_diff_pub_bytes(req, scopes.view_of()),
     }
     let report: RatchetDiffReport = match res {
         .Ok(r) => r,
@@ -2101,7 +2956,13 @@ pub fn run_ci_ratchet_diff(
             return 2u8
         },
     }
-    let (code, text): (u8, str) = report.render(options.mode, options.format)
+    let (code, text): (u8, str) = match base_refusal {
+        .Some(refused) => {
+            std.sys.Stdio.eprintln("blood-dev ci ratchet-diff: warning: base not comparable (${refused.msg}); only newly added non-split files block")
+            report.render_inner(options.mode, options.format, enforce_rules.view_of(), .Some(refused))
+        },
+        .None => report.render(options.mode, options.format, enforce_rules.view_of()),
+    }
     let wrote: u8 = ci_write_out(text)
     if wrote != 0u8 { return wrote }
     code

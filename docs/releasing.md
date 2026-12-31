@@ -1,7 +1,7 @@
 # Releasing
 
-Two GitHub Actions workflows publish releases: one for the command-line tools in `apps/`, one for
-the compiler. Both run on `dev` or `production`, and neither changes a file it has already published.
+Two workflows publish releases: one for CLI tools in `apps/`, one for the compiler. Both run on
+`dev` or `production` and never overwrite a published file.
 
 ## Release a tool
 
@@ -44,25 +44,23 @@ from the AUR or `anomalyco/tap/<tool>` with Homebrew.
 
 ## Release the compiler
 
-The version is in [`compiler/ir/version.blood`](../compiler/ir/version.blood) and the tag is
-`v<version>`.
+Version lives in [`compiler/ir/version.blood`](../compiler/ir/version.blood); tag is `v<version>`.
 
-1. Bump `compiler/ir/version.blood` (`.github/workflows/windows.yml` reads it automatically).
-2. Run `sh tools/release-diff.sh`. It lists API changes, commits and breaking changes. Write
-   `releases/pending/v<version>.md` from them, 4 KB at most, and check it with
-   `blood-dev release-diff --check releases/pending/v<version>.md`.
-3. Merge both, then start the release:
+1. Bump `compiler/ir/version.blood` (read by `windows.yml`) and `SDK_VERSION` in `pkg/otel/attribute.blood`.
+2. Run `blood-dev release-diff --draft`; write and check both files in `releases/pending/`:
+   - `v<version>.upgrade.md` (migration sheet for `UPGRADE.md`, max 64 KiB): `blood-dev release-diff --check releases/pending/v<version>.upgrade.md`.
+   - `v<version>.md` (user-facing release notes, uncapped): `blood-dev release-diff --check releases/pending/v<version>.md --max-bytes 0`.
+3. Merge, then start the release:
 
    ```sh
    gh workflow run compiler-release.yml --ref dev -f publish=true -f tag=v<version>
    ```
 
-4. Review and merge the `ci/seed-v<version>` pull request it opens. That moves the pinned compiler in
-   `.github/release/seed.json` and the version in `skills/blood/SKILL.md`, and files the release notes under
-   `releases/`.
+4. Review and merge the `ci/seed-v<version>` PR it opens. It bumps `.github/release/seed.json` and
+   `skills/blood/SKILL.md`, archives the notes under `releases/`, and removes both pending files.
 
 Each version can be released once, from `dev` or from `production` (`--ref production`), and GitHub
-marks it as the latest release either way. In the public `anomalyco/blood` repository, a run also
+marks it latest either way. In the public `anomalyco/blood` repository, a run also
 updates the release service: the `dev` channel from `dev`, and `stable` from `production` or a `v*`
 tag. Before publishing, the workflow checks that the commit's `.github/workflows/` matches the default
 branch, so keep `production` in step with it.
@@ -81,14 +79,14 @@ To try `blood pkg add` before the tag is public, export `BLOOD_PKG_OFFICIAL_REPO
 | `mirror_tag` | Public repository only, with `publish` off: copy a published tag to the release service without rebuilding it |
 
 A release holds the Linux x86-64, Linux arm64, macOS arm64 and Windows x86-64 archives,
-`SHA256SUMS.txt`, `UPGRADE.md` (your notes), `api-diff.txt` and `api-sigs.tar.gz`.
+`SHA256SUMS.txt`, `UPGRADE.md`, `api-diff.txt` and `api-sigs.tar.gz`.
 
 ### When a release fails
 
 - **Before the tag exists:** the log names a leftover draft. Delete the draft and run it again.
 - **After the tag exists:** nothing can be replaced. Fix the problem in a new version.
-- **CI doesn't start on the seed pull request:** close and reopen it. If Actions may not open pull
-  requests, the log has the `gh pr create` command to run.
+- **CI doesn't start on the seed PR:** close and reopen it. If Actions cannot open PRs, run the
+  `gh pr create` command from the log.
 
 ### Windows
 
@@ -107,11 +105,11 @@ it.
 - The compiler trusts the bundled proof of `std` by its file times; if those are lost, a user's first check
   verifies `std` again. Tar archives keep them with the pax format, and the Windows ZIP lists them in
   `.blood-proof-mtimes`. `tools/check-packaged-std.sh` tests this in an empty home directory.
-- Keep an installed `std-store/` read-only. To delete one, run `chmod -R u+rwX` on it first.
+- Linux and macOS archives keep `std-store/` sealed (`0444`/`0555` files, `0755` dirs); plain `rm -rf` removes it.
 - The compiler pinned in `.github/release/seed.json` builds the new one from only the packages in
   `tools/bootstrap-members.txt`, so other packages can't break that step. The archive and its checks also
   use `apps/bdev`, `pkg/tar`, `pkg/toml` and `pkg/tls`, so those four can still stop a release.
-- `tools/check-release-tarball.sh --strict` must pass on every archive.
+- `blood-dev release-check --strict` must pass on every archive.
 - `tools/build-linux-compiler-release.sh` documents the Linux build. It links against glibc 2.28,
   so `blood` needs no symbol newer than 2.27.
 
@@ -147,7 +145,7 @@ In GitHub Actions:
 - uses: anomalyco/blood/.github/actions/setup-blood@v<version>
 ```
 
-It reads the `toolchain` pin and caches the compiler and fetched packages. Passing `token:` signs
+It reads `toolchain` and caches the compiler (`cache-packages` is opt-in). Passing `token:` signs
 `gh` in on the runner, so use that only on throwaway runners.
 
 Tool releases from before Anomaly Releases stay at `https://blood-lang.org/releases/<tool>/` so old

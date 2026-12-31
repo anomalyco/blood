@@ -5,6 +5,63 @@ pub struct ImplMatch { slot: blood.SlotPath, args: Vec<blood.TyId> }
 
 pub struct ImplCandidate { slot: blood.SlotPath, binds: Vec<Option<blood.TyId>> }
 
+/// Receiver head of one closing-impl bucket query observed by the type checker.
+@derive(Copy, Eq, std.Hash)
+pub enum ImplDemandHead {
+    Builtin(blood.BuiltinTyHead)
+    /// A loaded nominal row in `env.sigs`.
+    Nominal { row: u32 }
+    /// Unkeyed receiver (`Param`, `Infer`, `Never`, `Simd`, `Fn`, `Closure`, `Self`, etc.):
+    /// the caller must probe every collected head plus `Wildcard` for `trait_row`.
+    All
+}
+
+/// One `(trait_row, head)` closing-impl query performed during a check.
+@derive(Copy, Eq, std.Hash)
+pub struct ImplDemand {
+    pub trait_row: u32
+    pub head: ImplDemandHead
+}
+
+/// Whether `check_subject_with_sig` records closing-impl queries and returns pre-seal retry inputs,
+/// or also defers missing opt-in trait evidence into `CheckSubjectOutcome.NeedsImpls`.
+@derive(Copy, Eq)
+pub enum ImplDemandMode { Off, Record, Defer }
+
+/// Which part of a check is emitting deferrable evidence placeholders.
+@derive(Copy, Eq)
+priv enum DeferPhase { Off, Header, Body }
+
+/// Whether an evidence query may emit a placeholder on a missing closing impl.
+@derive(Copy, Eq)
+priv enum DeferPolicy { Immediate, Allow }
+
+/// Where `record_impl_demand` routes queries during a single deferrable `select_impl_depth` call.
+@derive(Copy, Eq)
+priv enum DemandSink { Settled, Probe }
+
+/// Target bucket when flushing one deferrable `select_impl_depth` probe.
+@derive(Copy, Eq)
+priv enum DemandBucket { Settled, Deferred }
+
+/// Whether evidence resolution is running during the initial body walk or inside resume.
+@derive(Copy, Eq)
+priv enum EvidencePass { Inline, Resume }
+
+/// One missing closing-impl `Evidence` slot awaiting `PausedCheck.resume`.
+priv struct DeferredEvidence {
+    id: blood.EvidenceId
+    trait_: blood.SlotPath
+    want: Vec<blood.TyId>
+    ty: blood.TyId
+    /// Only `ImplNeed` is retained: resumed impls with non-empty `op_needs` rerun before reading
+    /// providers, so `Wiring.provided` is never cloned into deferred placeholders.
+    need: Option<ImplNeed>
+    at: blood.Site
+    depth: u32
+    phase: DeferPhase
+}
+
 /// The checker's one index over the environment's signatures, filled part by part on a body's first
 /// query of that part, so a body that never selects an impl or resolves a dot pays nothing for it.
 /// It reads only `blood.Sigs`, so it lives beside the checker and needs nothing from the conductor:
@@ -14,10 +71,111 @@ pub struct ImplCandidate { slot: blood.SlotPath, binds: Vec<Option<blood.TyId>> 
 /// - `impls`: each closing impl slot by the row its trait names, then by the head of the type it
 ///   implements for, so selection matches only the impls whose head could fit.
 pub struct CheckSigIndex {
-    rows: Option<Map<blood.Hash, u32>> = .None
-    traits: Option<Map<u64, Vec<TraitSlot>>> = .None
-    members: Option<Map<str, Vec<u16>>> = .None
-    impls: Option<ImplTable> = .None
+    rows: Option<Box<Map<blood.Hash, u32>>> = .None
+    traits: Option<Box<Map<u64, Vec<TraitSlot>>>> = .None
+    members: Option<Box<Map<str, Vec<u16>>>> = .None
+    impls: Option<Box<ImplTable>> = .None
+    /// Always `.Off` or `.Record` at runtime; `.Defer` sets `.Record` here plus `defer_phase`.
+    priv impl_demand_mode: ImplDemandMode = .Off
+    /// Insertion-ordered, never truncated on speculative rollback so negative probes stay observed.
+    priv impl_demands: Option<Box<Set<ImplDemand>>> = .None
+    priv deferred_demands: Option<Box<Set<ImplDemand>>> = .None
+    priv probe_demands: Vec<ImplDemand> = []
+    priv demand_sink: DemandSink = .Settled
+    priv defer_phase: DeferPhase = .Off
+    priv evidence_pass: EvidencePass = .Inline
+    priv deferred_ev: Vec<DeferredEvidence> = []
+    priv had_deferred: bool = false
+    priv need_ev_sort: bool = false
+    priv need_rerun: bool = false
+}
+
+/// Classify `ty`'s outer receiver head via the shared `blood.ty_builtin_head` table.
+priv fn impl_demand_head(sigs: blood.Sigs, types: blood.Types, ty: blood.TyId) -> ImplDemandHead {
+    let idx = blood.Ordinal.index(blood.ty_strip_view(types, ty))
+    if idx >= types.nodes.len() { return .All }
+    match types.nodes[idx] {
+        .Named { slot, .. } => match blood.row_at(sigs, slot) {
+            .Some(row) => .Nominal { row }
+            .None => .All
+        }
+        node => match blood.ty_builtin_head(node) {
+            .Some(head) => .Builtin(head)
+            .None => .All
+        }
+    }
+}
+
+/// Insert `items` into a lazily boxed demand set in place without copying the set header.
+priv fn demand_set_extend(mut slot: Option<Box<Set<ImplDemand>>>, items: [ImplDemand]) {
+    if items.len() == 0 { return }
+    let boxed = match std.mem.take(mut slot) {
+        .Some(b) => b
+        .None => Box.new(Set.new<ImplDemand>())
+    }
+    {
+        let cell = boxed.view_of_mut()
+        for d in items { let _ = cell[0].insert(d) }
+    }
+    slot = .Some(move boxed)
+}
+
+priv fn record_impl_demand(mut index: CheckSigIndex, trait_row: u32, head: ImplDemandHead) {
+    if !(index.impl_demand_mode is .Record) { return }
+    let d = ImplDemand { trait_row, head }
+    match index.demand_sink {
+        .Settled => demand_set_extend(mut index.impl_demands, [d])
+        .Probe => index.probe_demands.push(d)
+    }
+}
+
+priv fn record_impl_demand_ty(sigs: blood.Sigs, types: blood.Types, mut index: CheckSigIndex, trait_row: u32, ty: blood.TyId) {
+    if index.impl_demand_mode is .Record {
+        record_impl_demand(mut index, trait_row, impl_demand_head(sigs, types, ty))
+    }
+}
+
+priv fn flush_probe_demands(mut index: CheckSigIndex, bucket: DemandBucket) {
+    index.demand_sink = .Settled
+    if index.probe_demands.len() == 0 { return }
+    match bucket {
+        .Settled => demand_set_extend(mut index.impl_demands, index.probe_demands)
+        .Deferred => demand_set_extend(mut index.deferred_demands, index.probe_demands)
+    }
+    index.probe_demands.clear()
+}
+
+priv fn merge_impl_demands(mut dst: CheckSigIndex, src: CheckSigIndex) {
+    if !(dst.impl_demand_mode is .Record) { return }
+    let .Some(src_set) = src.impl_demands else { return }
+    demand_set_extend(mut dst.impl_demands, src_set.view().items_view())
+}
+
+priv fn drain_demand_set(mut set: Option<Box<Set<ImplDemand>>>) -> Vec<ImplDemand> {
+    let .Some(boxed) = std.mem.take(mut set) else { return [] }
+    let items = boxed.view().items_view()
+    if items.len() == 0 { return [] }
+    let out = Vec.with_capacity<ImplDemand>(items.len())
+    for d in items { out.push(d) }
+    out
+}
+
+priv fn take_impl_demands(mut index: CheckSigIndex) -> Vec<ImplDemand> {
+    if std.mem.take(mut index.deferred_demands) is .Some(extra) {
+        demand_set_extend(mut index.impl_demands, extra.view().items_view())
+    }
+    drain_demand_set(mut index.impl_demands)
+}
+
+priv fn take_split_impl_demands(mut index: CheckSigIndex) -> (Vec<ImplDemand>, Vec<ImplDemand>) {
+    (drain_demand_set(mut index.impl_demands), drain_demand_set(mut index.deferred_demands))
+}
+
+priv fn reset_sig_index_for_resume(mut index: CheckSigIndex) {
+    index.rows = .None
+    index.traits = .None
+    index.members = .None
+    index.impls = .None
 }
 
 /// The closing impls of one trait: `all` in slot order, `by_head` by `impl_head_key` of their
@@ -32,17 +190,19 @@ pub struct ImplTable { at: Map<u32, u64> = Map.new(), buckets: Vec<ImplBucket> =
 /// a head that takes no bucket.
 priv fn impl_head_key(node: blood.TyNode, row: Option<u32>) -> Option<u64> {
     let (tag, word): (u64, u64) = match node {
-        blood.TyNode.Unit => (1, 0)
-        blood.TyNode.Bool => (2, 0)
-        blood.TyNode.Str => (3, 0)
-        blood.TyNode.Int { signed, bits } => (4, (if signed { 256u64 } else { 0u64 }) | bits.to_u64())
-        blood.TyNode.Float { bits } => (5, bits.to_u64())
-        blood.TyNode.Slice { .. } => (6, 0)
-        blood.TyNode.Buf { .. } => (7, 0)
-        blood.TyNode.Array { len, .. } => (8, len.to_u64())
-        blood.TyNode.Tuple { items } => (9, items.len())
-        blood.TyNode.Named { .. } => match row { .Some(value) => (10, value.to_u64()), .None => return .None }
-        _ => return .None
+        .Array { len, .. } => (8, len.to_u64())
+        .Named { .. } => (10, (row ?? return .None).to_u64())
+        other => match blood.ty_builtin_head(other) ?? return .None {
+            .Unit => (1, 0)
+            .Bool => (2, 0)
+            .Str => (3, 0)
+            .Int { signed, bits } => (4, (if signed { 256u64 } else { 0u64 }) | bits.to_u64())
+            .Float { bits } => (5, bits.to_u64())
+            .Slice => (6, 0)
+            .Buf => (7, 0)
+            .Array => (8, 0)
+            .Tuple { arity } => (9, arity)
+        }
     }
     .Some((tag << 56) | word)
 }
@@ -113,7 +273,7 @@ priv fn impl_table(env: Env, at: blood.Site) -> ImplTable fails { blood.Unsuppor
 }
 
 priv fn index_impls(env: Env, mut s: State, at: blood.Site) fails { blood.Unsupported } {
-    if s.index.impls is .None { s.index.impls = Option.Some(impl_table(env, at)?) }
+    if s.index.impls is .None { s.index.impls = .Some(Box.new(impl_table(env, at)?)) }
 }
 
 /// Match `ty` against the closing impls of trait row `row` in place without copying slot lists:
@@ -266,11 +426,12 @@ priv fn impl_solve(
     .Found(ImplMatch { slot, args })
 }
 
-/// A bound that does not hold writes nothing: its partial substitution is never committed, so a
-/// caller that keeps reading `binds` (`infer_finish`) cannot close a call through a type the
-/// failed bound guessed.
+/// A bound that does not hold writes nothing: its partial substitution and speculative impl
+/// lookups are never committed, so a caller that keeps reading `binds` (`infer_finish`) cannot
+/// close a call through a type the failed bound guessed or retain an uncommitted witness.
 pub fn bound_solve(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath, mut binds: Vec<Option<blood.TyId>>, at: blood.Site, depth: u32) -> bool fails { blood.Unsupported } {
     let saved: Option<Vec<Option<blood.TyId>>> = Option.None
+    let saved_lookups = s.impl_lookups.len()
     let fits = true
     loop (round: u64 = 0) {
         let open: u64 = 0; for b in binds { if b is .None { open = open + 1 } }
@@ -308,6 +469,7 @@ pub fn bound_solve(env: Env, mut s: State, sig: blood.Sig, path: blood.SlotPath,
         continue(round + 1)
     }
     if !fits {
+        s.impl_lookups.truncate(saved_lookups)
         if saved is Option.Some(prev) { binds = prev }
         return false
     }
@@ -366,9 +528,10 @@ priv fn impl_match_scan(env: Env, core_types: blood.Types, slots: [u16], ty: blo
 
 pub fn impl_match(env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site) -> Option<ImplCandidate> fails { blood.Unsupported } {
     let .Some(row) = blood.row_at(env.sigs, trait_) else { return .None }
+    record_impl_demand_ty(env.sigs, s.b.g.types, mut s.index, row, ty)
     index_impls(env, mut s, at)?
     let direct: Option<ImplCandidate> = if s.index.impls is .Some(table) {
-        impl_match_bucket(env, s.b.g.types, table, row, ty, at)?
+        impl_match_bucket(env, s.b.g.types, table.view(), row, ty, at)?
     } else { .None }
     if direct is Option.Some { return direct }
     // `[T; N]` satisfies `std.Eq` through `impl<T: std.Eq> std.Eq for [T]`; direct and
@@ -376,9 +539,10 @@ pub fn impl_match(env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId
     if row.to_u64() < env.sigs.sig_count() && blood.cfg.is_eq_trait_sig(env.sigs.sig_view(row.to_u64())) {
         if blood.cfg.array_eq_elem_len(s.b.g.types, ty) is .Some(pair) {
             let (elem, _) = pair
+            record_impl_demand(mut s.index, row, .Builtin(.Slice))
             let slice_ty = sig_type_intern_with(mut s.b.g.types, mut s.ty_index, blood.TyNode.Slice { elem })?
             if s.index.impls is .Some(table) {
-                return impl_match_bucket(env, s.b.g.types, table, row, slice_ty, at)?
+                return impl_match_bucket(env, s.b.g.types, table.view(), row, slice_ty, at)?
             }
         }
     }
@@ -415,10 +579,10 @@ pub fn trait_member_slots(sigs: blood.Sigs, mut index: CheckSigIndex, member: st
                 members.with_value_mut<str, Vec<u16>>(mi, |mut xs: Vec<u16>| -> () { if xs.len() == 0 || xs[xs.len() - 1] != slot { xs.push(slot) } })
             }
         }
-        index.members = .Some(members)
+        index.members = .Some(Box.new(move members))
     }
     let .Some(table) = index.members else { return [] }
-    table.get_cloned(member) ?? []
+    table.view().get_cloned(member) ?? []
 }
 
 priv fn index_traits(env: Env, mut s: State) {
@@ -431,12 +595,13 @@ priv fn index_traits(env: Env, mut s: State) {
             if sig.node is blood.SigNode.Trait { origin, .. } { out.push_entry(origin.a, TraitSlot { b: origin.b, slot: i.to_u32() }) }
         }
     }
-    s.index.traits = Option.Some(out)
+    s.index.traits = .Some(Box.new(move out))
 }
 
 pub fn std_trait_slot(env: Env, mut s: State, want: blood.NominalOrigin, at: blood.Site) -> u16 fails { blood.Unsupported } {
     index_traits(env, mut s)
-    let hit: Option<u16> = if s.index.traits is .Some(table) && table.get_view(want.a) is .Some(slots) {
+    let hit: Option<u16> = if s.index.traits is .Some(table)
+        && table.view().get_view(want.a) is .Some(slots) {
         for i in 0..slots.len() {
             if slots[i].b == want.b {
                 if !blood.slot_rows_ok(slots[i].slot.to_u64() + 1) { fail missing(at, blood.Construct.Malformed) }

@@ -13,7 +13,9 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - All 14 classic bracket shapes.
 - Solid, dotted, thick, and invisible edges with normal, circle, and cross arrowheads.
 - Pipe edge labels and inline edge labels, chained edges, and `&` groups.
-- Nested `subgraph ... end` containers, subgraph-to-subgraph/node edges and styling, and `direction` statements (inner `direction` applies to isolated subgraphs; subgraphs with crossing edges inherit the enclosing direction).
+- Nested `subgraph ... end` containers, subgraph-to-subgraph/node edges and styling, and
+  `direction` statements (links to the subgraph itself keep its inner `direction`; links to its
+  members fall back to the enclosing direction).
 - `classDef` (including comma-separated names and `default`), `class`, `:::`, and `style` statements (for both nodes and subgraphs).
 - `%%` comments, `%%{...}%%` directives, and YAML front matter `title:`.
 - Safe ignoring of `click`, `linkStyle`, `accTitle:`, `accDescr:`, and multi-line `accDescr { ... }` blocks.
@@ -25,7 +27,10 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 ## Supported scope (sequence diagrams)
 
 - `sequenceDiagram` header (case-insensitive), YAML front matter `title:`, `title` / `title:`, `autonumber` (and `autonumber off`), `%%` comments, and `%%{...}%%` directives.
-- `participant` and `actor` declarations (with optional `as` alias and `create` prefix), plus implicit participants in order of first use; `destroy` is accepted without drawing a marker.
+- `participant` and `actor` declarations (with optional `create` prefix, one single-line `@{...}`
+  metadata block between the ID and `as` stripped with inline `"alias"`/`"type"` ignored, multiline
+  blocks rejected, and `'` treated as a quote, and optional `as` alias), plus implicit participants
+  in order of first use; `destroy` is accepted without drawing a marker.
 - Solid and dotted messages with all standard arrows (`->`, `-->`, `->>`, `-->>`, `-x`, `--x`, `-)`, `--)`, `<<->>`, `<<-->>`), self-messages, and `+`/`-` activation shorthand.
 - Explicit `activate` / `deactivate` with nested activation bars (capped at depth 8).
 - `Note left of`, `Note right of`, and `Note over` (single participant or `A,B` span).
@@ -57,7 +62,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - `classDiagram` and `classDiagram-v2` headers (case-insensitive), YAML front matter `title:`, body `title` / `title:`, `direction` (`TB`, `TD`, `BT`, `LR`, `RL`), `%%` comments, and `%%{...}%%` directives.
 - Class declarations (`class Animal`, `class List~T~`, `class Animal["Display Name"]`, single-line and multi-line `class Animal { ... }` blocks), optional ignored `:::styleClass` suffixes, re-declaration merging in first-seen order, and implicit classes from relations and inline members.
 - Stereotype annotations inside class blocks and standalone (`<<interface>> Animal`), deduplicated per class.
-- Attributes and methods (inside blocks or inline `Animal : +eat() void`) with visibility modifiers (`+`, `-`, `#`, `~`), abstract (`*`, rendered italic) and static (`$`, rendered underlined) classifiers, and HTML entity decoding.
+- Attributes and methods (inside blocks or inline `Animal : +eat() void`) with visibility modifiers (`+`, `-`, `#`, `~`), abstract (`*`, rendered italic) and static (`$`, rendered underlined) classifiers, paired `~T~` member generics (converted to `<T>`, without leading horizontal whitespace after `~`), and HTML entity decoding.
 - Non-nested `namespace Name { ... }` blocks (identifier or quoted names; hold class declarations, annotations, and inline members; re-opening the same namespace merges, while relations inside a namespace or assigning one class to two namespaces fail with `Error.Syntax`), rendered as subgraph containers.
 - Solid (`--`) and dotted (`..`) relations with any combination of endpoint markers (`<|`/`|>` hollow triangle, `*` filled diamond, `o` hollow diamond, `<`/`>` open arrow, or plain), optional quoted multiplicities, optional `: label`, and self-relations.
 - Safe ignoring of `accTitle:`, `accDescr:`, `accDescr { ... }`, `click`, `link`, `callback`, `cssClass`, `classDef`, and `style`.
@@ -80,13 +85,20 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 
 - `TextOptions` configures `charset` (`TextOptions.Charset.Unicode` default, or `TextOptions.Charset.Ascii`), `max_cols` (default `120`), `max_rows` (default `120`), and `limits` (default `Limits {}`, enforced by `render_text` and ignored by `to_text`).
 - `to_text` accepts any laid-out `Scene`, draws fills and strokes in layer order using directional box-drawing masks (merging corners, junctions, rounded rects, dotted and thick strokes), places arrowheads and `[*]` state markers, and draws labels last using `std.text` display widths.
-- Labels and pie entries are measured, clipped, and placed by grapheme cluster (preserving combining marks, flags, skin-tone modifiers, and ZWJ sequences in Unicode mode); zero-width clusters (such as C0 controls) are omitted, and `TextOptions.Charset.Ascii` replaces each non-ASCII cluster with `?` repeated to its display width. Trailing spaces and trailing blank lines are trimmed; zero bounds, empty scenes, and non-finite coordinates are handled safely without unbounded allocation.
+- Labels and pie entries are measured, clipped, and placed by grapheme cluster (preserving
+  combining marks, flags, skin-tone modifiers, and ZWJ sequences in Unicode mode); ASCII `\t`
+  renders as one space (pie entries also fold LF, CR, and CRLF to a space), other zero-width
+  clusters (such as other C0 controls) are omitted, and `TextOptions.Charset.Ascii` replaces each
+  non-ASCII cluster with `?` repeated to its display width. Trailing spaces and blank lines are
+  trimmed; zero bounds, empty scenes, and non-finite coordinates stay safely bounded.
 
 ## pkg/ui adapter mapping
 
 The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
-- `TextMeasure` maps to `ui.engine.HostText.line` and `wrap`. `HeadlessMeasure` matches `HostText.headless()` at `7.8` pt per scalar for 13 pt text.
+- `TextMeasure` maps to `ui.engine.HostText.line` and `wrap`. `HeadlessMeasure` uses display-cell
+  width (`std.text.str_width`, ASCII `\t` counted as 1 cell; `7.8` pt per cell at 13 pt), so parity
+  with `ui.engine.HostText.headless()` holds only for printable ASCII and `\t`.
 - `color.Rgba` maps to `ui.Color`, with identical linear sRGB `{ r, g, b, a }` `f32` fields.
 - `Fill.Rect` maps to `ui.View.zstack_box` plus `ui.Style` with `corners: ui.CornerShape.{Rounded, Capsule, Circle, Sharp}`.
 - `Fill.Tris` and `Scene.tris` map to `ui.View.tris` with `ui.engine.tri_solid`, `ui.engine.NO_CLIP`, and `sharp_bits` matching `ui.engine.TRI_SHARP_AB` (8), `TRI_SHARP_BC` (16), and `TRI_SHARP_CA` (32).

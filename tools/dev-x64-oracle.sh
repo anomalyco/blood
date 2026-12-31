@@ -3,8 +3,9 @@
 # Use a private store and a fresh directory for evidence. The K2 test planner refuses an
 # explicit `--store-branch`, so the private store's default branch is the one under test.
 # Each leg prints `oracle-timing: tag=TAG lane=LANE elapsed_ms=N` (its compiler run's wall time).
-# BLOOD_ORACLE_PROFILE=1 adds `--self-profile-json` and echoes each leg's on-mode profile line, so
-# `tools/ci-receipt run` keeps one step-perf row per leg; unset, every command is unchanged.
+# BLOOD_ORACLE_PROFILE=1 adds `--self-profile-json` and echoes each leg's on-mode profile line to
+# stdout (so a wrapper such as `bdev receipt run` preserves it verbatim in `OUT/JOB--STEP.log`);
+# unset, every command is unchanged.
 set -eu -o pipefail
 : "${BLOOD_COMPILER:?stage-1 compiler}" "${BLOOD_CACHE_DIR:?private cache directory}" "${BLOOD_ORACLE_DIR:?new output directory}"
 unset BLOOD_DB CDPATH

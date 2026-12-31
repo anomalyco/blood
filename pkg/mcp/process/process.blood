@@ -1,0 +1,1066 @@
+/// Bounded newline-delimited JSON-RPC subprocess stdio runner for `mcp.client.Client`.
+namespace mcp.process
+
+/// Configuration for `Child` and `connect`.
+///
+/// The maximum inbound line length is read from `client.max_message_bytes()` so framing and
+/// protocol validation share one source of truth.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    /// Total deadline for `connect`, including at most one legacy restart after an `Auto` probe.
+    /// Must be greater than 0.
+    pub startup_timeout: std.time.Duration = std.time.seconds(30)
+    /// Maximum wait for an `Auto` `server/discover` probe before falling back to legacy
+    /// `initialize`. Capped at `startup_timeout / 3` by `Config.effective_probe_timeout`.
+    pub probe_timeout: std.time.Duration = std.time.seconds(3)
+    /// Default timeout used by `Child.next` when `timeout` is `.None`.
+    pub read_timeout: std.time.Duration = std.time.seconds(15)
+    /// Grace period after closing child stdin before `Child.close` aborts the process group.
+    pub close_grace: std.time.Duration = std.time.seconds(2)
+    /// Maximum bytes kept in the rolling UTF-8-safe stderr tail (`0` disables capture).
+    pub max_stderr_bytes: u64 = 4_096
+    /// Maximum single stdout poll slice before draining stderr into the bounded tail.
+    /// Must be greater than 0.
+    pub read_slice: std.time.Duration = std.time.millis(50)
+}
+
+/// Validates `c`, failing with `mcp.client.Error.Kind.InvalidConfig` on negative durations or a
+/// non-positive `startup_timeout` or `read_slice`.
+pub fn Config.validate(c: Config) fails { mcp.client.Error } {
+    if c.startup_timeout.ns <= 0 {
+        fail invalid_config("startup_timeout must be greater than 0")
+    }
+    if c.probe_timeout.ns < 0 {
+        fail invalid_config("probe_timeout must not be negative")
+    }
+    if c.read_timeout.ns < 0 {
+        fail invalid_config("read_timeout must not be negative")
+    }
+    if c.close_grace.ns < 0 {
+        fail invalid_config("close_grace must not be negative")
+    }
+    if c.read_slice.ns <= 0 {
+        fail invalid_config("read_slice must be greater than 0")
+    }
+}
+
+/// Returns the effective `Auto` probe timeout: `min(probe_timeout, startup_timeout / 3)`, clamped
+/// at zero if either duration is negative.
+pub fn Config.effective_probe_timeout(c: Config) -> std.time.Duration {
+    let cap = if c.startup_timeout.ns > 0 { c.startup_timeout.ns / 3 } else { 0 }
+    let probe = if c.probe_timeout.ns > 0 { c.probe_timeout.ns } else { 0 }
+    let ns = if probe < cap { probe } else { cap }
+    std.time.nanos(ns.to_u64())
+}
+
+/// Outcome of one `Child.next` call.
+@derive(Eq, Show)
+pub enum Step {
+    /// One `mcp.client.Event` delivered in strict receive order.
+    Event { event: mcp.client.Event }
+    /// The read timeout elapsed before an event or EOF arrived.
+    Timeout
+    /// The child stream ended (or the leader exited with no pending stdout) and all buffered events (including failed-call events) were
+    /// delivered.
+    Closed { exit: Option<std.sys.Exit> }
+}
+
+/// Bounded O(1) rolling ring buffer of raw stderr bytes with UTF-8-safe conversion.
+priv struct StderrTail {
+    priv buf: std.VecDeque<u8>
+    priv max_bytes: u64
+    priv truncated: bool
+}
+
+priv fn stderr_tail_new(max_bytes: u64) -> StderrTail {
+    StderrTail {
+        buf: std.VecDeque.new<u8>(),
+        max_bytes,
+        truncated: false,
+    }
+}
+
+priv fn stderr_tail_push(mut t: StderrTail, chunk: [u8]) {
+    if t.max_bytes == 0 || chunk.is_empty() {
+        return
+    }
+    if chunk.len() >= t.max_bytes {
+        let start = chunk.len() - t.max_bytes
+        if start > 0 || !t.buf.is_empty() {
+            t.truncated = true
+        }
+        t.buf.clear()
+        for i in start..chunk.len() {
+            t.buf.push_back(chunk[i])
+        }
+        return
+    }
+    let cur = t.buf.len()
+    if cur > t.max_bytes - chunk.len() {
+        let drop_len = cur - (t.max_bytes - chunk.len())
+        for _ in 0..drop_len {
+            let _ = t.buf.pop_front()
+        }
+        t.truncated = true
+    }
+    for i in 0..chunk.len() {
+        t.buf.push_back(chunk[i])
+    }
+}
+
+priv fn stderr_tail_to_option(t: StderrTail) -> Option<str> {
+    if t.max_bytes == 0 || t.buf.is_empty() {
+        return .None
+    }
+    let len = t.buf.len()
+    // Skip up to 3 leading UTF-8 continuation bytes (`10xxxxxx`) left by a byte-level tail cut.
+    let start: u64 = 0
+    if t.truncated {
+        let limit = if len < 3 { len } else { 3 }
+        while start < limit {
+            if t.buf.get(start) is .Some(b) && (b & 0xC0u8) == 0x80u8 {
+                start += 1
+            } else {
+                break
+            }
+        }
+    }
+    if start >= len {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(len - start)
+    for i in start..len {
+        if t.buf.get(i) is .Some(b) {
+            out.push_byte(b)
+        }
+    }
+    .Some(out.into_str_lossy())
+}
+
+/// Drives an `mcp.client.Client` against a spawned subprocess over newline-delimited JSON-RPC.
+///
+/// Structurally linear via the wrapped `std.sys.IoChild`: every `Child` must be consumed by
+/// `Child.close` or `Child.abort` so no pipes, `SIGPIPE` guards, or child processes leak. Never
+/// writes to the host process's stdout or stderr.
+pub struct Child {
+    priv io: Option<std.sys.IoChild>
+    priv config: Config
+    priv framer: Option<mcp.LineFramer>
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv write_buf: std.bytes.Bytes
+    priv stderr_scratch: std.bytes.Bytes
+    priv stderr_tail: StderrTail
+    priv pending_out: std.VecDeque<mcp.client.Outbound>
+    priv pending_has_newline: bool
+    priv pending_events: std.VecDeque<mcp.client.Event>
+    priv exit: Option<std.sys.Exit>
+    priv closed: bool
+}
+
+/// Spawns `cmd` with piped stdin, stdout, and stderr using `std.sys.SpawnOptions.piped()`.
+///
+/// `cmd.env` is passed straight through to `std.sys.spawn_io`: `.None` inherits the parent
+/// environment, `.Some([])` runs with an empty environment, and `.Some([...])` replaces it.
+/// Validates `config` and rejects empty `cmd.program` or `cmd.timeout_ns != 0` with
+/// `Error.Kind.InvalidConfig` before spawning; use `Config.startup_timeout`, `Config.read_timeout`,
+/// or `Child.next`'s `timeout` instead, because `std.sys.IoChild` returns immediate `TimedOut` once
+/// `cmd.timeout_ns` expires. `IoKind.Invalid` from `std.sys.spawn_io` (such as embedded NULs or
+/// malformed `cmd.env` entries) also maps to non-transient `Error.Kind.InvalidConfig`; other spawn
+/// I/O errors (including `.NotFound` and `.Denied`) map to `Error.Kind.Transport` with
+/// `Execution.NotStarted`.
+pub fn Child.spawn(
+    cmd: std.sys.Command,
+    config: Config = Config {},
+) -> Child needs { std.sys.Process } fails { mcp.client.Error } {
+    config.validate()?
+    validate_command(cmd)?
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, path } => fail spawn_error(kind, path, cmd.program, cmd.cwd),
+    }
+    Child {
+        io: .Some(move io),
+        config,
+        framer: .None,
+        read_buf: std.bytes.Bytes.new(),
+        read_pos: 0,
+        line_buf: std.bytes.Bytes.new(),
+        write_buf: std.bytes.Bytes.new(),
+        stderr_scratch: std.bytes.Bytes.new(),
+        stderr_tail: stderr_tail_new(config.max_stderr_bytes),
+        pending_out: std.VecDeque.new<mcp.client.Outbound>(),
+        pending_has_newline: false,
+        pending_events: std.VecDeque.new<mcp.client.Event>(),
+        exit: .None,
+        closed: false,
+    }
+}
+
+/// Returns the OS process ID of the child while running, or `0` once reaped or aborted.
+pub fn Child.pid(c: Child) -> u32 {
+    match c.io {
+        .Some(io) => io.pid(),
+        .None => 0,
+    }
+}
+
+/// Returns the bounded, UTF-8-safe tail of captured child stderr, or `.None` when empty.
+pub fn Child.stderr_tail(c: Child) -> Option<str> {
+    stderr_tail_to_option(c.stderr_tail)
+}
+
+/// Flushes all queued outbound frames from `client` to the child's stdin, each terminated by `\n`.
+///
+/// Scans every drained frame for embedded `\r` or `\n` before writing; any match fails with
+/// `mcp.client.Error.Kind.InvalidMessage` without writing to the pipe. On a broken pipe or other
+/// write error, closes `client` with the exit reason and captured `stderr_tail` (never replaying a
+/// potentially partial frame from byte 0), marks frames not yet passed to `write_all` as
+/// `Execution.NotStarted`, and buffers the resulting failed-call events for `Child.next` (or
+/// `Child.close`). Returns `false` on broken pipe and fails on other write errors.
+///
+/// Writing a frame larger than the OS pipe buffer (typically ~64 KiB) to a child that stops reading
+/// `stdin` can block because `std.sys.IoChild` provides no timed write.
+pub fn Child.flush(
+    mut c: Child,
+    mut client: mcp.client.Client,
+) -> bool needs { std.sys.Process } fails { mcp.client.Error } {
+    if c.closed {
+        return false
+    }
+    if c.pending_has_newline {
+        fail embedded_newline_error()
+    }
+    if client.has_outbound() {
+        enqueue_frames(mut c, client.take_outbound())?
+    }
+    if c.pending_out.is_empty() {
+        return true
+    }
+    let io_opt = std.mem.replace<Option<std.sys.IoChild>>(mut c.io, .None)
+    let .Some(io) = move io_opt else {
+        finish_closed(mut c, mut client, "MCP server stdin closed")
+        return false
+    }
+    let write_err: Option<std.sys.IoError> = .None
+    while !c.pending_out.is_empty() {
+        if c.pending_out.front() is .Some(frame) {
+            let bytes: [u8] = frame.bytes
+            c.write_buf.clear()
+            c.write_buf.reserve(bytes.len() + 1)
+            c.write_buf.push_bytes(bytes)
+            c.write_buf.push_byte('\n')
+        }
+        let res = try io.write_all(c.write_buf.view_of())
+        // Pop the attempted frame on both success and failure so `pending_out` holds only frames
+        // never passed to `write_all` (and a partial write is never replayed from byte 0).
+        let _ = c.pending_out.pop_front()
+        if move res is .Err(err) {
+            write_err = .Some(move err)
+            break
+        }
+    }
+    drain_stderr_from(mut io, mut c.stderr_scratch, mut c.stderr_tail)
+    put_io(mut c, move io)
+    if move write_err is .Some(std.sys.IoError { kind, path }) {
+        if kind is .BrokenPipe {
+            finish_closed(mut c, mut client, "MCP server stdin closed (broken pipe)")
+            return false
+        }
+        finish_closed(mut c, mut client, "MCP server stdin write failed: ${kind.message()}")
+        fail io_error(kind, path, .MayHaveRun)
+    }
+    true
+}
+
+/// Flushes queued outbound frames, then reads and feeds child stdout until the next
+/// `mcp.client.Event`, timeout, EOF, or observed leader exit (after one non-blocking tail poll).
+///
+/// Uses `config.read_timeout` when `timeout` is `.None`. Drains stderr non-blockingly on every
+/// `config.read_slice` step so a chatty server cannot grow `IoChild`'s internal stderr buffer up to
+/// `std.sys.MAX_CAPTURE_BYTES`. An inbound line longer than `client.max_message_bytes()` (even
+/// before a trailing `\n`) immediately aborts the child and fails all pending calls with
+/// `mcp.client.Error.Kind.LimitExceeded`. Completed timed-out `read_slice` waits are also debited
+/// against the deadline so idle children still return `Step.Timeout` under `Clock.Fixed` or
+/// `Clock.Test`; provide `std.sys.Clock.Live` for accurate deadlines when a child continuously
+/// emits bytes without timing out a slice.
+///
+/// `timeout` bounds stdout reads, not a stalled `stdin` write: writing a frame larger than the OS
+/// pipe buffer (typically ~64 KiB) to a child that stops reading `stdin` can block because
+/// `std.sys.IoChild` provides no timed write.
+pub fn Child.next(
+    mut c: Child,
+    mut client: mcp.client.Client,
+    timeout: Option<std.time.Duration> = .None,
+) -> Step needs { std.sys.Process, std.sys.Clock } fails { mcp.client.Error } {
+    let budget = match timeout {
+        .Some(d) => d,
+        .None => c.config.read_timeout,
+    }
+    if budget.ns < 0 {
+        fail invalid_config("timeout must not be negative")
+    }
+    let step_timer = wait_timer_start()
+    next_with_timer(mut c, mut client, budget.ns.to_u64(), mut step_timer)?
+}
+
+priv fn next_with_timer(
+    mut c: Child,
+    mut client: mcp.client.Client,
+    budget_ns: u64,
+    mut step_timer: WaitTimer,
+) -> Step needs { std.sys.Process, std.sys.Clock } fails { mcp.client.Error } {
+    let framer = take_framer(mut c, client.max_message_bytes())?
+    let step = run_until_step(mut c, mut framer, mut client, budget_ns, mut step_timer) catch {
+        err => {
+            c.framer = .Some(move framer)
+            fail err
+        }
+    }
+    c.framer = .Some(move framer)
+    step
+}
+
+/// Closes child stdin, waits up to `config.close_grace` for exit, drains remaining stderr, aborts
+/// the process group if still running (or cleans up the reaped handle), closes `client`, and
+/// returns any buffered and newly failed-call events in order.
+pub fn Child.close(
+    move c: Child,
+    mut client: mcp.client.Client,
+) -> Vec<mcp.client.Event> needs { std.sys.Process } {
+    let Child {
+        io,
+        config,
+        framer: _,
+        read_buf: _,
+        read_pos: _,
+        line_buf: _,
+        write_buf: _,
+        stderr_scratch,
+        stderr_tail,
+        pending_out,
+        pending_has_newline: _,
+        pending_events,
+        exit,
+        closed: _,
+    } = move c
+    if move io is .Some(proc) {
+        proc.close_stdin()
+        let grace_ns = if config.close_grace.ns > 0 { config.close_grace.ns.to_u64() } else { 0 }
+        if exit is .None {
+            if (try proc.wait_within(grace_ns)) is .Ok(.Some(ex)) {
+                exit = .Some(ex)
+            }
+        }
+        drain_stderr_from(mut proc, mut stderr_scratch, mut stderr_tail)
+        proc.abort()
+    }
+    let out: Vec<mcp.client.Event> = []
+    loop {
+        let .Some(ev) = pending_events.pop_front() else { break }
+        out.push(move ev)
+    }
+    let unattempted = take_unattempted_calls(mut pending_out)
+    if !(client.phase() is .Closed) {
+        let reason = format_exit_reason("MCP server closed", exit)
+        let more = client.close(reason, stderr_tail_to_option(stderr_tail))
+        for ev in move more {
+            out.push(rewrite_unattempted(move ev, unattempted))
+        }
+    }
+    out
+}
+
+/// Immediately closes all pipes, terminates the child's process group, and reaps it without
+/// touching a `Client`.
+pub fn Child.abort(move c: Child) needs { std.sys.Process } {
+    let Child {
+        io,
+        config: _,
+        framer: _,
+        read_buf: _,
+        read_pos: _,
+        line_buf: _,
+        write_buf: _,
+        stderr_scratch: _,
+        stderr_tail: _,
+        pending_out: _,
+        pending_has_newline: _,
+        pending_events: _,
+        exit: _,
+        closed: _,
+    } = move c
+    if move io is .Some(proc) {
+        proc.abort()
+    }
+}
+
+/// Spawns `cmd` and drives `mcp.client.Client` negotiation to `Phase.Ready` within
+/// `config.startup_timeout`.
+///
+/// In `ProtocolMode.Auto` (without `Prior.Legacy`), the `server/discover` probe is bounded by
+/// `config.effective_probe_timeout()`. On probe timeout, `connect` calls `client.probe_timed_out()`
+/// to fall back to legacy `initialize` on the same child. If the child exits during the `Auto`
+/// probe (for example, a legacy server that exits on an unknown `server/discover`), `connect`
+/// restarts `cmd` once with `ProtocolMode.Legacy` using the remaining `startup_timeout` budget.
+///
+/// Rejects empty `cmd.program` or `cmd.timeout_ns != 0` with `Error.Kind.InvalidConfig`. `config.close_grace` teardown on
+/// failure or restart runs in addition to `startup_timeout`. `startup_timeout` does not bound a
+/// stalled `stdin` write: writing a frame larger than the OS pipe buffer (typically ~64 KiB) to a
+/// child that stops reading `stdin` can block because `std.sys.IoChild` provides no timed write.
+/// Completed timed-out waits are debited so idle children still time out under non-advancing
+/// clocks; provide `std.sys.Clock.Live` for accurate deadlines when a child continuously emits
+/// bytes without timing out a `read_slice`.
+pub fn connect(
+    cmd: std.sys.Command,
+    move client_config: mcp.client.Client.Config,
+    config: Config = Config {},
+) -> (Child, mcp.client.Client)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { mcp.client.Error }
+{
+    config.validate()?
+    validate_command(cmd)?
+    let startup_ns = config.startup_timeout.ns.to_u64()
+    let probe_ns = config.effective_probe_timeout().ns.to_u64()
+    let timer = wait_timer_start()
+    let legacy_cfg: Option<mcp.client.Client.Config> =
+        if client_config.mode is .Auto && client_config.prior is .None {
+            .Some(make_legacy_config(client_config))
+        } else {
+            .None
+        }
+    let allow_restart = legacy_cfg is .Some(_)
+    let client = mcp.client.Client.new(move client_config)?
+    let child = Child.spawn(cmd, config)?
+    let outcome = drive_handshake(
+        mut child,
+        mut client,
+        mut timer,
+        startup_ns,
+        probe_ns,
+        allow_restart,
+    )
+    match move outcome {
+        .Ready => (child, client),
+        .Failed { error } => {
+            let _ = child.close(mut client)
+            fail error
+        }
+        .RestartLegacy { cause } => {
+            let _ = child.close(mut client)
+            if timer.elapsed_ns() >= startup_ns {
+                fail cause
+            }
+            let .Some(fallback_cfg) = move legacy_cfg else {
+                fail cause
+            }
+            let legacy_client = mcp.client.Client.new(move fallback_cfg)?
+            let legacy_child = Child.spawn(cmd, config)?
+            let second = drive_handshake(
+                mut legacy_child,
+                mut legacy_client,
+                mut timer,
+                startup_ns,
+                probe_ns,
+                false,
+            )
+            match move second {
+                .Ready => (legacy_child, legacy_client),
+                .Failed { error } | .RestartLegacy { cause: error } => {
+                    let _ = legacy_child.close(mut legacy_client)
+                    fail error
+                }
+            }
+        }
+    }
+}
+
+priv enum HandshakeOutcome {
+    Ready
+    RestartLegacy { cause: mcp.client.Error }
+    Failed { error: mcp.client.Error }
+}
+
+priv fn make_legacy_config(cfg: mcp.client.Client.Config) -> mcp.client.Client.Config {
+    mcp.client.Client.Config {
+        client: cfg.client.clone(),
+        mode: .Legacy,
+        prior: .None,
+        capabilities: cfg.capabilities.clone(),
+        send_client_info: cfg.send_client_info,
+        max_message_bytes: cfg.max_message_bytes,
+        max_in_flight: cfg.max_in_flight,
+        max_outbound_messages: cfg.max_outbound_messages,
+    }
+}
+
+/// Pairs a `std.sys.Clock`-backed `Timer` with a saturating sum of completed timed-out OS wait
+/// slices (`IoChild.read_stdout_within` uses `std.rt.monotonic_ns()` directly, so non-advancing
+/// clocks such as `Clock.Fixed` or `Clock.Test` would otherwise spin forever on an idle child).
+@derive(Copy)
+priv struct WaitTimer {
+    priv clock: std.time.Timer
+    priv waited_ns: u64
+}
+
+priv fn wait_timer_start() -> WaitTimer needs { std.sys.Clock } {
+    WaitTimer { clock: std.time.Timer.start(), waited_ns: 0 }
+}
+
+priv fn WaitTimer.elapsed_ns(t: WaitTimer) -> u64 needs { std.sys.Clock } {
+    std.num.max<u64>(t.clock.elapsed_ns(), t.waited_ns)
+}
+
+priv fn WaitTimer.record_timeout(mut t: WaitTimer, slice_ns: u64) {
+    t.waited_ns = t.waited_ns.saturating_add(slice_ns)
+}
+
+priv fn drive_handshake(
+    mut child: Child,
+    mut client: mcp.client.Client,
+    mut timer: WaitTimer,
+    startup_ns: u64,
+    probe_ns: u64,
+    allow_restart: bool,
+) -> HandshakeOutcome needs { std.sys.Process, std.sys.Clock } {
+    if (try client.start()) is .Err(err) {
+        return .Failed { error: err }
+    }
+    if client.phase() is .Ready {
+        return .Ready
+    }
+    let probe_timer = wait_timer_start()
+    // Keep the pre-close probing state when one `child.next` queues a non-terminal event (such as
+    // a trailing line at EOF or `.ProbeFallback` before a `BrokenPipe` flush) and closes `client`.
+    let restart_on_close = client.phase() is .Probing
+    loop {
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= startup_ns {
+            return .Failed { error: timeout_error("MCP server startup timed out") }
+        }
+        let rem_startup = startup_ns - elapsed
+        let live_probing = client.phase() is .Probing
+        if !(client.phase() is .Closed) {
+            restart_on_close = live_probing
+        }
+        let step_ns = if live_probing {
+            let pe = probe_timer.elapsed_ns()
+            let rem_probe = if pe >= probe_ns { 0 } else { probe_ns - pe }
+            if rem_probe < rem_startup { rem_probe } else { rem_startup }
+        } else {
+            rem_startup
+        }
+        let step_timer = wait_timer_start()
+        let step_res = try next_with_timer(mut child, mut client, step_ns, mut step_timer)
+        // Propagate completed timed-out slices on every outcome (including events and closure)
+        // so non-terminal lines separated by timed-out slices still advance handshake deadlines.
+        timer.record_timeout(step_timer.waited_ns)
+        probe_timer.record_timeout(step_timer.waited_ns)
+        let step = match move step_res {
+            .Ok(s) => s,
+            .Err(err) => return .Failed { error: err },
+        }
+        match move step {
+            .Event { event } => match move event {
+                .Ready => {
+                    if child.closed || child.exit is .Some(_) || client.phase() is .Closed {
+                        return .Failed {
+                            error: mcp.client.Error {
+                                kind: .Closed { stderr_tail: child.stderr_tail() },
+                                execution: .MayHaveRun,
+                                message: format_exit_reason(
+                                    "MCP server closed during handshake",
+                                    child.exit,
+                                ),
+                            },
+                        }
+                    }
+                    return .Ready
+                }
+                .ProbeFallback => (),
+                .Failed { error, .. } => {
+                    if restart_on_close && allow_restart && error.kind is .Closed {
+                        return .RestartLegacy { cause: error }
+                    }
+                    return .Failed { error }
+                }
+                .InvalidMessage { error } => {
+                    if error.kind is .LimitExceeded {
+                        return .Failed { error }
+                    }
+                }
+                .Progress | .ListChanged | .Notification | .Response => (),
+            },
+            .Timeout => {
+                if live_probing && timer.elapsed_ns() < startup_ns {
+                    if (try client.probe_timed_out()) is .Err(err) {
+                        return .Failed { error: err }
+                    }
+                    continue
+                }
+                return .Failed { error: timeout_error("MCP server startup timed out") }
+            }
+            .Closed { exit } => {
+                let err = mcp.client.Error {
+                    kind: .Closed { stderr_tail: child.stderr_tail() },
+                    execution: .MayHaveRun,
+                    message: format_exit_reason("MCP server exited during startup", exit),
+                }
+                if restart_on_close && allow_restart {
+                    return .RestartLegacy { cause: err }
+                }
+                return .Failed { error: err }
+            }
+        }
+        // Continuous non-terminal stdout lines can keep a 0-ns `child.next` from yielding `.Timeout`.
+        if client.phase() is .Probing
+            && probe_timer.elapsed_ns() >= probe_ns
+            && timer.elapsed_ns() < startup_ns
+        {
+            if (try client.probe_timed_out()) is .Err(err) {
+                return .Failed { error: err }
+            }
+        }
+    }
+}
+
+priv fn run_until_step(
+    mut c: Child,
+    mut framer: mcp.LineFramer,
+    mut client: mcp.client.Client,
+    budget_ns: u64,
+    mut timer: WaitTimer,
+) -> Step needs { std.sys.Process, std.sys.Clock } fails { mcp.client.Error } {
+    let slice_ns = c.config.read_slice.ns.to_u64()
+    let polled_once = false
+    loop {
+        if c.pending_has_newline {
+            if c.pending_events.pop_front() is .Some(event) {
+                return .Event { event }
+            }
+        }
+        if !c.closed {
+            let _ = c.flush(mut client) catch {
+                err => {
+                    if c.pending_has_newline {
+                        if c.pending_events.pop_front() is .Some(event) {
+                            return .Event { event }
+                        }
+                    }
+                    fail err
+                }
+            }
+        }
+        if c.pending_events.pop_front() is .Some(event) {
+            return .Event { event }
+        }
+        if c.closed {
+            return .Closed { exit: c.exit }
+        }
+        if feed_buffered(mut c, mut framer, mut client) {
+            continue
+        }
+        let elapsed = timer.elapsed_ns()
+        if elapsed >= budget_ns && polled_once {
+            return .Timeout
+        }
+        let rem = if elapsed >= budget_ns { 0 } else { budget_ns - elapsed }
+        let wait_ns = if c.exit is .Some(_) {
+            0
+        } else if rem < slice_ns {
+            rem
+        } else {
+            slice_ns
+        }
+        polled_once = true
+        let io_opt = std.mem.replace<Option<std.sys.IoChild>>(mut c.io, .None)
+        let .Some(io) = move io_opt else {
+            finish_eof(mut c, mut framer, mut client)
+            continue
+        }
+        let read_res = try io.read_stdout_within(mut c.read_buf, wait_ns)
+        drain_stderr_from(mut io, mut c.stderr_scratch, mut c.stderr_tail)
+        if read_res is .Err(std.sys.IoError { kind: .TimedOut, .. }) {
+            timer.record_timeout(wait_ns)
+            let was_exited = c.exit is .Some(_)
+            if !was_exited {
+                if (try io.try_wait()) is .Ok(.Some(ex)) {
+                    c.exit = .Some(ex)
+                }
+            }
+            if c.exit is .Some(_) {
+                // Poll once when the leader first exits so trailing bytes written before exit are
+                // fed before closing, even if a descendant still holds stdout open.
+                if !was_exited {
+                    let tail = try io.read_stdout_within(mut c.read_buf, 0)
+                    drain_stderr_from(mut io, mut c.stderr_scratch, mut c.stderr_tail)
+                    put_io(mut c, move io)
+                    match tail {
+                        .Ok(0) => finish_eof(mut c, mut framer, mut client),
+                        .Ok(_) => (),
+                        .Err(std.sys.IoError { kind, path }) => {
+                            if kind is .TimedOut {
+                                finish_eof(mut c, mut framer, mut client)
+                            } else {
+                                fail io_error(kind, path, .MayHaveRun)
+                            }
+                        }
+                    }
+                } else {
+                    put_io(mut c, move io)
+                    finish_eof(mut c, mut framer, mut client)
+                }
+                continue
+            }
+        }
+        put_io(mut c, move io)
+        match read_res {
+            .Ok(0) => finish_eof(mut c, mut framer, mut client),
+            .Ok(_) => continue,
+            .Err(std.sys.IoError { kind, path }) => {
+                if kind is .TimedOut {
+                    if timer.elapsed_ns() >= budget_ns {
+                        return .Timeout
+                    }
+                    continue
+                }
+                fail io_error(kind, path, .MayHaveRun)
+            }
+        }
+    }
+}
+
+priv fn take_framer(
+    mut c: Child,
+    max_line_bytes: u64,
+) -> mcp.LineFramer fails { mcp.client.Error } {
+    let existing = std.mem.replace<Option<mcp.LineFramer>>(mut c.framer, .None)
+    if move existing is .Some(f) {
+        if f.max_line_bytes() == max_line_bytes {
+            return f
+        }
+    }
+    mcp.LineFramer.new(max_line_bytes) catch {
+        mcp.Error { message, .. } => fail invalid_config(message),
+    }
+}
+
+priv fn feed_buffered(
+    mut c: Child,
+    mut framer: mcp.LineFramer,
+    mut client: mcp.client.Client,
+) -> bool needs { std.sys.Process } {
+    if c.read_pos < c.read_buf.len() {
+        let step = framer.feed(
+            c.read_buf.view_range(c.read_pos, c.read_buf.len()),
+            mut c.line_buf,
+        )
+        match step {
+            .Line(consumed) => {
+                advance_read_buf(mut c, consumed)
+                if client.feed(c.line_buf.view_of()) is .Some(ev) {
+                    c.pending_events.push_back(move ev)
+                }
+                return true
+            }
+            .TooLong(_) => {
+                handle_overlong(mut c, mut client, framer.max_line_bytes())
+                return true
+            }
+            .NeedMore => {
+                if framer.is_discarding() {
+                    handle_overlong(mut c, mut client, framer.max_line_bytes())
+                    return true
+                }
+            }
+        }
+    }
+    c.read_buf.clear()
+    c.read_pos = 0
+    false
+}
+
+priv fn finish_eof(
+    mut c: Child,
+    mut framer: mcp.LineFramer,
+    mut client: mcp.client.Client,
+) needs { std.sys.Process } {
+    match framer.finish_into(mut c.line_buf) {
+        .Line => {
+            if client.feed(c.line_buf.view_of()) is .Some(ev) {
+                c.pending_events.push_back(move ev)
+            }
+        }
+        .TooLong => {
+            handle_overlong(mut c, mut client, framer.max_line_bytes())
+            return
+        }
+        .Empty => ()
+    }
+    finish_closed(mut c, mut client, "MCP server stdout closed")
+}
+
+priv fn handle_overlong(
+    mut c: Child,
+    mut client: mcp.client.Client,
+    limit: u64,
+) needs { std.sys.Process } {
+    c.read_buf.clear()
+    c.read_pos = 0
+    let unattempted = take_unattempted_calls(mut c.pending_out)
+    c.closed = true
+    let io_opt = std.mem.replace<Option<std.sys.IoChild>>(mut c.io, .None)
+    if move io_opt is .Some(io) {
+        drain_stderr_from(mut io, mut c.stderr_scratch, mut c.stderr_tail)
+        if c.exit is .None {
+            if (try io.try_wait()) is .Ok(.Some(ex)) {
+                c.exit = .Some(ex)
+            }
+        }
+        io.abort()
+    }
+    let msg = "inbound MCP line exceeded max_message_bytes ($limit bytes)"
+    let closed_events = client.close(msg, stderr_tail_to_option(c.stderr_tail))
+    if closed_events.is_empty() {
+        c.pending_events.push_back(.InvalidMessage {
+            error: mcp.client.Error {
+                kind: .LimitExceeded,
+                execution: .NotStarted,
+                message: msg,
+            },
+        })
+        return
+    }
+    for ev in move closed_events {
+        match move ev {
+            .Failed { call, error } => {
+                let execution: mcp.client.Execution =
+                    if unattempted.contains(call) { .NotStarted } else { error.execution }
+                c.pending_events.push_back(.Failed {
+                    call,
+                    error: mcp.client.Error {
+                        kind: .LimitExceeded,
+                        execution,
+                        message: error.message,
+                    },
+                })
+            }
+            other => c.pending_events.push_back(move other),
+        }
+    }
+}
+
+priv fn finish_closed(
+    mut c: Child,
+    mut client: mcp.client.Client,
+    prefix: str,
+) needs { std.sys.Process } {
+    let io_opt = std.mem.replace<Option<std.sys.IoChild>>(mut c.io, .None)
+    if move io_opt is .Some(io) {
+        io.close_stdin()
+        drain_stderr_from(mut io, mut c.stderr_scratch, mut c.stderr_tail)
+        if c.exit is .None {
+            if (try io.try_wait()) is .Ok(.Some(ex)) {
+                c.exit = .Some(ex)
+            } else {
+                let grace = if c.config.close_grace.ns > 0 {
+                    c.config.close_grace.ns.to_u64()
+                } else {
+                    0
+                }
+                let short_ns: u64 = 100_000_000
+                let wait_ns = if grace < short_ns { grace } else { short_ns }
+                if wait_ns > 0 {
+                    if (try io.wait_within(wait_ns)) is .Ok(.Some(ex)) {
+                        c.exit = .Some(ex)
+                    }
+                }
+            }
+        }
+        drain_stderr_from(mut io, mut c.stderr_scratch, mut c.stderr_tail)
+        if c.exit is .Some(_) {
+            io.abort()
+        } else {
+            put_io(mut c, move io)
+        }
+    }
+    c.closed = true
+    let unattempted = take_unattempted_calls(mut c.pending_out)
+    let reason = format_exit_reason(prefix, c.exit)
+    let events = client.close(reason, stderr_tail_to_option(c.stderr_tail))
+    for ev in move events {
+        c.pending_events.push_back(rewrite_unattempted(move ev, unattempted))
+    }
+}
+
+priv fn put_io(mut c: Child, move io: std.sys.IoChild) needs { std.sys.Process } {
+    let prev = std.mem.replace<Option<std.sys.IoChild>>(mut c.io, .Some(move io))
+    if move prev is .Some(old) {
+        old.abort()
+    }
+}
+
+priv fn drain_stderr_from(
+    mut io: std.sys.IoChild,
+    mut scratch: std.bytes.Bytes,
+    mut tail: StderrTail,
+) {
+    // Bound reads per step so a child flooding stderr cannot starve stdout or timeouts.
+    for _ in 0..64 {
+        scratch.clear()
+        match try io.read_stderr_within(mut scratch, 0) {
+            .Ok(0) => break,
+            .Ok(_) => stderr_tail_push(mut tail, scratch.view_of()),
+            .Err(_) => break,
+        }
+    }
+    if scratch.cap() > 65_536 {
+        scratch = std.bytes.Bytes.new()
+    }
+}
+
+priv fn take_unattempted_calls(
+    mut pending_out: std.VecDeque<mcp.client.Outbound>,
+) -> std.BTreeSet<mcp.client.CallId> {
+    let ids = std.BTreeSet.new<mcp.client.CallId>()
+    loop {
+        let .Some(frame) = pending_out.pop_front() else { break }
+        if frame.context.call is .Some(call) {
+            let _ = ids.insert(call)
+        }
+    }
+    ids
+}
+
+priv fn rewrite_unattempted(
+    move ev: mcp.client.Event,
+    unattempted: std.BTreeSet<mcp.client.CallId>,
+) -> mcp.client.Event {
+    match move ev {
+        .Failed { call, error } => {
+            if unattempted.contains(call) {
+                .Failed {
+                    call,
+                    error: mcp.client.Error {
+                        kind: error.kind,
+                        execution: .NotStarted,
+                        message: error.message,
+                        retry_after: error.retry_after,
+                    },
+                }
+            } else {
+                .Failed { call, error }
+            }
+        }
+        other => other,
+    }
+}
+
+priv fn validate_command(cmd: std.sys.Command) fails { mcp.client.Error } {
+    if cmd.program.is_empty() {
+        fail invalid_config("cmd.program must not be empty")
+    }
+    if cmd.timeout_ns != 0 {
+        fail invalid_config(
+            "cmd.timeout_ns must be 0; use Config.startup_timeout, read_timeout, or next timeout",
+        )
+    }
+}
+
+priv fn advance_read_buf(mut c: Child, consumed: u64) {
+    c.read_pos += consumed
+    if c.read_pos >= c.read_buf.len() {
+        c.read_buf.clear()
+        c.read_pos = 0
+    }
+}
+
+priv fn enqueue_frames(
+    mut c: Child,
+    move frames: Vec<mcp.client.Outbound>,
+) fails { mcp.client.Error } {
+    for frame in move frames {
+        let bytes: [u8] = frame.bytes
+        if !c.pending_has_newline && has_embedded_newline(bytes) {
+            c.pending_has_newline = true
+        }
+        c.pending_out.push_back(move frame)
+    }
+    if c.pending_has_newline {
+        fail embedded_newline_error()
+    }
+}
+
+priv fn has_embedded_newline(bytes: [u8]) -> bool {
+    std.bytes.find_byte2(bytes, 0, bytes.len(), '\r', '\n') < bytes.len()
+}
+
+priv fn format_exit_reason(prefix: str, exit: Option<std.sys.Exit>) -> str {
+    match exit {
+        .Some(.Code { code }) => "$prefix (exited with code $code)",
+        .Some(.Signal { number }) => "$prefix (terminated by signal $number)",
+        .Some(.Unknown) => "$prefix (exited with unknown status)",
+        .None => prefix.clone(),
+    }
+}
+
+priv fn spawn_error(
+    kind: std.sys.IoKind,
+    path: str,
+    program: str,
+    cwd: str,
+) -> mcp.client.Error {
+    let is_cwd = !cwd.is_empty() && path == cwd && path != program
+    let message = if kind is .NotFound {
+        if is_cwd {
+            "failed to spawn MCP server '$program': working directory '$path' not found"
+        } else {
+            "failed to spawn MCP server '$path': executable not found"
+        }
+    } else if is_cwd {
+        "failed to spawn MCP server '$program': working directory '$path': ${kind.message()}"
+    } else {
+        "failed to spawn MCP server '$path': ${kind.message()}"
+    }
+    if kind is .Invalid {
+        return invalid_config(message)
+    }
+    mcp.client.Error {
+        kind: .Transport,
+        execution: .NotStarted,
+        message,
+    }
+}
+
+priv fn io_error(
+    kind: std.sys.IoKind,
+    path: str,
+    execution: mcp.client.Execution,
+) -> mcp.client.Error {
+    let err_kind: mcp.client.Error.Kind = match kind {
+        .Other { code } => if code == std.os.EINTR { .Interrupted } else { .Transport },
+        _ => .Transport,
+    }
+    mcp.client.Error {
+        kind: err_kind,
+        execution,
+        message: "$path: ${kind.message()}",
+    }
+}
+
+priv fn invalid_config(move message: str) -> mcp.client.Error {
+    mcp.client.Error { kind: .InvalidConfig, execution: .NotStarted, message }
+}
+
+priv fn embedded_newline_error() -> mcp.client.Error {
+    mcp.client.Error {
+        kind: .InvalidMessage,
+        execution: .NotStarted,
+        message: "outbound MCP frame contains an embedded CR or LF byte",
+    }
+}
+
+priv fn timeout_error(move message: str) -> mcp.client.Error {
+    mcp.client.Error { kind: .Transport, execution: .MayHaveRun, message }
+}

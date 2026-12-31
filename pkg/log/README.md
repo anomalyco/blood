@@ -2,7 +2,7 @@
 
 Standard-library-only structured logging and tracing sinks and combinators for `std.Log` (`Ring`, `Stderr`, `File`, `Filter`, `Filter.By`, `With`), with no external dependencies or FFI. The package declares `caps: [.Clock, .Env, .Fs, .Stdio]`: every sink needs `.Clock`, `File` also needs `.Fs`, `Stderr` needs `.Stdio`, and `Filter.Spec.from_env` needs `.Env`.
 
-The optional async-batched OTLP/HTTP Protobuf exporter lives in the separate [`pkg/log/otlp`](otlp/) child package (`log.otlp`), which needs `.Net` and more for its `http` dependency (alongside `log`, `proto`, and `schedule`), so this root package stays dependency-free and never needs `.Net`.
+The optional async-batched OTLP/HTTP exporter (Protobuf for logs and metrics; Protobuf or JSON for traces) lives in the separate [`pkg/otel/http`](../otel/http/) package (`otel.http`), which needs `.Net` and more for its `http` dependency (alongside `otel`, `log`, and `schedule`), so this root package stays dependency-free and never needs `.Net`.
 
 ## Public types and layers
 
@@ -11,13 +11,15 @@ The optional async-batched OTLP/HTTP Protobuf exporter lives in the separate [`p
 - `File` / `File.Config` / `File.Control` — append-mode JSONL file sink with rotation, `create_parent_dir`, `File.dropped()`, and `File.clear()`
 - `Filter`, `Filter.Spec`, `Filter.Rule`, `Filter.By` — minimum-level and prefix filtering layers plus `Filter.Spec.with_rule` / `Filter.Spec.from_env`
 - `With` — prepends static contextual fields to inner events and spans
-- `Record.Kind`, `OwnedRecord`, `OwnedField`, `OwnedValue` — owned record model
+- `level_at_least` - severity comparison helper (owned record types `std.log.{Record, Record.Kind, OwnedField, Value, own_fields}` and `std.log.OwnedField.from_field` live in `std.log`)
+- `SpanTracker`, `SpanTracker.Meta`, `SpanTracker.Active`, `SpanTracker.Preflight`, `SpanTracker.IdGenerator` - active-span tracking (1024-span cap) and process-unique ID generation for `std.Log` sinks
 
 ## Files
 
 - `record.blood`, `format.blood` — structured log records and formatting
 - `ring.blood`, `stderr.blood`, `file.blood` — in-memory ring, stderr, and JSONL file sinks
 - `filter.blood`, `with.blood` — filtering and contextual field combinators
+- `span.blood` - active-span tracking and process-unique span/trace ID generation
 
 ## Tests
 

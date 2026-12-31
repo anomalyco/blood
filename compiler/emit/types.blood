@@ -76,8 +76,14 @@ pub enum EmitFault {
     ReuseConflict { unit: str, held_len: u64, offered_len: u64 }
     StoreIo { path: str, code: i32 }
     StoreCorrupt { what: str, at: u64 }
-    CcSpawn { at: str, path: str }
+    CcSpawn { at: str, path: str, target: Option<blood.drive_core.Target> = .None, host_arch: Option<compiler.TargetArch> = .None }
     CcFailed { at: str, exit: u32, stderr: str }
+    /// A deferred `UnitSource` could not be loaded because cached presentations were invalidated.
+    SourceUnavailable { message: str }
+    /// A deferred `UnitSource` was missing or disagreed with its committed digest.
+    SourceDigestMismatch { message: str }
+    /// A lazy close-cache unit body was missing or damaged; callers may retry once with an eager close.
+    LazyBodyInvalid { message: str }
     /// `path` is what the failed call named (`from -> to` for a rename).
     Io { op: IoOp, code: i32, path: str }
 }
@@ -89,6 +95,9 @@ priv struct EmitFlags {
     priv process: blood.link.ProcessUse
     priv arena_pre_adopt: bool = false
     priv step_cone: Set<blood.link.UnitId>
+    /// `step_cone` plus visited `UncountedBody` units that can reach a counted unit; used to clear
+    /// pure and `willreturn` effect summaries without step-counting runtime bodies.
+    priv step_impure: Set<blood.link.UnitId>
     priv arena_cone: Set<blood.link.UnitId>
     priv frame_cone: Set<blood.link.UnitId>
     /// Closed-bundle units that may reach a tracked Blood heap allocation (including indirect calls
@@ -115,8 +124,6 @@ priv struct TargetReachScan {
     /// remaining in live blocks after `compiler.target_live_blocks`; `None` when no target-dead
     /// call or C symbol reference was cut (all `UnitEdges` callees and `make_fn_targets` stay live).
     priv pruned_callees: Option<Vec<blood.link.UnitId>> = Option.None
-    /// Whether target-block folding cut at least one callee or `CCall` symbol reference.
-    priv pruned_any: bool = false
     /// Unique C symbol names referenced by `BirOp.CCall` (`Plain` or `Address`) in live blocks.
     priv c_syms: Vec<str> = []
     /// The unit's own `@export` / `@c_fn` C symbol name, if any.
@@ -210,9 +217,17 @@ priv fn emit_nominal_id(nom: blood.link.NominalLayout) -> blood.link.LayoutId {
 }
 
 priv fn emit_unit_file_name(id: blood.link.UnitId) -> str {
+    let key = emit_unit_file_name_key(id)
+    compiler.symbol_fn_file_name(compiler.SymbolHash { a: key.a, b: key.b, c: key.c, d: key.d })
+}
+
+/// The 32-byte digest formatted into [[emit_unit_file_name]] (`fn_<64 lower hex>`), so two
+/// `UnitId`s share a file name (including `Symbol` vs `Content`) iff these hashes match.
+@inline
+priv fn emit_unit_file_name_key(id: blood.link.UnitId) -> blood.Hash {
     match id {
-        blood.link.UnitId.Symbol { sym } => compiler.symbol_fn_file_name(sym)
-        blood.link.UnitId.Content { hash } => "fn_${compiler.hash_hex(blood.Hash.def(hash), 64)}"
+        blood.link.UnitId.Symbol { sym } => blood.Hash { a: sym.a, b: sym.b, c: sym.c, d: sym.d }
+        blood.link.UnitId.Content { hash } => hash
     }
 }
 
@@ -236,24 +251,156 @@ priv fn emit_sort_indices_desc(sizes: Vec<u64>) -> Vec<u64> {
     order
 }
 
-priv fn emit_unit_refs_with(lu: blood.link.LinkUnit, prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>) -> Vec<Option<blood.link.DefRef>> {
-    let out = Vec.with_capacity<Option<blood.link.DefRef>>(lu.refs.len())
-    for i in 0..lu.refs.len() {
+/// Lookup tables retained from `ClosedBundle` to resolve deferred `LinkUnit.refs` when a lazy
+/// `DirectFnUnit` is materialized after `ClosedBundle` has been consumed.
+priv struct LazyRefEnv {
+    priv unit_by_hash: Map<blood.Hash, u64>
+    priv unit_ids: Vec<blood.link.UnitId>
+    priv const_by_hash: Map<blood.Hash, blood.link.UnitId>
+}
+
+/// Resolve one non-empty `LinkUnit.refs` slot, also reporting whether it resolved through
+/// `const_by_hash` rather than `unit_by_hash`. Pass either `units` (from a live `ClosedBundle`)
+/// or `unit_ids` (from a retained [[LazyRefEnv]]), leaving the other slice empty.
+@inline
+priv fn emit_resolve_unit_ref_slot(
+    h: blood.Hash,
+    is_quote: bool,
+    unit_by_hash: Map<blood.Hash, u64>,
+    units: [blood.query.FinalUnit],
+    unit_ids: [blood.link.UnitId],
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> (Option<blood.link.DefRef>, bool) {
+    if is_quote { return (blood.link.quote_def_ref(h), false) }
+    match unit_by_hash.lookup(h) {
+        Option.Some(idx) => {
+            let id = if !units.is_empty() { units[idx].id } else { unit_ids[idx] }
+            (Option.Some(blood.link.DefRef.Unit { id }), false)
+        }
+        Option.None => match const_by_hash.lookup(h) {
+            Option.Some(cid) => (Option.Some(blood.link.DefRef.Unit { id: cid }), true)
+            Option.None => (
+                Option.Some(blood.link.DefRef.Layout { id: blood.link.layout_id_content(h) }),
+                false,
+            )
+        }
+    }
+}
+
+/// Shared `LinkUnit.refs` traversal for both live `ClosedBundle` and retained [[LazyRefEnv]] lookups.
+priv fn emit_resolve_unit_refs(
+    urefs: [blood.UnitRef],
+    raw_refs: [Option<blood.Hash>],
+    unit_by_hash: Map<blood.Hash, u64>,
+    units: [blood.query.FinalUnit],
+    unit_ids: [blood.link.UnitId],
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> Vec<Option<blood.link.DefRef>> {
+    assert units.is_empty() || unit_ids.is_empty()
+    let n = raw_refs.len()
+    let urefs_len = urefs.len()
+    let out = Vec.with_capacity<Option<blood.link.DefRef>>(n)
+    for i in 0..n {
+        match raw_refs[i] {
+            Option.None => out.push(Option.None)
+            Option.Some(h) => {
+                let is_quote = i < urefs_len && urefs[i] is blood.UnitRef.QuoteDef
+                out.push(emit_resolve_unit_ref_slot(h, is_quote, unit_by_hash, units, unit_ids, const_by_hash).0)
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a newly materialized unit's raw `LinkUnit.refs` against a retained [[LazyRefEnv]].
+priv fn emit_unit_refs_from_env(
+    urefs: [blood.UnitRef],
+    raw_refs: [Option<blood.Hash>],
+    env: LazyRefEnv,
+) -> Vec<Option<blood.link.DefRef>> {
+    emit_resolve_unit_refs(urefs, raw_refs, env.unit_by_hash, [], env.unit_ids.view_of(), env.const_by_hash)
+}
+
+/// Populates `all_refs[i]` for any unit in `prog` that was materialized after a lazy scan-key hit
+/// left `all_refs[i]` empty.
+priv fn emit_fill_materialized_refs(
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    mut all_refs: Vec<Vec<Option<blood.link.DefRef>>>,
+) {
+    let n = std.num.min<u64>(prog.units.len(), all_refs.len())
+    for i in 0..n {
+        let cu = prog.units[i]
+        if !cu.is_lazy() && all_refs[i].is_empty() && !cu.unit.refs.is_empty() {
+            all_refs[i] = emit_unit_refs_with(cu.unit, prog, const_by_hash)
+        }
+    }
+}
+
+priv fn emit_unit_refs_with(
+    lu: blood.link.LinkUnit,
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> Vec<Option<blood.link.DefRef>> {
+    emit_resolve_unit_refs(
+        lu.unit.refs.view_of(), lu.refs.view_of(), prog.unit_by_hash, prog.units.view_of(), [], const_by_hash,
+    )
+}
+
+/// Single-pass equivalent of [[emit_unit_refs_with]] followed by
+/// `blood.link.rt_refs_const_u8_map_into` and `blood.link.unit_refs_alloc_tags_map_into`,
+/// delegating each slot to the link-owned per-ref projections. When `deps.nom_first` is set,
+/// non-quote slots probe `deps.nom_tags` first via `blood.link.nominal_alloc_tag_into`, skipping
+/// `prog.unit_by_hash` and `const_by_hash` on a hit; quote slots and misses fall through. `deps`
+/// must come from [[emit_scan_key_deps]] for the same `prog`, or [[emit_scan_key_deps_for]] for
+/// the same `prog` and `const_by_hash`.
+priv fn emit_unit_refs_and_tags_with(
+    lu: blood.link.LinkUnit,
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    deps: ScanKeyDeps,
+    mut consts: Vec<(u32, u8)>,
+    mut alloc_tags: Vec<(u32, u8)>,
+) -> Vec<Option<blood.link.DefRef>> {
+    consts.clear()
+    alloc_tags.clear()
+    let n = lu.refs.len()
+    let urefs_len = lu.unit.refs.len()
+    let units = prog.units.view_of()
+    let has_const_u8 = deps.const_u8.len() > 0u64
+    let has_text = deps.static_text.len() > 0u64
+    let check_all_units = !deps.const_disjoint_from_units
+    let nom_first = deps.nom_first
+    let out = Vec.with_capacity<Option<blood.link.DefRef>>(n)
+    for i in 0..n {
         match lu.refs[i] {
             Option.None => out.push(Option.None)
             Option.Some(h) => {
-                if i < lu.unit.refs.len() && lu.unit.refs[i] is blood.UnitRef.QuoteDef {
-                    out.push(blood.link.quote_def_ref(h))
-                    continue
-                }
-                let dref: blood.link.DefRef = match prog.unit_by_hash.lookup(h) {
-                    Option.Some(idx) => blood.link.DefRef.Unit { id: prog.units[idx].id }
-                    Option.None => match const_by_hash.lookup(h) {
-                        Option.Some(cid) => blood.link.DefRef.Unit { id: cid }
-                        Option.None => blood.link.DefRef.Layout { id: blood.link.layout_id_content(h) }
+                let is_quote = i < urefs_len && lu.unit.refs[i] is blood.UnitRef.QuoteDef
+                let ri = i.to_u32()
+                if nom_first && !is_quote {
+                    let lid = blood.link.layout_id_content(h)
+                    if blood.link.nominal_alloc_tag_into(ri, lid, deps.nom_tags, mut alloc_tags) {
+                        out.push(Option.Some(blood.link.DefRef.Layout { id: lid }))
+                        continue
                     }
                 }
-                out.push(Option.Some(dref))
+                let (dref, from_const) = emit_resolve_unit_ref_slot(
+                    h, is_quote, prog.unit_by_hash, units, [], const_by_hash,
+                )
+                let probe_unit = from_const || check_all_units
+                if has_const_u8 && probe_unit {
+                    blood.link.rt_ref_const_u8_into(ri, dref, deps.const_u8, mut consts)
+                }
+                let unit_probe: blood.link.UnitTextProbe = if has_text && probe_unit {
+                    .Check
+                } else {
+                    .SkipDisjoint
+                }
+                blood.link.unit_ref_alloc_tag_into(
+                    ri, dref, deps.nom_tags, deps.static_text, unit_probe, mut alloc_tags,
+                )
+                out.push(dref)
             }
         }
     }
@@ -306,16 +453,73 @@ priv struct ScanKeyDeps {
     priv const_u8: Map<blood.link.UnitId, u8> = Map.new()
     priv nom_reach: Map<blood.link.LayoutId, compiler.ValueReach> = Map.new()
     priv nom_im: Set<blood.link.LayoutId> = Set.new()
+    /// Combined tag byte per key in `nom_reach` from `blood.link.nominal_alloc_tag_map`.
+    priv nom_tags: Map<blood.link.LayoutId, u8> = Map.new()
     priv static_text: Set<blood.link.UnitId> = Set.new()
+    /// True only when no key in `const_u8` or `static_text` equals any `prog.units[i].id`, so
+    /// `prog.unit_by_hash` hits skip both constant probes during scan keying.
+    priv const_disjoint_from_units: bool = false
+    /// True only when `nom_tags` is non-empty and shares no `blood.Hash` with `prog.unit_by_hash`
+    /// or the `const_by_hash` checked by [[emit_scan_key_deps_for]], so non-quote `nom_tags` hits
+    /// resolve directly to `DefRef.Layout`.
+    priv nom_first: bool = false
+}
+
+priv fn emit_consts_disjoint_from_units(
+    prog: blood.query.ClosedBundle,
+    const_u8: Map<blood.link.UnitId, u8>,
+    static_text: Set<blood.link.UnitId>,
+) -> bool {
+    if const_u8.len() == 0u64 && static_text.len() == 0u64 { return true }
+    if !emit_bundle_index_exact(prog) { return false }
+    for cid in const_u8.keys_view() {
+        if prog.unit_by_id.contains(cid) { return false }
+    }
+    for cid in static_text.items_view() {
+        if prog.unit_by_id.contains(cid) { return false }
+    }
+    true
 }
 
 priv fn emit_scan_key_deps(prog: blood.query.ClosedBundle) -> ScanKeyDeps {
-    ScanKeyDeps {
-        const_u8: emit_const_u8_map(prog),
-        nom_reach: blood.link.nominal_owns_buf_map(prog.nominals),
-        nom_im: blood.link.nominal_interior_mut_set(prog.nominals),
-        static_text: emit_static_text_consts(prog),
+    let const_u8 = emit_const_u8_map(prog)
+    let nom_reach = blood.link.nominal_owns_buf_map(prog.nominals)
+    let nom_im = blood.link.nominal_interior_mut_set(prog.nominals)
+    let nom_tags = blood.link.nominal_alloc_tag_map(nom_reach, nom_im)
+    let static_text = emit_static_text_consts(prog)
+    let const_disjoint_from_units = emit_consts_disjoint_from_units(prog, const_u8, static_text)
+    ScanKeyDeps { const_u8, nom_reach, nom_im, nom_tags, static_text, const_disjoint_from_units }
+}
+
+/// True iff no `LayoutId` in `nom_tags` has its underlying `blood.Hash` in `hashes`.
+/// Iterates the smaller map so small bundles stay proportional to their smaller side.
+priv fn emit_nom_tags_disjoint_from<V>(
+    nom_tags: Map<blood.link.LayoutId, u8>,
+    hashes: Map<blood.Hash, V>,
+) -> bool {
+    if nom_tags.len() <= hashes.len() {
+        for lid in nom_tags.keys_view() {
+            if hashes.contains(blood.link.layout_id_hash(lid)) { return false }
+        }
+    } else {
+        for h in hashes.keys_view() {
+            if nom_tags.contains(blood.link.layout_id_content(h)) { return false }
+        }
     }
+    true
+}
+
+/// Same as [[emit_scan_key_deps]], also enabling `nom_first` when `nom_tags` is non-empty and
+/// disjoint from both `const_by_hash` and `prog.unit_by_hash`.
+priv fn emit_scan_key_deps_for(
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> ScanKeyDeps {
+    let deps = emit_scan_key_deps(prog)
+    deps.nom_first = deps.nom_tags.len() > 0u64 &&
+        emit_nom_tags_disjoint_from(deps.nom_tags, const_by_hash) &&
+        emit_nom_tags_disjoint_from(deps.nom_tags, prog.unit_by_hash)
+    deps
 }
 
 /// Decode a unit from its borrowed parts and finish rewriting runtime markers using `const_u8`, so
@@ -344,6 +548,7 @@ priv fn emit_decode_fn_unit(id: blood.Hash, unit: blood.Unit, unit_refs: Vec<Opt
 }
 
 priv fn emit_decode_unit_with(cu: blood.query.FinalUnit, prog: blood.query.ClosedBundle, const_by_hash: Map<blood.Hash, blood.link.UnitId>, const_u8_by_id: Map<blood.link.UnitId, u8>) -> blood.link.DecodedClosed fails { EmitFault } {
+    if cu.is_lazy() { fail EmitFault.BodyGap { item: "#${cu.content.a}", reason: "unmaterialized lazy unit body" } }
     let refs = emit_unit_refs_with(cu.unit, prog, const_by_hash)
     let const_u8 = blood.link.rt_refs_const_u8_map(refs.view_of(), const_u8_by_id)
     emit_decode_fn_unit_consts(cu.unit.id, cu.unit.unit, cu.unit.refs, move refs, prog.rt_by_name, const_u8.view_of())?
@@ -375,55 +580,40 @@ priv fn emit_resolve_callee_from_body(id: blood.link.UnitId, lu: blood.link.Link
     }
 }
 
-/// What a caller reads of a callee's own body beside its signature: `compiler.body_nocapture`, so
-/// its `home_function` reads the escape proof that body made instead of capturing every borrow
-/// (`CalleeAbi.body_nocapture`), its `@cold` mark, so its declaration says `cold`
-/// (`CalleeAbi.cold`), its sound effect summary, so its declaration states the proved
-/// `memory(...)` / `willreturn` attributes (`CalleeAbi.memory`, `CalleeAbi.willreturn`), and
-/// `compiler.body_switch_arm_inline` (`switch_arm_inline`, carried on `ResolvedCallee` rather than
-/// `CalleeAbi`). The default is a body not at hand: it captures, is not cold, claims nothing, and
-/// leaves `switch_arm_inline` `false`.
-@derive(Eq, Copy, bind.Pack)
-priv struct BodyMarks { priv nocapture: bool = false, priv cold: bool = false, priv memory: compiler.FnMemory = compiler.FnMemory.Impure, priv willreturn: bool = false, priv switch_arm_inline: bool = false }
-
-/// The draft module carries the unit's type table alone: a struct or enum whose row it lacks
-/// answers "carries a pointer" (`compiler.type_carries_pointer`), so a missing nominal costs
-/// precision, never soundness.
-priv fn emit_body_marks_of(f: compiler.BirFunction, move types: Vec<compiler.BirTypeNode>) -> BodyMarks {
-    let effect = compiler.body_effect_summary(f, types)
-    let sw_inline = compiler.body_switch_arm_inline(f)
-    BodyMarks { nocapture: blood.link.decoded_nocapture(f, move types), cold: f.cold, memory: effect.memory, willreturn: effect.willreturn, switch_arm_inline: sw_inline }
-}
-
-priv fn emit_callee_body_marks(lu: blood.link.LinkUnit) -> BodyMarks fails { EmitFault } {
+priv fn emit_callee_body_marks(lu: blood.link.LinkUnit) -> blood.link.BodyMarks fails { EmitFault } {
+    if lu.stub_marks is .Some(m) { return m }
     let (f, types) = emit_decode_unit_body_only(lu)?
-    emit_body_marks_of(f, move types)
+    blood.link.body_marks_of(f, move types)
 }
 
-/// `emit_callee_body_marks` where a body that does not decode answers `BodyMarks {}`, the answer
-/// a caller already takes for a callee whose body is not at hand. The scan and patch paths state a
-/// callee ABI where they keep it, so neither caches `false` for a body that measures `true` and
-/// neither has to refuse a build over one body it cannot read.
-priv fn emit_body_marks_or_capture(lu: blood.link.LinkUnit) -> BodyMarks {
+/// `emit_callee_body_marks` where a body that does not decode answers `blood.link.BodyMarks {}`,
+/// the answer a caller already takes for a callee whose body is not at hand. The scan and patch
+/// paths state a callee ABI where they keep it, so neither caches `false` for a body that measures
+/// `true` and neither has to refuse a build over one body it cannot read.
+priv fn emit_body_marks_or_capture(lu: blood.link.LinkUnit) -> blood.link.BodyMarks {
+    if lu.stub_marks is .Some(m) { return m }
     let f: compiler.BirFunction = try { blood.link.decode_unit_body(lu)? } catch {
-        blood.Unsupported { .. } => return BodyMarks {}
-        std.Malformed { .. } => return BodyMarks {}
+        blood.Unsupported { .. } => return blood.link.BodyMarks {}
+        std.Malformed { .. } => return blood.link.BodyMarks {}
     }
-    emit_body_marks_of(f, move lu.unit.types.clone())
+    blood.link.body_marks_of(f, move lu.unit.types.clone())
 }
 
 priv fn emit_resolve_callee_with(prog: blood.query.ClosedBundle, idx: u64, const_by_hash: Map<blood.Hash, blood.link.UnitId>, mut cache: Map<blood.link.UnitId, ResolvedCallee>) -> ResolvedCallee fails { EmitFault } {
     let cu = prog.units[idx]
     if cache.lookup(cu.id) is Option.Some(value) { return value }
+    if cu.is_lazy() { fail EmitFault.BodyGap { item: "#${cu.content.a}", reason: "unmaterialized lazy unit body in callee resolution" } }
+    let marks = emit_callee_body_marks(cu.unit)?
+    let has_payload_role = marks.fork_role is .Worker | .Cleanup
     let resolved: ResolvedCallee = match emit_sig_row_for_unit(prog, cu.content) {
-        Option.Some(row) => emit_resolve_callee_from_sig(prog, cu, row)?
-        Option.None => {
+        Option.Some(row) if !has_payload_role => emit_resolve_callee_from_sig(prog, cu, row)?
+        _ => {
             let refs = emit_unit_refs_with(cu.unit, prog, const_by_hash)
             emit_resolve_callee_from_body(cu.id, cu.unit, refs)?
         }
     }
     // A signature row knows none of the body marks, so they come from the body.
-    let marked = emit_mark_resolved(move resolved, emit_callee_body_marks(cu.unit)?)
+    let marked = emit_mark_resolved(move resolved, marks)
     cache.insert(cu.id, marked.clone())
     marked
 }
@@ -440,14 +630,22 @@ priv fn emit_resolve_callee_from_sig(prog: blood.query.ClosedBundle, cu: blood.q
     }
 }
 
-/// `resolved` stating its body's escape proof, `@cold` mark, proved effect summary, and
-/// `switch_arm_inline` flag: propagates the first four onto `CalleeAbi` and `switch_arm_inline`
-/// onto `ResolvedCallee`, whether the marks were decoded here or read back from the unit's scan
-/// row.
-priv fn emit_mark_resolved(move resolved: ResolvedCallee, marks: BodyMarks) -> ResolvedCallee {
+/// `resolved` stating its body's escape proof, `@cold` mark, proved effect summary (`memory` and
+/// `willreturn`), `fork_role`, and `switch_arm_inline` flag: propagates the first five onto
+/// `CalleeAbi` and `switch_arm_inline` onto `ResolvedCallee`, whether the marks were decoded here
+/// or read back from the unit's scan row. `marks.fork_role` fills `abi.fork_role` only when
+/// `abi.fork_role` is `.Unknown` and `marks.fork_role` is not a payload-indexed `.Worker` or
+/// `.Cleanup` role (those must come from the already-resolved body `CalleeAbi`).
+priv fn emit_mark_resolved(move resolved: ResolvedCallee, marks: blood.link.BodyMarks) -> ResolvedCallee {
     let ResolvedCallee { abi, failure, switch_arm_inline: _ } = move resolved
+    let fork_role = if abi.fork_role is .Unknown && !(marks.fork_role is .Worker | .Cleanup) {
+        marks.fork_role
+    } else { abi.fork_role }
     ResolvedCallee {
-        abi: blood.link.CalleeAbi { body_nocapture: marks.nocapture, cold: marks.cold, memory: marks.memory, willreturn: marks.willreturn, ..abi },
+        abi: blood.link.CalleeAbi {
+            body_nocapture: marks.nocapture, cold: marks.cold, memory: marks.memory,
+            willreturn: marks.willreturn, fork_role, ..abi
+        },
         failure,
         switch_arm_inline: marks.switch_arm_inline,
     }
