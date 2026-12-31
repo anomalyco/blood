@@ -1,0 +1,145 @@
+/// K2 `AssetBytes` tracking tests for `std.meta.{read_bytes, read_text, file_exists}`:
+/// demand reporting, cache hit on unchanged file, edit invalidation, negative-lookup invalidation,
+/// and compile-time rejection of runtime calls.
+namespace blood.query
+
+priv fn mf_put_asset(pkg: str, rel: str, state: blood.eval.MetaFileState) -> blood_core.EditOp fails { NotFound } {
+    let path = meta_asset_path(pkg, rel) ?? fail NotFound {}
+    .PutAsset {
+        spec: blood_core.AssetSpec { path, kind: .Binary, mode: .Regular, stability: .Sealed },
+        bytes: blood_core.packed(state),
+    }
+}
+
+priv fn mf_std_meta() -> blood.PkgMeta {
+    blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: false,
+        is_root: false, is_external: false, caps: 0, test_caps: 0, root: "std", entry: "", name: "std",
+    }
+}
+
+priv fn mf_app_meta() -> blood.PkgMeta {
+    blood.PkgMeta {
+        id: blood.PackageId.of_root("app"), trust: .User, allow_ffi: false,
+        is_root: true, is_external: false, caps: 0, test_caps: 0, root: "", entry: "", name: "app",
+    }
+}
+
+priv fn mf_import(mut o: blood.store_v2.Session, app_src: str) needs { std.sys.Fs } fails { QueryFault, blood.drive.ImportFault } {
+    let sm = mf_std_meta()
+    let am = mf_app_meta()
+    let pkg_names = Map.new<blood.PackageId, str>()
+    pkg_names.insert(sm.id, "std")
+    pkg_names.insert(am.id, "app")
+    let std_src = "namespace std\npub fn std.meta.file_exists(path: str) -> bool { let _ = path; false }\npub fn std.meta.read_text(path: str) -> str { let _ = path; \"\" }\npub fn fake() {}\n"
+    let delta = blood.ingest.IngestDelta {
+        pkgs: [sm, am],
+        ops: [
+            .Upsert { unit: blood.ingest.SourceUnit { path: "std/meta.blood", batch: "std", text: std_src } },
+            .Upsert { unit: blood.ingest.SourceUnit { path: "main.blood", batch: "app", text: "namespace app\n$app_src" } },
+        ],
+    }
+    let registry: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = blood.drive.import_query_edits(mut o, blood.drive.QueryStd {}, delta, .WhenClean, [], 1, pkg_names, mut registry, mut sites)?
+    let _ = ingest_k2(mut o, move edits)?
+}
+
+priv fn mf_req(id: blood_core.DefId, fake: blood_core.DefId, phase: blood_core.Phase) -> QueryRequest {
+    let req = image_request(id, phase)
+    let ct = CloseTarget { triple: "x86_64-unknown-linux-gnu", dev_image: true, runtime: direct_bake_runtime(fake) }
+    req.parameters.insert(close_target_key(), blood_core.packed(ct))
+    req.parameters.insert(pkg_meta_key("std"), blood_core.packed(mf_std_meta()))
+    req.parameters.insert(pkg_meta_key("app"), blood_core.packed(mf_app_meta()))
+    req
+}
+
+priv fn mf_baked_str(ev: Evaluation, id: blood_core.DefId) -> Option<str> fails { blood_core.ReadFault } {
+    for e in ev.result.answers {
+        if e.product == member_product(id, .Bake) && e.outputs.len() != 0 {
+            if e.outputs[0].answer is .Ready(bytes) {
+                let baked = decode_answer<BakedWire>(bytes)?
+                if baked.nodes[baked.root.to_u64()] is .Str { value } { return .Some(value.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+test "std.meta file reads report demands, hit cache when unchanged, and invalidate on create and edit" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let o0 = blood.store_v2.recover_tip("/store")?
+            let src = "pub const MSG: str = if std.meta.file_exists(\"extra.txt\") { std.meta.read_text(\"extra.txt\") } else { \"none\" }\n"
+            mf_import(mut o0, src)?
+            let ids = Map.new<str, blood_core.DefId>()
+            for e in o0.admit_catalog()? { ids.insert(e.name.label.clone(), e.id) }
+            let msg = ids.get_cloned("MSG") ?? fail NotFound {}
+            let fake = ids.get_cloned("fake") ?? fail NotFound {}
+
+            // 1. Unprobed path reports a demand and fails closed (frozen behavior).
+            let ev0 = run_query(move o0, QueryStage<WaveRecorder> {}, mf_req(msg, fake, .Bake), .WhenClean)?
+            assert ev0.result.issues.len() != 0
+            assert ev0.result.missing_files == [MetaFileDemand { pkg: "app", path: "extra.txt" }]
+            let o1 = ev0.reader.owner
+            ev0.reader.cache.close()
+
+            // 2. Stage negative lookup (Absent) -> bakes "none".
+            let _ = ingest_mounted(mut o1, [mf_put_asset("app", "extra.txt", .Absent)?], .None)?
+            let ev1 = run_query(move o1, QueryStage<WaveRecorder> {}, mf_req(msg, fake, .Bake), .WhenClean)?
+            assert ev1.result.issues.len() == 0
+            assert mf_baked_str(ev1, msg)? == .Some("none")
+            ev1.reader.close()
+
+            // 3. Unchanged -> cache hit (0 producers).
+            let o2 = blood.store_v2.recover_tip("/store")?
+            let ev2 = run_query(move o2, QueryStage<WaveRecorder> {}, mf_req(msg, fake, .Bake), .WhenClean)?
+            assert ev2.result.issues.len() == 0
+            assert ev2.result.stats.producers == 0
+            ev2.reader.close()
+
+            // 4. Create extra.txt (zero .blood edits) -> negative lookup invalidates, bakes "v1".
+            let o3 = blood.store_v2.recover_tip("/store")?
+            let _ = ingest_mounted(mut o3, [mf_put_asset("app", "extra.txt", .Present { bytes: b"v1" })?], .None)?
+            let ev3 = run_query(move o3, QueryStage<WaveRecorder> {}, mf_req(msg, fake, .Bake), .WhenClean)?
+            assert ev3.result.issues.len() == 0
+            assert mf_baked_str(ev3, msg)? == .Some("v1")
+            ev3.reader.close()
+
+            // 5. Edit extra.txt -> bakes "v2".
+            let o4 = blood.store_v2.recover_tip("/store")?
+            let _ = ingest_mounted(mut o4, [mf_put_asset("app", "extra.txt", .Present { bytes: b"v2" })?], .None)?
+            let ev4 = run_query(move o4, QueryStage<WaveRecorder> {}, mf_req(msg, fake, .Bake), .WhenClean)?
+            assert ev4.result.issues.len() == 0
+            assert mf_baked_str(ev4, msg)? == .Some("v2")
+            ev4.reader.close()
+        }
+    }
+}
+
+test "std.meta file reads are rejected in runtime functions and allowed in comptime blocks" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let o = blood.store_v2.recover_tip("/store")?
+            mf_import(mut o, "pub fn bad() -> str { std.meta.read_text(\"a.txt\") }\npub fn good() -> str { comptime { std.meta.read_text(\"a.txt\") } }\n")?
+            let _ = ingest_mounted(mut o, [mf_put_asset("app", "a.txt", .Present { bytes: b"ok" })?], .None)?
+            let ids = Map.new<str, blood_core.DefId>()
+            for e in o.admit_catalog()? { ids.insert(e.name.label.clone(), e.id) }
+            let bad = ids.get_cloned("bad") ?? fail NotFound {}
+            let good = ids.get_cloned("good") ?? fail NotFound {}
+            let fake = ids.get_cloned("fake") ?? fail NotFound {}
+            let ev_bad = run_query(o.clone(), QueryStage<WaveRecorder> {}, mf_req(bad, fake, .Check), .ReadOnly)?
+            assert ev_bad.result.issues.len() != 0
+            ev_bad.reader.close()
+            let ev_good = run_query(move o, QueryStage<WaveRecorder> {}, mf_req(good, fake, .Check), .ReadOnly)?
+            assert ev_good.result.issues.len() == 0
+            ev_good.reader.close()
+        }
+    }
+}

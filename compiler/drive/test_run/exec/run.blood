@@ -858,6 +858,37 @@ fn k2_inspect_group(owner: blood.store_v2.Session, pin: blood_core.PublishFence,
     cs
 }
 
+/// Demand-probe any unrecorded `std.meta` compile-time files into an ephemeral `store_v2.Session`
+/// overlay and re-evaluate read-only (`k2_inspect_group`), leaving `k2/HEAD` and `k2-tests` seals
+/// untouched. Fails closed under `--read-only-store` (`h.frozen`).
+priv fn k2_probe_missing_group_assets(
+    disk: blood.drive_core.Disk,
+    move cs: blood.query.QuerySession,
+    q: blood.query.QueryRequest,
+    h: K2TestHost,
+) -> (blood.query.QuerySession, Option<blood.store_v2.Session>) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { blood.query.QueryFault } {
+    if h.frozen || h.root == "" || cs.result.missing_files.len() == 0 {
+        return (move cs, .None)
+    }
+    let cur_q = blood.query.QueryRequest { staged_genesis: .None, ..q.clone() }
+    let cur_cs = move cs
+    let overlay: Option<blood.store_v2.Session> = .None
+    for _ in 0..MAX_META_FILE_ROUNDS {
+        if cur_cs.result.missing_files.len() == 0 { break }
+        let ops = match h.program {
+            .Some(prog) => meta_assets_probe_demands(disk, h.root, prog, cur_cs.result.missing_files.view_of())
+            .None => if disk.is_system() { meta_assets_probe_from_request(h.root, cur_q, cur_cs.result.missing_files.view_of()) } else { [] }
+        }
+        if ops.len() == 0 { break }
+        let cur_owner = cur_cs.into_owner()
+        let _ = blood.query.ingest_mounted(mut cur_owner, move ops, .None)?
+        let cur_pin = cur_owner.view().fence()
+        cur_cs = k2_inspect_group(cur_owner, cur_pin, cur_q)?
+        overlay = .Some(move cur_owner)
+    }
+    (move cur_cs, move overlay)
+}
+
 fn k2_run_cohort_session(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, selection: K2Selection, mut cs: blood.query.QuerySession, groups: Vec<K2LinkCohort>, products: Vec<blood_core.Product>, cold: bool, mut h: K2TestHost, mut r: K2Receipt, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, root_info: Map<blood_core.DefId, K2CohortRoot>, mut cohorts: K2CohortCache, mut singleton_picks: Vec<u64>, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if !cs.is_clean() {
         for g in groups {
@@ -1897,6 +1928,14 @@ priv fn k2_execute_cohort(
                 }
                 break
             }
+            // Defer cohorts needing unrecorded compile-time files to the singleton path, which
+            // probes them into an ephemeral read-only overlay (leaving `--read-only-store` closed).
+            if !h.frozen && h.root != "" && cs.result.missing_files.len() != 0 {
+                for g in groups {
+                    for i in g.picks { k2_defer_pick(mut singleton_picks, mut deferred_cut, i) }
+                }
+                break
+            }
             // When `cs` covers strictly one root with no group-level refusal, record its diagnostic
             // in place (matching `k2_resolve_dirty_cohort` and `k2_execute_singleton`) instead of
             // falling through to a duplicate singleton wave on multi-error or unattributable faults.
@@ -2122,7 +2161,10 @@ priv fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store
             }
             q.scope = .Roots([blood.query.member_product(selection.plan.picks[idx].id, .Test) for idx in batch])
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
-            let cs = try { if borrow_ws { k2_inspect_group(owner, pin, q)? } else { k2_check_group(owner, pin, q)? } } catch {
+            let (cs, asset_overlay) = try {
+                let first = if borrow_ws { k2_inspect_group(owner, pin, q)? } else { k2_check_group(owner, pin, q)? }
+                k2_probe_missing_group_assets(disk, move first, q, h)?
+            } catch {
                 f => {
                     let why = qv2_query_fault_text(f)
                     for idx in batch { r.choices[idx].refusal = .Some(why.clone()) }
@@ -2130,6 +2172,9 @@ priv fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store
                 }
             }
             defer cs.close()
+            if asset_overlay is .Some(_) { r.used_meta_overlay = true }
+            let active_owner: view blood.store_v2.Session = if asset_overlay is .Some(ov) { ov } else { owner }
+            let active_pin = cs.result.evaluated.fence
             let s = cs.result.stats
             let nested = s.wave_ns + s.commit_ns + s.install_ns
             let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Dispatch, nested)
@@ -2141,10 +2186,10 @@ priv fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store
             r.exec_producers += s.producers
             if !cs.is_clean() {
                 if batch.len() == 1 {
-                    r.choices[batch[0]].refusal = .Some(k2_dirty_choice_refusal(mut disk, owner, pin, mut cs, mut h))
+                    r.choices[batch[0]].refusal = .Some(k2_dirty_choice_refusal(mut disk, active_owner, active_pin, mut cs, mut h))
                 } else {
                     let wave_ref = k2_record_wave_refusals(
-                        mut disk, owner, pin, selection, root_info, batch.view_of(), mut cs, mut h, mut r,
+                        mut disk, active_owner, active_pin, selection, root_info, batch.view_of(), mut cs, mut h, mut r,
                     )
                     if wave_ref.recorded.len() > 0 {
                         let kept: Vec<u64> = [idx for idx in batch if !wave_ref.recorded.contains(idx)]
@@ -2172,7 +2217,7 @@ priv fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store
                 let .Some(info) = root_info.get_view(hit.id) else { r.choices[i].refusal = .Some("missing selected root"); continue }
                 let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
                 let session_lifetime: K2SessionLifetime = if k + 1u64 == batch.len() && !r.listing { .ReleaseBeforeEmit } else { .Keep }
-                try { k2_prepare_choice(mut disk, owner, mut cs, mut ctx, mut h, mut native_memo, info.path, hit, r.listing, session_lifetime, mut r.choices[i], mut prof, mut phase)? } catch {
+                try { k2_prepare_choice(mut disk, active_owner, mut cs, mut ctx, mut h, mut native_memo, info.path, hit, r.listing, session_lifetime, mut r.choices[i], mut prof, mut phase)? } catch {
                     HostRefusal { text, .. } => r.choices[i].refusal = .Some(text)
                 }
                 if h.fail_fast && k2_choice_is_failure(r.choices[i]) {

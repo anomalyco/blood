@@ -1,0 +1,598 @@
+/// Tracked K2 evaluation of `comptime { ... }` blocks and `comptime if` conditions demanded
+/// during `Phase.Check` (`qt_run_types`). Every callee signature, ownership summary, unit body,
+/// and dependent constant is read through `R: Reads + FrontReads`, so K2 invalidates the enclosing
+/// `Check` whenever any compile-time dependency changes.
+namespace blood.query
+
+priv struct ComptimeSpecJob {
+    priv owner: blood_core.DefId
+    priv id: blood.Hash
+    priv req: InstRequest
+}
+
+priv struct ComptimeLocalCone {
+    priv units: Vec<blood.link.LinkUnit> = []
+    priv seen: Set<blood.Hash> = Set.new()
+    priv plain_roots: Vec<blood_core.DefId> = []
+    priv plain_seen: Set<blood_core.DefId> = Set.new()
+    priv spec_defs: Vec<blood_core.DefId> = []
+    priv const_ids: Vec<blood_core.DefId> = []
+    priv const_seen: Set<blood_core.DefId> = Set.new()
+    priv owners: Vec<blood_core.DefId> = []
+    priv nominals: Vec<blood.link.CanonInstKey> = []
+    priv queue: Vec<ComptimeSpecJob> = []
+}
+
+/// Non-self owners walked or folded while evaluating one `comptime` site, scoped to its dense
+/// `op_folded` slot (or `.None` for the enclosing definition's main body).
+priv struct ComptimeFolded {
+    priv op: Option<u32>
+    priv owners: Vec<blood.ingest.Lineage>
+}
+
+priv struct ComptimeEval {
+    priv baked: blood.check.ComptimeBaked
+    priv folded: Vec<blood.ingest.Lineage>
+}
+
+priv fn comptime_push_owner(home_id: blood_core.DefId, id: blood_core.DefId, mut out: Vec<blood.ingest.Lineage>) {
+    if id != home_id { out.push(as_lineage(id)) }
+}
+
+/// Collect every non-self executable/constant/spliced owner reached by a `comptime` evaluation
+/// (never laid-out nominal rows), mirroring `deriver_provenance` in `stage/expand.blood`.
+priv fn comptime_collect_owners(
+    home_id: blood_core.DefId,
+    local: ComptimeLocalCone,
+    cone: CloseCone,
+) -> Vec<blood.ingest.Lineage> fails { blood_core.ReadFault } {
+    let out: Vec<blood.ingest.Lineage> = []
+    for id in local.plain_roots { comptime_push_owner(home_id, id, mut out) }
+    for id in local.spec_defs { comptime_push_owner(home_id, id, mut out) }
+    for id in local.const_ids { comptime_push_owner(home_id, id, mut out) }
+    for id in local.owners { comptime_push_owner(home_id, id, mut out) }
+    for key in cone.unit_keys { comptime_push_owner(home_id, key.id, mut out) }
+    for u in cone.units {
+        if u.origin is .Instance { key } && key.def is .Definition { hi, lo } {
+            comptime_push_owner(home_id, blood_core.DefId { hi, lo }, mut out)
+        }
+    }
+    for sid in cone.spliced { comptime_push_owner(home_id, sid, mut out) }
+    for bid in cone.bakes { comptime_push_owner(home_id, bid, mut out) }
+    for c in cone.constants {
+        let .Some(lin) = blood.ingest.slot_handle_lineage(c.def) else {
+            fail blood_core.ReadFault.Inconsistent
+        }
+        comptime_push_owner(home_id, as_id(lin), mut out)
+    }
+    out
+}
+
+/// Merge `comptime`-evaluated owners into `FrontTypesAnswer.Checked.{folded, op_folded}`, keeping
+/// each list sorted, deduplicated, and free of `own_id`.
+priv fn comptime_merge_folded(
+    entries: [ComptimeFolded],
+    own_id: blood_core.DefId,
+    mut folded: Vec<blood.ingest.Lineage>,
+    mut op_folded: Vec<Vec<blood.ingest.Lineage>>,
+) {
+    if entries.len() == 0 { return }
+    let touched_main = false
+    let touched_ops = Vec.filled<bool>(op_folded.len(), false)
+    for entry in entries {
+        if entry.owners.len() == 0 { continue }
+        match entry.op {
+            .Some(oi) if oi.to_u64() < op_folded.len() => {
+                let i = oi.to_u64()
+                for lin in entry.owners {
+                    if as_id(lin) != own_id { op_folded[i].push(lin) }
+                }
+                touched_ops[i] = true
+            }
+            _ => {
+                for lin in entry.owners {
+                    if as_id(lin) != own_id { folded.push(lin) }
+                }
+                touched_main = true
+                // Fail closed if a method-owning def surfaced a `comptime` site without an op index.
+                for i in 0..op_folded.len() {
+                    for lin in entry.owners {
+                        if as_id(lin) != own_id { op_folded[i].push(lin) }
+                    }
+                    touched_ops[i] = true
+                }
+            }
+        }
+    }
+    if touched_main {
+        folded.sort_unstable()
+        folded.dedup()
+    }
+    for i in 0..op_folded.len() {
+        if touched_ops[i] {
+            op_folded[i].sort_unstable()
+            op_folded[i].dedup()
+        }
+    }
+}
+
+priv fn comptime_diag(expr: u32, message: str) -> Vec<blood.Diag> {
+    [blood.Diag {
+        site: .Expr { id: expr },
+        code: .InvalidConstExpression,
+        args: [.Word { text: message.clone() }],
+    }]
+}
+
+priv fn comptime_conduct_diags(expr: u32, fault: ConductFault) -> Vec<blood.Diag> {
+    match fault {
+        .Rejected { diags, .. } => {
+            let out = Vec.with_capacity<blood.Diag>(diags.len())
+            for d in diags {
+                let fixed_site = if d.site is .Whole { blood.Site.Expr { id: expr } } else { d.site }
+                out.push(blood.Diag { site: fixed_site, code: d.code, args: d.args.clone() })
+            }
+            out
+        }
+        .Unsupported { gap, .. } => {
+            let at = if gap.site is .Whole { blood.Site.Expr { id: expr } } else { gap.site }
+            [blood.Diag {
+                site: at,
+                code: .InvalidConstExpression,
+                args: [.Word { text: "unsupported construct in `comptime` expression" }],
+            }]
+        }
+        .Malformed { at, .. } => comptime_diag(expr, "malformed `comptime` expression at $at"),
+        .Missing { what, .. } => comptime_diag(expr, what),
+    }
+}
+
+priv fn comptime_expand_diags(expr: u32, err: ExpandFault) -> Vec<blood.Diag> {
+    comptime_conduct_diags(expr, expand_conduct_fault(err.why, .InvalidConstExpression))
+}
+
+/// Flatten every `TyNode.Named` slot path in `ret` (relative to `env.slot`) into a direct 1-step
+/// slot index into `out_slots`, returning the rewritten `TyTree` for the synthetic `const` row.
+priv fn comptime_flatten_ret(
+    env: blood.Sigs,
+    ret: blood.TyTree,
+    mut out_slots: Vec<blood_core.DefId>,
+) -> Option<blood.TyTree> {
+    let index = Map.new<blood_core.DefId, u16>()
+    let nodes = Vec.with_capacity<blood.TyNode>(ret.types.nodes.len())
+    for node in ret.types.nodes {
+        match node {
+            .Named { slot, args } => {
+                let row = blood.row_at(env, slot)?.to_u64()
+                if row >= env.lineages.len() { return .None }
+                let .Definition { hi, lo } = env.lineages[row] else { return .None }
+                let did = blood_core.DefId { hi, lo }
+                let si = match index.get_cloned(did) {
+                    .Some(existing) => existing
+                    .None => {
+                        if out_slots.len() >= std.u16.MAX.to_u64() { return .None }
+                        let fresh = out_slots.len().to_u16()
+                        out_slots.push(did)
+                        index.insert(did, fresh)
+                        fresh
+                    }
+                }
+                nodes.push(.Named { slot: blood.SlotPath { slots: [si] }, args: args.clone() })
+            }
+            other => nodes.push(other.clone())
+        }
+    }
+    .Some(blood.TyTree { types: blood.Types { nodes }, root: ret.root })
+}
+
+priv fn comptime_record_unit(
+    mut local: ComptimeLocalCone,
+    home_id: blood_core.DefId,
+    owner_id: blood_core.DefId,
+    inst_id: blood.Hash,
+    owner_def: blood.Hash,
+    symbol: compiler.SymbolName,
+    move origin: InstOriginWire,
+    move solved: SolvedInstance,
+    move scanned: Option<blood.link.InstanceScan>,
+    expr: u32,
+) -> Result<(), Vec<blood.Diag>> {
+    let SolvedInstance { unit, cfg, env, .. } = move solved
+    let lifted = match (try inst_lift_closures(inst_id, inst_id, owner_def, cfg, env, unit)) {
+        .Ok(rows) => rows
+        .Err(gap) => return .Err(comptime_conduct_diags(expr, inst_unsupported(gap)))
+    }
+    let scan = match move scanned {
+        .Some(done) => done
+        .None => match (try blood.link.instance_scan(unit, inst_id, env)) {
+            .Ok(done) => done
+            .Err(gap) => return .Err(comptime_conduct_diags(expr, inst_unsupported(gap)))
+        }
+    }
+    let blood.link.InstanceScan { refs, nominals, calls } = move scan
+    for i in 0..refs.len() {
+        let .Some(h) = refs[i] else { continue }
+        if i < unit.refs.len() && unit.refs[i] is .QuoteDef { continue }
+        if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
+            let cid = as_id(lin)
+            if cid == home_id {
+                return .Err(comptime_diag(expr, "`comptime` expression cannot reference its enclosing definition"))
+            }
+            if local.const_seen.insert(cid) { local.const_ids.push(cid) }
+        }
+    }
+    for nom in nominals { local.nominals.push(nom.clone()) }
+    for call in calls {
+        match call.key.def {
+            .Definition { hi, lo } => {
+                let cid = blood_core.DefId { hi, lo }
+                if cid == home_id {
+                    return .Err(comptime_diag(expr, "`comptime` expression cannot call its enclosing definition"))
+                }
+                if call.key.is_plain() {
+                    if local.plain_seen.insert(cid) { local.plain_roots.push(cid) }
+                } else if local.seen.insert(call.id) {
+                    local.spec_defs.push(cid)
+                    local.queue.push(ComptimeSpecJob {
+                        owner: cid,
+                        id: call.id,
+                        req: InstRequest { key: call.key.clone() },
+                    })
+                }
+            }
+            .Lifted { parent, ordinal } => {
+                if !local.seen.insert(call.id) { continue }
+                let found: Option<InstCallbackEntry> = for cb in lifted {
+                    if cb.parent_id == parent && cb.ordinal == ordinal && cb.target == call.id {
+                        break .Some(cb.clone())
+                    }
+                } else { .None }
+                let .Some(cb) = move found else {
+                    return .Err(comptime_diag(expr, "missing lifted closure in `comptime` expression"))
+                }
+                local.queue.push(ComptimeSpecJob {
+                    owner: owner_id,
+                    id: call.id,
+                    req: InstRequest { key: call.key.clone(), lifted: .Some((move cb, .Pure)) },
+                })
+            }
+            .Instance => return .Err(comptime_diag(expr, "unexpected nested instance in `comptime` expression"))
+        }
+    }
+    local.units.push(blood.link.LinkUnit {
+        id: inst_id,
+        unit,
+        refs,
+        nominals,
+        origin: close_origin_owned(move origin),
+        symbol: .Some(symbol.clone()),
+    })
+    .Ok(())
+}
+
+priv fn comptime_drain_specs<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    home_id: blood_core.DefId,
+    mut local: ComptimeLocalCone,
+    expr: u32,
+) -> Result<(), Vec<blood.Diag>> fails { blood_core.ReadFault } {
+    let cursor: u64 = 0
+    while cursor < local.queue.len() {
+        if local.units.len() >= INST_BUDGET {
+            return .Err(comptime_diag(expr, "`comptime` expression exceeded the instantiation budget ($INST_BUDGET)"))
+        }
+        let job = local.queue[cursor].clone()
+        cursor += 1
+        let is_lifted = job.req.lifted is .Some
+        let row = inst_front_contract(mut ctx, job.owner)?
+        let name = inst_binding(mut ctx, job.owner)?
+        let label = qualified_name(mut ctx, name)?
+        let access: Option<AccessUnit> = if is_lifted {
+            .None
+        } else {
+            let raw = required(mut ctx, .Output(output_key(member_product(job.owner, .Access), .CheckedUnit)))?
+            .Some(decode_answer<AccessUnit>(raw)?)
+        }
+        let outcome = try { inst_access(mut ctx, row, move job.req, move access)? } catch {
+            blood_core.ReadFault.Need(p) => fail .Need(p)
+            blood_core.ReadFault.Unavailable => fail .Unavailable
+            blood_core.ReadFault.Inconsistent => fail .Inconsistent
+            fault => return .Err(comptime_conduct_diags(expr, fault))
+        }
+        let InstOutcome { solved, origin, scanned, source_id, source_def_hash, spliced, .. } = move outcome
+        if source_id != home_id { local.owners.push(source_id) }
+        if origin is .Instance { key: ok } && ok.def is .Definition { hi, lo } {
+            let oid = blood_core.DefId { hi, lo }
+            if oid != home_id { local.owners.push(oid) }
+        }
+        for sid in spliced {
+            if sid != home_id { local.owners.push(sid) }
+        }
+        let key = DevKey { id: job.owner, specialization: .Some(as_digest(job.id)) }
+        let sym = close_symbol(key, label, job.id)
+        let rec = comptime_record_unit(
+            mut local, home_id, source_id, job.id, source_def_hash,
+            sym, move origin, move solved, move scanned, expr,
+        )
+        if move rec is .Err(diags) { return .Err(diags) }
+    }
+    .Ok(())
+}
+
+priv fn comptime_build_module<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    home_id: blood_core.DefId,
+    local: ComptimeLocalCone,
+    target: CloseTarget,
+    const_def_hash: blood.Hash,
+    thunk_id: blood.Hash,
+    label: str,
+    flat_ret: blood.TyTree,
+    synth_slots: [blood_core.DefId],
+    policy: blood.link.RuntimePolicy,
+    expr: u32,
+) -> Result<(compiler.BirModule, blood.Sigs, Vec<blood.ingest.Lineage>), Result<ExpandFault, Vec<blood.Diag>>> fails { blood_core.ReadFault } {
+    let cone = if local.plain_roots.len() != 0 || target.runtime.len() != 0 {
+        // `close_walk_body` requires a non-empty `members` list before adding `target.runtime`;
+        // `Reach.add` deduplicates `target.runtime[0].id` while still recording its `RtBinding`.
+        let walk_roots: Vec<blood_core.DefId> = if local.plain_roots.len() != 0 {
+            local.plain_roots.clone()
+        } else {
+            [target.runtime[0].id]
+        }
+        let none = ClosePredecoded {}
+        let walked = try {
+            close_walk_with_predecoded_budget(
+                mut ctx, walk_roots, [], target.clone(),
+                .Some(home_id), .None, .None, mut none, INST_BUDGET, .Check, 255u8, .Record,
+            )?
+        } catch {
+            blood_core.ReadFault.Need(p) => fail .Need(p)
+            blood_core.ReadFault.Unavailable => fail .Unavailable
+            blood_core.ReadFault.Inconsistent => fail .Inconsistent
+            InstLimit.Budget { budget, .. } => return .Err(.Err(comptime_diag(expr, close_budget_reason(budget))))
+            InstLimit.ProviderCycle => return .Err(.Err(comptime_diag(expr, provider_cycle_reason())))
+        }
+        if walked.cyclic {
+            return .Err(.Err(comptime_diag(expr, "`comptime` expression cannot depend on its enclosing definition")))
+        }
+        bake_deps(mut ctx, mut walked)?
+        walked
+    } else {
+        CloseCone {}
+    }
+    let home_unit = close_identity(home_id)
+    for u in cone.units {
+        if u.id == home_unit {
+            return .Err(.Err(comptime_diag(expr, "`comptime` expression cannot call its enclosing definition")))
+        }
+    }
+    let rows = SigsView { dispatch_names: false }
+    let waiting: Option<blood_core.ReadFault> = .None
+    for sub in cone.sigs.lineages {
+        if sub is .Definition { hi, lo } {
+            try { let _ = SigsView.row(mut rows, mut ctx, blood_core.DefId { hi, lo })? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+        }
+    }
+    for did in local.spec_defs {
+        try { let _ = SigsView.row(mut rows, mut ctx, did)? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    for did in synth_slots {
+        try { let _ = SigsView.row(mut rows, mut ctx, did)? } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    for key in local.nominals {
+        unit_layout_row(mut ctx, mut rows, key.def, mut waiting)?
+        for dep in key.defs { unit_layout_row(mut ctx, mut rows, dep, mut waiting)? }
+    }
+    let constants = cone.constants.clone()
+    let seen_consts = Set.with_capacity<blood.Hash>(constants.len() + local.const_ids.len())
+    for c in constants { let _ = seen_consts.insert(c.def) }
+    for cid in local.const_ids {
+        try {
+            let _ = SigsView.row(mut rows, mut ctx, cid)?
+            if !seen_consts.contains(sig_identity(cid)) {
+                let baked = close_baked_const(mut ctx, cid)?
+                let _ = seen_consts.insert(baked.def)
+                constants.push(move baked)
+            }
+        } catch {
+            fault => record_need(mut ctx, mut waiting, fault)?
+        }
+    }
+    try { SigsView.complete(mut rows, mut ctx)? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    if waiting is .Some(fault) { fail fault }
+    let synth_edges = Vec.with_capacity<Option<u32>>(synth_slots.len())
+    for did in synth_slots {
+        let .Some(ri) = rows.at.get_cloned(did) else { fail .Inconsistent }
+        synth_edges.push(.Some(ri))
+    }
+    let sigs = SigsView.finish(move rows)
+    close_normalize(mut sigs)
+    let synth_sig = blood.Sig {
+        hash: const_def_hash,
+        generics: [],
+        types: flat_ret.types.clone(),
+        node: .Const { origin: blood.NominalOrigin { a: 0, b: 0 }, ty: flat_ret.root, value: .Unread },
+        values: [],
+    }
+    let synth_subject = blood.DefSubject.Lifted { parent: home_unit, ordinal: 0x8000_0000u32 | expr }
+    let _ = sigs.push_owned_row(const_def_hash, synth_subject, move synth_sig, move synth_edges)
+    if sigs.names.len() != 0 { sigs.names.push(label.clone()) }
+
+    let seen_units = Set.with_capacity<blood.Hash>(local.units.len() + cone.units.len())
+    let units = Vec.with_capacity<blood.link.LinkUnit>(local.units.len() + cone.units.len())
+    for u in local.units {
+        if seen_units.insert(u.id) { units.push(u.clone()) }
+    }
+    for u in cone.units {
+        if seen_units.insert(u.id) { units.push(u.clone()) }
+    }
+    let reqs: Vec<ConstEvalRequest> = [ConstEvalRequest { def: const_def_hash, name: label.clone(), ty: flat_ret.clone(), lin: .None }]
+    let thunks: Vec<blood.Hash> = [thunk_id]
+    let module = try {
+        link_const_inits(units, sigs, constants, thunks, cone.bindings, target.triple, reqs, policy)?
+    } catch {
+        fault => return .Err(.Ok(fault))
+    }
+    let owners = comptime_collect_owners(home_id, local, cone)?
+    .Ok((move module, move sigs, move owners))
+}
+
+/// Solve, link, purity-check, and evaluate one `comptime { ... }` or `comptime if` thunk.
+priv fn qt_eval_comptime<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    home: QtHome,
+    names: QtBindings,
+    draft: blood.Draft,
+    env: blood.Sigs,
+    move need: blood.check.ComptimeNeed,
+) -> Result<ComptimeEval, Vec<blood.Diag>> fails { blood_core.ReadFault } {
+    let blood.check.ComptimeNeed { expr, cfg, ret: orig_ret, folded_rows, .. } = move need
+    let folded = witness_lineages(folded_rows.view_of(), env, home.id)?
+    let synth_slots: Vec<blood_core.DefId> = []
+    let .Some(flat_ret) = comptime_flatten_ret(env, orig_ret, mut synth_slots) else {
+        return .Err(comptime_diag(expr, "cannot resolve `comptime` result type for compile-time baking"))
+    }
+    let targets = Vec.with_capacity<Option<blood_core.DefId>>(env.slot.len())
+    for r in env.slot {
+        let ri = r.to_u64()
+        if r == std.u32.MAX || ri >= env.lineages.len() {
+            targets.push(.None)
+        } else if env.lineages[ri] is .Definition { hi, lo } {
+            targets.push(.Some(blood_core.DefId { hi, lo }))
+        } else {
+            targets.push(.None)
+        }
+    }
+    let tv = SigsView { dispatch_names: false }
+    let waiting: Option<blood_core.ReadFault> = .None
+    try { SigsView.slots(mut tv, mut ctx, targets)? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    try { SigsView.complete(mut tv, mut ctx)? } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    let host_opt: Option<HostTriple> = .None
+    try { host_opt = .Some(host_triple(mut ctx)?) } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    let rt_opt: Option<Vec<RuntimeRoot>> = .None
+    try { rt_opt = .Some(runtime_target(mut ctx)?) } catch {
+        fault => record_need(mut ctx, mut waiting, fault)?
+    }
+    if waiting is .Some(fault) { fail fault }
+    let host = host_opt ?? fail .Inconsistent
+    let runtime = rt_opt ?? fail .Inconsistent
+    let thunk_env = SigsView.finish(move tv)
+
+    let called = Vec.filled<bool>(thunk_env.slot.len(), false)
+    body_called_slots_in(cfg, thunk_env, mut called)
+    for i in 0..called.len() {
+        if !called[i] { continue }
+        let ri = thunk_env.slot[i].to_u64()
+        if ri < thunk_env.lineages.len()
+            && thunk_env.lineages[ri] is .Definition { hi, lo }
+            && hi == home.id.hi && lo == home.id.lo
+        {
+            return .Err(comptime_diag(expr, "`comptime` expression cannot call its enclosing definition"))
+        }
+    }
+
+    let solved = try {
+        inst_solve(mut ctx, blood.link.InstanceInput { cfg, env: thunk_env, args: [] }, .None)?
+    } catch {
+        blood_core.ReadFault.Need(p) => fail .Need(p)
+        blood_core.ReadFault.Unavailable => fail .Unavailable
+        blood_core.ReadFault.Inconsistent => fail .Inconsistent
+        fault => return .Err(comptime_conduct_diags(expr, fault))
+    }
+
+    let label = "${names.home}.__comptime_${expr}"
+    let thunk_id = blood.DefSubject.id(.Lifted { parent: close_identity(home.id), ordinal: 0x8000_0000u32 | expr })
+    let const_def_hash = const_alias_hash(sig_identity(home.id), thunk_id, label, expr.to_u64())
+    let local = ComptimeLocalCone {}
+    let _ = local.seen.insert(thunk_id)
+    let root_rec = comptime_record_unit(
+        mut local, home.id, home.id, thunk_id, const_def_hash,
+        compiler.public_symbol(label), .Plain, move solved, move .None, expr,
+    )
+    if move root_rec is .Err(diags) { return .Err(diags) }
+    let drain_res = comptime_drain_specs(mut ctx, home.id, mut local, expr)?
+    if move drain_res is .Err(diags) { return .Err(diags) }
+
+    let full_target = CloseTarget { triple: host.triple.clone(), runtime }
+    let rt_kind = bake_runtime_kind(bake_runtime_names(full_target.runtime))
+    let linked: Option<(compiler.BirModule, blood.Sigs, Vec<blood.ingest.Lineage>)> = .None
+    if rt_kind is .Whole {
+        let bare = CloseTarget { triple: host.triple.clone() }
+        match comptime_build_module(
+            mut ctx, home.id, local, bare, const_def_hash, thunk_id, label,
+            flat_ret, synth_slots.view_of(), .OmitImplicit, expr,
+        )? {
+            .Ok(built) => linked = .Some(move built)
+            .Err(.Ok(_)) => ()
+            .Err(.Err(diags)) => return .Err(diags)
+        }
+    }
+    let (module, sigs, cone_folded) = match move linked {
+        .Some(built) => built
+        .None => match comptime_build_module(
+            mut ctx, home.id, local, full_target, const_def_hash, thunk_id, label,
+            flat_ret, synth_slots.view_of(), .Require, expr,
+        )? {
+            .Ok(built) => built
+            .Err(.Ok(fault)) => return .Err(comptime_expand_diags(expr, fault))
+            .Err(.Err(diags)) => return .Err(diags)
+        }
+    }
+
+    let world = eval_world(host.triple)
+    if synth_slots.len() != 0 {
+        bake_layouts(mut ctx, mut world, sigs, synth_slots.view_of())?
+    }
+    let budget: Option<blood.DefBudget> = match draft.def.kind {
+        .Const { budget: b, .. } => b
+        _ => .None
+    }
+    let synth_def = blood.codec.empty_def()
+    synth_def.kind = .Const {
+        origin: [0u8; 16],
+        ty: std.meta.Ty { id: 0 },
+        value: std.meta.Expr { id: 0 },
+        budget,
+    }
+    synth_def.slots = [
+        blood.Slot { target: sig_identity(did), iface: true, body: false, calls: false }
+        for did in synth_slots
+    ]
+    world.defs.insert(const_def_hash, move synth_def)
+
+    let reqs: Vec<ConstEvalRequest> = [ConstEvalRequest { def: const_def_hash, name: label, ty: flat_ret, lin: .None }]
+    let results = try {
+        eval_staged_consts_tracked(mut ctx, home.id, .Some(home.name.pkg.clone()), mut world, module, reqs)?
+    } catch {
+        blood_core.ReadFault.Need(p) => fail .Need(p)
+        blood_core.ReadFault.Unavailable => fail .Unavailable
+        blood_core.ReadFault.Inconsistent => fail .Inconsistent
+        fault => return .Err(comptime_expand_diags(expr, fault))
+    }
+    let .Some(baked) = results.try_pop() else { fail .Inconsistent }
+    if baked.def != const_def_hash { fail .Inconsistent }
+    if cone_folded.len() != 0 {
+        folded.append_move(move cone_folded)
+        folded.sort_unstable()
+        folded.dedup()
+    }
+    .Ok(ComptimeEval {
+        baked: blood.check.ComptimeBaked { ty: orig_ret, nodes: baked.nodes, root: baked.root },
+        folded,
+    })
+}

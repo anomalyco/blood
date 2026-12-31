@@ -1,0 +1,268 @@
+/// Hermetic, symlink-rejecting, TOCTOU-safe host probing for `std.meta.{read_bytes, read_text,
+/// file_exists}` backed by K2 `store_v2` `AssetBytes` entries (`@meta/<pkg>/<rel>.bin`).
+namespace blood.drive
+
+/// Maximum demand-probe rounds per driver invocation (supports chained dynamic file reads).
+priv const MAX_META_FILE_ROUNDS: u64 = 64
+priv const META_FILE_MODE_SYMLINK: u16 = 0xa000u16
+priv const META_FILE_MODE_DIR: u16 = 0x4000u16
+
+/// Convert a snapshot's `image.assets` root digest into an explicit `Option` (never a zero sentinel).
+priv fn meta_assets_opt(root: blood_core.ContentDigest) -> Option<blood_core.ContentDigest> {
+    if root.is_zero() { .None } else { .Some(root) }
+}
+
+/// Resolve a package's filesystem root directory from the workspace `root` and `PkgMeta.root`.
+priv fn meta_assets_pkg_dir(ws_root: str, pkg_root: str) -> str {
+    let base = if ws_root == "" { "." } else { ws_root }
+    if pkg_root == "" || pkg_root == "." { return base.clone() }
+    let flavor = std.path.host_flavor()
+    if cli_split_root_in(flavor, pkg_root).is_abs { return pkg_root.clone() }
+    std.path.join_in(flavor, base, pkg_root)
+}
+
+priv fn meta_assets_find_pkg_root(program: blood.drive_core.PkgProgram, pkg: str) -> Option<str> {
+    for meta in program.pkgs {
+        if program.names.get_view(meta.id) is .Some(name) && name == pkg {
+            return .Some(meta.root.clone())
+        }
+    }
+    .None
+}
+
+priv fn meta_assets_refused(reason: str) -> blood.eval.MetaFileState {
+    .Refused { reason: reason.clone() }
+}
+
+/// Read a single regular file at `rel` strictly inside `pkg_dir`, checking `AT_SYMLINK_NOFOLLOW`
+/// and opening every parent directory and the leaf with `O_NOFOLLOW` (plus `fstat` on the opened
+/// descriptor) so symlinks, non-regular files, and TOCTOU swaps cannot escape the package root.
+priv fn meta_assets_probe_system(pkg_dir: str, rel: str) -> blood.eval.MetaFileState needs { std.os.Libc, std.sys.Fs } {
+    if blood_core.WorkspacePath.parse(rel) is .None {
+        return meta_assets_refused("invalid package-relative path")
+    }
+    let open_root: [u8] = if pkg_dir == "" { "." } else { pkg_dir }
+    let cur = match (try std.os.DirFd.open_dir_bytes(open_root)) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return .Absent }
+            return meta_assets_refused("cannot open package root directory")
+        }
+    }
+    let rb: [u8] = rel
+    let n = rb.len()
+    let seg: u64 = 0
+    while seg < n {
+        let end = seg
+        while end < n && rb[end] != '/' { end += 1 }
+        let comp = rb[seg..end]
+        let is_leaf = end == n
+        if !is_leaf {
+            let st_res = try cur.fstatat_bytes(comp, std.os.AT_SYMLINK_NOFOLLOW)
+            match st_res {
+                .Err(e) => {
+                    std.os.DirFd.close_quiet(move cur)
+                    if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return .Absent }
+                    return meta_assets_refused("cannot inspect parent directory component")
+                }
+                .Ok(st) => {
+                    let kind = std.sys.stat_mode(st) & STAT_V3_TYPE_MASK
+                    if kind == META_FILE_MODE_SYMLINK {
+                        std.os.DirFd.close_quiet(move cur)
+                        return meta_assets_refused("path traverses a symlink; symlinks are not allowed in compile-time file reads")
+                    }
+                    if kind != META_FILE_MODE_DIR {
+                        std.os.DirFd.close_quiet(move cur)
+                        return meta_assets_refused("parent path component is not a directory")
+                    }
+                }
+            }
+            let next_res = try cur.open_dir_at_nofollow_bytes(comp)
+            std.os.DirFd.close_quiet(move cur)
+            match move next_res {
+                .Ok(next_fd) => cur = move next_fd
+                .Err(e) => {
+                    if e.code == std.os.ELOOP {
+                        return meta_assets_refused("path traverses a symlink; symlinks are not allowed in compile-time file reads")
+                    }
+                    if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return .Absent }
+                    return meta_assets_refused("cannot open parent directory component")
+                }
+            }
+            seg = end + 1
+            continue
+        }
+        let leaf_st = try cur.fstatat_bytes(comp, std.os.AT_SYMLINK_NOFOLLOW)
+        let hint_size: u64 = match leaf_st {
+            .Err(e) => {
+                std.os.DirFd.close_quiet(move cur)
+                if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return .Absent }
+                return meta_assets_refused("cannot inspect file")
+            }
+            .Ok(st) => {
+                let mode = std.sys.stat_mode(st)
+                if (mode & STAT_V3_TYPE_MASK) == META_FILE_MODE_SYMLINK {
+                    std.os.DirFd.close_quiet(move cur)
+                    return meta_assets_refused("symlinks are not allowed in compile-time file reads")
+                }
+                if !stat_v3_regular(mode) {
+                    std.os.DirFd.close_quiet(move cur)
+                    return meta_assets_refused("path is not a regular file")
+                }
+                let sz = std.sys.stat_size(st)
+                if sz < 0 || sz.to_u64() > blood.eval.MAX_META_FILE_BYTES {
+                    std.os.DirFd.close_quiet(move cur)
+                    return meta_assets_refused("file exceeds maximum compile-time read size (${blood.eval.MAX_META_FILE_BYTES} bytes)")
+                }
+                sz.to_u64()
+            }
+        }
+        let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK
+        let opened = try cur.open_at_bytes(comp, flags, 0u32)
+        std.os.DirFd.close_quiet(move cur)
+        let fd = match move opened {
+            .Ok(f) => f
+            .Err(e) => {
+                if e.code == std.os.ELOOP {
+                    return meta_assets_refused("symlinks are not allowed in compile-time file reads")
+                }
+                if e.code == std.os.ENOENT || e.code == std.os.ENOTDIR { return .Absent }
+                return meta_assets_refused("cannot open file")
+            }
+        }
+        defer std.sys.close_quiet(move fd)
+        match (try fd.fstat()) {
+            .Err(_) => return meta_assets_refused("cannot inspect opened file")
+            .Ok(fst) => {
+                if !stat_v3_regular(std.sys.stat_mode(fst)) {
+                    return meta_assets_refused("path is not a regular file")
+                }
+                let fsz = std.sys.stat_size(fst)
+                if fsz < 0 || fsz.to_u64() > blood.eval.MAX_META_FILE_BYTES {
+                    return meta_assets_refused("file exceeds maximum compile-time read size (${blood.eval.MAX_META_FILE_BYTES} bytes)")
+                }
+            }
+        }
+        let out = Vec.with_capacity<u8>(hint_size)
+        let chunk: [u8; 8192] = [0u8; 8192]
+        loop {
+            let got = match (try fd.read(mut chunk)) {
+                .Ok(count) => count
+                .Err(e) => {
+                    if e.code == std.os.EINTR { continue }
+                    return meta_assets_refused("failed reading file")
+                }
+            }
+            if got == 0 { break }
+            if got > blood.eval.MAX_META_FILE_BYTES || out.len() > blood.eval.MAX_META_FILE_BYTES - got {
+                return meta_assets_refused("file exceeds maximum compile-time read size (${blood.eval.MAX_META_FILE_BYTES} bytes)")
+            }
+            out.push_bytes(chunk[0..got])
+        }
+        return .Present { bytes: move out }
+    }
+    std.os.DirFd.close_quiet(move cur)
+    meta_assets_refused("invalid package-relative path")
+}
+
+priv fn meta_assets_probe_disk(disk: blood.drive_core.Disk, pkg_dir: str, rel: str) -> blood.eval.MetaFileState needs { std.os.Libc, std.sys.Fs } {
+    if disk.is_system() { return meta_assets_probe_system(pkg_dir, rel) }
+    if blood_core.WorkspacePath.parse(rel) is .None {
+        return meta_assets_refused("invalid package-relative path")
+    }
+    let full = std.path.join_in(std.path.host_flavor(), pkg_dir, rel)
+    let local_disk = disk.clone()
+    try {
+        let bytes = blood.drive_core.disk_read(mut local_disk, full)?
+        if bytes.len() > blood.eval.MAX_META_FILE_BYTES {
+            meta_assets_refused("file exceeds maximum compile-time read size (${blood.eval.MAX_META_FILE_BYTES} bytes)")
+        } else {
+            .Present { bytes }
+        }
+    } catch {
+        NotFound {} => .Absent
+        blood.drive_core.IoFailed { .. } => meta_assets_refused("failed reading file")
+    }
+}
+
+priv fn meta_assets_put_op(path: blood_core.WorkspacePath, move packed: Vec<u8>) -> blood_core.EditOp {
+    .PutAsset {
+        spec: blood_core.AssetSpec { path: path.clone(), kind: .Binary, mode: .Regular, stability: .Sealed },
+        bytes: packed,
+    }
+}
+
+/// Re-probe every `@meta/<pkg>/<rel>.bin` entry already stored in `owner.current()`, returning
+/// `EditOp.PutAsset` rows only for entries whose packed `MetaFileState` digest changed (including
+/// absent -> present and present -> absent transitions). Zero I/O when `image.assets` is empty.
+priv fn meta_assets_refresh(
+    disk: blood.drive_core.Disk,
+    ws_root: str,
+    program: blood.drive_core.PkgProgram,
+    mut owner: blood.store_v2.Session,
+) -> Vec<blood_core.EditOp> needs { std.os.Libc, std.sys.Fs } {
+    if owner.current().image.assets.is_zero() { return [] }
+    let entries = owner.admit_assets() ?? return []
+    let ops: Vec<blood_core.EditOp> = []
+    for entry in entries {
+        let .Some((pkg, rel)) = blood.query.parse_meta_asset_path(entry.spec.path) else { continue }
+        let state = match meta_assets_find_pkg_root(program, pkg) {
+            .Some(pkg_root) => meta_assets_probe_disk(disk, meta_assets_pkg_dir(ws_root, pkg_root), rel)
+            .None => meta_assets_refused("unknown package `${pkg}`")
+        }
+        let packed = blood_core.packed(state)
+        if blood_core.blob_id(packed.view_of()) != entry.blob {
+            ops.push(meta_assets_put_op(entry.spec.path, move packed))
+        }
+    }
+    ops
+}
+
+/// Probe newly demanded `(pkg, rel)` compile-time files and return their `EditOp.PutAsset` rows.
+priv fn meta_assets_probe_demands(
+    disk: blood.drive_core.Disk,
+    ws_root: str,
+    program: blood.drive_core.PkgProgram,
+    demands: [blood.query.MetaFileDemand],
+) -> Vec<blood_core.EditOp> needs { std.os.Libc, std.sys.Fs } {
+    let seen = Set.new<blood_core.WorkspacePath>()
+    let ops: Vec<blood_core.EditOp> = []
+    for d in demands {
+        let .Some(asset_path) = blood.query.meta_asset_path(d.pkg, d.path) else { continue }
+        if !seen.insert(asset_path.clone()) { continue }
+        let state = match meta_assets_find_pkg_root(program, d.pkg) {
+            .Some(pkg_root) => meta_assets_probe_disk(disk, meta_assets_pkg_dir(ws_root, pkg_root), d.path)
+            .None => meta_assets_refused("unknown package `${d.pkg}`")
+        }
+        ops.push(meta_assets_put_op(asset_path, blood_core.packed(state)))
+    }
+    ops
+}
+
+/// Probe newly demanded `(pkg, rel)` files for `blood show --expanded` using `PkgMeta` rows pinned
+/// in `request.parameters`.
+priv fn meta_assets_probe_from_request(
+    ws_root: str,
+    request: blood.query.QueryRequest,
+    demands: [blood.query.MetaFileDemand],
+) -> Vec<blood_core.EditOp> needs { std.os.Libc, std.sys.Fs } {
+    let seen = Set.new<blood_core.WorkspacePath>()
+    let ops: Vec<blood_core.EditOp> = []
+    for d in demands {
+        let .Some(asset_path) = blood.query.meta_asset_path(d.pkg, d.path) else { continue }
+        if !seen.insert(asset_path.clone()) { continue }
+        let pkg_root: Option<str> = match request.parameters.get_view(blood.query.pkg_meta_key(d.pkg)) {
+            .Some(raw) => match (try blood_core.unpacked<blood.PkgMeta>(raw.view_of())) {
+                .Ok(meta) => .Some(meta.root)
+                .Err(_) => .None
+            }
+            .None => .None
+        }
+        let state = match pkg_root {
+            .Some(pr) => meta_assets_probe_system(meta_assets_pkg_dir(ws_root, pr), d.path)
+            .None => meta_assets_refused("unknown package `${d.pkg}`")
+        }
+        ops.push(meta_assets_put_op(asset_path, blood_core.packed(state)))
+    }
+    ops
+}

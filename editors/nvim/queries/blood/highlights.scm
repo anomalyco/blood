@@ -77,6 +77,7 @@
   "race"
   "race_ok"
   "with_timeout"
+  "comptime"
 ] @keyword
 
 (self) @variable.special

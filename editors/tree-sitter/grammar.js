@@ -64,7 +64,7 @@ const LITERAL_PREFIX_WORDS = ['b', 'c', 'r'];
 
 const FORK_CONTEXT_WORDS = [
   'assert',
-  'scope', 'fork', 'all', 'race', 'race_ok', 'with_timeout', 'quote',
+  'scope', 'fork', 'all', 'race', 'race_ok', 'with_timeout', 'quote', 'comptime',
 ];
 
 module.exports = grammar({

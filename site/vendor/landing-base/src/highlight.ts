@@ -3,7 +3,7 @@ import { BGREP_LAUNCH } from "./landing/launchMode"
 
 type Role = "k" | "s" | "n" | "t" | "f" | "a" | "c" | "p"
 
-const KEYWORDS = "namespace pub priv fn struct enum const type where test prop let loop while if else match continue break return requires ensures view mut move self Self true false for in is as linear trait impl service layer extern needs fails fail try catch provide assert quote defer errdefer scope fork all race race_ok with_timeout bundle default shareable from"
+const KEYWORDS = "namespace pub priv fn struct enum const type where test prop let loop while if else match continue break return requires ensures view mut move self Self true false for in is as linear trait impl service layer extern needs fails fail try catch provide assert quote defer errdefer scope fork all race race_ok with_timeout comptime bundle default shareable from"
 const SCALARS = "u8 u16 u32 u64 i8 i16 i32 i64 f16 f32 f64 bool str"
 
 const RULES: [RegExp, Role | null][] = [

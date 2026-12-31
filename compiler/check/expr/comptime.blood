@@ -1,0 +1,570 @@
+/// Compile-time expression checking (`comptime { ... }` and `comptime if`) and inline
+/// materialization of baked `BirConstNode` results into the enclosing definition's CFG.
+namespace blood.check
+
+/// Maximum `BirConstNode` expansions materialized inline for one `comptime { ... }` expression.
+/// Larger values (such as multi-hundred-kilobyte byte tables) belong in a top-level `const` so
+/// `Phase.Bake` emits a single static `BirConstDef` instead of thousands of inline CFG ops.
+priv const MAX_COMPTIME_INLINE_NODES: u64 = 65_536
+priv const MAX_COMPTIME_INLINE_DEPTH: u64 = 64
+
+/// A baked `comptime { ... }` result in the enclosing definition's `Sigs.slot` space.
+pub struct ComptimeBaked {
+    pub ty: blood.TyTree
+    pub nodes: Vec<compiler.BirConstNode>
+    pub root: u32
+}
+
+/// Settled compile-time evaluations for one definition's `Def.comptime_sites`.
+pub struct ComptimeAnswers {
+    pub ifs: Map<u32, bool> = Map.new()
+    pub blocks: Map<u32, ComptimeBaked> = Map.new()
+}
+
+/// Whether no `comptime` results have been settled yet.
+@inline
+pub fn ComptimeAnswers.is_empty(a: ComptimeAnswers) -> bool {
+    a.ifs.len() == 0 && a.blocks.len() == 0
+}
+
+/// One isolated, pure, zero-argument thunk ready for ownership solving and compile-time evaluation.
+pub struct ComptimeNeed {
+    pub expr: u32
+    pub kind: blood.ComptimeKind
+    pub cfg: blood.cfg.Cfg
+    pub ret: blood.TyTree
+    /// `env.sigs` rows whose defaults, layer steps, or literal `const` patterns were folded while
+    /// checking this thunk in its isolated scratch `State`.
+    pub folded_rows: Vec<u32> = []
+    /// Dense index in `Checked.ops` / `Checked.op_folded_rows` when surfaced from an `impl` or
+    /// `layer` op body, or `.None` for the definition's main body.
+    pub op_index: Option<u32> = .None
+}
+
+/// Tag a `pending_comptime` thunk surfaced from an `impl` or `layer` op with its dense index in
+/// `OpBodies.cfgs` / `Checked.op_folded_rows` so its provenance stays scoped to that op.
+priv fn comptime_tag_pending_op(mut ctx: Env, op_index: u64) {
+    if op_index > std.u32.MAX.to_u64() { return }
+    if std.mem.take(mut ctx.pending_comptime) is .Some(boxed) {
+        { let cell = boxed.view_of_mut(); cell[0].op_index = .Some(op_index.to_u32()) }
+        ctx.pending_comptime = .Some(move boxed)
+    }
+}
+
+/// Mark every expression reachable from `root` as visited without checking it (used for the
+/// already-evaluated condition and untaken branch of `comptime if`, and the already-evaluated
+/// body of `comptime { ... }`).
+priv fn comptime_mark_seen(d: blood.Def, root: std.meta.Expr, mut s: State) {
+    let n = d.exprs.len()
+    if root.id >= n || root.id >= s.seen.len() { return }
+    let work: Vec<u32> = [root.id.to_u32()]
+    while work.try_pop() is .Some(id) {
+        let i = id.to_u64()
+        if i >= n || i >= s.seen.len() || s.seen[i] { continue }
+        s.seen[i] = true
+        blood.push_expr_children(mut work, d.exprs[i])
+    }
+}
+
+/// Whether `root` in `types` mentions a generic type parameter (`TyNode.Param`) or an unresolved
+/// inference variable (`TyNode.Infer`).
+priv fn comptime_ty_has_param_or_infer(types: blood.Types, root: blood.TyId) -> bool {
+    let n = types.nodes.len()
+    let start = blood.Ordinal.index(root)
+    if start >= n { return false }
+    let seen = Set.new<u64>()
+    let work: Vec<u64> = [start]
+    while work.try_pop() is .Some(at) {
+        if at >= n || !seen.insert(at) { continue }
+        if types.nodes[at] is .Param | .Infer { return true }
+        let i: u64 = 0
+        while blood.ty_child_at(types.nodes[at], i) is .Some(child) {
+            work.push(blood.Ordinal.index(child))
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn comptime_cfg_has_param(g: blood.cfg.Cfg, fuel: u64) -> bool {
+    for node in g.types.nodes {
+        if node is .Param { return true }
+    }
+    if fuel == 0 { return false }
+    for cl in g.closures.rows {
+        if comptime_cfg_has_param(cl.body, fuel - 1) { return true }
+    }
+    false
+}
+
+priv fn comptime_cfg_calls_self(g: blood.cfg.Cfg, fuel: u64) -> bool {
+    for op in g.ops.rows {
+        match op {
+            .Call { callee, .. } | .Pure { scalar: .Const { target: callee }, .. } => {
+                if callee is .SelfRef | .Member { return true }
+            }
+            .Read | .Fill | .Bind | .Make | .Intrinsic | .Pure | .Closure
+            | .Assert | .Enter | .Leave | .ScopeEnd | .SpliceMut => ()
+        }
+    }
+    if fuel == 0 { return false }
+    for cl in g.closures.rows {
+        if comptime_cfg_calls_self(cl.body, fuel - 1) { return true }
+    }
+    false
+}
+
+/// Rewrite `UnboundName` errors produced when an isolated `comptime` scratch body tries to read
+/// or assign an enclosing runtime local variable or parameter (which `resolve` already verified
+/// exists in the outer function, while the scratch state starts with an empty scope).
+priv fn comptime_rewrite_diags(move diags: Vec<blood.Diag>) -> Vec<blood.Diag> {
+    let out = Vec.with_capacity<blood.Diag>(diags.len())
+    for d in move diags {
+        if d.code is .UnboundName {
+            out.push(blood.Diag {
+                site: d.site,
+                code: .InvalidConstExpression,
+                args: [.Word { text: "cannot reference a runtime local variable or parameter inside `comptime`" }],
+            })
+        } else {
+            out.push(move d)
+        }
+    }
+    out
+}
+
+priv fn comptime_scratch_env(env: Env) -> Env {
+    let unit_types = blood.Types { nodes: [.Unit] }
+    let scratch_own = blood.Sig {
+        hash: env.own.hash,
+        generics: env.own.generics.clone(),
+        types: unit_types,
+        node: .Fn {
+            params: [], ret: blood.TY_ZERO, needs: [], fails: [],
+            has_requires: false, intrinsic: .None, inline: false, budget: .None, from: [],
+        },
+        values: [],
+    }
+    let ctx = env_child_own(env.clone(), move scratch_own, .Const)
+    if ctx.pkg is .Some(m) {
+        let stripped_caps = m.caps & ~(blood.Cap.Ffi.bit() | blood.Cap.Unsafe.bit())
+        ctx.pkg = .Some(blood.PkgMeta {
+            allow_ffi: false,
+            allow_ffi_deps: [],
+            caps: stripped_caps,
+            ..m.clone()
+        })
+    }
+    ctx.writer_test_caps = 0
+    ctx.derive_target = .None
+    ctx.pending_comptime = .None
+    ctx
+}
+
+priv fn comptime_expr_refs_self(d: blood.Def, root: std.meta.Expr) -> Option<blood.Site> {
+    let n = d.exprs.len()
+    if root.id >= n { return .None }
+    let seen = Set.new<u32>()
+    let work: Vec<u32> = [root.id.to_u32()]
+    while work.try_pop() is .Some(id) {
+        let i = id.to_u64()
+        if i >= n || !seen.insert(id) { continue }
+        let target: Option<std.meta.Def> = match d.exprs[i] {
+            .Def { target: t, .. } | .Call { callee: t, .. } => .Some(t)
+            _ => .None
+        }
+        if target is .Some(t) && t.id < d.refs.len() && d.refs[t.id] is .SelfRef | .Member {
+            return .Some(.Expr { id })
+        }
+        blood.push_expr_children(mut work, d.exprs[i])
+    }
+    .None
+}
+
+/// Check `body` in an isolated pure `SubjectKind.Const` environment and return its zero-argument
+/// thunk CFG for compile-time evaluation.
+priv fn comptime_check_thunk(
+    env: Env,
+    mut s: State,
+    origin: std.meta.Expr,
+    body: std.meta.Expr,
+    kind: blood.ComptimeKind,
+    expected: Option<blood.TyId>,
+) -> ComptimeNeed fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let body_at = site(body)
+    let scratch_ctx = comptime_scratch_env(env)
+    if comptime_expr_refs_self(env.d, body) is .Some(self_at) {
+        fail reject(self_at, .InvalidConstExpression, [
+            .Word { text: "`comptime` expression cannot reference its enclosing definition" },
+        ])
+    }
+    let scratch = state_for(scratch_ctx)
+    scratch.in_comptime = true
+    scratch.b.g.header.overflow = s.b.g.header.overflow
+    let empty_prefix = blood.SlotPath { slots: [] }
+    let check_res: Result<(), blood.Rejected> = try {
+        match kind {
+            .If => {
+                let bool_ty = ty(mut scratch, .Bool, body_at)?
+                scratch.ret = bool_ty
+                stage_body(scratch_ctx, mut scratch, body)?
+            }
+            .Block => {
+                let hint_ty: Option<blood.TyId> = match expected {
+                    .Some(outer) if !comptime_ty_has_param_or_infer(s.b.g.types, outer) => {
+                        let peeled = v_view_elem(s, outer) ?? outer
+                        .Some(import_ty(scratch_ctx, mut scratch, s.b.g.types, empty_prefix, peeled, body_at)?)
+                    }
+                    _ => .None
+                }
+                let hint_is_slice = match hint_ty {
+                    .Some(ht) => {
+                        let hi = blood.Ordinal.index(ht)
+                        hi < scratch.b.g.types.nodes.len() && scratch.b.g.types.nodes[hi] is .Slice
+                    }
+                    .None => false
+                }
+                if hint_ty is .Some(want) && !hint_is_slice {
+                    scratch.ret = want
+                    stage_body(scratch_ctx, mut scratch, body)?
+                } else {
+                    if body.id < scratch_ctx.d.exprs.len() { v_at(mut scratch, body.id.to_u32()) }
+                    let root = try {
+                        scratch.elab.managed = true
+                        defer { scratch.elab.managed = false }
+                        let mode_ctx = ordinary(.None, body_at)
+                        let out = expr(scratch_ctx, mut scratch, Request { expr: body, scope: [], ctx: mode_ctx })?
+                        elab_finalize(scratch_ctx, mut scratch)?
+                        out
+                    } catch {
+                        blood.Rejected { diags } => fail stage_fail_diags(scratch_ctx, mut scratch, diags)?
+                        _ => ?
+                    }
+                    check_view_diags(mut scratch)?
+                    stage_check_recovered(mut scratch)?
+                    let raw_ty = node_ty(mut scratch, root)?
+                    let settled = (elab_try_zonk(mut scratch, raw_ty)?) ?? raw_ty
+                    let ret_ty = if v_is_dead(scratch, root) || ty_is_never(scratch.b.g.types, settled) {
+                        ty(mut scratch, .Unit, body_at)?
+                    } else {
+                        if ty_open(mut scratch, settled) {
+                            fail reject(at, .InvalidConstExpression, [
+                                .Word { text: "`comptime` block result type could not be inferred; add a type annotation" },
+                            ])
+                        }
+                        settled
+                    }
+                    scratch.ret = ret_ty
+                    stage_result_owned(scratch_ctx, mut scratch, root, body_at)?
+                    stage_return(scratch_ctx, mut scratch, root)?
+                    check_view_diags(mut scratch)?
+                }
+            }
+        }
+        if ty_is_never(scratch.b.g.types, scratch.ret) {
+            scratch.ret = ty(mut scratch, .Unit, body_at)?
+        }
+        if comptime_ty_has_param_or_infer(scratch.b.g.types, scratch.ret) {
+            fail reject(at, .InvalidConstExpression, [
+                .Word { text: "`comptime` expression cannot depend on a generic type parameter" },
+            ])
+        }
+        if ref_linear(scratch_ctx, mut scratch, scratch.ret, at)? {
+            fail reject(at, .LinearCopy, [
+                .Word { text: "a `comptime` expression cannot produce a linear value" },
+            ])
+        }
+        match call_type_blocker(scratch_ctx, mut scratch, scratch.ret, .NoInteriorMut, at)? {
+            .Some(blocker) if blocker_has_interior_mut(blocker) =>
+                fail reject(at, .InvalidConstExpression, [
+                    .Word { text: "a `comptime` expression cannot produce interior mutability (${copy_blocker_text(blocker)})" },
+                ])
+            _ => ()
+        }
+        stage_const_staged(scratch, at)?
+        .Ok(())
+    } catch {
+        blood.Rejected { diags } => .Err(blood.Rejected { diags: comptime_rewrite_diags(move diags) })
+        blood.Unsupported { feature, site: blame, rule } => {
+            if std.mem.take(mut scratch.pending_comptime) is .Some(inner) {
+                s.pending_comptime = .Some(move inner)
+            }
+            fail blood.Unsupported { feature, site: blame, rule }
+        }
+    }
+    if move check_res is .Err(rej) {
+        if std.mem.take(mut scratch.pending_comptime) is .Some(inner) {
+            s.pending_comptime = .Some(move inner)
+            fail gap(at, .ConstCall)
+        }
+        fail rej
+    }
+    let folded_rows = boxed_vec_take(mut scratch.folded_rows)
+    let (cfg, _) = try { state_finish(scratch_ctx, move scratch)? } catch {
+        blood.Rejected { diags } => fail blood.Rejected { diags: comptime_rewrite_diags(move diags) }
+        _ => ?
+    }
+    if comptime_cfg_has_param(cfg, 64) {
+        fail reject(at, .InvalidConstExpression, [
+            .Word { text: "`comptime` expression cannot depend on a generic type parameter" },
+        ])
+    }
+    if comptime_cfg_calls_self(cfg, 64) {
+        fail reject(at, .InvalidConstExpression, [
+            .Word { text: "`comptime` expression cannot reference its enclosing definition" },
+        ])
+    }
+    let ret = blood.detach_ty(cfg.types, cfg.header.ret)
+    ComptimeNeed { expr: origin.id.to_u32(), kind, cfg, ret, folded_rows }
+}
+
+priv fn comptime_find_field(fields: [compiler.BirConstField], name: str, hint: u64) -> Option<u32> {
+    if hint < fields.len() && fields[hint].name == name { return .Some(fields[hint].value) }
+    for f in fields {
+        if f.name == name { return .Some(f.value) }
+    }
+    .None
+}
+
+priv fn comptime_charge(mut budget: u64, count: u64, at: blood.Site) fails { blood.Rejected } {
+    if count > budget {
+        fail reject(at, .InvalidConstExpression, [
+            .Word { text: "`comptime` value exceeds the inline materialization limit ($MAX_COMPTIME_INLINE_NODES nodes); bind it to a top-level `const` instead" },
+        ])
+    }
+    budget -= count
+}
+
+priv fn comptime_mat_bytes(nodes: [compiler.BirConstNode], items: [u32], at: blood.Site) -> Vec<u8> fails { blood.Unsupported } {
+    let out = Vec.with_capacity<u8>(items.len())
+    for id in items {
+        let i = id.to_u64()
+        if i >= nodes.len() { fail missing(at, .Malformed) }
+        let .Scalar { bits, .. } = nodes[i] else { fail missing(at, .Malformed) }
+        if bits > 255 { fail missing(at, .Malformed) }
+        out.push(bits.to_u8())
+    }
+    out
+}
+
+priv fn comptime_mat_node(
+    env: Env,
+    mut s: State,
+    nodes: [compiler.BirConstNode],
+    nid: u32,
+    want: blood.TyId,
+    origin: std.meta.Expr,
+    depth: u64,
+    mut budget: u64,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    if depth > MAX_COMPTIME_INLINE_DEPTH {
+        fail reject(at, .InvalidConstExpression, [
+            .Word { text: "`comptime` value nesting exceeds $MAX_COMPTIME_INLINE_DEPTH; bind it to a top-level `const` instead" },
+        ])
+    }
+    comptime_charge(mut budget, 1, at)?
+    let ni = nid.to_u64()
+    let wi = blood.Ordinal.index(want)
+    if ni >= nodes.len() || wi >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
+    let tnode = s.b.g.types.nodes[wi].clone()
+    match tnode {
+        .Unit => {
+            if !(nodes[ni] is .Unit) { fail missing(at, .Malformed) }
+            v_unit(mut s, want, origin)?
+        }
+        .Bool => {
+            let .Bool { value } = nodes[ni] else { fail missing(at, .Malformed) }
+            v_lit(mut s, if value { 1u64 } else { 0u64 }, want, origin)?
+        }
+        .Int | .Float => {
+            let .Scalar { bits, .. } = nodes[ni] else { fail missing(at, .Malformed) }
+            v_lit(mut s, bits, want, origin)?
+        }
+        .Str => {
+            let .Str { value } = nodes[ni] else { fail missing(at, .Malformed) }
+            v_text(mut s, value, want, origin)?
+        }
+        .Tuple { items: elem_tys } => {
+            let .Tuple { items } = nodes[ni] else { fail missing(at, .Malformed) }
+            if items.len() != elem_tys.len() { fail missing(at, .Malformed) }
+            let vals = Vec.with_capacity<u32>(items.len())
+            for k in 0..items.len() {
+                vals.push(comptime_mat_node(env, mut s, nodes, items[k], elem_tys[k], origin, depth + 1, mut budget)?)
+            }
+            v_make_vals(env, mut s, .Tuple, vals, [], want, origin)?
+        }
+        .Array { elem, len } => {
+            let .Array { items } = nodes[ni] else { fail missing(at, .Malformed) }
+            if items.len() != len.to_u64() { fail missing(at, .Malformed) }
+            if is_u8_ty(s.b.g.types, elem) {
+                comptime_charge(mut budget, items.len(), at)?
+                let bytes = comptime_mat_bytes(nodes, items.view_of(), at)?
+                return v_new_info(mut s, .Bytes, want, origin, .Bytes { bytes })
+            }
+            let ei = blood.Ordinal.index(elem)
+            let plain_elem = ei < s.b.g.types.nodes.len()
+                && s.b.g.types.nodes[ei] is .Unit | .Bool | .Int | .Float
+            if plain_elem && items.len() > 1 {
+                let first = items[0]
+                let all_same = for k in 1..items.len() {
+                    if items[k] != first { break false }
+                } else { true }
+                if all_same {
+                    let ev = comptime_mat_node(env, mut s, nodes, first, elem, origin, depth + 1, mut budget)?
+                    let u64_ty = ty(mut s, .Int { signed: false, bits: 64 }, at)?
+                    let lv = v_lit(mut s, len.to_u64(), u64_ty, origin)?
+                    return v_make_vals(env, mut s, .Repeat, [ev, lv], [], want, origin)?
+                }
+            }
+            let vals = Vec.with_capacity<u32>(items.len())
+            for item_id in items {
+                vals.push(comptime_mat_node(env, mut s, nodes, item_id, elem, origin, depth + 1, mut budget)?)
+            }
+            v_make_vals(env, mut s, .Array, vals, [], want, origin)?
+        }
+        .Slice { elem } => {
+            let .Array { items } = nodes[ni] else { fail missing(at, .Malformed) }
+            if items.len() == 0 {
+                return v_make_vals(env, mut s, .Array, [], [], want, origin)?
+            }
+            if items.len() > std.u32.MAX.to_u64() { fail missing(at, .Malformed) }
+            let arr_ty = ty(mut s, .Array { elem, len: items.len().to_u32() }, at)?
+            let av = comptime_mat_node(env, mut s, nodes, nid, arr_ty, origin, depth + 1, mut budget)?
+            coerce_view(env, mut s, av, want, .View, origin)?
+        }
+        .Buf { elem } => {
+            let .Array { items } = nodes[ni] else { fail missing(at, .Malformed) }
+            let empty = v_intrinsic_vals(env, mut s, "buf_new", [], [], want, origin)?
+            if items.len() == 0 { return empty }
+            let lid = new_local(mut s, want, .Move)
+            if !v_bind(env, mut s, lid, empty)? { return v_dead(mut s, want, origin) }
+            let unit_ty = ty(mut s, .Unit, at)?
+            for item_id in items {
+                let ev = comptime_mat_node(env, mut s, nodes, item_id, elem, origin, depth + 1, mut budget)?
+                let place = v_new(mut s, .Place { local: lid, path: [] }, want, origin)
+                let buf_mut = v_new(mut s, .Use { place, access: .Mut, copy: false }, want, origin)
+                let _ = v_intrinsic_vals(env, mut s, "buf_push", [buf_mut, ev], [], unit_ty, origin)?
+            }
+            let out_place = v_new(mut s, .Place { local: lid, path: [] }, want, origin)
+            v_new(mut s, .Use { place: out_place, access: .Move, copy: false }, want, origin)
+        }
+        .Named { slot, .. } => {
+            if std_vec(env, s, want, at)? is .Some(elem) {
+                let .Struct { fields } = nodes[ni] else { fail missing(at, .Malformed) }
+                if fields.len() != 1 { fail missing(at, .Malformed) }
+                let bi = fields[0].value.to_u64()
+                if bi >= nodes.len() { fail missing(at, .Malformed) }
+                let .Array { items } = nodes[bi] else { fail missing(at, .Malformed) }
+                let vals = Vec.with_capacity<u32>(items.len())
+                for item_id in items {
+                    vals.push(comptime_mat_node(env, mut s, nodes, item_id, elem, origin, depth + 1, mut budget)?)
+                }
+                return v_make_vals(env, mut s, .Array, vals, [], want, origin)?
+            }
+            let sig = nominal_sig_view(env, slot, at)?.to_owned()
+            match sig.node {
+                .Struct { fields: decl, .. } => {
+                    let .Struct { fields } = nodes[ni] else { fail missing(at, .Malformed) }
+                    if fields.len() != decl.len() { fail missing(at, .Malformed) }
+                    let sub = nominal_subst(env, s, want, at)?
+                    let vals = Vec.with_capacity<u32>(decl.len())
+                    for k in 0..decl.len() {
+                        let fid = comptime_find_field(fields.view_of(), decl[k].name, k) ?? fail missing(at, .Malformed)
+                        let fty = import_inst(env, mut s, sig.types, slot, decl[k].ty, sub, at)?
+                        vals.push(comptime_mat_node(env, mut s, nodes, fid, fty, origin, depth + 1, mut budget)?)
+                    }
+                    v_make_vals(env, mut s, .Struct, vals, [], want, origin)?
+                }
+                .Enum { variants, .. } => {
+                    let .Enum { variant, fields } = nodes[ni] else { fail missing(at, .Malformed) }
+                    let vi = for k in 0..variants.len() {
+                        if variants[k].name == variant { break k }
+                    } else { fail missing(at, .Malformed) }
+                    let decl = variants[vi].fields
+                    if fields.len() != decl.len() { fail missing(at, .Malformed) }
+                    let sub = nominal_subst(env, s, want, at)?
+                    let vals = Vec.with_capacity<u32>(decl.len())
+                    for k in 0..decl.len() {
+                        let fid = comptime_find_field(fields.view_of(), decl[k].name, k) ?? fail missing(at, .Malformed)
+                        let fty = import_inst(env, mut s, sig.types, slot, decl[k].ty, sub, at)?
+                        vals.push(comptime_mat_node(env, mut s, nodes, fid, fty, origin, depth + 1, mut budget)?)
+                    }
+                    v_make_vals(env, mut s, .Enum { variant: vi.to_u32() }, vals, [], want, origin)?
+                }
+                .Refined { base, .. } => {
+                    let base_ty = import_ty(env, mut s, sig.types, slot, base, at)?
+                    let inner = comptime_mat_node(env, mut s, nodes, nid, base_ty, origin, depth + 1, mut budget)?
+                    if s.vals[inner.to_u64()].shape is .Temp { temp } {
+                        v_retype_temp(mut s, s.cur, temp, want)?
+                    }
+                    v_typed(mut s, inner, want)
+                }
+                _ => fail reject(at, .InvalidConstExpression, [
+                    .Word { text: "cannot materialize `comptime` value of this type inline; bind it to a top-level `const` instead" },
+                ])
+            }
+        }
+        .Never | .Param | .Simd | .Fn | .Closure | .View | .Mut | .Variant | .Infer => {
+            fail reject(at, .InvalidConstExpression, [
+                .Word { text: "cannot materialize `comptime` value of this type inline; bind it to a top-level `const` instead" },
+            ])
+        }
+    }
+}
+
+priv fn comptime_materialize(env: Env, mut s: State, baked: ComptimeBaked, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(origin)
+    let root_ty = import_ty(env, mut s, baked.ty.types, blood.SlotPath { slots: [] }, baked.ty.root, at)?
+    if s.b.is_dead() { return v_dead(mut s, root_ty, origin) }
+    let budget = MAX_COMPTIME_INLINE_NODES
+    comptime_mat_node(env, mut s, baked.nodes.view_of(), baked.root, root_ty, origin, 0, mut budget)?
+}
+
+/// Check a `comptime { body }` expression: materialize its already-baked answer, or suspend
+/// checking with `s.pending_comptime` so the query stage evaluates it on the compile-time VM.
+priv fn comptime_block_expr(env: Env, mut s: State, r: Request, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let key = r.expr.id.to_u32()
+    if env.comptime is .Some(ct) && ct.view().blocks.get_view(key) is .Some(baked) {
+        comptime_mark_seen(env.d, body, mut s)
+        let val = comptime_materialize(env, mut s, baked, r.expr)?
+        if Mode.closed(mut s, r.ctx.elab)? is .Some(want) {
+            let wi = blood.Ordinal.index(want)
+            let vt = node_ty(mut s, val)?
+            let vi = blood.Ordinal.index(vt)
+            if wi < s.b.g.types.nodes.len() && s.b.g.types.nodes[wi] is .Slice
+                && vi < s.b.g.types.nodes.len() && s.b.g.types.nodes[vi] is .Array
+            {
+                return coerce_view(env, mut s, val, want, .View, r.expr)?
+            }
+        }
+        return val
+    }
+    let expected = Mode.closed(mut s, r.ctx.elab)?
+    let need = comptime_check_thunk(env, mut s, r.expr, body, .Block, expected)?
+    s.pending_comptime = .Some(Box.new(move need))
+    fail gap(site(r.expr), .ConstCall)
+}
+
+/// Check a `comptime if cond { then } else { else }` expression: evaluate `cond` at compile time
+/// and check only the taken branch, marking `cond` and the untaken branch as visited.
+priv fn comptime_if_expr(
+    env: Env,
+    mut s: State,
+    r: Request,
+    cond: std.meta.Expr,
+    then_branch: std.meta.Expr,
+    else_branch: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let key = r.expr.id.to_u32()
+    if env.comptime is .Some(ct) && ct.view().ifs.get_cloned(key) is .Some(taken) {
+        comptime_mark_seen(env.d, cond, mut s)
+        let (live, skipped) = if taken { (then_branch, else_branch) } else { (else_branch, then_branch) }
+        comptime_mark_seen(env.d, skipped, mut s)
+        return expr(env, mut s, child_as_mode(r, live, r.ctx.elab))?
+    }
+    let need = comptime_check_thunk(env, mut s, r.expr, cond, .If, .None)?
+    s.pending_comptime = .Some(Box.new(move need))
+    fail gap(site(r.expr), .ConstCall)
+}
