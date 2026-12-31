@@ -51,7 +51,9 @@ let obj = client.get("example-bucket", "notes/hello.txt")?
   ignored.
 - **Ranges and limits:** `ByteRange` rejects `lo > hi` and `Suffix(0)` with `Error.Kind.InvalidRange`.
   `Inclusive` / `From` with `lo > 0` and all `Suffix` requests require HTTP `206` and a matching
-  `Content-Range` header (both `get` and `get_stream`). Response bodies are strictly capped inside
+  `Content-Range` header (both `get` and `get_stream`), rejecting short `Inclusive`/`From` ranges
+  when total length is known, contradictory `Content-Length` headers, and (on `get`) bodies whose
+  length does not match the `Content-Range` span. Response bodies are strictly capped inside
   the read loop (`64 KiB` error XML, `256 KiB` multipart XML, `2 MiB` delete XML, `8 MiB` list XML,
   clamped by `Config.max_response_bytes` for non-error responses). `list` always sends `encoding-type=url`, decodes `Key` and
   `CommonPrefixes/Prefix` when `<EncodingType>url</EncodingType>` is returned (leaving
@@ -61,6 +63,10 @@ let obj = client.get("example-bucket", "notes/hello.txt")?
   ETags and inspects the XML root even on HTTP `200 OK` to surface embedded `<Error>` responses.
   `put_multipart` requires `part_bytes >= 5_242_880` (5 MiB) and at most `10_000` parts, and
   best-effort aborts the upload on failure.
-- **Secrets:** `Config` redacts secrets via `std.Redacted`. `Error` messages and `std.Show` never
-  include request URLs, presigned query strings, credentials, session tokens, or signatures. Note
-  that `std.Redacted<str>` does not zeroize on drop.
+- **Secrets:** `Config` redacts secrets via `std.Redacted`. Client-constructed `Error.message`
+  values use only trusted local descriptions (never raw server `<Message>` text, request URLs,
+  presigned query strings, credentials, session tokens, or signatures). Server-supplied `code` and
+  `request_id` are kept only when they are `1..=64` ASCII `[A-Za-z0-9._-]` bytes; `Error`'s
+  `std.Show` prints only `kind`, `status`, recognized S3 `code` values, and `message` (omitting
+  unrecognized `code` values and `request_id`). Note that `std.Redacted<str>` does not zeroize on
+  drop.

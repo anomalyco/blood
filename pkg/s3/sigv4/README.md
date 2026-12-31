@@ -45,8 +45,9 @@ let signed = provide { crypto.Unaudited } {
   input order. `sign` supplies `x-amz-date`, `x-amz-content-sha256`, and optional
   `x-amz-security-token`, rejecting caller-supplied copies of those headers or `authorization`,
   and returns the exact `wire_path` and `canonical_query` it signed on `SignedHeaders`.
-  `Endpoint.parse`, `Credentials.validate`, and `Scope.validate` expose the same normalization and
-  validation rules for callers that check configuration up front.
+  `Endpoint.parse`, `Credentials.validate`, `Scope.validate`, `validate_path`, and
+  `validate_query_part` expose the same normalization and validation rules for callers that check
+  configuration or request targets up front.
 - **Presigned URLs:** `endpoint` must be `http://` or `https://` plus `host[:port]` (optional
   single trailing `'/'`, no userinfo, path, query, or fragment). Both `endpoint` and `host` are
   ASCII-lowercased with the scheme's default port (`:443` for `https`, `:80` for `http`) stripped,
