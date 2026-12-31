@@ -295,6 +295,10 @@ pub struct Pager {
     /// Connection-local `PRAGMA trusted_schema` flag (SQLite default `true`).
     /// Enforced for non-INNOCUOUS `bm25()` in views, triggers, and `CHECK` constraints.
     priv trusted_schema: bool = true,
+    /// Suppresses interrupt checks during rollback, statement cleanup, and close.
+    priv interrupt_paused: bool = false,
+    /// Wrapping counter amortizing `std.hot` interrupt-slot polls across loop ticks.
+    priv interrupt_ticks: u32 = 0,
     /// SipHash key inherited from the owning `Session` (or all-zero for bare pagers).
     priv hash_key: std.crypto.SipKey,
     /// Optional primary ABI status override recorded right before failing (e.g. READONLY = -8).
@@ -325,6 +329,8 @@ pub struct Pager {
     priv shm_needs_sole_owner: Option<std.sys.FileId> = .None,
     /// Committed page and last-leaf landings, valid for one origin key.
     priv memo: SeekMemo = SeekMemo {},
+    /// `std.hot` slot holding a `Shared<Atomic<u32>>` copy of `Database.interrupt`, or 0.
+    priv interrupt_slot: u64 = 0,
     pub requests: u64,
     pub bytes_read: u64,
 }
@@ -1097,13 +1103,21 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     let wal_bytes = slot_len(p.files.wal)?
     let pin: Option<LivePin> = .None
     let header_only = false
+    let wal_bypassed = false
     if p.lease.guard is .Live(live) {
         if bytes == 0 { fail Error.Busy }
         if live.published.end == 0 {
             // A WAL header (even followed by an uncommitted tail) still carries
             // the generation sequence and salts the next commit must continue
-            // from.
-            if wal_bytes >= WAL_HEADER_LEN { header_only = true }
+            // from. Readers on slot 0 ignore the WAL completely.
+            if !(p.lease.access is .Reader) && wal_bytes >= WAL_HEADER_LEN { header_only = true }
+            wal_bytes = 0
+        } else if live.slot is .Zero {
+            // Slot 0 on a non-empty WAL only guards main for a reader bypassing
+            // a fully backfilled log; RESTART/TRUNCATE may rewrite or truncate
+            // the WAL without holding slot 0, so never read the WAL here.
+            if !(p.lease.access is .Reader) || live.backfill != live.published.end { fail Error.Busy }
+            wal_bypassed = true
             wal_bytes = 0
         } else {
             if wal_bytes < WAL_HEADER_LEN { fail Error.Busy }
@@ -1115,7 +1129,7 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         return
     }
     if scan_hot(mut p)? is .Some(r) {
-        if wal_bytes != 0 || pin is .Some { fail Error.Busy }
+        if wal_bytes != 0 || pin is .Some || wal_bypassed { fail Error.Busy }
         if r.original == 0 { return }
         p.snap.base = .Recovered(r)
         let at = undo_offset(mut p, PageId { raw: 1 })?
@@ -1139,7 +1153,16 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if p.lease.guard is .Live(live) {
         let pubhead = live.published
         if !(journal_mode(h) is .Wal) || (pubhead.size != 0 && pubhead.size != g.size) ||
-            (pubhead.end == 0 && pubhead.pages != 0 && pubhead.pages.to_u64() != bytes / g.size) { fail Error.Busy }
+            (pubhead.end == 0 && pubhead.pages != 0 && pubhead.pages.to_u64() != bytes / g.size) ||
+            (wal_bypassed && (pubhead.pages == 0 || pubhead.pages == GUARD_MARK_UNUSED ||
+                bytes / g.size < pubhead.pages.to_u64() ||
+                (h.page_count != 0 && h.page_count != pubhead.pages.to_u64()))) {
+            fail Error.Busy
+        }
+        // Main may carry whole-page trailing padding (e.g. SQLITE_FCNTL_CHUNK_SIZE);
+        // pin the logical extent to the published count so a zero header count
+        // cannot expose padding pages.
+        if wal_bypassed { p.snap.head.extent = .Stored(pubhead.pages) }
     }
     if header_only { install_log(mut p, WAL_HEADER_LEN, .None)? }
     if wal_bytes >= WAL_HEADER_LEN {
