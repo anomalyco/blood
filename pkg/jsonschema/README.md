@@ -61,9 +61,10 @@ Pure-Blood, zero-`unsafe` JSON Schema compiler and validator (`namespace jsonsch
   `Parsed.node_cost` and `Matcher.op_count`). Patterns up to 4,096 bytes try
   `BudgetMode.ConstBounded` first and fall back to `BudgetMode.Runtime` within
   those caps. Matching charges `max_steps` (1 step per 64 bytes when
-  `Matcher.has_flat_dfa()` is true, including counted-run patterns, or per 64
-  `max(1, op_count) * (len + 1)` otherwise, covering PikeVM, forward-only DFA,
-  and full Teddy searches). Both pattern compilation and `format: "regex"` parse with
+  `Matcher.has_flat_dfa()` is true and `Matcher.has_teddy()` is false, including
+  counted-run patterns, or per 64 `max(1, op_count) * (len + 1)` otherwise,
+  covering PikeVM, forward-only DFA, and full or prefilter Teddy searches). Both
+  pattern compilation and `format: "regex"` parse with
   `regex.parse_unicode` first and fall back to `regex.parse_runtime` only on a
   budget refusal (preserving `ConstBounded` quantifier semantics such as
   rejecting `a**` and keeping `a*+` possessive). `format: "regex"` is
