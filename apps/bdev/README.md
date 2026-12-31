@@ -22,7 +22,7 @@ blood build bdev.main -o target/bdev
 | `release-fold-migrations` | Fold `releases/migrations/to-X.Y.Z.d/*.blood` fragments (and any existing `to-X.Y.Z.blood`) via `blood rewrite --fold-migration` with `BLOOD_TOOLCHAIN=local` (`--version`, `--root`, `--blood`, `--apply` (Linux/macOS) / `--out`, `--json`) |
 | `release-smoke` | Smoke-test a Linux compiler release `.tar.gz` archive (optional `--compile-run`) or verify a packaged `std-store` proof (`--check-std`); `tools/smoke-linux-compiler-release.sh` and `tools/check-packaged-std.sh` remain until the release-workflow caller swap |
 | `stage-compiler-share` | Stamp compiler release `README.md` and `SKILL.md` documents (`--stamp-doc`), fetch prior-release signatures or sources (`--fetch-prev`), and stage release share artifacts (`--stage`; see `blood-dev stage-compiler-share --help`) |
-| `pkg-snapshot` | Opt-in deterministic first-party package date-snapshot builder, verifier, and `nightly`/`stable` channel promoter (`build`, `verify`, `promote`) |
+| `pkg-snapshot` | Opt-in deterministic first-party package snapshot builder, verifier, and `nightly`/`stable` channel promoter (`build`, `verify`, `promote`) |
 | `receipt` | Capture and inspect build/test receipts |
 | `bench-validate`, `bench-run`, `bench-cli-suite`, `bench-rebuild` | Benchmark manifest validation, execution, and standalone `--dev` rebuild timing |
 | `bench-blood-test` | `blood test` latency, RSS, phase-breakdown, `self-edit-build`, and optional 51-test `rivals` runner (all 21 cases) |
