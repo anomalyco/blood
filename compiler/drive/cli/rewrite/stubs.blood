@@ -1,0 +1,809 @@
+/// In-memory, miss-only signature-stub overlay for deleted-symbol `.Replace { old_sig }` rules.
+///
+/// Stubs are synthesized as ordinary `.blood` units under each owning package's existing
+/// `PkgMeta.root` and passed to `qv2_b2b_prepare_with_program` via `extra_units`. They are never
+/// written to disk, never published to a durable store, never included in `observed` digests or
+/// `.Check`/`.Access` roots, and are stripped before the final validation stage.
+namespace blood.drive
+
+/// Maximum targeted pass-0 retry rounds that drop only the synthetic stubs directly reported in
+/// `StageRejected.extra_faults`. If a later preparation still faults a synthetic stub (such as a
+/// chain of `pub const` stubs referencing a missing symbol), all remaining stubs are dropped
+/// together so pass 0 stays bounded to `MAX_STUB_PREPARE_ATTEMPTS` preparations.
+priv const MAX_STUB_FAULT_ROUNDS: u64 = 2
+/// Hard cap on pass-0 `prepare_rewrite_read_profiled` calls when stubs are present: up to
+/// `MAX_STUB_FAULT_ROUNDS` targeted fault-drop retries, at most 1 shadow-drop retry, 1
+/// drop-all-remaining fallback, and 1 final stub-free preparation.
+priv const MAX_STUB_PREPARE_ATTEMPTS: u64 = MAX_STUB_FAULT_ROUNDS + 3
+
+@derive(Copy, Eq)
+priv enum StubFaultDrop {
+    FaultedOnly
+    AllRemaining
+}
+
+@derive(Copy, Eq)
+priv enum StubSkipReason {
+    LivePublic
+    LivePrivate
+    LiveServiceOp
+    LiveReservedMember
+    LiveRefinedCheck
+    LiveTraitImpl
+    AmbiguousOwner
+    UnresolvedSig
+    FaultRetryLimit
+    UnboundStub
+}
+
+priv fn stub_skip_reason_text(reason: StubSkipReason) -> str {
+    match reason {
+        .LivePublic => "a live public definition already exists (same-name reshape is not supported yet)"
+        .LivePrivate => "a live private definition already claims that name in the owning package"
+        .LiveServiceOp => "a live service operation already claims that name"
+        .LiveReservedMember => "a live trait operation or enum variant already claims that name"
+        .LiveRefinedCheck => "it would shadow a refined type's built-in `.check`"
+        .LiveTraitImpl => "it could shadow a live trait implementation or trait helper"
+        .AmbiguousOwner => "its owning package is ambiguous across present packages or namespaces"
+        .UnresolvedSig => "its signature failed to stage or resolve in the current workspace"
+        .FaultRetryLimit => "the stub staging retry limit was reached after cascading unresolved `old_sig` stubs"
+        .UnboundStub => "the compiled pattern did not bind solely to its injected stub"
+    }
+}
+
+priv struct StubSkip {
+    priv rule: u64
+    priv symbol: str
+    priv reason: StubSkipReason
+}
+
+priv struct PlannedStub {
+    priv symbol: str
+    priv canon_key: str
+    priv owner: str
+    priv leaf: str
+    priv kind: blood.rewrite.Migration.OldSigKind
+    priv trimmed: str
+    priv pkg_id: blood.PackageId
+    priv unit: blood.ingest.SourceUnit
+    priv rules: Vec<u64>
+}
+
+priv struct StubPlan {
+    priv stubs: Vec<PlannedStub> = []
+    priv skip_rules: Set<u64> = Set.new()
+    priv skips: Vec<StubSkip> = []
+    priv absent_rules: Vec<(u64, str)> = []
+    priv rule_stubs: Map<u64, (str, blood.rewrite.Migration.OldSigKind)> = Map.new()
+    priv stub_origins: std.BTreeMap<str, blood.rewrite.Migration.Origin> = std.BTreeMap.new()
+    priv stub_paths: Set<str> = Set.new()
+    priv ws_claimed: std.BTreeSet<str> = std.BTreeSet.new()
+    priv probe_had_faults: bool = false
+    priv seeded_digests: bool = false
+}
+
+priv fn stub_plan_units(plan: StubPlan) -> Vec<blood.ingest.SourceUnit> {
+    [s.unit.clone() for s in plan.stubs]
+}
+
+@derive(Copy, Eq)
+priv enum StubOwnerLookup {
+    Found { idx: u64 }
+    Absent
+    Ambiguous
+}
+
+@derive(Eq, std.Hash)
+priv struct PkgSymbolKey {
+    priv pkg: blood.PackageId
+    priv name: str
+}
+
+/// Whether `m` contains at least one `.Replace` rule carrying `old_sig`.
+priv fn has_replace_stubs(m: blood.rewrite.Migration) -> bool {
+    for rule in m.rules {
+        if rule is .Replace { old_sig: .Some(_), .. } { return true }
+    }
+    false
+}
+
+/// Whether `pat` binds `target_id` at least once as a `.Call` (for `pub fn`) or `.Ref` (for
+/// `pub fn` or `pub const`), and never mixes `target_id` with another target at the same node.
+priv fn pattern_binds_stub_only(
+    pat: blood.find.Pattern,
+    target_id: blood_core.DefId,
+    kind: blood.rewrite.Migration.OldSigKind,
+) -> bool {
+    let saw = false
+    for node in pat.nodes {
+        let targets: Option<[blood.find.RefTarget]> = match node {
+            .Call { targets, .. } if kind is .Fn => .Some(targets.view_of())
+            .Ref { targets } => .Some(targets.view_of())
+            _ => .None
+        }
+        let .Some(ts) = targets else { continue }
+        let hit = for t in ts { if t.id == target_id { break true } } else { false }
+        if hit {
+            if ts.len() != 1 { return false }
+            saw = true
+        }
+    }
+    saw
+}
+
+/// Whether `pattern` references `sig.symbol` as a bound `.Call` (for `pub fn`) or `.Ref` (for
+/// `pub fn` or `pub const`) in one pass via `blood.find.Pattern.parse_partial`, so `r#` segments,
+/// `std.test`/`std.testing` aliases, and `const` field/`.clone()` chains follow one rule.
+priv fn pattern_references_stub(pattern: str, sig: blood.rewrite.Migration.OldSig) -> bool {
+    let target_id = blood_core.DefId { hi: 0u64, lo: 1u64 }
+    let kind: blood.find.NameEntry.Kind = match sig.kind { .Fn => .Item, .Const => .Const }
+    let entry = blood.find.NameEntry {
+        display: sig.symbol.clone(), id: target_id, stem: blood.zero_hash(), kind,
+    }
+    let .Ok(pat) = (try blood.find.Pattern.parse_partial(pattern, [entry])) else { return false }
+    pattern_binds_stub_only(pat, target_id, sig.kind)
+}
+
+/// Parse `raw_sig` with `Migration.parse_old_sig` and confirm `pattern` references its symbol.
+priv fn validate_replace_old_sig(
+    path: str,
+    pattern: str,
+    raw_sig: str,
+) -> Result<blood.rewrite.Migration.OldSig, str> {
+    let sig = try { blood.rewrite.Migration.parse_old_sig(raw_sig)? } catch {
+        blood.rewrite.Error { message, .. } => {
+            return .Err("$path: .Replace `$pattern`: $message")
+        }
+    }
+    if !pattern_references_stub(pattern, sig) {
+        return .Err(
+            "$path: .Replace `$pattern`: `old_sig` declares `${sig.symbol}`, which is not referenced by `pattern`",
+        )
+    }
+    .Ok(sig)
+}
+
+/// Validate `raw_sig` against `pattern` and reject conflicting trimmed `old_sig` declarations for
+/// the same `(canon_symbol_key, origin)` when merging release migration fragments.
+priv fn record_release_old_sig(
+    display: str,
+    pattern: str,
+    raw_sig: str,
+    origin: blood.rewrite.Migration.Origin,
+    mut seen: std.BTreeMap<ComposedRenameKey, (str, str)>,
+) -> Result<(), str> {
+    let sig = match validate_replace_old_sig(display, pattern, raw_sig) {
+        .Ok(v) => v
+        .Err(msg) => return .Err(msg)
+    }
+    let key = ComposedRenameKey { from: canon_symbol_key(sig.symbol), origin }
+    if seen.get_cloned(key) is .Some((prev_sig, prev_src)) {
+        if prev_sig != sig.trimmed {
+            return .Err(
+                "$display: conflicting `old_sig` for `${sig.symbol}` (conflicts with `$prev_src`)",
+            )
+        }
+        return .Ok(())
+    }
+    seen.insert(key, (sig.trimmed, display.clone()))
+    .Ok(())
+}
+
+/// Canonical symbols claimed by `origin: .Workspace` rules in `migration` so `origin: .Blood`
+/// local-member fallback never steals a workspace-owned rule's symbol.
+priv fn collect_workspace_claimed_symbols(migration: blood.rewrite.Migration) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for rule in migration.rules {
+        match rule {
+            .Rename { from, origin: .Some(.Workspace), .. } => {
+                let _ = out.insert(canon_symbol_key(from))
+            }
+            .Note { symbol, origin: .Some(.Workspace), .. } => {
+                let _ = out.insert(canon_symbol_key(symbol))
+            }
+            .Replace { origin: .Some(.Workspace), old_sig: .Some(raw), .. } => {
+                if (try blood.rewrite.Migration.parse_old_sig(raw)) is .Ok(sig) {
+                    let _ = out.insert(canon_symbol_key(sig.symbol))
+                }
+            }
+            .Rename | .Note | .Replace | .Pass => ()
+        }
+    }
+    out
+}
+
+priv fn find_std_pkg_index(
+    pkgs: [blood.PkgMeta],
+    pkg_names: Map<blood.PackageId, str>,
+) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..pkgs.len() {
+        if !(pkgs[i].trust is .Std) { continue }
+        let pname = pkg_names.get_cloned(pkgs[i].id) ?? pkgs[i].name.clone()
+        if pname == "std" { return .Some(i) }
+        if first is .None { first = .Some(i) }
+    }
+    first
+}
+
+priv fn pkg_can_declare_symbol(pkgs: [blood.PkgMeta], idx: u64, symbol: str) -> bool {
+    let pkg = pkgs[idx]
+    if pkg.is_external {
+        return pkg.name == "" || blood.pkg_name_under(symbol, pkg.name)
+    }
+    for i in 0..pkgs.len() {
+        if i == idx || !pkgs[i].is_external || pkgs[i].name == "" { continue }
+        if blood.pkg_name_under(symbol, pkgs[i].name) || symbol == pkgs[i].name {
+            return false
+        }
+    }
+    true
+}
+
+/// Locate the discovered package owning `symbol` (longest `name.` prefix, falling back to the
+/// `std` package for `STD_NAMESPACE_ROOTS` such as `cli`, `bind`, and `ws`). Reports `.Ambiguous`
+/// when multiple packages tie across origins or when namespace ownership rules forbid injecting
+/// into the chosen package.
+priv fn find_stub_owner_pkg(
+    pkgs: [blood.PkgMeta],
+    pkg_names: Map<blood.PackageId, str>,
+    pkg_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    symbol: str,
+    want_origin: Option<blood.rewrite.Migration.Origin>,
+) -> StubOwnerLookup {
+    let best_len: u64 = 0
+    let matches: Vec<u64> = []
+    for i in 0..pkgs.len() {
+        let pname = pkg_names.get_cloned(pkgs[i].id) ?? pkgs[i].name.clone()
+        if pname.len() == 0 || pname.len() < best_len { continue }
+        if !blood.pkg_name_under(symbol, pname) { continue }
+        if pname.len() > best_len {
+            best_len = pname.len()
+            matches = [i]
+        } else {
+            matches.push(i)
+        }
+    }
+    let is_std_root = shipped_first_party_origin(symbol) is .Std
+    if matches.len() == 0 {
+        if is_std_root && want_origin is .Some(.Std) | .None {
+            if find_std_pkg_index(pkgs, pkg_names) is .Some(si) {
+                return if pkg_can_declare_symbol(pkgs, si, symbol) { .Found { idx: si } } else { .Ambiguous }
+            }
+        }
+        return .Absent
+    }
+    if is_std_root && want_origin is .Some(.Std) {
+        let has_std_match = for idx in matches { if pkgs[idx].trust is .Std { break true } } else { false }
+        if !has_std_match && find_std_pkg_index(pkgs, pkg_names) is .Some(si) {
+            return if pkg_can_declare_symbol(pkgs, si, symbol) { .Found { idx: si } } else { .Ambiguous }
+        }
+    }
+    if is_std_root && want_origin is .None {
+        let has_non_std = for idx in matches { if !(pkgs[idx].trust is .Std) { break true } } else { false }
+        if has_non_std && find_std_pkg_index(pkgs, pkg_names) is .Some(_) {
+            return .Ambiguous
+        }
+    }
+    let chosen: u64 = if matches.len() == 1 {
+        matches[0]
+    } else {
+        match want_origin {
+            .None => return .Ambiguous
+            .Some(want) => {
+                let exact: Vec<u64> = []
+                for idx in matches {
+                    let po = pkg_origins.get_cloned(pkgs[idx].id) ?? .Workspace
+                    if po == want { exact.push(idx) }
+                }
+                if exact.len() == 1 { exact[0] }
+                else if exact.len() > 1 { return .Ambiguous }
+                else { matches[0] }
+            }
+        }
+    }
+    if !pkg_can_declare_symbol(pkgs, chosen, symbol) { return .Ambiguous }
+    .Found { idx: chosen }
+}
+
+/// Effective origin for an absent-symbol `.Replace` stub or unbound check when the owning package
+/// has `pkg_origin`, reusing `retired_blood_source` for `origin: .Blood` on local members.
+priv fn match_stub_origin(
+    want: Option<blood.rewrite.Migration.Origin>,
+    pkg_origin: blood.rewrite.Migration.Origin,
+    ws_claimed: bool,
+) -> Option<blood.rewrite.Migration.Origin> {
+    match want {
+        .None => .Some(pkg_origin)
+        .Some(.Std) => if pkg_origin is .Std { .Some(.Std) } else { .None }
+        .Some(.Blood) => match retired_blood_source(.Some(pkg_origin), ws_claimed) {
+            .Some(_) => .Some(.Blood)
+            .None => .None
+        }
+        .Some(.Workspace) => if pkg_origin is .Workspace { .Some(.Workspace) } else { .None }
+        .Some(.Git) => if pkg_origin is .Git { .Some(.Git) } else { .None }
+    }
+}
+
+priv fn collect_private_claims(
+    cand: blood.ingest.Candidate,
+    pkgs: Vec<blood.PkgMeta>,
+    want_names: Set<str>,
+) -> Map<PkgSymbolKey, (blood.ingest.Lineage, str)> {
+    let out: Map<PkgSymbolKey, (blood.ingest.Lineage, str)> = Map.new()
+    if want_names.len() == 0 { return out }
+    let keys = cand.index.entries.keys_view()
+    let vals = cand.index.entries.values_view()
+    for i in 0..keys.len() {
+        let .Item { scope: .Private { unit_path }, ns, name } = keys[i] else { continue }
+        let full = blood.declared_join(ns, name)
+        if !want_names.contains(full) { continue }
+        let pkg = blood.ingest.pkg_id_of_path(pkgs, unit_path)
+        out.insert(PkgSymbolKey { pkg, name: full }, (vals[i].lineage, unit_path.clone()))
+    }
+    out
+}
+
+priv fn lookup_private_claim(
+    priv_claims: Map<PkgSymbolKey, (blood.ingest.Lineage, str)>,
+    pkg: blood.PackageId,
+    symbol: str,
+) -> Option<(blood.ingest.Lineage, str)> {
+    if priv_claims.get_cloned(PkgSymbolKey { pkg, name: symbol.clone() }) is .Some(hit) {
+        return .Some(hit)
+    }
+    if blood.testing_alias(symbol) is .Some(alt) {
+        return priv_claims.get_cloned(PkgSymbolKey { pkg, name: alt })
+    }
+    .None
+}
+
+priv fn mounted_row_for_lineage(
+    lib: QueryStd,
+    lin: blood.ingest.Lineage,
+) -> Option<(Option<blood.codec.DefTag>, str, str)> {
+    let .Some(files) = lib.files else { return .None }
+    for f in files {
+        for row in f.rows {
+            if row.binding.lineage != lin { continue }
+            let tag: Option<blood.codec.DefTag> = match qv2_peek_slot_form_bytes(row.form.view_of()) {
+                .Some((b, _)) => blood.codec.def_tag_of(b)
+                .None => .None
+            }
+            return .Some((tag, row.projection.ns.clone(), row.projection.label.clone()))
+        }
+    }
+    .None
+}
+
+priv fn owner_member_collision(
+    cand: blood.ingest.Candidate,
+    owner_lin: blood.ingest.Lineage,
+    leaf: str,
+) -> Option<StubSkipReason> {
+    if cand.index.service_ops.get_view(owner_lin) is .Some(ops) && ops.contains(leaf) {
+        return .Some(.LiveServiceOp)
+    }
+    if cand.index.reserved_members.get_view(owner_lin) is .Some(res) && res.contains(leaf) {
+        return .Some(.LiveReservedMember)
+    }
+    .None
+}
+
+/// Check whether `symbol` names a live `service` op, `trait` op, or `enum` variant on a live
+/// public owner (returning the collision reason and the owner's `owner_path` for origin checks).
+priv fn check_public_owner_member_collision(
+    cand: blood.ingest.Candidate,
+    symbol: str,
+) -> Option<(StubSkipReason, Option<str>)> {
+    let .Some(owner) = symbol_owner(symbol) else { return .None }
+    let leaf = symbol[owner.len() + 1..symbol.len()]
+    if leaf == "" { return .None }
+    let .Some(sym) = cand.find_public(owner) else { return .None }
+    let .Some(reason) = owner_member_collision(cand, sym.lineage, leaf) else { return .None }
+    .Some((reason, sym.owner_path))
+}
+
+/// Check staged non-public collisions for an absent `symbol` in `pkg_id` (same-package `priv`,
+/// live `service` op, or live `trait` op / `enum` variant). Shared with `collect_retired_externals`
+/// so `.Rename` staging and `.Replace` stub planning agree on whether a stub name is free.
+priv fn check_stub_member_collision(
+    cand: blood.ingest.Candidate,
+    priv_claims: Map<PkgSymbolKey, (blood.ingest.Lineage, str)>,
+    pkg_id: blood.PackageId,
+    symbol: str,
+) -> Option<StubSkipReason> {
+    if lookup_private_claim(priv_claims, pkg_id, symbol) is .Some {
+        return .Some(.LivePrivate)
+    }
+    if check_public_owner_member_collision(cand, symbol) is .Some((reason, _)) {
+        return .Some(reason)
+    }
+    let .Some(owner) = symbol_owner(symbol) else { return .None }
+    let leaf = symbol[owner.len() + 1..symbol.len()]
+    if leaf == "" { return .None }
+    let .Some((olin, _)) = lookup_private_claim(priv_claims, pkg_id, owner) else { return .None }
+    owner_member_collision(cand, olin, leaf)
+}
+
+/// Choose `(emit_ns, emit_name)` for `sig` so companions on a live nominal owner project into the
+/// owner's home namespace (including mounted `std` types whose `type_owners` is not seeded into
+/// `NameIndex`) while free items and uppercase child namespaces keep `owner` as `namespace`.
+priv fn stub_emit_coords(
+    cand: blood.ingest.Candidate,
+    lib: QueryStd,
+    pkgs: Vec<blood.PkgMeta>,
+    pkg_id: blood.PackageId,
+    symbol: str,
+    owner: str,
+    leaf: str,
+) -> (str, str) {
+    let .Some(pub_owner) = cand.find_public(owner) else {
+        return (owner.clone(), leaf.clone())
+    }
+    if pub_owner.owner_path is .Some(opath) && opath != ""
+        && blood.ingest.pkg_id_of_path(pkgs, opath) != pkg_id
+    {
+        return (owner.clone(), leaf.clone())
+    }
+    let home: Option<(str, str)> = match mounted_row_for_lineage(lib, pub_owner.lineage) {
+        .Some((.Some(.Struct | .Enum | .Trait | .Service | .Refined), ns, label)) =>
+            if ns != "" && label != "" { .Some((ns, label)) } else { .None }
+        .Some(_) => .None
+        .None => if cand.index.type_owners.contains(pub_owner.lineage) {
+            match cand.index.owner_homes.get_cloned(pub_owner.lineage) {
+                .Some(ns) => if ns != "" && owner.starts_with("$ns.") {
+                    .Some((ns.clone(), owner[ns.len() + 1..owner.len()].clone()))
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+        } else {
+            .None
+        }
+    }
+    let .Some((home_ns, owner_label)) = home else {
+        return (owner.clone(), leaf.clone())
+    }
+    if owner_label.len() > 0 && std.text.is_ascii_upper(owner_label.byte(0)) {
+        (home_ns, "$owner_label.$leaf")
+    } else {
+        (home_ns, symbol.clone())
+    }
+}
+
+priv fn render_stub_source(
+    sig: blood.rewrite.Migration.OldSig,
+    emit_ns: str,
+    emit_name: str,
+) -> str {
+    let before = sig.trimmed[0..sig.name_from]
+    let after = sig.trimmed[sig.name_to..sig.trimmed.len()]
+    let escaped_ns = blood.print.escape_path(emit_ns)
+    let escaped_name = blood.print.escape_path(emit_name)
+    // `prepare_readonly` excludes `extra_units` from `.Check`/`.Access` roots, so callers read only
+    // the stub's signature and the placeholder `{ loop {} }` body is never type-checked.
+    let tail = match sig.kind {
+        .Fn => "\n{ loop {} }\n"
+        .Const => "\n"
+    }
+    "namespace $escaped_ns\n$before$escaped_name$after$tail"
+}
+
+priv fn alloc_stub_path(
+    pkgs: Vec<blood.PkgMeta>,
+    pkg: blood.PkgMeta,
+    mut taken: Set<str>,
+    mut next_idx: u64,
+) -> Option<str> {
+    let root = pkg.root
+    let prefix = if root == "" || root == "." {
+        ""
+    } else if root.ends_with("/") {
+        root.clone()
+    } else {
+        "$root/"
+    }
+    for _ in 0..4096u64 {
+        let cand = "${prefix}__blood_rewrite_stub_${next_idx}.blood"
+        next_idx += 1u64
+        if taken.contains(cand) || !blood.path_is_clean_rel(cand) { continue }
+        if blood.ingest.pkg_id_of_path(pkgs, cand) != pkg.id { continue }
+        let _ = taken.insert(cand.clone())
+        return .Some(cand)
+    }
+    .None
+}
+
+priv fn push_want_name(mut want: Set<str>, name: str) {
+    let _ = want.insert(name.clone())
+    if blood.testing_alias(name) is .Some(alt) { let _ = want.insert(alt) }
+}
+
+/// Extract `.Replace` rules and parse/validate their `old_sig` entries in one pass per rule.
+priv fn collect_replace_rules_and_sigs(
+    loaded: LoadedMigration,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(Vec<ReplaceRuleSpec>, Vec<(u64, blood.rewrite.Migration.OldSig)>, Set<str>), blood.diag.Rendered> {
+    let raw_rules: Vec<ReplaceRuleSpec> = []
+    for rule in loaded.migration.rules {
+        if rule is .Replace { pattern, to, origin, old_sig } {
+            raw_rules.push(ReplaceRuleSpec {
+                pattern: pattern.clone(), to: to.clone(), origin, old_sig: old_sig.clone(),
+            })
+        }
+    }
+    let parsed: Vec<(u64, blood.rewrite.Migration.OldSig)> = []
+    let want_names = Set.new<str>()
+    for ri in 0..raw_rules.len() {
+        let .Some(raw_sig) = raw_rules[ri].old_sig else { continue }
+        let sig = match validate_replace_old_sig(loaded.path, raw_rules[ri].pattern, raw_sig) {
+            .Ok(v) => v
+            .Err(msg) => return .Err(rewrite_error("invalid_migration", msg, fmt, 2))
+        }
+        push_want_name(mut want_names, sig.symbol)
+        if symbol_owner(sig.symbol) is .Some(owner) { push_want_name(mut want_names, owner) }
+        parsed.push((ri, move sig))
+    }
+    .Ok((move raw_rules, move parsed, move want_names))
+}
+
+/// Populate `plan` with miss-only `SourceUnit` stubs against an already-staged `cand` and caller-
+/// supplied `pkg_origins` (shared by `plan_replace_stubs` and the tracked-release test guard).
+priv fn plan_replace_stubs_on_stage(
+    stage_prog: blood.drive_core.PkgProgram,
+    cand: blood.ingest.Candidate,
+    lib: QueryStd,
+    pkg_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    frozen_origin: blood.rewrite.Migration.Origin,
+    migration_path: str,
+    raw_rules: [ReplaceRuleSpec],
+    move parsed: Vec<(u64, blood.rewrite.Migration.OldSig)>,
+    want_names: Set<str>,
+    fmt: blood.diag.RenderFormat,
+    mut plan: StubPlan,
+) -> Result<(), blood.diag.Rendered> {
+    let priv_claims = collect_private_claims(cand, stage_prog.pkgs, want_names)
+    let taken_paths = Set.new<str>()
+    for mf in stage_prog.files { let _ = taken_paths.insert(mf.path.clone()) }
+    for mp in lib.paths { let _ = taken_paths.insert(mp.clone()) }
+    let stub_by_key: Map<str, u64> = Map.new()
+    let next_path_idx: u64 = 0
+
+    for (ri, sig) in move parsed {
+        let want_origin = raw_rules[ri].origin
+        let canon_key = canon_symbol_key(sig.symbol)
+        // Check live public symbols and public-owner service/trait/enum members before
+        // package-prefix lookup so a package whose declared namespace differs from its package
+        // name cannot slip past the live-collision guard.
+        let live_hit: Option<(StubSkipReason, Option<str>)> = match cand.find_public(sig.symbol) {
+            .Some(pub_sym) => .Some((.LivePublic, pub_sym.owner_path))
+            .None => check_public_owner_member_collision(cand, sig.symbol)
+        }
+        if live_hit is .Some((reason, owner_path)) {
+            let live_origin = classify_symbol_origin(stage_prog.pkgs, pkg_origins, frozen_origin, owner_path)
+            let _ = plan.skip_rules.insert(ri)
+            if !(want_origin is .Some(w) && w != live_origin) {
+                plan.skips.push(StubSkip { rule: ri, symbol: sig.symbol.clone(), reason })
+            }
+            continue
+        }
+        let pkg_idx = match find_stub_owner_pkg(
+            stage_prog.pkgs.view_of(), stage_prog.names, pkg_origins, sig.symbol, want_origin,
+        ) {
+            .Found { idx } => idx
+            .Absent => {
+                // Never leave an unstubbed `old_sig` rule active to bind a live catalog entry.
+                let _ = plan.skip_rules.insert(ri)
+                plan.absent_rules.push((ri, sig.symbol.clone()))
+                continue
+            }
+            .Ambiguous => {
+                let _ = plan.skip_rules.insert(ri)
+                plan.skips.push(StubSkip { rule: ri, symbol: sig.symbol.clone(), reason: .AmbiguousOwner })
+                continue
+            }
+        }
+        let pkg = stage_prog.pkgs[pkg_idx]
+        let pkg_origin = pkg_origins.get_cloned(pkg.id) ?? .Workspace
+        let .Some(eff_origin) = match_stub_origin(want_origin, pkg_origin, plan.ws_claimed.contains(canon_key)) else {
+            // Wrong-origin package (such as a `.Git` dependency for an `origin: .Blood` rule):
+            // skip silently without injecting a stub or holding the `--to` pin.
+            let _ = plan.skip_rules.insert(ri)
+            continue
+        }
+        if check_stub_member_collision(cand, priv_claims, pkg.id, sig.symbol) is .Some(reason) {
+            let _ = plan.skip_rules.insert(ri)
+            plan.skips.push(StubSkip { rule: ri, symbol: sig.symbol.clone(), reason })
+            continue
+        }
+        if stub_by_key.get_cloned(canon_key) is .Some(si) {
+            if plan.stubs[si].trimmed != sig.trimmed || plan.stubs[si].pkg_id != pkg.id {
+                return .Err(rewrite_error(
+                    "invalid_migration",
+                    "$migration_path: conflicting `old_sig` for `${sig.symbol}`",
+                    fmt, 2,
+                ))
+            }
+            plan.stubs[si].rules.push(ri)
+            plan.rule_stubs.insert(ri, (canon_key, sig.kind))
+            if want_origin is .Some { plan.stub_origins.insert(plan.stubs[si].canon_key.clone(), eff_origin) }
+            continue
+        }
+        let .Some(owner) = symbol_owner(sig.symbol) else { continue }
+        let leaf = sig.symbol[owner.len() + 1..sig.symbol.len()].clone()
+        let pname = stage_prog.names.get_cloned(pkg.id) ?? pkg.name.clone()
+        let .Some(unit_path) = alloc_stub_path(stage_prog.pkgs, pkg, mut taken_paths, mut next_path_idx) else {
+            return .Err(rewrite_error(
+                "resolve_failed",
+                "could not allocate a synthetic stub path in package `$pname` for `${sig.symbol}`",
+                fmt, 1,
+            ))
+        }
+        let (emit_ns, emit_name) = stub_emit_coords(cand, lib, stage_prog.pkgs, pkg.id, sig.symbol, owner, leaf)
+        let text = render_stub_source(sig, emit_ns, emit_name)
+        let batch = if pkg.trust is .Std { "std" } else { pname.clone() }
+        let unit = blood.ingest.SourceUnit { path: unit_path.clone(), batch, text }
+        let idx = plan.stubs.len()
+        stub_by_key.insert(canon_key.clone(), idx)
+        plan.stub_origins.insert(canon_key.clone(), eff_origin)
+        plan.rule_stubs.insert(ri, (canon_key.clone(), sig.kind))
+        let _ = plan.stub_paths.insert(unit_path)
+        plan.stubs.push(PlannedStub {
+            symbol: sig.symbol,
+            canon_key,
+            owner,
+            leaf,
+            kind: sig.kind,
+            trimmed: sig.trimmed,
+            pkg_id: pkg.id,
+            unit,
+            rules: [ri],
+        })
+    }
+    .Ok(())
+}
+
+/// Probe the post-`.Rename`/post-`bytes-to-vec` workspace and synthesize miss-only `SourceUnit`
+/// stubs for every `.Replace` rule carrying `old_sig`. Returns an empty plan immediately without
+/// staging when no rule carries `old_sig`.
+priv fn plan_replace_stubs(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    env: RewriteCheckEnv,
+    program: blood.drive_core.PkgProgram,
+    lock: Option<blood.drive_core.PackageLock>,
+    loaded: LoadedMigration,
+    overrides: [Qv2Override],
+    digest_mode: DigestMode,
+    fmt: blood.diag.RenderFormat,
+    mut rp: RewritePlan,
+    mut prof: blood.drive_core.RunProfile,
+) -> Result<(Vec<ReplaceRuleSpec>, StubPlan), blood.diag.Rendered> needs { std.os.Libc } {
+    let (raw_rules, parsed, want_names) = match collect_replace_rules_and_sigs(loaded, fmt) {
+        .Ok(triple) => triple
+        .Err(err) => return .Err(err)
+    }
+    let plan = StubPlan { ws_claimed: collect_workspace_claimed_symbols(loaded.migration) }
+    if parsed.len() == 0 { return .Ok((move raw_rules, move plan)) }
+
+    let (stage_prog, _, cand) = match stage_rewrite_projection(
+        mut disk, root, env, program.clone(), overrides, fmt, mut rp, mut prof,
+        digest_mode, .KeepAfterIndex,
+    ) {
+        .Ok(triple) => triple
+        .Err(err) => return .Err(err)
+    }
+    if digest_mode is .Seed { plan.seeded_digests = true }
+    plan.probe_had_faults = cand.faults.len() > 0
+
+    let frozen_origin: blood.rewrite.Migration.Origin = if env.lib.paths.len() != 0 { .Std } else { .Workspace }
+    let pkg_origins = build_package_origins_from_lock(stage_prog.pkgs.view_of(), stage_prog.names, lock)
+    if plan_replace_stubs_on_stage(
+        stage_prog, cand, env.lib, pkg_origins, frozen_origin, loaded.path,
+        raw_rules.view_of(), move parsed, want_names, fmt, mut plan,
+    ) is .Err(err) {
+        return .Err(err)
+    }
+    .Ok((move raw_rules, move plan))
+}
+
+/// Detect injected companion `pub fn` stubs that could shadow a live refined `.check` or a live
+/// `Method`/`TraitHelper` dispatch candidate via `QuerySession.companion_shadow`.
+priv fn find_shadowing_stubs(
+    mut read: Qv2Read,
+    stubs: [PlannedStub],
+    stub_paths: Set<str>,
+) -> Vec<(u64, StubSkipReason)> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let has_fn = for s in stubs { if s.kind is .Fn { break true } } else { false }
+    if !has_fn { return [] }
+    let stub_names = Set.new<blood_core.DefName>()
+    for d in read.decls {
+        if stub_paths.contains(d.path) { let _ = stub_names.insert(d.name.clone()) }
+    }
+    let stub_ids = Set.new<blood_core.DefId>()
+    for e in read.entries {
+        if stub_names.contains(e.name) { let _ = stub_ids.insert(e.id) }
+    }
+    let out: Vec<(u64, StubSkipReason)> = []
+    for si in 0..stubs.len() {
+        let s = stubs[si]
+        if !(s.kind is .Fn) { continue }
+        match read.cs.companion_shadow(s.unit.batch, s.owner, s.leaf, stub_ids)? {
+            .Some(.RefinedCheck) => out.push((si, .LiveRefinedCheck))
+            .Some(.DispatchCandidate) => out.push((si, .LiveTraitImpl))
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn faulted_stub_indices(
+    stubs: [PlannedStub],
+    faulted_paths: [str],
+    mode: StubFaultDrop,
+) -> Vec<(u64, StubSkipReason)> {
+    if stubs.len() == 0 || faulted_paths.len() == 0 { return [] }
+    let faulted = Set.new<str>()
+    for p in faulted_paths { let _ = faulted.insert(p.clone()) }
+    let out: Vec<(u64, StubSkipReason)> = []
+    let saw_fault = false
+    for si in 0..stubs.len() {
+        if faulted.contains(stubs[si].unit.path) {
+            saw_fault = true
+            out.push((si, .UnresolvedSig))
+        } else if mode is .AllRemaining {
+            out.push((si, .FaultRetryLimit))
+        }
+    }
+    if !saw_fault { return [] }
+    out
+}
+
+priv fn drop_planned_stubs(mut plan: StubPlan, dropped: [(u64, StubSkipReason)]) {
+    if dropped.len() == 0 { return }
+    let drop_map: Map<u64, StubSkipReason> = Map.new()
+    for (si, reason) in dropped { drop_map.insert(si, reason) }
+    let kept: Vec<PlannedStub> = []
+    let old = std.mem.take(mut plan.stubs)
+    for si in 0..old.len() {
+        let s = old[si]
+        if drop_map.get_cloned(si) is .Some(reason) {
+            let _ = plan.stub_origins.remove(s.canon_key)
+            let _ = plan.stub_paths.remove(s.unit.path)
+            for ri in s.rules {
+                let _ = plan.rule_stubs.remove(ri)
+                let _ = plan.skip_rules.insert(ri)
+                plan.skips.push(StubSkip { rule: ri, symbol: s.symbol.clone(), reason })
+            }
+        } else {
+            kept.push(s.clone())
+        }
+    }
+    plan.stubs = move kept
+}
+
+priv fn record_stub_skips(
+    migration_path: str,
+    raw_rules: [ReplaceRuleSpec],
+    skips: [StubSkip],
+    is_release_to: bool,
+    mut rp: RewritePlan,
+) {
+    if skips.len() == 0 { return }
+    let seen = Set.new<str>()
+    if is_release_to {
+        for s in rp.replace_hold.stub_conflicts { let _ = seen.insert(s.clone()) }
+    }
+    for sk in skips {
+        let pat = if sk.rule < raw_rules.len() { raw_rules[sk.rule].pattern.clone() } else { sk.symbol.clone() }
+        rp.notes.push(RewriteNoteJson {
+            path: migration_path.clone(), line: 1, col: 1, symbol: sk.symbol.clone(),
+            message: "skipped `.Replace` `$pat`: cannot inject `old_sig` stub for `${sk.symbol}` because ${stub_skip_reason_text(sk.reason)}",
+        })
+        if is_release_to && seen.insert(sk.symbol.clone()) {
+            rp.replace_hold.stub_conflicts.push(sk.symbol.clone())
+        }
+    }
+}

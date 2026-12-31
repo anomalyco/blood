@@ -129,7 +129,10 @@ No default backend. `http`, `grpc`, `pg`, `redis`, `jwt` need `crypto.Crypto`/`t
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`; older Linux arm64 CPUs: `BLOOD_CPU=generic`). Start: `blood new app && cd app && blood test` (official deps: `Dep { name: "...", source: .Blood }`). Single-file `std` script: `blood run script.blood -- args` (add `namespace`/`unloaded` in pkg root).
+Needs **Clang 16+** (non-Windows arm64: 18+ or Apple Clang 17+; `$BLOOD_CC`; older Linux arm64
+CPUs: `BLOOD_CPU=generic`). Start: `blood new app && cd app && blood test` (official deps:
+`Dep { name: "...", source: .Blood }`). Single-file `std` script: `blood run script.blood -- args`
+(add `namespace`/`unloaded` in pkg root).
 
 ## Ownership
 
