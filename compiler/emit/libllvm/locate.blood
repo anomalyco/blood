@@ -1,5 +1,5 @@
 /// Host libLLVM file discovery: Windows/POSIX path normalization, verbatim-path stripping,
-/// file-identity keys, PE COFF machine verification, and ordered search yielding `LibllvmLocated`.
+/// file-identity keys, PE/Mach-O arch checks, and ordered search yielding `LibllvmLocated`.
 namespace blood.emit;
 
 priv const LIBLLVM_LINUX_PATHS: Vec<str> = [
@@ -292,20 +292,135 @@ priv fn libllvm_pe_machine_from_bytes(bytes: [u8]) -> Option<u16> {
     binfmt.u16_le(bytes, pe_off + 4u64)
 }
 
+priv const LIBLLVM_HEAD_BYTES: u64 = 4096
+
+/// Reads up to `limit` bytes from `fd` at offset `at`, or `.None` when zero bytes are read (EOF or
+/// an error before the first byte). Partial bytes read before an error are returned for callers to
+/// bounds-check.
+priv fn libllvm_read_at(
+    fd: std.os.Fd,
+    at: u64,
+    limit: u64,
+) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let buf = Vec.with_capacity<u8>(limit)
+    let _ = buf.read_at(fd.raw, at, limit) catch { std.os.Errno => 0 }
+    if buf.is_empty() { .None } else { .Some(buf) }
+}
+
 /// Reads the PE COFF `Machine` field from the head of `path` on disk, or `None` if unreadable or
 /// not a valid PE image.
 priv fn libllvm_pe_machine(path: str) -> Option<u16> needs { std.os.Libc } {
-    if path == "" { return Option.None }
-    let fd: std.os.Fd = try { std.os.open(path, std.os.O_RDONLY, 0)? } catch { std.os.Errno { .. } => return Option.None }
+    if path == "" { return .None }
+    let fd = std.os.open(path, std.os.O_RDONLY, 0) catch { std.os.Errno => return .None }
     defer { std.os.close_quiet(move fd) }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    let got: u64 = 0u64
-    while got < 4096u64 {
-        let n: u64 = try { buf.read_from_fd(fd, 4096u64 - got)? } catch { std.os.Errno { .. } => break }
-        if n == 0u64 { break }
-        got = got + n
+    let head = libllvm_read_at(fd, 0, LIBLLVM_HEAD_BYTES)?
+    libllvm_pe_machine_from_bytes(head.view_of())
+}
+
+/// Maps a probed host CPU architecture to the Mach-O `cputype` required by `dlopen`.
+priv fn libllvm_mac_expected_cputype(arch: Option<std.os.CpuArch>) -> Option<u32> {
+    match arch {
+        .Some(.X86_64) => .Some(binfmt.CPU_TYPE_X86_64),
+        .Some(.Aarch64) => .Some(binfmt.CPU_TYPE_ARM64),
+        .None => .None,
     }
-    libllvm_pe_machine_from_bytes(buf.view_of())
+}
+
+/// Whether `head` starts with a thin 64-bit little-endian `MH_DYLIB` header for `expected`.
+priv fn libllvm_macho_thin_matches(head: [u8], expected: u32) -> bool {
+    if head.len() < binfmt.MACH_HEADER_LEN { return false }
+    let magic = binfmt.u32_le(head, 0) ?? return false
+    let cputype = binfmt.u32_le(head, 4) ?? return false
+    let filetype = binfmt.u32_le(head, binfmt.MH_FILETYPE_OFF) ?? return false
+    magic == binfmt.MH_MAGIC_64 && cputype == expected && filetype == binfmt.MH_DYLIB
+}
+
+/// Returns the file offset of the thin 64-bit Mach-O header matching `expected` in a
+/// `file_size`-byte file starting with `head`, or `.None` when rejected. For universal containers,
+/// the full slice table must fit in `head` and every slice must lie in `[table_end, file_size]`;
+/// callers must still validate the 32-byte header at any returned non-zero offset.
+priv fn libllvm_macho_slice_offset(head: [u8], file_size: u64, expected: u32) -> Option<u64> {
+    match binfmt.mach_magic(head) {
+        .Thin64 => {
+            if file_size >= binfmt.MACH_HEADER_LEN && libllvm_macho_thin_matches(head, expected) {
+                .Some(0)
+            } else {
+                .None
+            }
+        },
+        .Universal => {
+            let header = binfmt.fat_header(head)?
+            let stride: u64 = if header.wide { 32u64 } else { 20u64 }
+            let slots = header.slots.to_u64()
+            if slots == 0 || slots > (head.len() - 8) / stride { return .None }
+            let table_end = 8 + slots * stride
+            if table_end > file_size { return .None }
+            let slices = binfmt.fat_slices(head)
+            if slices.len() != slots { return .None }
+            let found: Option<u64> = .None
+            for s in slices {
+                if s.offset < table_end || s.offset > file_size || s.size > file_size - s.offset {
+                    return .None
+                }
+                if found is .None && s.cputype == expected && s.size >= binfmt.MACH_HEADER_LEN {
+                    found = .Some(s.offset)
+                }
+            }
+            found
+        },
+        .Other => .None,
+    }
+}
+
+/// Whether `loc` is a thin 64-bit `MH_DYLIB` for `expected`, or a universal container whose first
+/// matching slice begins with a thin 64-bit `MH_DYLIB` header for `expected`.
+priv fn libllvm_macho_file_matches(
+    loc: LibllvmLocated,
+    expected: u32,
+) -> bool needs { std.os.Libc } {
+    let fd = std.os.open(loc.path, std.os.O_RDONLY, 0) catch { std.os.Errno => return false }
+    defer { std.os.close_quiet(move fd) }
+    let .Some(head) = libllvm_read_at(fd, 0, LIBLLVM_HEAD_BYTES) else { return false }
+    let .Some(off) = libllvm_macho_slice_offset(head.view_of(), loc.size, expected) else {
+        return false
+    }
+    if off == 0 { return true }
+    if binfmt.span(head.view_of(), off, binfmt.MACH_HEADER_LEN) is .Some(inline_head) {
+        return libllvm_macho_thin_matches(inline_head, expected)
+    }
+    let .Some(slice_head) = libllvm_read_at(fd, off, binfmt.MACH_HEADER_LEN) else { return false }
+    libllvm_macho_thin_matches(slice_head.view_of(), expected)
+}
+
+/// Probes explicit `BLOOD_LIBLLVM` and `BLOOD_LLVM_DLL` overrides without architecture filtering.
+priv fn libllvm_probe_overrides(
+    libllvm_override: str,
+    blood_llvm_dll: str,
+) -> Option<LibllvmLocated> needs { std.os.Libc } {
+    let env_b2 = libllvm_resolve_override(libllvm_override)
+    if env_b2 != "" && libllvm_probe_file(env_b2) is .Some(loc) { return .Some(loc) }
+    let env_dll = libllvm_resolve_override(blood_llvm_dll)
+    if env_dll != "" && libllvm_probe_file(env_dll) is .Some(loc) { return .Some(loc) }
+    .None
+}
+
+/// Searches explicit overrides (unfiltered), then auto-discovered macOS `paths` matching
+/// `expected_cputype`. Returns `.None` for auto-discovery when the host CPU is unknown.
+priv fn libllvm_mac_search_in(
+    libllvm_override: str,
+    blood_llvm_dll: str,
+    paths: [str],
+    expected_cputype: Option<u32>,
+) -> Option<LibllvmLocated> needs { std.os.Libc } {
+    if libllvm_probe_overrides(libllvm_override, blood_llvm_dll) is .Some(loc) {
+        return .Some(loc)
+    }
+    let .Some(cputype) = expected_cputype else { return .None }
+    for p in paths {
+        let .Some(loc) = libllvm_probe_file(p) else { continue }
+        if libllvm_macho_file_matches(loc, cputype) { return .Some(loc) }
+    }
+    .None
 }
 
 /// Expected PE COFF `Machine` for an in-process `LLVM-C.dll` load: prefers the running
@@ -465,21 +580,24 @@ priv fn libllvm_locate_win_with(mut searched: Option<Vec<str>>) -> Option<Libllv
 }
 
 /// The libLLVM `libllvm_load` opens (`$BLOOD_LIBLLVM` / `$BLOOD_LLVM_DLL`, then the OS's paths),
-/// found without loading it. On Windows, validates auto-discovered candidates' PE COFF
-/// `Machine` (`0x8664` vs `0xAA64`) against the running process so wrong-arch DLLs are skipped
-/// instead of failing `LoadLibraryExW` with `ERROR_BAD_EXE_FORMAT`. Returns `None` gracefully when
-/// absent so callers fall back to `clang`.
+/// found without loading it. On Windows and macOS, validates auto-discovered candidates' PE COFF
+/// `Machine` or Mach-O `cputype` against the host architecture so wrong-arch libraries are skipped
+/// (explicit overrides remain unfiltered). Returns `None` gracefully when absent so callers fall
+/// back to `clang`.
 pub fn libllvm_locate() -> Option<LibllvmLocated> needs { std.os.Libc } {
     if std.os.target() == std.os.Os.Windows {
         let none: Option<Vec<str>> = Option.None
         return libllvm_locate_win_with(mut none)
     }
-    let env_b2 = libllvm_resolve_override(blood.drive_core.env_text("BLOOD_LIBLLVM"))
-    if env_b2 != "" && libllvm_probe_file(env_b2) is Option.Some(loc) { return Option.Some(loc) }
-    let env_dll = libllvm_resolve_override(blood.drive_core.env_text("BLOOD_LLVM_DLL"))
-    if env_dll != "" && libllvm_probe_file(env_dll) is Option.Some(loc) { return Option.Some(loc) }
-    for p in if std.os.linux() { LIBLLVM_LINUX_PATHS } else { LIBLLVM_MAC_PATHS } {
-        if libllvm_probe_file(p) is Option.Some(loc) { return Option.Some(loc) }
+    let env_lib = blood.drive_core.env_text("BLOOD_LIBLLVM")
+    let env_dll = blood.drive_core.env_text("BLOOD_LLVM_DLL")
+    if !std.os.linux() {
+        let expected = libllvm_mac_expected_cputype(std.os.host_arch_raw())
+        return libllvm_mac_search_in(env_lib, env_dll, LIBLLVM_MAC_PATHS.view_of(), expected)
     }
-    Option.None
+    if libllvm_probe_overrides(env_lib, env_dll) is .Some(loc) { return .Some(loc) }
+    for p in LIBLLVM_LINUX_PATHS {
+        if libllvm_probe_file(p) is .Some(loc) { return .Some(loc) }
+    }
+    .None
 }
