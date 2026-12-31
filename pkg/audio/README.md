@@ -27,6 +27,10 @@ The gain curve is authored in dB; a single key gives a constant lift. Move it af
 silence in the source for tails. Echo repeats stay on their own channel; the studio
 `PingPongDelay` uses cross-feedback and a fixed 48 kHz clock. Filter cutoffs clamp
 to 12 Hz–42% of the DSP rate (8–768 kHz). Allow headroom for boosts and feedback.
+These passes preserve ordinary levels above unity. Gain and echo replace nonfinite
+results with zero, including overflow in the feedback path. To protect recursive
+filter state, filters treat nonfinite input as silence and bound input to ±1e18.
+Bypassed passes leave samples untouched.
 
 Master once after the effects. For limiting alone, `audio.apply_true_peak_limiter`
 takes separate input and preallocated output (at least as many samples), sample
