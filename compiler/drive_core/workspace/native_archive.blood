@@ -20,9 +20,17 @@ pub enum NativeArchiveFetch {
     Offline
 }
 
+/// Hard upper bound on a decompressed `.tar.zst` payload (4x `TC_ARCHIVE_MAX_BYTES`).
+priv const NATIVE_ARCHIVE_MAX_UNPACKED_BYTES: u64 = 2u64 * 1024u64 * 1024u64 * 1024u64
+/// Largest accepted Zstandard window for `.tar.zst` native archives (128 MiB).
+priv const NATIVE_ARCHIVE_ZSTD_MAX_WINDOW: u64 = 128u64 * 1024u64 * 1024u64
+/// Per-step output cap passed to [[std.compress.zstd.Decoder.push_bounded]] (1 MiB).
+priv const NATIVE_ARCHIVE_ZSTD_STEP_BYTES: u64 = 1024u64 * 1024u64
+
 @derive(Copy, Eq)
 priv enum NativeArchiveFormat {
     TarGz
+    TarZst
     Zip
 }
 
@@ -45,12 +53,13 @@ pub fn native_archive_sha256_ok(s: str) -> bool {
 
 priv fn native_archive_format(url: str) -> Option<NativeArchiveFormat> {
     if url.ends_with(".tar.gz") { return .Some(.TarGz) }
+    if url.ends_with(".tar.zst") { return .Some(.TarZst) }
     if url.ends_with(".zip") { return .Some(.Zip) }
     .None
 }
 
 /// Whether `url` is an `https://` archive URL with a non-empty authority (no userinfo), no
-/// whitespace/control/backslash bytes, no query/fragment, and a `.tar.gz` or `.zip` suffix.
+/// whitespace/control/backslash bytes, no query/fragment, and a `.tar.gz`, `.tar.zst`, or `.zip` suffix.
 pub fn native_archive_url_ok(url: str) -> bool {
     if !url.starts_with("https://") || url.len() <= 8u64 { return false }
     if native_archive_format(url) is .None { return false }
@@ -211,6 +220,96 @@ priv fn native_archive_extract_zip(
     .Ok(())
 }
 
+priv fn native_archive_write_all(dst_fd: std.os.BorrowedFd, bytes: [u8], dest_path: str) -> Result<(), str> needs { std.os.Libc } {
+    if bytes.len == 0u64 { return .Ok(()) }
+    try {
+        std.os.write_raw_all(dst_fd.raw_fd(), bytes)?
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => {
+            let err = std.sys.io_of(code, dest_path)
+            .Err("failed to write decompressed native archive '$dest_path': ${err.kind}")
+        }
+    }
+}
+
+priv fn native_archive_decompress_zstd_chunks(
+    src_fd: std.os.BorrowedFd,
+    dst_fd: std.os.BorrowedFd,
+    src_path: str,
+    dest_path: str,
+    label: str,
+) -> Result<(), str> needs { std.os.Libc } {
+    let opts = std.compress.zstd.DecodeOptions.strict_window(
+        NATIVE_ARCHIVE_MAX_UNPACKED_BYTES,
+        NATIVE_ARCHIVE_ZSTD_MAX_WINDOW,
+    )
+    let dec = std.compress.zstd.Decoder.with_options(opts)
+    let buf: Vec<u8> = Vec.filled(TC_ARCHIVE_CHUNK_BYTES, 0u8)
+    let out: Vec<u8> = []
+    loop {
+        let n: u64 = {
+            let chunk = buf.slice_mut(0u64, TC_ARCHIVE_CHUNK_BYTES)
+            try {
+                src_fd.read(mut chunk)?
+            } catch {
+                std.os.Errno { code } => {
+                    let err = std.sys.io_of(code, src_path)
+                    return .Err("failed to read native archive '$label': ${err.kind}")
+                }
+            }
+        }
+        if n == 0u64 { break }
+        let at: u64 = 0u64
+        loop {
+            out.clear()
+            let rem = buf.view_of()[at..n]
+            let (consumed, produced) = match try dec.push_bounded(rem, NATIVE_ARCHIVE_ZSTD_STEP_BYTES, mut out) {
+                .Ok(step) => step
+                .Err(e) => return .Err("failed to decompress native archive '$label': $e")
+            }
+            at += consumed
+            native_archive_write_all(dst_fd, out.view_of(), dest_path)?
+            if at == n && produced == 0u64 { break }
+        }
+    }
+    out.clear()
+    if (try dec.finish(mut out)) is .Err(e) {
+        return .Err("failed to decompress native archive '$label': $e")
+    }
+    native_archive_write_all(dst_fd, out.view_of(), dest_path)
+}
+
+/// Stream-decompress a verified `.tar.zst` file into `dest_path` using `std.compress.zstd.Decoder`
+/// so extraction needs no external `zstd` binary on any host and bounds both window memory and
+/// total decompressed size.
+priv fn native_archive_decompress_zstd(src_path: str, dest_path: str, label: str) -> Result<(), str> needs { std.os.Libc } {
+    let src_fd = match tc_open_regular_nofollow_bounded(src_path, TC_ARCHIVE_MAX_BYTES) {
+        .Ok(fd) => fd
+        .Err(err) => return .Err(match err {
+            .Errno { code } => "failed to open native archive '$label': ${std.sys.io_of(code, src_path).kind}"
+            .TooLarge => "native archive '$label' exceeds maximum allowed size ($TC_ARCHIVE_MAX_BYTES bytes)"
+            .InvalidUtf8 => "failed to open native archive '$label': invalid UTF-8"
+        })
+    }
+    defer std.os.close_quiet(move src_fd)
+    let dst_fd: std.os.Fd = try {
+        std.os.open(dest_path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow(), 384u32)?
+    } catch {
+        std.os.Errno { code } => {
+            let err = std.sys.io_of(code, dest_path)
+            return .Err("failed to create decompressed native archive '$dest_path': ${err.kind}")
+        }
+    }
+    let keep = false
+    defer { if !keep { std.os.unlink_quiet(dest_path) } }
+    let res = native_archive_decompress_zstd_chunks(src_fd.borrow(), dst_fd.borrow(), src_path, dest_path, label)
+    std.os.close_quiet(move dst_fd)
+    res?
+    keep = true
+    .Ok(())
+}
+
 /// Defense-in-depth post-extract walk ensuring every entry in `root` is a regular file or directory
 /// (never a symlink, FIFO, socket, or device node).
 priv fn native_archive_check_tree(root: str, label: str) -> Result<(), str> needs { std.os.Libc } {
@@ -284,7 +383,7 @@ priv fn native_archive_install_locked(req: NativeArchiveInstall) -> Result<str, 
     defer tc_rm_tree_best_effort(verify_dir)
     tc_require_real_dir(verify_dir, "native archive verification directory")?
 
-    let ext = match req.fmt { .TarGz => "archive.tar.gz", .Zip => "archive.zip" }
+    let ext = match req.fmt { .TarGz => "archive.tar.gz", .TarZst => "archive.tar.zst", .Zip => "archive.zip" }
     let verified = join_root_rel(verify_dir, ext)
     tc_stage_verified_archive(req.archive_path, verified, sha256, TC_ARCHIVE_MAX_BYTES)?
 
@@ -308,6 +407,13 @@ priv fn native_archive_install_locked(req: NativeArchiveInstall) -> Result<str, 
             let tar_arg = if !staged_tar.starts_with("/") && is_posix { "./$staged_tar" } else { staged_tar }
             native_archive_extract_with_tar(TarExtract { prog: "tar", archive: tar_arg, gzip: !unpacked, dest: stage.clone(), label: label.clone() })?
         }
+        .TarZst => {
+            let plain_tar = join_root_rel(verify_dir, "archive.tar")
+            native_archive_decompress_zstd(verified, plain_tar, label)?
+            std.os.unlink_quiet(verified)
+            let tar_arg = if !plain_tar.starts_with("/") && is_posix { "./$plain_tar" } else { plain_tar }
+            native_archive_extract_with_tar(TarExtract { prog: "tar", archive: tar_arg, gzip: false, dest: stage.clone(), label: label.clone() })?
+        }
         .Zip => {
             let zip_arg = if !verified.starts_with("/") && is_posix { "./$verified" } else { verified.clone() }
             native_archive_extract_zip(zip_arg, stage, label)?
@@ -315,6 +421,9 @@ priv fn native_archive_install_locked(req: NativeArchiveInstall) -> Result<str, 
     }
 
     native_archive_check_tree(stage, label)?
+    // Sealed store archives (e.g. Thorn) pack directories as 0555 and files as 0444; make the
+    // verified symlink-free tree owner-writable so the receipt can be written and pruned later.
+    tc_chmod_u_rwx(stage)
     let payload = native_archive_payload_root(stage, label)?
 
     let receipt = join_root_rel(payload, TC_ARCHIVE_SHA_FILE)
@@ -378,7 +487,7 @@ pub fn native_archive_ensure(
         return .Err("invalid native archive SHA-256 digest '${spec.sha256}'")
     }
     if !native_archive_url_ok(spec.url) {
-        return .Err("invalid native archive URL '${spec.url}' (expected https:// ending in .tar.gz or .zip)")
+        return .Err("invalid native archive URL '${spec.url}' (expected https:// ending in .tar.gz, .tar.zst, or .zip)")
     }
     let .Some(fmt) = native_archive_format(spec.url) else {
         return .Err("unsupported native archive format for '${spec.url}'")
@@ -405,7 +514,7 @@ pub fn native_archive_ensure(
     }
     defer tc_rm_tree_best_effort(dl_dir)
     tc_require_real_dir(dl_dir, "native archive download directory")?
-    let dl_name = match fmt { .TarGz => "download.tar.gz", .Zip => "download.zip" }
+    let dl_name = match fmt { .TarGz => "download.tar.gz", .TarZst => "download.tar.zst", .Zip => "download.zip" }
     let dl_path = join_root_rel(dl_dir, dl_name)
     native_archive_download(spec.url, dl_path, TC_ARCHIVE_MAX_BYTES)?
     native_archive_install_locked(NativeArchiveInstall { native_dir, slot, archive_path: dl_path, sha256: spec.sha256.clone(), fmt, label: spec.url.clone() })
