@@ -3,7 +3,7 @@
 // (also imported by `tools/ui-preview/replay.js`).
 import assert from 'node:assert/strict'
 import {
-  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY,
+  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, SURFACE_VISIBLE, SURFACE_OVERLAY,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
   QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
   RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
@@ -3600,6 +3600,120 @@ await withGpuTextureUsage(async () => {
         stop()
       })
     }
+
+    // FLAG_UNCHANGED skips redundant paints while preserving interleaved toggle repaints,
+    // repaints on mount/DPR-only resize/pointerFocus flip/error recovery, and coalesces wheel move+scroll.
+    {
+      let backClears = 0, ctxIdx = 0, throwPaint = false
+      const getContext = () => {
+        const { ctx } = makeFakeCtx()
+        const isBack = ctxIdx++ === 0
+        const origClear = ctx.clearRect
+        ctx.clearRect = (...args) => {
+          if (isBack) backClears++
+          return origClear(...args)
+        }
+        const origSet = ctx.setTransform
+        ctx.setTransform = (...args) => {
+          if (throwPaint) throw new Error('paint boom')
+          return origSet(...args)
+        }
+        return ctx
+      }
+      await withHostEnv({ getContext }, async ({ fake, doc, surface }) => {
+        installHostFrame(fake)
+        let scrollY = 0
+        let nextFlags = null
+        const prevStep = fake.exports.step_surface
+        fake.exports.step_surface = (h, nowNs, kind, mods, a, b, headerPtr) => {
+          if (Array.isArray(nextFlags) && nextFlags.length) fake.headerState.flags = nextFlags.shift()
+          if (kind === EV.scroll && !(fake.headerState.flags & FLAG_UNCHANGED)) scrollY += 10
+          return prevStep(h, nowNs, kind, mods, a, b, headerPtr)
+        }
+        const prevQuads = fake.exports.read_surface_quads
+        fake.exports.read_surface_quads = (h, ptr, cap) => {
+          const n = prevQuads(h, ptr, cap)
+          if (n > 0) new DataView(fake.memory.buffer, ptr, STRIDE.quad).setFloat32(QUAD.rect + 4, -scrollY, true)
+          return n
+        }
+        // Initial mount paints even when FLAG_UNCHANGED is set.
+        fake.headerState.flags = FLAG_UNCHANGED
+        const stop = await start()
+        assert.ok(backClears >= 1)
+        const perPaint = backClears
+        const move = () => emitEvent(surface, 'pointermove', { isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface })
+        const wheel = () => {
+          const e = { deltaMode: 0, deltaX: 0, deltaY: 10, ctrlKey: false, metaKey: false, clientX: 30, clientY: 40, prevented: false, preventDefault() { this.prevented = true } }
+          emitEvent(surface, 'wheel', e)
+          return e.prevented
+        }
+
+        // Idle pointermove skips paint and keeps lastInterleaved intact for toggle repaints.
+        backClears = 0
+        move()
+        assert.equal(backClears, 0)
+        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: false } })
+        assert.equal(backClears, perPaint)
+        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: true } })
+
+        // Dirty pointermove paints once.
+        backClears = 0
+        nextFlags = [0]
+        move()
+        assert.equal(backClears, perPaint)
+
+        // Wheel: unchanged move + unchanged scroll -> 0 paints, not prevented.
+        backClears = 0
+        nextFlags = [FLAG_UNCHANGED, FLAG_UNCHANGED]
+        assert.equal(wheel(), false)
+        assert.equal(backClears, 0)
+
+        // Wheel: dirty move + unchanged scroll -> 1 paint (flushes move), not prevented.
+        backClears = 0
+        nextFlags = [0, FLAG_UNCHANGED]
+        assert.equal(wheel(), false)
+        assert.equal(backClears, perPaint)
+
+        // Wheel: dirty move + dirty scroll -> 1 paint (coalesced from 2), prevented.
+        backClears = 0
+        nextFlags = [0, 0]
+        assert.equal(wheel(), true)
+        assert.equal(backClears, perPaint)
+
+        // DPR-only resize clears canvas backing store, so FLAG_UNCHANGED still repaints.
+        const origDpr = globalThis.devicePixelRatio
+        try {
+          backClears = 0
+          fake.headerState.flags = FLAG_UNCHANGED
+          globalThis.devicePixelRatio = 2
+          globalThis.window.emit('resize')
+          assert.equal(backClears, perPaint)
+        } finally {
+          if (origDpr === undefined) delete globalThis.devicePixelRatio
+          else globalThis.devicePixelRatio = origDpr
+        }
+
+        // pointerFocus flip repaints even on FLAG_UNCHANGED (focus-ring quad suppression).
+        backClears = 0
+        fake.headerState.flags = FLAG_UNCHANGED
+        emitEvent(surface, 'pointerdown', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        assert.equal(backClears, perPaint)
+        backClears = 0
+        emitEvent(surface, 'pointerup', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        assert.equal(backClears, 0)
+        globalThis.window.emit('keydown', { key: 'a', target: surface, defaultPrevented: false, preventDefault() {} })
+        assert.equal(backClears, perPaint)
+
+        // Paint failure marks needsPaint so the next FLAG_UNCHANGED step repaints.
+        throwPaint = true
+        emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: false } })
+        throwPaint = false
+        backClears = 0
+        move()
+        assert.equal(backClears, perPaint)
+        stop()
+      })
+    }
   }
 
   // Device loss routes through failRuntime(err, true): active rAF/timer is cancelled, lastFrame is
@@ -5939,11 +6053,15 @@ await withGpuTextureUsage(async () => {
     const win = await openWindow(new Uint8Array(0), 100, 100, true)
     const f1 = win.step(1)
     assert.equal(f1.modal, true)
+    assert.equal(f1.unchanged, false)
     assert.equal(f1.controls[0].posInSet, 2)
     assert.equal(f1.controls[0].setSize, 5)
-    fake.headerState.flags = FLAG_QUIT | FLAG_MODAL
+    fake.headerState.flags = FLAG_MODAL | FLAG_UNCHANGED
+    assert.equal(win.step(1.5).unchanged, true)
+    fake.headerState.flags = FLAG_QUIT | FLAG_MODAL | FLAG_UNCHANGED
     const f2 = win.step(2)
     assert.equal(f2.modal, false)
+    assert.equal(f2.unchanged, false)
     win.close()
   })
 }
