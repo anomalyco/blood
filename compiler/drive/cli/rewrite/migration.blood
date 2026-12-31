@@ -81,10 +81,22 @@ priv fn read_migration_file(path: str, max_bytes: u64) -> Result<LoadedMigration
 /// Decode UTF-8, parse `Migration { ... }`, and validate optional `to` and `from_before` fields
 /// as SemVer 2.0 via `blood.drive_core.lock_semver`.
 priv fn parse_migration_bytes(path: str, bytes: [u8]) -> Result<blood.rewrite.Migration, MigrationReadError> {
+    match parse_migration_doc_bytes(path, bytes) {
+        .Ok((doc, _)) => .Ok(doc.migration)
+        .Err(err) => .Err(err)
+    }
+}
+
+/// Like `parse_migration_bytes`, also returning `Migration.Doc.bridge_explicit` and the decoded
+/// UTF-8 source text for fragment merging and folding.
+priv fn parse_migration_doc_bytes(
+    path: str,
+    bytes: [u8],
+) -> Result<(blood.rewrite.Migration.Doc, str), MigrationReadError> {
     let text = try { std.bytes.to_str(bytes)? } catch {
         std.Malformed { .. } => return .Err(.ReadFailed("migration `$path` is not valid UTF-8"))
     }
-    let migration = try { blood.rewrite.Migration.parse(text)? } catch {
+    let doc = try { blood.rewrite.Migration.parse_doc(text)? } catch {
         blood.rewrite.Error { message, at, .. } => {
             let loc = match at {
                 .Some(off) => { let lc = blood.drive_core.byte_to_line_col(text, off); "$path:${lc.line}:${lc.col}" }
@@ -93,12 +105,12 @@ priv fn parse_migration_bytes(path: str, bytes: [u8]) -> Result<blood.rewrite.Mi
             return .Err(.Invalid("$loc: $message"))
         }
     }
-    if migration.to is .Some(to_ver) {
+    if doc.migration.to is .Some(to_ver) {
         if (try blood.drive_core.lock_semver(to_ver)) is .Err {
             return .Err(.Invalid("$path: field `to` (`$to_ver`) is not a valid SemVer version (no leading 'v')"))
         }
     }
-    for rule in migration.rules {
+    for rule in doc.migration.rules {
         match rule {
             .Pass { from_before: .Some(fb), .. } => {
                 if (try blood.drive_core.lock_semver(fb)) is .Err {
@@ -113,7 +125,7 @@ priv fn parse_migration_bytes(path: str, bytes: [u8]) -> Result<blood.rewrite.Mi
             .Rename | .Note | .Pass => ()
         }
     }
-    .Ok(migration)
+    .Ok((doc, text))
 }
 
 /// Whether `build_rewrite_plan` probes the post-`.Rename` snapshot for remaining retired external
@@ -140,6 +152,9 @@ priv struct RetiredExternals {
     priv local_names: Vec<str> = []
     priv origins: std.BTreeMap<str, blood.rewrite.Migration.Origin> = std.BTreeMap.new()
     priv skip_rename_idx: std.BTreeSet<u64> = std.BTreeSet.new()
+    /// Canonical keys in `ext_names` naming a live operation on a public service; kept overlaid
+    /// for direct `Service.op(...)` calls while `OpenDotGate` drops receiver-dot notes.
+    priv live_service_ops: std.BTreeSet<str> = std.BTreeSet.new()
 }
 
 @derive(Copy, Eq)
@@ -307,11 +322,24 @@ priv fn record_retired_symbol(
     }
 }
 
+/// Whether `symbol` (`Owner.op`) names a live operation on a public service in `probe` (including
+/// `extern` and `shareable` services, and services restored from a mounted `std-store`). Service
+/// ops live in `NameIndex.service_ops` rather than `BindKey.Item`, so `find_public` misses them.
+priv fn is_live_service_op(probe: blood.ingest.Candidate, symbol: str) -> bool {
+    let .Some(owner) = symbol_owner(symbol) else { return false }
+    let leaf = symbol[owner.len() + 1..symbol.len()]
+    if leaf == "" { return false }
+    let .Some(sym) = probe.find_public(owner) else { return false }
+    probe.index.service_ops.get_view(sym.lineage) is .Some(ops) && ops.contains(leaf)
+}
+
 /// Identify absent `.Rename` sources and `.Note` symbols that can be safely overlaid in memory
 /// when `blood rewrite --to` runs on the newer compiler (whose `std-store`, updated locked
 /// `.Blood` dependencies, or synced local workspace copies of `.Blood` packages already removed
 /// them). Live `pub` symbols, `origin: .Workspace` rules, and ambiguous multi-origin names are
-/// omitted. Third-party `.Git` packages are omitted from `origin: .Blood` rules and from
+/// omitted. Live `pub` service-op keys stay in `ext_names` so direct `Service.op(...)` calls bind,
+/// and are recorded in `live_service_ops` so `OpenDotGate` drops receiver-dot matches.
+/// Third-party `.Git` packages are omitted from `origin: .Blood` rules and from
 /// `origin: .Git` or untagged non-`std.` `.Note` overlays, while untagged (`origin: .None`) and
 /// `origin: .Git` `.Rename` rules targeting a live external `.Git` destination are still recorded
 /// in `ext_names` (and `origin: .Std` `.Rename` rules targeting a live external destination
@@ -442,11 +470,17 @@ priv fn collect_retired_externals(
     }
     let ext_names: Vec<str> = []
     let local_names: Vec<str> = []
+    let live_service_ops: std.BTreeSet<str> = std.BTreeSet.new()
     let sp_entries = spellings.entries_cloned()
     for (k, s) in move sp_entries {
-        if local_keys.contains(k) { local_names.push(s) } else { ext_names.push(s) }
+        if local_keys.contains(k) {
+            local_names.push(s)
+        } else {
+            if is_live_service_op(probe, s) { let _ = live_service_ops.insert(k) }
+            ext_names.push(s)
+        }
     }
-    RetiredExternals { ext_names, local_names, origins, skip_rename_idx }
+    RetiredExternals { ext_names, local_names, origins, skip_rename_idx, live_service_ops }
 }
 
 priv fn local_file_id(root: str, rel: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
@@ -594,6 +628,9 @@ priv enum OpenDotOwner {
     DestPkg { idx: u64 }
     /// Absent-source overlay with no known destination package.
     Absent
+    /// Live public service operation overlaid for direct `Service.op(...)` calls; never matches a
+    /// value-receiver dot call, even in standalone files or unnamed packages.
+    ServiceOp
 }
 
 /// On-demand per-package reachability filter for untyped receiver-dot-call notes. Builds the
@@ -666,7 +703,12 @@ priv fn build_open_dot_gate(
         if symbol_owners.get_cloned(sym_name) is .Some(prev) && !(prev is .Absent && rule is .Rename) {
             continue
         }
-        let owner: Option<OpenDotOwner> = match retired.origins.get_cloned(canon_symbol_key(sym_name)) {
+        let key = canon_symbol_key(sym_name)
+        if retired.live_service_ops.contains(key) {
+            symbol_owners.insert(sym_name.clone(), .ServiceOp)
+            continue
+        }
+        let owner: Option<OpenDotOwner> = match retired.origins.get_cloned(key) {
             .Some(.Std) => .Some(.Std)
             .Some(ro) => match symbol_pkg_id(pkgs.view_of(), pkg_names, sym_name) {
                 .Some(id) => match pkg_by_id.get_cloned(id) {
@@ -681,7 +723,7 @@ priv fn build_open_dot_gate(
                     .Rename { to, .. } => match resolve_live_dot_owner(pkgs, pkg_by_id, names.view_of(), origins, frozen_origin, find_owner_path(to)) {
                         .Some(.Std) => .Some(.Std)
                         .Some(.Pkg { idx, .. }) => .Some(.DestPkg { idx })
-                        .Some(.DestPkg | .Absent) | .None => .Some(.Absent)
+                        .Some(.DestPkg | .Absent | .ServiceOp) | .None => .Some(.Absent)
                     }
                     .Note | .Replace | .Pass => .Some(.Absent)
                 }
@@ -765,9 +807,11 @@ priv fn open_dot_gate_allows(
     mut gate: OpenDotGate, pkgs: [blood.PkgMeta], caller_idx: Option<u64>,
     scope: blood.query.FormBatch, symbol: str,
 ) -> bool {
+    let owner_opt = gate.symbol_owners.get_cloned(symbol)
+    if owner_opt is .Some(.ServiceOp) { return false }
     let .Some(ci) = caller_idx else { return true }
     if pkgs[ci].trust is .Std && gate.self_rule is .SkipAll { return false }
-    let .Some(owner) = gate.symbol_owners.get_cloned(symbol) else { return true }
+    let .Some(owner) = owner_opt else { return true }
     if pkgs[ci].trust is .Std { return owner is .Std }
     if gate.names[ci] == "" { return true }
     match owner {
@@ -777,7 +821,7 @@ priv fn open_dot_gate_allows(
             open_dot_gate_reaches(mut gate, pkgs, ci, scope, idx)
         }
         .DestPkg { idx } => idx == ci || open_dot_gate_reaches(mut gate, pkgs, ci, scope, idx)
-        .Absent => false
+        .Absent | .ServiceOp => false
     }
 }
 
@@ -1393,6 +1437,13 @@ priv fn build_rewrite_plan_with_std(
         let has_absent_dest = for dest in plan.external_destinations {
             if pre_proj.find_public(dest) is .None || retired.origins.contains(canon_symbol_key(dest)) { break true }
         } else { false }
+        // A `.Rename` into a symbol overlaid only via `retired` (for example a retired `.Note` key)
+        // binds as `.Merge` and is omitted from `plan.external_destinations`, so still probe it.
+        if !has_absent_dest && retired.origins.len() > 0 {
+            has_absent_dest = for rule in active_migration.rules {
+                if rule is .Rename { to, .. } && retired.origins.contains(canon_symbol_key(to)) { break true }
+            } else { false }
+        }
         if overlay_cleared_fault || has_absent_dest {
             match splice_candidate_delta(capture.delta, drafts, filters, fmt) {
                 .Ok(.None) => { retired_remaining = overlay_cleared_fault }

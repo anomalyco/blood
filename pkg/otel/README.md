@@ -22,7 +22,7 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
   - `Tracer` (`start_span`, `start_root`, `start_now`) and `Span` (`set_attribute`, `set_str`, `set_int`, `set_float`, `set_bool`, `add_event`, `record_error`, `add_link`, `set_status`, `finish`, `finish_now`).
   - Non-recording spans incur zero heap allocations (except cloning a non-empty parent `trace_state` when propagating) and skip `Clock.wall()` on `start_now`.
   - OTel `SpanLimits` (128 attributes/events/links defaults, in-place attribute key updates without dropping, UTF-8 code-point boundary truncation, dropped counters) and OTel status precedence (`Ok` locks status).
-  - Bounded FIFO `BatchProcessor` (`std.VecDeque`, default 2048 queue / 512 batch, drop-newest on overflow, unsampled filtering, `BatchStats`), thread-safe `SharedBatchProcessor` (`std.sync.Shared<std.sync.Mutex<BatchProcessor>>`), and `MemoryExporter`.
+  - Bounded FIFO `BatchProcessor` (`std.VecDeque`, default 2048 queue / 512 batch, drop-newest on overflow, unsampled filtering, `BatchStats`), thread-safe `SharedBatchProcessor` (`std.sync.Shared<std.sync.Mutex<BatchProcessor>>`), and pure multi-signal `MemoryExporter` (`export`/`spans`, `export_traces`/`traces`, validated `export_metrics`/`metrics`, `export_logs`/`logs`, `len`, `is_empty`, `clear`).
 - **Shared OTLP config & env helpers (`config.blood`)**:
   - `USER_AGENT` (`OTel-OTLP-Exporter-blood/<version>`, derived from the same release version as `Resource.standard()`).
   - `Compression { Identity, Gzip }` with `Compression.parse` (accepts `"none"` and `"gzip"`, ASCII case-insensitive).
@@ -38,7 +38,13 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
     `-0` and quoted leading zeros like `"01"` are rejected).
 - **OTLP/Protobuf metrics and logs (`metrics_proto.blood`, `logs_proto.blood`)**:
   - `encode_export_metrics_request` supports gauges, sums and explicit-bounds histograms, failing with `Error.Encode` on invalid input. `Metric.name` must be non-empty, and `Sum` and `Histogram` require `.Delta` or `.Cumulative` `aggregation_temporality` (the default `.Unspecified` is rejected). Points require a non-zero `time_unix_nano`; `start_time_unix_nano` is optional. A scalar value may be omitted only with `DATA_POINT_FLAG_NO_RECORDED_VALUE` (flags bit 0).
-  - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing, with one more bucket than bounds and a bucket total equal to `count` without `u64` overflow. A zero count allows only an absent or zero sum (rejecting NaN), and optional `min`/`max` must not be NaN and must satisfy `min <= max` when both are set. `HistogramDataPoint.from_cumulative` converts finite bounds, non-decreasing cumulative counts, and total `count` into a validated point with per-interval `bucket_counts` plus the trailing overflow bucket.
+  - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing,
+    with one more bucket than bounds and a bucket total equal to `count` without `u64` overflow.
+    Optional `sum` must not be NaN for any `count`, and a zero count allows only an absent or zero
+    sum. Optional `min`/`max` must not be NaN and must satisfy `min <= max` when both are set.
+    `HistogramDataPoint.from_cumulative` converts finite bounds, non-decreasing cumulative counts,
+    and total `count` into a validated point with per-interval `bucket_counts` plus the trailing
+    overflow bucket.
   - `encode_export_logs_request` accepts `LogRecord` bodies drawn from `AttrValue`, and `SeverityNumber.from_level` maps `std.log.Level` to its base OTLP severity. Records carry eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId`. A span ID is encoded only with a trace ID.
   - `decode_export_metrics_response` and `decode_export_logs_response` share the trace decoder for merging repeated `partial_success` messages.
 
