@@ -24,8 +24,10 @@ Implements **RFC 7519** (JWT), **RFC 7515** (JWS Compact Serialization), **RFC 7
   - `EdDSA` (RFC 8032 Ed25519, 64-byte signature, 32-byte seed / public key)
 - Typed, algorithm-pinned keys (`SigningKey`, `VerifyingKey`) with redacted `Show` and `std.crypto.Wipe` zeroization.
 - Explicit algorithm allowlist (`Validation.allowed_algorithms: AlgorithmSet`), fail-closed
-  defaults (`require_exp: true`, `leeway: 0`), caller-supplied Unix time (`now: i64`, no ambient
-  clock), overflow-safe temporal bounds, `require_{exp,nbf,iat,iss,aud,sub,jti}`, and explicit
+  defaults (`require_exp: true`, `leeway: 0`, `audience: .Absent` so any present `aud` is rejected
+  unless `Validation.AudiencePolicy` is set to `.Contains`, `.RequireNonEmpty`, or `.Any`, per
+  RFC 7519 §4.1.3), caller-supplied Unix time (`now: i64`, no ambient
+  clock), overflow-safe temporal bounds, `require_{exp,nbf,iat,iss,sub,jti}`, and explicit
   RFC 7519 §5.1 / RFC 8725 §3.11 `typ` enforcement (with `"application/"` media-type normalization).
 - Registered RFC 7519 §4.1 claims (`iss`, `sub`, `aud` single-string or string-array, `exp`, `nbf`,
   `iat`, `jti`, including fractional `NumericDate` support) plus typed custom payloads via
@@ -166,7 +168,7 @@ provide { crypto.Unaudited } {
         allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
         now,
         issuer: .Some("https://auth.example.test"),
-        audience: .Some("api.example.test"),
+        audience: .Contains("api.example.test"),
         required_typ: .Some("at+jwt"),
     }
     let verified = jwt.verify_typed<SessionClaims>(token, vk, policy)?

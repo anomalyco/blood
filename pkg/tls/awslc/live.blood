@@ -29,7 +29,7 @@ priv enum FailureKind {
 }
 
 priv enum ConnSlot {
-    Handshaking { handle: ConnHandle, roots: Option<std.sync.Shared<tls.TrustStore>> },
+    Handshaking { handle: ConnHandle, roots: std.sync.Shared<tls.TrustStore> },
     ServerHandshaking { handle: ConnHandle },
     Open {
         handle: ConnHandle,
@@ -150,10 +150,8 @@ priv fn floor_unix_seconds(now: std.time.Timestamp) -> i64 {
     if now.ns % NANOS_PER_SEC < 0 { whole - 1 } else { whole }
 }
 
-priv fn release_roots(move roots: Option<std.sync.Shared<tls.TrustStore>>) {
-    if move roots is .Some(shared) {
-        std.sync.Shared.release<tls.TrustStore>(move shared)
-    }
+priv fn release_roots(move roots: std.sync.Shared<tls.TrustStore>) {
+    std.sync.Shared.release<tls.TrustStore>(move roots)
 }
 
 /// Non-`Copy` owner for `Live`'s immutable per-`provide` context handle. Keep non-`Copy` so
@@ -518,9 +516,9 @@ priv fn drain_tx(handle: ConnHandle, initial_pending: u64, mut tx: Vec<u8>) -> b
 priv fn load_anchors(
     handle: ConnHandle,
     roots: std.sync.Shared<tls.TrustStore>,
-) -> bool needs { Sys } fails { tls.Error } {
-    let (has_denied, count) = std.sync.Shared.with<tls.TrustStore, (bool, u64)>(roots) { store =>
-        (store.has_denied(), store.anchors().len())
+) needs { Sys } fails { tls.Error } {
+    let count = std.sync.Shared.with<tls.TrustStore, u64>(roots) { store =>
+        store.anchors().len()
     }
     let der: Vec<u8> = []
     for i in 0..count {
@@ -533,23 +531,29 @@ priv fn load_anchors(
             fail decode_error(err, .ClientHello)
         }
     }
-    has_denied
 }
 
-/// Checks every certificate in OpenSSL's verified chain (leaf 0 through anchor) against `roots`'s
-/// deny set before any client `Finished` bytes are drained into `tx`.
-priv fn check_denied_chain(
+/// Validates AWS-LC's verified chain (leaf 0 through anchor) before any client `Finished` bytes are
+/// drained into `tx`: checks `roots`'s deny set on every entry and runs `tls.Cert.parse` on every
+/// non-anchor peer certificate (including a 1-cert pinned leaf), restating its fault at that depth.
+/// Issuing trust anchors already passed `tls.Cert.parse_anchor` when `roots` was built. When the
+/// leaf matches an anchor in `roots` byte for byte, extra trailing peer intermediates retained by
+/// AWS-LC are not parsed as peer issuers, matching `tls.verify_server_chain`.
+priv fn check_verified_chain(
     handle: ConnHandle,
     roots: std.sync.Shared<tls.TrustStore>,
     verified_count: u32,
+    chain_len: u32,
 ) needs { Sys } fails { tls.Error } {
     if verified_count == 0 { fail .Cert { fault: .UnknownIssuer, depth: 0 } }
+    if chain_len == 0 || chain_len > verified_count { fail internal_error(.Certificate) }
     let has_denied = std.sync.Shared.with<tls.TrustStore, bool>(roots) { store =>
         store.has_denied()
     }
-    if !has_denied { return }
+    let stop = if has_denied { verified_count } else { chain_len }
+    let pinned_leaf = false
     let buf: Vec<u8> = Vec.filled(INITIAL_CERT_BUF, 0)
-    for idx in 0..verified_count {
+    for idx in 0..stop {
         if idx > 255 { fail .Cert { fault: .ChainTooDeep, depth: 255 } }
         let need: u64 = 0
         let cap = buf.len()
@@ -564,10 +568,30 @@ priv fn check_denied_chain(
             fail internal_error(.Certificate)
         }
         let cert_der = buf.view_range(0, need)
-        let denied = std.sync.Shared.with<tls.TrustStore, bool>(roots) { store =>
-            store.is_denied(cert_der)
+        let depth = idx.to_u8()
+        if has_denied {
+            let denied = std.sync.Shared.with<tls.TrustStore, bool>(roots) { store =>
+                store.is_denied(cert_der)
+            }
+            if denied { fail .Cert { fault: .UnknownIssuer, depth } }
         }
-        if denied { fail .Cert { fault: .UnknownIssuer, depth: idx.to_u8() } }
+        if idx < chain_len && !pinned_leaf {
+            let _ = try {
+                tls.Cert.parse(cert_der)?
+            } catch {
+                tls.CertRejected { fault, .. } => fail .Cert { fault, depth }
+            }
+        }
+        if idx == 0 && verified_count > 1 {
+            pinned_leaf = std.sync.Shared.with<tls.TrustStore, bool>(roots) { store =>
+                for anchor in store.anchors() {
+                    if std.bytes.eq(anchor.der.view_of(), cert_der) { break true }
+                } else {
+                    false
+                }
+            }
+            if pinned_leaf && !has_denied { return }
+        }
     }
 }
 
@@ -618,12 +642,14 @@ priv fn start_client(
     roots: std.sync.Shared<tls.TrustStore>,
     alpn: [str],
     sig_schemes: [tls.SigScheme],
+    groups: [tls.Group],
     now: std.time.Timestamp,
 ) -> tls.Conn needs { Sys } fails { tls.Error } {
     let .Some(raw_ctx) = ctx.handle else { fail internal_error(.ClientHello) }
     let (name_kind, name_bytes) = encode_server_name(server_name)?
     let alpn_wire = encode_alpn_wire(alpn)?
     let sig_codes = encode_sig_codes(sig_schemes)?
+    let group_codes = encode_group_codes(groups)?
     let now_secs = floor_unix_seconds(now)
     let err = empty_error()
     let created = Sys.conn_new(
@@ -632,11 +658,12 @@ priv fn start_client(
         name_bytes.view_of(),
         alpn_wire.view_of(),
         sig_codes.view_of(),
+        group_codes.view_of(),
         now_secs,
         mut err,
     )
     let .Some(handle) = created else { fail decode_error(err, .ClientHello) }
-    let has_denied = try {
+    try {
         load_anchors(handle, roots)?
     } catch {
         load_err => {
@@ -644,11 +671,7 @@ priv fn start_client(
             fail load_err
         }
     }
-    let held_roots: Option<std.sync.Shared<tls.TrustStore>> = if has_denied {
-        .Some(std.sync.Shared.share<tls.TrustStore>(roots))
-    } else {
-        .None
-    }
+    let held_roots = std.sync.Shared.share<tls.TrustStore>(roots)
     let slot = ConnSlot.Handshaking { handle, roots: move held_roots }
     let inserted = std.sync.Mutex.with<
         std.SlotMap<ConnSlot>,
@@ -752,18 +775,17 @@ priv fn step_handshake(
                 return .NeedMore
             }
             if rc == STATUS_ESTABLISHED {
-                // Verify the deny set and decode PeerInfo before draining client Finished.
+                // Verify the chain (deny set and tls.Cert.parse) and decode PeerInfo before
+                // draining client Finished.
                 let checked: Result<tls.PeerInfo, tls.Error> = try {
-                    if move roots is .Some(shared) {
-                        let deny_res: Result<(), tls.Error> = try {
-                            check_denied_chain(handle, shared, out.verified_count)?
-                            .Ok(())
-                        } catch {
-                            deny_err => .Err(deny_err)
-                        }
-                        std.sync.Shared.release<tls.TrustStore>(move shared)
-                        deny_res?
+                    let chain_res: Result<(), tls.Error> = try {
+                        check_verified_chain(handle, roots, out.verified_count, out.chain_len)?
+                        .Ok(())
+                    } catch {
+                        chain_err => .Err(chain_err)
                     }
+                    release_roots(move roots)
+                    chain_res?
                     .Ok(build_peer_info(out, alpn_buf.view_of())?)
                 } catch {
                     peer_err => .Err(peer_err)
@@ -1223,7 +1245,7 @@ priv fn populate_server(
         let rc = Sys.server_add_identity(
             srv,
             encode_key_kind(id.key.kind()),
-            id.key.expose_secret(),
+            tls.internal.expose_server_key_secret(id.key),
             id.chain[0].view_of(),
             mut id_idx,
             mut id_err,
@@ -1426,10 +1448,11 @@ pub layer Live: tls.Tls needs { Sys } {
         roots: std.sync.Shared<tls.TrustStore>,
         alpn: [str],
         sig_schemes: [tls.SigScheme],
+        groups: [tls.Group],
         _seed: [u8; 32],
         now: std.time.Timestamp,
     ) -> tls.Conn fails { tls.Error } {
-        start_client(ctx, state, issuer, server_name, roots, alpn, sig_schemes, now)?
+        start_client(ctx, state, issuer, server_name, roots, alpn, sig_schemes, groups, now)?
     }
 
     fn open_server(move config: tls.ServerConfig) -> tls.Server fails { tls.Error, tls.ServerConfigError } {
