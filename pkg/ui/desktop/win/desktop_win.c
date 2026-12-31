@@ -33,7 +33,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <wchar.h>
+// Omit <wchar.h> (pulls in Clang <intrin.h> __asm__ on MSVC x86); UCRT <string.h> has wcslen.
 
 #include "../desktop_abi.h"
 
@@ -219,7 +219,9 @@ typedef struct {
 
 static bool desktop_buf_append_path_wide(desktop_buf_t *b, const wchar_t *wpath, size_t wlen) {
     if (wpath == NULL || wlen == 0u || wlen > (size_t)INT_MAX) return false;
-    if (wmemchr(wpath, L'\0', wlen) != NULL) return false;
+    for (size_t i = 0u; i < wlen; i++) {
+        if (wpath[i] == L'\0') return false;
+    }
     int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wpath, (int)wlen, NULL, 0, NULL, NULL);
     if (n <= 0 || (uint64_t)n > BLOOD_DESKTOP_MAX_INPUT_BYTES) return false;
 
