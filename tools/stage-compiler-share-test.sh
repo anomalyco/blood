@@ -3126,6 +3126,123 @@ EOF_GH
         GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
         STUB_RELEASES_JSON='{"message":"API rate limit exceeded"}'
     assert_ok "malformed releases payload reports parse failure" grep -q 'Could not parse releases response for anomalyco/blood' "$last_err"
+
+    # Release manifest, staging, push, and seed directory validation.
+    rv_dir=$work/rel-val
+    rv_rel=$root/.github/release
+    mkdir -p "$rv_dir/bin" "$rv_dir/out" "$rv_dir/seed-real" "$rv_dir/home" "$rv_dir/cwd" "$rv_dir/bad-rel" || exit 2
+    rv_sha2=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+    for rv_cmd in git curl gh; do
+        printf '#!/bin/sh\n: > "%s/%s.called"\nexit 99\n' "$rv_dir" "$rv_cmd" > "$rv_dir/bin/$rv_cmd" || exit 2
+        chmod +x "$rv_dir/bin/$rv_cmd" || exit 2
+    done
+    rv_path=$rv_dir/bin:$PATH
+
+    jq -n --arg s "$p_sha" '{
+        release: {
+            version: "1.2.3",
+            targets: {
+                "linux-x64": {url: "/release/bgrep/files/bgrep-1.2.3-linux-x64.tar.gz", sha256: $s},
+                "linux-arm64": {url: "/release/bgrep/files/bgrep-1.2.3-linux-arm64.tar.gz", sha256: $s},
+                "macos-arm64": {url: "/release/bgrep/files/bgrep-1.2.3-macos-arm64.tar.gz", sha256: $s}
+            }
+        }
+    }' > "$rv_dir/good.json" || exit 2
+    run_ok "stage-aur renders valid manifest" \
+        env PATH="$rv_path" bash "$rv_rel/stage-aur.sh" --render-only --manifest "$rv_dir/good.json" bgrep 1.2.3 "$rv_dir/out/aur"
+    run_ok "stage-homebrew renders valid manifest" \
+        env PATH="$rv_path" bash "$rv_rel/stage-homebrew.sh" --manifest "$rv_dir/good.json" bgrep 1.2.3 "$rv_dir/out/brew"
+    run_ok "stage-aur renders tool with depends array" \
+        env PATH="$rv_path" bash "$rv_rel/stage-aur.sh" --render-only --manifest "$rv_dir/good.json" blood-tools 1.2.3 "$rv_dir/out/aur-deps"
+    run_ok "stage-homebrew renders tool with depends array" \
+        env PATH="$rv_path" bash "$rv_rel/stage-homebrew.sh" --manifest "$rv_dir/good.json" blood-tools 1.2.3 "$rv_dir/out/brew-deps"
+
+    jq '.release.targets["linux-arm64"].url = "/a b"' "$rv_dir/good.json" > "$rv_dir/bad-url.json" || exit 2
+    jq '.release.targets["linux-x64"].sha256 = "not-a-sha256"' "$rv_dir/good.json" > "$rv_dir/bad-sha.json" || exit 2
+    { cat "$rv_dir/good.json"; printf '{}\n'; } > "$rv_dir/multi.json" || exit 2
+    jq '.release.version = "1.2\u0000.3"' "$rv_dir/good.json" > "$rv_dir/nul-ver.json" || exit 2
+    jq '.release.targets["linux-x64"].url = "/a\u0000b"' "$rv_dir/good.json" > "$rv_dir/nul-url.json" || exit 2
+    jq '.release.targets["linux-x64"].sha256 = "000000000000000000000000000000000000000000000000000000000000000\u00000"' "$rv_dir/good.json" > "$rv_dir/nul-sha.json" || exit 2
+    jq '.release.targets["linux-arm64"] = "bad"' "$rv_dir/good.json" > "$rv_dir/bad-target.json" || exit 2
+    for rv_case in bad-url bad-sha multi nul-ver nul-url nul-sha bad-target; do
+        run_bad "stage-aur rejects $rv_case manifest" \
+            env PATH="$rv_path" bash "$rv_rel/stage-aur.sh" --render-only --manifest "$rv_dir/$rv_case.json" bgrep 1.2.3 "$rv_dir/out/aur-$rv_case"
+        run_bad "stage-homebrew rejects $rv_case manifest" \
+            env PATH="$rv_path" bash "$rv_rel/stage-homebrew.sh" --manifest "$rv_dir/$rv_case.json" bgrep 1.2.3 "$rv_dir/out/brew-$rv_case"
+    done
+    run_bad "stage-aur rejects empty --manifest without fetching" \
+        env PATH="$rv_path" bash "$rv_rel/stage-aur.sh" --render-only --manifest "" bgrep 1.2.3 "$rv_dir/out/aur-empty"
+    run_bad "stage-homebrew rejects empty --manifest without fetching" \
+        env PATH="$rv_path" bash "$rv_rel/stage-homebrew.sh" --manifest "" bgrep 1.2.3 "$rv_dir/out/brew-empty"
+    assert_false "stage-aur/stage-homebrew made no curl call" test -e "$rv_dir/curl.called"
+
+    # Non-ASCII characters must not match ASCII ranges under UTF-8 locales (LC_ALL unset).
+    rv_utf8=$(locale -a 2>/dev/null | grep -iE '^en_US\.utf-?8$' | head -n 1 || true)
+    if [ -n "$rv_utf8" ]; then
+        run_ok "lib.sh validators and publish.sh reject non-ASCII under $rv_utf8" \
+            env -u LC_ALL -u LC_COLLATE -u LC_CTYPE LANG="$rv_utf8" bash -c '
+                . "$1/lib.sh"
+                e=$'\''\xc3\xa9'\''
+                half=$'\''\xc2\xbd'\''
+                if is_sha256 "000000000000000000000000000000000000000000000000000000000000000${e}"; then exit 1; fi
+                if is_git_sha "000000000000000000000000000000000000000${e}"; then exit 1; fi
+                if is_semver "1.${half}.0"; then exit 1; fi
+                if is_channel "d${e}v"; then exit 1; fi
+                is_channel "stable"
+                err=$(bash "$1/publish.sh" bgrep 1.2.3 "d${e}v" "$2" 2>&1) && exit 1
+                case "$err" in *"Invalid channel"*) ;; *) exit 1 ;; esac
+            ' _ "$rv_rel" "$rv_dir"
+    else
+        printf 'skip  release validator UTF-8 locale check (en_US.UTF-8 not installed)\n'
+    fi
+
+    # Invalid tools.json depends must fail closed instead of being dropped.
+    cp "$rv_rel/lib.sh" "$rv_rel/stage-aur.sh" "$rv_rel/stage-homebrew.sh" "$rv_dir/bad-rel/" || exit 2
+    for rv_dep in '"bgrep"' '[""]' '["bawk\nbfd"]' '["bawk\u0000bfd"]'; do
+        jq -n --argjson d "$rv_dep" '{bgrep: {summary: "s", homepage: "https://example.invalid", depends: $d}}' > "$rv_dir/bad-rel/tools.json" || exit 2
+        run_bad "stage-aur rejects invalid depends $rv_dep" \
+            env PATH="$rv_path" bash "$rv_dir/bad-rel/stage-aur.sh" --render-only --manifest "$rv_dir/good.json" bgrep 1.2.3 "$rv_dir/out/aur-dep"
+        run_bad "stage-homebrew rejects invalid depends $rv_dep" \
+            env PATH="$rv_path" bash "$rv_dir/bad-rel/stage-homebrew.sh" --manifest "$rv_dir/good.json" bgrep 1.2.3 "$rv_dir/out/brew-dep"
+    done
+
+    # push-aur.sh and push-homebrew.sh reject digest mismatch and symlinks before git clone.
+    rv_pkg_sha=$(bash -c '. "$1" && sha256_of "$2"' _ "$rel_lib" "$rv_dir/out/aur/PKGBUILD") || exit 2
+    rv_src_sha=$(bash -c '. "$1" && sha256_of "$2"' _ "$rel_lib" "$rv_dir/out/aur/.SRCINFO") || exit 2
+    rv_rb_sha=$(bash -c '. "$1" && sha256_of "$2"' _ "$rel_lib" "$rv_dir/out/brew/bgrep.rb") || exit 2
+    run_bad "push-aur rejects PKGBUILD digest mismatch" \
+        env PATH="$rv_path" AUR_SSH_PRIVATE_KEY=dummy bash "$rv_rel/push-aur.sh" bgrep "$rv_dir/out/aur" 1.2.3 "$rv_sha2" "$rv_src_sha"
+    run_bad "push-aur rejects .SRCINFO digest mismatch" \
+        env PATH="$rv_path" AUR_SSH_PRIVATE_KEY=dummy bash "$rv_rel/push-aur.sh" bgrep "$rv_dir/out/aur" 1.2.3 "$rv_pkg_sha" "$rv_sha2"
+    mkdir -p "$rv_dir/out/aur-sym" "$rv_dir/out/brew-sym" || exit 2
+    ln -s "$rv_dir/out/aur/PKGBUILD" "$rv_dir/out/aur-sym/PKGBUILD" || exit 2
+    cp "$rv_dir/out/aur/.SRCINFO" "$rv_dir/out/aur-sym/.SRCINFO" || exit 2
+    ln -s "$rv_dir/out/aur" "$rv_dir/out/aur-dir-sym" || exit 2
+    ln -s "$rv_dir/out/brew/bgrep.rb" "$rv_dir/out/brew-sym/bgrep.rb" || exit 2
+    run_bad "push-aur rejects symlinked PKGBUILD" \
+        env PATH="$rv_path" AUR_SSH_PRIVATE_KEY=dummy bash "$rv_rel/push-aur.sh" bgrep "$rv_dir/out/aur-sym" 1.2.3 "$rv_pkg_sha" "$rv_src_sha"
+    run_bad "push-aur rejects symlinked staged dir" \
+        env PATH="$rv_path" AUR_SSH_PRIVATE_KEY=dummy bash "$rv_rel/push-aur.sh" bgrep "$rv_dir/out/aur-dir-sym" 1.2.3 "$rv_pkg_sha" "$rv_src_sha"
+    run_bad "push-homebrew rejects formula digest mismatch" \
+        env PATH="$rv_path" HOMEBREW_TAP_DEPLOY_KEY=dummy bash "$rv_rel/push-homebrew.sh" bgrep "$rv_dir/out/brew/bgrep.rb" 1.2.3 "$rv_sha2"
+    run_bad "push-homebrew rejects symlinked formula" \
+        env PATH="$rv_path" HOMEBREW_TAP_DEPLOY_KEY=dummy bash "$rv_rel/push-homebrew.sh" bgrep "$rv_dir/out/brew-sym/bgrep.rb" 1.2.3 "$rv_rb_sha"
+    assert_false "push scripts exited before invoking git" test -e "$rv_dir/git.called"
+
+    # seed.sh rejects symlinked BLOOD_SEED_DIR (including trailing /.) and '..' leaf, and ignores relative XDG_CACHE_HOME.
+    ln -s "$rv_dir/seed-real" "$rv_dir/seed-link" || exit 2
+    run_bad "seed.sh rejects symlinked BLOOD_SEED_DIR" \
+        env PATH="$rv_path" BLOOD_SEED_DIR="$rv_dir/seed-link" bash "$rv_rel/seed.sh" linux-x86_64
+    run_bad "seed.sh rejects symlinked BLOOD_SEED_DIR with trailing /." \
+        env PATH="$rv_path" BLOOD_SEED_DIR="$rv_dir/seed-link/." bash "$rv_rel/seed.sh" linux-x86_64
+    run_bad "seed.sh rejects BLOOD_SEED_DIR ending in .." \
+        env PATH="$rv_path" BLOOD_SEED_DIR="$rv_dir/seed-real/.." bash "$rv_rel/seed.sh" linux-x86_64
+    assert_false "seed.sh rejected invalid dirs before invoking curl" test -e "$rv_dir/curl.called"
+    run_bad "seed.sh with relative XDG_CACHE_HOME stops at stub curl" \
+        sh -c 'cd "$1" && env -u BLOOD_SEED_DIR -u RUNNER_TEMP -u GH_TOKEN -u GITHUB_TOKEN PATH="$2" XDG_CACHE_HOME=relcache HOME="$3" bash "$4/seed.sh" linux-x86_64' \
+        _ "$rv_dir/cwd" "$rv_path" "$rv_dir/home" "$rv_rel"
+    assert_false "seed.sh ignored relative XDG_CACHE_HOME" test -e "$rv_dir/cwd/relcache"
+    assert_ok "seed.sh fell back to HOME/.cache/blood/seed" test -d "$rv_dir/home/.cache/blood/seed"
 else
     printf 'skip  release metadata parity and compiler-plan checks (jq not installed)\n'
 fi

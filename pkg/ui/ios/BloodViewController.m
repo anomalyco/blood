@@ -50,6 +50,10 @@ static const double kScrollMaxVelocity = 8000.0;
 @property(nonatomic) BOOL dragging, controlDrag, hasVelocity, flingActive, flingStarted;
 @property(nonatomic) BOOL wantsKeyboard, wantsFrame, mirroring, suspended, retry, inFlight;
 @property(nonatomic) BOOL pendingResize, flushingResize, deferResizeFlush;
+@property(nonatomic) BOOL hasSentEnv, pendingEnv;
+@property(nonatomic) BOOL flushingMeta;
+@property(nonatomic) uint32_t lastEnvFlags;
+@property(nonatomic) int32_t lastEnvScaleMilli;
 @property(nonatomic) BloodIosCallbacks callbacks;
 @property(nonatomic) uint32_t pendingScrollEndMods;
 @property(nonatomic) CGSize size, pendingSize;
@@ -59,6 +63,7 @@ static const double kScrollMaxVelocity = 8000.0;
         text:(NSData *)text atNs:(uint64_t)nowNs;
 - (void)clearActiveTextInputResponder;
 - (void)syncActiveTextInputResponder;
+- (void)envDidChange:(NSNotification *)notification;
 @end
 
 @interface BloodElement : UIAccessibilityElement
@@ -347,6 +352,29 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
            isfinite((float)scale) && (float)scale > 0.0f;
 }
 
+// --- Environment (BLOOD_IOS_EV_ENV) ---
+static const double kBodyBasePt = 17.0;
+static const int32_t kTextScaleMinMilli = 500;
+static const int32_t kTextScaleMaxMilli = 5000;
+static const int32_t kTextScaleDefaultMilli = 1000;
+
+typedef struct {
+    uint32_t flags;
+    int32_t scaleMilli;
+} BloodEnvSnapshot;
+
+static int32_t textScaleMilliForTraits(UITraitCollection *traits) {
+    UIFontMetrics *metrics = [UIFontMetrics metricsForTextStyle:UIFontTextStyleBody];
+    if (!metrics) return kTextScaleDefaultMilli;
+    CGFloat scaled = [metrics scaledValueForValue:(CGFloat)kBodyBasePt
+                   compatibleWithTraitCollection:traits];
+    double milli = ((double)scaled / kBodyBasePt) * 1000.0;
+    if (!isfinite(milli) || milli <= 0.0) return kTextScaleDefaultMilli;
+    if (milli <= (double)kTextScaleMinMilli) return kTextScaleMinMilli;
+    if (milli >= (double)kTextScaleMaxMilli) return kTextScaleMaxMilli;
+    return (int32_t)llround(milli);
+}
+
 @implementation BloodSurface
 + (Class)layerClass { return CAMetalLayer.class; }
 - (BOOL)canBecomeFirstResponder { return YES; }
@@ -367,6 +395,22 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     [nc addObserver:self selector:@selector(edited:) name:UITextFieldTextDidChangeNotification object:_input];
     [nc addObserver:self selector:@selector(suspend:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(envDidChange:)
+               name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(envDidChange:)
+               name:UIAccessibilityReduceTransparencyStatusDidChangeNotification object:nil];
+    [nc addObserver:self selector:@selector(envDidChange:)
+               name:UIAccessibilityDarkerSystemColorsStatusDidChangeNotification object:nil];
+    if (@available(iOS 17.0, *)) {
+        [self registerForTraitChanges:@[
+            UITraitUserInterfaceStyle.class,
+            UITraitPreferredContentSizeCategory.class,
+        ] withHandler:^(__kindof id<UITraitEnvironment> traitEnvironment,
+                        UITraitCollection *previousCollection) {
+            (void)previousCollection;
+            [(BloodSurface *)traitEnvironment envDidChange:nil];
+        }];
+    }
     return self;
 }
 
@@ -387,6 +431,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [self clearActiveTextInputResponder];
     if (_handle) {
         uint64_t h = _handle;
@@ -394,6 +439,61 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         if (_callbacks.close) _callbacks.close(h);
     }
     if (_renderer) ui_metal_destroy(_renderer);
+}
+
+- (BloodEnvSnapshot)currentEnv {
+    uint32_t flags = 0;
+    if (UIAccessibilityIsReduceMotionEnabled()) flags |= BLOOD_IOS_ENV_FLAG_REDUCE_MOTION;
+    if (UIAccessibilityIsReduceTransparencyEnabled()) {
+        flags |= BLOOD_IOS_ENV_FLAG_REDUCE_TRANSPARENCY;
+    }
+    if (UIAccessibilityDarkerSystemColorsEnabled()) {
+        flags |= BLOOD_IOS_ENV_FLAG_INCREASE_CONTRAST;
+    }
+    UITraitCollection *traits = self.traitCollection;
+    if (traits && traits.userInterfaceStyle == UIUserInterfaceStyleDark) {
+        flags |= BLOOD_IOS_ENV_FLAG_DARK;
+    }
+    return (BloodEnvSnapshot){ .flags = flags, .scaleMilli = textScaleMilliForTraits(traits) };
+}
+
+- (void)flushPendingEnv {
+    if (_flushingMeta || _inFlight || _suspended || _flushingResize || _deferResizeFlush ||
+        !_renderer || !_handle || !self.window) return;
+    _flushingMeta = YES;
+    for (int pass = 0; pass < 8 && _pendingEnv; pass++) {
+        if (_suspended || !_renderer || !_handle || !self.window) break;
+        if (_pendingEnv) {
+            _pendingEnv = NO;
+            BloodEnvSnapshot env = [self currentEnv];
+            if (!_hasSentEnv || env.flags != _lastEnvFlags ||
+                env.scaleMilli != _lastEnvScaleMilli) {
+                if (![self send:BLOOD_IOS_EV_ENV mods:env.flags a:env.scaleMilli b:0 text:nil]) {
+                    if (!_suspended && !lastTrapCode(&_callbacks)) _pendingEnv = YES;
+                    break;
+                }
+                _hasSentEnv = YES;
+                _lastEnvFlags = env.flags;
+                _lastEnvScaleMilli = env.scaleMilli;
+            }
+            continue;
+        }
+    }
+    _flushingMeta = NO;
+    [self updateLinkPaused];
+}
+
+- (void)envDidChange:(NSNotification *)notification {
+    (void)notification;
+    if (!NSThread.isMainThread) {
+        __weak BloodSurface *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf envDidChange:nil];
+        });
+        return;
+    }
+    _pendingEnv = YES;
+    [self flushPendingEnv];
 }
 
 - (void)clearFling {
@@ -435,8 +535,9 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 
 - (void)updateLinkPaused {
     BOOL canDispatch = _callbacks.event && (_handle || _callbacks.open);
+    BOOL pendingMeta = _pendingEnv && _renderer && _handle && self.window;
     _link.paused = _suspended || !canDispatch ||
-        (!_retry && !_pendingResize && !_flingActive && !_wantsFrame);
+        (!_retry && !_pendingResize && !pendingMeta && !_flingActive && !_wantsFrame);
 }
 
 // Returns NO when a pending terminal Scroll could not be sent (suspended or send: returned NO).
@@ -478,6 +579,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     _suspended = NO;
     [self updateLinkFrameRate];
     _size = CGSizeZero;
+    _pendingEnv = YES;
     [self setNeedsLayout];
 }
 
@@ -502,6 +604,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
             return;
         }
         _handle = opened;
+        _pendingEnv = YES;
     }
     BOOL wasFlushing = _flushingResize;
     _flushingResize = YES;
@@ -553,7 +656,11 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     }
     if (_renderer && !changed) {
         _flushingResize = wasFlushing;
-        [self updateLinkPaused];
+        if (!wasFlushing && !_suspended && !lastTrapCode(&_callbacks) && _pendingEnv) {
+            [self flushPendingEnv];
+        } else {
+            [self updateLinkPaused];
+        }
         return;
     }
     if (!_renderer) {
@@ -579,7 +686,13 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         CGSizeEqualToSize(_size, _pendingSize) && _scale == _pendingScale) {
         _pendingResize = NO;
     }
-    if (!wasFlushing) [self updateLinkPaused];
+    if (!wasFlushing) {
+        if (!_suspended && !lastTrapCode(&_callbacks) && _pendingEnv) {
+            [self flushPendingEnv];
+        } else {
+            [self updateLinkPaused];
+        }
+    }
 }
 
 - (void)flushPendingResize {
@@ -677,6 +790,10 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     }
     if (_pendingResize) {
         [self flushPendingResize];
+        return;
+    }
+    if (_pendingEnv) {
+        [self flushPendingEnv];
         return;
     }
     if (_retry) {
@@ -820,6 +937,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         [self clearActiveTextInputResponder];
         [self clearFling];
         _pendingResize = NO;
+        _pendingEnv = NO;
         _pendingScrollEndMods = 0;
         _retry = NO;
         _wantsFrame = NO;
@@ -848,6 +966,10 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     [self syncKeyboard:kind == UI_EV_COMMIT || kind == UI_EV_PREEDIT];
     if (_pendingResize && !_suspended && !_flushingResize && !_deferResizeFlush) {
         [self flushPendingResize];
+    }
+    if (_pendingEnv && !_suspended && !_flushingResize &&
+        !_deferResizeFlush && !_flushingMeta) {
+        [self flushPendingEnv];
     }
     return YES;
 }
