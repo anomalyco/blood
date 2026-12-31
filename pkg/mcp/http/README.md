@@ -120,7 +120,8 @@ layer in `provide { ... }`:
   their in-flight slot.
 - **DNS rebinding protection:** `OriginPolicy` defaults to `.LoopbackOnly` (`localhost`,
   `127.0.0.1`, `[::1]`, ports `1..=65535`). Missing `Origin` is allowed for non-browser clients.
-  Duplicate or CTL-bearing `Host` headers are rejected (`403`).
+  Duplicate or CTL-bearing `Host` headers are rejected (`403`), as are requests without a `Host`
+  header under `.LoopbackOnly` (even when `allowed_hosts` is empty).
 - **HTTP and SEP-2243 header validation:** enforces `max_headers` (`128`), `max_header_bytes`
   (`65_536`), `max_streams` (`1_024`), `max_listen_streams_per_session` (`4`),
   `max_stream_buffer_bytes` (16 MiB; drops notifications when full, never final replies),
