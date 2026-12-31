@@ -14,12 +14,43 @@ priv fn lint_chunk_len(width: u64, n: u64) -> u64 {
     if n <= chunks { 1 } else { (n - 1) / chunks + 1 }
 }
 
+/// One cached Contract row whose signature lives once in `LintContractCache.sigs`.
+priv struct LintContractRow {
+    priv def_hash: blood.Hash
+    priv edges: Vec<Option<blood.ingest.Lineage>>
+    priv sig_idx: u64
+}
+
+/// Append-only Contract cache for batched `blood lint`, storing each decoded `blood.Sig` once in a
+/// contiguous `Vec` so Wave 2 can lend signatures in place through `std.rt.vec_backing`.
+///
+/// Lifetime invariant: every `blood.Sigs` returned by `lint_build_env_from_cache` may borrow
+/// `sigs` in place. Callers must finish or drop every such `Sigs` (including deferred
+/// `LintWave2Out.NeedTestCallees` subjects) before calling `lint_contracts_insert` again or dropping the cache.
+priv struct LintContractCache {
+    priv rows: Map<blood_core.DefId, Option<LintContractRow>> = Map.new()
+    priv sigs: Vec<blood.Sig> = []
+}
+
+/// Insert `id`'s Contract row if absent, moving its signature into `sigs` without cloning.
+priv fn lint_contracts_insert(mut c: LintContractCache, id: blood_core.DefId, move row: Option<blood.query.FrontSigRow>) {
+    if c.rows.contains(id) { return }
+    match move row {
+        .Some(r) => {
+            let sig_idx = c.sigs.len()
+            c.sigs.push(move r.sig)
+            c.rows.insert(id, .Some(LintContractRow { def_hash: r.def_hash, edges: move r.edges, sig_idx }))
+        }
+        .None => c.rows.insert(id, .None)
+    }
+}
+
 /// Populate `contracts` with `own_id`, every `slins` id, and their transitive row-edge closure.
 /// An id already in `env_closed` and its whole closure are known present, so repeat callees cost
 /// one set probe. `env_closed` grows only after the whole queue settles without a fault.
 priv fn lint_ensure_env_contracts(
     mut cs: blood.query.QuerySession,
-    mut contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>>,
+    mut contracts: LintContractCache,
     mut env_closed: Set<blood_core.DefId>,
     own_id: blood_core.DefId,
     slins: [Option<blood.ingest.Lineage>],
@@ -39,12 +70,12 @@ priv fn lint_ensure_env_contracts(
     while k < queue.len() {
         let id = queue[k]
         k += 1
-        if !contracts.contains(id) {
+        if !contracts.rows.contains(id) {
             let row = cs.contract_row(id)?
-            contracts.insert(id, move row)
+            lint_contracts_insert(mut contracts, id, move row)
         }
         added.push(id)
-        if contracts.get_view(id) is Option.Some(opt) {
+        if contracts.rows.get_view(id) is Option.Some(opt) {
             if opt is Option.Some(r) {
                 for e in r.edges {
                     if e is Option.Some(lin) {
@@ -58,21 +89,28 @@ priv fn lint_ensure_env_contracts(
     for id in added { let _ = env_closed.insert(id) }
 }
 
-/// The pure cache-backed twin of `QuerySession.rows_env`: drives the same `RowsEnvBuilder`
-/// over cached Contract rows, asking each definition at most once in the same breadth-first
-/// order and reading only `contracts`.
+/// The cache-backed twin of `QuerySession.rows_env`: drives the same `RowsEnvBuilder` over
+/// cached Contract rows in the same breadth-first order, borrowing signatures from
+/// `contracts.sigs` in place when available and cloning only past the shared-pool limit or when
+/// `std.rt.vec_backing` is empty (such as under the BIR VM). The returned `Sigs` must be dropped
+/// before `contracts` is mutated or dropped.
 priv fn lint_build_env_from_cache(
-    contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>>,
+    contracts: LintContractCache,
     own: blood.ingest.Lineage,
     own_hash: blood.Hash,
     slins: [Option<blood.ingest.Lineage>],
     shashes: [blood.Hash],
 ) -> blood.Sigs {
     let b = blood.query.RowsEnvBuilder.new(own, slins)
+    let shared_len = b.attach_backing(std.rt.vec_backing<blood.Sig>(contracts.sigs))
     while b.next_needed() is Option.Some(id) {
-        if contracts.get_view(id) is Option.Some(opt) {
+        if contracts.rows.get_view(id) is Option.Some(opt) {
             if opt is Option.Some(r) {
-                b.supply_row(id, r.def_hash, r.sig.clone(), r.edges.view_of())
+                if r.sig_idx < shared_len {
+                    b.supply_shared_row(id, r.def_hash, r.sig_idx.to_u32(), r.edges.view_of())
+                } else {
+                    b.supply_row(id, r.def_hash, contracts.sigs[r.sig_idx].clone(), r.edges.view_of())
+                }
                 continue
             }
         }
@@ -116,8 +154,8 @@ priv fn lint_k2_header_slots(targets: Vec<blood.ingest.Target>) -> Vec<Option<bl
 }
 
 @inline
-priv fn lint_is_std_result_row(row: blood.query.FrontSigRow) -> bool {
-    row.sig.node is blood.SigNode.Enum { origin, .. } && origin == blood.STD_RESULT_ORIGIN
+priv fn lint_is_std_result_sig(sig: blood.Sig) -> bool {
+    sig.node is blood.SigNode.Enum { origin, .. } && origin == blood.STD_RESULT_ORIGIN
 }
 
 /// Direct followed `DefId`s for the candidate `T<_, str>` return slots of a bodyless `service` or
@@ -141,15 +179,15 @@ priv fn lint_result_str_ids(sig: blood.Sig, targets: [blood.ingest.Target]) -> V
 /// matched by lineage in `def_slot_env_row_in`) for a bodyless public `service` or `trait`,
 /// avoiding transitive closure walks across parameter or payload types.
 priv fn lint_result_str_env_from_cache(
-    contracts: Map<blood_core.DefId, Option<blood.query.FrontSigRow>>,
+    contracts: LintContractCache,
     sig: blood.Sig,
     targets: [blood.ingest.Target],
 ) -> blood.Sigs {
     let env = blood.Sigs.empty()
     for id in lint_result_str_ids(sig, targets) {
-        if contracts.get_view(id) is .Some(opt) && opt is .Some(r) && lint_is_std_result_row(r) {
+        if contracts.rows.get_view(id) is .Some(opt) && opt is .Some(r) && lint_is_std_result_sig(contracts.sigs[r.sig_idx]) {
             let subj = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
-            let _ = env.push_owned_row(r.def_hash, subj, r.sig.clone(), [])
+            let _ = env.push_owned_row(r.def_hash, subj, contracts.sigs[r.sig_idx].clone(), [])
         }
     }
     env
@@ -164,7 +202,7 @@ priv fn lint_fetch_result_str_env(
 ) -> blood.Sigs needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let env = blood.Sigs.empty()
     for id in lint_result_str_ids(sig, targets) {
-        if cs.contract_row(id)? is .Some(r) && lint_is_std_result_row(r) {
+        if cs.contract_row(id)? is .Some(r) && lint_is_std_result_sig(r.sig) {
             let subj = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
             let _ = env.push_owned_row(r.def_hash, subj, r.sig.clone(), [])
         }

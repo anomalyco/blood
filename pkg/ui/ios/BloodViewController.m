@@ -1,5 +1,10 @@
 #import "BloodViewController.h"
+#if __has_include("BloodApp.h")
 #import "BloodApp.h"
+#define BLOOD_IOS_HAS_DEFAULT_APP 1
+#else
+#define BLOOD_IOS_HAS_DEFAULT_APP 0
+#endif
 #import "../mac/ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
 #include <math.h>
@@ -45,6 +50,7 @@ static const double kScrollMaxVelocity = 8000.0;
 @property(nonatomic) BOOL dragging, controlDrag, hasVelocity, flingActive, flingStarted;
 @property(nonatomic) BOOL wantsKeyboard, wantsFrame, mirroring, suspended, retry, inFlight;
 @property(nonatomic) BOOL pendingResize, flushingResize, deferResizeFlush;
+@property(nonatomic) BloodIosCallbacks callbacks;
 @property(nonatomic) uint32_t pendingScrollEndMods;
 @property(nonatomic) CGSize size, pendingSize;
 @property(nonatomic) CGFloat scale, pendingScale;
@@ -124,6 +130,44 @@ static BloodSurface *surface(uint64_t h) {
     if (!h || !NSThread.isMainThread) return nil;
     BloodSurface *s = [activeSurfaces() objectForKey:@(h)];
     return s && s.inFlight && s.handle == h ? s : nil;
+}
+
+#if BLOOD_IOS_HAS_DEFAULT_APP
+static uint64_t defaultOpen(const uint8_t *snap, size_t snapLen) {
+    return blood_ios_open(snap, (uint64_t)snapLen);
+}
+static uint32_t defaultEvent(uint64_t handle, uint32_t kind, uint32_t mods, int32_t a, int32_t b,
+                             uint64_t nowNs, bool reduceMotion,
+                             const uint8_t *payload, size_t payloadLen) {
+    return blood_ios_event(handle, kind, mods, a, b, nowNs, reduceMotion,
+                           payload, (uint64_t)payloadLen);
+}
+static uint64_t defaultSnapshot(uint64_t handle, uint8_t *out, size_t cap) {
+    return blood_ios_snapshot(handle, out, (uint64_t)cap);
+}
+static BloodIosCallbacks defaultCallbacks(void) {
+    return (BloodIosCallbacks){
+        .open = defaultOpen,
+        .close = blood_ios_close,
+        .event = defaultEvent,
+        .snapshot = defaultSnapshot,
+        .last_trap_code = blood_last_trap_code,
+        .last_trap_msg = blood_last_trap_msg,
+    };
+}
+#else
+static BloodIosCallbacks defaultCallbacks(void) {
+    return (BloodIosCallbacks){ 0 };
+}
+#endif
+
+static int32_t lastTrapCode(const BloodIosCallbacks *cb) {
+    return cb->last_trap_code ? cb->last_trap_code() : 0;
+}
+
+static const char *lastTrapMsg(const BloodIosCallbacks *cb) {
+    const char *msg = cb->last_trap_msg ? cb->last_trap_msg() : NULL;
+    return msg ? msg : "";
 }
 
 float blood_ui_measure_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, uint64_t weight,
@@ -309,6 +353,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
+    _callbacks = defaultCallbacks();
     // Only the system input session lives here. Blood paints the entire field.
     _input = [[UITextField alloc] initWithFrame:CGRectZero];
     _input.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -336,13 +381,18 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     _link.paused = YES;
+    [self updateLinkFrameRate];
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     [self resume:nil];
 }
 
 - (void)dealloc {
     [self clearActiveTextInputResponder];
-    if (_handle) blood_ios_close(_handle);
+    if (_handle) {
+        uint64_t h = _handle;
+        _handle = 0;
+        if (_callbacks.close) _callbacks.close(h);
+    }
     if (_renderer) ui_metal_destroy(_renderer);
 }
 
@@ -370,19 +420,34 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     return YES;
 }
 
+- (void)updateLinkFrameRate {
+    if (!_link) return;
+    NSInteger maxHz = self.window.screen.maximumFramesPerSecond;
+    if (maxHz > 60) {
+        float maxFps = (float)maxHz;
+        // Match shell_mac.m's 80 Hz floor, clamped so min <= preferred <= max.
+        float minFps = fminf(80.0f, maxFps);
+        _link.preferredFrameRateRange = CAFrameRateRangeMake(minFps, maxFps, maxFps);
+    } else {
+        _link.preferredFrameRateRange = CAFrameRateRangeDefault;
+    }
+}
+
 - (void)updateLinkPaused {
-    _link.paused = _suspended ||
+    BOOL canDispatch = _callbacks.event && (_handle || _callbacks.open);
+    _link.paused = _suspended || !canDispatch ||
         (!_retry && !_pendingResize && !_flingActive && !_wantsFrame);
 }
 
-// Returns NO only when a pending terminal Scroll was attempted and send: returned NO.
+// Returns NO when a pending terminal Scroll could not be sent (suspended or send: returned NO).
 - (BOOL)flushPendingScrollEnd {
     uint32_t mods = _pendingScrollEndMods;
     if (!mods) return YES;
+    if (_suspended) return NO;
     _pendingScrollEndMods = 0;
     if (!_renderer) return YES;
     if (![self send:Scroll mods:mods a:0 b:0 text:nil]) {
-        if (!_suspended && !blood_last_trap_code()) _pendingScrollEndMods = mods;
+        if (!_suspended && !lastTrapCode(&_callbacks)) _pendingScrollEndMods = mods;
         return NO;
     }
     return YES;
@@ -411,6 +476,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 - (void)resume:(NSNotification *)notification {
     (void)notification;
     _suspended = NO;
+    [self updateLinkFrameRate];
     _size = CGSizeZero;
     [self setNeedsLayout];
 }
@@ -421,10 +487,21 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
         [self updateLinkPaused];
         return;
     }
+    if (!_callbacks.event || (!_handle && !_callbacks.open)) {
+        if (!_handle) NSLog(@"Cannot open Blood snapshot: missing open or event callback");
+        _retry = NO;
+        [self updateLinkPaused];
+        return;
+    }
     if (!_handle) {
-        NSData *data = [NSData dataWithContentsOfURL:_snapshotURL];
-        _handle = blood_ios_open(data.bytes, data.length);
-        if (!_handle) { NSLog(@"Cannot open Blood snapshot: %s", blood_last_trap_msg()); return; }
+        NSData *data = _snapshotURL ? [NSData dataWithContentsOfURL:_snapshotURL] : nil;
+        uint64_t opened = _callbacks.open((const uint8_t *)data.bytes, (size_t)data.length);
+        if (!opened) {
+            NSLog(@"Cannot open Blood snapshot: %s", lastTrapMsg(&_callbacks));
+            [self updateLinkPaused];
+            return;
+        }
+        _handle = opened;
     }
     BOOL wasFlushing = _flushingResize;
     _flushingResize = YES;
@@ -494,7 +571,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     _scale = scale;
     uint32_t mods = _finger ? ResizeKeepTouch : 0;
     if (![self send:Resize mods:mods a:fixed(size.width) b:fixed(size.height) text:nil] &&
-        !_suspended && !blood_last_trap_code()) {
+        !_suspended && _callbacks.event && !lastTrapCode(&_callbacks)) {
         _retry = YES;
     }
     _flushingResize = wasFlushing;
@@ -593,6 +670,11 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 }
 
 - (void)tick:(CADisplayLink *)link {
+    if (!_callbacks.event || (!_handle && !_callbacks.open)) {
+        _retry = NO;
+        [self updateLinkPaused];
+        return;
+    }
     if (_pendingResize) {
         [self flushPendingResize];
         return;
@@ -710,7 +792,9 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 
 - (BOOL)send:(uint32_t)kind mods:(uint32_t)mods a:(int32_t)a b:(int32_t)b
         text:(NSData *)text atNs:(uint64_t)nowNs {
-    if (_suspended || !_renderer || !_handle || !NSThread.isMainThread) return NO;
+    if (_suspended || !_renderer || !_handle || !_callbacks.event || !NSThread.isMainThread) {
+        return NO;
+    }
     if (_inFlight) {
         if (kind == Resize) {
             _pendingResize = YES;
@@ -726,13 +810,13 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     if (kind == Resize) _retry = NO;
     _inFlight = YES;
     [active setObject:self forKey:key];
-    uint32_t requests = blood_ios_event(handle, kind, mods, a, b, nowNs,
-                                        UIAccessibilityIsReduceMotionEnabled(),
-                                        text.bytes, text.length);
+    uint32_t requests = _callbacks.event(handle, kind, mods, a, b, nowNs,
+                                         UIAccessibilityIsReduceMotionEnabled(),
+                                         (const uint8_t *)text.bytes, (size_t)text.length);
     if ([active objectForKey:key] == self) [active removeObjectForKey:key];
     _inFlight = NO;
-    if (blood_last_trap_code()) {
-        NSLog(@"Blood frame failed: %s", blood_last_trap_msg());
+    if (lastTrapCode(&_callbacks)) {
+        NSLog(@"Blood frame failed: %s", lastTrapMsg(&_callbacks));
         [self clearActiveTextInputResponder];
         [self clearFling];
         _pendingResize = NO;
@@ -746,12 +830,13 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
     [self updateLinkPaused];
     if (kind == Down && _finger) _controlDrag = (requests & Dragging) != 0;
     else if (!_finger) _controlDrag = NO;
-    if (requests & Snapshot) {
+    if ((requests & Snapshot) && _callbacks.snapshot && _snapshotURL) {
         NSMutableData *data = [NSMutableData dataWithLength:8192];
-        uint64_t n = blood_ios_snapshot(_handle, data.mutableBytes, data.length);
+        uint64_t n = _callbacks.snapshot(_handle, (uint8_t *)data.mutableBytes,
+                                         (size_t)data.length);
         if (n > data.length) {
             data.length = n;
-            n = blood_ios_snapshot(_handle, data.mutableBytes, data.length);
+            n = _callbacks.snapshot(_handle, (uint8_t *)data.mutableBytes, (size_t)data.length);
         }
         NSError *error = nil;
         if (n && n <= data.length) data.length = n;
@@ -830,6 +915,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
+    if (_suspended) return;
     UITouch *touch = touches.anyObject;
     if (!touch) return;
     CGPoint p = [touch locationInView:self];
@@ -923,7 +1009,7 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
                  endTime >= lastMove && (endTime - lastMove) <= kScrollStaleDt;
     if (fresh && isfinite(vel.x) && isfinite(vel.y) &&
         hypot(vel.x, vel.y) >= kScrollMinFlingVelocity &&
-        !_suspended && _renderer && _handle && !blood_last_trap_code()) {
+        !_suspended && _renderer && _handle && !lastTrapCode(&_callbacks)) {
         _flingVelocity = vel;
         _flingRemainder = CGPointZero;
         _flingTime = endTime > 0 ? endTime : CACurrentMediaTime();
@@ -1011,15 +1097,31 @@ static BOOL validSurfaceGeometry(CGSize size, CGFloat scale) {
 
 @implementation BloodViewController {
     NSURL *_url;
+    BloodIosCallbacks _callbacks;
+    BOOL _hasCallbacks;
 }
 - (instancetype)initWithSnapshotURL:(NSURL *)url {
-    if ((self = [super initWithNibName:nil bundle:nil])) _url = url;
+    return [self initWithSnapshotURL:url callbacks:NULL];
+}
+- (instancetype)initWithCallbacks:(const BloodIosCallbacks *)callbacks {
+    return [self initWithSnapshotURL:nil callbacks:callbacks];
+}
+- (instancetype)initWithSnapshotURL:(NSURL *)url
+                          callbacks:(const BloodIosCallbacks *)callbacks {
+    if ((self = [super initWithNibName:nil bundle:nil])) {
+        _url = url;
+        if (callbacks) {
+            _callbacks = *callbacks;
+            _hasCallbacks = YES;
+        }
+    }
     return self;
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
     BloodSurface *surface = [[BloodSurface alloc] initWithFrame:CGRectZero];
     surface.snapshotURL = _url;
+    if (_hasCallbacks) surface.callbacks = _callbacks;
     surface.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:surface];
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;

@@ -25,6 +25,10 @@ priv const DAG_SIDECAR_MAX_REFILLS: u64 = 3
 /// Deriver programs a DAG wave decodes once for every lane (`horizon_warm_program` keeps as many).
 priv const DAG_PROGRAMS_MAX: u64 = 64
 
+/// Epochs without any `.Expand` claim dispatched or in flight before shared decoded deriver
+/// programs are retired. Each burst of `.Expand` work re-warms only the programs it reads.
+priv const DAG_PROGRAMS_IDLE_EPOCHS: u64 = 64
+
 /// How long Thread 0 waits on its packets before it checks that none of them trapped.
 priv const DAG_WAIT_NS: u64 = 5_000_000
 
@@ -234,6 +238,9 @@ priv struct DagSched {
     priv warm: Vec<blood_core.DefId> = []
     priv programs: Map<blood_core.DefId, DagProgram> = Map.new()
     priv by_digest: Map<blood_core.ContentDigest, DagProgram> = Map.new()
+    // `.Expand` claims dispatched and not yet admitted, and the newest epoch one was active.
+    priv expand_flight: u64 = 0
+    priv last_expand_ep: u64 = 0
     // How much of each append-only wave table the epochs already hold.
     priv computed: u64 = 0
     priv digests: u64 = 0
@@ -905,7 +912,15 @@ priv fn dag_accept<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.store_v2.Session, mut read_scope: blood.store_v2.Session.ReadScope, mut wave: Wave, mut sched: DagSched, mut state: DagState, stage: S, move d: DagDone,
 ) needs { std.sys.Fs } fails { QueryFault } {
     let DagDone { tasks, groups, replies, lane, retire_gen, .. } = move d
-    for c in tasks.view_of() { let _ = sched.flight.remove(c.product) }
+    let had_expand = false
+    for c in tasks.view_of() {
+        let _ = sched.flight.remove(c.product)
+        if c.product.phase is .Expand {
+            had_expand = true
+            if sched.expand_flight != 0 { sched.expand_flight -= 1 }
+        }
+    }
+    if had_expand { sched.last_expand_ep = sched.epoch }
     for g in groups.view_of() { for p in g.members.view_of() { let _ = sched.flight.remove(p) } }
     if groups.len() > tasks.len() || replies.timing.calls != tasks.len() { fail QueryFault.SchedulerFault }
     let slots: Vec<Option<Ticket>> = [.None for _ in 0..tasks.len()]
@@ -945,6 +960,12 @@ priv fn dag_accept<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     // A lane goes back to the pool only while the wave stays clean (`frontier_batch`).
     dag_share_check(mut sched, mut wave)
     if shared && sched.share {
+        if sched.programs.len() == 0 && sched.expand_flight == 0 {
+            dag_clear_lane_programs(mut lane)
+            if had_expand {
+                for i in 0..sched.lanes.len() { dag_clear_lane_programs(mut sched.lanes[i]) }
+            }
+        }
         lane.trim(sched.width, true)
         sched.lanes.push(move lane)
     }
@@ -969,6 +990,24 @@ priv fn dag_lane_programs(mut lane: Lane, shared: Map<blood_core.DefId, DagProgr
     for id in ids {
         if lane.memo.programs.remove(id) is .Some(old) && old.index < lane.programs.len() { lane.programs[old.index] = [] }
     }
+}
+
+/// Release every locally decoded deriver program held on `lane`.
+priv fn dag_clear_lane_programs(mut lane: Lane) {
+    if lane.memo.programs.len() == 0 && lane.programs.len() == 0 { return }
+    lane.memo.programs = Map.new()
+    lane.programs = []
+}
+
+/// Count `.Expand` claims in `packets` (the only phase that calls `FrontReads.derive`).
+priv fn dag_expand_count(packets: [DagPacket]) -> u64 {
+    let count = 0u64
+    for pkt in packets {
+        for c in pkt.tasks.view_of() {
+            if c.product.phase is .Expand { count += 1u64 }
+        }
+    }
+    count
 }
 
 /// A fresh packet for `fence`, on a lane a finished packet handed back when one is free.
@@ -1055,12 +1094,18 @@ priv fn dag_dispatch(
     }
     // Retire stale programs and warm before `dag_sync` moves new rows into the unpublished batch.
     dag_retire(mut sched, mut state, mut wave)
+    let expand_count = dag_expand_count(packets.view_of())
     if sched.share {
-        let expand = false
-        for k in 0..packets.len() {
-            for c in packets[k].tasks.view_of() { if c.product.phase is .Expand { expand = true } }
+        if expand_count != 0 {
+            dag_warm_programs(mut sched, mut state, mut wave, head, true)
+        } else if sched.expand_flight != 0 {
+            sched.last_expand_ep = sched.epoch
+        } else if dag_programs_idle(sched) {
+            dag_retire_programs(mut sched, mut state)
+            for k in 0..packets.len() { dag_clear_lane_programs(mut packets[k].lane) }
         }
-        dag_warm_programs(mut sched, mut state, mut wave, head, expand)
+    } else if sched.programs.len() != 0 || sched.by_digest.len() != 0 {
+        dag_retire_programs(mut sched, mut state)
     }
     dag_sync(mut sched, mut state, mut wave)?
     dag_publish(mut sched, mut state, store, mut wave)
@@ -1079,6 +1124,8 @@ priv fn dag_dispatch(
     let n = packets.len()
     sched.ep_live.insert(sched.epoch, (sched.ep_live.get_cloned(sched.epoch) ?? 0) + n)
     sched.in_flight += n
+    sched.expand_flight += expand_count
+    if expand_count != 0 { sched.last_expand_ep = sched.epoch }
     if sched.in_flight > sched.peak { sched.peak = sched.in_flight }
 }
 
@@ -1429,6 +1476,28 @@ priv fn dag_program_decode(
         })
     }
     move dec.value
+}
+
+/// Whether shared deriver programs (or queued warm requests) have sat idle for
+/// `DAG_PROGRAMS_IDLE_EPOCHS` epochs with no `.Expand` claim in flight.
+priv fn dag_programs_idle(sched: DagSched) -> bool {
+    (sched.programs.len() != 0 || sched.by_digest.len() != 0 || sched.warm.len() != 0) &&
+        sched.expand_flight == 0 &&
+        sched.epoch > sched.last_expand_ep &&
+        sched.epoch - sched.last_expand_ep >= DAG_PROGRAMS_IDLE_EPOCHS
+}
+
+/// Withdraw every shared deriver program at `sched.epoch` so `dag_reclaim` frees its decoded box
+/// once packets reading `<= sched.epoch` finish, and drop queued warm requests and idle-lane
+/// program caches. Callers publish a new epoch via `dag_publish` before dispatching new packets.
+priv fn dag_retire_programs(mut sched: DagSched, mut state: DagState) {
+    sched.warm.clear()
+    for i in 0..sched.lanes.len() { dag_clear_lane_programs(mut sched.lanes[i]) }
+    if sched.programs.len() == 0 && sched.by_digest.len() == 0 { return }
+    for id in sched.programs.keys_view() { state.programs.remove(id) }
+    for alias in sched.by_digest.values_view() { state.progs.retire(alias.item, sched.epoch) }
+    sched.programs.clear()
+    sched.by_digest.clear()
 }
 
 /// Decode each deriver program a lane asked for, and on an Expand dispatch each one newly
