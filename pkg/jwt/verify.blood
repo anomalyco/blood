@@ -70,14 +70,14 @@ priv fn split_compact(token: [u8], limits: Limits) -> CompactSpans fails { Error
 }
 
 /// Zero-copy duplicate-key tracker storing up to 16 unescaped key spans directly as
-/// `(off, len)` offsets into `raw`, spilling to `Set<str>` only on >16 custom keys or
+/// `(off, len)` offsets into `raw`, spilling to `std.BTreeSet<str>` only on >16 custom keys or
 /// backslash-escaped keys.
 priv struct KeyTracker {
     priv offs: [u32; 16]
     priv lens: [u16; 16]
     priv count: u64
     priv spilled: bool
-    priv spill: Set<str>
+    priv spill: std.BTreeSet<str>
 }
 
 @inline
@@ -87,7 +87,7 @@ priv fn KeyTracker.new() -> KeyTracker {
         lens: [0u16; 16],
         count: 0,
         spilled: false,
-        spill: Set.new(),
+        spill: std.BTreeSet.new(),
     }
 }
 
@@ -114,7 +114,7 @@ priv fn KeyTracker.insert_owned(
     segment: Segment,
 ) -> bool fails { Error } {
     t.spill_existing(raw, segment)?
-    if t.spill.contains_str(s) { return false }
+    if t.spill.contains(s) { return false }
     let _ = t.spill.insert(move s)
     true
 }
@@ -132,7 +132,7 @@ priv fn KeyTracker.insert_span(
         let s = try { std.bytes.to_str(raw[key_off..key_off + klen])? } catch {
             std.Malformed { at } => fail .InvalidJson { segment, at }
         }
-        if t.spill.contains_str(s) { return false }
+        if t.spill.contains(s) { return false }
         let _ = t.spill.insert(move s)
         return true
     }
@@ -587,31 +587,22 @@ priv fn classify_reg_claim_3(k: [u8]) -> u8 {
     0u8
 }
 
-/// Parses payload JSON strictly into registered [[Claims]], rejecting duplicate keys, invalid
-/// types, and excess fields/audience entries.
-priv fn parse_claims_json(raw: [u8], limits: Limits) -> Claims fails { Error } {
-    try { parse_claims_json_inner(raw, limits)? } catch {
-        std.json.Bad { at, .. } => fail .InvalidJson { segment: .Payload, at }
-        _ => ?
-    }
-}
-
-priv fn parse_claims_json_inner(raw: [u8], limits: Limits) -> Claims fails { Error, std.json.Bad } {
-    let p = std.json.Pull.with_surrogates(raw, .Reject)
-    p.enter_object()?
-    let tracker = KeyTracker.new()
-    // Bitmask for registered claims: 1=iss, 2=sub, 4=aud, 8=exp, 16=nbf, 32=iat, 64=jti
-    let seen_reg: u8 = 0u8
-    let claims = Claims.empty()
-    let fields: u64 = 0
-
+/// Advances `p` past unknown payload fields (tracking duplicates and `max_fields`) and returns the
+/// next unique registered claim bit, or `.None` at end of object.
+@inline
+priv fn next_reg_claim_bit(
+    mut p: std.json.Pull,
+    raw: [u8],
+    mut tracker: KeyTracker,
+    mut seen_reg: u8,
+    mut fields: u64,
+    max_fields: u64,
+) -> Option<u8> fails { Error, std.json.Bad } {
     while true {
         let before = p.offset()
-        let .Some(raw_key) = p.next_field_key()? else { break }
+        let .Some(raw_key) = p.next_field_key()? else { return .None }
         fields += 1
-        if fields > limits.max_payload_fields {
-            fail .TokenTooLarge { max: limits.max_payload_fields, actual: fields }
-        }
+        if fields > max_fields { fail .TokenTooLarge { max: max_fields, actual: fields } }
         let reg_bit = classify_reg_claim_3(raw_key)
         if reg_bit == 0u8 {
             if raw_key.find_byte_opt('\\') is .Some(_) {
@@ -636,6 +627,33 @@ priv fn parse_claims_json_inner(raw: [u8], limits: Limits) -> Claims fails { Err
         }
         if (seen_reg & reg_bit) != 0u8 { fail .DuplicateKey { segment: .Payload } }
         seen_reg |= reg_bit
+        return .Some(reg_bit)
+    }
+    .None
+}
+
+/// Parses payload JSON strictly into registered [[Claims]], rejecting duplicate keys, invalid
+/// types, and excess fields/audience entries.
+priv fn parse_claims_json(raw: [u8], limits: Limits) -> Claims fails { Error } {
+    try { parse_claims_json_inner(raw, limits)? } catch {
+        std.json.Bad { at, .. } => fail .InvalidJson { segment: .Payload, at }
+        _ => ?
+    }
+}
+
+priv fn parse_claims_json_inner(raw: [u8], limits: Limits) -> Claims fails { Error, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_object()?
+    let tracker = KeyTracker.new()
+    // Bitmask for registered claims: 1=iss, 2=sub, 4=aud, 8=exp, 16=nbf, 32=iat, 64=jti
+    let seen_reg: u8 = 0u8
+    let claims = Claims.empty()
+    let fields: u64 = 0
+
+    while true {
+        let .Some(reg_bit) = next_reg_claim_bit(
+            mut p, raw, mut tracker, mut seen_reg, mut fields, limits.max_payload_fields,
+        )? else { break }
         if reg_bit == 8u8 {
             claims.exp = .Some(read_numeric_date(mut p, .Exp, false)?)
         } else if reg_bit == 1u8 {
@@ -674,21 +692,29 @@ priv fn validate_str_claim_eq(
     false
 }
 
-/// Returns `(matched_want, non_empty)` for the `aud` claim without allocating.
+@derive(Copy)
+priv enum SeenAudience {
+    Absent,
+    Empty,
+    Unmatched,
+    Matched,
+}
+
+/// Observes the `aud` claim against `policy` without allocating.
 priv fn validate_aud_in_place(
     mut p: std.json.Pull,
     mut val_scratch: std.bytes.Bytes,
-    want_opt: Option<str>,
+    policy: Validation.AudiencePolicy,
     max_entries: u64,
-) -> (bool, bool) fails { Error, std.json.Bad } {
+) -> SeenAudience fails { Error, std.json.Bad } {
     match p.peek_kind()? {
         .Str => {
             let sb = p.read_str_bytes(mut val_scratch)?
-            if want_opt is .Some(want) {
+            if policy is .Contains(want) {
                 let wb: [u8] = want
-                return (sb.eq(wb), true)
+                if sb.eq(wb) { return .Matched }
             }
-            (false, true)
+            .Unmatched
         }
         .Array => {
             p.enter_array()?
@@ -703,13 +729,19 @@ priv fn validate_aud_in_place(
                 }
                 let sb = p.read_str_bytes(mut val_scratch)?
                 if !matched {
-                    if want_opt is .Some(want) {
+                    if policy is .Contains(want) {
                         let wb: [u8] = want
                         if sb.eq(wb) { matched = true }
                     }
                 }
             }
-            (matched, n_aud > 0)
+            if n_aud == 0 {
+                .Empty
+            } else if matched {
+                .Matched
+            } else {
+                .Unmatched
+            }
         }
         .Null | .Bool | .Number | .Object => fail .InvalidClaimType { claim: .Aud },
     }
@@ -739,41 +771,13 @@ priv fn validate_payload_json_in_place_inner(
     let iat_val: Option<i64> = .None
     let iss_ok = false
     let sub_ok = false
-    let aud_ok = false
-    let aud_non_empty = false
+    let seen_aud: SeenAudience = .Absent
     let fields: u64 = 0
 
     while true {
-        let before = p.offset()
-        let .Some(raw_key) = p.next_field_key()? else { break }
-        fields += 1
-        if fields > limits.max_payload_fields {
-            fail .TokenTooLarge { max: limits.max_payload_fields, actual: fields }
-        }
-        let reg_bit = classify_reg_claim_3(raw_key)
-        if reg_bit == 0u8 {
-            if raw_key.find_byte_opt('\\') is .Some(_) {
-                let decoded = std.json.key_str(raw_key)?
-                let dec_b: [u8] = decoded
-                reg_bit = classify_reg_claim_3(dec_b)
-                if reg_bit == 0u8 {
-                    if !tracker.insert_owned(raw, move decoded, .Payload)? {
-                        fail .DuplicateKey { segment: .Payload }
-                    }
-                    p.skip_value()?
-                    continue
-                }
-            } else {
-                let koff = key_start_after(raw, before)
-                if !tracker.insert_span(raw, koff, raw_key.len(), .Payload)? {
-                    fail .DuplicateKey { segment: .Payload }
-                }
-                p.skip_value()?
-                continue
-            }
-        }
-        if (seen_reg & reg_bit) != 0u8 { fail .DuplicateKey { segment: .Payload } }
-        seen_reg |= reg_bit
+        let .Some(reg_bit) = next_reg_claim_bit(
+            mut p, raw, mut tracker, mut seen_reg, mut fields, limits.max_payload_fields,
+        )? else { break }
         if reg_bit == 8u8 {
             exp_val = .Some(read_numeric_date(mut p, .Exp, false)?)
         } else if reg_bit == 1u8 {
@@ -781,9 +785,7 @@ priv fn validate_payload_json_in_place_inner(
         } else if reg_bit == 2u8 {
             sub_ok = validate_str_claim_eq(mut p, mut val_scratch, .Sub, validation.subject)?
         } else if reg_bit == 4u8 {
-            let (m, ne) = validate_aud_in_place(mut p, mut val_scratch, validation.audience, limits.max_audience_entries)?
-            aud_ok = m
-            aud_non_empty = ne
+            seen_aud = validate_aud_in_place(mut p, mut val_scratch, validation.audience, limits.max_audience_entries)?
         } else if reg_bit == 16u8 {
             nbf_val = .Some(read_numeric_date(mut p, .Nbf, true)?)
         } else if reg_bit == 32u8 {
@@ -797,43 +799,14 @@ priv fn validate_payload_json_in_place_inner(
     }
 
     // Apply validation checks in exact deterministic order matching `validate_claims`.
-    match exp_val {
-        .Some(exp) => {
-            if !is_not_expired(exp, validation.now, validation.leeway) {
-                fail .Expired { exp, now: validation.now }
-            }
-        }
-        .None => if validation.require_exp { fail .MissingClaim { claim: .Exp } },
-    }
-    match nbf_val {
-        .Some(nbf) => {
-            if !is_at_or_before_now(nbf, validation.now, validation.leeway) {
-                fail .NotYetValid { nbf, now: validation.now }
-            }
-        }
-        .None => if validation.require_nbf { fail .MissingClaim { claim: .Nbf } },
-    }
-    match iat_val {
-        .Some(iat) => {
-            if validation.reject_future_iat && !is_at_or_before_now(iat, validation.now, validation.leeway) {
-                fail .IssuedInFuture { iat, now: validation.now }
-            }
-        }
-        .None => if validation.require_iat { fail .MissingClaim { claim: .Iat } },
-    }
+    validate_time_claims(exp_val, nbf_val, iat_val, validation)?
     if validation.issuer is .Some(_) {
         if (seen_reg & 1u8) == 0u8 { fail .MissingClaim { claim: .Iss } }
         if !iss_ok { fail .InvalidIssuer }
     } else if validation.require_iss && (seen_reg & 1u8) == 0u8 {
         fail .MissingClaim { claim: .Iss }
     }
-    if validation.audience is .Some(_) {
-        if (seen_reg & 4u8) == 0u8 { fail .MissingClaim { claim: .Aud } }
-        if !aud_ok { fail .InvalidAudience }
-    } else if validation.require_aud {
-        if (seen_reg & 4u8) == 0u8 { fail .MissingClaim { claim: .Aud } }
-        if !aud_non_empty { fail .InvalidAudience }
-    }
+    check_audience(seen_aud, validation.audience)?
     if validation.subject is .Some(_) {
         if (seen_reg & 2u8) == 0u8 { fail .MissingClaim { claim: .Sub } }
         if !sub_ok { fail .InvalidSubject }
@@ -845,46 +818,81 @@ priv fn validate_payload_json_in_place_inner(
     }
 }
 
+@inline
+priv fn validate_time_claims(
+    exp_val: Option<i64>,
+    nbf_val: Option<i64>,
+    iat_val: Option<i64>,
+    validation: Validation,
+) fails { Error } {
+    let now = validation.now
+    let leeway = validation.leeway
+    if exp_val is .Some(exp) {
+        if !is_not_expired(exp, now, leeway) { fail .Expired { exp, now } }
+    } else if validation.require_exp {
+        fail .MissingClaim { claim: .Exp }
+    }
+    if nbf_val is .Some(nbf) {
+        if !is_at_or_before_now(nbf, now, leeway) { fail .NotYetValid { nbf, now } }
+    } else if validation.require_nbf {
+        fail .MissingClaim { claim: .Nbf }
+    }
+    if iat_val is .Some(iat) {
+        if validation.reject_future_iat && !is_at_or_before_now(iat, now, leeway) {
+            fail .IssuedInFuture { iat, now }
+        }
+    } else if validation.require_iat {
+        fail .MissingClaim { claim: .Iat }
+    }
+}
+
+/// Shared RFC 7519 §4.1.3 audience check for both [[validate_claims]] and the in-place path.
+@inline
+priv fn check_audience(
+    seen: SeenAudience,
+    policy: Validation.AudiencePolicy,
+) fails { Error } {
+    match policy {
+        .Absent => {
+            if !(seen is .Absent) { fail .InvalidAudience }
+        }
+        .Contains(_) => match seen {
+            .Absent => fail .MissingClaim { claim: .Aud },
+            .Empty | .Unmatched => fail .InvalidAudience,
+            .Matched => (),
+        },
+        .RequireNonEmpty => match seen {
+            .Absent => fail .MissingClaim { claim: .Aud },
+            .Empty => fail .InvalidAudience,
+            .Unmatched | .Matched => (),
+        },
+        .Any => (),
+    }
+}
+
 /// Validates registered `claims` against `validation` using the supplied `validation.now`
 /// timestamp and `validation.leeway` (overflow-safe).
 pub fn validate_claims(claims: Claims, validation: Validation) fails { Error } {
-    match claims.exp {
-        .Some(exp) => {
-            if !is_not_expired(exp, validation.now, validation.leeway) {
-                fail .Expired { exp, now: validation.now }
-            }
-        }
-        .None => if validation.require_exp { fail .MissingClaim { claim: .Exp } },
-    }
-    match claims.nbf {
-        .Some(nbf) => {
-            if !is_at_or_before_now(nbf, validation.now, validation.leeway) {
-                fail .NotYetValid { nbf, now: validation.now }
-            }
-        }
-        .None => if validation.require_nbf { fail .MissingClaim { claim: .Nbf } },
-    }
-    match claims.iat {
-        .Some(iat) => {
-            if validation.reject_future_iat && !is_at_or_before_now(iat, validation.now, validation.leeway) {
-                fail .IssuedInFuture { iat, now: validation.now }
-            }
-        }
-        .None => if validation.require_iat { fail .MissingClaim { claim: .Iat } },
-    }
+    validate_time_claims(claims.exp, claims.nbf, claims.iat, validation)?
     if validation.issuer is .Some(want) {
         let .Some(actual) = claims.iss else { fail .MissingClaim { claim: .Iss } }
         if actual != want { fail .InvalidIssuer }
     } else if validation.require_iss && claims.iss is .None {
         fail .MissingClaim { claim: .Iss }
     }
-    if validation.audience is .Some(want) {
-        let .Some(actual) = claims.aud else { fail .MissingClaim { claim: .Aud } }
-        if !actual.contains(want) { fail .InvalidAudience }
-    } else if validation.require_aud {
-        let .Some(actual) = claims.aud else { fail .MissingClaim { claim: .Aud } }
-        if actual.is_empty() { fail .InvalidAudience }
+    let seen_aud: SeenAudience = match claims.aud {
+        .None => .Absent,
+        .Some(actual) => {
+            if actual.is_empty() {
+                .Empty
+            } else if validation.audience is .Contains(want) {
+                if actual.contains(want) { .Matched } else { .Unmatched }
+            } else {
+                .Unmatched
+            }
+        }
     }
+    check_audience(seen_aud, validation.audience)?
     if validation.subject is .Some(want) {
         let .Some(actual) = claims.sub else { fail .MissingClaim { claim: .Sub } }
         if actual != want { fail .InvalidSubject }
@@ -912,7 +920,7 @@ priv fn verify_header_and_signature(
     bytes: [u8],
     key: VerifyingKey,
     validation: Validation,
-) -> (Header, CompactSpans) fails { Error } {
+) -> (Header, CompactSpans) needs { crypto.Crypto } fails { Error } {
     if validation.allowed_algorithms.is_empty() { fail .EmptyAlgorithmPolicy }
     if key.is_wiped() { fail .KeyWiped }
     let spans = split_compact(bytes, validation.limits)?
@@ -971,7 +979,7 @@ pub fn verify_claims(
     token: str,
     key: VerifyingKey,
     validation: Validation,
-) -> VerifiedClaims fails { Error } {
+) -> VerifiedClaims needs { crypto.Crypto } fails { Error } {
     let bytes: [u8] = token
     let (header, spans) = verify_header_and_signature(bytes, key, validation)?
     let pay_b64 = bytes[spans.dot1 + 1..spans.dot2]
@@ -1016,7 +1024,7 @@ priv fn decode_and_validate_payload(
 
 /// Verifies a compact JWT's signature and registered claims, returning the verified header,
 /// registered [[Claims]], and strict-JSON `payload_json`.
-pub fn verify(token: str, key: VerifyingKey, validation: Validation) -> Token fails { Error } {
+pub fn verify(token: str, key: VerifyingKey, validation: Validation) -> Token needs { crypto.Crypto } fails { Error } {
     let bytes: [u8] = token
     let (header, spans) = verify_header_and_signature(bytes, key, validation)?
     let (claims, payload_json) = decode_and_validate_payload(bytes[spans.dot1 + 1..spans.dot2], validation)?
@@ -1024,7 +1032,7 @@ pub fn verify(token: str, key: VerifyingKey, validation: Validation) -> Token fa
 }
 
 /// Verifies a compact JWT using a caller-supplied signature callback for external algorithms
-/// (such as `RS256`, `ES256`, or `PS384`), keeping `pkg/jwt` at `caps: []` with zero dependencies.
+/// (such as `RS256`, `ES256`, or `PS384`), without requiring `crypto.Crypto` or extra dependencies.
 ///
 /// Enforces RFC 8725 defenses before invoking `verify_sig`:
 /// - `allowed_algs` must be non-empty (else [[Error.EmptyAlgorithmPolicy]]) and must not contain
@@ -1141,7 +1149,7 @@ pub fn verify_typed<T: std.Json>(
     token: str,
     key: VerifyingKey,
     validation: Validation,
-) -> TypedToken<T> fails { Error } {
+) -> TypedToken<T> needs { crypto.Crypto } fails { Error } {
     let bytes: [u8] = token
     let (header, spans) = verify_header_and_signature(bytes, key, validation)?
     let pay_b64 = bytes[spans.dot1 + 1..spans.dot2]

@@ -21,12 +21,12 @@ pub fn SidecarMark.none() -> SidecarMark { SidecarMark {} }
 pub fn SidecarMark.is_active(m: SidecarMark) -> bool { m.state is .Active { .. } }
 
 /// Whether `s` can safely pair its lent image with a cursor-matched empty sidecar while workers
-/// read the lent image. Requires a published snapshot (`generation >= 1`, `durable_count > 1`,
+/// read the lent image. Requires a published snapshot (`log_gen >= 1`, `durable_count > 1`,
 /// non-empty `dir`), no uncommitted staged objects (`mark() == 0`), no mounted backing pack
 /// (`!mounted()`, covering both `std_prefix` and full `backing`), and an enabled `backing.idx`
 /// lookup path (preventing repeated full-pack scans and 2x RAM duplication).
 pub fn Session.can_sidecar(s: Session) -> bool {
-    s.anchor.fence.generation.value != 0
+    s.anchor.log_gen != 0
         && s.durable_count > 1
         && s.dir != ""
         && s.store.pages.mark() == 0
@@ -34,12 +34,17 @@ pub fn Session.can_sidecar(s: Session) -> bool {
         && !s.backing_index_disabled
 }
 
-priv fn empty_sentinel(a: blood_core.ContentDigest, b: blood_core.ContentDigest, c: blood_core.ContentDigest) -> Store {
-    for w in 0u64..4u64 {
+priv fn scope_in(avoid: [blood_core.ContentDigest], scope: blood_core.ContentDigest) -> bool {
+    for a in avoid { if a == scope { return true } }
+    false
+}
+
+priv fn empty_sentinel(avoid: [blood_core.ContentDigest]) -> Store {
+    for w in 0u64..avoid.len() + 1u64 {
         let s = Store.new(w, "")
-        if s.scope != a && s.scope != b && s.scope != c { return move s }
+        if !scope_in(avoid, s.scope) { return move s }
     }
-    Store.new(4u64, "")
+    Store.new(avoid.len() + 1u64, "")
 }
 
 /// Swap `s`'s `Store` out for lending to read-only workers, installing a cursor-matched
@@ -52,7 +57,7 @@ priv fn empty_sentinel(a: blood_core.ContentDigest, b: blood_core.ContentDigest,
 pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
     let fence = s.store.fence()
     if !s.can_sidecar() {
-        let sentinel = empty_sentinel(fence.scope, s.anchor.fence.scope, fence.scope)
+        let sentinel = empty_sentinel([fence.scope, s.anchor.fence.scope, s.owner().scope])
         let image = s.swap_view(move sentinel)
         return (move image, SidecarMark.none())
     }
@@ -115,10 +120,12 @@ pub fn Session.abort_sidecar(mut s: Session, mark: SidecarMark, lent_scope: bloo
     let _ = mark
     let cur_scope = s.store.fence().scope
     let anchor_scope = s.anchor.fence.scope
+    let owner_scope = s.owner().scope
     s.store = Store.new(0, "")
     s.release_heap()
-    if s.store.scope == cur_scope || s.store.scope == lent_scope || s.store.scope == anchor_scope {
-        s.store = empty_sentinel(cur_scope, lent_scope, anchor_scope)
+    let avoid = [cur_scope, lent_scope, anchor_scope, owner_scope]
+    if scope_in(avoid, s.store.scope) {
+        s.store = empty_sentinel(avoid)
         s.history_len = s.store.versions.len()
     }
 }
@@ -286,6 +293,16 @@ priv fn prepare_admit(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
         let chain = ancestors(s.store, tip) ?? return
         if !chain.contains(base.id()) { return }
     }
+    prepare_admit_at(mut s, fd, mut bfd, base, tip, edits)?
+}
+
+/// Shared radix-page and body pre-admission walk for [[prepare_admit]] and lazy
+/// [[Session.prepare_genesis]] (which passes `tip = base` at `serial == 0`, `issued == 0`).
+priv fn prepare_admit_at(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    base: blood_core.Snapshot, tip: blood_core.Snapshot, edits: [blood_core.EditOp],
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let rebasing = base != tip
     if !(admit_page_soft(mut s, fd, mut bfd, tip.indexes)?) { return }
     let ix = s.store.pages.indexes(tip) ?? return
     let pa = prepare_admit_new()
@@ -371,10 +388,12 @@ priv fn prepare_counted(mut s: Session, base: blood_core.Snapshot, move edits: V
         s.store.retry.clear()
         s.store.demand = .None
     }
+    if s.anchor.log_gen == std.u64.MAX { return (.Err(.InvalidBatch), 0) }
     let fd = read_part(s.dir, s.anchor.format, "objects")?
     defer std.sys.close_quiet(move fd)
     let bfd: Option<std.os.Fd> = .None
     defer close_backing_fd(move bfd)
+    ensure_heads_verified_with(mut s, fd)?
     if s.sparse && (!s.latest || s.current() != base) { admit_history_with(mut s, fd)? }
     prepare_admit(mut s, fd, mut bfd, base, edits.view_of())?
     let attempts = 0u64
@@ -387,7 +406,10 @@ priv fn prepare_counted(mut s: Session, base: blood_core.Snapshot, move edits: V
         }
         break outcome
     }
-    if result is .Ok(_) { s.clear_backing_genesis_table() }
+    if result is .Ok(_) {
+        if s.store.serial <= s.anchor.log_gen { s.store.serial = s.anchor.log_gen + 1 }
+        s.clear_backing_genesis_table()
+    }
     (result, attempts)
 }
 
@@ -402,8 +424,12 @@ pub fn Session.prepare(mut s: Session, base: blood_core.Snapshot, move edits: Ve
 /// A staged library prefix and its seal belong to the cursor that staged them:
 /// a moved cursor must never pin pages for a tree it no longer heads.
 pub fn Session.checkout(mut s: Session, at: blood_core.Snapshot) needs { std.sys.Fs } fails { blood_core.SourceFault, DiskFault, std.sys.IoError } {
+    if s.anchor.log_gen == std.u64.MAX { fail blood_core.SourceFault.Exhausted }
+    s.read_epoch += 1
     s.admit_history()?
+    ensure_heads_verified(mut s)?
     s.store.select(at)?
+    if s.store.serial <= s.anchor.log_gen { s.store.serial = s.anchor.log_gen + 1 }
     s.prefix = 0
     s.seal = .None
     s.clear_backing_genesis_table()
@@ -494,6 +520,138 @@ priv fn admit_input_with(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.F
     }
 }
 
+/// Create an empty [[Session.ReadScope]] without performing I/O. Descriptors are
+/// opened lazily on the first cold [[Session.fetch_input_in]] call and must be
+/// released via [[Session.ReadScope.close]].
+pub fn Session.ReadScope.new() -> Session.ReadScope {
+    Session.ReadScope {
+        obj: .None, back: .None, back_kind: .Absent, back_path: "", back_stamp: .None,
+        dir: "", std_backing_dir: .None, anchor: .None, epoch: 0u64,
+    }
+}
+
+/// Consume `scope` and close any cached descriptors through the active `std.sys.Fs`.
+pub fn Session.ReadScope.close(move scope: Session.ReadScope) needs { std.sys.Fs } {
+    let Session.ReadScope { obj, back, .. } = move scope
+    close_backing_fd(move back)
+    close_backing_fd(move obj)
+}
+
+priv fn clear_read_scope(mut scope: Session.ReadScope) needs { std.sys.Fs } {
+    let back = std.mem.replace<Option<std.os.Fd>>(mut scope.back, .None)
+    let obj = std.mem.replace<Option<std.os.Fd>>(mut scope.obj, .None)
+    scope.back_kind = .Absent
+    scope.back_path = ""
+    scope.back_stamp = .None
+    scope.anchor = .None
+    scope.dir = ""
+    scope.std_backing_dir = .None
+    close_backing_fd(move back)
+    close_backing_fd(move obj)
+}
+
+priv fn read_scope_std_matches(scope: Session.ReadScope, want: ReadBackKind, g: StdIndex) -> bool {
+    let .Some(st) = scope.back_stamp else { return false }
+    scope.back_kind == want && scope.back_path == g.path && same_stat_stamp(st, g.stamp)
+}
+
+priv fn read_scope_matches(scope: Session.ReadScope, s: Session) -> bool {
+    if scope.obj is .None || scope.epoch != s.read_epoch { return false }
+    if scope.anchor != .Some(s.anchor) || scope.dir != s.dir { return false }
+    if scope.std_backing_dir != s.std_backing_dir { return false }
+    if scope.back is .None { return true }
+    if s.anchor.log_gen == 0u64 {
+        if !has_lazy_std_prefix(s.store.pages) { return false }
+        let .Some(g) = s.store.pages.std_prefix else { return false }
+        return read_scope_std_matches(scope, .LazyPrefix, g)
+    }
+    if s.std_backing_index is .Some(g) { return read_scope_std_matches(scope, .Sealed, g) }
+    if !(scope.back_kind is .Local) { return false }
+    match (scope.back_stamp, s.backing_index) {
+        (.Some(st), .Some(idx)) => same_stat_stamp(st, idx.stamp)
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn take_or_open_read_fds(
+    s: Session, mut scope: Session.ReadScope,
+) -> (std.os.Fd, Option<std.os.Fd>, u64) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if read_scope_matches(scope, s) {
+        if std.mem.replace<Option<std.os.Fd>>(mut scope.obj, .None) is .Some(fd) {
+            let bfd = std.mem.replace<Option<std.os.Fd>>(mut scope.back, .None)
+            scope.back_kind = .Absent
+            return (move fd, move bfd, s.read_epoch)
+        }
+    }
+    clear_read_scope(mut scope)
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    (move fd, .None, s.read_epoch)
+}
+
+priv fn stamp_read_scope_std(mut scope: Session.ReadScope, kind: ReadBackKind, g: StdIndex) {
+    scope.back_kind = kind
+    if scope.back_path != g.path { scope.back_path = g.path.clone() }
+    scope.back_stamp = .Some(g.stamp)
+}
+
+priv fn store_read_fds(
+    s: Session, mut scope: Session.ReadScope,
+    move fd: std.os.Fd, move bfd: Option<std.os.Fd>, start_epoch: u64,
+) needs { std.sys.Fs } {
+    if s.read_epoch != start_epoch {
+        close_backing_fd(move bfd)
+        std.sys.close_quiet(move fd)
+        return
+    }
+    if bfd is .None {
+        scope.back_kind = .Absent; scope.back_path = ""; scope.back_stamp = .None
+    } else if s.anchor.log_gen == 0u64 {
+        if has_lazy_std_prefix(s.store.pages) && s.store.pages.std_prefix is .Some(g) {
+            stamp_read_scope_std(mut scope, .LazyPrefix, g)
+        } else {
+            scope.back_kind = .Absent; scope.back_path = ""; scope.back_stamp = .None
+        }
+    } else if s.std_backing_index is .Some(g) {
+        stamp_read_scope_std(mut scope, .Sealed, g)
+    } else {
+        scope.back_kind = .Local; scope.back_path = ""
+        scope.back_stamp = match s.backing_index { .Some(idx) => .Some(idx.stamp), .None => .None }
+    }
+    let prev_back = std.mem.replace<Option<std.os.Fd>>(mut scope.back, move bfd)
+    let prev_obj = std.mem.replace<Option<std.os.Fd>>(mut scope.obj, .Some(move fd))
+    close_backing_fd(move prev_back)
+    close_backing_fd(move prev_obj)
+    if scope.dir != s.dir { scope.dir = s.dir.clone() }
+    if scope.std_backing_dir != s.std_backing_dir { scope.std_backing_dir = s.std_backing_dir.clone() }
+    scope.anchor = .Some(s.anchor)
+    scope.epoch = s.read_epoch
+}
+
+/// Admit `key`'s missing pages into `s`, reusing and updating `scope`'s owned
+/// descriptors while `s`'s anchor, directory, backing identity, and `read_epoch`
+/// match. Any fault (including an early `input_demand` failure) closes `scope`'s
+/// cached descriptors before returning.
+priv fn admit_input_in(
+    mut s: Session, mut scope: Session.ReadScope, key: blood_core.InputKey,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let miss = {
+        errdefer clear_read_scope(mut scope)
+        input_demand(s, key)?
+    }
+    let .Some(address) = miss else { return }
+    let (fd, bfd, start_epoch) = take_or_open_read_fds(s, mut scope)?
+    {
+        errdefer {
+            close_backing_fd(move bfd)
+            std.sys.close_quiet(move fd)
+        }
+        s.load_page(fd, mut bfd, address)?
+        admit_input_with(mut s, fd, mut bfd, key)?
+    }
+    store_read_fds(s, mut scope, move fd, move bfd, start_epoch)
+}
+
 /// Admit `key`'s missing pages into `s`. Opens `objects` at most once (zero times
 /// when already resident) and closes it before returning: `Session` is not linear
 /// and holds no open descriptors between calls, avoiding leaks and pinned packs.
@@ -507,22 +665,428 @@ pub fn Session.admit_input(mut s: Session, key: blood_core.InputKey) needs { std
     admit_input_with(mut s, fd, mut bfd, key)?
 }
 
+priv enum AdmitBatchFault {
+    Disk(DiskFault)
+    Io(std.sys.IoError)
+}
+
+/// Run [[Session.admit_objects_batch]] without touching `bfd` or backing state;
+/// on any fault, replay `keys[start..]` in caller order so the first failing key
+/// and its exact fault win, re-raising the original fault if replay does not
+/// reproduce it (for example, a transient read error or a batch-only tied-prefix
+/// boundary check).
+priv fn admit_objects_or_replay(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    keys: [blood_core.InputKey], start: u64, digests: [blood_core.ContentDigest],
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let outcome: Result<bool, AdmitBatchFault> = try {
+        Result<bool, AdmitBatchFault>.Ok(s.admit_objects_batch(fd, digests)?)
+    } catch {
+        DiskFault.Corrupt => .Err(.Disk(.Corrupt))
+        DiskFault.Superseded => .Err(.Disk(.Superseded))
+        DiskFault.Interrupted => .Err(.Disk(.Interrupted))
+        DiskFault.Limit => .Err(.Disk(.Limit))
+        DiskFault.Unavailable => .Err(.Disk(.Unavailable))
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path }))
+    }
+    match move outcome {
+        .Ok(all_found) => all_found
+        .Err(orig) => {
+            for j in start..keys.len() { admit_input_with(mut s, fd, mut bfd, keys[j])? }
+            match move orig {
+                .Disk(d) => fail d
+                .Io(e) => fail e
+            }
+        }
+    }
+}
+
 /// Admit every missing page across `keys` while holding at most one scoped
 /// `objects` descriptor (zero opens when every key is already resident).
-/// Preserves `DiskFault.Superseded` via `read_part` when the incarnation retired.
+/// Preserves `DiskFault.Superseded` via `read_part` when the incarnation retired,
+/// resolves backing-pack misses in `keys` order outside the speculative batch,
+/// and replays in `keys` order on any batch fault (re-raising the original fault
+/// if replay does not reproduce it).
 pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
-    for i in 0..keys.len {
+    if keys.len() >= ADMIT_BATCH_MIN { s.store.prepare_routing() }
+    for i in 0..keys.len() {
         let .Some(address) = input_demand(s, keys[i])? else { continue }
         let fd = read_part(s.dir, s.anchor.format, "objects")?
         defer std.sys.close_quiet(move fd)
         let bfd: Option<std.os.Fd> = .None
         defer close_backing_fd(move bfd)
-        s.load_page(fd, mut bfd, address)?
-        admit_input_with(mut s, fd, mut bfd, keys[i])?
-        for j in i + 1..keys.len {
-            admit_input_with(mut s, fd, mut bfd, keys[j])?
+        let rem = keys.len() - i
+        if rem < ADMIT_BATCH_MIN {
+            s.load_page(fd, mut bfd, address)?
+            admit_input_with(mut s, fd, mut bfd, keys[i])?
+            for j in i + 1..keys.len() {
+                admit_input_with(mut s, fd, mut bfd, keys[j])?
+            }
+            return
+        }
+        if admit_radix_batch(mut s, fd, mut bfd, keys, i)? { return }
+        let pending: Vec<u64> = Vec.with_capacity(rem)
+        for j in i..keys.len() { pending.push(j) }
+        let next: Vec<(u64, blood_core.ContentDigest)> = []
+        let level: Vec<blood_core.ContentDigest> = []
+        let deferred: Vec<u64> = []
+        let min_deferred = keys.len()
+        while pending.len() != 0u64 {
+            next.clear()
+            level.clear()
+            let probe_failed = for idx in pending.view_of() {
+                let probed: Option<Option<blood_core.ContentDigest>> = try input_demand(s, keys[idx])
+                let .Some(miss) = probed else { break true }
+                if miss is .Some(addr) {
+                    next.push((idx, addr))
+                    // Deduplicate exactly until `ADMIT_BATCH_MIN` distinct digests are seen so
+                    // scalar-vs-batch selection uses the true distinct count in caller order.
+                    if level.len() < ADMIT_BATCH_MIN {
+                        let dup = for h in level.view_of() { if h == addr { break true } } else { false }
+                        if !dup { level.push(addr) }
+                    } else if level[level.len() - 1u64] != addr {
+                        level.push(addr)
+                    }
+                }
+            } else { false }
+            if probe_failed {
+                for j in i..keys.len() { admit_input_with(mut s, fd, mut bfd, keys[j])? }
+                return
+            }
+            if level.len() == 0u64 { break }
+            if level.len() < ADMIT_BATCH_MIN {
+                // Fewer than `ADMIT_BATCH_MIN` distinct pages: resolve required scalar reads in
+                // exact caller order without speculative replay, stopping before any later key
+                // once a key still needs a deeper page (so deeper levels can batch next round).
+                if min_deferred < next[0].0 {
+                    deferred.sort_unstable()
+                    let keep: Vec<u64> = []
+                    for d in deferred.view_of() {
+                        if d < next[0].0 { admit_input_with(mut s, fd, mut bfd, keys[d])? }
+                        else { keep.push(d) }
+                    }
+                    deferred = move keep
+                    min_deferred = if deferred.len() == 0u64 { keys.len() } else { deferred[0] }
+                }
+                pending.clear()
+                let stopped = for t in 0..next.len() {
+                    let (idx, addr) = next[t]
+                    if idx > min_deferred { break t }
+                    if !s.store.pages.has(addr) && !load_objects_page_into(
+                        s.frames.view_of(), s.base, fd, addr,
+                        mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+                    )? {
+                        admit_input_with(mut s, fd, mut bfd, keys[idx])?
+                        continue
+                    }
+                    if input_demand(s, keys[idx])? is .Some(_) { break t }
+                } else { next.len() }
+                for t in stopped..next.len() { pending.push(next[t].0) }
+                s.store.prepare_routing()
+                continue
+            }
+            let all_found = admit_objects_or_replay(mut s, fd, mut bfd, keys, i, level.view_of())?
+            pending.clear()
+            if all_found {
+                for (idx, _) in next.view_of() { pending.push(idx) }
+            } else {
+                for (idx, addr) in next.view_of() {
+                    if s.store.pages.has(addr) {
+                        pending.push(idx)
+                    } else {
+                        if idx < min_deferred { min_deferred = idx }
+                        deferred.push(idx)
+                    }
+                }
+            }
+            if pending.len() != 0u64 { s.store.prepare_routing() }
+        }
+        if deferred.len() != 0u64 {
+            deferred.sort_unstable()
+            for idx in deferred.view_of() { admit_input_with(mut s, fd, mut bfd, keys[idx])? }
+            s.store.prepare_routing()
         }
         return
+    }
+}
+
+/// Radix slot count (`DIR_FANOUT * DIR_FANOUT = 4096`) and minimum remaining key count before
+/// [[Session.admit_inputs]] routes a pure `ix.names` batch once into an exact 4,096-bit slot mask
+/// instead of re-probing `input_demand` (and re-hashing `route`) per key at every tree level.
+priv const ADMIT_NAMES_BUCKETS: u64 = DIR_FANOUT * DIR_FANOUT
+
+/// Minimum remaining key count before [[Session.admit_inputs]] routes a pure `image.bindings`
+/// batch once into the 4,096-bit slot mask. At 256 keys, a cold 64-way mid tier almost always
+/// exceeds `ADMIT_BATCH_MIN`, and requested leaves are validated in place without indexing all
+/// 4,096 slots.
+priv const ADMIT_BINDINGS_MIN: u64 = 256
+
+/// Single-tree radix batch accepted by [[admit_radix_batch]].
+@derive(Copy, Eq)
+priv enum RadixBatchKind { Names, Bindings }
+
+/// Classify `keys` when every entry targets the same single-tree lookup with `argument: .None`
+/// and meets that tree's minimum batch size.
+priv fn classify_radix_batch(keys: [blood_core.InputKey]) -> Option<RadixBatchKind> {
+    if keys.len() < ADMIT_BINDINGS_MIN { return .None }
+    let first = keys[0]
+    if !(first.argument is .None) { return .None }
+    if first.kind is .Binding && first.subject is .Member(_) {
+        for k in keys {
+            if !(k.kind is .Binding) || !(k.argument is .None) || !(k.subject is .Member(_)) {
+                return .None
+            }
+        }
+        return .Some(.Bindings)
+    }
+    if keys.len() < ADMIT_NAMES_BUCKETS { return .None }
+    if !(first.kind is .Candidates) || !(first.subject is .Bucket(_)) { return .None }
+    for k in keys {
+        if !(k.kind is .Candidates) || !(k.argument is .None) || !(k.subject is .Bucket(_)) {
+            return .None
+        }
+    }
+    .Some(.Names)
+}
+
+/// Record the exact 12-bit [[route]] slot of every key in a pure `kind` batch into `seen`
+/// (word `r >> 6` is the mid slot, bit `r & 63` is the leaf slot), returning the distinct slot
+/// count. Stops hashing once all 4,096 slots are set.
+priv fn collect_radix_routes(
+    kind: RadixBatchKind, keys: [blood_core.InputKey], mut seen: [u64; 64],
+) -> u64 {
+    let distinct: u64 = 0
+    let buf: [u8; 40] = [0u8; 40]
+    for k in keys {
+        if distinct == ADMIT_NAMES_BUCKETS { break }
+        let klen = match (kind, k.subject) {
+            (.Names, .Bucket(h)) => pack_digest(h, mut buf)
+            (.Bindings, .Member(id)) => pack_def_id(id, mut buf)
+            _ => continue
+        }
+        let r = route(buf[0..klen])
+        let word = r >> 6
+        let bit = 1u64 << (r & 63)
+        if (seen[word] & bit) == 0 {
+            seen[word] = seen[word] | bit
+            distinct += 1
+        }
+    }
+    distinct
+}
+
+/// Collect distinct missing mid-page digests for every non-empty word in `seen`. Returns `false`
+/// when any requested mid slot is marked `.Damaged`.
+priv fn collect_missing_mids(
+    pages: Forest, rr: RootRoute, seen: [u64; 64], mut out: Vec<blood_core.ContentDigest>,
+) -> bool {
+    for m in 0..DIR_FANOUT {
+        if seen[m] == 0 { continue }
+        match rr.mids[m] {
+            .Empty | .Ready(_) => ()
+            .Damaged(_) => return false
+            .Pending(mid_h) => {
+                if !pages.has(mid_h) {
+                    let dup = for h in out.view_of() {
+                        if h == mid_h { break true }
+                    } else { false }
+                    if !dup { out.push(mid_h) }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Collect missing non-zero leaf-page digests for every bit set in `seen`. Returns `false` when
+/// any requested mid slot is still `.Pending` or `.Damaged`.
+priv fn collect_missing_leaves(
+    pages: Forest, rr: RootRoute, seen: [u64; 64], mut out: Vec<blood_core.ContentDigest>,
+) -> bool {
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match rr.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let leaf_h = rr.leaves[base + l]
+                    if !leaf_h.is_zero() && !pages.has(leaf_h) {
+                        out.push(leaf_h)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether every mid and leaf slot marked in `seen` is decoded and either empty or indexed in `rr`
+/// (so [[Forest.read]] serves every key in those slots via [[leaf_range_indexed]] without failing).
+priv fn radix_route_valid_for(
+    rr: RootRoute, root: blood_core.ContentDigest, seen: [u64; 64],
+) -> bool {
+    if rr.root != root || !(rr.top is .Ready) { return false }
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match rr.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let idx = base + l
+                    if idx >= rr.leaf_states.len() { return false }
+                    if !(rr.leaf_states[idx] is .Empty | .Ready { .. }) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether every mid and leaf slot marked in `seen` is decoded and either empty, already indexed
+/// in `rr`, or a resident leaf whose cells pass [[leaf_range]] without allocating `leaf_states` or
+/// populating `pending_leaves` for unrequested slots.
+priv fn radix_leaves_valid(
+    pages: Forest, rr: RootRoute, root: blood_core.ContentDigest, seen: [u64; 64],
+) -> bool {
+    if rr.root != root || !(rr.top is .Ready) { return false }
+    for m in 0..DIR_FANOUT {
+        let mask = seen[m]
+        if mask == 0 { continue }
+        match rr.mids[m] {
+            .Empty => ()
+            .Pending(_) | .Damaged(_) => return false
+            .Ready(base) => {
+                for l in 0..DIR_FANOUT {
+                    if (mask & (1u64 << l)) == 0 { continue }
+                    let idx = base + l
+                    let leaf_h = rr.leaves[idx]
+                    if leaf_h.is_zero() { continue }
+                    if idx < rr.leaf_states.len() {
+                        match rr.leaf_states[idx] {
+                            .Ready { .. } => continue
+                            .Damaged => return false
+                            .Pending | .Empty => ()
+                        }
+                    }
+                    let .Ok(raw) = (try pages.bytes(leaf_h)) else { return false }
+                    if (try leaf_range(raw, [])) is .Err(_) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Admit the tree root (plus `head.indexes` for `.Names`) and strictly the `mid` and `leaf` pages
+/// requested by `keys[start..]` from `objects` (never reading unrequested slots). Wide `.Names`
+/// batches then index resident leaves once via [[store_prepare_routing_for_wave]]; `.Bindings`
+/// batches refresh directories only and validate the requested leaves in place via
+/// [[radix_leaves_valid]] so sparse lookups avoid registering unrequested slots in
+/// `pending_leaves`. Because every batched digest is required
+/// by at least one key in `keys[start..]`, both levels reuse [[admit_objects_or_replay]]
+/// unchanged: faults on `head.indexes` and the tree root propagate directly (both are required by
+/// `keys[start]`), batch faults replay `keys[start..]` in caller order and re-raise if replay does
+/// not reproduce them, and levels with fewer than `ADMIT_BATCH_MIN` distinct missing digests,
+/// backing misses, or unindexed/damaged requested slots return `false` for the caller-order loop.
+priv fn admit_radix_batch(
+    mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>,
+    keys: [blood_core.InputKey], start: u64,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let tail = keys[start..keys.len()]
+    let .Some(kind) = classify_radix_batch(tail) else { return false }
+    let head = s.current()
+    let root = match kind {
+        .Bindings => head.image.bindings
+        .Names => {
+            if head.indexes.is_zero() { return false }
+            if !s.store.pages.has(head.indexes) && !load_objects_page_into(
+                s.frames.view_of(), s.base, fd, head.indexes,
+                mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+            )? {
+                return false
+            }
+            let decoded: Option<Indexes> = try s.store.pages.indexes(head)
+            let .Some(ix) = decoded else { return false }
+            ix.names
+        }
+    }
+    if root.is_zero() {
+        s.store.prepare_routing()
+        return true
+    }
+    if !s.store.pages.has(root) && !load_objects_page_into(
+        s.frames.view_of(), s.base, fd, root,
+        mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+    )? {
+        return false
+    }
+    s.store.prepare_routing()
+    let top_ready = match kind {
+        .Names => s.store.pages.route.names.root == root && s.store.pages.route.names.top is .Ready
+        .Bindings => {
+            s.store.pages.route.bindings.root == root &&
+                s.store.pages.route.bindings.top is .Ready
+        }
+    }
+    if !top_ready { return false }
+    let seen: [u64; 64] = [0; 64]
+    if collect_radix_routes(kind, tail, mut seen) < ADMIT_BATCH_MIN { return false }
+    let need_mids: Vec<blood_core.ContentDigest> = []
+    let mids_ok = match kind {
+        .Names => collect_missing_mids(
+            s.store.pages, s.store.pages.route.names, seen, mut need_mids,
+        )
+        .Bindings => collect_missing_mids(
+            s.store.pages, s.store.pages.route.bindings, seen, mut need_mids,
+        )
+    }
+    if !mids_ok { return false }
+    if need_mids.len() != 0 {
+        if need_mids.len() < ADMIT_BATCH_MIN { return false }
+        let all_mids = admit_objects_or_replay(
+            mut s, fd, mut bfd, keys, start, need_mids.view_of(),
+        )?
+        // Decode newly admitted `objects` mid pages even on a backing-pack miss so the fallback
+        // loop reads `rr.leaves` instead of rescanning `.Pending` mid pages per key.
+        s.store.prepare_routing()
+        if !all_mids { return false }
+    }
+    let need_leaves: Vec<blood_core.ContentDigest> = []
+    let leaves_ok = match kind {
+        .Names => collect_missing_leaves(
+            s.store.pages, s.store.pages.route.names, seen, mut need_leaves,
+        )
+        .Bindings => collect_missing_leaves(
+            s.store.pages, s.store.pages.route.bindings, seen, mut need_leaves,
+        )
+    }
+    if !leaves_ok { return false }
+    if need_leaves.len() != 0 {
+        // cache-key: order-independent: deduplicates missing leaf digests before batch I/O
+        need_leaves.sort_unstable_by { a, b => digest_order(a, b) }
+        need_leaves.dedup()
+        if need_leaves.len() < ADMIT_BATCH_MIN { return false }
+        // Requested mids are already `.Ready`, and `prepare_routing` is directory-only, so a
+        // leaf-tier miss returns straight to the caller-order fallback.
+        if !admit_objects_or_replay(mut s, fd, mut bfd, keys, start, need_leaves.view_of())? {
+            return false
+        }
+    }
+    match kind {
+        .Names => {
+            store_prepare_routing_for_wave(mut s.store)
+            radix_route_valid_for(s.store.pages.route.names, root, seen)
+        }
+        .Bindings => {
+            s.store.prepare_routing()
+            radix_leaves_valid(s.store.pages, s.store.pages.route.bindings, root, seen)
+        }
     }
 }
 
@@ -819,23 +1383,36 @@ priv fn admit_batch_base(mut s: Session, fd: std.os.Fd, tree: IndexTree, missing
     flush_admit_jobs(mut s, mut st)?
 }
 
-/// Admit every non-zero digest in `digests` not yet resident in `s.store.pages`. For small lists
-/// delegates to [[Session.load_page]]; for large batches sorts by `digest_order`, reads
-/// overlapping 128-object blocks in contiguous spans following [[object_lookup_tier]], and verifies
-/// digests in bounded parallel chunks before inserting via [[forest_admit_verified]].
-priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+/// Admit every non-zero digest in `digests` present in `objects` and not yet resident in
+/// `s.store.pages`, returning `true` when every non-zero digest is resident afterward. Never
+/// touches `backing` or a backing descriptor, so callers can resolve remaining misses in their
+/// own order. For small lists (including after deduplication) delegates to
+/// [[load_objects_page_into]]; for large batches sorts by `digest_order`, reads overlapping
+/// 128-object blocks in contiguous spans following [[object_lookup_tier]], and verifies digests
+/// in bounded parallel chunks before inserting via [[forest_admit_verified]].
+priv fn Session.admit_objects_batch(mut s: Session, fd: std.os.Fd, digests: [blood_core.ContentDigest]) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let missing: Vec<blood_core.ContentDigest> = []
     for h in digests {
         if !h.is_zero() && !s.store.pages.has(h) { missing.push(h) }
     }
-    if missing.len() == 0u64 { return }
-    if missing.len() < ADMIT_BATCH_MIN {
-        for h in missing.view_of() { s.load_page(fd, mut bfd, h)? }
-        return
+    if missing.len() == 0u64 { return true }
+    if missing.len() >= ADMIT_BATCH_MIN {
+        missing.sort_unstable_by { a, b => digest_order(a, b) }
+        missing.dedup()
     }
-    missing.sort_unstable_by { a, b => digest_order(a, b) }
-    missing.dedup()
     let unique = missing.len()
+    if unique < ADMIT_BATCH_MIN {
+        let all_found = true
+        for h in missing.view_of() {
+            if !s.store.pages.has(h) && !load_objects_page_into(
+                s.frames.view_of(), s.base, fd, h,
+                mut s.blocks, mut s.directory, mut s.store.pages, mut s.reads,
+            )? {
+                all_found = false
+            }
+        }
+        return all_found
+    }
     s.store.pages.objects.reserve(unique)
     let width: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
     let st = AdmitBatchState { done: Vec.filled(unique, false), rem: unique, width }
@@ -855,11 +1432,17 @@ priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.o
             }
         }
     }
-    if st.rem != 0u64 {
-        for i in 0u64..unique {
-            if !st.done[i] && !s.store.pages.has(missing[i]) {
-                s.load_page(fd, mut bfd, missing[i])?
-            }
+    st.rem == 0u64
+}
+
+/// Admit every non-zero digest in `digests` not yet resident in `s.store.pages`, batching
+/// `objects` reads via [[Session.admit_objects_batch]] and resolving any remaining misses
+/// (backing-pack pages or missing/corrupt digests) through [[Session.load_page]].
+priv fn Session.admit_batch(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, digests: [blood_core.ContentDigest]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.admit_objects_batch(fd, digests)? { return }
+    for h in digests {
+        if !h.is_zero() && !s.store.pages.has(h) {
+            s.load_page(fd, mut bfd, h)?
         }
     }
 }
@@ -906,19 +1489,39 @@ priv fn admit_image_inner(mut s: Session) needs { std.sys.Fs } fails { DiskFault
     s.admit_batch(fd, mut bfd, blobs.view_of())?
 }
 
-/// Best-effort cold image pre-admission: loads the head's index and the radix trees a cold DAG
-/// wave needs, plus every definition form blob, returning `false` on the first unreadable or
-/// damaged page instead of raising. Genesis (`durable_count <= 1`, `gen == 0`) and empty-dir
-/// sessions are already resident and return `true` without opening `objects`.
+/// Best-effort cold image pre-admission: loads and verifies (via `blob_id`) `head.indexes`, the
+/// `definitions`, `bindings`, `ix.names`, and `ix.candidates` radix trees, the `ix.members` and
+/// `head.image.assets` root pages only (excluding their descendant pages, asset blobs, and
+/// `ix.retired`, `ix.references`, and `ix.asset_paths`), plus every definition form blob,
+/// returning `false` on the first unreadable or damaged page instead of raising. A mounted lazy
+/// genesis prefix is read and verified in one
+/// pass; other genesis (`durable_count <= 1`, `gen == 0`) and empty-dir sessions are already
+/// resident and return `true` without opening `objects`.
 pub fn Session.admit_image(mut s: Session) -> bool needs { std.sys.Fs } {
-    if s.durable_count <= 1 || s.anchor.fence.generation.value == 0 || s.dir == "" { return true }
+    if has_lazy_std_prefix(s.store.pages) {
+        s.read_epoch += 1
+        let loaded: Option<()> = try admit_std_prefix_full(mut s.store.pages)
+        if loaded is .None { return false }
+    }
+    if s.durable_count <= 1 || s.anchor.log_gen == 0 || s.dir == "" { return true }
     let ok: Option<()> = try admit_image_inner(mut s)
     ok is .Some(_)
 }
 
 /// A consumer holding answers must revalidate the same owner, including ABA.
-pub fn Session.current_on_disk(s: Session) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    disk_anchor(s.dir)?.fence == s.owner()
+/// For `HeadId.Default`, reads only `HEAD` (never `HeadTable`).
+pub fn Session.current_on_disk(
+    s: Session,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let want = s.owner()
+    let a = disk_anchor(s.dir)?
+    if s.head is .Default { return a.fence == want }
+    let .Some((live, entries)) = load_disk_heads_retrying(s.dir, a, .Some(s.anchor))?
+        else { return true }
+    match find_head_entry(entries.view_of(), s.head) {
+        .Some(e) => e.fence == want
+        .None => absent_head_matches(live.fence.scope, live.std_genesis, s.head, want)
+    }
 }
 
 /// Owned across the next admission. None means the pinned source actually
@@ -1023,6 +1626,24 @@ pub fn Session.fetch_input(mut s: Session, fence: blood_core.PublishFence, key: 
     s.store.prepare_routing()
     try { return copy_input(s.view(), fence.head, key)? } catch {
         blood_core.SourceFault.Unavailable => s.admit_input(key)?
+        _ => ?
+    }
+    s.store.prepare_routing()
+    copy_input(s.view(), fence.head, key)?
+}
+
+/// Scoped counterpart to [[Session.fetch_input]] that reuses `scope`'s owned
+/// `objects` and backing-pack descriptors across cold single-key misses. Any
+/// admission fault closes `scope`'s cached descriptors; a resident read or
+/// `Superseded` fence check leaves `scope` untouched.
+pub fn Session.fetch_input_in(
+    mut s: Session, mut scope: Session.ReadScope,
+    fence: blood_core.PublishFence, key: blood_core.InputKey,
+) -> InputValue needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    if s.view().fence() != fence { fail blood_core.SourceFault.Superseded }
+    s.store.prepare_routing()
+    try { return copy_input(s.view(), fence.head, key)? } catch {
+        blood_core.SourceFault.Unavailable => admit_input_in(mut s, mut scope, key)?
         _ => ?
     }
     s.store.prepare_routing()

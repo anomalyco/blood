@@ -13,11 +13,12 @@
 #   check      cold, then warm
 #   show       `show --sig SYMBOL` names the symbol's signature
 #   map        `map --sig` lists the package's public surface
-#   lint       cold, then warm: `0 lint findings`, exit 0
+#   lint       cold, then warm: exit 0, 0 errors/warnings (advice allowed), warm == cold
 #   test       cold: passed >= N, failed=0, refused=0
 #              warm: executed=0, cached == passed, failed=0, refused=0
-#              warm --json: every picked test is tier Pure and cached (a test that loses
-#              TestTier.Pure is never cached, so the warm loop silently pays for every test again)
+#              warm --json: every picked test is tier Pure or TargetPure (with at least one Pure)
+#              and cached (both tiers are verdict-cached, see #8992; Sandboxed, RunDependent,
+#              and HostEffectful remain rejected by this gate)
 #   test --engine vm -k TEXT
 #              the VM still executes and passes a fixed handful of tests (no cache answer)
 #
@@ -254,8 +255,8 @@ finish
 # show --sig SYMBOL
 run "show --sig" 1500 512 -- show --sig "$show_sym"
 [ "$rc" -eq 0 ] || want "exit $rc"
-short=${show_sym##*.}
-grep -Eq "fn ${short}[(<]" "$out" || want "no signature for fn $short"
+show_re=$(printf '%s\n' "$show_sym" | sed 's/[][\\.*^$()+?{|]/\\&/g')
+grep -Eq "(^|[^A-Za-z0-9_])fn ([^[:space:](<]+\.)*${show_re}[(<]" "$out" || want "no signature for fn $show_sym"
 finish
 
 # map --sig
@@ -265,11 +266,35 @@ n=$(grep -c 'pub fn ' "$out")
 [ "$n" -ge 10 ] || want "only $n pub fn signatures"
 finish
 
+# Succeed iff $1 is valid compact `blood lint` output with 0 errors and 0 warnings
+# (docs/style.md: warnings gate; advice guides review). Matches `render_lint_compact_text`
+# and `render_diag_compact`: either one `ok: 0 lint findings` line, or 1+ `advice lint[...]`
+# lines and nothing else (empty, garbled, warning, error, or mixed output fails closed).
+lint_output_ok() {
+    [ -s "$1" ] || return 1
+    awk '
+        BEGIN { ok_line = 0; advice = 0; bad = 0 }
+        $0 == "ok: 0 lint findings" { ok_line++; next }
+        /^[^:]+(:[0-9]+(:[0-9]+)?)?: advice lint\[[a-z0-9_]+\]( \(.+\))?: .+/ { advice++; next }
+        { bad++ }
+        END {
+            if (bad == 0 && ((ok_line == 1 && advice == 0) || (ok_line == 0 && advice >= 1))) exit 0
+            exit 1
+        }
+    ' "$1"
+}
+
 # lint, cold and warm
+lint_cold_out=
 for phase in cold warm; do
     if [ "$phase" = cold ]; then run 'lint (cold)' 30000 512 -- lint; else run 'lint (warm)' 1500 512 -- lint; fi
     [ "$rc" -eq 0 ] || want "exit $rc"
-    grep -q '0 lint findings' "$out" || want "not '0 lint findings'"
+    lint_output_ok "$out" || want "lint output has errors, warnings, or unexpected format"
+    if [ "$phase" = cold ]; then
+        lint_cold_out=$out
+    else
+        cmp -s "$lint_cold_out" "$out" || want "warm lint output differs from cold"
+    fi
     finish
 done
 
@@ -292,15 +317,18 @@ want_clean_tests
 finish
 warm_summary=$(summary_line)
 
-# test, warm, --json: the cache answers because every test is tier Pure
+# test, warm, --json: the cache answers because every test is tier Pure or TargetPure
 run 'test (warm, --json)' 1500 512 -- --json test
 [ "$rc" -eq 0 ] || want "exit $rc"
 tiers=$(grep -o '"tier":"[A-Za-z]*"' "$out" | sort | uniq -c | awk '{ sub(/"tier":/, "", $2); gsub(/"/, "", $2); printf "%s%s=%s", sep, $2, $1; sep = " " }')
 total=$(grep -o '"tier":"' "$out" | wc -l | tr -d ' ')
 pure=$(grep -o '"tier":"Pure"' "$out" | wc -l | tr -d ' ')
+target_pure=$(grep -o '"tier":"TargetPure"' "$out" | wc -l | tr -d ' ')
+cacheable=$((pure + target_pure))
 hits=$(grep -o '"cached":true' "$out" | wc -l | tr -d ' ')
 [ "$total" = "$cold_passed" ] || want "$total test choices, cold run passed $cold_passed"
-[ "$pure" = "$total" ] || want "tiers $tiers: only $pure/$total Pure"
+[ "$cacheable" -eq "$total" ] || want "tiers $tiers: only $cacheable/$total Pure or TargetPure"
+[ "$pure" -ge 1 ] || want "tiers $tiers: 0/$total Pure (want >= 1)"
 [ "$hits" = "$total" ] || want "only $hits/$total choices cached"
 grep -q '"executed":0,' "$out" || want "executed != 0"
 finish

@@ -1,0 +1,726 @@
+/// Release `--emit ir` and Clang `-O2`/`-O3` regression check for keyed BLAKE3 4-chunk,
+/// partial-tail, and collapse homing and wipe retention in `std/hash.blood`.
+namespace blood.drive
+
+priv const HASH_WIPE_PROBE: str = """
+namespace probe
+
+pub fn main() -> u8 {
+    let key: [u8; 32] = [0x42; 32]
+    let buf = Vec.filled(16385, 0x5au8)
+    let d = std.hash.blake3_keyed(key, buf.view_of())
+    let s = std.hash.blake3_subtree_cv(buf.view_of()[0..4096], 0)
+    (d[0].to_u32() ^ s[0]).to_u8()
+}
+"""
+
+/// Returns the text of the `define hidden` or `define internal` LLVM IR function whose header line
+/// contains `sym`, skipping `available_externally`, `weak`, `linkonce`, `private`, and `.cold.`.
+priv fn hash_wipe_find_fn(ir: str, sym: str) -> Option<str> {
+    let at: u64 = 0
+    while at < ir.len() {
+        let start = std.text.find_from(ir, "define ", at) catch { NotFound => return .None }
+        let nl = std.text.find_from(ir, "\n", start) catch { NotFound => return .None }
+        let header = ir[start..nl]
+        if (start == 0 || ir.byte(start - 1) == '\n')
+            && (header.starts_with("define hidden ") || header.starts_with("define internal "))
+            && header.contains(sym)
+            && !header.contains(".cold.") {
+            let end = std.text.find_from(ir, "\n}", nl) catch { NotFound => return .None }
+            return .Some(ir[start..end + 2].clone())
+        }
+        at = nl + 1
+    }
+    .None
+}
+
+/// Returns whether `ir` defines `sym` (any linkage, including owning and `available_externally`),
+/// skipping `.cold.`.
+priv fn hash_wipe_has_def(ir: str, sym: str) -> bool {
+    for line in std.text.lines_views(ir) {
+        if line.starts_with("define ") && line.contains(sym) && !line.contains(".cold.") {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the raw shard text that owns `sym`, if present in `shards`.
+priv fn hash_wipe_owner_shard(shards: [str], sym: str) -> Option<str> {
+    for s in shards {
+        if hash_wipe_find_fn(s, sym) is .Some { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Promotes only `define internal ` headers matching `syms` to `define hidden ` so a secondary
+/// optimization pass keeps standalone bodies alive (with opaque `flags`) when the unmodified shard
+/// inlines and deletes them.
+priv fn hash_wipe_pin_internal(ir: str, syms: [str]) -> str {
+    let prefix = "define internal "
+    let out = ""
+    for line in std.text.lines_views(ir) {
+        let pin = false
+        if line.starts_with(prefix) && !line.contains(".cold.") {
+            for sym in syms {
+                if line.contains(sym) { pin = true; break }
+            }
+        }
+        if pin {
+            out.push("define hidden ")
+            out.push(line[prefix.len()..line.len()])
+        } else {
+            out.push(line)
+        }
+        out.push_byte('\n')
+    }
+    out
+}
+
+/// Runs `clang <level> -S -emit-llvm` on `src_path`, writes `dst_path`, and returns its text.
+priv fn hash_wipe_opt(cc: str, level: str, src_path: str, dst_path: str) -> str
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let opt_out = std.sys.Process.run_status(std.sys.argv_command(
+        [cc.clone(), level.clone(), "-S", "-emit-llvm", "-Wno-override-module", src_path.clone(), "-o", dst_path.clone()]))?
+    if blood.drive_core.exit_code(opt_out.status) != 0 {
+        std.os.eprint("clang $level failed: ${opt_out.stderr}\n") ?? ()
+    }
+    assert blood.drive_core.exit_code(opt_out.status) == 0
+    std.sys.Fs.read_text(dst_path)?
+}
+
+/// Counts non-cold `call` and `invoke` lines in `body` targeting the mangled Blood symbol prefix
+/// `sym`.
+priv fn hash_wipe_call_count(body: str, sym: str) -> u64 {
+    let quoted = "@\"blood$$"
+    quoted.push(sym)
+    let plain = "@blood$$"
+    plain.push(sym)
+    let n: u64 = 0
+    for line in std.text.lines_views(body) {
+        if (line.contains("call ") || line.contains("invoke ")) && !line.contains(".cold.")
+            && (line.contains(quoted) || line.contains(plain)) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Returns whether `body` contains a non-cold call to the mangled Blood symbol prefix `sym`.
+priv fn hash_wipe_calls(body: str, sym: str) -> bool {
+    hash_wipe_call_count(body, sym) > 0
+}
+
+/// Counts volatile zeroing operations (`llvm.memset(..., i8 0, ..., i1 true)` or `store volatile`)
+/// in `body`, ignoring non-zero fills and unrelated intrinsics such as `llvm.cttz(..., i1 true)`.
+priv fn hash_wipe_volatile_ops(body: str) -> u64 {
+    let n: u64 = 0
+    for line in std.text.lines_views(body) {
+        if (line.contains("llvm.memset") && line.contains(", i8 0,") && line.contains("i1 true)"))
+            || line.contains("store volatile ") {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Counts `body`'s own volatile-zero ops and `asm sideeffect` barriers plus `call_count * helper`
+/// for any un-inlined `blake3_wipe_*` helper call (resolved recursively at the same optimization
+/// level in `ir`, capped at depth 4 to cover `output_if_keyed -> output -> words{,16}`). The three
+/// `@inline(always)` wipe helpers may remain as calls only when absent from `owner_raw` (unmirrored
+/// cross-shard declaration), and every resolved helper must retain its own wipe.
+priv fn hash_wipe_sum_with_helpers(
+    body: str, owner_raw: str, shard_raws: [str], ir: str, depth: u64,
+) -> (u64, u64)
+    needs { std.r#test.Asserts }
+{
+    assert depth < 4
+    let bv: u64 = hash_wipe_volatile_ops(body)
+    let ba: u64 = std.text.count(body, "asm sideeffect")
+    let must_inline = [
+        r"std.hash.blake3_wipe_x4$",
+        r"std.hash.blake3_wipe_x4_if_keyed$",
+        r"std.hash.blake3_wipe_output_if_keyed$",
+    ]
+    let helpers = [
+        r"std.hash.blake3_wipe_x4$",
+        r"std.hash.blake3_wipe_x4_if_keyed$",
+        r"std.hash.blake3_wipe_x8$",
+        r"std.hash.blake3_wipe_words$",
+        r"std.hash.blake3_wipe_words16$",
+        r"std.hash.blake3_wipe_g8$",
+        r"std.hash.blake3_wipe_g16$",
+        r"std.hash.blake3_wipe_output$",
+        r"std.hash.blake3_wipe_output_if_keyed$",
+    ]
+    for helper in helpers {
+        let calls = hash_wipe_call_count(body, helper)
+        if calls == 0 { continue }
+        for mi in must_inline {
+            if helper == mi {
+                assert !hash_wipe_has_def(owner_raw, helper)
+            }
+        }
+        let .Some(hb) = hash_wipe_find_fn(ir, helper) else { assert false; return (0, 0) }
+        let .Some(hraw) = hash_wipe_owner_shard(shard_raws, helper) else { assert false; return (0, 0) }
+        let (hv, ha) = hash_wipe_sum_with_helpers(hb, hraw, shard_raws, ir, depth + 1)
+        assert hv + ha >= 2
+        bv += calls * hv
+        ba += calls * ha
+    }
+    (bv, ba)
+}
+
+/// Returns the expected `asm sideeffect` barrier count for one `blake3_wipe_x4` or
+/// `blake3_wipe_x8` invocation inside `body`: the resolved helper's own count when a call remains,
+/// or `inlined_unit` when inlined.
+priv fn hash_wipe_vec_unit(
+    body: str, helper: str, shard_raws: [str], ir: str, inlined_unit: u64,
+) -> u64
+    needs { std.r#test.Asserts }
+{
+    if !hash_wipe_calls(body, helper) { return inlined_unit }
+    let .Some(hb) = hash_wipe_find_fn(ir, helper) else { assert false; return 0 }
+    let .Some(hraw) = hash_wipe_owner_shard(shard_raws, helper) else { assert false; return 0 }
+    let (_, ha) = hash_wipe_sum_with_helpers(hb, hraw, shard_raws, ir, 1)
+    assert ha >= 3
+    ha
+}
+
+/// Asserts no unwiped staging allocas remain and keyed wipes survive in the pinned partial-tail
+/// and peel helpers at a given optimization level (`-O2` or `-O3`). Returns the observed 8-vector
+/// `(x4, x8)` wipe barrier counts from `compress_tail_x{4,8}`.
+priv fn hash_wipe_check_tails(pinned_ir: str, shard_raws: [str]) -> (u64, u64)
+    needs { std.r#test.Asserts }
+{
+    let .Some(t4) = hash_wipe_find_fn(pinned_ir, r"std.hash.compress_tail_x4$")
+        else { assert false; return (0, 0) }
+    assert std.text.count(t4, "alloca [4 x [8 x i32]]") == 0
+    assert std.text.count(t4, "sret([4 x [8 x i32]])") == 0
+    assert !hash_wipe_calls(t4, r"std.hash.unpack_cv4$")
+    assert std.text.count(t4, " = alloca ") == 1
+    assert std.text.count(t4, "alloca [8 x [1 x <4 x i32>]]") == 1
+
+    let .Some(t8) = hash_wipe_find_fn(pinned_ir, r"std.hash.compress_tail_x8$")
+        else { assert false; return (0, 0) }
+    assert std.text.count(t8, "alloca [8 x [8 x i32]]") == 0
+    assert std.text.count(t8, "alloca [8 x i32]") == 0
+    assert std.text.count(t8, "sret([8 x [8 x i32]])") == 0
+    assert std.text.count(t8, "sret([8 x i32])") == 0
+    assert std.text.count(t8, " = alloca ") == 1
+    assert std.text.count(t8, "alloca [8 x [2 x <4 x i32>]]") == 1
+
+    // `push_tail_x4` owns exactly 5 wiped slots: `cvs` (`[4 x [8 x i32]]`), `kv` and `cv15`
+    // (`[8 x [1 x <4 x i32>]]`), `fin` and `tail_cv` (`[8 x i32]`). Each inlined copy of
+    // `finish_tail_chunk_cv_into` (full or partial) adds `base_cv` (`[2 x [1 x <4 x i32>]]`), `r`
+    // (`[4 x [1 x <4 x i32>]]`), and optionally `buf` (`[64 x i8]`, folded away when `rem == 64`),
+    // never an `[8 x i32]` or `[16 x i32]`. Scale both alloca caps and wipe floors by the inlined
+    // copy count so partial inlining does not false-fail and full inlining cannot mask a dropped
+    // caller wipe.
+    let ft_sym = r"std.hash.finish_tail_chunk_cv_into$"
+    let .Some(p4) = hash_wipe_find_fn(pinned_ir, r"std.hash.push_tail_x4$")
+        else { assert false; return (0, 0) }
+    assert std.text.count(p4, "sret([8 x i32])") == 0
+    assert std.text.count(p4, "sret([16 x i32])") == 0
+    assert std.text.count(p4, "sret([4 x [8 x i32]])") == 0
+    assert !hash_wipe_calls(p4, r"std.hash.unpack_cv4$")
+    assert std.text.count(p4, "alloca [4 x [8 x i32]]") == 1
+    assert std.text.count(p4, "alloca [8 x [1 x <4 x i32>]]") == 2
+    assert std.text.count(p4, "alloca [8 x i32]") == 2
+    assert std.text.count(p4, "alloca [16 x i32]") == 0
+    let p4_ft_r = std.text.count(p4, "alloca [4 x [1 x <4 x i32>]]")
+    let p4_ft_buf = std.text.count(p4, "alloca [64 x i8]")
+    assert p4_ft_r <= 3
+    assert p4_ft_buf <= p4_ft_r
+    if !hash_wipe_calls(p4, ft_sym) { assert p4_ft_r >= 1 }
+    assert std.text.count(p4, " = alloca ") <= 5 + 3 * p4_ft_r
+
+    // `push_tail_x8` owns exactly 5 wiped slots: `g` (`[8 x [8 x i32]]`), `cv15`
+    // (`[8 x [2 x <4 x i32>]]`), and `c`, `fin`, `tail_cv` (`[8 x i32]`).
+    let .Some(p8) = hash_wipe_find_fn(pinned_ir, r"std.hash.push_tail_x8$")
+        else { assert false; return (0, 0) }
+    assert std.text.count(p8, "sret([8 x i32])") == 0
+    assert std.text.count(p8, "sret([16 x i32])") == 0
+    assert std.text.count(p8, "sret([8 x [8 x i32]])") == 0
+    assert std.text.count(p8, "alloca [8 x [8 x i32]]") == 1
+    assert std.text.count(p8, "alloca [8 x [2 x <4 x i32>]]") == 1
+    assert std.text.count(p8, "alloca [8 x i32]") == 3
+    assert std.text.count(p8, "alloca [16 x i32]") == 0
+    let p8_ft_r = std.text.count(p8, "alloca [4 x [1 x <4 x i32>]]")
+    let p8_ft_buf = std.text.count(p8, "alloca [64 x i8]")
+    assert p8_ft_r <= 7
+    assert p8_ft_buf <= p8_ft_r
+    if !hash_wipe_calls(p8, ft_sym) { assert p8_ft_r >= 1 }
+    assert std.text.count(p8, " = alloca ") <= 5 + 3 * p8_ft_r
+
+    // `peel_small_chunks` owns only the 2 homed, wiped `compress_chunk` outputs (`c0`, `c1`).
+    let .Some(ps) = hash_wipe_find_fn(pinned_ir, r"std.hash.peel_small_chunks$")
+        else { assert false; return (0, 0) }
+    assert std.text.count(ps, "alloca [8 x i32]") == 2
+    assert std.text.count(ps, " = alloca ") == 2
+
+    // `finish_tail_chunk_cv_into` owns only `base_cv`, `buf`, and `r` (all 3 wiped when keyed).
+    let .Some(ft) = hash_wipe_find_fn(pinned_ir, ft_sym)
+        else { assert false; return (0, 0) }
+    assert std.text.count(ft, "alloca [8 x i32]") == 0
+    assert std.text.count(ft, "alloca [16 x i32]") == 0
+    assert std.text.count(ft, " = alloca ") == 3
+
+    // `partial_4chunk_output_into`: `cvs`, `tail_cv`, `c3`, `p0`, `p1` (5), plus up to 2 wiped
+    // `[16 x i32]` `m` slots when `parent_cv` inlines (7 total; +3 if `finish_tail_chunk_cv_into`
+    // also inlines). `partial_8chunk_output_into`: `g`, `tail_cv`, `c7` (3) when
+    // `collapse8_output_into` and `finish_tail_chunk_cv_into` stay out of line.
+    let .Some(po4) = hash_wipe_find_fn(pinned_ir, r"std.hash.partial_4chunk_output_into$")
+        else { assert false; return (0, 0) }
+    assert std.text.count(po4, "alloca [4 x [8 x i32]]") == 1
+    assert std.text.count(po4, "alloca [8 x i32]") == 4
+    assert std.text.count(po4, "alloca [16 x i32]") <= 2
+    let po4_ft_r = std.text.count(po4, "alloca [4 x [1 x <4 x i32>]]")
+    let po4_ft_buf = std.text.count(po4, "alloca [64 x i8]")
+    assert po4_ft_r <= 1
+    assert po4_ft_buf <= po4_ft_r
+    if !hash_wipe_calls(po4, ft_sym) { assert po4_ft_r == 1 }
+    assert std.text.count(po4, " = alloca ") <= 7 + 3 * po4_ft_r
+
+    let .Some(po8) = hash_wipe_find_fn(pinned_ir, r"std.hash.partial_8chunk_output_into$")
+        else { assert false; return (0, 0) }
+    assert std.text.count(po8, "alloca [8 x [8 x i32]]") == 1
+    let po8_calls_col8 = hash_wipe_calls(po8, r"std.hash.collapse8_output_into$")
+    let po8_ft_r: u64 = if po8_calls_col8 { std.text.count(po8, "alloca [4 x [1 x <4 x i32>]]") } else { 0 }
+    let po8_ft_buf: u64 = if po8_calls_col8 { std.text.count(po8, "alloca [64 x i8]") } else { 0 }
+    if po8_calls_col8 {
+        assert std.text.count(po8, "alloca [8 x i32]") == 2
+        assert po8_ft_r <= 1
+        assert po8_ft_buf <= po8_ft_r
+        if !hash_wipe_calls(po8, ft_sym) { assert po8_ft_r == 1 }
+        assert std.text.count(po8, " = alloca ") <= 3 + 3 * po8_ft_r
+    }
+
+    // Derive the per-call barrier count of an 8-vector `blake3_wipe_x4` / `blake3_wipe_x8` at this
+    // optimization level (10 when the 8-lane readback loop unrolls, 3 when kept as a loop, e.g. an
+    // unmirrored cross-shard `blake3_wipe_x4` with dynamic slice length). This catches dropping
+    // either `kv` or `cv15` in `push_tail_x4` without assuming loop unrolling across LLVM versions.
+    let x4_sym = r"std.hash.blake3_wipe_x4$"
+    let x8_sym = r"std.hash.blake3_wipe_x8$"
+    let .Some(t4_raw) = hash_wipe_owner_shard(shard_raws, r"std.hash.compress_tail_x4$")
+        else { assert false; return (0, 0) }
+    let (_, t4_asm) = hash_wipe_sum_with_helpers(t4, t4_raw, shard_raws, pinned_ir, 0)
+    assert t4_asm >= 3
+    let .Some(t8_raw) = hash_wipe_owner_shard(shard_raws, r"std.hash.compress_tail_x8$")
+        else { assert false; return (0, 0) }
+    let (_, t8_asm) = hash_wipe_sum_with_helpers(t8, t8_raw, shard_raws, pinned_ir, 0)
+    assert t8_asm >= 3
+    let p4_x4_unit = hash_wipe_vec_unit(p4, x4_sym, shard_raws, pinned_ir, t4_asm)
+    let p8_x8_unit = hash_wipe_vec_unit(p8, x8_sym, shard_raws, pinned_ir, t8_asm)
+    // `finish_tail_chunk_cv_into`: 1 (`buf`) + `blake3_wipe_x4(base_cv)` (len 2: 4 unrolled, 3
+    // loop) + `blake3_wipe_x4(r)` (len 4: 6 unrolled, 3 loop) => 11 unrolled, 7 when un-unrolled.
+    let ft_x4_inlined: u64 = if t4_asm < 10 { 6 } else { 10 }
+    let ft_x4_asm: u64 = if hash_wipe_calls(ft, x4_sym) {
+        2 * hash_wipe_vec_unit(ft, x4_sym, shard_raws, pinned_ir, 3)
+    } else { ft_x4_inlined }
+    let p4_ft_x4: u64 = if hash_wipe_calls(p4, x4_sym) { 2 * p4_x4_unit } else { ft_x4_inlined }
+    let p8_ft_x4: u64 = if hash_wipe_calls(p8, x4_sym) {
+        2 * hash_wipe_vec_unit(p8, x4_sym, shard_raws, pinned_ir, 3)
+    } else { ft_x4_inlined }
+    let po4_ft_x4: u64 = if hash_wipe_calls(po4, x4_sym) {
+        2 * hash_wipe_vec_unit(po4, x4_sym, shard_raws, pinned_ir, 3)
+    } else { ft_x4_inlined }
+    let po8_ft_x4: u64 = if hash_wipe_calls(po8, x4_sym) {
+        2 * hash_wipe_vec_unit(po8, x4_sym, shard_raws, pinned_ir, 3)
+    } else { ft_x4_inlined }
+    // `partial_4chunk_output_into`: 4 (`cvs`) + 1 (`tail_cv`) + 1 (`c3`) + 2 (`p0`, `p1`) = 8
+    // local wipes, plus 1 (`m`) per inlined `parent_cv` (2 calls total).
+    let po4_pcv_calls = hash_wipe_call_count(po4, r"std.hash.parent_cv$")
+    let po4_min: u64 = if po4_pcv_calls <= 2 { 10 - po4_pcv_calls } else { 8 }
+
+    // Exact per-branch floors (each `blake3_wipe_words` emits 1 volatile 32 B memset + 1 barrier),
+    // plus any inlined `finish_tail_chunk_cv_into` copies:
+    // - `push_tail_x4`: exact-4K (`fin` 1 + `cvs` 4 = 5, plus `kv` + `cv15` = 2 * x4) + partial
+    //   (`cvs` 4 + `tail_cv` 1 = 5) => 10 vops, 10 + 2 * x4_unit asm (30 unrolled, 16 loop).
+    // - `push_tail_x8`: exact-8K (`c` 1 + `fin` 1 + `g` 8 = 10, plus `cv15` = 1 * x8) + partial
+    //   (`c` 1 + `g` 8 + `tail_cv` 1 = 10) => 20 vops, 20 + x8_unit asm (30 unrolled, 23 loop).
+    // - `peel_small_chunks`: `c0` (1) + `c1` (1) => 2 vops, 2 asm.
+    // - `partial_8chunk_output_into`: `g` (8) + `tail_cv` (1) + `c7` (1) => 10 vops, 10 asm.
+    for (sym, min_vops, min_asm) in [
+        (r"std.hash.push_tail_x4$", 10 + p4_ft_buf, 10 + 2 * p4_x4_unit + p4_ft_buf + p4_ft_r * p4_ft_x4),
+        (r"std.hash.push_tail_x8$", 20 + p8_ft_buf, 20 + p8_x8_unit + p8_ft_buf + p8_ft_r * p8_ft_x4),
+        (r"std.hash.peel_small_chunks$", 2u64, 2u64),
+        (ft_sym, 1u64, 1 + ft_x4_asm),
+        (r"std.hash.partial_4chunk_output_into$", po4_min + po4_ft_buf, po4_min + po4_ft_buf + po4_ft_r * po4_ft_x4),
+        (r"std.hash.partial_8chunk_output_into$", 10 + po8_ft_buf, 10 + po8_ft_buf + po8_ft_r * po8_ft_x4),
+    ] {
+        let .Some(body) = hash_wipe_find_fn(pinned_ir, sym) else { assert false; return (0, 0) }
+        let .Some(owner_raw) = hash_wipe_owner_shard(shard_raws, sym) else { assert false; return (0, 0) }
+        let (bv, ba) = hash_wipe_sum_with_helpers(body, owner_raw, shard_raws, pinned_ir, 0)
+        assert bv >= min_vops
+        assert ba >= min_asm
+    }
+    (t4_asm, t8_asm)
+}
+
+test "blake3 keyed 4-chunk and collapse paths keep homing and retain wipes at -O3" {
+    // Matcher accepts only line-start owning `hidden` and `internal` definitions.
+    assert hash_wipe_find_fn("define hidden fastcc void @blood$$std.hash.x$$0() {\n  ret void\n}\n", r"std.hash.x$") is .Some
+    assert hash_wipe_find_fn("define internal fastcc void @blood$$std.hash.x$$0() {\n  ret void\n}\n", r"std.hash.x$") is .Some
+    assert hash_wipe_find_fn("define available_externally fastcc void @blood$$std.hash.x$$0() {\n  ret void\n}\n", r"std.hash.x$") is .None
+    assert hash_wipe_find_fn("define weak fastcc void @blood$$std.hash.x$$0() {\n  ret void\n}\n", r"std.hash.x$") is .None
+    assert hash_wipe_find_fn("  define internal fastcc void @blood$$std.hash.x$$0() {\n  ret void\n}\n", r"std.hash.x$") is .None
+    assert hash_wipe_volatile_ops("  %x = call i64 @llvm.cttz.i64(i64 %a, i1 true)\n") == 0
+    assert hash_wipe_volatile_ops("  call void @llvm.memset.p0.i64(ptr %p, i8 0, i64 32, i1 true)\n") == 1
+    assert hash_wipe_volatile_ops("  call void @llvm.memset.p0.i64(ptr %p, i8 1, i64 32, i1 true)\n") == 0
+    assert hash_wipe_call_count(
+        "  call void @blood$$std.hash.w$$1()\n  invoke void @\"blood$$std.hash.w$$1\"()\n  call void @blood$$std.hash.w$$1.cold.0()\n",
+        r"std.hash.w$",
+    ) == 2
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !std.os.linux() && !std.os.macos() { return }
+        let parent = provide { std.sys.SystemEnv } { std.sys.temp_dir() }
+        let dir = std.os.temp_dir(parent, "blood-hash-wipe")?
+        defer { std.os.remove_all(dir) ?? () }
+
+        drive_copy_std(dir)?
+        std.sys.Fs.make_dir_all("$dir/src")?
+        std.sys.Fs.write("$dir/workspace.blood", b"Workspace { members: [\".\", \"std\"] }\n")?
+        std.sys.Fs.write("$dir/package.blood", b"Package { name: \"probe\"\n src: \"src\" }\n")?
+        std.sys.Fs.write("$dir/src/main.blood", std.bytes.of_str(HASH_WIPE_PROBE))?
+
+        let ir_dir = "$dir/ir"
+        let inv = parse_args(
+            ["build", "--release", "--emit", "ir", "probe.main", "-o", ir_dir.clone()],
+            "$dir/db", .Compact)?
+        let lib = QueryStd {}
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 1, b: 2, c: 3, d: 4 }, "")?
+        let prof = blood.drive_core.RunProfile.off()
+        let rep = qv2_run(inv, dir, mut lib, id, mut prof)?
+        if rep.code != 0 { std.os.eprint("emit-ir failed: ${rep.text}\n") ?? () }
+        assert rep.code == 0
+
+        // Collect every shard owning a `std.hash.` function so checks resolve each symbol's unique
+        // owning (`hidden`/`internal`) definition whether `std.hash` fits in one shard or splits.
+        let shard_paths: Vec<str> = []
+        let shard_raws: Vec<str> = []
+        let raw_ir = ""
+        for entry in std.sys.Fs.list(ir_dir)? {
+            if !entry.name.ends_with(".ll") { continue }
+            let path = "$ir_dir/${entry.name}"
+            let text = std.sys.Fs.read_text(path)?
+            if hash_wipe_find_fn(text, "std.hash.") is .Some {
+                raw_ir.push(text)
+                raw_ir.push_byte('\n')
+                shard_paths.push(path)
+                shard_raws.push(move text)
+            }
+        }
+        assert shard_paths.len() > 0
+
+        // Raw IR: alwaysinline wipe and cross-shard x4/x8 helpers (so multi-shard builds such as an
+        // all-modes `cdylib` mirror and inline them into `compress_{4,8}chunks_x{4,8}_blocks`),
+        // return-slot homing on compress_4chunks and collapse{4,8,16}_to_cv, no splat_key_x4 staging
+        // calls, and destination-homed cvs in collapse4_output_into.
+        for sym in [
+            r"std.hash.blake3_wipe_x4$",
+            r"std.hash.blake3_wipe_x4_if_keyed$",
+            r"std.hash.blake3_wipe_output_if_keyed$",
+            r"std.hash.unpack_cv4_into$",
+            r"std.hash.zip64_pair$",
+            r"std.hash.transpose_u32x4$",
+            r"std.hash.counters_lo_x4$",
+            r"std.hash.counters_hi_x4$",
+            r"std.hash.zip32_pair_x8$",
+            r"std.hash.zip64_pair_x8$",
+            r"std.hash.perm128_pair_x8$",
+            r"std.hash.transpose_u32x8$",
+            r"std.hash.splat_key_x8$",
+            r"std.hash.counters_lo_x8$",
+            r"std.hash.counters_hi_x8$",
+        ] {
+            let .Some(raw_ai) = hash_wipe_find_fn(raw_ir, sym) else { assert false; return }
+            let ai_nl = std.text.find(raw_ai, "\n")?
+            assert raw_ai[0..ai_nl].contains("alwaysinline")
+        }
+        let .Some(raw_c4) = hash_wipe_find_fn(raw_ir, r"std.hash.compress_4chunks$")
+            else { assert false; return }
+        assert std.text.count(raw_c4, "alloca [4 x [8 x i32]]") == 0
+        assert std.text.count(raw_c4, r"std.hash.blake3_wipe_x4_if_keyed$") == 1
+        let .Some(raw_key_into) =
+            hash_wipe_find_fn(raw_ir, r"std.hash.compress_4chunks_x4_key_into$")
+            else { assert false; return }
+        assert !raw_key_into.contains("splat_key_x4")
+        assert std.text.count(raw_key_into, r"std.hash.blake3_wipe_x4$") == 1
+        let .Some(raw_col4) = hash_wipe_find_fn(raw_ir, r"std.hash.collapse4_output_into$")
+            else { assert false; return }
+        assert std.text.count(raw_col4, "alloca [4 x [8 x i32]]") == 1
+        assert std.text.count(raw_col4, r"std.hash.blake3_wipe_words$") == 3
+        let .Some(raw_col8) = hash_wipe_find_fn(raw_ir, r"std.hash.collapse8_output_into$")
+            else { assert false; return }
+        assert !raw_col8.contains("splat_key_x4")
+        assert hash_wipe_find_fn(raw_ir, r"std.hash.collapse16_output_into$") is .Some
+        let collapse_cv_syms = [
+            r"std.hash.collapse4_to_cv$",
+            r"std.hash.collapse8_to_cv$",
+            r"std.hash.collapse16_to_cv$",
+        ]
+        for sym in collapse_cv_syms {
+            let .Some(raw_cv) = hash_wipe_find_fn(raw_ir, sym) else { assert false; return }
+            assert std.text.count(raw_cv, "alloca [8 x i32]") == 0
+            assert std.text.count(raw_cv, r"std.hash.blake3_wipe_output_if_keyed$") == 1
+        }
+
+        // Optimize each unmodified `std.hash` shard at `-O3`, plus a copy pinning the shard-local
+        // helpers that `-O2`/`-O3` may inline and drop under `internal` linkage so their standalone
+        // homing and keyed-flag wipe checks stay enforced with opaque `flags`.
+        let cc = blood.drive_core.cc_program()
+        let pinned_syms = [
+            r"std.hash.compress_4chunks_x4_key_into$",
+            r"std.hash.collapse4_to_cv$",
+            r"std.hash.collapse8_to_cv$",
+            r"std.hash.collapse16_to_cv$",
+            r"std.hash.compress_tail_x4$",
+            r"std.hash.compress_tail_x8$",
+            r"std.hash.push_tail_x4$",
+            r"std.hash.push_tail_x8$",
+            r"std.hash.peel_small_chunks$",
+            r"std.hash.finish_tail_chunk_cv_into$",
+            r"std.hash.partial_4chunk_output_into$",
+            r"std.hash.partial_8chunk_output_into$",
+        ]
+        let opt_ir = ""
+        let pinned_o2_ir = ""
+        let pinned_opt_ir = ""
+        for si in 0..shard_paths.len() {
+            let o = hash_wipe_opt(cc, "-O3", shard_paths[si], "$dir/opt_$si.ll")?
+            opt_ir.push(o)
+            opt_ir.push_byte('\n')
+            let pinned_src = "$dir/pinned_$si.ll"
+            std.sys.Fs.write(pinned_src, std.bytes.of_str(hash_wipe_pin_internal(shard_raws[si], pinned_syms)))?
+            let po2 = hash_wipe_opt(cc, "-O2", pinned_src, "$dir/pinned_o2_$si.ll")?
+            pinned_o2_ir.push(po2)
+            pinned_o2_ir.push_byte('\n')
+            let po3 = hash_wipe_opt(cc, "-O3", pinned_src, "$dir/pinned_opt_$si.ll")?
+            pinned_opt_ir.push(po3)
+            pinned_opt_ir.push_byte('\n')
+        }
+
+        let .Some(opt_key_into) =
+            hash_wipe_find_fn(pinned_opt_ir, r"std.hash.compress_4chunks_x4_key_into$")
+            else { assert false; return }
+        // If `-O3` inlines `compress_4chunks_x4_blocks`, it carries its own wiped `cv` slot into
+        // `compress_4chunks_x4_key_into` alongside `kv`.
+        let calls_blocks = hash_wipe_calls(opt_key_into, r"std.hash.compress_4chunks_x4_blocks$")
+        let max_key_allocas: u64 = if calls_blocks { 1 } else { 2 }
+        let min_key_barriers: u64 = if calls_blocks { 3 } else { 6 }
+        assert std.text.count(opt_key_into, "alloca [8 x [1 x <4 x i32>]]") <= max_key_allocas
+        assert std.text.count(opt_key_into, "asm sideeffect") >= min_key_barriers
+        assert !hash_wipe_calls(opt_key_into, r"std.hash.blake3_wipe_x4$")
+
+        let .Some(opt_c4) = hash_wipe_find_fn(opt_ir, r"std.hash.compress_4chunks$")
+            else { assert false; return }
+        assert std.text.count(opt_c4, "alloca [4 x [8 x i32]]") == 0
+        assert std.text.count(opt_c4, "alloca [8 x [1 x <4 x i32>]]") <= 2
+        let key_barriers = std.text.count(opt_key_into, "asm sideeffect")
+        let calls_key_into = hash_wipe_calls(opt_c4, r"std.hash.compress_4chunks_x4_key_into$")
+        let min_c4_barriers: u64 = if calls_key_into { 3 } else { key_barriers + 3 }
+        assert std.text.count(opt_c4, "asm sideeffect") >= min_c4_barriers
+        assert !hash_wipe_calls(opt_c4, r"std.hash.blake3_wipe_x4_if_keyed$")
+        assert !hash_wipe_calls(opt_c4, r"std.hash.blake3_wipe_x4$")
+
+        // Exclude the two 64-byte volatile memsets from inlined parent_cv calls; require all
+        // 192 local wiped bytes (cvs[0..4] = 128 B, p0 = 32 B, p1 = 32 B).
+        let .Some(opt_col4) = hash_wipe_find_fn(opt_ir, r"std.hash.collapse4_output_into$")
+            else { assert false; return }
+        let col4_local_bytes = 32 * std.text.count(opt_col4, "i64 32, i1 true)")
+            + 128 * std.text.count(opt_col4, "i64 128, i1 true)")
+            + 4 * std.text.count(opt_col4, "store volatile i32 0,")
+            + 8 * std.text.count(opt_col4, "store volatile i64 0,")
+            + 16 * std.text.count(opt_col4, "store volatile <4 x i32> zeroinitializer,")
+        assert col4_local_bytes >= 192
+
+        for sym in collapse_cv_syms {
+            let .Some(body) = hash_wipe_find_fn(pinned_opt_ir, sym) else { assert false; return }
+            assert std.text.count(body, "alloca [8 x i32]") == 0
+            assert hash_wipe_volatile_ops(body) >= 2
+            assert !hash_wipe_calls(body, r"std.hash.blake3_wipe_output_if_keyed$")
+        }
+
+        // Raw IR: partial-lane tail and peel helpers write directly into caller-owned or wiped
+        // destination-homed slots with zero unhomed loop `sret` staging temporaries.
+        let .Some(raw_t4) = hash_wipe_find_fn(raw_ir, r"std.hash.compress_tail_x4$")
+            else { assert false; return }
+        assert std.text.count(raw_t4, "alloca [4 x [8 x i32]]") == 0
+        assert std.text.count(raw_t4, "sret([4 x [8 x i32]])") == 0
+        assert !hash_wipe_calls(raw_t4, r"std.hash.unpack_cv4$")
+        assert hash_wipe_call_count(raw_t4, r"std.hash.blake3_wipe_x4$") == 1
+
+        let .Some(raw_t8) = hash_wipe_find_fn(raw_ir, r"std.hash.compress_tail_x8$")
+            else { assert false; return }
+        assert std.text.count(raw_t8, "alloca [8 x [8 x i32]]") == 0
+        assert std.text.count(raw_t8, "sret([8 x [8 x i32]])") == 0
+        assert std.text.count(raw_t8, "sret([8 x i32])") == 0
+        assert hash_wipe_call_count(raw_t8, r"std.hash.blake3_wipe_x8$") == 1
+
+        let .Some(raw_p4) = hash_wipe_find_fn(raw_ir, r"std.hash.push_tail_x4$")
+            else { assert false; return }
+        assert std.text.count(raw_p4, "sret(") == 0
+        assert std.text.count(raw_p4, "alloca [4 x [8 x i32]]") == 1
+        assert !hash_wipe_calls(raw_p4, r"std.hash.unpack_cv4$")
+        assert !raw_p4.contains("splat_key_x4")
+        assert hash_wipe_call_count(raw_p4, r"std.hash.blake3_wipe_x4$") == 2
+        assert hash_wipe_call_count(raw_p4, r"std.hash.blake3_wipe_words$") == 4
+
+        let .Some(raw_p8) = hash_wipe_find_fn(raw_ir, r"std.hash.push_tail_x8$")
+            else { assert false; return }
+        assert std.text.count(raw_p8, "sret([8 x i32])") == 0
+        assert std.text.count(raw_p8, "sret([16 x i32])") == 0
+        assert std.text.count(raw_p8, "sret([8 x [8 x i32]])") == 0
+        assert std.text.count(raw_p8, "sret(") == 1
+        assert std.text.count(raw_p8, "alloca [8 x [2 x <4 x i32>]]") == 1
+        assert hash_wipe_call_count(raw_p8, r"std.hash.blake3_wipe_x8$") == 1
+        assert hash_wipe_call_count(raw_p8, r"std.hash.blake3_wipe_g8$") == 2
+        assert hash_wipe_call_count(raw_p8, r"std.hash.blake3_wipe_words$") == 4
+
+        let .Some(raw_ps) = hash_wipe_find_fn(raw_ir, r"std.hash.peel_small_chunks$")
+            else { assert false; return }
+        assert std.text.count(raw_ps, "sret([8 x i32])") == 2
+        assert std.text.count(raw_ps, "sret(") == 2
+        assert std.text.count(raw_ps, "alloca [8 x i32]") == 2
+        assert hash_wipe_call_count(raw_ps, r"std.hash.blake3_wipe_words$") == 2
+
+        let .Some(raw_ft) = hash_wipe_find_fn(raw_ir, r"std.hash.finish_tail_chunk_cv_into$")
+            else { assert false; return }
+        assert std.text.count(raw_ft, "alloca [8 x i32]") == 0
+        assert std.text.count(raw_ft, "alloca [16 x i32]") == 0
+        assert !hash_wipe_calls(raw_ft, r"std.hash.mix_partial_x4$")
+        assert hash_wipe_call_count(raw_ft, r"std.hash.blake3_wipe_x4$") == 2
+
+        let .Some(raw_po4) = hash_wipe_find_fn(raw_ir, r"std.hash.partial_4chunk_output_into$")
+            else { assert false; return }
+        assert std.text.count(raw_po4, "sret([16 x i32])") == 0
+        assert std.text.count(raw_po4, "sret([4 x [8 x i32]])") == 0
+        assert std.text.count(raw_po4, "sret([8 x i32])") == 2
+        assert std.text.count(raw_po4, "sret(") == 2
+        assert std.text.count(raw_po4, "alloca [4 x [8 x i32]]") == 1
+        assert hash_wipe_call_count(raw_po4, r"std.hash.blake3_wipe_words$") == 5
+
+        let .Some(raw_po8) = hash_wipe_find_fn(raw_ir, r"std.hash.partial_8chunk_output_into$")
+            else { assert false; return }
+        assert std.text.count(raw_po8, "sret(") == 0
+        assert std.text.count(raw_po8, "alloca [8 x [8 x i32]]") == 1
+        assert hash_wipe_call_count(raw_po8, r"std.hash.blake3_wipe_g8$") == 1
+        assert hash_wipe_call_count(raw_po8, r"std.hash.blake3_wipe_words$") == 2
+
+        // Exact raw wipe-call pins on `Blake3.update` (including the `peel >= 4` `g` and `scv`
+        // wipes) and `hash_multi_chunk_keyed` so no single wipe deletion can hide in aggregate
+        // barrier or loop-peeling slack below.
+        let .Some(raw_upd) = hash_wipe_find_fn(raw_ir, r"std.hash.Blake3.update$")
+            else { assert false; return }
+        assert hash_wipe_call_count(raw_upd, r"std.hash.blake3_wipe_x4$") == 1
+        assert hash_wipe_call_count(raw_upd, r"std.hash.blake3_wipe_words$") == 2
+        assert hash_wipe_call_count(raw_upd, r"std.hash.blake3_wipe_g8$") == 2
+        assert hash_wipe_call_count(raw_upd, r"std.hash.blake3_wipe_g16$") == 2
+
+        let .Some(raw_hmk) = hash_wipe_find_fn(raw_ir, r"std.hash.hash_multi_chunk_keyed$")
+            else { assert false; return }
+        assert hash_wipe_call_count(raw_hmk, r"std.hash.blake3_wipe_words$") == 5
+        assert hash_wipe_call_count(raw_hmk, r"std.hash.blake3_wipe_words16$") == 1
+        assert hash_wipe_call_count(raw_hmk, r"std.hash.blake3_wipe_g8$") == 1
+        assert hash_wipe_call_count(raw_hmk, r"std.hash.blake3_wipe_g16$") == 1
+        assert hash_wipe_call_count(raw_hmk, r"std.hash.blake3_wipe_output$") == 5
+
+        let raws = shard_raws.view_of()
+        let _ = hash_wipe_check_tails(pinned_o2_ir, raws)
+        let (o3_x4_asm, o3_x8_asm) = hash_wipe_check_tails(pinned_opt_ir, raws)
+
+        // On the unmodified `-O3` shard(s), sum static volatile-zero ops and `asm sideeffect`
+        // barriers across `hash_multi_chunk_keyed` and its unique reachable structural callees
+        // (each counted once; un-inlined `blake3_wipe_*` helpers and `parent_cv` are multiplied by
+        // their call-site counts). `update_aligned_pow2` wipes `0..max_gdepth` in a runtime loop
+        // (8 static 64 B volatile memsets per iteration instead of 9 x 8 = 72 unrolled), and
+        // `push_tail_x{4,8}` / `peel_small_chunks` are checked above, leaving at least 172 static
+        // volatile memsets: 49 `hash_multi_chunk_keyed` (incl. `partial_{4,8}chunk_output_into`)
+        // + 8 `blake3_wipe_g16` + 43 `Blake3.update` (incl. `scv`) + 57 `volatile_zero`
+        // + 3 `finish`/`root_into` (2 in `finish` + 1 in standalone `root_into`; 4 when LLVM
+        // inlines and peels `root_into`'s loop, giving 173 in a single shard)
+        // + 12 `update_aligned_pow2`/`flush_gstack`. Barriers add `Blake3.update`'s `peel >= 4`
+        // `blake3_wipe_x4(mut g)` plus `compress_8chunks_into`'s `blake3_wipe_x8` when inlined into
+        // `hash_multi_chunk_keyed` (192 split-shard, 193 single-shard when unrolled).
+        let .Some(opt_hmk) = hash_wipe_find_fn(opt_ir, r"std.hash.hash_multi_chunk_keyed$")
+            else { assert false; return }
+        let .Some(hmk_raw) = hash_wipe_owner_shard(raws, r"std.hash.hash_multi_chunk_keyed$")
+            else { assert false; return }
+        let (total_vops, total_asm) = hash_wipe_sum_with_helpers(opt_hmk, hmk_raw, raws, opt_ir, 0)
+        let pcv_calls: u64 = hash_wipe_call_count(opt_hmk, r"std.hash.parent_cv$")
+        let need_pow2 = hash_wipe_calls(opt_hmk, r"std.hash.update_aligned_pow2$")
+        let need_root = hash_wipe_calls(opt_hmk, r"std.hash.root_into$")
+        let need_flush = hash_wipe_calls(opt_hmk, r"std.hash.flush_gstack$")
+        let upd_x4_unit = hash_wipe_vec_unit(opt_hmk, r"std.hash.blake3_wipe_x4$", raws, opt_ir, o3_x4_asm)
+        for callee in [
+            r"std.hash.Blake3.update$",
+            r"std.hash.Blake3.volatile_zero$",
+            r"std.hash.Blake3.finish$",
+            r"std.hash.partial_4chunk_output_into$",
+            r"std.hash.partial_8chunk_output_into$",
+        ] {
+            if !hash_wipe_calls(opt_hmk, callee) { continue }
+            let .Some(cb) = hash_wipe_find_fn(opt_ir, callee) else { assert false; return }
+            let .Some(cb_raw) = hash_wipe_owner_shard(raws, callee)
+                else { assert false; return }
+            let (cv, ca) = hash_wipe_sum_with_helpers(cb, cb_raw, raws, opt_ir, 0)
+            total_vops += cv
+            total_asm += ca
+            pcv_calls += hash_wipe_call_count(cb, r"std.hash.parent_cv$")
+            if callee == r"std.hash.Blake3.update$" {
+                upd_x4_unit = hash_wipe_vec_unit(cb, r"std.hash.blake3_wipe_x4$", raws, opt_ir, o3_x4_asm)
+                assert cv >= 43
+                assert ca >= cv + 3
+                if hash_wipe_calls(cb, r"std.hash.update_aligned_pow2$") {
+                    need_pow2 = true
+                }
+            }
+            if callee == r"std.hash.Blake3.finish$" && hash_wipe_calls(cb, r"std.hash.root_into$") {
+                need_root = true
+            }
+        }
+        if need_pow2 {
+            let .Some(pb) = hash_wipe_find_fn(opt_ir, r"std.hash.update_aligned_pow2$")
+                else { assert false; return }
+            let .Some(pb_raw) = hash_wipe_owner_shard(raws, r"std.hash.update_aligned_pow2$")
+                else { assert false; return }
+            let (pv, pa) = hash_wipe_sum_with_helpers(pb, pb_raw, raws, opt_ir, 0)
+            total_vops += pv
+            total_asm += pa
+            if hash_wipe_calls(pb, r"std.hash.flush_gstack$") { need_flush = true }
+        }
+        for (needed, sub) in [
+            (need_root, r"std.hash.root_into$"),
+            (need_flush, r"std.hash.flush_gstack$"),
+        ] {
+            if !needed { continue }
+            let .Some(sb) = hash_wipe_find_fn(opt_ir, sub) else { assert false; return }
+            let .Some(sb_raw) = hash_wipe_owner_shard(raws, sub)
+                else { assert false; return }
+            let (sv, sa) = hash_wipe_sum_with_helpers(sb, sb_raw, raws, opt_ir, 0)
+            total_vops += sv
+            total_asm += sa
+            pcv_calls += hash_wipe_call_count(sb, r"std.hash.parent_cv$")
+        }
+        if pcv_calls > 0 {
+            let .Some(pcv) = hash_wipe_find_fn(opt_ir, r"std.hash.parent_cv$")
+                else { assert false; return }
+            let .Some(pcv_raw) = hash_wipe_owner_shard(raws, r"std.hash.parent_cv$")
+                else { assert false; return }
+            let (pv, pa) = hash_wipe_sum_with_helpers(pcv, pcv_raw, raws, opt_ir, 0)
+            total_vops += pcv_calls * pv
+            total_asm += pcv_calls * pa
+        }
+        let hmk_c8_asm: u64 = if hash_wipe_calls(opt_hmk, r"std.hash.compress_8chunks_into$") {
+            0
+        } else {
+            hash_wipe_vec_unit(opt_hmk, r"std.hash.blake3_wipe_x8$", raws, opt_ir, o3_x8_asm)
+        }
+        assert total_vops >= 172
+        assert total_asm >= 172 + upd_x4_unit + hmk_c8_asm
+    }
+}

@@ -15,17 +15,46 @@ enum StoreHeadMode {
     CreateIfMissing,
 }
 
+priv const STALE_BACKING_MESSAGE: str =
+    "this store is pinned to another or unavailable std-store; run `blood check` to refresh it"
+priv const STALE_BUILD_BACKING_MESSAGE: str =
+    "this build store is pinned to another or unavailable std-store; rerun `blood build` with BLOOD_VERIFY and BLOOD_STD_SNAPSHOT unset to refresh it"
+
 /// Reason a K2 store could not be opened for admission.
 enum AdmitOpenError {
     MissingHead,
     OpenFailed { message: str },
     WrongBranch,
+    StaleBacking,
+    Superseded,
+}
+
+/// How an unfrozen `admit_open_store` / `admit_open_store_at` handles a store whose
+/// digest-only `backing.seal` is unavailable for the caller's `StdBacking`.
+/// Frozen opens always refuse with [[AdmitOpenError.StaleBacking]].
+@derive(Copy, Eq)
+priv enum StaleBackingPolicy {
+    /// Caller runs [[admit_reset_stale_backing]] (when allowed) and then
+    /// [[admit_require_backing_ready]] itself.
+    Defer,
+    /// Fail closed immediately with [[AdmitOpenError.StaleBacking]].
+    Refuse,
+    /// Reset a valid unavailable `backing.seal` to a fresh generation-0 incarnation
+    /// under incremental policy, then re-check readiness (refusing if still unavailable).
+    Reset(Option<blood_core.ContentDigest>),
 }
 
 /// Whether `$store_dir/HEAD` is present. Both `NotFound` and `NotDir` map to `.Ok(false)`
 /// (matching `std.os.exists`) and surface as `AdmitOpenError.MissingHead`; other I/O errors
 /// propagate as `AdmitOpenError.OpenFailed` instead of being masked as missing.
 fn admit_has_head(store_dir: str) -> Result<bool, AdmitOpenError> needs { std.sys.Fs } {
+    match move (try open_store_child_path(store_dir, [], .Existing)) {
+        .Ok(d) => blood.host.StageDir.close(move d),
+        .Err(err) => {
+            if err.kind is .NotFound | .NotDirectory { return .Ok(false) }
+            return .Err(.OpenFailed { message: store_dir_error_text(err, store_dir) })
+        }
+    }
     try {
         .Ok(std.sys.Fs.exists("$store_dir/HEAD")?)
     } catch {
@@ -45,6 +74,8 @@ fn admit_open_error_owned(err: AdmitOpenError) -> AdmitOpenError {
         .OpenFailed { message } => .OpenFailed { message: message.clone() }
         .WrongBranch => .WrongBranch
         .MissingHead => .MissingHead
+        .StaleBacking => .StaleBacking
+        .Superseded => .Superseded
     }
 }
 
@@ -54,66 +85,185 @@ fn admit_open_error_text(err: AdmitOpenError, store_dir: str) -> str {
         .OpenFailed { message } => message.clone()
         .WrongBranch => "this store belongs to another branch"
         .MissingHead => "$store_dir/HEAD: ${std.sys.IoKind.NotFound.message()}"
+        .StaleBacking => STALE_BACKING_MESSAGE
+        .Superseded => SUPERSEDED_MSG
     }
 }
 
-/// Open an existing K2 store read-only and verify its branch scope without creating anything.
-/// Keeps `std.sys.Process` out of read-only callers such as `k2_read_prepare_frozen`.
-fn admit_open_frozen(store_dir: str, writer: u64, branch: str) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs } {
+/// Verify that `owner`'s backing pin is ready for its caller-supplied `StdBacking`,
+/// mapping an unresolvable `backing.seal` to [[AdmitOpenError.StaleBacking]] and a
+/// concurrent `HEAD` rotation to [[AdmitOpenError.Superseded]].
+priv fn admit_require_backing_ready(
+    owner: blood.store_v2.Session,
+) -> Result<(), AdmitOpenError> needs { std.sys.Fs } {
+    try {
+        match owner.backing_status()? {
+            .Ready => .Ok(())
+            .Unavailable => .Err(.StaleBacking)
+        }
+    } catch {
+        blood.store_v2.DiskFault.Superseded => .Err(.Superseded)
+        std.sys.IoError { kind, path } => {
+            let dir = owner.dir()
+            let message = blood.drive_core.io_error_text(std.sys.io(kind, path), dir)
+            .Err(.OpenFailed { message })
+        }
+        fault => .Err(.OpenFailed { message: "store backing check failed: $fault" })
+    }
+}
+
+/// Apply `stale` to an unfrozen `owner`, returning `true` when the store was reset or
+/// reopened (so resident callers drop retained caches).
+priv fn admit_apply_stale_policy(
+    policy: blood.drive.admit.AdmitPolicy,
+    mut owner: blood.store_v2.Session,
+    writer: u64,
+    branch: str,
+    owner_label: str,
+    stale: StaleBackingPolicy,
+) -> Result<bool, AdmitOpenError> needs { std.sys.Fs, std.sys.Process } {
+    match stale {
+        .Defer => .Ok(false)
+        .Refuse => {
+            if admit_require_backing_ready(owner) is .Err(err) {
+                return .Err(admit_open_error_owned(err))
+            }
+            .Ok(false)
+        }
+        .Reset(upstream) => match admit_require_backing_ready(owner) {
+            .Ok(()) => .Ok(false)
+            .Err(err) if err is .StaleBacking | .Superseded => {
+                if !policy.is_incremental() { return .Err(admit_open_error_owned(err)) }
+                let res = admit_reset_stale_backing_loop(
+                    mut owner, upstream, writer, branch, owner_label,
+                    blood.query.SyncPolicy.LocalDev,
+                )
+                if res.readiness is .NeedsCheck
+                    && admit_require_backing_ready(owner) is .Err(after)
+                {
+                    return .Err(admit_open_error_owned(after))
+                }
+                .Ok(res.reset is .Changed || res.reset is .Uncertain)
+            }
+            .Err(err) => .Err(admit_open_error_owned(err))
+        }
+    }
+}
+
+/// Read an existing K2 store's atomic `HEAD` fence without locking `owner`, replaying the store,
+/// or creating anything. Only `NotFound` maps to `.MissingHead`; every other I/O error (including
+/// `NotDir`) and `DiskFault` maps to `.OpenFailed`.
+priv fn admit_read_head(store_dir: str) -> Result<blood_core.PublishFence, AdmitOpenError> needs { std.sys.Fs } {
+    try {
+        .Ok(blood.store_v2.disk_anchor(store_dir)?.fence)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Err(.MissingHead)
+        std.sys.IoError { kind, path } => .Err(.OpenFailed {
+            message: blood.drive_core.io_error_text(std.sys.io(kind, path), "$store_dir/HEAD"),
+        })
+        fault => .Err(.OpenFailed { message: "store recovery failed: $fault" })
+    }
+}
+
+/// Verify that an existing K2 store at `store_dir` belongs to `(writer, branch)` from its atomic
+/// `HEAD` anchor alone, without locking `owner`, replaying the store, or creating anything.
+/// Returns `.None` when `HEAD` is absent or matches; fails closed with `.WrongBranch` or
+/// `.OpenFailed` otherwise.
+priv fn admit_check_existing_branch(
+    store_dir: str,
+    writer: u64,
+    branch: str,
+) -> Option<AdmitOpenError> needs { std.sys.Fs } {
+    let fence = match move admit_read_head(store_dir) {
+        .Ok(value) => value
+        .Err(.MissingHead) => return .None
+        .Err(err) => return .Some(err)
+    }
+    if fence.scope != blood.store_v2.branch_scope(writer, branch) {
+        return .Some(.WrongBranch)
+    }
+    .None
+}
+
+/// Open an existing store read-only and verify its branch scope and backing readiness without
+/// creating anything. Keeps `std.sys.Process` out of read-only callers such as
+/// `k2_read_prepare_frozen`; `backing` drives any `BackingVerify.Audit` inside `recover_tip`.
+priv fn admit_open_frozen(
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    backing: blood.store_v2.StdBacking,
+    head: blood.store_v2.HeadId = .Default,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs } {
     match move admit_has_head(store_dir) {
         .Ok(true) => ()
         .Ok(false) => return .Err(.MissingHead)
         .Err(err) => return .Err(admit_open_error_owned(err))
     }
-    let owner = match qv2_open(store_dir) {
+    let owner = match qv2_open(store_dir, backing, head) {
         .Ok(value) => value
-        .Err(message) => return .Err(.OpenFailed { message })
+        .Err(err) => return .Err(err)
     }
-    if owner.owner().scope != blood.store_v2.branch_scope(writer, branch) {
+    if owner.anchor().fence.scope != blood.store_v2.branch_scope(writer, branch) {
         return .Err(.WrongBranch)
+    }
+    if admit_require_backing_ready(owner) is .Err(err) {
+        return .Err(admit_open_error_owned(err))
     }
     .Ok(owner)
 }
 
-/// Open a K2 store at `store_dir` according to `policy` without creating a caller-supplied
+/// Open a store according to `policy` without taking `Disk` or creating a parent
 /// `create_dir` (unlike `admit_open_store`; writable `.CreateIfMissing` opens still initialize
 /// an absent store via `qv2_open_writer`): frozen admissions delegate to `admit_open_frozen`;
-/// writable admissions optionally require an existing `HEAD`, open the writer, check branch
-/// scope, and stamp `owner_label` for the next commit.
-fn admit_open_store_at(
+/// writable admissions optionally require an existing `HEAD`, open the store, check branch
+/// scope, stamp `owner_label`, and enforce `stale` on any unavailable `backing.seal`.
+priv fn admit_open_store_at(
     policy: blood.drive.admit.AdmitPolicy,
     store_dir: str,
     writer: u64,
     branch: str,
     head: StoreHeadMode,
     owner_label: str,
+    backing: blood.store_v2.StdBacking,
+    stale: StaleBackingPolicy = .Refuse,
+    head_id: blood.store_v2.HeadId = .Default,
 ) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs, std.sys.Process } {
     if policy.is_frozen() {
-        return admit_open_frozen(store_dir, writer, branch)
+        return admit_open_frozen(store_dir, writer, branch, backing, head_id)
     }
-    if head is .RequireExisting {
-        match move admit_has_head(store_dir) {
-            .Ok(true) => ()
-            .Ok(false) => return .Err(.MissingHead)
-            .Err(err) => return .Err(admit_open_error_owned(err))
+    let has_head = match move admit_has_head(store_dir) {
+        .Ok(v) => v
+        .Err(err) => return .Err(admit_open_error_owned(err))
+    }
+    if !has_head && head is .RequireExisting { return .Err(.MissingHead) }
+    let owner = if has_head {
+        match qv2_open(store_dir, backing, head_id) {
+            .Ok(value) => value
+            .Err(err) => return .Err(err)
+        }
+    } else {
+        match qv2_open_writer(store_dir, writer, branch, backing, head_id) {
+            .Ok(value) => value
+            .Err(message) => return .Err(.OpenFailed { message })
         }
     }
-    let owner = match qv2_open_writer(store_dir, writer, branch) {
-        .Ok(value) => value
-        .Err(message) => return .Err(.OpenFailed { message })
-    }
-    if owner.owner().scope != blood.store_v2.branch_scope(writer, branch) {
+    if owner.anchor().fence.scope != blood.store_v2.branch_scope(writer, branch) {
         return .Err(.WrongBranch)
     }
-    if !policy.is_frozen() { owner.set_owner_label(owner_label) }
-    .Ok(owner)
+    owner.set_owner_label(owner_label)
+    let applied = admit_apply_stale_policy(policy, mut owner, writer, branch, owner_label, stale)
+    if applied is .Err(err) {
+        return .Err(admit_open_error_owned(err))
+    }
+    .Ok(move owner)
 }
 
-/// Open a K2 store according to `policy`: frozen admissions delegate to `admit_open_frozen`
+/// Open a store according to `policy`: frozen admissions delegate to `admit_open_frozen`
 /// without creating directories, initializing a store, or stamping `owner_label`; writable
-/// admissions optionally require an existing `HEAD`, create `create_dir` when given, open the
-/// writer, check branch scope, and stamp `owner_label`.
-fn admit_open_store(
+/// admissions optionally require an existing `HEAD`, create `create_dir` when given, and
+/// delegate to `admit_open_store_at` (with `backing` and `stale`).
+priv fn admit_open_store(
     mut disk: blood.drive_core.Disk,
     policy: blood.drive.admit.AdmitPolicy,
     create_dir: Option<str>,
@@ -122,12 +272,15 @@ fn admit_open_store(
     branch: str,
     head: StoreHeadMode,
     owner_label: str,
+    backing: blood.store_v2.StdBacking,
+    stale: StaleBackingPolicy = .Refuse,
+    head_id: blood.store_v2.HeadId = .Default,
 ) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if policy.is_frozen() {
-        return admit_open_frozen(store_dir, writer, branch)
+        return admit_open_frozen(store_dir, writer, branch, backing, head_id)
     }
     let mode = head
-    if !policy.is_frozen() && create_dir is .Some(dir) {
+    if create_dir is .Some(dir) {
         if head is .RequireExisting {
             match move admit_has_head(store_dir) {
                 .Ok(true) => ()
@@ -146,7 +299,9 @@ fn admit_open_store(
         }
         if head is .RequireExisting { mode = .CreateIfMissing }
     }
-    admit_open_store_at(policy, store_dir, writer, branch, mode, owner_label)
+    admit_open_store_at(
+        policy, store_dir, writer, branch, mode, owner_label, backing, stale, head_id,
+    )
 }
 
 /// Outcome of [[admit_reset_stale_backing]]. `Uncertain` means `HEAD` moved on
@@ -158,6 +313,20 @@ priv enum AdmitBackingReset {
     Unchanged,
     Changed,
     Uncertain,
+}
+
+/// Whether [[admit_reset_stale_backing]] already proved `owner`'s backing pin
+/// ready (so the caller can skip an immediate [[admit_require_backing_ready]]).
+@derive(Copy, Eq)
+priv enum AdmitBackingReadiness {
+    Verified,
+    NeedsCheck,
+}
+
+@derive(Copy, Eq)
+priv struct AdmitBackingOutcome {
+    priv reset: AdmitBackingReset,
+    priv readiness: AdmitBackingReadiness,
 }
 
 /// Whether a test checkout admission may reset a stale `backing` store (set to
@@ -175,23 +344,53 @@ priv fn admit_reopen_matching(
     writer: u64,
     branch: str,
     owner_label: str,
+    backing: blood.store_v2.StdBacking,
+    head: blood.store_v2.HeadId,
 ) -> Option<blood.store_v2.Session> needs { std.sys.Fs } {
-    let .Ok(reopened) = qv2_open(dir) else { return .None }
-    if reopened.owner().scope != blood.store_v2.branch_scope(writer, branch) {
+    let .Ok(reopened) = qv2_open(dir, backing, head) else { return .None }
+    if reopened.anchor().fence.scope != blood.store_v2.branch_scope(writer, branch) {
         return .None
     }
     reopened.set_owner_label(owner_label)
     .Some(move reopened)
 }
 
+/// True when environment overrides do not suppress stale-backing resets
+/// (`BLOOD_STD_SNAPSHOT=0`, `BLOOD_VERIFY=1|full`, and `BLOOD_QUERY_V2_COLD=1`
+/// preserve an existing pin).
+priv fn admit_reset_env_allows() -> bool needs { std.os.Libc } {
+    let snap = blood.drive_core.env_text("BLOOD_STD_SNAPSHOT")
+    !blood.drive_core.env_value_disabled(snap)
+        && !query_std_verify_full()
+        && !blood.drive_core.env_is_one("BLOOD_QUERY_V2_COLD")
+}
+
+/// Select the [[StaleBackingPolicy]] for an unfrozen ephemeral command opening
+/// `db` for `root`: resets an unavailable `backing.seal` only when reset env
+/// overrides are off and `root` matches the store's recorded checkout root.
+priv fn admit_stale_policy(
+    mut disk: blood.drive_core.Disk,
+    db: str,
+    branch: str,
+    root: str,
+    upstream: Option<blood_core.ContentDigest>,
+) -> StaleBackingPolicy needs { std.os.Libc } {
+    if !admit_reset_env_allows() || !qv2_root_matches_recorded(mut disk, db, branch, root) {
+        return .Refuse
+    }
+    .Reset(upstream)
+}
+
 /// Reset a writable incremental checkout store back to generation 0 when its
-/// pinned `$dir/backing` belongs to a different `std` sysroot seal than
-/// `upstream`, so `QueryStd.overlay` can mount the active `std` and reuse its
-/// packaged proofs. Leaves frozen, cold, unbacked, snapshot-disabled, verify,
-/// and corrupt/unreadable stores untouched (failing closed to normal admission).
-/// Retries once only when a concurrent writer compacted the exact same fence;
-/// when the fence moved (e.g. a competing toolchain won), adopts the reopened
-/// store without resetting it back to avoid ping-ponging.
+/// pinned `$dir/backing` or `$dir/backing.seal` is stale for `upstream`
+/// (including `upstream == .None` for a `backing.seal` store, e.g.
+/// `BLOOD_STD_STORE=0` or a local `std/`; private `$dir/backing` stays kept).
+/// Leaves frozen, cold, unbacked, snapshot-disabled, verify, and corrupt pins
+/// untouched; callers enforce [[admit_require_backing_ready]] whenever the
+/// returned `readiness` is `.NeedsCheck`. Retries once only when a concurrent
+/// writer compacted the exact same fence; when the fence moved (e.g. a competing
+/// toolchain won), adopts the reopened store without resetting it back to avoid
+/// ping-ponging.
 priv fn admit_reset_stale_backing(
     _cap: blood.drive.admit.StoreCap,
     policy: blood.drive.admit.AdmitPolicy,
@@ -201,18 +400,31 @@ priv fn admit_reset_stale_backing(
     branch: str,
     owner_label: str,
     sync: blood.query.SyncPolicy,
-) -> AdmitBackingReset needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
-    if !policy.is_incremental() { return .Unchanged }
-    let .Some(want_seal) = upstream else { return .Unchanged }
-    let start_fence = owner.owner()
-    if want_seal.is_zero() || start_fence.generation.value == 0 { return .Unchanged }
-    let snap = blood.drive_core.env_text("BLOOD_STD_SNAPSHOT")
-    if blood.drive_core.env_value_disabled(snap) || query_std_verify_full() {
-        return .Unchanged
+) -> AdmitBackingOutcome needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if !policy.is_incremental() || !admit_reset_env_allows() {
+        return AdmitBackingOutcome { reset: .Unchanged, readiness: .NeedsCheck }
     }
+    admit_reset_stale_backing_loop(mut owner, upstream, writer, branch, owner_label, sync)
+}
+
+priv fn admit_reset_stale_backing_loop(
+    mut owner: blood.store_v2.Session,
+    upstream: Option<blood_core.ContentDigest>,
+    writer: u64,
+    branch: str,
+    owner_label: str,
+    sync: blood.query.SyncPolicy,
+) -> AdmitBackingOutcome needs { std.sys.Fs, std.sys.Process } {
+    if owner.anchor().log_gen == 0 {
+        return AdmitBackingOutcome { reset: .Unchanged, readiness: .Verified }
+    }
+    let want_seal = upstream ?? blood_core.ContentDigest.zero()
     let dir = owner.dir()
+    let head_id = owner.head_id()
+    let backing = blood.store_v2.StdBacking.new(owner.std_backing_dir())
     let start_anchor = owner.anchor()
     for attempt in 0..2 {
+        let kept_reset: AdmitBackingReset = if attempt == 0 { .Unchanged } else { .Changed }
         let cuts = blood.store_v2.Cuts { mode: sync.mode() }
         let outcome: Option<blood.store_v2.Session.BackingReset> = try {
             .Some(owner.reset_stale_backing(want_seal, writer, branch, mut cuts)?)
@@ -223,14 +435,24 @@ priv fn admit_reset_stale_backing(
             std.sys.IoError { .. } => .None
         }
         match outcome {
-            .Some(.Kept) => return if attempt == 0 { .Unchanged } else { .Changed }
-            .Some(.Reset) => return .Changed
+            .Some(.Kept) => return AdmitBackingOutcome { reset: kept_reset, readiness: .Verified }
+            .Some(.Skipped) =>
+                return AdmitBackingOutcome { reset: kept_reset, readiness: .NeedsCheck }
+            .Some(.Reset) => {
+                admit_wipe_named_heads_for_store(dir, owner.anchor())
+                return AdmitBackingOutcome { reset: .Changed, readiness: .Verified }
+            }
             .Some(.Superseded) => {
-                let .Some(reopened) = admit_reopen_matching(dir, writer, branch, owner_label)
-                    else { return if attempt == 0 { .Unchanged } else { .Changed } }
+                let .Some(reopened) = admit_reopen_matching(
+                    dir, writer, branch, owner_label, backing, head_id,
+                ) else {
+                    return AdmitBackingOutcome { reset: kept_reset, readiness: .NeedsCheck }
+                }
                 let pure_compact = reopened.is_compaction_of(start_anchor)
                 owner = move reopened
-                if !pure_compact { return .Changed }
+                if !pure_compact {
+                    return AdmitBackingOutcome { reset: .Changed, readiness: .NeedsCheck }
+                }
             }
             .None => {
                 let current_opt: Option<bool> = try {
@@ -241,26 +463,29 @@ priv fn admit_reset_stale_backing(
                     | blood.store_v2.DiskFault.Unavailable => .None
                     std.sys.IoError { .. } => .None
                 }
-                let .Some(current) = current_opt else { return .Uncertain }
+                let .Some(current) = current_opt else {
+                    return AdmitBackingOutcome { reset: .Uncertain, readiness: .NeedsCheck }
+                }
                 if !current {
                     // Settle any unsynced HEAD rename before adopting the new
                     // head so a later publish cannot drop the old backing first.
                     let synced = (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))).is_ok()
                     if synced {
-                        if admit_reopen_matching(dir, writer, branch, owner_label)
-                            is .Some(reopened)
+                        if admit_reopen_matching(
+                            dir, writer, branch, owner_label, backing, head_id,
+                        ) is .Some(reopened)
                         {
                             owner = move reopened
-                            return .Changed
+                            return AdmitBackingOutcome { reset: .Changed, readiness: .NeedsCheck }
                         }
                     }
-                    return .Uncertain
+                    return AdmitBackingOutcome { reset: .Uncertain, readiness: .NeedsCheck }
                 }
-                return if attempt == 0 { .Unchanged } else { .Changed }
+                return AdmitBackingOutcome { reset: kept_reset, readiness: .NeedsCheck }
             }
         }
     }
-    .Changed
+    AdmitBackingOutcome { reset: .Changed, readiness: .NeedsCheck }
 }
 
 /// Whether a frozen admission observed checkout drift relative to the accepted head.
@@ -316,105 +541,123 @@ priv fn admit_staged_commit_uncertain(pub_err: Option<str>) -> bool {
     pub_err is .Some(why) && why != qv2_query_fault_text(.Source(.Superseded))
 }
 
+/// Borrowed store slot, checkout metadata, and stat cache shared by staged catalog writes.
+///
+/// `cache_root` and `stat_path` stay direct `str` parameters on the staged-catalog helpers so
+/// `qv2_mkdir`, `checkout_text_save_unpruned`, and `stat_v3_save` accept them without cloning.
+priv struct StagedCatalogInput {
+    priv db: view str,
+    priv head: blood.store_v2.HeadId,
+    priv pin: blood.query.CacheStamp,
+    priv request: view blood.query.QueryRequest,
+    priv sites: view ImportSites,
+    priv program: view blood.drive_core.PkgProgram,
+    priv digests: view Vec<blood_core.ContentDigest>,
+    priv changed: view Set<str>,
+    priv lib: view QueryStd,
+    priv stat_key: Option<blood.Hash>,
+    priv stats: view StatCacheV3,
+}
+
+/// Whether [[admit_publish_staged]] persists dirty `sources.stat` when no catalog is written.
+@derive(Copy)
+priv enum StagedMissStats { Skip, SaveDirty }
+
+/// Owned catalog payload for [[admit_publish_staged]]: a prebuilt table, declarations to pack
+/// for a close target, or neither (skip catalog publish).
+priv enum StagedCatalogSource {
+    Prebuilt(CatalogImage),
+    Pack { target: blood.query.CloseTarget, decls: Vec<V2Decl> },
+    Absent,
+}
+
+/// Borrowed inputs for [[admit_publish_staged]], wrapping the shared [[StagedCatalogInput]].
+priv struct StagedPublishInput {
+    priv branch: view str,
+    priv root: view str,
+    priv checkout: view Option<CheckoutIndex>,
+    priv catalog: StagedCatalogInput,
+    priv on_miss: StagedMissStats,
+}
+
 /// Publish an already-packed disposable staged catalog slot under `WriteCap`.
-fn admit_write_staged_catalog(
+priv fn admit_write_staged_catalog(
     _cap: blood.drive.admit.WriteCap,
     mut disk: blood.drive_core.Disk,
     cache_root: str,
-    db: str,
-    pin: blood.query.CacheStamp,
-    request: blood.query.QueryRequest,
+    input: StagedCatalogInput,
     ix: CheckoutIndex,
     move table: CatalogImage,
-    sites: ImportSites,
-    program: blood.drive_core.PkgProgram,
-    digests: Vec<blood_core.ContentDigest>,
-    changed: Set<str>,
-    lib: QueryStd,
     stat_path: str,
-    stat_key: Option<blood.Hash>,
-    stats: StatCacheV3,
     mut prof: blood.drive_core.RunProfile,
 ) -> bool needs { std.os.Libc, std.sys.Fs } {
-    let lock = lock_staged_checkout(db) ?? return false
+    let lock = lock_staged_checkout(input.db) ?? return false
     defer std.sys.close_quiet(move lock)
     // Keep an unpromoted `.PendingAccept` entry for a non-staged-only head (even with the same
     // key) unless `accepted-catalog` already points to a readable `checkout.pack` for `pin`.
     if read_staged_catalog(cache_root) is .Some(prev) &&
-        prev.pin == pin && prev.origin is .PendingAccept &&
-        staged_only_digest(db, pin) is .None &&
-        !admit_has_accepted_pack(cache_root, pin) {
+        prev.pin == input.pin && prev.origin is .PendingAccept &&
+        staged_only_digest(input.db, input.pin, input.head) is .None &&
+        !admit_has_accepted_pack(cache_root, input.pin) {
         return false
     }
     qv2_publish_staged_catalog(
-        mut disk, cache_root, db, pin, request, ix, move table,
-        sites, program, digests, changed, lib, stat_path, stat_key, stats, mut prof,
+        mut disk, cache_root, input, ix, move table, stat_path, mut prof,
     )
 }
 
-/// Pack (when no prebuilt overlay table is supplied) and publish `staged-catalog`, isolated
-/// staged checkout/sites payloads, unpruned presentation pages, and `sources.stat` under
-/// `WriteCap` when `pin` is still the live non-zero head for `root` with no matching
-/// `BranchGreen` seal. When `save_stats_on_miss` is true and no catalog is published, persists
-/// dirty `sources.stat` instead. Returns the publish duration in nanoseconds.
-fn admit_publish_staged(
+/// Pack (when `source` is `.Pack`) and publish `staged-catalog`, isolated staged
+/// checkout/sites payloads, unpruned presentation pages, and `sources.stat` under `WriteCap`
+/// when `pin` is still the live non-zero head for `root` with no matching `BranchGreen` seal.
+/// When `input.on_miss` is `.SaveDirty` and no catalog is published, persists dirty
+/// `sources.stat` instead. Returns the publish duration in nanoseconds.
+priv fn admit_publish_staged(
     cap: blood.drive.admit.WriteCap,
     mut disk: blood.drive_core.Disk,
-    db: str,
-    branch: str,
-    root: str,
-    cache_root: str,
     mut owner: blood.store_v2.Session,
-    pin: blood.query.CacheStamp,
-    request: blood.query.QueryRequest,
-    checkout: Option<CheckoutIndex>,
-    move prebuilt: Option<CatalogImage>,
-    move target: Option<blood.query.CloseTarget>,
-    move decls: Vec<V2Decl>,
-    sites: ImportSites,
-    program: blood.drive_core.PkgProgram,
-    digests: Vec<blood_core.ContentDigest>,
-    changed: Set<str>,
-    lib: QueryStd,
+    cache_root: str,
+    input: StagedPublishInput,
+    move source: StagedCatalogSource,
     stat_path: str,
-    stat_key: Option<blood.Hash>,
-    stats: StatCacheV3,
     mut prof: blood.drive_core.RunProfile,
     mut phase: blood.drive_core.ProfileSpan,
-    save_stats_on_miss: bool,
 ) -> u64 needs { std.os.Libc, std.sys.Fs } {
-    if pin.fence.generation.value == 0 || owner.owner() != pin.fence ||
-        !qv2_root_matches_recorded(mut disk, db, branch, root) ||
-        qv2_read_matching_seal(cache_root, pin) is .Some(_) {
+    if input.catalog.pin.fence.generation.value == 0 || owner.owner() != input.catalog.pin.fence ||
+        !qv2_root_matches_recorded(mut disk, input.catalog.db, input.branch, input.root) ||
+        qv2_read_matching_seal(cache_root, input.catalog.pin) is .Some {
         return 0u64
     }
     let published = false
     let publish_ns = 0u64
-    if checkout is .Some(ix) {
-        let maybe_table: Option<CatalogImage> = match move prebuilt {
-            .Some(img) => .Some(move img)
-            .None => match move target {
-                .Some(target0) => {
-                    let runtime = if sites.library.catalog is .Some(c) { c.runtime.clone() }
-                        else { qv2_runtime(mut owner, decls, move target0).runtime }
-                    .Some(pack_catalog_with(sites.library, move CheckoutCatalog { declarations: move decls, runtime }))
+    if input.checkout is .Some(ix) {
+        let maybe_table: Option<CatalogImage> = match move source {
+            .Prebuilt(img) => .Some(move img)
+            .Pack { target, decls } => {
+                let runtime = if input.catalog.sites.library.catalog is .Some(c) {
+                    c.runtime.clone()
+                } else {
+                    qv2_runtime(mut owner, decls, move target).runtime
                 }
-                .None => .None
+                .Some(pack_catalog_with(
+                    input.catalog.sites.library,
+                    move CheckoutCatalog { declarations: move decls, runtime },
+                    input.catalog.sites.pack_base,
+                ))
             }
+            .Absent => .None
         }
         if move maybe_table is .Some(table) {
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .CheckoutPublish)
             let t_pub = std.rt.monotonic_ns()
             published = admit_write_staged_catalog(
-                cap, mut disk, cache_root.clone(), db, pin, request, ix, move table,
-                sites, program, digests, changed, lib, stat_path.clone(), stat_key, stats, mut prof,
+                cap, mut disk, cache_root, input.catalog, ix, move table, stat_path, mut prof,
             )
             publish_ns = blood.drive_core.profile_since_ns(t_pub, std.rt.monotonic_ns())
         }
     }
-    if save_stats_on_miss && !published && stats.dirty {
+    if input.on_miss is .SaveDirty && !published && input.catalog.stats.dirty {
         qv2_mkdir(mut disk, cache_root)
-        admit_save_stats(cap, mut disk, stat_path, stat_key, stats)
+        admit_save_stats(cap, mut disk, stat_path, input.catalog.stat_key, input.catalog.stats)
     }
     publish_ns
 }
@@ -458,16 +701,28 @@ priv enum HeadProbe {
     Unreadable,
 }
 
-priv fn admit_probe_head(db: str) -> HeadProbe needs { std.sys.Fs } {
+priv fn admit_probe_head(
+    db: str,
+    head: blood.store_v2.HeadId = .Default,
+) -> HeadProbe needs { std.sys.Fs } {
+    if head is .Default {
+        return match admit_read_head(k2_store_dir(db)) {
+            .Ok(fence) => .At(fence)
+            .Err(.MissingHead) => .Absent
+            .Err(.OpenFailed | .WrongBranch | .StaleBacking | .Superseded) => .Unreadable
+        }
+    }
     try {
-        let anchor = blood.store_v2.disk_anchor(k2_store_dir(db))?
-        .At(anchor.fence)
+        match blood.store_v2.disk_head_fence(k2_store_dir(db), head)? {
+            (_, .Some(fence)) => .At(fence)
+            (_, .None) => .Absent
+        }
     } catch {
         std.sys.IoError { kind: .NotFound, .. } => .Absent
         std.sys.IoError { .. } => .Unreadable
-        blood.store_v2.DiskFault.Superseded | blood.store_v2.DiskFault.Corrupt
-        | blood.store_v2.DiskFault.Unavailable | blood.store_v2.DiskFault.Interrupted
-        | blood.store_v2.DiskFault.Limit => .Unreadable
+        blood.store_v2.DiskFault.Corrupt | blood.store_v2.DiskFault.Superseded
+        | blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit
+        | blood.store_v2.DiskFault.Unavailable => .Unreadable
     }
 }
 
@@ -523,7 +778,8 @@ priv fn admit_record_pending_profile(
 ) needs { std.os.Libc } {
     if p.written > 0 { checkout_written(mut prof, CheckoutWrite { written: p.written }) }
     if charged_ns > 0 {
-        blood.drive_core.extend_stage_call(mut prof, .CheckoutPublish, call_ns, charged_ns)
+        let nested = if p.written > 0 { charged_ns } else { 0u64 }
+        blood.drive_core.extend_stage_call(mut prof, .CheckoutPublish, call_ns, charged_ns, nested)
         if p.written > 0 {
             blood.drive_core.record_stage(mut prof, .PublishCatalog, charged_ns)
         }
@@ -550,18 +806,19 @@ priv fn admit_preserve_prior_catalog(
     domains: blood.query.StageDomains,
     ban: blood.query.BanFence,
     mut written: u64,
+    head: blood.store_v2.HeadId = .Default,
 ) -> bool needs { std.sys.Fs } {
     if prev.pin.fence.generation.value == 0 || prev.pin.snapshot.id() != prev.pin.fence.head {
         return true
     }
-    match admit_probe_head(db) {
+    match admit_probe_head(db, head) {
         .Absent => return true
         .Unreadable => return false
         .At(fence) => if fence != prev.pin.fence { return true }
     }
     // Probe `k2-staged-checkout` before `BranchGreen` (matching `staged_only_digest`) so a
     // concurrent acceptance that sealed `HEAD` before clearing the marker is seen as accepted.
-    let marker = probe_staged_marker(db, prev.pin)
+    let marker = probe_staged_marker(db, prev.pin, head)
     let .Ok(matching_seal) = probe_matching_seal(cache_dir, prev.pin) else { return false }
     if matching_seal is .None {
         match marker {
@@ -609,8 +866,9 @@ priv fn admit_stage_pending_locked(
     ban: blood.query.BanFence,
     table: CatalogImage,
     mut written: u64,
+    head: blood.store_v2.HeadId = .Default,
 ) -> bool needs { std.sys.Fs } {
-    match admit_probe_head(db) {
+    match admit_probe_head(db, head) {
         .At(fence) => if fence != base_fence { return false }
         .Absent | .Unreadable => return false
     }
@@ -623,7 +881,9 @@ priv fn admit_stage_pending_locked(
             (table.fresh is .None && catalog_header_matches(cache_dir, .Accepted, table.key))
         // Retain the lock and `pin` for a matching (possibly orphaned) entry with no rewrite.
         if same && prev.origin is .PendingAccept && has_pack { return true }
-        if !admit_preserve_prior_catalog(cap, db, cache_dir, prev, domains, ban, mut written) {
+        if !admit_preserve_prior_catalog(
+            cap, db, cache_dir, prev, domains, ban, mut written, head,
+        ) {
             return false
         }
         if prev.pin == pin &&
@@ -657,7 +917,7 @@ priv fn admit_stage_pending_locked(
 
 /// Shared `CommitStep` hook for `QuerySession.check*_with_commit` and `PinnedCheckout.accept`.
 /// On `.Before`, writes `catalog` into the `Staged` slot as `.PendingAccept` under
-/// `k2-staged-checkout.lock` (checking only 88-byte headers on warm/reuse paths), keeps the lock
+/// `k2-staged-checkout.lock` (checking only 160-byte headers on warm/reuse paths), keeps the lock
 /// in `lock_slot`, and returns its `FileId` for `Session.publish_nested`. On `.After`, closes the
 /// lock before cache install so it never nests with `cache.lock` or `qv2_open`.
 priv fn admit_pending_commit_step(
@@ -671,6 +931,7 @@ priv fn admit_pending_commit_step(
     clock: PendingClock,
     mut pending: PendingCatalog,
     mut lock_slot: Option<std.os.Fd>,
+    head: blood.store_v2.HeadId = .Default,
 ) -> Option<std.sys.FileId> needs { std.sys.Fs } {
     admit_swap_staged_lock(mut lock_slot, .None)
     let .Before { base, pin } = step else { return .None }
@@ -697,7 +958,9 @@ priv fn admit_pending_commit_step(
         return .None
     }
     let written: u64 = 0
-    if admit_stage_pending_locked(cap, db, cache_dir, base, pin, domains, ban, table, mut written) {
+    if admit_stage_pending_locked(
+        cap, db, cache_dir, base, pin, domains, ban, table, mut written, head,
+    ) {
         admit_swap_staged_lock(mut lock_slot, .Some(move fd))
         pending = PendingCatalog { pin: .Some(pin), written, ns: pending_elapsed(t0) }
         .Some(fid)
@@ -717,6 +980,7 @@ priv fn admit_drop_uncommitted_catalog(
     cache_dir: str,
     pending: Option<blood.query.CacheStamp>,
     move held_lock: Option<std.os.Fd>,
+    head: blood.store_v2.HeadId = .Default,
 ) needs { std.sys.Fs } {
     let .Some(pin) = pending else {
         admit_close_staged_lock(move held_lock)
@@ -727,7 +991,7 @@ priv fn admit_drop_uncommitted_catalog(
         .None => lock_staged_checkout(db) ?? return
     }
     defer std.sys.close_quiet(move lock)
-    match admit_probe_head(db) {
+    match admit_probe_head(db, head) {
         .At(fence) => if fence == pin.fence { return }
         .Unreadable => return
         .Absent => ()
@@ -739,7 +1003,7 @@ priv fn admit_drop_uncommitted_catalog(
 /// pin `accepted-catalog` to `stamp`, clear `staged-checkout` after the catalog write succeeds,
 /// and (once the catalog and any `checkout` write succeed) clear `staged-catalog`. Returns `true`
 /// when `staged-catalog` was promoted/cleared.
-fn admit_save_accepted_cache(
+priv fn admit_save_accepted_cache(
     _cap: blood.drive.admit.WriteCap,
     cert: Option<blood.drive.admit.CertProof>,
     db: str,
@@ -753,12 +1017,13 @@ fn admit_save_accepted_cache(
     lib: QueryStd,
     move text: Option<AdmitTextSave>,
     mut prof: blood.drive_core.RunProfile,
+    head: blood.store_v2.HeadId = .Default,
 ) -> bool needs { std.os.Libc, std.sys.Fs } {
     admit_ensure_cache_dir(cache_dir, mut prof)
     let certified = cert is .Some(_)
     let pin: Option<blood.query.CacheStamp> = if certified { .Some(stamp) } else { .None }
     let cat_ok = admit_write_catalog(cache_dir, pin, move catalog, mut prof)
-    if certified && cat_ok { clear_staged_checkout(db, stamp) }
+    if certified && cat_ok { clear_staged_checkout(db, stamp, head) }
     let has_checkout = checkout is .Some(_)
     let chk_ok = false
     if checkout is .Some(ix) {
@@ -781,18 +1046,19 @@ fn admit_save_accepted_cache(
 /// Promote `accepted-catalog` and, once written, clear staged markers under `CertProof` without
 /// writing checkout slots (used when `WriteCap` is absent on `Cold` oracle runs, or on a
 /// repeat-check seal hit).
-fn admit_promote_accepted(
+priv fn admit_promote_accepted(
     _cert: blood.drive.admit.CertProof,
     db: str,
     cache_dir: str,
     stamp: blood.query.CacheStamp,
     move catalog: Option<CatalogImage>,
     mut prof: blood.drive_core.RunProfile,
+    head: blood.store_v2.HeadId = .Default,
 ) -> bool needs { std.os.Libc, std.sys.Fs } {
     admit_ensure_cache_dir(cache_dir, mut prof)
     let cat_ok = admit_write_catalog(cache_dir, .Some(stamp), move catalog, mut prof)
     if cat_ok {
-        clear_staged_checkout(db, stamp)
+        clear_staged_checkout(db, stamp, head)
         clear_staged_catalog(db, cache_dir, stamp)
     }
     cat_ok

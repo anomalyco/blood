@@ -1,0 +1,301 @@
+/// Thin `pkg/http` server adapter over the sans-I/O `mcp.http.Server` core.
+namespace mcp.http
+
+/// Number of CSPRNG bytes (128 bits) drawn when minting a legacy `Mcp-Session-Id`.
+priv const SESSION_ID_RANDOM_BYTES: u64 = 16
+
+/// Maximum retries when a freshly minted CSPRNG session ID collides with a live session.
+priv const SESSION_ID_MAX_ATTEMPTS: u64 = 3
+
+/// Builds an `http.Config` whose body and header limits match `s`'s `Server.Config`.
+///
+/// `pkg/http`'s default `http.Config` caps bodies at 1 MiB and headers at 32 lines; pass this
+/// config to `http.ServerConfig` or `http.ServeOptions` so `max_message_bytes`, `max_headers`, and
+/// `max_header_bytes` are enforced before buffering.
+pub fn Server.http_config(s: Server) -> http.Config {
+    http.Config {
+        max_body: s.config.max_message_bytes,
+        max_head: s.config.max_header_bytes,
+        max_headers: s.config.max_headers,
+    }
+}
+
+/// Returns the configured maximum accepted `POST` body size in bytes.
+pub fn Server.max_message_bytes(s: Server) -> u64 {
+    s.config.max_message_bytes
+}
+
+/// Mints a 128-bit CSPRNG legacy `Mcp-Session-Id` encoded as 32 lowercase hex characters.
+pub fn mint_session_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(SESSION_ID_RANDOM_BYTES)?
+    std.enc.hex_str(raw.view_of())
+}
+
+/// Converts an `http.Method` into an `mcp.http.Method`.
+pub fn from_http_method(m: http.Method) -> Method {
+    match m {
+        .Post => .Post,
+        .Get => .Get,
+        .Delete => .Delete,
+        _ => .Other,
+    }
+}
+
+/// Converts an `http.Request` into an `mcp.http.Request`, preserving every header line in wire
+/// order (including duplicates) so `Server.handle` can enforce single-value header checks on
+/// `Origin`, `Host`, `Content-Type`, `MCP-Protocol-Version`, `Mcp-Session-Id`, `Mcp-Method`,
+/// `Mcp-Name`, and `Mcp-Param-*`.
+///
+/// Fails with `Error.Kind.BodyTooLarge` when `req.body_bytes().len() > max_body_bytes` without
+/// copying the oversized body, `Error.Kind.InvalidUtf8` on non-UTF-8 header bytes, or
+/// `Error.Kind.InvalidHeader` on a malformed header line, out-of-bounds header or authority span,
+/// invalid absolute-form authority, or an authority that disagrees with a single wire `Host` header.
+pub fn from_http_request(
+    req: http.Request,
+    max_body_bytes: u64 = 16_777_216,
+) -> Request fails { Error } {
+    let body_view = req.body_bytes()
+    if body_view.len() > max_body_bytes {
+        fail Error {
+            kind: .BodyTooLarge,
+            message: "request body exceeds max_body_bytes",
+        }
+    }
+    let headers = extract_http_headers(req)?
+    let body = Vec.with_capacity_u8(body_view.len())
+    body.push_bytes(body_view)
+    Request {
+        method: from_http_method(req.method()),
+        headers,
+        body,
+    }
+}
+
+/// Converts a `mcp.http.Response` into a buffered `http.Response`.
+///
+/// For `ResponseBody.Sse`, writes `initial` bytes with `Content-Type: text/event-stream`.
+/// Synchronous `http.App` handlers that reply inside `handle` should prefer
+/// `Server.finish_http_response`; streaming `http.Exchange` handlers should use
+/// `to_http_response_head` together with `Server.take_stream_frames` and `Server.disconnect`.
+pub fn to_http_response(move resp: Response) -> http.Response {
+    let Response { status, headers, body } = move resp
+    let out = match move body {
+        .Empty => http.Response.empty(status),
+        .Json { bytes } => http.Response.bytes(status, move bytes)
+            .with_content_type("application/json"),
+        .Sse { initial, .. } => http.Response.bytes(status, move initial)
+            .with_content_type("text/event-stream"),
+    }
+    apply_response_headers(move out, headers.view_of())
+}
+
+/// Converts a `mcp.http.Response`'s status and headers into an `http.ResponseHead` for streaming
+/// `http.Exchange` handlers (`http.Outcome.Pull` / `http.Outcome.Sse`, including `POST` SSE and
+/// legacy `GET` SSE listen streams).
+pub fn to_http_response_head(resp: Response) -> http.ResponseHead fails { Error } {
+    let headers = http.ClientHeaders.new()
+    for i in 0..resp.headers.len() {
+        let h = resp.headers[i]
+        if (try headers.append(h.name, h.value)) is .Err(_) {
+            fail Error {
+                kind: .InvalidHeader,
+                message: "invalid response header: ${h.name}",
+            }
+        }
+    }
+    http.ResponseHead { status: resp.status, headers }
+}
+
+/// Feeds an `http.Request` into `s` using `std.sys.Clock.now()` and, only when a legacy
+/// `initialize` request arrives, a freshly minted 128-bit CSPRNG `Mcp-Session-Id` from
+/// `std.sys.Random`.
+///
+/// Enforces `max_message_bytes` (`413`), `max_headers` (`431`), and UTF-8 header decoding (`400`)
+/// before copying the request body.
+pub fn Server.handle_http(
+    mut s: Server,
+    req: http.Request,
+) -> Outcome needs { std.sys.Clock, std.sys.Random } fails { Error, std.os.Errno } {
+    let omit = default_omit_null_id(s.config.era)
+    if req.head.header_count.to_u64() > s.config.max_headers
+        || req.head.headers.len.to_u64() > s.config.max_header_bytes
+    {
+        return simple_outcome(json_error_response(
+            431,
+            jsonrpc.Id.null(),
+            omit,
+            jsonrpc.RpcError.invalid_request_msg("Request Header Fields Too Large"),
+        ))
+    }
+    let mcp_req = match try from_http_request(req, s.config.max_message_bytes) {
+        .Ok(r) => r,
+        .Err(err) => match err.kind {
+            .BodyTooLarge => return simple_outcome(json_error_response(
+                413,
+                jsonrpc.Id.null(),
+                omit,
+                jsonrpc.RpcError.invalid_request_msg("Payload Too Large"),
+            )),
+            .InvalidUtf8 | .InvalidHeader => return simple_outcome(json_error_response(
+                400,
+                jsonrpc.Id.null(),
+                omit,
+                jsonrpc.RpcError.invalid_request_msg("Bad Request: malformed header"),
+            )),
+            _ => fail err,
+        },
+    }
+    let now_ns = std.sys.Clock.now()
+    match try s.handle(mcp_req, now_ns, .None) {
+        .Ok(outcome) => outcome,
+        .Err(err) => {
+            if !(err.kind is .InvalidSessionId) {
+                fail err
+            }
+            // Legacy `initialize` requires a CSPRNG session ID and fails before mutating `s`.
+            let last_err = move err
+            for _ in 0..SESSION_ID_MAX_ATTEMPTS {
+                let sid = mint_session_id()?
+                match try s.handle(mcp_req, now_ns, .Some(sid)) {
+                    .Ok(outcome) => return outcome,
+                    .Err(retry_err) => {
+                        if !(retry_err.kind is .InvalidSessionId) {
+                            fail retry_err
+                        }
+                        last_err = move retry_err
+                    }
+                }
+            }
+            fail last_err
+        }
+    }
+}
+
+/// Finalizes a `mcp.http.Response` into a buffered `http.Response` for synchronous `http.App`
+/// handlers after handling `outcome.event`.
+///
+/// When `resp.body` is `.Sse { stream_id, .. }`:
+/// - If the handler replied without emitting any call notifications, returns `application/json`
+///   using `Server.take_json_reply`, mapping modern (`2026-07-28`) JSON-RPC error codes to their
+///   HTTP status (`-32601` -> `404`; `-32022`, `-32021`, `-32020`, `-32600`, `-32700` -> `400`;
+///   everything else, and all legacy replies, `200`).
+/// - Otherwise drains queued SSE frames with `Server.take_stream_frames` and returns
+///   `200 text/event-stream` (keeping `Cache-Control: no-cache` and `X-Accel-Buffering: no`).
+///   Any still-unfinished stream (such as a legacy `GET` listen stream or unreplied `POST`) is
+///   closed via `Server.finish_stream` so it cannot leak `max_streams` or `max_in_flight`.
+pub fn Server.finish_http_response(mut s: Server, move resp: Response) -> http.Response {
+    if resp.body is .Sse { stream_id, .. } {
+        let is_modern = is_modern_stream(s, stream_id)
+        if s.take_json_reply(stream_id) is .Some(raw) {
+            let status: u16 = if is_modern { modern_reply_status(raw) } else { 200 }
+            return http.Response.bytes(status, move raw).with_content_type("application/json")
+        }
+        let Response { status, headers, body } = move resp
+        let buf = match move body {
+            .Sse { initial, .. } => initial,
+            _ => [],
+        }
+        let frames = s.take_stream_frames(stream_id)
+        if !frames.finished {
+            let _ = s.finish_stream(stream_id)
+        }
+        buf.append_move(move frames.bytes)
+        let out = http.Response.bytes(status, move buf).with_content_type("text/event-stream")
+        return apply_response_headers(move out, headers.view_of())
+    }
+    to_http_response(move resp)
+}
+
+/// Registers `POST`, `GET`, and `DELETE` on `path` in `b` using three distinct route IDs
+/// (`http.RouterBuilder` rejects duplicate route IDs across methods).
+pub fn register_routes(
+    mut b: http.RouterBuilder,
+    path: str,
+    post_id: u32,
+    get_id: u32,
+    delete_id: u32,
+) fails { http.RouteConflict } {
+    b.add(.Post, path, post_id)?
+    b.add(.Get, path, get_id)?
+    b.add(.Delete, path, delete_id)?
+}
+
+priv fn apply_response_headers(move out: http.Response, headers: [Header]) -> http.Response {
+    let cur = move out
+    for i in 0..headers.len() {
+        cur = cur.with_added_header(headers[i].name, headers[i].value)
+    }
+    cur
+}
+
+priv fn extract_http_headers(req: http.Request) -> Vec<Header> fails { Error } {
+    let rx = req.rx.view_of()
+    let span = req.head.headers
+    let start = span.off.to_u64()
+    let len = span.len.to_u64()
+    let end = start.saturating_add(len)
+    if end > rx.len() {
+        fail Error { kind: .InvalidHeader, message: "request header span out of bounds" }
+    }
+    let out: Vec<Header> = []
+    let at = start
+    while at < end {
+        let line_end = http.line_end_of(rx, at, end)
+        if line_end == at {
+            break
+        }
+        let line = rx[at..line_end]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == 0 || colon >= line.len() {
+            fail Error { kind: .InvalidHeader, message: "malformed header line" }
+        }
+        let name = std.text.from_utf8_slice(line[0..colon]) catch {
+            std.Malformed { .. } => fail Error {
+                kind: .InvalidUtf8,
+                message: "header name is not valid UTF-8",
+            },
+        }
+        let raw_value = std.text.from_utf8_slice(line[colon + 1..line.len()]) catch {
+            std.Malformed { .. } => fail Error {
+                kind: .InvalidUtf8,
+                message: "header value is not valid UTF-8",
+            },
+        }
+        out.push(Header { name, value: trim_ows(raw_value) })
+        if line_end + 2 > end {
+            break
+        }
+        at = line_end + 2
+    }
+    if req.head.authority.len != 0 {
+        let a_off = req.head.authority.off.to_u64()
+        let a_len = req.head.authority.len.to_u64()
+        if a_off > rx.len() || a_len > rx.len() - a_off {
+            fail Error { kind: .InvalidHeader, message: "request authority span out of bounds" }
+        }
+        let auth_bytes = rx[a_off..a_off + a_len]
+        let authority = std.text.from_utf8_slice(auth_bytes) catch {
+            std.Malformed { .. } => fail Error {
+                kind: .InvalidUtf8,
+                message: "request authority is not valid UTF-8",
+            },
+        }
+        if !http.is_valid_host(auth_bytes) {
+            fail Error { kind: .InvalidHeader, message: "request authority is not a valid host" }
+        }
+        match lookup_single_header(out.view_of(), "host") {
+            .Absent => out.push(Header { name: "Host", value: authority }),
+            .One { value } => {
+                if !std.text.eq_ignore_ascii_case(value, authority) {
+                    fail Error {
+                        kind: .InvalidHeader,
+                        message: "request authority does not match Host header",
+                    }
+                }
+            }
+            // Preserve duplicate wire Host headers so host_allowed rejects them.
+            .Duplicate => (),
+        }
+    }
+    out
+}

@@ -1,0 +1,308 @@
+/// `blood-dev bsqlite-trust sync`: on Linux, counts completed `fsync`/`fdatasync` calls for 1,000
+/// WAL autocommit inserts under `synchronous=NORMAL` and `FULL` via `strace -y`.
+namespace bdev
+
+priv const BSQLITE_TRUST_SYNC_TIMEOUT_SECS: u64 = 120u64
+priv const BSQLITE_TRUST_SYNC_HINT: str = "run blood-dev bsqlite-trust fetch-oracle"
+
+priv const BSQLITE_TRUST_SYNC_BASE_SQL: str = "PRAGMA page_size=4096;
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+CREATE TABLE items(id INTEGER PRIMARY KEY, v INTEGER NOT NULL, s TEXT NOT NULL);
+PRAGMA wal_checkpoint(TRUNCATE);
+"
+
+priv const BSQLITE_TRUST_SYNC_CLIENT_C: str = "#include \"sqlite3.h\"
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fail(const char *what, const char *detail) {
+    fprintf(stderr, \"bench_acid_lib: %s%s%s\\n\", what, detail ? \": \" : \"\", detail ? detail : \"\");
+    return 1;
+}
+
+static char *read_file(const char *path) {
+    FILE *f = fopen(path, \"rb\");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) { fclose(f); return NULL; }
+    if (fread(buf, 1, (size_t)n, f) != (size_t)n) { free(buf); fclose(f); return NULL; }
+    buf[n] = 0;
+    fclose(f);
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 6 || strcmp(argv[1], \"--exec\") != 0) {
+        fprintf(stderr, \"usage: bench_acid_lib --exec DB FILE PIN_VERSION PIN_SOURCE_ID\\n\");
+        return 2;
+    }
+    const char *ver = sqlite3_libversion();
+    const char *sid = sqlite3_sourceid();
+    if (strcmp(ver, SQLITE_VERSION) != 0 || strcmp(sid, SQLITE_SOURCE_ID) != 0) {
+        return fail(\"version\", \"libsqlite3.a does not match sqlite3.h\");
+    }
+    const char *sp = strrchr(sid, ' ');
+    const char *sid_hash = sp ? sp + 1 : sid;
+    if (argv[4][0] == '\\0' || argv[5][0] == '\\0' ||
+        strcmp(ver, argv[4]) != 0 || strcmp(sid_hash, argv[5]) != 0) {
+        return fail(\"version\", \"libsqlite3.a does not match sqlite.pin\");
+    }
+    char *sql = read_file(argv[3]);
+    if (!sql) return fail(\"read\", strerror(errno));
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(argv[2], &db, SQLITE_OPEN_READWRITE, NULL);
+    if (rc != SQLITE_OK) {
+        int e = fail(\"open\", db ? sqlite3_errmsg(db) : sqlite3_errstr(rc));
+        free(sql);
+        sqlite3_close(db);
+        return e;
+    }
+    sqlite3_busy_timeout(db, 15000);
+    char *err = NULL;
+    rc = sqlite3_exec(db, sql, NULL, NULL, &err);
+    free(sql);
+    if (rc != SQLITE_OK) {
+        int e = fail(\"exec\", err ? err : sqlite3_errmsg(db));
+        sqlite3_free(err);
+        sqlite3_close(db);
+        return e;
+    }
+    rc = sqlite3_close(db);
+    return rc == SQLITE_OK ? 0 : fail(\"close\", sqlite3_errstr(rc));
+}
+"
+
+@derive(Copy, Eq)
+priv enum BsqliteTrustSyncEngine {
+    SqliteCli,
+    SqliteLib,
+    Bsqlite,
+}
+
+@derive(Copy, Eq)
+priv struct BsqliteTrustSyncCounts {
+    priv wal: u64,
+    priv main: u64,
+    priv total: u64,
+}
+
+/// Builds the 1,000-row WAL autocommit insert script for `mode_upper` (`NORMAL` or `FULL`).
+priv fn bsqlite_trust_sync_sql(mode_upper: str) -> str {
+    let out: str = std.text.with_capacity(64_000u64)
+    out.push("PRAGMA journal_mode=WAL;\nPRAGMA synchronous=$mode_upper;\nPRAGMA wal_autocheckpoint=0;\n")
+    for i in 300001u64..=301000u64 {
+        out.push("INSERT INTO items(id,v,s) VALUES ($i,$i,'auto$i');\n")
+    }
+    out.push("PRAGMA wal_checkpoint(TRUNCATE);\n")
+    out
+}
+
+/// Counts completed (`= 0`) `fsync`/`fdatasync` lines from `strace -y` output for `db_path`.
+priv fn bsqlite_trust_count_sync_trace(trace: str, db_path: str) -> BsqliteTrustSyncCounts {
+    let wal_pat: str = "<${db_path}-wal>"
+    let main_pat: str = "<${db_path}>"
+    let wal: u64 = 0u64
+    let main: u64 = 0u64
+    let total: u64 = 0u64
+    for raw in bench_lines(trace) {
+        let line: str = bsqlite_trust_strip_cr(raw)
+        if !line.ends_with("= 0") { continue }
+        total += 1u64
+        if line.contains(wal_pat) { wal += 1u64 }
+        if line.contains(main_pat) { main += 1u64 }
+    }
+    BsqliteTrustSyncCounts { wal, main, total }
+}
+
+priv fn bsqlite_trust_run_sync(
+    repo_arg: Option<str>,
+    bsqlite_arg: str,
+    oracle_arg: Option<str>,
+) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { ToolError }
+{
+    if !std.os.linux() {
+        fail .Runtime { message: "sync is only supported on Linux (requires strace)" }
+    }
+    let repo_root: str = bsqlite_trust_discover_repo(repo_arg)?
+    let pin: BsqliteTrustPin = bsqlite_trust_read_pin(repo_root)?
+
+    let call_dir: str = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot resolve current directory: $kind" },
+    }
+    let bsqlite_bin: str = bsqlite_trust_resolve_exec_path(bsqlite_arg, call_dir, "bsqlite")?
+    let oracle_raw: str = match oracle_arg {
+        .Some(p) => p.clone(),
+        .None => std.path.join(repo_root, "target/oracle"),
+    }
+    let oracle_dir: str = std.sys.Fs.resolve(oracle_raw) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime { message: "cannot resolve $oracle_raw: $kind" },
+    }
+    let sqlite_bin: str = std.path.join(oracle_dir, "sqlite3")
+    let sqlite_lib: str = std.path.join(oracle_dir, "libsqlite3.a")
+    let sqlite_inc: str = std.path.join(std.path.join(oracle_dir, "src"), pin.amalgamation)
+    let sqlite_hdr: str = std.path.join(sqlite_inc, "sqlite3.h")
+
+    let _ = bsqlite_trust_require_regular(sqlite_bin, BSQLITE_TRUST_SYNC_HINT)?
+    if std.sys.which(sqlite_bin, .BinaryOnly).is_none() {
+        fail .Runtime { message: "not executable: $sqlite_bin ($BSQLITE_TRUST_SYNC_HINT)" }
+    }
+    let _ = bsqlite_trust_require_regular(sqlite_lib, BSQLITE_TRUST_SYNC_HINT)?
+    let inc_st = lstat_optional(sqlite_inc)?
+    if !(inc_st is .Some(st) && st.kind is .Dir) {
+        fail .Runtime { message: "missing $sqlite_inc ($BSQLITE_TRUST_SYNC_HINT)" }
+    }
+    let _ = bsqlite_trust_require_regular(sqlite_hdr, BSQLITE_TRUST_SYNC_HINT)?
+
+    let flavor = std.path.host_flavor()
+    let gcc_bin: str = resolve_tool("gcc", "gcc", flavor, .BinaryOnly)?
+    let strace_bin: str = resolve_tool("strace", "strace", flavor, .BinaryOnly)?
+
+    let watch = open_signals()?
+    defer { std.sys.Signals.close(move watch) ?? () }
+
+    let stage = create_stage_dir(resolve_tmp_root()?, "bsqlite-sync")?
+    defer std.r#test.TempDir.close_quiet(move stage)
+    let tmp: str = stage.path()
+    let env: Vec<str> = bsqlite_trust_child_env(tmp)
+    let err_path: str = std.path.join(tmp, "step.err")
+    let out_path: str = std.path.join(tmp, "step.out")
+
+    let _ = bsqlite_trust_check_sqlite_version(sqlite_bin, pin, tmp, env.view_of(), watch)?
+
+    // Build the disposable in-process libsqlite3 runner against the pinned archive.
+    let lib_src: str = std.path.join(tmp, "bench_acid_lib.c")
+    let lib_bin: str = std.path.join(tmp, "bench_acid_lib")
+    write_regular_atomic(lib_src, BSQLITE_TRUST_SYNC_CLIENT_C)?
+    bsqlite_trust_run_checked(
+        gcc_bin,
+        [
+            "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            "-I", sqlite_inc,
+            "-o", lib_bin.clone(),
+            lib_src, sqlite_lib,
+            "-lm", "-ldl", "-lpthread",
+        ],
+        tmp, env.view_of(), b"", .Null, err_path,
+        BSQLITE_TRUST_SYNC_TIMEOUT_SECS, "gcc bench_acid_lib", watch,
+    )?
+
+    let base_db: str = std.path.join(tmp, "auto_base.db")
+    bsqlite_trust_run_checked(
+        sqlite_bin, ["-init", "/dev/null", "-batch", "-bail", base_db.clone()],
+        tmp, env.view_of(), BSQLITE_TRUST_SYNC_BASE_SQL,
+        .Null, err_path, BSQLITE_TRUST_SYNC_TIMEOUT_SECS, "sqlite3 auto_base.db", watch,
+    )?
+    bsqlite_trust_remove_if_present("${base_db}-wal")?
+    bsqlite_trust_remove_if_present("${base_db}-shm")?
+
+    let (jm_status, jm_raw) = bsqlite_trust_run_capture(
+        sqlite_bin, ["-init", "/dev/null", "-batch", base_db.clone(), "PRAGMA journal_mode;"],
+        tmp, env.view_of(), out_path, err_path, 30u64, "sqlite3 journal_mode", watch,
+    )?
+    if !(jm_status is .Code { code: 0u8 }) {
+        let detail: str = bsqlite_trust_read_stderr_detail(err_path)
+        fail exit_error("sqlite3 journal_mode", jm_status, detail)
+    }
+    let jmode: str = bsqlite_trust_strip_trailing_eol(std.text.from_utf8_lossy(jm_raw.view_of()))
+    if jmode != "wal" {
+        fail .Runtime { message: "auto_base.db is not WAL (got $jmode)" }
+    }
+
+    let bsqlite_name: str = std.path.file_name(bsqlite_bin) ?? "bsqlite"
+    let engines: [(BsqliteTrustSyncEngine, str, str); 3] = [
+        (.SqliteCli, "sqlite3", "0"),
+        (.SqliteLib, "bench_acid_lib", "1"),
+        (.Bsqlite, bsqlite_name, "2"),
+    ]
+    let modes: [(str, str, u64); 2] = [
+        ("normal", "NORMAL", 1u64),
+        ("full", "FULL", 1000u64),
+    ]
+    let log_path: str = std.path.join(tmp, "sync.trace")
+
+    for (mode, mode_upper, min_wal) in modes {
+        let sql_text: str = bsqlite_trust_sync_sql(mode_upper)
+        let sql_path: str = std.path.join(tmp, "autocommit1k_${mode}.sql")
+        write_regular_atomic(sql_path, sql_text)?
+
+        for (kind, name, idx) in engines {
+            let db: str = std.path.join(tmp, "run-${idx}-${mode}.db")
+            copy_regular_file(base_db, db, .Replace)?
+            bsqlite_trust_remove_if_present(log_path)?
+
+            let args: Vec<str> = ["-qq", "-y", "-o", log_path.clone(), "-e", "trace=fsync,fdatasync", "--"]
+            let stdin_bytes: [u8] = match kind {
+                .SqliteCli => {
+                    args.push(sqlite_bin.clone())
+                    args.push("-init")
+                    args.push("/dev/null")
+                    args.push("-batch")
+                    args.push("-bail")
+                    args.push(db.clone())
+                    sql_text
+                },
+                .SqliteLib => {
+                    args.push(lib_bin.clone())
+                    args.push("--exec")
+                    args.push(db.clone())
+                    args.push(sql_path.clone())
+                    args.push(pin.version.clone())
+                    args.push(pin.source_id.clone())
+                    b""
+                },
+                .Bsqlite => {
+                    args.push(bsqlite_bin.clone())
+                    args.push(db.clone())
+                    sql_text
+                },
+            }
+            bsqlite_trust_run_checked(
+                strace_bin, args.view_of(), tmp, env.view_of(), stdin_bytes,
+                .Null, err_path, BSQLITE_TRUST_SYNC_TIMEOUT_SECS, "strace $name $mode", watch,
+            )?
+
+            let trace: str = bsqlite_trust_read_utf8(log_path, BSQLITE_TRUST_TRACE_MAX_BYTES, "strace log")?
+            let counts: BsqliteTrustSyncCounts = bsqlite_trust_count_sync_trace(trace, db)
+            if counts.main < 1u64 || counts.wal < min_wal {
+                fail .Runtime {
+                    message: "sync count check failed: engine=$name mode=$mode wal=${counts.wal} main=${counts.main}",
+                }
+            }
+            let db_wal: str = "${db}-wal"
+            if lstat_optional(db_wal)? is .Some(st) {
+                if !(st.kind is .File) || st.len > 0u64 {
+                    fail .Runtime { message: "WAL not checkpointed: $db_wal" }
+                }
+            }
+
+            let (chk_status, chk_raw) = bsqlite_trust_run_capture(
+                sqlite_bin,
+                [
+                    "-init", "/dev/null", "-batch", db,
+                    "PRAGMA integrity_check; PRAGMA foreign_key_check; SELECT count(*) FROM items;",
+                ],
+                tmp, env.view_of(), out_path, err_path, 60u64, "integrity check $name $mode", watch,
+            )?
+            if !(chk_status is .Code { code: 0u8 }) {
+                fail .Runtime { message: "integrity check command failed for $name $mode" }
+            }
+            if !std.bytes.eq(chk_raw.view_of(), b"ok\n1000\n") {
+                fail .Runtime { message: "integrity check failed for $name $mode" }
+            }
+
+            let escaped_name: str = bdev_escape_path(name)
+            bsqlite_trust_write_stdout(
+                "$escaped_name $mode: WAL=${counts.wal} main=${counts.main} total=${counts.total}; checkpointed, count=1000, integrity_check=ok, foreign_key_check=empty\n",
+            )?
+        }
+    }
+    0u8
+}

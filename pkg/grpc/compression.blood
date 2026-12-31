@@ -1,61 +1,158 @@
 /// gRPC message encodings and `grpc-accept-encoding` / `grpc-encoding` negotiation.
-namespace grpc;
+namespace grpc
 
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum Compression {
     Identity,
     Gzip,
+    Deflate,
+    Zstd,
 }
 
 /// Encodings advertised by a peer in `grpc-accept-encoding` (`identity` is always accepted).
 @derive(Copy, Eq, Show)
-pub enum AcceptedEncodings {
-    IdentityOnly,
-    IdentityOrGzip,
+pub struct AcceptedEncodings {
+    pub gzip: bool = false,
+    pub deflate: bool = false,
+    pub zstd: bool = false,
 }
 
 pub fn Compression.wire_name(c: Compression) -> str {
     match c {
         .Identity => "identity",
         .Gzip => "gzip",
+        .Deflate => "deflate",
+        .Zstd => "zstd",
     }
 }
 
 pub fn Compression.from_wire(raw: [u8]) -> Option<Compression> {
     match http.h2.grpc_encoding(raw) {
-        .Identity => .Some(.Identity), .Gzip => .Some(.Gzip), .Unsupported => .None,
+        .Identity => .Some(.Identity),
+        .Gzip => .Some(.Gzip),
+        .Deflate => .Some(.Deflate),
+        .Zstd => .Some(.Zstd),
+        .Unsupported => .None,
     }
 }
 
-pub fn accept_encoding_wire() -> str { "identity,gzip" }
+pub fn accept_encoding_wire() -> str { "identity,gzip,deflate,zstd" }
 
-/// Whether a comma-separated `grpc-accept-encoding` value lists `gzip`.
-priv fn accepts_gzip_value(value: [u8]) -> bool { http.h2.grpc_accepts_gzip(value) }
+/// Compresses one message payload using this encoding's wire format. gRPC `deflate` is RFC 1950
+/// zlib (RFC 1951 DEFLATE plus its Adler-32 trailer).
+priv fn compress(c: Compression, payload: [u8]) -> Vec<u8> {
+    match c {
+        .Identity => metadata_vec_copy(payload),
+        .Gzip => std.compress.gzip.compress(payload),
+        .Deflate => std.compress.deflate.deflate_zlib(payload),
+        .Zstd => std.compress.zstd.compress(payload),
+    }
+}
 
-/// Whether any `grpc-accept-encoding` field lists `gzip` as a comma-separated token.
-pub fn peer_accepts_gzip(fields: Vec<http.H2Field>) -> bool {
+/// RFC 1950 wrapper size: 2-byte header plus 4-byte Adler-32 trailer.
+priv const ZLIB_WRAPPER_BYTES: u64 = 6
+/// Upper bound on the initial zlib output reservation, matching `Deframer`'s 64 KiB body hint.
+priv const DEFLATE_INITIAL_HINT_MAX: u64 = 65_536
+/// Minimum retained capacity eligible for trimming; native cached classes stay within 64 bytes for
+/// 1..=64-byte payloads and within 1.5x of length for larger cached payloads.
+priv const COMPACT_MIN_CAP: u64 = 64
+
+/// Returns a bounded initial `size_hint` for `inflate_zlib`. When `max_out > 0`, the hint stays at
+/// least `1` so `inflate_zlib` skips its default 5x or 256-byte reservation; when `max_out == 0`,
+/// `0` keeps the initial reservation empty.
+priv fn deflate_size_hint(raw_len: u64, max_out: u64) -> u64 {
+    if max_out == 0u64 { return 0u64 }
+    let hi = std.num.min<u64>(max_out, DEFLATE_INITIAL_HINT_MAX)
+    std.num.clamp<u64>(raw_len.saturating_sub(ZLIB_WRAPPER_BYTES), 1u64, hi)
+}
+
+/// Drops backing storage for empty decoded buffers and copies non-empty buffers when retained
+/// capacity exceeds 1.5x the decoded length above 64 bytes, keeping queued buffers near `len()`.
+priv fn compact_decoded(move out: Vec<u8>) -> Vec<u8> {
+    let len = out.len()
+    if len == 0u64 { return [] }
+    let cap = out.cap()
+    if cap > COMPACT_MIN_CAP && cap > len && cap - len > len / 2u64 {
+        return metadata_vec_copy(out.view_of())
+    }
+    out
+}
+
+/// Decompresses one message payload with a hard decoded-output bound. Every decoder receives
+/// `max_decompressed_bytes` directly; identity enforces the same bound before cloning.
+/// Empty and over-reserved compressed outputs are trimmed before returning.
+priv fn decompress(c: Compression, raw: [u8], max_decompressed_bytes: u64) -> Vec<u8> fails { Status } {
+    let decoded = match c {
+        .Identity => {
+            if raw.len() > max_decompressed_bytes {
+                fail Status.resource_exhausted("decompressed message exceeds limit")
+            }
+            return metadata_vec_copy(raw)
+        },
+        .Gzip => std.compress.gzip.decompress(raw, max_decompressed_bytes) catch {
+            std.compress.gzip.Error.OutputTooLarge => fail Status.resource_exhausted("decompressed message exceeds limit"),
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt
+            | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch =>
+                fail Status.internal("corrupt gzip message"),
+        },
+        .Deflate => std.compress.deflate.inflate_zlib(
+            raw,
+            std.compress.deflate.Options {
+                max_out: max_decompressed_bytes,
+                size_hint: deflate_size_hint(raw.len(), max_decompressed_bytes),
+            },
+        ) catch {
+            std.compress.deflate.Error.OutputTooLarge => fail Status.resource_exhausted("decompressed message exceeds limit"),
+            std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated
+            | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit
+            | std.compress.deflate.Error.UnsupportedDictionary => fail Status.internal("corrupt deflate message"),
+        },
+        .Zstd => std.compress.zstd.decompress(raw, max_decompressed_bytes) catch {
+            std.compress.zstd.Error.OutputTooLarge => fail Status.resource_exhausted("decompressed message exceeds limit"),
+            std.compress.zstd.Error.BadMagic | std.compress.zstd.Error.Corrupt
+            | std.compress.zstd.Error.UnsupportedDict | std.compress.zstd.Error.DictMismatch
+            | std.compress.zstd.Error.WindowTooLarge | std.compress.zstd.Error.ChecksumMismatch
+            | std.compress.zstd.Error.Truncated => fail Status.internal("corrupt zstd message"),
+        },
+    }
+    compact_decoded(move decoded)
+}
+
+priv fn note_accepted_encodings(value: [u8], mut accepted: AcceptedEncodings) {
+    if !accepted.gzip { accepted.gzip = http.h2.grpc_accepts_encoding(value, .Gzip) }
+    if !accepted.deflate { accepted.deflate = http.h2.grpc_accepts_encoding(value, .Deflate) }
+    if !accepted.zstd { accepted.zstd = http.h2.grpc_accepts_encoding(value, .Zstd) }
+}
+
+/// Combines the supported codecs listed across all `grpc-accept-encoding` fields.
+pub fn accepted_encodings(fields: [http.H2Field]) -> AcceptedEncodings {
+    let accepted = AcceptedEncodings {}
     for f in fields {
-        if f.named("grpc-accept-encoding") && accepts_gzip_value(f.value.view_of()) {
-            return true
+        if f.named("grpc-accept-encoding") {
+            note_accepted_encodings(f.value.view_of(), mut accepted)
         }
     }
-    false
+    accepted
 }
 
 /// Picks `preferred` when the peer's accept-encoding policy allows it; identity remains
 /// the passthrough fallback.
 pub fn negotiate_accepts(preferred: Compression, accepted: AcceptedEncodings) -> Compression {
-    if preferred is .Gzip && accepted is .IdentityOrGzip { .Gzip } else { .Identity }
+    match preferred {
+        .Identity => .Identity,
+        .Gzip => if accepted.gzip { .Gzip } else { .Identity },
+        .Deflate => if accepted.deflate { .Deflate } else { .Identity },
+        .Zstd => if accepted.zstd { .Zstd } else { .Identity },
+    }
 }
 
 /// Picks `preferred` when the peer advertises it; identity always remains available.
 pub fn negotiate_compression(preferred: Compression, peer_fields: Vec<http.H2Field>) -> Compression {
-    let accepted: AcceptedEncodings = if peer_accepts_gzip(peer_fields) { .IdentityOrGzip } else { .IdentityOnly }
-    negotiate_accepts(preferred, accepted)
+    negotiate_accepts(preferred, accepted_encodings(peer_fields))
 }
 
 /// Reads the single `grpc-encoding` field: absent is identity; unknown or malformed
-/// selections fail `Unimplemented` so the caller advertises gzip support, and duplicate
+/// selections fail `Unimplemented` so the caller advertises its supported encodings, and duplicate
 /// selections fail `Internal`.
 pub fn parse_encoding(fields: Vec<http.H2Field>) -> Compression fails { Status } {
     let found: u64 = 0

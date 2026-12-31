@@ -1,0 +1,685 @@
+/// Span tracking, ID resolution and job isolation across sinks.
+namespace log
+
+priv fn warning(name: str) -> std.log.Span needs { std.Log } {
+    std.Log.span_at(.Warn, "", .None, name)
+}
+
+priv fn expect_record(
+    row: std.log.Record, kind: std.log.Record.Kind, name: str, ctx: std.log.SpanContext,
+) needs { std.test.Asserts } {
+    assert row.kind == kind
+    assert row.msg == name
+    assert row.ctx == .Some(ctx)
+}
+
+priv fn expect_child(row: std.log.Record, p: std.log.SpanContext)
+    needs { std.test.Asserts } fails { NotFound } {
+    assert row.kind == .SpanBegin
+    let child = row.ctx.get()?
+    assert child.trace_id == p.trace_id
+    assert child.span_id != p.span_id
+    assert row.parent_id == .Some(p.span_id)
+}
+
+priv fn failed_child() needs { std.Log } fails { NotFound } {
+    let span = std.Log.span("child")
+    defer span.end()
+    errdefer span.mark_error()
+    std.Log.info("attempt")
+    fail NotFound {}
+}
+
+test "nested errors, elapsed time and out-of-order ends belong to their spans" {
+    let buf = Ring.Buffer.new(10)
+    defer buf.close()
+    provide { std.Log.Null, std.sys.Clock.Test, Ring(buf) } {
+        let outer = std.Log.span("outer")
+        std.sys.Clock.Test.advance(std.time.nanos(100))
+        assert (try failed_child()) is .Err
+        std.sys.Clock.Test.advance(std.time.nanos(250))
+        outer.end_with(.Ok, [.Uint("count", 1)])
+        let first = std.Log.span("first")
+        let second = std.Log.span("second")
+        first.end()
+        second.end()
+    }
+    let rows = buf.drain()
+    assert rows.len() == 9
+    let root = rows[0].ctx.get()?
+    let child = rows[1].ctx.get()?
+    expect_child(rows[1], root)?
+    assert child.span_id > root.span_id
+    expect_record(rows[2], .Event, "attempt", child)
+    expect_record(rows[3], .SpanEnd, "child", child)
+    assert rows[3].status == .Error
+    expect_record(rows[4], .SpanEnd, "outer", root)
+    assert rows[4].duration_ns == 350
+    assert rows[4].status == .Ok
+    assert rows[4].fields.len() == 1
+    assert rows[4].fields[0].value is .Uint(1)
+    expect_record(rows[7], .SpanEnd, "first", rows[5].ctx.get()?)
+    expect_record(rows[8], .SpanEnd, "second", rows[6].ctx.get()?)
+}
+
+test "chained Rings share span IDs and admit events at either threshold" {
+    let low = Ring.Buffer.with_min_level(12, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(12, .Warn)
+    defer high.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(low), Ring(high) } {
+        assert !std.Log.enabled(.Debug, "")
+        assert std.Log.enabled(.Info, "")
+        assert std.Log.enabled(.Warn, "")
+        let span = warning("work")
+        std.Log.info("info")
+        std.Log.warn("warn")
+        span.end()
+    }
+    let a = high.drain()
+    let b = low.drain()
+    assert a.len() == 3
+    assert b.len() == 4
+    let ctx = a[0].ctx.get()?
+    expect_record(a[0], .SpanBegin, "work", ctx)
+    expect_record(b[0], .SpanBegin, "work", ctx)
+    expect_record(a[1], .Event, "warn", ctx)
+    expect_record(b[1], .Event, "info", ctx)
+    expect_record(b[2], .Event, "warn", ctx)
+    expect_record(a[2], .SpanEnd, "work", ctx)
+    expect_record(b[3], .SpanEnd, "work", ctx)
+}
+
+test "ending an Info child leaves its Warn parent active downstream" {
+    let low = Ring.Buffer.with_min_level(12, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(12, .Warn)
+    defer high.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(high), Ring(low) } {
+        let outer = warning("outer")
+        let inner = std.Log.span("inner")
+        inner.end()
+        std.Log.warn("after")
+        outer.end()
+    }
+    let a = high.drain()
+    let b = low.drain()
+    assert a.len() == 3
+    assert b.len() == 5
+    let ctx = a[0].ctx.get()?
+    expect_child(b[1], ctx)?
+    expect_record(b[2], .SpanEnd, "inner", b[1].ctx.get()?)
+    expect_record(a[1], .Event, "after", ctx)
+    expect_record(a[2], .SpanEnd, "outer", ctx)
+}
+
+test "implicit and explicit parents reach a downstream Warn sink" {
+    let low = Ring.Buffer.with_min_level(12, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(12, .Warn)
+    defer high.close()
+    let p = remote_parent()?
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(high), Ring(low) } {
+        let root = std.Log.span("root")
+        let child = warning("implicit")
+        child.end()
+        let external = std.Log.span_at(.Warn, "", .Some(p), "external")
+        external.end()
+        root.end()
+    }
+    let a = high.drain()
+    let b = low.drain()
+    assert a.len() == 4
+    assert b.len() == 6
+    let ctx = b[0].ctx.get()?
+    expect_child(a[0], ctx)?
+    expect_child(b[1], ctx)?
+    expect_child(a[2], p)?
+    expect_child(b[3], p)?
+    let external = a[2].ctx.get()?
+    assert external.span_id != ctx.span_id
+    assert external.span_id != a[0].ctx.get()?.span_id
+    assert external.trace_id != ctx.trace_id
+}
+
+test "a shadow end reaches the lower Ring before its visible child's end" {
+    let low = Ring.Buffer.with_min_level(12, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(12, .Warn)
+    defer high.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(low), Ring(high) } {
+        let info = std.Log.span("info")
+        let warn = warning("warn")
+        info.end()
+        warn.end()
+    }
+    let a = high.drain()
+    let b = low.drain()
+    assert a.len() == 2
+    assert b.len() == 4
+    let parent = b[0].ctx.get()?
+    let ctx = b[1].ctx.get()?
+    expect_child(b[1], parent)?
+    expect_record(a[0], .SpanBegin, "warn", ctx)
+    expect_record(a[1], .SpanEnd, "warn", ctx)
+    expect_record(b[2], .SpanEnd, "info", parent)
+    expect_record(b[3], .SpanEnd, "warn", ctx)
+}
+
+test "isolated Rings mint distinct roots even when one ends the other's span" {
+    let a = Ring.Buffer.new(2)
+    defer a.close()
+    let b = Ring.Buffer.new(2)
+    defer b.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(a) } {
+        let first = std.Log.span("a")
+        provide { std.Log.Null, Ring(b) } {
+            let second = std.Log.span("b")
+            first.end()
+            assert b.len() == 1
+            second.end()
+        }
+    }
+    let rows = b.drain()
+    assert rows.len() == 2
+    expect_root_pair(rows, 0, 1, "b")?
+    let original = a.drain()
+    assert original.len() == 1
+    assert original[0].ctx.get()?.trace_id != rows[0].ctx.get()?.trace_id
+}
+
+test "ending a span through a second Ring leaves that Ring's own span open" {
+    let a = Ring.Buffer.new(4)
+    defer a.close()
+    let b = Ring.Buffer.new(4)
+    defer b.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(a) } {
+        let first = std.Log.span("a")
+        provide { Ring(b) } {
+            let second = std.Log.span("b")
+            first.end()
+            assert b.len() == 1
+            second.end()
+        }
+    }
+    let rows = b.drain()
+    assert rows.len() == 2
+    assert rows[0].kind == .SpanBegin
+    expect_record(rows[1], .SpanEnd, "b", rows[0].ctx.get()?)
+    let forwarded = a.drain()
+    assert forwarded.len() == 4
+    expect_record(forwarded[2], .SpanEnd, "a", forwarded[0].ctx.get()?)
+}
+
+test "the active span limit blocks overflow across sinks until a slot is freed" {
+    assert MAX_ACTIVE_SPANS == 1024
+    let extra = SpanTracker.Meta { ctx: remote_parent()?, parent_id: .None, start_ns: 1 }
+    let low = Ring.Buffer.with_min_level(2052, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(4, .Warn)
+    defer high.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(high), Ring(low) } {
+        let active: Vec<std.log.Span> = Vec.with_capacity(1024)
+        for i in 0..1023 {
+            let span = std.Log.span("$i")
+            assert span.is_active()
+            active.push(move span)
+        }
+        let last = std.Log.span("last")
+        assert last.is_active()
+        let current = last.context()
+        low.inner.with_mutex() { mut st =>
+            SpanTracker.enter_shadow(mut st.spans, extra, .Info)
+            assert SpanTracker.is_full(st.spans)
+            assert st.spans.active.len() == 1024
+            assert SpanTracker.current(st.spans) == current
+            assert !SpanTracker.begin_emitted(mut st.spans, extra, .Info, "", "extra", false)
+        }
+        assert low.len() == 1024
+        for level in [std.log.Level.Warn, .Info] {
+            let overflow = std.Log.span_at(level, "", .None, "overflow")
+            assert !overflow.is_active()
+            assert overflow.context() is .None
+            overflow.end()
+        }
+        assert low.len() == 1024
+        assert high.len() == 0
+        last.end()
+        let next = warning("replacement")
+        assert next.is_active()
+        next.end()
+        Vec.drain_with(move active) { move s => s.end() }
+    }
+    let rows = low.drain()
+    assert rows.len() == 2050
+    assert high.len() == 2
+    let ids: Map<std.log.SpanId, str> = Map.new()
+    let begins: u64 = 0
+    for row in rows {
+        let id = row.ctx.get()?.span_id
+        if row.kind == .SpanBegin {
+            begins += 1
+            assert !ids.contains(id)
+            ids.insert(id, row.msg.clone())
+        } else {
+            assert row.kind == .SpanEnd
+            assert ids.remove(id).get()? == row.msg
+        }
+    }
+    assert begins == 1025
+    assert ids.len() == 0
+}
+
+test "a remote shadow supplies context until its enclosing trace resumes" {
+    let low = Ring.Buffer.with_min_level(12, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(12, .Warn)
+    defer high.close()
+    let p = remote_parent()?
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(low), Ring(high) } {
+        let a = warning("a")
+        let b = std.Log.span_at(.Info, "", .Some(p), "b")
+        std.Log.warn("inside")
+        let c = warning("c")
+        c.end()
+        b.end()
+        let d = warning("d")
+        d.end()
+        a.end()
+    }
+    let all = low.drain()
+    let visible = high.drain()
+    assert all.len() == 9
+    assert visible.len() == 7
+    let a = all[0].ctx.get()?
+    let b = all[1].ctx.get()?
+    expect_child(all[1], p)?
+    expect_record(all[2], .Event, "inside", b)
+    expect_record(visible[1], .Event, "inside", b)
+    expect_child(all[3], b)?
+    expect_child(visible[2], b)?
+    expect_child(all[6], a)?
+    expect_child(visible[4], a)?
+    for row in visible { assert row.msg != "b" }
+}
+
+test "an implicit filtered span remains the immediate parent at both sinks" {
+    let low = Ring.Buffer.with_min_level(12, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(12, .Warn)
+    defer high.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(low), Ring(high) } {
+        let a = warning("a")
+        let b = std.Log.span("b")
+        let c = warning("c")
+        c.end()
+        b.end()
+        a.end()
+    }
+    let all = low.drain()
+    let visible = high.drain()
+    assert all.len() == 6
+    assert visible.len() == 4
+    expect_child(all[1], all[0].ctx.get()?)?
+    let b = all[1].ctx.get()?
+    expect_child(all[2], b)?
+    expect_child(visible[1], b)?
+}
+
+test "an outer Info Ring forwards its active span to downstream Warn events" {
+    let low = Ring.Buffer.with_min_level(12, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(12, .Warn)
+    defer high.close()
+    let p = remote_parent()?
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(high), Ring(low) } {
+        let a = warning("a")
+        let b = std.Log.span_at(.Info, "", .Some(p), "b")
+        std.Log.warn("first")
+        b.end()
+        a.end()
+        let all = low.drain()
+        let visible = high.drain()
+        assert all.len() == 5
+        assert visible.len() == 3
+        expect_child(all[1], p)?
+        let ctx = all[1].ctx.get()?
+        let outer = all[0].ctx.get()?
+        assert ctx != outer
+        expect_record(visible[0], .SpanBegin, "a", outer)
+        expect_record(visible[2], .SpanEnd, "a", outer)
+        expect_record(visible[1], .Event, "first", ctx)
+        expect_record(all[2], .Event, "first", ctx)
+        let only = std.Log.span_at(.Info, "", .Some(p), "only")
+        std.Log.warn("second")
+        only.end()
+    }
+    let rows = low.drain()
+    let single = high.drain()
+    assert rows.len() == 3
+    assert single.len() == 1
+    expect_child(rows[0], p)?
+    expect_record(rows[1], .Event, "second", rows[0].ctx.get()?)
+    expect_record(single[0], .Event, "second", rows[0].ctx.get()?)
+}
+
+test "a locally disabled event forwards context across a target filter" {
+    let low = Ring.Buffer.with_min_level(12, .Info)
+    defer low.close()
+    let high = Ring.Buffer.with_min_level(12, .Warn)
+    defer high.close()
+    let spec = Filter.Spec.parse("info,db=error")
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(low), Filter.By(move spec), Ring(high) } {
+        let span = std.Log.span_at(.Warn, "db.sql", .None, "query")
+        std.Log.log(.Info, "app", "inside")
+        span.end()
+    }
+    let outer = high.drain()
+    let inner = low.drain()
+    assert outer.len() == 2
+    assert inner.len() == 1
+    let ctx = outer[0].ctx.get()?
+    expect_record(outer[1], .SpanEnd, "query", ctx)
+    expect_record(inner[0], .Event, "inside", ctx)
+}
+
+priv fn remote_parent(raw: u64 = 900) -> std.log.SpanContext fails { NotFound } {
+    std.log.SpanContext {
+        trace_id: std.log.TraceId.from_u64s(42, 17).get()?,
+        span_id: std.log.SpanId.from_u64(raw).get()?,
+        flags: 3,
+        is_remote: true,
+    }
+}
+
+priv fn expect_seeded_id(raw: u64, seed: u64) needs { std.test.Asserts } {
+    let id = mix63_seeded(raw, seed)
+    assert id == mix63_seeded(raw, seed)
+    assert id >> 63 == 1
+    assert id != mix63_seeded(raw, seed ^ 1)
+    assert id != mix63_seeded(raw, seed ^ U63_MASK)
+    assert id != mix63_seeded(raw ^ 1, seed)
+}
+
+test "seeded IDs are deterministic and stay in the high half" {
+    let edges: [u64; 5] = [0, 1, U63_MASK, HASHED_ID_BIT, std.u64.MAX]
+    for raw in edges {
+        for seed in edges { expect_seeded_id(raw, seed) }
+    }
+    for i in 0..128 {
+        expect_seeded_id(std.rand.splitmix_mix(i), std.rand.splitmix_mix(i + 128))
+    }
+}
+
+test "hashed children inherit trace and flags but vary by seed" {
+    let p = remote_parent()?
+    let a = id_gen_mint_with(id_gen_with_seed(17), .Some(p), 5, { => 1 })
+    let b = id_gen_mint_with(id_gen_with_seed(21), .Some(p), 5, { => 1 })
+    for m in [a, b] {
+        assert m.ctx.trace_id == p.trace_id
+        assert m.parent_id.get()? == p.span_id
+        assert m.ctx.flags == p.flags
+        assert m.ctx.span_id != p.span_id
+        assert m.ctx.span_id.as_u64() >> 63 == 1
+    }
+    assert a.ctx.span_id != b.ctx.span_id
+}
+
+test "a hashed parent collision advances the raw counter" {
+    let p = remote_parent(mix63_seeded(1, 7))?
+    let i: u64 = 0
+    let child = id_gen_mint_with(id_gen_with_seed(7), .Some(p), 5) {
+        i += 1
+        i
+    }
+    assert child.ctx.span_id.as_u64() == mix63_seeded(2, 7)
+    assert i == 2
+}
+
+test "hashed generators latch a nonzero process seed across clock changes" {
+    let a = SpanTracker.IdGenerator.seeded(0, 1)
+    let b = SpanTracker.IdGenerator.seeded(std.u64.MAX, 5_000_000_000)
+    assert a.hashed
+    assert b.hashed
+    assert a.seed != 0
+    assert b.seed == a.seed
+}
+
+test "a monotonic child skips its parent's ID" {
+    let p = remote_parent(8)?
+    let i: u64 = 7
+    let child = id_gen_mint_with(SpanTracker.IdGenerator.monotonic(), .Some(p), 0) {
+        i += 1
+        i
+    }
+    assert child.ctx.span_id.as_u64() == 9
+}
+
+test "Ring keeps the external parent when the next ID collides" {
+    let buf = Ring.Buffer.new(2)
+    defer buf.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(buf) } {
+        let p = remote_parent(std.sync.next_unique_id() + 1)?
+        let child = std.Log.span_at(.Info, "", .Some(p), "child")
+        child.end()
+        let rows = buf.drain()
+        assert rows.len() == 2
+        assert rows[0].kind == .SpanBegin
+        let ctx = rows[0].ctx.get()?
+        assert ctx.trace_id == p.trace_id
+        assert rows[0].parent_id.get()? == p.span_id
+        assert ctx.span_id != p.span_id
+        assert rows[1].ctx.get()? == ctx
+    }
+}
+
+test "monotonic roots skip zero for both IDs" {
+    let values: [u64; 4] = [0, 7, 0, 11]
+    let i: u64 = 0
+    let root = id_gen_mint_with(SpanTracker.IdGenerator.monotonic(), .None, 0) {
+        i += 1
+        values[i - 1]
+    }
+    assert root.ctx.span_id.as_u64() == 7
+    assert root.ctx.trace_id.hi() == 0
+    assert root.ctx.trace_id.lo() == 11
+    assert root.ctx.flags == 1
+    assert root.parent_id is .None
+}
+
+test "hashed roots mix zero for both IDs" {
+    let root = id_gen_mint_with(id_gen_with_seed(91), .None, 0, { => 0 })
+    assert root.ctx.span_id.as_u64() == mix63_seeded(0, 91)
+    assert root.ctx.trace_id.hi() == std.rand.splitmix_mix(91)
+    assert root.ctx.trace_id.lo() == mix63_seeded(0, 91)
+    assert root.ctx.flags == 1
+    assert root.parent_id is .None
+}
+
+test "resolution inherits remote parents only for matching traces and IDs" {
+    assert std.mem.size_of<SpanTracker.Meta>() <= 64
+    let ids = SpanTracker.IdGenerator.monotonic()
+    let p = remote_parent()?
+    let (fresh, opened) = ids.resolve(.Some(p), .None, 9)
+    assert !opened
+    assert fresh.parent_is_remote
+    assert !fresh.ctx.is_remote
+    assert fresh.parent_id.get()? == p.span_id
+    let local = SpanTracker.Meta.from_open(fresh.to_open())
+    assert !local.parent_is_remote
+    let (matched, reused) = ids.resolve(.Some(p), .Some(local), 10)
+    assert reused
+    assert matched.ctx == fresh.ctx
+    assert matched.parent_is_remote
+    assert matched.start_ns == 9
+    let other = remote_parent(901)?
+    let (kept, forwarded) = ids.resolve(.Some(other), .Some(local), 10)
+    assert forwarded
+    assert kept.parent_id.get()? == p.span_id
+    assert !kept.parent_is_remote
+    let (preserved, _) = ids.resolve(.Some(other), .Some(fresh), 10)
+    assert preserved.parent_id == .Some(p.span_id)
+    assert preserved.parent_is_remote
+    let foreign = p
+    foreign.trace_id = std.log.TraceId.from_u64s(17, 42).get()?
+    let (mismatch, _) = ids.resolve(.Some(foreign), .Some(local), 10)
+    assert mismatch.parent_id == .Some(p.span_id)
+    assert !mismatch.parent_is_remote
+    let bare = SpanTracker.Meta { ctx: fresh.ctx, parent_id: .None, start_ns: 1 }
+    let (linked, adopted) = ids.resolve(.Some(other), .Some(bare), 2)
+    assert adopted
+    assert linked.parent_id.get()? == other.span_id
+    assert linked.parent_is_remote
+    bare.parent_is_remote = true
+    let (unlinked, _) = ids.resolve(.Some(foreign), .Some(bare), 3)
+    assert unlinked.parent_id is .None
+    assert !unlinked.parent_is_remote
+    let (root, _) = ids.resolve(.None, .None, 3)
+    let (child, _) = ids.resolve(.Some(root.ctx), .None, 4)
+    assert child.parent_id == .Some(root.ctx.span_id)
+    assert !child.parent_is_remote
+    let (disjoint, existing) = ids.resolve(.Some(root.ctx), .Some(bare), 4)
+    assert existing
+    assert disjoint.parent_id is .None
+    assert !disjoint.parent_is_remote
+}
+
+priv fn span_pair(name: str) needs { std.Log } {
+    let span = std.Log.span(name)
+    span.end()
+}
+
+priv fn expect_root_pair(rows: [std.log.Record], start: u64, end: u64, name: str)
+    needs { std.test.Asserts } fails { NotFound } {
+    let ctx = rows[start].ctx.get()?
+    expect_record(rows[start], .SpanBegin, name, ctx)
+    assert rows[start].parent_id is .None
+    expect_record(rows[end], .SpanEnd, name, ctx)
+}
+
+@timeout(ms: 2000)
+test "a deterministic fork starts at a root and leaves the parent stack intact" {
+    let buf = Ring.Buffer.new(8)
+    defer buf.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(buf), std.tasks.Tasks.Deterministic } {
+        let outer = std.Log.span("outer")
+        scope {
+            let job = fork { span_pair("child") }
+            job.join_ok()
+        }
+        span_pair("inner")
+        outer.end()
+    }
+    let rows = buf.drain()
+    assert rows.len() == 6
+    expect_root_pair(rows, 0, 5, "outer")?
+    expect_root_pair(rows, 1, 2, "child")?
+    expect_child(rows[3], rows[0].ctx.get()?)?
+    expect_record(rows[4], .SpanEnd, "inner", rows[3].ctx.get()?)
+}
+
+priv fn nested_job() needs { std.Log, std.tasks.Tasks } {
+    let c1 = std.Log.span("c1")
+    scope {
+        let grandchild = fork { span_pair("c2") }
+        grandchild.join_ok()
+    }
+    span_pair("c1_after")
+    c1.end()
+}
+
+@timeout(ms: 2000)
+test "nested deterministic joins restore each caller's span stack" {
+    let buf = Ring.Buffer.new(12)
+    defer buf.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(buf), std.tasks.Tasks.Deterministic } {
+        let outer = std.Log.span("outer")
+        scope {
+            let child = fork { nested_job() }
+            child.join_ok()
+        }
+        span_pair("outer_after")
+        outer.end()
+    }
+    let rows = buf.drain()
+    assert rows.len() == 10
+    expect_root_pair(rows, 0, 9, "outer")?
+    expect_root_pair(rows, 1, 6, "c1")?
+    expect_root_pair(rows, 2, 3, "c2")?
+    expect_child(rows[4], rows[1].ctx.get()?)?
+    expect_record(rows[5], .SpanEnd, "c1_after", rows[4].ctx.get()?)
+    expect_child(rows[7], rows[0].ctx.get()?)?
+    expect_record(rows[8], .SpanEnd, "outer_after", rows[7].ctx.get()?)
+}
+
+priv fn concurrent_trace(name: str, barrier: std.sync.Barrier) needs { std.Log } {
+    let outer = std.Log.span(name)
+    let _ = barrier.wait()
+    std.Log.info(name)
+    span_pair("$name.child")
+    let _ = barrier.wait()
+    outer.end()
+}
+
+priv fn job_root(rows: [std.log.Record], name: str) -> std.log.SpanContext
+    needs { std.test.Asserts } fails { NotFound } {
+    let own: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].msg.starts_with(name) { own.push(i) }
+    }
+    assert own.len() == 5
+    let ctx = rows[own[0]].ctx.get()?
+    expect_root_pair(rows, own[0], own[4], name)?
+    expect_record(rows[own[1]], .Event, name, ctx)
+    expect_child(rows[own[2]], ctx)?
+    expect_record(rows[own[3]], .SpanEnd, "$name.child", rows[own[2]].ctx.get()?)
+    ctx
+}
+
+test "pool jobs keep overlapping events and child spans in separate traces" {
+    let buf = Ring.Buffer.new(12)
+    defer buf.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(buf), std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 2 { return }
+        let barrier = std.sync.Barrier.new(2)
+        scope {
+            let a = fork { concurrent_trace("a", barrier) }
+            let b = fork { concurrent_trace("b", barrier) }
+            a.join_ok()
+            b.join_ok()
+        }
+    }
+    let rows = buf.drain()
+    assert rows.len() == 10
+    assert job_root(rows, "a")?.trace_id != job_root(rows, "b")?.trace_id
+}
+
+@timeout(ms: 2000)
+test "siblings joined under a newer parent span remain roots" {
+    let buf = Ring.Buffer.new(128)
+    defer buf.close()
+    provide { std.Log.Null, std.sys.Clock.Fixed, Ring(buf), std.tasks.PoolTasks } {
+        if std.tasks.Tasks.width() < 2 { return }
+        let pause = std.sync.WaitFlag.new()
+        defer pause.close()
+        for _ in 0..32 {
+            // Let idle carriers park so join can run a queued sibling inline.
+            let _ = pause.wait_timeout(1_000_000)
+            scope {
+                let sibling = fork { span_pair("sibling") }
+                let outer = std.Log.span("outer")
+                sibling.join_ok()
+                outer.end()
+            }
+        }
+    }
+    assert buf.dropped() == 0
+    let roots: u64 = 0
+    for row in buf.drain() {
+        if row.kind == .SpanBegin && row.msg == "sibling" {
+            assert row.parent_id is .None
+            roots += 1
+        }
+    }
+    assert roots == 32
+}

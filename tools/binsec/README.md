@@ -37,24 +37,40 @@ public). It sits alongside complementary checks:
 - **ISA baseline:** compiled with `BLOOD_CPU=x86-64` (baseline SSE2, avoiding AVX2/AVX-512/BMI2)
   to target the instruction subset supported by BINSEC's x86-64 decoder.
 - **CPUID latches:** `blood-binsec` verifies every `__blood_cpuid_*` symbol is 1 byte (and fails
-  closed if `__blood_sha256_dispatch`, `__blood_has_aesni`/`__blood_try_aes_ctr`, or
-  `__blood_has_pclmul`/`__blood_probe_pclmul`/`__blood_try_ghash`/`__blood_try_ghash_pows` is
-  present without its matching latch) and latches them
+  closed if any x86-64 probe, dispatcher, or non-`alwaysinline` feature-gated helper is present,
+  including `.llvm.<digits>` or `.<digits>` LTO suffixes, without its matching latch:
+  `__blood_sha256_dispatch`/`__blood_sha256_shani`/`__blood_sha1_x86_dispatch`/`__blood_sha1_shani`
+  for `__blood_cpuid_shani`; `__blood_has_aesni`/`__blood_try_aes_ctr`/`__blood_aes_ctr_x86` for
+  `__blood_cpuid_aesni`; or `__blood_has_pclmul`/`__blood_probe_pclmul`/`__blood_try_ghash`/
+  `__blood_try_ghash_pows`/`__blood_ghash_x86`/`__blood_ghash_pows_x86`/`__blood_clmul_u64_x86`/
+  `__blood_clmul_u64_pclmul`/`__blood_crc32_ieee_dispatch`/`__blood_crc32_ieee_x86` for
+  `__blood_cpuid_pclmul`) and latches them
   to `1` (software path), verifying the pure-Blood/scalar compressors without executing `cpuid`,
   SHA-NI, AES-NI, or PCLMULQDQ opcodes.
 - **Exported entry points:** built with `blood build --release --symbols --export-rt`, keeping
   every `@export("ct_*")` C-ABI wrapper and runtime symbol without `--cdylib`'s `_setjmp`
   firewall. BINSEC loads the PIE ELF at fixed base `0x0`, matching `nm`/`objdump` addresses.
-- **TLS & PLT boundaries:** `blood-binsec` checks the ELF x86-64 Variant II `PT_TLS` layout from
-  `readelf -lW` (requiring power-of-two alignment and zero alignment residue), zeroes `.tbss`,
-  loads `.rodata` from file when present (so curve descriptors and round-constant tables stay
-  concrete), and
-  copies `.tdata` below `fs_base` (`0x20000000`). Secondary PLT layouts (`.plt.sec`, `.plt.got`)
-  are rejected. If LLVM emits PLT calls to `memcpy`, `memset`, or `memmove`, `blood-binsec` models
-  their memory effects with exact byte loops (it does not analyze glibc's implementation or timing).
-  Every `__blood_trap_*`/`__blood_panic`/`__blood_abort`/`__blood_arena_alloc` symbol in `.symtab`
-  and every other `.plt` entry (allocators, `bcmp`/`memcmp`, I/O) is marked `abort at` so traps,
-  hidden allocations, or unexpected libc calls fail closed.
+- **TLS, PLT & GOT boundaries:** `blood-binsec` checks the ELF x86-64 Variant II `PT_TLS` layout
+  from `readelf -lW` (requiring power-of-two alignment and zero alignment residue), zeroes `.tbss`,
+  loads `.rodata` and non-empty `.data.rel.ro` from file when present (so curve descriptors,
+  round-constant tables, and constant-global `str` literal handles stay concrete; `.relr.dyn`
+  stores relative addends in place, already exact at PIE base `0x0`, while explicit `.rela.dyn`
+  `R_X86_64_RELATIVE` entries inside `.data.rel.ro` are written at base `0x0` and any other
+  non-`R_X86_64_GLOB_DAT` `.rela.dyn` relocation targeting `.data.rel.ro` is rejected), and copies `.tdata` below
+  `fs_base` (`0x20000000`). Secondary PLT layouts (`.plt.sec`,
+  `.plt.got`, which non-`ld.lld` linkers can emit when PLT and GOT references mix) are rejected.
+  `objdump -d -j .plt` runs only when `.plt` is present, and `readelf -rW` reads `.rela.dyn`
+  `R_X86_64_GLOB_DAT` entries when `.rela.dyn` is present (covering 64-bit Linux `nonlazybind`
+  GOT-indirect calls). Calls to `memcpy`, `memset`, or `memmove` via `.plt` or undefined
+  `R_X86_64_GLOB_DAT` slots are modeled with exact byte loops (reusing the `.plt` stub address when
+  present, or a synthetic sentinel in `0x30000000..0x31000000` verified disjoint from `PT_LOAD`;
+  glibc's implementation and timing are not analyzed). Defined `R_X86_64_GLOB_DAT` entries (nonzero
+  symbol value) resolve to their in-binary address at PIE base `0x0`. Every
+  `__blood_trap_*`/`__blood_panic`/`__blood_abort`/`__blood_arena_alloc` symbol in `.symtab`, every
+  other `.plt` entry, and every other undefined `R_X86_64_GLOB_DAT` slot (mapped to a distinct
+  sentinel in `0x30000000..0x31000000`, so external data globals and weak-undefined null checks are
+  not modeled) is marked `abort at` so traps, hidden allocations, or unexpected libc calls fail
+  closed.
 - **Fail-closed parsing:** `blood-binsec` checks `binsec`'s exit status (with a wall-clock guard),
   rejects fatal diagnostics, enforces unique TOML sections/keys and unique summary lines per
   enabled check kind, reconciles path totals (`instructions >= 1`, `unique_insts >= 1`,
@@ -119,8 +135,7 @@ pass it through to `run` to record the matching metadata).
 
 ## CI workflows
 
-- `.github/workflows/crypto-binsec.yml` — builds the driver in a disposable workspace against the checkout's `std` with the pinned Linux seed; runs on path-filtered `push` to `dev` (see the workflow for the full filter), on `pull_request` touching
-  `std/crypto/**`, `std/bits.blood`, `std/bytes.blood`, `std/hash.blood`, `std/mem.blood`, `std/cli/**`, `pkg/tls/**`, `tools/binsec/**`, or the workflow itself, and on manual
+- `.github/workflows/crypto-binsec.yml` — builds the driver in a disposable workspace against the checkout's `std` with the pinned Linux seed; runs on path-filtered `push` to `dev` and `pull_request` (see `on.push.paths` and `on.pull_request.paths` in the workflow for the exact filters), and on manual
   `workflow_dispatch` (optional `target` and `blood_lto`).
 - `.github/workflows/compiler-release.yml` — shards the `BINSEC/Rel` gate across 6 parallel
   `crypto-binsec-shard` jobs (`--shard K/6`, overlapping `docker pull` with the harness build)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # compiler-seed-pr.sh: creates branch ci/seed-<tag> with verified commits updating
 # .github/release/seed.json and the pinned-seed install lines in skills/blood/SKILL.md,
-# archives the published release notes and removes the pending notes file,
+# archives the published release notes and removes the pending notes and upgrade files,
 # and opens a pull request against main for /.github/ CODEOWNERS review. Verifies the published
 # GitHub release assets against the expected SHA-256 digests first, and never force-pushes or
 # overwrites an existing branch with different content.
@@ -156,6 +156,7 @@ linux_sha=${LINUX_SHA256:?LINUX_SHA256 is required}
 include_linux_arm64=${INCLUDE_LINUX_ARM64:-false}
 linux_arm64_sha=${LINUX_ARM64_SHA256:-}
 macos_sha=${MACOS_SHA256:?MACOS_SHA256 is required}
+windows_sha=${WINDOWS_SHA256:?WINDOWS_SHA256 is required}
 release_body_sha=${RELEASE_BODY_SHA256:?RELEASE_BODY_SHA256 is required}
 run_url=${RUN_URL:-}
 [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required."
@@ -176,11 +177,13 @@ else
   [ -z "$linux_arm64_sha" ] || die "LINUX_ARM64_SHA256 must be empty when INCLUDE_LINUX_ARM64=false."
 fi
 is_sha256 "$macos_sha" || die "Invalid MACOS_SHA256."
+is_sha256 "$windows_sha" || die "Invalid WINDOWS_SHA256."
 is_sha256 "$release_body_sha" || die "Invalid RELEASE_BODY_SHA256."
 
 linux_name="blood-${version}-linux-x86_64.tar.gz"
 linux_arm64_name="blood-${version}-linux-arm64.tar.gz"
 macos_name="blood-${version}-macos-arm64.tar.gz"
+windows_name="blood-${version}-windows-x86_64.zip"
 
 # Confirm the published release exists and serves the exact digests we are about to pin.
 rel_json=$(gh api "repos/$repo/releases/tags/$tag") ||
@@ -189,13 +192,15 @@ jq -e \
   --arg ln "$linux_name" --arg ld "sha256:$linux_sha" \
   --arg lan "$linux_arm64_name" --arg lad "sha256:$linux_arm64_sha" \
   --argjson inc_arm64 "$include_linux_arm64" \
-  --arg mn "$macos_name" --arg md "sha256:$macos_sha" '
+  --arg mn "$macos_name" --arg md "sha256:$macos_sha" \
+  --arg wn "$windows_name" --arg wd "sha256:$windows_sha" '
   .draft == false and
   any(.assets[]; .name == $ln and .state == "uploaded" and (.digest // "") == $ld) and
   (($inc_arm64 | not) or any(.assets[]; .name == $lan and .state == "uploaded" and (.digest // "") == $lad)) and
-  any(.assets[]; .name == $mn and .state == "uploaded" and (.digest // "") == $md)
+  any(.assets[]; .name == $mn and .state == "uploaded" and (.digest // "") == $md) and
+  any(.assets[]; .name == $wn and .state == "uploaded" and (.digest // "") == $wd)
 ' <<< "$rel_json" > /dev/null ||
-  die "Published release $tag does not match the expected Linux/macOS asset digests."
+  die "Published release $tag does not match the expected release asset digests."
 release_url=$(jq -er '.html_url' <<< "$rel_json")
 
 tmp=$(mktemp -d)
@@ -222,13 +227,21 @@ install_versions() {
   sed -nE 's/^[[:space:]]*ver=([^[:space:]]*)[[:space:]]*$/\1/p' "$1" | sort -u
 }
 
-if [ "$include_linux_arm64" = true ]; then
-  jq -n --arg tag "$tag" --arg linux_arm64 "$linux_arm64_sha" --arg linux "$linux_sha" --arg macos "$macos_sha" \
-    '{tag: $tag, sha256: {"linux-arm64": $linux_arm64, "linux-x86_64": $linux, "macos-arm64": $macos}}' > "$tmp/want.0"
-else
-  jq -n --arg tag "$tag" --arg linux "$linux_sha" --arg macos "$macos_sha" \
-    '{tag: $tag, sha256: {"linux-x86_64": $linux, "macos-arm64": $macos}}' > "$tmp/want.0"
-fi
+jq -n \
+  --arg tag "$tag" \
+  --arg linux_arm64 "$linux_arm64_sha" \
+  --argjson inc_arm64 "$include_linux_arm64" \
+  --arg linux "$linux_sha" \
+  --arg macos "$macos_sha" \
+  --arg windows "$windows_sha" '
+  {
+    tag: $tag,
+    sha256: (
+      (if $inc_arm64 then {"linux-arm64": $linux_arm64} else {} end) +
+      {"linux-x86_64": $linux, "macos-arm64": $macos, "windows-x86_64": $windows}
+    )
+  }
+' > "$tmp/want.0"
 validate_seed_manifest "$tmp/want.0"
 
 main_sha=$(gh api "repos/$repo/git/matching-refs/heads/dev" |
@@ -285,7 +298,8 @@ if [ "$repo" = "anomalyco/blood" ] && [ "$repo_private" = "false" ]; then
 else
   notes_path="releases/private/${tag}.md"
 fi
-pending_path="releases/pending/${tag}.md"
+pending_notes_path="releases/pending/${tag}.md"
+pending_upgrade_path="releases/pending/${tag}.upgrade.md"
 
 jq -j '.body // ""' <<< "$rel_json" > "$tmp/raw.notes"
 LC_ALL=C tr -d '\000' < "$tmp/raw.notes" | cmp -s -- - "$tmp/raw.notes" ||
@@ -319,22 +333,43 @@ elif [ "$main_notes_rc" -ne 1 ]; then
 fi
 
 set +e
-main_pending_blob=$(fetch_file_opt "$pending_path" "$main_sha" "$tmp/main.pending")
-main_pending_rc=$?
+main_pending_notes_blob=$(fetch_file_opt "$pending_notes_path" "$main_sha" "$tmp/main.pending_notes")
+main_pending_notes_rc=$?
 set -e
-pending_op=none
-if [ "$main_pending_rc" -eq 0 ]; then
-  upgrade_digest=$(jq -er '[.assets[] | select(.name == "UPGRADE.md" and .state == "uploaded")] | if length == 1 then (.[0].digest // empty) else empty end' <<< "$rel_json") ||
-    die "Published release $tag does not have exactly one uploaded UPGRADE.md asset with a digest; refusing to delete $pending_path."
-  [[ "$upgrade_digest" =~ ^sha256:[0-9a-f]{64}$ ]] ||
-    die "Published release $tag UPGRADE.md asset digest is missing or invalid: '$upgrade_digest'; refusing to delete $pending_path."
-  main_pending_sha="sha256:$(sha256_of "$tmp/main.pending")"
-  if [ "$main_pending_sha" != "$upgrade_digest" ]; then
-    die "Refusing to delete $pending_path on main ($main_pending_sha) because it differs from the published UPGRADE.md asset ($upgrade_digest); inspect and remove it manually."
+pending_notes_op=none
+if [ "$main_pending_notes_rc" -eq 0 ]; then
+  tag_sha=$(gh api "repos/$repo/git/matching-refs/tags/$tag" |
+    jq -er --arg r "refs/tags/$tag" '.[] | select(.ref == $r and .object.type == "commit") | .object.sha') ||
+    die "Could not resolve tag refs/tags/$tag to a commit; refusing to delete $pending_notes_path."
+  [[ "$tag_sha" =~ ^[0-9a-f]{40}$ ]] ||
+    die "Invalid commit SHA '$tag_sha' for refs/tags/$tag; refusing to delete $pending_notes_path."
+  fetch_file "$pending_notes_path" "$tag_sha" "$tmp/tag.pending_notes" > /dev/null ||
+    die "Could not read $pending_notes_path at released tag $tag ($tag_sha): $(cat "$tmp/fetch.err"); refusing to delete $pending_notes_path."
+  if ! cmp -s "$tmp/main.pending_notes" "$tmp/tag.pending_notes"; then
+    die "Refusing to delete $pending_notes_path on main because it differs from the released file at $tag ($tag_sha); inspect and remove it manually."
   fi
-  pending_op=delete
-elif [ "$main_pending_rc" -ne 1 ]; then
-  die "Could not query $pending_path at $main_sha in $repo: $(cat "$tmp/opt.err")"
+  pending_notes_op=delete
+elif [ "$main_pending_notes_rc" -ne 1 ]; then
+  die "Could not query $pending_notes_path at $main_sha in $repo: $(cat "$tmp/opt.err")"
+fi
+
+set +e
+main_pending_upgrade_blob=$(fetch_file_opt "$pending_upgrade_path" "$main_sha" "$tmp/main.pending_upgrade")
+main_pending_upgrade_rc=$?
+set -e
+pending_upgrade_op=none
+if [ "$main_pending_upgrade_rc" -eq 0 ]; then
+  upgrade_digest=$(jq -er '[.assets[] | select(.name == "UPGRADE.md" and .state == "uploaded")] | if length == 1 then (.[0].digest // empty) else empty end' <<< "$rel_json") ||
+    die "Published release $tag does not have exactly one uploaded UPGRADE.md asset with a digest; refusing to delete $pending_upgrade_path."
+  [[ "$upgrade_digest" =~ ^sha256:[0-9a-f]{64}$ ]] ||
+    die "Published release $tag UPGRADE.md asset digest is missing or invalid: '$upgrade_digest'; refusing to delete $pending_upgrade_path."
+  main_pending_upgrade_sha="sha256:$(sha256_of "$tmp/main.pending_upgrade")"
+  if [ "$main_pending_upgrade_sha" != "$upgrade_digest" ]; then
+    die "Refusing to delete $pending_upgrade_path on main ($main_pending_upgrade_sha) because it differs from the published UPGRADE.md asset ($upgrade_digest); inspect and remove it manually."
+  fi
+  pending_upgrade_op=delete
+elif [ "$main_pending_upgrade_rc" -ne 1 ]; then
+  die "Could not query $pending_upgrade_path at $main_sha in $repo: $(cat "$tmp/opt.err")"
 fi
 
 changed=()
@@ -351,8 +386,11 @@ fi
 if [ "$notes_op" = add ]; then
   ops_lines+="$notes_path"$'\t'"added"$'\n'
 fi
-if [ "$pending_op" = delete ]; then
-  ops_lines+="$pending_path"$'\t'"removed"$'\n'
+if [ "$pending_notes_op" = delete ]; then
+  ops_lines+="$pending_notes_path"$'\t'"removed"$'\n'
+fi
+if [ "$pending_upgrade_op" = delete ]; then
+  ops_lines+="$pending_upgrade_path"$'\t'"removed"$'\n'
 fi
 if [ -z "$ops_lines" ]; then
   echo "$seed_path, SKILL.md, and release notes on main already match $tag."
@@ -364,7 +402,7 @@ allowed_ops_json=$(printf '%s' "$ops_lines" | jq -Rsc '
 
 branch="ci/seed-$tag"
 if [ "$seed_same" = true ]; then
-  if [ "$notes_op" != none ] || [ "$pending_op" != none ]; then
+  if [ "$notes_op" != none ] || [ "$pending_notes_op" != none ] || [ "$pending_upgrade_op" != none ]; then
     title="ci(seed): sync SKILL.md and release notes for $tag"
   else
     title="ci(seed): sync SKILL.md to $tag"
@@ -373,11 +411,12 @@ else
   title="ci(seed): bump pinned bootstrap seed to $tag"
 fi
 allow_rename=false
-if [ "$notes_op" = add ] && [ "$pending_op" = delete ]; then
+if [ "$notes_op" = add ] && [ "$pending_notes_op" = delete ]; then
   allow_rename=true
 fi
 branch_reused=false
-pending_removed_in_branch=false
+pending_notes_removed_in_branch=false
+pending_upgrade_removed_in_branch=false
 refs=$(gh api "repos/$repo/git/matching-refs/heads/$branch") ||
   die "Could not query branch $branch."
 if jq -e --arg r "refs/heads/$branch" 'any(.[]; .ref == $r)' <<< "$refs" > /dev/null; then
@@ -393,11 +432,14 @@ if jq -e --arg r "refs/heads/$branch" 'any(.[]; .ref == $r)' <<< "$refs" > /dev/
     echo "Existing branch $branch has no commits ahead of main; committing the seed update."
   else
     branch_reused=true
-    if jq -e --arg p "$pending_path" --arg n "$notes_path" 'any((.files // [])[]; (.filename == $p and .status == "removed") or (.status == "renamed" and .previous_filename == $p and .filename == $n))' <<< "$compare_json" > /dev/null; then
-      pending_removed_in_branch=true
+    if jq -e --arg p "$pending_notes_path" --arg n "$notes_path" 'any((.files // [])[]; (.filename == $p and .status == "removed") or (.status == "renamed" and .previous_filename == $p and .filename == $n))' <<< "$compare_json" > /dev/null; then
+      pending_notes_removed_in_branch=true
+    fi
+    if jq -e --arg p "$pending_upgrade_path" 'any((.files // [])[]; .filename == $p and .status == "removed")' <<< "$compare_json" > /dev/null; then
+      pending_upgrade_removed_in_branch=true
     fi
     if jq -e --argjson allowed "$allowed_ops_json" \
-      --arg notes "$notes_path" --arg pending "$pending_path" \
+      --arg notes "$notes_path" --arg pending "$pending_notes_path" \
       --argjson allow_rename "$allow_rename" '
       (.files // []) | length > 0 and all(
         .filename as $f | .status as $s | .previous_filename as $prev |
@@ -418,22 +460,32 @@ else
     die "Could not create branch $branch."
 fi
 
-# Fail before pushing any partial commit when a reused branch is missing the pending notes file
+# Fail before pushing any partial commit when a reused branch is missing a pending file
 # without recording its removal/rename in the compare (a divergent branch the delete step rejects).
-if [ "$pending_op" = delete ] && [ "$branch_reused" = true ]; then
-  if branch_pending_pre=$(fetch_file_opt "$pending_path" "$branch" "$tmp/branch.pending.pre"); then
-    pending_pre_rc=0
+check_pending_delete_pre() {
+  local p_path=$1 want_blob=$2 removed_flag=$3 out_file=$4 got_blob rc
+  if got_blob=$(fetch_file_opt "$p_path" "$branch" "$out_file"); then
+    rc=0
   else
-    pending_pre_rc=$?
+    rc=$?
   fi
-  if [ "$pending_pre_rc" -eq 0 ]; then
-    [ "$branch_pending_pre" = "$main_pending_blob" ] ||
-      die "Branch $branch already modified $pending_path; inspect it instead of overwriting."
-  elif [ "$pending_pre_rc" -eq 1 ]; then
-    [ "$pending_removed_in_branch" = true ] ||
-      die "Branch $branch does not contain $pending_path, yet $pending_path is not listed as removed or renamed in $main_sha...$branch (divergent branch); delete or rebase $branch before retrying."
+  if [ "$rc" -eq 0 ]; then
+    [ "$got_blob" = "$want_blob" ] ||
+      die "Branch $branch already modified $p_path; inspect it instead of overwriting."
+  elif [ "$rc" -eq 1 ]; then
+    [ "$removed_flag" = true ] ||
+      die "Branch $branch does not contain $p_path, yet $p_path is not listed as removed or renamed in $main_sha...$branch (divergent branch); delete or rebase $branch before retrying."
   else
-    die "Could not query $pending_path on branch $branch in $repo: $(cat "$tmp/opt.err")"
+    die "Could not query $p_path on branch $branch in $repo: $(cat "$tmp/opt.err")"
+  fi
+}
+
+if [ "$branch_reused" = true ]; then
+  if [ "$pending_notes_op" = delete ]; then
+    check_pending_delete_pre "$pending_notes_path" "$main_pending_notes_blob" "$pending_notes_removed_in_branch" "$tmp/branch.pending_notes.pre"
+  fi
+  if [ "$pending_upgrade_op" = delete ]; then
+    check_pending_delete_pre "$pending_upgrade_path" "$main_pending_upgrade_blob" "$pending_upgrade_removed_in_branch" "$tmp/branch.pending_upgrade.pre"
   fi
 fi
 
@@ -488,30 +540,38 @@ if [ "$notes_op" = add ]; then
   fi
 fi
 
-if [ "$pending_op" = delete ]; then
+delete_pending_file() {
+  local p_path=$1 want_blob=$2 removed_flag=$3 out_file=$4 got_blob rc
   set +e
-  branch_pending_blob=$(fetch_file_opt "$pending_path" "$branch" "$tmp/branch.pending")
-  branch_pending_rc=$?
+  got_blob=$(fetch_file_opt "$p_path" "$branch" "$out_file")
+  rc=$?
   set -e
-  if [ "$branch_pending_rc" -eq 0 ]; then
-    [ "$branch_pending_blob" = "$main_pending_blob" ] ||
-      die "Branch $branch already modified $pending_path; inspect it instead of overwriting."
+  if [ "$rc" -eq 0 ]; then
+    [ "$got_blob" = "$want_blob" ] ||
+      die "Branch $branch already modified $p_path; inspect it instead of overwriting."
     jq -n \
-      --arg msg "ci(seed): remove released pending notes $pending_path" \
-      --arg sha "$branch_pending_blob" \
+      --arg msg "ci(seed): remove released pending file $p_path" \
+      --arg sha "$got_blob" \
       --arg branch "$branch" \
       '{message: $msg, sha: $sha, branch: $branch}' |
-      gh api -X DELETE "repos/$repo/contents/$pending_path" --input - > /dev/null ||
-      die "Could not delete $pending_path from $branch."
-    echo "Removed $pending_path on branch $branch."
-  elif [ "$branch_pending_rc" -eq 1 ]; then
-    if [ "$branch_reused" = true ] && [ "$pending_removed_in_branch" != true ]; then
-      die "Branch $branch does not contain $pending_path, yet $pending_path is not listed as removed or renamed in $main_sha...$branch (divergent branch); delete or rebase $branch before retrying."
+      gh api -X DELETE "repos/$repo/contents/$p_path" --input - > /dev/null ||
+      die "Could not delete $p_path from $branch."
+    echo "Removed $p_path on branch $branch."
+  elif [ "$rc" -eq 1 ]; then
+    if [ "$branch_reused" = true ] && [ "$removed_flag" != true ]; then
+      die "Branch $branch does not contain $p_path, yet $p_path is not listed as removed or renamed in $main_sha...$branch (divergent branch); delete or rebase $branch before retrying."
     fi
-    echo "$pending_path is already absent on branch $branch."
+    echo "$p_path is already absent on branch $branch."
   else
-    die "Could not query $pending_path on branch $branch in $repo: $(cat "$tmp/opt.err")"
+    die "Could not query $p_path on branch $branch in $repo: $(cat "$tmp/opt.err")"
   fi
+}
+
+if [ "$pending_notes_op" = delete ]; then
+  delete_pending_file "$pending_notes_path" "$main_pending_notes_blob" "$pending_notes_removed_in_branch" "$tmp/branch.pending_notes"
+fi
+if [ "$pending_upgrade_op" = delete ]; then
+  delete_pending_file "$pending_upgrade_path" "$main_pending_upgrade_blob" "$pending_upgrade_removed_in_branch" "$tmp/branch.pending_upgrade"
 fi
 
 owner=${repo%%/*}
@@ -553,6 +613,7 @@ fi
     printf '| `%s` | `%s` |\n' "$linux_arm64_name" "$linux_arm64_sha"
   fi
   printf '| `%s` | `%s` |\n' "$macos_name" "$macos_sha"
+  printf '| `%s` | `%s` |\n' "$windows_name" "$windows_sha"
 } > "$tmp/body.md"
 set +e
 pr_out=$(gh pr create -R "$repo" \

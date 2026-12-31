@@ -394,3 +394,237 @@ test "Runner.flush retains frames on embedded newline without draining newer out
         assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
     }
 }
+
+priv fn make_logging_session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config {
+        max_message_bytes: 1024,
+        logging: .Enabled { initial: .Info },
+        ..mcp.Session.Config.new("log-srv", "0.1.0")
+    }
+    let session = mcp.Session.new(move config, mcp.Catalog.new()?)?
+    let _ = session.feed(init_line())
+    let _ = session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let _ = session.take_outbound()
+    session
+}
+
+test "Runner.next retains yielded event across transient flush I/O failure" {
+    let set_level =
+        r#"{"jsonrpc":"2.0","id":2,"method":"logging/setLevel","params":{"level":"debug"}}"#
+    let suffixes = ["\n", ""]
+    for suffix in suffixes {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(set_level)
+            std.sys.Stdio.Capture.feed_text(suffix)
+            let session = make_logging_session()?
+            let runner = Runner.new()
+
+            provide { Stdio.NoSigpipeProbe(.IoFailure) } {
+                assert (try runner.next(mut session)) is .Err(Error { kind: .Io, .. })
+            }
+            assert runner.pending_out.len() == 1
+            assert runner.pending_event is .Some(.LogLevelChanged(.Debug))
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+
+            provide { Stdio.NoSigpipeProbe(.Forward) } {
+                assert runner.next(mut session)? is .Some(.LogLevelChanged(.Debug))
+                assert runner.next(mut session)? is .None
+            }
+            assert runner.stop_reason() == .Eof
+            assert runner.pending_event is .None
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 1
+            assert jsonrpc.parse_response(lines[0])?.id == jsonrpc.Id.int(2)
+        }
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(set_level)
+        std.sys.Stdio.Capture.feed_text("\n")
+        let session = make_logging_session()?
+        let runner = Runner.new()
+
+        provide { Stdio.NoSigpipeProbe(.IoFailure) } {
+            assert (try runner.next(mut session)) is .Err(Error { kind: .Io, .. })
+        }
+        provide { Stdio.NoSigpipeProbe(.BrokenPipe) } {
+            assert runner.next(mut session)? is .None
+        }
+        assert runner.stop_reason() == .BrokenPipe
+        assert runner.pending_event is .None
+    }
+}
+
+priv fn require_portable<T: ?Discard + std.Portable>(_x: T) {}
+priv fn require_shareable<T: ?Discard + std.Portable + std.Shareable>(_x: T) {}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+test "Inbox.new rejects zero capacity and pump_stdin feeds Runner.next_from" {
+    match try Inbox.new(0) {
+        .Ok(ib) => { Inbox.release(move ib); assert false }
+        .Err(err) => assert err.kind == .InvalidConfig,
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(init_line())
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        )
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo"}}"#,
+        )
+
+        let inbox = Inbox.new(4)?
+        defer Inbox.release(move inbox)
+        let sink = inbox.sink()
+        pump_stdin(sink)
+        std.sync.Sink.release<Input>(move sink)
+
+        let session = make_session(1024)?
+        let runner = Runner.new()
+        let saw_init = false
+        let saw_call = false
+        loop {
+            match runner.next_from(mut session, inbox)? {
+                .Event(.Initialized) => { saw_init = true }
+                .Event(.CallTool(call)) => {
+                    saw_call = true
+                    assert session.reply_tool(call.id, mcp.Tool.Result.text("pong")) == .Queued
+                }
+                .Stopped(reason) => {
+                    assert reason == .Eof
+                    break
+                }
+                .Event(_) | .Woken | .Cancelled => ()
+            }
+        }
+        assert saw_init && saw_call
+        assert std.sys.Stdio.Capture.stdout_text()?.lines().len() == 2
+    }
+}
+
+test "Runner.next_from delivers coalesced wake ahead of a full inbox and flushes notifications" {
+    provide { std.sys.Stdio.Capture } {
+        let session = make_logging_session()?
+        let inbox = Inbox.new(1)?
+        defer Inbox.release(move inbox)
+        // Releasing a Waker before minting a Sink must not close the inbox.
+        let early = inbox.waker()
+        Waker.release(move early)
+
+        let sink = inbox.sink()
+        let waker = inbox.waker()
+        require_portable(sink)
+        require_shareable(waker)
+        let waker2 = waker.share()
+
+        let ping = str_bytes("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        assert sink.try_send(.Chunk { bytes: move ping }) is .Ok(_)
+        // Queue is now full (capacity 1) with sink still live; wakes must not drop or starve.
+        waker.wake()
+        waker2.wake()
+        inbox.wake()
+        Waker.release(move waker2)
+        // Releasing the last Sink closes the inbox even while `waker` stays live.
+        std.sync.Sink.release<Input>(move sink)
+        defer Waker.release(move waker)
+
+        let runner = Runner.new()
+        assert runner.next_from(mut session, inbox)? is .Woken
+        assert session.log<str>(.Warning, .Some("bg"), "hello")
+        assert runner.next_from(mut session, inbox)? is .Stopped(.Eof)
+
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2
+        let note = std.json.Value.parse(lines[0])?
+        assert note.get_view("method") is .Some(m) && m.as_str() == .Some("notifications/message")
+        assert jsonrpc.parse_response(lines[1])?.id == jsonrpc.Id.int(2)
+    }
+}
+
+test "Runner.next_from surfaces pump_stdin errors, direct Wake, and BrokenPipe" {
+    provide { std.sys.Stdio.Capture } {
+        let inbox = Inbox.new(4)?
+        defer Inbox.release(move inbox)
+        let sink = inbox.sink()
+        pump_stdin(sink, Config { read_chunk_bytes: 0 })
+        assert sink.send(.Wake) is .Ok(_)
+        assert sink.send(.Error { error: Error { kind: .Io, message: "<stdin>: boom" } }) is .Ok(_)
+        std.sync.Sink.release<Input>(move sink)
+
+        let session = make_session(1024)?
+        let runner = Runner.new()
+        assert (try runner.next_from(mut session, inbox))
+            is .Err(Error { kind: .InvalidConfig, .. })
+        assert runner.next_from(mut session, inbox)? is .Woken
+        assert (try runner.next_from(mut session, inbox)) is .Err(Error { kind: .Io, .. })
+
+        session.reject_oversized()
+        provide { Stdio.NoSigpipeProbe(.BrokenPipe) } {
+            assert runner.next_from(mut session, inbox)? is .Stopped(.BrokenPipe)
+        }
+    }
+}
+
+test "Waker.wake and Inbox.wake push one coalesced token on an empty inbox" {
+    let inbox = Inbox.new(4)?
+    let waker = inbox.waker()
+    waker.wake()
+    waker.wake()
+    inbox.wake()
+    assert inbox.state.with { s => s.channel.try_recv() is .Ok(.Wake) }
+    assert inbox.state.with { s => s.channel.try_recv() is .Err(.Empty) }
+    assert take_wake(inbox)
+    assert !take_wake(inbox)
+
+    inbox.wake()
+    assert inbox.state.with { s => s.channel.try_recv() is .Ok(.Wake) }
+    assert inbox.state.with { s => s.channel.try_recv() is .Err(.Empty) }
+
+    // Clear the flag so post-release waker.wake() exercises try_send on the closed channel.
+    assert take_wake(inbox)
+    Inbox.release(move inbox)
+    waker.wake()
+    Waker.release(move waker)
+}
+
+@timeout(ms: 5000)
+test "Runner.next_from returns Step.Cancelled on a cancelled scope without latching EOF" {
+    provide { std.sys.Stdio.Capture } {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            let inbox = Inbox.new(2)?
+            defer Inbox.release(move inbox)
+            let sink = inbox.sink()
+            defer std.sync.Sink.release<Input>(move sink)
+            // Feed a partial line first so we verify cancellation keeps framer state intact.
+            assert sink.try_send(.Chunk { bytes: str_bytes(r#"{"jsonrpc":"2.0","#) }) is .Ok(_)
+
+            let session = make_session(1024)?
+            let runner = Runner.new()
+            let cancelled = scope {
+                let tok = std.tasks.scope_token()
+                tok.cancel()
+                runner.next_from(mut session, inbox)? is .Cancelled
+            }
+            assert cancelled
+            assert runner.stop_reason() == .Running
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert !inbox.state.with { s => s.channel.is_closed() }
+
+            // Completing the partial line outside the cancelled scope succeeds; close() ends it.
+            assert sink.try_send(.Chunk { bytes: str_bytes("\"id\":7,\"method\":\"ping\"}\n") })
+                is .Ok(_)
+            inbox.close()
+            assert runner.next_from(mut session, inbox)? is .Stopped(.Eof)
+            let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+            assert lines.len() == 1
+            assert jsonrpc.parse_response(lines[0])?.id == jsonrpc.Id.int(7)
+        }
+    }
+}

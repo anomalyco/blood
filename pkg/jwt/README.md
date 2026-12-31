@@ -4,7 +4,7 @@
 > **The Blood `pkg/jwt` package is early pre-alpha and unaudited. Do not use it in production.** APIs will change.
 
 JSON Web Token (JWT / JWS) signing and defensive verification in pure Blood (`caps: []`, zero FFI,
-zero `unsafe`), built directly on `std.crypto`, `std.enc`, and `std.json`.
+zero `unsafe`), built on `crypto.Crypto` (`pkg/crypto`), `std.enc`, and `std.json`.
 
 Implements **RFC 7519** (JWT), **RFC 7515** (JWS Compact Serialization), **RFC 7518 §3.2**
 (HMAC-SHA-256/384/512), **RFC 8037 §3.1** (EdDSA over Ed25519), and **RFC 8725** (JWT Best Current
@@ -14,16 +14,17 @@ Practices).
 
 **Supported:**
 - JWS Compact Serialization (`header.payload.signature`, 3 unpadded base64url segments).
-- Algorithms backed by `std.crypto`:
+- Algorithms backed by `crypto.Crypto` (callers explicitly `provide` a backend such as `crypto.Unaudited` or `crypto.awslc.Live`; `pkg/jwt` never provides one):
   - `HS256` (HMAC-SHA-256, 32-byte tag, minimum 32-byte key per RFC 7518 §3.2)
   - `HS384` (HMAC-SHA-384, 48-byte tag, minimum 48-byte key per RFC 7518 §3.2)
   - `HS512` (HMAC-SHA-512, 64-byte tag, minimum 64-byte key per RFC 7518 §3.2)
   - `EdDSA` (RFC 8032 Ed25519, 64-byte signature, 32-byte seed / public key)
-- Typed, algorithm-pinned keys (`SigningKey`, `VerifyingKey`) with precomputed HMAC states,
-  redacted `Show`, and `std.crypto.Wipe` zeroization.
+- Typed, algorithm-pinned keys (`SigningKey`, `VerifyingKey`) with redacted `Show` and `std.crypto.Wipe` zeroization.
 - Explicit algorithm allowlist (`Validation.allowed_algorithms: AlgorithmSet`), fail-closed
-  defaults (`require_exp: true`, `leeway: 0`), caller-supplied Unix time (`now: i64`, no ambient
-  clock), overflow-safe temporal bounds, `require_{exp,nbf,iat,iss,aud,sub,jti}`, and explicit
+  defaults (`require_exp: true`, `leeway: 0`, `audience: .Absent` so any present `aud` is rejected
+  unless `Validation.AudiencePolicy` is set to `.Contains`, `.RequireNonEmpty`, or `.Any`, per
+  RFC 7519 §4.1.3), caller-supplied Unix time (`now: i64`, no ambient
+  clock), overflow-safe temporal bounds, `require_{exp,nbf,iat,iss,sub,jti}`, and explicit
   RFC 7519 §5.1 / RFC 8725 §3.11 `typ` enforcement (with `"application/"` media-type normalization).
 - Registered RFC 7519 §4.1 claims (`iss`, `sub`, `aud` single-string or string-array, `exp`, `nbf`,
   `iat`, `jti`, including fractional `NumericDate` support) plus typed custom payloads via
@@ -36,7 +37,7 @@ Practices).
 
 **Explicitly out of scope (fail closed):**
 - `"alg": "none"` (unsecured JWTs) — unconditionally rejected.
-- RSA (`RS*`/`PS*`) and NIST ECDSA (`ES256`/`ES384`/`ES512`) — not built into `std.crypto`;
+- RSA (`RS*`/`PS*`) and NIST ECDSA (`ES256`/`ES384`/`ES512`) — not part of `crypto.Crypto`;
   callers provide their own verifier callback via `verify_with`.
 - JWE (encrypted 5-segment tokens, `"enc"`), JWS JSON Serialization, detached/unencoded payloads
   (`"b64": false`, RFC 7797), compression (`"zip"`), and `"crit"` critical header extensions.
@@ -73,7 +74,7 @@ pub fn SigningKey.hs384(secret: [u8]) -> SigningKey fails { Error }
 pub fn SigningKey.hs512(secret: [u8]) -> SigningKey fails { Error }
 pub fn SigningKey.ed25519_seed(seed: [u8]) -> SigningKey fails { Error }
 pub fn SigningKey.ed25519_from_array(seed: [u8; 32]) -> SigningKey
-pub fn SigningKey.verifying_key(k: SigningKey) -> VerifyingKey fails { Error }
+pub fn SigningKey.verifying_key(k: SigningKey) -> VerifyingKey needs { crypto.Crypto } fails { Error }
 pub fn SigningKey.wipe(mut k: SigningKey)
 
 pub fn VerifyingKey.hs256(secret: [u8]) -> VerifyingKey fails { Error }
@@ -84,19 +85,19 @@ pub fn VerifyingKey.ed25519_from_array(public_key: [u8; 32]) -> VerifyingKey
 pub fn VerifyingKey.wipe(mut k: VerifyingKey)
 
 // Signing
-pub fn sign(header: Header, claims: Claims, key: SigningKey) -> str fails { Error }
-pub fn sign_into(header: Header, claims: Claims, key: SigningKey, mut out: std.bytes.Bytes) fails { Error }
-pub fn sign_typed<T: std.Json>(header: Header, payload: T, key: SigningKey) -> str fails { Error }
-pub fn sign_typed_into<T: std.Json>(header: Header, payload: T, key: SigningKey, mut out: std.bytes.Bytes) fails { Error }
-pub fn sign_raw_payload(header: Header, payload_json: [u8], key: SigningKey) -> str fails { Error }
-pub fn sign_raw_payload_into(header: Header, payload_json: [u8], key: SigningKey, mut out: std.bytes.Bytes) fails { Error }
+pub fn sign(header: Header, claims: Claims, key: SigningKey) -> str needs { crypto.Crypto } fails { Error }
+pub fn sign_into(header: Header, claims: Claims, key: SigningKey, mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { Error }
+pub fn sign_typed<T: std.Json>(header: Header, payload: T, key: SigningKey) -> str needs { crypto.Crypto } fails { Error }
+pub fn sign_typed_into<T: std.Json>(header: Header, payload: T, key: SigningKey, mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { Error }
+pub fn sign_raw_payload(header: Header, payload_json: [u8], key: SigningKey) -> str needs { crypto.Crypto } fails { Error }
+pub fn sign_raw_payload_into(header: Header, payload_json: [u8], key: SigningKey, mut out: std.bytes.Bytes) needs { crypto.Crypto } fails { Error }
 
 // Inspection & Verification
 pub fn peek_header(token: str) -> UnverifiedHeader fails { Error }
 pub fn peek_header_with(token: str, limits: Limits) -> UnverifiedHeader fails { Error }
-pub fn verify(token: str, key: VerifyingKey, validation: Validation) -> Token fails { Error }
-pub fn verify_claims(token: str, key: VerifyingKey, validation: Validation) -> VerifiedClaims fails { Error }
-pub fn verify_typed<T: std.Json>(token: str, key: VerifyingKey, validation: Validation) -> TypedToken<T> fails { Error }
+pub fn verify(token: str, key: VerifyingKey, validation: Validation) -> Token needs { crypto.Crypto } fails { Error }
+pub fn verify_claims(token: str, key: VerifyingKey, validation: Validation) -> VerifiedClaims needs { crypto.Crypto } fails { Error }
+pub fn verify_typed<T: std.Json>(token: str, key: VerifyingKey, validation: Validation) -> TypedToken<T> needs { crypto.Crypto } fails { Error }
 pub fn validate_claims(claims: Claims, validation: Validation) fails { Error }
 
 // External-Algorithm Inspection & Verification (pass AlgorithmSet.empty() in Validation)
@@ -124,30 +125,32 @@ struct SessionClaims {
     pub role: str
 }
 
-let sk = jwt.SigningKey.ed25519_from_array(seed)
-let vk = sk.verifying_key()?
+provide { crypto.Unaudited } {
+    let sk = jwt.SigningKey.ed25519_from_array(seed)
+    let vk = sk.verifying_key()?
 
-let token = jwt.sign_typed(
-    jwt.Header.with_typ(.EdDSA, "at+jwt"),
-    SessionClaims {
-        iss: "https://auth.example.test",
-        sub: "user_42",
-        aud: .Single("api.example.test"),
-        exp: now + 3600,
-        tenant_id: "org_1",
-        role: "admin",
-    },
-    sk,
-)?
+    let token = jwt.sign_typed(
+        jwt.Header.with_typ(.EdDSA, "at+jwt"),
+        SessionClaims {
+            iss: "https://auth.example.test",
+            sub: "user_42",
+            aud: .Single("api.example.test"),
+            exp: now + 3600,
+            tenant_id: "org_1",
+            role: "admin",
+        },
+        sk,
+    )?
 
-let policy = jwt.Validation {
-    allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
-    now,
-    issuer: .Some("https://auth.example.test"),
-    audience: .Some("api.example.test"),
-    required_typ: .Some("at+jwt"),
+    let policy = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.only(.EdDSA),
+        now,
+        issuer: .Some("https://auth.example.test"),
+        audience: .Contains("api.example.test"),
+        required_typ: .Some("at+jwt"),
+    }
+    let verified = jwt.verify_typed<SessionClaims>(token, vk, policy)?
 }
-let verified = jwt.verify_typed<SessionClaims>(token, vk, policy)?
 ```
 
 ## Verification

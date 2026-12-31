@@ -10,18 +10,21 @@ It is opt-in: the Blood package is not a workspace member, and no CI job runs it
 ## Run it
 
 ```sh
-sh bench/scheduler-eval/run.sh --out /tmp/scheduler-eval.json
-sh bench/scheduler-eval/run.sh --only w5,w7 --runs 6
-sh bench/scheduler-eval/run.sh --list
+blood-dev bench-scheduler-eval -- --out /tmp/scheduler-eval.json
+blood-dev bench-scheduler-eval -- --only w5,w7 --runs 6
+blood-dev bench-scheduler-eval -- --list
 ```
 
-The runner is written in pure Blood (`runner/`, launched via `run.sh`, zero Python required) and uses a single-threaded `poll` + `wait4(WNOHANG)` loop (zero helper threads per child, so tight `TasksMax` limits never fail mid-spawn or leak orphans). The benchmarks need `blood`, `go`, `rustc` with `cargo`, and `clang` (or `$CC`).
+The runner is written in pure Blood (`runner/`, launched via `blood-dev bench-scheduler-eval`, zero Python required) and uses a single-threaded `poll` + `wait4(WNOHANG)` loop (zero helper threads per child, so tight `TasksMax` limits never fail mid-spawn or leak orphans). The benchmarks need `blood`, `go`, `rustc` with `cargo`, and `clang` (or `$CC`).
 A missing toolchain drops its rows, the report says which, and the exit status is 3.
+
+Pass launcher options (`--repo`, `--cgroup`, `--bin-dir`, `--blood`, `--blood-wrap`, `--skip-build`)
+before `--`, and pass runner options after `--`.
 
 | Option | Meaning |
 |---|---|
 | `--out FILE` | Write the JSON report (every run, raw) |
-| `--bin-dir DIR` | Build here (default: the system temp directory). A directory inside the repository is refused, symlinks resolved |
+| `--bin-dir DIR` | Build here (default: the system temp directory). Must be a real directory (not a symbolic link) outside and not containing the repository, owned by the current user and not group- or world-writable on POSIX |
 | `--runs N`, `--warmups N` | Timed and discarded runs per variant and row (default `6` and `1`). Fewer than 5 timed runs is a smoke test with no verdicts |
 | `--only w1,w5` | Run a subset |
 | `--rust auto\|rt\|std` | `auto` uses Tokio and Rayon when `cargo` can build them, else only the `std` flavor, and says why |
@@ -54,11 +57,11 @@ key hashes the compiler binary, `std-store` file contents, `BLOOD_CPU`, build fl
 sources. Under `--skip-build`, a valid Rust `std`-only fallback stamp from `--rust auto` is reused
 so split cgroup builds do not drop Rust.
 
-On Linux, `run-cgroup.sh` builds first and then measures inside a cgroup v2 scope:
+On Linux, `blood-dev bench-scheduler-eval --cgroup` builds first and then measures inside a cgroup v2 scope:
 
 ```sh
-CPU_QUOTA=800% TASKS_MAX=512 bench/scheduler-eval/run-cgroup.sh --out /tmp/scheduler-eval.json
-ALLOWED_CPUS=0-7 CPU_QUOTA=800% bench/scheduler-eval/run-cgroup.sh --out /tmp/scheduler-eval.json
+CPU_QUOTA=800% TASKS_MAX=512 blood-dev bench-scheduler-eval --cgroup -- --out /tmp/scheduler-eval.json
+ALLOWED_CPUS=0-7 CPU_QUOTA=800% blood-dev bench-scheduler-eval --cgroup -- --out /tmp/scheduler-eval.json
 ```
 
 The runner keeps instantaneous `parallelism` (affinity mask intersected with
@@ -135,7 +138,7 @@ budget = min(tasks that can run at once, usable CPUs)             unrestricted
   the pool. `w7 N=every CPU` closes the gap: the hogs fill every CPU in every program.
 - `w4 pingpong` has two tasks, so every variant's budget is 2 and all are compared.
 
-Budgets are compared, not enforced: macOS has no CPU affinity. On Linux, `run-cgroup.sh` gives
+Budgets are compared, not enforced: macOS has no CPU affinity. On Linux, `blood-dev bench-scheduler-eval --cgroup` gives
 every variant the same CPUs.
 
 ## How a row is measured
@@ -263,15 +266,13 @@ go/      module `scheduler-eval`
 rust/    cargo package; `rt` feature = tokio + rayon, without it only the std flavor compiles
 c/       common.h, common.c (channel and pool), w1..w8, main.c
 runner/         pure-Blood runner package (build, run, validate, parity, tables, JSON)
-run.sh          POSIX sh launcher (builds runner outside repo when stale, then execs)
-run-cgroup.sh   Linux cgroup v2 wrapper (zero Python)
 ```
 
 ## Brownout workloads (`w9`–`w16`)
 
 Direct-CLI saturation and failure-mode workloads implemented across Blood, Go, Rust (`rt` and
 `std`), and C with matching work and deterministic checksums. They are invoked directly against
-the built binaries (not included in the default `w1`–`w8` `run.sh` matrix).
+the built binaries (not included in the default `w1`-`w8` `blood-dev bench-scheduler-eval` matrix).
 
 | ID | Default arg | What it stresses |
 |---|---|---|

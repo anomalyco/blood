@@ -39,6 +39,15 @@ let sample = materials.eval_recipe(spec.recipe, x_m, y_m, 42u32)
   `subsurface_radius_m`, `height_m`, `coat_height_m`) is in SI metres; `sigma_a_inv_m` is in
   inverse metres. Colours are linear Rec.709 RGB: dielectric albedos in `[0.008, 0.88]`,
   conductor F0 in `[0.01, 1.0]`, and transmissive tint in `[0.008, 1.0]`.
+- **Signed anisotropy (OpenPBR 1.0 mapping).** `MatSpec.anisotropy` lies in `[-1.0, 1.0]`
+  (`0.0` is isotropic) and carries no separate tangent field. Map it to OpenPBR 1.0 with
+  `specular_roughness_anisotropy = abs(anisotropy)` in `[0, 1]`. Because OpenPBR 1.0 has no
+  rotation parameter and stretches the specular highlight along `geometry_tangent`
+  (`alpha_t >= alpha_b`, perpendicular to microscale grooves), keep `geometry_tangent` when
+  `anisotropy >= 0` and rotate it 90 degrees (0.25 turn) around `geometry_normal` onto the
+  bitangent (swapping `alpha_t` and `alpha_b`) when `anisotropy < 0`. No built-in preset is
+  negative; `brass_brushed` (`0.65`) and `steel_brushed` (`0.70`) draw brush grooves along tile
+  `U` (`x_m`), so align their base `geometry_tangent` with `V` (`y_m`) when matching those maps.
 - **Seamless tiling.** Every non-`Flat` recipe repeats strictly modulo `(tile_x_m, tile_y_m)`
   using `noise.periodic_*` primitives with exact integer periods (no 4-corner feathering).
 - **Cost & purity.** `eval_recipe` and every recipe evaluator allocate no heap memory (verified

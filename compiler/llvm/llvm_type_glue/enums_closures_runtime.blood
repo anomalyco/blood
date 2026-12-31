@@ -27,8 +27,7 @@ priv fn clone_stack_max_cap(pal: u64) -> u64 {
 /// targets and `wasm32-wasip1`) and freestanding `wasm32-unknown-unknown` ([[push_freestanding_cell_and_arena]],
 /// `pal == 4`). `inline_before_cloning` keeps each emitter's established declaration order
 /// byte-for-byte: freestanding Wasm declares `@__blood_clone_inline` before `@__blood_cloning`,
-/// while [[write_cell_runtime]] emits the reverse. Freestanding Wasm additionally declares
-/// `@__blood_clone_heap_free` itself.
+/// while [[write_cell_runtime]] emits the reverse.
 priv fn push_clone_stack_globals(mut out: str, tls: str, pal: u64, inline_before_cloning: bool) {
     out.push("@__blood_clone_head = private ${tls} global ptr null, align ${pal}\n")
     out.push("@__blood_clone_len = private ${tls} global i64 0, align 8\n")
@@ -143,6 +142,31 @@ priv fn cell_free_sym(memo: EmitMemo) -> str {
     if memo_is_windows(memo) { "@__blood_cell_free" } else { "@free" }
 }
 
+/// Resolved `(box_alloc_cell, buf_free_sized)` symbols when [[rec_cell_uses_box16]] selects the
+/// 16-byte TLS freelist for a recursive-enum cell of payload `(size, align)`.
+priv fn cell_box16_syms(m: BirModule, memo: EmitMemo, size: u64, align: u64) -> Option<(str, str)> fails { BodyGap } {
+    let target: Option<LlvmTarget> = if memo.tracking.on { Option.Some(memo.tracking.target) } else { Option.None }
+    if !rec_cell_uses_box16(m, memo.abi.ptr, target, size, align) { return Option.None }
+    Option.Some((rt_symbol_in(m, memo, "std.rt.box_alloc_cell")?, rt_symbol_in(m, memo, "std.rt.buf_free_sized")?))
+}
+
+/// Whether a 16-byte cell-niche variant's owning fields are strictly two direct `self_ty` pointers
+/// at byte offsets `0` and `8`, matching `std.rt.box_drop_bin_tree_16`'s exact node layout.
+priv fn is_niche_bintree_16(m: BirModule, mut abi: AbiMemo, def: u32, self_ty: u32, vi: u64, fields: Vec<BirField>) -> bool fails { BodyGap } {
+    let saw0 = false
+    let saw8 = false
+    for i in 0..fields.len() {
+        let fty = fields[i].ty
+        if !require_owns_buf(m, fty, mut abi, "cell drop field")? { continue }
+        if fty != self_ty { return false }
+        let foff = variant_field_byte_offset(m, mut abi, def, vi.to_u32(), i) ?? fail BodyGap { reason: "specialized cell drop missing field offset" }
+        if foff == 0u64 && !saw0 { saw0 = true }
+        else if foff == 8u64 && !saw8 { saw8 = true }
+        else { return false }
+    }
+    saw0 && saw8
+}
+
 /// Emit a specialized iterative drop for a single-cell-variant self-recursive tagged or cell-niche
 /// enum: checks child tags (when `spec.kind` is `CellDropKind.Tagged`) inline, skips
 /// TLS worklist and indirect disposer calls, tail-loops on the last owned self-child (matching
@@ -161,17 +185,41 @@ priv fn write_specialized_cell_drop(mut out: GlueOut, m: BirModule, mut memo: Em
         )
         CellDropKind.Niche => ("", "", 0u64, 0u64, "")
     }
-    let free_sym = cell_free_sym(memo)
+    let fields = spec.e.variants[spec.plan.vi].fields
+    let pay = aggregate_fields(m, mut memo.abi, fields) ?? fail BodyGap { reason: "recursive payload size" }
+    let cell_align: u64 = if pay.align > 1 { pay.align } else { 1 }
+    let box16 = cell_box16_syms(m, memo, pay.size, cell_align)?
+    if !is_tagged && spec.plan.self_count == 2u64 && pay.size == 16u64 && box16 is Option.Some((_, bfree_sym)) {
+        if is_niche_bintree_16(m, mut memo.abi, spec.def, spec.ty, spec.plan.vi, fields)? {
+            let btree_cap = std.rt.BOX_FREE_16_BINTREE_CAP
+            glue_fn(
+                mut out, mut memo,
+                glue_ptr_head_for("__blood_drop_${spec.tag}", "noinline ", spec.escape),
+                [bfree_sym.clone()],
+                "entry:\n  %inl = alloca [64 x i64], align 8\n  %rh = load ptr, ptr %p, align 8\n  %r_null = icmp eq ptr %rh, null\n  br i1 %r_null, label %done, label %drain\ndrain:\n  %raw = ptrtoint ptr %rh to i64\n  %inli = ptrtoint ptr %inl to i64\n  call fastcc i8 ${bfree_sym}(i64 %raw, i64 ${btree_cap}, i64 %inli)\n  ret void\ndone:\n  ret void\n}\n\n",
+            )
+            return
+        }
+    }
+    let (free_sym, free_cur_ir): (str, str) = match box16 {
+        Option.Some((_, bfree_sym)) => (
+            bfree_sym.clone(),
+            "  %curi = ptrtoint ptr %cur to i64\n  call fastcc i8 ${bfree_sym}(i64 %curi, i64 ${std.rt.BOX_FREE_16_CAP}, i64 ${pay.size})\n",
+        )
+        Option.None => {
+            let fsym = cell_free_sym(memo)
+            (fsym.clone(), "  call void ${fsym}(ptr %cur)\n")
+        }
+    }
     let need_stk = spec.plan.self_count > 1
     let drain_sym = "__blood_drop_${spec.tag}_drain"
     let grow_sym = "__blood_drop_${spec.tag}_grow"
     if need_stk { write_cell_drain_grow(mut out, mut memo, grow_sym, pal) }
-    let uses: Vec<str> = [free_sym.clone()]
+    let uses: Vec<str> = [free_sym]
     if need_stk { uses.push("@free"); uses.push("@${grow_sym}") }
     let body: str = ""
     let (stk_v, len_v, cap_v, pend_v, cur_blk): (str, str, str, str, str) = ("%stk", "%len", "%cap", "null", "loop")
     let seen_self: u64 = 0
-    let fields = spec.e.variants[spec.plan.vi].fields
     for i in 0..fields.len() {
         let fty = fields[i].ty
         if !require_owns_buf(m, fty, mut memo.abi, "cell drop field")? { continue }
@@ -208,9 +256,9 @@ priv fn write_specialized_cell_drop(mut out: GlueOut, m: BirModule, mut memo: Em
         pend_v = "%p${i}"; cur_blk = "fj${i}"; seen_self = seen_self + 1
     }
     let drain_ir: str = if need_stk {
-        "entry:\n  %inl = alloca [${CELL_DROP_INLINE_CAP} x ptr], align ${pal}\n  br label %loop\nloop:\n  %cur = phi ptr [ %root, %entry ], [ ${pend_v}, %${cur_blk} ], [ %pop_c, %pop ]\n  %stk = phi ptr [ %inl, %entry ], [ ${stk_v}, %${cur_blk} ], [ ${stk_v}, %pop ]\n  %len = phi i64 [ 0, %entry ], [ ${len_v}, %${cur_blk} ], [ %len_pop, %pop ]\n  %cap = phi i64 [ ${CELL_DROP_INLINE_CAP}, %entry ], [ ${cap_v}, %${cur_blk} ], [ ${cap_v}, %pop ]\n${body}  call void ${free_sym}(ptr %cur)\n  %has_n = icmp ne ptr ${pend_v}, null\n  br i1 %has_n, label %loop, label %chk_pop\nchk_pop:\n  %empty = icmp eq i64 ${len_v}, 0\n  br i1 %empty, label %finish, label %pop\npop:\n  %len_pop = sub nuw nsw i64 ${len_v}, 1\n  %pop_p = getelementptr inbounds ptr, ptr ${stk_v}, i64 %len_pop\n  %pop_c = load ptr, ptr %pop_p, align ${pal}\n  br label %loop\nfinish:\n  %spilled = icmp ne i64 ${cap_v}, ${CELL_DROP_INLINE_CAP}\n  br i1 %spilled, label %free_stk, label %done\nfree_stk:\n  call void @free(ptr ${stk_v})\n  br label %done\ndone:\n  ret void\n}\n\n"
+        "entry:\n  %inl = alloca [${CELL_DROP_INLINE_CAP} x ptr], align ${pal}\n  br label %loop\nloop:\n  %cur = phi ptr [ %root, %entry ], [ ${pend_v}, %${cur_blk} ], [ %pop_c, %pop ]\n  %stk = phi ptr [ %inl, %entry ], [ ${stk_v}, %${cur_blk} ], [ ${stk_v}, %pop ]\n  %len = phi i64 [ 0, %entry ], [ ${len_v}, %${cur_blk} ], [ %len_pop, %pop ]\n  %cap = phi i64 [ ${CELL_DROP_INLINE_CAP}, %entry ], [ ${cap_v}, %${cur_blk} ], [ ${cap_v}, %pop ]\n${body}${free_cur_ir}  %has_n = icmp ne ptr ${pend_v}, null\n  br i1 %has_n, label %loop, label %chk_pop\nchk_pop:\n  %empty = icmp eq i64 ${len_v}, 0\n  br i1 %empty, label %finish, label %pop\npop:\n  %len_pop = sub nuw nsw i64 ${len_v}, 1\n  %pop_p = getelementptr inbounds ptr, ptr ${stk_v}, i64 %len_pop\n  %pop_c = load ptr, ptr %pop_p, align ${pal}\n  br label %loop\nfinish:\n  %spilled = icmp ne i64 ${cap_v}, ${CELL_DROP_INLINE_CAP}\n  br i1 %spilled, label %free_stk, label %done\nfree_stk:\n  call void @free(ptr ${stk_v})\n  br label %done\ndone:\n  ret void\n}\n\n"
     } else {
-        "entry:\n  br label %loop\nloop:\n  %cur = phi ptr [ %root, %entry ], [ ${pend_v}, %${cur_blk} ]\n${body}  call void ${free_sym}(ptr %cur)\n  %has_n = icmp ne ptr ${pend_v}, null\n  br i1 %has_n, label %loop, label %done\ndone:\n  ret void\n}\n\n"
+        "entry:\n  br label %loop\nloop:\n  %cur = phi ptr [ %root, %entry ], [ ${pend_v}, %${cur_blk} ]\n${body}${free_cur_ir}  %has_n = icmp ne ptr ${pend_v}, null\n  br i1 %has_n, label %loop, label %done\ndone:\n  ret void\n}\n\n"
     }
     glue_fn(mut out, mut memo, glue_looping(IrGlueHead { sym: drain_sym.clone(), fastcc: true, params: [IrParam { ty: "ptr nonnull", name: "%root" }], attrs: "noinline " }, true), uses, drain_ir)
     let entry_load: str = if is_tagged {
@@ -411,9 +459,19 @@ priv fn write_cell_cloner(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, id
     let pay = aggregate_fields(m, mut memo.abi, fs) ?? fail BodyGap { reason: "recursive payload size" }
     let size: u64 = pay.size
     let cell_align: u64 = if pay.align > 1 { pay.align } else { 1 }
+    let box16 = cell_box16_syms(m, memo, size, cell_align)?
     glue_open(mut out, mut memo, IrGlueHead { sym: "__blood_retain_${tag}_cell_${vi}", params: [IrParam { ty: "ptr nonnull", name: "%slot" }] })
-    glue_use(mut out, "@__blood_cell_alloc")
-    out.body.push("entry:\n  %old = load ptr, ptr %slot, align ${pal}\n  %null = icmp eq ptr %old, null\n  br i1 %null, label %done, label %copy\ncopy:\n  %fresh = call ptr @__blood_cell_alloc(i64 ${size}, i64 ${cell_align}, ptr null)\n")
+    out.body.push("entry:\n  %old = load ptr, ptr %slot, align ${pal}\n  %null = icmp eq ptr %old, null\n  br i1 %null, label %done, label %copy\ncopy:\n")
+    match box16 {
+        Option.Some((alloc_sym, _)) => {
+            glue_use(mut out, alloc_sym)
+            out.body.push("  %fresh_i = call fastcc i64 ${alloc_sym}(i64 0, i64 ${size}, i64 ${cell_align}, i64 0)\n  %fresh = inttoptr i64 %fresh_i to ptr\n")
+        }
+        Option.None => {
+            glue_use(mut out, "@__blood_cell_alloc")
+            out.body.push("  %fresh = call ptr @__blood_cell_alloc(i64 ${size}, i64 ${cell_align}, ptr null)\n")
+        }
+    }
     if pay.size > 0 {
         glue_use(mut out, "@llvm.memcpy.p0.p0.i64")
         out.body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align ${cell_align} %fresh, ptr nonnull align ${cell_align} %old, i64 ${pay.size}, i1 false)\n")
@@ -439,10 +497,10 @@ pub fn write_cell_disposers(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, 
 }
 
 /// Validate every recursive cell variant's payload layout (and enum tagging when not a cell niche)
-/// for `def`. Shared by [[write_cell_disposers_in]] and `ty:` shard-hit validation so a cached tag
+/// for `def`. Shared by [[write_cell_disposers_in]] and per-op shard-hit validation so a cached tag
 /// cannot bypass overflowing or cyclic cell payloads that `tagged_layout`/`niche_layout` size as a
 /// pointer. Returns early when `e` has no cell variants and suspends `memo.track_types` so a
-/// `ty:` shard hit never records unused `%E_` / `%EV_*` typedefs on the caller's unit.
+/// `tr:`/`td:`/`tc:`/`th:` shard hit never records unused `%E_` / `%EV_*` typedefs on the unit.
 priv fn check_enum_cell_layouts(m: BirModule, mut memo: EmitMemo, def: u32, e: BirEnumDef) fails { BodyGap } {
     if !has_cells(e, m) { return }
     let was_track_types = memo.track_types
@@ -492,9 +550,19 @@ priv fn write_cell_disposers_in(mut out: GlueOut, m: BirModule, mut memo: EmitMe
                         out.body.push("${fgep}  call void @__blood_drop_$ctag(ptr %f$i)\n")
                     }
                 }
-                let free_sym = cell_free_sym(memo)
-                glue_use(mut out, free_sym)
-                out.body.push("  call void ${free_sym}(ptr %hdr)\n  ret void\n}\n")
+                let pay = aggregate_fields(m, mut memo.abi, fields) ?? fail BodyGap { reason: "recursive payload size" }
+                let cell_align: u64 = if pay.align > 1 { pay.align } else { 1 }
+                match cell_box16_syms(m, memo, pay.size, cell_align)? {
+                    Option.Some((_, bfree_sym)) => {
+                        glue_use(mut out, bfree_sym)
+                        out.body.push("  %hdri = ptrtoint ptr %hdr to i64\n  call fastcc i8 ${bfree_sym}(i64 %hdri, i64 ${std.rt.BOX_FREE_16_CAP}, i64 ${pay.size})\n  ret void\n}\n")
+                    }
+                    Option.None => {
+                        let free_sym = cell_free_sym(memo)
+                        glue_use(mut out, free_sym)
+                        out.body.push("  call void ${free_sym}(ptr %hdr)\n  ret void\n}\n")
+                    }
+                }
                 glue_close(mut out, mut memo)
             }
         }
@@ -734,7 +802,17 @@ priv fn write_closure_helpers_checked(mut out: GlueOut, m: BirModule, mut memo: 
                     if mty == "{}" {
                         args.push("$lty 0")
                     } else {
-                        push_scalar_load(mut out.body, plain_frame(), "%v_$i", lty, "%cp_$i", align)
+                        if body.params[np + i] is ParamAbi.Scalar { value: av } {
+                            let pty = body_fn.params[np + i].ty
+                            push_abi_load(
+                                mut out.body, plain_frame(), m, mut memo.abi,
+                                "%v_$i", av, pty, "%cp_$i", align,
+                            )
+                        } else {
+                            push_scalar_load(
+                                mut out.body, plain_frame(), "%v_$i", lty, "%cp_$i", align,
+                            )
+                        }
                         args.push("$lty %v_$i")
                     }
                 }

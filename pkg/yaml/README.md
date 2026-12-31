@@ -6,19 +6,27 @@ no FFI).
 ## Design
 - **Flat 16-byte preorder tape** (`Doc`) with a sparse side table for anchors and tags, so common
   untagged scalars carry no heap allocation or per-node property pointer.
-- **Borrowed-source zero-copy parsing** (`Doc.parse_view_into*`, `Doc.parse_bytes_view_into`,
-  `Doc.parse_all_view_into*`) reusing caller-owned `ParseScratch` and `Doc` buffers, plus owned
-  `parse*` / `Doc.parse*` entry points that retain a copy of the source. View-parsed `Doc` values
-  track `has_src` / `src_len` and bounds-check every span slice, so calling non-`_with` accessors
-  (`get`, `as_bytes`, `as_str`, `emit`, `Doc.to_events`, etc.) without a retained source or passing
-  a truncated/mismatched `src` to `*_with` accessors returns `.None` or empty rather than trapping.
+- **Borrowed-source zero-copy parsing** (`Doc.parse_view_into`) reusing caller-owned `Doc` and
+  `ParseScratch` buffers, plus owned `Doc.parse` and `Doc.parse_into` entry points that retain a
+  copy of the source. View-parsed `Doc` values
+  track `has_src` and `src_len`, so owned-source calls (`get`, `as_bytes`, `as_str`, `is_null`,
+  `emit`, `Doc.to_events`, etc.) return `.None`, `false`, or `""` when no source is
+  retained (non-empty view parses). Callers must pass the same unmodified `src` to borrowed-source
+  calls (`*_with` accessors, `emit_with_src`, `Doc.to_events_with`). Bounds checks
+  prevent out-of-bounds traps without verifying source identity: per-node accessors check only the
+  referenced span (returning `.None` or `false` for out-of-range spans, and skipping
+  out-of-range keys in `get_with`), while `emit_with_src` and `Doc.to_events_with` return `""` when
+  `src.len < doc.src_len`. They do not reject a different buffer that passes those length checks
+  (such as a same-length replacement), and per-node accessors still read a `src` truncated past the
+  accessed node; arena-decoded scalars and tags come from `Doc`'s arena.
 - **SIMD-accelerated scanning** (`std.simd.u8x32`) with full RFC 3629 UTF-8 and YAML 1.2.2
   `c-printable` validation on every parse (allowing `nb-json` characters inside quoted scalars).
 - **Lazy YAML 1.2.2 Core Schema resolution** (`is_null*`, `as_bool*`, `as_i64*`, `as_u64*`,
   `as_f64*`) and bounded alias resolution (`resolve`, `resolve_with_budget`) backed by a reusable
   per-document open-addressing anchor index.
 - **Configurable safety limits** (`Options`: `max_depth`, `max_nodes`, `max_alias_expansions`,
-  `max_decoded_bytes`, `max_input_bytes`, `allow_duplicate_keys`, `validate_aliases`, `hash_seed`).
+  `max_decoded_bytes`, `max_input_bytes`, `allow_duplicate_keys`, `validate_aliases`, `documents`,
+  `hash_seed`).
   `max_input_bytes` is hard-capped at `MAX_SAFE_INPUT` (`0x3FFF_FFFF`, 1 GiB - 1), `max_nodes` and
   `max_decoded_bytes` are clamped to `0x7FFF_FFFF` (2 GiB - 1, initial node pre-reservation capped
   at 1,048,576 nodes), and each document allows at most `MAX_TAG_HANDLES` (`256`) `%TAG` directives.
@@ -28,7 +36,8 @@ no FFI).
   `Doc.to_events`. The full-suite runner and its case-level results, including how error cases
   are scored, are not checked in, so no pass count is claimed here; `yaml_tests.blood` covers
   `test.event` formatting and error cases.
-- Default `Options.default()` enables `allow_duplicate_keys: true` and `validate_aliases: false`
+- Default `Options {}` sets `documents: .Single` (use `.Stream` for multi-document input), and
+  enables `allow_duplicate_keys: true` and `validate_aliases: false`
   (matching `yaml-test-suite`, `libyaml`, and `rapidyaml`); set `allow_duplicate_keys: false` or
   `validate_aliases: true` for strict key/alias rejection.
 - `allow_duplicate_keys: false` compares keys by resolved tag and canonical value (YAML 1.2.2,
@@ -40,13 +49,11 @@ no FFI).
   find `0x1`.
 
 ## API
-- **Types:** `Doc`, `ParseScratch`, `NodeId`, `NodeKind`, `ScalarStyle`, `Options`, `EmitOptions`,
-  `Error`, `ErrorKind`
-- **Parse:** `parse`, `parse_bytes`, `parse_with`, `parse_bytes_with`, `parse_all`,
-  `parse_all_bytes`, `parse_all_with`, `parse_all_bytes_with`, `Doc.parse*`, `Doc.parse*_into*`,
-  `Doc.parse*_view_into*`
+- **Types:** `Doc`, `ParseScratch`, `NodeId`, `NodeKind`, `ScalarStyle`, `Documents`, `Options`,
+  `EmitOptions`, `Error`, `ErrorKind`
+- **Parse:** `Doc.parse`, `Doc.parse_into`, `Doc.parse_view_into`
 - **Inspect:** `root_id`, `doc_root`, `doc_count`, `kind`, `scalar_style`, `is_flow`,
   `child_count`, `pair_count`, `first_child`, `next_sibling`, `next_child`, `subtree_end`, `at`,
   `get`, `get_with`, `as_bytes*`, `as_str*`, `anchor*`, `tag*`, `alias_name*`, `resolve*`,
   `is_null*`, `as_bool*`, `as_i64*`, `as_u64*`, `as_f64*`
-- **Emit:** `emit`, `emit_with`, `emit_with_src`, `Doc.to_events`, `Doc.to_events_with`
+- **Emit:** `emit`, `emit_with_src`, `Doc.to_events`, `Doc.to_events_with`

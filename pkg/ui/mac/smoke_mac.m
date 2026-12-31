@@ -301,6 +301,15 @@ extern void ui_metal_test_set_fail_large_glyph_alloc(UiMetal *, bool);
 extern uint32_t ui_metal_test_large_glyph_alloc_attempts(UiMetal *);
 extern void ui_metal_test_set_fail_glyph_stage(UiMetal *, bool);
 extern uint32_t ui_metal_test_glyph_stage_attempts(UiMetal *);
+extern void ui_metal_test_set_force_staged_atlas(UiMetal *, bool);
+extern bool ui_metal_test_uses_direct_atlas(UiMetal *);
+extern uint64_t ui_metal_test_atlas_blit_encoders(UiMetal *);
+extern uint64_t ui_metal_test_atlas_stage_bytes(UiMetal *);
+extern uint32_t ui_metal_test_atlas_size(UiMetal *);
+extern uint32_t ui_metal_test_color_atlas_size(UiMetal *);
+extern uint32_t ui_metal_test_icon_atlas_size(UiMetal *);
+extern bool ui_metal_test_last_frame_valid(UiMetal *);
+extern uint64_t ui_metal_test_icon_uploads(UiMetal *);
 extern void ui_metal_test_set_fail_color_atlas(UiMetal *, bool);
 extern uint32_t ui_metal_test_color_atlas_attempts(UiMetal *);
 extern void ui_metal_test_set_fail_raster_scratch(UiMetal *, bool);
@@ -321,6 +330,7 @@ extern uint32_t ui_metal_test_last_emitted_glyphs(UiMetal *);
 extern void ui_metal_test_set_glyph_budget(UiMetal *, uint32_t min_per_frame, uint64_t budget_ns, bool force);
 extern bool ui_metal_test_glyph_budget_short(UiMetal *);
 extern uint64_t ui_metal_test_last_atlas_reset_ns(UiMetal *);
+extern void ui_metal_test_set_now_ns(UiMetal *, uint64_t);
 extern void ui_metal_test_mark_atlas_overflow(UiMetal *);
 extern void ui_metal_test_mark_atlas_other(UiMetal *);
 extern void ui_metal_test_schedule_atlas_wake(UiMetal *, uint64_t delay_ns);
@@ -645,6 +655,46 @@ static bool verify_shader_fixes(void) {
                 r0, r1, r2, r3, r4, ref_bg, ref_in, sh_out, sh_edge, sh_mid, sh_corner, in_flat,
                 clr_out, clr_edge, clr_mid, sharp_out, sharp_edge, op_corner);
             ok = false;
+        }
+    }
+
+    // 5. Scaled fractional-motion glyphs (zoom=0.25, including sub-pixel sz.x in (0.5, 1.0))
+    //    must clamp taps to their own UV rect and not bleed from the adjacent atlas slot.
+    {
+        const struct { uint8_t ch, nb; uint16_t pt; } cs[2] = {
+            { 'H', 'E', 24 }, { 'I', 'F', 20 }, // w=15 (sz.x=3.75), w=3 (sz.x=0.75)
+        };
+        uint8_t after[64][128][4] = {0};
+        const uint32_t no_clip = UI_NO_CLIP;
+        for (int i = 0; i < 2; i++) {
+            uint64_t up0 = ui_metal_test_glyph_uploads(m);
+            TextRun tr = run(16, 8, 96, 48, 0, 1, cs[i].pt, 0);
+            tr.align = UI_RUN_BANDED | UI_RUN_CLIP_INDEX;
+            memcpy(&tr.clip, &no_clip, sizeof(no_clip));
+            tr.clip[2] = 0.25f;
+            tr.shift = (blood_f32x2){ 0.375f, 0.0f }; // fractional for any integer bearing
+            TextRun nb = run(16, 8, 96, 48, 0, 1, 24, 1);
+            bool r0 = ui_metal_render(m, NULL, 0, &tr, 1, &cs[i].ch, 1, NULL, 0, NULL, 0, false, 0)
+                   && ui_metal_read_pixels(m, &px[0][0][0], sizeof(px)) == sizeof(px);
+            uint64_t up1 = ui_metal_test_glyph_uploads(m);
+            bool r1 = ui_metal_render(m, NULL, 0, &nb, 1, &cs[i].nb, 1, NULL, 0, NULL, 0, false, 0);
+            uint64_t up2 = ui_metal_test_glyph_uploads(m);
+            bool r2 = ui_metal_render(m, NULL, 0, &tr, 1, &cs[i].ch, 1, NULL, 0, NULL, 0, false, 0)
+                   && ui_metal_read_pixels(m, &after[0][0][0], sizeof(after)) == sizeof(after);
+            uint32_t lit = 0;
+            for (int y = 0; y < 64; y++)
+                for (int x = 0; x < 128; x++) lit += px[y][x][3] > 0;
+            bool same = memcmp(px, after, sizeof(px)) == 0;
+            bool packed = up0 == (uint64_t)(2 * i) && up1 == up0 + 1u && up2 == up0 + 2u
+                       && ui_metal_test_glyph_uploads(m) == up2
+                       && ui_metal_test_atlas_size(m) == 512u
+                       && !ui_metal_test_atlas_overflowed(m)
+                       && ui_metal_test_last_atlas_reset_ns(m) == 0u;
+            if (!(r0 && r1 && r2 && lit > 0 && same && packed)) {
+                printf("shader_fixes glyph_bleed[%d] fail: r=%d%d%d lit=%u same=%d packed=%d\n",
+                    i, r0, r1, r2, lit, same, packed);
+                ok = false;
+            }
         }
     }
 
@@ -1731,6 +1781,30 @@ static bool verify_offscreen_image_invalidation(void) {
         ui_metal_read_pixels(m, px, sizeof(px)) == 0u &&
         ui_metal_dropped_frames(m) == 0;
 
+    // 7. Uploaded-image slot bounds: 257 and UI_MAX_IMAGES upload, draw, and release;
+    //    UI_MAX_IMAGES + 1 is rejected and ignored on release.
+    ok = ok && ui_metal_upload_image(m, 257u, red, sizeof(red), 4, 4) == 257u &&
+        ui_metal_upload_image(m, UI_MAX_IMAGES, green, sizeof(green), 4, 4) == UI_MAX_IMAGES &&
+        ui_metal_upload_image(m, UI_MAX_IMAGES + 1u, blue, sizeof(blue), 4, 4) == 0u;
+    tile.image = 257u;
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tile, 1, false, 0);
+    ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px) &&
+        px[ctr + 2] > 200 && px[ctr + 1] < 40 && px[ctr + 0] < 40;
+    tile.image = UI_MAX_IMAGES;
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tile, 1, false, 0);
+    ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px) &&
+        px[ctr + 1] > 200 && px[ctr + 2] < 40 && px[ctr + 0] < 40;
+    ui_metal_release_image(m, 257u);
+    ui_metal_release_image(m, UI_MAX_IMAGES);
+    ui_metal_release_image(m, UI_MAX_IMAGES + 1u);
+    tile.image = 257u;
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tile, 1, false, 0);
+    ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px) && px[ctr + 3] == 0;
+    tile.image = UI_MAX_IMAGES;
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tile, 1, false, 0);
+    ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px) && px[ctr + 3] == 0 &&
+        ui_metal_dropped_frames(m) == 0;
+
     ui_metal_set_post_pass(m, NULL, NULL);
     ui_metal_destroy(m);
     return ok;
@@ -1965,13 +2039,24 @@ static bool verify_fractional_scale_clip_seam(void) {
     }
     return ok;
 }
-static bool verify_glyph_atlas_clear(void) {
+static bool expect_direct_atlas_device(void) {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    return dev && dev.hasUnifiedMemory && [dev supportsFamily:MTLGPUFamilyApple1];
+}
+
+static bool verify_glyph_atlas_clear_mode(bool force_staged) {
     UiMetal *m = ui_metal_create(NULL, 64, 32, 1.0f, true);
     if (!m) return false;
+    if (force_staged) ui_metal_test_set_force_staged_atlas(m, true);
+    bool direct = ui_metal_test_uses_direct_atlas(m);
+    bool want_direct = force_staged ? false : expect_direct_atlas_device();
     uint32_t usage = 0u, storage = 0u;
     bool needs_clear = true;
     uint64_t nz = 1uLL;
-    bool ok = !ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz);
+    bool ok = (direct == want_direct) &&
+              ui_metal_test_atlas_size(m) == 0u &&
+              ui_metal_test_color_atlas_size(m) == 0u &&
+              !ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz);
 
     TextRun tr;
     memset(&tr, 0, sizeof(tr));
@@ -1979,19 +2064,27 @@ static bool verify_glyph_atlas_clear(void) {
     tr.size_milli = 13u * 64u;
     tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
 
-    // First text frame with no rasterized glyphs still clears the newly created private atlas.
+    // First text frame with no rasterized glyphs still clears the newly created atlas.
     tr.byte_len = 1u;
     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)" ", 1, NULL, 0, NULL, 0, false, 0) > 0;
-    const uint32_t want_usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+    const uint32_t want_usage = (uint32_t)(direct
+        ? MTLTextureUsageShaderRead
+        : (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
+    const uint32_t want_storage = (uint32_t)(direct ? MTLStorageModeShared : MTLStorageModePrivate);
     ok = ok && ui_metal_test_atlas_state(m, &usage, &storage, &needs_clear, &nz) &&
-         (usage & want_usage) == want_usage &&
-         storage == (uint32_t)MTLStorageModePrivate &&
+         (direct ? (usage == want_usage) : ((usage & want_usage) == want_usage)) &&
+         storage == want_storage &&
+         ui_metal_test_atlas_size(m) == 512u &&
+         ui_metal_test_color_atlas_size(m) == 0u &&
          !needs_clear && nz == 0uLL;
 
-    // Populate atlas texels, then trigger an atlas reset via backing-scale change.
-    tr.byte_len = 5u;
-    ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)"Hello", 5, NULL, 0, NULL, 0, false, 0) > 0;
-    ok = ok && ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz > 0uLL;
+    // Populate mono and color atlas texels, then trigger an atlas reset via backing-scale change.
+    tr.byte_len = 9u;
+    const uint8_t hello_em[] = "Hello\xF0\x9F\x98\x80";
+    ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, hello_em, 9, NULL, 0, NULL, 0, false, 0) > 0;
+    ok = ok && ui_metal_test_atlas_size(m) == 512u &&
+         ui_metal_test_color_atlas_size(m) == 256u &&
+         ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz > 0uLL;
 
     ui_metal_resize(m, 64, 32, 2.0f);
     ok = ok && ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0) > 0;
@@ -2002,6 +2095,12 @@ static bool verify_glyph_atlas_clear(void) {
     ok = ok && ui_metal_render(m, NULL, 0, &tr, 1, (const uint8_t *)"Hi", 2, NULL, 0, NULL, 0, false, 0) > 0;
     ok = ok && ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, &nz) && !needs_clear && nz > 0uLL &&
          ui_metal_dropped_frames(m) == 0uLL;
+    if (direct) {
+        ok = ok && ui_metal_test_atlas_blit_encoders(m) == 0uLL &&
+             ui_metal_test_atlas_stage_bytes(m) == 0uLL;
+    } else {
+        ok = ok && ui_metal_test_atlas_blit_encoders(m) >= 2uLL;
+    }
 
     ui_metal_destroy(m);
     return ok;
@@ -2016,6 +2115,346 @@ static bool verify_glyph_atlas_clear(void) {
     return self.allowDrawable ? [super nextDrawable] : nil;
 }
 @end
+
+static uint32_t count_lit_bgra_rect(const uint8_t *px, uint32_t stride_w,
+                                    uint32_t x0, uint32_t w, uint32_t h) {
+    uint32_t n = 0u;
+    for (uint32_t y = 0u; y < h; y++) {
+        const uint8_t *row = px + ((size_t)y * stride_w + x0) * 4u;
+        for (uint32_t x = 0u; x < w; x++) {
+            if (row[x * 4u] > 64u || row[x * 4u + 1u] > 64u || row[x * 4u + 2u] > 64u) n++;
+        }
+    }
+    return n;
+}
+
+// Exercises unified-memory direct icon atlas growth (256 -> 512 -> 1024 -> 2048, including saving
+// a rasterized icon out of icon_raster_buf), the 256-icon per-frame cap, zero blit encoders /
+// staging bytes, and dropped-frame invariants.
+static bool verify_direct_atlas_grow_and_drop(void) {
+    UiMetal *m = ui_metal_create(NULL, 128, 64, 2.0f, true);
+    if (!m) return false;
+    bool want_direct = expect_direct_atlas_device();
+    if (ui_metal_test_uses_direct_atlas(m) != want_direct) {
+        ui_metal_destroy(m);
+        return false;
+    }
+    if (!want_direct) {
+        ui_metal_destroy(m);
+        return true;
+    }
+    const uint8_t sym[] = "star.fill";
+    const uint32_t sym_len = (uint32_t)(sizeof(sym) - 1u);
+    IconRun batch[20];
+    bool ok = true;
+    // 128x128 icons (4 px gutter) grow 256 -> 512 -> 1024 in batch 0 (20 icons), stay at 1024
+    // in batch 1 (40 icons, all 7x7 = 49 fit via reclaimed strips), and grow to 2048 in batch 2.
+    // In batch 2, keep icon 40 (uploaded earlier in the growth frame) alone in the left half.
+    ok = ui_metal_test_icon_atlas_size(m) == 0u;
+    const uint32_t want_sz[3] = { 1024u, 1024u, 2048u };
+    for (uint32_t b = 0u; b < 3u && ok; b++) {
+        memset(batch, 0, sizeof(batch));
+        for (uint32_t i = 0u; i < 20u; i++) {
+            uint32_t idx = b * 20u + i;
+            float rx = (b == 2u && i > 0u) ? 64.0f : 0.0f;
+            batch[i].rect = (blood_f32x4){ rx, 0.0f, 64.0f, 64.0f };
+            batch[i].byte_len = sym_len;
+            batch[i].size_milli = (uint16_t)((12u + idx) * 64u);
+            batch[i].kind = UI_ICON_SYMBOL;
+            batch[i].rgba[0] = batch[i].rgba[1] = batch[i].rgba[2] = batch[i].rgba[3] = 255u;
+        }
+        ok = ui_metal_render_frame(m, NULL, 0, NULL, 0, batch, 20u, NULL, 0, sym, sym_len,
+                                   NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                                   UI_METAL_FRAME_OFFSCREEN) > 0u &&
+             ui_metal_test_icon_atlas_size(m) == want_sz[b];
+    }
+    const uint32_t pw = 256u, ph = 128u;
+    const size_t px_bytes = (size_t)pw * ph * 4u;
+    uint8_t *px = calloc(px_bytes, 1u);
+    ok = ok && px != NULL &&
+         ui_metal_test_icon_atlas_size(m) == 2048u &&
+         ui_metal_test_icon_uploads(m) == 60uLL &&
+         ui_metal_test_atlas_blit_encoders(m) == 0uLL &&
+         ui_metal_test_atlas_stage_bytes(m) == 0uLL &&
+         ui_metal_read_pixels(m, px, px_bytes) == px_bytes &&
+         count_lit_bgra_rect(px, pw, 0u, 128u, ph) > 50u;
+    // Verify pre-grow icon 0 (copied from 256) and grow-triggering icons 1, 9, and 49 (saved
+    // from icon_raster_buf) render from the grown 2048x2048 atlas with zero new uploads.
+    const uint32_t probe_idx[4] = { 0u, 1u, 9u, 49u };
+    for (int k = 0; k < 4 && ok; k++) {
+        IconRun one = { 0 };
+        one.rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 64.0f };
+        one.byte_len = sym_len;
+        one.size_milli = (uint16_t)((12u + probe_idx[k]) * 64u);
+        one.kind = UI_ICON_SYMBOL;
+        one.rgba[0] = one.rgba[1] = one.rgba[2] = one.rgba[3] = 255u;
+        ok = ui_metal_render_frame(m, NULL, 0, NULL, 0, &one, 1u, NULL, 0, sym, sym_len,
+                                   NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                                   UI_METAL_FRAME_OFFSCREEN) > 0u &&
+             ui_metal_read_pixels(m, px, px_bytes) == px_bytes &&
+             count_lit_bgra_rect(px, pw, 0u, 128u, ph) > 50u &&
+             ui_metal_test_icon_uploads(m) == 60uLL;
+    }
+    // Direct uploads still enforce the 256-icon per-frame cap on small icons under the byte cap.
+    IconRun small[257];
+    memset(small, 0, sizeof(small));
+    for (uint32_t i = 0u; i < 257u; i++) {
+        small[i].rect = (blood_f32x4){ 0.0f, 0.0f, 8.0f, 8.0f };
+        small[i].byte_len = sym_len;
+        small[i].size_milli = (uint16_t)(512u + i);
+        small[i].kind = UI_ICON_SYMBOL;
+        small[i].rgba[0] = small[i].rgba[1] = small[i].rgba[2] = small[i].rgba[3] = 255u;
+    }
+    ok = ok && ui_metal_render_frame(m, NULL, 0, NULL, 0, small, 257u, NULL, 0, sym, sym_len,
+                                     NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                                     UI_METAL_FRAME_OFFSCREEN) > 0u &&
+         ui_metal_test_icon_uploads(m) == 60uLL + 256uLL &&
+         ui_metal_render_frame(m, NULL, 0, NULL, 0, small, 257u, NULL, 0, sym, sym_len,
+                               NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                               UI_METAL_FRAME_OFFSCREEN) > 0u &&
+         ui_metal_test_icon_uploads(m) == 60uLL + 257uLL &&
+         ui_metal_test_atlas_blit_encoders(m) == 0uLL;
+    free(px);
+    ui_metal_destroy(m);
+
+    // Direct dropped frame keeps already-written glyphs without re-uploading, and a dropped frame
+    // that grows the icon atlas invalidates last_frame so stale 1024-scale UVs cannot replay.
+    SmokeNilDrawableLayer *layer = [SmokeNilDrawableLayer layer];
+    UiMetal *md = ui_metal_create((__bridge void *)layer, 64, 64, 2.0f, false);
+    if (!md) return false;
+    TextRun tr = { 0 };
+    tr.rect = (blood_f32x4){ 2.0f, 2.0f, 60.0f, 28.0f };
+    tr.size_milli = 14u * 64u;
+    tr.byte_len = 2u;
+    tr.rgba[0] = tr.rgba[1] = tr.rgba[2] = tr.rgba[3] = 255u;
+    ok = ok && ui_metal_render_frame(md, NULL, 0, NULL, 0, NULL, 0, &tr, 1u,
+                                     (const uint8_t *)"Hi", 2u, NULL, 0, NULL, 0, NULL, 0,
+                                     0.0f, 0u) == 0u;
+    uint64_t up_after_drop = ui_metal_test_glyph_uploads(md);
+    layer.allowDrawable = YES;
+    ok = ok && up_after_drop == 2uLL &&
+         ui_metal_render_frame(md, NULL, 0, NULL, 0, NULL, 0, &tr, 1u,
+                               (const uint8_t *)"Hi", 2u, NULL, 0, NULL, 0, NULL, 0,
+                               0.0f, 0u) > 0u &&
+         ui_metal_test_glyph_uploads(md) == up_after_drop &&
+         ui_metal_test_last_frame_valid(md);
+    for (uint32_t b = 0u; b < 3u && ok; b++) {
+        memset(batch, 0, sizeof(batch));
+        for (uint32_t i = 0u; i < 20u; i++) {
+            uint32_t idx = b * 20u + i;
+            batch[i].rect = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 64.0f };
+            batch[i].byte_len = sym_len;
+            batch[i].size_milli = (uint16_t)((12u + idx) * 64u);
+            batch[i].kind = UI_ICON_SYMBOL;
+            batch[i].rgba[0] = batch[i].rgba[1] = batch[i].rgba[2] = batch[i].rgba[3] = 255u;
+        }
+        if (b == 2u) layer.allowDrawable = NO;
+        uint64_t r = ui_metal_render_frame(md, NULL, 0, NULL, 0, batch, 20u, NULL, 0, sym, sym_len,
+                                           NULL, 0, NULL, 0, NULL, 0, 0.0f, 0u);
+        ok = (b == 2u) ? (r == 0u) : (r > 0u);
+    }
+    ok = ok && ui_metal_test_icon_atlas_size(md) == 2048u &&
+         !ui_metal_test_last_frame_valid(md) &&
+         ui_metal_test_immediate_wake_needed(md) &&
+         ui_metal_test_atlas_blit_encoders(md) == 0uLL &&
+         ui_metal_test_atlas_stage_bytes(md) == 0uLL;
+    ui_metal_destroy(md);
+    return ok;
+}
+
+static bool bgra_rect_equal(const uint8_t *a, const uint8_t *b, uint32_t stride_w,
+                            uint32_t x0, uint32_t w, uint32_t h) {
+    for (uint32_t y = 0u; y < h; y++) {
+        size_t off = ((size_t)y * stride_w + x0) * 4u;
+        if (memcmp(a + off, b + off, (size_t)w * 4u) != 0) return false;
+    }
+    return true;
+}
+
+// Covers single-frame multi-step growth for mono (512 -> 1024 -> 2048), color (256 -> 512 -> 1024),
+// and icon (256 -> 512 -> 1024) atlases, exact same-frame pre-grow UV rescaling, zero re-upload,
+// oversized dedicated glyphs leaving the initial atlas small, and dropped-frame invalidation.
+static bool verify_atlas_growth_mode(bool force_staged) {
+    UiMetal *m = ui_metal_create(NULL, 128, 128, 2.0f, true);
+    if (!m) return false;
+    if (force_staged) ui_metal_test_set_force_staged_atlas(m, true);
+    bool direct = ui_metal_test_uses_direct_atlas(m);
+    const uint32_t pw = 256u, ph = 256u;
+    const size_t px_bytes = (size_t)pw * ph * 4u;
+    uint8_t *ref_px = calloc(px_bytes, 1u);
+    uint8_t *got_px = calloc(px_bytes, 1u);
+    bool ok = ref_px && got_px;
+
+    // Frame 1: one mono glyph + one color emoji in the left half; verify initial sizes (512, 256).
+    const uint8_t text[] =
+        "MABCDEFGHJKLMNPQRSTUVWXYZ"
+        "\xF0\x9F\x98\x80\xF0\x9F\x98\x81\xF0\x9F\x98\x82\xF0\x9F\x98\x83"
+        "\xF0\x9F\x98\x84\xF0\x9F\x98\x85\xF0\x9F\x98\x86\xF0\x9F\x98\x87";
+    const uint32_t text_len = (uint32_t)(sizeof(text) - 1u);
+    const uint32_t em_off = 25u;
+    TextRun runs[2 + 12 + 6];
+    memset(runs, 0, sizeof(runs));
+    runs[0].rect = (blood_f32x4){ 2.0f, 2.0f, 60.0f, 60.0f };
+    runs[0].clip = (blood_f32x4){ 0.0f, 0.0f, 64.0f, 64.0f };
+    runs[0].byte_off = 0u; runs[0].byte_len = 1u; runs[0].size_milli = 40u * 64u;
+    runs[0].rgba[0] = runs[0].rgba[1] = runs[0].rgba[2] = runs[0].rgba[3] = 255u;
+    runs[1] = runs[0];
+    runs[1].rect = (blood_f32x4){ 2.0f, 66.0f, 60.0f, 60.0f };
+    runs[1].clip = (blood_f32x4){ 0.0f, 64.0f, 64.0f, 64.0f };
+    runs[1].byte_off = em_off; runs[1].byte_len = 4u; runs[1].size_milli = 32u * 64u;
+
+    // An oversized glyph (> 124 px) uses a dedicated texture and must not grow the 512 atlas.
+    TextRun big = runs[0];
+    big.size_milli = 160u * 64u;
+    ok = ok && ui_metal_render(m, NULL, 0, &big, 1, text, text_len,
+                               NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_test_large_glyph_count(m) == 1u &&
+         ui_metal_test_atlas_size(m) == 512u &&
+         ui_metal_test_color_atlas_size(m) == 0u;
+
+    ok = ok && ui_metal_render(m, NULL, 0, runs, 2, text, text_len,
+                               NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_test_atlas_size(m) == 512u &&
+         ui_metal_test_color_atlas_size(m) == 256u &&
+         ui_metal_read_pixels(m, ref_px, px_bytes) == px_bytes &&
+         count_lit_bgra_rect(ref_px, pw, 0u, 128u, 128u) > 50u &&
+         count_lit_bgra_rect(ref_px + (size_t)128u * pw * 4u, pw, 0u, 128u, 128u) > 50u;
+
+    // Frame 2: emit runs[0..1] first (left half), then force 512 -> 1024 -> 2048 (mono) and
+    // 256 -> 512 -> 1024 (color) in the same frame, clipped strictly to the right half.
+    for (uint32_t i = 0u; i < 12u; i++) {
+        TextRun *r = &runs[2u + i];
+        *r = runs[0];
+        r->rect = (blood_f32x4){ 64.0f, 0.0f, 2000.0f, 80.0f };
+        r->clip = (blood_f32x4){ 64.0f, 0.0f, 64.0f, 128.0f };
+        r->byte_off = 1u; r->byte_len = 24u;
+        r->size_milli = (uint16_t)((46u + i) * 64u);
+    }
+    for (uint32_t i = 0u; i < 6u; i++) {
+        TextRun *r = &runs[14u + i];
+        *r = runs[1];
+        r->rect = (blood_f32x4){ 64.0f, 64.0f, 2000.0f, 80.0f };
+        r->clip = (blood_f32x4){ 64.0f, 0.0f, 64.0f, 128.0f };
+        r->byte_off = em_off; r->byte_len = 32u;
+        r->size_milli = (uint16_t)((42u + i) * 64u);
+    }
+    ok = ok && ui_metal_render(m, NULL, 0, runs, 20, text, text_len,
+                               NULL, 0, NULL, 0, false, 0) > 0 &&
+         ui_metal_test_atlas_size(m) == 2048u &&
+         ui_metal_test_color_atlas_size(m) == 1024u &&
+         ui_metal_read_pixels(m, got_px, px_bytes) == px_bytes &&
+         bgra_rect_equal(ref_px, got_px, pw, 0u, 128u, ph);
+
+    // Frame 3: probe both early (placed inside the old 512/256 quadrant during Frame 2, catching
+    // a misordered prev-atlas copy) and late post-grow mono/color glyphs with zero new uploads.
+    uint64_t up_after = ui_metal_test_glyph_uploads(m);
+    const uint16_t mono_pt[2] = { 46u, 57u };
+    const uint16_t col_pt[2] = { 42u, 47u };
+    for (int k = 0; k < 2 && ok; k++) {
+        TextRun probe[2] = { runs[0], runs[1] };
+        probe[0].byte_off = 1u; probe[0].size_milli = (uint16_t)(mono_pt[k] * 64u);
+        probe[1].byte_off = em_off; probe[1].size_milli = (uint16_t)(col_pt[k] * 64u);
+        ok = ui_metal_render(m, NULL, 0, probe, 2, text, text_len,
+                             NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_test_glyph_uploads(m) == up_after &&
+             ui_metal_read_pixels(m, got_px, px_bytes) == px_bytes &&
+             count_lit_bgra_rect(got_px, pw, 0u, 128u, 128u) > 50u &&
+             count_lit_bgra_rect(got_px + (size_t)128u * pw * 4u, pw, 0u, 128u, 128u) > 50u;
+    }
+
+    // Icon atlas: 1 icon stays at 256, then 20 icons multi-grow 256 -> 512 -> 1024 in one frame
+    // while keeping icon 0 in the left half pixel-identical and cached.
+    const uint8_t sym[] = "star.fill";
+    const uint32_t sym_len = (uint32_t)(sizeof(sym) - 1u);
+    IconRun ics[20];
+    memset(ics, 0, sizeof(ics));
+    for (uint32_t i = 0u; i < 20u; i++) {
+        ics[i].rect = (blood_f32x4){ i == 0u ? 0.0f : 64.0f, 0.0f, 64.0f, 64.0f };
+        ics[i].byte_len = sym_len;
+        ics[i].size_milli = (uint16_t)((16u + i) * 64u);
+        ics[i].kind = UI_ICON_SYMBOL;
+        ics[i].rgba[0] = ics[i].rgba[1] = ics[i].rgba[2] = ics[i].rgba[3] = 255u;
+    }
+    ok = ok && ui_metal_render_frame(m, NULL, 0, NULL, 0, ics, 1u, NULL, 0, sym, sym_len,
+                                     NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                                     UI_METAL_FRAME_OFFSCREEN) > 0u &&
+         ui_metal_test_icon_atlas_size(m) == 256u &&
+         ui_metal_read_pixels(m, ref_px, px_bytes) == px_bytes &&
+         count_lit_bgra_rect(ref_px, pw, 0u, 128u, 128u) > 50u;
+    ok = ok && ui_metal_render_frame(m, NULL, 0, NULL, 0, ics, 20u, NULL, 0, sym, sym_len,
+                                     NULL, 0, NULL, 0, NULL, 0, 0.0f,
+                                     UI_METAL_FRAME_OFFSCREEN) > 0u &&
+         ui_metal_test_icon_atlas_size(m) == 1024u &&
+         ui_metal_test_icon_uploads(m) == 20uLL &&
+         ui_metal_read_pixels(m, got_px, px_bytes) == px_bytes &&
+         bgra_rect_equal(ref_px, got_px, pw, 0u, 128u, 128u);
+    if (direct) {
+        ok = ok && ui_metal_test_atlas_blit_encoders(m) == 0uLL &&
+             ui_metal_test_atlas_stage_bytes(m) == 0uLL;
+    } else {
+        ok = ok && ui_metal_test_atlas_blit_encoders(m) >= 2uLL;
+    }
+    if (!ok) {
+        fprintf(stderr, "atlas_growth failed (staged=%d): mono=%u color=%u icon=%u blits=%llu\n",
+                force_staged ? 1 : 0, ui_metal_test_atlas_size(m),
+                ui_metal_test_color_atlas_size(m), ui_metal_test_icon_atlas_size(m),
+                (unsigned long long)ui_metal_test_atlas_blit_encoders(m));
+    }
+    ui_metal_destroy(m);
+
+    // First-frame grow (staged: atlas_needs_clear already true, no stale prev copy) and
+    // dropped-frame glyph-atlas grow invalidating last_frame and arming an immediate wake.
+    SmokeNilDrawableLayer *layer = [SmokeNilDrawableLayer layer];
+    layer.allowDrawable = YES;
+    UiMetal *md = ui_metal_create((__bridge void *)layer, 128, 128, 2.0f, false);
+    if (md) {
+        if (force_staged) ui_metal_test_set_force_staged_atlas(md, true);
+        bool r0 = ui_metal_render_frame(md, NULL, 0, NULL, 0, NULL, 0, runs, 2u, text, text_len,
+                                        NULL, 0, NULL, 0, NULL, 0, 0.0f, 0u) > 0u;
+        layer.allowDrawable = NO;
+        bool r1 = ui_metal_render_frame(md, NULL, 0, NULL, 0, NULL, 0, runs, 20u, text, text_len,
+                                        NULL, 0, NULL, 0, NULL, 0, 0.0f, 0u) == 0u;
+        ok = ok && r0 && r1 &&
+             ui_metal_test_atlas_size(md) == 2048u &&
+             ui_metal_test_color_atlas_size(md) == 1024u &&
+             !ui_metal_test_last_frame_valid(md) &&
+             ui_metal_test_immediate_wake_needed(md);
+        layer.allowDrawable = YES;
+        ok = ok && ui_metal_render_frame(md, NULL, 0, NULL, 0, NULL, 0, runs, 2u, text, text_len,
+                                         NULL, 0, NULL, 0, NULL, 0, 0.0f, 0u) > 0u &&
+             ui_metal_test_last_frame_valid(md);
+        ui_metal_destroy(md);
+    } else {
+        ok = false;
+    }
+
+    UiMetal *mf = ui_metal_create(NULL, 128, 128, 2.0f, true);
+    if (mf) {
+        if (force_staged) ui_metal_test_set_force_staged_atlas(mf, true);
+        ok = ok && ui_metal_render(mf, NULL, 0, runs, 20, text, text_len,
+                                   NULL, 0, NULL, 0, false, 0) > 0 &&
+             ui_metal_test_atlas_size(mf) == 2048u &&
+             ui_metal_test_color_atlas_size(mf) == 1024u &&
+             ui_metal_read_pixels(mf, got_px, px_bytes) == px_bytes &&
+             count_lit_bgra_rect(got_px, pw, 0u, 128u, 128u) > 50u &&
+             count_lit_bgra_rect(got_px + (size_t)128u * pw * 4u, pw, 0u, 128u, 128u) > 50u;
+        ui_metal_destroy(mf);
+    } else {
+        ok = false;
+    }
+
+    free(ref_px);
+    free(got_px);
+    return ok;
+}
+
+static bool verify_glyph_atlas_clear(void) {
+    return verify_glyph_atlas_clear_mode(false) &&
+           verify_glyph_atlas_clear_mode(true) &&
+           verify_direct_atlas_grow_and_drop() &&
+           verify_atlas_growth_mode(false) &&
+           verify_atlas_growth_mode(true);
+}
 
 typedef struct {
     atomic_int count;
@@ -2318,15 +2757,19 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
             ui_metal_set_icon_ready_cb(mf, NULL, NULL);
             ui_metal_destroy(mf);
         }
-        // A text drop burst through SmokeNilDrawableLayer leaves glyph_blit_n > 0, so every
-        // dropped frame converts it to ATLAS_RESET_OTHER before nextDrawable returns nil.
-        // The pre-commit reset must neither cancel the armed wake nor advance the backoff;
-        // the later committing frame resets shift and cancels the wake once.
-        bool burst_drop_ok = false;
-        {
+        // A text drop burst through SmokeNilDrawableLayer must arm one retry wake on the first
+        // drop (via frame_direct_upload in direct mode, or glyph_blit_n -> ATLAS_RESET_OTHER in
+        // staged mode), neither cancel it nor advance backoff on repeat drops, and cancel it once
+        // on commit. Direct mode also keeps the uploaded glyphs cached without re-uploading.
+        bool burst_drop_ok = true;
+        for (int mode = 0; mode < 2; mode++) {
+            bool force_staged = (mode == 1);
             SmokeNilDrawableLayer *burst_layer = [SmokeNilDrawableLayer layer];
             UiMetal *mb = ui_metal_create((__bridge void *)burst_layer, 128, 64, 1.0f, false);
+            if (!mb) { burst_drop_ok = false; break; }
             if (mb) {
+                if (force_staged) ui_metal_test_set_force_staged_atlas(mb, true);
+                bool direct = ui_metal_test_uses_direct_atlas(mb);
                 GlyphBudgetWakeProbe bprobe;
                 atomic_init(&bprobe.count, 0);
                 bprobe.sem = nil;
@@ -2367,11 +2810,16 @@ static bool verify_glyph_budget_and_atlas_wake(void) {
                                  ui_metal_test_atlas_wake_gen(mb) == gb_first + 1u &&
                                  ui_metal_test_drop_retry_shift(mb) == 0u &&
                                  atomic_load_explicit(&bprobe.count, memory_order_acquire) == 0;
-                burst_drop_ok = first_ok && burst_drops_ok && commit_ok;
-                if (!burst_drop_ok) {
-                    fprintf(stderr, "glyph_budget failed: burst drop first=%d/%d drops=%d commit=%d armed=%d shift=%u gen=%llu/%llu count=%d\n",
-                            first_drop ? 1 : 0, first_ok ? 1 : 0, burst_drops_ok ? 1 : 0,
-                            commit_ok ? 1 : 0, ui_metal_test_atlas_wake_armed(mb) ? 1 : 0,
+                bool cache_ok = !direct || (ui_metal_test_glyph_uploads(mb) == 2uLL &&
+                                            ui_metal_test_atlas_blit_encoders(mb) == 0uLL);
+                bool mode_ok = first_ok && burst_drops_ok && commit_ok && cache_ok;
+                burst_drop_ok = burst_drop_ok && mode_ok;
+                if (!mode_ok) {
+                    fprintf(stderr, "glyph_budget failed: burst drop mode=%d first=%d/%d drops=%d "
+                            "commit=%d cache=%d armed=%d shift=%u gen=%llu/%llu count=%d\n",
+                            mode, first_drop ? 1 : 0, first_ok ? 1 : 0, burst_drops_ok ? 1 : 0,
+                            commit_ok ? 1 : 0, cache_ok ? 1 : 0,
+                            ui_metal_test_atlas_wake_armed(mb) ? 1 : 0,
                             (unsigned)ui_metal_test_drop_retry_shift(mb),
                             (unsigned long long)ui_metal_test_atlas_wake_gen(mb),
                             (unsigned long long)(gb_first + 1u),
@@ -2815,6 +3263,398 @@ static bool glyph_frame(UiMetal *m, const TextRun *runs, uint32_t n, const uint8
     return ui_metal_save_png(m, png) && load_png(png, p);
 }
 
+static size_t count_alpha_lit(const uint8_t *bgra, uint32_t stride_px,
+                              uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+    size_t n = 0u;
+    for (uint32_t y = y0; y < y0 + h; y++) {
+        const uint8_t *row = bgra + ((size_t)y * stride_px + x0) * 4u;
+        for (uint32_t x = 0u; x < w; x++) {
+            if (row[x * 4u + 3u] > 40u) n++;
+        }
+    }
+    return n;
+}
+
+typedef struct {
+    uint64_t ovf, drop;
+    uint32_t frames;
+    size_t   min_ink;
+    double   ms;
+    bool     cooldown_ok;
+} RapidAtlasStats;
+
+static bool verify_offscreen_atlas_rapid(bool force_staged, const uint8_t *chars,
+                                         RapidAtlasStats *st) {
+    const uint32_t nchars = 10u, nbins = 4u, per_frame = nchars * nbins;
+    const uint32_t w = 360u, h = 160u;
+    const size_t px_bytes = (size_t)w * h * 4u;
+    uint8_t *px = calloc(px_bytes, 1u);
+    UiMetal *m = ui_metal_create(NULL, w, h, 1.0f, true);
+    if (!px || !m) {
+        free(px);
+        ui_metal_destroy(m);
+        return false;
+    }
+#ifdef UI_METAL_TEST
+    if (force_staged) ui_metal_test_set_force_staged_atlas(m, true);
+    bool rapid_ok = !force_staged || !ui_metal_test_uses_direct_atlas(m);
+#else
+    (void)force_staged;
+    bool rapid_ok = true;
+#endif
+    TextRun runs[40];
+    uint64_t prev_ovf = 0uLL;
+    uint32_t frames_run = 0u;
+    size_t min_probe_ink = SIZE_MAX;
+    double t0 = CACurrentMediaTime();
+    for (uint32_t f = 0u; f < 80u && prev_ovf < 2uLL; f++) {
+        uint16_t sm = (uint16_t)(92u * 64u + f * 16u);
+        for (uint32_t c = 0u; c < nchars; c++) {
+            for (uint32_t b = 0u; b < nbins; b++) {
+                uint32_t ix = c * nbins + b;
+                bool is_probe = (ix == per_frame - 1u);
+                float x = (is_probe ? 200.0f : 4.0f) + 0.25f * (float)b;
+                float rw = is_probe ? 150.0f : 180.0f;
+                TextRun tr = run(x, 0.0f, rw, (float)h, c, 1u, 92u, 0u);
+                tr.size_milli = sm;
+                runs[ix] = tr;
+            }
+        }
+        uint64_t r = ui_metal_render(m, NULL, 0, runs, per_frame, chars, nchars,
+                                     NULL, 0, NULL, 0, false, 0);
+        frames_run++;
+        if (r == 0uLL && ui_metal_dropped_frames(m) > 0uLL) {
+            rapid_ok = false;
+            break;
+        }
+        uint64_t ovf = ui_metal_atlas_overflows(m);
+        if (ovf > prev_ovf) {
+            prev_ovf = ovf;
+            memset(px, 0, px_bytes);
+            if (ui_metal_read_pixels(m, px, (uint64_t)px_bytes) != (uint64_t)px_bytes) {
+                rapid_ok = false;
+                break;
+            }
+            // A 16x24 fallback box has < 384 lit px; a real 92..112 pt 'M' has > 1000 lit px.
+            size_t ink = count_alpha_lit(px, w, 200u, 0u, 160u, h);
+            if (ink < min_probe_ink) min_probe_ink = ink;
+            if (ink <= 1000u) rapid_ok = false;
+        }
+    }
+    double elapsed_ms = (CACurrentMediaTime() - t0) * 1000.0;
+    if (min_probe_ink == SIZE_MAX) min_probe_ink = 0u;
+    uint64_t rapid_ovf = ui_metal_atlas_overflows(m);
+    uint64_t rapid_drop = ui_metal_dropped_glyphs(m);
+    rapid_ok = rapid_ok && rapid_ovf >= 2uLL && rapid_drop == 0uLL &&
+               ui_metal_dropped_frames(m) == 0uLL;
+    bool cooldown_ok = true;
+#ifdef UI_METAL_TEST
+    bool needs_clear = true;
+    rapid_ok = rapid_ok && ui_metal_test_atlas_size(m) == 2048u &&
+               !ui_metal_test_atlas_overflowed(m) &&
+               ui_metal_test_cached_fallback_count(m) == 0u &&
+               ui_metal_test_atlas_state(m, NULL, NULL, &needs_clear, NULL) && !needs_clear &&
+               (!force_staged || ui_metal_test_atlas_blit_encoders(m) > 0uLL);
+    // Frame-start overflow reset also bypasses the 1s cooldown when offscreen (1 ms later).
+    uint64_t rs0 = ui_metal_test_last_atlas_reset_ns(m);
+    uint64_t fake_t1 = rs0 + 1000000uLL;
+    ui_metal_test_set_now_ns(m, fake_t1);
+    ui_metal_test_mark_atlas_overflow(m);
+    (void)ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, false, 0);
+    uint64_t rs1 = ui_metal_test_last_atlas_reset_ns(m);
+    ui_metal_test_set_now_ns(m, 0uLL);
+    cooldown_ok = rs0 != 0uLL && rs1 == fake_t1 && !ui_metal_test_atlas_overflowed(m);
+    if (force_staged) ui_metal_test_set_force_staged_atlas(m, false);
+#endif
+    if (st) {
+        *st = (RapidAtlasStats){
+            rapid_ovf, rapid_drop, frames_run, min_probe_ink, elapsed_ms, cooldown_ok,
+        };
+    }
+    free(px);
+    ui_metal_destroy(m);
+    return rapid_ok && cooldown_ok;
+}
+
+#ifdef UI_METAL_TEST
+static bool fill_large_glyph_pool(UiMetal *m, const uint8_t *chars, uint32_t nchars) {
+    TextRun fill[128];
+    for (uint32_t i = 0u; i < 128u; i++) {
+        fill[i] = run(4.0f, 0.0f, 240.0f, 240.0f, 1u, 1u, 200u, 0u);
+        fill[i].size_milli = (uint16_t)(200u * 64u + i * 16u);
+    }
+    (void)ui_metal_render(m, NULL, 0, fill, 128u, chars, nchars, NULL, 0, NULL, 0, false, 0);
+    return ui_metal_dropped_frames(m) == 0uLL && ui_metal_test_large_glyph_count(m) == 128u &&
+           !ui_metal_test_atlas_overflowed(m) && ui_metal_dropped_glyphs(m) == 0uLL;
+}
+
+static bool verify_atlas_retry_timeout(const uint8_t *chars, uint32_t nchars) {
+    UiMetal *m = ui_metal_create(NULL, 200u, 240u, 1.0f, true);
+    if (!m) return false;
+    bool ok = fill_large_glyph_pool(m, chars, nchars);
+    TextRun extra = run(4.0f, 0.0f, 240.0f, 240.0f, 0u, 1u, 200u, 0u);
+    ui_metal_test_set_frame_wait_ns(m, 1000000uLL);
+    bool held = ui_metal_test_take_inflight(m);
+    if (ok && held) {
+        (void)ui_metal_render(m, NULL, 0, &extra, 1u, chars, nchars, NULL, 0, NULL, 0, false, 0);
+        ok = ui_metal_dropped_frames(m) == 0uLL &&
+             ui_metal_test_last_atlas_reset_ns(m) == 0uLL &&
+             ui_metal_test_large_glyph_count(m) == 128u &&
+             ui_metal_test_atlas_overflowed(m) &&
+             ui_metal_atlas_overflows(m) == 1uLL &&
+             ui_metal_dropped_glyphs(m) == 1uLL;
+    } else {
+        ok = false;
+    }
+    if (held) ui_metal_test_release_inflight(m);
+    ui_metal_test_set_frame_wait_ns(m, 0uLL);
+    if (ok) {
+        (void)ui_metal_render(m, NULL, 0, &extra, 1u, chars, nchars, NULL, 0, NULL, 0, false, 0);
+        ok = ui_metal_dropped_frames(m) == 0uLL &&
+             ui_metal_test_last_atlas_reset_ns(m) != 0uLL &&
+             !ui_metal_test_atlas_overflowed(m) &&
+             ui_metal_test_large_glyph_count(m) == 1u &&
+             ui_metal_dropped_glyphs(m) == 1uLL;
+    }
+    ui_metal_destroy(m);
+    return ok;
+}
+
+static bool verify_atlas_retry_clips(const uint8_t *chars, uint32_t nchars) {
+    // 1. Clipped-run retry: probe's 16x24 fallback fits inside clip on pass 1 (elided) while the
+    //    real 200pt 'W' overflows it on pass 2, shifting every later clip slot by +1 so stale
+    //    pass-1 clip_dedup entries would fail to match and inflate retry_clips vs clean_clips.
+    const uint32_t w = 200u, h = 240u, nuniq = 1024u, nruns = 1u + 2u * nuniq;
+    const size_t px_bytes = (size_t)w * h * 4u;
+    uint8_t *px = calloc(px_bytes, 1u);
+    TextRun *runs = calloc(nruns, sizeof(TextRun));
+    UiMetal *m = ui_metal_create(NULL, w, h, 1.0f, true);
+    bool dedup_ok = px && runs && m && fill_large_glyph_pool(m, chars, nchars);
+    if (dedup_ok) {
+        runs[0] = run(14.0f, 0.0f, 240.0f, 240.0f, 0u, 1u, 200u, 0u);
+        runs[0].clip = (blood_f32x4){ 10.0f, 0.0f, 40.0f, 240.0f };
+        for (uint32_t i = 0u; i < nuniq; i++) {
+            TextRun tr = run(64.0f + (float)(i % 64u), (float)(i / 64u) * 2.0f,
+                             4.0f, 24.0f, 0u, 1u, 14u, 0u);
+            runs[1u + i] = tr;
+            runs[1u + nuniq + i] = tr;
+        }
+        ClipRect fb_clip = { { 0.0f, 0.0f, (float)w, (float)h }, { 0.0f, 0.0f, 0.0f, 0.0f } };
+        (void)ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, runs, nruns, chars, nchars,
+                                    NULL, 0, NULL, 0, &fb_clip, 1u, 0.0f, UI_METAL_FRAME_OFFSCREEN);
+        uint32_t retry_clips = ui_metal_test_last_clip_count(m);
+        bool rd = ui_metal_read_pixels(m, px, (uint64_t)px_bytes) == (uint64_t)px_bytes;
+        size_t inside = rd ? count_alpha_lit(px, w, 14u, 0u, 36u, h) : 0u;
+        size_t spill = rd ? count_alpha_lit(px, w, 52u, 0u, 10u, h) : 1u;
+        uint64_t ovf = ui_metal_atlas_overflows(m);
+        uint64_t drop = ui_metal_dropped_glyphs(m);
+        (void)ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, runs, nruns, chars, nchars,
+                                    NULL, 0, NULL, 0, &fb_clip, 1u, 0.0f, UI_METAL_FRAME_OFFSCREEN);
+        uint32_t clean_clips = ui_metal_test_last_clip_count(m);
+        dedup_ok = rd && inside > 200u && spill == 0u &&
+                   ui_metal_dropped_frames(m) == 0uLL && ovf == 1uLL && drop == 0uLL &&
+                   retry_clips == clean_clips && retry_clips >= 2u + nuniq &&
+                   retry_clips < 2u + 2u * nuniq;
+    }
+    free(px);
+    free(runs);
+    ui_metal_destroy(m);
+
+    // 2. MAX_CLIPS exhaustion rolls back frame_dropped_glyphs for the discarded run only.
+    ClipRect *full = calloc(UI_CLIP_CAP, sizeof(ClipRect));
+    UiMetal *mc = ui_metal_create(NULL, 128u, 128u, 1.0f, true);
+    bool cap_ok = full && mc;
+    if (cap_ok) {
+        ui_metal_test_set_fail_large_glyph_alloc(mc, true);
+        TextRun clipped = run(10.0f, 10.0f, 10.0f, 240.0f, 0u, 1u, 200u, 0u);
+        TextRun fitting = run(10.0f, 10.0f, 240.0f, 240.0f, 0u, 1u, 200u, 0u);
+        (void)ui_metal_render_frame(mc, NULL, 0, NULL, 0, NULL, 0, &clipped, 1u, chars, nchars,
+                                    NULL, 0, NULL, 0, full, UI_CLIP_CAP, 0.0f,
+                                    UI_METAL_FRAME_OFFSCREEN);
+        cap_ok = ui_metal_dropped_frames(mc) == 0uLL &&
+                 ui_metal_test_last_clip_count(mc) == UI_CLIP_CAP &&
+                 ui_metal_test_last_emitted_glyphs(mc) == 0u &&
+                 ui_metal_test_large_glyph_alloc_attempts(mc) == 1u &&
+                 ui_metal_dropped_glyphs(mc) == 0uLL;
+        TextRun pair[2] = { fitting, clipped };
+        (void)ui_metal_render_frame(mc, NULL, 0, NULL, 0, NULL, 0, pair, 2u, chars, nchars,
+                                    NULL, 0, NULL, 0, full, UI_CLIP_CAP, 0.0f,
+                                    UI_METAL_FRAME_OFFSCREEN);
+        cap_ok = cap_ok && ui_metal_dropped_frames(mc) == 0uLL &&
+                 ui_metal_test_last_emitted_glyphs(mc) == 1u &&
+                 ui_metal_dropped_glyphs(mc) == 1uLL;
+        ui_metal_test_set_fail_large_glyph_alloc(mc, false);
+    }
+    free(full);
+    ui_metal_destroy(mc);
+    return dedup_ok && cap_ok;
+}
+
+static bool verify_skipped_overlay_dropped_glyphs(const uint8_t *chars, uint32_t nchars) {
+    CAMetalLayer *base = [CAMetalLayer layer];
+    SmokeNilDrawableLayer *ov = [SmokeNilDrawableLayer layer];
+    ov.allowDrawable = NO;
+    UiMetal *m = ui_metal_create((__bridge void *)base, 64u, 64u, 1.0f, false);
+    if (!m) return false;
+    ui_metal_set_overlay_layer(m, (__bridge void *)ov);
+    ui_metal_test_set_fail_large_glyph_alloc(m, true);
+    TextRun base_r = run(4.0f, 0.0f, 240.0f, 240.0f, 0u, 1u, 200u, 0u);
+    TextRun ov_r = run(4.0f, 0.0f, 240.0f, 240.0f, 1u, 1u, 200u, 0u);
+    ov_r.align = 0x80u;
+    TextRun trio[3] = { base_r, ov_r, ov_r };
+    const uint32_t flags = UI_METAL_FRAME_NO_GLYPH_BUDGET;
+
+    (void)ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, &trio[1], 2u, chars, nchars,
+                                NULL, 0, NULL, 0, NULL, 0, 0.0f, flags);
+    bool ov_only_ok = ui_metal_dropped_frames(m) == 0uLL &&
+                      ui_metal_test_last_emitted_glyphs(m) == 2u &&
+                      ui_metal_dropped_glyphs(m) == 0uLL;
+
+    (void)ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, trio, 3u, chars, nchars,
+                                NULL, 0, NULL, 0, NULL, 0, 0.0f, flags);
+    bool mixed_nil_ok = ui_metal_dropped_frames(m) == 0uLL &&
+                        ui_metal_test_last_emitted_glyphs(m) == 3u &&
+                        ui_metal_dropped_glyphs(m) == 1uLL;
+
+    ov.allowDrawable = YES;
+    (void)ui_metal_render_frame(m, NULL, 0, NULL, 0, NULL, 0, trio, 3u, chars, nchars,
+                                NULL, 0, NULL, 0, NULL, 0, 0.0f, flags);
+    bool mixed_live_ok = ui_metal_dropped_frames(m) == 0uLL &&
+                         (ui_metal_test_overlay_state(m) & 4u) != 0u &&
+                         ui_metal_test_last_emitted_glyphs(m) == 3u &&
+                         ui_metal_dropped_glyphs(m) == 4uLL;
+
+    ui_metal_test_set_fail_large_glyph_alloc(m, false);
+    ui_metal_set_overlay_layer(m, NULL);
+    ui_metal_destroy(m);
+    return ov_only_ok && mixed_nil_ok && mixed_live_ok;
+}
+#endif
+
+// Rapid offscreen frames that fill the 2048x2048 mono atlas must bypass the 1s reset cooldown and
+// recover the overflow frame itself via the one-shot reset-and-retry, while a single frame larger
+// than an empty atlas terminates without retrying and counts its committed fallback boxes.
+static bool verify_offscreen_atlas_reset(void) {
+    bool null_ok = ui_metal_atlas_overflows(NULL) == 0uLL &&
+                   ui_metal_dropped_glyphs(NULL) == 0uLL;
+
+    static const uint8_t chars[] = "WQOHNGDBRM";
+    const uint32_t nchars = 10u, nbins = 4u, per_frame = nchars * nbins, h = 160u;
+    RapidAtlasStats rs = { 0 };
+    bool rapid_ok = verify_offscreen_atlas_rapid(false, chars, &rs);
+    bool staged_ok = true, timeout_ok = true, clips_ok = true, ov_skip_ok = true;
+#ifdef UI_METAL_TEST
+    staged_ok = verify_offscreen_atlas_rapid(true, chars, NULL);
+    timeout_ok = verify_atlas_retry_timeout(chars, nchars);
+    clips_ok = verify_atlas_retry_clips(chars, nchars);
+    ov_skip_ok = verify_skipped_overlay_dropped_glyphs(chars, nchars);
+#endif
+
+    // Single frame exceeding an empty 2048x2048 mono atlas plus the 128-slot spill pool.
+    const uint32_t nsizes = 32u;
+    const uint32_t total = nsizes * per_frame;
+    TextRun *big = calloc(total, sizeof(TextRun));
+    UiMetal *ms = ui_metal_create(NULL, 200u, h, 1.0f, true);
+    if (!big || !ms) {
+        free(big);
+        ui_metal_destroy(ms);
+        return false;
+    }
+    for (uint32_t s = 0u; s < nsizes; s++) {
+        uint16_t sm = (uint16_t)(96u * 64u + s * 32u);
+        for (uint32_t c = 0u; c < nchars; c++) {
+            for (uint32_t b = 0u; b < nbins; b++) {
+                TextRun tr = run(4.0f + 0.25f * (float)b, 0.0f, 180.0f, (float)h,
+                                 c, 1u, 96u, 0u);
+                tr.size_milli = sm;
+                big[s * per_frame + c * nbins + b] = tr;
+            }
+        }
+    }
+    (void)ui_metal_render(ms, NULL, 0, big, total, chars, nchars, NULL, 0, NULL, 0, false, 0);
+    uint64_t single_ovf = ui_metal_atlas_overflows(ms);
+    uint64_t single_drop = ui_metal_dropped_glyphs(ms);
+    bool single_ok = ui_metal_dropped_frames(ms) == 0uLL &&
+                     single_ovf == 1uLL && single_drop > 0uLL;
+#ifdef UI_METAL_TEST
+    single_ok = single_ok && ui_metal_test_atlas_size(ms) == 2048u &&
+                ui_metal_test_last_atlas_reset_ns(ms) == 0uLL &&
+                ui_metal_test_cached_fallback_count(ms) == 0u;
+#endif
+    free(big);
+    ui_metal_destroy(ms);
+
+    bool spill_ok = true;
+    uint32_t spilled = 0u;
+    size_t spill_ink = 0u;
+#ifdef UI_METAL_TEST
+    // Fill the mono atlas until a batch of small glyphs spills into dedicated slots without
+    // overflowing, then reuse that entire batch (keeping every spilled slot live) ahead of 128
+    // genuinely large glyphs so only spill provenance triggers the one-shot reset-and-retry.
+    const uint32_t mw = 600u, mh = 300u;
+    const size_t mpx_bytes = (size_t)mw * mh * 4u;
+    uint8_t *mpx = calloc(mpx_bytes, 1u);
+    UiMetal *mm = ui_metal_create(NULL, mw, mh, 1.0f, true);
+    spill_ok = mpx != NULL && mm != NULL;
+    TextRun mixed[40 + 128];
+    for (uint32_t f = 0u; spill_ok && f < 80u && spilled == 0u; f++) {
+        uint16_t sm = (uint16_t)(88u * 64u + f * 8u);
+        for (uint32_t c = 0u; c < nchars; c++) {
+            for (uint32_t b = 0u; b < nbins; b++) {
+                TextRun tr = run(4.0f + 0.25f * (float)b, 0.0f, 280.0f, (float)mh,
+                                 c, 1u, 88u, 0u);
+                tr.size_milli = sm;
+                mixed[c * nbins + b] = tr;
+            }
+        }
+        (void)ui_metal_render(mm, NULL, 0, mixed, per_frame, chars, nchars,
+                              NULL, 0, NULL, 0, false, 0);
+        spilled = ui_metal_test_large_glyph_count(mm);
+    }
+    spill_ok = spill_ok && spilled > 0u && spilled <= per_frame &&
+               ui_metal_test_atlas_size(mm) == 2048u &&
+               ui_metal_atlas_overflows(mm) == 0uLL &&
+               !ui_metal_test_atlas_overflowed(mm);
+    if (spill_ok) {
+        for (uint32_t i = 0u; i < 128u; i++) {
+            float x = (i == 127u) ? 320.0f : 4.0f;
+            float rw = (i == 127u) ? 270.0f : 280.0f;
+            TextRun tr = run(x, 0.0f, rw, (float)mh, 1u, 1u, 200u, 0u);
+            tr.size_milli = (uint16_t)(200u * 64u + i * 16u);
+            mixed[per_frame + i] = tr;
+        }
+        (void)ui_metal_render(mm, NULL, 0, mixed, per_frame + 128u, chars, nchars,
+                              NULL, 0, NULL, 0, false, 0);
+        bool rd = ui_metal_read_pixels(mm, mpx, (uint64_t)mpx_bytes) == (uint64_t)mpx_bytes;
+        spill_ink = rd ? count_alpha_lit(mpx, mw, 320u, 0u, 280u, mh) : 0u;
+        spill_ok = rd && spill_ink > 1000u &&
+                   ui_metal_dropped_frames(mm) == 0uLL &&
+                   ui_metal_atlas_overflows(mm) == 1uLL &&
+                   ui_metal_dropped_glyphs(mm) == 0uLL &&
+                   ui_metal_test_large_glyph_count(mm) == 128u &&
+                   ui_metal_test_cached_fallback_count(mm) == 0u &&
+                   !ui_metal_test_atlas_overflowed(mm);
+    }
+    free(mpx);
+    ui_metal_destroy(mm);
+#endif
+
+    bool ok = null_ok && rapid_ok && staged_ok && timeout_ok && clips_ok && ov_skip_ok &&
+              single_ok && spill_ok;
+    printf("large_glyphs: offscreen_atlas=%s null=%s rapid_ovf=%llu rapid_drop=%llu "
+           "frames=%u min_ink=%zu ms=%.1f cooldown=%s single_ovf=%llu single_drop=%llu "
+           "spill_recover=%s spilled=%u spill_ink=%zu staged=%s timeout=%s clips=%s "
+           "ov_skip=%s\n",
+           ok ? "ok" : "FAILED", null_ok ? "ok" : "FAILED",
+           (unsigned long long)rs.ovf, (unsigned long long)rs.drop,
+           rs.frames, rs.min_ink, rs.ms, rs.cooldown_ok ? "ok" : "FAILED",
+           (unsigned long long)single_ovf, (unsigned long long)single_drop,
+           spill_ok ? "ok" : "FAILED", spilled, spill_ink,
+           staged_ok ? "ok" : "FAILED", timeout_ok ? "ok" : "FAILED",
+           clips_ok ? "ok" : "FAILED", ov_skip_ok ? "ok" : "FAILED");
+    return ok;
+}
+
 // Each letter owns a cell: total ink alone would miss holes in a title. A tiny fallback box
 // cannot satisfy these thresholds. Small-text pixels must also survive the first big upload.
 static bool verify_large_glyphs(const char *png) {
@@ -2866,15 +3706,22 @@ static bool verify_large_glyphs(const char *png) {
         ui_metal_destroy(m);
     }
 
-    // More distinct large glyphs than fit, all requested in one frame. The tail must draw a
-    // visible box and repeating this overfull frame must neither rebuild nor upload again.
-    UiMetal *m = ui_metal_create(NULL, 400, 500, 2, true);
+    // More distinct large glyphs than fit, all requested in one frame. The 140th sits in its own
+    // half so its visible fallback box can be measured, and repeating this overfull frame must
+    // neither rebuild nor upload again.
+    UiMetal *m = ui_metal_create(NULL, 800, 500, 2, true);
     if (!m) return false;
     TextRun pressure[140];
-    for (uint32_t i = 0; i < 140; i++) pressure[i] = run(0, 0, 400, 500, 0, 1, (uint16_t)(200 + i), 0);
-    Png first = {0}, again = {0}, box = {0};
+    for (uint32_t i = 0; i < 140; i++) {
+        float x = (i == 139u) ? 400.0f : 0.0f;
+        pressure[i] = run(x, 0, 400, 500, 0, 1, (uint16_t)(200 + i), 0);
+    }
+    Png first = {0}, again = {0};
     const uint8_t q[] = "Q";
     bool stable = glyph_frame(m, pressure, 140, q, 1, png, &first);
+    size_t pixels = stable ? lit(&first, 400, 0, 400, 500) : 0;
+    bool fallback = stable && pixels > 40 && pixels < 384 &&
+                    ui_metal_dropped_glyphs(m) == 12uLL;
 #ifdef UI_METAL_TEST
     uint64_t uploads = ui_metal_test_glyph_uploads(m);
     stable = stable && ui_metal_test_large_glyph_count(m) == 128 &&
@@ -2885,26 +3732,24 @@ static bool verify_large_glyphs(const char *png) {
         free(again.px); again = (Png){0};
         bool rendered = glyph_frame(m, pressure, 140, q, 1, png, &again);
         stable = stable && rendered && first.w == again.w && first.h == again.h &&
-                 memcmp(first.px, again.px, first.w * first.h * 4) == 0;
+                 memcmp(first.px, again.px, first.w * first.h * 4) == 0 &&
+                 ui_metal_dropped_glyphs(m) == 12uLL * (uint64_t)(frame + 2u);
 #ifdef UI_METAL_TEST
         stable = stable && uploads == ui_metal_test_glyph_uploads(m) &&
                  ui_metal_test_cached_fallback_count(m) == 0u &&
                  !ui_metal_test_atlas_overflowed(m);
 #endif
     }
-    bool fallback = glyph_frame(m, &pressure[139], 1, q, 1, png, &box);
-    size_t pixels = fallback ? lit(&box, 0, 0, 400, 500) : 0;
-    fallback = fallback && pixels > 40 && pixels < 384;
-#ifdef UI_METAL_TEST
     // Drawing only the previously missing 140th glyph finds all 128 earlier slots stale and
-    // schedules a reset without caching GLYPH_FALLBACK under its key.
-    fallback = fallback && ui_metal_test_cached_fallback_count(m) == 0u &&
-               ui_metal_test_atlas_overflowed(m);
-#endif
+    // recovers in place on the same offscreen frame via the one-shot reset-and-retry.
+    uint64_t dropped_before = ui_metal_dropped_glyphs(m);
+    uint64_t ovf_before = ui_metal_atlas_overflows(m);
     Png recovered = {0};
     bool did_recover = glyph_frame(m, &pressure[139], 1, q, 1, png, &recovered);
-    size_t rec_pixels = did_recover ? lit(&recovered, 0, 0, 400, 500) : 0;
-    did_recover = did_recover && rec_pixels >= 339u * 4u;
+    size_t rec_pixels = did_recover ? lit(&recovered, 400, 0, 400, 500) : 0;
+    did_recover = did_recover && rec_pixels >= 339u * 4u &&
+                  ui_metal_dropped_glyphs(m) == dropped_before &&
+                  ui_metal_atlas_overflows(m) == ovf_before + 1uLL;
 #ifdef UI_METAL_TEST
     did_recover = did_recover && ui_metal_test_large_glyph_count(m) == 1u &&
                   ui_metal_test_cached_fallback_count(m) == 0u &&
@@ -2914,11 +3759,11 @@ static bool verify_large_glyphs(const char *png) {
            stable ? "ok" : "FAILED", fallback ? "ok" : "FAILED", pixels,
            did_recover ? "ok" : "FAILED", rec_pixels);
     ok = ok && stable && fallback && did_recover;
-    free(first.px); free(again.px); free(box.px); free(recovered.px);
+    free(first.px); free(again.px); free(recovered.px);
     ui_metal_destroy(m);
 
     // Sweeping 6 large glyphs across 22 sizes (120..141 pt, 132 > 128) fills the dedicated pool on
-    // the final frame, leaves zero cached GLYPH_FALLBACK entries, and recovers on the next redraw.
+    // the final frame and recovers in place via the one-shot offscreen reset-and-retry.
     m = ui_metal_create(NULL, 6 * 200, 260, 2, true);
     if (!m) return false;
     const uint8_t abc[] = "ABCDEF";
@@ -2932,13 +3777,8 @@ static bool verify_large_glyphs(const char *png) {
         free(sweep_img.px); sweep_img = (Png){0};
         sweep_ok = glyph_frame(m, sweep_runs, 6, abc, 6, png, &sweep_img) && sweep_ok;
     }
-#ifdef UI_METAL_TEST
-    sweep_ok = sweep_ok && ui_metal_test_large_glyph_count(m) == 128u &&
-               ui_metal_test_cached_fallback_count(m) == 0u &&
-               ui_metal_test_atlas_overflowed(m);
-#endif
-    free(sweep_img.px); sweep_img = (Png){0};
-    sweep_ok = glyph_frame(m, sweep_runs, 6, abc, 6, png, &sweep_img) && sweep_ok;
+    sweep_ok = sweep_ok && ui_metal_atlas_overflows(m) == 1uLL &&
+               ui_metal_dropped_glyphs(m) == 0uLL;
     if (sweep_ok) {
         for (uint32_t i = 0; i < 6; i++) {
             size_t cell_ink = lit(&sweep_img, i * 200, 0, 200, 260);
@@ -3000,6 +3840,7 @@ static bool verify_large_glyphs(const char *png) {
     // rasterizing after the budget instead of rasterizing every uncached shelf glyph in the frame.
     m = ui_metal_create(NULL, 400, 80, 2, true);
     if (!m) return false;
+    ui_metal_test_set_force_staged_atlas(m, true);
     const uint8_t stage_text[] = "abcdefghij";
     TextRun stage_runs[10];
     for (uint32_t i = 0; i < 10; i++) {
@@ -3113,7 +3954,8 @@ static bool verify_large_glyphs(const char *png) {
     printf("large_glyphs: oversized=%s ink=%zu\n", visible ? "ok" : "FAILED", pixels);
     free(oversized.px);
     ui_metal_destroy(m);
-    return ok && visible;
+    bool atlas_reset_ok = verify_offscreen_atlas_reset();
+    return ok && visible && atlas_reset_ok;
 }
 
 typedef struct {
@@ -3918,7 +4760,7 @@ static bool verify_scroll_phase_encoding(void) {
         NSEventModifierFlagOption, NSEventModifierFlagControl,
     };
     const uint32_t all_used = UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL
-        | UI_WHEEL_PHASE_MASK | UI_WHEEL_MOMENTUM_MASK | UI_WHEEL_PRECISE;
+        | UI_WHEEL_PHASE_MASK | UI_WHEEL_MOMENTUM_MASK | UI_WHEEL_PRECISE | UI_WHEEL_NOTCH;
     for (int pi = 0; pi < 7 && ok; pi++) {
         for (int mi = 0; mi < 7 && ok; mi++) {
             for (int pr = 0; pr < 2 && ok; pr++) {
@@ -3933,14 +4775,14 @@ static bool verify_scroll_phase_encoding(void) {
                     uint32_t want = mb
                         | (wire_phases[pi] << UI_WHEEL_PHASE_SHIFT)
                         | (wire_phases[mi] << UI_WHEEL_MOMENTUM_SHIFT)
-                        | (pr != 0 ? UI_WHEEL_PRECISE : 0u);
+                        | (pr != 0 ? UI_WHEEL_PRECISE : UI_WHEEL_NOTCH);
                     ok = ok && packed == want && (packed & ~all_used) == 0u;
                 }
             }
         }
     }
     // Unknown future phase bit maps to None; multi-bit NS_OPTIONS masks prefer terminal phases.
-    ok = ok && ui_shell_test_pack_wheel_mods(0uLL, (1uLL << 12), (1uLL << 15), false) == 0u;
+    ok = ok && ui_shell_test_pack_wheel_mods(0uLL, (1uLL << 12), (1uLL << 15), false) == UI_WHEEL_NOTCH;
     ok = ok && ((ui_shell_test_pack_wheel_mods(0uLL, NSEventPhaseEnded | NSEventPhaseChanged, 0uLL, false)
         & UI_WHEEL_PHASE_MASK) >> UI_WHEEL_PHASE_SHIFT) == UI_WHEEL_PHASE_ENDED;
     ok = ok && ((ui_shell_test_pack_wheel_mods(0uLL, NSEventPhaseCancelled | NSEventPhaseEnded, 0uLL, false)

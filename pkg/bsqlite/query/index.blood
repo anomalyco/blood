@@ -153,12 +153,7 @@ priv fn tag_coll(t: u8) -> Collation {
     if t == 2u8 { .RTrim } else if t == 1u8 { .NoCase } else if t == 0u8 { .Binary } else { .Unknown }
 }
 
-@inline(always)
-priv fn int_w(t: u8) -> u64 {
-    if t <= 4u8 { t.to_u64() } else if t >= 8u8 { 0u64 } else if t == 6u8 { 8u64 } else { 6u64 }
-}
-
-@cold
+@inline(never)
 priv fn read_int_wide(b: [u8], at: u64, t: u8) -> i64 {
     page_int(b, at, t)
 }
@@ -236,7 +231,7 @@ priv fn cmp_text_other(a: [u8], b: [u8], coll: u8) -> Ordering {
     compare_text(a, b, tag_coll(coll))
 }
 
-@cold @overflow(wrap)
+@inline(never) @overflow(wrap)
 priv fn cmp_text_nocase_slow(a: [u8], b: [u8], start: u64) -> Ordering {
     let n: u64 = if a.len < b.len { a.len } else { b.len }
     let i: u64 = start
@@ -416,8 +411,28 @@ priv fn bound_is_below_blob(bv: BoundVal) -> bool {
     }
 }
 
+/// Compare two numeric literals under TEXT affinity, matching runtime `compare`
+/// (so `10` sorts before `2`).
+priv fn cmp_text_nums(a: Val, b: Val, coll: Collation, buf: Buf) -> Ordering {
+    let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let bb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    push_val(a, buf, mut ab)
+    push_val(b, buf, mut bb)
+    compare_text(ab.view_of(), bb.view_of(), coll)
+}
+
+priv fn edge_is_tighter(ord: Option<Ordering>, want: Ordering, cand_inclusive: bool, prev_inclusive: bool) -> bool {
+    match ord {
+        .Some(o) => o == want || (o is .Equal && !cand_inclusive && prev_inclusive),
+        .None => false,
+    }
+}
+
 priv fn cmp_bounds_same(a: BoundVal, b: BoundVal, aff: Affinity, coll: Collation, lits: [u8]) -> Option<Ordering> {
-    if !(aff is .Real) && a is .Lit(.Int(x)) && b is .Lit(.Int(y)) { return .Some(x.cmp(y)) }
+    if aff is .Text && a is .Lit(va) && b is .Lit(vb) && is_num(va) && is_num(vb) {
+        return .Some(cmp_text_nums(va, vb, coll, Buf { row: b"", lits, agg: b"" }))
+    }
+    if !(aff is .Real | .Text) && a is .Lit(.Int(x)) && b is .Lit(.Int(y)) { return .Some(x.cmp(y)) }
     if !numeric_affinity(aff) {
         if bound_is_text(a) && bound_is_blob(b) { return .Some(.Less) }
         if bound_is_blob(a) && bound_is_text(b) { return .Some(.Greater) }
@@ -429,20 +444,9 @@ priv fn cmp_bounds_same(a: BoundVal, b: BoundVal, aff: Affinity, coll: Collation
     .None
 }
 
-priv fn tighter_lo(cand: KeyEdge, prev: KeyEdge, aff: Affinity, coll: Collation, lits: [u8]) -> bool {
-    match cmp_bounds_same(cand.value, prev.value, aff, coll, lits) {
-        .Some(.Greater) => true,
-        .Some(.Equal) => !cand.inclusive && prev.inclusive,
-        _ => false,
-    }
-}
-
-priv fn tighter_hi(cand: KeyEdge, prev: KeyEdge, aff: Affinity, coll: Collation, lits: [u8]) -> bool {
-    match cmp_bounds_same(cand.value, prev.value, aff, coll, lits) {
-        .Some(.Less) => true,
-        .Some(.Equal) => !cand.inclusive && prev.inclusive,
-        _ => false,
-    }
+priv fn tighter_bound(cand: KeyEdge, cur: Option<KeyEdge>, want: Ordering, aff: Affinity, coll: Collation, lits: [u8]) -> bool {
+    let .Some(prev) = cur else { return true }
+    edge_is_tighter(cmp_bounds_same(cand.value, prev.value, aff, coll, lits), want, cand.inclusive, prev.inclusive)
 }
 
 priv fn is_strippable_col(t: TableRef, key: IndexKey, aff: Affinity) -> bool {
@@ -482,20 +486,12 @@ priv fn apply_cmp_edge(op: u8, edge: KeyEdge, aff: Affinity, coll: Collation, li
         n.hi_expr = .None
         n.between_expr = .None
     } else if op == CMP_LT || op == CMP_LE {
-        let replace = match n.hi {
-            .None => true,
-            .Some(prev) => tighter_hi(edge, prev, aff, coll, lits),
-        }
-        if replace {
+        if tighter_bound(edge, n.hi, .Less, aff, coll, lits) {
             n.hi = .Some(edge)
             n.hi_expr = tag
         }
     } else if op == CMP_GT || op == CMP_GE {
-        let replace = match n.lo {
-            .None => true,
-            .Some(prev) => tighter_lo(edge, prev, aff, coll, lits),
-        }
-        if replace {
+        if tighter_bound(edge, n.lo, .Greater, aff, coll, lits) {
             n.lo = .Some(edge)
             n.lo_expr = tag
         }
@@ -610,11 +606,20 @@ priv fn record_col_strip(n: ColNarrow, mut strip: ExprStripSet) {
     if n.hi_expr is .Some(id) { strip.add(id) }
 }
 
-priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,
-                    mut strip: ExprStripSet) -> Option<IndexAccess> {
-    if keys.len == 0 { return .None }
+/// Result of narrowing an index key prefix with at most one `IN`/`OR` slot.
+priv struct NarrowedKeys {
+    priv spec: CompositeSpec,
+    priv in_slot: Option<(u64, Vec<Val>)>,
+}
+
+priv fn narrow_keys(
+    q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_params: bool,
+    disj: Option<DisjunctiveLimit>, mut strip: ExprStripSet,
+) -> Option<NarrowedKeys> {
+    if keys.len() == 0 { return .None }
     let spec = CompositeSpec {}
-    let limit = std.num.min(keys.len, MAX_INDEX_EQ + 1)
+    let in_slot: Option<(u64, Vec<Val>)> = .None
+    let limit = std.num.min(keys.len(), MAX_INDEX_EQ + 1)
     let k = 0u64
     while k < limit {
         let key = keys[k]
@@ -636,6 +641,25 @@ priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_p
             k += 1
             continue
         }
+        if in_slot is .None {
+            if disj is .Some(lim) {
+                if spec.eq_count.to_u64() < MAX_INDEX_EQ {
+                    if extract_col_in_or(q, t, key, aff, fe, lim) is .Some(vals) {
+                        let slot = spec.eq_count.to_u64()
+                        spec.eq_keys[slot] = key
+                        spec.eq_affs[slot] = aff
+                        spec.eq_count += 1
+                        if vals.len() == 0 {
+                            return .Some(NarrowedKeys { spec, in_slot: .Some((slot, [])) })
+                        }
+                        spec.eq_vals[slot] = .Lit(vals[0])
+                        in_slot = .Some((slot, move vals))
+                        k += 1
+                        continue
+                    }
+                }
+            }
+        }
         if n.lo is .Some || n.hi is .Some {
             spec.has_range = true
             spec.range_key = key
@@ -648,5 +672,5 @@ priv fn narrow_keys(q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, allow_p
         break
     }
     if spec.eq_count == 0 && !spec.has_range { return .None }
-    .Some(pack_access(spec))
+    .Some(NarrowedKeys { spec, in_slot: move in_slot })
 }

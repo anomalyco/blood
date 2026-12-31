@@ -204,7 +204,7 @@ linux_size=$(file_size "$linux")
 macos_size=$(file_size "$macos")
 upgrade_size=$(file_size "$upgrade")
 [ "$upgrade_size" -gt 0 ] || die "$upgrade_name is empty."
-[ "$upgrade_size" -le 4096 ] || die "$upgrade_name is $upgrade_size bytes; limit is 4096 bytes."
+[ "$upgrade_size" -le "$UPGRADE_MAX_BYTES" ] || die "$upgrade_name is $upgrade_size bytes; limit is $UPGRADE_MAX_BYTES bytes."
 LC_ALL=C tr -d '\000' < "$upgrade" | cmp -s - "$upgrade" || die "$upgrade_name contains NUL bytes."
 api_diff_size=$(file_size "$api_diff")
 api_sigs_size=$(file_size "$api_sigs")
@@ -215,24 +215,35 @@ check_tag_and_release_absent "$repo" "$tag"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-pending_path="releases/pending/$tag.md"
-if ! fetch_repo_regular_file "$repo" "$target_sha" "$pending_path" \
-  "$tmp/pending.md" "$tmp/pending.err" > /dev/null; then
-  die "Could not read $pending_path at $target_sha in $repo: $(cat "$tmp/pending.err")"
+pending_upgrade_path="releases/pending/$tag.upgrade.md"
+if ! fetch_repo_regular_file "$repo" "$target_sha" "$pending_upgrade_path" \
+  "$tmp/pending-upgrade.md" "$tmp/pending-upgrade.err" > /dev/null; then
+  die "Could not read $pending_upgrade_path at $target_sha in $repo: $(cat "$tmp/pending-upgrade.err")"
 fi
-pending_size=$(file_size "$tmp/pending.md")
-[ "$pending_size" -gt 0 ] || die "$pending_path at $target_sha is empty."
-[ "$pending_size" -le 4096 ] ||
-  die "$pending_path at $target_sha is $pending_size bytes; limit is 4096 bytes."
-LC_ALL=C tr -d '\000' < "$tmp/pending.md" | cmp -s - "$tmp/pending.md" ||
-  die "$pending_path at $target_sha contains NUL bytes."
-cmp -s "$staged/$upgrade_name" "$tmp/pending.md" ||
-  die "Staged $upgrade_name does not match $pending_path at $target_sha; rebuild the release artifact from that commit."
+pending_upgrade_size=$(file_size "$tmp/pending-upgrade.md")
+[ "$pending_upgrade_size" -gt 0 ] || die "$pending_upgrade_path at $target_sha is empty."
+[ "$pending_upgrade_size" -le "$UPGRADE_MAX_BYTES" ] ||
+  die "$pending_upgrade_path at $target_sha is $pending_upgrade_size bytes; limit is $UPGRADE_MAX_BYTES bytes."
+LC_ALL=C tr -d '\000' < "$tmp/pending-upgrade.md" | cmp -s - "$tmp/pending-upgrade.md" ||
+  die "$pending_upgrade_path at $target_sha contains NUL bytes."
+cmp -s "$staged/$upgrade_name" "$tmp/pending-upgrade.md" ||
+  die "Staged $upgrade_name does not match $pending_upgrade_path at $target_sha; rebuild the release artifact from that commit."
+
+pending_notes_path="releases/pending/$tag.md"
+if ! fetch_repo_regular_file "$repo" "$target_sha" "$pending_notes_path" \
+  "$tmp/pending-notes.md" "$tmp/pending-notes.err" > /dev/null; then
+  die "Could not read $pending_notes_path at $target_sha in $repo: $(cat "$tmp/pending-notes.err")"
+fi
+pending_notes_size=$(file_size "$tmp/pending-notes.md")
+[ "$pending_notes_size" -gt 0 ] && LC_ALL=C grep -q -- '[^[:space:]]' "$tmp/pending-notes.md" ||
+  die "$pending_notes_path at $target_sha is empty."
+LC_ALL=C tr -d '\000' < "$tmp/pending-notes.md" | cmp -s - "$tmp/pending-notes.md" ||
+  die "$pending_notes_path at $target_sha contains NUL bytes."
 
 notes="$tmp/notes.md"
 {
-  cat "$staged/$upgrade_name"
-  if [ -n "$(LC_ALL=C tail -c 1 "$staged/$upgrade_name" | tr -d '\n')" ]; then
+  cat "$tmp/pending-notes.md"
+  if [ -n "$(LC_ALL=C tail -c 1 "$tmp/pending-notes.md" | tr -d '\n')" ]; then
     printf '\n'
   fi
   printf '\n---\n\n'

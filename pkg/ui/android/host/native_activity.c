@@ -37,6 +37,9 @@
 #include "android_renderer.h"
 #include "image_store.h"
 #include "font_assets.h"
+#ifdef BLOOD_ANDROID_VIEW
+#include "a11y_announce.h"
+#endif
 
 #define BLOOD_ANDROID_LOG_TAG            "BloodAndroid"
 // Keep instance-state snapshots safely below Android's shared ~1 MiB per-process Binder
@@ -158,9 +161,16 @@ typedef struct BloodAndroidHost {
     bool                        back_captured;
 #ifdef BLOOD_ANDROID_VIEW
     bool                        encoded, translucent;
+    bool                        view_presented;
+    // -2 = not reported on this event, -1 = no timer, 0 = immediate, > 0 = relative delay ns.
+    int64_t                     next_wake_delay_ns;
+    // -1 = not reported on this event; else (hz_milli << 32) | kind (kind 0..4, hz_milli 0..1000000).
+    int64_t                     frame_rate_hint;
     // Local references borrowed only during the JNI tick call.
     JNIEnv                     *view_env;
     jbooleanArray               surface_live;
+    bool                        a11y_enabled;
+    BloodAndroidAnnouncements   announcements;
 #endif
 } BloodAndroidHost;
 
@@ -508,6 +518,9 @@ static bool blood_android_unpin(BloodAndroidHost *host) {
             host->saved_state = NULL;
             host->saved_state_len = 0;
             for (uint32_t id = 1; id <= ANDROID_IMAGE_SLOTS; id++) android_image_release(&host->images, id);
+#ifdef BLOOD_ANDROID_VIEW
+            blood_android_announce_close(&host->announcements);
+#endif
             free(host);
             return false;
         }
@@ -1328,6 +1341,22 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_font_metrics(
     return written;
 }
 
+// Return 0 so pkg/ui/field/offsets.blood falls back to bidi_offsets over blood_ui_measure_text.
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_field_offsets(
+    uint64_t host,
+    const uint8_t *text_ptr,
+    uint64_t text_len,
+    float size_pt,
+    uint64_t face,
+    const uint64_t *bytes_ptr,
+    uint64_t bytes_len,
+    float *out_ptr,
+    uint64_t out_len) {
+    (void)host; (void)text_ptr; (void)text_len; (void)size_pt; (void)face;
+    (void)bytes_ptr; (void)bytes_len; (void)out_ptr; (void)out_len;
+    return 0uLL;
+}
+
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
     uint64_t host,
     DisplayMetrics *out_ptr,
@@ -1352,6 +1381,46 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_window_display(
     }
     (void)blood_android_unpin(s);
     return written;
+}
+
+BLOOD_ANDROID_EXPORT void blood_android_set_wake_delay(uint64_t host, int64_t delay_ns) {
+#ifdef BLOOD_ANDROID_VIEW
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return;
+    s->next_wake_delay_ns = delay_ns < -1 ? -1 : delay_ns;
+    (void)blood_android_unpin(s);
+#else
+    (void)host;
+    (void)delay_ns;
+#endif
+}
+
+BLOOD_ANDROID_EXPORT void blood_android_set_frame_rate(uint64_t host, uint32_t kind, uint32_t hz_milli) {
+#ifdef BLOOD_ANDROID_VIEW
+    const uint32_t rate_auto = 0u;
+    const uint32_t rate_fixed = 4u;
+    const uint32_t max_milli_hz = 1000000u;
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return;
+    if (kind > rate_fixed) {
+        kind = rate_auto;
+        hz_milli = 0u;
+    } else if (kind == rate_fixed) {
+        if (hz_milli == 0u) {
+            kind = rate_auto;
+        } else if (hz_milli > max_milli_hz) {
+            hz_milli = max_milli_hz;
+        }
+    } else {
+        hz_milli = 0u;
+    }
+    s->frame_rate_hint = (int64_t)(((uint64_t)hz_milli << 32) | (uint64_t)kind);
+    (void)blood_android_unpin(s);
+#else
+    (void)host;
+    (void)kind;
+    (void)hz_milli;
+#endif
 }
 
 BLOOD_ANDROID_EXPORT uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
@@ -1448,6 +1517,9 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_present_frame(
         clips_ptr,
         (uint32_t)clips_len,
         offscreen);
+#ifdef BLOOD_ANDROID_VIEW
+    if (us > 0uLL && !offscreen) s->view_presented = true;
+#endif
     if (!s->destroyed && !s->stopped && !s->trapped && s->configured &&
         s->window_gen == wgen && s->renderer == r &&
         r_ops.dropped_frames != NULL) {
@@ -1483,6 +1555,36 @@ BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_update(
     (void)focus_id;
     (void)focus_changed;
     return 0uLL;
+}
+
+BLOOD_ANDROID_EXPORT uint64_t blood_ui_a11y_announce(
+    uint64_t host,
+    const uint8_t *text_ptr,
+    uint64_t text_len,
+    uint64_t polite) {
+#ifdef BLOOD_ANDROID_VIEW
+    if (text_ptr == NULL || text_len == 0uLL ||
+        text_len > BLOOD_ANDROID_MAX_ANNOUNCE_BYTES) {
+        return 0uLL;
+    }
+    BloodAndroidHost *s = blood_android_borrow_lookup_pinned(host);
+    if (s == NULL) return 0uLL;
+    bool ok = false;
+    if (s->view_env != NULL && s->a11y_enabled &&
+        !s->destroyed && !s->stopped && !s->trapped) {
+        ok = blood_android_announce_push(
+            &s->announcements, text_ptr, text_len, polite != 0uLL);
+    }
+    (void)blood_android_unpin(s);
+    return ok ? 1uLL : 0uLL;
+#else
+    // ANativeActivity has no BloodAccessibility host; return 0 cleanly.
+    (void)host;
+    (void)text_ptr;
+    (void)text_len;
+    (void)polite;
+    return 0uLL;
+#endif
 }
 
 // --- Input translation ---

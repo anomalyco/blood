@@ -24,18 +24,32 @@ pub fn normalize_slash_path(path: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Splits `files` into non-empty batches whose rendered `<blood_bin> test <files...>` command line
-/// stays within `max_bytes` (always placing at least one file per batch). Charges `f.len + 3`
-/// bytes per file for Windows `"..."` quoting plus separator space.
+/// Maximum test files per `blood test` invocation inside `bdev verify` so each subprocess bounds
+/// batch size and reports progress between batches.
+priv const VERIFY_MAX_BATCH_FILES: u64 = 16u64
+
+/// Fixed `blood` subcommand prefix for `bdev verify` test batches, shared by batch budgeting and
+/// argv construction so test stages emit structured JSON receipts.
+priv const VERIFY_TEST_PREFIX: [str; 2] = ["--json", "test"]
+
+/// Splits `files` into non-empty batches whose rendered `<blood_bin> --json test <files...>`
+/// command line stays within `max_bytes` and at most `VERIFY_MAX_BATCH_FILES` files (always placing
+/// at least one file per batch). Charges `f.len + 3` bytes per file for Windows `"..."` quoting
+/// plus separator space.
 pub fn chunk_test_batches(blood_bin: str, files: [str], max_bytes: u64) -> Vec<Vec<str>> {
     let batches: Vec<Vec<str>> = []
-    if files.len == 0u64 { return batches }
-    let base_len: u64 = blood_bin.len + 8u64
+    if files.len() == 0u64 { return batches }
+    let base_len: u64 = blood_bin.len() + 3u64
+    for arg in VERIFY_TEST_PREFIX {
+        base_len += arg.len() + 1u64
+    }
     let cur: Vec<str> = []
     let cur_len: u64 = base_len
     for f in files {
-        let arg_cost: u64 = f.len + 3u64
-        if cur.len() > 0u64 && cur_len + arg_cost > max_bytes {
+        let arg_cost: u64 = f.len() + 3u64
+        let over_bytes: bool = cur_len + arg_cost > max_bytes
+        let over_files: bool = cur.len() >= VERIFY_MAX_BATCH_FILES
+        if cur.len() > 0u64 && (over_bytes || over_files) {
             batches.push(move cur)
             cur = []
             cur_len = base_len
@@ -117,76 +131,125 @@ pub fn discover_test_targets(target: str) -> Result<Vec<str>, std.sys.IoError> n
     .Ok(found)
 }
 
-/// Executes one `blood <args...>` step for `bdev verify`.
+/// How [[run_verify_args]] interprets a completed subprocess's stdout/stderr for `summary`.
+@derive(std.Eq, std.Show, Copy)
+priv enum VerifyStageOutput {
+    Text,
+    TestReceipt,
+}
+
+/// Executes one `blood <args...>` step for `bdev verify`, keeping the process exit code as the
+/// verdict and summarizing every untruncated failure on nonzero exit.
 priv fn run_verify_args(
     blood: str,
     target_label: str,
     stage_label: str,
     args: [str],
     env: [str],
+    output: VerifyStageOutput,
 ) -> VerifyStage needs { std.sys.Process, std.sys.Clock } {
-    let sr: StageRun = run_timed_stage(stage_label, blood, args, "", .Some(env))
-    let StageRun { name: stage, ok, exit_code, elapsed_ms, detail: summary } = move sr
+    let (sr, out_opt): (StageRun, Option<std.sys.Output>) = exec_timed_stage(stage_label, blood, args, "", .Some(env))
+    let StageRun { name: stage, ok, exit_code, elapsed_ms, detail } = move sr
+    let summary: str = match (ok, output, out_opt) {
+        (true, .TestReceipt, .Some(out)) => format_verify_test_pass(out.stdout, detail),
+        (true, _, _) => detail,
+        (false, .TestReceipt, .Some(out)) => format_verify_test_failure(out.stderr, out.stdout),
+        (false, .Text, .Some(out)) => format_verify_failure(out.stderr, out.stdout),
+        (false, _, .None) => bdev_escape_diag(detail),
+    }
     VerifyStage { target: target_label.clone(), stage, ok, exit_code, elapsed_ms, summary }
 }
 
 priv const VERIFY_DIR_VERBS: [str; 2] = ["check", "lint"]
 
 priv fn run_verify_dir_verb(blood: str, dir: str, verb: str, plain: [str]) -> VerifyStage needs { std.sys.Process, std.sys.Clock } {
-    run_verify_args(blood, dir, verb, [verb.clone(), dir.clone()], plain)
+    run_verify_args(blood, dir, verb, [verb.clone(), dir.clone()], plain, .Text)
+}
+
+/// Where `verify_directory` emits each completed stage line as it finishes.
+@derive(std.Eq, std.Show, Copy)
+priv enum VerifyProgress {
+    Stdout,
+    Stderr,
+}
+
+priv fn record_verify_stage(
+    move stage: VerifyStage,
+    progress: VerifyProgress,
+    mut stages: Vec<VerifyStage>,
+    mut stdout_failed: bool,
+) needs { std.sys.Stdio } {
+    match progress {
+        VerifyProgress.Stdout => {
+            if !stdout_failed {
+                let line: str = "${render_verify_stage_line(stage)}\n"
+                if write_stdout_or_err(line, 0u8) != 0u8 {
+                    stdout_failed = true
+                }
+            }
+        },
+        VerifyProgress.Stderr => std.sys.Stdio.eprintln(render_verify_stage_line(stage)),
+    }
+    stages.push(move stage)
 }
 
 /// In `Full` scope, run the directory checks before discovery; then finish each batch (including
-/// its optional scrub rerun) before starting the next. A failed stage is still part of the receipt.
+/// its optional scrub rerun) before starting the next. Each stage is emitted via `progress`
+/// immediately on completion so a step timeout preserves finished-stage output.
 priv fn verify_directory(
     blood: str,
     dir: str,
     plain: [str],
     scrub: Option<Vec<str>>,
     scope: VerifyScope,
+    progress: VerifyProgress,
     mut stages: Vec<VerifyStage>,
-) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    mut stdout_failed: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if scope is VerifyScope.Full {
         for verb in VERIFY_DIR_VERBS {
-            stages.push(run_verify_dir_verb(blood, dir, verb, plain))
+            let st: VerifyStage = run_verify_dir_verb(blood, dir, verb, plain)
+            record_verify_stage(move st, progress, mut stages, mut stdout_failed)
         }
     }
     let files: Vec<str> = match discover_test_targets(dir) {
         .Ok(found) => found,
         .Err(std.sys.IoError { kind, path }) => {
-            stages.push(VerifyStage {
+            record_verify_stage(VerifyStage {
                 target: dir.clone(),
                 stage: "discover",
                 ok: false,
                 exit_code: 1u8,
                 elapsed_ms: 0u64,
                 summary: "failed discovering test files in '$path': $kind",
-            })
+            }, progress, mut stages, mut stdout_failed)
             return
         },
     }
-    if scope is VerifyScope.TestsOnly && files.len() == 0u64 {
-        stages.push(VerifyStage {
+    if files.len() == 0u64 {
+        record_verify_stage(VerifyStage {
             target: dir.clone(),
             stage: "discover",
             ok: false,
             exit_code: 1u8,
             elapsed_ms: 0u64,
             summary: "no test files found in '$dir'",
-        })
+        }, progress, mut stages, mut stdout_failed)
         return
     }
     let batches = chunk_test_batches(blood, files.view_of(), VERIFY_CMDLINE_MAX_BYTES)
     let count = batches.len()
     for i in 0..count {
         let label: str = if count == 1 { "$dir" } else { "$dir [${i + 1}/$count]" }
-        let args: Vec<str> = Vec.with_capacity(batches[i].len() + 1)
-        args.push("test")
+        let args: Vec<str> = Vec.with_capacity(batches[i].len() + VERIFY_TEST_PREFIX.len())
+        for arg in VERIFY_TEST_PREFIX { args.push(arg.clone()) }
         for file in batches[i] { args.push(file.clone()) }
 
-        stages.push(run_verify_args(blood, label, "test", args.view_of(), plain))
+        let run: VerifyStage = run_verify_args(blood, label, "test", args.view_of(), plain, .TestReceipt)
+        record_verify_stage(move run, progress, mut stages, mut stdout_failed)
         if scrub is .Some(env) {
-            stages.push(run_verify_args(blood, label, "test-scrub", args.view_of(), env.view_of()))
+            let srun: VerifyStage = run_verify_args(blood, label, "test-scrub", args.view_of(), env.view_of(), .TestReceipt)
+            record_verify_stage(move srun, progress, mut stages, mut stdout_failed)
         }
     }
 }
@@ -198,10 +261,10 @@ priv fn run_verify(
     scope: VerifyScope,
     dirs_opt: Option<str>,
     fmt: OutputFormat,
-) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
     let t0: u64 = std.sys.Clock.now()
     let blood: str = match blood_opt {
-        .Some(b) => if b.len > 0u64 { b.clone() } else { default_blood_bin() },
+        .Some(b) => if b.len() > 0u64 { b.clone() } else { default_blood_bin() },
         .None => default_blood_bin(),
     }
     let dirs: Vec<str> = parse_dir_list(dirs_opt)
@@ -211,28 +274,37 @@ priv fn run_verify(
         .Normal => .None,
         .WithScrub => .Some(blood_env(BloodEnvKind.Scrub)),
     }
+    let stdout_failed: bool = false
+    let progress: VerifyProgress = match fmt {
+        OutputFormat.Human => {
+            if write_stdout_or_err(render_verify_header(blood, mode), 0u8) != 0u8 {
+                stdout_failed = true
+            }
+            VerifyProgress.Stdout
+        },
+        OutputFormat.Json => VerifyProgress.Stderr,
+    }
     for dir in dirs {
-        verify_directory(blood, dir, plain.view_of(), scrub, scope, mut stages)
+        verify_directory(blood, dir, plain.view_of(), scrub, scope, progress, mut stages, mut stdout_failed)
     }
     let passed: u64 = 0
     for stage in stages {
         if stage.ok { passed += 1 }
     }
     let failed = stages.len() - passed
+    let total_ms: u64 = elapsed_ms_between(t0, std.sys.Clock.now())
+    let ok_code: u8 = if failed == 0u64 { 0u8 } else { 1u8 }
 
-    let receipt: VerifyReceipt = VerifyReceipt {
-        blood,
-        mode,
-        passed,
-        failed,
-        total_ms: elapsed_ms_between(t0, std.sys.Clock.now()),
-        stages,
+    match fmt {
+        OutputFormat.Json => {
+            let receipt: VerifyReceipt = VerifyReceipt { blood, mode, passed, failed, total_ms, stages }
+            write_stdout_or_err("${std.json.encode_pretty(receipt)}\n", ok_code)
+        },
+        OutputFormat.Human => {
+            if stdout_failed { return 2u8 }
+            write_stdout_or_err(render_verify_summary(passed, failed, total_ms), ok_code)
+        },
     }
-    let rendered: str = match fmt {
-        OutputFormat.Json => "${std.json.encode_pretty(receipt)}\n",
-        OutputFormat.Human => render_verify_human(receipt),
-    }
-    write_stdout_or_err(rendered, if failed == 0u64 { 0u8 } else { 1u8 })
 }
 
 /// Which command of one strobe pair is being timed: the candidate (`A`) or the baseline (`B`).

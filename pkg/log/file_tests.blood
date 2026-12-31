@@ -1,0 +1,506 @@
+/// File opening, parent directories, append failures and span forwarding to other sinks.
+namespace log
+
+// A one-based call number keeps faults local to one operation and one File lifetime.
+priv struct Calls {
+    priv total: std.sync.Atomic<u64>,
+    priv first: std.sync.Atomic<u64>,
+    priv last: std.sync.Atomic<u64>,
+}
+
+priv fn Calls.new() -> Calls {
+    Calls {
+        total: std.sync.Atomic.new<u64>(0),
+        first: std.sync.Atomic.new<u64>(0),
+        last: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+priv fn Calls.count(c: Calls) -> u64 { c.total.load(.Relaxed) }
+
+priv fn Calls.arm(c: Calls, offset: u64 = 1, count: u64 = 1) {
+    let start = c.count() + offset
+    c.first.store(start, .Relaxed)
+    c.last.store(start + count - 1, .Relaxed)
+}
+
+priv fn Calls.hit(c: Calls) -> bool {
+    let n = c.total.fetch_add(1, .Relaxed) + 1
+    n >= c.first.load(.Relaxed) && n <= c.last.load(.Relaxed)
+}
+
+priv struct FileProbe {
+    priv opens: Calls = Calls.new(),
+    priv appends: Calls = Calls.new(),
+    priv reads: Calls = Calls.new(),
+    priv closes: Calls = Calls.new(),
+    priv stats: Calls = Calls.new(),
+    priv sizes: Calls = Calls.new(),
+    priv writes: Calls = Calls.new(),
+    priv truncates: Calls = Calls.new(),
+    priv renames: Calls = Calls.new(),
+    priv probes: Calls = Calls.new(),
+    priv removes: Calls = Calls.new(),
+    priv opened: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-1),
+    priv closed: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(-2),
+    priv device_len: Option<u64> = .None,
+    priv partial: u64 = 0,
+}
+
+@derive(Copy)
+priv enum Operation {
+    Opens, Appends, Reads, Closes, Stats, Sizes, Writes, Truncates, Renames, Probes, Removes,
+}
+
+priv struct Probe { priv inner: std.sync.Shared<FileProbe> }
+
+priv fn new_probe(move probe: FileProbe = FileProbe {}) -> Probe {
+    Probe { inner: std.sync.Shared.new(move probe) }
+}
+
+priv fn probe_close(move p: Probe) {
+    let Probe { inner } = move p
+    std.sync.Shared.release(move inner)
+}
+
+priv fn calls(p: FileProbe, op: Operation) -> view Calls from { p } {
+    match op {
+        .Opens => p.opens,
+        .Appends => p.appends,
+        .Reads => p.reads,
+        .Closes => p.closes,
+        .Stats => p.stats,
+        .Sizes => p.sizes,
+        .Writes => p.writes,
+        .Truncates => p.truncates,
+        .Renames => p.renames,
+        .Probes => p.probes,
+        .Removes => p.removes,
+    }
+}
+
+priv fn probe_arm(p: Probe, op: Operation, offset: u64 = 1, count: u64 = 1) {
+    p.inner.with() { state => calls(state, op).arm(offset, count) }
+}
+
+priv fn probe_count(p: Probe, op: Operation) -> u64 {
+    p.inner.with() { state => calls(state, op).count() }
+}
+
+priv fn probe_hit(p: Probe, op: Operation) -> bool {
+    p.inner.with() { state => calls(state, op).hit() }
+}
+
+priv fn probe_closed_append(p: Probe) -> bool {
+    p.inner.with() { state => state.opened.load(.Relaxed) == state.closed.load(.Relaxed) }
+}
+
+priv fn seed_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn injected_io(op: str) -> std.sys.IoError {
+    std.sys.io(.Other { code: std.os.EIO }, op)
+}
+
+priv layer ObserveFile(p: Probe): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32)
+        -> std.os.Fd fails { std.sys.IoError } {
+        if how is .Append { let _ = probe_hit(p, .Appends) }
+        if how is .ReadNonBlock { let _ = probe_hit(p, .Reads) }
+        if probe_hit(p, .Opens) { fail injected_io("open") }
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        if how is .Append {
+            let raw = fd.borrow().raw_fd()
+            p.inner.with() { state => state.opened.store(raw, .Relaxed) }
+        }
+        move fd
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        p.inner.with() { state =>
+            if raw == state.opened.load(.Relaxed) { state.closed.store(raw, .Relaxed) }
+        }
+        std.sys.Fs.close(move fd)?
+        if probe_hit(p, .Closes) { fail std.sys.io(.Denied, "close") }
+    }
+
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        if probe_hit(p, .Stats) { fail injected_io("stat_fd") }
+        let stat = std.sys.Fs.stat_fd(fd)?
+        let device = p.inner.with() { state => state.device_len }
+        if device is .Some(n) {
+            stat.kind = .Other
+            stat.len = n
+        }
+        stat
+    }
+
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        let _ = probe_hit(p, .Sizes)
+        std.sys.Fs.size(fd)?
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if probe_hit(p, .Writes) {
+            let n = p.inner.with() { state => state.partial }
+            if n > 0 { std.sys.Fs.write_all(fd, bytes[..n])? }
+            fail injected_io("write")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        if probe_hit(p, .Truncates) { fail injected_io("truncate") }
+        std.sys.Fs.truncate(fd, len)?
+    }
+
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if probe_hit(p, .Renames) { fail injected_io("rename") }
+        std.sys.Fs.rename(from, to)?
+    }
+
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if probe_hit(p, .Probes) { fail injected_io("exists") }
+        std.sys.Fs.exists(path)?
+    }
+
+    fn remove(path: str) fails { std.sys.IoError } {
+        if probe_hit(p, .Removes) { fail injected_io("remove") }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+priv fn expect_single_open(p: Probe) needs { std.test.Asserts } {
+    assert probe_count(p, .Opens) == 1
+    assert probe_count(p, .Appends) == 1
+    assert probe_count(p, .Closes) == 1
+    assert probe_closed_append(p)
+}
+
+priv fn config(limit: u64 = 0, keep: u8 = 0) -> File.Config {
+    File.Config { path: "/log", max_bytes: limit, keep }
+}
+
+priv fn event_line(msg: str) -> str {
+    format_jsonl(event_record(0, .Info, "", .None, msg, []))
+}
+
+priv fn contents(path: str = "/log") -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+priv fn expect_events(text: str, messages: [str])
+    needs { std.test.Asserts } fails { std.json.Bad, NotFound } {
+    let lines = text.lines()
+    assert lines.len() == messages.len()
+    for i in 0..lines.len() {
+        let row = std.json.Value.parse(lines[i])?
+        assert json_string(row, "kind")? == "event"
+        assert json_string(row, "msg")? == messages[i]
+    }
+}
+
+test "rotation requires an initial stat and preserves its error across close" {
+    for failures in 0..2 {
+        let p = new_probe()
+        defer probe_close(move p)
+        probe_arm(p, .Stats)
+        if failures == 1 { probe_arm(p, .Closes) }
+        provide { std.sys.Clock.Fixed, std.sys.MemFs, ObserveFile(p) } {
+            let result = try {
+                let state = file_open(config(64))?
+                file_close(move state)
+            }
+            let assert .Err { error } = result
+            assert error.kind == .Other { code: std.os.EIO }
+            assert error.path == "stat_fd"
+        }
+        expect_single_open(p)
+        assert probe_count(p, .Stats) == 1
+        assert probe_count(p, .Sizes) == 0
+        assert probe_count(p, .Writes) == 0
+    }
+}
+
+test "without rotation an initial stat failure defers tail inspection until writing" {
+    for seed in ["", "unterminated", "terminated!\n"] {
+        let p = new_probe()
+        defer probe_close(move p)
+        probe_arm(p, .Stats)
+        provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.MemFs } {
+            seed_file("/log", seed)?
+            provide { ObserveFile(p), File(config()) } {
+                assert probe_count(p, .Stats) == 1
+                assert probe_count(p, .Opens) == 1
+                assert probe_count(p, .Writes) == 0
+                std.Log.info("next")
+                assert File.dropped() == 0
+            }
+            let extra: u64 = if seed.is_empty() { 0 } else { 1 }
+            assert probe_count(p, .Stats) == 2 + extra
+            assert probe_count(p, .Sizes) == 0
+            assert probe_count(p, .Opens) == 1 + extra
+            assert probe_count(p, .Reads) == extra
+            assert probe_count(p, .Appends) == 1
+            assert probe_count(p, .Closes) == 1 + extra
+            assert probe_closed_append(p)
+            let prefix = if seed == "unterminated" { "$seed\n" } else { seed.clone() }
+            assert contents()? == "$prefix${event_line("next")}"
+        }
+    }
+}
+
+test "a failed first write drops one line and reuses the empty file" {
+    let p = new_probe()
+    defer probe_close(move p)
+    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.MemFs } {
+        let missing = try {
+            provide { File(File.Config { path: "/missing/log" }) } { std.Log.info("unexpected") }
+        }
+        assert missing is .Err
+        provide { ObserveFile(p), File(config()) } {
+            assert File.dropped() == 0
+            probe_arm(p, .Writes)
+            std.Log.info("lost")
+            assert File.dropped() == 1
+            assert contents()? == ""
+            std.Log.info("saved")
+            assert File.dropped() == 1
+        }
+        expect_events(contents()?, ["saved"])?
+        expect_single_open(p)
+        assert probe_count(p, .Writes) == 2
+    }
+}
+
+priv struct Mkdir {
+    priv path: str,
+    priv mode: u32,
+}
+
+priv layer RecordDirs(
+    calls: std.sync.Shared<std.sync.Mutex<Vec<Mkdir>>>,
+    at: str,
+    error: std.sys.IoKind,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        calls.with_mutex() { mut rows => rows.push(Mkdir { path: path.clone(), mode }) }
+        if path == at { fail std.sys.io(error, path) }
+    }
+    ..
+}
+
+priv fn expect_dirs(
+    flavor: std.path.PathFlavor, path: str, expected: [str],
+    at: str = "", kind: std.sys.IoKind = .Exists,
+) needs { std.test.Asserts, std.sys.Fs } {
+    let calls = std.sync.Shared.new_mutex<Vec<Mkdir>>([])
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { RecordDirs(calls, at, kind) } {
+        let result = try ensure_parent_dirs(path, flavor)
+        if kind == .Exists {
+            assert result is .Ok
+        } else {
+            assert result is .Err { error } && error.kind == kind
+            assert result is .Err { error } && error.path == at
+        }
+    }
+    calls.with_mutex() { mut rows =>
+        assert rows.len() == expected.len()
+        for i in 0..expected.len() {
+            assert rows[i].path == expected[i]
+            assert rows[i].mode == 448
+        }
+    }
+}
+
+test "creating missing parents is opt-in and ignores paths without a filename" {
+    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.MemFs } {
+        let missing = try {
+            provide { File(File.Config { path: "/a/b/log" }) } { std.Log.info("wrong") }
+        }
+        assert missing is .Err { error } && error.kind == .NotFound
+        let cfg = File.Config { path: "/a//b/log", create_parent_dir: true }
+        provide { File(move cfg) } { std.Log.info("created") }
+        expect_events(contents("/a/b/log")?, ["created"])?
+        for path in ["bare", "/root", "/unused/dir/"] { ensure_parent_dirs(path)? }
+        assert !std.sys.Fs.exists("bare")?
+        assert !std.sys.Fs.exists("/root")?
+        assert !std.sys.Fs.exists("/unused")?
+    }
+}
+
+test "parent creation honors POSIX, drive, UNC, device and verbatim roots" {
+    provide { std.sys.MemFs } {
+        expect_dirs(.Posix, "/a//b/c", ["/a", "/a/b"])
+        expect_dirs(.Posix, r"a\b/c/d", [r"a\b", r"a\b/c"])
+        expect_dirs(.Posix, "a/b", ["a"])
+        expect_dirs(.Posix, r"a\/b/log", [r"a\", r"a\/b"])
+        for path in ["", "/", "bare", "/log", "///log", "a/b/"] { expect_dirs(.Posix, path, []) }
+        expect_dirs(.Windows, "//h/s/a/log", ["//h/s/a"])
+        expect_dirs(.Windows, r"\\?\C:\a\b/", [r"\\?\C:\a"])
+        expect_dirs(.Windows, r"C:tmp\app\l", ["C:tmp", r"C:tmp\app"])
+        expect_dirs(.Windows, r"C:\tmp//\app/l", [r"C:\tmp", r"C:\tmp\app"])
+        expect_dirs(.Windows, r"a\\//b\l", ["a", "a/b"])
+        expect_dirs(.Windows, r"\\host\share\dir\l", [r"\\host\share\dir"])
+        expect_dirs(.Windows, r"\\?\C:\a/b\log", [r"\\?\C:\a/b"])
+        expect_dirs(.Windows, r"\\?\UNC\h\s\a\log", [r"\\?\UNC\h\s\a"])
+        expect_dirs(.Windows, r"\\.\C:\a/b/l", [r"\\.\C:\a", r"\\.\C:\a/b"])
+        expect_dirs(.Windows, r"\\.\UNC\h\s\a/l", [r"\\.\UNC\h\s\a"])
+        for path in [
+            "C:", "C:log", r"\\?\C:\a/log", r"\\?\C:\\a\log", r"\\?\C:\a\\log",
+            r"\\h\\s\a\log", r"\\.\\a\log", r"\\.\UNC\h\s\log",
+            r"C:\", r"C:\log", r"a\b\", r"\\", r"\\h", r"\\h\", r"\\h\s\log",
+            r"\\?\", r"\\?\UNC\h\", r"\\?\UNC\h", r"\\.\UNC\h\",
+            r"\\.\UNC\h", r"\\?\C:\a\\b\log", r"\\?\UNC\h\s\x\\y\log",
+        ] {
+            expect_dirs(.Windows, path, [])
+        }
+    }
+}
+
+test "mkdir tolerates existing prefixes, preserves errors and rejects embedded NUL" {
+    provide { std.sys.MemFs } {
+        expect_dirs(.Posix, "a/b/log", ["a", "a/b"], "a", .Exists)
+        expect_dirs(.Posix, "a/b/c/log", ["a", "a/b"], "a/b", .Denied)
+        expect_dirs(.Windows, r"C:\a\b\log", [r"C:\a"], r"C:\a", .NotDir)
+        for flavor in [std.path.PathFlavor.Posix, .Windows] {
+            let path = "a/b/\x00log"
+            expect_dirs(flavor, path, [], path, .Invalid)
+        }
+    }
+}
+
+priv fn decode_lines(text: str) -> Vec<std.json.Value> fails { std.json.Bad } {
+    let rows: Vec<std.json.Value> = []
+    for line in text.lines() { rows.push(std.json.Value.parse(line)?) }
+    rows
+}
+
+priv fn expect_context(
+    row: std.json.Value, kind: str, msg: str, ctx: std.log.SpanContext,
+) needs { std.test.Asserts } fails { NotFound } {
+    assert json_string(row, "kind")? == kind
+    assert json_string(row, "msg")? == msg
+    assert json_string(row, "trace_id")? == ctx.trace_id.to_hex()
+    assert json_string(row, "span_id")? == ctx.span_id.to_hex()
+}
+
+test "File appends across lifetimes and preserves the span around an event" {
+    provide { std.Log.Null, std.sys.Clock.Test, std.sys.MemFs } {
+        provide { File(config()) } {
+            std.Log.emit(.Debug, "", .None, "hidden", [])
+            std.Log.info("first")
+        }
+        provide { File(config()) } {
+            let span = std.Log.span("task")
+            let context = span.context()
+            std.Log.info("second", [
+                .Str("text", "x\"y\x00z"), .Int("delta", -9), .Uint("id", 17), .Bool("ok", true),
+            ])
+            std.sys.Clock.Test.advance(std.time.nanos(7))
+            span.end_with(.Ok, [
+                .Float("rate", 1.25), .Float("nan", std.f64.NAN), .Bool("bad", false),
+            ])
+            let ctx = context.get()?
+            let rows = decode_lines(contents()?)?
+            assert rows.len() == 4
+            assert json_string(rows[0], "msg")? == "first"
+            expect_context(rows[1], "span_begin", "task", ctx)?
+            expect_context(rows[2], "event", "second", ctx)?
+            expect_context(rows[3], "span_end", "task", ctx)?
+            let event = rows[2].get("fields")?
+            assert json_string(event, "text")? == "x\"y\x00z"
+            assert event.get("delta")?.as_i64() == .Some(-9)
+            assert event.get("id")?.as_u64() == .Some(17)
+            assert event.get("ok")?.as_bool() == .Some(true)
+            let end = rows[3].get("fields")?
+            assert end.get("rate")?.as_f64() == .Some(1.25)
+            assert end.get("nan")?.is_null()
+            assert end.get("bad")?.as_bool() == .Some(false)
+            assert json_string(rows[3], "status")? == "ok"
+            assert rows[3].get("duration_ns")?.as_u64() == .Some(7)
+        }
+    }
+}
+
+test "File and Stderr retain a visible child after its filtered parent ends" {
+    let file = File.Config { path: "/log", min_level: .Warn }
+    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        provide { File(move file), Stderr(Stderr.Config { format: .Json }) } {
+            let root = std.Log.span("root")
+            let child = warning("child")
+            let parent = root.context()
+            let nested = child.context()
+            root.end()
+            std.Log.warn("inside")
+            child.end()
+            let a = parent.get()?
+            let b = nested.get()?
+            assert a.trace_id == b.trace_id
+            assert a.span_id != b.span_id
+            let disk = decode_lines(contents()?)?
+            let err = decode_lines(std.sys.Stdio.Capture.stderr_text()?)?
+            assert disk.len() == 3
+            assert err.len() == 5
+            expect_context(err[0], "span_begin", "root", a)?
+            expect_context(err[1], "span_begin", "child", b)?
+            expect_context(err[2], "span_end", "root", a)?
+            expect_context(err[3], "event", "inside", b)?
+            expect_context(err[4], "span_end", "child", b)?
+            expect_context(disk[0], "span_begin", "child", b)?
+            expect_context(disk[1], "event", "inside", b)?
+            expect_context(disk[2], "span_end", "child", b)?
+            assert json_string(err[1], "parent_id")? == a.span_id.to_hex()
+            assert json_string(disk[0], "parent_id")? == a.span_id.to_hex()
+        }
+    }
+}
+
+priv fn filtered_parent(p: std.log.SpanContext) needs { std.Log } {
+    let a = warning("a")
+    let b = std.Log.span_at(.Info, "", .Some(p), "b")
+    let c = warning("c")
+    c.end()
+    b.end()
+    a.end()
+}
+
+priv fn expect_visible_spans(text: str, buf: Ring.Buffer, p: std.log.SpanContext)
+    needs { std.test.Asserts } fails { std.json.Bad, NotFound } {
+    let all = buf.drain()
+    assert all.len() == 6
+    expect_child(all[1], p)?
+    let b = all[1].ctx.get()?
+    expect_child(all[2], b)?
+    let a = all[0].ctx.get()?
+    let c = all[2].ctx.get()?
+    expect_record(all[3], .SpanEnd, "c", c)
+    expect_record(all[4], .SpanEnd, "b", b)
+    expect_record(all[5], .SpanEnd, "a", a)
+    let rows = decode_lines(text)?
+    assert rows.len() == 4
+    expect_context(rows[0], "span_begin", "a", a)?
+    expect_context(rows[1], "span_begin", "c", c)?
+    assert json_string(rows[1], "parent_id")? == b.span_id.to_hex()
+    expect_context(rows[2], "span_end", "c", c)?
+    expect_context(rows[3], "span_end", "a", a)?
+}
+
+test "File and Stderr parent visible spans to a filtered remote span" {
+    let buf = Ring.Buffer.with_min_level(8, .Info)
+    defer buf.close()
+    let p = remote_parent()?
+    let file = File.Config { path: "/log", min_level: .Warn }
+    let err = Stderr.Config { format: .Json, min_level: .Warn }
+    provide { std.Log.Null, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        provide { Ring(buf), File(move file) } { filtered_parent(p) }
+        expect_visible_spans(contents()?, buf, p)?
+        provide { Ring(buf), Stderr(err) } { filtered_parent(p) }
+        expect_visible_spans(std.sys.Stdio.Capture.stderr_text()?, buf, p)?
+    }
+}

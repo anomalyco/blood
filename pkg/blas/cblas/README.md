@@ -105,9 +105,9 @@ provide { blas.cblas.Sys, blas.cblas.Live } {
     `x[i * incx] = alpha * x[i * incx]` directly in Blood so `0.0 * NaN` and `0.0 * ±Inf` remain
     `NaN` (matching `blas.Ref` and avoiding OpenBLAS `< 0.3.28` turning them into `0.0`).
   - In `snrm2`/`dnrm2`, `Live` delegates directly to CBLAS and falls back to `blas.Ref` only on the
-    cold path where CBLAS returns `NaN`, so repeated `±Inf` elements without `NaN` return `+Inf`
-    instead of `NaN` (avoiding OpenBLAS ARM/ARM64 `nrm2` `Inf / Inf` behavior while preserving
-    `NaN` propagation).
+    cold path where CBLAS returns a non-finite value (`NaN` or `±Inf`), so repeated `±Inf`
+    without `NaN` returns `+Inf`, `NaN` dominates `±Inf`, and near-`MAX` norms avoid spurious
+    overflow.
 - **Thread safety:** `Sys` is `shareable` under the assumption that the linked CBLAS library is a
   thread-safe build (for OpenBLAS, compiled with `USE_THREAD=1` or `USE_LOCKING=1`, as backends may
   share internal thread pools or scratch state), and Blood's borrowing rules guarantee shared

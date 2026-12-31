@@ -1,0 +1,1284 @@
+namespace blood.store_v2
+
+priv fn ht_digest(tag: u64) -> blood_core.ContentDigest {
+    blood_core.ContentDigest { a: tag, b: tag + 1, c: tag + 2, d: tag + 3 }
+}
+
+priv fn ht_head_scope(writer: u64, branch: str, head: HeadId) -> blood_core.ContentDigest {
+    head_scope_of(branch_scope(writer, branch), head)
+}
+
+priv fn ht_recover_tip(
+    dir: str,
+    head: HeadId,
+) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    recover_tip(dir, StdBacking.empty(), head)?
+}
+
+priv fn ht_recover_full(
+    dir: str,
+    head: HeadId,
+    backing: StdBacking = StdBacking.empty(),
+) -> Session needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let lock = lock_owner(dir, .Shared, .None)?
+    defer std.sys.close_quiet(move lock)
+    let ledger = std.bytes.Bytes.new()
+    session_at(dir, disk_anchor(dir)?, false, backing.dir, mut ledger, head)?
+}
+
+priv fn ht_read_head_corrupt(raw: [u8]) -> bool {
+    (try read_head(raw)) is .Err(.Corrupt)
+}
+
+priv fn ht_read_table_corrupt(
+    fd: std.os.Fd,
+    loc: Locator,
+    extent: u64,
+    scope: blood_core.ContentDigest,
+    log_gen: u64,
+    max_issued: u64 = std.u64.MAX,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let reads = Reads {}
+    try {
+        let _ = read_head_table(fd, loc, extent, scope, log_gen, max_issued, mut reads)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        err => fail err
+    }
+}
+
+priv fn ht_write_table_blob(
+    fd: std.os.Fd,
+    at: u64,
+    entries: Vec<HeadEntry>,
+) -> (Locator, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = encode_head_table(entries)
+    let _ = std.sys.Fs.write_at(fd, at, raw.view_of())?
+    let loc = Locator { address: blood_core.blob_id(raw.view_of()), at, len: raw.len() }
+    (loc, at + raw.len())
+}
+
+priv fn ht_make_entry(
+    id: HeadId,
+    default_scope: blood_core.ContentDigest,
+    snap: blood_core.Snapshot,
+    gen: u64,
+) -> HeadEntry {
+    HeadEntry {
+        id,
+        snapshot: snap,
+        fence: blood_core.PublishFence {
+            scope: head_scope_of(default_scope, id),
+            head: snap.id(),
+            generation: blood_core.CheckoutGen { value: gen },
+            exact: store_exact(snap.image, gen),
+        },
+        issued: gen,
+    }
+}
+
+priv fn ht_recover_corrupt(
+    dir: str,
+    head: HeadId,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    try {
+        let _ = ht_recover_tip(dir, head)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        err => fail err
+    }
+}
+
+test "HEAD envelope fits well under 1024 bytes and head_scope separates variants" {
+    let max_d = blood_core.ContentDigest {
+        a: std.u64.MAX, b: std.u64.MAX, c: std.u64.MAX, d: std.u64.MAX,
+    }
+    let worst = Anchor {
+        format: MAX_BASE_FORMAT,
+        serial: std.u64.MAX,
+        fence: blood_core.PublishFence {
+            scope: max_d,
+            head: blood_core.SnapshotId { root: max_d },
+            generation: blood_core.CheckoutGen { value: std.u64.MAX },
+            exact: max_d,
+        },
+        journal: std.u64.MAX,
+        extent: std.u64.MAX,
+        checksum: max_d,
+        log_gen: std.u64.MAX,
+        std_genesis: .Some(blood_core.SnapshotId { root: max_d }),
+        heads: .Some(Locator { address: max_d, at: std.u64.MAX - 100, len: 100 }),
+    }
+    let encoded = head_bytes(worst)
+    assert encoded.len() < 1024
+    assert read_head(encoded.view_of())? == worst
+
+    // Genesis Frame wire encoding keeps HeadId.Default as a single zero byte.
+    assert blood_core.packed(HeadId.Default) == [0u8]
+
+    let d1 = ht_digest(10)
+    let d2 = ht_digest(20)
+    let s_def = ht_head_scope(7, "main", .Default)
+    let s_pkg1 = ht_head_scope(7, "main", .Pkg(d1))
+    let s_pkg2 = ht_head_scope(7, "main", .Pkg(d2))
+    let s_bld1 = ht_head_scope(7, "main", .TargetBuild(d1))
+    let s_other_branch = ht_head_scope(7, "other", .Pkg(d1))
+    assert s_def == branch_scope(7, "main")
+    assert s_pkg1 != s_def && s_bld1 != s_def
+    assert s_pkg1 != s_bld1 && s_pkg1 != s_pkg2
+    assert s_pkg1 != s_other_branch
+
+    // Derived Ord keeps Default < Pkg(_) < TargetBuild(_) strictly total.
+    let ordered = [
+        HeadId.Default, HeadId.Pkg(d1), HeadId.Pkg(d2),
+        HeadId.TargetBuild(d1), HeadId.TargetBuild(d2),
+    ]
+    for i in 0..ordered.len() {
+        assert ordered[i].cmp(ordered[i]) is .Equal
+        for j in (i + 1)..ordered.len() {
+            assert ordered[i].cmp(ordered[j]) is .Less
+            assert ordered[j].cmp(ordered[i]) is .Greater
+        }
+    }
+}
+
+test "cold store first commit on Pkg leaves Default empty with zero HeadTable reads" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let dir = "/cold-pkg"
+            initialize(dir, 7, "main", mut cuts)?
+            let init_anchor = disk_anchor(dir)?
+            assert init_anchor.log_gen == 0 && init_anchor.heads is .None
+            assert init_anchor.std_genesis is .None
+
+            let pkg_a = HeadId.Pkg(ht_digest(1))
+            let sa = ht_recover_tip(dir, pkg_a)?
+            assert sa.head == pkg_a
+            assert sa.owner().generation.value == 0
+            assert sa.owner().scope == ht_head_scope(7, "main", pkg_a)
+            assert sa.current() == genesis()
+            assert sa.view().fence() == sa.owner()
+
+            let tip_a = commit_created_def(mut sa, "alpha", b"a1", mut cuts)?
+            assert sa.anchor.log_gen == 1
+            assert sa.owner().generation.value == 1
+            assert sa.owner().head == tip_a.id()
+            assert sa.view().fence() == sa.owner()
+
+            let after = disk_anchor(dir)?
+            assert after.log_gen == 1
+            assert after.fence == init_anchor.fence
+            assert after.fence.generation.value == 0
+            assert after.fence.head == genesis().id()
+            assert after.heads is .Some(_)
+
+            // Default recover_tip reads only HEAD + journal (0 index/object reads -> 0 HeadTable).
+            let sd = recover_tip(dir)?
+            assert sd.head is .Default
+            assert sd.current() == genesis()
+            assert sd.owner() == init_anchor.fence
+            assert sd.view().fence() == init_anchor.fence
+            assert sd.reads().index == 0 && sd.reads().objects == 0
+            assert sd.current_on_disk()?
+
+            // Full Default recovery also skips HeadTable.
+            let sd_full = recover(dir)?
+            assert sd_full.current() == genesis()
+            assert sd_full.reads().index == 0 && sd_full.reads().objects == 0
+
+            // Thin and full Pkg(a) recovery see Pkg(a)'s def and generation 1.
+            let ra_thin = ht_recover_tip(dir, pkg_a)?
+            assert ra_thin.current() == tip_a
+            assert ra_thin.owner() == sa.owner()
+            assert ra_thin.view().fence() == sa.owner()
+            assert ra_thin.admit_catalog()?.len() == 1
+
+            let ra_full = ht_recover_full(dir, pkg_a)?
+            assert ra_full.current() == tip_a
+            assert ra_full.owner() == sa.owner()
+            assert ra_full.admit_catalog()?.len() == 1
+            ra_full.audit()?
+        }
+    }
+}
+
+test "interleaved commits across named heads and Default isolate cursors and never reuse DefIds" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let dir = "/interleave"
+            initialize(dir, 7, "main", mut cuts)?
+            let d_a = ht_digest(100)
+            let d_b = ht_digest(200)
+            let pkg_a = HeadId.Pkg(d_a)
+            let bld_a = HeadId.TargetBuild(d_a)
+            let pkg_b = HeadId.Pkg(d_b)
+
+            let d_watch = recover_tip(dir)?
+
+            // 1. Pkg(a) -> gen 1, lo 1
+            let sa1 = ht_recover_tip(dir, pkg_a)?
+            let tip_a1 = commit_created_def(mut sa1, "fa", b"1", mut cuts)?
+            assert sa1.owner().generation.value == 1
+            let a_watch = ht_recover_tip(dir, pkg_a)?
+            assert d_watch.current_on_disk()?
+            assert !d_watch.anchor_current_on_disk()?
+
+            // 2. TargetBuild(a) -> gen 2, lo 2 (distinct from Pkg(a))
+            let sbld = ht_recover_tip(dir, bld_a)?
+            assert sbld.current() == genesis()
+            let tip_bld = commit_created_def(mut sbld, "fbld", b"2", mut cuts)?
+            assert sbld.owner().generation.value == 2
+            assert a_watch.current_on_disk()?
+            assert !a_watch.anchor_current_on_disk()?
+            assert d_watch.current_on_disk()?
+
+            // 3. Pkg(b) -> gen 3, lo 3
+            let sb = ht_recover_tip(dir, pkg_b)?
+            let tip_b = commit_created_def(mut sb, "fb", b"3", mut cuts)?
+            assert sb.owner().generation.value == 3
+            assert a_watch.current_on_disk()?
+            assert d_watch.current_on_disk()?
+
+            // 4. Default -> gen 4, lo 4 (strictly greater than Pkg(a), preserves all named heads)
+            let sd = recover_tip(dir)?
+            let tip_d = commit_created_def(mut sd, "fd", b"4", mut cuts)?
+            assert sd.owner().generation.value == 4
+            assert sd.owner().generation.value > a_watch.owner().generation.value
+            assert !d_watch.current_on_disk()?
+            assert a_watch.current_on_disk()?
+            let d_watch2 = recover_tip(dir)?
+
+            // 5. Pkg(a) second commit -> gen 5, lo 5 (parent is tip_a1, NOT tip_d!)
+            let sa2 = ht_recover_tip(dir, pkg_a)?
+            assert sa2.current() == tip_a1
+            assert sa2.view().fence() == a_watch.owner()
+            let .Ok(tip_a2) = sa2.prepare(tip_a1, [k2_create(0, "fa2", b"5", [])])?
+                else { fail damaged() }
+            assert tip_a2.parents == .One(tip_a1.id())
+            sa2.publish(mut cuts)?
+            assert sa2.owner().generation.value == 5
+            assert !a_watch.current_on_disk()?
+            assert d_watch2.current_on_disk()?
+            assert !d_watch2.anchor_current_on_disk()?
+
+            // Verify disjoint, strictly monotonic DefIds and zero cross-head leakage.
+            let ra = ht_recover_tip(dir, pkg_a)?
+            let rb = ht_recover_tip(dir, pkg_b)?
+            let rbl = ht_recover_tip(dir, bld_a)?
+            let rd = recover_tip(dir)?
+            let ca = ra.admit_catalog()?
+            let cb = rb.admit_catalog()?
+            let cbl = rbl.admit_catalog()?
+            let cd = rd.admit_catalog()?
+            assert ca.len() == 2 && cb.len() == 1 && cbl.len() == 1 && cd.len() == 1
+            let seen: Set<blood_core.DefId> = []
+            for e in ca { assert seen.insert(e.id) }
+            for e in cb { assert seen.insert(e.id) }
+            for e in cbl { assert seen.insert(e.id) }
+            for e in cd { assert seen.insert(e.id) }
+            assert seen.len() == 5
+            assert cbl[0].id == blood_core.DefId { hi: 7, lo: 2 }
+            assert cb[0].id == blood_core.DefId { hi: 7, lo: 3 }
+            assert cd[0].id == blood_core.DefId { hi: 7, lo: 4 }
+            assert rb.current() == tip_b && rbl.current() == tip_bld && rd.current() == tip_d
+
+            // admit_delta across interleaved commits on other heads yields only Pkg(a)'s new def.
+            let ra_delta = ht_recover_tip(dir, pkg_a)?
+            ra_delta.admit_delta(tip_a1.id())?
+            let view = blood_core.SnapshotSource.pin(ra_delta.view(), .Some(tip_a1.id()))?
+            let .Changes { events, .. } = view.delta else { fail damaged() }
+            assert events == [.Create(blood_core.DefId { hi: 7, lo: 5 })]
+
+            // release_heap preserves selected head and fence while invalidating view().fence().
+            let want_owner = ra_delta.owner()
+            ra_delta.release_heap()
+            assert ra_delta.head == pkg_a
+            assert ra_delta.owner() == want_owner
+            assert ra_delta.view().fence() != ra_delta.owner()
+            assert ra_delta.current_on_disk()?
+
+            rd.audit()?
+        }
+    }
+}
+
+test "concurrent commits on different heads fail closed with Superseded" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let dir = "/conflict"
+            initialize(dir, 7, "main", mut cuts)?
+            let pkg_a = HeadId.Pkg(ht_digest(1))
+            let pkg_b = HeadId.Pkg(ht_digest(2))
+
+            // Seed Default at gen 1 so reanchor_if_same_fence's gen > 0 branch is exercised.
+            let _ = ht_publish_one(dir, .Default, "d0", b"0", mut cuts)?
+
+            let stale_a = ht_recover_tip(dir, pkg_a)?
+            let stale_d = recover_tip(dir)?
+            let sb = ht_recover_tip(dir, pkg_b)?
+
+            let .Ok(_) = stale_a.prepare(stale_a.current(), [k2_create(0, "a", b"1", [])])?
+                else { fail damaged() }
+            let .Ok(_) = stale_d.prepare(stale_d.current(), [k2_create(0, "d1", b"2", [])])?
+                else { fail damaged() }
+            let .Ok(_) = sb.prepare(sb.current(), [k2_create(0, "b", b"3", [])])?
+                else { fail damaged() }
+
+            sb.publish(mut cuts)?
+            assert !sb.is_compaction_of(stale_d.anchor())
+            assert !(reanchor_if_same_fence(mut stale_d)?)
+            assert publish_fault(mut stale_a, mut cuts, .Superseded)?
+            assert publish_fault(mut stale_d, mut cuts, .Superseded)?
+        }
+    }
+}
+
+test "multi-head compaction from Default and Pkg preserves heads, reanchors, and extends tail" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let dir = "/compact-heads"
+            initialize(dir, 7, "main", mut cuts)?
+            let pkg_a = HeadId.Pkg(ht_digest(11))
+            let pkg_b = HeadId.Pkg(ht_digest(22))
+            let bld_a = HeadId.TargetBuild(ht_digest(11))
+
+            let tip_a1 = ht_publish_one(dir, pkg_a, "a1", b"aa", mut cuts)?
+
+            let tip_b1 = ht_publish_one(dir, pkg_b, "b1", b"bb", mut cuts)?
+
+            // Compact from Default while Default is still at generation 0!
+            let pre_a = ht_recover_tip(dir, pkg_a)?
+            let pre_anchor = pre_a.anchor()
+            let sd = recover_tip(dir)?
+            sd.compact(mut cuts)?
+            assert sd.anchor().format == BASE_FORMAT + 1
+            assert sd.anchor().log_gen == 2
+            assert sd.anchor().fence.generation.value == 0
+            assert sd.is_compaction_of(pre_anchor)
+            assert heads_same_content(sd.anchor().heads, pre_anchor.heads)
+            assert pre_a.current_on_disk()?
+            assert reanchor_if_same_fence(mut pre_a)?
+            assert pre_a.anchor() == sd.anchor()
+            sd.audit()?
+
+            // Extend WAL tail after compaction on Default and TargetBuild(a).
+            let tip_d1 = ht_publish_one(dir, .Default, "d1", b"dd", mut cuts)?
+
+            let tip_bl1 = ht_publish_one(dir, bld_a, "bl1", b"cc", mut cuts)?
+
+            // Compact from Pkg(a) (non-Default, not the latest commit).
+            let pre_d = recover_tip(dir)?
+            let pre_anchor2 = pre_d.anchor()
+            let sa_cmp = ht_recover_tip(dir, pkg_a)?
+            sa_cmp.compact(mut cuts)?
+            assert sa_cmp.anchor().format == BASE_FORMAT + 2
+            assert sa_cmp.anchor().log_gen == 4
+            assert sa_cmp.is_compaction_of(pre_anchor2)
+            assert sa_cmp.current() == tip_a1
+            assert reanchor_if_same_fence(mut pre_d)?
+            assert pre_d.anchor() == sa_cmp.anchor()
+
+            // Compacting publish triggered directly from Pkg(a).
+            let .Ok(tip_a2) = sa_cmp.prepare(tip_a1, [k2_create(0, "a2", b"a2", [])])?
+                else { fail damaged() }
+            swap_checkpoint(mut sa_cmp, true, mut cuts)?
+            assert sa_cmp.anchor().format == BASE_FORMAT + 3
+            assert sa_cmp.anchor().log_gen == 5
+            assert sa_cmp.owner().generation.value == 5
+            assert sa_cmp.current() == tip_a2
+
+            // Verify all heads after compaction + one more WAL tail commit on Pkg(b).
+            let sb2 = ht_recover_tip(dir, pkg_b)?
+            assert sb2.current() == tip_b1
+            let tip_b2 = commit_created_def(mut sb2, "b2", b"b2", mut cuts)?
+
+            let va = ht_recover_tip(dir, pkg_a)?
+            let vb = ht_recover_tip(dir, pkg_b)?
+            let vbl = ht_recover_tip(dir, bld_a)?
+            let vd = recover_tip(dir)?
+            assert va.current() == tip_a2 && va.admit_catalog()?.len() == 2
+            assert vb.current() == tip_b2 && vb.admit_catalog()?.len() == 2
+            assert vbl.current() == tip_bl1 && vbl.admit_catalog()?.len() == 1
+            assert vd.current() == tip_d1 && vd.admit_catalog()?.len() == 1
+            vd.audit()?
+        }
+    }
+}
+
+test "Cuts crash atomicity on Pkg commit leaves exact pre or post state" {
+    let pkg_a = HeadId.Pkg(ht_digest(77))
+    let probe_steps = 0u64
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let init_cuts = Cuts {}
+            initialize("/probe", 7, "main", mut init_cuts)?
+            let s = ht_recover_tip("/probe", pkg_a)?
+            let run_cuts = Cuts {}
+            let _ = commit_created_def(mut s, "p", b"val", mut run_cuts)?
+            probe_steps = run_cuts.steps
+        }
+    }
+    assert probe_steps > 0
+    for stop in 1u64..probe_steps + 2u64 {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Process.Test } {
+                let dir = "/cut"
+                let init_cuts = Cuts {}
+                initialize(dir, 7, "main", mut init_cuts)?
+                let pre_d = disk_anchor(dir)?
+                let s = ht_recover_tip(dir, pkg_a)?
+                let .Ok(tip_a) = s.prepare(s.current(), [k2_create(0, "p", b"val", [])])?
+                    else { fail damaged() }
+                let want_fence = s.view().fence()
+                let cut = Cuts { stop }
+                let _: Option<()> = try s.publish(mut cut)
+
+                let rd = recover_tip(dir)?
+                assert rd.current() == genesis()
+                assert rd.owner() == pre_d.fence
+                let ra = ht_recover_tip(dir, pkg_a)?
+                if ra.anchor.log_gen == 0 {
+                    assert disk_anchor(dir)? == pre_d
+                    assert ra.current() == genesis()
+                    assert ra.owner().generation.value == 0
+                } else {
+                    assert ra.anchor.log_gen == 1
+                    assert ra.current() == tip_a
+                    assert ra.owner() == want_fence
+                    assert ra.admit_catalog()?.len() == 1
+                }
+                rd.audit()?
+            }
+        }
+    }
+}
+
+test "HeadTable and Anchor corruption fail closed with DiskFault.Corrupt" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let dir = "/corrupt"
+            initialize(dir, 7, "main", mut cuts)?
+            let scope = branch_scope(7, "main")
+            let id1 = HeadId.Pkg(ht_digest(1))
+            let id2 = HeadId.Pkg(ht_digest(2))
+            let snap1 = ht_publish_one(dir, id1, "x", b"1", mut cuts)?
+            let good_anchor = disk_anchor(dir)?
+            let .Some(good_loc) = good_anchor.heads else { fail damaged() }
+
+            let fd = std.sys.Fs.open("/tables.bin", .ReadWriteCreateNoFollow)?
+            defer std.sys.close_quiet(move fd)
+            let cur = 0u64
+
+            let bad_head = ht_make_entry(id1, scope, snap1, 1)
+            bad_head.fence.head = genesis().id()
+            let bad_scope = ht_make_entry(id1, scope, snap1, 1)
+            bad_scope.fence.scope = scope
+            let bad_exact = ht_make_entry(id1, scope, snap1, 1)
+            bad_exact.fence.exact = ht_digest(777)
+            let bad_tables: Vec<(str, Vec<HeadEntry>)> = [
+                ("empty", []),
+                ("default head", [ht_make_entry(.Default, scope, snap1, 1)]),
+                ("unsorted", [
+                    ht_make_entry(id2, scope, snap1, 1), ht_make_entry(id1, scope, snap1, 2),
+                ]),
+                ("duplicate", [
+                    ht_make_entry(id1, scope, snap1, 1), ht_make_entry(id1, scope, snap1, 2),
+                ]),
+                ("gen above log_gen", [ht_make_entry(id1, scope, snap1, 6)]),
+                ("gen zero", [ht_make_entry(id1, scope, snap1, 0)]),
+                ("mismatched fence.head", [bad_head]),
+                ("wrong fence.scope", [bad_scope]),
+                ("wrong fence.exact", [bad_exact]),
+            ]
+            for (label, entries) in move bad_tables {
+                let (loc, next_cur) = ht_write_table_blob(fd, cur, entries)?
+                cur = next_cur
+                std.test.assert_msg(ht_read_table_corrupt(fd, loc, cur, scope, 5)?, label)
+            }
+
+            // Out-of-bounds Locator (at + len > extent and u64 overflow) and bad address
+            let (loc_ok, c9) = ht_write_table_blob(fd, cur, [ht_make_entry(id1, scope, snap1, 1)])?
+            cur = c9
+            assert ht_read_table_corrupt(fd, loc_ok, cur - 1, scope, 5)?
+            let loc_ovf = Locator { address: loc_ok.address, at: std.u64.MAX - 10, len: 64 }
+            assert ht_read_table_corrupt(fd, loc_ovf, std.u64.MAX, scope, 5)?
+            let loc_bad_addr = Locator { address: ht_digest(999), ..loc_ok }
+            assert ht_read_table_corrupt(fd, loc_bad_addr, cur, scope, 5)?
+            assert ht_read_table_corrupt(fd, loc_ok, cur, scope, 5, 0)?
+
+            // Tampered HeadTable byte on disk (Default still opens without reading HeadTable;
+            // Pkg(id1) fails closed with Corrupt).
+            let obj_path = part_path(dir, good_anchor.format, "objects")
+            let obj_bytes = std.sys.Fs.read(obj_path)?
+            obj_bytes[good_loc.at + 8] = obj_bytes[good_loc.at + 8] ^ 0xffu8
+            std.sys.Fs.write(obj_path, obj_bytes)?
+            assert recover_tip(dir)?.current() == genesis()
+            assert ht_recover_corrupt(dir, id1)?
+
+            // Anchor invariants: log_gen == 0 with heads: .Some or fence.generation > 0,
+            // and out-of-bounds/overflowing heads Locator.
+            let g_fence = Store.new(7, "main").fence()
+            let base_a = Anchor {
+                format: WAL_FORMAT, serial: 1, fence: g_fence, journal: 64, extent: 200,
+                checksum: ht_digest(5), log_gen: 0, std_genesis: .None, heads: .None,
+            }
+            assert read_head(head_bytes(base_a).view_of())? == base_a
+            let a_heads = Anchor {
+                heads: .Some(Locator { address: ht_digest(6), at: 0, len: 64 }), ..base_a
+            }
+            assert ht_read_head_corrupt(head_bytes(a_heads).view_of())
+            let a_sg = Anchor { std_genesis: .Some(snap1.id()), ..base_a }
+            assert ht_read_head_corrupt(head_bytes(a_sg).view_of())
+            let a_gen = Anchor {
+                fence: blood_core.PublishFence {
+                    generation: blood_core.CheckoutGen { value: 1 }, ..g_fence
+                },
+                ..base_a
+            }
+            assert ht_read_head_corrupt(head_bytes(a_gen).view_of())
+            let a_ovf = Anchor { serial: 2, log_gen: 1, heads: .Some(loc_ovf), ..base_a }
+            assert ht_read_head_corrupt(head_bytes(a_ovf).view_of())
+        }
+    }
+}
+
+test "std_genesis pins backing on first Pkg commit, shares std DefIds, and clears on reset" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let (key1, std_base) = genesis_fixture()?
+            let (key2, _) = genesis_fixture_at("/seed2", "/cache2", b"body2", b"v2")?
+            let std_id = blood_core.DefId { hi: 29, lo: 1 }
+            let cuts = Cuts {}
+            let dir = "/std-heads"
+            initialize(dir, 7, "main", mut cuts)?
+            assert backing_presence(dir)? is .Cold
+
+            let pkg_a = HeadId.Pkg(ht_digest(1))
+            let pkg_b = HeadId.Pkg(ht_digest(2))
+
+            // First commit is Pkg(a) mounting std-store.
+            let sa = ht_recover_tip(dir, pkg_a)?
+            let tip_a = mount_genesis_app(mut sa, "/cache", key1, "app_a", b"a")?
+            sa.publish(mut cuts)?
+            assert sa.anchor.log_gen == 1
+            assert sa.anchor.std_genesis == .Some(std_base.id())
+            assert sa.anchor().fence.generation.value == 0
+            assert backing_presence(dir)? is .Backed
+            assert sa.backing_status()? is .Ready
+            let a_watch = ht_recover_tip(dir, pkg_a)?
+
+            // Subsequent new Pkg(b) starts directly from std_genesis and shares std_id.
+            let sb = ht_recover_tip(dir, pkg_b)?
+            assert sb.current() == std_base
+            assert sb.owner().generation.value == 0
+            assert sb.owner().head == std_base.id()
+            assert sb.view().fence() == sb.owner()
+            // Cannot re-run prepare_genesis once log_gen > 0.
+            let g_dup = open_fixture(key1, 29)?
+            assert sb.prepare_genesis(move g_dup, [])? is .Err(.InvalidBatch)
+            let .Ok(tip_b) = sb.prepare(
+                std_base, [k2_create(0, "app_b", b"b", [.Bound(std_id)])],
+            )? else { fail damaged() }
+            assert tip_b.parents == .One(std_base.id())
+            sb.publish(mut cuts)?
+            assert sb.anchor.log_gen == 2
+            assert sb.anchor.std_genesis == .Some(std_base.id())
+            assert sb.admit_catalog()?.len() == 2
+
+            // Default (still gen 0) sees std_genesis and forks from it via checkout.
+            let sd = recover_tip(dir)?
+            assert sd.owner().generation.value == 0
+            assert sd.anchor.std_genesis == .Some(std_base.id())
+            sd.admit_history()?
+            let .Some(sg_snap) = sd.view().version(std_base.id()) else { fail damaged() }
+            assert sg_snap == std_base
+            sd.checkout(sg_snap)?
+            let .Ok(tip_d) = sd.prepare(
+                sg_snap, [k2_create(0, "app_d", b"d", [.Bound(std_id)])],
+            )? else { fail damaged() }
+            sd.publish(mut cuts)?
+            assert sd.admit_catalog()?.len() == 2
+            assert sd.current() == tip_d
+
+            // Compaction preserves std_genesis and all heads; audit passes.
+            sd.compact(mut cuts)?
+            assert sd.anchor.std_genesis == .Some(std_base.id())
+            assert ht_recover_tip(dir, pkg_a)?.current() == tip_a
+            assert ht_recover_tip(dir, pkg_b)?.current() == tip_b
+            sd.audit()?
+
+            // reset_stale_backing atomically clears log_gen, std_genesis, and heads.
+            let rst = ht_recover_tip(dir, pkg_a)?
+            assert rst.reset_stale_backing(key2, 7, "main", mut cuts)? is .Reset
+            let after = disk_anchor(dir)?
+            assert after.log_gen == 0
+            assert after.std_genesis is .None
+            assert after.heads is .None
+            assert after.fence.generation.value == 0
+            assert rst.head == pkg_a
+            assert rst.owner().generation.value == 0
+            assert rst.view().fence() == rst.owner()
+            assert !a_watch.current_on_disk()?
+            assert backing_presence(dir)? is .Cold
+            assert ht_recover_tip(dir, pkg_b)?.current() == genesis()
+            let after_s = recover_tip(dir)?
+            after_s.audit()?
+        }
+    }
+}
+
+@derive(Copy)
+priv enum HtGenesisOpen { Lazy, Resident }
+
+priv fn ht_seed_sealed_std_heads(
+    dir: str,
+    key1: blood_core.ContentDigest,
+    std_base: blood_core.Snapshot,
+    bk1: StdBacking,
+    mode: HtGenesisOpen,
+    mut cuts: Cuts,
+) -> (blood_core.Snapshot, blood_core.Snapshot)
+needs { std.sys.Fs, std.sys.Process }
+fails { DiskFault, std.sys.IoError, Demand, blood_core.SourceFault } {
+    let std_id = blood_core.DefId { hi: 29, lo: 1 }
+    let pkg_a = HeadId.Pkg(ht_digest(1))
+    let pkg_b = HeadId.Pkg(ht_digest(2))
+    initialize(dir, 7, "main", mut cuts)?
+    let sa = recover_tip(dir, bk1, pkg_a)?
+    let g1 = match mode {
+        .Lazy => StdGenesis.open_lazy("/sys1", key1, 29)?
+        .Resident => StdGenesis.open("/sys1", key1, 29)?
+    }
+    let .Ok(tip_a) = sa.prepare_genesis(
+        move g1, [k2_create(0, "app_a", b"a", [.Bound(std_id)])],
+    )? else { fail damaged() }
+    if tip_a.image.definitions == std_base.image.definitions { fail damaged() }
+    sa.publish(mut cuts)?
+
+    // Fork Pkg(b) and Default from std_genesis with asset-only edits so both keep
+    // std_base.image.definitions (which Pkg(a)'s first commit replaced).
+    let path_b = blood_core.WorkspacePath.parse("b.txt") ?? fail damaged()
+    let spec_b = blood_core.AssetSpec {
+        path: path_b, kind: .Binary, mode: .Regular, stability: .Sealed,
+    }
+    let sb = recover_tip(dir, bk1, pkg_b)?
+    let .Ok(tip_b) = sb.prepare(std_base, [.PutAsset { spec: spec_b, bytes: b"b" }])?
+        else { fail damaged() }
+    if tip_b.image.definitions != std_base.image.definitions { fail damaged() }
+    sb.publish(mut cuts)?
+
+    let path_d = blood_core.WorkspacePath.parse("d.txt") ?? fail damaged()
+    let spec_d = blood_core.AssetSpec {
+        path: path_d, kind: .Binary, mode: .Regular, stability: .Sealed,
+    }
+    let sd = recover_tip(dir, bk1, .Default)?
+    sd.admit_history()?
+    let .Some(sg_snap) = sd.view().version(std_base.id()) else { fail damaged() }
+    sd.checkout(sg_snap)?
+    let .Ok(tip_d) = sd.prepare(sg_snap, [.PutAsset { spec: spec_d, bytes: b"d" }])?
+        else { fail damaged() }
+    if tip_d.image.definitions != std_base.image.definitions { fail damaged() }
+    sd.publish(mut cuts)?
+    (tip_b, tip_d)
+}
+
+test "backing.seal keeps std_genesis roots local for absent and forked head recovery and reset" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let (key1, std_base) = genesis_fixture_at("/seed1", "/sys1", b"body1", b"v1")?
+        let (key2, _) = genesis_fixture_at("/seed2", "/sys2", b"body2", b"v2")?
+        let bk1 = StdBacking.new(.Some("/sys1"))
+        let bk2 = StdBacking.new(.Some("/sys2"))
+        let bk_empty = StdBacking.empty()
+        let bk_missing = StdBacking.new(.Some("/sys-missing"))
+        let zero = blood_core.ContentDigest.zero()
+        let pkg_b = HeadId.Pkg(ht_digest(2))
+        let pkg_c = HeadId.Pkg(ht_digest(3))
+        let cuts = Cuts {}
+
+        for (tag, mode) in [("lazy", HtGenesisOpen.Lazy), ("res", HtGenesisOpen.Resident)] {
+            let dir = "/sealed-$tag"
+            let (tip_b, tip_d) = ht_seed_sealed_std_heads(dir, key1, std_base, bk1, mode, mut cuts)?
+            assert std.sys.Fs.exists("$dir/backing.seal")?
+            assert !std.sys.Fs.exists("$dir/backing")?
+            assert disk_anchor(dir)?.std_genesis == .Some(std_base.id())
+
+            // Before and after compaction, recover_tip loads only local root pages even when the
+            // sealed std backing is omitted, missing, or points at a different seal.
+            for pass in 0u64..2u64 {
+                if pass == 1u64 {
+                    let sc = recover_tip(dir, bk1, .Default)?
+                    sc.compact(mut cuts)?
+                }
+                for bk in [bk_empty.clone(), bk_missing.clone(), bk2.clone()] {
+                    assert recover_tip(dir, bk, pkg_c)?.current() == std_base
+                    assert recover_tip(dir, bk, pkg_b)?.current() == tip_b
+                    assert recover_tip(dir, bk, .Default)?.current() == tip_d
+                }
+            }
+
+            // reset_stale_backing succeeds from an absent named head, a forked named head, and a
+            // forked Default head across missing, other-seal, and omitted StdBacking.
+            let cases = [
+                ("abs-miss", pkg_c, bk_missing.clone(), key1),
+                ("abs-other", pkg_c, bk2.clone(), key2),
+                ("fork-miss", pkg_b, bk_missing.clone(), key1),
+                ("fork-other", pkg_b, bk2.clone(), key2),
+                ("def-empty", HeadId.Default, bk_empty.clone(), zero),
+            ]
+            for (name, head, bk, want) in cases {
+                let rdir = "/reset-$tag-$name"
+                let _ = ht_seed_sealed_std_heads(rdir, key1, std_base, bk1, mode, mut cuts)?
+                let rs = recover_tip(rdir, bk, head)?
+                assert rs.reset_stale_backing(want, 7, "main", mut cuts)? is .Reset
+                let after = disk_anchor(rdir)?
+                assert after.log_gen == 0 && after.std_genesis is .None && after.heads is .None
+                assert !std.sys.Fs.exists("$rdir/backing.seal")?
+                assert std.sys.Fs.exists("/sys1/backing.pack")?
+            }
+        }
+
+        // A private `$dir/backing` store retains its own pack locally, so absent and forked
+        // heads recover (before and after compaction) and reset even after `/sys1` is gone.
+        let pdir = "/priv-heads"
+        let (ptip_b, ptip_d) = ht_seed_sealed_std_heads(
+            pdir, key1, std_base, bk_empty, .Lazy, mut cuts,
+        )?
+        assert std.sys.Fs.exists("$pdir/backing")? && !std.sys.Fs.exists("$pdir/backing.seal")?
+        std.sys.Fs.remove("/sys1/backing.pack")?
+        for pass in 0u64..2u64 {
+            if pass == 1u64 {
+                let pc = recover_tip(pdir, bk_empty, .Default)?
+                pc.compact(mut cuts)?
+            }
+            assert recover_tip(pdir, bk_missing, pkg_c)?.current() == std_base
+            assert recover_tip(pdir, bk2, pkg_b)?.current() == ptip_b
+            assert recover_tip(pdir, bk_empty, .Default)?.current() == ptip_d
+        }
+        let prs = recover_tip(pdir, bk2, pkg_c)?
+        assert prs.reset_stale_backing(key2, 7, "main", mut cuts)? is .Reset
+        assert !std.sys.Fs.exists("$pdir/backing")? && disk_anchor(pdir)?.std_genesis is .None
+    }
+}
+test "legacy WAL_FORMAT, BASE_FORMAT, and HEAD_DOMAIN are rejected as Corrupt" {
+    let old_wal = 0x4b325704u64
+    let old_base = 0x4b32570500000000u64
+    let store = Store.new(7, "main")
+    let good = Anchor {
+        format: WAL_FORMAT, serial: 1, fence: store.fence(), journal: 64, extent: 0,
+        checksum: ht_digest(1), log_gen: 0, std_genesis: .None, heads: .None,
+    }
+    assert ht_read_head_corrupt(head_bytes(Anchor { format: old_wal, ..good }).view_of())
+    assert ht_read_head_corrupt(head_bytes(Anchor { format: old_base + 1, ..good }).view_of())
+    let old_domain_head = envelope("k2.wal.head.v4", blood_core.packed(good))
+    assert ht_read_head_corrupt(old_domain_head.view_of())
+
+    let old_frame = Frame {
+        format: old_wal, serial: 1, previous: blood_core.ContentDigest.zero(),
+        expected: .None, fence: store.fence(), writer: 7, issued: 0,
+        start: 0, end: 0, directory: [], log_gen: 0, added: [],
+    }
+    assert (try validate_frame(old_frame, .None, store)) is .Err(.Corrupt)
+}
+
+priv fn ht_compact_corrupt(
+    mut s: Session,
+    mut cuts: Cuts,
+) -> bool needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    try { s.compact(mut cuts)?; false } catch {
+        DiskFault.Corrupt => true
+        err => fail err
+    }
+}
+
+priv fn ht_prepare_corrupt(
+    mut s: Session,
+    name: str,
+    body: [u8],
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    try {
+        let _ = s.prepare(s.current(), [k2_create(0, name, body.to_vec(), [])])?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        err => fail err
+    }
+}
+
+priv fn ht_checkout_corrupt(
+    mut s: Session,
+    at: blood_core.Snapshot,
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    try {
+        s.checkout(at)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        err => fail err
+    }
+}
+
+priv fn ht_write_raw_base(
+    dir: str,
+    forged: Base,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr = envelope(BASE_HEADER_DOMAIN, blood_core.packed(forged))
+    let anchor = Anchor {
+        format: forged.format, serial: forged.serial, fence: forged.fence,
+        journal: hdr.len(), extent: base_extent(forged),
+        checksum: blood_core.digest("k2.base.link.v1", hdr.view_of()),
+        log_gen: forged.log_gen, std_genesis: forged.std_genesis, heads: forged.heads,
+    }
+    std.sys.Fs.write(part_path(dir, forged.format, "journal"), hdr)?
+    std.sys.Fs.write("$dir/HEAD", head_bytes(anchor))?
+}
+
+priv fn ht_last_frame(
+    dir: str,
+    anchor: Anchor,
+) -> (Vec<u8>, u64, Frame) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let wal = std.sys.Fs.read(part_path(dir, anchor.format, "journal"))?
+    let at = 0u64
+    let last_at = 0u64
+    let last_len = 0u64
+    while at < anchor.journal {
+        let n = record_length(wal.view_of()[at..anchor.journal])?
+        last_at = at
+        last_len = n
+        at += n
+    }
+    let frame = open_envelope<Frame>(FRAME_DOMAIN, wal.view_of()[last_at..last_at + last_len])?
+    (wal, last_at, frame)
+}
+
+priv fn ht_reseal_last_frame(
+    dir: str,
+    anchor: Anchor,
+    wal_prefix: [u8],
+    frame: Frame,
+) -> Anchor needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = wal_frame(frame)
+    let out = std.bytes.Bytes.with_capacity(wal_prefix.len() + raw.len())
+    out.push_bytes(wal_prefix)
+    out.push_bytes(raw.view_of())
+    let next = Anchor {
+        journal: out.len(), extent: frame.end, checksum: wal_address(raw.view_of()),
+        heads: frame.heads, ..anchor
+    }
+    std.sys.Fs.write(part_path(dir, anchor.format, "journal"), out.into_vec())?
+    std.sys.Fs.write("$dir/HEAD", head_bytes(next))?
+    next
+}
+
+priv fn commit_created_def(mut s: Session, name: str, body: [u8], mut cuts: Cuts)
+-> blood_core.Snapshot needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    let .Ok(tip) = s.prepare(s.current(), [k2_create(0, name, body.to_vec(), [])])?
+        else { fail DiskFault.Corrupt }
+    s.publish(mut cuts)?
+    tip
+}
+
+priv fn ht_publish_one(
+    dir: str,
+    head: HeadId,
+    name: str,
+    body: [u8],
+    mut cuts: Cuts,
+) -> blood_core.Snapshot needs { std.sys.Fs, std.sys.Process }
+fails { DiskFault, std.sys.IoError } {
+    let s = ht_recover_tip(dir, head)?
+    commit_created_def(mut s, name, body, mut cuts)?
+}
+
+test "forged checkpoint allocator watermark and older Default fence are rejected" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let pkg_a = HeadId.Pkg(ht_digest(1))
+
+            // Default stays at gen 0 while Pkg(A) commits at gen 1 (issued = 1).
+            let d0 = "/wm-gen0"
+            initialize(d0, 7, "main", mut cuts)?
+            let _ = ht_publish_one(d0, pkg_a, "a", b"1", mut cuts)?
+            let c0 = recover_tip(d0)?
+            c0.compact(mut cuts)?
+            let .Some(b0) = c0.base else { fail damaged() }
+            assert b0.issued == 1 && b0.default_issued == 0
+
+            // Rewinding issued alone fails immediately on Default and named recovery.
+            ht_write_raw_base(d0, Base { issued: 0, ..b0.clone() })?
+            assert ht_recover_corrupt(d0, .Default)?
+            assert ht_recover_corrupt(d0, pkg_a)?
+
+            // Valid compacted store: lazy Default open (0 table reads), then prepare and
+            // publish allocate (7, 2) without colliding with Pkg(A)'s (7, 1).
+            let dok = "/wm-ok"
+            initialize(dok, 7, "main", mut cuts)?
+            let _ = ht_publish_one(dok, pkg_a, "a", b"1", mut cuts)?
+            let cok = recover_tip(dok)?
+            cok.compact(mut cuts)?
+            let sok = recover_tip(dok)?
+            assert sok.reads().index == 0 && sok.reads().objects == 0
+            let _ = commit_created_def(mut sok, "d", b"2", mut cuts)?
+            let cat_ok = sok.admit_catalog()?
+            assert cat_ok.len() == 1 && cat_ok[0].id == blood_core.DefId { hi: 7, lo: 2 }
+
+            // Rewinding issued AND recomputing latest_exact still fails against HeadTable
+            // on named recovery, Default audit, compact, prepare, checkout, and publish.
+            let fake_exact = store_exact(b0.latest_image, 0)
+            ht_write_raw_base(d0, Base { issued: 0, latest_exact: fake_exact, ..b0.clone() })?
+            let head0 = std.sys.Fs.read("$d0/HEAD")?
+            let anchor0 = disk_anchor(d0)?
+            assert ht_recover_corrupt(d0, pkg_a)?
+            let sd0 = recover_tip(d0)?
+            assert sd0.reads().index == 0 && sd0.reads().objects == 0
+            assert audit_fault(mut sd0, .Corrupt)?
+            let sc0 = recover_tip(d0)?
+            assert ht_compact_corrupt(mut sc0, mut cuts)?
+            let sp0 = recover_tip(d0)?
+            assert sp0.reads().index == 0 && sp0.reads().objects == 0
+            let fence0 = sp0.view().fence()
+            assert ht_prepare_corrupt(mut sp0, "dup", b"x")?
+            assert sp0.view().fence() == fence0 && sp0.store.issued == 0
+            assert std.sys.Fs.read("$d0/HEAD")? == head0 && disk_anchor(d0)? == anchor0
+            let sk0 = recover_tip(d0)?
+            assert ht_checkout_corrupt(mut sk0, genesis())?
+            assert sk0.view().fence() == fence0 && std.sys.Fs.read("$d0/HEAD")? == head0
+            let sb0 = recover_tip(d0)?
+            let st0 = sb0.swap_view(Store.new(7, "tmp"))
+            let .Ok(_) = blood_core.BloodStore.commit_batch(
+                mut st0, st0.head(), [k2_create(0, "dup", b"x", [])],
+            ) else { fail damaged() }
+            st0.serial = sb0.anchor.log_gen + 1
+            let _ = sb0.swap_view(move st0)
+            assert publish_fault(mut sb0, mut cuts, .Corrupt)?
+            assert std.sys.Fs.read("$d0/HEAD")? == head0 && disk_anchor(d0)? == anchor0
+
+            // 0 < default_gen < log_gen: Default at gen 1 (issued 1), Pkg(A) at gen 2 (issued 2).
+            let d1 = "/wm-mid"
+            initialize(d1, 7, "main", mut cuts)?
+            let _ = ht_publish_one(d1, .Default, "d", b"1", mut cuts)?
+            let _ = ht_publish_one(d1, pkg_a, "a", b"2", mut cuts)?
+            let c1 = recover_tip(d1)?
+            c1.compact(mut cuts)?
+            let .Some(b1) = c1.base else { fail damaged() }
+            assert b1.issued == 2 && b1.default_issued == 1
+
+            let bad_fence = blood_core.PublishFence { exact: ht_digest(99), ..b1.fence }
+            let forged = [
+                Base { issued: 1, ..b1.clone() },
+                Base { fence: bad_fence, ..b1.clone() },
+                Base { default_issued: 2, ..b1.clone() },
+            ]
+            for fb in move forged {
+                ht_write_raw_base(d1, fb)?
+                assert ht_recover_corrupt(d1, .Default)?
+                assert ht_recover_corrupt(d1, pkg_a)?
+            }
+            let fake_exact1 = store_exact(b1.latest_image, 1)
+            ht_write_raw_base(d1, Base { issued: 1, latest_exact: fake_exact1, ..b1.clone() })?
+            let head1 = std.sys.Fs.read("$d1/HEAD")?
+            let sp1 = recover_tip(d1)?
+            let fence1 = sp1.view().fence()
+            assert ht_prepare_corrupt(mut sp1, "dup", b"x")?
+            assert sp1.view().fence() == fence1 && sp1.store.issued == 1
+            assert std.sys.Fs.read("$d1/HEAD")? == head1
+            let sb1 = recover_tip(d1)?
+            sb1.store.serial = sb1.anchor.log_gen + 1
+            assert publish_fault(mut sb1, mut cuts, .Corrupt)?
+            assert std.sys.Fs.read("$d1/HEAD")? == head1
+
+            // default_gen == log_gen: Pkg(A) at gen 1 (issued 1), Default at gen 2 (issued 2).
+            let d2 = "/wm-eq"
+            initialize(d2, 7, "main", mut cuts)?
+            let _ = ht_publish_one(d2, pkg_a, "a", b"1", mut cuts)?
+            let _ = ht_publish_one(d2, .Default, "d", b"2", mut cuts)?
+            let c2 = recover_tip(d2)?
+            c2.compact(mut cuts)?
+            let .Some(b2) = c2.base else { fail damaged() }
+            assert b2.issued == 2 && b2.default_issued == 2
+            let fake_exact2 = store_exact(b2.tip.image, 0)
+            let fake_fence2 = blood_core.PublishFence { exact: fake_exact2, ..b2.fence }
+            ht_write_raw_base(d2, Base {
+                issued: 0, default_issued: 0, fence: fake_fence2,
+                latest_exact: fake_exact2, ..b2.clone()
+            })?
+            let head2 = std.sys.Fs.read("$d2/HEAD")?
+            let sp2 = recover_tip(d2)?
+            let fence2 = sp2.view().fence()
+            assert ht_prepare_corrupt(mut sp2, "dup", b"x")?
+            assert sp2.view().fence() == fence2 && sp2.store.issued == 0
+            assert std.sys.Fs.read("$d2/HEAD")? == head2
+            let sb2 = recover_tip(d2)?
+            sb2.store.serial = sb2.anchor.log_gen + 1
+            assert publish_fault(mut sb2, mut cuts, .Corrupt)?
+            assert std.sys.Fs.read("$d2/HEAD")? == head2
+        }
+    }
+}
+
+test "WAL tail rejects invented first expected fence and broken named-head chains" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let pkg_a = HeadId.Pkg(ht_digest(1))
+            let pkg_b = HeadId.Pkg(ht_digest(2))
+
+            // (a) No Base: Default at gen 1, first Pkg(A) at gen 2 with expected gen 0 -> 1.
+            let da = "/tail-nobase"
+            initialize(da, 7, "main", mut cuts)?
+            let _ = ht_publish_one(da, .Default, "d", b"1", mut cuts)?
+            let _ = ht_publish_one(da, pkg_a, "a", b"2", mut cuts)?
+            let aa = disk_anchor(da)?
+            let (wal_a, off_a, fa) = ht_last_frame(da, aa)?
+            let .Some(exp_a) = fa.expected else { fail damaged() }
+            fa.expected = .Some(blood_core.PublishFence {
+                generation: blood_core.CheckoutGen { value: 1 }, ..exp_a
+            })
+            let _ = ht_reseal_last_frame(da, aa, wal_a.view_of()[0..off_a], fa)?
+            assert ht_recover_corrupt(da, .Default)?
+            assert ht_recover_corrupt(da, pkg_a)?
+
+            // (b1) After Base containing A: first tail frame for A rewrites expected to gen 0.
+            let db1 = "/tail-base-present"
+            initialize(db1, 7, "main", mut cuts)?
+            let _ = ht_publish_one(db1, pkg_a, "a1", b"1", mut cuts)?
+            let cb1 = recover_tip(db1)?
+            cb1.compact(mut cuts)?
+            let _ = ht_publish_one(db1, pkg_a, "a2", b"2", mut cuts)?
+            let ab1 = disk_anchor(db1)?
+            let (wal_b1, off_b1, fb1) = ht_last_frame(db1, ab1)?
+            fb1.expected = .Some(absent_head_fence(ab1.fence.scope, pkg_a, genesis()))
+            let _ = ht_reseal_last_frame(db1, ab1, wal_b1.view_of()[0..off_b1], fb1)?
+            assert ht_recover_corrupt(db1, pkg_a)?
+            let sb1 = recover_tip(db1)?
+            assert audit_fault(mut sb1, .Corrupt)?
+
+            // (b2) After Base without B: first tail frame for B invents expected gen 1.
+            let db2 = "/tail-base-absent"
+            initialize(db2, 7, "main", mut cuts)?
+            let _ = ht_publish_one(db2, pkg_a, "a1", b"1", mut cuts)?
+            let cb2 = recover_tip(db2)?
+            cb2.compact(mut cuts)?
+            let _ = ht_publish_one(db2, pkg_b, "b1", b"2", mut cuts)?
+            let ab2 = disk_anchor(db2)?
+            let (wal_b2, off_b2, fb2) = ht_last_frame(db2, ab2)?
+            let .Some(exp_b2) = fb2.expected else { fail damaged() }
+            fb2.expected = .Some(blood_core.PublishFence {
+                generation: blood_core.CheckoutGen { value: 1 }, ..exp_b2
+            })
+            let _ = ht_reseal_last_frame(db2, ab2, wal_b2.view_of()[0..off_b2], fb2)?
+            assert ht_recover_corrupt(db2, pkg_b)?
+            let sb2 = recover_tip(db2)?
+            assert audit_fault(mut sb2, .Corrupt)?
+
+            // (c) Broken chain between two tail frames for A.
+            let dc = "/tail-chain"
+            initialize(dc, 7, "main", mut cuts)?
+            let _ = ht_publish_one(dc, pkg_a, "a1", b"1", mut cuts)?
+            let _ = ht_publish_one(dc, pkg_a, "a2", b"2", mut cuts)?
+            let ac = disk_anchor(dc)?
+            let (wal_c, off_c, fc) = ht_last_frame(dc, ac)?
+            fc.expected = .Some(absent_head_fence(ac.fence.scope, pkg_a, genesis()))
+            let _ = ht_reseal_last_frame(dc, ac, wal_c.view_of()[0..off_c], fc)?
+            assert ht_recover_corrupt(dc, .Default)?
+            assert ht_recover_corrupt(dc, pkg_a)?
+        }
+    }
+}
+
+test "WAL tail replays descending named-head IDs and rejects broken chains" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let dir = "/tail-desc"
+            initialize(dir, 7, "main", mut cuts)?
+            let cur = disk_anchor(dir)?
+            let obj_path = part_path(dir, cur.format, "objects")
+            let wal_path = part_path(dir, cur.format, "journal")
+            let obj = std.bytes.Bytes.new()
+            obj.push_bytes(std.sys.Fs.read(obj_path)?.view_of())
+            let wal = std.bytes.Bytes.new()
+            wal.push_bytes(std.sys.Fs.read(wal_path)?.view_of())
+            let rows: Vec<HeadEntry> = []
+            let root = genesis()
+            let scope = cur.fence.scope
+            let pkg_32 = HeadId.Pkg(ht_digest(32))
+            let prev_32 = absent_head_fence(scope, pkg_32, root)
+            // 64 strictly descending Pkg IDs, then a second chained frame for Pkg(32).
+            for step in 0..65u64 {
+                let id = if step < 64 { HeadId.Pkg(ht_digest(64 - step)) } else { pkg_32 }
+                let exp = if step < 64 { absent_head_fence(scope, id, root) } else { prev_32 }
+                let gen = step + 1
+                let fence = blood_core.PublishFence {
+                    scope: head_scope_of(scope, id),
+                    head: root.id(),
+                    generation: blood_core.CheckoutGen { value: gen },
+                    exact: store_exact(root.image, 0),
+                }
+                if id == pkg_32 { prev_32 = fence }
+                upsert_head_entry(mut rows, HeadEntry { id, snapshot: root, fence, issued: 0 })?
+                let raw_ht = encode_head_table(rows)
+                let start = obj.len()
+                obj.push_bytes(raw_ht.view_of())
+                let loc = Locator {
+                    address: blood_core.blob_id(raw_ht.view_of()),
+                    at: start,
+                    len: raw_ht.len(),
+                }
+                let frame = Frame {
+                    format: WAL_FORMAT, serial: cur.serial + 1, previous: cur.checksum,
+                    expected: .Some(exp), fence, writer: 7, issued: 0,
+                    start, end: obj.len(), directory: [], head: id, log_gen: gen,
+                    std_genesis: .None, heads: .Some(loc), added: [],
+                }
+                let raw_f = wal_frame(frame)
+                wal.push_bytes(raw_f.view_of())
+                cur = Anchor {
+                    serial: cur.serial + 1, journal: wal.len(), extent: obj.len(),
+                    checksum: wal_address(raw_f.view_of()), log_gen: gen,
+                    heads: .Some(loc), ..cur
+                }
+            }
+            std.sys.Fs.write(obj_path, obj.into_vec())?
+            std.sys.Fs.write(wal_path, wal.into_vec())?
+            std.sys.Fs.write("$dir/HEAD", head_bytes(cur))?
+
+            let sd = recover_tip(dir)?
+            assert sd.reads().index == 0 && sd.reads().objects == 0
+            assert sd.tail_heads.len() == 64
+            let .Some(th32) = sd.tail_heads.get_view(pkg_32) else { fail damaged() }
+            assert th32.first_expected == absent_head_fence(scope, pkg_32, root)
+            assert th32.latest == prev_32
+            let same_gen = try next_tail_head(
+                sd.tail_heads, pkg_32, .Some(prev_32), .None, prev_32, 0,
+            )
+            assert same_gen is .Err(.Corrupt)
+            let sp = ht_recover_tip(dir, pkg_32)?
+            assert sp.owner() == prev_32
+            sd.audit()?
+
+            // Break the second frame's expected fence for Pkg(32).
+            let (wal_b, off_b, fb) = ht_last_frame(dir, cur)?
+            fb.expected = .Some(absent_head_fence(scope, pkg_32, root))
+            let _ = ht_reseal_last_frame(dir, cur, wal_b.view_of()[0..off_b], fb)?
+            assert ht_recover_corrupt(dir, .Default)?
+            assert ht_recover_corrupt(dir, pkg_32)?
+        }
+    }
+}
+
+test "audit and compact reject stripped or phantom rows in the live HeadTable" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            let pkg_a = HeadId.Pkg(ht_digest(1))
+            let pkg_b = HeadId.Pkg(ht_digest(2))
+            let pkg_c = HeadId.Pkg(ht_digest(3))
+            let dir = "/reconcile"
+            initialize(dir, 7, "main", mut cuts)?
+            let snap_a = ht_publish_one(dir, pkg_a, "a", b"1", mut cuts)?
+            let _ = ht_publish_one(dir, pkg_b, "b", b"2", mut cuts)?
+
+            // Uncommitted edits keep audit passing via durable_issued and durable_snapshot_at.
+            let prep = recover_tip(dir)?
+            let .Ok(_) = prep.prepare(prep.current(), [k2_create(0, "u", b"9", [])])?
+                else { fail damaged() }
+            prep.audit()?
+
+            let orig = disk_anchor(dir)?
+            let .Some(orig_loc) = orig.heads else { fail damaged() }
+            let reads = Reads {}
+            let orig_rows = load_anchor_heads(dir, orig, std.u64.MAX, mut reads)?
+            assert orig_rows.len() == 2
+            let obj_path = part_path(dir, orig.format, "objects")
+            let wal_path = part_path(dir, orig.format, "journal")
+            let orig_obj = std.sys.Fs.read(obj_path)?
+            let (orig_wal, last_off, orig_frame) = ht_last_frame(dir, orig)?
+
+            // Case 0: strip A (keep only B). Case 1: inject un-journaled phantom C.
+            let stripped: Vec<HeadEntry> = [orig_rows[1].clone()]
+            let phantom = orig_rows.clone()
+            upsert_head_entry(mut phantom, ht_make_entry(pkg_c, orig.fence.scope, snap_a, 1))?
+            for bad_rows in [stripped, phantom] {
+                let raw_ht = encode_head_table(bad_rows)
+                let obj = std.bytes.Bytes.with_capacity(orig_loc.at + raw_ht.len())
+                obj.push_bytes(orig_obj.view_of()[0..orig_loc.at])
+                obj.push_bytes(raw_ht.view_of())
+                std.sys.Fs.write(obj_path, obj.into_vec())?
+                let loc = Locator {
+                    address: blood_core.blob_id(raw_ht.view_of()),
+                    at: orig_loc.at,
+                    len: raw_ht.len(),
+                }
+                let f = Frame {
+                    end: loc.at + loc.len, heads: .Some(loc), ..orig_frame.clone()
+                }
+                let forged_anchor = ht_reseal_last_frame(
+                    dir, orig, orig_wal.view_of()[0..last_off], f,
+                )?
+                assert ht_recover_corrupt(dir, pkg_a)?
+                assert ht_recover_corrupt(dir, pkg_b)?
+                let sd = recover_tip(dir)?
+                assert audit_fault(mut sd, .Corrupt)?
+                let sc = recover_tip(dir)?
+                assert ht_compact_corrupt(mut sc, mut cuts)?
+                assert disk_anchor(dir)? == forged_anchor
+                assert std.sys.Fs.exists(wal_path)?
+            }
+        }
+    }
+}
+
+test "head_id_digest is order-independent, deduplicates, and frames pairs distinctly" {
+    let ab = head_id_digest([("a", "pkg/a"), ("b", "pkg/b")])
+    let ba = head_id_digest([("b", "pkg/b"), ("a", "pkg/a")])
+    let dup = head_id_digest([("b", "pkg/b"), ("a", "pkg/a"), ("a", "pkg/a")])
+    assert ab == ba && ab == dup && !ab.is_zero()
+    assert head_id_digest([("ab", "c")]) != head_id_digest([("a", "bc")])
+    assert head_id_digest([("a", "pkg/a")]) != head_id_digest([("a", "apps/a")])
+    assert head_id_digest([("a", "pkg/a")]) != head_id_digest([("b", "pkg/a")])
+    assert head_id_digest([]) != head_id_digest([("", "")])
+}
+
+test "disk_head_fence reads Default, present and absent Pkg, and survives compaction rotation" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = "/dhf"
+            let cuts = Cuts {}
+            initialize(dir, 7, "main", mut cuts)?
+            let pkg_a = HeadId.Pkg(head_id_digest([("a", "a")]))
+            let pkg_b = HeadId.Pkg(head_id_digest([("b", "b")]))
+
+            let (a0, def0) = disk_head_fence(dir, .Default)?
+            assert a0.log_gen == 0 && def0 == .Some(a0.fence) && a0.fence.generation.value == 0
+            let (a0_p, pa0) = disk_head_fence(dir, pkg_a)?
+            assert a0_p == a0 && pa0 is .None
+
+            let sa = ht_recover_tip(dir, pkg_a)?
+            let _ = commit_created_def(mut sa, "fa", b"1", mut cuts)?
+            let fa = sa.owner()
+            let (a1, def1) = disk_head_fence(dir, .Default)?
+            assert a1.log_gen == 1 && def1 == .Some(a1.fence) && a1.fence.generation.value == 0
+            let (a1_a, pa1) = disk_head_fence(dir, pkg_a)?
+            assert a1_a == a1 && pa1 == .Some(fa)
+            let (a1_b, pb1) = disk_head_fence(dir, pkg_b)?
+            assert a1_b == a1 && pb1 is .None
+
+            // Compact to rotate Anchor.format and confirm disk_head_fence and current_on_disk hold.
+            let sc = ht_recover_tip(dir, .Default)?
+            sc.compact(mut cuts)?
+            let (a2, pa2) = disk_head_fence(dir, pkg_a)?
+            assert a2.format > a1.format && pa2 == .Some(fa)
+            assert disk_head_fence(dir, pkg_b)?.1 is .None
+            assert disk_head_fence(dir, .Default)?.1 == .Some(a2.fence)
+            assert sa.current_on_disk()?
+        }
+    }
+}

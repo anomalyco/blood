@@ -1492,16 +1492,127 @@ out43=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" --
 td43="$tmp/h43/.blood/toolchains/v0.0.101"
 printf '%s\n' "$out43" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide: $out43" >&2; exit 1; }
 printf '%s\n' "$out43" | grep -qF "API diff: $td43/share/migrations/api-diff.txt" || { echo "FAIL: missing API diff: $out43" >&2; exit 1; }
+! printf '%s\n' "$out43" | grep -qF "Upgrading a project?" || { echo "FAIL: printed upgrade hint for reports-only archive: $out43" >&2; exit 1; }
 printf '%s\n' "$out43" | grep -qF "Agent skill: $td43/share/skill/SKILL.md" || { echo "FAIL: missing Agent skill: $out43" >&2; exit 1; }
 printf 'x\n' > "$tmp/out43/api-diff.txt"
 printf 'x\n' > "$tmp/out43/SKILL.md"
+printf 'm\n' > "$tmp/out43/to-0.0.101.blood"
 rm -f "$td43/share/migrations/api-diff.txt"
 ln -s "$tmp/out43/api-diff.txt" "$td43/share/migrations/api-diff.txt"
+ln -s "$tmp/out43/to-0.0.101.blood" "$td43/share/migrations/to-0.0.101.blood"
 rm -rf "$td43/share/skill"
 ln -s "$tmp/out43" "$td43/share/skill"
 out43b=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.101 --archive "$arch43" --checksums "$tmp/SUMS43.txt")
 printf '%s\n' "$out43b" | grep -qF "Upgrade guide: $td43/share/migrations/UPGRADE.md" || { echo "FAIL: missing Upgrade guide on rerun: $out43b" >&2; exit 1; }
 ! printf '%s\n' "$out43b" | grep -qF "API diff:" || { echo "FAIL: printed symlinked API diff: $out43b" >&2; exit 1; }
 ! printf '%s\n' "$out43b" | grep -qF "Agent skill:" || { echo "FAIL: printed symlinked skill dir: $out43b" >&2; exit 1; }
+! printf '%s\n' "$out43b" | grep -qF "Upgrading a project?" || { echo "FAIL: printed upgrade hint for symlinked migration: $out43b" >&2; exit 1; }
+# Migration-bearing archive prints the upgrade hint exactly once on default install, never on --no-default.
+printf '#!/bin/sh\necho "blood 0.0.102"\n' > "$tmp/p43/blood"
+printf 'm1\n' > "$tmp/p43/share/migrations/to-0.0.101.blood"
+printf 'm2\n' > "$tmp/p43/share/migrations/to-0.0.102.blood"
+arch43m="$tmp/blood-0.0.102-$host.tar.gz"
+tar -czf "$arch43m" -C "$tmp/p43" blood std-store share
+printf '%s  blood-0.0.102-%s.tar.gz\n' "$(sha_of "$arch43m")" "$host" > "$tmp/SUMS43M.txt"
+out43m=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.102 --archive "$arch43m" --checksums "$tmp/SUMS43M.txt")
+hint43="Upgrading a project? Run 'BLOOD_TOOLCHAIN=local blood rewrite --to 0.0.102' (see 'BLOOD_TOOLCHAIN=local blood guide upgrading')."
+[ "$(printf '%s\n' "$out43m" | grep -cF "$hint43")" -eq 1 ] || { echo "FAIL: expected upgrade hint once: $out43m" >&2; exit 1; }
+out43c=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.102 --no-default --archive "$arch43m" --checksums "$tmp/SUMS43M.txt")
+! printf '%s\n' "$out43c" | grep -qF "Upgrading a project?" || { echo "FAIL: printed upgrade hint for --no-default: $out43c" >&2; exit 1; }
 
-echo "ok: install_sh_test (43/43)"
+# 44. --no-default omits shadow/PATH hints and prints a POSIX-quoted direct binary hint
+check_no_default_hint44() {
+  _out44=$1 _want44=$2 _label44=$3
+  if printf '%s\n' "$_out44" | grep -qF "already exists and may shadow"; then
+    printf 'FAIL: %s printed shadow notice: %s\n' "$_label44" "$_out44" >&2; exit 1
+  fi
+  if printf '%s\n' "$_out44" | grep -qF "Add Blood to your PATH:"; then
+    printf 'FAIL: %s printed PATH header: %s\n' "$_label44" "$_out44" >&2; exit 1
+  fi
+  if printf '%s\n' "$_out44" | grep -qF "export PATH="; then
+    printf 'FAIL: %s printed export PATH: %s\n' "$_label44" "$_out44" >&2; exit 1
+  fi
+  printf '%s\n' "$_out44" | grep -qxF "Run this toolchain directly:" || {
+    printf 'FAIL: %s missing direct hint header: %s\n' "$_label44" "$_out44" >&2; exit 1
+  }
+  _want44="BLOOD_TOOLCHAIN=local '$(printf '%s\n' "$_want44" | LC_ALL=C sed "s/'/'\\\\''/g")'"
+  _last44=$(printf '%s\n' "$_out44" | tail -n 1)
+  [ "$_last44" = "  $_want44" ] || {
+    printf 'FAIL: %s hint mismatch: got [%s] want [  %s]\n' "$_label44" "$_last44" "$_want44" >&2
+    exit 1
+  }
+}
+
+# Stub mirrors toolchain dispatch: without BLOOD_TOOLCHAIN=local it reports the pinned/env version.
+mkdir -p "$tmp/p44/std-store"
+cat > "$tmp/p44/blood" <<'B44'
+#!/bin/sh
+if [ "${BLOOD_TOOLCHAIN:-}" != "local" ]; then
+  printf 'blood %s\n' "${BLOOD_TOOLCHAIN:-0.0.99}"
+  exit 0
+fi
+printf 'blood 0.0.103\n'
+B44
+chmod +x "$tmp/p44/blood"
+printf 'k2\n' > "$tmp/p44/std-store/sysroot.k2"
+arch44="$tmp/blood-0.0.103-$host.tar.gz"
+tar -czf "$arch44" -C "$tmp/p44" blood std-store
+printf '%s  blood-0.0.103-%s.tar.gz\n' "$(sha_of "$arch44")" "$host" > "$tmp/SUMS44.txt"
+
+out44_fresh=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.103 --no-default \
+  --root "$tmp/r44-fresh" --archive "$arch44" --checksums "$tmp/SUMS44.txt")
+[ ! -e "$tmp/r44-fresh/bin" ] || { echo "FAIL: --no-default created bin dir" >&2; exit 1; }
+[ ! -e "$tmp/r44-fresh/default" ] || { echo "FAIL: --no-default created default" >&2; exit 1; }
+check_no_default_hint44 "$out44_fresh" "$tmp/r44-fresh/toolchains/v0.0.103/blood" "fresh"
+cmd44_fresh=$(printf '%s\n' "$out44_fresh" | tail -n 1)
+[ "$(BLOOD_TOOLCHAIN=0.0.99 sh -c "$cmd44_fresh --version")" = "blood 0.0.103" ] || {
+  echo "FAIL: fresh --no-default hint did not override BLOOD_TOOLCHAIN" >&2; exit 1
+}
+[ "$(env -u BLOOD_TOOLCHAIN sh -c "$cmd44_fresh --version")" = "blood 0.0.103" ] || {
+  echo "FAIL: fresh --no-default hint did not pin BLOOD_TOOLCHAIN=local" >&2; exit 1
+}
+
+# Default install still prints exact shadow and PATH hints; --no-default alongside it does not.
+out44_def=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.99 \
+  --root "$tmp/r44-def" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt")
+note44="Note: $fake_home/.local/bin/blood already exists and may shadow this install;"
+note44="$note44 remove it or put $tmp/r44-def/bin first in PATH."
+printf '%s\n' "$out44_def" | grep -qxF "$note44" || {
+  printf 'FAIL: default install shadow notice changed: %s\n' "$out44_def" >&2; exit 1
+}
+printf '%s\n' "$out44_def" | grep -qxF "  export PATH=\"$tmp/r44-def/bin:\$PATH\"" || {
+  printf 'FAIL: default install PATH hint changed: %s\n' "$out44_def" >&2; exit 1
+}
+out44_onpath=$(PATH="$tmp/r44-def/bin:$PATH" HOME="$fake_home" sh "$INSTALLER" --version 0.0.99 \
+  --root "$tmp/r44-def" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt")
+! printf '%s\n' "$out44_onpath" | grep -qF "Add Blood to your PATH:" || {
+  printf 'FAIL: default install printed PATH hint when already on PATH: %s\n' "$out44_onpath" >&2
+  exit 1
+}
+out44_side=$(PATH="$tmp/r44-def/bin:$PATH" HOME="$fake_home" sh "$INSTALLER" --version 0.0.100 \
+  --no-default --root "$tmp/r44-def" --archive "$arch100" --checksums "$tmp/SHA256SUMS.txt")
+[ "$(readlink "$tmp/r44-def/default")" = "toolchains/v0.0.99" ] || {
+  echo "FAIL: --no-default changed existing default" >&2; exit 1
+}
+check_no_default_hint44 "$out44_side" "$tmp/r44-def/toolchains/v0.0.100/blood" "side-by-side"
+out44_rerun=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.100 --no-default \
+  --root "$tmp/r44-def" --archive "$arch100" --checksums "$tmp/SHA256SUMS.txt")
+check_no_default_hint44 "$out44_rerun" "$tmp/r44-def/toolchains/v0.0.100/blood" "rerun"
+
+# Special characters in --root stay literal when the printed hint is executed by POSIX sh.
+mkdir -p "$tmp/r44-cwd"
+# shellcheck disable=SC2016
+spec44_name='r44 a'\''b "c" $X $(touch pwn1) `touch pwn2` d\e;f&g*h=i'
+spec44="$tmp/$spec44_name"
+out44_spec=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.103 --no-default \
+  --root "$spec44" --archive "$arch44" --checksums "$tmp/SUMS44.txt")
+check_no_default_hint44 "$out44_spec" "$spec44/toolchains/v0.0.103/blood" "special-chars"
+cmd44_spec=$(printf '%s\n' "$out44_spec" | tail -n 1)
+got44_spec=$(cd "$tmp/r44-cwd" && BLOOD_TOOLCHAIN=0.0.99 X=BAD sh -c "$cmd44_spec --version")
+[ "$got44_spec" = "blood 0.0.103" ] || {
+  printf 'FAIL: special-char hint output: %s\n' "$got44_spec" >&2; exit 1
+}
+[ ! -e "$tmp/r44-cwd/pwn1" ] || { echo "FAIL: hint expanded command substitution" >&2; exit 1; }
+[ ! -e "$tmp/r44-cwd/pwn2" ] || { echo "FAIL: hint expanded backticks" >&2; exit 1; }
+
+echo "ok: install_sh_test (44/44)"

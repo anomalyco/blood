@@ -65,11 +65,16 @@ priv fn io_open_read_fd(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std
 
 /// Opens (creating and truncating) `path` for writing with POSIX mode `0666` before the umask,
 /// as GNU sed opens every `w` target at startup.
-priv fn io_open_write_fd(path: str) -> std.os.Fd needs { std.sys.Fs } fails { SedError } {
+priv fn io_open_write_fd(path: std.path.OsPath) -> std.os.Fd needs { std.sys.Fs } fails {
+    SedError,
+} {
     try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 438u32)?
+        std.sys.Fs.open_mode_os(path, .Truncate, 438)?
     } catch {
-        std.sys.IoError { kind, .. } => fail make_error_code("couldn't open file $path: ${kind.message()}", 4u8),
+        std.sys.IoError { kind, .. } => {
+            let shown = path.display_safe()
+            fail make_error_code("couldn't open file $shown: ${kind.message()}", 4)
+        },
     }
 }
 
@@ -342,19 +347,22 @@ pub fn WriteFileTable.is_stdout(t: WriteFileTable, idx: WriteFileId) -> bool {
 
 /// Opens every `path` (truncating it, as GNU sed does even for a write never executed) and
 /// maps `/dev/stdout` and `/dev/stderr` to standard-stream sinks so standard streams are never closed.
-pub fn WriteFileTable.open_all(paths: [str], buffering: Buffering) -> WriteFileTable needs { std.sys.Fs } fails { SedError } {
-    let sinks: Vec<WriteSink> = Vec.with_capacity(paths.len)
+pub fn WriteFileTable.open_all(
+    paths: [std.path.OsPath],
+    buffering: Buffering,
+) -> WriteFileTable needs { std.sys.Fs } fails { SedError } {
+    let sinks: Vec<WriteSink> = Vec.with_capacity(paths.len())
     let fds: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
-    let bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(paths.len)
-    for i in 0..paths.len {
-        let path: str = paths[i]
-        if path == "/dev/stdout" {
+    let bufs: Vec<std.bytes.Bytes> = Vec.with_capacity(paths.len())
+    for i in 0..paths.len() {
+        let raw = paths[i].view_of()
+        if std.bytes.eq(raw, b"/dev/stdout") {
             sinks.push(.Stdout)
-        } else if path == "/dev/stderr" {
+        } else if std.bytes.eq(raw, b"/dev/stderr") {
             sinks.push(.Stderr)
         } else {
             let opened: Result<std.os.Fd, SedError> = try {
-                .Ok(io_open_write_fd(path)?)
+                .Ok(io_open_write_fd(paths[i])?)
             } catch {
                 e => .Err(e),
             }
@@ -573,6 +581,7 @@ priv enum ReaderSource {
     Closed,
     Stdin,
     File,
+    FileAt { offset: u64 },
     Memory,
 }
 
@@ -587,8 +596,9 @@ pub struct LineReadResult {
 }
 
 /// The multi-file line cursor behind `vm.blood`: combined (one stream over every file) or
-/// separate (`-s`) semantics. Records are read straight from the 256 KiB buffer without eager
-/// lookahead; end-of-stream and per-file EOF are probed lazily via `line_reader_at_end`.
+/// separate (`-s`) semantics. Records are read straight from the buffer (256 KiB reads, or one
+/// byte at a time when `unbuffered` is set) without eager lookahead; end-of-stream and per-file
+/// EOF are probed lazily via `line_reader_at_end`.
 pub struct LineReader {
     files: Vec<str>,
     cur_file: u64,
@@ -600,6 +610,7 @@ pub struct LineReader {
     sep: u8,
     mode: RunMode,
     had_error: bool,
+    priv unbuffered: bool = false,
 }
 
 /// A reader over `files` (an empty list means standard input). Files are opened on demand as
@@ -640,6 +651,26 @@ priv fn line_reader_from_bytes(input: [u8], sep: LineSep) -> LineReader {
         mode: .Combined,
         had_error: false,
     }
+}
+
+/// A reader over an already-open descriptor, kept open across EOF until `close`.
+priv fn line_reader_from_fd(move fd: std.os.Fd, sep: LineSep, buffering: Buffering) -> LineReader {
+    let unbuffered: bool = buffering is .Unbuffered
+    let fd_slot: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    fd_slot.push_linear(move fd)
+    LineReader {
+        files: [], cur_file: 0, source: .File, fd_slot: move fd_slot,
+        buf: std.bytes.Bytes.with_capacity(if unbuffered { 1 } else { IO_BUF_CAP }),
+        pos: 0, fd_eof: false, sep: sep_byte(sep), mode: .Combined, had_error: false, unbuffered,
+    }
+}
+
+/// Rewinds a descriptor-backed regular-file reader to offset 0 via positional reads.
+priv fn line_reader_rewind(mut r: LineReader) {
+    r.source = .FileAt { offset: 0 }
+    r.buf.clear()
+    r.pos = 0
+    r.fd_eof = false
 }
 
 /// Closes the file currently being read, if any.
@@ -689,21 +720,39 @@ priv fn LineReader.open_current(mut r: LineReader) -> bool needs { std.sys.Fs, s
     false
 }
 
-/// Shifts any unread suffix to byte 0 and appends one read from the active stream, latching
-/// `fd_eof` when the stream returns 0 bytes.
+/// Shifts any unread suffix to byte 0 and appends one read from the active stream (at most one
+/// byte when `unbuffered` is set), latching `fd_eof` when the stream returns 0 bytes.
 priv fn LineReader.refill(mut r: LineReader) needs { std.sys.Fs, std.sys.Stdio } fails { SedError } {
     let skip: u64 = r.pos
     if skip > 0 {
         r.buf.consume(skip)
         r.pos = 0
     }
-    r.buf.reserve(IO_BUF_CAP)
+    r.buf.reserve(if r.unbuffered { 1 } else { IO_BUF_CAP })
     let got_res: Result<u64, std.sys.IoError> = try {
         let got: u64 = match r.source {
-            .Stdin => std.sys.Stdio.read_in(mut r.buf)?,
+            .Stdin => if r.unbuffered {
+                std.sys.Stdio.read_in_max(mut r.buf, 1)?
+            } else {
+                std.sys.Stdio.read_in(mut r.buf)?
+            },
             .File => {
                 let fds: [std.os.Fd] = r.fd_slot.view_linear()
-                std.sys.Fs.read_some(fds[0], mut r.buf)?
+                if r.unbuffered {
+                    std.sys.Fs.read_some_max(fds[0], mut r.buf, 1)?
+                } else {
+                    std.sys.Fs.read_some_max(fds[0], mut r.buf, IO_BUF_CAP)?
+                }
+            },
+            .FileAt { offset } => {
+                let fds: [std.os.Fd] = r.fd_slot.view_linear()
+                let used: u64 = std.num.max<u64>(offset, r.buf.len())
+                let room: u64 = std.sys.MAX_FILE_LEN - std.num.min<u64>(used, std.sys.MAX_FILE_LEN)
+                let want: u64 = std.num.min<u64>(if r.unbuffered { 1 } else { IO_BUF_CAP }, room)
+                let n = if want > 0 { std.sys.Fs.read_at(fds[0], offset, want, mut r.buf)? }
+                    else { 0 }
+                r.source = .FileAt { offset: offset + n }
+                n
             },
             .Closed | .Memory => 0,
         }
@@ -731,7 +780,9 @@ priv fn line_reader_known_end(r: LineReader) -> Option<bool> {
     match r.source {
         .Memory => .Some(true),
         .Closed => if (r.mode is .Separate) || r.cur_file >= r.files.len() { .Some(true) } else { .None },
-        .Stdin | .File => if r.fd_eof && ((r.mode is .Separate) || r.cur_file + 1 >= r.files.len()) {
+        .Stdin | .File | .FileAt => if r.fd_eof
+            && ((r.mode is .Separate) || r.cur_file + 1 >= r.files.len())
+        {
             .Some(true)
         } else {
             .None
@@ -785,7 +836,7 @@ pub fn LineReader.next_line(
                 r.pos = end
                 return LineReadResult { has_line: true, chomped: true, file_idx: r.cur_file }
             }
-            if r.source is .Memory {
+            if (r.source is .Memory) || r.files.is_empty() {
                 return LineReadResult { has_line: false }
             }
             r.close_current()
@@ -1010,16 +1061,18 @@ pub fn InPlaceTarget.abort(t: InPlaceTarget) needs { std.sys.Fs } {
 // `r file` / `R file`
 // ---------------------------------------------------------------------------
 
-/// Reads all of `path` into `out` through `std.sys.Fs.read_into` (replacing what `out` held),
-/// answering `false` — and leaving `out` alone — when the file cannot be read, which is how GNU
-/// sed silently ignores a missing `r`/`R` file.
-pub fn read_file_bytes(path: str, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
-    let fresh: std.bytes.Bytes = std.bytes.Bytes.new()
-    let ok: bool = try {
-        std.sys.Fs.read_into(path, mut fresh)?
+/// Reads all of `path` into `out` through `std.sys.Fs.read_into_os` (replacing what `out` held),
+/// answering `false` (and leaving `out` alone) when the file cannot be read, matching GNU sed
+/// silently ignoring a missing `r`/`R` file.
+pub fn read_file_bytes(path: std.path.OsPath, mut out: std.bytes.Bytes) -> bool needs {
+    std.sys.Fs,
+} {
+    let fresh = std.bytes.Bytes.new()
+    let ok = try {
+        std.sys.Fs.read_into_os(path, mut fresh)?
         true
     } catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError => false,
     }
     if ok {
         out = move fresh

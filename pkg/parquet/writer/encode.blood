@@ -1,0 +1,287 @@
+/// Parquet value and level encoders: RLE / Bit-Packed Hybrid, `PLAIN` boolean,
+/// definition levels (V1), and ordered-map dictionary builders.
+namespace parquet
+
+/// Maximum 8-value groups in one bit-packed run (keeps the run header to 1 byte).
+priv const MAX_BIT_PACKED_GROUPS: u64 = 63
+
+/// Minimum bit width (`0..=32`) needed to represent unsigned values in `0..=max_val`.
+@inline
+priv fn bit_width_for_max(max_val: u32) -> u8 {
+    if max_val == 0 { 0 } else { (32 - max_val.leading_zeros()).to_u8() }
+}
+
+/// Provable upper bound on the bytes emitted by `encode_rle_hybrid` for `n <= MAX_PAGE_VALUES`
+/// and `bit_width <= 32`.
+///
+/// Every non-final run of length `r >= 8` uses at most `floor(r / 8) * (bit_width + 1)` bytes
+/// (RLE: `varint_len(r << 1) + ceil(bw / 8)`; bit-packed: `1 + g * bw`), and a final run of
+/// length `t >= 1` uses at most `ceil(t / 8) * (bit_width + 1)` bytes. Since
+/// `floor(m / 8) + ceil(t / 8) <= ceil((m + t) / 8)`, the total is at most
+/// `ceil(n / 8) * (bit_width + 1)`.
+@inline
+priv fn rle_hybrid_bound(n: u64, bit_width: u8) -> u64 {
+    if n == 0 {
+        return 0
+    }
+    if bit_width == 0 {
+        return bind.varint_len(n << 1)
+    }
+    ((n + 7) / 8) * (bit_width.to_u64() + 1)
+}
+
+/// Emit one RLE repeated run `(count << 1)` followed by `ceil(bit_width / 8)` LE bytes of `value`.
+@inline
+@overflow(wrap)
+priv fn emit_rle_run(value: u32, count: u64, bit_width: u8, mut out: Vec<u8>) {
+    thrift_write_uvarint(mut out, count << 1)
+    let byte_width: u64 = (bit_width.to_u64() + 7) >> 3
+    let v: u32 = value
+    for _ in 0..byte_width {
+        out.push_byte((v & 0xff).to_u8())
+        v >>= 8
+    }
+}
+
+/// Emit one LSB-first bit-packed run of `groups * 8` values, zero-padding any short tail.
+@overflow(wrap)
+priv fn emit_bit_packed(
+    get: (u64) -> u32,
+    start: u64,
+    end: u64,
+    groups: u64,
+    bit_width: u8,
+    mut out: Vec<u8>,
+) {
+    thrift_write_uvarint(mut out, (groups << 1) | 1)
+    let bw: u64 = bit_width.to_u64()
+    let mask: u64 = if bw == 32 { 0xffff_ffff } else { (1u64 << bw) - 1 }
+    let total: u64 = groups * 8
+    let acc: u64 = 0
+    let acc_bits: u64 = 0
+    out.reserve_u8(groups * bw)
+    for k in 0..total {
+        let idx: u64 = start + k
+        let v: u64 = if idx < end { get(idx).to_u64() & mask } else { 0 }
+        acc |= v << acc_bits
+        acc_bits += bw
+        while acc_bits >= 8 {
+            out.push_byte((acc & 0xff).to_u8())
+            acc >>= 8
+            acc_bits -= 8
+        }
+    }
+}
+
+priv fn all_equal_8(get: (u64) -> u32, at: u64) -> bool {
+    let v: u32 = get(at)
+    for k in 1..8 {
+        if get(at + k) != v { return false }
+    }
+    true
+}
+
+/// Encode `n` values supplied by `get` with Parquet RLE / Bit-Packed Hybrid (no length prefix).
+/// When `bit_width == 0`, emits a single 0-byte-payload RLE run header for non-empty input.
+priv fn encode_rle_hybrid(n: u64, bit_width: u8, get: (u64) -> u32, mut out: Vec<u8>) {
+    if n == 0 {
+        return
+    }
+    if bit_width == 0 {
+        thrift_write_uvarint(mut out, n << 1)
+        return
+    }
+    let i: u64 = 0
+    while i < n {
+        let v: u32 = get(i)
+        let run: u64 = 1
+        while i + run < n && get(i + run) == v {
+            run += 1
+        }
+        if run >= 8 || i + run == n {
+            emit_rle_run(v, run, bit_width, mut out)
+            i += run
+        } else {
+            let start: u64 = i
+            let groups: u64 = 0
+            while i < n && groups < MAX_BIT_PACKED_GROUPS {
+                if n - i < 8 {
+                    groups += 1
+                    i = n
+                    break
+                }
+                if all_equal_8(get, i) {
+                    break
+                }
+                groups += 1
+                i += 8
+            }
+            emit_bit_packed(get, start, i, groups, bit_width, mut out)
+        }
+    }
+}
+
+/// Encode a `u32` slice with Parquet RLE / Bit-Packed Hybrid (no length prefix).
+priv fn encode_rle_hybrid_u32(values: [u32], bit_width: u8, mut out: Vec<u8>) {
+    encode_rle_hybrid(values.len(), bit_width, { i => values[i] }, mut out)
+}
+
+/// Encode 1-bit definition levels for `valid[start..end]` with a 4-byte LE length prefix (V1).
+priv fn encode_def_levels_v1(
+    valid: Option<Vec<bool>>,
+    start: u64,
+    end: u64,
+    mut scratch: Vec<u8>,
+    mut out: Vec<u8>,
+) fails { Writer.Error } {
+    scratch.clear()
+    let n: u64 = end - start
+    match valid {
+        .None => {
+            if n > 0 { emit_rle_run(1, n, 1, mut scratch) }
+        },
+        .Some(mask) => {
+            encode_rle_hybrid(n, 1, { i => if mask[start + i] { 1 } else { 0 } }, mut scratch)
+        },
+    }
+    let len_i32: i32 = checked_u64_to_i32(scratch.len())?
+    out.push_u32_le(len_i32.to_u32())
+    out.push_bytes(scratch)
+}
+
+/// Append LSB-first `PLAIN`-encoded booleans for the non-null rows in `[start, end)`.
+@overflow(wrap)
+priv fn encode_plain_bools(
+    values: [bool],
+    valid: Option<Vec<bool>>,
+    start: u64,
+    end: u64,
+    mut out: Vec<u8>,
+) {
+    let byte: u8 = 0
+    let bit: u8 = 0
+    for i in start..end {
+        if !row_is_valid(valid, i) { continue }
+        if values[i] { byte |= 1u8 << bit }
+        bit += 1
+        if bit == 8 {
+            out.push_byte(byte)
+            byte = 0
+            bit = 0
+        }
+    }
+    if bit > 0 { out.push_byte(byte) }
+}
+
+/// Built `PLAIN` dictionary payload (first-occurrence order) for one column chunk.
+priv struct BuiltDict {
+    priv num_entries: u64,
+    priv payload: Vec<u8>,
+}
+
+/// Dictionary-encode a 32-bit or 64-bit column keyed by exact raw bits in `std.BTreeMap`
+/// (immune to hash-collision attacks in `caps: []`). Appends one code per non-null row to `codes`.
+priv fn build_dict_bits(
+    bits_fn: (u64) -> u64,
+    width_bytes: u64,
+    num_rows: u64,
+    valid: Option<Vec<bool>>,
+    max_entries: u64,
+    max_bytes: u64,
+    mut codes: Vec<u32>,
+) -> Option<BuiltDict> {
+    codes.clear()
+    let map: std.BTreeMap<u64, u32> = std.BTreeMap.new()
+    let payload: Vec<u8> = []
+    let cap_entries: u64 = std.num.min(max_entries, max_bytes / width_bytes)
+    for i in 0..num_rows {
+        if !row_is_valid(valid, i) { continue }
+        let key: u64 = bits_fn(i)
+        if map.get_cloned(key) is .Some(code) {
+            codes.push(code)
+        } else {
+            let id: u64 = map.len()
+            if id >= cap_entries {
+                codes.clear()
+                return .None
+            }
+            let code: u32 = id.to_u32()
+            map.insert(key, code)
+            if width_bytes == 4 {
+                payload.push_u32_le(key.to_u32())
+            } else {
+                payload.push_u64_le(key)
+            }
+            codes.push(code)
+        }
+    }
+    .Some(BuiltDict { num_entries: map.len(), payload: move payload })
+}
+
+/// Dictionary-encode a `str` column using `std.BTreeMap` (clones only on a miss).
+priv fn build_dict_strings(
+    values: [str],
+    valid: Option<Vec<bool>>,
+    max_entries: u64,
+    max_bytes: u64,
+    mut codes: Vec<u32>,
+) -> Option<BuiltDict> {
+    codes.clear()
+    let map: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let payload: Vec<u8> = []
+    for i in 0..values.len() {
+        if !row_is_valid(valid, i) { continue }
+        let s = values[i]
+        if map.get_cloned(s) is .Some(code) {
+            codes.push(code)
+        } else {
+            let id: u64 = map.len()
+            let entry_bytes: u64 = std.u64.saturating_add(s.len(), 4)
+            if id >= max_entries || entry_bytes > max_bytes || payload.len() > max_bytes - entry_bytes {
+                codes.clear()
+                return .None
+            }
+            let code: u32 = id.to_u32()
+            map.insert(s.clone(), code)
+            payload.push_u32_le(s.len().to_u32())
+            payload.push_str(s)
+            codes.push(code)
+        }
+    }
+    .Some(BuiltDict { num_entries: map.len(), payload: move payload })
+}
+
+/// Dictionary-encode a `Vec<u8>` column using `std.BTreeMap` (clones only on a miss).
+priv fn build_dict_binary(
+    values: [Vec<u8>],
+    valid: Option<Vec<bool>>,
+    length_prefixed: bool,
+    max_entries: u64,
+    max_bytes: u64,
+    mut codes: Vec<u32>,
+) -> Option<BuiltDict> {
+    codes.clear()
+    let map: std.BTreeMap<Vec<u8>, u32> = std.BTreeMap.new()
+    let payload: Vec<u8> = []
+    let prefix: u64 = if length_prefixed { 4 } else { 0 }
+    for i in 0..values.len() {
+        if !row_is_valid(valid, i) { continue }
+        let v = values[i]
+        if map.get_cloned(v) is .Some(code) {
+            codes.push(code)
+        } else {
+            let id: u64 = map.len()
+            let entry_bytes: u64 = std.u64.saturating_add(v.len(), prefix)
+            if id >= max_entries || entry_bytes > max_bytes || payload.len() > max_bytes - entry_bytes {
+                codes.clear()
+                return .None
+            }
+            let code: u32 = id.to_u32()
+            map.insert(v.view_of().to_vec(), code)
+            if length_prefixed { payload.push_u32_le(v.len().to_u32()) }
+            payload.push_bytes(v)
+            codes.push(code)
+        }
+    }
+    .Some(BuiltDict { num_entries: map.len(), payload: move payload })
+}

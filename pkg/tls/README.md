@@ -14,7 +14,7 @@ widens from `.Fs` because manifests have no dedicated `.TlsRoots` word; the mani
 permits `.Fs`, though no non-test function in `pkg/tls` requests `std.sys.Fs` or any other host
 service).
 
-Both roles support all three RFC 8446 §B.4 suites, X25519/P-256, at most one HelloRetryRequest and
+Both roles support all three RFC 8446 §B.4 suites, X25519/P-256/P-384, at most one HelloRetryRequest and
 ALPN. The server selects an SNI identity with optional fallback and signs CertificateVerify with
 Ed25519, ECDSA P-256/P-384 (RFC 6979), or RSA-PSS (`rsa_pss_rsae_sha256/384/512`) for
 2048–4096-bit two-prime keys. RSA-PSS signing is blinded and post-checked (a failed post-check wipes the candidate signature before returning `BadSignature`); signing failures (blinding
@@ -27,6 +27,15 @@ fail `BadSignature` rather than trapping, and in a server handshake fail `Rule.I
 key: PKCS#8 (Ed25519, P-256/P-384, two-prime RSA), SEC1 (P-256/P-384), or PKCS#1 (two-prime RSA); encrypted keys are rejected. It
 checks links, CA/usage constraints, RSA CRT relations and key correspondence. `ServerKey` is a public type with private fields wrapped behind linear `WipeGuard` (cleared via `wipe`); RSA needs an `rsaEncryption` leaf key.
 The client checks chain, trust store, time and SAN DNS/IP; common names never establish identity.
+
+`Cert.sans(der)` returns supported names in certificate order as `Cert.San` values: `Dns(str)`,
+`Uri(str)`, `Ip(std.sys.IpAddr)` or `Email(str)`. It skips other valid name forms and returns an
+empty vector when the SAN extension is absent. Extraction does not verify identity.
+
+`cert_client_leaf_p256` issues a clientAuth leaf with one critical URI SAN. The writer preserves
+the exact ASCII bytes of an absolute URI with a nonempty scheme-specific part. Invalid URIs and
+URIs longer than 65536 bytes fail with `CertWriteError.BadUri`. An issuer with extended key usage
+must permit clientAuth for this leaf or serverAuth for `cert_leaf_p256`.
 
 TLS 1.3 only; NewSessionTicket is parsed and discarded. No resumption, 0-RTT, client certificate
 authentication, `rsa_pss_pss_*` leaf signing or OCSP/CRL checking.
@@ -55,7 +64,10 @@ fn connect(move cfg: ClientConfig, seed: [u8; 32], now: std.time.Timestamp, mut 
 `TlsHandshake.client` consumes its configuration without copying the trust store. To reuse one
 configuration for several connections, build a `Client.from_config(move cfg)`, start each with
 `client.handshake(seed, now)`, and call `client.close()` when done. In-flight handshakes keep the
-shared roots alive independently of the client owner.
+shared roots alive independently of the client owner. Default ClientHello bytes still offer
+X25519/P-256; `ClientConfig.groups` controls custom ordering and opt-in P-384 offers, with a key
+share for the first group only. Servers with empty `ServerConfig.groups` now accept P-384 as
+well as X25519 and P-256. Set `groups: [.X25519, .Secp256r1]` on the server to opt out.
 
 Call `tx.reserve(tls.sealed_len(plain.len))` before `session.seal(plain, mut tx)`. Writes become
 records of at most 16,384 content bytes. The receiver checks the 16,640-byte ciphertext ceiling
@@ -167,7 +179,7 @@ To verify a `pkg/tls` server against OpenSSL 3 on loopback, run a `pkg/tls/io` `
 
 ```sh
 for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
-  for group in X25519 P-256 P-384:P-256; do
+  for group in X25519 P-256 P-384 P-521:P-256; do
     timeout 5s openssl s_client -connect 127.0.0.1:8443 -tls1_3 \
       -ciphersuites "$suite" -groups "$group" -alpn http/1.1 \
       -servername example.test -verify_hostname example.test \
@@ -176,4 +188,5 @@ for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305
 done
 ```
 
-`P-384:P-256` offers a first share the server cannot use, so it must request P-256.
+`P-384` succeeds directly with the default server groups. `P-521:P-256` sends an unsupported
+P-521 share first, so the server requests P-256 with a HelloRetryRequest.

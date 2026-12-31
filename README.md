@@ -18,9 +18,9 @@ https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
-> The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
+> The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). For cryptography and TLS, see [Cryptography and TLS](#cryptography-and-tls).
 
-Blood is a systems programming language. It compiles to native code and WebAssembly.
+Blood is a general-purpose programming language. It compiles to native code and WebAssembly.
 
 - **Incremental checks.** `blood check` reuses earlier results, and `blood test` skips tests whose results can't have changed. In Blood's own 3.6 million lines, checking a one-line change to a compiler function took about 0.2 seconds.
 - **Easy to test.** Functions list the services they use, such as the file system or the clock, so tests can replace them. The compiler resolves service calls at compile time.
@@ -37,8 +37,7 @@ Blood is a systems programming language. It compiles to native code and WebAssem
 Run these commands in a terminal:
 
 ```sh
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&
-  sh install.sh
+curl -fsSL https://blood-lang.org/install.sh | sh
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood new hello && cd hello
@@ -61,7 +60,7 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 
 To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-ld`. See [`docs/targets.md`](docs/targets.md) for all `--target` values.
 
-On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. Blood sends no usage data and never checks for updates by itself.
+On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. To migrate a project across releases on macOS or Linux, run `blood rewrite --to X.Y.Z` (preview; add `--apply` to write); see `blood guide upgrading`. Blood sends no usage data and never checks for updates by itself.
 
 Starting in v0.0.23, Blood keeps its cache outside your projects, in `~/.cache/blood` (`%LOCALAPPDATA%\blood\cache` on Windows). See [how to move, limit or clear it](docs/compiler-workflow.md#the-cache).
 
@@ -128,7 +127,7 @@ The `ui` library draws native windows on the GPU and includes controls, layout, 
 
 <img src="docs/assets/ui.png" alt="A release checklist app with four switches, a progress bar and a Publish button" width="400">
 
-This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 64 lines.
+This code draws the switches and the button, and handles their clicks. The [whole app](pkg/ui/examples/checklist.blood) is 59 lines.
 
 ```rust
 v.col("card", ui.Box { style: card }) { mut v =>
@@ -168,7 +167,7 @@ On macOS, `ui` needs Xcode Command Line Tools 16.3 or newer. On Linux, it needs 
 struct Order { customer: str, total: i64 }
 
 test "find orders over 100" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE orders(customer TEXT, total INTEGER)")?
         let _ = sql.exec(
             "INSERT INTO orders(customer, total) VALUES(?, ?), (?, ?)",
@@ -213,6 +212,7 @@ test "get a user" {
 | Apps and terminals | [`ui`](pkg/ui/), [`tui`](pkg/tui/), [`terminal`](pkg/terminal/), [`vt`](pkg/vt/), [`motion`](pkg/motion/) |
 | Databases | [`sql`](pkg/sql/), [`bsqlite`](pkg/bsqlite/), [`pg`](pkg/pg/), [`redis`](pkg/redis/), [`kv`](pkg/kv/) |
 | Networking and monitoring | [`http`](pkg/http/), [`grpc`](pkg/grpc/), [`jsonrpc`](pkg/jsonrpc/), [`otel`](pkg/otel/), [`metrics`](pkg/metrics/) |
+| Cryptography and TLS | [`crypto`](pkg/crypto/), [`crypto.awslc`](pkg/crypto/awslc/), [`tls`](pkg/tls/), [`tls.awslc`](pkg/tls/awslc/), [`jwt`](pkg/jwt/) |
 | Data formats | [`toml`](pkg/toml/), [`yaml`](pkg/yaml/), [`csv`](pkg/csv/), [`cbor`](pkg/cbor/), [`msgpack`](pkg/msgpack/), [`proto`](pkg/proto/), [`md`](pkg/md/) |
 | Compression and archives | [`std.compress`](std/compress/) (deflate, gzip, zstd), [`lz4`](pkg/lz4/), [`xz`](pkg/xz/), [`snappy`](pkg/snappy/), [`zip`](pkg/zip/), [`tar`](pkg/tar/) |
 | Text | [`regex`](pkg/regex/), [`diff`](pkg/diff/), [`fuzzy`](pkg/fuzzy/), [`syntax`](pkg/syntax/) |
@@ -221,6 +221,20 @@ test "get a user" {
 ### Tools
 
 The `blood` command builds, checks, lints, tests, benchmarks and profiles code. It also manages packages and includes a language server. [Editor support](editors/README.md) covers VS Code, Zed, Neovim and Sublime Text.
+
+## Cryptography and TLS
+
+Blood doesn't pick a crypto or TLS library for you. Packages like `http`, `grpc`, `pg`, `redis` and `jwt` ask for `crypto.Crypto` or `tls.Tls`, and you provide one in `main`:
+
+- **AWS-LC (use this for real apps):** [`crypto.awslc`](pkg/crypto/awslc/) and [`tls.awslc`](pkg/tls/awslc/) wrap [AWS-LC](https://github.com/aws/aws-lc), an audited, production-proven fork of BoringSSL, plus the reference Argon2 library. Blood downloads it automatically and links it into your single binary, with nothing extra to install. Add them with `allow_ffi: true` in `package.blood`. (Our thin wrapper around them is new and hasn't been audited separately.)
+- **Native Blood (in progress, unaudited):** `crypto.Unaudited` and `tls.Unaudited` are our own pure-Blood versions, with no C code. They're still in progress and haven't been audited yet, so use them for tests and experiments only (same for `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle` and `secp256k1`).
+- **No TLS:** `tls.Disabled` turns TLS off and rejects any TLS connection, for apps that only talk plain local `http://` or to an unencrypted database.
+
+```rust
+provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+    // http, grpc, pg, redis and jwt all use AWS-LC here
+}
+```
 
 ## Repository
 

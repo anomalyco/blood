@@ -5,9 +5,12 @@
 `compiler/prove` is a certificate-checking verifier, not a proof assistant. Entry points in
 `compiler/prove/verify_bir.blood` (with helpers under `compiler/prove/bir/`) share one `BirCfg` across structural/SSA/type checks, numeric
 abstract interpretation (`compiler/prove/kernel.blood`, `compiler/prove/domain.blood`),
-and ownership checks (`compiler/prove/verify_bir_own.blood`), discharging provable bounds, overflow,
+and ownership checks (`compiler/prove/verify_bir_own.blood`, helpers under `compiler/prove/own/`), discharging provable bounds, overflow,
 negation, division, and shift guards. Planning (`compiler/link/plan_unit.blood`) runs
-`infer_and_verify_unit` (`Mode.Infer`); direct emission (`compiler/emit/direct/bucket.blood`) requires
+`infer_and_verify_unit` (`Mode.Infer`) for specializations and `plan_unit_bir`, while `Access`
+concrete planning runs `verify_unit_defer_infer` (`Mode.Check` on `has_proof_sites` plus ownership)
+and `Instance` completes `Mode.Infer` via `infer_verified_unit` from captured `InferHints`; direct
+emission (`compiler/emit/direct/bucket.blood`) requires
 a `VerifiedUnit` token minted solely by `verify_direct_unit` after checking the body and attached
 leaves in `Mode.Check`; non-emitting callers (`compiler/link/link.blood`) scan `types`, `structs`, and
 `enums` (checking `def`/enum-group indices against `refs.len()`, without inspecting `refs` rows) once
@@ -37,9 +40,10 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   slice ingress enforce this across LLVM 64-bit, Wasm 32-bit (`PtrWidth.B32`, adding tighter 32-bit
   pointer, non-ZST byte-span, and non-SSO `str` bounds), native dev, and the BIR VM
   (`compiler/eval/value/rt.blood` caps `RtBufFromParts`; `compiler/eval/interp.blood` rejects raw
-  slice/string builders). Writable `Bytes`/`Vec` pointers passed to `extern` C callees are trusted to
-  keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for non-empty static buffers);
-  production `CCall` epilogues do not recheck buffer capacities.
+  slice/string builders). Writable `Bytes` and plain-element `Vec` pointers passed to `extern` C
+  callees are trusted to keep `len <= cap < CAP_LIMIT` (or `cap == 0` with `len < CAP_LIMIT` for
+  non-empty static buffers); production `CCall` epilogues recheck headers only for `Vec` out-sinks
+  whose elements carry foreign tags or non-ZST unions (`c_foreign_vec_sink_out`).
 - **No `assume` or bypass flags.** BIR has no `assume` op and no `--unproved`/`--no-prove` flag;
   unproved `Mode.Infer` guards stay `Bounds.Checked` (`compiler/bir/types.blood`) or checked ops.
 - **No SMT in the prover or its CI.** `compiler/prove` stays pure Blood, deterministic, and fast.
@@ -50,9 +54,14 @@ via `VerifiedModule.new` (immutably borrowing `BirModule` beside its private `Ow
   wrapping ops even when proved in `0..bits`; only their abstract transfer uses `ShlInRange` /
   `ShrInRange` semantics (masking by `bits - 1` agrees only there). Unproved binary wrapping ops stay
   wrapping and yield a fresh register. `uspan_cmp_bound` returns `None` when empty,
-  when `other` is inverted, or on `CmpOp.Ne`: `compiler/check/cfg_passes/range.blood` skips `Ne`
-  and maps `None` to `range_empty_span()`, while `compiler/check/sig/law.blood` yields
-  `SigLawClause.Unread`.
+  when `other` is inverted, or on `CmpOp.Ne`: both callers handle `Ne` before calling it.
+  `cfg_range_compare_now` in `compiler/check/cfg_passes/range.blood` handles `CmpOp.Ne` for a
+  singleton `other` (emitting `range_empty_span()` when `whole == [k, k]`, trimming a matching
+  endpoint when `whole.lo < whole.hi`, and leaving other spans unchanged) and maps `None` to
+  `range_empty_span()` only for the remaining comparisons. `law_compare` in
+  `compiler/check/sig/law.blood` trims a matching `domain` endpoint for `BinOp.Ne` when
+  `domain.hi > domain.lo` and otherwise returns `None`, which `law_clauses_into` records as
+  `SigLawClause.Unread` (along with `None` from `uspan_cmp_bound`).
 
 ## Code the prover can follow
 

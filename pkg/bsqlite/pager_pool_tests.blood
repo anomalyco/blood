@@ -11,10 +11,13 @@ priv fn test_bytes(data: [u8]) -> Vec<u8> {
 
 priv fn test_slot(name: str) -> FileRef needs { std.sys.Fs } fails { Error } {
     let fd = try { std.sys.Fs.open(name, .ReadWrite)? } catch { e => fail Error.Io }
-    errdefer std.sys.close_quiet(move fd)
-    let st = verify_locked_path(name, fd, .AllowAliases)?
-    let .Some(id) = st.file_id() else { fail Error.Io }
-    FileRef { id, raw: adopt_fd(move fd), reader: -1 }
+    let id = {
+        errdefer std.sys.close_quiet(move fd)
+        let st = verify_locked_path(name, fd, .AllowAliases)?
+        let .Some(id) = st.file_id() else { fail Error.Io }
+        id
+    }
+    FileRef { id, slot: adopt_fd(move fd)? }
 }
 
 priv fn test_pager(name: str, frames: u64) -> Pager needs { std.sys.Fs } fails { Error } {
@@ -234,11 +237,11 @@ test "P03 clean forks keep the old frame below capacity and retag only at full o
         defer Pager.close(move p)
         let old = fetch(mut p, pg(2), .Current, .Seek)?
         let v = VersionId { raw: 1 }
-        assert try { let _ = fork_frame(mut p, old, v)?; false } catch { e => e is .Corrupt }
+        assert (try fork_frame_mode(mut p, old, v, .Copy)) is .Err(.Corrupt)
         p.phase = .Editing
         p.edits.live = .Some(p.snap.head)
         p.proof = .Closed(p.lease.id, p.snap.id)
-        let copy = fork_frame(mut p, old, v)?
+        let (copy, _) = fork_frame_mode(mut p, old, v, .Copy)?
         assert copy.slot != old.slot && page_view(p, copy)?.eq(page_view(p, old)?)
         let ops: Vec<Op> = [.Copy(0, 0, 4), .Shift(1, 0, 4), .Fill(5, 2, 42)]
         patch_page(mut p, WriteTicket { frame: copy, version: v }, .Program(ops.view_of(), b"abcd"))?
@@ -251,7 +254,7 @@ test "P03 clean forks keep the old frame below capacity and retag only at full o
         let base = fetch(mut p, pg(2), .Committed, .Seek)?
         assert p.bytes_read == bytes && base.slot == old.slot
         for n in [6u32, 10, 14] { let _ = fetch(mut p, pg(n), .Committed, .Seek)? }
-        let stolen = fork_frame(mut p, base, v)?
+        let (stolen, _) = fork_frame_mode(mut p, base, v, .Copy)?
         assert stolen.slot == base.slot && stale_ticket(p, base) && stale_ticket(p, updated)
         assert be32(page_view(p, stolen)?, 0)? == 2
         assert p.pool.slabs.len() == 4 && p.io.fork.len() == 512
@@ -268,7 +271,7 @@ test "pool validates every patch before the first store including header and res
         p.edits.live = .Some(p.snap.head)
         p.proof = .Closed(p.lease.id, p.snap.id)
         let v = VersionId { raw: 1 }
-        let t = fork_frame(mut p, src, v)?
+        let (t, _) = fork_frame_mode(mut p, src, v, .Copy)?
         let bad: Vec<Op> = [.Fill(100, 5, 0), .Fill(499, 2, 99)]
         assert try {
             patch_page(mut p, WriteTicket { frame: t, version: v }, .Program(bad.view_of(), b""))?
@@ -610,11 +613,11 @@ test "scan_page caches cold-pool WAL BETWEEN scans, preserves snapshot isolation
         let w3 = Database.open_writer("/db", "")?
         defer Database.close(move w3)
         let _ = w3.exec("PRAGMA cache_size = 10; BEGIN; UPDATE t SET v = v + 1 WHERE id IN (1, 200, 400, 600, 800);")?
-        let spills_before = private_io(w3.session.pager).body_writes
+        let spills_before = w3.session.pager.work.io.body_writes
         for _ in 0..3 {
             let _ = w3.query("SELECT id, v FROM t WHERE id BETWEEN 1000 AND 2000")?
         }
-        assert private_io(w3.session.pager).body_writes == spills_before
+        assert w3.session.pager.work.io.body_writes == spills_before
         assert w3.session.pager.pool.frames.len() <= 10
         assert connection_int(mut w3, "SELECT SUM(v) FROM t WHERE id = 200")? == 200 * 5 + 1
         let _ = w3.exec("ROLLBACK;")?
@@ -660,7 +663,8 @@ test "resize_pool evicts frames past a lower ceiling, keeps survivors current an
         assert p.pool.frames.len() == 16
         resize_pool(mut p, 6)?
         assert p.pool.ceiling == 6 && p.pool.frames.len() == 6 && p.pool.slabs.len() == 6
-        assert p.pool.recent.len() == 8 && p.pool.hand < 6
+        assert p.pool.recent.len() == 8
+        assert p.pool.free_hint < 6
         for t in held {
             if t.slot.raw < 6 { assert be32(page_view(p, t)?, 0)? == t.tag.page.raw }
             else { assert stale_ticket(p, t) && resident(p.pool, t.tag) is .None }
@@ -672,6 +676,15 @@ test "resize_pool evicts frames past a lower ceiling, keeps survivors current an
         resize_pool(mut p, 40)?
         for n in 2..42u32 { let _ = fetch(mut p, pg(n), .Current, .Seek)? }
         assert p.pool.frames.len() == 40 && p.pool.recent.len() == 32
+        // Advance the clock hand past the target ceiling via real eviction misses.
+        for n in 42..50u32 { let _ = fetch(mut p, pg(n), .Current, .Seek)? }
+        assert p.pool.hand >= 6
+        resize_pool(mut p, 6)?
+        assert p.pool.hand == 0
+        for n in 50..58u32 {
+            let t = fetch(mut p, pg(n), .Current, .Seek)?
+            assert be32(page_view(p, t)?, 0)? == n
+        }
         assert try { resize_pool(mut p, 3)?; false } catch { e => e is .ResourceLimit }
         p.phase = .Poisoned
         assert try { resize_pool(mut p, 8)?; false } catch { e => e is .Io }
@@ -757,20 +770,14 @@ test "the proof bitmap forgets single pages, clears in O(1), and survives u32 ge
     for n in [10u32, 63, 65, 511, 512, 513] {
         assert proven_page(pool, Tag { page: pg(n), version: .Main(e1) })
     }
-    // clear_proven drops all pages without resurrecting sibling bits on re-insert (same owner).
-    let prev_blocks = pool.proven_main.block_gen.len()
-    clear_proven(mut pool)
-    assert pool.proven_main.block_gen.len() == prev_blocks
-    for n in [10u32, 63, 65, 511, 512, 513] {
-        assert !proven_page(pool, Tag { page: pg(n), version: .Main(e1) })
-    }
-    remember_layout(mut pool, Tag { page: pg(65), version: .Main(e1) }, layout)
-    assert proven_page(pool, Tag { page: pg(65), version: .Main(e1) })
-    assert !proven_page(pool, Tag { page: pg(63), version: .Main(e1) })
-    assert !proven_page(pool, Tag { page: pg(10), version: .Main(e1) })
     // Switching owner clears prior owner's block without resurrecting siblings; owner 0 works too.
+    let prev_blocks = pool.proven_main.block_gen.len()
     remember_layout(mut pool, Tag { page: pg(65), version: .Main(e2) }, layout)
+    assert pool.proven_main.block_gen.len() == prev_blocks
     assert proven_page(pool, Tag { page: pg(65), version: .Main(e2) })
+    for n in [10u32, 63, 511, 512, 513] {
+        assert !proven_page(pool, Tag { page: pg(n), version: .Main(e2) })
+    }
     assert !proven_page(pool, Tag { page: pg(65), version: .Main(e1) })
     remember_layout(mut pool, Tag { page: pg(3), version: .Main(e0) }, layout)
     assert proven_page(pool, Tag { page: pg(3), version: .Main(e0) })
@@ -1520,42 +1527,29 @@ priv layer PlFsMem: PlFsCtrl {
     }
 }
 
+priv fn pool_before_open(path: str, how: std.sys.OpenHow) needs { std.sys.Fs, PlFsCtrl } fails { std.sys.IoError } {
+    if how is .CreateNew && std.text.ends_with(path, "-shm") {
+        let (hit, race) = PlFsCtrl.on_shm_create()
+        if hit {
+            if race.len() != 0 {
+                let empty: Vec<u8> = []
+                let _ = try std.sys.Fs.write(race, empty)
+            }
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+    }
+}
+
 priv layer PlFs: std.sys.Fs needs { std.sys.Fs, PlFsCtrl } {
     fn native_fd(_fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> { std.Option.None }
-    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
-    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
-    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
-    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
-    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         if PlFsCtrl.on_stat() { fail std.sys.io_of(std.os.EIO, "") }
         std.sys.Fs.stat(path)?
     }
-    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
-    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
-    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
-    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
-    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
-    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
-    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
-    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
-    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        if how is .CreateNew && std.text.ends_with(path, "-shm") {
-            let (hit, race) = PlFsCtrl.on_shm_create()
-            if hit {
-                if race.len != 0 {
-                    let empty: Vec<u8> = []
-                    let _ = try std.sys.Fs.write(race, empty)
-                }
-                fail std.sys.io_of(std.os.EIO, "")
-            }
-        }
+        pool_before_open(path, how)?
         std.sys.Fs.open(path, how)?
     }
-    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
-    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
-    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
     fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
         match how {
             .ExclusiveNonBlocking | .SharedNonBlocking => {
@@ -1587,22 +1581,18 @@ priv layer PlFs: std.sys.Fs needs { std.sys.Fs, PlFsCtrl } {
             }
         }
     }
-    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
         PlFsCtrl.note_read()
         std.sys.Fs.read_at(fd, at, len, mut into)?
     }
-    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
     fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
         if len == 0 && PlFsCtrl.on_shm_truncate() { fail std.sys.io_of(std.os.EIO, "") }
         std.sys.Fs.truncate(fd, len)?
     }
-    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
-    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
-    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
-    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
-    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
-    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        pool_before_open(path.to_str_lossy(), how)?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
     fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
         if PlFsCtrl.on_stat() { fail std.sys.io_of(std.os.EIO, "") }
         std.sys.Fs.stat_os(path)?
@@ -1611,15 +1601,7 @@ priv layer PlFs: std.sys.Fs needs { std.sys.Fs, PlFsCtrl } {
         if PlFsCtrl.on_stat() { fail std.sys.io_of(std.os.EIO, "") }
         std.sys.Fs.stat_follow_os(path)?
     }
-    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
-    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
-    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
-    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
-    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
-    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
-    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
-    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
-    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+    ..
 }
 
 test "delete mode parked locking_mode normal refreshes prepare and unlocked check_read_lease proves name" {
@@ -1648,16 +1630,16 @@ test "delete mode parked locking_mode normal refreshes prepare and unlocked chec
         let st_norm = a.prepare("PRAGMA locking_mode=NORMAL")?
         let ok_norm = try {
             assert st_norm.step(mut a)? == .Row
-            assert a.active_writer != 0 && a.active_readers == 0 && a.session.pager.main_lock is .None
+            assert a.session.active_writer != 0 && a.session.active_readers == 0 && a.session.pager.main_lock is .None
 
-            // Peer creates a new table; both prepare() and prepare_owned_next() lock and refresh instead of reading stale catalog.
+            // Peer creates a table; prepare() and prepare_owned_next_in() lock and refresh.
             let _ = b.exec("CREATE TABLE t2(x INT); INSERT INTO t2 VALUES(42);")?
             let st2 = a.prepare("SELECT x FROM t2")?
             let res_t2 = try {
                 assert a.session.pager.main_lock is .None
                 let _ = b.exec("CREATE TABLE t3(y INT); INSERT INTO t3 VALUES(7);")?
                 let tail = 0u64
-                let st3_opt = prepare_owned_next(mut a, "SELECT y FROM t3;", mut tail)?
+                let st3_opt = prepare_owned_next_in(mut a, "SELECT y FROM t3;", mut tail, .Normal)?
                 match move st3_opt {
                     .None => fail Error.Corrupt,
                     .Some(st3) => {
@@ -1686,7 +1668,7 @@ test "delete mode parked locking_mode normal refreshes prepare and unlocked chec
         }
         pl_finish(move st_norm, mut a)?
         if ok_norm is .Err(e) { fail e }
-        assert a.active_writer == 0 && a.session.pager.main_lock is .None
+        assert a.session.active_writer == 0 && a.session.pager.main_lock is .None
     }
 }
 
@@ -1719,12 +1701,14 @@ test "delete mode orphan wal does not downgrade exclusive range and exclusive op
         assert w.main_lock is .Exclusive
         let probe_fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.close_quiet(move probe_fd)
-        let probe_raw = probe_fd.borrow().raw_fd()
-        assert !guard_try_slot(probe_raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+        let shared = std.os.FlockMode.RangeShared {
+            start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+        }
+        assert !guard_try_lock(probe_fd, shared)?
         w.lease.guard = .Watch
         settle_guard(mut w, header(w), 64)?
         assert w.main_lock is .Exclusive
-        assert !guard_try_slot(probe_raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+        assert !guard_try_lock(probe_fd, shared)?
         std.sys.Fs.remove(wal_path)?
     }
 }
@@ -1787,7 +1771,7 @@ test "delete mode failed admission clears facts and recovers proof on next call"
 test "delete mode poisoned locking_mode exclusive releases lock before close and mutating pragmas take exclusive" {
     if !rollback_dynamic_supported() { return }
     assert control_needs_exclusive_start(.Vacuum)
-    assert control_needs_exclusive_start(.Reindex(.None))
+    assert control_needs_exclusive_start(.Reindex(.All))
     assert control_needs_exclusive_start(.Begin(.Immediate))
     assert control_needs_exclusive_start(.Begin(.Exclusive))
     assert !control_needs_exclusive_start(.Begin(.Deferred))
@@ -2066,7 +2050,7 @@ test "idle watch writer follows peer journal retirement and empty-main wal switc
         let _ = s_two.exec("PRAGMA journal_mode=WAL; INSERT INTO q VALUES(4);")?
         let sink = std.sys.Fs.open("$dir/out.tsv", .CreateNew)?
         defer std.sys.close_quiet(move sink)
-        let out = s_one.write_tsv("SELECT sum(v) FROM q", false, sink.borrow().raw_fd())?
+        let out = s_one.write_tsv("SELECT sum(v) FROM q", false, sink)?
         assert out.rows == 1
         assert !s_one.shm.is_empty_linear()
     }
@@ -2123,7 +2107,7 @@ test "parked locking_mode normal refreshes prepare across delete to wal transiti
         let st_norm = a.prepare("PRAGMA locking_mode=NORMAL")?
         let run = try {
             assert st_norm.step(mut a)? == .Row
-            assert a.active_writer != 0 && a.active_readers == 0 && a.session.pager.main_lock is .None
+            assert a.session.active_writer != 0 && a.session.active_readers == 0 && a.session.pager.main_lock is .None
 
             // Peer switches to WAL; first prepare adopts WAL and releases its temporary read mark.
             let _ = b.exec("PRAGMA journal_mode=WAL; INSERT INTO t_a VALUES(2);")?
@@ -2132,15 +2116,14 @@ test "parked locking_mode normal refreshes prepare across delete to wal transiti
             assert a.session.pager.lease.guard is .Live && !a.session.pager.read_lock_held
 
             // Peer creates new tables while no read mark is held; both prepare() and
-            // prepare_owned_next() must refresh under a temporary WAL read mark and release it.
+            // prepare_owned_next_in() must refresh under a temporary WAL read mark and release it.
             let _ = b.exec("CREATE TABLE t_b(y INT); INSERT INTO t_b VALUES(88);")?
             let st_second = a.prepare("SELECT y FROM t_b")?
             let res_second = try {
                 assert !a.session.pager.read_lock_held
                 let _ = b.exec("CREATE TABLE t_c(z INT); INSERT INTO t_c VALUES(99);")?
                 let tail = 0u64
-                let st_third_opt = prepare_owned_next(mut a, "SELECT z FROM t_c;", mut tail)?
-                match move st_third_opt {
+                match prepare_owned_next_in(mut a, "SELECT z FROM t_c;", mut tail, .Normal)? {
                     .None => fail Error.Corrupt,
                     .Some(st_third) => {
                         let res_third = try {
@@ -2159,7 +2142,7 @@ test "parked locking_mode normal refreshes prepare across delete to wal transiti
         }
         pl_finish(move st_norm, mut a)?
         if run is .Err(e) { fail e }
-        assert a.active_writer == 0 && !a.session.pager.read_lock_held
+        assert a.session.active_writer == 0 && !a.session.pager.read_lock_held
     }
 }
 
@@ -2224,10 +2207,10 @@ test "main lock partial acquisition unlock failure reports lost and poisons page
 
             PlFsCtrl.reset_fault(0)
             PlFsCtrl.set_lock_faults(false, true, true, 0)
-            let tried = guard_try_main_lock(main.raw, false)?
+            let tried = guard_try_main_lock(main.slot, false)?
             assert tried == .Lost
             PlFsCtrl.reset_fault(0)
-            assert guard_unlock_try(main.raw, GUARD_LOCK_START, GUARD_LOCK_LEN)
+            assert guard_unlock_try(main.slot, GUARD_LOCK_START, GUARD_LOCK_LEN)
 
             PlFsCtrl.set_lock_faults(false, true, true, 0)
             let acq = try acquire_rollback_from_idle(mut a.session.pager, main, false, 0)
@@ -2241,7 +2224,10 @@ test "main lock partial acquisition unlock failure reports lost and poisons page
             {
                 let probe = std.sys.Fs.open(db_one, .ReadWrite)?
                 defer std.sys.close_quiet(move probe)
-                assert guard_try_slot(probe.borrow().raw_fd(), .RangeExclusive { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                let excl = std.os.FlockMode.RangeExclusive {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                assert guard_try_lock(probe, excl)?
             }
             PlFsCtrl.reset_fault(0)
             let b = Database.open_writer(db_one, dir)?
@@ -2277,7 +2263,10 @@ test "main lock partial acquisition unlock failure reports lost and poisons page
             {
                 let peer = std.sys.Fs.open(db_three, .Read)?
                 defer std.sys.close_quiet(move peer)
-                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                let shared = std.os.FlockMode.RangeShared {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                assert guard_try_lock(peer, shared)?
                 a3.session.pager.lock_exclusive_mode = true
                 PlFsCtrl.set_lock_faults(false, true, true, 0)
                 let acq3 = try acquire_rollback_from_idle(mut a3.session.pager, main3, true, 0)
@@ -2300,7 +2289,10 @@ test "main lock partial acquisition unlock failure reports lost and poisons page
             {
                 let peer = std.sys.Fs.open(db_four, .Read)?
                 defer std.sys.close_quiet(move peer)
-                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                let shared = std.os.FlockMode.RangeShared {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                assert guard_try_lock(peer, shared)?
                 a4.session.pager.lock_exclusive_mode = true
                 PlFsCtrl.set_lock_faults(false, false, true, 0)
                 let acq4 = try acquire_rollback_from_idle(mut a4.session.pager, main4, true, 0)
@@ -2421,7 +2413,10 @@ test "first-owner sole-main check stays enforced across retries after empty shm 
         {
             let peer = std.sys.Fs.open(db_path, .Read)?
             defer std.sys.close_quiet(move peer)
-            assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+            let shared = std.os.FlockMode.RangeShared {
+                start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+            }
+            assert guard_try_lock(peer, shared)?
 
             a.set_busy_timeout(std.time.millis(20))
             let first = try refresh_rollback_pager(mut a.session.pager, false)
@@ -2530,7 +2525,10 @@ test "reader unable to create shm keeps racing attachment and alone check inside
             {
                 let peer = std.sys.Fs.open(db_path, .Read)?
                 defer std.sys.close_quiet(move peer)
-                assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+                let shared = std.os.FlockMode.RangeShared {
+                    start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+                }
+                assert guard_try_lock(peer, shared)?
                 PlFsCtrl.reset_fault(0)
                 PlFsCtrl.set_lock_faults(true, false, false, 0)
                 let contended = try refresh_rollback_pager(mut r.session.pager, false)
@@ -2549,7 +2547,10 @@ test "reader unable to create shm keeps racing attachment and alone check inside
             assert r.session.pager.main_lock is .None
             let probe = std.sys.Fs.open(db_path, .Read)?
             defer std.sys.close_quiet(move probe)
-            assert guard_try_slot(probe.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+            let shared = std.os.FlockMode.RangeShared {
+                start: GUARD_LOCK_START, len: GUARD_LOCK_LEN,
+            }
+            assert guard_try_lock(probe, shared)?
         }
     }
 }
@@ -2577,7 +2578,7 @@ test "directly opened wal refreshes prepare while wal_checkpoint is parked" {
         let st_ckpt = a.prepare("PRAGMA wal_checkpoint(PASSIVE)")?
         let run = try {
             assert st_ckpt.step(mut a)? == .Row
-            assert a.active_writer != 0 && a.active_readers == 0
+            assert a.session.active_writer != 0 && a.session.active_readers == 0
             assert a.session.pager.main_lock is .Shared && !a.session.pager.read_lock_held && !a.session.pager.tx_write_lock
 
             let _ = b.exec("CREATE TABLE t2(x INT); INSERT INTO t2 VALUES(42);")?
@@ -2617,7 +2618,7 @@ test "directly opened wal refreshes prepare while wal_checkpoint is parked" {
         }
         pl_finish(move st_ckpt, mut a)?
         if run is .Err(e) { fail e }
-        assert a.active_writer == 0 && !a.session.pager.read_lock_held
+        assert a.session.active_writer == 0 && !a.session.pager.read_lock_held
     }
 }
 

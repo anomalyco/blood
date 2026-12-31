@@ -19,7 +19,7 @@ This pack covers five topics:
 
 ## 1. Blood Language Primer for Cryptography Auditors
 
-Blood is a statically typed, compiled systems language with single ownership, explicit algebraic
+Blood is a statically typed, compiled programming language with single ownership, explicit algebraic
 effects, checked error propagation, and an LLVM release backend.
 
 ### 1.1 Memory Safety Without Garbage Collection
@@ -87,7 +87,7 @@ fn connect(cfg: ClientConfig, mut rx: std.bytes.Bytes) -> tls.Session
   names or trailing `*`) with optional per-OS link blocks (`common`, `macos`, `linux`, `windows`).
   External dependencies that use FFI require `allow_ffi: true` (and `allow_callbacks` for exported
   callbacks) in the dependent's `Dep` entry, plus a root-only
-  `Grant { via, caps, allow_ffi, allow_callbacks }` (matching by package name and `via` chain; exact
+  `Grant { via, source, caps, allow_ffi, allow_callbacks }` (matching by package name, `source`, and `via` chain; exact
   BLAKE3 tree hashes remain pinned in `package.lock`) for transitive dependencies. As stated in
   `.github/SECURITY.md`, `allow_ffi: true` grants trusted native execution with host-process privileges; it
   is an audit manifest, not an OS sandbox.
@@ -233,8 +233,8 @@ In LLVM IR, internal Blood symbols follow `blood$$<qualified.name>$$<hash>` or `
 | `try_crypto_ghash_blocks` | `std/crypto/aes_gcm.blood` | `compiler/llvm/crypto/aes_gcm.blood` | Returns `bool`. Uses PCLMULQDQ on x86-64 (`+pclmul`) or ARMv8 PMULL64 on AArch64 over complete 16-byte blocks. Returns `false` when absent so the SIMD-swizzle software GHASH runs. |
 | `crypto_sha256_blocks` | `std/crypto/sha256.blood` | `compiler/llvm/crypto/sha256.blood`, `compiler/llvm/crypto/sha256_avx2.blood` | Processes complete 64-byte blocks. Dispatches SHA-NI, 8-lane AVX2 plus a `noinline` 4-lane tail for `4..=7` blocks (volatile-zeroes its three 2,048-byte (6,144-byte) double-buffered / 1,024-byte stack message schedules before return or tail-call), or scalar on x86-64; ARMv8 SHA-256 on AArch64; `v128` on Wasm SIMD128; or scalar. |
 | `try_crypto_sha512_blocks` | `std/crypto/sha512.blood` | `compiler/llvm/crypto/sha512.blood` | Returns `bool`. Uses ARMv8.2 SHA-512 instructions (gated under LLVM `+sha3` on AArch64 macOS `NeonCrypto` or Linux `getauxval` `HWCAP_SHA3 \| HWCAP_SHA512`) over complete 128-byte blocks. Returns `false` on x86-64 and other targets so pure-Blood SHA-512 runs. |
-| `try_crypto_sha1_blocks` | `std/crypto/sha1.blood` | `compiler/llvm/crypto/sha1.blood` | Returns `bool`. Uses x86-64 SHA-NI instructions (gated under LLVM `+sha,+ssse3,+sse4.1` on Linux, macOS, and Windows via cached CPUID probe `@__blood_cpuid_shani`, skipped under `SimdIsa.Generic`, `monotonic_contracts`, or disable flags) or ARMv8 `FEAT_SHA1` instructions (gated under LLVM `+sha2` on Apple ARM64 `NeonCrypto` or Linux `getauxval` `HWCAP_SHA1`) over complete 64-byte blocks, keeping the schedule in vector registers (zero stack allocas). Returns `false` without writing `state` on Wasm32, Windows ARM64, CPUs without the feature, and other targets so pure-Blood SHA-1 runs. Not used by `pkg/tls`. |
-| `atomic_addr` | `std/crypto/secret.blood`, `std/crypto/siphash.blood` | `compiler/llvm/llvm_body.blood` | Returns the address of a slot as `u64`. Used by `std.rt.crypto_volatile_zero_vec_u8` to inspect the `data` pointer and `cap` field of a 24-byte `Vec<u8>` header in place without copying. |
+| `try_crypto_sha1_blocks` | `std/crypto/sha1.blood` | `compiler/llvm/crypto/sha1.blood` | Returns `bool`. Uses x86-64 SHA-NI instructions (gated under LLVM `+sha,+ssse3,+sse4.1` on Linux, macOS, and Windows via cached CPUID probe `@__blood_cpuid_shani`, skipped under `monotonic_contracts` or disable flags) or ARMv8 `FEAT_SHA1` instructions (gated under LLVM `+sha2` on Apple ARM64 `NeonCrypto` or Linux `getauxval` `HWCAP_SHA1`, skipped under `SimdIsa.Generic`) over complete 64-byte blocks, keeping the schedule in vector registers (zero stack allocas). Returns `false` without writing `state` on Wasm32, Windows ARM64, CPUs without the feature, and other targets so pure-Blood SHA-1 runs. Not used by `pkg/tls`. |
+| `atomic_addr` | `std/crypto/secret.blood`, `std/crypto/siphash.blood` | `compiler/llvm/llvm_body.blood` | Returns the address of a slot as `u64`. Used by `std.rt.crypto_volatile_zero_vec_u8` to inspect the `cap` field and update `len` in a 24-byte `Vec<u8>` header in place without copying. |
 | `buf_grow_u8` | `std/crypto/secret.blood` | `compiler/llvm/buf.blood` | Exposes already-allocated spare tail bytes `used..cap` of a `buf<u8>` in place so `crypto_volatile_zero_vec_u8` wipes `[0..cap)` via `std.mem.volatile_zero` before truncating back to `0`. |
 
 Outside `std/crypto/`, the TLS stack also reaches `@intrinsic("black_box")` (`std/num.blood`),
@@ -323,10 +323,10 @@ Cumulative non-test `.blood` totals for common engagement scopes:
 
 **Implemented surface:** TLS 1.3 (RFC 8446); cipher suites `TLS_AES_128_GCM_SHA256`,
 `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256` (16,384-byte max plaintext, 16,640-byte
-max ciphertext, 16,385-byte max inner plaintext); key exchange `X25519` and `Secp256r1` (P-256); at
-most one `HelloRetryRequest`; ALPN; `KeyUpdate` (automatic write rotation at 2^23 records, read-side
-request at 2^23, `SeqOverflow` error at 2^24); X.509 v3 path validation (RFC 5280) with SAN DNS/IP
-matching; Ed25519, ECDSA P-256/P-384 (RFC 6979 deterministic signing), RSA-PSS
+max ciphertext, 16,385-byte max inner plaintext); ECDHE with `X25519`, `secp256r1` (P-256), and
+`secp384r1` (P-384); at most one `HelloRetryRequest`; ALPN; `KeyUpdate` (automatic write rotation at
+2^23 records, read-side request at 2^23, `SeqOverflow` error at 2^24); X.509 v3 path validation
+(RFC 5280) with SAN DNS/IP matching; Ed25519, ECDSA P-256/P-384 (RFC 6979 deterministic signing), RSA-PSS
 (`rsa_pss_rsae_{sha256,sha384,sha512}` verify and CRT sign for 2048–4096-bit two-prime keys with
 seed-derived salt; `rsa_pss_pss_*` client verify only), and RSA PKCS#1 v1.5 (certificate signature
 verification only).
@@ -337,9 +337,7 @@ verification only).
 - Session resumption (`NewSessionTicket` is parsed and discarded) and 0-RTT early data.
 - Client-certificate authentication (mTLS).
 - Revocation checking via OCSP, OCSP stapling, or CRLs.
-- Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA), `X448`, and `secp384r1` ECDHE
-  negotiation (`p384_public_into` and `p384_shared` exist in `pkg/tls`, but `Group` in
-  `pkg/tls/types.blood` offers only `X25519` and `Secp256r1`).
+- Post-quantum key exchange or signatures (`X25519MLKEM768`, ML-DSA) and `X448`.
 - Encrypted private key loading (`ServerIdentity.from_pem` rejects encrypted keys).
 - `rsa_pss_pss_*` server signing.
 - Common-name (CN) host matching (only SAN DNS/IP entries establish host identity).
@@ -506,7 +504,7 @@ kernels, or HTTP integration:
 `.github/release/seed.json`; Linux/macOS provisioning helper is `.github/release/seed.sh`),
 Clang 16+, `ld.lld` on Linux, `git`, and `llvm-objdump` or `objdump`. Before you start, run
 `export BLOOD_CC=/path/to/clang` with the Clang you want to audit with. Without it, Blood and
-`tools/tls-audit-dump.sh` can each pick a different one.
+`blood-dev tls-audit-dump` can each pick a different one.
 
 ### 4.1 Unit, KAT, and Recorded-Handshake Tests
 
@@ -637,9 +635,10 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 cat "$tmp/logs/summary.md"
 ```
 
-### 4.5 Dumping Reproducible LLVM IR and Assembly (`tools/tls-audit-dump.sh`)
+### 4.5 Dumping Reproducible LLVM IR and Assembly (`blood-dev tls-audit-dump`)
 
-`tools/tls-audit-dump.sh` stages `package.blood`, `std/`, `pkg/verify/`, `pkg/tls/`, and a
+`blood-dev tls-audit-dump` (`apps/bdev/tls_audit_dump/`) is a pure-Blood `blood-dev` subcommand that
+stages `package.blood`, `std/`, `pkg/verify/`, `pkg/tls/`, and a
 pure-Blood verification harness into a temporary workspace with `BLOOD_STD_STORE=0`,
 `BLOOD_OBJ_CACHE=0`, and a fresh `--db` store (leaving the repository untouched). The default
 `binsec` harness (`tools/binsec/harness`, entry `binsec_harness.main`) has zero C sources and
@@ -649,21 +648,30 @@ for IR and disassembly inspection. Pass
 verifier covering RSA, ECDSA, and X.509-adjacent parsing.
 
 ```sh
+set -eu
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT INT TERM
+BLOOD_LTO=off blood --db "$tmp/db" build bdev.main -o "$tmp/blood-dev"
+
 # Default: release IR + binary + disassembly for binsec_harness
-./tools/tls-audit-dump.sh audit-dump/binsec-default
+"$tmp/blood-dev" tls-audit-dump audit-dump/binsec-default
 
 # Specific CPU profile and full LTO (Linux x86-64 example)
-./tools/tls-audit-dump.sh --cpu x86-64 --lto full audit-dump/binsec-x64-lto
+"$tmp/blood-dev" tls-audit-dump --cpu x86-64 --lto full audit-dump/binsec-x64-lto
 
 # Wycheproof verifier harness
-./tools/tls-audit-dump.sh --harness wycheproof audit-dump/wycheproof
+"$tmp/blood-dev" tls-audit-dump --harness wycheproof audit-dump/wycheproof
 
 # Cross-target LLVM IR only (no cross-linker required)
-./tools/tls-audit-dump.sh --ir-only --target aarch64-unknown-linux-gnu audit-dump/ir-arm64
+"$tmp/blood-dev" tls-audit-dump --ir-only --target aarch64-unknown-linux-gnu audit-dump/ir-arm64
 
 # Print resolved flags and exact commands without executing builds
-./tools/tls-audit-dump.sh --dry-run audit-dump/preview
+"$tmp/blood-dev" tls-audit-dump --dry-run audit-dump/preview
 ```
+
+When set, `TMPDIR` (or `TEMP`/`TMP`/`TMPDIR` on Windows) must be valid UTF-8 and name an existing
+absolute directory without NUL bytes; its resolved path must not equal or sit inside `OUT_DIR` or
+the repository root (validated and staged before `--force` clears existing outputs).
 
 Generated output layout:
 
@@ -682,12 +690,16 @@ Generated output layout:
 └── SHA256SUMS.txt          sorted SHA-256 digests of all generated dump outputs
 ```
 
-The script writes `.tls-audit-dump-marker` (containing `blood-tls-audit-dump-v1`, excluded from
+The tool auto-detects the repository root from the current directory (or takes `--root DIR`), skips
+`.blood` stores, and rejects symlinks, special files, and non-UTF-8 entry names when staging. It
+writes `.tls-audit-dump-marker` (containing `blood-tls-audit-dump-v1`, excluded from
 `SHA256SUMS.txt`) when creating or populating `<out-dir>`. Passing `--force` refuses any non-empty
-directory that lacks a valid regular `.tls-audit-dump-marker`, and the script rejects symlink
+directory that lacks a valid regular `.tls-audit-dump-marker`, and the tool rejects symlink
 `<out-dir>` paths (including dangling symlinks), `/`, the repository root, and `$HOME`. Disassembly
 (`objdump -d` and `nm -n`) executes from inside `<out-dir>` on relative `bin/<harness>` so `asm/`
-files and `SHA256SUMS.txt` do not embed the output directory path. Note that `blood build --emit-ir`
+files and `SHA256SUMS.txt` do not embed the output directory path. `SHA256SUMS.txt` is computed
+in-process with `std.crypto.Sha256`; verify it independently with `sha256sum -c` or
+`shasum -a 256 -c`. Note that `blood build --emit-ir`
 writes `cc-path` into `ir/MANIFEST.txt` using the compiler's path on disk, whereas `metadata.txt`
 omits wall-clock timestamps and absolute local paths so it remains reproducible across runs. Because
 `compiler/drive/cli_parse.blood` forbids combining `--lto` or `--opt` with `--emit-ir`, those flags
@@ -777,11 +789,13 @@ BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 blood test pkg/tls/ pkg/tls/io/ std/crypto/
 set -eu
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
-./tools/tls-audit-dump.sh --cpu x86-64 --lto off "$tmp/binsec-x64-lto-off"
-./tools/tls-audit-dump.sh --cpu x86-64-v3 --lto full "$tmp/binsec-x64v3-lto-full"
-./tools/tls-audit-dump.sh --harness wycheproof "$tmp/wycheproof"
-for bundle in binsec-x64-lto-off binsec-x64v3-lto-full wycheproof; do
-  (cd "$tmp/$bundle" && { sha256sum -c SHA256SUMS.txt || shasum -a 256 -c SHA256SUMS.txt; })
+mkdir -p "$tmp/bin" "$tmp/out"
+BLOOD_LTO=off blood --db "$tmp/db" build bdev.main -o "$tmp/bin/blood-dev"
+"$tmp/bin/blood-dev" tls-audit-dump --cpu x86-64 --lto off "$tmp/out/binsec-x64-lto-off"
+"$tmp/bin/blood-dev" tls-audit-dump --cpu x86-64-v3 --lto full "$tmp/out/binsec-x64v3-lto-full"
+"$tmp/bin/blood-dev" tls-audit-dump --harness wycheproof "$tmp/out/wycheproof"
+for dump in binsec-x64-lto-off binsec-x64v3-lto-full wycheproof; do
+  (cd "$tmp/out/$dump" && { sha256sum -c SHA256SUMS.txt || shasum -a 256 -c SHA256SUMS.txt; })
 done
-test ! -e ./audit-freeze && cp -R -P "$tmp" ./audit-freeze
+test ! -e ./audit-freeze && cp -R -P "$tmp/out" ./audit-freeze
 ```

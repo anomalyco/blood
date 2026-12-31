@@ -1,0 +1,682 @@
+/// Pure-Blood bounded EPUB container reader and deterministic writer (`caps: []`).
+///
+/// Reading follows `META-INF/container.xml` to the OPF package, decodes EPUB 2/3 Dublin Core
+/// metadata, manifest items and spine order, and exposes validated XHTML spine chapters
+/// (including their bytes) plus arbitrary resource reads through [[zip]]. Rootfile paths and
+/// manifest hrefs are percent-decoded, while [[Book.read_resource]] takes an already-decoded
+/// archive path; decoded paths are rejected when they are absolute, contain NUL or backslash
+/// bytes, or escape the container root. Writing emits a deterministic EPUB 3
+/// package with a stored `mimetype` entry first, `META-INF/container.xml`, OPF metadata,
+/// manifest and spine, a navigation document and caller-supplied XHTML chapter bytes. HTML
+/// parsing and document-IR mapping stay in callers.
+namespace epub
+
+/// Required EPUB container media type.
+pub const MIMETYPE: str = "application/epub+zip"
+/// Standard EPUB container manifest path.
+pub const CONTAINER_PATH: str = "META-INF/container.xml"
+/// Default OPF package path written by [[encode]].
+priv const PACKAGE_PATH: str = "OEBPS/content.opf"
+/// Fixed `dcterms:modified` value for deterministic output.
+priv const DEFAULT_MODIFIED: str = "2000-01-01T00:00:00Z"
+/// Fixed entries written before caller chapters: mimetype, container.xml, content.opf and nav.xhtml.
+priv const EPUB_FIXED_ENTRIES: u64 = 4u64
+/// ZIP entry name ceiling in bytes (the `u16` name-length field).
+priv const MAX_ARCHIVE_PATH_BYTES: u64 = 65_535
+/// Worst-case percent-encoded bytes for a maximum-length archive path (`65_535 * 3`).
+priv const MAX_RAW_PATH_BYTES: u64 = 196_605
+
+/// Reader policy. ZIP fields bound the underlying archive/entry work; the remaining fields
+/// bound OPF package structure, cumulative decoded metadata text, cumulative manifest path
+/// resolution work, and the aggregate bytes of XHTML spine chapters. Defaults match `pkg/zip`'s
+/// defaults, with additional package and spine bounds.
+@derive(Eq, Show)
+pub struct Options {
+    pub max_entries: u64 = zip.DEFAULT_MAX_ENTRIES
+    pub max_archive_bytes: u64 = zip.DEFAULT_MAX_ARCHIVE_BYTES
+    pub max_entry_bytes: u64 = zip.DEFAULT_MAX_ENTRY_BYTES
+    pub max_inflated_bytes: u64 = zip.DEFAULT_MAX_INFLATED_BYTES
+    pub max_inflate_bytes: u64 = zip.DEFAULT_MAX_INFLATE_BYTES
+    pub max_manifest_items: u64 = 16_384
+    pub max_spine_items: u64 = 16_384
+    pub max_spine_bytes: u64 = 134_217_728
+    pub max_metadata_bytes: u64 = 1_048_576
+    pub max_manifest_path_bytes: u64 = 4_194_304
+}
+
+/// Why an EPUB container or package was refused.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    Zip(zip.Error)
+    Xml(xml.Error)
+    InvalidMimetype
+    MissingRootfile
+    InvalidPath
+    DuplicateManifestId
+    TooManyManifestItems
+    TooManySpineItems
+    EmptySpine
+    MissingManifestItem
+    DuplicateSpinePath
+    SpineTooLarge
+    MetadataTooLarge
+    ManifestPathTooLarge
+}
+
+/// Dublin Core metadata exposed by the package. `Metadata {}` supplies deterministic defaults
+/// for the required fields (`identifier`, `title`, `language`) and empty optional fields.
+/// Repeated `dc:creator` values are appended in document order; each remaining scalar field
+/// keeps its first non-empty decoded value (empty or whitespace-only elements are ignored), so a
+/// main `dc:title` is not replaced by a later subtitle.
+pub struct Metadata {
+    pub identifier: str = "urn:uuid:00000000-0000-0000-0000-000000000000"
+    pub title: str = "Document"
+    pub language: str = "en"
+    pub creators: Vec<str> = []
+    pub publisher: str = ""
+    pub date: str = ""
+    pub description: str = ""
+}
+
+/// One OPF manifest item. `href` keeps the raw attribute value (including any unencoded query or
+/// fragment); `path` is the percent-decoded href (query/fragment stripped, resolved against the
+/// OPF package directory and normalized) as a container-root-relative ZIP entry path, for example
+/// `OEBPS/Text/ch1.xhtml`.
+pub struct ManifestItem {
+    pub id: str
+    pub href: str
+    pub media_type: str
+    pub path: str
+    pub properties: str
+}
+
+/// One XHTML spine chapter in spine order with its validated uncompressed bytes. `path` is the
+/// resolved container-root-relative ZIP entry path from the manifest item.
+pub struct Chapter {
+    pub id: str
+    pub href: str
+    pub media_type: str
+    pub path: str
+    pub bytes: Vec<u8>
+}
+
+/// A parsed EPUB container. Owns the ZIP archive, decoded package description and validated
+/// spine chapter bytes; construct with [[Book.open]].
+pub struct Book {
+    priv archive: zip.Archive
+    priv zopts: zip.Options
+    priv meta: Metadata
+    priv items: Vec<ManifestItem>
+    priv spine_chapters: Vec<Chapter>
+    priv opf_path: str
+}
+
+/// Open an EPUB archive with optional limits (defaults from [[Options]]). Validates the
+/// container mimetype, rootfile, OPF metadata/manifest/spine and every linear XHTML spine
+/// chapter in spine order.
+pub fn Book.open(data: [u8], options: Options = Options {}) -> Book fails { Error } {
+    let zopts: zip.Options = zip_options(options)
+    let archive: zip.Archive = try {
+        zip.Archive.from_bytes_with(data, zopts)?
+    } catch {
+        e => fail Error.Zip(e),
+    }
+    let entries: [zip.Entry] = archive.entries()
+    if entries.len() == 0 || entries[0].path != "mimetype" || !(entries[0].method is .Stored) {
+        fail Error.InvalidMimetype
+    }
+    let mime: Vec<u8> = try {
+        zip.Archive.bytes(archive, "mimetype", zopts)?
+    } catch {
+        e => fail Error.Zip(e),
+    }
+    if !std.bytes.eq(mime.view_of(), MIMETYPE) { fail Error.InvalidMimetype }
+    let container: Vec<u8> = try {
+        zip.Archive.bytes(archive, CONTAINER_PATH, zopts)?
+    } catch {
+        e => fail Error.Zip(e),
+    }
+    let rootfile: Option<str> = try {
+        container_opf(container.view_of())?
+    } catch {
+        e => fail Error.Xml(e),
+    }
+    let .Some(raw_opf) = rootfile else { fail Error.MissingRootfile }
+    let opf_path: str = decode_path(raw_opf)?
+    let opf_bytes: Vec<u8> = try {
+        zip.Archive.bytes(archive, opf_path, zopts)?
+    } catch {
+        e => fail Error.Zip(e),
+    }
+    let base: str = std.path.parent(opf_path) ?? ""
+    let pkg: ParsedPackage = parse_opf(opf_bytes.view_of(), base, options)?
+    let chapters: Vec<Chapter> = collect_chapters(archive, pkg, options, zopts)?
+    Book {
+        archive,
+        zopts,
+        meta: pkg.metadata,
+        items: pkg.manifest,
+        spine_chapters: chapters,
+        opf_path,
+    }
+}
+
+/// Package metadata borrowed from the book.
+pub fn Book.metadata(book: Book) -> view Metadata from { book } { book.meta }
+
+/// Manifest items in OPF document order.
+pub fn Book.manifest(book: Book) -> [ManifestItem] from { book } { book.items.view_of() }
+
+/// XHTML spine chapters in spine order, each carrying its validated bytes.
+pub fn Book.chapters(book: Book) -> [Chapter] from { book } { book.spine_chapters.view_of() }
+
+/// The archive path of the OPF package document, borrowed from the book.
+pub fn Book.package_path(book: Book) -> view str from { book } { book.opf_path }
+
+/// Read verified uncompressed bytes for an already-decoded container-root-relative archive path
+/// under the book's limits. Pass `ManifestItem.path` or `Chapter.path` directly: the path is
+/// normalized with POSIX rules but not percent-decoded or query/fragment-stripped. Empty,
+/// absolute, Windows-volume-prefixed, backslash- or NUL-containing, traversal and overlong
+/// (> 65,535 byte) paths fail `Error.InvalidPath`; missing entries surface as `Error.Zip`
+/// (`zip.Error.Missing`).
+pub fn Book.read_resource(book: Book, path: str) -> Vec<u8> fails { Error } {
+    let resolved: str = normalize_path(path)?
+    try {
+        zip.Archive.bytes(book.archive, resolved, book.zopts)?
+    } catch {
+        e => fail Error.Zip(e),
+    }
+}
+
+/// Caller-supplied borrowed XHTML chapter for [[encode]]. `title` labels the navigation entry;
+/// `xhtml` is emitted verbatim as `OEBPS/chapterN.xhtml`. Both fields are borrowed views: keep
+/// the title and XHTML backing buffers alive for the duration of [[encode]], and bind views to
+/// locals before pushing into a growable `Vec<Chapter.Input>`.
+@derive(Copy)
+pub struct Chapter.Input {
+    pub title: view str
+    pub xhtml: [u8]
+}
+
+/// Write a deterministic EPUB 3 archive from metadata and ordered borrowed XHTML chapters.
+/// Emits `mimetype` first (stored), then `META-INF/container.xml`, `OEBPS/content.opf`,
+/// `OEBPS/nav.xhtml` and `OEBPS/chapter1.xhtml` .. (deflated), in that order. Non-empty creator,
+/// publisher, date and description fields are emitted as XML-escaped `dc:*` metadata. The four
+/// fixed entries reserve room under `zip.DEFAULT_MAX_ENTRIES`, so at most that many minus four
+/// chapters are accepted.
+pub fn encode(metadata: Metadata, chapters: [Chapter.Input]) -> Vec<u8> fails { Error } {
+    if chapters.len() == 0 { fail Error.EmptySpine }
+    if chapters.len() > zip.DEFAULT_MAX_ENTRIES - EPUB_FIXED_ENTRIES { fail Error.TooManySpineItems }
+    let archive = zip.Archive.new()
+    put_file(mut archive, "mimetype", MIMETYPE, .Stored)?
+    put_file(mut archive, CONTAINER_PATH, container_xml(), .Deflated)?
+    let opf: Vec<u8> = content_opf_xml(metadata, chapters.len())
+    put_file(mut archive, PACKAGE_PATH, opf.view_of(), .Deflated)?
+    let nav: Vec<u8> = nav_xhtml(metadata, chapters)
+    put_file(mut archive, "OEBPS/nav.xhtml", nav.view_of(), .Deflated)?
+    for i in 0..chapters.len() {
+        let n: u64 = i + 1
+        let path: str = "OEBPS/chapter${n}.xhtml"
+        put_file(mut archive, path, chapters[i].xhtml, .Deflated)?
+    }
+    zip.Archive.to_bytes(archive)
+}
+
+priv fn zip_options(opts: Options) -> zip.Options {
+    zip.Options {
+        max_entries: opts.max_entries,
+        max_archive_bytes: opts.max_archive_bytes,
+        max_entry_bytes: opts.max_entry_bytes,
+        max_inflated_bytes: opts.max_inflated_bytes,
+        max_inflate_bytes: opts.max_inflate_bytes,
+    }
+}
+
+priv fn put_file(mut archive: zip.Archive, path: str, bytes: [u8], method: zip.Method) fails { Error } {
+    try {
+        archive.put(path, bytes, method)?
+    } catch {
+        e => fail Error.Zip(e),
+    }
+}
+
+priv fn container_xml() -> str {
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+<rootfiles>
+<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+</rootfiles>
+</container>
+"""
+}
+
+priv fn content_opf_xml(meta: Metadata, count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(720 + count * 96)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"pub-id\">\n<metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n<dc:identifier id=\"pub-id\">")
+    xml.escape_text(mut out, meta.identifier)
+    out.push_str("</dc:identifier>\n<dc:title>")
+    xml.escape_text(mut out, meta.title)
+    out.push_str("</dc:title>\n<dc:language>")
+    xml.escape_text(mut out, meta.language)
+    out.push_str("</dc:language>\n")
+    for i in 0..meta.creators.len() {
+        let creator: str = meta.creators[i]
+        if creator.len() > 0 {
+            out.push_str("<dc:creator>")
+            xml.escape_text(mut out, creator)
+            out.push_str("</dc:creator>\n")
+        }
+    }
+    if meta.publisher.len() > 0 {
+        out.push_str("<dc:publisher>")
+        xml.escape_text(mut out, meta.publisher)
+        out.push_str("</dc:publisher>\n")
+    }
+    if meta.date.len() > 0 {
+        out.push_str("<dc:date>")
+        xml.escape_text(mut out, meta.date)
+        out.push_str("</dc:date>\n")
+    }
+    if meta.description.len() > 0 {
+        out.push_str("<dc:description>")
+        xml.escape_text(mut out, meta.description)
+        out.push_str("</dc:description>\n")
+    }
+    out.push_str("<meta property=\"dcterms:modified\">")
+    out.push_str(DEFAULT_MODIFIED)
+    out.push_str("</meta>\n</metadata>\n<manifest>\n<item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/>\n")
+    for i in 0..count {
+        let n: u64 = i + 1
+        out.push_str("<item id=\"chapter${n}\" href=\"chapter${n}.xhtml\" media-type=\"application/xhtml+xml\"/>\n")
+    }
+    out.push_str("</manifest>\n<spine>\n")
+    for i in 0..count {
+        let n: u64 = i + 1
+        out.push_str("<itemref idref=\"chapter${n}\"/>\n")
+    }
+    out.push_str("</spine>\n</package>")
+    out.into_vec()
+}
+
+priv fn nav_xhtml(meta: Metadata, chapters: [Chapter.Input]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(500 + chapters.len() * 96)
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"")
+    xml.escape_attr(mut out, meta.language)
+    out.push_str("\" lang=\"")
+    xml.escape_attr(mut out, meta.language)
+    out.push_str("\">\n<head><meta charset=\"utf-8\"/><title>Contents</title></head>\n<body>\n<nav epub:type=\"toc\" id=\"toc\"><h1>Contents</h1><ol>")
+    for i in 0..chapters.len() {
+        let n: u64 = i + 1
+        out.push_str("<li><a href=\"chapter${n}.xhtml\">")
+        xml.escape_text(mut out, chapters[i].title)
+        out.push_str("</a></li>")
+    }
+    out.push_str("</ol></nav>\n</body>\n</html>")
+    out.into_vec()
+}
+
+priv fn is_xhtml_media(media: str) -> bool {
+    media == "application/xhtml+xml" || media == "text/html"
+}
+
+priv fn attr(token: xml.Token, buf: [u8], name: str) -> Option<str> {
+    match token.attr(buf, name) {
+        .Some(a) => .Some(a.value(buf)),
+        .None => .None,
+    }
+}
+
+priv fn container_opf(data: [u8]) -> Option<str> fails { xml.Error } {
+    let sc = xml.Scanner.new()
+    sc.try_push(data)?
+    sc.finish()
+    let found: Option<str> = .None
+    let found_pkg: bool = false
+    loop {
+        match sc.next()? {
+            .Token { token } => {
+                let buf: [u8] = sc.buffer()
+                let is_tag: bool = match token.kind {
+                    .StartTag | .EmptyTag => true,
+                    _ => false,
+                }
+                if is_tag && token.named(buf, "rootfile") {
+                    if attr(token, buf, "full-path") is .Some(raw_path) {
+                        let path: str = raw_path.trim()
+                        if path.len() > 0 {
+                            let is_pkg: bool = match attr(token, buf, "media-type") {
+                                .Some(m) => m == "application/oebps-package+xml",
+                                .None => false,
+                            }
+                            if found is .None || (is_pkg && !found_pkg) {
+                                found = Option.Some(path)
+                                found_pkg = is_pkg
+                            }
+                        }
+                    }
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    found
+}
+
+/// Percent-decode a path, rejecting bad escapes and non-UTF-8 output.
+priv fn decode_percent(raw: str) -> str fails { Error } {
+    let decoded: str = ""
+    try {
+        std.enc.push_percent_decode(mut decoded, raw)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidPath,
+    }
+    decoded
+}
+
+
+/// Reject empty, overlong, absolute, Windows-volume, NUL-containing and backslash-containing
+/// decoded paths.
+priv fn validate_decoded_path(decoded: str) fails { Error } {
+    if decoded.len() == 0
+        || decoded.len() > MAX_ARCHIVE_PATH_BYTES
+        || std.path.is_abs(decoded)
+        || std.path.has_win_prefix(decoded)
+    {
+        fail Error.InvalidPath
+    }
+    let bytes: [u8] = decoded
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 0u8 || b == '\\' { fail Error.InvalidPath }
+    }
+}
+
+/// Normalize a decoded container-root-relative path with POSIX `std.path.normalize`, rejecting
+/// `.`/`..` escapes, absolute/Windows-prefixed, NUL/backslash and overlong paths.
+priv fn normalize_path(path: str) -> str fails { Error } {
+    validate_decoded_path(path)?
+    let normalized: str = std.path.normalize(path)
+    if normalized == "." || normalized == ".." || normalized.starts_with("../") {
+        fail Error.InvalidPath
+    }
+    validate_decoded_path(normalized)?
+    normalized
+}
+
+/// Decode and normalize a percent-encoded container-root path (rootfile `full-path`).
+priv fn decode_path(raw: str) -> str fails { Error } {
+    if raw.len() > MAX_RAW_PATH_BYTES { fail Error.InvalidPath }
+    let decoded: str = decode_percent(raw)?
+    normalize_path(decoded)?
+}
+
+/// Remove an unencoded query or fragment suffix before percent-decoding an href.
+priv fn strip_query_fragment(href: str) -> str {
+    let bytes: [u8] = href
+    let end: u64 = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == '#' || bytes[i] == '?' {
+            end = i
+            break
+        }
+    }
+    if end == bytes.len() { return href.clone() }
+    href[0..end].clone()
+}
+
+/// Resolve an OPF manifest href relative to `base` after percent-decoding and validation,
+/// enforcing the raw (`65,535 * 3`) and decoded/joined (`65,535`) path byte caps.
+priv fn resolve_href(base: str, href: str) -> str fails { Error } {
+    if href.len() > MAX_RAW_PATH_BYTES { fail Error.InvalidPath }
+    let raw: str = strip_query_fragment(href)
+    let decoded: str = decode_percent(raw)?
+    validate_decoded_path(decoded)?
+    if base.len() == 0 { return normalize_path(decoded)? }
+    if base.len() + 1 + decoded.len() > MAX_ARCHIVE_PATH_BYTES { fail Error.InvalidPath }
+    normalize_path(std.path.join(base, decoded))?
+}
+
+priv struct ParsedPackage {
+    priv metadata: Metadata
+    priv manifest: Vec<ManifestItem>
+    priv spine: Vec<str>
+    priv index: std.BTreeMap<str, u64>
+}
+
+@derive(Eq, Copy)
+priv enum MetaField {
+    Identifier
+    Title
+    Language
+    Creator
+    Publisher
+    Date
+    Description
+}
+
+priv fn parse_opf(data: [u8], base: str, opts: Options) -> ParsedPackage fails { Error } {
+    let sc = xml.Scanner.new()
+    try {
+        sc.try_push(data)?
+    } catch {
+        e => fail Error.Xml(e),
+    }
+    sc.finish()
+    let metadata: Metadata = Metadata {}
+    let manifest: Vec<ManifestItem> = Vec.new<ManifestItem>()
+    let spine: Vec<str> = Vec.new<str>()
+    let index: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let in_metadata: bool = false
+    let in_manifest: bool = false
+    let in_spine: bool = false
+    let field: Option<MetaField> = .None
+    let text: str = ""
+    let metadata_bytes: u64 = 0
+    let path_bytes: u64 = 0
+    let seen_identifier: bool = false
+    let seen_title: bool = false
+    let seen_language: bool = false
+    let seen_publisher: bool = false
+    let seen_date: bool = false
+    let seen_description: bool = false
+    loop {
+        let step: xml.Step = try {
+            sc.next()?
+        } catch {
+            e => fail Error.Xml(e),
+        }
+        match step {
+            .Token { token } => {
+                let buf: [u8] = sc.buffer()
+                match token.kind {
+                    .Text => {
+                        if field is .Some(_) {
+                            let raw: [u8] = token.content(buf)
+                            let remaining: u64 = opts.max_metadata_bytes - metadata_bytes
+                            if raw.len() > remaining { fail Error.MetadataTooLarge }
+                            let piece: str = xml.decode(raw)
+                            if piece.len() > remaining { fail Error.MetadataTooLarge }
+                            metadata_bytes += piece.len()
+                            text.push(piece)
+                        }
+                    },
+                    .Cdata => {
+                        if field is .Some(_) {
+                            let raw: [u8] = token.content(buf)
+                            let remaining: u64 = opts.max_metadata_bytes - metadata_bytes
+                            if raw.len() > remaining { fail Error.MetadataTooLarge }
+                            let piece: str = std.text.from_utf8_lossy(raw)
+                            if piece.len() > remaining { fail Error.MetadataTooLarge }
+                            metadata_bytes += piece.len()
+                            text.push(piece)
+                        }
+                    },
+                    .StartTag | .EmptyTag => {
+                        if token.kind is .StartTag && token.named(buf, "metadata") {
+                            in_metadata = true
+                        } else if token.kind is .StartTag && token.named(buf, "manifest") {
+                            in_manifest = true
+                        } else if token.kind is .StartTag && token.named(buf, "spine") {
+                            in_spine = true
+                        } else if in_metadata && token.kind is .StartTag && field is .None {
+                            if token.named(buf, "identifier") {
+                                field = Option.Some(.Identifier)
+                                text.clear()
+                            } else if token.named(buf, "title") {
+                                field = Option.Some(.Title)
+                                text.clear()
+                            } else if token.named(buf, "language") {
+                                field = Option.Some(.Language)
+                                text.clear()
+                            } else if token.named(buf, "creator") {
+                                field = Option.Some(.Creator)
+                                text.clear()
+                            } else if token.named(buf, "publisher") {
+                                field = Option.Some(.Publisher)
+                                text.clear()
+                            } else if token.named(buf, "date") {
+                                field = Option.Some(.Date)
+                                text.clear()
+                            } else if token.named(buf, "description") {
+                                field = Option.Some(.Description)
+                                text.clear()
+                            }
+                        } else if in_manifest && token.named(buf, "item") {
+                            let id_m: Option<str> = attr(token, buf, "id")
+                            let href_m: Option<str> = attr(token, buf, "href")
+                            if id_m is .Some(id) && href_m is .Some(href) {
+                                if manifest.len() >= opts.max_manifest_items { fail Error.TooManyManifestItems }
+                                if index.contains(id) { fail Error.DuplicateManifestId }
+                                let media: str = attr(token, buf, "media-type") ?? ""
+                                let properties: str = attr(token, buf, "properties") ?? ""
+                                if href.len() > MAX_RAW_PATH_BYTES { fail Error.InvalidPath }
+                                let work: u64 = if base.len() == 0 {
+                                    href.len()
+                                } else {
+                                    base.len() + href.len() + 1
+                                }
+                                if work > opts.max_manifest_path_bytes - path_bytes {
+                                    fail Error.ManifestPathTooLarge
+                                }
+                                path_bytes += work
+                                let path: str = resolve_href(base, href)?
+                                let item_index: u64 = manifest.len()
+                                index.insert(id.clone(), item_index)
+                                manifest.push(ManifestItem {
+                                    id,
+                                    href,
+                                    media_type: media,
+                                    path,
+                                    properties,
+                                })
+                            }
+                        } else if in_spine && token.named(buf, "itemref") {
+                            if attr(token, buf, "idref") is .Some(idref) {
+                                let linear: str = attr(token, buf, "linear") ?? "yes"
+                                if linear != "no" {
+                                    if spine.len() >= opts.max_spine_items { fail Error.TooManySpineItems }
+                                    spine.push(idref)
+                                }
+                            }
+                        }
+                    },
+                    .EndTag => {
+                        if token.named(buf, "metadata") {
+                            in_metadata = false
+                            field = Option.None
+                            text.clear()
+                        } else if token.named(buf, "manifest") {
+                            in_manifest = false
+                        } else if token.named(buf, "spine") {
+                            in_spine = false
+                        } else if field is .Some(field_value) {
+                            let matches: bool = match field_value {
+                                .Identifier => token.named(buf, "identifier"),
+                                .Title => token.named(buf, "title"),
+                                .Language => token.named(buf, "language"),
+                                .Creator => token.named(buf, "creator"),
+                                .Publisher => token.named(buf, "publisher"),
+                                .Date => token.named(buf, "date"),
+                                .Description => token.named(buf, "description"),
+                            }
+                            if matches {
+                                let value: str = text.trim()
+                                let nonempty: bool = value.len() > 0
+                                match field_value {
+                                    .Identifier => if nonempty && !seen_identifier {
+                                        metadata.identifier = value.clone()
+                                        seen_identifier = true
+                                    },
+                                    .Title => if nonempty && !seen_title {
+                                        metadata.title = value.clone()
+                                        seen_title = true
+                                    },
+                                    .Language => if nonempty && !seen_language {
+                                        metadata.language = value.clone()
+                                        seen_language = true
+                                    },
+                                    .Creator => if nonempty { metadata.creators.push(value.clone()) },
+                                    .Publisher => if nonempty && !seen_publisher {
+                                        metadata.publisher = value.clone()
+                                        seen_publisher = true
+                                    },
+                                    .Date => if nonempty && !seen_date {
+                                        metadata.date = value.clone()
+                                        seen_date = true
+                                    },
+                                    .Description => if nonempty && !seen_description {
+                                        metadata.description = value.clone()
+                                        seen_description = true
+                                    },
+                                }
+                                field = Option.None
+                                text.clear()
+                            }
+                        }
+                    },
+                    .Comment | .Pi | .Declaration => {},
+                }
+            },
+            .NeedMore | .Eof => break,
+        }
+    }
+    ParsedPackage { metadata, manifest, spine, index }
+}
+
+priv fn collect_chapters(archive: zip.Archive, pkg: ParsedPackage, opts: Options, zopts: zip.Options) -> Vec<Chapter> fails { Error } {
+    let chapters: Vec<Chapter> = Vec.new<Chapter>()
+    let seen: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let total: u64 = 0
+    for i in 0..pkg.spine.len() {
+        let idref: str = pkg.spine[i]
+        let .Some(idx) = pkg.index.get_cloned(idref) else { fail Error.MissingManifestItem }
+        let media: str = pkg.manifest[idx].media_type
+        if !is_xhtml_media(media) { continue }
+        let href: str = pkg.manifest[idx].href
+        let id: str = pkg.manifest[idx].id
+        let path: str = pkg.manifest[idx].path.clone()
+        if seen.contains(path) { fail Error.DuplicateSpinePath }
+        seen.insert(path.clone(), true)
+        let .Some(entry_index) = zip.Archive.find(archive, path) else {
+            fail Error.Zip(zip.Error.Missing)
+        }
+        let plain: u64 = archive.entries()[entry_index].uncompressed_size
+        if plain > opts.max_spine_bytes - total { fail Error.SpineTooLarge }
+        let bytes: Vec<u8> = try {
+            zip.Archive.bytes_at(archive, entry_index, zopts)?
+        } catch {
+            e => fail Error.Zip(e),
+        }
+        total += bytes.len()
+        chapters.push(Chapter {
+            id: id.clone(),
+            href: href.clone(),
+            media_type: media.clone(),
+            path,
+            bytes,
+        })
+    }
+    if chapters.len() == 0 { fail Error.EmptySpine }
+    chapters
+}

@@ -1,14 +1,40 @@
 /// Incremental checkout binding matches M1 rows of edited files against sealed
-/// owners and keys before running M2. Added files admit plain undotted `fn`/`test`
-/// items via `admit_added`; edited existing files admit new pending plain undotted
-/// `fn`/`test` items via `admit_pending` and tombstone verified claimless removals
+/// owners and keys before running M2. Added files admit plain undotted
+/// `fn`/`test`/`struct`/`const` items via `admit_added`; edited existing files admit new
+/// pending plain undotted `fn`/`test` items via `admit_pending` and tombstone verified
+/// claimless removals
 /// via `admit_removed` (called before `admit_added`/`admit_pending` when moving a
 /// `priv fn` between edited files). Isolated parse and M2 faults return directly on
 /// `.WhenClean`; anything else falls back to a full stage.
 namespace blood.ingest;
 
-@derive(Copy, Eq)
-priv enum BindMode { Streaming, Indexed }
+/// Streaming binds track every lineage seen by `include` / `include_scoped` (including unedited
+/// privates and `.Impl` rows) so `admit_added` cannot collide with it; indexed binds consult the
+/// caller's `FrozenCheckoutIndex` instead.
+priv enum BindBackend {
+    Streaming(Set<Lineage>)
+    Indexed
+}
+
+priv fn BindBackend.record_sealed(mut backend: BindBackend, lin: Lineage) -> bool {
+    let .Streaming(sealed) = std.mem.replace(mut backend, .Indexed) else { return false }
+    let ok = sealed.insert(lin)
+    backend = .Streaming(move sealed)
+    ok
+}
+
+@derive(Copy)
+priv enum ClaimState { Unverified, Verified }
+
+/// Lifecycle phase of `CheckoutBind`. `Collecting` accepts streamed rows and claimless removals;
+/// `BornAdmitted` closes both once any new plain declaration is minted; `SynthAdmitted` is
+/// terminal before `finish`, reached only with empty `pending` and `.Verified` claims, and owns
+/// the primary-stub patches after every `unmatched_sealed` row has been verified.
+priv enum CheckoutPhase {
+    Collecting(ClaimState)
+    BornAdmitted(ClaimState)
+    SynthAdmitted(Vec<CheckoutPrimaryPatch>)
+}
 
 /// A sealed catalog row belonging to an edited file that M1 did not produce directly (for example
 /// a synthetic multi-output `@deriver` companion or forwarded derive impl). Callers must verify
@@ -57,7 +83,7 @@ pub struct CheckoutSynthCompanion {
 }
 
 pub struct CheckoutBind {
-    priv mode: BindMode = .Streaming
+    priv backend: BindBackend = .Streaming(Set.new())
     priv units: Vec<SourceUnit>
     priv infos: Vec<M1FileInfo>
     priv surfaces: Vec<Option<blood.Surface>>
@@ -70,14 +96,8 @@ pub struct CheckoutBind {
     priv unmatched_sealed: Vec<CheckoutUnmatched> = []
     priv unmatched_mode: UnmatchedMode = .ClaimsOnly
     priv unmatched_lins: Set<Lineage> = Set.new()
-    priv verified_unmatched: Set<Lineage> = Set.new()
     priv removed_lins: Set<Lineage> = Set.new()
-    priv primary_patches: Vec<CheckoutPrimaryPatch> = []
-    priv claims_verified: bool = false
-    priv synth_admitted: bool = false
-    priv born_admitted: bool = false
-    /// Every lineage streamed via `include` / `include_scoped` (including unedited privates and `.Impl` rows).
-    priv sealed_lineages: Set<Lineage> = Set.new()
+    priv phase: CheckoutPhase = .Collecting(.Unverified)
     priv lineages: Vec<Vec<Lineage>> = []
     priv names: NameIndex
     priv namespaces: Set<str> = Set.new()
@@ -98,10 +118,13 @@ pub enum UnmatchedMode {
 /// Result of opening an incremental checkout bind over the edited files.
 /// `ParseFaults` is returned only when every edited file aborted whole-file
 /// parsing with zero declarations (so no un-checked edited file hides an M2
-/// fault); all other rejections return `Fallback`.
+/// fault). `FallbackParseFault` is returned when full staging is still needed
+/// and at least one edited file had a whole-file fault; all other rejections
+/// return `Fallback`.
 pub enum CheckoutOpenOutcome {
     Ready(CheckoutBind)
     ParseFaults(Vec<LocatedFault>)
+    FallbackParseFault
     Fallback
 }
 
@@ -227,7 +250,7 @@ pub enum CheckoutFinishOutcome {
 
 priv fn checkout_reject_policy(b: CheckoutBind) -> RejectFaults {
     if b.has_claims.any({ c => c }) || b.unmatched_sealed.len() != 0
-        || b.primary_patches.len() != 0
+        || (b.phase is .SynthAdmitted(patches) && patches.len() != 0)
     {
         return .Forbid
     }
@@ -256,7 +279,7 @@ priv fn checkout_collect_edited_fns(
             let lin = flins[slot]
             if lin == zero_lineage() { return .None }
             let .Some(proj) = d.projection else { return .None }
-            let role: CheckoutFaultBatch.Role = if d.is_test { .Test } else { .Item }
+            let role: CheckoutFaultBatch.Role = if d.kind is .Test { .Test } else { .Item }
             out.push(CheckoutEditedFn {
                 lineage: lin, role, ns: proj.ns.clone(),
                 label: proj.label.clone(), lexical: proj.lexical.clone(),
@@ -275,7 +298,10 @@ priv fn checkout_collect_bound_faults(move bound: Vec<ParBindOut>) -> Vec<Locate
 }
 
 priv fn checkout_bind_open(
-    delta: IngestDelta, mode: BindMode, reserve_entries: u64, unmatched_mode: UnmatchedMode,
+    delta: IngestDelta,
+    move backend: BindBackend,
+    reserve_entries: u64,
+    unmatched_mode: UnmatchedMode,
 ) -> CheckoutOpenOutcome {
     let units = stage_v3_affected_units(delta)
     if units.len() != delta.ops.len() { return .Fallback }
@@ -284,26 +310,26 @@ priv fn checkout_bind_open(
         bytes += u.text.len
         if bytes > SV3_KEEP_SURF_MAX_BYTES { return .Fallback }
     }
-    let (infos, surfaces) = frozen_m1_local_keep(units, M1Needs { project: true, lazy_meta: true })
+    let need = M1Needs { project: true, lazy_meta: true }
+    let (infos, surfaces) = frozen_m1_local_keep(units, delta.pkgs, need)
     if infos.any({ info => info.faults.len() != 0 }) {
+        if !infos.any({ info => has_whole_file_fault(info.faults) }) { return .Fallback }
         let out: Vec<LocatedFault> = []
         for info in infos {
-            if info.faults.len() == 0 || info.decls.len() != 0 { return .Fallback }
+            if info.faults.len() == 0 || info.decls.len() != 0 { return .FallbackParseFault }
             for f in info.faults {
-                if !f.whole_file { return .Fallback }
+                if !f.whole_file { return .FallbackParseFault }
                 out.push(f.clone())
             }
         }
         return .ParseFaults(sv3_dedup_faults(out))
     }
     let names = NameIndex { pkgs: delta.pkgs.clone() }
-    if reserve_entries > 0 { names.entries.reserve(reserve_entries) }
-    let sealed_lineages: Set<Lineage> = if mode == .Streaming && reserve_entries > 0 {
-        Set.with_capacity<Lineage>(reserve_entries)
-    } else {
-        Set.new<Lineage>()
+    if reserve_entries > 0 {
+        names.entries.reserve(reserve_entries)
+        if backend is .Streaming { backend = .Streaming(Set.with_capacity(reserve_entries)) }
     }
-    let bind = CheckoutBind { mode, unmatched_mode, units, infos, surfaces, sealed_lineages, names }
+    let bind = CheckoutBind { backend, unmatched_mode, units, infos, surfaces, names }
     let any_ext = pkgs_any_external(bind.names.pkgs)
     for i in 0..bind.infos.len() {
         let info = bind.infos[i]
@@ -325,16 +351,16 @@ priv fn checkout_bind_open(
             {
                 return .Fallback
             }
-            if any_ext && d.is_non_fn
+            if any_ext && d.kind is .NonFn
                 && is_external_head_clash(bind.names.pkgs, decl_pkg_slot, d.key)
             {
                 return .Fallback
             }
             if bind.pending.contains(d.store_name) { return .Fallback }
             bind.pending.insert(d.store_name.clone(), (i, j))
-            if d.claim is .Some(head) {
+            if d.claim is .Some(ci) {
                 unit_has_claims = true
-                let _ = bind.namespaces.insert(head.lex.clone())
+                let _ = bind.namespaces.insert(info.claims[ci.to_u64()].lex.clone())
             }
             if d.key is .Item { scope: .Private, ns, .. } {
                 let _ = bind.namespaces.insert(ns.clone())
@@ -358,7 +384,7 @@ priv fn checkout_bind_open(
 pub fn checkout_bind(
     delta: IngestDelta, count: u64, unmatched_mode: UnmatchedMode = .ClaimsOnly,
 ) -> CheckoutOpenOutcome {
-    checkout_bind_open(delta, .Streaming, count, unmatched_mode)
+    checkout_bind_open(delta, .Streaming(Set.new()), count, unmatched_mode)
 }
 
 /// Start a checkout bind against a `FrozenCheckoutIndex`, touching only the
@@ -370,6 +396,7 @@ pub fn checkout_bind_indexed(
     let bind = match checkout_bind_open(delta, .Indexed, 0, unmatched_mode) {
         .Ready(b) => move b
         .ParseFaults(fs) => return .ParseFaults(move fs)
+        .FallbackParseFault => return .FallbackParseFault
         .Fallback => return .Fallback
     }
     for i in 0..bind.units.len() {
@@ -451,10 +478,10 @@ priv fn checkout_record_key(mut b: CheckoutBind, key: BindKey, stored: str, path
 /// (including `.Impl` rows) so `admit_added` cannot collide with it, and returns `false`
 /// on a duplicate sealed lineage (matching `checkout_index_build`).
 pub fn CheckoutBind.include_scoped(mut b: CheckoutBind, key: BindKey, stored: str, path: str, lin: Lineage, file_only: bool) -> bool {
-    if b.mode != .Streaming { return false }
+    if !(b.backend is .Streaming) || !(b.phase is .Collecting) { return false }
     let edited = b.edited.contains(path)
     if edited && !checkout_match_edited(mut b, key, stored, path, lin, file_only, true) { return false }
-    if !b.sealed_lineages.insert(lin) { return false }
+    if !b.backend.record_sealed(lin) { return false }
     let skip_record = edited && b.unmatched_lins.contains(lin)
         && match b.edited_unit.get_cloned(path) {
         .Some(u) => u < b.has_claims.len() && !b.has_claims[u]
@@ -463,7 +490,7 @@ pub fn CheckoutBind.include_scoped(mut b: CheckoutBind, key: BindKey, stored: st
     if !skip_record {
         let _ = checkout_record_key(mut b, key, stored, path, lin, edited, file_only)
     }
-    b.claims_verified = false
+    b.phase = .Collecting(.Unverified)
     true
 }
 
@@ -472,15 +499,15 @@ pub fn CheckoutBind.include_scoped(mut b: CheckoutBind, key: BindKey, stored: st
 /// cross-file without knowing whether it is a `file_only` companion, or when two sealed rows share
 /// a lineage.
 pub fn CheckoutBind.include(mut b: CheckoutBind, key: BindKey, stored: str, path: str, lin: Lineage) -> bool {
-    if b.mode != .Streaming { return false }
+    if !(b.backend is .Streaming) || !(b.phase is .Collecting) { return false }
     let edited = b.edited.contains(path)
     if (!edited || b.edited.len() > 1) && key is .Item { scope: .Private { .. }, ns, .. } && ns != "" && b.namespaces.contains(ns) {
         return false
     }
     if edited && !checkout_match_edited(mut b, key, stored, path, lin, false, false) { return false }
-    if !b.sealed_lineages.insert(lin) { return false }
+    if !b.backend.record_sealed(lin) { return false }
     let _ = checkout_record_key(mut b, key, stored, path, lin, edited, false)
-    b.claims_verified = false
+    b.phase = .Collecting(.Unverified)
     true
 }
 
@@ -496,6 +523,7 @@ priv fn checkout_admit_added(
     index: FrozenCheckoutIndex,
     scope: AdmitScope = .AddedOnly,
 ) -> Option<Map<Lineage, BindKey>> {
+    if b.phase is .SynthAdmitted { return .None }
     let born = Map.new<Lineage, BindKey>()
     let any_ext = pkgs_any_external(b.names.pkgs)
     for i in 0..b.units.len() {
@@ -520,12 +548,15 @@ priv fn checkout_admit_added(
                 if !b.pending.contains(d.store_name) { continue }
                 let slot = d.item_idx.to_u64()
                 if slot >= s.items.len() || !checkout_plain_item(s.items[slot])
-                    || d.is_non_fn || d.type_owner || d.fold_companion || d.key is .Impl
+                    || d.kind is .NonFn || d.type_owner || d.fold_companion || d.key is .Impl
                 {
                     return .None
                 }
             }
             if is_spoofed_private_key(d.key, d.store_name) { return .None }
+            if d.key is .Impl { pkg, .. } && pkg != pkg_id_of_path(b.names.pkgs, path) {
+                return .None
+            }
             if ext_name is .Some(pkg_name)
                 && is_external_foreign_decl(pkg_name, d.key, d.store_name)
             {
@@ -536,7 +567,7 @@ priv fn checkout_admit_added(
             {
                 return .None
             }
-            if any_ext && d.is_non_fn
+            if any_ext && d.kind is .NonFn
                 && is_external_head_clash(b.names.pkgs, decl_pkg_slot, d.key)
             {
                 return .None
@@ -562,8 +593,9 @@ priv fn checkout_admit_added(
             }
             let lin = BindKey.lineage(d.key, 0)
             let dup_lin = index.row_of(lin) is .Some
+                || (b.backend is .Streaming(sealed) && sealed.contains(lin))
             if frozen_checkout_index_is_corrupt(index) || dup_lin
-                || b.sealed_lineages.contains(lin) || b.unmatched_lins.contains(lin)
+                || b.unmatched_lins.contains(lin)
                 || b.removed_lins.contains(lin) || !b.members.insert(lin)
             {
                 return .None
@@ -572,8 +604,7 @@ priv fn checkout_admit_added(
             if !checkout_record_key(mut b, d.key, d.store_name, path, lin, true, false) {
                 return .None
             }
-            b.born_admitted = true
-            b.claims_verified = false
+            b.phase = .BornAdmitted(.Unverified)
             born.insert(lin, d.key.clone())
         }
     }
@@ -582,13 +613,14 @@ priv fn checkout_admit_added(
 
 /// Bind the declarations of files the sealed catalog never held, as a full stage would:
 /// each key takes the lineage a cold bind mints first, and the binder sees it beside every
-/// sealed name. Only files that declare plain undotted functions and tests (no attribute, claim or
-/// impl slot) qualify; the driver proves no other file can reach the new names. Returns
+/// sealed name. Only files that declare plain undotted functions, tests, structs, and constants
+/// (no attribute, field attribute, claim, or impl slot) qualify; the driver proves no other file
+/// can reach or live under the new names. Returns
 /// each admitted lineage with its key, or `.None` for a full stage.
 pub fn CheckoutBind.admit_added(
     mut b: CheckoutBind, added: Set<str>,
 ) -> Option<Map<Lineage, BindKey>> {
-    if b.mode != .Streaming { return .None }
+    if !(b.backend is .Streaming) { return .None }
     checkout_admit_added(mut b, added, frozen_checkout_index_empty(), .AddedOnly)
 }
 
@@ -596,7 +628,7 @@ pub fn CheckoutBind.admit_added(
 pub fn checkout_bind_admit_added_indexed(
     mut b: CheckoutBind, added: Set<str>, index: FrozenCheckoutIndex,
 ) -> Option<Map<Lineage, BindKey>> {
-    if b.mode != .Indexed || frozen_checkout_index_is_corrupt(index) { return .None }
+    if !(b.backend is .Indexed) || frozen_checkout_index_is_corrupt(index) { return .None }
     let res = checkout_admit_added(mut b, added, index, .AddedOnly)?
     if frozen_checkout_index_is_corrupt(index) { return .None }
     .Some(move res)
@@ -608,7 +640,7 @@ pub fn checkout_bind_admit_added_indexed(
 /// Returns `.None` if any pending declaration is not a plain undotted `fn`/`test`
 /// or collides with an existing name or lineage.
 pub fn CheckoutBind.admit_pending(mut b: CheckoutBind) -> Option<Map<Lineage, BindKey>> {
-    if b.mode != .Streaming { return .None }
+    if !(b.backend is .Streaming) { return .None }
     checkout_admit_added(mut b, Set.new(), frozen_checkout_index_empty(), .PendingOnly)
 }
 
@@ -616,22 +648,27 @@ pub fn CheckoutBind.admit_pending(mut b: CheckoutBind) -> Option<Map<Lineage, Bi
 pub fn checkout_bind_admit_pending_indexed(
     mut b: CheckoutBind, index: FrozenCheckoutIndex,
 ) -> Option<Map<Lineage, BindKey>> {
-    if b.mode != .Indexed || frozen_checkout_index_is_corrupt(index) { return .None }
+    if !(b.backend is .Indexed) || frozen_checkout_index_is_corrupt(index) { return .None }
     let res = checkout_admit_added(mut b, Set.new(), index, .PendingOnly)?
     if frozen_checkout_index_is_corrupt(index) { return .None }
     .Some(move res)
 }
 
-/// A function or test reaches other files only through its name: no intrinsic or extern
-/// binding, no attribute on functions (`test` and `prop` items may carry built-in attributes
-/// accepted by `blood.test_attr_known`: `@skip`, `@timeout`, `@tag`, `@target`, and on `prop`,
-/// `@trials` and `@seed`), and a plain (undotted) function or test name.
+/// A plain function, test, struct, or constant reaches other files only through its name: no
+/// intrinsic or extern binding, no item or struct-field attributes (`test` and `prop` items may
+/// carry built-in attributes accepted by `blood.test_attr_known`: `@skip`, `@timeout`, `@tag`,
+/// `@target`, and on `prop`, `@trials` and `@seed`), and an undotted name. `PendingOnly`
+/// additionally filters out `.NonFn` and `type_owner` rows so `admit_pending` stays `fn`/`test`.
 priv fn checkout_plain_item(it: blood.SurfaceItem) -> bool {
     if it.intrinsic is .Some || it.extern_binding is .Some { return false }
     match it.kind {
-        .Fn => it.attrs.len() == 0 && !it.name.contains(".")
+        .Fn | .Const => it.attrs.len() == 0 && !it.name.contains(".")
+        .Struct { fields } => {
+            it.attrs.len() == 0 && !it.name.contains(".")
+                && !fields.any({ f => f.attrs.len() != 0 })
+        }
         .Test => {
-            !vis_is_private(it.name) && !it.name.contains(".")
+            !vis_is_private(it.name) && !vis_is_impl(it.name) && !it.name.contains(".")
                 && !it.attrs.any({ a => !blood.test_attr_known(a.path) })
         }
         _ => false
@@ -704,13 +741,13 @@ priv fn checkout_companion_owner_candidates(b: CheckoutBind, index: FrozenChecko
 
 /// Companion-owner candidates for a streaming checkout bind (no frozen catalog index).
 pub fn CheckoutBind.companion_owner_candidates(b: CheckoutBind) -> Vec<Lineage> {
-    if b.mode != .Streaming { return [] }
+    if !(b.backend is .Streaming) { return [] }
     checkout_companion_owner_candidates(b, frozen_checkout_index_empty())
 }
 
 /// Companion-owner candidates for an indexed checkout bind against `index`.
 pub fn checkout_bind_companion_owner_candidates_frozen(b: CheckoutBind, index: FrozenCheckoutIndex) -> Vec<Lineage> {
-    if b.mode != .Indexed || frozen_checkout_index_is_corrupt(index) { return [] }
+    if !(b.backend is .Indexed) || frozen_checkout_index_is_corrupt(index) { return [] }
     checkout_companion_owner_candidates(b, index)
 }
 
@@ -747,13 +784,13 @@ pub fn CheckoutBind.claimless_unmatched(b: CheckoutBind) -> Vec<CheckoutUnmatche
 /// `dots.by_member` buckets) before `admit_added`, `admit_pending`, and
 /// [[CheckoutBind.admit_synth_derives]] run.
 pub fn CheckoutBind.admit_removed(mut b: CheckoutBind, removed: Set<Lineage>) -> bool {
-    if b.synth_admitted || b.born_admitted { return false }
+    if !(b.phase is .Collecting) { return false }
     if removed.len() == 0 { return true }
     let matched = 0u64
     for u in b.unmatched_sealed {
         if !removed.contains(u.lineage) { continue }
         if u.unit_idx >= b.has_claims.len() || b.has_claims[u.unit_idx]
-            || b.verified_unmatched.contains(u.lineage) || b.members.contains(u.lineage)
+            || b.members.contains(u.lineage)
         {
             return false
         }
@@ -779,7 +816,7 @@ pub fn CheckoutBind.admit_removed(mut b: CheckoutBind, removed: Set<Lineage>) ->
         }
     }
     b.unmatched_sealed = move kept
-    b.claims_verified = false
+    b.phase = .Collecting(.Unverified)
     true
 }
 
@@ -800,31 +837,47 @@ priv fn checkout_resolve_claims_with<N: NameLookup>(b: CheckoutBind, lookup: N) 
     .Some(move out)
 }
 
+priv fn checkout_verified_phase(phase: CheckoutPhase) -> Option<CheckoutPhase> {
+    match phase {
+        .Collecting => .Some(.Collecting(.Verified))
+        .BornAdmitted => .Some(.BornAdmitted(.Verified))
+        .SynthAdmitted => .None
+    }
+}
+
 /// Resolve and verify all matched `@derive` claims for a streaming checkout bind.
 pub fn CheckoutBind.resolve_claims(mut b: CheckoutBind) -> Option<Vec<CheckoutResolvedClaim>> {
-    if b.mode != .Streaming || b.pending.len() != 0 { return .None }
+    if !(b.backend is .Streaming) || b.pending.len() != 0 { return .None }
+    let next = checkout_verified_phase(b.phase)?
     let out = checkout_resolve_claims_with(b, b.names)?
-    b.claims_verified = true
+    b.phase = move next
     .Some(move out)
 }
 
 /// Resolve and verify all matched `@derive` claims for an indexed checkout bind.
 pub fn checkout_bind_resolve_claims_frozen(mut b: CheckoutBind, index: FrozenCheckoutIndex) -> Option<Vec<CheckoutResolvedClaim>> {
-    if b.mode != .Indexed || b.pending.len() != 0 || frozen_checkout_index_is_corrupt(index) { return .None }
+    if !(b.backend is .Indexed) || b.pending.len() != 0
+        || frozen_checkout_index_is_corrupt(index)
+    {
+        return .None
+    }
+    let next = checkout_verified_phase(b.phase)?
     let lookup = FrozenCheckoutLookup {
         names: b.names, index, namespaces: b.namespaces, removed: b.removed_lins,
     }
     let out = checkout_resolve_claims_with(b, lookup)?
     if frozen_checkout_index_is_corrupt(index) { return .None }
-    b.claims_verified = true
+    b.phase = move next
     .Some(move out)
 }
 
 /// Admit verified sealed synthetic derive companions and forwarded impls, installing their M2
 /// private pins, local nominal companion owners, and primary-stub `~outs:` patches. Fails closed
-/// unless `unmatched_sealed` has distinct lineages matching `verified_lins` and every companion
-/// names a unique `unmatched_sealed` lineage with matching `unit_idx`, `path`, `key`, and
-/// `file_only`. May succeed only once and rejects non-empty patches or companions when
+/// unless no declarations remain pending, claims are verified via `resolve_claims` (or
+/// `checkout_bind_resolve_claims_frozen`), `unmatched_sealed` has distinct lineages matching
+/// `verified_lins`, and every companion names a unique `unmatched_sealed` lineage with matching
+/// `unit_idx`, `path`, `key`, and `file_only`. May succeed only once (closing further streaming,
+/// removal, admission, and claim-resolution calls) and rejects non-empty patches or companions when
 /// `unmatched_sealed` is empty or when any companion fails pre-validation, leaving `b` unchanged
 /// on `false`.
 pub fn CheckoutBind.admit_synth_derives(
@@ -833,7 +886,9 @@ pub fn CheckoutBind.admit_synth_derives(
     companions: Vec<CheckoutSynthCompanion>,
     move verified_lins: Set<Lineage>,
 ) -> bool {
-    if b.synth_admitted { return false }
+    if b.pending.len() != 0 || !(b.phase is .Collecting(.Verified) | .BornAdmitted(.Verified)) {
+        return false
+    }
     if b.unmatched_sealed.len() == 0 && (patches.len() != 0 || companions.len() != 0) { return false }
     if verified_lins.len() != b.unmatched_sealed.len() { return false }
     let unmatched_by_lin = Map.with_capacity<Lineage, u64>(b.unmatched_sealed.len())
@@ -881,9 +936,7 @@ pub fn CheckoutBind.admit_synth_derives(
             })
         }
     }
-    b.primary_patches = move patches
-    b.verified_unmatched = move verified_lins
-    b.synth_admitted = true
+    b.phase = .SynthAdmitted(move patches)
     true
 }
 
@@ -934,12 +987,18 @@ priv fn checkout_finalize_candidate(move infos: Vec<M1FileInfo>,
     ext_owners: [ExternalCompanionOwner],
 ) -> Option<Candidate> {
     if !sv3_fold_local_projections(mut infos, pkgs, lineages, ext_owners) { return .None }
+    let file_refs: Option<Vec<FileSurfaceRefs>> = if rule is .WhenClean {
+        sv3_take_file_refs(mut infos, mut bound, true)
+    } else {
+        .None
+    }
     let cand = stage_records(move infos, move bound, [], move faults, rule, move pkgs, true, 1u64)
     if cand.faults.len() != 0 || cand.moves.len() != members.len() { return .None }
     for op in cand.moves {
         let .Set { binding } = op else { return .None }
         if !members.remove(binding.lineage) { return .None }
     }
+    cand.file_refs = move file_refs
     .Some(move cand)
 }
 
@@ -978,19 +1037,28 @@ priv fn checkout_finish_outcome(
     }
 }
 
+priv fn checkout_take_finish_phase(
+    move phase: CheckoutPhase, unmatched_len: u64,
+) -> Option<(ClaimState, Vec<CheckoutPrimaryPatch>)> {
+    match move phase {
+        .SynthAdmitted(patches) => .Some((.Verified, move patches))
+        .Collecting(claims) | .BornAdmitted(claims) => {
+            if unmatched_len != 0 { .None } else { .Some((claims, [])) }
+        }
+    }
+}
+
 /// Finish a streaming bind, returning `.Faults` or `.NeedsEnrich` for `.WhenClean`
 /// M2 rejections on `fn`/`test`-only files with no `@derive` claims, unmatched
 /// derive rows, primary patches, or `fold_companion` declarations.
 pub fn CheckoutBind.finish(move b: CheckoutBind, rule: CommitRule) -> CheckoutFinishOutcome {
-    if b.mode != .Streaming || b.pending.len() != 0
-        || b.verified_unmatched.len() != b.unmatched_sealed.len()
-    {
-        return .Fallback
-    }
+    if !(b.backend is .Streaming) || b.pending.len() != 0 { return .Fallback }
     let reject = checkout_reject_policy(b)
+    let (claims, primary_patches) =
+        checkout_take_finish_phase(move b.phase, b.unmatched_sealed.len()) ?? return .Fallback
     let (bound, faults) = checkout_bind_bodies(
         b.units, b.infos, move b.surfaces, b.lineages, b.names.pkgs,
-        move b.dots, b.names, b.claims_verified, b.primary_patches,
+        move b.dots, b.names, claims is .Verified, primary_patches,
     ) ?? return .Fallback
     let lineages = move b.lineages
     let ext_owners = move b.ext_owners
@@ -1007,19 +1075,20 @@ pub fn CheckoutBind.finish(move b: CheckoutBind, rule: CommitRule) -> CheckoutFi
 pub fn checkout_bind_finish_frozen(
     move b: CheckoutBind, index: FrozenCheckoutIndex, rule: CommitRule,
 ) -> CheckoutFinishOutcome {
-    if b.mode != .Indexed || b.pending.len() != 0
-        || b.verified_unmatched.len() != b.unmatched_sealed.len()
+    if !(b.backend is .Indexed) || b.pending.len() != 0
         || frozen_checkout_index_is_corrupt(index)
     {
         return .Fallback
     }
     let reject = checkout_reject_policy(b)
+    let (claims, primary_patches) =
+        checkout_take_finish_phase(move b.phase, b.unmatched_sealed.len()) ?? return .Fallback
     let lookup = FrozenCheckoutLookup {
         names: b.names, index, namespaces: b.namespaces, removed: b.removed_lins,
     }
     let (bound, faults) = checkout_bind_bodies(
         b.units, b.infos, move b.surfaces, b.lineages, b.names.pkgs,
-        move b.dots, lookup, b.claims_verified, b.primary_patches,
+        move b.dots, lookup, claims is .Verified, primary_patches,
     ) ?? return .Fallback
     if frozen_checkout_index_is_corrupt(index) { return .Fallback }
     let lineages = move b.lineages

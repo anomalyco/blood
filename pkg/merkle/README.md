@@ -90,7 +90,7 @@ pub fn HashAlg.hash_node(alg: HashAlg, left: Digest, right: Digest) -> Digest
 pub fn expected_proof_len(leaf_index: u64, tree_size: u64) -> u64 fails { Error }
 ```
 
-### Streaming Root Computation (`O(log n)` stack space, zero heap allocations)
+### Streaming Root Computation (fixed 2 KiB stack frontier, zero heap allocations)
 
 ```blood
 pub struct RootHasher {

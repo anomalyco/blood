@@ -9,7 +9,7 @@ pub struct Item {
     pub name: str,
 }
 
-provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
     sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
     let name = "alpha"
     let created = sql"INSERT INTO items(name) VALUES($name) RETURNING id, name".returning_one<Item>()?
@@ -45,11 +45,12 @@ pub fn count_items() -> i64 needs { sql.Db } fails { sql.Error } {
 |---|---|
 | `sql.sqlite.Memory` | A fresh in-memory SQLite database |
 | `sql.sqlite.MemoryWith(...)` | In-memory, with options such as `migrations` |
+| `sql.sqlite.OpenBytes(move image, options)` | In-memory, loaded from serialized SQLite bytes (`[]` for empty) |
 | `sql.sqlite.Open(path, options)` | A SQLite file |
 | `sql.pg.Open(config)`, `sql.pg.Pooled(pool)` | A PostgreSQL connection pool |
 | `sql.Recorder(dialect)` | A test double that records every call |
 
-A single `sql.sqlite.Open`, `sql.sqlite.Memory`, or `sql.sqlite.MemoryWith` layer can be shared across scoped `fork` tasks instead of opening one per task; see [sql.sqlite](sqlite/README.md#transactions-and-pooling) for writer serialization and WAL reader pooling.
+A single `sql.sqlite.Open`, `sql.sqlite.OpenBytes`, `sql.sqlite.Memory`, or `sql.sqlite.MemoryWith` layer can be shared across scoped `fork` tasks instead of opening one per task; see [sql.sqlite](sqlite/README.md#transactions-and-pooling) for writer serialization and WAL reader pooling.
 
 ## Run queries
 

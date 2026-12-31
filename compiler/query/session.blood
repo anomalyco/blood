@@ -30,6 +30,8 @@ pub struct ValueBody {
     cfg: blood.cfg.Cfg
     slot_lineages: Vec<Option<blood.ingest.Lineage>>
     slot_hashes: Vec<blood.Hash>
+    /// Sorted, deduplicated non-self owners folded into `cfg` during `Check`.
+    spliced: Vec<blood_core.DefId>
 }
 
 @derive(bind.Pack)
@@ -88,7 +90,7 @@ pub struct TestManifestRow {
     plan: TestCasePlan
     process: bool
     /// 0 when no `@budget(max_steps)` unit affects this test's exact singleton step cone;
-    /// otherwise a distinct non-zero group id per distinct singleton `step_cone_ids` digest.
+    /// otherwise a distinct non-zero group id per distinct singleton `step_cone_with_reach` digest.
     counted_group: u32 = 0u32
 }
 
@@ -166,8 +168,14 @@ pub struct QuerySession {
     priv closed_batch: Map<(blood_core.Product, blood_core.ContentDigest), ClosedBundle> = Map.new()
 }
 
-pub fn QuerySession.open(dir: str) -> blood.store_v2.Session needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError } {
-    blood.store_v2.recover_tip(dir)?
+/// Opens the store at `dir` pinned to `head` with optional shared `std` backing.
+pub fn QuerySession.open(
+    dir: str,
+    backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+    head: blood.store_v2.HeadId = .Default,
+) -> blood.store_v2.Session
+needs { std.sys.Fs } fails { blood.store_v2.DiskFault, std.sys.IoError } {
+    blood.store_v2.recover_tip(dir, backing, head)?
 }
 
 priv fn query_check_policy(owner: blood.store_v2.Session, request: QueryRequest) -> (Publication, bool) fails { QueryFault } {
@@ -176,7 +184,10 @@ priv fn query_check_policy(owner: blood.store_v2.Session, request: QueryRequest)
     // A selection can memoize answers at the accepted view. Only a
     // workspace proof can advance the durable owner to a new view.
     if request.index is .Selection {
-        if !(request.scope is .Roots) || before.scope != blood.store_v2.branch_scope(IMAGE_WRITER, IMAGE_BRANCH) { fail QueryFault.Invalid }
+        let image_scope = blood.store_v2.branch_scope(IMAGE_WRITER, IMAGE_BRANCH)
+        if !(request.scope is .Roots) || owner.anchor().fence.scope != image_scope {
+            fail QueryFault.Invalid
+        }
     }
     let publication: Publication = if request.index is .Selection || workspace_roots(request.scope) || before == pin.fence { .WhenClean } else { .ReadOnly }
     let seed_parent = publication is .ReadOnly && request.index is .BranchGreen && request.scope is .Roots &&
@@ -201,46 +212,17 @@ pub fn QuerySession.check_with_commit(
     query_evaluate_in(move owner, request, publication, seed_parent, .None, mut reused, on_commit)?
 }
 
-/// Like `QuerySession.check`, reusing a matching retained cache from `state` when its live seal
-/// and packs on disk are still current and recording a cache hit or miss on `state.stats()`.
-pub fn QuerySession.check_resident(mut state: ResidentState, move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
-    QuerySession.check_resident_with_commit(mut state, move owner, request) { _ => .None }?
-}
-
-/// Like `QuerySession.check_resident`, with `on_commit` as in [[QuerySession.check_with_commit]].
-pub fn QuerySession.check_resident_with_commit(
-    mut state: ResidentState,
-    move owner: blood.store_v2.Session,
-    request: QueryRequest,
-    on_commit: CommitStep -> Option<std.sys.FileId>,
-) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
-    let (publication, seed_parent) = query_check_policy(owner, request)?
-    let can_write = !(publication is .ReadOnly) || seed_parent
-    let resident: Option<ResidentCache> = if query_request_reads_cache(request) && resident_state_matches_store(state, owner.dir()) && (can_write || (query_can_replay(owner, request, publication) && resident_state_has_cache(state, request.cache_dir, request.index))) {
-        resident_state_take_cache(mut state, request.cache_dir, request.index)
-    } else { .None }
-    let reused = false
-    let cs = try {
-        query_evaluate_in(
-            move owner, request, publication, seed_parent, move resident, mut reused, on_commit,
-        )?
-    } catch {
-        fault => {
-            resident_state_record_cache_outcome(mut state, false)
-            fail fault
-        }
-    }
-    resident_state_record_cache_outcome(mut state, reused)
-    cs
-}
-
 /// Like `QuerySession.inspect`, reusing a matching retained cache from `state` for a read-only
 /// evaluation without advancing K2 or writing any cache file. Leaves `cache_dir` empty on the
 /// returned `QuerySession` to match `QuerySession.inspect` (`closed(root)` skips `close-cache`).
 pub fn QuerySession.inspect_resident(mut state: ResidentState, move owner: blood.store_v2.Session, request: QueryRequest) -> QuerySession needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
     // Read-only inspect cannot rewrite shared `Main`/`Spare` pack directories and cannot replay a
     // staged workspace delta, so only take the retained entry when it can replay and matches kind.
-    let resident: Option<ResidentCache> = if query_request_reads_cache(request) && query_can_replay(owner, request, .ReadOnly) && resident_state_matches_store(state, owner.dir()) && resident_state_has_cache(state, request.cache_dir, request.index) {
+    let resident: Option<ResidentCache> = if query_request_reads_cache(request)
+        && query_can_replay(owner, request, .ReadOnly)
+        && resident_state_matches(state, owner.dir(), owner.std_backing_dir())
+        && resident_state_has_cache(state, request.cache_dir, request.index)
+    {
         resident_state_take_cache(mut state, request.cache_dir, request.index)
     } else { .None }
     let reused = false
@@ -262,7 +244,8 @@ pub fn QuerySession.inspect_resident(mut state: ResidentState, move owner: blood
 /// Returns `cs`'s underlying K2 `Session` (only when `view().fence() == owner()`; diverged
 /// sessions are dropped rather than rolled back via `checkout`) and, when cleanly reusable, its
 /// validated `Cache` (with OS pack mappings unmapped while idle) to `state`. The store key is
-/// derived from `Session.dir()`. A no-op (leaving stats unchanged) after `release_for_emit` or
+/// derived from `(Session.dir(), Session.std_backing_dir())`. A no-op (leaving stats unchanged)
+/// after `release_for_emit` or
 /// `PinnedQuery.release_heap`.
 pub fn QuerySession.into_resident(move cs: QuerySession, mut state: ResidentState) {
     if cs.released is .Some(_) {
@@ -395,7 +378,9 @@ pub fn QuerySession.release_for_emit(mut cs: QuerySession) needs { std.sys.Fs } 
 }
 
 /// The packed `.Generated` answer of `product` from this evaluation, never a reprint.
-pub fn QuerySession.generated(mut cs: QuerySession, product: blood_core.Product) -> Option<Vec<u8>> needs { std.sys.Fs } {
+pub fn QuerySession.generated(
+    mut cs: QuerySession, product: blood_core.Product,
+) -> Option<Vec<u8>> {
     if cs.released is .Some(_) { return .None }
     let .Some(rows) = cs.reader.wave.computed.get_view(product) else { return .None }
     for row in rows.view_of() {
@@ -414,6 +399,7 @@ pub fn QuerySession.ledger(cs: QuerySession) -> QueryStats {
     let s = cs.result.stats
     s.pages = live.pages
     s.work = live.work.with_reads(cs.reader.owner.reads())
+    s.close = live.close
     s
 }
 
@@ -427,6 +413,7 @@ pub struct DevKey { id: blood_core.DefId, specialization: Option<blood_core.Cont
 pub struct DevRow {
     id: blood.link.UnitId, key: DevKey, name: blood_core.DefName, owner: str, memo: blood.Hash
     stamp: blood.Hash, signature: blood.Hash, process: bool, counted: bool
+    pub step_impure: bool
 }
 /// Native emission can read a clean selection without accepting the checkout.
 /// Both the private cursor and its durable base must still match, including
@@ -440,7 +427,10 @@ priv fn live_fence(s: QuerySession) needs { std.sys.Fs } fails { QueryFault } {
         .None => s.reader.wave.pending.len() == 0
     }
     if !s.is_clean() || !pending_empty { fail QueryFault.Unsettled }
-    let live = s.reader.owner.current_on_disk() ?? fail QueryFault.Unavailable
+    let live = try { s.reader.owner.current_on_disk()? } catch {
+        std.sys.IoError { kind, path } => fail map_io_fault(std.sys.IoError { kind, path })
+        fault => fail map_disk_fault(fault)
+    }
     if !live || s.reader.owner.owner() != s.result.owner {
         fail QueryFault.Source(.Superseded)
     }

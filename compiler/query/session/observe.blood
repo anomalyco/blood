@@ -15,7 +15,11 @@ priv fn pinned_live(p: PinnedCheckout) -> bool needs { std.sys.Fs } {
 }
 
 pub fn PinnedCheckout.open(move owner: blood.store_v2.Session) -> PinnedCheckout needs { std.sys.Fs } fails { QueryFault } {
-    if !(owner.current_on_disk() ?? false) { fail QueryFault.Unavailable }
+    let live = try { owner.current_on_disk()? } catch {
+        std.sys.IoError { kind, path } => fail map_io_fault(std.sys.IoError { kind, path })
+        fault => fail map_disk_fault(fault)
+    }
+    if !live { fail QueryFault.Source(.Superseded) }
     PinnedCheckout { owner, stamp: blood.query.CacheStamp.of(owner) }
 }
 
@@ -25,8 +29,11 @@ pub fn PinnedCheckout.stamp(p: PinnedCheckout) -> blood.query.CacheStamp { p.sta
 pub fn PinnedCheckout.entries(mut p: PinnedCheckout) -> Vec<blood_core.DefEntry> needs { std.sys.Fs } fails { QueryFault } {
     if !pinned_live(p) { fail QueryFault.Source(.Superseded) }
     let rows = try { p.owner.admit_catalog()? } catch {
-        blood.store_v2.DiskFault.Corrupt => fail QueryFault.Disk(.Corrupt)
-        _ => fail QueryFault.Unavailable
+        blood.store_v2.DiskFault.Superseded => fail QueryFault.Source(.Superseded)
+        blood.store_v2.DiskFault.Corrupt => fail pinned_fail(p, QueryFault.Disk(.Corrupt))
+        blood.store_v2.DiskFault.Interrupted | blood.store_v2.DiskFault.Limit |
+        blood.store_v2.DiskFault.Unavailable => fail pinned_fail(p, QueryFault.Unavailable)
+        std.sys.IoError => fail pinned_fail(p, QueryFault.Unavailable)
     }
     if !pinned_live(p) { fail QueryFault.Source(.Superseded) }
     rows
@@ -420,9 +427,9 @@ priv fn DecodedDependencies.resolve(move d: DecodedDependencies, mut owner: bloo
 /// An append-only dictionary local to one evaluated fence. Unlike the disk
 /// interner, a fresh observation includes exact input presence as well.
 priv struct PlannerRow {
-    reads: Vec<u32>
-    outputs: Vec<blood_core.Projection>
-    peers: Vec<blood_core.OutputKey>
+    priv reads: Vec<u32>
+    priv outputs: Vec<blood_core.Projection>
+    priv peers: Vec<blood_core.OutputKey>
 }
 
 pub struct PlannerTrace {
@@ -493,7 +500,9 @@ pub fn QuerySession.inspect(move owner: blood.store_v2.Session, request: QueryRe
 /// same pin, preserving every already-settled answer, memo digest, lazy facet, and cached pack
 /// block. Returns `false` when in-place extension is unavailable (for example `copy_answers`,
 /// `collect_dependencies`, `.Selection`, a `seed_std` / `seed_parent` session adding new roots,
-/// `.Cold` on a warm cache, an accepted-head catalog mismatch, an unclean session, or a mid-wave
+/// `.Cold` on a warm cache, an accepted-head catalog mismatch, a change in const-bake eligibility
+/// for the combined roots, a new `.Access` member root outside `bake.explicit_members` while
+/// `bake.library_skip` is active, an unclean session, or a mid-wave
 /// `QueryFault.Cache`). Precondition failures (`Unavailable`, `Invalid`, `Superseded`) leave `cs`
 /// unreleased; a mid-wave `QueryFault.Cache`, thrown mid-wave fault, or post-wave `Superseded`
 /// releases `cs` so later reads fail with `Unavailable`. Callers should close `cs` and reopen from
@@ -502,7 +511,7 @@ pub fn QuerySession.inspect_more(
     mut cs: QuerySession,
     extra: Vec<blood_core.Product>,
     request: QueryRequest,
-) -> bool needs { std.sys.Fs, std.sys.Process } fails { QueryFault } {
+) -> bool needs { std.sys.Fs } fails { QueryFault } {
     if cs.released is .Some(_) { fail QueryFault.Unavailable }
     if !(cs.reader.wave.publication is .ReadOnly) || !cs.reader.cache.read_only { fail QueryFault.Invalid }
     if !(cs.reader.scope is .Roots) || !(request.scope is .Roots) { fail QueryFault.Invalid }
@@ -516,6 +525,7 @@ pub fn QuerySession.inspect_more(
         fail QueryFault.Source(.Superseded)
     }
     if cs.reader.wave.copy_answers || request.copy_answers || request.collect_dependencies ||
+        (cs.reader.wave.access_units is .OnDemand && request.access_units is .Retain) ||
         cs.reader.wave.planner.pin is .Some(_) ||
         cs.reader.wave.selection || !(request.index is .BranchGreen) ||
         (request.mode is .Cold && (cs.reader.cache.parent is .Some(_) || !(cs.reader.cache.mode is .Cold))) ||
@@ -540,9 +550,41 @@ pub fn QuerySession.inspect_more(
     if new_roots.len() == 0 { return true }
     if cs.reader.cache.seed is .Some(_) || cs.reader.cache.seed_parent { return false }
     let prior_count = cs.selected.len()
+    let combined = if seen.len() == prior_count + new_roots.len() && seen.len() == extra.len() {
+        extra.clone()
+    } else {
+        match cs.reader.scope {
+            .Roots(existing) => {
+                let out = existing.clone()
+                out.reserve(new_roots.len())
+                for p in new_roots { out.push(p) }
+                out
+            }
+            _ => fail QueryFault.Invalid
+        }
+    }
+    let combined_scope = QueryScope.Roots(move combined)
+    // Decline in-place extension when the combined scope changes const-bake eligibility (for
+    // example `.Check`-only extended with `.Access`, or an `exact_roots` hit that cleared
+    // `bake.mode` to `.Off`), or adds an `.Access` member root outside `bake.explicit_members`
+    // while `bake.library_skip` is active.
+    let wants_bake = wave_bakes_consts_for_scope(combined_scope, cs.reader.wave)
+    if wants_bake != !(cs.reader.wave.bake.mode is .Off) { return false }
+    if wants_bake && cs.reader.wave.bake.library_skip {
+        for p in new_roots {
+            if p.phase is .Access && p.subject is .Member(id) &&
+                !cs.reader.wave.bake.explicit_members.contains(id)
+            {
+                return false
+            }
+        }
+    }
     let single_prior: Option<blood_core.Subject> = if prior_count == 1 {
         .Some(cs.selected.items_view()[0].subject)
     } else { .None }
+    // Drop out-of-wave timer drift from between-wave reads while keeping live `pages` and `work`.
+    cs.reader.cache.stats = cs.ledger()
+    let rss_enter: Option<blood.drive_core.RssSample> = if request.profile { blood.drive_core.rss_sample_now() } else { .None }
     let t_wave = std.rt.monotonic_ns()
     let stage = QueryStage<WaveRecorder> {}
     let ok = try {
@@ -567,49 +609,48 @@ pub fn QuerySession.inspect_more(
         fail QueryFault.Source(.Superseded)
     }
     let elapsed = std.rt.monotonic_ns() - t_wave
-    let combined = if seen.len() == prior_count + new_roots.len() && seen.len() == extra.len() {
-        extra.clone()
-    } else {
-        match cs.reader.scope {
-            .Roots(existing) => {
-                let out = existing.clone()
-                out.reserve(out.len() + new_roots.len())
-                for p in new_roots { out.push(p) }
-                out
-            }
-            _ => fail QueryFault.Invalid
+    let ext_rss: Option<blood.drive_core.RssSpan> = match rss_enter {
+        .Some(enter) => match blood.drive_core.rss_sample_now() {
+            .Some(exit) => .Some(blood.drive_core.RssSpan.between(enter, exit))
+            .None => .None
         }
+        .None => .None
     }
     for p in new_roots { let _ = cs.selected.insert(p) }
-    cs.reader.scope = .Roots(combined)
+    cs.reader.scope = move combined_scope
     cs.reader.coverage = seal_coverage(QueryRequest { scope: cs.reader.scope.clone(), ..request.clone() })
     cs.saved_evidence = .None
     let stats = cs.reader.cache.stats
     stats.wave_ns = cs.result.stats.wave_ns + elapsed
+    stats.wave_rss = match (cs.result.stats.wave_rss, ext_rss) {
+        (.Some(a), .Some(b)) => .Some(blood.drive_core.RssSpan.merge(a, b))
+        _ => .None
+    }
     stats.commit_ns = cs.result.stats.commit_ns
     stats.install_ns = cs.result.stats.install_ns
     let same_seal_cov = cs.reader.cache.parent is .Some(seal) && seal.coverage == cs.reader.coverage
     stats.seal_hit = cs.result.stats.seal_hit && same_seal_cov && stats.producers == 0
     stats.work = stats.work.with_reads(cs.reader.owner.reads())
-    cs.reader.cache.stats = stats
-    cs.result.stats = stats
+    cs.reader.cache.stats = stats.clone()
+    cs.result.stats = move stats
     cs.result.issues = move cs.reader.wave.issues
     cs.reader.wave.issues = []
     if cs.result.issues.len() != 0 { enrich_undeclared_dot_issues(mut cs) }
     true
 }
 
-/// Attribution of a dirty wave's single-cause refusal for one queried test member.
-@derive(Copy, Eq)
-pub enum MemberRefusal {
-    /// Every product in the member's verified, untainted refusal chain is complete in this session
-    /// and terminates solely at the requested unspecialized `Check` or `Access` root cause.
-    Refused
+/// Attribution of a dirty wave's candidate root-cause refusals for one queried test member.
+@derive(Eq)
+pub enum RefusalCauses {
+    /// Every product in the member's verified, untainted refusal cone is complete in this session
+    /// and terminates solely in these non-empty, sorted, deduped indices into `cause_ids`.
+    Refused(Vec<u32>)
     /// The member's `.Instance` and settled transitive `.Calls` closure reached no refusal or
     /// missing product.
-    CleanOrUnblocked
-    /// The member was unset or reached an unverified, tainted, specialized, ring, or missing edge;
-    /// callers must fail closed.
+    Clean
+    /// The member was unset, `cause_ids` was empty/duplicate/`>= std.Map.MAX_LOAD` (strictly
+    /// below `std.u32.MAX`), or the cone reached an unverified, tainted,
+    /// specialized, ring, mixed-stage, dead-only, or missing edge; callers must fail closed.
     Incomplete
 }
 
@@ -624,22 +665,56 @@ pub fn QuerySession.member_refused(cs: QuerySession, id: blood_core.DefId) -> bo
         wave_product_is_refused(cs.reader.wave, member_product(id, .Instance))
 }
 
-/// Internal per-product refusal verdict memoized across `refusal_product_matches_cause` calls.
+/// Whether clean `.Instance` walks must also inspect settled `.Unit`/`.CountedUnit` projections.
 @derive(Copy, Eq)
-priv enum ProductRefusal { MatchesCause, Clean, Incomplete }
+priv enum UnitCheck {
+    Skip
+    Require
+}
 
-/// Iteratively verify `root`'s untainted refusal chain terminates solely at the unspecialized
-/// `Check` or `Access` root refusal of `want_id`, sharing `memo` across calls so `N` tests
-/// referencing one shared helper walk it once. Any specialized refused product, tainted SCC ring
-/// member, unverified `Blocked` product, cycle, or foreign root cause resolves to `.Incomplete`.
-priv fn refusal_product_matches_cause(
-    mut cache: Cache,
-    mut wave: Wave,
+/// Validated candidate root-cause table for one `member_refusal_causes` query.
+priv struct RefusalSpec {
+    priv by_id: Map<blood_core.DefId, (u32, blood_core.Phase)> = Map.new()
+    priv phases: Vec<Option<blood_core.Phase>> = []
+    priv unit_check: UnitCheck = .Skip
+}
+
+/// True when every cause index in `xs` names a validated `.Bake` root cause.
+priv fn RefusalSpec.all_bake(spec: RefusalSpec, xs: [u32]) -> bool {
+    for ci in xs {
+        let idx = ci.to_u64()
+        if idx >= spec.phases.len() || !(spec.phases[idx] is .Some(.Bake)) { return false }
+    }
+    true
+}
+
+/// True when a blocked barrier may expand; fails closed on non-member or unbound `.Access`.
+priv fn refusal_dynamic_blocked(
+    mut cs: QuerySession, p: blood_core.Product,
+) -> bool needs { std.sys.Fs } {
+    if !(p.phase is .Access | .Instance | .Bake | .Unit | .CountedUnit) { return true }
+    let .Member(mid) = p.subject else { return true }
+    if !(p.phase is .Access) { return false }
+    let .Some(name) = cs.binding(mid) else { return true }
+    // `entry_access_providers` reads `.Contract` before demanding `main`'s default-layer loans.
+    (name.label == "main" || name.label.ends_with(".main")) &&
+        !blood.ingest.vis_is_private(name.label) &&
+        blood.check.provide_entry_name(blood.declared_join(name.ns, name.label))
+}
+
+/// Iteratively verify `root`'s untainted refusal cone terminates solely in validated unspecialized
+/// root refusals from `spec`, sharing `memo` across calls so `N` tests referencing shared helpers
+/// walk each product once. Every recorded refused dependency is unioned (never short-circuited);
+/// any specialized refused product, tainted SCC ring member, unverified `Blocked` product, cycle,
+/// root refusal with prior refused dependencies, or foreign root cause resolves to `.Incomplete`.
+priv fn refusal_product_causes(
+    mut cs: QuerySession,
     root: blood_core.Product,
-    want_id: blood_core.DefId,
-    mut memo: Map<blood_core.Product, ProductRefusal>,
-) -> ProductRefusal needs { std.sys.Fs } {
+    spec: RefusalSpec,
+    mut memo: Map<blood_core.Product, RefusalCauses>,
+) -> RefusalCauses needs { std.sys.Fs } {
     if memo.get_cloned(root) is .Some(hit) { return hit }
+    let multi_wave = spec.phases.len() > 1
     let visiting = Set.new<blood_core.Product>()
     let stack: Vec<(blood_core.Product, bool)> = [(root, false)]
     while stack.len() > 0 {
@@ -647,15 +722,38 @@ priv fn refusal_product_matches_cause(
         if expanded {
             let _ = visiting.remove(p)
             if memo.contains(p) { continue }
-            let deps = match wave.refusal.deps.get_view(p) {
+            let deps = match cs.reader.wave.refusal.deps.get_view(p) {
                 .Some(xs) => xs
                 .None => { memo.insert(p, .Incomplete); continue }
             }
             if deps.len() == 0 { memo.insert(p, .Incomplete); continue }
-            let all_match = for dep in deps.view_of() {
-                if !(memo.get_cloned(dep) is .Some(.MatchesCause)) { break false }
+            let acc: Vec<u32> = []
+            let has_multi = false
+            let ok = for dep in deps.view_of() {
+                // `splice_bodies` / nopad `body_layouts_demand` add foreign `.Check` dynamically.
+                if multi_wave && p.phase is .Access && dep.phase is .Check &&
+                    dep.subject != p.subject { break false }
+                match memo.get_view(dep) {
+                    .Some(.Refused(xs)) => {
+                        if xs.len() > 1 { has_multi = true }
+                        for x in xs.view_of() { acc.push(x) }
+                    }
+                    .Some(.Clean) | .Some(.Incomplete) | .None => break false
+                }
             } else { true }
-            memo.insert(p, if all_match { .MatchesCause } else { .Incomplete })
+            let raw_len = acc.len()
+            if ok && deps.len() > 1 {
+                acc.sort_unstable()
+                acc.dedup()
+            }
+            // Fail closed on multi-cause `.Bake` or overlapping multi-cause branches: a staggered
+            // singleton can settle a shared cause earlier and halt `record_need` before the rest.
+            let disjoint_ok = !has_multi || acc.len() == raw_len
+            let bake_ok = !(p.phase is .Bake) || acc.len() == 1
+            let verdict: RefusalCauses = if ok && acc.len() != 0 && disjoint_ok && bake_ok {
+                .Refused(move acc)
+            } else { .Incomplete }
+            memo.insert(p, move verdict)
             continue
         }
         if memo.contains(p) { continue }
@@ -666,11 +764,11 @@ priv fn refusal_product_matches_cause(
         let has_rows = false
         let has_root = false
         let has_blocked = false
-        if wave.computed.get_view(p) is .Some(rows) {
+        if cs.reader.wave.computed.get_view(p) is .Some(rows) {
             has_rows = true
             for out in rows.view_of() {
-                if out.answer is .Rejected(_) | .Failed(_) { has_root = true }
-                else if out.answer is .Blocked(_) { has_blocked = true }
+                if out.answer is .Rejected | .Failed { has_root = true }
+                else if out.answer is .Blocked { has_blocked = true }
             }
         }
         if !has_rows {
@@ -681,24 +779,27 @@ priv fn refusal_product_matches_cause(
             memo.insert(p, .Clean)
             continue
         }
-        if p.specialization is .Some(_) || wave.refusal.tainted.contains(p) {
+        if p.specialization is .Some || cs.reader.wave.refusal.tainted.contains(p) {
             memo.insert(p, .Incomplete)
             continue
         }
         if has_root {
-            if !has_blocked && (p.phase is .Check | .Access) && p.subject is .Member(mid) && mid == want_id {
-                memo.insert(p, .MatchesCause)
+            let has_deps = cs.reader.wave.refusal.deps.get_view(p) is .Some(xs) && xs.len() != 0
+            if !has_blocked && !has_deps && p.subject is .Member(mid) &&
+                spec.by_id.get_cloned(mid) is .Some((ci, want_phase)) && p.phase == want_phase {
+                memo.insert(p, .Refused([ci]))
             } else {
                 memo.insert(p, .Incomplete)
             }
             continue
         }
-        if !wave.refusal.verified.contains(p) &&
-            !resolve_prior_access_refusal(mut cache, mut wave, p) {
+        if (multi_wave && refusal_dynamic_blocked(mut cs, p)) ||
+            (!cs.reader.wave.refusal.verified.contains(p) &&
+                !resolve_prior_access_refusal(mut cs.reader.cache, mut cs.reader.wave, p)) {
             memo.insert(p, .Incomplete)
             continue
         }
-        let deps = match wave.refusal.deps.get_view(p) {
+        let deps = match cs.reader.wave.refusal.deps.get_view(p) {
             .Some(xs) => xs
             .None => { memo.insert(p, .Incomplete); continue }
         }
@@ -715,219 +816,531 @@ priv fn refusal_product_matches_cause(
     memo.get_cloned(root) ?? .Incomplete
 }
 
+priv fn refusal_instance_facet(mut cs: QuerySession, product: blood_core.Product, facet: blood_core.Facet) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !cs.reader.wave.computed.contains(product) { return .None }
+    match (try cs.output_nocache(product, facet)).ok() {
+        .Some(.Some(bytes)) => .Some(bytes)
+        _ => .None
+    }
+}
+
 priv fn refusal_instance_calls(mut cs: QuerySession, product: blood_core.Product) -> Option<Vec<UnitCall>> needs { std.sys.Fs } {
-    let resident: Option<Vec<u8>> = .None
-    let found = false
-    if cs.reader.wave.computed.get_view(product) is .Some(rows) {
-        found = true
-        for row in rows.view_of() {
-            if row.facet is .Calls && row.answer is .Ready(bytes) {
-                resident = .Some(bytes.clone())
-                break
-            }
-        }
-    }
-    if resident is .Some(bytes) { return decode_unit_calls(bytes.view_of()) }
-    if !found { return .None }
-    if !cs.reader.wave.lazy_facets.contains(output_key(product, .Calls)) { return .None }
-    let raw = match (try cs.output_nocache(product, .Calls)).ok() {
-        .Some(.Some(bytes)) => bytes
-        _ => return .None
-    }
+    let raw = refusal_instance_facet(mut cs, product, .Calls) ?? return .None
     decode_unit_calls(raw.view_of())
 }
 
-priv fn refusal_mark_ancestors(
-    rev: Map<blood_core.Product, Vec<blood_core.Product>>,
-    seeds: [blood_core.Product],
-    mut into: Set<blood_core.Product>,
-) {
-    let back: Vec<blood_core.Product> = []
-    for s in seeds {
-        if into.insert(s) { back.push(s) }
-    }
-    while back.len() > 0 {
-        let cur = back.pop() ?? break
-        if rev.get_view(cur) is .Some(callers) {
-            for k in 0..callers.len() {
-                let caller = callers[k]
-                if into.insert(caller) { back.push(caller) }
-            }
-        }
-    }
+priv fn refusal_instance_constants(mut cs: QuerySession, product: blood_core.Product) -> Option<Vec<blood.ingest.Lineage>> needs { std.sys.Fs } {
+    let raw = refusal_instance_facet(mut cs, product, .Body) ?? return .None
+    let body = (try decode_answer<UnitBody>(raw.view_of())).ok() ?? return .None
+    .Some(body.constants)
 }
 
-/// Walk `root_inst`'s full uncached transitive settled `.Calls` closure when the wave has exactly
-/// one unblocked root-cause member `want_id`. The BFS completes even after hitting missing `.Calls`
-/// or incomplete children so already-decoded sibling cones and independent cycles are never
-/// discarded; incomplete and `want_id`-refused seeds are then propagated separately via reverse BFS
-/// and every visited node is partitioned with precedence `incomplete > refused > clean` so each
-/// `Instance` is decoded at most once across all picks.
-priv fn refusal_reach_single_cause(
+@derive(Copy, Eq)
+priv enum UnitSettle { Clean, Blocked, Incomplete }
+
+/// Summarize `cur`'s settled `.Unit` and `.CountedUnit` projections in `wave.computed`.
+/// Returns `.Incomplete` when neither is settled, either carries a root refusal, or one is clean
+/// while the other is blocked; `.Clean` when all settled projections are clean; and `.Blocked`
+/// when all settled projections are blocked-only.
+priv fn refusal_unit_settle(wave: Wave, cur: blood_core.Product) -> UnitSettle {
+    let any_clean = false
+    let any_blocked = false
+    for phase in [blood_core.Phase.Unit, blood_core.Phase.CountedUnit] {
+        let up = blood_core.Product { subject: cur.subject, phase, specialization: cur.specialization }
+        let .Some(rows) = wave.computed.get_view(up) else { continue }
+        let blocked = false
+        for out in rows.view_of() {
+            if out.answer is .Rejected(_) | .Failed(_) { return .Incomplete }
+            if out.answer is .Blocked(_) { blocked = true }
+        }
+        if blocked { any_blocked = true } else { any_clean = true }
+    }
+    if any_clean == any_blocked { .Incomplete }
+    else if any_clean { .Clean }
+    else { .Blocked }
+}
+
+/// Verify a clean `.Instance` `cur` against validated `.Bake` root causes in `spec` using its
+/// settled `.Unit`/`.CountedUnit` projections, skipping lazy `.Body` decode whenever all settled
+/// projections are clean.
+priv fn refusal_bake_instance(
     mut cs: QuerySession,
-    root_inst: blood_core.Product,
-    want_id: blood_core.DefId,
-    mut memo: Map<blood_core.Product, ProductRefusal>,
-    mut clean_insts: Set<blood_core.Product>,
-    mut refused_insts: Set<blood_core.Product>,
-    mut incomplete_insts: Set<blood_core.Product>,
-) -> MemberRefusal needs { std.sys.Fs } {
-    if clean_insts.contains(root_inst) { return .CleanOrUnblocked }
-    if refused_insts.contains(root_inst) { return .Refused }
-    if incomplete_insts.contains(root_inst) { return .Incomplete }
-    let seen = Set.new<blood_core.Product>()
-    let queue: Vec<blood_core.Product> = [root_inst]
-    let rev = Map.new<blood_core.Product, Vec<blood_core.Product>>()
-    let inc_seeds: Vec<blood_core.Product> = []
-    let hit_seeds: Vec<blood_core.Product> = []
-    let _ = seen.insert(root_inst)
-    let at: u64 = 0u64
-    while at < queue.len() {
-        let cur = queue[at]
-        at += 1u64
-        let .Some(calls) = refusal_instance_calls(mut cs, cur) else {
-            inc_seeds.push(cur)
+    cur: blood_core.Product,
+    spec: RefusalSpec,
+    mut memo: Map<blood_core.Product, RefusalCauses>,
+) -> RefusalCauses needs { std.sys.Fs } {
+    match refusal_unit_settle(cs.reader.wave, cur) {
+        .Clean => return .Clean
+        .Incomplete => return .Incomplete
+        .Blocked => ()
+    }
+    let up_cause: Option<u32> = .None
+    for phase in [blood_core.Phase.Unit, blood_core.Phase.CountedUnit] {
+        let up = blood_core.Product {
+            subject: cur.subject, phase, specialization: cur.specialization,
+        }
+        if !cs.reader.wave.computed.contains(up) { continue }
+        if cs.reader.wave.refusal.tainted.contains(up) { return .Incomplete }
+        if refusal_product_causes(mut cs, up, spec, mut memo) is .Refused(xs) &&
+            xs.len() == 1 && spec.all_bake(xs.view_of()) {
+            if up_cause is .Some(prev) && prev != xs[0] { return .Incomplete }
+            up_cause = .Some(xs[0])
             continue
         }
-        for child in calls {
-            let cp = child.key.instance()
-            if clean_insts.contains(cp) { continue }
-            if refused_insts.contains(cp) {
-                hit_seeds.push(cur)
-                continue
+        if up.specialization is .None && cs.reader.wave.refusal.verified.contains(up) {
+            return .Incomplete
+        }
+    }
+    // Always inspect UnitBody.constants: close_const reads SigsView.row before .Bake, and
+    // record_need stops on the first blocked row. Fail closed when one unit hits multiple `.Bake`
+    // causes because a staggered singleton can halt at the first and report a strict subset.
+    let .Some(consts) = refusal_instance_constants(mut cs, cur) else { return .Incomplete }
+    let found: Option<u32> = .None
+    for lin in consts {
+        let bp = member_product(as_id(lin), .Bake)
+        match refusal_product_causes(mut cs, bp, spec, mut memo) {
+            .Clean => ()
+            .Refused(xs) => {
+                if xs.len() != 1 || !spec.all_bake(xs.view_of()) { return .Incomplete }
+                if found is .Some(prev) && prev != xs[0] { return .Incomplete }
+                found = .Some(xs[0])
             }
-            if incomplete_insts.contains(cp) {
-                inc_seeds.push(cur)
-                continue
+            .Incomplete => return .Incomplete
+        }
+    }
+    let .Some(ci) = found else { return .Incomplete }
+    if up_cause is .Some(prev) && prev != ci { return .Incomplete }
+    .Refused([ci])
+}
+
+/// Finite-height refusal lattice over a clean `.Instance`'s transitive `.Calls` closure.
+/// Distinct live refused-`.Instance` batches join to `.Incomplete` because a singleton `link_reach`
+/// stops expanding children once `wave.issues` becomes non-empty; `.Bake` sets union because
+/// `stage_link` demands every `.Unit` together only after the full `.Instance` closure is clean.
+/// `.Dead` tracks 1-hop target-dead refused callees so matching `.Live` + `.Dead` cones still join
+/// to `.Live`, while `.Dead`-only roots project to `.Incomplete` (they pass `link_reach` into the
+/// `.Unit`/`.Bake` barrier, which may hold unseen refusals).
+@derive(Eq)
+priv enum ReachRefusal {
+    Clean
+    Live(Vec<u32>)
+    Dead(Vec<u32>)
+    Bake(Vec<u32>)
+    Incomplete
+}
+
+/// Join two `.Live`/`.Dead` reachability verdicts (`.Bake` runs in `refusal_propagate_bakes`).
+priv fn ReachRefusal.join(a: ReachRefusal, b: ReachRefusal) -> ReachRefusal {
+    if a is .Clean { return b.clone() }
+    if b is .Clean { return a.clone() }
+    // For k >= 3, branches like `a + y(b, c)` and `b + z(a, c)` can settle `a` and `b` early and
+    // halt `record_need` before `c`; for k <= 2, the only disjoint split is `{a} | {b}`.
+    match (a, b) {
+        (.Live(xs), .Live(ys)) | (.Live(xs), .Dead(ys)) | (.Dead(xs), .Live(ys)) => {
+            if xs == ys && xs.len() <= 2 { .Live(xs.clone()) } else { .Incomplete }
+        }
+        (.Dead(xs), .Dead(ys)) => {
+            if xs == ys && xs.len() <= 2 { .Dead(xs.clone()) } else { .Incomplete }
+        }
+        _ => .Incomplete
+    }
+}
+
+/// Project a settled `ReachRefusal` into the public `RefusalCauses` verdict.
+/// `.Dead`-only cones fail closed to `.Incomplete` because `stage_unit` reads 1-hop target-dead
+/// callees in the same barrier as `.Bake` constants and sibling `.Unit` projections.
+priv fn ReachRefusal.into_causes(move r: ReachRefusal) -> RefusalCauses {
+    match move r {
+        .Clean => .Clean
+        .Live(xs) | .Bake(xs) => .Refused(move xs)
+        .Dead(_) | .Incomplete => .Incomplete
+    }
+}
+
+/// Flood `.Incomplete` backwards over `rev` from nodes already marked `.Incomplete` in `stack`.
+priv fn refusal_flood_incomplete(
+    rev: [Vec<u64>],
+    mut state: Vec<ReachRefusal>,
+    mut stack: Vec<u64>,
+) {
+    while stack.len() > 0 {
+        let u = stack.pop() ?? break
+        for caller in rev[u].view_of() {
+            if !(state[caller] is .Incomplete) {
+                state[caller] = .Incomplete
+                stack.push(caller)
             }
-            if !seen.insert(cp) {
-                rev.push_entry<blood_core.Product, blood_core.Product>(cp, cur)
-                continue
+        }
+    }
+}
+
+/// Propagate `.Bake` seeds in ascending cause-index order with one reverse BFS per distinct cause,
+/// appending each `ci` in place so total work stays `O(E * M + M log M)` without `Vec` merges.
+priv fn refusal_propagate_bakes(
+    rev: [Vec<u64>],
+    bake_by_ci: Map<u32, Vec<u64>>,
+    mut state: Vec<ReachRefusal>,
+    mut inc_work: Vec<u64>,
+) {
+    if bake_by_ci.len() == 0 { return }
+    let cis: Vec<u32> = [ci for ci in bake_by_ci.keys_view()]
+    cis.sort_unstable()
+    let seen_gen = Vec.filled<u64>(state.len(), 0)
+    let bfs: Vec<u64> = []
+    let gen: u64 = 0
+    for ci in cis {
+        let .Some(seeds) = bake_by_ci.get_view(ci) else { continue }
+        gen += 1
+        bfs.clear()
+        for u in seeds.view_of() {
+            if seen_gen[u] != gen && !(state[u] is .Incomplete) {
+                seen_gen[u] = gen
+                bfs.push(u)
             }
-            match refusal_product_matches_cause(
-                mut cs.reader.cache, mut cs.reader.wave, cp, want_id, mut memo,
-            ) {
-                .Clean => {
-                    rev.push_entry<blood_core.Product, blood_core.Product>(cp, cur)
-                    queue.push(cp)
-                }
+        }
+        let head: u64 = 0
+        while head < bfs.len() {
+            let u = bfs[head]
+            head += 1
+            let prev = std.mem.replace(mut state[u], .Clean)
+            match move prev {
                 .Incomplete => {
-                    rev.push_entry<blood_core.Product, blood_core.Product>(cp, cur)
-                    inc_seeds.push(cp)
+                    state[u] = .Incomplete
+                    continue
                 }
-                .MatchesCause => {
-                    rev.push_entry<blood_core.Product, blood_core.Product>(cp, cur)
-                    hit_seeds.push(cp)
+                .Live | .Dead => {
+                    state[u] = .Incomplete
+                    inc_work.push(u)
+                    refusal_flood_incomplete(rev, mut state, mut inc_work)
+                    continue
+                }
+                .Clean => state[u] = .Bake([ci])
+                .Bake(xs) => {
+                    let ys = move xs
+                    ys.push(ci)
+                    state[u] = .Bake(move ys)
+                }
+            }
+            for caller in rev[u].view_of() {
+                if seen_gen[caller] != gen && !(state[caller] is .Incomplete) {
+                    seen_gen[caller] = gen
+                    bfs.push(caller)
                 }
             }
         }
     }
-    if inc_seeds.len() == 0 && hit_seeds.len() == 0 {
-        for p in seen.items_view() { let _ = clean_insts.insert(p) }
-        return .CleanOrUnblocked
-    }
-    let inc = Set.new<blood_core.Product>()
-    if inc_seeds.len() > 0 { refusal_mark_ancestors(rev, inc_seeds.view_of(), mut inc) }
-    let bad = Set.new<blood_core.Product>()
-    if hit_seeds.len() > 0 { refusal_mark_ancestors(rev, hit_seeds.view_of(), mut bad) }
-    for p in seen.items_view() {
-        if inc.contains(p) { let _ = incomplete_insts.insert(p) }
-        else if bad.contains(p) { let _ = refused_insts.insert(p) }
-        else { let _ = clean_insts.insert(p) }
-    }
-    if inc.contains(root_inst) { .Incomplete }
-    else if bad.contains(root_inst) { .Refused }
-    else { .CleanOrUnblocked }
 }
 
-/// True when `CloseTarget` is malformed, any `CloseTarget.runtime` root is refused, or `want_id`
-/// shares a package with a runtime root whose transitive `.Calls` closure is incomplete or refused.
-/// Fails closed on missing bindings or uncomputed runtime callees (for example while testing
-/// editable `std/`), without decoding runtime `.Calls` for disjoint user packages.
-priv fn refusal_runtime_blocked(mut cs: QuerySession, want_id: blood_core.DefId) -> bool needs { std.sys.Fs } {
+/// Walk a clean `root_inst`'s uncached transitive settled `.Calls` closure against `spec`.
+/// The BFS finishes even after hitting missing `.Calls` or incomplete children so already-decoded
+/// sibling cones and independent cycles are kept. `.Incomplete` and `.Live`/`.Dead` (height 3)
+/// propagate backwards first, then `.Bake` seeds run one reverse BFS per distinct cause index so
+/// cycles never drop a reachable cause. `inst_memo` stores only clean `.Instance`s so each is
+/// decoded at most once across all picks.
+priv fn refusal_reach_causes(
+    mut cs: QuerySession,
+    root_inst: blood_core.Product,
+    spec: RefusalSpec,
+    mut memo: Map<blood_core.Product, RefusalCauses>,
+    mut inst_memo: Map<blood_core.Product, ReachRefusal>,
+    target_mask: u8 = 255,
+) -> RefusalCauses needs { std.sys.Fs } {
+    if inst_memo.get_cloned(root_inst) is .Some(hit) { return hit.into_causes() }
+    let index = Map.new<blood_core.Product, u64>()
+    let queue: Vec<blood_core.Product> = [root_inst]
+    let rev: Vec<Vec<u64>> = [[]]
+    let state: Vec<ReachRefusal> = []
+    let inc_work: Vec<u64> = []
+    let ld_work: Vec<u64> = []
+    let bake_by_ci = Map.new<u32, Vec<u64>>()
+    index.insert(root_inst, 0)
+    let at: u64 = 0
+    while at < queue.len() {
+        let cur_idx = at
+        let cur = queue[cur_idx]
+        at += 1
+        let seed: ReachRefusal = .Clean
+        let has_bake = false
+        if spec.unit_check is .Require {
+            match refusal_bake_instance(mut cs, cur, spec, mut memo) {
+                .Clean => ()
+                .Refused(xs) => {
+                    has_bake = true
+                    for ci in xs { bake_by_ci.push_entry<u32, u64>(ci, cur_idx) }
+                }
+                .Incomplete => seed = .Incomplete
+            }
+        }
+        let .Some(calls) = refusal_instance_calls(mut cs, cur) else {
+            state.push(.Incomplete)
+            inc_work.push(cur_idx)
+            continue
+        }
+        // Direct live refused children of one clean instance are enqueued together in one
+        // `ReadyFrontier.children` / `reach_drain` batch, so union them into one `.Live` seed.
+        let direct_live: Vec<u32> = []
+        let live_hits: u64 = 0
+        let live_multi = false
+        for child in calls {
+            let cp = child.key.instance()
+            if !call_live_on(child.target_mask, target_mask) {
+                // `stage_unit` and `close_emit_dead_stubs` read a 1-hop target-dead callee's own
+                // `.Instance` (never its `.Unit`, body constants, or transitive `.Calls`), so skip
+                // already-clean `inst_memo` keys and never insert `cp` into `index` or `inst_memo`.
+                if inst_memo.contains(cp) { continue }
+                match refusal_product_causes(mut cs, cp, spec, mut memo) {
+                    .Clean => ()
+                    .Incomplete => seed = .Incomplete
+                    .Refused(xs) => seed = ReachRefusal.join(seed, .Dead(move xs))
+                }
+                continue
+            }
+            if inst_memo.get_view(cp) is .Some(cached) {
+                match cached {
+                    .Clean => ()
+                    .Incomplete => seed = .Incomplete
+                    .Bake(xs) => {
+                        has_bake = true
+                        for ci in xs.view_of() { bake_by_ci.push_entry<u32, u64>(ci, cur_idx) }
+                    }
+                    .Live | .Dead => seed = ReachRefusal.join(seed, cached)
+                }
+                continue
+            }
+            if index.get_cloned(cp) is .Some(child_idx) {
+                rev[child_idx].push(cur_idx)
+                continue
+            }
+            match refusal_product_causes(mut cs, cp, spec, mut memo) {
+                .Clean => {
+                    let next_idx = queue.len()
+                    index.insert(cp, next_idx)
+                    queue.push(cp)
+                    rev.push([cur_idx])
+                }
+                .Incomplete => seed = .Incomplete
+                .Refused(xs) => {
+                    live_hits += 1
+                    if xs.len() > 1 { live_multi = true }
+                    for x in xs { direct_live.push(x) }
+                }
+            }
+        }
+        if live_hits > 0 {
+            let raw_len = direct_live.len()
+            if live_hits > 1 {
+                direct_live.sort_unstable()
+                direct_live.dedup()
+            }
+            if live_multi && direct_live.len() != raw_len {
+                seed = .Incomplete
+            } else {
+                seed = ReachRefusal.join(seed, .Live(move direct_live))
+            }
+        }
+        if has_bake && !(seed is .Clean) { seed = .Incomplete }
+        match seed {
+            .Incomplete => inc_work.push(cur_idx)
+            .Live | .Dead => ld_work.push(cur_idx)
+            .Clean | .Bake => ()
+        }
+        state.push(move seed)
+    }
+    let n = queue.len()
+    refusal_flood_incomplete(rev.view_of(), mut state, mut inc_work)
+    if ld_work.len() > 0 {
+        let in_work = Vec.filled<bool>(n, false)
+        for u in ld_work.view_of() { in_work[u] = true }
+        while ld_work.len() > 0 {
+            let u = ld_work.pop() ?? break
+            in_work[u] = false
+            if state[u] is .Incomplete | .Clean { continue }
+            let cur_state = state[u].clone()
+            for caller in rev[u].view_of() {
+                if state[caller] is .Incomplete { continue }
+                let next = ReachRefusal.join(state[caller], cur_state)
+                if next is .Incomplete {
+                    state[caller] = .Incomplete
+                    inc_work.push(caller)
+                } else if next != state[caller] {
+                    state[caller] = move next
+                    if !in_work[caller] {
+                        in_work[caller] = true
+                        ld_work.push(caller)
+                    }
+                }
+            }
+            if inc_work.len() > 0 {
+                refusal_flood_incomplete(rev.view_of(), mut state, mut inc_work)
+            }
+        }
+    }
+    refusal_propagate_bakes(rev.view_of(), bake_by_ci, mut state, mut inc_work)
+    for i in 0..n {
+        let verdict = std.mem.replace(mut state[i], .Clean)
+        inst_memo.insert(queue[i], move verdict)
+    }
+    (inst_memo.get_cloned(root_inst) ?? .Incomplete).into_causes()
+}
+
+/// True when `CloseTarget` is malformed, any `CloseTarget.runtime` root is refused, or any id in
+/// `cause_ids` shares a package with a runtime root whose transitive `.Calls` closure is
+/// incomplete or refused. Fails closed on missing bindings or uncomputed runtime callees (for
+/// example while testing editable `std/`), without decoding runtime `.Calls` for disjoint user
+/// packages.
+priv fn refusal_runtime_blocked(
+    mut cs: QuerySession,
+    cause_ids: [blood_core.DefId],
+    unit_check: UnitCheck,
+) -> bool needs { std.sys.Fs } {
     let raw = match cs.reader.wave.parameters.get_view(close_target_key()) {
         .Some(bytes) => bytes.clone()
         .None => return false
     }
     let target = (try blood_core.unpacked<CloseTarget>(raw.view_of())).ok() ?? return true
     if target.runtime.len() == 0 { return false }
-    let want_pkg = match cs.binding(want_id) {
-        .Some(name) => name.pkg
-        .None => return true
+    let cause_set = Set.with_capacity<blood_core.DefId>(cause_ids.len())
+    let cause_pkgs = Set.new<str>()
+    for cid in cause_ids {
+        let _ = cause_set.insert(cid)
+        let .Some(name) = cs.binding(cid) else { return true }
+        let _ = cause_pkgs.insert(name.pkg)
     }
     let stack: Vec<blood_core.Product> = []
     let seen = Set.new<blood_core.Product>()
     for rt in target.runtime {
-        if rt.id == want_id || cs.member_refused(rt.id) { return true }
-        let rt_pkg = match cs.binding(rt.id) {
-            .Some(name) => name.pkg
-            .None => return true
-        }
+        if cause_set.contains(rt.id) || cs.member_refused(rt.id) { return true }
+        let .Some(name) = cs.binding(rt.id) else { return true }
         // `CloseTarget.runtime` roots live in `std`/platform packages and cannot import user
-        // packages, so only a same-package runtime root (e.g. editable `std/`) can reach `want_id`.
-        if rt_pkg == want_pkg {
+        // packages, so only a same-package runtime root (e.g. editable `std/`) can reach a cause.
+        if cause_pkgs.contains(name.pkg) {
             let p_inst = member_product(rt.id, .Instance)
             if !cs.reader.wave.computed.contains(p_inst) { return true }
             if seen.insert(p_inst) { stack.push(p_inst) }
         }
     }
+    let target_mask = close_target_mask(target)
     while stack.len() > 0 {
         let cur = stack.pop() ?? break
+        if unit_check is .Require && !(refusal_unit_settle(cs.reader.wave, cur) is .Clean) {
+            return true
+        }
         let .Some(calls) = refusal_instance_calls(mut cs, cur) else { return true }
         for child in calls {
             let cp = child.key.instance()
             if !cs.reader.wave.computed.contains(cp) { return true }
             if wave_product_is_refused(cs.reader.wave, cp) { return true }
+            if !call_live_on(child.target_mask, target_mask) { continue }
             if seen.insert(cp) { stack.push(cp) }
         }
     }
     false
 }
 
-/// Check whether each member in `ids` is completely blocked solely by `want_id`'s unspecialized,
-/// untainted `Check` or `Access` root refusal during a dirty `.BranchGreen` `QuerySession`.
-/// A member whose own `.Instance` is clean also checks its settled transitive `.Calls` closure
-/// (for function-pointer calls and clean generics forwarding to unspecialized `want_id`;
-/// specialized refused `Instance` chains resolve to `.Incomplete`). Fails closed to `.Incomplete`
-/// on missing, unverified, tainted/ring, specialized, `.Selection`, or runtime-blocked provenance.
+/// Return the sole untainted unspecialized `Check`, `Access`, or `Bake` root-refusal phase of
+/// `want_id`, or `.None` when absent, tainted, or present in more than one of those phases.
+priv fn refusal_cause_phase(wave: Wave, want_id: blood_core.DefId) -> Option<blood_core.Phase> {
+    let found: Option<blood_core.Phase> = .None
+    for phase in [blood_core.Phase.Check, blood_core.Phase.Access, blood_core.Phase.Bake] {
+        let wp = member_product(want_id, phase)
+        if wave_product_has_root_refusal(wave, wp) {
+            if wave.refusal.tainted.contains(wp) || found is .Some { return .None }
+            found = .Some(phase)
+        }
+    }
+    found
+}
+
+/// Count root-refusal (`.Rejected` or `.Failed`) outputs settled on `p`.
+priv fn refusal_root_output_count(wave: Wave, p: blood_core.Product) -> u64 {
+    let .Some(rows) = wave.computed.get_view(p) else { return 0 }
+    let count: u64 = 0
+    for out in rows.view_of() {
+        if out.answer is .Rejected | .Failed { count += 1 }
+    }
+    count
+}
+
+/// Validate `cause_ids` against `cs`, returning `.None` when empty, duplicate, or
+/// `>= std.Map.MAX_LOAD` (strictly below `std.u32.MAX`, so neither `Map`/`Set.with_capacity` nor
+/// `u32` cause indices can trap or overflow). Invalid, tainted, specialized, or multi-phase
+/// entries are omitted so picks touching only valid causes still attribute while picks reaching
+/// omitted ones fail closed.
+priv fn refusal_build_spec(cs: QuerySession, cause_ids: [blood_core.DefId]) -> Option<RefusalSpec> {
+    if cause_ids.len() == 0 || cause_ids.len() >= std.Map.MAX_LOAD { return .None }
+    let issue_counts = Map.new<blood_core.DefId, u64>()
+    for issue in cs.result.issues.view_of() {
+        if issue.blocked { continue }
+        let .Some(mid) = issue.member_id() else { continue }
+        let prev = issue_counts.get_cloned(mid) ?? 0
+        issue_counts.insert(mid, prev + 1)
+    }
+    let spec = RefusalSpec {
+        by_id: Map.with_capacity<blood_core.DefId, (u32, blood_core.Phase)>(cause_ids.len()),
+        phases: Vec.with_capacity<Option<blood_core.Phase>>(cause_ids.len()),
+    }
+    let seen_ids = Set.with_capacity<blood_core.DefId>(cause_ids.len())
+    for i in 0..cause_ids.len() {
+        let cid = cause_ids[i]
+        if !seen_ids.insert(cid) { return .None }
+        if refusal_cause_phase(cs.reader.wave, cid) is .Some(phase) {
+            let wp = member_product(cid, phase)
+            let has_deps = cs.reader.wave.refusal.deps.get_view(wp) is .Some(xs) && xs.len() != 0
+            // When `cid` has non-blocked issues in `cs.result.issues`, require all of them to come
+            // from `wp` so an extra specialized or other-phase refusal cannot slip in.
+            let ic = issue_counts.get_cloned(cid) ?? 0
+            let count_ok = ic == 0 || ic == refusal_root_output_count(cs.reader.wave, wp)
+            if !has_deps && count_ok {
+                spec.by_id.insert(cid, (i.to_u32(), phase))
+                spec.phases.push(.Some(phase))
+                if phase is .Bake { spec.unit_check = .Require }
+                continue
+            }
+        }
+        spec.phases.push(.None)
+        spec.unit_check = .Require
+    }
+    if spec.by_id.len() == 0 { .None } else { .Some(spec) }
+}
+
+/// Attribute each member in `ids` to the exact non-empty, sorted, deduped subset of `cause_ids`
+/// indices whose unspecialized, untainted `Check`, `Access`, or `Bake` root refusals explain its
+/// entire refusal cone during a dirty `QuerySession`. A member whose own `.Instance` is clean
+/// also checks its settled transitive `.Calls` closure (and, when any candidate is `.Bake` or
+/// unvalidated, each visited instance's settled `.Unit`/`.CountedUnit`). Fails closed to
+/// `.Incomplete` when `cause_ids` is empty, has duplicates, or reaches `std.Map.MAX_LOAD`
+/// (strictly below `std.u32.MAX`, covering all lengths `> std.u32.MAX`), or on
+/// missing, unverified, tainted/ring, specialized, mixed-stage, dead-only, `.Selection`, or
+/// runtime-blocked provenance. Returns `[]` when `ids` is empty.
 pub fn QuerySession.member_refusal_causes(
     mut cs: QuerySession,
     ids: [blood_core.DefId],
-    want_id: blood_core.DefId,
-) -> Vec<MemberRefusal> needs { std.sys.Fs } {
-    if cs.released is .Some(_) || ids.len() == 0 || cs.reader.wave.selection {
-        return [MemberRefusal.Incomplete for _ in ids]
+    cause_ids: [blood_core.DefId],
+) -> Vec<RefusalCauses> needs { std.sys.Fs } {
+    if cs.released is .Some || ids.len() == 0 || cs.reader.wave.selection {
+        return [RefusalCauses.Incomplete for _ in ids]
     }
-    let want_check = member_product(want_id, .Check)
-    let want_access = member_product(want_id, .Access)
-    let check_ok = wave_product_has_root_refusal(cs.reader.wave, want_check) &&
-        !cs.reader.wave.refusal.tainted.contains(want_check)
-    let access_ok = wave_product_has_root_refusal(cs.reader.wave, want_access) &&
-        !cs.reader.wave.refusal.tainted.contains(want_access)
-    if check_ok == access_ok {
-        return [MemberRefusal.Incomplete for _ in ids]
+    let .Some(spec) = refusal_build_spec(cs, cause_ids) else {
+        return [RefusalCauses.Incomplete for _ in ids]
     }
-    if refusal_runtime_blocked(mut cs, want_id) {
-        return [MemberRefusal.Incomplete for _ in ids]
+    if refusal_runtime_blocked(mut cs, cause_ids, spec.unit_check) {
+        return [RefusalCauses.Incomplete for _ in ids]
     }
-    let memo = Map.new<blood_core.Product, ProductRefusal>()
-    let clean_insts = Set.new<blood_core.Product>()
-    let refused_insts = Set.new<blood_core.Product>()
-    let incomplete_insts = Set.new<blood_core.Product>()
-    let out: Vec<MemberRefusal> = Vec.with_capacity<MemberRefusal>(ids.len())
+    let target_mask = wave_close_target_mask(cs.reader.wave)
+    let memo = Map.new<blood_core.Product, RefusalCauses>()
+    let inst_memo = Map.new<blood_core.Product, ReachRefusal>()
+    let out = Vec.with_capacity<RefusalCauses>(ids.len())
     for id in ids {
         if wave_product_is_refused(cs.reader.wave, member_product(id, .Contract)) {
             out.push(.Incomplete)
             continue
         }
         let p_inst = member_product(id, .Instance)
-        match refusal_product_matches_cause(
-            mut cs.reader.cache, mut cs.reader.wave, p_inst, want_id, mut memo,
-        ) {
-            .MatchesCause => out.push(.Refused)
+        match refusal_product_causes(mut cs, p_inst, spec, mut memo) {
+            .Refused(xs) => out.push(.Refused(move xs))
             .Incomplete => out.push(.Incomplete)
-            .Clean => out.push(refusal_reach_single_cause(
-                mut cs, p_inst, want_id, mut memo, mut clean_insts, mut refused_insts, mut incomplete_insts,
+            .Clean => out.push(refusal_reach_causes(
+                mut cs, p_inst, spec, mut memo, mut inst_memo, target_mask,
             ))
         }
     }
@@ -976,6 +1389,27 @@ pub fn QuerySession.form(mut cs: QuerySession, id: blood_core.DefId) -> Option<b
     cs.form_at(id) ?? .None
 }
 
+/// Host-pinned `PkgMeta` for `pkg` on this session's wave, or `None` when `pkg` is empty or
+/// unpinned (matching `qt_pkg_meta`). Fails with `QueryFault.Unavailable` after release, and
+/// reports undecodable bytes as `QueryFault.Read` so callers keep absent distinct from corrupt.
+pub fn QuerySession.pkg_meta(cs: QuerySession, pkg: str) -> Option<blood.PkgMeta> fails { QueryFault } {
+    if cs.released is .Some(_) { fail QueryFault.Unavailable }
+    if pkg == "" { return .None }
+    let .Some(raw) = cs.reader.wave.parameters.get_view(pkg_meta_key(pkg)) else { return .None }
+    try { .Some(decode_answer<blood.PkgMeta>(raw.view_of())?) } catch {
+        fault => fail QueryFault.Read(fault)
+    }
+}
+
+/// `PackageId` for `pkg` from its decoded `pkg_meta` (`PackageId.of_root(pkg)` when absent).
+pub fn pkg_id(meta: Option<blood.PkgMeta>, pkg: str) -> blood.PackageId { qt_pkg_id(meta, pkg) }
+
+/// Vouched `PackageTrust` from a decoded `pkg_meta` (`User` when absent or unvouched `Compiler`).
+pub fn pkg_trust(meta: Option<blood.PkgMeta>) -> blood.PackageTrust { qt_pkg_trust(meta) }
+
+/// Logical realm-check path for `name` under its package's decoded `pkg_meta`.
+pub fn logical_path(meta: Option<blood.PkgMeta>, name: blood_core.DefName) -> str { qt_logical_path(meta, name) }
+
 /// A diagnostic may belong to a refused private candidate. Resolve its
 /// binding at the evaluated fence, never at the prior committed head.
 pub fn QuerySession.binding(mut cs: QuerySession, id: blood_core.DefId) -> Option<blood_core.DefName> needs { std.sys.Fs } {
@@ -996,12 +1430,38 @@ pub fn QuerySession.binding(mut cs: QuerySession, id: blood_core.DefId) -> Optio
     (try decode_answer<blood_core.DefName>(bytes)).ok()
 }
 
+/// Best-effort batch admission of missing `.Binding` inputs for `ids` at the evaluated fence,
+/// reusing one batched `objects` and backing-pack open before a caller's ordered `binding` loop.
+/// Faults are ignored here so `binding` reports each lookup in caller order.
+pub fn QuerySession.prefetch_bindings(mut cs: QuerySession, ids: [blood_core.DefId]) needs { std.sys.Fs } {
+    if cs.released is .Some(_) || ids.len() < 2 { return }
+    let on_pin = cs.reader.cache.pin == cs.result.evaluated
+    if on_pin { wave_sync_admitted_fence(mut cs.reader.wave, cs.result.evaluated.fence) }
+    let keys: Vec<blood_core.InputKey> = []
+    for id in ids {
+        let key = blood.store_v2.member(id, .Binding)
+        if on_pin && (cs.reader.wave.memo.bindings.contains(id) || cs.reader.wave.memo.inputs.contains(key)) {
+            continue
+        }
+        keys.push(key)
+    }
+    let _ = pre_admit_input_keys(mut cs.reader.owner, cs.result.evaluated.fence, keys.view_of())
+}
+
 /// Resolve the validated resident memo slot `(at, i)` for `product` without cloning the `Memo` or
-/// opening answer blobs. Non-workspace uncomputed slots are verified with `memo_slot_holds`.
+/// opening answer blobs. Non-workspace uncomputed slots are verified with `memo_slot_holds`
+/// unless this pinned wave already certified `product` in `wave.trusted_roots` (avoiding
+/// repeated ring walks and serving converged `.Access` rings wider than `REPLAY_RING_LIMIT`).
 priv fn output_memo_slot(mut cs: QuerySession, product: blood_core.Product, in_computed: bool) -> Option<(u64, u64)> needs { std.sys.Fs } fails { QueryFault } {
     let probe = blood_core.Probe { product, domain: cs.reader.wave.domains.at(product.phase) }
     let .Some((at, i)) = (try { read_memo_slot(mut cs.reader.cache, probe)? } catch { fault => fail QueryFault.Cache(fault) }) else { return .None }
-    if !workspace_roots(cs.reader.scope) && !in_computed {
+    let dirty_ok = cs.reader.cache.dirty.len() == 0 ||
+        (cs.reader.wave.publication is .WhenClean && cs.reader.cache.ancestor_subset &&
+            !cs.reader.cache.foreign && cs.reader.wave.removed.len() == 0 &&
+            !cs.reader.wave.produced.contains(product))
+    let trusted = cs.reader.wave.trusted_roots.contains(product) &&
+        !cs.reader.wave.invalidated.contains(product) && dirty_ok
+    if !workspace_roots(cs.reader.scope) && !in_computed && !trusted {
         let valid = try { memo_slot_holds(mut cs.reader.cache, mut cs.reader.wave, at, i)? } catch { fault => fail QueryFault.Cache(fault) }
         if !valid { return .None }
     }
@@ -1020,6 +1480,9 @@ priv fn output_in(mut cs: QuerySession, product: blood_core.Product, facet: bloo
         for row in rows.view_of() {
             if row.facet == facet && row.answer is .Ready(bytes) { return .Some(bytes.clone()) }
         }
+        if facet is .CheckedUnit && cs.reader.wave.dropped_units.contains(product) {
+            fail QueryFault.MissingFacet
+        }
         if !cs.reader.wave.lazy_facets.contains(key) { return .None }
     }
     let .Some((at, i)) = output_memo_slot(mut cs, product, in_computed)? else { return .None }
@@ -1027,7 +1490,8 @@ priv fn output_in(mut cs: QuerySession, product: blood_core.Product, facet: bloo
     for j in 0..count {
         let saved = cs.reader.cache.rows[at].memos[i].outputs[j]
         if saved.facet != facet { continue }
-        let out = try { read_blob_in(mut cs.reader.cache, key, saved.blob, cache_object)? } catch { fault => fail QueryFault.Cache(fault) }
+        let retain: BlobRetain = if cache_object { .ObjectAndBlock } else { .BlockOnly }
+        let out = try { read_blob_in(mut cs.reader.cache, key, saved.blob, retain)? } catch { fault => fail QueryFault.Cache(fault) }
         match move out.answer {
             .Ready(bytes) => return .Some(bytes)
             _ => ()
@@ -1048,13 +1512,14 @@ pub fn QuerySession.output_nocache(mut cs: QuerySession, product: blood_core.Pro
     output_in(mut cs, product, facet, false)?
 }
 
-/// The authenticated `b2.core.facet.v1` projection digest of one output facet this evaluation
+/// The authenticated `blood.core.facet.v2` projection digest of one output facet this evaluation
 /// computed or holds in the cache at the evaluated pin, without opening its answer blob.
 /// Matches `QuerySession.output` for resident `.Ready` facets (returning `.None` for non-`.Ready`
 /// resident rows even when `memo.digests` holds an entry), lazy facets, `Unavailable` after
-/// release, `Cache(.Missing)` on `.Cold` cached lookups, and `memo_slot_holds` validation for
-/// non-workspace uncomputed slots. Because the answer block is not read, on-disk blob payload
-/// corruption is not checked (matching `close_live_facet_digest` and `replay_one_facet`), and a
+/// release, `Cache(.Missing)` on `.Cold` cached lookups, and `output_memo_slot` validation for
+/// non-workspace uncomputed slots (direct when certified in `wave.trusted_roots`, otherwise
+/// `memo_slot_holds`). Because the answer block is not read, on-disk blob payload corruption is
+/// not checked (matching `close_live_facet_digest` and `replay_one_facet`), and a
 /// cached memo returns its stored `BlobRef.digest` directly (memos only store non-refused answers,
 /// and the digest binds both facet and answer tags).
 pub fn QuerySession.output_digest(mut cs: QuerySession, product: blood_core.Product, facet: blood_core.Facet) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } fails { QueryFault } {
@@ -1067,6 +1532,9 @@ pub fn QuerySession.output_digest(mut cs: QuerySession, product: blood_core.Prod
             if row.facet == facet && row.answer is .Ready(bytes) {
                 return .Some(cs.reader.wave.memo.digests.get_cloned(key) ?? blood_core.ready_digest(facet, bytes.view_of()))
             }
+        }
+        if facet is .CheckedUnit && cs.reader.wave.dropped_units.contains(product) {
+            return cs.reader.wave.memo.digests.get_cloned(key)
         }
         if !cs.reader.wave.lazy_facets.contains(key) { return .None }
         if cs.reader.wave.memo.digests.get_cloned(key) is .Some(d) { return .Some(d) }
@@ -1190,10 +1658,9 @@ pub fn QuerySession.prefetch_outputs(mut cs: QuerySession, products: [blood_core
         let p = products[pi]
         let Option.Some((at, mi)) = prefetch_memo_index(cs.reader.cache, cs.reader.wave, ord, p) else { continue }
         for saved in cs.reader.cache.rows[at].memos[mi].outputs {
-            let wanted = false
-            for f in facets {
-                if f == saved.facet { wanted = true; break }
-            }
+            let wanted = for f in facets {
+                if f == saved.facet { break true }
+            } else { false }
             if !wanted { continue }
             let okey = output_key(p, saved.facet)
             if in_computed[pi] && !cs.reader.wave.lazy_facets.contains(okey) { continue }
@@ -1209,7 +1676,7 @@ pub fn QuerySession.prefetch_outputs(mut cs: QuerySession, products: [blood_core
 /// that `SigsView` loads into a recorded stage evaluation's local row space, here fed from
 /// already settled Contract rows: a rule that walks a field's own fields
 /// (`Wrap -> Outer -> Pt`) finds every hop. The caller pulls each definition once with
-/// `next_needed`, then answers with `supply_row` or `supply_missing`; the queue visits slots
+/// `next_needed`, then answers with `supply_row`, `supply_shared_row`, or `supply_missing`; the queue visits slots
 /// in order, then `own`, then edge targets breadth-first.
 pub struct RowsEnvBuilder {
     priv env: blood.Sigs
@@ -1249,10 +1716,18 @@ pub fn RowsEnvBuilder.next_needed(mut b: RowsEnvBuilder) -> Option<blood_core.De
     Option<blood_core.DefId>.None
 }
 
-/// Install `id`'s row with its slot edges still unresolved in `pending`, at the same index as
-/// the row, and queue each `Some` edge target in order. A duplicate id adds nothing.
-pub fn RowsEnvBuilder.supply_row(mut b: RowsEnvBuilder, id: blood_core.DefId, def_hash: blood.Hash, move sig: blood.Sig, edges: [Option<blood.ingest.Lineage>]) {
-    if b.at.contains(id) || b.missing.contains(id) { return }
+/// Lend `b` a shared signature pool (`std.rt.vec_backing`) for later `supply_shared_row` calls,
+/// returning how many leading pool entries may be borrowed (`0` when `backing` is empty, such as
+/// under the BIR VM, and capped at `SHARED_SIG_POOL_LIMIT`). The caller guarantees the backing
+/// `Vec` outlives the `Sigs` returned by `finish` and is neither moved nor written meanwhile.
+pub fn RowsEnvBuilder.attach_backing(mut b: RowsEnvBuilder, backing: std.rt.BorrowBacking<blood.Sig>) -> u64 {
+    let len = backing.len()
+    if len == 0u64 { return 0u64 }
+    b.env.attach_backing(backing)
+    std.num.min(len, SHARED_SIG_POOL_LIMIT)
+}
+
+priv fn RowsEnvBuilder.record_row(mut b: RowsEnvBuilder, id: blood_core.DefId, row: u32, edges: [Option<blood.ingest.Lineage>]) {
     let converted: Vec<Option<blood_core.DefId>> = [match e {
         .Some(l) => .Some(as_id(l))
         .None => .None
@@ -1260,10 +1735,27 @@ pub fn RowsEnvBuilder.supply_row(mut b: RowsEnvBuilder, id: blood_core.DefId, de
     for i in 0..converted.len() {
         if converted[i] is .Some(target) { b.queue.push(target) }
     }
+    b.at.insert(id, row)
+    b.pending.push(converted)
+}
+
+/// Install `id`'s row with its slot edges still unresolved in `pending`, at the same index as
+/// the row, and queue each `Some` edge target in order. A duplicate id adds nothing.
+pub fn RowsEnvBuilder.supply_row(mut b: RowsEnvBuilder, id: blood_core.DefId, def_hash: blood.Hash, move sig: blood.Sig, edges: [Option<blood.ingest.Lineage>]) {
+    if b.at.contains(id) || b.missing.contains(id) { return }
     let subject = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
     let r = b.env.push_owned_row(def_hash, subject, move sig, [])
-    b.at.insert(id, r)
-    b.pending.push(converted)
+    b.record_row(id, r, edges)
+}
+
+/// Like `supply_row`, borrowing the signature at `pool_idx` from the pool last passed to
+/// `attach_backing` instead of moving or cloning a `Sig`. `pool_idx` must be strictly below the
+/// count returned by that `attach_backing` call. A duplicate id adds nothing.
+pub fn RowsEnvBuilder.supply_shared_row(mut b: RowsEnvBuilder, id: blood_core.DefId, def_hash: blood.Hash, pool_idx: u32, edges: [Option<blood.ingest.Lineage>]) {
+    if b.at.contains(id) || b.missing.contains(id) { return }
+    let subject = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
+    let r = b.env.push_shared_row(def_hash, subject, pool_idx, [])
+    b.record_row(id, r, edges)
 }
 
 /// Record that no Contract row exists for `id`; a slot naming it resolves to `std.u32.MAX` in
@@ -1325,13 +1817,21 @@ pub struct ReplayObservation {
     projections: blood_core.ContentDigest
 }
 
+@derive(Copy, Eq)
+priv enum EvidenceFacetSource { AnswerBlobs, MemoDigests }
+
+/// True when a `wave.computed` entry for `p` holds every facet (no lazy-replay omission).
+priv fn has_complete_resident_facets(wave: Wave, p: blood_core.Product) -> bool {
+    !(p.phase is .Check | .Access | .Link | .Unit | .CountedUnit | .Instance) ||
+        wave.produced.contains(p)
+}
+
 /// The report reads *every* demanded root, including answers admitted at an
 /// earlier pin. Work counters and the enumeration order never enter its bytes. Only a refused
 /// wave may leave a product unasked (a blocked member never demands its own contract), and there
 /// its absence is the observation; a clean wave that lost one is incomplete.
 priv fn observed_facets(mut r: PinnedQuery, p: blood_core.Product, clean: bool) -> Vec<blood_core.Projection> needs { std.sys.Fs } fails { QueryFault } {
-    if r.wave.computed.get_view(p) is .Some(outputs) &&
-        (!(p.phase is .Check | .Access | .Link | .Unit | .CountedUnit | .Instance) || r.wave.produced.contains(p)) {
+    if r.wave.computed.get_view(p) is .Some(outputs) && has_complete_resident_facets(r.wave, p) {
         return [blood_core.projection(row) for row in outputs.view_of()]
     }
     let probe = blood_core.Probe { product: p, domain: r.wave.domains.at(p.phase) }
@@ -1349,9 +1849,132 @@ priv fn observed_facets(mut r: PinnedQuery, p: blood_core.Product, clean: bool) 
     out
 }
 
+/// Packs the exact `Vec<Projection>` wire bytes for `p` from complete resident outputs or stored
+/// `BlobRef.digest` entries via [[pack_memo_projections]], without opening answer blobs. Matches
+/// [[observed_facets]] on missing memos, empty memos, and non-empty `.Cold` cached slots.
+priv fn pack_observed_memo_facets(mut r: PinnedQuery, p: blood_core.Product, clean: bool, mut out: Vec<u8>) needs { std.sys.Fs } fails { QueryFault } {
+    if r.wave.computed.get_view(p) is .Some(outputs) && has_complete_resident_facets(r.wave, p) {
+        bind.Pack.pack(outputs.len(), mut out.items)
+        for row in outputs.view_of() {
+            bind.Pack.pack(blood_core.projection(row), mut out.items)
+        }
+        return
+    }
+    let probe = blood_core.Probe { product: p, domain: r.wave.domains.at(p.phase) }
+    if !(r.cache.mode is .Cold) {
+        let packed = try { pack_memo_projections(mut r.cache, probe, mut out)? } catch { fault => fail QueryFault.Cache(fault) }
+        if packed { return }
+    }
+    let .Some((at, i)) = (try { read_memo_slot(mut r.cache, probe)? } catch { fault => fail QueryFault.Cache(fault) }) else {
+        if clean { fail QueryFault.MissingMemo }
+        bind.Pack.pack(0u64, mut out.items)
+        return
+    }
+    if r.cache.rows[at].memos[i].outputs.len() == 0 { fail QueryFault.MissingFacet }
+    fail QueryFault.Cache(.Missing)
+}
+
+/// Returns the session's clean, non-cold, non-foreign, non-dirty parent seal when its image
+/// matches the live cache image and options, instance, and seed state are unchanged. Returns
+/// `.None` once released or whenever the cache cannot vouch for the live seal image.
+pub fn QuerySession.pinned_seal(cs: QuerySession) -> Option<QueryIndex> {
+    if cs.released is .Some(_) || !cs.is_clean() { return .None }
+    if cs.reader.cache.mode is .Cold || cs.reader.cache.foreign ||
+        cs.reader.cache.seed_parent || cs.reader.cache.certifying ||
+        cs.reader.cache.options_changed || cs.reader.cache.instance_changed ||
+        cs.reader.cache.seed is .Some(_) || cs.reader.cache.dirty.len() != 0 {
+        return .None
+    }
+    let .Some(seal) = cs.reader.cache.parent else { return .None }
+    let .Some(image) = cs.reader.cache.image else { return .None }
+    if seal.image != image { return .None }
+    .Some(seal)
+}
+
+/// Returns unspecialized member `.Access` projections changed since `base_root` on the session's
+/// pinned seal, overlaid with unspecialized member `.Access` products produced in this wave
+/// (produced entries win when both appear). `max_pages` is a literal cap on distinct dirty leaf
+/// pages (0 allows only runs with zero dirty leaf pages). Returns `.None` when
+/// [[QuerySession.pinned_seal]] is `.None`, `wave.removed` is non-empty, `wave.reconcile` or
+/// `wave.unverified_roots` is set, wave domains differ from the seal, the page cap is exceeded,
+/// or a produced `.Access` lacks non-empty resident outputs.
+pub fn QuerySession.access_evidence_since(
+    mut cs: QuerySession,
+    base_root: Span,
+    max_pages: u64,
+) -> Option<DirtyMemberEvidence> needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(seal) = cs.pinned_seal() else { return .None }
+    if cs.reader.wave.removed.len() != 0 || cs.reader.wave.reconcile ||
+        cs.reader.wave.unverified_roots || cs.reader.wave.domains != seal.domains {
+        return .None
+    }
+    let domains = cs.reader.wave.domains
+    let dirty_opt = try {
+        dirty_member_evidence_since(mut cs.reader.cache, base_root, domains, max_pages)?
+    } catch {
+        fault => fail QueryFault.Cache(fault)
+    }
+    let .Some(dirty) = dirty_opt else { return .None }
+    let overlaid: Vec<(blood_core.Product, Vec<blood_core.Projection>)> = []
+    for p in cs.reader.wave.produced.items_view() {
+        if !(p.phase is .Access) || !(p.subject is .Member(_)) || !(p.specialization is .None) {
+            continue
+        }
+        let .Some(outputs) = cs.reader.wave.computed.get_view(p) else { return .None }
+        if outputs.len() == 0 { return .None }
+        let projs = Vec.with_capacity<blood_core.Projection>(outputs.len())
+        for row in outputs.view_of() { projs.push(blood_core.projection(row)) }
+        overlaid.push((p, move projs))
+    }
+    let entries: Vec<(blood_core.Product, Vec<blood_core.Projection>)> = []
+    let products_read = dirty.products_read
+    let seen_in_dirty: u64 = 0
+    for (product, projs) in move dirty.entries {
+        if !(product.phase is .Access) { continue }
+        if cs.reader.wave.produced.contains(product) {
+            seen_in_dirty += 1
+            continue
+        }
+        entries.push((product, move projs))
+    }
+    if overlaid.len() > seen_in_dirty {
+        products_read += overlaid.len() - seen_in_dirty
+    }
+    for item in move overlaid { entries.push(move item) }
+    .Some(DirtyMemberEvidence { products_read, entries: move entries })
+}
+
+/// Appends the exact `Vec<Projection>` wire bytes for `product` to `out` from complete resident
+/// outputs or verified memo-index leaf pages, reusing the session's already-loaded cache pages.
+/// Fails with `QueryFault.Unavailable` once the session has been released.
+pub fn QuerySession.pack_memo_facets(
+    mut cs: QuerySession,
+    product: blood_core.Product,
+    mut out: Vec<u8>,
+) needs { std.sys.Fs } fails { QueryFault } {
+    if cs.released is .Some(_) { fail QueryFault.Unavailable }
+    let clean = cs.is_clean()
+    pack_observed_memo_facets(mut cs.reader, product, clean, mut out)?
+}
+
 /// This is deliberately more expensive than the normal CLI verdict. A comparison
 /// without the admitted facet bytes would mistake two empty answers for evidence.
 pub fn QuerySession.replay_evidence(mut cs: QuerySession) -> (ReplayObservation, u64, ReplayBindings) needs { std.sys.Fs } fails { QueryFault } {
+    replay_evidence_in(mut cs, .AnswerBlobs)?
+}
+
+/// Computes the same replay observation as [[QuerySession.replay_evidence]], reading cached facet
+/// projections from verified memo-index leaf pages via [[pack_memo_projections]] (stored
+/// `BlobRef.digest`) instead of opening answer blobs. Because answer blocks are not read, on-disk
+/// blob payload corruption is not checked (matching [[QuerySession.output_digest]]). Still runs
+/// `replay_pack_unit` and `verify_dev_input_stamp` for `.Link` and `.Test`, fails with
+/// `Cache(.Missing)` on non-empty cached memo slots in `.Cold` mode, and returns retained
+/// `saved_evidence` (or `Unavailable`) after release.
+pub fn QuerySession.memo_replay_evidence(mut cs: QuerySession) -> (ReplayObservation, u64, ReplayBindings) needs { std.sys.Fs } fails { QueryFault } {
+    replay_evidence_in(mut cs, .MemoDigests)?
+}
+
+priv fn replay_evidence_in(mut cs: QuerySession, source: EvidenceFacetSource) -> (ReplayObservation, u64, ReplayBindings) needs { std.sys.Fs } fails { QueryFault } {
     if cs.released is .Some(_) {
         let .Some(saved) = cs.saved_evidence else { fail QueryFault.Unavailable }
         return match saved.clone() {
@@ -1388,23 +2011,41 @@ pub fn QuerySession.replay_evidence(mut cs: QuerySession) -> (ReplayObservation,
         .Default(_) => ()
     }
     products.sort_by_key(|p: blood_core.Product| -> Vec<u8> { blood_core.packed(p) })
-    let answers: Vec<u8> = []
+    let answers = Vec.with_capacity<u8>(std.u64.saturating_mul(products.len(), 96))
     let clean = cs.is_clean()
     let dev_image = pinned_dev_image(cs.reader)
+    if cs.reader.wave.trusted_root_count != 0 {
+        prefetch_product_pages(mut cs.reader.cache, products.view_of())
+    }
     for product in products {
-        let projections = observed_facets(mut cs.reader, product, clean)?
-        bind.Pack.pack(product, mut answers.items)
-        bind.Pack.pack(projections, mut answers.items)
+        match source {
+            .AnswerBlobs => {
+                let projections = observed_facets(mut cs.reader, product, clean)?
+                bind.Pack.pack(product, mut answers.items)
+                bind.Pack.pack(projections, mut answers.items)
+            }
+            .MemoDigests => {
+                bind.Pack.pack(product, mut answers.items)
+                pack_observed_memo_facets(mut cs.reader, product, clean, mut answers)?
+            }
+        }
         if clean && product.phase is .Link | .Test {
             let link = blood_core.Product { phase: .Link, ..product }
-            if cs.reader.links.contains(link) {
-                // A cached link stays lent to the map, so its stamps are copied out before the
-                // reader is borrowed again to verify each unit input.
-                let units: Vec<ReplayUnitStamp> = match cs.reader.links.get_view(link) {
-                    .Some(ready) => [ReplayUnitStamp { key: u.key, counted: u.counted, stamp: u.stamp } for u in ready.units.view_of()]
-                    .None => fail QueryFault.MissingFacet
+            // A cached link stays lent to the map, so its stamps are copied out before the
+            // reader is borrowed again to verify each unit input.
+            let cached: Option<Vec<ReplayUnitStamp>> = match cs.reader.links.get_view(link) {
+                .Some(ready) => .Some([
+                    ReplayUnitStamp { key: u.key, counted: u.counted, stamp: u.stamp }
+                    for u in ready.units.view_of()
+                ])
+                .None => .None
+            }
+            if cached is .Some(units) {
+                for u in units {
+                    replay_pack_unit(
+                        mut cs.reader, dev_image, u.key, u.counted, u.stamp, mut answers,
+                    )?
                 }
-                for u in units { replay_pack_unit(mut cs.reader, dev_image, u.key, u.counted, u.stamp, mut answers)? }
             } else {
                 // Evidence only reads the rows: decode them owned and leave `links` and `members`
                 // as they were, instead of filling both for `release_for_emit` to drop.
@@ -1432,7 +2073,7 @@ pub fn QuerySession.replay_evidence(mut cs: QuerySession) -> (ReplayObservation,
 
 /// The stamp a link row vouches for, read out of the cached `LinkInputs` so the check can
 /// reopen the unit's input without cloning the whole link.
-priv struct ReplayUnitStamp { key: DevKey, counted: bool, stamp: blood.Hash }
+priv struct ReplayUnitStamp { priv key: DevKey, priv counted: bool, priv stamp: blood.Hash }
 
 /// One link row's evidence: its `(key, stamp)` pair, after checking the unit input it names on a
 /// `dev_image` pin. A Release stamp names its inputs, not stored bytes: the row carries it alone.

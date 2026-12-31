@@ -3,13 +3,19 @@ namespace blood.store_v2
 /// Append-only packed objects and checksummed, predecessor-linked frames. HEAD is the only
 /// commit point. Bytes beyond its two extents are staging, even if they happen to encode a
 /// complete, checksummed transaction.
-pub const WAL_FORMAT: u64 = 0x4b325704
+pub const WAL_FORMAT: u64 = 0x4b325706
 
-pub const BLOCK_WIDTH: u64 = 128
+priv const BLOCK_WIDTH: u64 = 128
 
 pub const MAX_OBJECT: u64 = 134_217_728
 
 pub const MAX_FRAME: u64 = 16_777_216
+
+/// Maximum enveloped byte length of a stored `HeadTable` record.
+priv const MAX_HEAD_TABLE: u64 = 4_194_304
+
+/// Byte length of an envelope's leading little-endian payload length prefix.
+priv const ENVELOPE_HEADER: u64 = 8
 
 /// One record's length prefix and tag digest around its payload.
 pub const ENVELOPE_OVERHEAD: u64 = 40
@@ -35,6 +41,10 @@ pub struct Frame {
     start: u64
     end: u64
     directory: Vec<Block>
+    pub head: HeadId = .Default
+    pub log_gen: u64
+    pub std_genesis: Option<blood_core.SnapshotId> = .None
+    pub heads: Option<Locator> = .None
     added: Vec<blood_core.Snapshot>
 }
 
@@ -46,18 +56,50 @@ pub struct Anchor {
     journal: u64
     extent: u64
     checksum: blood_core.ContentDigest
+    pub log_gen: u64
+    pub std_genesis: Option<blood_core.SnapshotId>
+    pub heads: Option<Locator>
 }
 
 @derive(Copy)
 pub struct Reads { pages: u64 = 0, bytes: u64 = 0, index: u64 = 0, objects: u64 = 0, delta_nodes: u64 = 0 }
 
 /// In-memory directories only for publications after the base.
-pub struct Segment { start: u64, directory: Vec<Block> }
+priv struct Segment { priv start: u64, priv directory: Vec<Block> }
+
+@derive(Copy, Eq)
+priv enum ReadBackKind { Absent, LazyPrefix, Sealed, Local }
+
+/// Linear cache of verified read-only descriptors for `objects` and the active
+/// backing pack (or lazy `log_gen == 0` `std_prefix`). Owns both descriptors
+/// directly so cloneable [[Session]] values never hold or alias open files.
+/// Close with [[Session.ReadScope.close]] under the same `std.sys.Fs` layer,
+/// and before calling `publish`, `compact`, or `reset_stale_backing` when an
+/// open descriptor would block retiring an old incarnation (such as Windows).
+pub linear struct Session.ReadScope {
+    priv obj: Option<std.os.Fd>
+    priv back: Option<std.os.Fd>
+    priv back_kind: ReadBackKind
+    priv back_path: str
+    priv back_stamp: Option<std.sys.Stat>
+    priv dir: str
+    priv std_backing_dir: Option<str>
+    priv anchor: Option<Anchor>
+    priv epoch: u64
+}
 
 pub struct Session {
     priv dir: str
     priv store: Store
     priv anchor: Anchor
+    priv head: HeadId = .Default
+    /// Durable fence for a non-`Default` `head`; always `.None` when `head is .Default`
+    /// so `anchor.fence` remains the single source for `workspace/default`.
+    priv head_fence: Option<blood_core.PublishFence> = .None
+    priv default_issued: u64 = 0
+    priv durable_issued: u64 = 0
+    priv tail_heads: std.BTreeMap<HeadId, TailHead> = std.BTreeMap.new()
+    priv heads_verified: bool = false
     priv history_len: u64
     priv base: Option<Base>
     priv directory: Directory
@@ -66,10 +108,14 @@ pub struct Session {
     priv prefix: u64 = 0
     priv seal: Option<blood_core.ContentDigest> = .None
     priv share: Option<str> = .None
+    /// Caller-supplied immutable toolchain directory holding `backing.pack` and `genesis.k2`
+    /// for a `$dir/backing.seal` store; never read from the workspace.
+    priv std_backing_dir: Option<str> = .None
     priv sparse: bool = false
     priv latest: bool = true
     priv blocks: Map<blood_core.ContentDigest, Vec<Locator>>
     priv backing_index: Option<BackingIndex> = .None
+    priv std_backing_index: Option<StdIndex> = .None
     priv backing_index_disabled: bool = false
     /// `(serial, tip_id)` authorized to attach an ephemeral `std.front` side table via `swap_table`
     /// after `backing_genesis_delta` or `verify_backing_genesis_table` verified `$dir/backing`
@@ -81,6 +127,7 @@ pub struct Session {
     /// `$dir/owner` stays lock-only), sanitized to `[a-z0-9-]` and at most 32 bytes by
     /// `publish.blood`.
     priv owner_label: str = ""
+    priv read_epoch: u64 = 0u64
 }
 
 /// Advisory identity of the last process that committed `HEAD` in a `store_v2` directory,
@@ -96,7 +143,7 @@ priv fn session_revision_count(s: Session) -> u64 { s.durable_count + (s.store.h
 
 pub fn Session.current(s: Session) -> blood_core.Snapshot { s.store.head() }
 
-pub fn Session.owner(s: Session) -> blood_core.PublishFence { s.anchor.fence }
+pub fn Session.owner(s: Session) -> blood_core.PublishFence { s.head_fence ?? s.anchor.fence }
 
 /// Sets the advisory verb tag stamped into the `$dir/owner.info` sidecar after this session
 /// commits (atomically replaced via exclusive temp + rename under the exclusive `$dir/owner`
@@ -105,6 +152,55 @@ pub fn Session.set_owner_label(mut s: Session, label: str) { s.owner_label = lab
 
 /// Directory path this session was opened against.
 pub fn Session.dir(s: Session) -> str { s.dir.clone() }
+
+/// Whether opening a store pinned by a digest-only `backing.seal` verifies frames on demand
+/// or eagerly runs a full locked `Session.audit` (for `BLOOD_VERIFY=1|full`).
+@derive(Copy, Eq, std.Show)
+pub enum BackingVerify {
+    OnDemand
+    Audit
+}
+
+/// Readiness of a store's backing pin against a caller-supplied [[StdBacking]].
+@derive(Copy, Eq, std.Show)
+pub enum BackingStatus {
+    Ready
+    Unavailable
+}
+
+/// Caller-supplied immutable toolchain backing configuration for opening a store.
+/// Never resolved from the workspace directory; empty directory strings normalize to `.None`.
+@derive(Eq)
+pub struct StdBacking {
+    priv dir: Option<str> = .None
+    priv verify: BackingVerify = .OnDemand
+}
+
+/// Open configuration with no toolchain backing directory and on-demand verification.
+pub fn StdBacking.empty() -> StdBacking { StdBacking {} }
+
+/// Construct a [[StdBacking]], normalizing an empty directory string to `.None`.
+/// Preserves `verify` even when `dir` is `.None` (e.g. `BLOOD_VERIFY=1` with `BLOOD_STD_STORE=0`).
+pub fn StdBacking.new(dir: Option<str>, verify: BackingVerify = .OnDemand) -> StdBacking {
+    StdBacking { dir: normalize_std_backing_dir(dir), verify }
+}
+
+/// Normalized toolchain directory holding `backing.pack` and `genesis.k2`, if supplied.
+pub fn StdBacking.dir(b: StdBacking) -> Option<str> { b.dir.clone() }
+
+/// Verification mode requested when opening a `backing.seal` store.
+pub fn StdBacking.verify(b: StdBacking) -> BackingVerify { b.verify }
+
+/// Caller-supplied immutable toolchain directory used to resolve a `$dir/backing.seal` pin.
+/// Returns `.None` when opened without one (or with an empty string).
+pub fn Session.std_backing_dir(s: Session) -> Option<str> { s.std_backing_dir.clone() }
+
+priv fn normalize_std_backing_dir(dir: Option<str>) -> Option<str> {
+    match dir {
+        .Some(d) => if d == "" { .None } else { .Some(d.clone()) }
+        .None => .None
+    }
+}
 
 /// Whether the full on-disk anchor (including checkpoint `format`, `serial`, `journal`, `extent`,
 /// and `checksum`, not only the logical `fence` checked by `Session.current_on_disk`) still
@@ -130,8 +226,12 @@ pub fn Session.view(s: Session) -> view Store from { s } { s.store }
 /// audit, mutation, or checkpoint calls fail closed without trapping.
 pub fn Session.release_heap(mut s: Session) {
     release_pages(mut s.store)
-    let empty = Store.new(0, "")
-    s.store = if empty.scope == s.anchor.fence.scope { Store.new(1, "") } else { move empty }
+    let owner_scope = s.owner().scope
+    s.store = empty_sentinel([s.anchor.fence.scope, owner_scope])
+    s.default_issued = 0
+    s.durable_issued = 0
+    s.tail_heads = std.BTreeMap.new()
+    s.heads_verified = false
     s.history_len = s.store.versions.len()
     s.base = .None
     s.directory = Directory { pages: [] }
@@ -144,8 +244,10 @@ pub fn Session.release_heap(mut s: Session) {
     s.latest = false
     s.blocks = []
     s.backing_index = .None
+    s.std_backing_index = .None
     s.verified_backing_at = .None
     s.backing_index_disabled = false
+    s.read_epoch += 1
 }
 
 /// One record: the payload length, the payload, then the tag's digest of the payload.
@@ -170,26 +272,126 @@ pub fn payload(tag: str, bytes: [u8]) -> [u8] from { bytes } fails { DiskFault }
     if bytes.len < ENVELOPE_OVERHEAD || bytes.len - ENVELOPE_OVERHEAD > MAX_FRAME { fail DiskFault.Corrupt }
     let end = bytes.len - 32
     if std.bytes.load_u64_le(bytes, 0) != bytes.len - ENVELOPE_OVERHEAD { fail DiskFault.Corrupt }
-    if blood_core.ContentDigest.load_le(bytes, end) != .Some(blood_core.digest(tag, bytes[8..end])) { fail DiskFault.Corrupt }
-    bytes[8..end]
+    let body = bytes[ENVELOPE_HEADER..end]
+    if blood_core.ContentDigest.load_le(bytes, end) != .Some(blood_core.digest(tag, body)) {
+        fail DiskFault.Corrupt
+    }
+    body
 }
 
 pub fn open_envelope<T: bind.Pack>(tag: str, bytes: [u8]) -> T fails { DiskFault } {
     blood_core.unpacked<T>(payload(tag, bytes)?) ?? fail DiskFault.Corrupt
 }
 
-pub const FRAME_DOMAIN: str = "k2.wal.frame.v4"
-priv const HEAD_DOMAIN: str = "k2.wal.head.v4"
+priv const FRAME_DOMAIN: str = "blood.store_v2.wal-frame.v5"
+priv const HEAD_DOMAIN: str = "blood.store_v2.wal-head.v5"
+priv const BASE_HEADER_DOMAIN: str = "blood.store_v2.base-header.v2"
+priv const BASE_TICKET_DOMAIN: str = "blood.store_v2.base-ticket.v2"
+priv const HEAD_TABLE_DOMAIN: str = "blood.store_v2.head-table.v1"
+priv const HEAD_SCOPE_DOMAIN: str = "blood.store_v2.head-scope.v1"
+priv const HEAD_ID_DOMAIN: str = "blood.store_v2.head-id.v1"
 
-pub fn wal_frame(frame: Frame) -> Vec<u8> { envelope(FRAME_DOMAIN, blood_core.packed(frame)) }
+/// Canonical 256-bit digest for a set of root workspace packages `(name, root_rel)`.
+/// Sorts and deduplicates a copy so caller order and repeats never change the head id.
+pub fn head_id_digest(roots: [(str, str)]) -> blood_core.ContentDigest {
+    let sorted: Vec<(str, str)> = [(n.clone(), r.clone()) for (n, r) in roots]
+    // cache-key: order-independent: root package set identity ignores caller target order
+    sorted.sort()
+    let unique: Vec<(str, str)> = Vec.with_capacity(sorted.len())
+    for pair in move sorted {
+        if unique.len() == 0 || unique[unique.len() - 1] != pair {
+            unique.push(move pair)
+        }
+    }
+    blood_core.digest(HEAD_ID_DOMAIN, blood_core.packed(unique))
+}
 
-pub fn wal_address(raw: [u8]) -> blood_core.ContentDigest { blood_core.digest("k2.wal.link.v4", raw) }
+priv fn head_scope_of(
+    default_scope: blood_core.ContentDigest,
+    head: HeadId,
+) -> blood_core.ContentDigest {
+    match head {
+        .Default => default_scope
+        .Pkg(_) | .TargetBuild(_) => {
+            blood_core.digest(HEAD_SCOPE_DOMAIN, blood_core.packed((default_scope, head)))
+        }
+    }
+}
 
-pub fn head_bytes(a: Anchor) -> Vec<u8> { envelope(HEAD_DOMAIN, blood_core.packed(a)) }
+priv fn encode_head_table(entries: Vec<HeadEntry>) -> Vec<u8> {
+    envelope(HEAD_TABLE_DOMAIN, blood_core.packed(entries))
+}
+
+priv fn decode_head_table(raw: [u8]) -> Vec<HeadEntry> fails { DiskFault } {
+    open_envelope<Vec<HeadEntry>>(HEAD_TABLE_DOMAIN, raw)?
+}
+priv const KEY_ROUTE_DOMAIN: str = "k2.key.v1"
+priv const KEY_ROUTE_CV: [u32; 8] = std.hash.derive_key_cv_short(KEY_ROUTE_DOMAIN)
+
+/// Low 12-bit radix slot for `key` under `KEY_ROUTE_DOMAIN`, matching
+/// `blood_core.digest("k2.key.v1", key).a & 4095` without re-deriving and wiping the context CV.
+@inline
+priv fn key_route_slot(key: [u8]) -> u64 {
+    let h = std.hash.blake3_derive_key_from_cv(KEY_ROUTE_CV, key)
+    std.bytes.load_u64_le(h, 0) & 4095
+}
+priv const BACKING_SEAL_DOMAIN: str = "blood.store_v2.backing-seal.v1"
+priv const BACKING_SEAL_MAX_BYTES: u64 = 256
+
+/// Digest-only workspace pin referencing an immutable toolchain `backing.pack`.
+/// Stores zero filesystem paths; callers supply the toolchain directory at open time.
+@derive(Eq, bind.Pack)
+priv struct BackingSeal {
+    priv seal: blood_core.ContentDigest
+    priv pack_digest: blood_core.ContentDigest
+    priv len: u64
+    priv count: u64
+    priv writer: u64
+}
+
+priv fn backing_seal_valid(rec: BackingSeal) -> bool {
+    let .Some(end) = pack_frame_end(rec.len) else { return false }
+    !rec.seal.is_zero()
+        && !rec.pack_digest.is_zero()
+        && rec.count != 0u64
+        && pack_count_fits(end, rec.count)
+}
+
+priv fn backing_seal_bytes(rec: BackingSeal) -> Vec<u8> fails { DiskFault } {
+    if !backing_seal_valid(rec) { fail DiskFault.Corrupt }
+    envelope(BACKING_SEAL_DOMAIN, blood_core.packed(rec))
+}
+
+priv fn decode_backing_seal(raw: [u8]) -> BackingSeal fails { DiskFault } {
+    let rec = open_envelope<BackingSeal>(BACKING_SEAL_DOMAIN, raw)?
+    if !backing_seal_valid(rec) { fail DiskFault.Corrupt }
+    rec
+}
+
+priv fn wal_frame(frame: Frame) -> Vec<u8> { envelope(FRAME_DOMAIN, blood_core.packed(frame)) }
+
+priv fn wal_address(raw: [u8]) -> blood_core.ContentDigest {
+    blood_core.digest("k2.wal.link.v4", raw)
+}
+
+priv fn head_bytes(a: Anchor) -> Vec<u8> { envelope(HEAD_DOMAIN, blood_core.packed(a)) }
+
+priv fn anchor_valid(a: Anchor) -> bool {
+    if !valid_format(a.format) || a.serial == 0 || a.journal < ENVELOPE_OVERHEAD { return false }
+    if a.fence.generation.value > a.log_gen { return false }
+    if a.log_gen == 0 {
+        if a.serial != 1 || a.heads is .Some(_) || a.std_genesis is .Some(_) { return false }
+        if a.fence.generation.value != 0 { return false }
+    } else if a.serial == 1 {
+        return false
+    }
+    if a.heads is .Some(loc) && !head_table_locator_valid(loc, a.extent) { return false }
+    true
+}
 
 priv fn read_head(raw: [u8]) -> Anchor fails { DiskFault } {
     let a = open_envelope<Anchor>(HEAD_DOMAIN, raw)?
-    if !valid_format(a.format) || a.serial == 0 || a.journal < 40 { fail DiskFault.Corrupt }
+    if !anchor_valid(a) { fail DiskFault.Corrupt }
     a
 }
 
@@ -202,19 +404,29 @@ priv fn reachable(store: Store, p: blood_core.Parents) -> bool {
     }
 }
 
-/// Locators are contiguous, ascending and inside the frame's own extent.
+/// Locators are contiguous, ascending and inside the frame's object span.
+/// A non-`Default` frame ends with its freshly written `HeadTable` envelope
+/// directly after the last object index block.
 priv fn directory_valid(frame: Frame) -> bool {
     if frame.start > frame.end { return false }
+    let dir_end = if frame.head is .Default {
+        frame.end
+    } else {
+        let .Some(loc) = frame.heads else { return false }
+        if !head_table_locator_valid(loc, frame.end) { return false }
+        if loc.at < frame.start || loc.at + loc.len != frame.end { return false }
+        loc.at
+    }
     let cursor = frame.start
     let last = 0u64
     for b in frame.directory {
         let x = b.index
-        if b.first < last || b.first > b.last || x.at < cursor || x.at > frame.end { return false }
-        if x.len == 0 || x.len > 16384 || x.len > frame.end - x.at { return false }
+        if b.first < last || b.first > b.last || x.at < cursor || x.at > dir_end { return false }
+        if x.len == 0 || x.len > 16384 || x.len > dir_end - x.at { return false }
         cursor = x.at + x.len
         last = b.last
     }
-    cursor == frame.end
+    cursor == dir_end
 }
 
 /// Validate a frame header against `prior` and `store` to reject even a correctly checksummed
@@ -227,15 +439,47 @@ priv fn validate_frame(frame: Frame, prior: Option<Anchor>, store: Store) fails 
     if frame.format != WAL_FORMAT { fail DiskFault.Corrupt }
     if !directory_valid(frame) { fail DiskFault.Corrupt }
     if prior is .Some(a) {
-        if a.serial == std.u64.MAX || frame.serial != a.serial + 1 || frame.fence.scope != a.fence.scope { fail DiskFault.Corrupt }
-        if frame.expected != Option.Some(a.fence) || frame.previous != a.checksum { fail DiskFault.Corrupt }
-        if frame.writer != store.writer || frame.issued < store.issued || frame.start != a.extent { fail DiskFault.Corrupt }
-        if frame.fence.generation.value <= a.fence.generation.value { fail DiskFault.Corrupt }
+        if a.serial == std.u64.MAX || frame.serial != a.serial + 1 { fail DiskFault.Corrupt }
+        if frame.previous != a.checksum || frame.writer != store.writer { fail DiskFault.Corrupt }
+        if frame.issued < store.issued || frame.start != a.extent { fail DiskFault.Corrupt }
+        if frame.log_gen <= a.log_gen || frame.fence.generation.value != frame.log_gen {
+            fail DiskFault.Corrupt
+        }
+        if a.log_gen == 0 {
+            if frame.std_genesis is .Some(sg) && sg == genesis().id() { fail DiskFault.Corrupt }
+        } else if frame.std_genesis != a.std_genesis {
+            fail DiskFault.Corrupt
+        }
+        if frame.head is .Default {
+            if frame.fence.scope != a.fence.scope { fail DiskFault.Corrupt }
+            if frame.expected != .Some(a.fence) || frame.heads != a.heads { fail DiskFault.Corrupt }
+            if frame.fence.generation.value <= a.fence.generation.value { fail DiskFault.Corrupt }
+        } else {
+            let want_scope = head_scope_of(a.fence.scope, frame.head)
+            if frame.fence.scope != want_scope { fail DiskFault.Corrupt }
+            let .Some(exp) = frame.expected else { fail DiskFault.Corrupt }
+            if exp.scope != want_scope || exp.generation.value > a.log_gen {
+                fail DiskFault.Corrupt
+            }
+            if exp.generation.value >= frame.fence.generation.value { fail DiskFault.Corrupt }
+            if exp.generation.value == 0 && exp.head != (a.std_genesis ?? genesis().id()) {
+                fail DiskFault.Corrupt
+            }
+        }
     } else {
-        if frame.serial != 1 || frame.expected is .Some(_) || !frame.previous.is_zero() { fail DiskFault.Corrupt }
-        if frame.start != 0 || frame.end != 0 || frame.directory.len() != 0 { fail DiskFault.Corrupt }
-        if frame.issued != 0 || frame.fence.head != genesis().id() || frame.added.len() != 0 { fail DiskFault.Corrupt }
-        if frame.fence.generation.value != 0 { fail DiskFault.Corrupt }
+        if frame.serial != 1 || frame.expected is .Some(_) || !frame.previous.is_zero() {
+            fail DiskFault.Corrupt
+        }
+        if frame.start != 0 || frame.end != 0 || frame.directory.len() != 0 {
+            fail DiskFault.Corrupt
+        }
+        if frame.issued != 0 || frame.fence.head != genesis().id() || frame.added.len() != 0 {
+            fail DiskFault.Corrupt
+        }
+        if frame.fence.generation.value != 0 || !(frame.head is .Default) { fail DiskFault.Corrupt }
+        if frame.log_gen != 0 || frame.std_genesis is .Some(_) || frame.heads is .Some(_) {
+            fail DiskFault.Corrupt
+        }
     }
 }
 
@@ -310,24 +554,47 @@ priv fn pack_sorted_into<E>(f: Forest, addresses: Vec<blood_core.ContentDigest>,
 
 /// One publication's frame: its new fence, the anchor it extends and the exact added suffix.
 priv fn make_frame(
-    store: Store, prior: Option<Anchor>, history_len: u64, move directory: Vec<Block>, size: u64,
+    store: Store,
+    prior: Option<Anchor>,
+    history_len: u64,
+    move directory: Vec<Block>,
+    size: u64,
+    spec_opt: Option<PublishSpec> = .None,
 ) -> Frame fails { DiskFault } {
+    let spec = match spec_opt {
+        .Some(s) => s
+        .None => default_publish_spec(prior)
+    }
     let fence = store.fence()
     let serial = 1u64
     let previous = blood_core.ContentDigest.zero()
-    let expected: Option<blood_core.PublishFence> = .None
     let start = 0u64
+    let log_gen = 0u64
     if prior is .Some(a) {
-        if a.serial == std.u64.MAX { fail DiskFault.Limit }
+        if a.serial == std.u64.MAX || a.log_gen == std.u64.MAX { fail DiskFault.Limit }
         serial = a.serial + 1
         previous = a.checksum
-        expected = .Some(a.fence)
         start = a.extent
+        log_gen = fence.generation.value
     }
+    let end = std.u64.checked_add(start, size) ?? fail DiskFault.Limit
     let history = store.history()
     if history_len > history.len { fail DiskFault.Corrupt }
-    let added = history[history_len..history.len].to_vec()
-    Frame { format: WAL_FORMAT, serial, previous, expected, fence, writer: store.writer, issued: store.issued, start, end: start + size, directory, added }
+    let suffix = history[history_len..history.len]
+    let added = match spec.std_snap {
+        .Some(base) => {
+            let out = Vec.with_capacity<blood_core.Snapshot>(suffix.len() + 1)
+            out.push(base)
+            for snap in suffix { out.push(snap) }
+            out
+        }
+        .None => suffix.to_vec()
+    }
+    Frame {
+        format: WAL_FORMAT, serial, previous, expected: spec.expected, fence,
+        writer: store.writer, issued: store.issued, start, end, directory,
+        head: spec.head, log_gen, std_genesis: spec.std_genesis, heads: spec.heads, added,
+    }
 }
 
 /// Lend the resident image to a joined read-only wave. The host restores

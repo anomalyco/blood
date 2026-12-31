@@ -5,34 +5,38 @@ against system `libsqlite3` in three configurations: `sq_stock` (default pragmas
 (64 MiB cache, `temp_store=MEMORY`, `synchronous=NORMAL` for writers, `mmap_size=0`), and
 `sq_mmap` (`sq_tuned` with `mmap_size=268435456`).
 
-Zero Python. Requires a Blood compiler (or a prebuilt `libbsqlite.so` and `blood_sqlite.h`),
-a C11 compiler, `libsqlite3` development headers, `awk`, and `jq`.
+Zero Python, shell, `awk`, or `jq`: the driver lives in `blood-dev bench-bsqlite`
+(`apps/bdev/bench/bsqlite/`). Requires `blood-dev`, a Blood compiler (or a prebuilt
+`libbsqlite.so` and `blood_sqlite.h`), a C11 compiler, and `libsqlite3` development headers.
 
 ## Build and run
 
+Run from the repository root:
+
 ```sh
 # Build libbsqlite.so and the C11 worker/driver binaries into bench/bsqlite/out/
-sh bench/bsqlite/build.sh
+blood-dev bench-bsqlite --build-only
 
 # Reuse a prebuilt libbsqlite.so (expects blood_sqlite.h beside it or via --header)
-sh bench/bsqlite/build.sh --bsqlite-so path/to/libbsqlite.so
+blood-dev bench-bsqlite --build-only --bsqlite-so path/to/libbsqlite.so
 
 # Run 3 rounds (default) with SQLite FULLMUTEX and write bench/bsqlite/out/bsqlite.json
-sh bench/bsqlite/run.sh
+blood-dev bench-bsqlite
 
 # Quick 1-round smoke run to a custom path
-sh bench/bsqlite/run.sh --rounds 1 --mutex fullmutex --out bench/bsqlite/out/smoke.json
+blood-dev bench-bsqlite --rounds 1 --mutex fullmutex --out bench/bsqlite/out/smoke.json
 
 # Run both FULLMUTEX and NOMUTEX modes (top-level summary reflects fullmutex; both under .modes)
-sh bench/bsqlite/run.sh --rounds 5 --mutex both --out -
+blood-dev bench-bsqlite --rounds 5 --mutex both --out -
 
 # Verify the driver rejects a perturbed workload result
-sh bench/bsqlite/run.sh --selftest
+blood-dev bench-bsqlite --selftest
 ```
 
-`bench/bsqlite/run.sh` builds automatically when artifacts are missing from `--out-dir` and runs
-fixtures inside a temporary directory removed on exit. Pass `--rebuild` (or `BENCH_REBUILD=1`) to
-force a rebuild. `out/` is gitignored.
+`blood-dev bench-bsqlite` builds automatically when artifacts are missing from `--out-dir` and
+runs fixtures inside a temporary directory removed on exit. Pass `--build-only` to always rebuild
+without running, or `--rebuild` (or `BENCH_REBUILD=1`) to force a rebuild before running. `out/`
+is gitignored.
 
 ## Environment variables (`bench_v2.c`)
 
@@ -80,21 +84,31 @@ benchmarks in `bench.blood`:
 
 This native harness is `bsqlite`-only (for profiling and relative `-O3` comparisons; it asserts
 non-empty results and calibration-independent checksums, while cross-engine digest parity against
-`libsqlite3` lives in `bench_v2` above). Use `bench/bsqlite/native/run.sh` to stage it alongside
-`std` and `pkg/bsqlite` without editing root `workspace.blood`. Set `STAGE_DIR` (outside `std/`,
-`pkg/bsqlite/`, and `bench/bsqlite/native/`) to reuse both `ws/` and `db/` across repeated runs.
+`libsqlite3` lives in `bench_v2` above). Use `blood-dev bench-bsqlite-native` to stage it alongside
+`std`, `pkg/bsqlite`, and `pkg/verify` without editing root `workspace.blood`. Wrapper flags
+(`--repo`, `-o`/`--out`) must precede `--`; pass extra arguments forwarded to `blood` after `--`.
+Set `BLOOD` to choose the compiler path or command name (default `blood`; empty is treated as unset).
+The runner forces `BLOOD_STD_STORE=0` and `LC_ALL=C` and unsets `CDPATH` in the child environment.
+Set `STAGE_DIR` (empty is treated as unset) to reuse both `ws/` and `db/` across repeated runs: it
+must lie strictly outside the repository, be owned by the current user and not group- or
+world-writable on POSIX, contain no symlinks or non-UTF-8 entries anywhere under it, and be absent,
+empty, or already marked with `.bsqlite-native-stage` (absent or empty directories are created and
+stamped; remove any older unmarked non-empty directory created by the previous script before reusing
+that path).
 `profile` passes `--release` by default unless `--release`, `--prove`, `--profdata`, or `--static`
 is supplied (`build` likewise omits `--release` when `--dev` is supplied). Bare `--save`/`--compare`
 tags live under `STAGE_DIR/ws/.blood/` (so pass `STAGE_DIR` to persist tags); pass absolute paths
 inside `--against CMD` or `--pgo` options.
 
 ```sh
-# Type-check and run the native -O3 benchmark suite
-BLOOD_STD_STORE=0 sh bench/bsqlite/native/run.sh check
-BLOOD_STD_STORE=0 sh bench/bsqlite/native/run.sh bench
+# Type-check, build, and run the native -O3 benchmark suite
+blood-dev bench-bsqlite-native check
+blood-dev bench-bsqlite-native bench
+blood-dev bench-bsqlite-native bench -- -k win_sliding
+blood-dev bench-bsqlite-native build -o out -- --dev
 
 # Profile allocation sites or CPU stacks via bsqlite_bench.main
 # CLI: [all|<name>|--list] [iters]  (or env BSQLITE_BENCH / BSQLITE_BENCH_ITERS; default: all 10)
-BLOOD_STD_STORE=0 sh bench/bsqlite/native/run.sh profile --alloc -- win_sliding_sum_100 50
-BLOOD_STD_STORE=0 sh bench/bsqlite/native/run.sh profile --sample -- win_sliding_sum_100 200
+blood-dev bench-bsqlite-native profile -- --alloc -- win_sliding_sum_100 50
+blood-dev bench-bsqlite-native profile -- --sample -- win_sliding_sum_100 200
 ```

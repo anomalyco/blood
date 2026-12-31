@@ -33,7 +33,7 @@ follow the crate's `KMeansConfig::default()`.
 - **Validation.** `Error.Shape` (`dims == 0`, empty, or a length that is not `rows * dims`),
   `BadK` (`k == 0`, `k > rows`, `k >= 2^32`), `BadBatch` (`batch` outside `1..=rows`),
   `NonFinite { index }` (a NaN or infinity in the samples), `BadCentroids` (given centroids of the
-  wrong length or not finite), `BadOption` (including `pad_to` outside 1..64, non-finite or
+  wrong length or not finite), `BadOption` (including `pad_to` outside 1..=64, non-finite or
   negative threshold, zero patience or `max_iter == u64.MAX`), and `Overflow { iteration }` when a distance or
   centroid leaves the finite range (values near `1e154` for `f64`). Nothing is returned half-done.
 - **Ties.** A sample equally close to two centroids takes the lower index.
@@ -67,13 +67,13 @@ follow the crate's `KMeansConfig::default()`.
 | Empty-cluster tie | unspecified (`sort_unstable_by`) | highest row index |
 | Empty-cluster sums | subtracts the moved row (cancels catastrophically next to an outlier) | recomputes the touched clusters' sums |
 | `f32` accumulation | `f32` sums: the stop rule can stall when the sum's ulp exceeds the threshold | `f64` reductions: may run more iterations on the same `f32` data |
-| Squared difference | `mul` then `add` | fused multiply-add (one rounding) |
+| Squared difference | `mul` then `add` | FMA in full-width SIMD; `mul` then `add` in tails |
 | Mini-batch window start | `0..rows - batch` (never the last window; panics when `batch == rows`) | `0..=rows - batch` |
 | Mini-batch distance sum | re-sums all `rows` distances each iteration | updates the running sum by the window's change, re-summing in block order on cancellation, overflow or drift |
 | Histogram distance | pads rows to the SIMD lane count and counts the last cumulative difference once per padding slot | plain by default; `pad_to: LANES` reproduces the crate |
 | NaN / infinite input, overflow | panic in `partial_cmp().unwrap()` or garbage | `Error.NonFinite` / `Error.Overflow` |
 | Progress callbacks | `init_done`, `iteration_done` | `Model.history` (one distance sum per iteration) and `Stop.Never` |
 
-`kmeans.oracle` (`oracle_ref_tests.blood`, test-only, not part of the published `kmeans` API) is an
-independent double-double reference; `kmeans.oracle.run(seed, count)` runs the seeded property
-cases the tests use.
+`oracle_ref_tests.blood` (test-only, not part of the published `kmeans` API) checks seeded fits,
+extreme scales, and SIMD/packing boundaries against an independent compensated-summation scalar
+reference via `blood test pkg/kmeans/`.

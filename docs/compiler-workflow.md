@@ -46,8 +46,8 @@ blood load --stage-only .
 
 ## Rules that catch people out
 
-- **New files need a batch.** `compiler/package.blood` lists every file in batches, in the order they
-  load. Add a new file to its area's batch in the same commit.
+- **File names pick the batch.** `compiler/` infers `blood` and `tests` batches from file names
+  (`is_test_file_path`); new files need no manifest entry.
 - **New syntax waits for a release.** `std/` and `compiler/` must build with the older compiler pinned
   in `.github/release/seed.json`, so a feature you add today can't be used there until the next
   release is pinned.
@@ -72,12 +72,12 @@ blood load --stage-only .
 
 | Flag | Use |
 |---|---|
-| `--dev`, `--release` | No optimization, for a quick try; or the default, a release build |
-| `--opt` | Set the optimization level |
-| `--lto`, `--pgo` | Tune a release build |
+| `--dev`, `--release` | Unoptimized build, or release (default) |
+| `--opt` | Optimization level |
+| `--lto`, `--pgo` | Tune release; merge `.profraw` with matching host `llvm-profdata` (not shipped) |
 | `--asan`, `--tsan`, `--ubsan` | One sanitizer at a time. `--ubsan` covers only C and Objective-C sources; Blood checks its own arithmetic and bounds |
 | `--symbols` | Keep symbols. ELF and Mach-O builds include source lines, arguments, locals and struct fields where available. ELF builds get a build ID. On a Mac, programs and dynamic libraries for Apple systems also get `OUT.dSYM` if `dsymutil` works |
-| `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` renames runtime hooks and hides `staticlib` internals |
+| `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` (native-only) renames hooks, hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
 | `--emit ir` | LLVM IR and a script that builds it with Clang alone |
 | `--target TRIPLE` | Build for another platform ([supported targets](targets.md)) |
@@ -86,8 +86,8 @@ On Linux and macOS, a program that runs with ASan skips the runtime's cache of f
 freed block is reported. You don't need `BLOOD_RT_NOCACHE=1`, and `BLOOD_RT_NOCACHE=0` doesn't turn the
 cache back on. `blood test --tsan` sets the switch for you; set it yourself to run a `--tsan` build.
 
-Static libraries build for Linux (GNU and musl) and for Apple arm64: macOS 15, iOS 17.4, Mac Catalyst 17.4,
-tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in the simulator), or newer.
+Static libraries build for Linux, Android (API 28+), and arm64 Apple: macOS 15, iOS 17.4, Mac Catalyst 17.4,
+tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in simulator), or newer.
 
 ## Look things up
 
@@ -123,7 +123,7 @@ the checkout).
   `v1/pkgs/`, `v1/run/`, `toolchain/pgo/`, `objs/dev-*`, external overrides, and `--db` stores.
 
 `blood cache prune [--max-gb N] [--dry-run]` also prunes `objs/dev-*` providers, `v1/run/`,
-`toolchain/pgo/`, `v1/pkgs/` and `v1/pkgs/git/` (keeping `.git-*` receipts), `BLOOD_OBJ_CACHE` and
+`toolchain/pgo/`, `v1/pkgs/` (`git/`, `native/`; keeps `.git-*` receipts), `BLOOD_OBJ_CACHE` and
 `BLOOD_PKG_CACHE` overrides, and rebuildable caches in the active store. `--max-gb 0` clears all
 eligible entries; `--dry-run` only reports.
 

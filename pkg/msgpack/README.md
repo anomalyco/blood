@@ -28,8 +28,10 @@ r.expect_end()?
 
 // Compact owned flat-tape DOM
 let d: msgpack.Doc = msgpack.Doc.decode(w.view_of())?
-let id_node: msgpack.Node = d.get(d.root(), "id")?
-assert d.as_uint64(id_node) == .Some(42u64)
+match d.get(d.root(), "id") {
+    .Some(id_node) => assert d.as_uint64(id_node) == .Some(42u64),
+    .None => assert false,
+}
 
 // Mutable owned tree round-trip
 let v: msgpack.Value = msgpack.decode_value(w.view_of())?
@@ -46,7 +48,7 @@ let roundtrip: Vec<u8> = msgpack.encode_value(v)?
 
 **Framer:** splits arbitrary byte chunks, including 1-byte reads, into complete, validated top-level values. `ValueSpan.Chunk` is zero-copy with 0 allocations when a value fits in one chunk; `ValueSpan.Buffered` uses a bounded reusable carry buffer with incremental UTF-8 and Timestamp validation across chunk seams.
 
-**Owned DOM:** `Doc` (`decode_doc`, `Doc.decode`, `Doc.decode_bytes`, `Doc.decode_into`) is a compact owned flat-tape DOM: 16-byte `Copy` nodes plus an owned wire slab, with `O(1)` subtree skip and `O(1)` drop. It uses 2 heap allocations on small/medium documents (1 when moving `Bytes`, 0 on warm `Doc.decode_into`), is independent of the input slice, and validates UTF-8 and timestamps by default (controlled by `Options`). Accessors include `root`, `get` (returns `Option<Node>`), `at`, `array_iter` / `map_iter` (zero-allocation `Copy` cursors), `as_uint64`, and `to_value`.
+**Owned DOM:** `Doc` (`Doc.decode`, `Doc.decode_bytes`, `Doc.decode_into`) is a compact owned flat-tape DOM: 16-byte `Copy` nodes plus an owned wire slab, with `O(1)` subtree skip and `O(1)` drop. It uses 2 heap allocations on small/medium documents (1 when moving `Bytes`, 0 on warm `Doc.decode_into`), is independent of the input slice, and validates UTF-8 and timestamps by default (controlled by `Options`). Accessors include `root`, `get` (returns `Option<Node>`), `at`, `array_iter` / `map_iter` (zero-allocation `Copy` cursors), `as_uint64`, and `to_value`.
 
 `Value` (`decode_value`) is a mutable recursive owned tree canonicalizing integers (`Uint` for `>= 0`, `Int` for `< 0`), preserving `F32`/`F64`, insertion-ordered `Map(Vec<Entry>)`, `Ext`, and `Timestamp`. `Value` provides borrowed access via `get_view`. `decode_value` and `read_value` traverse nested containers recursively up to `Options.max_depth`; `Writer.write_value` encodes recursively and `Writer.write_value_with_depth` accepts an explicit depth limit.
 

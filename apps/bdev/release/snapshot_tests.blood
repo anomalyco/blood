@@ -1,0 +1,550 @@
+/// Tests for `blood-dev pkg-snapshot` (deterministic build, verify, and channel promote).
+namespace bdev
+
+priv const SNAP_TEST_HASH: str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn snap_test_err_has<T>(res: Result<T, SnapError>, needle: str) -> bool {
+    match res {
+        .Ok(_) => false,
+        .Err(SnapError { message }) => message.contains(needle),
+    }
+}
+
+priv fn snap_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, text)?
+}
+
+priv fn snap_test_seed_repo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/compiler/ir")?
+    snap_test_write(
+        "${root}/compiler/ir/version.blood",
+        "pub const BLOOD_VERSION_MAJOR: u16 = 0u16\npub const BLOOD_VERSION_MINOR: u16 = 0u16\npub const BLOOD_VERSION_PATCH: u16 = 25u16\n",
+    )?
+    std.sys.Fs.make_dir_all("${root}/pkg/zeta")?
+    snap_test_write("${root}/pkg/zeta/package.blood", "Package {\n    name: \"zeta\"\n    caps: []\n}\n")?
+    snap_test_write("${root}/pkg/zeta/lib.blood", "namespace zeta\npub fn z() -> u8 { 1u8 }\n")?
+
+    std.sys.Fs.make_dir_all("${root}/pkg/alpha/sub")?
+    std.sys.Fs.make_dir_all("${root}/pkg/alpha/inner")?
+    std.sys.Fs.make_dir_all("${root}/pkg/alpha/.blood")?
+    snap_test_write("${root}/pkg/alpha/package.blood", "Package {\n    name: \"alpha\"\n    caps: []\n}\n")?
+    snap_test_write("${root}/pkg/alpha/a.blood", "namespace alpha\n")?
+    snap_test_write("${root}/pkg/alpha/inner/b.blood", "namespace alpha\n")?
+    snap_test_write("${root}/pkg/alpha/.blood/cache", "ignore me")?
+    snap_test_write("${root}/pkg/alpha/sub/package.blood", "Package {\n    name: \"alpha.sub\"\n    caps: []\n}\n")?
+    snap_test_write("${root}/pkg/alpha/sub/lib.blood", "namespace alpha.sub\n")?
+
+    // Excluded nested package inside a publishable parent.
+    std.sys.Fs.make_dir_all("${root}/pkg/ui/examples")?
+    snap_test_write("${root}/pkg/ui/package.blood", "Package {\n    name: \"ui\"\n    caps: []\n}\n")?
+    snap_test_write("${root}/pkg/ui/lib.blood", "namespace ui\n")?
+    snap_test_write("${root}/pkg/ui/examples/package.blood", "Package {\n    name: \"ui.examples\"\n    caps: []\n}\n")?
+    snap_test_write("${root}/pkg/ui/examples/demo.blood", "namespace ui.examples\n")?
+}
+
+priv fn snap_test_tar_paths(gz: [u8]) -> Vec<str> fails { std.compress.gzip.Error, tar.Error } {
+    let raw: Vec<u8> = std.compress.gzip.decompress(gz, 1_048_576u64)?
+    let reader: tar.Reader = tar.Reader.new()
+    reader.push(raw.view_of())
+    reader.finish()
+    let paths: Vec<str> = []
+    loop {
+        match reader.next()? {
+            tar.Step.Entry { header } => {
+                assert header.kind is tar.Kind.Regular
+                assert header.mode == 420u32 && header.uid == 0u64 && header.gid == 0u64
+                assert header.mtime == 0i64 && header.mtime_nsec == 0u32
+                paths.push(header.path)
+            },
+            tar.Step.Data { .. } | tar.Step.EntryEnd => {},
+            tar.Step.End => break,
+            tar.Step.NeedMore => break,
+        }
+    }
+    reader.expect_end()?
+    paths
+}
+
+test "pkg-snapshot validates YYYY.MM.DD.N IDs, sha256 digests, and channels" {
+    for ok_id in ["2026.12.27.1", "2026.12.27.10", "2028.02.29.1", "2000.02.29.3", "9999.12.31.42"] {
+        assert snap_is_valid_id(ok_id)
+    }
+    for bad_id in [
+        "", "2026.12.27", "2026.12.27.0", "2026.12.27.01", "2026.2.01.1", "2026.02.1.1",
+        "2026.02.29.1", "2100.02.29.1", "2026.00.01.1", "2026.13.01.1", "2026.04.31.1",
+        "1999.12.31.1", "2026.12.27.1.2", "2026-12-27.1", "2026.12.27.a",
+        "2026.12.27.99999999999999999999999",
+    ] {
+        assert !snap_is_valid_id(bad_id)
+    }
+
+    assert snap_parse_sha256(SNAP_TEST_HASH) == .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    for bad_h in [
+        "",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "blake3:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        "sha256:0123456789abcdef",
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg",
+    ] {
+        assert snap_parse_sha256(bad_h) is .None
+    }
+
+    assert snap_channel_parse("nightly") == .Some(SnapChannel.Nightly)
+    assert snap_channel_parse("stable") == .Some(SnapChannel.Stable)
+    assert snap_channel_parse("rc") is .None
+    assert snap_channel_parse("dev") is .None
+}
+
+test "pkg-snapshot build is deterministic, stops at nested packages, enforces immutability, and promotes" {
+    provide { std.sys.MemFs, SkillStdio } {
+        snap_test_seed_repo("/r")?
+
+        // --dry-run writes nothing.
+        let dry: SnapBuildReport = snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .DryRun)?
+        assert dry.packages == 4u64 && dry.written == 0u64 && dry.reused == 0u64 && dry.dry_run
+        assert dry.compiler_version == "0.0.25"
+        assert !std.sys.Fs.exists("/out")?
+
+        // Real build produces sorted manifest and canonical tarballs.
+        let r1: SnapBuildReport = snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)?
+        assert r1.schema_version == 1u64 && r1.packages == 4u64 && r1.written == 4u64 && r1.reused == 0u64
+        assert r1.hash == dry.hash
+
+        let m_bytes: Vec<u8> = std.sys.Fs.read("/out/v1/snapshots/2026.12.27.1.json")?
+        let m: SnapManifest = snap_parse_manifest(m_bytes.view_of(), "2026.12.27.1")?
+        let mentries: Vec<(str, str)> = snap_manifest_entries(m.packages)?
+        assert mentries.len() == 4u64
+        assert mentries[0u64].0 == "alpha" && mentries[1u64].0 == "alpha.sub"
+            && mentries[2u64].0 == "ui" && mentries[3u64].0 == "zeta"
+
+        // alpha tarball excludes nested alpha.sub and hidden .blood/.
+        let .Some(alpha_hex) = snap_parse_sha256(mentries[0u64].1) else { assert false; return }
+        let alpha_gz: Vec<u8> = std.sys.Fs.read(snap_blob_path_in(std.path.host_flavor(), "/out", alpha_hex))?
+        let alpha_paths: Vec<str> = snap_test_tar_paths(alpha_gz.view_of())?
+        assert alpha_paths.len() == 3u64
+        assert alpha_paths[0u64] == "a.blood"
+        assert alpha_paths[1u64] == "inner/b.blood"
+        assert alpha_paths[2u64] == "package.blood"
+
+        // ui tarball excludes nested excluded ui.examples.
+        let .Some(ui_hex) = snap_parse_sha256(mentries[2u64].1) else { assert false; return }
+        let ui_gz: Vec<u8> = std.sys.Fs.read(snap_blob_path_in(std.path.host_flavor(), "/out", ui_hex))?
+        let ui_paths: Vec<str> = snap_test_tar_paths(ui_gz.view_of())?
+        assert ui_paths.len() == 2u64 && ui_paths[0u64] == "lib.blood" && ui_paths[1u64] == "package.blood"
+
+        // Rebuilding into a fresh dir is byte-identical; rebuilding in place reuses all 4 blobs.
+        let r_other: SnapBuildReport = snap_build("/r", "/out2", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)?
+        assert r_other.hash == r1.hash
+        assert std.sys.Fs.read("/out2/v1/snapshots/2026.12.27.1.json")? == m_bytes
+        let r_idem: SnapBuildReport = snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)?
+        assert r_idem.written == 0u64 && r_idem.reused == 4u64
+
+        // Verify + promote (dry-run then nightly then stable, zero rebuild).
+        let v1: SnapVerifyReport = snap_verify("/out", "2026.12.27.1")?
+        assert v1.hash == r1.hash && v1.packages == 4u64
+        let _ = snap_promote("/out", "2026.12.27.1", SnapChannel.Nightly, .DryRun)?
+        assert !std.sys.Fs.exists("/out/v1/channels/nightly.json")?
+        let _ = snap_promote("/out", "2026.12.27.1", SnapChannel.Nightly, .Write)?
+        let _ = snap_promote("/out", "2026.12.27.1", SnapChannel.Stable, .Write)?
+        let ch_text: str = std.sys.Fs.read_text("/out/v1/channels/stable.json")?
+        let ch_doc: std.json.Value = std.json.decode<std.json.Value>(ch_text)?
+        assert ch_doc.get("schema_version")? == jv_u64(1u64)
+        assert ch_doc.get("channel")? == jv_str("stable")
+        assert ch_doc.get("snapshot")? == jv_str("2026.12.27.1")
+        assert ch_doc.get("hash")? == jv_str(r1.hash)
+
+        // Mutating zeta: reusing 2026.12.27.1 fails closed; 2026.12.27.2 reuses 3 unchanged blobs.
+        snap_test_write("/r/pkg/zeta/lib.blood", "namespace zeta\npub fn z() -> u8 { 2u8 }\n")?
+        assert (try snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)) is .Err(_)
+        assert std.sys.Fs.read("/out/v1/snapshots/2026.12.27.1.json")? == m_bytes
+        let r2: SnapBuildReport = snap_build("/r", "/out", "2026.12.27.2", .Some("0.0.26"), SNAP_TEST_HASH, .Write)?
+        assert r2.written == 1u64 && r2.reused == 3u64 && r2.compiler_version == "0.0.26"
+    }
+}
+
+test "pkg-snapshot fails closed on bad manifests, corrupt blobs, symlinks, out-in-pkg, and bad CLI flags" {
+    // Manifest schema + canonical-bytes rejections (tier, unsorted, dup key, excluded, compact, id mismatch, bad schema/ver).
+    let bad_tier: str = "{\"schema_version\":1,\"id\":\"2026.12.27.1\",\"tier\":1,\"compiler\":{\"version\":\"0.0.25\",\"hash\":\"${SNAP_TEST_HASH}\"},\"packages\":{\"a\":\"${SNAP_TEST_HASH}\"}}"
+    let bad_order: str = "{\n  \"schema_version\": 1,\n  \"id\": \"2026.12.27.1\",\n  \"compiler\": {\n    \"version\": \"0.0.25\",\n    \"hash\": \"${SNAP_TEST_HASH}\"\n  },\n  \"packages\": {\n    \"b\": \"${SNAP_TEST_HASH}\",\n    \"a\": \"${SNAP_TEST_HASH}\"\n  }\n}\n"
+    let bad_dup: str = "{\n  \"schema_version\": 1,\n  \"id\": \"2026.12.27.1\",\n  \"compiler\": {\n    \"version\": \"0.0.25\",\n    \"hash\": \"${SNAP_TEST_HASH}\"\n  },\n  \"packages\": {\n    \"a\": \"${SNAP_TEST_HASH}\",\n    \"a\": \"${SNAP_TEST_HASH}\"\n  }\n}\n"
+    let bad_excl: str = "{\n  \"schema_version\": 1,\n  \"id\": \"2026.12.27.1\",\n  \"compiler\": {\n    \"version\": \"0.0.25\",\n    \"hash\": \"${SNAP_TEST_HASH}\"\n  },\n  \"packages\": {\n    \"ui.examples\": \"${SNAP_TEST_HASH}\"\n  }\n}\n"
+    let bad_compact: str = "{\"schema_version\":1,\"id\":\"2026.12.27.1\",\"compiler\":{\"version\":\"0.0.25\",\"hash\":\"${SNAP_TEST_HASH}\"},\"packages\":{\"a\":\"${SNAP_TEST_HASH}\"}}"
+    let bad_ver: str = "{\n  \"schema_version\": 1,\n  \"id\": \"2026.12.27.1\",\n  \"compiler\": {\n    \"version\": \"0.0.01\",\n    \"hash\": \"${SNAP_TEST_HASH}\"\n  },\n  \"packages\": {\n    \"a\": \"${SNAP_TEST_HASH}\"\n  }\n}\n"
+    let bad_schema: str = "{\n  \"schema_version\": 2,\n  \"id\": \"2026.12.27.1\",\n  \"compiler\": {\n    \"version\": \"0.0.25\",\n    \"hash\": \"${SNAP_TEST_HASH}\"\n  },\n  \"packages\": {\n    \"a\": \"${SNAP_TEST_HASH}\"\n  }\n}\n"
+    for bad in [bad_tier, bad_order, bad_dup, bad_excl, bad_compact, bad_ver, bad_schema] {
+        assert (try snap_parse_manifest(bad, "2026.12.27.1")) is .Err(_)
+    }
+    let ok_m: str = "{\n  \"schema_version\": 1,\n  \"id\": \"2026.12.27.1\",\n  \"compiler\": {\n    \"version\": \"0.0.25\",\n    \"hash\": \"${SNAP_TEST_HASH}\"\n  },\n  \"packages\": {\n    \"a\": \"${SNAP_TEST_HASH}\"\n  }\n}\n"
+    assert (try snap_parse_manifest(ok_m, "2026.12.27.1")) is .Ok(_)
+    assert (try snap_parse_manifest(ok_m, "2026.12.27.2")) is .Err(_)
+
+    provide { std.sys.MemFs, SkillStdio } {
+        snap_test_seed_repo("/r")?
+        // --out inside pkg/ is refused (direct, via symlinked ancestor, and via link + '..').
+        assert (try snap_build("/r", "/r/pkg/staged", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)) is .Err(_)
+        std.sys.Fs.symlink("/r/pkg/alpha", "/jump_pkg")?
+        assert (try snap_build("/r", "/jump_pkg/staged", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)) is .Err(_)
+        assert (try snap_build("/r", "/jump_pkg/../staged", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)) is .Err(_)
+
+        // Windows flavor rejects '..' (where Win32 folds jump\.. before resolving the link),
+        // drive-relative paths, verbatim/device namespaces, and ambiguous/incomplete prefixes.
+        let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+        std.sys.Fs.make_dir_all("/other/child")?
+        std.sys.Fs.symlink("/other/child", "/r/jump")?
+        assert snap_test_err_has(try snap_reject_out_inside_pkg_in(win, "/r", "/r/jump/../pkg/alpha/stage"), "must not contain '..'")
+        assert snap_test_err_has(try snap_reject_out_inside_pkg_in(win, "/r/pkg/..", "/other/stage"), "must not contain '..'")
+        assert snap_test_err_has(try snap_reject_out_inside_pkg_in(win, r#"C:\r"#, r#"C:\r\jump\..\pkg\alpha\stage"#), "--out")
+        assert snap_test_err_has(try snap_reject_out_inside_pkg_in(win, r#"C:\r"#, r#"C:\r\jump\..\pkg\alpha\stage"#), "must not contain '..'")
+        assert snap_test_err_has(try snap_reject_out_inside_pkg_in(win, r#"C:\r\jump\.."#, r#"C:\out"#), "--root")
+        assert snap_test_err_has(try snap_reject_out_inside_pkg_in(win, r#"C:\r\jump\.."#, r#"C:\out"#), "must not contain '..'")
+        assert snap_test_err_has(try snap_reject_win_parent("--out", "C:stage"), "drive-relative")
+        assert snap_test_err_has(try snap_reject_win_parent("--out", "C:"), "drive-relative")
+        assert snap_test_err_has(try snap_reject_win_parent("--out", r#"\\srv"#), "incomplete Windows path prefix")
+        assert snap_test_err_has(try snap_reject_win_parent("--out", r#"\\.\C:\out"#), "verbatim or device")
+        assert snap_test_err_has(try snap_reject_win_parent("--out", r#"\\?\C:\out"#), "verbatim or device")
+        assert snap_test_err_has(try snap_reject_win_parent("--out", r#"\\\out"#), "ambiguous leading")
+        assert (try snap_reject_win_parent("--out", r#"C:\out"#)) is .Ok(_)
+        assert (try snap_reject_win_parent("--out", r#"\\srv\share\out"#)) is .Ok(_)
+        assert (try snap_reject_out_inside_pkg_in(win, "/r", "/other/stage")) is .Ok(_)
+
+        // Symlinked source file inside a package is refused.
+        std.sys.Fs.symlink("/r/pkg/zeta/lib.blood", "/r/pkg/alpha/link.blood")?
+        assert (try snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)) is .Err(_)
+        std.sys.Fs.remove("/r/pkg/alpha/link.blood")?
+
+        // Symlinked output directory is refused in both real and --dry-run builds.
+        std.sys.Fs.make_dir_all("/real")?
+        std.sys.Fs.symlink("/real", "/linkout")?
+        assert (try snap_build("/r", "/linkout", "2026.12.27.1", .None, SNAP_TEST_HASH, .DryRun)) is .Err(_)
+        assert (try snap_build("/r", "/linkout", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)) is .Err(_)
+
+        // Outgoing max_bytes is enforced before writing (including dry-run), and lock contention fails closed.
+        assert (try snap_write_immutable(std.path.host_flavor(), "/real", "/real/big", b"12345", 4u64, .DryRun, "test")) is .Err(_)
+        assert (try snap_write_immutable(std.path.host_flavor(), "/real", "/real/big", b"12345", 4u64, .Write, "test")) is .Err(_)
+        assert !std.sys.Fs.exists("/real/big")?
+        let held: std.sys.Fs.Lock = std.sys.Fs.lock_path("/real/v1")?
+        assert (try snap_write_immutable(std.path.host_flavor(), "/real", "/real/ok", b"12", 4u64, .Write, "test")) is .Err(_)
+        std.sys.Fs.Lock.release(move held)
+        assert !(snap_write_immutable(std.path.host_flavor(), "/real", "/real/ok", b"12", 4u64, .Write, "test")?)
+
+        // Corrupt blob fails verify and promote, and cannot be silently overwritten on rebuild.
+        let _ = snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)?
+        let m_bytes: Vec<u8> = std.sys.Fs.read("/out/v1/snapshots/2026.12.27.1.json")?
+        let m: SnapManifest = snap_parse_manifest(m_bytes.view_of(), "2026.12.27.1")?
+        let .Some(hex) = snap_parse_sha256(snap_manifest_entries(m.packages)?[0u64].1) else { assert false; return }
+        snap_test_write(snap_blob_path_in(std.path.host_flavor(), "/out", hex), "corrupted")?
+        assert (try snap_verify("/out", "2026.12.27.1")) is .Err(_)
+        assert (try snap_promote("/out", "2026.12.27.1", SnapChannel.Stable, .Write)) is .Err(_)
+        assert !std.sys.Fs.exists("/out/v1/channels/stable.json")?
+        assert (try snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write)) is .Err(_)
+
+        // CLI flag parsing and per-action usage checks.
+        let parsed: Cmd = parse_bdev_args([
+            "pkg-snapshot", "build", "--out", "/out3", "--id", "2026.12.27.1",
+            "--root", "/r", "--compiler-hash", SNAP_TEST_HASH, "--dry-run", "--json",
+        ])?
+        assert parsed is Cmd.PkgSnapshot { .. }
+        assert run_pkg_snapshot("build", "/out3", "2026.12.27.1", .Some("/r"), .None, .None, .None, .Write, .Human) == 2u8
+        assert run_pkg_snapshot("build", "/out3", "2026.12.27.1", .Some("/r"), .None, .Some(SNAP_TEST_HASH), .Some("nightly"), .Write, .Human) == 2u8
+        assert run_pkg_snapshot("verify", "/out3", "2026.12.27.1", .None, .None, .Some(SNAP_TEST_HASH), .None, .Write, .Human) == 2u8
+        assert run_pkg_snapshot("verify", "/out3", "2026.12.27.1", .None, .None, .None, .None, .DryRun, .Human) == 2u8
+        assert run_pkg_snapshot("promote", "/out3", "2026.12.27.1", .None, .None, .None, .Some("rc"), .Write, .Human) == 2u8
+        assert run_pkg_snapshot("promote", "/out3", "2026.12.27.1", .None, .None, .None, .None, .Write, .Human) == 2u8
+        assert run_pkg_snapshot("bogus", "/out3", "2026.12.27.1", .None, .None, .None, .None, .Write, .Human) == 2u8
+        assert run_pkg_snapshot("build", "/out3", "2026.12.27.1", .Some("/r"), .None, .Some(SNAP_TEST_HASH), .None, .Write, .Json) == 0u8
+        assert run_pkg_snapshot("verify", "/out3", "2026.12.27.1", .None, .None, .None, .None, .Write, .Json) == 0u8
+        assert run_pkg_snapshot("promote", "/out3", "2026.12.27.1", .None, .None, .None, .Some("nightly"), .Write, .Json) == 0u8
+    }
+}
+
+priv layer SnapLinkOnCreateFs(target_path: str, link_to: str): std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if path == target_path {
+            std.sys.Fs.symlink(link_to, path)?
+            return
+        }
+        std.sys.Fs.make_dir_all(path)?
+    }
+    ..
+}
+
+test "pkg-snapshot trims trailing dir spellings, re-checks created dirs, and rejects linked pkg entries" {
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    assert snap_trim_dir_in(posix, "/") == "/"
+    assert snap_trim_dir_in(posix, "/.") == "/"
+    assert snap_trim_dir_in(posix, ".") == "."
+    assert snap_trim_dir_in(posix, "./") == "."
+    assert snap_trim_dir_in(posix, "/a/") == "/a"
+    assert snap_trim_dir_in(posix, "/a/.") == "/a"
+    assert snap_trim_dir_in(posix, "/a/./.") == "/a"
+    assert snap_trim_dir_in(posix, "/a/..") == "/a/.."
+    assert snap_trim_dir_in(posix, "/a/b.") == "/a/b."
+    assert snap_trim_dir_in(posix, "./.") == "."
+    assert snap_trim_dir_in(win, r#"C:\."#) == r#"C:\"#
+    assert snap_trim_dir_in(win, r#"C:\a\."#) == r#"C:\a"#
+    assert snap_trim_dir_in(win, r#"C:\a\.."#) == r#"C:\a\.."#
+    assert snap_trim_dir_in(win, "//") == "//"
+    assert snap_trim_dir_in(win, "///") == "///"
+    assert snap_trim_dir_in(win, r#"\\."#) == r#"\\."#
+    assert snap_test_err_has(try snap_norm_out_dir_in(win, "//"), "incomplete Windows path prefix")
+    assert snap_test_err_has(try snap_norm_out_dir_in(win, "///"), "ambiguous leading")
+    assert (try snap_norm_out_dir_in(win, r#"\\."#)) is .Err(_)
+    assert snap_norm_out_dir_in(win, r#"C:\a\."#)? == r#"C:\a"#
+    let many_dots: str = std.text.with_capacity(1u64 + 2u64 * 4000u64)
+    many_dots.push("a")
+    for _ in 0u64..4000u64 { many_dots.push("/.") }
+    assert snap_trim_dir_in(posix, many_dots) == "a"
+
+    // Missing or non-string `packages` entries are rejected.
+    let no_pkgs: str = "{\n  \"schema_version\": 1,\n  \"id\": \"2026.12.27.1\",\n  \"compiler\": {\n    \"version\": \"0.0.25\",\n    \"hash\": \"${SNAP_TEST_HASH}\"\n  }\n}\n"
+    let bad_val: str = "{\n  \"schema_version\": 1,\n  \"id\": \"2026.12.27.1\",\n  \"compiler\": {\n    \"version\": \"0.0.25\",\n    \"hash\": \"${SNAP_TEST_HASH}\"\n  },\n  \"packages\": {\n    \"a\": 1\n  }\n}\n"
+    assert (try snap_parse_manifest(no_pkgs, "2026.12.27.1")) is .Err(_)
+    assert (try snap_parse_manifest(bad_val, "2026.12.27.1")) is .Err(_)
+
+    provide { std.sys.MemFs, SkillStdio } {
+        snap_test_seed_repo("/r")?
+        std.sys.Fs.make_dir_all("/real")?
+        // Post-creation re-check rejects a link created in place of the requested directory.
+        let swapped: Result<(), SnapError> = provide { SnapLinkOnCreateFs("/created", "/real") } {
+            try snap_check_dir(std.path.host_flavor(), "/created/.", SnapDirMode.Create)
+        }
+        assert snap_test_err_has(swapped, "symlink not allowed")
+        assert !std.sys.Fs.exists("/real/v1")?
+
+        // Linked top-level package directory and a `package.blood` directory are both rejected.
+        std.sys.Fs.symlink("/r/pkg/alpha", "/r/pkg/linked")?
+        assert snap_test_err_has(try snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write), "symlink not allowed")
+        std.sys.Fs.remove("/r/pkg/linked")?
+        std.sys.Fs.make_dir_all("/r/pkg/badman/package.blood")?
+        assert snap_test_err_has(try snap_build("/r", "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .Write), "not a regular file")
+        assert !std.sys.Fs.exists("/out")?
+    }
+
+    // Verify trailing `/` and `/.` against real POSIX `lstat` via `SystemFs`.
+    if !(std.os.target() is .Windows | .Wasm) {
+        provide { std.sys.SystemFs, std.sys.SystemEnv, SkillStdio } {
+            let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bdev-snap")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let base: str = std.r#test.TempDir.path(dir)
+            let repo: str = "${base}/r"
+            let real_out: str = "${base}/real"
+            let link_out: str = "${base}/linkout"
+            snap_test_seed_repo(repo)?
+            std.sys.Fs.make_dir_all(real_out)?
+            std.sys.Fs.symlink(real_out, link_out)?
+            for spelling in ["${link_out}/", "${link_out}/.", "${link_out}/./"] {
+                assert snap_test_err_has(try snap_build(repo, spelling, "2026.12.27.1", .None, SNAP_TEST_HASH, .DryRun), "symlink not allowed")
+                assert snap_test_err_has(try snap_build(repo, spelling, "2026.12.27.1", .None, SNAP_TEST_HASH, .Write), "symlink not allowed")
+                assert snap_test_err_has(try snap_verify(spelling, "2026.12.27.1"), "symlink not allowed")
+                assert snap_test_err_has(try snap_promote(spelling, "2026.12.27.1", SnapChannel.Nightly, .Write), "symlink not allowed")
+            }
+            assert !std.sys.Fs.exists("${real_out}/v1")?
+        }
+    }
+}
+
+priv layer SnapForbidFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.stat(path)?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.stat_os(path)?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.read(path)?
+    }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        assert false
+        std.sys.Fs.read_text(path)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.exists(path)?
+    }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.exists_os(path)?
+    }
+    fn list_lossless(path: str) -> std.os.DirListing fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.list_lossless(path)?
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.resolve(path)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        assert false
+        std.sys.Fs.make_dir_all(path)?
+    }
+    ..
+}
+
+priv fn snap_assert_no_double_lead_sep(path: str) -> str {
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    let doubled: bool = path.len() >= 2u64
+        && std.path.is_sep_in(win, path.byte(0u64))
+        && std.path.is_sep_in(win, path.byte(1u64))
+    assert !doubled
+    path.replace(r#"\"#, "/")
+}
+
+priv layer SnapNoDoubleSepFs: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat(snap_assert_no_double_lead_sep(path))?
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let mapped: str = snap_assert_no_double_lead_sep(path.display_safe())
+        std.sys.Fs.stat_os(std.path.OsPath.from_str(mapped))?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open(snap_assert_no_double_lead_sep(path), how)?
+    }
+    fn list_lossless(path: str) -> std.os.DirListing fails { std.sys.IoError } {
+        std.sys.Fs.list_lossless(snap_assert_no_double_lead_sep(path))?
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        std.sys.Fs.resolve(snap_assert_no_double_lead_sep(path))?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(snap_assert_no_double_lead_sep(path))?
+    }
+    ..
+}
+
+test "pkg-snapshot joins host paths by flavor and rejects bad Windows paths before I/O" {
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let win: std.path.PathFlavor = std.path.PathFlavor.Windows
+    assert join_rel_in(posix, "/", "v1") == "/v1"
+    assert join_rel_in(posix, "/out", "") == "/out"
+    assert snap_manifest_path_in(posix, "/", "2026.12.27.1") == "/v1/snapshots/2026.12.27.1.json"
+    assert snap_channel_path_in(posix, "/out", SnapChannel.Nightly) == "/out/v1/channels/nightly.json"
+    assert join_rel_in(win, "/", "v1") == "/v1"
+    assert join_rel_in(win, "/", "v1/pkgs") == r#"/v1\pkgs"#
+    assert join_rel_in(win, r#"\"#, "v1") == r#"\v1"#
+    assert join_rel_in(win, r#"C:\"#, "v1/pkgs/sha256") == r#"C:\v1\pkgs\sha256"#
+    assert snap_blob_path_in(win, r#"C:\out"#, "ab") == r#"C:\out\v1\pkgs\sha256\ab.tar.gz"#
+    assert snap_manifest_path_in(win, r#"C:\"#, "2026.12.27.1") == r#"C:\v1\snapshots\2026.12.27.1.json"#
+    assert snap_channel_path_in(win, r#"\\srv\share"#, SnapChannel.Stable) == r#"\\srv\share\v1\channels\stable.json"#
+
+    provide { std.sys.MemFs, SnapForbidFs } {
+        for (bad, want) in [
+            ("C:rel", "drive-relative"),
+            ("C:", "drive-relative"),
+            (r#"\\srv"#, "incomplete Windows path prefix"),
+            (r#"\\?\C:\out"#, "verbatim or device"),
+            (r#"\\.\C:\out"#, "verbatim or device"),
+            (r#"\\\out"#, "ambiguous leading"),
+            (r#"C:\a\..\b"#, "must not contain '..'"),
+        ] {
+            assert snap_test_err_has(try snap_build_in(win, bad, r#"C:\out"#, "2026.12.27.1", .None, SNAP_TEST_HASH, .Write), want)
+            assert snap_test_err_has(try snap_build_in(win, r#"C:\r"#, bad, "2026.12.27.1", .None, SNAP_TEST_HASH, .Write), want)
+            assert snap_test_err_has(try snap_verify_in(win, bad, "2026.12.27.1"), want)
+            assert snap_test_err_has(try snap_promote_in(win, bad, "2026.12.27.1", SnapChannel.Nightly, .Write), want)
+        }
+    }
+
+    // Rooted Windows builds (`/` and `\`) must never construct `//...` or `\/...` when reading
+    // the compiler version, walking `pkg/`, or checking output layout dirs.
+    provide { std.sys.MemFs } {
+        snap_test_seed_repo("")?
+        for root in ["/", r#"\"#] {
+            let rep: SnapBuildReport = provide { SnapNoDoubleSepFs } {
+                snap_build_in(win, root, "/out", "2026.12.27.1", .None, SNAP_TEST_HASH, .DryRun)?
+            }
+            assert rep.packages > 0u64
+        }
+    }
+}
+
+test "pkg-snapshot enforces file count, remaining payload read cap, and serialized tar budget" {
+    let posix: std.path.PathFlavor = std.path.PathFlavor.Posix
+    let empty_dirs: std.BTreeSet<str> = std.BTreeSet.new()
+    let scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+    let pkg: SnapPkgDir = SnapPkgDir { name: "p", rel_dir: "pkg/p" }
+
+    provide { std.sys.MemFs } {
+        for d in ["/r/pkg/p", "/r2/pkg/p", "/r3/pkg/p", "/r4/pkg/p"] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        // 1. File-count cap and empty-file header + 1024-byte trailer budget.
+        snap_test_write("/r/pkg/p/a", "")?
+        let one_empty_ok = SnapPackLimits { max_files: 1u64, max_file_bytes: 64u64, max_pkg_bytes: 0u64, max_tar_bytes: 1536u64 }
+        assert (try snap_pack_package(posix, "/r", pkg, empty_dirs, one_empty_ok, mut scratch)) is .Ok(_)
+        // Trailer (1024) + one 512-byte header = 1536; 1535 must fail.
+        let trailer_tight = SnapPackLimits { max_files: 1u64, max_file_bytes: 64u64, max_pkg_bytes: 0u64, max_tar_bytes: 1535u64 }
+        assert snap_test_err_has(try snap_pack_package(posix, "/r", pkg, empty_dirs, trailer_tight, mut scratch), "serialized tar exceeds 1535")
+        let sub_trailer = SnapPackLimits { max_files: 1u64, max_file_bytes: 64u64, max_pkg_bytes: 0u64, max_tar_bytes: 1023u64 }
+        assert snap_test_err_has(try snap_pack_package(posix, "/r", pkg, empty_dirs, sub_trailer, mut scratch), "serialized tar exceeds 1023")
+
+        snap_test_write("/r/pkg/p/b", "")?
+        snap_test_write("/r/pkg/p/c", "")?
+        let two_files = SnapPackLimits { max_files: 2u64, max_file_bytes: 64u64, max_pkg_bytes: 64u64, max_tar_bytes: 8192u64 }
+        assert snap_test_err_has(try snap_pack_package(posix, "/r", pkg, empty_dirs, two_files, mut scratch), "file count exceeds 2")
+        // Three empty files need 3*512 + 1024 = 2560 bytes even though payload total is 0.
+        let three_tight = SnapPackLimits { max_files: 3u64, max_file_bytes: 64u64, max_pkg_bytes: 0u64, max_tar_bytes: 2048u64 }
+        assert snap_test_err_has(try snap_pack_package(posix, "/r", pkg, empty_dirs, three_tight, mut scratch), "serialized tar exceeds 2048")
+        let three_ok = SnapPackLimits { max_files: 3u64, max_file_bytes: 64u64, max_pkg_bytes: 0u64, max_tar_bytes: 2560u64 }
+        assert (try snap_pack_package(posix, "/r", pkg, empty_dirs, three_ok, mut scratch)) is .Ok(_)
+
+        // 2. 512-byte payload padding: 1-byte file needs 512 header + 512 padded + 1024 trailer = 2048.
+        snap_test_write("/r2/pkg/p/a", "x")?
+        let pad_tight = SnapPackLimits { max_files: 4u64, max_file_bytes: 64u64, max_pkg_bytes: 64u64, max_tar_bytes: 2047u64 }
+        assert snap_test_err_has(try snap_pack_package(posix, "/r2", pkg, empty_dirs, pad_tight, mut scratch), "serialized tar exceeds 2047")
+        let pad_ok = SnapPackLimits { max_files: 4u64, max_file_bytes: 64u64, max_pkg_bytes: 64u64, max_tar_bytes: 2048u64 }
+        assert (try snap_pack_package(posix, "/r2", pkg, empty_dirs, pad_ok, mut scratch)) is .Ok(_)
+
+        // 3. Long path (>100 bytes) emits PAX extended-header blocks beyond the 512-byte USTAR header.
+        let long_name: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.blood"
+        snap_test_write("/r3/pkg/p/${long_name}", "")?
+        let pax_tight = SnapPackLimits { max_files: 4u64, max_file_bytes: 64u64, max_pkg_bytes: 64u64, max_tar_bytes: 1536u64 }
+        assert snap_test_err_has(try snap_pack_package(posix, "/r3", pkg, empty_dirs, pax_tight, mut scratch), "serialized tar exceeds 1536")
+        let pax_ok = SnapPackLimits { max_files: 4u64, max_file_bytes: 64u64, max_pkg_bytes: 64u64, max_tar_bytes: 4096u64 }
+        assert (try snap_pack_package(posix, "/r3", pkg, empty_dirs, pax_ok, mut scratch)) is .Ok(_)
+
+        // 4. Nearly exhausted payload allowance caps the second file's bounded read below max_file_bytes.
+        snap_test_write("/r4/pkg/p/a", "123456")?
+        snap_test_write("/r4/pkg/p/b", "123456")?
+        let pay_tight = SnapPackLimits { max_files: 4u64, max_file_bytes: 10u64, max_pkg_bytes: 10u64, max_tar_bytes: 8192u64 }
+        assert snap_test_err_has(try snap_pack_package(posix, "/r4", pkg, empty_dirs, pay_tight, mut scratch), "/r4/pkg/p/b")
+        let pay_ok = SnapPackLimits { max_files: 4u64, max_file_bytes: 10u64, max_pkg_bytes: 12u64, max_tar_bytes: 8192u64 }
+        assert (try snap_pack_package(posix, "/r4", pkg, empty_dirs, pay_ok, mut scratch)) is .Ok(_)
+    }
+}
+
+test "pkg-snapshot ignores BrokenPipe on stdout and exits 1 on other stdout errors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        snap_test_seed_repo("/r")?
+        let enospc: std.sys.IoKind = std.sys.IoKind.Other { code: std.os.ENOSPC }
+        for fmt in [OutputFormat.Human, OutputFormat.Json] {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert provide { RelFailStdout(std.sys.IoKind.BrokenPipe) } {
+                run_pkg_snapshot("build", "/out", "2026.12.27.1", .Some("/r"), .None, .Some(SNAP_TEST_HASH), .None, .DryRun, fmt)
+            } == 0u8
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+
+            std.sys.Stdio.Capture.clear_stderr()
+            assert provide { RelFailStdout(enospc) } {
+                run_pkg_snapshot("build", "/out", "2026.12.27.1", .Some("/r"), .None, .Some(SNAP_TEST_HASH), .None, .DryRun, fmt)
+            } == 1u8
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("pkg-snapshot: stdout:")
+        }
+    }
+}

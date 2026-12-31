@@ -1,0 +1,540 @@
+/// Pure-Blood launcher for `bench/scheduler-eval` (`blood-dev bench-scheduler-eval`).
+/// Builds `se-runner` outside the repository when missing or stale, then runs it directly or
+/// inside a transient Linux cgroup v2 scope via `systemd-run`.
+namespace bdev
+
+priv layer SchedulerEvalRunner = {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Signals,
+}
+
+priv const SCHEDULER_EVAL_MAX_SOURCE_BYTES: u64 = 16_777_216
+priv const SCHEDULER_EVAL_MAX_STAMP_BYTES: u64 = 1_048_576
+priv const SCHEDULER_EVAL_MAX_CONTROLLERS_BYTES: u64 = 4_096
+priv const SCHEDULER_EVAL_HASH_CHUNK_BYTES: u64 = 65_536
+priv const SCHEDULER_EVAL_RESERVED_FLAGS: [str; 6] = [
+    "--bin-dir", "--suite-dir", "--blood", "--blood-wrap", "--blood-wrap-arg", "--skip-build",
+]
+
+@derive(Copy, std.Eq, std.Show)
+priv enum SchedulerEvalInvokeMode { Direct, BuildOnly, CgroupRun }
+
+@derive(cli.Command)
+@cli.Command(name: "blood-dev bench-scheduler-eval",
+    about: "Build and run the bench/scheduler-eval suite outside the repository")
+priv struct SchedulerEvalRawCli {
+    @cli.Command(last_wins: true, value_name: "DIR", help: "Repository root (default: from cwd)")
+    priv repo: Option<std.path.OsPath>,
+    @cli.Command(help: "Build outside, then run inside a Linux cgroup v2 systemd scope")
+    priv cgroup: bool,
+    @cli.Command(long: "bin-dir", last_wins: true, value_name: "DIR",
+        help: "Build directory outside the repository (default: <tmp>/scheduler-eval-bin)")
+    priv bin_dir: Option<std.path.OsPath>,
+    @cli.Command(last_wins: true, value_name: "PATH", help: "Blood compiler binary (default: BLOOD env or blood)")
+    priv blood: Option<std.path.OsPath>,
+    @cli.Command(long: "blood-wrap", last_wins: true, value_name: "CMD",
+        help: "Wrapper command prefix for blood invocations (default: BLOOD_WRAP env)")
+    priv blood_wrap: Option<std.path.OsPath>,
+    @cli.Command(long: "skip-build", help: "Reuse an existing up-to-date runner and binaries")
+    priv skip_build: bool,
+    @cli.Command(positional: true, value_name: "ARGS", help: "Arguments forwarded to se-runner after --")
+    priv args: Vec<cli.RawOperand>,
+}
+
+priv struct SchedulerEvalEnvInputs {
+    priv cpu_quota: Option<std.bytes.Bytes>, priv tasks_max: Option<std.bytes.Bytes>,
+    priv allowed_cpus: Option<std.bytes.Bytes>, priv blood: Option<std.bytes.Bytes>,
+    priv blood_wrap: Option<std.bytes.Bytes>, priv blood_db: Option<std.bytes.Bytes>,
+    priv blood_std_store: Option<std.bytes.Bytes>,
+}
+
+@derive(std.Eq, std.Show)
+priv struct SchedulerEvalConfig {
+    priv repo_arg: Option<str>, priv cgroup: bool, priv bin_dir_arg: Option<str>,
+    priv blood: Option<str>, priv blood_flag_set: bool,
+    priv blood_wrap_words: Vec<str>,
+    priv skip_build: bool, priv blood_db: Option<str>, priv blood_std_store: Option<str>,
+    priv cpu_quota: str, priv tasks_max: str, priv allowed_cpus: Option<str>,
+    priv trailing: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+priv enum SchedulerEvalParsedCli { Help { text: str }, Run { config: SchedulerEvalConfig } }
+
+priv struct SchedulerEvalSource { priv name: str, priv data: std.bytes.Bytes }
+
+priv struct SchedulerEvalPaths {
+    priv call_dir: str, priv suite_dir: str, priv bin_dir: str,
+    priv blood_abs: str, priv wrap_argv: Vec<str>, priv std_store: Option<str>,
+}
+
+priv fn scheduler_eval_is_reserved_arg(arg: str) -> bool {
+    for i in 0..SCHEDULER_EVAL_RESERVED_FLAGS.len() {
+        let flag: str = SCHEDULER_EVAL_RESERVED_FLAGS[i]
+        if arg == flag || arg.starts_with("$flag=") { return true }
+    }
+    false
+}
+
+/// Parses raw OS-byte CLI arguments and environment inputs before any side effects.
+priv fn scheduler_eval_parse_args_bytes(
+    args: [std.bytes.Bytes], env: SchedulerEvalEnvInputs,
+) -> SchedulerEvalParsedCli fails { BenchDie } {
+    let raw: SchedulerEvalRawCli = try {
+        cli.parse_versioned_bytes<SchedulerEvalRawCli>("blood-dev bench-scheduler-eval", "", args)?
+    } catch {
+        u => match u.kind {
+            .Help { .. } | .Version | .Completion { .. } => return .Help { text: u.message },
+            .Error { err } => fail bench_usage_to_die(err),
+        },
+    }
+    let repo_arg: Option<str> = bench_opt_utf8_path(raw.repo, "--repo")?
+    let bin_dir_arg: Option<str> = bench_opt_utf8_path(raw.bin_dir, "--bin-dir")?
+    let blood_flag: Option<str> = bench_opt_utf8_path(raw.blood, "--blood")?
+    let blood_flag_set: bool = blood_flag.is_some()
+    let blood: Option<str> = if blood_flag_set { blood_flag } else { iu_opt_env_path(env.blood, "BLOOD")? }
+    let wrap_flag: Option<str> = bench_opt_utf8_path(raw.blood_wrap, "--blood-wrap")?
+    let wrap_raw: Option<str> = if wrap_flag.is_some() { wrap_flag }
+        else { iu_opt_env_path(env.blood_wrap, "BLOOD_WRAP")? }
+    let blood_wrap_words: Vec<str> = match wrap_raw {
+        .None => [],
+        .Some(w) => {
+            let words: Vec<str> = match split_command_line_mode(w, .Backslash) {
+                .Ok(ws) => ws,
+                .Err(msg) => fail bench_die("BLOOD_WRAP: $msg"),
+            }
+            if words[0u64].is_empty() { fail bench_die("BLOOD_WRAP must not be empty") }
+            words
+        },
+    }
+    let blood_db: Option<str> = iu_opt_env_path(env.blood_db, "BLOOD_DB")?
+    let blood_std_store: Option<str> = iu_opt_env_path(env.blood_std_store, "BLOOD_STD_STORE")?
+    let (cpu_quota, tasks_max, allowed_cpus): (str, str, Option<str>) = if raw.cgroup {
+        (
+            iu_opt_env_path(env.cpu_quota, "CPU_QUOTA")? ?? "200%",
+            iu_opt_env_path(env.tasks_max, "TASKS_MAX")? ?? "128",
+            iu_opt_env_path(env.allowed_cpus, "ALLOWED_CPUS")?,
+        )
+    } else { ("200%", "128", .None) }
+    let trailing: Vec<str> = Vec.with_capacity(raw.args.len())
+    for op in raw.args {
+        if !op.after_double_dash {
+            fail bench_die("unexpected argument before -- (pass runner arguments after --)")
+        }
+        if op.path.has_nul() { fail bench_die("forwarded argument must not contain NUL bytes") }
+        let word: str = try { op.path.to_str()? }
+            catch { std.Malformed { .. } => fail bench_die("forwarded argument must be valid UTF-8") }
+        if scheduler_eval_is_reserved_arg(word) {
+            fail bench_die("pass ${std.text.escape_term_hazards(word)} before --, not after --")
+        }
+        trailing.push(word)
+    }
+    .Run { config: SchedulerEvalConfig {
+        repo_arg, cgroup: raw.cgroup, bin_dir_arg, blood, blood_flag_set, blood_wrap_words,
+        skip_build: raw.skip_build, blood_db, blood_std_store,
+        cpu_quota, tasks_max, allowed_cpus, trailing,
+    } }
+}
+
+priv fn scheduler_eval_check_bin_dir_stat(path: str, st: std.sys.Stat)
+    needs { std.sys.Fs, std.sys.Process } fails { BenchDie } {
+    if st.kind is .Symlink { fail bench_die("--bin-dir must not be a symbolic link") }
+    if !(st.kind is .Dir) { fail bench_die("--bin-dir must be a directory") }
+    let shown: str = std.text.escape_term_hazards(path)
+    if verify_dir_owner_mode(shown, path, st, "--bin-dir", .NoGroupOtherWrite) is .Err(msg) {
+        fail bench_die(msg)
+    }
+}
+
+priv fn scheduler_eval_resolve_bin_dir(call_dir: str, repo: str, raw: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { BenchDie } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let anchored: str = if std.path.is_abs(raw) { raw.clone() } else { std.path.join(call_dir, raw) }
+    let trimmed: str = std.path.trim_dir_in(flavor, anchored)
+    match try std.sys.Fs.lstat(trimmed) {
+        .Ok(st) => scheduler_eval_check_bin_dir_stat(trimmed, st)?,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => (),
+        .Err(std.sys.IoError { kind: .NotDir, .. }) => fail bench_die("--bin-dir parent is not a directory"),
+        .Err(_) => fail bench_die("cannot inspect --bin-dir"),
+    }
+    let resolved: str = std.path.trim_dir_in(flavor, iu_resolve_or_die(trimmed, "cannot resolve --bin-dir")?)
+    if bootstrap_path_same_or_under(repo, resolved, flavor) {
+        fail bench_die("--bin-dir must be outside the repository")
+    }
+    if bootstrap_path_same_or_under(resolved, repo, flavor) {
+        fail bench_die("--bin-dir must not contain the repository")
+    }
+    resolved
+}
+
+priv fn scheduler_eval_ensure_dir_0700(path: str) needs { std.sys.Fs, std.sys.Process } fails { BenchDie } {
+    let trimmed: str = std.path.trim_dir_in(std.path.host_flavor(), path)
+    try { tls_bogo_mkdir_p_private(trimmed)? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot create --bin-dir") }
+    let st: std.sys.Stat = try { std.sys.Fs.lstat(trimmed)? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot inspect --bin-dir") }
+    scheduler_eval_check_bin_dir_stat(trimmed, st)?
+}
+
+priv fn scheduler_eval_resolve_tool(call_dir: str, raw: str, label: str, code: u8) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { BenchDie } {
+    let cand: str = if raw.contains("/") || raw.contains("\\") { std.path.join(call_dir, raw) } else { raw.clone() }
+    let .Some(found) = std.sys.which(cand, .BinaryOnly) else {
+        fail bench_die_code(code, "$label is not installed or not executable")
+    }
+    std.path.join(call_dir, found)
+}
+
+priv fn scheduler_eval_push_frame(mut out: str, tag: str, val: str) {
+    out.push("$tag:${val.len()}:$val\n")
+}
+
+priv fn scheduler_eval_hash_file(path: str, label: str) -> str
+    needs { std.sys.Fs } fails { BenchDie } {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SCHEDULER_EVAL_HASH_CHUNK_BYTES)
+    try { hash_file_hex(path, .Sha256, .None, mut chunk)? }
+        catch { _ => fail bench_die("cannot hash $label") }
+}
+
+priv fn scheduler_eval_frame_std_store(mut framed: str, store_path: str, label: str)
+    needs { std.sys.Fs } fails { BenchDie } {
+    if bench_is_file(store_path) {
+        let real: str = iu_resolve_or_die(store_path, "cannot resolve $label")?
+        scheduler_eval_push_frame(mut framed, "std_store_sha256", scheduler_eval_hash_file(real, label)?)
+    } else if bench_is_dir(store_path) {
+        let sysroot: str = std.path.join(store_path, "sysroot.k2")
+        if bench_is_file(sysroot) {
+            let real: str = iu_resolve_or_die(sysroot, "cannot resolve $label/sysroot.k2")?
+            scheduler_eval_push_frame(
+                mut framed, "std_store_sysroot_sha256", scheduler_eval_hash_file(real, "$label/sysroot.k2")?,
+            )
+        }
+    }
+}
+
+/// Reads non-test `runner/*.blood` files sorted in byte order and computes a framed SHA-256
+/// build-input digest covering the compiler, standard-library store, wrapper, env, and sources.
+priv fn scheduler_eval_load_sources_and_key(
+    suite_dir: str, blood_abs: str, std_store: Option<str>, wrap_argv: [str],
+) -> (Vec<SchedulerEvalSource>, str) needs { std.sys.Fs, std.sys.Env } fails { BenchDie } {
+    let runner_dir: str = std.path.join(suite_dir, "runner")
+    let listing: std.os.DirListing = try { std.sys.Fs.list_lossless(runner_dir)? }
+        catch { std.sys.IoError { kind, .. } => fail bench_die("cannot list runner sources ($kind)") }
+    if !listing.invalid.is_empty() { fail bench_die("runner directory contains a non-UTF-8 entry") }
+    let names: Vec<str> = []
+    for e in listing.entries {
+        if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    if names.is_empty() { fail bench_die("no runner sources found in bench/scheduler-eval/runner") }
+    let blood_real: str = iu_resolve_or_die(blood_abs, "cannot resolve blood compiler")?
+    let blood_sha: str = scheduler_eval_hash_file(blood_real, "blood compiler")?
+    let framed: str = ""
+    scheduler_eval_push_frame(mut framed, "blood_sha256", blood_sha)
+    scheduler_eval_push_frame(mut framed, "blood_cpu", "native")
+    scheduler_eval_push_frame(mut framed, "flags", "--release")
+    match std_store {
+        .None => {
+            scheduler_eval_push_frame(mut framed, "std_store_mode", "unset")
+            if (try std.path.parent_in(std.path.host_flavor(), blood_real)) is .Ok(parent) {
+                let sibling: str = std.path.join(parent, "std-store")
+                scheduler_eval_frame_std_store(mut framed, sibling, "default std-store")?
+            }
+        },
+        .Some(s) => if s == "0" {
+            scheduler_eval_push_frame(mut framed, "std_store_mode", "disabled")
+        } else {
+            scheduler_eval_push_frame(mut framed, "std_store_mode", "path")
+            scheduler_eval_push_frame(mut framed, "std_store_path", s)
+            scheduler_eval_frame_std_store(mut framed, s, "BLOOD_STD_STORE")?
+        },
+    }
+    if wrap_argv.is_empty() {
+        scheduler_eval_push_frame(mut framed, "wrap_mode", "unset")
+    } else {
+        let wrap_real: str = iu_resolve_or_die(wrap_argv[0u64], "cannot resolve BLOOD_WRAP")?
+        let wrap_sha: str = scheduler_eval_hash_file(wrap_real, "BLOOD_WRAP")?
+        scheduler_eval_push_frame(mut framed, "wrap_mode", "set")
+        scheduler_eval_push_frame(mut framed, "wrap_path", wrap_real)
+        scheduler_eval_push_frame(mut framed, "wrap_sha256", wrap_sha)
+        scheduler_eval_push_frame(mut framed, "wrap_argc", "${wrap_argv.len()}")
+        for i in 0u64..wrap_argv.len() {
+            scheduler_eval_push_frame(mut framed, "wrap_arg", wrap_argv[i])
+        }
+    }
+    let env_keys: Vec<str> = []
+    let env_pairs: Vec<(str, str)> = std.sys.Env.vars()
+    for pair in env_pairs {
+        let key: str = pair.0
+        if key.starts_with("BLOOD_") && key != "BLOOD_CPU" && key != "BLOOD_DB"
+            && key != "BLOOD_WRAP" && key != "BLOOD_STD_STORE" && !env_keys.contains(key) {
+            env_keys.push(key.clone())
+        }
+    }
+    env_keys.sort()
+    for key in env_keys {
+        let val: str = std.sys.Env.var(key) ?? ""
+        scheduler_eval_push_frame(mut framed, "env_key", key)
+        scheduler_eval_push_frame(mut framed, "env_val", val)
+    }
+    let sources: Vec<SchedulerEvalSource> = Vec.with_capacity(names.len())
+    for name in names {
+        let data: std.bytes.Bytes = try {
+            std.sys.Fs.read_regular_bounded_nofollow(std.path.join(runner_dir, name), SCHEDULER_EVAL_MAX_SOURCE_BYTES)?
+        } catch {
+            std.sys.IoError { kind, .. } =>
+                fail bench_die("cannot read runner source ${std.text.escape_term_hazards(name)} ($kind)"),
+        }
+        scheduler_eval_push_frame(mut framed, "src_name", name)
+        scheduler_eval_push_frame(mut framed, "src_len", "${data.len()}")
+        scheduler_eval_push_frame(mut framed, "src_sha256", cli_sha256_hex(data.view_of()))
+        sources.push(SchedulerEvalSource { name: name.clone(), data })
+    }
+    (sources, cli_sha256_hex(std.bytes.of_str(framed)))
+}
+
+priv fn scheduler_eval_is_regular_exec(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return false }
+    (st.kind is .File) && (st.mode.to_u64() & 0o111u64) != 0u64
+}
+
+priv fn scheduler_eval_stamp_matches(runner: str, stamp: str, want_inputs: str) -> bool
+    needs { std.sys.Fs } fails { BenchDie } {
+    if !scheduler_eval_is_regular_exec(runner) { return false }
+    let raw: std.bytes.Bytes = match try std.sys.Fs.read_regular_bounded_nofollow(stamp, SCHEDULER_EVAL_MAX_STAMP_BYTES) {
+        .Ok(b) => b,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return false,
+        .Err(std.sys.IoError { kind, .. }) => fail bench_die("cannot read runner stamp ($kind)"),
+    }
+    let .Ok(have) = (try raw.to_str()) else { return false }
+    let lines: Vec<str> = bench_lines(have)
+    if lines.len() != 2u64 { return false }
+    if lines[0u64] != "inputs=$want_inputs" { return false }
+    let bin_line: str = lines[1u64]
+    if !bin_line.starts_with("bin=") { return false }
+    let want_bin: str = bin_line[4u64..bin_line.len()].clone()
+    if want_bin.len() != 64u64 { return false }
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SCHEDULER_EVAL_HASH_CHUNK_BYTES)
+    let .Ok(have_bin) = (try hash_file_hex(runner, .Sha256, .None, mut chunk)) else { return false }
+    have_bin == want_bin
+}
+
+priv fn scheduler_eval_build_env(db: str, std_store: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let keys: Vec<str> = ["LC_ALL", "BLOOD_CPU", "BLOOD_DB"]
+    let vals: Vec<str> = ["C", "native", db.clone()]
+    if std_store is .Some(s) { keys.push("BLOOD_STD_STORE"); vals.push(s.clone()) }
+    env_with_overrides(["CDPATH"], keys.view_of(), vals.view_of())
+}
+
+priv fn scheduler_eval_ensure_runner(
+    paths: SchedulerEvalPaths, config: SchedulerEvalConfig, watch: Option<std.sys.SignalWatcher>,
+) -> str needs { SchedulerEvalRunner } fails { BenchDie } {
+    let (bin_dir, blood_abs): (str, str) = (paths.bin_dir.clone(), paths.blood_abs.clone())
+    let (runner, stamp): (str, str) = (std.path.join(bin_dir, "se-runner"), std.path.join(bin_dir, "se-runner.stamp"))
+    let (sources, want_inputs): (Vec<SchedulerEvalSource>, str) =
+        scheduler_eval_load_sources_and_key(paths.suite_dir, blood_abs, paths.std_store, paths.wrap_argv.view_of())?
+    if scheduler_eval_stamp_matches(runner, stamp, want_inputs)? { return runner }
+    if config.skip_build {
+        fail bench_die_code(3u8, "runner not built or stale at ${std.text.escape_term_hazards(runner)} (--skip-build)")
+    }
+    scheduler_eval_ensure_dir_0700(bin_dir)?
+    let stage_td: std.r#test.TempDir = try { std.r#test.TempDir.new_in(bin_dir, "runner-src")? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot create runner stage directory") }
+    defer std.r#test.TempDir.close_quiet(move stage_td)
+    let stage: str = stage_td.path()
+    for src in sources {
+        try { std.sys.Fs.write_atomic(std.path.join(stage, src.name), src.data.view_of())? }
+            catch { std.sys.IoError { .. } => fail bench_die("cannot stage runner source") }
+    }
+    let (db, tmp_db): (str, Option<std.r#test.TempDir>) = match config.blood_db {
+        .Some(raw_db) => (if std.path.is_abs(raw_db) { raw_db.clone() } else { std.path.join(paths.call_dir, raw_db) }, .None),
+        .None => {
+            let td: std.r#test.TempDir = try { std.r#test.TempDir.new_in(bin_dir, "runner-db")? }
+                catch { std.sys.IoError { .. } => fail bench_die("cannot create temporary runner store") }
+            let p: str = td.path()
+            (p, .Some(move td))
+        },
+    }
+    let staged_runner: str = std.path.join(stage, "se-runner")
+    let argv: Vec<str> = []
+    for w in paths.wrap_argv { argv.push(w.clone()) }
+    for a in [blood_abs.clone(), "build", "--release", "bench.sched_runner.main", "-o", staged_runner.clone()] {
+        argv.push(a.clone())
+    }
+    let ran: std.Result<u64, BenchDie> = try iu_run_watched(
+        argv.view_of(), stage, scheduler_eval_build_env(db, paths.std_store), .Inherit, .Inherit, watch,
+    )
+    if move tmp_db is .Some(td) { std.r#test.TempDir.close_quiet(move td) }
+    match ran {
+        .Err(e) => fail e,
+        .Ok(rc) => if rc != 0u64 { fail bench_die_code(iu_clamp_exit(rc), "") },
+    }
+    if !scheduler_eval_is_regular_exec(staged_runner) {
+        fail bench_die("built runner is missing or not a regular executable file")
+    }
+    let bin_digest: str = scheduler_eval_hash_file(staged_runner, "built runner")?
+    std.sys.Fs.remove(stamp) ?? ()
+    try { std.sys.Fs.rename(staged_runner, runner)? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot publish built runner") }
+    let stamp_text: str = "inputs=$want_inputs\nbin=$bin_digest\n"
+    try { std.sys.Fs.write_atomic(stamp, stamp_text)? }
+        catch { std.sys.IoError { .. } => fail bench_die("cannot write runner stamp") }
+    runner
+}
+
+priv fn scheduler_eval_runner_argv(
+    runner: str, suite_dir: str, bin_dir: str, config: SchedulerEvalConfig,
+    blood_fwd: Option<str>, wrap_argv: [str], mode: SchedulerEvalInvokeMode,
+) -> Vec<str> {
+    let argv: Vec<str> = [runner.clone(), "--suite-dir", suite_dir.clone()]
+    if mode is .BuildOnly { argv.push("--build-only") }
+    if mode is .CgroupRun || config.skip_build { argv.push("--skip-build") }
+    argv.push("--bin-dir"); argv.push(bin_dir.clone())
+    if blood_fwd is .Some(b) { argv.push("--blood"); argv.push(b.clone()) }
+    for w in wrap_argv { argv.push("--blood-wrap-arg"); argv.push(w.clone()) }
+    for a in config.trailing { argv.push(a.clone()) }
+    argv
+}
+
+/// Reads a cgroup v2 `cgroup.controllers` pseudo-file in one bounded `read_at` call.
+priv fn scheduler_eval_read_controllers(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return "" }
+    if !(st.kind is .File) { return "" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SCHEDULER_EVAL_MAX_CONTROLLERS_BYTES)
+    let .Ok(_) = (try std.sys.Fs.read_at(fd, 0u64, SCHEDULER_EVAL_MAX_CONTROLLERS_BYTES, mut buf))
+        else { return "" }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn scheduler_eval_execute_in(
+    call_dir: str, config: SchedulerEvalConfig, cgroup_root: str, watch: Option<std.sys.SignalWatcher>,
+) needs { SchedulerEvalRunner } fails { BenchDie } {
+    let systemd_run: str = if config.cgroup {
+        if !std.os.linux() { fail bench_die("cgroup v2 limits need Linux") }
+        if !bench_is_file(std.path.join(cgroup_root, "cgroup.controllers")) {
+            fail bench_die("the unified cgroup v2 hierarchy is not mounted at /sys/fs/cgroup")
+        }
+        scheduler_eval_resolve_tool(call_dir, "systemd-run", "systemd-run", 2u8)?
+    } else { "" }
+    let repo: str = bench_discover_repo(
+        call_dir, config.repo_arg, "bench/scheduler-eval/runner/package.blood", .Exists,
+    )?
+    let suite_dir: str = std.path.join(repo, "bench/scheduler-eval")
+    let raw_bin: str = config.bin_dir_arg.clone() ?? std.path.join(std.sys.temp_dir(), "scheduler-eval-bin")
+    let bin_dir: str = scheduler_eval_resolve_bin_dir(call_dir, repo, raw_bin)?
+    let blood_abs: str = iu_resolve_blood(call_dir, config.blood)?
+    let wrap_argv: Vec<str> = config.blood_wrap_words.clone()
+    if !wrap_argv.is_empty() {
+        let missing_code: u8 = if config.skip_build { 3u8 } else { 1u8 }
+        wrap_argv[0u64] = scheduler_eval_resolve_tool(call_dir, wrap_argv[0u64], "BLOOD_WRAP", missing_code)?
+    }
+    let std_store: Option<str> = match config.blood_std_store {
+        .None => .None,
+        .Some(s) => if s == "0" { .Some("0") } else {
+            let anchored: str = if std.path.is_abs(s) { s.clone() } else { std.path.join(call_dir, s) }
+            let resolved: str = iu_resolve_or_die(anchored, "cannot resolve BLOOD_STD_STORE")?
+            .Some(std.path.trim_dir_in(std.path.host_flavor(), resolved))
+        },
+    }
+    let paths: SchedulerEvalPaths = SchedulerEvalPaths {
+        call_dir: call_dir.clone(), suite_dir: suite_dir.clone(), bin_dir: bin_dir.clone(),
+        blood_abs: blood_abs.clone(), wrap_argv: wrap_argv.clone(),
+        std_store: std_store.clone(),
+    }
+    let runner: str = scheduler_eval_ensure_runner(paths, config, watch)?
+    let blood_fwd: Option<str> = if config.blood_flag_set { .Some(blood_abs.clone()) } else { .None }
+    let run_env: Vec<str> = match std_store {
+        .Some(s) => env_with_overrides(["CDPATH"], ["LC_ALL", "BLOOD_STD_STORE"], ["C", s.clone()]),
+        .None => iu_child_env(.Bench),
+    }
+    if !config.cgroup {
+        let argv: Vec<str> =
+            scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_argv.view_of(), .Direct)
+        let rc: u64 = iu_run_watched_mode(argv.view_of(), "", run_env, .Inherit, .Inherit, watch, .Graceful)?
+        if rc != 0u64 { fail bench_die_code(iu_clamp_exit(rc), "") }
+        return
+    }
+    // A missing toolchain leaves its rows out (status 3); any other failure stops here.
+    let build_argv: Vec<str> =
+        scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_argv.view_of(), .BuildOnly)
+    let built: u64 = iu_run_watched_mode(build_argv.view_of(), "", run_env, .Inherit, .Inherit, watch, .Graceful)?
+    if built != 0u64 && built != 3u64 { fail bench_die_code(iu_clamp_exit(built), "") }
+    if !bench_is_file(runner) || !bench_is_exec(runner) {
+        fail bench_die("runner missing after --build-only: ${std.text.escape_term_hazards(runner)}")
+    }
+    let controllers: Vec<str> = ["cpu", "pids"]
+    let scope: Vec<str> = [
+        systemd_run, "--scope", "--quiet", "--collect",
+        "-p", "CPUQuota=${config.cpu_quota}", "-p", "TasksMax=${config.tasks_max}",
+    ]
+    if config.allowed_cpus is .Some(cpus) {
+        controllers.push("cpuset"); scope.push("-p"); scope.push("AllowedCPUs=$cpus")
+    }
+    let .Some(uid) = cli_euid() else { fail bench_die("cannot determine effective user id") }
+    if uid != 0u32 {
+        let delegated: str = std.path.join(cgroup_root, "user.slice/user-$uid.slice/user@$uid.service/cgroup.controllers")
+        let available: Vec<str> = std.text.split_whitespace(scheduler_eval_read_controllers(delegated))
+        for controller in controllers {
+            if !available.contains(controller) {
+                fail bench_die("the $controller controller is not delegated to user sessions: run as root, or add it to Delegate= for user@.service")
+            }
+        }
+        scope.push("--user")
+    }
+    let (q, t): (str, str) = (
+        std.text.escape_term_hazards(config.cpu_quota), std.text.escape_term_hazards(config.tasks_max),
+    )
+    let banner: str = match config.allowed_cpus {
+        .Some(cpus) => "blood-dev bench-scheduler-eval: CPUQuota=$q TasksMax=$t AllowedCPUs=${std.text.escape_term_hazards(cpus)}\n",
+        .None => "blood-dev bench-scheduler-eval: CPUQuota=$q TasksMax=$t\nblood-dev bench-scheduler-eval: note: CPUQuota caps aggregate CPU/period only; pass ALLOWED_CPUS=... to cap instantaneous parallelism for equal-width comparisons\n",
+    }
+    let wrote: u8 = write_stdout_or_err(banner, 0u8)
+    if wrote != 0u8 { fail bench_die_code(wrote, "") }
+    scope.push("--")
+    for a in scheduler_eval_runner_argv(runner, suite_dir, bin_dir, config, blood_fwd, wrap_argv.view_of(), .CgroupRun) {
+        scope.push(a.clone())
+    }
+    let rc: u64 = iu_run_watched_mode(scope.view_of(), "", run_env, .Inherit, .Inherit, watch, .Graceful)?
+    if rc != 0u64 { fail bench_die_code(iu_clamp_exit(rc), "") }
+}
+
+priv fn scheduler_eval_run_cli(raw: [std.bytes.Bytes]) -> u8 needs { SchedulerEvalRunner } {
+    let env: SchedulerEvalEnvInputs = SchedulerEvalEnvInputs {
+        cpu_quota: std.sys.Env.var_bytes("CPU_QUOTA"), tasks_max: std.sys.Env.var_bytes("TASKS_MAX"),
+        allowed_cpus: std.sys.Env.var_bytes("ALLOWED_CPUS"), blood: std.sys.Env.var_bytes("BLOOD"),
+        blood_wrap: std.sys.Env.var_bytes("BLOOD_WRAP"), blood_db: std.sys.Env.var_bytes("BLOOD_DB"),
+        blood_std_store: std.sys.Env.var_bytes("BLOOD_STD_STORE"),
+    }
+    let res: std.Result<u8, BenchDie> = try {
+        match scheduler_eval_parse_args_bytes(raw, env)? {
+            .Help { text } => write_stdout_or_err(if text.ends_with("\n") { text } else { "$text\n" }, 0u8),
+            .Run { config } => {
+                let call_dir: str = iu_resolve_or_die(".", "cannot determine working directory")?
+                let watch: Option<std.sys.SignalWatcher> = iu_open_signals()?
+                let inner: std.Result<(), BenchDie> =
+                    try scheduler_eval_execute_in(call_dir, config, "/sys/fs/cgroup", watch)
+                bench_close_signals(move watch)
+                if inner is .Err(e) { fail e }
+                0u8
+            },
+        }
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(BenchDie { code, msg }) => {
+            if !msg.is_empty() { std.sys.Stdio.eprintln("blood-dev bench-scheduler-eval: $msg") }
+            code
+        },
+    }
+}
+
+priv fn scheduler_eval_raw(raw: [std.bytes.Bytes]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { std.sys.Signals.Live } { scheduler_eval_run_cli(raw) }
+}
+
+priv fn scheduler_eval_words(words: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    scheduler_eval_raw(bench_words_to_bytes(words).view_of())
+}

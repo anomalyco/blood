@@ -25,11 +25,11 @@ pub struct ResidentStats {
 /// blocks, decoded objects, and ordinal tables stay warm, and maps reopen lazily on demand).
 pub struct ResidentCache {
     priv store_dir: str
+    priv std_backing_dir: Option<str>
     priv cache_dir: str
     priv index: IndexKind
     priv seal: QueryIndex
     priv cache: Cache
-    priv cap_override: Option<u64> = .None
 }
 
 /// Releases all pack mappings and in-memory scratch/ordinal tables held by a retained cache.
@@ -40,7 +40,7 @@ priv fn resident_cache_close(mut entry: ResidentCache) {
 /// In-process resident state for one worktree store: keeps a clean K2 `Session` (where
 /// `view().fence() == owner()`) plus validated `Cache` entries (at most one per `cache_dir`,
 /// because `IndexKind.BranchGreen` and `IndexKind.Selection` share the `Main`/`Spare` pack
-/// directories on disk) alive across `check` and `inspect` calls without holding any file lock or
+/// directories on disk) alive across `inspect` calls without holding any file lock or
 /// open OS `ReadView` mapping while idle.
 ///
 /// Every reuse revalidates the full on-disk anchor (`Session.anchor_current_on_disk`, catching
@@ -50,11 +50,13 @@ priv fn resident_cache_close(mut entry: ResidentCache) {
 /// session-cumulative across reused sessions. Callers must invoke `ResidentState.close` before
 /// dropping (no automatic drop hook releases retained buffers).
 pub struct ResidentState {
-    /// Invariant: `store_dir == ""` iff `session is .None && caches.len() == 0`.
+    /// Invariant: when `session is .None && caches.len() == 0`, `store_dir == ""` and
+    /// `std_backing_dir is .None`; otherwise `store_dir != ""` (`std_backing_dir` remains `.None`
+    /// when the store has no shared std backing directory).
     priv store_dir: str = ""
+    priv std_backing_dir: Option<str> = .None
     priv session: Option<blood.store_v2.Session> = .None
     priv caches: Map<str, ResidentCache> = Map.new()
-    priv cache_cap_override: Option<u64> = .None
     priv stats: ResidentStats = ResidentStats {}
 }
 
@@ -66,11 +68,6 @@ pub fn ResidentState.stats(state: ResidentState) -> ResidentStats {
     state.stats
 }
 
-/// Returns `true` when neither a `Session` nor any retained `Cache` is currently held.
-pub fn ResidentState.is_empty(state: ResidentState) -> bool {
-    state.session is .None && state.caches.len() == 0u64
-}
-
 priv fn resident_state_has_cache(state: ResidentState, cache_dir: str, index: IndexKind) -> bool {
     let keys = state.caches.keys_view()
     let vals = state.caches.values_view()
@@ -80,40 +77,40 @@ priv fn resident_state_has_cache(state: ResidentState, cache_dir: str, index: In
     false
 }
 
-priv fn resident_state_matches_store(state: ResidentState, store_dir: str) -> bool {
-    state.store_dir == "" || state.store_dir == store_dir
+priv fn resident_state_matches(
+    state: ResidentState, store_dir: str, backing_dir: Option<str>,
+) -> bool {
+    state.store_dir == "" ||
+        (state.store_dir == store_dir && state.std_backing_dir == backing_dir)
 }
 
 priv fn resident_state_sync_store_dir(mut state: ResidentState) {
     if state.session is .None && state.caches.len() == 0u64 {
         state.store_dir = ""
+        state.std_backing_dir = .None
     }
 }
 
-/// Overrides the combined byte cap for `blocks` and `objects` on every currently retained and
-/// subsequently retained/reused cache (`0` disables resident retention), trimming excess LRU
-/// entries in place.
-pub fn ResidentState.set_cache_cap_bytes(mut state: ResidentState, cap_bytes: u64) {
-    state.cache_cap_override = .Some(cap_bytes)
-    let vals: [ResidentCache] = state.caches.values_view_mut()
-    for val in mut vals {
-        val.cap_override = .Some(cap_bytes)
-        val.cache.set_cache_cap_bytes(cap_bytes)
-    }
-}
-
-/// Returns the retained `Session` for `store_dir` if its directory matches, it has no uncommitted
-/// cursor divergence (`view().fence() == owner()`), and its full on-disk anchor still matches
+/// Returns the retained `Session` for `(store_dir, backing.dir(), head)` when `backing.verify()` is
+/// `.OnDemand`, both directories and `head` match, it has no uncommitted cursor divergence
+/// (`view().fence() == owner()`), and its full on-disk anchor still matches
 /// (`Session.anchor_current_on_disk`, including checkpoint incarnation across external compaction).
-/// An empty `store_dir` misses without altering retained state. Switching `store_dir` or observing
-/// an invalidated session closes and clears all retained caches from the prior store (trading a
-/// cold re-attach after external compaction/writes for simple store isolation).
-pub fn ResidentState.take_session(mut state: ResidentState, store_dir: str) -> Option<blood.store_v2.Session> needs { std.sys.Fs } {
+/// An empty `store_dir` misses without altering retained state. Requesting `BackingVerify.Audit`,
+/// switching `store_dir`, changing `backing.dir()`, switching `head`, or observing an invalidated
+/// session calls `ResidentState.close` and clears retained caches so the caller reopens through
+/// `recover_tip` (running the locked audit under `.Audit`).
+pub fn ResidentState.take_session(
+    mut state: ResidentState,
+    store_dir: str,
+    backing: blood.store_v2.StdBacking = blood.store_v2.StdBacking.empty(),
+    head: blood.store_v2.HeadId = .Default,
+) -> Option<blood.store_v2.Session> needs { std.sys.Fs } {
     if store_dir.len() == 0u64 {
         state.stats.session_misses += 1u64
         return .None
     }
-    if state.store_dir != "" && state.store_dir != store_dir {
+    let backing_dir = backing.dir()
+    if backing.verify() is .Audit || !resident_state_matches(state, store_dir, backing_dir) {
         ResidentState.close(mut state)
         state.stats.session_misses += 1u64
         return .None
@@ -124,33 +121,41 @@ pub fn ResidentState.take_session(mut state: ResidentState, store_dir: str) -> O
         state.stats.session_misses += 1u64
         return .None
     }
-    let live_opt: Option<bool> = try owner.anchor_current_on_disk()
-    let live: bool = live_opt ?? false
-    if live && owner.dir() == store_dir && owner.view().fence() == owner.owner() {
-        resident_state_sync_store_dir(mut state)
-        state.stats.session_hits += 1u64
-        return .Some(move owner)
+    if owner.dir() == store_dir
+        && owner.std_backing_dir() == backing_dir
+        && owner.head_id() == head
+        && owner.view().fence() == owner.owner()
+    {
+        let live_check: Option<bool> = try owner.anchor_current_on_disk()
+        if live_check ?? false {
+            resident_state_sync_store_dir(mut state)
+            state.stats.session_hits += 1u64
+            return .Some(move owner)
+        }
     }
     ResidentState.close(mut state)
     state.stats.session_misses += 1u64
     .None
 }
 
-/// Stores `owner` keyed by `owner.dir()` iff `owner.view().fence() == owner.owner()` (matching a
-/// fresh `recover_tip`). Diverged sessions (e.g. after a refused `.WhenClean` check or a staged
-/// `.ReadOnly` inspect) and released sessions are dropped rather than rolled back via `checkout`
-/// (which increments `serial` and leaves uncommitted versions in `store.versions`).
+/// Stores `owner` keyed by `(owner.dir(), owner.std_backing_dir())` iff
+/// `owner.view().fence() == owner.owner()` (matching a fresh `recover_tip`). Diverged sessions
+/// (e.g. after a refused `.WhenClean` check or a staged `.ReadOnly` inspect) and released sessions
+/// are dropped rather than rolled back via `checkout` (which increments `serial` and leaves
+/// uncommitted versions in `store.versions`).
 ///
-/// An empty `owner.dir()` returns `false` without altering retained state. Switching stores
-/// closes and clears all retained caches from the prior store. Rejecting a diverged same-store
-/// session keeps `store_dir` set while same-store caches remain so a later switch clears them.
+/// An empty `owner.dir()` returns `false` without altering retained state. Switching `store_dir`
+/// or `std_backing_dir` closes and clears all retained caches from the prior key. Rejecting a
+/// diverged session with the same `(store_dir, std_backing_dir)` keeps both set while caches
+/// remain so a later switch clears them.
 pub fn ResidentState.put_session(mut state: ResidentState, move owner: blood.store_v2.Session) -> bool {
     let s = move owner
     let dir = s.dir()
     if dir.len() == 0u64 {
         return false
     }
-    if state.store_dir != "" && state.store_dir != dir {
+    let backing_dir = s.std_backing_dir()
+    if !resident_state_matches(state, dir, backing_dir) {
         ResidentState.close(mut state)
     }
     state.session = .None
@@ -159,6 +164,7 @@ pub fn ResidentState.put_session(mut state: ResidentState, move owner: blood.sto
         return false
     }
     state.store_dir = move dir
+    state.std_backing_dir = move backing_dir
     state.session = .Some(move s)
     true
 }
@@ -185,41 +191,29 @@ priv fn resident_state_take_cache(mut state: ResidentState, cache_dir: str, inde
     }
 }
 
-/// Stores `entry` under `entry.cache_dir` if its `store_dir` is non-empty and matches `state` (or
-/// `state` is currently empty), unmapping idle `PackMap`s, applying `cache_cap_override`, and
-/// closing any replaced or FIFO-evicted entry. Returns `true` iff `entry` was retained.
+/// Stores `entry` under `entry.cache_dir` if its `store_dir` is non-empty and
+/// `(store_dir, std_backing_dir)` matches `state` (or `state` is currently empty), unmapping idle
+/// `PackMap`s, and closing any replaced or FIFO-evicted entry. Returns `true` iff retained.
 priv fn resident_state_put_cache(mut state: ResidentState, move entry: ResidentCache) -> bool {
     let item = move entry
     if item.store_dir.len() == 0u64 || item.cache_dir.len() == 0u64 {
         resident_cache_close(mut item)
         return false
     }
-    if state.store_dir != "" && state.store_dir != item.store_dir {
+    if !resident_state_matches(state, item.store_dir, item.std_backing_dir) {
         resident_cache_close(mut item)
         return false
     }
     if state.store_dir == "" {
         state.store_dir = item.store_dir.clone()
+        state.std_backing_dir = item.std_backing_dir.clone()
     }
     cache_unmap_idle(mut item.cache)
-    if state.cache_cap_override is .Some(cap) {
-        item.cap_override = .Some(cap)
-        item.cache.set_cache_cap_bytes(cap)
-    }
+    std_proof_lease_release(mut item.cache.std_proof_lease)
     let evicted = map_put_resident(mut state.caches, move item)
     state.stats.cache_evicted += evicted
     state.stats.cache_retained += 1u64
     true
-}
-
-/// Closes and drops all retained `Cache` entries while keeping any retained `Session`.
-pub fn ResidentState.release_caches(mut state: ResidentState) {
-    resident_state_release_caches(mut state)
-}
-
-priv fn resident_state_release_caches(mut state: ResidentState) {
-    map_close_resident(mut state.caches)
-    resident_state_sync_store_dir(mut state)
 }
 
 /// Closes all retained `Cache` entries and drops the retained `Session`.
@@ -227,6 +221,7 @@ pub fn ResidentState.close(mut state: ResidentState) {
     map_close_resident(mut state.caches)
     state.session = .None
     state.store_dir = ""
+    state.std_backing_dir = .None
 }
 
 priv fn resident_state_record_cache_outcome(mut state: ResidentState, hit: bool) {
@@ -252,7 +247,11 @@ priv fn pinned_query_into_resident(move r: PinnedQuery) -> (Option<blood.store_v
         match retained_seal_of(c, cache_dir, owner.owner()) {
             .Some(seal) => {
                 cache_unmap_idle(mut c)
-                .Some(ResidentCache { store_dir, cache_dir, index: index_kind, seal, cache: move c })
+                std_proof_lease_release(mut c.std_proof_lease)
+                let std_backing_dir = owner.std_backing_dir()
+                .Some(ResidentCache {
+                    store_dir, std_backing_dir, cache_dir, index: index_kind, seal, cache: move c,
+                })
             }
             .None => {
                 c.close()
@@ -267,9 +266,16 @@ priv fn pinned_query_into_resident(move r: PinnedQuery) -> (Option<blood.store_v
 }
 
 /// Closes OS `PackMap` mappings on `cache` without clearing in-memory ordinal hash tables,
-/// rows, blocks, or decoded objects; all readers reopen maps lazily via `pack_map_open`.
+/// rows, blocks, decoded objects, or an active `std_proof_lease`; idle retention and `Cache.close`
+/// release the lease explicitly, and readers reopen pack maps lazily via `pack_map_open`. Also
+/// closes any mapped `StdHints` `std.rt.ReadView` slab permanently (resetting `slots = 0` so later
+/// lookups fall back to `frames[0]` `intern.pack` pages with no lazy remap), while leaving eager
+/// `owned` `StdHints` slabs resident.
 priv fn cache_unmap_idle(mut cache: Cache) {
     memo_maps_close(mut cache.maps)
+    std_hints_close(mut cache.ordinals.lookup)
+    cache.std_front = .None
+    cache_clear_anchor_pages(mut cache)
     pack_map_close(mut cache.ordinals.base_map)
     pack_map_close(mut cache.ordinals.tail_map)
 }
@@ -327,25 +333,20 @@ priv fn retained_seal_of(cache: Cache, cache_dir: str, owner_fence: blood_core.P
     if cache.opened != .Some(seal) || cache.image != .Some(seal.image) { return .None }
     if seal.pin.fence != owner_fence || !seal_shape_ok(seal) { return .None }
     if seal.image.borrowed is .None && cache.borrow_base_dir.len() != 0 { return .None }
+    if seal.image.prefix is .None && cache.std_proof_dir is .Some(_) { return .None }
     if cache.pack_dir != seal.image.slot.dir(cache_dir) { return .None }
     if cache.ordinals.prefix != seal.intern_len || cache.ordinals.flushed_len != seal.intern_len { return .None }
     if cache.ordinals.digest != seal.intern_digest { return .None }
     if cache.ordinals.path != pack_path(cache.pack_dir, "intern", seal.image.tail) { return .None }
-    let base_intern_ok = match seal.image.prefix {
-        .Some(_) => cache.ordinals.base_path == "${cache.pack_dir}/std/intern.pack"
-        .None => match seal.image.borrowed {
-            .Some(_) => cache.borrow_base_dir.len() == 0 || cache.ordinals.base_path == pack_path(cache.borrow_base_dir, "intern", .None)
-            .None => cache.ordinals.base_path == pack_path(cache.pack_dir, "intern", .None)
-        }
-    }
-    if !base_intern_ok { return .None }
+    if !cache_base_intern_ok(cache, seal.image) { return .None }
     .Some(seal)
 }
 
 /// Opens the cache for `(pin, request)`, reusing `resident` without rebuilding ordinal hash
 /// tables or reloading resident pages when the live authenticated seal envelope on disk still
 /// equals `resident.seal`, passes `reusable` / `admits_parent`, and passes `QueryIndex.verify_packs`
-/// (checking `memo.*`, `intern.*`, `std/*`, and `base.ref` without retaining mappings). Always
+/// (checking `memo.*`, `intern.*`, shared std proof packs, and `base.ref` without retaining
+/// mappings). Always
 /// closes any rejected `resident` cache and reads the envelope at most once.
 priv fn open_or_reuse_cache(pin: CacheStamp, request: QueryRequest, move resident: Option<ResidentCache>, mut reused: bool) -> Cache needs { std.sys.Fs } fails { CacheFault } {
     if !query_request_reads_cache(request) {
@@ -358,6 +359,7 @@ priv fn open_or_reuse_cache(pin: CacheStamp, request: QueryRequest, move residen
     let opened = if envelope is .Some((seal, _)) { Option.Some(seal) } else { Option<QueryIndex>.None }
     if move resident is .Some(entry) {
         let item = move entry
+        let req_std_dir = request_std_proof_dir(request)
         let matched: Option<bool> = if envelope is .Some((seal, shared)) &&
             item.cache_dir == request.cache_dir &&
             item.index == request.index &&
@@ -367,7 +369,12 @@ priv fn open_or_reuse_cache(pin: CacheStamp, request: QueryRequest, move residen
             item.cache.opened == .Some(seal) &&
             item.cache.image == .Some(seal.image) &&
             item.cache.dirty.len() == 0u64 &&
-            item.cache.ordinals.from_ord.len() == 0u64
+            item.cache.ordinals.from_ord.len() == 0u64 &&
+            (if seal.image.prefix is .Some(_) {
+                req_std_dir is .Some(_) && item.cache.std_proof_dir == req_std_dir
+            } else {
+                item.cache.std_proof_dir is .None
+            })
         {
             let exact = reusable(seal, pin, request)
             if exact {
@@ -382,30 +389,39 @@ priv fn open_or_reuse_cache(pin: CacheStamp, request: QueryRequest, move residen
         }
         if matched is .Some(options_changed) {
             let seal = item.seal
-            if (try seal.verify_packs(request.cache_dir)).ok() is .Some(_) {
-                let cap_override = item.cap_override
-                let cache = move item.cache
-                cache.pin = pin
-                cache.mode = request.mode
-                cache.library = seal.library
-                cache.borrow_base_dir = ""
-                cache.opened = .Some(seal)
-                cache.parent = .Some(seal)
-                cache.options_changed = options_changed
-                cache.instance_changed = false
-                cache.read_only = false
-                cache.foreign = false
-                cache.ancestor = false
-                cache.seed_parent = false
-                cache.certifying = false
-                cache.seed = .None
-                cache.inputs.clear()
-                cache.certified.clear()
-                cache.stats = QueryStats {}
-                cache_unmap_idle(mut cache)
-                cache.set_cache_cap_bytes(cap_override ?? query_cache_cap_from_env())
-                reused = true
-                return cache
+            let verify_std_dir: Option<str> = if seal.image.prefix is .Some(_) {
+                req_std_dir
+            } else { .None }
+            if (try std_proof_lease_acquire(verify_std_dir)) is .Ok(acquired) {
+                let lease = acquired
+                if (try seal.verify_packs(request.cache_dir, verify_std_dir)).ok() is .Some(_) {
+                    let cache = move item.cache
+                    cache.pin = pin
+                    cache.mode = request.mode
+                    cache.library = seal.library
+                    cache.borrow_base_dir = ""
+                    cache.opened = .Some(seal)
+                    cache.parent = .Some(seal)
+                    cache.options_changed = options_changed
+                    cache.instance_changed = false
+                    cache.read_only = false
+                    cache.foreign = false
+                    cache.ancestor = false
+                    cache.ancestor_subset = false
+                    cache.seed_parent = false
+                    cache.certifying = false
+                    cache.seed = .None
+                    cache.inputs.clear()
+                    cache.certified.clear()
+                    cache.stats = QueryStats {}
+                    cache_unmap_idle(mut cache)
+                    std_proof_lease_release(mut cache.std_proof_lease)
+                    cache.std_proof_lease = lease
+                    cache.set_cache_cap_bytes(query_cache_cap_from_env())
+                    reused = true
+                    return cache
+                }
+                std_proof_lease_release(mut lease)
             }
         }
         resident_cache_close(mut item)

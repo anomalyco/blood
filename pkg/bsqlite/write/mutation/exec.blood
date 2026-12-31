@@ -13,9 +13,8 @@ priv fn mutation_event(cat: Catalog, m: Mutation, move change: RowChange) -> Eve
 /// exact, so clearing it at the page level preserves `remove_certified` checks
 /// on uncertified secondary entries.
 priv fn mu_secondaries_certified(cat: Catalog, p: Pager, facts: Evidence, table: TableId) -> bool {
-    if facts.trusted { return true }
     for tree in cat.tables[table.raw].secondaries {
-        if !mu_coverage_exact(cat, p, facts, cat.trees[tree.raw]) { return false }
+        if !secondary_coverage_usable(cat, p, facts, cat.trees[tree.raw]) { return false }
     }
     true
 }
@@ -142,35 +141,31 @@ priv fn mu_next_id(mut p: Pager, primary: TreeSpec, name: str, mut d: Decode) ->
 }
 
 priv fn mu_source(mut p: Pager, cat: Catalog, query: Query, arity: u64, input: DmlInput, mut e: ExecScratch, mut rows: Spool) needs { std.sys.Fs } fails { Error } {
-    // Freeze the input before editing, including a self-insert. Prepared
-    // physical scans feed the spool one row at a time, not via a RowSet.
+    // Freeze the input before editing, including a self-insert. Physical
+    // scans feed the spool one row at a time instead of building a RowSet.
     let source = relation()
     let sink = Output.memory()
     let env = Scope { tables: [], retained: 0, statements: 0, params: e.values.view_of(), hash_key: e.hash_key }
     // hand: clone until the SELECT runner separates binding from execution.
     let q = query.clone()
     if input is .Prepared(values, fragments) {
+        q.sql = live_sql(p)
         resolve_operands(mut q, values)?
         env.params = values
         env.pass = .Execute(fragments)
     }
-    let mode = Run { destination: .Typed, pull: input is .Prepared }
+    let mode = Run { destination: .Typed, pull: true }
     let _ = run_query(mut p, mut q, cat.schema, mut env, mode, mut source, mut sink)?
     if source.cols.len() != arity { fail Error.Usage }
-    if input is .Prepared {
-        let read = read_cursor(p, cat.schema, move q, move source)?
-        let vals: Vec<OwnedVal> = []
-        while resume_cursor(mut p, cat.schema, mut read, mut vals)? is .Row {
-            if vals.len() != arity { fail Error.Corrupt }
-            buffer_record(vals.view_of(), mut e.row)?
-            spool_row(mut p.work, mut rows, e.row.view_of())?
-            vals.clear()
-        }
-        return
-    }
-    for r in source.rows {
-        put_record(r.vals.view_of(), 0, [], mut e.row)?
+    let read = read_cursor(p, cat.schema, move q, move source)?
+    if input is .Script { read.cursor.cap = MAX_RETAINED }
+    let vals: Vec<OwnedVal> = []
+    while resume_cursor(mut p, cat.schema, mut read, mut vals)? is .Row {
+        if vals.len() != arity { fail Error.Corrupt }
+        if input is .Prepared { buffer_record(vals.view_of(), mut e.row)? }
+        else { put_record(vals.view_of(), 0, [], mut e.row)? }
         spool_row(mut p.work, mut rows, e.row.view_of())?
+        vals.clear()
     }
 }
 
@@ -208,7 +203,7 @@ priv fn insert_fields(mut p: Pager, plan: InsertProgram, src: DmlInput, input: [
         .Select(_) => {
             let cap = if p.stepped || plan.target is .View { MAX_BUFFERED_RECORD } else { std.sys.MAX_FILE_LEN }
             if !spool_take(mut p.work, mut rows, mut e.row, cap)? { return false }
-            decode_owned(e.row.view_of(), arity + 1, mut vals)?
+            decode_owned_with(e.row.view_of(), arity + 1, mut e.decode.left, mut vals)?
             if vals.len() != arity { fail Error.Corrupt }
         }
     }
@@ -253,7 +248,11 @@ priv fn unique_tree_needs_journal(cat: Catalog, table: TableId, target: ObjectRe
 /// partial ones) whose winning conflict handler is `OR REPLACE` or a `DO UPDATE` touching an
 /// `UPDATE` trigger, child FK column, or referenced parent key run `OP_Insert` first instead.
 priv fn insert_checks_fk_eagerly(cat: Catalog, plan: InsertProgram) -> bool fails { Error } {
-    if !(plan.input is .Defaults | .Values) || plan.returning is .Some { return false }
+    let is_values = match plan.input {
+        .Defaults | .Values => true,
+        .Select(q) => is_single_values_query(q),
+    }
+    if !is_values || plan.returning is .Some { return false }
     let .Table(table) = plan.target else { return false }
     let .Some(objects) = cat.objects else { return false }
     let target = table_object(cat, table)?
@@ -307,7 +306,7 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
     let primary = cat.trees[rules.primary.raw]
     let autoinc: bool = t.autoincrement is .Some(_)
     let events = statement_policy(plan.policy) || needs_events(cat, state, table)
-    let simple = plan.input is .Values && plan.upsert is .None && returning is .None &&
+    let simple = plan.input is .Values | .Select && plan.upsert is .None && returning is .None &&
         rules.secondaries.len() == 0 && primary.kind is .Rowids && !events && !autoinc
     let can_defer_upsert_id = false
     if !t.without_rowid && !events && !autoinc && t.rowid_alias is .None &&
@@ -320,6 +319,10 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         }
     }
     let edge: Option<RightEdge> = .None
+    // Lower bound on the table's current maximum rowid while `simple` holds
+    // (no triggers, FKs, or secondaries, so inserts and OR REPLACE never lower it).
+    let known_max: Option<i64> = .None
+    let overflow_paused = false
     let image = std.bytes.Bytes.new()
     let gtmp = std.bytes.Bytes.new()
     errdefer { if edge is .Some { facts.current = .Unavailable } }
@@ -330,10 +333,9 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
     loop {
         if !insert_fields(mut p, plan, src, input, mut next, mut at, mut e, mut work.targets, mut row, mut vals)? { break }
         rows_seen += 1
-        let last_tuple = if src is .Prepared { at == plan.tuples.fields.len() } else { next.kind == TK_END }
-        if simple && edge is .None && (!last_tuple || work.affected != 0) {
-            edge = .Some(tr_right(mut p, primary, mut image, mut tmp)?)
-        }
+        let last_tuple = plan.input is .Values &&
+            (if src is .Prepared { at == plan.tuples.fields.len() } else { next.kind == TK_END })
+        let open_edge = (plan.input is .Values && !last_tuple) || work.affected != 0
         let hidden: OwnedVal = .Null
         let row_bytes: u64 = 0
         vals.reverse()
@@ -350,6 +352,13 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         }
         let automatic = !t.without_rowid && hidden is .Null
         let defer_id = automatic && can_defer_upsert_id && p.fast_paths
+        // Open before rowid assignment only for automatic rowids so sequential
+        // local rows reuse tail.last + 1; explicit rowids (and automatic rows
+        // after an overflow) wait until known_max and record_fits pass below.
+        if simple && edge is .None && open_edge && automatic && !overflow_paused &&
+            known_max != .Some(std.i64.MAX) {
+            edge = .Some(open_right_edge(mut p, primary, mut image, mut tmp, mut known_max)?)
+        }
         if !t.without_rowid {
             row.id = match hidden {
                 .Int(id) => id
@@ -393,19 +402,40 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         // With no secondary trees, a key beyond the current maximum
         // proves every uniqueness obligation. Keep constraints and deltas
         // identical; any disorder or overflow goes through ordinary DML.
-        if edge is .Some(tail) && !(tail.last is .Some(last) && row.id <= last) && mu_accepts(mut p, t, rules, row, live_sql(p))? == 0 {
-            encode_record_into(row, primary.slots.view_of(), mut work.val_buf)?
-            let payload = work.val_buf.bytes.view_of()
-            if payload.len <= p.pool.geometry.usable - 35 {
-                edge = tr_append(mut p, primary, tail, row.id, payload, mut image, mut tmp)?
-                mu_account(mut facts, table, row, true)
-                work.affected += 1
-                work.last_rowid = row.id
-                work.has_insert = true
-                note_live_last(mut p, t, row.id)
-                if edge is .None { mu_advance(mut facts, cat.epoch, tail.revision, p.mutation) }
-                if last_tuple { break }
-                continue
+        if simple && (edge is .Some || open_edge) && !(known_max is .Some(mx) && row.id <= mx) {
+            if record_fits(row.vals.view_of(), row.id, primary.slots.view_of(), p.pool.geometry.usable - 35)? {
+                overflow_paused = false
+                if edge is .None {
+                    edge = .Some(open_right_edge(mut p, primary, mut image, mut tmp, mut known_max)?)
+                }
+                if edge is .Some(tail) && !(tail.last is .Some(last) && row.id <= last) {
+                    // Evaluate NOT NULL/STRICT/CHECK once before encoding so
+                    // nondeterministic CHECKs are never retried and rejected
+                    // rows do not populate work.val_buf.
+                    let rej = mu_accepts(mut p, t, rules, row, live_sql(p))?
+                    if rej != 0 {
+                        if row_policy(plan.policy) == .Ignore {
+                            p.err_ext = 0
+                            if last_tuple { break }
+                            continue
+                        }
+                        fail_constraint(mut p, rej)?
+                    }
+                    encode_record_into(row, primary.slots.view_of(), mut work.val_buf)?
+                    let payload = work.val_buf.bytes.view_of()
+                    edge = tr_append(mut p, primary, tail, row.id, payload, mut image, mut tmp)?
+                    note_known_max(mut known_max, row.id)
+                    mu_activate_untracked(mut facts)
+                    work.affected += 1
+                    work.last_rowid = row.id
+                    work.has_insert = true
+                    note_live_last(mut p, t, row.id)
+                    if edge is .None { mu_advance(mut facts, cat.epoch, tail.revision, p.mutation) }
+                    if last_tuple { break }
+                    continue
+                }
+            } else {
+                overflow_paused = true
             }
         }
         if edge is .Some(done) {
@@ -423,7 +453,12 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
             let assign: RowidAssign = if defer_id { .Deferred } else { .Eager }
             mu_upsert(mut p, cat, table, arms, row_policy(plan.policy), returning, move row, assign, src, mut facts, mut work, mut tmp, header, mut out)?
         } else {
+            let prev_affected = work.affected
+            let submitted_id = row.id
             mu_submit(mut p, cat, table, .All, row_policy(plan.policy), returning, .Insert(move row), mut facts, mut work, mut tmp, header, mut out)?
+            if simple && work.affected > prev_affected {
+                note_known_max(mut known_max, submitted_id)
+            }
         }
         if plan.input is .Defaults || (plan.input is .Values && last_tuple) { break }
         row = WriteRow { id: 0, vals: Vec.filled(t.cols.len(), OwnedVal.Null) }
@@ -433,6 +468,19 @@ priv fn mu_insert(mut p: Pager, cat: Catalog, plan: InsertProgram, sql: [u8], sr
         mu_advance(mut facts, cat.epoch, done.revision, p.mutation)
     }
     rows_seen == 1
+}
+
+priv fn note_known_max(mut known_max: Option<i64>, id: i64) {
+    if !(known_max is .Some(mx) && mx >= id) { known_max = .Some(id) }
+}
+
+priv fn open_right_edge(
+    mut p: Pager, primary: TreeSpec, mut image: std.bytes.Bytes,
+    mut tmp: TreeWork, mut known_max: Option<i64>,
+) -> RightEdge needs { std.sys.Fs } fails { Error } {
+    let opened = tr_right(mut p, primary, mut image, mut tmp)?
+    if opened.last is .Some(last) { note_known_max(mut known_max, last) }
+    opened
 }
 
 /// Precomputed layout for `fast_append_ints`: a 1..=8-column non-STRICT table
@@ -453,7 +501,7 @@ priv struct FastInsert.IntShape {
 }
 
 /// A prepared single-row INSERT whose checks all run before the first byte
-/// changes: a rowid table with no secondary tree, generated column,
+/// changes: a rowid table with only simple secondary trees, no generated column,
 /// AUTOINCREMENT or clock default, only eligible CHECKs, and a tuple of slots
 /// and literals only.
 priv struct FastInsert { priv table: TableId, priv defaults: Vec<OwnedVal>, priv int_shape: Option<FastInsert.IntShape> }
@@ -494,8 +542,9 @@ priv fn fast_table(cat: Catalog, table: TableId, width: u64) -> bool {
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
     !t.without_rowid && t.autoincrement is .None && t.generated.len() == 0 &&
-        t.cols.len() == width && rules.secondaries.len() == 0 &&
-        cat.trees[rules.primary.raw].kind is .Rowids
+        t.cols.len() == width &&
+        cat.trees[rules.primary.raw].kind is .Rowids &&
+        fd_rowid_secs_ok(cat, rules.secondaries.view_of(), width)
 }
 
 /// Decide once per prepared plan. `Statement.plan.stamp` (`schema_stamp`) owns
@@ -541,7 +590,8 @@ priv fn fast_insert_int_shape(cat: Catalog, table: TableId, ins: InsertProgram) 
     let t = cat.schema.tables[table.raw]
     let rules = cat.tables[table.raw]
     let ncols = t.cols.len()
-    if ncols == 0 || ncols > 8 || rules.strict.len() != 0 || ins.targets.len() != ncols || ins.tuples.fields.len() != ncols {
+    if ncols == 0 || ncols > 8 || rules.strict.len() != 0 || rules.secondaries.len() != 0 ||
+        ins.targets.len() != ncols || ins.tuples.fields.len() != ncols {
         return .None
     }
     let .Some((null_alias_mask, rowid_mask)) = fast_int_slot_masks(cat.trees[rules.primary.raw].slots.view_of(), ncols) else { return .None }
@@ -662,86 +712,12 @@ priv fn fa_class(a: FastArg, defaults: [OwnedVal], values: [OwnedVal], fields: [
     }
 }
 
-/// Update tracked integer class histograms for an inserted all-integer row
-/// of `ncols` (1..=8) values without rebuilding a `Vec<OwnedVal>`.
-@inline(always)
-priv fn mu_account_ints(mut facts: Evidence, table: TableId, vals: [i64; 8], ncols: u64) {
-    if ncols > 8 { return }
-    match facts.current {
-        .Active(cs) if cs.len() == 0 => return,
-        .Same if facts.committed.len() == 0 => return,
-        _ => mu_account_ints_active(mut facts, table, vals, ncols),
-    }
-}
-
-@cold @overflow(wrap)
-priv fn mu_account_ints_active(mut facts: Evidence, table: TableId, vals: [i64; 8], ncols: u64) {
-    if facts.current is .Unavailable { facts.current = .Active([]); return }
-    if facts.current is .Same || facts.current is .Delta(_) {
-        let pending: ClassDelta = if facts.current is .Delta(d) { d } else { ClassDelta {} }
-        let next: ClassDelta = pending
-        let mask = CLASS_BUCKETS - 1u64
-        let ci = 0u64
-        let fallback: bool = for class in facts.committed.view_of() {
-            let idx = ci
-            ci += 1u64
-            if class.table != table || class.state is .Unavailable { continue }
-            let col = class.column.raw.to_u64()
-            if col >= ncols { break true }
-            if !class_delta_record(mut next, class.state, idx, vals[col].to_u64() & mask, .Add) {
-                break true
-            }
-        } else { false }
-        if !fallback {
-            facts.current = if next.len > 0u8 { .Delta(next) } else { .Same }
-            return
-        }
-        facts.current = .Active(materialize_class_deltas(facts.committed.view_of(), pending))
-    }
-    let held = move facts.current
-    facts.current = .Unavailable
-    match move held {
-        .Active(classes) => {
-            let committed = facts.committed.view_of()
-            let mask = CLASS_BUCKETS - 1u64
-            for class in mut classes {
-                if class.table != table { continue }
-                let col = class.column.raw.to_u64()
-                if col >= ncols {
-                    class.state = .Owned(.Unavailable)
-                } else {
-                    class_entry_apply(committed, mut class.state, vals[col].to_u64() & mask, .Add)
-                }
-            }
-            facts.current = .Active(move classes)
-        }
-        _ => (),
-    }
-}
-
-/// Decrement active integer class histograms for `slots[0..n]`, where each entry
-/// packs `(class_idx << 16) | bucket_slot` produced by `fd_delete_class_slots`.
-/// Retires any underflowing or malformed class to `.Unavailable`.
-@inline(always) @overflow(wrap)
-priv fn mu_unaccount_slots(mut facts: Evidence, slots: [u32; 8], n: u64) {
-    if n == 0u64 || n > 8u64 || !(facts.current is .Active) { return }
-    let held = move facts.current
-    facts.current = .Unavailable
-    match move held {
-        .Active(classes) => {
-            let committed = facts.committed.view_of()
-            for k in 0u64..n {
-                let entry = slots[k]
-                let ci = (entry >> 16u32).to_u64()
-                let slot = (entry & 0xFFFFu32).to_u64()
-                if ci < classes.len() {
-                    class_entry_apply(committed, mut classes[ci].state, slot, .Sub)
-                }
-            }
-            facts.current = .Active(move classes)
-        }
-        _ => (),
-    }
+/// Promote `.Unavailable` class evidence to `.Active([])` after mutating a
+/// table with no tracked class histograms (including any unindexed table,
+/// since `tracks_table_classes` requires `rules.secondaries.len() != 0`).
+@inline
+priv fn mu_activate_untracked(mut facts: Evidence) {
+    if facts.current is .Unavailable { facts.current = .Active([]) }
 }
 
 @derive(Copy, Eq)
@@ -786,7 +762,7 @@ priv fn fast_lc_sync_leaf(mut s: Session, leaf: PageId, next_t: Option<Ticket>, 
     }
 }
 
-/// Compact all-integer bound insert for 1..=8-column non-STRICT tables,
+/// Compact all-integer bound insert for 1..=8-column unindexed non-STRICT tables,
 /// encoding straight into a 96-byte stack buffer (max 1 header + 8 serials +
 /// 64 body bytes = 73 B). Handles both right-edge appends and in-tree inserts,
 /// returning `.Conflict` when the rowid already exists and `.Fallback` to
@@ -812,7 +788,6 @@ priv fn fast_append_ints(mut s: Session, table: TableId, epoch: Epoch, shape: Fa
             .None => 1,
         }
     }
-    let vals = [0i64; 8]
     let h = ncols + 1
     let rec = [0u8; 96]
     rec[0] = h.to_u8()
@@ -823,7 +798,6 @@ priv fn fast_append_ints(mut s: Session, table: TableId, epoch: Epoch, shape: Fa
         let sidx = shape.slot_of_col[i].to_u64()
         if sidx >= vlen { return .Fallback }
         let .Int(iv) = values[sidx] else { return .Fallback }
-        vals[i] = iv
         let bit = 1u8 << i.to_u8()
         if (null_mask & bit) == 0 {
             let ev = if (rowid_mask & bit) != 0 { id } else { iv }
@@ -853,7 +827,7 @@ priv fn fast_append_ints(mut s: Session, table: TableId, epoch: Epoch, shape: Fa
         let primary = cat.trees[shape.primary.raw]
         match fast_place_inside(mut s, table, epoch, primary, edge, id, rec[0..pos], policy == .Some(.Ignore))? {
             .Placed => {
-                mu_account_ints(mut s.facts, table, vals, ncols)
+                mu_activate_untracked(mut s.facts)
                 fast_publish_counters(mut s, epoch, before, id)
                 return .Done
             }
@@ -871,7 +845,7 @@ priv fn fast_append_ints(mut s: Session, table: TableId, epoch: Epoch, shape: Fa
     if tr_append_now_in_place(mut s.pager, mut edge, id, rec[0..pos], mut s.insert.image, mut s.tree)? {
         fast_lc_sync_leaf(mut s, edge.page, edge.ticket, before, was_virtual)
         s.insert.mark = .Some(fast_mark(s, table, epoch, edge))
-        mu_account_ints(mut s.facts, table, vals, ncols)
+        mu_activate_untracked(mut s.facts)
         fast_publish_counters(mut s, epoch, before, id)
         .Done
     } else {
@@ -900,7 +874,24 @@ priv fn fast_append(mut s: Session, fast: FastInsert, plan: InsertProgram, value
     fast_append_general(mut s, fast, plan, values)?
 }
 
-priv fn fast_append_general(mut s: Session, fast: FastInsert, plan: InsertProgram, values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn fast_append_general(mut s: Session, fast: FastInsert, plan: InsertProgram,
+                            values: [OwnedVal]) -> bool needs { std.sys.Fs } fails { Error } {
+    let ncols = fast.defaults.len()
+    if ncols <= FD_INLINE_COLS {
+        let args = [FastArg.Null; 32]
+        let codes = [0u64; 32]
+        return fast_append_general_with(mut s, fast, plan, values, mut args[0..32],
+                                        mut codes[0..32])?
+    }
+    let (args, codes) = fd_alloc_col_bufs(ncols)
+    fast_append_general_with(mut s, fast, plan, values, mut args.slice_mut(0, ncols),
+                             mut codes.slice_mut(0, ncols))?
+}
+
+@inline(always)
+priv fn fast_append_general_with(mut s: Session, fast: FastInsert, plan: InsertProgram,
+                                 values: [OwnedVal], mut args: [FastArg], mut codes: [u64])
+    -> bool needs { std.sys.Fs } fails { Error } {
     let .Some(cat) = s.catalog else { return false }
     let ncols = fast.defaults.len()
     if !fast_table(cat, fast.table, ncols) { return false }
@@ -908,14 +899,11 @@ priv fn fast_append_general(mut s: Session, fast: FastInsert, plan: InsertProgra
     let rules = cat.tables[fast.table.raw]
     let primary = cat.trees[rules.primary.raw]
     let slots = primary.slots.view_of()
-    let nfields = if slots.len == 0 { ncols } else { slots.len }
-    if ncols > 32 || nfields > 32 { return false }
     if rules.strict.len() != 0 && rules.strict.len() != ncols { return false }
     let fields = plan.tuples.fields.view_of()
     let usable = s.pager.pool.geometry.usable
     if usable < 35u64 { return false }
     let max_local = usable - 35u64
-    let args = [FastArg.Null; 32]
     let hidden: Option<i64> = .None
     if !fd_coerce_insert(t, plan, ncols, values, mut args, mut hidden, mut s.insert.row.vals) { return false }
     // Without a statement mark, a failure after the first page edit cannot
@@ -943,97 +931,68 @@ priv fn fast_append_general(mut s: Session, fast: FastInsert, plan: InsertProgra
     s.insert.row.id = id
     if t.rowid_alias is .Some(ci) { args[ci] = .Int(id) }
     let defaults = fast.defaults.view_of()
-    let owned = s.insert.row.vals.view_of()
-    let has_strict = rules.strict.len() != 0
-    let serials = 0u64
-    let body = 0u64
-    let rowid_code = 0u64
-    let out_codes = [0u64; 32]
-    let no_slots = slots.len == 0
-    let identity = no_slots || slots.len == ncols
-    if identity {
-        for i in 0..ncols {
-            let .Ok(c) = try fa_serial(args[i], defaults, values, fields, owned) else { return false }
-            if c == 0 && rules.required[i] { return false }
-            if has_strict && !strict_admits(rules.strict[i], c) { return false }
-            let oc = if no_slots { c } else {
-                match slots[i] {
-                    .Column(col) => if col.raw.to_u64() == i { c } else { identity = false; break }
-                    .NullAlias => 0
-                    .Rowid => { identity = false; break }
-                }
-            }
-            out_codes[i] = oc
-            serials += varint_len(oc)
-            let .Ok(w) = try serial_len(oc) else { return false }
-            if w > max_local - body { return false }
-            body += w
-        }
+    let rowid_code = serial_int(id)
+    if !fd_col_codes(ncols, args, defaults, values, fields, s.insert.row.vals.view_of(), rules,
+                     mut codes) {
+        return false
     }
-    if !identity {
-        let col_codes = [0u64; 32]
-        for i in 0..ncols {
-            let .Ok(c) = try fa_serial(args[i], defaults, values, fields, owned) else { return false }
-            if c == 0 && rules.required[i] { return false }
-            if has_strict && !strict_admits(rules.strict[i], c) { return false }
-            col_codes[i] = c
-        }
-        serials = 0; body = 0; rowid_code = serial_int(id)
-        for i in 0..nfields {
-            let c = match slots[i] {
-                .Column(col) => {
-                    if col.raw.to_u64() >= ncols { return false }
-                    col_codes[col.raw]
-                }
-                .NullAlias => 0
-                .Rowid => rowid_code
-            }
-            out_codes[i] = c
-            serials += varint_len(c)
-            let .Ok(w) = try serial_len(c) else { return false }
-            if w > max_local - body { return false }
-            body += w
-        }
+    if !fd_encode_slots(slots, ncols, args, codes, id, rowid_code, defaults, values, fields,
+                        s.insert.row.vals.view_of(), max_local, mut s.insert.record.bytes) {
+        return false
     }
-    let h = serial_header_len(serials)
-    if h > max_local - body { return false }
-    s.insert.record.bytes.clear()
-    s.insert.record.bytes.reserve(h + body)
-    put_varint(mut s.insert.record.bytes, h)
-    for i in 0..nfields { put_varint(mut s.insert.record.bytes, out_codes[i]) }
-    if slots.len == 0 {
-        for i in 0..nfields { fa_put(args[i], out_codes[i], defaults, values, fields, owned, mut s.insert.record.bytes) }
-    } else if identity {
-        for i in 0..ncols {
-            if !(slots[i] is .NullAlias) { fa_put(args[i], out_codes[i], defaults, values, fields, owned, mut s.insert.record.bytes) }
-        }
-    } else {
-        for i in 0..nfields {
-            match slots[i] {
-                .Column(col) => fa_put(args[col.raw], out_codes[i], defaults, values, fields, owned, mut s.insert.record.bytes)
-                .NullAlias => ()
-                .Rowid => tr_put_int(mut s.insert.record.bytes, id, tr_int_width(rowid_code))
-            }
-        }
+    if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(), id,
+                              live_sql(s.pager), mut s.exec.decode.right,
+                              mut s.exec.decode.bytes) {
+        return false
     }
-    if rules.checks.len() != 0 {
-        for i in 0..ncols {
-            if args[i] is .Real(r) && std.f64.is_nan(r) { return false }
-        }
-        if !fd_checks_pass_record(t, rules.checks.view_of(), s.insert.record.bytes.view_of(), id,
-                                  live_sql(s.pager), mut s.exec.decode.right,
-                                  mut s.exec.decode.bytes) {
+    if rules.secondaries.len() != 0 {
+        let sec_max = tr_index_max_local(s.pager.pool.geometry)
+        let secs = rules.secondaries.view_of()
+        if sec_max == 0 ||
+            !fd_secs_fit_and_certified(cat, s.pager, s.facts, secs, ncols, codes, rowid_code,
+                                       sec_max) {
             return false
         }
-    }
-    let none_sets: [FastSet; 0] = []
-    let tracked = fd_tracked(s.facts, fast.table, none_sets, true)
-    if tracked {
-        s.insert.row.vals.clear()
-        for i in 0..ncols { s.insert.row.vals.push(fa_class(args[i], defaults, values, fields)) }
+        defer { if s.work.key_buf.bytes.len() != 0 { s.work.key_buf.bytes.clear() } }
+        let inside = edge.last is .Some(last) && id <= last
+        let pri_page = if inside {
+            let (hit, _, _) = tr_rowid_hit_cached(mut s.pager, primary, id, mut s.tree)?
+            if hit is .Some((old, _)) {
+                if plan.policy == .Some(.Ignore) && old.first is .None &&
+                    old.total <= MAX_BUFFERED_RECORD {
+                    s.pager.err_ext = 0
+                    fd_finish(mut s, cat.epoch, before, 0)
+                    return true
+                }
+                return false
+            }
+            if s.tree.path.len() == 0 { fail Error.Corrupt }
+            s.tree.path[s.tree.path.len() - 1].page
+        } else {
+            edge.page
+        }
+        let .Some(locality) = fd_insert_secondaries(mut s, cat, secs, pri_page, .Probe, ncols,
+                                                    args, codes, id, rowid_code, defaults, values,
+                                                    fields, sec_max)? else {
+            return false
+        }
+        if inside {
+            change_cell(mut s.pager, primary, .Add(.Rowid(id), s.insert.record.bytes.view_of()),
+                        mut s.tree)?
+        } else {
+            let next_edge = if locality is .AllLocal && edge.initial == edge.count {
+                fd_refresh_edge(s.pager, edge)
+            } else {
+                tr_right_lazy(mut s.pager, primary, mut s.insert.image, mut s.tree)?
+            }
+            let _ = fd_append_rowid(mut s, fast.table, cat.epoch, primary, next_edge, id)?
+        }
+        fd_finish_rowid_insert(mut s, fast.table, cat.epoch, before, ncols, id, args, defaults,
+                               values, fields)
+        return true
     }
     if edge.last is .Some(last) && id <= last {
-        return fast_insert_inside(mut s, fast.table, cat.epoch, edge, id, tracked, plan.policy == .Some(.Ignore))?
+        return fast_insert_inside(mut s, fast.table, cat.epoch, edge, id, plan.policy == .Some(.Ignore))?
     }
     // A key beyond the current maximum proves every uniqueness obligation.
     let payload = s.insert.record.bytes.view_of()
@@ -1053,7 +1012,7 @@ priv fn fast_append_general(mut s: Session, fast: FastInsert, plan: InsertProgra
             }
         }
     }
-    fast_counted_opt(mut s, fast.table, cat.epoch, before, id, tracked)
+    fast_counted_opt(mut s, fast.table, cat.epoch, before, id, false)
     true
 }
 
@@ -1098,7 +1057,7 @@ priv fn fast_place_inside(mut s: Session, table: TableId, epoch: Epoch, primary:
 
 /// Fast in-tree insert: materialize the record without aliasing `s`, land it
 /// through the cached descent, then publish the row counters.
-priv fn fast_insert_inside(mut s: Session, table: TableId, epoch: Epoch, edge: RightEdge, id: i64, tracked: bool, ignore_conflict: bool) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn fast_insert_inside(mut s: Session, table: TableId, epoch: Epoch, edge: RightEdge, id: i64, ignore_conflict: bool) -> bool needs { std.sys.Fs } fails { Error } {
     let .Some(cat) = s.catalog else { return false }
     let primary = cat.trees[cat.tables[table.raw].primary.raw]
     let before = s.pager.mutation
@@ -1106,7 +1065,7 @@ priv fn fast_insert_inside(mut s: Session, table: TableId, epoch: Epoch, edge: R
     defer { s.insert.record.bytes = move rec_buf }
     match fast_place_inside(mut s, table, epoch, primary, edge, id, rec_buf.view_of(), ignore_conflict)? {
         .Placed => {
-            fast_counted_opt(mut s, table, epoch, before, id, tracked)
+            fast_counted_opt(mut s, table, epoch, before, id, false)
             true
         }
         .Ignored => {
@@ -1125,8 +1084,8 @@ priv fn fast_insert_inside(mut s: Session, table: TableId, epoch: Epoch, edge: R
 priv fn fast_counted_opt(mut s: Session, table: TableId, epoch: Epoch, before: Epoch, id: i64, tracked: bool) {
     if tracked {
         mu_account(mut s.facts, table, s.insert.row, true)
-    } else if s.facts.current is .Unavailable {
-        s.facts.current = .Active([])
+    } else {
+        mu_activate_untracked(mut s.facts)
     }
     fast_publish_counters(mut s, epoch, before, id)
     s.rules.schema_used = true

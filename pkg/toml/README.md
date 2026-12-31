@@ -109,9 +109,10 @@ appends to `out` after it has validated the whole document.
 - Finite floats use shortest round-trip decimal text, preserving negative zero.
   In plain JSON non-finite floats become `"nan"`, `"inf"` or `"-inf"`.
 - `get_datetime` returns `(raw, DateKind)` with the exact source spelling,
-  including fractional precision, offset and separator. Plain JSON preserves
-  this text. Tagged JSON distinguishes `datetime`, `datetime-local`,
-  `date-local` and `time-local`.
+  including fractional precision, offset and separator, except that TOML 1.1
+  omitted seconds are normalized to `:00` (see [Boundaries](#boundaries)).
+  Plain JSON preserves this text. Tagged JSON distinguishes `datetime`,
+  `datetime-local`, `date-local` and `time-local`.
 
 ## Boundaries
 
@@ -128,7 +129,8 @@ appends to `out` after it has validated the whole document.
   and underflow to signed zero.
 - Four-digit years include `0000`. Second `60` is allowed at a possible UTC
   month boundary, accounting for the offset. Without an offset, the local date
-  can be the last or first day of the month. A time alone has no date to check.
+  can be the last day of the month, or the first day before `23:59:60` (since
+  RFC 3339 offsets stop at `+23:59`). A time alone has no date to check.
   The parser does not consult a historical leap-second list.
 - Up to 64 containers below the root and 64 segments per document key.
   An array of tables contributes two levels (array and item). A path may have

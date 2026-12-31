@@ -115,6 +115,9 @@ priv fn child_check_stdio_isolation(raw: i32, total_len: u64) -> i32
     0i32
 }
 
+/// Child exit sentinel when `RLIMIT_NOFILE` stays above 65,536 because `prlimit` could not lower it.
+priv const EMFILE_SKIP_EXIT: i32 = 77i32
+
 priv fn child_check_emfile(path: str, want_bytes: u64) -> i32
     needs { std.sys.Fs, std.sys.Process, std.os.Libc }
 {
@@ -122,7 +125,7 @@ priv fn child_check_emfile(path: str, want_bytes: u64) -> i32
         let pid: u32 = std.sys.Process.pid()
         let _ = run_sh_arg("PATH=/usr/bin:/bin prlimit --pid=\"$1\" --nofile=64", "$pid")
     }
-    if std.os.nofile_soft_limit() > 65_536u64 { return 0i32 }
+    if std.os.nofile_soft_limit() > 65_536u64 { return EMFILE_SKIP_EXIT }
     let opened = try open_read_path(path)
     let .Ok(fd) = move opened else { return 2i32 }
     defer std.os.close_quiet(move fd)
@@ -470,7 +473,8 @@ test "count_file_batch preserves distinct counts and defers dirs and writerless 
 
 test "count_file_batch defers EMFILE to serial retry in an isolated child" {
     if !(std.os.target() is .Linux) { return }
-    provide {
+    // Return status out of the block so `td`'s `defer` runs before `std.r#test.skip` (which does not unwind).
+    let status: i32 = provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc,
         std.sys.ProcSys, std.r#test.TrapChild,
     } {
@@ -484,10 +488,14 @@ test "count_file_batch defers EMFILE to serial retry in an isolated child" {
             let _ = std.r#test.TrapChild.alarm(10u32)
             std.sys.ProcSys._exit(child_check_emfile(path, body.len()))
         }
-        let status: i32 = std.r#test.wait_status(pid)?
-        assert (status & 127i32) == 0i32
-        assert ((status >> 8) & 255i32) == 0i32
+        std.r#test.wait_status(pid)?
     }
+    assert (status & 127i32) == 0i32
+    let code: i32 = (status >> 8) & 255i32
+    if code == EMFILE_SKIP_EXIT {
+        std.r#test.skip("RLIMIT_NOFILE > 65536 and prlimit could not lower it")
+    }
+    assert code == 0i32
 }
 
 test "multi-file parallel batch covers 64+ operands, errors, stdin barrier, and broken pipe" {
@@ -537,6 +545,55 @@ test "multi-file parallel batch covers 64+ operands, errors, stdin barrier, and 
         }
         provide { std.sys.Stdio.BrokenPipe } {
             assert exec_words(args) == 0u8
+        }
+        // Let f0.txt's initial flush succeed, then fail the second write_out (f1..f29 batch flush)
+        // with EPIPE: must return 0 without reporting missing.txt or sub, or reading stdin.
+        let st1 = std.sync.Shared.new_mutex<PipeBreakState>(PipeBreakState { writes: 0u64, rejected: "" })
+        defer std.sync.Shared.release_mutex(move st1)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(stdin_body)
+            let rc: u8 = provide { BreakPipeAfterStdio(1u64, st1) } { exec_words(args) }
+            assert rc == 0u8
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("f0.txt") && !out.contains("f1.txt")
+            assert std.sys.Stdio.Capture.stderr_bytes().len() == 0u64
+            assert std.sys.Stdio.Capture.stdin_left() == stdin_body.len()
+        }
+        let (w1, rej1): (u64, str) = pipe_break_snapshot(st1)
+        assert w1 == 2u64 && rej1.contains("f1.txt") && rej1.contains("f29.txt") && !rej1.contains("f30.txt")
+        // After missing.txt sets `bad`, a later EPIPE on the post-stdin batch (f30..f63) preserves exit 1.
+        let st_bad = std.sync.Shared.new_mutex<PipeBreakState>(PipeBreakState { writes: 0u64, rejected: "" })
+        defer std.sync.Shared.release_mutex(move st_bad)
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(stdin_body)
+            let rc: u8 = provide { BreakPipeAfterStdio(3u64, st_bad) } { exec_words(args) }
+            assert rc == 1u8
+        }
+        let (wb, rejb): (u64, str) = pipe_break_snapshot(st_bad)
+        assert wb == 4u64 && rejb.contains("f30.txt")
+        // All-valid run exceeding BATCH_MAX_FILES (no error operand to trigger a pre-error flush):
+        // on multi-worker Linux, write #2 must be the end-of-batch flush of the first 256 f1.txt rows,
+        // stopping strictly before the trailing f2.txt.
+        if supports_file_batch(std.os.target()) && std.os.cpu_count() > 1u64 && std.tasks.Tasks.width() > 1u64 {
+            let f0: str = std.path.join(root, "f0.txt")
+            let f1: str = std.path.join(root, "f1.txt")
+            let f2: str = std.path.join(root, "f2.txt")
+            // Each rendered f1 row is `f1.len() + 16` bytes (width 4 for 2,580 total bytes);
+            // ensure the whole 256-row batch fits under OUT_BUF_BYTES so line-449 end-of-batch flush fires.
+            if (f1.len() + 16u64) * BATCH_MAX_FILES < OUT_BUF_BYTES {
+                let valid_args: Vec<str> = [f0]
+                for _k in 0u64..BATCH_MAX_FILES { valid_args.push(f1.clone()) }
+                valid_args.push(f2.clone())
+                let st2 = std.sync.Shared.new_mutex<PipeBreakState>(PipeBreakState { writes: 0u64, rejected: "" })
+                defer std.sync.Shared.release_mutex(move st2)
+                provide { std.sys.Stdio.Capture } {
+                    let rc: u8 = provide { BreakPipeAfterStdio(1u64, st2) } { exec_words(valid_args) }
+                    assert rc == 0u8
+                    assert std.sys.Stdio.Capture.stderr_bytes().len() == 0u64
+                }
+                let (w2, rej2): (u64, str) = pipe_break_snapshot(st2)
+                assert w2 == 2u64 && std.text.count(rej2, f1) == BATCH_MAX_FILES && !rej2.contains(f2)
+            }
         }
     }
 }
@@ -738,4 +795,43 @@ test "count_batch_fd defers initial WouldBlock and clears O_NONBLOCK mid-stream"
         reaped = true
         assert (status & 127i32) == 0i32 && ((status >> 8) & 255i32) == 0i32
     }
+}
+
+priv struct PipeBreakState {
+    priv writes: u64,
+    priv rejected: str,
+}
+
+priv fn pipe_break_snapshot(state: std.sync.Shared<std.sync.Mutex<PipeBreakState>>) -> (u64, str) {
+    std.sync.Shared.with_mutex<PipeBreakState, (u64, str)>(state, |mut st: PipeBreakState| {
+        (st.writes, st.rejected.clone())
+    })
+}
+
+/// Forwards the first `allow` `write_out` calls to the outer `Stdio`, then fails with `EPIPE`
+/// while recording the first rejected payload so tests can verify exact flush boundaries.
+priv layer BreakPipeAfterStdio(allow: u64, state: std.sync.Shared<std.sync.Mutex<PipeBreakState>>): std.sys.Stdio
+    needs { std.sys.Stdio }
+{
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let reject: bool = std.sync.Shared.with_mutex<PipeBreakState, bool>(state, |mut st: PipeBreakState| {
+            st.writes += 1u64
+            if st.writes > allow {
+                if st.writes == allow + 1u64 { st.rejected = std.text.from_utf8_lossy(bytes) }
+                true
+            } else {
+                false
+            }
+        })
+        if reject { fail std.sys.io_of(std.os.EPIPE, "<stdout>") }
+        std.sys.Stdio.write_out(bytes)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+    fn eprintln(s: str) { std.sys.Stdio.eprintln(s) }
+    fn is_tty(fd: i32) -> bool { std.sys.Stdio.is_tty(fd) }
 }

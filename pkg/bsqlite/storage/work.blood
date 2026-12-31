@@ -10,9 +10,28 @@ priv struct MetaCache {
     priv bytes: Vec<std.bytes.Bytes>, priv tags: Vec<Option<MetaTag>>,
     priv buckets: Vec<Option<MetaSlotId>>, priv high: u64, priv free: Option<BlockId>,
 }
+priv struct PrivateFileFds {
+    priv read: std.os.Fd,
+    priv write: std.os.Fd,
+}
+priv const PRIVATE_FILE_FDS_KEY: std.hot.BoxKey<PrivateFileFds> =
+    std.hot.box_key<PrivateFileFds>()
+
 @derive(Copy)
 priv struct PrivateFile {
-    priv id: std.sys.FileId, priv read: i32, priv write: i32,
+    priv id: std.sys.FileId, priv slot: u64,
+}
+
+@inline
+priv fn claim_private_fds(
+    slot: u64,
+) -> (std.hot.BoxLease<PrivateFileFds>, PrivateFileFds) fails { Error } {
+    if slot == 0 { fail Error.Io }
+    let ticket = match std.hot.try_box_ticket<PrivateFileFds>(slot, PRIVATE_FILE_FDS_KEY) {
+        .Claimed(t) => move t,
+        .Busy | .Invalid => fail Error.Io,
+    }
+    std.hot.box_open(move ticket)
 }
 @derive(Copy, Eq)
 priv enum ScratchRole { Metadata, Bodies, Spool }
@@ -203,6 +222,7 @@ priv fn set_entry(mut w: Workspace, mut d: Directory, key: PageId, value: Option
 
 /// Flat directories gather keys once after a key-set change. A tiled
 /// directory is already ordered and has no resident key list.
+@inline
 priv fn order_dir(mut w: Workspace, d: Directory) fails { Error } {
     if d.mode is .Tiled { return }
     if d.kind is .Heads { ws_order_gather(mut w.heads, d.count)? }
@@ -223,46 +243,51 @@ priv fn scan_dir(d: Directory) -> DirScan {
 /// Yields the next key in strictly increasing order, repeatably, advancing the
 /// caller's cursor in place.
 priv fn next_entry(mut w: Workspace, d: Directory, mut scan: DirScan) -> Option<(PageId, Entry)> needs { std.sys.Fs } fails { Error } {
-    let start = scan
-    match start {
-        .Flat(pos) => {
-            let step: (Option<(PageId, Entry)>, u32) = ws_next_flat(mut w, d, pos)?
-            scan = .Flat(step.1)
-            step.0
-        }
-        .Tiled(radix) => {
-            let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
-            scan = .Tiled(step.1)
-            step.0
-        }
+    // Branch on .Flat directly so flat scans do not copy the RadixScan payload.
+    if scan is .Flat(pos) {
+        let step: (Option<(PageId, Entry)>, u32) = ws_next_flat(mut w, d, pos)?
+        scan = .Flat(step.1)
+        return step.0
     }
+    let .Tiled(radix) = scan else { fail Error.Corrupt }
+    let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
+    scan = .Tiled(step.1)
+    step.0
 }
 
 /// Yields the next entry in arbitrary order (no gather/sort on flat directories),
 /// advancing the caller's cursor in place.
 priv fn next_entry_raw(mut w: Workspace, d: Directory, mut scan: DirScan) -> Option<(PageId, Entry)> needs { std.sys.Fs } fails { Error } {
-    let start = scan
-    match start {
-        .Flat(pos) => {
-            let slots = if d.kind is .Heads { w.heads.slots.view_of() } else { w.source.slots.view_of() }
-            let i = pos.to_u64()
-            while i < slots.len {
-                let s = slots[i]
-                i += 1
-                if s.key is .Some(k) {
-                    scan = .Flat(i.to_u32())
+    if scan is .Flat(pos) {
+        if d.count == 0 { return .None }
+        let slots = if d.kind is .Heads { w.heads.slots.view_of() } else { w.source.slots.view_of() }
+        if d.count == 1 && pos == 0 && slots.len != 0 {
+            let ordered = if d.kind is .Heads { w.heads.ordered.view_of() } else { w.source.ordered.view_of() }
+            if ordered.len == 1 {
+                let k = ordered[0]
+                let s = slots[ws_flat_home(k) & (slots.len - 1)]
+                if s.key is .Some(sk) && sk.raw == k.raw {
+                    scan = .Flat(slots.len.to_u32())
                     return .Some((k, ws_decode(d.kind, s.code)?))
                 }
             }
-            scan = .Flat(i.to_u32())
-            .None
         }
-        .Tiled(radix) => {
-            let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
-            scan = .Tiled(step.1)
-            step.0
+        let i = pos.to_u64()
+        while i < slots.len {
+            let s = slots[i]
+            i += 1
+            if s.key is .Some(k) {
+                scan = .Flat(i.to_u32())
+                return .Some((k, ws_decode(d.kind, s.code)?))
+            }
         }
+        scan = .Flat(i.to_u32())
+        return .None
     }
+    let .Tiled(radix) = scan else { fail Error.Corrupt }
+    let step: (Option<(PageId, Entry)>, RadixScan) = ws_next_tiled(mut w, d, radix)?
+    scan = .Tiled(step.1)
+    step.0
 }
 
 /// Drops a whole directory: every tile bottom-up, then both backings, and the
@@ -272,7 +297,7 @@ priv fn drop_dir(mut w: Workspace, mut d: Directory) needs { std.sys.Fs } fails 
     match mode {
         .Flat => {
             // Each commit drops its heads: they keep their slots for the next.
-            if d.kind is .Heads { ws_flat_reset(mut w.heads) } else { ws_flat_clear(mut w, d.kind) }
+            if d.kind is .Heads { ws_flat_reset(mut w.heads, d.count) } else { ws_flat_clear(mut w, d.kind) }
         }
         .Tiled(root) => {
             ws_radix_free(mut w, root)?
@@ -371,14 +396,26 @@ priv fn spill_body(mut w: Workspace, spare: Option<BodyId>, id: PageId, page: [u
 /// spill file's (or memory buffer's) bytes back. Truncation only reclaims
 /// space; a failure leaves stale records no locator can reach, so it never
 /// fails the commit or rollback that tears the transaction down.
+@inline(always)
 priv fn reset_bodies(mut w: Workspace) needs { std.sys.Fs } {
-    if w.body_high != 0 {
-        if w.scratch.len() != 0 {
-            w.scratch[ws_role(.Bodies)] = std.bytes.Bytes.new()
-        } else if w.bodies is .Some(file) {
-            let _ = fd_io(file.write, |fd: std.os.Fd| -> Result<(), std.sys.IoError> {
-                try std.sys.Fs.truncate(fd, 0)
-            })
+    if w.body_high == 0 { return }
+    reset_bodies_slow(mut w)
+}
+
+@cold
+priv fn reset_bodies_slow(mut w: Workspace) needs { std.sys.Fs } {
+    if w.scratch.len() != 0 {
+        w.scratch[ws_role(.Bodies)] = std.bytes.Bytes.new()
+    } else if w.bodies is .Some(file) {
+        if file.slot != 0 {
+            match std.hot.try_box_ticket<PrivateFileFds>(file.slot, PRIVATE_FILE_FDS_KEY) {
+                .Claimed(ticket) => {
+                    let (lease, fds) = std.hot.box_open(move ticket)
+                    defer std.hot.box_restore(move lease, move fds)
+                    std.sys.Fs.truncate(fds.write, 0) ?? ()
+                }
+                .Busy | .Invalid => (),
+            }
         }
     }
     w.body_high = 0
@@ -421,13 +458,6 @@ priv fn ws_slot(w: Workspace, role: ScratchRole) -> Option<PrivateFile> {
     }
 }
 
-priv fn ws_need(w: Workspace, role: ScratchRole) -> PrivateFile fails { Error } {
-    match ws_slot(w, role) {
-        .Some(file) => file
-        .None => fail Error.Io
-    }
-}
-
 @inline
 priv fn ws_role(role: ScratchRole) -> u64 {
     match role {
@@ -466,10 +496,15 @@ priv fn ws_get(file: Option<PrivateFile>, mem: Vec<std.bytes.Bytes>, role: Scrat
 priv fn ws_close_slot(mut slot: Option<PrivateFile>) needs { std.sys.Fs } {
     let prior = slot
     slot = .None
-    if prior is .Some(held) {
-        let file = held
-        close_fd(mut file.read)
-        close_fd(mut file.write)
+    if prior is .Some(held) && held.slot != 0 {
+        match std.hot.try_box_into_inner<PrivateFileFds>(held.slot) {
+            .Some(fds) => {
+                let PrivateFileFds { read, write } = move fds
+                std.sys.close_quiet(move read)
+                std.sys.close_quiet(move write)
+            }
+            .None => (),
+        }
     }
 }
 
@@ -503,49 +538,61 @@ priv fn ws_unlinked(dir: str, leaf: str) -> PrivateFile needs { std.sys.Fs } fai
                 fail io_to_err(e)
             }
         }
-        errdefer std.sys.close_quiet(move wfd)
-        let created: std.sys.Stat = try {
-            verify_locked_path(name, wfd, .AllowAliases)?
-        } catch {
-            e => {
-                let made = try { std.sys.Fs.stat_fd(wfd)? } catch { _ => fail e }
-                if made.file_id() is .Some(held_id) { let _ = (try ws_unlink(name, held_id)).ok() }
-                fail e
+        let (id, rfd) = {
+            errdefer std.sys.close_quiet(move wfd)
+            let created: std.sys.Stat = try {
+                verify_locked_path(name, wfd, .AllowAliases)?
+            } catch {
+                e => {
+                    let made = try { std.sys.Fs.stat_fd(wfd)? } catch { _ => fail e }
+                    if made.file_id() is .Some(held_id) {
+                        let _ = (try ws_unlink(name, held_id)).ok()
+                    }
+                    fail e
+                }
+            }
+            let .Some(id) = created.file_id() else { fail Error.Io }
+            let rfd = try { std.sys.Fs.open(name, .ReadNonBlockNoFollow)? } catch {
+                e => { ws_unlink(name, id)?; fail io_to_err(e) }
+            }
+            errdefer std.sys.close_quiet(move rfd)
+            let reader = try { verify_locked_path(name, rfd, .AllowAliases)? } catch {
+                e => { ws_unlink(name, id)?; fail e }
+            }
+            if !same_regular_file(created, reader) {
+                let _ = (try ws_unlink(name, id)).ok()
+                fail Error.Io
+            }
+            ws_unlink(name, id)?
+            (id, move rfd)
+        }
+        let pair = PrivateFileFds { read: move rfd, write: move wfd }
+        match std.hot.try_box_new_shared_with_key(move pair, PRIVATE_FILE_FDS_KEY) {
+            .Ok(slot) => return PrivateFile { id, slot },
+            .Err(back) => {
+                let PrivateFileFds { read, write } = move back
+                std.sys.close_quiet(move read)
+                std.sys.close_quiet(move write)
+                fail Error.ResourceLimit
             }
         }
-        let .Some(id) = created.file_id() else { fail Error.Io }
-        let rfd = try { std.sys.Fs.open(name, .Read)? } catch {
-            e => { ws_unlink(name, id)?; fail io_to_err(e) }
-        }
-        errdefer std.sys.close_quiet(move rfd)
-        let reader = try { verify_locked_path(name, rfd, .AllowAliases)? } catch {
-            e => { ws_unlink(name, id)?; fail e }
-        }
-        if !same_regular_file(created, reader) {
-            let _ = (try ws_unlink(name, id)).ok()
-            fail Error.Io
-        }
-        ws_unlink(name, id)?
-        return PrivateFile { id, read: adopt_fd(move rfd), write: adopt_fd(move wfd) }
     }
     fail Error.Io
 }
 
 priv fn ws_read(file: PrivateFile, at: u64, len: u64, mut dst: std.bytes.Bytes) needs { std.sys.Fs } fails { Error } {
-    if file.read < 0 { fail Error.Io }
-    match fd_io(file.read, |fd: std.os.Fd| -> Result<(), Error> {
-        try read_exact(fd, at, len, mut dst)
-    }) {
+    let (lease, fds) = claim_private_fds(file.slot)?
+    defer std.hot.box_restore(move lease, move fds)
+    match (try read_exact(fds.read, at, len, mut dst)) {
         .Ok(_) => ()
         .Err(e) => if e is .Full { fail .Full } else { fail .Io }
     }
 }
 
 priv fn ws_write(file: PrivateFile, at: u64, src: [u8]) needs { std.sys.Fs } fails { Error } {
-    if file.write < 0 { fail Error.Io }
-    match fd_io(file.write, |fd: std.os.Fd| -> Result<(), Error> {
-        try write_exact(fd, at, src)
-    }) {
+    let (lease, fds) = claim_private_fds(file.slot)?
+    defer std.hot.box_restore(move lease, move fds)
+    match (try write_exact(fds.write, at, src)) {
         .Ok(_) => ()
         .Err(e) => if e is .Full { fail .Full } else { fail .Io }
     }
@@ -891,29 +938,62 @@ priv const WS_KEPT_SLOTS: u64 = 256
 /// Empty a dropped heads table in place: a commit's few keys keep their
 /// slots for the next transaction, while a table grown past WS_KEPT_SLOTS is
 /// released.
-priv fn ws_flat_reset(mut t: FlatTable) {
-    if t.slots.len() > WS_KEPT_SLOTS {
+priv fn ws_flat_reset(mut t: FlatTable, count: u64) {
+    let n = t.slots.len()
+    if n > WS_KEPT_SLOTS {
         t = FlatTable { slots: [], ordered: [] }
         return
+    }
+    if count == 0 {
+        t.ordered.clear()
+        return
+    }
+    if count == 1 && t.ordered.len() == 1 && n != 0 {
+        let k = t.ordered[0]
+        let i = ws_flat_home(k) & (n - 1)
+        if t.slots[i].key is .Some(sk) && sk.raw == k.raw {
+            t.slots[i] = FlatSlot { key: .None, code: 0 }
+            t.ordered.clear()
+            return
+        }
     }
     for slot in mut t.slots { slot = FlatSlot { key: .None, code: 0 } }
     t.ordered.clear()
 }
 
+@inline(always)
 priv fn ws_order_gather(mut t: FlatTable, count: u64) fails { Error } {
     if t.ordered.len() == count { return }
+    order_gather_slow(mut t, count)?
+}
+
+@inline(never)
+priv fn order_gather_slow(mut t: FlatTable, count: u64) fails { Error } {
     t.ordered.clear()
     for slot in t.slots {
         if slot.key is .Some(k) { t.ordered.push(k) }
     }
     if t.ordered.len() != count { fail Error.Corrupt }
-    t.ordered.sort()
+    t.ordered.sort_unstable()
 }
 
 @derive(Copy, Eq)
 priv enum FlatChange { Applied, Promote }
 
 priv fn ws_flat_change(mut t: FlatTable, mut d: Directory, key: PageId, code: u64, limit: u64) -> FlatChange fails { Error } {
+    // Invariant: d.count == 0 implies every retained slot in t.slots is .None.
+    if d.count == 0 {
+        if code == 0 { return .Applied }
+        if limit == 0 { return .Promote }
+        if t.slots.len() < 2 { ws_flat_grow(mut t)? }
+        let i = ws_flat_home(key) & (t.slots.len() - 1)
+        if t.slots[i].key is .Some { fail Error.Corrupt }
+        t.slots[i] = FlatSlot { key: .Some(key), code }
+        d.count = 1
+        t.ordered.clear()
+        t.ordered.push(key)
+        return .Applied
+    }
     if ws_flat_index(t.slots, key) is .Some(i) {
         if code != 0 {
             t.slots[i].code = code

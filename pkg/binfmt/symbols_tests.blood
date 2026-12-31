@@ -1,0 +1,1141 @@
+/// Pure unit tests for `pkg/binfmt/symbols.blood`: ELF64, Mach-O 64 (including `.dSYM`), and PE32+
+/// symbol bounds, `STT_GNU_IFUNC`, `.plt` / `__stubs` exclusion, `LC_FUNCTION_STARTS`, `.pdata`,
+/// build IDs, `offset_to_vaddr`, DWARF line lookup, zero-alloc `find`, limits, and malformed inputs.
+namespace binfmt
+
+@budget(max_heap_allocs: 0)
+priv fn probe_zero_alloc_find(s: Symbols, vaddr: u64, want: str) -> bool {
+    let .Some(hit) = s.find(vaddr) else { return false }
+    hit.name == want && hit.size > 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn probe_zero_alloc_meta(s: Symbols, file_off: u64) -> (u64, Option<u64>) {
+    (s.build_id().len(), s.offset_to_vaddr(file_off))
+}
+
+priv fn parse_err(image: [u8], options: Symbols.Options = Symbols.Options {}) -> Option<Symbols.Error> {
+    match (try Symbols.parse(image, options)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn push_cstr(mut tab: Vec<u8>, s: str) -> u32 {
+    let off = tab.len().to_u32()
+    tab.push_str(s)
+    tab.push(0u8)
+    off
+}
+
+priv fn make_line_section(addr: u64, span_bytes: u64, line_no: u64) -> Vec<u8> {
+    let prog: Vec<u8> = []
+    push_set_address(mut prog, addr)
+    if line_no > 1 {
+        prog.push(DW_LNS_ADVANCE_LINE)
+        push_sleb128(mut prog, (line_no - 1).to_i64())
+    }
+    push_uleb_op(mut prog, DW_LNS_SET_COLUMN, 7)
+    prog.push(DW_LNS_COPY)
+    // `line_unit` uses `min_inst = 4`.
+    push_uleb_op(mut prog, DW_LNS_ADVANCE_PC, span_bytes / 4)
+    push_extended(mut prog, 1, DW_LNE_END_SEQUENCE)
+    line_unit(4, prog.view_of())
+}
+
+priv fn push_elf_sym(mut out: Vec<u8>, name: u32, bind: u8, ty: u8, shndx: u16, value: u64, size: u64) {
+    out.push_u32_le(name)
+    out.push((bind << 4u8) | (ty & 0xFu8))
+    out.push(0u8)
+    out.push_u16_le(shndx)
+    out.push_u64_le(value)
+    out.push_u64_le(size)
+}
+
+priv fn make_gnu_note(kind: u32, desc: [u8], align_to: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(4)
+    out.push_u32_le(desc.len().to_u32())
+    out.push_u32_le(kind)
+    out.push_bytes(b"GNU\x00")
+    let _ = align(mut out, align_to, 0u8)
+    out.push_bytes(desc)
+    let _ = align(mut out, align_to, 0u8)
+    out
+}
+
+priv struct ElfSymSpec {
+    priv name: str
+    priv bind: u8
+    priv ty: u8
+    priv shndx: u16
+    priv value: u64
+    priv size: u64
+}
+
+priv struct ElfFixtureSpec {
+    priv e_type: u16 = ET_DYN
+    priv build_id: Vec<u8> = []
+    priv syms: Vec<ElfSymSpec> = []
+    priv dynsyms: Vec<ElfSymSpec> = []
+    priv xindex: Vec<u32> = []
+    priv debug_line: Vec<u8> = []
+    priv debug_line_flags: u64 = 0
+    priv debug_only: bool = false
+    priv include_symtab: bool = true
+    priv include_dynsym: bool = false
+    priv extra_note: Vec<u8> = []
+    priv extra_note_align: u64 = 8
+    priv nonalloc_note: Vec<u8> = []
+    priv overlap_ro_load: bool = false
+}
+
+priv fn make_shdr(name: u32, ty: u32, flags: u64, addr: u64, off: u64, size: u64, link: u32, addralign: u64, entsize: u64) -> Shdr {
+    Shdr {
+        sh_name: name,
+        sh_type: ty,
+        sh_flags: flags,
+        sh_addr: addr,
+        sh_offset: off,
+        sh_size: size,
+        sh_link: link,
+        sh_info: 0,
+        sh_addralign: addralign,
+        sh_entsize: entsize,
+    }
+}
+
+/// Builds a compact ELF64 image with sections:
+/// 0: NULL, 1: `.text` (`0x2000..0x2200`, file `0x1000` -> delta `0x1000`),
+/// 2: `.plt` (`0x2200..0x2240`), 3: `.plt.sec` (`0x2240..0x2280`), 4: `.iplt` (`0x2280..0x22A0`),
+/// 5: `.rodata` (`0x3000..0x3040`), plus optional notes, `.symtab`/`.strtab`, `.symtab_shndx`,
+/// `.dynsym`/`.dynstr`, `.debug_line`, and `.shstrtab`.
+priv fn build_elf_symbols_fixture(spec: ElfFixtureSpec) -> Vec<u8> {
+    let img: Vec<u8> = []
+    push_zeros(mut img, 64)
+    let ph_count: u64 = 1
+    if spec.overlap_ro_load { ph_count += 1 }
+    if !spec.build_id.is_empty() { ph_count += 1 }
+    if !spec.extra_note.is_empty() { ph_count += 1 }
+    let ph_off: u64 = 64
+    push_zeros(mut img, ph_count * 56)
+
+    let shstr: Vec<u8> = [0u8]
+    let n_text = push_cstr(mut shstr, ".text")
+    let n_plt = push_cstr(mut shstr, ".plt")
+    let n_plt_sec = push_cstr(mut shstr, ".plt.sec")
+    let n_iplt = push_cstr(mut shstr, ".iplt")
+    let n_ro = push_cstr(mut shstr, ".rodata")
+    let n_note = push_cstr(mut shstr, ".note.gnu.build-id")
+    let n_stapsdt = push_cstr(mut shstr, ".note.stapsdt")
+    let n_sym = push_cstr(mut shstr, ".symtab")
+    let n_str = push_cstr(mut shstr, ".strtab")
+    let n_xidx = push_cstr(mut shstr, ".symtab_shndx")
+    let n_dsym = push_cstr(mut shstr, ".dynsym")
+    let n_dstr = push_cstr(mut shstr, ".dynstr")
+    let n_dl = push_cstr(mut shstr, ".debug_line")
+    let n_shstr = push_cstr(mut shstr, ".shstrtab")
+
+    let note_off: u64 = 0
+    let note_len: u64 = 0
+    if !spec.build_id.is_empty() {
+        let _ = align(mut img, 4, 0u8)
+        let nb = make_gnu_note(NT_GNU_BUILD_ID, spec.build_id.view_of(), 4)
+        note_off = img.len()
+        note_len = nb.len()
+        img.push_bytes(nb.view_of())
+    }
+    let extra_off: u64 = 0
+    let extra_len: u64 = 0
+    if !spec.extra_note.is_empty() {
+        let _ = align(mut img, spec.extra_note_align, 0u8)
+        extra_off = img.len()
+        extra_len = spec.extra_note.len()
+        img.push_bytes(spec.extra_note.view_of())
+    }
+
+    let text_off: u64 = 0x1000
+    let code_ty: u32 = if spec.debug_only { SHT_NOBITS } else { 1u32 }
+    if !spec.debug_only {
+        if img.len() < text_off { push_zeros(mut img, text_off - img.len()) }
+        push_zeros(mut img, 0x300)
+    }
+
+    let shdrs: Vec<Shdr> = [
+        make_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0),
+        make_shdr(n_text, code_ty, SHF_ALLOC | SHF_EXECINSTR, 0x2000, text_off, 0x200, 0, 16, 0),
+        make_shdr(n_plt, code_ty, SHF_ALLOC | SHF_EXECINSTR, 0x2200, text_off + 0x200, 0x40, 0, 16, 0),
+        make_shdr(n_plt_sec, code_ty, SHF_ALLOC | SHF_EXECINSTR, 0x2240, text_off + 0x240, 0x40, 0, 16, 0),
+        make_shdr(n_iplt, code_ty, SHF_ALLOC | SHF_EXECINSTR, 0x2280, text_off + 0x280, 0x20, 0, 16, 0),
+        make_shdr(n_ro, code_ty, SHF_ALLOC, 0x3000, text_off + 0x2A0, 0x40, 0, 8, 0),
+    ]
+    if note_len > 0 {
+        shdrs.push(make_shdr(n_note, SHT_NOTE, SHF_ALLOC, note_off, note_off, note_len, 0, 4, 0))
+    }
+    if spec.include_symtab {
+        let strtab: Vec<u8> = [0u8]
+        let symbuf: Vec<u8> = []
+        push_elf_sym(mut symbuf, 0, 0, 0, 0, 0, 0)
+        for s in spec.syms {
+            let noff: u32 = if s.name.is_empty() { 0 } else { push_cstr(mut strtab, s.name) }
+            push_elf_sym(mut symbuf, noff, s.bind, s.ty, s.shndx, s.value, s.size)
+        }
+        let _ = align(mut img, 8, 0u8)
+        let sym_off = img.len()
+        img.push_bytes(symbuf.view_of())
+        let str_off = img.len()
+        img.push_bytes(strtab.view_of())
+        let sym_idx = shdrs.len().to_u32()
+        let str_idx = sym_idx + 1
+        shdrs.push(make_shdr(n_sym, SHT_SYMTAB, 0, 0, sym_off, symbuf.len(), str_idx, 8, 24))
+        shdrs.push(make_shdr(n_str, SHT_STRTAB, 0, 0, str_off, strtab.len(), 0, 1, 0))
+        if !spec.xindex.is_empty() {
+            let _ = align(mut img, 4, 0u8)
+            let xoff = img.len()
+            for v in spec.xindex { img.push_u32_le(v) }
+            shdrs.push(make_shdr(n_xidx, SHT_SYMTAB_SHNDX, 0, 0, xoff, spec.xindex.len() * 4, sym_idx, 4, 4))
+        }
+    }
+    if spec.include_dynsym {
+        let dstr: Vec<u8> = [0u8]
+        let dsym: Vec<u8> = []
+        push_elf_sym(mut dsym, 0, 0, 0, 0, 0, 0)
+        for s in spec.dynsyms {
+            let noff: u32 = if s.name.is_empty() { 0 } else { push_cstr(mut dstr, s.name) }
+            push_elf_sym(mut dsym, noff, s.bind, s.ty, s.shndx, s.value, s.size)
+        }
+        let _ = align(mut img, 8, 0u8)
+        let doff = img.len()
+        img.push_bytes(dsym.view_of())
+        let dsoff = img.len()
+        img.push_bytes(dstr.view_of())
+        let dstr_idx = (shdrs.len() + 1).to_u32()
+        shdrs.push(make_shdr(n_dsym, SHT_DYNSYM, SHF_ALLOC, 0, doff, dsym.len(), dstr_idx, 8, 24))
+        shdrs.push(make_shdr(n_dstr, SHT_STRTAB, SHF_ALLOC, 0, dsoff, dstr.len(), 0, 1, 0))
+    }
+    if !spec.nonalloc_note.is_empty() {
+        let _ = align(mut img, 4, 0u8)
+        let na_off = img.len()
+        img.push_bytes(spec.nonalloc_note.view_of())
+        shdrs.push(make_shdr(n_stapsdt, SHT_NOTE, 0, 0, na_off, spec.nonalloc_note.len(), 0, 4, 0))
+    }
+    if !spec.debug_line.is_empty() {
+        let dloff = img.len()
+        img.push_bytes(spec.debug_line.view_of())
+        shdrs.push(make_shdr(n_dl, 1, spec.debug_line_flags, 0, dloff, spec.debug_line.len(), 0, 1, 0))
+    }
+    let shstr_off = img.len()
+    img.push_bytes(shstr.view_of())
+    let shstr_idx = shdrs.len()
+    shdrs.push(make_shdr(n_shstr, SHT_STRTAB, 0, 0, shstr_off, shstr.len(), 0, 1, 0))
+
+    let _ = align(mut img, 8, 0u8)
+    let sh_off = img.len()
+    push_zeros(mut img, shdrs.len() * 64)
+    for i in 0..shdrs.len() { put_shdr(mut img, sh_off + i * 64, shdrs[i]) }
+
+    // Program headers.
+    let pi: u64 = 0
+    if spec.overlap_ro_load {
+        put_phdr(mut img, ph_off + pi * 56, PT_LOAD, 4, text_off, 0x9000, 0x100, 0x100, 0x1000)
+        pi += 1
+    }
+    if spec.debug_only {
+        // `p_offset` intentionally past EOF with `p_filesz == 0`, like `objcopy --only-keep-debug`.
+        put_phdr(mut img, ph_off + pi * 56, PT_LOAD, 5, 0x90000, 0x2000, 0, 0x300, 0x1000)
+    } else {
+        put_phdr(mut img, ph_off + pi * 56, PT_LOAD, 5, text_off, 0x2000, 0x2A0, 0x2A0, 0x1000)
+    }
+    pi += 1
+    if note_len > 0 {
+        put_phdr(mut img, ph_off + pi * 56, PT_NOTE, 4, note_off, note_off, note_len, note_len, 4)
+        pi += 1
+    }
+    if extra_len > 0 {
+        put_phdr(mut img, ph_off + pi * 56, PT_NOTE, 4, extra_off, extra_off, extra_len, extra_len, spec.extra_note_align)
+    }
+
+    // ELF64 header.
+    set_u32_le(mut img, 0, ELF_MAGIC)
+    set_u8(mut img, 4, ELF_CLASS64)
+    set_u8(mut img, 5, ELF_DATA_2LSB)
+    set_u8(mut img, 6, ELF_VERSION_CURRENT)
+    set_u16_le(mut img, 16, spec.e_type)
+    set_u16_le(mut img, 18, EM_X86_64)
+    set_u32_le(mut img, 20, 1)
+    set_u64_le(mut img, 24, 0x2000)
+    set_u64_le(mut img, 32, ph_off)
+    set_u64_le(mut img, 40, sh_off)
+    set_u16_le(mut img, 52, 64)
+    set_u16_le(mut img, 54, 56)
+    set_u16_le(mut img, 56, ph_count.to_u16())
+    set_u16_le(mut img, 58, 64)
+    set_u16_le(mut img, 60, shdrs.len().to_u16())
+    set_u16_le(mut img, 62, shstr_idx.to_u16())
+    img
+}
+
+priv struct MachSymSpec {
+    priv name: str
+    priv n_type: u8
+    priv n_sect: u8
+    priv n_desc: u16
+    priv n_value: u64
+}
+
+priv fn build_macho_symbols_fixture(
+    filetype: u32,
+    uuid_byte: u8,
+    fn_starts: [u8],
+    syms: [MachSymSpec],
+    debug_line: [u8],
+) -> Vec<u8> {
+    let is_dsym = filetype == MH_DSYM
+    let has_fs = !fn_starts.is_empty()
+    let has_dl = !debug_line.is_empty()
+    // `__TEXT` has 3 sections: 1=`__text`, 2=`__stubs`, 3=`__stub_helper`.
+    let text_cmd_sz: u64 = 72 + 3 * 80
+    let link_cmd_sz: u64 = 72
+    let dwarf_cmd_sz: u64 = if has_dl { 72 + 80 } else { 0 }
+    let uuid_cmd_sz: u64 = 24
+    let sym_cmd_sz: u64 = 24
+    let fs_cmd_sz: u64 = if has_fs { 16 } else { 0 }
+    let sizeofcmds = text_cmd_sz + link_cmd_sz + dwarf_cmd_sz + uuid_cmd_sz + sym_cmd_sz + fs_cmd_sz
+    let ncmds: u32 = 4 + (if has_dl { 1u32 } else { 0u32 }) + (if has_fs { 1u32 } else { 0u32 })
+
+    let img: Vec<u8> = []
+    push_zeros(mut img, 0x400)
+    let text_filesz: u64 = if is_dsym { 0 } else { 0x400 }
+    let text_vm: u64 = 0x1_0000_0000
+
+    let link_off = img.len()
+    let fs_off = img.len()
+    if has_fs { img.push_bytes(fn_starts) }
+    let _ = align(mut img, 8, 0u8)
+    let sym_off = img.len()
+    let strtab: Vec<u8> = [0u8]
+    push_zeros(mut img, syms.len() * NLIST64_LEN)
+    for i in 0..syms.len() {
+        let s = syms[i]
+        let strx: u32 = if s.name.is_empty() { 0 } else { push_cstr(mut strtab, s.name) }
+        let at = sym_off + i * NLIST64_LEN
+        put_nlist64(mut img, at, strx, s.n_type, s.n_sect, s.n_value)
+        set_u16_le(mut img, at + NLIST64_DESC_OFF, s.n_desc)
+    }
+    let str_off = img.len()
+    img.push_bytes(strtab.view_of())
+    let link_sz = img.len() - link_off
+
+    let dl_off = img.len()
+    if has_dl { img.push_bytes(debug_line) }
+
+    set_u32_le(mut img, 0, MH_MAGIC_64)
+    set_u32_le(mut img, 4, CPU_TYPE_ARM64)
+    set_u32_le(mut img, 12, filetype)
+    set_u32_le(mut img, 16, ncmds)
+    set_u32_le(mut img, 20, sizeofcmds.to_u32())
+
+    let at: u64 = 32
+    put_segment(mut img, at, "__TEXT", text_vm, 0x1000, 0, text_filesz, 3, 0)
+    put_section(mut img, at + 72, "__text", "__TEXT", text_vm + 0x300, 0xC0, if is_dsym { 0 } else { 0x300 }, 0x8000_0400)
+    put_section(mut img, at + 152, "__stubs", "__TEXT", text_vm + 0x3C0, 0x20, if is_dsym { 0 } else { 0x3C0 }, 0x8000_0408)
+    put_section(mut img, at + 232, "__stub_helper", "__TEXT", text_vm + 0x3E0, 0x20, if is_dsym { 0 } else { 0x3E0 }, 0x8000_0400)
+    at += text_cmd_sz
+
+    put_segment(mut img, at, "__LINKEDIT", text_vm + 0x1000, 0x1000, link_off, link_sz, 0, 0)
+    set_u32_le(mut img, at + SEGMENT64_INITPROT_OFF, 1)
+    at += link_cmd_sz
+
+    if has_dl {
+        put_segment(mut img, at, "__DWARF", text_vm + 0x2000, 0x1000, dl_off, debug_line.len(), 1, 0)
+        set_u32_le(mut img, at + SEGMENT64_INITPROT_OFF, 0)
+        put_section(mut img, at + 72, "__debug_line", "__DWARF", text_vm + 0x2000, debug_line.len(), dl_off.to_u32(), 0)
+        at += dwarf_cmd_sz
+    }
+
+    put_cmd(mut img, at, LC_UUID, 24)
+    for k in 0..16 { set_u8(mut img, at + 8 + k, uuid_byte) }
+    at += uuid_cmd_sz
+
+    put_cmd(mut img, at, LC_SYMTAB, 24)
+    set_u32_le(mut img, at + 8, sym_off.to_u32())
+    set_u32_le(mut img, at + 12, syms.len().to_u32())
+    set_u32_le(mut img, at + 16, str_off.to_u32())
+    set_u32_le(mut img, at + 20, strtab.len().to_u32())
+    at += sym_cmd_sz
+
+    if has_fs {
+        put_cmd(mut img, at, LC_FUNCTION_STARTS, 16)
+        set_u32_le(mut img, at + 8, fs_off.to_u32())
+        set_u32_le(mut img, at + 12, fn_starts.len().to_u32())
+    }
+    img
+}
+
+priv fn put_pe_section(mut img: Vec<u8>, at: u64, name: str, vsize: u32, va: u32, raw_sz: u32, raw_ptr: u32, chars: u32) {
+    patch_text(mut img, at, name)
+    set_u32_le(mut img, at + 8, vsize)
+    set_u32_le(mut img, at + 12, va)
+    set_u32_le(mut img, at + 16, raw_sz)
+    set_u32_le(mut img, at + 20, raw_ptr)
+    set_u32_le(mut img, at + 36, chars)
+}
+
+priv fn push_coff_sym(mut syms: Vec<u8>, mut strtab: Vec<u8>, name: str, val: u32, sec: u16, ty: u16, cls: u8, aux: u8) {
+    if name.len() <= 8 {
+        let start = syms.len()
+        push_zeros(mut syms, 8)
+        patch_text(mut syms, start, name)
+    } else {
+        let off = push_cstr(mut strtab, name)
+        syms.push_u32_le(0)
+        syms.push_u32_le(off)
+    }
+    syms.push_u32_le(val)
+    syms.push_u16_le(sec)
+    syms.push_u16_le(ty)
+    syms.push(cls)
+    syms.push(aux)
+}
+
+@derive(Copy)
+priv struct PeFixtureSpec {
+    priv machine: u16 = PE_MACHINE_AMD64
+    priv with_coff: bool = false
+    priv with_exports: bool = false
+    priv with_line: bool = false
+}
+
+/// Builds a PE32+ x86-64 (or ARM64) fixture at `ImageBase = 0x1_4000_0000` with:
+/// 1: `.text` (RVA `0x1000`, vsize `0x100`, raw `0x400..0x600`),
+/// 2: `.rdata` (RVA `0x2000`, vsize `0x200`, raw `0x600..0x800` - holds debug dir, RSDS, exports, xdata),
+/// 3: `.pdata` (RVA `0x3000`, vsize `0x100`, raw `0x800..0x900`),
+/// optional 4: `/<off>` `.debug_line` (RVA `0x4000`, padded to `0x100` raw bytes).
+priv fn build_pe_symbols_fixture(spec: PeFixtureSpec) -> Vec<u8> {
+    let machine = spec.machine
+    let with_coff = spec.with_coff
+    let with_exports = spec.with_exports
+    let with_line = spec.with_line
+    let base: u64 = 0x1_4000_0000
+    let pe_off: u64 = 0x40
+    let opt_sz: u64 = 112 + 16 * 8
+    let nsecs: u16 = if with_line { 4 } else { 3 }
+    let img: Vec<u8> = []
+    push_zeros(mut img, 0x900)
+
+    set_u16_le(mut img, 0, PE_DOS_MAGIC)
+    set_u32_le(mut img, 0x3C, pe_off.to_u32())
+    set_u32_le(mut img, pe_off, PE_SIGNATURE)
+    set_u16_le(mut img, pe_off + 4, machine)
+    set_u16_le(mut img, pe_off + 6, nsecs)
+    set_u16_le(mut img, pe_off + 20, opt_sz.to_u16())
+
+    let opt = pe_off + 24
+    set_u16_le(mut img, opt, PE32_PLUS_MAGIC)
+    set_u64_le(mut img, opt + 24, base)
+    set_u32_le(mut img, opt + 32, 0x1000)
+    set_u32_le(mut img, opt + 36, 0x100)
+    set_u32_le(mut img, opt + 56, 0x5000)
+    set_u32_le(mut img, opt + 60, 0x400)
+    set_u32_le(mut img, opt + 108, 16)
+    let dirs = opt + 112
+
+    // Debug directory at RVA 0x2000 (raw 0x600): 1 REPRO (ignored) + 1 CODEVIEW RSDS.
+    set_u32_le(mut img, dirs + PE_DIR_DEBUG * 8, 0x2000)
+    set_u32_le(mut img, dirs + PE_DIR_DEBUG * 8 + 4, 56)
+    set_u32_le(mut img, 0x600 + 12, 16)
+    set_u32_le(mut img, 0x61C + 12, PE_DEBUG_TYPE_CODEVIEW)
+    set_u32_le(mut img, 0x61C + 16, 30)
+    set_u32_le(mut img, 0x61C + 20, 0x2040)
+    set_u32_le(mut img, 0x61C + 24, 0x640)
+    patch_text(mut img, 0x640, "RSDS")
+    for k in 0..16 { set_u8(mut img, 0x644 + k, (k + 1).to_u8()) }
+    set_u32_le(mut img, 0x654, 7)
+    patch_text(mut img, 0x658, "a.pdb")
+
+    // `.pdata` at RVA 0x3000 (raw 0x800).
+    if machine == PE_MACHINE_AMD64 {
+        // Primary `UNWIND_INFO` (version 1, no flags) at RVA 0x2100 (raw 0x700).
+        set_u8(mut img, 0x700, 1u8)
+        // [0x1000, 0x1020) for `alpha`, [0x1080, 0x10A0) unnamed (bounds leaf `beta` at 0x1040),
+        // [0x10C0, 0x10E0) for exported `exp_fn`, plus trailing zero entry.
+        let rows: [(u32, u32); 3] = [(0x1000, 0x1020), (0x1080, 0x10A0), (0x10C0, 0x10E0)]
+        for r in 0..3 {
+            set_u32_le(mut img, 0x800 + r * 12, rows[r].0)
+            set_u32_le(mut img, 0x804 + r * 12, rows[r].1)
+            set_u32_le(mut img, 0x808 + r * 12, 0x2100)
+        }
+        set_u32_le(mut img, dirs + PE_DIR_EXCEPTION * 8, 0x3000)
+        set_u32_le(mut img, dirs + PE_DIR_EXCEPTION * 8 + 4, 48)
+    } else {
+        // ARM64: [0x1000, 0x1018) packed (flag=1, len=6 insns), [0x1040, 0x1060) xdata at RVA 0x2180 (len=8 insns).
+        set_u32_le(mut img, 0x800, 0x1000)
+        set_u32_le(mut img, 0x804, (6u32 << 2u32) | 1u32)
+        set_u32_le(mut img, 0x808, 0x1040)
+        set_u32_le(mut img, 0x80C, 0x2180)
+        set_u32_le(mut img, 0x780, 8u32)
+        set_u32_le(mut img, dirs + PE_DIR_EXCEPTION * 8, 0x3000)
+        set_u32_le(mut img, dirs + PE_DIR_EXCEPTION * 8 + 4, 16)
+    }
+
+    // Export directory at RVA 0x2080..0x2100 (raw 0x680..0x700).
+    if with_exports {
+        set_u32_le(mut img, dirs + PE_DIR_EXPORT * 8, 0x2080)
+        set_u32_le(mut img, dirs + PE_DIR_EXPORT * 8 + 4, 0x80)
+        // 4 functions: 0=alpha alias (0x1000), 1=exp_fn (0x10C0), 2=forwarder (0x20F0), 3=data (0x2040).
+        set_u32_le(mut img, 0x680 + 20, 4)
+        set_u32_le(mut img, 0x680 + 24, 4)
+        set_u32_le(mut img, 0x680 + 28, 0x20A8)
+        set_u32_le(mut img, 0x680 + 32, 0x20B8)
+        set_u32_le(mut img, 0x680 + 36, 0x20C8)
+        set_u32_le(mut img, 0x6A8, 0x1000)
+        set_u32_le(mut img, 0x6AC, 0x10C0)
+        set_u32_le(mut img, 0x6B0, 0x20F0)
+        set_u32_le(mut img, 0x6B4, 0x2040)
+        set_u32_le(mut img, 0x6B8, 0x20D0)
+        set_u32_le(mut img, 0x6BC, 0x20D8)
+        set_u32_le(mut img, 0x6C0, 0x20E0)
+        set_u32_le(mut img, 0x6C4, 0x20E8)
+        for k in 0..4 { set_u16_le(mut img, 0x6C8 + k * 2, k.to_u16()) }
+        patch_text(mut img, 0x6D0, "a_exp")
+        patch_text(mut img, 0x6D8, "exp_fn")
+        patch_text(mut img, 0x6E0, "fwd_fn")
+        patch_text(mut img, 0x6E8, "dat_fn")
+        patch_text(mut img, 0x6F0, "NTDLL.x")
+    }
+
+    let sec_at = opt + opt_sz
+    put_pe_section(mut img, sec_at, ".text", 0x100, 0x1000, 0x200, 0x400, PE_SCN_MEM_EXECUTE | PE_SCN_MEM_READ)
+    put_pe_section(mut img, sec_at + 40, ".rdata", 0x200, 0x2000, 0x200, 0x600, PE_SCN_MEM_READ)
+    put_pe_section(mut img, sec_at + 80, ".pdata", 0x100, 0x3000, 0x100, 0x800, PE_SCN_MEM_READ)
+
+    let strtab: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    if with_line {
+        let dl = make_line_section(base + 0x1000, 0x20, 42)
+        let dl_off = img.len()
+        img.push_bytes(dl.view_of())
+        let _ = align(mut img, 0x100, 0u8)
+        let dl_raw = img.len() - dl_off
+        let dl_name_off = push_cstr(mut strtab, ".debug_line")
+        put_pe_section(mut img, sec_at + 120, "/$dl_name_off", dl.len().to_u32(), 0x4000, dl_raw.to_u32(), dl_off.to_u32(), PE_SCN_MEM_READ)
+    }
+
+    let syms: Vec<u8> = []
+    if with_coff {
+        // Section-definition symbol with 1 aux record (must be skipped, including its aux slot).
+        push_coff_sym(mut syms, mut strtab, ".text", 0, 1, 0, PE_SYM_CLASS_STATIC, 1)
+        push_coff_sym(mut syms, mut strtab, "fakeaux", 0x10, 1, 0x20, PE_SYM_CLASS_EXTERNAL, 0)
+        push_coff_sym(mut syms, mut strtab, "alpha", 0, 1, 0x20, PE_SYM_CLASS_EXTERNAL, 0)
+        push_coff_sym(mut syms, mut strtab, "beta_long_leaf_symbol", 0x40, 1, 0x20, PE_SYM_CLASS_STATIC, 0)
+        push_coff_sym(mut syms, mut strtab, "static_d", 0x50, 1, 0, PE_SYM_CLASS_STATIC, 0)
+        push_coff_sym(mut syms, mut strtab, "ro_data", 0, 2, 0, PE_SYM_CLASS_EXTERNAL, 0)
+    }
+    if with_coff || with_line {
+        let sym_ptr = img.len()
+        let nsyms = syms.len() / PE_COFF_SYM_LEN
+        img.push_bytes(syms.view_of())
+        set_u32_le(mut strtab, 0, strtab.len().to_u32())
+        img.push_bytes(strtab.view_of())
+        set_u32_le(mut img, pe_off + 12, sym_ptr.to_u32())
+        set_u32_le(mut img, pe_off + 16, nsyms.to_u32())
+    }
+    img
+}
+
+test "elf64 resolves exact bounds, ifunc, padding, plt exclusion, build id, and zero-alloc find" {
+    let long_name = "blood$$pkg.example.compute_long_symbol$$0123456789abcdef"
+    let bid: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 1u8, 2u8, 3u8, 4u8]
+    let prop_note = make_gnu_note(NT_GNU_PROPERTY_TYPE_0, b"\x02\x80\x00\xc0\x04\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00", 8)
+    let img = build_elf_symbols_fixture(ElfFixtureSpec {
+        build_id: bid.clone(),
+        extra_note: prop_note,
+        extra_note_align: 8,
+        overlap_ro_load: true,
+        debug_line: make_line_section(0x2000, 0x14, 19),
+        include_dynsym: true,
+        syms: [
+            ElfSymSpec { name: long_name.clone(), bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 0x14 },
+            ElfSymSpec { name: "weak_alias", bind: STB_WEAK, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 0x14 },
+            // Unsized alias at same start must not swallow padding [0x2014, 0x2020).
+            ElfSymSpec { name: "unsized_alias", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 0 },
+            // GNU IFUNC resolver (global IFUNC beats local FUNC; global FUNC beats global IFUNC).
+            ElfSymSpec { name: "memcpy", bind: STB_GLOBAL, ty: STT_GNU_IFUNC, shndx: 1, value: 0x2020, size: 0x10 },
+            ElfSymSpec { name: "__memcpy_local", bind: STB_LOCAL, ty: STT_FUNC, shndx: 1, value: 0x2020, size: 0x10 },
+            ElfSymSpec { name: "ifunc_tie_fn", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2040, size: 0x10 },
+            ElfSymSpec { name: "ifunc_tie_i", bind: STB_GLOBAL, ty: STT_GNU_IFUNC, shndx: 1, value: 0x2040, size: 0x10 },
+            // Unsized function stopped by an embedded STT_OBJECT at 0x2080.
+            ElfSymSpec { name: "_start", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2060, size: 0 },
+            ElfSymSpec { name: "lit_pool", bind: STB_LOCAL, ty: STT_OBJECT, shndx: 1, value: 0x2080, size: 8 },
+            // Unsized function at 0x2090 stopped by unnamed STT_FUNC at 0x20B0.
+            ElfSymSpec { name: "asm_fn", bind: STB_LOCAL, ty: STT_FUNC, shndx: 1, value: 0x2090, size: 0 },
+            ElfSymSpec { name: "", bind: STB_LOCAL, ty: STT_FUNC, shndx: 1, value: 0x20B0, size: 0x10 },
+            // Oversized symbol clamped to `.text` end (0x2200), never bleeding into `.plt`.
+            ElfSymSpec { name: "tail_fn", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x21F0, size: 0x80 },
+            // Excluded: `.plt`, `.plt.sec`, `.iplt`, `.rodata`, `SHN_UNDEF` canonical PLT, `STT_NOTYPE`.
+            ElfSymSpec { name: "puts@plt", bind: STB_LOCAL, ty: STT_FUNC, shndx: 2, value: 0x2200, size: 0x10 },
+            ElfSymSpec { name: "exit@plt", bind: STB_LOCAL, ty: STT_FUNC, shndx: 3, value: 0x2240, size: 0x10 },
+            ElfSymSpec { name: "iplt_fn", bind: STB_LOCAL, ty: STT_FUNC, shndx: 4, value: 0x2280, size: 0x10 },
+            ElfSymSpec { name: "ro_sym", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 5, value: 0x3000, size: 0x10 },
+            ElfSymSpec { name: "printf", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 0, value: 0x2210, size: 0x10 },
+            ElfSymSpec { name: "$$x", bind: STB_LOCAL, ty: 0, shndx: 1, value: 0x2018, size: 0 },
+        ],
+        dynsyms: [
+            // `.symtab` wins over `.dynsym` on identical `(start, size, bind, type)`.
+            ElfSymSpec { name: "aaa_dyn_dup", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 0x14 },
+            ElfSymSpec { name: "dyn_only", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2100, size: 0x10 },
+        ],
+    })
+
+    let syms = Symbols.parse(img.view_of())?
+    assert std.bytes.eq(syms.build_id(), bid.view_of())
+    assert probe_zero_alloc_find(syms, 0x2004, long_name)
+    assert probe_zero_alloc_meta(syms, 0x1004) == (8, .Some(0x2004))
+    assert syms.offset_to_vaddr(0x0FFF) is .None
+    assert syms.offset_to_vaddr(0x12A0) is .None
+
+    let h0 = syms.find(0x2013) ?? fail TestError.Bad
+    assert h0.name == long_name && h0.start == 0x2000 && h0.size == 0x14 && h0.bound == .Exact
+    assert syms.find(0x1FFF) is .None
+    assert syms.find(0x2014) is .None
+    assert syms.find(0x201F) is .None
+
+    let hm = syms.find(0x2020) ?? fail TestError.Bad
+    assert hm.name == "memcpy" && hm.bound == .Exact
+    let ht = syms.find(0x2040) ?? fail TestError.Bad
+    assert ht.name == "ifunc_tie_fn"
+
+    let hs = syms.find(0x207F) ?? fail TestError.Bad
+    assert hs.name == "_start" && hs.size == 0x20 && hs.bound == .Inferred
+    assert syms.find(0x2080) is .None
+
+    let ha = syms.find(0x20AF) ?? fail TestError.Bad
+    assert ha.name == "asm_fn" && ha.size == 0x20 && ha.bound == .Inferred
+    assert syms.find(0x20B0) is .None
+
+    let hd = syms.find(0x2105) ?? fail TestError.Bad
+    assert hd.name == "dyn_only"
+
+    let htail = syms.find(0x21FF) ?? fail TestError.Bad
+    assert htail.name == "tail_fn" && htail.size == 0x10 && htail.bound == .Inferred
+    assert syms.find(0x2200) is .None
+    assert syms.find(0x2210) is .None
+    assert syms.find(0x2240) is .None
+    assert syms.find(0x2280) is .None
+    assert syms.find(0x3000) is .None
+
+    let lh = syms.find_line(0x2008) ?? fail TestError.Bad
+    assert lh.path == "src/a.blood" && lh.line == 19 && lh.column == 7
+    assert syms.find_line(0x2014) is .None
+
+    let no_lines = Symbols.parse(img.view_of(), Symbols.Options { include_lines: false, max_debug_line_bytes: 1 })?
+    assert no_lines.find_line(0x2008) is .None
+    assert parse_err(img.view_of(), Symbols.Options { max_debug_line_bytes: 1 }) is .Some(.TooLarge)
+}
+
+test "elf64 handles nested, same-start, dynsym-only, SHN_XINDEX, debug-only, and DWARF v5" {
+    let outer_name = "outer_function_with_name_longer_than_sso"
+    let nested = build_elf_symbols_fixture(ElfFixtureSpec {
+        syms: [
+            ElfSymSpec { name: outer_name.clone(), bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 0x100 },
+            ElfSymSpec { name: "inner", bind: STB_LOCAL, ty: STT_FUNC, shndx: 1, value: 0x2020, size: 0x20 },
+            // Unsized nested entry stops at `outer`'s end (0x2100), not `after` (0x2140).
+            ElfSymSpec { name: "alt_tail", bind: STB_LOCAL, ty: STT_FUNC, shndx: 1, value: 0x20C0, size: 0 },
+            ElfSymSpec { name: "short_same", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2140, size: 0x10 },
+            ElfSymSpec { name: "wide_same", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2140, size: 0x40 },
+        ],
+    })
+    let ns = Symbols.parse(nested.view_of())?
+    assert probe_zero_alloc_find(ns, 0x2050, outer_name)
+    let ho = ns.find(0x2050) ?? fail TestError.Bad
+    assert ho.start == 0x2000 && ho.size == 0x100
+    assert (ns.find(0x2025) ?? fail TestError.Bad).name == "inner"
+    let halt = ns.find(0x20F0) ?? fail TestError.Bad
+    assert halt.name == "alt_tail" && halt.size == 0x40 && halt.bound == .Inferred
+    assert ns.find(0x2100) is .None
+    assert (ns.find(0x2145) ?? fail TestError.Bad).name == "short_same"
+    assert (ns.find(0x2160) ?? fail TestError.Bad).name == "wide_same"
+
+    // `.dynsym`-only + DWARF v5 header (unsupported line table leaves `find_line` as `.None`).
+    let dyn_img = build_elf_symbols_fixture(ElfFixtureSpec {
+        include_symtab: false,
+        include_dynsym: true,
+        dynsyms: [ElfSymSpec { name: "exported", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 8 }],
+        debug_line: [6u8, 0u8, 0u8, 0u8, 5u8, 0u8, 8u8, 0u8, 0u8, 0u8],
+    })
+    let ds = Symbols.parse(dyn_img.view_of())?
+    assert (ds.find(0x2000) ?? fail TestError.Bad).name == "exported"
+    assert ds.find_line(0x2000) is .None
+
+    // Compressed `.debug_line` carrying a decodable program is skipped (and not charged to the line budget).
+    let comp_img = build_elf_symbols_fixture(ElfFixtureSpec {
+        syms: [ElfSymSpec { name: "f", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 8 }],
+        debug_line: make_line_section(0x2000, 8, 11),
+        debug_line_flags: SHF_COMPRESSED,
+    })
+    assert Symbols.parse(comp_img.view_of())?.find_line(0x2000) is .None
+    assert Symbols.parse(comp_img.view_of(), Symbols.Options { max_debug_line_bytes: 1 })?.find_line(0x2000) is .None
+
+    // `SHN_XINDEX` + `--only-keep-debug` (`SHT_NOBITS` `.text`, `p_filesz == 0`, `p_offset` past EOF).
+    let dbg_img = build_elf_symbols_fixture(ElfFixtureSpec {
+        debug_only: true,
+        build_id: [0u8, 0u8, 0u8, 0u8],
+        syms: [ElfSymSpec { name: "xidx_fn", bind: STB_GLOBAL, ty: STT_FUNC, shndx: SHN_XINDEX, value: 0x2010, size: 0x10 }],
+        xindex: [0u32, 1u32],
+        debug_line: make_line_section(0x2010, 0x10, 5),
+    })
+    let dbs = Symbols.parse(dbg_img.view_of())?
+    assert dbs.build_id().is_empty()
+    assert dbs.offset_to_vaddr(0x1010) is .None
+    assert (dbs.find(0x2014) ?? fail TestError.Bad).name == "xidx_fn"
+    assert (dbs.find_line(0x2014) ?? fail TestError.Bad).line == 5
+}
+
+test "elf64 rejects stripped, unsupported, malformed, and over-limit images" {
+    let stripped = build_elf_symbols_fixture(ElfFixtureSpec {
+        build_id: [0xABu8, 0xCDu8],
+        include_symtab: false,
+    })
+    let se = parse_err(stripped.view_of()) ?? fail TestError.Bad
+    assert se == Symbols.Error.Stripped { build_id: [0xABu8, 0xCDu8] }
+    assert "$se" == "binary has no function symbols (build id abcd)"
+    assert "${Symbols.Error.UnknownFormat}" == "unknown or unsupported binary format"
+    assert "${Symbols.Error.Malformed { at: 12 }}" == "malformed binary image at byte 12"
+    let tl = Symbols.Error.TooLarge { message: "x" }
+    assert "$tl" == "binary exceeds symbol limit: x"
+
+    assert parse_err(b"") is .Some(.UnknownFormat)
+    assert parse_err(b"not a binary") is .Some(.UnknownFormat)
+    assert parse_err(b"\x7fELF\x02\x01") is .Some(.Malformed)
+
+    let rel = build_elf_symbols_fixture(ElfFixtureSpec { e_type: ET_REL })
+    assert parse_err(rel.view_of()) is .Some(.UnknownFormat)
+    let elf32 = rel.clone()
+    set_u8(mut elf32, 4, 1)
+    assert parse_err(elf32.view_of()) is .Some(.UnknownFormat)
+    let elf_be = rel.clone()
+    set_u8(mut elf_be, 5, 2)
+    assert parse_err(elf_be.view_of()) is .Some(.UnknownFormat)
+
+    // Conflicting `NT_GNU_BUILD_ID`, unpadded zero-desc name, and partial trailing desc padding.
+    let conflict = build_elf_symbols_fixture(ElfFixtureSpec {
+        build_id: [1u8, 2u8, 3u8, 4u8],
+        extra_note: make_gnu_note(NT_GNU_BUILD_ID, b"\x09\x09\x09\x09", 4),
+        extra_note_align: 4,
+    })
+    assert parse_err(conflict.view_of()) is .Some(.Malformed)
+    let unpad_name = build_elf_symbols_fixture(ElfFixtureSpec {
+        extra_note: [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 'x'],
+        extra_note_align: 4,
+    })
+    assert parse_err(unpad_name.view_of()) is .Some(.Malformed)
+    let part_pad = build_elf_symbols_fixture(ElfFixtureSpec {
+        extra_note: [4u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 9u8, 0u8, 0u8, 0u8, 'G', 'N', 'U', 0u8, 0x55u8, 0u8],
+        extra_note_align: 4,
+    })
+    assert parse_err(part_pad.view_of()) is .Some(.Malformed)
+
+    // Non-alloc `SHT_NOTE` (e.g. `.note.stapsdt`) with > 1,024 entries does not trip the note cap;
+    // marking the same section `SHF_ALLOC` does, and 600 notes in both `PT_NOTE` and `SHT_NOTE` are
+    // not double-charged against one 1,024-entry budget.
+    let many_notes = Vec.filled(1_100 * 12, 0u8)
+    let na_img = build_elf_symbols_fixture(ElfFixtureSpec {
+        build_id: [0xCAu8, 0xFEu8, 0x01u8, 0x02u8],
+        syms: [ElfSymSpec { name: "f", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 8 }],
+        nonalloc_note: many_notes,
+    })
+    let na_syms = Symbols.parse(na_img.view_of())?
+    assert std.bytes.eq(na_syms.build_id(), b"\xCA\xFE\x01\x02")
+    assert (na_syms.find(0x2000) ?? fail TestError.Bad).name == "f"
+    let na_sh = (u64_le(na_img.view_of(), 40) ?? fail TestError.Bad) + 9 * 64
+    let alloc_over = na_img.clone()
+    set_u64_le(mut alloc_over, na_sh + 8, SHF_ALLOC)
+    assert parse_err(alloc_over.view_of()) is .Some(.TooLarge)
+    let shared_600 = alloc_over.clone()
+    let na_off = u64_le(shared_600.view_of(), na_sh + 24) ?? fail TestError.Bad
+    set_u64_le(mut shared_600, na_sh + 32, 600 * 12)
+    set_u64_le(mut shared_600, 64 + 56 + 8, na_off)
+    set_u64_le(mut shared_600, 64 + 56 + 32, 600 * 12)
+    set_u64_le(mut shared_600, 64 + 56 + 40, 600 * 12)
+    assert Symbols.parse(shared_600.view_of())?.find(0x2000) is .Some
+
+    // Missing `SHT_SYMTAB_SHNDX`, out-of-range `st_shndx`, overflowing `st_value + st_size`.
+    let no_xidx = build_elf_symbols_fixture(ElfFixtureSpec {
+        syms: [ElfSymSpec { name: "f", bind: STB_GLOBAL, ty: STT_FUNC, shndx: SHN_XINDEX, value: 0x2000, size: 4 }],
+    })
+    assert parse_err(no_xidx.view_of()) is .Some(.Malformed)
+    let bad_shndx = build_elf_symbols_fixture(ElfFixtureSpec {
+        syms: [ElfSymSpec { name: "f", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 99, value: 0x2000, size: 4 }],
+    })
+    assert parse_err(bad_shndx.view_of()) is .Some(.Malformed)
+    let ovf = build_elf_symbols_fixture(ElfFixtureSpec {
+        syms: [ElfSymSpec { name: "f", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: std.u64.MAX }],
+    })
+    assert parse_err(ovf.view_of()) is .Some(.Malformed)
+
+    // Truncated `PT_NOTE`, `p_memsz < p_filesz`, bad `e_shstrndx`, duplicate `SHT_SYMTAB`, bad `sh_entsize`,
+    // non-STRTAB `sh_link`, and unterminated symbol name.
+    let base = build_elf_symbols_fixture(ElfFixtureSpec {
+        build_id: [1u8, 2u8, 3u8, 4u8],
+        syms: [
+            ElfSymSpec { name: "alpha", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 8 },
+            ElfSymSpec { name: "beta", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2010, size: 8 },
+        ],
+    })
+    let bad_note = base.clone()
+    set_u64_le(mut bad_note, 64 + 56 + 32, 6)
+    assert parse_err(bad_note.view_of()) is .Some(.Malformed)
+
+    let bad_load = base.clone()
+    set_u64_le(mut bad_load, 64 + 40, 1)
+    assert parse_err(bad_load.view_of()) is .Some(.Malformed)
+
+    let bad_shstr = base.clone()
+    set_u16_le(mut bad_shstr, 62, 99)
+    assert parse_err(bad_shstr.view_of()) is .Some(.Malformed)
+
+    let sh_off = u64_le(base.view_of(), 40) ?? fail TestError.Bad
+    let sym_sh = sh_off + 7 * 64
+    let str_sh = sh_off + 8 * 64
+    let bad_ent = base.clone()
+    set_u64_le(mut bad_ent, sym_sh + 56, 16)
+    assert parse_err(bad_ent.view_of()) is .Some(.Malformed)
+
+    let dup_sym = base.clone()
+    set_u32_le(mut dup_sym, sh_off + 5 * 64 + 4, SHT_SYMTAB)
+    assert parse_err(dup_sym.view_of()) is .Some(.Malformed)
+
+    let bad_link = base.clone()
+    set_u32_le(mut bad_link, str_sh + 4, 1)
+    assert parse_err(bad_link.view_of()) is .Some(.Malformed)
+
+    let str_off = u64_le(base.view_of(), str_sh + 24) ?? fail TestError.Bad
+    let str_sz = u64_le(base.view_of(), str_sh + 32) ?? fail TestError.Bad
+    let unterm = base.clone()
+    set_u8(mut unterm, str_off + str_sz - 1, 'z')
+    assert parse_err(unterm.view_of()) is .Some(.Malformed)
+
+    // Out-of-bounds `.debug_line` fails `Malformed` when `include_lines` is true, and is skipped when false.
+    let with_dl = build_elf_symbols_fixture(ElfFixtureSpec {
+        syms: [ElfSymSpec { name: "f", bind: STB_GLOBAL, ty: STT_FUNC, shndx: 1, value: 0x2000, size: 8 }],
+        debug_line: make_line_section(0x2000, 8, 2),
+    })
+    let dl_sh_off = (u64_le(with_dl.view_of(), 40) ?? fail TestError.Bad) + 8 * 64
+    set_u64_le(mut with_dl, dl_sh_off + 32, 0x99999)
+    assert parse_err(with_dl.view_of()) is .Some(.Malformed)
+    let no_dl = Symbols.parse(with_dl.view_of(), Symbols.Options { include_lines: false })?
+    assert no_dl.find(0x2000) is .Some && no_dl.find_line(0x2000) is .None
+
+    // Limits: `max_file_bytes`, `max_symbols` (2 passes despite `STN_UNDEF` + 3 PLT sections), `max_name_bytes`.
+    assert parse_err(base.view_of(), Symbols.Options { max_file_bytes: base.len() - 1 }) is .Some(.TooLarge)
+    assert Symbols.parse(base.view_of(), Symbols.Options { max_symbols: 2, max_name_bytes: 9 })?.find(0x2000) is .Some
+    assert parse_err(base.view_of(), Symbols.Options { max_symbols: 1 }) is .Some(.TooLarge)
+    assert parse_err(base.view_of(), Symbols.Options { max_name_bytes: 8 }) is .Some(.TooLarge)
+
+    // Repeated strtab offset is charged per candidate (blocks strtab amplification).
+    let sym_off = u64_le(base.view_of(), sym_sh + 24) ?? fail TestError.Bad
+    let amp = base.clone()
+    set_u32_le(mut amp, sym_off + 48, 1)
+    assert parse_err(amp.view_of(), Symbols.Options { max_name_bytes: 9 }) is .Some(.TooLarge)
+    assert Symbols.parse(amp.view_of(), Symbols.Options { max_name_bytes: 10 })?.find(0x2010) is .Some
+
+    // Invalid UTF-8 expands 1 byte to 3-byte U+FFFD and is charged against `max_name_bytes`.
+    let bad_utf8 = base.clone()
+    set_u8(mut bad_utf8, str_off + 1, 0xFFu8)
+    assert parse_err(bad_utf8.view_of(), Symbols.Options { max_name_bytes: 10 }) is .Some(.TooLarge)
+    assert Symbols.parse(bad_utf8.view_of(), Symbols.Options { max_name_bytes: 11 })?.find(0x2000) is .Some
+}
+
+test "macho64 bounds symbols with LC_FUNCTION_STARTS, skips stubs, and reads dSYM" {
+    let text_vm: u64 = 0x1_0000_0000
+    // Function starts: 0x300 (_foo), +0x40 = 0x340 (unnamed!), +0x20 = 0x360 (_local), 0 terminator.
+    let fs: Vec<u8> = []
+    push_uleb128(mut fs, 0x300)
+    push_uleb128(mut fs, 0x40)
+    push_uleb128(mut fs, 0x20)
+    fs.push(0u8)
+    let syms: Vec<MachSymSpec> = [
+        MachSymSpec { name: "_foo", n_type: N_SECT | N_EXT, n_sect: 1, n_desc: 0, n_value: text_vm + 0x300 },
+        MachSymSpec { name: "_foo_weak", n_type: N_SECT | N_EXT, n_sect: 1, n_desc: N_WEAK_DEF, n_value: text_vm + 0x300 },
+        MachSymSpec { name: "_local", n_type: N_SECT, n_sect: 1, n_desc: 0, n_value: text_vm + 0x360 },
+        MachSymSpec { name: "_pext", n_type: N_SECT | N_EXT | N_PEXT, n_sect: 1, n_desc: 0, n_value: text_vm + 0x360 },
+        MachSymSpec { name: "stab_skip", n_type: 0x24u8, n_sect: 1, n_desc: 0, n_value: text_vm + 0x340 },
+        MachSymSpec { name: "_abs_skip", n_type: N_ABS | N_EXT, n_sect: 0, n_desc: 0, n_value: text_vm + 0x340 },
+        MachSymSpec { name: "_stub_sym", n_type: N_SECT | N_EXT, n_sect: 2, n_desc: 0, n_value: text_vm + 0x3C0 },
+        MachSymSpec { name: "_helper_sym", n_type: N_SECT, n_sect: 3, n_desc: 0, n_value: text_vm + 0x3E0 },
+    ]
+    let img = build_macho_symbols_fixture(MH_EXECUTE, 0x42, fs.view_of(), syms.view_of(), b"")
+    let parsed = Symbols.parse(img.view_of())?
+    assert parsed.build_id().len() == 16 && parsed.build_id()[0] == 0x42u8
+    assert parsed.offset_to_vaddr(0x310) == .Some(text_vm + 0x310)
+
+    let hf = parsed.find(text_vm + 0x33F) ?? fail TestError.Bad
+    assert hf.name == "_foo" && hf.start == text_vm + 0x300 && hf.size == 0x40 && hf.bound == .Inferred
+    // Unnamed function at 0x340..0x360 from `LC_FUNCTION_STARTS` must not blame `_foo`.
+    assert parsed.find(text_vm + 0x340) is .None
+    assert parsed.find(text_vm + 0x35F) is .None
+    // `_pext` beats local `_local` and stops at `__text` end (0x3C0), before `__stubs`.
+    let hp = parsed.find(text_vm + 0x3BF) ?? fail TestError.Bad
+    assert hp.name == "_pext" && hp.size == 0x60 && hp.bound == .Inferred
+    assert parsed.find(text_vm + 0x3C0) is .None
+    assert parsed.find(text_vm + 0x3E0) is .None
+
+    // `MH_DSYM` (`__TEXT` filesize 0) + `__DWARF,__debug_line`.
+    let dl = make_line_section(text_vm + 0x300, 0x20, 77)
+    let dsym = build_macho_symbols_fixture(MH_DSYM, 0x00, b"", syms.view_of(), dl.view_of())
+    let dp = Symbols.parse(dsym.view_of())?
+    assert dp.build_id().is_empty()
+    assert dp.offset_to_vaddr(0x300) is .None
+    assert (dp.find(text_vm + 0x304) ?? fail TestError.Bad).name == "_foo"
+    assert (dp.find_line(text_vm + 0x304) ?? fail TestError.Bad).line == 77
+
+    // Stripped (only `LC_FUNCTION_STARTS`, no named symbols) preserves UUID.
+    let stripped = build_macho_symbols_fixture(MH_EXECUTE, 0x11, fs.view_of(), [], b"")
+    let .Some(.Stripped { build_id: m_bid }) = parse_err(stripped.view_of()) else { fail TestError.Bad }
+    assert m_bid.len() == 16 && m_bid[15] == 0x11u8
+
+    // Universal and `MH_OBJECT` -> `UnknownFormat`.
+    let fat: [u8] = b"\xCA\xFE\xBA\xBE\x00\x00\x00\x01"
+    assert parse_err(fat) is .Some(.UnknownFormat)
+    let obj = build_macho_symbols_fixture(MH_OBJECT, 0x01, b"", syms.view_of(), b"")
+    assert parse_err(obj.view_of()) is .Some(.UnknownFormat)
+
+    // Malformed `LC_FUNCTION_STARTS` (truncated ULEB128, duplicate, over `max_symbols`) and bad `n_sect`.
+    let bad_uleb = build_macho_symbols_fixture(MH_EXECUTE, 1, b"\x80", syms.view_of(), b"")
+    assert parse_err(bad_uleb.view_of()) is .Some(.Malformed)
+    let ovf_fs: Vec<u8> = []
+    push_uleb128(mut ovf_fs, std.u64.MAX)
+    let ovf_img = build_macho_symbols_fixture(MH_EXECUTE, 1, ovf_fs.view_of(), syms.view_of(), b"")
+    assert parse_err(ovf_img.view_of()) is .Some(.Malformed)
+    // 3 function starts with only 1 named symbol isolates the `LC_FUNCTION_STARTS` ceiling.
+    let one_sym = [MachSymSpec { name: "_foo", n_type: N_SECT | N_EXT, n_sect: 1, n_desc: 0, n_value: text_vm + 0x300 }]
+    let one_sym_img = build_macho_symbols_fixture(MH_EXECUTE, 1, fs.view_of(), one_sym, b"")
+    assert parse_err(one_sym_img.view_of(), Symbols.Options { max_symbols: 2 }) is .Some(.TooLarge)
+    assert Symbols.parse(one_sym_img.view_of(), Symbols.Options { max_symbols: 3 })?.find(text_vm + 0x300) is .Some
+    let bad_sect_syms = [MachSymSpec { name: "_x", n_type: N_SECT, n_sect: 9, n_desc: 0, n_value: text_vm + 0x300 }]
+    let bad_sect = build_macho_symbols_fixture(MH_EXECUTE, 1, b"", bad_sect_syms, b"")
+    assert parse_err(bad_sect.view_of()) is .Some(.Malformed)
+    let dup_fs = img.clone()
+    // Turn `LC_UUID` (at 32 + 312 + 72 = 416) into a second `LC_FUNCTION_STARTS`.
+    set_u32_le(mut dup_fs, 416, LC_FUNCTION_STARTS)
+    set_u32_le(mut dup_fs, 424, 0)
+    set_u32_le(mut dup_fs, 428, 0)
+    assert parse_err(dup_fs.view_of()) is .Some(.Malformed)
+}
+
+test "pe32+ reads COFF, exports, x64 and arm64 pdata, RSDS, and long-name debug_line" {
+    let base: u64 = 0x1_4000_0000
+    let img = build_pe_symbols_fixture(PeFixtureSpec { with_coff: true, with_exports: true, with_line: true })
+    let syms = Symbols.parse(img.view_of())?
+    let bid = syms.build_id()
+    assert bid.len() == 20 && bid[0] == 1u8 && bid[15] == 16u8 && bid[16] == 7u8 && bid[19] == 0u8
+    assert syms.offset_to_vaddr(0x410) == .Some(base + 0x1010)
+    // Raw-data padding past `.text` VirtualSize (0x100) does not map.
+    assert syms.offset_to_vaddr(0x500) is .None
+
+    // COFF `EXTERNAL` `alpha` beats export alias `a_exp`; `.pdata` gives exact `[0x1000, 0x1020)`.
+    let ha = syms.find(base + 0x1010) ?? fail TestError.Bad
+    assert ha.name == "alpha" && ha.size == 0x20 && ha.bound == .Exact
+    assert syms.find(base + 0x1020) is .None
+    // Leaf `beta_long_leaf_symbol` is bounded by unnamed `.pdata` entry at `0x1080`.
+    let hb = syms.find(base + 0x107F) ?? fail TestError.Bad
+    assert hb.name == "beta_long_leaf_symbol" && hb.size == 0x40 && hb.bound == .Inferred
+    assert syms.find(base + 0x1080) is .None
+    // Exported function kept; forwarder and data export skipped.
+    let he = syms.find(base + 0x10C0) ?? fail TestError.Bad
+    assert he.name == "exp_fn" && he.size == 0x20 && he.bound == .Exact
+    assert syms.find(base + 0x20F0) is .None
+    assert syms.find(base + 0x2040) is .None
+    // `/<offset>` `.debug_line` ignores `FileAlignment` trailing zero padding.
+    let lh = syms.find_line(base + 0x1004) ?? fail TestError.Bad
+    assert lh.path == "src/a.blood" && lh.line == 42
+
+    // ARM64 packed (`flag = 1`) and `.xdata` (`flag = 0`) `.pdata`.
+    let arm = build_pe_symbols_fixture(PeFixtureSpec { machine: PE_MACHINE_ARM64, with_coff: true })
+    let asyms = Symbols.parse(arm.view_of())?
+    let aa = asyms.find(base + 0x1017) ?? fail TestError.Bad
+    assert aa.name == "alpha" && aa.size == 0x18 && aa.bound == .Exact
+    assert asyms.find(base + 0x1018) is .None
+    let ab = asyms.find(base + 0x105F) ?? fail TestError.Bad
+    assert ab.name == "beta_long_leaf_symbol" && ab.size == 0x20 && ab.bound == .Exact
+    assert asyms.find(base + 0x1060) is .None
+    let bad_arm = arm.clone()
+    set_u32_le(mut bad_arm, 0x804, 3u32)
+    assert parse_err(bad_arm.view_of()) is .Some(.Malformed)
+
+    // Stripped PE32+ keeps its 20-byte `RSDS` build ID.
+    let stripped = build_pe_symbols_fixture(PeFixtureSpec {})
+    let .Some(.Stripped { build_id: p_bid }) = parse_err(stripped.view_of()) else { fail TestError.Bad }
+    assert p_bid.len() == 20 && p_bid[16] == 7u8
+
+    // PE32 and DOS-only `MZ` -> `UnknownFormat`; malformed variants -> `Malformed`.
+    let pe32 = pe32_fixture("kernel32.dll")
+    assert parse_err(pe32.view_of()) is .Some(.UnknownFormat)
+    let dos = Vec.filled(0x80, 0u8)
+    set_u16_le(mut dos, 0, PE_DOS_MAGIC)
+    set_u32_le(mut dos, 0x3C, 0x40)
+    assert parse_err(dos.view_of()) is .Some(.UnknownFormat)
+    assert parse_err(b"MZ") is .Some(.Malformed)
+
+    let bad_pdata = img.clone()
+    set_u32_le(mut bad_pdata, 0x804, 0x0FFF)
+    assert parse_err(bad_pdata.view_of()) is .Some(.Malformed)
+
+    let bad_ord = img.clone()
+    set_u16_le(mut bad_ord, 0x6C8, 99)
+    assert parse_err(bad_ord.view_of()) is .Some(.Malformed)
+
+    let bad_rsds = img.clone()
+    set_u32_le(mut bad_rsds, 0x61C + 16, 12)
+    assert parse_err(bad_rsds.view_of()) is .Some(.Malformed)
+
+    let bad_dir = img.clone()
+    set_u32_le(mut bad_dir, 0x40 + 24 + 112 + PE_DIR_DEBUG * 8, 0)
+    assert parse_err(bad_dir.view_of()) is .Some(.Malformed)
+
+    let bad_sym_ptr = img.clone()
+    set_u32_le(mut bad_sym_ptr, 0x40 + 12, 0)
+    assert parse_err(bad_sym_ptr.view_of()) is .Some(.Malformed)
+
+    let sym_ptr = (u32_le(img.view_of(), 0x40 + 12) ?? fail TestError.Bad).to_u64()
+    let bad_aux = img.clone()
+    set_u8(mut bad_aux, sym_ptr + 17, 200)
+    assert parse_err(bad_aux.view_of()) is .Some(.Malformed)
+
+    // Oversized export directory and `.pdata` fail `Malformed` (not `Stripped` or `TooLarge`).
+    let bad_exp_sz = img.clone()
+    set_u32_le(mut bad_exp_sz, 0x40 + 24 + 112 + PE_DIR_EXPORT * 8 + 4, 0xFFFF_FFFFu32)
+    assert parse_err(bad_exp_sz.view_of()) is .Some(.Malformed)
+    let bad_pdata_sz = img.clone()
+    set_u32_le(mut bad_pdata_sz, 0x40 + 24 + 112 + PE_DIR_EXCEPTION * 8 + 4, 0xFFFF_FFF0u32)
+    assert parse_err(bad_pdata_sz.view_of()) is .Some(.Malformed)
+
+    // RSDS resolved via `AddressOfRawData` when `PointerToRawData == 0`.
+    let rva_rsds = img.clone()
+    set_u32_le(mut rva_rsds, 0x61C + 24, 0)
+    assert Symbols.parse(rva_rsds.view_of())?.build_id().len() == 20
+
+    // x64 chained `.pdata`: contiguous `UNW_FLAG_CHAININFO` (odd `CountOfCodes = 1` padded to 2 slots)
+    // and `RUNTIME_FUNCTION_INDIRECT` fragments chaining into `alpha` merge into `[0x1000, 0x1030)`;
+    // an adjacent cold fragment chaining to unrelated `0x10C0` stays separate.
+    let chained = build_pe_symbols_fixture(PeFixtureSpec { with_coff: true, with_exports: true })
+    // `UNWIND_INFO` at RVA 0x2110 (raw 0x710): v1 | CHAININFO, 1 unwind code (padded to 4 B), parent [0x1000, 0x1010).
+    set_u8(mut chained, 0x710, 0x21u8)
+    set_u8(mut chained, 0x712, 1u8)
+    set_u32_le(mut chained, 0x718, 0x1000)
+    set_u32_le(mut chained, 0x71C, 0x1010)
+    set_u32_le(mut chained, 0x720, 0x2100)
+    // `UNWIND_INFO` at RVA 0x2130 (raw 0x730): v1 | CHAININFO, 0 codes, unrelated parent [0x10C0, 0x10E0).
+    set_u8(mut chained, 0x730, 0x21u8)
+    set_u32_le(mut chained, 0x734, 0x10C0)
+    set_u32_le(mut chained, 0x738, 0x10E0)
+    set_u32_le(mut chained, 0x73C, 0x2100)
+    let crows: [(u32, u32, u32); 5] = [
+        (0x1000, 0x1010, 0x2100),
+        (0x1010, 0x1020, 0x2110),
+        (0x1020, 0x1030, 0x3000u32 | 1u32),
+        (0x1030, 0x1038, 0x2130),
+        (0x10C0, 0x10E0, 0x2100),
+    ]
+    for r in 0..5 {
+        set_u32_le(mut chained, 0x800 + r * 12, crows[r].0)
+        set_u32_le(mut chained, 0x804 + r * 12, crows[r].1)
+        set_u32_le(mut chained, 0x808 + r * 12, crows[r].2)
+    }
+    set_u32_le(mut chained, 0x40 + 24 + 112 + PE_DIR_EXCEPTION * 8 + 4, 60)
+    let csyms = Symbols.parse(chained.view_of())?
+    let hc = csyms.find(base + 0x1028) ?? fail TestError.Bad
+    assert hc.name == "alpha" && hc.start == base + 0x1000 && hc.size == 0x30 && hc.bound == .Exact
+    assert (csyms.find(base + 0x1018) ?? fail TestError.Bad).name == "alpha"
+    assert csyms.find(base + 0x1030) is .None
+    let zero_uwi = chained.clone()
+    set_u32_le(mut zero_uwi, 0x808, 0)
+    assert parse_err(zero_uwi.view_of()) is .Some(.Malformed)
+    let trunc_uwi = chained.clone()
+    set_u8(mut trunc_uwi, 0x712, 200u8)
+    assert parse_err(trunc_uwi.view_of()) is .Some(.Malformed)
+
+    // Unnamed primary `[0x1000, 0x1010)` with named chained fragment `a_exp` at `0x1010` keeps the
+    // fragment's exact `[0x1010, 0x1020)` bound instead of absorbing the gap up to `0x10C0`.
+    let frag_only = chained.clone()
+    set_u32_le(mut frag_only, 0x40 + 12, 0)
+    set_u32_le(mut frag_only, 0x40 + 16, 0)
+    set_u32_le(mut frag_only, 0x40 + 24 + 112 + PE_DIR_EXCEPTION * 8 + 4, 24)
+    set_u32_le(mut frag_only, 0x6A8, 0x1010)
+    let fsyms = Symbols.parse(frag_only.view_of())?
+    assert fsyms.find(base + 0x1008) is .None
+    let hf = fsyms.find(base + 0x1018) ?? fail TestError.Bad
+    assert hf.name == "a_exp" && hf.start == base + 0x1010 && hf.size == 0x10 && hf.bound == .Exact
+    assert fsyms.find(base + 0x1020) is .None
+    assert fsyms.find(base + 0x1050) is .None
+
+    // Interior export inside an unnamed chain stops at the chain end `0x1020`, not `0x10C0`.
+    let mid_chain = frag_only.clone()
+    set_u32_le(mut mid_chain, 0x6A8, 0x1008)
+    let msyms = Symbols.parse(mid_chain.view_of())?
+    let hm = msyms.find(base + 0x1018) ?? fail TestError.Bad
+    assert hm.name == "a_exp" && hm.start == base + 0x1008 && hm.size == 0x18 && hm.bound == .Inferred
+    assert msyms.find(base + 0x1020) is .None
+
+    // Named primary `alpha` plus named secondary fragment `a_exp` nests cleanly and resumes `alpha` at `0x1020`.
+    let both_named = chained.clone()
+    set_u32_le(mut both_named, 0x6A8, 0x1010)
+    let bsyms = Symbols.parse(both_named.view_of())?
+    assert probe_zero_alloc_find(bsyms, base + 0x1004, "alpha")
+    assert probe_zero_alloc_find(bsyms, base + 0x1014, "a_exp")
+    assert (bsyms.find(base + 0x1014) ?? fail TestError.Bad).size == 0x10
+    assert probe_zero_alloc_find(bsyms, base + 0x1024, "alpha")
+    assert bsyms.find(base + 0x1030) is .None
+
+    // Ordinal-only leaf exports bound preceding inferred ranges (both mixed and `NumberOfNames == 0`).
+    let ord_img = build_pe_symbols_fixture(PeFixtureSpec { with_exports: true })
+    set_u32_le(mut ord_img, 0x680 + 24, 1)
+    set_u32_le(mut ord_img, 0x6A8, 0x1040)
+    set_u32_le(mut ord_img, 0x6AC, 0x1060)
+    let osyms = Symbols.parse(ord_img.view_of())?
+    let ho = osyms.find(base + 0x105F) ?? fail TestError.Bad
+    assert ho.name == "a_exp" && ho.size == 0x20 && ho.bound == .Inferred
+    assert osyms.find(base + 0x1060) is .None
+
+    let coff_ord = build_pe_symbols_fixture(PeFixtureSpec { with_coff: true, with_exports: true })
+    set_u32_le(mut coff_ord, 0x680 + 24, 0)
+    set_u32_le(mut coff_ord, 0x680 + 32, 0)
+    set_u32_le(mut coff_ord, 0x680 + 36, 0)
+    set_u32_le(mut coff_ord, 0x6A8, 0x1060)
+    set_u32_le(mut coff_ord, 0x6AC, 0)
+    let cosyms = Symbols.parse(coff_ord.view_of())?
+    let hco = cosyms.find(base + 0x105F) ?? fail TestError.Bad
+    assert hco.name == "beta_long_leaf_symbol" && hco.size == 0x20 && hco.bound == .Inferred
+    assert cosyms.find(base + 0x1060) is .None
+
+    let zero_funcs = ord_img.clone()
+    set_u32_le(mut zero_funcs, 0x680 + 20, 0)
+    assert parse_err(zero_funcs.view_of()) is .Some(.Malformed)
+
+    // COFF string-table size 0 is accepted as empty; sizes 1..=3 remain `Malformed`.
+    let short_coff = build_pe_symbols_fixture(PeFixtureSpec { with_coff: true })
+    let sc_ptr = (u32_le(short_coff.view_of(), 0x40 + 12) ?? fail TestError.Bad).to_u64()
+    set_u32_le(mut short_coff, 0x40 + 16, 3)
+    set_u32_le(mut short_coff, sc_ptr + 3 * PE_COFF_SYM_LEN, 0)
+    assert (Symbols.parse(short_coff.view_of())?.find(base + 0x1000) ?? fail TestError.Bad).name == "alpha"
+    set_u32_le(mut short_coff, sc_ptr + 3 * PE_COFF_SYM_LEN, 2)
+    assert parse_err(short_coff.view_of()) is .Some(.Malformed)
+
+    // Shared indexed PE section lookup (> 8 sections) preserves earlier virtual-only non-exec shadowing.
+    let pe_secs: Vec<PeSection> = []
+    let many: Vec<ExecSection> = []
+    for k in 0..8 {
+        let rva = (0x10_000 + k * 0x1000).to_u32()
+        pe_secs.push(pe_rva_test_sec(rva, 0x100, 0x400, 0x100))
+        many.push(ExecSection { start: base + rva.to_u64(), end: base + rva.to_u64() + 0x100, usable: false })
+    }
+    pe_secs.push(pe_rva_test_sec(0x1000, 0x80, 0, 0))
+    many.push(ExecSection { start: base + 0x1000, end: base + 0x1080, usable: false })
+    pe_secs.push(pe_rva_test_sec(0x1000, 0x100, 0x400, 0x100))
+    many.push(ExecSection { start: base + 0x1000, end: base + 0x1100, usable: true })
+    let pfile = pe_rva_test_file(move pe_secs, 0x1000, 0x200, 0, 0)
+    let winners = build_pe_section_winners(pfile)
+    let rva_spans = pe_rva_spans_from_winners(pfile.sections.view_of(), winners.view_of())
+    assert !(pe_section_for_rva(many.view_of(), winners.view_of(), 0x1020, base + 0x1020) ?? fail TestError.Bad).usable
+    assert (pe_section_for_rva(many.view_of(), winners.view_of(), 0x1090, base + 0x1090) ?? fail TestError.Bad).usable
+    assert rva_spans[0].va == 0x1080 && rva_spans[0].mapped == 0x80
+}

@@ -17,10 +17,10 @@
 #   - build the sealed std-store with the new compiler (blood build --std-store);
 #   - build Release bdev.main (blood-dev) with the new compiler in a minimal workspace and separate
 #     store using the same AlmaLinux 8 sysroot wrapper, and strip it;
-#   - package the flat layout blood + blood-dev + std-store/ + share/ (0755 directories, 0644 files) +
+#   - package the flat layout blood + blood-dev + std-store/ (0755 dirs, 0444/0555 files) + share/ (0755 dirs, 0644 files) +
 #     LICENSE + README.md + THIRD-PARTY-NOTICES.md + UNICODE-LICENSE.txt into blood-<version>-<target>.tar.gz (sorted members, 0/0 owners,
 #     pax timestamps, gzip -n);
-#   - gate the archive with tools/check-release-tarball.sh --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
+#   - gate the archive with blood-dev release-check --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
 #     source for the numeric GLIBC ceiling, DT_RELR/GLIBC_ABI_DT_RELR rejection and fail-closed
 #     dynamic-ELF version checks on both blood and blood-dev;
 #   - write SHA256SUMS.txt and smoke-run the extracted blood and blood-dev.
@@ -28,13 +28,21 @@
 # Environment:
 #   BLOOD_CLANG        clang to use (default: clang); needs ld.bfd for native non-LTO (or ld.lld for ThinLTO or linux-arm64 cross builds).
 #   BLOOD_RELEASE_LTO  'off' (default) or 'thin' (links via ld.lld; emits x86-64-v3 note on native linux-x86_64 only).
-#   BLOOD_RELEASE_PGO  '0' (default) or '1' (instrument, train on staged check ., rebuild;
+#   BLOOD_RELEASE_PGO  '0' (default) or '1' (instrument, train on staged check/show/map/lint/emit-ir/test/lsp, rebuild;
 #                      needs llvm-profdata and clang's libclang_rt.profile runtime; unsupported on linux-arm64 cross builds).
 #   BLOOD_RELEASE_PROFDATA  optional pre-recorded merged .profdata file to reuse when BLOOD_RELEASE_PGO=1,
 #                      skipping instrumented training.
 #   BLOOD_RELEASE_PROFDATA_OUT  optional output path where the merged .profdata is copied before cleanup
 #                      when BLOOD_RELEASE_PGO=1.
-#   BLOOD_JOBS         compiler jobs (default: 2; keeps peak RAM under ~8 GiB).
+#   BLOOD_JOBS         compiler jobs for builds, std-store and blood-dev (default: 2; keeps peak RAM under ~8 GiB),
+#                      and post-check PGO training schedule (1..3: serial; 4+: 2-lane parallel, adding one temporary
+#                      copy of the training store and overlapping emit-ir with the remaining steps; ~7 GiB measured,
+#                      up to ~11 GiB if both lane peaks coincide). Caller BLOOD_THREADS is unset for builds and set
+#                      to BLOOD_PGO_TRAIN_JOBS during training.
+#   BLOOD_PGO_TRAIN_JOBS  per-process BLOOD_JOBS and BLOOD_THREADS cap during PGO training
+#                      (1..4096; default: min(BLOOD_JOBS, 2)). Decoupled from BLOOD_JOBS so raising
+#                      build parallelism does not amplify shared LLVM profile-counter contention while
+#                      still exercising multi-threaded paths (2 lanes x 2 threads = 4 at BLOOD_JOBS>=4).
 #   BLOOD_KEEP_WORK    1 keeps the work directory and prints its path.
 #   BLOOD_PREV_SIGS_DIR  previous API signature directory passed to stage-compiler-share.sh as --prev-dir.
 #   BLOOD_REQUIRE_UPGRADE  '0' (default) or '1'; passes --require-upgrade to stage-compiler-share.sh.
@@ -68,8 +76,106 @@ die() {
     exit 2
 }
 
+phase() {
+    printf '  [%s] %-10s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$1" "$2"
+}
+
+pgo_ir_pid=
+pgo_ir_start=
+pgo_fg_pid=
+pgo_fg_start=
+pgo_ir_t0=0
+pgo_fg_t0=0
+pgo_pending_sig=
+
+# Read state, ppid and start token for <pid> (builtin-only on Linux /proc;
+# fails closed when /proc/self exists and /proc/<pid>/stat cannot be read).
+pgo_read_proc() { # <pid> -> pgo_ps_state, pgo_ps_ppid, pgo_ps_start
+    pgo_ps_state=; pgo_ps_ppid=; pgo_ps_start=
+    if [ -d /proc/self ]; then
+        [ -r "/proc/$1/stat" ] || return 1
+        { IFS= read -r _pr_line < "/proc/$1/stat"; } 2>/dev/null || return 1
+        case $_pr_line in *') '*) ;; *) return 1 ;; esac
+        _pr_rest=${_pr_line##*) }
+        case $_pr_rest in *[!A-Za-z0-9\ -]*) return 1 ;; esac
+        # shellcheck disable=SC2086
+        set -- $_pr_rest
+        [ $# -ge 20 ] || return 1
+        pgo_ps_state=$1; pgo_ps_ppid=$2
+        shift 19; pgo_ps_start=$1
+        return 0
+    fi
+    # Non-/proc fallback (e.g. macOS running stage-compiler-share-test.sh).
+    _pr_line=$(ps -o state=,ppid= -p "$1" 2>/dev/null) || return 1
+    case $_pr_line in *[*?\[]*) return 1 ;; esac
+    # shellcheck disable=SC2086
+    set -- $_pr_line
+    [ $# -ge 2 ] || return 1
+    pgo_ps_state=$1; pgo_ps_ppid=$2; pgo_ps_start=0
+}
+
+# 0: live direct child of $$ matching launch start; 2: our zombie/dead child
+# (reapable, do not signal); 1: missing, already reaped, or reused PID.
+pgo_child_state() { # <pid> <start>
+    [ -n "$1" ] && [ -n "$2" ] || return 1
+    pgo_read_proc "$1" || return 1
+    [ "$pgo_ps_ppid" = "$$" ] && [ "$pgo_ps_start" = "$2" ] || return 1
+    case $pgo_ps_state in
+        Z* | X* | x* | '') return 2 ;;
+    esac
+    return 0
+}
+
+# Terminate and reap active PGO training children still owned by this shell,
+# verifying ownership before the initial TERM and every retry/KILL (retrying
+# TERM in case the first landed between fork and exec, escalating after ~2s)
+# and retiring exited or stale slots from the kill set.
+stop_pgo_bg() {
+    _kp_live=
+    _kp_wait=
+    for _kp_pair in "${pgo_fg_pid:+$pgo_fg_pid:$pgo_fg_start}" "${pgo_ir_pid:+$pgo_ir_pid:$pgo_ir_start}"; do
+        [ -n "$_kp_pair" ] || continue
+        _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+        _krc=0; pgo_child_state "$_kp" "$_ks" || _krc=$?
+        if [ "$_krc" -eq 0 ]; then
+            kill -TERM "$_kp" 2>/dev/null || :
+            _kp_live="$_kp_live $_kp_pair"
+            _kp_wait="$_kp_wait $_kp"
+        elif [ "$_krc" -eq 2 ]; then
+            _kp_wait="$_kp_wait $_kp"
+        fi
+    done
+    pgo_fg_pid=; pgo_fg_start=; pgo_ir_pid=; pgo_ir_start=
+    _kp_i=0
+    while [ -n "$_kp_live" ] && [ "$_kp_i" -lt 40 ]; do
+        _kp_next=
+        for _kp_pair in $_kp_live; do
+            _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+            if pgo_child_state "$_kp" "$_ks"; then
+                if [ "$_kp_i" -eq 1 ] || [ "$_kp_i" -eq 4 ]; then
+                    kill -TERM "$_kp" 2>/dev/null || :
+                fi
+                _kp_next="$_kp_next $_kp_pair"
+            fi
+        done
+        _kp_live=$_kp_next
+        [ -n "$_kp_live" ] || break
+        sleep 0.05 2>/dev/null || sleep 1
+        _kp_i=$((_kp_i + 1))
+    done
+    for _kp_pair in $_kp_live; do
+        _kp=${_kp_pair%%:*}; _ks=${_kp_pair#*:}
+        if pgo_child_state "$_kp" "$_ks"; then
+            kill -KILL "$_kp" 2>/dev/null || :
+        fi
+    done
+    for _kp in $_kp_wait; do wait "$_kp" 2>/dev/null || :; done
+}
+
 cleanup() {
     status=$?
+    trap '' HUP INT TERM
+    stop_pgo_bg
     if [ -n "$work" ] && [ -d "$work" ]; then
         chmod -R u+rwX "$work" 2>/dev/null || :
         if [ "$keep" = 1 ]; then
@@ -80,7 +186,13 @@ cleanup() {
     fi
     exit "$status"
 }
-trap cleanup EXIT HUP INT TERM
+install_signal_traps() {
+    trap 'trap "" HUP INT TERM; exit 129' HUP
+    trap 'trap "" HUP INT TERM; exit 130' INT
+    trap 'trap "" HUP INT TERM; exit 143' TERM
+}
+trap cleanup EXIT
+install_signal_traps
 
 target=linux-x86_64
 while [ $# -gt 0 ]; do
@@ -286,12 +398,14 @@ fi
 
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd) || die "cannot locate the repository root"
 version_file=$root/compiler/ir/version.blood
-for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/check-release-tarball.sh tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
+for f in compiler/ir/version.blood apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c; do
     [ -f "$root/$f" ] || die "missing $f"
 done
-for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh; do
+for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/stage-compiler-share.sh tools/release-tarball-lib.sh; do
     [ -f "$root/$f" ] || die "missing $f"
 done
+rt_prog=build-linux-compiler-release
+. "$root/tools/release-tarball-lib.sh"
 
 version_part() { # MAJOR|MINOR|PATCH
     awk -v part="$1" '
@@ -428,19 +542,7 @@ use_lld=0
 lld=
 if [ "$release_lto" = thin ] || [ "$cross" = 1 ]; then
     use_lld=1
-    if command -v "ld.lld-$clang_major" >/dev/null 2>&1; then
-        lld=$(command -v "ld.lld-$clang_major")
-    elif command -v ld.lld >/dev/null 2>&1; then
-        lld=$(command -v ld.lld)
-    else
-        need ld.lld "install lld"
-    fi
-    case $lld in
-        /*) ;;
-        *) lld=$(CDPATH='' cd "$(dirname "$lld")" && pwd)/$(basename "$lld") ;;
-    esac
-    [ -x "$lld" ] || die "ld.lld is not executable: $lld"
-    lld_version=$("$lld" --version 2>/dev/null | head -n 1 || true)
+    rt_resolve_lld "$clang" "$clang_major"
 else
     need ld.bfd "install GNU binutils"
 fi
@@ -462,6 +564,9 @@ if [ "$release_pgo" = 1 ]; then
 fi
 need readlink "install coreutils"
 need mktemp "install coreutils"
+if [ "$release_pgo" = 1 ] && [ -z "$profdata_in" ]; then
+    need timeout "install coreutils"
+fi
 if command -v sha256sum >/dev/null 2>&1; then
     sha256=sha256sum
 elif command -v shasum >/dev/null 2>&1; then
@@ -474,11 +579,34 @@ sha256_file() {
     $sha256 "$1" | awk '{ print $1 }'
 }
 
+resolve_pgo_train_jobs() {
+    _rtj_build=$1
+    _rtj_raw=$2
+    if [ -n "$_rtj_raw" ]; then
+        case $_rtj_raw in
+            *[!0-9]*) die "BLOOD_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'" ;;
+        esac
+        _rtj_val=${_rtj_raw#"${_rtj_raw%%[!0]*}"}
+        [ -n "$_rtj_val" ] || die "BLOOD_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'"
+        # PoolTasks ignores BLOOD_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
+        if [ "${#_rtj_val}" -gt 4 ] || [ "$_rtj_val" -gt 4096 ]; then
+            die "BLOOD_PGO_TRAIN_JOBS must be at most 4096: '$_rtj_raw'"
+        fi
+        pgo_train_jobs=$_rtj_val
+    elif [ "$_rtj_build" -gt 2 ]; then
+        pgo_train_jobs=2
+    else
+        pgo_train_jobs=${_rtj_build#"${_rtj_build%%[!0]*}"}
+    fi
+}
+
 jobs=${BLOOD_JOBS:-2}
 case $jobs in
     '' | *[!0-9]*) die "BLOOD_JOBS must be a positive integer: '$jobs'" ;;
 esac
 [ "$jobs" -ge 1 ] || die "BLOOD_JOBS must be a positive integer: '$jobs'"
+pgo_train_jobs=
+resolve_pgo_train_jobs "$jobs" "${BLOOD_PGO_TRAIN_JOBS:-}"
 
 mkdir -p "$out" || die "cannot create output directory: $out"
 out=$(CDPATH='' cd "$out" && pwd) || die "cannot enter output directory: $out"
@@ -497,6 +625,7 @@ mkdir -p "$work/bin" "$work/cc" "$work/logs" "$work/logs/cc-flags" "$work/home" 
 
 # Stage only the compiler bootstrap closure so unrelated pkg/* or apps/* changes cannot break
 # the pinned seed build. blood-dev and release docs are copied from $root below.
+phase stage 'stage bootstrap workspace and compiler wrapper'
 sh "$root/tools/stage-bootstrap-ws.sh" "$work/src" "$root" || die "cannot stage bootstrap workspace"
 
 compat_src=$root/tools/linux-glibc228-compat.c
@@ -511,35 +640,7 @@ fi
 isa_obj=
 isa_lds=
 if [ "$use_lld" = 1 ] && [ "$cross" = 0 ]; then
-    # ld.lld ignores -z x86-64-v3 and drops GNU_PROPERTY_X86_ISA_1_NEEDED from input
-    # .note.gnu.property sections. Place the note in a custom input section and map it into the
-    # output .note.gnu.property via INSERT AFTER so ld.lld emits both PT_GNU_PROPERTY and PT_NOTE.
-    isa_src=$work/cc/isa-x86-64-v3.S
-    isa_obj=$work/cc/isa-x86-64-v3.o
-    isa_lds=$work/cc/isa-x86-64-v3.lds
-    cat > "$isa_src" <<'ISA_ASM' || die "cannot write x86-64-v3 property note assembly"
-.section .note.blood.isa,"a",@note
-.p2align 3
-.long 4          /* n_namesz: "GNU\0" */
-.long 16         /* n_descsz: one 8-byte-padded GNU property */
-.long 5          /* NT_GNU_PROPERTY_TYPE_0 */
-.asciz "GNU"
-.long 0xc0008002 /* GNU_PROPERTY_X86_ISA_1_NEEDED */
-.long 4          /* pr_datasz */
-.long 0x4        /* GNU_PROPERTY_X86_ISA_1_V3 */
-.long 0          /* 8-byte alignment padding */
-.section .note.GNU-stack,"",@progbits
-ISA_ASM
-    if ! "$clang" --target=x86_64-unknown-linux-gnu -c "$isa_src" -o "$isa_obj" \
-        > "$work/logs/isa-note-build.log" 2>&1; then
-        cat "$work/logs/isa-note-build.log" >&2
-        die "cannot assemble x86-64-v3 GNU property note"
-    fi
-    cat > "$isa_lds" <<'ISA_LDS' || die "cannot write x86-64-v3 property note linker script"
-SECTIONS {
-  .note.gnu.property : ALIGN(8) { KEEP(*(.note.blood.isa)) }
-} INSERT AFTER .note.ABI-tag;
-ISA_LDS
+    rt_build_x86_64_v3_isa_note "$clang" "$work/cc" "$work/logs/isa-note-build.log"
 fi
 
 export BLOOD_RELEASE_CLANG=$clang BLOOD_RELEASE_SYSROOT=$sysroot BLOOD_RELEASE_COMPAT=$compat_obj
@@ -661,10 +762,13 @@ exec "$real" --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" -fuse-ld=bfd \
   "$@" -Wl,-z,nopack-relative-relocs "$compat" -ldl -lpthread
 WRAPPER
 chmod 0755 "$wrapper"
+if [ "$use_lld" = 1 ]; then
+    # Expose the pinned ld.lld beside $work/cc/clang so Blood's sibling probe and link proof see it.
+    ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
+fi
 
-unset BLOOD_QUERY_V2 B2_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU B2_CPU B2_NO_RELR BLOOD_STD_STORE B2_STD_STORE BLOOD_OBJ_CACHE B2_CC BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS B2_JOBS 2>/dev/null || true
-unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
-unset B2_LTO B2_NO_LTO B2_PGO_GENERATE B2_PGO_USE B2_RELEASE_CC B2_DIRECT_LD 2>/dev/null || true
+unset BLOOD_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU BLOOD_STD_STORE BLOOD_OBJ_CACHE BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS 2>/dev/null || true
+unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
 unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
 unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
 export HOME="$work/home" TMPDIR="$work/tmp"
@@ -707,9 +811,25 @@ if [ "$cross" = 1 ]; then
     printf '  runtime    %s (%s)\n' "$run_sysroot" "$qemu_arm"
     printf '  strip      %s\n' "$strip_cmd"
 fi
+log_cpu_topology() {
+    _nproc=$(nproc 2>/dev/null || printf 'unknown')
+    _allowed=$(awk '/^Cpus_allowed_list:/ { print $2; exit }' /proc/self/status 2>/dev/null || :)
+    _mem=$(awk '/^MemTotal:/ { printf "%.1f GiB", $2 / 1048576; exit }' /proc/meminfo 2>/dev/null || :)
+    _l3=$(awk 'FNR==1 && $0=="3" { f=FILENAME; sub(/level$/, "shared_cpu_list", f); if ((getline g < f) > 0 && g != "") print g; close(f) }' \
+        /sys/devices/system/cpu/cpu*/cache/index*/level 2>/dev/null | LC_ALL=C sort -u | sort -n | paste -sd ';' - || :)
+    printf '  cpu-topo   nproc=%s allowed=%s mem=%s l3=[%s]\n' \
+        "$_nproc" "${_allowed:-unknown}" "${_mem:-unknown}" "${_l3:-unknown}"
+    if command -v lscpu >/dev/null 2>&1; then
+        lscpu 2>/dev/null | awk '/^(Model name|Socket\(s\)|Core\(s\) per socket|Thread\(s\) per core|NUMA node[^:]*|L3 cache):/ { sub(/:[[:space:]]*/, ": "); sub(/[[:space:]]+$/, ""); print "  lscpu      " $0 }' || :
+    fi
+}
 printf '  jobs       %s\n' "$jobs"
+if [ "$release_pgo" = 1 ] && [ -z "$profdata_in" ]; then
+    printf '  pgo-jobs   %s (per-process BLOOD_JOBS and BLOOD_THREADS)\n' "$pgo_train_jobs"
+fi
+log_cpu_topology
 
-printf '%s\n' "  probe      wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
+phase probe "wrapper (lto=$release_lto, pgo=$release_pgo) + sysroot link"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { return 0; }' > "$work/tmp/probe.c"
 : > "$work/logs/preflight.log"
 if ! "$wrapper" -v >> "$work/logs/preflight.log" 2>&1 || \
@@ -765,23 +885,26 @@ else
     fi
 fi
 run_target "$work/tmp/probe" >/dev/null 2>&1 || die "the sysroot probe binary does not run"
+check_probe_no_relr() {
+    readelf -d "$1" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on $2"
+    ! grep -q '(RELR)' "$work/tmp/probe.dyn" || die "$2 carries DT_RELR"
+    readelf -V "$1" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on $2"
+    ! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver" || die "$2 carries GLIBC_ABI_DT_RELR"
+}
+check_sysroot_probe_elf() {
+    if [ "$cross" = 0 ]; then
+        readelf -n "$work/tmp/probe" > "$work/tmp/probe.notes" 2>/dev/null || die "readelf -n failed on sysroot probe binary"
+        grep -q 'x86-64-v3' "$work/tmp/probe.notes" || die "sysroot probe binary does not declare x86-64-v3"
+    fi
+    check_probe_no_relr "$work/tmp/probe" "sysroot probe binary"
+}
 if [ "$cross" = 1 ]; then
     "$qemu_arm" -L "$sysroot" "$work/tmp/probe" >/dev/null 2>&1 ||
         die "the sysroot probe binary does not run against the AlmaLinux 8 sysroot"
     file -b "$work/tmp/probe" | grep -q 'ARM aarch64' ||
         die "sysroot probe binary is not ARM aarch64"
-else
-    readelf -n "$work/tmp/probe" > "$work/tmp/probe.notes" 2>/dev/null || :
-    grep -q 'x86-64-v3' "$work/tmp/probe.notes" || die "sysroot probe binary does not declare x86-64-v3"
 fi
-readelf -d "$work/tmp/probe" > "$work/tmp/probe.dyn" 2>/dev/null || :
-if grep -q '(RELR)' "$work/tmp/probe.dyn"; then
-    die "sysroot probe binary carries DT_RELR"
-fi
-readelf -V "$work/tmp/probe" > "$work/tmp/probe.ver" 2>/dev/null || :
-if grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver"; then
-    die "sysroot probe binary carries GLIBC_ABI_DT_RELR"
-fi
+check_sysroot_probe_elf
 printf '%s\n' 'extern int posix_spawn_file_actions_addchdir_np(void *, const char *);' \
     'int blood_probe_so(void) { return posix_spawn_file_actions_addchdir_np(0, "/") != 0; }' > "$work/tmp/probe_so.c"
 if ! "$wrapper" -shared -fPIC -Wl,-soname,libprobe.so -Wl,-Bsymbolic -Wl,-z,defs -Wl,-z,noexecstack \
@@ -790,10 +913,7 @@ if ! "$wrapper" -shared -fPIC -Wl,-soname,libprobe.so -Wl,-Bsymbolic -Wl,-z,defs
     die "sysroot shared-library probe link failed (log: $work/logs/preflight.log)"
 fi
 [ "$cross" = 0 ] || file -b "$work/tmp/probe.so" | grep -q 'ARM aarch64' || die "sysroot shared-library probe is not ARM aarch64"
-readelf -d "$work/tmp/probe.so" > "$work/tmp/probe.dyn" 2>/dev/null || die "readelf -d failed on sysroot shared-library probe"
-! grep -q '(RELR)' "$work/tmp/probe.dyn" || die "sysroot shared-library probe carries DT_RELR"
-readelf -V "$work/tmp/probe.so" > "$work/tmp/probe.ver" 2>/dev/null || die "readelf -V failed on sysroot shared-library probe"
-! grep -q 'GLIBC_ABI_DT_RELR' "$work/tmp/probe.ver" || die "sysroot shared-library probe carries GLIBC_ABI_DT_RELR"
+check_probe_no_relr "$work/tmp/probe.so" "sysroot shared-library probe"
 readelf -Ws "$work/tmp/probe.so" > "$work/tmp/probe.syms" 2>/dev/null || die "readelf -Ws failed on sysroot shared-library probe"
 ! grep -q 'UND.*posix_spawn_file_actions_addchdir_np' "$work/tmp/probe.syms" || die "sysroot shared-library probe left posix_spawn_file_actions_addchdir_np unwrapped"
 rm -rf "$work/tmp/probe" "$work/tmp/probe-in" "$work/tmp/probe-gen" "$work/tmp/probe.c" "$work/tmp/probe_so.c" "$work/tmp/probe.so" "$work/tmp/probe.profdata" "$work/tmp/probe-profraw" "$work/tmp/probe.notes" "$work/tmp/probe.dyn" "$work/tmp/probe.ver" "$work/tmp/probe.syms"
@@ -819,15 +939,158 @@ run_seed_build() {
     ) > "$_log" 2>&1
 }
 
+pgo_lsp_msg() {
+    _len=$(printf '%s' "$1" | wc -c | tr -d ' ')
+    printf 'Content-Length: %s\r\n\r\n%s' "$_len" "$1"
+}
+
+pgo_copy_dir() { # <src> <dst> (distinct inodes so lanes never share flocks or in-place writes)
+    if cp --version 2>/dev/null | grep -q 'GNU'; then
+        cp -a --reflink=auto -- "$1" "$2"
+    else
+        cp -a -- "$1" "$2"
+    fi
+}
+
+# Replace the forked shell directly via exec so the parent's tracked PID is the
+# training command itself (no wrapper shell). Keeps stock --frozen flags (not
+# --read-only-store, which fails `show --expanded` and skips warm-read,
+# lint-cache and test-cohort/object write paths).
+pgo_exec_step() { # <id> <db> <home> <tmp> <log>
+    _gen="$work/bin/blood-pgo-gen"
+    unset BLOOD_LTO BLOOD_NO_LTO BLOOD_PGO_GENERATE BLOOD_PGO_USE 2>/dev/null || true
+    export BLOOD_JOBS="$pgo_train_jobs" BLOOD_THREADS="$pgo_train_jobs"
+    export HOME="$3" TMPDIR="$4"
+    export LLVM_PROFILE_FILE="$work/profraw/blood-$1-%p-%m.profraw"
+    case $1 in
+        check)         exec "$_gen" --db "$2" check . >>"$5" 2>&1 ;;
+        emit-ir)       exec "$_gen" --db "$2" --frozen build --emit ir blood.drive.main -o "$4/ir" >>"$5" 2>&1 ;;
+        show-sig)      exec "$_gen" --db "$2" --frozen show --sig --docs blood.drive.main >/dev/null 2>>"$5" ;;
+        show-callers)  exec "$_gen" --db "$2" --frozen show --callers --kind all blood.cfg.Cfg >/dev/null 2>>"$5" ;;
+        show-expanded) exec "$_gen" --db "$2" --frozen show --expanded blood.cfg.Cfg >/dev/null 2>>"$5" ;;
+        map)           exec "$_gen" --db "$2" --frozen map --sig --deps --hotspots compiler/cfg/ >/dev/null 2>>"$5" ;;
+        lint)          exec "$_gen" --db "$2" --frozen lint compiler/cfg/ >/dev/null 2>>"$5" ;;
+        test)          exec "$_gen" --db "$2" --frozen test compiler/cfg/array_eq_tests.blood >>"$5" 2>&1 ;;
+        # `blood lsp` does not accept --frozen; redirect stdin after fork (async default is /dev/null).
+        lsp)           exec timeout 60 "$_gen" --db "$2" lsp --stdio <"$work/tmp/pgo-train-lsp.in" >/dev/null 2>>"$5" ;;
+        *)             printf 'unknown PGO training step: %s\n' "$1" >&2; exit 2 ;;
+    esac
+}
+
+# Launch one training step into slot `fg` or `ir`, deferring HUP/INT/TERM across
+# `&` and PID registration so cleanup cannot miss the child; first signal wins.
+pgo_start_step() { # <fg|ir> <id> <db> <home>
+    _ps_slot=$1; _ps_id=$2; _ps_db=$3; _ps_home=$4
+    _ps_tmp="$work/tmp/pgo-train-$_ps_id"
+    _ps_log="$work/logs/pgo-train-$_ps_id.log"
+    rm -rf "$_ps_tmp" && mkdir -p "$_ps_tmp" || die "cannot create temp dir: $_ps_tmp"
+    printf '== pgo-train: %s (jobs=%s) ==\n' "$_ps_id" "$pgo_train_jobs" > "$_ps_log"
+    _ps_t0=$(date -u +%s)
+    phase pgo-step "$_ps_id start (jobs=$pgo_train_jobs)"
+    pgo_pending_sig=
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=129' HUP
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=130' INT
+    trap '[ -n "$pgo_pending_sig" ] || pgo_pending_sig=143' TERM
+    pgo_exec_step "$_ps_id" "$_ps_db" "$_ps_home" "$_ps_tmp" "$_ps_log" &
+    _ps_pid=$!; _ps_start=
+    if pgo_read_proc "$_ps_pid" && [ "$pgo_ps_ppid" = "$$" ]; then
+        _ps_start=$pgo_ps_start
+    fi
+    if [ "$_ps_slot" = ir ]; then
+        pgo_ir_pid=$_ps_pid; pgo_ir_start=$_ps_start; pgo_ir_t0=$_ps_t0
+    else
+        pgo_fg_pid=$_ps_pid; pgo_fg_start=$_ps_start; pgo_fg_t0=$_ps_t0
+    fi
+    [ -z "$pgo_pending_sig" ] || { trap '' HUP INT TERM; exit "$pgo_pending_sig"; }
+    install_signal_traps
+    [ -z "$pgo_pending_sig" ] || { trap '' HUP INT TERM; exit "$pgo_pending_sig"; }
+}
+
+pgo_finish_step() { # <fg|ir> <id>
+    _pf_slot=$1; _pf_id=$2
+    if [ "$_pf_slot" = ir ]; then
+        _pf_pid=$pgo_ir_pid; _pf_t0=$pgo_ir_t0
+    else
+        _pf_pid=$pgo_fg_pid; _pf_t0=$pgo_fg_t0
+    fi
+    _pf_rc=0
+    wait "$_pf_pid" || _pf_rc=$?
+    if [ "$_pf_slot" = ir ]; then pgo_ir_pid=; pgo_ir_start=; else pgo_fg_pid=; pgo_fg_start=; fi
+    rm -rf "$work/tmp/pgo-train-$_pf_id" || :
+    _pf_t1=$(date -u +%s)
+    phase pgo-step "$_pf_id done rc=$_pf_rc elapsed=$((_pf_t1 - _pf_t0))s"
+    if [ "$_pf_rc" -ne 0 ]; then
+        _pf_log="$work/logs/pgo-train-$_pf_id.log"
+        [ ! -f "$_pf_log" ] || tail -n 40 "$_pf_log" >&2
+        die "PGO training step '$_pf_id' failed (rc=$_pf_rc, log: $_pf_log)"
+    fi
+}
+
+pgo_run_step() { # <id> <db> <home>
+    pgo_start_step fg "$1" "$2" "$3"
+    pgo_finish_step fg "$1"
+}
+
+run_pgo_train() {
+    _aux_steps='show-sig show-callers show-expanded map lint test lsp'
+    _mode=serial
+    [ "$jobs" -lt 4 ] || _mode=parallel-2
+    phase pgo-train "blood-pgo-gen check/show/map/lint/emit-ir/test/lsp (train_jobs=$pgo_train_jobs, post_check=$_mode)"
+
+    # Keep $work/src strictly read-only: the PGO-use build below reuses it.
+    pgo_run_step check "$work/train-db" "$work/home"
+
+    _lsp_in="$work/tmp/pgo-train-lsp.in"
+    _root_uri=$(printf 'file://%s' "$work/src" | sed 's/\\/\\\\/g; s/"/\\"/g') || die "cannot format LSP rootUri"
+    {
+        pgo_lsp_msg "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"$_root_uri\",\"capabilities\":{}}}"
+        pgo_lsp_msg '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+        pgo_lsp_msg '{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}'
+        pgo_lsp_msg '{"jsonrpc":"2.0","method":"exit","params":null}'
+    } > "$_lsp_in" || die "cannot write LSP handshake input"
+
+    # Overlap emit-ir (critical path) with the parent-driven aux sequence on an
+    # isolated copy of train-db and home; each step writes its own .profraw.
+    if [ "$_mode" = parallel-2 ]; then
+        chmod -R u+rwX "$work/train-db-aux" "$work/home-aux" 2>/dev/null || :
+        rm -rf "$work/train-db-aux" "$work/home-aux"
+        pgo_copy_dir "$work/train-db" "$work/train-db-aux" || die "cannot copy PGO training store"
+        pgo_copy_dir "$work/home" "$work/home-aux" || die "cannot copy PGO training home"
+        pgo_start_step ir emit-ir "$work/train-db" "$work/home"
+        for _sid in $_aux_steps; do
+            pgo_run_step "$_sid" "$work/train-db-aux" "$work/home-aux"
+            # Reap an early emit-ir exit (or failure) at the next step boundary.
+            if [ -n "$pgo_ir_pid" ] && ! pgo_child_state "$pgo_ir_pid" "$pgo_ir_start"; then
+                pgo_finish_step ir emit-ir
+            fi
+        done
+        chmod -R u+rwX "$work/train-db-aux" "$work/home-aux" 2>/dev/null || :
+        rm -rf "$work/train-db-aux" "$work/home-aux"
+        [ -z "$pgo_ir_pid" ] || pgo_finish_step ir emit-ir
+    else
+        # Keep peak RAM to one instrumented compiler on BLOOD_JOBS=1..3 hosts.
+        for _sid in $_aux_steps emit-ir; do
+            pgo_run_step "$_sid" "$work/train-db" "$work/home"
+        done
+    fi
+    rm -f "$_lsp_in" || :
+
+    for _sid in check emit-ir $_aux_steps; do
+        _sn=$(find "$work/profraw" -maxdepth 1 -type f -name "blood-${_sid}-*.profraw" -size +0c | wc -l | tr -d ' ')
+        [ "$_sn" -ge 1 ] || die "PGO training step '$_sid' produced no non-empty .profraw file in $work/profraw"
+    done
+    profraw_count=$(find "$work/profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
+}
+
 cd "$work/src" || die "cannot enter staged source"
 pgo_summary=off
 if [ "$release_pgo" = 1 ] && [ -n "$profdata_in" ]; then
     cp -- "$profdata_in" "$work/blood.profdata" || die "cannot read BLOOD_RELEASE_PROFDATA: $profdata_in"
     pgo_saved=$(sha256_file "$work/blood.profdata")
 elif [ "$release_pgo" = 1 ]; then
-    rm -rf "$work/profraw" "$work/train-db" "$work/blood.profdata" "$work/bin/blood-pgo-gen"
+    rm -rf "$work/profraw" "$work/train-db" "$work/train-db-aux" "$work/home-aux" "$work/blood.profdata" "$work/bin/blood-pgo-gen"
     mkdir -p "$work/profraw" || die "cannot create PGO profraw directory"
-    printf '%s\n' '  pgo-gen    seed builds instrumented Release blood.drive.main'
+    phase pgo-gen 'seed builds instrumented Release blood.drive.main'
     if ! run_seed_build "$work/logs/pgo-gen-build.log" "$work/bin/blood-pgo-gen" gen "$work/profraw"; then
         tail -n 40 "$work/logs/pgo-gen-build.log" >&2
         die "seed PGO-generate blood build failed (log: $work/logs/pgo-gen-build.log)"
@@ -837,18 +1100,9 @@ elif [ "$release_pgo" = 1 ]; then
         [ -e "$work/logs/cc-flags/lto-thin" ] || die "BLOOD_LTO=thin did not reach the compiler wrapper during PGO-generate"
     fi
 
-    printf '%s\n' '  pgo-train  blood-pgo-gen check . on staged workspace'
-    if ! (
-        unset BLOOD_LTO BLOOD_NO_LTO BLOOD_PGO_GENERATE BLOOD_PGO_USE 2>/dev/null || true
-        export LLVM_PROFILE_FILE="$work/profraw/blood-%p-%m.profraw"
-        exec "$work/bin/blood-pgo-gen" --db "$work/train-db" check .
-    ) > "$work/logs/pgo-train.log" 2>&1; then
-        tail -n 40 "$work/logs/pgo-train.log" >&2
-        die "PGO training workload failed (log: $work/logs/pgo-train.log)"
-    fi
-    profraw_count=$(find "$work/profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
-    [ "$profraw_count" -ge 1 ] || die "PGO training produced no non-empty .profraw files in $work/profraw"
+    run_pgo_train
 
+    phase pgo-merge 'llvm-profdata merge'
     if ! "$llvm_profdata" merge -o "$work/blood.profdata" "$work/profraw"/*.profraw > "$work/logs/pgo-merge.log" 2>&1; then
         cat "$work/logs/pgo-merge.log" >&2
         die "llvm-profdata merge failed (log: $work/logs/pgo-merge.log)"
@@ -884,7 +1138,7 @@ if [ "$release_pgo" = 1 ]; then
         fi
     fi
 
-    printf '%s\n' '  build      seed builds PGO-optimized Release blood.drive.main'
+    phase build 'seed builds PGO-optimized Release blood.drive.main'
     if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/blood" use "$work/blood.profdata"; then
         tail -n 40 "$work/logs/compiler-build.log" >&2
         die "seed PGO-use blood build failed (log: $work/logs/compiler-build.log)"
@@ -893,10 +1147,10 @@ if [ "$release_pgo" = 1 ]; then
     if [ "$release_lto" = thin ]; then
         [ -e "$work/logs/cc-flags/lto-thin" ] || die "BLOOD_LTO=thin did not reach the compiler wrapper"
     fi
-    chmod -R u+rwX "$work/train-db" "$work/profraw" 2>/dev/null || :
-    rm -rf "$work/bin/blood-pgo-gen" "$work/train-db" "$work/profraw" "$work/blood.profdata" "$work/home/.cache/blood/toolchain/pgo"
+    chmod -R u+rwX "$work/train-db" "$work/train-db-aux" "$work/home-aux" "$work/profraw" 2>/dev/null || :
+    rm -rf "$work/bin/blood-pgo-gen" "$work/train-db" "$work/train-db-aux" "$work/home-aux" "$work/profraw" "$work/blood.profdata" "$work/tmp"/pgo-train-* "$work/home/.cache/blood/toolchain/pgo"
 else
-    printf '%s\n' '  build      seed builds Release blood.drive.main'
+    phase build 'seed builds Release blood.drive.main'
     if ! run_seed_build "$work/logs/compiler-build.log" "$work/bin/blood" off ""; then
         tail -n 40 "$work/logs/compiler-build.log" >&2
         die "seed blood build failed (log: $work/logs/compiler-build.log)"
@@ -959,7 +1213,7 @@ case $stripped_first in
 esac
 
 # The K2 seal binds the image. Strip first, then seal with the bytes in the archive.
-printf '%s\n' '  std-store  new compiler builds the sealed standard-library store'
+phase std-store 'new compiler builds the sealed standard-library store'
 if ! run_target "$stage/blood" build --std-store "$stage/std-store" > "$work/logs/std-store.log" 2>&1; then
     tail -n 40 "$work/logs/std-store.log" >&2
     die "blood build --std-store failed (log: $work/logs/std-store.log)"
@@ -970,9 +1224,6 @@ if find "$stage/std-store" \( -name '.blood-tmp-*' -o -name '*.pdb' \) -print | 
 fi
 store_files=$(find "$stage/std-store" -type f | wc -l | tr -d ' ')
 [ "$store_files" -gt 0 ] || die "std-store is empty"
-# The seal leaves std-store files read-only; ship them user-writable (0755 directories, 0644
-# files) so an unpacked release is removed with plain rm -rf. The K2 seal binds bytes, not modes.
-chmod -R u+rwX,go+rX,go-w "$stage/std-store" || die "cannot normalize std-store modes"
 
 bdev_src=$work/bdev-src
 mkdir -p "$bdev_src/pkg" "$bdev_src/apps" || die "cannot create blood-dev staging workspace"
@@ -980,7 +1231,7 @@ cp -R "$root/std" "$bdev_src/std" || die "cannot stage std for blood-dev"
 cp -R "$root/pkg/binfmt" "$root/pkg/tar" "$bdev_src/pkg/" || die "cannot stage blood-dev dependencies"
 cp -R "$root/apps/bdev" "$bdev_src/apps/bdev" || die "cannot stage apps/bdev"
 printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.blood"
-printf '%s\n' '  blood-dev  new compiler builds Release bdev.main'
+phase blood-dev 'new compiler builds Release bdev.main'
 if [ "$cross" = 1 ] && [ -n "$host_blood" ]; then
     if ! (cd "$bdev_src" && "$host_blood" --db "$work/bdev-db" build --target "$target_triple" bdev.main -o "$work/bin/blood-dev") > "$work/logs/bdev-build.log" 2>&1; then
         tail -n 40 "$work/logs/bdev-build.log" >&2
@@ -1009,26 +1260,32 @@ printf '  blood-dev  %s\n' "$bdev_first"
 cp "$root/LICENSE" "$root/UNICODE-LICENSE.txt" "$root/THIRD-PARTY-NOTICES.md" "$stage/" || die "cannot stage release docs"
 chmod 0644 "$stage/LICENSE" "$stage/UNICODE-LICENSE.txt" "$stage/THIRD-PARTY-NOTICES.md"
 
+# gate_bdev is always built from this checkout's apps/bdev (never an externally supplied
+# BLOOD_HOST_BDEV, whose version is only prefix-checked and could omit newer gate checks).
+gate_bdev=$stage/blood-dev
 share_bdev=$stage/blood-dev
 if [ "$cross" = 1 ]; then
-    if [ -n "$host_bdev" ]; then
-        share_bdev=$host_bdev
-    elif [ -n "$host_blood" ]; then
-        printf '%s\n' '  blood-dev  host compiler builds native host blood-dev for share staging'
+    if [ -n "$host_blood" ]; then
+        phase blood-dev 'host compiler builds native host blood-dev for share staging and release-check'
         if ! (cd "$bdev_src" && env -u BLOOD_CPU -u BLOOD_NO_RELR BLOOD_CC="$clang" "$host_blood" --db "$work/host-bdev-db" build bdev.main -o "$work/bin/host-blood-dev") > "$work/logs/host-bdev-build.log" 2>&1; then
             tail -n 40 "$work/logs/host-bdev-build.log" >&2
             die "host blood-dev build failed (log: $work/logs/host-bdev-build.log)"
         fi
         chmod 0755 "$work/bin/host-blood-dev"
-        share_bdev=$work/bin/host-blood-dev
+        gate_bdev=$work/bin/host-blood-dev
     else
-        share_bdev=$work/cc/run-bdev
-        cat > "$share_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"
+        gate_bdev=$work/cc/run-bdev
+        cat > "$gate_bdev" <<'RUN_BDEV' || die "cannot write blood-dev qemu wrapper"
 #!/bin/sh
 set -eu
 exec "$BLOOD_RELEASE_QEMU" -L "$BLOOD_RELEASE_RUN_SYSROOT" "$BLOOD_RELEASE_STAGE_BDEV" "$@"
 RUN_BDEV
-        chmod 0755 "$share_bdev"
+        chmod 0755 "$gate_bdev"
+    fi
+    if [ -n "$host_bdev" ]; then
+        share_bdev=$host_bdev
+    else
+        share_bdev=$gate_bdev
     fi
 fi
 set -- --stage --root "$root" --version "$version" --bdev "$share_bdev" \
@@ -1044,7 +1301,7 @@ if [ -n "$meta_out" ]; then
     set -- "$@" --upgrade-out "$meta_out/UPGRADE.md" --diff-out "$meta_out/api-diff.txt" \
         --sigs-tar-out "$meta_out/api-sigs.tar.gz"
 fi
-printf '%s\n' '  share      tools/stage-compiler-share.sh --stage'
+phase share 'tools/stage-compiler-share.sh --stage'
 if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
     BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
     sh "$root/tools/stage-compiler-share.sh" "$@" > "$work/logs/share.log" 2>&1; then
@@ -1054,6 +1311,7 @@ fi
 
 archive_name="blood-$version-$target.tar.gz"
 archive_tmp=$work/$archive_name
+phase package "tar + gzip $archive_name"
 find "$stage" -exec touch -h -d "@$epoch" {} + ||
     die "cannot normalize archive timestamps"
 tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --format=posix \
@@ -1064,15 +1322,17 @@ gzip -n -9 -c "$work/archive.tar" > "$archive_tmp" || die "gzip failed on the re
 rm -f "$work/archive.tar"
 
 if [ "$cross" = 1 ]; then
-    printf '%s\n' "  gate       tools/check-release-tarball.sh --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
-    if ! sh "$root/tools/check-release-tarball.sh" --strict --name blood --target "$target" \
+    phase gate "blood-dev release-check --strict --max-glibc $max_glibc --aarch64-sysroot $run_sysroot"
+    if ! BLOOD_RELEASE_QEMU="$qemu_arm" BLOOD_RELEASE_RUN_SYSROOT="$run_sysroot" \
+        BLOOD_RELEASE_STAGE_BDEV="$stage/blood-dev" \
+        "$gate_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" --aarch64-sysroot "$run_sysroot" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
     fi
 else
-    printf '%s\n' "  gate       tools/check-release-tarball.sh --strict --max-glibc $max_glibc"
-    if ! sh "$root/tools/check-release-tarball.sh" --strict --name blood --target "$target" \
+    phase gate "blood-dev release-check --strict --max-glibc $max_glibc"
+    if ! "$gate_bdev" release-check --strict --name blood --target "$target" \
         --max-glibc "$max_glibc" "$archive_tmp" > "$work/logs/gate.log" 2>&1; then
         cat "$work/logs/gate.log"
         die "the release gate rejected $archive_name (log: $work/logs/gate.log)"
@@ -1082,7 +1342,7 @@ cat "$work/logs/gate.log"
 if grep -q '^skip ' "$work/logs/gate.log"; then
     die "the release gate skipped a check; --strict must inspect every asset"
 fi
-grep -q '^check-release-tarball: ok: 1 asset(s), 0 check(s) skipped$' "$work/logs/gate.log" ||
+grep -q '^blood-dev release-check: ok: 1 asset(s), 0 check(s) skipped$' "$work/logs/gate.log" ||
     die "the release gate did not report one clean asset (log: $work/logs/gate.log)"
 glibc_check=$(awk '/\[glibc\] max GLIBC/ { sub(/^.*\[glibc\] /, ""); print; exit }' "$work/logs/gate.log")
 [ -n "$glibc_check" ] || die "the release gate did not report the GLIBC ceiling"
@@ -1093,7 +1353,7 @@ archive_sha=$(sha256_file "$out/$archive_name")
 printf '%s  %s\n' "$archive_sha" "$archive_name" > "$out/SHA256SUMS.txt.tmp" &&
     mv "$out/SHA256SUMS.txt.tmp" "$out/SHA256SUMS.txt" || die "cannot write $out/SHA256SUMS.txt"
 
-printf '%s\n' '  smoke      extracted archive blood and blood-dev'
+phase smoke 'extracted archive blood and blood-dev'
 if [ "$cross" = 1 ]; then
     smoke_dir=$work/smoke
     mkdir -p "$smoke_dir" || die "cannot create cross smoke directory"
@@ -1135,6 +1395,7 @@ else
     cat "$work/logs/package-smoke.log"
 fi
 
+phase 'done' "blood $version $target"
 printf '\nbuild-linux-compiler-release: blood %s %s is ready\n' "$version" "$target"
 printf '  archive    %s\n' "$out/$archive_name"
 printf '  sha256     %s\n' "$archive_sha"
