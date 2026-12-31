@@ -2512,7 +2512,7 @@ priv fn close_test_reaches(graph: Vec<ClosedNodeEntry>, lins: Vec<blood.ingest.L
         graph,
         lins,
         |e: ClosedNodeEntry| -> TestReach { classify(e.summary) },
-        |_parent: UnitSummary, _child: UnitSummary| -> bool { false },
+        |_parent: ClosedNodeEntry, _child: ClosedNodeEntry| -> bool { false },
     )
 }
 
@@ -2523,7 +2523,7 @@ priv fn close_test_reaches_edges(
     graph: Vec<ClosedNodeEntry>,
     lins: Vec<blood.ingest.Lineage>,
     classify: |ClosedNodeEntry| -> TestReach,
-    skip_edge: |UnitSummary, UnitSummary| -> bool,
+    skip_edge: |ClosedNodeEntry, ClosedNodeEntry| -> bool,
 ) -> Vec<bool> {
     let n = graph.len()
     let by_node = Map.with_capacity<CloseNode, u64>(n)
@@ -2551,7 +2551,7 @@ priv fn close_test_reaches_edges(
             }
             if tn is .Some(node) {
                 if by_node.get_cloned(node) is .Some(j) {
-                    if !skip_edge(s, graph[j].summary) { rev[j].push(i) }
+                    if !skip_edge(graph[i], graph[j]) { rev[j].push(i) }
                 }
             }
         }
@@ -2817,16 +2817,30 @@ struct CohortGroupEval {
     rows: Vec<TestManifestRow>
 }
 
+@derive(Copy, Eq)
+priv enum SubconeKind {
+    /// Audited `Shared<Mutex<T>>` boundary (or `std.sync.next_unique_id` leaf sub-cone).
+    Sync,
+    /// Audited `std.Gen.Memory.{take_tape,put_tape}` op: impure descendants may only be already
+    /// verified `sync_nodes`, `sync_stop` `std.rt` boundaries, or `std.sync.next_unique_id`.
+    GenTok,
+}
+
 /// Whether every node in `start`'s reachable sub-cone stays inside trusted `std` with no C call,
 /// `CalleeEdge.Runtime`, fiber or native-task symbol, ambient process read, or unapproved `std.rt`
 /// process boundary. Stops at [[is_sync_subcone_rt_stop]] and skips only the guarded
 /// `mutex_lock_slow_inner -> park_u32_timeout` edge without marking `park_u32_timeout` visited.
-/// Impure units must live in `std.sync` or `std.rt`; referenced consts must be pure leaves.
+/// Under `.Sync`, impure units must live in `std.sync` or `std.rt` (and cannot reach
+/// `std.sync.next_unique_id`); under `.GenTok`, impure descendants are restricted to
+/// `verified_sync` and a `.Sync`-verified `std.sync.next_unique_id`. Referenced consts must be
+/// pure leaves.
 priv fn sync_subcone_ok(
     start: CloseNode,
     units: [DevRow],
     row_by_node: Map<CloseNode, u64>,
     summaries: Map<CloseNode, UnitSummary>,
+    kind: SubconeKind = .Sync,
+    verified_sync: Set<CloseNode> = Set.new(),
 ) -> bool {
     let impure_mask = UNIT_FLAG_PROCESS | UNIT_FLAG_RUN_DEPENDENT | UNIT_FLAG_CCALL
     let seen = Set.new<CloseNode>()
@@ -2838,9 +2852,18 @@ priv fn sync_subcone_ok(
         i = i + 1u64
         let .Some(s) = summaries.get_view(cur) else { return false }
         if cur != start {
+            if kind is .GenTok && verified_sync.contains(cur) { continue }
             if is_sync_subcone_rt_stop(s.id) {
                 let .Some(ri) = row_by_node.get_cloned(cur) else { return false }
                 if units[ri].name.pkg != "std" || units[ri].name.ns != "std.rt" { return false }
+                continue
+            }
+            if is_next_unique_id_sym(s.id) {
+                if !(kind is .GenTok) { return false }
+                let .Some(ri) = row_by_node.get_cloned(cur) else { return false }
+                let nr = units[ri]
+                if nr.name.pkg != "std" || nr.name.ns != "std.sync" || nr.process { return false }
+                if !sync_subcone_ok(cur, units, row_by_node, summaries, .Sync) { return false }
                 continue
             }
             if is_rt_process_boundary(s.id) || is_sync_subcone_forbidden_sym(s.id) {
@@ -2850,11 +2873,9 @@ priv fn sync_subcone_ok(
             let .Some(ri) = row_by_node.get_cloned(cur) else { return false }
             let row = units[ri]
             if row.name.pkg != "std" || row.process { return false }
-            if (s.flags.bits & impure_mask) != 0u8
-                && row.name.ns != "std.sync"
-                && row.name.ns != "std.rt"
-            {
-                return false
+            if (s.flags.bits & impure_mask) != 0u8 {
+                if kind is .GenTok { return false }
+                if row.name.ns != "std.sync" && row.name.ns != "std.rt" { return false }
             }
         } else if (s.flags.bits & UNIT_FLAG_CCALL) != 0u8 {
             return false
@@ -2882,52 +2903,85 @@ priv fn sync_subcone_ok(
     true
 }
 
-priv fn sync_boundary_candidates(
+priv struct BoundaryCandidates {
+    priv sync: Vec<CloseNode> = []
+    priv gen_parents: Vec<CloseNode> = []
+    priv gen_tok_ops: Vec<CloseNode> = []
+}
+
+priv fn cone_boundary_candidates(
     units: [DevRow], summaries: Map<CloseNode, UnitSummary>,
-) -> Vec<CloseNode> {
+) -> BoundaryCandidates {
     let bad = UNIT_FLAG_CCALL | UNIT_FLAG_RUN_DEPENDENT
-    let cands: Vec<CloseNode> = []
+    let impure = UNIT_FLAG_PROCESS | bad
+    let out = BoundaryCandidates {}
     for row in units {
-        if row.process || row.name.pkg != "std" || row.name.ns != "std.sync" { continue }
+        if row.process || row.name.pkg != "std" { continue }
+        if row.name.ns != "std.sync" && row.name.ns != "std" && row.name.ns != "std.Gen" {
+            continue
+        }
         if blood.ingest.vis_is_private(row.name.label) { continue }
-        if !(audited_sync_boundary_ops(display_name(row.name)) is .Some(_)) { continue }
+        let dn = display_name(row.name)
+        let is_sync = row.name.ns == "std.sync" && audited_sync_boundary_ops(dn) is .Some(_)
+        let is_gen_parent = is_gen_sealed_parent_label(dn)
+        let is_gen_tok = dn == STD_GEN_MEMORY_LABEL
+        if !is_sync && !is_gen_parent && !is_gen_tok { continue }
         let node = close_node(row.key)
         let .Some(s) = summaries.get_view(node) else { continue }
-        if (s.flags.bits & SYNC_BOUNDARY_FLAGS) == SYNC_BOUNDARY_FLAGS
+        if is_gen_parent {
+            if (s.flags.bits & impure) == 0u8 { out.gen_parents.push(node) }
+        } else if (s.flags.bits & SYNC_BOUNDARY_FLAGS) == SYNC_BOUNDARY_FLAGS
             && (s.flags.bits & bad) == 0u8
         {
-            cands.push(node)
+            if is_sync { out.sync.push(node) } else { out.gen_tok_ops.push(node) }
         }
     }
-    cands
+    out
 }
 
 /// Verifies `cands` against `summaries` once the caller has confirmed `PackageTrust.Std`.
-priv fn verify_sync_boundaries(
-    cands: [CloseNode], units: [DevRow], summaries: Map<CloseNode, UnitSummary>,
+priv fn verify_cone_boundaries(
+    cands: BoundaryCandidates, units: [DevRow], summaries: Map<CloseNode, UnitSummary>,
 ) -> ConeBoundaries {
-    if cands.len() == 0 { return ConeBoundaries {} }
+    let want_gen = !cands.gen_parents.is_empty() && !cands.gen_tok_ops.is_empty()
+    if cands.sync.is_empty() && !want_gen { return ConeBoundaries {} }
     let row_by_node = Map.with_capacity<CloseNode, u64>(units.len())
     for i in 0..units.len() {
         row_by_node.insert(close_node(units[i].key), i)
     }
     let sync_nodes = Set.new<CloseNode>()
-    for node in cands {
+    for node in cands.sync {
         if sync_subcone_ok(node, units, row_by_node, summaries) {
             let _ = sync_nodes.insert(node)
         }
     }
-    ConeBoundaries { sync_nodes }
+    let gen_memory_tok_ops = Set.new<CloseNode>()
+    let gen_sealed_parents = Set.new<CloseNode>()
+    if want_gen {
+        for node in cands.gen_tok_ops {
+            if sync_subcone_ok(node, units, row_by_node, summaries, .GenTok, sync_nodes) {
+                let _ = gen_memory_tok_ops.insert(node)
+            }
+        }
+        if !gen_memory_tok_ops.is_empty() {
+            for node in cands.gen_parents { let _ = gen_sealed_parents.insert(node) }
+        }
+    }
+    ConeBoundaries { sync_nodes, gen_sealed_parents, gen_memory_tok_ops }
 }
 
 /// Collects verified [[ConeBoundaries]] for `summaries`, reading `std_pkg_trusted` only when at
-/// least one `stage_inst`-stamped `AUDITED_SYNC_BOUNDARY_STD` candidate is present.
+/// least one `stage_inst`-stamped boundary candidate (or sealed `std.Gen.Memory` edge pair) is
+/// present.
 priv fn close_cone_boundaries<R: blood_core.Reads>(
     mut ctx: R, units: [DevRow], summaries: Map<CloseNode, UnitSummary>,
 ) -> ConeBoundaries fails { blood_core.ReadFault } {
-    let cands = sync_boundary_candidates(units, summaries)
-    if cands.is_empty() || !std_pkg_trusted(mut ctx)? { return ConeBoundaries {} }
-    verify_sync_boundaries(cands.view_of(), units, summaries)
+    let cands = cone_boundary_candidates(units, summaries)
+    let want_gen = !cands.gen_parents.is_empty() && !cands.gen_tok_ops.is_empty()
+    if (cands.sync.is_empty() && !want_gen) || !std_pkg_trusted(mut ctx)? {
+        return ConeBoundaries {}
+    }
+    verify_cone_boundaries(cands, units, summaries)
 }
 
 priv fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core.DefId>, g_lins: Vec<blood.ingest.Lineage>, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, proc_ids: Set<blood.link.UnitId>, plans: Map<blood_core.DefId, TestCasePlan>, target: CloseTarget, gid: u32, g_split_rt: Vec<Vec<(u64, blood_core.DefId)>>, prop_runtime: Vec<RuntimeRoot> = [], test_uses_prop: Vec<bool> = []) -> CohortGroupEval fails { blood_core.ReadFault } {

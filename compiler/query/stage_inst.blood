@@ -1674,19 +1674,22 @@ priv fn inst_engine_bound_ops_ok(ops: EngineBoundOps, f: compiler.BirFunction) -
     true
 }
 
-/// Whether `f` satisfies the strict BIR-op profile of an `AUDITED_SYNC_BOUNDARY_STD` entry: no
-/// `@export`, no declared `needs`, no `.Interrupt` terminator, no `.CCall` or closure/indirect-call
-/// op (`.CallFn`, `.MakeFn`, `.MakeStackFn`), and only the nondeterministic ops listed by `ops`.
+/// Whether `f` satisfies the strict BIR-op profile of an audited `std` sync or `std.Gen` boundary:
+/// no `@export`, no declared `needs`, no `.Interrupt` terminator, no `.CCall` or `.CallFn`, no
+/// `.MakeFn`/`.MakeStackFn` (except under `.GenTokOp`), and only the nondeterministic ops listed
+/// by `ops`.
 // compat: expires: 2027-01-28 (#8953, #3015) delete once std engine-bound marker lands
 priv fn inst_sync_boundary_ops_ok(ops: SyncBoundaryOps, f: compiler.BirFunction) -> bool {
     if f.export_name is .Some(_) || f.needs.len() != 0 { return false }
+    let allow_make_fn = ops is .GenTokOp
     for block in f.blocks {
         if block.term is .Interrupt { return false }
         for inst in block.insts {
-            if inst.op is .CCall | .CallFn | .MakeFn | .MakeStackFn { return false }
+            if inst.op is .CCall | .CallFn { return false }
+            if !allow_make_fn && inst.op is .MakeFn | .MakeStackFn { return false }
             if !inst_bir_op_nondet(inst.op) { continue }
             let ok = match ops {
-                .Deterministic => false
+                .Deterministic | .GenTokOp => false
                 .CellStore => inst.op is .CellStore
                 .Enter => inst.op is .CellLoad | .AtomicAddr
                 .Leave => inst.op is .CellLoad | .CellStore
@@ -1697,9 +1700,12 @@ priv fn inst_sync_boundary_ops_ok(ops: SyncBoundaryOps, f: compiler.BirFunction)
     true
 }
 
-/// Indices in `unit.refs` naming `std.sync.Shared` (`STD_SYNC_SHARED_ORIGIN`). `Shared<T>` is
-/// generic, so every reference is a `UnitRef.Slot` (never a non-generic `UnitRef.Member`).
-priv fn inst_sealed_repr_defs(unit: blood.Unit, env: blood.Sigs) -> Vec<u32> {
+/// Indices in `unit.refs` naming a sealed-representation struct in `scope` (`std.sync.Shared`,
+/// plus `std.GenCheckout` under `.All`). Nominal struct references in `unit.refs` are always
+/// `UnitRef.Slot` (`UnitRef.Member` is emitted only for `Callee.Member`).
+priv fn inst_sealed_repr_defs(
+    unit: blood.Unit, env: blood.Sigs, scope: SealedReprScope,
+) -> Vec<u32> {
     let out: Vec<u32> = []
     for i in 0..unit.refs.len() {
         let .Slot { slot, .. } = unit.refs[i] else { continue }
@@ -1707,7 +1713,8 @@ priv fn inst_sealed_repr_defs(unit: blood.Unit, env: blood.Sigs) -> Vec<u32> {
         let ru = srow.to_u64()
         if ru >= env.sig_count() { continue }
         if env.sig_view(ru).node is .Struct { origin, .. }
-            && origin == blood.STD_SYNC_SHARED_ORIGIN
+            && (origin == blood.STD_SYNC_SHARED_ORIGIN
+                || (scope is .All && origin == STD_GEN_CHECKOUT_ORIGIN))
         {
             out.push(i.to_u32())
         }
@@ -1760,14 +1767,17 @@ priv fn inst_place_touches_sealed(
     false
 }
 
-/// Whether `f` constructs, casts, or projects a field of `std.sync.Shared` (including
-/// `@intrinsic("atomic_into_inner")`, which lowers to `ExtractField`). Keeps raw-pointer leaks
-/// such as `shared_ptr_of`, `shared_raw_ptr`, `shared_mutex_raw_ptr`, `shared_alias_raw`, and
-/// `shared_unwrap_ptr` marked `UNIT_FLAG_PROCESS` while allowing opaque handle passes and moves.
+/// Whether `f` constructs, casts, or projects a field of a sealed-representation struct in `scope`
+/// (`std.sync.Shared`, plus `std.GenCheckout` under `.All`; includes
+/// `@intrinsic("atomic_into_inner")`, which lowers to `ExtractField`). Keeps raw-pointer and
+/// checkout-token leaks marked `UNIT_FLAG_PROCESS` while allowing opaque handle passes and moves.
 priv fn inst_touches_sealed_repr(
-    f: compiler.BirFunction, unit: blood.Unit, env: blood.Sigs,
+    f: compiler.BirFunction,
+    unit: blood.Unit,
+    env: blood.Sigs,
+    scope: SealedReprScope = .All,
 ) -> bool {
-    let sealed_defs = inst_sealed_repr_defs(unit, env)
+    let sealed_defs = inst_sealed_repr_defs(unit, env, scope)
     if sealed_defs.is_empty() { return false }
     let defs = sealed_defs.view_of()
     let types = unit.types.view_of()
@@ -1802,22 +1812,37 @@ priv fn inst_touches_sealed_repr(
     false
 }
 
-/// Declared formal parameter count of a written `Layer` op or `Service` default op (`body_idx`),
-/// excluding trailing layer-state parameters appended by checking and specialization.
-priv fn inst_impl_op_explicit_params(env: blood.Sigs, own: u64, body_idx: u64) -> Option<u64> {
+@derive(Copy)
+priv struct ImplOpInfo {
+    priv explicit: u64
+    priv is_gen_tok: bool
+}
+
+/// Declared formal parameter count (excluding trailing layer-state parameters) of a written
+/// `Layer` op or `Service` default op (`body_idx`), plus whether it is `std.Gen.take_tape` or
+/// `std.Gen.put_tape`.
+priv fn inst_impl_op_info(env: blood.Sigs, own: u64, body_idx: u64) -> Option<ImplOpInfo> {
     if own >= env.sig_count() { return Option.None }
     let sig = env.sig_view(own)
     match sig.node {
         blood.SigNode.Layer { services, routes, .. } => {
             let flat: u64 = 0
             for svc in services {
-                let Option.Some { value: r } = body_op_row(env, Option.Some { value: own.to_u32() }, svc) else { return Option.None }
+                let Option.Some { value: r } =
+                    body_op_row(env, Option.Some { value: own.to_u32() }, svc)
+                    else { return Option.None }
                 let svc_sig = env.sig_view(r)
-                let blood.SigNode.Service { ops: declared, .. } = svc_sig.node else { return Option.None }
+                let blood.SigNode.Service { origin, ops: declared, .. } = svc_sig.node
+                    else { return Option.None }
                 for k: u64 in 0..declared.len() {
                     if flat >= routes.len() { return Option.None }
-                    if routes[flat] is .Written { body, .. } && blood.Ordinal.index(body) == body_idx {
-                        return Option.Some { value: declared[k].params.len() }
+                    if routes[flat] is .Written { body, .. }
+                        && blood.Ordinal.index(body) == body_idx
+                    {
+                        let op_name = declared[k].name
+                        let is_gen_tok = origin == STD_GEN_SERVICE_ORIGIN
+                            && (op_name == "take_tape" || op_name == "put_tape")
+                        return .Some(ImplOpInfo { explicit: declared[k].params.len(), is_gen_tok })
                     }
                     flat += 1u64
                 }
@@ -1828,24 +1853,64 @@ priv fn inst_impl_op_explicit_params(env: blood.Sigs, own: u64, body_idx: u64) -
             if body_idx >= defaults.len() { return Option.None }
             let di = defaults[body_idx].to_u64()
             if di >= ops.len() { return Option.None }
-            Option.Some { value: ops[di].params.len() }
+            .Some(ImplOpInfo { explicit: ops[di].params.len(), is_gen_tok: false })
         }
         _ => Option.None
     }
 }
 
-/// Whether a `Layer` written op or `Service` default op instance carries only plain trailing
-/// layer-state parameters (matching `sg_op_deterministic` via `ty_plain_state`). Keeps non-inline
-/// layers with unused `@interior_mut`, non-`Copy`, or raw-pointer state `UNIT_FLAG_PROCESS` even
-/// when the body returns a constant without executing a non-deterministic `BirOp`. Fails closed.
-priv fn inst_impl_op_state_plain(id: blood_core.DefId, env: blood.Sigs, body_idx: u64, cfg: blood.cfg.Cfg) -> bool {
+priv fn inst_impl_op_info_for(
+    id: blood_core.DefId, env: blood.Sigs, body_idx: u64,
+) -> Option<ImplOpInfo> {
     let subject = blood.DefSubject.Definition { hi: id.hi, lo: id.lo }
     for i: u64 in 0..env.lineages.len() {
-        if env.lineages[i] != subject { continue }
-        let Option.Some { value: explicit } = inst_impl_op_explicit_params(env, i, body_idx) else { return false }
-        return blood.own.layer_state_params_plain(cfg, env, explicit)
+        if env.lineages[i] == subject { return inst_impl_op_info(env, i, body_idx) }
     }
-    false
+    .None
+}
+
+/// Whether `std` has `PackageTrust.Std` and every `env` struct row carrying
+/// `STD_SYNC_SHARED_ORIGIN` or `STD_SYNC_MUTEX_ORIGIN` is actually bound in `pkg == "std"`,
+/// `ns == "std.sync"` (preventing origin spoofing before passing `LayerStateMode.SharedMutex`).
+/// Returns `false` without reading `FrontReads` when either origin is absent from `env`.
+priv fn inst_sync_origins_trusted<R: FrontReads>(
+    mut ctx: R, env: blood.Sigs,
+) -> bool fails { blood_core.ReadFault } {
+    let rows: Vec<u64> = []
+    let saw_shared = false
+    let saw_mutex = false
+    for ru: u64 in 0..env.sig_count() {
+        if env.sig_view(ru).node is .Struct { origin, .. } {
+            if origin == blood.STD_SYNC_SHARED_ORIGIN {
+                saw_shared = true
+                rows.push(ru)
+            } else if origin == blood.STD_SYNC_MUTEX_ORIGIN {
+                saw_mutex = true
+                rows.push(ru)
+            }
+        }
+    }
+    if !saw_shared || !saw_mutex { return false }
+    if !(FrontReads.pkg_meta(mut ctx, "std")? is .Some(meta) && meta.trust is .Std) {
+        return false
+    }
+    for ru in rows {
+        if ru >= env.lineages.len() { return false }
+        let .Definition { hi, lo } = env.lineages[ru] else { return false }
+        let .Some(bn) = FrontReads.binding(mut ctx, blood_core.DefId { hi, lo })?
+            else { return false }
+        if bn.pkg != "std" || bn.ns != "std.sync" { return false }
+    }
+    true
+}
+
+priv fn inst_sync_origins_trusted_cached<R: FrontReads>(
+    mut ctx: R, env: blood.Sigs, mut cached: Option<bool>,
+) -> bool fails { blood_core.ReadFault } {
+    if cached is .Some(v) { return v }
+    let v = inst_sync_origins_trusted(mut ctx, env)?
+    cached = .Some(v)
+    v
 }
 
 pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_core.Product) -> Vec<blood_core.Output> from {} fails { blood_core.ReadFault } {
@@ -1916,14 +1981,33 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
         }
     }
     let blood.link.InstanceScan { refs, nominals, calls: scan_calls } = move scan
-    if !is_lifted && req_op is .Some(body_idx) && row.sig.node is .Layer { .. } | .Service { .. } {
-        if !inst_impl_op_state_plain(id, env, body_idx.to_u64(), cfg) {
-            flags = flags | UNIT_FLAG_PROCESS
+    let sync_origins_ok: Option<bool> = .None
+    let impl_op_info: Option<ImplOpInfo> =
+        if !is_lifted && req_op is .Some(body_idx)
+            && row.sig.node is .Layer { .. } | .Service { .. }
+        {
+            inst_impl_op_info_for(id, env, body_idx.to_u64())
+        } else {
+            .None
         }
+    if !is_lifted && req_op is .Some(_) && row.sig.node is .Layer { .. } | .Service { .. } {
+        let ok = match impl_op_info {
+            .Some(info) => blood.own.layer_state_params_plain(cfg, env, info.explicit)
+                || (inst_sync_origins_trusted_cached(mut ctx, env, mut sync_origins_ok)?
+                    && blood.own.layer_state_params_allowed(
+                        cfg, env, info.explicit, .SharedMutex,
+                    ))
+            .None => false
+        }
+        if !ok { flags = flags | UNIT_FLAG_PROCESS }
     }
     if host_reach != 0 { flags = flags | UNIT_FLAG_PROCESS }
-    if (flags & UNIT_FLAG_PROCESS) == 0 && cfg.blocks.rows.len() != 0 && blood.own.cfg_has_elided_nonplain_layer_state(cfg, env) {
-        flags = flags | UNIT_FLAG_PROCESS
+    if (flags & UNIT_FLAG_PROCESS) == 0 && cfg.blocks.rows.len() != 0
+        && blood.own.cfg_has_elided_nonplain_layer_state(cfg, env)
+    {
+        let ok = inst_sync_origins_trusted_cached(mut ctx, env, mut sync_origins_ok)?
+            && !blood.own.cfg_has_elided_disallowed_layer_state(cfg, env, .SharedMutex)
+        if !ok { flags = flags | UNIT_FLAG_PROCESS }
     }
     let source_is_std = match source_name {
         .Some(sn) => sn.pkg == "std"
@@ -2007,14 +2091,33 @@ pub fn stage_inst<R: blood_core.Reads + FrontReads>(mut ctx: R, product: blood_c
         }
     }
     // compat: expires: 2027-01-28 (#8953, #3015) delete once std engine-bound marker lands
-    if source_is_std && !is_lifted && req_op is .None && source_id == id
-        && row.sig.node is .Fn { .. }
+    let own_std_item = source_is_std && !is_lifted && source_id == id
         && !blood.ingest.vis_is_private(name.label)
-        && audited_sync_boundary_ops(label) is .Some(sb_ops)
-    {
+    let own_std_fn = own_std_item && req_op is .None && row.sig.node is .Fn { .. }
+    let is_gen_tok_op = own_std_item && req_op is .Some(_) && row.sig.node is .Layer { .. }
+        && label == STD_GEN_MEMORY_LABEL && impl_op_info is .Some(info) && info.is_gen_tok
+    if own_std_fn && audited_sync_boundary_ops(label) is .Some(sb_ops) {
         if !pre_process && probe.unit.forwarded_caps == 0 && (flags & UNIT_FLAG_CCALL) == 0
             && FrontReads.pkg_meta(mut ctx, "std")? is .Some(meta) && meta.trust is .Std
             && inst_sync_boundary_ops_ok(sb_ops, decoded_fn)
+        {
+            flags = (flags & (255u8 ^ UNIT_FLAG_RUN_DEPENDENT)) | SYNC_BOUNDARY_FLAGS
+        } else {
+            flags = flags | UNIT_FLAG_PROCESS
+        }
+    } else if own_std_fn && is_gen_sealed_parent_label(label) {
+        let impure = UNIT_FLAG_PROCESS | UNIT_FLAG_CCALL | UNIT_FLAG_RUN_DEPENDENT
+        let ok = !pre_process && probe.unit.forwarded_caps == 0 && (flags & impure) == 0u8
+            && FrontReads.pkg_meta(mut ctx, "std")? is .Some(meta) && meta.trust is .Std
+            && inst_sync_boundary_ops_ok(.Deterministic, decoded_fn)
+            && !inst_touches_sealed_repr(decoded_fn, probe.unit, env, .SharedOnly)
+        if !ok { flags = flags | UNIT_FLAG_PROCESS }
+    } else if is_gen_tok_op {
+        let bad = UNIT_FLAG_PROCESS | UNIT_FLAG_CCALL
+        if !pre_process && probe.unit.forwarded_caps == 0 && (flags & bad) == 0u8
+            && FrontReads.pkg_meta(mut ctx, "std")? is .Some(meta) && meta.trust is .Std
+            && inst_sync_boundary_ops_ok(.GenTokOp, decoded_fn)
+            && !inst_touches_sealed_repr(decoded_fn, probe.unit, env)
         {
             flags = (flags & (255u8 ^ UNIT_FLAG_RUN_DEPENDENT)) | SYNC_BOUNDARY_FLAGS
         } else {
