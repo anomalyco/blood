@@ -63,18 +63,18 @@ Idempotent passes:
 
 `strip-priv` is disabled (reserved, idempotent; not in `--list`, exits 2).
 
-`Migration` (`schema_version: 1`; opt `to`, `bridge`, `.Pass.from_before`, `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`):
+`Migration` (`schema_version: 1`; opt `to`, `bridge`, `from_before`, `old_sig`; `origin`: `.Std`/`.Blood`/`.Workspace`/`.Git`, req in `to-*`):
 
 ```text
 Migration { rules: [
   .Rename { from: "cache.Old", to: "cache.New", origin: .Blood }
-  .Replace { pattern: r#"cache.old($x)"#, to: r#"cache.new($x)"# }
+  .Replace { pattern: r#"cache.old($x)"#, to: r#"cache.new($x)"#, origin: .Blood }
   .Note { symbol: "cache.gone", message: "use cache.New", origin: .Blood }
   .Pass { name: "namespace-semicolon" }
 ] }
 ```
 
-- Order: manifest `.Pass` (`drop-batches`, `ffi-links`), `.Rename`/`.Note`, `.Replace` (typed, exact live `pub` paths; before bumping), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals for `.Rename`/`.Note` only, isolates `.Replace`, holds pin if deferred, skipped, or unbound (`std`, present pkg, bare).
+- Order: manifest `.Pass`, `.Rename`/`.Note`, `.Replace` (exact `pub`; `old_sig` stubs absent `pub fn`/`const`), `leading-dot`, syntax `.Pass`. `--to` overlays removed externals, isolates `.Replace`, holds pin if deferred, skipped, colliding, or unbound (`std`, present pkg, bare).
 - `.Rename` re-stages (blocked: exit 1); skips `x.method()` (blocks unpaired local moves; notes external/merge; paired ok).
 
 ## 5. `blood lint --fix` and verify

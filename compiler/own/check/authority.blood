@@ -1297,6 +1297,7 @@ priv fn check_exclusive(ctx: CheckBodyCtx, cur: StateCursor, at: ExclusiveCheck,
     let slot_only = opaque && (at.refill is .Some || is_read_move)
         && !check_store_reaches_opaque(ctx.domains, at.path)
     let found = false
+    let markers = RefillMarkers {}
     for wi in 0..w {
         if found { break }
         let word = ctx.live.before_op_active[base + wi] & ~(if wi < exempt.len() { exempt[wi] } else { 0u64 })
@@ -1318,7 +1319,8 @@ priv fn check_exclusive(ctx: CheckBodyCtx, cur: StateCursor, at: ExclusiveCheck,
             if slot_only && (at.refill is .Some || meta.kind is .View) { continue }
             if !check_opaque_conflict(ctx.domains, ctx.flow, cur, li, at.path) { continue }
         }
-        if at.refill is Option.Some && check_through_handle(ctx.g, ctx.domains, ctx.mode, ctx.flow, li, at.path) { continue }
+        if at.refill is Option.Some
+            && check_through_handle(ctx, oi, base, li, at.path, mut markers) { continue }
         if check_split_whole_rebind_clear(ctx.g, ctx.domains, ctx.flow, cur, li, at.path, overlapped) { continue }
         let conflict = at.exclusive
         if !conflict && sole {
@@ -1393,25 +1395,202 @@ priv fn check_arg_holds(g: blood.cfg.Cfg, d: BodyDomains, cur: StateCursor, at: 
     Option.None
 }
 
+/// Lazily computed per-refill loan-ancestor bitset (`check_build_marker_mask`).
+priv enum MarkerMask {
+    Unbuilt,
+    Invalid,
+    Ready { words: Vec<u64> },
+}
+
+/// Per-refill cache of loans blocked from surviving a `StorageMode.Borrowed` root refill as
+/// `FrameLocal` place markers, built at most once per `check_exclusive` call.
+priv struct RefillMarkers {
+    priv slot_blocked: MarkerMask = .Unbuilt,
+    priv direct_blocked: MarkerMask = .Unbuilt,
+}
+
+/// Builds the parent-closed set of non-entry, non-`Reborrow`/`LentHeap` loans in `rows[off..off+w]`
+/// (skipping `Op.Read`/`Op.Bind` place markers when `skip_markers` holds).
+priv fn check_build_marker_mask(
+    g: blood.cfg.Cfg,
+    loans: LoanTable,
+    rows: Vec<u64>,
+    off: u64,
+    w: u64,
+    skip_markers: bool,
+) -> MarkerMask {
+    let n = loans.metas.len()
+    if !check_parent_words_valid(n, w, loans.parent_words.len()) { return .Invalid }
+    if rows.len() < w || off > rows.len() - w { return .Invalid }
+    let out = Vec.filled(w, 0u64)
+    let any = false
+    for wi in 0..w {
+        let word = rows[off + wi]
+        while word != 0 {
+            let lj = wi * 64 + word.trailing_zeros()
+            word = word & (word - 1)
+            if lj >= n { break }
+            let jm = loans.metas[lj]
+            if jm.starts is blood.cfg.Point.BlockEntry { continue }
+            if jm.source is LoanSource.Reborrow | LoanSource.LentHeap { continue }
+            if skip_markers && check_place_marker(g, jm) { continue }
+            own_set(mut out, 0, lj)
+            any = true
+        }
+    }
+    if any { live_expand(loans, mut out) }
+    .Ready { words: out }
+}
+
+/// Whether a shared `Op.Closure` capture of `path` is snapshotted into a task packet rather than
+/// borrowed through a stack environment slot.
+priv fn check_closure_snapshots_capture(
+    g: blood.cfg.Cfg,
+    d: BodyDomains,
+    kind: blood.LoanKind,
+    dst: blood.cfg.TempId,
+    closure: blood.ClosureId,
+    capture_count: u64,
+    path: OwnPathId,
+) -> bool {
+    if !(kind is blood.LoanKind.View) { return false }
+    let ix = blood.Ordinal.index(path)
+    if ix >= d.tree.paths.len() { return false }
+    let di = blood.Ordinal.index(dst)
+    if di >= g.temps.rows.len() { return false }
+    let ti = blood.Ordinal.index(g.temp_ty(dst))
+    if ti >= g.types.nodes.len() { return false }
+    let blood.TyNode.Closure { params, ret, forwards_fails } = g.types.nodes[ti] else {
+        return false
+    }
+    let ri = blood.Ordinal.index(ret)
+    if ri >= g.types.nodes.len() { return false }
+    let ci = blood.Ordinal.index(closure)
+    let adapted = ci < g.closures.rows.len()
+        && !(g.closure_view(closure).adapter is blood.cfg.CallbackAdapter.None)
+    if forwards_fails || adapted { return false }
+    let unit_ret = g.types.nodes[ri] is blood.TyNode.Unit
+    if !blood.task_packet_shape(params.len(), unit_ret, capture_count) { return false }
+    d.tree.paths[ix].packet_value
+}
+
+/// Whether `lender` (covered by `base`) leaves `base`'s own inline storage by crossing a `Deref`
+/// of a `view`/`mut` handle, an `Element` of a slice handle, or (when `allow_heap` holds) an
+/// `Element` of a heap-backed `str`/`buf` (`d.path_heap`). Inline array elements, fields, variant
+/// fields, and synthetic trailing `Deref`s on non-reference places stay inside the slot.
+priv fn check_leaves_slot_below(
+    d: BodyDomains,
+    base: OwnPathId,
+    lender: OwnPathId,
+    allow_heap: bool,
+) -> bool {
+    let base_len = d.tree.paths[blood.Ordinal.index(base)].steps.len()
+    let cur = lender
+    while d.tree.paths[blood.Ordinal.index(cur)].steps.len() > base_len {
+        let ci = blood.Ordinal.index(cur)
+        let .Some(parent) = d.tree.paths[ci].up else { return false }
+        let steps = d.tree.paths[ci].steps
+        let step = steps[steps.len() - 1]
+        let ph = path_handle(d, parent)
+        if step is blood.PathStep.Deref && (ph is HandleKind.View | HandleKind.Mut) { return true }
+        if step is blood.PathStep.Element {
+            let pi = blood.Ordinal.index(parent)
+            if ph is HandleKind.Slice || (allow_heap && pi < d.path_heap.len() && d.path_heap[pi]) {
+                return true
+            }
+        }
+        cur = parent
+    }
+    false
+}
+
+/// Whether a `FrameLocal` `Op.Read`/`Op.Bind` marker `li` on `root` may survive a refill at `oi`:
+/// no active non-marker slot borrow may derive from `li`, and either `li` is a whole-slot marker on
+/// a non-refused root with no inline cell, inline `str`, or inline open type param (matching
+/// `verify_bir_own`'s `LendingTemp` read rule), or `li` is active strictly as an ancestor of
+/// `Reborrow`/`LentHeap` loans (never directly held by a live value, temp, or reservation).
+priv fn check_rebind_place_marker(
+    ctx: CheckBodyCtx,
+    oi: u64,
+    base: u64,
+    li: u64,
+    root: blood.cfg.Root,
+    mut markers: RefillMarkers,
+) -> bool {
+    let g = ctx.g
+    let d = ctx.domains
+    let loans = ctx.flow.loans
+    if !check_place_marker(g, loans.metas[li]) { return false }
+    let .Some(rty) = flow_root_ty(g, root) else { return false }
+    let ti = blood.Ordinal.index(rty)
+    if ti >= d.type_own.len() { return false }
+    let own = d.type_own[ti]
+    if own.inline_cell || own.kind_refused is .Some { return false }
+    let w = ctx.live.loan_stride.to_u64()
+    if markers.slot_blocked is .Unbuilt {
+        markers.slot_blocked = check_build_marker_mask(
+            g, loans, ctx.live.before_op_active, base, w, true,
+        )
+    }
+    match markers.slot_blocked {
+        .Ready { words } => if own_bit(words, 0, li) { return false }
+        _ => return false
+    }
+    if !own.inline_str_or_param && check_direct_place_marker(g, d, loans, li) {
+        return true
+    }
+    if markers.direct_blocked is .Unbuilt {
+        markers.direct_blocked = if oi < ctx.live.refill_direct_off.len()
+            && ctx.live.refill_direct_off[oi] != std.u32.MAX
+        {
+            let doff = ctx.live.refill_direct_off[oi].to_u64()
+            check_build_marker_mask(g, loans, ctx.live.refill_direct_words, doff, w, false)
+        } else {
+            .Invalid
+        }
+    }
+    match markers.direct_blocked {
+        .Ready { words } => !own_bit(words, 0, li)
+        _ => false
+    }
+}
+
 /// Whether loan `li` borrows its lender's slot itself: a `Lend` or a call argument that lends
-/// its slot (`flow_slot_address`), or a closure's capture. A stack environment borrows every
-/// slot. Only a task packet can snapshot a shared capture. The parent loans still protect any
-/// referents of the copy.
+/// its slot (`flow_slot_address`), a slice of an inline array, or a closure's capture. A stack
+/// environment borrows every slot. Only a task packet can snapshot a shared capture. The parent
+/// loans still protect any referents of the copy.
 priv fn check_slot_loan(g: blood.cfg.Cfg, d: BodyDomains, loans: LoanTable, li: u64) -> bool {
     let meta = loans.metas[li]
     if meta.starts is blood.cfg.Point.BlockEntry { return false }
-    if meta.role is LoanRole.Result { return flow_slot_address(g, loans, li) }
+    let .Some(si) = checked_op_index(g, meta.site) else { return true }
+    if meta.role is LoanRole.Result {
+        if flow_slot_address(g, loans, li) { return true }
+        if meta.lender_len == 1
+            && g.ops.rows[si] is blood.cfg.Op.Intrinsic { row: .BufSlice | .BufSliceMut, .. }
+        {
+            let off = meta.lender_off.to_u64()
+            if !check_lender_paths_valid(loans, d, off, 1u64, LenderPathCheck.PathsOnly) {
+                return true
+            }
+            let lp = loans.lender_pool[off]
+            let lx = blood.Ordinal.index(lp)
+            if !flow_behind_handle(d, lp)
+                && !flow_crosses_heap_element(d, lp)
+                && !handle_is_ref(path_handle(d, lp))
+                && (lx >= d.path_heap.len() || !d.path_heap[lx])
+            {
+                return true
+            }
+        }
+        return false
+    }
     if !(meta.role is LoanRole.Use) || meta.lender_len != 1 { return false }
-    let blood.cfg.Op.Closure { dst, closure, captures } = g.ops.rows[blood.Ordinal.index(meta.site)] else { return false }
-    let path = loans.lender_pool[meta.lender_off.to_u64()]
-    let ix = blood.Ordinal.index(path)
-    if d.tree.paths[ix].has_element || d.tree.paths[ix].has_deref { return false }
-    if !(meta.kind is blood.LoanKind.View) { return true }
-    let blood.TyNode.Closure { params, ret, forwards_fails } = g.types.nodes[blood.Ordinal.index(g.temp_ty(dst))] else { return true }
-    let adapted = blood.Ordinal.index(closure) < g.closures.rows.len() && !(g.closure_view(closure).adapter is blood.cfg.CallbackAdapter.None)
-    if forwards_fails || adapted { return true }
-    if !blood.task_packet_shape(params.len(), g.types.nodes[blood.Ordinal.index(ret)] is blood.TyNode.Unit, captures.len()) { return true }
-    !d.tree.paths[ix].packet_value
+    let blood.cfg.Op.Closure { dst, closure, captures } = g.ops.rows[si] else { return false }
+    let off = meta.lender_off.to_u64()
+    if !check_lender_paths_valid(loans, d, off, 1u64, LenderPathCheck.PathsOnly) { return true }
+    let path = loans.lender_pool[off]
+    if flow_behind_handle(d, path) || flow_crosses_heap_element(d, path) { return false }
+    !check_closure_snapshots_capture(g, d, meta.kind, dst, closure, captures.len(), path)
 }
 
 /// Whether `root`'s type is a closure-bearing owning/refused root (or out of range, fail-closed):
@@ -1433,31 +1612,86 @@ priv fn root_is_closure_own(g: blood.cfg.Cfg, d: BodyDomains, root: blood.cfg.Ro
     ti >= d.type_own.len() || is_closure_own_root(d.type_own[ti])
 }
 
-/// Overwriting a handle (`view`, slice or `mut`) or rebinding a lent local (an alias that owns
-/// no storage, such as a `match` scrutinee bound to `v[0]`) leaves what it refers to alone, so a
-/// borrow taken through it (`let a = h; h = other`, a loop's `continue(args)`) keeps only its
-/// referent's loans, as an assignment kills such loans in Rust. Closure-bearing owning/refused
-/// roots (`is_closure_own_root`) are not pure aliases even when `flow_root_lent` holds, and a
-/// borrow of a handle's own slot still conflicts.
-priv fn check_through_handle(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, flow: FlowResult, li: u64, path: OwnPathId) -> bool {
-    let meta = flow.loans.metas[li]
-    if meta.lender_len == 0 { return false }
+/// Overwriting a reference handle (`view`, `mut`, or slice) or rebinding a `StorageMode.Borrowed`
+/// root local leaves the referents behind its handles (and lent heap buffers, guarded against
+/// promoted copies by `plan_refuse_outlived_copies`) alone, so a borrow taken through one
+/// (`let a = h; h = other`, a loop's `continue(args)`) keeps only its referent's loans.
+/// Outstanding by-place reservations and non-snapshotted closure captures always conflict.
+/// `FrameLocal` loans on a `StorageMode.Borrowed` aggregate borrow inline bytes of the slot itself,
+/// so only by-value task-packet closure snapshots and `check_rebind_place_marker` markers survive a
+/// refill. `Callable` slots hold their own inline pair, closure-bearing owning/refused roots
+/// (`is_closure_own_root`) are excluded, and a slot-address loan (unless below a real reference or
+/// lent-heap indirection) conflicts.
+priv fn check_through_handle(
+    ctx: CheckBodyCtx,
+    oi: u64,
+    base: u64,
+    li: u64,
+    path: OwnPathId,
+    mut markers: RefillMarkers,
+) -> bool {
+    let g = ctx.g
+    let d = ctx.domains
+    let loans = ctx.flow.loans
+    let meta = loans.metas[li]
+    let off = meta.lender_off.to_u64()
+    let len = meta.lender_len.to_u64()
+    if len == 0 || !check_lender_paths_valid(loans, d, off, len, LenderPathCheck.PathsOnly) {
+        return false
+    }
     let ix = blood.Ordinal.index(path)
-    // An address taken through an element or dereference below the slot can outlive a rebind.
-    // A slot reached through a reference (`Reborrow`, a slice of a `Vec`'s buffer) is still the
-    // slot itself: a call that lends it sees every write to it (`id(s[0].v)`).
-    if (meta.source is LoanSource.FrameLocal || meta.source is LoanSource.Reborrow || meta.role is LoanRole.Use) && check_slot_loan(g, d, flow.loans, li) {
-        for k in 0..meta.lender_len.to_u64() {
-            let lx = blood.Ordinal.index(flow.loans.lender_pool[meta.lender_off.to_u64() + k])
-            let below = d.tree.paths[lx].steps.len() > d.tree.paths[ix].steps.len() && (for j in d.tree.paths[ix].steps.len()..d.tree.paths[lx].steps.len() { if d.tree.paths[lx].steps[j] is blood.PathStep.Element || d.tree.paths[lx].steps[j] is blood.PathStep.Deref { break true } } else { false })
-            if !below { return false }
+    if ix >= d.tree.paths.len() { return false }
+    for k in 0..len {
+        if !own_path_covers(d.tree, path, loans.lender_pool[off + k]) { return false }
+    }
+    let hk = path_handle(d, path)
+    let root = d.tree.paths[ix].root
+    let is_ref = handle_is_ref(hk)
+    let is_lent_root = hk is HandleKind.Storage
+        && d.tree.paths[ix].steps.len() == 0
+        && !root_is_closure_own(g, d, root)
+        && flow_root_lent(ctx.mode, root)
+    if !is_ref && !is_lent_root { return false }
+    // A pending call-argument reservation is consumed by place at the call without loading a copy.
+    let w = ctx.live.loan_stride.to_u64()
+    if check_live_row_base(ctx.live.before_op_reserved, oi, w) is .None
+        || own_bit(ctx.live.before_op_reserved, base, li)
+    {
+        return false
+    }
+    let is_snapshot_cap = false
+    if !(meta.starts is blood.cfg.Point.BlockEntry) {
+        let .Some(si) = checked_op_index(g, meta.site) else { return false }
+        if meta.role is LoanRole.Use
+            && g.ops.rows[si] is blood.cfg.Op.Closure { dst, closure, captures }
+        {
+            if len != 1 { return false }
+            let lp = loans.lender_pool[off]
+            if !check_closure_snapshots_capture(
+                g, d, meta.kind, dst, closure, captures.len(), lp,
+            ) {
+                return false
+            }
+            is_snapshot_cap = true
         }
     }
-    let root = d.tree.paths[ix].root
-    let through = if path_handle(d, path) != HandleKind.Storage { meta.source is LoanSource.Reborrow }
-        else if d.tree.paths[ix].steps.len() == 0 && !root_is_closure_own(g, d, root) && flow_root_lent(mode, root) { meta.source is LoanSource.Reborrow || meta.source is LoanSource.LentHeap || meta.source is LoanSource.FrameLocal }
-        else { false }
+    let through = match meta.source {
+        LoanSource.Reborrow => true
+        LoanSource.LentHeap => is_lent_root
+        LoanSource.FrameLocal => is_lent_root && (
+            is_snapshot_cap || check_rebind_place_marker(ctx, oi, base, li, root, mut markers)
+        )
+        _ => false
+    }
     if !through { return false }
+    if check_slot_loan(g, d, loans, li) {
+        let allow_heap = meta.source is LoanSource.LentHeap
+        for k in 0..len {
+            if !check_leaves_slot_below(d, path, loans.lender_pool[off + k], allow_heap) {
+                return false
+            }
+        }
+    }
     // Non-`handed_out` `Mut` loans resolve writability and write summaries from
     // `cur.origins[lender]` rather than `meta.parents`, so rebinding `path` while one stays live
     // would replace that provenance (or close a self-cycle on `h.s = pick(mut h)`). A
@@ -1465,11 +1699,8 @@ priv fn check_through_handle(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult,
     // loans onto each half via `flow_lend_held`), so `x = b` stays rebindable.
     if meta.kind is blood.LoanKind.Mut && !meta.handed_out
         && !(check_is_split_whole_site(g, meta)
-            && (check_has_active_parent(g, d, flow.loans, meta) ?? false)) {
+            && (check_has_active_parent(g, d, loans, meta) ?? false)) {
         return false
-    }
-    for k in 0..meta.lender_len.to_u64() {
-        if !own_path_covers(d.tree, path, flow.loans.lender_pool[meta.lender_off.to_u64() + k]) { return false }
     }
     true
 }
