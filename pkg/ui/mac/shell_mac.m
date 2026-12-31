@@ -5116,11 +5116,8 @@ uint64_t blood_ui_set_overlay_hits(uint64_t host, const ClipRect *rects, uint64_
 uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     BORROW_SHELL(s, host);
     if (!s || scale_milli == 0uLL) return 0u;
-    if (scale_milli < 750uLL) scale_milli = 750uLL;
     // Panels resize to their logical content. Document windows zoom in place.
-    if (s->is_panel) {
-        if (scale_milli > 1600uLL) scale_milli = 1600uLL;
-    } else if (scale_milli > 2000uLL) scale_milli = 2000uLL;
+    scale_milli = ui_clamp_scale_milli(scale_milli, s->is_panel);
     float next_ui = (float)scale_milli / 1000.0f;
     if (fabsf(next_ui - s->ui_scale) < 0.0005f) return 1u;
     s->ui_scale = next_ui;

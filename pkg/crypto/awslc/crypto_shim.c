@@ -188,7 +188,6 @@ int32_t blood_crypto_ed25519_public_key(
     ERR_clear_error();
     if (seed == NULL || seed_len != ED25519_SEED_LEN ||
         out == NULL || out_len != ED25519_PUBLIC_KEY_LEN) {
-        cleanse_opt(out, out_len);
         return BC_ERR_BACKEND;
     }
     uint8_t priv[ED25519_PRIVATE_KEY_LEN];
@@ -206,7 +205,6 @@ int32_t blood_crypto_ed25519_sign(
     ERR_clear_error();
     if (seed == NULL || seed_len != ED25519_SEED_LEN || !valid_buf(msg, msg_len) ||
         out == NULL || out_len != ED25519_SIGNATURE_LEN) {
-        cleanse_opt(out, out_len);
         return BC_ERR_BACKEND;
     }
     uint8_t pub[ED25519_PUBLIC_KEY_LEN];
@@ -252,7 +250,6 @@ int32_t blood_crypto_aes_gcm_seal(
         !valid_buf(aad, aad_len) || !valid_buf(plain, plain_len) || out == NULL ||
         plain_len > SIZE_MAX - BC_AES_GCM_TAG_LEN ||
         out_len != plain_len + BC_AES_GCM_TAG_LEN) {
-        cleanse_opt(out, out_len);
         return BC_ERR_BACKEND;
     }
     EVP_AEAD_CTX ctx;
@@ -271,6 +268,8 @@ int32_t blood_crypto_aes_gcm_seal(
 
 done:
     EVP_AEAD_CTX_cleanup(&ctx);
+    /* AWS-LC's AES-GCM cleanup is a no-op; wipe inline round keys and GHASH key on the stack. */
+    OPENSSL_cleanse(&ctx, sizeof(ctx));
     if (rc != BC_OK) cleanse_opt(out, out_len);
     ERR_clear_error();
     return rc;
@@ -290,7 +289,6 @@ int32_t blood_crypto_aes_gcm_open(
         !valid_buf(aad, aad_len) || !valid_buf(ct, ct_len) ||
         tag == NULL || tag_len != BC_AES_GCM_TAG_LEN ||
         out_pt_len != ct_len || !valid_buf(out_pt, out_pt_len)) {
-        cleanse_opt(out_pt, out_pt_len);
         return BC_ERR_BACKEND;
     }
     EVP_AEAD_CTX ctx;
@@ -314,6 +312,8 @@ int32_t blood_crypto_aes_gcm_open(
 
 done:
     EVP_AEAD_CTX_cleanup(&ctx);
+    /* AWS-LC's AES-GCM cleanup is a no-op; wipe inline round keys and GHASH key on the stack. */
+    OPENSSL_cleanse(&ctx, sizeof(ctx));
     if (rc != BC_OK) cleanse_opt(out_pt, out_pt_len);
     ERR_clear_error();
     return rc;

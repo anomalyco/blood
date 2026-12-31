@@ -21,6 +21,183 @@ priv fn vb_clamp_aff_u_hi(mut sc: DiffScratch, mut env: BirEnv, aff: Aff, bits: 
     }
 }
 
+priv const MAX_WRAP_SUB_PASSES: u64 = 8u64
+
+@derive(Copy)
+priv enum WrapSubStep {
+    Unchanged,
+    Changed,
+    Conflict,
+}
+
+/// Exact contiguous unsigned range of `lhs` when `(lhs - rhs) mod 2^bits` lies in `diff` and the
+/// subtrahend lies in `rhs`, or `.None` when the image wraps across zero or covers the full width.
+priv fn wrap_sub_lhs_bounds(
+    bits: u8,
+    diff: UnsignedSpan,
+    rhs: UnsignedSpan,
+) -> Option<UnsignedSpan> {
+    if bits == 0u8 || bits > 64u8 || diff.lo > diff.hi || rhs.lo > rhs.hi { return .None }
+    let umax = unsigned_max(bits)
+    if diff.hi > umax || rhs.hi > umax { return .None }
+    if diff.lo == 0u64 && diff.hi == umax { return .None }
+    // No wrap: diff + rhs <= umax for every pair, so lhs == diff + rhs.
+    if diff.hi <= umax - rhs.hi {
+        return .Some(UnsignedSpan { lo: diff.lo + rhs.lo, hi: diff.hi + rhs.hi })
+    }
+    // Always wraps once: 2^bits <= diff + rhs <= 2 * umax, so lhs == diff + rhs - 2^bits.
+    if diff.lo > umax - rhs.lo {
+        let lo = diff.lo - (umax - rhs.lo) - 1u64
+        let hi = diff.hi - (umax - rhs.hi) - 1u64
+        return .Some(UnsignedSpan { lo, hi })
+    }
+    .None
+}
+
+priv fn tighten_wrap_sub_lhs(mut facts: FlowFacts, root_id: u32, entry: WrapSub) -> WrapSubStep {
+    if entry.lhs.scale != 1 || entry.rhs.scale < 1 { return .Unchanged }
+    let span_count = facts.spans.len()
+    let root_idx = root_id.to_u64()
+    let lhs_idx = entry.lhs.root.to_u64()
+    if root_idx >= span_count || lhs_idx >= span_count { return .Unchanged }
+    let .Some(.Unsigned { bits: diff_bits, lo: diff_lo, hi: diff_hi }) = facts.spans[root_idx]
+        else { return .Unchanged }
+    if diff_bits != entry.bits { return .Unchanged }
+    let .Some(.Unsigned { bits: rhs_bits, lo: rhs_lo, hi: rhs_hi }) =
+        FlowFacts.aff_span(facts, entry.rhs) else { return .Unchanged }
+    if rhs_bits != entry.bits { return .Unchanged }
+    let .Some(.Unsigned { bits: lhs_bits, .. }) =
+        FlowFacts.aff_span(facts, entry.lhs) else { return .Unchanged }
+    if lhs_bits != entry.bits { return .Unchanged }
+    let diff = UnsignedSpan { lo: diff_lo, hi: diff_hi }
+    let rhs = UnsignedSpan { lo: rhs_lo, hi: rhs_hi }
+    let .Some(bound) = wrap_sub_lhs_bounds(entry.bits, diff, rhs) else { return .Unchanged }
+    let .Some(cur) = facts.spans[lhs_idx] else { return .Unchanged }
+    let target: Span = .Unsigned { bits: entry.bits, lo: bound.lo, hi: bound.hi }
+    let next = cur
+    let narrowed = false
+    match tighten_spans(target, 0, next, entry.lhs.offset, .Inclusive) {
+        .Conflict => return .Conflict
+        .Narrowed { b: .Some(nb), .. } => {
+            next = nb
+            narrowed = true
+        }
+        .Same | .Narrowed => ()
+    }
+    match tighten_spans(next, entry.lhs.offset, target, 0, .Inclusive) {
+        .Conflict => return .Conflict
+        .Narrowed { a: .Some(na), .. } => {
+            next = na
+            narrowed = true
+        }
+        .Same | .Narrowed => ()
+    }
+    if !narrowed { return .Unchanged }
+    FlowFacts.set_span(mut facts, lhs_idx, .Some(next))
+    .Changed
+}
+
+/// Narrow `lhs` for recorded unsigned `IntSubWrap` roots whose spans changed since `undo_from`.
+/// Requires `facts.tracking` (held by `vb_edge_guard`'s `vb_mark`). Returns `true` on conflict;
+/// stopping at `MAX_WRAP_SUB_PASSES` leaves only implied bounds and never signals a conflict.
+priv fn discharge_wrap_sub(
+    mut facts: FlowFacts,
+    wrap_sub_of: Map<u32, WrapSub>,
+    undo_from: u64,
+    mut scratch: DiffScratch,
+) -> bool {
+    if wrap_sub_of.len() == 0u64 || !facts.tracking { return false }
+    let cursor = undo_from
+    for _pass: u64 in 0..MAX_WRAP_SUB_PASSES {
+        let end = facts.span_undo.len()
+        if cursor >= end { return false }
+        let changed = false
+        while cursor < end {
+            let root_id = facts.span_undo.items.get(cursor).0
+            cursor += 1u64
+            let .Some(entry) = wrap_sub_of.get_cloned(root_id) else { continue }
+            match tighten_wrap_sub_lhs(mut facts, root_id, entry) {
+                .Conflict => return true
+                .Changed => { changed = true }
+                .Unchanged => ()
+            }
+        }
+        if !changed { return false }
+        if FlowFacts.propagate_edges_with(mut facts, mut scratch) { return true }
+    }
+    false
+}
+
+/// Return the dominating unsigned `wrap_gvn` root for `(tag, bits, lhs, rhs)` when the root and
+/// both operands carry matching `bits`-wide unsigned spans.
+priv fn find_wrap_gvn_unsigned(
+    env: BirEnv, tag: u8, bits: u8, lhs: Aff, rhs: Aff,
+) -> Option<u32> {
+    let .Some(prev) = vb_wrap_gvn_find(env, tag, bits, lhs, rhs) else { return .None }
+    let pi = prev.to_u64()
+    if pi >= env.facts.spans.len() { return .None }
+    let ok = env.facts.spans[pi] is .Some(.Unsigned { bits: pb, .. }) && pb == bits
+        && FlowFacts.aff_span(env.facts, lhs) is .Some(.Unsigned { bits: lb, .. }) && lb == bits
+        && FlowFacts.aff_span(env.facts, rhs) is .Some(.Unsigned { bits: rb, .. }) && rb == bits
+    if ok { .Some(prev) } else { .None }
+}
+
+/// Meet `prev`'s unsigned span with `bound`, propagating only when `prev` strictly narrows.
+/// Returns `false` when the spans are disjoint or mismatched, leaving `prev` unchanged.
+priv fn narrow_wrap_gvn_root(
+    mut pool: BirPool, mut env: BirEnv, prev: u32, bits: u8, bound: UnsignedSpan,
+) -> bool {
+    let pi = prev.to_u64()
+    if pi >= env.facts.spans.len() { return false }
+    let .Some(.Unsigned { bits: pb, lo, hi }) = env.facts.spans[pi] else { return false }
+    if pb != bits { return false }
+    let .Some(meet) = uspan_meet(UnsignedSpan { lo, hi }, bound) else { return false }
+    if meet.lo != lo || meet.hi != hi {
+        let next: Span = .Unsigned { bits, lo: meet.lo, hi: meet.hi }
+        FlowFacts.set_span(mut env.facts, pi, .Some(next))
+        let _ = FlowFacts.propagate_edges_with(mut env.facts, mut pool.sc)
+    }
+    true
+}
+
+/// Reuse a dominating unsigned `wrap_gvn` root after meeting its span with `bound`, or mint a
+/// fresh root when absent or disjoint.
+priv fn reuse_or_mint_wrap_u(
+    mut pool: BirPool, mut env: BirEnv, wrap_prev: Option<u32>, bits: u8, bound: UnsignedSpan,
+) -> u32 {
+    if wrap_prev is .Some(prev) && narrow_wrap_gvn_root(mut pool, mut env, prev, bits, bound) {
+        return prev
+    }
+    vb_mint(mut pool, mut env, .Some(.Unsigned { bits, lo: bound.lo, hi: bound.hi }))
+}
+
+/// Share facts between a non-wrapping (or surviving checked) unsigned add or sub result and a
+/// dominating same-width `wrap_gvn` root `prev`. Fresh roots without `add_of` (plain point folds,
+/// offset-overflow fallbacks, and fresh singletons) narrow and reuse `prev` directly without
+/// inserting equality edges; affine and `add_of` results stay bound to `dst` and link via `Eq`.
+priv fn link_wrap_gvn_result(
+    mut pool: BirPool, mut env: BirEnv, prev: u32, bits: u8, dst: u32, before: u64,
+) {
+    let .Some(da) = vb_reg(env, dst) else { return }
+    let pa = Aff { root: prev, offset: 0 }
+    if vb_aff_eq(da, pa) { return }
+    let di = da.root.to_u64()
+    let has_add_of = di < pool.add_of.len() && pool.add_of[di] is .Some
+    if di >= before && !has_add_of
+        && FlowFacts.aff_span(env.facts, da) is .Some(.Unsigned { bits: db, lo, hi })
+        && db == bits
+        && ((da.scale == 1 && da.offset == 0) || lo == hi)
+    {
+        if narrow_wrap_gvn_root(mut pool, mut env, prev, bits, UnsignedSpan { lo, hi }) {
+            vb_set_reg(mut env, dst, pa)
+        }
+        return
+    }
+    let _ = FlowFacts.apply_guard_with(
+        mut env.facts, CmpGuard { op: .Eq, lhs: da, rhs: pa }, true, mut pool.sc,
+    )
+}
+
 /// Exact `offset - amount` clamped to `std.i64.MIN` on underflow, staying monotone as `amount` grows.
 priv fn sub_i64_u64_floor(offset: i64, amount: u64) -> i64 {
     let biased = bias_i64(offset)
@@ -237,9 +414,18 @@ priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
                             vb_set_reg(mut env, dst, Aff { root: prev, offset: 0 })
                             return
                         }
+                        let before = pool.base_ranges.len()
                         vb_fresh_reg(types, f, mut pool, mut env, dst)
-                        if env.wrap_gvn.len() < MAX_GVN_RELS && vb_reg(env, dst) is .Some(dv) && dv.scale == 1 && dv.offset == 0 {
-                            env.wrap_gvn.push((dv.root, wtag, bits, la, ra))
+                        if vb_reg(env, dst) is .Some(dv) && dv.scale == 1 && dv.offset == 0 {
+                            if env.wrap_gvn.len() < MAX_GVN_RELS {
+                                env.wrap_gvn.push((dv.root, wtag, bits, la, ra))
+                            }
+                            if wtag == 1u8 && dv.root.to_u64() >= before
+                                && la.scale == 1 && ra.scale >= 1
+                            {
+                                let entry = WrapSub { bits, lhs: la, rhs: ra }
+                                pool.wrap_sub_of.insert(dv.root, entry)
+                            }
                         }
                         return
                     }
@@ -262,6 +448,7 @@ priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
     let ls = FlowFacts.aff_span(env.facts, la); let rs = FlowFacts.aff_span(env.facts, ra)
     match op {
         compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddNoWrap => {
+            let before = pool.base_ranges.len()
             let kl_o = match ls { .Some(value) => span_point(value), .None => Option<i64>.None }
             let kr_o = match rs { .Some(value) => span_point(value), .None => Option<i64>.None }
             match (kl_o, kr_o) {
@@ -362,6 +549,12 @@ priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
                     _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
                 }
             }
+            if env.wrap_gvn.len() > 0u64 && f.reg_types[dst.to_u64()] == operand_ty
+                && dt is .Some(.Unsigned { bits, .. })
+                && find_wrap_gvn_unsigned(env, 0u8, bits, la, ra) is .Some(prev)
+            {
+                link_wrap_gvn_result(mut pool, mut env, prev, bits, dst, before)
+            }
         }
         compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntSubNoWrap => {
             let sub_ls = ls; let sub_rs = rs
@@ -369,13 +562,24 @@ priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
                 let _ = FlowFacts.apply_guard_with(mut env.facts, CmpGuard { op: CmpOp.Le, lhs: ra, rhs: la }, true, mut pool.sc)
                 sub_ls = FlowFacts.aff_span(env.facts, la); sub_rs = FlowFacts.aff_span(env.facts, ra)
             }
+            let wrap_prev: Option<u32> = if env.wrap_gvn.len() > 0u64
+                && f.reg_types[dst.to_u64()] == operand_ty
+                && dt is .Some(.Unsigned { bits, .. })
+            {
+                find_wrap_gvn_unsigned(env, 1u8, bits, la, ra)
+            } else { .None }
+            let before = pool.base_ranges.len()
             if ra.scale == 1 && ra.offset == 0 && ra.root.to_u64() < pool.rem_of.len()
                 && pool.rem_of[ra.root.to_u64()] is .Some((rb, k)) && rb == la && la.scale == 1 && k >= 2 {
                 match (dt, sub_ls) {
                     (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: lb, lo: xl, hi: xh })) if bits == lb => {
                         let q = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: xl / k.to_u64(), hi: xh / k.to_u64() }))
                         FlowFacts.add_scaled_edge(mut env.facts, q, k, la.root, la.offset)
-                        vb_set_reg(mut env, dst, Aff { root: q, offset: 0, scale: k }); return
+                        vb_set_reg(mut env, dst, Aff { root: q, offset: 0, scale: k })
+                        if wrap_prev is .Some(prev) {
+                            link_wrap_gvn_result(mut pool, mut env, prev, bits, dst, before)
+                        }
+                        return
                     }
                     _ => ()
                 }
@@ -394,7 +598,14 @@ priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
                         (.Some(Span.Signed { bits: bw, .. }), .Some(Span.Signed { bits: br, lo, hi })) if bw == br => reflect_span(kl, Span.Signed { bits: br, lo, hi })
                         _ => .None
                     }
-                    vb_bind_span(types, f, mut pool, mut env, dst, refl)
+                    match refl {
+                        .Some(.Unsigned { bits: bw, lo, hi }) => {
+                            let bound = UnsignedSpan { lo, hi }
+                            let v = reuse_or_mint_wrap_u(mut pool, mut env, wrap_prev, bw, bound)
+                            vb_set_reg(mut env, dst, Aff { root: v, offset: 0 })
+                        }
+                        _ => vb_bind_span(types, f, mut pool, mut env, dst, refl)
+                    }
                     if refl is Option.Some(Span.Unsigned) && la.scale == 1 && ra.scale >= 1 {
                         match (dt, sub_ls, sub_rs) {
                             (.Some(Span.Unsigned { bits: bw, .. }), .Some(Span.Unsigned { bits: bl, .. }), .Some(Span.Unsigned { bits: br, .. })) if bl == bw && br == bw => {
@@ -407,7 +618,7 @@ priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
                 _ => match (dt, sub_ls, sub_rs) {
                     (.Some(Span.Unsigned { bits, .. }), .Some(Span.Unsigned { bits: ba, lo: ll, hi: lh }), .Some(Span.Unsigned { bits: bb, lo: rl, hi: rh })) if ba == bits && bb == bits => {
                         if uspan_arith(UnsignedArithOp.Sub, UnsignedSpan { lo: ll, hi: lh }, UnsignedSpan { lo: rl, hi: rh }, unsigned_max(bits), UnsignedArithPolicy.Saturating) is .Some(out) {
-                            let v = vb_mint(mut pool, mut env, Option.Some(Span.Unsigned { bits, lo: out.lo, hi: out.hi }))
+                            let v = reuse_or_mint_wrap_u(mut pool, mut env, wrap_prev, bits, out)
                             let ob = sub_i64_u64_floor(la.offset, rl)
                             if la.scale == 1 {
                                 FlowFacts.add_edge(mut env.facts, v, la.root, ob, 0, BoundKind.Inclusive)
@@ -425,6 +636,9 @@ priv fn vb_transfer_bin(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunctio
                     }
                     _ => vb_fresh_reg(types, f, mut pool, mut env, dst)
                 }
+            }
+            if wrap_prev is .Some(prev) && dt is .Some(.Unsigned { bits, .. }) {
+                link_wrap_gvn_result(mut pool, mut env, prev, bits, dst, before)
             }
         }
         compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntMulNoWrap => {
