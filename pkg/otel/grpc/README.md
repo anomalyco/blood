@@ -49,7 +49,8 @@ export makes at most one unary call, without retries. Configuration and codec er
 non-empty, and removes stale `tracestate` entries when empty. `extract_trace_context` returns
 `.None` when `traceparent` is missing, duplicated, or malformed, merges multiple `tracestate`
 entries in order with `,`, and falls back to `otel.TraceState.empty()` on malformed `tracestate`.
-`inject_baggage` is a no-op when `bag` is empty and otherwise replaces existing `baggage` entries.
+`inject_baggage` is a no-op when `bag` is empty and otherwise replaces existing `baggage` entries
+(removing existing entries if a non-empty `bag` encodes to `""`, such as an oversized first member).
 `extract_baggage` merges multiple `baggage` entries in order via `otel.Baggage.Parser` under the
 cumulative raw-byte cap. Metadata write errors fail with `otel.Error.Encode` without echoing values.
 
