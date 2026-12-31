@@ -3704,7 +3704,27 @@ await withGpuTextureUsage(async () => {
         globalThis.window.emit('keydown', { key: 'a', target: surface, defaultPrevented: false, preventDefault() {} })
         assert.equal(backClears, perPaint)
 
+        // Canvas 2D contextrestored immediately repaints the last frame while idle.
+        backClears = 0
+        emitEvent(doc.getElementById('back'), 'contextrestored', {})
+        assert.equal(backClears, perPaint)
+
+        // Reentrant unchanged send() during a dirty scroll does not mask the scroll's frame change.
+        const origSetAttr = doc.getElementById('access').setAttribute
+        let reenterOnce = true
+        doc.getElementById('access').setAttribute = function (...args) {
+          const r = origSetAttr?.apply(this, args)
+          if (reenterOnce) { reenterOnce = false; move() }
+          return r
+        }
+        nextFlags = [FLAG_UNCHANGED, FLAG_MODAL, FLAG_MODAL | FLAG_UNCHANGED]
+        const reentPrevented = wheel()
+        doc.getElementById('access').setAttribute = origSetAttr
+        assert.equal(reenterOnce, false)
+        assert.equal(reentPrevented, true)
+
         // Paint failure marks needsPaint so the next FLAG_UNCHANGED step repaints.
+        fake.headerState.flags = FLAG_UNCHANGED
         throwPaint = true
         emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: false } })
         throwPaint = false

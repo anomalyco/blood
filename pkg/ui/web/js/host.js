@@ -1143,10 +1143,12 @@ export async function start(opts = {}) {
     if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now, true)) return false
     if (tornDown || ui.dead) return false
     const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
+    const scrollSeq = sendSeq + 1
     const after = send(ev.scroll, 0, sx, sy, now)
     if (!after) return false
     if (captureScroll) return true
-    if (after.unchanged) return false
+    // A reentrant send() inside sync() returns the nested frame, not the scroll step's own frame.
+    if (sendSeq === scrollSeq && after.unchanged) return false
     return before !== null && frameDigest(after) !== before
   }
 
@@ -1386,6 +1388,16 @@ export async function start(opts = {}) {
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)
+    // Canvas 2D context restoration clears the backing bitmap without firing resize.
+    const onContextRestored = () => {
+      if (tornDown || ui.dead) return
+      needsPaint = true
+      if (!lastFrame || !(width > 0 && height > 0)) return
+      try { paint(lastFrame) } catch (err) { failRuntime(err) }
+    }
+    for (const canvas of surface.querySelectorAll('canvas')) {
+      listen(canvas, 'contextrestored', onContextRestored)
+    }
     listen(window, 'pagehide', e => {
       if (e.persisted) return
       teardown()
