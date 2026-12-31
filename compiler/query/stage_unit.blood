@@ -307,6 +307,7 @@ priv fn prepare_unit(
     move planned: Option<compiler.BirFunction>,
     checked_digest: blood.Hash,
     mut out: Vec<blood_core.Output>,
+    poisoned: bool = false,
 ) -> (UnitBody, Option<Map<blood.Hash, u8>>) fails { blood.Unsupported, std.Malformed, compiler.BodyGap } {
     let (source_id, source_name): (blood_core.DefId, Option<blood_core.DefName>) = match move source {
         .Some((sid, sname)) => (sid, .Some(move sname))
@@ -387,7 +388,13 @@ priv fn prepare_unit(
     if !runtime_root && has_ccall { flags = flags | UNIT_FLAG_CCALL }
     let c_symbols: Vec<str> = if target.dev_image { [] } else { unit_c_symbols(f) }
     let release_verify = !target.dev_image && release_verifies(f)
-    if target.dev_image { abi.body_nocapture = blood.link.decoded_nocapture(f, move lu.unit.types.clone()) }
+    if poisoned || compiler.fn_is_trap_stub(f) {
+        abi.body_nocapture = false
+        abi.memory = compiler.FnMemory.Impure
+        abi.willreturn = false
+    } else if target.dev_image {
+        abi.body_nocapture = blood.link.decoded_nocapture(f, move lu.unit.types.clone())
+    }
     let call_masks: Option<Map<blood.Hash, u8>> = if calls.len() == 0 || (f.target_mask == 255u8 && !has_target_os) {
         .None
     } else {
@@ -610,24 +617,106 @@ struct UnitScope {
 @derive(Copy)
 priv enum UnitStampMode { AllowStampOnly, Full }
 
+/// Synthesize an un-demanded callee's `(UnitAbi, Option<FailureSet>)` strictly from its published
+/// `Contract.Signature` and `InstRequest` (under [[CalleeLoanMode.SignatureCeiling]]). Returns
+/// `.None` for lifted closures, `Layer`/`Service` ops, derived `impl` stubs of traits with default
+/// methods (whose symbol owner may be the declaring trait), and `std.tasks` fork-protocol helpers
+/// so callers fall back to demanding `callee.Instance.{Abi, Failure}`.
+priv fn try_sig_interface<R: blood_core.Reads + FrontReads>(
+    mut ctx: R,
+    call: UnitCall,
+) -> Option<(UnitAbi, Option<blood.link.FailureSet>)> fails { blood_core.ReadFault } {
+    let cid = call.key.id
+    let subject = blood.DefSubject.Definition { hi: cid.hi, lo: cid.lo }
+    let req = match call.key.specialization {
+        .Some(memo) => {
+            let raw = required(mut ctx, .Input(inst_key(.Member(cid), memo)))?
+            if inst_memo_of(raw.view_of()) != memo { fail blood_core.ReadFault.Inconsistent }
+            decode_answer<InstRequest>(raw.view_of())?
+        }
+        .None => InstRequest { key: blood.link.key_blank(subject, .None) }
+    }
+    if req.lifted is .Some(_) || req.key.def != subject { return .None }
+    let name = inst_binding(mut ctx, cid)?
+    let qualified = qualified_name(mut ctx, name)?
+    if name.pkg == "std" && qualified.starts_with("std.tasks.") && (
+        compiler.ForkHelper.from_symbol(qualified) is .Some(_)
+        || qualified == "std.tasks.fiber_spawn"
+        || qualified == "std.tasks.det_fork_id"
+        || blood.prove.is_std_tasks_rt_sink_name(qualified)
+    ) {
+        return .None
+    }
+    let (env, own_row) = inst_env(mut ctx, cid, req.key, [], false)?
+    let own_ix = own_row.to_u64()
+    if env.sig_view(own_ix).node is .Impl { target, .. } {
+        let tr_opt = (try blood.link.path_from(env, own_ix, target)).ok()
+        let has_defaults = match tr_opt {
+            .Some(tr) => env.sig_view(tr).node is .Trait { defaults, .. } && defaults.len() != 0
+            .None => true
+        }
+        if has_defaults {
+            let own_m = front_load_own(mut ctx, cid)?
+            if !(member_derive_stub(own_m) is .NotStub) || member_companion_stub(own_m) is .Some(_) {
+                return .None
+            }
+        }
+    } else if !(env.sig_view(own_ix).node is .Fn | .Trait) {
+        return .None
+    }
+    let spec_hash = if call.key.specialization is .Some(_) {
+        let def_syms = inst_def_syms(mut ctx, req.key.defs.view_of())?
+        blood.link.inst_key_spec_hash(qualified, req.key, def_syms.view_of())
+    } else {
+        call.id
+    }
+    let symbol = close_symbol(call.key, qualified, spec_hash)
+    let uid = blood.link.unit_id_name(symbol)
+    close_normalize(mut env)
+    let .Ok(proj) = try blood.link.callee_interface_from_key(uid, call.id, req.key, own_ix, move env) else {
+        return .None
+    }
+    let face = UnitAbi {
+        abi: proj.abi,
+        label: compiler.symbol_fn_label(symbol),
+        layouts: proj.layouts,
+        callback_results: proj.callback_results,
+    }
+    .Some((move face, proj.failure))
+}
+
 /// `is_self`: the unit's own interface, which its `DevRow` signature reads off `scope.env` even
 /// when `stamp_only`.
 fn read_interface<R: blood_core.Reads + FrontReads>(mut ctx: R, mut scope: UnitScope, call: UnitCall, labeled: bool, is_self: bool) -> blood.link.UnitId fails { blood_core.ReadFault } {
     if scope.ids.get_cloned(call.id) is .Some(id) { return id }
-    let p = call.key.instance()
-    // Ask both `.Abi` and `.Failure` before failing so a cold replay admits both facets together.
-    let waiting: Option<blood_core.ReadFault> = .None
     let abi_bytes: Vec<u8> = []
     let fail_bytes: Vec<u8> = []
-    try { abi_bytes = required(mut ctx, .Output(output_key(p, .Abi)))? } catch {
-        fault => record_need(mut ctx, mut waiting, fault)?
+    let lazy_pair: Option<(UnitAbi, Option<blood.link.FailureSet>)> = if !is_self && FrontReads.callee_loans(mut ctx) is .SignatureCeiling {
+        try_sig_interface(mut ctx, call)?
+    } else { .None }
+    let (face, failure) = match move lazy_pair {
+        .Some((lf, lfail)) => {
+            blood_core.Reads.untracked(mut ctx, .UnknownReach)
+            if scope.stamp_only {
+                abi_bytes = blood_core.packed(lf)
+                fail_bytes = blood_core.packed(lfail)
+            }
+            (lf, lfail)
+        }
+        .None => {
+            let p = call.key.instance()
+            // Ask both `.Abi` and `.Failure` before failing so a cold replay admits both facets together.
+            let waiting: Option<blood_core.ReadFault> = .None
+            try { abi_bytes = required(mut ctx, .Output(output_key(p, .Abi)))? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+            try { fail_bytes = required(mut ctx, .Output(output_key(p, .Failure)))? } catch {
+                fault => record_need(mut ctx, mut waiting, fault)?
+            }
+            if waiting is .Some(fault) { fail fault }
+            (decode_answer<UnitAbi>(abi_bytes)?, decode_answer<Option<blood.link.FailureSet>>(fail_bytes)?)
+        }
     }
-    try { fail_bytes = required(mut ctx, .Output(output_key(p, .Failure)))? } catch {
-        fault => record_need(mut ctx, mut waiting, fault)?
-    }
-    if waiting is .Some(fault) { fail fault }
-    let face = decode_answer<UnitAbi>(abi_bytes)?
-    let failure = decode_answer<Option<blood.link.FailureSet>>(fail_bytes)?
     let id = face.abi.id
     scope.ids.insert(call.id, id)
     scope.layouts.append_move(move face.layouts)

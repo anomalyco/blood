@@ -1,0 +1,1170 @@
+/// In-memory, zero-disk-emit streaming compilation session over K2 (`StreamSession`).
+///
+/// `ingest_shells` parses and binds declaration shells (with `BodyFaultPolicy.Poison` by default)
+/// into an uncommitted in-memory `store_v2.Session` draft without checking or lowering any body.
+/// `demand_unit` lazily checks, ownership-verifies (using `CalleeLoanMode.SignatureCeiling`),
+/// instantiates, and projects a single unit into a self-contained `DemandedUnit` carrying its
+/// `BirModule`, `def` index, `FnAbi`, parameter/return `TypeLayout`s, symbol, direct callee refs
+/// (including monomorphized generics and `impl` methods), directly referenced `BirConstDef`s, and
+/// drop/`buf_cow`/closure-thunk glue metadata — or `DemandResult.Poisoned` with exact
+/// `file:line:col` diagnostics. `replace_source` and `patch_def` update the in-memory draft and
+/// report `PatchResult.AbiChanged` when a definition's signature or callable ABI changes.
+namespace blood.drive;
+
+/// Configuration for [[StreamSession.open]] and [[StreamSession.open_with_session]].
+pub struct StreamConfig {
+    /// Store path opened through the caller's `std.sys.Fs` (pass a `SimDisk` + `SimFs` mount for
+    /// purely in-memory execution; `StreamSession` never commits `HEAD` or emits object/cache files).
+    pub store_dir: str = "/stream-store"
+    /// Target triple; empty selects `blood.drive_core.host_target_triple()`.
+    pub target: str = ""
+    /// Worker count passed to K2 staging and frontier rounds (`1` avoids pool overhead on tiny units).
+    pub workers: u64 = 1u64
+    /// Body-fault policy (`.Poison` by default so broken dead-branch or WIP bodies stay isolated).
+    pub body_faults: blood.BodyFaultPolicy = .Poison
+    /// Package metadata rows `(package_name, PkgMeta)` registered into `IngestDelta` and `QueryRequest`.
+    pub packages: Vec<(str, blood.PkgMeta)> = []
+    /// Optional explicit runtime roots; when empty, discovered automatically from staged `std.rt.*`
+    /// declarations via [[qv2_close_target_runtime]].
+    pub runtime: Vec<blood.query.RuntimeRoot> = []
+    /// Optional explicit `StageDomains`; defaults to an ephemeral in-memory domain for `target`.
+    pub domains: Option<blood.query.StageDomains> = .None
+    /// Optional mounted `std` sysroot.
+    pub lib: QueryStd = QueryStd {}
+}
+
+/// One located diagnostic returned by [[DemandResult.Poisoned]], [[PatchResult]], or [[StreamFault.Rejected]].
+pub struct StreamDiagnostic {
+    pub file: str
+    /// 1-based line (`0` when unavailable).
+    pub line: u32
+    /// 1-based column (`0` when unavailable).
+    pub col: u32
+    /// Canonical diagnostic code spelling (`blood.code_name`).
+    pub code: str
+    pub item: str
+    pub op: Option<str> = .None
+    /// Rendered compact diagnostic message.
+    pub message: str
+    pub diag: Option<blood.Diag> = .None
+}
+
+/// One direct callee (or implicit runtime helper) referenced by a [[DemandedUnit]].
+pub struct StreamCallee {
+    /// Unit-local `def` index in `DemandedUnit.module` (matches `UnitCallee.def`).
+    pub def: u32
+    /// Demandable `DevKey` (plain `fn`, monomorphized generic, `impl` method, or lifted closure).
+    pub key: Option<blood.query.DevKey>
+    /// Bare linker/JIT symbol name (without leading `@`).
+    pub symbol: str
+    /// Full unit symbol bundle (`fn_sym`, closure thunk/dispose, `cbenc_sym`, `blame_sym`, `fail_exit_sym`).
+    pub syms: compiler.UnitFnSyms
+    /// Whether the callee expects trailing `requires` caller-site blame arguments.
+    pub caller_site: bool
+    /// Whether `key` is a specialized instance (generic, `impl` method, or lifted closure).
+    pub is_specialized: bool
+    /// `InstRequest.key.op` ordinal for `impl`/trait/layer/service methods.
+    pub op: Option<u32> = .None
+    /// Display name of the owning definition (e.g. `app.id`).
+    pub name: str = ""
+}
+
+/// Metadata pairing a directly referenced `BirConstDef` with its symbol and owning `DefId`.
+pub struct StreamConst {
+    pub def: u32
+    /// Bare linker/JIT symbol name (without leading `@`).
+    pub symbol: str
+    pub const_ref: compiler.UnitConstRef
+    pub const_def: compiler.BirConstDef
+    pub member: Option<blood_core.DefId> = .None
+}
+
+/// Layout-dependent glue metadata (drop, retain, `buf_cow`, rehome, and closure thunks) required
+/// by a [[DemandedUnit]], produced directly by [[compiler.dev_type_glue]].
+pub struct StreamGlue {
+    /// Canonical type-glue tag keyed by `DemandedUnit.module.types` index.
+    pub tags_by_ty: Map<u32, str> = Map.new()
+    /// Type indices carrying inline `str` storage.
+    pub inline_strings: Set<u32> = Set.new()
+    /// Closure thunk targets keyed by unit-local callee `def` index (`.Tail` or `.Adapter`).
+    pub thunks: Map<u32, compiler.NativeThunk> = Map.new()
+    /// Closure/cell disposer symbols keyed by unit-local index.
+    pub disposers: Map<u32, str> = Map.new()
+    /// `MakeStackFn` destination registers representing task packets.
+    pub packets: Set<u32> = Set.new()
+    /// Bare `__blood_drop_*` glue symbols defined in `rows`.
+    pub drop_syms: Vec<str> = []
+    /// Bare `__blood_buf_cow_*` glue symbols defined in `rows`.
+    pub buf_cow_syms: Vec<str> = []
+    /// Bare `__blood_retain_*` glue symbols defined in `rows`.
+    pub retain_syms: Vec<str> = []
+    /// Bare closure-thunk symbols from `thunks`.
+    pub thunk_syms: Vec<str> = []
+    /// Self-contained LLVM IR glue rows (typedefs, decls, `IrGlueDef`s, attrs) when emitted.
+    pub rows: Vec<compiler.EmitRow> = []
+    /// Non-empty when `dev_type_glue` could not emit LLVM IR rows (for example, a minimal fixture
+    /// without `std.rt.str_free_val` / `std.rt.buf_free_sized` or a non-native target); tag/thunk
+    /// maps populated prior to IR emission remain intact.
+    pub ir_gap: Option<str> = .None
+}
+
+/// One lazily checked, lowered, and verified unit ready for in-memory JIT/native/LLVM emission.
+pub struct DemandedUnit {
+    pub key: blood.query.DevKey
+    pub unit_id: blood.link.UnitId
+    pub name: blood_core.DefName
+    /// Bare linker/JIT symbol name (without leading `@`).
+    pub symbol: str
+    pub syms: compiler.UnitFnSyms
+    /// Direct-backend symbol table (`blood.emit.dev_unit_syms(input)`).
+    pub asm_syms: Vec<compiler.AsmSymbol>
+    /// Self-contained single-unit `BirModule` (own body, callee stubs, nominals, baked consts).
+    pub module: compiler.BirModule
+    /// `module` definition index of the demanded function (`input.function.def`).
+    pub def: u32
+    /// Target-specific physical calling convention (`compiler.for_function`).
+    pub fn_abi: compiler.FnAbi
+    /// `TypeLayout` for each parameter in `input.function.params`.
+    pub param_layouts: Vec<Option<compiler.TypeLayout>>
+    /// `TypeLayout` for `input.function.return_type`.
+    pub ret_layout: Option<compiler.TypeLayout>
+    /// `blood.link.physical_signature` digest of this unit's `CalleeAbi` and `FailureSet`.
+    pub abi_digest: blood.Hash
+    /// Direct callees (including monomorphized generics, `impl` methods, and runtime helpers).
+    pub callees: Vec<StreamCallee>
+    /// Directly referenced `BirConstDef`s (matching `module.consts`, with baked roots in `module.baked`).
+    pub consts: Vec<compiler.BirConstDef>
+    /// Directly referenced constants paired with symbol, `UnitConstRef`, and owning `DefId`.
+    pub const_refs: Vec<StreamConst>
+    /// Drop, `buf_cow`, retain, and closure-thunk glue metadata.
+    pub glue: StreamGlue
+    /// The verified `compiler.UnitInput` backing `module`.
+    pub input: compiler.UnitInput
+    /// Sorted unique C symbol names referenced by address.
+    pub c_symbols: Vec<str>
+    /// Snapshot-wide `StreamStats` immediately after this demand settled.
+    pub stats: blood.query.StreamStats
+}
+
+/// Result of [[StreamSession.demand_unit]] and [[StreamSession.demand_named]].
+pub enum DemandResult {
+    Ready(DemandedUnit)
+    Poisoned(Vec<StreamDiagnostic>)
+}
+
+/// One definition whose signature or concrete callable ABI changed across a patch.
+pub struct AbiChange {
+    pub id: blood_core.DefId
+    pub name: str
+    pub old_sig: blood.Hash
+    pub new_sig: blood.Hash
+    pub old_abi: Option<blood.Hash> = .None
+    pub new_abi: Option<blood.Hash> = .None
+}
+
+/// Result of [[StreamSession.replace_source]] and [[StreamSession.patch_def]].
+pub enum PatchResult {
+    /// Staged cleanly with unchanged signatures/ABIs for every surviving definition.
+    Applied {
+        changed: Vec<blood_core.DefId>
+        added: Vec<blood_core.DefId>
+        removed: Vec<blood_core.DefId>
+        poisoned: Vec<StreamDiagnostic>
+    }
+    /// One or more existing definitions changed signature/ABI (or were removed by `patch_def`).
+    /// When `applied` is `false`, the session was rolled back to the prior snapshot and wave.
+    AbiChanged {
+        changes: Vec<AbiChange>
+        applied: bool
+    }
+}
+
+/// Summary returned by [[StreamSession.ingest_shells]].
+pub struct IngestSummary {
+    pub defs: u64
+    pub poisoned: Vec<StreamDiagnostic>
+}
+
+/// Failure modes of [[StreamSession]].
+pub enum StreamFault {
+    Rejected(Vec<StreamDiagnostic>)
+    NotFound(str)
+    Ambiguous(str)
+    Query(blood.query.QueryFault)
+    BodyGap(str)
+    Closed
+}
+
+/// In-memory, zero-disk-emit K2 streaming compilation session.
+pub struct StreamSession {
+    priv config: StreamConfig
+    priv target: str
+    priv domains: blood.query.StageDomains
+    priv std_trusted: bool
+    priv kernel: blood.query.StreamKernel
+    priv sources: Vec<blood.ingest.SourceUnit> = []
+    priv sites: ImportSites = ImportSites {}
+    priv decls: Vec<V2Decl> = []
+    priv runtime: Vec<blood.query.RuntimeRoot> = []
+    priv pre_poison: Map<blood_core.DefId, Vec<blood.BodyPoison>> = Map.new()
+    priv by_id: Map<blood_core.DefId, blood_core.DefName> = Map.new()
+    priv by_full: Map<str, blood_core.DefId> = Map.new()
+    priv by_qual: Map<str, Vec<blood_core.DefId>> = Map.new()
+    priv by_label: Map<str, Vec<blood_core.DefId>> = Map.new()
+    priv known_stamps: Map<blood_core.DefId, blood.query.ContractStamp> = Map.new()
+}
+
+/// Ephemeral, non-persisted `StageDomains` reusing [[qv2_target_digest]] without introducing
+/// extra cache-key domain literals.
+priv fn stream_default_domains(target: str) -> blood.query.StageDomains {
+    let seed = blood.query.as_digest(blood.Hash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 })
+    let space = blood_core.CacheSpace { toolchain: seed, format: blood_core.CACHE_FORMAT }
+    let opts = qv2_target_digest(target)
+    let d = blood_core.domain(space, seed, opts, seed)
+    blood.query.StageDomains {
+        expand: d, contract: d, check: d, access: d, emit: d,
+        bake: d, instance: d, link: d, tests: d,
+    }
+}
+
+/// Fail-closed rollback of the in-memory draft snapshot: if checkout itself fails, close the
+/// kernel and propagate the rollback fault so callers never observe a partially staged snapshot.
+priv fn stream_rollback_checkout(mut s: StreamSession, snap: blood_core.Snapshot) needs { std.sys.Fs } fails { StreamFault } {
+    try { s.kernel.checkout(snap)? } catch {
+        qf => {
+            s.kernel.close()
+            fail StreamFault.Query(qf)
+        }
+    }
+}
+
+priv fn stream_std_trusted(pkgs: [(str, blood.PkgMeta)]) -> bool {
+    for (name, meta) in pkgs {
+        if name == "std" && meta.trust is .Std { return true }
+    }
+    false
+}
+
+/// Open a `StreamSession` backed by `config.store_dir` (initializing an empty K2 store if absent).
+/// Wrap with `std.sim.SimDisk` + `std.sys.SimFs` + `std.sys.Process.Test` for pure in-memory use.
+pub fn StreamSession.open(move config: StreamConfig = StreamConfig {}) -> StreamSession
+    needs { std.sys.Fs, std.sys.Process }
+    fails { StreamFault }
+{
+    let head_path = "${config.store_dir}/HEAD"
+    let exists = try { std.sys.Fs.exists(head_path)? } catch {
+        err => fail StreamFault.Query(.Io(err))
+    }
+    if !exists {
+        let cuts = blood.store_v2.Cuts {}
+        try {
+            blood.store_v2.initialize(config.store_dir, blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+        } catch {
+            std.sys.IoError { kind, path } =>
+                fail StreamFault.Query(.Io(std.sys.IoError { kind, path }))
+            df => fail StreamFault.Query(.Disk(df))
+        }
+    }
+    let owner = try { blood.store_v2.recover_tip(config.store_dir)? } catch {
+        std.sys.IoError { kind, path } =>
+            fail StreamFault.Query(.Io(std.sys.IoError { kind, path }))
+        df => fail StreamFault.Query(.Disk(df))
+    }
+    StreamSession.open_with_session(move owner, move config)
+}
+
+/// Wrap an already-opened `store_v2.Session` (for example one with a mounted `std-store`).
+pub fn StreamSession.open_with_session(
+    move owner: blood.store_v2.Session,
+    move config: StreamConfig = StreamConfig {},
+) -> StreamSession {
+    let target = if config.target == "" { blood.drive_core.host_target_triple() } else { config.target.clone() }
+    let domains = match config.domains {
+        .Some(d) => d
+        .None => stream_default_domains(target)
+    }
+    let std_trusted = stream_std_trusted(config.packages.view_of())
+    let workers = if config.workers == 0 { 1u64 } else { config.workers }
+    let kernel = blood.query.StreamKernel.new(move owner, workers)
+    StreamSession { config, target, domains, std_trusted, kernel }
+}
+
+pub fn StreamSession.close(mut s: StreamSession) {
+    s.kernel.close()
+    s.sources.clear()
+    s.sites = ImportSites {}
+    s.decls.clear()
+    s.runtime.clear()
+    s.pre_poison.clear()
+    s.by_id.clear()
+    s.by_full.clear()
+    s.by_qual.clear()
+    s.by_label.clear()
+    s.known_stamps.clear()
+}
+
+pub fn StreamSession.stats(s: StreamSession) -> blood.query.StreamStats {
+    s.kernel.stats()
+}
+
+/// Resolve `"pkg:ns.label"`, `"ns.label"`, or a unique leaf `"label"` to its `DefId`.
+pub fn StreamSession.def_id(s: StreamSession, name: str) -> Option<blood_core.DefId> {
+    if s.by_full.get_cloned(name) is .Some(id) { return .Some(id) }
+    if s.by_qual.get_view(name) is .Some(ids) && ids.len() == 1u64 { return .Some(ids[0]) }
+    if s.by_label.get_view(name) is .Some(ids) && ids.len() == 1u64 { return .Some(ids[0]) }
+    .None
+}
+
+/// Convenience wrapper returning an unspecialized `DevKey` for `name`.
+pub fn StreamSession.unit_key(s: StreamSession, name: str) -> Option<blood.query.DevKey> {
+    let id = s.def_id(name) ?? return .None
+    .Some(blood.query.DevKey { id })
+}
+
+/// Register a specialization `InstRequest` (generic `fn` or `impl` method) and return its `DevKey`.
+pub fn StreamSession.register_instance(
+    mut s: StreamSession,
+    move req: blood.query.InstRequest,
+) -> blood.query.DevKey fails { StreamFault } {
+    if !s.kernel.is_open() { fail StreamFault.Closed }
+    try { s.kernel.register_instance(move req)? } catch {
+        qf => fail StreamFault.Query(qf)
+    }
+}
+
+priv fn stream_push_index(mut map: Map<str, Vec<blood_core.DefId>>, move key: str, id: blood_core.DefId) {
+    if map.index_of_opt(key) is .Some(at) {
+        let vals = map.values_view_mut()
+        vals[at].push(id)
+    } else {
+        map.insert(move key, [id])
+    }
+}
+
+priv struct StreamCatalog {
+    priv by_id: Map<blood_core.DefId, blood_core.DefName>
+    priv by_full: Map<str, blood_core.DefId>
+    priv by_qual: Map<str, Vec<blood_core.DefId>>
+    priv by_label: Map<str, Vec<blood_core.DefId>>
+}
+
+priv fn stream_build_catalog(entries: [blood_core.DefEntry]) -> StreamCatalog {
+    let by_id = Map.with_capacity<blood_core.DefId, blood_core.DefName>(entries.len())
+    let by_full = Map.with_capacity<str, blood_core.DefId>(entries.len())
+    let by_qual = Map.with_capacity<str, Vec<blood_core.DefId>>(entries.len())
+    let by_label = Map.with_capacity<str, Vec<blood_core.DefId>>(entries.len())
+    for e in entries {
+        let disp = blood.ingest.vis_label(blood.declared_join(e.name.ns, e.name.label))
+        let leaf = blood.ingest.vis_label(e.name.label)
+        by_full.insert("${e.name.pkg}:$disp", e.id)
+        stream_push_index(mut by_qual, move disp, e.id)
+        stream_push_index(mut by_label, move leaf, e.id)
+        by_id.insert(e.id, e.name.clone())
+    }
+    StreamCatalog { by_id, by_full, by_qual, by_label }
+}
+
+priv fn stream_make_request(
+    s: StreamSession,
+    move runtime: Vec<blood.query.RuntimeRoot>,
+    move pre_poison: Map<blood_core.DefId, Vec<blood.BodyPoison>>,
+) -> blood.query.QueryRequest {
+    let req = blood.query.QueryRequest {
+        cache_dir: ""
+        mode: .Cold
+        index: .Selection
+        domains: s.domains
+        ban: blood.query.BanFence { space: s.domains.check.space, state: .Clean, epoch: 1u64 }
+        scope: .Roots([])
+        workers: if s.config.workers == 0 { 1u64 } else { s.config.workers }
+        copy_answers: false
+        backing_access: .ReadOnly
+        body_faults: s.config.body_faults
+        poisoned: pre_poison
+        callee_loans: .SignatureCeiling
+    }
+    let ct = blood.query.CloseTarget { triple: s.target.clone(), runtime, dev_image: true }
+    req.parameters.insert(blood.query.close_target_key(), blood_core.packed(ct))
+    for (pname, meta) in s.config.packages {
+        req.parameters.insert(blood.query.pkg_meta_key(pname), blood_core.packed(meta))
+    }
+    req
+}
+
+priv fn stream_source_text(sources: [blood.ingest.SourceUnit], path: str) -> Option<str> {
+    for u in sources {
+        if u.path == path { return .Some(u.text.clone()) }
+    }
+    .None
+}
+
+priv fn stream_import_fault_diags(sources: [blood.ingest.SourceUnit], move fault: ImportFault) -> StreamFault {
+    match move fault {
+        .Rejected(faults) => {
+            let out: Vec<StreamDiagnostic> = []
+            for lf in faults {
+                let src = stream_source_text(sources, lf.path) ?? ""
+                let ctx: Option<blood.diag.DiagSpanContext> = if src != "" {
+                    .Some(.Text { path: lf.path.clone(), source: src.clone() })
+                } else { .None }
+                let names = blood.diag.ctx_names(ctx)
+                for d in lf.diags {
+                    let off = if d.site is blood.Site.Text { lo, .. } { lo.to_u64() } else { lf.span.lo.to_u64() }
+                    let (ln, col) = if src != "" {
+                        let lc = blood.drive_core.byte_to_line_col(src, off)
+                        (lc.line.to_u32(), lc.col.to_u32())
+                    } else { (0u32, 0u32) }
+                    let f = blood.drive_core.Fault.rejected(.Load, lf.path, [d.clone()])
+                    let msg = blood.diag.render_fault_with_names(f, ctx, names, .Compact)
+                    out.push(StreamDiagnostic {
+                        file: lf.path.clone(), line: ln, col,
+                        code: blood.code_name(d.code), item: lf.path.clone(),
+                        message: msg, diag: .Some(d.clone()),
+                    })
+                }
+            }
+            StreamFault.Rejected(move out)
+        }
+        .Duplicate(nm) => StreamFault.Rejected([StreamDiagnostic {
+            file: "", line: 0, col: 0, code: blood.code_name(.DuplicateDefinition),
+            item: blood.declared_join(nm.ns, nm.label),
+            message: "duplicate definition ${blood.declared_join(nm.ns, nm.label)}",
+        }])
+        .Query(qf) => StreamFault.Query(qf)
+        .Malformed(msg) => StreamFault.BodyGap(msg)
+    }
+}
+
+priv fn stream_member_ctx(
+    sites: ImportSites,
+    by_id: Map<blood_core.DefId, blood_core.DefName>,
+    id: blood_core.DefId,
+) -> Option<blood.diag.DiagSpanContext> {
+    let nm = by_id.get_cloned(id) ?? return .None
+    let sctx = sites.context(nm) ?? return .None
+    .Some(.Store { ctx: sctx })
+}
+
+priv fn stream_fault_diags(
+    fault: blood.drive_core.Fault,
+    ctx: Option<blood.diag.DiagSpanContext>,
+    sources: [blood.ingest.SourceUnit],
+    fallback_file: str,
+    fallback_line: u32,
+    fallback_col: u32,
+    op: Option<str>,
+    mut out: Vec<StreamDiagnostic>,
+) {
+    let names = blood.diag.ctx_names(ctx)
+    if fault.why is blood.drive.Why.Rejected { diags } && diags.len() != 0 {
+        let text_src: Option<str> = if fallback_file != "" && fallback_line != 0u32 {
+            stream_source_text(sources, fallback_file)
+        } else { .None }
+        let text_ctx: Option<blood.diag.DiagSpanContext> = match text_src {
+            .Some(src) => .Some(.Text { path: fallback_file.clone(), source: src.clone() })
+            .None => .None
+        }
+        for d in diags {
+            let one = blood.drive_core.Fault {
+                stage: fault.stage, item: fault.item.clone(),
+                why: .Rejected { diags: [d.clone()] },
+                slot_lineages: fault.slot_lineages.clone(),
+            }
+            let (file, line, col) = if fallback_file != "" && fallback_line != 0u32 {
+                if d.site is blood.Site.Text { lo, .. } && text_src is .Some(src) {
+                    let lc = blood.drive_core.byte_to_line_col(src, lo.to_u64())
+                    (fallback_file.clone(), lc.line.to_u32(), lc.col.to_u32())
+                } else {
+                    (fallback_file.clone(), fallback_line, fallback_col)
+                }
+            } else if blood.diag.fault_source_location(one, ctx) is .Some(loc) && (loc.path != "" || loc.line != 0u64) {
+                (loc.path, loc.line.to_u32(), loc.col.to_u32())
+            } else {
+                (fallback_file.clone(), fallback_line, fallback_col)
+            }
+            let msg = if text_ctx is .Some(_) {
+                blood.diag.render_fault_with_names(one, text_ctx, names, .Compact)
+            } else {
+                blood.diag.render_fault_with_names(one, ctx, names, .Compact)
+            }
+            out.push(StreamDiagnostic {
+                file, line, col, code: blood.code_name(d.code),
+                item: fault.item.clone(), op: op.clone(), message: msg, diag: .Some(d.clone()),
+            })
+        }
+        return
+    }
+    let (file, line, col) = if blood.diag.fault_source_location(fault, ctx) is .Some(loc) {
+        (loc.path, loc.line.to_u32(), loc.col.to_u32())
+    } else { (fallback_file.clone(), fallback_line, fallback_col) }
+    let msg = blood.diag.render_fault_with_names(fault, ctx, names, .Compact)
+    out.push(StreamDiagnostic {
+        file, line, col, code: "rejected", item: fault.item.clone(), op: op.clone(), message: msg,
+    })
+}
+
+priv fn stream_pre_poison_diags(
+    pre: Map<blood_core.DefId, Vec<blood.BodyPoison>>,
+    by_id: Map<blood_core.DefId, blood_core.DefName>,
+    sites: ImportSites,
+    sources: [blood.ingest.SourceUnit],
+) -> Vec<StreamDiagnostic> {
+    let out: Vec<StreamDiagnostic> = []
+    let ks = pre.keys_view()
+    let vs = pre.values_view()
+    for i in 0..ks.len() {
+        let id = ks[i]
+        let item = match by_id.get_cloned(id) {
+            .Some(nm) => blood.ingest.vis_label(blood.declared_join(nm.ns, nm.label))
+            .None => ""
+        }
+        let ctx = stream_member_ctx(sites, by_id, id)
+        for p in vs[i] {
+            let f = blood.drive_core.Fault.rejected(.Load, item, p.diags)
+            stream_fault_diags(f, ctx, sources, p.file, p.line, p.col, p.op, mut out)
+        }
+    }
+    out
+}
+
+priv fn stream_issue_diags(
+    issues: [blood.query.QueryIssue],
+    sites: ImportSites,
+    by_id: Map<blood_core.DefId, blood_core.DefName>,
+    sources: [blood.ingest.SourceUnit],
+) -> Vec<StreamDiagnostic> {
+    let out: Vec<StreamDiagnostic> = []
+    for issue in blood.query.reported_issues(issues) {
+        let ctx: Option<blood.diag.DiagSpanContext> = match issue.member_id() {
+            .Some(mid) => stream_member_ctx(sites, by_id, mid)
+            .None => .None
+        }
+        if (try blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of())).ok() is .Some(f) {
+            stream_fault_diags(f, ctx, sources, "", 0u32, 0u32, .None, mut out)
+        }
+    }
+    out
+}
+
+priv fn stream_import_delta(
+    s: StreamSession,
+    mut owner: blood.store_v2.Session,
+    sources: [blood.ingest.SourceUnit],
+    mut decls: Vec<V2Decl>,
+    mut sites: ImportSites,
+) -> Vec<blood_core.EditOp> needs { std.sys.Fs } fails { StreamFault } {
+    let names = Map.with_capacity<blood.PackageId, str>(s.config.packages.len())
+    let pkg_list: Vec<blood.PkgMeta> = Vec.with_capacity(s.config.packages.len())
+    for (pname, meta) in s.config.packages {
+        names.insert(meta.id, pname.clone())
+        pkg_list.push(meta.clone())
+    }
+    let ops: Vec<blood.ingest.DeltaOp> = Vec.with_capacity(sources.len())
+    for u in sources { ops.push(.Upsert { unit: u.clone() }) }
+    let delta = blood.ingest.IngestDelta { pkgs: pkg_list, ops }
+    let workers = if s.config.workers == 0 { 1u64 } else { s.config.workers }
+    try {
+        import_query_edits(
+            mut owner, s.config.lib, delta, .WhenClean, [], workers,
+            names, mut decls, mut sites, Set.new(), s.config.body_faults,
+        )?
+    } catch {
+        fault => fail stream_import_fault_diags(sources, move fault)
+    }
+}
+
+priv fn stream_stage_into(
+    s: StreamSession,
+    mut owner: blood.store_v2.Session,
+    move edits: Vec<blood_core.EditOp>,
+    decls: Vec<V2Decl>,
+    sites: ImportSites,
+) -> (StreamCatalog, Map<blood_core.DefId, Vec<blood.BodyPoison>>, Vec<blood.query.RuntimeRoot>)
+    needs { std.sys.Fs }
+    fails { StreamFault }
+{
+    try { let _ = blood.query.ingest_k2(mut owner, move edits)? } catch {
+        qf => fail StreamFault.Query(qf)
+    }
+    let pre = try { poisoned_def_ids(mut owner, sites)? } catch {
+        qf => fail StreamFault.Query(qf)
+    }
+    let entries = try { owner.admit_catalog()? } catch {
+        std.sys.IoError { kind, path } =>
+            fail StreamFault.Query(.Io(std.sys.IoError { kind, path }))
+        df => fail StreamFault.Query(.Disk(df))
+    }
+    let cat = stream_build_catalog(entries.view_of())
+    let runtime = if s.config.runtime.len() != 0 {
+        s.config.runtime.clone()
+    } else {
+        let ct = qv2_close_target_runtime(mut owner, decls, sites, blood.query.CloseTarget { triple: s.target.clone(), dev_image: true })
+        ct.runtime
+    }
+    (move cat, move pre, move runtime)
+}
+
+/// Parse, bind, and stage `units` into the uncommitted in-memory K2 draft without checking or
+/// lowering any function body.
+pub fn StreamSession.ingest_shells(
+    mut s: StreamSession,
+    move units: Vec<blood.ingest.SourceUnit>,
+) -> IngestSummary needs { std.sys.Fs } fails { StreamFault } {
+    let owner = s.kernel.take_owner() ?? fail StreamFault.Closed
+    let decls: Vec<V2Decl> = []
+    let sites = ImportSites {}
+    let edits_res = try stream_import_delta(s, mut owner, units.view_of(), mut decls, mut sites)
+    let edits = match move edits_res {
+        .Ok(e) => e
+        .Err(f) => { s.kernel.put_owner(move owner); fail f }
+    }
+    let staged_res = try stream_stage_into(s, mut owner, move edits, decls, sites)
+    s.kernel.put_owner(move owner)
+    let (cat, pre, runtime) = match move staged_res {
+        .Ok(v) => v
+        .Err(f) => fail f
+    }
+    let req = stream_make_request(s, runtime.clone(), pre.clone())
+    let prev = try { s.kernel.swap_wave(move req, false)? } catch {
+        qf => fail StreamFault.Query(qf)
+    }
+    if move prev is .Some(old) { old.close() }
+    let poisoned = stream_pre_poison_diags(pre, cat.by_id, sites, units.view_of())
+    let defs = cat.by_id.len()
+    s.sources = move units
+    s.sites = move sites
+    s.decls = move decls
+    s.runtime = move runtime
+    s.pre_poison = move pre
+    s.by_id = move cat.by_id
+    s.by_full = move cat.by_full
+    s.by_qual = move cat.by_qual
+    s.by_label = move cat.by_label
+    s.known_stamps.clear()
+    IngestSummary { defs, poisoned }
+}
+
+/// Relocate one baked constant node tree into `m.baked`, resolving `Struct`/`Enum` `def` indices
+/// against `m.types[ty]` (which is already verified for this `UnitInput`).
+priv fn stream_relocate_const(
+    nodes: [compiler.BirConstNode],
+    id: u32,
+    ty: u32,
+    mut m: compiler.BirModule,
+    depth: u32,
+) -> Option<u32> {
+    if depth >= 64u32 || id.to_u64() >= nodes.len() || ty.to_u64() >= m.types.len() { return .None }
+    let n = nodes[id.to_u64()]
+    let t = m.types[ty.to_u64()].clone()
+    let relocated: compiler.BirConstNode = match (n, t) {
+        (.Unit, .Unit) => .Unit
+        (.Bool { value }, .Bool) => .Bool { value }
+        (.Scalar { scalar, bits }, .Scalar { .. }) => .Scalar { scalar, bits }
+        (.Str { value }, .Str) | (.Str { value }, .Scalar { .. }) => .Str { value: value.clone() }
+        (.Tuple { items }, .Tuple { items: tys }) => {
+            if items.len() != tys.len() { return .None }
+            let out: Vec<u32> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(stream_relocate_const(nodes, items[i], tys[i], mut m, depth + 1u32) ?? return .None)
+            }
+            .Tuple { items: move out }
+        }
+        (.Array { items }, .Array { elem, .. })
+        | (.Array { items }, .Buf { elem })
+        | (.Array { items }, .Slice { elem }) => {
+            let out: Vec<u32> = Vec.with_capacity(items.len())
+            for k in items {
+                out.push(stream_relocate_const(nodes, k, elem, mut m, depth + 1u32) ?? return .None)
+            }
+            .Array { items: move out }
+        }
+        (.Struct { fields, .. }, .Struct { def }) => {
+            let sfields: Option<Vec<compiler.BirField>> = for sd in m.structs {
+                if sd.def == def { break .Some(sd.fields.clone()) }
+            } else { .None }
+            let declared = sfields ?? return .None
+            if fields.len() != declared.len() { return .None }
+            let out: Vec<compiler.BirConstField> = Vec.with_capacity(fields.len())
+            for i in 0..fields.len() {
+                let fty: Option<u32> = for df in declared {
+                    if df.name == fields[i].name { break .Some(df.ty) }
+                } else { .None }
+                let ft = fty ?? return .None
+                let val = stream_relocate_const(nodes, fields[i].value, ft, mut m, depth + 1u32) ?? return .None
+                out.push(compiler.BirConstField { name: fields[i].name.clone(), value: val })
+            }
+            .Struct { def, fields: move out }
+        }
+        (.Enum { variant, fields, .. }, .Enum { def }) => {
+            let vfields: Option<Vec<compiler.BirField>> = for ed in m.enums {
+                if ed.def != def { continue }
+                break for vd in ed.variants {
+                    if vd.name == variant { break .Some(vd.fields.clone()) }
+                } else { .None }
+            } else { .None }
+            let declared = vfields ?? return .None
+            if fields.len() != declared.len() { return .None }
+            let out: Vec<compiler.BirConstField> = Vec.with_capacity(fields.len())
+            for i in 0..fields.len() {
+                let fty: Option<u32> = for df in declared {
+                    if df.name == fields[i].name { break .Some(df.ty) }
+                } else { .None }
+                let ft = fty ?? return .None
+                let val = stream_relocate_const(nodes, fields[i].value, ft, mut m, depth + 1u32) ?? return .None
+                out.push(compiler.BirConstField { name: fields[i].name.clone(), value: val })
+            }
+            .Enum { def, variant: variant.clone(), fields: move out }
+        }
+        (.SliceSummary { len }, _) => .SliceSummary { len }
+        (.BufSummary { len }, _) => .BufSummary { len }
+        (.FnSummary, _) => .FnSummary
+        (.VariantSummary { tag }, _) => .VariantSummary { tag: tag.clone() }
+        _ => return .None
+    }
+    let at = m.baked.len().to_u32()
+    m.baked.push(move relocated)
+    .Some(at)
+}
+
+priv fn stream_collect_glue(input: compiler.UnitInput, m: compiler.BirModule) -> StreamGlue {
+    let glue = StreamGlue {}
+    let seen = Set.new<str>()
+    try {
+        glue.rows = compiler.dev_type_glue(
+            input, m,
+            mut glue.tags_by_ty, mut glue.inline_strings,
+            mut glue.thunks, mut glue.disposers, mut glue.packets, mut seen,
+        )?
+    } catch {
+        compiler.BodyGap { reason } => { glue.ir_gap = .Some(reason) }
+    }
+    for row in glue.rows {
+        if row.def is compiler.RowDef.Glue { def } {
+            let bare = compiler.sym_ident(def.sym)
+            if bare.starts_with("__blood_drop_") { glue.drop_syms.push(bare) }
+            else if bare.starts_with("__blood_buf_cow_") { glue.buf_cow_syms.push(bare) }
+            else if bare.starts_with("__blood_retain_") { glue.retain_syms.push(bare) }
+        }
+    }
+    for th in glue.thunks.values_view() {
+        match th {
+            .Tail(sym) | .Adapter(sym) => glue.thunk_syms.push(sym.clone())
+        }
+    }
+    glue
+}
+
+/// Demand a single unit (`key`) in memory with zero disk emission. Un-demanded callees are neither
+/// type-checked nor lowered; their loan summaries and call ABIs come from their signatures.
+pub fn StreamSession.demand_unit(
+    mut s: StreamSession,
+    key: blood.query.DevKey,
+) -> DemandResult needs { std.sys.Fs } fails { StreamFault } {
+    if !s.kernel.is_open() { fail StreamFault.Closed }
+    let raw = try {
+        s.kernel.demand_unit(key, s.by_id, s.runtime.view_of(), s.std_trusted)?
+    } catch {
+        qf => fail StreamFault.Query(qf)
+    }
+    match move raw {
+        .Poisoned(recs) => {
+            let diags: Vec<StreamDiagnostic> = []
+            for rec in recs {
+                let ctx = stream_member_ctx(s.sites, s.by_id, rec.member)
+                stream_fault_diags(rec.fault, ctx, s.sources.view_of(), rec.file, rec.line, rec.col, rec.op, mut diags)
+            }
+            .Poisoned(move diags)
+        }
+        .Refused(issues) => {
+            fail StreamFault.Rejected(stream_issue_diags(issues.view_of(), s.sites, s.by_id, s.sources.view_of()))
+        }
+        .Ready(u) => {
+            let blood.query.RawDemandedUnit { row, input, callees: raw_callees, consts: raw_consts, c_symbols, stats } = move u
+            let m = compiler.unit_input_module(input, input.function)
+            compiler.populate_unit_const_scalars(mut m, input.consts)
+            // Attach full baked constant trees (strings, structs, enums, arrays, tuples, floats)
+            // onto `m.consts` and `m.baked`.
+            let const_by_sym = Map.with_capacity<str, u64>(raw_consts.len())
+            for i in 0..raw_consts.len() {
+                if (try blood.link.unit_id_sym(raw_consts[i].unit_id)).ok() is .Some(sh) {
+                    if (try compiler.symbol_const_sym(sh)).ok() is .Some(cs) {
+                        const_by_sym.insert(compiler.unit_sym_text(cs), i)
+                    }
+                }
+            }
+            let const_refs: Vec<StreamConst> = Vec.with_capacity(input.consts.len())
+            for i in 0..input.consts.len() {
+                let cr = input.consts[i]
+                let sym_text = compiler.unit_sym_text(cr.const_sym)
+                let member: Option<blood_core.DefId> = .None
+                if const_by_sym.get_cloned(sym_text) is .Some(ri) {
+                    member = .Some(raw_consts[ri].member)
+                    if i < m.consts.len() && m.consts[i].def == cr.def && m.consts[i].baked is .None {
+                        let saved_len = m.baked.len()
+                        match stream_relocate_const(raw_consts[ri].baked.nodes.view_of(), raw_consts[ri].baked.root, cr.ty, mut m, 0u32) {
+                            .Some(root) => {
+                                m.consts[i].value = .Some(root)
+                                m.consts[i].baked = .Some(.Value { value: root })
+                            }
+                            .None => m.baked.truncate(saved_len)
+                        }
+                    }
+                }
+                if i < m.consts.len() && m.consts[i].value is .None && m.consts[i].baked is .Some(.Value { value }) {
+                    m.consts[i].value = .Some(value)
+                }
+                let cdef = if i < m.consts.len() { m.consts[i].clone() } else {
+                    fail StreamFault.BodyGap("missing BirConstDef header for $sym_text")
+                }
+                const_refs.push(StreamConst {
+                    def: cr.def,
+                    symbol: compiler.sym_ident(sym_text),
+                    const_ref: cr.clone(),
+                    const_def: move cdef,
+                    member,
+                })
+            }
+            let memo = match compiler.target_from_triple(input.target) {
+                .Some(lt) => compiler.abi_memo_for(m, lt)
+                .None => compiler.abi_memo(m)
+            }
+            let fn_abi = compiler.for_function(m, mut memo, input.function)
+            let param_layouts: Vec<Option<compiler.TypeLayout>> = Vec.with_capacity(input.function.params.len())
+            for p in input.function.params {
+                param_layouts.push(compiler.type_layout(m, mut memo, p.ty))
+            }
+            let ret_layout = compiler.type_layout(m, mut memo, input.function.return_type)
+            let glue = stream_collect_glue(input, m)
+            let callee_by_sym = Map.with_capacity<str, u64>(raw_callees.len())
+            for i in 0..raw_callees.len() {
+                let rc = raw_callees[i]
+                if (try blood.link.unit_fn_syms_labeled(rc.unit_id, .None, .Some(rc.label.clone()))).ok() is .Some(fs) {
+                    callee_by_sym.insert(compiler.unit_sym_text(fs.fn_sym), i)
+                }
+            }
+            let callees: Vec<StreamCallee> = Vec.with_capacity(input.callees.len())
+            for c in input.callees {
+                let stext = compiler.unit_sym_text(c.syms.fn_sym)
+                let (ckey, cop, cname): (Option<blood.query.DevKey>, Option<u32>, str) = match callee_by_sym.get_cloned(stext) {
+                    .Some(ri) => {
+                        let rc = raw_callees[ri]
+                        let disp = blood.ingest.vis_label(blood.declared_join(rc.name.ns, rc.name.label))
+                        (.Some(rc.key), rc.op, disp)
+                    }
+                    .None => (.None, .None, "")
+                }
+                let is_spec = ckey is .Some(k) && k.specialization is .Some(_)
+                callees.push(StreamCallee {
+                    def: c.def,
+                    key: ckey,
+                    symbol: compiler.sym_ident(stext),
+                    syms: c.syms.clone(),
+                    caller_site: c.caller_site,
+                    is_specialized: is_spec,
+                    op: cop,
+                    name: cname,
+                })
+            }
+            let asm_syms = blood.emit.dev_unit_syms(input)
+            let symbol = compiler.sym_ident(compiler.unit_sym_text(input.self_sym.fn_sym))
+            let syms = input.self_sym.clone()
+            let def = input.function.def
+            let consts = m.consts.clone()
+            .Ready(DemandedUnit {
+                key,
+                unit_id: row.id,
+                name: row.name,
+                symbol,
+                syms,
+                asm_syms,
+                module: m,
+                def,
+                fn_abi,
+                param_layouts,
+                ret_layout,
+                abi_digest: row.signature,
+                callees,
+                consts,
+                const_refs,
+                glue,
+                input,
+                c_symbols,
+                stats,
+            })
+        }
+    }
+}
+
+/// Demand an unspecialized definition by name (`"pkg:ns.label"`, `"ns.label"`, or unique `"label"`).
+pub fn StreamSession.demand_named(
+    mut s: StreamSession,
+    name: str,
+) -> DemandResult needs { std.sys.Fs } fails { StreamFault } {
+    let key = s.unit_key(name) ?? fail StreamFault.NotFound(name.clone())
+    s.demand_unit(key)?
+}
+
+priv fn stream_replace_in(
+    mut s: StreamSession,
+    path: str,
+    text: str,
+    allow_abi_change: bool,
+    reject_removed: bool,
+) -> PatchResult needs { std.sys.Fs } fails { StreamFault } {
+    if !s.kernel.is_open() { fail StreamFault.Closed }
+    let next_sources = s.sources.clone()
+    let replaced = for i in 0..next_sources.len() {
+        if next_sources[i].path == path {
+            next_sources[i].text = text.clone()
+            break true
+        }
+    } else { false }
+    if !replaced {
+        let batch = if next_sources.len() != 0 { next_sources[0].batch.clone() } else { "app" }
+        next_sources.push(blood.ingest.SourceUnit { path: path.clone(), batch, text: text.clone() })
+    }
+    let owner = s.kernel.take_owner() ?? fail StreamFault.Closed
+    let prev_snap = owner.current()
+    let new_decls: Vec<V2Decl> = []
+    let new_sites = ImportSites {}
+    let edits_res = try stream_import_delta(s, mut owner, next_sources.view_of(), mut new_decls, mut new_sites)
+    s.kernel.put_owner(move owner)
+    let edits = match move edits_res {
+        .Ok(e) => e
+        .Err(f) => fail f
+    }
+    let updated: Vec<blood_core.DefId> = []
+    let removed: Vec<blood_core.DefId> = []
+    let created_names: Vec<blood_core.DefName> = []
+    for op in edits {
+        match op {
+            .UpdateDef { id, .. } => if !updated.contains(id) { updated.push(id) }
+            .RenameDef { id, .. } => if !updated.contains(id) { updated.push(id) }
+            .DeleteDef(id) => if !removed.contains(id) { removed.push(id) }
+            .CreateDef { name, .. } => created_names.push(name.clone())
+            .PutAsset { .. } | .DeleteAsset(_) => ()
+        }
+    }
+    // Capture old `.Contract` stamps strictly for updated (and, when `reject_removed`, removed) defs.
+    let old_stamps = Map.with_capacity<blood_core.DefId, blood.query.ContractStamp>(updated.len() + removed.len())
+    for id in updated {
+        if s.known_stamps.get_cloned(id) is .Some(st) {
+            old_stamps.insert(id, move st)
+        } else {
+            let got = try { s.kernel.contract_stamp(id)? } catch { qf => fail StreamFault.Query(qf) }
+            if got is .Ok(st) {
+                s.known_stamps.insert(id, st.clone())
+                old_stamps.insert(id, move st)
+            }
+        }
+    }
+    if reject_removed {
+        for id in removed {
+            if s.known_stamps.get_cloned(id) is .Some(st) {
+                old_stamps.insert(id, move st)
+            } else {
+                let got = try { s.kernel.contract_stamp(id)? } catch { qf => fail StreamFault.Query(qf) }
+                if got is .Ok(st) { old_stamps.insert(id, move st) }
+            }
+        }
+    }
+    let owner2 = s.kernel.take_owner() ?? fail StreamFault.Closed
+    let staged_res = try stream_stage_into(s, mut owner2, move edits, new_decls, new_sites)
+    s.kernel.put_owner(move owner2)
+    let (new_cat, new_pre, new_runtime) = match move staged_res {
+        .Ok(v) => v
+        .Err(f) => {
+            stream_rollback_checkout(mut s, prev_snap)?
+            fail f
+        }
+    }
+    let req = stream_make_request(s, new_runtime.clone(), new_pre.clone())
+    let keep_params = removed.len() == 0
+    let saved_wave = try { s.kernel.swap_wave(move req, keep_params)? } catch {
+        qf => {
+            stream_rollback_checkout(mut s, prev_snap)?
+            fail StreamFault.Query(qf)
+        }
+    }
+    let changes: Vec<AbiChange> = []
+    let new_stamps = Map.with_capacity<blood_core.DefId, blood.query.ContractStamp>(updated.len())
+    for id in updated {
+        let got = try { s.kernel.contract_stamp(id)? } catch {
+            qf => {
+                s.kernel.restore_wave(move saved_wave)
+                stream_rollback_checkout(mut s, prev_snap)?
+                fail StreamFault.Query(qf)
+            }
+        }
+        match got {
+            .Ok(ns) => {
+                let ns_sig = ns.sig_hash
+                let ns_abi = ns.abi_hash
+                new_stamps.insert(id, move ns)
+                if old_stamps.get_view(id) is .Some(os) {
+                    if os.sig_hash != ns_sig || os.abi_hash != ns_abi {
+                        let nm = match new_cat.by_id.get_cloned(id) {
+                            .Some(dn) => blood.ingest.vis_label(blood.declared_join(dn.ns, dn.label))
+                            .None => ""
+                        }
+                        changes.push(AbiChange {
+                            id, name: nm, old_sig: os.sig_hash, new_sig: ns_sig,
+                            old_abi: os.abi_hash, new_abi: ns_abi,
+                        })
+                    }
+                }
+            }
+            .Err(issues) => {
+                let diags = stream_issue_diags(issues.view_of(), new_sites, new_cat.by_id, next_sources.view_of())
+                s.kernel.restore_wave(move saved_wave)
+                stream_rollback_checkout(mut s, prev_snap)?
+                fail StreamFault.Rejected(move diags)
+            }
+        }
+    }
+    if reject_removed {
+        for id in removed {
+            let os = old_stamps.get_cloned(id) ?? blood.query.ContractStamp { sig_hash: blood.zero_hash() }
+            let nm = match s.by_id.get_cloned(id) {
+                .Some(dn) => blood.ingest.vis_label(blood.declared_join(dn.ns, dn.label))
+                .None => ""
+            }
+            changes.push(AbiChange {
+                id, name: nm, old_sig: os.sig_hash, new_sig: blood.zero_hash(),
+                old_abi: os.abi_hash, new_abi: .None,
+            })
+        }
+    }
+    if changes.len() != 0 && !allow_abi_change {
+        try { s.kernel.checkout(prev_snap)? } catch {
+            qf => { s.kernel.restore_wave(move saved_wave); fail StreamFault.Query(qf) }
+        }
+        s.kernel.restore_wave(move saved_wave)
+        return .AbiChanged { changes, applied: false }
+    }
+    if move saved_wave is .Some(old) { old.close() }
+    // Also record members whose pre-poison state changed (e.g. `fn f() {}` <-> `fn f() { let = ; }`
+    // sharing the same `{ () }` placeholder `SlotForm`).
+    let changed = move updated
+    for pid in new_pre.keys_view() {
+        if !changed.contains(pid) {
+            let same = match (s.pre_poison.get_view(pid), new_pre.get_view(pid)) {
+                (.Some(a), .Some(b)) => blood_core.packed(a) == blood_core.packed(b)
+                _ => false
+            }
+            if !same { changed.push(pid) }
+        }
+    }
+    for pid in s.pre_poison.keys_view() {
+        if !new_pre.contains(pid) && !changed.contains(pid) && !removed.contains(pid) {
+            changed.push(pid)
+        }
+    }
+    let added: Vec<blood_core.DefId> = []
+    for cn in created_names {
+        let disp = blood.ingest.vis_label(blood.declared_join(cn.ns, cn.label))
+        if new_cat.by_full.get_cloned("${cn.pkg}:$disp") is .Some(aid) {
+            added.push(aid)
+        }
+    }
+    let nks = new_stamps.keys_view()
+    let nvs = new_stamps.values_view()
+    for i in 0..nks.len() { s.known_stamps.insert(nks[i], nvs[i].clone()) }
+    for rid in removed { let _ = s.known_stamps.remove(rid) }
+    let poisoned = stream_pre_poison_diags(new_pre, new_cat.by_id, new_sites, next_sources.view_of())
+    s.sources = move next_sources
+    s.sites = move new_sites
+    s.decls = move new_decls
+    s.runtime = move new_runtime
+    s.pre_poison = move new_pre
+    s.by_id = move new_cat.by_id
+    s.by_full = move new_cat.by_full
+    s.by_qual = move new_cat.by_qual
+    s.by_label = move new_cat.by_label
+    if changes.len() != 0 {
+        // Drop stale specialization parameters when an ABI change is accepted.
+        let fresh_req = stream_make_request(s, s.runtime.clone(), s.pre_poison.clone())
+        if (try s.kernel.swap_wave(move fresh_req, false)).ok() is .Some(.Some(old2)) {
+            old2.close()
+        }
+        return .AbiChanged { changes, applied: true }
+    }
+    .Applied { changed, added, removed, poisoned }
+}
+
+/// Replace (or add) the full text of `path` in the in-memory session and detect ABI changes.
+/// When `allow_abi_change` is `false`, any ABI change rolls back the draft and returns
+/// `PatchResult.AbiChanged { changes, applied: false }`.
+pub fn StreamSession.replace_source(
+    mut s: StreamSession,
+    path: str,
+    text: str,
+    allow_abi_change: bool = true,
+) -> PatchResult needs { std.sys.Fs } fails { StreamFault } {
+    stream_replace_in(mut s, path, text, allow_abi_change, false)?
+}
+
+priv fn stream_item_span(it: blood.SurfaceItem) -> (u64, u64) {
+    let lo = it.span.lo
+    if it.vis_span is .Some(vs) && vs.lo < lo { lo = vs.lo }
+    for a in it.attrs {
+        if a.span.lo < lo { lo = a.span.lo }
+    }
+    (lo.to_u64(), it.span.hi.to_u64())
+}
+
+/// Replace one top-level definition named `name` (`"pkg:ns.label"`, `"ns.label"`, or unique
+/// `"label"`) with `new_def_src`, locating its exact byte span through Blood's own parser
+/// (`parse_scoped_with_scratch`, zero duplicate scanning). Defaults to `allow_abi_change = false`
+/// so an incompatible signature/ABI change is detected and rolled back without disturbing callers.
+pub fn StreamSession.patch_def(
+    mut s: StreamSession,
+    name: str,
+    new_def_src: str,
+    allow_abi_change: bool = false,
+) -> PatchResult needs { std.sys.Fs } fails { StreamFault } {
+    if !s.kernel.is_open() { fail StreamFault.Closed }
+    let id = s.def_id(name) ?? fail StreamFault.NotFound(name.clone())
+    let def_name = s.by_id.get_cloned(id) ?? fail StreamFault.NotFound(name.clone())
+    let site = s.sites.names.get_view(def_name) ?? fail StreamFault.NotFound(name.clone())
+    let path = site.path.clone()
+    let unit_opt: Option<blood.ingest.SourceUnit> = for u in s.sources {
+        if u.path == path { break .Some(u.clone()) }
+    } else { .None }
+    let unit = unit_opt ?? fail StreamFault.NotFound(path)
+    let scratch = blood.parse_scratch_new()
+    scratch.skip_bodies = true
+    scratch.keep_doc_text = false
+    scratch.body_faults = s.config.body_faults
+    let tree = try {
+        blood.parse_scoped_with_scratch(unit.text, unit.default_ns, mut scratch)?
+    } catch {
+        blood.Rejected { diags } => {
+            let lf = blood.ingest.LocatedFault { path: path.clone(), span: blood.TextSpan { lo: 0, hi: 0 }, diags }
+            fail stream_import_fault_diags(s.sources.view_of(), .Rejected([lf]))
+        }
+    }
+    let want_leaf = blood.ingest.vis_label(def_name.label)
+    let want_qual = blood.ingest.vis_label(blood.declared_join(def_name.ns, def_name.label))
+    let hits: Vec<(u64, u64)> = []
+    for it in tree.items {
+        let qual = blood.declared_join(it.ns, it.name)
+        if qual == want_qual || (it.ns == def_name.ns && it.name == want_leaf) {
+            hits.push(stream_item_span(it))
+        }
+    }
+    if hits.len() == 0 { fail StreamFault.NotFound(name.clone()) }
+    if hits.len() > 1 { fail StreamFault.Ambiguous(name.clone()) }
+    let (lo, hi) = hits[0]
+    let orig = std.bytes.of_str(unit.text)
+    if lo > hi || hi > orig.len() { fail StreamFault.BodyGap("invalid item span for $name") }
+    let repl = std.bytes.of_str(new_def_src)
+    let merged: Vec<u8> = Vec.with_capacity(lo + repl.len() + (orig.len() - hi))
+    let ov = orig.view_of()
+    merged.push_bytes(ov[0..lo])
+    merged.push_bytes(repl.view_of())
+    merged.push_bytes(ov[hi..orig.len()])
+    let next_text = (try std.bytes.to_str(merged.view_of())).ok()
+        ?? fail StreamFault.BodyGap("patched source for $name is not valid UTF-8")
+    stream_replace_in(mut s, path, next_text, allow_abi_change, true)?
+}

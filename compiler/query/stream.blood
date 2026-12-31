@@ -1,0 +1,519 @@
+/// In-memory, read-only K2 streaming kernel backing `blood.drive.StreamSession`.
+///
+/// Kept free of `blood.drive`, `blood.emit`, and `compiler/llvm` so `stage_cone`'s `blood.query`
+/// digest never pulls in driver or LLVM codegen when streaming is wired into a host binary.
+/// Never commits K2 `HEAD` and never writes query-cache segments (`cache_dir == ""`,
+/// `CacheMode.Cold`, `Publication.ReadOnly`, `CalleeLoanMode.SignatureCeiling`).
+namespace blood.query;
+
+/// Per-snapshot and cumulative producer counts observed by a streaming session.
+pub struct StreamStats {
+    /// Distinct `.Check` products settled in the active snapshot's wave.
+    pub checked_defs: u64 = 0
+    /// Distinct `.Access` products settled in the active snapshot's wave.
+    pub access_defs: u64 = 0
+    /// Distinct `.Instance` products lowered in the active snapshot's wave.
+    pub lowered_defs: u64 = 0
+    /// Distinct `.Unit` products projected in the active snapshot's wave.
+    pub projected_units: u64 = 0
+    /// Distinct `.Contract` products settled in the active snapshot's wave.
+    pub contracts: u64 = 0
+    /// Distinct `.Bake` products settled in the active snapshot's wave.
+    pub baked_consts: u64 = 0
+    /// Exact K2 `QueryStats` of the active snapshot's in-memory `Cache`.
+    pub query: QueryStats = QueryStats {}
+}
+
+/// Signature and optional concrete-callable ABI digest for one definition's `.Contract`.
+@derive(Eq)
+pub struct ContractStamp {
+    pub sig_hash: blood.Hash
+    pub abi_hash: Option<blood.Hash> = .None
+}
+
+/// One direct callee (or runtime helper) resolved to its `DevKey` and linked `UnitId`/label.
+pub struct RawStreamCallee {
+    pub key: DevKey
+    pub unit_id: blood.link.UnitId
+    pub label: str
+    pub op: Option<u32> = .None
+    pub name: blood_core.DefName
+}
+
+/// One directly referenced baked constant attached to a demanded unit.
+pub struct RawStreamConst {
+    pub member: blood_core.DefId
+    pub unit_id: blood.link.UnitId
+    pub baked: BakedWire
+}
+
+/// Raw K2 output of one lazily demanded `.Unit` before driver-side `BirModule` / glue assembly.
+pub struct RawDemandedUnit {
+    pub row: DevRow
+    pub input: compiler.UnitInput
+    pub callees: Vec<RawStreamCallee>
+    pub consts: Vec<RawStreamConst>
+    pub c_symbols: Vec<str>
+    pub stats: StreamStats
+}
+
+/// Outcome of [[StreamKernel.demand_unit]].
+pub enum RawDemandOutcome {
+    Ready(RawDemandedUnit)
+    Poisoned(Vec<PoisonRecord>)
+    Refused(Vec<QueryIssue>)
+}
+
+/// Saved in-memory `(Cache, Wave)` pair used to roll back a rejected `patch_def`/`replace_source`
+/// without discarding already-settled products.
+pub struct StreamWaveState {
+    priv cache: Cache
+    priv wave: Wave
+    priv request: QueryRequest
+}
+
+pub fn StreamWaveState.close(mut st: StreamWaveState) {
+    st.cache.close()
+}
+
+/// Resident in-memory K2 wave over an uncommitted `store_v2.Session` draft.
+pub struct StreamKernel {
+    priv owner: Option<blood.store_v2.Session>
+    priv state: Option<StreamWaveState> = .None
+    priv saved_params: Map<blood_core.InputKey, Vec<u8>> = Map.new()
+    priv workers: u64 = 1u64
+}
+
+pub fn StreamKernel.new(move owner: blood.store_v2.Session, workers: u64) -> StreamKernel {
+    StreamKernel { owner: .Some(move owner), workers: if workers == 0 { 1u64 } else { workers } }
+}
+
+pub fn StreamKernel.is_open(k: StreamKernel) -> bool { k.owner is .Some(_) }
+
+pub fn StreamKernel.close(mut k: StreamKernel) {
+    if std.mem.replace<Option<StreamWaveState>>(mut k.state, .None) is .Some(st) {
+        st.close()
+    }
+    k.owner = .None
+    k.saved_params.clear()
+}
+
+/// Temporarily take the underlying `store_v2.Session` for staging/catalog reads; callers must
+/// return it via [[StreamKernel.put_owner]].
+pub fn StreamKernel.take_owner(mut k: StreamKernel) -> Option<blood.store_v2.Session> {
+    std.mem.replace<Option<blood.store_v2.Session>>(mut k.owner, .None)
+}
+
+pub fn StreamKernel.put_owner(mut k: StreamKernel, move owner: blood.store_v2.Session) {
+    k.owner = .Some(move owner)
+}
+
+
+pub fn StreamKernel.checkout(mut k: StreamKernel, snap: blood_core.Snapshot) needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(owner) = std.mem.replace<Option<blood.store_v2.Session>>(mut k.owner, .None) else {
+        fail QueryFault.Unavailable
+    }
+    let err: Option<QueryFault> = try {
+        owner.checkout(snap)?
+        .None
+    } catch {
+        blood_core.SourceFault.Superseded => .Some(.Source(.Superseded))
+        blood_core.SourceFault.Unavailable => .Some(.Source(.Unavailable))
+        blood_core.SourceFault.Corrupt => .Some(.Source(.Corrupt))
+        blood_core.SourceFault.Conflict => .Some(.Source(.Conflict))
+        blood_core.SourceFault.Exhausted => .Some(.Source(.Exhausted))
+        blood.store_v2.DiskFault.Corrupt => .Some(.Disk(.Corrupt))
+        blood.store_v2.DiskFault.Superseded => .Some(.Disk(.Superseded))
+        blood.store_v2.DiskFault.Interrupted => .Some(.Disk(.Interrupted))
+        blood.store_v2.DiskFault.Limit => .Some(.Disk(.Limit))
+        blood.store_v2.DiskFault.Unavailable => .Some(.Disk(.Unavailable))
+        std.sys.IoError { kind, path } => .Some(.Io(std.sys.IoError { kind, path }))
+    }
+    k.owner = .Some(move owner)
+    if move err is .Some(qf) { fail qf }
+}
+
+/// Build a fresh read-only, zero-disk-write wave pinned to `owner`'s current snapshot, returning
+/// the previous `StreamWaveState` so callers can restore it on rollback or close it.
+pub fn StreamKernel.swap_wave(
+    mut k: StreamKernel,
+    move request: QueryRequest,
+    keep_saved_params: bool,
+) -> Option<StreamWaveState> needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(owner) = std.mem.replace<Option<blood.store_v2.Session>>(mut k.owner, .None) else {
+        fail QueryFault.Unavailable
+    }
+    if !keep_saved_params {
+        k.saved_params.clear()
+    } else if k.state is .Some(prev) {
+        let pks = prev.wave.parameters.keys_view()
+        let pvs = prev.wave.parameters.values_view()
+        for i in 0..pks.len() {
+            if pks[i].kind is .Parameter && pks[i].argument is .Some(_) && pks[i].subject is .Member(_) {
+                if !k.saved_params.contains(pks[i]) {
+                    k.saved_params.insert(pks[i], pvs[i].clone())
+                }
+            }
+        }
+    }
+    request.cache_dir = ""
+    request.mode = .Cold
+    request.index = .Selection
+    request.scope = .Roots([])
+    request.callee_loans = .SignatureCeiling
+    request.backing_access = .ReadOnly
+    request.copy_answers = false
+    request.workers = k.workers
+    if keep_saved_params && k.saved_params.len() != 0 {
+        let sks = k.saved_params.keys_view()
+        let svs = k.saved_params.values_view()
+        for i in 0..sks.len() {
+            if !request.parameters.contains(sks[i]) {
+                request.parameters.insert(sks[i], svs[i].clone())
+            }
+        }
+    }
+    let pin = CacheStamp.of(owner)
+    let _ = owner.swap_table([])
+    let cache = engine_fresh(pin, request)
+    cache.read_only = true
+    cache.mode = .Cold
+    let built = try {
+        let view = pin_delta(mut owner, .None)?
+        run_wave(mut cache, mut owner, QueryStage<WaveRecorder> {}, request, .ReadOnly, move view)?
+    }
+    k.owner = .Some(move owner)
+    let wave = match move built {
+        .Ok(w) => w
+        .Err(f) => { cache.close(); fail f }
+    }
+    let next = StreamWaveState { cache, wave, request }
+    std.mem.replace<Option<StreamWaveState>>(mut k.state, .Some(move next))
+}
+
+/// Restore a previously swapped-out `StreamWaveState` (closing the discarded tentative state).
+pub fn StreamKernel.restore_wave(mut k: StreamKernel, move prev: Option<StreamWaveState>) {
+    if std.mem.replace<Option<StreamWaveState>>(mut k.state, move prev) is .Some(discarded) {
+        discarded.close()
+    }
+}
+
+/// Register a specialization `InstRequest` (for example `id<u64>`, `id<str>`, or an `impl` method)
+/// in the active wave and return its `DevKey` for [[StreamKernel.demand_unit]].
+pub fn StreamKernel.register_instance(mut k: StreamKernel, move req: InstRequest) -> DevKey fails { QueryFault } {
+    let .Definition { hi, lo } = req.key.def else { fail QueryFault.Invalid }
+    let id = blood_core.DefId { hi, lo }
+    if req.lifted is .None && req.key.is_plain() {
+        return DevKey { id }
+    }
+    let canon = (try blood.link.canonical_key(req.key)).ok() ?? fail QueryFault.Invalid
+    let norm = InstRequest { key: move canon, lifted: move req.lifted }
+    let raw = blood_core.packed(norm)
+    let memo = inst_memo_of(raw.view_of())
+    let ik = inst_key(.Member(id), memo)
+    k.saved_params.insert(ik, raw.clone())
+    if std.mem.replace<Option<StreamWaveState>>(mut k.state, .None) is .Some(st) {
+        st.wave.parameters.insert(ik, move raw)
+        k.state = .Some(move st)
+    }
+    DevKey { id, specialization: .Some(memo) }
+}
+
+/// Return the `InstRequest.key.op` ordinal for `key`, if specialized and registered.
+pub fn StreamKernel.instance_op(k: StreamKernel, key: DevKey) -> Option<u32> {
+    let .Some(memo) = key.specialization else { return .None }
+    let ik = inst_key(.Member(key.id), memo)
+    if k.state is .Some(st) {
+        if st.wave.parameters.get_view(ik) is .Some(raw) {
+            let .Ok(req) = try decode_answer<InstRequest>(raw.view_of()) else { return .None }
+            return req.key.op
+        }
+    }
+    let .Some(raw) = k.saved_params.get_view(ik) else { return .None }
+    let .Ok(req) = try decode_answer<InstRequest>(raw.view_of()) else { return .None }
+    req.key.op
+}
+
+priv fn stream_wave_stats(st: StreamWaveState) -> StreamStats {
+    let out = StreamStats { query: st.cache.stats }
+    for p in st.wave.computed.keys_view() {
+        match p.phase {
+            .Check => out.checked_defs += 1u64
+            .Access => out.access_defs += 1u64
+            .Instance => out.lowered_defs += 1u64
+            .Unit | .CountedUnit => out.projected_units += 1u64
+            .Contract => out.contracts += 1u64
+            .Bake => out.baked_consts += 1u64
+            _ => ()
+        }
+    }
+    out
+}
+
+pub fn StreamKernel.stats(k: StreamKernel) -> StreamStats {
+    match k.state {
+        .Some(st) => stream_wave_stats(st)
+        .None => StreamStats {}
+    }
+}
+
+priv fn stream_settle_in(
+    mut owner: blood.store_v2.Session,
+    mut st: StreamWaveState,
+    product: blood_core.Product,
+    workers: u64,
+) needs { std.sys.Fs } fails { QueryFault } {
+    if st.wave.computed.contains(product) { return }
+    st.wave.pending.clear()
+    st.wave.pending.push(product)
+    let _ = st.wave.scheduled.insert(product)
+    run_frontier(mut st.cache, mut owner, mut st.wave, QueryStage<WaveRecorder> {}, workers, [])?
+    st.wave.pending.clear()
+}
+
+priv fn stream_find_facet(wave: Wave, product: blood_core.Product, facet: blood_core.Facet) -> Option<Vec<u8>> {
+    let rows = wave.computed.get_view(product) ?? return .None
+    for out in rows.view_of() {
+        if out.facet == facet && out.answer is .Ready(bytes) {
+            return .Some(bytes.clone())
+        }
+    }
+    .None
+}
+
+priv fn stream_new_issues(before: u64, wave: Wave) -> Vec<QueryIssue> {
+    if wave.issues.len() <= before { return [] }
+    let out: Vec<QueryIssue> = Vec.with_capacity(wave.issues.len() - before)
+    for i in before..wave.issues.len() { out.push(wave.issues[i].clone()) }
+    out
+}
+
+/// Demand only `id`'s `.Contract` and return its `(sig_hash, abi_hash)` stamp (or any refusal
+/// issues produced while signing `id`). Never runs `.Check`, `.Access`, `.Instance`, or `.Unit`;
+/// `abi_hash` passes `nominals = .None` because `.Contract` has not materialized `NominalLayout`s.
+pub fn StreamKernel.contract_stamp(
+    mut k: StreamKernel,
+    id: blood_core.DefId,
+) -> Result<ContractStamp, Vec<QueryIssue>> needs { std.sys.Fs } fails { QueryFault } {
+    let .Some(owner) = std.mem.replace<Option<blood.store_v2.Session>>(mut k.owner, .None) else {
+        fail QueryFault.Unavailable
+    }
+    let .Some(st) = std.mem.replace<Option<StreamWaveState>>(mut k.state, .None) else {
+        k.owner = .Some(move owner)
+        fail QueryFault.Unavailable
+    }
+    let prod = member_product(id, .Contract)
+    let before_issues = st.wave.issues.len()
+    let settled = try stream_settle_in(mut owner, mut st, prod, k.workers)
+    if settled is .Err(f) {
+        k.owner = .Some(move owner)
+        k.state = .Some(move st)
+        fail f
+    }
+    let sig_bytes_opt = stream_find_facet(st.wave, prod, .Signature)
+    let res: Result<ContractStamp, Vec<QueryIssue>> = match sig_bytes_opt {
+        .Some(sig_bytes) => {
+            let shell = (try signature_row(id, .Ready(sig_bytes))).ok() ?? {
+                k.owner = .Some(move owner)
+                k.state = .Some(move st)
+                fail QueryFault.Invalid
+            }
+            let sig_hash = if shell.facts is .Some(_) {
+                let fb = stream_find_facet(st.wave, prod, .Fields) ?? {
+                    k.owner = .Some(move owner)
+                    k.state = .Some(move st)
+                    fail QueryFault.MissingFacet
+                }
+                let full = (try fields_row(id, fb)).ok() ?? {
+                    k.owner = .Some(move owner)
+                    k.state = .Some(move st)
+                    fail QueryFault.Invalid
+                }
+                full.sig.hash
+            } else {
+                shell.row.sig.hash
+            }
+            let abi_hash: Option<blood.Hash> = match stream_find_facet(st.wave, prod, .Abi) {
+                .Some(ab) => match (try decode_answer<Option<blood.link.CalleeAbi>>(ab.view_of())).ok() {
+                    .Some(.Some(abi)) => (try blood.link.physical_signature(abi, .None, .None)).ok()
+                    _ => .None
+                }
+                .None => .None
+            }
+            .Ok(ContractStamp { sig_hash, abi_hash })
+        }
+        .None => {
+            let fresh = stream_new_issues(before_issues, st.wave)
+            if fresh.len() != 0 { .Err(fresh) } else { .Err(st.wave.issues.clone()) }
+        }
+    }
+    k.owner = .Some(move owner)
+    k.state = .Some(move st)
+    res
+}
+
+priv fn stream_matching_poison(wave: Wave, id: blood_core.DefId, want_op: Option<u32>) -> Vec<PoisonRecord> {
+    let out: Vec<PoisonRecord> = []
+    for rec in wave.poisoned {
+        if rec.member != id { continue }
+        if rec.op_index is .Some(ri) && want_op != .Some(ri) { continue }
+        out.push(rec.clone())
+    }
+    out
+}
+
+priv fn stream_qualified(name: blood_core.DefName, std_trusted: bool) -> str {
+    let disp = display_name(name)
+    if name.pkg == "std" && std_trusted { disp } else { "${name.pkg}:$disp" }
+}
+
+priv fn stream_resolve_callee(
+    wave: Wave,
+    call: UnitCall,
+    names_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    std_trusted: bool,
+) -> Option<RawStreamCallee> {
+    let name = names_by_id.get_cloned(call.key.id) ?? return .None
+    let req_opt: Option<InstRequest> = match call.key.specialization {
+        .Some(memo) => match wave.parameters.get_view(inst_key(.Member(call.key.id), memo)) {
+            .Some(raw) => (try decode_answer<InstRequest>(raw.view_of())).ok()
+            .None => .None
+        }
+        .None => .None
+    }
+    let op: Option<u32> = match req_opt { .Some(r) => r.key.op, .None => .None }
+    if stream_find_facet(wave, call.key.instance(), .Abi) is .Some(ab) {
+        if (try decode_answer<UnitAbi>(ab.view_of())).ok() is .Some(face) {
+            return .Some(RawStreamCallee { key: call.key, unit_id: face.abi.id, label: face.label, op, name })
+        }
+    }
+    let qual = stream_qualified(name, std_trusted)
+    let spec_hash = match call.key.specialization {
+        .Some(_) => {
+            let .Some(req) = req_opt else { return .None }
+            if req.lifted is .Some(_) { return .None }
+            let def_syms: Vec<compiler.SymbolHash> = Vec.with_capacity(req.key.defs.len())
+            for d in req.key.defs {
+                match d {
+                    .Definition { hi, lo } => {
+                        let dn = names_by_id.get_cloned(blood_core.DefId { hi, lo }) ?? return .None
+                        let dq = stream_qualified(dn, std_trusted)
+                        def_syms.push(compiler.symbol_hash(compiler.public_symbol(dq)))
+                    }
+                    _ => {
+                        let h = blood.DefSubject.id(d)
+                        def_syms.push(compiler.SymbolHash { a: h.a, b: h.b, c: h.c, d: h.d })
+                    }
+                }
+            }
+            blood.link.inst_key_spec_hash(qual, req.key, def_syms.view_of())
+        }
+        .None => call.id
+    }
+    let sym = close_symbol(call.key, qual, spec_hash)
+    .Some(RawStreamCallee {
+        key: call.key,
+        unit_id: blood.link.unit_id_name(sym),
+        label: compiler.symbol_fn_label(sym),
+        op,
+        name,
+    })
+}
+
+/// Demand exactly one `.Unit` (`key`) on the active snapshot without checking or lowering
+/// un-demanded callees.
+pub fn StreamKernel.demand_unit(
+    mut k: StreamKernel,
+    key: DevKey,
+    names_by_id: Map<blood_core.DefId, blood_core.DefName>,
+    runtime: [RuntimeRoot],
+    std_trusted: bool,
+) -> RawDemandOutcome needs { std.sys.Fs } fails { QueryFault } {
+    let want_op = k.instance_op(key)
+    let .Some(owner) = std.mem.replace<Option<blood.store_v2.Session>>(mut k.owner, .None) else {
+        fail QueryFault.Unavailable
+    }
+    let .Some(st) = std.mem.replace<Option<StreamWaveState>>(mut k.state, .None) else {
+        k.owner = .Some(move owner)
+        fail QueryFault.Unavailable
+    }
+    // Check an already-known poisoned member quickly (still validating headers via `.Check` first
+    // if `.Check` has not settled yet so broken signatures fail upfront).
+    let before_issues = st.wave.issues.len()
+    let unit_prod = key.projection(false)
+    let run_res = try {
+        if st.wave.pre_poison.contains(key.id) && !st.wave.computed.contains(member_product(key.id, .Check)) {
+            stream_settle_in(mut owner, mut st, member_product(key.id, .Check), k.workers)?
+        }
+        let early_poison = stream_matching_poison(st.wave, key.id, want_op)
+        if early_poison.len() == 0 && st.wave.issues.len() == before_issues {
+            stream_settle_in(mut owner, mut st, unit_prod, k.workers)?
+        }
+    }
+    if run_res is .Err(f) {
+        k.owner = .Some(move owner)
+        k.state = .Some(move st)
+        fail f
+    }
+    let poisoned = stream_matching_poison(st.wave, key.id, want_op)
+    if poisoned.len() != 0 {
+        k.owner = .Some(move owner)
+        k.state = .Some(move st)
+        return .Poisoned(move poisoned)
+    }
+    let row_bytes_opt = stream_find_facet(st.wave, unit_prod, .DevRow)
+    let inp_bytes_opt = stream_find_facet(st.wave, unit_prod, .DevInput)
+    let (.Some(row_bytes), .Some(inp_bytes)) = (row_bytes_opt, inp_bytes_opt) else {
+        let fresh = stream_new_issues(before_issues, st.wave)
+        let issues = if fresh.len() != 0 { fresh } else { st.wave.issues.clone() }
+        k.owner = .Some(move owner)
+        k.state = .Some(move st)
+        if issues.len() != 0 { return .Refused(move issues) }
+        fail QueryFault.MissingFacet
+    }
+    let record = (try decode_answer<UnitRecord>(row_bytes.view_of())).ok() ?? {
+        k.owner = .Some(move owner); k.state = .Some(move st); fail QueryFault.Invalid
+    }
+    let input = (try decode_answer<compiler.UnitInput>(inp_bytes.view_of())).ok() ?? {
+        k.owner = .Some(move owner); k.state = .Some(move st); fail QueryFault.Invalid
+    }
+    let calls: Vec<UnitCall> = match stream_find_facet(st.wave, key.instance(), .Calls) {
+        .Some(cb) => (try decode_answer<Vec<UnitCall>>(cb.view_of())).ok() ?? []
+        .None => []
+    }
+    let callees: Vec<RawStreamCallee> = Vec.with_capacity(calls.len() + runtime.len())
+    let seen_calls = Set.new<blood.Hash>()
+    for call in calls {
+        if !seen_calls.insert(call.id) { continue }
+        if stream_resolve_callee(st.wave, call, names_by_id, std_trusted) is .Some(rc) {
+            callees.push(move rc)
+        }
+    }
+    for rt in runtime {
+        let call = UnitCall.root(rt.id)
+        if !seen_calls.insert(call.id) { continue }
+        if stream_resolve_callee(st.wave, call, names_by_id, std_trusted) is .Some(rc) {
+            callees.push(move rc)
+        }
+    }
+    let consts: Vec<RawStreamConst> = Vec.with_capacity(record.data.len())
+    for (lin, summary) in record.data {
+        let cid = as_id(lin)
+        if stream_find_facet(st.wave, member_product(cid, .Bake), .BakedValue) is .Some(bb) {
+            if (try decode_answer<BakedWire>(bb.view_of())).ok() is .Some(baked) {
+                consts.push(RawStreamConst { member: cid, unit_id: summary.id, baked })
+            }
+        }
+    }
+    let stats = stream_wave_stats(st)
+    k.owner = .Some(move owner)
+    k.state = .Some(move st)
+    .Ready(RawDemandedUnit {
+        row: record.row,
+        input,
+        callees,
+        consts,
+        c_symbols: record.c_symbols,
+        stats,
+    })
+}
