@@ -358,13 +358,21 @@ priv fn CheckedCheckoutFile.open_mode(f: CheckedCheckoutFile) -> u32 {
     f.create_mode & CHECKOUT_PERM_MASK.to_u32()
 }
 
+priv fn checkout_stamp_of(f: CheckedCheckoutFile) -> CheckoutStatStamp {
+    CheckoutStatStamp { id: f.id, len: f.len, modified_ns: f.modified_ns, changed_ns: f.changed_ns }
+}
+
+priv fn checkout_stamp_matches(s: CheckoutStatStamp, st: std.sys.Stat) -> bool {
+    st.file_id() == .Some(s.id)
+        && st.len == s.len
+        && st.modified.ns == s.modified_ns
+        && st.changed.ns == s.changed_ns
+}
+
 /// Whether `st` still describes the same unchanged file this snapshot was read from. Returns
 /// `false` when `st.file_id()` is unavailable.
 priv fn checkout_file_matches_stat(f: CheckedCheckoutFile, st: std.sys.Stat) -> bool {
-    st.file_id() == .Some(f.id)
-        && st.len == f.len
-        && st.modified.ns == f.modified_ns
-        && st.changed.ns == f.changed_ns
+    checkout_stamp_matches(checkout_stamp_of(f), st)
 }
 
 /// Single-file outcome keeping the staged descriptor pinned until close (across `after_publish`,
@@ -664,13 +672,22 @@ priv fn checkout_staged_file_id(st: std.sys.Stat) -> Result<std.sys.FileId, str>
     }
 }
 
+@derive(Copy)
+priv struct CheckoutStatStamp {
+    priv id: std.sys.FileId
+    priv len: u64
+    priv modified_ns: i64
+    priv changed_ns: i64
+}
+
 priv fn checkout_replace_staged(
     parent: std.os.DirFd,
     base_bytes: [u8],
     tmp_name: str,
     tmp_bytes: [u8],
     move tmp_fd: std.os.Fd,
-    orig: CheckedCheckoutFile,
+    orig: Option<CheckoutStatStamp>,
+    apply_mode: Option<u32>,
     out_bytes: [u8],
 ) -> CheckoutReplacePinned needs { std.os.Libc, CheckoutStageHook } {
     let tmp_stat_res: Result<std.sys.Stat, i32> = try {
@@ -695,7 +712,7 @@ priv fn checkout_replace_staged(
     }
     let io_err: Option<i32> = try {
         std.os.write_all(tmp_fd, out_bytes)?
-        if orig.mode_to_apply() is .Some(mode) { std.os.fchmod(tmp_fd.borrow().raw_fd(), mode)? }
+        if apply_mode is .Some(mode) { std.os.fchmod(tmp_fd.borrow().raw_fd(), mode)? }
         std.os.sync(tmp_fd)?
         .None
     } catch {
@@ -723,22 +740,52 @@ priv fn checkout_replace_staged(
             }
         }
     }
+    if orig is .None {
+        // Atomic no-clobber create via `linkat`; fall through to `fstatat(ENOENT)` + `renameat`
+        // only when the filesystem rejects hard links (such as vfat/exFAT).
+        match (try parent.link_at_bytes(tmp_bytes, parent, base_bytes, 0)) {
+            .Ok(()) => {
+                let _ = checkout_unlink_if_same(parent, tmp_name, .Some(tmp_id))
+                return .Published { sync_errno: checkout_sync_parent(parent), id: tmp_id, pin: move tmp_fd }
+            }
+            .Err(std.os.Errno { code }) if code == std.os.EEXIST => {
+                checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+                return .Stale
+            }
+            .Err(std.os.Errno { code }) if code == std.os.EPERM || code == std.os.ENOTSUP
+                || code == std.os.ENOSYS || code == std.rt.TH_EOPNOTSUPP => ()
+            .Err(std.os.Errno { code }) => {
+                let why = "could not create file (errno ${code})"
+                if checkout_rename_keeps_target(code) {
+                    checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+                    return .Failed { why }
+                }
+                let _ = checkout_unlink_if_same(parent, tmp_name, .Some(tmp_id))
+                return .RenameUncertain { why, id: tmp_id, pin: move tmp_fd }
+            }
+        }
+    }
     let now_res: Result<std.sys.Stat, i32> = try {
         .Ok(std.sys.stat_meta(parent.fstatat_bytes(base_bytes, std.os.AT_SYMLINK_NOFOLLOW)?))
     } catch {
         std.os.Errno { code } => .Err(code)
     }
-    match move now_res {
-        .Err(code) => {
+    match (orig, move now_res) {
+        (.None, .Err(code)) if code == std.os.ENOENT => ()
+        (.None, .Ok(_)) => {
+            checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
+            return .Stale
+        }
+        (_, .Err(code)) => {
             checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
             return .Failed { why: "could not re-verify target before replace (errno ${code})" }
         }
-        .Ok(st_now) => {
+        (.Some(expected), .Ok(st_now)) => {
             if !(st_now.kind is .File) {
                 checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
                 return .Failed { why: "refused to write (is not a regular file)" }
             }
-            if !checkout_file_matches_stat(orig, st_now) {
+            if !checkout_stamp_matches(expected, st_now) {
                 checkout_cleanup_staged(parent, tmp_name, tmp_id, move tmp_fd)
                 return .Stale
             }
@@ -791,6 +838,34 @@ priv fn checkout_replace_at_pinned(
     orig: CheckedCheckoutFile,
     replacement: str,
 ) -> CheckoutReplacePinned needs { std.os.Libc, std.sys.Fs, CheckoutStageHook } {
+    let open_mode = orig.open_mode()
+    let apply_mode = orig.mode_to_apply()
+    let stamp = checkout_stamp_of(orig)
+    checkout_publish_at_pinned(w, parent, base, .Some(stamp), open_mode, apply_mode, replacement)
+}
+
+/// Create a new regular file `base` under `parent` with exact permission bits `mode` (masked by
+/// `CHECKOUT_PERM_MASK`) without clobbering an existing entry or symlink (`EEXIST` -> `.Stale`).
+priv fn checkout_create_at_pinned(
+    w: CheckedCheckoutWriter,
+    parent: std.os.DirFd,
+    base: str,
+    mode: u32,
+    content: str,
+) -> CheckoutReplacePinned needs { std.os.Libc, std.sys.Fs, CheckoutStageHook } {
+    let perms = mode & CHECKOUT_PERM_MASK.to_u32()
+    checkout_publish_at_pinned(w, parent, base, .None, perms, .Some(perms), content)
+}
+
+priv fn checkout_publish_at_pinned(
+    w: CheckedCheckoutWriter,
+    parent: std.os.DirFd,
+    base: str,
+    orig: Option<CheckoutStatStamp>,
+    open_mode: u32,
+    apply_mode: Option<u32>,
+    replacement: str,
+) -> CheckoutReplacePinned needs { std.os.Libc, std.sys.Fs, CheckoutStageHook } {
     if std.os.target() is .Windows | .Wasm { return .Failed { why: CHECKOUT_UNSUPPORTED_MSG } }
     if !checkout_leaf_valid(base) {
         return .Failed { why: "refused to write (invalid file name)" }
@@ -806,7 +881,7 @@ priv fn checkout_replace_at_pinned(
         let tmp_name = "${w.temp_prefix}.${pid}.${nonce}.${attempt}.tmp"
         let tmp_bytes = std.bytes.of_str(tmp_name)
         let opened: Result<std.os.Fd, i32> = try {
-            .Ok(parent.open_at_bytes(tmp_bytes.view_of(), wr_flags, orig.open_mode())?)
+            .Ok(parent.open_at_bytes(tmp_bytes.view_of(), wr_flags, open_mode)?)
         } catch {
             std.os.Errno { code } => .Err(code)
         }
@@ -824,6 +899,7 @@ priv fn checkout_replace_at_pinned(
             tmp_bytes.view_of(),
             move tmp_fd,
             orig,
+            apply_mode,
             out_bytes.view_of(),
         )
     }
