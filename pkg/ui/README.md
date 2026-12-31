@@ -75,7 +75,7 @@ On Linux, a build without the development packages still supports headless tests
 
 ### Linux: install wgpu-native outside the system search paths
 
-Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Save this as `wgpu-clang` (with no `.sh` suffix, so Blood recognizes it as Clang for LTO, PGO, and linking) and set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`:
+Blood clears `CPATH` and `C_INCLUDE_PATH` when compiling native packages. To use an unpacked wgpu-native v29 release, point `BLOOD_CC` at a Clang wrapper. Set `prefix` to the directory containing `include/webgpu/` and `lib/libwgpu_native.so`, and save this as `$prefix/bin/wgpu-clang` (with no `.sh` suffix, so Blood recognizes it as Clang for LTO, PGO, and linking). Placing the wrapper inside `$prefix/bin` lets Blood treat `$prefix/include` as a toolchain header root when `ui` is built as an external dependency:
 
 ```sh
 #!/bin/sh
@@ -86,8 +86,11 @@ exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,
 `UI_LINUX_HAS_WGPU=1` makes missing headers a build error. The runtime search path lets the executable find the shared library. If you customize the wrapper to filter flags by invocation, keep passing `-L` and `-Wl,-rpath,...` through on `-###` linker probes so Blood's direct `ld.lld` probe either falls back to the wrapper or keeps those flags instead of bypassing the wrapper without them. To check the setup from the repository root:
 
 ```sh
-chmod +x wgpu-clang
-BLOOD_CC="$PWD/wgpu-clang" blood build ui.smoke.main -o smoke
+prefix="$HOME/.local/wgpu-native"
+mkdir -p "$prefix/bin"
+# Save the script above to "$prefix/bin/wgpu-clang", then:
+chmod +x "$prefix/bin/wgpu-clang"
+BLOOD_CC="$prefix/bin/wgpu-clang" blood build ui.smoke.main -o smoke
 ./smoke --headless-render out.png --frames 2
 ```
 
