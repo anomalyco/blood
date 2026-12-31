@@ -123,7 +123,7 @@ v.col("list", ui.Box { gap: 4.0 }) { mut v =>
 | `v.col(key, box)` | top to bottom |
 | `v.row(key, box)` | left to right |
 | `v.stack(key, box)` | on top of each other |
-| `v.scroll(key, box)` | in a scrolling column |
+| `v.scroll(key, box)` | in a scrolling column; pass `axis: .Row` (`ui.ScrollSpec`) for a left-to-right horizontal row (`w: .Hug`/`.Fixed` children overflow without shrinking or wrapping) |
 | `v.grid(key, box, cols)` | in columns of `ui.GridTrack.Fixed`, `.Fr` or `.Auto` |
 | `v.list(key, box, at)` | as the visible window of a long virtual list |
 | `v.row_ix(i, box)`, `v.col_ix(i, box)` | like `row` and `col`, keyed by a loop index |
@@ -280,7 +280,7 @@ test "clicking Add counts up" {
   are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
-- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
+- On Linux there is no screen reader support, no input method under Wayland, and no horizontal wheel or trackpad input (`dx` is dropped by the X11 and Wayland shells). Triangle edges are not antialiased.
 
 ## Further reading
 

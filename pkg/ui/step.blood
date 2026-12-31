@@ -170,6 +170,20 @@ priv enum FlingState {
     Cancelled { target: ui.authority.Target, time_ns: u64 }
 }
 
+/// Displacement (in logical points) buffered before locking a direct phased scroll gesture when
+/// both a horizontal and a vertical scrollable container sit under the pointer.
+priv const FLING_LOCK_SLOP_PT: f32 = 4.0
+
+/// Per-gesture axis lock for phased wheel and momentum scrolling.
+@derive(Copy, Eq)
+priv enum FlingAxis {
+    Idle
+    /// Direct gesture started over both scrollable axes and is still below `FLING_LOCK_SLOP_PT`;
+    /// holds the signed accumulated `(dx, dy)` to replay on the winning axis once locked.
+    Pending { dx: f32, dy: f32 }
+    Locked(ui.Axis)
+}
+
 /// One window: its slab, its `Ephemera`, its moving values, and the frame its inputs have
 /// asked for so far. `now_ns` is the next frame's present time; `shown_ns` the last painted one's.
 pub struct Scene<Msg> {
@@ -288,6 +302,9 @@ pub struct Scene<Msg> {
     priv frame_rate_hint: ui.FrameRate = .Auto
     /// Ownership state of the current or just-cancelled momentum scroll gesture.
     priv fling: FlingState = .Idle
+    /// Axis lock for the active phased wheel/momentum gesture (always `.Idle` while `fling` has no
+    /// live owner; `.Pending` only on direct gestures when both axes can scroll under the pointer).
+    priv fling_axis: FlingAxis = .Idle
     /// Host timestamp of the active `Input.Wheel` dispatch; valid only within that dispatch.
     priv wheel_time_ns: u64 = 0
     /// Retained `GlyphStop`s for unshaped editable single-line fields across frames.
@@ -512,13 +529,13 @@ pub fn Scene.rect_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.Rect> {
     .Some(w.slab.shown.presented[u])
 }
 
-/// Returns the target vertical scroll offset (in logical points) for `id`, or `0.0` if never scrolled.
+/// Returns the target scroll offset along `id`'s scroll axis (in logical points), or `0.0`.
 @budget(max_heap_allocs: 0)
 pub fn Scene.scroll_of<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> f32 {
     w.eph.scroll_of(id)
 }
 
-/// Stores a finite, resting vertical scroll offset driven by a native host scroll view for a
+/// Stores a finite, resting main-axis scroll offset driven by a native host scroll view for a
 /// `View.scroll` (`Kind.Scroll`) `id`, marking the scene for repaint when the shown or target
 /// offset changes. While `state` is `.Active`, finite overscroll outside `0..=most` is preserved
 /// across layout fits; `.Settled` restores clamping for `Kind.Scroll` nodes (immediately when no
@@ -5029,15 +5046,18 @@ priv fn same_lineage(
     ui.engine.in_subtree(members, a, b) || ui.engine.in_subtree(members, b, a)
 }
 
-/// Innermost live scrollable container (`most > 0.0`) under `(x, y)`.
-priv fn pick_fling_owner<Msg>(w: Scene<Msg>, x: f32, y: f32) -> Option<ui.authority.Target> {
+/// Innermost live scrollable container (`most > 0.0`) under `(x, y)`, optionally limited to `axis`.
+priv fn pick_fling_owner<Msg>(
+    w: Scene<Msg>, x: f32, y: f32, axis: Option<ui.Axis> = .None,
+) -> Option<ui.authority.Target> {
     let cursor = w.pointer_routes_len()
     loop {
         let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { return .None }
+        cursor = idx
+        if axis is .Some(want) && s.axis != want { continue }
         if s.most > 0.0 && live_scroll_target(w.authority, s.key) is .Some(target) {
             return .Some(target)
         }
-        cursor = idx
     }
 }
 
@@ -5116,7 +5136,10 @@ priv fn consume_fling_cancel_down<Msg>(
             false
         }
         .Direct => {
-            if ev is .Down | .Cancel { w.fling = .Idle }
+            if ev is .Down | .Cancel {
+                w.fling = .Idle
+                w.fling_axis = .Idle
+            }
             false
         }
         .Idle | .Active | .Pinned | .Tentative | .Unanchored | .Dropped => false
@@ -5146,6 +5169,7 @@ priv fn finish_fling_wheel<Msg>(
             }
         }
     }
+    if w.fling is .Idle | .Cancelled | .Dropped | .Unanchored { w.fling_axis = .Idle }
 }
 
 /// True when either wheel axis carries a finite, nonzero delta.
@@ -5160,6 +5184,7 @@ priv fn reset_non_momentum_fling<Msg>(mut w: Scene<Msg>, phase: ui.ScrollPhase) 
         .None | .MayBegin | .Began | .Changed | .Stationary | .Cancelled => w.fling = .Idle
         .Ended => if !(w.fling is .Direct) { w.fling = .Idle }
     }
+    if w.fling is .Idle { w.fling_axis = .Idle }
 }
 
 /// Updates `w.fling` when an `on_input` handler consumes a `Wheel` event before `on_wheel`.
@@ -5233,7 +5258,10 @@ priv fn momentum_allows_input<Msg>(
 }
 
 /// Clears any tracked fling when an input dispatch aborts.
-priv fn reset_fling<Msg>(mut w: Scene<Msg>) { w.fling = .Idle }
+priv fn reset_fling<Msg>(mut w: Scene<Msg>) {
+    w.fling = .Idle
+    w.fling_axis = .Idle
+}
 
 /// Advances `w.fling` for a momentum wheel event and returns `true` when the scroll chain may run.
 priv fn step_momentum<Msg>(
@@ -5282,6 +5310,81 @@ priv fn scale_page_wheel_dy(dy: f32, scroller_h: f32, window_h: f32) -> f32 {
     else { scaled }
 }
 
+/// Advances `w.fling_axis` on a nonzero delta of an unlocked phased gesture and returns the
+/// effective `(dx, dy)` to route. When `is_direct` and both axes are scrollable under `(x, y)`,
+/// buffers signed deltas up to `FLING_LOCK_SLOP_PT` before locking to the dominant axis and
+/// replaying the sum; single-axis scenes and momentum lock immediately. Re-anchors `w.fling` only
+/// when its prior owner is still live at `(x, y)` on the opposite axis.
+@budget(max_heap_allocs: 0)
+priv fn lock_fling_axis<Msg>(
+    mut w: Scene<Msg>, x: f32, y: f32, dx: f32, dy: f32, is_direct: bool,
+) -> (f32, f32) {
+    let fx = if std.f32.is_finite(dx) { dx } else { 0.0 }
+    let fy = if std.f32.is_finite(dy) { dy } else { 0.0 }
+    let (px, py) = if w.fling_axis is .Pending { dx: bx, dy: by } { (bx, by) } else { (0.0f32, 0.0f32) }
+    let sx = if std.f32.is_finite(px + fx) { px + fx } else { fx }
+    let sy = if std.f32.is_finite(py + fy) { py + fy } else { fy }
+    let row = pick_fling_owner(w, x, y, .Some(.Row))
+    let col = pick_fling_owner(w, x, y, .Some(.Col))
+    let (axis, next) = match (row, col) {
+        (.Some(rt), .Some(ct)) => {
+            let (ax, ay) = (sx.abs(), sy.abs())
+            let slop = FLING_LOCK_SLOP_PT
+            if is_direct && ax < slop && ay < slop && ax * ax + ay * ay < slop * slop {
+                w.fling_axis = .Pending { dx: sx, dy: sy }
+                return (0.0, 0.0)
+            }
+            if ax >= ay { (ui.Axis.Row, rt) } else { (ui.Axis.Col, ct) }
+        }
+        (.Some(rt), .None) => (ui.Axis.Row, rt)
+        (.None, .Some(ct)) => (ui.Axis.Col, ct)
+        (.None, .None) => return (fx, fy)
+    }
+    let prev: Option<ui.authority.Target> = match w.fling {
+        .Direct(t) | .Active(t) | .Pinned(t) | .Tentative(t) => .Some(t)
+        .Idle | .Unanchored | .Dropped | .Cancelled => .None
+    }
+    if prev is .Some(old) && old.owner.key != next.owner.key {
+        if w.scroll_range_for(old.owner.key) is .Some(old_range) && old_range.axis != axis {
+            if find_fling_row(w, x, y, old) is .None { return (fx, fy) }
+            w.fling = match w.fling {
+                .Direct => .Direct(next)
+                .Active => .Active(next)
+                .Pinned => .Pinned(next)
+                .Tentative => .Tentative(next)
+                .Idle | .Unanchored | .Dropped | .Cancelled => w.fling
+            }
+        }
+    }
+    w.fling_axis = .Locked(axis)
+    (sx, sy)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn stretch_release_on(mut e: ui.engine.Ephemera, id: ui.Id, axis: ui.Axis, t_ns: u64) {
+    if axis is .Row {
+        if e.stretch_x_active(id) { let _ = e.stretch_x_release(id, t_ns) }
+    } else if e.stretch_active(id) {
+        let _ = e.stretch_release(id, t_ns)
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn stretch_pull_leftover(
+    mut e: ui.engine.Ephemera,
+    target: Option<ui.engine.ScrollRange>,
+    rem: f32,
+    t_ns: u64,
+) -> bool {
+    if !(rem.abs() * e.pixel_scale > ui.engine.STRETCH_MIN_PULL_PX) { return false }
+    let .Some(st) = target else { return false }
+    let id = ui.Id { bits: st.key }
+    if st.axis is .Row { e.stretch_x_pull(id, rem, st.viewport, t_ns) }
+    else { e.stretch_pull(id, rem, st.viewport, t_ns) }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn on_wheel<Msg>(
     mut w: Scene<Msg>,
@@ -5302,20 +5405,24 @@ priv fn on_wheel<Msg>(
     let is_direct = precise && (phase is .Began | .Changed | .Stationary) && (momentum_phase is .None)
     let is_fling = !(momentum_phase is .None)
     let allow_stretch = w.motion.pref is .Full
+    let has_dx = std.f32.is_finite(dx) && dx != 0.0
     let has_dy = std.f32.is_finite(dy) && dy != 0.0
+    let began = is_direct && phase is .Began
     let wheel_ns = if w.wheel_time_ns != 0u64 { w.wheel_time_ns } else { w.now_ns }
     let wheel_now_s = wheel_ns.to_f64() / 1_000_000_000.0
-    let is_notched = if has_dy {
+    let is_notched = if has_dx || has_dy {
         w.eph.wheel_kind.step(wheel_now_s, notch && !precise && !is_fling)
     } else {
         false
     }
     let use_ease = is_notched && allow_stretch
     let can_scroll = if is_fling {
+        if momentum_phase is .Began && !(w.fling is .Direct) { w.fling_axis = .Idle }
         step_momentum(mut w, x, y, momentum_phase)
     } else {
         if is_direct {
             if phase is .Began || !(w.fling is .Direct) {
+                w.fling_axis = .Idle
                 w.fling = match pick_fling_owner(w, x, y) {
                     .Some(target) => .Direct(target)
                     .None => .Idle
@@ -5326,49 +5433,72 @@ priv fn on_wheel<Msg>(
         }
         true
     }
+    let (eff_dx, eff_dy) = if (is_direct || is_fling)
+        && can_scroll
+        && !(w.fling_axis is .Locked)
+        && (has_dx || has_dy)
+    {
+        lock_fling_axis(mut w, x, y, dx, dy, is_direct)
+    } else {
+        (if has_dx { dx } else { 0.0 }, if has_dy { dy } else { 0.0 })
+    }
+    let lock: FlingAxis = if is_direct || is_fling { w.fling_axis } else { .Idle }
+    let run_x = !(lock is .Locked(.Col)) && (eff_dx != 0.0 || began)
+    let run_y = !(lock is .Locked(.Row)) && (eff_dy != 0.0 || began)
     let moved = false
-    if (has_dy || (is_direct && phase is .Began)) && can_scroll {
-        let rem = if has_dy { dy } else { 0.0 }
+    if (run_x || run_y) && can_scroll {
+        let rem_x = if run_x { eff_dx } else { 0.0 }
+        let rem_y = if run_y { eff_dy } else { 0.0 }
+        let done_x = !run_x
+        let done_y = !run_y
         let cursor = w.pointer_routes_len()
-        let stretch_target: Option<ui.engine.ScrollRange> = .None
+        let stretch_x_target: Option<ui.engine.ScrollRange> = .None
+        let stretch_y_target: Option<ui.engine.ScrollRange> = .None
         loop {
             let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
-            if is_fling && !fling_allows(w, s.key, .Ancestors) {
-                cursor = idx
-                continue
-            }
+            cursor = idx
+            let horiz = s.axis is .Row
+            if (if horiz { done_x } else { done_y }) { continue }
+            if is_fling && !fling_allows(w, s.key, .Ancestors) { continue }
             let id = ui.Id { bits: s.key }
+            let rem = if horiz { rem_x } else { rem_y }
+            let stop_axis = false
             if !use_ease && (is_direct || is_fling || precise) {
                 if w.eph.cancel_wheel_ease(id, w.now_ns) { moved = true }
             }
-            let can_stretch = s.overscroll is ui.Overscroll.Stretch && s.height > 0.0
-            if can_stretch && allow_stretch && is_direct && phase is .Began {
-                if w.eph.stretch_catch(id, s.height, w.now_ns) { moved = true }
+            let can_stretch = s.overscroll is ui.Overscroll.Stretch && s.viewport > 0.0
+            if can_stretch && allow_stretch && began {
+                let caught = if horiz { w.eph.stretch_x_catch(id, s.viewport, w.now_ns) }
+                    else { w.eph.stretch_catch(id, s.viewport, w.now_ns) }
+                if caught { moved = true }
             }
             if can_stretch && rem != 0.0 {
-                let (used_relax, relaxed) = w.eph.stretch_relax(id, rem, s.height, is_fling, w.now_ns, is_direct)
+                let (used_relax, relaxed) = if horiz {
+                    w.eph.stretch_x_relax(id, rem, s.viewport, is_fling, w.now_ns, is_direct)
+                } else {
+                    w.eph.stretch_relax(id, rem, s.viewport, is_fling, w.now_ns, is_direct)
+                }
                 if relaxed { moved = true }
                 rem = rem - used_relax
             }
             if rem != 0.0 && s.most > 0.0 {
-                let step_dy = if page { scale_page_wheel_dy(rem, s.height, w.slab.v.vh) } else { rem }
+                let win_span = if horiz { w.slab.v.vw } else { w.slab.v.vh }
+                let step_d = if page { scale_page_wheel_dy(rem, s.viewport, win_span) } else { rem }
                 if use_ease {
                     let before_target = w.eph.scroll_of(id)
-                    let has_room = (step_dy > 0.0 && before_target < s.most)
-                        || (step_dy < 0.0 && before_target > 0.0)
+                    let has_room = (step_d > 0.0 && before_target < s.most)
+                        || (step_d < 0.0 && before_target > 0.0)
                     if has_room {
-                        if w.eph.scroll_wheel_notch(id, step_dy, s.most, w.now_ns) {
+                        if w.eph.scroll_wheel_notch(id, step_d, s.most, w.now_ns) {
                             moved = true
-                            if can_stretch && w.eph.stretch_active(id) {
-                                let _ = w.eph.stretch_release(id, w.now_ns)
-                            }
+                            if can_stretch { stretch_release_on(mut w.eph, id, s.axis, w.now_ns) }
                         }
                         rem = 0.0
-                        break ()
+                        stop_axis = true
                     }
                 } else {
                     let before = w.eph.scroll_at(id, w.now_ns).x
-                    if w.eph.scroll_by(id, step_dy, s.most, w.now_ns) {
+                    if w.eph.scroll_by(id, step_d, s.most, w.now_ns) {
                         moved = true
                         if (is_direct || is_fling)
                             && live_scroll_target(w.authority, s.key) is .Some(t) {
@@ -5376,37 +5506,46 @@ priv fn on_wheel<Msg>(
                         }
                         let after = w.eph.scroll_at(id, w.now_ns).x
                         let used = after - before
-                        if can_stretch && w.eph.stretch_active(id) {
-                            // Content moved while an edge was stretched (e.g. new rows arrived); release it.
-                            let _ = w.eph.stretch_release(id, w.now_ns)
+                        if can_stretch {
+                            // Content moved while an edge was stretched (e.g. new items arrived); release it.
+                            stretch_release_on(mut w.eph, id, s.axis, w.now_ns)
                         }
                         if !(s.overscroll is ui.Overscroll.Stretch) {
                             rem = 0.0
-                            break ()
+                            stop_axis = true
+                        } else {
+                            let left = step_d - used
+                            let clamped = (step_d > 0.0 && before + step_d > s.most && after >= s.most
+                                && left > 0.0)
+                                || (step_d < 0.0 && before + step_d < 0.0 && after <= 0.0 && left < 0.0)
+                            rem = if clamped { left } else { 0.0 }
                         }
-                        let left = step_dy - used
-                        let clamped = (step_dy > 0.0 && before + step_dy > s.most && after >= s.most
-                            && left > 0.0)
-                            || (step_dy < 0.0 && before + step_dy < 0.0 && after <= 0.0 && left < 0.0)
-                        rem = if clamped { left } else { 0.0 }
-                    } else if (step_dy > 0.0 && before < s.most) || (step_dy < 0.0 && before > 0.0) {
-                        // Interior f32 rounding no-op; only bubble when at the edge in step_dy's direction.
+                    } else if (step_d > 0.0 && before < s.most) || (step_d < 0.0 && before > 0.0) {
+                        // Interior f32 rounding no-op; only bubble when at the edge in step_d's direction.
                         rem = 0.0
                     }
                 }
             }
-            if can_stretch && s.most > 0.0 && stretch_target is .None {
-                stretch_target = .Some(s)
-            }
-            if rem == 0.0 && !(is_direct && phase is .Began) { break () }
-            cursor = idx
-        }
-        if is_direct && allow_stretch && rem.abs() * w.eph.pixel_scale > ui.engine.STRETCH_MIN_PULL_PX {
-            if stretch_target is .Some(st) {
-                if w.eph.stretch_pull(ui.Id { bits: st.key }, rem, st.height, w.now_ns) {
-                    moved = true
+            if !stop_axis && can_stretch && s.most > 0.0 {
+                if horiz {
+                    if stretch_x_target is .None { stretch_x_target = .Some(s) }
+                } else if stretch_y_target is .None {
+                    stretch_y_target = .Some(s)
                 }
             }
+            let axis_done = stop_axis || (rem == 0.0 && !began)
+            if horiz {
+                rem_x = rem
+                done_x = axis_done
+            } else {
+                rem_y = rem
+                done_y = axis_done
+            }
+            if done_x && done_y { break () }
+        }
+        if is_direct && allow_stretch {
+            if stretch_pull_leftover(mut w.eph, stretch_x_target, rem_x, w.now_ns) { moved = true }
+            if stretch_pull_leftover(mut w.eph, stretch_y_target, rem_y, w.now_ns) { moved = true }
         }
     }
     if is_fling && can_scroll && has_wheel_delta(dx, dy) && !moved {
@@ -5425,8 +5564,13 @@ fn on_pan<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameKin
     w.hover_only_paint = false
     w.eph.pointer_x = x
     w.eph.pointer_y = y
-    let .Some(s) = w.scroll_range(x, y) else { return .Idle }
-    let moved = w.eph.pan(ui.Id { bits: s.key }, dy, s.most, s.height, w.now_ns, w.motion.spring(.Scroll))
+    let cursor = w.pointer_routes_len()
+    let moved = loop {
+        let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { return .Idle }
+        cursor = idx
+        if s.axis is .Row { continue }
+        break w.eph.pan(ui.Id { bits: s.key }, dy, s.most, s.viewport, w.now_ns, w.motion.spring(.Scroll))
+    }
     if moved { w.scroll_moved = true }
     paint_if(moved)
 }
