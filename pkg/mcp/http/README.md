@@ -158,7 +158,7 @@ layer in `provide { ... }`:
     at millisecond granularity (`0` disables a phase). Per-chunk idle resets are enforced by the
     underlying `http.Client` layer's `idle_ms` plus `Client`'s loop check on each returned chunk;
     `http.Client.read_body` does not accept a separate per-call deadline argument.
-  - `http.ClientFetch` is single-hop (no automatic redirects) and dials IPv4 only; neither
+  - `http.ClientFetch` is single-hop (no automatic redirects); neither
     `http://localhost` nor `http://[::1]` is enabled by `client_fetch_config()`.
   - `mcp.http.Client` does not open a background legacy `GET` SSE listen stream for unsolicited
     server-initiated notifications; `POST` SSE responses are handled directly.
