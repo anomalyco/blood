@@ -159,33 +159,56 @@ priv fn select_pkg_head(
 }
 
 /// Select a scoped `HeadId.TargetBuild` for a non-`--emit-ir`, non-`--state-type` `Command.Build`
-/// in a multi-member workspace, reading only workspace and package manifests (no `.blood` source
-/// reads). Matches: (1) library targets by `"."`, exact `Package.name`, or member directory;
+/// in a multi-member workspace from an already-discovered unfiltered `PkgProgram` (no member
+/// manifest or `.blood` source reads). Matches: (1) library targets by `"."`, exact `Package.name`,
+/// or member directory;
 /// (2) existing `.blood` file paths via [[pkg_resolve_check_roots]]; and (3) non-library entry
 /// symbols equal to a unique local member's ownership-resolved `entry:` (via
-/// [[pkg_local_member_entries]]). Callers confirm the candidate against the unfiltered discovered
-/// `PkgProgram` with [[confirm_build_head]] before narrowing; everything else stays on
-/// `HeadId.Default`. As with [[select_pkg_head]], unlisted local siblings are not staged.
+/// [[pkg_program_member_entries]] over the already-discovered unfiltered `PkgProgram`, reading at
+/// most the single unlisted root `package.blood` on a warm discovery hit for an entry symbol).
+/// Callers confirm the candidate against `program` with [[confirm_build_head]] before narrowing;
+/// everything else stays on `HeadId.Default`. As with [[select_pkg_head]], unlisted local siblings
+/// are not staged.
 priv fn select_build_head(
     mut disk: blood.drive_core.Disk,
     root: str,
+    program: blood.drive_core.PkgProgram,
     cmd: Command,
 ) -> SelectedPkgHead needs { std.os.Libc, std.sys.Fs } {
     let fallback = SelectedPkgHead { head: .Default, roots: [] }
     let .Build { entry, kind, emit_ir: false, state_type: .None, .. } = cmd else { return fallback }
-    if entry == "" { return fallback }
-    let .Ok(entries) = try blood.drive_core.pkg_local_member_entries(mut disk, root) else {
-        return fallback
+    if entry == "" || program.member_dirs.len() < 2 { return fallback }
+    let is_lib = blood.drive_core.link_is_library(kind)
+    let is_file = !is_lib && blood.host.has_blood_source_ext(entry)
+        && qv2_existing_blood_files(disk, root, [entry.clone()]).contains(entry)
+    // Warm discovery hits leave `program.root` as `.None`; only an entry-symbol lookup without a
+    // listed root member needs the unlisted root manifest's `entry:` to catch unclaimed delegation.
+    let has_listed_root = for d in program.member_dirs {
+        let folded = qv2_path_key(d)
+        if folded == "" || folded == "." { break true }
+    } else { false }
+    let unlisted_root_entry: str = if !is_lib && !is_file && program.root is .None
+        && !has_listed_root
+    {
+        let root_mf = cli_manifest_display_path(root, "package.blood")
+        let parsed: Option<str> = match try blood.drive_core.pkg_read_package(mut disk, root_mf) {
+            .Ok(m) => .Some(m.entry.trim())
+            .Err(.Missing { .. }) => .None
+            .Err(.Unreadable { .. } | .Malformed { .. }) => return fallback
+        }
+        parsed ?? ""
+    } else {
+        ""
     }
+    let .Some(entries) = blood.drive_core.pkg_program_member_entries(program, unlisted_root_entry)
+        else { return fallback }
     let picked: Option<blood.drive_core.PkgMemberKey> =
-        if blood.drive_core.link_is_library(kind) {
+        if is_lib {
             let dir_key = qv2_path_key_in(std.path.host_flavor(), entry)
             blood.drive_core.pkg_resolve_build_root(
                 entries.view_of(), .Library { raw: entry.clone(), dir_key },
             )
-        } else if blood.host.has_blood_source_ext(entry)
-            && qv2_existing_blood_files(disk, root, [entry.clone()]).contains(entry)
-        {
+        } else if is_file {
             let keys: Vec<blood.drive_core.PkgMemberKey> = [e.key.clone() for e in entries]
             match blood.drive_core.pkg_resolve_check_roots(keys.view_of(), [entry.clone()]) {
                 .Some(roots) if roots.len() == 1 => .Some(roots[0].clone())
@@ -199,10 +222,28 @@ priv fn select_build_head(
     SelectedPkgHead { head: .TargetBuild(digest), roots: [member] }
 }
 
-/// Confirm a manifest-only `TargetBuild` candidate against the unfiltered discovered `PkgProgram`
-/// before narrowing, reusing [[qv2_target_package]] for library targets and `pkg_table`'s resolved
-/// `PkgMeta.entry` rows for entry symbols. Returns `false` whenever a fetched external package, a
-/// mounted sysroot package, or a conflicting entry owner would pick a different winner on a
+/// Select a `TargetBuild` candidate via [[select_build_head]] and validate any existing
+/// per-head cache directory on a system disk before probing its seal.
+priv fn select_checked_build_head(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    program: blood.drive_core.PkgProgram,
+    cmd: Command,
+    db: str,
+    target_digest: Option<str>,
+) -> SelectedPkgHead needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
+    let cand = select_build_head(mut disk, root, program, cmd)
+    if disk.is_system() && !(cand.head is .Default) {
+        check_build_head_cache_dir(db, target_digest, cand.head, .Existing)?
+    }
+    cand
+}
+
+/// Confirm a `TargetBuild` candidate against the unfiltered discovered `PkgProgram` before
+/// narrowing, reusing [[qv2_target_package]] for library targets, `pkg_id_of_path` for `.blood`
+/// file targets, and [[pkg_program_member_entries]] (plus external-package checks) for entry
+/// symbols. Returns `false` whenever a fetched external package, a mounted sysroot package, a
+/// different file owner, or a conflicting entry owner would pick a different winner on a
 /// full-workspace build so the caller falls back to `HeadId.Default`.
 priv fn confirm_build_head(
     program: blood.drive_core.PkgProgram,
@@ -225,34 +266,25 @@ priv fn confirm_build_head(
     }
     if blood.host.has_blood_source_ext(entry) {
         for f in program.files {
-            if f.path == entry { return true }
-        }
-    }
-    let matched_want = false
-    let local_i: u64 = 0
-    for pkg in program.pkgs {
-        let is_root_local = false
-        if !pkg.is_external {
-            if local_i >= program.member_dirs.len() { return false }
-            let folded = qv2_path_key(program.member_dirs[local_i])
-            is_root_local = folded == "" || folded == "."
-            local_i += 1
-        }
-        if pkg.entry.trim() != entry { continue }
-        let name = program.names.get_cloned(pkg.id) ?? pkg.name.clone()
-        if !pkg.is_external && name == want.name {
-            matched_want = true
-        } else if is_root_local && want.root_rel != "."
-            && (entry == want.name || blood.pkg_name_under(entry, want.name))
-        {
-            // A listed root that delegated `entry` to `want` keeps its literal `PkgMeta.entry` in
-            // `pkg_resolved_entries`; skip only that delegating root row.
-            continue
-        } else {
+            if f.path != entry { continue }
+            let pid = blood.ingest.pkg_id_of_path(program.pkgs, entry)
+            for pkg in program.pkgs {
+                if pkg.id == pid {
+                    let name = program.names.get_cloned(pkg.id) ?? pkg.name.clone()
+                    return !pkg.is_external && name == want.name
+                }
+            }
             return false
         }
     }
-    matched_want && local_i == program.member_dirs.len()
+    for pkg in program.pkgs {
+        if pkg.is_external && pkg.entry.trim() == entry { return false }
+    }
+    let .Some(entries) = blood.drive_core.pkg_program_member_entries(program, "") else {
+        return false
+    }
+    blood.drive_core.pkg_resolve_build_root(entries.view_of(), .Entry(entry.clone()))
+        == .Some(want.clone())
 }
 
 /// Resolve normalized path targets (trailing `/` for directories, clean relative `.blood` paths)
