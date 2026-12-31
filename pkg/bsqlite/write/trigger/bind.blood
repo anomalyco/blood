@@ -33,13 +33,14 @@ priv fn fires_for(rule: TriggerRule, target: ObjectRef, verb: RowVerb, mentioned
 
 /// Describe colliding FROM sources once, before rewriting trigger names.
 /// prepare_sources lowers USING, so keep the executable query intact.
-priv fn raise_source_cols(mut p: Pager, schema: Schema, q: Query, verb: RowVerb) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
+priv fn raise_source_cols(mut p: Pager, schema: Schema, q: Query, verb: RowVerb,
+    trust_check: TrustCheck = .Enforce) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
     for src in q.sources {
         let shadows_new = verb != .Delete && qualifier_matches(src, "new")
         let shadows_old = verb != .Insert && qualifier_matches(src, "old")
         if !shadows_new && !shadows_old { continue }
         let env = Scope { tables: [], retained: 0, statements: 0, params: [], pass: .Describe([]),
-            describe_only: true, hash_key: schema.hash_key }
+            describe_only: true, trust_check, hash_key: schema.hash_key }
         let probe = q.clone()
         let cols: Vec<ColSpec> = []
         let ids: Vec<u64> = []
@@ -349,7 +350,8 @@ priv fn trigger_sub_scan_query(
 
 /// Return `(side, used_cols)` where `side` is `0` for neither `NEW.` nor `OLD.`,
 /// `1` for `NEW.` only, `2` for `OLD.` only. Fails `Unsupported` if a single subquery uses both.
-priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, verb: RowVerb) -> (u8, Vec<bool>) needs { std.sys.Fs } fails { Error } {
+priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, verb: RowVerb,
+    trust_check: TrustCheck = .Enforce) -> (u8, Vec<bool>) needs { std.sys.Fs } fails { Error } {
     let want_new = false
     let want_old = false
     let new_cols: Vec<bool> = Vec.filled(owner.cols.len(), false)
@@ -359,7 +361,7 @@ priv fn trigger_sub_outer_side(mut p: Pager, s: Schema, owner: Table, sql: str, 
         tables: [], retained: 0, statements: 0, params: [],
         pass: .Describe([]), no_values_merge: false,
         outer: .None, hash_key: s.hash_key,
-        describe_only: true, no_cte_cache: true,
+        describe_only: true, no_cte_cache: true, trust_check,
     }
     let statements: u64 = 0
     let root_sh: Option<ArmShadow> = .None
@@ -410,24 +412,101 @@ priv fn trigger_outer_scope(owner: Table, side: u8, row: Option<WriteRow>, used_
     })
 }
 
-priv fn trigger_validate_one(mut p: Pager, cat: Catalog, owner: Table, side: u8, sub: Subquery) -> bool needs { std.sys.Fs } fails { Error } {
+/// Optional sink for bound name spans collected while binding a stored trigger.
+/// Active only on an ephemeral `TriggerCache` in `trigger_uses`; `bind_trigger`
+/// leaves `collect` false so runtime caches always bind with `TrustCheck.Enforce`.
+priv struct TriggerTrack {
+    priv collect: bool = false,
+    priv owner_id: Option<TableId> = .None,
+    priv refs: Vec<BoundUse> = [],
+}
+
+priv fn track_trust(track: TriggerTrack) -> TrustCheck {
+    if track.collect { .Inspect } else { .Enforce }
+}
+
+priv fn track_append(mut track: TriggerTrack, move more: Vec<BoundUse>) fails { Error } {
+    let cap = MAX_RETAINED / 64
+    if more.len() > cap || track.refs.len() > cap - more.len() { fail Error.ResourceLimit }
+    track.refs.append_move(move more)
+}
+
+/// Records `NEW`/`OLD` register spans (leaving implicit `rowid` aliases alone).
+priv fn track_trigger_registers(
+    definition: str, owner: Table, q: Query, mut track: TriggerTrack,
+) fails { Error } {
+    if !track.collect { return }
+    let .Some(table) = track.owner_id else { return }
+    for site in q.sites {
+        if site.role is .Field(e) && q.exprs[e.raw].kind is .Extension {
+            let tok = lex_at(definition, site.span.off.to_u64())
+            push_col_use(owner, table, span_text(definition, tok), site.span, mut track.refs)?
+        }
+    }
+}
+
+priv fn track_write_sites(
+    q: Query, schema: Schema, t: Table, mut track: TriggerTrack,
+) fails { Error } {
+    resolve_sites(q, schema, writable_ref(t), mut track.refs)?
+    if track.refs.len() > MAX_RETAINED / 64 { fail Error.ResourceLimit }
+}
+
+priv fn describe_trigger_read(mut p: Pager, schema: Schema, mut q: Query,
+    mut fragments: Vec<ReadFragment>, mut track: TriggerTrack,
+) -> Vec<ColSpec> needs { std.sys.Fs } fails { Error } {
+    if !track.collect {
+        return describe_bound_read(mut p, schema, mut q, [], false, mut fragments)?
+    }
+    let env = Scope { tables: [], retained: 0, statements: 0, params: [],
+        pass: .Describe([]), tracking: true, trust_check: .Inspect, hash_key: schema.hash_key }
+    let rel = relation()
+    let sink = Output.memory()
+    let run = Run { destination: .Typed }
+    let _ = run_query(mut p, mut q, schema, mut env, run, mut rel, mut sink)?
+    track_append(mut track, take_resolved(mut env))?
+    move rel.cols
+}
+
+priv fn trigger_validate_one(mut p: Pager, cat: Catalog, owner: Table, side: u8, sub: Subquery,
+    mut track: TriggerTrack) -> bool needs { std.sys.Fs } fails { Error } {
+    if track.collect && sub.base is .None { fail Error.Unsupported }
     let outer = trigger_outer_scope(owner, side, .None, [])?
-    let child = parse_deferred_child(sub)?
+    if track.collect && track.owner_id is .Some(tid) {
+        outer = match move outer {
+            .Some(o) => {
+                o.track_table = .Some(tid.raw)
+                o.track_aliased = true
+                for ci in 0..owner.cols.len() { o.track_cols.push(ci.to_u32()) }
+                .Some(move o)
+            }
+            .None => .None,
+        }
+    }
+    let child = if track.collect {
+        let slots = SlotSource { uses: sub.uses.view_of(), base: sub.base }
+        read_syntax(sub.sql, [], .Some(slots), .Track)?
+    } else {
+        parse_deferred_child(sub)?
+    }
     child.outer = outer.clone()
     let env = Scope {
         tables: [], retained: 0, statements: 0, params: [],
         pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
-        outer, hash_key: cat.schema.hash_key,
+        outer, tracking: track.collect, trust_check: track_trust(track),
+        hash_key: cat.schema.hash_key,
     }
     let rel = relation()
     let sink = Output.memory()
     let _ = run_query(mut p, mut child, cat.schema, mut env, Run { destination: .Typed }, mut rel, mut sink)?
     if !(sub.kind is .Exists) && rel.cols.len() != 1 { fail Error.Unsupported }
+    if track.collect { track_append(mut track, take_resolved(mut env))? }
     env.saw_untrusted || query_has_untrusted(child)
 }
 
 priv fn trigger_sub_matches_outers(mut p: Pager, cat: Catalog, owner: Table, side: u8,
-    outers: [OuterScope], sub: Subquery) -> bool needs { std.sys.Fs } fails { Error } {
+    outers: [OuterScope], sub: Subquery, trust_check: TrustCheck = .Enforce,
+) -> bool needs { std.sys.Fs } fails { Error } {
     if outers.len() == 0 { return false }
     let child = parse_deferred_child(sub)?
     let first = outers[0].clone()
@@ -439,7 +518,8 @@ priv fn trigger_sub_matches_outers(mut p: Pager, cat: Catalog, owner: Table, sid
     let env = Scope {
         tables: [], retained: 0, statements: 0, params: [],
         pass: .Describe(sub.uses.view_of()), no_values_merge: sub.after_with,
-        outer: .Some(move first), outer_extra: move extra, hash_key: cat.schema.hash_key,
+        outer: .Some(move first), outer_extra: move extra, trust_check,
+        hash_key: cat.schema.hash_key,
     }
     let rel = relation()
     let sink = Output.memory()
@@ -453,12 +533,14 @@ priv fn trigger_sub_matches_outers(mut p: Pager, cat: Catalog, owner: Table, sid
     }
 }
 
-priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, subs: [Subquery]) -> bool needs { std.sys.Fs } fails { Error } {
+priv fn trigger_validate_subqueries(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb,
+    subs: [Subquery], mut track: TriggerTrack) -> bool needs { std.sys.Fs } fails { Error } {
+    let trust = track_trust(track)
     let untrusted = false
     for sub in subs {
         if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
-        let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
-        if trigger_validate_one(mut p, cat, owner, side, sub)? { untrusted = true }
+        let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb, trust)?
+        if trigger_validate_one(mut p, cat, owner, side, sub, mut track)? { untrusted = true }
     }
     untrusted
 }
@@ -492,12 +574,13 @@ priv fn trigger_sub_uses_outer_truth(schema: Schema, q: Query, outers: [OuterSco
 
 /// Describes `INSERT ... SELECT` `FROM` sources without mutating `TriggerCache.views`,
 /// preserving `USING` visibility and non-table sources (views, TVFs, `sqlite_schema`, FTS5).
-priv fn trigger_source_outers(mut p: Pager, schema: Schema, q: Query) -> Vec<OuterScope>
+priv fn trigger_source_outers(mut p: Pager, schema: Schema, q: Query,
+    trust_check: TrustCheck = .Enforce) -> Vec<OuterScope>
     needs { std.sys.Fs } fails { Error } {
     if q.sources.len() == 0 { return [] }
     let env = Scope {
         tables: [], retained: 0, statements: 0, params: [], pass: .Describe([]),
-        describe_only: true, hash_key: schema.hash_key,
+        describe_only: true, trust_check, hash_key: schema.hash_key,
     }
     let probe = q.clone()
     let cols: Vec<ColSpec> = []
@@ -515,19 +598,20 @@ priv fn trigger_source_outers(mut p: Pager, schema: Schema, q: Query) -> Vec<Out
 }
 
 priv fn trigger_validate_scoped_subqueries(mut p: Pager, cat: Catalog, owner: Table,
-    verb: RowVerb, move initial: Option<Vec<OuterScope>>, q: Query) -> bool
-    needs { std.sys.Fs } fails { Error } {
+    verb: RowVerb, move initial: Option<Vec<OuterScope>>, q: Query,
+    mut track: TriggerTrack) -> bool needs { std.sys.Fs } fails { Error } {
+    let trust = track_trust(track)
     let loaded = move initial
     let untrusted = false
     for sub in q.subqueries {
         if sub.row_count >= 2 || sub.row_pair != 0 { fail Error.Unsupported }
-        let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb)?
-        match (try trigger_validate_one(mut p, cat, owner, side, sub)) {
+        let (side, _) = trigger_sub_outer_side(mut p, cat.schema, owner, sub.sql, verb, trust)?
+        match (try trigger_validate_one(mut p, cat, owner, side, sub, mut track)) {
             .Ok(saw) => {
                 if sql_contains_ident_ci(sub.sql, "true") ||
                     sql_contains_ident_ci(sub.sql, "false") {
                     if loaded is .None {
-                        loaded = .Some(trigger_source_outers(mut p, cat.schema, q)?)
+                        loaded = .Some(trigger_source_outers(mut p, cat.schema, q, trust)?)
                     }
                     let .Some(outers) = loaded else { fail Error.Corrupt }
                     if trigger_sub_uses_outer_truth(cat.schema, q, outers.view_of(), sub)? {
@@ -539,10 +623,11 @@ priv fn trigger_validate_scoped_subqueries(mut p: Pager, cat: Catalog, owner: Ta
             // Report target- or source-correlated subqueries as Unsupported rather than NotFound.
             .Err(Error.NotFound) => {
                 if loaded is .None {
-                    loaded = .Some(trigger_source_outers(mut p, cat.schema, q)?)
+                    loaded = .Some(trigger_source_outers(mut p, cat.schema, q, trust)?)
                 }
                 let .Some(outers) = loaded else { fail Error.Corrupt }
-                if trigger_sub_matches_outers(mut p, cat, owner, side, outers.view_of(), sub)? {
+                if trigger_sub_matches_outers(
+                    mut p, cat, owner, side, outers.view_of(), sub, trust)? {
                     fail Error.Unsupported
                 }
                 fail Error.NotFound
@@ -555,25 +640,33 @@ priv fn trigger_validate_scoped_subqueries(mut p: Pager, cat: Catalog, owner: Ta
 
 /// Preserve the unbound template when a firing must supply subquery
 /// results before binding comparisons and membership sets.
-priv fn bind_trigger_terms(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, mut q: Query) needs { std.sys.Fs } fails { Error } {
+priv fn bind_trigger_terms(mut p: Pager, cat: Catalog, owner: Table, verb: RowVerb, mut q: Query,
+    mut track: TriggerTrack) needs { std.sys.Fs } fails { Error } {
     let tab = TableRef { cols: [], root: 0, rowid_alias: .None }
     if q.subqueries.len() == 0 { bind_query(mut q, tab)?; return }
-    if trigger_validate_subqueries(mut p, cat, owner, verb, q.subqueries.view_of())? { q.has_untrusted = true }
+    if trigger_validate_subqueries(mut p, cat, owner, verb, q.subqueries.view_of(), mut track)? {
+        q.has_untrusted = true
+    }
     let chk = q.clone()
     bind_query(mut chk, tab)?
 }
 
-priv fn bind_trigger_guard(mut p: Pager, cat: Catalog, rule: TriggerRule, owner: Table) -> Option<BoundTerms> needs { std.sys.Fs } fails { Error } {
+priv fn bind_trigger_guard(mut p: Pager, cat: Catalog, rule: TriggerRule, owner: Table,
+    mut track: TriggerTrack, base: Option<u64> = .None,
+) -> Option<BoundTerms> needs { std.sys.Fs } fails { Error } {
     if rule.guard.len == 0 { return .None }
+    if track.collect && base is .None { fail Error.Corrupt }
+    let syntax: SyntaxUse = if track.collect { .Track } else { .Direct }
     let p_when = Parser { b: rule.guard, toks: tokenize(rule.guard)?, params: [], pos: 0,
-        slots: .Some(SlotSource { uses: [], base: .None }) }
+        syntax, slots: .Some(SlotSource { uses: [], base }) }
     let q = empty_query()
     let root = parse_expr(mut p_when, mut q, 0)?
     end_statement(p_when)?
     if q.agg_args.len() != 0 || has_win_syntax(q) { fail Error.Unsupported }
     let reads = trigger_registers(mut q, owner, rule.verb, .None, [])?
+    track_trigger_registers(rule.definition, owner, q, mut track)?
     q.filter = .Some(root)
-    bind_trigger_terms(mut p, cat, owner, rule.verb, mut q)?
+    bind_trigger_terms(mut p, cat, owner, rule.verb, mut q, mut track)?
     .Some(BoundTerms { arena: q, roots: [root], reads, affinities: [], rowid_alias: owner.rowid_alias })
 }
 
@@ -600,15 +693,22 @@ priv fn trigger_fields(table: Table, fields: [str], verb: TriggerVerb, visible_c
 }
 
 priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut cache: TriggerCache,
-                        sql: str) -> TriggerStep needs { std.sys.Fs } fails { Error } {
-    let syntax = trigger_syntax(sql, .Direct)?
+    sql: str, mut track: TriggerTrack, base: Option<u64> = .None,
+) -> TriggerStep needs { std.sys.Fs } fails { Error } {
+    if track.collect && base is .None { fail Error.Corrupt }
+    let trust = track_trust(track)
+    let use_mode: SyntaxUse = if track.collect { .Track } else { .Direct }
+    let syntax = trigger_syntax(sql, use_mode, base)?
     let verb = syntax.verb
-    if syntax.table.len != 0 { ensure_view(mut p, cat, syntax.table, mut cache)? }
+    if syntax.table.len() != 0 { ensure_view(mut p, cat, syntax.table, mut cache, trust)? }
     let owner = target_meta(cat, cache.views.view_of(), event_target(cat, rule.target)?)?
     let local: Option<str> = if verb == .Update || verb == .Delete { .Some(syntax.table.clone()) } else { .None }
     let q = move syntax.arena
-    let raise_cols = if verb == .Raise { raise_source_cols(mut p, cat.schema, q, rule.verb)? } else { [] }
+    let raise_cols = if verb == .Raise {
+        raise_source_cols(mut p, cat.schema, q, rule.verb, trust)?
+    } else { [] }
     let reads = trigger_registers(mut q, owner, rule.verb, local, raise_cols.view_of())?
+    track_trigger_registers(rule.definition, owner, q, mut track)?
     let targets: Vec<Target> = []
     let target: Option<ChangeTarget> = .None
     let fragments: Vec<ReadFragment> = []
@@ -619,45 +719,56 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
         let t = target_meta(cat, cache.views.view_of(), dest)?
         let vis = if dest is .Virtual(vid) { cat.schema.fts[fts_slot(cat, vid)?].cols.len() } else { t.cols.len() }
         targets = trigger_fields(t, syntax.fields.view_of(), verb, vis)?
+        if track.collect && dest is .Table(table) {
+            for i in 0..syntax.fields.len() {
+                push_col_use(t, table, syntax.fields[i], syntax.field_spans[i], mut track.refs)?
+            }
+        }
         target = .Some(dest)
         if verb != .Insert {
             if q.subqueries.len() != 0 {
                 let initial: Option<Vec<OuterScope>> = .Some([validation_outer(t, .None)])
                 if trigger_validate_scoped_subqueries(mut p, cat, owner, rule.verb,
-                    move initial, q)? {
+                    move initial, q, mut track)? {
                     q.has_untrusted = true
                 }
                 let chk = q.clone()
                 bind_write_resolved(mut chk, t, .None)?
+                if track.collect && dest is .Table {
+                    track_write_sites(chk, cat.schema, t, mut track)?
+                }
             } else {
                 bind_write(mut q, t, .None)?
+                if track.collect && dest is .Table {
+                    track_write_sites(q, cat.schema, t, mut track)?
+                }
             }
         }
     }
     if verb == .Select || verb == .Insert || (verb == .Raise && q.sources.len() != 0) {
-        let cols = if verb == .Insert && q.subqueries.len() != 0 {
+        if verb == .Insert && q.subqueries.len() != 0 {
             let initial: Option<Vec<OuterScope>> = .None
             if trigger_validate_scoped_subqueries(mut p, cat, owner, rule.verb,
-                move initial, q)? {
+                move initial, q, mut track)? {
                 q.has_untrusted = true
             }
+        }
+        let chk = q.clone()
+        if verb == .Insert && q.subqueries.len() != 0 {
             // Subqueries are validated above and resolved per firing before mu_source;
             // keep IN operands attached so describe_bound_read still binds and checks them.
-            let chk = q.clone()
             for sub in q.subqueries {
                 if sub.kind is .Membership(operand, negated) {
                     set_membership(mut chk, sub.target, operand, negated, .None, .Binary, [])
                 }
             }
             for sub in mut chk.subqueries { sub.resolved = true }
-            describe_bound_read(mut p, cat.schema, mut chk, [], false, mut fragments)?
-        } else {
-            describe_read(mut p, cat.schema, q, [], mut fragments)?
         }
+        let cols = describe_trigger_read(mut p, cat.schema, mut chk, mut fragments, mut track)?
         width = cols.len()
         if verb == .Insert && cols.len() != targets.len() { fail Error.Sql { at: 0 } }
     } else if verb == .Raise {
-        bind_trigger_terms(mut p, cat, owner, rule.verb, mut q)?
+        bind_trigger_terms(mut p, cat, owner, rule.verb, mut q, mut track)?
     }
     TriggerStep { verb, target, mode: syntax.mode, targets, mentioned: move syntax.fields,
         arena: q, reads, fragments, width, action: move syntax.action }
@@ -665,13 +776,14 @@ priv fn compile_trigger_step(mut p: Pager, cat: Catalog, rule: TriggerRule, mut 
 
 priv fn bind_trigger(mut p: Pager, cat: Catalog, rule: TriggerRule, mut cache: TriggerCache) needs { std.sys.Fs } fails { Error } {
     let owner = target_meta(cat, cache.views.view_of(), event_target(cat, rule.target)?)?
-    let condition = bind_trigger_guard(mut p, cat, rule, owner)?
+    let track = TriggerTrack {}
+    let condition = bind_trigger_guard(mut p, cat, rule, owner, mut track)?
     let steps: Vec<TriggerStep> = []
     let bytes = 0u64
     charge(mut bytes, 4096 + rule.definition.len * 4)?
     if condition is .Some(c) { charge(mut bytes, ss_query_bytes(c.arena) + c.arena.exprs.len() * 256)? }
     for sql in rule.body {
-        let step = compile_trigger_step(mut p, cat, rule, mut cache, sql)?
+        let step = compile_trigger_step(mut p, cat, rule, mut cache, sql, mut track)?
         charge(mut bytes, 4096 + ss_query_bytes(step.arena) + step.arena.exprs.len() * 256)?
         for frag in step.fragments {
             charge(mut bytes, 2048 + frag.sql.len * 3 + ss_query_bytes(frag.query) + frag.query.exprs.len() * 192)?
