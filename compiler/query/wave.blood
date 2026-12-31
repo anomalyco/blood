@@ -232,6 +232,8 @@ pub struct Wave {
     priv bake: BakePolicy = BakePolicy {}
     priv sealed_bakes: SealedBakeCoverage = .Absent
     priv const_bakes: Vec<blood_core.Product> = []
+    // Optional transitive `.Instance` call-cone drain (used by `StdSource.certify`).
+    priv follow: FollowInstances = FollowInstances {}
 }
 
 /// Returns an empty wave for `domains` with no resident memos or task facets.
@@ -4346,12 +4348,14 @@ priv fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     publication: Publication,
     move pin: blood_core.SnapshotView,
     library_checked: bool = false,
+    move follow: Option<FollowInstances> = .None,
 ) -> Wave needs { std.sys.Fs } fails { QueryFault } {
     if pin.fence != cache.pin.fence || cache.pin != CacheStamp.of(owner) { fail QueryFault.Source(.Superseded) }
     cache.read_only = publication is .ReadOnly
     cache.stats.prof.on = request.profile || (provide { std.sys.SystemEnv } { std.sys.env_knob("QUERY_PROFILE") } ?? "") == "1"
     let start_wave = std.rt.monotonic_ns()
     let wave = Wave { selection: request.index is .Selection, profile: cache.stats.prof.on, domains: request.domains, parameters: copy_parameters(request)?, publication, admitted_fence: .Some(cache.pin.fence) }
+    if move follow is .Some(fi) { wave.follow = move fi }
     if request.collect_dependencies { wave.planner.pin = .Some(cache.pin) }
     let front_spec = std.mem.replace<Option<StdFrontSpec>>(mut cache.std_front, .None)
     let front_box: Option<std.sync.Shared<std.sync.Mutex<StdFrontState>>> = match move front_spec {
@@ -4730,6 +4734,7 @@ priv fn finish_wave_scratch(mut wave: Wave, is_roots: bool) {
     wave.remat_units = Set.new()
     wave.memo = move kept
     wave.pending = []
+    wave.follow = FollowInstances { unsettled: wave.follow.unsettled }
     if wave.issues.len() != 0 || wave.gap is .Some { wave.planner = PlannerTrace {} }
 }
 
@@ -7688,7 +7693,9 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
         && dag_worth_staging(wave.computed.len(), wave.pending.len(), questions.len())
     {
         if run_frontier_dag(mut f, mut cache, mut owner, mut wave, stage, width, mut questions)? {
-            if !schedule_checked_const_bakes(mut cache, mut owner, mut wave, mut bake_cursor)? { return }
+            if !schedule_checked_const_bakes(mut cache, mut owner, mut wave, mut bake_cursor)?
+                && !schedule_followed_instances(mut wave)?
+            { return }
         }
     }
     let read_scope = blood.store_v2.Session.ReadScope.new()
@@ -7869,6 +7876,8 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                 catch { fault => fail QueryFault.Cache(fault) }
             if woke_bake { woken_bakes_dirty = true }
         } else if schedule_checked_const_bakes(mut cache, mut owner, mut wave, mut bake_cursor)? {
+            ()
+        } else if schedule_followed_instances(mut wave)? {
             ()
         } else { break }
     }
@@ -8341,4 +8350,126 @@ priv fn frontier_remat_ticket(
         }
         _ => fail QueryFault.Invalid
     }
+}
+
+/// Transitive `.Instance` call-cone drain carried on a certifying wave.
+/// Direct roots are also seeded into the wave's `.Roots` so they instantiate
+/// alongside the rest of the library; `schedule_followed_instances` expands
+/// their live `.Calls` inside `run_frontier` before `finish_wave_scratch`.
+priv struct FollowInstances {
+    priv target_mask: u8 = 0
+    priv members: u64 = 0
+    priv seen: Set<blood_core.Product> = Set.new()
+    priv queue: Vec<blood_core.Product> = []
+    priv parents: Vec<Option<u64>> = []
+    priv cursor: u64 = 0
+    priv unsettled: bool = false
+}
+
+/// Deduplicates `runtime` into a `FollowInstances` drain and appends each
+/// unique direct `.Instance` root to `extra`.
+priv fn follow_instances_from_runtime(
+    runtime: [RuntimeRoot],
+    target_mask: u8,
+    members: u64,
+    mut extra: Vec<blood_core.Product>,
+) -> FollowInstances fails { QueryFault } {
+    let follow = FollowInstances { target_mask, members }
+    for rt in runtime {
+        let p = member_product(rt.id, .Instance)
+        if follow.seen.insert(p) {
+            if follow.seen.len() > INST_BUDGET { fail QueryFault.Cache(.Exhausted) }
+            follow.queue.push(p)
+            follow.parents.push(.None)
+            extra.push(p)
+        }
+    }
+    follow
+}
+
+/// Checks whether admitting `child` beneath `wave.follow.queue[parent]` would
+/// continue a growing delegating provider chain.
+priv fn followed_provider_grows(
+    wave: Wave,
+    parent: u64,
+    child: blood_core.Product,
+) -> bool {
+    let .Some(memo) = child.specialization else { return false }
+    if !(child.subject is .Member) { return false }
+    let memos: Vec<blood_core.ContentDigest> = []
+    let cur: Option<u64> = .Some(parent)
+    let hops: u64 = 0
+    while cur is .Some(idx) && hops < MAX_PROVIDER_WALK && memos.len() < MAX_PROVIDER_ANCESTORS {
+        hops += 1
+        if idx >= wave.follow.queue.len() { break }
+        let ap = wave.follow.queue[idx]
+        if ap.subject == child.subject && ap.specialization is .Some(am) && am != memo {
+            memos.push(am)
+        }
+        cur = if idx < wave.follow.parents.len() { wave.follow.parents[idx] } else { .None }
+    }
+    wave_provider_memos_grow(wave, child.subject, memo, memos.view_of())
+}
+
+/// Drains settled followed `.Instance` products and enqueues newly discovered
+/// live callees into `wave.pending` for the active `ReadyFrontier`. Marks
+/// `wave.follow.unsettled` and stops expanding on a missing or refused
+/// instance, an unschedulable callee, or a growing provider chain.
+priv fn schedule_followed_instances(mut wave: Wave) -> bool fails { QueryFault } {
+    if wave.follow.unsettled || wave.follow.cursor >= wave.follow.queue.len() { return false }
+    if wave.issues.len() != 0 || wave.gap is .Some(_) { return false }
+    let batch: Vec<(blood_core.Product, u64)> = []
+    while wave.follow.cursor < wave.follow.queue.len() {
+        let idx = wave.follow.cursor
+        let p = wave.follow.queue[idx]
+        wave.follow.cursor += 1
+        let calls_opt: Option<Vec<UnitCall>> = match wave.computed.get_view(p) {
+            .None => .None
+            .Some(outs) => if outputs_refused(outs.view_of()) {
+                .None
+            } else {
+                .Some(predecode_close_calls(outs.view_of()) ?? fail QueryFault.Cache(.Invariant))
+            }
+        }
+        let .Some(calls) = move calls_opt else {
+            wave.follow.unsettled = true
+            return false
+        }
+        for call in calls {
+            if !call_live_on(call.target_mask, wave.follow.target_mask) { continue }
+            let id = call.key.id
+            if id.hi != LIBRARY_WRITER || id.lo == 0 || id.lo > wave.follow.members {
+                fail QueryFault.Cache(.Invariant)
+            }
+            let child = call.key.instance()
+            if wave.follow.seen.contains(child) { continue }
+            if followed_provider_grows(wave, idx, child) {
+                wave.follow.unsettled = true
+                return false
+            }
+            let _ = wave.follow.seen.insert(child)
+            if wave.follow.seen.len() > INST_BUDGET { fail QueryFault.Cache(.Exhausted) }
+            if wave.computed.contains(child) {
+                wave.follow.queue.push(child)
+                wave.follow.parents.push(.Some(idx))
+            } else {
+                batch.push((child, idx))
+            }
+        }
+    }
+    if batch.len() == 0 { return false }
+    let added = false
+    for (child, parent) in batch {
+        wave.follow.queue.push(child)
+        wave.follow.parents.push(.Some(parent))
+        if wave.reconcile || wave.scheduled.insert(child) {
+            wave.pending.push(child)
+            added = true
+        }
+    }
+    if !added {
+        wave.follow.unsettled = true
+        return false
+    }
+    true
 }
