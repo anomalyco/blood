@@ -1,0 +1,954 @@
+/// OpenAPI 3.0.x and 3.1.x document parser, zero-clone local `$ref` resolver,
+/// and validator. Shares `SchemaSet`'s interned pointer arena, cached object-key
+/// index, sorted-key helper, and step budget.
+namespace openapi
+
+priv struct Parser {
+    priv file: str
+    priv opts: ParseOptions
+    priv version: Version
+    priv arena: jsonschema.gen.SchemaSet
+    priv steps_left: u64
+    priv diagnostics: Vec<Diagnostic>
+}
+
+priv fn diags_full(p: Parser) -> bool {
+    let cap = if p.opts.max_diagnostics == 0 { 1u64 } else { p.opts.max_diagnostics }
+    p.diagnostics.len() >= cap
+}
+
+priv fn parser_err(mut p: Parser, code: Code, ptr_id: jsonschema.gen.PointerId, message: str) {
+    if diags_full(p) { return }
+    let ptr = p.arena.format_pointer(ptr_id) catch { e => "<invalid pointer: ${e.message}>" }
+    push_diag(mut p.diagnostics, code, p.file, ptr, message)
+}
+
+priv fn parser_gen_err(mut p: Parser, e: jsonschema.gen.Error) {
+    if diags_full(p) { return }
+    push_diag(mut p.diagnostics, map_gen_code(e.kind), p.file, e.pointer, e.message)
+}
+
+priv fn p_charge(mut p: Parser, ptr_id: jsonschema.gen.PointerId, cost: u64) -> bool {
+    if cost > p.steps_left {
+        p.steps_left = 0
+        parser_err(mut p, .LimitExceeded, ptr_id, "OpenAPI parsing exceeded step budget")
+        return false
+    }
+    p.steps_left -= cost
+    true
+}
+
+priv fn p_intern(
+    mut p: Parser,
+    parent: jsonschema.gen.PointerId,
+    token: str,
+) -> Option<jsonschema.gen.PointerId> {
+    .Some(p.arena.intern_pointer(parent, token) catch {
+        e => { parser_gen_err(mut p, e); return .None },
+    })
+}
+
+priv fn p_sorted(
+    mut p: Parser,
+    ptr_id: jsonschema.gen.PointerId,
+    keys: [str],
+    values_len: u64,
+) -> Option<Vec<(str, u64)>> {
+    .Some(p.arena.sorted_object_indices(ptr_id, keys, values_len) catch {
+        e => { parser_gen_err(mut p, e); return .None },
+    })
+}
+
+/// Cached, step-charged object field lookup using `SchemaSet.find_object_index`.
+priv fn obj_idx(
+    mut p: Parser,
+    obj_ptr: jsonschema.gen.PointerId,
+    keys: [str],
+    values_len: u64,
+    key: str,
+) -> Option<u64> {
+    p.arena.find_object_index(obj_ptr, keys, values_len, key) catch {
+        e => { parser_gen_err(mut p, e); return .None },
+    }
+}
+
+priv fn map_gen_code(kind: jsonschema.gen.Error.Kind) -> Code {
+    match kind {
+        .InvalidSchema => .InvalidSchema,
+        .InvalidRef => .InvalidRef,
+        .UnsupportedRef => .UnsupportedRef,
+        .LimitExceeded => .LimitExceeded,
+    }
+}
+
+priv fn parse_schema_node(
+    mut p: Parser,
+    root: std.json.Value,
+    val: std.json.Value,
+    ptr_id: jsonschema.gen.PointerId,
+) -> jsonschema.gen.SchemaId {
+    if diags_full(p) { return p.arena.any_id() }
+    p.arena.parse_schema_at(root, val, ptr_id) catch {
+        e => { parser_gen_err(mut p, e); p.arena.any_id() },
+    }
+}
+
+priv fn get_str_field(
+    mut p: Parser,
+    obj: std.json.Value,
+    obj_ptr: jsonschema.gen.PointerId,
+    key: str,
+    err_ptr: jsonschema.gen.PointerId,
+) -> Option<str> {
+    let .Object { keys, values } = obj else { return .None }
+    let idx = obj_idx(mut p, obj_ptr, keys.view_of(), values.len(), key) ?? return .None
+    let .Some(sv) = values.get(idx).as_str_view() else { return .None }
+    if !p_charge(mut p, err_ptr, sv.len()) { return .None }
+    .Some(sv.to_owned())
+}
+
+priv fn get_bool_field(
+    mut p: Parser,
+    obj: std.json.Value,
+    obj_ptr: jsonschema.gen.PointerId,
+    key: str,
+    fallback: bool,
+) -> bool {
+    let .Object { keys, values } = obj else { return fallback }
+    let idx = obj_idx(mut p, obj_ptr, keys.view_of(), values.len(), key) ?? return fallback
+    values.get(idx).as_bool() ?? fallback
+}
+
+priv enum DerefKind {
+    PathItem { path: str },
+    Param,
+    ReqBody,
+    Resp { code: str },
+}
+
+@derive(Copy)
+priv struct DerefState {
+    priv err_ptr: jsonschema.gen.PointerId
+    priv hops: u64
+    priv ops_so_far: u64
+}
+
+priv enum DerefOut {
+    Empty,
+    Ops { ops: Vec<Operation> },
+    Param { param: Parameter },
+    ReqBody { body: RequestBody },
+    Resp { resp: Response },
+}
+
+/// Resolves zero or more local `$ref` hops on `val` (located at `val_ptr` in
+/// `root`) by borrowed view without cloning `std.json.Value`, then parses the
+/// target according to `kind`.
+priv fn deref_and_parse(
+    mut p: Parser,
+    root: std.json.Value,
+    val: std.json.Value,
+    val_ptr: jsonschema.gen.PointerId,
+    kind: DerefKind,
+    st: DerefState,
+    mut seen: std.BTreeSet<str>,
+) -> DerefOut {
+    if !p_charge(mut p, st.err_ptr, 1) { return .Empty }
+    if val is .Object { keys, values } {
+        if obj_idx(mut p, val_ptr, keys.view_of(), values.len(), "$$ref") is .Some(ri) {
+            if values.get(ri).as_str_view() is .Some(rsv) {
+                if !p_charge(mut p, st.err_ptr, rsv.len()) { return .Empty }
+                let ref_str = rsv.to_owned()
+                if st.hops >= p.opts.max_ref_hops {
+                    parser_err(
+                        mut p, .LimitExceeded, st.err_ptr,
+                        "$$ref chain exceeds limit ${p.opts.max_ref_hops}",
+                    )
+                    return .Empty
+                }
+                if !p_charge(mut p, st.err_ptr, ref_str.len()) { return .Empty }
+                if !seen.insert(ref_str.clone()) {
+                    parser_err(mut p, .InvalidRef, st.err_ptr, "cyclic $$ref '${ref_str}'")
+                    return .Empty
+                }
+                if !ref_str.starts_with("#") {
+                    parser_err(
+                        mut p, .UnsupportedRef, st.err_ptr,
+                        "external $$ref '${ref_str}' is not supported (only local '#/' references)",
+                    )
+                    return .Empty
+                }
+                let tokens = std.json.parse_pointer_fragment(ref_str) catch {
+                    std.Malformed { .. } => {
+                        parser_err(
+                            mut p, .InvalidRef, st.err_ptr,
+                            "invalid JSON Pointer fragment '${ref_str}'",
+                        )
+                        return .Empty
+                    },
+                }
+                if tokens.len() > p.opts.max_depth {
+                    parser_err(
+                        mut p, .LimitExceeded, st.err_ptr,
+                        "$$ref depth exceeds limit ${p.opts.max_depth}",
+                    )
+                    return .Empty
+                }
+                let next_st = DerefState {
+                    err_ptr: st.err_ptr, hops: st.hops + 1, ops_so_far: st.ops_so_far,
+                }
+                return walk_deref_at(
+                    mut p, root, root, jsonschema.gen.PointerId.ROOT, tokens.view_of(), 0,
+                    ref_str, kind, next_st, mut seen,
+                )
+            }
+        }
+    }
+    match kind {
+        .PathItem { path } => {
+            let ops: Vec<Operation> = []
+            parse_path_item_obj(mut p, root, path, val, val_ptr, st.err_ptr, st.ops_so_far, mut ops)
+            .Ops { ops }
+        },
+        .Param => match parse_param_obj(mut p, root, val, val_ptr, st.err_ptr) {
+            .Some(param) => .Param { param },
+            .None => .Empty,
+        },
+        .ReqBody => match parse_request_body_obj(mut p, root, val, val_ptr, st.err_ptr) {
+            .Some(body) => .ReqBody { body },
+            .None => .Empty,
+        },
+        .Resp { code } => match parse_response_obj(mut p, root, code, val, val_ptr, st.err_ptr) {
+            .Some(resp) => .Resp { resp },
+            .None => .Empty,
+        },
+    }
+}
+
+priv fn walk_deref_at(
+    mut p: Parser,
+    root: std.json.Value,
+    cur: std.json.Value,
+    cur_ptr: jsonschema.gen.PointerId,
+    tokens: [str],
+    idx: u64,
+    ref_str: str,
+    kind: DerefKind,
+    st: DerefState,
+    mut seen: std.BTreeSet<str>,
+) -> DerefOut {
+    if idx >= tokens.len() {
+        return deref_and_parse(mut p, root, cur, cur_ptr, kind, st, mut seen)
+    }
+    if !p_charge(mut p, st.err_ptr, 1) { return .Empty }
+    let tok = tokens[idx]
+    match cur {
+        .Object { keys, values } => {
+            let oi = p.arena.find_object_index(cur_ptr, keys.view_of(), values.len(), tok) catch {
+                e => { parser_gen_err(mut p, e); return .Empty },
+            }
+            let .Some(i) = oi else {
+                parser_err(mut p, .InvalidRef, st.err_ptr, "unresolved $$ref '${ref_str}'")
+                return .Empty
+            }
+            let next_ptr = p_intern(mut p, cur_ptr, tok) ?? return .Empty
+            walk_deref_at(
+                mut p, root, values.get(i), next_ptr, tokens, idx + 1, ref_str, kind, st, mut seen,
+            )
+        },
+        .List { items } => {
+            let ai = std.json.pointer_array_index(tok) ?? {
+                parser_err(mut p, .InvalidRef, st.err_ptr, "unresolved $$ref '${ref_str}'")
+                return .Empty
+            }
+            if ai >= items.len() {
+                parser_err(mut p, .InvalidRef, st.err_ptr, "unresolved $$ref '${ref_str}'")
+                return .Empty
+            }
+            let next_ptr = p_intern(mut p, cur_ptr, tok) ?? return .Empty
+            walk_deref_at(
+                mut p, root, items.get(ai), next_ptr, tokens, idx + 1, ref_str, kind, st, mut seen,
+            )
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {
+            parser_err(mut p, .InvalidRef, st.err_ptr, "unresolved $$ref '${ref_str}'")
+            .Empty
+        },
+    }
+}
+
+priv fn parse_version(text: str) -> Option<Version> {
+    if text.starts_with("3.0.") && text.len() > 4 {
+        .Some(.V3_0)
+    } else if text.starts_with("3.1.") && text.len() > 4 {
+        .Some(.V3_1)
+    } else {
+        .None
+    }
+}
+
+priv fn single_err(code: Code, file: str, pointer: str, message: str) -> SpecResult {
+    .Invalid { diagnostics: [Diagnostic {
+        code,
+        file: file.clone(),
+        pointer: pointer.clone(),
+        message: message.clone(),
+    }] }
+}
+
+priv fn parse_spec(
+    file: str,
+    source_sha256: str,
+    root: std.json.Value,
+    opts: ParseOptions,
+) -> SpecResult {
+    let .Object { keys: rkeys, values: rvals } = root else {
+        return single_err(.InvalidDocument, file, "", "OpenAPI root must be a JSON/YAML object")
+    }
+    let version_text = match root.get_view("openapi") {
+        .Some(v) => match v.as_str_view() {
+            .Some(sv) => if sv.len() <= 64 {
+                sv.to_owned()
+            } else {
+                return single_err(.UnsupportedVersion, file, "/openapi", "invalid OpenAPI version")
+            },
+            .None => return single_err(
+                .InvalidDocument, file, "/openapi", "missing required string field 'openapi'",
+            ),
+        },
+        .None => return single_err(
+            .InvalidDocument, file, "/openapi", "missing required string field 'openapi'",
+        ),
+    }
+    let version = parse_version(version_text) ?? return single_err(
+        .UnsupportedVersion, file, "/openapi",
+        "unsupported OpenAPI version '${version_text}' (expected 3.0.x or 3.1.x)",
+    )
+
+    let scaled_steps = opts.max_schemas.checked_mul(128) ?? std.u64.MAX
+    let max_steps = std.num.max<u64>(4_000_000, scaled_steps)
+    let arena_opts = jsonschema.gen.Options {
+        dialect: version.dialect(),
+        ref_root: .OpenApiComponents,
+        max_depth: opts.max_depth,
+        max_nodes: opts.max_schemas,
+        max_ref_hops: opts.max_ref_hops,
+        max_steps,
+    }
+    let p = Parser {
+        file: file.clone(),
+        opts,
+        version,
+        arena: jsonschema.gen.SchemaSet.new(arena_opts),
+        steps_left: max_steps,
+        diagnostics: [],
+    }
+
+    let (title, info_version, info_desc) = parse_info(mut p, rkeys.view_of(), rvals.view_of())
+    parse_component_schemas(mut p, root, rkeys.view_of(), rvals.view_of())
+
+    let operations: Vec<Operation> = []
+    if p_intern(mut p, jsonschema.gen.PointerId.ROOT, "paths") is .Some(paths_ptr) {
+        match obj_idx(mut p, jsonschema.gen.PointerId.ROOT, rkeys.view_of(), rvals.len(), "paths") {
+            .Some(pi) => match rvals.get(pi) {
+                .Object { keys, values } => parse_paths(
+                    mut p, root, paths_ptr, keys.view_of(), values.view_of(), mut operations,
+                ),
+                _ => parser_err(mut p, .InvalidDocument, paths_ptr, "'paths' must be an object"),
+            },
+            .None => if version is .V3_0 {
+                parser_err(
+                    mut p, .InvalidDocument, paths_ptr,
+                    "missing required object 'paths' in OpenAPI 3.0",
+                )
+            },
+        }
+        validate_operations(mut p, paths_ptr, operations.view_of())
+    }
+
+    if p.diagnostics.len() > 0 {
+        return .Invalid { diagnostics: p.diagnostics }
+    }
+    .Ok { spec: Spec {
+        source_path: file.clone(),
+        source_sha256: source_sha256.clone(),
+        version,
+        version_text,
+        title,
+        info_version,
+        description: info_desc,
+        arena: p.arena,
+        operations,
+    } }
+}
+
+priv fn parse_info(
+    mut p: Parser,
+    rkeys: [str],
+    rvals: [std.json.Value],
+) -> (str, str, str) {
+    let info_ptr = p_intern(mut p, jsonschema.gen.PointerId.ROOT, "info") ?? return ("", "", "")
+    let .Some(ii) = obj_idx(mut p, jsonschema.gen.PointerId.ROOT, rkeys, rvals.len(), "info") else {
+        parser_err(mut p, .InvalidDocument, info_ptr, "missing required object 'info'")
+        return ("", "", "")
+    }
+    let info = rvals[ii]
+    if !info.is_object() {
+        parser_err(mut p, .InvalidDocument, info_ptr, "'info' must be an object")
+        return ("", "", "")
+    }
+    let tptr = p_intern(mut p, info_ptr, "title") ?? return ("", "", "")
+    let title = match get_str_field(mut p, info, info_ptr, "title", tptr) {
+        .Some(t) => t,
+        .None => {
+            parser_err(mut p, .InvalidDocument, tptr, "missing required string field 'info.title'")
+            ""
+        },
+    }
+    let vptr = p_intern(mut p, info_ptr, "version") ?? return (title, "", "")
+    let ver = match get_str_field(mut p, info, info_ptr, "version", vptr) {
+        .Some(v) => v,
+        .None => {
+            parser_err(
+                mut p, .InvalidDocument, vptr, "missing required string field 'info.version'",
+            )
+            ""
+        },
+    }
+    let desc = get_str_field(mut p, info, info_ptr, "description", info_ptr) ?? ""
+    (title, ver, desc)
+}
+
+priv fn parse_component_schemas(
+    mut p: Parser,
+    root: std.json.Value,
+    rkeys: [str],
+    rvals: [std.json.Value],
+) {
+    let root_ptr = jsonschema.gen.PointerId.ROOT
+    let .Some(ci) = obj_idx(mut p, root_ptr, rkeys, rvals.len(), "components") else { return }
+    let cptr = p_intern(mut p, jsonschema.gen.PointerId.ROOT, "components") ?? return
+    let .Object { keys: ckeys, values: cvals } = rvals[ci] else {
+        parser_err(mut p, .InvalidDocument, cptr, "'components' must be an object")
+        return
+    }
+    let .Some(si) = obj_idx(mut p, cptr, ckeys.view_of(), cvals.len(), "schemas") else { return }
+    let sptr = p_intern(mut p, cptr, "schemas") ?? return
+    let cs = cvals.get(si)
+    if !cs.is_object() {
+        parser_err(mut p, .InvalidDocument, sptr, "'components.schemas' must be an object")
+        return
+    }
+    p.arena.load_named_map(root, cs, "/components/schemas") catch {
+        e => parser_gen_err(mut p, e),
+    }
+}
+
+priv const HTTP_METHODS: [Method; 8] = [
+    .Get, .Put, .Post, .Delete, .Options, .Head, .Patch, .Trace,
+]
+
+priv fn parse_paths(
+    mut p: Parser,
+    root: std.json.Value,
+    paths_ptr: jsonschema.gen.PointerId,
+    keys: [str],
+    values: [std.json.Value],
+    mut out: Vec<Operation>,
+) {
+    let entries = p_sorted(mut p, paths_ptr, keys, values.len()) ?? return
+    for i in 0..entries.len() {
+        if diags_full(p) { return }
+        let (path, vi) = entries[i]
+        if path.starts_with("x-") { continue }
+        let ptr = p_intern(mut p, paths_ptr, path) ?? return
+        if !path.starts_with("/") {
+            parser_err(mut p, .InvalidOperation, ptr, "path '${path}' must start with '/'")
+            continue
+        }
+        let seen = std.BTreeSet.new<str>()
+        let st = DerefState { err_ptr: ptr, hops: 0, ops_so_far: out.len() }
+        let res = deref_and_parse(
+            mut p, root, values[vi], ptr, .PathItem { path: path.clone() }, st, mut seen,
+        )
+        if res is .Ops { ops } {
+            for j in 0..ops.len() { out.push(ops[j].clone()) }
+        }
+    }
+}
+
+priv fn parse_path_item_obj(
+    mut p: Parser,
+    root: std.json.Value,
+    path: str,
+    item: std.json.Value,
+    val_ptr: jsonschema.gen.PointerId,
+    err_ptr: jsonschema.gen.PointerId,
+    ops_so_far: u64,
+    mut out: Vec<Operation>,
+) {
+    let .Object { keys, values } = item else {
+        parser_err(mut p, .InvalidOperation, err_ptr, "path item must be an object")
+        return
+    }
+    let shared_params = parse_param_list(
+        mut p, root, keys.view_of(), values.view_of(), val_ptr, err_ptr,
+    )
+    for m in 0..HTTP_METHODS.len() {
+        if diags_full(p) { return }
+        let method = HTTP_METHODS[m]
+        let mname = method.lower()
+        let .Some(oi) = obj_idx(mut p, val_ptr, keys.view_of(), values.len(), mname) else {
+            continue
+        }
+        let op_val_ptr = p_intern(mut p, val_ptr, mname) ?? return
+        let op_err_ptr = p_intern(mut p, err_ptr, mname) ?? return
+        if ops_so_far + out.len() >= p.opts.max_operations {
+            parser_err(
+                mut p, .LimitExceeded, op_err_ptr,
+                "operation count exceeds limit ${p.opts.max_operations}",
+            )
+            return
+        }
+        if parse_operation(
+            mut p, root, path, method, values.get(oi),
+            shared_params.view_of(), op_val_ptr, op_err_ptr,
+        ) is .Some(op) {
+            out.push(op)
+        }
+    }
+}
+
+priv fn parse_param_list(
+    mut p: Parser,
+    root: std.json.Value,
+    keys: [str],
+    values: [std.json.Value],
+    val_ptr: jsonschema.gen.PointerId,
+    err_ptr: jsonschema.gen.PointerId,
+) -> Vec<Parameter> {
+    let out: Vec<Parameter> = []
+    let .Some(pi) = obj_idx(mut p, val_ptr, keys, values.len(), "parameters") else { return out }
+    let pv_ptr = p_intern(mut p, val_ptr, "parameters") ?? return out
+    let pe_ptr = p_intern(mut p, err_ptr, "parameters") ?? return out
+    let .List { items } = values[pi] else {
+        parser_err(mut p, .InvalidOperation, pe_ptr, "'parameters' must be an array")
+        return out
+    }
+    if !p_charge(mut p, pe_ptr, items.len()) { return out }
+    for i in 0..items.len() {
+        if diags_full(p) { break }
+        let seg = "${i}"
+        let iv_ptr = p_intern(mut p, pv_ptr, seg) ?? break
+        let ie_ptr = p_intern(mut p, pe_ptr, seg) ?? break
+        let seen = std.BTreeSet.new<str>()
+        let st = DerefState { err_ptr: ie_ptr, hops: 0, ops_so_far: 0 }
+        if deref_and_parse(mut p, root, items.get(i), iv_ptr, .Param, st, mut seen)
+            is .Param { param }
+        {
+            out.push(param)
+        }
+    }
+    out
+}
+
+priv fn validate_param_encoding(
+    mut p: Parser,
+    keys: [str],
+    values: [std.json.Value],
+    val_ptr: jsonschema.gen.PointerId,
+    name: str,
+    location: Parameter.Location,
+    err_ptr: jsonschema.gen.PointerId,
+) -> bool {
+    let (want_style, want_explode) = match location {
+        .Path | .Header => ("simple", false),
+        .Query | .Cookie => ("form", true),
+    }
+    if obj_idx(mut p, val_ptr, keys, values.len(), "style") is .Some(si) {
+        let ok = match values[si].as_str_view() {
+            .Some(s) => s == want_style,
+            .None => false,
+        }
+        if !ok {
+            parser_err(
+                mut p, .InvalidOperation, err_ptr,
+                "unsupported 'style' for parameter '${name}' (only '${want_style}' is supported)",
+            )
+            return false
+        }
+    }
+    if obj_idx(mut p, val_ptr, keys, values.len(), "explode") is .Some(ei) {
+        let ok = match values[ei].as_bool() {
+            .Some(b) => b == want_explode,
+            .None => false,
+        }
+        if !ok {
+            parser_err(
+                mut p, .InvalidOperation, err_ptr,
+                "unsupported 'explode' for parameter '${name}' (expected ${want_explode})",
+            )
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_param_obj(
+    mut p: Parser,
+    root: std.json.Value,
+    pv: std.json.Value,
+    val_ptr: jsonschema.gen.PointerId,
+    err_ptr: jsonschema.gen.PointerId,
+) -> Option<Parameter> {
+    let .Object { keys, values } = pv else {
+        parser_err(mut p, .InvalidOperation, err_ptr, "parameter must be an object")
+        return .None
+    }
+    let .Some(name) = get_str_field(mut p, pv, val_ptr, "name", err_ptr) else {
+        parser_err(mut p, .InvalidOperation, err_ptr, "parameter missing 'name'")
+        return .None
+    }
+    let .Some(loc_str) = get_str_field(mut p, pv, val_ptr, "in", err_ptr) else {
+        parser_err(mut p, .InvalidOperation, err_ptr, "parameter missing 'in'")
+        return .None
+    }
+    let location: Parameter.Location = match loc_str {
+        "path" => .Path,
+        "query" => .Query,
+        "header" => .Header,
+        "cookie" => .Cookie,
+        _ => {
+            parser_err(mut p, .InvalidOperation, err_ptr, "invalid parameter location '${loc_str}'")
+            return .None
+        },
+    }
+    if !validate_param_encoding(
+        mut p, keys.view_of(), values.view_of(), val_ptr, name, location, err_ptr,
+    ) {
+        return .None
+    }
+    let is_req = (location is .Path) || get_bool_field(mut p, pv, val_ptr, "required", false)
+    let presence: jsonschema.gen.Presence = if is_req { .Required } else { .Optional }
+    let schema = match obj_idx(mut p, val_ptr, keys.view_of(), values.len(), "schema") {
+        .Some(si) => {
+            let sptr = p_intern(mut p, val_ptr, "schema") ?? return .None
+            parse_schema_node(mut p, root, values.get(si), sptr)
+        },
+        .None => p.arena.any_id(),
+    }
+    let shape_ok = match (location, p.arena.param_shape(schema)) {
+        (_, .Scalar) => true,
+        (.Query, .ScalarArray) => true,
+        (.Path | .Header | .Cookie, .ScalarArray) | (_, .Complex) => false,
+    }
+    if !shape_ok {
+        parser_err(
+            mut p, .InvalidOperation, err_ptr,
+            "unsupported non-scalar schema for ${loc_str} parameter '${name}'",
+        )
+        return .None
+    }
+    let desc = get_str_field(mut p, pv, val_ptr, "description", err_ptr) ?? ""
+    .Some(Parameter { wire_name: name, location, presence, schema, description: desc })
+}
+
+priv fn param_key(loc: Parameter.Location, name: str) -> str {
+    let tag = match loc {
+        .Path => "p:",
+        .Query => "q:",
+        .Header => "h:",
+        .Cookie => "c:",
+    }
+    "${tag}${name}"
+}
+
+/// Merges path-item and operation-level parameters in `O((S + L) log L)`.
+priv fn merge_params(
+    mut p: Parser,
+    err_ptr: jsonschema.gen.PointerId,
+    shared: [Parameter],
+    local: [Parameter],
+) -> Vec<Parameter> {
+    if !p_charge(mut p, err_ptr, shared.len() + local.len()) { return [] }
+    let local_keys = std.BTreeSet.new<str>()
+    for j in 0..local.len() {
+        let lp = local[j]
+        if !p_charge(mut p, err_ptr, lp.wire_name.len() + 2) { return [] }
+        let _ = local_keys.insert(param_key(lp.location, lp.wire_name))
+    }
+    let out: Vec<Parameter> = Vec.with_capacity<Parameter>(shared.len() + local.len())
+    for i in 0..shared.len() {
+        let sp = shared[i]
+        if !local_keys.contains(param_key(sp.location, sp.wire_name)) {
+            if !p_charge(mut p, err_ptr, sp.wire_name.len() + sp.description.len()) { return out }
+            out.push(sp.clone())
+        }
+    }
+    for j in 0..local.len() {
+        let lp = local[j]
+        if !p_charge(mut p, err_ptr, lp.wire_name.len() + lp.description.len()) { return out }
+        out.push(lp.clone())
+    }
+    out
+}
+
+/// Classifies a media type by its lowercase MIME essence (before `;`), returning
+/// `(priority_rank, BodyKind)` where lower rank wins. `application/jsonl` and
+/// `application/json-seq` are intentionally `.Raw`, not `.Json`.
+priv fn classify_media_type(raw: str) -> (u8, BodyKind) {
+    let semi = std.bytes.find_byte(raw, 0, raw.len(), ';')
+    let lo: u64 = 0
+    let hi: u64 = semi
+    while lo < hi && (raw.byte(lo) == ' ' || raw.byte(lo) == '\t') { lo += 1 }
+    while hi > lo && (raw.byte(hi - 1) == ' ' || raw.byte(hi - 1) == '\t') { hi -= 1 }
+    let essence = std.text.ascii_lower_str(raw[lo..hi].clone())
+    if essence == "application/json" {
+        (0u8, .Json)
+    } else if essence.ends_with("+json") {
+        (1u8, .Json)
+    } else if essence == "text/event-stream" {
+        (2u8, .EventStream)
+    } else if essence == "text/plain" {
+        (3u8, .Text)
+    } else {
+        (4u8, .Raw)
+    }
+}
+
+priv fn select_media_type(
+    mut p: Parser,
+    root: std.json.Value,
+    content: std.json.Value,
+    cptr: jsonschema.gen.PointerId,
+) -> (BodyKind, str, Option<jsonschema.gen.SchemaId>) {
+    let .Object { keys, values } = content else { return (.Empty, "", .None) }
+    let entries = p_sorted(mut p, cptr, keys.view_of(), values.len())
+        ?? return (.Empty, "", .None)
+    if entries.len() == 0 { return (.Empty, "", .None) }
+    let best_idx: u64 = 0
+    let (best_rank, best_kind) = classify_media_type(entries[0].0)
+    for i in 1..entries.len() {
+        let (rank, kind) = classify_media_type(entries[i].0)
+        if rank < best_rank {
+            best_idx = i
+            best_rank = rank
+            best_kind = kind
+        }
+    }
+    let (chosen, vi) = entries[best_idx]
+    let mt_ptr = p_intern(mut p, cptr, chosen) ?? return (.Empty, "", .None)
+    let schema: Option<jsonschema.gen.SchemaId> = match values.get(vi) {
+        .Object { keys: mk, values: mv } => {
+            match obj_idx(mut p, mt_ptr, mk.view_of(), mv.len(), "schema") {
+                .Some(si) => match p_intern(mut p, mt_ptr, "schema") {
+                    .Some(sptr) => .Some(parse_schema_node(mut p, root, mv.get(si), sptr)),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+    (best_kind, chosen.clone(), schema)
+}
+
+priv fn parse_content(
+    mut p: Parser,
+    root: std.json.Value,
+    keys: [str],
+    values: [std.json.Value],
+    val_ptr: jsonschema.gen.PointerId,
+) -> (BodyKind, str, Option<jsonschema.gen.SchemaId>) {
+    let .Some(ci) = obj_idx(mut p, val_ptr, keys, values.len(), "content") else {
+        return (.Empty, "", .None)
+    }
+    let cptr = p_intern(mut p, val_ptr, "content") ?? return (.Empty, "", .None)
+    select_media_type(mut p, root, values[ci], cptr)
+}
+
+priv fn parse_request_body_obj(
+    mut p: Parser,
+    root: std.json.Value,
+    rb: std.json.Value,
+    val_ptr: jsonschema.gen.PointerId,
+    err_ptr: jsonschema.gen.PointerId,
+) -> Option<RequestBody> {
+    let .Object { keys, values } = rb else {
+        parser_err(mut p, .InvalidOperation, err_ptr, "'requestBody' must be an object")
+        return .None
+    }
+    let is_req = get_bool_field(mut p, rb, val_ptr, "required", false)
+    let presence: jsonschema.gen.Presence = if is_req {
+        .Required
+    } else {
+        .Optional
+    }
+    let rdesc = get_str_field(mut p, rb, val_ptr, "description", err_ptr) ?? ""
+    let (kind, ct, schema) = parse_content(mut p, root, keys.view_of(), values.view_of(), val_ptr)
+    if kind is .Empty {
+        .None
+    } else {
+        .Some(RequestBody { kind, content_type: ct, schema, presence, description: rdesc })
+    }
+}
+
+priv fn parse_response_obj(
+    mut p: Parser,
+    root: std.json.Value,
+    code: str,
+    resp: std.json.Value,
+    val_ptr: jsonschema.gen.PointerId,
+    err_ptr: jsonschema.gen.PointerId,
+) -> Option<Response> {
+    let .Object { keys, values } = resp else { return .None }
+    let rdesc = get_str_field(mut p, resp, val_ptr, "description", err_ptr) ?? ""
+    let (kind, ct, schema) = parse_content(mut p, root, keys.view_of(), values.view_of(), val_ptr)
+    .Some(Response { status: code.clone(), kind, content_type: ct, schema, description: rdesc })
+}
+
+priv fn parse_operation(
+    mut p: Parser,
+    root: std.json.Value,
+    path: str,
+    method: Method,
+    op_val: std.json.Value,
+    shared_params: [Parameter],
+    val_ptr: jsonschema.gen.PointerId,
+    err_ptr: jsonschema.gen.PointerId,
+) -> Option<Operation> {
+    let .Object { keys, values } = op_val else {
+        parser_err(mut p, .InvalidOperation, err_ptr, "operation must be an object")
+        return .None
+    }
+    let operation_id = get_str_field(mut p, op_val, val_ptr, "operationId", err_ptr)
+    let summary = get_str_field(mut p, op_val, val_ptr, "summary", err_ptr) ?? ""
+    let description = get_str_field(mut p, op_val, val_ptr, "description", err_ptr) ?? ""
+    let security: Security = match obj_idx(
+        mut p, val_ptr, keys.view_of(), values.len(), "security",
+    ) {
+        .Some(si) => {
+            let sv = values.get(si)
+            if sv.is_array() && sv.len() == 0 { .Public } else { .Inherit }
+        },
+        .None => .Inherit,
+    }
+    let local_params = parse_param_list(
+        mut p, root, keys.view_of(), values.view_of(), val_ptr, err_ptr,
+    )
+    let parameters = merge_params(mut p, err_ptr, shared_params, local_params.view_of())
+
+    let request_body: Option<RequestBody> = match obj_idx(
+        mut p, val_ptr, keys.view_of(), values.len(), "requestBody",
+    ) {
+        .Some(rbi) => {
+            let rb_v = p_intern(mut p, val_ptr, "requestBody") ?? return .None
+            let rb_e = p_intern(mut p, err_ptr, "requestBody") ?? return .None
+            let seen = std.BTreeSet.new<str>()
+            let st = DerefState { err_ptr: rb_e, hops: 0, ops_so_far: 0 }
+            match deref_and_parse(mut p, root, values.get(rbi), rb_v, .ReqBody, st, mut seen) {
+                .ReqBody { body } => .Some(body),
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+
+    let responses: Vec<Response> = []
+    let success: Option<Response> = .None
+    if obj_idx(mut p, val_ptr, keys.view_of(), values.len(), "responses") is .Some(ri) {
+        let rv_ptr = p_intern(mut p, val_ptr, "responses") ?? return .None
+        let re_ptr = p_intern(mut p, err_ptr, "responses") ?? return .None
+        match values.get(ri) {
+            .Object { keys: rk, values: rv } => {
+                if p_sorted(mut p, rv_ptr, rk.view_of(), rv.len()) is .Some(entries) {
+                    for i in 0..entries.len() {
+                        if diags_full(p) { break }
+                        let (code, vi) = entries[i]
+                        if code.starts_with("x-") { continue }
+                        let cv_ptr = p_intern(mut p, rv_ptr, code) ?? break
+                        let ce_ptr = p_intern(mut p, re_ptr, code) ?? break
+                        let seen = std.BTreeSet.new<str>()
+                        let st = DerefState { err_ptr: ce_ptr, hops: 0, ops_so_far: 0 }
+                        let out = deref_and_parse(
+                            mut p, root, rv.get(vi), cv_ptr,
+                            .Resp { code: code.clone() }, st, mut seen,
+                        )
+                        if out is .Resp { resp } {
+                            if (success is .None) && code.len() == 3 && code.byte(0) == '2' {
+                                success = .Some(resp.clone())
+                            }
+                            responses.push(resp)
+                        }
+                    }
+                }
+            },
+            _ => parser_err(mut p, .InvalidOperation, re_ptr, "'responses' must be an object"),
+        }
+    } else if p.version is .V3_0 {
+        if p_intern(mut p, err_ptr, "responses") is .Some(re_ptr) {
+            parser_err(
+                mut p, .InvalidOperation, re_ptr, "missing required 'responses' in OpenAPI 3.0",
+            )
+        }
+    }
+
+    .Some(Operation {
+        path: path.clone(),
+        method,
+        operation_id,
+        summary,
+        description,
+        security,
+        parameters,
+        request_body,
+        success,
+        responses,
+    })
+}
+
+priv fn validate_operations(mut p: Parser, paths_ptr: jsonschema.gen.PointerId, ops: [Operation]) {
+    let seen_ids = std.BTreeSet.new<str>()
+    for i in 0..ops.len() {
+        if diags_full(p) { return }
+        let op = ops[i]
+        let pp = p_intern(mut p, paths_ptr, op.path) ?? return
+        let ptr = p_intern(mut p, pp, op.method.lower()) ?? return
+        if op.operation_id is .Some(id) {
+            if !seen_ids.insert(id.clone()) {
+                parser_err(mut p, .InvalidOperation, ptr, "duplicate operationId '${id}'")
+            }
+        }
+        let path_params = std.BTreeSet.new<str>()
+        for k in 0..op.parameters.len() {
+            let param = op.parameters[k]
+            if param.location is .Path {
+                let _ = path_params.insert(param.wire_name.clone())
+            }
+        }
+        let path = op.path
+        let n = path.len()
+        let pos: u64 = 0
+        while pos < n {
+            let hit = std.bytes.find_byte2(path, pos, n, '{', '}')
+            if hit >= n { break }
+            if path.byte(hit) == '}' {
+                parser_err(mut p, .InvalidOperation, ptr, "unmatched '}' in path '${path}'")
+                break
+            }
+            let close = std.bytes.find_byte2(path, hit + 1, n, '{', '}')
+            if close >= n || path.byte(close) != '}' || close == hit + 1 {
+                parser_err(mut p, .InvalidOperation, ptr, "malformed path template '${path}'")
+                break
+            }
+            let pname = path[hit + 1..close]
+            if !path_params.contains(pname) {
+                parser_err(
+                    mut p, .InvalidOperation, ptr,
+                    "path template parameter '{${pname}}' is not declared in parameters",
+                )
+            }
+            pos = close + 1
+        }
+    }
+}
