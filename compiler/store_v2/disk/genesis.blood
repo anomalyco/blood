@@ -417,30 +417,66 @@ pub enum PriorRebuild {
     },
 }
 
+@derive(Copy, Eq)
+priv enum MissingPrior { AllowUnchanged, FailSuperseded }
+
+@derive(Copy, Eq)
+priv enum PriorRecheck {
+    Ready(Option<std.sys.FileId>),
+    Unchanged,
+    WrongScope,
+}
+
 priv fn recheck_prior_store(
     flavor: std.path.PathFlavor,
-    root: str,
+    dir: str,
     root_id: Option<std.sys.FileId>,
-    expected_dir: Option<std.sys.FileId>,
+    missing: MissingPrior,
     want_scope: blood_core.ContentDigest,
-) -> Option<PriorRebuild> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+) -> PriorRecheck needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let st: std.sys.Stat = try {
-        std.sys.Fs.lstat(root)?
+        std.sys.Fs.lstat(dir)?
     } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
-            if expected_dir is .Some(_) { fail DiskFault.Superseded }
-            return .Some(.Unchanged)
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => match missing {
+            .AllowUnchanged => return .Unchanged
+            .FailSuperseded => fail DiskFault.Superseded
         }
         _ => ?
     }
     if !(st.kind is .Dir) { fail DiskFault.Corrupt }
-    if st.file_id() != root_id { fail DiskFault.Superseded }
-    match check_prior_head_state(root)? {
-        .Current | .Absent => return .Some(.Unchanged)
-        .Prior(scope) => if scope != want_scope { return .Some(.WrongScope) }
+    let actual_id = st.file_id()
+    if actual_id != root_id { fail DiskFault.Superseded }
+    match check_prior_head_state(dir)? {
+        .Current | .Absent => return .Unchanged
+        .Prior(scope) => if scope != want_scope { return .WrongScope }
     }
-    verify_prior_store_entries(flavor, root)?
-    .None
+    verify_prior_store_entries(flavor, dir)?
+    .Ready(actual_id)
+}
+
+priv fn path_is_absent(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => true
+        _ => false
+    }
+}
+
+/// Restore a set-aside directory `aside` back to `root` when `root` is absent, and
+/// remove `tmp` (then holding only `stage`) solely after that rename succeeds.
+/// `std.sys.Fs` has no no-replace rename, so non-directory `aside` entries, occupied
+/// or unstatable `root` paths, and failed renames leave `tmp` intact instead of
+/// risking overwriting a newly created file or symlink at `root` or deleting `aside`.
+/// For a directory `aside`, the OS also rejects renaming over a file, symlink, or
+/// non-empty directory at `root` (only a concurrent empty directory can race `lstat`).
+priv fn restore_aside_or_keep(aside: str, root: str, tmp: str) -> bool needs { std.sys.Fs } {
+    let .Ok(aside_st) = try std.sys.Fs.lstat(aside) else { return false }
+    if !(aside_st.kind is .Dir) || !path_is_absent(root) { return false }
+    if (try std.sys.Fs.rename(aside, root)).is_err() { return false }
+    std.sys.Fs.remove_tree(tmp) ?? ()
+    true
 }
 
 /// Replace a store at `dir` whose `HEAD` is sealed under an earlier format
@@ -453,19 +489,23 @@ priv fn recheck_prior_store(
 /// `backing.pack`, or non-UTF-8 names), locks an existing `$dir/owner` exclusively
 /// without creating it (refusing a hard link to the sibling init lock), and re-checks
 /// directory identity, `HEAD` scope, and the allowlist under the lock. Stages the new
-/// store inside an exclusive `0700` sibling directory before renaming the prior store
-/// aside, restores the prior store if installing the staged store fails (preserving
-/// the wrapper if rollback itself fails), syncs the parent directory, and removes the
-/// set-aside prior store only after the swap is synced.
+/// store inside an exclusive `0700` sibling directory, renames `dir` aside into that
+/// wrapper, and re-checks the actual set-aside directory's identity, `HEAD` scope,
+/// and lossless allowlist before installing the staged store. On a failed re-check or
+/// install, restores a set-aside directory when `dir` is absent and preserves the
+/// wrapper (never deleting `prior`) if the set-aside entry is not a directory, `dir`
+/// is occupied, or rollback fails. Syncs the parent directory and removes the wrapper
+/// only after the swap is synced.
 ///
-/// Returns `.Replaced` with the replaced and installed directory identities on swap,
-/// `.WrongScope` when `HEAD` belongs to another `(writer, branch)`, or `.Unchanged`
-/// when `dir` is absent (and unpinned), has no `HEAD`, or already holds a
-/// current-format `HEAD`. Fails closed with `DiskFault.Superseded` when `dir` does
-/// not match `expected_dir`, vanishes while `expected_dir` is `.Some`, or changes
-/// `file_id` before the re-check under `owner`, and with `DiskFault.Corrupt` on a
-/// damaged `HEAD`, symlink, non-UTF-8 name, or unexpected entry, leaving `dir`
-/// untouched.
+/// Returns `.Replaced` with the verified set-aside and installed directory identities
+/// on swap, `.WrongScope` when `HEAD` belongs to another `(writer, branch)`, or
+/// `.Unchanged` when `dir` is absent (and unpinned), has no `HEAD`, or already holds
+/// a current-format `HEAD`. Fails closed with `DiskFault.Superseded` when `dir` does
+/// not match `expected_dir`, vanishes while `expected_dir` is `.Some`, changes
+/// `file_id` before the re-check under `owner` or before being renamed aside, or
+/// cannot be restored/installed because `dir` is occupied; fails with
+/// `DiskFault.Corrupt` on a damaged `HEAD`, symlink, non-directory, non-UTF-8 name,
+/// or unexpected entry.
 pub fn reinitialize_prior_format(
     dir: str,
     writer: u64,
@@ -501,13 +541,25 @@ pub fn reinitialize_prior_format(
     }
     verify_prior_store_entries(flavor, root)?
     let owner_lock = lock_existing_owner(root, lock_id)?
-    let stop = {
-        errdefer close_optional_fd(move owner_lock)
-        recheck_prior_store(flavor, root, root_id, expected_dir, want_scope)?
+    let missing: MissingPrior = if expected_dir is .Some(_) {
+        .FailSuperseded
+    } else {
+        .AllowUnchanged
     }
-    if move stop is .Some(outcome) {
-        close_optional_fd(move owner_lock)
-        return move outcome
+    let locked_check = {
+        errdefer close_optional_fd(move owner_lock)
+        recheck_prior_store(flavor, root, root_id, missing, want_scope)?
+    }
+    match locked_check {
+        .Ready(_) => ()
+        .Unchanged => {
+            close_optional_fd(move owner_lock)
+            return .Unchanged
+        }
+        .WrongScope => {
+            close_optional_fd(move owner_lock)
+            return .WrongScope
+        }
     }
     let pid = std.sys.Process.pid()
     let tmp = std.path.join_in(flavor, parent, "$leaf.init.$pid.${std.rt.monotonic_ns()}")
@@ -530,25 +582,47 @@ pub fn reinitialize_prior_format(
     } else {
         move owner_lock
     }
-    {
+    let aside_id: Option<std.sys.FileId> = {
         defer close_optional_fd(move held)
         {
             errdefer { std.sys.Fs.remove_tree(tmp) ?? () }
-            std.sys.Fs.rename(root, aside)?
-        }
-        try {
-            std.sys.Fs.rename(staged, root)?
-        } catch {
-            err => {
-                if (try std.sys.Fs.rename(aside, root)).is_ok() {
-                    std.sys.Fs.remove_tree(tmp) ?? ()
+            try {
+                std.sys.Fs.rename(root, aside)?
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+                    if expected_dir is .Some(_) { fail DiskFault.Superseded }
+                    ?
                 }
-                fail err
+                _ => ?
             }
+        }
+        // Re-verify the exact entry moved into the exclusive `0700` wrapper so a
+        // substitution during `initialize(staged)` cannot be deleted or reported as
+        // `root_id`.
+        let aside_check = {
+            errdefer { let _ = restore_aside_or_keep(aside, root, tmp) }
+            recheck_prior_store(flavor, aside, root_id, .FailSuperseded, want_scope)?
+        }
+        let verified_id = match aside_check {
+            .Ready(id) => id
+            .Unchanged => {
+                if !restore_aside_or_keep(aside, root, tmp) { fail DiskFault.Superseded }
+                return .Unchanged
+            }
+            .WrongScope => {
+                if !restore_aside_or_keep(aside, root, tmp) { fail DiskFault.Superseded }
+                return .WrongScope
+            }
+        }
+        {
+            errdefer { let _ = restore_aside_or_keep(aside, root, tmp) }
+            if !path_is_absent(root) { fail DiskFault.Superseded }
+            std.sys.Fs.rename(staged, root)?
         }
         cuts.edge()?
         sync_directory(parent, mut cuts)?
+        verified_id
     }
     std.sys.Fs.remove_tree(tmp) ?? ()
-    .Replaced { replaced: root_id, installed: staged_id }
+    .Replaced { replaced: aside_id, installed: staged_id }
 }
