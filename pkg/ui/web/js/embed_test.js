@@ -947,11 +947,17 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
         pointerId: 1, button: 0, isPrimary: true, clientX: 5, clientY: 5, target: root, preventDefault() {},
       })
       emitEvent(root, 'pointerup', { pointerId: 1, clientX: 5, clientY: 5, target: root })
+      const extInp = env.makeEl('input')
+      env.body.appendChild(extInp)
+      env.doc.activeElement = extInp
+      const beforeExt = tabSteps.length
+      emitEvent(env.win, 'keydown', mkKey('Tab', extInp))
+      assert.equal(tabSteps.length, beforeExt)
       const inp = env.makeEl('input')
-      env.body.appendChild(inp)
-      const beforeTab = tabSteps.length
+      root.appendChild(inp)
+      env.doc.activeElement = inp
       emitEvent(env.win, 'keydown', mkKey('Tab', inp))
-      assert.equal(tabSteps.slice(beforeTab).some(s => s.kind === EV.key && s.a === 0), true)
+      assert.equal(tabSteps.slice(beforeExt).some(s => s.kind === EV.key && s.a === 0), true)
       hTab.destroy()
     }
 
@@ -1375,10 +1381,164 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
       )
       assert.equal(focusedB, false)
       assert.equal(uAccess.children.length, 1)
+      // Tab from outside leaves pointer-focus intact until focus lands on a mounted control.
+      emitEvent(uRoot, 'pointerdown', { pointerId: 9, button: 0, isPrimary: true, clientX: 5, clientY: 5, target: uRoot, preventDefault() {} })
+      emitEvent(uRoot, 'pointerup', { pointerId: 9, clientX: 5, clientY: 5, target: uRoot })
+      const uExt = envUnowned.makeEl('button'); envUnowned.body.appendChild(uExt); uExt.focus()
+      const uTab0 = uDemo.fake.calls.steps.length
+      emitEvent(envUnowned.win, 'keydown', { key: 'Tab', target: uExt, defaultPrevented: false, metaKey: false, ctrlKey: false, altKey: false, isComposing: false })
+      assert.equal(uDemo.fake.calls.steps.length, uTab0)
+      assert.equal(uAccess.classList.contains('pointer-focus'), true)
+      uAccess.children[0].focus()
+      assert.equal(uAccess.classList.contains('pointer-focus'), false)
+      assert.deepEqual(uDemo.fake.calls.steps.slice(uTab0).map(s => [s.kind, s.mods]), [[EV.key, 0], [EV.a11yAction, A11Y_ACT.focus]])
       hUnowned.destroy()
     }
 
-    // 5i. start() attaches all 7 classes, removes only added classes on teardown, and keeps announce.
+    // 5i. Single-owner input routing, duplicate/nested root rejection, and paused editor restore.
+    {
+      const env = setupEnv()
+      const rA = env.makeRoot(200, 120), rB = env.makeRoot(200, 120)
+      const hA = await mount(rA, { wasm: mod, captureScroll: true, backend: 'canvas2d' })
+      const hB = await mount(rB, { wasm: mod, captureScroll: true, backend: 'canvas2d' })
+      const accA = rA.children.find(n => n.classList.contains('blood-ui-access'))
+      const accB = rB.children.find(n => n.classList.contains('blood-ui-access'))
+      const sA = env.demos[0].fake.calls.steps, sB = env.demos[1].fake.calls.steps
+      const click = (r, id) => {
+        emitEvent(r, 'pointerdown', { pointerId: id, button: 0, isPrimary: true, clientX: 5, clientY: 5, target: r, preventDefault() {} })
+        emitEvent(r, 'pointerup', { pointerId: id, clientX: 5, clientY: 5, target: r })
+      }
+      const mkKey = (key, target) => ({
+        key, target, defaultPrevented: false, prevented: false,
+        metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, repeat: false,
+        preventDefault() { this.prevented = true; this.defaultPrevented = true },
+      })
+      click(rA, 1); click(rB, 2)
+      assert.equal(accA.classList.contains('pointer-focus'), true)
+      assert.equal(accB.classList.contains('pointer-focus'), true)
+      env.doc.activeElement = env.body
+      const nA = sA.length, nB = sB.length
+      for (const k of ['Escape', 'PageDown', 'PageUp', 'a', 'ArrowDown', 'Tab']) {
+        const e = mkKey(k, env.body)
+        emitEvent(env.win, 'keydown', e)
+        assert.equal(e.prevented, false, `body ${k} must not be claimed by mount()`)
+      }
+      assert.equal(sA.length, nA); assert.equal(sB.length, nB)
+      assert.equal(accA.classList.contains('pointer-focus'), true)
+      assert.equal(accB.classList.contains('pointer-focus'), true)
+
+      // Focused embed receives Escape and drops pointer-focus without affecting its sibling.
+      env.doc.activeElement = rA
+      const escA = mkKey('Escape', rA)
+      emitEvent(env.win, 'keydown', escA)
+      assert.equal(escA.prevented, true)
+      assert.deepEqual(sA.slice(nA).map(s => [s.kind, s.a]), [[EV.key, 27]])
+      assert.equal(accA.classList.contains('pointer-focus'), false)
+      assert.equal(sB.length, nB)
+      assert.equal(accB.classList.contains('pointer-focus'), true)
+
+      // Duplicate, descendant, and ancestor roots reject before DOM mutation or fetch.
+      const child = env.makeEl('div')
+      rA.appendChild(child)
+      const f0 = env.fetches.length, c0 = rA.children.length
+      await assert.rejects(() => mount(rA, { wasm: '/dup.wasm' }), /already has an active host/)
+      await assert.rejects(() => mount(child, { wasm: '/in.wasm' }), /nested/)
+      await assert.rejects(() => mount(env.body, { wasm: '/up.wasm' }), /nested/)
+      assert.equal(env.fetches.length, f0); assert.equal(rA.children.length, c0)
+      assert.equal(child.children.length, 0)
+      assert.equal(child.classList.contains('blood-ui-surface'), false)
+      assert.equal(env.body.classList.contains('blood-ui-surface'), false)
+
+      // Post-mount reparenting still routes bubbled pointerdown only to the nearest active root.
+      rA.appendChild(rB)
+      const capA = [], capB = []
+      rA.setPointerCapture = id => capA.push(id)
+      rB.setPointerCapture = id => capB.push(id)
+      const pA = sA.length, pB = sB.length
+      const pd = { pointerId: 3, button: 0, isPrimary: true, clientX: 5, clientY: 5, target: rB, preventDefault() {} }
+      emitEvent(rB, 'pointerdown', pd); emitEvent(rA, 'pointerdown', pd)
+      assert.deepEqual(capB, [3]); assert.deepEqual(capA, [])
+      assert.equal(sA.length, pA)
+      assert.equal(sB.slice(pB).some(s => s.kind === EV.down), true)
+      emitEvent(rB, 'pointerup', { pointerId: 3, clientX: 5, clientY: 5, target: rB })
+      hA.destroy(); hB.destroy()
+      const hChild = await mount(child, { wasm: mod, backend: 'canvas2d' })
+      hChild.destroy()
+    }
+    {
+      const ID_F = 0x303n, enc = new TextEncoder()
+      const env = setupEnv({
+        wasmFactory: () => {
+          let demo
+          demo = makeDemoWasm({
+            read_surface_controls(_h, ptr) {
+              const b = enc.encode(demo.text)
+              new Uint8Array(demo.fake.memory.buffer, ptr, STRIDE.control).fill(0)
+              const dv = new DataView(demo.fake.memory.buffer, ptr, STRIDE.control)
+              dv.setBigUint64(A11Y.id, ID_F, true)
+              dv.setFloat32(A11Y.w, 80, true); dv.setFloat32(A11Y.h, 24, true)
+              dv.setUint32(A11Y.valueAt, 0, true); dv.setUint32(A11Y.valueLen, b.length, true)
+              dv.setUint8(A11Y.role, ROLE.textField)
+              return 1
+            },
+            read_surface_names(_h, ptr, cap) {
+              const b = enc.encode(demo.text), n = Math.min(b.length, cap)
+              new Uint8Array(demo.fake.memory.buffer, ptr, n).set(b.subarray(0, n))
+              return n
+            },
+          })
+          demo.text = 'abc'; demo.sel = [1, 3]; demo.rev = 2n
+          demo.fake.headerState.focus = ID_F
+          const origStep = demo.fake.exports.step_surface
+          demo.fake.exports.step_surface = (handle, nowNs, kind, mods, a, b, hp) => {
+            demo.fake.headerState.focusRev = demo.rev
+            const rc = origStep(handle, nowNs, kind, mods, a, b, hp)
+            const dv = new DataView(demo.fake.memory.buffer, hp, 128)
+            dv.setUint32(HEADER.controls, 1, true)
+            dv.setUint32(HEADER.nameBytes, enc.encode(demo.text).length, true)
+            dv.setUint32(HEADER.selectionAnchor, demo.sel[0], true)
+            dv.setUint32(HEADER.selectionCaret, demo.sel[1], true)
+            return rc
+          }
+          return demo
+        },
+      })
+      const root = env.makeRoot(200, 100)
+      const h = await mount(root, { wasm: mod, backend: 'canvas2d' })
+      const demo = env.demos[0]
+      const inp = root.children.find(n => n.classList.contains('blood-ui-access')).children[0]
+      inp.focus()
+      assert.equal(inp.value, 'abc')
+      const edits0 = demo.fake.calls.edits.length
+      h.pause()
+      const steps0 = demo.fake.calls.steps.length
+      inp.oncompositionstart(); inp.value = 'abX'; inp.selectionStart = 3; inp.selectionEnd = 3
+      inp.oncompositionend()
+      assert.deepEqual([inp.value, inp.selectionStart, inp.selectionEnd], ['abc', 1, 3])
+      inp.value = 'abcd'; inp.selectionStart = 4; inp.selectionEnd = 4
+      inp.oninput({ isComposing: false, inputType: 'insertReplacementText' })
+      assert.deepEqual([inp.value, inp.selectionStart, inp.selectionEnd], ['abc', 1, 3])
+      assert.equal(demo.fake.calls.edits.length, edits0)
+      h.resume()
+      assert.equal(demo.fake.calls.steps.length, steps0)
+      assert.deepEqual([inp.value, inp.selectionStart, inp.selectionEnd], ['abc', 1, 3])
+
+      // Deferred sync queued during composition before pause() is restored on rejected commit.
+      inp.oncompositionstart()
+      demo.text = 'xyz'; demo.sel = [0, 2]; demo.rev = 5n
+      root.clientWidth = 220; env.observers[0].cb()
+      h.pause()
+      inp.value = 'abZ'; inp.oncompositionend()
+      assert.deepEqual([inp.value, inp.selectionStart, inp.selectionEnd], ['xyz', 0, 2])
+      assert.equal(demo.fake.calls.edits.length, edits0)
+      h.resume()
+      inp.value = 'xyz!'; inp.oninput({ isComposing: false })
+      assert.equal(demo.fake.calls.edits.length, edits0 + 1)
+      assert.equal(demo.fake.calls.edits.at(-1).basis, 5n)
+      h.destroy()
+    }
+
+    // 5j. start() attaches all 7 classes, removes only added classes on teardown, and keeps announce.
     {
       setG('navigator', {})
       const env = installHostEnv(setG)

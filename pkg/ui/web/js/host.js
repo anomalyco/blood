@@ -1019,6 +1019,31 @@ function normalizeHostOptions(surface, opts) {
   return { captureScroll, wheel, openFn, wasmOpt, isWasmUrl, injectStyle, onError: undefined, reservedKeys, rendererOpts }
 }
 
+const activeSurfacesByDoc = new WeakMap()
+const fallbackActiveSurfaces = new Set()
+const getActiveSurfaces = doc => {
+  if (!doc || (typeof doc !== 'object' && typeof doc !== 'function')) return fallbackActiveSurfaces
+  let set = activeSurfacesByDoc.get(doc)
+  if (!set) { set = new Set(); activeSurfacesByDoc.set(doc, set) }
+  return set
+}
+const nodeContains = (a, b) => {
+  if (!a || !b || typeof b !== 'object') return false
+  if (a === b) return true
+  if (typeof Node !== 'undefined' && !(b instanceof Node)) return false
+  if (typeof a.contains === 'function') return !!a.contains(b)
+  for (let cur = b.parentNode; cur; cur = cur.parentNode) if (cur === a) return true
+  return false
+}
+const nearestSurface = (surfaces, node) => {
+  if (!node) return null
+  let best = null
+  for (const s of surfaces) {
+    if (nodeContains(s, node) && (!best || nodeContains(best, s))) best = s
+  }
+  return best
+}
+
 export async function mount(root, opts = {}) {
   if (root === null || typeof root !== 'object' || root.nodeType !== 1) {
     throw TypeError('mount root must be an Element')
@@ -1053,20 +1078,17 @@ async function attachHost(surface, cfg, previewNodes) {
   const { captureScroll, wheel, openFn, wasmOpt, isWasmUrl, injectStyle, onError, reservedKeys, rendererOpts } = cfg
   const doc = surface.ownerDocument ?? (typeof document !== 'undefined' ? document : null)
   if (!preview && !doc) throw Error('mount root has no ownerDocument')
+  const surfaces = getActiveSurfaces(doc)
+  for (const other of surfaces) {
+    if (other === surface || nodeContains(other, surface) || nodeContains(surface, other)) {
+      throw Error(other === surface
+        ? 'surface root already has an active host'
+        : 'surface root cannot be nested inside or contain another active host')
+    }
+  }
   const rawHeight = surface.dataset?.height
   const fixedHeight = rawHeight && rawHeight !== 'auto' ? posFinite(Number(rawHeight)) : 0
   let restoreHeight = null
-  if (fixedHeight > 0 && surface.style) {
-    if (!preview) {
-      const hadHeight = Object.prototype.hasOwnProperty.call(surface.style, 'height')
-      const prevHeight = surface.style.height
-      restoreHeight = () => {
-        if (hadHeight || prevHeight !== undefined) surface.style.height = prevHeight
-        else delete surface.style.height
-      }
-    }
-    surface.style.height = `${fixedHeight}px`
-  }
   const addedClasses = []
   const addClassOnce = (node, cls) => {
     if (node?.classList && !node.classList.contains(cls)) {
@@ -1086,6 +1108,7 @@ async function attachHost(surface, cfg, previewNodes) {
   let releaseLiveRegions = () => {}
   let announcer = createAnnouncer(null, null)
   const removeCreatedOverlays = () => {
+    surfaces.delete(surface)
     announcer.destroy()
     if (preview) {
       for (const id of createdOverlayIds) el(id)?.remove()
@@ -1103,7 +1126,19 @@ async function attachHost(surface, cfg, previewNodes) {
     releaseLiveRegions()
     releaseHostStyle()
   }
+  surfaces.add(surface)
   try {
+    if (fixedHeight > 0 && surface.style) {
+      if (!preview) {
+        const hadHeight = Object.prototype.hasOwnProperty.call(surface.style, 'height')
+        const prevHeight = surface.style.height
+        restoreHeight = () => {
+          if (hadHeight || prevHeight !== undefined) surface.style.height = prevHeight
+          else delete surface.style.height
+        }
+      }
+      surface.style.height = `${fixedHeight}px`
+    }
     if (preview) {
       ;({ access, back, labelsEl } = previewNodes)
       ink = labelsEl.getContext('2d')
@@ -1591,8 +1626,8 @@ async function attachHost(surface, cfg, previewNodes) {
     const resolveFocusMode = (node, input, fromTab, ambiguous = false) => {
       const postBlur = blurredSinceInput
       blurredSinceInput = false
-      if (postBlur && lastInputWasPointer
-          && (fromTab || (!input && !ambiguous && isFocusVisible(node)))) {
+      if (lastInputWasPointer
+          && (fromTab || (postBlur && !input && !ambiguous && isFocusVisible(node)))) {
         lastInputWasPointer = false
         syncKeyModeOnFocus = bloodPointerMode
       }
@@ -1648,8 +1683,18 @@ async function attachHost(surface, cfg, previewNodes) {
       blurredSinceInput = false
       sync?.noteTab(false)
     }, { capture: true })
+    const inSurface = node => nodeContains(surface, node) || nodeContains(access, node) || nodeContains(accessOverlay, node)
+    const ownedByOther = node => {
+      const owner = nearestSurface(surfaces, node)
+      return owner !== null && owner !== surface
+    }
+    const ownsNode = node => {
+      if (!node) return false
+      const owner = nearestSurface(surfaces, node)
+      return owner === surface || (owner === null && inSurface(node))
+    }
     listen(surface, 'pointerdown', e => {
-      if (tornDown || paused) return
+      if (tornDown || paused || ownedByOther(e.target)) return
       lastInputWasPointer = true
       blurredSinceInput = false
       sync?.noteTab(false)
@@ -1704,7 +1749,7 @@ async function attachHost(surface, cfg, previewNodes) {
       }
     })
     listen(surface, 'pointermove', e => {
-      if (tornDown || paused) return
+      if (tornDown || paused || (pointer === null && ownedByOther(e.target))) return
       if (e.pointerType === 'touch') {
         if (pointer !== null && e.pointerId === pointer) touch.move(e, readPoint(e))
         return
@@ -1728,11 +1773,10 @@ async function attachHost(surface, cfg, previewNodes) {
     })
     listen(surface, 'lostpointercapture', onPointerCancel)
     listen(surface, 'pointercancel', onPointerCancel)
-    const inSurface = node => !!node && (surface.contains(node) || access.contains(node) || accessOverlay.contains(node))
     if (wheel !== 'none') {
       listen(surface, 'wheel', e => {
-        if (tornDown || ui.dead || paused) return
-        if (wheel === 'focused' && !inSurface(document.activeElement)) return
+        if (tornDown || ui.dead || paused || ownedByOther(e.target)) return
+        if (wheel === 'focused' && !ownsNode(document.activeElement)) return
         touch.stopFling(WHEEL_PHASE.ended)
         if (tornDown || ui.dead) return
         if (e.defaultPrevented || e.ctrlKey || e.metaKey) return
@@ -1757,6 +1801,22 @@ async function attachHost(surface, cfg, previewNodes) {
       const isTab = noMod && !e.isComposing && !e.defaultPrevented && e.key === 'Tab'
         && e.keyCode !== 229 && !isNodeComposing(e.target)
       sync?.noteTab(isTab ? e : false)
+      const active = document.activeElement
+      const targetOwner = nearestSurface(surfaces, e.target)
+      const activeOwner = nearestSurface(surfaces, active)
+      const targetIn = targetOwner === surface || (targetOwner === null && inSurface(e.target))
+      const activeIn = activeOwner === surface || (activeOwner === null && inSurface(active))
+      const otherOwns = (targetOwner !== null && targetOwner !== surface)
+        || (activeOwner !== null && activeOwner !== surface)
+      const allowRoot = preview && captureScroll && !otherOwns
+      const ownsKeys = !otherOwns
+        && (targetIn || (allowRoot && isRootTarget(e.target)))
+        && (!active || activeIn || (allowRoot && isRootTarget(active)))
+        && (targetIn || !isInteractiveOutside(e.target))
+        && (!active || activeIn || !isInteractiveOutside(active))
+      // Only the single-preview start() host keeps document-level modality sync (yielding to
+      // any mounted surface that owns target or focus); mount() embeds require ownsKeys.
+      if (!ownsKeys && !(preview && !otherOwns)) return
       let needKeyModeSync = false
       const textTarget = isTextTarget(e.target)
       const reserved = !textTarget && reservedKeys.has(e.key)
@@ -1776,12 +1836,10 @@ async function attachHost(surface, cfg, previewNodes) {
       if (e.defaultPrevented || !noMod || e.isComposing) return
       if (textTarget) { syncKeyMode(); return }
       if (reserved) return
+      if (!ownsKeys) { syncKeyMode(); return }
       if (e.key === 'PageDown' || e.key === 'PageUp') {
         syncKeyMode()
         if (e.shiftKey) return
-        const active = document.activeElement
-        if (active && !isRootTarget(active) && !inSurface(active)) return
-        if (!inSurface(e.target) && !(captureScroll && isRootTarget(e.target))) return
         // PageDown scrolls the viewport down -> negative EV_SCROLL content-motion delta.
         const delta = (e.key === 'PageDown' ? -1 : 1) * Math.round((height || 600) * 0.85)
         const sy = clampI32(delta * 16)
@@ -1791,15 +1849,7 @@ async function attachHost(surface, cfg, previewNodes) {
         }
         return
       }
-      if (access.contains(e.target) || accessOverlay.contains(e.target)) { syncKeyMode(); return }
-      const active = document.activeElement
-      const targetIn = inSurface(e.target)
-      const activeIn = inSurface(active)
-      const ownsKeys = (targetIn || (captureScroll && isRootTarget(e.target)))
-        && (!active || activeIn || (captureScroll && isRootTarget(active)))
-        && (targetIn || !isInteractiveOutside(e.target))
-        && (!active || activeIn || !isInteractiveOutside(active))
-      if (!ownsKeys) { syncKeyMode(); return }
+      if (nodeContains(access, e.target) || nodeContains(accessOverlay, e.target)) { syncKeyMode(); return }
       if (e.key === 'Escape') {
         e.preventDefault()
         if (!e.repeat) send(ev.key, e.shiftKey ? 2 : 0, 27)
@@ -1831,7 +1881,7 @@ async function attachHost(surface, cfg, previewNodes) {
     listen(window, 'resize', resize)
     bindVisualViewport(surface, {
       listen, cleanups, isActive: () => !tornDown && !paused && !ui.dead,
-      inSurface, isEditable: isEditableTarget, onResize: resize,
+      inSurface: ownsNode, isEditable: isEditableTarget, onResize: resize,
     })
     // Canvas 2D context restoration clears the backing bitmap without firing resize.
     const onContextRestored = () => {
