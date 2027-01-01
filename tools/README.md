@@ -37,5 +37,5 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 - `release-tarball-lib.sh`, `release-readme.sh` - tarball packaging and generated READMEs (tests live in `apps/bdev/release_readme_tests.blood`; archive verification lives in `blood-dev release-check`)
 - `win-release-readme.md`, `win-release-smoke.sh`, `win-release-targets.tsv` — Windows release packaging and smoke tests
 - `stage-compiler-share.sh` (`stage-compiler-share-test.sh`) — stage the `share/` directory and migration metadata for a compiler release
-- `check-packaged-std.sh`, `smoke-linux-compiler-release.sh`, `smoke-real-pkg.sh` (`smoke-real-pkg-test.sh`) — release and package smoke checks
+- `check-packaged-std.sh`, `smoke-linux-compiler-release.sh` - release smoke checks (the real-package gate lives in `blood-dev ci smoke-real-pkg`)
 - `dev-x64-oracle.sh` - development backend oracle (the arm64 query gate lives in `blood-dev ci query-arm64-test`)

@@ -145,7 +145,7 @@ In GitHub Actions:
 - uses: anomalyco/blood/.github/actions/setup-blood@v<version>
 ```
 
-It reads the `toolchain` pin and caches the compiler and fetched packages. Passing `token:` signs
+It reads `toolchain` and caches the compiler (`cache-packages` is opt-in). Passing `token:` signs
 `gh` in on the runner, so use that only on throwaway runners.
 
 Tool releases from before Anomaly Releases stay at `https://blood-lang.org/releases/<tool>/` so old

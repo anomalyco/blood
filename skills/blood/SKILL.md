@@ -15,7 +15,7 @@ Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits o
 
 > **Pre-alpha:** no back-compat pre-1.0. Backends: [Crypto and TLS](#crypto-and-tls).
 
-The `v0.0.28` snapshot matches the syntax below.
+The `v0.0.30` snapshot matches the syntax below.
 
 ## Write this
 
@@ -47,7 +47,7 @@ Closures (`v0.0.17`+): `retry() { .. }` (0-arg); parens in `if`/`while`/`match`/
 
 **First-try rules:**
 - `let` (no `let mut`); bare params borrow (`.clone()`/`move` to own; no `@derive(Clone)`).
-- `str`: `s.push(t)` (not `.push_str`). `s[a..b]` is owned `str` (`: view str` borrows); `.to_owned()` is for `view str`/`view T`.
+- `str`: `s.push(t)` (not `.push_str`). `s[a..b]` has type `str` (borrows `s`; `.clone()` to own/store, `: view str` for view); `.to_owned()` is for `view str`/`view T`.
 - `fails` calls need `?` (even in `try { f()? } catch { .. }`), `??`, `catch`, or `try f()`. No `.unwrap()` (`?`, `??`, `.unwrap_or`).
 - Struct error: `fail E {}` (`fail NotFound {}`); enum error: `fail .V`.
 - `catch` arms: qualify enum variants (unit `E.V`, not `E.V {}`; record `E.V { .. }`); no trailing `_ =>` when exhaustive.
@@ -83,7 +83,7 @@ std.Map<K,V> & std.Set<T> (prelude; K/T: Eq+Hash; Map keeps insertion order unti
   Set.new<T>()->Set<T> mut .insert(move x:T)->bool mut .remove(T)->bool .contains(T)->bool .len()->u64 .items_view()->[T]
 std.num: parse_u64(str)->u64/parse_i64(str)->i64 fails { Malformed, std.Overflow } | parse_f64(str)->f64 fails { Malformed }
   min/max(move a:T,move b:T)->T clamp(move x:T,move lo:T,move hi:T)->T | .to_u64/i64/f64/u8()
-Option<T> & Result<T,E> (try { f()? } catch { E{..}=>.. }; try f()->Result<T,E>):
+Option<T> & Result<T,E> (try { f()? } catch { E{..}=>.. }; try f()->Result<T,E> (1 err); let x:Option<T>=try f() (1+ errs)):
   .Some(v)/.None o??fb let .Some(v)=o else{..} .is_some()->bool .is_none()->bool
   move o: .unwrap_or(move fb:T)->T .map((move T)->U fails E)->Option<U> fails E
   Result: ? propagates .is_ok()->bool .is_err()->bool | move r: .ok()->Option<T> .err()->Option<E>
@@ -94,7 +94,7 @@ std.sys.Stdio/Env/Process (in Host) | std.os (Libc NOT in Host):
   Stdio: eprintln(str) | fails { std.sys.IoError }: read_in(mut std.bytes.Bytes)->u64 (0=EOF) write_out([u8])
   Env: var(str)->Option<str> arg(u64)->Option<str>
   Process: run(std.sys.command(str))->std.sys.Output fails { std.sys.IoError, std.sys.Nonzero } | std.sys.spawn_io doesn't wait
-  std.os: args()->Vec<str> needs { std.sys.Env } | print/eprint(str) needs { std.os.Libc } fails { std.os.Errno } | env(str)->str needs { std.sys.Env } fails { NotFound }
+  std.os: args()->Vec<str> needs { std.sys.Env }|print/eprint(str) needs { std.os.Libc } fails { std.os.Errno }|env(str)->str needs { std.sys.Env } fails { NotFound }
 std.json (@derive(std.Json); field @std.Json(omit_empty)): encode<T:std.Json>(T)->str decode<T:std.Json>(str)->T fails { std.json.Bad }
   Cursor.new([u8])->Cursor | fails { std.json.Bad }: .field(str)->Cursor .as_u64()->u64
   format_pretty(str)/format_pretty_with(str,PrettyOptions)->str fails { std.json.Bad } encode_pretty_into<T:std.Json>(T,PrettyOptions,mut std.bytes.Bytes)
@@ -105,19 +105,19 @@ std.Redacted<T>: .new(move T) .expose()->view T .into_inner(move r)->T .eq_bytes
 std.time: seconds/millis(i64)/nanos(u64)->Duration wall_ns()->i64 sleep(Duration) Timer.start()/.elapsed_ns()/.elapsed_ms() add/between utc/local parse_rfc3339(str)->Timestamp fails { Malformed } format_rfc3339(Timestamp)->str
 std.tasks (PoolTasks, Tasks.Deterministic): scope/fork/all/race/with_timeout Task.join/join_ok/cancel scope_token() sleep(Duration) par_map for_n_bounded | std.sync.SingleFlight<K,V,E>: .new/.share/.release/.forget/.run_shared/.run_cloned
 std.sim: SimHost (+ Sim{Tape,Clock,Net,Env}Store, SimDisk) | Env.{seed,replay,advance,partition,heal,disk_crash,set_var}
-more: std.sort.sort_by_key | std.text.ascii_lower_str/eq_ignore_ascii_case | std.enc.{hex_str,base64_str} | std.mime | std.rand | std.url | std.compress.{gzip,deflate,zstd} | @derive(cli.Command)
-tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } .close(move t) needs { std.sys.Fs } fails { std.sys.IoError } | provide { std.sys.MemFs } | UI: pkg/ui/app ui.app.run
+more: std.sort.sort_by_key|std.text.ascii_lower_str/eq_ignore_ascii_case|std.enc.{hex,base64}_{str,decode_vec}|std.mime.{from_path,sniff}|std.rand.seeded|std.url|std.compress.{gzip,deflate,zstd}|@derive(cli.Command)/cli.parse
+tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } .close(move t) needs { std.sys.Fs } fails { std.sys.IoError }|provide { std.sys.MemFs }|UI: pkg/ui/app ui.app.run
 ```
 <!-- END GENERATED: guide-std -->
 
 ## Already Exists
 
-Do not hand-roll, even small helpers: add matches with `blood pkg add <name>` to inspect via `show`/`map` (if prompted, add printed `Grant`s first, then re-run with printed flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
+Do not hand-roll, even small helpers: add matches with `blood pkg add <name>` to inspect via `show`/`map` (if prompted, add printed `Grant`s, re-run with those flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
 
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.Redacted`, `std.SecureMap`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`
-- Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: bibtex csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html epub | Archives: brotli lz4 xz zip tar snappy
-- Net: tls grpc quic jsonrpc jwt mcp s3.sigv4 | Text: regex diff fuzzy syntax grammar tree_sitter ansi text.font | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
+- Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: bibtex csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html epub jsonschema | Archives: brotli lz4 xz zip tar snappy
+- Net: tls grpc quic jsonrpc jwt mcp s3.sigv4 | Text: regex diff fuzzy syntax grammar tree_sitter ansi text.font humanize | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
 - Math/crypto/time: math blas uint kmeans bls crypto kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi objc jni walk watch verify lua
 
 ## Crypto and TLS
@@ -129,7 +129,10 @@ No default backend. `http`, `grpc`, `pg`, `redis`, `jwt` need `crypto.Crypto`/`t
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`; older Linux arm64 CPUs: `BLOOD_CPU=generic`). Start: `blood new app && cd app && blood test` (official deps: `source: .Blood`). Single-file `std` script: `blood run script.blood -- args` (add `namespace`/`unloaded` in pkg root).
+Needs **Clang 16+** (non-Windows arm64: 18+ or Apple Clang 17+; `$BLOOD_CC`; older Linux arm64
+CPUs: `BLOOD_CPU=generic`). Start: `blood new app && cd app && blood test` (official deps:
+`Dep { name: "...", source: .Blood }`). Single-file `std` script: `blood run script.blood -- args`
+(add `namespace`/`unloaded` in pkg root).
 
 ## Ownership
 
@@ -175,7 +178,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.28
+  ver=0.0.30
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;

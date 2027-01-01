@@ -517,6 +517,118 @@ priv fn x_shared_place(mut d: XG, arg: Arg, what: str, callee: Option<blood.Hash
     u.place
 }
 
+/// Whether `ty` is a slice after unwrapping refined aliases, rolling back any scratch types.
+priv fn x_ty_is_slice(mut x: XOut, ty: blood.TyId, site: blood.Site) -> bool fails { ExpandCfgStop } {
+    let saved_slots = x.env.slot.len()
+    let saved_types = x.types.nodes.len()
+    let base = x_unwrap_refined(mut x, ty, site)?
+    let bi = blood.Ordinal.index(base)
+    let is_slice = bi < x.types.nodes.len() && x.types.nodes[bi] is blood.TyNode.Slice
+    x_rollback_ty_state(mut x, saved_slots, saved_types)
+    is_slice
+}
+
+/// Copies the innermost slice ancestor of `place` into a fresh local right before `at_op` and
+/// replays the trailing steps onto it. Ownership allows rebinding a slice handle while an element
+/// loan stays live, so an eager alias pins the descriptor at acquisition time instead of
+/// re-reading the caller's handle after later arguments run.
+priv fn x_stabilize_slice(mut x: XOut, mut d: XG, place: PlaceId, at_op: OpId, what: str, callee: Option<blood.Hash>, site: blood.Site) -> PlaceId fails { ExpandCfgStop } {
+    let tail: Vec<XAliasStep> = []
+    let cur = place
+    let limit = d.g.places.rows.len()
+    let seen: u64 = 0
+    let found: Option<(PlaceId, blood.TyId)> = Option.None
+    loop {
+        let idx = blood.Ordinal.index(cur)
+        if idx >= limit || seen > limit { fail x_bad() }
+        seen += 1
+        let p = d.g.places.rows[idx]
+        let Option.Some { value: parent } = p.up else {
+            if p.steps.len() != 0 { fail x_bad() }
+            break
+        }
+        if p.steps.len() == 0 { fail x_bad() }
+        let step = p.steps[p.steps.len() - 1]
+        tail.push(XAliasStep { step, ty: p.ty })
+        let pi = blood.Ordinal.index(parent)
+        if pi >= limit { fail x_bad() }
+        let pty = d.g.places.rows[pi].ty
+        if step is Step.Element && x_ty_is_slice(mut x, pty, site)? {
+            found = Option.Some { value: (parent, pty) }
+            break
+        }
+        cur = parent
+    }
+    let Option.Some { value: (slice_place, slice_ty) } = found else { return place }
+    let (ub, uk) = try { d.locate(at_op)? } catch {
+        // `at_op` is still parked in an unread continuation tail; refuse instead of re-reading.
+        ExpandCfgStop.Gap { .. } | ExpandCfgStop.Needs { .. } =>
+            fail ExpandCfgStop.Needs { text: "${what}: a cell view argument that is not a place cannot be expanded yet", site, callee }
+    }
+    let op_span = d.g.op_span(at_op)
+    let st = d.temp(slice_ty)
+    let read_sid: UseId = blood.Ordinal.of(d.uses.len())
+    let read_id = blood.push_id(mut d.g.ops, Op.Read { dst: st, site: read_sid })
+    blood.Column.append(mut d.g.spans, op_span)
+    let _ = d.site(slice_place, Use.Value, read_id)
+    let snap = blood.push_id(mut x.locals, CfgLocal { ty: slice_ty, binder: blood.Binder.Move })
+    let snap_root = d.ix.root(mut d.g, Root.Local { local: snap }, slice_ty)
+    let fill_id = blood.push_id(mut d.g.ops, Op.Fill { dst: snap_root, src: st })
+    blood.Column.append(mut d.g.spans, op_span)
+    let old_ops = d.blocks[ub].ops.clone()
+    let next_ops: Vec<OpId> = Vec.with_capacity(old_ops.len() + 2)
+    for i: u64 in 0..uk { next_ops.push(old_ops[i]) }
+    next_ops.push(read_id)
+    next_ops.push(fill_id)
+    for i: u64 in uk..old_ops.len() { next_ops.push(old_ops[i]) }
+    d.blocks[ub].ops = move next_ops
+    let out = snap_root
+    let ti = tail.len()
+    while ti > 0 {
+        ti -= 1
+        out = d.ix.step(mut d.g, out, tail[ti].step, tail[ti].ty)
+    }
+    out
+}
+
+/// A shared interior-mutable cell place keeps its address through expansion. Indexed `Root.Local`
+/// places without `Step.Deref` (avoiding `view` deref `WriteBase` and rebindable `mut` view
+/// handles) keep their `Step.Element` projection, pin any eager slice descriptor at acquisition,
+/// and emit an eager `Lend` guard without loading cell bytes to preserve bounds checks and order.
+priv fn x_cell_place(mut x: XOut, mut d: XG, bi: u64, arg: Arg, what: str, callee: Option<blood.Hash>, span: Option<u32>) -> PlaceId fails { ExpandCfgStop } {
+    let site = x_site(span)
+    let Arg.Site { site: s } = arg else {
+        fail ExpandCfgStop.Needs { text: "${what}: a cell view argument that is not a place cannot be expanded yet", site, callee }
+    }
+    let si = blood.Ordinal.index(s)
+    let u = d.uses[si]
+    let p = d.g.place(u.place)
+    if !p.indexes() { return x_shared_place(mut d, arg, what, callee, "cell view", site)? }
+    if !(p.root is Root.Local) || p.steps.any(|st| st is Step.Deref) {
+        fail ExpandCfgStop.Needs { text: "${what}: a cell view argument that is not a place cannot be expanded yet", site, callee }
+    }
+    let oi = blood.Ordinal.index(u.op)
+    let eager = oi < d.g.ops.rows.len() && !d.dead.contains(u.op)
+        && d.g.ops.rows[oi] is Op.Read { site: rs, .. } && rs == s
+    let alias_place = if eager { x_stabilize_slice(mut x, mut d, u.place, u.op, what, callee, site)? } else { u.place }
+    let view_ty = cfg_intern_ty_into(mut x.types, mut x.tyix, blood.TyNode.View { elem: p.ty })
+    let guard = d.temp(view_ty)
+    let lend_op = Op.Intrinsic { dst: guard, row: blood.intrinsics.IntrinsicId.Lend, args: [Arg.Site { site: s }] }
+    let op_id = if eager {
+        d.drop_reads(s, Option.Some { value: u.op })
+        blood.put(mut d.g.ops, u.op, move lend_op) ?? fail x_bad()
+        // Keep the eager lend live across later argument expressions until the call site.
+        let hold = d.slot(view_ty)
+        let _ = d.op_at(blood.Ordinal.of(bi), span, Op.Fill { dst: hold, src: guard })
+        u.op
+    } else {
+        d.drop_reads(s, Option<OpId>.None)
+        d.op_at(blood.Ordinal.of(bi), span, move lend_op)
+    }
+    d.uses[si] = UseSite { place: alias_place, how: Use.View, op: op_id }
+    alias_place
+}
+
 /// Decomposes an unindexed `Root.Local` place in `g` into its root local and structural steps.
 priv fn x_extract_alias(g: Cfg, place: PlaceId) -> XAlias fails { ExpandCfgStop } {
     let steps: Vec<XAliasStep> = []
@@ -635,8 +747,10 @@ priv fn x_splice_map_locals(mut x: XOut, mut d: XG, mut m: XMap, bi: u64, src: C
             m.locals.push(XLocal.Alias { place })
         } else if param && x_cell_view(mut x, d, conventions[li], args[li], ty, site)? {
             // x_bind would snapshot the cell into a fresh local before the first atomic access.
-            let place = x_shared_place(mut d, args[li], label, callee_opt, "cell view", site)?
-            m.alias_targets.push(Option.Some { value: x_extract_alias(d.g, place)? })
+            // Indexed aliases leave alias_targets empty so nested-closure captures fail closed.
+            let place = x_cell_place(mut x, mut d, bi, args[li], label, callee_opt, span)?
+            let target: Option<XAlias> = if d.g.place_view(place).indexes() { Option.None } else { Option.Some { value: x_extract_alias(d.g, place)? } }
+            m.alias_targets.push(target)
             m.locals.push(XLocal.Alias { place })
         } else {
             let binder = if param && l.binder is blood.Binder.View { blood.Binder.Move } else { l.binder }
@@ -666,14 +780,8 @@ priv fn x_splice(mut x: XOut, mut d: XG, bi: u64, k: u64, remaining: u64, body: 
     x.in_flight += 1
     defer { x.in_flight -= 1 }
     let pc = src.header.param_count.to_u64()
-    let need_state: u64 = 0
-    let ev_counts: Vec<u64> = []
-    for e in evs {
-        let layout = evidence_layout(x.env, x.evidence, e, 0) ?? fail x_bad()
-        if layout.views > std.u64.MAX - need_state { fail x_bad() }
-        ev_counts.push(layout.views)
-        need_state += layout.views
-    }
+    let sp = try { evidence_state_plan(x.env, x.evidence, evs.view_of(), 0)? } catch { _ => fail x_bad() }
+    let need_state = sp.layout.views
     if args.len() < pc || args.len() - pc != need_state || conventions.len() != args.len() { fail x_needs_callee(body.def, "${label}: argument count differs from its parameters", site) }
     // Capture authority before x_alias replaces the reservation with SpliceMut.
     let sargs: Vec<SplicedArg> = Vec.with_capacity(args.len())
@@ -685,27 +793,26 @@ priv fn x_splice(mut x: XOut, mut d: XG, bi: u64, k: u64, remaining: u64, body: 
         })
     }
     let scaps = x_splice_capture_facts(mut x, d, args, own_def)?
-    let caller_ev_places: Vec<Vec<PlaceId>> = []
-    let caller_ev_locals: Vec<Vec<Option<blood.LocalId>>> = []
+    let ev_state_at = Map.new<u64, (u64, u64)>()
+    let ev_state_pool: Vec<(PlaceId, Option<blood.LocalId>)> = Vec.with_capacity(need_state)
     let s_at: u64 = pc
-    for n in ev_counts {
-        let ps: Vec<PlaceId> = []
-        let pls: Vec<Option<blood.LocalId>> = []
-        for _ in 0..n {
+    for node in sp.nodes {
+        let start = ev_state_pool.len()
+        for _ in 0..node.views {
             let pl = x_shared_place(mut d, args[s_at], label, Option.Some { value: body.def }, "layer state", site)?
             let pp = d.g.place(pl)
-            pls.push(match pp.root {
+            let loc: Option<blood.LocalId> = match pp.root {
                 Root.Local { local } => if pp.steps.len() == 0 { Option.Some { value: local } } else { Option.None }
                 Root.Temp | Root.Arena => Option.None
-            })
-            ps.push(pl)
+            }
+            ev_state_pool.push((pl, loc))
             s_at += 1
         }
-        caller_ev_places.push(ps)
-        caller_ev_locals.push(pls)
+        let _ = ev_state_at.insert(blood.Ordinal.index(node.id), (start, node.views))
     }
     let gen = { let sig = x.env.sig_view(x.env.slot[at.to_u64()].to_u64()); sig.generics.clone() }
-    let m = XMap { locals: [], origin: XMapOrigin.Callee, table: src.closures.clone(), self_slot: at, span: Option.Some { value: span } }
+    let caller_ev_len = x.evidence.len()
+    let m = XMap { locals: [], caller_ev_len, ev_state_at, ev_state_pool, origin: XMapOrigin.Callee, table: src.closures.clone(), self_slot: at, span: Option.Some { value: span } }
     for row in body.slots { m.slots.push(if row.to_u64() < x.env.defs.len() { Option.Some { value: x_slot_row(mut x, row)? } } else { Option<u16>.None }) }
     x_types(mut x, src.types, mut m, targs, site)?
     for e in src.evidence {
@@ -713,14 +820,10 @@ priv fn x_splice(mut x: XOut, mut d: XG, bi: u64, k: u64, remaining: u64, body: 
             blood.Evidence.Bound { param, bound } => {
                 let pos = x_bound_ev_pos(gen, evs, param, bound, site)?
                 m.evidence.push(evs[pos])
-                m.ev_state.push(caller_ev_places[pos].clone())
-                m.ev_state_locals.push(caller_ev_locals[pos].clone())
             }
             blood.Evidence.Impl { slot, args: eargs, inner } => {
                 x.evidence.push(blood.Evidence.Impl { slot: x_path(m, slot, site)?, args: [x_ty(m, t)? for t in eargs], inner: [x_ev(m, i)? for i in inner] })
                 m.evidence.push(blood.Ordinal.of(x.evidence.len() - 1))
-                m.ev_state.push([])
-                m.ev_state_locals.push([])
             }
         }
     }
@@ -967,7 +1070,7 @@ priv fn x_splice_block_copy(mut x: XOut, mut d: XG, call: OpId, closure: blood.C
         if conventions[j] is blood.Binder.Mut {
             m.locals[blood.Ordinal.index(p)] = XLocal.Alias { place: x_alias(mut d, bi, args[j], "a block", Option.None, span)? }
         } else if x_cell_view(mut x, d, conventions[j], args[j], ty, site)? {
-            m.locals[blood.Ordinal.index(p)] = XLocal.Alias { place: x_shared_place(mut d, args[j], "a block", Option.None, "cell view", site)? }
+            m.locals[blood.Ordinal.index(p)] = XLocal.Alias { place: x_cell_place(mut x, mut d, bi, args[j], "a block", Option.None, span)? }
         } else { binds.push(XBind { local: p, arg: args[j], ty, allow_view_peel: conventions[j] is blood.Binder.View }) }
     }
     let slot = d.slot(d.g.temp_ty(dst))

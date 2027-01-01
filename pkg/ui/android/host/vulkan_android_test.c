@@ -5598,10 +5598,211 @@ static int run_scene_tests(void) {
     return 0;
 }
 
+static _Alignas(VkQuadGpu) uint8_t g_vb_grow_buf[65536];
+static VkDeviceSize g_vb_grow_size = 0u;
+static int g_vb_grow_unmaps = 0;
+
+static VKAPI_ATTR VkResult VKAPI_CALL vb_stub_CreateBuffer(VkDevice d,
+    const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out) {
+    (void)d; (void)a;
+    if (ci->size > sizeof(g_vb_grow_buf)) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    g_vb_grow_size = ci->size;
+    *out = FAKE_HANDLE(VkBuffer, 99u);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL vb_stub_DestroyBuffer(
+    VkDevice d, VkBuffer b, const VkAllocationCallbacks *a) { (void)d; (void)b; (void)a; }
+static VKAPI_ATTR void VKAPI_CALL vb_stub_GetBufferMemoryRequirements(
+    VkDevice d, VkBuffer b, VkMemoryRequirements *req) {
+    (void)d; (void)b;
+    *req = (VkMemoryRequirements){ .size = g_vb_grow_size, .alignment = 16u, .memoryTypeBits = 1u };
+}
+static VKAPI_ATTR VkResult VKAPI_CALL vb_stub_AllocateMemory(VkDevice d,
+    const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out) {
+    (void)d; (void)ai; (void)a; *out = FAKE_HANDLE(VkDeviceMemory, 100u); return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL vb_stub_FreeMemory(
+    VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) { (void)d; (void)m; (void)a; }
+static VKAPI_ATTR VkResult VKAPI_CALL vb_stub_BindBufferMemory(
+    VkDevice d, VkBuffer b, VkDeviceMemory m, VkDeviceSize o) {
+    (void)d; (void)b; (void)m; (void)o; return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL vb_stub_MapMemory(VkDevice d, VkDeviceMemory m,
+    VkDeviceSize o, VkDeviceSize s, VkMemoryMapFlags fl, void **out) {
+    (void)d; (void)m; (void)o; (void)s; (void)fl; *out = g_vb_grow_buf; return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL vb_stub_UnmapMemory(VkDevice d, VkDeviceMemory m) {
+    (void)d; (void)m; g_vb_grow_unmaps++;
+}
+static VKAPI_ATTR void VKAPI_CALL vb_stub_UpdateDescriptorSets(VkDevice d, uint32_t wc,
+    const VkWriteDescriptorSet *w, uint32_t cc, const VkCopyDescriptorSet *c) {
+    (void)d; (void)wc; (void)w; (void)cc; (void)c;
+}
+
+static size_t count_non_sentinel(const uint8_t *buf, size_t n, uint8_t sentinel) {
+    size_t written = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        if (buf[i] != sentinel) written++;
+    }
+    return written;
+}
+
+static uint64_t hash_packed_image_card(const AndroidImages *store, BloodVkFrame *f, uint32_t id) {
+    QuadInst scratch[1] = {0};
+    BloodAndroidRenderer r = { .images = store, .quad_scratch = scratch };
+    ImageInst img = { .image = id, .rect = { 4, 5, 16, 12 }, .uv = { 0, 0, 1, 1 } };
+    VkDraws draws = {0};
+    (void)vk_pack_scene(&r, f, &draws, NULL, 0u, NULL, 0u, &img, 1u, NULL, 0u, NULL, 0u);
+    BloodVkTextFramePrep text = {0};
+    return card_localize_and_hash(f, &draws, &text, 1.0f, (VkExtent2D){ 32u, 32u }, 0u, 0u, 0, 0);
+}
+
+static int test_incremental_images(void) {
+    const uint8_t sentinel = 0xEEu;
+    uint8_t px_a[8], px_b[8], px_c[8], px_d[16], px_e[8], px_big[64];
+    memset(px_a, 0x11, sizeof(px_a));
+    memset(px_b, 0x22, sizeof(px_b));
+    memset(px_c, 0x33, sizeof(px_c));
+    memset(px_d, 0x44, sizeof(px_d));
+    memset(px_e, 0x55, sizeof(px_e));
+    memset(px_big, 0x66, sizeof(px_big));
+
+    AndroidImages store = {0};
+    uint32_t a = android_image_put(&store, 0, px_a, 8, 2, 1);
+    uint32_t b = android_image_put(&store, 0, px_b, 8, 2, 1);
+    uint32_t c = android_image_put(&store, 0, px_c, 8, 2, 1);
+    CHECK(a == 1u && b == 2u && c == 3u);
+    CHECK(store.slots[0].generation == 1u && store.slots[2].generation == 3u);
+
+    _Alignas(VkQuadGpu) uint8_t buf0[32 + sizeof(VkQuadGpu)];
+    _Alignas(VkQuadGpu) uint8_t buf1[32 + sizeof(VkQuadGpu)];
+    BloodVkFrame f0 = { .vb_mapped = buf0, .pixel_capacity = 32u };
+    BloodVkFrame f1 = { .vb_mapped = buf1, .pixel_capacity = 32u };
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 24u);
+    CHECK(f0.offsets[0] == 0u && f0.offsets[1] == 2u && f0.offsets[2] == 4u);
+    uint64_t hb_orig = hash_packed_image_card(&store, &f0, b);
+
+    // Pure release copies 0 bytes and leaves kept slots untouched.
+    uint64_t old_b_gen = store.slots[1].generation;
+    CHECK(android_image_release(&store, b) == 1u);
+    CHECK(store.slots[1].generation == 0u);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 0u);
+    CHECK(f0.slot_gen[1] == 0u && f0.slot_bytes[1] == 0u);
+
+    // Frame 1 uploads after release, so slot c diverges (offset 2 vs 4); card hash must match.
+    memset(buf1, sentinel, 32u);
+    vk_upload_images(&f1, &store);
+    CHECK(f1.offsets[2] == 2u && f0.offsets[2] == 4u);
+    uint64_t hc0 = hash_packed_image_card(&store, &f0, c);
+    CHECK(hc0 == hash_packed_image_card(&store, &f1, c));
+    CHECK(((VkQuadGpu *)(buf0 + 32u))[0].meta[1] == f0.offsets[2]);
+    CHECK(((VkQuadGpu *)(buf0 + 32u))[0].pad[0] == 2u);
+
+    // Release+put ABA into slot b gets a higher generation, copies 8B, and invalidates b's hash.
+    CHECK(android_image_put(&store, 0, px_e, 8, 2, 1) == b);
+    CHECK(store.slots[1].generation > old_b_gen);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 8u);
+    CHECK(f0.offsets[1] == 2u && memcmp(buf0 + 8u, px_e, 8u) == 0);
+    CHECK(hash_packed_image_card(&store, &f0, c) == hc0);
+    uint64_t hb_aba = hash_packed_image_card(&store, &f0, b);
+    CHECK(hb_aba != hb_orig);
+
+    // In-place replace of slot b copies only slot b and invalidates slot b's card hash.
+    CHECK(android_image_put(&store, b, px_b, 8, 2, 1) == b);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 8u);
+    CHECK(memcmp(buf0 + 8u, px_b, 8u) == 0);
+    CHECK(hash_packed_image_card(&store, &f0, b) != hb_aba);
+
+    // Fragmentation: [a:0..8][gap:8..16][c:16..24][gap:24..32] + 16B d triggers compaction.
+    // Prefix a stays sentinel (skipped); shifted c gets px_c from host RGBA, not sentinel vb.
+    CHECK(android_image_release(&store, b) == 1u);
+    uint32_t d = android_image_put(&store, 0, px_d, 16, 4, 1);
+    CHECK(d == b);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 8u, sentinel) == 0u);
+    CHECK(f0.offsets[0] == 0u && f0.offsets[2] == 2u && f0.offsets[d - 1u] == 4u);
+    CHECK(memcmp(buf0 + 8u, px_c, 8u) == 0);
+    CHECK(memcmp(buf0 + 16u, px_d, 16u) == 0);
+    CHECK(hash_packed_image_card(&store, &f0, c) == hc0);
+
+    // Capacity guard: store larger than pixel_capacity leaves vb and generation untouched.
+    uint64_t gen_before = f0.generation;
+    uint32_t big = android_image_put(&store, 0, px_big, 64, 4, 4);
+    CHECK(big == 4u);
+    memset(buf0, sentinel, 32u);
+    vk_upload_images(&f0, &store);
+    CHECK(count_non_sentinel(buf0, 32u, sentinel) == 0u && f0.generation == gen_before);
+    CHECK(android_image_release(&store, big) == 1u);
+
+    // vb growth/replacement, vk_destroy_vb, and blood_vk_set_images swap/NULL reset tracking.
+    BloodAndroidRenderer r;
+    init_renderer(&r);
+    r.mem_props.memoryTypeCount = 1u;
+    r.mem_props.memoryTypes[0].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    r.vk.CreateBuffer = vb_stub_CreateBuffer;
+    r.vk.DestroyBuffer = vb_stub_DestroyBuffer;
+    r.vk.GetBufferMemoryRequirements = vb_stub_GetBufferMemoryRequirements;
+    r.vk.AllocateMemory = vb_stub_AllocateMemory;
+    r.vk.FreeMemory = vb_stub_FreeMemory;
+    r.vk.BindBufferMemory = vb_stub_BindBufferMemory;
+    r.vk.MapMemory = vb_stub_MapMemory;
+    r.vk.UnmapMemory = vb_stub_UnmapMemory;
+    r.vk.UpdateDescriptorSets = vb_stub_UpdateDescriptorSets;
+    blood_vk_set_images(&r, &store);
+    vk_upload_images(&r.frames[0], &store);
+    CHECK(r.frames[0].slot_gen[0] == store.slots[0].generation);
+    memset(g_vb_grow_buf, sentinel, sizeof(g_vb_grow_buf));
+    CHECK(vk_ensure_vb(&r, &r.frames[0], 16u));
+    CHECK(r.frames[0].generation == 0u && r.frames[0].slot_gen[0] == 0u);
+    vk_upload_images(&r.frames[0], &store);
+    CHECK(count_non_sentinel(g_vb_grow_buf, r.frames[0].pixel_capacity, sentinel) == 32u);
+
+    AndroidImages other = {0};
+    CHECK(android_image_put(&other, 0, px_e, 8, 2, 1) == 1u);
+    r.card.slots[0].content = 0x11u;
+    r.card.slots[1].content = 0u;
+    blood_vk_set_images(&r, &other);
+    CHECK(r.frames[0].generation == 0u && r.frames[0].slot_gen[0] == 0u);
+    CHECK(r.card.slots[0].content == 2u && r.card.slots[1].content == 0u);
+    memset(g_vb_grow_buf, sentinel, r.frames[0].pixel_capacity);
+    vk_upload_images(&r.frames[0], &other);
+    CHECK(memcmp(g_vb_grow_buf, px_e, 8u) == 0);
+    g_vb_grow_unmaps = 0;
+    vk_destroy_vb(&r, &r.frames[0]);
+    CHECK(g_vb_grow_unmaps == 1 && r.frames[0].pixel_capacity == 0u);
+    CHECK(r.frames[0].vb_capacity == 0u && r.frames[0].generation == 0u);
+    CHECK(r.frames[0].slot_gen[0] == 0u && r.frames[0].slot_bytes[0] == 0u);
+
+    vk_upload_images(&r.frames[1], &other);
+    CHECK(r.frames[1].slot_gen[0] == other.slots[0].generation);
+    blood_vk_set_images(&r, NULL);
+    CHECK(r.images == NULL && r.frames[1].slot_gen[0] == 0u);
+
+    // Generation saturation refuses put instead of wrapping to 0.
+    other.generation = UINT64_MAX;
+    CHECK(android_image_put(&other, 0, px_a, 8, 2, 1) == 0u);
+    CHECK(android_image_release(&other, 1u) == 1u && other.generation == UINT64_MAX);
+    CHECK(android_image_release(&store, a) == 1u);
+    CHECK(android_image_release(&store, c) == 1u);
+    CHECK(android_image_release(&store, d) == 1u);
+    return 0;
+}
+
 int main(void) {
     if (test_card()) return 1;
     if (test_multi_card()) return 1;
     if (test_card_pixel_snap()) return 1;
+    if (test_incremental_images()) return 1;
     if (run_renderer_tests()) return 1;
     return run_scene_tests();
 }
