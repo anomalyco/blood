@@ -258,6 +258,7 @@ typedef struct blood_tls_conn {
     SSL *ssl;
     BIO *rbio; /* owned by ssl once SSL_set_bio runs */
     BIO *wbio; /* owned by ssl once SSL_set_bio runs */
+    STACK_OF(X509) *bypassed_chain; /* owned; retained for deny checks when verify_result != OK */
     uint8_t *alpn_wire;
     size_t alpn_len;
     int verify_err;
@@ -325,6 +326,7 @@ static void ctx_destroy(blood_tls_ctx *ctx) {
 static void conn_destroy(blood_tls_conn *c) {
     if (c == NULL) return;
     if (c->wbio != NULL) (void)BIO_reset(c->wbio);
+    if (c->bypassed_chain != NULL) sk_X509_pop_free(c->bypassed_chain, X509_free);
     if (c->ssl != NULL) SSL_free(c->ssl);
     if (c->ssl_ctx != NULL) SSL_CTX_free(c->ssl_ctx);
     if (c->server != NULL) server_release(c->server);
@@ -640,6 +642,23 @@ static int verify_record_cb(int preverify_ok, X509_STORE_CTX *xctx) {
                     c->verify_depth = d;
                     return 0;
                 }
+            }
+            /* AWS-LC's SSL_get0_verified_chain returns NULL whenever SSL_get_verify_result is
+             * not X509_V_OK, so retain the built chain (including any non-wire trust anchor) for
+             * post-handshake TrustStore.is_denied checks before draining client Finished. */
+            STACK_OF(X509) *cur = X509_STORE_CTX_get0_chain(xctx);
+            size_t cur_n = (cur != NULL) ? sk_X509_num(cur) : 0u;
+            size_t prev_n = (c->bypassed_chain != NULL) ? sk_X509_num(c->bypassed_chain) : 0u;
+            if (cur_n > prev_n) {
+                STACK_OF(X509) *copy = X509_STORE_CTX_get1_chain(xctx);
+                if (copy == NULL) {
+                    X509_STORE_CTX_set_error(xctx, X509_V_ERR_OUT_OF_MEM);
+                    c->verify_err = X509_V_ERR_OUT_OF_MEM;
+                    c->verify_depth = d;
+                    return 0;
+                }
+                if (c->bypassed_chain != NULL) sk_X509_pop_free(c->bypassed_chain, X509_free);
+                c->bypassed_chain = copy;
             }
             if (c->bypassed_verify_err == X509_V_OK) {
                 c->bypassed_verify_err = verr;
@@ -1091,6 +1110,9 @@ static int extract_peer_info(blood_tls_conn *c, uint8_t *alpn_out, size_t alpn_c
         unverified_fault = (uint16_t)mapped.code;
     }
     STACK_OF(X509) *vchain = SSL_get0_verified_chain(c->ssl);
+    if (vchain == NULL && has_unverified_fault != 0u) {
+        vchain = c->bypassed_chain;
+    }
     size_t vcount = (vchain != NULL) ? sk_X509_num(vchain) : 0u;
     STACK_OF(X509) *wchain = SSL_get_peer_cert_chain(c->ssl);
     size_t wcount = (wchain != NULL) ? sk_X509_num(wchain) : 0u;
@@ -1512,9 +1534,15 @@ int32_t blood_tls_conn_chain_cert(blood_tls_conn *c, uint32_t source, uint32_t i
     int32_t rc = STATUS_OK;
     if (c->state != STATE_ESTABLISHED) { rc = STATUS_ERR_STATE; goto done; }
     int use_wire = (source == CHAIN_WIRE) || (source == CHAIN_PRIMARY && c->unverified != 0u);
-    STACK_OF(X509) *chain = use_wire
-        ? SSL_get_peer_cert_chain(c->ssl)
-        : SSL_get0_verified_chain(c->ssl);
+    STACK_OF(X509) *chain = NULL;
+    if (use_wire) {
+        chain = SSL_get_peer_cert_chain(c->ssl);
+    } else {
+        chain = SSL_get0_verified_chain(c->ssl);
+        if (chain == NULL && source == CHAIN_VERIFIED && c->unverified != 0u) {
+            chain = c->bypassed_chain;
+        }
+    }
     size_t count = (chain != NULL) ? sk_X509_num(chain) : 0u;
     if (count == 0u || (size_t)index >= count) { rc = STATUS_ERR_INVALID_ARG; goto done; }
     X509 *cert = sk_X509_value(chain, (size_t)index);
