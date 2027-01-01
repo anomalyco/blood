@@ -1,21 +1,21 @@
 ---
 name: blood
-description: Write, test and ship Blood code, or work on the Blood compiler. Use when a task touches `.blood` files, a `package.blood` or `workspace.blood`, a Blood store directory, `@derive`, the compiler under `compiler/`, or a Blood diagnostic that needs decoding.
+description: Write, test and ship Blood code or work on the Blood compiler. Use for `.blood` files, `package.blood`/`workspace.blood`, a Blood store dir, `@derive`, `compiler/`, or decoding Blood diagnostics.
 ---
 
 # Blood
 
 Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits on default branch unless `--read-only-store`.
 
-- **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info` reads `package.lock`/workspace (+ cached manifests); preview with `blood pkg add <name> --dry-run`.
-- **No upfront dump:** do NOT `cat`/read whole `references/*.md` or `blood guide <topic>` upfront; grep one section when stuck.
+- **Before coding:** `blood pkg search <kw>` (offline), `blood map --sig 'std.*<kw>*'`, [Already Exists](#already-exists) before writing any helper (even small). `pkg info <name>` shows locked/workspace/1P catalog + sigs; preview: `blood pkg add <name> --dry-run`.
+- **No upfront dump:** don't `cat`/read whole `references/*.md` or `blood guide <topic>`; grep one section when stuck.
 - **Inner loop:** edit, `blood test` (reached code; may skip untested `main()`).
 - **Finish:** `blood check` + `blood lint`; `blood build` for binaries.
 - **Compiler/repo:** `AGENTS.md`, `docs/{compiler-workflow,style,invariants}.md`.
 
 > **Pre-alpha:** no back-compat pre-1.0. Backends: [Crypto and TLS](#crypto-and-tls).
 
-The `v0.0.28` snapshot matches the syntax below.
+The `v0.0.30` snapshot matches the syntax below.
 
 ## Write this
 
@@ -47,11 +47,11 @@ Closures (`v0.0.17`+): `retry() { .. }` (0-arg); parens in `if`/`while`/`match`/
 
 **First-try rules:**
 - `let` (no `let mut`); bare params borrow (`.clone()`/`move` to own; no `@derive(Clone)`).
-- `str`: `s.push(t)` (not `.push_str`). `s[a..b]` has type `str` (borrows `s`; `.clone()` to own/store, `: view str` for view); `.to_owned()` is for `view str`/`view T`.
+- `str`: `s.push(t)` (not `.push_str`). `s[a..b]` is `str` (borrows `s`; `.clone()` owns/stores, `: view str` for view); `.to_owned()` for `view str`/`view T`.
 - `fails` calls need `?` (even in `try { f()? } catch { .. }`), `??`, `catch`, or `try f()`. No `.unwrap()` (`?`, `??`, `.unwrap_or`).
-- Struct error: `fail E {}` (`fail NotFound {}`); enum error: `fail .V`.
-- `catch` arms: qualify enum variants (unit `E.V`, not `E.V {}`; record `E.V { .. }`); no trailing `_ =>` when exhaustive.
-- `test "..."` shares the `fn` namespace; keep test and `fn` names distinct.
+- Struct error: `fail E {}` (`fail NotFound {}`); enum: `fail .V`.
+- `catch`: qualify enum variants (unit `E.V`, not `E.V {}`; record `E.V { .. }`); no `_ =>` when exhaustive.
+- `test "..."` shares `fn` namespace; keep names distinct.
 
 ## Everyday `std` signatures
 
@@ -103,7 +103,7 @@ std.path: join(str,str)->str parent(str)->str fails { NotFound } normalize(str)-
 std.Log (default Null; needs { std.Log }): trace/debug/info/warn/error(str,fields=[]) log(Level,str,str,fields,ctx) span(str)->Span .end(move s) with_span
 std.Redacted<T>: .new(move T) .expose()->view T .into_inner(move r)->T .eq_bytes/.eq_str->bool | std.SecureMap<K,V>: .new()/.with_key(SipKey) .insert/.remove/.get/.get_cloned/.get_view/.contains
 std.time: seconds/millis(i64)/nanos(u64)->Duration wall_ns()->i64 sleep(Duration) Timer.start()/.elapsed_ns()/.elapsed_ms() add/between utc/local parse_rfc3339(str)->Timestamp fails { Malformed } format_rfc3339(Timestamp)->str
-std.tasks (PoolTasks, Tasks.Deterministic): scope/fork/all/race/with_timeout Task.join/join_ok/cancel scope_token() sleep(Duration) par_map for_n_bounded | std.sync.SingleFlight<K,V,E>: .new/.share/.release/.forget/.run_shared/.run_cloned
+std.tasks (Tasks.Live, Tasks.Deterministic): scope/fork/all/race/with_timeout Task.join/join_ok/cancel scope_token() sleep(Duration) par_map for_n_bounded | std.sync.SingleFlight<K,V,E>: .new/.share/.release/.forget/.run_shared/.run_cloned
 std.sim: SimHost (+ Sim{Tape,Clock,Net,Env}Store, SimDisk) | Env.{seed,replay,advance,partition,heal,disk_crash,set_var}
 more: std.sort.sort_by_key|std.text.ascii_lower_str/eq_ignore_ascii_case|std.enc.{hex,base64}_{str,decode_vec}|std.mime.{from_path,sniff}|std.rand.seeded|std.url|std.compress.{gzip,deflate,zstd}|@derive(cli.Command)/cli.parse
 tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } .close(move t) needs { std.sys.Fs } fails { std.sys.IoError }|provide { std.sys.MemFs }|UI: pkg/ui/app ui.app.run
@@ -112,12 +112,12 @@ tests: std.r#test.TempDir.with_prefix(str)->TempDir needs { std.sys.Env, std.sys
 
 ## Already Exists
 
-Do not hand-roll, even small helpers: add matches with `blood pkg add <name>` to inspect via `show`/`map` (if prompted, add printed `Grant`s first, then re-run with printed flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
+Do not hand-roll, even small helpers: `blood pkg add <name>`, inspect via `show`/`map` (if prompted, add printed `Grant`s and re-run with flags; `objc`/`jni`: workspace-only `Dep`). Nested pkgs/caps: [packages.md](references/packages.md).
 
 - **Common:** retry/backoff/jitter/cron: `schedule` | LRU/TTL/single-flight: `cache` | dotenv+TOML: `config` | rate limit/GCRA: `ratelimit` | pool: `pool` | HTTP/router/OpenAPI/SSE/WS: `http` | SQL: `sql` (`sql.sqlite`/`sql.pg`), `bsqlite`, `pg` | logs/metrics/traces: `log` (`std.Log` sinks), `metrics`, `otel`
 - **In `std`:** `std.Redacted`, `std.SecureMap`, `std.sync.SingleFlight`, `std.tasks`, `std.{tasks,sim}.SimClock`, `std.sys.Clock.{Test,Fixed}`
-- Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: bibtex csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html epub | Archives: brotli lz4 xz zip tar snappy
-- Net: tls grpc quic jsonrpc jwt mcp s3.sigv4 | Text: regex diff fuzzy syntax grammar tree_sitter ansi text.font | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
+- Data: kv redis parquet arrow gguf git bitmap graph sketch trie | Formats: bibtex csv toml yaml xml md pdf svg mermaid binfmt proto cbor msgpack semver html epub jsonschema | Archives: brotli lz4 xz zip tar snappy
+- Net: tls grpc quic ipc jsonrpc jwt mcp s3 | Text: regex diff fuzzy syntax grammar tree_sitter ansi text.font humanize | UI/media: ui tui terminal vt pty image audio flac ffv1 color gpu shader materials motion noise
 - Math/crypto/time: math blas uint kmeans bls crypto kzg merkle secp256k1 time timeline decimal rational | OS/tools: blood_core abi objc jni walk watch verify lua
 
 ## Crypto and TLS
@@ -129,12 +129,15 @@ No default backend. `http`, `grpc`, `pg`, `redis`, `jwt` need `crypto.Crypto`/`t
 
 ## A project
 
-Needs **Clang 16+** (`$BLOOD_CC`; older Linux arm64 CPUs: `BLOOD_CPU=generic`). Start: `blood new app && cd app && blood test` (official deps: `Dep { name: "...", source: .Blood }`). Single-file `std` script: `blood run script.blood -- args` (add `namespace`/`unloaded` in pkg root).
+Needs **Clang 16+** (non-Windows arm64: 18+ or Apple Clang 17+; `$BLOOD_CC`; older Linux arm64
+CPUs: `BLOOD_CPU=generic`). Start: `blood new app && cd app && blood test` (official deps:
+`Dep { name: "...", source: .Blood }`). Single-file `std` script: `blood run script.blood -- args`
+(add `namespace`/`unloaded` in pkg root).
 
 ## Ownership
 
 - **Zero-RC 24B buffers:** `buf<T>`/`Vec<T>`/`str` (<=23B inline); `Box<T>` 8B (4B on 32-bit); recursive enum cells uniquely owned (no RC/CoW).
-- **Sharing:** `Shared<T>`, `Channel<T>`/`Sink<T>`, `std.sys.Waker` use atomic RC. `Shared<T>` `linear` (`release*`, `try_unwrap_mutex`); `x.share()` inside `fork { .. }`. Linear `Vec`: `Vec.new_linear<T>()`, `push_linear`/`pop_linear`, `drain_with`.
+- **Sharing:** `Shared<T>`, `Channel<T>`/`Sink<T>`, `std.sys.Waker`: atomic RC. `Shared<T>` `linear` (`release*`, `try_unwrap_mutex`); `x.share()` in `fork { .. }`. Linear `Vec`: `Vec.new_linear<T>()`, `push_linear`/`pop_linear`, `drain_with`.
 - **Modes:** bare borrows; `mut` exclusive; `move` owns. Views don't keep buffers alive; own `view T` via `.to_owned()` (`.clone()` keeps view), `[T]` via `.to_vec()`.
 
 ## Naming
@@ -143,14 +146,14 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Options`/`Config`, `as_`/`
 
 ## Pitfalls
 
-- `Map`/`Set`/`OrderedMap` unseeded; use `std.SecureMap` for untrusted keys.
+- `Map`/`Set`/`OrderedMap` unseeded; `std.SecureMap` for untrusted keys.
 - `//`/`///` only (`/* */` refused); one stmt/line; empty block `{}`. `for x in mut xs` forbids aliasing `xs`.
 - Stored closures (`fn(..)`) can't capture; `layer` can't capture `mut` borrow. `defer`: structured exits, not traps.
 - `callee_facts` cascades (fix first fault); annotate untyped literals; `match` copies enum payloads (`std.crypto.Secret` for `volatile_zero`); `match move` on unboxed recursive enums deep-clones tails (`Box<T>` + `.take()` or index arena); generic `.clone()` via `get_view` -> `get_cloned(i)`; `blood test` exits `2` on 0 matches. [traps.md](references/traps.md).
 
 ## The CLI
 
-`blood --help`/`--help-all`/`VERB -h`. `check`/`test` (no `--update`)/`build` never edit files. Non-test files run sibling `*_tests.blood` + 1-hop callers (widens if none match and none refused). Bare name picking `>500` tests, or widening by `>500`, needs `--all-reaching` (`BLOOD_TEST_ALL_REACHING=1`); outside `--list`, cache hits can lift it.
+`blood --help`/`--help-all`/`VERB -h`. `check`/`test` (no `--update`)/`build` never edit files. Non-test files run sibling `*_tests.blood` + 1-hop callers (widens if none match/refused). Bare name or widening `>500` tests needs `--all-reaching` (`BLOOD_TEST_ALL_REACHING=1`); outside `--list`, cache hits can lift it.
 
 | Question | Command (`blood [--db DIR] [--store-branch NAME] ...`) |
 |---|---|
@@ -175,7 +178,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.28
+  ver=0.0.30
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;
@@ -231,6 +234,6 @@ Intel macOS: cross-compile only.
 | Definition | `blood show --docs std.sys.run_bytes std.time.parse_rfc3339` |
 | Package | `blood pkg search [q]`, `references/packages.md`, `blood map --sig 'csv.*'` |
 | Whole program | `examples/` |
-| Rules, errors, traps | grep `references/{language,errors,traps}.md` (when stuck) |
+| Rules, errors, traps | grep `references/{language,errors,traps}.md` |
 | Style, naming | `blood guide style\|naming` |
 | Upgrading | `blood guide upgrading` (`blood rewrite --to X.Y.Z [--apply]`) |

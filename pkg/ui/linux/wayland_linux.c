@@ -851,12 +851,39 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_sur
     // Report the entry point so hover and a wheel before motion hit what is under the pointer.
     push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
 }
+static void reset_ptr_axis_frame(LinuxShell *s) {
+    s->axis_val[0] = 0.0;
+    s->axis_val[1] = 0.0;
+    s->axis_disc[0] = 0;
+    s->axis_disc[1] = 0;
+    s->axis_v120[0] = 0;
+    s->axis_v120[1] = 0;
+    s->axis_source = 0u;
+    s->axis_val_mask = 0u;
+    s->axis_disc_mask = 0u;
+    s->axis_v120_mask = 0u;
+    s->axis_stop_mask = 0u;
+    s->axis_has_source = false;
+}
+static void cancel_ptr_axis(LinuxShell *s) {
+    if (s->axis_finger_mask != 0u) {
+        s->axis_finger_mask = 0u;
+        ui_linux_push(s, (HostEvent){
+            .kind = EV_SCROLL,
+            .mods = xkb_mods(s->xkb_st) | UI_WHEEL_PRECISE
+                  | (UI_WHEEL_PHASE_CANCELLED << UI_WHEEL_PHASE_SHIFT),
+            .t_ns = mono_ns(),
+        });
+    }
+    reset_ptr_axis_frame(s);
+}
 // Nothing is under a pointer that has left: the scene sees it move outside the window. As on macOS,
 // not while the button is down, when the move would drag what it holds there.
 static void pointer_left(LinuxShell *s) {
     bool dragging = s->ptr_buttons != 0u;
     s->ptr_inside = false;
     s->ptr_buttons = 0u;
+    cancel_ptr_axis(s);
     if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
@@ -894,35 +921,144 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
         push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
     }
 }
-// Wayland scrolls down by positive points; EV_SCROLL uses content-motion sign, 120 pt/notch on Linux.
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+// Cap at v8 so v9 axis_relative_direction (not wired in ptr_l) is never dispatched.
+#define UI_WL_SEAT_MAX_VER 8u
+#else
+#define UI_WL_SEAT_MAX_VER 5u
+#endif
+static inline bool wayland_axis_index(uint32_t axis, uint32_t *out) {
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) { *out = 0u; return true; }
+    if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) { *out = 1u; return true; }
+    return false;
+}
+static inline int32_t axis_add_sat(int32_t acc, int32_t v) {
+    int64_t sum = (int64_t)acc + (int64_t)v;
+    if (sum < (int64_t)INT32_MIN) return INT32_MIN;
+    if (sum > (int64_t)INT32_MAX) return INT32_MAX;
+    return (int32_t)sum;
+}
+// Wayland scrolls down/right by positive values; EV_SCROLL uses content-motion sign
+// (+a content right, +b content down), 120 pt/notch on Linux.
+static void flush_ptr_axis(LinuxShell *s) {
+    uint8_t any_delta = (uint8_t)(s->axis_val_mask | s->axis_disc_mask | s->axis_v120_mask);
+    uint8_t stop_mask = s->axis_stop_mask;
+    if (any_delta == 0u && stop_mask == 0u) {
+        reset_ptr_axis_frame(s);
+        return;
+    }
+    bool is_finger = s->axis_has_source && s->axis_source == WL_POINTER_AXIS_SOURCE_FINGER;
+    bool is_cont = s->axis_has_source && s->axis_source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    bool fine = is_finger || is_cont;
+    uint32_t mods = xkb_mods(s->xkb_st);
+    uint64_t ts = mono_ns();
+
+    int32_t fp[2] = { 0, 0 };
+    bool frac_v120 = false;
+    uint8_t moved_mask = 0u;
+    for (uint32_t i = 0u; i < 2u; i++) {
+        uint8_t bit = (uint8_t)(1u << i);
+        if ((any_delta & bit) == 0u) continue;
+        double pt = 0.0;
+        if (fine) {
+            if (s->axis_val_mask & bit) pt = -s->axis_val[i];
+        } else if (s->axis_v120_mask & bit) {
+            // 120 units == 1 detent == 120 pt; fractional steps report UI_WHEEL_PRECISE.
+            pt = -(double)s->axis_v120[i];
+            if ((s->axis_v120[i] % 120) != 0) frac_v120 = true;
+        } else if (s->axis_disc_mask & bit) {
+            pt = -(double)s->axis_disc[i] * 120.0;
+        } else if (s->axis_val_mask & bit) {
+            pt = -s->axis_val[i] * 12.0;
+        }
+        fp[i] = clamp_fp16(pt);
+        if (fp[i] != 0) moved_mask |= bit;
+    }
+
+    // Only FINGER guarantees axis_stop; cancel an active finger gesture on a non-finger delta so
+    // overscroll stretch cannot stay pinned. CONTINUOUS stays unphased for the same reason.
+    if (moved_mask != 0u && !is_finger && s->axis_finger_mask != 0u) {
+        s->axis_finger_mask = 0u;
+        ui_linux_push(s, (HostEvent){
+            .kind = EV_SCROLL,
+            .mods = mods | UI_WHEEL_PRECISE | (UI_WHEEL_PHASE_CANCELLED << UI_WHEEL_PHASE_SHIFT),
+            .t_ns = ts,
+        });
+    }
+    if (moved_mask != 0u) {
+        uint32_t wflag = (fine || frac_v120) ? UI_WHEEL_PRECISE : UI_WHEEL_NOTCH;
+        if (is_finger) {
+            uint32_t phase = s->axis_finger_mask == 0u
+                ? UI_WHEEL_PHASE_BEGAN : UI_WHEEL_PHASE_CHANGED;
+            wflag |= phase << UI_WHEEL_PHASE_SHIFT;
+        }
+        bool queued = ui_linux_push(s, (HostEvent){
+            .kind = EV_SCROLL, .mods = mods | wflag, .a = fp[1], .b = fp[0], .t_ns = ts,
+        });
+        if (is_finger && queued) s->axis_finger_mask |= moved_mask;
+    }
+    if (stop_mask != 0u && s->axis_finger_mask != 0u && (!s->axis_has_source || is_finger)) {
+        s->axis_finger_mask &= (uint8_t)~stop_mask;
+        if (s->axis_finger_mask == 0u) {
+            ui_linux_push(s, (HostEvent){
+                .kind = EV_SCROLL,
+                .mods = mods | UI_WHEEL_PRECISE | (UI_WHEEL_PHASE_ENDED << UI_WHEEL_PHASE_SHIFT),
+                .t_ns = ts,
+            });
+        }
+    }
+    reset_ptr_axis_frame(s);
+}
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
-    int32_t disc = s->axis_discrete_y;
-    s->axis_discrete_y = 0;
-    double dy = s->axis_fine
-        ? -wl_fixed_to_double(v)
-        : (disc != 0 ? -(double)disc * 120.0 : -wl_fixed_to_double(v) * 12.0);
-    uint32_t wflag = s->axis_fine ? UI_WHEEL_PRECISE : UI_WHEEL_NOTCH;
-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st) | wflag, .b = clamp_fp16(dy), .t_ns = mono_ns() });
+    uint32_t ix = 0u;
+    if (!wayland_axis_index(axis, &ix)) return;
+    s->axis_val[ix] += wl_fixed_to_double(v);
+    s->axis_val_mask |= (uint8_t)(1u << ix);
+    if (s->wl_seat_ver < 5u) flush_ptr_axis(s);
 }
 static void ptr_frame(void *d, struct wl_pointer *p) {
     (void)p;
-    ((LinuxShell *)d)->axis_discrete_y = 0;
+    flush_ptr_axis((LinuxShell *)d);
 }
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
     (void)p;
-    ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    LinuxShell *s = d;
+    s->axis_source = source;
+    s->axis_has_source = true;
 }
-static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
+static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
+    (void)p; (void)t;
+    LinuxShell *s = d;
+    uint32_t ix = 0u;
+    if (!wayland_axis_index(axis, &ix)) return;
+    s->axis_stop_mask |= (uint8_t)(1u << ix);
+}
 static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) {
     (void)p;
-    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ((LinuxShell *)d)->axis_discrete_y += v;
+    LinuxShell *s = d;
+    uint32_t ix = 0u;
+    if (!wayland_axis_index(axis, &ix)) return;
+    s->axis_disc[ix] = axis_add_sat(s->axis_disc[ix], v);
+    s->axis_disc_mask |= (uint8_t)(1u << ix);
 }
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+static void ptr_value120(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) {
+    (void)p;
+    LinuxShell *s = d;
+    uint32_t ix = 0u;
+    if (!wayland_axis_index(axis, &ix)) return;
+    s->axis_v120[ix] = axis_add_sat(s->axis_v120[ix], v);
+    s->axis_v120_mask |= (uint8_t)(1u << ix);
+}
+#endif
 static const struct wl_pointer_listener ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
     .frame = ptr_frame, .axis_source = ptr_source, .axis_stop = ptr_stop, .axis_discrete = ptr_discrete,
+#ifdef WL_POINTER_AXIS_VALUE120_SINCE_VERSION
+    .axis_value120 = ptr_value120,
+#endif
 };
 
 static void release_wl_keyboard(LinuxShell *s) {
@@ -936,6 +1072,7 @@ static void release_wl_keyboard(LinuxShell *s) {
 static void release_wl_pointer(LinuxShell *s) {
     // An unplugged mouse sends no leave.
     if (s->ptr_inside) pointer_left(s);
+    else cancel_ptr_axis(s);
     if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
     if (!s->wl_ptr) return;
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
@@ -1242,6 +1379,42 @@ UI_LINUX_INTERNAL bool sync_wayland_ui_scale(LinuxShell *s) {
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
+// UI-thread only; caller must not hold s->mu because shell_die acquires it on flush failure.
+static uint64_t wayland_apply_ime_cursor(LinuxShell *s) {
+    if (!s || !s->ti) return 0u;
+    if (!s->ti_entered) return 1u;
+    UiImeCursor next = s->ti_cursor;
+    if (next.active != 0u) {
+        float ui_sc = ui_scale_of(s);
+        if (!s->ti_enabled) {
+            zwp_text_input_v3_enable(s->ti);
+            s->ti_enabled = true;
+        }
+        float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+        float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+        float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
+        float ch_in = (isfinite(next.h) && next.h > 0.0f) ? next.h : 16.0f;
+        float cw = fminf(fmaxf(cw_in * ui_sc, 1.0f), 1000000.0f);
+        float ch = fminf(fmaxf(ch_in * ui_sc, 1.0f), 1000000.0f);
+        zwp_text_input_v3_set_cursor_rectangle(
+            s->ti,
+            (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
+        );
+    } else {
+        if (!s->ti_enabled) return 1u;
+        zwp_text_input_v3_disable(s->ti);
+        s->ti_enabled = false;
+    }
+    zwp_text_input_v3_commit(s->ti);
+    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
+        shell_die(s);
+        return 0u;
+    }
+    return 1u;
+}
+#endif
+
+#if UI_LINUX_HAS_TEXT_INPUT
 static bool ti_copy_str(UiImeBuf *dst, const char *src) {
     if (!src) {
         ui_ime_buf_clear(dst);
@@ -1251,11 +1424,19 @@ static bool ti_copy_str(UiImeBuf *dst, const char *src) {
 }
 
 static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)d; (void)ti; (void)surf;
+    (void)ti;
+    LinuxShell *s = d;
+    if (!s || (s->wl_surf && surf != s->wl_surf)) return;
+    s->ti_entered = true;
+    s->ti_enabled = false;
+    if (s->ti_cursor.active != 0u) (void)wayland_apply_ime_cursor(s);
 }
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)ti; (void)surf;
+    (void)ti;
     LinuxShell *s = d;
+    if (!s || (s->wl_surf && surf != s->wl_surf)) return;
+    s->ti_entered = false;
+    s->ti_enabled = false;
     pthread_mutex_lock(&s->mu);
     ui_linux_ti_clear_pending_locked(s);
     bool had = s->ime_preedit.len > 0u;
@@ -1277,10 +1458,12 @@ static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text,
         s->ti_preedit_pend_begin = 0;
         s->ti_preedit_pend_end = 0;
         s->ti_pending_preedit = false;
+        s->ti_preedit_failed = true;
     } else {
         s->ti_preedit_pend_begin = cb < 0 ? 0 : cb;
         s->ti_preedit_pend_end = ce < 0 ? s->ti_preedit_pend_begin : ce;
         s->ti_pending_preedit = true;
+        s->ti_preedit_failed = false;
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -1311,6 +1494,7 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
     uint64_t ts = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool commit_ok = !s->ti_commit_failed;
+    bool committed = false;
     if (commit_ok && s->ti_pending_commit && s->ti_commit_pend.len > 0u) {
         if (ui_linux_ime_queue_commit_locked(
                 s,
@@ -1318,12 +1502,7 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
                 s->ti_commit_pend.len,
                 s->ime_preedit.len > 0u,
                 ts)) {
-            if (!s->ti_pending_preedit && s->ime_preedit.len > 0u) {
-                ui_ime_buf_clear(&s->ime_preedit);
-                (void)ui_linux_push_locked(s, (HostEvent){
-                    .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
-                });
-            }
+            committed = true;
         } else {
             commit_ok = false;
         }
@@ -1343,6 +1522,11 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
         if (cb > ce) { int32_t tmp = cb; cb = ce; ce = tmp; }
         (void)ui_linux_push_locked(s, (HostEvent){
             .kind = UI_EV_PREEDIT, .mods = plen, .a = cb, .b = ce, .t_ns = ts,
+        });
+    } else if (commit_ok && (committed || !s->ti_preedit_failed) && s->ime_preedit.len > 0u) {
+        ui_ime_buf_clear(&s->ime_preedit);
+        (void)ui_linux_push_locked(s, (HostEvent){
+            .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
         });
     }
     ui_linux_ti_clear_pending_locked(s);
@@ -1510,8 +1694,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         s->wl_frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1u);
         attach_wayland_fractional_scale(s);
 #if UI_LINUX_HAS_TEXT_INPUT
-    } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
-        s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
+    } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr && ver >= 1u) {
+        s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1u);
 #endif
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         WlClipState *cs = wl_clip_find(s);
@@ -1524,7 +1708,7 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
             }
         }
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !s->wl_seat) {
-        uint32_t bind_ver = ver < 5u ? ver : 5u;
+        uint32_t bind_ver = ver < UI_WL_SEAT_MAX_VER ? ver : UI_WL_SEAT_MAX_VER;
         s->wl_seat = wl_registry_bind(reg, name, &wl_seat_interface, bind_ver);
         if (s->wl_seat) {
             s->wl_seat_ver = bind_ver;
@@ -1632,6 +1816,9 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
+    s->ti_entered = false;
+    s->ti_enabled = false;
+    s->ti_cursor = (UiImeCursor){ 0 };
 #endif
     WaylandRegistry *reg = wayland_registry(s);
     destroy_layer(reg);
@@ -1756,6 +1943,11 @@ fail:
     pthread_mutex_lock(&s->mu);
     s->head = 0u;
     s->tail = 0u;
+#if UI_LINUX_HAS_TEXT_INPUT
+    ui_linux_ti_clear_pending_locked(s);
+    ui_ime_buf_clear(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
+#endif
     pthread_mutex_unlock(&s->mu);
     return false;
 }
@@ -1997,26 +2189,9 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
 
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
-    if (!s->ti) return 0u;
-    if (next.active != 0u) {
-        float ui_sc = ui_scale_of(s);
-        zwp_text_input_v3_enable(s->ti);
-        float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
-        float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
-        float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
-        float ch_in = (isfinite(next.h) && next.h > 0.0f) ? next.h : 16.0f;
-        float cw = fminf(fmaxf(cw_in * ui_sc, 1.0f), 1000000.0f);
-        float ch = fminf(fmaxf(ch_in * ui_sc, 1.0f), 1000000.0f);
-        zwp_text_input_v3_set_cursor_rectangle(
-            s->ti,
-            (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
-        );
-    } else {
-        zwp_text_input_v3_disable(s->ti);
-    }
-    zwp_text_input_v3_commit(s->ti);
-    if (s->wl_dpy) wl_display_flush(s->wl_dpy);
-    return 1u;
+    if (!s || !s->ti) return 0u;
+    s->ti_cursor = next;
+    return wayland_apply_ime_cursor(s);
 }
 #endif
 

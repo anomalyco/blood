@@ -175,7 +175,11 @@ typedef struct LinuxShell {
 #if UI_LINUX_HAS_TEXT_INPUT
     struct zwp_text_input_manager_v3 *ti_mgr;
     struct zwp_text_input_v3         *ti;
+    bool                              ti_entered;
+    bool                              ti_enabled;
+    UiImeCursor                       ti_cursor;
     bool                              ti_pending_preedit;
+    bool                              ti_preedit_failed;
     bool                              ti_pending_commit;
     bool                              ti_commit_failed;
     UiImeBuf                          ti_preedit_pend;
@@ -195,8 +199,16 @@ typedef struct LinuxShell {
     bool                  pending_exact;      // maximized (xdg-shell requires exact geometry)
     bool                  acked_exact;        // maximized or opposite-anchored layer axis
     double                ptr_x, ptr_y;
-    bool                  axis_fine;
-    int32_t               axis_discrete_y;
+    double                axis_val[2];      // pending wl_pointer.axis (0 = V, 1 = H)
+    int32_t               axis_disc[2];     // pending wl_pointer.axis_discrete (v5..v7)
+    int32_t               axis_v120[2];     // pending wl_pointer.axis_value120 (v8)
+    uint32_t              axis_source;      // WL_POINTER_AXIS_SOURCE_* when axis_has_source
+    uint8_t               axis_val_mask;    // bit per axis with wl_pointer.axis in frame
+    uint8_t               axis_disc_mask;   // bit per axis with axis_discrete in frame
+    uint8_t               axis_v120_mask;   // bit per axis with axis_value120 in frame
+    uint8_t               axis_stop_mask;   // bit per axis with axis_stop in frame
+    uint8_t               axis_finger_mask; // active FINGER gesture axes awaiting axis_stop
+    bool                  axis_has_source;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;
@@ -282,6 +294,11 @@ typedef struct LinuxShell {
     uint64_t  quit_pending_ns;
     bool      ev_hidden_pending;
     uint64_t  ev_hidden_pending_ns;
+    bool      scroll_end_pending; // latched terminal EV_SCROLL (ENDED/CANCELLED) on saturation
+    uint32_t  scroll_end_mods;
+    uint64_t  scroll_end_ns;
+    bool      scroll_end_move_pending; // latest EV_MOVE held behind scroll_end_pending
+    HostEvent scroll_end_move;
     LinuxPosts posts;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     UiLinuxA11y *a11y;
@@ -320,7 +337,7 @@ UI_LINUX_INTERNAL int      ms_until(uint64_t when, uint64_t now);
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif
-UI_LINUX_INTERNAL void     ui_linux_push(LinuxShell *s, HostEvent ev);
+UI_LINUX_INTERNAL bool     ui_linux_push(LinuxShell *s, HostEvent ev);
 UI_LINUX_INTERNAL void     ui_linux_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
 UI_LINUX_INTERNAL int      ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout);

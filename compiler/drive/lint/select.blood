@@ -37,6 +37,25 @@ priv fn lint_subject_spans(
     }
 }
 
+/// Return `cid`'s index in `entries` when it belongs to `file` (same package and path, skipping
+/// mounted std), reusing `lint_entry_path_view` without cloning.
+priv fn lint_same_file_entry(
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    mounted_std: bool,
+    file: LintFileKey,
+    cid: blood_core.DefId,
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+) -> Option<u64> {
+    let .Some(ci) = entry_at.get_cloned(cid) else { return .None }
+    let centry = entries[ci]
+    if mounted_std && centry.id.hi == blood.query.LIBRARY_WRITER { return .None }
+    if centry.name.pkg != file.pkg { return .None }
+    if lint_entry_path_view(sites.names, decls, centry.name, decl_at) == file.path { .Some(ci) } else { .None }
+}
+
 priv fn lint_k2_same_file_name(
     sites: ImportSites,
     entries: [blood_core.DefEntry],
@@ -47,13 +66,49 @@ priv fn lint_k2_same_file_name(
     entry_at: Map<blood_core.DefId, u64>,
     decl_at: Map<blood_core.DefName, u64>,
 ) -> Option<str> {
-    let Option.Some(ci) = entry_at.get_cloned(cid) else { return Option<str>.None }
+    let .Some(ci) = lint_same_file_entry(sites, entries, decls, mounted_std, file, cid, entry_at, decl_at) else {
+        return .None
+    }
     let centry = entries[ci]
-    if mounted_std && centry.id.hi == blood.query.LIBRARY_WRITER { return Option<str>.None }
-    if centry.name.pkg != file.pkg { return Option<str>.None }
-    let cpath = lint_k2_entry_path(sites, decls, centry.name, decl_at)
-    if cpath != file.path { return Option<str>.None }
-    Option.Some(blood.declared_join(centry.name.ns, centry.name.label))
+    .Some(blood.declared_join(centry.name.ns, centry.name.label))
+}
+
+/// Sound upper bound on whether a same-file helper can transitively hash or sort, derived from
+/// `Check.SlotRefs` without loading member forms or `Check.TypedCore`. Every `true` bit is
+/// confirmed by `lint_k2_helper_facts` before attaching a `LintCalleeSummary`.
+@derive(Copy, Eq)
+priv struct LintCacheKeyBound {
+    priv may_hash: bool = false
+    priv may_sort: bool = false
+}
+
+/// Per-run helper caches for `blood lint`. `facts` stores only exact `HelperFacts` from
+/// `lint_k2_helper_facts` so `lint_k2_test_check_callees` never observes a partial entry; `bounds`
+/// and `name_bounds` hold `SlotRefs` and symbol-name upper bounds for `cache_keys` filtering.
+priv struct LintHelperCache {
+    priv facts: Map<blood_core.DefId, blood.lint.HelperFacts> = Map.new()
+    priv bounds: Map<blood_core.DefId, LintCacheKeyBound> = Map.new()
+    priv name_bounds: Map<blood_core.DefId, LintCacheKeyBound> = Map.new()
+}
+
+/// File scope shared by `SlotRefs` cache-key bound walks.
+priv struct LintHelperScope {
+    priv file: LintFileKey
+    priv mounted_std: bool
+}
+
+/// One node's direct `SlotRefs` upper bound and outgoing same-file slot references.
+priv struct LintBoundStep {
+    priv bound: LintCacheKeyBound = LintCacheKeyBound {}
+    priv same_file: Vec<blood_core.DefId> = []
+}
+
+/// Caller metadata and direct call-slot pairs for `lint_k2_attach_cache_key_pairs`.
+priv struct LintCacheKeyCaller {
+    priv id: blood_core.DefId
+    priv scope: LintHelperScope
+    priv checked: bool
+    priv pairs: Vec<(u16, blood_core.DefId)>
 }
 
 /// Direct facts and outgoing same-file edges for one `DefKind.Fn` helper. `contract_check_callees`
@@ -462,29 +517,239 @@ priv fn lint_k2_merge_cache_key_callee(
     })
 }
 
+priv fn lint_slot_name_bound(name: str) -> LintCacheKeyBound {
+    LintCacheKeyBound {
+        may_hash: blood.lint.is_cache_key_hash_slot_name(name),
+        may_sort: blood.lint.is_cache_key_sort_slot_name(name),
+    }
+}
+
+/// Cached conservative hash/sort slot bound for `id` (covering exact callee names and dotted
+/// member-call owners), avoiding repeated string clones.
+priv fn lint_name_cache_key_bound(
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    id: blood_core.DefId,
+    mut names: Map<blood_core.DefId, str>,
+    mut cache: LintHelperCache,
+) -> LintCacheKeyBound {
+    if cache.name_bounds.get_cloned(id) is .Some(bound) { return bound }
+    let bound = if names.get_view(id) is .Some(name) {
+        lint_slot_name_bound(name)
+    } else {
+        lint_slot_name_bound(lint_k2_name(entries, entry_at, id, mut names))
+    }
+    cache.name_bounds.insert(id, bound)
+    bound
+}
+
+/// Direct `SlotRefs` upper bound and same-file slot edges for `id`. Matches both exact callee
+/// names and dotted member-call owners so trait/service/type-op calls that store only the owner
+/// slot in `SlotRefs` stay conservative.
+priv fn lint_cache_key_bound_step(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    scope: LintHelperScope,
+    id: blood_core.DefId,
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+    mut names: Map<blood_core.DefId, str>,
+    mut cache: LintHelperCache,
+) -> LintBoundStep needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if scope.mounted_std && id.hi == blood.query.LIBRARY_WRITER { return LintBoundStep {} }
+    let .Some(slots) = lint_read_slot_refs(mut cs, id)? else {
+        let prod = blood.query.member_product(id, .Check)
+        // `Phase.Check` publishes `SlotRefs` iff `CheckCore.types` is `.Checked`. A `.Ready`
+        // `TypedCore` without `SlotRefs` is `.Header` (non-`Fn` or `@intrinsic` `Fn`), for which
+        // `lint_k2_helper_step` always returns empty facts.
+        if cs.output_digest(prod, .TypedCore)? is .Some(_) { return LintBoundStep {} }
+        // Unchecked or rejected `Check`: stay conservative so the exact draft scan runs.
+        return LintBoundStep { bound: LintCacheKeyBound { may_hash: true, may_sort: true } }
+    }
+    if slots.is_empty() { return LintBoundStep {} }
+    let bound = LintCacheKeyBound {}
+    let same_file: Vec<blood_core.DefId> = []
+    let seen = Set.new<blood_core.DefId>()
+    for opt in slots {
+        let .Some(lin) = opt else {
+            return LintBoundStep { bound: LintCacheKeyBound { may_hash: true, may_sort: true } }
+        }
+        let cid = blood.query.as_id(lin)
+        if !seen.insert(cid) { continue }
+        // Match `lint_k2_helper_step`: check the slot bound before skipping self-recursion.
+        let direct = lint_name_cache_key_bound(entries, entry_at, cid, mut names, mut cache)
+        if direct.may_hash { bound.may_hash = true }
+        if direct.may_sort { bound.may_sort = true }
+        if bound.may_hash && bound.may_sort { return LintBoundStep { bound } }
+        if cid == id { continue }
+        if lint_same_file_entry(sites, entries, decls, scope.mounted_std, scope.file, cid, entry_at, decl_at) is .Some {
+            same_file.push(cid)
+        }
+    }
+    LintBoundStep { bound, same_file }
+}
+
+/// Transitive same-file `SlotRefs` upper bound for `start`, reusing exact `cache.facts` entries
+/// (always `.AllChecked` in a `cache_keys`-enabled file) and `ft_propagate_helper_checks` for
+/// cycles and shared SCCs.
+priv fn lint_cache_key_bound(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    entries: [blood_core.DefEntry],
+    decls: [V2Decl],
+    scope: LintHelperScope,
+    start: blood_core.DefId,
+    entry_at: Map<blood_core.DefId, u64>,
+    decl_at: Map<blood_core.DefName, u64>,
+    mut names: Map<blood_core.DefId, str>,
+    mut cache: LintHelperCache,
+) -> LintCacheKeyBound needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if cache.facts.get_cloned(start) is .Some(facts) {
+        return LintCacheKeyBound { may_hash: facts.hashes, may_sort: facts.sorts }
+    }
+    if cache.bounds.get_cloned(start) is .Some(bound) { return bound }
+    let nodes: Vec<blood_core.DefId> = [start]
+    let node_index = Map.new<blood_core.DefId, u64>()
+    node_index.insert(start, 0)
+    let init_hash: Vec<bool> = []
+    let init_sort: Vec<bool> = []
+    let edges: Vec<Vec<u64>> = []
+    let head: u64 = 0
+    while head < nodes.len() {
+        let current = nodes[head]
+        head += 1
+        let step = lint_cache_key_bound_step(
+            mut cs, sites, entries, decls, scope, current, entry_at, decl_at, mut names, mut cache,
+        )?
+        let seed = step.bound
+        let outs: Vec<u64> = []
+        if !(seed.may_hash && seed.may_sort) {
+            for next in step.same_file {
+                let known: Option<LintCacheKeyBound> = match cache.facts.get_cloned(next) {
+                    .Some(facts) => .Some(LintCacheKeyBound { may_hash: facts.hashes, may_sort: facts.sorts })
+                    .None => cache.bounds.get_cloned(next)
+                }
+                if known is .Some(kb) {
+                    if kb.may_hash { seed.may_hash = true }
+                    if kb.may_sort { seed.may_sort = true }
+                    if seed.may_hash && seed.may_sort { break }
+                    continue
+                }
+                outs.push(lint_k2_intern_helper_node(next, mut nodes, mut node_index))
+            }
+        }
+        init_hash.push(seed.may_hash)
+        init_sort.push(seed.may_sort)
+        edges.push(if seed.may_hash && seed.may_sort { [] } else { outs })
+    }
+    let resolved_hash = blood.lint.ft_propagate_helper_checks(init_hash, edges)
+    let resolved_sort = blood.lint.ft_propagate_helper_checks(init_sort, edges)
+    for index in 0..nodes.len() {
+        cache.bounds.insert(nodes[index], LintCacheKeyBound {
+            may_hash: resolved_hash[index],
+            may_sort: resolved_sort[index],
+        })
+    }
+    LintCacheKeyBound { may_hash: resolved_hash[0], may_sort: resolved_sort[0] }
+}
+
+/// Whether `caller` may directly reference a hash callee or hash member-call owner (so
+/// `check_cache_key_root` can set `in_hash_body` and inspect `callees.sorts`). Checks `pairs`
+/// first, then `caller`'s `SlotRefs` (which holds `checked.def.slots` plus `closing`, covering
+/// dead-branch calls, trait/service/type-op owners, and `env.slot` fallback).
+priv fn lint_caller_direct_may_hash(
+    mut cs: blood.query.QuerySession,
+    entries: [blood_core.DefEntry],
+    entry_at: Map<blood_core.DefId, u64>,
+    caller: LintCacheKeyCaller,
+    mut names: Map<blood_core.DefId, str>,
+    mut cache: LintHelperCache,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if !caller.checked { return true }
+    for (_slot, cid) in caller.pairs {
+        if lint_name_cache_key_bound(entries, entry_at, cid, mut names, mut cache).may_hash {
+            return true
+        }
+    }
+    let .Some(slots) = lint_read_slot_refs(mut cs, caller.id)? else { return true }
+    for opt in slots {
+        let .Some(lin) = opt else { return true }
+        if lint_name_cache_key_bound(entries, entry_at, blood.query.as_id(lin), mut names, mut cache).may_hash {
+            return true
+        }
+    }
+    false
+}
+
+/// Join `entry`'s declared name and merge `facts` only when it carries `hashes` or `sorts`.
+priv fn lint_merge_cache_key_entry(
+    mut callees: Vec<blood.lint.LintCalleeSummary>,
+    slot: u16,
+    entry: blood_core.DefEntry,
+    path: str,
+    facts: blood.lint.HelperFacts,
+) {
+    if !facts.hashes && !facts.sorts { return }
+    let callee_name = blood.declared_join(entry.name.ns, entry.name.label)
+    lint_k2_merge_cache_key_callee(mut callees, slot, callee_name, path, facts)
+}
+
+/// Attach exact same-file `hashes` and `sorts` callee summaries for `caller`, skipping full
+/// `member_at` and `TypedCore` decodes for helpers ruled out by `SlotRefs`. `sorts`-only helpers
+/// are decoded only when `caller` can enter a hash body, since `check_cache_key_root` reads
+/// `callees.sorts` strictly under `in_hash_body`.
 priv fn lint_k2_attach_cache_key_pairs(
     mut callees: Vec<blood.lint.LintCalleeSummary>,
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
     entries: [blood_core.DefEntry],
     decls: [V2Decl],
-    mounted_std: bool,
-    file: LintFileKey,
-    self_id: blood_core.DefId,
-    pairs: [(u16, blood_core.DefId)],
+    caller: LintCacheKeyCaller,
     entry_at: Map<blood_core.DefId, u64>,
     decl_at: Map<blood_core.DefName, u64>,
     mut names: Map<blood_core.DefId, str>,
-    mut cache: Map<blood_core.DefId, blood.lint.HelperFacts>,
+    mut cache: LintHelperCache,
 ) needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    for (slot, callee_id) in pairs {
-        if callee_id == self_id { continue }
-        let .Some(callee_name) = lint_k2_same_file_name(sites, entries, decls, mounted_std, file, callee_id, entry_at, decl_at) else { continue }
-        if callee_name == "" { continue }
-        let facts = lint_k2_helper_facts(
-            mut cs, sites, entries, decls, mounted_std, file, callee_id, .AllChecked, entry_at, decl_at, mut names, mut cache,
+    if caller.pairs.is_empty() { return }
+    let caller_may_hash = false
+    let sort_only: Vec<(u16, blood_core.DefId, u64)> = []
+    for (slot, callee_id) in caller.pairs {
+        if callee_id == caller.id { continue }
+        let .Some(ci) = lint_same_file_entry(
+            sites, entries, decls, caller.scope.mounted_std, caller.scope.file, callee_id, entry_at, decl_at,
+        ) else { continue }
+        if entries[ci].name.ns == "" && entries[ci].name.label == "" { continue }
+        if cache.facts.get_cloned(callee_id) is .Some(facts) {
+            if facts.hashes { caller_may_hash = true }
+            lint_merge_cache_key_entry(mut callees, slot, entries[ci], caller.scope.file.path, facts)
+            continue
+        }
+        let bound = lint_cache_key_bound(
+            mut cs, sites, entries, decls, caller.scope, callee_id, entry_at, decl_at, mut names, mut cache,
         )?
-        lint_k2_merge_cache_key_callee(mut callees, slot, callee_name, file.path, facts)
+        if bound.may_hash {
+            let facts = lint_k2_helper_facts(
+                mut cs, sites, entries, decls, caller.scope.mounted_std, caller.scope.file,
+                callee_id, .AllChecked, entry_at, decl_at, mut names, mut cache.facts,
+            )?
+            if facts.hashes { caller_may_hash = true }
+            lint_merge_cache_key_entry(mut callees, slot, entries[ci], caller.scope.file.path, facts)
+        } else if bound.may_sort {
+            sort_only.push((slot, callee_id, ci))
+        }
+    }
+    if sort_only.is_empty() { return }
+    if !caller_may_hash && !lint_caller_direct_may_hash(mut cs, entries, entry_at, caller, mut names, mut cache)? {
+        return
+    }
+    for (slot, callee_id, ci) in move sort_only {
+        let facts = lint_k2_helper_facts(
+            mut cs, sites, entries, decls, caller.scope.mounted_std, caller.scope.file,
+            callee_id, .AllChecked, entry_at, decl_at, mut names, mut cache.facts,
+        )?
+        lint_merge_cache_key_entry(mut callees, slot, entries[ci], caller.scope.file.path, facts)
     }
 }
 
@@ -681,7 +946,7 @@ priv struct LintWave2Input {
     priv def_hash: blood.Hash
 }
 
-/// One finished definition lint result, merged in exact slot order.
+/// One finished definition lint result; ordered outputs merge in catalog order.
 priv struct LintBatchDone {
     priv id: blood_core.DefId
     priv name: blood_core.DefName
@@ -742,8 +1007,8 @@ priv enum LintWave2Out {
     NeedTestCallees(LintPendingSubject)
 }
 
-/// One active Wave 2 lint job, compacted in ascending candidate order so pool chunks cover only
-/// real work and results merge in order without copying back through `LintK2Slot`.
+/// One active Wave 2 lint job, compacted in batch slot order so pool chunks cover only real work
+/// without copying back through `LintK2Slot`; ordered outputs merge in catalog order.
 priv struct LintWave2Job {
     priv w2: Option<LintWave2Input>
     priv slins: Vec<Option<blood.ingest.Lineage>>
@@ -767,7 +1032,7 @@ priv fn lint_k2_batch_wave1(
     mut slot: LintK2Slot,
     mounted_std: bool,
     sel_names: Option<Set<str>>,
-    sites: ImportSites,
+    site_names: Map<blood_core.DefName, ImportSite>,
 ) {
     let raw_opt = move slot.raw_form
     slot.raw_form = Option.None
@@ -828,7 +1093,7 @@ priv fn lint_k2_batch_wave1(
         slot.skip_lint = true
         return
     }
-    let path = match sites.names.get_view(slot.name) { Option.Some(s) => s.path.clone(), Option.None => "" }
+    let path = match site_names.get_view(slot.name) { Option.Some(s) => s.path.clone(), Option.None => "" }
     let full = blood.declared_join(slot.name.ns, slot.name.label)
     let key = lint_k2_key(input.visibility, path, full)
     if sel_names is .Some(sn) && !sn.contains(key) {
@@ -870,7 +1135,8 @@ priv fn lint_k2_batch_wave1(
 }
 
 /// Collects `DefId`s of public `std.text` ASCII byte helpers (`is_ascii_*`, `ascii_lower`,
-/// `ascii_upper`) declared in a trusted `PackageTrust.Std` `std` package so
+/// `ascii_upper`) and `std.enc` ASCII hex-digit helpers (`hex_digit_in`, `hex_digit_lower`,
+/// `hex_digit_upper`) declared in a trusted `PackageTrust.Std` `std` package so
 /// `unsafe_text_push_byte` never trusts a private or user-package binding sharing the same name.
 priv fn lint_trusted_std_ascii_fns(
     mut cs: blood.query.QuerySession,
@@ -878,7 +1144,9 @@ priv fn lint_trusted_std_ascii_fns(
 ) -> Set<blood_core.DefId> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let trusted = Set.new<blood_core.DefId>()
     for e in entries {
-        if e.name.pkg != "std" || !e.name.label.contains("ascii_") { continue }
+        if e.name.pkg != "std" { continue }
+        // Coarse superset of `blood.lint.is_std_ascii_fn_name` to skip `declared_join` allocs.
+        if !e.name.label.contains("ascii_") && !e.name.label.contains("hex_digit_") { continue }
         let full = blood.declared_join(e.name.ns, e.name.label)
         if !blood.lint.is_std_ascii_fn_name(full) { continue }
         if cs.member_at(e.id)? is .Some(mi)
@@ -1043,7 +1311,7 @@ priv fn lint_env_same_pkg_pub_rows(
 priv fn lint_k2_batch_wave2(
     mut job: LintWave2Job,
     contracts: LintContractCache,
-    sites: ImportSites,
+    site_text: ImportSiteText,
     entries: [blood_core.DefEntry],
     entry_at: Map<blood_core.DefId, u64>,
     wiring: Map<blood_core.DefId, blood.lint.Wiring>,
@@ -1085,7 +1353,7 @@ priv fn lint_k2_batch_wave2(
         }
         env.names = env_names
     }
-    let ctx = sites.context(name)
+    let ctx = import_site_context(site_text, name)
     let source = match ctx { Option.Some(c) => c.item_text.clone(), Option.None => "" }
     let span_mode: LintSpanMode = if checked is .Some { .Checked } else { .Unchecked }
     let (expr_spans, source_prefix) = lint_subject_spans(ctx, path, source, cfg, span_mode)
@@ -1273,7 +1541,7 @@ priv fn lint_k2_stream_one(
     sel_names: Option<Set<str>>,
     cfg: blood.lint.LintConfig,
     mut callee_facts: Map<blood_core.DefId, blood.lint.LintCalleeFacts>,
-    mut helper_facts: Map<blood_core.DefId, blood.lint.HelperFacts>,
+    mut helper_facts: LintHelperCache,
 ) -> Option<LintBatchDone> needs { std.sys.Fs } fails { blood.query.QueryFault } {
     let Option.Some(m) = lint_k2_decode_member(mut cs, sites, entries, entry, mounted_std, is_test, entry_at, mut names)? else {
         return Option<LintBatchDone>.None
@@ -1352,16 +1620,26 @@ priv fn lint_k2_stream_one(
         if test_body is Option.Some(body) && blood.lint.test_needs_callee_checks(subject, body, cfg) {
             let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
             let mode = blood.lint.cache_key_helper_mode(cfg, file.path)
-            subject.callees = lint_k2_test_check_callees(mut cs, sites, entries, decls, mounted_std, file, mode, entry_at, decl_at, mut names, mut helper_facts, subject, body)?
+            subject.callees = lint_k2_test_check_callees(mut cs, sites, entries, decls, mounted_std, file, mode, entry_at, decl_at, mut names, mut helper_facts.facts, subject, body)?
         } else if blood.lint.cache_key_needs_callees(cfg, subject.path, subject.def) {
-            let file = LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() }
             let pairs = lint_k2_cache_key_call_pairs(subject.def, subject.checked, { index =>
                 lint_k2_env_lineage(subject.env, index)
             })
-            lint_k2_attach_cache_key_pairs(
-                mut subject.callees, mut cs, sites, entries, decls, mounted_std, file, m_id,
-                pairs.view_of(), entry_at, decl_at, mut names, mut helper_facts,
-            )?
+            if !pairs.is_empty() {
+                let caller = LintCacheKeyCaller {
+                    id: m_id,
+                    scope: LintHelperScope {
+                        file: LintFileKey { path: subject.path.clone(), pkg: entry.name.pkg.clone() },
+                        mounted_std,
+                    },
+                    checked: subject.checked is .Some,
+                    pairs,
+                }
+                lint_k2_attach_cache_key_pairs(
+                    mut subject.callees, mut cs, sites, entries, decls, caller,
+                    entry_at, decl_at, mut names, mut helper_facts,
+                )?
+            }
         }
     }
     let fallback_slots: Vec<str> = if subject.presentation is .None && blood.lint.cache_key_needs_domains(cfg, subject.path) {
@@ -1391,15 +1669,67 @@ priv fn lint_k2_stream_report(
     decl_at: Map<blood_core.DefName, u64>,
     mut names: Map<blood_core.DefId, str>,
 ) -> (blood.lint.LintReport, Vec<LintExprFix>, Map<str, blood.diag.DiagSpanContext>, Map<str, str>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
-    let width = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+    let width = provide { std.tasks.Tasks = std.tasks.Tasks.Live } { std.tasks.Tasks.width() }
     lint_k2_stream_report_with(
         mut cs, sites, entries, decls, mounted_std, target_paths, sel_names, wiring, cfg, entry_at, decl_at, mut names, width,
     )?
 }
 
+/// Sort `cands` by `(blocks[i], cands[i])` (`.None` first) when `blocks` is not already
+/// non-decreasing. Returns `true` only when `cands` was reordered.
+priv fn lint_order_cands_by_blocks(blocks: [Option<u32>], mut cands: Vec<u64>) -> bool {
+    if cands.len() < 2u64 || blocks.len() != cands.len() { return false }
+    let unsorted = for i in 1u64..blocks.len() {
+        if cmp_opt(blocks[i], blocks[i - 1u64]) is .Less { break true }
+    } else { false }
+    if !unsorted { return false }
+    let keyed: Vec<(Option<u32>, u64)> = Vec.with_capacity(cands.len())
+    for i in 0..cands.len() { keyed.push((blocks[i], cands[i])) }
+    keyed.sort_by({ a: (Option<u32>, u64), b: (Option<u32>, u64) =>
+        match cmp_opt(a.0, b.0) {
+            .Equal => a.1.cmp(b.1)
+            ord => ord
+        }
+    })
+    for i in 0..keyed.len() { cands[i] = keyed[i].1 }
+    true
+}
+
+/// Group stream-lint candidates by their stored `Check.TypedCore` block id (tie-breaking on
+/// catalog index) so batches scan each `.Body` block once instead of thrashing `cache.blocks`.
+priv fn lint_order_cands_for_stream(
+    mut cs: blood.query.QuerySession,
+    entries: [blood_core.DefEntry],
+    mut cands: Vec<u64>,
+) -> bool needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    if cands.len() < 2u64 { return false }
+    let prods: Vec<blood_core.Product> = Vec.with_capacity(cands.len())
+    for ei in cands {
+        prods.push(blood.query.member_product(entries[ei].id, blood_core.Phase.Check))
+    }
+    let blocks = cs.output_blocks(prods.view_of(), blood_core.Facet.TypedCore)?
+    lint_order_cands_by_blocks(blocks.view_of(), mut cands)
+}
+
+/// Whether `lint_k2_apply_one` records any order-sensitive output for `done`.
+/// Results returning `false` only insert into membership-only `Set`s and apply immediately.
+priv fn lint_done_has_ordered_output(
+    done: LintBatchDone,
+    cfg: blood.lint.LintConfig,
+    domains: LintDomainState,
+    shared_core: LintSharedCoreState,
+) -> bool {
+    done.rcpt.findings.len() != 0
+        || (done.wired is blood.lint.Wiring.TestOnly && !blood.lint.LintConfig.is_allowed(cfg, blood.lint.RuleId.UnwiredExport))
+        || (domains.enabled && done.domains.len() != 0)
+        || (shared_core.enabled && done.shared_core_target is .Some)
+}
+
 /// Width-parameterized stream report: candidates below `LINT_PAR_MIN` take the exact serial
-/// path; larger runs batch fetch, pure decode, ordered env/error resolution, parallel intrinsic
-/// lint with cache-backed envs, and ordered merge, producing the same bytes at any width.
+/// path; larger runs visit candidates in `(TypedCore block, catalog index)` order on warm
+/// caches (identical at every width), batch fetch, pure decode, env/error resolution, and
+/// parallel intrinsic lint with cache-backed envs, then merge order-sensitive results in
+/// exact catalog index order so clean runs produce the same bytes at any width.
 priv fn lint_k2_stream_report_with(
     mut cs: blood.query.QuerySession,
     sites: ImportSites,
@@ -1420,7 +1750,7 @@ priv fn lint_k2_stream_report_with(
     let contexts = Map.new<str, blood.diag.DiagSpanContext>()
     let finding_paths = Map.new<str, str>()
     let callee_facts = Map.new<blood_core.DefId, blood.lint.LintCalleeFacts>()
-    let helper_facts = Map.new<blood_core.DefId, blood.lint.HelperFacts>()
+    let helper_facts = LintHelperCache {}
     let domain_state = LintDomainState { enabled: cfg.cache_keys && !blood.lint.LintConfig.is_allowed(cfg, .CacheKeyDuplicateDomain) }
     let shared_core = LintSharedCoreState { enabled: blood.lint.shared_core_enabled(cfg) }
     let domain_scan: LintDomainScan = if target_paths is .Some || sel_names is .Some { .Scoped } else { .FullBranch }
@@ -1485,6 +1815,13 @@ priv fn lint_k2_stream_report_with(
             }
         }
     }
+    let reordered = lint_order_cands_for_stream(mut cs, entries, mut cands)?
+    let deferred: Vec<(u64, LintBatchDone)> = []
+    let batch_cap = std.num.min(cands.len(), LINT_BATCH_SIZE)
+    let slots: Vec<LintK2Slot> = Vec.with_capacity(batch_cap)
+    // Declared after `contracts` so `w2_jobs` drops before `contracts` on early `?` exit,
+    // and cleared at the end of every batch before the next `lint_contracts_insert`.
+    let w2_jobs: Vec<LintWave2Job> = Vec.with_capacity(batch_cap)
     let lo = 0u64
     while lo < cands.len() {
         let hi = if cands.len() - lo < LINT_BATCH_SIZE { cands.len() } else { lo + LINT_BATCH_SIZE }
@@ -1499,7 +1836,7 @@ priv fn lint_k2_stream_report_with(
             }
             cs.prefetch_outputs(prefetch_prods.view_of(), [blood_core.Facet.Signature, blood_core.Facet.Fields, blood_core.Facet.TypedCore])?
         }
-        let slots: Vec<LintK2Slot> = Vec.with_capacity(hi - lo)
+        slots.clear()
         let fetch_err: Option<blood.query.QueryFault> = Option.None
         for ci in lo..hi {
             let entry_idx = cands[ci]
@@ -1571,19 +1908,20 @@ priv fn lint_k2_stream_report_with(
         if width > 1 && slots.len() >= LINT_PAR_MIN {
             let all: [LintK2Slot] = slots.view_of_mut()
             let chunk = lint_chunk_len(width, all.len())
-            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let site_names = sites.names
+            provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                 std.tasks.par_for_chunks_mut<LintK2Slot>(mut all, chunk, |_c: u64, mut part: [LintK2Slot]| -> () {
                     for slot in mut part {
-                        lint_k2_batch_wave1(mut slot, mounted_std, sel_names, sites)
+                        lint_k2_batch_wave1(mut slot, mounted_std, sel_names, site_names)
                     }
                 })
             }
         } else {
             for slot in mut slots {
-                lint_k2_batch_wave1(mut slot, mounted_std, sel_names, sites)
+                lint_k2_batch_wave1(mut slot, mounted_std, sel_names, sites.names)
             }
         }
-        let w2_jobs: Vec<LintWave2Job> = Vec.with_capacity(slots.len())
+        w2_jobs.clear()
         for si in 0..slots.len() {
             let err_opt = std.mem.replace<Option<blood.query.QueryFault>>(mut slots[si].err, Option.None)
             match err_opt {
@@ -1639,19 +1977,29 @@ priv fn lint_k2_stream_report_with(
                     )?
                 }
                 if blood.lint.cache_key_needs_callees(cfg, item.path, item.def) {
-                    let file = LintFileKey { path: item.path.clone(), pkg: item.name.pkg.clone() }
                     let pairs = lint_k2_cache_key_call_pairs(item.def, item.checked, { index =>
                         lint_k2_slice_lineage(slins.view_of(), index)
                     })
-                    lint_k2_attach_cache_key_pairs(
-                        mut job_callees, mut cs, sites, entries, decls, mounted_std, file, item.id,
-                        pairs.view_of(), entry_at, decl_at, mut names, mut helper_facts,
-                    )?
+                    if !pairs.is_empty() {
+                        let caller = LintCacheKeyCaller {
+                            id: item.id,
+                            scope: LintHelperScope {
+                                file: LintFileKey { path: item.path.clone(), pkg: item.name.pkg.clone() },
+                                mounted_std,
+                            },
+                            checked: item.checked is .Some,
+                            pairs,
+                        }
+                        lint_k2_attach_cache_key_pairs(
+                            mut job_callees, mut cs, sites, entries, decls, caller,
+                            entry_at, decl_at, mut names, mut helper_facts,
+                        )?
+                    }
                 }
             }
             w2_jobs.push(LintWave2Job { w2, slins, shashes, callees: job_callees })
         }
-        slots = []
+        slots.clear()
         if fetch_err is Option.Some(fault) { fail fault }
         if need_same_pkg_pub && !w2_jobs.is_empty() {
             for j in w2_jobs {
@@ -1679,12 +2027,16 @@ priv fn lint_k2_stream_report_with(
         if width > 1 && w2_jobs.len() >= LINT_PAR_MIN {
             let all: [LintWave2Job] = w2_jobs.view_of_mut()
             let chunk = lint_chunk_len(width, all.len())
-            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let site_names = sites.names
+            let site_anchors = sites.anchors
+            let site_payloads = sites.payloads
+            provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                 std.tasks.par_for_chunks_mut<LintWave2Job>(mut all, chunk, |_c: u64, mut part: [LintWave2Job]| -> () {
                     let local_names = Map.new<blood_core.DefId, str>()
                     for job in mut part {
+                        let site_text = ImportSiteText { names: site_names, anchors: site_anchors, payloads: site_payloads }
                         lint_k2_batch_wave2(
-                            mut job, contracts, sites, entries, entry_at, wiring,
+                            mut job, contracts, site_text, entries, entry_at, wiring,
                             trusted_ascii_fns, pkg_infos, pub_vis, cfg, mut local_names,
                         )
                     }
@@ -1694,7 +2046,7 @@ priv fn lint_k2_stream_report_with(
             let local_names = Map.new<blood_core.DefId, str>()
             for job in mut w2_jobs {
                 lint_k2_batch_wave2(
-                    mut job, contracts, sites, entries, entry_at, wiring,
+                    mut job, contracts, import_site_text(sites), entries, entry_at, wiring,
                     trusted_ascii_fns, pkg_infos, pub_vis, cfg, mut local_names,
                 )
             }
@@ -1708,7 +2060,7 @@ priv fn lint_k2_stream_report_with(
                 let mode = blood.lint.cache_key_helper_mode(cfg, file.path)
                 pt.subject.callees = lint_k2_test_check_callees(
                     mut cs, sites, entries, decls, mounted_std, file, mode,
-                    entry_at, decl_at, mut names, mut helper_facts, pt.subject, body,
+                    entry_at, decl_at, mut names, mut helper_facts.facts, pt.subject, body,
                 )?
             }
             pending_tests.push((ji, .NeedTestCallees(move pt)))
@@ -1716,7 +2068,7 @@ priv fn lint_k2_stream_report_with(
         if width > 1 && pending_tests.len() >= LINT_PAR_MIN {
             let all_pt: [(u64, LintWave2Out)] = pending_tests.view_of_mut()
             let chunk = lint_chunk_len(width, all_pt.len())
-            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
                 std.tasks.par_for_chunks_mut<(u64, LintWave2Out)>(mut all_pt, chunk, |_c: u64, mut part: [(u64, LintWave2Out)]| -> () {
                     for row in mut part {
                         if std.mem.replace(mut row.1, .Empty) is .NeedTestCallees(pt) {
@@ -1733,12 +2085,26 @@ priv fn lint_k2_stream_report_with(
                 }
             }
         }
-        for job in move w2_jobs {
-            if move job.out is .Done(done) {
-                lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+        for ji in 0..w2_jobs.len() {
+            if std.mem.replace(mut w2_jobs[ji].out, .Empty) is .Done(done) {
+                if reordered && lint_done_has_ordered_output(done, cfg, domain_state, shared_core) {
+                    let pos = entry_at.get_cloned(done.id) ?? 0u64
+                    deferred.push((pos, move done))
+                } else {
+                    lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+                }
             }
         }
+        w2_jobs.clear()
         lo = hi
+    }
+    w2_jobs = []
+    slots = []
+    if !deferred.is_empty() {
+        deferred.sort_by({ a: (u64, LintBatchDone), b: (u64, LintBatchDone) => a.0.cmp(b.0) })
+        for (_, done) in move deferred {
+            lint_k2_apply_one(move done, cfg, mut report, mut expr_fixes, mut contexts, mut finding_paths, mut domain_state, mut shared_core)
+        }
     }
     lint_k2_finish_duplicate_domains(
         mut domain_state, mut cs, sites, entries, decls, mounted_std, domain_scan,

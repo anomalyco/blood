@@ -129,6 +129,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     };
     private Boolean darkIcons;
     private WindowInsets edges;
+    private int legacyStableLeft, legacyStableTop, legacyStableRight, legacyStableBottom;
     private int animations;
     // Only accessed by the render thread, including during save and detach.
     private long token;
@@ -537,7 +538,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         });
         accessChanged();
         cancelImeStep();
-        edges = null;
+        resetEdges();
         updateEdges(getRootWindowInsets());
         requestFrame();
     }
@@ -652,8 +653,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             pendingImeUpper = null;
         }
         imeAnimations = 0;
+        editor.resetSession();
         cancelImeStep();
-        editor.commitImeMove(false);
+        resetEdges();
         animations = 0;
         rateHintKind = RATE_AUTO;
         rateHintFixedHz = 0f;
@@ -801,12 +803,57 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    private void resetEdges() {
+        edges = null;
+        legacyStableLeft = legacyStableTop = legacyStableRight = legacyStableBottom = 0;
+    }
+
+    // On API 28-29, DecorView and parents may consume stable insets before
+    // onApplyWindowInsets; drop any system-window inset already consumed above.
+    private static int legacyStableEdge(int rootStable, int rootSys, int currentSys) {
+        long consumed = Math.max(0L, (long) rootSys - currentSys);
+        return (int) Math.max(0L, (long) rootStable - consumed);
+    }
+
     private void updateEdges(WindowInsets current) {
         updateEdges(current, false);
     }
 
     private void updateEdges(WindowInsets current, boolean allowStep) {
-        if (!ready || current == null || current.equals(edges)) return;
+        if (!ready || current == null) return;
+        if (Build.VERSION.SDK_INT < 30) {
+            int left = 0, top = 0, right = 0, bottom = 0;
+            if (current.hasStableInsets()) {
+                left = current.getStableInsetLeft();
+                top = current.getStableInsetTop();
+                right = current.getStableInsetRight();
+                bottom = current.getStableInsetBottom();
+            } else {
+                WindowInsets root = getRootWindowInsets();
+                if (root != null) {
+                    left = legacyStableEdge(root.getStableInsetLeft(),
+                            root.getSystemWindowInsetLeft(), current.getSystemWindowInsetLeft());
+                    top = legacyStableEdge(root.getStableInsetTop(),
+                            root.getSystemWindowInsetTop(), current.getSystemWindowInsetTop());
+                    right = legacyStableEdge(root.getStableInsetRight(),
+                            root.getSystemWindowInsetRight(), current.getSystemWindowInsetRight());
+                    bottom = legacyStableEdge(root.getStableInsetBottom(),
+                            root.getSystemWindowInsetBottom(),
+                            current.getSystemWindowInsetBottom());
+                }
+            }
+            if (current.equals(edges)
+                    && left == legacyStableLeft && top == legacyStableTop
+                    && right == legacyStableRight && bottom == legacyStableBottom) {
+                return;
+            }
+            legacyStableLeft = left;
+            legacyStableTop = top;
+            legacyStableRight = right;
+            legacyStableBottom = bottom;
+        } else if (current.equals(edges)) {
+            return;
+        }
         WindowInsets previous = edges;
         edges = current;
         boolean startedStep = false;
@@ -910,17 +957,17 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private void putLegacyEdges(ByteBuffer data, WindowInsets current) {
         data.position(4);
-        data.putInt(dp(current.getStableInsetTop()));
+        data.putInt(dp(legacyStableTop));
         data.position(16);
-        data.putInt(dp(current.getStableInsetLeft())).putInt(0)
-                .putInt(dp(current.getStableInsetRight())).putInt(dp(current.getStableInsetBottom()));
+        data.putInt(dp(legacyStableLeft)).putInt(0)
+                .putInt(dp(legacyStableRight)).putInt(dp(legacyStableBottom));
         DisplayCutout cutout = current.getDisplayCutout();
         if (cutout != null) {
             data.putInt(dp(cutout.getSafeInsetLeft())).putInt(dp(cutout.getSafeInsetTop()))
                     .putInt(dp(cutout.getSafeInsetRight())).putInt(dp(cutout.getSafeInsetBottom()));
         }
-        if (current.getSystemWindowInsetBottom() > current.getStableInsetBottom())
-            data.putInt(60, dp(current.getSystemWindowInsetBottom()));
+        int bottom = current.getSystemWindowInsetBottom();
+        if (bottom > legacyStableBottom) data.putInt(60, dp(bottom));
     }
 
     private void putEdges(ByteBuffer data, WindowInsets current, int imeHoldPx) {
@@ -2456,10 +2503,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         touching = touchStationary = flinging = false;
         flingSpeedDpPerSec = 0f;
         if (refresh) updateRate();
-        if (latestMove != null) {
-            latestMove.recycle();
-            latestMove = null;
-        }
+        clearMoves();
         long ns = System.nanoTime();
         if (worker != null) worker.post(() -> cancelTouch(ns));
     }
@@ -2625,13 +2669,34 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     // Keep the samples for VelocityTracker, but deliver a single displacement
     // to Blood per refresh. A terminal event must never pass a pending move.
+    // Retain unmodified copies instead of calling MotionEvent.addBatch, which
+    // double-transforms coordinates on rotated or scaled Android 13-14 displays
+    // (AOSP 342349872). Cap above VelocityTracker's 20-sample history window.
+    private static final int MAX_QUEUED_MOVES = 64;
     private MotionEvent latestMove;
+    private ArrayDeque<MotionEvent> earlierMoves;
+
+    private void clearMoves() {
+        if (earlierMoves != null) {
+            while (!earlierMoves.isEmpty()) earlierMoves.removeFirst().recycle();
+        }
+        if (latestMove != null) {
+            latestMove.recycle();
+            latestMove = null;
+        }
+    }
 
     private void flushMove() {
         if (latestMove == null) return;
-        MotionEvent move = latestMove;
+        MotionEvent last = latestMove;
         latestMove = null;
-        postTouch(move, false);
+        if (earlierMoves == null || earlierMoves.isEmpty()) {
+            postMoves(null, last);
+            return;
+        }
+        MotionEvent[] earlier = earlierMoves.toArray(new MotionEvent[earlierMoves.size()]);
+        earlierMoves.clear();
+        postMoves(earlier, last);
     }
 
     private static final float SELECTION_HANDLE_REACH_DP = 24f;
@@ -2743,11 +2808,13 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         noteTouch(e);
         if (e.getActionMasked() == MotionEvent.ACTION_MOVE && e.getPointerCount() == 1) {
             if (latestMove != null && latestMove.getPointerId(0) == e.getPointerId(0)) {
-                for (int i = 0; i < e.getHistorySize(); i++) {
-                    latestMove.addBatch(e.getHistoricalEventTime(i), e.getHistoricalX(i),
-                            e.getHistoricalY(i), e.getHistoricalPressure(i), e.getHistoricalSize(i), e.getMetaState());
+                MotionEvent copy = MotionEvent.obtain(e);
+                if (earlierMoves == null) earlierMoves = new ArrayDeque<>();
+                if (earlierMoves.size() == MAX_QUEUED_MOVES - 1) {
+                    earlierMoves.removeFirst().recycle();
                 }
-                latestMove.addBatch(e.getEventTime(), e.getX(), e.getY(), e.getPressure(), e.getSize(), e.getMetaState());
+                earlierMoves.addLast(latestMove);
+                latestMove = copy;
                 return true;
             }
             flushMove();
@@ -2761,17 +2828,68 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         return true;
     }
 
+    private static void recycleMoves(MotionEvent[] earlier, MotionEvent last) {
+        if (earlier != null) {
+            for (MotionEvent ev : earlier) ev.recycle();
+        }
+        last.recycle();
+    }
+
+    private static boolean hasFiniteHistory(MotionEvent e) {
+        for (int i = 0, n = e.getHistorySize(); i < n; i++) {
+            if (!Float.isFinite(e.getHistoricalX(i)) || !Float.isFinite(e.getHistoricalY(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void handleMoves(MotionEvent[] earlier, MotionEvent last) {
+        if (velocity == null) return;
+        if (earlier != null) {
+            for (MotionEvent ev : earlier) {
+                if (Float.isFinite(ev.getX()) && Float.isFinite(ev.getY())
+                        && hasFiniteHistory(ev)) {
+                    velocity.addMovement(ev);
+                }
+            }
+        }
+        float ex = last.getX(), ey = last.getY();
+        if (!Float.isFinite(ex) || !Float.isFinite(ey)) return;
+        if (hasFiniteHistory(last)) velocity.addMovement(last);
+        float d = density;
+        if (d > 0f && Float.isFinite(d)) {
+            moveTouch(ex, ey, d, last.getEventTime() * 1000000L);
+        }
+    }
+
+    private void postMoves(MotionEvent[] earlier, MotionEvent last) {
+        Handler owner = worker;
+        editor.afterTyping(() -> {
+            if (owner == null || worker != owner || !ready || !owner.post(() -> {
+                try {
+                    handleMoves(earlier, last);
+                } finally {
+                    recycleMoves(earlier, last);
+                }
+            })) {
+                recycleMoves(earlier, last);
+            }
+        });
+    }
+
     private void postTouch(MotionEvent copy, boolean fromEditor) {
         Handler owner = worker;
         editor.afterTyping(() -> {
-            if (worker != owner || !ready) {
+            if (owner == null || worker != owner || !ready || !owner.post(() -> {
+                try {
+                    handleTouch(owner, copy, fromEditor);
+                } finally {
+                    copy.recycle();
+                }
+            })) {
                 copy.recycle();
-                return;
             }
-            owner.post(() -> {
-                handleTouch(owner, copy, fromEditor);
-                copy.recycle();
-            });
         });
     }
 
