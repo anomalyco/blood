@@ -3604,7 +3604,7 @@ await withGpuTextureUsage(async () => {
     // FLAG_UNCHANGED skips redundant paints while preserving interleaved toggle repaints,
     // repaints on mount/DPR-only resize/pointerFocus flip/error recovery, and coalesces wheel move+scroll.
     {
-      let backClears = 0, ctxIdx = 0, throwPaint = false
+      let backClears = 0, ctxIdx = 0, throwPaint = false, paintedYs = []
       const getContext = () => {
         const { ctx } = makeFakeCtx()
         const isBack = ctxIdx++ === 0
@@ -3613,6 +3613,11 @@ await withGpuTextureUsage(async () => {
           if (isBack) backClears++
           return origClear(...args)
         }
+        const origRoundRect = ctx.roundRect
+        ctx.roundRect = (...args) => {
+          paintedYs.push(args[1])
+          return origRoundRect(...args)
+        }
         const origSet = ctx.setTransform
         ctx.setTransform = (...args) => {
           if (throwPaint) throw new Error('paint boom')
@@ -3620,7 +3625,7 @@ await withGpuTextureUsage(async () => {
         }
         return ctx
       }
-      await withHostEnv({ getContext }, async ({ fake, doc, surface }) => {
+      await withHostEnv({ getContext }, async ({ fake, doc, surface, rafs, timers, cancelledRafs, setNow }) => {
         installHostFrame(fake)
         let scrollY = 0
         let nextFlags = null
@@ -3636,10 +3641,17 @@ await withGpuTextureUsage(async () => {
           if (n > 0) new DataView(fake.memory.buffer, ptr, STRIDE.quad).setFloat32(QUAD.rect + 4, -scrollY, true)
           return n
         }
-        // Initial mount paints even when FLAG_UNCHANGED is set.
+        const flushRaf = () => {
+          assert.equal(rafs.size, 1)
+          const [id, cb] = [...rafs.entries()][0]
+          rafs.delete(id)
+          cb()
+        }
+        // Initial mount paints synchronously even when FLAG_UNCHANGED is set.
         fake.headerState.flags = FLAG_UNCHANGED
         const stop = await start()
         assert.ok(backClears >= 1)
+        assert.equal(rafs.size, 0)
         const perPaint = backClears
         const move = () => emitEvent(surface, 'pointermove', { isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface })
         const wheel = () => {
@@ -3648,66 +3660,205 @@ await withGpuTextureUsage(async () => {
           return e.prevented
         }
 
-        // Idle pointermove skips paint and keeps lastInterleaved intact for toggle repaints.
+        // Idle pointermove skips paint and rAF and keeps lastInterleaved intact for toggle repaints.
         backClears = 0
         move()
         assert.equal(backClears, 0)
+        assert.equal(rafs.size, 0)
         emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: false } })
         assert.equal(backClears, perPaint)
         emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: true } })
 
-        // Dirty pointermove paints once.
+        // Burst of dirty + trailing unchanged pointermoves coalesces onto one rAF without re-arming or extra steps.
         backClears = 0
-        nextFlags = [0]
+        const cancelledBefore = cancelledRafs.length
+        nextFlags = [0, 0, 0, FLAG_UNCHANGED]
         move()
+        assert.equal(rafs.size, 1)
+        const burstRafId = [...rafs.keys()][0]
+        move()
+        move()
+        move()
+        assert.equal(backClears, 0)
+        assert.equal(rafs.size, 1)
+        assert.equal([...rafs.keys()][0], burstRafId)
+        assert.equal(cancelledRafs.length, cancelledBefore)
+        const stepsBeforeFlush = fake.calls.steps.length
+        flushRaf()
+        assert.equal(fake.calls.steps.length, stepsBeforeFlush)
         assert.equal(backClears, perPaint)
+        assert.equal(rafs.size, 0)
 
-        // Wheel: unchanged move + unchanged scroll -> 0 paints, not prevented.
+        // Wheel: unchanged move + unchanged scroll -> 0 paints, 0 rAF, not prevented.
         backClears = 0
         nextFlags = [FLAG_UNCHANGED, FLAG_UNCHANGED]
         assert.equal(wheel(), false)
         assert.equal(backClears, 0)
+        assert.equal(rafs.size, 0)
 
-        // Wheel: dirty move + unchanged scroll -> 1 paint (flushes move), not prevented.
+        // Wheel: dirty move + unchanged scroll -> 1 deferred paint (flushes move), not prevented.
         backClears = 0
         nextFlags = [0, FLAG_UNCHANGED]
         assert.equal(wheel(), false)
+        assert.equal(backClears, 0)
+        flushRaf()
         assert.equal(backClears, perPaint)
 
-        // Wheel: dirty move + dirty scroll -> 1 paint (coalesced from 2), prevented.
+        // Wheel: multiple dirty wheels + dirty move coalesce into 1 rAF paint; preventDefault stays synchronous.
         backClears = 0
-        nextFlags = [0, 0]
+        nextFlags = [0, 0, 0, 0]
         assert.equal(wheel(), true)
+        assert.equal(wheel(), true)
+        assert.equal(backClears, 0)
+        flushRaf()
         assert.equal(backClears, perPaint)
 
-        // DPR-only resize clears canvas backing store, so FLAG_UNCHANGED still repaints.
+        // DPR-only resize clears canvas backing store: clean FLAG_UNCHANGED still repaints synchronously,
+        // and a resize with a pending paint rAF paints synchronously and cancels the pending rAF.
         const origDpr = globalThis.devicePixelRatio
         try {
+          assert.equal(rafs.size, 0)
           backClears = 0
           fake.headerState.flags = FLAG_UNCHANGED
           globalThis.devicePixelRatio = 2
           globalThis.window.emit('resize')
           assert.equal(backClears, perPaint)
+          assert.equal(rafs.size, 0)
+
+          backClears = 0
+          nextFlags = [0, FLAG_UNCHANGED]
+          move()
+          const pendingId = [...rafs.keys()][0]
+          assert.equal(rafs.size, 1)
+          globalThis.devicePixelRatio = 3
+          globalThis.window.emit('resize')
+          assert.equal(backClears, perPaint)
+          assert.ok(cancelledRafs.includes(pendingId))
+          assert.equal(rafs.size, 0)
         } finally {
           if (origDpr === undefined) delete globalThis.devicePixelRatio
           else globalThis.devicePixelRatio = origDpr
         }
 
-        // pointerFocus flip repaints even on FLAG_UNCHANGED (focus-ring quad suppression).
+        // pointerFocus flip repaints on rAF even on FLAG_UNCHANGED; flipping back before rAF cancels it.
         backClears = 0
         fake.headerState.flags = FLAG_UNCHANGED
         emitEvent(surface, 'pointerdown', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        assert.equal(backClears, 0)
+        flushRaf()
         assert.equal(backClears, perPaint)
         backClears = 0
         emitEvent(surface, 'pointerup', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
         assert.equal(backClears, 0)
+        assert.equal(rafs.size, 0)
         globalThis.window.emit('keydown', { key: 'a', target: surface, defaultPrevented: false, preventDefault() {} })
+        flushRaf()
+        assert.equal(backClears, perPaint)
+        backClears = 0
+        emitEvent(surface, 'pointerdown', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        const flipRafId = [...rafs.keys()][0]
+        assert.equal(rafs.size, 1)
+        emitEvent(surface, 'pointerup', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        globalThis.window.emit('keydown', { key: 'b', target: surface, defaultPrevented: false, preventDefault() {} })
+        assert.ok(cancelledRafs.includes(flipRafId))
+        assert.equal(rafs.size, 0)
+        assert.equal(backClears, 0)
+
+        // Successive animating inputs (and idle->now upgrades) reuse the same rAF without cancelling it,
+        // so repeated inputs cannot starve painting, and the tick paints the latest frame once.
+        backClears = 0
+        paintedYs = []
+        const cancelBeforeAnim = cancelledRafs.length
+        nextFlags = [0, FLAG_ANIMATING, FLAG_ANIMATING, FLAG_ANIMATING, FLAG_UNCHANGED]
+        move()
+        const sharedId = [...rafs.keys()][0]
+        move()
+        const prevScrollY = -scrollY
+        assert.equal(wheel(), true)
+        const wantScrollY = -scrollY
+        assert.equal(rafs.size, 1)
+        assert.equal([...rafs.keys()][0], sharedId)
+        assert.equal(cancelledRafs.length, cancelBeforeAnim)
+        assert.equal(backClears, 0)
+        const stepsBeforeAnim = fake.calls.steps.length
+        flushRaf()
+        assert.equal(fake.calls.steps.length, stepsBeforeAnim + 1)
+        assert.equal(backClears, perPaint)
+        assert.ok(paintedYs.includes(wantScrollY) && !paintedYs.includes(prevScrollY))
+        assert.equal(rafs.size, 0)
+
+        // Dirty + wakeup='now' downgraded to unchanged + idle reuses the rAF as paint-only (no extra step).
+        backClears = 0
+        const cancelBeforeDown = cancelledRafs.length
+        nextFlags = [FLAG_ANIMATING, FLAG_UNCHANGED]
+        move()
+        const animId = [...rafs.keys()][0]
+        move()
+        assert.equal(rafs.size, 1)
+        assert.equal([...rafs.keys()][0], animId)
+        assert.equal(cancelledRafs.length, cancelBeforeDown)
+        const stepsBeforeDown = fake.calls.steps.length
+        flushRaf()
+        assert.equal(fake.calls.steps.length, stepsBeforeDown)
         assert.equal(backClears, perPaint)
 
-        // Canvas 2D contextrestored immediately repaints the last frame while idle.
+        // Clean wakeup='now' downgraded to unchanged + idle cancels the rAF; stale cb cannot clobber a newer rAF.
+        nextFlags = [FLAG_ANIMATING | FLAG_UNCHANGED, FLAG_UNCHANGED, 0]
+        move()
+        const [staleId, staleCb] = [...rafs.entries()][0]
+        move()
+        assert.ok(cancelledRafs.includes(staleId))
+        assert.equal(rafs.size, 0)
+        move()
+        const newerId = [...rafs.keys()][0]
         backClears = 0
+        staleCb()
+        assert.equal(backClears, 0)
+        assert.equal([...rafs.keys()][0], newerId)
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // Dirty + wakeup='at' keeps both timer and paint rAF; contextrestored flushes paint and keeps timer.
+        backClears = 0
+        setNow(1000)
+        fake.headerState.deadlineNs = 5_000_000_000n
+        nextFlags = [FLAG_HAS_DEADLINE]
+        move()
+        assert.equal(timers.size, 1)
+        assert.equal(rafs.size, 1)
+        const ctxRafId = [...rafs.keys()][0]
         emitEvent(doc.getElementById('back'), 'contextrestored', {})
         assert.equal(backClears, perPaint)
+        assert.ok(cancelledRafs.includes(ctxRafId))
+        assert.equal(rafs.size, 0)
+        assert.equal(timers.size, 1)
+        backClears = 0
+        nextFlags = [FLAG_HAS_DEADLINE]
+        move()
+        flushRaf()
+        assert.equal(backClears, perPaint)
+        assert.equal(timers.size, 1)
+
+        // Interleaved toggle repaint flushes a pending paint rAF without cancelling a wakeup='now' step rAF.
+        backClears = 0
+        nextFlags = [0]
+        move()
+        const toggleRafId = [...rafs.keys()][0]
+        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: false } })
+        assert.equal(backClears, perPaint)
+        assert.ok(cancelledRafs.includes(toggleRafId))
+        assert.equal(rafs.size, 0)
+        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: true } })
+        backClears = 0
+        nextFlags = [FLAG_ANIMATING, FLAG_UNCHANGED]
+        move()
+        const keepAnimId = [...rafs.keys()][0]
+        emitEvent(doc.getElementById('back'), 'contextrestored', {})
+        assert.equal(backClears, perPaint)
+        assert.equal([...rafs.keys()][0], keepAnimId)
+        backClears = 0
+        flushRaf()
+        assert.equal(backClears, 0)
 
         // Reentrant unchanged send() during a dirty scroll does not mask the scroll's frame change.
         const origSetAttr = doc.getElementById('access').setAttribute
@@ -3717,21 +3868,87 @@ await withGpuTextureUsage(async () => {
           if (reenterOnce) { reenterOnce = false; move() }
           return r
         }
+        backClears = 0
         nextFlags = [FLAG_UNCHANGED, FLAG_MODAL, FLAG_MODAL | FLAG_UNCHANGED]
         const reentPrevented = wheel()
         doc.getElementById('access').setAttribute = origSetAttr
         assert.equal(reenterOnce, false)
         assert.equal(reentPrevented, true)
+        assert.equal(backClears, 0)
+        flushRaf()
+        assert.equal(backClears, perPaint)
 
-        // Paint failure marks needsPaint so the next FLAG_UNCHANGED step repaints.
+        // Clean interleaved toggle failure sets needsPaint so the next FLAG_UNCHANGED step repaints.
+        assert.equal(rafs.size, 0)
         fake.headerState.flags = FLAG_UNCHANGED
         throwPaint = true
         emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: false } })
         throwPaint = false
+        assert.equal(doc.getElementById('error').textContent, 'paint boom')
+        doc.getElementById('error').textContent = ''
         backClears = 0
         move()
+        flushRaf()
         assert.equal(backClears, perPaint)
+        emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: true } })
+
+        // Deferred paint failure clears timer, surfaces error, and keeps needsPaint for the next FLAG_UNCHANGED step.
+        setNow(1000)
+        fake.headerState.deadlineNs = 9_000_000_000n
+        nextFlags = [FLAG_HAS_DEADLINE]
+        move()
+        assert.equal(timers.size, 1)
+        throwPaint = true
+        flushRaf()
+        throwPaint = false
+        assert.equal(timers.size, 0)
+        assert.equal(doc.getElementById('error').textContent, 'paint boom')
+        backClears = 0
+        fake.headerState.flags = FLAG_UNCHANGED
+        move()
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // Without requestAnimationFrame, dirty events fall back to synchronous painting.
+        const savedRaf = globalThis.requestAnimationFrame
+        try {
+          delete globalThis.requestAnimationFrame
+          backClears = 0
+          nextFlags = [0]
+          move()
+          assert.equal(backClears, perPaint)
+          assert.equal(rafs.size, 0)
+        } finally {
+          globalThis.requestAnimationFrame = savedRaf
+        }
+
+        // A non-fatal rejected step cancels any pending paint rAF and leaves needsPaint armed.
+        nextFlags = [0]
+        move()
+        const errRafId = [...rafs.keys()][0]
+        const wrapStep = fake.exports.step_surface
+        fake.exports.step_surface = () => 0
+        move()
+        fake.exports.step_surface = wrapStep
+        assert.ok(cancelledRafs.includes(errRafId))
+        assert.equal(rafs.size, 0)
+        assert.equal(doc.getElementById('error').textContent, 'Surface rejected frame')
+        backClears = 0
+        nextFlags = [FLAG_UNCHANGED]
+        move()
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // Teardown cancels a pending paint rAF and a stale callback is a no-op.
+        backClears = 0
+        nextFlags = [0]
+        move()
+        const [stopRafId, stopRafCb] = [...rafs.entries()][0]
         stop()
+        assert.ok(cancelledRafs.includes(stopRafId))
+        assert.equal(rafs.size, 0)
+        stopRafCb()
+        assert.equal(backClears, 0)
       })
     }
   }
