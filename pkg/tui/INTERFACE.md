@@ -32,7 +32,7 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
 - `leaves.blood` — `()`-returning leaves with trailing defaulted options: `text`, `text_with_suffix`, `text_untrusted`, `span`, `span_untrusted`, `link_span`, `spacer`, `divider`, `button`, `badge`, `progress`, `canvas`, `input_box`, `input_span`; handlers `on_click`, `on_hover`, `on_backdrop_click`.
 - `canvas.blood` - custom canvas painting types (`Canvas`, `PaintLayer`, `PaintPass` with
   `rect` and `inner_rect`).
-- `commands.blood` — `KeyChord`, `CommandSpec`, chord matching and fuzzy command filtering.
+- `commands.blood` — `CommandSpec`, `ui.tokens.KeyChord` matching (`chord`, `matches_chord`), and fuzzy command filtering.
 - `vlist.blood` — `VList` (exact `i64`-row Fenwick tree), `Seek`, `VisibleRange`.
 - `runtime.blood`, `engine/{host,settle}.blood` (both declare `namespace tui`) — `Action`, `Hit`, `RunConfig`, `Runtime<Msg>` (incl. `hit_at`, `click_in`), `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
 - `input.blood` — `KeyEvent`, `InputAction`, `EditKind`, `InputEdit`, `TextInputState` over `ui.doc.Document`, `TextInputOptions`, `text_input`, `text_input_themed`.
