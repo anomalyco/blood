@@ -33,6 +33,7 @@ priv enum ConnSlot {
     ServerHandshaking { handle: ConnHandle },
     Open {
         handle: ConnHandle,
+        chain_len: u8,
         peer_closed: bool,
         has_pending: bool,
         key_update_tail: Option<KeyUpdateTail>,
@@ -304,14 +305,14 @@ priv fn claim_open(
     state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
     issuer: tls.Conn.Issuer,
     c: tls.Conn,
-) -> (std.SlotMap.Key<ConnSlot>, ConnHandle, bool, bool, Option<KeyUpdateTail>)
+) -> (std.SlotMap.Key<ConnSlot>, ConnHandle, u8, bool, bool, Option<KeyUpdateTail>)
     needs { Sys }
     fails { tls.Error }
 {
     let (key, entry) = claim_slot(state, issuer, c, .Connected)?
     match move entry {
-        .Open { handle, peer_closed, has_pending, key_update_tail } => {
-            (key, handle, peer_closed, has_pending, key_update_tail)
+        .Open { handle, chain_len, peer_closed, has_pending, key_update_tail } => {
+            (key, handle, chain_len, peer_closed, has_pending, key_update_tail)
         }
         .Handshaking { handle, roots } => {
             finish_slot(state, key, .Handshaking { handle, roots })
@@ -533,18 +534,41 @@ priv fn load_anchors(
     }
 }
 
+/// Reads DER certificate `idx` from AWS-LC's verified chain into `buf`, growing `buf` when needed.
+priv fn read_chain_cert(
+    handle: ConnHandle,
+    idx: u32,
+    mut buf: Vec<u8>,
+    at: tls.Phase,
+) -> u64 needs { Sys } fails { tls.Error } {
+    let need: u64 = 0
+    let cap = buf.len()
+    let rc = Sys.conn_chain_cert(handle, idx, mut buf.slice_mut(0, cap), mut need)
+    if rc == STATUS_ERR_BUF_TOO_SMALL {
+        if need == 0 { fail internal_error(at) }
+        let new_cap = need
+        buf.resize_u8(new_cap, 0)
+        rc = Sys.conn_chain_cert(handle, idx, mut buf.slice_mut(0, new_cap), mut need)
+    }
+    if rc != STATUS_OK || need == 0 || need > buf.len() {
+        fail internal_error(at)
+    }
+    need
+}
+
 /// Validates AWS-LC's verified chain (leaf 0 through anchor) before any client `Finished` bytes are
 /// drained into `tx`: checks `roots`'s deny set on every entry and runs `tls.Cert.parse` on every
 /// non-anchor peer certificate (including a 1-cert pinned leaf), restating its fault at that depth.
 /// Issuing trust anchors already passed `tls.Cert.parse_anchor` when `roots` was built. When the
 /// leaf matches an anchor in `roots` byte for byte, extra trailing peer intermediates retained by
-/// AWS-LC are not parsed as peer issuers, matching `tls.verify_server_chain`.
+/// AWS-LC are not parsed as peer issuers, matching `tls.verify_server_chain`. Returns `true` when
+/// the leaf matched an anchor byte for byte (effective `chain_len == 1`).
 priv fn check_verified_chain(
     handle: ConnHandle,
     roots: std.sync.Shared<tls.TrustStore>,
     verified_count: u32,
     chain_len: u32,
-) needs { Sys } fails { tls.Error } {
+) -> bool needs { Sys } fails { tls.Error } {
     if verified_count == 0 { fail .Cert { fault: .UnknownIssuer, depth: 0 } }
     if chain_len == 0 || chain_len > verified_count { fail internal_error(.Certificate) }
     let has_denied = std.sync.Shared.with<tls.TrustStore, bool>(roots) { store =>
@@ -555,18 +579,7 @@ priv fn check_verified_chain(
     let buf: Vec<u8> = Vec.filled(INITIAL_CERT_BUF, 0)
     for idx in 0..stop {
         if idx > 255 { fail .Cert { fault: .ChainTooDeep, depth: 255 } }
-        let need: u64 = 0
-        let cap = buf.len()
-        let rc = Sys.conn_chain_cert(handle, idx, mut buf.slice_mut(0, cap), mut need)
-        if rc == STATUS_ERR_BUF_TOO_SMALL {
-            if need == 0 { fail internal_error(.Certificate) }
-            let new_cap = need
-            buf.resize_u8(new_cap, 0)
-            rc = Sys.conn_chain_cert(handle, idx, mut buf.slice_mut(0, new_cap), mut need)
-        }
-        if rc != STATUS_OK || need == 0 || need > buf.len() {
-            fail internal_error(.Certificate)
-        }
+        let need = read_chain_cert(handle, idx, mut buf, .Certificate)?
         let cert_der = buf.view_range(0, need)
         let depth = idx.to_u8()
         if has_denied {
@@ -590,12 +603,17 @@ priv fn check_verified_chain(
                     false
                 }
             }
-            if pinned_leaf && !has_denied { return }
+            if pinned_leaf && !has_denied { return true }
         }
     }
+    pinned_leaf
 }
 
-priv fn build_peer_info(out: RawStepOut, alpn_buf: [u8]) -> tls.PeerInfo fails { tls.Error } {
+priv fn build_peer_info(
+    out: RawStepOut,
+    pinned_leaf: bool,
+    alpn_buf: [u8],
+) -> tls.PeerInfo fails { tls.Error } {
     if out.verified_count == 0 || out.chain_len == 0 || out.chain_len > 255 {
         fail internal_error(.Certificate)
     }
@@ -629,7 +647,7 @@ priv fn build_peer_info(out: RawStepOut, alpn_buf: [u8]) -> tls.PeerInfo fails {
         group,
         scheme,
         alpn,
-        chain_len: out.chain_len.to_u8(),
+        chain_len: if pinned_leaf { 1 } else { out.chain_len.to_u8() },
         not_after: out.not_after,
     }
 }
@@ -778,15 +796,11 @@ priv fn step_handshake(
                 // Verify the chain (deny set and tls.Cert.parse) and decode PeerInfo before
                 // draining client Finished.
                 let checked: Result<tls.PeerInfo, tls.Error> = try {
-                    let chain_res: Result<(), tls.Error> = try {
-                        check_verified_chain(handle, roots, out.verified_count, out.chain_len)?
-                        .Ok(())
-                    } catch {
-                        chain_err => .Err(chain_err)
-                    }
+                    let chain_res: Result<bool, tls.Error> =
+                        try check_verified_chain(handle, roots, out.verified_count, out.chain_len)
                     release_roots(move roots)
-                    chain_res?
-                    .Ok(build_peer_info(out, alpn_buf.view_of())?)
+                    let pinned_leaf = chain_res?
+                    .Ok(build_peer_info(out, pinned_leaf, alpn_buf.view_of())?)
                 } catch {
                     peer_err => .Err(peer_err)
                 }
@@ -804,6 +818,7 @@ priv fn step_handshake(
                 }
                 let opened = ConnSlot.Open {
                     handle,
+                    chain_len: peer.chain_len,
                     peer_closed: false,
                     has_pending: false,
                     key_update_tail: .None,
@@ -852,6 +867,7 @@ priv fn step_handshake(
                 }
                 let opened = ConnSlot.Open {
                     handle,
+                    chain_len: 0,
                     peer_closed: false,
                     has_pending: false,
                     key_update_tail: .None,
@@ -863,8 +879,9 @@ priv fn step_handshake(
             retire_slot(state, key, handle, .Handshake)
             fail decode_error(err, .ClientHello)
         }
-        .Open { handle, peer_closed, has_pending, key_update_tail } => {
-            finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail })
+        .Open { handle, chain_len, peer_closed, has_pending, key_update_tail } => {
+            let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+            finish_slot(state, key, move keep)
             fail internal_error(.Connected)
         }
         .Leased | .Closing | .Failed { .. } => fail internal_error(.ClientHello)
@@ -879,11 +896,12 @@ priv fn open_one_record(
     mut plain: Vec<u8>,
     mut tx: Vec<u8>,
 ) -> tls.Opened needs { Sys } fails { tls.Error } {
-    let (key, handle, peer_closed, has_pending, saved_tail) = claim_open(state, issuer, c)?
+    let (key, handle, chain_len, peer_closed, has_pending, saved_tail) = claim_open(state, issuer, c)?
     let cur_tail = sync_key_update_tail(saved_tail, tx.view_of())
     if peer_closed && !has_pending {
         let keep = ConnSlot.Open {
             handle,
+            chain_len,
             peer_closed: true,
             has_pending: false,
             key_update_tail: cur_tail,
@@ -898,6 +916,7 @@ priv fn open_one_record(
             .Ok(.Partial) => {
                 let keep = ConnSlot.Open {
                     handle,
+                    chain_len,
                     peer_closed,
                     has_pending: false,
                     key_update_tail: cur_tail,
@@ -914,7 +933,7 @@ priv fn open_one_record(
         }
     }
     if read_cap > std.u64.MAX - plain.len() {
-        let keep = ConnSlot.Open { handle, peer_closed, has_pending, key_update_tail: cur_tail }
+        let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail: cur_tail }
         finish_slot(state, key, move keep)
         fail internal_error(.Connected)
     }
@@ -970,6 +989,7 @@ priv fn open_one_record(
         let next_tail = advance_key_update_tail(cur_tail, tx.len() - tx_before, tx.view_of())
         let next = ConnSlot.Open {
             handle,
+            chain_len,
             peer_closed: next_closed,
             has_pending: next_pending,
             key_update_tail: next_tail,
@@ -991,13 +1011,16 @@ priv fn seal_chunks(
     body: [u8],
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
-    let (key, handle, peer_closed, has_pending, key_update_tail) = claim_open(state, issuer, c)?
+    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail) =
+        claim_open(state, issuer, c)?
     if head.is_empty() && body.is_empty() {
-        finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail })
+        let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+        finish_slot(state, key, move keep)
         return
     }
     let .Some(need) = checked_seal_spare(head.len(), body.len(), tx.len()) else {
-        finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail })
+        let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+        finish_slot(state, key, move keep)
         fail internal_error(.Connected)
     }
     tx.reserve_u8(need)
@@ -1006,7 +1029,8 @@ priv fn seal_chunks(
     let rc = Sys.conn_seal_pair(handle, head, body, mut tx_pending, mut err)
     let drained = drain_tx(handle, tx_pending, mut tx)
     if rc == STATUS_OK && drained {
-        finish_slot(state, key, .Open { handle, peer_closed, has_pending, key_update_tail: .None })
+        let next = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail: .None }
+        finish_slot(state, key, move next)
         return
     }
     retire_slot(state, key, handle, .Session)
@@ -1021,12 +1045,13 @@ priv fn rotate_keys(
     request: tls.UpdateRequest,
     mut tx: Vec<u8>,
 ) needs { Sys } fails { tls.Error } {
-    let (key, handle, peer_closed, has_pending, saved_tail) = claim_open(state, issuer, c)?
+    let (key, handle, chain_len, peer_closed, has_pending, saved_tail) =
+        claim_open(state, issuer, c)?
     let cur_tail = sync_key_update_tail(saved_tail, tx.view_of())
     let prev_run = key_update_run_bytes(cur_tail)
     if !queued_key_update_fits(prev_run, KEY_UPDATE_RECORD_LEN) {
         // Refuse before rotating OpenSSL's write key so the caller can drain tx and retry.
-        let keep = ConnSlot.Open { handle, peer_closed, has_pending, key_update_tail: cur_tail }
+        let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail: cur_tail }
         finish_slot(state, key, move keep)
         fail internal_error(.Connected)
     }
@@ -1043,7 +1068,7 @@ priv fn rotate_keys(
     let drained = drain_tx(handle, tx_pending, mut tx)
     if rc == STATUS_OK && drained {
         let next_tail = advance_key_update_tail(cur_tail, tx.len() - tx_before, tx.view_of())
-        let next = ConnSlot.Open { handle, peer_closed, has_pending, key_update_tail: next_tail }
+        let next = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail: next_tail }
         finish_slot(state, key, move next)
         return
     }
@@ -1072,6 +1097,53 @@ priv fn query_flag(
             .None => false
         }
     }
+}
+
+priv fn read_peer_certs(
+    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    issuer: tls.Conn.Issuer,
+    c: tls.Conn,
+) -> Vec<Vec<u8>> needs { Sys } fails { tls.Error } {
+    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail) =
+        claim_open(state, issuer, c)?
+    let res: Result<Vec<Vec<u8>>, tls.Error> = if chain_len == 0 {
+        .Ok([])
+    } else {
+        try {
+            let certs: Vec<Vec<u8>> = Vec.with_capacity(chain_len.to_u64())
+            let buf: Vec<u8> = Vec.filled(INITIAL_CERT_BUF, 0)
+            for idx in 0..chain_len.to_u32() {
+                let need = read_chain_cert(handle, idx, mut buf, .Connected)?
+                certs.push(std.slice.to_vec(buf.view_range(0, need)))
+            }
+            .Ok(move certs)
+        } catch {
+            err => .Err(err)
+        }
+    }
+    let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+    finish_slot(state, key, move keep)
+    res?
+}
+
+priv fn read_client_finished(
+    state: view std.sync.Mutex<std.SlotMap<ConnSlot>>,
+    issuer: tls.Conn.Issuer,
+    c: tls.Conn,
+) -> Vec<u8> needs { Sys } fails { tls.Error } {
+    let (key, handle, chain_len, peer_closed, has_pending, key_update_tail) =
+        claim_open(state, issuer, c)?
+    let buf: Vec<u8> = Vec.filled(48, 0)
+    let out_len: u64 = 0
+    let rc = Sys.conn_client_finished(handle, mut buf.slice_mut(0, 48), mut out_len)
+    let keep = ConnSlot.Open { handle, chain_len, peer_closed, has_pending, key_update_tail }
+    finish_slot(state, key, move keep)
+    if rc != STATUS_OK || (out_len != 32 && out_len != 48) {
+        buf.truncate_zeroize(0)
+        fail internal_error(.Connected)
+    }
+    buf.truncate_zeroize(out_len)
+    buf
 }
 
 priv fn close_with_notify(
@@ -1498,6 +1570,14 @@ pub layer Live: tls.Tls needs { Sys } {
 
     fn peer_closed(c: tls.Conn) -> bool {
         query_flag(state, issuer, c, .PeerClosed)
+    }
+
+    fn peer_certs(c: tls.Conn) -> Vec<Vec<u8>> fails { tls.Error } {
+        read_peer_certs(state, issuer, c)?
+    }
+
+    fn client_finished(c: tls.Conn) -> Vec<u8> fails { tls.Error } {
+        read_client_finished(state, issuer, c)?
     }
 
     fn close_notify(move c: tls.Conn, mut tx: Vec<u8>) -> bool {
