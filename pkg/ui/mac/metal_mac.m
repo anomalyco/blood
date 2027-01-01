@@ -8566,7 +8566,8 @@ uint64_t ui_metal_render_frame(
             tf.emitted_glyphs = gn;
             trace_record_frame(m, false, false, sync_transaction, &tf);
         }
-        return (t_sub1 - t_sub0) / 1000uLL;
+        uint64_t us = (t_sub1 - t_sub0) / 1000uLL;
+        return us == 0uLL ? 1uLL : us;
     }
 }
 

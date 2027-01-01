@@ -4,7 +4,7 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 
 ## Dependencies and capabilities
 
-- Depends on `pkg/color` and `pkg/xml`, both of which also use `caps: []`.
+- Depends on `pkg/color`, `pkg/graph`, and `pkg/xml`, all of which also use `caps: []`.
 - Does not depend on `pkg/ui`; a `pkg/ui` adapter is planned as a separate package. `pkg/ui` declares native OS FFI, so importing it requires `allow_ffi: true`, as `pkg/ui/web` does. Keeping `pkg/mermaid` at `caps: []` lets CLI tools, TUI renderers, and `pkg/verify` use it without linking AppKit, Metal, wgpu, or D3D12.
 
 ## Supported scope (flowcharts)
@@ -87,11 +87,20 @@ Pure-Blood, zero-FFI Mermaid diagram parser, Sugiyama layered layout engine, eng
 - Iterative validation of directly constructed `Mindmap` values (rejects empty trees, blank IDs/labels/icons/classes, out-of-bounds `NodeId`s, self-loops, cycles, shared children, and unreachable nodes) and deterministic balanced left/right tidy tree layout with curved `StrokeKind.QuadBezier` branches colored per top-level branch; works with `to_svg`, `to_svg_bare`, and `to_text`.
 - Enforces `Limits` (`max_input_bytes`, `max_nodes`, `max_edges` for child links, `max_depth` for 1-based tree depth), label/icon byte and wrapped-line caps, class caps (`MAX_CLASSES_PER_NODE`, `MAX_CLASS_NAME_BYTES`, `MAX_TOTAL_CLASS_BYTES`), and `MAX_CANVAS_DIM`.
 
+## Supported scope (git graphs)
+
+- `gitGraph` header (case-insensitive) with optional direction (`LR` default, `TB`/`TD`, `BT`; `RL` fails with `Error.Syntax`) and optional trailing `:`, YAML front matter `title:`, `%%` comments, and `%%{...}%%` directives.
+- Newline- or `;`-separated statements (preserving `%%` and `;` inside double-quoted strings), starting on the implicit `main` branch: `commit` (`id:`, `msg:`, `tag:`, `type: NORMAL|REVERSE|HIGHLIGHT`), `branch <name> [order: <int>]` (quoted or unquoted; creates at current `HEAD` and switches to it), `checkout <name>` / `switch <name>`, `merge <name>` (with optional commit attributes), and `cherry-pick id: "<id>" [parent: "<id>"] [tag: "..."] [msg: "..."]` (requires a matching `parent:` when picking a two-parent merge commit).
+- Omitted commit IDs and cherry-pick commits receive deterministic unique IDs (`c0`, `c1`, ...) assigned after parsing so they never collide with earlier or later explicit IDs; accordingly, `cherry-pick` `id:` and `parent:` must refer to explicit commit IDs. Merging or cherry-picking onto an unborn branch or the same head records a single parent `[other]`; otherwise `[current_head, other]`.
+- Safe ignoring of `accTitle:`, `accDescr:`, and `accDescr { ... }`. Empty graphs, duplicate/blank names or IDs, unknown branches/commits, self-merges, and cycles or out-of-bounds `NodeId` parents in directly constructed `GitGraph` values fail with `Error.Syntax`.
+- Deterministic lane layout for `LR`, `TB`/`TD`, and `BT` ordered by `(order, declaration_index)` (defaulting unordered `main` to `0`), with shared palette lane colors, branch pills, dashed lane guides, straight adjacent same-lane edges, gutter-routed skipping same-lane and cross-lane curves, distinct commit glyphs (circle, crossed circle, filled diamond), commit labels, and tag badges; works with `to_svg`, `to_svg_bare`, and `to_text`.
+- Enforces `Limits` (`max_input_bytes`, `max_nodes` for commits, `max_edges` for parent edges, `max_subgraphs` for branches), label byte/line caps, and `MAX_CANVAS_DIM`.
+
 ## Public API
 
-- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`, `parse_pie`, `parse_class`, `parse_timeline`, `parse_mindmap`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, `StateDiagram`, `Pie` (with `Pie.Slice` entries), `ClassDiagram`, `Timeline` (with `Timeline.Section` and `Timeline.Period` entries), or `Mindmap` (with `Mindmap.Node` and `Mindmap.Shape`) with structured `Error` values and bounded `Limits`. `parse_pie`, `parse_class`, `parse_timeline`, and `parse_mindmap` default `limits` to `Limits {}`.
+- `parse`, `parse_with_limits`, `parse_flowchart`, `parse_sequence`, `parse_state`, `parse_pie`, `parse_class`, `parse_timeline`, `parse_mindmap`, `parse_git_graph`: parse source text into a `Diagram`, `Flowchart`, `Sequence`, `StateDiagram`, `Pie` (with `Pie.Slice` entries), `ClassDiagram`, `Timeline` (with `Timeline.Section` and `Timeline.Period` entries), `Mindmap` (with `Mindmap.Node` and `Mindmap.Shape`), or `GitGraph` (with `GitGraph.Branch`, `GitGraph.Commit`, and `GitGraph.CommitKind`) with structured `Error` values and bounded `Limits`. `parse_pie`, `parse_class`, `parse_timeline`, `parse_mindmap`, and `parse_git_graph` default `limits` to `Limits {}`.
 - `may_draw`: cheap source check for whether a streaming preview is ready to draw.
-- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`, `layout_timeline`, `layout_mindmap`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class` / `layout_timeline` / `layout_mindmap`).
+- `layout`, `layout_with`, `layout_flowchart`, `layout_sequence`, `layout_state`, `layout_pie`, `layout_class`, `layout_timeline`, `layout_mindmap`, `layout_git_graph`: lay out a diagram into a `Scene` using a `Style` (and a caller-supplied `TextMeasure` via `layout_with` / `layout_flowchart` / `layout_sequence` / `layout_state` / `layout_pie` / `layout_class` / `layout_timeline` / `layout_mindmap` / `layout_git_graph`).
 - `to_svg`, `to_svg_bare`, `render_svg`, `render_svg_bare`, `render_svg_with`: export a `Scene` as a standalone SVG document or a bare SVG fragment.
 - `to_text`, `render_text`, `TextOptions`, `TextOptions.Charset`: render a `Scene` or Mermaid source onto a bounded plain-text monospace grid (Unicode box-drawing or pure ASCII).
 - `TextMeasure`, `HeadlessMeasure`: zero-FFI text measurement trait and deterministic headless implementation.
@@ -156,6 +165,6 @@ The planned adapter maps the `Scene` IR onto `pkg/ui` as follows:
 
 ## Limitations
 
-- Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), pie charts (`pie`), class diagrams (`classDiagram`, `classDiagram-v2`), timelines (`timeline`), and mindmaps (`mindmap`) parse. Other diagram kinds, such as `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
+- Only flowcharts (`flowchart`, `flowchart-v2`, `graph`), sequence diagrams (`sequenceDiagram`), state diagrams (`stateDiagram`, `stateDiagram-v2`), pie charts (`pie`), class diagrams (`classDiagram`, `classDiagram-v2`), timelines (`timeline`), mindmaps (`mindmap`), and git graphs (`gitGraph`) parse. Other diagram kinds, such as `erDiagram`, fail with `Error.UnsupportedDiagram`, and `may_draw` returns `false` for them.
 - No streaming scene caches; each `layout` call lays out the whole diagram.
 - Plain-text output carries no ANSI color escapes and crops scenes that exceed `TextOptions.max_cols` or `TextOptions.max_rows` (each capped at 1,024).
