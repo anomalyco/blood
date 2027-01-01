@@ -1,0 +1,259 @@
+/// Regression tests for IPC bit masking, sliced nested child compaction, and auto dict IDs.
+namespace arrow
+
+priv fn make_dirty_dict_batches(
+    schema: Schema,
+    keys: [i32]
+) -> (RecordBatch, RecordBatch) fails { Error } {
+    let ib = PrimitiveBuilder.with_capacity<i64>(4)
+    ib.append(1)
+    ib.append_null()
+    ib.append(2)
+    ib.append(3)
+    let orig = ib.finish()
+    let clean_vals = orig.slice(0, 3)?
+    let clean = RecordBatch.new(schema.clone(), [make_dict_col(keys, clean_vals)?])?
+    let dirty = RecordBatch.new(schema.clone(), [make_dict_col(keys, orig.into_slice(0, 3)?)?])?
+    (clean, dirty)
+}
+
+priv fn make_dirty_boolean_pair() -> (Array, Array) fails { Error } {
+    let nulls = NullBuffer.from_parts(Buffer.from_slice([0x0d]), 0, 4, .Some(1))?
+    let orig = Array.Boolean(BooleanArray.from_parts(
+        Buffer.from_slice([0x0d]), move nulls, 0, 4,
+    )?)
+    (orig.slice(0, 3)?, orig.into_slice(0, 3)?)
+}
+
+priv fn make_large_dirty_boolean() -> Array fails { Error } {
+    let bb = BooleanBuilder.with_capacity(1032)
+    for _ in 0..1031 { bb.append(false) }
+    bb.append(true)
+    bb.finish().into_slice(0, 1031)?
+}
+
+priv fn decode_auto_record_batch(
+    schema: Schema,
+    src: [u8],
+    mut scratch: IpcDecompressScratch
+) -> RecordBatch fails { Error } {
+    let opts = IpcReadOptions {}
+    let pos: u64 = 0u64
+    let dicts: Vec<DictEntry> = []
+    loop {
+        let .Some(msg) = parse_encapsulated_message(src, pos, opts)? else {
+            fail .UnexpectedEof
+        }
+        pos = msg.next_pos
+        if msg.header_type == FB_MSG_SCHEMA { continue }
+        let hdr: FbTable = header_table(message_root(src, msg)?)?
+        if msg.header_type == FB_MSG_DICT_BATCH {
+            apply_dictionary_batch_ipc(
+                schema, hdr, message_body_slice(src, msg), mut scratch, mut dicts, opts,
+            )?
+            continue
+        }
+        if msg.header_type == FB_MSG_RECORD_BATCH {
+            return decode_record_batch_ipc(
+                schema, hdr, message_body_slice(src, msg), dicts.view_of(), mut scratch, opts,
+            )?
+        }
+        fail .InvalidHeader
+    }
+}
+
+test "IPC masks trailing validity and Boolean bits on sliced arrays" {
+    let sch = Schema.new([
+        Field.new("i", .Int64, true),
+        Field.new("b", .Boolean, true),
+        Field.new("s", .Utf8, true),
+    ])
+    for comp in COMPRESSIONS_ALL {
+        let ib = PrimitiveBuilder.with_capacity<i64>(4)
+        ib.append(1)
+        ib.append_null()
+        ib.append(2)
+        ib.append(3)
+        let i_dirty = ib.finish().into_slice(0, 3)?
+        let (_, b_dirty) = make_dirty_boolean_pair()?
+        let s_orig = Array.from_str_options([.Some("a"), .None, .Some("c"), .Some("d")])?
+        let s_dirty = s_orig.into_slice(0, 3)?
+        let batch = RecordBatch.new(sch.clone(), [move i_dirty, move b_dirty, move s_dirty])?
+        let wire = write_stream(sch, [move batch], IpcWriteOptions { compression: comp })?
+        let (_, batches) = read_stream(wire.view_of())?
+        assert batches.len() == 1
+        let assert .Primitive(pa) = batches[0].column(0)
+        assert pa.nulls_view().raw_bytes()[0] == 0x05
+        let assert .Boolean(ba) = batches[0].column(1)
+        assert ba.values_bytes()[0] == 0x05
+        assert ba.nulls_view().raw_bytes()[0] == 0x05
+        let assert .Binary(bina) = batches[0].column(2)
+        assert bina.nulls_view().raw_bytes()[0] == 0x05
+    }
+    let bsch = Schema.new([Field.new("b", .Boolean, true)])
+    for comp in [IpcCompression.Lz4Frame, IpcCompression.Zstd] {
+        let batch = RecordBatch.new(bsch.clone(), [make_large_dirty_boolean()?])?
+        let wire = write_stream(bsch, [move batch], IpcWriteOptions { compression: comp })?
+        let msg = parse_second_msg(wire.view_of(), IpcReadOptions {})?
+        let rb_tbl = header_table(message_root(wire.view_of(), msg)?)?
+        let assert .Some((buf_bytes, _)) = rb_tbl.get_struct_vec(8u64, 16u64)?
+        let boff = std.bytes.load_u64_le(buf_bytes, 16u64)
+        let body = message_body_slice(wire.view_of(), msg)
+        assert std.bytes.load_u64_le(body, boff) != std.u64.MAX
+        let (_, bs) = read_stream(wire.view_of())?
+        let assert .Boolean(big) = bs[0].column(0)
+        assert big.values_bytes().len() == 129
+        assert big.values_bytes()[128] == 0x00
+    }
+}
+
+test "IPC writers treat dirty and clean dictionary validity bits as identical" {
+    let sch = make_single_dict_schema("d", .Int32, .Int64, .Some(0))
+    let keys: [i32] = [0, 1, 0]
+    for comp in COMPRESSIONS_ALL {
+        let opts = IpcWriteOptions { compression: comp }
+        let (c1, d1) = make_dirty_dict_batches(sch, keys)?
+        let sw = StreamWriter.new(sch.clone(), opts)?
+        sw.write_batch(c1)?
+        sw.write_batch(d1)?
+        assert sw.emitted_dicts.len() == 1
+        assert sw.emitted_dicts[0].generation == 1
+        let sw_bytes = sw.finish()
+        let (_, sw_batches) = read_stream(sw_bytes.view_of())?
+        assert sw_batches.len() == 2
+        let (c2, d2) = make_dirty_dict_batches(sch, keys)?
+        let fw = FileWriter.new(sch.clone(), opts)?
+        fw.write_batch(c2)?
+        fw.write_batch(d2)?
+        assert fw.emitted_dicts.len() == 1
+        let fw_bytes = fw.finish()?
+        let (_, fw_batches) = read_file(fw_bytes.view_of())?
+        assert fw_batches.len() == 2
+        let (b_clean, b_dirty) = make_dirty_boolean_pair()?
+        assert_dict_msg_bytes_eq(b_dirty, b_clean, opts)?
+    }
+}
+
+test "IPC writers compact sliced List and FixedSizeList child buffers" {
+    let item = Field.new("item", .Int32, false)
+    let fsl_sch = Schema.new([Field.new("fsl",
+        DataType.FixedSizeList { item: Box.new(item.clone()), list_size: 2 }, false)])
+    let lst_sch = Schema.new([Field.new("lst",
+        DataType.List { item: Box.new(item.clone()) }, false)])
+    let llst_sch = Schema.new([Field.new("llst",
+        DataType.LargeList { item: Box.new(item.clone()) }, false)])
+    for comp in COMPRESSIONS_ALL {
+        let fsl = Array.FixedSizeList(FixedSizeListArray.from_parts(
+            item.clone(), 2, Array.from_slice<i32>([10, 20, 30, 40, 50, 60, 70, 80]),
+            NullBuffer.none(4), 0, 4,
+        )?)
+        let b1 = RecordBatch.new(fsl_sch.clone(), [fsl.into_slice(0, 1)?])?
+        let w1 = write_stream(fsl_sch, [move b1], IpcWriteOptions { compression: comp })?
+        let (_, bs1) = read_stream(w1.view_of())?
+        let assert .FixedSizeList(fl) = bs1[0].column(0)
+        assert fl.len() == 1
+        assert fl.values().len() == 2
+        let assert .Primitive(p1) = fl.values()
+        assert p1.i32_at(0) == 10
+        assert p1.i32_at(1) == 20
+        let list = Array.List(ListArray.from_parts(
+            item.clone(), false, Buffer.from_bytes(make_le_bytes([2, 4, 5], .I32)),
+            Array.from_slice<i32>([10, 25, 30, 40, 50, 60]), NullBuffer.none(2), 0, 2,
+        )?)
+        let b2 = RecordBatch.new(lst_sch.clone(), [move list])?
+        let w2 = write_stream(lst_sch, [move b2], IpcWriteOptions { compression: comp })?
+        let (_, bs2) = read_stream(w2.view_of())?
+        let assert .List(la) = bs2[0].column(0)
+        assert la.len() == 2
+        assert la.values().len() == 3
+        assert std.bytes.load_i32_le(la.offsets_bytes(), 0) == 0
+        assert std.bytes.load_i32_le(la.offsets_bytes(), 4) == 2
+        assert std.bytes.load_i32_le(la.offsets_bytes(), 8) == 3
+        let assert .Primitive(p2) = la.values()
+        assert p2.i32_at(0) == 30
+        assert p2.i32_at(2) == 50
+        let llist = Array.List(ListArray.from_parts(
+            item.clone(), true, Buffer.from_bytes(make_le_bytes([2, 4, 5], .I64)),
+            Array.from_slice<i32>([10, 25, 30, 40, 50, 60]), NullBuffer.none(2), 0, 2,
+        )?)
+        let b3 = RecordBatch.new(llst_sch.clone(), [move llist])?
+        let w3 = write_stream(llst_sch, [move b3], IpcWriteOptions { compression: comp })?
+        let (_, bs3) = read_stream(w3.view_of())?
+        let assert .List(jla) = bs3[0].column(0)
+        assert jla.len() == 2
+        assert jla.values().len() == 3
+        assert std.bytes.load_i64_le(jla.offsets_bytes(), 0) == 0
+        assert std.bytes.load_i64_le(jla.offsets_bytes(), 8) == 2
+        assert std.bytes.load_i64_le(jla.offsets_bytes(), 16) == 3
+        let assert .Primitive(p3) = jla.values()
+        assert p3.i32_at(0) == 30
+        assert p3.i32_at(2) == 50
+    }
+    let list2 = Array.List(ListArray.from_parts(
+        item.clone(), false, Buffer.from_bytes(make_le_bytes([0, 2], .I32)),
+        Array.from_slice<i32>([10, 20, 30, 40]), NullBuffer.none(1), 0, 1,
+    )?)
+    let b4 = RecordBatch.new(lst_sch.clone(), [move list2])?
+    let w4 = write_stream(lst_sch, [move b4])?
+    let (_, bs4) = read_stream(w4.view_of())?
+    let assert .List(la2) = bs4[0].column(0)
+    assert la2.values().len() == 2
+    let list0 = Array.List(ListArray.from_parts(
+        item.clone(), false, Buffer.from_bytes(make_le_bytes([2], .I32)),
+        Array.from_slice<i32>([10, 20, 30]), NullBuffer.none(0), 0, 0,
+    )?)
+    let esch = Schema.new([Field.new("lst",
+        DataType.List { item: Box.new(move item) }, false)])
+    let b0 = RecordBatch.new(esch.clone(), [move list0])?
+    let w0 = write_stream(esch, [move b0])?
+    let (_, bs0) = read_stream(w0.view_of())?
+    let assert .List(la0) = bs0[0].column(0)
+    assert la0.values().len() == 0
+    assert std.bytes.load_i32_le(la0.offsets_bytes(), 0) == 0
+}
+
+test "decode_record_batch_ipc resolves auto dict IDs at top level and nested" {
+    let auto_sch = make_single_dict_schema("d", .Int32, .Utf8, .None)
+    let auto_batch = RecordBatch.new(auto_sch.clone(), [make_str_dict([0], ["hello"])?])?
+    let auto_wire = write_stream(auto_sch, [move auto_batch])?
+    let scratch = IpcDecompressScratch.new()
+    let decoded = decode_auto_record_batch(auto_sch, auto_wire.view_of(), mut scratch)?
+    assert decoded.num_rows() == 1
+    assert decoded.schema().fields[0].dict_id == .Some(0)
+    assert_dict_strs(decoded.column(0), [(0, "hello")])?
+    let nested_cases: [(Option<i64>, Option<i64>, i64, i64); 3] = [
+        (.Some(7), .None, 7, 0),
+        (.None, .None, 1, 0),
+        (.None, .Some(7), 0, 7),
+    ]
+    for (outer_id, inner_id, want_outer, want_inner) in nested_cases {
+        let nested_sch = make_nested_struct_schema(outer_id, inner_id)
+        let nested_batch = RecordBatch.new(
+            nested_sch.clone(),
+            [make_nested_struct_dict(inner_id, [0], [0], ["hello"])?],
+        )?
+        let nested_wire = write_stream(nested_sch, [move nested_batch])?
+        let ndecoded = decode_auto_record_batch(
+            nested_sch, nested_wire.view_of(), mut scratch,
+        )?
+        assert ndecoded.num_rows() == 1
+        assert ndecoded.schema().fields[0].dict_id == .Some(want_outer)
+        let assert .Dictionary { value_type, .. } = ndecoded.schema().fields[0].data_type
+        let assert .Struct { fields } = value_type.view()
+        assert fields[0].dict_id == .Some(want_inner)
+        assert_nested_struct_dict_str(ndecoded.column(0), "hello")?
+    }
+    let malformed_fb = FbBuilder.with_capacity(64)
+    malformed_fb.start_table(1)
+    let mroot = malformed_fb.end_table()
+    let malformed = FbTable.root(malformed_fb.finish(mroot))?
+    let wide_name = std.text.repeat("d", 16_384)
+    let wide_sch = Schema.new([Field.new(wide_name, make_dict_type(.Int32, .Utf8), true)])
+    let before = std.perf.heap_bytes()
+    let res = try decode_record_batch_ipc(
+        wide_sch, malformed, [], [], mut scratch, IpcReadOptions {},
+    )
+    let spent = std.perf.heap_bytes() - before
+    assert res is .Err(.InvalidBatch)
+    if std.perf.steps() == 0 { assert spent < 16_384u64 }
+}
