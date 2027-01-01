@@ -3636,8 +3636,14 @@ await withGpuTextureUsage(async () => {
           if (kind === EV.scroll && !(fake.headerState.flags & FLAG_UNCHANGED)) scrollY += 10
           return prevStep(h, nowNs, kind, mods, a, b, headerPtr)
         }
+        let overrideQuads = null
         const prevQuads = fake.exports.read_surface_quads
         fake.exports.read_surface_quads = (h, ptr, cap) => {
+          if (overrideQuads !== null) {
+            const fn = overrideQuads
+            overrideQuads = null
+            return fn(cap)
+          }
           const n = prevQuads(h, ptr, cap)
           if (n > 0) new DataView(fake.memory.buffer, ptr, STRIDE.quad).setFloat32(QUAD.rect + 4, -scrollY, true)
           return n
@@ -3942,18 +3948,9 @@ await withGpuTextureUsage(async () => {
 
         // FLAG_UNCHANGED retries that re-pull planes (short/over read or count mismatch) repaint.
         {
-          const savedQuadsFn = fake.exports.read_surface_quads
-          const savedQuadCount = fake.headerState.quads
-          assert.ok(savedQuadCount >= 1)
-          let overrideQuads = () => 0
-          fake.exports.read_surface_quads = (h, ptr, cap) => {
-            if (overrideQuads !== null) {
-              const fn = overrideQuads
-              overrideQuads = null
-              return fn(cap)
-            }
-            return savedQuadsFn(h, ptr, cap)
-          }
+          const savedQuads = hostFrame.quads
+          assert.ok(savedQuads.length >= STRIDE.quad)
+          overrideQuads = () => 0
           try {
             // Dirty short read paints and leaves the snapshot uncached.
             backClears = 0
@@ -3979,12 +3976,12 @@ await withGpuTextureUsage(async () => {
             assert.equal(backClears, 0)
             assert.equal(rafs.size, 0)
             // Plane-count mismatch under FLAG_UNCHANGED also re-pulls and repaints.
-            fake.headerState.quads = 0
+            hostFrame.quads = new Uint8Array(0)
             move()
             flushRaf()
             assert.equal(backClears, perPaint)
             backClears = 0
-            fake.headerState.quads = savedQuadCount
+            hostFrame.quads = savedQuads
             move()
             flushRaf()
             assert.equal(backClears, perPaint)
@@ -3993,8 +3990,8 @@ await withGpuTextureUsage(async () => {
             assert.equal(backClears, 0)
             assert.equal(rafs.size, 0)
           } finally {
-            fake.exports.read_surface_quads = savedQuadsFn
-            fake.headerState.quads = savedQuadCount
+            overrideQuads = null
+            hostFrame.quads = savedQuads
           }
         }
 
