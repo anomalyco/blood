@@ -1,0 +1,673 @@
+/// Pure setting mutations for `(path, Value)` lists and comment-preserving TOML 1.1 documents.
+/// Covers [[Change]], [[apply_pairs]], [[apply_toml]], and [[apply_toml_batch]].
+namespace settings
+
+/// One declarative mutation against a settings document.
+///
+/// Note: `Change.Set` is schema-less, so `std.Show` prints the raw [[Value]] without redacting
+/// secrets. Avoid logging `Change` values that may carry secret settings.
+@derive(Eq, Show)
+pub enum Change {
+    /// Sets `path` to `value` after validating against the schema.
+    Set { path: str, value: Value }
+    /// Removes the override at `path` so the setting returns to its default.
+    Reset { path: str }
+    /// Resets all schema-declared keys except those listed in `keep`.
+    ResetAll { keep: Vec<str> = [] }
+}
+
+priv fn validate_set(schema: Schema, path: str, value: Value) -> EntrySpec fails { Error } {
+    let .Some(spec) = find_spec(schema, path) else {
+        fail .NotFound { path: path.clone() }
+    }
+    match validate_value_for_spec(spec, value) {
+        .Valid => spec,
+        .TypeMismatch => fail .TypeMismatch { path: path.clone() },
+        .OutOfRange { .. } => {
+            fail .InvalidValue { path: path.clone(), message: "value out of range" }
+        },
+        .Invalid { message } => fail .InvalidValue { path: path.clone(), message },
+    }
+}
+
+priv fn validate_change(schema: Schema, change: Change) fails { Error } {
+    match change {
+        .Set { path, value } => {
+            let _ = validate_set(schema, path, value)?
+        },
+        .Reset { path } => {
+            if find_spec(schema, path) is .None { fail .NotFound { path: path.clone() } }
+        },
+        .ResetAll { .. } => {},
+    }
+}
+
+priv fn is_empty_default_list(spec: EntrySpec, value: Value) -> bool {
+    if value is .TextList(items) && items.len() == 0u64 {
+        if declared_default(spec) is .TextList(def_items) {
+            return def_items.len() == 0u64
+        }
+    }
+    false
+}
+
+/// Applies `change` to a list of `(path, value)` pairs and returns the result sorted by path.
+///
+/// Setting a `TextList` to `[]` removes the key when its schema default is also `[]`.
+/// `ResetAll` removes only schema-declared keys not in `keep`, leaving unknown keys untouched.
+pub fn apply_pairs(
+    schema: Schema,
+    pairs: [(str, Value)],
+    move change: Change,
+) -> Vec<(str, Value)> fails { Error } {
+    let map = std.BTreeMap.new<str, Value>()
+    for i in 0u64..pairs.len() {
+        let (k, v) = pairs[i]
+        map.insert(k.clone(), v.clone())
+    }
+    match change {
+        .Set { path, value } => {
+            let spec = validate_set(schema, path, value)?
+            if is_empty_default_list(spec, value) {
+                let _ = map.remove(path)
+            } else {
+                map.insert(path, value)
+            }
+        },
+        .Reset { path } => {
+            if find_spec(schema, path) is .None { fail .NotFound { path } }
+            let _ = map.remove(path)
+        },
+        .ResetAll { keep } => {
+            let specs = collect_specs(schema)
+            for i in 0u64..specs.len() {
+                let key_path = declared_path(specs[i])
+                if !slice_contains_str(keep.view_of(), key_path) {
+                    let _ = map.remove(key_path)
+                }
+            }
+        },
+    }
+    map.entries_cloned()
+}
+
+priv fn parse_cst(source: str) -> toml.CstDoc fails { toml.EditError } {
+    toml.parse_cst_bytes_with(source, .V1_1) catch {
+        e => fail toml.EditError.Parse { error: e },
+    }
+}
+
+priv fn slice_str(source: str, start: u64, end: u64) -> str {
+    let out: str = ""
+    if end > start { out.push(source[start..end]) }
+    out
+}
+
+priv fn section_addr_string(sec: toml.CstSection) -> Option<str> {
+    let out: str = ""
+    for i in 0u64..sec.addr.len() {
+        if sec.addr[i].aot_index is .Some(_) { return .None }
+        if !toml.is_valid_bare_key(sec.addr[i].key) { return .None }
+        if i > 0u64 { out.push_byte('.') }
+        out.push(sec.addr[i].key)
+    }
+    .Some(out)
+}
+
+priv enum CstLookup {
+    Absent
+    ArrayPrefix
+    FoundArray { arr: toml.CstArray, close_indent: str }
+    FoundOther
+}
+
+priv fn keys_equal_prefix(keys: [toml.KeySegment], rem: [str]) -> bool {
+    if keys.len() > rem.len() { return false }
+    for i in 0u64..keys.len() {
+        if keys[i].name != rem[i] { return false }
+    }
+    true
+}
+
+priv fn resolve_in_value(
+    source: str,
+    value: toml.CstValue,
+    rem: [str],
+    close_indent: str,
+) -> CstLookup {
+    if rem.len() == 0u64 {
+        return match value {
+            .Array { arr } => .FoundArray { arr: arr.clone(), close_indent: close_indent.clone() },
+            .Scalar { .. } | .InlineTable { .. } => .FoundOther,
+        }
+    }
+    match value {
+        .Array { .. } => .ArrayPrefix,
+        .Scalar { .. } => .FoundOther,
+        .InlineTable { table } => {
+            for i in 0u64..table.entries.len() {
+                let ie = table.entries[i]
+                let klen = ie.keys.len()
+                if !keys_equal_prefix(ie.keys.view_of(), rem) { continue }
+                let detected = line_indent_before(source, ie.key_span.start)
+                let tail = rem[klen..rem.len()]
+                let hit = if detected.len() > 0u64 {
+                    resolve_in_value(source, ie.value, tail, detected)
+                } else {
+                    resolve_in_value(source, ie.value, tail, close_indent)
+                }
+                if !(hit is .Absent) { return hit }
+            }
+            .Absent
+        },
+    }
+}
+
+priv fn resolve_cst_path(source: str, doc: toml.CstDoc, parts: [str]) -> CstLookup {
+    for s in 0u64..doc.sections.len() {
+        let sec = doc.sections[s]
+        let addr_len = sec.addr.len()
+        let matched = true
+        let limit = if addr_len < parts.len() { addr_len } else { parts.len() }
+        for a in 0u64..limit {
+            if sec.addr[a].key != parts[a] {
+                matched = false
+                break
+            }
+            if sec.addr[a].aot_index is .Some(_) {
+                if a + 1u64 < parts.len() { return .ArrayPrefix }
+                matched = false
+                break
+            }
+        }
+        if !matched || addr_len >= parts.len() { continue }
+        let rem = parts[addr_len..parts.len()]
+        for i in 0u64..sec.items.len() {
+            let .Entry { entry } = sec.items[i] else { continue }
+            let klen = entry.keys.len()
+            if !keys_equal_prefix(entry.keys.view_of(), rem) { continue }
+            let indent = slice_str(source, entry.indent_span.start, entry.indent_span.end)
+            let hit = resolve_in_value(source, entry.value, rem[klen..rem.len()], indent)
+            if !(hit is .Absent) { return hit }
+        }
+    }
+    .Absent
+}
+
+priv struct PrefixNode {
+    priv children: std.BTreeMap<str, u64>
+    priv is_array: bool
+}
+
+priv fn insert_strict_prefixes(mut nodes: Vec<PrefixNode>, path: str) {
+    let bytes: [u8] = path
+    let start = 0u64
+    let cur = 0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i] != '.' { continue }
+        let seg = path[start..i]
+        if nodes[cur].children.get_cloned(seg) is .Some(next) {
+            cur = next
+        } else {
+            let next = nodes.len()
+            nodes.push(PrefixNode {
+                children: std.BTreeMap.new<str, u64>(),
+                is_array: false,
+            })
+            let _ = nodes[cur].children.insert(seg.clone(), next)
+            cur = next
+        }
+        start = i + 1u64
+    }
+}
+
+priv fn build_prefix_trie(paths: [str]) -> Vec<PrefixNode> {
+    let nodes: Vec<PrefixNode> = [PrefixNode {
+        children: std.BTreeMap.new<str, u64>(),
+        is_array: false,
+    }]
+    for i in 0u64..paths.len() {
+        insert_strict_prefixes(mut nodes, paths[i])
+    }
+    nodes
+}
+
+priv fn mark_entry_array_prefixes(
+    start_node: u64,
+    keys: [toml.KeySegment],
+    value: toml.CstValue,
+    mut nodes: Vec<PrefixNode>,
+) {
+    if value is .Scalar { .. } { return }
+    let node = start_node
+    for k in 0u64..keys.len() {
+        let .Some(next) = nodes[node].children.get_cloned(keys[k].name) else { return }
+        if nodes[next].is_array { return }
+        node = next
+    }
+    match value {
+        .Array { .. } => {
+            nodes[node].is_array = true
+        },
+        .InlineTable { table } => {
+            if nodes[node].children.is_empty() { return }
+            for i in 0u64..table.entries.len() {
+                let ie = table.entries[i]
+                mark_entry_array_prefixes(node, ie.keys.view_of(), ie.value, mut nodes)
+            }
+        },
+        .Scalar { .. } => {},
+    }
+}
+
+priv fn mark_array_prefixes(doc: toml.CstDoc, mut nodes: Vec<PrefixNode>) {
+    if nodes[0u64].children.is_empty() { return }
+    for s in 0u64..doc.sections.len() {
+        let sec = doc.sections[s]
+        let cur = 0u64
+        let visit_items = for a in 0u64..sec.addr.len() {
+            let seg = sec.addr[a]
+            let .Some(next) = nodes[cur].children.get_cloned(seg.key) else { break false }
+            cur = next
+            if seg.aot_index is .Some(_) {
+                nodes[cur].is_array = true
+                break false
+            }
+            if nodes[cur].is_array || nodes[cur].children.is_empty() { break false }
+        } else {
+            true
+        }
+        if !visit_items { continue }
+        for i in 0u64..sec.items.len() {
+            let .Entry { entry } = sec.items[i] else { continue }
+            mark_entry_array_prefixes(cur, entry.keys.view_of(), entry.value, mut nodes)
+        }
+    }
+}
+
+priv fn trie_has_array_prefix(nodes: [PrefixNode], path: str) -> bool {
+    if nodes[0u64].children.is_empty() { return false }
+    let bytes: [u8] = path
+    let start = 0u64
+    let cur = 0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i] != '.' { continue }
+        let .Some(next) = nodes[cur].children.get_cloned(path[start..i]) else { return false }
+        if nodes[next].is_array { return true }
+        cur = next
+        start = i + 1u64
+    }
+    false
+}
+
+priv fn decode_array_item_str(source: str, span: toml.Span) -> Option<str> {
+    let probe: str = "_ = "
+    probe.push(source[span.start..span.end])
+    let parsed = toml.parse_with(probe, .V1_1) catch {
+        toml.Error { .. } => return .None,
+    }
+    parsed.get_str("_")
+}
+
+priv fn line_indent_before(source: str, offset: u64) -> str {
+    let bytes: [u8] = source
+    let start = offset
+    while start > 0u64 {
+        let prev = bytes[start - 1u64]
+        if prev == '\n' || prev == '\r' { break }
+        if prev != ' ' && prev != '\t' { return "" }
+        start -= 1u64
+    }
+    slice_str(source, start, offset)
+}
+
+priv fn push_array_trivia(
+    mut out: str,
+    source: str,
+    trivia: [toml.ArrayTrivia],
+    indent: str,
+    eol: str,
+) {
+    for i in 0u64..trivia.len() {
+        match trivia[i] {
+            .Blank => out.push(eol),
+            .Comment { span } => {
+                out.push(indent)
+                out.push(source[span.start..span.end])
+                out.push(eol)
+            },
+        }
+    }
+}
+
+priv fn format_inline_text_list(items: [str]) -> str {
+    let out: str = "["
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push_byte(']')
+    out
+}
+
+priv struct OccurrenceList {
+    positions: Vec<u64>
+    cursor: u64
+}
+
+priv fn format_multiline_text_list(
+    source: str,
+    close_indent: str,
+    arr: toml.CstArray,
+    items: [str],
+    eol: str,
+) -> str {
+    let item_indent: str = if arr.items.len() > 0u64 {
+        let detected = line_indent_before(source, arr.items[0u64].value_span.start)
+        if detected.len() > 0u64 { detected } else { "${close_indent}    " }
+    } else {
+        "${close_indent}    "
+    }
+
+    let buckets: Vec<OccurrenceList> = []
+    let index = std.BTreeMap.new<str, u64>()
+    for i in 0u64..arr.items.len() {
+        if decode_array_item_str(source, arr.items[i].value_span) is .Some(decoded) {
+            if index.get_cloned(decoded) is .Some(bi) {
+                buckets[bi].positions.push(i)
+            } else {
+                let bi = buckets.len()
+                buckets.push(OccurrenceList { positions: [i], cursor: 0u64 })
+                index.insert(decoded, bi)
+            }
+        }
+    }
+
+    let out: str = "["
+    out.push(eol)
+    for i in 0u64..items.len() {
+        let matched: Option<u64> = if index.get_cloned(items[i]) is .Some(bi) {
+            let cur = buckets[bi].cursor
+            if cur < buckets[bi].positions.len() {
+                buckets[bi].cursor = cur + 1u64
+                .Some(buckets[bi].positions[cur])
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        if matched is .Some(j) {
+            let old = arr.items[j]
+            push_array_trivia(mut out, source, old.leading.view_of(), item_indent, eol)
+            out.push(item_indent)
+            out.push(toml.format_toml_string(items[i]))
+            if old.same_line_pre_comma is .Some(_) || old.pre_comma_trivia.len() > 0u64 {
+                if old.same_line_pre_comma is .Some(pspan) {
+                    out.push_byte(' ')
+                    out.push(source[pspan.start..pspan.end])
+                }
+                out.push(eol)
+                push_array_trivia(mut out, source, old.pre_comma_trivia.view_of(), item_indent, eol)
+                out.push(item_indent)
+            }
+            out.push_byte(',')
+            if old.inline_comment is .Some(cspan) {
+                out.push_byte(' ')
+                out.push(source[cspan.start..cspan.end])
+            }
+            out.push(eol)
+        } else {
+            out.push(item_indent)
+            out.push(toml.format_toml_string(items[i]))
+            out.push_byte(',')
+            out.push(eol)
+        }
+    }
+    push_array_trivia(mut out, source, arr.trailing.view_of(), item_indent, eol)
+    out.push(close_indent)
+    out.push_byte(']')
+    out
+}
+
+priv fn section_has_entries(sec: toml.CstSection) -> bool {
+    for i in 0u64..sec.items.len() {
+        if sec.items[i] is .Entry { .. } { return true }
+    }
+    false
+}
+
+priv fn section_is_empty_comment_free(sec: toml.CstSection) -> bool {
+    if !(sec.kind is .Table) { return false }
+    if sec.leading_comments.len() > 0u64 { return false }
+    if sec.header_inline_comment is .Some(_) { return false }
+    for i in 0u64..sec.items.len() {
+        match sec.items[i] {
+            .Blank { .. } => {},
+            .Comment { .. } | .Entry { .. } => return false,
+        }
+    }
+    true
+}
+
+priv fn collect_populated_tables(doc: toml.CstDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..doc.sections.len() {
+        let sec = doc.sections[i]
+        if sec.kind is .Table && section_has_entries(sec) {
+            if section_addr_string(sec) is .Some(addr) { out.push(addr) }
+        }
+    }
+    out
+}
+
+priv fn strip_trailing_blank_lines(text: str) -> str {
+    let bytes: [u8] = text
+    let end = bytes.len()
+    while end > 0u64 {
+        let line_end = end
+        let scan = end
+        if bytes[scan - 1u64] == '\n' {
+            scan -= 1u64
+            if scan > 0u64 && bytes[scan - 1u64] == '\r' { scan -= 1u64 }
+        }
+        let line_start = scan
+        while line_start > 0u64 && bytes[line_start - 1u64] != '\n' {
+            line_start -= 1u64
+        }
+        let blank = for k in line_start..scan {
+            if bytes[k] != ' ' && bytes[k] != '\t' { break false }
+        } else {
+            true
+        }
+        if !blank {
+            end = line_end
+            break
+        }
+        end = line_start
+    }
+    slice_str(text, 0u64, end)
+}
+
+priv fn prune_emptied_tables(
+    source: str,
+    previously_populated: [str],
+    deleted_paths: [str],
+) -> str fails { toml.EditError } {
+    if deleted_paths.len() == 0u64 { return source.clone() }
+    let doc = parse_cst(source)?
+    let out: str = ""
+    let cursor: u64 = 0u64
+    let pruned_any = false
+    for i in 0u64..doc.sections.len() {
+        let sec = doc.sections[i]
+        if section_is_empty_comment_free(sec) && section_addr_string(sec) is .Some(addr) {
+            let touched = for d in 0u64..deleted_paths.len() {
+                if is_dot_prefix(addr, deleted_paths[d]) { break true }
+            } else {
+                false
+            }
+            if touched && slice_contains_str(previously_populated, addr) {
+                if sec.start_offset > cursor {
+                    out.push(source[cursor..sec.start_offset])
+                }
+                cursor = sec.end_offset
+                pruned_any = true
+            }
+        }
+    }
+    if !pruned_any { return source.clone() }
+    let cleaned = if cursor < source.len() {
+        out.push(source[cursor..source.len()])
+        out
+    } else {
+        strip_trailing_blank_lines(out)
+    }
+    toml.check_with(cleaned, .V1_1) catch {
+        e => fail toml.EditError.Parse { error: e },
+    }
+    cleaned
+}
+
+priv fn apply_set_toml(
+    cur: str,
+    spec: EntrySpec,
+    path: str,
+    value: Value,
+    mut deleted_paths: Vec<str>,
+) -> str fails { toml.EditError } {
+    let doc = parse_cst(cur)?
+    let parts = std.text.split(path, ".")
+    let lookup = resolve_cst_path(cur, doc, parts.view_of())
+    if lookup is .ArrayPrefix {
+        fail toml.EditError.Conflict {
+            path: path.clone(),
+            msg: "path traverses an array or array of tables",
+        }
+    }
+    match value {
+        .Bool(v) => {
+            let raw: str = if v { "true" } else { "false" }
+            toml.set_value_with(cur, path, raw, .V1_1)?
+        },
+        .Int(v) => {
+            let raw: str = ""
+            raw.push_i64(v)
+            toml.set_value_with(cur, path, raw, .V1_1)?
+        },
+        .Float(v) => {
+            let raw: str = ""
+            std.text.push_f64_shortest(mut raw, v)
+            toml.set_value_with(cur, path, raw, .V1_1)?
+        },
+        .Text(v) => toml.set_string_with(cur, path, v, .V1_1)?,
+        .TextList(items) => {
+            if is_empty_default_list(spec, value) {
+                deleted_paths.push(path.clone())
+                toml.delete_path_with(cur, path, true, .V1_1)?
+            } else {
+                let eol: str = if doc.crlf { "\r\n" } else { "\n" }
+                let raw = if lookup is .FoundArray { arr, close_indent } && arr.multiline {
+                    format_multiline_text_list(cur, close_indent, arr, items.view_of(), eol)
+                } else {
+                    format_inline_text_list(items.view_of())
+                }
+                toml.set_value_with(cur, path, raw, .V1_1)?
+            }
+        },
+        .Hotkey(chord_opt) => {
+            let text: str = if chord_opt is .Some(chord) {
+                ui.tokens.KeyChord.format(chord)
+            } else {
+                ""
+            }
+            toml.set_string_with(cur, path, text, .V1_1)?
+        },
+    }
+}
+
+/// Applies one comment-preserving TOML 1.1 edit to `source`.
+///
+/// Deletes keys on `Reset` (and on `Set` of `TextList([])` when the schema default is `[]`),
+/// removing whatever entry, table, or array of tables currently occupies `path`, and prunes
+/// emptied comment-free `[table]` headers. Preserves inline or multiline `TextList` layout
+/// (including inside inline tables) along with leading, pre-comma, and inline comments attached
+/// to retained items.
+///
+/// Settings paths are table-only (matching [[Snapshot.from_toml]]): when a strict prefix of
+/// `path` resolves to an array or array of tables, `Set` fails with `toml.EditError.Conflict` and
+/// `Reset` / `ResetAll` leave it untouched.
+pub fn apply_toml(
+    schema: Schema,
+    source: str,
+    change: Change,
+) -> str fails { Error, toml.EditError } {
+    let single: Vec<Change> = [change.clone()]
+    apply_toml_batch(schema, source, single.view_of())?
+}
+
+/// Applies a sequence of comment-preserving TOML 1.1 edits to `source` in order.
+///
+/// Validates `source` syntax and every change against `schema` before editing. An empty slice
+/// returns `source` unchanged once syntax validation succeeds.
+pub fn apply_toml_batch(
+    schema: Schema,
+    source: str,
+    changes: [Change],
+) -> str fails { Error, toml.EditError } {
+    let initial_doc = parse_cst(source)?
+    for i in 0u64..changes.len() {
+        validate_change(schema, changes[i])?
+    }
+    if changes.len() == 0u64 { return source.clone() }
+
+    let populated = collect_populated_tables(initial_doc)
+    let deleted_paths: Vec<str> = []
+    let cur = source.clone()
+
+    for i in 0u64..changes.len() {
+        match changes[i] {
+            .Set { path, value } => {
+                let spec = validate_set(schema, path, value)?
+                cur = apply_set_toml(cur, spec, path, value, mut deleted_paths)?
+                let after_doc = parse_cst(cur)?
+                append_unique_strs(mut populated, collect_populated_tables(after_doc).view_of())
+            },
+            .Reset { path } => {
+                let doc = parse_cst(cur)?
+                let parts = std.text.split(path, ".")
+                if !(resolve_cst_path(cur, doc, parts.view_of()) is .ArrayPrefix) {
+                    deleted_paths.push(path.clone())
+                    cur = toml.delete_path_with(cur, path, true, .V1_1)?
+                }
+            },
+            .ResetAll { keep } => {
+                let doc = parse_cst(cur)?
+                let specs = collect_specs(schema)
+                let candidates: Vec<str> = []
+                for k in 0u64..specs.len() {
+                    let key_path = declared_path(specs[k])
+                    if !slice_contains_str(keep.view_of(), key_path) {
+                        candidates.push(key_path)
+                    }
+                }
+                let trie = build_prefix_trie(candidates.view_of())
+                if !trie[0u64].children.is_empty() {
+                    mark_array_prefixes(doc, mut trie)
+                }
+                let ops: Vec<toml.EditOp> = []
+                for k in 0u64..candidates.len() {
+                    let key_path = candidates[k]
+                    if trie_has_array_prefix(trie.view_of(), key_path) { continue }
+                    deleted_paths.push(key_path.clone())
+                    ops.push(.Del { path: key_path.clone(), if_exists: true })
+                }
+                if ops.len() > 0u64 {
+                    cur = toml.edit_with(cur, ops.view_of(), .V1_1)?
+                }
+            },
+        }
+    }
+
+    prune_emptied_tables(cur, populated.view_of(), deleted_paths.view_of())?
+}

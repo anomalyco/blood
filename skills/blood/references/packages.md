@@ -174,6 +174,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `terminal` | terminal screens, input decoding and drawing, under `tui` | `Env`, `ffi` |
 | `vt` | a terminal emulator without a window | pure |
 | `pty` | starts programs in a pseudo-terminal | `ffi` |
+| `settings` (early) | declarative app settings schema, snapshots, TOML edits and `Store` service | pure |
 | `ui.authority` | the parts `ui` and `tui` are built from | pure |
 | `ui.doc` | the parts `ui` and `tui` are built from | pure |
 | `ui.handoff` | the parts `ui` and `tui` are built from | pure |
