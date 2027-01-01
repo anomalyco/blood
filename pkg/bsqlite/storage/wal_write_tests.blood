@@ -517,7 +517,8 @@ test "wal_write P0-1 an inherited zero WAL is drained before rollback publicatio
                 ww_cut_volatile("/db-wal")?
                 let p = lp_open("/db", "/", 8)?
                 let start = trace_lines()?.len()
-                lp_commit(mut p, 3, 300, b"zero", Settings {})?
+                // EXTRA keeps the post-unlink directory sync so the committed write survives crash.
+                lp_commit(mut p, 3, 300, b"zero", Settings { sync: .Extra })?
                 let ev = lp_events(start, ["/db-wal", "/db-journal"])?
                 let drained = lp_first(ev.view_of(), "sync /db-wal")
                 assert drained < ev.len() && drained < lp_first(ev.view_of(), "write /db-journal 0 1")
@@ -650,9 +651,9 @@ test "wal_write AppleWal drains a fresh generation header, skips warm drain even
             let frame = lp_first(ev.view_of(), "write /db-wal 32 ")
             assert lp_count(ev.view_of(), "sync /db-wal") == 1
             assert lp_count(ev.view_of(), "sync /") == 1
+            assert dir_sync < head
             assert head < wal_sync
-            assert wal_sync < dir_sync
-            assert dir_sync < frame
+            assert wal_sync < frame
             assert frame < ev.len()
             assert ww_log(q)?.stable is .Unknown
             // A prior stable FULL+fullfsync commit drops back to Unknown on a warm AppleWal commit.
@@ -875,5 +876,94 @@ test "write_generation installs the new generation and poisons when the old map 
                 }
             }
         }
+    }
+}
+
+test "wal_write drops WAL enable probe and restricts retire parent-dir sync to EXTRA" {
+    // 1. DELETE -> WAL creates no -wal and runs only the 4 default FULL DELETE syncs (no 3-sync probe).
+    provide { TraceDisk, std.sys.SimFs } {
+        lp_seed("/db", FIXTURE_BASIC)?
+        let p = lp_open("/db", "/", 8)?
+        defer Pager.close(move p)
+        let cfg = Settings {}
+        let start = trace_lines()?.len()
+        change_mode(mut p, .Wal, mut cfg)?
+        let ev = lp_events(start, ["/db", "/db-wal", "/db-journal", "/"])?
+        assert !lp_exists("/db-wal")?
+        assert lp_count(ev.view_of(), "sync /db-wal") == 0
+        assert lp_count(ev.view_of(), "sync /db-journal") == 2
+        assert lp_count(ev.view_of(), "sync /db") == 1
+        assert lp_count(ev.view_of(), "sync /") == 1
+    }
+    // 2. Clean WAL close drains -wal and main, and syncs the parent dir only under EXTRA.
+    for (mode, want_dir) in [("OFF", 0u64), ("NORMAL", 0u64), ("FULL", 0u64), ("EXTRA", 1u64)] {
+        provide { TraceDisk, std.sys.SimFs } {
+            let cs = 0u64
+            {
+                let w = Database.open_writer("/c.db", "/")?
+                defer Database.close(move w)
+                let _ = w.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=$mode; CREATE TABLE t(x INT); INSERT INTO t VALUES(1)")?
+                cs = trace_lines()?.len()
+            }
+            let ev = lp_events(cs, ["/c.db", "/c.db-wal", "/"])?
+            assert lp_count(ev.view_of(), "sync /c.db-wal") == 1
+            assert lp_count(ev.view_of(), "sync /c.db") == 1
+            assert lp_count(ev.view_of(), "sync /") == want_dir
+            assert !lp_exists("/c.db-wal")? && !lp_exists("/c.db-shm")?
+        }
+    }
+    // 3. WAL -> DELETE passes config.sync into adopt(.Retire): EXTRA syncs dir after -wal unlink,
+    //    journal arm, and journal unlink (3); FULL syncs dir only on journal arm (1).
+    for (policy, want_dir) in [(SyncPolicy.Full, 1u64), (SyncPolicy.Extra, 3u64)] {
+        provide { TraceDisk, std.sys.SimFs } {
+            lp_seed("/m.db", FIXTURE_BASIC)?
+            let p = lp_open("/m.db", "/", 8)?
+            defer Pager.close(move p)
+            let cfg = Settings { sync: policy }
+            change_mode(mut p, .Wal, mut cfg)?
+            lp_commit(mut p, 3, 300, b"back", cfg)?
+            let start = trace_lines()?.len()
+            change_mode(mut p, .Rollback, mut cfg)?
+            let ev = lp_events(start, ["/m.db-wal", "/m.db-journal", "/"])?
+            assert lp_count(ev.view_of(), "sync /") == want_dir
+            assert !lp_exists("/m.db-wal")? && !lp_exists("/m.db-journal")?
+        }
+    }
+    // 4. After DELETE -> WAL leaves the -journal unlink unsynced, failing the first WAL
+    //    commit's parent-dir sync leaves -wal at 0 bytes (never nonempty), so even if a
+    //    filesystem persists the new -wal alongside the surviving hot -journal, reopen recovers.
+    for policy in [SyncPolicy.Default, SyncPolicy.Normal] {
+        let hit = false
+        for eio_at in 1u64..6u64 {
+            if hit { break }
+            provide { TraceDisk, std.sys.SimFs } {
+                lp_seed("/j.db", FIXTURE_BASIC)?
+                let p = lp_open("/j.db", "/", 8)?
+                let cfg = Settings {}
+                change_mode(mut p, .Wal, mut cfg)?
+                let t0 = trace_lines()?.len()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, space: 0 })
+                let r = try lp_commit(mut p, 3, 300, b"nope", Settings { sync: policy })
+                std.sim.Disk.faults(dr_clear())
+                let lines = trace_lines()?
+                let tail = lines.view_of()[t0..lines.len()]
+                if r is .Err(_) && lp_first(tail, "EIO sync /") < tail.len() {
+                    hit = true
+                    let wal_bytes = lp_read("/j.db-wal")?
+                    assert wal_bytes.len() == 0
+                    Pager.close(move p)
+                    dr_crash_drop_all()
+                    assert lp_exists("/j.db-journal")?
+                    // Simulate independent persistence of the new -wal name alongside the hot journal.
+                    lp_seed("/j.db-wal", wal_bytes.view_of())?
+                    let q = lp_open("/j.db", "/", 8)?
+                    defer Pager.close(move q)
+                    assert q.snap.base is .Recovered(_)
+                } else {
+                    Pager.close(move p)
+                }
+            }
+        }
+        assert hit
     }
 }
