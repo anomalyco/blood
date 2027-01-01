@@ -48,9 +48,12 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Networking
 
 - `grpc`: gRPC clients and servers
-- `http`: HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets
+- `http`: pure HTTP/1.1 and HTTP/2 contract, codecs, routing, OpenAPI, SSE and WebSockets
+- `http.client`: live HTTP/1.1 and HTTP/2 clients, reactor, DNS, cookies, retry and WebSocket client
+- `http.files`: static file serving, conditional requests and byte ranges
 - `http.h3` (early): HTTP/3 over `quic`
-- `http.tls`: HTTPS for `http` clients (needs `tls.Tls`)
+- `http.server`: live HTTP/1.1 server, poll and `io_uring` reactors, listeners and worker lanes
+- `http.tls`: HTTPS for `http.client` (needs `tls.Tls`)
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
