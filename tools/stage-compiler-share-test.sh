@@ -140,13 +140,6 @@ changed_lines() {
             print c + 0
         }' "$1" "$2"
 }
-sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{ print $1; exit }'
-    else
-        shasum -a 256 "$1" | awk '{ print $1; exit }'
-    fi
-}
 
 # --- compiler-seed-pr.sh --stamp-doc (live SKILL.md, README.md, and directory guards) ---------
 cp "$root/README.md" "$work/readme-in.md" || exit 2
