@@ -16,9 +16,9 @@ Run with the benchmark driver pointed at this directory:
 build/bbtool bench --bench-dir bench/backend/c_extra --only fft --only aes128 --scale med
 ```
 
-Note: `bbtool bench` currently filters `--bench-dir` against its built-in
-`KERNELS` list, so these kernel names must be registered there (or selected by
-name once registered) for the driver to pick them up. Small runs can also be
+When `--bench-dir` points to a directory other than the default
+`bench/backend/c`, `bbtool bench` discovers the `.c` files in that directory
+directly (and `--only` narrows the selection). Small runs can also be
 checked directly by compiling any file with
 `clang -std=c11 -O2 -ffp-contract=off <kernel>.c -lm` and running it with
 `small`.

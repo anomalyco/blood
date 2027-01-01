@@ -7,7 +7,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/perf_event.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,8 +80,18 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
+static int parse_count(const char *s, int min_val, int *out) {
+    if (!s || s[0] < '0' || s[0] > '9') return 0;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < min_val || v > INT_MAX) return 0;
+    *out = (int)v;
+    return 1;
+}
+
 int main(int argc, char **argv) {
-    int runs = 1, warmup = 0, quiet = 0, json = 1, want_br = 0;
+    int runs = 1, warmup = 0, quiet = 0, json = 1, want_br = 0, bad_arg = 0;
     int i = 1;
     while (i < argc) {
         if (strcmp(argv[i], "--") == 0) { i++; break; }
@@ -87,11 +99,18 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--text") == 0) { json = 0; i++; }
         else if (strcmp(argv[i], "--quiet-child") == 0) { quiet = 1; i++; }
         else if (strcmp(argv[i], "--branches") == 0) { want_br = 1; i++; }
-        else if (strcmp(argv[i], "--runs") == 0 && i + 1 < argc) { runs = atoi(argv[i+1]); i += 2; }
-        else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) { warmup = atoi(argv[i+1]); i += 2; }
+        else if (strcmp(argv[i], "--runs") == 0) {
+            if (i + 1 >= argc || !parse_count(argv[i+1], 1, &runs)) { bad_arg = 1; break; }
+            i += 2;
+        }
+        else if (strcmp(argv[i], "--warmup") == 0) {
+            if (i + 1 >= argc || !parse_count(argv[i+1], 0, &warmup)) { bad_arg = 1; break; }
+            i += 2;
+        }
+        else if (argv[i][0] == '-') { bad_arg = 1; break; }
         else break;
     }
-    if (i >= argc || runs < 1) {
+    if (bad_arg || i >= argc || runs < 1 || warmup < 0) {
         fprintf(stderr, "usage: pstat [--runs N] [--warmup W] [--quiet-child] -- cmd [args...]\n");
         return 2;
     }
@@ -102,6 +121,19 @@ int main(int argc, char **argv) {
     uint64_t *brm = calloc((size_t)runs, sizeof(uint64_t));
     uint64_t *wal = calloc((size_t)runs, sizeof(uint64_t));
     uint64_t *rss = calloc((size_t)runs, sizeof(uint64_t));
+    if (!ins || !cyc || !br || !brm || !wal || !rss) {
+        fprintf(stderr, "pstat: out of memory\n");
+        free(ins); free(cyc); free(br); free(brm); free(wal); free(rss);
+        return 2;
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGCHLD, &sa, NULL) != 0) {
+        perror("sigaction");
+        return 2;
+    }
     int ok_ins = 1, ok_cyc = 1, ok_br = 1, ok_brm = 1, any_mux = 0, last_rc = 0;
     int n_done = 0;
     uint64_t total_steal = 0;
@@ -136,10 +168,24 @@ int main(int argc, char **argv) {
         int status = 0;
         struct rusage ru;
         memset(&ru, 0, sizeof(ru));
-        while (wait4(pid, &status, 0, &ru) < 0 && errno == EINTR) {}
+        pid_t w;
+        do {
+            w = wait4(pid, &status, 0, &ru);
+        } while (w < 0 && errno == EINTR);
+        if (w != pid) {
+            if (w < 0) perror("wait4");
+            else fprintf(stderr, "pstat: wait4 returned %ld for pid %ld\n", (long)w, (long)pid);
+            return 2;
+        }
         uint64_t t1 = now_ns();
         uint64_t st1 = read_steal();
-        int rc = WIFEXITED(status) ? WEXITSTATUS(status) : (128 + WTERMSIG(status));
+        int rc;
+        if (WIFEXITED(status)) rc = WEXITSTATUS(status);
+        else if (WIFSIGNALED(status)) rc = 128 + WTERMSIG(status);
+        else {
+            fprintf(stderr, "pstat: unexpected wait status %d\n", status);
+            return 2;
+        }
         if (r >= 0) {
             last_rc = rc;
             int r_mux = 0;

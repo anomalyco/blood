@@ -1,7 +1,7 @@
 // Minimal macOS destructor dylib recording exact process-wide hardware
 // instruction and cycle counts via proc_pid_rusage (RUSAGE_INFO_V6 when
 // available, falling back to RUSAGE_INFO_V4).
-// Build: clang -dynamiclib -O2 tools/ri_mac.c -o build/libbb_ri.dylib
+// Build: clang -dynamiclib -O2 tools/bbtool/native/ri_mac.c -o build/libbb_ri.dylib
 // Usage: BB_RI_OUT=/path/to/out DYLD_INSERT_LIBRARIES=build/libbb_ri.dylib ./prog
 #ifdef __APPLE__
 #include <fcntl.h>
