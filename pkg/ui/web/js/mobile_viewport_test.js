@@ -114,16 +114,24 @@ withEnv({ vv: undefined }, ({ surface, cleanups }) => {
     vv.height = 500; vv.emit('resize'); surface.emit('focusin')
     assert.equal(inp.calls.length, 1)
 
+    // Dismissing to full height clears the dedupe key so reopening at the same geometry reveals again.
+    vv.height = 800; vv.emit('resize')
+    assert.equal(inp.calls.length, 1)
+    surface.emit('focusin'); vv.height = 500; vv.emit('resize')
+    assert.equal(inp.calls.length, 2)
+    vv.emit('resize')
+    assert.equal(inp.calls.length, 2)
+
     // Pinch-zoom (scale > 1 or NaN) and inactive state never scroll.
     inp.rect = rectAt(620)
     vv.scale = 1.5; vv.emit('resize')
     vv.scale = NaN; vv.emit('resize')
     vv.scale = 1
-    assert.equal(inp.calls.length, 1)
+    assert.equal(inp.calls.length, 2)
 
     // Shifted viewport (offsetTop > 1) reveals input occluded above offsetTop on resize.
     vv.height = 800; vv.offsetTop = 200; inp.rect = rectAt(100); vv.emit('resize')
-    assert.equal(inp.calls.length, 2)
+    assert.equal(inp.calls.length, 3)
 
     // Focusing a new input while the viewport is shrunk reveals it immediately.
     vv.height = 500; vv.offsetTop = 0; doc.activeElement = other; surface.emit('focusin')

@@ -1,6 +1,6 @@
-// Keeps a focused editable overlay control inside `#surface` visible when a
-// soft keyboard shrinks or shifts `window.visualViewport`, without hijacking
-// full-height resizes, desktop scrollbars, or pinch-zoom panning.
+// Keeps a focused editable overlay control inside `#surface` visible on
+// `visualViewport` resize or `focusin` when a soft keyboard has shrunk or
+// shifted it, without hijacking full-height resizes, scrollbars, or pinch-zoom.
 export function bindVisualViewport(surface, { listen, cleanups, isActive, inSurface, isEditable, onResize }) {
   const vv = typeof window !== 'undefined' && window.visualViewport
     && typeof window.visualViewport.addEventListener === 'function'
@@ -31,7 +31,13 @@ export function bindVisualViewport(surface, { listen, cleanups, isActive, inSurf
   }
 
   const revealFocusedInput = () => {
-    if (!isActive() || revealing || isPinchZoomed() || !isShrunkOrShifted()) return
+    if (!isActive() || revealing) return
+    if (!isShrunkOrShifted()) {
+      lastRevealEl = null
+      lastRevealKey = ''
+      return
+    }
+    if (isPinchZoomed()) return
     const active = typeof document !== 'undefined' ? document.activeElement : null
     if (!isEditable(active) || active.disabled || active.readOnly
         || active.dataset?.offscreen === '1' || !inSurface(active)) {
