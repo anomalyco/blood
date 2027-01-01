@@ -1,0 +1,1826 @@
+/// Type-checked `propagate-needs` pass driver for `blood rewrite`.
+///
+/// Runs after `.Rename`, `bytes-to-vec`, and `.Replace`, and before `leading-dot` and syntax-only
+/// `.Pass` rules. Inspects `Stage.Check` `Code.ServiceWiring` missing-service diagnostics and
+/// iteratively adds `needs { S }` to local `priv fn` headers (and to authorized root `main` entries
+/// when `S` is a public Blood service with a `default` layer that passes entry-root checking),
+/// stopping with explicit notes at public API boundaries, `test` blocks, `impl`/`trait`/`layer`/
+/// `service` bodies, `@export`/`@c_fn` functions, `std.Unsafe`, `extern service`s, `std.mem.Arena`
+/// on `main`, and out-of-`--in` callers.
+///
+/// Every candidate round is re-staged and re-checked across the full local workspace (so callers
+/// outside `--in` are observed). Every newly added `needs` entry is verified to resolve to the
+/// exact target service in the function's `FrontSigRow`, and any edit that fails staging, fails
+/// signature or entry-root checking, leaves its own missing-service diagnostic unresolved, or
+/// introduces a non-`ServiceWiring` error on a definition without one at baseline is reverted and
+/// noted.
+namespace blood.drive
+
+priv const MAX_PROPAGATE_NEEDS_ROUNDS: u64 = 24
+priv const NEEDS_HOLD_UNRESOLVED: str =
+    "`propagate-needs` skipped edits whose service path failed to resolve"
+
+/// Insertion shape for one `fn` header's `needs` clause, anchored in post-`.Replace` `base` bytes.
+@derive(Copy, Eq)
+priv enum NeedsAnchor {
+    /// Insert `", S1, S2"` right after the last existing `needs` path token.
+    Append { at: u64 }
+    /// Replace whitespace inside an empty single-line `needs { }` with `" S1, S2 "`.
+    FillEmpty { from: u64, to: u64 }
+    /// Insert `" S1, S2"` right after `{` of an empty `needs { ... }` holding a comment or newline.
+    InsertEmpty { at: u64 }
+    /// Insert `" needs { S1, S2 }"` right after `)`, the return type, or the `from` clause.
+    InsertClause { at: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum TargetRole { PrivateFn, EntryMain }
+
+@derive(Copy, Eq)
+priv enum PrivScope { Namespace, FileOnly }
+
+@derive(Copy, Eq)
+priv enum ServiceKind { Unsafe, Foreign, Arena, Blood { has_default: bool } }
+
+@derive(Eq, Ord, Hash)
+priv struct NeedPair { priv owner: blood_core.DefName, priv service: blood_core.DefName }
+
+priv struct AddedNeed { priv service: blood_core.DefName, priv spelling: str, priv display: str }
+
+priv struct NeedsTarget {
+    priv name: blood_core.DefName
+    priv display: str
+    priv path: str
+    priv lexical: str
+    priv base_from: u64
+    priv base_to: u64
+    priv role: TargetRole
+    priv anchor: NeedsAnchor
+    priv added: Vec<AddedNeed> = []
+}
+
+priv struct ParsedNeedsFile {
+    priv base: str
+    priv tree: Option<blood.Surface> = .None
+    priv item_by_lo: Map<u64, u64> = Map.new()
+    priv parse_failed: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct EditShift {
+    priv new_from: u64
+    priv new_to: u64
+    priv src_from: u64
+    priv src_to: u64
+}
+
+@derive(Eq, Ord)
+priv struct PendingNeedsNote {
+    priv path: str
+    priv base_at: Option<u64>
+    priv symbol: str
+    priv message: str
+}
+
+priv struct ServiceInfo {
+    priv name: blood_core.DefName
+    priv display: str
+    priv visibility: blood.query.Visibility
+    priv kind: ServiceKind
+}
+
+priv enum WiringDiagKind {
+    Missing { slot: blood.SlotPath }
+    BodyBoundary { slot: Option<blood.SlotPath>, body: blood.MissingNeedsBody, fallback_name: str }
+    OtherRefusal { slot: Option<blood.SlotPath>, hint: str }
+}
+
+priv enum FnNeedGate { Edit(TargetRole), Note(str) }
+
+priv struct ProposedNeed {
+    priv owner: blood_core.DefName
+    priv service: blood_core.DefName
+    priv spelling: str
+    priv display: str
+}
+
+priv struct RevertItem { priv pair: NeedPair, priv message: str }
+
+/// Cross-round state keyed by `DefName` (unique per admitted snapshot, stable across ephemeral
+/// overlay prepares where `DefId` may be freshly minted and differs from `ingest.Lineage`).
+priv struct NeedsState {
+    priv files: std.BTreeMap<str, ParsedNeedsFile> = std.BTreeMap.new()
+    priv targets: std.BTreeMap<blood_core.DefName, NeedsTarget> = std.BTreeMap.new()
+    priv refused: std.BTreeSet<NeedPair> = std.BTreeSet.new()
+    priv refused_notes: std.BTreeSet<PendingNeedsNote> = std.BTreeSet.new()
+    priv last_edits: std.BTreeMap<str, Vec<blood.rewrite.SpanEdit>> = std.BTreeMap.new()
+    priv last_shifts: Map<str, Vec<EditShift>> = Map.new()
+    priv base_locs: Map<blood_core.DefName, (str, u64)> = Map.new()
+    priv baseline_any_bad: Set<blood_core.DefName> = Set.new()
+    priv baseline_direct_bad: Set<blood_core.DefName> = Set.new()
+    priv baseline_non_wiring_bad: Set<blood_core.DefName> = Set.new()
+    priv service_cache: Map<blood_core.DefName, Option<ServiceInfo>> = Map.new()
+}
+
+priv struct NeedsReadIndex {
+    /// Current-round `DefId` for each tracked target in `NeedsState.targets`.
+    priv target_ids: Map<blood_core.DefName, blood_core.DefId> = Map.new()
+    priv decl_path: Map<blood_core.DefName, str> = Map.new()
+    priv decl_lexical: Map<blood_core.DefName, str> = Map.new()
+    priv file_only: Set<blood_core.DefName> = Set.new()
+}
+
+priv struct NeedsFileAccess {
+    priv root: str
+    priv max_bytes: u64
+    priv fmt: blood.diag.RenderFormat
+    priv post_texts: Map<str, str>
+}
+
+priv struct ProposalBatch {
+    priv items: Vec<ProposedNeed> = []
+    priv pairs: Set<NeedPair> = Set.new()
+    priv spellings: Map<blood_core.DefName, Vec<(blood_core.DefName, str)>> = Map.new()
+    priv notes: std.BTreeSet<PendingNeedsNote> = std.BTreeSet.new()
+}
+
+priv enum RoundDecision {
+    Revert { items: Vec<RevertItem>, hold: Option<str> }
+    Propose { items: Vec<ProposedNeed>, notes: std.BTreeSet<PendingNeedsNote>, entry_ok: bool }
+    Converged { notes: std.BTreeSet<PendingNeedsNote> }
+}
+
+priv fn needs_qfault_error(
+    fault: blood.query.QueryFault, fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    rewrite_error("resolve_failed", qv2_b2b_qfault(fault, .Compact).text.trim(), fmt, 1, [], .Multi)
+}
+
+priv fn copy_pairs(pairs: [NeedPair]) -> Vec<NeedPair> { [p.clone() for p in pairs] }
+
+/// Render one `SpanEdit` for `anchor` given a non-empty, sorted slice of escaped service spellings.
+priv fn render_needs_edit(anchor: NeedsAnchor, spellings: Vec<str>) -> blood.rewrite.SpanEdit {
+    let joined = std.text.join(spellings, ", ")
+    match anchor {
+        .Append { at } => blood.rewrite.SpanEdit { lo: at, hi: at, after: ", $joined" }
+        .FillEmpty { from, to } => blood.rewrite.SpanEdit { lo: from, hi: to, after: " $joined " }
+        .InsertEmpty { at } => blood.rewrite.SpanEdit { lo: at, hi: at, after: " $joined" }
+        .InsertClause { at } =>
+            blood.rewrite.SpanEdit { lo: at, hi: at, after: " needs { $joined }" }
+    }
+}
+
+priv fn lex_header_slice(base: str, from: u64, to: u64) -> Option<Vec<blood.LexToken>> {
+    if from > to || to > base.len() { return .None }
+    if !std.text.is_char_boundary(base, from) || !std.text.is_char_boundary(base, to) {
+        return .None
+    }
+    try { .Some(blood.parse_lex_hole(base[from..to])?) } catch {
+        blood.Rejected { .. } => .None
+    }
+}
+
+/// Advance past a balanced `<...>` generic-parameter list starting at `toks[start]`.
+priv fn skip_generic_angles(toks: [blood.LexToken], start: u64) -> Option<u64> {
+    if start >= toks.len() || !(toks[start].kind is .Punct { p: .Lt }) { return .None }
+    let angle: u64 = 1
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let pos = start + 1
+    while pos < toks.len() && angle > 0 {
+        match toks[pos].kind {
+            .Punct { p: .LParen } => paren += 1
+            .Punct { p: .RParen } => { if paren == 0 { return .None }; paren -= 1 }
+            .Punct { p: .LBracket } => bracket += 1
+            .Punct { p: .RBracket } => { if bracket == 0 { return .None }; bracket -= 1 }
+            .Punct { p: .Lt } if paren == 0 && bracket == 0 => angle += 1
+            .Punct { p: .Gt } if paren == 0 && bracket == 0 => angle -= 1
+            .Punct { p: .Shr } if paren == 0 && bracket == 0 => {
+                if angle < 2 { return .None }
+                angle -= 2
+            }
+            .End => return .None
+            _ => ()
+        }
+        pos += 1
+    }
+    if angle == 0 { .Some(pos) } else { .None }
+}
+
+/// Advance past `from { a, b }` or `from a, b` matching `compiler/syntax/parse/item.blood`.
+priv fn skip_from_clause(
+    toks: [blood.LexToken], base_off: u64, start: u64,
+) -> Option<(u64, u64)> {
+    if start >= toks.len() || !(toks[start].kind is .Context { k: .From }) { return .None }
+    let pos = start + 1
+    if pos < toks.len() && toks[pos].kind is .Punct { p: .LBrace } {
+        pos += 1
+        while pos < toks.len() && !(toks[pos].kind is .Punct { p: .RBrace }) {
+            if toks[pos].kind is .End | .Punct { p: .LBrace } { return .None }
+            pos += 1
+        }
+        if pos >= toks.len() || !(toks[pos].kind is .Punct { p: .RBrace }) { return .None }
+        return .Some((pos + 1, base_off + toks[pos].span.hi.to_u64()))
+    }
+    if pos >= toks.len() || toks[pos].kind is .End | .Punct | .Doc { return .None }
+    let at = base_off + toks[pos].span.hi.to_u64()
+    pos += 1
+    while pos < toks.len() && toks[pos].kind is .Punct { p: .Comma } {
+        pos += 1
+        if pos >= toks.len() || toks[pos].kind is .End | .Punct | .Doc { return .None }
+        at = base_off + toks[pos].span.hi.to_u64()
+        pos += 1
+    }
+    .Some((pos, at))
+}
+
+/// Locate the exact `needs` insertion point inside a parsed top-level `SurfaceItemKind.Fn`.
+priv fn find_needs_anchor(
+    base: str, tree: blood.Surface, item: blood.SurfaceItem,
+) -> Option<NeedsAnchor> {
+    let .Fn { generics, params, ret, needs_row, body, .. } = item.kind else { return .None }
+    if body.index() >= tree.exprs.len() { return .None }
+    let body_lo = tree.exprs[body.index()].span.lo.to_u64()
+    let item_lo = item.span.lo.to_u64()
+    if item_lo > body_lo || body_lo > base.len() { return .None }
+    if needs_row is .Some(ids) && ids.len() > 0 {
+        let last_id = ids[ids.len() - 1]
+        if last_id.index() >= tree.types.len() { return .None }
+        let last_hi = tree.types[last_id.index()].span.hi.to_u64()
+        if last_hi < item_lo || last_hi > body_lo
+            || !blood.rewrite.is_edit_boundary(base, last_hi)
+        {
+            return .None
+        }
+        let toks = lex_header_slice(base, last_hi, body_lo) ?? return .None
+        let ok = (toks.len() >= 1 && toks[0].kind is .Punct { p: .RBrace })
+            || (toks.len() >= 2 && toks[0].kind is .Punct { p: .Comma }
+                && toks[1].kind is .Punct { p: .RBrace })
+        return if ok { .Some(.Append { at: last_hi }) } else { .None }
+    }
+    let (base_off, toks, pos, after_sig) = if ret is .Some(ret_id) {
+        if ret_id.index() >= tree.types.len() { return .None }
+        let r_hi = tree.types[ret_id.index()].span.hi.to_u64()
+        let ts = lex_header_slice(base, r_hi, body_lo) ?? return .None
+        (r_hi, ts, 0u64, r_hi)
+    } else if params.len() > 0 {
+        let p_hi = params[params.len() - 1].span.hi.to_u64()
+        let ts = lex_header_slice(base, p_hi, body_lo) ?? return .None
+        let i: u64 = if ts.len() > 0 && ts[0].kind is .Punct { p: .Comma } { 1 } else { 0 }
+        if i >= ts.len() || !(ts[i].kind is .Punct { p: .RParen }) { return .None }
+        (p_hi, ts, i + 1, p_hi + ts[i].span.hi.to_u64())
+    } else {
+        let n_hi = item.name_span.hi.to_u64()
+        let ts = lex_header_slice(base, n_hi, body_lo) ?? return .None
+        let i: u64 = if generics.len() > 0 {
+            skip_generic_angles(ts.view_of(), 0) ?? return .None
+        } else { 0 }
+        if i + 1 >= ts.len() || !(ts[i].kind is .Punct { p: .LParen })
+            || !(ts[i + 1].kind is .Punct { p: .RParen })
+        {
+            return .None
+        }
+        (n_hi, ts, i + 2, n_hi + ts[i + 1].span.hi.to_u64())
+    }
+    let (cur_pos, anchor_at) = if item.from_clause is .Some {
+        skip_from_clause(toks.view_of(), base_off, pos) ?? return .None
+    } else {
+        (pos, after_sig)
+    }
+    if needs_row is .Some {
+        if cur_pos + 2 >= toks.len()
+            || !(toks[cur_pos].kind is .Context { k: .Needs })
+            || !(toks[cur_pos + 1].kind is .Punct { p: .LBrace })
+            || !(toks[cur_pos + 2].kind is .Punct { p: .RBrace })
+        {
+            return .None
+        }
+        let from = base_off + toks[cur_pos + 1].span.hi.to_u64()
+        let to = base_off + toks[cur_pos + 2].span.lo.to_u64()
+        if from > to || !blood.rewrite.is_edit_boundary(base, from)
+            || !blood.rewrite.is_edit_boundary(base, to)
+        {
+            return .None
+        }
+        let inner: view str = base[from..to]
+        if inner.contains("//") || inner.contains("\n") || inner.contains("\r") {
+            return .Some(.InsertEmpty { at: from })
+        }
+        return .Some(.FillEmpty { from, to })
+    }
+    if cur_pos >= toks.len() { return .None }
+    let next_ok = toks[cur_pos].kind is .End
+        | .Context { k: .Fails }
+        | .Keyword { k: .Requires | .Ensures }
+    if !next_ok || !blood.rewrite.is_edit_boundary(base, anchor_at) { return .None }
+    .Some(.InsertClause { at: anchor_at })
+}
+
+priv fn first_diag_slot(d: blood.Diag) -> Option<blood.SlotPath> {
+    for arg in d.args { if arg is .Def { slot } { return .Some(slot.clone()) } }
+    .None
+}
+
+priv fn classify_service_refusal(
+    refusal: blood.ServiceRefusal, move slot: Option<blood.SlotPath>,
+) -> WiringDiagKind {
+    match refusal {
+        .MissingNeeds { .. } => match slot {
+            .Some(s) => .Missing { slot: s }
+            .None => .OtherRefusal { slot: .None, hint: blood.service_refusal_hint(refusal) }
+        }
+        .BodyMissingNeeds { service, body, .. } =>
+            .BodyBoundary { slot, body, fallback_name: service.clone() }
+        .ImplOpNeeds { cause, .. } => match cause {
+            .None => match slot {
+                .Some(s) => .Missing { slot: s }
+                .None => .OtherRefusal { slot: .None, hint: blood.service_refusal_hint(refusal) }
+            }
+            .Some(inner) => classify_service_refusal(inner, move slot)
+        }
+        _ => .OtherRefusal { slot, hint: blood.service_refusal_hint(refusal) }
+    }
+}
+
+priv fn classify_wiring_diag(d: blood.Diag) -> WiringDiagKind {
+    let slot = first_diag_slot(d)
+    if blood.service_refusal_arg(d) is .Some(refusal) {
+        return classify_service_refusal(refusal, move slot)
+    }
+    if d.args.len() == 1 && d.args[0] is .Def { slot: s } {
+        return .Missing { slot: s.clone() }
+    }
+    let word = for arg in d.args {
+        if arg is .Word { text } && text != "" { break text.clone() }
+    } else { "service wiring requirement cannot be satisfied automatically" }
+    .OtherRefusal { slot, hint: word }
+}
+
+priv fn missing_needs_body_label(body: blood.MissingNeedsBody) -> str {
+    match body {
+        .ImplMethod => "impl method"
+        .TraitDefault => "trait default method"
+        .LayerOp => "layer operation"
+        .LayerStep => "layer step"
+        .ServiceDefault => "service default method"
+    }
+}
+
+/// Resolve a diagnostic or signature `SlotPath` to its target `DefId` without the 4-hop
+/// `slot_key` packing cap used by diagnostic rendering.
+priv fn resolve_slot_def_id(
+    mut cs: blood.query.QuerySession,
+    mut cache: QueryDiagNameCache,
+    own: [QuerySlotTarget],
+    extra: [(u16, blood_core.DefId)],
+    slot: blood.SlotPath,
+) -> Option<blood_core.DefId> needs { std.sys.Fs } {
+    if slot.forwarded || slot.slots.len() == 0 { return .None }
+    let root = slot.slots[0]
+    let first = root.to_u64()
+    let cur = if first < own.len() {
+        match own[first] {
+            .Follow(dep) => dep
+            .Pinned(_) | .Missing => return .None
+        }
+    } else {
+        query_extra_slot_at(extra, root) ?? return .None
+    }
+    for k in 1..slot.slots.len() {
+        match query_callee_slot_target_at(mut cs, mut cache, cur, slot.slots[k].to_u64()) {
+            .Follow(dep) => { cur = dep }
+            .Pinned(_) | .Missing => return .None
+        }
+    }
+    .Some(cur)
+}
+
+priv fn resolve_slot_label(
+    mut cs: blood.query.QuerySession,
+    mut cache: QueryDiagNameCache,
+    own: [QuerySlotTarget],
+    extra: [(u16, blood_core.DefId)],
+    slot: Option<blood.SlotPath>,
+    fallback: str,
+) -> str needs { std.sys.Fs } {
+    let .Some(s) = slot else { return fallback.clone() }
+    let .Some(sid) = resolve_slot_def_id(mut cs, mut cache, own, extra, s) else {
+        return fallback.clone()
+    }
+    let nm = query_binding_name(mut cs, mut cache, sid)
+    if nm != "" { nm } else { fallback.clone() }
+}
+
+priv fn fault_slot_tables(
+    mut cs: blood.query.QuerySession,
+    mid: blood_core.DefId,
+    fault: blood.drive_core.Fault,
+) -> (Vec<QuerySlotTarget>, Vec<(u16, blood_core.DefId)>) needs { std.sys.Fs } {
+    let own = query_own_slot_targets(mut cs, mid, fault.stage)
+    let extra: Vec<(u16, blood_core.DefId)> = []
+    if fault.stage is .Check && fault.slot_lineages.len() != 0 {
+        let _ = query_apply_fault_slots(mut own, mut extra, fault.slot_lineages.view_of())
+    }
+    (own, extra)
+}
+
+priv fn declared_fn_needs(
+    mut cs: blood.query.QuerySession,
+    mut cache: QueryDiagNameCache,
+    row: blood.query.FrontSigRow,
+) -> Set<blood_core.DefName> needs { std.sys.Fs } {
+    let out = Set.new<blood_core.DefName>()
+    let .Fn { needs, .. } = row.sig.node else { return out }
+    if needs.len() == 0 { return out }
+    let own = Vec.with_capacity<QuerySlotTarget>(row.edges.len())
+    for edge in row.edges {
+        match edge {
+            .Some(lin) => own.push(.Follow(blood.query.as_id(lin)))
+            .None => own.push(.Missing)
+        }
+    }
+    for p in needs {
+        if resolve_slot_def_id(mut cs, mut cache, own.view_of(), [], p) is .Some(id)
+            && cs.binding(id) is .Some(nm)
+        {
+            let _ = out.insert(nm)
+        }
+    }
+    out
+}
+
+priv fn lookup_service_info(
+    mut cs: blood.query.QuerySession,
+    mut state: NeedsState,
+    svc_id: blood_core.DefId,
+) -> Option<ServiceInfo> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let .Some(svc_name) = cs.binding(svc_id) else { return .None }
+    if state.service_cache.get_cloned(svc_name) is .Some(cached) { return cached }
+    let info: Option<ServiceInfo> = match cs.contract_row(svc_id)? {
+        .Some(row) => match row.sig.node {
+            .Service { origin, foreign, .. } => match cs.member_at(svc_id)? {
+                .Some(input) => {
+                    let kind: ServiceKind = if origin == blood.STD_UNSAFE_ORIGIN {
+                        .Unsafe
+                    } else if foreign {
+                        .Foreign
+                    } else if origin == blood.own.STD_MEM_ARENA_ORIGIN {
+                        .Arena
+                    } else {
+                        let has_default = match hydrate_replace_def(input)? {
+                            .Some(def) => def.kind is .Service { default_layer: .Some, .. }
+                            .None => false
+                        }
+                        .Blood { has_default }
+                    }
+                    let display = query_def_display_name(input.name)
+                    if display == "" { .None } else {
+                        .Some(ServiceInfo {
+                            name: input.name, display,
+                            visibility: input.visibility, kind,
+                        })
+                    }
+                }
+                .None => .None
+            }
+            _ => .None
+        }
+        .None => .None
+    }
+    state.service_cache.insert(svc_name, info.clone())
+    info
+}
+
+/// Choose the source spelling of `svc` inside a target's `needs { ... }` row.
+/// Public services are written fully qualified; `priv` services are written bare in the same
+/// `(pkg, namespace)` (and same file for dotted companion services).
+priv fn spell_service_for_target(
+    svc: ServiceInfo,
+    svc_path: Option<str>,
+    svc_scope: PrivScope,
+    target_pkg: str,
+    target_lexical: str,
+    target_path: str,
+    role: TargetRole,
+) -> Option<str> {
+    if svc.visibility is .Public {
+        let escaped = blood.print.escape_path(svc.display)
+        return if escaped == "" { .None } else { .Some(escaped) }
+    }
+    if role is .EntryMain || svc.name.pkg != target_pkg { return .None }
+    let leaf = if svc.name.ns != "" {
+        if svc.name.ns != target_lexical { return .None }
+        blood.ingest.vis_label(svc.name.label)
+    } else if blood.ingest.vis_is_private(svc.name.label) {
+        let raw = blood.ingest.vis_label(svc.name.label)
+        if target_lexical == "" {
+            raw
+        } else {
+            let prefix = "$target_lexical."
+            if !raw.starts_with(prefix) { return .None }
+            raw[prefix.len()..raw.len()].clone()
+        }
+    } else {
+        if target_lexical != "" { return .None }
+        svc.name.label.clone()
+    }
+    if leaf == "" { return .None }
+    if leaf.contains(".") || svc_scope is .FileOnly {
+        let .Some(sp) = svc_path else { return .None }
+        if sp != target_path { return .None }
+    }
+    .Some(blood.print.escape_path(leaf))
+}
+
+priv fn classify_fn_need_gate(
+    cs: blood.query.QuerySession,
+    input: blood.query.MemberInput,
+    row: blood.query.FrontSigRow,
+    export_name: Option<str>,
+    svc: ServiceInfo,
+) -> FnNeedGate fails { blood.query.QueryFault } {
+    let s = svc.display
+    if export_name is .Some {
+        return .Note("`@export`/`@c_fn` function requires `$s`; update or add `provide` manually")
+    }
+    match svc.kind {
+        .Unsafe => return .Note(
+            "requires `std.Unsafe`; add `needs { std.Unsafe }` or `provide` manually",
+        )
+        .Foreign => return .Note(
+            "requires extern service `$s`; add `needs { $s }` or `provide { ... }` manually",
+        )
+        .Arena | .Blood { .. } => ()
+    }
+    let role: TargetRole = if input.visibility is .Private {
+        .PrivateFn
+    } else {
+        let meta = cs.pkg_meta(input.name.pkg)?
+        let home = blood.declared_join(input.name.ns, input.name.label)
+        if blood.query.entry_allowed(input.name, input.visibility, meta)
+            && blood.check.provide_fn_is_entry(row.sig, home)
+        {
+            .EntryMain
+        } else {
+            return .Note(
+                "public function requires `$s`; add `needs { $s }` or wrap in `provide { ... }`",
+            )
+        }
+    }
+    if role is .EntryMain {
+        if svc.visibility is .Private {
+            return .Note("program entry requires private service `$s`; wrap in `provide { ... }`")
+        }
+        if svc.kind is .Arena {
+            return .Note(
+                "program entry requires `std.mem.Arena`; wrap in `provide { std.mem.Arena }`",
+            )
+        }
+        if svc.kind is .Blood { has_default: false } {
+            return .Note(
+                "program entry requires `$s` (no default layer); wrap in `provide { ... }`",
+            )
+        }
+    }
+    .Edit(role)
+}
+
+priv fn build_read_index(
+    read: Qv2Read,
+    state: NeedsState,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+) -> NeedsReadIndex {
+    let idx = NeedsReadIndex {}
+    if !state.targets.is_empty() {
+        for e in read.entries {
+            if state.targets.contains(e.name) { idx.target_ids.insert(e.name.clone(), e.id) }
+        }
+    }
+    for d in read.decls {
+        if d.path == "" || !digests.contains(d.path) { continue }
+        idx.decl_path.insert(d.name.clone(), d.path.clone())
+        idx.decl_lexical.insert(d.name.clone(), d.lexical.clone())
+        if qv2_decl_file_only(d) { let _ = idx.file_only.insert(d.name.clone()) }
+    }
+    idx
+}
+
+priv fn build_edit_shifts(edits: [blood.rewrite.SpanEdit]) -> Vec<EditShift> {
+    let out = Vec.with_capacity<EditShift>(edits.len())
+    let (src_at, out_at) = (0u64, 0u64)
+    for e in edits {
+        let new_from = std.u64.saturating_add(out_at, e.lo - src_at)
+        let new_to = std.u64.saturating_add(new_from, e.after.len())
+        out.push(EditShift { new_from, new_to, src_from: e.lo, src_to: e.hi })
+        src_at = e.hi
+        out_at = new_to
+    }
+    out
+}
+
+/// Map a spliced-overlay offset back to post-`.Replace` `base` in `O(log E)`, matching
+/// `SpanUnshiftCursor.unshift` for sorted, non-overlapping edits.
+priv fn unshift_round_offset(state: NeedsState, path: str, off: u64) -> u64 {
+    let .Some(shifts) = state.last_shifts.get_view(path) else { return off }
+    let xs = shifts.view_of()
+    if xs.len() == 0 { return off }
+    let i = xs.partition_point { sh => sh.new_to <= off }
+    if i < xs.len() && xs[i].new_from <= off { return xs[i].src_from }
+    let (src_at, out_at) = if i > 0 { (xs[i - 1].src_to, xs[i - 1].new_to) } else { (0u64, 0u64) }
+    std.u64.saturating_add(src_at, off - out_at)
+}
+
+priv fn locate_def_in_base(
+    mut state: NeedsState,
+    read: Qv2Read,
+    idx: NeedsReadIndex,
+    name: blood_core.DefName,
+) -> (str, Option<u64>) {
+    if state.targets.get_view(name) is .Some(t) { return (t.path.clone(), .Some(t.base_from)) }
+    if state.base_locs.get_cloned(name) is .Some((p, off)) { return (p, .Some(off)) }
+    if read.sites.context(name) is .Some(ctx) && ctx.path != "" {
+        if ctx.anchor is .Some(anc) {
+            let spliced_lo = std.u64.saturating_add(
+                anc.file_byte_lo.to_u64(), ctx.smap.docs_len.to_u64(),
+            )
+            let base_lo = unshift_round_offset(state, ctx.path, spliced_lo)
+            state.base_locs.insert(name.clone(), (ctx.path.clone(), base_lo))
+            return (ctx.path, .Some(base_lo))
+        }
+        return (ctx.path, .None)
+    }
+    match idx.decl_path.get_cloned(name) {
+        .Some(p) => (p, .None)
+        .None => ("", .None)
+    }
+}
+
+priv fn ensure_base_file(
+    mut disk: blood.drive_core.Disk,
+    access: NeedsFileAccess,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    mut state: NeedsState,
+    path: str,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    if state.files.contains(path) { return .Ok(()) }
+    let base = match access.post_texts.get_cloned(path) {
+        .Some(t) => t
+        .None => match read_replace_text(
+            mut disk, access.root, path, access.max_bytes, digests.get_cloned(path), access.fmt,
+        ) {
+            .Ok(t) => t
+            .Err(err) => return .Err(err)
+        }
+    }
+    state.files.insert(path.clone(), ParsedNeedsFile { base })
+    .Ok(())
+}
+
+priv fn ensure_parsed_file(
+    mut disk: blood.drive_core.Disk,
+    access: NeedsFileAccess,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    mut state: NeedsState,
+    path: str,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    if ensure_base_file(mut disk, access, digests, mut state, path) is .Err(err) {
+        return .Err(err)
+    }
+    let .Some(pf) = state.files.remove(path) else { return .Ok(()) }
+    if pf.tree is .None && !pf.parse_failed {
+        match (try blood.parse(pf.base)) {
+            .Ok(tree) => {
+                let by_lo = Map.with_capacity<u64, u64>(tree.items.len())
+                for i in 0..tree.items.len() { by_lo.insert(tree.items[i].span.lo.to_u64(), i) }
+                pf.item_by_lo = move by_lo
+                pf.tree = .Some(move tree)
+            }
+            .Err(blood.Rejected { .. }) => { pf.parse_failed = true }
+        }
+    }
+    state.files.insert(path.clone(), move pf)
+    .Ok(())
+}
+
+/// Match an unedited member's `ImportSites` anchor to its exact top-level `SurfaceItemKind.Fn` in
+/// `base`, rejecting derived/generated items and mismatched slices.
+priv fn ensure_needs_target(
+    mut disk: blood.drive_core.Disk,
+    access: NeedsFileAccess,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    mut state: NeedsState,
+    read: Qv2Read,
+    name: blood_core.DefName,
+    lexical: str,
+    role: TargetRole,
+) -> Result<bool, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    if state.targets.contains(name) { return .Ok(true) }
+    let .Some(ctx) = read.sites.context(name) else { return .Ok(false) }
+    let .Some(anc) = ctx.anchor else { return .Ok(false) }
+    if ctx.path == "" { return .Ok(false) }
+    let .Some((pfx, spliced_doc_lo, _)) = rewrite_item_body(
+        ctx.item_text, ctx.smap.prefix_bytes, anc.file_byte_lo,
+    ) else { return .Ok(false) }
+    let raw_len = ctx.item_text.len() - pfx
+    let docs_len = ctx.smap.docs_len.to_u64()
+    if docs_len > raw_len { return .Ok(false) }
+    if ensure_parsed_file(mut disk, access, digests, mut state, ctx.path) is .Err(err) {
+        return .Err(err)
+    }
+    let base_doc_lo = unshift_round_offset(state, ctx.path, spliced_doc_lo)
+    let base_from = std.u64.saturating_add(base_doc_lo, docs_len)
+    let base_to = std.u64.saturating_add(base_doc_lo, raw_len)
+    let found: Option<(NeedsAnchor, str)> = match state.files.get_view(ctx.path) {
+        .Some(pf) => match pf.tree {
+            .Some(tree) => {
+                if base_to > pf.base.len()
+                    || !std.text.is_char_boundary(pf.base, base_doc_lo)
+                    || !std.text.is_char_boundary(pf.base, base_to)
+                    || pf.base[base_doc_lo..base_to] != ctx.item_text[pfx..ctx.item_text.len()]
+                {
+                    .None
+                } else {
+                    match pf.item_by_lo.get_cloned(base_from) {
+                        .Some(ii) if tree.items[ii].span.hi.to_u64() == base_to => {
+                            let it = tree.items[ii]
+                            let lex = if it.ns != "" { it.ns.clone() }
+                                else if tree.ns != "" { tree.ns.clone() }
+                                else { lexical.clone() }
+                            match find_needs_anchor(pf.base, tree, it) {
+                                .Some(a) => .Some((a, lex))
+                                .None => .None
+                            }
+                        }
+                        _ => .None
+                    }
+                }
+            }
+            .None => .None
+        }
+        .None => .None
+    }
+    let .Some((anchor, eff_lex)) = found else { return .Ok(false) }
+    state.base_locs.insert(name.clone(), (ctx.path.clone(), base_from))
+    state.targets.insert(name.clone(), NeedsTarget {
+        name: name.clone(), display: query_def_display_name(name), path: ctx.path,
+        lexical: eff_lex, base_from, base_to, role, anchor,
+    })
+    .Ok(true)
+}
+
+priv fn state_has_any_added(state: NeedsState) -> bool {
+    for tid in state.targets.keys_cloned() {
+        if state.targets.get_view(tid) is .Some(t) && t.added.len() > 0 { return true }
+    }
+    false
+}
+
+priv fn target_has_service(t: NeedsTarget, svc: blood_core.DefName) -> bool {
+    for an in t.added { if an.service == svc { return true } }
+    false
+}
+
+priv fn target_all_pairs(t: NeedsTarget) -> Vec<NeedPair> {
+    [NeedPair { owner: t.name.clone(), service: an.service.clone() } for an in t.added]
+}
+
+priv fn target_pairs_for_revert(
+    t: NeedsTarget, round_by_owner: Map<blood_core.DefName, Vec<NeedPair>>,
+) -> Vec<NeedPair> {
+    if round_by_owner.get_view(t.name) is .Some(rows) {
+        let out: Vec<NeedPair> = [p.clone() for p in rows if target_has_service(t, p.service)]
+        if out.len() > 0 { return out }
+    }
+    target_all_pairs(t)
+}
+
+priv fn all_active_pairs(state: NeedsState) -> Vec<NeedPair> {
+    let out: Vec<NeedPair> = []
+    for tname in state.targets.keys_cloned() {
+        if state.targets.get_view(tname) is .Some(t) {
+            for an in t.added {
+                out.push(NeedPair { owner: t.name.clone(), service: an.service.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn push_revert_pairs(mut out: Vec<RevertItem>, pairs: [NeedPair], message: str) {
+    for p in pairs { out.push(RevertItem { pair: p.clone(), message: message.clone() }) }
+}
+
+priv fn apply_reverts(mut state: NeedsState, move items: Vec<RevertItem>) {
+    for item in move items {
+        let owner = item.pair.owner.clone()
+        let svc = item.pair.service.clone()
+        let _ = state.refused.insert(move item.pair)
+        let .Some(t) = state.targets.remove(owner) else { continue }
+        let kept: Vec<AddedNeed> = []
+        let removed_disp: Option<str> = .None
+        for an in move t.added {
+            if an.service == svc { removed_disp = .Some(an.display) }
+            else { kept.push(move an) }
+        }
+        t.added = move kept
+        if removed_disp is .Some(disp) {
+            let _ = state.refused_notes.insert(PendingNeedsNote {
+                path: t.path.clone(),
+                base_at: .Some(t.base_from),
+                symbol: t.display.clone(),
+                message: "skipped adding `needs { $disp }`: ${item.message}",
+            })
+        }
+        state.targets.insert(move owner, move t)
+    }
+}
+
+priv fn apply_proposals(mut state: NeedsState, move items: Vec<ProposedNeed>) -> Vec<NeedPair> {
+    let added: Vec<NeedPair> = []
+    for item in move items {
+        let .Some(t) = state.targets.remove(item.owner) else { continue }
+        if !target_has_service(t, item.service) {
+            let svc_copy = item.service.clone()
+            t.added.push(AddedNeed {
+                service: move item.service, spelling: item.spelling, display: item.display,
+            })
+            t.added.sort_by { a, b => a.spelling.cmp(b.spelling) }
+            added.push(NeedPair { owner: item.owner.clone(), service: move svc_copy })
+        }
+        state.targets.insert(move item.owner, move t)
+    }
+    added
+}
+
+priv fn build_needs_overrides(
+    mut state: NeedsState,
+    base_overrides: [Qv2Override],
+    fmt: blood.diag.RenderFormat,
+) -> Result<Vec<Qv2Override>, blood.diag.Rendered> {
+    let by_file: std.BTreeMap<str, Vec<blood.rewrite.SpanEdit>> = std.BTreeMap.new()
+    for tid in state.targets.keys_cloned() {
+        let .Some(t) = state.targets.get_view(tid) else { continue }
+        if t.added.len() == 0 { continue }
+        let spellings: Vec<str> = [an.spelling.clone() for an in t.added]
+        let edit = render_needs_edit(t.anchor, spellings)
+        let list = by_file.remove(t.path) ?? []
+        list.push(move edit)
+        by_file.insert(t.path.clone(), move list)
+    }
+    let out: Vec<Qv2Override> = []
+    let spliced_paths = Set.new<str>()
+    let next_edits: std.BTreeMap<str, Vec<blood.rewrite.SpanEdit>> = std.BTreeMap.new()
+    let next_shifts: Map<str, Vec<EditShift>> = Map.new()
+    while by_file.pop_first() is .Some((path, edits)) {
+        edits.sort_by { a, b => blood.rewrite.compare_spans(a.lo, a.hi, b.lo, b.hi) }
+        let .Some(pf) = state.files.get_view(path) else {
+            return .Err(rewrite_error("invalid_edit", "`$path`: missing cached base text", fmt, 1))
+        }
+        let spliced = match (try blood.rewrite.apply_span_edits(pf.base, edits.clone())) {
+            .Ok(s) => s
+            .Err(blood.rewrite.Error { message, .. }) =>
+                return .Err(rewrite_error("invalid_edit", "`$path`: $message", fmt, 1))
+        }
+        let _ = spliced_paths.insert(path.clone())
+        out.push(Qv2Override { path: path.clone(), text: move spliced })
+        next_shifts.insert(path.clone(), build_edit_shifts(edits.view_of()))
+        next_edits.insert(path, move edits)
+    }
+    for ov in base_overrides {
+        if !spliced_paths.contains(ov.path) { out.push(ov.clone()) }
+    }
+    state.last_edits = move next_edits
+    state.last_shifts = move next_shifts
+    .Ok(out)
+}
+
+priv fn fault_is_only_service_wiring(fault: blood.drive_core.Fault) -> bool {
+    if !(fault.stage is .Check) { return false }
+    let .Rejected { diags } = fault.why else { return false }
+    if diags.len() == 0 { return false }
+    for d in diags { if !(d.code is .ServiceWiring) { return false } }
+    true
+}
+
+priv fn diags_have_service_wiring(diags: [blood.Diag]) -> bool {
+    for d in diags { if d.code is .ServiceWiring { return true } }
+    false
+}
+
+priv fn collect_caller_deps(
+    mut cs: blood.query.QuerySession,
+    mid: blood_core.DefId,
+    fault: Option<blood.drive_core.Fault>,
+) -> Set<blood_core.DefName> needs { std.sys.Fs } {
+    let deps = Set.new<blood_core.DefName>()
+    if (try cs.form_at(mid)) is .Ok(.Some(content)) {
+        for sid in content.slots {
+            if cs.binding(sid) is .Some(nm) { let _ = deps.insert(nm) }
+        }
+    }
+    if fault is .Some(f) {
+        for (_, lin) in f.slot_lineages {
+            if cs.binding(blood.query.as_id(lin)) is .Some(nm) { let _ = deps.insert(nm) }
+        }
+    }
+    deps
+}
+
+priv fn match_caller_deps(
+    state: NeedsState,
+    round_by_owner: Map<blood_core.DefName, Vec<NeedPair>>,
+    deps: Set<blood_core.DefName>,
+) -> Vec<NeedPair> {
+    let matched: Vec<NeedPair> = []
+    if !round_by_owner.is_empty() {
+        for dep in deps.items() {
+            if round_by_owner.get_view(dep) is .Some(rows) {
+                for p in rows { matched.push(p.clone()) }
+            }
+        }
+    } else {
+        for dep in deps.items() {
+            if state.targets.get_view(dep) is .Some(t) {
+                for an in t.added {
+                    matched.push(NeedPair { owner: t.name.clone(), service: an.service.clone() })
+                }
+            }
+        }
+    }
+    matched
+}
+
+priv fn verify_active_needs(
+    mut read: Qv2Read,
+    mut cache: QueryDiagNameCache,
+    idx: NeedsReadIndex,
+    state: NeedsState,
+    issues: [blood.query.QueryIssue],
+    round_added: [NeedPair],
+) -> (Vec<RevertItem>, Option<str>) needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let reverts: Vec<RevertItem> = []
+    let hold: Option<str> = .None
+    if !state_has_any_added(state) { return (reverts, hold) }
+    let round_by_owner = Map.new<blood_core.DefName, Vec<NeedPair>>()
+    for p in round_added {
+        round_by_owner.push_entry<blood_core.DefName, NeedPair>(p.owner.clone(), p.clone())
+    }
+    let pool_blamed = false
+
+    // 1. Confirm every added entry resolved to the exact intended service in this round's snapshot.
+    for tname in state.targets.keys_cloned() {
+        let .Some(t) = state.targets.get_view(tname) else { continue }
+        if t.added.len() == 0 { continue }
+        let resolved = match idx.target_ids.get_cloned(tname) {
+            .Some(tid) => match read.cs.contract_row(tid)? {
+                .Some(row) => declared_fn_needs(mut read.cs, mut cache, row)
+                .None => Set.new<blood_core.DefName>()
+            }
+            .None => Set.new<blood_core.DefName>()
+        }
+        for an in t.added {
+            if !resolved.contains(an.service) {
+                reverts.push(RevertItem {
+                    pair: NeedPair { owner: tname.clone(), service: an.service.clone() },
+                    message: "`${an.spelling}` did not resolve to the required service here",
+                })
+                if hold is .None { hold = .Some(NEEDS_HOLD_UNRESOLVED) }
+            }
+        }
+    }
+
+    // 2. Check direct issues for group faults, unresolved self-edits, entry refusals, and
+    //    newly introduced non-`ServiceWiring` failures on previously clean definitions.
+    for issue in issues {
+        let who: Option<(blood_core.DefId, blood_core.DefName)> = match issue.member_id() {
+            .Some(id) => match read.cs.binding(id) {
+                .Some(nm) => .Some((id, nm))
+                .None => .None
+            }
+            .None => .None
+        }
+        let .Some((mid, mname)) = who else {
+            if !pool_blamed {
+                pool_blamed = true
+                let pool = if round_added.len() > 0 {
+                    copy_pairs(round_added)
+                } else { all_active_pairs(state) }
+                push_revert_pairs(
+                    mut reverts, pool.view_of(), "candidate caused a group check failure",
+                )
+            }
+            if hold is .None {
+                hold = .Some("`propagate-needs` reverted edits after a group check failure")
+            }
+            continue
+        }
+        if issue.blocked { continue }
+        let decoded: Option<blood.drive_core.Fault> =
+            match (try blood.query.decode_answer<blood.drive_core.Fault>(issue.fault.view_of())) {
+                .Ok(f) => .Some(f)
+                .Err => .None
+            }
+        let is_new_non_wiring = !state.baseline_non_wiring_bad.contains(mname)
+        if state.targets.get_view(mname) is .Some(t) && t.added.len() > 0 {
+            let .Some(fault) = decoded else {
+                let ps = target_pairs_for_revert(t, round_by_owner)
+                push_revert_pairs(mut reverts, ps.view_of(), "definition failed check after edit")
+                continue
+            }
+            if fault.stage is .Load | .Sig | .Contract | .Expand {
+                let ps = target_pairs_for_revert(t, round_by_owner)
+                push_revert_pairs(mut reverts, ps.view_of(), "signature check failed after edit")
+                continue
+            }
+            if t.role is .EntryMain && fault.stage is .Access {
+                let ps = target_pairs_for_revert(t, round_by_owner)
+                push_revert_pairs(
+                    mut reverts, ps.view_of(),
+                    "program entry failed access check for default layer; wrap in `provide`",
+                )
+                continue
+            }
+            if fault.stage is .Check && fault.why is .Rejected { diags }
+                && diags_have_service_wiring(diags.view_of())
+            {
+                let (own, extra) = fault_slot_tables(mut read.cs, mid, fault)
+                for d in diags {
+                    if !(d.code is .ServiceWiring) { continue }
+                    match classify_wiring_diag(d) {
+                        .Missing { slot } => {
+                            if resolve_slot_def_id(
+                                mut read.cs, mut cache, own.view_of(), extra.view_of(), slot,
+                            ) is .Some(sid)
+                                && read.cs.binding(sid) is .Some(sname)
+                                && target_has_service(t, sname)
+                            {
+                                reverts.push(RevertItem {
+                                    pair: NeedPair { owner: mname.clone(), service: sname },
+                                    message: "declaring it in `needs` did not satisfy wiring",
+                                })
+                            }
+                        }
+                        .OtherRefusal { .. } if t.role is .EntryMain => {
+                            let ps = target_pairs_for_revert(t, round_by_owner)
+                            push_revert_pairs(
+                                mut reverts, ps.view_of(),
+                                "program entry cannot wire it; wrap in `provide` or check caps",
+                            )
+                        }
+                        .BodyBoundary | .OtherRefusal => ()
+                    }
+                }
+            }
+            if is_new_non_wiring && !fault_is_only_service_wiring(fault) {
+                let missing_dep = if fault.why is .Rejected { diags } {
+                    for d in diags { if d.code is .UndeclaredDep { break true } } else { false }
+                } else { false }
+                let msg = if missing_dep {
+                    if hold is .None { hold = .Some(NEEDS_HOLD_UNRESOLVED) }
+                    "service package is not declared in `package.blood` `deps`"
+                } else {
+                    "definition failed with a non-wiring check error after edit; update manually"
+                }
+                let ps = target_pairs_for_revert(t, round_by_owner)
+                push_revert_pairs(mut reverts, ps.view_of(), msg)
+            }
+            continue
+        }
+        if !is_new_non_wiring { continue }
+        let only_wiring = match decoded {
+            .Some(f) => fault_is_only_service_wiring(f)
+            .None => false
+        }
+        if !only_wiring {
+            let caller_disp = query_def_display_name(mname)
+            let msg = "caller `$caller_disp` hit a non-wiring check error; update or add `provide`"
+            let deps = collect_caller_deps(mut read.cs, mid, decoded)
+            let matched = match_caller_deps(state, round_by_owner, deps)
+            if matched.len() > 0 {
+                push_revert_pairs(mut reverts, matched.view_of(), msg)
+            } else if !pool_blamed {
+                pool_blamed = true
+                let pool = if round_added.len() > 0 {
+                    copy_pairs(round_added)
+                } else { all_active_pairs(state) }
+                push_revert_pairs(mut reverts, pool.view_of(), msg)
+            }
+        }
+    }
+    (reverts, hold)
+}
+
+/// Confirm every edited `EntryMain` finished `Stage.Check` (which runs `entry_root_check` only
+/// after the body passes) and `Stage.Access` with zero remaining issues, and no orphan blocked
+/// issue appeared.
+priv fn check_convergence_reverts(
+    mut read: Qv2Read,
+    idx: NeedsReadIndex,
+    state: NeedsState,
+    issues: [blood.query.QueryIssue],
+) -> Vec<RevertItem> needs { std.sys.Fs } fails { blood.query.QueryFault } {
+    let reverts: Vec<RevertItem> = []
+    if !state_has_any_added(state) { return reverts }
+    let bad_names = Set.new<blood_core.DefName>()
+    let has_direct = false
+    let has_new_blocked = false
+    for issue in issues {
+        if !issue.blocked { has_direct = true }
+        if issue.member_id() is .Some(mid)
+            && read.cs.binding(mid) is .Some(nm)
+        {
+            if issue.blocked && !state.baseline_any_bad.contains(nm) { has_new_blocked = true }
+            let _ = bad_names.insert(nm)
+        }
+    }
+    if has_new_blocked && !has_direct {
+        let all = all_active_pairs(state)
+        push_revert_pairs(
+            mut reverts, all.view_of(),
+            "candidate left an unattributed blocked check issue; update manually",
+        )
+        return reverts
+    }
+    for tname in state.targets.keys_cloned() {
+        let .Some(t) = state.targets.get_view(tname) else { continue }
+        if !(t.role is .EntryMain) || t.added.len() == 0 { continue }
+        let check_ok = !bad_names.contains(tname)
+            && match idx.target_ids.get_cloned(tname) {
+                .Some(tid) =>
+                    read.cs.output_digest(
+                        blood.query.member_product(tid, .Check), .TypedCore,
+                    )? is .Some
+                    && read.cs.output_digest(
+                        blood.query.member_product(tid, .Access), .ControlFlowLoan,
+                    )? is .Some
+                .None => false
+            }
+        if !check_ok {
+            let ps = target_all_pairs(t)
+            push_revert_pairs(
+                mut reverts, ps.view_of(),
+                "program entry did not finish check/access cleanly; add `needs` or `provide`",
+            )
+        }
+    }
+    reverts
+}
+
+priv fn push_pending_note(
+    mut notes: std.BTreeSet<PendingNeedsNote>,
+    path: str, base_at: Option<u64>, symbol: str, message: str,
+) {
+    let p = if path != "" { path.clone() } else { "propagate-needs" }
+    let _ = notes.insert(PendingNeedsNote {
+        path: p, base_at, symbol: symbol.clone(), message: message.clone(),
+    })
+}
+
+priv fn spelling_conflicts(
+    t: NeedsTarget, batch: ProposalBatch, service: blood_core.DefName, spelling: str,
+) -> bool {
+    for an in t.added {
+        if an.service != service && an.spelling == spelling { return true }
+    }
+    if batch.spellings.get_view(t.name) is .Some(rows) {
+        for (sname, sp) in rows {
+            if sname != service && sp == spelling { return true }
+        }
+    }
+    false
+}
+
+priv fn record_proposal(
+    mut batch: ProposalBatch, owner: blood_core.DefName, svc: ServiceInfo, move spelling: str,
+) {
+    let _ = batch.pairs.insert(NeedPair { owner: owner.clone(), service: svc.name.clone() })
+    batch.spellings.push_entry<blood_core.DefName, (blood_core.DefName, str)>(
+        owner.clone(), (svc.name.clone(), spelling.clone()),
+    )
+    batch.items.push(ProposedNeed {
+        owner: owner.clone(), service: svc.name.clone(), spelling, display: svc.display.clone(),
+    })
+}
+
+priv fn inspect_missing_need(
+    mut disk: blood.drive_core.Disk,
+    access: NeedsFileAccess,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    mut read: Qv2Read,
+    mut cache: QueryDiagNameCache,
+    idx: NeedsReadIndex,
+    mut state: NeedsState,
+    owner: (blood_core.DefId, blood_core.DefName),
+    svc: ServiceInfo,
+    mut batch: ProposalBatch,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let (mid, name) = owner
+    let pair = NeedPair { owner: name.clone(), service: svc.name.clone() }
+    if state.refused.contains(pair) || batch.pairs.contains(pair) { return .Ok(()) }
+    let disp = query_def_display_name(name)
+    let (path, base_at) = locate_def_in_base(mut state, read, idx, name)
+    let is_new = !state.baseline_direct_bad.contains(name)
+    let s = svc.display
+    let mem_res = try read.cs.member_at(mid)
+    let row_res = try read.cs.contract_row(mid)
+    let (.Ok(.Some(input)), .Ok(.Some(row))) = (mem_res, row_res) else {
+        push_pending_note(
+            mut batch.notes, path, base_at, disp,
+            "requires `$s`, but its signature could not be read; update manually",
+        )
+        return .Ok(())
+    }
+    let export_name = match row.sig.node {
+        .Test { .. } => {
+            push_pending_note(
+                mut batch.notes, path, base_at, disp,
+                "test requires `$s`; wrap the call in `provide { ... }`",
+            )
+            return .Ok(())
+        }
+        .Fn { export_name, .. } => export_name.clone()
+        _ => {
+            push_pending_note(
+                mut batch.notes, path, base_at, disp,
+                "definition requires `$s` and cannot declare `needs`; wrap in `provide { ... }`",
+            )
+            return .Ok(())
+        }
+    }
+    if declared_fn_needs(mut read.cs, mut cache, row).contains(svc.name) {
+        if is_new {
+            push_pending_note(
+                mut batch.notes, path, base_at, disp,
+                "already declares `$s` in `needs`, but wiring still failed; update manually",
+            )
+        }
+        return .Ok(())
+    }
+    let gate = match (try classify_fn_need_gate(read.cs, input, row, export_name, svc)) {
+        .Ok(g) => g
+        .Err(qf) => return .Err(needs_qfault_error(qf, access.fmt))
+    }
+    let role = match gate {
+        .Edit(r) => r
+        .Note(msg) => {
+            push_pending_note(mut batch.notes, path, base_at, disp, msg)
+            return .Ok(())
+        }
+    }
+    if input.sidecar.owner is blood.query.ImplOwnership.Marker {
+        push_pending_note(
+            mut batch.notes, path, base_at, disp,
+            "generated function requires `$s`; update its source or deriver manually",
+        )
+        return .Ok(())
+    }
+    let raw_lex = idx.decl_lexical.get_cloned(name) ?? input.name.ns.clone()
+    let anchored = match ensure_needs_target(
+        mut disk, access, digests, mut state, read, name, raw_lex, role,
+    ) {
+        .Ok(ok) => ok
+        .Err(err) => return .Err(err)
+    }
+    if !anchored {
+        push_pending_note(
+            mut batch.notes, path, base_at, disp,
+            "requires `$s`, but its header could not be edited automatically; update manually",
+        )
+        return .Ok(())
+    }
+    let .Some(t) = state.targets.get_view(name) else { return .Ok(()) }
+    if target_has_service(t, svc.name) { return .Ok(()) }
+    let svc_path = idx.decl_path.get_cloned(svc.name)
+    let svc_scope: PrivScope = if idx.file_only.contains(svc.name) { .FileOnly } else { .Namespace }
+    let .Some(spelling) = spell_service_for_target(
+        svc, svc_path, svc_scope, input.name.pkg, t.lexical, t.path, role,
+    ) else {
+        push_pending_note(
+            mut batch.notes, t.path, .Some(t.base_from), disp,
+            "private service `$s` is not visible here; wrap in `provide` or widen visibility",
+        )
+        return .Ok(())
+    }
+    if spelling_conflicts(t, batch, svc.name, spelling) {
+        push_pending_note(
+            mut batch.notes, t.path, .Some(t.base_from), disp,
+            "cannot add `$s`: spelling `$spelling` collides with another added service",
+        )
+        return .Ok(())
+    }
+    record_proposal(mut batch, name, svc, move spelling)
+    .Ok(())
+}
+
+priv fn inspect_needs_round(
+    mut disk: blood.drive_core.Disk,
+    access: NeedsFileAccess,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    filters: [(str, str)],
+    mut read: Qv2Read,
+    mut state: NeedsState,
+    round_added: [NeedPair],
+) -> Result<RoundDecision, blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    let issues = read.cs.result.issues.clone()
+    let cache = QueryDiagNameCache {}
+    let idx = build_read_index(read, state, digests)
+    let (reverts, hold) = match (try verify_active_needs(
+        mut read, mut cache, idx, state, issues.view_of(), round_added,
+    )) {
+        .Ok(pair) => pair
+        .Err(qf) => return .Err(needs_qfault_error(qf, access.fmt))
+    }
+    if reverts.len() > 0 { return .Ok(.Revert { items: move reverts, hold }) }
+    let batch = ProposalBatch {}
+    let order: Vec<u64> = [i for i in 0..issues.len()]
+    order.sort_by { a, b =>
+        match (issues[a].member_id(), issues[b].member_id()) {
+            (.Some(x), .Some(y)) => x.cmp(y)
+            (.Some(_), .None) => .Less
+            (.None, .Some(_)) => .Greater
+            (.None, .None) => a.cmp(b)
+        }
+    }
+
+    for oi in order {
+        let issue = issues[oi]
+        if issue.blocked { continue }
+        let .Some(mid) = issue.member_id() else { continue }
+        let .Ok(fault) = (try blood.query.decode_answer<blood.drive_core.Fault>(
+            issue.fault.view_of(),
+        )) else { continue }
+        if !(fault.stage is .Check) { continue }
+        let .Rejected { diags } = fault.why else { continue }
+        if !diags_have_service_wiring(diags.view_of()) { continue }
+        let .Some(name) = read.cs.binding(mid) else { continue }
+        let disp = query_def_display_name(name)
+        let (path, base_at) = locate_def_in_base(mut state, read, idx, name)
+        let is_local = path != "" && digests.contains(path)
+        let manifest_denied = is_local && check_edit_path(path) is .Err(.ManifestDenied)
+        let in_scope = is_local && !manifest_denied && matches_any_filter(path, filters)
+        let is_new = !state.baseline_direct_bad.contains(name)
+        if !in_scope && !is_new { continue }
+
+        let (own, extra) = fault_slot_tables(mut read.cs, mid, fault)
+        for d in diags {
+            if !(d.code is .ServiceWiring) { continue }
+            let kind = classify_wiring_diag(d)
+            if !in_scope {
+                let (slot, fb): (Option<blood.SlotPath>, str) = match kind {
+                    .Missing { slot } => (.Some(slot), "")
+                    .BodyBoundary { slot, fallback_name, .. } => (slot, fallback_name)
+                    .OtherRefusal { slot, .. } => (slot, "")
+                }
+                let lbl = resolve_slot_label(
+                    mut read.cs, mut cache, own.view_of(), extra.view_of(), slot, fb,
+                )
+                let what = if lbl != "" { "`$lbl`" } else { "a propagated service" }
+                let msg = if !is_local {
+                    "generated or unmapped definition now requires $what; update source manually"
+                } else if manifest_denied {
+                    "cannot edit manifest-denied file; definition now requires $what"
+                } else {
+                    "caller outside `--in` now requires $what; add `needs` or re-run without `--in`"
+                }
+                push_pending_note(mut batch.notes, path, base_at, disp, msg)
+                continue
+            }
+            match kind {
+                .OtherRefusal { hint, .. } => if is_new {
+                    push_pending_note(
+                        mut batch.notes, path, base_at, disp,
+                        "cannot propagate `needs` across this site: $hint",
+                    )
+                }
+                .BodyBoundary { slot, body, fallback_name } => {
+                    let lbl = resolve_slot_label(
+                        mut read.cs, mut cache, own.view_of(), extra.view_of(), slot, fallback_name,
+                    )
+                    let what = if lbl != "" { "`$lbl`" } else { "a required service" }
+                    let label = missing_needs_body_label(body)
+                    let action = if body is .LayerOp | .LayerStep {
+                        "add it to the enclosing `layer` `needs` or wrap in `provide { ... }`"
+                    } else {
+                        "wrap in `provide { ... }` or move it out of this $label"
+                    }
+                    push_pending_note(
+                        mut batch.notes, path, base_at, disp,
+                        "$label requires $what and cannot declare its own `needs`; $action",
+                    )
+                }
+                .Missing { slot } => {
+                    let .Some(svc_id) = resolve_slot_def_id(
+                        mut read.cs, mut cache, own.view_of(), extra.view_of(), slot,
+                    ) else {
+                        if is_new {
+                            push_pending_note(
+                                mut batch.notes, path, base_at, disp,
+                                "requires an unresolved service; update `needs` manually",
+                            )
+                        }
+                        continue
+                    }
+                    let svc_opt = match (try lookup_service_info(mut read.cs, mut state, svc_id)) {
+                        .Ok(v) => v
+                        .Err(qf) => return .Err(needs_qfault_error(qf, access.fmt))
+                    }
+                    let .Some(svc) = svc_opt else {
+                        if is_new {
+                            push_pending_note(
+                                mut batch.notes, path, base_at, disp,
+                                "requires a non-service provider; update manually",
+                            )
+                        }
+                        continue
+                    }
+                    if inspect_missing_need(
+                        mut disk, access, digests, mut read, mut cache, idx, mut state,
+                        (mid, name.clone()), svc, mut batch,
+                    ) is .Err(err) {
+                        return .Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    let conv_reverts = match (try check_convergence_reverts(
+        mut read, idx, state, issues.view_of(),
+    )) {
+        .Ok(v) => v
+        .Err(qf) => return .Err(needs_qfault_error(qf, access.fmt))
+    }
+    if batch.items.len() > 0 {
+        return .Ok(.Propose {
+            items: move batch.items, notes: move batch.notes, entry_ok: conv_reverts.len() == 0,
+        })
+    }
+    if conv_reverts.len() > 0 { return .Ok(.Revert { items: move conv_reverts, hold: .None }) }
+    .Ok(.Converged { notes: move batch.notes })
+}
+
+/// Identify which `round_added` pairs caused a `StageRejected` overlay (by fault file and unshifted
+/// offset when staging produces `NameIndex`), falling back to all of `round_added`.
+priv fn blame_stage_rejection(
+    mut disk: blood.drive_core.Disk,
+    access: NeedsFileAccess,
+    env: RewriteCheckEnv,
+    program: blood.drive_core.PkgProgram,
+    round_ovs: [Qv2Override],
+    state: NeedsState,
+    round_added: [NeedPair],
+    mut rp: RewritePlan,
+    mut prof: blood.drive_core.RunProfile,
+) -> Vec<NeedPair> needs { std.os.Libc } {
+    if round_added.len() <= 1 { return copy_pairs(round_added) }
+    let .Ok((_, _, cand)) = stage_rewrite_projection(
+        mut disk, access.root, env, program.clone(), round_ovs, access.fmt,
+        mut rp, mut prof, .Verify, .KeepAfterIndex,
+    ) else { return copy_pairs(round_added) }
+    if cand.faults.len() == 0 { return copy_pairs(round_added) }
+    let by_path = Map.new<str, Vec<(u64, u64, u64)>>()
+    for pi in 0..round_added.len() {
+        if state.targets.get_view(round_added[pi].owner) is .Some(t) {
+            by_path.push_entry<str, (u64, u64, u64)>(t.path.clone(), (t.base_from, t.base_to, pi))
+        }
+    }
+    let sorted_by_path = Map.new<str, Vec<(u64, u64, u64)>>()
+    let by_path_entries = (move by_path).into_entries()
+    for (p, rows) in move by_path_entries {
+        rows.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)) }
+        sorted_by_path.insert(p, move rows)
+    }
+    let blamed = std.BTreeSet.new<NeedPair>()
+    let whole_files = Set.new<str>()
+    for lf in cand.faults {
+        if lf.path == "" || whole_files.contains(lf.path) { continue }
+        let .Some(rows) = sorted_by_path.get_view(lf.path) else { continue }
+        let xs = rows.view_of()
+        let matched_span = false
+        if fault_offset(lf) is .Some(spliced_off) {
+            let base_off = unshift_round_offset(state, lf.path, spliced_off)
+            // Top-level `fn` spans are disjoint; multiple pairs may share one `fn`'s span.
+            let k = xs.partition_point { r => r.0 <= base_off }
+            while k > 0 && xs[k - 1].1 > base_off {
+                k -= 1
+                let _ = blamed.insert(round_added[xs[k].2].clone())
+                matched_span = true
+            }
+        }
+        if !matched_span {
+            let _ = whole_files.insert(lf.path.clone())
+            for r in xs { let _ = blamed.insert(round_added[r.2].clone()) }
+        }
+    }
+    let out: Vec<NeedPair> = []
+    while blamed.pop_first() is .Some(p) { out.push(p) }
+    if out.len() > 0 { out } else { copy_pairs(round_added) }
+}
+
+priv fn sorted_edits_copy(edits: [blood.rewrite.SpanEdit]) -> Vec<blood.rewrite.SpanEdit> {
+    let out: Vec<blood.rewrite.SpanEdit> = [e.clone() for e in edits]
+    out.sort_by { a, b => blood.rewrite.compare_spans(a.lo, a.hi, b.lo, b.hi) }
+    out
+}
+
+/// Convert post-`.Replace` `PendingNeedsNote`s into sorted, deduplicated `RewriteNoteJson` rows,
+/// unshifting offsets back through prior `.Replace`, `bytes-to-vec`, and `.Rename` edits in one
+/// advancing cursor pass per layer so `line:col` matches the file on disk.
+priv fn flush_needs_notes(
+    mut disk: blood.drive_core.Disk,
+    access: NeedsFileAccess,
+    mut state: NeedsState,
+    move notes: std.BTreeSet<PendingNeedsNote>,
+    mut rp: RewritePlan,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc, std.sys.Fs } {
+    while state.refused_notes.pop_first() is .Some(n) { let _ = notes.insert(move n) }
+    if notes.is_empty() { return .Ok(()) }
+    let by_file: std.BTreeMap<str, Vec<PendingNeedsNote>> = std.BTreeMap.new()
+    while notes.pop_first() is .Some(n) {
+        let key = n.path.clone()
+        let list = by_file.remove(key) ?? []
+        list.push(move n)
+        by_file.insert(key, move list)
+    }
+    while by_file.pop_first() is .Some((path, rows)) {
+        let has_at = for r in rows { if r.base_at is .Some { break true } } else { false }
+        if !has_at || !rp.digests.contains(path) {
+            for r in move rows {
+                rp.notes.push(RewriteNoteJson {
+                    path: r.path, line: 1, col: 1, symbol: r.symbol, message: r.message,
+                })
+            }
+            continue
+        }
+        let prior_layers: Vec<Vec<blood.rewrite.SpanEdit>> = []
+        if rp.files.get_view(path) is .Some(pf) {
+            let ri = pf.replace_passes.len()
+            while ri > 0 {
+                ri -= 1
+                if pf.replace_passes[ri].len() > 0 {
+                    prior_layers.push(sorted_edits_copy(pf.replace_passes[ri].view_of()))
+                }
+            }
+            if pf.bytes_to_vec_edits.len() > 0 {
+                prior_layers.push(sorted_edits_copy(pf.bytes_to_vec_edits.view_of()))
+            }
+            if pf.edits.len() > 0 {
+                prior_layers.push(sorted_edits_copy(pf.edits.view_of()))
+            }
+        }
+        let orig_owned: Option<str> = if prior_layers.len() > 0 {
+            match read_replace_text(
+                mut disk, access.root, path, access.max_bytes,
+                rp.digests.get_cloned(path), access.fmt,
+            ) {
+                .Ok(t) => .Some(t)
+                .Err(err) => return .Err(err)
+            }
+        } else {
+            if ensure_base_file(mut disk, access, rp.digests, mut state, path) is .Err(err) {
+                return .Err(err)
+            }
+            .None
+        }
+        let offsets: Vec<u64> = []
+        for r in rows { if r.base_at is .Some(off) { offsets.push(off) } }
+        for layer in prior_layers {
+            let cur = blood.rewrite.SpanUnshiftCursor.new()
+            let slice = layer.view_of()
+            for i in 0..offsets.len() { offsets[i] = cur.unshift(slice, offsets[i]) }
+        }
+        let lcs = match orig_owned {
+            .Some(t) => blood.drive_core.byte_to_line_cols(t, offsets.view_of())
+            .None => match state.files.get_view(path) {
+                .Some(pf) => blood.drive_core.byte_to_line_cols(pf.base, offsets.view_of())
+                .None => blood.drive_core.byte_to_line_cols("", offsets.view_of())
+            }
+        }
+        let oi: u64 = 0
+        for r in move rows {
+            let (line, col): (u64, u64) = if r.base_at is .Some {
+                let lc = lcs[oi]
+                oi += 1
+                (lc.line, lc.col)
+            } else { (1, 1) }
+            rp.notes.push(RewriteNoteJson {
+                path: r.path, line, col, symbol: r.symbol, message: r.message,
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// Plan type-check-verified `propagate-needs` edits onto `rp` using the strictly discovered
+/// `program` (splicing prior `.Rename`, `bytes-to-vec`, and `.Replace` edits when `digest_mode` is
+/// `.Verify`). Returns an optional `--to` toolchain-pin hold reason when propagation could not
+/// finish cleanly (baseline group fault, round cap, or unresolved service path); ordinary boundary
+/// notes do not hold the pin.
+priv fn apply_propagate_needs_plan(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    move program: blood.drive_core.PkgProgram,
+    filters: [(str, str)],
+    opts: RewriteOptions,
+    digest_mode: DigestMode,
+    fmt: blood.diag.RenderFormat,
+    mut rp: RewritePlan,
+    mut prof: blood.drive_core.RunProfile,
+    max_rounds: u64 = MAX_PROPAGATE_NEEDS_ROUNDS,
+) -> Result<Option<str>, blood.diag.Rendered> needs { std.os.Libc } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let sp_open = blood.drive_core.start_span(mut prof, .OpenStore)
+        // Omit `check_names`/`check_paths` so callers outside `--in` are checked in every round.
+        let opened = open_rewrite_check_env(mut disk, root, opts, fmt)
+        let _ = blood.drive_core.finish_span(mut prof, sp_open)
+        let (env, store_lease, scratch_db) = match move opened {
+            .Ok(triple) => move triple
+            .Err(err) => return .Err(err)
+        }
+        defer release_cli_store_lease(move store_lease)
+        defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
+
+        let (base_overrides, post_texts) = if digest_mode is .Verify {
+            match build_planned_overrides(
+                mut disk, root, opts.max_file_bytes, fmt, rp, .PostReplace,
+            ) {
+                .Ok(pair) => pair
+                .Err(err) => return .Err(err)
+            }
+        } else { (Vec.new<Qv2Override>(), Map.new<str, str>()) }
+
+        let init_read = match prepare_rewrite_read_profiled(
+            mut env, root, program.clone(), base_overrides, fmt, mut prof,
+        ) {
+            .Ok(r) => r
+            .Err(.StageRejected { rendered, .. } | .Fatal(rendered)) => return .Err(rendered)
+        }
+        if reconcile_rewrite_digests(
+            init_read.program, init_read.observed, digest_mode, fmt, mut rp,
+        ) is .Err(err) {
+            init_read.cs.close()
+            return .Err(err)
+        }
+        let mounted_prog = init_read.program.clone()
+        let (baseline_any_bad, has_group) = collect_rewrite_issue_baseline(mut init_read.cs)
+        let state = NeedsState { baseline_any_bad }
+        if !has_group {
+            let init_issues = init_read.cs.result.issues.clone()
+            for issue in init_issues {
+                if !issue.blocked && issue.member_id() is .Some(mid)
+                    && init_read.cs.binding(mid) is .Some(nm)
+                {
+                    let only_wiring = match (try blood.query.decode_answer<blood.drive_core.Fault>(
+                        issue.fault.view_of(),
+                    )) {
+                        .Ok(f) => fault_is_only_service_wiring(f)
+                        .Err => false
+                    }
+                    if !only_wiring { let _ = state.baseline_non_wiring_bad.insert(nm.clone()) }
+                    let _ = state.baseline_direct_bad.insert(nm)
+                }
+            }
+        }
+        if has_group {
+            init_read.cs.close()
+            rp.notes.push(RewriteNoteJson {
+                path: "propagate-needs", line: 1, col: 1, symbol: "",
+                message: "skipped `propagate-needs`: workspace has a baseline group check failure",
+            })
+            return .Ok(.Some("`propagate-needs` was skipped due to a baseline group check failure"))
+        }
+
+        let access = NeedsFileAccess {
+            root: root.clone(), max_bytes: opts.max_file_bytes, fmt, post_texts: move post_texts,
+        }
+        let cap_hold = "`propagate-needs` did not finish within $max_rounds rounds"
+        let cap_drop =
+            "dropped `propagate-needs` edits: verification did not settle within $max_rounds rounds"
+        let cur_read_opt: Option<Qv2Read> = .Some(move init_read)
+        let round_added: Vec<NeedPair> = []
+        let final_notes: std.BTreeSet<PendingNeedsNote> = std.BTreeSet.new()
+        let hold_reason: Option<str> = .None
+        let verified = false
+        let cur_round: u64 = 0
+
+        while cur_round <= max_rounds {
+            let .Some(cur_read) = std.mem.take(mut cur_read_opt) else { break }
+            let decision_res = inspect_needs_round(
+                mut disk, access, rp.digests, filters, mut cur_read, mut state,
+                round_added.view_of(),
+            )
+            cur_read.cs.close()
+            let decision = match move decision_res {
+                .Ok(d) => d
+                .Err(err) => return .Err(err)
+            }
+            match move decision {
+                .Converged { notes } => {
+                    final_notes = move notes
+                    verified = true
+                    break
+                }
+                .Revert { items, hold } => {
+                    if hold_reason is .None && hold is .Some(h) { hold_reason = .Some(h) }
+                    apply_reverts(mut state, move items)
+                    round_added = []
+                    if cur_round >= max_rounds {
+                        push_pending_note(mut final_notes, "propagate-needs", .None, "", cap_drop)
+                        if hold_reason is .None { hold_reason = .Some(cap_hold) }
+                        break
+                    }
+                    cur_round += 1
+                }
+                .Propose { items, notes, entry_ok } => {
+                    if cur_round >= max_rounds {
+                        if entry_ok {
+                            final_notes = move notes
+                            verified = true
+                            let msg = "stopped `propagate-needs` after $max_rounds rounds; re-run"
+                            push_pending_note(mut final_notes, "propagate-needs", .None, "", msg)
+                        } else {
+                            push_pending_note(
+                                mut final_notes, "propagate-needs", .None, "", cap_drop,
+                            )
+                        }
+                        if hold_reason is .None { hold_reason = .Some(cap_hold) }
+                        break
+                    }
+                    cur_round += 1
+                    round_added = apply_proposals(mut state, move items)
+                }
+            }
+
+            // Stage and check the updated overlay; on `StageRejected`, blame and revert the
+            // offending entries from `round_added` (or abort cleanly if none remain to blame).
+            let staged_ok = false
+            loop {
+                let round_ovs = match build_needs_overrides(
+                    mut state, base_overrides.view_of(), fmt,
+                ) {
+                    .Ok(v) => v
+                    .Err(err) => return .Err(err)
+                }
+                match prepare_rewrite_read_profiled(
+                    mut env, root, program.clone(), round_ovs, fmt, mut prof,
+                ) {
+                    .Ok(next_read) => {
+                        if reconcile_rewrite_digests(
+                            next_read.program, next_read.observed, .Verify, fmt, mut rp,
+                        ) is .Err(err) {
+                            next_read.cs.close()
+                            return .Err(err)
+                        }
+                        cur_read_opt = .Some(move next_read)
+                        staged_ok = true
+                        break
+                    }
+                    .Err(.StageRejected { observed, .. }) => {
+                        if reconcile_rewrite_digests(
+                            mounted_prog, observed, .Verify, fmt, mut rp,
+                        ) is .Err(err) {
+                            return .Err(err)
+                        }
+                        if hold_reason is .None { hold_reason = .Some(NEEDS_HOLD_UNRESOLVED) }
+                        if round_added.len() == 0 || cur_round >= max_rounds {
+                            push_pending_note(
+                                mut final_notes, "propagate-needs", .None, "",
+                                "dropped `propagate-needs` edits: overlay failed to resolve",
+                            )
+                            break
+                        }
+                        let blamed = blame_stage_rejection(
+                            mut disk, access, env, program, round_ovs.view_of(), state,
+                            round_added.view_of(), mut rp, mut prof,
+                        )
+                        let rev: Vec<RevertItem> = []
+                        push_revert_pairs(
+                            mut rev, blamed.view_of(),
+                            "service path failed to resolve (check deps or shadowing)",
+                        )
+                        apply_reverts(mut state, move rev)
+                        let blamed_set = std.BTreeSet.new<NeedPair>()
+                        for p in move blamed { let _ = blamed_set.insert(p) }
+                        round_added = [p.clone() for p in round_added if !blamed_set.contains(p)]
+                        cur_round += 1
+                    }
+                    .Err(.Fatal(err)) => return .Err(err)
+                }
+            }
+            if !staged_ok { break }
+        }
+
+        if flush_needs_notes(mut disk, access, mut state, move final_notes, mut rp) is .Err(err) {
+            return .Err(err)
+        }
+        if verified {
+            while state.last_edits.pop_first() is .Some((path, edits)) {
+                if edits.len() == 0 { continue }
+                let pf = rp.files.remove(path) ?? PlannedFile {}
+                pf.propagate_needs_edits = move edits
+                rp.files.insert(path, move pf)
+            }
+        }
+        .Ok(hold_reason)
+    }
+}
