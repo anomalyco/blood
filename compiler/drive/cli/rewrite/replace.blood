@@ -20,6 +20,7 @@ priv struct ReplaceOrigins {
     priv frozen_origin: blood.rewrite.Migration.Origin = .Workspace
     priv stub_origins: std.BTreeMap<str, blood.rewrite.Migration.Origin> = std.BTreeMap.new()
     priv stub_paths: Set<str> = Set.new()
+    priv sibling_stub_paths: Set<str> = Set.new()
     priv stub_fn_leaves: Set<str> = Set.new()
     priv rule_stubs: Map<u64, (str, blood.rewrite.Migration.OldSigKind)> = Map.new()
     priv reshapes: Vec<ReshapeStubInfo> = []
@@ -45,10 +46,10 @@ priv fn combine_origin_match(a: OriginMatch, b: OriginMatch) -> OriginMatch {
     }
 }
 
-@derive(Copy)
 priv struct ReplaceRunMode {
     priv had_prior: bool
     priv fmt: blood.diag.RenderFormat
+    priv later_stubs: Vec<ParsedStub> = []
 }
 
 @derive(Copy, Eq)
@@ -418,7 +419,7 @@ priv fn build_replace_entry_origins(
     for e in read.entries {
         let dpath = path_by_name.get_cloned(e.name)
         if dpath is .Some(p) && origin_ctx.stub_paths.contains(p) {
-            let _ = out.stub_ids.insert(e.id)
+            if !origin_ctx.sibling_stub_paths.contains(p) { let _ = out.stub_ids.insert(e.id) }
             let raw_ck = canon_symbol_key(blood.declared_join(e.name.ns, e.name.label))
             let ck = orig_by_probe.get_cloned(raw_ck) ?? raw_ck
             out.stub_id_by_key.insert(ck.clone(), e.id)
@@ -444,16 +445,19 @@ priv fn record_unbound_replace_rule(
     origin_by_id: Map<blood_core.DefId, blood.rewrite.Migration.Origin>,
     mut rp: RewritePlan,
 ) {
-    if pass == 0 {
+    // Under `--to`, quietly skip rules targeting absent optional packages or wrong-origin
+    // dependencies (matching `.Rename`/`.Note`), while keeping notes and pin holds for symbols
+    // that may have been removed from `std` or a present matching-origin package.
+    let may_be_removed = !is_release_to || unbound_may_be_removed(
+        read.program, read.entries.view_of(), name, spec.origin, origin_ctx, origin_by_id,
+    )
+    if pass == 0 && may_be_removed {
         rp.notes.push(RewriteNoteJson {
             path: migration_path.clone(), line: 1, col: 1, symbol: name.clone(),
             message: "skipped `.Replace` `${spec.pattern}`: no public definition is named `$name`",
         })
     }
-    if is_release_to
-        && unbound_may_be_removed(read.program, read.entries.view_of(), name, spec.origin, origin_ctx, origin_by_id)
-        && !rp.replace_hold.unbound.contains(name)
-    {
+    if is_release_to && may_be_removed && !rp.replace_hold.unbound.contains(name) {
         rp.replace_hold.unbound.push(name.clone())
     }
 }
@@ -747,6 +751,18 @@ priv fn record_replace_summary(migration_path: str, move summary: ReplaceSummary
     rp.replace_hold.stub_check_failed = rp.replace_hold.stub_check_failed || stub_check_failed
 }
 
+/// Whether `.Replace` left any per-site or per-definition match unfinished that a later segment's
+/// `.Rename` or `.Replace` could overwrite, hiding the missed migration on retry.
+priv fn replace_has_incomplete_sites(hold: ReplaceHold) -> bool {
+    let ReplaceHold {
+        unbound: _, stub_conflicts: _, deferred, skipped, unmapped, comment_skipped,
+        unchecked_defs, reshape_failed, unbuilt_defs, skipped_sites,
+        stage_rejected: _, stub_check_failed: _,
+    } = hold
+    deferred > 0 || skipped > 0 || unmapped > 0 || comment_skipped > 0
+        || unchecked_defs > 0 || reshape_failed > 0 || unbuilt_defs > 0 || skipped_sites > 0
+}
+
 /// Reason to hold `toolchain:` after `.Replace` under `blood rewrite --to`, if any rule,
 /// definition, or candidate match remained incomplete.
 priv fn replace_pin_hold_reason(rp: RewritePlan) -> Option<str> {
@@ -805,7 +821,7 @@ priv fn flush_replace_blocked(
                 .Ready { snap } => snap.text
                 _ => ""
             }
-            push_file_notes_json(mut rp.notes, rel, base_text, pf.notes.view_of(), fmt)
+            push_planned_file_notes(mut rp.notes, rel, base_text, pf, fmt)
         }
     }
     blocked.sort(); blocked.dedup()
@@ -1610,9 +1626,37 @@ priv fn plan_replace_with_read(
 @derive(Copy, Eq)
 priv enum DigestMode { Seed, Verify }
 
-/// Which already-planned rewrite edits `build_planned_overrides` splices into memory.
+/// Which already-planned rewrite edits `apply_planned_file_edits` and `build_planned_overrides`
+/// splice into memory (always starting with `PlannedFile.prior_passes` from earlier segments).
 @derive(Copy, Eq)
-priv enum PlannedStage { PostRename, PostBytesToVec, PostReplace, PostPropagateNeeds }
+priv enum PlannedStage {
+    PreRename
+    PostRename
+    PostBytesToVec
+    PostReplace
+    PostPropagateNeeds
+    All
+}
+
+priv fn verify_local_digests(
+    expected: std.BTreeMap<str, blood_core.ContentDigest>,
+    observed: std.BTreeMap<str, blood_core.ContentDigest>,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(), blood.diag.Rendered> {
+    if observed.len() != expected.len() {
+        return .Err(rewrite_error(
+            "stale_file", "workspace files changed during rewrite; re-run `blood rewrite`", fmt, 1,
+        ))
+    }
+    for (rel, dig) in observed.entries_cloned() {
+        if expected.get_cloned(rel) != .Some(dig) {
+            return .Err(rewrite_error(
+                "stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1,
+            ))
+        }
+    }
+    .Ok(())
+}
 
 /// Reconcile pre-override captured local file digests against `rp.digests` (`.Verify`), or populate
 /// `rp.digests` (`.Seed`). Returns each local file's batch name.
@@ -1631,23 +1675,154 @@ priv fn reconcile_rewrite_digests(
         local_observed.insert(mf.path.clone(), dig)
     }
     match mode {
-        .Verify => {
-            if local_observed.len() != rp.digests.len() {
-                return .Err(rewrite_error("stale_file", "workspace files changed during rewrite; re-run `blood rewrite`", fmt, 1))
-            }
-            for (rel, dig) in local_observed.entries_cloned() {
-                if rp.digests.get_cloned(rel) != .Some(dig) {
-                    return .Err(rewrite_error("stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1))
-                }
-            }
+        .Verify => if verify_local_digests(rp.digests, local_observed, fmt) is .Err(err) {
+            return .Err(err)
         }
         .Seed => { rp.digests = move local_observed }
     }
     .Ok(batch_by_path)
 }
 
-/// Splice already-planned `.Rename`, `bytes-to-vec`, `.Replace`, and `propagate-needs` edits up to
-/// `stage` into in-memory `Qv2Override`s while verifying each file's pinned digest.
+/// Canonical application order for `PlannedFile` edit layers; shared by presence checks, splicing,
+/// reverse-order offset unshifting, and segment folding.
+priv const PLANNED_STAGES: [PlannedStage; 6] = [
+    .PreRename, .PostRename, .PostBytesToVec, .PostReplace, .PostPropagateNeeds, .All,
+]
+
+priv fn planned_file_has_edits_at(pf: PlannedFile, stage: PlannedStage) -> bool {
+    for phase in PLANNED_STAGES {
+        let non_empty = match phase {
+            .PreRename => pf.prior_passes.len() > 0
+            .PostRename => pf.edits.len() > 0
+            .PostBytesToVec => pf.bytes_to_vec_edits.len() > 0
+            .PostReplace => pf.replace_passes.len() > 0
+            .PostPropagateNeeds => pf.propagate_needs_edits.len() > 0
+            .All => pf.leading_dot_edits.len() > 0
+        }
+        if non_empty { return true }
+        if phase == stage { break }
+    }
+    false
+}
+
+priv fn push_non_empty_layer(
+    mut out: Vec<Vec<blood.rewrite.SpanEdit>>, layer: [blood.rewrite.SpanEdit],
+) {
+    if layer.len() > 0 { out.push([e.clone() for e in layer]) }
+}
+
+priv fn collect_planned_layers(
+    pf: PlannedFile, stage: PlannedStage,
+) -> Vec<Vec<blood.rewrite.SpanEdit>> {
+    let out: Vec<Vec<blood.rewrite.SpanEdit>> = []
+    for phase in PLANNED_STAGES {
+        match phase {
+            .PreRename => for pe in pf.prior_passes { push_non_empty_layer(mut out, pe.view_of()) }
+            .PostRename => push_non_empty_layer(mut out, pf.edits.view_of())
+            .PostBytesToVec => push_non_empty_layer(mut out, pf.bytes_to_vec_edits.view_of())
+            .PostReplace =>
+                for pe in pf.replace_passes { push_non_empty_layer(mut out, pe.view_of()) }
+            .PostPropagateNeeds =>
+                push_non_empty_layer(mut out, pf.propagate_needs_edits.view_of())
+            .All => push_non_empty_layer(mut out, pf.leading_dot_edits.view_of())
+        }
+        if phase == stage { break }
+    }
+    out
+}
+
+/// Apply `pf`'s planned edit layers through `stage` in canonical phase order, returning the spliced
+/// text and the total number of applied `SpanEdit`s.
+priv fn apply_planned_file_edits(
+    move cur: str, pf: PlannedFile, stage: PlannedStage,
+) -> (str, u64) fails { blood.rewrite.Error } {
+    let layers = collect_planned_layers(pf, stage)
+    let count: u64 = 0
+    for pe in layers { count += pe.len() }
+    (apply_replace_passes(move cur, layers.view_of())?, count)
+}
+
+/// Collect sorted copies of `pf`'s non-empty edit layers through `stage` in reverse application
+/// order for `unshift_offsets_rev`.
+priv fn collect_prior_layers_rev(
+    pf: PlannedFile, stage: PlannedStage,
+) -> Vec<Vec<blood.rewrite.SpanEdit>> {
+    let fwd = collect_planned_layers(pf, stage)
+    let out: Vec<Vec<blood.rewrite.SpanEdit>> = Vec.with_capacity(fwd.len())
+    let i = fwd.len()
+    while i > 0 {
+        i -= 1
+        out.push(sorted_edits_copy(fwd[i].view_of()))
+    }
+    out
+}
+
+/// Map byte offsets back through sorted edit layers supplied in reverse application order. Sorts
+/// query indices once so `SpanUnshiftCursor` advances monotonically across every layer.
+priv fn unshift_offsets_rev(layers_rev: [Vec<blood.rewrite.SpanEdit>], mut offsets: Vec<u64>) {
+    if layers_rev.len() == 0 || offsets.len() == 0 { return }
+    let order: Vec<u64> = [i for i in 0..offsets.len()]
+    order.sort_by { a, b => offsets[a].cmp(offsets[b]) }
+    for layer in layers_rev {
+        if layer.len() == 0 { continue }
+        let cur = blood.rewrite.SpanUnshiftCursor.new()
+        let slice = layer.view_of()
+        for idx in order { offsets[idx] = cur.unshift(slice, offsets[idx]) }
+    }
+}
+
+priv fn fold_active_planned_layers(mut pf: PlannedFile) {
+    for phase in PLANNED_STAGES {
+        let taken: Vec<blood.rewrite.SpanEdit> = match phase {
+            .PreRename => continue
+            .PostRename => std.mem.take(mut pf.edits)
+            .PostBytesToVec => std.mem.take(mut pf.bytes_to_vec_edits)
+            .PostReplace => {
+                let rep_passes = std.mem.take(mut pf.replace_passes)
+                for pe in move rep_passes {
+                    if pe.len() > 0 { pf.prior_passes.push(move pe) }
+                }
+                continue
+            }
+            .PostPropagateNeeds => std.mem.take(mut pf.propagate_needs_edits)
+            .All => std.mem.take(mut pf.leading_dot_edits)
+        }
+        if taken.len() > 0 { pf.prior_passes.push(move taken) }
+    }
+}
+
+/// Flush the active segment's `PlannedFile.notes` (unshifted to on-disk `line:col`) into `rp.notes`
+/// and fold its active edit layers into `prior_passes` in phase order before the next segment.
+priv fn finish_rewrite_segment(
+    mut disk: blood.drive_core.Disk, root: str, max_bytes: u64,
+    fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
+    if rp.files.is_empty() { return .Ok(()) }
+    provide { std.sys.SystemFs } {
+        let paths = rp.files.keys_cloned()
+        for rel in move paths {
+            let .Some(pf) = rp.files.remove(rel) else { continue }
+            if pf.notes.len() > 0 {
+                let disk_text = match read_replace_text(
+                    mut disk, root, rel, max_bytes, rp.digests.get_cloned(rel), fmt,
+                ) {
+                    .Ok(t) => t
+                    .Err(err) => return .Err(err)
+                }
+                push_planned_file_notes(mut rp.notes, rel, disk_text, pf, fmt)
+                pf.notes = []
+            }
+            fold_active_planned_layers(mut pf)
+            if !planned_file_is_empty(pf) {
+                rp.files.insert(move rel, move pf)
+            }
+        }
+        .Ok(())
+    }
+}
+
+/// Splice already-planned edits up to `stage` (including earlier segments' `prior_passes`) into
+/// in-memory `Qv2Override`s while verifying each file's pinned on-disk digest.
 priv fn build_planned_overrides(
     mut disk: blood.drive_core.Disk, root: str, max_bytes: u64, fmt: blood.diag.RenderFormat,
     rp: RewritePlan, stage: PlannedStage,
@@ -1655,40 +1830,17 @@ priv fn build_planned_overrides(
     let overrides: Vec<Qv2Override> = []
     let post_texts = Map.new<str, str>()
     for (rel, pf) in rp.files.entries_cloned() {
-        let has_b2v = stage is .PostBytesToVec | .PostReplace | .PostPropagateNeeds
-            && pf.bytes_to_vec_edits.len() > 0
-        let has_rep = stage is .PostReplace | .PostPropagateNeeds && pf.replace_passes.len() > 0
-        let has_needs = stage is .PostPropagateNeeds && pf.propagate_needs_edits.len() > 0
-        if pf.edits.len() == 0 && !has_b2v && !has_rep && !has_needs { continue }
-        let cur = match read_replace_text(mut disk, root, rel, max_bytes, rp.digests.get_cloned(rel), fmt) {
+        if !planned_file_has_edits_at(pf, stage) { continue }
+        let base = match read_replace_text(
+            mut disk, root, rel, max_bytes, rp.digests.get_cloned(rel), fmt,
+        ) {
             .Ok(t) => t
             .Err(err) => return .Err(err)
         }
-        if pf.edits.len() > 0 {
-            cur = match (try blood.rewrite.apply_span_edits(cur, pf.edits.clone())) {
-                .Ok(s) => s
-                .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
-            }
-        }
-        if has_b2v {
-            cur = match (try blood.rewrite.apply_span_edits(cur, pf.bytes_to_vec_edits.clone())) {
-                .Ok(s) => s
-                .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
-            }
-        }
-        if has_rep {
-            cur = match (try apply_replace_passes(move cur, pf.replace_passes.view_of())) {
-                .Ok(s) => s
-                .Err(blood.rewrite.Error { message, .. }) => return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
-            }
-        }
-        if has_needs {
-            let needs_edits = pf.propagate_needs_edits.clone()
-            cur = match (try blood.rewrite.apply_span_edits(cur, move needs_edits)) {
-                .Ok(s) => s
-                .Err(blood.rewrite.Error { message, .. }) =>
-                    return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
-            }
+        let cur = match (try apply_planned_file_edits(move base, pf, stage)) {
+            .Ok((s, _)) => s
+            .Err(blood.rewrite.Error { message, .. }) =>
+                return .Err(rewrite_error("invalid_edit", "`$rel`: $message", fmt, 1))
         }
         overrides.push(Qv2Override { path: rel.clone(), text: cur.clone() })
         post_texts.insert(rel.clone(), move cur)
@@ -1918,17 +2070,19 @@ priv fn stage_rewrite_projection(
 }
 
 /// Plan `.Replace` rules from `loaded` onto `rp` using the strictly discovered `program` (after
-/// `.Rename` when `had_rename_plan` is `true`, or standalone for `.Replace`-only migrations).
+/// `.Rename` when `mode.had_prior` is `true`, or standalone for `.Replace`-only migrations).
 priv fn apply_replace_plan(
     mut disk: blood.drive_core.Disk, root: str, move program: blood.drive_core.PkgProgram,
     loaded: LoadedMigration, filters: [(str, str)],
-    opts: RewriteOptions, had_rename_plan: bool, fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
+    opts: RewriteOptions, mode: ReplaceRunMode, mut rp: RewritePlan,
     mut prof: blood.drive_core.RunProfile,
     lock: Option<blood.drive_core.PackageLock> = .None,
 ) -> Result<ReplaceOutcome, blood.diag.Rendered> needs { std.os.Libc } {
     if !needs_replace(loaded.migration) { return .Ok(.Completed { cleared_retired: !rp.retired_remaining }) }
     provide { std.sys.SystemFs, std.sys.SystemProcess } {
-        let (env, store_lease, scratch_db) = match move open_rewrite_check_env(mut disk, root, opts, fmt) {
+        let (env, store_lease, scratch_db) = match move open_rewrite_check_env(
+            mut disk, root, opts, mode.fmt,
+        ) {
             .Ok(triple) => move triple
             .Err(err) => return .Err(err)
         }
@@ -1936,8 +2090,89 @@ priv fn apply_replace_plan(
         defer { if scratch_db is .Some(dir) { std.os.remove_all(dir) ?? () } }
         apply_replace_plan_with_env(
             mut disk, root, mut env, move program, lock, loaded, filters,
-            opts, ReplaceRunMode { had_prior: had_rename_plan, fmt }, mut rp, mut prof,
+            opts, mode, mut rp, mut prof,
         )
+    }
+}
+
+priv struct FinalIssueCheck {
+    priv failed: bool = false
+    priv revert_all: bool = false
+    priv failed_defs: Set<blood_core.DefName> = Set.new()
+}
+
+@derive(Copy, Eq)
+priv enum BaselineGroup { Absent, Present }
+
+priv fn is_stub_placeholder_issue(issue: blood.query.QueryIssue) -> bool {
+    if issue.blocked || issue.group is .Some { return false }
+    let .Ok(fault) = (try blood.query.decode_answer<blood.drive_core.Fault>(issue.fault.view_of()))
+        else { return false }
+    if !(fault.stage is .Check) { return false }
+    let .Rejected { diags } = fault.why else { return false }
+    if diags.len() == 0 { return false }
+    for d in diags {
+        if !(d.code is .InfiniteLoopWithoutType) { return false }
+    }
+    true
+}
+
+priv fn check_final_replace_issues(
+    mut final_read: Qv2Read,
+    baseline_bad: Set<blood_core.DefName>,
+    baseline_group: BaselineGroup,
+    summary: ReplaceSummary,
+    later_stub_paths: Set<str> = Set.new(),
+) -> FinalIssueCheck needs { std.sys.Fs } {
+    let baseline_has_group = baseline_group is .Present
+    let later_stub_names = Set.new<blood_core.DefName>()
+    if later_stub_paths.len() > 0 {
+        for d in final_read.decls {
+            if later_stub_paths.contains(d.path) { let _ = later_stub_names.insert(d.name.clone()) }
+        }
+    }
+    let out = FinalIssueCheck {}
+    let issues = final_read.cs.result.issues.clone()
+    let has_reshape_edits = summary.reshape_edits.files.len() > 0
+    for issue in issues {
+        if later_stub_names.len() > 0
+            && issue.member_id() is .Some(mid)
+            && final_read.cs.binding(mid) is .Some(nm)
+            && later_stub_names.contains(nm)
+            && is_stub_placeholder_issue(issue)
+        {
+            continue
+        }
+        if has_reshape_edits && issue.group is .None && issue.root != issue.member
+            && final_read.cs.binding(issue.root) is .Some(root_name)
+            && summary.reshape_edits.defs.contains(root_name)
+        {
+            out.failed = true
+            let _ = out.failed_defs.insert(root_name)
+        }
+        match classify_rewrite_issue(baseline_bad, mut final_read.cs, issue) {
+            .New { name, .. } => {
+                out.failed = true
+                if has_reshape_edits { let _ = out.failed_defs.insert(name) } else { break }
+            }
+            .Unattributed => if !baseline_has_group {
+                out.failed = true
+                if has_reshape_edits { out.revert_all = true } else { break }
+            }
+            .Baseline => ()
+        }
+    }
+    out
+}
+
+priv fn apply_final_issue_check(
+    mut rp: RewritePlan, mut summary: ReplaceSummary, move check: FinalIssueCheck,
+) {
+    if check.failed { summary.stub_check_failed = true }
+    if check.revert_all {
+        revert_reshape_edits(mut rp, mut summary, .All)
+    } else if check.failed_defs.len() > 0 {
+        revert_reshape_edits(mut rp, mut summary, .Defs { names: check.failed_defs })
     }
 }
 
@@ -1959,10 +2194,9 @@ priv fn apply_replace_plan_with_env(
             .Err(err) => return .Err(err)
         }
     } else { (Vec.new<Qv2Override>(), Map.new<str, str>()) }
-    let init_digest_mode: DigestMode = if had_rename_plan { .Verify } else { .Seed }
     let (raw_rules, stub_plan) = match plan_replace_stubs(
         mut disk, root, env, program, lock, loaded,
-        init_overrides.view_of(), init_digest_mode, fmt, mut rp, mut prof,
+        init_overrides.view_of(), mode, mut rp, mut prof,
     ) {
         .Ok(pair) => pair
         .Err(err) => return .Err(err)
@@ -2079,23 +2313,27 @@ priv fn apply_replace_plan_with_env(
         }
         let pkg_origins = build_package_origins_from_lock(read.program.pkgs.view_of(), read.program.names, lock)
         let stub_fn_leaves = Set.new<str>()
-        if pass == 0 {
-            for s in stub_plan.stubs {
-                if s.kind is .Fn && s.role is .Absent { let _ = stub_fn_leaves.insert(s.leaf.clone()) }
+        let sibling_stub_paths = Set.new<str>()
+        for s in stub_plan.stubs {
+            if stub_is_sibling_only(s) {
+                let _ = sibling_stub_paths.insert(s.unit.path.clone())
+            } else if pass == 0 && s.kind is .Fn && s.role is .Absent {
+                let _ = stub_fn_leaves.insert(s.leaf.clone())
             }
-            if stub_plan.stubs.len() > 0 {
-                // Capture pass-0 issues before `plan_replace_with_read` consumes `read.cs` for any
-                // ephemeral reshape probes.
-                let (bad, has_grp) = collect_rewrite_issue_baseline(mut read.cs)
-                baseline_bad = move bad
-                baseline_has_group = has_grp
-            }
+        }
+        if pass == 0 && stub_plan.stubs.len() > 0 {
+            // Capture pass-0 issues before `plan_replace_with_read` consumes `read.cs` for any
+            // ephemeral reshape probes.
+            let (bad, has_grp) = collect_rewrite_issue_baseline(mut read.cs)
+            baseline_bad = move bad
+            baseline_has_group = has_grp
         }
         let origin_ctx = ReplaceOrigins {
             pkg_origins,
             frozen_origin,
             stub_origins: stub_plan.stub_origins.clone(),
             stub_paths: stub_plan.stub_paths.clone(),
+            sibling_stub_paths,
             stub_fn_leaves,
             rule_stubs: stub_plan.rule_stubs.clone(),
             reshapes: collect_reshape_stubs(stub_plan.stubs.view_of()),
@@ -2132,63 +2370,104 @@ priv fn apply_replace_plan_with_env(
         // not-yet-present methods (such as `$x.future()`). When a stub was referenced, also check
         // only the files that referenced it so unmatched companion calls (which pass name
         // resolution on a surviving owner) or newly failing rewrites hold the `--to` pin.
-        let final_paths = if used_stubs { summary.stub_touched_paths.clone() } else { Set.new<str>() }
+        let final_paths = if used_stubs {
+            summary.stub_touched_paths.clone()
+        } else { Set.new<str>() }
         let check_stub_issues = final_paths.len() > 0
-        match prepare_rewrite_read_profiled(mut env, root, program.clone(), overrides, fmt, mut prof, .Some(move final_paths)) {
+        if check_stub_issues {
+            // Never mask a post-rewrite failure on a definition that referenced an active stub:
+            // an unmatched companion call must still hold the pin even if that definition already
+            // had a pass-0 issue, while a clean post-rewrite definition passes.
+            for dn in summary.stub_ref_defs.items_view() { let _ = baseline_bad.remove(dn) }
+        }
+        // When later `--to` segments supply `old_sig` stubs, retry a 0-stub `UnboundOnly` or
+        // `CheckCore` failure with only those later stubs (never this segment's own stubs); each
+        // owning later segment verifies without its own stubs when it runs (or holds the pin).
+        let base_grp: BaselineGroup = if baseline_has_group { .Present } else { .Absent }
+        let later_overlay = stub_plan_overlay(stub_plan, .SiblingOnly)
+        let has_later = later_overlay.units.len() > 0
+        let ov0 = if has_later { overrides.clone() } else { std.mem.take(mut overrides) }
+        let fp0 = if has_later { final_paths.clone() } else { std.mem.take(mut final_paths) }
+        let zero_stub_ok = false
+        let outcome_opt: Option<FinalIssueCheck> = .None
+        let reject_opt: Option<(
+            blood.diag.Rendered, Map<str, blood_core.ContentDigest>, StageRejectKind,
+        )> = .None
+        match prepare_rewrite_read_profiled(
+            mut env, root, program.clone(), ov0, fmt, mut prof, .Some(move fp0),
+        ) {
             .Ok(final_read) => {
-                let rec = reconcile_rewrite_digests(final_read.program, final_read.observed, .Verify, fmt, mut rp)
-                if rec is .Ok && check_stub_issues {
-                    // Never mask a post-rewrite failure on a definition that referenced a stub:
-                    // an unmatched companion call must still hold the pin even if that definition
-                    // already had a pass-0 issue, while a clean post-rewrite definition passes.
-                    for dn in summary.stub_ref_defs.items_view() {
-                        let _ = baseline_bad.remove(dn)
-                    }
-                    let issues = final_read.cs.result.issues.clone()
-                    let has_reshape_edits = summary.reshape_edits.files.len() > 0
-                    let failed_reshape_defs = Set.new<blood_core.DefName>()
-                    let revert_all_reshapes = false
-                    for issue in issues {
-                        if has_reshape_edits && issue.group is .None && issue.root != issue.member
-                            && final_read.cs.binding(issue.root) is .Some(root_name)
-                            && summary.reshape_edits.defs.contains(root_name)
-                        {
-                            summary.stub_check_failed = true
-                            let _ = failed_reshape_defs.insert(root_name)
-                        }
-                        match classify_rewrite_issue(baseline_bad, mut final_read.cs, issue) {
-                            .New { name, .. } => {
-                                summary.stub_check_failed = true
-                                if has_reshape_edits { let _ = failed_reshape_defs.insert(name) } else { break }
-                            }
-                            .Unattributed => if !baseline_has_group {
-                                summary.stub_check_failed = true
-                                if has_reshape_edits { revert_all_reshapes = true } else { break }
-                            }
-                            .Baseline => ()
-                        }
-                    }
-                    if revert_all_reshapes {
-                        revert_reshape_edits(mut rp, mut summary, .All)
-                    } else if failed_reshape_defs.len() > 0 {
-                        revert_reshape_edits(mut rp, mut summary, .Defs { names: failed_reshape_defs })
-                    }
-                }
+                let rec = reconcile_rewrite_digests(
+                    final_read.program, final_read.observed, .Verify, fmt, mut rp,
+                )
+                let outcome = if rec is .Ok && check_stub_issues {
+                    check_final_replace_issues(mut final_read, baseline_bad, base_grp, summary)
+                } else { FinalIssueCheck {} }
                 final_read.cs.close()
                 if rec is .Err(err) { return .Err(err) }
-                cleared_retired = !summary.stage_rejected
-                if !summary.stub_check_failed && check_stub_issues {
-                    final_checked = .Some(summary.stub_touched_paths.clone())
-                }
+                zero_stub_ok = true
+                outcome_opt = .Some(move outcome)
             }
             .Err(.StageRejected { rendered, observed, kind, .. }) => {
-                if accept_unbound_stage_reject(program, observed, move rendered, kind, fmt, mut summary, mut rp) is .Err(err) {
-                    return .Err(err)
-                }
-                cleared_retired = false
+                if has_later && kind is .UnboundOnly
+                    && reconcile_rewrite_digests(program, observed, .Verify, fmt, mut rp)
+                        is .Err(err)
+                { return .Err(err) }
+                reject_opt = .Some((move rendered, move observed, kind))
             }
             .Err(.Fatal(rendered)) => return .Err(rendered)
         }
+        let retry_later = has_later && match outcome_opt {
+            .Some(o) => o.failed
+            .None => reject_opt is .Some((_, _, .UnboundOnly))
+        }
+        if retry_later {
+            let later_paths = Set.new<str>()
+            for u in later_overlay.units { let _ = later_paths.insert(u.path.clone()) }
+            match prepare_rewrite_read_profiled(
+                mut env, root, program.clone(), overrides, fmt, mut prof,
+                .Some(move final_paths), later_overlay,
+            ) {
+                .Ok(sib_read) => {
+                    let srec = reconcile_rewrite_digests(
+                        sib_read.program, sib_read.observed, .Verify, fmt, mut rp,
+                    )
+                    let next = if srec is .Ok && check_stub_issues {
+                        check_final_replace_issues(
+                            mut sib_read, baseline_bad, base_grp, summary, later_paths,
+                        )
+                    } else { FinalIssueCheck {} }
+                    sib_read.cs.close()
+                    if srec is .Err(err) { return .Err(err) }
+                    outcome_opt = .Some(move next)
+                    reject_opt = .None
+                }
+                .Err(.StageRejected {
+                    rendered: sib_ren, observed: sib_obs, kind: sib_kind, extra_faults, ..
+                }) => {
+                    if reconcile_rewrite_digests(program, sib_obs, .Verify, fmt, mut rp)
+                        is .Err(err)
+                    { return .Err(err) }
+                    if !zero_stub_ok && !(sib_kind is .UnboundOnly) && extra_faults.len() == 0 {
+                        return .Err(sib_ren)
+                    }
+                }
+                .Err(.Fatal(sib_err)) => return .Err(sib_err)
+            }
+        }
+        if move outcome_opt is .Some(outcome) {
+            apply_final_issue_check(mut rp, mut summary, move outcome)
+            if !summary.stub_check_failed && check_stub_issues {
+                final_checked = .Some(summary.stub_touched_paths.clone())
+            }
+        } else if move reject_opt is .Some((rendered, observed, kind)) {
+            if accept_unbound_stage_reject(
+                program, observed, move rendered, kind, fmt, mut summary, mut rp,
+            ) is .Err(err) {
+                return .Err(err)
+            }
+        }
+        cleared_retired = zero_stub_ok && !summary.stage_rejected
     } else if rp.blocked.len() == 0 && !summary.stage_rejected && (!used_stubs || !stub_plan.probe_had_faults) {
         cleared_retired = true
     }

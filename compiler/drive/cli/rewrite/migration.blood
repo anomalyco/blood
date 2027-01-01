@@ -15,7 +15,19 @@ priv fn migration_read_error_parts(err: MigrationReadError) -> (str, str) {
 }
 
 priv struct LoadedMigration { priv path: str, priv migration: blood.rewrite.Migration, priv identity: Option<std.sys.FileId> }
+
+/// One ordered planning segment executed in memory by `plan_rewrite_segments`.
+priv struct RewriteSegment {
+    priv loaded: Option<LoadedMigration>
+    priv passes: Vec<blood.rewrite.Pass>
+    priv retired_policy: RetiredPolicy = .Ignore
+}
+
 priv struct PlannedFile {
+    /// Completed sequential edit layers from earlier release segments; each layer's offsets refer
+    /// to the prior layer's output, starting from the on-disk text.
+    priv prior_passes: Vec<Vec<blood.rewrite.SpanEdit>> = []
+    /// Planned `.Rename` edits for the active segment; offsets refer to post-`prior_passes` text.
     priv edits: Vec<blood.rewrite.SpanEdit> = []
     /// Planned `bytes-to-vec` edits; offsets refer to the post-`.Rename` text.
     priv bytes_to_vec_edits: Vec<blood.rewrite.SpanEdit> = []
@@ -28,6 +40,8 @@ priv struct PlannedFile {
     /// Verified `leading-dot` edits; offsets refer to post-`.Rename`, post-`bytes-to-vec`,
     /// post-`.Replace`, and post-`propagate-needs` text.
     priv leading_dot_edits: Vec<blood.rewrite.SpanEdit> = []
+    /// Unflushed `.Rename`/`.Note` notes for the active segment; offsets refer to
+    /// post-`prior_passes` text.
     priv notes: Vec<blood.rewrite.Migration.Note> = []
 }
 
@@ -141,7 +155,8 @@ priv fn parse_migration_doc_bytes(
     .Ok((doc, text))
 }
 
-/// Whether `build_rewrite_plan` probes the post-`.Rename` snapshot for remaining retired external
+/// Whether `build_rewrite_plan_for_segment` probes the post-`.Rename` snapshot for remaining
+/// retired external
 /// symbols before a downstream type-checked phase (`.Replace`, `propagate-needs`, or
 /// `leading-dot`) runs.
 @derive(Copy, Eq)
@@ -150,7 +165,8 @@ priv enum RetiredProbe {
     CheckRemaining
 }
 
-/// Whether `build_rewrite_plan` overlays already-removed external symbols when upgrading on a
+/// Whether `build_rewrite_plan_for_segment` overlays already-removed external symbols when
+/// upgrading on a
 /// newer compiler (`blood rewrite --to`).
 @derive(Copy, Eq)
 priv enum RetiredPolicy {
@@ -381,6 +397,7 @@ priv fn collect_retired_externals(
     frozen_origin: blood.rewrite.Migration.Origin,
     allow_absent_std_dest: bool,
     scope: RetiredScope = .All,
+    later_dests: RetiredDests = RetiredDests {},
 ) -> RetiredExternals {
     let origins: std.BTreeMap<str, blood.rewrite.Migration.Origin> = std.BTreeMap.new()
     let spellings: std.BTreeMap<str, str> = std.BTreeMap.new()
@@ -464,13 +481,36 @@ priv fn collect_retired_externals(
         match migration.rules[ri] {
             .Rename { from, to, origin } if scope is .All => {
                 if origin is .Some(.Workspace) || probe.find_public(from) is .Some { continue }
-                match probe.find_public(to) {
-                    .Some(dest) => {
-                        let is_ext = match dest.owner_path {
-                            .Some(owner) => !digests.contains(owner)
-                            .None => true
+                let dest_info: Option<(bool, blood.rewrite.Migration.Origin)> =
+                    match probe.find_public(to) {
+                        .Some(dest) => {
+                            let is_ext = match dest.owner_path {
+                                .Some(owner) => !digests.contains(owner)
+                                .None => true
+                            }
+                            let live_origin = classify_symbol_origin(
+                                pkgs, pkg_origins, frozen_origin, dest.owner_path,
+                            )
+                            .Some((is_ext, live_origin))
                         }
-                        let dest_origin = classify_symbol_origin(pkgs, pkg_origins, frozen_origin, dest.owner_path)
+                        .None if origin is .Some(.Blood | .Std | .Git) => {
+                            let to_key = canon_symbol_key(to)
+                            if ws_claimed.contains(to_key) {
+                                .None
+                            } else {
+                                match later_dests.entries.get_cloned(to_key) {
+                                    .Some((.Blood, .LocalMember)) => .Some((false, .Workspace))
+                                    .Some((.Std, .LocalMember)) => .Some((false, .Std))
+                                    .Some((so, .External)) if !(so is .Workspace) =>
+                                        .Some((true, so))
+                                    _ => .None
+                                }
+                            }
+                        }
+                        .None => .None
+                    }
+                match dest_info {
+                    .Some((is_ext, dest_origin)) => {
                         let (src_origin, is_local_blood): (Option<blood.rewrite.Migration.Origin>, bool) = match origin {
                             .None => (if is_ext { .Some(dest_origin) } else { .None }, false)
                             .Some(.Blood) => {
@@ -680,7 +720,31 @@ priv fn push_file_notes_json(
 ) {
     if notes.len() == 0 { return }
     let offsets: Vec<u64> = [n.at ?? 0 for n in notes]
-    let lcs = blood.drive_core.byte_to_line_cols(text, offsets.view_of())
+    push_file_notes_with_offsets(mut out, path, text, notes, offsets.view_of(), fmt)
+}
+
+/// Emit `pf.notes` against the on-disk `disk_text`, unshifting active-segment offsets back through
+/// `pf.prior_passes` when earlier release segments already edited `path`.
+priv fn push_planned_file_notes(
+    mut out: Vec<RewriteNoteJson>, path: str, disk_text: str,
+    pf: PlannedFile, fmt: blood.diag.RenderFormat,
+) {
+    if pf.notes.len() == 0 { return }
+    let offsets: Vec<u64> = [n.at ?? 0 for n in pf.notes]
+    if pf.prior_passes.len() > 0 {
+        let layers_rev = collect_prior_layers_rev(pf, .PreRename)
+        unshift_offsets_rev(layers_rev.view_of(), mut offsets)
+    }
+    push_file_notes_with_offsets(
+        mut out, path, disk_text, pf.notes.view_of(), offsets.view_of(), fmt,
+    )
+}
+
+priv fn push_file_notes_with_offsets(
+    mut out: Vec<RewriteNoteJson>, path: str, text: str,
+    notes: [blood.rewrite.Migration.Note], offsets: [u64], fmt: blood.diag.RenderFormat,
+) {
+    let lcs = blood.drive_core.byte_to_line_cols(text, offsets)
     let seen: std.BTreeSet<NoteLineKey> = std.BTreeSet.new()
     for i in 0..notes.len() {
         let n = notes[i]
@@ -1169,26 +1233,227 @@ priv fn verify_staged_plan(
     .Ok(blocked)
 }
 
-/// Stage the already-discovered workspace in memory (no `.blood` store writes), scan matching
-/// local files once, and verify the spliced workspace via `QueryStd.stage` (re-staging and
-/// re-verifying once more only if edits change).
-priv fn build_rewrite_plan(
-    mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
-    migration_path: str, migration: blood.rewrite.Migration, exclude_id: Option<std.sys.FileId>,
-    filters: [(str, str)], fmt: blood.diag.RenderFormat,
-    retired_policy: RetiredPolicy = .Ignore,
-    identity_access: blood.host.CacheAccess = .ReadOnly,
-    hints_dir: Option<str> = .None,
-    current_version: str = blood.BLOOD_VERSION,
-) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
-    let lib = match load_rewrite_std(mut disk, root, identity_access) {
-        .Ok(v) => v
-        .Err(msg) => return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+priv struct RenamePlanOptions {
+    priv migration_path: str
+    priv fmt: blood.diag.RenderFormat
+    priv retired_policy: RetiredPolicy = .Ignore
+    priv hints_dir: Option<str> = .None
+    priv current_version: str = blood.BLOOD_VERSION
+    priv exclude_id: Option<std.sys.FileId> = .None
+    priv digest_mode: DigestMode = .Seed
+    priv active_segment: Option<u64> = .None
+}
+
+priv fn sibling_segments_need_fallback(
+    segments: [RewriteSegment], active_segment: Option<u64>,
+) -> bool {
+    let .Some(active_idx) = active_segment else { return false }
+    for si in 0..segments.len() {
+        if si == active_idx { continue }
+        if segments[si].loaded is .Some(lm)
+            && (has_replace_stubs(lm.migration) || has_blood_rule(lm.migration))
+        {
+            return true
+        }
     }
-    build_rewrite_plan_with_std(
-        mut disk, root, move discovered, lib, migration_path, migration, exclude_id, filters, fmt,
-        retired_policy, hints_dir, current_version,
-    )
+    false
+}
+
+/// Origin-validated, non-ambiguous retired symbols declared by later `--to` segments, usable as
+/// intermediate `.Rename` destinations by earlier segments.
+priv struct RetiredDests {
+    priv entries: std.BTreeMap<str, (blood.rewrite.Migration.Origin, RetiredBloodSource)> =
+        std.BTreeMap.new()
+}
+
+@derive(Copy, Eq)
+priv enum SiblingOrder { Later, Earlier }
+
+@derive(Copy, Eq)
+priv enum SiblingMergeScope { All, RenameDestsOnly }
+
+priv struct SiblingRetired {
+    priv origins: std.BTreeMap<str, blood.rewrite.Migration.Origin> = std.BTreeMap.new()
+    priv spellings: std.BTreeMap<str, str> = std.BTreeMap.new()
+    priv ambiguous: std.BTreeSet<str> = std.BTreeSet.new()
+    priv local_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    priv live_service_ops: std.BTreeSet<str> = std.BTreeSet.new()
+    priv later_dests: RetiredDests = RetiredDests {}
+}
+
+priv fn has_absent_rename_dest(
+    migration: blood.rewrite.Migration, probe: blood.ingest.Candidate,
+) -> bool {
+    for rule in migration.rules {
+        if rule is .Rename { from, to, origin: .Some(.Blood | .Std | .Git) }
+            && probe.find_public(from) is .None && probe.find_public(to) is .None
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_sibling_names(
+    names: [str],
+    extra: RetiredExternals,
+    source: RetiredBloodSource,
+    order: SiblingOrder,
+    mut acc: SiblingRetired,
+) {
+    let is_local = source is .LocalMember
+    for name in names {
+        let ck = canon_symbol_key(name)
+        if acc.ambiguous.contains(ck) { continue }
+        let .Some(origin) = extra.origins.get_cloned(ck) else { continue }
+        if acc.origins.contains(ck) && acc.local_keys.contains(ck) != is_local {
+            let _ = acc.origins.remove(ck)
+            let _ = acc.spellings.remove(ck)
+            let _ = acc.local_keys.remove(ck)
+            let _ = acc.live_service_ops.remove(ck)
+            let _ = acc.later_dests.entries.remove(ck)
+            let _ = acc.ambiguous.insert(ck)
+            continue
+        }
+        record_retired_symbol(mut acc.origins, mut acc.spellings, mut acc.ambiguous, name, origin)
+        if acc.ambiguous.contains(ck) {
+            let _ = acc.local_keys.remove(ck)
+            let _ = acc.live_service_ops.remove(ck)
+            let _ = acc.later_dests.entries.remove(ck)
+        } else {
+            if order is .Later { acc.later_dests.entries.insert(ck.clone(), (origin, source)) }
+            if is_local {
+                let _ = acc.local_keys.insert(ck)
+            } else if extra.live_service_ops.contains(ck) {
+                let _ = acc.live_service_ops.insert(ck)
+            }
+        }
+    }
+}
+
+priv fn fold_sibling_segment(
+    seg: RewriteSegment,
+    order: SiblingOrder,
+    probe: blood.ingest.Candidate,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    pkgs: Vec<blood.PkgMeta>,
+    pkg_names: Map<blood.PackageId, str>,
+    pkg_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    frozen_origin: blood.rewrite.Migration.Origin,
+    mut acc: SiblingRetired,
+) {
+    let .Some(sib) = seg.loaded else { return }
+    let sib_allow_std = match seg.retired_policy {
+        .OverlayExternal { allow_absent_std_dest, .. } => allow_absent_std_dest
+        .Ignore => false
+    }
+    let extra = match order {
+        .Later => collect_retired_externals(
+            sib.migration, probe, digests, pkgs, pkg_names, pkg_origins, frozen_origin,
+            sib_allow_std, .All, acc.later_dests,
+        )
+        .Earlier => collect_retired_externals(
+            sib.migration, probe, digests, pkgs, pkg_names, pkg_origins, frozen_origin,
+            sib_allow_std, .All,
+        )
+    }
+    merge_sibling_names(extra.ext_names.view_of(), extra, .External, order, mut acc)
+    merge_sibling_names(extra.local_names.view_of(), extra, .LocalMember, order, mut acc)
+}
+
+/// Block a sibling retired entry only when an active rule's `origin` can overlap the sibling's
+/// validated origin (so a wrong-origin active rule such as `.Git` cannot hide a `.Workspace` or
+/// `.Blood` sibling stub).
+priv fn block_sibling_if_matching(
+    mut blocked: std.BTreeSet<str>,
+    sib: SiblingRetired,
+    symbol: str,
+    rule_origin: Option<blood.rewrite.Migration.Origin>,
+) {
+    let ck = canon_symbol_key(symbol)
+    let .Some(so) = sib.origins.get_cloned(ck) else { return }
+    let overlaps = match rule_origin {
+        .None => true
+        .Some(w) if w == so => true
+        .Some(.Workspace) => sib.local_keys.contains(ck)
+        .Some(.Blood) => so is .Workspace
+        .Some(_) => false
+    }
+    if overlaps { let _ = blocked.insert(ck) }
+}
+
+/// Merge collected sibling retired symbols into `retired` without executing sibling rules,
+/// copying `skip_rename_idx`, or overriding any key owned by a matching-origin rule in `migration`.
+priv fn apply_sibling_retired(
+    mut retired: RetiredExternals,
+    migration: blood.rewrite.Migration,
+    move sib: SiblingRetired,
+    scope: SiblingMergeScope,
+) {
+    if sib.spellings.is_empty() { return }
+    let blocked_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let wanted_dests: std.BTreeSet<str> = std.BTreeSet.new()
+    let own_keys = retired.origins.keys_cloned()
+    for k in move own_keys { let _ = blocked_keys.insert(move k) }
+    for rule in migration.rules {
+        match rule {
+            .Rename { from, to, origin } => {
+                block_sibling_if_matching(mut blocked_keys, sib, from, origin)
+                if origin is .Some(.Workspace) | .None {
+                    let _ = blocked_keys.insert(canon_symbol_key(to))
+                } else if scope is .RenameDestsOnly {
+                    let _ = wanted_dests.insert(canon_symbol_key(to))
+                }
+            }
+            .Note { symbol, origin, old_sig, .. } => {
+                block_sibling_if_matching(mut blocked_keys, sib, symbol, origin)
+                if old_sig is .Some && (try rule.parse_old_sig()) is .Ok(.Some(sig)) {
+                    block_sibling_if_matching(mut blocked_keys, sib, sig.symbol, origin)
+                }
+            }
+            .Replace { origin, old_sig: .Some(_), .. } => {
+                if (try rule.parse_old_sig()) is .Ok(.Some(sig)) {
+                    block_sibling_if_matching(mut blocked_keys, sib, sig.symbol, origin)
+                }
+            }
+            .Replace | .Pass => ()
+        }
+    }
+    let entries = sib.spellings.entries_cloned()
+    for (k, s) in move entries {
+        if blocked_keys.contains(k) { continue }
+        if scope is .RenameDestsOnly && !wanted_dests.contains(k) { continue }
+        let .Some(o) = sib.origins.get_cloned(k) else { continue }
+        retired.origins.insert(k.clone(), o)
+        if sib.local_keys.contains(k) {
+            retired.local_names.push(move s)
+        } else {
+            if sib.live_service_ops.contains(k) { let _ = retired.live_service_ops.insert(move k) }
+            retired.ext_names.push(move s)
+        }
+    }
+}
+
+/// Merge a newly planned `.Rename`/`.Note` segment into `rp` (whose prior segments have already
+/// been folded into `PlannedFile.prior_passes`).
+priv fn merge_rename_segment(mut rp: RewritePlan, move seg_rp: RewritePlan) {
+    let RewritePlan {
+        digests: _, files, blocked, notes, used_retired_overlay, retired_remaining, replace_hold: _,
+    } = move seg_rp
+    rp.notes.append_move(move notes)
+    if blocked.len() > 0 {
+        rp.files = std.BTreeMap.new()
+        rp.blocked = move blocked
+        return
+    }
+    while files.pop_first() is .Some((rel, spf)) {
+        let pf = rp.files.remove(rel) ?? PlannedFile {}
+        pf.edits = move spf.edits
+        pf.notes = move spf.notes
+        rp.files.insert(move rel, move pf)
+    }
+    rp.used_retired_overlay = used_retired_overlay
+    rp.retired_remaining = retired_remaining
 }
 
 /// Remove local files matching `exclude_id` (an in-workspace `RULES.blood`) from `program.files`.
@@ -1223,17 +1488,25 @@ priv fn rewrite_stage_error(
     rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi)
 }
 
-priv fn build_rewrite_plan_with_std(
+/// Stage the already-discovered workspace in memory (no `.blood` store writes), optionally
+/// applying `prior_overrides` from earlier segments after verifying on-disk digests, scan matching
+/// local files once, and verify the spliced workspace via `QueryStd.stage` (re-staging and
+/// re-verifying once more only if edits change).
+priv fn build_rewrite_plan_for_segment(
     mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
-    lib: QueryStd, migration_path: str, migration: blood.rewrite.Migration,
-    exclude_id: Option<std.sys.FileId>, filters: [(str, str)], fmt: blood.diag.RenderFormat,
-    retired_policy: RetiredPolicy = .Ignore,
-    hints_dir: Option<str> = .None,
-    current_version: str = blood.BLOOD_VERSION,
+    lib: QueryStd, migration: blood.rewrite.Migration, filters: [(str, str)],
+    plan_opts: RenamePlanOptions, prior_overrides: [Qv2Override],
+    expected_digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    segments: [RewriteSegment],
 ) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
+    let migration_path = plan_opts.migration_path
+    let fmt = plan_opts.fmt
+    let retired_policy = plan_opts.retired_policy
+    let hints_dir = plan_opts.hints_dir
+    let current_version = plan_opts.current_version
     let program = move discovered.program
     let lock = move discovered.lock
-    strip_excluded_files(mut program, root, exclude_id)
+    strip_excluded_files(mut program, root, plan_opts.exclude_id)
     if lib.mount(mut program) is .Some(reason) { return .Err(rewrite_error("discover_failed", reason, fmt, 1)) }
     let frozen_origin: blood.rewrite.Migration.Origin = if lib.paths.len() != 0 { .Std } else { .Workspace }
     let origins = build_package_origins_from_lock(program.pkgs.view_of(), program.names, lock)
@@ -1255,10 +1528,19 @@ priv fn build_rewrite_plan_with_std(
             if mf.is_test { let _ = test_files.insert(mf.path.clone()) }
         }
     }
+    if plan_opts.digest_mode is .Verify {
+        if verify_local_digests(expected_digests, digests, fmt) is .Err(err) { return .Err(err) }
+    }
+    // Keep `digests` pinned to pre-override disk bytes while staging the spliced prior segments.
+    prepare_apply_overrides(mut capture, prior_overrides)
     let hint_cmd: RewriteHintCmd = if retired_policy is .OverlayExternal { .Omit } else { .Suggest }
     let has_stubs = has_replace_stubs(migration)
+    let need_overlay_fb = retired_policy is .OverlayExternal && (
+        has_blood_rule(migration)
+            || sibling_segments_need_fallback(segments, plan_opts.active_segment)
+    )
     let pre_fb: blood.ingest.StageMeta.Fallback =
-        if has_stubs || (retired_policy is .OverlayExternal && has_blood_rule(migration)) { .Overlay {} } else { .Skip }
+        if has_stubs || need_overlay_fb { .Overlay {} } else { .Skip }
     let pre_cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers(), .Projection { fallback: pre_fb })? } catch {
         blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
         blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
@@ -1295,10 +1577,42 @@ priv fn build_rewrite_plan_with_std(
         .Some((allow_std, ret_scope)) => {
             // Also collect on fault-free stages: retired external companions on a surviving
             // nominal owner, shadowed calls, and receiver dot-calls stage without `UnboundName`.
+            let sib = SiblingRetired {}
+            let multi_active: Option<u64> = if ret_scope is .All && segments.len() > 1 {
+                plan_opts.active_segment
+            } else { .None }
+            if multi_active is .Some(active_idx)
+                && (orig_faults.len() > 0 || has_absent_rename_dest(migration, pre_cand))
+            {
+                // Walk later segments in reverse so chained intermediate destinations (such as a
+                // `.Rename` into a later `.Replace` `old_sig` or `.Rename`) validate before this
+                // segment excludes absent-destination rules.
+                let si = segments.len()
+                while si > active_idx + 1 {
+                    si -= 1
+                    fold_sibling_segment(
+                        segments[si], .Later, pre_cand, digests, program.pkgs, program.names,
+                        origins, frozen_origin, mut sib,
+                    )
+                }
+            }
             retired = collect_retired_externals(
                 migration, pre_cand, digests, program.pkgs, program.names, origins, frozen_origin,
-                allow_std, ret_scope,
+                allow_std, ret_scope, sib.later_dests,
             )
+            if multi_active is .Some(active_idx) {
+                if orig_faults.len() > 0 {
+                    for si in 0..active_idx {
+                        fold_sibling_segment(
+                            segments[si], .Earlier, pre_cand, digests, program.pkgs,
+                            program.names, origins, frozen_origin, mut sib,
+                        )
+                    }
+                    apply_sibling_retired(mut retired, migration, move sib, .All)
+                } else {
+                    apply_sibling_retired(mut retired, migration, move sib, .RenameDestsOnly)
+                }
+            }
             if orig_faults.len() > 0 {
                 if retired.ext_names.len() == 0 && retired.local_names.len() == 0 {
                     let (in_scope, out_scope) = split_scoped_m2_faults(move orig_faults, digests, filters)
