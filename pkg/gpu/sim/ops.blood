@@ -1131,94 +1131,92 @@ priv fn sim_create_semaphore(
     }
 }
 
-priv fn sim_mint_export_vfd(
-    store: Shared<Mutex<SimState>>, vid: u32,
-) -> std.os.Fd fails { Error } {
-    let .Some(fd) = std.os.Fd.virtual(vid) else {
-        store.with_mutex { mut st =>
-            let _ = sim_remove_exported_buf(mut st, vid)
-            let _ = st.exported_sems.remove(vid)
-        }
-        fail .OutOfMemory
-    }
-    fd
-}
-
 priv fn sim_export_buffer(
     store: Shared<Mutex<SimState>>, b: Buffer, kind: ExternalHandleKind,
 ) -> ExternalHandle fails { Error } {
-    let (size, vid) = store.with_mutex { mut st =>
+    let (issuer, export_id, size) = store.with_mutex { mut st =>
         let bi = sim_buf_idx(st, b)?
         match kind {
             .OpaqueFdBuffer => {
-                let .Some(vid) = sim_alloc_vfd_id() else { fail .OutOfMemory }
+                let .Some(export_id) = sim_alloc_id(mut st) else { fail .OutOfMemory }
                 let sz = st.buffers[bi].desc.size
-                sim_store_exported_buf(mut st, SimExportedBuf {
-                    vid, buf_id: b.raw, size: sz, memory_type_index: 0,
-                    device_gen: st.device_gen, detached_id: 0,
+                st.buffers[bi].export_count += 1
+                st.exported_bufs.insert(export_id, SimExportedBuf {
+                    buf_id: b.raw, size: sz, memory_type_index: 0,
+                    device_gen: st.device_gen,
                 })
-                (sz, vid)
+                (st.issuer, export_id, sz)
             }
             .MetalBuffer | .DxgiSharedHandle => fail .Unsupported
             .IoSurface | .DmaBuf | .OpaqueFd | .MetalCommandQueue
                 | .MetalSharedEvent | .OpaqueFdSemaphore => fail .InvalidDesc
         }
     }
-    let fd = sim_mint_export_vfd(store, vid)?
-    ExternalHandle.from_opaque_fd_buffer(move fd, size, 0)
+    let fd = match sim_alloc_export_vfd() {
+        .Some(fd) => move fd
+        .None => {
+            store.with_mutex { mut st => let _ = sim_release_exported_buf(mut st, export_id) }
+            fail .OutOfMemory
+        }
+    }
+    ExternalHandle {
+        raw: .OpaqueFdBuffer { fd: move fd, allocation_size: size, memory_type_index: 0 }
+        sim_export: .Some(SimExportLease {
+            store: Shared.share(store), issuer, export_id, kind: .Buffer,
+        })
+    }
 }
 
 /// Imports an external buffer into `Gpu.Sim` by snapshotting the exported buffer's bytes at import
-/// time (including bytes retained when the original buffer was destroyed before import). Subsequent
+/// time (including bytes retained when the original buffer was destroyed before import). Rejects
+/// sources with pending submissions under manual fence completion with `.InvalidUsage`; subsequent
 /// writes to either buffer stay independent in the in-memory simulator.
 priv fn sim_import_buffer(
     store: Shared<Mutex<SimState>>, desc: BufferDesc, handle: ExternalHandle,
 ) -> (u64, u64) fails { Error } {
     desc.validate()?
     if desc.size > sim_capabilities().max_buffer_size { fail .InvalidDesc }
-    match handle.borrow() {
+    let export_info: Option<(u64, u64, SimExportKind)> = match handle.sim_export {
+        .Some(lease) => .Some((lease.issuer, lease.export_id, lease.kind))
+        .None => .None
+    }
+    match handle.raw {
         .OpaqueFdBuffer { fd, allocation_size, memory_type_index } => {
             if allocation_size == 0 || allocation_size < desc.size { fail .InvalidDesc }
-            let .Some(vid) = fd.virtual_id() else { fail .InvalidHandle }
+            let .Some(_) = fd.borrow().virtual_id() else { fail .InvalidHandle }
             store.with_mutex { mut st =>
                 if st.lost { fail .DeviceLost }
-                let snap: Option<Vec<u8>> = match sim_find_exported_buf(st, vid) {
-                    .Some(ei) => {
-                        let exp = st.exported_bufs[ei]
-                        if exp.device_gen != st.device_gen { fail .InvalidHandle }
-                        if allocation_size != exp.size
-                            || memory_type_index != exp.memory_type_index {
-                            fail .InvalidDesc
-                        }
-                        if sim_find_buf(st, exp.buf_id) is .Some(src_i) {
-                            .Some(std.slice.to_vec(st.buffers[src_i].data.view_of()))
-                        } else if exp.detached_id != 0 {
-                            let .Some(di) = sim_find_detached_buf(st, exp.detached_id)
-                                else { fail .InvalidHandle }
-                            .Some(std.slice.to_vec(st.detached_bufs[di].data.view_of()))
-                        } else {
-                            fail .InvalidHandle
-                        }
-                    }
-                    .None => {
-                        if vid > SIM_EXPORT_VFD_BASE { fail .InvalidHandle }
-                        .None
+                let .Some((issuer, export_id, kind)) = export_info else { fail .InvalidHandle }
+                if !(kind is .Buffer) || issuer != st.issuer { fail .InvalidHandle }
+                let .Some(exp) = st.exported_bufs.get_cloned(export_id)
+                    else { fail .InvalidHandle }
+                if exp.device_gen != st.device_gen { fail .InvalidHandle }
+                if allocation_size != exp.size || memory_type_index != exp.memory_type_index {
+                    fail .InvalidDesc
+                }
+                if (st.pending_buf_refs.get_cloned(exp.buf_id) ?? 0) > 0 {
+                    fail .InvalidUsage
+                }
+                let live_src = sim_find_buf(st, exp.buf_id)
+                if live_src is .None && !st.detached_bufs.contains(exp.buf_id) {
+                    fail .InvalidHandle
+                }
+                let id = sim_alloc_mem(mut st, .CreateBuffer, desc.size)?
+                let dst = Vec.filled(desc.size, 0u8)
+                let src: [u8] = match live_src {
+                    .Some(src_i) => st.buffers[src_i].data.view_of()
+                    .None => match st.detached_bufs.get_view(exp.buf_id) {
+                        .Some(det) => det.data.view_of()
+                        .None => []
                     }
                 }
-                let (iss, dst_id) = sim_create_buffer(mut st, desc)?
-                if snap is .Some(src_bytes) {
-                    if sim_find_buf(st, dst_id) is .Some(dst_i) {
-                        let n = std.num.min<u64>(
-                            src_bytes.len(), st.buffers[dst_i].data.len(),
-                        )
-                        if n > 0 {
-                            let _ = std.slice.copy_bytes(
-                                mut st.buffers[dst_i].data[0..n], src_bytes.view_of()[0..n],
-                            )
-                        }
-                    }
-                }
-                (iss, dst_id)
+                let n = std.num.min<u64>(src.len(), dst.len())
+                if n > 0 { let _ = std.slice.copy_bytes(mut dst[0..n], src[0..n]) }
+                sim_store_buf(
+                    mut st, SimBuf { id, device_gen: st.device_gen, desc, data: move dst },
+                )
+                st.ops.push(.CreateBuffer { id, size: desc.size })
+                (st.issuer, id)
             }
         }
         .MetalBuffer | .DxgiSharedHandle => {
@@ -1233,46 +1231,56 @@ priv fn sim_import_buffer(
 priv fn sim_export_semaphore(
     store: Shared<Mutex<SimState>>, s: Semaphore, kind: ExternalHandleKind,
 ) -> ExternalHandle fails { Error } {
-    let vid = store.with_mutex { mut st =>
+    let (issuer, export_id) = store.with_mutex { mut st =>
         let si = sim_sem_idx(st, s)?
         match kind {
             .OpaqueFdSemaphore => {
-                let .Some(vid) = sim_alloc_vfd_id() else { fail .OutOfMemory }
+                let .Some(export_id) = sim_alloc_id(mut st) else { fail .OutOfMemory }
                 let val = st.semaphores[si].value
                 st.exported_sems.insert(
-                    vid, SimExportedSem { value: val, device_gen: st.device_gen },
+                    export_id, SimExportedSem { value: val, device_gen: st.device_gen },
                 )
-                vid
+                (st.issuer, export_id)
             }
             .MetalSharedEvent | .DxgiSharedHandle => fail .Unsupported
             .IoSurface | .DmaBuf | .OpaqueFd | .MetalBuffer
                 | .MetalCommandQueue | .OpaqueFdBuffer => fail .InvalidDesc
         }
     }
-    let fd = sim_mint_export_vfd(store, vid)?
-    ExternalHandle.from_opaque_fd_semaphore(move fd)
+    let fd = match sim_alloc_export_vfd() {
+        .Some(fd) => move fd
+        .None => {
+            store.with_mutex { mut st => let _ = st.exported_sems.remove(export_id) }
+            fail .OutOfMemory
+        }
+    }
+    ExternalHandle {
+        raw: .OpaqueFdSemaphore { fd: move fd }
+        sim_export: .Some(SimExportLease {
+            store: Shared.share(store), issuer, export_id, kind: .Semaphore,
+        })
+    }
 }
 
 priv fn sim_import_semaphore(
     store: Shared<Mutex<SimState>>, handle: ExternalHandle,
 ) -> (u64, u64) fails { Error } {
-    match handle.borrow() {
+    let export_info: Option<(u64, u64, SimExportKind)> = match handle.sim_export {
+        .Some(lease) => .Some((lease.issuer, lease.export_id, lease.kind))
+        .None => .None
+    }
+    match handle.raw {
         .OpaqueFdSemaphore { fd } => {
-            let .Some(vid) = fd.virtual_id() else { fail .InvalidHandle }
+            let .Some(_) = fd.borrow().virtual_id() else { fail .InvalidHandle }
             store.with_mutex { mut st =>
                 if st.lost { fail .DeviceLost }
-                let init_val: u64 = match st.exported_sems.get_cloned(vid) {
-                    .Some(exp) => {
-                        if exp.device_gen != st.device_gen { fail .InvalidHandle }
-                        exp.value
-                    }
-                    .None => {
-                        if vid > SIM_EXPORT_VFD_BASE { fail .InvalidHandle }
-                        0
-                    }
-                }
+                let .Some((issuer, export_id, kind)) = export_info else { fail .InvalidHandle }
+                if !(kind is .Semaphore) || issuer != st.issuer { fail .InvalidHandle }
+                let .Some(exp) = st.exported_sems.get_cloned(export_id)
+                    else { fail .InvalidHandle }
+                if exp.device_gen != st.device_gen { fail .InvalidHandle }
                 let .Some(id) = sim_alloc_id(mut st) else { fail .OutOfMemory }
-                let obj = SimSemaphore { id, device_gen: st.device_gen, value: init_val }
+                let obj = SimSemaphore { id, device_gen: st.device_gen, value: exp.value }
                 sim_store_indexed(mut st.semaphores, mut st.sem_index, obj)
                 (st.issuer, id)
             }
