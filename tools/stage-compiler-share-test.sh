@@ -3773,7 +3773,7 @@ case "$1 $2" in
     while [ $# -gt 0 ]; do
       if [ "$1" = "--dir" ]; then dir="$2"; shift 2; else shift; fi
     done
-    if [ "$REL_MODE" = ok ]; then cp "$GOOD_SUMS" "$dir/SHA256SUMS.txt"; else printf 'stale\n' > "$dir/SHA256SUMS.txt"; fi ;;
+    if [ "$REL_MODE" = bad_bytes ]; then printf 'stale\n' > "$dir/SHA256SUMS.txt"; else cp "$GOOD_SUMS" "$dir/SHA256SUMS.txt"; fi ;;
   "release create") echo "https://example.invalid/release" ;;
   *) echo "unexpected gh call: $*" >&2; exit 99 ;;
 esac
@@ -3792,7 +3792,7 @@ good_digest=$(sha256_of "$GOOD_SUMS")
 bad_digest=0000000000000000000000000000000000000000000000000000000000000000
 export PATH="$dir/bin:$PATH"
 cases=(
-  "fresh:missing:missing:ok:create"
+  "fresh:missing:missing:ok:tagcreate"
   "retry_light:light_ok:ok:ok:nocreate"
   "retry_annot:annot_ok:ok:ok:nocreate"
   "tag_ok_new_rel:light_ok:missing:ok:create"
@@ -3800,10 +3800,10 @@ cases=(
   "annot_mismatch:annot_bad:missing:fail:nocreate"
   "tag_err500:err500:missing:fail:noref"
   "rel_err500:light_ok:err500:fail:nocreate"
-  "rel_draft:light_ok:draft:fail:nocreate"
-  "rel_no_asset:light_ok:no_asset:fail:nocreate"
-  "rel_starter:light_ok:starter:fail:nocreate"
-  "rel_dup:light_ok:dup:fail:nocreate"
+  "rel_draft:light_ok:draft:fail:nodl"
+  "rel_no_asset:light_ok:no_asset:fail:nodl"
+  "rel_starter:light_ok:starter:fail:nodl"
+  "rel_dup:light_ok:dup:fail:nodl"
   "rel_bad_bytes:light_ok:bad_bytes:fail:nocreate"
 )
 for row in "${cases[@]}"; do
@@ -3811,14 +3811,24 @@ for row in "${cases[@]}"; do
   log="$dir/log-$name"; : > "$log"
   rc=0
   GH_LOG="$log" TAG_MODE="$tm" REL_MODE="$rm" \
-    tag_and_release_checksums example/repo bsed 0.1.0 "$GOOD_SHA" "$GOOD_SUMS" "$good_digest" \
+    bash -c '. "$1"; shift; tag_and_release_checksums "$@"' _ "$lib" \
+    example/repo bsed 0.1.0 "$GOOD_SHA" "$GOOD_SUMS" "$good_digest" \
     >"$dir/out-$name" 2>&1 || rc=$?
   if [ "$want" = ok ] && [ "$rc" -ne 0 ]; then cat "$dir/out-$name" >&2; echo "FAIL $name rc=$rc" >&2; exit 1; fi
   if [ "$want" = fail ] && [ "$rc" -eq 0 ]; then echo "FAIL $name expected non-zero" >&2; exit 1; fi
   case "$check" in
-    create) grep -q 'release create bsed-v0.1.0' "$log" && grep -q -- '--verify-tag' "$log" && grep -q -- '--latest=false' "$log" ;;
-    nocreate) ! grep -q 'release create' "$log" ;;
-    noref) ! grep -q 'git/refs' "$log" && ! grep -q 'release create' "$log" ;;
+    tagcreate)
+      if ! grep -qF "git/refs -f ref=refs/tags/bsed-v0.1.0 -f sha=$GOOD_SHA" "$log"; then echo "FAIL $name missing tag create" >&2; exit 1; fi
+      if ! grep -qF 'release create bsed-v0.1.0' "$log" || ! grep -qF -- '--verify-tag' "$log" || ! grep -qF -- '--latest=false' "$log"; then echo "FAIL $name missing release create flags" >&2; exit 1; fi ;;
+    create)
+      if grep -qF 'git/refs' "$log"; then echo "FAIL $name unexpected tag create" >&2; exit 1; fi
+      if ! grep -qF 'release create bsed-v0.1.0' "$log" || ! grep -qF -- '--verify-tag' "$log" || ! grep -qF -- '--latest=false' "$log"; then echo "FAIL $name missing release create flags" >&2; exit 1; fi ;;
+    nocreate)
+      if grep -qF 'release create' "$log"; then echo "FAIL $name unexpected release create" >&2; exit 1; fi ;;
+    nodl)
+      if grep -qF 'release download' "$log" || grep -qF 'release create' "$log"; then echo "FAIL $name unexpected download/create" >&2; exit 1; fi ;;
+    noref)
+      if grep -qF 'git/refs' "$log" || grep -qF 'release create' "$log"; then echo "FAIL $name unexpected ref/create" >&2; exit 1; fi ;;
   esac
 done
 # Local artifact digest mismatch must fail closed before calling gh.
@@ -3827,7 +3837,7 @@ if GH_LOG="$dir/log-badlocal" TAG_MODE=missing REL_MODE=missing \
     tag_and_release_checksums example/repo bsed 0.1.0 "$GOOD_SHA" "$GOOD_SUMS" "$bad_digest" >/dev/null 2>&1; then
   echo "FAIL bad_local expected non-zero" >&2; exit 1
 fi
-[ ! -s "$dir/log-badlocal" ]
+if [ -s "$dir/log-badlocal" ]; then echo "FAIL bad_local called gh" >&2; exit 1; fi
 TRRUN
     run_ok "tag_and_release_checksums handles fresh, retry, and fail-closed cases (14/14)" bash "$tr_dir/run.sh" "$rel_lib" "$tr_dir"
     if [ -f "$rel_yml" ]; then
