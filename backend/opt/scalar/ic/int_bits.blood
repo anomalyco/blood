@@ -384,6 +384,172 @@ priv fn ic_fold_bitop_ext(mut f: backend.ir.Func, blk: backend.ir.BlockId, id: b
     true
 }
 
+// Push a constant `And` mask `c` down a spine of single-use `Or`/`Xor`
+// instructions (at most `min(8, IC_DIRTY_DEPTH - 1)` steps, zero heap allocs) using
+// `((a op b) & c) == (a & c) op (b & c)`. Preserved siblings stay unmasked and
+// zeroed siblings are dropped. Emits fresh instructions before `id` and
+// rewrites `id` so intermediate SSA values keep their exact semantics and
+// `memo` stays sound.
+@overflow(wrap)
+priv fn ic_fold_and_or_mask_chain(
+    mut f: backend.ir.Func,
+    blk: backend.ir.BlockId,
+    id: backend.ir.InstId,
+    ty: backend.ir.Ty,
+    av: backend.ir.Val,
+    c: u64,
+    mask: u64,
+    uses: Vec<u32>,
+    mut memo: IcMemo,
+) -> bool {
+    if !ty.is_int64_or_less() || !ic_is_single_use(av, uses) { return false }
+    let cm = c & mask
+    let drop = mask ^ cm
+    if drop == 0 { return false }
+    let res_id = f.insts[id.idx()].res
+    let none_v = backend.ir.Val.none()
+    let or_op: backend.ir.Op = .Or
+    let sibs: [backend.ir.Val; 8] = [none_v, none_v, none_v, none_v, none_v, none_v, none_v, none_v]
+    let ops: [backend.ir.Op; 8] = [or_op, or_op, or_op, or_op, or_op, or_op, or_op, or_op]
+    let nsib: u64 = 0
+    let steps: u64 = 0
+    let dropped = false
+    let max_d = IC_DIRTY_DEPTH.to_u64()
+    let cur = av
+    while steps < 8 && steps + 1 < max_d {
+        if !ic_is_single_use(cur, uses) { break }
+        let .Some(di) = ic_def_inst(f, cur) else { break }
+        if (di.op != .Or && di.op != .Xor) || di.ty != ty || di.a == backend.ir.NONE || di.b == backend.ir.NONE {
+            break
+        }
+        let oa = f.resolve(backend.ir.Val { id: di.a })
+        let ob = f.resolve(backend.ir.Val { id: di.b })
+        if oa.is_none() || ob.is_none() { break }
+        if oa.id == res_id || ob.id == res_id { return false }
+        let rem = (max_d - (steps + 1)).to_u32()
+        let kb_d: u32 = if rem < 3 { rem } else { 3 }
+        // Check RHS first: left-nested SROA packs place the shifted field on `b`.
+        let (zb, _ob) = ic_known_bits(f, ob, kb_d, mut memo)
+        if (cm & (mask ^ zb)) == 0 {
+            dropped = true
+            cur = oa
+            steps += 1
+            continue
+        }
+        if (drop & (mask ^ zb)) == 0 {
+            sibs[nsib] = ob
+            ops[nsib] = di.op
+            nsib += 1
+            cur = oa
+            steps += 1
+            continue
+        }
+        let (za, _oa) = ic_known_bits(f, oa, kb_d, mut memo)
+        if (cm & (mask ^ za)) == 0 {
+            dropped = true
+            cur = ob
+            steps += 1
+            continue
+        }
+        if (drop & (mask ^ za)) == 0 {
+            sibs[nsib] = oa
+            ops[nsib] = di.op
+            nsib += 1
+            cur = ob
+            steps += 1
+            continue
+        }
+        break
+    }
+    if steps == 0 || cur.is_none() || cur.id == res_id { return false }
+    let leaf_zero = false
+    let acc = none_v
+    if f.as_iconst(cur) is .Some(c1raw) {
+        let c1 = c1raw & mask
+        let nc = c1 & cm
+        if nc == 0 {
+            leaf_zero = true
+        } else if nc == c1 {
+            if !dropped {
+                ic_replace(mut f, id, av)
+                return true
+            }
+            if nsib == 0 {
+                ic_replace(mut f, id, cur)
+                return true
+            }
+            acc = cur
+        } else {
+            if nsib == 0 {
+                return ic_replace_const(mut f, blk, id, ty, nc)
+            }
+            acc = ic_const_before(mut f, blk, id, ty, nc)
+        }
+    } else if ic_match_and_const(f, cur, ty) is .Some(am) {
+        let (xv, c1) = am
+        if xv.is_none() || xv.id == res_id { return false }
+        let nc = c1 & cm
+        if nc == 0 {
+            leaf_zero = true
+        } else if nc == c1 {
+            if !dropped {
+                ic_replace(mut f, id, av)
+                return true
+            }
+            if nsib == 0 {
+                ic_replace(mut f, id, cur)
+                return true
+            }
+            acc = cur
+        } else if ic_is_single_use(cur, uses) {
+            let ncv = ic_const_before(mut f, blk, id, ty, nc)
+            if nsib == 0 {
+                ic_rewrite_inst(mut f, id, .And, 0, xv.id, ncv.id, backend.ir.NONE)
+                return true
+            }
+            acc = ic_bin_before(mut f, blk, id, .And, ty, xv, ncv)
+        } else if dropped {
+            if nsib == 0 {
+                f.insts[id.idx()].a = cur.id
+                f.insts[id.idx()].flags = 0
+                return true
+            }
+            let cv = ic_const_before(mut f, blk, id, ty, cm)
+            acc = ic_bin_before(mut f, blk, id, .And, ty, cur, cv)
+        } else {
+            return false
+        }
+    } else if dropped {
+        if nsib == 0 {
+            f.insts[id.idx()].a = cur.id
+            f.insts[id.idx()].flags = 0
+            return true
+        }
+        let cv = ic_const_before(mut f, blk, id, ty, cm)
+        acc = ic_bin_before(mut f, blk, id, .And, ty, cur, cv)
+    } else {
+        return false
+    }
+    let top = nsib
+    if leaf_zero {
+        if nsib == 0 {
+            return ic_replace_const(mut f, blk, id, ty, 0)
+        }
+        if nsib == 1 {
+            ic_replace(mut f, id, sibs[0])
+            return true
+        }
+        acc = sibs[nsib - 1]
+        top = nsib - 1
+    }
+    while top > 1 {
+        top -= 1
+        acc = ic_bin_before(mut f, blk, id, ops[top], ty, acc, sibs[top])
+    }
+    ic_rewrite_inst(mut f, id, ops[0], 0, acc.id, sibs[0].id, backend.ir.NONE)
+    true
+}
+
 @overflow(wrap)
 priv fn ic_try_and(mut f: backend.ir.Func, blk: backend.ir.BlockId, id: backend.ir.InstId, uses: Vec<u32>, mut memo: IcMemo) -> bool {
     let inst = f.insts[id.idx()]
@@ -520,6 +686,12 @@ priv fn ic_try_and(mut f: backend.ir.Func, blk: backend.ir.BlockId, id: backend.
                         f.insts[id.idx()].a = oa.id
                         f.insts[id.idx()].flags = 0
                         return true
+                    }
+                    let drop = mask ^ c
+                    if drop != 0 && ic_is_single_use(av, uses) && ((drop & (mask ^ zb)) == 0 || (drop & (mask ^ za)) == 0) {
+                        if ic_fold_and_or_mask_chain(mut f, blk, id, ty, av, c, mask, uses, mut memo) {
+                            return true
+                        }
                     }
                 }
             }

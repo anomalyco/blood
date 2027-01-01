@@ -51,7 +51,13 @@ priv fn a64_tp_pass0_record_call(
     }
 }
 
-priv fn a64_tp_pass0(mut ctx: A64TpdeState, m: backend.ir.Module, f: backend.ir.Func) fails { backend.codegen.Error } {
+// Returns true to keep compiling in TPDE, or false to delegate to standard lowering.
+priv fn a64_tp_pass0(
+    mut ctx: A64TpdeState,
+    m: backend.ir.Module,
+    f: backend.ir.Func,
+    musttail: backend.codegen.TpdeMusttail = .Reject,
+) -> bool fails { backend.codegen.Error } {
     ctx.plan.build_canon(f, 16)
     let spec = backend.codegen.TpdeSweepSpec {
         max_vec_bytes: 16,
@@ -61,19 +67,27 @@ priv fn a64_tp_pass0(mut ctx: A64TpdeState, m: backend.ir.Module, f: backend.ir.
         va_policy: .Defer,
     }
     let facts = ctx.plan.sweep(f, ctx.slot_offs.view_of(), spec)?
+    if musttail == .Reject && facts.has_musttail {
+        fail .Unsupported { item: "arm64 tpde", what: "musttail call is not supported in TPDE backend" }
+    }
     if facts.has_dyn_alloca { ctx.has_dyn_alloca = true }
 
+    // Always validate `returns_twice` on every reachable call before delegating
+    // a `CALL_MUSTTAIL` function to standard lowering.
+    let delegate = musttail == .Delegate && !ctx.spec.wants_tpde_facts(facts)
     let n_calls = ctx.plan.calls.len()
     for ci in 0..n_calls {
         let inst = f.insts[ctx.plan.calls[ci].idx()]
         if backend.codegen.tpde_call_returns_twice(m, inst) {
             fail .Internal { item: f.name.clone(), what: "arm64 tpde: returns_twice call requires has_returns_twice" }
         }
+        if delegate { continue }
         if inst.op == .Call && ((a64_lo_match_crc32(m, inst) is .Some(_)) || (a64_lo_match_crypto(m, inst) is .Some(_)) || a64_lo_match_isb(m, inst)) {
             continue
         }
         a64_tp_pass0_record_call(mut ctx, m, f, inst)?
     }
+    if delegate { return false }
 
     let n_ac = ctx.plan.addr_cands.len()
     for ai in 0..n_ac {
@@ -90,6 +104,7 @@ priv fn a64_tp_pass0(mut ctx: A64TpdeState, m: backend.ir.Module, f: backend.ir.
     }
 
     ctx.plan.finalize(f)
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -268,6 +283,12 @@ priv fn a64_tp_emit_inst(
 // Entry point
 // ---------------------------------------------------------------------------
 
+priv enum A64TpdeOnce {
+    Done(TpdeResult),
+    RetryLongBr,
+    DelegateMusttail,
+}
+
 priv fn a64_tp_compile_func_with_scratch(
     m: backend.ir.Module,
     mut mctx: backend.codegen.ModuleState,
@@ -275,18 +296,33 @@ priv fn a64_tp_compile_func_with_scratch(
     f: backend.ir.Func,
     spec: backend.codegen.TargetSpec,
 ) -> TpdeResult fails { backend.codegen.Error } {
+    let .Some(res) = a64_tp_compile_func_or_delegate(m, mut mctx, mut sc, f, spec, .Reject)? else {
+        fail .Internal { item: "arm64 tpde", what: "unexpected musttail delegation under Reject" }
+    }
+    res
+}
+
+priv fn a64_tp_compile_func_or_delegate(
+    m: backend.ir.Module,
+    mut mctx: backend.codegen.ModuleState,
+    mut sc: A64TpdeScratch,
+    f: backend.ir.Func,
+    spec: backend.codegen.TargetSpec,
+    musttail: backend.codegen.TpdeMusttail,
+) -> Option<TpdeResult> fails { backend.codegen.Error } {
     // Keep the existing O(1) fast path so normal functions stay bit-identical
     // with zero extra scan; retry once with `long_br = true` only when a short
     // fixup actually overflows (e.g. scalarized vector ops or huge switches).
     let init_long_br = f.insts.len() >= 16000
-    let first = a64_tp_compile_func_once(m, mut mctx, mut sc.state, f, spec, init_long_br)?
-    match first {
-        .Some(res) => res,
-        .None => {
-            let .Some(res) = a64_tp_compile_func_once(m, mut mctx, mut sc.state, f, spec, true)? else {
+    let first = a64_tp_compile_func_once(m, mut mctx, mut sc.state, f, spec, init_long_br, musttail)?
+    match move first {
+        .Done(res) => .Some(move res),
+        .DelegateMusttail => .None,
+        .RetryLongBr => {
+            let .Done(res) = a64_tp_compile_func_once(m, mut mctx, mut sc.state, f, spec, true, musttail)? else {
                 fail .Internal { item: "arm64 tpde", what: "long_br retry did not produce a result" }
             }
-            res
+            .Some(move res)
         }
     }
 }
@@ -513,8 +549,7 @@ priv fn a64_tp_emit_tail(
         let nent = ctx.jts[ji].entries.len()
         for ei in 0..nent {
             let lbl = ctx.jts[ji].entries[ei]
-            let target_off = ctx.enc.labels[lbl.idx()]
-            if target_off == 0xFFFF_FFFF {
+            let .Some(target_off) = ctx.enc.label_offset(lbl) else {
                 fail .Internal { item: "arm64 tpde", what: "unbound jump table target label" }
             }
             let delta: i64 = target_off.to_i64() - jt_off.to_i64()
@@ -534,7 +569,8 @@ priv fn a64_tp_compile_func_once(
     f: backend.ir.Func,
     spec: backend.codegen.TargetSpec,
     long_br: bool,
-) -> Option<TpdeResult> fails { backend.codegen.Error } {
+    musttail: backend.codegen.TpdeMusttail,
+) -> A64TpdeOnce fails { backend.codegen.Error } {
     if f.has_returns_twice {
         fail .Unsupported { item: "arm64 tpde", what: "returns_twice functions must use normal lowering" }
     }
@@ -555,7 +591,13 @@ priv fn a64_tp_compile_func_once(
     a64_tp_reset_state(mut ctx, move enc, spec, f, frame, long_br)
 
     // Single pass-0 sweep collects defs, remats, uses, backedges, fusion candidates, and call ABIs.
-    a64_tp_pass0(mut ctx, m, f)?
+    // `mctx` is untouched through pass 0, so delegating here leaves module state clean;
+    // `sig_abis`/`sig_abi_idx` stay in sync and `a64_tp_reset_state` resets per-function state on the next call.
+    let keep = a64_tp_pass0(mut ctx, m, f, musttail)?
+    if !keep {
+        ctx.enc = Enc.new()
+        return .DelegateMusttail
+    }
     if ctx.has_dyn_alloca && frame.realign {
         fail .Unsupported { item: "arm64 tpde", what: "dyn_alloca with static stack slot alignment > 16 is not supported" }
     }
@@ -599,7 +641,7 @@ priv fn a64_tp_compile_func_once(
         .Ok(_) => {}
         .Err(e) => {
             if !long_br && ae_has_short_fixup_overflow(ctx.enc) {
-                return .None
+                return .RetryLongBr
             }
             fail e
         }
@@ -615,7 +657,7 @@ priv fn a64_tp_compile_func_once(
     let cfi_st = std.mem.replace(mut ctx.cfi, a64_cfi_new(false))
     let cfi_ops = move cfi_st.ops
     let lines_out = std.mem.replace(mut ctx.lines, [])
-    .Some(TpdeResult {
+    .Done(TpdeResult {
         emitted: EmittedFunc { enc: move enc_out, cfi: move cfi_ops, lines: move lines_out, has_frame_base, slot_cfa_offs: move slot_cfa_offs },
         spills,
         reloads,
