@@ -1,0 +1,538 @@
+/// Response JSON-error rewriting and `Accept-Encoding` compression helpers for [[Policy]].
+///
+/// Covers [[Policy.Compress]] and the internal `policy_apply_json_errors`,
+/// `policy_negotiate_coding`, and `policy_compress_response` steps invoked by [[Policy.run]].
+namespace http
+
+/// Configuration for `Policy.compress`.
+///
+/// `min_bytes` is an exact threshold when `identity` is acceptable (empty bodies are never
+/// compressed; when a client explicitly rejects `identity` via `identity;q=0` or `*;q=0`, an
+/// acceptable coding is applied even below `min_bytes` or when encoding expands the payload). To
+/// disable compression, leave `Policy.compress` as `.None` or set all flags in `encodings` to
+/// `false`.
+///
+/// Encodes each eligible response one-shot via `std.compress.{zstd,gzip,deflate}` so [[Policy]]
+/// stays a plain, stateless, capability-free value struct.
+@derive(std.Eq, std.Show, Copy)
+pub struct Policy.Compress {
+    /// Enabled response content codings (defaults to `zstd`, `gzip`, and `deflate`).
+    pub encodings: ContentEncodings = ContentEncodings.all(),
+    /// Minimum buffered body length in bytes required before attempting compression.
+    pub min_bytes: u64 = 1024,
+    /// Compression level (`0..=9`, clamped to `9`) for `gzip` and `deflate`; `zstd` uses
+    /// `std.compress.zstd.compress`'s default settings. Defaults to `6` (matching
+    /// `std.compress.gzip`, backward-DP parsing for smaller output); use `1` for fast
+    /// single-table hashing on throughput-sensitive dynamic responses.
+    pub level: u8 = 6,
+}
+
+/// Removes RFC 9530 integrity digests and any stray `Content-Length` invalidated by changing a
+/// response's encoded representation bytes.
+priv fn strip_stale_repr_headers(move lines: str) -> str {
+    let l1 = strip_header_lines(move lines, "content-length")
+    let l2 = strip_header_lines(move l1, "content-digest")
+    strip_header_lines(move l2, "repr-digest")
+}
+
+/// Rewrites plain-text `4xx`/`5xx` responses into JSON [[ErrorEnvelope]] payloads via
+/// [[Response.into_json_error]], stripping stale `Content-Length`, `Content-Digest`, `Repr-Digest`,
+/// and `ETag` lines. Under `BodyMode.HeadOnly`, non-zero `Body.SizedEmpty` and `Body.UnsizedEmpty`
+/// become `Body.UnsizedEmpty` because the rewritten `GET` JSON length is unknown; under
+/// `BodyMode.Full`, head-only bodies stay untouched so serializers still fail closed with `500`.
+/// Leaves `2xx`/`3xx`, non-plain-text errors, and `Content-Encoding`-encoded responses untouched.
+priv fn policy_apply_json_errors(mode: BodyMode, move res: Response) -> Response {
+    if res.status < 400
+        || !is_plain_text_media_type(res.content_type)
+        || header_lines_contain(res.headers, "content-encoding")
+    {
+        return res
+    }
+    let unknown_head = body_requires_head_only(res.body)
+    if unknown_head && !(mode is .HeadOnly) {
+        return res
+    }
+    let out = res.into_json_error()
+    if unknown_head {
+        out.body = Body.UnsizedEmpty
+    }
+    if out.headers.len() > 0 {
+        let prev = std.mem.replace(mut out.headers, "")
+        out.headers = strip_header_lines(strip_stale_repr_headers(move prev), "etag")
+    }
+    out
+}
+
+@derive(Copy)
+priv struct AcceptWeights {
+    priv zstd: Option<u16> = .None,
+    priv gzip: Option<u16> = .None,
+    priv deflate: Option<u16> = .None,
+    priv identity: Option<u16> = .None,
+    priv star: Option<u16> = .None,
+}
+
+/// Parses an RFC 9110 §12.4.2 `qvalue` (`0`..`1`, up to 3 fractional digits) into `0..=1000`.
+priv fn parse_qvalue(bytes: [u8], from: u64, to: u64) -> Option<u16> {
+    let len = to - from
+    if len == 0 || len > 5 { return .None }
+    if bytes[from] == '1' {
+        if len == 1 { return .Some(1000) }
+        if bytes[from + 1] != '.' { return .None }
+        for i in (from + 2)..to {
+            if bytes[i] != '0' { return .None }
+        }
+        return .Some(1000)
+    }
+    if bytes[from] != '0' { return .None }
+    if len == 1 { return .Some(0) }
+    if bytes[from + 1] != '.' { return .None }
+    let val: u16 = 0
+    let scale: u16 = 100
+    for i in (from + 2)..to {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return .None }
+        val += (b - '0').to_u16() * scale
+        scale = scale / 10
+    }
+    .Some(val)
+}
+
+/// Combines duplicate weights for one coding: an explicit `q=0` always rejects, otherwise the
+/// higher quality value wins.
+@inline
+priv fn merge_qvalue(cur: Option<u16>, next: u16) -> Option<u16> {
+    match cur {
+        .None => .Some(next),
+        .Some(prev) => {
+            if prev == 0 || next == 0 { .Some(0) }
+            else if next > prev { .Some(next) }
+            else { .Some(prev) }
+        }
+    }
+}
+
+priv fn parse_accept_encoding_line(bytes: [u8], from: u64, to: u64, mut weights: AcceptWeights) {
+    loop (at: u64 = from) {
+        if at >= to { break }
+        let comma = std.bytes.find_byte(bytes, at, to, ',')
+        let i0: u64 = 0
+        let i1: u64 = 0
+        trim_ows(bytes, at, comma, mut i0, mut i1)
+        if i0 < i1 {
+            let semi = std.bytes.find_byte(bytes, i0, i1, ';')
+            let c0: u64 = 0
+            let c1: u64 = 0
+            trim_ows(bytes, i0, semi, mut c0, mut c1)
+            if c1 > c0 && http.token_end(bytes, c0, c1) == c1 {
+                let q_opt: Option<u16> = if semi == i1 {
+                    .Some(1000)
+                } else {
+                    let p0: u64 = 0
+                    let p1: u64 = 0
+                    trim_ows(bytes, semi + 1, i1, mut p0, mut p1)
+                    if p1 - p0 >= 3
+                        && (bytes[p0] == 'q' || bytes[p0] == 'Q')
+                        && bytes[p0 + 1] == '='
+                    {
+                        parse_qvalue(bytes, p0 + 2, p1)
+                    } else {
+                        .None
+                    }
+                }
+                if q_opt is .Some(q) {
+                    if std.bytes.eq_ignore_ascii_case(bytes, c0, c1, "zstd") {
+                        weights.zstd = merge_qvalue(weights.zstd, q)
+                    } else if std.bytes.eq_ignore_ascii_case(bytes, c0, c1, "gzip")
+                        || std.bytes.eq_ignore_ascii_case(bytes, c0, c1, "x-gzip")
+                    {
+                        // RFC 9110 §8.4.1.3: treat `x-gzip` as equivalent to `gzip`; emit `gzip`.
+                        weights.gzip = merge_qvalue(weights.gzip, q)
+                    } else if std.bytes.eq_ignore_ascii_case(bytes, c0, c1, "deflate") {
+                        weights.deflate = merge_qvalue(weights.deflate, q)
+                    } else if std.bytes.eq_ignore_ascii_case(bytes, c0, c1, "identity") {
+                        weights.identity = merge_qvalue(weights.identity, q)
+                    } else if c1 - c0 == 1 && bytes[c0] == '*' {
+                        weights.star = merge_qvalue(weights.star, q)
+                    }
+                }
+            }
+        }
+        if comma >= to { break }
+        continue(comma + 1)
+    }
+}
+
+@derive(Copy)
+priv struct CodingChoice {
+    priv coding: Option<ContentCoding>,
+    priv identity_ok: bool,
+}
+
+/// Negotiates the highest-quality enabled coding and whether `identity` remains acceptable across
+/// all `Accept-Encoding` header lines on `req` (RFC 9110 §12.5.3). Breaks ties as `zstd` > `gzip`
+/// > `deflate`, and prefers `identity` when explicitly given a strictly higher quality value.
+priv fn policy_negotiate_coding(req: Request, encodings: ContentEncodings) -> CodingChoice {
+    let default_choice = CodingChoice { coding: .None, identity_ok: true }
+    if (req.head.header_mask & http.HDR_ACCEPT_ENCODING) == 0 { return default_choice }
+    let rx: [u8] = req.rx.view_of()
+    let start = req.head.headers.off.to_u64()
+    let .Some(end) = header_lines_end(rx.len(), req.head.headers) else { return default_choice }
+    let weights = AcceptWeights {}
+    let saw_header = false
+    loop (pos: u64 = start) {
+        if pos >= end { break }
+        let eol = http.line_end_of(rx, pos, end)
+        if eol == end { break }
+        let colon = http.token_end(rx, pos, eol)
+        if colon > pos && colon < eol && rx[colon] == ':'
+            && std.bytes.eq_ignore_ascii_case(rx, pos, colon, "accept-encoding")
+        {
+            saw_header = true
+            parse_accept_encoding_line(rx, colon + 1, eol, mut weights)
+        }
+        continue(eol + 2)
+    }
+    if !saw_header { return default_choice }
+    let identity_ok = match weights.identity {
+        .Some(q) => q > 0,
+        .None => (weights.star ?? 1) > 0,
+    }
+    let fallback: u16 = weights.star ?? 0
+    let best: Option<ContentCoding> = .None
+    let best_q: u16 = 0
+    if decompress_encoding_enabled(encodings, .Zstd) {
+        let q = weights.zstd ?? fallback
+        if q > best_q { best_q = q; best = .Some(.Zstd) }
+    }
+    if decompress_encoding_enabled(encodings, .Gzip) {
+        let q = weights.gzip ?? fallback
+        if q > best_q { best_q = q; best = .Some(.Gzip) }
+    }
+    if decompress_encoding_enabled(encodings, .Deflate) {
+        let q = weights.deflate ?? fallback
+        if q > best_q { best_q = q; best = .Some(.Deflate) }
+    }
+    if best_q == 0 { return CodingChoice { coding: .None, identity_ok } }
+    if weights.identity is .Some(id_q) && id_q > best_q {
+        return CodingChoice { coding: .None, identity_ok }
+    }
+    CodingChoice { coding: best, identity_ok }
+}
+
+/// Whether any wire-valid `Cache-Control` line in `headers` contains the `no-transform` directive
+/// outside quoted-strings (RFC 9111 §5.2.2.6), ignoring lines [[write_header_lines]] drops.
+priv fn cache_control_has_no_transform(headers: str) -> bool {
+    let hb: [u8] = headers
+    let n = hb.len()
+    loop (pos: u64 = 0) {
+        if pos >= n { break false }
+        let eol = http.line_end_of(hb, pos, n)
+        if eol == n { break false }
+        let colon = http.token_end(hb, pos, eol)
+        if colon > pos && colon < eol && hb[colon] == ':'
+            && std.bytes.eq_ignore_ascii_case(hb, pos, colon, "cache-control")
+            && scan_field_value_inner(hb, colon + 1, eol) == eol
+        {
+            let seg = colon + 1
+            let in_quote = false
+            let escaped = false
+            let i = seg
+            while i <= eol {
+                let at_end = i == eol
+                let b: u8 = if at_end { ',' } else { hb[i] }
+                if in_quote {
+                    if escaped { escaped = false }
+                    else if b == '\\' { escaped = true }
+                    else if b == '"' { in_quote = false }
+                } else if b == '"' {
+                    in_quote = true
+                } else if b == ',' {
+                    let d0: u64 = 0
+                    let d1: u64 = 0
+                    trim_ows(hb, seg, i, mut d0, mut d1)
+                    if std.bytes.eq_ignore_ascii_case(hb, d0, d1, "no-transform") {
+                        return true
+                    }
+                    seg = i + 1
+                }
+                i += 1
+            }
+        }
+        continue(eol + 2)
+    }
+}
+
+priv const COMPRESSIBLE_APP_TYPES: [str; 11] = [
+    "application/json",
+    "application/xml",
+    "application/javascript",
+    "application/ecmascript",
+    "application/wasm",
+    "application/x-www-form-urlencoded",
+    "application/graphql",
+    "application/toml",
+    "application/yaml",
+    "application/sql",
+    "application/rtf",
+]
+
+/// Whether `content_type` represents a media type worth compressing. An empty `content_type` is
+/// treated as `text/plain` to match [[write_response]]'s default.
+priv fn is_compressible_media_type(content_type: str) -> bool {
+    let n = content_type.len()
+    if n == 0
+        || content_type == "text/plain"
+        || content_type == "application/json"
+        || content_type == "text/plain; charset=utf-8"
+    {
+        return true
+    }
+    if content_type == "application/octet-stream" { return false }
+    let cb: [u8] = content_type
+    if http.field_value_end(cb, 0, n) != n { return false }
+    let semi = std.bytes.find_byte(cb, 0, n, ';')
+    let m0: u64 = 0
+    let m1: u64 = 0
+    trim_ows(cb, 0, semi, mut m0, mut m1)
+    let len = m1 - m0
+    if len == 0 { return false }
+    if len > 5 && std.bytes.eq_ignore_ascii_case(cb, m0, m0 + 5, "text/") {
+        return !std.bytes.eq_ignore_ascii_case(cb, m0, m1, "text/event-stream")
+    }
+    if std.bytes.eq_ignore_ascii_case(cb, m0, m1, "image/svg+xml")
+        || std.bytes.eq_ignore_ascii_case(cb, m0, m1, "font/ttf")
+        || std.bytes.eq_ignore_ascii_case(cb, m0, m1, "font/otf")
+    {
+        return true
+    }
+    if len <= 12 || !std.bytes.eq_ignore_ascii_case(cb, m0, m0 + 12, "application/") {
+        return false
+    }
+    if len > 17 && std.bytes.eq_ignore_ascii_case(cb, m1 - 5, m1, "+json") { return true }
+    if len > 16 && std.bytes.eq_ignore_ascii_case(cb, m1 - 4, m1, "+xml") { return true }
+    for i in 0..COMPRESSIBLE_APP_TYPES.len() {
+        if std.bytes.eq_ignore_ascii_case(cb, m0, m1, COMPRESSIBLE_APP_TYPES[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Weakens every strong RFC 9110 `ETag` line (`"x"` -> `W/"x"`) per RFC 9110 §8.8.3.3, keeping
+/// already-weak `W/"..."` tags and reusing `http.is_strong_etag`.
+priv fn weaken_etag_header_lines(move lines: str) -> str {
+    if !header_lines_contain(lines, "etag") { return lines }
+    let len = lines.len()
+    let need = len + 2
+    let out = std.text.with_capacity(if need > 23 && need < 192 { 192 } else { need })
+    loop (at: u64 = 0) {
+        if at >= len { break }
+        let eol = http.line_end_of(lines, at, len)
+        if eol == len {
+            out.push(lines[at..len])
+            break
+        }
+        let colon = http.token_end(lines, at, eol)
+        if colon > at && colon < eol && lines.byte(colon) == ':'
+            && std.bytes.eq_ignore_ascii_case(lines, at, colon, "etag")
+        {
+            let v0: u64 = 0
+            let v1: u64 = 0
+            trim_ows(lines, colon + 1, eol, mut v0, mut v1)
+            if http.is_strong_etag(lines[v0..v1]) {
+                out.push("ETag: W/")
+                out.push(lines[v0..v1])
+                out.push("\r\n")
+            } else {
+                out.push(lines[at..eol + 2])
+            }
+        } else {
+            out.push(lines[at..eol + 2])
+        }
+        continue(eol + 2)
+    }
+    out
+}
+
+priv fn weaken_response_etag(mut res: Response) {
+    if !header_lines_contain(res.headers, "etag") { return }
+    let prev = std.mem.replace(mut res.headers, "")
+    res.headers = weaken_etag_header_lines(move prev)
+}
+
+/// Strips digests and stray `Content-Length` invalidated by a (potentially) encoded body and
+/// weakens strong `ETag`s so `200`, `HEAD`, and `304` always emit the same validator.
+priv fn scrub_encoded_headers(mut res: Response) {
+    let prev = std.mem.replace(mut res.headers, "")
+    res.headers = weaken_etag_header_lines(strip_stale_repr_headers(move prev))
+}
+
+@inline
+priv fn content_coding_line(coding: ContentCoding) -> str {
+    match coding {
+        .Zstd => "Content-Encoding: zstd\r\n",
+        .Gzip => "Content-Encoding: gzip\r\n",
+        .Deflate => "Content-Encoding: deflate\r\n",
+    }
+}
+
+priv fn encode_content_coding(coding: ContentCoding, raw: [u8], level: u8) -> Vec<u8> {
+    match coding {
+        .Zstd => std.compress.zstd.compress(raw),
+        .Gzip => std.compress.gzip.compress_level(raw, level),
+        .Deflate => std.compress.deflate.deflate_zlib_level(raw, level),
+    }
+}
+
+priv fn is_ows_only(s: str) -> bool {
+    let v0: u64 = 0
+    let v1: u64 = 0
+    trim_ows(s, 0, s.len(), mut v0, mut v1)
+    v0 == v1
+}
+
+/// Pre-handler request-method classification for [[policy_compress_response]].
+@derive(Copy, Eq)
+priv enum CompressMethod {
+    Get,
+    Head,
+    Other,
+}
+
+priv fn response_not_acceptable(method: CompressMethod, status: u16, move res: Response) -> Response {
+    // Only turn 2xx (or eligible 304, RFC 9110 §13.2.1) into 406 on safe GET/HEAD reads: on
+    // non-GET/HEAD methods the handler has already executed (e.g. a POST returning 201 + Location),
+    // so keep the unencoded response intact per RFC 9110 §12.5.3 instead of masking a committed
+    // write and causing retries. Also preserve other 3xx/4xx/5xx statuses (such as 401/404/500).
+    if (method is .Get | .Head) && ((status >= 200 && status < 300) || status == 304) {
+        Response.empty(406).with_vary("Accept-Encoding")
+    } else {
+        res
+    }
+}
+
+/// Keeps a zero-byte eligible response's `ETag`, `Vary`, and `406` outcome aligned with a typed
+/// bodyless `304` (which cannot inspect the `200` body length) without encoding empty payloads.
+priv fn align_empty_response(
+    method: CompressMethod,
+    status: u16,
+    choice: CodingChoice,
+    move res: Response,
+) -> Response {
+    let has_etag = res.headers.len() > 0 && header_lines_contain(res.headers, "etag")
+    let typed = !is_ows_only(res.content_type)
+    if !has_etag && !typed { return res }
+    if choice.coding is .None && !choice.identity_ok {
+        return response_not_acceptable(method, status, move res)
+    }
+    if has_etag {
+        response_vary_known(mut res, "Accept-Encoding", "Vary: Accept-Encoding\r\n")
+        if choice.coding is .Some {
+            weaken_response_etag(mut res)
+        }
+    }
+    res
+}
+
+priv fn policy_compress_head_only(
+    method: CompressMethod,
+    choice: CodingChoice,
+    status: u16,
+    known_len: Option<u64>,
+    move res: Response,
+    config: Policy.Compress,
+) -> Response {
+    // `Body.SizedEmpty(0)` is valid under `BodyMode.Full`, so align its ETag before the HEAD guard.
+    if known_len is .Some(0) {
+        return align_empty_response(method, status, choice, move res)
+    }
+    // Leave non-HEAD head-only bodies untouched so serializers still fail closed with 500.
+    if !(method is .Head) { return res }
+    response_vary_known(mut res, "Accept-Encoding", "Vary: Accept-Encoding\r\n")
+    let .Some(coding) = choice.coding else {
+        return if choice.identity_ok { res } else { response_not_acceptable(method, status, move res) }
+    }
+    if choice.identity_ok && known_len is .Some(n) && n < config.min_bytes {
+        weaken_response_etag(mut res)
+        return res
+    }
+    // Without payload bytes, the compressed length is unknown: omit Content-Length (RFC 9110 §8.6),
+    // drop digests, and weaken strong ETags to match GET. Set Content-Encoding only when identity
+    // is rejected (so GET is guaranteed to encode with `coding`).
+    res.body = Body.UnsizedEmpty
+    scrub_encoded_headers(mut res)
+    if !choice.identity_ok {
+        response_push_valid_line(mut res, content_coding_line(coding))
+    }
+    res
+}
+
+/// Applies [[Policy.Compress]] using the pre-handler `method` and negotiated `choice`.
+priv fn policy_compress_response(
+    method: CompressMethod,
+    choice: CodingChoice,
+    move res: Response,
+    config: Policy.Compress,
+) -> Response {
+    let status = valid_status(res.status)
+    let is_304 = status == 304
+    if (!has_representation(status) && !is_304) || status == 206 { return res }
+    let had_headers = res.headers.len() > 0
+    if had_headers
+        && (header_lines_contain(res.headers, "content-encoding")
+            || header_lines_contain(res.headers, "content-range")
+            || cache_control_has_no_transform(res.headers))
+    {
+        return res
+    }
+    if is_304 {
+        // RFC 9110 §15.4.5: require an explicit compressible `Content-Type` on `304` rather than
+        // guessing, so a `304` omitting `Content-Type` for a non-compressible resource (such as
+        // `image/png`) never has its strong `ETag` weakened.
+        if !is_ows_only(res.content_type) && is_compressible_media_type(res.content_type) {
+            response_vary_known(mut res, "Accept-Encoding", "Vary: Accept-Encoding\r\n")
+            if choice.coding is .Some {
+                scrub_encoded_headers(mut res)
+            } else if !choice.identity_ok {
+                return response_not_acceptable(method, status, move res)
+            }
+        }
+        return res
+    }
+    if !is_compressible_media_type(res.content_type) { return res }
+    match res.body {
+        .Empty => {
+            return align_empty_response(method, status, choice, move res)
+        }
+        .SizedEmpty(n) => return policy_compress_head_only(method, choice, status, .Some(n), move res, config),
+        .UnsizedEmpty => return policy_compress_head_only(method, choice, status, .None, move res, config),
+        .Text | .Bytes => {}
+    }
+    let raw_len = res.body.len()
+    if raw_len == 0 {
+        return align_empty_response(method, status, choice, move res)
+    }
+
+    // Eligible responses depend on Accept-Encoding (including below min_bytes when identity;q=0).
+    response_vary_known(mut res, "Accept-Encoding", "Vary: Accept-Encoding\r\n")
+    let .Some(coding) = choice.coding else {
+        return if choice.identity_ok { res } else { response_not_acceptable(method, status, move res) }
+    }
+    // Weaken strong ETags uniformly whenever an enabled coding is negotiated so 200, bodyless
+    // HEAD, and 304 always emit the exact same validator (RFC 9110 §8.8.3.3, §15.4.5).
+    if choice.identity_ok && raw_len < config.min_bytes {
+        if had_headers { weaken_response_etag(mut res) }
+        return res
+    }
+    let encoded = encode_content_coding(coding, res.body.as_bytes(), config.level)
+    if choice.identity_ok && encoded.len() >= raw_len {
+        if had_headers { weaken_response_etag(mut res) }
+        return res
+    }
+
+    res.body = Body.Bytes(move encoded)
+    if had_headers { scrub_encoded_headers(mut res) }
+    response_push_valid_line(mut res, content_coding_line(coding))
+    res
+}
