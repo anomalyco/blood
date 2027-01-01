@@ -3,7 +3,7 @@ import { bindEditor } from './editor.js'
 import { bindVisualViewport } from './viewport.js'
 import { createTouchScroller } from './touch.js'
 import { isWasmSource, openWindow } from './window.js'
-import { load, renderer } from './render.js'
+import { isUrlObject, load, normalizeRendererOpts, renderer } from './render.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
 export const MAX_TIMEOUT_MS = 2_147_483_647
@@ -231,11 +231,6 @@ export function createAnnouncer(politeEl, assertiveEl) {
 }
 
 const encoder = new TextEncoder()
-const urlHrefGetter = typeof URL !== 'undefined' ? (Object.getOwnPropertyDescriptor(URL.prototype, 'href')?.get ?? null) : null
-const isUrlObject = v => {
-  if (!v || typeof v !== 'object' || !urlHrefGetter) return false
-  try { urlHrefGetter.call(v); return true } catch { return false }
-}
 
 const ev = { resize: EV.resize, move: EV.move, down: EV.down, up: EV.up, scroll: EV.scroll, key: EV.key, cancel: EV.blur, access: EV.a11yAction }
 const press = A11Y_ACT.press, focus = A11Y_ACT.focus
@@ -971,6 +966,7 @@ export async function start(opts = {}) {
   if (!isWasmUrl && !isWasmSource(wasmOpt)) {
     throw TypeError('start opts.wasm must be a URL, string, BufferSource, or WebAssembly.Module')
   }
+  const rendererOpts = normalizeRendererOpts(opts)
   const fixedHeight = surface.dataset.height && surface.dataset.height !== 'auto'
     ? posFinite(Number(surface.dataset.height)) : 0
   if (fixedHeight > 0) surface.style.height = `${fixedHeight}px`
@@ -1007,7 +1003,7 @@ export async function start(opts = {}) {
   }
   const [wasmRes, renRes] = await Promise.allSettled([
     isWasmUrl ? Promise.resolve().then(() => load(wasmOpt)).then(r => r.arrayBuffer()) : Promise.resolve(wasmOpt),
-    renderer(back, onDeviceLost, overlayBack),
+    renderer(back, onDeviceLost, overlayBack, rendererOpts),
   ])
   let destroyRenderer = renRes.status === 'fulfilled' ? renRes.value[2] : () => {}
   if (wasmRes.status === 'rejected') { destroyRenderer(); removeCreatedOverlays(); throw wasmRes.reason }
