@@ -360,7 +360,7 @@ static bool test_text_shift_and_multiframe(bool prefer_warp, const char *png_pat
     uint64_t warm_hits_0 = 0uLL, warm_misses_0 = 0uLL;
     uint64_t warm_hits_1 = 0uLL, warm_misses_1 = 0uLL;
     for (uint32_t f = 0u; f < num_frames; f++) {
-        float phase = (float)(f % 60u) / 60.0f;
+        float phase = (float)f / (float)num_frames;
         QuadInst quads[2] = {
             make_quad(0.0f, 0.0f, (float)W_PT, (float)H_PT, 18u, 18u, 22u, 0.0f),
             make_quad(24.0f, 100.0f, 320.0f, 60.0f, 36u, 36u, 44u, 8.0f),
@@ -3003,9 +3003,11 @@ int main(int argc, char **argv) {
     (void)setvbuf(stdout, NULL, _IONBF, 0u);
 
     (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool skip_hw_render = false;
     if (run_warp && run_hw && !has_hw_adapter()) {
         run_hw = false;
-        printf("smoke_win[hw]: skipped (no hardware adapter)\n");
+        skip_hw_render = true;
+        printf("smoke_win[hw]: skipped duplicate render pass (default adapter resolved to WARP)\n");
     }
     bool all_ok = true;
     if (run_warp) {
@@ -3035,6 +3037,10 @@ int main(int argc, char **argv) {
         all_ok = test_live_readback_dcomp_alpha_and_png(false) && all_ok;
         all_ok = test_fractional_dpi_snap_and_mica_sidebar(false) && all_ok;
         all_ok = test_cleartype_render(false) && all_ok;
+    } else if (skip_hw_render) {
+        // Default selection (prefer_warp = false) still uses shared generation slot 0 even when
+        // it falls back to WARP (forced WARP uses slot 1), so keep two-window migration covered.
+        all_ok = test_two_window_shared_recovery(false) && all_ok;
     }
     all_ok = test_text_opsz_offsets_and_growth() && all_ok;
     all_ok = test_cleartype_atlas_and_union_bounds() && all_ok;
