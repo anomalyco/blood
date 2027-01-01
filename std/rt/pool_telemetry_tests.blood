@@ -1,0 +1,170 @@
+/// Tests for `std.sys.with_pool_telemetry` feeding custom `HostTelemetry` layers into `Tasks.Live`.
+namespace std.rt
+
+priv layer OneCpuTelemetry: std.sys.HostTelemetry {
+    fn sample() -> std.sys.TelemetrySnapshot {
+        std.sys.TelemetrySnapshot {
+            now_ns: 1_000_000,
+            logical_cpus: 8,
+            perf_cpus: 8,
+            quota_us: 100_000,
+            period_us: 100_000,
+            pids_max: 64,
+        }
+    }
+}
+
+priv layer TwoCpuTelemetry: std.sys.HostTelemetry {
+    fn sample() -> std.sys.TelemetrySnapshot {
+        std.sys.TelemetrySnapshot {
+            now_ns: 2_000_000,
+            logical_cpus: 8,
+            perf_cpus: 8,
+            quota_us: 200_000,
+            period_us: 100_000,
+            jobserver_ceiling: 2,
+        }
+    }
+}
+
+priv layer CountingTelemetry(hits: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.HostTelemetry {
+    fn sample() -> std.sys.TelemetrySnapshot {
+        let n = std.sync.Shared.with_mutex<u64, u64>(hits, { mut c =>
+            c += 1
+            c
+        })
+        std.sys.TelemetrySnapshot {
+            now_ns: n * 1_000_000,
+            logical_cpus: 4,
+            quota_us: 100_000,
+            period_us: 100_000,
+        }
+    }
+}
+
+/// Fails if `pool_probe_host_limits_on` ever falls through to `CgroupRead` while a custom
+/// `HostTelemetry` layer is installed.
+priv layer NoCgroupRead: CgroupRead {
+    fn read_to_slot(_path: [u8], _path_ptr: u64, _out_a: u64) {
+        assert false
+    }
+}
+
+@derive(Copy, std.Eq)
+priv struct TelemBoom {}
+
+test "with_pool_telemetry installs, nests, unlinks on return and failure, and feeds startup limits" {
+    if std.os.target() is .Wasm || std.perf.steps() != 0 { return }
+    let box_a = rt_alloc(std.mem.size_of<std.sys.TelemetrySnapshot>())
+    assert box_a != 0
+    defer rt_free(box_a)
+
+    let page = pool_telemetry_page()
+    assert page != 0
+    assert !pool_try_sample_custom_telemetry(page, box_a).0
+
+    provide { OneCpuTelemetry } {
+        let res = std.sys.with_pool_telemetry() {
+            let (used1, trap1) = pool_try_sample_custom_telemetry(page, box_a)
+            assert used1 && trap1 == 0
+            let s1 = std.rt.cell_load_at<std.sys.TelemetrySnapshot>(box_a)
+            assert s1.quota_us == 100_000 && s1.pids_max == 64
+
+            // Startup limit probe reads the active HostTelemetry layer instead of CgroupRead.Live.
+            let (pids, qcpus) = pool_limits_from_snapshot(s1, 0)
+            assert pids == 64 && qcpus == 1
+            let (_, q_with_lim) = pool_limits_from_snapshot(s1, 4)
+            assert q_with_lim == 0
+
+            // Nested scope overrides and restores on forwarded failure.
+            let failed = try {
+                provide { TwoCpuTelemetry } {
+                    let _: u64 = std.sys.with_pool_telemetry() {
+                        let (used2, trap2) = pool_try_sample_custom_telemetry(page, box_a)
+                        assert used2 && trap2 == 0
+                        let s2 = std.rt.cell_load_at<std.sys.TelemetrySnapshot>(box_a)
+                        assert s2.quota_us == 200_000 && s2.jobserver_ceiling == 2
+                        fail TelemBoom {}
+                    }
+                    false
+                }
+            } catch {
+                TelemBoom {} => true,
+            }
+            assert failed
+
+            // Outer scope is active again.
+            let (used3, trap3) = pool_try_sample_custom_telemetry(page, box_a)
+            assert used3 && trap3 == 0
+            let s3 = std.rt.cell_load_at<std.sys.TelemetrySnapshot>(box_a)
+            assert s3.quota_us == 100_000
+            42u64
+        }
+        assert res == 42
+    }
+    assert !pool_try_sample_custom_telemetry(page, box_a).0
+
+    // Out-of-order unlink of two nodes never leaves a dangling head.
+    let n1 = pool_telem_node_new()
+    let n2 = pool_telem_node_new()
+    let a1 = pool_telem_node_addr(n1)
+    let a2 = pool_telem_node_addr(n2)
+    let dummy = rt_job_parts_fn({ => () })
+    assert pool_telemetry_install(page, a1, dummy.0, 0)
+    assert pool_telemetry_install(page, a2, dummy.0, 0)
+    pool_telemetry_uninstall(page, a1)
+    assert std.rt.atomic_load_at<u64>(page + POOL_TELEM_HEAD_OFF, .Acquire) == a2
+    pool_telemetry_uninstall(page, a2)
+    assert std.rt.atomic_load_at<u64>(page + POOL_TELEM_HEAD_OFF, .Acquire) == 0
+    let _ = std.u64.black_box(a1)
+    let _ = std.u64.black_box(a2)
+}
+
+test "with_pool_telemetry invokes a stateful shareable layer from a separate thread and feeds pool_start" {
+    if std.os.target() is .Wasm || std.perf.steps() != 0 { return }
+    let hits = std.sync.Shared.new_mutex<u64>(0)
+    provide { CountingTelemetry(hits) } {
+        std.sys.with_pool_telemetry() {
+            let page = pool_telemetry_page()
+            let (_, qcpus, _, _) = provide { NoCgroupRead } { pool_probe_host_limits_on(page) }
+            if std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire) == 0 {
+                assert qcpus == 1
+            }
+            // Sample from a genuinely distinct Tasks.Live worker OS thread (channel barrier stops
+            // slot 0 from helping the fork inline).
+            let main_tid = pool_tid()
+            let (can_spawn, on_worker, sampled_ns) = provide { std.tasks.Tasks.Live } {
+                let cap = std.tasks.Tasks.carrier_limit()
+                let done = std.sync.Channel.new<u64>(1)
+                let res = scope {
+                    let t = fork {
+                        let b = rt_alloc(std.mem.size_of<std.sys.TelemetrySnapshot>())
+                        let ns = if b == 0 {
+                            0u64
+                        } else {
+                            let (used, trap) = pool_try_sample_custom_telemetry(page, b)
+                            let v = if used && trap == 0 {
+                                std.rt.cell_load_at<std.sys.TelemetrySnapshot>(b).now_ns
+                            } else {
+                                0u64
+                            }
+                            rt_free(b)
+                            v
+                        }
+                        let _ = done.try_send(1)
+                        (pool_tid() != main_tid, ns)
+                    }
+                    if cap >= 2 { let _ = done.recv() ?? 0 }
+                    t.join_ok()
+                }
+                std.sync.Channel.release(move done)
+                (cap >= 2, res.0, res.1)
+            }
+            if can_spawn { assert on_worker }
+            assert sampled_ns >= 1_000_000
+        }
+    }
+    let total = std.sync.Shared.with_mutex<u64, u64>(hits, { mut c => c })
+    std.sync.Shared.release_mutex(move hits)
+    assert total >= 2
+}
