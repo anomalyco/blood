@@ -12,7 +12,7 @@ Reusable browser host adapter for `ui.App` (`namespace ui.web`; `caps: []`, depe
 - `js/render.js`, `js/editor.js`, `js/viewport.js`, `js/touch.js`, `js/trap.js` - quad/label renderer, UTF-16/UTF-8 DOM editor bridge, `visualViewport` soft-keyboard reveal helper, touch scroll/fling state machine, and wasm32 trap decoder
 - `js/window_render_test.js`, `js/mobile_viewport_test.js`, `js/touch_scroll_test.js` - standalone JS regression suites (`bun` or `node`, also imported by `tools/ui-preview/replay.js`)
 
-Set `captureScroll: true` (or `data-capture-scroll="true"` on `#surface`) so `start()` applies `touch-action: pinch-zoom` for 1-finger vertical and horizontal touch scrolling while keeping 2-finger pinch-zoom; embedded surfaces default to `touch-action: pan-y pinch-zoom` so vertical host-page scrolling stays intact (and can also set `touch-action: pinch-zoom` via CSS when hosting a vertical `v.scroll`).
+Set `captureScroll: true` (or `data-capture-scroll="true"` on `#surface`) so `start()` applies `touch-action: pinch-zoom` for 1-finger vertical `v.scroll` scrolling and horizontal/vertical `EV_SCROLL` delivery to `View.on_input` wheel handlers while keeping 2-finger pinch-zoom; embedded surfaces default to `touch-action: pan-y pinch-zoom` so vertical host-page scrolling stays intact (and can also set `touch-action: pinch-zoom` via CSS when hosting a vertical `v.scroll`).
 
 ## Check & test
 

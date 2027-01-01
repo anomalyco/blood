@@ -1,4 +1,4 @@
-import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
+import { EV, WHEEL_PHASE, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
 import { bindEditor } from './editor.js'
 import { bindVisualViewport } from './viewport.js'
 import { createTouchScroller } from './touch.js'
@@ -1232,10 +1232,10 @@ export async function start(opts = {}) {
     return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null
   }
 
-  function point(type, e) {
+  function point(type, e, now) {
     const pt = readPoint(e)
     if (!pt) return false
-    send(type, 0, pt[0], pt[1])
+    send(type, 0, pt[0], pt[1], now)
     return true
   }
 
@@ -1301,13 +1301,13 @@ export async function start(opts = {}) {
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
     const touch = createTouchScroller({
       isActive: () => !tornDown && !ui.dead,
-      isDragging: () => !!lastFrame?.dragging,
+      isCaptured: () => !!lastFrame?.pointerCapture,
       isReducedMotion: () => typeof matchMedia === 'function' && !!matchMedia('(prefers-reduced-motion: reduce)').matches,
       isEditable: isEditableTarget,
       onMove: (x, y) => { send(ev.move, 0, x, y) },
       onUp: (x, y) => { send(ev.up, 0, x, y) },
       onCancel: () => { send(ev.cancel) },
-      onScroll: (sx, sy) => !!send(ev.scroll, 0, sx, sy),
+      onScroll: (mods, sx, sy, now) => !!send(ev.scroll, mods, sx, sy, now),
       onLeave: () => { send(ev.move, 0, -16, -16) },
     })
     cleanups.push(() => touch.reset())
@@ -1337,14 +1337,20 @@ export async function start(opts = {}) {
       sync?.noteTab(false)
       access.classList.add('pointer-focus')
       accessOverlay.classList.add('pointer-focus')
-      touch.stopFling()
+      // Share one timestamp between momentum CANCELLED and EV_DOWN so Scene's
+      // stop-tap latch (is_fling_cancel_down) matches time_ns exactly.
+      const now = performance.now()
+      const isPrimaryLeft = pointer === null && e.button === 0 && e.isPrimary
+      const stopPhase = isPrimaryLeft ? WHEEL_PHASE.cancelled : WHEEL_PHASE.ended
+      touch.stopFling(stopPhase, now)
+      if (tornDown || ui.dead) return
       if (e.pointerType === 'touch' && (!e.isPrimary || (pointer !== null && e.pointerId !== pointer))) {
         if (touch.isTracking()) { releasePointer(); touch.cancel() }
         return
       }
-      if (pointer !== null || e.button !== 0 || !e.isPrimary) return
+      if (!isPrimaryLeft) return
       if (isInputElement(e.target)) {
-        if (point(ev.down, e)) send(ev.cancel)
+        if (point(ev.down, e, now)) send(ev.cancel)
         return
       }
       if (e.pointerType === 'touch' && isEditableTarget(e.target)) return
@@ -1369,9 +1375,9 @@ export async function start(opts = {}) {
           window.removeEventListener('pointercancel', onPointerCancel, capture)
         }
       }
-      const frame = send(ev.down, 0, pt[0], pt[1])
+      const frame = send(ev.down, 0, pt[0], pt[1], now)
       if (frame && !tornDown && !ui.dead && pointer === e.pointerId) {
-        touch.begin(e, pt, !!frame.dragging)
+        touch.begin(e, pt, !!frame.pointerCapture)
       }
       if (frame && !tornDown && !access.contains(e.target) && !accessOverlay.contains(e.target)
           && (!frame.focus || (!access.contains(document.activeElement) && !accessOverlay.contains(document.activeElement)))
@@ -1385,17 +1391,28 @@ export async function start(opts = {}) {
         return
       }
       if (isInputElement(e.target)) return
-      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) point(ev.move, e)
+      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) {
+        // Phased momentum still hit-tests Scene's pointer_x/pointer_y; end any
+        // active touch fling before a mouse/pen move overwrites that anchor.
+        touch.stopFling(WHEEL_PHASE.ended)
+        if (tornDown || ui.dead) return
+        point(ev.move, e)
+      }
     })
     listen(surface, 'pointerup', onPointerUp)
     // Touch hover clearing is owned by touch.js so synthetic post-up pointerleave
     // cannot overwrite Scene's pointer_x/pointer_y to (-1, -1) during a fling.
-    listen(surface, 'pointerleave', e => { if (pointer === null && e?.pointerType !== 'touch') send(ev.move, 0, -16, -16) })
+    listen(surface, 'pointerleave', e => {
+      if (pointer !== null || e?.pointerType === 'touch') return
+      touch.stopFling(WHEEL_PHASE.ended)
+      if (!tornDown && !ui.dead) send(ev.move, 0, -16, -16)
+    })
     listen(surface, 'lostpointercapture', onPointerCancel)
     listen(surface, 'pointercancel', onPointerCancel)
     listen(surface, 'wheel', e => {
       if (tornDown || ui.dead) return
-      touch.stopFling()
+      touch.stopFling(WHEEL_PHASE.ended)
+      if (tornDown || ui.dead) return
       if (e.defaultPrevented || e.ctrlKey || e.metaKey) return
       if (!Number.isFinite(e.deltaX) || !Number.isFinite(e.deltaY)) return
       const mult = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? (height || 600) : 1
@@ -1472,7 +1489,7 @@ export async function start(opts = {}) {
     })
     listen(window, 'blur', () => {
       sync?.noteTab(false)
-      touch.reset()
+      touch.blur()
       releasePointer()
       send(ev.cancel)
       blurredSinceInput = true

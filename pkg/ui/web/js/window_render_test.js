@@ -3,7 +3,8 @@
 // (also imported by `tools/ui-preview/replay.js`).
 import assert from 'node:assert/strict'
 import {
-  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_DRAGGING, SURFACE_VISIBLE, SURFACE_OVERLAY,
+  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, FLAG_POINTER_CAPTURE, SURFACE_VISIBLE, SURFACE_OVERLAY,
+  WHEEL_PHASE, WHEEL_PHASE_SHIFT, WHEEL_MOMENTUM_SHIFT, WHEEL_PRECISE,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
   QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
   RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
@@ -4946,8 +4947,10 @@ await withGpuTextureUsage(async () => {
   }
 
   // Touch-scroll integration: touch-action reflects resolved captureScroll and restores on stop(),
-  // swipe emits EV.blur + EV.scroll (no EV.up), and FLAG_DRAGGING keeps EV.move.
+  // swipe emits phased EV.scroll, FLAG_POINTER_CAPTURE keeps EV.move, and stop-tap shares nowNs.
   {
+    const sm = (p, m = WHEEL_PHASE.none) =>
+      WHEEL_PRECISE | (p << WHEEL_PHASE_SHIFT) | (m << WHEEL_MOMENTUM_SHIFT)
     let seen = null
     await runHost({
       startOpts: { captureScroll: true },
@@ -4962,18 +4965,54 @@ await withGpuTextureUsage(async () => {
       emitEvent(surface, 'pointermove', tp({ clientY: 50, timeStamp: 26 }))
       emitEvent(surface, 'pointerup', tp({ clientY: 50, timeStamp: 30 }))
       emitEvent(surface, 'pointerleave', tp({ timeStamp: 31 }))
-      assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.a, s.b]), [
-        [EV.down, 50 * 16, 60 * 16],
-        [EV.blur, 0, 0],
-        [EV.scroll, 0, -30 * 16],
-        [EV.move, -16, -16],
+      assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods, s.a, s.b]), [
+        [EV.down, 0, 50 * 16, 60 * 16],
+        [EV.blur, 0, 0, 0],
+        [EV.scroll, sm(WHEEL_PHASE.began), 0, -30 * 16],
+        [EV.scroll, sm(WHEEL_PHASE.ended), 0, 0],
+        [EV.move, 0, -16, -16],
       ])
-      // FLAG_DRAGGING prevents scroll hijack.
-      fake.headerState.flags = FLAG_RING | FLAG_DRAGGING
+      // Active fling: synthetic touch pointerleave does not send (-16, -16), and interrupting
+      // pointerdown emits momentum CANCELLED immediately before EV.down with identical nowNs.
+      const prevMm = globalThis.matchMedia, prevRaf = globalThis.requestAnimationFrame, prevCaf = globalThis.cancelAnimationFrame
+      const rafs = new Map()
+      let rid = 1
+      globalThis.matchMedia = () => ({ matches: false })
+      globalThis.requestAnimationFrame = cb => { const id = rid++; rafs.set(id, cb); return id }
+      globalThis.cancelAnimationFrame = id => { rafs.delete(id) }
+      try {
+        fake.calls.steps.length = 0
+        emitEvent(surface, 'pointerdown', tp({ pointerId: 3, timeStamp: 100 }))
+        emitEvent(surface, 'pointermove', tp({ pointerId: 3, clientY: 40, timeStamp: 116 }))
+        emitEvent(surface, 'pointerup', tp({ pointerId: 3, clientY: 40, timeStamp: 120 }))
+        emitEvent(surface, 'pointerleave', tp({ pointerId: 3, timeStamp: 121 }))
+        assert.ok(!fake.calls.steps.some(s => s.kind === EV.move && s.a === -16 && s.b === -16))
+        const batch = [...rafs.entries()]; rafs.clear()
+        for (const [, cb] of batch) cb(2000)
+        assert.ok(fake.calls.steps.some(s => s.kind === EV.scroll && s.mods === sm(WHEEL_PHASE.none, WHEEL_PHASE.began)))
+        fake.calls.steps.length = 0
+        emitEvent(surface, 'pointerdown', tp({ pointerId: 4, timeStamp: 150 }))
+        assert.equal(fake.calls.steps.length, 2)
+        assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.mods, s.a, s.b]), [
+          [EV.scroll, sm(WHEEL_PHASE.none, WHEEL_PHASE.cancelled), 0, 0],
+          [EV.down, 0, 50 * 16, 60 * 16],
+        ])
+        assert.equal(fake.calls.steps[0].nowNs, fake.calls.steps[1].nowNs)
+        emitEvent(surface, 'pointerup', tp({ pointerId: 4, timeStamp: 160 }))
+        // Flush any pending paint rAF before restoring globals so teardown stays clean.
+        const rest = [...rafs.entries()]; rafs.clear()
+        for (const [, cb] of rest) cb(2016)
+      } finally {
+        globalThis.matchMedia = prevMm
+        if (prevRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = prevRaf
+        if (prevCaf === undefined) delete globalThis.cancelAnimationFrame; else globalThis.cancelAnimationFrame = prevCaf
+      }
+      // FLAG_POINTER_CAPTURE prevents scroll hijack.
+      fake.headerState.flags = FLAG_RING | FLAG_POINTER_CAPTURE
       fake.calls.steps.length = 0
-      emitEvent(surface, 'pointerdown', tp({ pointerId: 2, timeStamp: 40 }))
-      emitEvent(surface, 'pointermove', tp({ pointerId: 2, clientY: 40, timeStamp: 50 }))
-      emitEvent(surface, 'pointerup', tp({ pointerId: 2, clientY: 40, timeStamp: 60 }))
+      emitEvent(surface, 'pointerdown', tp({ pointerId: 2, timeStamp: 200 }))
+      emitEvent(surface, 'pointermove', tp({ pointerId: 2, clientY: 40, timeStamp: 210 }))
+      emitEvent(surface, 'pointerup', tp({ pointerId: 2, clientY: 40, timeStamp: 220 }))
       assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.a, s.b]), [
         [EV.down, 50 * 16, 60 * 16],
         [EV.move, 50 * 16, 20 * 16],
@@ -10392,7 +10431,7 @@ await withGpuTextureUsage(async () => {
     const f1 = win.step(1)
     assert.equal(totalReads(), 6)
     assert.equal(f1.unchanged, true)
-    assert.equal(f1.dragging, false)
+    assert.equal(f1.pointerCapture, false)
     assert.equal(f1.quads[0], 0x11)
     assert.equal(f1.runs[0].text, 'hello')
     assert.equal(f1.controls[0].name, 'ok')
@@ -10401,7 +10440,7 @@ await withGpuTextureUsage(async () => {
 
     // Matching FLAG_UNCHANGED skips all pulls and reuses views/decoded arrays while updating scalars.
     quadByte = 0x22
-    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_RING | FLAG_MODAL | FLAG_ANIMATING | FLAG_DRAGGING
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_RING | FLAG_MODAL | FLAG_ANIMATING | FLAG_POINTER_CAPTURE
     fake.headerState.focusRev = 4n
     extra.anchor = 3; extra.caret = 5; extra.glass = 2; extra.glyph = 3
     const f2 = win.step(2)
@@ -10416,7 +10455,7 @@ await withGpuTextureUsage(async () => {
     assert.deepEqual(f2.selection, [3, 5])
     assert.equal(f2.ring, true)
     assert.equal(f2.modal, true)
-    assert.equal(f2.dragging, true)
+    assert.equal(f2.pointerCapture, true)
     assert.equal(f2.wakeup.kind, 'now')
     assert.equal(f2.glassLayers, 2)
     assert.equal(f2.glyphLayers, 3)
@@ -10437,12 +10476,12 @@ await withGpuTextureUsage(async () => {
     assert.equal(f3.controls, f1.controls)
 
     // memory.grow inside step_surface also refreshes borrowed views with zero pulls;
-    // clearing FLAG_DRAGGING on FLAG_UNCHANGED updates dragging without re-pulling.
-    fake.headerState.flags &= ~FLAG_DRAGGING
+    // clearing FLAG_POINTER_CAPTURE on FLAG_UNCHANGED updates pointerCapture without re-pulling.
+    fake.headerState.flags &= ~FLAG_POINTER_CAPTURE
     growInStep = true
     const f4 = win.step(4)
     assert.equal(totalReads(), 6)
-    assert.equal(f4.dragging, false)
+    assert.equal(f4.pointerCapture, false)
     assert.notEqual(f4.quads, f3.quads)
     assert.equal(f4.quads.buffer, fake.memory.buffer)
     assert.equal(f4.quads[0], 0x11)
@@ -10515,11 +10554,11 @@ await withGpuTextureUsage(async () => {
     assert.equal(totalReads(), before19 + 6)
 
     // FLAG_QUIT suppresses FLAG_UNCHANGED and does not populate the cache.
-    fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_DRAGGING
+    fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_POINTER_CAPTURE
     const fq = win.step(20)
     assert.equal(fq.quit, true)
     assert.equal(fq.unchanged, false)
-    assert.equal(fq.dragging, false)
+    assert.equal(fq.pointerCapture, false)
     assert.equal(totalReads(), before19 + 12)
     fake.headerState.flags = FLAG_UNCHANGED
     win.step(21)

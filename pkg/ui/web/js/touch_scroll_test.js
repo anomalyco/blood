@@ -1,36 +1,44 @@
 // Direct unit tests for `touch.js` (no DOM/Wasm mock harness).
 // `start()`/`stop()` and `openWindow` integration run in `window_render_test.js`.
 import assert from 'node:assert/strict'
+import { WHEEL_PHASE, WHEEL_PHASE_SHIFT, WHEEL_MOMENTUM_SHIFT, WHEEL_PRECISE } from './abi.js'
 import { createTouchScroller } from './touch.js'
 
 const pt = (x, y) => [Math.round(x * 16), Math.round(y * 16)]
 const te = (over = {}) => ({ pointerType: 'touch', pointerId: 1, isPrimary: true, target: null, ...over })
+const sm = (p, m = WHEEL_PHASE.none) =>
+  WHEEL_PRECISE | (p << WHEEL_PHASE_SHIFT) | (m << WHEEL_MOMENTUM_SHIFT)
+const D_BEGAN = sm(WHEEL_PHASE.began)
+const D_CHANGED = sm(WHEEL_PHASE.changed)
+const D_ENDED = sm(WHEEL_PHASE.ended)
+const D_CANCELLED = sm(WHEEL_PHASE.cancelled)
+const M_BEGAN = sm(WHEEL_PHASE.none, WHEEL_PHASE.began)
+const M_CHANGED = sm(WHEEL_PHASE.none, WHEEL_PHASE.changed)
+const M_ENDED = sm(WHEEL_PHASE.none, WHEEL_PHASE.ended)
+const M_CANCELLED = sm(WHEEL_PHASE.none, WHEEL_PHASE.cancelled)
 
 function withScroller(opts = {}, fn) {
   const prevRaf = globalThis.requestAnimationFrame
   const prevCaf = globalThis.cancelAnimationFrame
   const prevNow = performance.now
   const rafs = new Map()
-  let nextId = 1
-  let clock = 1000
-  let active = true
-  let dragging = !!opts.dragging
-  let reduced = !!opts.reduced
+  let nextId = 1, clock = 1000, active = true
+  let captured = !!opts.captured, reduced = !!opts.reduced
   const events = []
   globalThis.requestAnimationFrame = cb => { const id = nextId++; rafs.set(id, cb); return id }
   globalThis.cancelAnimationFrame = id => { rafs.delete(id) }
   performance.now = () => clock
   const scroller = createTouchScroller({
     isActive: () => active,
-    isDragging: () => dragging,
+    isCaptured: () => captured,
     isReducedMotion: () => reduced,
     isEditable: t => !!t?.editable,
     onMove: (x, y) => events.push(['move', x, y]),
     onUp: (x, y) => { events.push(['up', x, y]); opts.afterUp?.(api) },
     onCancel: () => { events.push(['cancel']); opts.afterCancel?.(api) },
-    onScroll: (sx, sy) => {
-      events.push(['scroll', sx, sy])
-      return opts.onScroll ? opts.onScroll(sx, sy, api) : true
+    onScroll: (mods, sx, sy, now) => {
+      events.push(now === undefined ? ['scroll', mods, sx, sy] : ['scroll', mods, sx, sy, now])
+      return opts.onScroll ? opts.onScroll(mods, sx, sy, api) : true
     },
     onLeave: () => events.push(['leave']),
   })
@@ -47,7 +55,7 @@ function withScroller(opts = {}, fn) {
     scroller, events, rafs, stepRaf,
     setClock: v => { clock = v },
     setActive: v => { active = v },
-    setDragging: v => { dragging = v },
+    setCaptured: v => { captured = v },
     setReduced: v => { reduced = v },
   }
   try {
@@ -69,30 +77,30 @@ withScroller({}, ({ scroller, events, rafs }) => {
   assert.equal(rafs.size, 0)
 })
 
-// 2. Swipe past slop: cancels press once, exact content-motion 1/16pt sign (up -> negative sy),
-//    passes both dx and dy, no up/click on release, clears hover when no fling.
+// 2. Swipe past slop: cancels press once, exact direct BEGAN/CHANGED/ENDED phases and
+//    content-motion 1/16pt sign (up -> negative sy), both dx and dy, no up on release.
 withScroller({ reduced: true }, ({ scroller, events, rafs }) => {
   assert.equal(scroller.begin(te({ timeStamp: 100 }), pt(50, 100)), true)
-  assert.equal(scroller.move(te({ timeStamp: 116 }), pt(60, 80)), true) // +10 right, -20 up
-  assert.equal(scroller.move(te({ timeStamp: 132 }), pt(60, 70)), true) // 0, -10 up
+  assert.equal(scroller.move(te({ timeStamp: 116 }), pt(60, 80)), true)
+  assert.equal(scroller.move(te({ timeStamp: 132 }), pt(60, 70)), true)
   assert.equal(scroller.end(te({ timeStamp: 140 }), pt(60, 70)), true)
   assert.deepEqual(events, [
     ['cancel'],
-    ['scroll', 10 * 16, -20 * 16],
-    ['scroll', 0, -10 * 16],
+    ['scroll', D_BEGAN, 10 * 16, -20 * 16],
+    ['scroll', D_CHANGED, 0, -10 * 16],
+    ['scroll', D_ENDED, 0, 0],
     ['leave'],
   ])
   assert.equal(rafs.size, 0)
 })
 
-// 3. dragging=true never hijacked into scroll (both set on down and set before move).
+// 3. captured=true never hijacked into scroll (both set on down and set before move).
 for (const onDown of [true, false]) {
-  withScroller({ dragging: onDown }, ({ scroller, events, setDragging }) => {
+  withScroller({ captured: onDown }, ({ scroller, events, setCaptured }) => {
     assert.equal(scroller.begin(te({ timeStamp: 10 }), pt(20, 20), onDown), true)
-    if (!onDown) setDragging(true)
+    if (!onDown) setCaptured(true)
     assert.equal(scroller.move(te({ timeStamp: 20 }), pt(20, 80)), true)
-    // Even if dragging flips false mid-gesture, stay in drag mode until lift.
-    setDragging(false)
+    setCaptured(false)
     assert.equal(scroller.move(te({ timeStamp: 30 }), pt(20, 120)), true)
     assert.equal(scroller.end(te({ timeStamp: 40 }), pt(20, 120)), true)
     assert.deepEqual(events, [
@@ -115,7 +123,7 @@ withScroller({}, ({ scroller, events }) => {
   assert.deepEqual(events, [])
 })
 
-// 5. pointercancel cancels without fling (both pending and scroll); 2nd finger cancels scroll/press.
+// 5. pointercancel, 2nd finger, and blur emit direct CANCELLED (0, 0) without fling.
 withScroller({}, ({ scroller, events, rafs }) => {
   scroller.begin(te({ timeStamp: 10 }), pt(10, 10))
   scroller.cancel()
@@ -125,7 +133,9 @@ withScroller({}, ({ scroller, events, rafs }) => {
   scroller.begin(te({ timeStamp: 10 }), pt(10, 100))
   scroller.move(te({ timeStamp: 20 }), pt(10, 40))
   scroller.cancel()
-  assert.deepEqual(events, [['cancel'], ['scroll', 0, -60 * 16], ['leave']])
+  assert.deepEqual(events, [
+    ['cancel'], ['scroll', D_BEGAN, 0, -60 * 16], ['scroll', D_CANCELLED, 0, 0], ['leave'],
+  ])
   assert.equal(rafs.size, 0)
   events.length = 0
 
@@ -135,11 +145,21 @@ withScroller({}, ({ scroller, events, rafs }) => {
   assert.equal(scroller.isTracking(), false)
   assert.equal(scroller.move(te({ pointerId: 1, timeStamp: 30 }), pt(10, 10)), false)
   assert.equal(scroller.end(te({ pointerId: 1, timeStamp: 35 }), pt(10, 10)), false)
-  assert.deepEqual(events, [['cancel'], ['scroll', 0, -60 * 16], ['leave']])
-  assert.equal(rafs.size, 0)
+  assert.deepEqual(events, [
+    ['cancel'], ['scroll', D_BEGAN, 0, -60 * 16], ['scroll', D_CANCELLED, 0, 0], ['leave'],
+  ])
+  events.length = 0
+
+  // blur() during direct scroll emits direct CANCELLED without redundant leave/cancel.
+  scroller.begin(te({ timeStamp: 10 }), pt(10, 100))
+  scroller.move(te({ timeStamp: 20 }), pt(10, 40))
+  events.length = 0
+  scroller.blur()
+  assert.deepEqual(events, [['scroll', D_CANCELLED, 0, 0]])
+  assert.equal(scroller.isTracking(), false)
 })
 
-// 6. Fling decays exponentially, defers leave until done, and stops on new down / wheel / reset / quit.
+// 6. Fling emits momentum BEGAN -> CHANGED* -> ENDED(0, 0) -> leave, and respects stop phases.
 const startFling = ({ scroller, setClock }, endTs = 120) => {
   setClock(endTs)
   scroller.begin(te({ timeStamp: 100 }), pt(50, 200))
@@ -149,54 +169,84 @@ const startFling = ({ scroller, setClock }, endTs = 120) => {
 
 withScroller({}, api => {
   startFling(api)
-  // No leave yet: Scene keeps pointer_x/pointer_y at the touch origin during fling.
-  assert.deepEqual(api.events, [['cancel'], ['scroll', 0, -40 * 16]])
+  // Direct ENDED sent; leave deferred until fling completes so pointer_x/y stays at origin.
+  assert.deepEqual(api.events, [
+    ['cancel'], ['scroll', D_BEGAN, 0, -40 * 16], ['scroll', D_ENDED, 0, 0],
+  ])
   assert.equal(api.rafs.size, 1)
   api.events.length = 0
-  let t = 120
-  let prevMag = Infinity
-  let steps = 0
+  let t = 120, prevMag = Infinity, steps = 0
   while (api.rafs.size > 0 && steps < 400) {
     t += 16
     api.stepRaf(t)
     steps++
-    const last = api.events.at(-1)
-    if (last?.[0] === 'scroll') {
-      assert.ok(last[2] < 0, 'fling keeps upward content-motion sign')
-      assert.ok(Math.abs(last[2]) <= prevMag + 1, 'fling magnitude decays')
-      prevMag = Math.abs(last[2])
-    }
   }
   assert.equal(api.rafs.size, 0)
   assert.ok(steps > 5 && steps < 400)
+  const scrolls = api.events.filter(e => e[0] === 'scroll')
+  assert.equal(scrolls[0][1], M_BEGAN)
+  for (const s of scrolls.slice(1, -1)) {
+    assert.equal(s[1], M_CHANGED)
+    assert.ok(s[3] < 0 && Math.abs(s[3]) <= prevMag + 1)
+    prevMag = Math.abs(s[3])
+  }
+  assert.deepEqual(scrolls.at(-1), ['scroll', M_ENDED, 0, 0])
   assert.deepEqual(api.events.at(-1), ['leave'])
 })
 
 withScroller({}, api => {
-  // New pointerdown stops fling immediately.
+  // Before first rAF tick (!flingStarted): stopFling sends NO terminal momentum event.
   startFling(api)
-  assert.equal(api.rafs.size, 1)
-  api.scroller.begin(te({ pointerId: 3, timeStamp: 130 }), pt(50, 160))
+  api.events.length = 0
+  api.scroller.stopFling(WHEEL_PHASE.cancelled, 125)
+  assert.deepEqual(api.events, [])
   assert.equal(api.rafs.size, 0)
-  api.scroller.reset()
 
-  // Wheel (stopFling) and teardown (reset) cancel pending rAF with 0 leaks.
+  // After momentum BEGAN: stop-tap passes CANCELLED with exact caller timestamp.
   startFling(api)
-  api.scroller.stopFling()
+  api.stepRaf(136)
+  api.events.length = 0
+  api.scroller.stopFling(WHEEL_PHASE.cancelled, 142.5)
+  assert.deepEqual(api.events, [['scroll', M_CANCELLED, 0, 0, 142.5]])
   assert.equal(api.rafs.size, 0)
+
+  // Wheel / non-touch move passes ENDED; blur() also emits momentum ENDED.
   startFling(api)
+  api.stepRaf(136)
+  api.events.length = 0
+  api.scroller.stopFling(WHEEL_PHASE.ended)
+  assert.deepEqual(api.events, [['scroll', M_ENDED, 0, 0]])
+  startFling(api)
+  api.stepRaf(136)
+  api.events.length = 0
+  api.scroller.blur()
+  assert.deepEqual(api.events, [['scroll', M_ENDED, 0, 0]])
+
+  // Teardown reset() and inactive stopFling() emit nothing and leak 0 rAFs.
+  startFling(api)
+  api.stepRaf(136)
+  api.events.length = 0
   api.scroller.reset()
+  assert.deepEqual(api.events, [])
   assert.equal(api.rafs.size, 0)
+  startFling(api)
+  api.stepRaf(136)
+  api.events.length = 0
+  api.setActive(false)
+  api.scroller.stopFling(WHEEL_PHASE.cancelled, 150)
+  assert.deepEqual(api.events, [])
+  assert.equal(api.rafs.size, 0)
+  api.setActive(true)
 
   // Stale pause (> 100 ms) before lift suppresses fling and clears hover immediately.
   api.events.length = 0
   startFling(api, 250)
   assert.equal(api.rafs.size, 0)
-  assert.deepEqual(api.events.at(-1), ['leave'])
+  assert.deepEqual(api.events.slice(-2), [['scroll', D_ENDED, 0, 0], ['leave']])
 })
 
-// 7. onScroll returning false (e.g. FLAG_QUIT / ui.dead) and non-finite / huge dt guards.
-withScroller({ onScroll: (_sx, _sy, api) => { if (api.events.filter(e => e[0] === 'scroll').length >= 2) return false; return true } }, api => {
+// 7. onScroll returning false (FLAG_QUIT / ui.dead) and non-finite / huge dt guards.
+withScroller({ onScroll: (mods) => mods !== M_BEGAN }, api => {
   startFling(api)
   api.stepRaf(136)
   assert.equal(api.rafs.size, 0)
@@ -204,14 +254,14 @@ withScroller({ onScroll: (_sx, _sy, api) => { if (api.events.filter(e => e[0] ==
 })
 
 withScroller({}, api => {
-  // Non-finite timeStamp on move/end never produces NaN scroll or fling.
   api.scroller.begin(te({ timeStamp: 100 }), pt(0, 100))
   api.scroller.move(te({ timeStamp: NaN }), pt(0, 50))
   api.scroller.end(te({ timeStamp: Infinity }), pt(0, 50))
   assert.equal(api.rafs.size, 0)
-  assert.deepEqual(api.events, [['cancel'], ['scroll', 0, -50 * 16], ['leave']])
+  assert.deepEqual(api.events, [
+    ['cancel'], ['scroll', D_BEGAN, 0, -50 * 16], ['scroll', D_ENDED, 0, 0], ['leave'],
+  ])
 
-  // Huge velocity is clamped to MAX_VEL (8000 pt/s) and huge/non-positive rAF dt is clamped/skipped.
   api.events.length = 0
   api.setClock(102)
   api.scroller.begin(te({ timeStamp: 100 }), pt(0, 100000))
@@ -223,7 +273,8 @@ withScroller({}, api => {
   assert.equal(api.rafs.size, 1)
   api.stepRaf(100_000) // huge dt clamped to 100 ms -> <= 800 pt = 12800 units
   assert.equal(api.events.length, 1)
-  assert.ok(api.events[0][2] < 0 && Math.abs(api.events[0][2]) <= 800 * 16)
+  assert.equal(api.events[0][1], M_BEGAN)
+  assert.ok(api.events[0][3] < 0 && Math.abs(api.events[0][3]) <= 800 * 16)
   api.scroller.reset()
   assert.equal(api.rafs.size, 0)
 })
