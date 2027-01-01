@@ -139,10 +139,26 @@ priv struct TrackedPlace {
     priv projs: Vec<CanonProj>, priv deref_elems: Vec<u32>,
 }
 
+/// Function-wide classification of [[vb_op_field_alias_hazard]] ops for read-plain call sparing.
+@derive(Copy, Eq)
+priv enum RawOpKind {
+    /// No raw-address, raw-memory, sync, `Fork`, or non-marker `CCall` op in `f`.
+    Clean,
+    /// Only plain scalar-by-value `CCall` ops (no pointer, place, sret, or callback operand);
+    /// each still invalidates all facts where executed, without capturing a slot or view address.
+    ScalarCCall,
+    /// At least one address-taking, raw-memory, sync, `Fork`, or non-scalar `CCall` op;
+    /// disables read-plain call sparing across the whole function.
+    Escaping,
+}
+
+@derive(Copy, Eq)
+priv enum StoreValueKind { Value, View }
+
 /// Lazily populated per-function exposure, read-clean, caller-param, and inline-type caches.
 priv struct VariantScratch {
     priv lent_ready: bool, priv lent_slots: Vec<bool>,
-    priv rt_ready: bool, priv has_raw_op: bool,
+    priv rt_ready: bool, priv raw_op: RawOpKind, priv has_im_lend: bool,
     priv rt_bound: Vec<bool>, priv iso_bad: Vec<bool>,
     priv slot_isolated: Map<u32, bool>, priv slot_no_im: Map<u32, bool>,
     priv read_clean: Vec<u32>, priv mut_cap_memo: Map<u32, bool>,
@@ -157,7 +173,7 @@ priv struct VariantScratch {
 
 priv fn variant_scratch_new(move slot_no_drop: Vec<bool>) -> VariantScratch {
     VariantScratch {
-        lent_ready: false, lent_slots: [], rt_ready: false, has_raw_op: false,
+        lent_ready: false, lent_slots: [], rt_ready: false, raw_op: .Clean, has_im_lend: false,
         rt_bound: [], iso_bad: [],
         slot_isolated: Map.new<u32, bool>(), slot_no_im: Map.new<u32, bool>(),
         read_clean: [], mut_cap_memo: Map.new<u32, bool>(),
@@ -451,44 +467,150 @@ priv fn variant_ensure_lent_slots(cx: VariantCx, mut scratch: VariantScratch) {
     scratch.lent_ready = true
 }
 
+@inline
+priv fn variant_ty_is_plain_scalar(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu < types.len() && types[tu] is .Unit | .Bool | .Scalar { .. }
+}
+
+/// Whether `inst` is a plain `CCall` passing and returning only scalar values by value (no
+/// `ByPlace`, pointer, slice, string, struct, callback, context param, variadic, or `errno`
+/// operand), so it cannot capture the address of any slot or `view` in `f` for a later read-plain
+/// `Call`. The `CCall` itself still invalidates all facts where it executes.
+priv fn variant_ccall_scalar_only(
+    types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, inst: compiler.BirInst,
+) -> bool {
+    if !(inst.ownership is .None) { return false }
+    let .CCall { dst, errno, sig, args } = inst.op else { return false }
+    if !(errno is .None) || sig.errno || !(sig.kind is .Plain)
+        || !(sig.variadic_from is .None) || sig.callbacks.len() != 0
+        || sig.ctx_params.len() != 0 || sig.params.len() != args.len()
+    {
+        return false
+    }
+    if !(sig.ret is .Void | .Int { .. } | .Float { .. } | .TargetInt { .. }) { return false }
+    let du = dst.to_u64()
+    if du >= f.reg_types.len() || !variant_ty_is_plain_scalar(types, f.reg_types[du]) {
+        return false
+    }
+    for p in sig.params {
+        if !(p is .Int { .. } | .Float { .. } | .TargetInt { .. }) { return false }
+    }
+    for a in args {
+        let .ByValue { reg, convention: .Read } = a else { return false }
+        let ru = reg.to_u64()
+        if ru >= f.reg_types.len() || !variant_ty_is_plain_scalar(types, f.reg_types[ru]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether borrowing or reading `dst` from slot `root` strips an outer `interior_mut` type down to
+/// a non-interior-mutable register type (failing closed on out-of-range slot or register indices).
+priv fn variant_strips_interior_mut(
+    m: compiler.BirModule, f: compiler.BirFunction, mut abi: compiler.AbiMemo,
+    root: u32, dst: u32,
+) -> bool {
+    let ru = root.to_u64()
+    let du = dst.to_u64()
+    ru >= f.slots.len() || (compiler.interior_mut(m, mut abi, f.slots[ru].ty)
+        && (du >= f.reg_types.len() || !compiler.interior_mut(m, mut abi, f.reg_types[du])))
+}
+
+/// Whether a `LendingTemp` slot (which H4 `BorrowPtr` may alias directly to its borrowed source
+/// place) must be excluded from read-plain sparing and have its loads tied to `deref_epoch`.
+@inline
+priv fn variant_lending_unspared(f: compiler.BirFunction, scratch: VariantScratch) -> bool {
+    scratch.has_im_lend || scratch.raw_op is .Escaping
+        || (!(scratch.raw_op is .Clean) && f.export_name is .Some(_))
+}
+
+@inline
+priv fn variant_is_unspared_lending_slot(
+    f: compiler.BirFunction, scratch: VariantScratch, root: u32,
+) -> bool {
+    let ru = root.to_u64()
+    variant_lending_unspared(f, scratch) && ru < f.slots.len()
+        && f.slots[ru].ownership is .LendingTemp { .. }
+}
+
+priv fn variant_note_raw_op(
+    types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction,
+    inst: compiler.BirInst, mut raw: RawOpKind,
+) {
+    if raw is .Escaping || !vb_op_field_alias_hazard(inst.op) { return }
+    raw = if variant_ccall_scalar_only(types, f, inst) { .ScalarCCall } else { .Escaping }
+}
+
 priv fn variant_ensure_rt_bound(cx: VariantCx, mut scratch: VariantScratch) {
     if scratch.rt_ready { return }
     let ns = cx.f.slots.len()
     for blk in cx.f.blocks {
         for inst in blk.insts {
-            if !scratch.has_raw_op && vb_op_field_alias_hazard(inst.op) {
-                scratch.has_raw_op = true
-            }
+            variant_note_raw_op(cx.m.types, cx.f, inst, mut scratch.raw_op)
             vb_note_rt_atomic_slot(ns, inst.op, mut scratch.rt_bound)
         }
     }
     scratch.rt_ready = true
 }
 
-/// Scan function-wide raw-op and slot-exposure flags via [[vb_note_slot_isolation_bad]], plus
-/// read-clean call-argument types. Populates `iso_bad` and `read_clean` even when `has_raw_op` is
-/// true so read-plain calls in a function with an earlier raw op still spare unexposed places;
-/// per-slot type classification runs lazily in [[variant_populate_haz_masks]] for tracked roots.
+/// Scan function-wide raw-op kind, interior-mutable borrow stripping, and slot-exposure flags via
+/// [[vb_note_slot_isolation_bad]], plus read-clean call-argument types when no escaping raw op is
+/// present. Plain scalar-only `CCall`s keep `read_clean` so read-plain guards after an unrelated
+/// scalar `CCall` still spare verified unexposed places; per-slot type classification runs lazily
+/// in [[variant_populate_haz_masks]] for tracked roots.
 priv fn variant_init_call_info(
-    m: compiler.BirModule, f: compiler.BirFunction, abi: compiler.AbiMemo,
-    mut scratch: VariantScratch,
+    m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg,
+    mut abi: compiler.AbiMemo, mut scratch: VariantScratch,
 ) {
     let ns = f.slots.len()
-    let raw_op = false
+    let check_im = cfg.flags.has_field_alias_hazard
+    let raw_op = RawOpKind.Clean
+    let im_lend = false
     let rt_bound: Vec<bool> = []
     let iso_bad: Vec<bool> = []
     for blk in f.blocks {
         for inst in blk.insts {
-            if !raw_op && vb_op_field_alias_hazard(inst.op) { raw_op = true }
+            variant_note_raw_op(m.types, f, inst, mut raw_op)
             vb_note_rt_atomic_slot(ns, inst.op, mut rt_bound)
             vb_note_slot_isolation_bad(m.types, f, ns, inst, mut iso_bad)
+            if check_im && !im_lend {
+                match inst.op {
+                    .LendPlace { dst, place }
+                    | .BufSlice { dst, place, .. }
+                    | .RtBindBorrow { dst, place, .. } => {
+                        if variant_strips_interior_mut(m, f, mut abi, place.root, dst) {
+                            im_lend = true
+                        }
+                    }
+                    // A borrowed `LoadPlace` (`OwnershipOp.Read`) can feed an H4 `BorrowPtr`
+                    // `LendingTemp` aliasing its source place directly.
+                    .LoadPlace { dst, place } => {
+                        if inst.ownership is .Some(.Read { access, .. })
+                            && (variant_strips_interior_mut(m, f, mut abi, place.root, dst)
+                                || variant_strips_interior_mut(
+                                    m, f, mut abi, vb_mem_root(access), dst,
+                                ))
+                        {
+                            im_lend = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
         }
     }
-    scratch.has_raw_op = raw_op
+    scratch.raw_op = raw_op
+    scratch.has_im_lend = im_lend
     scratch.rt_bound = rt_bound
     scratch.rt_ready = true
     scratch.iso_bad = iso_bad
-    scratch.read_clean = vb_compute_read_clean_tys(m, f, abi)
+    scratch.read_clean = if raw_op is .Escaping {
+        []
+    } else {
+        vb_compute_read_clean_tys(m, f, abi)
+    }
 }
 
 /// Record every slot written or bare-escaped anywhere in `f` (plus any unique whole-slot store
@@ -533,8 +655,8 @@ priv fn variant_ensure_param_dirty(cx: VariantCx, mut scratch: VariantScratch) {
                 false
             })
             compiler.for_each_op_place(inst.op, |p, acc| {
-                if p.projections.len() == 0 && acc is .Lend | .Call { .. }
-                    | .StackCapture { .. } | .BufSliceWrite | .AtomicAddr
+                if acc is .AtomicAddr || (p.projections.len() == 0 && acc is .Lend | .Call { .. }
+                    | .StackCapture { .. } | .BufSliceWrite)
                 {
                     let ru = p.root.to_u64()
                     vb_mark_exp(mut dirty, ns, ru)
@@ -588,8 +710,11 @@ priv fn variant_is_clean_param_view(cx: VariantCx, scratch: VariantScratch, slot
     let su = slot.to_u64()
     if su >= cx.f.slots.len() { return false }
     let sl = cx.f.slots[su]
-    if !(sl.kind is .ParamBorrow) || !variant_is_thin_view_ty(cx, sl.ty) { return false }
+    if sl.guarded || !(sl.kind is .ParamBorrow) || !variant_is_thin_view_ty(cx, sl.ty) {
+        return false
+    }
     if su < scratch.param_dirty.len() && scratch.param_dirty[su] { return false }
+    if su < scratch.iso_bad.len() && scratch.iso_bad[su] { return false }
     su < scratch.param_read.len() && scratch.param_read[su]
 }
 
@@ -620,7 +745,11 @@ priv fn variant_view_origin(
         let sl = cx.f.slots[cu]
         // A `LendingTemp` `view` slot either copies `reg` or aliases `reg`'s `LoadPlace` source
         // slot, which the next iteration also requires to be clean or sole-written.
-        if !(sl.kind is .Local | .Temp) || !variant_is_thin_view_ty(cx, sl.ty) { return .Unknown }
+        if sl.guarded || (cu < scratch.iso_bad.len() && scratch.iso_bad[cu])
+            || !(sl.kind is .Local | .Temp) || !variant_is_thin_view_ty(cx, sl.ty)
+        {
+            return .Unknown
+        }
         let .FromReg { reg } = scratch.view_src[cu] else { return .Unknown }
         let r = variant_peel_copy(cx.f, cx.cfg, reg)
         if !cfg_single_def(cx.cfg, r) { return .Unknown }
@@ -717,34 +846,53 @@ priv fn variant_place_haz_mask(
     let ro_spared = false
     let call_mut_spared = false
     let mut_spared = false
-    let has_raw_op = scratch.has_raw_op
-    if need_call_info {
+    let has_raw_op = !(scratch.raw_op is .Clean)
+    if need_call_info && !(scratch.raw_op is .Escaping) {
         let ru = root.to_u64()
         let bad = ru < scratch.iso_bad.len() && scratch.iso_bad[ru]
+        let exported = f.export_name is .Some(_)
         if ru < f.slots.len() && !bad && !f.slots[ru].guarded
+            && !(has_raw_op && exported && f.slots[ru].kind is .ParamSink)
             && !flags.has_union && !flags.has_mut_deref
         {
-            if !has_raw_op && !flags.has_deref && !flags.has_indirect
+            // H4 (`BorrowPtr`) can bind a `LendingTemp` slot directly to its borrowed source
+            // place, so exclude it from frame-local isolation and (when
+            // `variant_lending_unspared` holds) from read-plain sparing.
+            let is_lending = f.slots[ru].ownership is .LendingTemp { .. }
+            if !has_raw_op && !is_lending && !flags.has_deref && !flags.has_indirect
                 && (scratch.slot_isolated.get_cloned(root) ?? false)
             {
                 mut_spared = true
                 call_mut_spared = true
                 ro_spared = true
             } else if scratch.slot_no_im.get_cloned(root) ?? false {
-                let local_ok = match origin {
-                    .LocalRoot { root: lr } => {
-                        let lru = lr.to_u64()
-                        let lr_bad = lru < scratch.iso_bad.len() && scratch.iso_bad[lru]
-                        lru < f.slots.len() && !f.slots[lru].guarded
-                            && (scratch.slot_no_im.get_cloned(lr) ?? false)
-                            && (!has_raw_op || !lr_bad)
+                let local_ok = if !flags.has_deref {
+                    (!flags.has_indirect || (!has_raw_op && !scratch.has_im_lend))
+                        && !(is_lending && variant_lending_unspared(f, scratch))
+                } else {
+                    match origin {
+                        .LocalRoot { root: lr } => {
+                            let lru = lr.to_u64()
+                            let lr_bad = lru < scratch.iso_bad.len() && scratch.iso_bad[lru]
+                            lru < f.slots.len() && !f.slots[lru].guarded
+                                && !(has_raw_op && exported && f.slots[lru].kind is .ParamSink)
+                                && (scratch.slot_no_im.get_cloned(lr) ?? false)
+                                && (!has_raw_op || !lr_bad)
+                        }
+                        .CallerParam => true
+                        .Unknown => !has_raw_op && !scratch.has_im_lend
                     }
-                    .CallerParam | .Unknown => true
                 }
                 // Read-plain calls take only Read args with no Mut/Closure/Fn/Union/RuntimeCell,
-                // so they cannot rewrite a place free of interior mutability (even beside a Cell
-                // slot or a separate raw op). For `.Unknown` view origins this relies on std never
-                // returning a `view` into an `@interior_mut` field that a `Read` call rewrites.
+                // so they cannot rewrite a place free of interior mutability when no escaping raw
+                // op exists. Under `ScalarCCall`, only direct non-indirect slots (including
+                // non-exported `LendingTemp` slots when `!has_im_lend`) and verified
+                // `.CallerParam`/`.LocalRoot` views are spared. When `f` borrows a
+                // non-interior-mutable view or slice from an interior-mutable slot
+                // (`has_im_lend`), `.Unknown` view origins, indirect places, and `LendingTemp`
+                // slots are excluded;
+                // otherwise `.Unknown` relies on std never returning a `view` into an
+                // `@interior_mut` field that a `Read` call rewrites.
                 if local_ok { ro_spared = true }
                 if !has_raw_op {
                     let sl = f.slots[ru]
@@ -791,14 +939,15 @@ priv fn variant_populate_haz_masks(
     m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, mut abi: compiler.AbiMemo,
     mut table: PlaceTable, mut scratch: VariantScratch, need_call_info: bool,
 ) {
-    if need_call_info {
+    if need_call_info && !(scratch.raw_op is .Escaping) {
         let no_ib_memo = Map.new<u32, u8>()
-        let has_raw = scratch.has_raw_op
+        let has_raw = !(scratch.raw_op is .Clean)
         for tp in table.places {
             let root = tp.root
             let ru = root.to_u64()
             if ru >= f.slots.len() { continue }
-            if !has_raw && !tp.flags.has_deref && !tp.flags.has_indirect
+            if !has_raw && !(f.slots[ru].ownership is .LendingTemp { .. })
+                && !tp.flags.has_deref && !tp.flags.has_indirect
                 && !tp.flags.has_union && !tp.flags.has_mut_deref
                 && !scratch.slot_isolated.contains(root)
             {
@@ -956,7 +1105,7 @@ priv fn variant_build_root_csr(ns: u64, mut table: PlaceTable) {
     table.root_ids = ids
 }
 
-priv fn variant_note_store_user(mut table: PlaceTable, reg: u32, bi: u32) {
+priv fn variant_note_reg_user(mut table: PlaceTable, reg: u32, bi: u32) {
     match table.reg_user_slot.get_cloned(reg) {
         .Some(idx) => {
             let iu = idx.to_u64()
@@ -1198,7 +1347,9 @@ priv fn variant_apply_inline_release(
     let next_param = if alias_haz && vb_slot_is_param_ref(cx.m.types, cx.f, root) {
         env.epochs.param_ref + 1
     } else { env.epochs.param_ref }
-    let next_raw = if scratch.has_raw_op { env.epochs.raw_seq + 1 } else { env.epochs.raw_seq }
+    let next_raw = if !(scratch.raw_op is .Clean) {
+        env.epochs.raw_seq + 1
+    } else { env.epochs.raw_seq }
     let lo = if ru + 1 < table.root_off.len() { table.root_off[ru].to_u64() } else { 0 }
     let hi = if ru + 1 < table.root_off.len() { table.root_off[ru + 1].to_u64() } else { 0 }
     let taken = at.projections.view_of()
@@ -1351,7 +1502,7 @@ priv fn variant_apply_addr_exposed_write(
     variant_ensure_rt_bound(cx, mut scratch)
     let im_local = cx.cfg.flags.has_field_alias_hazard
         && !(scratch.slot_no_im.get_cloned(lw.root) ?? false)
-    let opaque_local = im_local || scratch.has_raw_op
+    let opaque_local = im_local || !(scratch.raw_op is .Clean)
         || (su < scratch.rt_bound.len() && scratch.rt_bound[su])
     if opaque_local || track_deref_regs || env.regs.len() > VARIANT_MAX_ACTIVE_DEREF {
         env.deref_epoch += 1
@@ -1465,12 +1616,15 @@ priv fn variant_apply_kills(
     let alias_haz = cx.cfg.flags.has_field_alias_hazard
     if vb_inst_opaque_write(inst) {
         variant_ensure_rt_bound(cx, mut scratch)
-        let is_ro = !vb_inst_deref_mut_write(inst)
+        let has_raw_op = !(scratch.raw_op is .Clean)
+        let is_ro = !(scratch.raw_op is .Escaping) && !vb_inst_deref_mut_write(inst)
             && variant_call_read_plain(cx, mut scratch, inst.op)
         if is_ro {
             env.epochs.call_ro += 1
-            if cx.cfg.flags.has_interior_mut_reg { env.deref_epoch += 1 }
-        } else if !scratch.has_raw_op && (!bir_opaque_write(inst.op)
+            if cx.cfg.flags.has_interior_mut_reg || alias_haz || has_raw_op {
+                env.deref_epoch += 1
+            }
+        } else if !has_raw_op && (!bir_opaque_write(inst.op)
             || inst.op is .Call { .. } | .CallFn { .. } | .PerfCounter { counter: .NowNs, .. })
         {
             env.epochs.call_mut += 1
@@ -1536,6 +1690,22 @@ priv fn variant_reg_known(
     .None
 }
 
+/// Whether `StorePlace` `inst` targeting tracked place `tp` can publish its stored register's
+/// variant without an indirect write aliasing the target's base pointer or sequence header. For
+/// `View` stores, `tp.flags.has_deref` includes the synthetic trailing `Deref` of the stored view,
+/// so inspect `inst` directly for opaque or raw-sequence writes instead of `tp.flags`.
+priv fn variant_store_target_safe(
+    cx: VariantCx, inst: compiler.BirInst, tp: TrackedPlace, kind: StoreValueKind,
+) -> bool {
+    let alias_haz = cx.cfg.flags.has_field_alias_hazard
+    let indirect_write = vb_inst_opaque_write(inst)
+        || vb_inst_writes_raw_seq(cx.m.types, cx.f, inst)
+    match kind {
+        .View => !indirect_write
+        .Value => !(alias_haz && (tp.flags.has_deref || indirect_write))
+    }
+}
+
 priv fn variant_prepare_transfer(
     cx: VariantCx, table: PlaceTable, mut scratch: VariantScratch, env: VariantEnv,
     reg_defs: Map<u32, RegDefFact>, inst: compiler.BirInst,
@@ -1562,17 +1732,16 @@ priv fn variant_prepare_transfer(
             if !variant_own_ok(inst) { return .Idle }
             let pid = variant_find_place(cx, table, sp.root, sp.projections.view_of(), is_view)
                 ?? return .Idle
-            if is_view {
+            let kind: StoreValueKind = if is_view {
                 let sru = src.to_u64()
                 if sru >= cx.f.reg_types.len() { return .Idle }
                 let stu = cx.f.reg_types[sru].to_u64()
                 if stu >= cx.m.types.len() || !(cx.m.types[stu] is .View { .. }) { return .Idle }
-                if alias_haz || vb_inst_opaque_write(inst)
-                    || vb_inst_writes_raw_seq(cx.m.types, cx.f, inst)
-                {
-                    return .Idle
-                }
-            } else if table.places[pid.to_u64()].flags.has_deref && alias_haz {
+                // Reads `src`'s pre-store variant without checking `deref_epoch` across `inst`.
+                if alias_haz { return .Idle }
+                .View
+            } else { .Value }
+            if !variant_store_target_safe(cx, inst, table.places[pid.to_u64()], kind) {
                 return .Idle
             }
             let v = variant_reg_known(table, env, reg_defs, src) ?? return .Idle
@@ -1590,7 +1759,11 @@ priv fn variant_prepare_transfer(
                     .None => .None
                 }
             } else { .None }
-            if is_view || !variant_enum_is_inline(cx, mut scratch, er) {
+            // H1 (`BorrowedPtr`) can alias a whole-slot load from an H4 `LendingTemp` back to its
+            // source place, so tie the register fact to `deref_epoch` when unspared.
+            if is_view || !variant_enum_is_inline(cx, mut scratch, er)
+                || variant_is_unspared_lending_slot(cx.f, scratch, place.root)
+            {
                 match known { .Some(v) => .DerefDef { reg: dst, variant: v }, .None => .Idle }
             } else {
                 .PureDef { reg: dst, variant: known }
@@ -1782,15 +1955,22 @@ priv fn variant_build_switch_guard(
     let s_view = s_single && s.to_u64() < cx.f.reg_types.len()
         && cx.f.reg_types[s.to_u64()].to_u64() < cx.m.types.len()
         && cx.m.types[cx.f.reg_types[s.to_u64()].to_u64()] is .View { .. }
+    let s_im_lt = s_single && !s_view && variant_lending_unspared(cx.f, scratch) && {
+        let sb = cx.cfg.def_block.get(s.to_u64()).to_u64()
+        let si = cx.cfg.def_inst.get(s.to_u64()).to_u64()
+        sb < cx.f.blocks.len() && si < cx.f.blocks[sb].insts.len()
+            && cx.f.blocks[sb].insts[si].op is .LoadPlace { place, .. }
+            && variant_is_unspared_lending_slot(cx.f, scratch, place.root)
+    }
+    let s_indirect = is_rec || s_im_lt
     if tb != bi {
-        if s_single && !s_view && !is_rec {
+        if s_single && !s_view && !s_indirect {
             return .Some(SwitchGuard { reg: .Some((s, false)), places: [], edges })
         }
         return .None
     }
     let src_at = variant_switch_src_place(cx, table, bi, ti, tag_op, s, s_view)
-    let track_deref = s_single && (s_view || is_rec)
-    let alias_haz = cx.cfg.flags.has_field_alias_hazard
+    let track_deref = s_single && (s_view || s_indirect)
     variant_env_reset(mut env)
     let src_snap: Option<(u32, PlaceEpochs, u64)> = .None
     let deref_after_ti = 0u32
@@ -1804,7 +1984,7 @@ priv fn variant_build_switch_guard(
         }
         variant_apply_kills(cx, table, mut scratch, mut env, inst, track_deref)
         if k == ti { deref_after_ti = env.deref_epoch }
-        if s_single && (s_view || !is_rec)
+        if s_single && (s_view || !s_indirect)
             && inst.op is .StorePlace { place: sp, src: stored }
             && variant_canon_reg(table, stored) == s
             && variant_own_ok(inst)
@@ -1812,7 +1992,8 @@ priv fn variant_build_switch_guard(
             let found = variant_find_place(cx, table, sp.root, sp.projections.view_of(), s_view)
             if found is .Some(pid) {
                 let tp = table.places[pid.to_u64()]
-                if tp.enum_hash == enum_hash && (s_view || !(tp.flags.has_deref && alias_haz)) {
+                let kind: StoreValueKind = if s_view { .View } else { .Value }
+                if tp.enum_hash == enum_hash && variant_store_target_safe(cx, inst, tp, kind) {
                     variant_env_track_deref(table, mut env, pid)
                     store_cands.push(SwitchStoreCand {
                         place_id: pid, inst_idx: k.to_u32(), deref_epoch: env.deref_epoch,
@@ -1824,7 +2005,7 @@ priv fn variant_build_switch_guard(
     }
     let reg_guard: Option<(u32, bool)> = if !s_single {
         .None
-    } else if !s_view && !is_rec {
+    } else if !s_view && !s_indirect {
         .Some((s, false))
     } else if env.deref_epoch == deref_after_ti {
         .Some((s, true))
@@ -2137,7 +2318,7 @@ priv fn variant_build_table(
                     if hit is .Some((_, is_view)) {
                         reg_uses.push((src, bi.to_u32(), ii.to_u32()))
                         if !is_view {
-                            variant_note_store_user(
+                            variant_note_reg_user(
                                 mut table, variant_canon_reg(table, src), bi.to_u32(),
                             )
                         }
@@ -2271,7 +2452,7 @@ priv fn variant_solve(
             if table.reg_user_slot.get_cloned(dr) is .Some(uidx) {
                 for ub in table.reg_user_lists[uidx.to_u64()] {
                     let uu = ub.to_u64()
-                    if in_state[uu] is .Reached { .. }
+                    if uu != bi && in_state[uu] is .Reached { .. }
                         && cx.cfg.succ_off.get(uu) < cx.cfg.succ_off.get(uu + 1)
                     {
                         variant_enqueue(mut queue, mut queued, ub)
@@ -2293,6 +2474,16 @@ priv fn variant_solve(
             let next_opt = if guards[bi] is .Some(g)
                 && scratch.sw_mark[su] is .Only { variant }
             {
+                // Skip a `Switch` edge contradicting an immutable inline register's known def-site
+                // variant: the arm is infeasible, so it neither rejects its own payload reads nor
+                // drops valid slot facts at downstream joins. If `reg_defs[r]` later drops to
+                // `.Unknown`, `reg_user_lists` re-enqueues `bi` to reopen the edge.
+                if g.reg is .Some((r, false))
+                    && reg_defs.get_cloned(r) is .Some(.Known { variant: dv })
+                    && dv != variant
+                {
+                    continue
+                }
                 variant_merge_edge(
                     table, mut scratch, succ, in_state[su], out_snap,
                     g.places, g.reg, variant, visits[su],
@@ -2348,7 +2539,7 @@ priv fn verify_guarded_enum_variants_stats(
     }
     let scratch = variant_scratch_new(move slot_no_drop)
     let need_call_info = has_opaque || cfg.flags.has_field_alias_hazard
-    if need_call_info { variant_init_call_info(m, f, abi, mut scratch) }
+    if need_call_info { variant_init_call_info(m, f, cfg, mut abi, mut scratch) }
     let rpo = own_rpo_order(cfg.rank, nb)
     let table = variant_build_table(
         VariantCx { m, f, cfg, abi }, move checked_enums, rpo, mut scratch, mut places_buf,
@@ -2359,7 +2550,11 @@ priv fn verify_guarded_enum_variants_stats(
     let guards: Vec<Option<SwitchGuard>> = Vec.with_capacity(nb)
     for bi in 0..nb {
         if cfg.reachable.get(bi) && f.blocks[bi].term is .Switch { .. } {
-            guards.push(variant_build_switch_guard(cx, table, mut scratch, mut env, bi))
+            let guard = variant_build_switch_guard(cx, table, mut scratch, mut env, bi)
+            if guard is .Some(g) && g.reg is .Some((r, false)) {
+                variant_note_reg_user(mut table, r, bi.to_u32())
+            }
+            guards.push(move guard)
         } else {
             guards.push(.None)
         }
@@ -2370,7 +2565,9 @@ priv fn verify_guarded_enum_variants_stats(
         if bi >= block_has_check.len() || !block_has_check[bi] { continue }
         match in_state[bi] {
             .Reached { snap } => variant_env_load_snap(table, mut scratch, mut env, snap)
-            .Unreached => variant_env_reset(mut env)
+            // Every CFG-reachable block starts from entry 0 (`.Reached`), so only blocks whose
+            // every path crossed an infeasible `Switch` edge stay `.Unreached`.
+            .Unreached => continue
         }
         dropped_regs.clear()
         let insts = f.blocks[bi].insts

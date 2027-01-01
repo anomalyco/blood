@@ -43,6 +43,7 @@ pub struct CSize { priv bits: i64 }
 pub enum CStr { priv Raw { addr: u64 } }
 """
 
+
 priv const CFN_APP_SRC: str = """
 namespace app;
 pub service Unsafe {}
@@ -57,6 +58,10 @@ pub struct NonCopy { pub x: i32 }
 @derive(Copy)
 @repr(transparent)
 pub struct Handle<T> { priv raw: u64 }
+@repr(transparent)
+pub linear struct LinHandle { priv raw: u64 }
+@repr(transparent)
+pub struct WrapLin { pub inner: LinHandle }
 @derive(Copy)
 pub struct Vtbl { pub f: std.ffi.CFn<fn(i32) -> i32> }
 pub type Pos = i32 where self > 0
@@ -69,6 +74,8 @@ pub service Runner { fn run(g: std.ffi.CFn<fn(i32) -> i32>, x: i32) -> i32 }
 priv fn CfnFixture.new() -> CfnFixture fails { blood.Rejected, blood.Unsupported } {
     let w = cs_world("std", CFN_STD_SRC, "std/cfn_call_mock.blood")?
     cs_world_add(mut w, "std.ffi", CFN_FFI_SRC, "std/ffi/cfn_call_mock.blood")?
+    cs_world_add(mut w, "std.tasks", CS_TASKS_PAR, "std/tasks.blood")?
+    cs_world_add(mut w, "std.sys", CS_THREAD_SPAWN, "std/sys/thread.blood")?
     let std_count = w.env.sigs.len()
     cs_world_add(mut w, "app", CFN_APP_SRC, "apps/cfn/defs.blood")?
     let std_id = blood.PackageId.of_root("std")
@@ -582,4 +589,88 @@ test "CFn direct calls share sg_foreign_op CStr crossing and loan rules" {
     assert esc_sig.escapes.len() == 1
     assert esc_sig.escapes[0].into_param == 1u32
     assert esc_sig.escapes[0].sources.any({ src => src.input() == .Some(2u32) })
+}
+
+test "CFn direct calls check linear handle crossing and isolated or parallel closures" {
+    let fx = CfnFixture.new()?
+    let p_lib = "apps/cfn/lib.blood"
+    let p_main = "apps/cfn/main.blood"
+    let c = "std.ffi.CFn"
+    let u = "needs { std.Unsafe }"
+    let lh = "app.LinHandle"
+    let olh = "std.Option<app.LinHandle>"
+
+    // Linear handles cross by view, by move, and as results (including Option), matching Extern.
+    let (_, p_view) = fx.plan(
+        "namespace app; fn f(g: $c<fn($lh) -> i32>, h: $lh) -> i32 $u { g(h) }", "app.f",
+    )?
+    let .Some((s_view, _, _)) = cfn_find_indirect(p_view.function) else { assert false; return }
+    assert s_view.params[1] is .Handle { nullable: false }
+
+    // `move` linear handle is checked through check and own (shared `CCall` BIR staging currently
+    // hits `OwnRule.LinearAtExit` in `plan_unit` for both `extern service` and `CFn`).
+    let move_src = "namespace app; fn f(g: $c<fn(move $lh) -> ()>, move h: $lh) $u { g(move h) }"
+    assert fx.own_status(move_src, "app.f") == "ok"
+
+    let (_, p_ret) = fx.plan(
+        "namespace app; fn f(g: $c<fn() -> $lh>) -> $lh $u { g() }", "app.f",
+    )?
+    let .Some((s_ret, _, _)) = cfn_find_indirect(p_ret.function) else { assert false; return }
+    assert s_ret.ret is .Handle { nullable: false }
+
+    let (_, p_oret) = fx.plan(
+        "namespace app; fn f(g: $c<fn() -> $olh>) -> $olh $u { g() }", "app.f",
+    )?
+    let .Some((s_oret, _, _)) = cfn_find_indirect(p_oret.function) else { assert false; return }
+    assert s_oret.ret is .Handle { nullable: true }
+
+    // Dropping a returned linear handle is refused by ownership; consuming it via move succeeds.
+    let drop_ret = "namespace app; fn f(g: $c<fn() -> $lh>) $u { let _h = g(); }"
+    assert fx.own_status(drop_ret, "app.f").starts_with("rej:linear_not_consumed:")
+    let use_ret = "namespace app; fn f(mk: $c<fn() -> $lh>, close: $c<fn(move $lh) -> ()>) $u "
+    use_ret.push("{ let h = mk(); close(move h) }")
+    assert fx.own_status(use_ret, "app.f") == "ok"
+
+    // `mut` linear handles (direct, optional, and transitively wrapped) are refused.
+    for mut_ty in [lh, olh, "app.WrapLin"] {
+        let src = "namespace app; fn f(g: $c<fn(mut $mut_ty) -> ()>, mut h: $mut_ty) $u "
+        src.push("{ g(mut h) }")
+        assert fx.status(src, p_lib, "app.f", fx.ffi_pkg).starts_with("rej:extern_signature:")
+    }
+
+    // Isolated closures (`BodyAmbient.Isolated` via `std.tasks.fiber_spawn`) refuse ambient
+    // `std.Unsafe` for direct `CFn` calls.
+    let iso_need = "namespace app; fn f(g: $c<fn()>) -> u64 $u "
+    iso_need.push("{ std.tasks.fiber_spawn(|| -> () { g() }) }")
+    assert fx.status(iso_need, p_lib, "app.f", fx.ffi_pkg).starts_with("rej:service_wiring:")
+
+    let iso_local = "namespace app; fn f() -> u64 $u { std.tasks.fiber_spawn(|| -> () "
+    iso_local.push("{ let g: $c<fn()> = $c.null(); g() }) }")
+    assert fx.status(iso_local, p_lib, "app.f", fx.ffi_pkg).starts_with("rej:service_wiring:")
+
+    let iso_prov = "namespace app; pub fn main() { provide { std.Unsafe } { "
+    iso_prov.push(
+        "let _ = std.tasks.fiber_spawn(|| -> () { let g: $c<fn()> = $c.null(); g() }); ",
+    )
+    iso_prov.push("} }")
+    assert fx.status(iso_prov, p_main, "app.main", fx.ffi_pkg).starts_with("rej:service_wiring:")
+
+
+    // Parallel-worker closures (`BodyAmbient.Parallel` via `Thread.spawn` and `par_map`) refuse
+    // ambient `std.Unsafe` because `std.Unsafe` is not shareable.
+    let thr_need = "namespace app; fn f(g: $c<fn(i32) -> i32>) -> i32 $u "
+    thr_need.push("{ std.sys.Thread.spawn(g, { move fp => fp(1) }) }")
+    let thr_need_st = fx.status(thr_need, p_lib, "app.f", fx.ffi_pkg)
+    assert thr_need_st.starts_with("rej:service_wiring:") && thr_need_st.contains("Shareable")
+
+    let thr_prov = "namespace app; pub fn main() { provide { std.Unsafe } { "
+    thr_prov.push("let _ = std.sys.Thread.spawn(1i32, { move x => ")
+    thr_prov.push("let g: $c<fn(i32) -> i32> = $c.null(); g(x) }); } }")
+    let thr_prov_st = fx.status(thr_prov, p_main, "app.main", fx.ffi_pkg)
+    assert thr_prov_st.starts_with("rej:service_wiring:") && thr_prov_st.contains("Shareable")
+
+    let par_need = "namespace app; fn f(xs: [i32], g: $c<fn(i32) -> i32>) -> i32 "
+    par_need.push("needs { std.tasks.Tasks, std.Unsafe } { std.tasks.par_map(xs, |x| g(x)) }")
+    let par_need_st = fx.status(par_need, p_lib, "app.f", fx.ffi_pkg)
+    assert par_need_st.starts_with("rej:service_wiring:") && par_need_st.contains("Shareable")
 }

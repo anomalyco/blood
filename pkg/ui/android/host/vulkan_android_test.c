@@ -3784,9 +3784,16 @@ static float g_metrics_size = 0.0f;
 static uint32_t g_metrics_face = 0u;
 static int g_acquire_calls = 0;
 static VkResult g_acquire_rc = VK_SUCCESS;
+static uint32_t g_acquire_index = 0u;
 static int g_present_calls = 0;
 static int g_wait_fences_calls = 0;
+static int g_wait_fences_fail_on = 0;
+static VkFence g_wait_fence_log[8];
+static int g_wait_fence_log_count = 0;
 static int g_submit_calls = 0;
+static VkResult g_submit_rc = VK_SUCCESS;
+static int g_create_fence_calls = 0;
+static int g_destroy_fence_calls = 0;
 static int g_cmd_draw_calls = 0;
 static uint32_t g_last_draw_vertices = 0u;
 static uint32_t g_last_draw_instances = 0u;
@@ -3799,10 +3806,10 @@ static int g_create_graphics_pipelines_calls = 0;
 static int g_destroy_pipeline_calls = 0;
 static VkFormat g_render_pass_format = VK_FORMAT_UNDEFINED;
 
-static VkFramebuffer g_fbs[1];
-static VkImageView g_views[1];
-static VkSemaphore g_sems[1];
-static VkFence g_img_fences[1];
+static VkFramebuffer g_fbs[3];
+static VkImageView g_views[3];
+static VkSemaphore g_sems[3];
+static VkFence g_img_fences[3];
 static VkQuadGpu g_vb_storage[2][9];
 static uint32_t draw_first[8], draw_vertices[8];
 static bool saw_icon;
@@ -3938,12 +3945,46 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_DeviceWaitIdle(VkDevice device) {
     return g_device_wait_idle_rc;
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL stub_CreateFence(
+    VkDevice device, const VkFenceCreateInfo *ci,
+    const VkAllocationCallbacks *alloc, VkFence *out) {
+    (void)device; (void)ci; (void)alloc;
+    *out = FAKE_HANDLE(VkFence, 90u + (uintptr_t)g_create_fence_calls++);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL stub_DestroyFence(
+    VkDevice device, VkFence fence, const VkAllocationCallbacks *alloc) {
+    (void)device; (void)fence; (void)alloc;
+    g_destroy_fence_calls++;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL stub_CreateSemaphore(
+    VkDevice device, const VkSemaphoreCreateInfo *ci,
+    const VkAllocationCallbacks *alloc, VkSemaphore *out) {
+    (void)device; (void)ci; (void)alloc;
+    *out = FAKE_HANDLE(VkSemaphore, 70u);
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL stub_DestroySemaphore(
+    VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks *alloc) {
+    (void)device; (void)semaphore; (void)alloc;
+}
+
 static VkResult g_wait_fences_rc = VK_SUCCESS;
 static VKAPI_ATTR VkResult VKAPI_CALL stub_WaitForFences(
     VkDevice device, uint32_t count, const VkFence *fences, VkBool32 wait_all,
     uint64_t timeout) {
-    (void)device; (void)count; (void)fences; (void)wait_all; (void)timeout;
+    (void)device; (void)wait_all; (void)timeout;
     g_wait_fences_calls++;
+    if (count > 0u && fences != NULL) {
+        if (g_wait_fence_log_count < 8) g_wait_fence_log[g_wait_fence_log_count] = fences[0];
+        g_wait_fence_log_count++;
+    }
+    if (g_wait_fences_fail_on > 0 && g_wait_fences_calls == g_wait_fences_fail_on) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     return g_wait_fences_rc;
 }
 
@@ -3959,7 +4000,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_AcquireNextImageKHR(
     (void)device; (void)swapchain; (void)timeout; (void)semaphore; (void)fence;
     g_acquire_calls++;
     if (g_acquire_rc == VK_SUCCESS || g_acquire_rc == VK_SUBOPTIMAL_KHR) {
-        if (image_index != NULL) *image_index = 0u;
+        if (image_index != NULL) *image_index = g_acquire_index;
     }
     return g_acquire_rc;
 }
@@ -3969,7 +4010,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL stub_QueueSubmit(
     VkFence fence) {
     (void)queue; (void)submit_count; (void)submits; (void)fence;
     g_submit_calls++;
-    return VK_SUCCESS;
+    return g_submit_rc;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL stub_QueuePresentKHR(
@@ -4136,10 +4177,18 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
     r->width_px = 64u;
     r->height_px = 64u;
     r->queue_family = 0u;
-    g_fbs[0] = FAKE_HANDLE(VkFramebuffer, 9u);
-    g_views[0] = FAKE_HANDLE(VkImageView, 10u);
-    g_sems[0] = FAKE_HANDLE(VkSemaphore, 11u);
-    g_img_fences[0] = VK_NULL_HANDLE;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        g_fbs[i] = FAKE_HANDLE(VkFramebuffer, 9u + i);
+        g_views[i] = FAKE_HANDLE(VkImageView, 12u + i);
+        g_sems[i] = FAKE_HANDLE(VkSemaphore, 15u + i);
+        g_img_fences[i] = VK_NULL_HANDLE;
+    }
+    g_acquire_index = 0u;
+    g_wait_fences_fail_on = 0;
+    g_wait_fence_log_count = 0;
+    g_submit_rc = VK_SUCCESS;
+    g_create_fence_calls = 0;
+    g_destroy_fence_calls = 0;
     r->framebuffers = g_fbs;
     r->image_views = g_views;
     r->render_finished = g_sems;
@@ -4159,6 +4208,11 @@ static void init_renderer(struct BloodAndroidRenderer *r) {
     }
     r->vk.WaitForFences = stub_WaitForFences;
     r->vk.ResetFences = stub_ResetFences;
+    r->vk.DeviceWaitIdle = stub_DeviceWaitIdle;
+    r->vk.CreateFence = stub_CreateFence;
+    r->vk.DestroyFence = stub_DestroyFence;
+    r->vk.CreateSemaphore = stub_CreateSemaphore;
+    r->vk.DestroySemaphore = stub_DestroySemaphore;
     r->vk.AcquireNextImageKHR = stub_AcquireNextImageKHR;
     r->vk.QueueSubmit = stub_QueueSubmit;
     r->vk.QueuePresentKHR = stub_QueuePresentKHR;
@@ -5517,6 +5571,126 @@ static int run_renderer_tests(void) {
     return 0;
 }
 
+static int test_image_fences(void) {
+    // 1. Three swapchain images with two frames in flight never wait on a reused fence.
+    struct BloodAndroidRenderer r;
+    init_renderer(&r);
+    r.image_count = 3u;
+    r.text_disabled = true;
+    g_acquire_calls = 0;
+    g_present_calls = 0;
+    g_submit_calls = 0;
+    g_wait_fences_calls = 0;
+    g_wait_fence_log_count = 0;
+    const uint32_t order[4] = { 0u, 1u, 2u, 0u };
+    for (uint32_t i = 0u; i < 4u; i++) {
+        g_acquire_index = order[i];
+        CHECK(present_frame(&r, NULL, 0u) != 0u);
+    }
+    CHECK(g_present_calls == 4);
+    CHECK(g_submit_calls == 4);
+    CHECK(g_wait_fences_calls == 6);
+    CHECK(g_wait_fence_log_count == 6);
+    CHECK(g_wait_fence_log[0] == FAKE_HANDLE(VkFence, 26u));
+    CHECK(g_wait_fence_log[1] == FAKE_HANDLE(VkFence, 27u));
+    CHECK(g_wait_fence_log[2] == FAKE_HANDLE(VkFence, 26u));
+    CHECK(g_wait_fence_log[3] == FAKE_HANDLE(VkFence, 28u));
+    CHECK(g_wait_fence_log[4] == FAKE_HANDLE(VkFence, 27u));
+    CHECK(g_wait_fence_log[5] == FAKE_HANDLE(VkFence, 29u));
+    CHECK(r.images_in_flight[0] == FAKE_HANDLE(VkFence, 27u));
+    CHECK(r.images_in_flight[1] == VK_NULL_HANDLE);
+    CHECK(r.images_in_flight[2] == FAKE_HANDLE(VkFence, 26u));
+    CHECK(r.dropped_frames == 0u);
+    CHECK(r.device_lost == false);
+
+    // 2. A failed queue submit never records the fence on the acquired image.
+    struct BloodAndroidRenderer r_submit;
+    init_renderer(&r_submit);
+    r_submit.image_count = 3u;
+    r_submit.text_disabled = true;
+    g_acquire_index = 0u;
+    g_submit_rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+    g_device_wait_idle_rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+    g_acquire_calls = 0;
+    g_submit_calls = 0;
+    g_present_calls = 0;
+    CHECK(present_frame(&r_submit, NULL, 0u) == 0u);
+    CHECK(g_acquire_calls == 1);
+    CHECK(g_submit_calls == 1);
+    CHECK(g_present_calls == 0);
+    CHECK(r_submit.device_lost == true);
+    CHECK(r_submit.images_in_flight[0] == VK_NULL_HANDLE);
+    g_submit_rc = VK_SUCCESS;
+    g_device_wait_idle_rc = VK_SUCCESS;
+
+    // 3. A failed WaitForFences never clears images_in_flight entries.
+    struct BloodAndroidRenderer r_wait;
+    init_renderer(&r_wait);
+    r_wait.image_count = 3u;
+    r_wait.text_disabled = true;
+    r_wait.images_in_flight[0] = r_wait.frames[0].in_flight;
+    g_wait_fences_calls = 0;
+    g_wait_fences_fail_on = 1;
+    g_acquire_calls = 0;
+    CHECK(present_frame(&r_wait, NULL, 0u) == 0u);
+    CHECK(r_wait.images_in_flight[0] == r_wait.frames[0].in_flight);
+    CHECK(g_acquire_calls == 0);
+    CHECK(r_wait.device_lost == false);
+
+    struct BloodAndroidRenderer r_img_wait;
+    init_renderer(&r_img_wait);
+    r_img_wait.image_count = 3u;
+    r_img_wait.text_disabled = true;
+    r_img_wait.images_in_flight[0] = FAKE_HANDLE(VkFence, 40u);
+    g_wait_fences_calls = 0;
+    g_wait_fences_fail_on = 2;
+    CHECK(present_frame(&r_img_wait, NULL, 0u) == 0u);
+    CHECK(r_img_wait.images_in_flight[0] == FAKE_HANDLE(VkFence, 40u));
+    CHECK(r_img_wait.device_lost == false);
+
+    // Image wait success clears its fence entry before a recoverable submit failure.
+    struct BloodAndroidRenderer r_img_ok;
+    init_renderer(&r_img_ok);
+    r_img_ok.image_count = 3u;
+    r_img_ok.text_disabled = true;
+    r_img_ok.images_in_flight[0] = r_img_ok.frames[1].in_flight;
+    g_acquire_index = 0u;
+    g_submit_rc = VK_ERROR_OUT_OF_HOST_MEMORY;
+    g_wait_fences_calls = 0;
+    g_wait_fence_log_count = 0;
+    CHECK(present_frame(&r_img_ok, NULL, 0u) == 0u);
+    CHECK(g_wait_fence_log_count == 3);
+    CHECK(g_wait_fence_log[1] == r_img_ok.frames[1].in_flight);
+    CHECK(r_img_ok.images_in_flight[0] == VK_NULL_HANDLE);
+    CHECK(r_img_ok.device_lost == false);
+    CHECK(r_img_ok.swapchain_dirty == true);
+    g_submit_rc = VK_SUCCESS;
+
+    // 4. vk_recover_sync still clears matching image fences and keeps other entries.
+    struct BloodAndroidRenderer r_rec;
+    init_renderer(&r_rec);
+    r_rec.image_count = 3u;
+    r_rec.images_in_flight[0] = r_rec.frames[0].in_flight;
+    r_rec.images_in_flight[1] = FAKE_HANDLE(VkFence, 40u);
+    r_rec.images_in_flight[2] = r_rec.frames[0].in_flight;
+    CHECK(vk_recover_sync(&r_rec, &r_rec.frames[0], true));
+    CHECK(r_rec.images_in_flight[0] == VK_NULL_HANDLE);
+    CHECK(r_rec.images_in_flight[1] == FAKE_HANDLE(VkFence, 40u));
+    CHECK(r_rec.images_in_flight[2] == VK_NULL_HANDLE);
+    CHECK(r_rec.frames[0].in_flight != VK_NULL_HANDLE);
+    CHECK(r_rec.frames[0].in_flight != FAKE_HANDLE(VkFence, 26u));
+    CHECK(r_rec.frames[1].in_flight == FAKE_HANDLE(VkFence, 27u));
+    CHECK(g_destroy_fence_calls == 1);
+    CHECK(g_create_fence_calls == 1);
+    g_device_wait_idle_calls = 0;
+    g_acquire_calls = 0;
+    g_present_calls = 0;
+    g_submit_calls = 0;
+    g_wait_fences_calls = 0;
+    g_wait_fence_log_count = 0;
+    return 0;
+}
+
 static int run_scene_tests(void) {
     AndroidImages store = {0};
     uint8_t rgba[4] = { 250, 140, 20, 255 };
@@ -5803,6 +5977,7 @@ int main(void) {
     if (test_multi_card()) return 1;
     if (test_card_pixel_snap()) return 1;
     if (test_incremental_images()) return 1;
+    if (test_image_fences()) return 1;
     if (run_renderer_tests()) return 1;
     return run_scene_tests();
 }
