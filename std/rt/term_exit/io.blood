@@ -3,8 +3,8 @@
 ///
 /// Every function here except the three normal-context heap helpers (`te_ensure_snap_cap`,
 /// `te_release_snaps`, `te_copy_snap_contents`) is async-signal-safe, `@overflow(wrap)` (or
-/// arithmetic-free, like `te_restore_ex`), and strictly free of allocations, `provide` blocks,
-/// locks, TLS, and implicit traps.
+/// arithmetic-free), and strictly free of allocations, `provide` blocks, locks, TLS, and implicit
+/// traps.
 namespace std.rt;
 
 @inline
@@ -659,8 +659,33 @@ priv fn te_write_all_async(fd: i32, p_in: u64, left_in: u64) needs { TermExitSig
 
 // ---- Termios cooked restoration and VT teardown ----
 
-/// Maximum `EINTR`-interrupted `tcsetattr` or `tcgetattr` attempts when restoring cooked mode.
+/// Maximum `EINTR`-interrupted `tcsetattr` or `tcgetattr` attempts when applying or reading
+/// `termios`.
 priv const COOKED_EINTR_LIMIT: i32 = 16
+
+/// Default VT drain budget (ms) for normal-exit `restore_with_mode` teardown.
+priv const NORMAL_RESTORE_BUDGET_MS: i64 = 1000
+
+/// Normalizes a failure code before storing it in sticky `TE_OFF_RESUME_ERR`, mapping `EINTR`
+/// and non-positive values to `EIO` so caller `EINTR` retry loops cannot spin forever.
+/// Async-signal-safe and arithmetic-free.
+@inline
+priv fn sticky_resume_errno(code: i32) -> i32 {
+    if code > 0 && code != std.os.EINTR { code } else { std.os.EIO }
+}
+
+/// Abort policy and restore-flag handling for `apply_termios_verified`.
+@derive(Copy)
+priv enum TermiosApply {
+    /// Restoring cooked `termios`: aborts only on crash claim and keeps restore flags intact.
+    Cooked,
+    /// Re-entering raw `termios` inside a transaction: aborts when `TE_OFF_PHASE != TE_WRITING`
+    /// (or on crash claim) and clears cooked/flags-restored bits before `tcsetattr`.
+    RawTransaction,
+    /// Re-entering raw `termios` inside `te_suspend_self`: aborts on crash claim, pending fatal
+    /// signal, or phase leaving `TE_SUSPENDING`, and clears cooked/flags-restored bits first.
+    RawResume,
+}
 
 @overflow(wrap)
 priv fn te_cooked_force(s: u64) needs { TermExitSigSys } {
@@ -677,52 +702,70 @@ priv fn te_cooked_force(s: u64) needs { TermExitSigSys } {
     }
 }
 
+/// Applies `attrs` to `tty` with `TCSANOW` and verifies via `tcgetattr`, capping both `EINTR`
+/// loops at `COOKED_EINTR_LIMIT`. Returns `0` or a positive `errno`. Async-signal-safe.
 @overflow(wrap)
-priv fn te_cooked(st: u64, s: u64) -> i32 needs { TermExitSigSys } {
-    if std.os.target() is .Windows | .Wasm { return std.os.ENOSYS }
-    let tty: i32 = te_get_fd(s, TE_CL_TTY_ENC)
-    if tty < 0i32 { return 0i32 }
-    let attrs: std.sys.TtyMode = te_load_termios(s, TE_CL_ATTRS)
+priv fn apply_termios_verified(
+    st: u64, tty: i32, attrs: std.sys.TtyMode, mode: TermiosApply,
+) -> i32 needs { TermExitSigSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return std.os.ENOSYS }
+    let (abort_mode, clear_restored): (i32, bool) = match mode {
+        .Cooked => (TE_WRITE_UNBOUNDED, false),
+        .RawTransaction => (TE_WRITE_TRANSACTION, true),
+        .RawResume => (TE_WRITE_RESUME, true),
+    }
     let set_tries: i32 = 0
     while set_tries < COOKED_EINTR_LIMIT {
-        let op: i32 = te_tty_op_enter(st)
-        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        let op = te_tty_op_enter(st)
+        if te_write_aborted(st, abort_mode) {
             te_tty_op_leave(st, op)
             return std.os.EINTR
         }
-        let rc: i32 = TermExitSigSys.tcsetattr(tty, std.os.TCSANOW, attrs)
-        let tc_errno: i32 = te_get_errno()
-        if rc == 0i32 {
-            let got: std.sys.TtyMode = te_zero_termios()
+        if clear_restored {
+            te_st_u32(st, TE_OFF_COOKED_RESTORED, 0, .Release)
+            te_st_u32(st, TE_OFF_FLAGS_RESTORED, 0, .Release)
+        }
+        let rc = TermExitSigSys.tcsetattr(tty, std.os.TCSANOW, attrs)
+        let tc_errno = te_get_errno()
+        if rc == 0 {
+            let got = te_zero_termios()
             let get_tries: i32 = 0
             let grc: i32 = -1
-            let got_errno: i32 = std.os.EINTR
+            let got_errno = std.os.EINTR
             while get_tries < COOKED_EINTR_LIMIT {
                 grc = TermExitSigSys.tcgetattr(tty, mut got)
                 got_errno = te_get_errno()
-                if grc >= 0 || got_errno != std.os.EINTR
-                    || te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32
+                if grc >= 0
+                    || got_errno != std.os.EINTR
+                    || te_write_aborted(st, abort_mode)
                 {
-                    break ()
+                    break
                 }
                 get_tries += 1
             }
             te_tty_op_leave(st, op)
-            if grc < 0i32 {
-                if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+            if grc < 0 {
+                if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, .SeqCst) != 0 {
                     return std.os.EINTR
                 }
-                return if got_errno != 0i32 { got_errno } else { std.os.EIO }
+                return if got_errno > 0 { got_errno } else { std.os.EIO }
             }
-            return if te_termios_eq(got, attrs) { 0i32 } else { std.os.EIO }
+            return if te_termios_eq(got, attrs) { 0 } else { std.os.EIO }
         }
         te_tty_op_leave(st, op)
         if tc_errno != std.os.EINTR {
-            return if tc_errno != 0 { tc_errno } else { std.os.EIO }
+            return if tc_errno > 0 { tc_errno } else { std.os.EIO }
         }
         set_tries += 1
     }
     std.os.EINTR
+}
+
+priv fn te_cooked(st: u64, s: u64) -> i32 needs { TermExitSigSys } {
+    if std.os.target() is .Windows | .Wasm { return std.os.ENOSYS }
+    let tty: i32 = te_get_fd(s, TE_CL_TTY_ENC)
+    if tty < 0i32 { return 0i32 }
+    apply_termios_verified(st, tty, te_load_termios(s, TE_CL_ATTRS), .Cooked)
 }
 
 @overflow(wrap)
@@ -778,8 +821,68 @@ priv enum ReplayBudget {
     SharedDeadline { at_ms: i64 },
 }
 
+/// Whether `rollback_resume_locked` writes VT inverse bytes when `TE_OFF_VT_RESTORED == 0`.
+@derive(Copy)
+priv enum RollbackVt { WriteIfDirty, SkipOnPipe }
+
+/// Whether `rollback_resume_locked` restores cooked `termios` only when `TE_OFF_COOKED_RESTORED`
+/// is `0`, or unconditionally whenever the slot owns a TTY.
+@derive(Copy)
+priv enum RollbackCooked { IfDirty, Always }
+
+/// Rolls back a failed or interrupted resume to cooked `termios`, VT inverse bytes (unless
+/// `SkipOnPipe`), and saved descriptor flags. Returns `(first_err, saw_epipe, saw_short)` where
+/// `first_err == 0` iff rollback completed cleanly. Async-signal-safe and arithmetic-free.
+priv fn rollback_resume_locked(
+    st: u64,
+    s: u64,
+    vt_mode: RollbackVt,
+    cooked_mode: RollbackCooked = .IfDirty,
+) -> (i32, bool, bool) needs { TermExitSigSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return (std.os.ENOSYS, false, false) }
+    let rb_err: i32 = 0
+    let saw_epipe = false
+    let saw_short = false
+    if te_get_fd(s, TE_CL_TTY_ENC) >= 0
+        && (cooked_mode is .Always || te_ld_u32(st, TE_OFF_COOKED_RESTORED, .Acquire) == 0)
+    {
+        let ce = te_cooked(st, s)
+        if ce == 0 && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, .SeqCst) == 0 {
+            te_st_u32(st, TE_OFF_COOKED_RESTORED, 1, .Release)
+        } else {
+            rb_err = if ce > 0 { ce } else { std.os.EINTR }
+        }
+        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, .SeqCst) != 0 {
+            te_cooked_force(s)
+        }
+    }
+    if te_ld_u32(st, TE_OFF_VT_RESTORED, .Acquire) == 0 {
+        if vt_mode is .WriteIfDirty && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, .SeqCst) == 0 {
+            let (ve, se, ss) = te_restore_abnormal_tail(st, s, 0)
+            saw_epipe = se
+            saw_short = ss
+            if ve == 0 && !se && !ss {
+                te_set_vt_restored(st, 1)
+            } else if rb_err == 0 {
+                rb_err = if ve > 0 { ve } else { std.os.EIO }
+            }
+        } else if rb_err == 0 {
+            rb_err = if vt_mode is .SkipOnPipe { std.os.EPIPE } else { std.os.EINTR }
+        }
+    }
+    let (pfe, flags_done) = te_restore_pair_flags(st, s, false)
+    if (pfe != 0 || !flags_done) && rb_err == 0 {
+        rb_err = if pfe > 0 { pfe } else { std.os.EIO }
+    }
+    (rb_err, saw_epipe, saw_short)
+}
+
 priv fn te_restore_ex(st: u64, s: u64, abnormal: bool) -> (i32, bool, bool) needs { TermExitSigSys } {
-    let mode: RestoreMode = if abnormal { .Abnormal } else { .Normal { budget_ms: 1000 } }
+    let mode: RestoreMode = if abnormal {
+        .Abnormal
+    } else {
+        .Normal { budget_ms: NORMAL_RESTORE_BUDGET_MS }
+    }
     restore_with_mode(st, s, mode)
 }
 
