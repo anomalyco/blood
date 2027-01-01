@@ -20,12 +20,16 @@ priv const STALE_BACKING_MESSAGE: str =
 priv const STALE_BUILD_BACKING_MESSAGE: str =
     "this build store is pinned to another or unavailable std-store; rerun `blood build` with BLOOD_VERIFY and BLOOD_STD_SNAPSHOT unset to refresh it"
 
+priv const STALE_FORMAT_MESSAGE: str =
+    "this store uses an older store format; run `blood check` to rebuild it"
+
 /// Reason a K2 store could not be opened for admission.
 enum AdmitOpenError {
     MissingHead,
     OpenFailed { message: str },
     WrongBranch,
     StaleBacking,
+    StaleFormat,
     Superseded,
 }
 
@@ -75,6 +79,7 @@ fn admit_open_error_owned(err: AdmitOpenError) -> AdmitOpenError {
         .WrongBranch => .WrongBranch
         .MissingHead => .MissingHead
         .StaleBacking => .StaleBacking
+        .StaleFormat => .StaleFormat
         .Superseded => .Superseded
     }
 }
@@ -86,6 +91,7 @@ fn admit_open_error_text(err: AdmitOpenError, store_dir: str) -> str {
         .WrongBranch => "this store belongs to another branch"
         .MissingHead => "$store_dir/HEAD: ${std.sys.IoKind.NotFound.message()}"
         .StaleBacking => STALE_BACKING_MESSAGE
+        .StaleFormat => STALE_FORMAT_MESSAGE
         .Superseded => SUPERSEDED_MSG
     }
 }
@@ -150,9 +156,20 @@ priv fn admit_apply_stale_policy(
     }
 }
 
+/// Map a `DiskFault.Corrupt` from reading `store_dir` to `.StaleFormat` when `$store_dir/HEAD`
+/// is a digest-verified envelope from an earlier store format; keep genuine damage as
+/// `.OpenFailed`.
+priv fn admit_corrupt_error(store_dir: str) -> AdmitOpenError needs { std.sys.Fs } {
+    if blood.store_v2.has_prior_format_head(store_dir) {
+        return .StaleFormat
+    }
+    .OpenFailed { message: "store recovery failed: ${blood.store_v2.DiskFault.Corrupt}" }
+}
+
 /// Read an existing K2 store's atomic `HEAD` fence without locking `owner`, replaying the store,
-/// or creating anything. Only `NotFound` maps to `.MissingHead`; every other I/O error (including
-/// `NotDir`) and `DiskFault` maps to `.OpenFailed`.
+/// or creating anything. `NotFound` maps to `.MissingHead`, a digest-verified prior-format `HEAD`
+/// maps to `.StaleFormat`, and every other I/O error (including `NotDir`) or `DiskFault` maps to
+/// `.OpenFailed`.
 priv fn admit_read_head(store_dir: str) -> Result<blood_core.PublishFence, AdmitOpenError> needs { std.sys.Fs } {
     try {
         .Ok(blood.store_v2.disk_anchor(store_dir)?.fence)
@@ -161,14 +178,15 @@ priv fn admit_read_head(store_dir: str) -> Result<blood_core.PublishFence, Admit
         std.sys.IoError { kind, path } => .Err(.OpenFailed {
             message: blood.drive_core.io_error_text(std.sys.io(kind, path), "$store_dir/HEAD"),
         })
+        blood.store_v2.DiskFault.Corrupt => .Err(admit_corrupt_error(store_dir))
         fault => .Err(.OpenFailed { message: "store recovery failed: $fault" })
     }
 }
 
 /// Verify that an existing K2 store at `store_dir` belongs to `(writer, branch)` from its atomic
 /// `HEAD` anchor alone, without locking `owner`, replaying the store, or creating anything.
-/// Returns `.None` when `HEAD` is absent or matches; fails closed with `.WrongBranch` or
-/// `.OpenFailed` otherwise.
+/// Returns `.None` when `HEAD` is absent or matches; fails closed with `.WrongBranch`,
+/// `.StaleFormat`, or `.OpenFailed` otherwise.
 priv fn admit_check_existing_branch(
     store_dir: str,
     writer: u64,
@@ -213,6 +231,35 @@ priv fn admit_open_frozen(
     .Ok(owner)
 }
 
+/// Replace a prior-format store at `store_dir` under its sibling init lock and reopen it.
+priv fn admit_rebuild_prior_store(
+    store_dir: str,
+    writer: u64,
+    branch: str,
+    backing: blood.store_v2.StdBacking,
+    head_id: blood.store_v2.HeadId,
+) -> Result<blood.store_v2.Session, AdmitOpenError> needs { std.sys.Fs, std.sys.Process } {
+    let cuts = blood.store_v2.Cuts {}
+    try {
+        let _ = blood.store_v2.reinitialize_prior_format(store_dir, writer, branch, mut cuts)?
+    } catch {
+        blood.store_v2.DiskFault.Superseded => return .Err(.Superseded)
+        std.sys.IoError { kind, path } => {
+            let detail = blood.drive_core.io_error_text(std.sys.io(kind, path), store_dir)
+            return .Err(.OpenFailed { message: "initialization failed at $detail" })
+        }
+        fault => return .Err(.OpenFailed { message: "store initialization failed: $fault" })
+    }
+    match move admit_has_head(store_dir) {
+        .Ok(true) => qv2_open(store_dir, backing, head_id)
+        .Ok(false) => match qv2_open_writer(store_dir, writer, branch, backing, head_id) {
+            .Ok(value) => .Ok(value)
+            .Err(message) => .Err(.OpenFailed { message })
+        }
+        .Err(err) => .Err(admit_open_error_owned(err))
+    }
+}
+
 /// Open a store according to `policy` without taking `Disk` or creating a parent
 /// `create_dir` (unlike `admit_open_store`; writable `.CreateIfMissing` opens still initialize
 /// an absent store via `qv2_open_writer`): frozen admissions delegate to `admit_open_frozen`;
@@ -240,6 +287,12 @@ priv fn admit_open_store_at(
     let owner = if has_head {
         match qv2_open(store_dir, backing, head_id) {
             .Ok(value) => value
+            .Err(.StaleFormat) if head is .CreateIfMissing => {
+                match admit_rebuild_prior_store(store_dir, writer, branch, backing, head_id) {
+                    .Ok(value) => value
+                    .Err(err) => return .Err(err)
+                }
+            }
             .Err(err) => return .Err(err)
         }
     } else {
@@ -279,7 +332,6 @@ priv fn admit_open_store(
     if policy.is_frozen() {
         return admit_open_frozen(store_dir, writer, branch, backing, head_id)
     }
-    let mode = head
     if create_dir is .Some(dir) {
         if head is .RequireExisting {
             match move admit_has_head(store_dir) {
@@ -297,10 +349,9 @@ priv fn admit_open_store(
                 blood.drive_core.IoFailed { path, code } => return .Err(.OpenFailed { message: blood.drive_core.io_code_text(if path != "" { path } else { dir }, code) })
             }
         }
-        if head is .RequireExisting { mode = .CreateIfMissing }
     }
     admit_open_store_at(
-        policy, store_dir, writer, branch, mode, owner_label, backing, stale, head_id,
+        policy, store_dir, writer, branch, head, owner_label, backing, stale, head_id,
     )
 }
 
@@ -709,7 +760,9 @@ priv fn admit_probe_head(
         return match admit_read_head(k2_store_dir(db)) {
             .Ok(fence) => .At(fence)
             .Err(.MissingHead) => .Absent
-            .Err(.OpenFailed | .WrongBranch | .StaleBacking | .Superseded) => .Unreadable
+            .Err(.OpenFailed | .WrongBranch | .StaleBacking | .StaleFormat | .Superseded) => {
+                .Unreadable
+            }
         }
     }
     try {
