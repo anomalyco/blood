@@ -1461,9 +1461,84 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
       assert.equal(sA.length, pA)
       assert.equal(sB.slice(pB).some(s => s.kind === EV.down), true)
       emitEvent(rB, 'pointerup', { pointerId: 3, clientX: 5, clientY: 5, target: rB })
+      // Descendant of reparented rB resolves to rB (not outer rA) for pointer and keydown.
+      const innerB = env.makeEl('div')
+      rB.appendChild(innerB)
+      const dA = sA.length, dB = sB.length
+      env.doc.activeElement = innerB
+      const escB = mkKey('Escape', innerB)
+      emitEvent(env.win, 'keydown', escB)
+      assert.equal(escB.prevented, true)
+      assert.equal(sA.length, dA)
+      assert.deepEqual(sB.slice(dB).map(s => [s.kind, s.a]), [[EV.key, 27]])
       hA.destroy(); hB.destroy()
       const hChild = await mount(child, { wasm: mod, backend: 'canvas2d' })
       hChild.destroy()
+    }
+    // 5h-bis. Sibling keydown/pointer routing walks parentNode instead of scanning all N roots.
+    {
+      const env = setupEnv()
+      const N = 12, roots = [], handles = []
+      let containsCalls = 0
+      for (let i = 0; i < N; i++) {
+        const r = env.makeRoot(100, 60)
+        const origContains = r.contains.bind(r)
+        r.contains = target => { containsCalls++; return origContains(target) }
+        roots.push(r)
+        handles.push(await mount(r, { wasm: mod, captureScroll: true, backend: 'canvas2d' }))
+      }
+      const outside = env.makeEl('input')
+      const outside2 = env.makeEl('button')
+      env.body.appendChild(outside); env.body.appendChild(outside2)
+      const mkKey = (key, target) => ({
+        key, target, defaultPrevented: false, prevented: false,
+        metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, isComposing: false, repeat: false,
+        preventDefault() { this.prevented = true; this.defaultPrevented = true },
+      })
+      // Unrelated focused input: at most 1 root.contains per mount (linear, not 2*N^2).
+      env.doc.activeElement = outside
+      containsCalls = 0
+      const k1 = mkKey('a', outside)
+      emitEvent(env.win, 'keydown', k1)
+      assert.equal(k1.prevented, false)
+      assert.equal(containsCalls <= N, true, `expected <= ${N} contains calls, got ${containsCalls}`)
+      // Distinct unrelated target and activeElement: at most 2 root.contains per mount.
+      env.doc.activeElement = outside2
+      containsCalls = 0
+      const k2 = mkKey('Escape', outside)
+      emitEvent(env.win, 'keydown', k2)
+      assert.equal(k2.prevented, false)
+      assert.equal(containsCalls <= 2 * N, true, `expected <= ${2 * N} contains calls, got ${containsCalls}`)
+      // Descendant of roots[0]: nearestSurface hits roots[0] via parentNode with 0 root.contains calls.
+      const leaf0 = env.makeEl('div')
+      roots[0].appendChild(leaf0)
+      env.doc.activeElement = leaf0
+      containsCalls = 0
+      const k3 = mkKey('Escape', leaf0)
+      emitEvent(env.win, 'keydown', k3)
+      assert.equal(k3.prevented, true)
+      assert.equal(containsCalls, 0)
+      containsCalls = 0
+      emitEvent(roots[0], 'pointerdown', { pointerId: 9, button: 0, isPrimary: true, clientX: 4, clientY: 4, target: leaf0, preventDefault() {} })
+      emitEvent(roots[0], 'pointerup', { pointerId: 9, clientX: 4, clientY: 4, target: leaf0 })
+      assert.equal(containsCalls, 0)
+      // Non-Node object with a parentNode property is ignored when global Node is defined.
+      const prevNode = Object.getOwnPropertyDescriptor(globalThis, 'Node')
+      try {
+        function FakeNode() {}
+        Object.defineProperty(globalThis, 'Node', { value: FakeNode, configurable: true, writable: true })
+        let readParent = false
+        const spoof = { get parentNode() { readParent = true; return roots[0] } }
+        env.doc.activeElement = null
+        const k4 = mkKey('Escape', spoof)
+        emitEvent(env.win, 'keydown', k4)
+        assert.equal(k4.prevented, false)
+        assert.equal(readParent, false)
+      } finally {
+        if (prevNode) Object.defineProperty(globalThis, 'Node', prevNode)
+        else delete globalThis.Node
+      }
+      for (const h of handles) h.destroy()
     }
     {
       const ID_F = 0x303n, enc = new TextEncoder()

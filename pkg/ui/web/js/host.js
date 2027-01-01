@@ -1036,12 +1036,13 @@ const nodeContains = (a, b) => {
   return false
 }
 const nearestSurface = (surfaces, node) => {
-  if (!node) return null
-  let best = null
-  for (const s of surfaces) {
-    if (nodeContains(s, node) && (!best || nodeContains(best, s))) best = s
+  if (!node || typeof node !== 'object' || surfaces.size === 0) return null
+  if (surfaces.has(node)) return node
+  if (typeof Node !== 'undefined' && !(node instanceof Node)) return null
+  for (let cur = node.parentNode; cur && typeof cur === 'object'; cur = cur.parentNode) {
+    if (surfaces.has(cur)) return cur
   }
-  return best
+  return null
 }
 
 export async function mount(root, opts = {}) {
@@ -1803,9 +1804,11 @@ async function attachHost(surface, cfg, previewNodes) {
       sync?.noteTab(isTab ? e : false)
       const active = document.activeElement
       const targetOwner = nearestSurface(surfaces, e.target)
-      const activeOwner = nearestSurface(surfaces, active)
+      const activeOwner = active === e.target ? targetOwner : nearestSurface(surfaces, active)
       const targetIn = targetOwner === surface || (targetOwner === null && inSurface(e.target))
-      const activeIn = activeOwner === surface || (activeOwner === null && inSurface(active))
+      const activeIn = active === e.target
+        ? targetIn
+        : (activeOwner === surface || (activeOwner === null && inSurface(active)))
       const otherOwns = (targetOwner !== null && targetOwner !== surface)
         || (activeOwner !== null && activeOwner !== surface)
       const allowRoot = preview && captureScroll && !otherOwns
