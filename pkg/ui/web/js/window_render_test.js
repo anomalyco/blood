@@ -9991,4 +9991,238 @@ await withGpuTextureUsage(async () => {
   }
 }
 
+// 40. openWindow skips plane pulls and decoding on FLAG_UNCHANGED, refreshes views on memory.grow,
+// and invalidates the cache on dirty/quit/mismatch/short-read/error steps.
+{
+  const enc = new TextEncoder()
+  const textSrc = enc.encode('hello world')
+  const nameSrc = enc.encode('ok')
+  const reads = { quads: 0, runs: 0, text: 0, controls: 0, names: 0, surfaces: 0 }
+  const totalReads = () => Object.values(reads).reduce((a, b) => a + b, 0)
+  let quadByte = 0x11
+  let quadReturn = null
+  let stepOk = 1
+  let growInStep = false
+  let growInEdit = false
+  const extra = { runs: 1, controls: 1, names: nameSrc.length, anchor: 1, caret: 2, glass: 1, glyph: 2 }
+
+  const fake = makeFakeWasm({
+    read_surface_quads(_h, ptr, cap) {
+      reads.quads++
+      if (quadReturn !== null) {
+        const ret = quadReturn(cap)
+        quadReturn = null
+        return ret
+      }
+      new Uint8Array(fake.memory.buffer, ptr, fake.headerState.quads * STRIDE.quad).fill(quadByte)
+      return fake.headerState.quads
+    },
+    read_surface_runs(_h, ptr) {
+      reads.runs++
+      new Uint8Array(fake.memory.buffer, ptr, STRIDE.run).fill(0)
+      const dv = new DataView(fake.memory.buffer, ptr, STRIDE.run)
+      dv.setUint32(RUN.byteOff, 0, true)
+      dv.setUint32(RUN.byteLen, 5, true)
+      dv.setUint16(RUN.sizeMilli, 14 * 64, true)
+      return 1
+    },
+    read_surface_text(_h, ptr) {
+      reads.text++
+      new Uint8Array(fake.memory.buffer, ptr, textSrc.length).set(textSrc)
+      return textSrc.length
+    },
+    read_surface_controls(_h, ptr) {
+      reads.controls++
+      new Uint8Array(fake.memory.buffer, ptr, STRIDE.control).fill(0)
+      const dv = new DataView(fake.memory.buffer, ptr, STRIDE.control)
+      dv.setBigUint64(A11Y.id, 7n, true)
+      dv.setUint8(A11Y.role, ROLE.button)
+      dv.setUint32(A11Y.labelAt, 0, true)
+      dv.setUint32(A11Y.labelLen, nameSrc.length, true)
+      return 1
+    },
+    read_surface_names(_h, ptr) {
+      reads.names++
+      new Uint8Array(fake.memory.buffer, ptr, nameSrc.length).set(nameSrc)
+      return nameSrc.length
+    },
+    read_surface_surfaces(_h, ptr) {
+      reads.surfaces++
+      new Uint8Array(fake.memory.buffer, ptr, STRIDE.surface).fill(0)
+      const dv = new DataView(fake.memory.buffer, ptr, STRIDE.surface)
+      dv.setUint32(SURFACE.slotId, 9, true)
+      dv.setUint32(SURFACE.flags, SURFACE_VISIBLE, true)
+      return 1
+    },
+  })
+  const baseStep = fake.exports.step_surface
+  fake.exports.step_surface = (h, nowNs, kind, mods, a, b, headerPtr) => {
+    if (growInStep) { growInStep = false; fake.memory.grow(1) }
+    if (!stepOk) return 0
+    baseStep(h, nowNs, kind, mods, a, b, headerPtr)
+    const dv = new DataView(fake.memory.buffer, headerPtr, 128)
+    dv.setUint32(HEADER.runs, extra.runs, true)
+    dv.setUint32(HEADER.controls, extra.controls, true)
+    dv.setUint32(HEADER.nameBytes, extra.names, true)
+    dv.setUint32(HEADER.selectionAnchor, extra.anchor, true)
+    dv.setUint32(HEADER.selectionCaret, extra.caret, true)
+    dv.setUint32(HEADER.glassLayers, extra.glass, true)
+    dv.setUint32(HEADER.glyphLayers, extra.glyph, true)
+    return 1
+  }
+  const baseEdit = fake.exports.edit_surface
+  fake.exports.edit_surface = (...args) => {
+    if (growInEdit) { growInEdit = false; fake.memory.grow(1) }
+    return baseEdit(...args)
+  }
+
+  Object.assign(fake.headerState, {
+    flags: FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE,
+    quads: 1,
+    textBytes: textSrc.length,
+    surfaces: 1,
+    focus: 7n,
+    focusRev: 3n,
+    focusValueAt: 6,
+    focusValueLen: 5,
+  })
+
+  await withMockWasm(fake.exports, async () => {
+    const win = await openWindow(new Uint8Array(0), 200, 100, true)
+
+    // First step still pulls every non-empty plane even when FLAG_UNCHANGED is set.
+    const f1 = win.step(1)
+    assert.equal(totalReads(), 6)
+    assert.equal(f1.unchanged, true)
+    assert.equal(f1.quads[0], 0x11)
+    assert.equal(f1.runs[0].text, 'hello')
+    assert.equal(f1.controls[0].name, 'ok')
+    assert.equal(f1.surfaces[0].slotId, 9)
+    assert.equal(f1.focusValue, 'world')
+
+    // Matching FLAG_UNCHANGED skips all pulls and reuses views/decoded arrays while updating scalars.
+    quadByte = 0x22
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_RING | FLAG_MODAL | FLAG_ANIMATING
+    fake.headerState.focusRev = 4n
+    extra.anchor = 3; extra.caret = 5; extra.glass = 2; extra.glyph = 3
+    const f2 = win.step(2)
+    assert.equal(totalReads(), 6)
+    assert.equal(f2.quads, f1.quads)
+    assert.equal(f2.text, f1.text)
+    assert.equal(f2.runBytes, f1.runBytes)
+    assert.equal(f2.runs, f1.runs)
+    assert.equal(f2.controls, f1.controls)
+    assert.equal(f2.surfaces, f1.surfaces)
+    assert.equal(f2.focusValue, 'world')
+    assert.deepEqual(f2.selection, [3, 5])
+    assert.equal(f2.ring, true)
+    assert.equal(f2.modal, true)
+    assert.equal(f2.wakeup.kind, 'now')
+    assert.equal(f2.glassLayers, 2)
+    assert.equal(f2.glyphLayers, 3)
+    assert.equal(f2.focusRev, 4n)
+
+    // Intervening edit() uses updated lastFocusRev and memory.grow refreshes views without pulling.
+    growInEdit = true
+    assert.equal(win.edit(2.5, 7n, EDIT_OP.select, 0, 0, ''), true)
+    assert.equal(fake.calls.edits.at(-1).basis, 4n)
+    const f3 = win.step(3)
+    assert.equal(totalReads(), 6)
+    assert.notEqual(f3.quads, f2.quads)
+    assert.equal(f3.quads.buffer, fake.memory.buffer)
+    assert.equal(f3.quads.byteLength, STRIDE.quad)
+    assert.equal(f3.quads[0], 0x11)
+    assert.equal(f3.memoryBytes, fake.memory.buffer.byteLength)
+    assert.equal(f3.runs, f1.runs)
+    assert.equal(f3.controls, f1.controls)
+
+    // memory.grow inside step_surface also refreshes borrowed views with zero pulls.
+    growInStep = true
+    const f4 = win.step(4)
+    assert.equal(totalReads(), 6)
+    assert.notEqual(f4.quads, f3.quads)
+    assert.equal(f4.quads.buffer, fake.memory.buffer)
+    assert.equal(f4.quads[0], 0x11)
+    assert.equal(f4.memoryBytes, fake.memory.buffer.byteLength)
+
+    // Dirty step re-pulls and returns fresh arrays/bytes.
+    fake.headerState.flags = FLAG_HAS_FOCUS_VALUE
+    const f5 = win.step(5)
+    assert.equal(totalReads(), 12)
+    assert.equal(f5.quads[0], 0x22)
+    assert.notEqual(f5.controls, f1.controls)
+    assert.notEqual(f5.runs, f1.runs)
+
+    // Changed focus-value range or plane count with FLAG_UNCHANGED still re-pulls.
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
+    fake.headerState.focusValueAt = 0
+    const f6 = win.step(6)
+    assert.equal(totalReads(), 18)
+    assert.equal(f6.focusValue, 'hello')
+
+    fake.headerState.quads = 2
+    quadByte = 0x33
+    const f7 = win.step(7)
+    assert.equal(totalReads(), 24)
+    assert.equal(f7.count, 2)
+    assert.equal(f7.quads[0], 0x33)
+
+    // Short and over reads are not cached; next FLAG_UNCHANGED step retries until complete.
+    fake.headerState.flags = FLAG_HAS_FOCUS_VALUE
+    quadReturn = () => 1
+    assert.equal(win.step(8).count, 1)
+    assert.equal(totalReads(), 30)
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
+    quadReturn = cap => cap + 1
+    assert.equal(win.step(9).count, 0)
+    assert.equal(totalReads(), 36)
+    assert.equal(win.step(10).count, 2)
+    assert.equal(totalReads(), 42)
+    assert.equal(win.step(11).count, 2)
+    assert.equal(totalReads(), 42)
+
+    // Rejected step, bad ABI, failed alloc, and invalid focus-value range all drop the cache.
+    stepOk = 0
+    assert.throws(() => win.step(12), /Surface rejected frame/)
+    stepOk = 1
+    win.step(13)
+    assert.equal(totalReads(), 48)
+
+    fake.headerState.abi = ABI_VERSION + 1
+    assert.throws(() => win.step(14), /Unsupported ui_web ABI version/)
+    fake.headerState.abi = ABI_VERSION
+    win.step(15)
+    assert.equal(totalReads(), 54)
+
+    // Grow quads past initial cap (16) and fail alloc after blood_free clears plane.ptr.
+    fake.headerState.quads = 20
+    fake.setFailNextAlloc()
+    assert.throws(() => win.step(16), /Wasm allocation failed/)
+    fake.headerState.quads = 2
+    const f17 = win.step(17)
+    assert.equal(totalReads(), 60)
+    assert.equal(f17.count, 2)
+    assert.equal(f17.quads.byteLength, 2 * STRIDE.quad)
+
+    fake.headerState.focusValueLen = 99
+    assert.throws(() => win.step(18), /Invalid focus value range/)
+    fake.headerState.focusValueLen = 5
+    const before19 = totalReads()
+    assert.equal(win.step(19).focusValue, 'hello')
+    assert.equal(totalReads(), before19 + 6)
+
+    // FLAG_QUIT suppresses FLAG_UNCHANGED and does not populate the cache.
+    fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
+    const fq = win.step(20)
+    assert.equal(fq.quit, true)
+    assert.equal(fq.unchanged, false)
+    assert.equal(totalReads(), before19 + 12)
+    fake.headerState.flags = FLAG_UNCHANGED
+    win.step(21)
+    assert.equal(totalReads(), before19 + 18)
+
+    win.close()
+  })
+}
+
 console.log('window_render_test: ok')
