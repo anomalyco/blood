@@ -1,0 +1,202 @@
+/// Tests for POSIX runtime-worker signal masking and permanent spawn-refusal latching.
+namespace std.rt
+
+priv fn sp_zero_page() -> u64 {
+    let p = rt_alloc_host(POOL_PAGE_BYTES)
+    assert p != 0
+    zero_bytes(p, POOL_PAGE_BYTES)
+    p
+}
+
+priv fn sp_read_sigmask() -> std.sys.SigSet {
+    let empty = std.sys.SigSet { words: [0u64; 16] }
+    let cur = std.sys.SigSet { words: [0u64; 16] }
+    if std.os.target() is .Windows | .Wasm { return cur }
+    let how = if std.os.target_os() == 0u8 { 0i32 } else { 1i32 }
+    let rc = provide { ThreadSys } { ThreadSys.sigmask(how, empty, mut cur) }
+    assert rc == 0
+    cur
+}
+
+@inline
+priv fn sp_sig_bit(signo: u64) -> u64 {
+    1u64 << (signo - 1)
+}
+
+test "permanent spawn-refusal errnos latch POOL_SPAWN_DENIED without backoff or idle retirement" {
+    if std.perf.steps() != 0 { return }
+    assert pool_spawn_errno_permanent(std.os.EPERM)
+    assert pool_spawn_errno_permanent(std.os.EACCES)
+    assert pool_spawn_errno_permanent(std.os.ENOSYS)
+    assert !pool_spawn_errno_permanent(std.os.EAGAIN)
+    assert !pool_spawn_errno_permanent(std.os.ENOMEM)
+    assert !pool_spawn_errno_permanent(0)
+
+    // Transient EAGAIN still records BASE_CAP and arms backoff without sealing.
+    let p_tmp = sp_zero_page()
+    defer rt_free_host(p_tmp)
+    std.rt.atomic_store_at<u64>(p_tmp + POOL_WIDTH_OFF, 8, .Release)
+    std.rt.atomic_store_at<u64>(p_tmp + POOL_TARGET_OFF, 4, .Release)
+    std.rt.atomic_store_at<u64>(p_tmp + POOL_SPAWNED_OFF, 2, .Release)
+    std.rt.atomic_store_at<u64>(p_tmp + POOL_FAULT_SPAWN_OFF, 1, .SeqCst)
+    assert !pool_spawn_thread_on(p_tmp, 2, 0)
+    assert !pool_spawn_sealed(p_tmp)
+    pool_cap_shrink_locked(p_tmp, 2)
+    assert std.rt.atomic_load_at<u64>(p_tmp + POOL_BASE_CAP_OFF, .Acquire) == 8
+    assert std.rt.atomic_load_at<u64>(p_tmp + POOL_SPAWN_RETRY_NS_OFF, .Acquire) != 0
+
+    // Each permanent refusal errno latches the seal, skips later fault/OS probes, clears backoff,
+    // and keeps idle carriers and blocking workers from retiring or retrying.
+    for code in [std.os.EPERM, std.os.EACCES, std.os.ENOSYS] {
+        let p = sp_zero_page()
+        defer rt_free_host(p)
+        std.rt.atomic_store_at<u64>(p + POOL_WIDTH_OFF, 8, .Release)
+        std.rt.atomic_store_at<u64>(p + POOL_TARGET_OFF, 2, .Release)
+        std.rt.atomic_store_at<u64>(p + POOL_BASE_CAP_OFF, 8, .Release)
+        std.rt.atomic_store_at<u64>(p + POOL_BASE_TARGET_OFF, 4, .Release)
+        std.rt.atomic_store_at<u64>(p + POOL_SPAWNED_OFF, 3, .Release)
+        // Before sealing, slot 2 (above target 2 with live slot 1) is eligible to retire.
+        assert pool_slot_may_retire_on(p, 2)
+
+        std.rt.atomic_store_at<u32>(p + POOL_FAULT_SPAWN_ERRNO_OFF, code.to_u32(), .Release)
+        std.rt.atomic_store_at<u64>(p + POOL_FAULT_SPAWN_OFF, 2, .SeqCst)
+        assert !pool_spawn_thread_on(p, 3, 0)
+        assert pool_spawn_sealed(p)
+        // Even before `pool_cap_seal_locked` runs (e.g. denial latched by `OffPoolTasks`),
+        // advertised carrier limit and effective width clamp to already-spawned slots.
+        assert pool_carrier_limit_on(p) == 3
+        assert std.rt.atomic_load_at<u64>(p + POOL_FAULT_SPAWN_OFF, .SeqCst) == 1
+
+        // A second attempt returns false immediately without even consuming the remaining fault.
+        assert !pool_spawn_thread_on(p, 3, 0)
+        assert std.rt.atomic_load_at<u64>(p + POOL_FAULT_SPAWN_OFF, .SeqCst) == 1
+        assert spawn_worker_raw_on(p, 0, 0) == std.os.EPERM
+        assert pool_rescue_start_commit(p, 100)
+
+        pool_cap_shrink_locked(p, 3)
+        assert std.rt.atomic_load_at<u64>(p + POOL_WIDTH_OFF, .Acquire) == 3
+        assert std.rt.atomic_load_at<u64>(p + POOL_TARGET_OFF, .Acquire) == 2
+        assert std.rt.atomic_load_at<u64>(p + POOL_BASE_CAP_OFF, .Acquire) == 0
+        assert std.rt.atomic_load_at<u64>(p + POOL_BASE_TARGET_OFF, .Acquire) == 0
+        assert std.rt.atomic_load_at<u64>(p + POOL_SPAWN_RETRY_NS_OFF, .Acquire) == 0
+        assert std.rt.atomic_load_at<u64>(p + POOL_SPAWN_BACKOFF_OFF, .Acquire) == 0
+        assert !pool_spawn_may_recover(p)
+        assert !pool_replace_due(p)
+        assert !pool_slot_may_retire_on(p, 2)
+
+        // Blocking pool reflects the seal: cap equals live total, no deferred retry is armed.
+        std.rt.atomic_store_at<u64>(p + BLK_TOTAL_OFF, 1, .SeqCst)
+        std.rt.atomic_store_at<u64>(p + BLK_QUEUED_OFF, 2, .SeqCst)
+        assert blocking_cap_at(p) == 1
+        assert !blocking_spawn_retry_ok(p)
+        assert !blocking_spawn_room_ok(p)
+        assert blocking_starved_at_locked(p)
+        blocking_spawn_fail_arm_locked(p)
+        assert std.rt.atomic_load_at<u64>(p + BLK_SPAWN_FAIL_OFF, .Acquire) == 1
+        assert std.rt.atomic_load_at<u64>(p + BLK_SPAWN_DEFERRED_OFF, .Acquire) == 0
+        assert std.rt.atomic_load_at<u64>(p + BLK_SPAWN_RETRY_NS_OFF, .Acquire) == 0
+        assert blocking_spawn_retry_wait_ns(p) == 0
+    }
+
+    // Sealing with zero live detached workers clears capacity and flags stranded on replace.
+    let p_dead = sp_zero_page()
+    defer rt_free_host(p_dead)
+    std.rt.atomic_store_at<u64>(p_dead + POOL_WIDTH_OFF, 4, .Release)
+    std.rt.atomic_store_at<u64>(p_dead + POOL_SPAWNED_OFF, 1, .Release)
+    pool_spawn_latch_denied(p_dead)
+    assert !pool_has_worker_capacity_on(p_dead)
+    pool_replace_backoff_locked(p_dead)
+    assert std.rt.atomic_load_at<u64>(p_dead + POOL_REPLACE_PENDING_OFF, .Acquire) == 0
+    assert std.rt.atomic_load_at<u64>(p_dead + POOL_STRANDED_OFF, .Acquire) == 1
+}
+
+test "POSIX pool workers block async signals, keep sync traps and SIGPROF unblocked, and preserve child masks" {
+    if std.os.target() is .Windows | .Wasm || std.perf.steps() != 0 { return }
+    let parent_before = sp_read_sigmask()
+    let is_linux = std.os.target_os() == 0u8
+    let sigusr1: u64 = if is_linux { 10 } else { 30 }
+    let sigterm: u64 = 15
+    let sigint: u64 = 2
+    let sigsegv: u64 = 11
+    let sigbus: u64 = if is_linux { 7 } else { 10 }
+    let sigfpe: u64 = 8
+    let sigill: u64 = 4
+    let sigprof: u64 = 27
+
+    let (can_spawn, ran_on_worker, wmask, cleared_mask) = provide { std.tasks.Tasks.Live } {
+        let cap = std.tasks.Tasks.carrier_limit()
+        let rx = std.sync.Channel.new<u64>(1)
+        let res = scope {
+            let main_tid = pool_tid()
+            let t = fork {
+                let on_worker = pool_tid() != main_tid
+                let m = sp_read_sigmask()
+                let cm = m
+                worker_sigmask_clear_added(mut cm)
+                let _ = rx.try_send(1)
+                (on_worker, m, cm)
+            }
+            // Wait on the channel before joining so slot 0 does not help the job inline.
+            if cap >= 2 {
+                let _ = rx.recv() ?? 0
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Channel.release(move rx)
+        (cap >= 2, res.0, res.1, res.2)
+    }
+    let parent_after = sp_read_sigmask()
+    assert parent_after.words[0] == parent_before.words[0]
+    assert !worker_sigmask_active()
+    if can_spawn { assert ran_on_worker }
+
+    if ran_on_worker {
+        let w0 = wmask.words[0]
+        assert (w0 & sp_sig_bit(sigint)) != 0
+        assert (w0 & sp_sig_bit(sigterm)) != 0
+        assert (w0 & sp_sig_bit(sigusr1)) != 0
+        // Synchronous traps and SIGPROF are never newly blocked by the runtime.
+        for s in [sigsegv, sigbus, sigfpe, sigill, sigprof] {
+            let bit = sp_sig_bit(s)
+            if (parent_before.words[0] & bit) == 0 {
+                assert (w0 & bit) == 0
+            }
+        }
+        // Clearing runtime-added bits restores signals that were unblocked before pool spawn.
+        if (parent_before.words[0] & sp_sig_bit(sigterm)) == 0 {
+            assert (cleared_mask.words[0] & sp_sig_bit(sigterm)) == 0
+        }
+        if (parent_before.words[0] & sp_sig_bit(sigusr1)) == 0 {
+            assert (cleared_mask.words[0] & sp_sig_bit(sigusr1)) == 0
+        }
+    }
+
+    // Spawn a real child from a pool worker when SIGTERM is unblocked on the parent and confirm
+    // the child still dies to SIGTERM instead of inheriting the worker's blocked mask.
+    if (parent_before.words[0] & sp_sig_bit(sigterm)) == 0 {
+        let child_killed = provide { std.tasks.Tasks.Live, std.sys.SystemProcess } {
+            let cap = std.tasks.Tasks.carrier_limit()
+            let rx = std.sync.Channel.new<u64>(1)
+            let ok = scope {
+                let t = fork {
+                    let cmd = std.sys.command("/bin/sh")
+                    std.sys.arg(mut cmd, "-c")
+                    std.sys.arg(mut cmd, "kill -TERM $$$$; exit 0")
+                    let killed = match (try std.sys.Process.run_status(cmd)) {
+                        .Ok(out) => out.status is std.sys.Exit.Signal { number } && number == std.os.SIGTERM.to_u8(),
+                        .Err(_) => false,
+                    }
+                    let _ = rx.try_send(1)
+                    killed
+                }
+                if cap >= 2 {
+                    let _ = rx.recv() ?? 0
+                }
+                std.tasks.Task.join_ok(move t)
+            }
+            std.sync.Channel.release(move rx)
+            ok
+        }
+        assert child_killed
+    }
+}
