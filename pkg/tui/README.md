@@ -1,6 +1,6 @@
 # tui
 
-Whole-cell integer retained-frame TUI toolkit (`tui`, `tui.kit`, and low-level `tui.engine`; `caps: [.Env]`, zero C sources, no dependency on `pkg/ui`). Built on `pkg/terminal`, `pkg/ui/tokens`, `pkg/ui/doc`, and `pkg/fuzzy`, reusing slab collections across frames with integer-only layout coordinates and direct `Copy` value types.
+Whole-cell integer retained-frame TUI toolkit (`tui` and `tui.kit`; `caps: [.Env]`, zero C sources, no dependency on `pkg/ui`). Built on `pkg/terminal`, `pkg/ui/tokens`, `pkg/ui/doc`, and `pkg/fuzzy`, reusing slab collections across frames with integer-only layout coordinates and direct `Copy` value types.
 
 ## First program
 
@@ -91,7 +91,7 @@ test "the button adds one" {
 - `style.blood`, `theme.blood` — typed whole-cell `Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`, `Style`, `Box`, `Scroll`, `Overlay`, leaf `*Options`, and pre-resolved non-`Copy` `Theme` (`InkPen`)
 - `view.blood`, `leaves.blood` - declarative `View<Msg>` builder with `defer`-scoped trailing-brace containers (transparent unkeyed `box`, `row`, `col`, explicit `box_keyed`, `row_keyed`, `col_keyed`, `scroll`, `overlay`, and `keyed` with `K: std.Hash` keys, plus `rich` and `with_theme`), flat labeled options with full domain field names (`width`, `height`, `foreground`, `background`, `padding`, `border_color`), linear `Group`/`IdScope`, `RichGroup`, and `()`-returning leaves (including `canvas` and `input_box`; read `v.last_id()` when needed)
 - `canvas.blood` - `Canvas`, `PaintLayer`, and `PaintPass` (`rect`, `inner_rect`) for custom canvas and base-layer painting
-- `runtime.blood` — headless and hosted `Runtime<Msg>`, getters/setters, and retained-frame query helpers
+- `runtime.blood` - headless and hosted `Runtime<Msg>`, `Action`, `Hit`, `NodeKind`, getters/setters, and retained-frame query helpers
 - `commands.blood` — `ui.tokens.KeyChord` matching and command-palette fuzzy filtering
 - `input.blood` — `ui.doc`-backed `TextInputState`, `TextInputOptions`, `text_input`, and `text_input_themed`
 - `vlist.blood` — Fenwick-tree virtualized variable-height list (`VList`, `Seek`, `VisibleRange`)
@@ -101,8 +101,8 @@ test "the button adds one" {
   - `dialog.blood` — `ConfirmOptions` (`modal` takes `tui.Overlay` directly), `modal`, `confirm_dialog`
   - `feedback.blood` — `ToastKind`, `SpinnerStyle`, `spinner_glyph`, `toast`
   - `table.blood` — `TableCol`, `TableSort`, `TableState`, width resolution, `table_header`, `table_row`, `table_cell`
-- `engine/` (`namespace tui.engine`, plus `namespace tui` `Runtime` host/settle methods):
-  - `packed.blood`, `slab.blood` — 16-byte packed `TuiStyle`, SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `NodeKind`, `RichSpan`, `Hit`, and slot tables
+- `engine/` (`priv` internals in `namespace tui`, plus `Runtime` host/settle methods):
+  - `packed.blood`, `slab.blood` - 16-byte packed `TuiStyle`, SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `RichSpan`, `NodeHit`, and slot tables
   - `metrics.blood`, `measure.blood`, `flex.blood`, `place.blood`, `hit.blood` — whole-cell integer layout and overlay-aware hit testing
   - `scratch.blood`, `text.blood`, `widgets.blood`, `raster.blood`, `surface.blood` -
     `terminal.Grid` rasterizer (allocation-free on warm frames with reused `PaintScratch`)
