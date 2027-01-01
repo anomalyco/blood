@@ -4,7 +4,6 @@
 
 ## Files
 
-- `scalar.blood`: shared fixed-width `Scalar` enum
 - `bridge_derive.blood`, `crossing.blood` — derive expansion and ABI crossing checks
 - `c/rules.blood` (`namespace abi.c`): shared C11 scalar spellings and `@repr(transparent)` struct-wrapping rules
 - `c/syntax.blood` (`namespace abi.c`): shared C/C++ lexical, identifier, guard, declarator, and prelude helpers
