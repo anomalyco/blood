@@ -591,7 +591,7 @@ resolve_pgo_train_jobs() {
         esac
         _rtj_val=${_rtj_raw#"${_rtj_raw%%[!0]*}"}
         [ -n "$_rtj_val" ] || die "BLOOD_PGO_TRAIN_JOBS must be a positive integer: '$_rtj_raw'"
-        # PoolTasks ignores BLOOD_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
+        # Tasks.Live ignores BLOOD_THREADS above POOL_MAX_SLOTS (4096) and falls back to cpu_count.
         if [ "${#_rtj_val}" -gt 4 ] || [ "$_rtj_val" -gt 4096 ]; then
             die "BLOOD_PGO_TRAIN_JOBS must be at most 4096: '$_rtj_raw'"
         fi

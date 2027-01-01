@@ -82,7 +82,7 @@ test "the button adds one" {
 - **Drawing:** `draw` describes the whole screen from the state, and `tui` works out what to send to the terminal.
 - **Input:** the first control that can take the focus starts with it, and Tab moves it to the next. Enter, Space or a left click presses a button, and its message goes to `update`. Every event that sent no message goes to `on_key`. Some terminals also report when a key is released, which `tui.matches_chord` ignores. Ctrl-C quits if `on_key` returns `.None` for it.
 - **Size:** `80, 24` is only a starting size. `tui.run` reads the terminal's real size and follows it when the window changes.
-- **Updates from a task:** take `let waker = wake.waker()` before `tui.run`. The task sends a message to `inbox`, then calls `waker.wake()`. Put the `fork` and `tui.run` inside a `scope`. After `tui.run`, call `std.sync.Channel.close(inbox)`, then join the task: `send` now returns an error, which tells a task that loops to stop. `main` also provides `std.tasks.PoolTasks` and `terminal.TermWakeSys`.
+- **Updates from a task:** take `let waker = wake.waker()` before `tui.run`. The task sends a message to `inbox`, then calls `waker.wake()`. Put the `fork` and `tui.run` inside a `scope`. After `tui.run`, call `std.sync.Channel.close(inbox)`, then join the task: `send` now returns an error, which tells a task that loops to stop. `main` also provides `std.tasks.Tasks.Live` and `terminal.TermWakeSys`.
 - **Tests:** `tui.TestApp` draws into memory, so `blood test` needs no terminal.
 
 ## Key files
