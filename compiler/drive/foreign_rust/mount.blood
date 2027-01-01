@@ -1,0 +1,392 @@
+/// Sealed K2 foreign-snapshot persistence (`blood.store_v2.envelope` / `open_envelope` inside
+/// `blood.host.StageDir`) and `stage_mounted` name binding under `PackageTrust.Foreign`.
+///
+/// Mirrors `compiler/drive/std_sysroot/`'s write-manifest-last publication discipline while staying
+/// strictly outside `PackageTrust.Std` and `blood.is_platform`. Callers pass an explicit snapshot
+/// directory; when the driver later materializes a persistent per-store bucket automatically, it
+/// must register that bucket with `blood cache prune` (`compiler/drive/cache/ws_prune.blood`).
+namespace blood.drive
+
+/// Manifest filename written last inside a sealed foreign snapshot directory.
+priv const FOREIGN_MANIFEST_NAME: str = "foreign.k2"
+/// Semantic-interface envelope filename inside a sealed foreign snapshot directory.
+priv const FOREIGN_INTERFACE_NAME: str = "interface.k2"
+/// Native-artifact (layouts and thunk symbols) envelope filename inside a sealed snapshot directory.
+priv const FOREIGN_ARTIFACT_NAME: str = "artifact.k2"
+
+/// Maximum byte size of a sealed `foreign.k2` manifest envelope (1 MiB).
+priv const FOREIGN_MANIFEST_LIMIT: u64 = 1024u64 * 1024u64
+/// Maximum byte size of a sealed `interface.k2` or `artifact.k2` envelope (matches `store_v2`).
+priv const FOREIGN_PAYLOAD_LIMIT: u64 = blood.store_v2.MAX_FRAME + blood.store_v2.ENVELOPE_OVERHEAD
+
+priv fn fr_fs_fault(err: blood.host.FsError) -> ForeignRustFault {
+    let why = match err.kind {
+        .InvalidLeaf => "invalid filename"
+        .Symlink => "symbolic link refused"
+        .NotDirectory => "not a directory"
+        .NotRegular => "not a regular file"
+        .InsecurePermissions => "insecure directory or file permissions"
+        .HardLinked => "hard-linked file refused"
+        .MissingFileId => "missing file identity"
+        .IdentityChanged => "file identity changed during open"
+        .TimedOut => "operation timed out"
+        .TooLarge => "file exceeds size limit"
+        .Exists => "already exists"
+        .NotFound => "not found"
+        .Unsupported => "unsupported filesystem operation"
+        .Io(k) => k.message()
+    }
+    ForeignRustFault.Io { path: err.path.clone(), why }
+}
+
+priv fn fr_pack_envelope(tag: str, raw: [u8], what: str) -> Vec<u8> fails { ForeignRustFault } {
+    if raw.len() > blood.store_v2.MAX_FRAME {
+        fail ForeignRustFault.TooLarge {
+            what: what.clone(),
+            len: raw.len(),
+            limit: blood.store_v2.MAX_FRAME,
+        }
+    }
+    blood.store_v2.envelope(tag, raw)
+}
+
+/// Seal a validated [[ForeignSnapshot]] into `dir` using atomic, no-follow writes via
+/// [[blood.host.StageDir]]. Writes `interface.k2` and `artifact.k2` before `foreign.k2` so a
+/// reader never observes a partial snapshot.
+priv fn seal_foreign_snapshot(dir: str, snap: ForeignSnapshot) -> ForeignManifest needs { std.sys.Fs } fails { ForeignRustFault } {
+    validate_foreign_snapshot(snap)?
+    let iface_raw = blood_core.packed(snap.interface)
+    let iface_env = fr_pack_envelope(blood.FOREIGN_IFACE_ENV_DOMAIN, iface_raw.view_of(), FOREIGN_INTERFACE_NAME)?
+    let art_raw = blood_core.packed(snap.artifact)
+    let art_env = fr_pack_envelope(blood.FOREIGN_ARTIFACT_ENV_DOMAIN, art_raw.view_of(), FOREIGN_ARTIFACT_NAME)?
+
+    let manifest = ForeignManifest {
+        format_version: FOREIGN_SNAPSHOT_VERSION,
+        universe: snap.universe.clone(),
+        universe_key: snap.universe_key,
+        interface_key: snap.interface_key,
+        artifact_key: snap.artifact_key,
+        interface_bytes_digest: blood_core.blob_id(iface_env.view_of()),
+        artifact_bytes_digest: blood_core.blob_id(art_env.view_of()),
+        sig_domain: blood.SIG_HASH_DOMAIN,
+        facts_domain: blood.FACTS_SIG_DOMAIN,
+        wal_format: blood.store_v2.WAL_FORMAT,
+        packages: snap.interface.packages.clone(),
+    }
+    let man_raw = blood_core.packed(manifest)
+    let man_env = fr_pack_envelope(blood.FOREIGN_MANIFEST_DOMAIN, man_raw.view_of(), FOREIGN_MANIFEST_NAME)?
+    if man_env.len() > FOREIGN_MANIFEST_LIMIT {
+        fail ForeignRustFault.TooLarge {
+            what: FOREIGN_MANIFEST_NAME,
+            len: man_env.len(),
+            limit: FOREIGN_MANIFEST_LIMIT,
+        }
+    }
+
+    let open_opts = blood.host.StageDir.OpenOptions {
+        create: .CreateMissing,
+        ownership: .TrustedInstall { extra_uid: .None },
+    }
+    let sd = try { blood.host.StageDir.open(dir, open_opts)? } catch { e => fail fr_fs_fault(e) }
+    defer sd.close()
+    let write_opts = blood.host.StageDir.WriteOptions {
+        mode: 0o600,
+        durability: .File(.Ordered),
+    }
+    try {
+        sd.write(FOREIGN_INTERFACE_NAME, iface_env.view_of(), write_opts)?
+        sd.write(FOREIGN_ARTIFACT_NAME, art_env.view_of(), write_opts)?
+        sd.write(FOREIGN_MANIFEST_NAME, man_env.view_of(), write_opts)?
+    } catch {
+        e => fail fr_fs_fault(e)
+    }
+    manifest
+}
+
+priv fn fr_read_manifest(
+    sd: blood.host.StageDir,
+    expected_universe: Option<blood_core.ContentDigest>,
+) -> ForeignManifest needs { std.sys.Fs } fails { ForeignRustFault } {
+    let raw = try { sd.read_bounded(FOREIGN_MANIFEST_NAME, FOREIGN_MANIFEST_LIMIT)? } catch {
+        e => fail fr_fs_fault(e)
+    }
+    let m = try {
+        blood.store_v2.open_envelope<ForeignManifest>(blood.FOREIGN_MANIFEST_DOMAIN, raw.view_of())?
+    } catch {
+        _ => fail ForeignRustFault.Corrupt { what: "foreign.k2 failed envelope authentication" }
+    }
+    if m.format_version != FOREIGN_SNAPSHOT_VERSION {
+        fail ForeignRustFault.Corrupt { what: "foreign.k2 format_version mismatch" }
+    }
+    if m.sig_domain != blood.SIG_HASH_DOMAIN
+        || m.facts_domain != blood.FACTS_SIG_DOMAIN
+        || m.wal_format != blood.store_v2.WAL_FORMAT
+    {
+        fail ForeignRustFault.Corrupt { what: "foreign.k2 wire domain or WAL format mismatch" }
+    }
+    if m.universe_key.is_zero()
+        || m.interface_key.is_zero()
+        || m.artifact_key.is_zero()
+        || m.interface_bytes_digest.is_zero()
+        || m.artifact_bytes_digest.is_zero()
+    {
+        fail ForeignRustFault.Corrupt { what: "foreign.k2 carries a zero digest" }
+    }
+    let uk = foreign_universe_key(m.universe)?
+    if uk != m.universe_key {
+        fail ForeignRustFault.Corrupt { what: "foreign.k2 universe_key does not match universe" }
+    }
+    if m.packages.len() == 0u64 {
+        fail ForeignRustFault.Corrupt { what: "foreign.k2 declares no packages" }
+    }
+    for p in m.packages {
+        if !p.is_foreign_mount() || blood.is_platform(p.trust) {
+            fail ForeignRustFault.Corrupt { what: "foreign.k2 contains a non-Foreign or invalid package" }
+        }
+    }
+    if expected_universe is .Some(want) && m.universe_key != want {
+        fail ForeignRustFault.StaleUniverse {
+            expected: fr_digest_hex(want),
+            actual: fr_digest_hex(m.universe_key),
+        }
+    }
+    m
+}
+
+priv fn fr_read_interface(
+    sd: blood.host.StageDir,
+    m: ForeignManifest,
+) -> ForeignInterface needs { std.sys.Fs } fails { ForeignRustFault } {
+    let raw = try { sd.read_bounded(FOREIGN_INTERFACE_NAME, FOREIGN_PAYLOAD_LIMIT)? } catch {
+        e => fail fr_fs_fault(e)
+    }
+    if blood_core.blob_id(raw.view_of()) != m.interface_bytes_digest {
+        fail ForeignRustFault.Corrupt { what: "interface.k2 digest does not match foreign.k2" }
+    }
+    let iface = try {
+        blood.store_v2.open_envelope<ForeignInterface>(blood.FOREIGN_IFACE_ENV_DOMAIN, raw.view_of())?
+    } catch {
+        _ => fail ForeignRustFault.Corrupt { what: "interface.k2 failed envelope authentication" }
+    }
+    let ik = foreign_interface_key(iface)?
+    if ik != m.interface_key {
+        fail ForeignRustFault.Corrupt { what: "interface.k2 key does not match foreign.k2" }
+    }
+    if iface.packages != m.packages {
+        fail ForeignRustFault.Corrupt { what: "interface.k2 packages differ from foreign.k2" }
+    }
+    iface
+}
+
+/// Open and authenticate only `foreign.k2` and `interface.k2` without reading `artifact.k2`, so
+/// semantic checking never loads concrete `repr(Rust)` byte layouts.
+priv fn open_foreign_interface(
+    dir: str,
+    expected_universe: Option<blood_core.ContentDigest> = .None,
+) -> (ForeignManifest, ForeignInterface) needs { std.sys.Fs } fails { ForeignRustFault } {
+    let open_opts = blood.host.StageDir.OpenOptions {
+        create: .Existing,
+        ownership: .TrustedInstall { extra_uid: .None },
+    }
+    let sd = try { blood.host.StageDir.open(dir, open_opts)? } catch { e => fail fr_fs_fault(e) }
+    defer sd.close()
+    let m = fr_read_manifest(sd, expected_universe)?
+    let iface = fr_read_interface(sd, m)?
+    (m, iface)
+}
+
+/// Open, authenticate, and fully validate a sealed [[ForeignSnapshot]] from `dir`.
+priv fn open_foreign_snapshot(
+    dir: str,
+    expected_universe: Option<blood_core.ContentDigest> = .None,
+) -> ForeignSnapshot needs { std.sys.Fs } fails { ForeignRustFault } {
+    let open_opts = blood.host.StageDir.OpenOptions {
+        create: .Existing,
+        ownership: .TrustedInstall { extra_uid: .None },
+    }
+    let sd = try { blood.host.StageDir.open(dir, open_opts)? } catch { e => fail fr_fs_fault(e) }
+    defer sd.close()
+    let m = fr_read_manifest(sd, expected_universe)?
+    let iface = fr_read_interface(sd, m)?
+    let art_raw = try { sd.read_bounded(FOREIGN_ARTIFACT_NAME, FOREIGN_PAYLOAD_LIMIT)? } catch {
+        e => fail fr_fs_fault(e)
+    }
+    if blood_core.blob_id(art_raw.view_of()) != m.artifact_bytes_digest {
+        fail ForeignRustFault.Corrupt { what: "artifact.k2 digest does not match foreign.k2" }
+    }
+    let art = try {
+        blood.store_v2.open_envelope<ForeignArtifact>(blood.FOREIGN_ARTIFACT_ENV_DOMAIN, art_raw.view_of())?
+    } catch {
+        _ => fail ForeignRustFault.Corrupt { what: "artifact.k2 failed envelope authentication" }
+    }
+    let ak = foreign_artifact_key(art)?
+    if ak != m.artifact_key {
+        fail ForeignRustFault.Corrupt { what: "artifact.k2 key does not match foreign.k2" }
+    }
+    let snap = ForeignSnapshot {
+        universe: m.universe,
+        universe_key: m.universe_key,
+        interface_key: m.interface_key,
+        artifact_key: m.artifact_key,
+        interface: iface,
+        artifact: art,
+    }
+    validate_foreign_snapshot(snap)?
+    snap
+}
+
+/// Whether `caller` is permitted to directly import a mounted foreign package `target`.
+/// Platform packages (`std` and `compiler`) are permanently forbidden from depending on foreign
+/// Rust crates; `User` packages must opt in with `allow_ffi: true` and list `target.name` in `deps`.
+priv fn foreign_mount_authorized(caller: blood.PkgMeta, target: blood.PkgMeta) -> bool {
+    target.is_foreign_mount()
+        && caller.trust is blood.PackageTrust.User
+        && !blood.is_platform(caller.trust)
+        && caller.allow_ffi
+        && (caller.caps & blood.Cap.Ffi.bit()) != 0u32
+        && caller.deps.contains(target.name)
+}
+
+priv fn fr_is_reserved_path(path: str) -> bool {
+    path == "@foreign"
+        || path.starts_with(blood.FOREIGN_ROOT_PREFIX)
+        || path.starts_with("@foreign\\")
+        || path == "./@foreign"
+        || path.starts_with("./@foreign/")
+        || path.starts_with("./@foreign\\")
+}
+
+priv fn fr_check_pkg_disjoint(local_pkgs: [blood.PkgMeta], foreign_pkgs: [blood.PkgMeta]) fails { ForeignRustFault } {
+    for lp in local_pkgs {
+        if lp.trust is blood.PackageTrust.Foreign {
+            fail ForeignRustFault.MountConflict {
+                why: "checkout package '${lp.name}' cannot claim PackageTrust.Foreign",
+            }
+        }
+        if fr_is_reserved_path(lp.root) {
+            fail ForeignRustFault.MountConflict {
+                why: "checkout package '${lp.name}' uses reserved root '${lp.root}'",
+            }
+        }
+        for fp in foreign_pkgs {
+            if lp.id == fp.id || lp.root == fp.root {
+                fail ForeignRustFault.MountConflict {
+                    why: "checkout package '${lp.name}' collides with foreign mount '${fp.name}'",
+                }
+            }
+            if lp.name != "" && (fr_ns_under(fp.name, lp.name) || fr_ns_under(lp.name, fp.name)) {
+                fail ForeignRustFault.MountConflict {
+                    why: "checkout package '${lp.name}' overlaps foreign namespace '${fp.name}'",
+                }
+            }
+        }
+    }
+}
+
+/// Seed `iface`'s verified public exports into `names` under `PackageTrust.Foreign`, refusing any
+/// pre-existing key, lineage, or package-table collision.
+priv fn foreign_seed_names(
+    iface: ForeignInterface,
+    mut names: blood.ingest.NameIndex,
+) fails { ForeignRustFault } {
+    fr_validate_interface(iface)?
+    fr_check_pkg_disjoint(names.pkgs.view_of(), iface.packages.view_of())?
+    // Check every export against both live and frozen tables before mutating `names`.
+    for e in iface.exports {
+        let key = blood.ingest.BindKey.Item {
+            scope: blood.ingest.VisScope.Public,
+            ns: e.ns.clone(),
+            name: e.name.clone(),
+        }
+        if names.entries.contains(key)
+            || names.used_lineages.contains(e.lineage)
+            || names.frozen.keys.probe(key) is .Some(_)
+            || names.frozen.ordinals.probe(e.lineage) is .Some(_)
+        {
+            fail ForeignRustFault.MountConflict {
+                why: "foreign export '${e.ns}.${e.name}' collides with an existing mounted binding",
+            }
+        }
+    }
+    for fp in iface.packages {
+        names.pkgs.push(fp.clone())
+    }
+    for e in iface.exports {
+        let key = blood.ingest.BindKey.Item {
+            scope: blood.ingest.VisScope.Public,
+            ns: e.ns.clone(),
+            name: e.name.clone(),
+        }
+        names.seed(key, e.lineage, e.path)
+        if e.is_type_owner {
+            let _ = names.type_owners.insert(e.lineage)
+        }
+    }
+}
+
+/// Bind `delta` against `iface`'s mounted `rust.<alias>.*` declarations via
+/// [[blood.ingest.stage_mounted]], optionally layered atop an already-seeded `base` `NameIndex`
+/// (such as a mounted `std` library). Never elevates any foreign package to `Std` or `Compiler`,
+/// and rejects checkout ops or packages attempting to touch `@foreign/` or remove foreign bindings.
+priv fn foreign_stage(
+    iface: ForeignInterface,
+    delta: blood.ingest.IngestDelta,
+    rule: blood.ingest.CommitRule,
+    workers: u64,
+    move base: Option<blood.ingest.NameIndex> = .None,
+) -> blood.ingest.Candidate fails { ForeignRustFault, blood.drive_core.Corrupt, blood.Unsupported } {
+    fr_validate_interface(iface)?
+    fr_check_pkg_disjoint(delta.pkgs.view_of(), iface.packages.view_of())?
+    for op in delta.ops {
+        match op {
+            .Upsert { unit } => {
+                if fr_is_reserved_path(unit.path) {
+                    fail ForeignRustFault.MountConflict {
+                        why: "checkout unit '${unit.path}' cannot write under @foreign/",
+                    }
+                }
+            }
+            .RemoveFile { path } => {
+                if fr_is_reserved_path(path) {
+                    fail ForeignRustFault.MountConflict {
+                        why: "checkout delta cannot remove foreign mount path '$path'",
+                    }
+                }
+            }
+            .RemoveKey { key } => {
+                if key is .Item { ns, .. } {
+                    for fp in iface.packages {
+                        if fr_ns_under(fp.name, ns) {
+                            fail ForeignRustFault.MountConflict {
+                                why: "checkout delta cannot remove foreign binding in '$ns'",
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let names = match move base {
+        .Some(ix) => ix
+        .None => {
+            let fresh = blood.ingest.NameIndex.empty()
+            fresh.pkgs = delta.pkgs.clone()
+            fresh
+        }
+    }
+    // Keep `names.pkgs` and `merged_delta.pkgs` aligned when `base` already carries `delta.pkgs`.
+    if names.pkgs.len() == 0u64 && delta.pkgs.len() > 0u64 {
+        names.pkgs = delta.pkgs.clone()
+    }
+    foreign_seed_names(iface, mut names)?
+    let merged_pkgs = delta.pkgs.clone()
+    for fp in iface.packages {
+        merged_pkgs.push(fp.clone())
+    }
+    let merged_delta = blood.ingest.IngestDelta {
+        ops: delta.ops.clone(),
+        pkgs: merged_pkgs,
+        shadow_paths: delta.shadow_paths.clone(),
+    }
+    blood.ingest.stage_mounted(merged_delta, rule, workers, move names)?
+}

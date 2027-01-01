@@ -1,0 +1,832 @@
+/// Strict `schema_version: 1` JSON decoder and structural validator for snapshots emitted by the
+/// optional out-of-process `tools/blood-rustc` extractor.
+///
+/// Every wire record uses `@std.Json(deny_unknown_fields: true)`, enforces canonical sort order and
+/// a strictly topological type arena (every child index `<` parent index), uses binary search and
+/// `std.BTreeSet` (never untrusted-key hash maps), and fails closed on `rustc` commit-hash mismatch
+/// or any exported `unsafe fn`.
+namespace blood.drive
+
+/// Supported JSON `schema_version` emitted by `tools/blood-rustc`.
+priv const FOREIGN_RUST_SCHEMA_VERSION: u32 = 1u32
+
+/// Maximum accepted raw JSON payload size from `tools/blood-rustc` (64 MiB).
+priv const FOREIGN_EXTRACT_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+/// Maximum lifetime parameter count accepted on one foreign ADT (matches
+/// [[blood.sig_foreign_struct_shape_ok]]).
+priv const FR_MAX_LIFETIMES: u64 = 4096u64
+
+/// Maximum identifier length accepted for foreign crate names, aliases, and item names.
+priv const FR_MAX_IDENT_LEN: u64 = 128u64
+
+/// Failure reported while decoding, validating, keying, sealing, opening, or mounting a foreign
+/// Rust snapshot.
+@derive(Eq, Show)
+pub enum ForeignRustFault {
+    /// Raw JSON or sealed envelope exceeded its byte bound.
+    TooLarge { what: str, len: u64, limit: u64 }
+    /// JSON failed RFC 8259 or strict `schema_version: 1` decoding.
+    InvalidJson { why: str }
+    /// `rustc` commit hash did not match the caller's required 40-char lowercase hex commit.
+    CommitMismatch { expected: str, actual: str }
+    /// Structural, ordering, trust, or cross-reference invariant failed.
+    Invalid { why: str }
+    /// Sealed snapshot's universe key differs from the caller's expected universe (explicit refresh
+    /// required; warm edits never invoke `cargo` or `blood-rustc` implicitly).
+    StaleUniverse { expected: str, actual: str }
+    /// Sealed snapshot file was missing, tampered, or failed envelope authentication.
+    Corrupt { what: str }
+    /// Filesystem failure while reading or sealing a snapshot directory.
+    Io { path: str, why: str }
+    /// Checkout delta or base `NameIndex` conflicted with a mounted foreign package or `@foreign/`.
+    MountConflict { why: str }
+}
+
+/// Stable, crate-version-isolated identity of one Rust definition (`rustc`'s 128-bit `DefPathHash`:
+/// `StableCrateId` plus `local_hash`).
+@derive(Eq, Ord, std.Hash, bind.Pack, Copy, Show)
+pub struct RustDefKey {
+    pub stable_crate_id: u64
+    pub local_hash: u64
+}
+
+/// Raw 16-lowercase-hex wire encoding of [[RustDefKey]].
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustDefRef {
+    pub stable_crate_id: str
+    pub local_hash: str
+}
+
+/// Toolchain metadata recorded by `tools/blood-rustc`.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustToolchain {
+    pub rustc_commit: str
+    pub rustc_release: str
+    pub host: str
+    pub target: str
+    pub llvm_version: str
+    pub pointer_width_bits: u16
+}
+
+/// One Rust crate contributing definitions to an extract.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustCrate {
+    pub stable_crate_id: str
+    pub name: str
+    pub alias: Option<str>
+    pub is_root: bool
+}
+
+/// One region inside a `RustTy` or `RustOutlives` row.
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields: true)
+pub enum RustRegion {
+    Static
+    Param { index: u32 }
+    Erased
+    Unsupported { reason: str }
+}
+
+/// One node in the flat, strictly topological `RustExtract.types` DAG arena.
+@derive(Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case", deny_unknown_fields: true)
+pub enum RustTy {
+    Unit
+    Never
+    Bool
+    Char
+    Str
+    Int { signed: bool, bits: u16 }
+    Isize
+    Usize
+    Float { bits: u16 }
+    Ref { lifetime: RustRegion, mutable: bool, inner: u32 }
+    Slice { elem: u32 }
+    Array { elem: u32, len: u64 }
+    Tuple { items: Vec<u32> }
+    Adt { def: RustDefRef, regions: Vec<RustRegion>, args: Vec<u32> }
+    Param { index: u32, name: str }
+    Unsupported { reason: str }
+}
+
+/// Variance of one Rust ADT lifetime parameter as reported by `rustc`.
+@derive(Eq, Copy, std.Json, bind.Pack)
+@std.Json(rename_all: "snake_case")
+pub enum RustVariance {
+    Covariant
+    Invariant
+    Contravariant
+    Bivariant
+}
+
+/// Conservative borrow-kind classification of one Rust ADT lifetime parameter across all fields
+/// (including private fields and `PhantomData`).
+@derive(Eq, Copy, std.Json, bind.Pack)
+@std.Json(rename_all: "snake_case")
+pub enum RustLoanClass {
+    View
+    Mut
+    Unmodeled
+}
+
+/// One lifetime parameter of an extracted Rust ADT.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustLifetimeParam {
+    pub name: str
+    pub variance: RustVariance
+    pub loan: RustLoanClass
+}
+
+/// One `longer: shorter` region-outlives predicate.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustOutlives {
+    pub longer: RustRegion
+    pub shorter: RustRegion
+}
+
+/// Kind of an extracted Rust ADT.
+@derive(Eq, Copy, std.Json, bind.Pack)
+@std.Json(rename_all: "snake_case")
+pub enum RustAdtKind {
+    Struct
+    Enum
+    Union
+}
+
+/// Representation flags of an extracted Rust ADT.
+@derive(Eq, Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustRepr {
+    pub is_c: bool
+    pub is_transparent: bool
+    pub is_packed: bool
+    pub is_simd: bool
+    pub non_exhaustive: bool
+}
+
+/// One public struct field or enum-variant field.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustField {
+    pub name: str
+    pub ty: u32
+    pub is_tuple_field: bool
+}
+
+/// One variant of an extracted Rust enum.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustVariant {
+    pub name: str
+    pub fields: Vec<RustField>
+    pub non_exhaustive: bool
+}
+
+/// Resolved marker-trait and drop facts for a monomorphic-modulo-regions, `Sized` Rust ADT.
+@derive(Eq, Copy, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustMarkers {
+    pub copy: bool
+    pub clone: bool
+    pub needs_drop: bool
+    pub direct_drop: bool
+    pub freeze: bool
+    pub send: bool
+    pub sync: bool
+}
+
+/// Semantic record for one extracted Rust ADT (no byte layout).
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustAdt {
+    pub def: RustDefRef
+    pub kind: RustAdtKind
+    pub rust_path: str
+    pub lifetimes: Vec<RustLifetimeParam>
+    pub outlives: Vec<RustOutlives>
+    pub type_params: Vec<str>
+    pub has_const_params: bool
+    pub repr: RustRepr
+    pub is_sized: bool
+    pub has_private_fields: bool
+    pub fields: Vec<RustField>
+    pub variants: Vec<RustVariant>
+    pub markers: Option<RustMarkers>
+}
+
+/// One formal parameter of an extracted Rust function.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustParam {
+    pub name: str
+    pub ty: u32
+}
+
+/// Receiver shape of an extracted Rust function or inherent method.
+@derive(Eq, Copy, std.Json, bind.Pack)
+@std.Json(rename_all: "snake_case")
+pub enum ForeignSelfKind {
+    Value
+    Ref
+    RefMut
+    Other
+}
+
+/// Semantic record for one extracted Rust function or inherent method.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustFn {
+    pub def: RustDefRef
+    pub rust_path: str
+    pub owner_adt: Option<RustDefRef>
+    pub name: str
+    pub is_safe: bool
+    pub is_const: bool
+    pub is_async: bool
+    pub is_variadic: bool
+    pub abi: str
+    pub lifetimes: Vec<str>
+    pub outlives: Vec<RustOutlives>
+    pub type_params: Vec<str>
+    pub type_outlives_static: Vec<u32>
+    pub has_const_params: bool
+    pub has_unmodeled_predicates: bool
+    pub params: Vec<RustParam>
+    pub ret: u32
+    pub self_kind: Option<ForeignSelfKind>
+}
+
+/// Kind of a publicly exported foreign item.
+@derive(Eq, Copy, std.Json, bind.Pack)
+@std.Json(rename_all: "snake_case")
+pub enum ForeignItemKind {
+    Adt
+    Fn
+}
+
+/// One public binding exported under `rust.<alias>[.<mod>...]`.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustExport {
+    pub crate_id: str
+    pub ns: str
+    pub name: str
+    pub kind: ForeignItemKind
+    pub target: RustDefRef
+    pub rust_path: str
+}
+
+/// Concrete `rustc`-reported byte layout for one monomorphic-modulo-regions, `Sized` ADT, stored
+/// separately from [[RustAdt]] so layout changes never perturb the semantic interface key.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustAdtLayout {
+    pub def: RustDefRef
+    pub size: u64
+    pub align: u32
+    pub field_offsets: Vec<u64>
+}
+
+/// Top-level `schema_version: 1` JSON document emitted by `tools/blood-rustc`.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct RustExtract {
+    pub schema_version: u32
+    pub toolchain: RustToolchain
+    pub crates: Vec<RustCrate>
+    pub types: Vec<RustTy>
+    pub adts: Vec<RustAdt>
+    pub fns: Vec<RustFn>
+    pub exports: Vec<RustExport>
+    pub layouts: Vec<RustAdtLayout>
+}
+
+/// Parsed, strictly sorted key tables built alongside [[validate_rust_extract]].
+priv struct FrExtractIndex {
+    priv crate_ids: Vec<u64>
+    priv adt_keys: Vec<RustDefKey>
+    priv fn_keys: Vec<RustDefKey>
+    priv layout_keys: Vec<RustDefKey>
+}
+
+priv fn fr_invalid(why: str) -> ForeignRustFault {
+    ForeignRustFault.Invalid { why: why.clone() }
+}
+
+/// Whether `s` is exactly `want_len` lowercase ASCII hexadecimal digits.
+priv fn fr_is_lower_hex(s: str, want_len: u64) -> bool {
+    if s.len() != want_len { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Parse an exact 16-lowercase-hex `u64` (rejecting uppercase, prefixes, and short strings).
+priv fn fr_parse_hex16(s: str, what: str) -> u64 fails { ForeignRustFault } {
+    if !fr_is_lower_hex(s, 16u64) {
+        fail fr_invalid("$what must be 16 lowercase hex digits")
+    }
+    try { std.num.parse_u64_radix(s, 16)? } catch {
+        _ => fail fr_invalid("$what is not valid 16-digit hex")
+    }
+}
+
+/// Format `v` as 16 lowercase hex digits.
+priv fn fr_hex16(v: u64) -> str {
+    let out = std.text.with_capacity(16u64)
+    std.text.push_hex_u64(mut out, v, 16u64)
+    out
+}
+
+/// Parse a [[RustDefRef]] into its canonical [[RustDefKey]].
+priv fn fr_parse_def_key(r: RustDefRef, what: str) -> RustDefKey fails { ForeignRustFault } {
+    let scid = fr_parse_hex16(r.stable_crate_id, "$what.stable_crate_id")?
+    let local = fr_parse_hex16(r.local_hash, "$what.local_hash")?
+    RustDefKey { stable_crate_id: scid, local_hash: local }
+}
+
+/// Whether `s` is non-empty and free of ASCII control bytes (including NUL and DEL).
+priv fn fr_is_clean_text(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+/// Whether `s` is a valid single ASCII identifier `[A-Za-z_][A-Za-z0-9_]*`, not `"_"`.
+priv fn fr_is_ident(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > FR_MAX_IDENT_LEN || s == "_" { return false }
+    let first = s.byte(0u64)
+    if !std.text.is_ascii_alpha(first) && first != '_' { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+/// Whether `s` is a strict or reserved Rust 2024 keyword requiring `r#` when naming an item or
+/// field (and disallowed as a `rust.<alias>` crate mount alias).
+priv fn fr_is_rust_keyword(s: str) -> bool {
+    s == "as" || s == "async" || s == "await" || s == "break" || s == "const" || s == "continue"
+        || s == "dyn" || s == "else" || s == "enum" || s == "extern" || s == "false" || s == "fn"
+        || s == "for" || s == "gen" || s == "if" || s == "impl" || s == "in" || s == "let"
+        || s == "loop" || s == "match" || s == "mod" || s == "move" || s == "mut" || s == "pub"
+        || s == "ref" || s == "return" || s == "static" || s == "struct" || s == "trait"
+        || s == "true" || s == "type" || s == "unsafe" || s == "use" || s == "where" || s == "while"
+        || s == "abstract" || s == "become" || s == "box" || s == "do" || s == "final"
+        || s == "macro" || s == "override" || s == "priv" || s == "try" || s == "typeof"
+        || s == "unsized" || s == "virtual" || s == "yield"
+}
+
+/// Whether `s` is a valid `::`-separated Rust item path of plain ASCII identifier segments
+/// (excluding `self`/`super`/`crate`/`Self`, which cannot be raw-escaped with `r#`).
+priv fn fr_is_rust_path(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let count: u64 = 0u64
+    for seg in s.split("::") {
+        if !fr_is_ident(seg) || seg == "self" || seg == "super" || seg == "crate" || seg == "Self" {
+            return false
+        }
+        count += 1u64
+    }
+    count > 0u64
+}
+
+/// Whether `s` is a valid non-empty ASCII decimal tuple-field label (`"0"`, `"1"`, ...).
+priv fn fr_is_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Whether `ns` equals `owner` or lies strictly below `owner` (`owner.*`).
+priv fn fr_ns_under(owner: str, ns: str) -> bool {
+    ns == owner || blood.pkg_name_under(ns, owner)
+}
+
+/// Binary search for `target` in a strictly ascending `Vec<u64>`.
+priv fn fr_find_u64(xs: [u64], target: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let v = xs[mid]
+        if v == target { return .Some(mid) }
+        if v < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Binary search for `target` in a strictly ascending `Vec<RustDefKey>`.
+priv fn fr_find_def_key(xs: [RustDefKey], target: RustDefKey) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match xs[mid].cmp(target) {
+            .Equal => return .Some(mid)
+            .Less => lo = mid + 1u64
+            .Greater => hi = mid
+        }
+    }
+    .None
+}
+
+/// Compare two [[RustExport]] keys lexicographically by `(ns, name)`.
+priv fn fr_rust_export_cmp(a: RustExport, b: RustExport) -> Ordering {
+    let c = a.ns.cmp(b.ns)
+    if c is .Equal { a.name.cmp(b.name) } else { c }
+}
+
+priv fn fr_check_region_bound(r: RustRegion, n_lt: u64, what: str) fails { ForeignRustFault } {
+    if r is .Param { index } && index.to_u64() >= n_lt {
+        fail fr_invalid("$what references out-of-range lifetime index $index (len $n_lt)")
+    }
+}
+
+/// Verify every `RustRegion.Param` and `RustTy.Param` reachable from `root` lies in bounds.
+/// Uses an explicit stack and relies on `types` already being verified strictly topological.
+priv fn fr_check_ty_bounds(
+    types: [RustTy],
+    root: u32,
+    n_lt: u64,
+    n_ty: u64,
+    what: str,
+) fails { ForeignRustFault } {
+    if root.to_u64() >= types.len() {
+        fail fr_invalid("$what references out-of-range type id $root")
+    }
+    let stack: Vec<u32> = [root]
+    let seen: std.BTreeSet<u32> = std.BTreeSet.new()
+    while stack.len() > 0u64 {
+        let id = stack.pop() ?? break
+        if !seen.insert(id) { continue }
+        match types[id.to_u64()] {
+            .Ref { lifetime, inner, .. } => {
+                fr_check_region_bound(lifetime, n_lt, what)?
+                stack.push(inner)
+            }
+            .Slice { elem } | .Array { elem, .. } => stack.push(elem)
+            .Tuple { items } => {
+                for it in items { stack.push(it) }
+            }
+            .Adt { regions, args, .. } => {
+                for r in regions { fr_check_region_bound(r, n_lt, what)? }
+                for a in args { stack.push(a) }
+            }
+            .Param { index, .. } => {
+                if index.to_u64() >= n_ty {
+                    fail fr_invalid("$what references out-of-range type param $index (len $n_ty)")
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn fr_validate_fields(
+    fields: [RustField],
+    types: [RustTy],
+    n_lt: u64,
+    n_ty: u64,
+    what: str,
+) fails { ForeignRustFault } {
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    for f in fields {
+        let ok = if f.is_tuple_field { fr_is_digits(f.name) } else { fr_is_clean_text(f.name) }
+        if !ok { fail fr_invalid("$what has invalid field name") }
+        if !names.insert(f.name.clone()) { fail fr_invalid("$what has duplicate field '${f.name}'") }
+        fr_check_ty_bounds(types, f.ty, n_lt, n_ty, what)?
+    }
+}
+
+priv fn fr_validate_toolchain(tc: RustToolchain, expect_commit: str) fails { ForeignRustFault } {
+    if !fr_is_lower_hex(expect_commit, 40u64) {
+        fail fr_invalid("expected rustc commit must be 40 lowercase hex digits")
+    }
+    if !fr_is_lower_hex(tc.rustc_commit, 40u64) {
+        fail fr_invalid("toolchain.rustc_commit must be 40 lowercase hex digits")
+    }
+    if tc.rustc_commit != expect_commit {
+        fail ForeignRustFault.CommitMismatch {
+            expected: expect_commit.clone(),
+            actual: tc.rustc_commit.clone(),
+        }
+    }
+    if !fr_is_clean_text(tc.rustc_release)
+        || !fr_is_clean_text(tc.host)
+        || !fr_is_clean_text(tc.target)
+        || !fr_is_clean_text(tc.llvm_version)
+    {
+        fail fr_invalid("toolchain metadata fields must be non-empty without control bytes")
+    }
+    if tc.pointer_width_bits != 32u16 && tc.pointer_width_bits != 64u16 {
+        fail fr_invalid("toolchain.pointer_width_bits must be 32 or 64")
+    }
+}
+
+/// Validate `ex` and return its parsed, strictly ascending key tables.
+priv fn fr_validate_extract(ex: RustExtract, expect_commit: str) -> FrExtractIndex fails { ForeignRustFault } {
+    if ex.schema_version != FOREIGN_RUST_SCHEMA_VERSION {
+        fail fr_invalid("unsupported schema_version ${ex.schema_version} (expected $FOREIGN_RUST_SCHEMA_VERSION)")
+    }
+    fr_validate_toolchain(ex.toolchain, expect_commit)?
+
+    // 1. Crates: strictly sorted by stable_crate_id, unique valid aliases, at least one root.
+    let crate_ids: Vec<u64> = Vec.with_capacity(ex.crates.len())
+    let aliases: std.BTreeSet<str> = std.BTreeSet.new()
+    let root_count: u64 = 0u64
+    for i in 0..ex.crates.len() {
+        let c = ex.crates[i]
+        let scid = fr_parse_hex16(c.stable_crate_id, "crates[$i].stable_crate_id")?
+        if i > 0u64 && scid <= crate_ids[i - 1u64] {
+            fail fr_invalid("crates must be strictly sorted by stable_crate_id")
+        }
+        if !fr_is_ident(c.name) { fail fr_invalid("crates[$i].name is not a valid identifier") }
+        match c.alias {
+            .Some(alias) => {
+                if !c.is_root { fail fr_invalid("crates[$i] has alias without is_root") }
+                if !fr_is_ident(alias) || fr_is_rust_keyword(alias) || alias == "self" || alias == "super" || alias == "crate" || alias == "Self" { fail fr_invalid("crates[$i].alias is not a valid non-keyword identifier") }
+                let pkg_name = "rust.$alias"
+                if blood.drive_core.pkg_name_fault(pkg_name) is .Some(_) {
+                    fail fr_invalid("crates[$i].alias yields invalid package name '$pkg_name'")
+                }
+                if !aliases.insert(alias.clone()) {
+                    fail fr_invalid("duplicate crate mount alias '$alias'")
+                }
+                root_count += 1u64
+            }
+            .None => {
+                if c.is_root { fail fr_invalid("crates[$i] has is_root without alias") }
+            }
+        }
+        crate_ids.push(scid)
+    }
+    if root_count == 0u64 {
+        fail fr_invalid("extract must declare at least one root crate")
+    }
+
+    // 2. ADT keys: strictly sorted and belonging to a listed crate (needed before checking types).
+    let adt_keys: Vec<RustDefKey> = Vec.with_capacity(ex.adts.len())
+    for i in 0..ex.adts.len() {
+        let k = fr_parse_def_key(ex.adts[i].def, "adts[$i].def")?
+        if i > 0u64 && !(adt_keys[i - 1u64].cmp(k) is .Less) {
+            fail fr_invalid("adts must be strictly sorted by (stable_crate_id, local_hash)")
+        }
+        if fr_find_u64(crate_ids.view_of(), k.stable_crate_id) is .None {
+            fail fr_invalid("adts[$i] references unlisted stable_crate_id")
+        }
+        adt_keys.push(k)
+    }
+
+    // 3. Types arena: strictly topological (every child index < i) and valid widths / ADT arities.
+    for i in 0..ex.types.len() {
+        match ex.types[i] {
+            .Int { bits, .. } => {
+                if bits != 8u16 && bits != 16u16 && bits != 32u16 && bits != 64u16 && bits != 128u16 {
+                    fail fr_invalid("types[$i] has unsupported integer width $bits")
+                }
+            }
+            .Float { bits } => {
+                if bits != 32u16 && bits != 64u16 {
+                    fail fr_invalid("types[$i] has unsupported float width $bits")
+                }
+            }
+            .Ref { inner, .. } => {
+                if inner.to_u64() >= i { fail fr_invalid("types[$i].inner is not topological") }
+            }
+            .Slice { elem } | .Array { elem, .. } => {
+                if elem.to_u64() >= i { fail fr_invalid("types[$i].elem is not topological") }
+            }
+            .Tuple { items } => {
+                if items.len() == 0u64 { fail fr_invalid("types[$i] empty tuple must use kind 'unit'") }
+                for it in items {
+                    if it.to_u64() >= i { fail fr_invalid("types[$i].items is not topological") }
+                }
+            }
+            .Adt { def, regions, args } => {
+                let ak = fr_parse_def_key(def, "types[$i].def")?
+                let .Some(ai) = fr_find_def_key(adt_keys.view_of(), ak) else {
+                    fail fr_invalid("types[$i] references unknown ADT")
+                }
+                let adt = ex.adts[ai]
+                if adt.has_const_params {
+                    fail fr_invalid("types[$i] references const-generic ADT directly")
+                }
+                if regions.len() != adt.lifetimes.len() || args.len() != adt.type_params.len() {
+                    fail fr_invalid("types[$i] ADT generic arity mismatch")
+                }
+                for a in args {
+                    if a.to_u64() >= i { fail fr_invalid("types[$i].args is not topological") }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // 4. ADT bodies and marker consistency.
+    for i in 0..ex.adts.len() {
+        let a = ex.adts[i]
+        if !fr_is_clean_text(a.rust_path) { fail fr_invalid("adts[$i].rust_path is invalid") }
+        let n_lt = a.lifetimes.len()
+        let n_ty = a.type_params.len()
+        if n_lt > FR_MAX_LIFETIMES { fail fr_invalid("adts[$i] exceeds max lifetime count") }
+        for ol in a.outlives {
+            fr_check_region_bound(ol.longer, n_lt, "adts[$i].outlives.longer")?
+            fr_check_region_bound(ol.shorter, n_lt, "adts[$i].outlives.shorter")?
+        }
+        match a.kind {
+            .Struct => {
+                if a.variants.len() != 0u64 { fail fr_invalid("struct adts[$i] cannot have variants") }
+                fr_validate_fields(a.fields.view_of(), ex.types.view_of(), n_lt, n_ty, "adts[$i]")?
+            }
+            .Enum => {
+                if a.fields.len() != 0u64 { fail fr_invalid("enum adts[$i] cannot have struct fields") }
+                let vnames: std.BTreeSet<str> = std.BTreeSet.new()
+                for v in a.variants {
+                    if !fr_is_clean_text(v.name) { fail fr_invalid("adts[$i] has invalid variant name") }
+                    if !vnames.insert(v.name.clone()) { fail fr_invalid("adts[$i] has duplicate variant") }
+                    fr_validate_fields(v.fields.view_of(), ex.types.view_of(), n_lt, n_ty, "adts[$i].variant")?
+                }
+            }
+            .Union => {
+                if a.fields.len() != 0u64 || a.variants.len() != 0u64 {
+                    fail fr_invalid("union adts[$i] must not expose fields or variants")
+                }
+            }
+        }
+        let is_mono = n_ty == 0u64 && !a.has_const_params
+        if a.markers is .Some(m) {
+            if !is_mono || !a.is_sized {
+                fail fr_invalid("adts[$i] carries markers without being monomorphic and sized")
+            }
+            if m.direct_drop && !m.needs_drop {
+                fail fr_invalid("adts[$i] has direct_drop without needs_drop")
+            }
+            if m.copy && (m.needs_drop || m.direct_drop || !m.freeze) {
+                fail fr_invalid("adts[$i] has inconsistent copy markers")
+            }
+        }
+    }
+
+    // 5. Functions: strictly sorted, valid refs and param/lifetime bounds.
+    let fn_keys: Vec<RustDefKey> = Vec.with_capacity(ex.fns.len())
+    for i in 0..ex.fns.len() {
+        let f = ex.fns[i]
+        let k = fr_parse_def_key(f.def, "fns[$i].def")?
+        if i > 0u64 && !(fn_keys[i - 1u64].cmp(k) is .Less) {
+            fail fr_invalid("fns must be strictly sorted by (stable_crate_id, local_hash)")
+        }
+        if fr_find_u64(crate_ids.view_of(), k.stable_crate_id) is .None {
+            fail fr_invalid("fns[$i] references unlisted stable_crate_id")
+        }
+        if fr_find_def_key(adt_keys.view_of(), k) is .Some(_) {
+            fail fr_invalid("fns[$i] collides with an ADT def key")
+        }
+        if !fr_is_clean_text(f.rust_path) || !fr_is_ident(f.name) || !fr_is_clean_text(f.abi) {
+            fail fr_invalid("fns[$i] has invalid path, name, or abi")
+        }
+        if f.owner_adt is .Some(o) {
+            let ok = fr_parse_def_key(o, "fns[$i].owner_adt")?
+            if fr_find_def_key(adt_keys.view_of(), ok) is .None {
+                fail fr_invalid("fns[$i].owner_adt references unknown ADT")
+            }
+        } else if !(f.self_kind is .None) {
+            fail fr_invalid("free fn fns[$i] cannot have a self receiver")
+        }
+        let n_lt = f.lifetimes.len()
+        let n_ty = f.type_params.len()
+        if n_lt > FR_MAX_LIFETIMES { fail fr_invalid("fns[$i] exceeds max lifetime count") }
+        for ol in f.outlives {
+            fr_check_region_bound(ol.longer, n_lt, "fns[$i].outlives.longer")?
+            fr_check_region_bound(ol.shorter, n_lt, "fns[$i].outlives.shorter")?
+        }
+        for j in 0..f.type_outlives_static.len() {
+            let idx = f.type_outlives_static[j]
+            if idx.to_u64() >= n_ty {
+                fail fr_invalid("fns[$i].type_outlives_static index out of range")
+            }
+            if j > 0u64 && idx <= f.type_outlives_static[j - 1u64] {
+                fail fr_invalid("fns[$i].type_outlives_static must be strictly sorted")
+            }
+        }
+        for p in f.params {
+            if !fr_is_clean_text(p.name) { fail fr_invalid("fns[$i] has invalid param name") }
+            fr_check_ty_bounds(ex.types.view_of(), p.ty, n_lt, n_ty, "fns[$i].param")?
+        }
+        fr_check_ty_bounds(ex.types.view_of(), f.ret, n_lt, n_ty, "fns[$i].ret")?
+        fn_keys.push(k)
+    }
+
+    // 6. Exports: strictly sorted by (ns, name), owned by a root crate, never an `unsafe fn`.
+    for i in 0..ex.exports.len() {
+        let e = ex.exports[i]
+        if i > 0u64 {
+            let prev = ex.exports[i - 1u64]
+            if !(fr_rust_export_cmp(prev, e) is .Less) {
+                fail fr_invalid("exports must be strictly sorted and unique by (ns, name)")
+            }
+        }
+        let cid = fr_parse_hex16(e.crate_id, "exports[$i].crate_id")?
+        let .Some(ci) = fr_find_u64(crate_ids.view_of(), cid) else {
+            fail fr_invalid("exports[$i] references unlisted crate_id")
+        }
+        let .Some(alias) = ex.crates[ci].alias else {
+            fail fr_invalid("exports[$i] crate_id is not a mounted root crate")
+        }
+        let owner_ns = "rust.$alias"
+        if !fr_ns_under(owner_ns, e.ns) || blood_core.namespace_path(e.ns) is .None {
+            fail fr_invalid("exports[$i].ns '${e.ns}' is not a valid namespace under '$owner_ns'")
+        }
+        if !fr_is_ident(e.name) || !fr_is_rust_path(e.rust_path) {
+            fail fr_invalid("exports[$i] has invalid name or rust_path")
+        }
+        let tk = fr_parse_def_key(e.target, "exports[$i].target")?
+        match e.kind {
+            .Adt => {
+                if fr_find_def_key(adt_keys.view_of(), tk) is .None {
+                    fail fr_invalid("exports[$i] targets unknown ADT")
+                }
+            }
+            .Fn => {
+                let .Some(fi) = fr_find_def_key(fn_keys.view_of(), tk) else {
+                    fail fr_invalid("exports[$i] targets unknown fn")
+                }
+                if !ex.fns[fi].is_safe {
+                    fail fr_invalid("exports[$i] exports an unsafe fn '${e.ns}.${e.name}'")
+                }
+            }
+        }
+    }
+
+    // 7. Layouts: strictly sorted, monomorphic & sized ADT, valid align/size/field_offsets.
+    let layout_keys: Vec<RustDefKey> = Vec.with_capacity(ex.layouts.len())
+    for i in 0..ex.layouts.len() {
+        let l = ex.layouts[i]
+        let k = fr_parse_def_key(l.def, "layouts[$i].def")?
+        if i > 0u64 && !(layout_keys[i - 1u64].cmp(k) is .Less) {
+            fail fr_invalid("layouts must be strictly sorted by (stable_crate_id, local_hash)")
+        }
+        let .Some(ai) = fr_find_def_key(adt_keys.view_of(), k) else {
+            fail fr_invalid("layouts[$i] references unknown ADT")
+        }
+        let a = ex.adts[ai]
+        if a.type_params.len() != 0u64 || a.has_const_params || !a.is_sized {
+            fail fr_invalid("layouts[$i] targets a non-monomorphic or unsized ADT")
+        }
+        if l.align == 0u32 || l.align > compiler.BIR_FOREIGN_MAX_ALIGN || (l.align & (l.align - 1u32)) != 0u32 {
+            fail fr_invalid("layouts[$i].align ${l.align} is not a valid power of two")
+        }
+        if l.size % l.align.to_u64() != 0u64 {
+            fail fr_invalid("layouts[$i].size ${l.size} is not a multiple of align ${l.align}")
+        }
+        if l.field_offsets.len() != a.fields.len() {
+            fail fr_invalid("layouts[$i].field_offsets length does not match ADT fields")
+        }
+        for off in l.field_offsets {
+            if off > l.size { fail fr_invalid("layouts[$i] field offset $off exceeds size ${l.size}") }
+        }
+        layout_keys.push(k)
+    }
+
+    FrExtractIndex { crate_ids, adt_keys, fn_keys, layout_keys }
+}
+
+/// Strictly decode and validate a `tools/blood-rustc` `schema_version: 1` JSON document, failing
+/// closed unless `toolchain.rustc_commit == expect_commit`.
+priv fn parse_rust_extract(bytes: [u8], expect_commit: str) -> RustExtract fails { ForeignRustFault } {
+    if bytes.len() > FOREIGN_EXTRACT_MAX_BYTES {
+        fail ForeignRustFault.TooLarge {
+            what: "rust extract JSON",
+            len: bytes.len(),
+            limit: FOREIGN_EXTRACT_MAX_BYTES,
+        }
+    }
+    let ex: RustExtract = try { std.json.decode_bytes<RustExtract>(bytes)? } catch {
+        bad => {
+            let loc = bad.location(bytes)
+            let field_note = match bad.field {
+                .Some(f) => " (field '$f')"
+                .None => ""
+            }
+            fail ForeignRustFault.InvalidJson {
+                why: "line ${loc.line} col ${loc.column}: expected ${bad.expected}$field_note",
+            }
+        }
+    }
+    let _ = fr_validate_extract(ex, expect_commit)?
+    ex
+}

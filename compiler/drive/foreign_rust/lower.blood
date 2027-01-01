@@ -1,0 +1,977 @@
+/// Deterministic, fail-closed lowering from a validated [[RustExtract]] into a 3-key
+/// [[ForeignSnapshot]] (`Sig` + `FactsSig` in [[ForeignInterface]], `BirForeignSpec` + thunk
+/// symbols in [[ForeignArtifact]]).
+///
+/// Items outside the mechanically validated subset are recorded as [[ForeignItemBody.Refused]] with
+/// an explicit reason (never defaulted to empty origins, never blocking supported siblings in the
+/// same crate). Lifetimes alone never grant `transient` or `lent_only`, and every lowered foreign
+/// function carries `Cap.Ffi`, `deterministic = false`, `worker_sync = false`, and `total = false`.
+namespace blood.drive
+
+/// Pre-pass summary of each ADT in `ex.adts` (parallel to `ex.adts`), enabling deterministic
+/// field and function lowering without recursive `Sig` construction.
+priv struct FrAdtPlan {
+    priv key: RustDefKey
+    priv accepted: bool
+    priv reason: str
+    priv layout_idx: u64
+    priv is_copy: bool
+    priv interior_mut: bool
+    priv lifetimes: Vec<blood.LoanKind>
+}
+
+/// Per-item `blood.Types` and dependency-slot builder.
+priv struct FrSigBuilder {
+    priv self_key: Option<RustDefKey>
+    priv types: Vec<blood.TyNode>
+    priv edges: Vec<RustDefKey>
+    priv ptr_bits: u8
+}
+
+priv fn fr_builder_new(self_key: Option<RustDefKey>, ptr_bits: u8) -> FrSigBuilder {
+    FrSigBuilder { self_key, types: [], edges: [], ptr_bits }
+}
+
+priv fn fr_intern_ty(mut b: FrSigBuilder, move node: blood.TyNode) -> blood.TyId {
+    for i in 0..b.types.len() {
+        if b.types[i] == node { return blood.Ordinal.of(i) }
+    }
+    let idx = b.types.len()
+    b.types.push(move node)
+    blood.Ordinal.of(idx)
+}
+
+priv fn fr_intern_edge(mut b: FrSigBuilder, key: RustDefKey) -> Option<blood.SlotPath> {
+    if b.self_key == .Some(key) {
+        return .Some(blood.SlotPath { slots: [], forwarded: false })
+    }
+    for i in 0..b.edges.len() {
+        if b.edges[i] == key {
+            return .Some(blood.SlotPath { slots: [i.to_u16()], forwarded: false })
+        }
+    }
+    let idx = b.edges.len()
+    if !blood.slot_index_fits(idx) { return .None }
+    b.edges.push(key)
+    .Some(blood.SlotPath { slots: [idx.to_u16()], forwarded: false })
+}
+
+priv fn fr_refuse_adt(key: RustDefKey, why: str) -> FrAdtPlan {
+    FrAdtPlan {
+        key, accepted: false, reason: why.clone(), layout_idx: 0u64,
+        is_copy: false, interior_mut: false, lifetimes: [],
+    }
+}
+
+priv fn fr_plan_adt(
+    a: RustAdt,
+    key: RustDefKey,
+    layout_idx: Option<u64>,
+) -> FrAdtPlan {
+    if a.kind is .Union { return fr_refuse_adt(key, "Rust union is not safe to expose directly") }
+    if a.type_params.len() > 0u64 || a.has_const_params {
+        return fr_refuse_adt(key, "generic Rust ADT requires monomorphic specialization")
+    }
+    if !a.is_sized { return fr_refuse_adt(key, "unsized Rust ADT is unsupported") }
+    let .Some(m) = a.markers else { return fr_refuse_adt(key, "missing monomorphic marker facts") }
+    let .Some(li) = layout_idx else { return fr_refuse_adt(key, "missing monomorphic byte layout") }
+
+    let lts: Vec<blood.LoanKind> = Vec.with_capacity(a.lifetimes.len())
+    for lt in a.lifetimes {
+        match lt.loan {
+            .Unmodeled => return fr_refuse_adt(key, "unmodeled lifetime parameter '${lt.name}'")
+            .Mut => {
+                if lt.variance is .Contravariant {
+                    return fr_refuse_adt(key, "contravariant lifetime parameter '${lt.name}'")
+                }
+                if m.copy || m.clone {
+                    return fr_refuse_adt(key, "exclusive lifetime parameter '${lt.name}' on Copy/Clone type")
+                }
+                lts.push(blood.LoanKind.Mut)
+            }
+            .View => {
+                if lt.variance is .Contravariant {
+                    return fr_refuse_adt(key, "contravariant lifetime parameter '${lt.name}'")
+                }
+                if lt.variance is .Invariant {
+                    return fr_refuse_adt(key, "invariant non-exclusive lifetime parameter '${lt.name}'")
+                }
+                lts.push(blood.LoanKind.View)
+            }
+        }
+    }
+    for ol in a.outlives {
+        if ol.longer is .Erased | .Unsupported || ol.shorter is .Erased | .Unsupported {
+            return fr_refuse_adt(key, "unmodeled ADT lifetime outlives predicate")
+        }
+    }
+    FrAdtPlan {
+        key,
+        accepted: true,
+        reason: "",
+        layout_idx: li,
+        is_copy: m.copy,
+        interior_mut: !m.freeze,
+        lifetimes: lts,
+    }
+}
+
+/// Lower a lifetime-free, layout-identical scalar/array/foreign-ADT type for a directly exposed
+/// `pub` struct field or slice element. Returns `(ty_id, is_copy)` or `.Err(reason)`.
+///
+/// Tuples are excluded here because `repr(Rust)` may reorder tuple fields relative to Blood; `char`
+/// is excluded because writing an arbitrary `u32` into a Rust `char` would be UB; `&str`/`&T` and
+/// lifetime-carrying ADTs are excluded so 16-byte Rust `&str` never aliases 24-byte Blood `str` and
+/// inner phantom lifetime slots cannot detach from their enclosing struct's lifetime slots.
+priv fn fr_lower_inline_ty(
+    ex: RustExtract,
+    ix: FrExtractIndex,
+    plans: [FrAdtPlan],
+    mut b: FrSigBuilder,
+    tid: u32,
+    allow_tuple: bool,
+) -> Result<(blood.TyId, bool), str> {
+    match ex.types[tid.to_u64()] {
+        .Unit => .Ok((fr_intern_ty(mut b, .Unit), true))
+        .Bool => .Ok((fr_intern_ty(mut b, .Bool), true))
+        .Int { signed, bits } => .Ok((fr_intern_ty(mut b, .Int { signed, bits: bits.to_u8() }), true))
+        .Isize => .Ok((fr_intern_ty(mut b, .Int { signed: true, bits: b.ptr_bits }), true))
+        .Usize => .Ok((fr_intern_ty(mut b, .Int { signed: false, bits: b.ptr_bits }), true))
+        .Float { bits } => .Ok((fr_intern_ty(mut b, .Float { bits: bits.to_u8() }), true))
+        .Array { elem, len } => {
+            if len > std.u32.MAX.to_u64() { return .Err("array length exceeds u32::MAX") }
+            let .Ok((et, ec)) = fr_lower_inline_ty(ex, ix, plans, mut b, elem, allow_tuple) else {
+                return .Err("unsupported array element type")
+            }
+            .Ok((fr_intern_ty(mut b, .Array { len: len.to_u32(), elem: et }), ec))
+        }
+        .Tuple { items } => {
+            if !allow_tuple { return .Err("Rust tuple layout is not directly exposed inline") }
+            let out: Vec<blood.TyId> = Vec.with_capacity(items.len())
+            let all_copy = true
+            for it in items {
+                match fr_lower_inline_ty(ex, ix, plans, mut b, it, true) {
+                    .Ok((id, c)) => { out.push(id); if !c { all_copy = false } }
+                    .Err(why) => return .Err(why)
+                }
+            }
+            .Ok((fr_intern_ty(mut b, .Tuple { items: out }), all_copy))
+        }
+        .Adt { def, regions, args } => {
+            if args.len() > 0u64 { return .Err("generic Rust ADT in type position") }
+            if regions.len() > 0u64 { return .Err("lifetime-carrying Rust ADT in nested position") }
+            let .Ok(ak) = (try fr_parse_def_key(def, "adt")) else { return .Err("invalid ADT key") }
+            let .Some(ai) = fr_find_def_key(ix.adt_keys.view_of(), ak) else { return .Err("unknown ADT") }
+            let plan = plans[ai]
+            if !plan.accepted { return .Err(plan.reason.clone()) }
+            let .Some(slot) = fr_intern_edge(mut b, ak) else { return .Err("too many dependency slots") }
+            .Ok((fr_intern_ty(mut b, .Named { slot, args: [] }), plan.is_copy))
+        }
+        .Char => .Err("Rust char is not yet exposed without Unicode scalar validation")
+        .Str => .Err("unsized Rust str outside shared reference")
+        .Slice { .. } => .Err("unsized Rust slice outside reference")
+        .Ref { .. } => .Err("nested Rust reference is unsupported")
+        .Never => .Err("never type is only valid as a function return")
+        .Param { .. } => .Err("generic type parameter requires specialization")
+        .Unsupported { reason } => .Err("unsupported Rust type ($reason)")
+    }
+}
+
+/// Lower one accepted ADT into its semantic [[ForeignItemBody.Adt]] and [[ForeignLayoutRow]].
+priv fn fr_lower_adt(
+    ex: RustExtract,
+    ix: FrExtractIndex,
+    plans: [FrAdtPlan],
+    ai: u64,
+    pub_rust_path: str,
+    ptr_bits: u8,
+) -> Result<(ForeignItemBody, ForeignLayoutRow), str> {
+    let a = ex.adts[ai]
+    let plan = plans[ai]
+    let .Some(m) = a.markers else { return .Err("missing markers") }
+    let lay = ex.layouts[plan.layout_idx]
+    let origin = foreign_nominal_origin(plan.key)
+    let b = fr_builder_new(.Some(plan.key), ptr_bits)
+
+    let sig_fields: Vec<blood.SigField> = []
+    let exposed_names: Vec<str> = []
+    let exposed_offsets: Vec<u64> = []
+    let has_priv = a.has_private_fields || a.repr.non_exhaustive || a.repr.is_packed || a.repr.is_simd || !(a.kind is .Struct)
+
+    if a.kind is .Struct && !a.repr.is_packed && !a.repr.is_simd {
+        for fi in 0..a.fields.len() {
+            let f = a.fields[fi]
+            if f.is_tuple_field || !fr_is_ident(f.name) {
+                has_priv = true
+                continue
+            }
+            // Snapshot builder lengths so an omitted field leaves no orphan type nodes or edges.
+            let prev_types = b.types.len()
+            let prev_edges = b.edges.len()
+            match fr_lower_inline_ty(ex, ix, plans, mut b, f.ty, false) {
+                .Ok((fty, _)) => {
+                    sig_fields.push(blood.SigField {
+                        name: f.name.clone(),
+                        ty: fty,
+                        has_default: false,
+                        private: false,
+                    })
+                    exposed_names.push(f.name.clone())
+                    exposed_offsets.push(lay.field_offsets[fi])
+                }
+                .Err(_) => {
+                    b.types.truncate(prev_types)
+                    b.edges.truncate(prev_edges)
+                    has_priv = true
+                }
+            }
+        }
+    }
+
+    let ownership = if m.copy { blood.DeclOwnership.Copy } else { blood.DeclOwnership.Affine }
+    let interior_mut = !m.freeze
+    let clone_thunk = m.clone && !m.copy
+    let sig_spec = blood.SigForeignSpec {
+        has_private_fields: has_priv,
+        needs_drop: m.needs_drop,
+        direct_drop: m.direct_drop,
+        clone_thunk,
+        portable: m.send,
+        shareable: m.sync,
+        lifetimes: plan.lifetimes.clone(),
+    }
+    if !blood.sig_foreign_struct_shape_ok(ownership, .Foreign, 0u32, interior_mut, sig_fields, .Some(sig_spec.clone())) {
+        return .Err("ADT violates sig_foreign_struct_shape_ok")
+    }
+    let drop_sym: Option<str> = if m.needs_drop { .Some(fr_thunk_sym("drop", plan.key)) } else { .None }
+    let clone_sym: Option<str> = if clone_thunk { .Some(fr_thunk_sym("clone", plan.key)) } else { .None }
+    let bir_spec = compiler.BirForeignSpec {
+        size: lay.size,
+        align: lay.align,
+        field_offsets: exposed_offsets,
+        has_private_fields: has_priv,
+        direct_drop: m.direct_drop,
+        drop_sym,
+        clone_sym,
+    }
+    let types = blood.Types { nodes: move b.types }
+    let edges = move b.edges
+    let node = blood.SigNode.Struct {
+        origin,
+        fields: sig_fields,
+        ownership,
+        repr: blood.StructRepr.Foreign,
+        align: 0u32,
+        interior_mut,
+        foreign: .Some(sig_spec),
+    }
+    let edge_hashes = fr_edge_handles(edges.view_of())
+    let hash = blood.check.sig_digest([], types, node, [], [], edge_hashes)
+    let sig = blood.Sig { hash, generics: [], types, node }
+    let body = ForeignItemBody.Adt {
+        sig,
+        edges,
+        kind: a.kind,
+        non_exhaustive: a.repr.non_exhaustive,
+        is_packed: a.repr.is_packed,
+        exposed_fields: exposed_names,
+    }
+    let row = ForeignLayoutRow {
+        def: plan.key,
+        origin,
+        rust_path: pub_rust_path.clone(),
+        spec: bir_spec,
+    }
+    .Ok((body, row))
+}
+
+/// One region-carrying borrow source observed on a function's formal parameter.
+priv struct FrInSource {
+    priv lt: u32
+    priv kind: blood.LoanKind
+    priv src: blood.OriginSource
+}
+
+/// One region-carrying escape sink observed inside an `&mut T<'r...>` formal parameter.
+@derive(Copy)
+priv struct FrEscapeSink {
+    priv param: u32
+    priv lt_index: u32
+    priv lt: u32
+    priv kind: blood.LoanKind
+}
+
+/// One region-carrying output slot observed in a function's return type.
+priv struct FrOutSlot {
+    priv out_steps: Vec<blood.PathStep>
+    priv lt: RustRegion
+    priv kind: blood.LoanKind
+}
+
+/// Directed `longer: shorter` edge between function lifetime parameter indices.
+@derive(Copy)
+priv struct FrLtEdge {
+    priv longer: u32
+    priv shorter: u32
+}
+
+priv fn fr_subst_region(r: RustRegion, args: [RustRegion]) -> Result<RustRegion, str> {
+    match r {
+        .Static => .Ok(.Static)
+        .Param { index } => {
+            if index.to_u64() >= args.len() { .Err("ADT outlives region index out of range") }
+            else { .Ok(args[index.to_u64()].clone()) }
+        }
+        .Erased | .Unsupported { .. } => .Err("unmodeled region in outlives predicate")
+    }
+}
+
+priv fn fr_record_outlives(
+    longer: RustRegion,
+    shorter: RustRegion,
+    mut edges: Vec<FrLtEdge>,
+    mut must_static: Vec<bool>,
+) -> Result<(), str> {
+    match (longer, shorter) {
+        (.Static, .Static) | (.Static, .Param { .. }) => .Ok(())
+        (.Param { index }, .Static) => {
+            must_static[index.to_u64()] = true
+            .Ok(())
+        }
+        (.Param { index: l }, .Param { index: s }) => {
+            if l != s { edges.push(FrLtEdge { longer: l, shorter: s }) }
+            .Ok(())
+        }
+        _ => .Err("unmodeled outlives predicate")
+    }
+}
+
+priv fn fr_record_adt_outlives(
+    adt: RustAdt,
+    regions: [RustRegion],
+    mut edges: Vec<FrLtEdge>,
+    mut must_static: Vec<bool>,
+) -> Result<(), str> {
+    for ol in adt.outlives {
+        let l = match fr_subst_region(ol.longer, regions) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let s = match fr_subst_region(ol.shorter, regions) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if fr_record_outlives(l, s, mut edges, mut must_static) is .Err(e) { return .Err(e) }
+    }
+    .Ok(())
+}
+
+priv fn fr_require_input_region(r: RustRegion) -> Result<u32, str> {
+    match r {
+        .Param { index } => .Ok(index)
+        .Static => .Err("input requires 'static lifetime")
+        .Erased => .Err("erased region in function input")
+        .Unsupported { reason } => .Err("unmodeled input region ($reason)")
+    }
+}
+
+priv fn fr_lookup_accepted_adt(
+    ix: FrExtractIndex,
+    plans: [FrAdtPlan],
+    def: RustDefRef,
+    args: [u32],
+) -> Result<u64, str> {
+    if args.len() > 0u64 { return .Err("generic Rust ADT requires monomorphic specialization") }
+    let .Ok(ak) = (try fr_parse_def_key(def, "adt")) else { return .Err("invalid ADT key") }
+    let .Some(ai) = fr_find_def_key(ix.adt_keys.view_of(), ak) else { return .Err("unknown ADT") }
+    if !plans[ai].accepted { return .Err(plans[ai].reason.clone()) }
+    .Ok(ai)
+}
+
+/// Compute transitive reflexive reachability `reach[l * n + s]` meaning `l: s` (`l` outlives `s`).
+priv fn fr_outlives_closure(n: u64, edges: [FrLtEdge], mut must_static: Vec<bool>) -> Vec<bool> {
+    let reach: Vec<bool> = Vec.filled(n * n, false)
+    for i in 0..n { reach[i * n + i] = true }
+    for e in edges { reach[e.longer.to_u64() * n + e.shorter.to_u64()] = true }
+    for k in 0..n {
+        for i in 0..n {
+            if !reach[i * n + k] { continue }
+            for j in 0..n {
+                if reach[k * n + j] { reach[i * n + j] = true }
+            }
+        }
+    }
+    // If `i: j` and `j` must be `'static`, then `i` must also be `'static`.
+    for i in 0..n {
+        if must_static[i] { continue }
+        for j in 0..n {
+            if reach[i * n + j] && must_static[j] {
+                must_static[i] = true
+                break
+            }
+        }
+    }
+    reach
+}
+
+/// Lower one extracted Rust function into `(ForeignItemBody.Fn, ForeignFnThunk)`, or `.Err(reason)`
+/// when outside the mechanically validated, fail-closed `lifetime -> FactsSig` subset.
+priv fn fr_lower_fn(
+    ex: RustExtract,
+    ix: FrExtractIndex,
+    plans: [FrAdtPlan],
+    fi: u64,
+    pub_rust_path: str,
+    ptr_bits: u8,
+) -> Result<(ForeignItemBody, ForeignFnThunk), str> {
+    let f = ex.fns[fi]
+    let key = ix.fn_keys[fi]
+    if !f.is_safe { return .Err("unsafe fn is excluded from safe Rust interop") }
+    if f.is_variadic { return .Err("variadic Rust fn is unsupported") }
+    if f.is_async { return .Err("async Rust fn is unsupported") }
+    if f.type_params.len() > 0u64 || f.has_const_params {
+        return .Err("generic Rust fn requires monomorphic specialization")
+    }
+    if f.has_unmodeled_predicates { return .Err("unmodeled where-clause predicate") }
+    if f.abi != "Rust" && f.abi != "C" { return .Err("unsupported Rust ABI '${f.abi}'") }
+    if f.self_kind is .Some(.Other) { return .Err("unsupported arbitrary self receiver") }
+    if f.lifetimes.len() > 128u64 { return .Err("function exceeds 128 lifetime parameters") }
+
+    let n_lt = f.lifetimes.len()
+    let lt_edges: Vec<FrLtEdge> = []
+    let must_static: Vec<bool> = Vec.filled(n_lt, false)
+    for ol in f.outlives {
+        if fr_record_outlives(ol.longer, ol.shorter, mut lt_edges, mut must_static) is .Err(e) {
+            return .Err(e)
+        }
+    }
+
+    let b = fr_builder_new(.None, ptr_bits)
+    let sig_params: Vec<blood.SigParam> = Vec.with_capacity(f.params.len())
+    let param_names: Vec<str> = Vec.with_capacity(f.params.len())
+    let in_sources: Vec<FrInSource> = []
+    let sinks: Vec<FrEscapeSink> = []
+
+    for pi in 0..f.params.len() {
+        let p = f.params[pi]
+        let p_u32 = pi.to_u32()
+        param_names.push(p.name.clone())
+        match ex.types[p.ty.to_u64()] {
+            .Ref { lifetime, mutable, inner } => {
+                let r_idx = match fr_require_input_region(lifetime) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                let binder = if mutable { blood.Binder.Mut } else { blood.Binder.View }
+                let loan = if mutable { blood.LoanKind.Mut } else { blood.LoanKind.View }
+                let bty: blood.TyId = match ex.types[inner.to_u64()] {
+                    .Str => {
+                        if mutable { return .Err("mutable &mut str parameter is unsupported") }
+                        fr_intern_ty(mut b, .Str)
+                    }
+                    .Slice { elem } => {
+                        let (et, _) = match fr_lower_inline_ty(ex, ix, plans, mut b, elem, false) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        fr_intern_ty(mut b, .Slice { elem: et })
+                    }
+                    .Adt { def, regions, args } => {
+                        let ai = match fr_lookup_accepted_adt(ix, plans, def, args.view_of()) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        let plan = plans[ai]
+                        if !mutable && plan.interior_mut && regions.len() > 0u64 {
+                            return .Err("shared reference to interior-mutable type carrying a lifetime")
+                        }
+                        if fr_record_adt_outlives(ex.adts[ai], regions.view_of(), mut lt_edges, mut must_static) is .Err(e) {
+                            return .Err(e)
+                        }
+                        for k in 0..regions.len() {
+                            let rk = match fr_require_input_region(regions[k]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                            let lk = plan.lifetimes[k]
+                            if lk is .Mut {
+                                return .Err("reference to foreign ADT holding an exclusive lifetime is unsupported")
+                            }
+                            // RFC 1214 implied bound: `&'r T<'rk>` implies `'rk: 'r`.
+                            if rk != r_idx { lt_edges.push(FrLtEdge { longer: rk, shorter: r_idx }) }
+                            in_sources.push(FrInSource {
+                                lt: rk,
+                                kind: .View,
+                                src: blood.OriginSource.Held {
+                                    input: p_u32,
+                                    steps: [blood.PathStep.Lifetime { index: k.to_u32() }],
+                                },
+                            })
+                            if mutable {
+                                // `&mut T<'rk>` is invariant in `T`: `rk` is also an escape sink.
+                                sinks.push(FrEscapeSink {
+                                    param: p_u32,
+                                    lt_index: k.to_u32(),
+                                    lt: rk,
+                                    kind: .View,
+                                })
+                            }
+                        }
+                        let .Some(slot) = fr_intern_edge(mut b, plan.key) else {
+                            return .Err("too many dependency slots")
+                        }
+                        fr_intern_ty(mut b, .Named { slot, args: [] })
+                    }
+                    _ => {
+                        let (it, _) = match fr_lower_inline_ty(ex, ix, plans, mut b, inner, false) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        it
+                    }
+                }
+                in_sources.push(FrInSource {
+                    lt: r_idx,
+                    kind: loan,
+                    src: blood.OriginSource.Storage { input: p_u32, steps: [] },
+                })
+                sig_params.push(blood.SigParam { binder, ty: bty })
+            }
+            .Adt { def, regions, args } => {
+                let ai = match fr_lookup_accepted_adt(ix, plans, def, args.view_of()) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let plan = plans[ai]
+                if fr_record_adt_outlives(ex.adts[ai], regions.view_of(), mut lt_edges, mut must_static) is .Err(e) {
+                    return .Err(e)
+                }
+                for k in 0..regions.len() {
+                    let rk = match fr_require_input_region(regions[k]) { .Ok(v) => v, .Err(e) => return .Err(e) }
+                    in_sources.push(FrInSource {
+                        lt: rk,
+                        kind: plan.lifetimes[k],
+                        src: blood.OriginSource.Held {
+                            input: p_u32,
+                            steps: [blood.PathStep.Lifetime { index: k.to_u32() }],
+                        },
+                    })
+                }
+                let .Some(slot) = fr_intern_edge(mut b, plan.key) else {
+                    return .Err("too many dependency slots")
+                }
+                let bty = fr_intern_ty(mut b, .Named { slot, args: [] })
+                let binder = if plan.is_copy { blood.Binder.View } else { blood.Binder.Move }
+                sig_params.push(blood.SigParam { binder, ty: bty })
+            }
+            _ => {
+                let (bty, is_copy) = match fr_lower_inline_ty(ex, ix, plans, mut b, p.ty, true) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let binder = if is_copy { blood.Binder.View } else { blood.Binder.Move }
+                sig_params.push(blood.SigParam { binder, ty: bty })
+            }
+        }
+    }
+
+    // Return type lowering.
+    let out_slots: Vec<FrOutSlot> = []
+    let ret_ty: blood.TyId = match ex.types[f.ret.to_u64()] {
+        .Never => fr_intern_ty(mut b, .Never)
+        .Ref { lifetime, mutable, inner } => {
+            if mutable && lifetime is .Static {
+                return .Err("mutable 'static return is unsupported")
+            }
+            let rty: blood.TyId = match ex.types[inner.to_u64()] {
+                .Str => {
+                    if mutable { return .Err("mutable &mut str return is unsupported") }
+                    let s = fr_intern_ty(mut b, .Str)
+                    fr_intern_ty(mut b, .View { elem: s })
+                }
+                .Slice { elem } => {
+                    let (et, _) = match fr_lower_inline_ty(ex, ix, plans, mut b, elem, false) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let sl = fr_intern_ty(mut b, .Slice { elem: et })
+                    if mutable { fr_intern_ty(mut b, .Mut { elem: sl }) } else { sl }
+                }
+                _ => {
+                    let (it, _) = match fr_lower_inline_ty(ex, ix, plans, mut b, inner, false) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    if mutable { fr_intern_ty(mut b, .Mut { elem: it }) } else { fr_intern_ty(mut b, .View { elem: it }) }
+                }
+            }
+            out_slots.push(FrOutSlot {
+                out_steps: [],
+                lt: lifetime.clone(),
+                kind: if mutable { .Mut } else { .View },
+            })
+            rty
+        }
+        .Adt { def, regions, args } => {
+            let ai = match fr_lookup_accepted_adt(ix, plans, def, args.view_of()) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let plan = plans[ai]
+            if fr_record_adt_outlives(ex.adts[ai], regions.view_of(), mut lt_edges, mut must_static) is .Err(e) {
+                return .Err(e)
+            }
+            for k in 0..regions.len() {
+                if plan.lifetimes[k] is .Mut && regions[k] is .Static {
+                    return .Err("exclusive 'static lifetime in return is unsupported")
+                }
+                out_slots.push(FrOutSlot {
+                    out_steps: [blood.PathStep.Lifetime { index: k.to_u32() }],
+                    lt: regions[k].clone(),
+                    kind: plan.lifetimes[k],
+                })
+            }
+            let .Some(slot) = fr_intern_edge(mut b, plan.key) else {
+                return .Err("too many dependency slots")
+            }
+            fr_intern_ty(mut b, .Named { slot, args: [] })
+        }
+        _ => {
+            let (rty, _) = match fr_lower_inline_ty(ex, ix, plans, mut b, f.ret, true) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            rty
+        }
+    }
+
+    // Solve outlives closure and reject any input lifetime constrained to `'static`.
+    let reach = fr_outlives_closure(n_lt, lt_edges.view_of(), mut must_static)
+    for src in in_sources {
+        if must_static[src.lt.to_u64()] {
+            return .Err("input requires 'static lifetime")
+        }
+    }
+
+    // Build ResultOrigin rows; never default a non-`'static` output region to empty sources.
+    let result_rows: Vec<blood.ResultOrigin> = []
+    let flat_origins: Vec<Vec<blood.ParamPath>> = []
+    let used_mut_sources: Vec<bool> = Vec.filled(in_sources.len(), false)
+    let used_view_sources: Vec<bool> = Vec.filled(in_sources.len(), false)
+    for slot in out_slots {
+        let r_out: u32 = match slot.lt {
+            .Static => continue
+            .Param { index } => index
+            .Erased => return .Err("erased region in function return")
+            .Unsupported { reason } => return .Err("unmodeled return region ($reason)")
+        }
+        let srcs: Vec<blood.OriginSource> = []
+        let flat: Vec<blood.ParamPath> = []
+        for si in 0..in_sources.len() {
+            let ins = in_sources[si]
+            if !reach[ins.lt.to_u64() * n_lt + r_out.to_u64()] { continue }
+            if slot.kind is .Mut {
+                if ins.kind is .View {
+                    return .Err("exclusive output lifetime mixes shared and exclusive sources")
+                }
+                if used_mut_sources[si] || used_view_sources[si] {
+                    return .Err("exclusive loan cannot flow to multiple output slots")
+                }
+                used_mut_sources[si] = true
+            } else if ins.kind is .Mut {
+                if used_mut_sources[si] {
+                    return .Err("exclusive loan cannot flow to both exclusive and shared output slots")
+                }
+                used_view_sources[si] = true
+            }
+            if ins.src.param() is .Some(pp) { flat.push(pp) }
+            srcs.push(ins.src.clone())
+        }
+        if srcs.len() == 0u64 {
+            return .Err("output lifetime has no matching input source")
+        }
+        result_rows.push(blood.ResultOrigin {
+            out_steps: slot.out_steps.clone(),
+            kind: slot.kind,
+            sources: srcs,
+        })
+        flat_origins.push(flat)
+    }
+
+    // Build EscapeRow entries for invariant `&mut T<'rk>` sinks.
+    let escapes: Vec<blood.EscapeRow> = []
+    for sink in sinks {
+        let srcs: Vec<blood.OriginSource> = []
+        for si in 0..in_sources.len() {
+            let ins = in_sources[si]
+            if !reach[ins.lt.to_u64() * n_lt + sink.lt.to_u64()] { continue }
+            match ins.src {
+                .Held { input, steps } if input == sink.param
+                    && steps.len() == 1u64
+                    && steps[0u64] == blood.PathStep.Lifetime { index: sink.lt_index } => continue
+                .Storage { input, .. } if input == sink.param => {
+                    return .Err("self-referential escape into mutable parameter")
+                }
+                _ => ()
+            }
+            if ins.kind is .Mut && used_mut_sources[si] {
+                return .Err("exclusive loan cannot flow to both output and escape sink")
+            }
+            srcs.push(ins.src.clone())
+        }
+        if srcs.len() > 0u64 {
+            escapes.push(blood.EscapeRow {
+                into_param: sink.param,
+                into_steps: [blood.PathStep.Lifetime { index: sink.lt_index }],
+                kind: sink.kind,
+                sources: srcs,
+                transfer: .Borrow,
+            })
+        }
+    }
+
+    // Synthesize conservative FactsSig (never grants `transient` or `lent_only`).
+    let facts = blood.own.empty_sig(sig_params.len().to_u32())
+    for pi in 0..sig_params.len() {
+        let whole = blood.ParamPath { input: pi.to_u32(), steps: [] }
+        facts.reads[pi] = [whole.clone()]
+        if sig_params[pi].binder is .Mut {
+            facts.changes[pi] = [whole]
+        }
+    }
+    facts.origins = [flat_origins]
+    facts.result_origins = [result_rows]
+    facts.escapes = escapes
+    facts.total = false
+    facts.deterministic = false
+    facts.worker_sync = false
+    facts.transient = []
+    facts.lent_only = []
+    facts.host_reach = blood.Cap.Ffi.bit()
+    facts.may_interrupt = false
+    facts.hash = blood.own.sig_hash(facts)
+
+    let types = blood.Types { nodes: move b.types }
+    let edges = move b.edges
+    let node = blood.SigNode.Fn {
+        params: sig_params,
+        ret: ret_ty,
+        needs: [],
+        fails: [],
+        has_requires: false,
+        intrinsic: .None,
+        inline: false,
+        budget: .None,
+        from: [],
+    }
+    let edge_hashes = fr_edge_handles(edges.view_of())
+    let sig_hash = blood.check.sig_digest([], types, node, [], [], edge_hashes)
+    let sig = blood.Sig { hash: sig_hash, generics: [], types, node }
+    let owner_adt: Option<RustDefKey> = match f.owner_adt {
+        .Some(o) => match (try fr_parse_def_key(o, "owner_adt")) {
+            .Ok(ok) => .Some(ok)
+            .Err(_) => return .Err("invalid owner_adt")
+        }
+        .None => .None
+    }
+    let body = ForeignItemBody.Fn {
+        sig,
+        facts,
+        edges,
+        owner_adt,
+        param_names,
+        self_kind: f.self_kind,
+    }
+    let thunk = ForeignFnThunk {
+        def: key,
+        rust_path: pub_rust_path.clone(),
+        thunk_sym: fr_thunk_sym("fn", key),
+    }
+    .Ok((body, thunk))
+}
+
+priv fn fr_dot_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == '.' { n += 1u64 }
+    }
+    n
+}
+
+/// Choose the shallowest (then lexicographically first) public export index for each target
+/// `RustDefKey`, so primary exports take `foreign_item_lineage` and thunk paths use the shortest
+/// publicly nameable Rust path (never a private defining module).
+priv fn fr_primary_exports(exports: [RustExport]) -> std.BTreeMap<RustDefKey, u64> fails { ForeignRustFault } {
+    let best: std.BTreeMap<RustDefKey, u64> = std.BTreeMap.new()
+    for i in 0..exports.len() {
+        let e = exports[i]
+        let tk = fr_parse_def_key(e.target, "exports[$i].target")?
+        let replace = match best.get_cloned(tk) {
+            .None => true
+            .Some(prev_i) => {
+                let prev = exports[prev_i]
+                let d_cur = fr_dot_count(e.ns)
+                let d_prev = fr_dot_count(prev.ns)
+                d_cur < d_prev || (d_cur == d_prev && fr_rust_export_cmp(e, prev) is .Less)
+            }
+        }
+        if replace { let _ = best.insert(tk, i) }
+    }
+    best
+}
+
+/// Build and validate a complete 3-key [[ForeignSnapshot]] from a [[RustExtract]] and its
+/// [[ForeignUniverseInput]]. Fails closed if `ex.toolchain` disagrees with `universe`.
+priv fn build_foreign_snapshot(
+    ex: RustExtract,
+    universe: ForeignUniverseInput,
+) -> ForeignSnapshot fails { ForeignRustFault } {
+    let universe_key = foreign_universe_key(universe)?
+    let ix = fr_validate_extract(ex, universe.rustc_commit)?
+    if ex.toolchain.rustc_release != universe.rustc_release
+        || ex.toolchain.llvm_version != universe.llvm_version
+        || ex.toolchain.host != universe.host
+        || ex.toolchain.target != universe.target
+    {
+        fail fr_invalid("extract toolchain metadata does not match ForeignUniverseInput")
+    }
+    let ptr_bits = ex.toolchain.pointer_width_bits.to_u8()
+    let primary = fr_primary_exports(ex.exports.view_of())?
+
+    let crates: Vec<ForeignCrateMeta> = Vec.with_capacity(ex.crates.len())
+    let packages: Vec<blood.PkgMeta> = []
+    for i in 0..ex.crates.len() {
+        let c = ex.crates[i]
+        let scid = ix.crate_ids[i]
+        if c.alias is .Some(alias) {
+            packages.push(fr_make_pkg_meta(scid, alias))
+        }
+        crates.push(ForeignCrateMeta {
+            stable_crate_id: scid,
+            name: c.name.clone(),
+            alias: c.alias.clone(),
+            is_root: c.is_root,
+        })
+    }
+
+    // Pass 1: classify all ADTs.
+    let plans: Vec<FrAdtPlan> = Vec.with_capacity(ex.adts.len())
+    for i in 0..ex.adts.len() {
+        let key = ix.adt_keys[i]
+        let li = fr_find_def_key(ix.layout_keys.view_of(), key)
+        plans.push(fr_plan_adt(ex.adts[i], key, li))
+    }
+
+    // Pass 2: lower ADTs and fns, then merge in strict `RustDefKey` order.
+    let adt_items: Vec<ForeignItem> = Vec.with_capacity(ex.adts.len())
+    let layouts: Vec<ForeignLayoutRow> = []
+    for i in 0..ex.adts.len() {
+        let key = ix.adt_keys[i]
+        let rpath = match primary.get_cloned(key) {
+            .Some(ei) => ex.exports[ei].rust_path.clone()
+            .None => ex.adts[i].rust_path.clone()
+        }
+        let body = if !plans[i].accepted {
+            ForeignItemBody.Refused { kind: .Adt, reason: plans[i].reason.clone() }
+        } else {
+            match fr_lower_adt(ex, ix, plans.view_of(), i, rpath, ptr_bits) {
+                .Ok((b, row)) => { layouts.push(row); b }
+                .Err(why) => {
+                    plans[i].accepted = false
+                    plans[i].reason = why.clone()
+                    ForeignItemBody.Refused { kind: .Adt, reason: why }
+                }
+            }
+        }
+        adt_items.push(ForeignItem {
+            def: key,
+            lineage: foreign_item_lineage(key),
+            origin: .Some(foreign_nominal_origin(key)),
+            body,
+        })
+    }
+
+    let fn_items: Vec<ForeignItem> = Vec.with_capacity(ex.fns.len())
+    let fn_thunks: Vec<ForeignFnThunk> = []
+    for i in 0..ex.fns.len() {
+        let key = ix.fn_keys[i]
+        // Never fall back to `ex.fns[i].rust_path` when a function has no surviving public export
+        // (e.g. suppressed by a type/value namespace collision): the canonical path may traverse a
+        // private module and fail to compile in `blood_rs_bridge`.
+        let body = match primary.get_cloned(key) {
+            .None => ForeignItemBody.Refused { kind: .Fn, reason: "Rust fn has no surviving public export" }
+            .Some(ei) => {
+                let rpath = ex.exports[ei].rust_path.clone()
+                match fr_lower_fn(ex, ix, plans.view_of(), i, rpath, ptr_bits) {
+                    .Ok((b, thunk)) => { fn_thunks.push(thunk); b }
+                    .Err(why) => ForeignItemBody.Refused { kind: .Fn, reason: why }
+                }
+            }
+        }
+        fn_items.push(ForeignItem {
+            def: key,
+            lineage: foreign_item_lineage(key),
+            origin: .None,
+            body,
+        })
+    }
+
+    // Two-way merge of two strictly sorted, disjoint lists (adts and fns).
+    let items: Vec<ForeignItem> = Vec.with_capacity(adt_items.len() + fn_items.len())
+    let ai: u64 = 0u64
+    let fi: u64 = 0u64
+    while ai < adt_items.len() && fi < fn_items.len() {
+        if adt_items[ai].def.cmp(fn_items[fi].def) is .Less {
+            items.push(adt_items[ai].clone())
+            ai += 1u64
+        } else {
+            items.push(fn_items[fi].clone())
+            fi += 1u64
+        }
+    }
+    while ai < adt_items.len() { items.push(adt_items[ai].clone()); ai += 1u64 }
+    while fi < fn_items.len() { items.push(fn_items[fi].clone()); fi += 1u64 }
+
+    let exports: Vec<ForeignExport> = Vec.with_capacity(ex.exports.len())
+    for i in 0..ex.exports.len() {
+        let e = ex.exports[i]
+        let cid = fr_parse_hex16(e.crate_id, "exports[$i].crate_id")?
+        let tk = fr_parse_def_key(e.target, "exports[$i].target")?
+        let is_primary = primary.get_cloned(tk) == .Some(i)
+        let lin = if is_primary {
+            foreign_item_lineage(tk)
+        } else {
+            foreign_reexport_lineage(tk, e.ns, e.name)
+        }
+        exports.push(ForeignExport {
+            crate_id: cid,
+            ns: e.ns.clone(),
+            name: e.name.clone(),
+            target: tk,
+            lineage: lin,
+            path: fr_crate_unit_path(cid),
+            is_type_owner: e.kind is .Adt,
+        })
+    }
+
+    let interface = ForeignInterface {
+        format_version: FOREIGN_SNAPSHOT_VERSION,
+        sig_domain: blood.SIG_HASH_DOMAIN,
+        facts_domain: blood.FACTS_SIG_DOMAIN,
+        pointer_width_bits: ex.toolchain.pointer_width_bits,
+        packages,
+        crates,
+        items,
+        exports,
+    }
+    let interface_key = foreign_interface_key(interface)?
+
+    let artifact = ForeignArtifact {
+        format_version: FOREIGN_SNAPSHOT_VERSION,
+        universe_key,
+        interface_key,
+        target: universe.target.clone(),
+        llvm_version: universe.llvm_version.clone(),
+        layouts,
+        fn_thunks,
+    }
+    let artifact_key = foreign_artifact_key(artifact)?
+    let snap = ForeignSnapshot {
+        universe: universe.clone(),
+        universe_key,
+        interface_key,
+        artifact_key,
+        interface,
+        artifact,
+    }
+    fr_validate_iface_artifact_pair(snap.interface, snap.artifact)?
+    snap
+}
