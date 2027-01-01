@@ -7,6 +7,7 @@
 #endif
 #import "../mac/ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
+#include <malloc/malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -731,6 +732,10 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     [nc addObserver:self selector:@selector(edited:) name:UITextFieldTextDidChangeNotification object:_input];
     [nc addObserver:self selector:@selector(suspend:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(suspend:)
+               name:NSExtensionHostWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(resume:)
+               name:NSExtensionHostDidBecomeActiveNotification object:nil];
     [nc addObserver:self selector:@selector(envDidChange:)
                name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(envDidChange:)
@@ -1773,5 +1778,11 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         break;
     }
     }
+}
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    // Omit blood_thread_leave(): an unrelated Blood @export may be active on
+    // the main thread if native code reentered UIKit.
+    (void)malloc_zone_pressure_relief(NULL, 0);
 }
 @end
