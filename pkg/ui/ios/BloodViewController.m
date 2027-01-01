@@ -1001,6 +1001,13 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 
 - (void)suspend:(NSNotification *)notification {
     (void)notification;
+    if (!NSThread.isMainThread) {
+        __weak BloodSurface *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf suspend:nil];
+        });
+        return;
+    }
     if (_dragging) {
         _pendingScrollEndMods = scrollMods(UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
     } else if (_flingActive && _flingStarted) {
@@ -1021,6 +1028,13 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 
 - (void)resume:(NSNotification *)notification {
     (void)notification;
+    if (!NSThread.isMainThread) {
+        __weak BloodSurface *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf resume:nil];
+        });
+        return;
+    }
     _size = CGSizeZero;
     _suspended = NO;
     [self updateLinkFrameRate];
