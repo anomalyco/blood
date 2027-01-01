@@ -292,6 +292,8 @@ static size_t lit(const Png *p, float x, float y, float w, float h) {
 }
 
 #ifdef UI_METAL_TEST
+extern void ui_metal_test_drift_state(UiMetal *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, bool *, bool *);
+extern bool ui_shell_test_parse_drift_plan(const ClipRect *, uint32_t *, UiDriftLift *, uint32_t *, uint64_t *, uint64_t *);
 extern uint64_t ui_metal_test_device_id(UiMetal *);
 extern uint64_t ui_metal_test_glyph_uploads(UiMetal *);
 extern uint32_t ui_metal_test_large_glyph_count(UiMetal *);
@@ -5909,6 +5911,853 @@ static bool verify_growable_hotkeys(void) {
     return ok && close_a == 0uLL && close_b == 0uLL;
 }
 
+#ifdef UI_METAL_TEST
+extern void ui_metal_test_drift_state(
+    UiMetal *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, bool *, bool *);
+extern bool ui_shell_test_parse_drift_plan(
+    const ClipRect *, uint32_t *, UiDriftLift *, uint32_t *, uint64_t *, uint64_t *);
+
+typedef struct {
+    uint32_t lifted;
+    uint32_t skips;
+    uint32_t drawn;
+    uint32_t skipped;
+    bool all_lifted;
+    bool applied;
+} DriftTestState;
+
+static DriftTestState drift_state(UiMetal *m) {
+    DriftTestState s;
+    memset(&s, 0, sizeof(s));
+    ui_metal_test_drift_state(m, &s.lifted, &s.skips, &s.drawn, &s.skipped, &s.all_lifted, &s.applied);
+    return s;
+}
+
+static uint32_t drift_sublayers(CAMetalLayer *layer) {
+    return (layer && layer.sublayers) ? (uint32_t)layer.sublayers.count : 0u;
+}
+
+static StrokeInst drift_arc(float cx, float cy, float r, float a0, float sweep,
+                            uint32_t clip_ix, uint32_t band, uint32_t extra_caps) {
+    StrokeInst s;
+    memset(&s, 0, sizeof(s));
+    s.ctrl = (blood_f32x4){ cx, cy, a0, a0 + sweep };
+    s.end_w = (blood_f32x4){ r, 0.0f, 3.0f, 60.0f };
+    s.arc = (blood_f16x4){ (_Float16)0.0f, (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f };
+    s.ink = (blood_f16x4){ (_Float16)0.8f, (_Float16)0.5f, (_Float16)0.05f, (_Float16)1.0f };
+    s.meta = (blood_u32x4){ clip_ix, 255u, 1u | extra_caps | (band << UI_STROKE_BAND_SHIFT), 2u };
+    return s;
+}
+
+static StrokeInst drift_line(float x0, float y0, float x1, float y1, uint32_t band) {
+    StrokeInst s;
+    memset(&s, 0, sizeof(s));
+    s.ctrl = (blood_f32x4){ x0, y0, (x0 + x1) * 0.5f, (y0 + y1) * 0.5f };
+    s.end_w = (blood_f32x4){ x1, y1, 3.0f, 20.0f };
+    s.arc = (blood_f16x4){ (_Float16)0.0f, (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f };
+    s.ink = (blood_f16x4){ (_Float16)0.8f, (_Float16)0.5f, (_Float16)0.05f, (_Float16)1.0f };
+    s.meta = (blood_u32x4){ UI_NO_CLIP, 255u, 1u | (band << UI_STROKE_BAND_SHIFT), 0u };
+    return s;
+}
+
+static UiDriftLift drift_lift(StrokeInst rest, uint64_t key, uint32_t ix, uint32_t kind,
+                              uint64_t period_ns, float rad, float low) {
+    UiDriftLift e;
+    memset(&e, 0, sizeof(e));
+    rest.meta[0] = UI_NO_CLIP;
+    e.rest = rest;
+    e.key = key;
+    e.period_ns = period_ns;
+    e.stroke_ix = ix;
+    e.kind = kind;
+    e.rad_per_s = rad;
+    e.low = low;
+    return e;
+}
+
+static QuadInst drift_quad(float x, float y, float w, float h, uint32_t flags, uint32_t kind) {
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.rect = (blood_f32x4){ x, y, w, h };
+    q.kind = kind;
+    q.flags = flags;
+    q.fill = (blood_f16x4){ (_Float16)0.5f, (_Float16)0.5f, (_Float16)0.5f, (_Float16)1.0f };
+    return q;
+}
+
+static TriInst drift_tri(uint32_t flags_meta1) {
+    TriInst t;
+    memset(&t, 0, sizeof(t));
+    t.a = (blood_f32x2){ 90.0f, 70.0f };
+    t.b = (blood_f32x2){ 110.0f, 70.0f };
+    t.c = (blood_f32x2){ 90.0f, 90.0f };
+    t.ink_a = t.ink_b = t.ink_c = (blood_f16x4){ (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)1.0f };
+    t.meta = (blood_u32x4){ UI_NO_CLIP, flags_meta1, 0u, 0u };
+    return t;
+}
+
+static ImageInst drift_image(uint32_t flags) {
+    ImageInst im;
+    memset(&im, 0, sizeof(im));
+    im.rect = (blood_f32x4){ 90.0f, 70.0f, 20.0f, 20.0f };
+    im.uv = (blood_f32x4){ 0.0f, 0.0f, 1.0f, 1.0f };
+    im.tint = (blood_f16x4){ (_Float16)1.0f, (_Float16)1.0f, (_Float16)1.0f, (_Float16)1.0f };
+    im.image = 0u;
+    im.flags = flags;
+    return im;
+}
+
+static IconRun drift_icon(uint32_t flags_kind) {
+    IconRun ic;
+    memset(&ic, 0, sizeof(ic));
+    ic.rect = (blood_f32x4){ 90.0f, 70.0f, 20.0f, 20.0f };
+    ic.byte_off = 0u;
+    ic.byte_len = 1u;
+    ic.size_milli = (uint16_t)(12u * 64u);
+    ic.kind = (uint8_t)flags_kind;
+    ic.rgba[0] = 255u; ic.rgba[1] = 255u; ic.rgba[2] = 255u; ic.rgba[3] = 255u;
+    return ic;
+}
+
+static TextRun drift_run(uint32_t align, float fade_y) {
+    TextRun t;
+    memset(&t, 0, sizeof(t));
+    t.rect = (blood_f32x4){ 90.0f, 70.0f, 20.0f, 20.0f };
+    t.byte_off = 0u;
+    t.byte_len = 1u;
+    t.size_milli = (uint16_t)(12u * 64u);
+    t.face = 0u;
+    t.align = (uint8_t)align;
+    t.rgba[0] = 255u; t.rgba[1] = 255u; t.rgba[2] = 255u; t.rgba[3] = 255u;
+    t.fade_y = fade_y;
+    return t;
+}
+
+static ClipRect drift_clip(float x, float y, float w, float h, float r) {
+    ClipRect c;
+    c.rect = (blood_f32x4){ x, y, w, h };
+    c.radii = (blood_f32x4){ r, r, r, r };
+    return c;
+}
+
+static CAMetalLayer *drift_layer_new(CGFloat w, CGFloat h, CGFloat scale) {
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.frame = CGRectMake(0.0, 0.0, w, h);
+    layer.bounds = CGRectMake(0.0, 0.0, w, h);
+    layer.geometryFlipped = YES;
+    layer.contentsScale = scale;
+    return layer;
+}
+
+static uint64_t drift_render(
+    UiMetal *m,
+    const StrokeInst *strokes, uint32_t sn,
+    const QuadInst *quads, uint32_t qn,
+    const TriInst *tris, uint32_t tn,
+    const IconRun *icons, uint32_t icn,
+    const TextRun *runs, uint32_t rn,
+    const ImageInst *images, uint32_t imn,
+    const ClipRect *clips, uint32_t cn,
+    uint32_t flags
+) {
+    static const uint8_t text[1] = { 'X' };
+    return ui_metal_render_frame(
+        m, quads, qn, tris, tn, icons, icn, runs, rn, text, 1u,
+        strokes, sn, images, imn, clips, cn, 0.0f, flags
+    );
+}
+
+static bool drift_fail(const char *label, const char *why) {
+    fprintf(stderr, "drift_lift %s: %s\n", label, why);
+    return false;
+}
+
+typedef struct {
+    const char *name;
+    const UiDriftLift *lifts;
+    uint64_t lift_count;
+    uint64_t total;
+    uint64_t lift_flags;
+    const StrokeInst *strokes;
+    uint32_t stroke_count;
+    const QuadInst *quads;
+    uint32_t quad_count;
+    const TriInst *tris;
+    uint32_t tri_count;
+    const IconRun *icons;
+    uint32_t icon_count;
+    const TextRun *runs;
+    uint32_t run_count;
+    const ImageInst *images;
+    uint32_t image_count;
+    const ClipRect *clips;
+    uint32_t clip_count;
+    uint32_t frame_flags;
+    uint32_t want_layers;
+    uint32_t want_lifted;
+    uint32_t want_drawn;
+    uint32_t want_skipped;
+    bool want_all_lifted;
+    bool want_applied;
+} DriftCase;
+
+static bool drift_case(UiMetal *m, CAMetalLayer *layer, DriftCase c) {
+    ui_metal_set_drift_plan(m, c.lifts, c.lift_count, c.total, c.lift_flags);
+    (void)drift_render(m, c.strokes, c.stroke_count, c.quads, c.quad_count,
+        c.tris, c.tri_count, c.icons, c.icon_count, c.runs, c.run_count,
+        c.images, c.image_count, c.clips, c.clip_count, c.frame_flags);
+    DriftTestState s = drift_state(m);
+    uint32_t sl = drift_sublayers(layer);
+    if (sl != c.want_layers || s.lifted != c.want_lifted || s.drawn != c.want_drawn ||
+        s.skipped != c.want_skipped || s.all_lifted != c.want_all_lifted ||
+        s.applied != c.want_applied) {
+        fprintf(stderr,
+            "drift_lift %s: layers=%u/%u lifted=%u/%u drawn=%u/%u skipped=%u/%u all=%d/%d applied=%d/%d\n",
+            c.name, sl, c.want_layers, s.lifted, c.want_lifted, s.drawn, c.want_drawn,
+            s.skipped, c.want_skipped, s.all_lifted ? 1 : 0, c.want_all_lifted ? 1 : 0,
+            s.applied ? 1 : 0, c.want_applied ? 1 : 0);
+        return false;
+    }
+    return true;
+}
+
+static bool drift_phase_ok(double begin, double period, double t_before, double t_after) {
+    if (!(period > 0.0) || !isfinite(period)) return false;
+    if (begin > t_after + 0.1) return false;
+    double rel = t_before - begin;
+    double got = rel - floor(rel / period) * period;
+    double want = t_before - floor(t_before / period) * period;
+    double diff = fabs(got - want);
+    if (diff > period * 0.5) diff = period - diff;
+    return diff < 0.5;
+}
+
+static bool drift_compare_bitmaps(CAMetalLayer *layer, UiMetal *m, uint32_t px0, uint32_t py0,
+                                  uint32_t pw, uint32_t ph) {
+    if (drift_sublayers(layer) != 1u) return false;
+    CALayer *child = layer.sublayers[0];
+    CGImageRef img = (__bridge CGImageRef)child.contents;
+    if (!img) return false;
+    if ((uint32_t)CGImageGetWidth(img) != pw || (uint32_t)CGImageGetHeight(img) != ph) return false;
+    size_t ibpr = (size_t)CGImageGetBytesPerRow(img);
+    CGDataProviderRef dp = CGImageGetDataProvider(img);
+    if (!dp) return false;
+    CFDataRef data = CGDataProviderCopyData(dp);
+    if (!data) return false;
+    const uint8_t *rb = CFDataGetBytePtr(data);
+    if (!rb || CFDataGetLength(data) < (CFIndex)(ibpr * (size_t)ph)) { CFRelease(data); return false; }
+    uint64_t packed = ui_metal_read_pixels(m, NULL, 0uLL);
+    uint32_t sw = (uint32_t)(packed >> 32);
+    uint32_t sh = (uint32_t)(packed & 0xFFFFFFFFu);
+    if (sw == 0u || sh == 0u || px0 + pw > sw || py0 + ph > sh) { CFRelease(data); return false; }
+    uint64_t total = (uint64_t)sw * (uint64_t)sh * 4u;
+    uint8_t *px = (uint8_t *)malloc((size_t)total);
+    if (!px) { CFRelease(data); return false; }
+    uint64_t got = ui_metal_read_pixels(m, px, total);
+    bool ok = got == total;
+    uint32_t maxdiff = 0u;
+    size_t lit_r = 0u, lit_p = 0u;
+    if (ok) {
+        for (uint32_t y = 0u; y < ph && ok; y++) {
+            const uint8_t *rrow = rb + (size_t)y * ibpr;
+            const uint8_t *prow = px + ((size_t)(py0 + y) * sw + (size_t)px0) * 4u;
+            for (uint32_t x = 0u; x < pw; x++) {
+                for (uint32_t k = 0u; k < 4u; k++) {
+                    int d = abs((int)rrow[x * 4u + k] - (int)prow[x * 4u + k]);
+                    if (d > (int)maxdiff) maxdiff = (uint32_t)d;
+                }
+                if (rrow[x * 4u] || rrow[x * 4u + 1u] || rrow[x * 4u + 2u] || rrow[x * 4u + 3u]) lit_r++;
+                if (prow[x * 4u] || prow[x * 4u + 1u] || prow[x * 4u + 2u] || prow[x * 4u + 3u]) lit_p++;
+            }
+        }
+        if (lit_r == 0u || lit_p == 0u || maxdiff > 4u) ok = false;
+        if (lit_r > lit_p ? lit_r - lit_p > lit_r / 50u + 4u : lit_p - lit_r > lit_p / 50u + 4u) ok = false;
+    }
+    if (!ok) {
+        fprintf(stderr, "drift_lift bitmap mismatch got=%llu total=%llu maxdiff=%u lit_r=%zu lit_p=%zu\n",
+            (unsigned long long)got, (unsigned long long)total, maxdiff, lit_r, lit_p);
+    }
+    free(px);
+    CFRelease(data);
+    return ok;
+}
+
+static uint32_t drift_u32_bits(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static float drift_bits_f32(uint32_t u) {
+    float v = 0.0f;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+static uint64_t drift_post_calls = 0u;
+
+static void drift_post_pass_cb(void *ctx, void *device, void *cb, void *tex,
+                               uint32_t w, uint32_t h, float scale) {
+    (void)ctx; (void)device; (void)cb; (void)tex; (void)w; (void)h; (void)scale;
+    drift_post_calls++;
+}
+
+static bool verify_drift_lift(void) {
+    const uint32_t W = 240u, H = 180u;
+    const float scale = 2.0f;
+    CAMetalLayer *layer = drift_layer_new((CGFloat)W, (CGFloat)H, (CGFloat)scale);
+    UiMetal *m = ui_metal_create((__bridge void *)layer, W, H, scale, false);
+    if (!m) return drift_fail("setup", "no metal");
+    {
+        // Real UiMetalView backing layer: flipped NSView -> flipped CAMetalLayer and contents.
+        Class mv_cls = NSClassFromString(@"UiMetalView");
+        if (!mv_cls) { ui_metal_destroy(m); return drift_fail("geometry", "UiMetalView missing"); }
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0.0, 0.0, 96.0, 64.0)
+            styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
+        NSView *mv = [[mv_cls alloc] initWithFrame:NSMakeRect(0.0, 0.0, 96.0, 64.0)];
+        [mv setValue:@(0uLL) forKey:@"shellHandle"];
+        [mv setWantsLayer:YES];
+        win.contentView = mv;
+        [mv layoutSubtreeIfNeeded];
+        CALayer *vl = mv.layer;
+        bool geo_ok = mv.isFlipped && vl != nil && vl.geometryFlipped && vl.contentsAreFlipped &&
+            [vl isKindOfClass:[CAMetalLayer class]];
+        [win orderOut:nil];
+        if (!geo_ok) { ui_metal_destroy(m); return drift_fail("geometry", "UiMetalView layer not flipped"); }
+    }
+
+    // --- Spin lift: layer geometry, CA animation, skipped main pass, all-lifted pause.
+    StrokeInst spin_s = drift_arc(100.0f, 80.0f, 20.0f, 0.0f, 1.6f, UI_NO_CLIP, 0u, 0u);
+    UiDriftLift spin = drift_lift(spin_s, 42u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    double t0 = CACurrentMediaTime();
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "spin", .lifts = &spin, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE,
+        .strokes = &spin_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    double t1 = CACurrentMediaTime();
+    if (!ui_metal_drift_all_lifted(m)) { ui_metal_destroy(m); return drift_fail("spin", "all_lifted false"); }
+    if (ui_metal_drift_effective_active(m, true) || ui_metal_drift_effective_active(m, false)) {
+        ui_metal_destroy(m); return drift_fail("spin", "effective active not paused");
+    }
+    CALayer *cl = layer.sublayers[0];
+    if (!cl || cl.superlayer != layer || !cl.contents) {
+        ui_metal_destroy(m); return drift_fail("spin", "layer attach/contents");
+    }
+    if (fabs(cl.bounds.size.width - 50.0) > 0.01 || fabs(cl.bounds.size.height - 50.0) > 0.01 ||
+        fabs(cl.position.x - 100.0) > 0.01 || fabs(cl.position.y - 80.0) > 0.01 ||
+        fabs(cl.anchorPoint.x - 0.5) > 0.001 || fabs(cl.anchorPoint.y - 0.5) > 0.001 ||
+        fabs(cl.contentsScale - 2.0) > 0.001 || ![cl.contentsGravity isEqualToString:kCAGravityResize] ||
+        cl.opaque || cl.masksToBounds || !cl.contentsAreFlipped) {
+        fprintf(stderr, "spin geom bounds=%.2fx%.2f pos=(%.2f,%.2f) anchor=(%.3f,%.3f) scale=%.2f grav=%s opaque=%d mask=%d super=%d\n",
+            cl.bounds.size.width, cl.bounds.size.height, cl.position.x, cl.position.y,
+            cl.anchorPoint.x, cl.anchorPoint.y, cl.contentsScale, cl.contentsGravity.UTF8String,
+            cl.opaque ? 1 : 0, cl.masksToBounds ? 1 : 0, cl.superlayer == layer ? 1 : 0);
+        ui_metal_destroy(m); return drift_fail("spin", "layer geometry");
+    }
+    if (cl.animationKeys.count != 1u || ![cl.animationKeys[0] isEqualToString:@"blood.drift"]) {
+        ui_metal_destroy(m); return drift_fail("spin", "animation key");
+    }
+    CABasicAnimation *ba = (CABasicAnimation *)[cl animationForKey:@"blood.drift"];
+    if (![ba isKindOfClass:[CABasicAnimation class]] ||
+        ![ba.keyPath isEqualToString:@"transform.rotation.z"]) {
+        ui_metal_destroy(m); return drift_fail("spin", "animation class/path");
+    }
+    double expected_dur = 2.0 * M_PI / 2.0;
+    if (fabs([ba.fromValue doubleValue]) > 1e-6 || fabs([ba.toValue doubleValue] - 2.0 * M_PI) > 1e-5 ||
+        fabs(ba.duration - expected_dur) > 1e-4 || !(isinf((double)ba.repeatCount) || ba.repeatCount > 1e30f) ||
+        ba.removedOnCompletion || ![ba.fillMode isEqualToString:kCAFillModeBoth] ||
+        ![ba.timingFunction isEqual:[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear]] ||
+        !drift_phase_ok(ba.beginTime, expected_dur, t0, t1) ||
+        !CATransform3DIsIdentity(cl.transform) || fabs(cl.opacity - 1.0) > 1e-6) {
+        ui_metal_destroy(m); return drift_fail("spin", "animation params");
+    }
+    // Pixel parity: the Core Animation layer raster matches the same frame's Metal offscreen replay.
+    if (!drift_compare_bitmaps(layer, m, 150u, 110u, 100u, 100u)) {
+        ui_metal_destroy(m); return drift_fail("spin", "raster parity");
+    }
+    // Offscreen replay drew the lifted stroke in Metal and left the onscreen layer intact.
+    if (drift_sublayers(layer) != 1u) {
+        ui_metal_destroy(m); return drift_fail("spin", "screenshot replay removed layer");
+    }
+    {
+        NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"blood_drift_lift_test.png"];
+        if (!ui_metal_screenshot(m, tmp.UTF8String)) {
+            ui_metal_destroy(m); return drift_fail("spin", "screenshot failed");
+        }
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:tmp error:NULL];
+        if (!attrs || [attrs fileSize] < 100u || drift_sublayers(layer) != 1u) {
+            [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+            ui_metal_destroy(m); return drift_fail("spin", "screenshot missing or removed layer");
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+    }
+
+    // Negative spin turns the other way.
+    UiDriftLift spin_neg = drift_lift(spin_s, 42u, 0u, UI_DRIFT_LIFT_SPIN, 0u, -2.0f, 0.0f);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "spin-neg", .lifts = &spin_neg, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE,
+        .strokes = &spin_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    CABasicAnimation *nb = (CABasicAnimation *)[layer.sublayers[0] animationForKey:@"blood.drift"];
+    if (!nb || fabs([nb.toValue doubleValue] + 2.0 * M_PI) > 1e-5) {
+        ui_metal_destroy(m); return drift_fail("spin-neg", "negative direction");
+    }
+
+    // --- Breathe lift: cosine opacity keyframes and activity flags.
+    StrokeInst br_s = drift_arc(140.0f, 80.0f, 18.0f, 0.0f, 2.0f, UI_NO_CLIP, 0u, 0u);
+    UiDriftLift br = drift_lift(br_s, 43u, 0u, UI_DRIFT_LIFT_BREATHE, 2000000000ULL, 0.0f, 0.25f);
+    double bt0 = CACurrentMediaTime();
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "breathe", .lifts = &br, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE,
+        .strokes = &br_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    double bt1 = CACurrentMediaTime();
+    CALayer *bl = layer.sublayers[0];
+    CAKeyframeAnimation *ka = (CAKeyframeAnimation *)[bl animationForKey:@"blood.drift"];
+    if (![ka isKindOfClass:[CAKeyframeAnimation class]] ||
+        ![ka.keyPath isEqualToString:@"opacity"] || ka.values.count != 65u ||
+        fabs([[ka.values objectAtIndex:0] doubleValue] - 1.0) > 1e-5 ||
+        fabs([[ka.values objectAtIndex:32] doubleValue] - 0.25) > 1e-4 ||
+        fabs([[ka.values objectAtIndex:64] doubleValue] - 1.0) > 1e-5 ||
+        ![ka.calculationMode isEqualToString:kCAAnimationLinear] ||
+        fabs(ka.duration - 2.0) > 1e-5 || ka.removedOnCompletion ||
+        ![ka.fillMode isEqualToString:kCAFillModeBoth] ||
+        !(isinf((double)ka.repeatCount) || ka.repeatCount > 1e30f) ||
+        !drift_phase_ok(ka.beginTime, 2.0, bt0, bt1) ||
+        fabs(bl.opacity - 1.0) > 1e-6) {
+        ui_metal_destroy(m); return drift_fail("breathe", "keyframe params");
+    }
+    // Non-drift live keeps the display link as requested even with all drifts lifted.
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "breathe-non-drift", .lifts = &br, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE | UI_DRIFT_LIFT_NON_DRIFT_LIVE,
+        .strokes = &br_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!ui_metal_drift_effective_active(m, true) || ui_metal_drift_effective_active(m, false)) {
+        ui_metal_destroy(m); return drift_fail("breathe-non-drift", "effective active");
+    }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "breathe-no-drive", .lifts = &br, .lift_count = 1u, .total = 1u,
+        .lift_flags = 0u,
+        .strokes = &br_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!ui_metal_drift_effective_active(m, true) || ui_metal_drift_effective_active(m, false)) {
+        ui_metal_destroy(m); return drift_fail("breathe-no-drive", "effective active");
+    }
+
+    // --- Partial lift (one unlifted fallback): all_lifted false and frame drive forced on.
+    StrokeInst two_s[2] = {
+        drift_arc(100.0f, 80.0f, 20.0f, 0.0f, 1.6f, UI_NO_CLIP, 0u, 0u),
+        drift_arc(180.0f, 80.0f, 18.0f, 0.0f, 2.0f, UI_NO_CLIP, 0u, 0u),
+    };
+    UiDriftLift one = drift_lift(two_s[0], 44u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "nonuniform-fallback", .lifts = &one, .lift_count = 1u, .total = 2u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE,
+        .strokes = two_s, .stroke_count = 2u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 1u, .want_skipped = 1u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!ui_metal_drift_effective_active(m, true) || !ui_metal_drift_effective_active(m, false)) {
+        ui_metal_destroy(m); return drift_fail("nonuniform-fallback", "effective active not driven");
+    }
+
+    // --- Reuse layer and raster across identical frames; re-raster when geometry moves.
+    StrokeInst move_s = drift_arc(100.0f, 80.0f, 20.0f, 0.0f, 1.6f, UI_NO_CLIP, 0u, 0u);
+    UiDriftLift move_l = drift_lift(move_s, 45u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "reuse-first", .lifts = &move_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &move_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    CALayer *rl = layer.sublayers[0];
+    id re_cont = rl.contents;
+    CAAnimation *re_anim = [rl animationForKey:@"blood.drift"];
+    if (!rl || !re_cont || !re_anim) { ui_metal_destroy(m); return drift_fail("reuse-first", "missing"); }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "reuse-same", .lifts = &move_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &move_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (layer.sublayers[0] != rl || rl.contents != re_cont || [rl animationForKey:@"blood.drift"] != re_anim) {
+        ui_metal_destroy(m); return drift_fail("reuse-same", "recreated layer/raster/animation");
+    }
+    StrokeInst moved = drift_arc(102.0f, 80.0f, 20.0f, 0.0f, 1.6f, UI_NO_CLIP, 0u, 0u);
+    UiDriftLift moved_l = drift_lift(moved, 45u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "reuse-moved", .lifts = &moved_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &moved, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (layer.sublayers[0] != rl || rl.contents == re_cont || fabs(rl.position.x - 102.0) > 0.01) {
+        ui_metal_destroy(m); return drift_fail("reuse-moved", "expected new raster on same layer");
+    }
+
+    // --- Removal on disappearance, fallback, and resize.
+    StrokeInst only_s = moved;
+    UiDriftLift only_l = moved_l;
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "disappear", .lifts = NULL, .lift_count = 0u, .total = 0u,
+        .strokes = &only_s, .stroke_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = false,
+    })) { ui_metal_destroy(m); return false; }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "reappear", .lifts = &only_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &only_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    QuadInst ocq = drift_quad(90.0f, 70.0f, 20.0f, 20.0f, 1u << UI_FLAG_DRAW_BAND_SHIFT, 0u);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "fallback-removes", .lifts = &only_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &only_s, .stroke_count = 1u,
+        .quads = &ocq, .quad_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "resize-pre", .lifts = &only_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &only_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    ui_metal_resize(m, W + 20u, H, scale);
+    if (drift_sublayers(layer) != 0u) { ui_metal_destroy(m); return drift_fail("resize", "layers remain"); }
+    ui_metal_resize(m, W, H, scale);
+
+    // --- Fallback guards: every case leaves the stroke in Metal and removes the layer.
+    StrokeInst guard_s = drift_arc(100.0f, 80.0f, 20.0f, 0.0f, 1.6f, UI_NO_CLIP, 0u, 0u);
+    UiDriftLift guard_l = drift_lift(guard_s, 50u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+#define D_GUARD(casename, want, ...) do { \
+        if (!drift_case(m, layer, (DriftCase){ .name = casename, .lifts = &guard_l, .lift_count = 1u, \
+            .total = 1u, .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &guard_s, .stroke_count = 1u, \
+            __VA_ARGS__, .want_layers = (want) ? 1u : 0u, .want_lifted = (want) ? 1u : 0u, \
+            .want_drawn = (want) ? 0u : 1u, .want_skipped = (want) ? 1u : 0u, \
+            .want_all_lifted = (want), .want_applied = true })) { ui_metal_destroy(m); return false; } \
+    } while (0)
+
+    QuadInst q_early = drift_quad(90.0f, 70.0f, 20.0f, 20.0f, 0u, 0u);
+    QuadInst q_later = drift_quad(90.0f, 70.0f, 20.0f, 20.0f, 1u << UI_FLAG_DRAW_BAND_SHIFT, 0u);
+    QuadInst q_ov = drift_quad(90.0f, 70.0f, 20.0f, 20.0f, UI_FLAG_OVERLAY, 0u);
+    QuadInst q_frost = drift_quad(90.0f, 70.0f, 20.0f, 20.0f, 16u, 0u);
+    QuadInst q_glass = drift_quad(90.0f, 70.0f, 20.0f, 20.0f, 0u, 2u);
+    QuadInst q_vib = drift_quad(90.0f, 70.0f, 20.0f, 20.0f, 0u, 1u);
+    QuadInst q_mat = drift_quad(90.0f, 70.0f, 20.0f, 20.0f, 0u, 64u);
+    D_GUARD("guard-quad-early", true, .quads = &q_early, .quad_count = 1u);
+    D_GUARD("guard-quad-later", false, .quads = &q_later, .quad_count = 1u);
+    D_GUARD("guard-quad-overlay", false, .quads = &q_ov, .quad_count = 1u);
+    D_GUARD("guard-quad-frost", false, .quads = &q_frost, .quad_count = 1u);
+    D_GUARD("guard-quad-glass", false, .quads = &q_glass, .quad_count = 1u);
+    D_GUARD("guard-quad-vibrancy", false, .quads = &q_vib, .quad_count = 1u);
+    D_GUARD("guard-quad-material", false, .quads = &q_mat, .quad_count = 1u);
+
+    TriInst t_early = drift_tri(0u);
+    TriInst t_later = drift_tri(1u << UI_TRI_BAND_SHIFT);
+    TriInst t_ov = drift_tri(UI_FLAG_OVERLAY);
+    D_GUARD("guard-tri-early", true, .tris = &t_early, .tri_count = 1u);
+    D_GUARD("guard-tri-later", false, .tris = &t_later, .tri_count = 1u);
+    D_GUARD("guard-tri-overlay", false, .tris = &t_ov, .tri_count = 1u);
+
+    ImageInst im_later = drift_image(1u << UI_FLAG_DRAW_BAND_SHIFT);
+    D_GUARD("guard-image-later", false, .images = &im_later, .image_count = 1u);
+
+    IconRun ic_later = drift_icon(0u);
+    IconRun ic_ov = drift_icon(UI_ICON_OVERLAY);
+    D_GUARD("guard-icon-later", false, .icons = &ic_later, .icon_count = 1u);
+    D_GUARD("guard-icon-overlay", false, .icons = &ic_ov, .icon_count = 1u);
+
+    TextRun run_later = drift_run(0u, 0.0f);
+    TextRun run_fade = drift_run(0u, 4.0f);
+    TextRun run_ov = drift_run(0x80u, 0.0f);
+    D_GUARD("guard-glyph-later", false, .runs = &run_later, .run_count = 1u);
+    D_GUARD("guard-glyph-fade", false, .runs = &run_fade, .run_count = 1u);
+    D_GUARD("guard-glyph-overlay", false, .runs = &run_ov, .run_count = 1u);
+
+    // Later stroke occluder, earlier stroke allowed.
+    StrokeInst stroke_pair[2] = { guard_s, guard_s };
+    stroke_pair[1].ctrl = (blood_f32x4){ 100.0f, 80.0f, 0.2f, 1.8f };
+    UiDriftLift stroke_l0 = drift_lift(guard_s, 51u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    UiDriftLift stroke_l1 = drift_lift(stroke_pair[1], 52u, 1u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-stroke-later", .lifts = &stroke_l0, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = stroke_pair, .stroke_count = 2u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 2u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-stroke-early", .lifts = &stroke_l1, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = stroke_pair, .stroke_count = 2u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 1u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+
+    // Overlay stroke candidate is never lifted.
+    StrokeInst ov_s = guard_s;
+    ov_s.meta[2] = ov_s.meta[2] | UI_STROKE_OVERLAY;
+    UiDriftLift ov_l = drift_lift(ov_s, 53u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-stroke-overlay", .lifts = &ov_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &ov_s, .stroke_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+
+    // Clips: full axis and rounded-interior clips permit; rounded-corner and partial-axis clips fall back.
+    // ClipRect carries only circular radii (no squircle exponent/fade field): a stroke wholly
+    // inside the rounded clip's unrounded interior is 100% unclipped, while touching a corner
+    // square still falls back to Metal.
+    ClipRect full_clip = drift_clip(50.0f, 30.0f, 100.0f, 100.0f, 0.0f);
+    ClipRect round_clip = drift_clip(50.0f, 30.0f, 100.0f, 100.0f, 20.0f);
+    ClipRect round_corner_clip = drift_clip(50.0f, 30.0f, 100.0f, 100.0f, 40.0f);
+    ClipRect part_clip = drift_clip(100.0f, 0.0f, 100.0f, 180.0f, 0.0f);
+    StrokeInst clip_s = guard_s;
+    clip_s.meta[0] = 0u;
+    UiDriftLift clip_l = drift_lift(clip_s, 54u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-clip-full", .lifts = &clip_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &clip_s, .stroke_count = 1u,
+        .clips = &full_clip, .clip_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-clip-rounded-interior", .lifts = &clip_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &clip_s, .stroke_count = 1u,
+        .clips = &round_clip, .clip_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-clip-rounded-corner", .lifts = &clip_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &clip_s, .stroke_count = 1u,
+        .clips = &round_corner_clip, .clip_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-clip-partial", .lifts = &clip_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &clip_s, .stroke_count = 1u,
+        .clips = &part_clip, .clip_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+
+    // > 512 device px on either side falls back.
+    StrokeInst big_s = drift_arc(100.0f, 80.0f, 150.0f, 0.0f, 1.6f, UI_NO_CLIP, 0u, 0u);
+    UiDriftLift big_l = drift_lift(big_s, 55u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-large", .lifts = &big_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &big_s, .stroke_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+
+    // Invalid/zero speed or period, non-arc spin, bad kind all fall back.
+    UiDriftLift bad[8];
+    bad[0] = drift_lift(guard_s, 60u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 0.0f, 0.0f);
+    bad[1] = drift_lift(guard_s, 61u, 0u, UI_DRIFT_LIFT_SPIN, 0u, NAN, 0.0f);
+    bad[2] = drift_lift(guard_s, 62u, 0u, UI_DRIFT_LIFT_SPIN, 0u, INFINITY, 0.0f);
+    bad[3] = drift_lift(guard_s, 63u, 0u, UI_DRIFT_LIFT_BREATHE, 0u, 0.0f, 0.3f);
+    bad[4] = drift_lift(guard_s, 64u, 0u, UI_DRIFT_LIFT_BREATHE, 1000000000ULL, 0.0f, NAN);
+    bad[5] = drift_lift(guard_s, 65u, 0u, UI_DRIFT_LIFT_BREATHE, 1000000000ULL, 0.0f, 1.5f);
+    bad[6] = drift_lift(guard_s, 66u, 0u, 7u, 0u, 1.0f, 0.0f);
+    StrokeInst line_s = drift_line(80.0f, 80.0f, 120.0f, 80.0f, 0u);
+    bad[7] = drift_lift(line_s, 67u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (!drift_case(m, layer, (DriftCase){
+            .name = "guard-invalid", .lifts = &bad[i], .lift_count = 1u, .total = 1u,
+            .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &guard_s, .stroke_count = 1u,
+            .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+            .want_all_lifted = false, .want_applied = true,
+        })) { ui_metal_destroy(m); return false; }
+    }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-spin-line", .lifts = &bad[7], .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &line_s, .stroke_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+
+    // --- post_pass_fn disables lifting and removes layers.
+    ui_metal_set_post_pass(m, drift_post_pass_cb, NULL);
+    drift_post_calls = 0u;
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "guard-post-pass", .lifts = &guard_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &guard_s, .stroke_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (drift_post_calls == 0u) { ui_metal_destroy(m); return drift_fail("guard-post-pass", "callback not called"); }
+    ui_metal_set_post_pass(m, NULL, NULL);
+
+    // --- A zero-entry plan with a positive drift total marks all drifts fallen back and re-arms.
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "zero-entry-total", .lifts = NULL, .lift_count = 0u, .total = 2u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &guard_s, .stroke_count = 1u,
+        .want_layers = 0u, .want_lifted = 0u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = false, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!ui_metal_drift_effective_active(m, true) || !ui_metal_drift_effective_active(m, false)) {
+        ui_metal_destroy(m); return drift_fail("zero-entry-total", "display link not re-armed");
+    }
+
+    // --- Offscreen present draws every stroke in Metal without touching live onscreen layers
+    // or the all-lifted display-link state.
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "offscreen-pre", .lifts = &guard_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &guard_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "offscreen", .lifts = &guard_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &guard_s, .stroke_count = 1u,
+        .frame_flags = UI_METAL_FRAME_OFFSCREEN,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 1u, .want_skipped = 0u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    if (!ui_metal_drift_all_lifted(m) || ui_metal_drift_effective_active(m, true) ||
+        ui_metal_drift_effective_active(m, false)) {
+        ui_metal_destroy(m); return drift_fail("offscreen", "clobbered live all-lifted state");
+    }
+
+    // --- Headless renderer never lifts.
+    {
+        UiMetal *hm = ui_metal_create(NULL, 120u, 80u, 1.0f, true);
+        if (!hm) { ui_metal_destroy(m); return drift_fail("headless", "no metal"); }
+        UiDriftLift hl = drift_lift(guard_s, 70u, 0u, UI_DRIFT_LIFT_SPIN, 0u, 2.0f, 0.0f);
+        ui_metal_set_drift_plan(hm, &hl, 1u, 1u, UI_DRIFT_LIFT_ALLOW_DRIVE);
+        (void)drift_render(hm, &guard_s, 1u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0u);
+        DriftTestState hs = drift_state(hm);
+        if (hs.lifted != 0u || hs.skips != 0u || hs.drawn != 1u || hs.skipped != 0u ||
+            hs.all_lifted || hs.applied || !ui_metal_drift_effective_active(hm, true) ||
+            ui_metal_drift_effective_active(hm, false)) {
+            ui_metal_destroy(hm); ui_metal_destroy(m); return drift_fail("headless", "lifted or wrong state");
+        }
+        ui_metal_destroy(hm);
+    }
+
+    // --- Max 32 layers: 32 disjoint spinners lift; a 33rd fallback keeps drive on.
+    {
+        CAMetalLayer *l32 = drift_layer_new(480.0, 320.0, 1.0);
+        UiMetal *m32 = ui_metal_create((__bridge void *)l32, 480u, 320u, 1.0f, false);
+        if (!m32) { ui_metal_destroy(m); return drift_fail("max32", "no metal"); }
+        StrokeInst s32[33];
+        UiDriftLift p32[33];
+        for (uint32_t i = 0u; i < 33u; i++) {
+            float cx = 30.0f + (float)(i % 8u) * 55.0f;
+            float cy = 30.0f + (float)(i / 8u) * 55.0f;
+            s32[i] = drift_arc(cx, cy, 8.0f, 0.0f, 1.5f, UI_NO_CLIP, 0u, 0u);
+            p32[i] = drift_lift(s32[i], 1000u + (uint64_t)i, i, UI_DRIFT_LIFT_SPIN, 0u, 1.0f, 0.0f);
+        }
+        if (!drift_case(m32, l32, (DriftCase){
+            .name = "max32-full", .lifts = p32, .lift_count = 32u, .total = 32u,
+            .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = s32, .stroke_count = 32u,
+            .want_layers = 32u, .want_lifted = 32u, .want_drawn = 0u, .want_skipped = 32u,
+            .want_all_lifted = true, .want_applied = true,
+        })) { ui_metal_destroy(m32); ui_metal_destroy(m); return false; }
+        if (ui_metal_drift_effective_active(m32, true) || ui_metal_drift_effective_active(m32, false)) {
+            ui_metal_destroy(m32); ui_metal_destroy(m); return drift_fail("max32-full", "not paused");
+        }
+        if (!drift_case(m32, l32, (DriftCase){
+            .name = "max32-fallback", .lifts = p32, .lift_count = 32u, .total = 33u,
+            .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = s32, .stroke_count = 33u,
+            .want_layers = 32u, .want_lifted = 32u, .want_drawn = 1u, .want_skipped = 32u,
+            .want_all_lifted = false, .want_applied = true,
+        })) { ui_metal_destroy(m32); ui_metal_destroy(m); return false; }
+        // A raw plan with more than 32 entries is refused as a whole.
+        ui_metal_set_drift_plan(m32, p32, 33u, 33u, UI_DRIFT_LIFT_ALLOW_DRIVE);
+        (void)drift_render(m32, s32, 33u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, NULL, 0u, 0u);
+        DriftTestState st33 = drift_state(m32);
+        if (drift_sublayers(l32) != 0u || st33.lifted != 0u || st33.drawn != 33u ||
+            st33.skipped != 0u || st33.all_lifted || st33.applied) {
+            ui_metal_destroy(m32); ui_metal_destroy(m); return drift_fail("max32-refuse", "33-entry plan not refused");
+        }
+        ui_metal_destroy(m32);
+    }
+
+    // --- Shell plan parser roundtrip (matches the Blood clip encoding).
+    {
+        ClipRect plan_clips[6];
+        memset(plan_clips, 0, sizeof(plan_clips));
+        plan_clips[0] = drift_clip(0.0f, 0.0f, (float)W, (float)H, 0.0f);
+        StrokeInst ps = drift_arc(100.0f, 80.0f, 20.0f, 0.0f, 1.6f, UI_NO_CLIP, 0u, 0u);
+        uint64_t key = 0x1122334455667788ULL;
+        uint64_t period = 0x0000000212345678ULL;
+        float rad = -3.25f;
+        float low = 0.375f;
+        plan_clips[1].rect = ps.ctrl;
+        plan_clips[1].radii = ps.end_w;
+        for (uint32_t lane = 0u; lane < 4u; lane++) {
+            plan_clips[2].rect[lane] = (float)ps.arc[lane];
+            plan_clips[2].radii[lane] = (float)ps.ink[lane];
+            plan_clips[3].rect[lane] = drift_bits_f32(ps.meta[lane]);
+        }
+        plan_clips[3].radii = (blood_f32x4){
+            drift_bits_f32((uint32_t)(key & 0xFFFFFFFFu)),
+            drift_bits_f32((uint32_t)(key >> 32)),
+            drift_bits_f32((uint32_t)(period & 0xFFFFFFFFu)),
+            drift_bits_f32((uint32_t)(period >> 32)),
+        };
+        plan_clips[4].rect = (blood_f32x4){
+            drift_bits_f32(3u), drift_bits_f32(UI_DRIFT_LIFT_SPIN),
+            drift_bits_f32(drift_u32_bits(rad)), drift_bits_f32(drift_u32_bits(low)),
+        };
+        plan_clips[5].rect = (blood_f32x4){
+            drift_bits_f32(0x55444C50u), drift_bits_f32(1u), drift_bits_f32(1u), drift_bits_f32(0x55667788u),
+        };
+        plan_clips[5].radii = (blood_f32x4){
+            drift_bits_f32(0x00000002u), drift_bits_f32(UI_DRIFT_LIFT_ALLOW_DRIVE), 0.0f, 0.0f,
+        };
+        uint32_t cn = 6u, pn = 0u;
+        uint64_t ptotal = 0u, pflags = 0u;
+        UiDriftLift outp[UI_DRIFT_LIFT_MAX];
+        if (!ui_shell_test_parse_drift_plan(plan_clips, &cn, outp, &pn, &ptotal, &pflags) ||
+            cn != 1u || pn != 1u || ptotal != 0x0000000255667788ULL ||
+            pflags != UI_DRIFT_LIFT_ALLOW_DRIVE ||
+            outp[0].key != key || outp[0].period_ns != period || outp[0].stroke_ix != 3u ||
+            outp[0].kind != UI_DRIFT_LIFT_SPIN || outp[0].rad_per_s != rad || outp[0].low != low ||
+            outp[0].rest.meta[0] != ps.meta[0] || outp[0].rest.meta[3] != ps.meta[3] ||
+            outp[0].rest.ctrl[0] != ps.ctrl[0] || outp[0].rest.end_w[0] != ps.end_w[0]) {
+            ui_metal_destroy(m); return drift_fail("shell-parse", "roundtrip mismatch");
+        }
+        uint32_t bad_n = 6u;
+        plan_clips[5].rect[0] = drift_bits_f32(0u);
+        if (ui_shell_test_parse_drift_plan(plan_clips, &bad_n, outp, &pn, &ptotal, &pflags) || bad_n != 6u) {
+            ui_metal_destroy(m); return drift_fail("shell-parse", "bad magic accepted");
+        }
+    }
+
+    // --- Destroy cleans up live layers.
+    if (!drift_case(m, layer, (DriftCase){
+        .name = "destroy-pre", .lifts = &guard_l, .lift_count = 1u, .total = 1u,
+        .lift_flags = UI_DRIFT_LIFT_ALLOW_DRIVE, .strokes = &guard_s, .stroke_count = 1u,
+        .want_layers = 1u, .want_lifted = 1u, .want_drawn = 0u, .want_skipped = 1u,
+        .want_all_lifted = true, .want_applied = true,
+    })) { ui_metal_destroy(m); return false; }
+    ui_metal_destroy(m);
+    if (drift_sublayers(layer) != 0u) return drift_fail("destroy", "sublayer left attached");
+#undef D_GUARD
+    return true;
+}
+#endif
 int main(int argc, char **argv) {
 #ifdef UI_METAL_TEST
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
@@ -5933,16 +6782,17 @@ int main(int argc, char **argv) {
             bool ime_repeat = ui_shell_test_ime_repeat();
             bool modal_budget = ui_shell_test_modal_present_no_glyph_budget();
             bool color_emoji = verify_color_emoji();
+            bool drift_lift = verify_drift_lift();
             printf("label_changes=%s font_concurrency=%s\n", labels ? "ok" : "FAILED", fonts_mt ? "ok" : "FAILED");
-            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s color_emoji=%s\n",
+            printf("metal_trace=%s sym_scale=%s icon_clip=%s img_replay=%s atlas_clear=%s overlay_lifecycle=%s ov_alloc=%d frac_clip=%s async_wakes=%s glyph_budget=%s icon_wake=%s ime_repeat=%s modal_budget=%s color_emoji=%s drift_lift=%s\n",
                    trace ? "ok" : "FAILED", sym_scale ? "ok" : "FAILED",
                    icon_clip ? "ok" : "FAILED", img_replay ? "ok" : "FAILED",
                    atlas_clear ? "ok" : "FAILED", overlay ? "ok" : "FAILED", ov_alloc,
                    frac_clip ? "ok" : "FAILED", async_wakes ? "ok" : "FAILED",
                    glyph_budget ? "ok" : "FAILED", icon_wake ? "ok" : "FAILED",
                    ime_repeat ? "ok" : "FAILED", modal_budget ? "ok" : "FAILED",
-                   color_emoji ? "ok" : "FAILED");
-            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji ? 0 : 1;
+                   color_emoji ? "ok" : "FAILED", drift_lift ? "ok" : "FAILED");
+            return shaders && growth && system_mono && labels && fonts_mt && trace && sym_scale && icon_clip && img_replay && atlas_clear && glyph_budget && overlay && frac_clip && async_wakes && icon_wake && ime_repeat && modal_budget && color_emoji && drift_lift ? 0 : 1;
         }
     }
 #endif

@@ -4329,6 +4329,84 @@ static _Thread_local bool tl_test_last_present_sync_tx = false;
 static _Thread_local uint32_t tl_test_present_seq = 0u;
 #endif
 
+// Internal present-flag bit: the trailing clip slots carry an encoded drift-lift plan trailer
+// (see pkg/ui/window/drift_lift.blood). Only macOS windowed presents set it.
+#define UI_SHELL_DRIFT_PLAN_FLAG       0x20uLL
+#define UI_SHELL_DRIFT_RESULT_BIT      0x8000000000000000uLL
+#define UI_SHELL_DRIFT_PLAN_MAGIC      0x55444C50u
+#define UI_SHELL_DRIFT_PLAN_VERSION    1u
+#define UI_SHELL_DRIFT_CLIPS_PER_LIFT  4u
+
+static uint32_t shell_f32_bits(float v) {
+    uint32_t u = 0u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+// Decodes the plan appended after the frame's real clips and strips it from *clip_count_io.
+// Returns false (leaving *clip_count_io untouched) on any malformed trailer.
+static bool shell_parse_drift_plan(
+    const ClipRect *clips,
+    uint32_t *clip_count_io,
+    UiDriftLift *out,
+    uint32_t *out_count,
+    uint64_t *out_total,
+    uint64_t *out_flags
+) {
+    if (!clips || !clip_count_io || !out || !out_count || !out_total || !out_flags) return false;
+    uint32_t cn = *clip_count_io;
+    if (cn == 0u) return false;
+    const ClipRect *h = &clips[cn - 1u];
+    uint32_t magic = shell_f32_bits(h->rect[0]);
+    uint32_t version = shell_f32_bits(h->rect[1]);
+    uint32_t n = shell_f32_bits(h->rect[2]);
+    uint32_t total_lo = shell_f32_bits(h->rect[3]);
+    uint32_t total_hi = shell_f32_bits(h->radii[0]);
+    uint32_t flags_lo = shell_f32_bits(h->radii[1]);
+    if (magic != UI_SHELL_DRIFT_PLAN_MAGIC || version != UI_SHELL_DRIFT_PLAN_VERSION) return false;
+    if (n > UI_DRIFT_LIFT_MAX) return false;
+    uint64_t need = (uint64_t)n * (uint64_t)UI_SHELL_DRIFT_CLIPS_PER_LIFT + 1uLL;
+    if ((uint64_t)cn < need) return false;
+    uint32_t base = cn - (uint32_t)need;
+    for (uint32_t i = 0u; i < n; i++) {
+        const ClipRect *c0 = &clips[base + i * UI_SHELL_DRIFT_CLIPS_PER_LIFT + 0u];
+        const ClipRect *c1 = &clips[base + i * UI_SHELL_DRIFT_CLIPS_PER_LIFT + 1u];
+        const ClipRect *c2 = &clips[base + i * UI_SHELL_DRIFT_CLIPS_PER_LIFT + 2u];
+        const ClipRect *c3 = &clips[base + i * UI_SHELL_DRIFT_CLIPS_PER_LIFT + 3u];
+        UiDriftLift *e = &out[i];
+        memset(e, 0, sizeof(*e));
+        for (uint32_t lane = 0u; lane < 4u; lane++) {
+            e->rest.ctrl[lane] = c0->rect[lane];
+            e->rest.end_w[lane] = c0->radii[lane];
+            e->rest.arc[lane] = (_Float16)c1->rect[lane];
+            e->rest.ink[lane] = (_Float16)c1->radii[lane];
+            e->rest.meta[lane] = shell_f32_bits(c2->rect[lane]);
+        }
+        e->key = (uint64_t)shell_f32_bits(c2->radii[0]) | ((uint64_t)shell_f32_bits(c2->radii[1]) << 32);
+        e->period_ns = (uint64_t)shell_f32_bits(c2->radii[2]) | ((uint64_t)shell_f32_bits(c2->radii[3]) << 32);
+        e->stroke_ix = shell_f32_bits(c3->rect[0]);
+        e->kind = shell_f32_bits(c3->rect[1]);
+        uint32_t rad_bits = shell_f32_bits(c3->rect[2]);
+        uint32_t low_bits = shell_f32_bits(c3->rect[3]);
+        memcpy(&e->rad_per_s, &rad_bits, sizeof(rad_bits));
+        memcpy(&e->low, &low_bits, sizeof(low_bits));
+    }
+    *out_count = n;
+    *out_total = (uint64_t)total_lo | ((uint64_t)total_hi << 32);
+    *out_flags = (uint64_t)flags_lo;
+    *clip_count_io = base;
+    return true;
+}
+
+#ifdef UI_METAL_TEST
+bool ui_shell_test_parse_drift_plan(
+    const ClipRect *clips, uint32_t *clip_count_io, UiDriftLift *out,
+    uint32_t *out_count, uint64_t *out_total, uint64_t *out_flags
+) {
+    return shell_parse_drift_plan(clips, clip_count_io, out, out_count, out_total, out_flags);
+}
+#endif
+
 // Every slice is lent for this call only: ui_metal_render_frame copies them, and keeps no pointer.
 uint64_t blood_ui_present_frame(
     uint64_t host,
@@ -4352,8 +4430,6 @@ uint64_t blood_ui_present_frame(
     bool on_main = [NSThread isMainThread];
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
 
-    if (!offscreen_only) set_display_link_active(s, any_active);
-
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
     uint32_t ic_n = (uint32_t)(icon_count < UINT32_MAX ? icon_count : UINT32_MAX);
@@ -4361,6 +4437,27 @@ uint64_t blood_ui_present_frame(
     uint32_t sn = (uint32_t)(stroke_count < UINT32_MAX ? stroke_count : UINT32_MAX);
     uint32_t img_n = (uint32_t)(image_count < UINT32_MAX ? image_count : UINT32_MAX);
     uint32_t clip_n = (uint32_t)(clip_count < UINT32_MAX ? clip_count : UINT32_MAX);
+    bool has_drift_plan = (flags & UI_SHELL_DRIFT_PLAN_FLAG) != 0uLL;
+    bool drift_plan_ready = false;
+    bool onscreen_window = !offscreen_only && !s->headless;
+    UiDriftLift drift_lifts[UI_DRIFT_LIFT_MAX];
+    uint32_t drift_lift_n = 0u;
+    uint64_t drift_total = 0uLL;
+    uint64_t drift_flags = 0uLL;
+    if (has_drift_plan) {
+        drift_plan_ready = shell_parse_drift_plan(
+            clips, &clip_n, drift_lifts, &drift_lift_n, &drift_total, &drift_flags
+        );
+    }
+    // Never touch the staged plan or live onscreen layer state for offscreen/headless presents:
+    // screenshot/offscreen replay must leave lifted layers and all-lifted display-link state intact.
+    if (onscreen_window) {
+        if (drift_plan_ready) {
+            ui_metal_set_drift_plan(s->metal, drift_lifts, (uint64_t)drift_lift_n, drift_total, drift_flags);
+        } else {
+            ui_metal_set_drift_plan(s->metal, NULL, 0uLL, 0uLL, 0uLL);
+        }
+    }
     float side_w = (float)sidebar_w_milli / 256.0f;
     if (side_w != s->side_w && on_main) {
         s->side_w = side_w;
@@ -4430,6 +4527,12 @@ uint64_t blood_ui_present_frame(
         frame_flags
     );
 
+    if (!offscreen_only) {
+        bool effective_active = ui_metal_drift_effective_active(s->metal, any_active);
+        set_display_link_active(s, effective_active);
+    }
+    bool drift_lifted_all = onscreen_window && drift_plan_ready && ui_metal_drift_all_lifted(s->metal);
+
     uint64_t sync_flush_ns = 0uLL;
     bool sync_flushed = false;
     if (!offscreen_only && !s->headless && on_main) {
@@ -4468,7 +4571,7 @@ uint64_t blood_ui_present_frame(
         if (kind_bits == 6uLL) s->rebuild_n++;
         if (s->metal_n < BENCH_MAX) s->metal_us[s->metal_n++] = mus;
     }
-    return mus;
+    return mus | (drift_lifted_all ? UI_SHELL_DRIFT_RESULT_BIT : 0uLL);
 }
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t host) {

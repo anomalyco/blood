@@ -1,0 +1,436 @@
+/// Internal macOS canvas drift-lift metadata: maps resolved `Drift.Spin` / `Drift.Breathe`
+/// strokes to a compact per-frame plan consumed by the native shell, which validates the frame's
+/// clipping/occluders and animates eligible strokes in a child `CALayer`.
+namespace ui
+
+/// One lift candidate passed to macOS: the actual frame stroke index, a stable per-node stroke
+/// key, the drift parameters, and the resolved rest-phase stroke shifted into window points.
+@repr(C, nopad)
+priv struct DriftLiftReq {
+    priv rest: ui.engine.StrokeInst
+    priv key: u64
+    priv period_ns: u64
+    priv stroke_ix: u32
+    priv kind: u32
+    priv rad_per_s: f32
+    priv low: f32
+}
+
+priv const DRIFT_LIFT_MAX: u64 = 32u64
+priv const DRIFT_LIFT_SPIN: u32 = 0u32
+priv const DRIFT_LIFT_BREATHE: u32 = 1u32
+
+/// Per-window reusable lift plan: `entries` is capped at the native layer cap (no warm growth)
+/// and `total` counts every visible drifting stroke in the frame, including unlifted fallbacks.
+priv struct DriftLiftPlan {
+    priv entries: Vec<DriftLiftReq>
+    priv total: u64
+}
+
+priv fn drift_plan_new() -> DriftLiftPlan {
+    DriftLiftPlan {
+        entries: Vec.with_capacity<DriftLiftReq>(DRIFT_LIFT_MAX)
+        total: 0u64
+    }
+}
+
+priv fn drift_plan_clear(mut p: DriftLiftPlan) {
+    p.entries.clear()
+    p.total = 0u64
+}
+
+/// Present-flag bit carrying an encoded macOS drift-lift plan in the trailing clip slots. Used
+/// only on macOS windowed presents; other hosts never see the bit.
+priv const PRESENT_DRIFT_PLAN_BIT: u64 = 32u64
+/// High bit of `WindowHost.present_frame`'s return value: the native macOS host set it when the
+/// encoded plan applied and lifted every drifting stroke in the frame.
+priv const DRIFT_LIFT_RESULT_BIT: u64 = 0x8000_0000_0000_0000u64
+/// Mask for the microsecond timing returned in the remaining bits of `present_frame`.
+priv const DRIFT_LIFT_TIMING_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
+
+/// Plan trailer magic and version shared with `pkg/ui/mac/shell_mac.m`.
+priv const DRIFT_PLAN_MAGIC: u32 = 0x5544_4C50u32
+priv const DRIFT_PLAN_VERSION: u32 = 1u32
+priv const DRIFT_PLAN_CLIPS_PER_LIFT: u64 = 4u64
+
+/// Builds one f32x4 vector whose lanes carry raw u32 bit patterns.
+priv fn plan_bits4(a: u32, b: u32, c: u32, d: u32) -> simd<f32, 4> {
+    std.simd.f32x4.from_array([
+        std.f32.from_bits(a),
+        std.f32.from_bits(b),
+        std.f32.from_bits(c),
+        std.f32.from_bits(d),
+    ])
+}
+
+/// Appends the staged lift plan to `clips` as 4 ClipRect slots per lift plus a trailer:
+///   0: rest.ctrl (f32x4), rest.end_w (f32x4)
+///   1: rest.arc as f32x4, rest.ink as f32x4
+///   2: rest.meta bits, key/period bits
+///   3: stroke_ix/kind/rad/low bits, zeros
+/// The trailer carries magic, version, lift count, drift total, and caller activity flags.
+/// Emits the trailer even with zero entries when `total > 0` so the host can tell "all drifts
+/// fall back" (occluded, >32, Slide/Fill) from "no drift" and re-arm the display link.
+/// Returns false (leaving `clips` untouched) when there is no drift and no entry, or no room.
+priv fn encode_drift_lift_plan(
+    mut clips: Vec<ui.engine.ClipRect>,
+    entries: [DriftLiftReq],
+    total: u64,
+    flags: u64,
+) -> bool {
+    let n = entries.len()
+    if n == 0u64 && total == 0u64 {
+        return false
+    }
+    if clips.len() + n * DRIFT_PLAN_CLIPS_PER_LIFT + 1u64 > ui.engine.MAX_CLIPS {
+        return false
+    }
+    for req in entries {
+        let rest = req.rest
+        let arc = std.simd.f16x4.to_array(rest.arc)
+        let ink = std.simd.f16x4.to_array(rest.ink)
+        let meta = std.simd.u32x4.to_array(rest.meta)
+        clips.push(ui.engine.ClipRect { rect: rest.ctrl, radii: rest.end_w })
+        clips.push(ui.engine.ClipRect {
+            rect: std.simd.f32x4.from_array([
+                arc[0u64].to_f32(),
+                arc[1u64].to_f32(),
+                arc[2u64].to_f32(),
+                arc[3u64].to_f32(),
+            ])
+            radii: std.simd.f32x4.from_array([
+                ink[0u64].to_f32(),
+                ink[1u64].to_f32(),
+                ink[2u64].to_f32(),
+                ink[3u64].to_f32(),
+            ])
+        })
+        clips.push(ui.engine.ClipRect {
+            rect: plan_bits4(meta[0u64], meta[1u64], meta[2u64], meta[3u64])
+            radii: plan_bits4(
+                (req.key & 0xFFFF_FFFFu64).to_u32(),
+                (req.key >> 32u64).to_u32(),
+                (req.period_ns & 0xFFFF_FFFFu64).to_u32(),
+                (req.period_ns >> 32u64).to_u32(),
+            )
+        })
+        clips.push(ui.engine.ClipRect {
+            rect: plan_bits4(
+                req.stroke_ix,
+                req.kind,
+                std.f32.to_bits(req.rad_per_s),
+                std.f32.to_bits(req.low),
+            )
+            radii: std.simd.f32x4.from_array([0.0f32, 0.0, 0.0, 0.0])
+        })
+    }
+    let header = ui.engine.ClipRect {
+        rect: plan_bits4(
+            DRIFT_PLAN_MAGIC,
+            DRIFT_PLAN_VERSION,
+            n.to_u32(),
+            (total & 0xFFFF_FFFFu64).to_u32(),
+        )
+        radii: plan_bits4(
+            (total >> 32u64).to_u32(),
+            (flags & 0xFFFF_FFFFu64).to_u32(),
+            0u32,
+            0u32,
+        )
+    }
+    clips.push(header)
+    true
+}
+
+/// Whether a present result carries the all-lifted bit for an encoded plan.
+@budget(max_heap_allocs: 0)
+priv fn drift_result_lifted(plan_encoded: bool, raw: u64) -> bool {
+    plan_encoded && (raw & DRIFT_LIFT_RESULT_BIT) != 0u64
+}
+
+/// Strips the lift-result bit from `present_frame`'s microsecond timing return.
+@budget(max_heap_allocs: 0)
+priv fn drift_result_timing(raw: u64) -> u64 { raw & DRIFT_LIFT_TIMING_MASK }
+
+/// Inputs to the recorded display-link activity after a present.
+@derive(Copy)
+priv struct DriftTick {
+    priv active: bool
+    priv lift_allow: bool
+    priv lift_non_drift: bool
+    priv lifted: bool
+    priv plan_encoded: bool
+    priv drift_total: u64
+}
+
+/// Matches `ui_metal_drift_effective_active`: an applied plan that carries any drifting total
+/// forces the display link whenever the frame was not fully lifted (including an occluded or
+/// fallback drift on a rebuild with `active == false`), and pauses only when all-lifted.
+@budget(max_heap_allocs: 0)
+priv fn drift_tick_active(t: DriftTick) -> bool {
+    if t.plan_encoded && t.drift_total > 0u64 && t.lift_allow && !t.lift_non_drift {
+        return !t.lifted
+    }
+    t.active
+}
+
+priv fn scale_rect_xy_local(r: ui.Rect, kx: f32, ky: f32) -> ui.Rect {
+    ui.Rect.new(r.x * kx, r.y * ky, r.w * kx, r.h * ky)
+}
+
+/// Mirrors `ui.engine.scale_stroke` for the rest-phase stroke resolution.
+priv fn scale_stroke_local(st: ui.engine.StrokeInst, kx: f32, ky: f32) -> ui.engine.StrokeInst {
+    let c = std.simd.f32x4.to_array(st.ctrl)
+    let e = std.simd.f32x4.to_array(st.end_w)
+    let a = std.simd.f16x4.to_array(st.arc)
+    let is_arc = std.simd.u32x4.to_array(st.meta)[3u64] == ui.engine.STROKE_ARC
+    let mx = if is_arc { 1.0 } else { kx }
+    let my = if is_arc { 1.0 } else { ky }
+    let ey = if is_arc { kx } else { ky }
+    let dash_v = ui.nonneg_f32(a[3u64].to_f32() * kx)
+    let dash_f = if dash_v > ui.PAINT_HALF_MAX { ui.PAINT_HALF_MAX } else { dash_v }
+    ui.engine.StrokeInst {
+        ctrl: std.simd.f32x4.from_array([c[0u64] * kx, c[1u64] * ky, c[2u64] * mx, c[3u64] * my])
+        end_w: std.simd.f32x4.from_array([e[0u64] * kx, e[1u64] * ey, e[2u64] * kx, e[3u64] * kx])
+        arc: std.simd.f16x4.from_array([a[0u64], a[1u64], a[2u64], dash_f.to_f16()])
+        ..st
+    }
+}
+
+priv fn same_f32x4(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let x = std.simd.f32x4.to_array(a)
+    let y = std.simd.f32x4.to_array(b)
+    x[0u64] == y[0u64] && x[1u64] == y[1u64] && x[2u64] == y[2u64] && x[3u64] == y[3u64]
+}
+
+priv fn same_f16x4(a: simd<f16, 4>, b: simd<f16, 4>) -> bool {
+    let x = std.simd.f16x4.to_array(a)
+    let y = std.simd.f16x4.to_array(b)
+    x[0u64] == y[0u64] && x[1u64] == y[1u64] && x[2u64] == y[2u64] && x[3u64] == y[3u64]
+}
+
+priv fn same_u32x4(a: simd<u32, 4>, b: simd<u32, 4>) -> bool {
+    let x = std.simd.u32x4.to_array(a)
+    let y = std.simd.u32x4.to_array(b)
+    x[0u64] == y[0u64] && x[1u64] == y[1u64] && x[2u64] == y[2u64] && x[3u64] == y[3u64]
+}
+
+/// Checks a resolved live stroke equals the expected drifted/scaled/alpha-styled stroke shape
+/// (clip index and temporal scaling excluded).
+priv fn live_shape_matches(actual: ui.engine.StrokeInst, expected_base: ui.engine.StrokeInst, alpha: f32, overlay: bool) -> bool {
+    let expected = ui.canvas.styled(expected_base, ui.canvas.stroke_clip_ix(actual), alpha, overlay)
+    let ma = std.simd.u32x4.to_array(actual.meta)
+    let me = std.simd.u32x4.to_array(expected.meta)
+    same_f32x4(actual.ctrl, expected.ctrl)
+        && same_f32x4(actual.end_w, expected.end_w)
+        && same_f16x4(actual.arc, expected.arc)
+        && same_f16x4(actual.ink, expected.ink)
+        && ma[1u64] == me[1u64]
+        && ((ma[2u64] & 21u32) == (me[2u64] & 21u32))
+        && ma[3u64] == me[3u64]
+}
+
+/// Checks a shown live stroke shifted to window space matches the encoded frame stroke ignoring
+/// the draw-band bits the encoder stamps later.
+priv fn shifted_shape_matches(actual: ui.engine.StrokeInst, expected: ui.engine.StrokeInst) -> bool {
+    let ma = std.simd.u32x4.to_array(actual.meta)
+    let me = std.simd.u32x4.to_array(expected.meta)
+    same_f32x4(actual.ctrl, expected.ctrl)
+        && same_f32x4(actual.end_w, expected.end_w)
+        && same_f16x4(actual.arc, expected.arc)
+        && same_f16x4(actual.ink, expected.ink)
+        && ma[0u64] == me[0u64]
+        && ma[1u64] == me[1u64]
+        && ((ma[2u64] & 21u32) == (me[2u64] & 21u32))
+        && ma[3u64] == me[3u64]
+}
+
+priv fn lift_drift_kind(dr: ui.canvas.Drift) -> u32 {
+    match dr {
+        ui.canvas.Drift.Spin { rad_per_s: _ } => DRIFT_LIFT_SPIN
+        ui.canvas.Drift.Breathe { period_ns: _, low: _ } => DRIFT_LIFT_BREATHE
+        _ => 999u32
+    }
+}
+
+/// Builds this frame's lift plan from the committed `Shown` and encoded stroke buffer. The plan
+/// mirrors the encoder's canvas/stroke order and verifies each mapped stroke; any mismatch leaves
+/// the plan empty so the host draws everything in Metal.
+priv fn stage_drift_lifts(mut sh: ui.Window, decl: ui.engine.Decl, shown: ui.engine.Shown, t_ns: u64) {
+    drift_plan_clear(mut sh.drift_lift_plan)
+    if decl.canvases.len() == 0u64 || shown.lives.len() == 0u64 || !decl.drifting() { return }
+    let fb = sh.core.fb
+    if fb.strokes.len() == 0u64 { return }
+    let any_ov = for rec in decl.canvases {
+        let node = rec.node.to_u64()
+        if node < shown.presented.len() && node < shown.style.len() {
+            if shown.style[node].overlay || rec.overlay { break true }
+        }
+    } else { false }
+    let ok = true
+    let live_i = 0u64
+    let k = 0u64
+    let pass = 0u64
+    while pass < 2u64 && ok {
+        if pass == 1u64 && !any_ov { break }
+        for rec in decl.canvases {
+            if !ok { break }
+            let node = rec.node.to_u64()
+            if node >= shown.presented.len() { continue }
+            if node >= shown.style.len() || node >= shown.clip.len() || node >= shown.alpha.len()
+                || node >= shown.clip_radii.len() || node >= shown.scales.len() {
+                ok = false
+                break
+            }
+            let node_ov = shown.style[node].overlay
+            let rec_ov = node_ov || rec.overlay
+            if rec_ov != (pass == 1u64) { continue }
+            if live_i >= shown.lives.len() {
+                ok = false
+                break
+            }
+            let live_rec = shown.lives[live_i]
+            live_i += 1u64
+            if live_rec.node != rec.node || live_rec.from > live_rec.to || live_rec.to > shown.live.len() {
+                ok = false
+                break
+            }
+            if rec.from > rec.to || rec.to > decl.strokes.len() || rec.to > decl.drift.len() {
+                ok = false
+                break
+            }
+            let at = shown.presented[node]
+            let alpha = ui.clamp01(shown.alpha[node])
+            let scale = shown.scale_at(node)
+            let scale_y = shown.scale_y_at(node)
+            let base_r = shown.clip_radii_at(node)
+            let has_style = node < shown.style.len()
+            let own_clip = decl.clips_children(node) || shown.style[node].clip_children
+            let (clip, clip_r) = if own_clip {
+                let (inner, own_r) = if has_style {
+                    ui.engine.inner_clip_box(shown.style[node], at)
+                } else {
+                    (at, [0.0f32, 0.0, 0.0, 0.0])
+                }
+                ui.engine.clip_rounded_to(shown.clip[node], base_r, inner, own_r)
+            } else {
+                (shown.clip[node], base_r)
+            }
+            let visible = alpha > 0.0
+                && (ui.engine.is_no_clip(clip) || (clip.w > 0.0 && clip.h > 0.0))
+                && std.f32.is_finite(scale) && std.f32.is_finite(scale_y)
+            if !visible {
+                if live_rec.from != live_rec.to {
+                    ok = false
+                    break
+                }
+                continue
+            }
+            let j = live_rec.from
+            for i in rec.from..rec.to {
+                if !ok { break }
+                let dr = decl.drift[i]
+                let moved = if rec.drifts { ui.canvas.drifted(decl.strokes[i], dr, t_ns) } else { decl.strokes[i] }
+                let scaled = if scale != 1.0 || scale_y != 1.0 {
+                    scale_stroke_local(moved, scale, scale_y)
+                } else {
+                    moved
+                }
+                let raw_clip = decl.canvas_clip[i]
+                let (eff, _eff_r) = if ui.engine.is_no_clip(raw_clip) {
+                    (clip, clip_r)
+                } else {
+                    let local = scale_rect_xy_local(raw_clip, scale, scale_y).offset(at.x, at.y)
+                    ui.engine.clip_rounded_to(clip, clip_r, local, [0.0, 0.0, 0.0, 0.0])
+                }
+                if !ui.canvas.in_clip(scaled, at.x, at.y, eff) { continue }
+                if j >= live_rec.to {
+                    ok = false
+                    break
+                }
+                let actual_live = shown.live[j]
+                if !live_shape_matches(actual_live, scaled, alpha, node_ov) {
+                    ok = false
+                    break
+                }
+                let raw_ix = ui.canvas.stroke_clip_ix(actual_live)
+                let pclip = ui.engine.resolve_clip_slot(shown, node, raw_ix)
+                if ui.canvas.in_clip(actual_live, at.x, at.y, pclip) {
+                    if k >= fb.strokes.len() {
+                        ok = false
+                        break
+                    }
+                    let actual_fb = fb.strokes[k]
+                    let expected_fb = ui.canvas.shifted(actual_live, at.x, at.y)
+                    if !shifted_shape_matches(actual_fb, expected_fb) {
+                        ok = false
+                        break
+                    }
+                    if !(dr is ui.canvas.Drift.Still) {
+                        sh.drift_lift_plan.total += 1u64
+                        if sh.drift_lift_plan.entries.len() < DRIFT_LIFT_MAX {
+                            let kind = lift_drift_kind(dr)
+                            let uniform = scale == scale_y && std.f32.is_finite(scale) && scale > 0.0
+                            let overlay_any = node_ov || rec.overlay || ui.canvas.stroke_is_overlay(decl.strokes[i])
+                            if !overlay_any && uniform && (kind == DRIFT_LIFT_SPIN || kind == DRIFT_LIFT_BREATHE) {
+                                let rest_scaled = if scale != 1.0 || scale_y != 1.0 {
+                                    scale_stroke_local(decl.strokes[i], scale, scale_y)
+                                } else {
+                                    decl.strokes[i]
+                                }
+                                let rest_styled = ui.canvas.styled(rest_scaled, ui.engine.NO_CLIP, alpha, false)
+                                let rest_shifted = ui.canvas.shifted(rest_styled, at.x, at.y)
+                                let st_kind = std.simd.u32x4.to_array(decl.strokes[i].meta)[3u64]
+                                let req = ui.DriftLiftReq {
+                                    rest: rest_shifted
+                                    key: (rec.node.to_u64() << 32) | i.to_u64()
+                                    period_ns: 0u64
+                                    stroke_ix: k.to_u32()
+                                    kind
+                                    rad_per_s: 0.0
+                                    low: 0.0
+                                }
+                                let lift_ok = if kind == DRIFT_LIFT_SPIN {
+                                    match dr {
+                                        ui.canvas.Drift.Spin { rad_per_s } => {
+                                            let speed = rad_per_s.abs()
+                                            if st_kind == ui.engine.STROKE_ARC && std.f32.is_finite(rad_per_s)
+                                                && std.f32.is_finite(speed) && speed > 1.0e-9 {
+                                                req.rad_per_s = rad_per_s
+                                                true
+                                            } else { false }
+                                        }
+                                        _ => false
+                                    }
+                                } else {
+                                    match dr {
+                                        ui.canvas.Drift.Breathe { period_ns, low } => {
+                                            if period_ns > 0u64 && std.f32.is_finite(low) {
+                                                req.period_ns = period_ns
+                                                req.low = ui.clamp01(low)
+                                                true
+                                            } else { false }
+                                        }
+                                        _ => false
+                                    }
+                                }
+                                if lift_ok { sh.drift_lift_plan.entries.push(req) }
+                            }
+                        }
+                    }
+                    k += 1u64
+                }
+                j += 1u32
+            }
+            if !ok { break }
+            if j != live_rec.to {
+                ok = false
+                break
+            }
+        }
+        pass += 1u64
+    }
+    if !ok || live_i != shown.lives.len() || k != fb.strokes.len() {
+        drift_plan_clear(mut sh.drift_lift_plan)
+    }
+}
