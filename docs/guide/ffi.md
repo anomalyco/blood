@@ -6,7 +6,7 @@
 
 ## Imports: `extern service`
 
-`extern service S { fn op(p: T) -> R = "c_symbol" }`. `shareable extern service` for workers (thread-safe C only).
+`extern service S { fn op(p: T) -> R }` (`= "sym"` renames a direct call). `@c_symbol` / `@c_symbol("sym")` takes a C function or global's address (`CFn`/`Ptr`/`MutPtr`, default `op`; 0 params, no `fails`). `shareable extern service` for workers (thread-safe C only).
 
 - `x: [T]`/`mut x: [T]`: `(ptr, size_t)`. `@ptr` on either or `Option<[T]>`: flat `T *` (`.None`=`NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` `const S *`, `mut s: S` `S *`, `move s: S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (`@export` too).
@@ -22,7 +22,7 @@
 
 ## Exports: `@export`, `@c_fn`
 
-`@export("f") pub fn f(s: [u8], mut e: [u8]) -> i32`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. Needs-free (non-fetched pkg) can `provide { L }` (outer `std.Unsafe` if needed). Only same-pkg `main`/tests/needs-free exports can call it; share via plain `fn`.
+`@export` (or `@export("f")`) `pub fn f(s: [u8], mut e: [u8]) -> i32`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. Needs-free (non-fetched pkg) can `provide { L }` (outer `std.Unsafe` if needed). Only same-pkg `main`/tests/needs-free exports can call it; share via plain `fn`. Bare `@export` on `const` names its header macro; `@c_fn("sym")` still requires its symbol.
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Signal handlers: `@c_fn` with `signal_safe: true`.
