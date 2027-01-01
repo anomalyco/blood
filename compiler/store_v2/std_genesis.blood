@@ -620,22 +620,39 @@ priv fn ensure_std_prefix_fd(
     }
 }
 
-priv fn read_std_prefix_frame(
-    fd: std.os.Fd, frame_at: u64, part_end: u64, stamp: std.sys.Stat,
+/// Single-read probe width for a std backing frame (8-byte header plus small payload), capped at
+/// the containing part's end so a read never crosses into a later part or the pack footer.
+priv const STD_FRAME_READAHEAD: u64 = 1024u64
+
+/// Read one std backing frame payload without checking the trailing `stat_fd` stamp; callers must
+/// verify `same_stat_stamp` before and after (once per frame in [[read_std_prefix_frame]], or once
+/// per bounded flush in [[admit_std_backing_batch]]). Frames fitting in [[STD_FRAME_READAHEAD]]
+/// take one `read_at` and return an exact-sized payload buffer.
+priv fn read_std_prefix_frame_raw(
+    fd: std.os.Fd, frame_at: u64, part_end: u64,
 ) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if part_end < frame_at || part_end - frame_at < BACKING_FRAME_PREFIX {
         fail DiskFault.Corrupt
     }
-    let hdr = read_range(fd, frame_at, BACKING_FRAME_PREFIX)?
-    let len = std.bytes.load_u64_le(hdr.view_of(), 0u64)
-    if len > BACKING_MAX_PAYLOAD || len > part_end - frame_at - BACKING_FRAME_PREFIX {
+    let avail = part_end - frame_at
+    let probe = if avail < STD_FRAME_READAHEAD { avail } else { STD_FRAME_READAHEAD }
+    let head = read_range(fd, frame_at, probe)?
+    let len = std.bytes.load_u64_le(head.view_of(), 0u64)
+    let payload_at = frame_at + BACKING_FRAME_PREFIX
+    if !pack_payload_in_bounds(part_end, payload_at, len) {
         fail DiskFault.Corrupt
     }
-    let payload = if len == 0u64 {
-        Vec.new<u8>()
-    } else {
-        read_range(fd, frame_at + BACKING_FRAME_PREFIX, len)?
+    if len == 0u64 { return Vec.new<u8>() }
+    if len <= probe - BACKING_FRAME_PREFIX {
+        return head.view_of()[BACKING_FRAME_PREFIX..BACKING_FRAME_PREFIX + len].to_vec()
     }
+    read_range(fd, payload_at, len)?
+}
+
+priv fn read_std_prefix_frame(
+    fd: std.os.Fd, frame_at: u64, part_end: u64, stamp: std.sys.Stat,
+) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let payload = read_std_prefix_frame_raw(fd, frame_at, part_end)?
     if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, stamp) { fail DiskFault.Corrupt }
     move payload
 }
@@ -660,6 +677,127 @@ priv fn load_std_index_page(
     pages.admit(h, move payload) ?? fail DiskFault.Corrupt
     let _ = pages.backing_admitted.insert(h)
     true
+}
+
+/// Maximum offset gap between consecutive sorted std backing frame starts coalesced into one read.
+priv const STD_BATCH_GAP_MAX: u64 = 32 * 1024
+/// Maximum frame-start spread of one coalesced std backing read (plus up to
+/// [[STD_FRAME_READAHEAD]] for the trailing frame), keeping spans small enough to fan out across
+/// `Tasks.Live` workers.
+priv const STD_BATCH_SPAN_MAX: u64 = 1024 * 1024
+
+@derive(Copy)
+priv struct StdBatchSlot {
+    priv frame_at: u64
+    priv part_end: u64
+    priv id: blood_core.ContentDigest
+}
+
+priv fn flush_backing_jobs(
+    mut s: Session, mut st: AdmitBatchState, fd: std.os.Fd, stamp: std.sys.Stat,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if st.jobs.len() == 0u64 { return }
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, stamp) { fail DiskFault.Corrupt }
+    flush_admit_jobs(mut s, mut st)?
+}
+
+priv fn push_backing_span(
+    mut s: Session, mut st: AdmitBatchState, fd: std.os.Fd, stamp: std.sys.Stat,
+    base_at: u64, move raw: Vec<u8>, move picks: Vec<(u64, Locator)>,
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if picks.len() == 0u64 { return }
+    let add = raw.len()
+    if admit_would_overflow(st, add) { flush_backing_jobs(mut s, mut st, fd, stamp)? }
+    st.bytes += add
+    st.jobs.push(.Span { base_at, raw: move raw, picks: move picks })
+    if admit_at_limit(st) { flush_backing_jobs(mut s, mut st, fd, stamp)? }
+}
+
+/// Admit deduplicated non-zero digests known absent from `objects` from an already-opened sealed
+/// `s.std_backing_index`. Sorts slots by `frame_at`, checks `same_stat_stamp` once before reading
+/// and once before each bounded [[flush_admit_jobs]] chunk, coalesces nearby frames into spans up
+/// to `STD_BATCH_SPAN_MAX + STD_FRAME_READAHEAD`, and verifies `blob_id` across `Tasks.Live`
+/// before recording admitted digests in `backing_admitted`.
+priv fn admit_std_backing_batch(
+    mut s: Session, mut bfd: Option<std.os.Fd>, missing: [blood_core.ContentDigest],
+) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (path, stamp, slots) = {
+        let .Some(g) = s.std_backing_index else { fail DiskFault.Corrupt }
+        let out: Vec<StdBatchSlot> = Vec.with_capacity(missing.len())
+        for h in missing {
+            if s.store.pages.has(h) { continue }
+            let hit = std_index_slot(g, g.stamp.len, h) ?? fail DiskFault.Corrupt
+            let .Some((frame_at, part_end)) = hit else { fail DiskFault.Corrupt }
+            out.push(StdBatchSlot { frame_at, part_end, id: h })
+        }
+        (g.path.clone(), g.stamp, move out)
+    }
+    let total = slots.len()
+    if total == 0u64 { return }
+    slots.sort_unstable_by { a, b => a.frame_at.cmp(b.frame_at) }
+    ensure_std_prefix_fd(path, stamp, mut bfd)?
+    let .Some(raw_fd) = bfd else { fail DiskFault.Corrupt }
+    s.store.pages.objects.reserve(total)
+    let width: u64 = if total >= ADMIT_BATCH_MIN {
+        provide { std.tasks.Tasks = std.tasks.Tasks.Live } { std.tasks.Tasks.width() }
+    } else { 1u64 }
+    let st = AdmitBatchState {
+        done: Vec.filled(total, false), rem: total, width, origin: .Backing,
+    }
+    let i = 0u64
+    while i < total {
+        let start = slots[i].frame_at
+        let j = i + 1u64
+        while j < total && slots[j].frame_at - slots[j - 1u64].frame_at <= STD_BATCH_GAP_MAX
+            && slots[j].frame_at - start < STD_BATCH_SPAN_MAX
+        {
+            j += 1u64
+        }
+        if j == i + 1u64 {
+            let sl = slots[i]
+            if admit_would_overflow(st, sl.part_end - sl.frame_at) {
+                flush_backing_jobs(mut s, mut st, raw_fd, stamp)?
+            }
+            let payload = read_std_prefix_frame_raw(raw_fd, sl.frame_at, sl.part_end)?
+            let len = payload.len()
+            let loc = Locator { address: sl.id, at: 0u64, len }
+            push_backing_span(mut s, mut st, raw_fd, stamp, 0u64, move payload, [(i, loc)])?
+            i = j
+            continue
+        }
+        let last = slots[j - 1u64]
+        let tail_avail = last.part_end - last.frame_at
+        let tail = if tail_avail < STD_FRAME_READAHEAD { tail_avail } else { STD_FRAME_READAHEAD }
+        let span_end = last.frame_at + tail
+        let span_len = span_end - start
+        if admit_would_overflow(st, span_len) { flush_backing_jobs(mut s, mut st, raw_fd, stamp)? }
+        let raw = read_range(raw_fd, start, span_len)?
+        let picks: Vec<(u64, Locator)> = Vec.with_capacity(j - i)
+        let overflow: Vec<(u64, Locator)> = []
+        for k in i..j {
+            let sl = slots[k]
+            let len = std.bytes.load_u64_le(raw.view_of(), sl.frame_at - start)
+            let payload_at = sl.frame_at + BACKING_FRAME_PREFIX
+            if !pack_payload_in_bounds(sl.part_end, payload_at, len) {
+                fail DiskFault.Corrupt
+            }
+            let loc = Locator { address: sl.id, at: payload_at, len }
+            if len <= span_end - payload_at { picks.push((k, loc)) }
+            else { overflow.push((k, loc)) }
+        }
+        push_backing_span(mut s, mut st, raw_fd, stamp, start, move raw, move picks)?
+        for (k, loc) in overflow {
+            if admit_would_overflow(st, loc.len) {
+                flush_backing_jobs(mut s, mut st, raw_fd, stamp)?
+            }
+            let body = read_range(raw_fd, loc.at, loc.len)?
+            let direct = Locator { address: loc.address, at: 0u64, len: loc.len }
+            push_backing_span(mut s, mut st, raw_fd, stamp, 0u64, move body, [(k, direct)])?
+        }
+        i = j
+    }
+    flush_backing_jobs(mut s, mut st, raw_fd, stamp)?
+    if st.rem != 0u64 { fail DiskFault.Corrupt }
 }
 
 priv fn load_std_prefix_page(

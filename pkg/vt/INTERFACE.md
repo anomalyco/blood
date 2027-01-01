@@ -182,10 +182,11 @@ pub fn Terminal.snapshot_into(t: Terminal, mut out: Snapshot)
 ### 3.4 `encode` (`pkg/vt/encode.blood`)
 - All `*_into` functions **append** to `out` (do not clear `out`).
 - `KeySide { Either, Left, Right }` and `KeyMods.alt_side: KeySide` (defaulting to `.Either` in `KeyMods.none()`
-  and `KeyMods.from_ui_bits()`; helper `KeyMods.with_alt_side(m, side)`) distinguish left vs right Alt/Option:
+  and `KeyMods.from_ui_bits()`; update via `KeyMods { alt_side: side, ..m }`) distinguish left vs
+  right Alt/Option:
   `OptionAsAlt.Left` rejects `.Right`, `OptionAsAlt.Right` rejects `.Left`, `.Either` matches both, and
   `win32-input-mode` maps `.Right` to `RIGHT_ALT_PRESSED` (`0x01`) and `.Left`/`.Either` to `LEFT_ALT_PRESSED`.
-- `encode_key_into(ev, config, mut out)`:
+- `encode_key_into(ev, mut out, config = KeyEncodeConfig {})`:
   - When `config.kitty.is_empty()`: legacy xterm/VT encoding (ignore `KeyAction.Release`; respect `app_cursor`,
     `app_keypad`, `newline_mode` for Enter, `modify_other_keys`, `option_as_alt`, and `ev.text` for printable chars),
     or `win32-input-mode` when `modes.win32_input` is active (physical Vk/Sc from `ev.key`, UTF-16 code units from

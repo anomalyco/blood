@@ -137,14 +137,17 @@ layer Notes.Memory: Notes {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, Notes.Memory, Notes.Http.App } {
+    let api = Notes.Http.router()?
+    provide { std.sys.Host, Notes.Memory } {
         std.sys.Stdio.eprintln("http://localhost:8080/notes")
-        http.server.serve(8080)?
+        http.server.serve(8080, api.router(), { mut req =>
+            Notes.Http.answer(api, mut req) ?? http.Response.status(404)
+        })?
     }
 }
 
 test "a new note can be read back" {
-    provide { Notes.Memory, Notes.Http.App, http.Call.Loopback } {
+    provide { Notes.Memory, http.Loopback.Memory, Notes.Http.Loopback } {
         let api = Notes.Http.Client { base: "http://local" }
         let made = api.add(Note.Draft { text: "milk" })?
         assert api.get(made.id)? == made
@@ -154,43 +157,50 @@ test "a new note can be read back" {
 ```
 
 - **Errors:** For derived handlers, typed `fails` errors stay scoped to the request: `std.NotFound` answers 404, `std.Malformed` and `std.Overflow` answer 400, `std.sys.IoError` answers 500, and a body that isn't the expected JSON answers 422. For your own error type, write an `impl http.Status`. Runtime traps are not caught; see [Traps and recoverable failures](#traps-and-recoverable-failures).
-- **Tests:** `http.Call.Loopback` hands the client's requests straight to the app, without a socket. `http.call(.Get, "/notes")` does the same for a raw request.
-- **Address:** `http.server.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, call `http.server.serve_with(8080, http.server.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?`. The server calls the last argument while it runs, and stops once it returns `.Stop`. `blood show http.server.ServeOptions` says how often.
+- **Tests:** `http.Loopback.Memory` with `Notes.Http.Loopback` hands the client's requests straight to the service, without a socket. `http.call(.Get, "/notes", { mut req => ... })` does the same for a raw request.
+- **Address:** `http.server.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, pass a router (or `http.Router.empty()` when unrouted) and `http.server.ServeOptions { addr: http.ANY_ADDR }`, e.g. `http.server.serve(8080, http.Router.empty(), http.server.ServeOptions { addr: http.ANY_ADDR }, { mut req => ... })?`, or call `http.server.serve_with(8080, router, http.server.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue }, { mut req => ... })?` to stop once `on_tick` returns `.Stop`. `blood show http.server.ServeOptions` says how often.
 
 To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for the signals. Open requests then get up to 5 seconds to finish (`drain_ms` in `ServeOptions`). When the task scope around a server is cancelled, for example by `with_timeout`, the server ends at once. `http.server.listen` takes connections from this machine only, so in a container write `http.server.listen_on(http.ANY_ADDR, 8080)?`:
 
 ```blood
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, Notes.Memory, Notes.Http.App } {
+    let api = Notes.Http.router()?
+    provide { std.sys.Host, Notes.Memory } {
         let listener = http.server.listen(8080)?
         defer { std.sys.Net.close(move listener) ?? () }
         let signals = std.sys.Signals.open([.Int, .Term])?
         defer signals.close() ?? ()
-        http.server.serve_on_signals(listener, signals, http.server.ServeOptions {}, { _ => .Continue })?
+        http.server.serve_on_signals(
+            listener,
+            signals,
+            api.router(),
+            http.server.ServeOptions {},
+            { _ => .Continue },
+            { mut req => Notes.Http.answer(api, mut req) ?? http.Response.status(404) },
+        )?
     }
 }
 ```
 
-To read requests and build responses yourself, write an `http.App` layer. `routes` gives each path a number, and `handle` answers it:
+To read requests and build responses yourself, build an `http.Routes<R>` table and pass it to `http.server.serve_routes`:
 
 ```blood
-layer App.Hello: http.App {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/", 0)?
-        b.add(.Get, "/hello/{name}", 1)?
-    }
+enum Route { Home, Hello }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        match req.route_id {
-            1 => http.Response.text(200, "hello ${req.param(0) ?? "you"}\n")
-            _ => http.Response.text(200, "try /hello/ada\n")
-        }
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    let routes = http.Routes.new<Route>()
+        .get("/", .Home)
+        .get("/hello/{name}", .Hello)
+    provide { std.sys.Host } {
+        http.server.serve_routes(8080, move routes, { route, mut req =>
+            match route {
+                .Hello => http.Response.text(200, "hello ${req.param(0) ?? "you"}\n")
+                .Home => http.Response.text(200, "try /hello/ada\n")
+            }
+        })?
     }
 }
 ```
-
-`main` provides it the same way: `provide { std.sys.Host, App.Hello } { http.server.serve(8080)? }`.
 
 ### Traps and recoverable failures
 
@@ -206,7 +216,7 @@ Handlers derived with `@derive(http.Api)` or `@derive(http.Route)` map declared 
 
 Head limits default to 8 KiB (`Config.max_head`) and 32 fields (`Config.max_headers`); `Config` also controls decoded bytes (1 MiB default), chunked wire bytes, timeouts and request count. The parser validates origin-form, HTTP(S) absolute-form and `OPTIONS *`; only one chunked transfer coding is decoded. `write_bytes_response` writes binary replies; `PreparedReply.new(status, content_type, move bytes)` implements `Handler`, reuses its serialized head only while Date and persistence agree, and omits HEAD bodies. `begin_chunks`/`write_chunk`/`finish_chunks` stream chunks; only the final call emits the zero chunk.
 
-- **Routing, forms, cookies, SSE:** `Endpoint` tables match via `resolve` and generate OpenAPI via `openapi`; `serve`/`serve_with`/`serve_on`/`serve_on_signals` serve an `App` layer; `@derive(http.Route)`/`@derive(http.Api)` generate typed handlers and clients. Forms decode `application/x-www-form-urlencoded` and read `Cookie`; RFC 6265 `Set-Cookie` defaults to `HttpOnly; Secure; SameSite=Lax; Path=/` and rejects CR/LF/`;`; signed cookies use keyed BLAKE3 with constant-time `std.crypto.ct_eq`. `CookieJar` keeps cookies in memory with caller-supplied epoch seconds and RFC 6265 scope, path and `Secure`/`__Secure-`/`__Host-` checks. `sse_writer` writes `text/event-stream` and Datastar frames, sanitizing line breaks.
+- **Routing, forms, cookies, SSE:** `Endpoint` tables match via `resolve` and generate OpenAPI via `openapi`; `serve`/`serve_routes`/`serve_with`/`serve_on`/`serve_on_signals` serve scoped handler closures; `@derive(http.Route)`/`@derive(http.Api)` generate typed handlers and clients. Forms decode `application/x-www-form-urlencoded` and read `Cookie`; RFC 6265 `Set-Cookie` defaults to `HttpOnly; Secure; SameSite=Lax; Path=/` and rejects CR/LF/`;`; signed cookies use keyed BLAKE3 with constant-time `std.crypto.ct_eq`. `CookieJar` keeps cookies in memory with caller-supplied epoch seconds and RFC 6265 scope, path and `Secure`/`__Secure-`/`__Host-` checks. `sse_writer` writes `text/event-stream` and Datastar frames, sanitizing line breaks.
 - **Exchange and lifecycle:** `http.server.Exchange` is non-`shareable` (middleware hooks delegate via trailing `..`); for optional offload, `Outcome.Pipe` returns `501 Not Implemented` under `PipeLane.None`; `BodyPlan.Worker` runs inline on `Exchange.handle` under `WorkerLane.None` and returns `501` under `WorkerHandler.None` (or when a worker returns `Outcome.Upgrade`); `SseHub.None` returns `false` from `subscribe`; overload sheds `503 Service Unavailable` with optional `Retry-After`; `WorkerPool.new` requires `std.tasks.Tasks` (`WorkerLimitExceeded` above `max_workers()`). Each in-memory `SseHub` and `WorkerPool` attaches to one reactor at a time, and `ServerHandle` / `WorkerPool` handles are non-`Discard` and require explicit `share`/`release`. `BoundServer.bind`/`bind_unix`/`from_listener` return `(BoundServer, ServerHandle)`, where linear `BoundServer` runs via `run`/`run_tls` variants or `close`; `run_tls*` serve HTTP/1.1 over TLS 1.3 (absent or `http/1.1` ALPN only, `IoKind.Invalid` for Unix sockets); `ServerHandle` is `shareable`/`Portable` with immediate `addr`/`port` including the resolved ephemeral port when bound to `0`.
 
 ## HTTP/2
