@@ -92,6 +92,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ratelimit` (early): token-bucket and GCRA rate limits
 - `rational` (early): exact fractions
 - `schedule`: retry/repeat schedules: backoff, jitter and 5-field cron
+- `schedule.run`: retry/repeat runners over `schedule`
 - `sketch` (early): Bloom and cuckoo filters, HyperLogLog, Count-Min and KLL
 - `trie` (early): radix tries and IP routing tables
 - `uint` (early): 128, 256 and 512-bit unsigned integers
