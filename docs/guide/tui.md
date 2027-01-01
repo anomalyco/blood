@@ -1,6 +1,6 @@
 # Terminal UI
 
-`pkg/tui` builds whole-cell integer retained-frame terminal UIs (`tui`, `tui.kit`, internal `tui.engine`) over slab-free `pkg/terminal`. Zero C sources, no `pkg/ui` dep; shares `ui.tokens`, `ui.doc` (plus `pkg/fuzzy`). Native/web UIs: `blood guide ui`.
+`pkg/tui` builds whole-cell integer retained-frame terminal UIs (`tui`, `tui.kit`) over slab-free `pkg/terminal`. Zero C sources, no `pkg/ui` dep; shares `ui.tokens`, `ui.doc` (plus `pkg/fuzzy`). Native/web UIs: `blood guide ui`.
 
 ## Builders, leaves, and cell layout
 

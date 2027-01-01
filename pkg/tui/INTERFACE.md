@@ -1,6 +1,6 @@
-# `pkg/tui` — Package Interface (`tui`, `tui.kit`, `tui.engine`)
+# `pkg/tui` - Package Interface (`tui`, `tui.kit`)
 
-`pkg/tui` exposes three namespaces: `tui` (core types, `View`, `Runtime`, input, `VList`, commands, canvas helpers, test harness), `tui.kit` (themed reusable widgets), and `tui.engine` (low-level slab, layout, focus, rasterizer; also reached through `Runtime` query helpers such as `node_kind`).
+`pkg/tui` exposes two public namespaces: `tui` (core types, `NodeKind`, `View`, `Runtime`, input, `VList`, commands, canvas helpers, test harness) and `tui.kit` (themed reusable widgets). The slab, layout, focus, and rasterizer files under `engine/` are `priv` internals inside `namespace tui`, reached through `Runtime` query helpers such as `node_kind`.
 
 ## Package contract
 - `package.blood`: `caps: [.Env]`, `test_caps: [.Clock, .Scheduler]`.
@@ -34,7 +34,7 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
   `rect` and `inner_rect`).
 - `commands.blood` — `CommandSpec`, `ui.tokens.KeyChord` matching (`chord`, `matches_chord`), and fuzzy command filtering.
 - `vlist.blood` — `VList` (exact `i64`-row Fenwick tree), `Seek`, `VisibleRange`.
-- `runtime.blood`, `engine/{host,settle}.blood` (both declare `namespace tui`) — `Action`, `Hit`, `RunConfig`, `Runtime<Msg>` (incl. `hit_at`, `click_in`), `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
+- `runtime.blood`, `engine/{host,settle}.blood` (all declare `namespace tui`) - `Action`, `Hit`, `NodeKind`, `RunConfig`, `Runtime<Msg>` (incl. `hit_at`, `click_in`, `node_kind`), `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
 - `input.blood` — `KeyEvent`, `InputAction`, `EditKind`, `InputEdit`, `TextInputState` over `ui.doc.Document`, `TextInputOptions`, `text_input`, `text_input_themed`.
 - `harness.blood` — `TestApp<Msg>`, `LayoutIssue`, `AuditIssue`, `golden_diff`, `Runtime.lint_layout`, `Runtime.audit_frame`, `audit_focus`.
 
@@ -44,9 +44,10 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
 - `kit/feedback.blood` — `ToastKind`, `SpinnerStyle`, `spinner_glyph`, `toast`.
 - `kit/table.blood` — `TableCol`, `TableSort`, `TableState`, width resolution helpers, `table_header`, `table_row`, `table_cell`.
 
-## Engine (`namespace tui.engine`)
-- `engine/packed.blood`, `engine/slab.blood` — 16-byte `TuiStyle` and packed enums; SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `NodeKind`, `RichSpan`, `Hit`, slot tables.
-- `engine/{metrics,measure,flex,place,hit}.blood` — `layout(decl, cols, rows, mut laid)` and `hit_test(decl, laid, col, row) -> Option<Hit>`.
+## Engine internals (`priv` in `namespace tui`)
+All items in the 13 engine files below are `priv` inside `namespace tui` (with cross-file helpers exposed as free `priv fn`s: `decl_*`, `laid_*`, `focus_*`, `style_*`, `paint_scratch_*`); `Runtime.laid`, `Runtime.focus`, and `View.decl` are `priv`, and `NodeKind` is promoted to `pub enum tui.NodeKind` in `runtime.blood`.
+- `engine/packed.blood`, `engine/slab.blood` - 16-byte `TuiStyle` and packed enums; SoA `Decl` (`aux_color`, `slot`, `pad_sides`), `Laid`, `RichSpan`, `NodeHit`, slot tables.
+- `engine/{metrics,measure,flex,place,hit}.blood` - `layout(decl, cols, rows, mut laid)` and `hit_test(decl, laid, col, row) -> Option<NodeHit>`.
 - `engine/{scratch,text,widgets,raster,surface}.blood` - rasterizer (`PaintScratch`, `paint*`,
-  `paint_overlays*`); `namespace tui` canvas pass types live in `canvas.blood`.
-- `engine/focus.blood` — `FocusState`, focus traversal, collapsed-focus sync, overlay focus traps (`active_trap*`).
+  `paint_overlays*`); public canvas pass types live in `canvas.blood`.
+- `engine/focus.blood` - `FocusState`, focus traversal, collapsed-focus sync, overlay focus traps (`active_trap*`).
