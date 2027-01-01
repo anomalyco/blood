@@ -54,7 +54,7 @@ let pct = humanize.percent(3.6)                           // "3.6%"
   normalizes `-0.0` and negatives rounding to zero to `"0"`. Magnitudes below
   `1_000` use 2 decimal places under `10`, 1 under `100`, and 0 under `1_000`
   (`999.5 -> "1K"`). Magnitudes at or above `1e18` (or rounding to `1_000_000T`)
-  fall back to `std.text.push_f64_sci` with 2 decimal places.
+  fall back to `std.text.fmt_f64_sci` with 2 decimal places.
 - `percent(value: f64, options: PercentOptions = PercentOptions {}) -> str`:
   formats `value` already in percentage points (`3.6 -> "3.6%"`).
   `PercentOptions` configures `decimals: u8 = 1u8` (clamped to `18`),
