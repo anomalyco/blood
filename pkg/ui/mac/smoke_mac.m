@@ -5921,6 +5921,8 @@ extern uint64_t ui_metal_test_persist_partial(UiMetal *m);
 extern uint64_t ui_metal_test_persist_scroll(UiMetal *m);
 extern uint64_t ui_metal_test_persist_fallbacks(UiMetal *m);
 extern uint32_t ui_metal_test_persist_last_slot(UiMetal *m);
+extern uint32_t ui_metal_test_persist_last_draw_count(UiMetal *m);
+extern float ui_metal_test_persist_last_dirty_ratio(UiMetal *m);
 extern uint32_t ui_metal_test_persist_surface_count(UiMetal *m);
 extern uint32_t ui_metal_test_persist_slot_state(UiMetal *m, uint32_t slot);
 extern uint64_t ui_metal_test_persist_slot_token(UiMetal *m, uint32_t slot);
@@ -6023,13 +6025,28 @@ static void ps_plan_partial(DamagePlan *p, uint32_t slot, uint32_t flags,
     p->surface_slot = slot;
     if (n > 8u) n = 8u;
     p->draw_count = n;
+    p->delta_count = n;
     for (uint32_t i = 0; i < n; i++) {
-        p->draw_rects[i] = (DamageRect){
+        DamageRect r = {
             ps_px(rects[i].x0, scale), ps_px(rects[i].y0, scale),
             ps_px(rects[i].x1, scale), ps_px(rects[i].y1, scale)
         };
+        p->draw_rects[i] = r;
+        p->delta_rects[i] = r;
     }
     p->dirty_ratio = 0.1f;
+}
+static void ps_plan_text_only(DamagePlan *p, uint32_t slot, PsPtRect dot, float scale) {
+    ps_plan_clear(p);
+    p->kind = UI_DAMAGE_PLAN_FULL;
+    p->flags = UI_DAMAGE_FLAG_TEXT_ONLY;
+    p->surface_slot = slot;
+    p->dirty_ratio = 1.0f;
+    p->draw_count = 1u;
+    p->draw_rects[0] = (DamageRect){
+        ps_px(dot.x0, scale), ps_px(dot.y0, scale),
+        ps_px(dot.x1, scale), ps_px(dot.y1, scale)
+    };
 }
 static void ps_plan_scroll(DamagePlan *p, uint32_t slot, int32_t dy_px, PsPtRect region,
                            const PsPtRect *rects, uint32_t n, float scale) {
@@ -6335,8 +6352,134 @@ static bool verify_persist_headless_scale(float scale) {
     return ok;
 }
 
+static void ps_stream_frame(PsFrame *f, const uint8_t *text, uint32_t len, uint32_t tick) {
+    ps_clear(f);
+    f->text = text;
+    f->text_len = len;
+    f->quads[f->qn++] = ps_quad(0.0f, 0.0f, (float)PS_W, (float)PS_H, 0.05f, 0.06f, 0.08f, 0u);
+    float on = (tick & 1u) ? 0.85f : 0.30f;
+    f->quads[f->qn++] = ps_quad(8.0f, 8.0f, 10.0f, 10.0f, on, 0.40f, 0.70f, 0u);
+    if (len > 0u) ps_text_run(f, 12.0f, 28.0f, 216.0f, 160.0f, 0u, len, 11.0f, 0u, 0.0f);
+}
+
+static bool verify_persist_text_refine_scale(float scale) {
+    uint32_t pw = (uint32_t)lroundf((float)PS_W * scale);
+    uint32_t ph = (uint32_t)lroundf((float)PS_H * scale);
+    UiMetal *m = ui_metal_create(NULL, PS_W, PS_H, scale, true);
+    UiMetal *ref = ui_metal_create(NULL, PS_W, PS_H, scale, true);
+    if (!m || !ref) { if (m) ui_metal_destroy(m); if (ref) ui_metal_destroy(ref); return false; }
+    ui_metal_test_persist_enable(m, true);
+    bool ok = true;
+    uint8_t text[512];
+    uint32_t len = 0u;
+    static const char *tokens[] = {
+        "The renderer ", "now redraws ", "only the ", "changed regions ",
+        "of the frame, ", "so small ", "text updates ", "stay cheap. "
+    };
+    const char *first = "Token stream: The renderer now redraws only the changed regions. ";
+    uint32_t flen = (uint32_t)strlen(first);
+    memcpy(text, first, flen);
+    len = flen;
+    PsFrame f;
+    DamagePlan plan;
+    DamageResult result = { 0 };
+    uint32_t slot = 0u;
+    ps_stream_frame(&f, text, len, 0u);
+    ps_plan_full(&plan, slot);
+    uint64_t us = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, f.flags, &plan, 1u, &result);
+    ok = ok && us > 0u && result.status == 1u && ui_metal_test_persist_full(m) == 1u &&
+        ps_parity_slot("text-anchor", m, ref, &f, slot, pw, ph);
+    uint64_t full0 = ui_metal_test_persist_full(m);
+    uint64_t partial0 = ui_metal_test_persist_partial(m);
+    PsPtRect dot = { 8.0f, 8.0f, 18.0f, 18.0f };
+    uint32_t prev_slot = slot;
+    for (uint32_t i = 0u; i < 9u; i++) {
+        const char *tok = tokens[i % 8u];
+        uint32_t tl = (uint32_t)strlen(tok);
+        if (len + tl >= sizeof(text)) break;
+        memcpy(text + len, tok, tl);
+        len += tl;
+        slot = (prev_slot + 1u) % 3u;
+        ps_stream_frame(&f, text, len, i + 1u);
+        ps_plan_text_only(&plan, slot, dot, scale);
+        result = (DamageResult){ 0 };
+        us = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+            f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+            f.clips, f.cn, 0.0f, f.flags, &plan, 1u, &result);
+        bool step = us > 0u && result.status == 1u && ui_metal_test_persist_full(m) == full0 &&
+            ui_metal_test_persist_last_draw_count(m) <= UI_DAMAGE_MAX_RECTS &&
+            ui_metal_test_persist_last_dirty_ratio(m) < 0.65f;
+        if (!step) printf("persist_text_diag append i=%u us=%llu res=%u full=%llu/%llu draws=%u ratio=%f\n",
+            i, (unsigned long long)us, result.status, (unsigned long long)ui_metal_test_persist_full(m),
+            (unsigned long long)full0, ui_metal_test_persist_last_draw_count(m),
+            (double)ui_metal_test_persist_last_dirty_ratio(m));
+        ok = ok && step && ps_parity_slot("text-append", m, ref, &f, slot, pw, ph);
+        prev_slot = slot;
+    }
+    ok = ok && ui_metal_test_persist_partial(m) >= partial0 + 9u;
+
+    // Mid-text edit keeps the run descriptor while changing one interior glyph.
+    if (len > 30u) text[24] = (text[24] == 'X') ? 'Y' : 'X';
+    slot = (prev_slot + 1u) % 3u;
+    ps_stream_frame(&f, text, len, 20u);
+    ps_plan_text_only(&plan, slot, dot, scale);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, f.flags, &plan, 1u, &result);
+    ok = ok && us > 0u && result.status == 1u && ui_metal_test_persist_full(m) == full0 &&
+        ps_parity_slot("text-edit", m, ref, &f, slot, pw, ph);
+    prev_slot = slot;
+
+    // Shrink/delete text in the same run box.
+    len = len > 44u ? 44u : len / 2u;
+    slot = (prev_slot + 1u) % 3u;
+    ps_stream_frame(&f, text, len, 21u);
+    ps_plan_text_only(&plan, slot, dot, scale);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, f.flags, &plan, 1u, &result);
+    ok = ok && us > 0u && result.status == 1u && ui_metal_test_persist_full(m) == full0 &&
+        ps_parity_slot("text-shrink", m, ref, &f, slot, pw, ph);
+    prev_slot = slot;
+
+    // Transition TEXT_ONLY -> normal PARTIAL -> TEXT_ONLY.
+    PsPtRect drect[1] = { { 8.0f, 8.0f, 18.0f, 18.0f } };
+    slot = (prev_slot + 1u) % 3u;
+    ps_stream_frame(&f, text, len, 22u);
+    ps_plan_partial(&plan, slot, UI_DAMAGE_FLAG_NEED_COPY, drect, 1u, scale);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, f.flags, &plan, 1u, &result);
+    ok = ok && us > 0u && result.status == 1u && ui_metal_test_persist_full(m) == full0 &&
+        ps_parity_slot("text-partial", m, ref, &f, slot, pw, ph);
+    prev_slot = slot;
+    const char *tail = " after partial ";
+    uint32_t tl2 = (uint32_t)strlen(tail);
+    if (len + tl2 < sizeof(text)) {
+        memcpy(text + len, tail, tl2);
+        len += tl2;
+        slot = (prev_slot + 1u) % 3u;
+        ps_stream_frame(&f, text, len, 23u);
+        ps_plan_text_only(&plan, slot, dot, scale);
+        result = (DamageResult){ 0 };
+        us = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+            f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+            f.clips, f.cn, 0.0f, f.flags, &plan, 1u, &result);
+        ok = ok && us > 0u && result.status == 1u && ui_metal_test_persist_full(m) == full0 &&
+            ps_parity_slot("text-after-partial", m, ref, &f, slot, pw, ph);
+    }
+    ui_metal_destroy(m); ui_metal_destroy(ref);
+    return ok;
+}
+
 static bool verify_persist_headless(void) {
-    return verify_persist_headless_scale(1.0f) && verify_persist_headless_scale(2.0f);
+    return verify_persist_headless_scale(1.0f) && verify_persist_headless_scale(2.0f) &&
+        verify_persist_text_refine_scale(1.0f) && verify_persist_text_refine_scale(2.0f);
 }
 
 static void ps_pump(double secs) {

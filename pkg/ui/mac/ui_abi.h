@@ -170,6 +170,7 @@ uint64_t ui_metal_render_frame_plan(
 #define UI_DAMAGE_FLAG_NEED_COPY 2u
 #define UI_DAMAGE_FLAG_SCROLL    4u
 #define UI_DAMAGE_FLAG_SKIP      8u
+#define UI_DAMAGE_FLAG_TEXT_ONLY 16u
 #define UI_DAMAGE_GUARD_HOST_FALLBACK 1u
 #define UI_DAMAGE_GUARD_FORCE_FULL     2u
 #define UI_DAMAGE_GUARD_CONTENT_BLUR   4u
