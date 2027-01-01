@@ -23,7 +23,7 @@ priv fn lane_vec_kind(kind: LaneOpKind) -> bool {
         | LaneOpKind.Alignr | LaneOpKind.Fma | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.PopCount
         | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8 | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress | LaneOpKind.FromBitmask | LaneOpKind.Bitcast
         | LaneOpKind.MulQ15 | LaneOpKind.WrappingMulQ15 | LaneOpKind.MulQ15Add
-        | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd => true
+        | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd | LaneOpKind.Permute | LaneOpKind.AesRound => true
         _ => false
     }
 }
@@ -211,8 +211,21 @@ pub fn emit_lane_unary(mut out: str, mut fe: FnEmitter, parts: LaneEmit, op: Bir
     }
 }
 
-/// Whether checked vector add/sub/mul must avoid `@llvm.*.with.overflow` on `target`.
-priv fn lane_avoid_overflow_intrinsic(target: LlvmTarget) -> bool {
+@derive(Copy)
+priv enum LaneCheckedArith {
+    Intrinsic,
+    WideLaneReduce,
+    WideMaskReduce { chunk: u32 },
+}
+
+/// Selects how checked vector add/sub/mul avoids buggy `@llvm.*.with.overflow` lowerings.
+priv fn lane_checked_arith_mode(
+    target: LlvmTarget,
+    isa: SimdIsa,
+    op: BirBinOp,
+    lane: BirScalar,
+    width: u32,
+) -> LaneCheckedArith {
     // LLVM's AArch64 backend before 23.1.1 passes an `SDNode*` instead of an `SDValue` to
     // `vectorToScalarBitmask` (llvm/llvm-project#218717, fixing #218668), so it reads result 0
     // (the arithmetic value) instead of result 1 (the overflow mask) whenever a
@@ -220,16 +233,34 @@ priv fn lane_avoid_overflow_intrinsic(target: LlvmTarget) -> bool {
     // directly at `-O1+` and also hits legal 64/128-bit vectors (`v8i8`..`v2i64`) when
     // `SimplifyCFG`/`DAGCombiner` merges the check with a sibling `iW != 0` branch.
     // Remove once the minimum supported Clang is >= 23.1.1.
-    target_is_arm64(target)
+    if target_is_arm64(target) { return .WideLaneReduce }
+    // LLVM's WebAssembly `+simd128` backend before 22.1 aborts with `Cannot select: BUILD_VECTOR`
+    // on `@llvm.{s,u}mul.with.overflow.v<W>i{8,16}` for non-splat constant products
+    // (llvm/llvm-project#165713, fixed in #167223). OR-fold vectors wider than 128 bits into
+    // `128 / B`-lane chunks before `icmp ne` + `vector.reduce.or.v<C>i1`: Clang 23 `-O0` cannot
+    // widen/split non-128-bit `vector.reduce.or.v<W>i{8,16}`, and bare `v{32,64}i1` reductions
+    // can false-trap on Clang 21.
+    if target_is_wasm(target)
+        && isa is .WasmSimd128
+        && op is .IntMulChecked
+        && lane is .I8 | .I16 | .U8 | .U16
+    {
+        let cap: u32 = if lane is .I8 | .U8 { 16 } else { 8 }
+        let chunk = if width > cap { cap } else { width }
+        return .WideMaskReduce { chunk }
+    }
+    .Intrinsic
 }
 
 /// Emits checked vector add/sub/mul into `%lnb_c_<n>` and traps on overflow without forming
-/// `@llvm.*.with.overflow` or `<W x i1>` masks. `op` must be `Int{Add,Sub,Mul}Checked`.
-priv fn emit_lane_checked_arith_arm64(
+/// `@llvm.*.with.overflow`. `mode` selects lane-width (`WideLaneReduce`) or chunked `<C x i1>`
+/// (`WideMaskReduce`) reduction; `op` must be `Int{Add,Sub,Mul}Checked`.
+priv fn emit_lane_checked_arith_wide(
     mut out: str,
     mut fe: FnEmitter,
     parts: LaneEmit,
     op: BirBinOp,
+    mode: LaneCheckedArith,
     n: u64,
     vt: str,
     lv: str,
@@ -239,8 +270,9 @@ priv fn emit_lane_checked_arith_arm64(
     // overflow holds iff `wrap != sat` (wrapping lands in the opposite half of the range, or at
     // most `MAX - 1` / at least `1` for unsigned). Mul widens to `2 * B` bits so the exact
     // product fits and checks `hi != 0` (unsigned) or `hi != ashr(lo, B - 1)` (signed).
-    // Reduce lane-width differences directly with `vector.reduce.or.v<W>i<B>`, avoiding
-    // overflow-result masks and `<W x i1>` reductions in the emitted IR.
+    // `WideLaneReduce` (AArch64) reduces `diff` via `vector.reduce.or.v<W>i<B>` to avoid
+    // `<W x i1>` masks; `WideMaskReduce` (WebAssembly) OR-folds `diff` into `chunk`-lane chunks,
+    // then reduces `icmp ne` via `vector.reduce.or.v<chunk>i1`.
     let t = parts.lane_text
     let w = parts.width.to_u64()
     let sign = is_signed_int(parts.scalar)
@@ -274,11 +306,48 @@ priv fn emit_lane_checked_arith_arm64(
         emit_ir1(mut out, fe, "  %lnb_df_~n = xor ~0 %lnb_c_~n, %lnb_sat_~n\n", n, vt)
         "%lnb_df_$n"
     }
-    emit_ir4(
-        mut out, fe, "  %lnb_rd_~n = call ~0 @llvm.vector.reduce.or.v~1(~2 ~3)\n",
-        n, t, suf, vt, diff,
-    )
-    emit_ir1(mut out, fe, "  %lnb_any_~n = icmp ne ~0 %lnb_rd_~n, 0\n", n, t)
+    if mode is .WideMaskReduce { chunk } {
+        let cw = chunk.to_u64()
+        let cvt = lane_ty_text("<", ">", t, chunk)
+        let acc = if w > cw {
+            let folded = ""
+            let off: u64 = 0
+            while off < w {
+                // `off < w` and `cw < w` keep `off + cw < 2 * w`; indices `>= w` read zero.
+                let ck = "%lnb_ck_${off}_$n"
+                emit_ir4(
+                    mut out, fe, "  ~0 = shufflevector ~1 ~2, ~1 zeroinitializer, <~3 x i32> ",
+                    n, ck, vt, diff, "$cw",
+                )
+                out.push(lane_range_mask(off, cw))
+                push_inst_end(mut out, fe)
+                if off == 0 {
+                    folded = ck
+                } else {
+                    let nxt = "%lnb_or_${off}_$n"
+                    emit_ir4(mut out, fe, "  ~0 = or ~1 ~2, ~3\n", n, nxt, cvt, folded, ck)
+                    folded = nxt
+                }
+                off += cw
+            }
+            folded
+        } else {
+            diff
+        }
+        let bt = lane_ty_text("<", ">", "i1", chunk)
+        emit_ir2(mut out, fe, "  %lnb_ov_~n = icmp ne ~0 ~1, zeroinitializer\n", n, cvt, acc)
+        emit_ir2(
+            mut out, fe,
+            "  %lnb_any_~n = call i1 @llvm.vector.reduce.or.v~1i1(~0 %lnb_ov_~n)\n",
+            n, bt, "$cw",
+        )
+    } else {
+        emit_ir4(
+            mut out, fe, "  %lnb_rd_~n = call ~0 @llvm.vector.reduce.or.v~1(~2 ~3)\n",
+            n, t, suf, vt, diff,
+        )
+        emit_ir1(mut out, fe, "  %lnb_any_~n = icmp ne ~0 %lnb_rd_~n, 0\n", n, t)
+    }
     let guard = TrapGuard { cond: "%lnb_any_$n", bad: "lnb_trap_$n", ok: "lnb_ok_$n" }
     trap_guard(mut out, mut fe, guard, "integer_overflow")
 }
@@ -364,17 +433,24 @@ pub fn emit_lane_binary_full(mut out: str, mut fe: FnEmitter, parts: LaneEmit, o
     let fp = parts.float
     let arith = scalar_class(parts.scalar)
     if is_comparison(op) {
-        let inst = simple_binary(op, arith)
         let zt = lane_ty_text("<", ">", "i8", parts.width)
-        emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
+        if needs_wasm_f16_vec_icmp(fe, parts.scalar) {
+            emit_wasm_f16_vec_cmp(mut out, mut fe, op, parts.width, lv, rv, "%lnb_c_$n")
+        } else {
+            let inst = simple_binary(op, arith)
+            emit_ir4(mut out, fe, "  %lnb_c_~n = ~0 ~1 ~2, ~3\n", n, inst, vt, lv, rv)
+        }
         emit_ir2(mut out, fe, "  %lnb_z_~n = zext ~0 %lnb_c_~n to ~1\n", n, bt, zt)
         bind_lane_vec(mut out, fe, dst, zt, "%lnb_z_$n", 1)
         return
     }
     match op {
         BirBinOp.IntAddChecked | BirBinOp.IntSubChecked | BirBinOp.IntMulChecked => {
-            if lane_avoid_overflow_intrinsic(fe.target) {
-                emit_lane_checked_arith_arm64(mut out, mut fe, parts, op, n, vt, lv, rv)
+            let mode = lane_checked_arith_mode(
+                fe.target, fe.simd_isa, op, parts.scalar, parts.width,
+            )
+            if mode is .WideLaneReduce | .WideMaskReduce { .. } {
+                emit_lane_checked_arith_wide(mut out, mut fe, parts, op, mode, n, vt, lv, rv)
             } else {
                 let prefix = or_empty(overflow_op(op, sign))
                 emit_ir4(

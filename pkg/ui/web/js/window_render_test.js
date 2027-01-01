@@ -3,7 +3,7 @@
 // (also imported by `tools/ui-preview/replay.js`).
 import assert from 'node:assert/strict'
 import {
-  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY,
+  ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, FLAG_UNCHANGED, SURFACE_VISIBLE, SURFACE_OVERLAY,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
   QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
   RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
@@ -3600,6 +3600,357 @@ await withGpuTextureUsage(async () => {
         stop()
       })
     }
+
+    // FLAG_UNCHANGED skips redundant paints while preserving interleaved toggle repaints,
+    // repaints on mount/DPR-only resize/pointerFocus flip/error recovery, and coalesces wheel move+scroll.
+    {
+      let backClears = 0, ctxIdx = 0, throwPaint = false, paintedYs = []
+      const getContext = () => {
+        const { ctx } = makeFakeCtx()
+        const isBack = ctxIdx++ === 0
+        const origClear = ctx.clearRect
+        ctx.clearRect = (...args) => {
+          if (isBack) backClears++
+          return origClear(...args)
+        }
+        const origRoundRect = ctx.roundRect
+        ctx.roundRect = (...args) => {
+          paintedYs.push(args[1])
+          return origRoundRect(...args)
+        }
+        const origSet = ctx.setTransform
+        ctx.setTransform = (...args) => {
+          if (throwPaint) throw new Error('paint boom')
+          return origSet(...args)
+        }
+        return ctx
+      }
+      await withHostEnv({ getContext }, async ({ fake, doc, surface, rafs, timers, cancelledRafs, setNow }) => {
+        installHostFrame(fake)
+        let scrollY = 0
+        let nextFlags = null
+        const prevStep = fake.exports.step_surface
+        fake.exports.step_surface = (h, nowNs, kind, mods, a, b, headerPtr) => {
+          if (Array.isArray(nextFlags) && nextFlags.length) fake.headerState.flags = nextFlags.shift()
+          if (kind === EV.scroll && !(fake.headerState.flags & FLAG_UNCHANGED)) scrollY += 10
+          return prevStep(h, nowNs, kind, mods, a, b, headerPtr)
+        }
+        const prevQuads = fake.exports.read_surface_quads
+        fake.exports.read_surface_quads = (h, ptr, cap) => {
+          const n = prevQuads(h, ptr, cap)
+          if (n > 0) new DataView(fake.memory.buffer, ptr, STRIDE.quad).setFloat32(QUAD.rect + 4, -scrollY, true)
+          return n
+        }
+        const flushRaf = () => {
+          assert.equal(rafs.size, 1)
+          const [id, cb] = [...rafs.entries()][0]
+          rafs.delete(id)
+          cb()
+        }
+        // Initial mount paints synchronously even when FLAG_UNCHANGED is set.
+        fake.headerState.flags = FLAG_UNCHANGED
+        const stop = await start()
+        assert.ok(backClears >= 1)
+        assert.equal(rafs.size, 0)
+        const perPaint = backClears
+        const move = () => emitEvent(surface, 'pointermove', { isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface })
+        const wheel = () => {
+          const e = { deltaMode: 0, deltaX: 0, deltaY: 10, ctrlKey: false, metaKey: false, clientX: 30, clientY: 40, prevented: false, preventDefault() { this.prevented = true } }
+          emitEvent(surface, 'wheel', e)
+          return e.prevented
+        }
+
+        // Idle pointermove skips paint and rAF and keeps lastInterleaved intact for toggle repaints.
+        backClears = 0
+        move()
+        assert.equal(backClears, 0)
+        assert.equal(rafs.size, 0)
+        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: false } })
+        assert.equal(backClears, perPaint)
+        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: true } })
+
+        // Burst of dirty + trailing unchanged pointermoves coalesces onto one rAF without re-arming or extra steps.
+        backClears = 0
+        const cancelledBefore = cancelledRafs.length
+        nextFlags = [0, 0, 0, FLAG_UNCHANGED]
+        move()
+        assert.equal(rafs.size, 1)
+        const burstRafId = [...rafs.keys()][0]
+        move()
+        move()
+        move()
+        assert.equal(backClears, 0)
+        assert.equal(rafs.size, 1)
+        assert.equal([...rafs.keys()][0], burstRafId)
+        assert.equal(cancelledRafs.length, cancelledBefore)
+        const stepsBeforeFlush = fake.calls.steps.length
+        flushRaf()
+        assert.equal(fake.calls.steps.length, stepsBeforeFlush)
+        assert.equal(backClears, perPaint)
+        assert.equal(rafs.size, 0)
+
+        // Wheel: unchanged move + unchanged scroll -> 0 paints, 0 rAF, not prevented.
+        backClears = 0
+        nextFlags = [FLAG_UNCHANGED, FLAG_UNCHANGED]
+        assert.equal(wheel(), false)
+        assert.equal(backClears, 0)
+        assert.equal(rafs.size, 0)
+
+        // Wheel: dirty move + unchanged scroll -> 1 deferred paint (flushes move), not prevented.
+        backClears = 0
+        nextFlags = [0, FLAG_UNCHANGED]
+        assert.equal(wheel(), false)
+        assert.equal(backClears, 0)
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // Wheel: multiple dirty wheels + dirty move coalesce into 1 rAF paint; preventDefault stays synchronous.
+        backClears = 0
+        nextFlags = [0, 0, 0, 0]
+        assert.equal(wheel(), true)
+        assert.equal(wheel(), true)
+        assert.equal(backClears, 0)
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // DPR-only resize clears canvas backing store: clean FLAG_UNCHANGED still repaints synchronously,
+        // and a resize with a pending paint rAF paints synchronously and cancels the pending rAF.
+        const origDpr = globalThis.devicePixelRatio
+        try {
+          assert.equal(rafs.size, 0)
+          backClears = 0
+          fake.headerState.flags = FLAG_UNCHANGED
+          globalThis.devicePixelRatio = 2
+          globalThis.window.emit('resize')
+          assert.equal(backClears, perPaint)
+          assert.equal(rafs.size, 0)
+
+          backClears = 0
+          nextFlags = [0, FLAG_UNCHANGED]
+          move()
+          const pendingId = [...rafs.keys()][0]
+          assert.equal(rafs.size, 1)
+          globalThis.devicePixelRatio = 3
+          globalThis.window.emit('resize')
+          assert.equal(backClears, perPaint)
+          assert.ok(cancelledRafs.includes(pendingId))
+          assert.equal(rafs.size, 0)
+        } finally {
+          if (origDpr === undefined) delete globalThis.devicePixelRatio
+          else globalThis.devicePixelRatio = origDpr
+        }
+
+        // pointerFocus flip repaints on rAF even on FLAG_UNCHANGED; flipping back before rAF cancels it.
+        backClears = 0
+        fake.headerState.flags = FLAG_UNCHANGED
+        emitEvent(surface, 'pointerdown', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        assert.equal(backClears, 0)
+        flushRaf()
+        assert.equal(backClears, perPaint)
+        backClears = 0
+        emitEvent(surface, 'pointerup', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        assert.equal(backClears, 0)
+        assert.equal(rafs.size, 0)
+        globalThis.window.emit('keydown', { key: 'a', target: surface, defaultPrevented: false, preventDefault() {} })
+        flushRaf()
+        assert.equal(backClears, perPaint)
+        backClears = 0
+        emitEvent(surface, 'pointerdown', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        const flipRafId = [...rafs.keys()][0]
+        assert.equal(rafs.size, 1)
+        emitEvent(surface, 'pointerup', { button: 0, isPrimary: true, pointerId: 1, clientX: 30, clientY: 40, target: surface, preventDefault() {} })
+        globalThis.window.emit('keydown', { key: 'b', target: surface, defaultPrevented: false, preventDefault() {} })
+        assert.ok(cancelledRafs.includes(flipRafId))
+        assert.equal(rafs.size, 0)
+        assert.equal(backClears, 0)
+
+        // Successive animating inputs (and idle->now upgrades) reuse the same rAF without cancelling it,
+        // so repeated inputs cannot starve painting, and the tick paints the latest frame once.
+        backClears = 0
+        paintedYs = []
+        const cancelBeforeAnim = cancelledRafs.length
+        nextFlags = [0, FLAG_ANIMATING, FLAG_ANIMATING, FLAG_ANIMATING, FLAG_UNCHANGED]
+        move()
+        const sharedId = [...rafs.keys()][0]
+        move()
+        const prevScrollY = -scrollY
+        assert.equal(wheel(), true)
+        const wantScrollY = -scrollY
+        assert.equal(rafs.size, 1)
+        assert.equal([...rafs.keys()][0], sharedId)
+        assert.equal(cancelledRafs.length, cancelBeforeAnim)
+        assert.equal(backClears, 0)
+        const stepsBeforeAnim = fake.calls.steps.length
+        flushRaf()
+        assert.equal(fake.calls.steps.length, stepsBeforeAnim + 1)
+        assert.equal(backClears, perPaint)
+        assert.ok(paintedYs.includes(wantScrollY) && !paintedYs.includes(prevScrollY))
+        assert.equal(rafs.size, 0)
+
+        // Dirty + wakeup='now' downgraded to unchanged + idle reuses the rAF as paint-only (no extra step).
+        backClears = 0
+        const cancelBeforeDown = cancelledRafs.length
+        nextFlags = [FLAG_ANIMATING, FLAG_UNCHANGED]
+        move()
+        const animId = [...rafs.keys()][0]
+        move()
+        assert.equal(rafs.size, 1)
+        assert.equal([...rafs.keys()][0], animId)
+        assert.equal(cancelledRafs.length, cancelBeforeDown)
+        const stepsBeforeDown = fake.calls.steps.length
+        flushRaf()
+        assert.equal(fake.calls.steps.length, stepsBeforeDown)
+        assert.equal(backClears, perPaint)
+
+        // Clean wakeup='now' downgraded to unchanged + idle cancels the rAF; stale cb cannot clobber a newer rAF.
+        nextFlags = [FLAG_ANIMATING | FLAG_UNCHANGED, FLAG_UNCHANGED, 0]
+        move()
+        const [staleId, staleCb] = [...rafs.entries()][0]
+        move()
+        assert.ok(cancelledRafs.includes(staleId))
+        assert.equal(rafs.size, 0)
+        move()
+        const newerId = [...rafs.keys()][0]
+        backClears = 0
+        staleCb()
+        assert.equal(backClears, 0)
+        assert.equal([...rafs.keys()][0], newerId)
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // Dirty + wakeup='at' keeps both timer and paint rAF; contextrestored flushes paint and keeps timer.
+        backClears = 0
+        setNow(1000)
+        fake.headerState.deadlineNs = 5_000_000_000n
+        nextFlags = [FLAG_HAS_DEADLINE]
+        move()
+        assert.equal(timers.size, 1)
+        assert.equal(rafs.size, 1)
+        const ctxRafId = [...rafs.keys()][0]
+        emitEvent(doc.getElementById('back'), 'contextrestored', {})
+        assert.equal(backClears, perPaint)
+        assert.ok(cancelledRafs.includes(ctxRafId))
+        assert.equal(rafs.size, 0)
+        assert.equal(timers.size, 1)
+        backClears = 0
+        nextFlags = [FLAG_HAS_DEADLINE]
+        move()
+        flushRaf()
+        assert.equal(backClears, perPaint)
+        assert.equal(timers.size, 1)
+
+        // Interleaved toggle repaint flushes a pending paint rAF without cancelling a wakeup='now' step rAF.
+        backClears = 0
+        nextFlags = [0]
+        move()
+        const toggleRafId = [...rafs.keys()][0]
+        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: false } })
+        assert.equal(backClears, perPaint)
+        assert.ok(cancelledRafs.includes(toggleRafId))
+        assert.equal(rafs.size, 0)
+        emitEvent(doc.getElementById('back-toggle'), 'change', { target: { checked: true } })
+        backClears = 0
+        nextFlags = [FLAG_ANIMATING, FLAG_UNCHANGED]
+        move()
+        const keepAnimId = [...rafs.keys()][0]
+        emitEvent(doc.getElementById('back'), 'contextrestored', {})
+        assert.equal(backClears, perPaint)
+        assert.equal([...rafs.keys()][0], keepAnimId)
+        backClears = 0
+        flushRaf()
+        assert.equal(backClears, 0)
+
+        // Reentrant unchanged send() during a dirty scroll does not mask the scroll's frame change.
+        const origSetAttr = doc.getElementById('access').setAttribute
+        let reenterOnce = true
+        doc.getElementById('access').setAttribute = function (...args) {
+          const r = origSetAttr?.apply(this, args)
+          if (reenterOnce) { reenterOnce = false; move() }
+          return r
+        }
+        backClears = 0
+        nextFlags = [FLAG_UNCHANGED, FLAG_MODAL, FLAG_MODAL | FLAG_UNCHANGED]
+        const reentPrevented = wheel()
+        doc.getElementById('access').setAttribute = origSetAttr
+        assert.equal(reenterOnce, false)
+        assert.equal(reentPrevented, true)
+        assert.equal(backClears, 0)
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // Clean interleaved toggle failure sets needsPaint so the next FLAG_UNCHANGED step repaints.
+        assert.equal(rafs.size, 0)
+        fake.headerState.flags = FLAG_UNCHANGED
+        throwPaint = true
+        emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: false } })
+        throwPaint = false
+        assert.equal(doc.getElementById('error').textContent, 'paint boom')
+        doc.getElementById('error').textContent = ''
+        backClears = 0
+        move()
+        flushRaf()
+        assert.equal(backClears, perPaint)
+        emitEvent(doc.getElementById('labels-toggle'), 'change', { target: { checked: true } })
+
+        // Deferred paint failure clears timer, surfaces error, and keeps needsPaint for the next FLAG_UNCHANGED step.
+        setNow(1000)
+        fake.headerState.deadlineNs = 9_000_000_000n
+        nextFlags = [FLAG_HAS_DEADLINE]
+        move()
+        assert.equal(timers.size, 1)
+        throwPaint = true
+        flushRaf()
+        throwPaint = false
+        assert.equal(timers.size, 0)
+        assert.equal(doc.getElementById('error').textContent, 'paint boom')
+        backClears = 0
+        fake.headerState.flags = FLAG_UNCHANGED
+        move()
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // Without requestAnimationFrame, dirty events fall back to synchronous painting.
+        const savedRaf = globalThis.requestAnimationFrame
+        try {
+          delete globalThis.requestAnimationFrame
+          backClears = 0
+          nextFlags = [0]
+          move()
+          assert.equal(backClears, perPaint)
+          assert.equal(rafs.size, 0)
+        } finally {
+          globalThis.requestAnimationFrame = savedRaf
+        }
+
+        // A non-fatal rejected step cancels any pending paint rAF and leaves needsPaint armed.
+        nextFlags = [0]
+        move()
+        const errRafId = [...rafs.keys()][0]
+        const wrapStep = fake.exports.step_surface
+        fake.exports.step_surface = () => 0
+        move()
+        fake.exports.step_surface = wrapStep
+        assert.ok(cancelledRafs.includes(errRafId))
+        assert.equal(rafs.size, 0)
+        assert.equal(doc.getElementById('error').textContent, 'Surface rejected frame')
+        backClears = 0
+        nextFlags = [FLAG_UNCHANGED]
+        move()
+        flushRaf()
+        assert.equal(backClears, perPaint)
+
+        // Teardown cancels a pending paint rAF and a stale callback is a no-op.
+        backClears = 0
+        nextFlags = [0]
+        move()
+        const [stopRafId, stopRafCb] = [...rafs.entries()][0]
+        stop()
+        assert.ok(cancelledRafs.includes(stopRafId))
+        assert.equal(rafs.size, 0)
+        stopRafCb()
+        assert.equal(backClears, 0)
+      })
+    }
   }
 
   // Device loss routes through failRuntime(err, true): active rAF/timer is cancelled, lastFrame is
@@ -4452,7 +4803,7 @@ await withGpuTextureUsage(async () => {
 
   // 29b. start() wheel (zoom/zero/non-finite/consumption/captureScroll), PageUp/PageDown scoping,
   //      Tab EV.key(0,0) single-dispatch, Escape in #access input without double-fire, and DPR cap.
-  const runHost = async ({ startOpts, dataCaptureScroll, setupFake, setupSurface } = {}, fn) => {
+  const runHost = async ({ startOpts, dataCaptureScroll, setupFake, setupSurface, setupWindow } = {}, fn) => {
     const { doc: hDoc, root: hRoot, makeEl: hEl } = makeMockDom()
     const body = hEl('body')
     const html = hEl('html')
@@ -4523,6 +4874,7 @@ await withGpuTextureUsage(async () => {
     }
     setupFake?.(fake)
     const winObj = makeMockWindow()
+    setupWindow?.(winObj)
     let resizeCb = null
     const orig = {
       doc: globalThis.document, win: globalThis.window, mm: globalThis.matchMedia,
@@ -4563,6 +4915,34 @@ await withGpuTextureUsage(async () => {
       if (orig.gpu) Object.defineProperty(globalThis.navigator, 'gpu', orig.gpu)
       else delete globalThis.navigator.gpu
     }
+  }
+
+  // visualViewport integration: start() forwards resize/DPR, reveals only when shrunk, and stop() detaches.
+  {
+    const vv = Object.assign(makeMockWindow(), { height: 800, offsetTop: 0, scale: 1 })
+    let seenSurface = null
+    await runHost({
+      setupFake: f => { f.headerState.focus = 11n },
+      setupWindow: w => { w.innerHeight = 800; w.visualViewport = vv },
+    }, async ({ hDoc, html, surface, hAccess }) => {
+      seenSurface = surface
+      html.clientHeight = 800
+      const inp = hAccess.children[2], calls = []
+      delete inp.dataset.offscreen
+      inp.getBoundingClientRect = () => ({ top: -1400, bottom: -1368 })
+      inp.scrollIntoView = opts => calls.push(opts)
+      hDoc.activeElement = inp
+      globalThis.devicePixelRatio = 2; emitEvent(vv, 'resize', {})
+      assert.equal(hDoc.getElementById('back').width, 400)
+      assert.equal(calls.length, 0)
+      delete inp.dataset.offscreen
+      inp.getBoundingClientRect = () => ({ top: 600, bottom: 632 })
+      hDoc.activeElement = inp
+      vv.height = 500; emitEvent(vv, 'resize', {})
+      assert.deepEqual(calls, [{ block: 'nearest', inline: 'nearest' }])
+    })
+    assert.equal(vv.listeners.get('resize')?.size ?? 0, 0)
+    assert.equal(seenSurface.listeners.get('focusin')?.size ?? 0, 0)
   }
 
   await runHost({}, async ({ hDoc, body, html, surface, hAccess, hOv, extBtn, extLink, extArea, extInp, extDiv, fake, winObj, triggerResize, setScrollMax }) => {
@@ -5939,11 +6319,15 @@ await withGpuTextureUsage(async () => {
     const win = await openWindow(new Uint8Array(0), 100, 100, true)
     const f1 = win.step(1)
     assert.equal(f1.modal, true)
+    assert.equal(f1.unchanged, false)
     assert.equal(f1.controls[0].posInSet, 2)
     assert.equal(f1.controls[0].setSize, 5)
-    fake.headerState.flags = FLAG_QUIT | FLAG_MODAL
+    fake.headerState.flags = FLAG_MODAL | FLAG_UNCHANGED
+    assert.equal(win.step(1.5).unchanged, true)
+    fake.headerState.flags = FLAG_QUIT | FLAG_MODAL | FLAG_UNCHANGED
     const f2 = win.step(2)
     assert.equal(f2.modal, false)
+    assert.equal(f2.unchanged, false)
     win.close()
   })
 }
@@ -6201,6 +6585,8 @@ await withGpuTextureUsage(async () => {
     const injected = doc.getElementById('blood-ui-host-style')
     assert.equal(head.children[0], injected)
     assert.ok(injected.textContent.includes('margin: 0'))
+    assert.match(injected.textContent, /font:\s*13px system-ui/)
+    assert.match(injected.textContent, /@media \(pointer: coarse\) \{\s*:is\(#access, #access-overlay\) input \{ font-size: 16px; \}\s*\}/)
     delete globalThis.document
     assert.doesNotThrow(() => rel())
     globalThis.document = doc
@@ -9851,6 +10237,240 @@ await withGpuTextureUsage(async () => {
     if (origDoc === undefined) delete globalThis.document
     else globalThis.document = origDoc
   }
+}
+
+// 40. openWindow skips plane pulls and decoding on FLAG_UNCHANGED, refreshes views on memory.grow,
+// and invalidates the cache on dirty/quit/mismatch/short-read/error steps.
+{
+  const enc = new TextEncoder()
+  const textSrc = enc.encode('hello world')
+  const nameSrc = enc.encode('ok')
+  const reads = { quads: 0, runs: 0, text: 0, controls: 0, names: 0, surfaces: 0 }
+  const totalReads = () => Object.values(reads).reduce((a, b) => a + b, 0)
+  let quadByte = 0x11
+  let quadReturn = null
+  let stepOk = 1
+  let growInStep = false
+  let growInEdit = false
+  const extra = { runs: 1, controls: 1, names: nameSrc.length, anchor: 1, caret: 2, glass: 1, glyph: 2 }
+
+  const fake = makeFakeWasm({
+    read_surface_quads(_h, ptr, cap) {
+      reads.quads++
+      if (quadReturn !== null) {
+        const ret = quadReturn(cap)
+        quadReturn = null
+        return ret
+      }
+      new Uint8Array(fake.memory.buffer, ptr, fake.headerState.quads * STRIDE.quad).fill(quadByte)
+      return fake.headerState.quads
+    },
+    read_surface_runs(_h, ptr) {
+      reads.runs++
+      new Uint8Array(fake.memory.buffer, ptr, STRIDE.run).fill(0)
+      const dv = new DataView(fake.memory.buffer, ptr, STRIDE.run)
+      dv.setUint32(RUN.byteOff, 0, true)
+      dv.setUint32(RUN.byteLen, 5, true)
+      dv.setUint16(RUN.sizeMilli, 14 * 64, true)
+      return 1
+    },
+    read_surface_text(_h, ptr) {
+      reads.text++
+      new Uint8Array(fake.memory.buffer, ptr, textSrc.length).set(textSrc)
+      return textSrc.length
+    },
+    read_surface_controls(_h, ptr) {
+      reads.controls++
+      new Uint8Array(fake.memory.buffer, ptr, STRIDE.control).fill(0)
+      const dv = new DataView(fake.memory.buffer, ptr, STRIDE.control)
+      dv.setBigUint64(A11Y.id, 7n, true)
+      dv.setUint8(A11Y.role, ROLE.button)
+      dv.setUint32(A11Y.labelAt, 0, true)
+      dv.setUint32(A11Y.labelLen, nameSrc.length, true)
+      return 1
+    },
+    read_surface_names(_h, ptr) {
+      reads.names++
+      new Uint8Array(fake.memory.buffer, ptr, nameSrc.length).set(nameSrc)
+      return nameSrc.length
+    },
+    read_surface_surfaces(_h, ptr) {
+      reads.surfaces++
+      new Uint8Array(fake.memory.buffer, ptr, STRIDE.surface).fill(0)
+      const dv = new DataView(fake.memory.buffer, ptr, STRIDE.surface)
+      dv.setUint32(SURFACE.slotId, 9, true)
+      dv.setUint32(SURFACE.flags, SURFACE_VISIBLE, true)
+      return 1
+    },
+  })
+  const baseStep = fake.exports.step_surface
+  fake.exports.step_surface = (h, nowNs, kind, mods, a, b, headerPtr) => {
+    if (growInStep) { growInStep = false; fake.memory.grow(1) }
+    if (!stepOk) return 0
+    baseStep(h, nowNs, kind, mods, a, b, headerPtr)
+    const dv = new DataView(fake.memory.buffer, headerPtr, 128)
+    dv.setUint32(HEADER.runs, extra.runs, true)
+    dv.setUint32(HEADER.controls, extra.controls, true)
+    dv.setUint32(HEADER.nameBytes, extra.names, true)
+    dv.setUint32(HEADER.selectionAnchor, extra.anchor, true)
+    dv.setUint32(HEADER.selectionCaret, extra.caret, true)
+    dv.setUint32(HEADER.glassLayers, extra.glass, true)
+    dv.setUint32(HEADER.glyphLayers, extra.glyph, true)
+    return 1
+  }
+  const baseEdit = fake.exports.edit_surface
+  fake.exports.edit_surface = (...args) => {
+    if (growInEdit) { growInEdit = false; fake.memory.grow(1) }
+    return baseEdit(...args)
+  }
+
+  Object.assign(fake.headerState, {
+    flags: FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE,
+    quads: 1,
+    textBytes: textSrc.length,
+    surfaces: 1,
+    focus: 7n,
+    focusRev: 3n,
+    focusValueAt: 6,
+    focusValueLen: 5,
+  })
+
+  await withMockWasm(fake.exports, async () => {
+    const win = await openWindow(new Uint8Array(0), 200, 100, true)
+
+    // First step still pulls every non-empty plane even when FLAG_UNCHANGED is set.
+    const f1 = win.step(1)
+    assert.equal(totalReads(), 6)
+    assert.equal(f1.unchanged, true)
+    assert.equal(f1.quads[0], 0x11)
+    assert.equal(f1.runs[0].text, 'hello')
+    assert.equal(f1.controls[0].name, 'ok')
+    assert.equal(f1.surfaces[0].slotId, 9)
+    assert.equal(f1.focusValue, 'world')
+
+    // Matching FLAG_UNCHANGED skips all pulls and reuses views/decoded arrays while updating scalars.
+    quadByte = 0x22
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE | FLAG_RING | FLAG_MODAL | FLAG_ANIMATING
+    fake.headerState.focusRev = 4n
+    extra.anchor = 3; extra.caret = 5; extra.glass = 2; extra.glyph = 3
+    const f2 = win.step(2)
+    assert.equal(totalReads(), 6)
+    assert.equal(f2.quads, f1.quads)
+    assert.equal(f2.text, f1.text)
+    assert.equal(f2.runBytes, f1.runBytes)
+    assert.equal(f2.runs, f1.runs)
+    assert.equal(f2.controls, f1.controls)
+    assert.equal(f2.surfaces, f1.surfaces)
+    assert.equal(f2.focusValue, 'world')
+    assert.deepEqual(f2.selection, [3, 5])
+    assert.equal(f2.ring, true)
+    assert.equal(f2.modal, true)
+    assert.equal(f2.wakeup.kind, 'now')
+    assert.equal(f2.glassLayers, 2)
+    assert.equal(f2.glyphLayers, 3)
+    assert.equal(f2.focusRev, 4n)
+
+    // Intervening edit() uses updated lastFocusRev and memory.grow refreshes views without pulling.
+    growInEdit = true
+    assert.equal(win.edit(2.5, 7n, EDIT_OP.select, 0, 0, ''), true)
+    assert.equal(fake.calls.edits.at(-1).basis, 4n)
+    const f3 = win.step(3)
+    assert.equal(totalReads(), 6)
+    assert.notEqual(f3.quads, f2.quads)
+    assert.equal(f3.quads.buffer, fake.memory.buffer)
+    assert.equal(f3.quads.byteLength, STRIDE.quad)
+    assert.equal(f3.quads[0], 0x11)
+    assert.equal(f3.memoryBytes, fake.memory.buffer.byteLength)
+    assert.equal(f3.runs, f1.runs)
+    assert.equal(f3.controls, f1.controls)
+
+    // memory.grow inside step_surface also refreshes borrowed views with zero pulls.
+    growInStep = true
+    const f4 = win.step(4)
+    assert.equal(totalReads(), 6)
+    assert.notEqual(f4.quads, f3.quads)
+    assert.equal(f4.quads.buffer, fake.memory.buffer)
+    assert.equal(f4.quads[0], 0x11)
+    assert.equal(f4.memoryBytes, fake.memory.buffer.byteLength)
+
+    // Dirty step re-pulls and returns fresh arrays/bytes.
+    fake.headerState.flags = FLAG_HAS_FOCUS_VALUE
+    const f5 = win.step(5)
+    assert.equal(totalReads(), 12)
+    assert.equal(f5.quads[0], 0x22)
+    assert.notEqual(f5.controls, f1.controls)
+    assert.notEqual(f5.runs, f1.runs)
+
+    // Changed focus-value range or plane count with FLAG_UNCHANGED still re-pulls.
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
+    fake.headerState.focusValueAt = 0
+    const f6 = win.step(6)
+    assert.equal(totalReads(), 18)
+    assert.equal(f6.focusValue, 'hello')
+
+    fake.headerState.quads = 2
+    quadByte = 0x33
+    const f7 = win.step(7)
+    assert.equal(totalReads(), 24)
+    assert.equal(f7.count, 2)
+    assert.equal(f7.quads[0], 0x33)
+
+    // Short and over reads are not cached; next FLAG_UNCHANGED step retries until complete.
+    fake.headerState.flags = FLAG_HAS_FOCUS_VALUE
+    quadReturn = () => 1
+    assert.equal(win.step(8).count, 1)
+    assert.equal(totalReads(), 30)
+    fake.headerState.flags = FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
+    quadReturn = cap => cap + 1
+    assert.equal(win.step(9).count, 0)
+    assert.equal(totalReads(), 36)
+    assert.equal(win.step(10).count, 2)
+    assert.equal(totalReads(), 42)
+    assert.equal(win.step(11).count, 2)
+    assert.equal(totalReads(), 42)
+
+    // Rejected step, bad ABI, failed alloc, and invalid focus-value range all drop the cache.
+    stepOk = 0
+    assert.throws(() => win.step(12), /Surface rejected frame/)
+    stepOk = 1
+    win.step(13)
+    assert.equal(totalReads(), 48)
+
+    fake.headerState.abi = ABI_VERSION + 1
+    assert.throws(() => win.step(14), /Unsupported ui_web ABI version/)
+    fake.headerState.abi = ABI_VERSION
+    win.step(15)
+    assert.equal(totalReads(), 54)
+
+    // Grow quads past initial cap (16) and fail alloc after blood_free clears plane.ptr.
+    fake.headerState.quads = 20
+    fake.setFailNextAlloc()
+    assert.throws(() => win.step(16), /Wasm allocation failed/)
+    fake.headerState.quads = 2
+    const f17 = win.step(17)
+    assert.equal(totalReads(), 60)
+    assert.equal(f17.count, 2)
+    assert.equal(f17.quads.byteLength, 2 * STRIDE.quad)
+
+    fake.headerState.focusValueLen = 99
+    assert.throws(() => win.step(18), /Invalid focus value range/)
+    fake.headerState.focusValueLen = 5
+    const before19 = totalReads()
+    assert.equal(win.step(19).focusValue, 'hello')
+    assert.equal(totalReads(), before19 + 6)
+
+    // FLAG_QUIT suppresses FLAG_UNCHANGED and does not populate the cache.
+    fake.headerState.flags = FLAG_QUIT | FLAG_UNCHANGED | FLAG_HAS_FOCUS_VALUE
+    const fq = win.step(20)
+    assert.equal(fq.quit, true)
+    assert.equal(fq.unchanged, false)
+    assert.equal(totalReads(), before19 + 12)
+    fake.headerState.flags = FLAG_UNCHANGED
+    win.step(21)
+    assert.equal(totalReads(), before19 + 18)
+
+    win.close()
+  })
 }
 
 console.log('window_render_test: ok')
