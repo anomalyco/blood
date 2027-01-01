@@ -1,6 +1,6 @@
 # Packages and First-Party Libraries
 
-One `package.blood` per package; `workspace.blood` groups members. `blood show`/`map` cover `std`, workspace members and added packages. Before writing any reusable helper, run `blood pkg search [QUERY...]` (offline) and preview with `blood pkg add NAME --dry-run` (`pkg info` reads `package.lock`/workspace only).
+One `package.blood` per package; `workspace.blood` groups members. `blood show`/`map` cover `std`, workspace members and added packages. Before writing any reusable helper, run `blood pkg search [QUERY...]` (offline) and preview with `blood pkg add NAME --dry-run` (`pkg info NAME` also reads the 1P catalog and installed sigs).
 
 ## Manifest (`package.blood`)
 
@@ -55,7 +55,7 @@ blood pkg update [NAME] [--dry-run] [--offline]
 blood pkg lock [--offline]
 blood pkg fetch [--dry-run] [--offline] # --dry-run: package.lock deps only, not Ffi.archives
 blood pkg why NAME
-blood pkg info NAME # package.lock/workspace only
+blood pkg info NAME # locked, workspace, or 1P catalog + sigs
 ```
 
 `add` also takes `--name`, `--test`, `--path`, `--hash`, `--caps`, `--allow-ffi`, `--allow-callback IDENT`, `--dry-run` and `--offline`; a Git URL takes one of `--tag`, `--branch` or `--rev`.
