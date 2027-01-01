@@ -25,9 +25,10 @@ VT restoration (zero Windows C).
 | Streaming input decoder | `input.blood`, `input/escape.blood`, `input/replies.blood`, `input/stream.blood` | `Event`, `Event.types`, `Event.printable_scalar`, `Event.at_us_key`, `KeyBind`, `Event.binding`, `InputMode`, `InputForm`, `RawProtocol`, `ResetMode`, `Decoder`, `Decoder.Options`, `decoder`, `next_event`, `next_event_at`, `decoder_deadline`, `decoder_expire`, `decoder_compact`, `InputStream`, `input_stream`, `decode`, `decode_host_report`, `note_host_resize`, `compact_input`, `write_probe`, `write_kitty_keyboard` |
 | Host and cross-thread wake | `host.blood`, `wake.blood`, `win_console.blood` | `Host`, `HostOptions`, `Winsize`, `Modes`, `Host.open`, `host_open_fds`, `Host.read`, `Host.read_from`, `Host.write`, `Host.apply`, `Host.size`, `Host.close`, `Host.set_inline_rows`, `Host.set_cursor_shape`, `Host.set_cursor_color`, `Host.set_progress`, `clip_seq`, `RunOptions`, `run_options`, `StepClock`, `WakeChannel`, `Waker` |
 
-`scroll.blood` runs row-hash scroll-band detection inside `diff` when `Encoder.hard_scroll` is
-enabled (disabled by `encoder_inline`), at least 3 rows exist and changed, and scrolling is cheaper
-than repainting, so list scrolls can move the band instead of rewriting every row. Package working
+`scroll.blood` searches for a row-hash scroll band inside `diff` when no `inline_area` reservation
+is pending, `Encoder.hard_scroll` is enabled (disabled by `encoder_inline`), and at least 3 rows
+exist and changed; it emits a scroll only when scrolling is cheaper than repainting, so list scrolls
+can move the band instead of rewriting every row. Package working
 notes and mode-pairing invariants live in [`AGENTS.md`](AGENTS.md); unit and conformance suites
 live in `*_tests.blood`.
 
@@ -76,14 +77,19 @@ Note that `cell_text`, `cell_width`, and `cell_style` carry `requires col < g.co
   (`TermWakeCtlSys`, `std.os.Libc`), hand `ch.waker()` (`Waker`, needing only the `shareable`
   `TermWakeSys`) to background workers, push work to a `std.sync.Channel` before calling
   `Waker.wake()`, and drain after `WakeChannel.wait` or `WakeChannel.wait_host` returns. When
-  `wait_host` returns `WAIT_RESIZE` (or `WAIT_RESIZE | WAIT_RESUMED` on POSIX `SIGCONT`), those
-  notifications have already been drained and `Host.read` will not rediscover them: query `h.size()`
-  and call `Screen.fit` when both dimensions are non-zero, and whenever `WAIT_RESUMED` is set (even
-  at an unchanged or zero size), also call `redraw(mut u.grid, mut u.enc)` and
-  `u.enc.note_resume()`, set `u.drawn = .None`, and call `inline_area(mut u.enc, u.rows.to_u64())`
-  when `u.inline != 0` so the next `Screen.present` repaints a cleared alternate screen or
-  re-reserves the inline area. Close with `WakeChannel.close(move ch)`. Unsupported targets such as
-  Wasm return `-ENOSYS`.
+  `wait_host` returns a positive bitmask containing `WAIT_RESIZE` (paired with `WAIT_RESUMED` on
+  POSIX `SIGCONT`, and possibly combined with `WAIT_WAKE`, `WAIT_INPUT`, or `WAIT_EXTRA`), those
+  resize/resume notifications have already been drained and `Host.read` will not rediscover them:
+  query `h.size()`, snapshot `(u.cols, u.trows)`, and call `Screen.fit` when both dimensions are
+  non-zero (`Screen.fit` updates rendering dimensions only and leaves cached pixel-mouse geometry in
+  `InputForm` untouched; `InputStream` callers refresh it with `note_host_resize`). On a non-zero
+  size whose clamped `(u.cols, u.trows)` did not change while `!u.inband` (for example, a shrink and
+  grow back without a DEC mode 2048 in-band report), or whenever `WAIT_RESUMED` is set (even at an
+  unchanged or zero size, or with `u.inband` set), also call `redraw(mut u.grid, mut u.enc)`, set
+  `u.drawn = .None`, and call `inline_area(mut u.enc, u.rows.to_u64())` when `u.inline != 0` so the
+  next `Screen.present` repaints the frame or re-reserves the inline area; call
+  `u.enc.note_resume()` only when `WAIT_RESUMED` is set (it resets the tracked inline cursor row to
+  `0`). Close with `WakeChannel.close(move ch)`. Unsupported targets such as Wasm return `-ENOSYS`.
 
 ## Input decoding and untrusted text
 
