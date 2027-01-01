@@ -87,7 +87,9 @@ freed block is reported. You don't need `BLOOD_RT_NOCACHE=1`, and `BLOOD_RT_NOCA
 cache back on. `blood test --tsan` sets the switch for you; set it yourself to run a `--tsan` build.
 
 Static libraries build for Linux, Android (API 28+), and arm64 Apple: macOS 15, iOS 17.4, Mac Catalyst 17.4,
-tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in simulator), or newer.
+tvOS 17.4, visionOS 1.1 and watchOS 26 (10.4 in simulator), or newer. They bundle leading regular `.a`
+libraries from `lib_dirs` and report any remaining external link flags as `link with: ...`
+(or `link_flags` under `--json`).
 
 ## Look things up
 
