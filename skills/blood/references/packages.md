@@ -92,6 +92,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `http.h3` (early) | HTTP/3 over `quic` | `Clock`, `Fs`, `Net`, `Random`, `ffi` (via dep) |
 | `http.server` | live HTTP/1.1 server, poll and `io_uring` reactors, listeners and worker lanes | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http.tls` | HTTPS for `http.client` (needs `tls.Tls`) | `Clock`, `Fs`, `Net`, `Random`, `Scheduler` |
+| `ipc` (early) | local IPC framing, auth tokens, discovery and MCP verb bridge | pure |
 | `jsonrpc` (early) | JSON-RPC 2.0 messages, clients and servers | pure |
 | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
 | `jwt.http` (early) | cached HTTP JWKS fetcher and key rotation over `http.Client` | `Clock` |

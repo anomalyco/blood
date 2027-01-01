@@ -6,9 +6,14 @@ namespace compiler
 
 priv const COMPRESS8_LUT_SYM: str = "@__blood_simd_compress8_lut"
 priv const EXPAND8_LUT_SYM: str = "@__blood_simd_expand8_lut"
+priv const COMPRESS4Q_LUT_SYM: str = "@__blood_simd_compress4q_lut"
+priv const EXPAND4Q_LUT_SYM: str = "@__blood_simd_expand4q_lut"
 
 @derive(Copy)
 priv enum MaskPackDir { Compress, Expand }
+
+@derive(Copy)
+priv enum MaskPackLut { Lane8, Qword4 }
 
 /// 16-byte shuffle intrinsic that maps indices `0..16` to the matching lane and `0x80` to `0`.
 priv fn compress_swizzle_intr(isa: SimdIsa) -> Option<str> {
@@ -20,29 +25,64 @@ priv fn compress_swizzle_intr(isa: SimdIsa) -> Option<str> {
     }
 }
 
-/// Builds the 256 x 8-byte shuffle table for branchless 8-lane byte compaction or expansion;
-/// zeroed output entries hold `0x80`, which `pshufb`, NEON `tbl1`, and Wasm `i8x16.swizzle`
-/// all map to zero.
-priv fn mask_pack8_lut_global(dir: MaskPackDir) -> str {
-    let sym = match dir { .Compress => COMPRESS8_LUT_SYM, .Expand => EXPAND8_LUT_SYM }
-    let out: str = "${sym} = internal unnamed_addr constant [2048 x i8] c\""
-    for mask in 0..256 {
+/// AVX2 `vpermd` lookup-table shape for 256-bit `u32x8` and `u64x4` compaction or expansion.
+priv fn avx2_permd_pack_lut(isa: SimdIsa, scalar: BirScalar, w: u64) -> Option<MaskPackLut> {
+    if !(isa is .X86Avx2 | .X86Avx512Bw) { return .None }
+    match (scalar, w) {
+        (.U32, 8) => .Some(.Lane8)
+        (.U64, 4) => .Some(.Qword4)
+        _ => .None
+    }
+}
+
+priv fn mask_pack_lut_sym(dir: MaskPackDir, lut: MaskPackLut) -> str {
+    match (dir, lut) {
+        (.Compress, .Lane8) => COMPRESS8_LUT_SYM
+        (.Expand, .Lane8) => EXPAND8_LUT_SYM
+        (.Compress, .Qword4) => COMPRESS4Q_LUT_SYM
+        (.Expand, .Qword4) => EXPAND4Q_LUT_SYM
+    }
+}
+
+/// Builds the 8-byte-per-mask shuffle table for branchless compaction or expansion: 256 entries
+/// (`[2048 x i8]`) for 8-lane `u8`/`u32x8`, or 16 entries (`[128 x i8]`) of paired 32-bit indices
+/// for `u64x4`. Inactive output entries hold `0x80`, which `pshufb`, NEON `tbl1`, and Wasm
+/// `i8x16.swizzle` map to zero and the AVX2 `vpermd` path masks out after sign extension.
+priv fn mask_pack_lut_global(dir: MaskPackDir, lut: MaskPackLut) -> str {
+    let sym = mask_pack_lut_sym(dir, lut)
+    let (lanes, step): (u64, u64) = match lut { .Lane8 => (8, 1), .Qword4 => (4, 2) }
+    let count: u64 = 1 << lanes
+    let out: str = "${sym} = internal unnamed_addr constant [${count * 8} x i8] c\""
+    for mask in 0..count {
         let kept: u64 = 0
-        for bit in 0..8 {
+        for bit in 0..lanes {
             if ((mask >> bit) & 1) != 0 {
-                out.push("\\0")
-                out.push_u64(match dir { .Compress => bit, .Expand => kept })
+                let src = match dir { .Compress => bit, .Expand => kept }
+                for j in 0..step {
+                    out.push("\\0")
+                    out.push_u64(src * step + j)
+                }
                 kept += 1
             } else if dir is .Expand {
-                out.push("\\80")
+                for _j in 0..step { out.push("\\80") }
             }
         }
         if dir is .Compress {
-            for _pad in kept..8 { out.push("\\80") }
+            for _pad in kept..lanes {
+                for _j in 0..step { out.push("\\80") }
+            }
         }
     }
     out.push("\", align 8\n")
     out
+}
+
+priv fn ensure_mask_pack_lut(mut fe: FnEmitter, dir: MaskPackDir, lut: MaskPackLut) -> str {
+    let sym = mask_pack_lut_sym(dir, lut)
+    if !trap_has_site_key(mut fe.traps, sym) {
+        trap_push_site(mut fe.traps, global_row(sym, mask_pack_lut_global(dir, lut), true))
+    }
+    sym
 }
 
 /// Whether `Compress`, `Expand`, or `Movemask` packs `<w x i8>` bool lanes via 16-lane
@@ -78,10 +118,7 @@ priv fn emit_lane_mask_pack_lut(
     d: u32, n: u64, ops: (str, str), intr: str,
 ) {
     let (vv, m64) = ops
-    let sym = match dir { .Compress => COMPRESS8_LUT_SYM, .Expand => EXPAND8_LUT_SYM }
-    if !trap_has_site_key(mut fe.traps, sym) {
-        trap_push_site(mut fe.traps, global_row(sym, mask_pack8_lut_global(dir), true))
-    }
+    let sym = ensure_mask_pack_lut(mut fe, dir, .Lane8)
     let in_buf = ir_id("%lcmp_in_", n)
     if dir is .Expand {
         let ws = "${ctx.w}"
@@ -139,9 +176,46 @@ priv fn emit_lane_mask_pack_lut(
     }
 }
 
+/// Branchless AVX2 `vpermd` compaction or expansion for `u32x8` (`.Lane8`) and `u64x4`
+/// (`.Qword4`). `m64` is already zero-extended from `i8`/`i4`, so indexing the 8-byte-aligned
+/// table stays in bounds. `llvm.x86.avx2.permd` is declared via `fe.traps.sites` (never
+/// `c_decls`) through [[emit_lane_permute_x86_bin]] with `(data, idx)` operand order.
+priv fn emit_lane_mask_pack_permd(
+    mut out: str, mut fe: FnEmitter, dir: MaskPackDir, lut: MaskPackLut,
+    n: u64, ops: (str, str),
+) -> str {
+    let (vv, m64) = ops
+    let sym = ensure_mask_pack_lut(mut fe, dir, lut)
+    emit_unsigned_gep(mut out, fe, "%lcmp_lp_$n", "%lcmp_lpi_$n", "i64", sym, m64)
+    emit_ir0(mut out, fe, "  %lcmp_lv_~n = load <8 x i8>, ptr %lcmp_lp_~n, align 8\n", n)
+    emit_ir0(mut out, fe, "  %lcmp_ix_~n = sext <8 x i8> %lcmp_lv_~n to <8 x i32>\n", n)
+    let v32 = if lut is .Qword4 {
+        emit_ir1(mut out, fe, "  %lcmp_v32_~n = bitcast <4 x i64> ~0 to <8 x i32>\n", n, vv)
+        "%lcmp_v32_$n"
+    } else {
+        vv.clone()
+    }
+    let perm = emit_lane_permute_x86_bin(
+        mut out, mut fe, "llvm.x86.avx2.permd", (.U32, 8), v32, "%lcmp_ix_$n",
+    )
+    // `ashr 7` (not `31` or `icmp slt`) maps sign-extended `0..=127` to `0` and `-128` (`0x80`)
+    // to `-1`, so LLVM lowers this to `vpmovsxbd` + `vpermd` + `vpsrad $7` + `vpandn` without
+    // splitting the load into two widenings.
+    let s7 = lane_splat_const("i32", 8, "7")
+    let ones = lane_splat_const("i32", 8, "-1")
+    emit_ir1(mut out, fe, "  %lcmp_zm_~n = ashr <8 x i32> %lcmp_ix_~n, ~0\n", n, s7)
+    emit_ir1(mut out, fe, "  %lcmp_km_~n = xor <8 x i32> %lcmp_zm_~n, ~0\n", n, ones)
+    emit_ir1(mut out, fe, "  %lcmp_r32_~n = and <8 x i32> ~0, %lcmp_km_~n\n", n, perm)
+    if lut is .Qword4 {
+        emit_ir0(mut out, fe, "  %lcmp_r_~n = bitcast <8 x i32> %lcmp_r32_~n to <4 x i64>\n", n)
+        return "%lcmp_r_$n"
+    }
+    "%lcmp_r32_$n"
+}
+
 /// Portable `cttz` bit-scan compaction or expansion into the already-zeroed `%areg_<d>` for
-/// `i8`/`i32`/`i64` lanes when neither AVX-512 `mask.{compress,expand}` nor the `u8`
-/// shuffle-table path applies.
+/// `i8`/`i32`/`i64` lanes when none of AVX-512 `mask.{compress,expand}`, the AVX2 `vpermd`
+/// path, or the `u8` shuffle-table path applies.
 priv fn emit_lane_mask_pack_cttz(
     mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dir: MaskPackDir,
     d: u32, n: u64, ops: (str, str),
@@ -208,6 +282,12 @@ priv fn emit_lane_mask_pack(
         bind_lane_vec(mut out, fe, d, ctx.vt, "%lcmp_r_$n", ctx.al)
     } else {
         let isa = fn_simd_isa(ctx.c.simd_isa, ctx.c.simd_features)
+        if avx2_permd_pack_lut(isa, ctx.parts.scalar, w) is .Some(lut) {
+            let m64 = emit_lane_compress_mask(mut out, fe, isa, mvt, w, n, mv)
+            let rv = emit_lane_mask_pack_permd(mut out, mut fe, dir, lut, n, (vv, m64))
+            bind_lane_vec(mut out, fe, d, ctx.vt, rv, ctx.al)
+            return
+        }
         store_lane_vec(mut out, fe, d, ctx.vt, "zeroinitializer", ctx.al)
         let m64 = emit_lane_compress_mask(mut out, fe, isa, mvt, w, n, mv)
         let lut_intr: Option<str> = if is_u8 { compress_swizzle_intr(isa) } else { .None }

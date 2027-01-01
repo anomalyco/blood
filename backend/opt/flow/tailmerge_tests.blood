@@ -1732,3 +1732,165 @@ b4(v21: i64, v22: i64):
     backend.ir.verify_func(m, fpb)?
     assert tm_count_op(fpb, .Load) == 2
 }
+
+test "tailmerge never merges convergent calls across divergent arms" {
+    let src = r#"
+module "tm_convergent"
+global external align 8 @acc = zero 8
+
+fn external @side (i64) -> i64 noinline {
+b0(v0: i64):
+  v1: i64 = iconst 1
+  v2: i64 = iadd v0, v1
+  ret v2
+}
+
+fn external @identical (i1, i64) -> i64 {
+b0(v0: i1, v1: i64):
+  br_if v0, b1, b2
+b1():
+  v3: i64 = call @side(v1)
+  ret v3
+b2():
+  v4: i64 = call @side(v1)
+  ret v4
+}
+
+fn external @suffix (i1, i64, i64) -> i64 {
+b0(v0: i1, v1: i64, v2: i64):
+  v3: ptr = global_addr @acc
+  br_if v0, b1, b2
+b1() [cold]:
+  store i64 [align=3] [v3], v1
+  v5: i64 = call @side(v1)
+  store i64 [align=3] [v3], v5
+  ret v5
+b2() [cold]:
+  store i64 [align=3] [v3], v2
+  v7: i64 = call @side(v1)
+  store i64 [align=3] [v3], v7
+  ret v7
+}
+
+fn external @parameterized (i1, i64, i64) -> i64 {
+b0(v0: i1, v1: i64, v2: i64):
+  br_if v0, b1, b2
+b1() [cold]:
+  v3: i64 = call @side(v1)
+  ret v3
+b2() [cold]:
+  v4: i64 = call @side(v2)
+  ret v4
+}
+"#
+    let m = backend.ir.parse_module(src)?
+    backend.ir.verify_module(m)?
+    for name in ["identical", "suffix", "parameterized"] {
+        let .Some(control) = tm_clone_func(m, name) else { assert false; return }
+        assert run_cfg_simplify(mut control)
+        backend.ir.verify_func(m, control)?
+        assert tm_count_op(control, .Call) == 1
+
+        let .Some(guarded) = tm_clone_func(m, name) else { assert false; return }
+        for i in 0..guarded.insts.len() {
+            if guarded.insts[i].op == .Call || guarded.insts[i].op == .CallIndirect {
+                guarded.insts[i].extra = guarded.insts[i].extra | backend.ir.CALL_EX_CONVERGENT
+            }
+        }
+        backend.ir.verify_func(m, guarded)?
+        let _ = run_cfg_simplify(mut guarded)
+        backend.ir.verify_func(m, guarded)?
+        assert tm_count_op(guarded, .Call) == 2
+        if name == "suffix" { assert tm_count_op(guarded, .Store) == 4 }
+    }
+}
+
+test "cs_sync_convergent_calls blocks tail merge, olib_max_vec_bits preserves None, and licm excludes inline asm" {
+    // olib_max_vec_bits preserves None and disables vectorization on NVPTX64.
+    assert olib_max_vec_bits(.None) == 256
+    assert olib_max_vec_bits(.Some(.X64)) == 256
+    assert olib_max_vec_bits(.Some(.Arm64)) == 128
+    assert olib_max_vec_bits(.Some(.Nvptx64)) == 0
+
+    // Unverified call to FATTR_CONVERGENT callee gets stamped and is not tail-merged.
+    let m = backend.ir.Module.new("tm_conv_sync")
+    m.triple = "nvptx64-nvidia-cuda"
+    let sw = m.add_sig(backend.ir.Sig.simple(.C, [.I32], []))
+    let bar = m.declare_func("__bb_nvvm_bar_warp_sync", sw, .Import, backend.ir.FATTR_SYNTH_INTRINSIC | backend.ir.FATTR_CONVERGENT)
+    let sf = m.add_sig(backend.ir.Sig.simple(.C, [.I1, .I32], []))
+    let f = backend.ir.Func.new("div_bar", sf)
+    let b0 = f.add_block()
+    let b1 = f.add_block()
+    let b2 = f.add_block()
+    let c = f.add_param(b0, .I1)
+    let mask = f.add_param(b0, .I32)
+    let _ = f.br_if(b0, c, b1, [], b2, [])
+    let _ = f.call(b1, bar, [mask], [], 0)
+    let _ = f.ret_void(b1)
+    let _ = f.call(b2, bar, [mask], [], 0)
+    let _ = f.ret_void(b2)
+    assert cs_sync_convergent_calls(m, mut f)
+    let _ = run_cfg_simplify(mut f)
+    assert tm_count_op(f, .Call) == 2
+
+    // licm_is_nvptx_pure_sreg accepts NVVM sregs and rejects barriers and inline asm.
+    let st = m.add_sig(backend.ir.Sig.simple(.C, [], [.I32]))
+    let tid = m.declare_func("__bb_nvvm_tid_x", st, .Import, backend.ir.FATTR_SYNTH_INTRINSIC | backend.ir.FATTR_READNONE | backend.ir.FATTR_NOTRAP)
+    let asm_id = m.declare_inline_asm(st, backend.ir.InlineAsm { template: "mov.u32 $0, %clock;", constraints: "=r" }, backend.ir.FATTR_READNONE | backend.ir.FATTR_NOTRAP)
+    assert licm_is_nvptx_pure_sreg(m, tid.idx())
+    assert !licm_is_nvptx_pure_sreg(m, bar.idx())
+    assert !licm_is_nvptx_pure_sreg(m, asm_id.idx())
+}
+
+test "inline asm PURE_EXCEPT_TRAPS resists fnattr/DCE and READONLY without NOSYNC blocks CSE" {
+    // Non-speculatable memory(none) asm stays PURE_EXCEPT_TRAPS (not READNONE/NOTRAP/NOSYNC) and is a DCE root.
+    let m1 = backend.ir.Module.new("asm_pet")
+    m1.triple = "nvptx64-nvidia-cuda"
+    let si = m1.add_sig(backend.ir.Sig.simple(.C, [], [.I32]))
+    let spin = m1.declare_inline_asm(
+        si,
+        backend.ir.InlineAsm { template: "L: bra L;", constraints: "=r" },
+        backend.ir.FATTR_NOFREE | backend.ir.FATTR_PURE_EXCEPT_TRAPS,
+    )
+    let wid = m1.declare_func("w", si, .Internal, 0)
+    let fw = backend.ir.Func.new("w", si)
+    let bw = fw.add_block()
+    let rw = fw.call(bw, spin, [], [.I32], 0)
+    let _ = fw.ret1(bw, rw[0])
+    m1.define_func(wid, move fw)
+    backend.ir.verify_module(m1)?
+    let _ = run_fnattr(mut m1, true)
+    let wa = m1.funcs[wid.idx()].attrs
+    assert (wa & (backend.ir.FATTR_READNONE | backend.ir.FATTR_NOTRAP | backend.ir.FATTR_NOSYNC)) == 0
+
+    let sv = m1.add_sig(backend.ir.Sig.simple(.C, [], []))
+    let fd = backend.ir.Func.new("drop_try", sv)
+    let bd = fd.add_block()
+    let _ = fd.call(bd, spin, [], [.I32], 0)
+    let _ = fd.ret_void(bd)
+    let _ = run_dce(m1, mut fd)
+    assert tm_count_op(fd, .Call) == 1
+
+    // memory(read) asm without NOSYNC may synchronize and blocks CSE of loads across it.
+    let m2 = backend.ir.Module.new("asm_acq")
+    m2.triple = "nvptx64-nvidia-cuda"
+    let sa = m2.add_sig(backend.ir.Sig.simple(.C, [.Ptr], [.I32]))
+    let acq = m2.declare_inline_asm(
+        sa,
+        backend.ir.InlineAsm { template: "ld.acquire.gpu.global.u32 $0, [$1];", constraints: "=r,l" },
+        backend.ir.FATTR_NOFREE | backend.ir.FATTR_READONLY,
+    )
+    let sf = m2.add_sig(backend.ir.Sig.simple(.C, [.Ptr, .Ptr], [.I32]))
+    let fc = backend.ir.Func.new("read_twice", sf)
+    let bc = fc.add_block()
+    let data = fc.add_param(bc, .Ptr)
+    let flag = fc.add_param(bc, .Ptr)
+    let v0 = fc.load(bc, .I32, data, 0, backend.ir.MEM_DROPPABLE, 2)
+    let fl = fc.call(bc, acq, [flag], [.I32], 0)
+    let v1 = fc.load(bc, .I32, data, 0, backend.ir.MEM_DROPPABLE, 2)
+    let s0 = fc.bin(bc, .IAdd, .I32, v0, v1)
+    let s1 = fc.bin(bc, .IAdd, .I32, s0, fl[0])
+    let _ = fc.ret1(bc, s1)
+    let _ = run_cse(m2, mut fc)
+    assert tm_count_op(fc, .Load) == 2
+}

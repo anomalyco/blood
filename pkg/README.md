@@ -54,6 +54,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `http.h3` (early): HTTP/3 over `quic`
 - `http.server`: live HTTP/1.1 server, poll and `io_uring` reactors, listeners and worker lanes
 - `http.tls`: HTTPS for `http.client` (needs `tls.Tls`)
+- `ipc` (early): local IPC framing, auth tokens, discovery and MCP verb bridge
 - `jsonrpc` (early): JSON-RPC 2.0 messages, clients and servers
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `jwt.http` (early): cached HTTP JWKS fetcher and key rotation over `http.Client`
