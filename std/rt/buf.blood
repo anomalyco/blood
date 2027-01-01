@@ -3600,6 +3600,13 @@ priv const PROF_FP_MIN_ADDR: u64 = 4096u64;
 priv const PROF_FP_MAX_SPAN: u64 = 16_777_216u64;
 priv const PROF_FP_MAX_WALK: u64 = 64u64;
 priv const PROF_FP_SKIP: u64 = 1u64;
+/// Hard raw-frame cap for [[rt_walk_fp]] and [[capture_backtrace_from]].
+priv const RT_FP_MAX_WALK: u64 = 1024
+/// Stack-buffer chunk size (frames) for Windows `RtlCaptureStackBackTrace`.
+priv const WIN_BT_CHUNK: u64 = 64
+/// Frames skipped on Windows before `std.debug.capture_backtrace`'s caller:
+/// `capture_backtrace_from` (0) and `std.debug.capture_backtrace` (1).
+priv const WIN_BT_SELF_FRAMES: u64 = 2
 /// Q16 fixed-point `ln(2)` and exact endpoint table `ln(2) - ln(1 + i / 16)` for `i = 0..=16`.
 /// Linearly interpolated to Q24 in [[prof_geom_next]] down to `0` (clamped to 1 byte) so periodic
 /// mixed-size workloads have no minimum-interval blind spot, with zero floats and zero `libm`.
@@ -3689,7 +3696,6 @@ priv struct ProfRetainConfig {
 priv shareable extern service RtProfBacktrace {
     @target(os: "linux", os: "macos") @indirect fn call_backtrace(fp: u64, mut out: ProfBtBuf, size: i32) -> i32;
     @target(os: "linux", os: "macos") @indirect fn call_backtrace_warm(fp: u64, mut out: ProfBtWarm, size: i32) -> i32;
-    @target(os: "linux", os: "macos") @indirect fn call_dladdr(fp: u64, addr: std.ffi.CFn<u64>, mut out: ProfDlInfo) -> i32;
 }
 
 priv shareable extern service RtProfStack {
@@ -3702,6 +3708,22 @@ priv shareable extern service RtProfStack {
         fp: u64, mut attr: ProfPthreadAttr, mut base: u64, mut size: u64,
     ) -> i32;
     @target(os: "linux") @indirect fn call_attr_destroy(fp: u64, mut attr: ProfPthreadAttr) -> i32;
+}
+
+@repr(C)
+priv struct WinBtChunk {
+    priv pcs: [u64; 64],
+}
+
+@target(os: "windows")
+priv shareable extern service WinBacktraceSys {
+    /// Captures up to `frames_to_capture` raw return addresses (`kernel32.dll`).
+    priv fn capture_stack_back_trace(
+        frames_to_skip: u32,
+        frames_to_capture: u32,
+        mut back_trace: WinBtChunk,
+        back_trace_hash: Option<WinPtr>,
+    ) -> u16 = "RtlCaptureStackBackTrace"
 }
 
 /// Parses `BLOOD_PROFILE_ALLOC_SAMPLE_BYTES` into the encoded `ProfRetain` word (`0` = exact on
@@ -4158,19 +4180,10 @@ priv fn rt_prof_init_retain(config: ProfRetainConfig) {
             rt_store_u64(ptr, PROF_RET_DARWIN_RUSAGE_FP, fp);
         }
         if want_sites {
-            if std.os.target() is .MacOs {
-                let sa = rt_dlsym_optional(rtld, "pthread_get_stackaddr_np");
-                let ss = rt_dlsym_optional(rtld, "pthread_get_stacksize_np");
-                rt_store_u64(ptr, PROF_RET_STACK_ADDR_FP, sa);
-                rt_store_u64(ptr, PROF_RET_STACK_SIZE_FP, ss);
-            } else if std.os.target() is .Linux {
-                let ga = rt_dlsym_optional(rtld, "pthread_getattr_np");
-                let gs = rt_dlsym_optional(rtld, "pthread_attr_getstack");
-                let ad = rt_dlsym_optional(rtld, "pthread_attr_destroy");
-                rt_store_u64(ptr, PROF_RET_STACK_ADDR_FP, ga);
-                rt_store_u64(ptr, PROF_RET_STACK_SIZE_FP, gs);
-                rt_store_u64(ptr, PROF_RET_STACK_DESTROY_FP, ad);
-            }
+            let (sa, ss, ad) = rt_resolve_stack_bound_fps()
+            rt_store_u64(ptr, PROF_RET_STACK_ADDR_FP, sa)
+            rt_store_u64(ptr, PROF_RET_STACK_SIZE_FP, ss)
+            rt_store_u64(ptr, PROF_RET_STACK_DESTROY_FP, ad)
             let bt_fp = rt_dlsym_optional(rtld, "backtrace")
             if bt_fp != 0u64 {
                 // Warm up fallback once outside allocation paths so glibc loads libgcc_s eagerly.
@@ -4183,7 +4196,7 @@ priv fn rt_prof_init_retain(config: ProfRetainConfig) {
                 if false { blood_rt_profile_exit() }
                 let sym: std.ffi.CFn<u64> = provide { RtProfExitSym } { RtProfExitSym.entry() };
                 let info = ProfDlInfo { words: [0u64; 4] };
-                let ok: i32 = provide { RtProfBacktrace } { RtProfBacktrace.call_dladdr(dl_fp, sym, mut info) };
+                let ok: i32 = provide { PosixDlSys } { PosixDlSys.call_dladdr(dl_fp, std.ffi.CFn.raw(sym), mut info) };
                 if ok != 0i32 {
                     rt_store_u64(ptr, PROF_RET_IMAGE_BASE, info.words[1]);
                 }
@@ -4404,36 +4417,106 @@ priv fn prof_pc_in_image(adj: u64, base: u64) -> bool {
 
 /// Pure-Blood, lock-free, allocation-free frame-pointer walker matching
 /// `compiler/llvm/llvm_crash_unwind.blood`'s alignment and monotonicity invariants.
-/// Fails closed when `[stack_lo, stack_hi)` is empty/inverted or on null, unaligned (`& 7 != 0`),
-/// out-of-bounds, non-increasing (cyclic), excessive-jump (`>= 16 MiB`), or invalid-PC frames.
-/// Writes up to 6 adjusted (`pc - 1`) in-image PCs into `out` after skipping `skip` raw frames.
+/// Fails closed when `out` is empty, `[stack_lo, stack_hi)` is empty/inverted, or on null,
+/// unaligned (`& 7 != 0`), out-of-bounds, non-increasing (cyclic), excessive-jump (`>= 16 MiB`),
+/// or invalid-PC frames (below `4096`, high-bit set, or inside `[stack_lo, stack_hi)`).
+/// When `image_base` is `.Some(base)`, keeps only PCs passing [[prof_pc_in_image]].
+/// Writes up to `out.len()` adjusted (`pc - 1`) PCs into `out` after skipping `skip` raw frames,
+/// leaving `out[n..]` unchanged.
+@overflow(trap)
+priv fn rt_walk_fp(
+    start_fp: u64, stack_lo: u64, stack_hi: u64, image_base: Option<u64>,
+    skip: u64, max_walk: u64, mut out: [u64],
+) -> u64 {
+    let eff_max = if max_walk > RT_FP_MAX_WALK { RT_FP_MAX_WALK } else { max_walk }
+    if out.len() == 0 || stack_hi == 0 || stack_lo >= stack_hi || skip >= eff_max { return 0 }
+    let cur = start_fp
+    let step: u64 = 0
+    let out_i: u64 = 0
+    while step < eff_max && out_i < out.len() {
+        if cur < PROF_FP_MIN_ADDR || (cur & 7) != 0 { break }
+        if cur > std.u64.MAX - 16 { break }
+        if cur < stack_lo || cur + 16 > stack_hi { break }
+        let next_fp = rt_load_u64(cur, 0)
+        let raw_ret = rt_load_u64(cur, 8)
+        if raw_ret < PROF_FP_MIN_ADDR || (raw_ret >> 63) != 0 { break }
+        if raw_ret >= stack_lo && raw_ret < stack_hi { break }
+        let adj = raw_ret - 1
+        if step >= skip {
+            let keep = match image_base {
+                .Some(base) => prof_pc_in_image(adj, base)
+                .None => true
+            }
+            if keep {
+                out[out_i] = adj
+                out_i = out_i + 1
+            }
+        }
+        if next_fp <= cur || next_fp - cur >= PROF_FP_MAX_SPAN { break }
+        cur = next_fp
+        step = step + 1
+    }
+    out_i
+}
+
+/// Profiler-scoped [[rt_walk_fp]]: caps depth at [[PROF_FP_MAX_WALK]] and keeps up to 6 in-image
+/// adjusted (`pc - 1`) PCs.
 @overflow(trap)
 priv fn prof_walk_fp(
     start_fp: u64, stack_lo: u64, stack_hi: u64, base: u64, skip: u64, max_walk: u64,
     mut out: [u64; 6],
 ) -> u64 {
-    if stack_hi == 0u64 || stack_lo >= stack_hi { return 0u64 }
-    let eff_max: u64 = if max_walk > PROF_FP_MAX_WALK { PROF_FP_MAX_WALK } else { max_walk };
-    let cur: u64 = start_fp;
-    let step: u64 = 0u64;
-    let out_i: u64 = 0u64;
-    while step < eff_max && out_i < 6u64 {
-        if cur < PROF_FP_MIN_ADDR || (cur & 7u64) != 0u64 { break }
-        if cur > std.u64.MAX - 16u64 { break }
-        if cur < stack_lo || cur + 16u64 > stack_hi { break }
-        let next_fp: u64 = rt_load_u64(cur, 0u64);
-        let raw_ret: u64 = rt_load_u64(cur, 8u64);
-        if raw_ret < PROF_FP_MIN_ADDR { break }
-        let adj: u64 = raw_ret - 1u64;
-        if step >= skip && prof_pc_in_image(adj, base) {
-            out[out_i] = adj;
-            out_i = out_i + 1u64;
-        }
-        if next_fp <= cur || next_fp - cur >= PROF_FP_MAX_SPAN { break }
-        cur = next_fp;
-        step = step + 1u64;
+    let eff_max = if max_walk > PROF_FP_MAX_WALK { PROF_FP_MAX_WALK } else { max_walk }
+    rt_walk_fp(start_fp, stack_lo, stack_hi, .Some(base), skip, eff_max, mut out)
+}
+
+/// Resolves optional POSIX `pthread_*` stack-bounds entry points `(addr_fp, size_fp, destroy_fp)`
+/// via `dlsym(RTLD_DEFAULT, ...)`. Returns `(0, 0, 0)` outside Linux and macOS.
+@cold
+priv fn rt_resolve_stack_bound_fps() -> (u64, u64, u64) {
+    if std.os.target() is .MacOs {
+        let sa = rt_dlsym_optional(DARWIN_RTLD_DEFAULT, "pthread_get_stackaddr_np")
+        let ss = rt_dlsym_optional(DARWIN_RTLD_DEFAULT, "pthread_get_stacksize_np")
+        (sa, ss, 0)
+    } else if std.os.target() is .Linux {
+        let ga = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "pthread_getattr_np")
+        let gs = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "pthread_attr_getstack")
+        let ad = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "pthread_attr_destroy")
+        (ga, gs, ad)
+    } else {
+        (0, 0, 0)
     }
-    out_i
+}
+
+/// Queries the calling thread's `[stack_lo, stack_hi)` through pre-resolved `pthread_*` pointers
+/// (`destroy_fp` is unused on macOS). Returns `(0, 0)` when unavailable or off Linux/macOS.
+/// Not async-signal-safe on Linux (`pthread_getattr_np`).
+@cold
+@overflow(trap)
+priv fn rt_query_stack_bounds(addr_fp: u64, size_fp: u64, destroy_fp: u64) -> (u64, u64) {
+    if std.os.target() is .MacOs {
+        if addr_fp == 0 || size_fp == 0 { return (0, 0) }
+        let thr = provide { ThreadSys } { ThreadSys.self_id() }
+        let top = provide { RtProfStack } { RtProfStack.call_get_stackaddr_np(addr_fp, thr) }
+        let sz = provide { RtProfStack } { RtProfStack.call_get_stacksize_np(size_fp, thr) }
+        if top != 0 && sz != 0 && top >= sz { return (top - sz, top) }
+    } else if std.os.target() is .Linux {
+        if addr_fp == 0 || size_fp == 0 || destroy_fp == 0 { return (0, 0) }
+        let thr = provide { ThreadSys } { ThreadSys.self_id() }
+        let attr = ProfPthreadAttr { words: [0u64; 8] }
+        let ok = provide { RtProfStack } { RtProfStack.call_getattr_np(addr_fp, thr, mut attr) }
+        if ok != 0i32 { return (0, 0) }
+        let sbase: u64 = 0
+        let ssz: u64 = 0
+        let rc = provide { RtProfStack } {
+            RtProfStack.call_attr_getstack(size_fp, mut attr, mut sbase, mut ssz)
+        }
+        let _ = provide { RtProfStack } { RtProfStack.call_attr_destroy(destroy_fp, mut attr) }
+        if rc == 0i32 && sbase != 0 && ssz != 0 && sbase <= std.u64.MAX - ssz {
+            return (sbase, sbase + ssz)
+        }
+    }
+    (0, 0)
 }
 
 /// Resolves and caches the calling thread's `[stack_lo, stack_hi)` inside `tbl`'s 32-byte trailer.
@@ -4447,48 +4530,10 @@ priv fn prof_thread_stack_bounds(tbl: u64, rptr: u64) -> (u64, u64) {
     let cached_hi: u64 = rt_load_u64(tbl, PROF_TLS_TBL_STACK_HI);
     if cached_hi != 0u64 { return (cached_lo, cached_hi) }
     if cached_lo != 0u64 { return (0u64, 0u64) }
-    let lo: u64 = 0u64;
-    let hi: u64 = 0u64;
-    if std.os.target() is .MacOs {
-        let addr_fp: u64 = rt_load_u64(rptr, PROF_RET_STACK_ADDR_FP);
-        let size_fp: u64 = rt_load_u64(rptr, PROF_RET_STACK_SIZE_FP);
-        if addr_fp != 0u64 && size_fp != 0u64 {
-            let thr: u64 = provide { ThreadSys } { ThreadSys.self_id() };
-            let top: u64 = provide { RtProfStack } {
-                RtProfStack.call_get_stackaddr_np(addr_fp, thr)
-            };
-            let sz: u64 = provide { RtProfStack } {
-                RtProfStack.call_get_stacksize_np(size_fp, thr)
-            };
-            if top != 0u64 && sz != 0u64 && top >= sz {
-                lo = top - sz;
-                hi = top;
-            }
-        }
-    } else if std.os.target() is .Linux {
-        let get_fp: u64 = rt_load_u64(rptr, PROF_RET_STACK_ADDR_FP);
-        let stk_fp: u64 = rt_load_u64(rptr, PROF_RET_STACK_SIZE_FP);
-        let dst_fp: u64 = rt_load_u64(rptr, PROF_RET_STACK_DESTROY_FP);
-        if get_fp != 0u64 && stk_fp != 0u64 && dst_fp != 0u64 {
-            let thr: u64 = provide { ThreadSys } { ThreadSys.self_id() };
-            let attr = ProfPthreadAttr { words: [0u64; 8] };
-            let ok: i32 = provide { RtProfStack } {
-                RtProfStack.call_getattr_np(get_fp, thr, mut attr)
-            };
-            if ok == 0i32 {
-                let sbase: u64 = 0u64;
-                let ssz: u64 = 0u64;
-                let rc: i32 = provide { RtProfStack } {
-                    RtProfStack.call_attr_getstack(stk_fp, mut attr, mut sbase, mut ssz)
-                };
-                let _ = provide { RtProfStack } { RtProfStack.call_attr_destroy(dst_fp, mut attr) };
-                if rc == 0i32 && sbase != 0u64 && ssz != 0u64 && sbase <= std.u64.MAX - ssz {
-                    lo = sbase;
-                    hi = sbase + ssz;
-                }
-            }
-        }
-    }
+    let addr_fp = rt_load_u64(rptr, PROF_RET_STACK_ADDR_FP)
+    let size_fp = rt_load_u64(rptr, PROF_RET_STACK_SIZE_FP)
+    let destroy_fp = rt_load_u64(rptr, PROF_RET_STACK_DESTROY_FP)
+    let (lo, hi) = rt_query_stack_bounds(addr_fp, size_fp, destroy_fp)
     if hi != 0u64 {
         rt_store_u64(tbl, PROF_TLS_TBL_STACK_LO, lo);
         rt_store_u64(tbl, PROF_TLS_TBL_STACK_HI, hi);
@@ -4497,6 +4542,71 @@ priv fn prof_thread_stack_bounds(tbl: u64, rptr: u64) -> (u64, u64) {
         rt_store_u64(tbl, PROF_TLS_TBL_STACK_LO, 1u64);
         (0u64, 0u64)
     }
+}
+
+/// Resolves and caches the calling thread's `[stack_lo, stack_hi)` in [[RtTls]] words 58..59
+/// without touching profiler state. Stores `(1, 0)` when unavailable.
+@cold
+@overflow(trap)
+priv fn rt_thread_stack_bounds() -> (u64, u64) {
+    let cached_lo = tls_get(TLS_STACK_LO)
+    let cached_hi = tls_get(TLS_STACK_HI)
+    if cached_hi != 0 { return (cached_lo, cached_hi) }
+    if cached_lo != 0 { return (0, 0) }
+    let (addr_fp, size_fp, destroy_fp) = rt_resolve_stack_bound_fps()
+    let (lo, hi) = rt_query_stack_bounds(addr_fp, size_fp, destroy_fp)
+    if hi != 0 {
+        tls_set(TLS_STACK_LO, lo)
+        let _ = std.u64.black_box(lo)
+        tls_set(TLS_STACK_HI, hi)
+        (lo, hi)
+    } else {
+        tls_set(TLS_STACK_LO, 1)
+        (0, 0)
+    }
+}
+
+/// Runtime entry behind [[std.debug.capture_backtrace]]. `start_fp` must be the live frame pointer
+/// of its direct `@inline(never)` caller (`std.debug.capture_backtrace`), kept alive across this
+/// call. Marked `@inline(never)` so Windows `RtlCaptureStackBackTrace` sees a fixed two-frame
+/// prefix ([[WIN_BT_SELF_FRAMES]]) in both `--dev` and `--release`.
+@inline(never)
+@overflow(trap)
+pub fn capture_backtrace_from(start_fp: u64, skip: u64, mut out: [u64]) -> u64 {
+    if out.len() == 0 || skip >= RT_FP_MAX_WALK || std.perf.steps() != 0 { return 0 }
+    if std.os.target() is .Windows {
+        let rem = RT_FP_MAX_WALK - skip
+        let want = if out.len() < rem { out.len() } else { rem }
+        let out_i: u64 = 0
+        while out_i < want {
+            let left = want - out_i
+            let take = if left < WIN_BT_CHUNK { left } else { WIN_BT_CHUNK }
+            let chunk = WinBtChunk { pcs: [0; 64] }
+            let win_skip = (skip + WIN_BT_SELF_FRAMES + out_i).to_u32()
+            let got_u16 = provide { WinBacktraceSys } {
+                WinBacktraceSys.capture_stack_back_trace(
+                    win_skip, take.to_u32(), mut chunk, Option.None,
+                )
+            }
+            let got = if got_u16.to_u64() > take { take } else { got_u16.to_u64() }
+            for i in 0..got {
+                let raw = chunk.pcs[i]
+                if raw < PROF_FP_MIN_ADDR || (raw >> 63) != 0 { return out_i }
+                out[out_i] = raw - 1
+                out_i = out_i + 1
+            }
+            if got < take { break }
+        }
+        return out_i
+    }
+    if !(std.os.target() is .Linux | .MacOs) || start_fp == 0 { return 0 }
+    let probe = ProfStackProbe { word: 0 }
+    let sp_floor = prof_stack_probe_addr(probe)
+    let (slo, shi) = rt_thread_stack_bounds()
+    if shi == 0 || sp_floor < slo || sp_floor >= shi { return 0 }
+    let n = rt_walk_fp(start_fp, slo, shi, .None, skip, RT_FP_MAX_WALK, mut out)
+    let _ = std.u64.black_box(sp_floor)
+    n
 }
 
 /// Captures up to 6 in-image caller PCs using the lock-free pure-Blood FP walker once stack bounds
