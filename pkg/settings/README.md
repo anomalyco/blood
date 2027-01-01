@@ -38,5 +38,5 @@ keys, immutable TOML 1.1 snapshots, comment-preserving TOML edits, and the
 `Entry`, `ConfigEntry`, `Schema`, and `Snapshot` implement `std.Show` manually
 so secret defaults and stored values are never printed raw (secret defaults
 render as `"<REDACTED>"`, and `Snapshot` prints only revision, override count,
-and status). `Change.Set` is schema-less and prints its raw `Value` in
-`std.Show`; avoid logging `Change` values that may carry secrets.
+and status). `Key<T>` and `Change.Set` are schema-less and print their raw `default` or
+`Value` in `std.Show`; avoid logging them when they may carry secrets.
