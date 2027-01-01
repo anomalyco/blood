@@ -986,18 +986,33 @@ static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, in
         }
     }
 }
-// As sharp as the sharpest output the window is on; on none, it keeps the scale it has.
-static void follow_output_scale(LinuxShell *s) {
-    if (s->wl_comp_ver < 3u) return;
-    int32_t sc = 0;
-    for (uint32_t i = 0; i < s->out_n; i++) if (s->out_shows[i] && s->out_scale[i] > sc) sc = s->out_scale[i];
-    if (sc > 4) sc = 4;
-    if (sc < 1 || (float)sc == s->scale) return;
-    s->scale = (float)sc;
+// Precedence: wp_fractional_scale_v1.preferred_scale (with wp_viewport), then
+// wl_surface.preferred_buffer_scale (v6), then the sharpest entered wl_output.scale.
+// On no output and with no preferred scale, the window keeps the scale it has.
+static void apply_wayland_scale(LinuxShell *s, bool force) {
+    float next = 0.0f;
+    if (s->wl_viewport && s->wl_frac_scale_120 > 0u) {
+        next = (float)s->wl_frac_scale_120 / 120.0f;
+    } else if (s->wl_comp_ver >= 3u && s->wl_pref_buf_scale >= 1) {
+        next = (float)s->wl_pref_buf_scale;
+    } else if (s->wl_comp_ver >= 3u) {
+        int32_t sc = 0;
+        for (uint32_t i = 0; i < s->out_n; i++) {
+            if (s->out_shows[i] && s->out_scale[i] > sc) sc = s->out_scale[i];
+        }
+        if (sc > 4) sc = 4;
+        if (sc < 1) return;
+        next = (float)sc;
+    } else {
+        return;
+    }
+    if (!force && next == s->scale) return;
+    s->scale = next;
     if (!s->gpu) return;
     resize_gpu_for_shell(s);
-    ui_linux_request_repaint(s);
+    if (!s->wl_exact_oversize) ui_linux_request_repaint(s);
 }
+static void follow_output_scale(LinuxShell *s) { apply_wayland_scale(s, false); }
 static void out_done(void *d, struct wl_output *o) { (void)o; follow_output_scale(d); }
 static void out_scale(void *d, struct wl_output *o, int32_t factor) {
     LinuxShell *s = d;
@@ -1038,7 +1053,70 @@ static void wl_surf_leave(void *d, struct wl_surface *surf, struct wl_output *o)
         if (s->wl_out[i] == o) { output_left(s, i); break; }
     }
 }
-static const struct wl_surface_listener wl_surf_l = { .enter = wl_surf_enter, .leave = wl_surf_leave };
+#ifdef WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
+static void wl_surf_preferred_buffer_scale(void *d, struct wl_surface *surf, int32_t factor) {
+    (void)surf;
+    LinuxShell *s = d;
+    if (factor < 1) return;
+    int32_t clamped = factor > 4 ? 4 : factor;
+    if (clamped == s->wl_pref_buf_scale) return;
+    s->wl_pref_buf_scale = clamped;
+    apply_wayland_scale(s, false);
+}
+static void wl_surf_preferred_buffer_transform(void *d, struct wl_surface *surf, uint32_t transform) {
+    (void)d; (void)surf; (void)transform;
+}
+#endif
+static const struct wl_surface_listener wl_surf_l = {
+    .enter = wl_surf_enter,
+    .leave = wl_surf_leave,
+#ifdef WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
+    .preferred_buffer_scale = wl_surf_preferred_buffer_scale,
+    .preferred_buffer_transform = wl_surf_preferred_buffer_transform,
+#endif
+};
+
+// fractional-scale-v1 sends scale in 1/120ths; ignore 0 and clamp to [120, 480] ([1.0, 4.0])
+// to match integer output-scale and X11 DPI bounds.
+static void frac_preferred_scale(void *d, struct wp_fractional_scale_v1 *fs, uint32_t scale) {
+    (void)fs;
+    LinuxShell *s = d;
+    if (scale == 0u || !s->wl_viewport) return;
+    uint32_t clamped = scale < 120u ? 120u : (scale > 480u ? 480u : scale);
+    if (clamped == s->wl_frac_scale_120) return;
+    s->wl_frac_scale_120 = clamped;
+    apply_wayland_scale(s, true);
+}
+static const struct wp_fractional_scale_v1_listener frac_l = {
+    .preferred_scale = frac_preferred_scale,
+};
+
+static void reset_wayland_viewport(LinuxShell *s) {
+    if (s->wl_viewport && (s->wl_vp_w != 0 || s->wl_vp_h != 0)) {
+        wp_viewport_set_destination(s->wl_viewport, -1, -1);
+    }
+    s->wl_vp_w = 0;
+    s->wl_vp_h = 0;
+}
+
+// Both globals are required: without wp_viewporter a client cannot safely present fractional buffers.
+static void attach_wayland_fractional_scale(LinuxShell *s) {
+    if (!s->wl_surf || !s->wl_viewporter || !s->wl_frac_mgr) return;
+    if (s->wl_viewport || s->wl_frac_scale) return;
+    struct wp_viewport *vp = wp_viewporter_get_viewport(s->wl_viewporter, s->wl_surf);
+    if (!vp) return;
+    struct wp_fractional_scale_v1 *fs =
+        wp_fractional_scale_manager_v1_get_fractional_scale(s->wl_frac_mgr, s->wl_surf);
+    if (!fs || wp_fractional_scale_v1_add_listener(fs, &frac_l, s) < 0) {
+        if (fs) wp_fractional_scale_v1_destroy(fs);
+        wp_viewport_destroy(vp);
+        return;
+    }
+    s->wl_viewport = vp;
+    s->wl_frac_scale = fs;
+    s->wl_vp_w = 0;
+    s->wl_vp_h = 0;
+}
 
 static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t ser) { (void)d; xdg_wm_base_pong(b, ser); }
 static const struct xdg_wm_base_listener wm_l = { .ping = wm_ping };
@@ -1164,6 +1242,42 @@ UI_LINUX_INTERNAL bool sync_wayland_ui_scale(LinuxShell *s) {
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
+// UI-thread only; caller must not hold s->mu because shell_die acquires it on flush failure.
+static uint64_t wayland_apply_ime_cursor(LinuxShell *s) {
+    if (!s || !s->ti) return 0u;
+    if (!s->ti_entered) return 1u;
+    UiImeCursor next = s->ti_cursor;
+    if (next.active != 0u) {
+        float ui_sc = ui_scale_of(s);
+        if (!s->ti_enabled) {
+            zwp_text_input_v3_enable(s->ti);
+            s->ti_enabled = true;
+        }
+        float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+        float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
+        float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
+        float ch_in = (isfinite(next.h) && next.h > 0.0f) ? next.h : 16.0f;
+        float cw = fminf(fmaxf(cw_in * ui_sc, 1.0f), 1000000.0f);
+        float ch = fminf(fmaxf(ch_in * ui_sc, 1.0f), 1000000.0f);
+        zwp_text_input_v3_set_cursor_rectangle(
+            s->ti,
+            (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
+        );
+    } else {
+        if (!s->ti_enabled) return 1u;
+        zwp_text_input_v3_disable(s->ti);
+        s->ti_enabled = false;
+    }
+    zwp_text_input_v3_commit(s->ti);
+    if (s->wl_dpy && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
+        shell_die(s);
+        return 0u;
+    }
+    return 1u;
+}
+#endif
+
+#if UI_LINUX_HAS_TEXT_INPUT
 static bool ti_copy_str(UiImeBuf *dst, const char *src) {
     if (!src) {
         ui_ime_buf_clear(dst);
@@ -1173,11 +1287,19 @@ static bool ti_copy_str(UiImeBuf *dst, const char *src) {
 }
 
 static void ti_enter(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)d; (void)ti; (void)surf;
+    (void)ti;
+    LinuxShell *s = d;
+    if (!s || (s->wl_surf && surf != s->wl_surf)) return;
+    s->ti_entered = true;
+    s->ti_enabled = false;
+    if (s->ti_cursor.active != 0u) (void)wayland_apply_ime_cursor(s);
 }
 static void ti_leave(void *d, struct zwp_text_input_v3 *ti, struct wl_surface *surf) {
-    (void)ti; (void)surf;
+    (void)ti;
     LinuxShell *s = d;
+    if (!s || (s->wl_surf && surf != s->wl_surf)) return;
+    s->ti_entered = false;
+    s->ti_enabled = false;
     pthread_mutex_lock(&s->mu);
     ui_linux_ti_clear_pending_locked(s);
     bool had = s->ime_preedit.len > 0u;
@@ -1199,10 +1321,12 @@ static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text,
         s->ti_preedit_pend_begin = 0;
         s->ti_preedit_pend_end = 0;
         s->ti_pending_preedit = false;
+        s->ti_preedit_failed = true;
     } else {
         s->ti_preedit_pend_begin = cb < 0 ? 0 : cb;
         s->ti_preedit_pend_end = ce < 0 ? s->ti_preedit_pend_begin : ce;
         s->ti_pending_preedit = true;
+        s->ti_preedit_failed = false;
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -1233,6 +1357,7 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
     uint64_t ts = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool commit_ok = !s->ti_commit_failed;
+    bool committed = false;
     if (commit_ok && s->ti_pending_commit && s->ti_commit_pend.len > 0u) {
         if (ui_linux_ime_queue_commit_locked(
                 s,
@@ -1240,12 +1365,7 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
                 s->ti_commit_pend.len,
                 s->ime_preedit.len > 0u,
                 ts)) {
-            if (!s->ti_pending_preedit && s->ime_preedit.len > 0u) {
-                ui_ime_buf_clear(&s->ime_preedit);
-                (void)ui_linux_push_locked(s, (HostEvent){
-                    .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
-                });
-            }
+            committed = true;
         } else {
             commit_ok = false;
         }
@@ -1265,6 +1385,11 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
         if (cb > ce) { int32_t tmp = cb; cb = ce; ce = tmp; }
         (void)ui_linux_push_locked(s, (HostEvent){
             .kind = UI_EV_PREEDIT, .mods = plen, .a = cb, .b = ce, .t_ns = ts,
+        });
+    } else if (commit_ok && (committed || !s->ti_preedit_failed) && s->ime_preedit.len > 0u) {
+        ui_ime_buf_clear(&s->ime_preedit);
+        (void)ui_linux_push_locked(s, (HostEvent){
+            .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
         });
     }
     ui_linux_ti_clear_pending_locked(s);
@@ -1332,6 +1457,7 @@ static void layer_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
         set_focus(s, false);
     }
     if (s->wl_surf) {
+        reset_wayland_viewport(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
     }
@@ -1408,7 +1534,13 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
     if (s->is_panel && !s->wl_surf && !state->manager && strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
         state->manager = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, ver < 4u ? ver : 4u);
     } else if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
-        uint32_t bind_ver = ver < 4u ? ver : 4u;
+#ifdef WL_SURFACE_PREFERRED_BUFFER_SCALE_SINCE_VERSION
+        uint32_t max_ver =
+            (wl_compositor_interface.version >= 6 && wl_surface_interface.version >= 6) ? 6u : 4u;
+#else
+        uint32_t max_ver = 4u;
+#endif
+        uint32_t bind_ver = ver < max_ver ? ver : max_ver;
         s->wl_comp = wl_registry_bind(reg, name, &wl_compositor_interface, bind_ver);
         if (s->wl_comp) s->wl_comp_ver = bind_ver;
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0 && !s->xdg_base) {
@@ -1418,9 +1550,15 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
     } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
         s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
+    } else if (strcmp(iface, wp_viewporter_interface.name) == 0 && !s->wl_viewporter && ver >= 1u) {
+        s->wl_viewporter = wl_registry_bind(reg, name, &wp_viewporter_interface, 1u);
+        attach_wayland_fractional_scale(s);
+    } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 && !s->wl_frac_mgr && ver >= 1u) {
+        s->wl_frac_mgr = wl_registry_bind(reg, name, &wp_fractional_scale_manager_v1_interface, 1u);
+        attach_wayland_fractional_scale(s);
 #if UI_LINUX_HAS_TEXT_INPUT
-    } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
-        s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
+    } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr && ver >= 1u) {
+        s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1u);
 #endif
     } else if (strcmp(iface, wl_data_device_manager_interface.name) == 0) {
         WlClipState *cs = wl_clip_find(s);
@@ -1541,6 +1679,9 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->ti) { zwp_text_input_v3_destroy(s->ti); s->ti = NULL; }
     if (s->ti_mgr) { zwp_text_input_manager_v3_destroy(s->ti_mgr); s->ti_mgr = NULL; }
+    s->ti_entered = false;
+    s->ti_enabled = false;
+    s->ti_cursor = (UiImeCursor){ 0 };
 #endif
     WaylandRegistry *reg = wayland_registry(s);
     destroy_layer(reg);
@@ -1552,6 +1693,10 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     }
     destroy_toplevel(s);
     wayland_drop_frame(s);
+    if (s->wl_frac_scale) { wp_fractional_scale_v1_destroy(s->wl_frac_scale); s->wl_frac_scale = NULL; }
+    if (s->wl_viewport) { wp_viewport_destroy(s->wl_viewport); s->wl_viewport = NULL; }
+    s->wl_vp_w = 0;
+    s->wl_vp_h = 0;
     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
     release_wl_keyboard(s);
     release_wl_pointer(s);
@@ -1568,11 +1713,16 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     s->out_n = 0;
     s->active_out = 0;
     s->has_active_out = false;
+    if (s->wl_frac_mgr) { wp_fractional_scale_manager_v1_destroy(s->wl_frac_mgr); s->wl_frac_mgr = NULL; }
+    if (s->wl_viewporter) { wp_viewporter_destroy(s->wl_viewporter); s->wl_viewporter = NULL; }
     if (s->deco_mgr) { zxdg_decoration_manager_v1_destroy(s->deco_mgr); s->deco_mgr = NULL; }
     if (s->xdg_base) { xdg_wm_base_destroy(s->xdg_base); s->xdg_base = NULL; }
     if (s->wl_comp) { wl_compositor_destroy(s->wl_comp); s->wl_comp = NULL; }
     s->wl_comp_ver = 0u;
     s->wl_buffer_scale = 0;
+    s->wl_pref_buf_scale = 0;
+    s->wl_frac_scale_120 = 0u;
+    s->wl_render_scale = 0.0f;
     s->wl_scale_pending = false;
     s->wl_exact_oversize = false;
     if (s->wl_reg) { wl_registry_destroy(s->wl_reg); s->wl_reg = NULL; }
@@ -1609,6 +1759,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     s->wl_surf = wl_compositor_create_surface(s->wl_comp);
     if (!s->wl_surf) goto fail;
     wl_surface_add_listener(s->wl_surf, &wl_surf_l, s);
+    attach_wayland_fractional_scale(s);
     if (s->wl_comp_ver >= 3u) {
         wl_surface_set_buffer_scale(s->wl_surf, sc);
         s->wl_buffer_scale = sc;
@@ -1655,6 +1806,11 @@ fail:
     pthread_mutex_lock(&s->mu);
     s->head = 0u;
     s->tail = 0u;
+#if UI_LINUX_HAS_TEXT_INPUT
+    ui_linux_ti_clear_pending_locked(s);
+    ui_ime_buf_clear(&s->ime_preedit);
+    ui_ime_commit_queue_free(&s->ime_commits);
+#endif
     pthread_mutex_unlock(&s->mu);
     return false;
 }
@@ -1779,6 +1935,7 @@ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
         // would be a fatal error, so drop the object it is addressed to. Showing makes a new one.
         destroy_layer(reg);
         destroy_toplevel(s);
+        reset_wayland_viewport(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }
@@ -1871,41 +2028,33 @@ UI_LINUX_INTERNAL uint64_t fill_wayland_display(const LinuxShell *s, UiDisplayMe
         w_px = h_px;
         h_px = tmp;
     }
-    float sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
-    float w_pt = (float)w_px / sc;
-    float h_pt = (float)h_px / sc;
+    float geom_sc = s->out_scale[idx] > 0 ? (float)s->out_scale[idx] : 1.0f;
+    float back_sc = geom_sc;
+    if (s->wl_viewport && s->wl_frac_scale_120 > 0u) {
+        geom_sc = (float)s->wl_frac_scale_120 / 120.0f;
+        back_sc = s->wl_render_scale > 0.0f ? s->wl_render_scale : geom_sc;
+    } else if (s->wl_comp_ver >= 3u && s->wl_pref_buf_scale >= 1) {
+        back_sc = (s->gpu && s->wl_buffer_scale >= 1)
+            ? (float)s->wl_buffer_scale
+            : (float)s->wl_pref_buf_scale;
+    }
+    float w_pt = (float)w_px / geom_sc;
+    float h_pt = (float)h_px / geom_sc;
     memset(out, 0, sizeof(*out));
     blood_f32x4 fr = { (float)s->out_x[idx], (float)s->out_y[idx], w_pt, h_pt };
     out->frame = fr;
     out->visible = fr;
     out->safe_insets = (blood_f32x4){ 0.0f, 0.0f, 0.0f, 0.0f };
-    out->scale = sc;
+    out->scale = back_sc;
     out->flags = UI_DISPLAY_TOP_LEFT_ORIGIN | (idx == 0u ? UI_DISPLAY_IS_PRIMARY : 0u);
     return 1u;
 }
 
 #if UI_LINUX_HAS_TEXT_INPUT
 UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor next) {
-    if (!s->ti) return 0u;
-    if (next.active != 0u) {
-        float ui_sc = ui_scale_of(s);
-        zwp_text_input_v3_enable(s->ti);
-        float cx = isfinite(next.x) ? fminf(fmaxf(next.x * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
-        float cy = isfinite(next.y) ? fminf(fmaxf(next.y * ui_sc, -1000000.0f), 1000000.0f) : 0.0f;
-        float cw_in = (isfinite(next.w) && next.w > 0.0f) ? next.w : 1.0f;
-        float ch_in = (isfinite(next.h) && next.h > 0.0f) ? next.h : 16.0f;
-        float cw = fminf(fmaxf(cw_in * ui_sc, 1.0f), 1000000.0f);
-        float ch = fminf(fmaxf(ch_in * ui_sc, 1.0f), 1000000.0f);
-        zwp_text_input_v3_set_cursor_rectangle(
-            s->ti,
-            (int32_t)lroundf(cx), (int32_t)lroundf(cy), (int32_t)lroundf(cw), (int32_t)lroundf(ch)
-        );
-    } else {
-        zwp_text_input_v3_disable(s->ti);
-    }
-    zwp_text_input_v3_commit(s->ti);
-    if (s->wl_dpy) wl_display_flush(s->wl_dpy);
-    return 1u;
+    if (!s || !s->ti) return 0u;
+    s->ti_cursor = next;
+    return wayland_apply_ime_cursor(s);
 }
 #endif
 

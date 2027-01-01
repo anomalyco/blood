@@ -105,6 +105,34 @@ priv fn ur_meta_request_tx_cancel(mut meta: UringSlotMeta, slot_gen: u64, idx: u
     Option.None
 }
 
+/// Compacts a partially sent `tx_buf` before retrying and returns `(send_off, send_len)`.
+@inline
+priv fn ur_prepare_send_retry(mut tx_buf: std.bytes.Bytes, new_off: u64) -> (u64, u64) {
+    let send_off: u64 = new_off
+    rc_compact_buf(mut tx_buf, mut send_off, .Some(RC_OUTPUT_CAP))
+    (send_off, tx_buf.len())
+}
+
+/// Pure transition: prepends an unsent retry tail `buf[send_off..]` ahead of queued `output`
+/// after an SQ-full send push, recycling the previous `output` buffer.
+@inline
+priv fn ur_requeue_send_full(
+    move buf: std.bytes.Bytes,
+    send_off: u64,
+    mut output: std.bytes.Bytes,
+    mut out_at: u64,
+    mut free_tx: Vec<std.bytes.Bytes>,
+) {
+    let rem_buf: std.bytes.Bytes = move buf
+    if out_at < output.len() {
+        rem_buf.push_bytes(output.view_range(out_at, output.len()))
+    }
+    let old_so = http.uring.take_bytes(mut output)
+    ur_put_tx(mut free_tx, move old_so)
+    output = move rem_buf
+    out_at = send_off
+}
+
 @inline
 priv fn ur_swap_bytes(mut a: std.bytes.Bytes, mut b: std.bytes.Bytes) {
     let tmp = move a
@@ -150,10 +178,11 @@ priv fn ur_insert_slot<H: FastUnaryHandler>(
     mut free_slots: Vec<u64>,
     move ns: UnarySlot<H>,
     move nm: UringSlotMeta,
-) -> u64 {
+) -> u64 needs { std.sys.Net } {
     let (slot_idx, reused) = ur_pop_free_slot(mut free_slots, slots.len())
     if reused {
-        slots[slot_idx] = move ns
+        let old = rc_replace<UnarySlot<H>>(mut slots[slot_idx], move ns)
+        unary_slot_drop<H>(move old)
         metas[slot_idx] = move nm
     } else {
         slots.push(move ns)
@@ -169,19 +198,17 @@ priv fn ur_insert_slot<H: FastUnaryHandler>(
 /// checks `stop`, [[std.os.linux]], [[std.sys.Net.native_fd]], and [[std.sys.Uring.open]].
 priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
     worker_id: u64,
-    listener: i32,
+    listener: std.os.BorrowedFd,
     stop: std.sync.WaitFlag,
     stop_wake: Vec<std.sys.UringWake>,
     make_handler: |u64| -> H from {},
 ) -> UringRunOutcome needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     if rc_stopping(stop) { return UringRunOutcome.Stopped }
-    if !std.os.linux() || listener < 0 { return UringRunOutcome.Unavailable }
-    let lf: std.os.Fd = std.os.from_raw(listener)
-    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(lf) {
+    if !std.os.linux() { return UringRunOutcome.Unavailable }
+    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd_borrowed(listener) {
         .Some { value: lnat } => std.sys.Uring.open(lnat),
         .None => Option.None,
     }
-    let _ = std.os.into_raw(move lf)
     let ring: std.sys.Uring = match move opened {
         .Some(r) => r,
         .None => return UringRunOutcome.Unavailable,
@@ -235,9 +262,12 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                 let ctag = http.uring.tag(target)
                 let cidx = http.uring.slot(target)
                 let live = if ctag == http.uring.TAG_RECV || ctag == http.uring.TAG_POLL {
-                    cidx < slots.len() && ur_rx_cancel_live(metas[cidx], slots[cidx].fd >= 0, target)
+                    cidx < slots.len()
+                        && ur_rx_cancel_live(metas[cidx], slots[cidx].fd is .Some(_), target)
                 } else if ctag == http.uring.TAG_SEND {
-                    cidx < slots.len() && ur_tx_cancel_live(metas[cidx], slots[cidx].fd >= 0, slots[cidx].gen, target)
+                    cidx < slots.len() && ur_tx_cancel_live(
+                        metas[cidx], slots[cidx].fd is .Some(_), slots[cidx].gen, target,
+                    )
                 } else if ctag == http.uring.TAG_TIMEOUT {
                     timeout_armed && target == http.uring.user_data(http.uring.TAG_TIMEOUT, timeout_gen, 0)
                 } else {
@@ -270,7 +300,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
             next_dirty.clear()
             for di in 0..pending_dirty.len() {
                 let si: u64 = pending_dirty[di]
-                if si < slots.len() && slots[si].fd >= 0 {
+                if si < slots.len() && slots[si].fd is .Some(_) {
                     metas[si].tx_dirty = false
                     match ur_try_kick_send<H>(mut ring, mut slots[si], mut metas[si], mut free_tx, si, metas[si].closing) {
                         .Done => {
@@ -291,12 +321,14 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
             next_rearm.clear()
             for ri in 0..pending_rearm.len() {
                 let si: u64 = pending_rearm[ri]
-                if si < slots.len() && slots[si].fd >= 0 {
+                if si < slots.len() && slots[si].fd is .Some(_) {
                     metas[si].rearm_queued = false
                     if !metas[si].closing && !metas[si].recv_armed && !metas[si].rx_paused {
                         if metas[si].want_poll_mode { metas[si].poll_mode = true }
-                        if !ur_arm_rx(mut ring, slots[si].fd, mut metas[si], mut gen_next, si) {
-                            ur_queue_rearm(mut metas[si], mut next_rearm, si)
+                        if std.os.borrow_fd_opt(slots[si].fd) is .Some(bfd) {
+                            if !ur_arm_rx(mut ring, bfd, mut metas[si], mut gen_next, si) {
+                                ur_queue_rearm(mut metas[si], mut next_rearm, si)
+                            }
                         }
                     }
                 }
@@ -320,7 +352,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
             next_drain.clear()
             for di in 0..pending_drain.len() {
                 let si: u64 = pending_drain[di]
-                if si < slots.len() && slots[si].fd >= 0 {
+                if si < slots.len() && slots[si].fd is .Some(_) {
                     metas[si].drain_queued = false
                     if !metas[si].closing && metas[si].poll_mode && !metas[si].rx_paused {
                         if total_deadlines > 0 {
@@ -330,7 +362,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                                 ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, dn_now)
                             }
                         }
-                        if slots[si].fd < 0 || metas[si].closing { continue }
+                        if slots[si].fd is .None || metas[si].closing { continue }
                         let (should_close, hit_cap) = ur_poll_read_slot<H>(
                             mut slots[si], metas[si].tx_inflight, mut free_tx,
                             mut scratch, mut read_buf, mut write_buf,
@@ -494,28 +526,43 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                     if armed { accept_armed = true }
                     continue
                 }
-                if !http.uring.is_native_fd(cfd) {
-                    rc_close(cfd)
-                    fatal_err = Option.Some { value: std.sys.io(std.sys.IoKind.Invalid, "non-native accepted socket") }
+                let .Some(client_fd) = ring.take_accepted_fd() else {
+                    fatal_err = .Some(std.sys.io(.Invalid, "missing accepted socket"))
+                    running = false
+                    break
+                }
+                if !http.uring.is_native_fd(client_fd.borrow()) {
+                    rc_close(move client_fd)
+                    fatal_err = .Some(std.sys.io(.Invalid, "non-native accepted socket"))
                     running = false
                     break
                 }
                 ever_entered = true
                 let (armed, native) = ur_push_accept(mut ring, listener)
                 if !native {
-                    rc_close(cfd)
-                    fatal_err = Option.Some { value: std.sys.io(std.sys.IoKind.Invalid, "non-native net listener") }
+                    rc_close(move client_fd)
+                    fatal_err = .Some(std.sys.io(.Invalid, "non-native net listener"))
                     running = false
                     break
                 }
                 if armed { accept_armed = true }
-                http.uring.tune_tcp(ring, cfd)
+                if !rc_can_admit_conn(!free_slots.is_empty(), slots.len(), RC_MAX_CONNS_PER_WORKER) {
+                    rc_close(move client_fd)
+                    continue
+                }
+                http.uring.tune_tcp(ring, client_fd.borrow())
                 let ng = http.uring.next_gen(mut gen_next)
-                let ns = unary_slot_new<H>(ng, cfd, make_handler(worker_id))
+                let ns = unary_slot_new<H>(ng, .Some(move client_fd), make_handler(worker_id))
                 let nm = UringSlotMeta {}
-                let slot_idx: u64 = ur_insert_slot<H>(mut slots, mut metas, mut free_slots, move ns, move nm)
-                if !ur_arm_rx(mut ring, cfd, mut metas[slot_idx], mut gen_next, slot_idx) {
-                    ur_queue_rearm(mut metas[slot_idx], mut pending_rearm, slot_idx)
+                let slot_idx: u64 = ur_insert_slot<H>(
+                    mut slots, mut metas, mut free_slots, move ns, move nm,
+                )
+                if !wake_valid { wake_now = std.sys.Clock.now(); wake_valid = true }
+                unary_arm_idle_deadline<H>(mut slots[slot_idx], wake_now, RC_DEFAULT_IDLE_NS, mut total_deadlines, mut earliest_deadline)
+                if std.os.borrow_fd_opt(slots[slot_idx].fd) is .Some(bfd) {
+                    if !ur_arm_rx(mut ring, bfd, mut metas[slot_idx], mut gen_next, slot_idx) {
+                        ur_queue_rearm(mut metas[slot_idx], mut pending_rearm, slot_idx)
+                    }
                 }
                 match ur_try_kick_send<H>(mut ring, mut slots[slot_idx], mut metas[slot_idx], mut free_tx, slot_idx, false) {
                     .Done => (),
@@ -526,7 +573,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
             }
             if tag == http.uring.TAG_RECV {
                 let more: bool = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
-                if idx >= slots.len() || slots[idx].fd < 0 {
+                if idx >= slots.len() || slots[idx].fd is .None {
                     if has_buf { ring.recycle_buf(bid) }
                     continue
                 }
@@ -577,7 +624,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                     if wake_now >= earliest_deadline {
                         ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, wake_now)
                     }
-                    if slots[idx].fd < 0 || metas[idx].closing {
+                    if slots[idx].fd is .None || metas[idx].closing {
                         if has_buf { ring.recycle_buf(bid) }
                         continue
                     }
@@ -597,6 +644,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                     let _ = ur_try_kick_send<H>(mut ring, mut slots[idx], mut metas[idx], mut free_tx, idx, true)
                     ur_mark_close<H>(mut ring, mut pending_cancel, mut pending_dirty, mut slots[idx], mut metas[idx], mut free_tx, mut free_slots, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, idx)
                 } else {
+                    unary_refresh_idle<H>(mut slots[idx], RC_DEFAULT_IDLE_NS, mut wake_now, mut wake_valid)
                     if slots[idx].out_at < slots[idx].output.len() {
                         ur_queue_dirty(mut metas[idx], mut pending_dirty, idx)
                     }
@@ -618,7 +666,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
             }
             if tag == http.uring.TAG_POLL {
                 let more: bool = (cqe.flags & std.sys.URING_CQE_F_MORE) != 0u32
-                if idx >= slots.len() || slots[idx].fd < 0 { continue }
+                if idx >= slots.len() || slots[idx].fd is .None { continue }
                 let (matched, was_cancel) = ur_meta_on_rx_cqe(mut metas[idx], cqe.user_data, more)
                 if !matched { continue }
                 if metas[idx].closing {
@@ -653,7 +701,7 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                     if wake_now >= earliest_deadline {
                         ur_expire_all<H>(mut ring, mut slots, mut metas, mut free_tx, mut free_slots, mut pending_cancel, mut pending_dirty, mut total_deadlines, mut earliest_deadline, mut accept_backoff, mut gen_next, wake_now)
                     }
-                    if slots[idx].fd < 0 || metas[idx].closing { continue }
+                    if slots[idx].fd is .None || metas[idx].closing { continue }
                 }
                 let (should_close, hit_cap) = ur_poll_read_slot<H>(
                     mut slots[idx], metas[idx].tx_inflight, mut free_tx,
@@ -681,7 +729,8 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
             }
             if tag == http.uring.TAG_SEND {
                 let tx_buf: std.bytes.Bytes = if cqe.has_send_buf { ring.take_send_buf() } else { std.bytes.Bytes.new() }
-                if idx >= slots.len() || slots[idx].fd < 0 || (slots[idx].gen & http.uring.GEN_MASK) != gen {
+                if idx >= slots.len() || slots[idx].fd is .None
+                    || (slots[idx].gen & http.uring.GEN_MASK) != gen {
                     ur_put_tx(mut free_tx, move tx_buf)
                     continue
                 }
@@ -697,15 +746,27 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                     let advanced: u64 = if cqe.res > 0 { cqe.res.to_u64() } else { 0u64 }
                     let new_off: u64 = metas[idx].tx_off + advanced
                     let buf_len: u64 = tx_buf.len()
-                    if advanced > 0u64 && !metas[idx].closing && metas[idx].rx_paused && slots[idx].stall_deadline > 0u64 {
-                        slots[idx].stall_deadline = rc_saturating_add(std.sys.Clock.now(), RC_WRITE_STALL_NS)
+                    if advanced > 0u64 && !metas[idx].closing {
+                        unary_refresh_idle<H>(mut slots[idx], RC_DEFAULT_IDLE_NS, mut wake_now, mut wake_valid)
+                        if metas[idx].rx_paused && slots[idx].stall_deadline > 0u64 {
+                            if !wake_valid { wake_now = std.sys.Clock.now(); wake_valid = true }
+                            slots[idx].stall_deadline = rc_saturating_add(wake_now, RC_WRITE_STALL_NS)
+                        }
                     }
                     if new_off < buf_len {
+                        let (send_off, send_len) = ur_prepare_send_retry(mut tx_buf, new_off)
                         let ud = http.uring.user_data(http.uring.TAG_SEND, slots[idx].gen, idx)
-                        match http.uring.push_send_retry(mut ring, slots[idx].fd, move tx_buf, new_off, ud) {
+                        let pushed: http.uring.SendPush =
+                            match std.os.borrow_fd_opt(slots[idx].fd) {
+                                .Some(bfd) => http.uring.push_send_retry(
+                                    mut ring, bfd, move tx_buf, send_off, ud,
+                                ),
+                                .None => .InvalidFd { buf: move tx_buf },
+                            }
+                        match pushed {
                             .Queued => {
-                                metas[idx].tx_off = new_off
-                                metas[idx].tx_len = buf_len
+                                metas[idx].tx_off = send_off
+                                metas[idx].tx_len = send_len
                                 metas[idx].tx_inflight = true
                             },
                             .Empty { buf } => {
@@ -719,14 +780,10 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                                 metas[idx].tx_inflight = false
                                 metas[idx].tx_off = 0u64
                                 metas[idx].tx_len = 0u64
-                                let rem_buf: std.bytes.Bytes = move buf
-                                if slots[idx].out_at < slots[idx].output.len() {
-                                    rem_buf.push_bytes(slots[idx].output.view_range(slots[idx].out_at, slots[idx].output.len()))
-                                }
-                                let old_so = http.uring.take_bytes(mut slots[idx].output)
-                                ur_put_tx(mut free_tx, move old_so)
-                                slots[idx].output = move rem_buf
-                                slots[idx].out_at = new_off
+                                ur_requeue_send_full(
+                                    move buf, send_off,
+                                    mut slots[idx].output, mut slots[idx].out_at, mut free_tx,
+                                )
                                 ur_queue_dirty(mut metas[idx], mut pending_dirty, idx)
                             },
                             .InvalidFd { buf } => {
@@ -780,7 +837,9 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
     // Graceful shutdown: shut down all open sockets, cancel and drain every in-flight SEND,
     // RECV/POLL, and ACCEPT before closing the ring and then closing socket descriptors.
     for i in 0..slots.len() {
-        if slots[i].fd >= 0 { http.uring.shutdown_rdwr(ring, slots[i].fd) }
+        if std.os.borrow_fd_opt(slots[i].fd) is .Some(bfd) {
+            http.uring.shutdown_rdwr(ring, bfd)
+        }
     }
     let cancel_inflight: bool = false
     let cancel_retries: u32 = 0u32
@@ -811,14 +870,16 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
                 }
             } else if tag == http.uring.TAG_ACCEPT {
                 accept_armed = false
-                if cqe.res >= 0 { rc_close(cqe.res) }
+                if cqe.res >= 0 {
+                    rc_close_opt(ring.take_accepted_fd())
+                }
             }
         }
         ring.commit_cq()
         let any_slot_tx: bool = false
         let any_slot_rx: bool = false
         for i in 0..slots.len() {
-            if slots[i].fd >= 0 {
+            if slots[i].fd is .Some(_) {
                 if metas[i].tx_inflight { any_slot_tx = true }
                 if metas[i].recv_armed { any_slot_rx = true }
             }
@@ -852,8 +913,8 @@ priv fn try_run_unary_uring<H: FastUnaryHandler + std.Storable>(
         }
     }
     std.sys.Uring.close(move ring)
-    for i in 0..slots.len() {
-        if slots[i].fd >= 0 { rc_close(slots[i].fd) }
+    for s in move slots {
+        unary_slot_drop<H>(move s)
     }
     let exit_state = http.uring.ExitState {
         ever_entered,
