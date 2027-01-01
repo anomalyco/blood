@@ -2,7 +2,7 @@
 # publish.sh <tool> <version> <channel> <dir>: publishes every target tools.json lists for the tool
 # from <dir>/<tool>-<version>-<target>.{tar.gz,zip} to Anomaly Releases with the job's OIDC token.
 # In Actions (when GITHUB_OUTPUT is set), records the published version and, for stable releases,
-# the expected SHA-256 digests of the rendered AUR and Homebrew files.
+# the expected SHA-256 digests of the rendered AUR, Homebrew, and SHA256SUMS.txt files.
 . "$(dirname "$0")/lib.sh"
 
 [ $# -eq 4 ] || die "usage: publish.sh <tool> <version> <channel> <dir>"
