@@ -39,6 +39,9 @@ priv const LZMA_STREAM_OUTPUT_CHUNK: u64 = 65_536u64
 
 priv const LZMA1_LOOKAHEAD: u64 = 64u64
 
+/// Maximum compressed payload of one LZMA2 chunk (16-bit encoded length plus one).
+priv const LZMA2_MAX_COMP: u64 = 65_536u64
+
 @derive(Copy, Eq, Show)
 priv enum Lzma1Step {
     Bytes { count: u64 },
@@ -723,6 +726,7 @@ priv fn process_raw_lzma2(
 priv fn parse_lzma_header(mut d: LzmaStreamDecoder) fails { Error } {
     if d.options.max_streams == 0u64 { fail Error.TooManyBlocks }
     let hdr: LegacyLzmaHeader = legacy_parse_lzma_header(unread_input(d.in_buf, d.in_pos), d.options)?
+    check_lzma_stream_header_input(mut d, lzma_effective_dict_size(hdr.dict_size), 13u64)?
     drop_consumed_input(mut d, 13u64)
     reset_raw_decoder(mut d, hdr.dict_size, hdr.props, hdr.known_size)
     d.phase = .RawLzma1
@@ -784,8 +788,9 @@ priv fn process_lzma_stream_input(mut d: LzmaStreamDecoder, mut out: Vec<u8>, eo
                 if version > 1u8 { fail Error.UnsupportedFilter }
                 drop_consumed_input(mut d, 1u64)
                 let dict_size: u64 = lzip_dict_size(coded)?
-                let _: u64 = legacy_check_dict(
+                let eff: u64 = legacy_check_dict(
                     dict_size, d.options.max_dict, d.options.max_memusage, LZMA1_MEMORY_BASE)?
+                check_lzma_stream_header_input(mut d, eff, 0u64)?
                 d.lzip_version = version
                 d.lzip_members += 1u64
                 d.lzip_member_out = 0u64
@@ -886,31 +891,91 @@ priv fn process_lzma_stream_input(mut d: LzmaStreamDecoder, mut out: Vec<u8>, eo
     out.len() - out_start
 }
 
+/// Pending unread-input budget under `max_memusage = .Some(limit)`. Keeps a floor covering the
+/// maximum retained lookahead (64 B for LZMA1, 64 KiB for one raw LZMA2 compressed chunk) plus
+/// one 64 KiB fragment so exact `dict + base` limits work when callers drain between feeds.
+priv fn lzma_stream_input_budget(kind: LzmaStreamKind, dict_size: u64, limit: u64) -> u64 {
+    let base: u64 = if kind is .RawLzma2 { LZMA2_MEMORY_BASE } else { LZMA1_MEMORY_BASE }
+    let retained: u64 = if kind is .RawLzma2 { LZMA2_MAX_COMP } else { LZMA1_LOOKAHEAD }
+    let floor: u64 = retained + LZMA_STREAM_OUTPUT_CHUNK
+    let decoder_mem: u64 = std.u64.saturating_add(dict_size, base)
+    std.num.max<u64>(floor, std.u64.saturating_sub(limit, decoder_mem))
+}
+
+/// Re-checks buffered input once a container header sets the effective dictionary size, and
+/// releases oversized retained capacity when a later lzip member raises the dictionary size.
+priv fn check_lzma_stream_header_input(
+    mut d: LzmaStreamDecoder, eff_dict: u64, header_bytes: u64,
+) fails { Error } {
+    let .Some(limit) = d.options.max_memusage else { return }
+    let budget: u64 = lzma_stream_input_budget(d.kind, eff_dict, limit)
+    let unread: u64 = unread_input_len(d.in_buf, d.in_pos)
+    if unread > header_bytes && unread - header_bytes > budget {
+        fail Error.DictionaryTooLarge
+    }
+    let cap_limit: u64 = std.u64.saturating_add(budget, lzma_stream_trim_slack(budget))
+    if d.in_buf.cap() > cap_limit && unread <= cap_limit {
+        let fresh: Vec<u8> = Vec.with_capacity_u8(unread)
+        if unread > 0u64 { fresh.push_bytes(unread_input(d.in_buf, d.in_pos)) }
+        d.in_buf = fresh
+        d.in_pos = 0u64
+    }
+}
+
+/// Appends one nonempty feed fragment, checking `max_memusage` before growing `d.in_buf` and
+/// compacting consumed prefixes with quarter-budget slack to keep shifts amortized linear.
+priv fn append_lzma_stream_input(mut d: LzmaStreamDecoder, input: [u8]) fails { Error } {
+    let unread: u64 = unread_input_len(d.in_buf, d.in_pos)
+    let add: u64 = input.len()
+    let .Some(limit) = d.options.max_memusage else {
+        if d.in_pos > 0u64 &&
+            std.u64.saturating_add(d.in_buf.len(), add) > d.in_buf.cap() &&
+            d.in_pos >= unread {
+            compact_input(mut d)
+        }
+        d.in_buf.push_bytes(input)
+        return
+    }
+    let budget: u64 = lzma_stream_input_budget(d.kind, lzma_state_dict_size(d.lz), limit)
+    let pending: u64 = std.u64.checked_add(unread, add) catch {
+        std.Overflow {} => fail Error.DictionaryTooLarge,
+    }
+    if pending > budget { fail Error.DictionaryTooLarge }
+    let cap_limit: u64 = std.u64.saturating_add(budget, lzma_stream_trim_slack(budget))
+    if d.in_pos > 0u64 {
+        let need: u64 = std.u64.saturating_add(d.in_buf.len(), add)
+        let over_cap: bool = d.in_buf.len() > cap_limit || add > cap_limit - d.in_buf.len()
+        if over_cap || (need > d.in_buf.cap() && d.in_pos >= unread) {
+            compact_input(mut d)
+        }
+    }
+    let grow_cap: u64 = if d.in_pos == 0u64 { budget } else { cap_limit }
+    lzma_ensure_cap_limited(mut d.in_buf, d.in_buf.len() + add, grow_cap)
+    d.in_buf.push_bytes(input)
+}
+
 /// Feeds one input fragment and decodes at most one bounded output batch (or until input is
-/// exhausted). Feeding an empty slice (`feed(mut d, b"", mut out)`) drains the next bounded step
-/// of retained input/output and returns 0 when no further buffered output can be produced without
-/// more input or finish, and returns 0 when is_finished(d) is already true. Complete output before
-/// any error is appended to out and retained. At an exact-end corrupt compressed chunk, fallback
-/// waits without allocating or consuming a fake byte until the next nonempty feed supplies a real
-/// lookahead byte or finish resolves EOF; an empty feed does not resolve the wait.
+/// exhausted). Drain buffered input by calling `feed(mut d, b"", mut out)` in a loop until it
+/// returns 0 before feeding the next fragment; it returns 0 when no further buffered output can
+/// be produced without more input or finish, or when is_finished(d) is already true. When
+/// `max_memusage` is `.Some(limit)`, pending unread input (`unconsumed + input.len()`) is checked
+/// before appending against `max(floor, limit - (dict + base))` (65,600 bytes for `.lzma`/lzip/raw
+/// LZMA1, 131,072 bytes for raw LZMA2; buffer capacity keeps up to 25% compaction slack) and
+/// re-checked when a `.lzma` or lzip header selects a dictionary size, marking the decoder failed
+/// with `Error.DictionaryTooLarge` if exceeded. `.None` leaves buffered input uncapped. Complete
+/// output before any error is appended to out and retained. At an exact-end corrupt compressed
+/// chunk, fallback waits without allocating or consuming a fake byte until the next nonempty feed
+/// supplies a real lookahead byte or finish resolves EOF; an empty feed does not resolve the wait.
 pub fn LzmaStreamDecoder.feed(
     mut d: LzmaStreamDecoder, input: [u8], mut out: Vec<u8>,
 ) -> u64 fails { Error } {
     if d.failed { fail Error.Corrupt }
     if d.finished { return 0u64 }
-    if input.len > 0u64 {
-        if d.waiting_eof {
-            d.failed = true
-            fail Error.TrailingData
-        }
-        if d.in_pos > 0u64 &&
-            std.u64.saturating_add(d.in_buf.len(), input.len) > d.in_buf.cap() &&
-            d.in_pos >= d.in_buf.len() - d.in_pos {
-            compact_input(mut d)
-        }
-        d.in_buf.push_bytes(input)
-    }
     let r: Result<u64, Error> = try {
+        if input.len() > 0u64 {
+            if d.waiting_eof { fail Error.TrailingData }
+            append_lzma_stream_input(mut d, input)?
+        }
         .Ok(process_lzma_stream_input(mut d, mut out, false)?)
     } catch { e => .Err { error: e } }
     match r {

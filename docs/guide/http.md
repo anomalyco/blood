@@ -31,7 +31,7 @@ workers), `http.files` (static files, `caps: [.Fs]`), `http.h3` (HTTP/3 over `pk
 
 - Base layers: `http.client.Live` (needs `std.sys.{Net, Clock, Poll, Random, TlsRoots}`,
   `http.client.HostLookup`, `std.tasks.Tasks`, `tls.Tls`), `http.client.Host` (groups
-  `std.sys.Host`, `PoolTasks`, `HostLookup.Dns`, `Live`, `http.Call.FromClient`),
+  `std.sys.Host`, `Tasks.Live`, `HostLookup.Dns`, `Live`, `http.Call.FromClient`),
   `ClientFetch(config)` (no `Tasks`; adds `ClientFetchCtrl`), `Reactor(config)` (adds
   `ClientReactorCtrl`), and pure `http.Client.Stub(move config)` (adds `ClientStubCtrl`).
 - Wrapping layers (`needs { http.Client }`, left-to-right in `provide`): pure
