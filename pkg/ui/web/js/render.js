@@ -912,46 +912,58 @@ function buildStrokeBuckets(data, count, clipCount, part) {
 // One `.then` reaction per `device.lost` promise so repeated mount/destroy on a
 // shared caller-owned GPUDevice does not accumulate pending promise reactions.
 const deviceLostSubs = new WeakMap()
+// Separate scope so the pending `lost.then` reaction never shares a closure
+// context with any caller's `listener` binding (which would retain it in V8).
+function createDeviceLostEntry(device, lost, subs) {
+  const entry = { lost, subs }
+  deviceLostSubs.set(device, entry)
+  const clear = () => {
+    if (deviceLostSubs.get(device) === entry) deviceLostSubs.delete(device)
+  }
+  try {
+    lost.then(
+      () => {
+        clear()
+        let firstErr
+        let hasErr = false
+        for (const fn of [...subs]) {
+          if (!subs.delete(fn)) continue
+          try { fn() } catch (err) {
+            if (!hasErr) { hasErr = true; firstErr = err }
+          }
+        }
+        if (hasErr) throw firstErr
+      },
+      err => {
+        clear()
+        subs.clear()
+        throw err
+      },
+    )
+  } catch (err) {
+    clear()
+    subs.clear()
+    throw err
+  }
+  return entry
+}
+
 function subscribeDeviceLost(device, listener) {
   const lost = device?.lost
   if (typeof lost?.then !== 'function') return () => {}
   let entry = deviceLostSubs.get(device)
   if (!entry || entry.lost !== lost) {
-    const next = { lost, subs: new Set([listener]) }
-    deviceLostSubs.set(device, next)
-    const clear = () => {
-      if (deviceLostSubs.get(device) === next) deviceLostSubs.delete(device)
-    }
-    try {
-      lost.then(
-        () => {
-          clear()
-          let firstErr
-          let hasErr = false
-          for (const fn of [...next.subs]) {
-            if (!next.subs.delete(fn)) continue
-            try { fn() } catch (err) {
-              if (!hasErr) { hasErr = true; firstErr = err }
-            }
-          }
-          if (hasErr) throw firstErr
-        },
-        err => {
-          clear()
-          next.subs.clear()
-          throw err
-        },
-      )
-    } catch (err) {
-      clear()
-      next.subs.clear()
-      throw err
-    }
-    entry = next
+    entry = createDeviceLostEntry(device, lost, new Set([listener]))
   } else {
     entry.subs.add(listener)
   }
-  return () => { entry.subs.delete(listener) }
+  let subs = entry.subs
+  return () => {
+    if (!listener) return
+    subs.delete(listener)
+    listener = null
+    subs = null
+  }
 }
 
 export async function renderer(back, fail, overlay = null, opts = {}) {

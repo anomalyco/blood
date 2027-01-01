@@ -532,6 +532,28 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
     stopA()
     stopB()
 
+    // When `globalThis.gc` is exposed (`node --expose-gc`), verify stopped
+    // renderers' `fail` closures (including the first subscriber) are
+    // collectable while the shared device's `lost` promise stays pending.
+    if (typeof globalThis.gc === 'function') {
+      class LostPayload {}
+      const gcDev = makeMockDevice()
+      const refs = []
+      const mountAndStop = async () => {
+        const payload = new LostPayload()
+        refs.push(new WeakRef(payload))
+        const [, , stop] = await renderer(makeCanvas(), () => payload, null, { device: gcDev.device })
+        stop()
+      }
+      for (let i = 0; i < 5; i++) await mountAndStop()
+      assert.equal(gcDev.state.lostThenCalls, 1)
+      for (let i = 0; i < 3; i++) {
+        await new Promise(r => setTimeout(r, 0))
+        globalThis.gc()
+      }
+      assert.deepEqual(refs.map(r => r.deref()), [undefined, undefined, undefined, undefined, undefined])
+    }
+
     // 4e. Missing navigator.gpu falls back to Canvas 2D without fetching or destroying device.
     reset()
     setG('navigator', {})
