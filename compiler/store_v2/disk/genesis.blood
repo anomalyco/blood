@@ -347,7 +347,9 @@ priv fn is_prior_store_entry(name: str) -> bool {
 priv fn verify_prior_store_entries(flavor: std.path.PathFlavor, root: str)
     needs { std.sys.Fs } fails { DiskFault, std.sys.IoError }
 {
-    for entry in std.sys.Fs.list(root)? {
+    let listing = std.sys.Fs.list_lossless(root)?
+    if listing.invalid.len() != 0u64 { fail DiskFault.Corrupt }
+    for entry in listing.entries {
         if !is_prior_store_entry(entry.name) { fail DiskFault.Corrupt }
         let ep = std.path.join_in(flavor, root, entry.name)
         let st = std.sys.Fs.lstat(ep)?
@@ -355,8 +357,8 @@ priv fn verify_prior_store_entries(flavor: std.path.PathFlavor, root: str)
     }
 }
 
-@derive(Copy, Eq)
-priv enum PriorHeadState { Current, Prior, Absent }
+@derive(Eq)
+priv enum PriorHeadState { Current, Prior(blood_core.ContentDigest), Absent }
 
 priv fn check_prior_head_state(root: str) -> PriorHeadState
     needs { std.sys.Fs } fails { DiskFault, std.sys.IoError }
@@ -375,7 +377,7 @@ priv fn check_prior_head_state(root: str) -> PriorHeadState
         _ => ?
     }
     if (try read_head(raw.view_of())) is .Ok(_) { return .Current }
-    if is_prior_head_envelope(raw.view_of()) { return .Prior }
+    if prior_head_scope(raw.view_of()) is .Some(scope) { return .Prior(scope) }
     fail DiskFault.Corrupt
 }
 
@@ -400,50 +402,81 @@ priv fn close_optional_fd(move slot: Option<std.os.Fd>) needs { std.sys.Fs } {
     if move slot is .Some(fd) { std.sys.close_quiet(move fd) }
 }
 
+/// Outcome of [[reinitialize_prior_format]].
+@derive(Eq)
+pub enum PriorRebuild {
+    /// `dir` was absent, had no `HEAD`, or already held a current-format `HEAD`.
+    Unchanged,
+    /// `dir` holds a valid prior-format `HEAD` owned by a different `(writer, branch)`.
+    WrongScope,
+    /// `dir` was replaced; `replaced` is the prior directory's identity and
+    /// `installed` is the freshly staged directory's identity.
+    Replaced {
+        replaced: Option<std.sys.FileId>,
+        installed: Option<std.sys.FileId>,
+    },
+}
+
 priv fn recheck_prior_store(
     flavor: std.path.PathFlavor,
     root: str,
-    expected_id: Option<std.sys.FileId>,
-) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    root_id: Option<std.sys.FileId>,
+    expected_dir: Option<std.sys.FileId>,
+    want_scope: blood_core.ContentDigest,
+) -> Option<PriorRebuild> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     let st: std.sys.Stat = try {
         std.sys.Fs.lstat(root)?
     } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return false
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            if expected_dir is .Some(_) { fail DiskFault.Superseded }
+            return .Some(.Unchanged)
+        }
         _ => ?
     }
     if !(st.kind is .Dir) { fail DiskFault.Corrupt }
-    if st.file_id() != expected_id { fail DiskFault.Superseded }
-    if !(check_prior_head_state(root)? is .Prior) { return false }
+    if st.file_id() != root_id { fail DiskFault.Superseded }
+    match check_prior_head_state(root)? {
+        .Current | .Absent => return .Some(.Unchanged)
+        .Prior(scope) => if scope != want_scope { return .Some(.WrongScope) }
+    }
     verify_prior_store_entries(flavor, root)?
-    true
+    .None
 }
 
 /// Replace a store at `dir` whose `HEAD` is sealed under an earlier format
-/// ([[has_prior_format_head]]) with a freshly initialized store for `(writer, branch)`.
+/// ([[prior_format_head_scope]]) and belongs to `(writer, branch)` with a freshly
+/// initialized store for `(writer, branch)`.
 ///
-/// Serializes on the same sibling `$leaf.init.lock` as [[initialize_atomic]], verifies
-/// `dir` is a real directory holding only allowlisted regular store files (never
-/// `genesis.k2` or `backing.pack`), locks an existing `$dir/owner` exclusively without
-/// creating it (refusing a hard link to the sibling init lock), and re-checks both
-/// `HEAD` and the allowlist under the lock. Stages the new store inside an exclusive
-/// `0700` sibling directory before renaming the prior store aside, restores the prior
-/// store if installing the staged store fails (preserving the wrapper if rollback
-/// itself fails), syncs the parent directory, and removes the set-aside prior store
-/// only after the swap is synced.
+/// Serializes on the same sibling `$leaf.init.lock` as [[initialize_atomic]], checks
+/// `expected_dir` when supplied, verifies `HEAD` scope and that `dir` is a real
+/// directory holding only allowlisted UTF-8 regular store files (never `genesis.k2`,
+/// `backing.pack`, or non-UTF-8 names), locks an existing `$dir/owner` exclusively
+/// without creating it (refusing a hard link to the sibling init lock), and re-checks
+/// directory identity, `HEAD` scope, and the allowlist under the lock. Stages the new
+/// store inside an exclusive `0700` sibling directory before renaming the prior store
+/// aside, restores the prior store if installing the staged store fails (preserving
+/// the wrapper if rollback itself fails), syncs the parent directory, and removes the
+/// set-aside prior store only after the swap is synced.
 ///
-/// Returns `true` when `dir` was replaced, or `false` when `dir` is already absent,
-/// has no `HEAD`, or already holds a current-format `HEAD` (for example after a
-/// concurrent rebuild). Fails closed with `DiskFault.Corrupt` on a damaged `HEAD`,
-/// symlink, or unexpected entry, leaving `dir` untouched.
+/// Returns `.Replaced` with the replaced and installed directory identities on swap,
+/// `.WrongScope` when `HEAD` belongs to another `(writer, branch)`, or `.Unchanged`
+/// when `dir` is absent (and unpinned), has no `HEAD`, or already holds a
+/// current-format `HEAD`. Fails closed with `DiskFault.Superseded` when `dir` does
+/// not match `expected_dir`, vanishes while `expected_dir` is `.Some`, or changes
+/// `file_id` before the re-check under `owner`, and with `DiskFault.Corrupt` on a
+/// damaged `HEAD`, symlink, non-UTF-8 name, or unexpected entry, leaving `dir`
+/// untouched.
 pub fn reinitialize_prior_format(
     dir: str,
     writer: u64,
     branch: str,
     mut cuts: Cuts,
-) -> bool needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
+    expected_dir: Option<std.sys.FileId> = .None,
+) -> PriorRebuild needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     let flavor = std.path.host_flavor()
     let (parent, leaf) = store_place(flavor, dir)?
     let root = std.path.join_in(flavor, parent, leaf)
+    let want_scope = branch_scope(writer, branch)
     let lock_path = std.path.join_in(flavor, parent, "$leaf.init.lock")
     let lock = lock_init_sibling(lock_path)?
     defer std.sys.close_quiet(move lock)
@@ -453,31 +486,40 @@ pub fn reinitialize_prior_format(
     let root_st: std.sys.Stat = try {
         std.sys.Fs.lstat(root)?
     } catch {
-        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return false
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            if expected_dir is .Some(_) { fail DiskFault.Superseded }
+            return .Unchanged
+        }
         _ => ?
     }
     if !(root_st.kind is .Dir) { fail DiskFault.Corrupt }
-    if !(check_prior_head_state(root)? is .Prior) { return false }
+    let root_id = root_st.file_id()
+    if expected_dir is .Some(_) && root_id != expected_dir { fail DiskFault.Superseded }
+    match check_prior_head_state(root)? {
+        .Current | .Absent => return .Unchanged
+        .Prior(scope) => if scope != want_scope { return .WrongScope }
+    }
     verify_prior_store_entries(flavor, root)?
     let owner_lock = lock_existing_owner(root, lock_id)?
-    let still_prior = {
+    let stop = {
         errdefer close_optional_fd(move owner_lock)
-        recheck_prior_store(flavor, root, root_st.file_id())?
+        recheck_prior_store(flavor, root, root_id, expected_dir, want_scope)?
     }
-    if !still_prior {
+    if move stop is .Some(outcome) {
         close_optional_fd(move owner_lock)
-        return false
+        return move outcome
     }
     let pid = std.sys.Process.pid()
     let tmp = std.path.join_in(flavor, parent, "$leaf.init.$pid.${std.rt.monotonic_ns()}")
     let staged = std.path.join_in(flavor, tmp, "stage")
     let aside = std.path.join_in(flavor, tmp, "prior")
-    {
+    let staged_id = {
         errdefer close_optional_fd(move owner_lock)
         std.sys.Fs.create_dir_mode(tmp, blood.host.PRIVATE_DIR_CREATE_MODE)?
         {
             errdefer { std.sys.Fs.remove_tree(tmp) ?? () }
             initialize(staged, writer, branch, mut cuts)?
+            std.sys.Fs.lstat(staged)?.file_id()
         }
     }
     // Windows refuses to rename a directory holding an open handle; POSIX keeps
@@ -508,5 +550,5 @@ pub fn reinitialize_prior_format(
         sync_directory(parent, mut cuts)?
     }
     std.sys.Fs.remove_tree(tmp) ?? ()
-    true
+    .Replaced { replaced: root_id, installed: staged_id }
 }
