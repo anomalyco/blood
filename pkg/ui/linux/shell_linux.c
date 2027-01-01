@@ -259,7 +259,7 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
 static bool push_locked(LinuxShell *s, HostEvent ev) {
 #if UI_LINUX_HAS_SHELL
     // Guarded like push_core_locked so standalone slice tests compile without scroll-latch fields.
-    if (s->scroll_end_pending) (void)flush_scroll_end_locked(s);
+    if (s->scroll_end_pending || s->scroll_end_move_pending) (void)flush_scroll_end_locked(s);
 #endif
     if (ev.kind == EV_QUIT) {
         if (!s->quit_pending && push_core_locked(s, ev)) return true;
@@ -274,9 +274,17 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
     }
 #if UI_LINUX_HAS_SHELL
     if (s->scroll_end_pending) {
-        // Never let a newer scroll or coalescing move overtake a latched terminal scroll.
+        // Never let a newer scroll or coalescing move overtake a latched terminal scroll;
+        // retain the latest move (such as pointer leave) to flush right behind it.
         if (ev.kind == EV_SCROLL) return is_scroll_end(ev);
-        if (ev.kind == EV_MOVE) return false;
+        if (ev.kind == EV_MOVE) {
+            s->scroll_end_move = ev;
+            s->scroll_end_move_pending = true;
+            return true;
+        }
+    } else if (s->scroll_end_move_pending && ev.kind == EV_MOVE) {
+        s->scroll_end_move = ev;
+        return true;
     }
     if (is_scroll_end(ev)) {
         if (!push_core_locked(s, ev)) latch_scroll_end_locked(s, ev.mods, ev.t_ns);
@@ -298,12 +306,18 @@ static bool flush_quit_locked(LinuxShell *s) {
 }
 
 static bool flush_scroll_end_locked(LinuxShell *s) {
-    if (!s->scroll_end_pending) return true;
-    HostEvent ev = { .kind = EV_SCROLL, .mods = s->scroll_end_mods, .t_ns = s->scroll_end_ns };
-    if (!push_core_locked(s, ev)) return false;
-    s->scroll_end_pending = false;
-    s->scroll_end_mods = 0u;
-    s->scroll_end_ns = 0uLL;
+    if (s->scroll_end_pending) {
+        HostEvent ev = { .kind = EV_SCROLL, .mods = s->scroll_end_mods, .t_ns = s->scroll_end_ns };
+        if (!push_core_locked(s, ev)) return false;
+        s->scroll_end_pending = false;
+        s->scroll_end_mods = 0u;
+        s->scroll_end_ns = 0uLL;
+    }
+    if (s->scroll_end_move_pending) {
+        if (!push_core_locked(s, s->scroll_end_move)) return false;
+        s->scroll_end_move_pending = false;
+        s->scroll_end_move = (HostEvent){ 0 };
+    }
     return true;
 }
 
@@ -343,7 +357,7 @@ static bool repaint_due_locked(const LinuxShell *s) {
 // With no shell event waiting, every queued post is older than the next one to arrive.
 // Runs on posting threads too, so it reads only what s->mu guards.
 static void sync_post_lead_locked(LinuxShell *s) {
-    if (s->head != s->tail || s->scroll_end_pending || s->ev_hidden_pending
+    if (s->head != s->tail || s->scroll_end_pending || s->scroll_end_move_pending || s->ev_hidden_pending
         || s->repaint_pending) return;
     LinuxPosts *p = &s->posts;
     p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
@@ -1529,7 +1543,7 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             s->head = (s->head + 1u) % INBOX_CAP;
             s->posts.lead = 1u;
             if (s->repaint_turn > 1u) s->repaint_turn--;
-            if (s->scroll_end_pending) (void)flush_scroll_end_locked(s);
+            if (s->scroll_end_pending || s->scroll_end_move_pending) (void)flush_scroll_end_locked(s);
         } else {
             break;
         }
@@ -1596,7 +1610,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
         bool empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
-            && !s->scroll_end_pending && s->posts.head == s->posts.tail;
+            && !s->scroll_end_pending && !s->scroll_end_move_pending && s->posts.head == s->posts.tail;
         bool bounded = custom && s->max_frames > 0;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
@@ -1607,7 +1621,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         if (n > 0 || !bounded) return n;
         pthread_mutex_lock(&s->mu);
         bool still_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
-            && !s->scroll_end_pending && s->posts.head == s->posts.tail;
+            && !s->scroll_end_pending && !s->scroll_end_move_pending && s->posts.head == s->posts.tail;
         if (ui_shell_core_is_closing(&s->core) || !still_empty || s->max_frames <= 0) {
             pthread_mutex_unlock(&s->mu);
             return 0;
@@ -1630,7 +1644,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
     bool inbox_empty = s->head == s->tail && !s->quit_pending && !s->ev_hidden_pending
-        && !s->scroll_end_pending;
+        && !s->scroll_end_pending && !s->scroll_end_move_pending;
     bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
@@ -2440,6 +2454,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->scroll_end_pending = false;
     s->scroll_end_mods = 0u;
     s->scroll_end_ns = 0uLL;
+    s->scroll_end_move_pending = false;
+    s->scroll_end_move = (HostEvent){ 0 };
     s->repaint_pending = false;
     s->repaint_turn = 0u;
     for (uint32_t src = s->head; src != s->tail; src = (src + 1u) % INBOX_CAP) {

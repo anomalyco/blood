@@ -297,6 +297,8 @@ typedef struct LinuxShell {
     bool      scroll_end_pending; // latched terminal EV_SCROLL (ENDED/CANCELLED) on saturation
     uint32_t  scroll_end_mods;
     uint64_t  scroll_end_ns;
+    bool      scroll_end_move_pending; // latest EV_MOVE held behind scroll_end_pending
+    HostEvent scroll_end_move;
     LinuxPosts posts;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     UiLinuxA11y *a11y;
