@@ -141,7 +141,12 @@ priv fn unit_input_fill_module(mut m: BirModule, input: UnitInput, f: BirFunctio
     for ci in 0..input.callees.len() {
         let cc = input.callees[ci]
         m.functions.push(BirFunctionEntry { def: cc.def, function: callee_stub_fn(cc) })
-        m.callee_effects.insert(cc.def, FnEffect { memory: cc.memory, willreturn: cc.willreturn })
+        let eff = if cc.fails_unwind {
+            FnEffect {}
+        } else {
+            FnEffect { memory: cc.memory, willreturn: cc.willreturn }
+        }
+        m.callee_effects.insert(cc.def, eff)
     }
     push_unit_const_headers(mut m, input.consts)
     m.services = [(s.slot, s.target) for s in input.services]
@@ -204,6 +209,12 @@ priv fn emit_unit_on_target(
     let m = unit_input_module_owned(mut input, f, self_called)
     let memo = unit_emit_memo_for(m, target, move syms)
     memo.arena_drops = Option<bool>.Some(true)
+    if input.fails_abi is FailsAbi.Unwind {
+        if input.fails_unwind { memo.fails_unwind_defs.push(self_def) }
+        for cc in input.callees {
+            if cc.fails_unwind { memo.fails_unwind_defs.push(cc.def) }
+        }
+    }
     begin_tracking(mut memo, target)
     if m.structs.len() > 0 || m.enums.len() > 0 { populate_nominal_layouts(m, mut memo) }
     let has_fails: bool = f.fails is Option.Some
@@ -286,7 +297,30 @@ priv fn emit_unit_body_in(
         e.memo.heap_clean.push(f.def)
     }
     let flags = unit_flags()
-    let abi = for_function(m, mut e.memo.abi, f)
+    let canon_abi = for_function(m, mut e.memo.abi, f)
+    let (abi, fu_ok_ty, fu_enum_def) = if input.fails_unwind {
+        let .Some(fen) = f.fails else {
+            fail BodyGap { reason: "fails_unwind unit missing fails enum" }
+        }
+        if !fails_unwind_enum_eligible(m, mut e.memo.abi, fen.def) {
+            fail BodyGap { reason: "fails_unwind unit result enum is not eligible" }
+        }
+        let ok_ty = fails_unwind_ok_ty(m, e.memo.abi, fen.def)
+            ?? fail BodyGap { reason: "fails_unwind unit missing Ok variant" }
+        (fails_unwind_fn_abi(m, mut e.memo.abi, canon_abi, ok_ty), Option.Some(ok_ty), fen.def)
+    } else {
+        (canon_abi.clone(), Option<u32>.None, 0u32)
+    }
+    let fu_callees: Vec<u32> = if input.fails_abi is FailsAbi.Unwind {
+        let out: Vec<u32> = []
+        if input.fails_unwind { out.push(f.def) }
+        for cc in input.callees {
+            if cc.fails_unwind { out.push(cc.def) }
+        }
+        out
+    } else {
+        []
+    }
     let strings = static_strings()
     let refs = empty_unit_refs()
     scan_unit_ops(m, mut e.memo, f, ops, mut strings, mut refs)?
@@ -325,7 +359,13 @@ priv fn emit_unit_body_in(
     f.counted = Option<FnOwnership>.None
     let run_linkage: IrLinkage = if input.internal_call_sites > 0u64 { IrLinkage.Internal } else { IrLinkage.Hidden }
     let eff_steps = effective_unit_steps(input.self_sym.unit_name, input.steps)
-    let run_decl_attrs = if input.steps is StepCount.Off { input.decl_attrs.clone() } else { "" }
+    let run_decl_attrs = if input.steps is StepCount.Off && !input.fails_unwind
+        && fu_callees.is_empty()
+    {
+        input.decl_attrs.clone()
+    } else {
+        ""
+    }
     let eff_mask: u16 = if input.monotonic_contracts { 0u16 } else { x86_target_feature_effective(target, input.target_attrs, input.simd_isa, f.target_features) }
     let box_prim = classify_std_box_primitive_in_module(m, f)
     let bp_kind: ClmulBoxPrimitive = if box_prim is .Some(_) { .Present } else { .Absent }
@@ -350,6 +390,9 @@ priv fn emit_unit_body_in(
             spin_loop_hint: unit_name_is_spin_loop_hint(input.self_sym.unit_name),
             frame_addr_def: unit_frame_address_def(input.callees),
             check_mode: if unit_name_is_test_skip(input.self_sym.unit_name) { .Skip } else { .Assert },
+            fails_unwind: input.fails_unwind,
+            phys_ret_ty: fu_ok_ty,
+            fails_unwind_callees: move fu_callees,
         },
         key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan,
         linkage: if spec { .Internal } else { run_linkage },
@@ -359,17 +402,42 @@ priv fn emit_unit_body_in(
         clmul_override: if spec { .Direct } else { .Auto },
         clmul_twin_callees: if spec { cdec.all_twins.clone() } else { [] },
     }
+    if input.fails_unwind && box_prim is .Some {
+        fail BodyGap { reason: "fails_unwind is not supported on std.Box primitives" }
+    }
     let body_def = match box_prim {
         .Some(prim) => emit_std_box_primitive(mut e, mut run, m, prim)?
         .None => emit_function(mut e, mut run, m)?
     }
+    let fu_state = std.mem.replace<FuEmitState>(mut run.state.fu, FuEmitState {})
     if eff_mask != 0 { body_def.attr_group = 16 + eff_mask }
-    let ret_sig = render_ret_signature(m, run.ctx.f.return_type, run.ctx.abi.ret)
+    let phys_rty = fu_ok_ty ?? run.ctx.f.return_type
+    let ret_sig = render_ret_signature(m, phys_rty, run.ctx.abi.ret)
     let bodies: Vec<EmitRow> = []
-    let clmul_attr = push_clmul_unit_bodies(
-        mut e, mut run, m, move body_def, ret_sig, run_linkage,
-        cdec.all_twins, move clmul_action, mut bodies,
-    )?
+    let clmul_attr = if input.fails_unwind {
+        let ok_ty = fu_ok_ty ?? fail BodyGap { reason: "fails_unwind unit missing Ok type" }
+        let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
+        let uw_sym = body_def.sym.clone()
+        body_def.ret = ret_sig
+        bodies.push(fn_def_row(move body_def))
+        let wrap = build_fail_unwind_wrapper(m, mut e.memo, FuWrapperSpec {
+            fn_sym, uw_sym, linkage: run_linkage,
+            canon_abi, uw_abi: run.ctx.abi.clone(),
+            rty: run.ctx.f.return_type, ok_ty, enum_def: fu_enum_def,
+            cold: run.ctx.f.cold, inline_never: run.ctx.f.inline_never,
+        })?
+        bodies.push(fn_def_row(move wrap))
+        fu_state.need.unwind_fn = true
+        fu_state.need.catch_pad = true
+        fu_state.has_invoke = true
+        fu_state.need_trap = true
+        ClmulAttributeNeed.None
+    } else {
+        push_clmul_unit_bodies(
+            mut e, mut run, m, move body_def, ret_sig, run_linkage,
+            cdec.all_twins, move clmul_action, mut bodies,
+        )?
+    }
     if input.function.export_name is .Some(c_name) && (input.function.target_mask & blood.target_os_bit(target_os_tag(target))) != 0 {
         let wasm_internal = is_internal_export_sym(c_name)
         let fn_sym = memo_fn_symbol(m, e.memo, run.ctx.f.def)?
@@ -435,6 +503,8 @@ priv fn emit_unit_body_in(
     let render = UnitRender {
         refs, strings, bodies, glue, helpers, ops: all_ops,
         leaf_defs, own_ops_len, clmul_attr,
+        fu_need: fu_state.need, fu_has_invoke: fu_state.has_invoke,
+        fu_need_trap: fu_state.need_trap, fu_callees: fu_state.used_callees,
     }
     let em = finish_fn_unit_in(input, m, mut e, mut render, native_checks)?
     for key in move fresh_glue { shard_glue.insert(move key); () }
@@ -930,6 +1000,10 @@ pub struct UnitRender {
     pub leaf_defs: Vec<u32>,
     pub own_ops_len: u64 = 0u64,
     priv clmul_attr: ClmulAttributeNeed = .None,
+    priv fu_need: FailUnwindAttrNeed = FailUnwindAttrNeed {},
+    priv fu_has_invoke: bool = false,
+    priv fu_need_trap: bool = false,
+    priv fu_callees: Vec<u32> = [],
 }
 
 priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts: UnitRender, native_checks: bool) -> UnitEmission fails { BodyGap } {
@@ -956,11 +1030,23 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
         }
     } else { base_unit_c_decls_for(target) }
     // Every trap a `signal_safe` or `TrapMode.Abort` body or entry raises is [[SIGNAL_TRAP_IR]].
-    if input.function.signal_safe || input.trap is TrapMode.Abort {
+    if input.function.signal_safe || input.trap is TrapMode.Abort || parts.fu_need_trap {
         c_decls.push(c_decl("llvm.trap", DECL_TRAP))
         sort_and_dedup(mut c_decls)?
     }
+    if parts.fu_need.raise_call {
+        c_decls.push(decl_row("@__blood_fail_raise", DECL_FAIL_RAISE.clone()))
+    }
+    if parts.fu_has_invoke {
+        c_decls.push(decl_row("@__blood_fail_take", DECL_FAIL_TAKE.clone()))
+        c_decls.push(decl_row("@__blood_eh_personality", DECL_FAIL_PERSONALITY.clone()))
+    }
     push_unit_callee_decl_rows(mut c_decls, m, mut e.memo, parts.refs.callees, input.function.def, parts.leaf_defs)?
+    if !parts.fu_callees.is_empty() {
+        push_unit_uw_callee_decl_rows(
+            mut c_decls, m, mut e.memo, parts.fu_callees, input.function.def,
+        )?
+    }
     if parts.refs.consts.len() > 0u64 {
         let use_idx = m.consts.len() > DEDUP_SET_THRESHOLD
         if use_idx && e.memo.module_consts.rows.len() == 0u64 && e.memo.module_consts.extra.len() == 0u64 {
@@ -1021,6 +1107,10 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
     rows.append_move(std.mem.take(mut parts.helpers))
     push_unit_attr_rows(mut rows, unit_unwind_for(target, input.apple_objc, input.rt_mode), target, unit_locate_mode(input), input.target_attrs, input.sanitizer)
     if eff_mask != 0u16 { push_unit_feature_attr_row(mut rows, eff_mask, unit_unwind_for(target, input.apple_objc, input.rt_mode), target, unit_locate_mode(input), input.target_attrs, input.sanitizer) }
+    push_fail_unwind_attr_rows(
+        mut rows, parts.fu_need, target, unit_locate_mode(input),
+        input.target_attrs, input.sanitizer,
+    )
     if parts.clmul_attr is .Needed {
         rows.push(format_unit_attr_row(
             CLMUL_ATTR_GROUP, unit_unwind_for(target, input.apple_objc, input.rt_mode),
