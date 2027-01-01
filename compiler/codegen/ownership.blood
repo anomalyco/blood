@@ -204,7 +204,7 @@ priv fn op_is_operand_barrier(op: BirOp) -> bool {
         | BirOp.RtFree { .. } | BirOp.RtFreeGuarded { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. }
         | BirOp.RtStateSet { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. }
         | BirOp.AtomicCmpXchg { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. } | .VolatileLoad | .VolatileStore | BirOp.Park { .. } | BirOp.SwapPlaces { .. }
-        | .Fork
+        | .Fork | .CellLendMut
         | BirOp.BufIntoStr { .. } | BirOp.VolatileZero { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. } => true,
     }
 }
@@ -275,9 +275,13 @@ pub const CHECK_F32: u64 = 6
 pub const CHECK_F64: u64 = 7
 pub const CHECK_OTHER: u64 = 8
 
+/// Shared recursion-depth cap for `bir_rt_bind_value_ok` and `bir_cell_lend_elem_ok`.
 priv const BIR_RT_BIND_DEPTH: u64 = 64
 
-/// One queued nominal row visited behind `View`/`Slice`, paired with its entry depth.
+@derive(Copy)
+priv enum BirElemPolicy { RtBind, CellLend }
+
+/// One queued nominal row visited by `bir_elem_ok`, paired with its entry depth.
 @derive(Copy)
 priv struct RtBindNominal { row: u64, is_enum: bool, depth: u64 }
 
@@ -285,7 +289,9 @@ priv struct RtBindNominal { row: u64, is_enum: bool, depth: u64 }
 /// cycle detection (`1` active, `2` verified) and enqueues each resolved nominal once in `queue`.
 /// Separating nominal expansion from the structural DFS ensures guarded cycles crossing a `Struct`
 /// or `Enum` are accepted while every unguarded structural cycle is rejected in linear time.
-priv fn bir_rt_bind_elem_scan(
+/// `CellLend` also rejects `View`/`Slice` while allowing `@interior_mut` structs.
+priv fn bir_elem_scan(
+    policy: BirElemPolicy,
     m: BirModule,
     memo: AbiMemo,
     ty: u32,
@@ -299,10 +305,13 @@ priv fn bir_rt_bind_elem_scan(
     match m.types[i] {
         .Unit | .Bool | .Scalar | .Simd | .Str => return true
         .Mut | .Fn | .Closure | .RuntimeCell => return false
+        .View | .Slice => if policy is .CellLend { return false }
         .Struct { def } => {
             let .Some(si) = memo_struct_row(memo, def) else { return false }
             let su = si.to_u64()
-            if su >= m.structs.len() || m.structs[su].interior_mut { return false }
+            if su >= m.structs.len() || (policy is .RtBind && m.structs[su].interior_mut) {
+                return false
+            }
             if visited_nom.insert(su << 1u64) { queue.push(RtBindNominal { row: su, is_enum: false, depth }) }
             return true
         }
@@ -313,7 +322,7 @@ priv fn bir_rt_bind_elem_scan(
             if visited_nom.insert((eu << 1u64) | 1u64) { queue.push(RtBindNominal { row: eu, is_enum: true, depth }) }
             return true
         }
-        .View | .Slice | .Buf | .Array | .Tuple => ()
+        .Buf | .Array | .Tuple => ()
     }
     match color.lookup(ty) {
         .Some(1u8) => return false
@@ -323,14 +332,47 @@ priv fn bir_rt_bind_elem_scan(
     color.insert(ty, 1u8)
     let ok = match m.types[i] {
         .View { elem } | .Slice { elem } | .Buf { elem } | .Array { elem, .. } =>
-            bir_rt_bind_elem_scan(m, memo, elem, depth + 1u64, mut color, mut visited_nom, mut queue)
+            bir_elem_scan(policy, m, memo, elem, depth + 1, mut color, mut visited_nom, mut queue)
         .Tuple { items } => for it in items {
-            if !bir_rt_bind_elem_scan(m, memo, it, depth + 1u64, mut color, mut visited_nom, mut queue) { break false }
+            if !bir_elem_scan(
+                policy, m, memo, it, depth + 1, mut color, mut visited_nom, mut queue,
+            ) { break false }
         } else { true }
         .Unit | .Bool | .Scalar | .Simd | .Str | .Mut | .Fn | .Closure | .RuntimeCell | .Struct | .Enum => false
     }
     if ok { color.insert(ty, 2u8) }
     ok
+}
+
+priv fn bir_elem_ok(policy: BirElemPolicy, m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    let color = Map.new<u32, u8>()
+    let visited_nom = Set.new<u64>()
+    let queue: Vec<RtBindNominal> = []
+    if !bir_elem_scan(policy, m, memo, ty, 0, mut color, mut visited_nom, mut queue) {
+        return false
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let item = queue[qi]
+        qi += 1
+        let next_depth = item.depth + 1u64
+        if item.is_enum {
+            for v in m.enums[item.row].variants {
+                for fd in v.fields {
+                    if !bir_elem_scan(
+                        policy, m, memo, fd.ty, next_depth, mut color, mut visited_nom, mut queue,
+                    ) { return false }
+                }
+            }
+        } else {
+            for fd in m.structs[item.row].fields {
+                if !bir_elem_scan(
+                    policy, m, memo, fd.ty, next_depth, mut color, mut visited_nom, mut queue,
+                ) { return false }
+            }
+        }
+    }
+    true
 }
 
 /// Whether `ty` (behind `View`/`Slice`, mirroring `rt_bind_elem_ok` in
@@ -340,28 +382,16 @@ priv fn bir_rt_bind_elem_scan(
 /// `Str`, `Buf`, non-copy, linear, and guarded recursive nominals remain allowed because the outer
 /// borrow is shared and non-owning; the caller checks inline copyability and linearity separately.
 priv fn bir_rt_bind_elem_ok(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
-    let color = Map.new<u32, u8>()
-    let visited_nom = Set.new<u64>()
-    let queue: Vec<RtBindNominal> = []
-    if !bir_rt_bind_elem_scan(m, memo, ty, 0u64, mut color, mut visited_nom, mut queue) { return false }
-    let qi: u64 = 0
-    while qi < queue.len() {
-        let item = queue[qi]
-        qi += 1
-        let next_depth = item.depth + 1u64
-        if item.is_enum {
-            for v in m.enums[item.row].variants {
-                for fd in v.fields {
-                    if !bir_rt_bind_elem_scan(m, memo, fd.ty, next_depth, mut color, mut visited_nom, mut queue) { return false }
-                }
-            }
-        } else {
-            for fd in m.structs[item.row].fields {
-                if !bir_rt_bind_elem_scan(m, memo, fd.ty, next_depth, mut color, mut visited_nom, mut queue) { return false }
-            }
-        }
-    }
-    true
+    bir_elem_ok(.RtBind, m, memo, ty)
+}
+
+/// Whether `ty` is a valid BIR payload type for `BirOp.CellLendMut` (mirroring the structural
+/// walk of `blood.own.is_cell_lendable`): transitively free of `View`, `Slice`, `Mut`, `Fn`,
+/// `Closure`, `RuntimeCell`, unresolved or out-of-range rows, unguarded structural cycles, and
+/// depth >= `BIR_RT_BIND_DEPTH`. `Str`, `Buf`, non-copy, linear, `@interior_mut`, and guarded
+/// recursive nominals remain allowed.
+pub fn bir_cell_lend_elem_ok(m: BirModule, memo: AbiMemo, ty: u32) -> bool {
+    bir_elem_ok(.CellLend, m, memo, ty)
 }
 
 priv fn bir_rt_bind_walk(m: BirModule, memo: AbiMemo, ty: u32, depth: u64, mut seen: Vec<u32>, mut ok_walk: Set<u32>, mut saw_ref: bool) -> bool {
