@@ -8,8 +8,8 @@ Pure-Blood concurrent streaming file uploads and downloads built on `s3`, `http.
 
 `put_file` and `get_to_file` declare
 `needs { http.Client, crypto.Crypto, std.sys.Clock, std.sys.Fs, std.tasks.Tasks }` and
-`fails { s3.Error, std.sys.IoError }`. This package never opens sockets directly; `package.blood`
-lists the sibling capabilities solely to satisfy its `s3` and `http` dependency ceiling.
+`fails { s3.Error, std.sys.IoError }`. This package never opens sockets directly and declares only `caps: [.Clock, .Fs, .Scheduler]`
+(depending on the pure `http` contract package, `s3`, and `schedule`).
 
 ## Usage
 
@@ -47,6 +47,6 @@ let meta = s3.transfer.get_to_file(client, "example-bucket", "data/archive.bin",
   failures where `err.retryable` is `true` (`RateLimited`,
   `Service` with a retryable HTTP status per `http.is_retryable_status` or embedded `InternalError` / `ServiceUnavailable`, and retryable
   `Transport` failures per `http.ClientError.is_retryable()`) are retried up to `max_attempts` using
-  capped exponential backoff (`http.retry_delay_ms`) and `std.sys.Clock.sleep`, stopping when the
+  capped exponential backoff (`schedule.sat_shl_u64`) and `std.sys.Clock.sleep`, stopping when the
   task scope is cancelled. `std.sys.IoError`, `Cancelled`, `PreconditionFailed`, TLS, and other
   non-retryable S3 errors are never retried.

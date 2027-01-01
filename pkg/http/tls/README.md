@@ -6,9 +6,8 @@
 Pure-Blood client TLS provider (`http.tls.Live`) implementing `pkg/http`'s
 `service http.Tls` over `pkg/tls/io` and `pkg/tls`.
 
-Callers using `service http.Tls` (such as `http.HttpStream`) that provide `http.TlsNone`
-omit the native TLS transport (note: host validation still reuses `tls.ServerName.parse`,
-and `http.ClientFetch`, `http.H2Socket`, and `http.accept_tls` still depend on `pkg/tls` and
+Callers using `service http.Tls` (such as `http.client.HttpStream`) that provide `http.TlsNone`
+omit the native TLS transport (note: `http.client.ClientFetch`, `http.client.H2Socket`, and `http.client.accept_tls` still depend on `pkg/tls` and
 `pkg/tls/io` directly);
 callers that
 want TLS 1.3 provide `http.tls.Live` alongside the host (or simulated)
@@ -20,7 +19,7 @@ want TLS 1.3 provide `http.tls.Live` alongside the host (or simulated)
 - `std.sys.Random`
 - `std.sys.TlsRoots`
 
-The package declares the `caps` ceiling of its `http` dependency (see
+The package declares the `caps` ceiling of its `http.client` dependency (see
 `package.blood`, with no `provide` sites of its own) and zero FFI: every OS interaction passes through
 those explicit service requirements.
 
