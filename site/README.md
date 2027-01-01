@@ -4,13 +4,13 @@ Built in pure Blood on [`anomalyco/blood-web`](https://github.com/anomalyco/bloo
 
 ## Build
 
-Requires Blood `0.0.23`, `clang`, and `lld` (`wasm-ld`):
+Requires Blood `0.0.28`, `clang`, and `lld` (`wasm-ld`):
 
 ```sh
 sh site/build.sh
 ```
 
-Outputs `site/dist/assets/` and `site/dist/worker/` (matching `site/thermite.js`). Set `BLOOD_WEB_DIR` to point at a local `blood-web` checkout instead of fetching the pinned commit. Set `CHANGELOG_GITHUB_JSON` to a saved GitHub Releases API JSON array (and optional `EXPECTED_RELEASE_TAG=vX.Y.Z`) to overlay newer published stable releases onto `../releases/v*.md` when building `/changelog`; the build fails if the JSON is invalid or the expected tag is missing.
+Outputs `site/dist/assets/` and `site/dist/worker/` (matching `site/thermite.js`). Set `BLOOD_WEB_DIR` to copy a local `blood-web` checkout into `site/.blood-web` on each run instead of fetching the pinned commit. Set `CHANGELOG_GITHUB_JSON` to a saved GitHub Releases API JSON array (and optional `EXPECTED_RELEASE_TAG=vX.Y.Z`) to overlay newer published stable releases onto `../releases/v*.md` when building `/changelog`; the build fails if the JSON is invalid or the expected tag is missing.
 
 ## Layout
 
