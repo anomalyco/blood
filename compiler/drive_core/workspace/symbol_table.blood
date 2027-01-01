@@ -1,13 +1,16 @@
 /// Single packed, content-addressed cache of pure `file_bytes -> (names, exports)` FFI symbol
-/// summaries for checkout files whose digests were already captured as regular non-symlink files.
+/// summaries for both captured checkout files and directly read sources.
 ///
 /// Stored at `<ffi-symbols>/table.v1` and keyed by `(BinaryIdentity.image, ContentDigest)` using
-/// `blood.ingest.source_digest` (no new hash domain, no filesystem timestamp shortcuts). Admission
-/// decisions (`ffi.symbols`, `allow_callbacks`, `trust`, `purpose`, `test_only`) are never stored;
-/// callers always check them live against the current manifest.
+/// `blood.ingest.source_digest` (no new hash domain, no filesystem timestamp shortcuts). Only
+/// `walk_root is .Checkout`, non-external files with a caller-supplied digest from checkout capture
+/// skip reading `pkg_file_text` on a warm hit; every other caller reads `pkg_file_text` first and
+/// consults `table.v1` only for marker-bearing files using the digest of the bytes just read.
+/// Admission decisions (`ffi.symbols`, `allow_callbacks`, `trust`, `purpose`, `test_only`) are
+/// never stored; callers always check them live against the current manifest.
 namespace blood.drive_core
 
-/// Filename of the packed checkout FFI symbol summary table inside `FFI_SYMBOLS_SUBDIR`.
+/// Filename of the packed FFI symbol summary table inside `FFI_SYMBOLS_SUBDIR`.
 priv const PKG_SYMBOL_TABLE_FILE: str = "table.v1"
 
 /// On-disk wire version for `PkgSymbolTableWire`. Any other value is treated as a clean miss.
@@ -31,9 +34,10 @@ priv struct PkgSymbolTableWire {
     priv marked: Vec<PkgSymbolRow>
 }
 
-/// Per-resolver packed FFI symbol summary table, loaded lazily on the first eligible checkout file
-/// and flushed atomically once per `resolve_scoped` call when new entries were recorded.
+/// Packed FFI symbol summary table, loaded lazily on the first eligible lookup and flushed
+/// atomically once per gate/resolve pass when new entries were recorded.
 priv struct PkgSymbolTable {
+    priv cache: Option<(str, blood.Hash)> = .None
     priv digests: Option<Map<str, blood_core.ContentDigest>> = .None
     priv root_aligned: bool = true
     priv loaded: bool = false
@@ -45,15 +49,16 @@ priv struct PkgSymbolTable {
     /// Non-empty `(names, exports)` summaries keyed by source digest.
     priv marked: Map<blood_core.ContentDigest, (Vec<str>, Vec<str>)> =
         Map.new<blood_core.ContentDigest, (Vec<str>, Vec<str>)>()
-    /// Lazily precomputed `pkg_src` roots for `found` (avoids `O(files * pkgs)` `pkg_fold_dir`).
-    priv src_roots: Vec<str> = []
-    /// Per-member flag: `true` when another member can win `pkg_home_in_roots` over `src_roots[k]`
-    /// (a strictly longer root beneath `src_roots[k]`, or an equal root at an earlier index).
-    priv src_has_rival: Vec<bool> = []
+    /// Lazily built `O(N)` root-prefix index for a multi-member `found` slice (avoids
+    /// `O(files * pkgs)` `pkg_fold_dir` and pairwise rival scans).
+    priv root_index: Option<blood.ingest.PkgRootIndex> = .None
+    priv root_index_len: u64 = 0
 }
 
-/// Equivalent to `pkg_home_of(found, path) == .Some(index)`, caching folded `pkg_src` roots and
-/// rival flags once per resolver so disjoint members check in `O(1)` with zero per-file allocation.
+/// Equivalent to `pkg_home_of(found, path) == .Some(index)`. Multi-member slices reuse one lazily
+/// built `blood.ingest.PkgRootIndex` (`O(N)` build, zero per-file allocation); single-member slices
+/// are checked directly so callers reusing one table across distinct singleton trees (such as
+/// `locked_cache.blood`) never observe a stale root.
 priv fn pkg_symbol_table_owns_file(
     mut t: PkgSymbolTable,
     found: Vec<PkgFound>,
@@ -62,34 +67,20 @@ priv fn pkg_symbol_table_owns_file(
 ) -> bool {
     let n = found.len()
     if index >= n { return false }
-    if t.src_roots.len() != n {
-        let roots = pkg_src_roots(found)
-        let rivals = Vec.with_capacity<bool>(n)
-        for k in 0..n {
-            let own = roots[k]
-            let own_len = own.len()
-            let rival = for i in 0..n {
-                if i == k { continue }
-                let other = roots[i]
-                let beats = other.len() > own_len || (i < k && other.len() == own_len)
-                if beats && pkg_src_holds(own, other) { break true }
-            } else { false }
-            rivals.push(rival)
-        }
-        t.src_roots = move roots
-        t.src_has_rival = move rivals
-    }
     let start = pkg_home_norm_start(path) ?? return false
     let norm = path[start..path.len()]
-    if t.src_has_rival[index] {
-        return pkg_home_in_roots_norm(t.src_roots.view_of(), norm) is .Some(home) && home == index
+    if n == 1 {
+        return pkg_src_holds(pkg_src(found[0].dir, found[0].manifest.src), norm)
     }
-    pkg_src_holds(t.src_roots[index], norm)
-}
-
-/// Construct an empty, inactive `PkgSymbolTable` (zero heap allocations).
-priv fn pkg_symbol_table_new() -> PkgSymbolTable {
-    PkgSymbolTable {}
+    if t.root_index is .None || t.root_index_len != n {
+        let roots = pkg_src_roots(found)
+        t.root_index = .Some(blood.ingest.PkgRootIndex.from_roots(roots.view_of()))
+        t.root_index_len = n
+    }
+    match t.root_index {
+        .Some(idx) => idx.slot_of_norm(norm) == .Some(index)
+        .None => false
+    }
 }
 
 /// Attach checkout-relative source digests (from a regular, non-symlink checkout capture).
@@ -104,14 +95,16 @@ priv fn pkg_symbol_table_set_digests(
     t.digests = .Some(move digests)
 }
 
-/// Drop attached digests when `pkg_root_above` resolved a different directory than `root`, since
-/// caller-supplied relative paths are only guaranteed to match `root`.
-priv fn pkg_symbol_table_align_root(
+/// Bind `cache` and drop attached digests when `pkg_root_above` resolved a different directory
+/// than `root`, since caller-supplied relative paths are only guaranteed to match `root`.
+priv fn pkg_symbol_table_init(
     mut t: PkgSymbolTable,
     disk: Disk,
     root: str,
     clean: str,
+    cache: Option<(str, blood.Hash)>,
 ) needs { std.os.Libc } {
+    t.cache = cache.clone()
     let raw = pkg_clean(root)
     let start = pkg_walk_start_in(pkg_walk_mode(disk), raw) ?? raw
     if clean != start {
@@ -126,24 +119,9 @@ priv fn pkg_source_content_digest(text: str) -> blood_core.ContentDigest {
     blood_core.ContentDigest { a: h.a, b: h.b, c: h.c, d: h.d }
 }
 
-/// Validated `(dir, image)` cache target, or `.None` when caching is disabled.
-priv fn pkg_symbol_table_target(cache: Option<(str, blood.Hash)>) -> Option<(str, blood.Hash)> {
-    let .Some((dir, image)) = cache else { return .None }
-    if dir == "" || image.eq(blood.zero_hash()) { return .None }
-    .Some((dir.clone(), image))
-}
-
-/// Binary search over a strictly sorted slice of `ContentDigest`s.
-priv fn pkg_digest_bsearch(sorted: [blood_core.ContentDigest], target: blood_core.ContentDigest) -> bool {
-    let lo: u64 = 0
-    let hi: u64 = sorted.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let cur = sorted[mid]
-        if cur == target { return true }
-        if cur < target { lo = mid + 1 } else { hi = mid }
-    }
-    false
+/// Whether `cache` names a usable non-empty directory and non-zero compiler image digest.
+priv fn pkg_symbol_table_active(cache: Option<(str, blood.Hash)>) -> bool {
+    cache is .Some((dir, image)) && dir != "" && !image.eq(blood.zero_hash())
 }
 
 /// Merge two sorted `ContentDigest` slices into one strictly sorted `Vec`, omitting duplicates
@@ -173,32 +151,33 @@ priv fn pkg_merge_empty_digests(
     out
 }
 
-/// Load `<dir>/table.v1` at most once per resolver. Missing, symlinked, non-regular, oversized,
-/// wrong-version, wrong-image, unsorted, or overlapping tables are treated as a clean miss.
+/// Ensure `<dir>/table.v1` has been loaded at most once when `t.cache` is active. Returns `true`
+/// when caching is active; missing, symlinked, non-regular, oversized, wrong-version, wrong-image,
+/// unsorted, or overlapping tables are treated as a clean miss.
 priv fn pkg_symbol_table_ensure_loaded(
     mut t: PkgSymbolTable,
     mut disk: Disk,
-    dir: str,
-    image: blood.Hash,
-) needs { std.os.Libc } {
-    if t.loaded { return }
+) -> bool needs { std.os.Libc } {
+    if !pkg_symbol_table_active(t.cache) { return false }
+    if t.loaded { return true }
     t.loaded = true
+    let .Some((dir, image)) = t.cache.clone() else { return false }
     let file = join_root_rel(dir, PKG_SYMBOL_TABLE_FILE)
-    let .Some(raw) = (try pkg_file_raw(mut disk, file)).ok() else { return }
+    let .Some(raw) = (try pkg_file_raw(mut disk, file)).ok() else { return true }
     let .Some(wire) = (try blood.codec.unpack_bytes<PkgSymbolTableWire>(raw.view_of())).ok() else {
-        return
+        return true
     }
-    if wire.version != PKG_SYMBOL_TABLE_VERSION || !wire.image.eq(image) { return }
-    if wire.empty.len() > PKG_SYMBOL_TABLE_MAX_ENTRIES { return }
-    if wire.marked.len() > PKG_SYMBOL_TABLE_MAX_ENTRIES - wire.empty.len() { return }
+    if wire.version != PKG_SYMBOL_TABLE_VERSION || !wire.image.eq(image) { return true }
+    if wire.empty.len() > PKG_SYMBOL_TABLE_MAX_ENTRIES { return true }
+    if wire.marked.len() > PKG_SYMBOL_TABLE_MAX_ENTRIES - wire.empty.len() { return true }
     for i in 1..wire.empty.len() {
-        if !(wire.empty[i - 1] < wire.empty[i]) { return }
+        if !(wire.empty[i - 1] < wire.empty[i]) { return true }
     }
     for i in 0..wire.marked.len() {
         let row = wire.marked[i]
-        if i > 0 && !(wire.marked[i - 1].digest < row.digest) { return }
-        if row.names.len() == 0 && row.exports.len() == 0 { return }
-        if pkg_digest_bsearch(wire.empty.view_of(), row.digest) { return }
+        if i > 0 && !(wire.marked[i - 1].digest < row.digest) { return true }
+        if row.names.len() == 0 && row.exports.len() == 0 { return true }
+        if (try wire.empty.binary_search(row.digest)) is .Ok { return true }
     }
     let PkgSymbolTableWire { empty, marked: rows, .. } = move wire
     let marked = Map.with_capacity<blood_core.ContentDigest, (Vec<str>, Vec<str>)>(rows.len())
@@ -208,19 +187,20 @@ priv fn pkg_symbol_table_ensure_loaded(
     }
     t.empty = move empty
     t.marked = move marked
+    true
 }
 
 /// Look up `digest` in the loaded table; returns `([], [])` with no allocation on negative hits.
 priv fn pkg_symbol_table_lookup(
     t: PkgSymbolTable,
     digest: blood_core.ContentDigest,
-    need_exports: bool,
+    collect: GateExportCollect,
 ) -> Option<(Vec<str>, Vec<str>)> {
     if t.marked.get_view(digest) is .Some(pair) {
-        let exports: Vec<str> = if need_exports { pair.1.clone() } else { [] }
+        let exports: Vec<str> = if collect is .Collect { pair.1.clone() } else { [] }
         return .Some((pair.0.clone(), move exports))
     }
-    if pkg_digest_bsearch(t.empty.view_of(), digest) || t.added_empty.contains(digest) {
+    if (try t.empty.binary_search(digest)) is .Ok || t.added_empty.contains(digest) {
         return .Some(([], []))
     }
     .None
@@ -228,7 +208,7 @@ priv fn pkg_symbol_table_lookup(
 
 /// Record a verified `([], [])` summary for `digest`.
 priv fn pkg_symbol_table_record_empty(mut t: PkgSymbolTable, digest: blood_core.ContentDigest) {
-    if t.marked.contains(digest) || pkg_digest_bsearch(t.empty.view_of(), digest) { return }
+    if t.marked.contains(digest) || (try t.empty.binary_search(digest)) is .Ok { return }
     if t.added_empty.insert(digest) { t.dirty = true }
 }
 
@@ -248,8 +228,8 @@ priv fn pkg_symbol_table_record(
     t.dirty = true
 }
 
-/// Retain live checkout digests when `empty + marked` exceeds `max_entries`, then cap to
-/// `max_entries` (keeping `marked` first) while preserving strict ascending order.
+/// Retain live checkout digests (when supplied) once `empty + marked` exceeds `max_entries`, then
+/// cap to `max_entries` (keeping `marked` first) while preserving strict ascending order.
 priv fn pkg_symbol_table_prune(
     move empty: Vec<blood_core.ContentDigest>,
     move marked: Vec<blood_core.ContentDigest>,
@@ -259,17 +239,20 @@ priv fn pkg_symbol_table_prune(
     if empty.len() <= max_entries && marked.len() <= max_entries - empty.len() {
         return (move empty, move marked)
     }
-    let live = Set.new<blood_core.ContentDigest>()
-    if digests is .Some(map) {
+    let (out_empty, out_marked) = if digests is .Some(map) {
+        let live = Set.new<blood_core.ContentDigest>()
         for d in map.values_view() { let _ = live.insert(d) }
-    }
-    let out_marked: Vec<blood_core.ContentDigest> = []
-    for d in marked.view_of() {
-        if live.contains(d) { out_marked.push(d) }
-    }
-    let out_empty: Vec<blood_core.ContentDigest> = []
-    for d in empty.view_of() {
-        if live.contains(d) { out_empty.push(d) }
+        let km: Vec<blood_core.ContentDigest> = []
+        for d in marked.view_of() {
+            if live.contains(d) { km.push(d) }
+        }
+        let ke: Vec<blood_core.ContentDigest> = []
+        for d in empty.view_of() {
+            if live.contains(d) { ke.push(d) }
+        }
+        (move ke, move km)
+    } else {
+        (move empty, move marked)
     }
     if out_marked.len() > max_entries { out_marked.truncate(max_entries) }
     let rem = max_entries - out_marked.len()
@@ -281,10 +264,9 @@ priv fn pkg_symbol_table_prune(
 priv fn pkg_symbol_table_flush(
     mut t: PkgSymbolTable,
     mut disk: Disk,
-    cache: Option<(str, blood.Hash)>,
 ) needs { std.os.Libc } {
-    if !t.dirty { return }
-    let .Some((dir, image)) = pkg_symbol_table_target(cache) else { return }
+    if !t.dirty || !pkg_symbol_table_active(t.cache) { return }
+    let .Some((dir, image)) = t.cache.clone() else { return }
     let added = t.added_empty.items_view().to_vec()
     added.sort()
     let sorted_empty = pkg_merge_empty_digests(t.empty.view_of(), added.view_of(), t.marked)
@@ -322,19 +304,54 @@ priv fn pkg_symbol_table_flush(
     t.dirty = false
 }
 
+/// Parse `text` and record its `(names, exports)` summary under `digest` in `t`. Parse failures
+/// are never recorded.
+priv fn pkg_symbol_table_parse_and_record(
+    mut t: PkgSymbolTable,
+    digest: blood_core.ContentDigest,
+    text: str,
+    rel: str,
+    collect: GateExportCollect,
+) -> (Vec<str>, Vec<str>) fails { WorkspaceFault } {
+    let (names, exports) = pkg_source_symbol_split(text, rel)?
+    pkg_symbol_table_record(mut t, digest, names, exports)
+    if collect is .Collect { (move names, move exports) } else { (move names, []) }
+}
+
+/// Summarize already-read `text` through `t` (`table.v1`) when `t.cache` is active, or parse
+/// directly when disabled. Empty summaries are recorded; parse failures are never recorded.
+priv fn pkg_symbol_table_summarize_text(
+    mut t: PkgSymbolTable,
+    mut disk: Disk,
+    text: str,
+    rel: str,
+    collect: GateExportCollect,
+) -> (Vec<str>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault } {
+    if pkg_symbol_table_ensure_loaded(mut t, mut disk) {
+        let digest = pkg_source_content_digest(text)
+        if pkg_symbol_table_lookup(t, digest, collect) is .Some(hit) { return hit }
+        return pkg_symbol_table_parse_and_record(mut t, digest, text, rel, collect)?
+    }
+    if collect is .Collect {
+        pkg_source_symbol_split(text, rel)?
+    } else {
+        (pkg_source_symbols(text, rel)?, [])
+    }
+}
+
 /// Resolve the pure `(names, exports)` FFI symbol summary for one file visited by
-/// `pkg_symbols_gate_with_table`. Only `walk_root is .Checkout`, non-external paths with an
-/// already-captured content digest and an active `(dir, image)` cache consult `sym_table`; every
-/// miss, untracked/new file, external package, or disabled-cache call reads `pkg_file_text`.
-/// Misses record under the digest of the exact bytes read so a concurrent edit cannot mismatch.
+/// `pkg_symbols_gate_inner` or `pkg_collect_exports_split`. Only `walk_root is .Checkout`,
+/// non-external paths with an already-captured content digest and an active cache skip reading
+/// `pkg_file_text` on a warm hit; on a captured-digest miss, the reread bytes must match the
+/// captured digest or the gate refuses so admission never depends on cache warmth. Every other
+/// caller reads `pkg_file_text` and consults `table.v1` only for marker-bearing files.
 priv fn pkg_gate_file_symbols(
     mut disk: Disk,
-    cache: Option<(str, blood.Hash)>,
     clean: str,
     rel: str,
     walk_root: PkgWalkRoot,
     package_cache: Option<str>,
-    need_exports: bool,
+    collect: GateExportCollect,
     mut sym_table: PkgSymbolTable,
 ) -> (Vec<str>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault } {
     let captured_opt: Option<blood_core.ContentDigest> =
@@ -344,54 +361,27 @@ priv fn pkg_gate_file_symbols(
                 .None => .None
             }
         } else { .None }
-    if captured_opt is .Some(captured)
-        && cache is .Some((dir, image)) && dir != "" && !image.eq(blood.zero_hash())
-    {
-        pkg_symbol_table_ensure_loaded(mut sym_table, mut disk, dir, image)
-        if pkg_symbol_table_lookup(sym_table, captured, need_exports) is .Some(hit) {
+    if captured_opt is .Some(captured) && pkg_symbol_table_ensure_loaded(mut sym_table, mut disk) {
+        if pkg_symbol_table_lookup(sym_table, captured, collect) is .Some(hit) {
             return hit
         }
         let full = pkg_physical_file_path(disk, clean, rel, package_cache)?
         let text = pkg_file_text(mut disk, full)?
         let actual = pkg_source_content_digest(text)
+        if actual != captured {
+            fail WorkspaceFault.Malformed {
+                path: rel.clone(),
+                at: "ffi.symbols cannot be checked: source changed since checkout capture",
+            }
+        }
         if !pkg_has_foreign_marker(text) {
             pkg_symbol_table_record_empty(mut sym_table, actual)
             return ([], [])
         }
-        let (names, exports) = pkg_source_symbol_split(text, rel)?
-        pkg_symbol_table_record(mut sym_table, actual, names, exports)
-        return if need_exports { (move names, move exports) } else { (move names, []) }
+        return pkg_symbol_table_parse_and_record(mut sym_table, actual, text, rel, collect)?
     }
     let full = pkg_physical_file_path(disk, clean, rel, package_cache)?
     let text = pkg_file_text(mut disk, full)?
     if !pkg_has_foreign_marker(text) { return ([], []) }
-    if need_exports {
-        pkg_cached_symbol_split(mut disk, cache, text, rel)?
-    } else {
-        (pkg_cached_symbols(mut disk, cache, text, rel)?, Vec.new<str>())
-    }
-}
-
-/// Entry point for callers without a packed checkout symbol table (such as external-package
-/// gating in `locked_cache.blood`).
-priv fn pkg_symbols_gate_inner(
-    mut disk: Disk,
-    found: Vec<PkgFound>,
-    clean: str,
-    index: u64,
-    vouched: bool,
-    trust: blood.PackageTrust,
-    cache: Option<(str, blood.Hash)>,
-    callbacks: Option<Vec<str>>,
-    test_only: bool,
-    purpose: LoadPurpose,
-    walk_root: PkgWalkRoot,
-    collect: GateExportCollect = .Skip,
-    package_cache: Option<str> = .None,
-) -> (Vec<str>, Vec<str>) needs { std.os.Libc } fails { WorkspaceFault, PkgAuthFault } {
-    let empty = pkg_symbol_table_new()
-    pkg_symbols_gate_with_table(
-        mut disk, found, clean, index, vouched, trust, cache, callbacks,
-        test_only, purpose, walk_root, mut empty, collect, package_cache,
-    )?
+    pkg_symbol_table_summarize_text(mut sym_table, mut disk, text, rel, collect)?
 }
