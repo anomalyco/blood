@@ -1,8 +1,9 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 64
-// host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
-// GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, DriftLift, UiLiveEventFn, and all 64 blood_ui_* prototypes
-// come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/window/host_abi.blood,
+// 64 host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows
+// (pkg/ui/win/). GPU instance and event structs come from mac/ui_types.h (derived from
+// pkg/ui/gpu_abi.blood). UiDisplayMetrics, UiA11yNode, UiImeCursor, DriftLift, UiLiveEventFn, and
+// all 64 blood_ui_* prototypes come from ui_host_abi_gen.h (derived from
+// pkg/ui/{display,a11y,window/host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
 #include "ui_host_abi_gen.h"
@@ -273,8 +274,8 @@ static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel)
 #define UI_CAP_DRIFT_LIFT        (1uLL << 19)
 #endif
 
-// Canvas drift lift ABI (DriftLift in ui_host_abi_gen.h; set_drift_lifts flags match
-// ui.DRIFT_LIFT_* in pkg/ui/window/drift_lift.blood).
+// Canvas drift lift ABI (DriftLift in ui_host_abi_gen.h; kind constants in
+// pkg/ui/window/drift_lift.blood, flags and limits in pkg/ui/window/host_abi.blood).
 #define UI_DRIFT_LIFT_SPIN           0u
 #define UI_DRIFT_LIFT_BREATHE        1u
 #define UI_DRIFT_LIFT_ALLOW_DRIVE    (1uLL << 0)

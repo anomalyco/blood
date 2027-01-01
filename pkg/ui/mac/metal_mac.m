@@ -338,11 +338,7 @@ typedef struct UiMetalPipelines {
     id<MTLRenderPipelineState> state[PIPE_COUNT];
 } UiMetalPipelines;
 
-// Host-only marker in StrokeInst.meta[2] inside slot buffers: shaders and band/clip helpers ignore
-// bits 5..7, so marked strokes stay in the replayable slot buffer while the onscreen pass skips
-// them (their pixels come from a child CALayer).
-#define UI_METAL_STROKE_LIFT_SKIP (1u << 5)
-
+#if defined(__APPLE__) && TARGET_OS_OSX
 typedef struct UiDriftLayer {
     bool        used;
     bool        has_raster;
@@ -354,9 +350,8 @@ typedef struct UiDriftLayer {
     float       low;
     uint32_t    pw;
     uint32_t    ph;
-    int32_t     px0;
-    int32_t     py0;
     float       scale;
+    uint64_t    shader_gen;
     StrokeInst  rest_local;
     CALayer    *layer;
 } UiDriftLayer;
@@ -370,6 +365,7 @@ typedef struct DriftPending {
     bool        needs_contents;
     bool        needs_anim;
     uint32_t    slot;
+    uint32_t    base_slot;
     uint32_t    stroke_ix;
     uint32_t    band;
     uint64_t    key;
@@ -382,11 +378,13 @@ typedef struct DriftPending {
     int32_t     px0;
     int32_t     py0;
     float       scale;
+    uint64_t    shader_gen;
     StrokeInst  rest;
     StrokeInst  local;
     CGImageRef  img;
     void       *pending_layer; // CFRetained CALayer until inserted in the deferred apply step
 } DriftPending;
+#endif
 
 typedef struct {
     id<MTLRenderPipelineState> state[UI_MAX_MATERIALS];
@@ -679,12 +677,16 @@ struct UiMetal {
     pthread_mutex_t            post_pass_mu;
     UiMetalPostPassFn          post_pass_fn;
     void                      *post_pass_ctx;
+    float                      backing_scale;
+#if defined(__APPLE__) && TARGET_OS_OSX
     // Windowed canvas drift lifting: staged canonical plan, per-frame result, and reusable child layers.
     DriftLift                  staged_lifts[UI_DRIFT_LIFT_MAX];
     uint32_t                   staged_lift_count;
     uint64_t                   staged_drift_total;
     uint64_t                   staged_lift_flags;
     bool                       staged_lift_valid;
+    pthread_mutex_t            drift_mu;
+    bool                       drift_mu_init;
     bool                       drift_all_lifted;
     bool                       drift_pending_all_lifted;
     bool                       drift_plan_applied;
@@ -697,20 +699,19 @@ struct UiMetal {
     bool                       drift_pending_active;
     bool                       drift_pending_has_changes;
     bool                       drift_pending_offmain_detach;
-    float                      backing_scale;
-    id<MTLBuffer>              lift_stroke_buf;
-    id<MTLBuffer>              lift_clip_buf;
     uint32_t                   lift_skip_ix[UI_DRIFT_LIFT_MAX];
     uint32_t                   lift_skip_count;
     uint32_t                   lift_last_frame_skips;
-    StrokeInst                *lift_stroke_scratch;
-    uint32_t                   lift_stroke_scratch_cap;
     uint64_t                   drift_raster_count;
+#endif
 #ifdef UI_METAL_TEST
     uint32_t                   test_drawn_strokes;
     uint32_t                   test_skipped_strokes;
+#if defined(__APPLE__) && TARGET_OS_OSX
     uint64_t                   test_drift_tx_count;
     bool                       test_force_drop;
+    bool                       test_force_drop_after_raster;
+#endif
 #endif
     void                     (*icon_ready_cb)(void *);
     void                      *icon_ready_ctx;
@@ -2431,6 +2432,7 @@ static bool atlas_wake_schedule(UiMetal *m, uint64_t delay_ns) {
 }
 
 #ifdef UI_METAL_TEST
+#if defined(__APPLE__) && TARGET_OS_OSX
 void ui_metal_test_drift_state(
     UiMetal *m,
     uint32_t *out_lifted, uint32_t *out_skips,
@@ -2455,6 +2457,8 @@ uint32_t ui_metal_test_drift_layers(UiMetal *m) {
     return n;
 }
 void ui_metal_test_force_drop(UiMetal *m, bool force) { if (m) m->test_force_drop = force; }
+void ui_metal_test_force_drop_after_raster(UiMetal *m, bool force) { if (m) m->test_force_drop_after_raster = force; }
+#endif
 uint64_t ui_metal_test_device_id(UiMetal *m) { return m->device.registryID; }
 uint64_t ui_metal_test_instance_grows(UiMetal *m) { return m->instance_grows; }
 bool ui_metal_test_used_metallib(UiMetal *m) { return m->used_metallib; }
@@ -5919,7 +5923,6 @@ void ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null) {
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (srgb) { ov.colorspace = srgb; CGColorSpaceRelease(srgb); }
         ov.contentsScale = (CGFloat)(m->backing_scale > 0.0f ? m->backing_scale : m->scale);
-        ov.bounds = m->layer ? m->layer.bounds : CGRectMake(0.0, 0.0, m->width_pt * (m->scale / (m->backing_scale > 0.0f ? m->backing_scale : 1.0f)), m->height_pt * (m->scale / (m->backing_scale > 0.0f ? m->backing_scale : 1.0f)));
         ov.drawableSize = m->layer ? m->layer.drawableSize : CGSizeMake(m->width_pt * m->scale, m->height_pt * m->scale);
         // Valid values are 2 or 3 (1 throws NSInvalidArgumentException). Double buffering cuts
         // one full-window drawable while the overlay layer is active above sibling views.
@@ -6210,34 +6213,28 @@ static id<MTLDevice> ui_default_device(void) {
 }
 
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+
 static void drift_layer_zero(UiDriftLayer *e) {
     if (!e) return;
+    e->layer = nil;
     memset((void *)e, 0, sizeof(*e));
 }
 static void drift_layer_clear(UiDriftLayer *e) {
     if (!e) return;
-    if (e->layer) {
-        [e->layer removeAllAnimations];
-        [e->layer removeFromSuperlayer];
-        e->layer = nil;
-    }
+    if (e->layer) { [e->layer removeAllAnimations]; [e->layer removeFromSuperlayer]; }
     drift_layer_zero(e);
+}
+static void drift_pending_zero(DriftPending *p) {
+    if (!p) return;
+    if (p->img) { CGImageRelease(p->img); p->img = NULL; }
+    if (p->pending_layer) { CFRelease(p->pending_layer); p->pending_layer = NULL; }
+    memset(p, 0, sizeof(*p));
 }
 static void drift_clear_pending(UiMetal *m) {
     if (!m) return;
-    for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) {
-        DriftPending *p = &m->drift_pending[i];
-        if (p->img) { CGImageRelease(p->img); p->img = NULL; }
-        if (p->pending_layer) {
-            CFRelease(p->pending_layer);
-            p->pending_layer = NULL;
-        }
-        memset(p, 0, sizeof(*p));
-        m->drift_pending_remove[i] = false;
-    }
-    m->drift_pending_active = false;
-    m->drift_pending_has_changes = false;
-    m->drift_pending_offmain_detach = false;
+    for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) { drift_pending_zero(&m->drift_pending[i]); m->drift_pending_remove[i] = false; }
+    m->drift_pending_active = false; m->drift_pending_has_changes = false; m->drift_pending_offmain_detach = false;
 }
 static void drift_abort_pending(UiMetal *m) {
     if (!m) return;
@@ -6250,20 +6247,15 @@ static void drift_abort_pending(UiMetal *m) {
 static void drift_remove_layers_main(UiMetal *m) {
     if (!m || ![NSThread isMainThread] || !m->layer) return;
     bool any = false;
-    for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) {
-        if (m->drift_layers[i].used || m->drift_layers[i].layer) { any = true; break; }
-    }
-    if (any) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
+    for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) if (m->drift_layers[i].used || m->drift_layers[i].layer) { any = true; break; }
+    if (!any) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
 #ifdef UI_METAL_TEST
-        m->test_drift_tx_count++;
+    m->test_drift_tx_count++;
 #endif
-        for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) {
-            if (m->drift_layers[i].used || m->drift_layers[i].layer) drift_layer_clear(&m->drift_layers[i]);
-        }
-        [CATransaction commit];
-    }
+    for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) if (m->drift_layers[i].used || m->drift_layers[i].layer) drift_layer_clear(&m->drift_layers[i]);
+    [CATransaction commit];
 }
 static void drift_detach_layers_async(UiMetal *m) {
     if (!m || m->headless || !m->layer) return;
@@ -6273,46 +6265,72 @@ static void drift_detach_layers_async(UiMetal *m) {
         if (e->layer) [drop addObject:e->layer];
         drift_layer_zero(e);
     }
-    m->lift_skip_count = 0u;
-    m->lift_last_frame_skips = 0u;
-    m->drift_pending_all_lifted = false;
-    m->drift_all_lifted = false;
+    m->lift_skip_count = 0u; m->lift_last_frame_skips = 0u;
+    m->drift_pending_all_lifted = false; m->drift_all_lifted = false;
     if (drop.count == 0u) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
-            for (CALayer *l in drop) {
-                [l removeAllAnimations];
-                [l removeFromSuperlayer];
-            }
+            for (CALayer *l in drop) { [l removeAllAnimations]; [l removeFromSuperlayer]; }
             [CATransaction commit];
         }
     });
 }
+static void drift_clear_staged(UiMetal *m) {
+    if (!m || !m->drift_mu_init) return;
+    pthread_mutex_lock(&m->drift_mu);
+    m->staged_lift_valid = false; m->staged_lift_count = 0u;
+    m->staged_drift_total = 0uLL; m->staged_lift_flags = 0uLL;
+    pthread_mutex_unlock(&m->drift_mu);
+}
+static void drift_clear_frame_state(UiMetal *m) {
+    m->drift_plan_applied = false; m->drift_all_lifted = false; m->drift_pending_all_lifted = false;
+    m->lift_skip_count = 0u; m->lift_last_frame_skips = 0u;
+    drift_clear_pending(m);
+}
 static void drift_remove_all_layers(UiMetal *m) {
     if (!m) return;
-    drift_clear_pending(m);
-    m->lift_skip_count = 0u;
-    m->lift_last_frame_skips = 0u;
-    m->drift_pending_all_lifted = false;
-    m->drift_all_lifted = false;
+    drift_clear_frame_state(m);
     if (m->headless || !m->layer) return;
-    if ([NSThread isMainThread]) drift_remove_layers_main(m);
-    else drift_detach_layers_async(m);
+    if ([NSThread isMainThread]) drift_remove_layers_main(m); else drift_detach_layers_async(m);
 }
-void ui_metal_set_drift_lifts(UiMetal *m, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags) {
+void ui_metal_reset_drift_state(UiMetal *m) {
     if (!m) return;
+    drift_clear_staged(m);
+    m->drift_allow_drive = false; m->drift_non_drift_active = false; m->drift_total = 0uLL;
+    drift_remove_all_layers(m);
+}
+static bool drift_lift_boundary_ok(const DriftLift *e) {
+    if (!e || e->key == 0uLL) return false;
+    if (e->kind != UI_DRIFT_LIFT_SPIN && e->kind != UI_DRIFT_LIFT_BREATHE) return false;
+    if (!isfinite(e->x0) || !isfinite(e->y0) || !isfinite(e->x1) || !isfinite(e->y1) ||
+        !(e->x1 > e->x0) || !(e->y1 > e->y0) || e->x0 < -1.0e8f || e->y0 < -1.0e8f || e->x1 > 1.0e8f || e->y1 > 1.0e8f) return false;
+    if (!isfinite(e->rad_per_s) || !isfinite(e->low)) return false;
+    for (uint32_t k = 0u; k < 4u; k++) if (!isfinite(e->rest.ctrl[k]) || !isfinite(e->rest.end_w[k])) return false;
+    return true;
+}
+bool ui_metal_set_drift_lifts(UiMetal *m, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags) {
+    if (!m || !m->drift_mu_init) return false;
     bool ok = lift_count <= (uint64_t)UI_DRIFT_LIFT_MAX &&
               (lift_count == 0uLL || lifts != NULL) &&
               (flags & ~(uint64_t)(UI_DRIFT_LIFT_ALLOW_DRIVE | UI_DRIFT_LIFT_NON_DRIFT_LIVE)) == 0uLL;
+    if (ok) {
+        for (uint64_t i = 0uLL; i < lift_count; i++) {
+            if (!drift_lift_boundary_ok(&lifts[i])) { ok = false; break; }
+        }
+    }
+    pthread_mutex_lock(&m->drift_mu);
     m->staged_lift_valid = ok;
     m->staged_lift_count = 0u;
     m->staged_drift_total = drift_total;
     m->staged_lift_flags = flags;
-    if (!ok || lift_count == 0uLL) return;
-    memcpy(m->staged_lifts, lifts, (size_t)lift_count * sizeof(DriftLift));
-    m->staged_lift_count = (uint32_t)lift_count;
+    if (ok && lift_count > 0uLL) {
+        memcpy(m->staged_lifts, lifts, (size_t)lift_count * sizeof(DriftLift));
+        m->staged_lift_count = (uint32_t)lift_count;
+    }
+    pthread_mutex_unlock(&m->drift_mu);
+    return ok;
 }
 bool ui_metal_drift_all_lifted(UiMetal *m) {
     return m ? m->drift_all_lifted : false;
@@ -6324,28 +6342,22 @@ bool ui_metal_drift_effective_active(UiMetal *m, bool any_active) {
     if (m->drift_non_drift_active) return any_active;
     return !m->drift_all_lifted;
 }
-static bool drift_build_local(const DriftLift *e, DriftPending *p) {
+static void drift_build_local(const DriftLift *e, DriftPending *p) {
     StrokeInst s = e->rest;
-    uint32_t kind = s.meta[3];
-    if (p->kind == UI_DRIFT_LIFT_SPIN) {
-        s.ctrl[0] = (float)p->pw * 0.5f / p->scale;
-        s.ctrl[1] = (float)p->ph * 0.5f / p->scale;
+    float ax = e->rest.ctrl[0], ay = e->rest.ctrl[1];
+    float cx = (float)p->pw * 0.5f / p->scale;
+    float cy = (float)p->ph * 0.5f / p->scale;
+    if (s.meta[3] == 2u) {
+        s.ctrl[0] = cx;
+        s.ctrl[1] = cy;
     } else {
-        float ox = (float)p->px0 / p->scale;
-        float oy = (float)p->py0 / p->scale;
-        if (kind == 2u) {
-            s.ctrl[0] -= ox;
-            s.ctrl[1] -= oy;
-        } else {
-            s.ctrl[0] -= ox; s.ctrl[1] -= oy;
-            s.ctrl[2] -= ox; s.ctrl[3] -= oy;
-            s.end_w[0] -= ox; s.end_w[1] -= oy;
-        }
+        s.ctrl[0] = s.ctrl[0] - ax + cx; s.ctrl[1] = s.ctrl[1] - ay + cy;
+        s.ctrl[2] = s.ctrl[2] - ax + cx; s.ctrl[3] = s.ctrl[3] - ay + cy;
+        s.end_w[0] = s.end_w[0] - ax + cx; s.end_w[1] = s.end_w[1] - ay + cy;
     }
     s.meta[0] = UI_NO_CLIP;
     s.meta[2] = s.meta[2] & 17u;
     p->local = s;
-    return true;
 }
 static bool drift_anim_matches(const UiDriftLayer *e, uint32_t kind, uint64_t period_ns, float rad_per_s, float low) {
     return e && e->has_anim && e->kind == kind && e->period_ns == period_ns &&
@@ -6380,7 +6392,8 @@ static void drift_layer_animate(UiDriftLayer *e, uint32_t kind, uint64_t period_
         a.repeatCount = HUGE_VALF;
         a.removedOnCompletion = NO;
         a.fillMode = kCAFillModeBoth;
-        a.beginTime = now - phase;
+        a.beginTime = now;
+        a.timeOffset = phase;
         a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
         [l addAnimation:a forKey:@"blood.drift"];
     } else {
@@ -6402,7 +6415,8 @@ static void drift_layer_animate(UiDriftLayer *e, uint32_t kind, uint64_t period_
         a.repeatCount = HUGE_VALF;
         a.removedOnCompletion = NO;
         a.fillMode = kCAFillModeBoth;
-        a.beginTime = now - phase;
+        a.beginTime = now;
+        a.timeOffset = phase;
         [l addAnimation:a forKey:@"blood.drift"];
     }
     e->has_anim = true;
@@ -6419,18 +6433,9 @@ static bool drift_layer_geometry(UiMetal *m, const DriftPending *p, const Stroke
     CGFloat w = (CGFloat)((double)p->pw / backing);
     CGFloat h = (CGFloat)((double)p->ph / backing);
     if (!(w > 0.0) || !(h > 0.0) || !isfinite(w) || !isfinite(h)) return false;
-    CGFloat origin_x = (CGFloat)((double)p->px0 / backing);
-    CGFloat origin_y = (CGFloat)((double)p->py0 / backing);
-    CGFloat ax = 0.5, ay = 0.5;
-    CGFloat pos_x = origin_x + w * 0.5;
-    CGFloat pos_y = origin_y + h * 0.5;
-    if (p->kind == UI_DRIFT_LIFT_SPIN) {
-        pos_x = (CGFloat)((double)rest->ctrl[0] * ui_scale);
-        pos_y = (CGFloat)((double)rest->ctrl[1] * ui_scale);
-    }
     *out_bounds = CGRectMake(0.0, 0.0, w, h);
-    *out_anchor = CGPointMake(ax, ay);
-    *out_pos = CGPointMake(pos_x, pos_y);
+    *out_anchor = CGPointMake(0.5, 0.5);
+    *out_pos = CGPointMake((CGFloat)((double)rest->ctrl[0] * ui_scale), (CGFloat)((double)rest->ctrl[1] * ui_scale));
     *out_scale = (CGFloat)backing;
     return true;
 }
@@ -6496,27 +6501,17 @@ static bool drift_rasterize(UiMetal *m, const StrokeInst *local, uint32_t pw, ui
     if (!m || !m->device || !m->queue || !local || pw == 0u || ph == 0u ||
         pw > UI_DRIFT_LIFT_MAX_PX || ph > UI_DRIFT_LIFT_MAX_PX) return false;
     float sc = m->scale > 0.0f ? m->scale : 1.0f;
-    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)@{
-        (id)kIOSurfaceWidth: @(pw), (id)kIOSurfaceHeight: @(ph),
-        (id)kIOSurfaceBytesPerElement: @4,
-        (id)kIOSurfacePixelFormat: @((uint32_t)kCVPixelFormatType_32BGRA),
-    });
-    if (!surface) return false;
     uint8_t *owned = NULL;
     bool rendered = false;
     @autoreleasepool {
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB width:pw height:ph mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget;
         td.storageMode = cpu_tex_storage_mode(m->device);
-        id<MTLTexture> tex = [m->device newTextureWithDescriptor:td iosurface:surface plane:0];
+        id<MTLTexture> tex = [m->device newTextureWithDescriptor:td];
         if (tex) {
-            if (!m->lift_stroke_buf) m->lift_stroke_buf = [m->device newBufferWithLength:sizeof(StrokeInst) options:MTLResourceStorageModeShared];
-            if (!m->lift_clip_buf) m->lift_clip_buf = [m->device newBufferWithLength:sizeof(ClipRect) options:MTLResourceStorageModeShared];
             id<MTLRenderPipelineState> pso = nil;
-            id<MTLCommandBuffer> cb = (m->lift_stroke_buf && m->lift_clip_buf && drift_ensure_stroke_pipeline(m, &pso)) ? [m->queue commandBuffer] : nil;
+            id<MTLCommandBuffer> cb = drift_ensure_stroke_pipeline(m, &pso) ? [m->queue commandBuffer] : nil;
             if (cb) {
-                memcpy(m->lift_stroke_buf.contents, local, sizeof(StrokeInst));
-                memset(m->lift_clip_buf.contents, 0, sizeof(ClipRect));
                 MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                 rpd.colorAttachments[0].texture = tex;
                 rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -6527,13 +6522,15 @@ static bool drift_rasterize(UiMetal *m, const StrokeInst *local, uint32_t pw, ui
                     FrameUniforms u = { .viewport_pt = { (float)pw / sc, (float)ph / sc }, .scale = sc, .frame_ix = 0u };
                     float target_px[2] = { (float)pw, (float)ph };
                     float proj_px[2] = { (float)pw, (float)ph };
+                    ClipRect zero_clip;
+                    memset(&zero_clip, 0, sizeof(zero_clip));
                     [enc setRenderPipelineState:pso];
-                    [enc setVertexBuffer:m->lift_stroke_buf offset:0 atIndex:0];
+                    [enc setVertexBytes:local length:sizeof(*local) atIndex:0];
                     [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
                     [enc setVertexBytes:proj_px length:sizeof(proj_px) atIndex:4];
-                    [enc setFragmentBuffer:m->lift_stroke_buf offset:0 atIndex:0];
+                    [enc setFragmentBytes:local length:sizeof(*local) atIndex:0];
                     [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-                    [enc setFragmentBuffer:m->lift_clip_buf offset:0 atIndex:2];
+                    [enc setFragmentBytes:&zero_clip length:sizeof(zero_clip) atIndex:2];
                     [enc setFragmentBytes:target_px length:sizeof(target_px) atIndex:4];
                     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:1];
                     [enc endEncoding];
@@ -6547,26 +6544,31 @@ static bool drift_rasterize(UiMetal *m, const StrokeInst *local, uint32_t pw, ui
                     }
 #pragma clang diagnostic pop
 #endif
-                    if (sync_ok) { [cb commit]; [cb waitUntilCompleted]; }
-                    if (sync_ok && cb.status == MTLCommandBufferStatusCompleted &&
-                        IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) == 0) {
-                        size_t row = IOSurfaceGetBytesPerRow(surface);
-                        void *base = IOSurfaceGetBaseAddress(surface);
-                        size_t tight = (size_t)pw * 4u;
-                        if (base && row >= tight && (size_t)ph <= SIZE_MAX / tight) {
-                            owned = (uint8_t *)malloc(tight * (size_t)ph);
-                            if (owned) {
-                                for (uint32_t y = 0u; y < ph; y++) memcpy(owned + (size_t)y * tight, (const uint8_t *)base + (size_t)y * row, tight);
-                                rendered = true;
+                    if (sync_ok) {
+                        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                        if (!done) sync_ok = false;
+                        else {
+                            [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull finished) {
+                                (void)finished;
+                                dispatch_semaphore_signal(done);
+                            }];
+                            [cb commit];
+                            bool completed = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) == 0 &&
+                                             cb.status == MTLCommandBufferStatusCompleted;
+                            size_t tight = (size_t)pw * 4u;
+                            if (completed && (size_t)ph <= SIZE_MAX / tight) {
+                                owned = (uint8_t *)malloc(tight * (size_t)ph);
+                                if (owned) {
+                                    [tex getBytes:owned bytesPerRow:tight fromRegion:MTLRegionMake2D(0, 0, pw, ph) mipmapLevel:0];
+                                    rendered = true;
+                                }
                             }
                         }
-                        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
                     }
                 }
             }
         }
     }
-    CFRelease(surface);
     if (!rendered || !owned) { free(owned); return false; }
     drift_convert_premul_srgb(owned, (size_t)pw * (size_t)ph);
     CGDataProviderRef prov = CGDataProviderCreateWithData(owned, owned, (size_t)pw * 4u * (size_t)ph, drift_owned_release_cb);
@@ -6582,67 +6584,32 @@ static bool drift_rasterize(UiMetal *m, const StrokeInst *local, uint32_t pw, ui
     *out_img = img;
     return true;
 }
-static bool drift_entry_prepare(UiMetal *m, const DriftLift *e, uint32_t stroke_count, DriftPending *p) {
-    if (!e || !p || e->key == 0uLL) return false;
-    if (e->stroke_ix >= stroke_count) return false;
-    if (!isfinite(e->x0) || !isfinite(e->y0) || !isfinite(e->x1) || !isfinite(e->y1) ||
-        !(e->x1 > e->x0) || !(e->y1 > e->y0)) return false;
-    if (e->kind == UI_DRIFT_LIFT_SPIN) {
-        if (!(isfinite(e->rad_per_s) && fabsf(e->rad_per_s) > 1.0e-9f)) return false;
-        if (e->rest.meta[3] != 2u) return false;
-    } else if (e->kind == UI_DRIFT_LIFT_BREATHE) {
-        if (e->period_ns == 0uLL || !isfinite(e->low) || e->low < 0.0f || e->low > 1.0f) return false;
-    } else {
-        return false;
-    }
-    float sc = m->scale > 0.0f ? m->scale : 1.0f;
-    int32_t px0 = 0, py0 = 0;
-    uint64_t pw64 = 0uLL, ph64 = 0uLL;
-    if (e->kind == UI_DRIFT_LIFT_SPIN) {
-        double cx = (double)e->rest.ctrl[0];
-        double cy = (double)e->rest.ctrl[1];
-        double hw_pt = fmax(fabs(cx - (double)e->x0), fabs((double)e->x1 - cx));
-        double hh_pt = fmax(fabs(cy - (double)e->y0), fabs((double)e->y1 - cy));
-        double half_w = ceil(hw_pt * (double)sc - 1.0e-3) + 1.0;
-        double half_h = ceil(hh_pt * (double)sc - 1.0e-3) + 1.0;
-        if (!isfinite(cx) || !isfinite(cy) || !isfinite(half_w) || !isfinite(half_h) ||
-            half_w < 1.0 || half_h < 1.0 || half_w > (double)(UI_DRIFT_LIFT_MAX_PX / 2u) ||
-            half_h > (double)(UI_DRIFT_LIFT_MAX_PX / 2u)) return false;
-        pw64 = (uint64_t)(2.0 * half_w);
-        ph64 = (uint64_t)(2.0 * half_h);
-        px0 = (int32_t)floor(cx * (double)sc - half_w);
-        py0 = (int32_t)floor(cy * (double)sc - half_h);
-    } else {
-        double dx0 = (double)e->x0 * (double)sc;
-        double dy0 = (double)e->y0 * (double)sc;
-        double dx1 = (double)e->x1 * (double)sc;
-        double dy1 = (double)e->y1 * (double)sc;
-        if (!isfinite(dx0) || !isfinite(dy0) || !isfinite(dx1) || !isfinite(dy1) ||
-            dx0 < -1.0e8 || dy0 < -1.0e8 || dx1 > 1.0e8 || dy1 > 1.0e8) return false;
-        int32_t i0 = (int32_t)floor(dx0);
-        int32_t j0 = (int32_t)floor(dy0);
-        int32_t i1 = (int32_t)ceil(dx1);
-        int32_t j1 = (int32_t)ceil(dy1);
-        if (i1 <= i0 || j1 <= j0) return false;
-        pw64 = (uint64_t)(i1 - i0);
-        ph64 = (uint64_t)(j1 - j0);
-        if (pw64 > UI_DRIFT_LIFT_MAX_PX || ph64 > UI_DRIFT_LIFT_MAX_PX) return false;
-        px0 = i0;
-        py0 = j0;
-    }
-    if (pw64 == 0uLL || ph64 == 0uLL || pw64 > UI_DRIFT_LIFT_MAX_PX || ph64 > UI_DRIFT_LIFT_MAX_PX) return false;
+static bool drift_entry_prepare(UiMetal *m, const DriftLift *e, DriftPending *p) {
+    if (!m || !e || !p) return false;
+    double sc = m->scale > 0.0f ? (double)m->scale : 1.0;
+    double cx = (double)e->rest.ctrl[0];
+    double cy = (double)e->rest.ctrl[1];
+    double hw_pt = fmax(fabs(cx - (double)e->x0), fabs((double)e->x1 - cx));
+    double hh_pt = fmax(fabs(cy - (double)e->y0), fabs((double)e->y1 - cy));
+    double half_w = ceil(hw_pt * sc - 1.0e-3) + 1.0, half_h = ceil(hh_pt * sc - 1.0e-3) + 1.0;
+    double dx0 = cx * sc - half_w, dy0 = cy * sc - half_h;
+    if (!(sc > 0.0) || !isfinite(sc) || !isfinite(cx) || !isfinite(cy) ||
+        fabs(cx) > 1.0e8 || fabs(cy) > 1.0e8 ||
+        !isfinite(hw_pt) || !isfinite(hh_pt) || !isfinite(half_w) || !isfinite(half_h) ||
+        half_w < 1.0 || half_h < 1.0 ||
+        half_w > (double)(UI_DRIFT_LIFT_MAX_PX / 2u) || half_h > (double)(UI_DRIFT_LIFT_MAX_PX / 2u) ||
+        !isfinite(dx0) || !isfinite(dy0) || dx0 < -1.0e8 || dy0 < -1.0e8 ||
+        dx0 > 1.0e8 || dy0 > 1.0e8) return false;
+    if (e->x0 < 0.0f || e->y0 < 0.0f || e->x1 > (float)m->width_pt || e->y1 > (float)m->height_pt) return false;
+    uint32_t pw = (uint32_t)(2.0 * half_w);
+    uint32_t ph = (uint32_t)(2.0 * half_h);
+    if (pw == 0u || ph == 0u || pw > UI_DRIFT_LIFT_MAX_PX || ph > UI_DRIFT_LIFT_MAX_PX) return false;
     memset(p, 0, sizeof(*p));
     p->active = true;
     p->key = e->key;
-    p->kind = e->kind;
-    p->period_ns = e->period_ns;
-    p->rad_per_s = e->rad_per_s;
-    p->low = e->low;
-    p->pw = (uint32_t)pw64;
-    p->ph = (uint32_t)ph64;
-    p->px0 = px0;
-    p->py0 = py0;
-    p->scale = sc;
+    p->kind = e->kind; p->period_ns = e->period_ns; p->rad_per_s = e->rad_per_s; p->low = e->low;
+    p->pw = pw; p->ph = ph; p->px0 = (int32_t)floor(dx0); p->py0 = (int32_t)floor(dy0);
+    p->scale = (float)sc; p->shader_gen = m->shader_reload_gen;
     p->rest = e->rest;
     p->rest.meta[0] = UI_NO_CLIP;
     p->rest.meta[2] = p->rest.meta[2] & 17u;
@@ -6664,7 +6631,7 @@ static void drift_pending_to_fallback(UiMetal *m) {
 static void drift_prepare_frame(
     UiMetal *m,
     const DriftLift *lifts, uint32_t lift_count, uint64_t drift_total, bool plan_valid,
-    bool post_pass_on, bool on_main, const StrokeInst *strokes, uint32_t stroke_count
+    bool post_pass_on, bool on_main, const StrokeInst *strokes, uint32_t fb_cn, uint32_t stroke_count
 ) {
     if (!m) return;
     drift_clear_pending(m);
@@ -6675,29 +6642,30 @@ static void drift_prepare_frame(
         m->drift_pending_active = false;
         return;
     }
-    if (!plan_valid || post_pass_on || lift_count == 0u) {
+    if (!plan_valid || post_pass_on || lift_count == 0u || !strokes) {
         drift_pending_to_fallback(m);
         return;
     }
     if (lift_count > UI_DRIFT_LIFT_MAX) lift_count = UI_DRIFT_LIFT_MAX;
     bool basic[UI_DRIFT_LIFT_MAX];
-    for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) {
-        basic[i] = false;
-        memset(&m->drift_pending[i], 0, sizeof(m->drift_pending[i]));
-    }
+    for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) basic[i] = false;
     for (uint32_t i = 0u; i < lift_count; i++) {
-        basic[i] = lifts && drift_entry_prepare(m, &lifts[i], stroke_count, &m->drift_pending[i]);
-        if (basic[i]) {
-            m->drift_pending[i].stroke_ix = lifts[i].stroke_ix;
-            m->drift_pending[i].band = ui_stroke_band(&strokes[lifts[i].stroke_ix]);
-        }
+        const DriftLift *e = &lifts[i];
+        if (!e || e->stroke_ix >= stroke_count) continue;
+        const StrokeInst *s = &strokes[e->stroke_ix];
+        if ((s->meta[2] & UI_STROKE_OVERLAY) != 0u ||
+            (s->meta[0] != UI_NO_CLIP && s->meta[0] >= fb_cn)) continue;
+        if (!drift_entry_prepare(m, e, &m->drift_pending[i])) continue;
+        m->drift_pending[i].stroke_ix = e->stroke_ix;
+        m->drift_pending[i].band = ui_stroke_band(s);
+        basic[i] = true;
     }
     for (uint32_t i = 0u; i < lift_count; i++) {
         if (!basic[i]) continue;
         for (uint32_t j = i + 1u; j < lift_count; j++) {
             if (!basic[j]) continue;
             if (m->drift_pending[i].key == m->drift_pending[j].key ||
-                lifts[i].stroke_ix == lifts[j].stroke_ix) {
+                m->drift_pending[i].stroke_ix == m->drift_pending[j].stroke_ix) {
                 basic[i] = false;
                 basic[j] = false;
             }
@@ -6705,23 +6673,26 @@ static void drift_prepare_frame(
     }
     for (uint32_t i = 0u; i < lift_count; i++) m->drift_pending[i].active = basic[i];
     bool slot_taken[UI_DRIFT_LIFT_MAX] = { false };
-    uint32_t skip_n = 0u;
     for (uint32_t i = 0u; i < lift_count; i++) {
         DriftPending *p = &m->drift_pending[i];
         if (!p->active) continue;
-        int32_t found = -1;
+        p->slot = UINT32_MAX;
         for (uint32_t k = 0u; k < UI_DRIFT_LIFT_MAX; k++) {
-            if (!slot_taken[k] && m->drift_layers[k].used && m->drift_layers[k].key == p->key &&
-                m->drift_layers[k].layer) {
-                found = (int32_t)k;
+            if (!slot_taken[k] && m->drift_layers[k].used && m->drift_layers[k].layer &&
+                m->drift_layers[k].key == p->key) {
+                p->found = true;
+                p->slot = k;
+                slot_taken[k] = true;
                 break;
             }
         }
-        int32_t slot = found;
-        if (slot < 0) {
-            for (uint32_t k = 0u; k < UI_DRIFT_LIFT_MAX; k++) {
-                if (!slot_taken[k] && !m->drift_layers[k].used) { slot = (int32_t)k; break; }
-            }
+    }
+    for (uint32_t i = 0u; i < lift_count; i++) {
+        DriftPending *p = &m->drift_pending[i];
+        if (!p->active || p->found) continue;
+        int32_t slot = -1;
+        for (uint32_t k = 0u; k < UI_DRIFT_LIFT_MAX; k++) {
+            if (!slot_taken[k] && !m->drift_layers[k].used) { slot = (int32_t)k; break; }
         }
         if (slot < 0) {
             for (uint32_t k = 0u; k < UI_DRIFT_LIFT_MAX; k++) {
@@ -6729,29 +6700,34 @@ static void drift_prepare_frame(
             }
         }
         if (slot < 0) { p->active = false; continue; }
-        UiDriftLayer *e = &m->drift_layers[slot];
-        p->found = found >= 0;
         p->slot = (uint32_t)slot;
-        bool reuse = p->found && e->has_raster && e->layer &&
-            e->pw == p->pw && e->ph == p->ph && e->scale == p->scale &&
-            memcmp(&e->rest_local, &p->local, sizeof(StrokeInst)) == 0;
-        if (!reuse) p->needs_contents = true;
-        if (!p->found || !e->layer) {
-            CALayer *nl = [CALayer layer];
-            if (!nl) {
-                p->active = false;
-                continue;
-            }
-            nl.contentsGravity = kCAGravityResize;
-            nl.opaque = NO;
-            nl.masksToBounds = NO;
-            p->pending_layer = (void *)CFBridgingRetain(nl);
-            p->new_layer = true;
-            p->found = false;
-        }
-        p->needs_anim = p->new_layer || !drift_anim_matches(e, p->kind, p->period_ns, p->rad_per_s, p->low);
         slot_taken[slot] = true;
-        if (skip_n < UI_DRIFT_LIFT_MAX) m->lift_skip_ix[skip_n++] = lifts[i].stroke_ix;
+        p->new_layer = true;
+        p->needs_contents = true;
+        CALayer *nl = [CALayer layer];
+        if (!nl) { p->active = false; continue; }
+        nl.contentsGravity = kCAGravityResize;
+        nl.opaque = NO;
+        nl.masksToBounds = NO;
+        p->pending_layer = (void *)CFBridgingRetain(nl);
+    }
+    uint32_t skip_n = 0u;
+    for (uint32_t i = 0u; i < lift_count; i++) {
+        DriftPending *p = &m->drift_pending[i];
+        if (!p->active) continue;
+        UiDriftLayer *e = &m->drift_layers[p->slot];
+        if (p->found) {
+            bool reuse = e->has_raster && e->layer &&
+                e->pw == p->pw && e->ph == p->ph && e->scale == p->scale &&
+                e->shader_gen == m->shader_reload_gen &&
+                memcmp(&e->rest_local, &p->local, sizeof(StrokeInst)) == 0;
+            if (!reuse) p->needs_contents = true;
+            p->needs_anim = !drift_anim_matches(e, p->kind, p->period_ns, p->rad_per_s, p->low);
+        } else {
+            p->needs_contents = true;
+            p->needs_anim = true;
+        }
+        skip_n++;
     }
     m->lift_skip_count = skip_n;
     m->drift_pending_all_lifted = plan_valid && drift_total > 0uLL &&
@@ -6759,11 +6735,10 @@ static void drift_prepare_frame(
     m->drift_pending_active = true;
     m->drift_pending_has_changes = false;
     for (uint32_t k = 0u; k < UI_DRIFT_LIFT_MAX; k++) {
-        if (m->drift_layers[k].used || m->drift_layers[k].layer) {
-            if (!slot_taken[k]) {
-                m->drift_pending_remove[k] = true;
-                m->drift_pending_has_changes = true;
-            }
+        if (!m->drift_layers[k].used && !m->drift_layers[k].layer) continue;
+        if (!slot_taken[k]) {
+            m->drift_pending_remove[k] = true;
+            m->drift_pending_has_changes = true;
         }
     }
     for (uint32_t i = 0u; i < lift_count; i++) {
@@ -6813,8 +6788,11 @@ static bool drift_banded_glyph_hits(
 static uint32_t drift_base_stroke_slot_ix(
     const StrokeInst *strokes, uint32_t sn, uint32_t fb_cn, uint32_t orig_ix, uint32_t band
 ) {
+    if (!strokes || orig_ix >= sn) return UINT32_MAX;
+    const StrokeInst *cand = &strokes[orig_ix];
+    if ((cand->meta[2] & UI_STROKE_OVERLAY) != 0u) return UINT32_MAX;
+    if (cand->meta[0] != UI_NO_CLIP && cand->meta[0] >= fb_cn) return UINT32_MAX;
     uint32_t n = 0u;
-    if (!strokes || orig_ix >= sn) return n;
     for (uint32_t i = 0u; i < sn; i++) {
         const StrokeInst *s = &strokes[i];
         if ((s->meta[2] & UI_STROKE_OVERLAY) != 0u) continue;
@@ -6825,12 +6803,15 @@ static uint32_t drift_base_stroke_slot_ix(
     return n;
 }
 static void drift_drop_pending_entry(UiMetal *m, DriftPending *p) {
+    uint32_t slot = p->slot;
     if (p->img) { CGImageRelease(p->img); p->img = NULL; }
     if (p->pending_layer) { CFRelease(p->pending_layer); p->pending_layer = NULL; }
-    UiDriftLayer *le = &m->drift_layers[p->slot];
-    if (le->used || le->layer) {
-        m->drift_pending_remove[p->slot] = true;
-        m->drift_pending_has_changes = true;
+    if (slot < UI_DRIFT_LIFT_MAX) {
+        UiDriftLayer *le = &m->drift_layers[slot];
+        if (le->used || le->layer) {
+            m->drift_pending_remove[slot] = true;
+            m->drift_pending_has_changes = true;
+        }
     }
     memset(p, 0, sizeof(*p));
 }
@@ -6860,14 +6841,15 @@ static void drift_apply_pending(UiMetal *m) {
         drift_layer_place(m, l, p, &p->rest, true);
         if (p->needs_contents && p->img) {
             l.contents = (__bridge id)p->img; CGImageRelease(p->img); p->img = NULL;
-            e->has_raster = true; e->rest_local = p->local; e->pw = p->pw; e->ph = p->ph;
+            e->has_raster = true; e->rest_local = p->local; e->pw = p->pw; e->ph = p->ph; e->shader_gen = p->shader_gen;
         }
         e->used = true; e->key = p->key; e->kind = p->kind; e->period_ns = p->period_ns;
-        e->rad_per_s = p->rad_per_s; e->low = p->low; e->scale = p->scale; e->px0 = p->px0; e->py0 = p->py0;
+        e->rad_per_s = p->rad_per_s; e->low = p->low; e->scale = p->scale;
         if (p->needs_anim) drift_layer_animate(e, p->kind, p->period_ns, p->rad_per_s, p->low);
     }
     drift_clear_pending(m);
 }
+#endif
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless) {
     UiMetal *m = calloc(1, sizeof(UiMetal));
     if (!m) return NULL;
@@ -6898,6 +6880,16 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         free(m);
         return NULL;
     }
+#if defined(__APPLE__) && TARGET_OS_OSX
+    if (pthread_mutex_init(&m->drift_mu, NULL) != 0) {
+        pthread_mutex_destroy(&m->pso_mu);
+        pthread_mutex_destroy(&m->post_pass_mu);
+        pthread_mutex_destroy(&m->icon_mu);
+        free(m);
+        return NULL;
+    }
+    m->drift_mu_init = true;
+#endif
     m->icon_mu_init = true;
     m->pso_mu_init = true;
 
@@ -6942,7 +6934,6 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (srgb) { m->layer.colorspace = srgb; CGColorSpaceRelease(srgb); }
         m->layer.contentsScale = (CGFloat)m->backing_scale;
-        m->layer.bounds = CGRectMake(0.0, 0.0, (CGFloat)width_pt, (CGFloat)height_pt);
         m->layer.drawableSize = CGSizeMake(width_pt * m->scale, height_pt * m->scale);
         // Keep 3 on the main layer to match RING_COUNT for stall-free 120 Hz ProMotion triple buffering.
         m->layer.maximumDrawableCount = 3;
@@ -6965,10 +6956,10 @@ void ui_metal_resize_scaled(UiMetal *m, uint32_t width_pt, uint32_t height_pt, f
     if (width_pt == m->width_pt && height_pt == m->height_pt &&
         next_backing == m->backing_scale && fabsf(next_ui - prev_ui) < 1.0e-6f &&
         next_scale == m->scale) return;
-    drift_remove_all_layers(m);
-    m->staged_lift_valid = false;
-    m->staged_lift_count = 0u;
-    m->drift_plan_applied = false;
+#if defined(__APPLE__) && TARGET_OS_OSX
+    drift_clear_staged(m);
+    drift_clear_frame_state(m);
+#endif
     if (next_scale != m->scale) {
         // A glyph raster is keyed by size, weight, glyph and subpixel bin, never by the backing
         // scale, so 1x texels would be drawn half size on a 2x display: rebuild the atlas on the
@@ -6990,16 +6981,12 @@ void ui_metal_resize_scaled(UiMetal *m, uint32_t width_pt, uint32_t height_pt, f
     m->blur_h = 0u;
     m->blur_idle_frames = 0u;
     if (!m->headless) {
-        CGFloat os_w = (CGFloat)width_pt * (CGFloat)next_ui;
-        CGFloat os_h = (CGFloat)height_pt * (CGFloat)next_ui;
         if (m->layer) {
             m->layer.contentsScale = (CGFloat)m->backing_scale;
-            m->layer.bounds = CGRectMake(0.0, 0.0, os_w, os_h);
             m->layer.drawableSize = CGSizeMake(width_pt * m->scale, height_pt * m->scale);
         }
         if (m->overlay_layer) {
             m->overlay_layer.contentsScale = (CGFloat)m->backing_scale;
-            m->overlay_layer.bounds = CGRectMake(0.0, 0.0, os_w, os_h);
             m->overlay_layer.drawableSize = CGSizeMake(width_pt * m->scale, height_pt * m->scale);
         }
     }
@@ -7070,7 +7057,7 @@ static void draw_tris(UiMetal *m, id<MTLRenderPipelineState> tri_pso, id<MTLRend
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:count baseInstance:start];
 }
 
-static void draw_strokes(UiMetal *m, id<MTLRenderPipelineState> stroke_pso, id<MTLRenderCommandEncoder> enc, uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u, bool honor_lift_skip) {
+static void draw_strokes(UiMetal *m, id<MTLRenderPipelineState> stroke_pso, id<MTLRenderCommandEncoder> enc, uint32_t ri, uint32_t start, uint32_t count, const FrameUniforms *u, const uint32_t *skip_slots, uint32_t skip_count) {
     if (count == 0) return;
     [enc setRenderPipelineState:stroke_pso];
     [enc setVertexBuffer:m->slots[ri].strokes.buffer offset:0 atIndex:0];
@@ -7078,26 +7065,25 @@ static void draw_strokes(UiMetal *m, id<MTLRenderPipelineState> stroke_pso, id<M
     [enc setFragmentBuffer:m->slots[ri].strokes.buffer offset:0 atIndex:0];
     [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
     [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
-    if (!honor_lift_skip) {
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:count baseInstance:start];
-#ifdef UI_METAL_TEST
-        if (m) m->test_drawn_strokes += count;
-#endif
-        return;
-    }
-    const StrokeInst *sdst = m->slots[ri].strokes.items;
     uint32_t i = start;
     uint32_t end = start + count;
     uint32_t drawn = 0u, skipped = 0u;
-    while (i < end) {
-        while (i < end && (sdst[i].meta[2] & UI_METAL_STROKE_LIFT_SKIP) != 0u) { skipped++; i++; }
-        uint32_t j = i;
-        while (j < end && (sdst[j].meta[2] & UI_METAL_STROKE_LIFT_SKIP) == 0u) j++;
-        if (j > i) {
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:j - i baseInstance:i];
-            drawn += j - i;
+    if (skip_slots && skip_count > 0u) {
+        for (uint32_t k = 0u; k < skip_count; k++) {
+            uint32_t s = skip_slots[k];
+            if (s < i) continue;
+            if (s >= end) break;
+            if (s > i) {
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:s - i baseInstance:i];
+                drawn += s - i;
+            }
+            skipped++;
+            i = s + 1u;
         }
-        i = j;
+    }
+    if (i < end) {
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:end - i baseInstance:i];
+        drawn += end - i;
     }
 #ifdef UI_METAL_TEST
     if (m) { m->test_drawn_strokes += drawn; m->test_skipped_strokes += skipped; }
@@ -7176,7 +7162,7 @@ static void draw_layer(
     uint32_t max_band,
     const uint32_t band_mask[UI_BAND_MASK_WORDS],
     const UiLayerBands *bands,
-    bool honor_lift_skip
+    const uint32_t *skip_slots, uint32_t skip_count
 ) {
     const InstanceSlot *slot = &m->slots[ri];
     const QuadInst *qdst = slot->quads.items;
@@ -7187,7 +7173,7 @@ static void draw_layer(
         draw_quads_range(enc, qdst, slot->quads.buffer, slot->clips.buffer, u, psos->state[PIPE_QUAD], mats, q_start, q_count);
         draw_tris(m, psos->state[PIPE_TRI], enc, ri, t_start, t_count, u);
         draw_images(m, psos->state[PIPE_IMAGE], enc, slot->images.buffer, idst, i_start, i_count, slot->clips.buffer, u);
-        draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, s_start, s_count, u, honor_lift_skip);
+        draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, s_start, s_count, u, skip_slots, skip_count);
         draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, ic_start, ic_count, u);
         draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, g_start, g_count, u);
         return;
@@ -7221,7 +7207,7 @@ static void draw_layer(
         if (si < se) {
             uint32_t s_end = ui_stroke_band_end(sdst, si, se, b);
             if (s_end > si) {
-                draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, si, s_end - si, u, honor_lift_skip);
+                draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, si, s_end - si, u, skip_slots, skip_count);
                 si = s_end;
             }
         }
@@ -7255,7 +7241,7 @@ static bool encode_frame_passes(
     bool skip_overlay,
     const UiLastFrame *f,
     bool post_pass_on,
-    bool honor_lift_skip
+    const uint32_t *skip_slots, uint32_t skip_count
 ) {
     uint32_t ri = f->ri;
     if (!target_tex) return false;
@@ -7293,7 +7279,7 @@ static bool encode_frame_passes(
         0u, f->base_ic_count,
         0u, f->base_g_count,
         f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands,
-        honor_lift_skip
+        skip_slots, skip_count
     );
     if (frost && ensure_blur_textures(m)) {
         // Close the base pass, blur it at half-point resolution (three spacings, both directions),
@@ -7351,7 +7337,7 @@ static bool encode_frame_passes(
             f->ov_ic_start, f->ov_ic_count,
             f->ov_g_start, f->ov_g_count,
             f->ov_max_band, f->ov_band_mask, &m->slots[ri].ov_bands,
-            honor_lift_skip
+            NULL, 0u
         );
     }
     [enc endEncoding];
@@ -7565,7 +7551,9 @@ static void recover_icon_grow_drain_timeout(UiMetal *m, uint32_t async_fail, boo
 // Only after taking an in-flight permit. A failed encode keeps the slot free;
 // pending blits still mark the atlas for reset before its next use.
 static uint64_t drop_frame(UiMetal *m) {
+#if defined(__APPLE__) && TARGET_OS_OSX
     if (!m->frame_offscreen) drift_abort_pending(m);
+#endif
     if (m->icon_atlas_prev || m->atlas_prev || m->color_atlas_prev) {
         m->last_frame.valid = false;
         atomic_store(&m->offscreen_fresh, false);
@@ -7723,12 +7711,14 @@ uint64_t ui_metal_render_frame(
         pthread_mutex_lock(&m->post_pass_mu);
         post_pass_on = m->post_pass_fn != NULL;
         pthread_mutex_unlock(&m->post_pass_mu);
+#if defined(__APPLE__) && TARGET_OS_OSX
         DriftLift frame_lifts[UI_DRIFT_LIFT_MAX];
         uint32_t frame_lift_count = 0u;
         uint64_t frame_drift_total = 0uLL;
         uint64_t frame_lift_flags = 0uLL;
         bool frame_plan_valid = false;
         if (!use_offscreen) {
+            pthread_mutex_lock(&m->drift_mu);
             frame_lift_count = m->staged_lift_count;
             if (frame_lift_count > UI_DRIFT_LIFT_MAX) frame_lift_count = UI_DRIFT_LIFT_MAX;
             if (frame_lift_count > 0u) memcpy(frame_lifts, m->staged_lifts, (size_t)frame_lift_count * sizeof(DriftLift));
@@ -7739,6 +7729,7 @@ uint64_t ui_metal_render_frame(
             m->staged_lift_count = 0u;
             m->staged_drift_total = 0uLL;
             m->staged_lift_flags = 0uLL;
+            pthread_mutex_unlock(&m->drift_mu);
             m->drift_all_lifted = false;
             m->drift_pending_all_lifted = false;
             m->drift_plan_applied = frame_plan_valid;
@@ -7749,6 +7740,7 @@ uint64_t ui_metal_render_frame(
             m->lift_last_frame_skips = 0u;
             drift_clear_pending(m);
         }
+#endif
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
         uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
@@ -7834,40 +7826,18 @@ uint64_t ui_metal_render_frame(
             return drop_frame(m);
         }
         if (tracing) { uint64_t t = now_ns(m); t_tr_up += trace_ns_diff(t, t_tr_p); t_tr_p = t; }
+#if defined(__APPLE__) && TARGET_OS_OSX
         if (!use_offscreen) {
             drift_prepare_frame(m, frame_lifts, frame_lift_count, frame_drift_total,
-                frame_plan_valid, post_pass_on, [NSThread isMainThread], strokes, sn);
+                frame_plan_valid, post_pass_on, [NSThread isMainThread], strokes, fb_cn, sn);
         }
-        const StrokeInst *frame_strokes = strokes;
-        if (!use_offscreen && m->lift_skip_count > 0u) {
-            bool scratch_ok = false;
-            if (sn > 0u && strokes) {
-                if (m->lift_stroke_scratch_cap < sn) {
-                    free(m->lift_stroke_scratch);
-                    m->lift_stroke_scratch = (StrokeInst *)malloc((size_t)sn * sizeof(StrokeInst));
-                    m->lift_stroke_scratch_cap = m->lift_stroke_scratch ? sn : 0u;
-                }
-                if (m->lift_stroke_scratch) {
-                    memcpy(m->lift_stroke_scratch, strokes, (size_t)sn * sizeof(StrokeInst));
-                    for (uint32_t li = 0u; li < m->lift_skip_count; li++) {
-                        uint32_t sk = m->lift_skip_ix[li];
-                        if (sk < sn) m->lift_stroke_scratch[sk].meta[2] |= UI_METAL_STROKE_LIFT_SKIP;
-                    }
-                    frame_strokes = m->lift_stroke_scratch;
-                    scratch_ok = true;
-                }
-            }
-            if (!scratch_ok) {
-                drift_pending_to_fallback(m);
-            }
-        }
-        bool honor_lift_skip = !use_offscreen && m->lift_skip_count > 0u;
 #ifdef UI_METAL_TEST
         if (!use_offscreen && m->test_force_drop) {
             m->test_force_drop = false;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr0, 0uLL, TRACE_PH_DRAWABLE, 0u, &tf);
             return drop_frame(m);
         }
+#endif
 #endif
         if (icon_count > 0 && icons && !m->icon_atlas_tex) {
             (void)ensure_icon_atlas(m);
@@ -7977,23 +7947,19 @@ uint64_t ui_metal_render_frame(
         uint32_t base_s_count = 0u, base_s_max_band = 0u, ov_s_start = 0u, ov_s_count = 0u, ov_s_max_band = 0u;
         uint32_t base_s_mask[UI_BAND_MASK_WORDS] = { 0 };
         uint32_t ov_s_mask[UI_BAND_MASK_WORDS] = { 0 };
-        if (sn > 0u && frame_strokes) {
+        if (sn > 0u && strokes) {
             bool unbanded = true;
             for (uint32_t i = 0u; i < sn; i++) {
-                if ((frame_strokes[i].meta[2] & UI_STROKE_BAND_MASK) != 0u) { unbanded = false; break; }
+                if ((strokes[i].meta[2] & UI_STROKE_BAND_MASK) != 0u) { unbanded = false; break; }
             }
-            if (unbanded && strokes_direct(frame_strokes, sn, stroke_count, slot->strokes.capacity, fb_cn, &base_s_count)) {
-                if (frame_strokes == strokes) {
-                    memcpy(sdst, strokes, (size_t)sn * sizeof(StrokeInst));
-                } else {
-                    memcpy(sdst, frame_strokes, (size_t)sn * sizeof(StrokeInst));
-                }
+            if (unbanded && strokes_direct(strokes, sn, stroke_count, slot->strokes.capacity, fb_cn, &base_s_count)) {
+                memcpy(sdst, strokes, (size_t)sn * sizeof(StrokeInst));
                 ov_s_start = base_s_count;
                 ov_s_count = sn - base_s_count;
                 if (base_s_count > 0u) ui_band_mask_set(base_s_mask, 0u);
                 if (ov_s_count > 0u) ui_band_mask_set(ov_s_mask, 0u);
             } else {
-                ui_partition_strokes_banded(frame_strokes, sn, fb_cn, sdst, slot->strokes.capacity,
+                ui_partition_strokes_banded(strokes, sn, fb_cn, sdst, slot->strokes.capacity,
                                             &base_s_count, &base_s_max_band, base_s_mask,
                                             &ov_s_count, &ov_s_max_band, ov_s_mask);
                 ov_s_start = base_s_count;
@@ -8222,10 +8188,11 @@ uint64_t ui_metal_render_frame(
             retried_atlas = true;
             goto shape_glyphs;
         }
+#if defined(__APPLE__) && TARGET_OS_OSX
+        bool drift_sync = false;
         if (!use_offscreen && m->drift_pending_active && m->lift_skip_count > 0u) {
             if (m->frame_dropped_glyphs > 0u || m->glyph_budget_short || m->glyph_stage_short) {
                 drift_pending_to_fallback(m);
-                honor_lift_skip = false;
             } else {
                 uint32_t rejected = 0u, active_n = 0u;
                 for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) {
@@ -8241,6 +8208,11 @@ uint64_t ui_metal_render_frame(
                             &slot->base_bands.icons, base_max_band, base_ic_count, p->band, x0, y0, x1, y1) ||
                         drift_glyph_range_hits((const GlyphInst *)slot->icons.items, ov_ic_start, ov_ic_count, x0, y0, x1, y1);
                     bool got = !hit;
+                    if (got) {
+                        uint32_t dst_ix = drift_base_stroke_slot_ix(strokes, sn, fb_cn, p->stroke_ix, p->band);
+                        if (dst_ix >= base_s_count) got = false;
+                        else p->base_slot = dst_ix;
+                    }
                     if (got && p->needs_contents) {
                         CGImageRef img = NULL;
                         if (drift_rasterize(m, &p->local, p->pw, p->ph, &img)) p->img = img;
@@ -8255,29 +8227,43 @@ uint64_t ui_metal_render_frame(
                 }
                 if (rejected > 0u) {
                     m->drift_pending_all_lifted = false;
-                    if (active_n == 0u) {
+                    if (active_n == 0u) drift_pending_to_fallback(m);
+                }
+                if (active_n > 0u) {
+                    uint32_t slots[UI_DRIFT_LIFT_MAX];
+                    uint32_t n = 0u;
+                    for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) {
+                        DriftPending *p = &m->drift_pending[i];
+                        if (p->active) slots[n++] = p->base_slot;
+                    }
+                    for (uint32_t i = 1u; i < n; i++) {
+                        uint32_t v = slots[i], j = i;
+                        while (j > 0u && slots[j - 1u] > v) { slots[j] = slots[j - 1u]; j--; }
+                        slots[j] = v;
+                    }
+                    bool dup = false;
+                    for (uint32_t i = 1u; i < n; i++) if (slots[i] == slots[i - 1u]) dup = true;
+                    if (dup) {
                         drift_pending_to_fallback(m);
-                        honor_lift_skip = false;
                     } else {
-                        uint32_t total_s = base_s_count + ov_s_count;
-                        for (uint32_t si = 0u; si < total_s; si++) sdst[si].meta[2] &= ~UI_METAL_STROKE_LIFT_SKIP;
-                        uint32_t skip_n = 0u;
-                        for (uint32_t i = 0u; i < UI_DRIFT_LIFT_MAX; i++) {
-                            DriftPending *p = &m->drift_pending[i];
-                            if (!p->active) continue;
-                            if (skip_n < UI_DRIFT_LIFT_MAX) m->lift_skip_ix[skip_n] = p->stroke_ix;
-                            uint32_t dst_ix = drift_base_stroke_slot_ix(strokes, sn, fb_cn, p->stroke_ix, p->band);
-                            if (dst_ix < base_s_count && dst_ix < total_s) {
-                                sdst[dst_ix].meta[2] |= UI_METAL_STROKE_LIFT_SKIP;
-                            }
-                            skip_n++;
-                        }
-                        m->lift_skip_count = skip_n;
-                        honor_lift_skip = skip_n > 0u;
+                        for (uint32_t i = 0u; i < n; i++) m->lift_skip_ix[i] = slots[i];
+                        m->lift_skip_count = n;
                     }
                 }
             }
         }
+#ifdef UI_METAL_TEST
+        if (!use_offscreen && m->test_force_drop_after_raster) {
+            m->test_force_drop_after_raster = false;
+            if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr0, 0uLL, TRACE_PH_DRAWABLE, 0u, &tf);
+            return drop_frame(m);
+        }
+#endif
+        drift_sync = !use_offscreen && [NSThread isMainThread] && m->drift_pending_active && m->drift_pending_has_changes;
+#else
+        bool drift_sync = false;
+#endif
+        bool frame_sync = sync_transaction || drift_sync;
         m->glyph_budget_active = false;
 #ifdef UI_METAL_TEST
         m->last_clip_count = cn;
@@ -8307,7 +8293,7 @@ uint64_t ui_metal_render_frame(
             }
             target_tex = m->offscreen_tex;
         } else {
-            m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
+            m->layer.presentsWithTransaction = frame_sync ? YES : NO;
             drawable = [m->layer nextDrawable];
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
@@ -8319,7 +8305,7 @@ uint64_t ui_metal_render_frame(
                 // to clear previously drawn content so stale pixels never freeze if clipped away.
                 // Never fall back to the base layer underneath sibling NSViews when nextDrawable returns nil.
                 if (has_overlay || m->overlay_dirty) {
-                    m->overlay_layer.presentsWithTransaction = sync_transaction ? YES : NO;
+                    m->overlay_layer.presentsWithTransaction = frame_sync ? YES : NO;
                     uint64_t t_ov0 = tracing ? now_ns(m) : 0uLL;
                     ov_drawable = [m->overlay_layer nextDrawable];
                     if (tracing) tf.ph[TRACE_PH_OV_DRAWABLE] = trace_ns_to_us(trace_ns_diff(now_ns(m), t_ov0));
@@ -8463,7 +8449,15 @@ uint64_t ui_metal_render_frame(
         }
         m->encode_ri = ri;
         m->encode_pending = true;
-        if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on, honor_lift_skip)) {
+        const uint32_t *skip_slots = NULL;
+        uint32_t skip_count = 0u;
+#if defined(__APPLE__) && TARGET_OS_OSX
+        if (!use_offscreen && m->lift_skip_count > 0u) {
+            skip_slots = m->lift_skip_ix;
+            skip_count = m->lift_skip_count;
+        }
+#endif
+        if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on, skip_slots, skip_count)) {
             m->encode_pending = false;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
             return drop_frame(m);
@@ -8569,21 +8563,19 @@ uint64_t ui_metal_render_frame(
 
         bool drift_tx_open = false;
         if (!use_offscreen) {
+#if defined(__APPLE__) && TARGET_OS_OSX
             if (m->drift_pending_active && m->drift_pending_has_changes) {
-                if (sync_transaction) {
-                    [CATransaction setDisableActions:YES];
-                } else {
-                    [CATransaction begin];
-                    [CATransaction setDisableActions:YES];
-                    drift_tx_open = true;
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                drift_tx_open = true;
 #ifdef UI_METAL_TEST
-                    m->test_drift_tx_count++;
+                m->test_drift_tx_count++;
 #endif
-                }
             }
             drift_apply_pending(m);
+#endif
             release_windowed_offscreen(m, false);
-            if (sync_transaction) {
+            if (frame_sync) {
                 [cb commit];
                 uint64_t t_sc0 = tracing ? now_ns(m) : 0uLL;
                 [cb waitUntilScheduled];
@@ -8646,10 +8638,12 @@ uint64_t ui_metal_render_frame(
 #ifdef UI_METAL_TEST
         m->last_emitted_glyphs = gn;
 #endif
+#if defined(__APPLE__) && TARGET_OS_OSX
         if (!use_offscreen) {
             m->lift_last_frame_skips = m->lift_skip_count;
             m->drift_all_lifted = m->drift_pending_all_lifted;
         }
+#endif
         if (tracing && !use_offscreen) {
             tf.ph[TRACE_PH_PRESENT] = trace_ns_to_us(trace_ns_diff(t_sub1, t_tr0));
             tf.emitted_glyphs = gn;
@@ -8776,7 +8770,7 @@ static bool ensure_offscreen_rendered(UiMetal *m) {
             pthread_mutex_unlock(&m->post_pass_mu);
             m->encode_ri = RING_COUNT;
             m->replay_pending = true;
-            if (cb && encode_frame_passes(m, cb, m->offscreen_tex, nil, false, &m->last_frame, post_on, false)) {
+            if (cb && encode_frame_passes(m, cb, m->offscreen_tex, nil, false, &m->last_frame, post_on, NULL, 0u)) {
                 // Hand one permit to cb's completion handler so if it times out, the ring slot stays
                 // accounted for until the GPU finishes; ui_metal_render_frame already advanced ring_ix.
                 dispatch_semaphore_t sem = m->inflight;
@@ -8961,12 +8955,13 @@ void ui_metal_destroy(UiMetal *m) {
     m->overlay_layer = nil;
     m->overlay_dirty = false;
     m->overlay_allocated = false;
+#if defined(__APPLE__) && TARGET_OS_OSX
     drift_remove_all_layers(m);
-    m->lift_stroke_buf = nil;
-    m->lift_clip_buf = nil;
-    free(m->lift_stroke_scratch);
-    m->lift_stroke_scratch = NULL;
-    m->lift_stroke_scratch_cap = 0u;
+    if (m->drift_mu_init) {
+        pthread_mutex_destroy(&m->drift_mu);
+        m->drift_mu_init = false;
+    }
+#endif
     m->layer = nil;
     m->offscreen_tex = nil;
     m->atlas_tex = nil;
