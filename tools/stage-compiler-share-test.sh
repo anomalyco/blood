@@ -1,5 +1,6 @@
 #!/bin/sh
-# tools/stage-compiler-share-test.sh — offline controls for release metadata parity,
+# tools/stage-compiler-share-test.sh — offline controls for compiler-seed-pr.sh --stamp-doc,
+# release metadata parity,
 # build-linux-compiler-release.sh PGO settings, and workflow snippets (share staging is tested in
 # apps/bdev/release/stage_share{,_tests}.blood and apps/bdev/release/stage_share/*_tests.blood).
 #
@@ -35,13 +36,9 @@ if [ -n "${TMPDIR:-}" ]; then
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/stage-compiler-share-test.XXXXXX") || exit 2
 [ -n "$work" ] && [ -d "$work" ] || exit 2
-mac_scratch=
-darwin_tmp_scratch=
 cleanup() {
     trap '' HUP INT TERM
     trap - EXIT
-    [ -z "${mac_scratch:-}" ] || rm -rf -- "$mac_scratch"
-    [ -z "${darwin_tmp_scratch:-}" ] || rm -rf -- "$darwin_tmp_scratch"
     [ ! -d "$work" ] || chmod -R u+rwx -- "$work" 2>/dev/null || true
     rm -rf -- "$work"
 }
@@ -143,22 +140,6 @@ changed_lines() {
             print c + 0
         }' "$1" "$2"
 }
-tar_owners_ok() {
-    awk '
-        {
-            if (substr($0, 1, 1) != "-") bad = 1
-            if ($2 ~ /^[^\/ ]+\/[^\/ ]+$/) {
-                # GNU tar -tvf prints owner/group as one field: 0/0.
-                if ($2 != "0/0") bad = 1
-            } else if (!($3 == "0" && $4 == "0")) {
-                # BSD tar -tvf prints separate numeric uid and gid fields: 0 0.
-                bad = 1
-            }
-            n++
-        }
-        END { exit (bad || n != 2) ? 1 : 0 }
-    ' "$1"
-}
 sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
         sha256sum "$1" | awk '{ print $1; exit }'
@@ -166,79 +147,26 @@ sha256_of() {
         shasum -a 256 "$1" | awk '{ print $1; exit }'
     fi
 }
-mode_of() {
-    if stat -c '%a' "$1" >/dev/null 2>&1; then
-        stat -c '%a' "$1"
-    else
-        stat -f '%Lp' "$1"
-    fi
-}
-write_release_json() { # file, api-sigs digest (hex), SHA256SUMS digest (hex)
-    printf '{"draft": false, "assets": [{"name": "api-sigs.tar.gz", "state": "uploaded", "digest": "sha256:%s"}, {"name": "SHA256SUMS.txt", "state": "uploaded", "digest": "sha256:%s"}]}\n' "$2" "$3" > "$1"
-}
-write_sums_5line() { # file, api-sigs digest (hex)
-    _ws5_file=$1
-    _ws5_api=$2
-    printf '%s  %s\n%s  %s\n%s  %s\n%s  %s\n%s  %s\n' \
-        '1111111111111111111111111111111111111111111111111111111111111111' 'blood-0.1.0-linux-x86_64.tar.gz' \
-        '2222222222222222222222222222222222222222222222222222222222222222' 'blood-0.1.0-macos-arm64.tar.gz' \
-        '3333333333333333333333333333333333333333333333333333333333333333' 'UPGRADE.md' \
-        '4444444444444444444444444444444444444444444444444444444444444444' 'api-diff.txt' \
-        "$_ws5_api" 'api-sigs.tar.gz' > "$_ws5_file"
-}
 
-assert_src_diff_pairing() {
-    _asdp_label=$1
-    _asdp_diff=$2
-    _asdp_log=$3
-    _asdp_share=$4
-    _asdp_oldpart=
-    _asdp_newpart=
-    _asdp_w=
-    _asdp_ok=1
-    _asdp_line2=$(awk 'NR == 2 { print; exit }' "$_asdp_diff" 2>/dev/null) || _asdp_ok=0
-    _asdp_new_sfx=" new=$_asdp_share/skill/std.sig,$_asdp_share/skill/pkg.sig"
-    case $_asdp_line2 in
-        old=*"$_asdp_new_sfx")
-            _asdp_oldpart=${_asdp_line2#old=}
-            _asdp_oldpart=${_asdp_oldpart%"$_asdp_new_sfx"}
-            case $_asdp_oldpart in
-                */prev-std.sig,*/prev-pkg.sig)
-                    _asdp_old1=${_asdp_oldpart%%'/prev-std.sig,'*}
-                    _asdp_old2=${_asdp_oldpart#*'/prev-std.sig,'}
-                    _asdp_old2=${_asdp_old2%'/prev-pkg.sig'}
-                    if [ -n "$_asdp_old1" ] && [ "$_asdp_old1" = "$_asdp_old2" ]; then
-                        _asdp_w=$_asdp_old1
-                    else
-                        _asdp_ok=0
-                    fi
-                    ;;
-                *) _asdp_ok=0 ;;
-            esac
-            ;;
-        *) _asdp_ok=0 ;;
-    esac
-    [ "$_asdp_line2" = "old=$_asdp_w/prev-std.sig,$_asdp_w/prev-pkg.sig$_asdp_new_sfx" ] || _asdp_ok=0
-    [ -n "$_asdp_w" ] || _asdp_ok=0
-    [ "$_asdp_w" != "$_asdp_share" ] || _asdp_ok=0
-    if [ "$_asdp_ok" = 1 ] && ASDP_W="$_asdp_w" ASDP_SHARE="$_asdp_share" awk '
-        BEGIN {
-            w = ENVIRON["ASDP_W"]
-            share = ENVIRON["ASDP_SHARE"]
-            want = "CALL [release-diff] [--old] [" w "/prev-std.sig] [--old] [" w "/prev-pkg.sig] [--new] [" share "/skill/std.sig] [--new] [" share "/skill/pkg.sig] [--out] [" share "/migrations/api-diff.txt]"
-        }
-        /^CALL \[release-diff\]/ {
-            if ($0 ~ /^CALL \[release-diff\] \[--check\]/) next
-            n++
-            if ($0 != want) bad = 1
-        }
-        END { exit (bad || n != 1) ? 1 : 0 }
-    ' "$_asdp_log" 2>/dev/null; then
-        pass "$_asdp_label"
-    else
-        bad "$_asdp_label"
-    fi
-}
+# --- compiler-seed-pr.sh --stamp-doc (live SKILL.md, README.md, and directory guards) ---------
+cp "$root/README.md" "$work/readme-in.md" || exit 2
+run_ok "compiler-seed-pr.sh --stamp-doc readme works directly without GH_TOKEN" env -u GH_TOKEN bash "$seed_pr" --stamp-doc readme 9.8.7 "$work/readme-in.md" "$work/readme-direct.md"
+assert_ok "readme is copied unchanged" cmp -s "$work/readme-in.md" "$work/readme-direct.md"
+
+cp "$root/skills/blood/SKILL.md" "$work/skill-in.md" || exit 2
+run_ok "compiler-seed-pr.sh --stamp-doc skill works directly without GH_TOKEN" env -u GH_TOKEN bash "$seed_pr" --stamp-doc skill 9.8.7 "$work/skill-in.md" "$work/skill-out.md"
+assert_ok "skill snapshot line is rewritten" grep -qF 'The `v9.8.7` snapshot matches the syntax below.' "$work/skill-out.md"
+assert_ok "skill ver= line is rewritten" grep -qxF '  ver=9.8.7' "$work/skill-out.md"
+assert_ok "skill non-pinned v0.0.17+ line is untouched" grep -qF '(`v0.0.17`+)' "$work/skill-out.md"
+assert_ok "skill every ver= line equals 9.8.7" install_versions_ok "$work/skill-out.md" 9.8.7
+assert_ok "skill seed-pin notes match 9.8.7" seed_pin_ok "$work/skill-out.md" 9.8.7
+assert_ok "skill names v9.8.7" grep -qF '`v9.8.7`' "$work/skill-out.md"
+assert_ok "skill only the two pinned lines changed" test "$(changed_lines "$work/skill-in.md" "$work/skill-out.md")" = 2
+assert_ok "skill trailing newline is preserved" ends_with_newline "$work/skill-out.md"
+
+mkdir -p "$work/stamp-out-dir" || exit 2
+run_bad "compiler-seed-pr.sh --stamp-doc rejects an existing directory path as out" bash "$seed_pr" --stamp-doc readme 9.8.7 "$work/readme-in.md" "$work/stamp-out-dir"
+run_bad "compiler-seed-pr.sh --stamp-doc rejects a trailing-slash path as out" bash "$seed_pr" --stamp-doc readme 9.8.7 "$work/readme-in.md" "$work/seed-trail/"
 
 # --- 16. release metadata parity (.github/release/lib.sh) ------------------------------------
 if command -v jq >/dev/null 2>&1; then
