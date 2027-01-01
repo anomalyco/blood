@@ -632,6 +632,7 @@ UI_LINUX_INTERNAL bool ui_linux_ime_queue_commit_locked(LinuxShell *s, const uin
 
 UI_LINUX_INTERNAL void ui_linux_ti_clear_pending_locked(LinuxShell *s) {
     s->ti_pending_preedit = false;
+    s->ti_preedit_failed = false;
     s->ti_preedit_pend_begin = 0;
     s->ti_preedit_pend_end = 0;
     ui_ime_buf_clear(&s->ti_preedit_pend);
@@ -2658,6 +2659,11 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     s->ui_scale = next_ui;
     sync_wayland_min_size(s);
     bool resized = sync_wayland_ui_scale(s);
+#if UI_LINUX_HAS_TEXT_INPUT
+    if (s->kind == UI_SURFACE_WAYLAND && s->ti_cursor.active != 0u) {
+        (void)wayland_sync_ime_cursor(s, s->ti_cursor);
+    }
+#endif
     sync_x11_min_size(s);
     configure_x11_window_size(s);
     if (!resized) resize_gpu_for_shell(s);

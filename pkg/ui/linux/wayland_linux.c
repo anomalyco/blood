@@ -1321,10 +1321,12 @@ static void ti_preedit(void *d, struct zwp_text_input_v3 *ti, const char *text,
         s->ti_preedit_pend_begin = 0;
         s->ti_preedit_pend_end = 0;
         s->ti_pending_preedit = false;
+        s->ti_preedit_failed = true;
     } else {
         s->ti_preedit_pend_begin = cb < 0 ? 0 : cb;
         s->ti_preedit_pend_end = ce < 0 ? s->ti_preedit_pend_begin : ce;
         s->ti_pending_preedit = true;
+        s->ti_preedit_failed = false;
     }
     pthread_mutex_unlock(&s->mu);
 }
@@ -1355,6 +1357,7 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
     uint64_t ts = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool commit_ok = !s->ti_commit_failed;
+    bool committed = false;
     if (commit_ok && s->ti_pending_commit && s->ti_commit_pend.len > 0u) {
         if (ui_linux_ime_queue_commit_locked(
                 s,
@@ -1362,12 +1365,7 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
                 s->ti_commit_pend.len,
                 s->ime_preedit.len > 0u,
                 ts)) {
-            if (!s->ti_pending_preedit && s->ime_preedit.len > 0u) {
-                ui_ime_buf_clear(&s->ime_preedit);
-                (void)ui_linux_push_locked(s, (HostEvent){
-                    .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
-                });
-            }
+            committed = true;
         } else {
             commit_ok = false;
         }
@@ -1387,6 +1385,11 @@ static void ti_done(void *d, struct zwp_text_input_v3 *ti, uint32_t serial) {
         if (cb > ce) { int32_t tmp = cb; cb = ce; ce = tmp; }
         (void)ui_linux_push_locked(s, (HostEvent){
             .kind = UI_EV_PREEDIT, .mods = plen, .a = cb, .b = ce, .t_ns = ts,
+        });
+    } else if (commit_ok && (committed || !s->ti_preedit_failed) && s->ime_preedit.len > 0u) {
+        ui_ime_buf_clear(&s->ime_preedit);
+        (void)ui_linux_push_locked(s, (HostEvent){
+            .kind = UI_EV_PREEDIT, .mods = 0u, .a = 0, .b = 0, .t_ns = ts,
         });
     }
     ui_linux_ti_clear_pending_locked(s);

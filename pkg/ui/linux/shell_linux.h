@@ -179,6 +179,7 @@ typedef struct LinuxShell {
     bool                              ti_enabled;
     UiImeCursor                       ti_cursor;
     bool                              ti_pending_preedit;
+    bool                              ti_preedit_failed;
     bool                              ti_pending_commit;
     bool                              ti_commit_failed;
     UiImeBuf                          ti_preedit_pend;
