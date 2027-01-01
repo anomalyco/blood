@@ -62,7 +62,9 @@ export function isWasmSource(value) {
 // `source` may be a `BufferSource` or a precompiled `WebAssembly.Module` (including from another
 // same-origin realm; checked for zero imports before instantiation).
 // `opts.open(exports, width, height, reducedFlag)` overrides `exports.open_surface` and must
-// synchronously return a non-zero `bigint` or safe-integer `number` handle (not a `Promise`).
+// synchronously return a non-zero handle unchanged in the type expected by the module's surface
+// exports (not a `Promise`; Blood's `u64` preview ABI requires `bigint`, while a safe-integer
+// `number` works only with exports that accept `Number` handles).
 export async function openWindow(source, width, height, reduced, opts = {}) {
   const openFn = opts?.open
   if (openFn !== undefined && typeof openFn !== 'function') {
