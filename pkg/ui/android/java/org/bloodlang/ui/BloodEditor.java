@@ -33,12 +33,18 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.OverScroller;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 /** Android owns the live Editable, including its composing spans and undo history. */
 final class BloodEditor extends EditText {
@@ -83,13 +89,15 @@ final class BloodEditor extends EditText {
     private static final double CARET_SPRING_VEL_EPS = 31.25;
     private static final Rect EMPTY_CLIP = new Rect(0, 0, 0, 0);
     private static final byte[] EMPTY_SPANS = new byte[0];
+    private static final Class<?>[] INPUT_CONNECTION_IFACE = { InputConnection.class };
 
     private final BloodView owner;
     private final InputMethodManager ime;
     private final int touchSlop;
     private final int defaultHighlightColor;
     private long field, revision;
-    private int sessionGen;
+    private volatile int sessionGen;
+    private final ArrayList<SessionConnection> activeConnections = new ArrayList<>();
     private int kind, action;
     private boolean updating, holdIme, hidePaint, heldDirty, noCapSentences, showImeWhileHeld, hideImeWhileHeld, forwardArrows;
     private boolean swipeDismiss, followCaretEnabled, smoothImeStep;
@@ -923,11 +931,108 @@ final class BloodEditor extends EditText {
         return handled;
     }
 
+    // EditableInputConnection resolves the live Editable through this reused
+    // TextView, so gate every InputConnection method (including newer APIs)
+    // on sessionGen without referencing post-minSdk parameter types directly.
     @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+        if (field == 0) return null;
         InputConnection connection = super.onCreateInputConnection(info);
         // TextView adds NO_ENTER_ACTION for every multiline input.
         if (action != 3) info.imeOptions &= ~EditorInfo.IME_FLAG_NO_ENTER_ACTION;
-        return connection;
+        if (connection == null) return null;
+        SessionConnection entry = new SessionConnection(connection, sessionGen);
+        InputConnection wrapped = (InputConnection) Proxy.newProxyInstance(
+                BloodEditor.class.getClassLoader(), INPUT_CONNECTION_IFACE, entry::invoke);
+        activeConnections.add(entry);
+        return wrapped;
+    }
+
+    private void closeInputConnections() {
+        if (activeConnections.isEmpty()) return;
+        SessionConnection[] open = activeConnections.toArray(new SessionConnection[0]);
+        activeConnections.clear();
+        for (SessionConnection c : open) c.close();
+    }
+
+    private static Object staleInputResult(Method method, Object[] args) {
+        Class<?> ret = method.getReturnType();
+        if (ret == void.class && args != null && args.length == 3 && args[1] instanceof Executor) {
+            String name = method.getName();
+            Executor executor = (Executor) args[1];
+            if ("performHandwritingGesture".equals(name) && args[2] instanceof IntConsumer) {
+                IntConsumer cb = (IntConsumer) args[2];
+                executor.execute(
+                        () -> cb.accept(InputConnection.HANDWRITING_GESTURE_RESULT_CANCELLED));
+                return null;
+            }
+            if ("requestTextBoundsInfo".equals(name) && Build.VERSION.SDK_INT >= 34
+                    && args[2] instanceof Consumer<?>
+                    && method.getParameterTypes()[0] == android.graphics.RectF.class) {
+                TextBoundsApi34.cancel(executor, (Consumer<?>) args[2]);
+                return null;
+            }
+        }
+        if (ret == boolean.class) return Boolean.FALSE;
+        if (ret == int.class) return 0;
+        if (ret == long.class) return 0L;
+        if (ret == float.class) return 0f;
+        if (ret == double.class) return 0d;
+        if (ret == short.class) return (short) 0;
+        if (ret == byte.class) return (byte) 0;
+        if (ret == char.class) return '\0';
+        return null;
+    }
+
+    private static final class TextBoundsApi34 {
+        @SuppressWarnings("unchecked")
+        static void cancel(Executor executor, Consumer<?> consumer) {
+            Consumer<android.view.inputmethod.TextBoundsInfoResult> cb =
+                    (Consumer<android.view.inputmethod.TextBoundsInfoResult>) consumer;
+            executor.execute(() -> cb.accept(new android.view.inputmethod.TextBoundsInfoResult(
+                    android.view.inputmethod.TextBoundsInfoResult.CODE_CANCELLED)));
+        }
+    }
+
+    private final class SessionConnection {
+        private final int gen;
+        private volatile InputConnection delegate;
+
+        SessionConnection(InputConnection delegate, int gen) {
+            this.delegate = delegate;
+            this.gen = gen;
+        }
+
+        void close() {
+            InputConnection target = delegate;
+            if (target == null) return;
+            delegate = null;
+            activeConnections.remove(this);
+            target.closeConnection();
+        }
+
+        Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if (method.getDeclaringClass() == Object.class) {
+                String name = method.getName();
+                if ("equals".equals(name)) return proxy == args[0];
+                if ("hashCode".equals(name)) return System.identityHashCode(proxy);
+                return "BloodEditor.SessionConnection@"
+                        + Integer.toHexString(System.identityHashCode(proxy));
+            }
+            InputConnection target = delegate;
+            // Keep delegate intact until close() so resetSession() still closes it.
+            if (target == null || sessionGen != gen) return staleInputResult(method, args);
+            if ("closeConnection".equals(method.getName())
+                    && (args == null || args.length == 0)) {
+                close();
+                return null;
+            }
+            try {
+                return method.invoke(target, args);
+            } catch (InvocationTargetException e) {
+                Throwable cause = e.getCause();
+                throw cause != null ? cause : e;
+            }
+        }
     }
 
     // Gboard may still have edits in transit when Android delivers a tap
@@ -1250,7 +1355,7 @@ final class BloodEditor extends EditText {
     }
 
     // Clear state owned by a closing native session without emitting editor
-    // events, requesting focus, or touching the IME/window. Call on the UI
+    // events, requesting focus, or hiding/restarting the IME. Call on the UI
     // thread after BloodView clears its worker.
     void resetSession() {
         sessionGen++;
@@ -1283,6 +1388,7 @@ final class BloodEditor extends EditText {
         try {
             setVisibility(GONE);
             if (hasFocus()) clearFocus();
+            closeInputConnections();
             Editable live = getText();
             if (live != null) BaseInputConnection.removeComposingSpans(live);
             setText("");
