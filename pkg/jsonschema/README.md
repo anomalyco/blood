@@ -46,9 +46,8 @@ Pure-Blood, zero-`unsafe` JSON Schema compiler and validator (`namespace jsonsch
 - `format` defaults to `FormatMode.Annotation` (per Draft 2020-12).
   `FormatMode.Assert` delegates `uuid` (`std.Uuid.parse`), `date`
   (`std.time.parse_date`), `date-time` (`std.time.parse_rfc3339`), `ipv4` and `ipv6`
-  (`std.sys.SocketAddr.parse_ip`), `uri` (ASCII-only `std.url.parse_view` with
-  RFC 3986 path, query, and fragment grammar), `json-pointer`, and `regex`;
-  other format names succeed as annotations.
+  (`std.sys.SocketAddr.parse_ip`), `uri` (`std.url.parse_rfc3986_view`),
+  `json-pointer`, and `regex`; other format names succeed as annotations.
   `date-time` inherits `std.time.Timestamp`'s `i64`-nanosecond range
   (1677-09-21 through 2262-04-11).
 - Custom `$vocabulary` metaschemas that disable standard vocabularies are not
