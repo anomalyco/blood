@@ -114,6 +114,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `diff` | diffs, patches and three-way merges | `ffi` |
 | `fuzzy` | scored fuzzy matching for pickers | pure |
 | `grammar` | constrains model output to a JSON Schema, regex or EBNF grammar | `ffi` |
+| `humanize` (early) | compact English dates, relative times, numbers and percentages | pure |
 | `regex` | regular expressions | pure |
 | `syntax` | a fast lexer for highlighting ten languages | pure |
 | `text.font` (early) | TrueType/OpenType parser | pure |

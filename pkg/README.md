@@ -65,6 +65,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `diff`: diffs, patches and three-way merges
 - `fuzzy`: scored fuzzy matching for pickers
 - `grammar`: constrains model output to a JSON Schema, regex or EBNF grammar
+- `humanize` (early): compact English dates, relative times, numbers and percentages
 - `regex`: regular expressions
 - `syntax`: a fast lexer for highlighting ten languages
 - `text.font` (early): TrueType/OpenType parser
