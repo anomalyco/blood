@@ -10,8 +10,10 @@
 /// Snapshot manifests require `signed.id == signed.compiler.version` because the compiler and
 /// monorepo packages share one `YYYY.M.N` release version.
 ///
-/// Concurrent writers serialize publication on the sibling sentinel `<out>/.v1.lock` (via
-/// `std.sys.Fs.lock_path`), keeping `v1/` itself free of lock files. Package discovery is shared
+/// Builds stage packed blobs in an isolated sibling directory `<out>/.v1-stage.blood-tmp-*` and
+/// serialize publication on `<out>/.v1.lock` (via `std.sys.Fs.lock_path`), keeping `v1/` itself
+/// free of lock and staging files. Upload `v1/` rather than `<out>`, because an interrupted or
+/// killed process can leave a sibling staging directory outside `v1/`. Package discovery is shared
 /// with `gen-packages` via `pkg_collect_manifests`; nested packages (including excluded ones) act
 /// as directory boundaries so a parent tarball never includes a child package's files.
 namespace bdev
@@ -42,6 +44,7 @@ priv const SNAP_TAR_MAX_BYTES: u64 = 67_108_864u64
 priv const SNAP_BLOB_MAX_BYTES: u64 = 67_108_864u64
 /// Inclusive byte limit for a staged snapshot manifest JSON file.
 priv const SNAP_MANIFEST_MAX_BYTES: u64 = 4_194_304u64
+priv const SNAP_STAGE_PREFIX: str = "v1-stage"
 
 @derive(std.Eq, std.Show, Copy)
 priv enum SnapChannel {
@@ -626,36 +629,128 @@ priv fn snap_check_existing_bytes(path: str, expected: [u8], max_bytes: u64, lab
     true
 }
 
-/// Enforces `max_bytes` on outgoing content (including dry runs), then checks or atomically
-/// publishes `expected` at `path`. When `mode` is `.Write`, the existence check, byte comparison,
-/// and `write_atomic` are serialized under `Fs.lock_path(join_in(flavor, out_dir, "v1"))`.
-priv fn snap_write_immutable(
+priv struct SnapStagedBuild {
+    priv out_dir: str,
+    priv stage_dir: str,
+    priv id: str,
+    priv mpath: str,
+    priv hexes: Vec<str>,
+}
+
+priv struct SnapBuildPlan {
+    priv flavor: std.path.PathFlavor,
+    priv root: str,
+    priv out_dir: str,
+    priv id: str,
+    priv compiler_version: str,
+    priv compiler_hash: str,
+    priv mpath: str,
+    priv pkgs: Vec<SnapPkgDir>,
+    priv all_dirs: std.BTreeSet<str>,
+    priv prior_opt: Option<std.BTreeMap<str, SnapPkgEntry>>,
+}
+
+priv fn snap_stage_blob_path_in(flavor: std.path.PathFlavor, stage_dir: str, hex: str) -> str {
+    std.path.join_in(flavor, stage_dir, "${hex}.tar.gz")
+}
+
+/// Removes `newly_published` blobs that no manifest in `v1/snapshots/` references. Caller must
+/// hold the exclusive `v1` lock. Any listing, read, or parse failure, or any unrecognized entry in
+/// `v1/snapshots/` (including non-`.json` or differently cased names such as `.JSON`), leaves all
+/// blobs in place so a referenced blob (including one referenced by a signed manifest) is never
+/// deleted.
+priv fn snap_rollback_unreferenced_blobs(
     flavor: std.path.PathFlavor,
     out_dir: str,
-    path: str,
-    expected: [u8],
-    max_bytes: u64,
-    mode: SnapWriteMode,
-    label: str,
-) -> bool needs { std.sys.Fs } fails { SnapError } {
-    if expected.len() > max_bytes {
-        fail snap_error("${label} exceeds ${max_bytes} bytes (${expected.len()} bytes)")
+    newly_published: [str],
+) needs { std.sys.Fs } {
+    if newly_published.len() == 0u64 { return }
+    let snaps_dir: str = join_rel_in(flavor, out_dir, "v1/snapshots")
+    let .Ok(listing) = try std.sys.Fs.list_lossless(snaps_dir) else { return }
+    if listing.invalid.len() > 0u64 { return }
+    let candidates: std.BTreeSet<str> = std.BTreeSet.new()
+    for hex in newly_published {
+        let _ = candidates.insert(hex.clone())
     }
-    if mode is .DryRun {
-        return snap_check_existing_bytes(path, expected, max_bytes, label)?
+    for entry in listing.entries {
+        if candidates.is_empty() { return }
+        let .Some(snap_id) = (try std.text.strip_suffix(entry.name, ".json")).ok() else { return }
+        let mpath: str = std.path.join_in(flavor, snaps_dir, entry.name)
+        let .Ok(raw) = try snap_read_regular_bytes(mpath, SNAP_MANIFEST_MAX_BYTES) else { return }
+        let .Ok(manifest) = try snap_parse_manifest(raw.view_of(), snap_id) else { return }
+        let pkgs: std.BTreeMap<str, SnapPkgEntry> = manifest.signed.packages
+        loop {
+            let .Some((_, pkg_entry)) = pkgs.pop_first() else { break }
+            let .Some(hex) = snap_parse_sha256(pkg_entry.hash) else { return }
+            let _ = candidates.remove(hex)
+        }
     }
-    let lock_target: str = std.path.join_in(flavor, out_dir, "v1")
+    loop {
+        let .Some(hex) = candidates.pop_first() else { break }
+        std.sys.Fs.remove(snap_blob_path_in(flavor, out_dir, hex)) ?? ()
+    }
+}
+
+/// Publishes staged unique blobs and `manifest_bytes` under one exclusive `v1` lock. Re-checks
+/// `staged.mpath` and every target blob before moving any file, and rolls back newly published
+/// unreferenced blobs if a rename or the manifest write fails. Returns the count of newly
+/// published unique blobs.
+priv fn snap_publish_staged(
+    flavor: std.path.PathFlavor,
+    staged: SnapStagedBuild,
+    manifest_bytes: [u8],
+) -> u64 needs { std.sys.Fs } fails { SnapError } {
+    let lock_target: str = std.path.join_in(flavor, staged.out_dir, "v1")
     let lock: std.sys.Fs.Lock = std.sys.Fs.lock_path(lock_target) catch {
         std.sys.IoError { kind, .. } => fail snap_error("cannot lock '${bdev_escape_path(lock_target)}': ${kind}"),
     }
     defer { std.sys.Fs.Lock.release(move lock) }
-    if snap_check_existing_bytes(path, expected, max_bytes, label)? {
-        return true
+
+    let manifest_present: bool = snap_check_existing_bytes(
+        staged.mpath,
+        manifest_bytes,
+        SNAP_MANIFEST_MAX_BYTES,
+        "snapshot '${staged.id}'",
+    )?
+    let missing: Vec<str> = []
+    for hex in staged.hexes {
+        let bpath: str = snap_blob_path_in(flavor, staged.out_dir, hex)
+        let present: bool = match try std.sys.Fs.stat(bpath) {
+            .Ok(_) => {
+                let spath: str = snap_stage_blob_path_in(flavor, staged.stage_dir, hex)
+                let staged_bytes: Vec<u8> = snap_read_regular_bytes(spath, SNAP_BLOB_MAX_BYTES)?
+                snap_check_existing_bytes(bpath, staged_bytes.view_of(), SNAP_BLOB_MAX_BYTES, "blob")?
+            },
+            .Err(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => false,
+            .Err(std.sys.IoError { kind, .. }) => fail snap_error("${bdev_escape_path(bpath)}: ${kind}"),
+        }
+        if !present {
+            missing.push(hex.clone())
+        }
     }
-    std.sys.Fs.write_atomic(path, expected) catch {
-        std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(path)}: ${kind}"),
+
+    let newly_published: Vec<str> = []
+    for hex in missing {
+        let spath: str = snap_stage_blob_path_in(flavor, staged.stage_dir, hex)
+        let bpath: str = snap_blob_path_in(flavor, staged.out_dir, hex)
+        match try std.sys.Fs.rename(spath, bpath) {
+            .Ok(()) => newly_published.push(hex.clone()),
+            .Err(std.sys.IoError { kind, .. }) => {
+                snap_rollback_unreferenced_blobs(flavor, staged.out_dir, newly_published.view_of())
+                fail snap_error("${bdev_escape_path(bpath)}: ${kind}")
+            },
+        }
     }
-    false
+    if !manifest_present {
+        match try std.sys.Fs.write_atomic(staged.mpath, manifest_bytes) {
+            .Ok(()) => {},
+            .Err(std.sys.IoError { kind, .. }) => {
+                snap_rollback_unreferenced_blobs(flavor, staged.out_dir, newly_published.view_of())
+                fail snap_error("${bdev_escape_path(staged.mpath)}: ${kind}")
+            },
+        }
+    }
+    newly_published.len()
 }
 
 /// Loads an already-staged manifest at `mpath` (if present) and verifies its canonical bytes,
@@ -759,8 +854,57 @@ priv fn snap_build_in(
     let mpath: str = snap_manifest_path_in(flavor, out_dir, id)
     let prior_opt: Option<std.BTreeMap<str, SnapPkgEntry>> = snap_load_existing_manifest(mpath, id, compiler_version, compiler_hash, pkgs.view_of())?
 
+    let plan: SnapBuildPlan = SnapBuildPlan {
+        flavor,
+        root: root.clone(),
+        out_dir: out_dir.clone(),
+        id: id.clone(),
+        compiler_version,
+        compiler_hash: compiler_hash.clone(),
+        mpath,
+        pkgs,
+        all_dirs,
+        prior_opt,
+    }
+    if mode is .Write {
+        let resolved_out: str = std.sys.Fs.resolve(out_dir) catch {
+            std.sys.IoError { kind, .. } => {
+                fail snap_error("cannot resolve output directory '${bdev_escape_path(out_dir)}': ${kind}")
+            },
+        }
+        let stage: std.fs_ops.TempDir = std.fs_ops.TempDir.create_in(resolved_out, SNAP_STAGE_PREFIX) catch {
+            std.sys.IoError { kind, .. } => {
+                fail snap_error("cannot create staging directory under '${bdev_escape_path(out_dir)}': ${kind}")
+            },
+        }
+        defer { std.fs_ops.TempDir.close_quiet(move stage) }
+        let stage_dir: str = std.fs_ops.TempDir.path(stage).to_owned()
+        snap_pack_and_publish(move plan, .Some(stage_dir))?
+    } else {
+        snap_pack_and_publish(move plan, .None)?
+    }
+}
+
+priv fn snap_pack_and_publish(
+    move plan: SnapBuildPlan,
+    stage_dir_opt: Option<str>,
+) -> SnapBuildReport needs { std.sys.Fs } fails { SnapError } {
+    let SnapBuildPlan {
+        flavor,
+        root,
+        out_dir,
+        id,
+        compiler_version,
+        compiler_hash,
+        mpath,
+        pkgs,
+        all_dirs,
+        prior_opt,
+    } = plan
     let scratch: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
     let packages: std.BTreeMap<str, SnapPkgEntry> = std.BTreeMap.new()
+    let staged_seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let staged_hexes: Vec<str> = []
     let written: u64 = 0u64
     let reused: u64 = 0u64
     for i in 0u64..pkgs.len() {
@@ -778,8 +922,23 @@ priv fn snap_build_in(
                 fail snap_error("refusing to overwrite existing immutable snapshot '${id}' at '${bdev_escape_path(mpath)}' (package '${pkg.name}' changed)")
             }
         }
-        let was_present: bool = snap_write_immutable(flavor, out_dir, snap_blob_path_in(flavor, out_dir, hex), gz.view_of(), SNAP_BLOB_MAX_BYTES, mode, "blob")?
-        if was_present { reused += 1u64 } else if mode is .Write { written += 1u64 }
+        match stage_dir_opt {
+            .Some(stage_dir) => {
+                if !staged_seen.contains(hex) {
+                    let spath: str = snap_stage_blob_path_in(flavor, stage_dir, hex)
+                    std.sys.Fs.write_atomic(spath, gz.view_of()) catch {
+                        std.sys.IoError { kind, .. } => fail snap_error("${bdev_escape_path(spath)}: ${kind}"),
+                    }
+                    let _ = staged_seen.insert(hex.clone())
+                    staged_hexes.push(hex)
+                }
+            },
+            .None => {
+                if snap_check_existing_bytes(snap_blob_path_in(flavor, out_dir, hex), gz.view_of(), SNAP_BLOB_MAX_BYTES, "blob")? {
+                    reused += 1u64
+                }
+            },
+        }
         packages.insert(move pkg.name, SnapPkgEntry { hash: digest, bytes: gz_len })
     }
 
@@ -788,25 +947,46 @@ priv fn snap_build_in(
         schema_version: SNAP_SCHEMA_VERSION,
         signed: SnapManifestSigned {
             id: id.clone(),
-            compiler: SnapCompiler { version: compiler_version.clone(), hash: compiler_hash.clone() },
+            compiler: SnapCompiler { version: compiler_version.clone(), hash: compiler_hash },
             packages,
         },
         signatures: [],
     }
     let rendered: str = snap_render_json(manifest)
     let manifest_bytes: [u8] = rendered
+    let manifest_label: str = "snapshot '${id}'"
+    if manifest_bytes.len() > SNAP_MANIFEST_MAX_BYTES {
+        fail snap_error("${manifest_label} exceeds ${SNAP_MANIFEST_MAX_BYTES} bytes (${manifest_bytes.len()} bytes)")
+    }
     let manifest_hash: str = "${SNAP_SHA256_PREFIX}${snap_sha256_hex(manifest_bytes)}"
-    let _ = snap_write_immutable(flavor, out_dir, mpath, manifest_bytes, SNAP_MANIFEST_MAX_BYTES, mode, "snapshot '${id}'")?
+    let dry_run: bool = match stage_dir_opt {
+        .Some(stage_dir) => {
+            let staged: SnapStagedBuild = SnapStagedBuild {
+                out_dir,
+                stage_dir: stage_dir.clone(),
+                id: id.clone(),
+                mpath,
+                hexes: staged_hexes,
+            }
+            written = snap_publish_staged(flavor, staged, manifest_bytes)?
+            reused = pkg_count - written
+            false
+        },
+        .None => {
+            let _ = snap_check_existing_bytes(mpath, manifest_bytes, SNAP_MANIFEST_MAX_BYTES, manifest_label)?
+            true
+        },
+    }
     SnapBuildReport {
         schema_version: SNAP_SCHEMA_VERSION,
         action: "build",
-        id: id.clone(),
+        id,
         compiler_version,
         hash: manifest_hash,
         packages: pkg_count,
         written,
         reused,
-        dry_run: mode is .DryRun,
+        dry_run,
     }
 }
 
