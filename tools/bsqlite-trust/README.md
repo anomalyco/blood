@@ -165,8 +165,8 @@ sampled crashed disk dumps via `--dump-dir`):
   double crashes during recovery. Checks `PRAGMA integrity_check = ok` and exact
   post-crash state against the in-memory model history (`bsqlite`'s
   `integrity_check` inspects live B-trees and secondary index contents; full
-  freelist and page-ownership checks also run upfront when passing `Database.open` `mode: .Write { admission: .Full }` (used on post-crash and final verification reopens; default `mode: .Write {}` is `.Trusted`)
-  admission, while the full-table scan checks row parity with model history
+  freelist and page-ownership checks also run upfront when passing `Database.open` `mode: .Write { admission: .Full }` (used on post-crash and final verification reopens; default `mode: .Write {}` is `.Trusted`),
+  while the full-table scan checks row parity with model history
   and stock `sqlite3` optionally cross-checks dumps on
   `--dump-dir`).
 - **DST-3 (`dst_linear.blood`)**: multi-connection deterministic concurrency
