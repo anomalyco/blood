@@ -1,0 +1,636 @@
+/// Isolated Wasm staging and browser-host builder for `blood-dev ui build-preview`
+/// (Blood port of `tools/ui-preview/build.sh`, without `rsync`, `find`, `sed`, or `shasum`).
+namespace bdev
+
+priv const UI_PREVIEW_RECIPE_TAG: str = "blood-dev-ui-preview-v1"
+priv const UI_PREVIEW_KEEP_MODULES: u64 = 8u64
+priv const UI_PREVIEW_MAX_DEPTH: u64 = 32u64
+priv const UI_PREVIEW_MAX_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const UI_PREVIEW_MAX_WASM_BYTES: u64 = 256u64 * 1024u64 * 1024u64
+priv const UI_PREVIEW_DEFAULT_HEIGHT: str = "320"
+priv const UI_PREVIEW_HEIGHT_NEEDLE: str = "data-height=\"134\""
+
+priv const UI_PREVIEW_LIBS: [str; 7] = [
+    "std", "pkg/verify", "pkg/abi", "pkg/color", "pkg/gpu", "pkg/motion", "pkg/ui",
+]
+
+priv const UI_PREVIEW_EXTRA_MEMBERS: [str; 7] = [
+    "pkg/ui/tokens", "pkg/ui/authority", "pkg/ui/doc", "pkg/ui/handoff",
+    "pkg/ui/render_plan", "pkg/ui/web", "pkg/preview",
+]
+
+priv const UI_PREVIEW_JS: [str; 8] = [
+    "abi.js", "trap.js", "host.js", "window.js",
+    "render.js", "editor.js", "viewport.js", "touch.js",
+]
+
+@derive(std.Eq, std.Show)
+priv enum UiPreviewViewKind {
+    Bundled,
+    Custom { height: str },
+}
+
+priv struct UiPreviewPaths {
+    priv repo: str,
+    priv here: str,
+    priv stage: str,
+    priv out: str,
+    priv view: str,
+    priv blood: str,
+    priv blood_real: str,
+}
+
+priv struct UiPreviewCachedModule {
+    priv name: str,
+    priv modified_ns: i64,
+}
+
+priv struct UiPreviewKeyInputs {
+    priv blood_sha: str,
+    priv ws_sha: str,
+    priv lto: str,
+    priv no_lto: str,
+    priv cpu: str,
+}
+
+/// Validates `PREVIEW_HEIGHT` (`^[1-9][0-9]*$`), defaulting unset or empty values to `"320"`.
+priv fn ui_preview_parse_height(raw: Option<str>) -> str fails { ToolError } {
+    let .Some(s) = raw else { return UI_PREVIEW_DEFAULT_HEIGHT }
+    if s.is_empty() { return UI_PREVIEW_DEFAULT_HEIGHT }
+    let b: [u8] = s
+    if b[0u64] < '1' || b[0u64] > '9' {
+        fail .Usage { message: "PREVIEW_HEIGHT must be positive" }
+    }
+    for i in 1u64..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            fail .Usage { message: "PREVIEW_HEIGHT must be positive" }
+        }
+    }
+    s.clone()
+}
+
+/// Renders `tools/ui-preview/index.html` for a custom view: drops lines containing `data-example`
+/// and replaces the first `data-height="134"` on each remaining line with `data-height="<height>"`.
+priv fn ui_preview_render_custom_html(template: str, height: str) -> str {
+    let out: str = std.text.with_capacity(template.len())
+    let needle_len: u64 = UI_PREVIEW_HEIGHT_NEEDLE.len()
+    for line in kaizen_raw_lines(template) {
+        if line.contains("data-example") { continue }
+        match try line.find(UI_PREVIEW_HEIGHT_NEEDLE) {
+            .Ok(at) => {
+                out.push(line[0u64..at])
+                out.push("data-height=\"$height\"")
+                out.push(line[at + needle_len..line.len()])
+            },
+            .Err(_) => out.push(line),
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Formats the staged `workspace.blood` manifest from [[UI_PREVIEW_LIBS]] and
+/// [[UI_PREVIEW_EXTRA_MEMBERS]].
+priv fn ui_preview_workspace_manifest() -> str {
+    let out: str = "Workspace { members: ["
+    for i in 0u64..UI_PREVIEW_LIBS.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("\"${UI_PREVIEW_LIBS[i]}\"")
+    }
+    for m in UI_PREVIEW_EXTRA_MEMBERS {
+        out.push(", \"$m\"")
+    }
+    out.push("] }\n")
+    out
+}
+
+/// Rejects empty or NUL-containing path arguments before filesystem access.
+priv fn ui_preview_check_arg(raw: str, label: str) fails { ToolError } {
+    if raw.is_empty() {
+        fail .Usage { message: "$label must not be empty" }
+    }
+    if std.text.find_byte_in(raw, 0u64, raw.len(), 0u8) < raw.len() {
+        fail .Usage { message: "$label must not contain NUL bytes" }
+    }
+}
+
+/// Returns whether `a` and `b` are equal or one is a path prefix of the other under `flavor`.
+priv fn ui_preview_paths_overlap(flavor: std.path.PathFlavor, a: str, b: str) -> bool {
+    if a == b { return true }
+    if a.len() < b.len() && b.starts_with(a) {
+        return std.path.is_sep_in(flavor, a.byte(a.len() - 1u64))
+            || std.path.is_sep_in(flavor, b.byte(a.len()))
+    }
+    if b.len() < a.len() && a.starts_with(b) {
+        return std.path.is_sep_in(flavor, b.byte(b.len() - 1u64))
+            || std.path.is_sep_in(flavor, a.byte(b.len()))
+    }
+    false
+}
+
+/// Returns whether two already-resolved paths refer to the same file (matching `test a -ef b`).
+priv fn ui_preview_same_file(a: str, b: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+    let sa = std.sys.Fs.lstat(a) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot stat ${bdev_escape_path(a)}: $kind",
+        },
+    }
+    let sb = std.sys.Fs.lstat(b) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot stat ${bdev_escape_path(b)}: $kind",
+        },
+    }
+    if std.sys.Stat.file_id(sa) is .Some(ia) && std.sys.Stat.file_id(sb) is .Some(ib) {
+        return ia == ib
+    }
+    a == b
+}
+
+priv fn ui_preview_mkdir(path: str) needs { std.sys.Fs } fails { ToolError } {
+    tls_bogo_mkdir_p_private(path) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot create directory ${bdev_escape_path(path)}: $kind",
+        },
+    }
+}
+
+priv fn ui_preview_remove_entry(path: str, kind: std.sys.FileKind)
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let res: Result<(), std.sys.IoError> = if kind is .Dir {
+        try std.sys.Fs.remove_tree(path)
+    } else {
+        try std.sys.Fs.remove(path)
+    }
+    if res is .Err(std.sys.IoError { kind: ek, .. }) {
+        fail .Runtime { message: "cannot remove ${bdev_escape_path(path)}: $ek" }
+    }
+}
+
+priv fn ui_preview_list_dir(path: str) -> Vec<std.sys.DirEntry>
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    let listing = std.sys.Fs.list_lossless(path) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot list ${bdev_escape_path(path)}: $kind",
+        },
+    }
+    if !listing.invalid.is_empty() {
+        fail .Runtime { message: "non-UTF-8 entry in ${bdev_escape_path(path)}" }
+    }
+    listing.entries
+}
+
+/// Writes `bytes` to `dst` only when `dst` is absent, non-regular, or holds different bytes,
+/// preserving the existing file's mtime when unchanged.
+priv fn ui_preview_write_if_changed(dst: str, bytes: [u8])
+    needs { std.sys.Fs }
+    fails { ToolError }
+{
+    if lstat_optional(dst)? is .Some(st) {
+        if st.kind is .File {
+            if st.len == bytes.len() {
+                let cur = ui_read_bytes_nofollow(dst, UI_PREVIEW_MAX_FILE_BYTES)?
+                if cur.view_of() == bytes { return }
+            }
+        } else {
+            ui_preview_remove_entry(dst, st.kind)?
+        }
+    }
+    write_regular_atomic(dst, bytes)?
+}
+
+/// Mirrors `src` into `dst` by content (like `rsync -ac --delete`), skipping `.blood`/`.git` and
+/// rejecting symbolic links and non-regular entries.
+priv fn ui_preview_sync_dir(
+    src: str,
+    dst: str,
+    flavor: std.path.PathFlavor,
+    depth: u64,
+) needs { std.sys.Fs } fails { ToolError } {
+    if depth >= UI_PREVIEW_MAX_DEPTH {
+        fail .Runtime { message: "directory nesting too deep: ${bdev_escape_path(src)}" }
+    }
+    if lstat_optional(dst)? is .Some(dst_st) && !(dst_st.kind is .Dir) {
+        ui_preview_remove_entry(dst, dst_st.kind)?
+    }
+    ui_preview_mkdir(dst)?
+    let src_entries = ui_preview_list_dir(src)?
+    let kept: Vec<str> = Vec.with_capacity(src_entries.len())
+    for e in src_entries {
+        if e.name == ".blood" || e.name == ".git" { continue }
+        let sp = std.path.join_in(flavor, src, e.name)
+        let dp = std.path.join_in(flavor, dst, e.name)
+        let st = std.sys.Fs.lstat(sp) catch {
+            std.sys.IoError { kind, .. } => fail .Runtime {
+                message: "cannot stat ${bdev_escape_path(sp)}: $kind",
+            },
+        }
+        match st.kind {
+            .Dir => ui_preview_sync_dir(sp, dp, flavor, depth + 1u64)?,
+            .File => {
+                let data = ui_read_bytes_nofollow(sp, UI_PREVIEW_MAX_FILE_BYTES)?
+                ui_preview_write_if_changed(dp, data.view_of())?
+            },
+            _ => fail .Runtime {
+                message: "refusing non-regular entry in staged source: ${bdev_escape_path(sp)}",
+            },
+        }
+        kept.push(e.name.clone())
+    }
+    for e in ui_preview_list_dir(dst)? {
+        if kept.contains(e.name) { continue }
+        let dp = std.path.join_in(flavor, dst, e.name)
+        if lstat_optional(dp)? is .Some(st) {
+            ui_preview_remove_entry(dp, st.kind)?
+        }
+    }
+}
+
+priv fn ui_preview_keeps_pkg_dir(base: str) -> bool {
+    if base == "preview" { return true }
+    let rel = "pkg/$base"
+    for lib in UI_PREVIEW_LIBS {
+        if lib == rel { return true }
+    }
+    false
+}
+
+/// Collects slash-separated relative paths of regular files under `dir`, omitting `pkg/ui/web/js`.
+priv fn ui_preview_collect_files(
+    dir: str,
+    rel_prefix: str,
+    flavor: std.path.PathFlavor,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { ToolError } {
+    if depth >= UI_PREVIEW_MAX_DEPTH {
+        fail .Runtime { message: "directory nesting too deep: ${bdev_escape_path(dir)}" }
+    }
+    for e in ui_preview_list_dir(dir)? {
+        let rel = "$rel_prefix/${e.name}"
+        if rel == "pkg/ui/web/js" { continue }
+        let full = std.path.join_in(flavor, dir, e.name)
+        let st = std.sys.Fs.lstat(full) catch {
+            std.sys.IoError { kind, .. } => fail .Runtime {
+                message: "cannot stat ${bdev_escape_path(full)}: $kind",
+            },
+        }
+        match st.kind {
+            .Dir => ui_preview_collect_files(full, rel, flavor, depth + 1u64, mut out)?,
+            .File => out.push(rel),
+            _ => (),
+        }
+    }
+}
+
+/// Matches `std/package.blood` and `find pkg -maxdepth 3 -name package.blood`.
+priv fn ui_preview_is_dep_manifest(rel: str) -> bool {
+    if rel == "std/package.blood" { return true }
+    if !rel.starts_with("pkg/") || !rel.ends_with("/package.blood") { return false }
+    let slashes: u64 = 0u64
+    let b: [u8] = rel
+    for i in 0u64..b.len() {
+        if b[i] == '/' { slashes += 1u64 }
+    }
+    slashes <= 3u64
+}
+
+priv fn ui_preview_hash_field(mut h: std.crypto.Sha256, label: str, value: str) {
+    h.update(label)
+    h.update(b"\0")
+    h.update(value)
+    h.update(b"\0")
+}
+
+/// Computes `(module_key, deps_hash)` over the staged `std/` and `pkg/` trees (excluding
+/// `pkg/ui/web/js/*`), the compiler binary, the recipe tag, `workspace.blood`, and LTO/CPU env.
+priv fn ui_preview_hashes(
+    stage: str,
+    flavor: std.path.PathFlavor,
+    inputs: UiPreviewKeyInputs,
+    mut chunk: std.bytes.Bytes,
+) -> (str, str) needs { std.sys.Fs } fails { ToolError } {
+    let files: Vec<str> = Vec.new()
+    for top in ["std", "pkg"] {
+        let dir = std.path.join_in(flavor, stage, top)
+        ui_preview_collect_files(dir, top, flavor, 0u64, mut files)?
+    }
+    files.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
+
+    let key_h = std.crypto.Sha256.new()
+    ui_preview_hash_field(mut key_h, "recipe", UI_PREVIEW_RECIPE_TAG)
+    ui_preview_hash_field(mut key_h, "blood", inputs.blood_sha)
+    ui_preview_hash_field(mut key_h, "workspace", inputs.ws_sha)
+    ui_preview_hash_field(mut key_h, "lto", inputs.lto)
+    ui_preview_hash_field(mut key_h, "no_lto", inputs.no_lto)
+    ui_preview_hash_field(mut key_h, "cpu", inputs.cpu)
+
+    let deps_h = std.crypto.Sha256.new()
+    ui_preview_hash_field(mut deps_h, "workspace.blood", inputs.ws_sha)
+
+    for rel in files {
+        let full = std.path.join_in(flavor, stage, rel)
+        let sha = hash_file_hex(full, .Sha256, .Some(UI_PREVIEW_MAX_FILE_BYTES), mut chunk)?
+        ui_preview_hash_field(mut key_h, rel, sha)
+        if ui_preview_is_dep_manifest(rel) {
+            ui_preview_hash_field(mut deps_h, rel, sha)
+        }
+    }
+    (std.enc.hex_32(key_h.finish()), std.enc.hex_32(deps_h.finish()))
+}
+
+/// Keeps at most [[UI_PREVIEW_KEEP_MODULES]] `.wasm` files in `modules_dir`, always retaining
+/// `keep_name` and otherwise preferring the newest `modified` timestamp (ties by name ascending).
+priv fn ui_preview_prune_modules(
+    modules_dir: str,
+    keep_name: str,
+    flavor: std.path.PathFlavor,
+) needs { std.sys.Fs } fails { ToolError } {
+    let items: Vec<UiPreviewCachedModule> = Vec.new()
+    for e in ui_preview_list_dir(modules_dir)? {
+        if !e.name.ends_with(".wasm") { continue }
+        let full = std.path.join_in(flavor, modules_dir, e.name)
+        if lstat_optional(full)? is .Some(st) && st.kind is .File {
+            items.push(UiPreviewCachedModule { name: e.name.clone(), modified_ns: st.modified.ns })
+        }
+    }
+    if items.len() <= UI_PREVIEW_KEEP_MODULES { return }
+    items.sort_by(|a: UiPreviewCachedModule, b: UiPreviewCachedModule| -> std.Ordering {
+        if a.name == keep_name && b.name != keep_name { return .Less }
+        if b.name == keep_name && a.name != keep_name { return .Greater }
+        if a.modified_ns > b.modified_ns { return .Less }
+        if a.modified_ns < b.modified_ns { return .Greater }
+        std.text.cmp(a.name, b.name)
+    })
+    for i in UI_PREVIEW_KEEP_MODULES..items.len() {
+        let old = std.path.join_in(flavor, modules_dir, items[i].name)
+        std.sys.Fs.remove(old) ?? ()
+    }
+}
+
+priv fn ui_preview_run_blood(
+    label: str,
+    paths: UiPreviewPaths,
+    args: [str],
+    env: [str],
+    watch: std.sys.SignalWatcher,
+) needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { ToolError } {
+    let run = ui_exec_bounded(paths.blood, args, paths.stage, env, UI_MAX_CMD_OUT_BYTES, watch)?
+    if !run.spawned {
+        fail .Runtime { message: "$label failed to start: ${bdev_escape_diag(run.stderr)}" }
+    }
+    if run.truncated {
+        fail .Runtime { message: "$label output exceeded $UI_MAX_CMD_OUT_BYTES bytes" }
+    }
+    if run.code != 0u64 {
+        if !run.stdout.is_empty() {
+            ui_eprintln_escaped(std.text.from_utf8_lossy(run.stdout.view_of()))
+        }
+        if !run.stderr.is_empty() {
+            ui_eprintln_escaped(run.stderr)
+        }
+        fail .Runtime { message: "$label exited with status ${run.code}" }
+    }
+}
+
+priv fn ui_preview_resolve_paths(
+    view_arg: Option<str>,
+    out_arg: Option<str>,
+    repo_arg: Option<str>,
+    flavor: std.path.PathFlavor,
+) -> UiPreviewPaths needs { std.sys.Env, std.sys.Fs } fails { ToolError } {
+    let cwd = std.sys.Fs.resolve(".") catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot resolve current directory: $kind",
+        },
+    }
+    if repo_arg is .Some(r) { ui_preview_check_arg(r, "--repo")? }
+    let repo = bench_discover_repo(cwd, repo_arg, "tools/ui-preview/package.blood", .Exists) catch {
+        _ => fail .Usage {
+            message: "cannot locate repository root containing tools/ui-preview (pass --repo DIR)",
+        },
+    }
+    let here = ui_resolve_existing_dir(
+        std.path.join_in(flavor, repo, "tools/ui-preview"),
+        "tools/ui-preview",
+    )?
+    let view_raw = match view_arg {
+        .Some(v) => {
+            ui_preview_check_arg(v, "VIEW")?
+            std.path.anchor_in(flavor, cwd, v)
+        },
+        .None => std.path.join_in(flavor, here, "switches.blood"),
+    }
+    let view = std.sys.Fs.resolve(view_raw) catch {
+        std.sys.IoError { kind, .. } => fail .Usage {
+            message: "cannot resolve VIEW (${bdev_escape_path(view_raw)}): $kind",
+        },
+    }
+    let out = match out_arg {
+        .Some(o) => {
+            ui_preview_check_arg(o, "OUT")?
+            std.path.anchor_in(flavor, cwd, o)
+        },
+        .None => std.path.join_in(flavor, repo, "target/ui-preview"),
+    }
+    if lstat_optional(out)? is .Some(st) && !(st.kind is .Dir) {
+        fail .Usage { message: "OUT is not a directory: ${bdev_escape_path(out)}" }
+    }
+    let stage = std.path.join_in(flavor, repo, ".blood/ui-preview")
+    if ui_preview_paths_overlap(flavor, out, stage) {
+        fail .Usage { message: "OUT must not overlap staging directory .blood/ui-preview" }
+    }
+    let blood_spec = match std.sys.Env.var("BLOOD") {
+        .Some(b) if !b.is_empty() => {
+            ui_preview_check_arg(b, "BLOOD")?
+            b
+        },
+        _ => "blood",
+    }
+    let blood = resolve_tool(blood_spec, "BLOOD", flavor, .BinaryOnly)?
+    let blood_real = std.sys.Fs.resolve(blood) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot resolve BLOOD (${bdev_escape_path(blood)}): $kind",
+        },
+    }
+    UiPreviewPaths { repo, here, stage, out, view, blood, blood_real }
+}
+
+priv fn ui_preview_stage_sources(
+    paths: UiPreviewPaths,
+    view_bytes: [u8],
+    flavor: std.path.PathFlavor,
+    watch: std.sys.SignalWatcher,
+) needs { std.sys.Fs, std.sys.Signals } fails { ToolError } {
+    let preview_dir = std.path.join_in(flavor, paths.stage, "pkg/preview")
+    ui_preview_mkdir(preview_dir)?
+    for lib in UI_PREVIEW_LIBS {
+        check_signal(watch)?
+        let src = std.path.join_in(flavor, paths.repo, lib)
+        let dst = std.path.join_in(flavor, paths.stage, lib)
+        ui_preview_sync_dir(src, dst, flavor, 0u64)?
+    }
+    let stage_pkg = std.path.join_in(flavor, paths.stage, "pkg")
+    for e in ui_preview_list_dir(stage_pkg)? {
+        if ui_preview_keeps_pkg_dir(e.name) { continue }
+        let full = std.path.join_in(flavor, stage_pkg, e.name)
+        if lstat_optional(full)? is .Some(st) && st.kind is .Dir {
+            ui_preview_remove_entry(full, st.kind)?
+        }
+    }
+    let ws_text = ui_preview_workspace_manifest()
+    ui_preview_write_if_changed(std.path.join_in(flavor, paths.stage, "workspace.blood"), ws_text)?
+    for name in ["frame.blood", "package.blood"] {
+        let data = ui_read_bytes_nofollow(
+            std.path.join_in(flavor, paths.here, name),
+            UI_PREVIEW_MAX_FILE_BYTES,
+        )?
+        ui_preview_write_if_changed(std.path.join_in(flavor, preview_dir, name), data.view_of())?
+    }
+    ui_preview_write_if_changed(std.path.join_in(flavor, preview_dir, "view.blood"), view_bytes)?
+}
+
+priv fn ui_preview_emit_outputs(
+    paths: UiPreviewPaths,
+    view_kind: UiPreviewViewKind,
+    view_bytes: [u8],
+    wasm_bytes: [u8],
+    flavor: std.path.PathFlavor,
+) needs { std.sys.Fs } fails { ToolError } {
+    ui_preview_mkdir(paths.out)?
+    let out_real = std.sys.Fs.resolve(paths.out) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot resolve OUT (${bdev_escape_path(paths.out)}): $kind",
+        },
+    }
+    if ui_preview_paths_overlap(flavor, out_real, paths.stage) {
+        fail .Usage { message: "OUT must not overlap staging directory .blood/ui-preview" }
+    }
+    let js_dir = std.path.join_in(flavor, paths.repo, "pkg/ui/web/js")
+    for name in UI_PREVIEW_JS {
+        let data = ui_read_bytes_nofollow(
+            std.path.join_in(flavor, js_dir, name),
+            UI_PREVIEW_MAX_FILE_BYTES,
+        )?
+        write_regular_atomic(std.path.join_in(flavor, out_real, name), data.view_of())?
+    }
+    write_regular_atomic(std.path.join_in(flavor, out_real, "surface.wasm"), wasm_bytes)?
+    let idx_path = std.path.join_in(flavor, paths.here, "index.html")
+    let idx_bytes = ui_read_bytes_nofollow(idx_path, UI_PREVIEW_MAX_FILE_BYTES)?
+    let out_idx = std.path.join_in(flavor, out_real, "index.html")
+    match view_kind {
+        .Bundled => write_regular_atomic(out_idx, idx_bytes.view_of())?,
+        .Custom { height } => {
+            let tmpl = std.text.from_utf8(std.bytes.Bytes.into_vec(move idx_bytes)) catch {
+                _ => fail .Runtime {
+                    message: "index.html is not valid UTF-8: ${bdev_escape_path(idx_path)}",
+                },
+            }
+            let rendered = ui_preview_render_custom_html(tmpl, height)
+            write_regular_atomic(out_idx, rendered)?
+        },
+    }
+    let wgsl = ui_read_bytes_nofollow(
+        std.path.join_in(flavor, paths.stage, "pkg/ui/linux/shaders.wgsl.inc"),
+        UI_PREVIEW_MAX_FILE_BYTES,
+    )?
+    write_regular_atomic(std.path.join_in(flavor, out_real, "ui.wgsl"), wgsl.view_of())?
+    write_regular_atomic(std.path.join_in(flavor, out_real, "view.txt"), view_bytes)?
+}
+
+/// Runs `blood-dev ui build-preview [VIEW] [OUT] [--repo DIR]`.
+priv fn ui_run_build_preview(
+    view_arg: Option<str>,
+    out_arg: Option<str>,
+    repo_arg: Option<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { ToolError }
+{
+    let flavor = std.path.host_flavor()
+    let paths = ui_preview_resolve_paths(view_arg, out_arg, repo_arg, flavor)?
+    let switches_raw = std.path.join_in(flavor, paths.here, "switches.blood")
+    let switches = std.sys.Fs.resolve(switches_raw) catch {
+        std.sys.IoError { kind, .. } => fail .Runtime {
+            message: "cannot resolve ${bdev_escape_path(switches_raw)}: $kind",
+        },
+    }
+    let view_bytes = ui_read_bytes_nofollow(paths.view, UI_PREVIEW_MAX_FILE_BYTES)?
+    let view_kind: UiPreviewViewKind = if ui_preview_same_file(paths.view, switches)? {
+        .Bundled
+    } else {
+        .Custom { height: ui_preview_parse_height(std.sys.Env.var("PREVIEW_HEIGHT"))? }
+    }
+
+    let watch = open_signals()?
+    defer { std.sys.Signals.close(move watch) ?? () }
+    ui_preview_stage_sources(paths, view_bytes.view_of(), flavor, watch)?
+
+    let modules_dir = std.path.join_in(flavor, paths.stage, "modules")
+    ui_preview_mkdir(modules_dir)?
+    let chunk = std.bytes.Bytes.with_capacity(64u64 * 1024u64)
+    let blood_sha = hash_file_hex(paths.blood_real, .Sha256, .None, mut chunk)?
+    let ws_path = std.path.join_in(flavor, paths.stage, "workspace.blood")
+    let ws_sha = hash_file_hex(ws_path, .Sha256, .Some(UI_PREVIEW_MAX_FILE_BYTES), mut chunk)?
+    let inputs = UiPreviewKeyInputs {
+        blood_sha,
+        ws_sha,
+        lto: std.sys.Env.var("BLOOD_LTO") ?? "",
+        no_lto: std.sys.Env.var("BLOOD_NO_LTO") ?? "",
+        cpu: std.sys.Env.var("BLOOD_CPU") ?? "",
+    }
+    let (key, deps_hash) = ui_preview_hashes(paths.stage, flavor, inputs, mut chunk)?
+    let cached_name = "$key.wasm"
+    let cached_path = std.path.join_in(flavor, modules_dir, cached_name)
+    let surface_path = std.path.join_in(flavor, paths.stage, "surface.wasm")
+
+    let wasm_bytes: std.bytes.Bytes =
+        if lstat_optional(cached_path)? is .Some(st) && st.kind is .File {
+            let cached = ui_read_bytes_nofollow(cached_path, UI_PREVIEW_MAX_WASM_BYTES)?
+            write_regular_atomic(surface_path, cached.view_of())?
+            let rc = write_stdout_or_err("preview: reused identical Wasm inputs\n", 0u8)
+            if rc != 0u8 { return rc }
+            cached
+        } else {
+            let env = iu_child_env(.StagedCompiler)
+            let loaded_path = std.path.join_in(flavor, paths.stage, ".loaded")
+            let has_loaded = lstat_optional(loaded_path)? is .Some(st) && st.kind is .File
+            let prev_loaded: str = if has_loaded {
+                let raw = ui_read_bytes_nofollow(loaded_path, UI_MAX_SMALL_OUT_BYTES)?
+                match try std.text.from_utf8(std.bytes.Bytes.into_vec(move raw)) {
+                    .Ok(s) => s.trim_end().clone(),
+                    .Err(_) => "",
+                }
+            } else {
+                ""
+            }
+            if prev_loaded != deps_hash {
+                ui_preview_run_blood(
+                    "blood load",
+                    paths,
+                    ["--db", "db", "load", "."],
+                    env.view_of(),
+                    watch,
+                )?
+                write_regular_atomic(loaded_path, "$deps_hash\n")?
+            }
+            ui_preview_run_blood(
+                "blood build",
+                paths,
+                ["--db", "db", "build", "preview", "--cdylib",
+                    "--target", "wasm32-unknown-unknown", "-o", "surface.wasm"],
+                env.view_of(),
+                watch,
+            )?
+            let built = ui_read_bytes_nofollow(surface_path, UI_PREVIEW_MAX_WASM_BYTES)?
+            write_regular_atomic(cached_path, built.view_of())?
+            ui_preview_prune_modules(modules_dir, cached_name, flavor)?
+            built
+        }
+
+    check_signal(watch)?
+    ui_preview_emit_outputs(paths, view_kind, view_bytes.view_of(), wasm_bytes.view_of(), flavor)?
+    0u8
+}
