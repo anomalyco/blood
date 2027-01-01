@@ -89,6 +89,6 @@ Blood's own packages lock to `refs/tags/vX.Y.Z`, so run `blood pkg update` after
 
 Keep these set for `check`/`test`/`build` too. Private GitHub repos: `gh auth login` and `gh auth setup-git`.
 
-See also: `blood guide std`, `blood guide language`, `blood guide ui`. Browse Blood's own packages offline with `blood pkg search`, or read [`pkg/README.md`](../../pkg/README.md).
+See also: `blood guide std`, `blood guide language`, `blood guide ui`, `blood guide tui`. Browse Blood's own packages offline with `blood pkg search`, or read [`pkg/README.md`](../../pkg/README.md).
 
 > **Crypto and TLS:** No default backend. Provide `crypto.awslc` and `tls.awslc` (`allow_ffi: true`, backed by AWS-LC + Argon2) for real apps, `tls.Disabled` for no TLS, or our in-progress pure-Blood `*.Unaudited` for tests (unaudited, along with `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).
