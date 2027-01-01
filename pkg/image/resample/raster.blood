@@ -1,0 +1,417 @@
+/// Reusable resample plans and channel-layout-aware raster filtering.
+namespace image
+
+@derive(Copy, Eq, Show)
+pub enum SampleLayout { Luma8, Rgb8, Rgba8Straight, Rgba8Premul }
+
+/// Bytes per pixel for each tightly packed sample layout.
+pub fn SampleLayout.channels(l: SampleLayout) -> u64 {
+    match l {
+        .Luma8 => 1,
+        .Rgb8 => 3,
+        .Rgba8Straight => 4,
+        .Rgba8Premul => 4,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PlanPass { Identity, Nearest, HOnly, HV, VH }
+
+/// Precomputed horizontal and vertical axis plans for one source/destination
+/// size pair, layout, and filter. Bound to region width and height, not position:
+/// the same plan can resample any rect of src_size pixels inside a strided buffer.
+pub struct ResamplePlan {
+    priv src_w: u32,
+    priv src_h: u32,
+    priv dst_w: u32,
+    priv dst_h: u32,
+    priv layout: SampleLayout,
+    priv filter: Filter,
+    priv pass: PlanPass,
+    priv h_plan: FilterPlan,
+    priv v_plan: FilterPlan,
+}
+
+/// Reusable intermediate row and pass buffers so warm resample_region_into
+/// calls produce no heap allocations.
+pub struct ResampleScratch {
+    priv work: Vec<u8>,
+    priv row: Vec<u8>,
+    priv premul: Vec<u8>,
+}
+
+pub fn ResampleScratch.new() -> ResampleScratch {
+    ResampleScratch { work: Vec.new(), row: Vec.new(), premul: Vec.new() }
+}
+
+priv fn resample_empty_plan() -> FilterPlan {
+    FilterPlan {
+        windows: [], weights: [], pair_weights: [], pair_offset: [], has_pairs: false,
+        mode: .General, int_lo: 0, int_hi: 0, int_count: 0, int_off: 0,
+        int_sym: false, live_start: [], ring_span: 0, preserves_255: true,
+    }
+}
+
+/// Validate dimensions, build the axis plans once, and reuse them across calls.
+/// Fails with Unsupported for zero dimensions, PixelLimit when either raster
+/// or an axis plan exceeds DEFAULT_MAX_PIXELS, and never overflows u64 math.
+pub fn ResamplePlan.new(
+    src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, layout: SampleLayout, filter: Filter,
+) -> ResamplePlan fails { Error } {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 { fail Error.Unsupported }
+    let _ = pixel_bytes(dst_w, dst_h, DEFAULT_MAX_PIXELS)?
+    let src_px = src_w.to_u64() * src_h.to_u64()
+    if src_px > DEFAULT_MAX_PIXELS { fail Error.PixelLimit { w: src_w, h: src_h } }
+    let pass: PlanPass = if src_w == dst_w && src_h == dst_h {
+        .Identity
+    } else if filter == .Nearest {
+        .Nearest
+    } else {
+        let dy = src_h.to_i64() - dst_h.to_i64()
+        let dx = src_w.to_i64() - dst_w.to_i64()
+        if dst_w == src_w || (dst_h != src_h && dy > 0 && dy > dx * 2) {
+            .VH
+        } else if dst_h == src_h {
+            .HOnly
+        } else {
+            .HV
+        }
+    }
+    let h_plan: FilterPlan = if pass == .HOnly {
+        plan_axis(src_w, dst_w, filter, dst_w, src_h, true)?
+    } else if pass == .HV {
+        plan_axis(src_w, dst_w, filter, dst_w, src_h, true)?
+    } else if pass == .VH && dst_w != src_w {
+        plan_axis(src_w, dst_w, filter, dst_w, dst_h, true)?
+    } else {
+        resample_empty_plan()
+    }
+    let v_plan: FilterPlan = if pass == .HV {
+        plan_axis(src_h, dst_h, filter, dst_w, dst_h, false)?
+    } else if pass == .VH {
+        plan_axis(src_h, dst_h, filter, src_w, dst_h, false)?
+    } else {
+        resample_empty_plan()
+    }
+    ResamplePlan {
+        src_w: src_w, src_h: src_h, dst_w: dst_w, dst_h: dst_h,
+        layout: layout, filter: filter, pass: pass, h_plan: h_plan, v_plan: v_plan,
+    }
+}
+
+pub fn ResamplePlan.src_size(p: view ResamplePlan) -> (u32, u32) { (p.src_w, p.src_h) }
+
+pub fn ResamplePlan.dst_size(p: view ResamplePlan) -> (u32, u32) { (p.dst_w, p.dst_h) }
+
+pub fn ResamplePlan.layout(p: view ResamplePlan) -> SampleLayout { p.layout }
+
+pub fn ResamplePlan.filter(p: view ResamplePlan) -> Filter { p.filter }
+
+priv fn ensure_work(mut scratch: ResampleScratch, need: u64) {
+    if scratch.work.len() < need { scratch.work = Vec.filled(need, 0) }
+}
+
+priv fn ensure_row(mut scratch: ResampleScratch, need: u64) {
+    if scratch.row.len() < need { scratch.row = Vec.filled(need, 0) }
+}
+
+priv fn ensure_premul(mut scratch: ResampleScratch, need: u64) {
+    if scratch.premul.len() < need { scratch.premul = Vec.filled(need, 0) }
+}
+
+priv fn copy_range(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, len: u64) {
+    let i: u64 = 0
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1
+    }
+}
+
+/// Clamp R, G, B of every premultiplied RGBA pixel to its alpha. Alpha-zero
+/// output therefore has zero RGB, and negative-lobe or rounded filters can never
+/// produce RGB above A.
+priv fn clamp_premul_range(mut row: [u8], off: u64, pixels: u64) {
+    let i: u64 = 0
+    while i < pixels {
+        let at = off + i * 4
+        let a = row[at + 3]
+        let r = row[at]
+        let g = row[at + 1]
+        let b = row[at + 2]
+        row[at] = if r > a { a } else { r }
+        row[at + 1] = if g > a { a } else { g }
+        row[at + 2] = if b > a { a } else { b }
+        i += 1
+    }
+}
+
+priv fn filter_hrow_q22(
+    plan: view FilterPlan, src_buf: [u8], src_off: u64, ch: u64,
+    mut dst_buf: [u8], dst_off: u64,
+) {
+    let windows = plan.windows.view_of()
+    let weights = plan.weights.view_of()
+    let n = windows.len()
+    for x in 0..n {
+        let win = windows[x]
+        let w_off = win.offset.to_u64()
+        let cnt = win.count.to_u64()
+        let start = win.start.to_u64()
+        for c in 0..ch {
+            let acc: i64 = 0
+            let t: u64 = 0
+            while t < cnt {
+                let w = weights[w_off + t].to_i64()
+                let s_at = src_off + (start + t) * ch + c
+                acc += w * src_buf[s_at].to_i64()
+                t += 1
+            }
+            let v = (acc + 2_097_152) >> 22
+            dst_buf[dst_off + x * ch + c] =
+                if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+        }
+    }
+}
+
+priv fn filter_vrow_q22(
+    plan: view FilterPlan, src_buf: [u8], base_off: u64, pitch: u64,
+    width_px: u64, ch: u64, out_y: u64, mut dst_buf: [u8], dst_off: u64,
+) {
+    let windows = plan.windows.view_of()
+    let weights = plan.weights.view_of()
+    let win = windows[out_y]
+    let w_off = win.offset.to_u64()
+    let cnt = win.count.to_u64()
+    let start = win.start.to_u64()
+    for x in 0..width_px {
+        for c in 0..ch {
+            let acc: i64 = 0
+            let t: u64 = 0
+            while t < cnt {
+                let w = weights[w_off + t].to_i64()
+                let s_at = base_off + (start + t) * pitch + x * ch + c
+                acc += w * src_buf[s_at].to_i64()
+                t += 1
+            }
+            let v = (acc + 2_097_152) >> 22
+            dst_buf[dst_off + x * ch + c] =
+                if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+        }
+    }
+}
+
+priv fn nearest_into(
+    p: view ResamplePlan, src: [u8], src_stride: u64, rect: Rect,
+    mut dst: [u8], dst_stride: u64,
+) {
+    let ch = p.layout.channels()
+    let dx = p.src_w.to_f64() / p.dst_w.to_f64()
+    let dy = p.src_h.to_f64() / p.dst_h.to_f64()
+    let is_premul = p.layout == .Rgba8Premul
+    let y: u32 = 0
+    let sy_f = dy * 0.5
+    while y < p.dst_h {
+        let sy = std.num.min<u64>(sy_f.to_u64(), (p.src_h - 1).to_u64())
+        let s_row = (rect.y.to_u64() + sy) * src_stride + rect.x.to_u64() * ch
+        let d_row = y.to_u64() * dst_stride
+        let sx_f = dx * 0.5
+        let x: u32 = 0
+        while x < p.dst_w {
+            let sx = std.num.min<u64>(sx_f.to_u32().to_u64(), (p.src_w - 1).to_u64())
+            let s_off = s_row + sx * ch
+            let d_off = d_row + x.to_u64() * ch
+            copy_range(src, s_off, mut dst, d_off, ch)
+            if is_premul { clamp_premul_range(mut dst, d_off, 1) }
+            x += 1
+            sx_f += dx
+        }
+        y += 1
+        sy_f += dy
+    }
+}
+
+priv fn resample_validated(
+    p: view ResamplePlan, src: [u8], src_stride: u64, rect: Rect,
+    mut dst: [u8], dst_stride: u64, mut scratch: ResampleScratch,
+) {
+    let ch = p.layout.channels()
+    let src_row_bytes = p.src_w.to_u64() * ch
+    let dst_row_bytes = p.dst_w.to_u64() * ch
+    let base_off = rect.y.to_u64() * src_stride + rect.x.to_u64() * ch
+    if p.pass == .Identity {
+        let y: u32 = 0
+        while y < p.dst_h {
+            let s_off = base_off + y.to_u64() * src_stride
+            let d_off = y.to_u64() * dst_stride
+            copy_range(src, s_off, mut dst, d_off, dst_row_bytes)
+            if p.layout == .Rgba8Premul { clamp_premul_range(mut dst, d_off, p.dst_w.to_u64()) }
+            y += 1
+        }
+        return
+    }
+    if p.pass == .Nearest {
+        nearest_into(p, src, src_stride, rect, mut dst, dst_stride)
+        return
+    }
+    let source_region = Region {
+        stride: src_stride,
+        x_off: rect.x.to_u64() * 4u64,
+        y_off: rect.y.to_u64(),
+        row_bytes: src_row_bytes,
+    }
+    let is_straight = p.layout == .Rgba8Straight
+        && !region_opaque(src, source_region, 0u32, p.src_h)
+    let is_premul = p.layout == .Rgba8Premul
+    if p.pass == .HOnly {
+        if is_straight { ensure_row(mut scratch, src_row_bytes) }
+        let y: u32 = 0
+        while y < p.dst_h {
+            let s_off = base_off + y.to_u64() * src_stride
+            let d_off = y.to_u64() * dst_stride
+            if is_straight {
+                premul_row(src[s_off..s_off + src_row_bytes], mut scratch.row[0..src_row_bytes])
+                filter_hrow_q22(p.h_plan, scratch.row.view_of(), 0, ch, mut dst, d_off)
+                unpremultiply(mut dst[d_off..d_off + dst_row_bytes])
+            } else {
+                filter_hrow_q22(p.h_plan, src, s_off, ch, mut dst, d_off)
+                if is_premul { clamp_premul_range(mut dst, d_off, p.dst_w.to_u64()) }
+            }
+            y += 1
+        }
+        return
+    }
+    if p.pass == .HV {
+        let work_bytes = p.dst_w.to_u64() * p.src_h.to_u64() * ch
+        let work_pitch = dst_row_bytes
+        ensure_work(mut scratch, work_bytes)
+        if is_straight { ensure_row(mut scratch, src_row_bytes) }
+        let sy: u32 = 0
+        while sy < p.src_h {
+            let s_off = base_off + sy.to_u64() * src_stride
+            let w_off = sy.to_u64() * work_pitch
+            if is_straight {
+                premul_row(src[s_off..s_off + src_row_bytes], mut scratch.row[0..src_row_bytes])
+                filter_hrow_q22(p.h_plan, scratch.row.view_of(), 0, ch, mut scratch.work, w_off)
+            } else {
+                filter_hrow_q22(p.h_plan, src, s_off, ch, mut scratch.work, w_off)
+            }
+            sy += 1
+        }
+        let dy: u32 = 0
+        while dy < p.dst_h {
+            let d_off = dy.to_u64() * dst_stride
+            filter_vrow_q22(p.v_plan, scratch.work.view_of(), 0, work_pitch,
+                p.dst_w.to_u64(), ch, dy.to_u64(), mut dst, d_off)
+            if is_straight { unpremultiply(mut dst[d_off..d_off + dst_row_bytes]) }
+            else if is_premul { clamp_premul_range(mut dst, d_off, p.dst_w.to_u64()) }
+            dy += 1
+        }
+        return
+    }
+    // Vertical then horizontal, or vertical-only when widths match.
+    let work_bytes = p.src_w.to_u64() * p.dst_h.to_u64() * ch
+    let work_pitch = src_row_bytes
+    ensure_work(mut scratch, work_bytes)
+    let only_v = p.dst_w == p.src_w
+    if is_straight {
+        let pm_bytes = p.src_w.to_u64() * p.src_h.to_u64() * 4
+        ensure_premul(mut scratch, pm_bytes)
+        let sy: u32 = 0
+        while sy < p.src_h {
+            let s_off = base_off + sy.to_u64() * src_stride
+            let p_off = sy.to_u64() * work_pitch
+            premul_row(src[s_off..s_off + src_row_bytes], mut scratch.premul[p_off..p_off + work_pitch])
+            sy += 1
+        }
+        let dy: u32 = 0
+        while dy < p.dst_h {
+            let w_off = dy.to_u64() * work_pitch
+            filter_vrow_q22(p.v_plan, scratch.premul.view_of(), 0, work_pitch,
+                p.src_w.to_u64(), 4, dy.to_u64(), mut scratch.work, w_off)
+            dy += 1
+        }
+    } else {
+        let dy: u32 = 0
+        while dy < p.dst_h {
+            let w_off = dy.to_u64() * work_pitch
+            filter_vrow_q22(p.v_plan, src, base_off, src_stride,
+                p.src_w.to_u64(), ch, dy.to_u64(), mut scratch.work, w_off)
+            dy += 1
+        }
+    }
+    if only_v {
+        let dy: u32 = 0
+        while dy < p.dst_h {
+            let w_off = dy.to_u64() * work_pitch
+            let d_off = dy.to_u64() * dst_stride
+            copy_range(scratch.work, w_off, mut dst, d_off, dst_row_bytes)
+            if is_straight { unpremultiply(mut dst[d_off..d_off + dst_row_bytes]) }
+            else if is_premul { clamp_premul_range(mut dst, d_off, p.dst_w.to_u64()) }
+            dy += 1
+        }
+        return
+    }
+    let dy: u32 = 0
+    while dy < p.dst_h {
+        let w_off = dy.to_u64() * work_pitch
+        let d_off = dy.to_u64() * dst_stride
+        filter_hrow_q22(p.h_plan, scratch.work.view_of(), w_off, ch, mut dst, d_off)
+        if is_straight { unpremultiply(mut dst[d_off..d_off + dst_row_bytes]) }
+        else if is_premul { clamp_premul_range(mut dst, d_off, p.dst_w.to_u64()) }
+        dy += 1
+    }
+}
+
+/// Resample a tightly packed src raster into a newly allocated tightly packed dst.
+pub fn ResamplePlan.resample(p: view ResamplePlan, src: [u8]) -> Vec<u8> fails { Error } {
+    let ch = p.layout.channels()
+    let src_need = p.src_w.to_u64() * p.src_h.to_u64() * ch
+    if src.len() != src_need { fail Error.Malformed }
+    let out_bytes = p.dst_w.to_u64() * p.dst_h.to_u64() * ch
+    let out: Vec<u8> = Vec.filled(out_bytes, 0)
+    let out_slice = out.slice_mut(0, out_bytes)
+    ResamplePlan.resample_into(p, src, mut out_slice)?
+    out
+}
+
+/// Resample tightly packed src into caller-owned tightly packed dst.
+pub fn ResamplePlan.resample_into(
+    p: view ResamplePlan, src: [u8], mut dst: [u8],
+) fails { Error } {
+    let ch = p.layout.channels()
+    let src_need = p.src_w.to_u64() * p.src_h.to_u64() * ch
+    if src.len() != src_need { fail Error.Malformed }
+    let dst_need = p.dst_w.to_u64() * p.dst_h.to_u64() * ch
+    if dst.len() != dst_need { fail Error.Malformed }
+    let src_stride = p.src_w.to_u64() * ch
+    let dst_stride = p.dst_w.to_u64() * ch
+    let scratch = ResampleScratch.new()
+    ResamplePlan.resample_region_into(
+        p, src, src_stride,
+        Rect { x: 0, y: 0, w: p.src_w, h: p.src_h },
+        mut dst, dst_stride, mut scratch,
+    )?
+}
+
+/// Resample a rect of src (whose width and height must match the plan) into dst,
+/// reading strided rows and clamping kernel taps strictly inside rect.
+pub fn ResamplePlan.resample_region_into(
+    p: view ResamplePlan, src: [u8], src_stride: u64, rect: Rect,
+    mut dst: [u8], dst_stride: u64, mut scratch: ResampleScratch,
+) fails { Error } {
+    if rect.w != p.src_w || rect.h != p.src_h { fail Error.Malformed }
+    let ch = p.layout.channels()
+    let src_row_end = (rect.x.to_u64() + rect.w.to_u64()) * ch
+    if src_stride < src_row_end { fail Error.Malformed }
+    let dst_row_bytes = p.dst_w.to_u64() * ch
+    if dst_stride < dst_row_bytes { fail Error.Malformed }
+    let src_last_row = rect.y.to_u64() + rect.h.to_u64() - 1
+    if src_last_row > src.len() / src_stride { fail Error.Malformed }
+    let src_last_off = src_last_row * src_stride
+    if src_row_end > src.len() - src_last_off { fail Error.Malformed }
+    let dst_last_row = p.dst_h.to_u64() - 1
+    if dst_last_row > dst.len() / dst_stride { fail Error.Malformed }
+    let dst_last_off = dst_last_row * dst_stride
+    if dst_row_bytes > dst.len() - dst_last_off { fail Error.Malformed }
+    resample_validated(p, src, src_stride, rect, mut dst, dst_stride, mut scratch)
+}

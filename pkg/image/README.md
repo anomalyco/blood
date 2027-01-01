@@ -85,11 +85,34 @@ PNG decoding ignores unused IDAT bytes after the verified zlib checksum.
 An index outside the palette produces an opaque black pixel. A missing or
 malformed palette in an indexed image still fails with `Malformed`.
 
+`png_encode_with(src, options)` encodes RGBA8 with the opaque-to-RGB layout
+choice; `png_encode_raster(pixels, w, h, color, options)` encodes a tightly packed
+8-bit raster in `ColorType` (`.Gray`, `.GrayAlpha`, `.Rgb`, `.Rgba`).
+`PngEncodeOptions` selects `filter: PngFilter` (`.Unfiltered`, `.Sub`, `.Up`,
+`.Average`, `.Paeth`, `.Adaptive`), `level` (0 stored, 1–9 LZ77 + dynamic
+Huffman), and `density: Option<PngDensity>`. `PngDensity` is the `pHYs` payload
+(`x`, `y`, `unit: PngDensityUnit` `.Aspect` or `.Meter`) with `from_dpi`,
+`from_dpi_u32` and `to_dpi`; `png_density(bytes, caps)` reads `pHYs` before
+`IDAT`. `PngStreamEncoder.new(w, h, color, options, mut out)` writes the header
+chunks, `push_row` filters one row and flushes IDAT in 32 KiB blocks,
+`rows_written` reports progress, and `finish` writes the zlib trailer and IEND.
+
 `decode` uses libjpeg-turbo's packed saturation and Pillow's nearest-byte
 CMYK rounding. `jpeg_decode(bytes, caps, scale)` follows the scaled ABI:
 scalar IJG range limiting and truncating CMYK. For a Pillow-style half-size
 decode use `jpeg_decode_with(bytes, caps, image.JpegOptions { scale: 4 })`.
 Both take 1, 2, 4 or 8 eighths. The same transform handles both conversions.
+
+`jpeg_encode_with(src, options)` encodes RGBA8 and
+`jpeg_encode_raster(pixels, w, h, color, options)` encodes a tightly packed
+raster in `JpegColor` (`.Luma`, `.Rgb`, `.Rgba`, `.YCbCr`).
+`JpegEncodeOptions` sets `quality` (default 85, 1–100), `sampling: JpegSampling`
+(`.Y444` or `.Y420`), optional JFIF APP0 `density: Option<JpegDensity>`, and
+`optimize_huffman`. `JpegDensity.dpi`/`.dpcm` build inch/centimeter values;
+`jpeg_density(bytes)` reads the JFIF APP0 density. `JpegStreamEncoder.new`,
+`push_row`, `rows_written` and `finish` stream rows individually; `new` rejects
+`optimize_huffman: true` with `Unsupported`, so optimized tables require the
+one-shot encoders.
 
 For TGA, `inspect`, `probe` and `decode` auto-detect only TGA 2.0 streams ending
 in the 26-byte footer (`TRUEVISION-XFILE.\0` signature). On footerless TGA and
@@ -119,8 +142,16 @@ rounding until after both passes. `resize_with_cap` takes an additional pixel bu
 
 `image.resample(src, w, h, filter)` matches Pillow 13 RGBA8, including intermediate
 byte rounding, premultiplication and pass order. Filters: `.Nearest`, `.Box`,
-`.Bilinear`, `.Hamming`, `.Bicubic`, `.Lanczos`, `.Mks2013`, `.Mks2021`.
-Identity and nearest preserve hidden RGB; filtered pixels may lose it.
+`.Bilinear`, `.Hamming`, `.Bicubic`, `.Lanczos`, `.Mks2013`, `.Mks2021`,
+`.Hermite`, `.Gaussian`. Identity and nearest preserve hidden RGB; filtered pixels
+may lose it.
+
+`SampleLayout` (`.Luma8`, `.Rgb8`, `.Rgba8Straight`, `.Rgba8Premul`) and
+`ResamplePlan.new(src_w, src_h, dst_w, dst_h, layout, filter)` precompute axis
+plans once; `resample`, `resample_into` and `resample_region_into` (with a
+caller-owned `ResampleScratch` from `ResampleScratch.new()`) reuse them for
+tight or strided buffers, and `src_size`, `dst_size`, `layout` and `filter`
+report plan metadata.
 
 `image.crop(src, rect)` copies a half-open `Rect` into a tightly packed RGBA8 image,
 preserving RGB behind zero alpha. `image.resample_region(src, rect, w, h, filter)`
