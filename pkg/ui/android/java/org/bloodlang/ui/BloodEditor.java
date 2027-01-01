@@ -89,6 +89,7 @@ final class BloodEditor extends EditText {
     private final int touchSlop;
     private final int defaultHighlightColor;
     private long field, revision;
+    private int sessionGen;
     private int kind, action;
     private boolean updating, holdIme, hidePaint, heldDirty, noCapSentences, showImeWhileHeld, hideImeWhileHeld, forwardArrows;
     private boolean swipeDismiss, followCaretEnabled, smoothImeStep;
@@ -933,6 +934,7 @@ final class BloodEditor extends EditText {
     // or Ctrl+Enter. Keep the action behind a short burst of edits.
     private long lastEdit;
     private final ArrayDeque<Runnable> pending = new ArrayDeque<>();
+    private Runnable flushPending;
 
     void afterTyping(Runnable action) {
         if (pending.isEmpty()) {
@@ -942,18 +944,27 @@ final class BloodEditor extends EditText {
                 action.run();
                 return;
             }
-            postDelayed(() -> {
+            final int gen = sessionGen;
+            Runnable flush = () -> {
+                if (sessionGen != gen) return;
+                flushPending = null;
                 while (!pending.isEmpty()) pending.removeFirst().run();
-            }, delay);
+            };
+            flushPending = flush;
+            postDelayed(flush, delay);
         }
         pending.addLast(action);
     }
 
     private void submit(boolean commandReturn) {
-        if (holdIme) return;
+        if (holdIme || field == 0) return;
         long id = field, version = revision;
+        int gen = sessionGen;
         afterTyping(() -> {
-            if (isAttachedToWindow() && !holdIme && field == id && revision == version) submitCurrent(commandReturn);
+            if (isAttachedToWindow() && !holdIme && sessionGen == gen
+                    && field == id && revision == version) {
+                submitCurrent(commandReturn);
+            }
         });
     }
 
@@ -1204,6 +1215,90 @@ final class BloodEditor extends EditText {
         }
     }
 
+    private void clearFieldState() {
+        heldDirty = false;
+        noCapSentences = false;
+        showImeWhileHeld = false;
+        forwardArrows = false;
+        swipeDismiss = false;
+        followCaretEnabled = false;
+        smoothImeStep = false;
+        followsCaret = false;
+        pinsToEnd = false;
+        scrollTouchActive = false;
+        scrollMoved = false;
+        scrollHadSelection = false;
+        scrollDownScrollY = 0;
+        scrollPointerId = 0;
+        scrollDownY = 0f;
+        lastMaxScrollY = -1;
+        resetScrollVelocity();
+        stopScrollMotion();
+        tapTracking = false;
+        tapField = 0;
+        tapRevision = 0;
+        resetSwipe();
+        if (topInsetPx != 0) {
+            topInsetPx = 0;
+            setPadding(0, 0, 0, 0);
+        }
+        bgColor = 0;
+        ownedSpans.clear();
+        lastSpans = EMPTY_SPANS;
+        lastSpanText = null;
+        lastMediumFont = null;
+    }
+
+    // Clear state owned by a closing native session without emitting editor
+    // events, requesting focus, or touching the IME/window. Call on the UI
+    // thread after BloodView clears its worker.
+    void resetSession() {
+        sessionGen++;
+        field = 0;
+        revision = 0;
+        kind = 0;
+        action = 0;
+        hideImeWhileHeld = false;
+        cancelPendingDrawn();
+        drawnField = 0;
+        if (activeActionMode != null) {
+            activeActionMode.finish();
+            activeActionMode = null;
+        }
+        holdIme = false;
+        hidePaint = false;
+        imeSuspendWanted = false;
+        imeSuspended = false;
+        updatePaintVisibility();
+        clearFieldState();
+        density = 0f;
+        lastHeight = 0;
+        lastFace = 0;
+        lastSize = 0f;
+        lastLine = 0f;
+        // Keep lastCaret: it reflects the currently applied drawable tint so a
+        // replacement session sending caretColor 0 still clears the old tint.
+        boolean prevUpdating = updating;
+        updating = true;
+        try {
+            setVisibility(GONE);
+            if (hasFocus()) clearFocus();
+            Editable live = getText();
+            if (live != null) BaseInputConnection.removeComposingSpans(live);
+            setText("");
+            setHint(null);
+        } finally {
+            updating = prevUpdating;
+        }
+        if (flushPending != null) {
+            removeCallbacks(flushPending);
+            flushPending = null;
+        }
+        lastEdit = 0;
+        // sessionGen drops queued submits while BloodView recycles MotionEvents.
+        while (!pending.isEmpty()) pending.removeFirst().run();
+    }
+
     void sync(byte[] bytes, float scale, Typeface font, Typeface mediumFont) {
         if (bytes == null) {
             hideImeWhileHeld = false;
@@ -1213,31 +1308,7 @@ final class BloodEditor extends EditText {
             clearDrawn();
             setHoldIme(false);
             setHidePaint(false);
-            heldDirty = false;
-            noCapSentences = false;
-            showImeWhileHeld = false;
-            forwardArrows = false;
-            swipeDismiss = false;
-            followCaretEnabled = false;
-            smoothImeStep = false;
-            followsCaret = false;
-            pinsToEnd = false;
-            scrollTouchActive = false;
-            scrollMoved = false;
-            lastMaxScrollY = -1;
-            resetScrollVelocity();
-            stopScrollMotion();
-            tapTracking = false;
-            resetSwipe();
-            if (topInsetPx != 0) {
-                topInsetPx = 0;
-                setPadding(0, 0, 0, 0);
-            }
-            bgColor = 0;
-            ownedSpans.clear();
-            lastSpans = EMPTY_SPANS;
-            lastSpanText = null;
-            lastMediumFont = null;
+            clearFieldState();
             ime.hideSoftInputFromWindow(getWindowToken(), 0);
             setVisibility(GONE);
             setText("");
@@ -1402,8 +1473,11 @@ final class BloodEditor extends EditText {
             if (requestHeldIme) {
                 if (getVisibility() != VISIBLE) setVisibility(VISIBLE);
                 if (!hasFocus()) requestFocus();
+                final int gen = sessionGen;
                 post(() -> {
-                    if (hasFocus() && field == id && !hideImeWhileHeld) ime.showSoftInput(this, 0);
+                    if (hasFocus() && sessionGen == gen && field == id && !hideImeWhileHeld) {
+                        ime.showSoftInput(this, 0);
+                    }
                 });
             }
             if (spanCount == 0 && ownedSpans.isEmpty()) return;
@@ -1450,9 +1524,14 @@ final class BloodEditor extends EditText {
         requestFocus();
         updating = false;
         ime.restartInput(this);
-        if ((changed && (!hold || wantShowWhileHeld)) || requestHeldIme) post(() -> {
-            if (hasFocus() && field == id && !hideImeWhileHeld) ime.showSoftInput(this, 0);
-        });
+        if ((changed && (!hold || wantShowWhileHeld)) || requestHeldIme) {
+            final int gen = sessionGen;
+            post(() -> {
+                if (hasFocus() && sessionGen == gen && field == id && !hideImeWhileHeld) {
+                    ime.showSoftInput(this, 0);
+                }
+            });
+        }
     }
 
     private boolean sameSpanBytes(byte[] bytes, int start, int len) {
