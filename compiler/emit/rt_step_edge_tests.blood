@@ -232,10 +232,112 @@ priv fn is_allowed_raw_lock_edge(caller: str, callee: str) -> bool {
     false
 }
 
+/// The four sealed `std.rt` inline-hook trap firewalls matched by
+/// `blood.query.symbol_is_rt_hook_firewall`.
+priv const REQUIRED_HOOK_FIREWALLS: [str; 4] = [
+    "std.rt.rt_once_commit_u32",
+    "std.rt.pool_env_run_linux",
+    "std.rt.pool_env_run_darwin",
+    "std.rt.lockdep_dispatch_run",
+]
+
+/// General `std.rt` job runners in `STD_EDGE_PROBE` that must stay `CallsClosures`.
+priv const REQUIRED_GLOBAL_JOB_RUNNERS: [str; 1] = [
+    "std.rt.rt_job_run_uncounted",
+]
+
+priv struct HookFirewallReport {
+    firewalls: Set<str> = Set.new()
+    global_runners: Set<str> = Set.new()
+    faults: Vec<str> = []
+}
+
+priv fn is_required_global_runner(label: str) -> bool {
+    for name in REQUIRED_GLOBAL_JOB_RUNNERS {
+        if label == name { return true }
+    }
+    false
+}
+
+priv fn check_hook_firewall_unit(
+    cu: blood.query.FinalUnit,
+    label: str,
+    row: blood.emit.UnprunedUnitEdges,
+    mut out: HookFirewallReport,
+) {
+    let edges = row.edges
+    let is_real = cu.unit.stub_marks is .None
+    let is_fw = cu.unit.symbol is .Some(sym) && blood.query.symbol_is_rt_hook_firewall(sym)
+    if is_fw {
+        if row.call_fn_count != 0 {
+            out.faults.push("$label: contains ${row.call_fn_count} BirOp.CallFn")
+        }
+        if !(edges.step_budget is .UncountedBody) {
+            out.faults.push("$label: step_budget is not UncountedBody")
+        }
+        if is_real {
+            let _ = out.firewalls.insert(label.clone())
+            if !(edges.indirect_calls is .CallsVisitedClosures) {
+                out.faults.push("$label: indirect_calls is not CallsVisitedClosures")
+            }
+        } else if edges.indirect_calls is .CallsClosures {
+            out.faults.push("$label: stub has CallsClosures")
+        }
+        return
+    }
+    if edges.indirect_calls is .CallsVisitedClosures {
+        out.faults.push("$label: non-firewall narrowed to CallsVisitedClosures")
+    }
+    if is_real && is_required_global_runner(label) {
+        let _ = out.global_runners.insert(label.clone())
+        if !(edges.step_budget is .UncountedBody) || !(edges.indirect_calls is .CallsClosures) {
+            out.faults.push("$label: general job runner must stay UncountedBody + CallsClosures")
+        }
+    }
+    // `cgroup_read_chunk_loop` splices via `@inline` so `guard_ensure` -> `cgroup_read_fd_to_slot`
+    // adds no `BirOp.CallFn` / `CallsClosures` to allocating `@budget(max_steps)` cones.
+    if is_real
+        && (label == "std.rt.cgroup_read_chunk_loop" || label == "std.rt.cgroup_read_fd_to_slot")
+        && (row.call_fn_count != 0 || edges.indirect_calls is .CallsClosures)
+    {
+        out.faults.push("$label: unexpected indirect closure call in guard/cgroup read path")
+    }
+}
+
+priv fn merge_hook_firewall_report(
+    mut dst: HookFirewallReport,
+    move src: HookFirewallReport,
+    mut seen_faults: Set<str>,
+) {
+    for nm in src.firewalls.items_view() { let _ = dst.firewalls.insert(nm.clone()) }
+    for nm in src.global_runners.items_view() { let _ = dst.global_runners.insert(nm.clone()) }
+    for f in move src.faults {
+        if seen_faults.insert(f.clone()) { dst.faults.push(move f) }
+    }
+}
+
+priv fn assert_hook_firewall_report(rep: HookFirewallReport) needs { std.os.Libc } {
+    let missing: Vec<str> = []
+    for name in REQUIRED_HOOK_FIREWALLS {
+        if !rep.firewalls.contains(name) { missing.push(name.clone()) }
+    }
+    for name in REQUIRED_GLOBAL_JOB_RUNNERS {
+        if !rep.global_runners.contains(name) { missing.push(name.clone()) }
+    }
+    for m in missing { std.os.eprint("missing hook-firewall/runner unit: $m\n") ?? () }
+    for f in compiler.sorted_text(rep.faults.view_of()) {
+        std.os.eprint("hook-firewall invariant fault: $f\n") ?? ()
+    }
+    assert missing.len() == 0
+    assert rep.firewalls.len() == REQUIRED_HOOK_FIREWALLS.len()
+    assert rep.faults.len() == 0
+}
+
 priv struct UncountedEdgeReport {
     uncounted_names: Set<str>
     unexpected: Vec<str>
     unexpected_raw_lock: Vec<str>
+    hook_fw: HookFirewallReport = HookFirewallReport {}
 }
 
 priv fn record_forbidden_raw_locks(
@@ -256,9 +358,9 @@ priv fn record_forbidden_raw_locks(
 
 /// Decodes every unit in `prog` (before target-OS pruning) through
 /// `blood.emit.emit_test_unpruned_unit_edges`, returning all inspected uncounted base names, every
-/// direct `UncountedBody -> counted` (or missing) edge outside `ALLOWED_COUNTED_EDGES`, and every
+/// direct `UncountedBody -> counted` (or missing) edge outside `ALLOWED_COUNTED_EDGES`, every
 /// counted-unit `callees` or `make_fn_targets` edge into `FORBIDDEN_RAW_LOCK_CALLEES` outside
-/// `ALLOWED_COUNTED_RAW_LOCK_EDGES`.
+/// `ALLOWED_COUNTED_RAW_LOCK_EDGES`, and the sealed `std.rt` inline-hook firewall report.
 priv fn collect_uncounted_counted_edges(
     prog: blood.query.ClosedBundle,
 ) -> UncountedEdgeReport fails { blood.emit.EmitFault, blood.Unsupported } {
@@ -267,13 +369,16 @@ priv fn collect_uncounted_counted_edges(
     let budget_by_id = Map.with_capacity<blood.link.UnitId, blood.link.UnitStepBudget>(n)
     let name_by_id = Map.with_capacity<blood.link.UnitId, str>(n)
     let uncounted_names = Set.new<str>()
+    let hook_fw = HookFirewallReport {}
     for i in 0..n {
         let cu = prog.units[i]
-        let edges = all_edges[i]
+        let row = all_edges[i]
+        let edges = row.edges
         let label = match cu.unit.symbol {
             .Some(sym) => strip_spec_and_priv(sym)
             .None => "<unnamed>"
         }
+        check_hook_firewall_unit(cu, label, row, mut hook_fw)
         // Skip 1-hop target-dead ABI stubs so a unit only counts as inspected on a target that
         // keeps its real body.
         if cu.unit.stub_marks is .None && edges.step_budget is .UncountedBody {
@@ -286,7 +391,8 @@ priv fn collect_uncounted_counted_edges(
     let unexpected: Vec<str> = []
     let seen_raw = Set.new<str>()
     let unexpected_raw_lock: Vec<str> = []
-    for edges in all_edges {
+    for row in all_edges {
+        let edges = row.edges
         let caller = name_by_id.get_cloned(edges.id) ?? "<missing>"
         if !(edges.step_budget is .UncountedBody | .Excluded) {
             record_forbidden_raw_locks(
@@ -312,7 +418,7 @@ priv fn collect_uncounted_counted_edges(
             }
         }
     }
-    UncountedEdgeReport { uncounted_names, unexpected, unexpected_raw_lock }
+    UncountedEdgeReport { uncounted_names, unexpected, unexpected_raw_lock, hook_fw }
 }
 
 priv const STD_EDGE_PROBE_RT: str = """
@@ -521,6 +627,7 @@ test "resolved BIR edges: std UncountedBody units only call allowlisted counted 
         let rep = UncountedEdgeReport { uncounted_names: Set.new<str>(), unexpected: [], unexpected_raw_lock: [] }
         let seen_unexp = Set.new<str>()
         let seen_raw = Set.new<str>()
+        let seen_fw_faults = Set.new<str>()
         for triple in ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
             let req = base_req.clone()
             let tgt = blood.query.CloseTarget { triple: triple.clone(), ..base_target.clone() }
@@ -553,6 +660,7 @@ test "resolved BIR edges: std UncountedBody units only call allowlisted counted 
             for nm in part.uncounted_names.items_view() { let _ = rep.uncounted_names.insert(nm.clone()) }
             for u in move part.unexpected { if seen_unexp.insert(u.clone()) { rep.unexpected.push(move u) } }
             for u in move part.unexpected_raw_lock { if seen_raw.insert(u.clone()) { rep.unexpected_raw_lock.push(move u) } }
+            merge_hook_firewall_report(mut rep.hook_fw, move part.hook_fw, mut seen_fw_faults)
         }
         assert rep.uncounted_names.len() > 100
         // Fail closed: confirm key lock, futex, uname, and all-3-OS poll-wake units were inspected.
@@ -578,6 +686,7 @@ test "resolved BIR edges: std UncountedBody units only call allowlisted counted 
             "std.rt.unwind_recover_self_locks",
             "std.rt.resolve_linux_futex_nr",
             "std.rt.blocking_spawn_guarded",
+            "std.rt.cgroup_read_fd_to_slot",
             "std.rt.win32_error_to_errno",
             "std.rt.win_read_fail_bytes",
             "std.rt.win_overlapped_init",
@@ -641,6 +750,7 @@ test "resolved BIR edges: std UncountedBody units only call allowlisted counted 
         assert missing.len() == 0
         assert rep.unexpected.len() == 0
         assert rep.unexpected_raw_lock.len() == 0
+        assert_hook_firewall_report(rep.hook_fw)
     }
 }
 
