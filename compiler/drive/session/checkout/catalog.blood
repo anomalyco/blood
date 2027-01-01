@@ -615,6 +615,22 @@ fn catalog_index_frame(
     .Some(move out)
 }
 
+priv fn catalog_index_trailer_ok(
+    hdr: [u8],
+    table: [u8],
+    trailer: [u8],
+    trailer_off: u64,
+    want_trailer: Option<blood_core.ContentDigest>,
+) -> bool {
+    if want_trailer is .Some(want) &&
+        blood_core.ContentDigest.load_le(trailer, trailer_off) != .Some(want)
+    {
+        return false
+    }
+    let expected = catalog_index_trailer_digest(hdr, table)
+    blood.ingest.digest_eq_32(expected, trailer, trailer_off)
+}
+
 priv fn catalog_index_frame_ok(bytes: [u8], catalog: blood_core.ContentDigest) -> bool {
     catalog_index_frame_ok_trailer(bytes, catalog, .None)
 }
@@ -625,15 +641,12 @@ priv fn catalog_index_frame_ok_trailer(
     want_trailer: Option<blood_core.ContentDigest>,
 ) -> bool {
     let meta = catalog_index_parse_header(bytes, bytes.len(), catalog) ?? return false
-    if want_trailer is .Some(want) &&
-        blood_core.ContentDigest.load_le(bytes, meta.trailer_off) != .Some(want)
-    {
+    if !catalog_index_trailer_ok(
+        bytes[0u64..CATALOG_INDEX_HEADER_LEN], bytes[meta.table_off..meta.trailer_off],
+        bytes, meta.trailer_off, want_trailer,
+    ) {
         return false
     }
-    let expected_trailer = catalog_index_trailer_digest(
-        bytes[0u64..CATALOG_INDEX_HEADER_LEN], bytes[meta.table_off..meta.trailer_off],
-    )
-    if !blood.ingest.digest_eq_32(expected_trailer, bytes, meta.trailer_off) { return false }
     blood.ingest.ChunkAuth.verify_all(
         CATALOG_INDEX_CHUNK_DOMAIN, bytes[meta.data_lo..meta.data_hi],
         meta.chunk_size, bytes[meta.table_off..meta.trailer_off],
@@ -937,25 +950,6 @@ priv fn catalog_index_fd_len_ok(fd: std.os.Fd, held_len: u64) -> bool needs { st
     (post.kind is std.sys.FileKind.File) && post.len == held_len
 }
 
-/// Read data chunk `chunk_idx` into `into` (replacing prior contents) and verify it against the
-/// trailer-authenticated `table`.
-priv fn catalog_index_read_chunk(
-    fd: std.os.Fd,
-    meta: CatalogIndexFrameMeta,
-    table: [u8],
-    chunk_idx: u64,
-    mut hasher: blood.ChunkHasher,
-    mut into: std.bytes.Bytes,
-) -> bool needs { std.sys.Fs } {
-    if chunk_idx >= meta.chunk_count { return false }
-    let data_len = meta.data_hi - meta.data_lo
-    let rel = chunk_idx * meta.chunk_size
-    let len = std.num.min<u64>(data_len - rel, meta.chunk_size)
-    into.clear()
-    if !catalog_read_exact_at(fd, meta.data_lo + rel, len, mut into) { return false }
-    let got = hasher.digest(into.view_of(), chunk_idx)
-    blood.ingest.digest_eq_32(got, table, chunk_idx * 32u64)
-}
 
 /// Compare the existing trailing `refs_section` (starting at `plan.tail_len` in the already-verified
 /// `boundary` chunk `plan.full_chunks`) against an equal-length `want`. Every matching chunk is
@@ -1095,6 +1089,45 @@ priv fn catalog_index_splice_apply(
     .Staged { file: move staged, total_len: plan.sz.total_len }
 }
 
+priv struct CatalogIndexFdCursor {
+    priv hasher: blood.ChunkHasher
+    priv buf: std.bytes.Bytes
+    priv loaded: Option<u64> = .None
+}
+
+priv fn catalog_index_cursor_read_le(
+    fd: std.os.Fd,
+    meta: CatalogIndexFrameMeta,
+    table: [u8],
+    off: u64,
+    len: u64,
+    mut cur: CatalogIndexFdCursor,
+) -> Option<u32> needs { std.sys.Fs } {
+    if off < meta.data_lo || off >= meta.data_hi { return .None }
+    let rel = off - meta.data_lo
+    let c = rel / meta.chunk_size
+    let in_c = rel - c * meta.chunk_size
+    if cur.loaded != .Some(c) {
+        cur.loaded = .None
+        if c >= meta.chunk_count { return .None }
+        let c_rel = c * meta.chunk_size
+        let c_len = std.num.min<u64>((meta.data_hi - meta.data_lo) - c_rel, meta.chunk_size)
+        cur.buf.clear()
+        if !catalog_read_exact_at(fd, meta.data_lo + c_rel, c_len, mut cur.buf) { return .None }
+        let got = cur.hasher.digest(cur.buf.view_of(), c)
+        if !blood.ingest.digest_eq_32(got, table, c * 32u64) { return .None }
+        cur.loaded = .Some(c)
+    }
+    if len > cur.buf.len() || in_c > cur.buf.len() - len { return .None }
+    if len == 4u64 {
+        .Some(std.bytes.load_u32_le(cur.buf.view_of(), in_c))
+    } else if len == 1u64 {
+        .Some(cur.buf.byte(in_c).to_u32())
+    } else {
+        .None
+    }
+}
+
 priv fn catalog_index_splice_from_fd(
     fd: std.os.Fd,
     held_len: u64,
@@ -1112,47 +1145,29 @@ priv fn catalog_index_splice_from_fd(
     let old_tail = std.bytes.Bytes.with_capacity(tail_bytes)
     if !catalog_read_exact_at(fd, meta.table_off, tail_bytes, mut old_tail) { return .Rebuild }
     let old_table = old_tail.view_of()[0u64..meta.table_len]
-    let expected_trailer = catalog_index_trailer_digest(old_hdr.view_of(), old_table)
-    if !blood.ingest.digest_eq_32(expected_trailer, old_tail.view_of(), meta.table_len) {
+    if !catalog_index_trailer_ok(
+        old_hdr.view_of(), old_table, old_tail.view_of(), meta.table_len, .None,
+    ) {
         return .Rebuild
     }
-    let hasher = blood.ChunkHasher.new(CATALOG_INDEX_CHUNK_DOMAIN)
-    let chunk_buf = std.bytes.Bytes.with_capacity(meta.chunk_size)
-    if !catalog_index_read_chunk(fd, meta, old_table, 0u64, mut hasher, mut chunk_buf) {
-        return .Rebuild
+    let cursor = CatalogIndexFdCursor {
+        hasher: blood.ChunkHasher.new(CATALOG_INDEX_CHUNK_DOMAIN),
+        buf: std.bytes.Bytes.with_capacity(meta.chunk_size),
     }
-    let loaded_chunk = 0u64
-    let decl_count = std.bytes.load_u32_le(chunk_buf.view_of(), 0u64).to_u64()
-    let .Some(offsets_end) = catalog_index_offsets_end(meta, decl_count) else { return .Rebuild }
-    let len_rel = offsets_end - meta.data_lo
-    let len_chunk = len_rel / meta.chunk_size
-    let len_in_chunk = len_rel - len_chunk * meta.chunk_size
-    if len_chunk != loaded_chunk {
-        if !catalog_index_read_chunk(fd, meta, old_table, len_chunk, mut hasher, mut chunk_buf) {
-            return .Rebuild
-        }
-        loaded_chunk = len_chunk
-    }
-    if len_in_chunk + 4u64 > chunk_buf.len() { return .Rebuild }
-    let index_len = std.bytes.load_u32_le(chunk_buf.view_of(), len_in_chunk).to_u64()
-    let .Some((_, index_end)) = catalog_index_split(offsets_end, meta.data_hi, index_len) else {
-        return .Rebuild
-    }
+    let .Some((index_end, _)) = catalog_index_locate_refs<CatalogIndexFdCursor>(
+        meta, mut cursor,
+        |mut cur: CatalogIndexFdCursor, off: u64, len: u64| -> Option<u32> {
+            catalog_index_cursor_read_le(fd, meta, old_table, off, len, mut cur)
+        },
+    ) else { return .Rebuild }
     let base_len = index_end - meta.data_lo
     let full_chunks = base_len / meta.chunk_size
     let tail_len = base_len - full_chunks * meta.chunk_size
-    // `index_end < meta.data_hi`, so `full_chunks < meta.chunk_count` and `tail_len` addresses the
-    // first byte (tag) of the existing `refs_section`. Verify the entire boundary chunk before
-    // reusing its `[0..tail_len]` prefix in a newly hashed chunk.
-    if full_chunks != loaded_chunk {
-        if !catalog_index_read_chunk(fd, meta, old_table, full_chunks, mut hasher, mut chunk_buf) {
-            return .Rebuild
-        }
-    }
+    // `catalog_index_locate_refs` finishes by verifying the 1-byte tag at `index_end`, leaving the
+    // full authenticated boundary chunk `full_chunks` in `cursor.buf`.
+    let CatalogIndexFdCursor { hasher, buf, loaded } = move cursor
+    if loaded != .Some(full_chunks) || tail_len >= buf.len() { return .Rebuild }
     let old_refs_len = meta.data_hi - index_end
-    if tail_len >= chunk_buf.len() || !catalog_refs_tag_len_ok(chunk_buf.byte(tail_len), old_refs_len) {
-        return .Rebuild
-    }
     let .Some((sz, keep_refs)) = catalog_index_pick_refs(base_len, refs_section) else {
         return .Rebuild
     }
@@ -1162,12 +1177,12 @@ priv fn catalog_index_splice_from_fd(
     let plan = CatalogIndexSplicePlan { meta, held_len, full_chunks, tail_len, old_refs_len, sz }
     if keep_refs {
         catalog_index_splice_apply(
-            fd, target.path, catalog, plan, old_table, chunk_buf.view_of(), refs_section, move hasher,
+            fd, target.path, catalog, plan, old_table, buf.view_of(), refs_section, move hasher,
         )
     } else {
         let absent: [u8; 1] = [CATALOG_REFS_ABSENT]
         catalog_index_splice_apply(
-            fd, target.path, catalog, plan, old_table, chunk_buf.view_of(), absent, move hasher,
+            fd, target.path, catalog, plan, old_table, buf.view_of(), absent, move hasher,
         )
     }
 }
@@ -1385,13 +1400,11 @@ priv fn catalog_index_mapped_auth(
     let meta = catalog_index_parse_header(hdr_bytes.view_of(), held_len, catalog)?
     let digests = catalog_index_read_rv(rv, meta.table_off, meta.table_len)?
     let trailer = catalog_index_read_rv(rv, meta.trailer_off, 32u64)?
-    if want_trailer is .Some(want) &&
-        blood_core.ContentDigest.load_le(trailer.view_of(), 0u64) != .Some(want)
-    {
+    if !catalog_index_trailer_ok(
+        hdr_bytes.view_of(), digests.view_of(), trailer.view_of(), 0u64, want_trailer,
+    ) {
         return .None
     }
-    let expected_trailer = catalog_index_trailer_digest(hdr_bytes.view_of(), digests.view_of())
-    if !blood.ingest.digest_eq_32(expected_trailer, trailer.view_of(), 0u64) { return .None }
     let auth = blood.ingest.ChunkAuth.new(
         CATALOG_INDEX_CHUNK_DOMAIN, meta.data_lo, meta.data_hi, meta.chunk_size, move digests,
     )?
