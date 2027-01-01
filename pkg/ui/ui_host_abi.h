@@ -1,7 +1,7 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 62
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/window/host_abi.blood, 64
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 62 blood_ui_* prototypes
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 64 blood_ui_* prototypes
 // come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
@@ -272,7 +272,7 @@ static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel)
 #define UI_CAP_QUAD_FROST        (1uLL << 18)
 #endif
 
-// Prototype contracts for ui_host_abi_gen.h (62 WindowHost functions + Blood-side callback
+// Prototype contracts for ui_host_abi_gen.h (64 WindowHost functions + Blood-side callback
 // blood_ui_live_relayout_cb of type UiLiveEventFn; capability-gated fns return 0 cleanly when
 // their UI_CAP_* bit is unset):
 // - blood_ui_now_ns: returns monotonic host nanoseconds on the same clock domain as HostEvent.t_ns
@@ -297,6 +297,16 @@ static inline uint64_t ui_clamp_scale_milli(uint64_t scale_milli, bool is_panel)
 //   state and return 1 when UI_CAP_GLASS is set, from any thread when externally serialized.
 // - blood_ui_present_frame: clips is FrameBuffers.clips (StrokeInst.meta[0] / TriInst.meta[0]
 //   index it; the host appends its own text and icon clips after it).
+// - blood_ui_present_frame_damage: explicit persistent-damage presentation entry with the same
+//   frame, clip, flag and sidebar contract as blood_ui_present_frame, plus a typed DamagePlan
+//   slice (one entry) from the pure-Blood planner and a one-entry DamageResult output
+//   (status: 0 not applied/fallback, 1 plan applied, 2 full frame rendered and planner should
+//   invalidate). Hosts without an IOSurface damage ring write 0 to result[0].status and forward
+//   to blood_ui_present_frame. macOS may render through its persistent ring, skip an unchanged
+//   frame (returning 1 microsecond), and still returns 0 only for dropped or failed submissions.
+// - blood_ui_frame_damage_config: writes one typed DamageConfig entry into out_ptr and returns 1
+//   when the macOS persistent ring is eligible for the supplied present flags, or 0 when
+//   unsupported (Linux/Windows/iOS/Android) or full-frame presentation is required.
 // - blood_ui_font_metrics: out[0..4] = ascent, descent (positive), leading, cap height in points;
 //   returns slots written, 0 if none.
 // - blood_ui_gpu_fence: pending token or zero if complete; zero selects the most recent submission.

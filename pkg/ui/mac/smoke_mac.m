@@ -5909,8 +5909,775 @@ static bool verify_growable_hotkeys(void) {
     return ok && close_a == 0uLL && close_b == 0uLL;
 }
 
+#ifdef UI_METAL_TEST
+#if TARGET_OS_OSX
+extern void ui_metal_test_persist_enable(UiMetal *m, bool enabled);
+extern void ui_metal_test_persist_set_force_fallback(UiMetal *m, bool force);
+extern void ui_metal_test_persist_hide_off_main(UiMetal *m);
+extern bool ui_metal_test_persist_read_slot(UiMetal *m, uint32_t slot, uint8_t *dst, uint64_t cap);
+extern uint64_t ui_metal_test_persist_skips(UiMetal *m);
+extern uint64_t ui_metal_test_persist_full(UiMetal *m);
+extern uint64_t ui_metal_test_persist_partial(UiMetal *m);
+extern uint64_t ui_metal_test_persist_scroll(UiMetal *m);
+extern uint64_t ui_metal_test_persist_fallbacks(UiMetal *m);
+extern uint32_t ui_metal_test_persist_last_slot(UiMetal *m);
+extern uint32_t ui_metal_test_persist_surface_count(UiMetal *m);
+extern uint32_t ui_metal_test_persist_slot_state(UiMetal *m, uint32_t slot);
+extern uint64_t ui_metal_test_persist_slot_token(UiMetal *m, uint32_t slot);
+extern int32_t ui_metal_test_persist_displayed_slot(UiMetal *m);
+extern uint64_t ui_metal_test_persist_presented_seq(UiMetal *m);
+extern uint64_t ui_metal_test_persist_present_gen(UiMetal *m);
+extern bool ui_metal_test_persist_layer_hidden(UiMetal *m);
+extern bool ui_metal_test_persist_layer_wired(UiMetal *m);
+extern bool ui_metal_test_persist_layer_has_contents(UiMetal *m);
+extern bool ui_metal_test_persist_need_clear(UiMetal *m);
+
+#define PS_W 240u
+#define PS_H 200u
+#define PS_TEXT_LEN 29u
+static const uint8_t ps_text[] = "row text star.fill 0123456789";
+
+typedef struct {
+    QuadInst quads[64];
+    uint32_t qn;
+    TriInst tris[8];
+    uint32_t tn;
+    IconRun icons[8];
+    uint32_t icn;
+    TextRun runs[8];
+    uint32_t rn;
+    StrokeInst strokes[8];
+    uint32_t sn;
+    ImageInst images[4];
+    uint32_t imn;
+    ClipRect clips[4];
+    uint32_t cn;
+    const uint8_t *text;
+    uint64_t text_len;
+    uint32_t flags;
+} PsFrame;
+
+typedef struct { float x0, y0, x1, y1; } PsPtRect;
+
+static void ps_clear(PsFrame *f) {
+    memset(f, 0, sizeof(*f));
+    f->flags = UI_METAL_FRAME_OFFSCREEN;
+    f->text = ps_text;
+    f->text_len = PS_TEXT_LEN;
+}
+
+static QuadInst ps_quad(float x, float y, float w, float h, float r, float g, float b, uint32_t flags) {
+    QuadInst q;
+    memset(&q, 0, sizeof(q));
+    q.rect = (blood_f32x4){ x, y, w, h };
+    q.fill = (blood_f16x4){ (_Float16)r, (_Float16)g, (_Float16)b, (_Float16)1.0f };
+    q.flags = flags;
+    return q;
+}
+
+static void ps_text_run(PsFrame *f, float x, float y, float w, float h, uint32_t off, uint32_t len,
+                        float pt, uint8_t align, float fade_y) {
+    if (f->rn >= 8u) return;
+    TextRun tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.rect = (blood_f32x4){ x, y, w, h };
+    tr.byte_off = off;
+    tr.byte_len = len;
+    tr.size_milli = (uint16_t)lroundf(pt * 64.0f);
+    tr.align = align;
+    uint32_t slot0 = 0u;
+    memcpy(&tr.clip, &slot0, sizeof(slot0));
+    tr.rgba[0] = 250u; tr.rgba[1] = 245u; tr.rgba[2] = 230u; tr.rgba[3] = 255u;
+    tr.fade_y = fade_y;
+    f->runs[f->rn++] = tr;
+}
+
+static void ps_plan_clear(DamagePlan *p) { memset(p, 0, sizeof(*p)); }
+static void ps_plan_full(DamagePlan *p, uint32_t slot) {
+    ps_plan_clear(p);
+    p->kind = UI_DAMAGE_PLAN_FULL;
+    p->surf_slot = slot;
+    p->dirty_ratio = 1.0f;
+}
+static void ps_plan_skip(DamagePlan *p) {
+    ps_plan_clear(p);
+    p->kind = UI_DAMAGE_PLAN_SKIP;
+    p->flags = UI_DAMAGE_FLAG_SKIP;
+    p->surf_slot = 0xFFFFFFFFu;
+}
+static void ps_plan_fallback(DamagePlan *p) {
+    ps_plan_clear(p);
+    p->kind = UI_DAMAGE_PLAN_FALLBACK;
+    p->surf_slot = 0xFFFFFFFFu;
+}
+static void ps_post_pass_noop(void *ctx, void *dev, void *cb, void *tex,
+                              uint32_t w_pt, uint32_t h_pt, float scale) {
+    (void)ctx; (void)dev; (void)cb; (void)tex; (void)w_pt; (void)h_pt; (void)scale;
+}
+static int32_t ps_px(float pt, float scale) { return (int32_t)lroundf(pt * scale); }
+static void ps_plan_partial(DamagePlan *p, uint32_t slot, uint32_t flags,
+                            const PsPtRect *rects, uint32_t n, float scale) {
+    ps_plan_clear(p);
+    p->kind = UI_DAMAGE_PLAN_PARTIAL;
+    p->flags = flags;
+    p->surf_slot = slot;
+    if (n > 8u) n = 8u;
+    p->draw_n = n;
+    for (uint32_t i = 0; i < n; i++) {
+        p->draw_rects[i] = (DamageRect){
+            ps_px(rects[i].x0, scale), ps_px(rects[i].y0, scale),
+            ps_px(rects[i].x1, scale), ps_px(rects[i].y1, scale)
+        };
+    }
+    p->dirty_ratio = 0.1f;
+}
+static void ps_plan_scroll(DamagePlan *p, uint32_t slot, int32_t dy_px, PsPtRect rgn,
+                           const PsPtRect *rects, uint32_t n, float scale) {
+    ps_plan_clear(p);
+    p->kind = UI_DAMAGE_PLAN_SCROLL;
+    p->flags = UI_DAMAGE_FLAG_SCROLL;
+    p->surf_slot = slot;
+    p->dy = dy_px;
+    p->rgn = (DamageRect){
+        ps_px(rgn.x0, scale), ps_px(rgn.y0, scale),
+        ps_px(rgn.x1, scale), ps_px(rgn.y1, scale)
+    };
+    if (n > 8u) n = 8u;
+    p->draw_n = n;
+    for (uint32_t i = 0; i < n; i++) {
+        p->draw_rects[i] = (DamageRect){
+            ps_px(rects[i].x0, scale), ps_px(rects[i].y0, scale),
+            ps_px(rects[i].x1, scale), ps_px(rects[i].y1, scale)
+        };
+    }
+    p->dirty_ratio = 0.1f;
+}
+
+static bool ps_parity_slot(const char *tag, UiMetal *m, UiMetal *ref, const PsFrame *f,
+                           uint32_t slot, uint32_t pw, uint32_t ph) {
+    uint64_t total = (uint64_t)pw * (uint64_t)ph * 4uLL;
+    uint8_t *a = (uint8_t *)malloc((size_t)total);
+    uint8_t *b = (uint8_t *)malloc((size_t)total);
+    if (!a || !b) { free(a); free(b); return false; }
+    bool ok = ui_metal_render_frame(ref, f->quads, f->qn, f->tris, f->tn, f->icons, f->icn,
+        f->runs, f->rn, f->text, f->text_len, f->strokes, f->sn, f->images, f->imn,
+        f->clips, f->cn, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0u &&
+        ui_metal_read_pixels(ref, b, total) == total;
+    if (ok) ok = ui_metal_test_persist_read_slot(m, slot, a, total);
+    int diff = 0;
+    if (ok) {
+        for (size_t i = 0; i < (size_t)total; i += 4u) {
+            if (memcmp(a + i, b + i, 4u) != 0) diff++;
+        }
+    }
+    if (!ok || diff != 0) {
+        printf("persist_damage parity %s failed ok=%d diff=%d\n", tag, ok ? 1 : 0, diff);
+        ok = false;
+    }
+    free(a); free(b);
+    return ok;
+}
+
+static bool ps_parity_offscreen(const char *tag, UiMetal *m, UiMetal *ref, const PsFrame *f,
+                                uint32_t pw, uint32_t ph) {
+    uint64_t total = (uint64_t)pw * (uint64_t)ph * 4uLL;
+    uint8_t *a = (uint8_t *)malloc((size_t)total);
+    uint8_t *b = (uint8_t *)malloc((size_t)total);
+    if (!a || !b) { free(a); free(b); return false; }
+    bool ok = ui_metal_render_frame(ref, f->quads, f->qn, f->tris, f->tn, f->icons, f->icn,
+        f->runs, f->rn, f->text, f->text_len, f->strokes, f->sn, f->images, f->imn,
+        f->clips, f->cn, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0u &&
+        ui_metal_read_pixels(ref, b, total) == total &&
+        ui_metal_render_frame(m, f->quads, f->qn, f->tris, f->tn, f->icons, f->icn,
+        f->runs, f->rn, f->text, f->text_len, f->strokes, f->sn, f->images, f->imn,
+        f->clips, f->cn, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0u &&
+        ui_metal_read_pixels(m, a, total) == total;
+    int diff = 0;
+    if (ok) {
+        for (size_t i = 0; i < (size_t)total; i += 4u) if (memcmp(a + i, b + i, 4u) != 0) diff++;
+    }
+    if (!ok || diff != 0) printf("persist_damage parity %s failed ok=%d diff=%d\n", tag, ok ? 1 : 0, diff);
+    free(a); free(b);
+    return ok && diff == 0;
+}
+
+static void ps_scroll_frame(PsFrame *f, float delta_pt, bool changed) {
+    ps_clear(f);
+    f->clips[0].rect = (blood_f32x4){ 24.0f, 32.0f, 192.0f, 128.0f };
+    f->clips[0].radii = (blood_f32x4){ 8.0f, 8.0f, 8.0f, 8.0f };
+    f->cn = 1u;
+    f->quads[f->qn++] = ps_quad(0.0f, 0.0f, (float)PS_W, (float)PS_H, 0.08f, 0.09f, 0.11f, 0u);
+    for (int rr = 0; rr < 12; rr++) {
+        float y = 48.0f + (float)rr * 14.0f + delta_pt;
+        if (y + 10.0f <= 32.0f || y >= 160.0f) continue;
+        float r = (float)((rr * 37 + 20) & 255) / 255.0f;
+        float g = (float)((rr * 71 + 40) & 255) / 255.0f;
+        float b = (float)((rr * 53 + 60) & 255) / 255.0f;
+        if (rr == 5 && changed) { r = 0.95f; g = 0.1f; b = 0.85f; }
+        QuadInst row = ps_quad(32.0f, y, 176.0f, 10.0f, r, g, b, UI_FLAG_CLIP_INDEX);
+        row.radii = (blood_f16x4){ 2, 2, 2, 2 };
+        f->quads[f->qn++] = row;
+        if (rr == 2) {
+            ps_text_run(f, 36.0f, y - 1.0f, 120.0f, 12.0f, 0u, 8u, 9.0f, UI_RUN_CLIP_INDEX, 0.0f);
+            if (f->icn < 8u) {
+                IconRun ir;
+                memset(&ir, 0, sizeof(ir));
+                ir.rect = (blood_f32x4){ 156.0f, y - 1.0f, 10.0f, 10.0f };
+                ir.byte_off = 9u; ir.byte_len = 9u;
+                ir.size_milli = (uint16_t)lroundf(10.0f * 64.0f);
+                ir.kind = UI_ICON_SYMBOL | UI_ICON_CLIP_INDEX;
+                uint32_t slot0 = 0u;
+                memcpy(&ir.clip, &slot0, sizeof(slot0));
+                ir.rgba[0] = 255u; ir.rgba[1] = 220u; ir.rgba[2] = 100u; ir.rgba[3] = 255u;
+                f->icons[f->icn++] = ir;
+            }
+        }
+        if (rr == 3 && f->sn < 8u) {
+            StrokeInst s;
+            memset(&s, 0, sizeof(s));
+            s.ctrl = (blood_f32x4){ 40.0f, y + 5.0f, 100.0f, y + 5.0f };
+            s.end_w = (blood_f32x4){ 160.0f, y + 5.0f, 1.5f, 60.0f };
+            s.arc = (blood_f16x4){ (_Float16)0.0f, (_Float16)60.0f, (_Float16)0.0f, (_Float16)0.0f };
+            s.ink = (blood_f16x4){ (_Float16)0.9f, (_Float16)0.8f, (_Float16)0.2f, (_Float16)1.0f };
+            s.meta = (blood_u32x4){ 0u, 255u, 0u, 0u };
+            f->strokes[f->sn++] = s;
+        }
+        if (rr == 4) ps_text_run(f, 36.0f, y - 1.0f, 112.0f, 12.0f, 0u, 8u, 9.0f, UI_RUN_CLIP_INDEX, 4.0f);
+        if (rr == 6) {
+            QuadInst sh = ps_quad(48.0f, y - 2.0f, 80.0f, 8.0f, 0.85f, 0.35f, 0.2f, UI_FLAG_CLIP_INDEX);
+            sh.radii = (blood_f16x4){ 4, 4, 4, 4 };
+            sh.shadow = (blood_f16x4){ (_Float16)4.0f, (_Float16)2.0f, (_Float16)0.0f, (_Float16)0.6f };
+            f->quads[f->qn++] = sh;
+        }
+        if (rr == 7) {
+            QuadInst gr = ps_quad(132.0f, y - 1.0f, 64.0f, 8.0f, 0.1f, 0.4f, 0.9f, UI_FLAG_CLIP_INDEX);
+            gr.kind = 5u;
+            gr.second_ink = (blood_f16x4){ (_Float16)0.8f, (_Float16)0.2f, (_Float16)0.4f, (_Float16)1.0f };
+            gr.shadow = (blood_f16x4){ (_Float16)1.0f, (_Float16)0.0f, (_Float16)0.0f, (_Float16)0.0f };
+            f->quads[f->qn++] = gr;
+        }
+    }
+    QuadInst sticky = ps_quad(32.0f, 32.0f, 176.0f, 12.0f, 0.85f, 0.8f, 0.2f, UI_FLAG_CLIP_INDEX);
+    f->quads[f->qn++] = sticky;
+    f->quads[f->qn++] = ps_quad(220.0f, 32.0f, 4.0f, 128.0f, 0.8f, 0.8f, 0.8f, 0u);
+}
+
+static void ps_card_frame(PsFrame *f, float x, float y, float r, float g, float b) {
+    ps_clear(f);
+    static const uint8_t card_text[] = "card";
+    f->text = card_text;
+    f->text_len = 4u;
+    f->quads[f->qn++] = ps_quad(0.0f, 0.0f, (float)PS_W, (float)PS_H, 0.06f, 0.07f, 0.09f, 0u);
+    QuadInst card = ps_quad(x, y, 52.0f, 32.0f, r, g, b, 0u);
+    card.radii = (blood_f16x4){ 6, 6, 6, 6 };
+    card.shadow = (blood_f16x4){ (_Float16)3.0f, (_Float16)2.0f, (_Float16)0.0f, (_Float16)0.5f };
+    f->quads[f->qn++] = card;
+    ps_text_run(f, x + 6.0f, y + 8.0f, 40.0f, 14.0f, 0u, 4u, 9.0f, 0u, 0.0f);
+}
+
+static bool verify_persist_headless_scale(float scale) {
+    uint32_t pw = (uint32_t)lroundf((float)PS_W * scale);
+    uint32_t ph = (uint32_t)lroundf((float)PS_H * scale);
+    UiMetal *m = ui_metal_create(NULL, PS_W, PS_H, scale, true);
+    UiMetal *ref = ui_metal_create(NULL, PS_W, PS_H, scale, true);
+    if (!m || !ref) { if (m) ui_metal_destroy(m); if (ref) ui_metal_destroy(ref); return false; }
+    ui_metal_test_persist_enable(m, true);
+    bool ok = true;
+
+    PsFrame a, b;
+    ps_scroll_frame(&a, 0.0f, false);
+    ps_scroll_frame(&b, -28.0f, true);
+    DamagePlan plan;
+    DamageResult result = { 0 };
+    ps_plan_full(&plan, 0u);
+    uint64_t us = ui_metal_render_frame_plan(m, a.quads, a.qn, a.tris, a.tn, a.icons, a.icn,
+        a.runs, a.rn, a.text, a.text_len, a.strokes, a.sn, a.images, a.imn,
+        a.clips, a.cn, 0.0f, a.flags, &plan, 1u, &result);
+    bool ps_ok1 = us > 0u && result.status == 1u && ui_metal_test_persist_full(m) == 1u &&
+        ui_metal_test_persist_surface_count(m) == 3u;
+    if (!ps_ok1) printf("persist_damage_diag anchor scale=%.0f us=%llu res=%u full=%llu cnt=%u\n", scale, (unsigned long long)us, result.status, (unsigned long long)ui_metal_test_persist_full(m), ui_metal_test_persist_surface_count(m));
+    ok = ok && ps_ok1 && ps_parity_slot("scroll-anchor", m, ref, &a, 0u, pw, ph);
+
+    PsPtRect region = { 24.0f, 32.0f, 216.0f, 160.0f };
+    PsPtRect draws[4] = {
+        { 24.0f, 132.0f, 216.0f, 160.0f },
+        { 30.0f, 30.0f, 210.0f, 46.0f },
+        { 218.0f, 30.0f, 226.0f, 162.0f },
+        { 30.0f, 70.0f, 210.0f, 130.0f }
+    };
+    ps_plan_scroll(&plan, 1u, (int32_t)lroundf(-28.0f * scale), region, draws, 4u, scale);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(m, b.quads, b.qn, b.tris, b.tn, b.icons, b.icn,
+        b.runs, b.rn, b.text, b.text_len, b.strokes, b.sn, b.images, b.imn,
+        b.clips, b.cn, 0.0f, b.flags, &plan, 1u, &result);
+    bool ps_ok2 = us > 0u && result.status == 1u && ui_metal_test_persist_scroll(m) == 1u && ui_metal_test_persist_last_slot(m) == 1u;
+    if (!ps_ok2) printf("persist_damage_diag scroll scale=%.0f us=%llu res=%u scroll=%llu last=%u\n", scale, (unsigned long long)us, result.status, (unsigned long long)ui_metal_test_persist_scroll(m), ui_metal_test_persist_last_slot(m));
+    ok = ok && ps_ok2 && ps_parity_slot("scroll-rich", m, ref, &b, 1u, pw, ph);
+
+    uint64_t skips0 = ui_metal_test_persist_skips(m);
+    ps_plan_skip(&plan);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(m, b.quads, b.qn, b.tris, b.tn, b.icons, b.icn,
+        b.runs, b.rn, b.text, b.text_len, b.strokes, b.sn, b.images, b.imn,
+        b.clips, b.cn, 0.0f, b.flags, &plan, 1u, &result);
+    bool ps_ok3 = us == 1uLL && result.status == 1u && ui_metal_test_persist_skips(m) == skips0 + 1u && ui_metal_test_persist_last_slot(m) == 1u;
+    if (!ps_ok3) printf("persist_damage_diag skip scale=%.0f us=%llu res=%u skips=%llu last=%u\n", scale, (unsigned long long)us, result.status, (unsigned long long)ui_metal_test_persist_skips(m), ui_metal_test_persist_last_slot(m));
+    ok = ok && ps_ok3 && ps_parity_slot("skip-rich", m, ref, &b, 1u, pw, ph);
+
+    // Partial need-copy and slot replay over three card frames.
+    UiMetal *pm = ui_metal_create(NULL, PS_W, PS_H, scale, true);
+    UiMetal *pr = ui_metal_create(NULL, PS_W, PS_H, scale, true);
+    if (!pm || !pr) { if (pm) ui_metal_destroy(pm); if (pr) ui_metal_destroy(pr); ui_metal_destroy(m); ui_metal_destroy(ref); return false; }
+    ui_metal_test_persist_enable(pm, true);
+    PsFrame c0, c1, c2;
+    ps_card_frame(&c0, 20.0f, 20.0f, 0.8f, 0.25f, 0.2f);
+    ps_card_frame(&c1, 82.0f, 20.0f, 0.2f, 0.8f, 0.3f);
+    ps_card_frame(&c2, 82.0f, 52.0f, 0.25f, 0.3f, 0.9f);
+    ps_plan_full(&plan, 0u);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(pm, c0.quads, c0.qn, c0.tris, c0.tn, c0.icons, c0.icn,
+        c0.runs, c0.rn, c0.text, c0.text_len, c0.strokes, c0.sn, c0.images, c0.imn,
+        c0.clips, c0.cn, 0.0f, c0.flags, &plan, 1u, &result);
+    ok = ok && us > 0u && result.status == 1u && ps_parity_slot("partial-anchor", pm, pr, &c0, 0u, pw, ph);
+    PsPtRect pd1[2] = { { 16.0f, 14.0f, 78.0f, 58.0f }, { 78.0f, 14.0f, 140.0f, 58.0f } };
+    ps_plan_partial(&plan, 1u, UI_DAMAGE_FLAG_NEED_COPY, pd1, 2u, scale);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(pm, c1.quads, c1.qn, c1.tris, c1.tn, c1.icons, c1.icn,
+        c1.runs, c1.rn, c1.text, c1.text_len, c1.strokes, c1.sn, c1.images, c1.imn,
+        c1.clips, c1.cn, 0.0f, c1.flags, &plan, 1u, &result);
+    bool ps_ok4 = us > 0u && result.status == 1u && ui_metal_test_persist_partial(pm) == 1u;
+    if (!ps_ok4) printf("persist_damage_diag pcopy scale=%.0f us=%llu res=%u part=%llu\n", scale, (unsigned long long)us, result.status, (unsigned long long)ui_metal_test_persist_partial(pm));
+    ok = ok && ps_ok4 && ps_parity_slot("partial-copy", pm, pr, &c1, 1u, pw, ph);
+    PsPtRect pd2[3] = { { 16.0f, 14.0f, 78.0f, 58.0f }, { 78.0f, 14.0f, 140.0f, 58.0f },
+                        { 78.0f, 46.0f, 140.0f, 90.0f } };
+    ps_plan_partial(&plan, 0u, UI_DAMAGE_FLAG_REPLAY, pd2, 3u, scale);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(pm, c2.quads, c2.qn, c2.tris, c2.tn, c2.icons, c2.icn,
+        c2.runs, c2.rn, c2.text, c2.text_len, c2.strokes, c2.sn, c2.images, c2.imn,
+        c2.clips, c2.cn, 0.0f, c2.flags, &plan, 1u, &result);
+    bool ps_ok5 = us > 0u && result.status == 1u && ui_metal_test_persist_partial(pm) == 2u && ui_metal_test_persist_last_slot(pm) == 0u;
+    if (!ps_ok5) printf("persist_damage_diag preplay scale=%.0f us=%llu res=%u part=%llu last=%u\n", scale, (unsigned long long)us, result.status, (unsigned long long)ui_metal_test_persist_partial(pm), ui_metal_test_persist_last_slot(pm));
+    ok = ok && ps_ok5 && ps_parity_slot("partial-replay", pm, pr, &c2, 0u, pw, ph);
+
+    // Explicit planner fallback kind and standard host fallback keep the ring surfaces alive.
+    uint64_t fb0 = ui_metal_test_persist_fallbacks(m);
+    ps_plan_fallback(&plan);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(m, b.quads, b.qn, b.tris, b.tn, b.icons, b.icn,
+        b.runs, b.rn, b.text, b.text_len, b.strokes, b.sn, b.images, b.imn,
+        b.clips, b.cn, 0.0f, b.flags, &plan, 1u, &result);
+    bool ps_ok6 = result.status == 0u && ui_metal_test_persist_fallbacks(m) == fb0 + 1u && ui_metal_test_persist_surface_count(m) == 3u;
+    if (!ps_ok6) printf("persist_damage_diag efb scale=%.0f res=%u fb=%llu/%llu cnt=%u\n", scale, result.status, (unsigned long long)ui_metal_test_persist_fallbacks(m), (unsigned long long)fb0, ui_metal_test_persist_surface_count(m));
+    ok = ok && ps_ok6 && ps_parity_offscreen("explicit-fallback", m, ref, &b, pw, ph);
+    ui_metal_test_persist_set_force_fallback(m, true);
+    ps_plan_full(&plan, 2u);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(m, b.quads, b.qn, b.tris, b.tn, b.icons, b.icn,
+        b.runs, b.rn, b.text, b.text_len, b.strokes, b.sn, b.images, b.imn,
+        b.clips, b.cn, 0.0f, b.flags, &plan, 1u, &result);
+    if (result.status != 0u || ui_metal_test_persist_surface_count(m) != 3u) printf("persist_damage_diag forcefb scale=%.0f res=%u cnt=%u\n", scale, result.status, ui_metal_test_persist_surface_count(m));
+    ok = ok && result.status == 0u && ui_metal_test_persist_surface_count(m) == 3u;
+    ui_metal_test_persist_set_force_fallback(m, false);
+    ps_plan_full(&plan, 2u);
+    result = (DamageResult){ 0 };
+    us = ui_metal_render_frame_plan(m, b.quads, b.qn, b.tris, b.tn, b.icons, b.icn,
+        b.runs, b.rn, b.text, b.text_len, b.strokes, b.sn, b.images, b.imn,
+        b.clips, b.cn, 0.0f, b.flags, &plan, 1u, &result);
+    if (us == 0u || result.status != 1u) printf("persist_damage_diag frec scale=%.0f us=%llu res=%u\n", scale, (unsigned long long)us, result.status);
+    ok = ok && us > 0u && result.status == 1u && ps_parity_slot("fallback-recover", m, ref, &b, 2u, pw, ph);
+
+    // Fallback primitives drawn through the full-frame host path.
+    {
+        PsFrame ff;
+        ps_clear(&ff);
+        ff.quads[ff.qn++] = ps_quad(0.0f, 0.0f, (float)PS_W, (float)PS_H, 0.05f, 0.06f, 0.08f, 0u);
+        QuadInst frost = ps_quad(60.0f, 60.0f, 100.0f, 60.0f, 0.0f, 0.0f, 0.0f, UI_FLAG_OVERLAY | 16u);
+        frost.fill = (blood_f16x4){ 0, 0, 0, 0 };
+        frost.border = (blood_f16x4){ 0, 0, 0, 1 };
+        ff.quads[ff.qn++] = frost;
+        ok = ok && ps_parity_offscreen("frost-standard", m, ref, &ff, pw, ph);
+        ps_clear(&ff);
+        ff.quads[ff.qn++] = ps_quad(0.0f, 0.0f, (float)PS_W, (float)PS_H, 0.07f, 0.05f, 0.06f, 0u);
+        QuadInst mat = ps_quad(40.0f, 40.0f, 70.0f, 50.0f, 0.3f, 0.6f, 0.2f, 0u);
+        mat.kind = 64u;
+        ff.quads[ff.qn++] = mat;
+        ok = ok && ps_parity_offscreen("material-standard", m, ref, &ff, pw, ph);
+        static uint8_t extpx[8 * 8 * 4];
+        for (uint32_t i = 0; i < 8u * 8u; i++) {
+            extpx[i * 4u + 0u] = 0u; extpx[i * 4u + 1u] = 240u; extpx[i * 4u + 2u] = 200u; extpx[i * 4u + 3u] = 255u;
+        }
+        ok = ok && ui_metal_upload_external(m, 1u, extpx, sizeof(extpx), 8u, 8u, 32u, PixelOrder_Bgra8) &&
+            ui_metal_upload_external(ref, 1u, extpx, sizeof(extpx), 8u, 8u, 32u, PixelOrder_Bgra8);
+        ps_clear(&ff);
+        ImageInst im;
+        memset(&im, 0, sizeof(im));
+        im.rect = (blood_f32x4){ 30.0f, 30.0f, 64.0f, 64.0f };
+        im.uv = (blood_f32x4){ 0, 0, 1, 1 };
+        im.tint = (blood_f16x4){ 1, 1, 1, 1 };
+        im.image = UI_IMAGE_EXTERNAL | 1u;
+        ff.images[ff.imn++] = im;
+        ok = ok && ps_parity_offscreen("external-standard", m, ref, &ff, pw, ph);
+        ui_metal_set_post_pass(m, ps_post_pass_noop, NULL);
+        ps_clear(&ff);
+        ff.quads[ff.qn++] = ps_quad(0.0f, 0.0f, (float)PS_W, (float)PS_H, 0.07f, 0.05f, 0.08f, 0u);
+        ff.quads[ff.qn++] = ps_quad(50.0f, 50.0f, 70.0f, 40.0f, 0.9f, 0.4f, 0.1f, 0u);
+        ui_metal_render_frame(ref, ff.quads, ff.qn, ff.tris, ff.tn, ff.icons, ff.icn,
+            ff.runs, ff.rn, ff.text, ff.text_len, ff.strokes, ff.sn, ff.images, ff.imn,
+            ff.clips, ff.cn, 0.0f, UI_METAL_FRAME_OFFSCREEN);
+        ok = ok && ui_metal_render_frame(m, ff.quads, ff.qn, ff.tris, ff.tn, ff.icons, ff.icn,
+            ff.runs, ff.rn, ff.text, ff.text_len, ff.strokes, ff.sn, ff.images, ff.imn,
+            ff.clips, ff.cn, 0.0f, UI_METAL_FRAME_OFFSCREEN) > 0u;
+        ui_metal_set_post_pass(m, NULL, NULL);
+    }
+
+    ui_metal_destroy(pm); ui_metal_destroy(pr);
+    ui_metal_destroy(m); ui_metal_destroy(ref);
+    return ok;
+}
+
+static bool verify_persist_headless(void) {
+    return verify_persist_headless_scale(1.0f) && verify_persist_headless_scale(2.0f);
+}
+
+static void ps_pump(double secs) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:secs];
+    while ([until timeIntervalSinceNow] > 0) {
+        [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+}
+
+static bool verify_persist_live(void) {
+    [NSApplication sharedApplication];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 120, 80)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    win.releasedWhenClosed = NO;
+    NSView *view = win.contentView;
+    view.wantsLayer = YES;
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = MTLCreateSystemDefaultDevice();
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+    layer.framebufferOnly = YES;
+    layer.drawableSize = CGSizeMake(240, 160);
+    layer.contentsScale = 2.0f;
+    layer.maximumDrawableCount = 3;
+    layer.frame = view.bounds;
+    view.layer = layer;
+    UiMetal *m = ui_metal_create((__bridge void *)layer, 120, 80, 2.0f, false);
+    if (!m) return false;
+    bool ok = true;
+    DamageConfig cfg = { 0 };
+    uint64_t c0bad = ui_metal_frame_damage_config(m, 0u, NULL);
+    uint64_t c0ok = ui_metal_frame_damage_config(m, 0u, &cfg);
+    if (c0bad != 0uLL || c0ok != 1uLL) printf("persist_damage_diag live cfg bad=%llu ok=%llu slot=%u dims=%ux%u\n", (unsigned long long)c0bad, (unsigned long long)c0ok, cfg.target_slot, cfg.target_w_px, cfg.target_h_px);
+    ok = ok && c0bad == 0uLL && c0ok == 1uLL;
+    if (!(cfg.target_w_px == 240u && cfg.target_h_px == 160u && cfg.target_slot < 3u)) printf("persist_damage_diag live cfg2 slot=%u dims=%ux%u\n", cfg.target_slot, cfg.target_w_px, cfg.target_h_px);
+    ok = ok && cfg.target_w_px == 240u && cfg.target_h_px == 160u && cfg.target_slot < 3u;
+    float vw = 0.0f, vh = 0.0f, sc = 0.0f;
+    vw = cfg.viewport_w_pt; vh = cfg.viewport_h_pt; sc = cfg.scale;
+    if (!(vw == 120.0f && vh == 80.0f && sc == 2.0f)) printf("persist_damage_diag live floats vw=%f vh=%f sc=%f\n", vw, vh, sc);
+    ok = ok && vw == 120.0f && vh == 80.0f && sc == 2.0f;
+
+    PsFrame f;
+    ps_card_frame(&f, 20.0f, 20.0f, 0.8f, 0.3f, 0.2f);
+    DamagePlan plan;
+    DamageResult result = { 0 };
+    uint32_t slots[3] = { 0, 0, 0 };
+    for (int i = 0; i < 3; i++) {
+        DamageConfig c = { 0 };
+        uint64_t cfg_ok = ui_metal_frame_damage_config(m, 0u, &c);
+        ok = ok && cfg_ok == 1uLL;
+        slots[i] = c.target_slot;
+        for (int j = 0; j < i; j++) ok = ok && slots[i] != slots[j];
+        ps_plan_full(&plan, slots[i]);
+        result = (DamageResult){ 0 };
+        uint64_t us = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+            f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+            f.clips, f.cn, 0.0f, UI_METAL_FRAME_OPAQUE, &plan, 1u, &result);
+        uint32_t st = ui_metal_test_persist_slot_state(m, slots[i]);
+        bool live_ok = us > 0u && result.status == 1u && st != 0u && ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_surface_count(m) == 3u;
+    if (!live_ok) printf("persist_damage_diag live f%d us=%llu res=%u st=%u hid=%d cnt=%u cfg=%llu\n", i, (unsigned long long)us, result.status, st, ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_surface_count(m), (unsigned long long)cfg_ok);
+    ok = ok && live_ok;
+    }
+    DamageConfig c4 = { 0 };
+    uint64_t c4ok = ui_metal_frame_damage_config(m, 0u, &c4);
+    if (c4ok != 0uLL) printf("persist_damage_diag live c4=%llu\n", (unsigned long long)c4ok);
+    ok = ok && c4ok == 0uLL;
+    ps_pump(0.4);
+    if (!(ui_metal_test_persist_displayed_slot(m) == (int32_t)slots[2] &&
+        ui_metal_test_persist_presented_seq(m) == 3uLL &&
+        !ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_layer_wired(m))) {
+        printf("persist_damage_diag live pump disp=%d want=%u seq=%llu hid=%d wired=%d\n", ui_metal_test_persist_displayed_slot(m), slots[2], (unsigned long long)ui_metal_test_persist_presented_seq(m), ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_layer_wired(m));
+    }
+    ok = ok && ui_metal_test_persist_displayed_slot(m) == (int32_t)slots[2] &&
+        ui_metal_test_persist_presented_seq(m) == 3uLL &&
+        !ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_layer_wired(m);
+    for (int i = 0; i < 3; i++) ok = ok && ui_metal_test_persist_slot_state(m, slots[i]) == 0u;
+
+    // Slot reuse with token match and a sibling layer appended above the persistent layer.
+    CALayer *sib = [CALayer layer];
+    [layer addSublayer:sib];
+    DamageConfig c5 = { 0 };
+    ok = ok && ui_metal_frame_damage_config(m, 0u, &c5) == 1uLL;
+    uint32_t slot5 = c5.target_slot;
+    uint64_t tok0 = ui_metal_test_persist_slot_token(m, slot5);
+    ps_plan_full(&plan, slot5);
+    result = (DamageResult){ 0 };
+    uint64_t us5 = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, UI_METAL_FRAME_OPAQUE, &plan, 1u, &result);
+    ok = ok && us5 > 0u && result.status == 1u &&
+        ui_metal_test_persist_slot_token(m, slot5) == tok0 + 1u &&
+        ui_metal_test_persist_slot_state(m, slot5) != 0u;
+    ps_pump(0.3);
+    if (!(ui_metal_test_persist_slot_state(m, slot5) == 0u && ui_metal_test_persist_presented_seq(m) == 4uLL &&
+        ui_metal_test_persist_displayed_slot(m) == (int32_t)slot5 && ui_metal_test_persist_layer_wired(m) &&
+        layer.sublayers.count == 2u && layer.sublayers[0] != sib && layer.sublayers[1] == sib))
+        printf("persist_damage_diag live slot5 st=%u seq=%llu disp=%d want=%u wired=%d subs=%lu\n", ui_metal_test_persist_slot_state(m, slot5), (unsigned long long)ui_metal_test_persist_presented_seq(m), ui_metal_test_persist_displayed_slot(m), slot5, ui_metal_test_persist_layer_wired(m), (unsigned long)layer.sublayers.count);
+    ok = ok && ui_metal_test_persist_slot_state(m, slot5) == 0u &&
+        ui_metal_test_persist_presented_seq(m) == 4uLL &&
+        ui_metal_test_persist_displayed_slot(m) == (int32_t)slot5 &&
+        ui_metal_test_persist_layer_wired(m) &&
+        layer.sublayers.count == 2u && layer.sublayers[0] != sib && layer.sublayers[1] == sib;
+
+    // Off-main hide bumps the presentation generation and hides asynchronously on main.
+    uint64_t gen0 = ui_metal_test_persist_present_gen(m);
+    ui_metal_test_persist_hide_off_main(m);
+    if (!(ui_metal_test_persist_present_gen(m) > gen0 && !ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_layer_has_contents(m)))
+        printf("persist_damage_diag live offmain gen=%llu/%llu hid=%d has=%d\n", (unsigned long long)gen0, (unsigned long long)ui_metal_test_persist_present_gen(m), ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_layer_has_contents(m));
+    ok = ok && ui_metal_test_persist_present_gen(m) > gen0 &&
+        !ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_layer_has_contents(m);
+    ps_pump(0.3);
+    if (!(ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_layer_has_contents(m) && ui_metal_test_persist_surface_count(m) == 3u))
+        printf("persist_damage_diag live offmain pump hid=%d has=%d cnt=%u\n", ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_layer_has_contents(m), ui_metal_test_persist_surface_count(m));
+    ok = ok && ui_metal_test_persist_layer_hidden(m) &&
+        ui_metal_test_persist_layer_has_contents(m) &&
+        ui_metal_test_persist_surface_count(m) == 3u;
+
+    // Recovery after off-main hide and then an async CAMetal fallback: hide waits for the
+    // fallback drawable, and stale CAMetal clear honors presentsWithTransaction on recovery.
+    DamageConfig c6 = { 0 };
+    uint64_t c6ok = ui_metal_frame_damage_config(m, 0u, &c6);
+    if (c6ok != 1uLL) printf("persist_damage_diag live c6ok=%llu states=%u/%u/%u disp=%d last=%u\n", (unsigned long long)c6ok, ui_metal_test_persist_slot_state(m,0), ui_metal_test_persist_slot_state(m,1), ui_metal_test_persist_slot_state(m,2), ui_metal_test_persist_displayed_slot(m), ui_metal_test_persist_last_slot(m));
+    ok = ok && c6ok == 1uLL;
+    ps_plan_full(&plan, c6.target_slot);
+    result = (DamageResult){ 0 };
+    (void)ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, UI_METAL_FRAME_OPAQUE, &plan, 1u, &result);
+    if (result.status != 1u) printf("persist_damage_diag live c6 render res=%u slot=%u disp=%d hid=%d\n", result.status, c6.target_slot, ui_metal_test_persist_displayed_slot(m), ui_metal_test_persist_layer_hidden(m));
+    ps_pump(0.3);
+    if (!(result.status == 1u && !ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_layer_wired(m)))
+        printf("persist_damage_diag live c6 pump res=%u hid=%d wired=%d\n", result.status, ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_layer_wired(m));
+    ok = ok && result.status == 1u && !ui_metal_test_persist_layer_hidden(m) &&
+        ui_metal_test_persist_layer_wired(m);
+    layer.presentsWithTransaction = YES;
+    uint64_t fb0 = ui_metal_test_persist_fallbacks(m);
+    uint64_t fus = ui_metal_render_frame(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, 0u);
+    if (!(fus > 0u && ui_metal_test_persist_fallbacks(m) == fb0 + 1u && !ui_metal_test_persist_layer_hidden(m) &&
+        ui_metal_test_persist_layer_has_contents(m) && ui_metal_test_persist_surface_count(m) == 3u && ui_metal_test_persist_need_clear(m)))
+        printf("persist_damage_diag live efb fus=%llu fb=%llu/%llu hid=%d has=%d cnt=%u nc=%d\n", (unsigned long long)fus, (unsigned long long)ui_metal_test_persist_fallbacks(m), (unsigned long long)fb0, ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_layer_has_contents(m), ui_metal_test_persist_surface_count(m), ui_metal_test_persist_need_clear(m));
+    ok = ok && fus > 0u && ui_metal_test_persist_fallbacks(m) == fb0 + 1u &&
+        !ui_metal_test_persist_layer_hidden(m) &&
+        ui_metal_test_persist_layer_has_contents(m) &&
+        ui_metal_test_persist_surface_count(m) == 3u &&
+        ui_metal_test_persist_need_clear(m);
+    ps_pump(0.4);
+    if (!(ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_layer_has_contents(m) && ui_metal_test_persist_need_clear(m)))
+        printf("persist_damage_diag live efb pump hid=%d has=%d nc=%d\n", ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_layer_has_contents(m), ui_metal_test_persist_need_clear(m));
+    ok = ok && ui_metal_test_persist_layer_hidden(m) &&
+        ui_metal_test_persist_layer_has_contents(m) &&
+        ui_metal_test_persist_need_clear(m);
+    DamageConfig c7 = { 0 };
+    uint64_t c7ok = ui_metal_frame_damage_config(m, 0u, &c7);
+    if (c7ok != 1uLL) printf("persist_damage_diag live c7ok=%llu states=%u/%u/%u disp=%d last=%u hid=%d\n", (unsigned long long)c7ok, ui_metal_test_persist_slot_state(m,0), ui_metal_test_persist_slot_state(m,1), ui_metal_test_persist_slot_state(m,2), ui_metal_test_persist_displayed_slot(m), ui_metal_test_persist_last_slot(m), ui_metal_test_persist_layer_hidden(m));
+    ok = ok && c7ok == 1uLL;
+    ps_plan_full(&plan, c7.target_slot);
+    result = (DamageResult){ 0 };
+    uint64_t rus = ui_metal_render_frame_plan(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, UI_METAL_FRAME_OPAQUE, &plan, 1u, &result);
+    ok = ok && rus > 0u && result.status == 1u;
+    ps_pump(0.4);
+    if (!(!ui_metal_test_persist_layer_hidden(m) && ui_metal_test_persist_layer_wired(m) && ui_metal_test_persist_layer_has_contents(m) &&
+        !ui_metal_test_persist_need_clear(m) && ui_metal_test_persist_displayed_slot(m) == (int32_t)c7.target_slot))
+        printf("persist_damage_diag live rec rus=%llu res=%u hid=%d wired=%d has=%d nc=%d disp=%d want=%u\n", (unsigned long long)rus, result.status, ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_layer_wired(m), ui_metal_test_persist_layer_has_contents(m), ui_metal_test_persist_need_clear(m), ui_metal_test_persist_displayed_slot(m), c7.target_slot);
+    ok = ok && !ui_metal_test_persist_layer_hidden(m) &&
+        ui_metal_test_persist_layer_wired(m) &&
+        ui_metal_test_persist_layer_has_contents(m) &&
+        !ui_metal_test_persist_need_clear(m) &&
+        ui_metal_test_persist_displayed_slot(m) == (int32_t)c7.target_slot;
+
+    // Sync fallback hides after the CAMetal drawable is presented, then recovers.
+    layer.presentsWithTransaction = NO;
+    uint64_t fbs0 = ui_metal_test_persist_fallbacks(m);
+    uint64_t sus = ui_metal_render_frame(m, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, UI_METAL_FRAME_SYNC);
+    if (!(sus > 0u && ui_metal_test_persist_fallbacks(m) == fbs0 + 1u && ui_metal_test_persist_layer_hidden(m) &&
+        ui_metal_test_persist_layer_has_contents(m) && ui_metal_test_persist_surface_count(m) == 3u && ui_metal_test_persist_need_clear(m)))
+        printf("persist_damage_diag live sfb sus=%llu fb=%llu/%llu hid=%d has=%d cnt=%u nc=%d\n", (unsigned long long)sus, (unsigned long long)ui_metal_test_persist_fallbacks(m), (unsigned long long)fbs0, ui_metal_test_persist_layer_hidden(m), ui_metal_test_persist_layer_has_contents(m), ui_metal_test_persist_surface_count(m), ui_metal_test_persist_need_clear(m));
+    ok = ok && sus > 0u && ui_metal_test_persist_fallbacks(m) == fbs0 + 1u &&
+        ui_metal_test_persist_layer_hidden(m) &&
+        ui_metal_test_persist_layer_has_contents(m) &&
+        ui_metal_test_persist_surface_count(m) == 3u &&
+        ui_metal_test_persist_need_clear(m);
+
+    // post_pass hook guard rejects persistent configuration until cleared.
+    ui_metal_set_post_pass(m, ps_post_pass_noop, NULL);
+    DamageConfig dcfg = { 0 };
+    uint64_t pp0 = ui_metal_frame_damage_config(m, 0u, &dcfg);
+    ui_metal_set_post_pass(m, NULL, NULL);
+    uint64_t pp1 = ui_metal_frame_damage_config(m, 0u, &dcfg);
+    if (pp0 != 0uLL || pp1 != 1uLL) printf("persist_damage_diag live pp %llu/%llu\n", (unsigned long long)pp0, (unsigned long long)pp1);
+    ok = ok && pp0 == 0uLL && pp1 == 1uLL;
+
+    // A blur-producing standard frame leaves content-blur state that the host reports as a guard.
+    PsFrame ff;
+    ps_clear(&ff);
+    ff.quads[ff.qn++] = ps_quad(0.0f, 0.0f, 120.0f, 80.0f, 0.05f, 0.06f, 0.08f, 0u);
+    QuadInst frost = ps_quad(30.0f, 20.0f, 60.0f, 40.0f, 0.0f, 0.0f, 0.0f, UI_FLAG_OVERLAY | 16u);
+    frost.fill = (blood_f16x4){ 0, 0, 0, 0 };
+    frost.border = (blood_f16x4){ 0, 0, 0, 1 };
+    ff.quads[ff.qn++] = frost;
+    (void)ui_metal_render_frame(m, ff.quads, ff.qn, ff.tris, ff.tn, ff.icons, ff.icn,
+        ff.runs, ff.rn, ff.text, ff.text_len, ff.strokes, ff.sn, ff.images, ff.imn,
+        ff.clips, ff.cn, 0.0f, 0u);
+    DamageConfig bcfg = { 0 };
+    ok = ok && ui_metal_frame_damage_config(m, 0u, &bcfg) == 1uLL &&
+        (bcfg.guards & UI_DAMAGE_GUARD_CONTENT_BLUR) != 0u;
+
+    // Ring exhaustion on a fresh layer: two queued frames plus the displayed slot fill the ring;
+    // the fallback frame keeps all three surfaces alive, renders to CAMetalLayer, hides the layer
+    // only after drawable completion, and recovery clears the stale CAMetal drawable.
+    NSWindow *win2 = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 120, 80)
+        styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+    win2.releasedWhenClosed = NO;
+    NSView *view2 = win2.contentView;
+    view2.wantsLayer = YES;
+    CAMetalLayer *layer2 = [CAMetalLayer layer];
+    layer2.device = MTLCreateSystemDefaultDevice();
+    layer2.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+    layer2.framebufferOnly = YES;
+    layer2.drawableSize = CGSizeMake(240, 160);
+    layer2.contentsScale = 2.0f;
+    layer2.maximumDrawableCount = 3;
+    layer2.frame = view2.bounds;
+    view2.layer = layer2;
+    UiMetal *m2 = ui_metal_create((__bridge void *)layer2, 120, 80, 2.0f, false);
+    if (!m2) { ui_metal_destroy(m); return false; }
+    DamageConfig e0 = { 0 };
+    ok = ok && ui_metal_frame_damage_config(m2, 0u, &e0) == 1uLL;
+    ps_plan_full(&plan, e0.target_slot);
+    result = (DamageResult){ 0 };
+    (void)ui_metal_render_frame_plan(m2, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, UI_METAL_FRAME_OPAQUE, &plan, 1u, &result);
+    ps_pump(0.3);
+    ok = ok && result.status == 1u && !ui_metal_test_persist_layer_hidden(m2);
+    for (int i = 0; i < 2; i++) {
+        DamageConfig ec = { 0 };
+        uint64_t eok = ui_metal_frame_damage_config(m2, 0u, &ec);
+        ok = ok && eok == 1uLL;
+        ps_plan_full(&plan, ec.target_slot);
+        result = (DamageResult){ 0 };
+        (void)ui_metal_render_frame_plan(m2, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+            f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+            f.clips, f.cn, 0.0f, UI_METAL_FRAME_OPAQUE, &plan, 1u, &result);
+        ok = ok && result.status == 1u;
+    }
+    DamageConfig e4 = { 0 };
+    ok = ok && ui_metal_frame_damage_config(m2, 0u, &e4) == 0uLL &&
+        ui_metal_test_persist_surface_count(m2) == 3u;
+    uint64_t efb0 = ui_metal_test_persist_fallbacks(m2);
+    uint64_t eus = ui_metal_render_frame(m2, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, 0u);
+    if (!(eus > 0u && ui_metal_test_persist_fallbacks(m2) == efb0 + 1u && ui_metal_test_persist_surface_count(m2) == 3u &&
+        ui_metal_test_persist_need_clear(m2) && !ui_metal_test_persist_layer_hidden(m2)))
+        printf("persist_damage_diag live exfb eus=%llu fb=%llu/%llu cnt=%u nc=%d hid=%d\n", (unsigned long long)eus, (unsigned long long)ui_metal_test_persist_fallbacks(m2), (unsigned long long)efb0, ui_metal_test_persist_surface_count(m2), ui_metal_test_persist_need_clear(m2), ui_metal_test_persist_layer_hidden(m2));
+    ok = ok && eus > 0u && ui_metal_test_persist_fallbacks(m2) == efb0 + 1u &&
+        ui_metal_test_persist_surface_count(m2) == 3u &&
+        ui_metal_test_persist_need_clear(m2) && !ui_metal_test_persist_layer_hidden(m2);
+    ps_pump(0.5);
+    for (int i = 0; i < 3; i++) ok = ok && ui_metal_test_persist_slot_state(m2, (uint32_t)i) == 0u;
+    if (!(ui_metal_test_persist_layer_hidden(m2) && ui_metal_test_persist_surface_count(m2) == 3u && ui_metal_test_persist_need_clear(m2)))
+        printf("persist_damage_diag live exfb pump hid=%d cnt=%u nc=%d st=%u/%u/%u\n", ui_metal_test_persist_layer_hidden(m2), ui_metal_test_persist_surface_count(m2), ui_metal_test_persist_need_clear(m2), ui_metal_test_persist_slot_state(m2,0), ui_metal_test_persist_slot_state(m2,1), ui_metal_test_persist_slot_state(m2,2));
+    ok = ok && ui_metal_test_persist_layer_hidden(m2) &&
+        ui_metal_test_persist_surface_count(m2) == 3u && ui_metal_test_persist_need_clear(m2);
+    DamageConfig e5 = { 0 };
+    ok = ok && ui_metal_frame_damage_config(m2, 0u, &e5) == 1uLL &&
+        (e5.guards & UI_DAMAGE_GUARD_PREV_INVALID) != 0u;
+    ps_plan_full(&plan, e5.target_slot);
+    result = (DamageResult){ 0 };
+    uint64_t erus = ui_metal_render_frame_plan(m2, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0.0f, UI_METAL_FRAME_OPAQUE, &plan, 1u, &result);
+    ps_pump(0.4);
+    if (!(erus > 0u && result.status == 1u && !ui_metal_test_persist_layer_hidden(m2) && ui_metal_test_persist_layer_wired(m2) && !ui_metal_test_persist_need_clear(m2)))
+        printf("persist_damage_diag live exrec erus=%llu res=%u hid=%d wired=%d nc=%d\n", (unsigned long long)erus, result.status, ui_metal_test_persist_layer_hidden(m2), ui_metal_test_persist_layer_wired(m2), ui_metal_test_persist_need_clear(m2));
+    ok = ok && erus > 0u && result.status == 1u && !ui_metal_test_persist_layer_hidden(m2) &&
+        ui_metal_test_persist_layer_wired(m2) && !ui_metal_test_persist_need_clear(m2);
+    ui_metal_destroy(m2);
+    ui_metal_destroy(m);
+    return ok;
+}
+
+static bool verify_persist_shell(void) {
+    [NSApplication sharedApplication];
+    static const char title[] = "persist-shell";
+    uint64_t h = blood_ui_open(120, 80, (const uint8_t *)title, sizeof(title) - 1u, UI_WINDOW_START_HIDDEN);
+    if (!h) return false;
+    DamageConfig cfg = { 0 };
+    bool ok = blood_ui_frame_damage_config(h, 0u, &cfg, 1uLL) == 1uLL &&
+        cfg.target_slot < 3u && cfg.target_w_px > 0u && cfg.target_h_px > 0u;
+    ui_shell_test_seed_flags(h, 0u, true, false, false);
+    ok = ok && blood_ui_frame_damage_config(h, 0u, &cfg, 1uLL) == 0uLL;
+    PsFrame f;
+    ps_card_frame(&f, 20.0f, 20.0f, 0.8f, 0.3f, 0.2f);
+    DamagePlan plan;
+    ps_plan_full(&plan, 0u);
+    DamageResult result = { 0 };
+    (void)blood_ui_present_frame_damage(h, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0u, 0u, &plan, 1u, &result, 1u);
+    ok = ok && result.status == 0u;
+    ui_shell_test_seed_flags(h, 0u, false, false, false);
+    DamageConfig cfg2 = { 0 };
+    ok = ok && blood_ui_frame_damage_config(h, 0u, &cfg2, 1uLL) == 1uLL;
+    ps_plan_full(&plan, cfg2.target_slot);
+    result = (DamageResult){ 0 };
+    uint64_t us = blood_ui_present_frame_damage(h, f.quads, f.qn, f.tris, f.tn, f.icons, f.icn,
+        f.runs, f.rn, f.text, f.text_len, f.strokes, f.sn, f.images, f.imn,
+        f.clips, f.cn, 0u, 0u, &plan, 1u, &result, 1u);
+    ok = ok && result.status == 1u && us > 0u;
+    blood_mac_set_post_pass(h, ps_post_pass_noop, NULL);
+    ok = ok && blood_ui_frame_damage_config(h, 0u, &cfg, 1uLL) == 0uLL;
+    blood_mac_set_post_pass(h, NULL, NULL);
+    ok = ok && blood_ui_frame_damage_config(h, 0u, &cfg, 1uLL) == 1uLL;
+    ps_pump(0.2);
+    (void)blood_ui_close(h);
+    return ok;
+}
+
+static bool verify_persist_damage(void) {
+    bool headless = verify_persist_headless();
+    bool live = verify_persist_live();
+    bool shell = verify_persist_shell();
+    printf("persist_damage: headless=%s live=%s shell=%s\n",
+           headless ? "ok" : "FAILED", live ? "ok" : "FAILED", shell ? "ok" : "FAILED");
+    return headless && live && shell;
+}
+#endif
+#endif
 int main(int argc, char **argv) {
 #ifdef UI_METAL_TEST
+    if (argc == 2 && strcmp(argv[1], "--persist-damage") == 0) {
+        @autoreleasepool {
+            return verify_persist_damage() ? 0 : 1;
+        }
+    }
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
         @autoreleasepool {
             bool shaders = verify_shader_startup() && verify_shader_fixes();

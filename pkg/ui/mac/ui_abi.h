@@ -94,6 +94,11 @@ uint64_t ui_metal_gpu_fence(UiMetal *m, uint64_t token);
 #define UI_METAL_FRAME_SYNC            (1u << 0)
 #define UI_METAL_FRAME_OFFSCREEN       (1u << 1)
 #define UI_METAL_FRAME_NO_GLYPH_BUDGET (1u << 2)
+#if TARGET_OS_OSX
+// Standard opaque window with no glass/frost, sidebar vibrancy, panel/overlay chrome, or
+// active overlay layer. Set by shell_mac.m only on the main thread outside live resize.
+#define UI_METAL_FRAME_OPAQUE          (1u << 3)
+#endif
 // The full frame: clip slots 0..clip_count are the frame's clips, the ones StrokeInst.meta[0] and
 // TriInst.meta[0] name; shaped text and icon clips take the slots after them.
 uint64_t ui_metal_render_frame(
@@ -139,6 +144,38 @@ bool     ui_metal_save_png(UiMetal *m, const char *path);
 bool     ui_metal_screenshot(UiMetal *m, const char *path);
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap);
 void     ui_metal_destroy(UiMetal *m);
+
+#if TARGET_OS_OSX
+uint64_t ui_metal_frame_damage_config(UiMetal *m, uint32_t flags, DamageConfig *out);
+uint64_t ui_metal_render_frame_plan(
+    UiMetal *m, const QuadInst *quads, uint32_t quad_count, const TriInst *tris, uint32_t tri_count,
+    const IconRun *icons, uint32_t icon_count, const TextRun *runs, uint32_t run_count,
+    const uint8_t *text_bytes, uint64_t text_len, const StrokeInst *strokes, uint32_t stroke_count,
+    const ImageInst *images, uint32_t image_count, const ClipRect *clips, uint32_t clip_count,
+    float sidebar_w_pt, uint32_t flags, const DamagePlan *plan, uint64_t plan_len,
+    DamageResult *result
+);
+// Plan kind, flag and guard layout shared with the pure-Blood damage planner.
+#define UI_DAMAGE_RING_SLOTS 3u
+#define UI_DAMAGE_MAX_RECTS  8u
+#define UI_DAMAGE_PLAN_FALLBACK 0u
+#define UI_DAMAGE_PLAN_FULL     1u
+#define UI_DAMAGE_PLAN_PARTIAL  2u
+#define UI_DAMAGE_PLAN_SCROLL   3u
+#define UI_DAMAGE_PLAN_SKIP     4u
+#define UI_DAMAGE_FLAG_REPLAY    1u
+#define UI_DAMAGE_FLAG_NEED_COPY 2u
+#define UI_DAMAGE_FLAG_SCROLL    4u
+#define UI_DAMAGE_FLAG_SKIP      8u
+#define UI_DAMAGE_GUARD_HOST_FALLBACK 1u
+#define UI_DAMAGE_GUARD_FORCE_FULL     2u
+#define UI_DAMAGE_GUARD_CONTENT_BLUR   4u
+#define UI_DAMAGE_GUARD_PENDING_ICON   8u
+#define UI_DAMAGE_GUARD_ATLAS         16u
+#define UI_DAMAGE_GUARD_SHAPED_GLYPH  32u
+#define UI_DAMAGE_GUARD_FORCE_RENDER  64u
+#define UI_DAMAGE_GUARD_PREV_INVALID 128u
+#endif
 
 #ifdef __cplusplus
 }
