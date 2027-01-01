@@ -15,7 +15,7 @@ Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits o
 
 > **Pre-alpha:** no back-compat pre-1.0. Backends: [Crypto and TLS](#crypto-and-tls).
 
-The `v0.0.29` snapshot matches the syntax below.
+The `v0.0.30` snapshot matches the syntax below.
 
 ## Write this
 
@@ -178,7 +178,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.29
+  ver=0.0.30
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;
