@@ -111,10 +111,13 @@ blood-dev bench-run --compare /tmp/base.json /tmp/cand.json --fail-on-regression
   monotonic wall-clock interval, and untimed priming/profile runs do not inherit descriptors;
   because `open_profile_core()` attaches to the runner thread with `inherit=1`, `scope` is
   `"inherited_user"` and includes the runner's small spawn/wait user-space overhead. Attaches
-  `host.hw: { available, scope, events }` and per-row
+  `host.hw: { available, scope, events }` (where `events` lists the requested 3-event bank; any
+  individually unavailable counter stays `null`) and per-row
   `hw: { scope, instructions_median, cycles_median, branch_misses_median, ipc, mux_status, mux_min_pct, samples }`
   (`null` when unavailable or when a row has no timed samples; both keys are omitted unless `--hw`
-  is passed). `mux_status` is `"resident"` only when every sample had full residency, `"scaled"`
+  is passed). `ipc` is `instructions_median / cycles_median` rounded to 3 decimal places (`null`
+  when either median is `null` or `cycles_median == 0`), computed from the independent counter
+  medians. `mux_status` is `"resident"` only when every sample had full residency, `"scaled"`
   when any sample had `time_running < time_enabled` or `time_enabled == 0` (taking precedence over
   `"unavailable"`), and `"unavailable"` when any sample was `null` or lacked either residency
   field; `mux_min_pct` is `null` if any sample lacks a computable residency percentage. On
