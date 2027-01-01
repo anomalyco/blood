@@ -713,10 +713,24 @@ priv fn extend_slot(
     )
 }
 
+@derive(Copy)
+priv struct AliasCallUse {
+    priv site: u64
+    priv reg: u32
+    priv slot: u32
+}
+
+@derive(Copy)
+priv enum AliasCallState {
+    Unused
+    Pending
+    Safe
+    Reject
+}
+
 priv fn note_slot_alias(
-    m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes,
-    lf: LifetimeFacts, s: u64, r: u64, mut windows: Vec<SlotWindow>,
-    mut outside: Vec<Vec<u64>>, mut budget: buf<u64>,
+    c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts, s: u64, r: u64,
+    mut windows: Vec<SlotWindow>, mut outside: Vec<Vec<u64>>, mut calls: Vec<AliasCallUse>,
 ) {
     if !(windows[s] is .Local) { return }
     if lf.val_escaped.get(r) || lf.move_args.get(r) || reg_needs_zero(c, r.to_u32()) {
@@ -729,10 +743,15 @@ priv fn note_slot_alias(
         .One { site: k } => {
             let b = lf.blk.get(k)
             let own = c.f.blocks[b].insts[k - lf.start.get(b)].ownership
+            if ops[k] is .Call {
+                if own is .None {
+                    calls.push(AliasCallUse { site: k, reg: r.to_u32(), slot: s.to_u32() })
+                } else {
+                    windows[s] = .Skip
+                }
+                return
+            }
             let ok = match ops[k] {
-                .Call { callee, args, .. } => own is .None
-                    && home_charge_budget(mut budget, args.len() + 1)
-                    && call_reg_nocapture(m, mut memo, callee, args, r.to_u32())
                 .ExtractEnumField { src, .. } => own is .None && src.to_u64() == r
                 _ => local_sret_use_ok(homes, ops[k], own, r.to_u32())
             }
@@ -742,8 +761,69 @@ priv fn note_slot_alias(
     }
 }
 
+/// Validate each distinct consuming `Call` for queued borrowed-slot aliases in
+/// one `O(args.len())` pass and one `callee_abi` lookup, without draining the
+/// shared region-walk budget.
+priv fn resolve_alias_calls(
+    m: BirModule, mut memo: AbiMemo, ops: Vec<BirOp>, lf: LifetimeFacts,
+    calls: Vec<AliasCallUse>, mut windows: Vec<SlotWindow>, mut outside: Vec<Vec<u64>>,
+) {
+    if calls.len() == 0 { return }
+    let nr = lf.uses.len()
+    let state = Vec.filled(nr, AliasCallState.Unused)
+    let sites: Vec<u64> = Vec.with_capacity(calls.len())
+    for ac in calls {
+        if !(windows[ac.slot.to_u64()] is .Local) { continue }
+        state[ac.reg.to_u64()] = .Pending
+        sites.push(ac.site)
+    }
+    if sites.len() == 0 { return }
+    sites.sort()
+    let sc_reads: Vec<u32> = []
+    let prev_k = std.u64.MAX
+    for k in sites {
+        if k == prev_k { continue }
+        prev_k = k
+        let .Call { callee, args, .. } = ops[k] else { continue }
+        if args.len() == 0 { continue }
+        let .Some(row) = fn_row(memo.functions, callee) else { continue }
+        let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+        for i in 0..args.len() {
+            match args[i] {
+                .ByValue { reg, .. } => {
+                    let ru = reg.to_u64()
+                    if ru >= nr || state[ru] is .Unused | .Reject { continue }
+                    if !(lf.uses[ru] is .One { site } && site == k) { continue }
+                    state[ru] = if escape_at(abi, i) is .Cannot { .Safe } else { .Reject }
+                }
+                .ByPlace { place, .. } => {
+                    if place.projections.len() == 0 { continue }
+                    sc_reads.clear()
+                    BirIds.push_reads(place, mut sc_reads)
+                    for r in sc_reads {
+                        let ru = r.to_u64()
+                        if ru < nr && !(state[ru] is .Unused)
+                            && lf.uses[ru] is .One { site } && site == k
+                        {
+                            state[ru] = .Reject
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ac in calls {
+        let s = ac.slot.to_u64()
+        if state[ac.reg.to_u64()] is .Safe {
+            extend_slot(mut windows, mut outside, lf, s, ac.site)
+        } else {
+            windows[s] = .Skip
+        }
+    }
+}
+
 /// Reuse the predecessor graph after homing. Generations avoid clearing per-block
-/// state per slot; all walks and argument scans share one function-wide step cap.
+/// state per slot; chain and region walks share one function-wide step cap.
 priv struct SlotRegionScan {
     priv graph: LendReach
     priv last: buf<u64> = std.buf.new()
@@ -755,6 +835,8 @@ priv struct SlotRegionScan {
 /// Close the use set backwards up to the whole initializer. A forward topological
 /// walk seeded only there must exhaust it: no path enters past the start, and no
 /// live edge can loop back. A later iteration must execute a fresh initializer.
+/// Caps emitted `.End` marks per slot at [[SRET_MAX_ARMS]] and skips empty exit
+/// arms, matching [[push_sret_ends]].
 priv fn close_slot_region(
     f: BirFunction, lf: LifetimeFacts, first: u64, sites: Vec<u64>, target: LifetimeTarget,
     bytes: u64, mut scan: SlotRegionScan, mut marks: Vec<LifetimeMark>,
@@ -800,6 +882,7 @@ priv fn close_slot_region(
     if scan.graph.reach_gen.get(entry) != gen { return false }
     scan.graph.queue.clear()
     scan.graph.queue.push(entry)
+    let ends: u64 = 0
     i = 0
     while i < scan.graph.queue.len() {
         let b = scan.graph.queue[i]
@@ -821,7 +904,8 @@ priv fn close_slot_region(
         }
         if !live {
             let inst = scan.last.get(b)
-            if inst == std.u64.MAX { return false }
+            if inst == std.u64.MAX || ends >= SRET_MAX_ARMS { return false }
+            ends += 1
             marks.push(LifetimeMark { inst, edge: .End, target, bytes })
             continue
         }
@@ -833,7 +917,11 @@ priv fn close_slot_region(
             if t == 0 || scan.graph.pred_at.get(t + 1) - scan.graph.pred_at.get(t) != 1 {
                 return false
             }
-            if f.blocks[t].insts.len() == 0 {
+            let empty = f.blocks[t].insts.len() == 0
+            if empty && f.blocks[t].term is .Return | .Trap | .Interrupt { continue }
+            if ends >= SRET_MAX_ARMS { return false }
+            ends += 1
+            if empty {
                 block_ends.push(BlockLifetimeEnd { block: t, target, bytes })
             } else {
                 marks.push(LifetimeMark { inst: lf.start.get(t), edge: .End, target, bytes })
@@ -866,17 +954,18 @@ priv fn lifetime_marks(
     let sret_init = if own_full { SretInit.Allow } else { SretInit.Deny }
     let rwin = scratch_call_windows(m, mut memo, c, ops, homes, lf, own_full)
     let sret_blocked = std.buf.filled<bool>(nr, false)
+    let alias_calls: Vec<AliasCallUse> = []
     for r in 0..nr {
         match homes.regs[r] {
             .ScratchAlloca | .Dead | .DestSret | .DestField { .. } | .DestBuf { .. } => ()
-            .BorrowPlace { .. } => ()
-            .BorrowedPtr { .. } | .InlinePlace => {
+            .BorrowPlace => ()
+            .BorrowedPtr | .InlinePlace => {
                 match inline_chain_root(
                     ops, homes.regs, lf.defs, windows.len(), r.to_u32(), mut scan.budget,
                 ) {
                     .Slot { id } => if extended {
-                        note_slot_alias(m, mut memo, c, ops, homes, lf, id.to_u64(), r,
-                            mut windows, mut outside, mut scan.budget)
+                        note_slot_alias(c, ops, homes, lf, id.to_u64(), r,
+                            mut windows, mut outside, mut alias_calls)
                     } else { windows[id.to_u64()] = .Skip }
                     .Reg { id } => {
                         let ru = id.to_u64()
@@ -919,6 +1008,7 @@ priv fn lifetime_marks(
             }
         }
     }
+    resolve_alias_calls(m, mut memo, ops, lf, alias_calls, mut windows, mut outside)
     for r in 0..nr {
         // H4 stores the address itself. Fold a single local binding only after
         // accounting for all H1/H5 users of its indirect slot.
