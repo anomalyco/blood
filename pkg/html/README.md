@@ -450,6 +450,7 @@ if tree.find_first(0, "textarea") is .Some(textarea_id) {
 - `title` and `textarea` are RCDATA elements: their element node keeps content in
   `Node.text`, decoded for character references but not parsed as child markup.
   `Tree.title()` returns the first title element's text in pre-order (including an empty title).
+- One newline right after `<pre>`, `<listing>`, or `<textarea>` is dropped, as in HTML5.
 - `template` and `noscript` are preserved as ordinary elements whose contents are parsed into
   child nodes. This keeps their text and markup queryable; it does not implement an HTML5
   template-contents fragment or the scripting-dependent raw-text mode for `noscript`.
