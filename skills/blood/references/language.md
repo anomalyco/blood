@@ -229,11 +229,11 @@ fn checked(n: u64) -> u64 fails { TooBig } {
 }
 ```
 
-A `catch` must cover every failure the body can raise, or end with `_ => ?`/`_ => v`. `|` joins
-alternative patterns within one error type or across distinct error types (with matching bindings).
-A last arm `e => ...` catches what the earlier arms leave. If that's one error type, `"$e"` prints it
-(with `Show`). If it's several, `e` can only be raised again (`fail e`), so give each type its own
-arm: `std.sys.IoError { path, kind } => ...`.
+A `catch` must cover every raised failure, or end with `_ => ?`/`_ => v`. `|` joins patterns within
+one error type or across distinct types (matching bindings). A last `e => ...` catches the rest; for
+one type, `"$e"` prints it (`Show`); for several, only `fail e` works, so match each type:
+`e: E => ...` (whole struct/enum; `fail e` keeps trace), `_: E => ...` (discard), or
+`std.sys.IoError { path, kind } => ...` / `E.Variant => ...`. Bare enum `E =>` is rejected.
 Prefer naming expected error types and re-propagating the rest with `_ => ?`: `SilentCatch` and
 `EmptyCatchSwallow` warn on catch-alls that drop the failure (and on arms returning `()` or `""`).
 A `main` ends in a `try` that prints a real message; an uncaught failure only prints `blood failure:`.
