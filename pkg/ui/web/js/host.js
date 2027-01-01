@@ -961,7 +961,7 @@ export async function start(opts = {}) {
   const bytes = wasmRes.value
   const [kind, draw] = renRes.value
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
-  let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
+  let scale = 1, serial = 0, sendSeq = 0, raf = 0, paintRaf = 0, timer = 0, pointer = null, pointerCaptured = false
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
   let lastInputWasPointer = false, bloodPointerMode = false
   let blurredSinceInput = false, syncKeyModeOnFocus = false
@@ -1005,15 +1005,41 @@ export async function start(opts = {}) {
   }
   runtimeReady = true
 
-  function clearSchedule() {
+  function clearPaint() {
+    if (paintRaf) { cancelAnimationFrame(paintRaf); paintRaf = 0 }
+  }
+
+  function clearWakeup() {
     if (raf) { cancelAnimationFrame(raf); raf = 0 }
     if (timer) { clearTimeout(timer); timer = 0 }
   }
 
+  function clearSchedule() {
+    clearWakeup()
+    clearPaint()
+  }
+
+  function paintDirty(frame) {
+    // render.js suppresses the focus-ring quad from frame.pointerFocus, so repaint on modality flips.
+    return needsPaint || !!frame.pointerFocus !== lastPaintedPointerFocus
+  }
+
   function paint(frame) {
+    clearPaint()
     lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels })
     lastPaintedPointerFocus = !!frame.pointerFocus
     needsPaint = false
+  }
+
+  function flushPaint() {
+    paintRaf = 0
+    if (tornDown || ui.dead || !lastFrame || !(width > 0 && height > 0)) return
+    if (!paintDirty(lastFrame)) return
+    try {
+      paint(lastFrame)
+    } catch (err) {
+      failRuntime(err)
+    }
   }
 
   function releasePointer() {
@@ -1062,7 +1088,7 @@ export async function start(opts = {}) {
     fail(err)
   }
 
-  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now(), deferCommit = false) {
+  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now(), deferCommit = false, paintNow = false) {
     const syncFocusKeyMode = syncKeyModeOnFocus
     syncKeyModeOnFocus = false
     if (tornDown || ui.dead) return null
@@ -1104,8 +1130,12 @@ export async function start(opts = {}) {
         lastInterleaved = prevInterleaved
         return frame
       }
-      // render.js suppresses the focus-ring quad from frame.pointerFocus, so repaint on modality flips.
-      if (needsPaint || !!frame.pointerFocus !== lastPaintedPointerFocus) paint(frame)
+      // Paint synchronously on first mount (fatal startup error path), resize (canvas bitmap was
+      // just cleared; ResizeObserver runs after rAF), inside the rAF tick, or without rAF. Other
+      // events keep DOM/focus sync synchronous and coalesce canvas paints to one rAF.
+      const syncPaint = paintNow || serial === 0 || type === ev.resize
+        || typeof requestAnimationFrame !== 'function'
+      if (syncPaint && paintDirty(frame)) paint(frame)
       else lastInterleaved = prevInterleaved
       sync(frame, type === ev.down)
     } catch (err) {
@@ -1117,12 +1147,21 @@ export async function start(opts = {}) {
     const state = frame.wakeup.kind === 'now' ? 'moving' : frame.wakeup.kind === 'at' ? 'waiting' : 'at rest'
     setText('counter', `${++serial} · ${state}`)
     setText('stats', `${frame.count} shapes · ${frame.runs.length} labels · ${frame.controls.length} HTML controls`)
-    clearSchedule()
+    clearWakeup()
     if (frame.wakeup.kind === 'now') {
-      raf = requestAnimationFrame(() => { raf = 0; send() })
-    } else if (frame.wakeup.kind === 'at') {
-      const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
-      timer = setTimeout(() => { timer = 0; send() }, waitMs)
+      // The next animation-frame step paints the latest frame, flushing any pending dirty state.
+      clearPaint()
+      raf = requestAnimationFrame(() => { raf = 0; send(0, 0, 0, 0, performance.now(), false, true) })
+    } else {
+      if (frame.wakeup.kind === 'at') {
+        const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
+        timer = setTimeout(() => { timer = 0; send() }, waitMs)
+      }
+      if (paintDirty(frame) && width > 0 && height > 0) {
+        if (!paintRaf) paintRaf = requestAnimationFrame(flushPaint)
+      } else {
+        clearPaint()
+      }
     }
     return frame
   }
