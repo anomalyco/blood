@@ -1,23 +1,27 @@
 # blood-test
 
 End-to-end `blood test` latency, peak RSS, per-phase breakdown, and optional head-to-head rival
-benchmark suite. Strict POSIX `sh` + `awk` + `jq` (zero Python; prefers a single-process `perl` `Time::HiRes` `CLOCK_MONOTONIC` wrapper (also enforcing `--timeout` when `timeout`/`gtimeout` is absent), falling back to `date +%s%N`, failing fast if neither sub-second clock is present).
+benchmark suite, implemented in pure Blood as `blood-dev bench-blood-test`
+(`apps/bdev/bench/blood_test/`). Uses `std.sys.Clock.now()` monotonic nanosecond timing
+(`host.clock: "monotonic_ns"`) and bounded, signal-aware process-group execution for `--timeout`
+(no `SIGALRM`, `perl`, `awk`, `jq`, or Python).
 
 ## Isolation & Methodology
 
-- **Clean staging:** Copies only committed `HEAD` files via `git archive HEAD` (uncommitted local edits are ignored; the staged commit SHA is recorded in `policy.corpus_commit`) into an isolated
-  scratch directory under normalized `TMPDIR` (falling back to `tar` excluding `.blood`/`.git`/`target`
+- **Clean staging:** Copies only committed `HEAD` files via `git archive` (uncommitted local edits are ignored; the staged commit SHA is recorded in `policy.corpus_commit`) into an isolated
+  scratch directory under normalized `TMPDIR` (falling back to a filtered worktree copy excluding `.blood`/`.git`/`target`/`*.base`
   when outside a git repo). Probe `.base` templates live outside the scanned workspace tree.
-- **Uninstrumented timing:** Timed `blood test` invocations run **without** `--self-profile` so
+- **Uninstrumented timing:** Timed `blood test` invocations run **without** `--self-profile-json` so
   profiler overhead never skews wall clock. Peak RSS (`peak_rss_mib`) and per-phase durations
-  (`phases_ms`) come from a separate untimed run. `phases_ms` always includes the six base keys
-  `{check,emit,link,test_run,select,dispatch}` (`null` when absent), merged with every stage row
-  scraped from the `--self-profile` `stage` table plus `unattributed` when reported (falling back
-  to standalone legacy lines for those six keys when no stage table is emitted).
-- **Environment scrubbing:** Done before the timer starts. By default, all `BLOOD_*` and `B2_*`
+  (`phases_ms`) come from a separate untimed `--self-profile-json` probe (failing closed if missing
+  or malformed). `phases_ms` always includes the six base keys
+  `{check,emit,link,test_run,select,dispatch}` (`null` when absent), merged with every stage emitted
+  in the schema-1 `--self-profile-json` object plus `unattributed` when `unattributed_ns` is reported.
+- **Environment scrubbing:** Done before the timer starts. By default, all `BLOOD_*`
   variables except `BLOOD_STD_STORE` are scrubbed (`--keep-env` preserves them for explicit matrix
-  runs), `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` are unset, and a UTF-8 `LC_CTYPE` is preserved so
-  UTF-8 tests (such as `apps/bwc -m`) run accurately (`LC_ALL=C` is scoped strictly to `awk`/`sort`).
+  runs, while keeping `BLOOD_DEV_STATS` unset outside untimed test probes), `LD_PRELOAD` /
+  `DYLD_INSERT_LIBRARIES` are unset, and a UTF-8 `LC_CTYPE` is preserved so UTF-8 tests (such as
+  `apps/bwc -m`) run accurately.
 - **Strict parity:** Every prime and sample parses the tool's actual summary line (not just exit
   code), rejecting missing summaries, wrong counts, or violated cache/execution contracts.
   Execution errors (`status: "error"`) are tracked separately from parity failures
@@ -63,10 +67,10 @@ Blood runs both raw (`warm`/`edit`, primed with one ordinary `blood test`) and `
 
 ```sh
 # Quick inner-loop check (toml + bwc)
-sh bench/blood-test/run.sh --blood ./blood --profile quick --runs 1
+blood-dev bench-blood-test --blood ./blood --profile quick --runs 1
 
-# Head-to-head rivals (cargo, go, zig, bun; uninstalled rivals auto-skip)
-sh bench/blood-test/run.sh --blood ./blood --rivals --runs 3 --out /tmp/rivals.json
+# Head-to-head rivals (cargo, go, zig, bun; uninstalled or broken rivals auto-skip)
+blood-dev bench-blood-test --blood ./blood --rivals --runs 3 --out /tmp/rivals.json
 
 # Generate baseline and candidate reports, then compare via blood-dev bench-run
 blood-dev bench-run --suite blood-test --blood ./blood-base --runs 3 --out /tmp/base.json
@@ -86,17 +90,19 @@ blood-dev bench-run --compare /tmp/base.json /tmp/cand.json --fail-on-regression
   `cold-load` rows report `"warm"` only when `--warm-home` is active, `warm-*` / `edit-*` /
   `self-edit-build` / Blood
   warm and edit rival rows report `"warm"`, and `rival-50-cold-blood` always uses `"fresh"`.
-- **`--dev-stats`**: sets `BLOOD_DEV_STATS` on untimed `--self-profile` test probes only (never on
-  timed runs, `--warm-home` priming, or `self-edit-build` build probes, because `BLOOD_DEV_STATS`
-  bypasses the build-product cache). When an untimed probe passes parity and writes a non-empty
+- **`--dev-stats`**: sets `BLOOD_DEV_STATS` on untimed `--self-profile-json` test probes only, including
+  untimed `--self-profile-json` probes on Blood rival rows (never on timed Blood runs, `--warm-home`
+  priming, `self-edit-build`, or external non-Blood rival runs, because `BLOOD_DEV_STATS` bypasses the
+  build-product cache). When an untimed probe passes parity and writes a non-empty
   `.declines` sidecar or `BLOOD_DEV_STATS` file, the row includes
   `dev_declines: { count, lines, complete, source }` (total lines and deduplicated lines; omitted
   otherwise), preferring a non-blank `.declines` sidecar (`source: "declines_sidecar"`,
   `complete: true`) and otherwise filtering `decline=` lines from the single-line
   `BLOOD_DEV_STATS` file (`source: "last_stats_line"`, `complete: false`).
-- **`--fsync-probe`**: runs a 50-sample 4 KiB write/flush/fsync probe (via `perl` `Time::HiRes`
-  `CLOCK_MONOTONIC`) and attaches `host.fsync_probe: { samples: 50, median_ms, p95_ms }` (`null` if
-  unavailable or failed; omitted unless `--fsync-probe` is passed).
+- **`--fsync-probe`**: runs a 50-sample 4 KiB write and `std.sys.Fs.sync(..., .Stable)` probe
+  (`fsync` on Linux, `fcntl(F_FULLFSYNC)` on macOS) and attaches
+  `host.fsync_probe: { samples: 50, median_ms, p95_ms }` (`null` if unavailable or failed; omitted
+  unless `--fsync-probe` is passed).
 
 Set `BENCH_BLOOD_TEST_PROFILE` (`quick`/`default`/`full`), `BENCH_BLOOD_TEST_CASES`,
 `BENCH_BLOOD_TEST_RIVALS` (`0`/`1`), or `BENCH_BLOOD_TEST_WARM_HOME` (`0`/`1`) when invoking

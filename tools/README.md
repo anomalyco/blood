@@ -15,6 +15,7 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 | [`install/`](install/) | POSIX and Windows installer, uninstaller, and Windows packaging scripts |
 | [`mcp-conformance/`](mcp-conformance/) | MCP server and client harness for `@modelcontextprotocol/conformance` |
 | [`mutants/`](mutants/) | Standalone curated semantic mutation-testing catalog and runner (`mutants.main`) |
+| [`own-shadow/`](own-shadow/) | Standalone differential checker for `blood --json check` verdicts and answers (`own_shadow.main`) |
 | [`prof/`](prof/) | Lightweight Linux `LD_PRELOAD` profiling helpers |
 | [`tls-bogo/`](tls-bogo/) | BoringSSL BoGo TLS 1.3 protocol conformance shim for `pkg/tls` |
 | [`tls-limbo/`](tls-limbo/) | Pure-Blood verifier for pinned C2SP `x509-limbo` vectors |
@@ -33,8 +34,8 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 
 - `k2-stage2.sh`, `stage-bootstrap-ws.sh` — stage-2 self-hosting verification and bootstrap staging
 - `build-linux-compiler-release.sh`, `build-linux-tarballs.sh`, `build-macos-tarball.sh`, `prepare-almalinux8-sysroot.sh`, `linux-glibc228-compat.c` — compiler and tool release builds
-- `release-tarball-lib.sh`, `release-readme.sh` (`release-readme-test.sh`) - tarball packaging and generated READMEs (archive verification lives in `blood-dev release-check`)
+- `release-tarball-lib.sh`, `release-readme.sh` - tarball packaging and generated READMEs (tests live in `apps/bdev/release_readme_tests.blood`; archive verification lives in `blood-dev release-check`)
 - `win-release-readme.md`, `win-release-smoke.sh`, `win-release-targets.tsv` — Windows release packaging and smoke tests
-- `stage-compiler-share.sh` (`stage-compiler-share-test.sh`) — stage the `share/` directory and migration metadata for a compiler release
-- `check-packaged-std.sh`, `smoke-linux-compiler-release.sh`, `smoke-real-pkg.sh` (`smoke-real-pkg-test.sh`) — release and package smoke checks
-- `dev-x64-oracle.sh`, `query-arm64-test.sh` - development backend and incremental query oracles
+- `stage-compiler-share-test.sh` — offline checks for release metadata parity, `build-linux-compiler-release.sh` PGO controls, and workflow snippets (`share/` staging lives in `blood-dev stage-compiler-share`)
+- `check-packaged-std.sh`, `smoke-linux-compiler-release.sh` - release smoke checks (the real-package gate lives in `blood-dev ci smoke-real-pkg`)
+- `dev-x64-oracle.sh` - development backend oracle (the arm64 query gate lives in `blood-dev ci query-arm64-test`)

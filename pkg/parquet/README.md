@@ -36,8 +36,9 @@ Other reader entry points over `[u8]`:
 
 For unsigned integer columns, sums and comparisons use the full unsigned value.
 Integer predicate literals are signed 64-bit values. For non-null unsigned values,
-`has_uint` marks exact `min_uint` and `max_uint` bounds. The signed fields
-`min_int` and `max_int` are also available (`has_int`) when both bounds fit in `i64`.
+`uint_bounds` holds the exact inclusive `(min, max)` pair as `Option<(u64, u64)>`.
+`int_bounds` is also populated as `.Some((min, max))` when both bounds fit in `i64`.
+`FilterSumResult.sums` stores `Vec<Option<I128>>`, with `.None` when no non-null row matched.
 
 ## Writing
 

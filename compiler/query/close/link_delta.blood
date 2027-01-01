@@ -12,6 +12,9 @@ priv const LINK_DELTA_MAX_CHANGED: u64 = 64u64
 priv const LINK_DELTA_MAX_PENDING: u64 = 256u64
 /// Maximum speculative wait rounds per `.Link` claim before falling back to `pre_admit_link`.
 priv const LINK_DELTA_MAX_WAITS: u8 = 2u8
+/// Upper bound on `affected + target_affected + computed` for pre-resolving dirty task words
+/// before scanning a prior `.Link` memo's reads (skips `task_product` on clean reads).
+priv const LINK_DELTA_DIRTY_TASKS_MAX: u64 = 1024u64
 
 /// Outcome of attempting an incremental `.Link` settlement in `frontier_tasks`.
 priv enum LinkDeltaOutcome {
@@ -47,12 +50,68 @@ priv struct LinkByteEdit {
     priv bytes: Vec<u8>
 }
 
+/// Whether `patch_link_inputs` retains the already-decoded patched `LinkInputs` alongside the
+/// spliced wire bytes.
+@derive(Copy, Eq)
+priv enum LinkDecodeMode {
+    BytesOnly
+    RetainDecoded
+}
+
+priv struct PatchedLinkInputs {
+    priv bytes: Vec<u8>
+    priv decoded: Option<LinkInputs>
+}
+
+/// One-shot decoded `LinkInputs` retained on `Wave` across `try_link_delta_in` -> `read_dev_link`.
+priv struct PatchedLinkHandoff {
+    priv product: blood_core.Product
+    priv digest: blood_core.ContentDigest
+    priv byte_len: u64
+    priv inputs: LinkInputs
+}
+
+priv fn clear_patched_link_for(mut wave: Wave, product: blood_core.Product) {
+    let matches = match wave.patched_link {
+        .Some(h) => h.product == product
+        .None => false
+    }
+    if matches { wave.patched_link = .None }
+}
+
+/// Moves out `wave.patched_link` when it belongs to `product`, returning its `LinkInputs` only if
+/// `byte_len` and `wave.memo.digests` still match the settled `.LinkInputs` facet.
+priv fn take_patched_link(
+    mut wave: Wave, product: blood_core.Product, byte_len: u64,
+) -> Option<LinkInputs> {
+    let matches = match wave.patched_link {
+        .Some(h) => h.product == product
+        .None => false
+    }
+    if !matches { return .None }
+    let .Some(h) = std.mem.replace(mut wave.patched_link, .None) else { return .None }
+    let key = output_key(product, .LinkInputs)
+    if h.byte_len != byte_len || wave.memo.digests.get_cloned(key) != .Some(h.digest) {
+        return .None
+    }
+    .Some(move h.inputs)
+}
+
+/// Exact `bind.Reader` budget consumed by unpacking one freshly packed replacement element.
+priv fn packed_item_budget<T: bind.Pack>(bytes: [u8]) -> Option<u64> {
+    let .Ok(r) = try query_reader_within(bytes, QUERY_UNPACK_LIMIT) else { return .None }
+    let before = bind.remaining_budget(r)
+    let .Ok(_) = try unpack_link_inputs_item<T>(bytes, mut r) else { return .None }
+    if (try bind.finished(bytes, r)).is_err() { return .None }
+    .Some(before - bind.remaining_budget(r))
+}
+
 /// Cheap eligibility gate before inspecting the prior `.Link` memo.
 priv fn can_try_link_delta(cache: Cache, wave: Wave, p: blood_core.Product) -> bool {
     p.phase is .Link && p.subject is .Member(_) && p.specialization is .None &&
         wave.selection && wave.selection_from_parent &&
         !cache.read_only && !(wave.publication is .ReadOnly) && !cache.certifying &&
-        cache.seed is .None && !wave.dag_live && wave.dag_store == 0 &&
+        cache.seed is .None && !wave.dag.live && wave.dag.loan is .None &&
         !wave.computed.contains(p) &&
         can_pre_admit_link(cache, wave) &&
         !close_cache_env_bypass()
@@ -88,6 +147,51 @@ priv fn unit_summary_delta_compatible(old: UnitSummary, new: UnitSummary) -> boo
     o_id == n_id &&
         (o_flags.bits & UNIT_FLAG_CCALL) == (n_flags.bits & UNIT_FLAG_CCALL) &&
         o_callees == n_callees && o_consts == n_consts
+}
+
+/// Builds the replacement graph `UnitSummary` for a patched `CloseNode`.
+///
+/// In `stage_link_with_budget`, the only mutation to a unit's `UnitSummary` after insertion is
+/// `summary_add_concrete` (`close_apply_rt_summaries` for `rt_extra` and the `primary_member` call
+/// for `user_extra`), which appends distinct, non-self `.Concrete` edges to a `.Member` node's
+/// `callees` without reading any other `UnitSummary` field. Because `build_link_row_patch` holds
+/// every `close_c_symbol_step` input and `callees` fixed, a stored summary equal to `old` plus such
+/// a suffix carries that exact suffix onto `new` in order (including two-call `rt_extra` plus
+/// `user_extra` suffixes). A later `data` overwrite uses `blood.BAKED_CONST_DOMAIN` rather than
+/// `"b2.unit.v5"` for `unit_digest`, so the `stored != old` check rejects it along with any other
+/// field or prefix drift.
+priv fn patched_graph_summary(
+    node: CloseNode, move stored: UnitSummary, old: UnitSummary, new: UnitSummary,
+) -> Option<UnitSummary> {
+    let prefix_len = old.callees.len()
+    let stored_len = stored.callees.len()
+    if stored_len < prefix_len { return .None }
+    if stored_len == prefix_len {
+        return if stored == old { .Some(new.clone()) } else { .None }
+    }
+    let .Member { def: self_def } = node else { return .None }
+    if new.callees != old.callees { return .None }
+    let extra_len = stored_len - prefix_len
+    let extra = Vec.with_capacity<blood.ingest.Lineage>(extra_len)
+    while stored.callees.len() > prefix_len {
+        let edge = stored.callees.pop() ?? return .None
+        let .Concrete { def } = edge else { return .None }
+        if def == self_def { return .None }
+        extra.push(def)
+    }
+    if stored != old { return .None }
+    extra.reverse()
+    let have = Set.with_capacity<blood.ingest.Lineage>(stored_len)
+    for e in stored.callees {
+        if e is .Concrete { def } { let _ = have.insert(def) }
+    }
+    for def in extra {
+        if !have.insert(def) { return .None }
+    }
+    let rep = new.clone()
+    rep.callees.reserve(extra_len)
+    for def in extra { rep.callees.push(.Concrete { def }) }
+    .Some(move rep)
 }
 
 priv fn unit_data_eq(
@@ -143,22 +247,39 @@ priv struct LinkPatchSink {
     priv unit_hits: Vec<u64>
     priv graph_hits: Vec<u64>
     priv edits: Vec<LinkByteEdit>
+    priv mode: LinkDecodeMode
+    priv decoded: CollectLinkInputs = CollectLinkInputs {}
+    priv rep_budget: u64 = 0u64
 }
 
 impl LinkInputsSink for LinkPatchSink {
     fn on_request(mut _s: Self, request: LinkRequest) -> bool {
         request.roots is .Main { .. }
     }
-    fn begin_units(mut _s: Self, _count: u64, _reserve: u64) -> bool { true }
+    fn begin_units(mut s: Self, count: u64, reserve: u64) -> bool {
+        if s.mode is .RetainDecoded { LinkInputsSink.begin_units(mut s.decoded, count, reserve) }
+        else { true }
+    }
     fn on_unit(mut s: Self, start: u64, end: u64, move row: DevRow) -> bool {
-        let .Some(pi) = s.by_key.get_cloned(row.key) else { return true }
+        let .Some(pi) = s.by_key.get_cloned(row.key) else {
+            return if s.mode is .RetainDecoded {
+                LinkInputsSink.on_unit(mut s.decoded, start, end, move row)
+            } else { true }
+        }
         if s.unit_hits[pi] != 0 { return false }
         if !dev_row_eq_ignoring_step_impure(row, s.patches[pi].old_row) { return false }
         let rep = s.patches[pi].new_row.clone()
         rep.step_impure = row.step_impure
-        s.edits.push(LinkByteEdit { start, end, bytes: blood_core.packed(rep) })
+        let bytes = blood_core.packed(rep)
+        if s.mode is .RetainDecoded {
+            let cost = packed_item_budget<DevRow>(bytes.view_of()) ?? std.u64.MAX
+            s.rep_budget = std.u64.saturating_add(s.rep_budget, cost)
+        }
+        s.edits.push(LinkByteEdit { start, end, bytes: move bytes })
         s.unit_hits[pi] = 1u64
-        true
+        if s.mode is .RetainDecoded {
+            LinkInputsSink.on_unit(mut s.decoded, start, end, move rep)
+        } else { true }
     }
     fn end_units(mut s: Self) -> bool {
         for h in s.unit_hits {
@@ -166,27 +287,45 @@ impl LinkInputsSink for LinkPatchSink {
         }
         true
     }
-    fn begin_graph(mut _s: Self, count: u64, _reserve: u64) -> bool { count != 0u64 }
+    fn begin_graph(mut s: Self, count: u64, reserve: u64) -> bool {
+        if count == 0u64 { return false }
+        if s.mode is .RetainDecoded { LinkInputsSink.begin_graph(mut s.decoded, count, reserve) }
+        else { true }
+    }
     fn on_graph(mut s: Self, start: u64, end: u64, move entry: ClosedNodeEntry) -> bool {
-        let .Some(pi) = s.by_node.get_cloned(entry.node) else { return true }
+        let .Some(pi) = s.by_node.get_cloned(entry.node) else {
+            return if s.mode is .RetainDecoded {
+                LinkInputsSink.on_graph(mut s.decoded, start, end, move entry)
+            } else { true }
+        }
         if s.graph_hits[pi] != 0 { return false }
-        // Reject when `close_apply_rt_summaries`, `user_extra`, or a later `data` item
-        // altered the stored summary relative to the prior `.DevRow`'s summary.
-        if entry.summary != s.patches[pi].old_summary { return false }
-        let rep = ClosedNodeEntry { node: entry.node, summary: s.patches[pi].new_summary.clone() }
-        s.edits.push(LinkByteEdit { start, end, bytes: blood_core.packed(rep) })
+        let ClosedNodeEntry { node, summary: stored } = move entry
+        let .Some(rep_summary) = patched_graph_summary(
+            node, move stored, s.patches[pi].old_summary, s.patches[pi].new_summary,
+        ) else { return false }
+        let rep = ClosedNodeEntry { node, summary: move rep_summary }
+        let bytes = blood_core.packed(rep)
+        if s.mode is .RetainDecoded {
+            let cost = packed_item_budget<ClosedNodeEntry>(bytes.view_of()) ?? std.u64.MAX
+            s.rep_budget = std.u64.saturating_add(s.rep_budget, cost)
+        }
+        s.edits.push(LinkByteEdit { start, end, bytes: move bytes })
         s.graph_hits[pi] = 1u64
-        true
+        if s.mode is .RetainDecoded {
+            LinkInputsSink.on_graph(mut s.decoded, start, end, move rep)
+        } else { true }
     }
 }
 
 /// Walks a packed `LinkInputs` frame through `select.blood`'s shared `walk_link_inputs_with` and
 /// splices only the changed `DevRow` and `ClosedNodeEntry` spans, returning byte-identical bytes
-/// to repacking the full `LinkInputs`. Returns `.None` on non-`.Main` roots, non-empty test/cohort
-/// fields, duplicate/missing unit rows, or any graph summary modified by `rt_extra`/`user_extra`.
-priv fn patch_link_inputs_bytes_inner(
-    prior_bytes: [u8], move patches: Vec<LinkRowPatch>,
-) -> Option<Vec<u8>> fails { std.Malformed } {
+/// to repacking the full `LinkInputs` (plus the already-decoded patched `LinkInputs` under
+/// `.RetainDecoded` when the patched frame's `bind.Reader` budget is conservatively satisfied).
+/// Returns `.None` on non-`.Main` roots, non-empty test/cohort fields, duplicate/missing unit
+/// rows, or any graph summary whose drift is not a `summary_add_concrete` `.Concrete` suffix.
+priv fn patch_link_inputs_inner(
+    prior_bytes: [u8], move patches: Vec<LinkRowPatch>, mode: LinkDecodeMode,
+) -> Option<PatchedLinkInputs> fails { std.Malformed } {
     let n = patches.len()
     if n == 0 { return .None }
     let by_key = Map.with_capacity<DevKey, u64>(n)
@@ -199,16 +338,18 @@ priv fn patch_link_inputs_bytes_inner(
     let sink = LinkPatchSink {
         patches: move patches, by_key, by_node,
         unit_hits: Vec.filled(n, 0u64), graph_hits: Vec.filled(n, 0u64),
-        edits: Vec.with_capacity(n * 2u64),
+        edits: Vec.with_capacity(n * 2u64), mode,
     }
     let r = query_reader_within(prior_bytes, QUERY_UNPACK_LIMIT)?
+    let budget_start = bind.remaining_budget(r)
     let .Some(frame) = walk_link_inputs_with(prior_bytes, mut r, mut sink)? else { return .None }
     bind.finished(prior_bytes, r)?
+    let prior_used = budget_start - bind.remaining_budget(r)
     // Exhaustive destructuring forces a review whenever `LinkInputs` gains a field.
     let LinkInputs {
-        request: _, units: _, graph: _, cones, cases, runtime,
-        native_roots: _, native_units, prop_runtime, prop_runtime_units,
-    } = frame
+        request, units: _, graph: _, cones, cases, runtime,
+        native_roots, native_units, prop_runtime, prop_runtime_units,
+    } = move frame
     if cones.len() != 0 || cases.len() != 0 || runtime.len() != 0 ||
         native_units.len() != 0 || prop_runtime.len() != 0 || prop_runtime_units.len() != 0
     {
@@ -233,11 +374,31 @@ priv fn patch_link_inputs_bytes_inner(
         cursor = ed.end
     }
     if cursor < prior_bytes.len() { out.push_bytes(prior_bytes[cursor..prior_bytes.len()]) }
-    .Some(move out)
+    let decoded: Option<LinkInputs> = if mode is .RetainDecoded {
+        let patched_budget = bind.remaining_budget(query_reader_within(out.view_of(), QUERY_UNPACK_LIMIT)?)
+        // `prior_used` already includes the replaced items' cost, so adding `sink.rep_budget`
+        // strictly upper-bounds unpacking `out` (neither `DevRow` nor `ClosedNodeEntry` adds
+        // zero-byte elements or unbounded nesting).
+        if sink.rep_budget < std.u64.MAX &&
+            std.u64.saturating_add(prior_used, sink.rep_budget) <= patched_budget
+        {
+            .Some(LinkInputs {
+                request: move request,
+                units: move sink.decoded.units,
+                graph: move sink.decoded.graph,
+                cones: [], cases: [], runtime: [],
+                native_roots: move native_roots,
+                native_units: [], prop_runtime: [], prop_runtime_units: [],
+            })
+        } else { .None }
+    } else { .None }
+    .Some(PatchedLinkInputs { bytes: move out, decoded: move decoded })
 }
 
-priv fn patch_link_inputs_bytes(prior_bytes: [u8], move patches: Vec<LinkRowPatch>) -> Option<Vec<u8>> {
-    match (try patch_link_inputs_bytes_inner(prior_bytes, move patches)) {
+priv fn patch_link_inputs(
+    prior_bytes: [u8], move patches: Vec<LinkRowPatch>, mode: LinkDecodeMode,
+) -> Option<PatchedLinkInputs> {
+    match (try patch_link_inputs_inner(prior_bytes, move patches, mode)) {
         .Ok(res) => res
         .Err(_) => .None
     }
@@ -253,6 +414,53 @@ priv fn find_ready_dev_row(outputs: [blood_core.Output]) -> Option<Vec<u8>> {
         }
     }
     .None
+}
+
+priv fn add_link_delta_dirty_task(
+    mut cache: Cache, prod: blood_core.Product, mut out: Set<u32>,
+) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    // `pg_subject_of` maps both `InternSubject.Group` and `.Inst` to `Subject.Group`, so keep
+    // the full `task_product` check whenever any dirty product has a `.Group` subject.
+    if prod.subject is .Group(_) { return false }
+    if find_task_word(mut cache, prod)? is .Some(w) && w <= std.u32.MAX.to_u64() {
+        let _ = out.insert(w.to_u32())
+    }
+    true
+}
+
+/// Pre-resolves the packed `u32` task words of every product in `wave.affected`,
+/// `wave.target_affected`, or `wave.computed` when `wave.removed` is empty and the set is small.
+/// Any prior `.Output` read whose `task` is absent from the returned set is guaranteed
+/// `selection_clean` and absent from `wave.computed`, avoiding `Product` construction and map
+/// lookups on unchanged reads while still validating each distinct provider ordinal via
+/// `pg_subject_of` before returning `.Wait` or `.Settled`.
+priv fn collect_link_delta_dirty_tasks(
+    mut cache: Cache, wave: Wave,
+) -> Option<Set<u32>> needs { std.sys.Fs } fails { CacheFault } {
+    if !wave.selection || !wave.selection_from_parent || !wave.removed.is_empty() { return .None }
+    let total = std.u64.saturating_add(
+        std.u64.saturating_add(wave.affected.len(), wave.target_affected.len()),
+        wave.computed.len(),
+    )
+    if total > LINK_DELTA_DIRTY_TASKS_MAX { return .None }
+    let out = Set.with_capacity<u32>(total)
+    for prod in wave.affected.items_view() {
+        if !add_link_delta_dirty_task(mut cache, prod, mut out)? { return .None }
+    }
+    for prod in wave.target_affected.items_view() {
+        if !add_link_delta_dirty_task(mut cache, prod, mut out)? { return .None }
+    }
+    for prod in wave.computed.keys_view() {
+        if !add_link_delta_dirty_task(mut cache, prod, mut out)? { return .None }
+    }
+    .Some(move out)
+}
+
+priv fn verify_link_delta_task_ordinal(
+    mut cache: Cache, ord: u32,
+) needs { std.sys.Fs } fails { CacheFault } {
+    let subj = cache.ordinals.resolve(ord)? ?? fail CacheFault.Missing
+    let _ = pg_subject_of(subj)?
 }
 
 priv fn try_link_delta_in(
@@ -277,10 +485,14 @@ priv fn try_link_delta_in(
     }
 
     let library = cache.library
+    let dirty_tasks = collect_link_delta_dirty_tasks(mut cache, wave)?
+    intern_prefetch_values(mut cache.ordinals, cache.rows[row].memos[slot].reads.view_of(), library)?
     let had_library = false
     let op_at: u64 = 0u64
     let changed: Vec<ChangedDevRow> = []
     let pending: Vec<blood_core.OutputKey> = []
+    let unchecked_ords: Vec<u32> = []
+    let last_clean_ord: u32 = 0u32
     for j in 0..read_len {
         let ref = cache.rows[row].memos[slot].reads[j]
         if ref != 0 && ref == library {
@@ -294,14 +506,27 @@ priv fn try_link_delta_in(
                 if wave.changed.contains(key) { return .Fallback }
             }
             .Output { task, facet, seen: expected } => {
-                let dep = task_product(mut cache, task.to_u64())?
-                let key = output_key(dep, facet)
-                let retained = expected is .Present(_) && retain_read(p, .Output(key))
+                let retained = expected is .Present(_) && retain_link_facet(facet)
                 let op_idx = op_at
                 if retained {
                     if op_at >= op_len { fail CacheFault.Damaged }
                     op_at += 1
                 }
+                if dirty_tasks is .Some(dt) && !dt.contains(task) {
+                    let ord = pg_ordinal(task.to_u64())?
+                    if code_phase((task & 15u32).to_u64()) is .None { fail CacheFault.Invariant }
+                    if ord != last_clean_ord {
+                        if waits == 0u8 {
+                            unchecked_ords.push(ord)
+                        } else {
+                            verify_link_delta_task_ordinal(mut cache, ord)?
+                        }
+                        last_clean_ord = ord
+                    }
+                    continue
+                }
+                let dep = task_product(mut cache, task.to_u64())?
+                let key = output_key(dep, facet)
                 if dep.subject is .Member(id) && wave.removed.contains(id) { return .Fallback }
                 if wave.computed.get_view(dep) is .Some(outputs) {
                     if outputs_refused(outputs.view_of()) { return .Fallback }
@@ -339,6 +564,12 @@ priv fn try_link_delta_in(
         }
     }
     if op_at != op_len { fail CacheFault.Damaged }
+    if !unchecked_ords.is_empty() {
+        intern_prefetch_values(mut cache.ordinals, unchecked_ords.view_of(), 0u32)?
+        for ord in unchecked_ords {
+            verify_link_delta_task_ordinal(mut cache, ord)?
+        }
+    }
     if pending.len() != 0 { return .Wait(move pending) }
     if changed.len() == 0 { return .Fallback }
 
@@ -360,11 +591,17 @@ priv fn try_link_delta_in(
     }
 
     let link_key = output_key(p, .LinkInputs)
-    let prior_out = read_blob_in(mut cache, link_key, prior_blob, .Transient)?
-    let .Ready(prior_bytes) = prior_out.answer else { return .Fallback }
-    let .Some(patched_bytes) = patch_link_inputs_bytes(prior_bytes.view_of(), move patches) else {
-        return .Fallback
+    let patched_opt: Option<PatchedLinkInputs> = {
+        let prior_out = read_blob_in(mut cache, link_key, prior_blob, .Transient)?
+        let .Ready(prior_bytes) = prior_out.answer else { return .Fallback }
+        let decode_mode: LinkDecodeMode = if cache.cache_cap_bytes != 0 &&
+            prior_bytes.len() <= cache.cache_cap_bytes
+        { .RetainDecoded } else { .BytesOnly }
+        patch_link_inputs(prior_bytes.view_of(), move patches, decode_mode)
     }
+    let .Some(patched) = move patched_opt else { return .Fallback }
+    let PatchedLinkInputs { bytes: patched_bytes, decoded: patched_decoded } = move patched
+    let patched_len = patched_bytes.len()
     let new_output = blood_core.Output { facet: .LinkInputs, answer: .Ready(move patched_bytes) }
     let new_proj = blood_core.projection(new_output)
 
@@ -441,6 +678,16 @@ priv fn try_link_delta_in(
         changes.changed.view_of(), .PatchedInPlace,
     )?
     finish_settle_product(mut cache, mut wave, p, move outputs, retire)
+    if patched_len <= cache.cache_cap_bytes {
+        match move patched_decoded {
+            .Some(inputs) => {
+                wave.patched_link = .Some(PatchedLinkHandoff {
+                    product: p, digest: new_proj.digest, byte_len: patched_len, inputs: move inputs,
+                })
+            }
+            .None => ()
+        }
+    }
 
     accept_span_finish(mut cache.stats, accept_span, std.rt.monotonic_ns())
     let code = phase_code(.Link)

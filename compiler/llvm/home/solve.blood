@@ -8,6 +8,7 @@ priv enum HomeScanOutcome { InvalidSlot, NoCells, HasCells }
 /// Post-scan fields start empty so scalar-only functions return without allocating them.
 priv struct HomeState {
     priv regs: Vec<RegHome>, priv slots: Vec<SlotHome>, priv windows: Vec<SlotWindow>, priv chains: BlockChains
+    priv outside: Vec<Vec<u64>> = []
     priv start: buf<u64>, priv blk: buf<u64>, priv touch: Vec<u32>, priv touch_at: buf<u64>, priv sc_defs: Vec<u32>, priv sc_reads: Vec<u32>
     priv escaped: buf<bool>, priv hard_escaped: buf<bool>, priv other: buf<bool>, priv borrow_bad: buf<bool>, priv ro_borrow_ptr: buf<bool>
     priv lends: Vec<LendSite>, priv str_ok: buf<bool>, priv inline_ok: buf<bool>
@@ -21,6 +22,19 @@ priv struct HomeState {
     priv ret_uninit: ReturnUninit, priv spans: SpanIndex, priv inline_spans: SpanIndex
     priv lend_reach: LendReach, priv group_touches: GroupTouches
     priv h6_root_reg: buf<u32>, priv h6_cell_root: buf<u32>, priv h6_first_child: buf<u32>, priv h6_next_sib: buf<u32>, priv buf_pushes: Vec<BufPushPlan>
+    /// Exact saturating read and kill counts, allocated only for `sret` `fails` functions when
+    /// partial `sret` tail-fail forwarding is enabled; empty otherwise.
+    priv read_counts: buf<u32>, priv kill_counts: buf<u32>
+    /// Per-slot `StrConst` handle eligibility, allocated only when `c.strings` is non-empty and at
+    /// least one unguarded `Local`/`Temp` `str` slot exists; empty otherwise.
+    priv str_lit_slots: Vec<StrLitSlotState> = []
+}
+
+@derive(Copy)
+priv enum StrLitSlotState {
+    Reject,
+    Empty { called: bool },
+    Filled { src: u32, called: bool },
 }
 
 priv fn home_state_new(f: BirFunction, nops: u64, owned: bool) -> HomeState {
@@ -52,6 +66,16 @@ priv fn home_state_new(f: BirFunction, nops: u64, owned: bool) -> HomeState {
         ret_uninit: empty_return_uninit(), spans: SpanIndex {}, inline_spans: SpanIndex {},
         lend_reach: empty_lend_reach(), group_touches: empty_group_touches(),
         h6_root_reg: std.buf.new(), h6_cell_root: std.buf.new(), h6_first_child: std.buf.new(), h6_next_sib: std.buf.new(), buf_pushes: [],
+        read_counts: std.buf.new(), kill_counts: std.buf.new(),
+    }
+}
+
+@inline
+priv fn home_bump_count(mut counts: buf<u32>, reg: u32) {
+    let ru = reg.to_u64()
+    if ru < counts.len() {
+        let cur = counts.get(ru)
+        if cur < std.u32.MAX { counts.set(ru, cur + 1) }
     }
 }
 
@@ -74,6 +98,7 @@ priv fn home_scan_function(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<Bi
                 let r = c.ownership.blocks[b].dead_on_entry[di]
                 if r.to_u64() < nr && !(r.to_u64() < c.ownership.regs.len() && c.ownership.regs[r.to_u64()].borrowed) {
                     st.drop_at[r.to_u64()] = SiteCount.Many; note_site(mut st.drop_block, r, b); note_first(mut st.first_use, r, bstart)
+                    home_bump_count(mut st.kill_counts, r)
                 }
             }
         }
@@ -85,10 +110,12 @@ priv fn home_scan_function(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<Bi
                     let r = c.ownership.blocks[b].insts[j].dead_uses[di]
                     if !(r.to_u64() < c.ownership.regs.len() && c.ownership.regs[r.to_u64()].borrowed) {
                         note_site(mut st.drop_at, r, k); note_site(mut st.drop_block, r, b); note_first(mut st.first_use, r, k)
+                        home_bump_count(mut st.kill_counts, r)
                     }
                 }
                 if c.ownership.blocks[b].insts[j].unused_def is Option.Some(r) && !(r.to_u64() < c.ownership.regs.len() && c.ownership.regs[r.to_u64()].borrowed) {
                     note_site(mut st.drop_at, r, k); note_site(mut st.drop_block, r, b)
+                    home_bump_count(mut st.kill_counts, r)
                 }
                 if !st.has_slot_changes && c.ownership.blocks[b].insts[j].changes.len() > 0 { st.has_slot_changes = true }
             }
@@ -96,6 +123,7 @@ priv fn home_scan_function(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<Bi
             st.blk.set(k, b); st.touch_at.set(k, t0)
             st.sc_defs.clear(); st.sc_reads.clear()
             home_push_operands(ops[k], mut st.sc_defs, mut st.sc_reads, mut st.touch)
+            let t_own = st.touch.len()
             own_slots(f.blocks[b].insts[j].ownership, mut st.touch)
             if ops[k] is .CCall { sig, .. } && is_setjmp_sym(sig.symbol) { st.returns_twice = true }
             note_addr_captured(m, mut abi, c, ops[k], f.blocks[b].insts[j].ownership, b, j, mut st.escaped, mut st.hard_escaped, mut st.lends)
@@ -109,11 +137,24 @@ priv fn home_scan_function(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<Bi
                 // register as a single-use cell hands one place to two `noalias` move parameters.
                 note_use_site(mut st.uses, r, k)
                 note_site(mut st.use_block, r, b); note_first(mut st.first_use, r, k)
+                home_bump_count(mut st.read_counts, r)
                 home_note_reg_use_flags(m, mut abi, c, f.blocks[b].insts[j].ownership, ops[k], r, nr, mut st.str_ok, mut st.inline_ok)
             }
-            if own_read_reg(f.blocks[b].insts[j].ownership) is Option.Some(r) {
+            let iown = f.blocks[b].insts[j].ownership
+            if own_read_reg(iown) is Option.Some(r) {
                 note_site(mut st.uses, r, k); note_site(mut st.use_block, r, b); note_first(mut st.first_use, r, k)
-                home_note_reg_use_flags(m, mut abi, c, f.blocks[b].insts[j].ownership, ops[k], r, nr, mut st.str_ok, mut st.inline_ok)
+                home_note_reg_use_flags(m, mut abi, c, iown, ops[k], r, nr, mut st.str_ok, mut st.inline_ok)
+            }
+            // Allowed partial-`sret` `r_call` sites all have `ownership is .None`, so counting every
+            // `BirIds` def (including `BeginEdit`) and read on solved ownership rows conservatively
+            // rejects any mention of `r_call` without changing `st.defs`/`st.uses` for H1-H7.
+            if st.read_counts.len() > 0 && iown is .Some {
+                let (od0, od1) = BirIds.local_defs(iown)
+                if od0 is .Some(d) { home_bump_count(mut st.read_counts, d) }
+                if od1 is .Some(d) { home_bump_count(mut st.read_counts, d) }
+                st.sc_reads.clear()
+                BirIds.push_reads(iown, mut st.sc_reads)
+                for ri in 0..st.sc_reads.len() { home_bump_count(mut st.read_counts, st.sc_reads[ri]) }
             }
             let t1 = st.touch.len()
             if t1 > t0 {
@@ -127,9 +168,18 @@ priv fn home_scan_function(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<Bi
                     let s = st.touch[i]
                     let su = s.to_u64()
                     if su >= ns { return HomeScanOutcome.InvalidSlot }
-                    if owned && !scope_end {
+                    if owned && !scope_end && (f.slots[su].kind is .Local | .Temp) {
                         if st.chains.head.len() == 0 { st.chains = linear_chains(f) }
-                        st.windows[su] = slot_window(st.windows[su], st.chains.head.get(b), st.chains.base.get(b) + j, k, ops[k], w, s)
+                        if ops[k] is .LoadPlace { place, .. } && s != place.root {
+                            // A folded pointer must name the same root in the op and ownership.
+                            st.windows[su] = .Skip
+                        } else if ops[k] is .StorePlace | .LoadPlace | .TakeSlot | .CheckBounds
+                            | .VolatileZero | .Call {
+                            st.windows[su] = slot_window(
+                                st.windows[su], st.chains.head.get(b), st.chains.base.get(b) + j,
+                                k, w, s, ns, mut st.outside,
+                            )
+                        } else { st.windows[su] = .Skip }
                     }
                     if f.slots[su].ownership is BirSlotOwn.LendingTemp {
                         if lw is Option.Some(value) && value.slot == s { push_site(mut st.writes[su], b, j) }
@@ -158,10 +208,14 @@ priv fn home_scan_function(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<Bi
                     else if rd is Option.Some(value) && value.slot == s { push_site(mut st.reads[su], b, j) }
                     else { st.other.set(su, true) }
                 }
+                if st.str_lit_slots.len() > 0u64 {
+                    home_note_str_lit_inst(f, m, f.blocks[b].insts[j], ops[k], st.touch, (t0, t_own, t1), mut st.str_lit_slots)
+                }
             }
         }
         if term_read(f.blocks[b].term) is Option.Some(r) && r.to_u64() < nr {
             st.uses[r.to_u64()] = SiteCount.Many; note_site(mut st.use_block, r, b); note_first(mut st.first_use, r, bstart + ni)
+            home_bump_count(mut st.read_counts, r)
             st.str_ok.set(r.to_u64(), false); st.inline_ok.set(r.to_u64(), false)
         }
     }
@@ -365,7 +419,7 @@ priv fn home_mark_view_escaped(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Ve
             match ops[bstart + j] {
                 BirOp.BufSlice { place, writable, .. } => {
                     if place.root.to_u64() < ns {
-                        let pty = place_type(f, place).to_u64()
+                        let pty = place_ty(f, place).to_u64()
                         // Writable inline-array slices are tracked in `escaped`/`lends` (or
                         // `hard_escaped` for union fields) by `note_addr_captured`, so H2/H6 gate
                         // them with `dest_lend_safe` and other readers stay gated on `escaped`.
@@ -376,7 +430,7 @@ priv fn home_mark_view_escaped(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Ve
                 }
                 BirOp.BufStrView { place, .. } => {
                     if place.root.to_u64() < ns {
-                        let pty = place_type(f, place).to_u64()
+                        let pty = place_ty(f, place).to_u64()
                         if pty < m.types.len() && (m.types[pty] is BirTypeNode.Array || m.types[pty] is BirTypeNode.Str) {
                             view_escaped.set(place.root.to_u64(), true)
                         }
@@ -684,7 +738,7 @@ priv fn home_phase_h5_enum_field(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: 
                     }
                 }
             }
-            let root = inline_chain_root(ops, st.regs, st.defs, ns, src)
+            let root = inline_chain_root(ops, st.regs, st.defs, ns, src, mut st.budget)
             if root is InlineChainRoot.Invalid { continue }
             if st.uses[r] is SiteCount.One { site: k2 } {
                 if ops[k2] is BirOp.StrSlice || ops[k2] is BirOp.SliceSub { continue }
@@ -881,7 +935,7 @@ priv fn home_phase_h7_dest_buf(m: BirModule, mut memo: EmitMemo, c: FnCtx, ops: 
             if st.val_escaped.get(eu) || st.move_args.get(eu) || reg_needs_zero(c, elem) || dest_buf_reg_borrowed(c, elem) { continue }
             let ety = body_reg_ty(c, elem)
             if ety.to_u64() >= m.types.len() || !uses_reg_cell(m, mut memo.abi, ety) { continue }
-            let pty = place_type(f, place)
+            let pty = place_ty(f, place)
             if pty.to_u64() >= m.types.len() { continue }
             let BirTypeNode.Buf { elem: buf_ety } = m.types[pty.to_u64()] else { continue }
             if buf_ety != ety { continue }
@@ -1218,7 +1272,112 @@ priv fn home_scalar_only_homes(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Ve
     }
     FrameHomes { regs, slots }
 }
-pub fn home_function(m: BirModule, mut memo: EmitMemo, c: FnCtx, ops: Vec<BirOp>) -> FrameHomes {
+/// O(1) backing root register of `reg` from H6's `h6_root_reg`, or `.None` if out of range or a
+/// `DestField` lacks a recorded root.
+priv fn home_h6_root(st: HomeState, reg: u32) -> Option<u32> {
+    let ru = reg.to_u64()
+    let nr = st.regs.len()
+    if ru >= nr { return .None }
+    if !(st.regs[ru] is .DestField { .. }) { return .Some(reg) }
+    if ru >= st.h6_root_reg.len() { return .None }
+    let root = st.h6_root_reg.get(ru)
+    if root == std.u32.MAX || root.to_u64() >= nr { .None } else { .Some(root) }
+}
+
+/// Whether `reg`'s cell is guaranteed disjoint from `%__sret` (and from `r_call`, which is about to
+/// be homed at `%__sret`). Rejects `DestSret`, `DestField` rooted at `DestSret`, `DestBuf`,
+/// `BorrowedPtr`, `BorrowPlace`, and `InlinePlace` so `ExtractEnumField` never emits a
+/// self-overlapping `llvm.memcpy` or retains a pointer into `%__sret` across later writes.
+priv fn home_reg_disjoint_from_sret(st: HomeState, reg: u32, r_call: u32) -> bool {
+    let .Some(root) = home_h6_root(st, reg) else { return false }
+    if root == r_call { return false }
+    match st.regs[root.to_u64()] {
+        .ScratchAlloca => true
+        .DestPlace { slot, .. } => {
+            let su = slot.to_u64()
+            if su >= st.slots.len() { return false }
+            let gu = group(st.slots, slot).to_u64()
+            gu < st.slots.len() && st.slots[gu] is .Own
+        }
+        _ => false
+    }
+}
+
+/// Function-wide homing preconditions for partial `sret` tail-fail forwarding, checked from
+/// `HomeState` before any candidate is promoted to `DestSret`.
+priv fn home_sret_tail_fail_ready(c: FnCtx, st: HomeState) -> bool {
+    let f = c.f
+    let nr = f.reg_types.len()
+    if st.returns_twice || st.sret_slot is .Some { return false }
+    if st.regs.len() != nr || st.slots.len() != f.slots.len() || c.ownership.regs.len() != nr { return false }
+    if st.read_counts.len() != nr || st.kill_counts.len() != nr { return false }
+    // Every pre-existing `DestSret` (and H6 `DestField` rooted at it) must be defined once in a
+    // `Return` block so `%__sret` cannot be live across a forwarded call or its error extraction.
+    for r in 0..nr {
+        let .Some(root) = home_h6_root(st, r.to_u32()) else { return false }
+        if st.regs[root.to_u64()] is .DestSret {
+            let .One { site: dk } = st.defs[r] else { return false }
+            if dk >= st.blk.len() || !(f.blocks[st.blk.get(dk)].term is .Return) { return false }
+        }
+    }
+    true
+}
+
+/// Per-candidate homing, escape, and exact read/kill check for partial `sret` tail-fail forwarding.
+priv fn home_sret_cand_ok(c: FnCtx, st: HomeState, cand: PartialSretCand) -> bool {
+    let rci = cand.r_call.to_u64()
+    if rci >= st.regs.len() || !(st.regs[rci] is .ScratchAlloca) { return false }
+    if rci < st.h6_first_child.len() && st.h6_first_child.get(rci) != std.u32.MAX { return false }
+    if st.val_escaped.get(rci) || st.move_args.get(rci) || !reg_unborrowed_no_zero(c, rci) { return false }
+    if !(st.defs[rci] is .One { site: dk } && dk == cand.op_call) { return false }
+    let max_u32 = std.u32.MAX.to_u64()
+    if cand.want_reads >= max_u32 || cand.want_kills >= max_u32 { return false }
+    if st.read_counts.get(rci).to_u64() != cand.want_reads || st.kill_counts.get(rci).to_u64() != cand.want_kills { return false }
+    for r_err in cand.err_cell_regs {
+        if !home_reg_disjoint_from_sret(st, r_err, cand.r_call) { return false }
+    }
+    true
+}
+
+/// Commit eligible partial `sret`-forwarded fallible tail calls to `RegHome.DestSret` before
+/// `fn_allocas` and `lifetime_marks`, keeping switch-arm matching in `body/tail_fail.blood`.
+priv fn home_phase_sret_tail_fail(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, mut st: HomeState) -> PartialSretPlan {
+    if !home_sret_tail_fail_ready(c, st) { return PartialSretPlan {} }
+    let (cands, preds) = match_partial_sret_calls(m, mut abi, c, ops, st.buf_pushes)
+    if cands.is_empty() { return PartialSretPlan {} }
+    let nb = c.f.blocks.len()
+    let rem_preds = move preds
+    let ret_set = Vec.filled(nb, false)
+    let skip_set = Vec.filled(nb, false)
+    let out = PartialSretPlan {}
+    for cand in cands {
+        if ret_set[cand.block] || skip_set[cand.block] { continue }
+        let arms_free = for ab in cand.ret_arms {
+            if ret_set[ab] || skip_set[ab] { break false }
+        } else { true }
+        if !arms_free || !home_sret_cand_ok(c, st, cand) { continue }
+        st.regs[cand.r_call.to_u64()] = .DestSret
+        for ab in cand.ret_arms {
+            ret_set[ab] = true
+            out.ret_blocks.push(ab.to_u32())
+        }
+        for jb in cand.joins {
+            if rem_preds[jb] > 0 {
+                rem_preds[jb] -= 1
+                if rem_preds[jb] == 0 && !skip_set[jb] {
+                    skip_set[jb] = true
+                    out.skip_blocks.push(jb.to_u32())
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn home_function(
+    m: BirModule, mut memo: EmitMemo, c: FnCtx, ops: Vec<BirOp>,
+    sret_tf: PartialSretGate = .Off,
+) -> FrameHomes {
     let f = c.f; let nr = f.reg_types.len(); let ns = f.slots.len(); let nb = f.blocks.len()
     // Fast path: with nothing staged and no register using a `%areg_` cell (or requesting
     // `drop_reg` zeroing), scan operands and ownership ops for exact `ScratchAlloca`/`Dead`
@@ -1237,6 +1396,12 @@ pub fn home_function(m: BirModule, mut memo: EmitMemo, c: FnCtx, ops: Vec<BirOp>
     }
     let owned = c.ownership.blocks.len() == nb
     let st = home_state_new(f, ops.len(), owned)
+    let track_sret_tf = sret_tf is .Enabled && owned && nb >= 3 && f.fails is .Some && c.abi.ret is .Sret
+    if track_sret_tf {
+        st.read_counts = std.buf.filled<u32>(nr, 0)
+        st.kill_counts = std.buf.filled<u32>(nr, 0)
+    }
+    st.str_lit_slots = home_init_str_lit_slots(f, m, c)
     match home_scan_function(m, mut memo.abi, c, ops, owned, mut st) {
         .InvalidSlot => {
             let HomeState { regs, slots, .. } = move st
@@ -1269,19 +1434,165 @@ pub fn home_function(m: BirModule, mut memo: EmitMemo, c: FnCtx, ops: Vec<BirOp>
     if c.hoist_buf_grow && !st.returns_twice && st.param_order_ok && c.f.budget is Option.None && !c.recoverable_handles {
         home_phase_h7_dest_buf(m, mut memo, c, ops, owned, mut st)
     }
+    let partial_sret = if track_sret_tf && !st.returns_twice {
+        home_phase_sret_tail_fail(m, mut memo.abi, c, ops, mut st)
+    } else {
+        PartialSretPlan {}
+    }
     if !st.returns_twice && owned && (ns > 0 || nr > 0) && nb > 0 && st.chains.head.len() == 0 {
         st.chains = linear_chains(f)
     }
-    let HomeState { regs, slots, buf_pushes, returns_twice, chains, start, blk, writes, reads, other, has_slot_changes, defs, uses, escaped, val_escaped, move_args, h6_root_reg, h6_cell_root, windows, .. } = move st
+    if owned && !st.returns_twice {
+        for s in 0..ns {
+            // Only a single H4 binding with no further loans may forward its window.
+            if st.view_escaped.get(s) || (st.slots[s] is .BorrowPtr
+                && (st.slot_lent.get(s) || st.writes[s].len() != 1)) {
+                st.windows[s] = .Skip
+            }
+        }
+    }
+    let HomeState {
+        regs, slots, buf_pushes, returns_twice, chains, start, blk, writes, reads, other,
+        has_slot_changes, defs, uses, escaped, val_escaped, move_args, h6_root_reg,
+        h6_cell_root, windows, outside, lend_reach, str_lit_slots: sl_states, ..
+    } = move st
     let changes: SlotChangeScan = if has_slot_changes { .Present } else { .Empty }
     home_mark_dead_slots(m, mut memo.abi, c, home_total_insts(f, start), ops.len(), writes, reads, other, changes, regs, mut slots)
-    let homes = FrameHomes { regs, slots, buf_pushes, cell_roots: h6_cell_root }
+    let str_lit_slots = home_finalize_str_lit_slots(f, ops, start, blk, defs, slots, sl_states)
+    let homes = FrameHomes { regs, slots, buf_pushes, cell_roots: h6_cell_root, partial_sret, str_lit_slots }
     // A setjmp can resume in the middle of a block after its end marker.
     if !returns_twice && owned && (ns > 0 || nr > 0) {
         let lf = LifetimeFacts { chains, start, blk, defs, uses, escaped, val_escaped, move_args, h6_root_reg }
-        let (lifetimes, block_ends) = lifetime_marks(m, mut memo.abi, c, ops, homes, lf, mut windows)
+        let (lifetimes, block_ends) = lifetime_marks(
+            m, mut memo.abi, c, ops, homes, lf, mut windows, mut outside, move lend_reach,
+        )
         homes.lifetimes = lifetimes
         homes.block_lifetime_ends = block_ends
     }
     homes
+}
+
+/// Seeds `StrLitSlotState` lazily on the first unguarded `Local`/`Temp` `str` slot when `c.strings`
+/// is non-empty, allocating nothing for functions without string literals or `str` slots.
+priv fn home_init_str_lit_slots(f: BirFunction, m: BirModule, c: FnCtx) -> Vec<StrLitSlotState> {
+    let ns = f.slots.len()
+    if c.strings.texts.len() == 0u64 || ns == 0u64 { return [] }
+    let out: Vec<StrLitSlotState> = []
+    for i in 0..ns {
+        let s = f.slots[i]
+        if s.id.to_u64() != i || s.guarded || !(s.kind is BirSlotKind.Local | BirSlotKind.Temp) { continue }
+        let tu = s.ty.to_u64()
+        if tu >= m.types.len() || !(m.types[tu] is BirTypeNode.Str) { continue }
+        if out.len() == 0u64 { out = Vec.filled(ns, StrLitSlotState.Reject) }
+        out[i] = StrLitSlotState.Empty { called: false }
+    }
+    out
+}
+
+priv fn home_str_lit_reject(mut states: Vec<StrLitSlotState>, touch: Vec<u32>, lo: u64, hi: u64) {
+    for i in lo..hi { states[touch[i].to_u64()] = StrLitSlotState.Reject }
+}
+
+priv fn home_str_lit_fill(mut states: Vec<StrLitSlotState>, slot: u32, src: u32) {
+    let su = slot.to_u64()
+    states[su] = match states[su] {
+        .Empty { called } => .Filled { src, called }
+        _ => .Reject
+    }
+}
+
+/// Updates `states` once for `inst` in `O(touched)` time (single pass over `Call`/`CallFn` args).
+/// `span` is `(t0, t_own, t1)` in `touch`, separating `op` slots from `inst.ownership` slots;
+/// caller already verified every slot in `t0..t1` is `< states.len()`. Matches
+/// `emit_function_blocks` (an ownership row replaces `op`) and relies on `vb_req_call_arg` for
+/// argument-to-formal convention agreement, with `str_lit_read_param_ok` re-checking the ABI at
+/// the substitution site.
+priv fn home_note_str_lit_inst(
+    f: BirFunction, m: BirModule, inst: BirInst, op: BirOp,
+    touch: Vec<u32>, span: (u64, u64, u64), mut states: Vec<StrLitSlotState>,
+) {
+    let (t0, t_own, t1) = span
+    if inst.ownership is .Some(own) {
+        match own {
+            OwnershipOp.Fill { access, src } => match root_whole(access) {
+                .Some(s) => home_str_lit_fill(mut states, s, operand_reg(src))
+                .None => home_str_lit_reject(mut states, touch, t_own, t1)
+            }
+            OwnershipOp.Read { access, .. } | OwnershipOp.Copy { access, .. } | OwnershipOp.Drop { access, .. } =>
+                if root_whole(access) is .None { home_str_lit_reject(mut states, touch, t_own, t1) }
+            OwnershipOp.Lend { access, kind, .. } =>
+                if !(kind is BirLoanKind.View) || root_whole(access) is .None {
+                    home_str_lit_reject(mut states, touch, t_own, t1)
+                }
+            OwnershipOp.ScopeEnd { .. } => ()
+            _ => home_str_lit_reject(mut states, touch, t_own, t1)
+        }
+        return
+    }
+    match op {
+        BirOp.StorePlace { place, src } =>
+            if place.projections.len() == 0u64 { home_str_lit_fill(mut states, place.root, src) }
+            else { home_str_lit_reject(mut states, touch, t0, t_own) }
+        BirOp.LoadPlace { place, .. } =>
+            if place.projections.len() != 0u64 { home_str_lit_reject(mut states, touch, t0, t_own) }
+        BirOp.LendPlace { dst, place } => {
+            let ok = place.projections.len() == 0u64 && dst.to_u64() < f.reg_types.len()
+                && f.reg_types[dst.to_u64()].to_u64() < m.types.len()
+                && m.types[f.reg_types[dst.to_u64()].to_u64()] is BirTypeNode.View { .. }
+            if !ok { home_str_lit_reject(mut states, touch, t0, t_own) }
+        }
+        BirOp.DropSlot { .. } => ()
+        BirOp.Call { args, .. } | BirOp.CallFn { args, .. } => {
+            for a in args {
+                if a is BirCallArg.ByPlace { place, convention } {
+                    let su = place.root.to_u64()
+                    if convention is ParamConvention.Read && place.projections.len() == 0u64 {
+                        states[su] = match states[su] {
+                            .Empty { .. } => .Empty { called: true }
+                            .Filled { src, .. } => .Filled { src, called: true }
+                            .Reject => .Reject
+                        }
+                    } else {
+                        states[su] = .Reject
+                    }
+                }
+            }
+        }
+        _ => home_str_lit_reject(mut states, touch, t0, t_own)
+    }
+}
+
+/// Finalizes eligible `str` literal slots against resolved `SlotHome` storage groups (excluding
+/// non-`Own` slots and any root of a `SlotHome.Join` group) and verifies each fill's single
+/// defining site in `defs` is an unreplaced `BirOp.StrConst`.
+priv fn home_finalize_str_lit_slots(
+    f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, blk: buf<u64>,
+    defs: Vec<SiteCount>, slots: Vec<SlotHome>, states: Vec<StrLitSlotState>,
+) -> Map<u32, u32> {
+    let out: Map<u32, u32> = Map.new()
+    let ns = states.len()
+    if ns == 0u64 || slots.len() != ns { return out }
+    let any = for s in 0..ns {
+        if states[s] is .Filled { called: true, .. } && slots[s] is SlotHome.Own { break true }
+    } else { false }
+    if !any { return out }
+    let joined_root = std.buf.filled<bool>(ns, false)
+    for s in 0..ns {
+        let g = group(slots, s.to_u32()).to_u64()
+        if g != s && g < ns { joined_root.set(g, true) }
+    }
+    let nr = defs.len()
+    for s in 0..ns {
+        if !(slots[s] is SlotHome.Own) || joined_root.get(s) { continue }
+        let .Filled { src, called: true } = states[s] else { continue }
+        let ru = src.to_u64()
+        if ru >= nr { continue }
+        let SiteCount.One { site } = defs[ru] else { continue }
+        if site >= ops.len() || !(ops[site] is BirOp.StrConst { dst, .. } && dst == src) { continue }
+        let b = blk.get(site)
+        let j = site - start.get(b)
+        if f.blocks[b].insts[j].ownership is .Some(_) { continue }
+        let _ = out.insert(s.to_u32(), src)
+    }
+    out
 }

@@ -21,9 +21,9 @@ fetched as external `.Blood` dependencies. In the `Authority` column, `ffi` mean
 declares its own `ffi:` block (not transitive `Dep { allow_ffi: true }`), and `ffi (via dep)`
 marks a wrapper that forwards a dependency's `extern service` in its `needs`.
 
-> **Unaudited crypto and TLS:** `std.crypto`, BLAKE3 in `std.hash`, `bls`, `kzg`, `merkle`,
-> `secp256k1`, `tls`, and packages built on them (such as `jwt`) are early pre-alpha and
-> unaudited. Do not use them in production.
+> **Crypto and TLS:** No default backend. Provide `crypto.awslc` and `tls.awslc` (`allow_ffi: true`,
+> backed by AWS-LC + Argon2) for real apps, `tls.Disabled` for no TLS, or our in-progress
+> pure-Blood `*.Unaudited` for tests (unaudited; same for `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).
 
 **Already in `std` (no `pkg add`):** `std.Redacted` (secrets), `std.sync.SingleFlight` (in-flight
 dedup), `std.tasks` (structured concurrency, `SimClock`; also `std.sim.SimClock`),
@@ -36,11 +36,15 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | Package | Purpose | Authority |
 |---|---|---|
 | `arrow` (early) | Apache Arrow arrays, record batches, compute kernels and IPC files | pure |
+| `bibtex` (early) | BibTeX database reader | pure |
 | `cbor` (early) | CBOR encoding and decoding | pure |
 | `config` | settings from `.env` (dotenv) and TOML, secrets kept out of errors | `Env`, `Fs` |
 | `csv` | CSV and TSV reading and writing | pure |
+| `epub` (early) | EPUB container reading and writing | pure |
 | `gguf` (early) | GGUF model headers, metadata and tensor tables | pure |
 | `html` (early) | entities and escaping | pure |
+| `jsonschema` (early) | JSON Schema Draft 2020-12 validation and codegen | pure |
+| `jsonschema.gen` (early) | JSON Schema Draft 2020-12 validation and codegen | pure |
 | `md` | Markdown and GFM to HTML or terminal text | pure |
 | `mermaid` | Mermaid diagrams, laid out and exported as SVG | pure |
 | `msgpack` (early) | MessagePack encoding and decoding | pure |
@@ -84,7 +88,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `grpc` | gRPC clients and servers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http` | HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `http.h3` (early) | HTTP/3 over `quic` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` (via dep) |
-| `http.tls` | HTTPS for `http` clients (unaudited; not for production) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `http.tls` | HTTPS for `http` clients (needs `tls.Tls`) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `jsonrpc` (early) | JSON-RPC 2.0 messages, clients and servers | pure |
 | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
 | `mcp` (early) | MCP server, client and extensions | pure |
@@ -98,8 +102,11 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `mcp.tasks` (early) | MCP server, client and extensions | pure |
 | `mcp.testing` (early) | MCP server, client and extensions | pure |
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
-| `tls` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs` |
-| `tls.io` | TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production) | `Fs`, `Net` |
+| `s3` (early) | S3-compatible object storage client | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `s3.sigv4` (early) | AWS SigV4 request signing | pure |
+| `s3.transfer` (early) | concurrent streaming S3 file transfers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `tls` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs` |
+| `tls.io` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs`, `Net` |
 | `tls.awslc` (early) | AWS-LC `tls.Tls` | `Fs`, `Random`, `ffi` |
 
 ## Text and search
@@ -110,6 +117,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `diff` | diffs, patches and three-way merges | `ffi` |
 | `fuzzy` | scored fuzzy matching for pickers | pure |
 | `grammar` | constrains model output to a JSON Schema, regex or EBNF grammar | `ffi` |
+| `humanize` (early) | compact English dates, relative times, numbers and percentages | pure |
 | `regex` | regular expressions | pure |
 | `syntax` | a fast lexer for highlighting ten languages | pure |
 | `text.font` (early) | TrueType/OpenType parser | pure |
@@ -142,7 +150,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 |---|---|---|
 | `bls` (early) | BLS12-381 signatures, through the native `blst` library | `ffi` |
 | `crypto` (early) | swappable `Crypto` service | pure |
-| `crypto.awslc` (early) | AWS-LC and Argon2 `crypto.Crypto` | `ffi` |
+| `crypto.awslc` (early) | AWS-LC and Argon2 `crypto.Crypto` | `Random`, `ffi` |
 | `kzg` (early) | KZG polynomial commitments, through `blst` | `ffi` |
 | `merkle` (early) | Merkle trees and inclusion proofs | pure |
 | `secp256k1` (early) | ECDSA verification and key recovery, through `libsecp256k1` | `ffi` |
@@ -153,10 +161,10 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 |---|---|---|
 | `ui` | native windows on macOS, Linux and Windows, plus iOS, Android and the web | `ffi` |
 | `ui.app` | runs a desktop `ui` app | `ffi` (via dep) |
-| `ui.desktop` | file dialogs, links, dock badges and notifications on macOS; dialogs and links on Windows | `ffi` |
+| `ui.desktop` | file dialogs, links, file reveal and clipboard files/PNG on macOS and Windows; dock badges, notifications and Keychain credentials on macOS (stub on Linux) | `ffi` |
 | `ui.terminal` | a terminal pane for `ui` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` |
-| `ui.android` | the Android and browser hosts | `ffi` (via dep) |
-| `ui.web` | the Android and browser hosts | pure |
+| `ui.android` | the Android host | `ffi` (via dep) |
+| `ui.web` | the browser host | pure |
 | `tui` | full-screen and inline terminal apps | `Env`, `ffi` |
 | `terminal` | terminal screens, input decoding and drawing, under `tui` | `Env`, `ffi` |
 | `vt` | a terminal emulator without a window | pure |

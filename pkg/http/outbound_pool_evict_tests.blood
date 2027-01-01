@@ -94,11 +94,11 @@ priv fn ope_http_origin(port: u16) -> str {
 }
 
 priv fn ope_host_bucket_len(core: ClientReactorCore, origin: str) -> u64 {
-    if core.inner.host_idle.get_view_str(origin) is .Some(bucket) { bucket.len() } else { 0u64 }
+    if core.inner.host_idle.get_view(origin) is .Some(bucket) { bucket.len() } else { 0u64 }
 }
 
 priv fn ope_host_bucket_live(core: ClientReactorCore, origin: str) -> u64 {
-    if core.inner.host_idle.get_view_str(origin) is .Some(bucket) {
+    if core.inner.host_idle.get_view(origin) is .Some(bucket) {
         if bucket.len() < IDLE_LIST_HDR { 0u64 } else { bucket[1u64].to_u64() }
     } else {
         0u64
@@ -106,7 +106,7 @@ priv fn ope_host_bucket_live(core: ClientReactorCore, origin: str) -> u64 {
 }
 
 priv fn ope_host_bucket_slot(core: ClientReactorCore, origin: str, idx: u64) -> u64 {
-    if core.inner.host_idle.get_view_str(origin) is .Some(bucket) {
+    if core.inner.host_idle.get_view(origin) is .Some(bucket) {
         bucket[IDLE_LIST_HDR + idx * 2u64].to_u64()
     } else {
         std.u64.MAX
@@ -973,4 +973,486 @@ test "WaiterQueue removes middle/LIFO entries in O(1) while preserving FIFO orde
         }
     }
     assert got.len() == 48u64 && got[0] == 0u32 && got[1] == 4u32 && got[47] == 98u32 && waiter_queue_compact(mut q)
+}
+
+priv fn ope_tls_pool_key(port: u16, roots_digest: [u8; 32]) -> PoolKey {
+    PoolKey {
+        secure: true,
+        origin: "https://127.0.0.1:${port}",
+        allow_private_ips: true,
+        roots_digest,
+    }
+}
+
+priv fn ope_open_tls_pair(
+    listener: std.os.Fd,
+    port: u16,
+    server_tls: tls.Server,
+    seed_tag: u8,
+) -> (ReactorTlsStream, tls.Conn, std.os.Fd)
+    needs { std.sys.Net, tls.Tls }
+    fails { tls.CertWriteError, tls.CertRejected, tls.BadServerName, tls.Error, std.sys.IoError } {
+    let .Some((client_conn, server_conn)) = open_tls_probe_sessions(server_tls, seed_tag)? else {
+        fail std.sys.io_of(std.os.EIO, "expected TLS probe handshake")
+    }
+    let (client_fd, server_fd) = try { connect_nonblocking_pair(listener, port)? } catch {
+        err => {
+            tls.Tls.close(move client_conn)
+            tls.Tls.close(move server_conn)
+            fail err
+        },
+    }
+    let stream = orc_reactor_tls_stream(move client_fd, move client_conn, .Some("http/1.1"))
+    (move stream, move server_conn, move server_fd)
+}
+
+priv fn ope_tls_server_read_plain(server_conn: tls.Conn, server_fd: std.os.Fd) -> str
+    needs { std.sys.Net, tls.Tls }
+    fails { tls.Error } {
+    let raw = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = std.sys.Net.recv_upto(server_fd, mut raw, 4096u64) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if got == 0u64 { break }
+    }
+    let rx: Vec<u8> = raw.into_vec()
+    let plain: Vec<u8> = []
+    let tx: Vec<u8> = []
+    while rx.len() > 0u64 {
+        let before = rx.len()
+        let opened = tls.Tls.open_record(server_conn, mut rx, mut plain, mut tx)?
+        if opened is .NeedMore && rx.len() == before { break }
+        if opened is .PeerClosed { break }
+    }
+    std.bytes.Bytes.from_vec(move plain).to_str() ?? ""
+}
+
+priv fn ope_close_leftover_clean(move t: LiveTransport) needs { std.sys.Net, tls.Tls } {
+    match move t {
+        .Clear(fd) => orc_close_fd(move fd),
+        .Tls(stream) => {
+            match stream.shutdown_write() {
+                .Done | .Failed { .. } => (),
+                .Pending { closing } => closing.close(),
+            }
+        },
+    }
+}
+
+priv fn ope_insert_idle_tls(
+    mut core: ClientReactorCore,
+    port: u16,
+    digest: [u8; 32],
+    move stream: ReactorTlsStream,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match pool_insert(mut core.inner, mut core.poll, ope_tls_pool_key(port, digest), .Tls(move stream), std.sys.Clock.now()) {
+        .None => true,
+        .Some(leftover) => {
+            ope_close_leftover_clean(move leftover)
+            false
+        },
+    }
+}
+
+priv fn ope_checkout_idle_tls(
+    mut core: ClientReactorCore,
+    port: u16,
+    digest: [u8; 32],
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match pool_checkout(mut core.inner, mut core.poll, ope_tls_pool_key(port, digest), std.sys.Clock.now()) {
+        .None => false,
+        .Some(t) => {
+            reactor_abort_transport(move t)
+            true
+        },
+    }
+}
+
+test "outbound pool drains TLS 1.3 post-handshake KeyUpdate on insert, idle event, and checkout" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, tls.Unaudited } {
+        std.sim.TapeCtrl.seed(151u64)
+        std.sim.ClockCtrl.set_wall_base(1_750_000_000i64 * 1_000_000_000i64)
+        let (listener, port) = outbound_listen_local()?
+        defer orc_close_fd(move listener)
+        let server_tls = sock_test_server(["http/1.1"], 73u8)?
+        defer tls.Tls.close_server(move server_tls)
+        let roots = orc_make_roots_with(sock_test_root()?)?
+        let digest = roots.fingerprint()
+        let cfg = ClientReactorConfig.default().with_allow_private_ips(true)
+        let core = ClientReactorCore.open(cfg)?
+        defer core.shutdown()
+
+        let (stream, srv_conn, srv_fd) = ope_open_tls_pair(listener, port, server_tls, 81u8)?
+        defer tls.Tls.close(move srv_conn)
+        defer orc_close_fd(move srv_fd)
+
+        // (a) KeyUpdate(.NotRequested) queued on the socket before pool_insert is drained and pooled.
+        let ku_insert: Vec<u8> = []
+        if (try tls.Tls.update_keys(srv_conn, .NotRequested, mut ku_insert)) is .Err(err) {
+            stream.close()
+            fail err
+        }
+        if (try std.sys.Net.send(srv_fd, ku_insert.view_of())) is .Err(err) {
+            stream.close()
+            fail err
+        }
+        assert ope_insert_idle_tls(mut core, port, digest, move stream)
+        assert core.idle_count() == 1u64
+
+        // (b) While idle, consecutive KeyUpdate(.NotRequested) and KeyUpdate(.Requested) (writable)
+        // trigger pool_on_idle_event, keep the persistent .Readable watch and slot pooled, and allow reuse.
+        let ku_idle1: Vec<u8> = []
+        tls.Tls.update_keys(srv_conn, .NotRequested, mut ku_idle1)?
+        std.sys.Net.send(srv_fd, ku_idle1.view_of())?
+        assert core.poll_once(.Some(1_000u64))? >= 1u64
+        assert core.idle_count() == 1u64
+
+        let ku_idle2: Vec<u8> = []
+        tls.Tls.update_keys(srv_conn, .Requested, mut ku_idle2)?
+        std.sys.Net.send(srv_fd, ku_idle2.view_of())?
+        assert core.poll_once(.Some(1_000u64))? >= 1u64
+        assert core.idle_count() == 1u64
+
+        let p1 = orc_prep_get_to(cfg, "https://127.0.0.1:${port}/after-idle", ["127.0.0.1"], .Some(roots.clone()))?
+        let _ = core.submit_open(move p1, std.sys.Clock.now())?
+        assert core.reuses() == 1u64 && core.dials() == 0u64 && core.idle_count() == 0u64
+        // Server opens the client's reciprocal KeyUpdate reply and the reused GET under the new key.
+        assert orc_str_contains(ope_tls_server_read_plain(srv_conn, srv_fd)?, "GET /after-idle HTTP/1.1\r\n")
+
+        // Coalesce a KeyUpdate(.NotRequested) in the same TCP send as the end of the HTTP response
+        // so buffered_read() > 0 reaches can_pool_response -> pool_insert and is drained.
+        let resp1: Vec<u8> = []
+        tls.Tls.seal_pair(srv_conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "", mut resp1)?
+        tls.Tls.update_keys(srv_conn, .NotRequested, mut resp1)?
+        std.sys.Net.send(srv_fd, resp1.view_of())?
+        let _ = core.poll_once(.Some(1_000u64))?
+        assert outbound_close_open(mut core)? == 200u16
+        assert core.idle_count() == 1u64
+
+        // (c1) KeyUpdate arriving before pool_checkout with readable() > 0 and no prior wait_poll.
+        let ku_co1: Vec<u8> = []
+        tls.Tls.update_keys(srv_conn, .NotRequested, mut ku_co1)?
+        std.sys.Net.send(srv_fd, ku_co1.view_of())?
+        let p2 = orc_prep_get_to(cfg, "https://127.0.0.1:${port}/checkout-readable", ["127.0.0.1"], .Some(roots.clone()))?
+        let _ = core.submit_open(move p2, std.sys.Clock.now())?
+        assert core.reuses() == 2u64 && core.dials() == 0u64 && core.idle_count() == 0u64
+        assert orc_str_contains(ope_tls_server_read_plain(srv_conn, srv_fd)?, "GET /checkout-readable HTTP/1.1\r\n")
+        let resp2: Vec<u8> = []
+        tls.Tls.seal_pair(srv_conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "", mut resp2)?
+        std.sys.Net.send(srv_fd, resp2.view_of())?
+        let _ = core.poll_once(.Some(1_000u64))?
+        assert outbound_close_open(mut core)? == 200u16
+        assert core.idle_count() == 1u64
+
+        // (c2) KeyUpdate(.Requested) already staged as a Readable-only event in c.ready before checkout.
+        let ku_co2: Vec<u8> = []
+        tls.Tls.update_keys(srv_conn, .Requested, mut ku_co2)?
+        std.sys.Net.send(srv_fd, ku_co2.view_of())?
+        assert core.wait_poll(.Some(1_000u64))? >= 1u64
+        let p3 = orc_prep_get_to(cfg, "https://127.0.0.1:${port}/checkout-ready", ["127.0.0.1"], .Some(roots))?
+        let _ = core.submit_open(move p3, std.sys.Clock.now())?
+        assert core.reuses() == 3u64 && core.dials() == 0u64 && core.idle_count() == 0u64
+        // Stale c.ready entry for the released idle slot is ignored after its generation bump.
+        core.dispatch_ready(std.sys.Clock.now())
+        assert orc_str_contains(ope_tls_server_read_plain(srv_conn, srv_fd)?, "GET /checkout-ready HTTP/1.1\r\n")
+        let resp3: Vec<u8> = []
+        tls.Tls.seal_pair(srv_conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", "", mut resp3)?
+        std.sys.Net.send(srv_fd, resp3.view_of())?
+        let _ = core.poll_once(.Some(1_000u64))?
+        assert outbound_close_open(mut core)? == 200u16
+        assert core.idle_count() == 1u64
+    }
+}
+
+test "outbound pool rejects unsolicited TLS data, partial records, close_notify, EOF, and cleartext bytes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, tls.Unaudited } {
+        std.sim.TapeCtrl.seed(163u64)
+        std.sim.ClockCtrl.set_wall_base(1_750_000_000i64 * 1_000_000_000i64)
+        let (listener, port) = outbound_listen_local()?
+        defer orc_close_fd(move listener)
+        let server_tls = sock_test_server(["http/1.1"], 79u8)?
+        defer tls.Tls.close_server(move server_tls)
+        let roots = orc_make_roots_with(sock_test_root()?)?
+        let digest = roots.fingerprint()
+        let cfg = orc_cfg_local()
+        let core = ClientReactorCore.open(cfg)?
+        defer core.shutdown()
+
+        let partial: [u8; 3] = [0x17u8, 0x03u8, 0x03u8]
+
+        // 1. Unsolicited TLS application data: insert, idle event, and checkout all reject/evict.
+        for mode in 0u8..3u8 {
+            let (stream, srv_conn, srv_fd) = ope_open_tls_pair(listener, port, server_tls, 90u8 + mode * 2u8)?
+            defer tls.Tls.close(move srv_conn)
+            defer orc_close_fd(move srv_fd)
+            let app: Vec<u8> = []
+            if (try tls.Tls.seal_pair(srv_conn, "X", "", mut app)) is .Err(err) {
+                stream.close()
+                fail err
+            }
+            if mode == 0u8 {
+                if (try std.sys.Net.send(srv_fd, app.view_of())) is .Err(err) { stream.close(); fail err }
+                assert !ope_insert_idle_tls(mut core, port, digest, move stream)
+            } else {
+                assert ope_insert_idle_tls(mut core, port, digest, move stream)
+                std.sys.Net.send(srv_fd, app.view_of())?
+                if mode == 1u8 {
+                    assert core.poll_once(.Some(1_000u64))? >= 1u64
+                } else {
+                    assert !ope_checkout_idle_tls(mut core, port, digest)
+                }
+            }
+            assert core.idle_count() == 0u64
+        }
+
+        // 2. Partial TLS record: insert, idle event, and checkout all reject/evict.
+        for mode in 0u8..3u8 {
+            let (stream, srv_conn, srv_fd) = ope_open_tls_pair(listener, port, server_tls, 100u8 + mode * 2u8)?
+            defer tls.Tls.close(move srv_conn)
+            defer orc_close_fd(move srv_fd)
+            if mode == 0u8 {
+                if (try std.sys.Net.send(srv_fd, partial)) is .Err(err) { stream.close(); fail err }
+                assert !ope_insert_idle_tls(mut core, port, digest, move stream)
+            } else {
+                assert ope_insert_idle_tls(mut core, port, digest, move stream)
+                std.sys.Net.send(srv_fd, partial)?
+                if mode == 1u8 {
+                    assert core.poll_once(.Some(1_000u64))? >= 1u64
+                } else {
+                    assert !ope_checkout_idle_tls(mut core, port, digest)
+                }
+            }
+            assert core.idle_count() == 0u64
+        }
+
+        // 3. Peer close_notify: insert, idle event, and checkout all reject/evict.
+        for mode in 0u8..3u8 {
+            let (stream, srv_conn, srv_fd) = ope_open_tls_pair(listener, port, server_tls, 110u8 + mode * 2u8)?
+            defer orc_close_fd(move srv_fd)
+            let cn: Vec<u8> = []
+            let queued = tls.Tls.close_notify(move srv_conn, mut cn)
+            assert queued
+            if mode == 0u8 {
+                if (try std.sys.Net.send(srv_fd, cn.view_of())) is .Err(err) { stream.close(); fail err }
+                assert !ope_insert_idle_tls(mut core, port, digest, move stream)
+            } else {
+                assert ope_insert_idle_tls(mut core, port, digest, move stream)
+                std.sys.Net.send(srv_fd, cn.view_of())?
+                if mode == 1u8 {
+                    assert core.poll_once(.Some(1_000u64))? >= 1u64
+                } else {
+                    assert !ope_checkout_idle_tls(mut core, port, digest)
+                }
+            }
+            assert core.idle_count() == 0u64
+        }
+
+        // 4. Peer TCP EOF on TLS: idle event and checkout (with staged ready event) both evict.
+        for mode in 0u8..2u8 {
+            let (stream, srv_conn, srv_fd) = ope_open_tls_pair(listener, port, server_tls, 120u8 + mode * 2u8)?
+            defer tls.Tls.close(move srv_conn)
+            defer orc_close_fd(move srv_fd)
+            assert ope_insert_idle_tls(mut core, port, digest, move stream)
+            std.sys.Net.shutdown_write(srv_fd)?
+            if mode == 0u8 {
+                assert core.poll_once(.Some(1_000u64))? >= 1u64
+            } else {
+                assert core.wait_poll(.Some(1_000u64))? >= 1u64
+                assert !ope_checkout_idle_tls(mut core, port, digest)
+                core.dispatch_ready(std.sys.Clock.now())
+            }
+            assert core.idle_count() == 0u64
+        }
+
+        // 5. Staged error or hangup in c.ready aborts an otherwise quiet TLS idle socket on checkout.
+        for is_err in [false, true] {
+            let tag: u8 = if is_err { 132u8 } else { 130u8 }
+            let (stream, srv_conn, srv_fd) = ope_open_tls_pair(listener, port, server_tls, tag)?
+            defer tls.Tls.close(move srv_conn)
+            defer orc_close_fd(move srv_fd)
+            assert ope_insert_idle_tls(mut core, port, digest, move stream)
+            let s = core.inner.global_idle[IDLE_LIST_HDR].to_u64()
+            let g = core.inner.global_idle[IDLE_LIST_HDR + 1u64]
+            core.inner.ready.push(std.sys.PollEvent {
+                token: slot_token(s, g),
+                readable: true,
+                writable: false,
+                hangup: !is_err,
+                error: is_err,
+            })
+            assert !ope_checkout_idle_tls(mut core, port, digest)
+            core.inner.ready.clear()
+            assert core.idle_count() == 0u64
+        }
+
+        // 6. Cleartext unsolicited byte (insert, idle event, checkout) and FIN (idle event) reject/evict.
+        let clear_origin = "http://127.0.0.1:${port}"
+        for mode in 0u8..4u8 {
+            let (cfd, sfd) = connect_nonblocking_pair(listener, port)?
+            defer orc_close_fd(move sfd)
+            let key = PoolKey { secure: false, origin: clear_origin.clone(), allow_private_ips: true, roots_digest: [0u8; 32] }
+            if mode == 0u8 {
+                if (try orc_send_str(sfd, "Z")) is .Err(err) { orc_close_fd(move cfd); fail err }
+                match pool_insert(mut core.inner, mut core.poll, move key, .Clear(move cfd), std.sys.Clock.now()) {
+                    .Some(left) => reactor_abort_transport(move left),
+                    .None => assert false,
+                }
+            } else {
+                match pool_insert(mut core.inner, mut core.poll, move key, .Clear(move cfd), std.sys.Clock.now()) {
+                    .None => (),
+                    .Some(left) => { reactor_abort_transport(move left); assert false },
+                }
+                if mode == 3u8 {
+                    std.sys.Net.shutdown_write(sfd)?
+                    assert core.poll_once(.Some(1_000u64))? >= 1u64
+                } else {
+                    orc_send_str(sfd, "Z")?
+                    if mode == 1u8 {
+                        assert core.poll_once(.Some(1_000u64))? >= 1u64
+                    } else {
+                        let k2 = PoolKey { secure: false, origin: clear_origin.clone(), allow_private_ips: true, roots_digest: [0u8; 32] }
+                        match pool_checkout(mut core.inner, mut core.poll, k2, std.sys.Clock.now()) {
+                            .None => (),
+                            .Some(t) => { reactor_abort_transport(move t); assert false },
+                        }
+                    }
+                }
+            }
+            assert core.idle_count() == 0u64
+        }
+    }
+}
+
+test "force_fresh retry skips idle checkout, keeps keep-alive, and pools replacement socket" {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, OrcDnsMem, OrcDnsLookup, std.sys.TlsRoots.Empty, tls.Disabled } {
+        OrcDnsCtrl.set(["127.0.0.1"])
+        let (listener, port) = outbound_listen_local()?
+        defer orc_close_fd(move listener)
+        let url = "http://svc.test:${port}/fresh"
+        let hub = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
+
+        let cfg = orc_cfg_local().with_max_idle_per_host(2u64)
+        let core = ClientReactorCore.open(cfg)?
+        defer core.shutdown()
+
+        // Warm one healthy idle socket in the pool.
+        let s1 = orc_pool_idle_one(mut core, cfg, listener, url)?
+        defer orc_close_fd(move s1)
+        assert core.idle_count() == 1u64 && core.dials() == 1u64
+
+        scope {
+            let tok: std.tasks.CancelToken = std.tasks.scope_token()
+
+            // force_fresh = true skips s1, omits Connection: close, and pools the replacement s2.
+            let prep = reactor_prepare_attempt(hub, cfg, ClientRequest.get(url), .None, .None, tok, true)?
+            assert prep.skip_pool_checkout && prep.keep_alive_req
+            let _ = core.submit_open(move prep, std.sys.Clock.now())?
+            assert core.reuses() == 0u64 && core.dials() == 2u64 && core.idle_count() == 1u64
+            let s2 = std.sys.Net.accept_nonblocking(listener)?
+            defer orc_close_fd(move s2)
+            let wire = orc_recv_all_now(s2)
+            assert orc_str_contains(wire, "GET /fresh HTTP/1.1\r\n")
+            assert !orc_str_contains(std.text.ascii_lower_str(wire), "connection: close")
+            assert orc_recv_all_now(s1).len() == 0u64
+            outbound_reply_ok_close(mut core, s2)?
+            assert core.idle_count() == 2u64
+
+            // Caller-supplied Connection: close stays non-keep-alive even on force_fresh.
+            let close_req = ClientRequest.get(url).with_header("Connection", "close")?
+            let prep_close = reactor_prepare_attempt(hub, cfg, close_req, .None, .None, tok, true)?
+            let close_ok = prep_close.skip_pool_checkout && !prep_close.keep_alive_req
+            prep_close.zeroize()
+            assert close_ok
+
+            // Caller-disabled pooling (max_idle_per_host = 0) still sends Connection: close and does not pool.
+            let np_cfg = cfg.with_max_idle_per_host(0u64)
+            let np_core = ClientReactorCore.open(np_cfg)?
+            defer np_core.shutdown()
+            let prep_np = reactor_prepare_attempt(hub, np_cfg, ClientRequest.get(url), .None, .None, tok, true)?
+            assert prep_np.skip_pool_checkout && !prep_np.keep_alive_req
+            let _ = np_core.submit_open(move prep_np, std.sys.Clock.now())?
+            let s3 = std.sys.Net.accept_nonblocking(listener)?
+            defer orc_close_fd(move s3)
+            let np_wire = orc_recv_all_now(s3)
+            assert orc_str_contains(std.text.ascii_lower_str(np_wire), "connection: close")
+            outbound_reply_ok_close(mut np_core, s3)?
+            assert np_core.idle_count() == 0u64
+        }
+    }
+}
+
+test "outbound pool per-origin maps keep distinct origins ordered in BTreeMap and drain cleanly" {
+    provide { tls.Disabled } {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let core: ClientReactorCore = ClientReactorCore.open(ClientReactorConfig { max_conns_per_host: 1u64 })?
+        defer core.shutdown()
+        let slots: Vec<u64> = []
+        for i in 0u64..32u64 {
+            let n: u64 = 31u64 - i
+            let origin = "https://h-$n.example.test"
+            let bucket: Vec<u32> = [0u32, 1u32, IDLE_TOMBSTONE, 0u32]
+            core.inner.host_idle.insert(origin.clone(), move bucket)
+
+            let .Some(s) = alloc_slot(mut core.inner) else { assert false; return }
+            core.inner.slots[s].origin = origin.clone()
+            pool_acquire_host(mut core.inner, s)
+            pool_acquire_host(mut core.inner, s)
+            assert pool_host_active(core.inner, origin) == 1u64
+            slots.push(s)
+
+            pool_enqueue_waiter(mut core.inner, origin, s)
+            pool_enqueue_waiter(mut core.inner, origin, s)
+            pool_enqueue_waiter(mut core.inner, origin, s + 100u64)
+        }
+
+        // Second active slot on one origin increments to 2 and decrements back to 1 before removal.
+        let .Some(extra) = alloc_slot(mut core.inner) else { assert false; return }
+        let shared_origin = "https://h-0.example.test"
+        core.inner.slots[extra].origin = shared_origin.clone()
+        pool_acquire_host(mut core.inner, extra)
+        assert pool_host_active(core.inner, shared_origin) == 2u64
+
+        let idle_keys = core.inner.host_idle.keys_cloned()
+        let active_keys = core.inner.host_active.keys_cloned()
+        let waiter_keys = core.inner.host_waiters.keys_cloned()
+        assert idle_keys.len() == 32u64
+        assert active_keys.len() == 32u64
+        assert waiter_keys.len() == 32u64
+        for i in 1u64..32u64 {
+            assert idle_keys[i - 1u64] < idle_keys[i]
+            assert active_keys[i - 1u64] < active_keys[i]
+            assert waiter_keys[i - 1u64] < waiter_keys[i]
+        }
+        assert core.inner.queued_count == 64u64
+
+        pool_compact_all(mut core.inner)
+        assert core.inner.host_idle.len() == 0u64
+
+        assert pool_release_host(mut core.inner, extra)
+        assert !pool_release_host(mut core.inner, extra)
+        assert pool_host_active(core.inner, shared_origin) == 1u64
+        release_slot(mut core.inner, extra)
+
+        pool_schedule_origin(mut core.inner, shared_origin)
+        assert core.inner.pending_origins.len() == 1u64
+
+        for i in 0u64..32u64 {
+            let n: u64 = 31u64 - i
+            let origin = "https://h-$n.example.test"
+            let s: u64 = slots[i]
+            assert pool_release_host(mut core.inner, s)
+            pool_remove_waiter(mut core.inner, origin, s)
+            assert pool_pop_waiter(mut core.inner, origin) == Option.Some(s + 100u64)
+            assert pool_pop_waiter(mut core.inner, origin) is .None
+            release_slot(mut core.inner, s)
+        }
+        assert core.inner.host_active.len() == 0u64
+        assert core.inner.host_waiters.len() == 0u64
+        assert core.inner.queued_count == 0u64
+        pool_schedule_origin(mut core.inner, shared_origin)
+        assert core.inner.pending_origins.len() == 1u64
+    }
+    }
 }

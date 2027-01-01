@@ -18,7 +18,9 @@ no file I/O: CLI handling, import loading from disk, and output writes live in
   oneof variants starting with a digit after conversion take a `V` prefix.
 - **`<stem>.grpc.blood`** (`generate/grpc.blood`): optional typed gRPC sidecars for files declaring
   services (client, call/stream handles, server trait, and `grpc.ServerHandler` dispatcher calling
-  [`pkg/grpc`](../../grpc/README.md)). Message-only files emit no sidecar.
+  [`pkg/grpc`](../../grpc/README.md)). Consuming packages need direct `grpc` and `tls`
+  (`Dep { name: "tls", caps: [.Fs] }`) dependencies because emitted client and call/stream methods
+  declare `tls.Tls` in `needs`. Message-only files emit no sidecar.
 - **`bproto.manifest`** (`render_manifest`): sorted tab-separated rows of `source_sha256`,
   `source_path`, and `output_path`. For descriptor inputs, `render_descriptor_manifest`
   uses a distinct header and prepends the SHA-256 of each output to its row.

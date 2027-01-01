@@ -25,7 +25,7 @@ fn fetch_repo(name: str) -> Repo needs { http.Client } fails { http.ClientError 
 }
 
 pub fn main() fails { http.ClientError, std.sys.IoError } {
-    provide { http.Client.Host } {
+    provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host } {
         let repo = fetch_repo("anomalyco/blood")?
         std.sys.Stdio.write_out("${repo.full_name} has ${repo.stargazers_count} stars\n")?
     }
@@ -39,15 +39,42 @@ test "a repository is read from the response" {
 }
 ```
 
-`http.Client.Host` is for `main`: it brings the network, DNS, certificates, a task pool and the rest of `std.sys.Host`. Other functions only declare `needs { http.Client }`. In a test, `http.Client.Stub(.empty())` needs no host services. It answers with the replies you add through `http.ClientStubCtrl`, or list in its `ClientStubConfig`. A request that matches none of them gets the stub's default reply, or fails if you didn't set one. `filter_status_ok` turns any status outside 200 to 299 into an error.
+`http.Client.Host` is for `main`: it brings `std.sys.Host`, `std.tasks.PoolTasks`, uncached `http.DnsLookup` and `http.Client.Live`. `tls.Tls` has no default layer, so also provide a backend: `tls.awslc.Sys, tls.awslc.Live` (from `tls.awslc` with `allow_ffi: true`, trusted native code; it does not need `crypto.awslc`) for real apps, `tls.Unaudited` (pure Blood, unaudited) for tests, or `tls.Disabled` to reject TLS connections. Other functions only declare `needs { http.Client }`. In a test, `http.Client.Stub(.empty())` needs no host services. It answers with the replies you add through `http.ClientStubCtrl`, or list in its `ClientStubConfig`. A request that matches none of them gets the stub's default reply, or fails if you didn't set one. `filter_status_ok` turns any status outside 200 to 299 into an error.
 
-Timeouts and size limits belong to the request. To send single requests without a task pool, provide `ClientFetch` instead of `http.Client.Host`:
+To customize transport policy (such as `allow_http` and `allow_private_ips` for a local endpoint, or `max_idle_per_host`) while keeping keep-alive connection pooling and streaming responses, provide `http.Client.Reactor` instead of `http.Client.Host`. Place `http.HostLookup.Cached(ttl_ns)` to the right of `http.DnsLookup` to cache DNS answers for `ttl_ns` nanoseconds (it seeds its map from `std.sys.Random` and can fail with `std.sys.IoError`):
 
 ```blood
 namespace app
 
 pub fn main() fails { http.ClientError, std.sys.IoError } {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+    let cfg = http.ClientReactorConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_idle_per_host: 16,
+    }
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        http.DnsLookup,
+        http.HostLookup.Cached(60_000_000_000),
+        http.Client.Reactor(cfg),
+    } {
+        let req = http.ClientRequest.get("http://localhost:8080/health")
+        let resp = http.Client.execute(req)?
+        std.sys.Stdio.write_out("${resp.status}\n")?
+    }
+}
+```
+
+Timeouts and size limits belong to the request. `ClientFetch` is one-shot: it opens a fresh connection per request (no pooling or keep-alive reuse) and buffers the full response body (no streaming). Use it only for single requests without a task pool; if you need custom `allow_http` or `allow_private_ips` with connection reuse or streaming, use `http.Client.Reactor` above:
+
+```blood
+namespace app
+
+pub fn main() fails { http.ClientError, std.sys.IoError } {
+    provide { std.sys.Host, tls.awslc.Sys, tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
         let req = http.ClientRequest.get("https://example.com/")
             .with_timeout(http.ClientTimeout { total_ms: 5_000 })
             .with_max_response_bytes(64 * 1024)
@@ -184,7 +211,7 @@ Head limits default to 8 KiB (`Config.max_head`) and 32 fields (`Config.max_head
 
 ## HTTP/2
 
-For HTTPS the client verifies the certificate and requires ALPN `h2`; cleartext prior knowledge requires `H2Policy { allow_http: true }`; private addresses opt in separately. The dialer connects to IPv4 only; synchronous `HostLookup` is outside the deadline.
+For HTTPS the client verifies the certificate and requires ALPN `h2`; cleartext prior knowledge requires `H2Policy { allow_http: true }`; private addresses opt in separately. The dialer connects to IPv4 and IPv6; synchronous `HostLookup` is outside the deadline.
 
 Call `socket.next(deadline)` until streams complete; match replies by stream ID. `Informational` is not final, `Reset` ends one exchange, `GoAway` reports the last stream the peer might have processed, and a nonzero `H2Error.stream` is local. Close after a connection/transport error or EOF; drain with `drain`, finish active streams, `flush`, then `close`.
 
@@ -209,4 +236,4 @@ TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStrea
 blood test pkg/http/
 ```
 
-Caveats: TLS and cryptography are pre-alpha and unaudited; WebSocket handshakes use `std.crypto` even without TLS. `ClientFetch` is single-hop and dials IPv4 only. gRPC framing and compression live outside `pkg/http`.
+Caveats: TLS and cryptography are pre-alpha and unaudited; WebSocket handshakes use `std.crypto` even without TLS. `ClientFetch` is single-hop and dials IPv4 and IPv6. gRPC framing and compression live outside `pkg/http`.

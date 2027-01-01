@@ -45,7 +45,7 @@ Every type is `@repr(C)` with little-endian limb ordering (`limbs[0]` holds bits
   - Fixed-width arrays: `from_be_bytes`, `from_le_bytes`, `to_be_bytes`, `to_le_bytes`.
   - Slices: `from_be_slice` / `from_le_slice` (0..=BYTES, zero-extended, fails `std.Overflow` if longer), `from_be_slice_exact` / `from_le_slice_exact` (exact length, fails `std.Malformed { at: min(bytes.len(), BYTES) }`), `write_be_into` / `write_le_into` (fails `std.Overflow` if buffer is too small).
   - Text parsing: `parse` (optional `0x`/`0X`, `0b`/`0B`, or `0o`/`0O` prefix, else decimal), `parse_dec`, `parse_hex` (optional `0x`/`0X`), `parse_radix` (`2..=36`), `parse_bytes_radix`. Syntax errors always fail `std.Malformed { at }`; valid out-of-range values fail `std.Overflow`.
-  - Formatting into caller buffers: `format_dec_into`, `format_hex_lower_into`, `format_hex_upper_into`, `to_hex_bytes_lower`, `to_hex_bytes_upper`. `std.Show` formats canonical decimal without intermediate heap allocation.
+  - Formatting into caller buffers: `format_dec_into`, `format_hex_into`, `to_hex_bytes` (both hex helpers take `case: std.enc.Case = .Lower`). `std.Show` formats canonical decimal without intermediate heap allocation.
 
 ## Example
 

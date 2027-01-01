@@ -1,0 +1,434 @@
+/// Repository staging, containment checks, probe-file rewriting, and std-store sealing
+/// for `blood-dev bench-blood-test`.
+namespace bdev
+
+priv const TEST_BENCH_TAR_MAX_ENTRIES: u64 = 100_000u64
+priv const TEST_BENCH_TAR_MAX_FILE_BYTES: u64 = 67_108_864u64
+priv const TEST_BENCH_TAR_MAX_TOTAL_BYTES: u64 = 1_073_741_824u64
+
+priv struct TestBenchCorpus {
+    priv use_git_archive: bool,
+    priv git_bin: str,
+    priv oid: str,
+    priv short_commit: str,
+    priv git_env: Vec<str>,
+}
+
+/// Runs `git --no-replace-objects <args...>` under `test_bench_capture_bounded` with `git_env`.
+priv fn test_bench_git_capture(
+    work: str, git_bin: str, repo: str, git_env: Vec<str>, args: [str],
+    timeout_sec: u64, watch: Option<std.sys.SignalWatcher>,
+) -> (u64, str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { BenchDie } {
+    let gargs: Vec<str> = ci_git_args(args)
+    let argv: Vec<str> = Vec.with_capacity(gargs.len() + 1u64)
+    argv.push(git_bin.clone())
+    for a in gargs { argv.push(a.clone()) }
+    test_bench_capture_bounded(work, "git", argv.view_of(), repo, git_env, timeout_sec, watch)?
+}
+
+priv fn test_bench_safe_rm(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if (try std.sys.Fs.lstat(path)) is .Err(_) { return }
+    tls_bogo_make_writable_rec(path, 0u64)
+    ci_remove_tree_quiet(path)
+}
+
+priv fn test_bench_close_work(move td: std.r#test.TempDir) needs { std.sys.Fs } {
+    tls_bogo_make_writable_rec(td.path(), 0u64)
+    std.r#test.TempDir.close_quiet(move td)
+}
+
+priv fn test_bench_write_file(path: str, text: str) needs { std.sys.Fs } fails { BenchDie } {
+    try { write_regular_atomic(path, text)? } catch {
+        err => fail test_bench_tool_err_to_die(err),
+    }
+}
+
+priv fn test_bench_copy_file(src: str, dst: str) needs { std.sys.Fs } fails { BenchDie } {
+    try { let _ = std.sys.Fs.copy_file(src, dst)? } catch {
+        std.sys.IoError { kind, .. } => fail bench_die("cannot copy ${bdev_escape_path(src)} ($kind)"),
+    }
+}
+
+priv fn test_bench_mkdir_all(path: str) needs { std.sys.Fs } fails { BenchDie } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, .. } => fail bench_die("cannot create directory ${bdev_escape_path(path)} ($kind)"),
+    }
+}
+
+/// Returns true iff `dir` is a directory containing a non-empty regular file `sysroot.k2`.
+priv fn test_bench_has_valid_sysroot(dir: str) -> bool needs { std.sys.Fs } {
+    if !bench_is_dir(dir) { return false }
+    match bench_stat(std.path.join(dir, "sysroot.k2")) {
+        .Some(st) => (st.kind is .File) && st.len > 0u64,
+        .None => false,
+    }
+}
+
+priv fn test_bench_require_dir_id(path: str, label: str) -> std.sys.FileId needs { std.sys.Fs } fails { BenchDie } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { kind, .. } => fail bench_die("cannot inspect $label ($kind)"),
+    }
+    match bootstrap_require_file_id(st, path) {
+        .Ok(id) => id,
+        .Err(msg) => fail bench_die(bdev_escape_diag(msg)),
+    }
+}
+
+/// Fail-closed lexical and `FileId` overlap check between resolved `repo` and `cand`.
+/// When `allow_cand_contains_repo` is true (used for `TMPDIR`, e.g. `/tmp` holding `/tmp/repo`),
+/// only `cand == repo` and `cand` inside `repo` are rejected; otherwise both directions fail.
+priv fn test_bench_check_no_overlap(
+    repo: str, cand: str, label: str, allow_cand_contains_repo: bool,
+) needs { std.sys.Fs } fails { BenchDie } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let cand_real: str = iu_resolve_or_die(cand, "cannot resolve $label")?
+    let repo_id: std.sys.FileId = test_bench_require_dir_id(repo, "repository")?
+    let cand_id: std.sys.FileId = test_bench_require_dir_id(cand_real, label)?
+    let cand_anc: Vec<std.sys.FileId> = match bootstrap_ancestor_ids(cand_real, flavor) {
+        .Ok(ids) => ids,
+        .Err(msg) => fail bench_die(bdev_escape_diag(msg)),
+    }
+    if bootstrap_path_same_or_under(repo, cand_real, flavor) || cand_id == repo_id || cand_anc.contains(repo_id) {
+        fail bench_die("$label must not be or lie inside the repository")
+    }
+    if !allow_cand_contains_repo {
+        if std.path.is_root_in(flavor, cand_real) { fail bench_die("$label must not be filesystem root") }
+        let repo_anc: Vec<std.sys.FileId> = match bootstrap_ancestor_ids(repo, flavor) {
+            .Ok(ids) => ids,
+            .Err(msg) => fail bench_die(bdev_escape_diag(msg)),
+        }
+        if bootstrap_path_same_or_under(cand_real, repo, flavor) || repo_anc.contains(cand_id) {
+            fail bench_die("$label must not contain the repository")
+        }
+    }
+}
+
+priv fn test_bench_detect_corpus(
+    repo: str, work: str, timeout_sec: u64, watch: Option<std.sys.SignalWatcher>,
+) -> TestBenchCorpus needs { IuRunner } fails { BenchDie } {
+    let git_env: Vec<str> = ci_git_isolated_env()
+    // Keep the shared GIT_* allowlist strict while honoring caller-supplied discovery ceilings
+    // so non-git --repo fixtures nested under a checkout do not bind to the enclosing repo.
+    if std.sys.Env.var("GIT_CEILING_DIRECTORIES") is .Some(ceiling) && !ceiling.is_empty() {
+        git_env.push("GIT_CEILING_DIRECTORIES=$ceiling")
+    }
+    let git_opt: Option<str> = std.sys.which("git", .AllowScripts)
+    let limit: u64 = test_bench_probe_timeout_sec(timeout_sec)
+    let is_git: bool = if (try std.sys.Fs.lstat(std.path.join(repo, ".git"))) is .Ok(_) {
+        true
+    } else if git_opt is .Some(gb) {
+        let (rc, out) = test_bench_git_capture(work, gb, repo, git_env, ["rev-parse", "--is-inside-work-tree"], limit, watch)?
+        rc == 0u64 && out.trim() == "true"
+    } else {
+        false
+    }
+    if !is_git {
+        return TestBenchCorpus { use_git_archive: false, git_bin: "", oid: "", short_commit: "", git_env }
+    }
+    let .Some(git_bin) = git_opt else {
+        fail bench_die("git metadata present in ${bdev_escape_path(repo)} but git is not installed")
+    }
+    let (oid_rc, oid_out) = test_bench_git_capture(
+        work, git_bin, repo, git_env, ["rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"], limit, watch,
+    )?
+    let oid: str = oid_out.trim()
+    if oid_rc != 0u64 || !ci_is_commit_oid(oid) {
+        fail bench_die("failed to resolve git HEAD commit in ${bdev_escape_path(repo)}")
+    }
+    let (sh_rc, sh_out) = test_bench_git_capture(work, git_bin, repo, git_env, ["rev-parse", "--short=12", oid.clone()], limit, watch)?
+    let short_commit: str = sh_out.trim()
+    if sh_rc != 0u64 || short_commit.is_empty() {
+        fail bench_die("failed to abbreviate $oid")
+    }
+    TestBenchCorpus { use_git_archive: true, git_bin, oid, short_commit, git_env }
+}
+
+/// Removes `*.base` entries copied during the non-git worktree fallback (`copy_tree_filtered`
+/// matches exact leaf names only).
+priv fn test_bench_prune_base_files(root: str) needs { std.sys.Fs } fails { BenchDie } {
+    let stack: Vec<str> = [root.clone()]
+    while !stack.is_empty() {
+        let .Ok(dir) = (try stack.pop()) else { break () }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+            std.sys.IoError { kind, .. } => fail bench_die("cannot list staged directory ($kind)"),
+        }
+        for e in entries {
+            let child: str = std.path.join(dir, e.name)
+            if e.name.ends_with(".base") {
+                try { std.sys.Fs.remove_tree(child)? } catch {
+                    std.sys.IoError { kind, .. } => fail bench_die("cannot prune staged .base entry ($kind)"),
+                }
+            } else if e.kind is .Dir {
+                stack.push(child)
+            }
+        }
+    }
+}
+
+/// Stages `rel` (or the entire repository when `rel` is empty) into `dst` from `git archive`
+/// at the pinned HEAD commit, falling back to a filtered worktree copy outside git repos.
+priv fn test_bench_copy_tree_clean(
+    ctx: TestBenchContext, rel: str, dst: str, step: u64, watch: Option<std.sys.SignalWatcher>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { BenchDie } {
+    iu_check_signals(watch)?
+    test_bench_mkdir_all(dst)?
+    let label: str = if rel.is_empty() { "repository" } else { rel.clone() }
+    if ctx.corpus.use_git_archive {
+        let tar_path: str = std.path.join(ctx.work, "tmp/stage-$step.tar")
+        ci_remove_tree_quiet(tar_path)
+        defer ci_remove_tree_quiet(tar_path)
+        let spec: str = if rel.is_empty() { ctx.corpus.oid.clone() } else { "${ctx.corpus.oid}:${rel}" }
+        let (rc, _) = test_bench_git_capture(
+            ctx.work, ctx.corpus.git_bin, ctx.repo, ctx.corpus.git_env,
+            ["archive", "--format=tar", "--output=$tar_path", spec],
+            ctx.cfg.timeout_sec, watch,
+        )?
+        if rc != 0u64 {
+            fail bench_die("git archive ${ctx.corpus.short_commit} failed for $label (rc=$rc)")
+        }
+        let limits: GitArchiveLimits = GitArchiveLimits {
+            max_entries: TEST_BENCH_TAR_MAX_ENTRIES,
+            max_file_bytes: TEST_BENCH_TAR_MAX_FILE_BYTES,
+            max_total_bytes: .Some(TEST_BENCH_TAR_MAX_TOTAL_BYTES),
+        }
+        if unpack_git_archive_tar(tar_path, dst, limits, .AllRegular, .Default) is .Err(msg) {
+            fail bench_die("failed to unpack git archive for $label: ${bdev_escape_diag(msg)}")
+        }
+    } else {
+        let src: str = if rel.is_empty() { ctx.repo.clone() } else { std.path.join(ctx.repo, rel) }
+        try { copy_tree_filtered(src, dst, [".blood", ".git", "target"], .Reject)? } catch {
+            std.sys.IoError { kind, .. } => fail bench_die("failed to stage $label ($kind)"),
+        }
+        test_bench_prune_base_files(dst)?
+    }
+}
+
+priv fn test_bench_stage_app_ws(
+    mut ctx: TestBenchContext, app_rel: str, dst: str, watch: Option<std.sys.SignalWatcher>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { BenchDie } {
+    for member in ["pkg/verify", "pkg/regex", app_rel.clone()] {
+        ctx.step_id += 1u64
+        test_bench_copy_tree_clean(ctx, member, std.path.join(dst, member), ctx.step_id, watch)?
+    }
+    let ws: str = "Workspace { members: [\"pkg/verify\", \"pkg/regex\", \"$app_rel\"] }\n"
+    test_bench_write_file(std.path.join(dst, "workspace.blood"), ws)?
+}
+
+priv fn test_bench_stage_pkg(
+    mut ctx: TestBenchContext, pkg: TestBenchPkg, watch: Option<std.sys.SignalWatcher>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { BenchDie } {
+    let dst: str = std.path.join(ctx.work, "src/${test_bench_pkg_key(pkg)}")
+    if bench_is_dir(dst) { return }
+    match pkg {
+        .Toml => {
+            ctx.step_id += 1u64
+            test_bench_copy_tree_clean(ctx, "pkg/toml", dst, ctx.step_id, watch)?
+        },
+        .Bwc => {
+            ctx.step_id += 1u64
+            test_bench_copy_tree_clean(ctx, "apps/bwc", dst, ctx.step_id, watch)?
+        },
+        .Bsed => test_bench_stage_app_ws(mut ctx, "apps/bsed", dst, watch)?,
+        .Bjq => test_bench_stage_app_ws(mut ctx, "apps/bjq", dst, watch)?,
+        .Batch12 => {
+            test_bench_mkdir_all(dst)?
+            test_bench_write_file(
+                std.path.join(dst, "package.blood"),
+                "Package {\n    name: \"batch12\"\n    src: \".\"\n}\n",
+            )?
+            for i in 0u64..=10u64 {
+                let nn: str = if i < 10u64 { "0$i" } else { "$i" }
+                let exp: u64 = 100u64 + i
+                let body: str = "namespace batch12\n\npub fn m${nn}_val(x: u64) -> u64 { x + ${i}u64 }\ntest \"batch12_m${nn}\" { assert m${nn}_val(100u64) == ${exp}u64 }\n"
+                test_bench_write_file(std.path.join(dst, "m${nn}.blood"), body)?
+            }
+            test_bench_write_file(
+                std.path.join(dst, "m11_tests.blood"),
+                "namespace batch12\n\npub fn m11_val(x: u64) -> u64 { x + 11u64 }\ntest \"batch12_m11\" { assert m11_val(1u64) == 12u64 }\n",
+            )?
+        },
+    }
+    let base_dst: str = std.path.join(ctx.work, "bases/${test_bench_pkg_key(pkg)}.base")
+    test_bench_copy_file(test_bench_edit_target(pkg, dst), base_dst)?
+}
+
+priv fn test_bench_edit_target(pkg: TestBenchPkg, ws: str) -> str {
+    std.path.join(ws, test_bench_pkg_edit_rel(pkg))
+}
+
+/// Deterministic LCG expected value matching `blood_bench_fold(seed)`.
+priv fn test_bench_lcg_expected(seed: u64) -> u64 {
+    let v: u64 = seed % 65_536u64
+    for _ in 0u64..64u64 {
+        v = (v * 1_664_525u64 + 1_013_904_223u64) % 65_536u64
+    }
+    let n: u64 = seed + 10u64
+    let t: u64 = (n * (n + 1u64)) / 2u64
+    (v * 31u64 + t * 17u64) % 65_536u64
+}
+
+/// Rewrites `file_path` from the private `base_path` copy, appending the stable helper and
+/// single-line `blood_bench_probe` test. When `top_comment` is non-empty, inserts it right after
+/// the first `namespace ` line (shifting every subsequent span).
+priv fn test_bench_write_probe(base_path: str, file_path: str, seed: u64, top_comment: str)
+    needs { std.sys.Fs } fails { BenchDie }
+{
+    let base_text: str = match bench_read_text(base_path) {
+        .Ok(t) => t,
+        .Err(kind) => fail bench_die("cannot read probe base ${bdev_escape_path(base_path)} ($kind)"),
+    }
+    let out: str = ""
+    if !top_comment.is_empty() {
+        let done: bool = false
+        for line in bench_lines(base_text) {
+            out.push(line)
+            out.push("\n")
+            if !done && line.starts_with("namespace ") {
+                out.push("// $top_comment\n")
+                done = true
+            }
+        }
+        if !done { out.push("// $top_comment\n") }
+    } else {
+        out.push(base_text)
+    }
+    let exp: u64 = test_bench_lcg_expected(seed)
+    out.push("\npriv fn blood_bench_fold(seed: u64) -> u64 {\n")
+    out.push("    let v: u64 = seed % 65536u64\n")
+    out.push("    let i: u64 = 0u64\n")
+    out.push("    while i < 64u64 { v = (v * 1664525u64 + 1013904223u64) % 65536u64; i = i + 1u64 }\n")
+    out.push("    let n: u64 = seed + 10u64\n")
+    out.push("    (v * 31u64 + ((n * (n + 1u64)) / 2u64) * 17u64) % 65536u64\n")
+    out.push("}\n")
+    out.push("test \"blood_bench_probe\" { assert blood_bench_fold(${seed}u64) == ${exp}u64 }\n")
+    test_bench_write_file(file_path, out)?
+}
+
+priv fn test_bench_probe_byte_offset(file_path: str) -> i64 needs { std.sys.Fs } {
+    let .Ok(text) = bench_read_text(file_path) else { return -1i64 }
+    let off: u64 = 0u64
+    for line in bench_lines(text) {
+        if line.contains("test \"blood_bench_probe\"") { return off.to_i64() }
+        off += line.len() + 1u64
+    }
+    -1i64
+}
+
+priv fn test_bench_ws_comment_for(n: u64) -> str {
+    "bench-ws-${n}-${std.text.repeat(".", (n % 97u64) + 1u64)}"
+}
+
+priv fn test_bench_clone_dir(src: str, dst: str, label: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { BenchDie }
+{
+    test_bench_safe_rm(dst)
+    try { copy_tree_filtered(src, dst, [], .Reject)? } catch {
+        std.sys.IoError { kind, .. } => fail bench_die("cannot clone staged $label ($kind)"),
+    }
+}
+
+priv fn test_bench_clone_ws(work: str, pkg: TestBenchPkg, dst: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { BenchDie }
+{
+    let key: str = test_bench_pkg_key(pkg)
+    test_bench_clone_dir(std.path.join(work, "src/$key"), dst, "workspace $key")?
+}
+
+/// Restores `dst_path` from `base_path`, inserting `    let _ = <seq>u64` right after the first
+/// `pub fn main() -> u8 {` line. Returns `false` if the anchor is absent or writing fails.
+priv fn test_bench_apply_self_edit(base_path: str, dst_path: str, seq: u64) -> bool needs { std.sys.Fs } {
+    let .Ok(base_text) = bench_read_text(base_path) else { return false }
+    let out: str = ""
+    let done: bool = false
+    for line in bench_lines(base_text) {
+        out.push(line)
+        out.push("\n")
+        if !done && line == "pub fn main() -> u8 {" {
+            out.push("    let _ = ${seq}u64\n")
+            done = true
+        }
+    }
+    if !done { return false }
+    (try test_bench_write_file(dst_path, out)) is .Ok(())
+}
+
+priv fn test_bench_git_has_path(
+    ctx: TestBenchContext, rel: str, watch: Option<std.sys.SignalWatcher>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { BenchDie } {
+    let (rc, out) = test_bench_git_capture(
+        ctx.work, ctx.corpus.git_bin, ctx.repo, ctx.corpus.git_env,
+        ["ls-tree", "--name-only", ctx.corpus.oid.clone(), "--", rel.clone()],
+        test_bench_probe_timeout_sec(ctx.cfg.timeout_sec), watch,
+    )?
+    if rc != 0u64 {
+        fail bench_die("git ls-tree failed for $rel at ${ctx.corpus.short_commit} (rc=$rc)")
+    }
+    !out.trim().is_empty()
+}
+
+/// Seals a HEAD-matched `std-store` when neither `--std-store` nor `BLOOD_STD_STORE` was supplied,
+/// falling back to a sibling `std-store/` next to `blood` when the repo has no `std/package.blood`.
+priv fn test_bench_ensure_std_store(
+    mut ctx: TestBenchContext, watch: Option<std.sys.SignalWatcher>,
+) needs { IuRunner } fails { BenchDie } {
+    if ctx.std_store.is_some() { return }
+    let has_std: bool = if ctx.corpus.use_git_archive {
+        test_bench_git_has_path(ctx, "std/package.blood", watch)?
+    } else {
+        bench_is_file(std.path.join(ctx.repo, "std/package.blood"))
+    }
+    if has_std {
+        let es_src: str = std.path.join(ctx.work, "std-src")
+        let es_out: str = std.path.join(ctx.work, "std-store")
+        let es_home: str = std.path.join(ctx.work, "h/std-seal")
+        let es_log: str = std.path.join(ctx.work, "logs/std-seal.log")
+        test_bench_safe_rm(es_src); test_bench_safe_rm(es_out); test_bench_safe_rm(es_home)
+        test_bench_mkdir_all(es_src)?
+        test_bench_ensure_home_dirs(es_home)?
+        ctx.step_id += 1u64
+        test_bench_copy_tree_clean(ctx, "std", std.path.join(es_src, "std"), ctx.step_id, watch)?
+        if ctx.corpus.use_git_archive {
+            if test_bench_git_has_path(ctx, "package.blood", watch)? {
+                let (show_rc, show_out) = test_bench_git_capture(
+                    ctx.work, ctx.corpus.git_bin, ctx.repo, ctx.corpus.git_env,
+                    ["show", "${ctx.corpus.oid}:package.blood"],
+                    test_bench_probe_timeout_sec(ctx.cfg.timeout_sec), watch,
+                )?
+                if show_rc != 0u64 {
+                    fail bench_die("git show failed for package.blood at ${ctx.corpus.short_commit} (rc=$show_rc)")
+                }
+                test_bench_write_file(std.path.join(es_src, "package.blood"), show_out)?
+            }
+        } else {
+            let root_pkg: str = std.path.join(ctx.repo, "package.blood")
+            if bench_is_file(root_pkg) {
+                test_bench_copy_file(root_pkg, std.path.join(es_src, "package.blood"))?
+            }
+        }
+        test_bench_write_file(std.path.join(es_src, "workspace.blood"), "Workspace { members: [\"std\"] }\n")?
+        test_bench_note("sealing HEAD std-store into ${bdev_escape_path(es_out)}")
+        let env: Vec<str> = test_bench_child_env(ctx.base_env.view_of(), .Some("0"), es_home, "", .None)
+        let res: TestBenchExec = test_bench_run_bounded(
+            [ctx.blood_bin.clone(), "build", "--std-store", es_out.clone()],
+            es_src, env, .File { path: es_log.clone() }, .MergeStdout,
+            ctx.cfg.timeout_sec, watch,
+        )?
+        test_bench_safe_rm(es_src); test_bench_safe_rm(es_home)
+        if res.rc != 0u64 || !test_bench_has_valid_sysroot(es_out) {
+            let tail: str = bdev_escape_diag(test_bench_log_tail(es_log))
+            fail bench_die_code(1u8, "failed to seal HEAD std-store (rc=${res.rc}): $tail")
+        }
+        ctx.std_store = .Some(es_out)
+        ctx.std_store_source = if ctx.corpus.use_git_archive { "sealed-head" } else { "sealed-worktree" }
+        return
+    }
+    if (try std.path.parent(ctx.blood_bin)) is .Ok(bin_dir) {
+        let sib: str = std.path.join(bin_dir, "std-store")
+        if test_bench_has_valid_sysroot(sib) {
+            ctx.std_store = .Some(sib)
+            ctx.std_store_source = "sibling"
+            return
+        }
+    }
+    fail bench_die("no --std-store supplied, no std/ in repo, and no sibling std-store next to ${bdev_escape_path(ctx.blood_bin)}")
+}

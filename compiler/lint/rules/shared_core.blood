@@ -1,0 +1,245 @@
+/// Opt-in `lexicon` whole-branch `shared_core_fan_in` rule (`Style` / `Advice` / `WholeBranch`,
+/// gated on `LintConfig.lexicon`; also covers `blood`/`blood.*` when `LintConfig.blood_repo` is
+/// set).
+///
+/// Flags a non-public helper function that is thinly wrapped by 3 or more same-package public
+/// functions. Each selected public function is inspected independently by `shared_core_target_row`
+/// (returning the `subject.env` row of its single wrapped callee); the lint driver checks
+/// same-package non-public visibility, groups wrappers by helper across the selected set, and
+/// emits one finding anchored on the helper via `shared_core_finding`.
+namespace blood.lint;
+
+priv const SHARED_CORE_FAN_IN_MIN: u64 = 3u64
+priv const SHARED_CORE_MAX_SHOWN: u64 = 5u64
+priv const SHARED_CORE_MAX_LIST_BYTES: u64 = 200u64
+priv const SHARED_CORE_MAX_SETUP_LETS: u64 = 4u64
+
+/// Whether `cfg` enables `shared_core_fan_in`.
+@inline
+pub fn shared_core_enabled(cfg: LintConfig) -> bool {
+    cfg.lexicon && !LintConfig.is_allowed(cfg, .SharedCoreFanIn)
+}
+
+/// Whether `shared_core_fan_in` may report a finding on a non-public helper at `path` with
+/// declared `label`.
+@inline
+pub fn shared_core_covers_helper(cfg: LintConfig, path: str, label: str) -> bool {
+    shared_core_enabled(cfg)
+        && !uw_is_test_file(path)
+        && (cfg.blood_repo || !sn_is_blood_ns(label))
+}
+
+@inline
+priv fn is_bound_local(bound: [str], name: str) -> bool {
+    for item in bound {
+        if item == name { return true }
+    }
+    false
+}
+
+@inline
+priv fn is_trivial_ctor_name(name: str) -> bool {
+    leaf_eq(name, "new")
+        || leaf_eq(name, "default")
+        || leaf_eq(name, "defaults")
+        || leaf_eq(name, "empty")
+}
+
+/// Whether a call is a 0-argument trivial constructor (`new`, `default`, `defaults`, or `empty`).
+priv fn is_zero_arg_ctor_call(
+    subject: LintSubject,
+    call_id: u64,
+    callee: std.meta.Def,
+    has_member: bool,
+    member: str,
+    args: Vec<std.meta.CallArg>,
+) -> bool {
+    if !args.is_empty() { return false }
+    if has_member { return is_trivial_ctor_name(member) }
+    if ab_resolve_call_env_row(subject, call_id, callee, false) is .Some(row) {
+        if row < subject.env.names.len() {
+            let name = blood.ingest.vis_label(subject.env.names[row])
+            if name != "" { return is_trivial_ctor_name(name) }
+        }
+    }
+    if slot_name_idx(subject, callee) is .Some(at) && subject.presentation is .Some(pres) {
+        return is_trivial_ctor_name(blood.ingest.vis_label(pres.slots[at]))
+    }
+    false
+}
+
+/// Whether `expr` is a constant or mode value: a filled default (literal, negated numeric literal,
+/// `[]`, `.None`, `T {}`), a payload-free enum variant (such as `.Strict`), a 0-arg trivial
+/// constructor call (such as `Options.default()`), or a `const` definition reference.
+priv fn is_const_or_mode_expr(subject: LintSubject, expr: std.meta.Expr) -> bool {
+    let exprs = subject.def.exprs
+    if ab_is_filled_default_arg(exprs, std.meta.CallArg { convention: .Read, value: expr }) {
+        return true
+    }
+    let peeled = id_peel_block_move(exprs, expr)
+    if peeled.id >= exprs.len() { return false }
+    match exprs[peeled.id] {
+        .EnumInit { fields, .. } => fields.is_empty()
+        .Call { callee, has_member, member, args, .. } => {
+            is_zero_arg_ctor_call(subject, peeled.id, callee, has_member, member, args)
+        }
+        .Def { target, .. } => {
+            ab_def_ref_env_row(subject, target) is .Some(row)
+                && subject.env.sig_view(row).node is .Const
+        }
+        _ => false
+    }
+}
+
+/// Whether `value` is a trivial leading `let` initializer in a thin wrapper.
+priv fn is_thin_setup_expr(subject: LintSubject, value: std.meta.Expr, bound: [str]) -> bool {
+    let exprs = subject.def.exprs
+    let peeled = id_peel_block_move(exprs, value)
+    if peeled.id >= exprs.len() { return false }
+    match exprs[peeled.id] {
+        .Param { .. } => true
+        .Local { name } => is_bound_local(bound, name)
+        _ => is_const_or_mode_expr(subject, peeled)
+    }
+}
+
+/// Whether `arg` is a forwarded parameter, a bound trivial local (under any convention), or a
+/// non-`mut` constant/mode argument.
+priv fn is_thin_call_arg(subject: LintSubject, arg: std.meta.CallArg, bound: [str]) -> bool {
+    let exprs = subject.def.exprs
+    let peeled = id_peel_block_move(exprs, arg.value)
+    if peeled.id >= exprs.len() { return false }
+    match exprs[peeled.id] {
+        .Param { .. } => true
+        .Local { name } => is_bound_local(bound, name)
+        _ => !(arg.convention is .Inout) && is_const_or_mode_expr(subject, peeled)
+    }
+}
+
+/// Whether a block tail following the single wrapped call is unit or one of the bound trivial
+/// locals (for example `core(..., mut doc)?; doc`).
+priv fn is_trivial_tail(exprs: Vec<std.meta.ExprNode>, tail: std.meta.Expr, bound: [str]) -> bool {
+    let peeled = id_peel_block_move(exprs, tail)
+    if peeled.id >= exprs.len() { return false }
+    match exprs[peeled.id] {
+        .Unit | .Lit { lit: .Unit } => true
+        .Block { stmts, has_tail: false, .. } => stmts.is_empty()
+        .Local { name } => is_bound_local(bound, name)
+        _ => false
+    }
+}
+
+/// Return the `subject.env` row index of the single wrapped helper `fn` when `subject` is a
+/// qualifying thin `pub fn` wrapper under `cfg`. The caller verifies that the resolved row is a
+/// same-package, non-public function.
+pub fn shared_core_target_row(subject: LintSubject, cfg: LintConfig) -> Option<u64> {
+    if !shared_core_enabled(cfg) || !(subject.visibility is .Public) || uw_is_test_file(subject.path) {
+        return .None
+    }
+    if !lexicon_covers_subject(cfg, subject) { return .None }
+    let .Fn { func } = subject.def.kind else { return .None }
+    if func.intrinsic is .Some || func.export_name is .Some { return .None }
+    if !func.pre.is_empty() || !func.post.is_empty() { return .None }
+
+    let label = subject.label()
+    if label == "" || is_internal_or_rt_label(label) { return .None }
+    let leaf = leaf_start(label)
+    if str_starts_with_at(label, leaf, "c_") { return .None }
+
+    let exprs = subject.def.exprs
+    let cur = id_peel_block_move(exprs, func.body)
+    let bound: Vec<str> = []
+    for _ in 0u64..SHARED_CORE_MAX_SETUP_LETS {
+        if cur.id >= exprs.len() { return .None }
+        let .Let { value, name, body, .. } = exprs[cur.id] else { break }
+        if name == "" || !is_thin_setup_expr(subject, value, bound.view_of()) { return .None }
+        bound.push(name.clone())
+        cur = id_peel_block_move(exprs, body)
+    }
+    if cur.id >= exprs.len() { return .None }
+
+    let call_expr = match exprs[cur.id] {
+        .Block { stmts, has_tail, tail } => {
+            if stmts.len() != 1u64 { return .None }
+            if has_tail && !is_trivial_tail(exprs, tail, bound.view_of()) { return .None }
+            id_peel_block_move(exprs, stmts[0])
+        }
+        _ => cur
+    }
+    if call_expr.id >= exprs.len() { return .None }
+    if exprs[call_expr.id] is .Propagate { value } {
+        call_expr = id_peel_block_move(exprs, value)
+        if call_expr.id >= exprs.len() { return .None }
+    }
+
+    let .Call { callee, has_member, args, .. } = exprs[call_expr.id] else { return .None }
+    for arg in args {
+        if !is_thin_call_arg(subject, arg, bound.view_of()) { return .None }
+    }
+
+    let .Some(row) = ab_resolve_call_env_row(subject, call_expr.id, callee, has_member) else {
+        return .None
+    }
+    if row >= subject.env.sig_count() || row >= subject.env.names.len() { return .None }
+    if !(subject.env.sig_view(row).node is .Fn) { return .None }
+    let callee_label = blood.ingest.vis_label(subject.env.names[row])
+    if callee_label == "" || callee_label == label { return .None }
+    if ab_adds_scalar_or_endian_slot(label, leaf, callee_label) { return .None }
+    .Some(row)
+}
+
+/// Format a sorted, deduplicated wrapper list capped at `SHARED_CORE_MAX_SHOWN` entries and
+/// `SHARED_CORE_MAX_LIST_BYTES` bytes (before the trailing `, +K more` suffix), always showing at
+/// least one name truncated on a UTF-8 boundary when it alone exceeds the byte cap.
+priv fn format_wrapper_list(unique: [str]) -> str {
+    let out = ""
+    let shown = 0u64
+    let limit = std.num.min(unique.len(), SHARED_CORE_MAX_SHOWN)
+    for i in 0u64..limit {
+        let name = unique[i]
+        if i == 0u64 {
+            if name.len() + 2u64 > SHARED_CORE_MAX_LIST_BYTES {
+                let cut = std.text.floor_char_boundary(name, SHARED_CORE_MAX_LIST_BYTES - 5u64)
+                out.push("`")
+                out.push(name[0u64..cut])
+                out.push("...`")
+            } else {
+                out.push("`")
+                out.push(name)
+                out.push("`")
+            }
+            shown = 1u64
+        } else {
+            if out.len() + name.len() + 4u64 > SHARED_CORE_MAX_LIST_BYTES { break }
+            out.push(", `")
+            out.push(name)
+            out.push("`")
+            shown += 1u64
+        }
+    }
+    let rem = unique.len() - shown
+    if rem > 0u64 {
+        out.push(", +${rem} more")
+    }
+    out
+}
+
+/// Build the `shared_core_fan_in` finding anchored on `helper_key` when `wrappers` holds at least
+/// 3 distinct public wrapper labels.
+pub fn shared_core_finding(helper_key: str, helper_label: str, wrappers: [str]) -> Option<LintFinding> {
+    if wrappers.len() < SHARED_CORE_FAN_IN_MIN { return .None }
+    let unique: Vec<str> = [w.clone() for w in wrappers]
+    unique.sort()
+    unique.dedup()
+    let count = unique.len()
+    if count < SHARED_CORE_FAN_IN_MIN { return .None }
+    let list = format_wrapper_list(unique.view_of())
+    .Some(LintFinding {
+        rule: .SharedCoreFanIn,
+        severity: rule_meta(.SharedCoreFanIn).severity,
+        def_name: helper_key.clone(),
+        site: .Decl { part: .Header },
+        message: "private helper `${helper_label}` is thinly wrapped by ${count} public functions (${list})",
+        suggestion: .Some("consider consolidating into fewer entry points with defaulted parameters or an options struct (or keep separate when each name carries a distinct contract)"),
+    })
+}

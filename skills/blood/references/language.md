@@ -41,16 +41,16 @@ called on the type's name; a resource opens with `T.open`.
 
 ## Visibility
 
-Write `pub` on items and `pub struct` fields other files use. Under the planned `pub`-only rule,
-bare top-level items will be package-private, bare struct fields `(pkg, ns)`-private, and `@sealed`
-will mark sealed traits and services. Today bare items still parse as public, so do not leave new
-local helpers bare: write `priv` on hidden items/fields, and keep existing `priv` unless changing
-lookup. A trait's own same-home primary `@deriver` may emit its `priv fn` ops (calls stay sealed).
+Write `pub` on items and `pub struct` fields other files use. Bare items still parse as public
+(planned: pkg-private items, `(pkg, ns)`-private fields); mark hidden items/fields `priv` and keep
+existing `priv` unless changing lookup. Bare `@sealed` seals a `trait` (`impl`), non-extern
+`service` (`layer L: S`; `provide` and `layer X = { ... }` stay open) or `struct` (literals, `..`,
+patterns) to its exact home; `pub` fields stay readable/writable (keep invariant fields `priv`). A
+trait's same-home primary `@deriver` may impl its own `@sealed` trait or `priv fn` ops (calls stay sealed).
 
-Each package can declare `p.helper` once, whether the declaration is `priv`, `pub` or bare.
-Changing files or visibility does not make a second declaration legal. Rename one side of a
-`duplicate_definition` (`load --allow-partial` was removed). Local variables may
-shadow top-level names, and `Left.get` and `Right.get` are different names.
+Each package can declare `p.helper` once (`priv`, `pub` or bare); changing files or visibility
+does not allow a second. Rename one side of a `duplicate_definition`. Locals may shadow top-level
+names, and `Left.get` and `Right.get` are distinct.
 
 In `namespace p`, `helper()` can use a sibling file's `priv fn helper` in the same package.
 A different package may have its own private helper or export that name, but it cannot use
@@ -229,11 +229,11 @@ fn checked(n: u64) -> u64 fails { TooBig } {
 }
 ```
 
-A `catch` must cover every failure the body can raise, or end with `_ => ?`/`_ => v`. `|` joins
-alternative patterns within one error type or across distinct error types (with matching bindings).
-A last arm `e => ...` catches what the earlier arms leave. If that's one error type, `"$e"` prints it
-(with `Show`). If it's several, `e` can only be raised again (`fail e`), so give each type its own
-arm: `std.sys.IoError { path, kind } => ...`.
+A `catch` must cover every raised failure, or end with `_ => ?`/`_ => v`. `|` joins patterns within
+one error type or across distinct types (matching bindings). A last `e => ...` catches the rest; for
+one type, `"$e"` prints it (`Show`); for several, only `fail e` works, so match each type:
+`e: E => ...` (whole struct/enum; `fail e` keeps trace), `_: E => ...` (discard), or
+`std.sys.IoError { path, kind } => ...` / `E.Variant => ...`. Bare enum `E =>` is rejected.
 Prefer naming expected error types and re-propagating the rest with `_ => ?`: `SilentCatch` and
 `EmptyCatchSwallow` warn on catch-alls that drop the failure (and on arms returning `()` or `""`).
 A `main` ends in a `try` that prints a real message; an uncaught failure only prints `blood failure:`.
@@ -502,7 +502,7 @@ list which failed with concrete value diffs (e.g. `"one" != "two"`, truncated wh
 - **Resources & files:** `linear` `std.os.{Fd, DirFd}` and `std.ReadMap` (`Fs.{mmap_ro_os, mmap_ro_fd}`, `std.os.mmap_ro`), `BorrowedFd`, `Fs.write_atomic`, symlink-safe `std.os.remove_all` -> `blood show --docs std.sys.Fs std.sys.Fs.write_atomic std.os.remove_all`.
 - **Layout, SIMD, FFI & derives:** `std.mem.size_of<T>()`, `std.mem.align_of<T>()`, `@align(N)`, `std.sync.CachePadded<T>`, `@repr(C|transparent|uN|iN)` and `@repr(C, uN|iN)`, `f16`, `std.simd`, WASM32 `--target`, `--emit cdylib`/`--emit staticlib` with `--emit-header` (`blood guide ffi`), and `@derive(Copy, Eq, Ord, Hash, Show, Default, std.SoA, std.Draw, bind.Pack, cli.Command, abi.C, abi.Metal)` (`std.SoA` emits `{T}.SoA` with `priv std.Vec<F>` columns sealed to `T`'s home namespace, `{T}.SoA.View` via `view_of`/`view_of_mut`, `{T}.SoA.Ref` via `get_view`, `{T}.SoA.Iter` via `iter`/`next`, `push(move v)`, `pop() -> Option<T>`, `swap_remove(i) -> T fails { NotFound }`, `set(i, move v) fails { NotFound }`, `new`/`with_capacity`/`len`/`is_empty`/`reserve`/`clear`/`truncate`, and `Default`). Use `abi.C` for C FFI declarations/headers and `abi.Metal` for raw 3D or custom shaders (desktop/iOS UIs use `pkg/ui`).
 - **WASM32:** single-threaded (`Tasks.width() == 1`; `PoolTasks` runs inline with no OS threads). `--target wasm32-unknown-unknown` (`wasm32`) is freestanding; `wasm32-wasip1` (`wasm32-wasi`, `wasi`, `wasip1`) supports `std.sys.Stdio` I/O. SIMD128 defaults on (`BLOOD_CPU=-mno-simd128` disables). Linker: `wasm-ld` (`$BLOOD_WASM_LD`); `ld_flags`: `blood guide ffi`.
-- **Native UI:** `pkg/ui/app` (`ui.app.run`, `ui.app.Runner`) for desktop, `ui.App<Msg>` via `ui.ios.Surface<Msg>` / `ui.web.Surface<Msg>` for iOS/Wasm, and shared `pkg/ui` (`ui.Scene.step`, `ui.Window`, `ui.FakeShell`, `ui.kit.*` in `pkg/ui/kit/`); `pkg/tui` over slab-free `pkg/terminal` (`terminal.Screen`, `pkg/ui/tokens`). UI and TUI call sites use scoped builders; manual `open_*`/`begin_*`/`end` calls belong only inside primitive builders -> `blood guide ui`.
+- **Native UI:** `pkg/ui/app` (`ui.app.run`, `ui.app.Runner`) for desktop, `ui.App<Msg>` via `ui.ios.Surface<Msg>` / `ui.web.Surface<Msg>` for iOS/Wasm, and shared `pkg/ui` (`ui.Scene.step`, `ui.Window`, `ui.FakeShell`, `ui.kit.*` in `pkg/ui/kit/`); `pkg/tui` over slab-free `pkg/terminal` (`terminal.Screen`, `pkg/ui/tokens`). UI and TUI call sites use scoped builders; manual `open_*`/`begin_*`/`end` calls belong only inside primitive builders -> `blood guide ui` / `tui`.
 - **Generic derives, concurrency & verification:** generic `Eq`/`Show` derives (`skills/blood/examples/tour.blood`); `scope`/`all`/`race`/`race_ok`/`fork`, `PoolTasks` (threads; inline on `wasm32`) & `Tasks.Deterministic` (`par_map`, `par_for`, `par_for_chunks_mut`, `par_map_dynamic`), linear `Task<T, E>`, `CancelToken`, `std.sync.{Shared, Mutex, WaitFlag}`; `std.Tape` + `@derive(std.Draw)`, `pkg/verify`, typed holes `?N: Type`, `blood test --trace` / `--fuzz`.
 
 ## Etiquette

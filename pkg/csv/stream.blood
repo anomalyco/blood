@@ -125,7 +125,9 @@ priv fn compact_reader_amortized(mut r: StreamReader, appending: bool) {
 /// compaction across interleaved `feed`/`next_row` calls stays amortized `O(n)` while leaving the
 /// retained consumed prefix at the start of [[StreamReader.buffer]] below `max(4 KiB, unread)` at
 /// each `feed`. Any `Row` spans taken from [[StreamReader.buffer]] before this call are invalidated.
+/// Calls after [[StreamReader.finish]] are ignored so `Eof` stays final.
 pub fn StreamReader.feed(mut r: StreamReader, chunk: [u8]) {
+    if r.eof { return }
     compact_reader_amortized(mut r, chunk.len > 0)
     if chunk.len > 0 {
         r.buf.push_bytes(chunk)
@@ -151,48 +153,60 @@ priv fn seed_probe(mut r: StreamReader, data: [u8], from: u64) {
 }
 
 @inline
-priv fn pull_row<B: FieldSink>(mut r: StreamReader, mut buf: B) -> StreamStep fails { Error } {
+priv fn pull_ready(mut r: StreamReader) -> Option<StreamStep> {
     let data = r.buf.view_of()
-    let prev_at = r.cur.at
-    let prev_line = r.cur.line
-    if prev_at >= data.len {
-        return if r.eof { .Eof } else { .NeedMore }
+    if r.cur.at >= data.len {
+        return .Some(if r.eof { .Eof } else { .NeedMore })
     }
     if !r.eof && r.probe_active {
         if probe_record(data, r.probe_at, r.opts, mut r.probe) is .None {
             r.probe_at = data.len
-            return .NeedMore
+            return .Some(.NeedMore)
         }
         r.probe_active = false
     }
-    let row_opts = exact_line_opts(r.opts)
+    .None
+}
+
+@inline
+priv fn pull_step<B: FieldSink>(
+    data: [u8], opts: Options, base_offset: u64, eof: bool, mut cur: Cursor, mut buf: B,
+) -> Option<Row> fails { Error } {
+    let prev_at = cur.at
+    let prev_line = cur.line
     let stepped: Option<Row> = try {
-        r.cur.scan_row(data, row_opts, mut buf)?
+        cur.scan_row(data, exact_line_opts(opts), mut buf)?
     } catch {
         Error.UnclosedQuote { line, offset } => {
-            if !r.eof {
-                reset_cursor(mut r.cur, prev_at, prev_line)
-                seed_probe(mut r, data, prev_at)
-                return .NeedMore
+            if !eof {
+                reset_cursor(mut cur, prev_at, prev_line)
+                return .None
             }
-            fail Error.UnclosedQuote { line, offset: offset + r.base_offset }
+            fail Error.UnclosedQuote { line, offset: offset + base_offset }
         },
         e => {
-            reset_cursor(mut r.cur, prev_at, prev_line)
-            fail Error.shifted(e, r.base_offset)
+            reset_cursor(mut cur, prev_at, prev_line)
+            fail Error.shifted(e, base_offset)
         },
     }
-    match stepped {
-        .None => if r.eof { .Eof } else { .NeedMore },
-        .Some(row) => {
-            if !row_is_complete(data, row.next, r.opts, r.eof) {
-                reset_cursor(mut r.cur, prev_at, prev_line)
-                seed_probe(mut r, data, prev_at)
-                return .NeedMore
-            }
-            .Row(row)
-        },
+    if stepped is .Some(row) && !row_is_complete(data, row.next, opts, eof) {
+        reset_cursor(mut cur, prev_at, prev_line)
+        return .None
     }
+    stepped
+}
+
+@inline
+priv fn pull_row<B: FieldSink>(mut r: StreamReader, mut buf: B) -> StreamStep fails { Error } {
+    if pull_ready(mut r) is .Some(step) { return step }
+    let prev_at = r.cur.at
+    let data = r.buf.view_of()
+    if pull_step(data, r.opts, r.base_offset, r.eof, mut r.cur, mut buf)? is .Some(row) {
+        return .Row(row)
+    }
+    if r.eof { return .Eof }
+    seed_probe(mut r, data, prev_at)
+    .NeedMore
 }
 
 /// Pull the next complete record into `spans` (cleared first), reusing the cached 64-byte SIMD
@@ -223,6 +237,7 @@ pub fn StreamReader.skip_comments(mut r: StreamReader, marker: u8) -> bool {
         if stop == data.len || (data[stop] == '\r' && stop + 1 == data.len && !r.eof) {
             reset_cursor(mut r.cur, stop, r.cur.line)
             r.in_comment = !r.eof
+            r.probe_active = false
             r.plain_checked = 0
             r.plain_dirty = false
             return r.eof
@@ -230,6 +245,7 @@ pub fn StreamReader.skip_comments(mut r: StreamReader, marker: u8) -> bool {
         let next = if data[stop] == '\r' { skip_cr(data, stop) } else { stop + 1 }
         reset_cursor(mut r.cur, next, r.cur.line + 1)
         r.in_comment = false
+        r.probe_active = false
         r.plain_checked = 0
         r.plain_dirty = false
     }
@@ -245,20 +261,31 @@ pub fn StreamReader.scan_row<S: FieldSink>(mut r: StreamReader, mut sink: S) -> 
             return .Row(row)
         }
     }
-    let pending = stream_state_new()
-    let step = pull_row(mut r, mut pending)?
-    match step {
-        .Row(row) => {
-            if unesc is .Decode && !pending.all_plain && r.ubuf.scratch.len() < SCRATCH_INIT {
+    if pull_ready(mut r) is .Some(step) { return step }
+    stream_state_clear(mut r.state)
+    let prev_at = r.cur.at
+    let data = r.buf.view_of()
+    let got = try {
+        pull_step(data, r.opts, r.base_offset, r.eof, mut r.cur, mut r.state)?
+    } catch {
+        e => { stream_state_clear(mut r.state); fail e },
+    }
+    match got {
+        .Some(row) => {
+            if unesc is .Decode && !r.state.all_plain && r.ubuf.scratch.len() < SCRATCH_INIT {
                 grow_scratch(mut r.ubuf.scratch, SCRATCH_INIT)
             }
-            let data = r.buf.view_of()
             let sc = r.ubuf.scratch.slice_mut(0, r.ubuf.scratch.len())
-            flush_buf(mut pending, mut sink, data, r.opts, unesc, mut sc, mut r.ubuf.overflow)
+            flush_buf(mut r.state, mut sink, data, r.opts, unesc, mut sc, mut r.ubuf.overflow)
             FieldSink.on_row(mut sink, row)
             .Row(row)
         },
-        other => other,
+        .None => {
+            stream_state_clear(mut r.state)
+            if r.eof { return .Eof }
+            seed_probe(mut r, data, prev_at)
+            .NeedMore
+        },
     }
 }
 
@@ -286,7 +313,8 @@ priv fn drain_sink_with<S: FieldSink>(mut r: StreamReader, mut sink: S, unesc: U
 }
 
 /// Stream `chunk` directly into `sink` via the unified linear 64-byte SIMD scanner with zero-copy
-/// on full chunks (carrying only the incomplete trailing record across boundaries).
+/// on full chunks (carrying only the incomplete trailing record across boundaries). After
+/// [[StreamReader.finish]], `chunk` is ignored and only already-buffered bytes are drained.
 @inline
 pub fn StreamReader.feed_sink<S: FieldSink>(mut r: StreamReader, chunk: [u8], mut sink: S) -> ScanStats fails { Error } {
     feed_chunk(mut r, chunk, mut sink, .Fields)?
@@ -294,11 +322,13 @@ pub fn StreamReader.feed_sink<S: FieldSink>(mut r: StreamReader, chunk: [u8], mu
 
 /// Count complete records, using the block counter on fresh input and the same incremental
 /// probe as feed_sink for straddling rows. Finish with finish_count to include the final row.
+/// After [[StreamReader.finish]], `chunk` is ignored and only already-buffered bytes are counted.
 pub fn StreamReader.feed_count(mut r: StreamReader, chunk: [u8]) -> u64 fails { Error } {
     let skip = NoopSink {}
     feed_chunk(mut r, chunk, mut skip, .Count)?.rows
 }
 
+/// Mark EOF and count any remaining trailing record.
 pub fn StreamReader.finish_count(mut r: StreamReader) -> u64 fails { Error } {
     let skip = NoopSink {}
     r.finish_sink(mut skip)?.rows
@@ -321,7 +351,7 @@ priv fn feed_chunk<S: FieldSink>(mut r: StreamReader, chunk: [u8], mut sink: S, 
 @inline
 priv fn feed_carry<S: FieldSink>(mut r: StreamReader, chunk: [u8], mut sink: S, delivery: Delivery, unesc: Unescape, mut direct: u64) -> ScanStats fails { Error } {
     direct = chunk.len
-    if chunk.len == 0 {
+    if chunk.len == 0 || r.eof {
         return drain_sink_with(mut r, mut sink, unesc)?
     }
     compact_reader(mut r)
@@ -509,7 +539,8 @@ priv fn finish_direct(mut r: StreamReader, rem: [u8], head: ScanStats, res: Pref
     ScanStats { rows: head.rows + res.rows, fields: head.fields + res.fields, line: res.line }
 }
 
-/// Mark EOF and flush any remaining trailing record into `sink`.
+/// Mark EOF and flush any remaining trailing record into `sink`. Earlier fields of a failing final
+/// row may still be passed to `on_field` before the error is returned.
 pub fn StreamReader.finish_sink<S: FieldSink>(mut r: StreamReader, mut sink: S) -> ScanStats fails { Error } {
     let unesc = unescape_mode(sink)
     r.eof = true

@@ -12,7 +12,7 @@ Thread-safe Prometheus-compatible counters, gauges, histograms, labeled metric f
 | `FloatGauge` | `gauge` (`f64`) | Linearizable lock-free floating-point gauge supporting negative values, `-0.0`, `+Inf`, `-Inf`, and `NaN`. |
 | `Histogram` | `histogram` (`f64`) | Lock-free histogram with finite strictly increasing upper bounds plus implicit `+Inf` (`observe`, `count`, `sum`, `bounds`, `snapshot`). Stores non-cumulative per-bucket counts and computes prefix sums at scrape time so cumulative buckets are always monotonically non-decreasing and `le="+Inf"` always equals `_count` (when emitted), even under concurrent observations. |
 | `CounterVec`, `FloatCounterVec`, `GaugeVec`, `FloatGaugeVec`, `HistogramVec` | Labeled families | Dynamic label-value series (`inc`/`add`/`set`/`dec`/`sub`/`observe`, `get`, `get_or_create`, `remove`, `clear`, `len`, `label_names`). Flat open-addressed `[str]` lookup table over a contiguous label pool (zero per-series `Vec<str>` allocations), 16-byte flattened metric slots, adaptive 64-stripe per-thread reader caches activated automatically on mutex contention (`gen`-versioned for linearizable `remove`/`clear` invalidation), lazily cached Prometheus label strings, and dirty-tracked deterministic sorted export order. |
-| `Registry` | Registry & exporter | Thread-safe collection with optional `<prefix>_` name prefix and constant labels (`new`, `with_prefix`, `with_const_labels`, `with_config`, `register_*`, `register_*_with_labels`, convenience constructors, `unregister`, `contains`, `len`, `gather`, `export_prometheus`, `export_prometheus_into`, `export_openmetrics`, `export_openmetrics_into`). |
+| `Registry` | Registry & exporter | Thread-safe collection with optional `<prefix>_` name prefix and constant labels (`new`, `with_config` taking `Registry.Config`, `register` for any sealed `Metric` handle with optional `labels`, convenience constructors, `unregister`, `contains`, `len`, `gather`, `export_prometheus`, `export_prometheus_into`, `export_openmetrics`, `export_openmetrics_into`). |
 
 ## Validation & Exposition Compliance
 
@@ -32,7 +32,7 @@ Thread-safe Prometheus-compatible counters, gauges, histograms, labeled metric f
 All metric handles and `Registry` are structurally linear (`Portable + Shareable`):
 
 - Pass handles by read borrow directly into scoped parallel workers (`scope { fork { c.inc() } }`).
-- Call `.share()` to create an additional reference-counted handle for unstructured sharing or registration, and `.close()` (typically via `defer`) to release each handle cleanly with zero leaks.
+- Call `.share()` to create an additional reference-counted handle for unstructured sharing (`Registry.register` borrows and shares the handle internally), and `.close()` (typically via `defer`) to release each handle cleanly with zero leaks.
 
 ## Scope & Limitations
 

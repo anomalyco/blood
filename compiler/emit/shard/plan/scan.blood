@@ -226,13 +226,27 @@ priv fn emit_cache_resolved_from_dec(prog: blood.query.ClosedBundle, cu: blood.q
     cache.insert(cu.id, rc)
 }
 
-/// Target OS key byte folded into `emit_unit_scan_key_into` (`0..=3` for known targets, `255`
-/// for synthetic bundles with no valid triple).
+/// Distinct scan-cache OS key byte for Apple app targets (outside `0..=3` and `255`).
+priv const EMIT_SCAN_OS_KEY_APPLE_APP: u8 = 4u8
+
+/// Target OS key byte for `emit_unit_scan_key_into` (`0..=3` OS tags, `4` Apple app, `255` none).
 priv fn emit_target_os_key_byte(triple: str) -> u8 {
     match compiler.target_from_triple(triple) {
-        Option.Some(on) => compiler.target_os_tag(on)
+        Option.Some(on) => if compiler.target_profile(on).is_apple_app() {
+            EMIT_SCAN_OS_KEY_APPLE_APP
+        } else { compiler.target_os_tag(on) }
         Option.None => 255u8
     }
+}
+
+/// Local `refs` index of `std.rt.is_apple_app`, or `.None` when absent.
+priv fn emit_apple_app_ref_def(refs: Vec<Option<blood.link.DefRef>>) -> Option<u32> {
+    for i in 0..refs.len() {
+        if refs[i] is .Some(.Unit { id: .Symbol { sym } }) && sym == compiler.APPLE_APP_SYM {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
 }
 
 /// Target-pruned reachability summary for `f` on `target`: records only callees and `CCall`
@@ -250,7 +264,14 @@ priv fn emit_target_reach_scan(
     let target_bit = emit_target_os_bit_opt(target)
     let binds_objc = false
     let live_opt = match target {
-        Option.Some(on) => compiler.target_live_blocks(f, types, on)
+        Option.Some(on) => {
+            // Fold only on Apple app targets: native/dev.blood (macOS/Linux) consumes fn_units
+            // without target_dead_units and does not fold is_apple_app() in dev_prune or leaves.
+            let app_def: Option<u32> = if compiler.target_profile(on).is_apple_app() {
+                emit_apple_app_ref_def(refs)
+            } else { .None }
+            compiler.target_live_blocks(f, types, on, app_def)
+        }
         Option.None => Option<Vec<bool>>.None
     }
     match live_opt {
@@ -312,6 +333,7 @@ priv fn emit_target_reach_scan(
 /// decode fault still surfaces during lowering, and synthetic test bundles stay intact).
 priv fn emit_target_row_allowed(cu: blood.query.FinalUnit, target_bit: u8) -> bool {
     if target_bit == 0u8 { return true }
+    assert !cu.is_lazy()
     let mask: u8 = try {
         let (f, _) = emit_decode_unit_body_only(cu.unit)?
         f.target_mask
@@ -488,7 +510,7 @@ priv fn TargetDeadWalk.seed_roots(mut w: TargetDeadWalk, prog: blood.query.Close
         TargetDeadWalk.mark_live(w.index, prog.unit_by_id, uid, mut w.work)
     }
     if !w.ir_hook_rows.is_empty() {
-        let target_bit = blood.target_os_bit(emit_target_os_key_byte(prog.target))
+        let target_bit = emit_target_os_bit_opt(compiler.target_from_triple(prog.target))
         for k in 0..w.ir_hook_rows.len() {
             let row_index = w.ir_hook_rows[k]
             if w.work.has_seen(row_index) { continue }
@@ -682,10 +704,14 @@ priv fn emit_scan_flags(prog: blood.query.ClosedBundle, const_by_hash: Map<blood
 }
 
 /// Whether `value` is an Objective-C binding symbol (prefixed selector, super, class, or block),
-/// `blood_objc_try` guard, `objc_exception_throw`, or Apple block/autorelease-pool hook.
+/// plain `objc_msgSend*` dispatch or `objc_retain`/`objc_release`, `blood_objc_try` guard,
+/// `objc_exception_throw`, or Apple block/autorelease-pool hook.
 priv fn emit_symbol_binds_objc(value: str) -> bool {
     blood.ffi_binding_objc(blood.ffi_binding(value))
         || compiler.is_objc_try_symbol(value)
+        || compiler.is_objc_msg_send_symbol(value)
+        || value == "objc_retain"
+        || value == "objc_release"
         || value == "objc_exception_throw"
         || compiler.objc_block_c_sig(value) is .Some(_)
 }
@@ -884,6 +910,41 @@ priv fn emit_collect_nominals(mut prog: blood.query.ClosedBundle, nominal_labels
     (nominals, nom_label_rows)
 }
 
+@derive(Copy, Eq)
+priv enum WithCapEmptyShape {
+    No
+    Buf
+    Struct { lid: blood.link.LayoutId }
+}
+
+/// Shared ABI/size prefilter for [[emit_unit_with_capacity_empty]] and lazy-body prefetch before
+/// [[emit_finish_direct_input_with]] so only `fn(u64) -> buf | struct` candidates decode a body.
+priv fn emit_with_capacity_empty_shape(
+    cu: blood.query.FinalUnit, abi: blood.link.CalleeAbi, has_failure: bool,
+) -> WithCapEmptyShape {
+    if has_failure || cu.unit.stub_marks is .Some { return .No }
+    if cu.body_len() > DIRECT_LEAF_MAX_BODY_BYTES { return .No }
+    if abi.params.len() != 1 || !(abi.params[0].convention is .Read | .Move) { return .No }
+    let pty = abi.params[0].ty.to_u64()
+    let rty = abi.return_type.to_u64()
+    if pty >= abi.types.len() || rty >= abi.types.len() { return .No }
+    if !(abi.types[pty] is .Scalar { scalar: .U64 }) { return .No }
+    match abi.types[rty] {
+        .Buf => .Buf
+        .Struct { def: abi_def } => {
+            if abi_def.to_u64() >= abi.defs.len() { .No } else { .Struct { lid: abi.defs[abi_def.to_u64()] } }
+        }
+        _ => .No
+    }
+}
+
+priv fn emit_nominal_is_single_buf_struct(nom: blood.link.NominalLayout) -> bool {
+    let .Struct { fields, types: ntypes, interior_mut, .. } = nom else { return false }
+    if fields.len() != 1 || interior_mut { return false }
+    let nf0 = fields[0].ty.to_u64()
+    nf0 < ntypes.len() && ntypes[nf0] is .Buf
+}
+
 /// Proves `cu` satisfies [[compiler.body_is_with_capacity_empty_in]] (or, for struct wrappers,
 /// [[compiler.body_is_with_capacity_empty_wrapper]]) against the finalized `nominals` table.
 /// Pre-filters on infallible `fn(u64) -> buf<T> | single-field-buf-struct` so only the handful of
@@ -909,32 +970,23 @@ priv fn emit_unit_with_capacity_empty(
     mut nom_idx: Map<blood.link.LayoutId, u64>,
     mut nom_indexed: bool,
 ) -> bool {
-    if has_failure || cu.unit.stub_marks is .Some { return false }
-    if cu.unit.unit.body.len() > DIRECT_LEAF_MAX_BODY_BYTES { return false }
-    if abi.params.len() != 1 || !(abi.params[0].convention is .Read | .Move) { return false }
-    let pty = abi.params[0].ty.to_u64()
-    let rty = abi.return_type.to_u64()
-    if pty >= abi.types.len() || rty >= abi.types.len() { return false }
-    if !(abi.types[pty] is .Scalar { scalar: .U64 }) { return false }
-    match abi.types[rty] {
+    match emit_with_capacity_empty_shape(cu, abi, has_failure) {
         .Buf => {
+            assert !cu.is_lazy()
             let f = (try blood.link.decode_unit_body(cu.unit)).ok() ?? return false
             compiler.body_is_with_capacity_empty_in(f, cu.unit.unit.types, [])
         }
-        .Struct { def: abi_def } => {
-            if abi_def.to_u64() >= abi.defs.len() { return false }
-            let lid = abi.defs[abi_def.to_u64()]
+        .Struct { lid } => {
             if !nom_indexed {
                 nom_idx = emit_direct_nominal_index(nominals)
                 nom_indexed = true
             }
             let .Some(ni) = nom_idx.lookup(lid) else { return false }
+            if !emit_nominal_is_single_buf_struct(nominals[ni]) { return false }
             let .Struct { fields, field_ranges, types: ntypes, repr, align, linear, interior_mut, copy, .. } = nominals[ni] else {
                 return false
             }
-            if fields.len() != 1 || interior_mut { return false }
-            let nf0 = fields[0].ty.to_u64()
-            if nf0 >= ntypes.len() || !(ntypes[nf0] is .Buf) { return false }
+            assert !cu.is_lazy()
             let f = (try blood.link.decode_unit_body(cu.unit)).ok() ?? return false
             let utypes = cu.unit.unit.types
             if f.return_type.to_u64() >= utypes.len() { return false }
@@ -951,7 +1003,7 @@ priv fn emit_unit_with_capacity_empty(
             }
             compiler.body_is_with_capacity_empty_wrapper(f, utypes, sd, ntypes)
         }
-        _ => false
+        .No => false
     }
 }
 
@@ -977,13 +1029,16 @@ priv fn emit_build_frozen_table(
     for k in compiler.sorted_text(prog.rt_by_name.keys_view()) { if prog.rt_by_name.get_cloned(k) is Option.Some(id) { rt_by_name.push(FrozenRtNameEntry { name: k.clone(), id }) } }
     let callees: Vec<FrozenCalleeEntry> = Vec.with_capacity(prog.units.len())
     let blame_hashes: Vec<(blood.link.UnitId, compiler.SymbolHash)> = []
+    let blame_memo = Map.new<str, compiler.SymbolHash>()
     let has_step = step_impure.len() > 0
     let nom_idx = Map.new<blood.link.LayoutId, u64>()
     let nom_indexed = false
     for i in 0..prog.units.len() {
         let uid = prog.units[i].id
         if uid is blood.link.UnitId.Symbol { sym } {
-            let bh = compiler.symbol_blame_hash(prog.units[i].unit.symbol, sym)
+            let bh = compiler.symbol_blame_hash_with_memo(
+                prog.units[i].unit.symbol, sym, mut blame_memo,
+            )
             if bh != sym { blame_hashes.push((uid, bh)) }
         }
         let rc = if drain_cache { cache.remove(uid) ?? emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? } else { emit_resolve_callee_with(prog, i, const_by_hash, mut cache)? }

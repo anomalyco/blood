@@ -390,3 +390,90 @@ Every non-`_into` `escape_*` helper returns a `str` (`escape_css_value` also dec
   leading ASCII bytes `<= 0x20`, preserves valid `%XX` and safe RFC 3986 URL bytes, and
   percent-encodes all other bytes. Wrap with `escape_attr` (or `escape_attr_unquoted_into`) before
   writing into HTML markup so `&colon;` or `&#58;` cannot decode into `:`.
+
+## Tolerant parser and flat-arena DOM
+
+Alongside the sealed builder types, `pkg/html` includes a separate tolerant HTML tokenizer,
+bounded flat-arena tree builder, and iterative traversal helpers. It reuses this package's
+WHATWG character-reference decoder (`decode_entities_into`, no second entity table) and the
+shared HTML tag lists (`HTML_VOID_TAGS`, `RAW_TEXT_TAGS`, `RCDATA_TAGS`), and does no I/O,
+FFI, or external entity loading.
+
+```blood
+let tree: html.Tree = html.parse(bytes)?
+let arena: [html.Node] = tree.nodes()
+let all_text: str = tree.text_content(0)
+if tree.find_first(0, "script") is .Some(script_id) {
+    let embedded_json: str = tree.text_content(script_id)
+}
+if tree.find_first(0, "textarea") is .Some(textarea_id) {
+    let default_value: str = tree.text_content(textarea_id)
+}
+```
+
+- `parse(data: [u8], options: ParseOptions = ParseOptions {}) -> Tree fails { ParseError }`
+  parses UTF-8 HTML bytes. `ParseOptions` defaults to 16 MiB of input (`max_input_bytes`),
+  262,144 total nodes (`max_nodes`), 262,144 total attributes (`max_attrs`), and nesting depth
+  128 (`max_depth`).
+- `Tree.attr(id, name) -> Option<view str>`, `Tree.has_attr(id, name) -> bool`,
+  `Tree.children(id) -> [u64]`, `Tree.find_first(id, tag) -> Option<u64>`,
+  `Tree.nodes() -> [Node]`, `Tree.title() -> Option<view str>`,
+  `Tree.text_content(id) -> str`, and `Tree.walk(id, visit)`. `Tree.attr()`, `Tree.nodes()`, and
+  `Tree.title()` borrow from the tree without cloning. `Tree` is produced only by `parse` as a
+  valid acyclic tree; node 0 is the document root. Traversals are iterative. Out-of-range node
+  ids are safe: lookups return `.None`/`false`/`[]`/`""` and `Tree.walk` visits nothing.
+- `Node { kind, tag, text, attrs, children }` exposes `Node.Kind.Document | Element | Text`;
+  attributes are decoded into `Node.Attr { name, value }` with lowercase names. Duplicate
+  attribute names (after ASCII lowercasing) are dropped by `parse`, keeping the first occurrence,
+  matching `Tree.attr`.
+- Character references in text and RCDATA decode with `DecodeContext.Data`; attribute values
+  decode with `DecodeContext.Attribute`. Use `decode_entities`/`decode_entities_in` for
+  standalone decoding.
+
+### Parsing behavior
+
+- Input is checked against `max_input_bytes`, validated as UTF-8
+  (`ParseError.InvalidUtf8 { at }`), and a leading UTF-8 BOM is stripped.
+- The parser is tolerant rather than an HTML5 tree-construction algorithm: it accepts
+  comments, declarations, CDATA, quoted/unquoted/boolean attributes, void and self-closing tags,
+  decodes entities in text and attributes, and implies closing of `p` (button scope), `li`,
+  `dt`/`dd`, `option`/`optgroup`, `td`/`th`, `tr`, `thead`/`tbody`/`tfoot`,
+  `caption`/`colgroup` before the next table part, and an open `head` on `body`. Implied
+  closes stay inside their HTML5 scope boundaries (`li`/`dt`/`dd` stop at special containers,
+  table tags stop at their enclosing `table`/`tr`/section boundary), so nested tables stay nested
+  and `li` directly inside `menu`/`nav`/`section`/`td` stays nested rather than escaping.
+  End tags other than `</template>` never close elements outside the nearest open `table`.
+  Per-frame scope masks keep implied closing O(1) when no target is open and amortized O(1) per
+  popped frame. Void elements follow the shared WHATWG §13.1.2 `HTML_VOID_TAGS` list.
+- `script`, `style`, `iframe`, `xmp`, `noembed`, and `noframes` are raw text elements: their
+  element node keeps content in `Node.text` without markup parsing or entity decoding.
+- `title` and `textarea` are RCDATA elements: their element node keeps content in
+  `Node.text`, decoded for character references but not parsed as child markup.
+  `Tree.title()` returns the first title element's text in pre-order (including an empty title).
+- One newline right after `<pre>`, `<listing>`, or `<textarea>` is dropped, as in HTML5.
+- `template` and `noscript` are preserved as ordinary elements whose contents are parsed into
+  child nodes. This keeps their text and markup queryable; it does not implement an HTML5
+  template-contents fragment or the scripting-dependent raw-text mode for `noscript`.
+- `Tree.text_content(id)` concatenates the node text and every descendant's text, including
+  all raw text/RCDATA content and template/noscript children; `<br>` contributes a newline.
+- Element nesting depth is bounded by `ParseOptions.max_depth` (default 128; root document node
+  is depth 0), including raw text/RCDATA element nodes. Exceeding it fails
+  `ParseError.DepthLimit { limit }`. Total nodes (root, elements, and text nodes) are bounded by
+  `ParseOptions.max_nodes` (default 262,144) and fail `ParseError.NodeLimit { limit }`. Total
+  parsed attributes (duplicates included) are bounded by `ParseOptions.max_attrs` (default
+  262,144) and fail `ParseError.AttrLimit { limit }` before duplicate names are dropped.
+  Iterative construction and traversal avoid call-stack growth when a caller selects a large
+  custom `max_depth`. Closing-tag matching scans the open-element stack, so `max_depth` also
+  bounds per-end-tag work.
+
+### Parser errors and limits
+
+`ParseError` has `InputTooLarge { limit }`, `InvalidUtf8 { at }`, `NodeLimit { limit }`,
+`AttrLimit { limit }`, and `DepthLimit { limit }`. No other input is rejected; the tokenizer
+treats unknown markup as text. Raw/RCDATA end tags are matched case-insensitively at the first
+matching `</name` boundary when explicitly closed with `>` (there is no HTML5 script-data
+escaping state machine). Tag names end at ASCII whitespace, `/`, or `>`, preserving dots in
+custom names such as `<my-el.v2>`. Comments are ignored, including empty `<!---->`, abrupt
+`<!-->`/`<!--->`, and `--!>` closes; template/noscript tree shapes are simplified as described
+above. The parser is not an HTML sanitizer: attribute values, raw text, and tree shape are
+exposed as parsed, not sanitized.
