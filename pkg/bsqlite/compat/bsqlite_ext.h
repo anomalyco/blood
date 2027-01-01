@@ -20,7 +20,7 @@ extern "C" {
 #define BSQLITE_OPEN_REAL_CLOCK 0x10000000u
 #define BSQLITE_OPEN_TEMP       0x20000000u
 #ifndef BSQLITE_OPEN_FULL_ADMISSION
-#define BSQLITE_OPEN_FULL_ADMISSION 0x40000000u
+#define BSQLITE_OPEN_FULL_ADMISSION 1073741824u
 #endif
 
 /* Additional primary bsqlite status codes (negative SQLite codes). */
