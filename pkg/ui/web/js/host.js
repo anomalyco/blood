@@ -1027,19 +1027,52 @@ const getActiveSurfaces = doc => {
   if (!set) { set = new Set(); activeSurfacesByDoc.set(doc, set) }
   return set
 }
+let cachedNodeCtor = null
+let cachedParentGet = null
+let cachedNodeContains = null
+// Read Node.prototype accessors directly so named <form> controls (e.g. name="parentNode" or
+// name="contains") cannot shadow DOM traversal or create a parentNode cycle.
+const syncNodeAccessors = () => {
+  if (typeof Node !== 'function') {
+    cachedNodeCtor = cachedParentGet = cachedNodeContains = null
+    return null
+  }
+  if (cachedNodeCtor !== Node) {
+    cachedNodeCtor = Node
+    const proto = Node.prototype
+    cachedParentGet = proto ? Object.getOwnPropertyDescriptor(proto, 'parentNode')?.get ?? null : null
+    cachedNodeContains = typeof proto?.contains === 'function' ? proto.contains : null
+  }
+  return Node
+}
+const getParentNode = (node, NodeCtor) => {
+  if (NodeCtor) {
+    if (!(node instanceof NodeCtor) || !cachedParentGet) return null
+    return cachedParentGet.call(node)
+  }
+  return node.parentNode
+}
 const nodeContains = (a, b) => {
   if (!a || !b || typeof b !== 'object') return false
   if (a === b) return true
-  if (typeof Node !== 'undefined' && !(b instanceof Node)) return false
-  if (typeof a.contains === 'function') return !!a.contains(b)
-  for (let cur = b.parentNode; cur; cur = cur.parentNode) if (cur === a) return true
+  const NodeCtor = syncNodeAccessors()
+  if (NodeCtor) {
+    if (!(b instanceof NodeCtor)) return false
+    if (cachedNodeContains && a instanceof NodeCtor) return !!cachedNodeContains.call(a, b)
+  } else if (typeof a.contains === 'function') {
+    return !!a.contains(b)
+  }
+  for (let cur = getParentNode(b, NodeCtor); cur && typeof cur === 'object'; cur = getParentNode(cur, NodeCtor)) {
+    if (cur === a) return true
+  }
   return false
 }
 const nearestSurface = (surfaces, node) => {
   if (!node || typeof node !== 'object' || surfaces.size === 0) return null
   if (surfaces.has(node)) return node
-  if (typeof Node !== 'undefined' && !(node instanceof Node)) return null
-  for (let cur = node.parentNode; cur && typeof cur === 'object'; cur = cur.parentNode) {
+  const NodeCtor = syncNodeAccessors()
+  if (NodeCtor && !(node instanceof NodeCtor)) return null
+  for (let cur = getParentNode(node, NodeCtor); cur && typeof cur === 'object'; cur = getParentNode(cur, NodeCtor)) {
     if (surfaces.has(cur)) return cur
   }
   return null

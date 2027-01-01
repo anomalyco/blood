@@ -1522,10 +1522,20 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
       emitEvent(roots[0], 'pointerdown', { pointerId: 9, button: 0, isPrimary: true, clientX: 4, clientY: 4, target: leaf0, preventDefault() {} })
       emitEvent(roots[0], 'pointerup', { pointerId: 9, clientX: 4, clientY: 4, target: leaf0 })
       assert.equal(containsCalls, 0)
-      // Non-Node object with a parentNode property is ignored when global Node is defined.
+      // Non-Node objects are ignored, and <form> controls shadowing parentNode/contains cannot
+      // cycle or bypass Node.prototype traversal when global Node is defined.
       const prevNode = Object.getOwnPropertyDescriptor(globalThis, 'Node')
       try {
-        function FakeNode() {}
+        function FakeNode(parent = null) { this._parent = parent }
+        Object.defineProperty(FakeNode.prototype, 'parentNode', {
+          get() { return this._parent },
+        })
+        FakeNode.prototype.contains = function contains(other) {
+          for (let c = other; c; c = c instanceof FakeNode ? c._parent : null) {
+            if (c === this) return true
+          }
+          return false
+        }
         Object.defineProperty(globalThis, 'Node', { value: FakeNode, configurable: true, writable: true })
         let readParent = false
         const spoof = { get parentNode() { readParent = true; return roots[0] } }
@@ -1534,6 +1544,52 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
         emitEvent(env.win, 'keydown', k4)
         assert.equal(k4.prevented, false)
         assert.equal(readParent, false)
+
+        // Unrelated <form><input name="parentNode"><input name="contains"></form>.
+        let shadowReads = 0
+        const form = new FakeNode(env.body)
+        const formInput = new FakeNode(form)
+        formInput.tagName = 'INPUT'
+        Object.defineProperty(form, 'parentNode', { get() { if (++shadowReads > 3) throw new Error('shadow parentNode loop'); return formInput } })
+        Object.defineProperty(form, 'contains', { get() { shadowReads++; return formInput } })
+        env.doc.activeElement = formInput
+        const k5 = mkKey('a', formInput)
+        emitEvent(env.win, 'keydown', k5)
+        assert.equal(k5.prevented, false)
+        assert.equal(shadowReads, 0)
+
+        // Same shadowed form nested inside roots[0] still resolves to roots[0] without looping.
+        // Give roots[0]'s mock access divs FakeNode.prototype.contains (matching a real browser's
+        // native div.contains, which ignores form-control shadowing during post-key sync()).
+        const accessDivs = roots[0].children.filter(
+          n => n.classList.contains('blood-ui-access') || n.classList.contains('blood-ui-access-overlay'),
+        )
+        const savedAccessContains = accessDivs.map(n => n.contains)
+        for (const n of accessDivs) n.contains = FakeNode.prototype.contains
+        try {
+          form._parent = roots[0]
+          formInput.tagName = 'DIV'
+          const k6 = mkKey('Escape', formInput)
+          emitEvent(env.win, 'keydown', k6)
+          assert.equal(k6.prevented, true)
+          assert.equal(shadowReads, 0)
+        } finally {
+          accessDivs.forEach((n, i) => { n.contains = savedAccessContains[i] })
+        }
+
+        // Mounting a <form> whose own contains/parentNode are shadowed still rejects nesting.
+        env.doc.activeElement = null
+        form.nodeType = 1
+        form.ownerDocument = env.doc
+        await assert.rejects(() => mount(form, { wasm: '/nested-form.wasm' }), /nested/)
+        const childRoot = env.makeRoot(60, 40)
+        Object.setPrototypeOf(childRoot, FakeNode.prototype)
+        childRoot._parent = form
+        form._parent = env.body
+        const hFake = await mount(childRoot, { wasm: mod, backend: 'canvas2d' })
+        await assert.rejects(() => mount(form, { wasm: '/ancestor-form.wasm' }), /nested/)
+        hFake.destroy()
+        assert.equal(shadowReads, 0)
       } finally {
         if (prevNode) Object.defineProperty(globalThis, 'Node', prevNode)
         else delete globalThis.Node
