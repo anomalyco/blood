@@ -9,16 +9,32 @@ priv const REGION_MAX_DEPTH: u64 = 64
 
 /// Per-call memo state for `payload_can_leave`. `trail` holds active canonical nominal keys (at
 /// most `REGION_MAX_DEPTH` deep), `nom_memo` caches completed nominal bodies keyed by `row_of` or
-/// `blocker_shape` (`call/type_rule.blood`), `ty_memo` caches stored non-nominal `TyId`s, and
-/// `scoped[d]` holds LIFO undo records evicted when `trail[d]` pops.
+/// `blocker_shape` (`call/type_rule.blood`), `ty_memo` caches stored non-nominal nodes (`Array`,
+/// `Buf`, `Simd`, non-empty `Tuple`) keyed by `(fid << 32) | idx` (`fid = 0` for the body table)
+/// once `ty_steps > TY_SAME_INLINE_STEPS`, and `scoped[d]` holds LIFO undo records evicted when
+/// `trail[d]` pops.
 priv struct RegionWalk {
     priv at: blood.Site
     priv trail: Vec<u64> = []
     priv nom_memo: Map<u64, RegionWalk.Step> = Map.new()
     priv ty_memo: Map<u64, RegionWalk.Step> = Map.new()
+    priv ty_steps: u64 = 0
     priv scoped: Vec<Vec<RegionWalk.Undo>> = []
     priv next_frame_id: u32 = 1
     priv shapes: BlockerContext
+}
+
+/// Borrowed signature frame for in-frame `payload_can_leave` traversal without importing
+/// non-generic types. `args` is always concrete (no `.Rigid` arm); `bulk_tuple` is set when
+/// `args.len() > 1` and the signature table contains a generic `Named` node.
+@derive(Copy)
+priv struct RegionFrame {
+    priv types: view blood.Types
+    priv path: view blood.SlotPath
+    priv row: Option<u32>
+    priv args: view Vec<blood.TyId>
+    priv fid: u32
+    priv bulk_tuple: bool
 }
 
 @inline
@@ -107,14 +123,28 @@ priv fn region_memo_unwind(mut w: RegionWalk, depth: u64) {
     }
 }
 
-/// Inspect each field in its owner's signature frame, importing only generic or non-leaf shapes.
-priv fn region_fields(env: Env, mut s: State, frame: SigWalkFrame, fields: Vec<blood.SigField>, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+/// Inspect each field in its owner's signature frame, importing only generic nominals.
+priv fn region_fields(env: Env, mut s: State, frame: RegionFrame, fields: Vec<blood.SigField>, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
     let acc = REGION_LEAF
     for field in fields {
-        let .Some(step) = region_payload_sig(env, mut s, frame, field.ty, mut w)? else { return .None }
+        let .Some(step) = region_payload_in(env, mut s, .Some(frame), field.ty, mut w)? else { return .None }
         acc = region_merge(acc, step)
     }
     .Some(acc)
+}
+
+@inline
+priv fn region_ty_key(fid: u32, idx: u64) -> Option<u64> {
+    if fid != std.u32.MAX && idx <= std.u32.MAX.to_u64() { .Some((fid.to_u64() << 32) | idx) } else { .None }
+}
+
+@inline
+priv fn region_ty_memo_get(w: RegionWalk, key: Option<u64>) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+    if key is .Some(k) && w.ty_memo.len() != 0 && w.ty_memo.get_cloned(k) is .Some(hit) {
+        if w.trail.len() + hit.height <= REGION_MAX_DEPTH { return .Some(hit) }
+        if hit.cycle is .Acyclic { fail missing(w.at, .Region) }
+    }
+    .None
 }
 
 @inline
@@ -144,15 +174,17 @@ priv fn region_nominal_probe(s: State, w: RegionWalk, key: u64) -> Option<Region
 
 priv fn region_nominal_enter(
     env: Env, mut s: State, key: u64, row: Option<u64>,
-    slot: blood.SlotPath, sub: Subst, mut w: RegionWalk,
+    slot: blood.SlotPath, args: Vec<blood.TyId>, mut w: RegionWalk,
 ) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
     let at = w.at
-    let arg_len = match sub { .Concrete { args, .. } => args.len(), .Rigid => 0 }
-    let generics = match row {
-        .Some(r) => { let sig = env.sigs.sig_view(r); sig.generics.len() }
-        .None => env.own.generics.len()
+    let (generics, bulk_tuple) = match row {
+        .Some(r) => {
+            let sig = env.sigs.sig_view(r)
+            (sig.generics.len(), args.len() > 1 && walk_has_generic_named(sig.types.nodes))
+        }
+        .None => (env.own.generics.len(), args.len() > 1 && walk_has_generic_named(env.own.types.nodes))
     }
-    if arg_len != generics { fail gap(at, blood.Feature.Generics) }
+    if args.len() != generics { fail gap(at, blood.Feature.Generics) }
     let d = w.trail.len()
     let fid = w.next_frame_id
     if fid != std.u32.MAX { w.next_frame_id = fid + 1 }
@@ -160,11 +192,11 @@ priv fn region_nominal_enter(
     let res = match row {
         .Some(r) => {
             let sig = env.sigs.sig_view(r)
-            let frame = SigWalkFrame { types: sig.types, path: slot, row: .Some(r.to_u32()), sub, fid }
+            let frame = RegionFrame { types: sig.types, path: slot, row: .Some(r.to_u32()), args, fid, bulk_tuple }
             region_nominal_sig(env, mut s, sig, frame, mut w)?
         }
         .None => {
-            let frame = SigWalkFrame { types: env.own.types, path: slot, row: .None, sub, fid }
+            let frame = RegionFrame { types: env.own.types, path: slot, row: .None, args, fid, bulk_tuple }
             region_nominal_sig(env, mut s, env.own, frame, mut w)?
         }
     }
@@ -185,23 +217,22 @@ priv fn region_nominal_enter(
 /// `nominal_walk_key` (`call/type_rule.blood`), shared with `blocker_nominal`, so forwarded
 /// callback-row markers fail `Malformed` instead of aliasing self (`0`). Changing instances
 /// without a repeated key stay a gap rather than recursing without bound.
-priv fn region_nominal(env: Env, mut s: State, t: blood.TyId, slot: blood.SlotPath, move args: Vec<blood.TyId>, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+priv fn region_nominal(env: Env, mut s: State, t: blood.TyId, slot: blood.SlotPath, args: Vec<blood.TyId>, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
     let (key, row) = nominal_walk_key(env, s, mut w.shapes, t, slot, args)?
     if region_nominal_probe(s, w, key)? is .Some(hit) { return .Some(hit) }
-    let sub = Subst.Concrete { args: move args, self_ty: .None }
-    region_nominal_enter(env, mut s, key, row, slot, sub, mut w)?
+    region_nominal_enter(env, mut s, key, row, slot, args, mut w)?
 }
 
-priv fn region_nominal_in_frame(env: Env, mut s: State, frame: SigWalkFrame, slot: blood.SlotPath, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+priv fn region_nominal_in_frame(env: Env, mut s: State, frame: RegionFrame, slot: blood.SlotPath, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
     let row = walk_resolve_sig_row(env.sigs, frame.row, slot, w.at)?
     let key = nominal_row_key(row)
     if region_nominal_probe(s, w, key)? is .Some(hit) { return .Some(hit) }
     let path = sig_prefix_path(frame.path, slot)
-    let sub = Subst.Concrete { args: [], self_ty: .None }
-    region_nominal_enter(env, mut s, key, row, path, sub, mut w)?
+    let empty: Vec<blood.TyId> = []
+    region_nominal_enter(env, mut s, key, row, path, empty, mut w)?
 }
 
-priv fn region_nominal_sig(env: Env, mut s: State, sig: blood.Sig, frame: SigWalkFrame, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+priv fn region_nominal_sig(env: Env, mut s: State, sig: blood.Sig, frame: RegionFrame, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
     let at = w.at
     if env.sigs.shells.len() != 0 && frame.row is .Some(r) && env.sigs.shell(r.to_u64()) is .Some(facts) {
         let h = facts.height().to_u64()
@@ -226,48 +257,75 @@ priv fn region_nominal_sig(env: Env, mut s: State, sig: blood.Sig, frame: SigWal
             }
             .Some(acc)
         }
-        .Refined { base, .. } => region_payload_sig(env, mut s, frame, base, mut w)?
+        .Refined { base, .. } => region_payload_in(env, mut s, .Some(frame), base, mut w)?
         _ => fail missing(at, .Malformed)
     }
 }
 
-priv fn region_payload_sig(env: Env, mut s: State, frame: SigWalkFrame, t: blood.TyId, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+priv fn region_payload_unary(env: Env, mut s: State, frame: Option<RegionFrame>, t: blood.TyId, elem: blood.TyId, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+    let fid = match frame { .Some(fr) => fr.fid, .None => 0u32 }
+    let key = region_ty_key(fid, blood.Ordinal.index(t))
+    if w.ty_steps > TY_SAME_INLINE_STEPS && region_ty_memo_get(w, key)? is .Some(hit) { return .Some(hit) }
+    if w.ty_steps <= TY_SAME_INLINE_STEPS { w.ty_steps += 1 }
+    let .Some(step) = region_payload_in(env, mut s, frame, below(t, elem, w.at)?, mut w)? else { return .None }
+    if w.ty_steps > TY_SAME_INLINE_STEPS && key is .Some(k) { region_memo_put(mut w, .Ty, k, step) }
+    .Some(step)
+}
+
+priv fn region_import_in_frame(env: Env, mut s: State, frame: RegionFrame, t: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Unsupported } {
+    let sub = args_subst(frame.args)
+    import_inst(env, mut s, frame.types, frame.path, t, sub, at)?
+}
+
+/// Shared frame-aware node step for `region_payload_in` (`frame = .None` is the body table).
+priv fn region_payload_node(env: Env, mut s: State, frame: Option<RegionFrame>, t: blood.TyId, node: blood.TyNode, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
     let at = w.at
-    let idx = blood.Ordinal.index(t)
-    if idx >= frame.types.nodes.len() { fail missing(at, .Malformed) }
-    match frame.types.nodes[idx] {
-        .Unit | .Never | .Bool | .Int | .Float | .Str | .Infer => .Some(REGION_LEAF)
-        .Param { index } => match frame.sub {
-            .Concrete { args, .. } => {
-                if index.to_u64() >= args.len() { fail gap(at, blood.Feature.Generics) }
-                region_payload(env, mut s, args[index.to_u64()], mut w)?
+    match node {
+        .Unit | .Never | .Bool | .Int | .Float | .Str | .Fn | .Infer => .Some(REGION_LEAF)
+        .Slice | .View | .Mut => .None
+        .Variant { slot, .. } => {
+            if frame is .Some(fr) { let _ = walk_resolve_sig_row(env.sigs, fr.row, slot, at)? }
+            fail missing(at, .VariantType)
+        }
+        .Closure => fail gap(at, .Closure)
+        .Param { index } => match frame {
+            .None => .Some(REGION_LEAF)
+            .Some(fr) => {
+                if index.to_u64() >= fr.args.len() { fail gap(at, blood.Feature.Generics) }
+                region_payload_in(env, mut s, .None, fr.args[index.to_u64()], mut w)?
             }
-            .Rigid => fail gap(at, blood.Feature.Generics)
         }
         .Array { elem, .. } | .Buf { elem } | .Simd { lane: elem, .. } =>
-            region_payload_sig(env, mut s, frame, below(t, elem, at)?, mut w)?
+            region_payload_unary(env, mut s, frame, t, elem, mut w)?
         .Tuple { items } => {
             if items.len() == 0 { return .Some(REGION_LEAF) }
-            let can_memo = frame.fid != std.u32.MAX && idx <= std.u32.MAX.to_u64()
-            let tkey = (frame.fid.to_u64() << 32) | idx
-            if can_memo && w.ty_memo.len() != 0 && w.ty_memo.get_cloned(tkey) is .Some(hit) {
-                if w.trail.len() + hit.height <= REGION_MAX_DEPTH { return .Some(hit) }
-                if hit.cycle is .Acyclic { fail missing(at, .Region) }
+            let fid = match frame { .Some(fr) => fr.fid, .None => 0u32 }
+            let key = region_ty_key(fid, blood.Ordinal.index(t))
+            if w.ty_steps > TY_SAME_INLINE_STEPS && region_ty_memo_get(w, key)? is .Some(hit) { return .Some(hit) }
+            if w.ty_steps <= TY_SAME_INLINE_STEPS { w.ty_steps += 1 }
+            let acc = if frame is .Some(fr) && items.len() > 1 && fr.bulk_tuple {
+                // Import once so a wide tuple of generic nominals does not rebuild `args` per item.
+                let ft = region_import_in_frame(env, mut s, fr, t, at)?
+                region_payload_in(env, mut s, .None, ft, mut w)? ?? return .None
+            } else {
+                let cur = REGION_LEAF
+                for it in items {
+                    let .Some(step) = region_payload_in(env, mut s, frame, below(t, it, at)?, mut w)? else { return .None }
+                    cur = region_merge(cur, step)
+                }
+                cur
             }
-            let acc = REGION_LEAF
-            for it in items {
-                let .Some(step) = region_payload_sig(env, mut s, frame, below(t, it, at)?, mut w)? else { return .None }
-                acc = region_merge(acc, step)
-            }
-            if can_memo { region_memo_put(mut w, .Ty, tkey, acc) }
+            if w.ty_steps > TY_SAME_INLINE_STEPS && key is .Some(k) { region_memo_put(mut w, .Ty, k, acc) }
             .Some(acc)
         }
-        .Named { slot, args } if args.len() == 0 =>
-            region_nominal_in_frame(env, mut s, frame, slot, mut w)?
-        // Generic nominals and rare/refusing shapes keep `import_inst` validation for child types.
-        .Named | .Slice | .View | .Mut | .Variant | .Closure | .Fn => {
-            let ft = import_inst(env, mut s, frame.types, frame.path, t, frame.sub, at)?
-            region_payload(env, mut s, ft, mut w)?
+        .Named { slot, args } => match frame {
+            .None => region_nominal(env, mut s, t, slot, args, mut w)?
+            .Some(fr) => if args.len() == 0 {
+                region_nominal_in_frame(env, mut s, fr, slot, mut w)?
+            } else {
+                let ft = region_import_in_frame(env, mut s, fr, t, at)?
+                region_payload_in(env, mut s, .None, ft, mut w)?
+            }
         }
     }
 }
@@ -278,12 +336,16 @@ priv fn region_payload_sig(env: Env, mut s: State, frame: SigWalkFrame, t: blood
 /// capturing a live loan is a separate failure. A `view T` or `mut T` never rides on a failure. A
 /// rigid parameter stops the walk here; generic failure types are rejected upfront in
 /// `failure_type_sig`.
-priv fn region_payload(env: Env, mut s: State, t: blood.TyId, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+priv fn region_payload_in(env: Env, mut s: State, frame: Option<RegionFrame>, t: blood.TyId, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
     let at = w.at
-    let ti = blood.Ordinal.index(t)
-    if ti >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
+    let idx = blood.Ordinal.index(t)
+    if frame is .Some(fr) {
+        if idx >= fr.types.nodes.len() { fail missing(at, .Malformed) }
+        return region_payload_node(env, mut s, frame, t, fr.types.nodes[idx], mut w)?
+    }
+    if idx >= s.b.g.types.nodes.len() { fail missing(at, .Malformed) }
     let single: Option<blood.TyId> = .None
-    match s.b.g.types.nodes[ti] {
+    match s.b.g.types.nodes[idx] {
         .Unit | .Never | .Bool | .Int | .Float | .Str | .Param | .Fn | .Infer => return .Some(REGION_LEAF)
         .Slice | .View | .Mut => return .None
         .Variant => fail missing(at, .VariantType)
@@ -295,27 +357,20 @@ priv fn region_payload(env: Env, mut s: State, t: blood.TyId, mut w: RegionWalk)
         }
         .Tuple { items } => {
             if items.len() == 0 { return .Some(REGION_LEAF) }
-            if ti <= std.u32.MAX.to_u64() && w.ty_memo.len() != 0 && w.ty_memo.get_cloned(ti) is .Some(hit) {
-                if w.trail.len() + hit.height <= REGION_MAX_DEPTH { return .Some(hit) }
-                if hit.cycle is .Acyclic { fail missing(at, .Region) }
+            if w.ty_steps > TY_SAME_INLINE_STEPS && region_ty_memo_get(w, region_ty_key(0u32, idx))? is .Some(hit) {
+                return .Some(hit)
             }
         }
         .Named => ()
     }
-    if single is .Some(elem) { return region_payload(env, mut s, below(t, elem, at)?, mut w)? }
-    match pat_node(s.b.g.types, t, at)? {
-        .Named { slot, args } => region_nominal(env, mut s, t, slot, move args, mut w)?
-        .Tuple { items } => {
-            let acc = REGION_LEAF
-            for it in items {
-                let .Some(step) = region_payload(env, mut s, below(t, it, at)?, mut w)? else { return .None }
-                acc = region_merge(acc, step)
-            }
-            if ti <= std.u32.MAX.to_u64() { region_memo_put(mut w, .Ty, ti, acc) }
-            .Some(acc)
-        }
-        _ => .Some(REGION_LEAF)
-    }
+    if single is .Some(elem) { return region_payload_unary(env, mut s, .None, t, elem, mut w)? }
+    let node = s.b.g.types.nodes[idx].clone()
+    region_payload_node(env, mut s, .None, t, node, mut w)?
+}
+
+@inline
+priv fn region_payload(env: Env, mut s: State, t: blood.TyId, mut w: RegionWalk) -> Option<RegionWalk.Step> fails { blood.Unsupported } {
+    region_payload_in(env, mut s, .None, t, mut w)?
 }
 
 /// True if a failure's error payload of this type can leave: no slices held anywhere in the
