@@ -80,7 +80,7 @@ Name a one-type-owned decl `Owner.Companion` (one dot), never concatenated (`Own
 - Applies to `struct`, `enum`, `layer`, companion `service` (`std.sys.Signals.TestControl`), and `trait` owners (live: `fn Trait.helper<I: Trait>`; (target) `{Trait}.Attrs`). E.g. `Tree.Iter<T>`, `Error.Kind`, `Query.Builder`.
 - Refinements may carry constructor/helper fns (`std.NonMaxU32.new`), test/capture layers helper fns (`std.sys.Signals.Test.inject`); neither refinements nor layers own companion types; fns own no companions. No dummy owners to group unrelated names.
 - Package contracts (`sql.Error`, `csv.Options`, `http.Config`) and typed IDs (`TyId`, `ArgId`, `DefId`, `NodeId`) stay bare. Never reuse an owner's variant name (`Owner.Variant`; shadows qualified lookup).
-- **Generated companions:** `@deriver` outputs of kind `fn`, `struct`, `enum`, `layer`, and `impl` may use `{T}.Companion` (`const` stays single-segment; `service` is a valid target with `{op}`, not an output kind). Live: `sql.Table` -> `User.Cols`, `sql.Params` -> `PairParams.Slots`, `http.Api` -> `ApiTodos.Http.{Routes,Route,Url,App}` (derive target stays owner), `std.SoA` -> `Particle.SoA` (plus `.View`, `.Ref`, `.Iter`).
+- **Generated companions:** `@deriver` outputs of kind `fn`, `struct`, `enum`, `layer`, and `impl` may use `{T}.Companion` (`const` stays single-segment; `service` is a valid target with `{op}`, not an output kind). Live: `sql.Table` -> `User.Cols`, `sql.Params` -> `PairParams.Slots`, `http.Api` -> `ApiTodos.Http.{Routes,Route,Url,Loopback}` (derive target stays owner), `std.SoA` -> `Particle.SoA` (plus `.View`, `.Ref`, `.Iter`).
 
 ### Service and layer names
 
@@ -92,7 +92,7 @@ One-service pkgs keep the exact noun (`tls.Tls`, `gpu.Gpu`, `blas.Blas`, `sql.sq
 
 - **Tag casing:** `UpperCamel` for the derived trait (`@std.Json`, `@sql.Table`, `@cli.Command`, `@http.Api`, `@mcp.Api`) and format-only derives with no separate part (`@std.Name`, `@http.Query`). Lowercase `snake_case` for verb, member, and param tags (`@http.get`, `@http.header`, `@mcp.tool`, `@sql.column`, `@cli.arg`, `@config.key`).
 - **Shared keys:** `name:` (first positional when unambiguous: `@sql.Table("users")`), `case:`/`field_case:` (`.CamelCase`, replacing `rename_all*`), `description:` (defaults to `///`, replacing `help`/`about`/`summary`), `alias:`, `skip`, bare bools, bare `@std.Default` on enum variants; keep `short:`/`long:` and `env:`.
-- **Schemas and stacking:** schema structs are `{Trait}.Attrs` (replacing `<Trait>Attrs`/`std.json.Attrs`). Nest protocol derives under `{T}.{Protocol}.*` with emitted `struct {T}.{Protocol} {}` preserving `priv` (`Todos.Http.{App,Client,Routes,Route,Url,handle,contract}`, `Todos.Mcp.*`).
+- **Schemas and stacking:** schema structs are `{Trait}.Attrs` (replacing `<Trait>Attrs`/`std.json.Attrs`). Nest protocol derives under `{T}.{Protocol}.*` with emitted `struct {T}.{Protocol} {}` preserving `priv` (`Todos.Http.{Client,Routes,Route,Url,handle,contract}`, `Todos.Mcp.*`).
 
 ## 4. Operation vocabulary
 

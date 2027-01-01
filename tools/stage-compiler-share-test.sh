@@ -901,6 +901,18 @@ _re_rc=0
 env -i PATH="$PATH" _BLOOD_RELEASE_REEXEC=1 CPATH=/tmp/bad sh "$blcr_dir/scrub.sh" "arg 1" "arg2" >"$last_out" 2>"$last_err" || _re_rc=$?
 assert_ok "reexec_clean_env fails closed (exit 2) when guard is preset with dirty env" test "$_re_rc" -eq 2
 # End-to-end check against the real script: a stub seed sees no ambient CPATH or overrides.
+# Stage the preflight-checked paths in a scratch root so sparse checkouts (e.g. !/apps/ in
+# skill-drift) still reach the seed --version probe without touching the checkout.
+blcr_root=$blcr_dir/repo
+mkdir -p "$blcr_root/compiler/ir" "$blcr_root/apps/bdev" "$blcr_root/pkg/binfmt" "$blcr_root/pkg/tar" "$blcr_root/tools" || exit 2
+cp "$blcr" "$blcr_root/tools/build-linux-compiler-release.sh" || exit 2
+cp "$here/release-tarball-lib.sh" "$blcr_root/tools/release-tarball-lib.sh" || exit 2
+cp "$here/../compiler/ir/version.blood" "$blcr_root/compiler/ir/version.blood" || exit 2
+for _pf in apps/bdev/package.blood pkg/binfmt/package.blood pkg/tar/package.blood \
+    tools/smoke-linux-compiler-release.sh tools/linux-glibc228-compat.c \
+    tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh; do
+    : > "$blcr_root/$_pf" || exit 2
+done
 cat > "$blcr_dir/bin/stub-seed" <<'SEED_EOF'
 #!/bin/sh
 env > "$0.env"
@@ -909,9 +921,10 @@ SEED_EOF
 chmod +x "$blcr_dir/bin/stub-seed" || exit 2
 env -i PATH="$PATH" CPATH=/tmp/bad BLOOD_EMIT_RELOCS=1 BLOOD_TOOLCHAIN_AUTO=1 \
     BLOOD_NATIVE_TARGET=wasm32-wasi BLOOD_LD=/bin/false MixedCase=1 a-b=1 \
-    sh "$blcr" "$blcr_dir/bin/stub-seed" "$blcr_dir/no-such-sysroot" "$blcr_dir/out" >"$last_out" 2>"$last_err" || true
+    sh "$blcr_root/tools/build-linux-compiler-release.sh" "$blcr_dir/bin/stub-seed" "$blcr_dir/no-such-sysroot" "$blcr_dir/out" >"$last_out" 2>"$last_err" || true
 assert_ok "build-linux-compiler-release.sh strips ambient env and sets BLOOD_TOOLCHAIN=local for seed --version" \
     sh -c '[ -s "$1" ] && grep -qx "BLOOD_TOOLCHAIN=local" "$1" && ! grep -qE "^(CPATH|BLOOD_EMIT_RELOCS|BLOOD_TOOLCHAIN_AUTO|BLOOD_NATIVE_TARGET|BLOOD_LD|MixedCase|a-b)=" "$1"' _ "$blcr_dir/bin/stub-seed.env"
+[ -s "$blcr_dir/bin/stub-seed.env" ] || sed 's/^/      stderr: /' "$last_err" >&2
 assert_ok "build-linux-compiler-release.sh sets BLOOD_TOOLCHAIN=local on BLOOD_HOST_BLOOD --version" \
     grep -qF 'hb_raw=$(BLOOD_TOOLCHAIN=local "$host_blood" --version 2>&1)' "$blcr"
 assert_ok "build-linux-compiler-release.sh binds and defers INT trap (130)" \

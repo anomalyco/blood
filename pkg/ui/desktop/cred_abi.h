@@ -1,8 +1,10 @@
-/* Shared Darwin (macOS and iOS) Keychain C ABI for `pkg/ui/desktop` (`namespace ui.desktop`).
+/* Shared native credential-store C ABI for `pkg/ui/desktop` (`namespace ui.desktop`).
  *
- * Implemented in `darwin/keychain_darwin.m` using only `Foundation` and `Security`
- * (no AppKit or UIKit dependency). Blood validates keys and secrets before crossing FFI;
- * the Darwin implementation repeats all boundary, NUL, and UTF-8 checks as defense-in-depth.
+ * Implemented on Darwin (macOS and iOS) in `darwin/keychain_darwin.m` using only
+ * `Foundation` and `Security` (no AppKit or UIKit dependency), and on Windows in
+ * `win/cred_win.c` using the Win32 Credential Manager (`advapi32`). Blood validates
+ * keys and secrets before crossing FFI; each native implementation repeats boundary,
+ * NUL, and UTF-8 checks as defense-in-depth.
  */
 #pragma once
 
@@ -21,8 +23,11 @@ extern "C" {
 #define BLOOD_UI_CRED_ERR_INVALID_SECRET   (-4)
 #define BLOOD_UI_CRED_ERR_BUFFER_TOO_SMALL (-5)
 #define BLOOD_UI_CRED_ERR_FAILED           (-6)
+#define BLOOD_UI_CRED_ERR_UNSUPPORTED      (-7)
 
-/* Byte limits matching `MAX_CREDENTIAL_KEY_BYTES` and `MAX_CREDENTIAL_SECRET_BYTES` in `cred.blood`. */
+/* Byte limits matching `MAX_CREDENTIAL_KEY_BYTES` and `MAX_CREDENTIAL_SECRET_BYTES` in `cred.blood`.
+ * Windows `CredWriteW` enforces a tighter `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2,560-byte) cap and
+ * returns `BLOOD_UI_CRED_ERR_INVALID_SECRET` above it. */
 #define BLOOD_UI_CRED_MAX_KEY_BYTES    256u
 #define BLOOD_UI_CRED_MAX_SECRET_BYTES 65536u
 
