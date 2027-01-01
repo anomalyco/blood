@@ -14,6 +14,7 @@ export const FLAG_HAS_DEADLINE = 8
 export const FLAG_QUIT = 16
 export const FLAG_HAS_FOCUS_VALUE = 32
 export const FLAG_MODAL = 64
+export const FLAG_UNCHANGED = 128
 
 export const SURFACE_VISIBLE = 1
 export const SURFACE_OVERLAY = 2
