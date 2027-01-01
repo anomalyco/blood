@@ -21,8 +21,10 @@ can share identifiers, holds, signing metadata, and transition decisions without
   with no leading or trailing `-`.
 - **Holds:** `Holds` and `Holds.TestControl` are `shareable` services; `Holds` has no default layer,
   so callers provide a host layer or `Holds.Memory` (`Holds.TestControl` is its deterministic
-  simulation clock control). `Holds.Registry` owns `BusyLease` creation and release and stamps each
-  lease with a unique non-zero issuer token from `std.sync.next_unique_id()`; passing a lease to a
+  simulation clock control). `Holds.Registry` is structurally non-`Clone` (via
+  `std.sync.Atomic<u64>`, staying affine and `Portable + Shareable`), owns `BusyLease` creation and
+  release, and stamps each lease with a unique non-zero issuer token from
+  `std.sync.next_unique_id()`; passing a lease to a
   different registry or `Holds.Memory` scope traps (outside the mutex in `Holds.Memory`). Scoped
   leases appear in `holds()` as `"lease:<u64>"`; `clear_hold(id)` removes matching holds and makes a
   later `release(move lease)` on the issuing registry a no-op. `set_holds(owner, holds)` replaces
