@@ -4,7 +4,7 @@
 set -eu
 
 BLOOD_WEB_REPO="${BLOOD_WEB_REPO:-https://github.com/anomalyco/blood-web.git}"
-BLOOD_WEB_REV="${BLOOD_WEB_REV:-423c15a8ccf97de23b2a6db472fd9088d42d9a9e}"
+BLOOD_WEB_REV="${BLOOD_WEB_REV:-902671ab369fa9dabde4d755c5154a99b82f4a38}"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 BLOOD_DB="${BLOOD_DB:-target/blood-store}"
 BASE_PATH="${BASE_PATH:-}"
@@ -23,6 +23,10 @@ is_ancestor_of() {
     cur="$parent"
   done
 }
+
+case "$BLOOD_BIN" in
+  */*) BLOOD_BIN="$(cd "$(dirname "$BLOOD_BIN")" && pwd -P)/$(basename "$BLOOD_BIN")" ;;
+esac
 
 BLOOD_WEB_SRC=""
 if [ -n "${BLOOD_WEB_DIR:-}" ]; then
@@ -55,7 +59,7 @@ else
   if [ ! -L .blood-web ] && [ -d .blood-web/.git ] && [ ! -e .blood-web/.blood-web-local ] && [ ! -L .blood-web/.blood-web-local ]; then
     cur_rev="$(git -C .blood-web rev-parse HEAD 2>/dev/null || true)"
   fi
-  if [ ! -d .blood-web/pkg/web ] || [ ! -d .blood-web/pkg/web/build ] || [ "$cur_rev" != "$BLOOD_WEB_REV" ]; then
+  if [ ! -d .blood-web/pkg/web ] || [ ! -d .blood-web/pkg/web/runtime ] || [ ! -d .blood-web/pkg/web/build ] || [ ! -d .blood-web/examples/docs ] || [ "$cur_rev" != "$BLOOD_WEB_REV" ]; then
     if [ -L .blood-web ]; then rm -f .blood-web; else rm -rf .blood-web; fi
     git init -q .blood-web
     git -C .blood-web remote add origin "$BLOOD_WEB_REPO"
@@ -99,3 +103,28 @@ import wasm from "./server.wasm";
 import { createWorker } from "./blood-worker.js";
 export default createWorker(wasm);
 EOF
+
+# Build the blood-web docs and tutorial directly from the pinned checkout into /docs/web/.
+DOCS_BLOOD_DB="${DOCS_BLOOD_DB:-$SITE_DIR/target/docs-blood-store}"
+case "$DOCS_BLOOD_DB" in
+  /*) ;;
+  *) DOCS_BLOOD_DB="$SITE_DIR/$DOCS_BLOOD_DB" ;;
+esac
+case "$BASE_PATH" in
+  ""|/*) DOCS_BASE_PATH="${BASE_PATH%/}/docs/web" ;;
+  *) DOCS_BASE_PATH="/${BASE_PATH%/}/docs/web" ;;
+esac
+(
+  cd .blood-web
+  mkdir -p target
+  for island in docs.search demo.app demo.slots demo.tasks demo.kit; do
+    island_out="target/$(printf '%s' "$island" | tr . -).wasm"
+    "$BLOOD_BIN" --db "$DOCS_BLOOD_DB" build "$island.bw_call" -o "$island_out" \
+      --emit cdylib --target wasm32-unknown-unknown --opt z --lto full
+  done
+  "$BLOOD_BIN" --db "$DOCS_BLOOD_DB" build docs.site.main -o target/docs-site-build
+  ./target/docs-site-build "$SITE_DIR/dist/assets/docs/web" \
+    --base-path "$DOCS_BASE_PATH" --origin https://blood-lang.org --clean
+)
+test -f dist/assets/docs/web/index.html
+test -f dist/assets/docs/web/llms.txt

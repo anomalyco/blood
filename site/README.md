@@ -4,7 +4,7 @@ Built in pure Blood on [`anomalyco/blood-web`](https://github.com/anomalyco/bloo
 
 ## Build
 
-Requires Blood `0.0.28`, `clang`, and `lld` (`wasm-ld`):
+Requires Blood `0.0.30`, `clang`, and `lld` (`wasm-ld`):
 
 ```sh
 sh site/build.sh
@@ -20,4 +20,5 @@ Outputs `site/dist/assets/` and `site/dist/worker/` (matching `site/thermite.js`
 - `seq/` — lazy `blood-seq.wasm` (48 kHz stereo `INFINITE BLOOD` AudioWorklet synth, Run #1).
 - `anime_seq/` — lazy `blood-anime-seq.wasm` (48 kHz stereo `HEMO ANIME OP` AudioWorklet synth, Run #2).
 - `builder/` — static site generator (`/` SSR, `/changelog.html` from `../releases` with the home page's stylesheet and ink header, `/404.html`).
+- `/docs/web/` — built directly from the pinned `.blood-web/examples/docs` checkout into `dist/assets/docs/web/` (16 pages, live demos, lazy search island, and `/docs/web/llms.txt`).
 - `*.css`, `public/`, `vendor/landing-base/` — stylesheets, self-hosted fonts, audio, stickers, and `highlight.ts` (still read by `compiler/syntax/editor_drift_tests.blood`).
