@@ -11,8 +11,8 @@ Operations declare only `needs { http.Client, crypto.Crypto, std.sys.Clock }` (o
 `finish_put` / `finish_part`). Provide backend layers at the entry point: `crypto.awslc.Sys`,
 `crypto.awslc.Live` and `tls.awslc.Sys`, `tls.awslc.Live` for real apps (with `allow_ffi: true`,
 trusted native code), or `crypto.Unaudited` and `tls.Unaudited` for tests. The package never opens
-sockets directly; `package.blood` lists the sibling capabilities solely to satisfy its `http`
-dependency ceiling.
+sockets directly and declares only `caps: [.Clock]` alongside the capability-free `http` contract
+package.
 
 ## Usage
 
@@ -68,6 +68,9 @@ let obj = client.get("example-bucket", "notes/hello.txt")?
   `bytes <lo>-<hi>/<total|*>` headers into `ContentRange { lo, hi, total }`.
   `MultipartUpload.plan_parts` and `Client.complete_or_abort_multipart` expose the shared
   multipart preflight and completion/abort policy used by `put_multipart`.
+- **Redirects:** Provide a single-hop `http.Client` and do not stack `http.Client.Redirects` beneath
+  `s3.Client`. SigV4 signatures bind the original host, path, and query, so redirected requests
+  must be re-signed rather than replayed.
 - **Secrets:** `Config` redacts secrets via `std.Redacted`. Client-constructed `Error.message`
   values use only trusted local descriptions (never raw server `<Message>` text, request URLs,
   presigned query strings, credentials, session tokens, or signatures). Server-supplied `code` and

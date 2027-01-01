@@ -42,6 +42,58 @@ priv enum FtSleepCallForm {
     Member,
 }
 
+@derive(Copy)
+priv enum NeedLookup { Absent, Found { index: u64, total: u64, row: u32 }, Unresolved }
+
+@derive(Copy)
+priv enum SleepCheck { Fallback, Evidence, NotExempt }
+
+@derive(Copy)
+priv enum SleepVerdict { Missing, Exempt, NotExempt }
+
+/// How a checked sleep call dispatches through its provider evidence.
+@derive(Copy)
+priv enum SleepDispatch {
+    /// Service op resolved via `blood.cfg.select_method_for_row` so `..` reaches the writer.
+    Method { service_row: u32, op: u32 }
+    /// Whole-provider check for `std.tasks.sleep` when `std.tasks.Tasks` declares no `sleep` op
+    /// (it waits via `CancelToken.wait_timeout`, virtualized under `Tasks.Deterministic`).
+    Provider
+}
+
+@derive(Copy)
+priv enum CallEvidence {
+    Ignore
+    Reject
+    Check { root: blood.EvidenceId, dispatch: SleepDispatch }
+}
+
+priv struct SleepPending {
+    priv sites: Vec<FtSleepSite>
+    priv verdicts: Vec<SleepVerdict>
+    priv wanted: Map<u32, u64>
+}
+
+@inline
+priv fn FtSleepKind.target_bit(kind: FtSleepKind) -> u8 {
+    match kind {
+        .Clock => FT_NOSLEEP_CLOCK
+        .Tasks => FT_NOSLEEP_DET_TASKS
+        .RawOs => 0u8
+    }
+}
+
+@inline
+priv fn SleepVerdict.merge(cur: SleepVerdict, next: SleepVerdict) -> SleepVerdict {
+    if cur is .NotExempt || next is .NotExempt {
+        .NotExempt
+    } else if cur is .Exempt || next is .Exempt {
+        .Exempt
+    } else {
+        .Missing
+    }
+}
+
 /// Whether `Call { callee, has_member, member, .. }` targets a canonical sleep symbol.
 priv fn ft_call_is_sleep(subject: LintSubject, callee: std.meta.Def, has_member: bool, member: str) -> bool {
     FtSleepKind.from_call(subject, callee, has_member, member) is .Some(_)
@@ -118,13 +170,297 @@ priv fn FtSleepKind.from_call(subject: LintSubject, callee: std.meta.Def, has_me
     }
 }
 
+/// Combine two sibling providers in the same `provide` block or composite layer on the AST
+/// fallback path (unchecked subjects or callees without a target service need). A sibling's
+/// non-exempt override (`clear_mask & ~set_mask`) cancels any sibling's exemption or preservation
+/// on that bit so the order-independent fallback stays conservative.
+@inline
+priv fn FtProvideDelta.merge(acc: FtProvideDelta, next: FtProvideDelta) -> FtProvideDelta {
+    let override_clear = (acc.clear_mask & (~acc.set_mask)) | (next.clear_mask & (~next.set_mask))
+    FtProvideDelta {
+        set_mask: (acc.set_mask | next.set_mask) & (~override_clear),
+        clear_mask: acc.clear_mask | next.clear_mask,
+        keep_mask: (acc.keep_mask | next.keep_mask) & (~override_clear),
+    }
+}
+
 @inline
 priv fn ft_apply_provide_delta(active: u8, delta: FtProvideDelta) -> u8 {
     (active & (~delta.clear_mask)) | delta.set_mask
 }
 
-/// Walk `e` in pre-order (iterative, O(body size)), tracking active `provide` sleep-exemption
-/// scopes and pushing every unexempted sleep site onto `out`.
+/// Locate the `target_bit` service among the evidence-carrying (`Sig.takes_evidence`) entries of
+/// `needs`, resolved from `owner_row` (matching `blood.check.blood_needs`).
+priv fn service_need_slot(
+    env: blood.Sigs,
+    owner_row: u32,
+    needs: Vec<blood.SlotPath>,
+    target_bit: u8,
+) -> NeedLookup {
+    let total: u64 = 0u64
+    let found: Option<(u64, u32)> = .None
+    for path in needs {
+        let .Some(need_row) = blood.row_from(env, owner_row, path) else { return .Unresolved }
+        let nru = need_row.to_u64()
+        if nru >= env.sig_count() || nru >= env.names.len() { return .Unresolved }
+        if env.names[nru] == "" { return .Unresolved }
+        let takes = env.sig_view(nru).takes_evidence()
+        if (service_nosleep_mask(env.names[nru]) & target_bit) != 0u8 {
+            if !takes || found is .Some(_) { return .Unresolved }
+            found = .Some((total, need_row))
+        }
+        if takes { total += 1u64 }
+    }
+    match found {
+        .Some((index, row)) => .Found { index, total, row }
+        .None => .Absent
+    }
+}
+
+/// Whether layer `row` declares the service governed by `target_bit` in `services`.
+priv fn layer_provides_target(
+    env: blood.Sigs,
+    row: u32,
+    services: Vec<blood.SlotPath>,
+    target_bit: u8,
+) -> bool {
+    for svc_path in services {
+        let .Some(svc_row) = blood.row_from(env, row, svc_path) else { continue }
+        let sru = svc_row.to_u64()
+        if sru < env.names.len() && (service_nosleep_mask(env.names[sru]) & target_bit) != 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Index of the `sleep` operation on non-foreign service `service_row`, if declared.
+priv fn service_sleep_op(env: blood.Sigs, service_row: u32) -> Option<u32> {
+    let sru = service_row.to_u64()
+    if sru >= env.sig_count() { return .None }
+    let sig = env.sig_view(sru)
+    let blood.SigNode.Service { foreign: false, ops, .. } = sig.node else { return .None }
+    for i in 0..ops.len() {
+        if ops[i].name == "sleep" {
+            return if i <= std.u32.MAX_U64 { .Some(i.to_u32()) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Walk checker-emitted provider evidence for `target_bit` iteratively from `root`.
+/// For `SleepDispatch.Method`, each step follows `LayerRoute.Forward` (`..`) via
+/// `blood.cfg.select_method_for_row` and requires a `LayerRoute.Written` route before checking
+/// `ft_nosleep_name` or stepping into a preserving wrapper's own `inner` evidence. Requiring
+/// `resolved_idx <= cur_idx` and `next_idx < resolved_idx` guarantees termination and fails closed
+/// on `.Inherited` service defaults, `.Required`, `Evidence.Bound`, cycles, unresolved slots, or
+/// blank `env.names` rows.
+priv fn evidence_exempts(
+    env: blood.Sigs,
+    table: Vec<blood.Evidence>,
+    root: blood.EvidenceId,
+    dispatch: SleepDispatch,
+    target_bit: u8,
+) -> bool {
+    if target_bit == 0u8 { return false }
+    let cur_id = root
+    let len = table.len()
+    loop {
+        let cur_idx = blood.Ordinal.index(cur_id)
+        if cur_idx >= len { return false }
+        let (resolved_idx, row, flat_opt) = match dispatch {
+            .Method { service_row, op } => {
+                let .Some(target) = blood.cfg.select_method_for_row(
+                    env, table, cur_id, service_row, op,
+                ) else { return false }
+                let ri = blood.Ordinal.index(target.receiver)
+                if ri > cur_idx || ri >= len { return false }
+                (ri, target.row, Option<u32>.Some(target.flat))
+            }
+            .Provider => {
+                let blood.Evidence.Impl { slot, .. } = table[cur_idx] else { return false }
+                let .Some(r) = blood.row_at(env, slot) else { return false }
+                (cur_idx, r, Option<u32>.None)
+            }
+        }
+        let blood.Evidence.Impl { inner, .. } = table[resolved_idx] else { return false }
+        let ru = row.to_u64()
+        if ru >= env.sig_count() || ru >= env.names.len() || ru >= std.u32.MAX.to_u64() {
+            return false
+        }
+        if env.names[ru] == "" { return false }
+        let sig = env.sig_view(ru)
+        let blood.SigNode.Layer { services, needs, routes, .. } = sig.node else { return false }
+        match flat_opt {
+            .Some(flat) => {
+                let fi = flat.to_u64()
+                if fi >= routes.len() || !(routes[fi] is .Written { .. }) { return false }
+            }
+            .None => {
+                if routes.is_empty() || routes.any({ r => r is .Forward { .. } | .Required }) {
+                    return false
+                }
+            }
+        }
+        if !layer_provides_target(env, row, services, target_bit) { return false }
+        if (ft_nosleep_name(env.names[ru]) & target_bit) != 0u8 { return true }
+        if (preserves_nosleep_mask(env.names[ru]) & target_bit) == 0u8 { return false }
+        let NeedLookup.Found { index, total, row: next_svc } =
+            service_need_slot(env, row, needs, target_bit)
+            else { return false }
+        if dispatch is .Method { service_row, .. } && next_svc != service_row { return false }
+        if inner.len() != total || index >= inner.len() { return false }
+        let next_id = inner[index]
+        let next_idx = blood.Ordinal.index(next_id)
+        if next_idx >= resolved_idx || next_idx >= len { return false }
+        cur_id = next_id
+    }
+}
+
+/// Choose how a sleep call in a checked subject is judged: checker `Evidence` whenever the callee
+/// requires `target_bit`, AST fallback only when a direct `fn` cleanly declares no `target_bit`
+/// need, and `NotExempt` on unresolved or non-evidence targets.
+priv fn checked_sleep_mode(
+    subject: LintSubject,
+    target: std.meta.Def,
+    form: FtSleepCallForm,
+    target_bit: u8,
+) -> SleepCheck {
+    let FtSlotName.Env { row } = ft_locate_slot_name(subject, target) else { return .NotExempt }
+    if row >= subject.env.sig_count() || row >= std.u32.MAX.to_u64() { return .NotExempt }
+    let sig = subject.env.sig_view(row)
+    match form {
+        .Member => if sig.takes_evidence() { .Evidence } else { .NotExempt }
+        .Direct => if sig.node is blood.SigNode.Fn { needs, .. } {
+            match service_need_slot(subject.env, row.to_u32(), needs, target_bit) {
+                .Found { .. } => .Evidence
+                .Absent => .Fallback
+                .Unresolved => .NotExempt
+            }
+        } else if sig.takes_evidence() {
+            .Evidence
+        } else {
+            .NotExempt
+        }
+    }
+}
+
+priv fn service_op_evidence(
+    env: blood.Sigs,
+    slot: u16,
+    op: u32,
+    call_ev: Vec<blood.EvidenceId>,
+    target_bit: u8,
+) -> CallEvidence {
+    let .Some(row) = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return .Reject }
+    let ru = row.to_u64()
+    if ru >= env.sig_count() || ru >= env.names.len() { return .Reject }
+    let sig = env.sig_view(ru)
+    let blood.SigNode.Service { foreign, ops, .. } = sig.node else { return .Ignore }
+    let oi = op.to_u64()
+    if env.names[ru] == "" {
+        return if oi >= ops.len() || ops[oi].name == "sleep" { .Reject } else { .Ignore }
+    }
+    if service_nosleep_mask(env.names[ru]) != target_bit { return .Ignore }
+    if oi >= ops.len() { return .Reject }
+    if ops[oi].name != "sleep" { return .Ignore }
+    if foreign || call_ev.len() != 1u64 { return .Reject }
+    .Check { root: call_ev[0], dispatch: .Method { service_row: row, op } }
+}
+
+priv fn direct_sleep_evidence(
+    env: blood.Sigs,
+    slot: u16,
+    call_ev: Vec<blood.EvidenceId>,
+    target_bit: u8,
+) -> CallEvidence {
+    let .Some(row) = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return .Reject }
+    let ru = row.to_u64()
+    if ru >= env.sig_count() || ru >= env.names.len() || ru >= std.u32.MAX.to_u64() {
+        return .Reject
+    }
+    let .Some(kind) = FtSleepKind.from_direct(env.names[ru]) else { return .Ignore }
+    if kind.target_bit() != target_bit { return .Ignore }
+    let sig = env.sig_view(ru)
+    let blood.SigNode.Fn { needs, .. } = sig.node else { return .Reject }
+    let NeedLookup.Found { index, total, row: need_row } =
+        service_need_slot(env, row, needs, target_bit)
+        else { return .Reject }
+    let bound_count: u64 = 0u64
+    for param in sig.generics { bound_count += param.bounds.len() }
+    if call_ev.len() < bound_count || call_ev.len() - bound_count != total || index >= total {
+        return .Reject
+    }
+    let dispatch = match service_sleep_op(env, need_row) {
+        .Some(op) => SleepDispatch.Method { service_row: need_row, op }
+        .None => if target_bit == FT_NOSLEEP_DET_TASKS {
+            SleepDispatch.Provider
+        } else {
+            return .Reject
+        }
+    }
+    .Check { root: call_ev[bound_count + index], dispatch }
+}
+
+priv fn SleepPending.record(
+    mut pending: SleepPending,
+    site: FtSleepSite,
+    mode: SleepCheck,
+    active_mask: u8,
+    mut seen: Vec<u8>,
+) {
+    let cur = site.expr_id.to_u64()
+    if (seen[cur] & FT_SLEEP_REPORTED) != 0u8 { return }
+    let verdict = match mode {
+        .Fallback => {
+            if (active_mask & site.kind.target_bit()) != 0u8 { return }
+            SleepVerdict.NotExempt
+        }
+        .NotExempt => SleepVerdict.NotExempt
+        .Evidence => {
+            pending.wanted.insert(site.expr_id, pending.sites.len())
+            SleepVerdict.Missing
+        }
+    }
+    seen[cur] = seen[cur] | FT_SLEEP_REPORTED
+    pending.sites.push(site)
+    pending.verdicts.push(verdict)
+}
+
+/// Resolve `pending.wanted` in one `O(ops)` pass over `checked`. Sites without a matching lowered
+/// `Op.Call` (such as dead/unreachable calls) stay `.Missing` and fail closed.
+priv fn SleepPending.resolve(mut pending: SleepPending, env: blood.Sigs, checked: blood.Checked) {
+    if pending.wanted.is_empty() { return }
+    let wanted = std.mem.replace(mut pending.wanted, Map.new<u32, u64>())
+    let sites = std.mem.take(mut pending.sites)
+    let verdicts = std.mem.take(mut pending.verdicts)
+    visit_call_evidence(checked, wanted, { idx, callee, call_ev, table =>
+        let target_bit = sites[idx].kind.target_bit()
+        let pick = match callee {
+            .Op { slot, op } => service_op_evidence(env, slot, op, call_ev, target_bit)
+            .Slot { slot } => direct_sleep_evidence(env, slot, call_ev, target_bit)
+            .SelfRef | .Member { .. } | .Local { .. } => CallEvidence.Ignore
+        }
+        let next = match pick {
+            .Ignore => SleepVerdict.Missing
+            .Reject => SleepVerdict.NotExempt
+            .Check { root, dispatch } => if evidence_exempts(
+                env, table, root, dispatch, target_bit,
+            ) {
+                SleepVerdict.Exempt
+            } else {
+                SleepVerdict.NotExempt
+            }
+        }
+        verdicts[idx] = verdicts[idx].merge(next)
+    })
+    pending.sites = move sites
+    pending.verdicts = move verdicts
+}
+
+/// Walk `e` in pre-order (iterative, O(body size)), reading checker `Evidence` for checked calls
+/// that require `std.sys.Clock` or `std.tasks.Tasks` and falling back to AST `provide` scopes
+/// otherwise, pushing every unexempted sleep site onto `out`.
 priv fn ft_collect_sleeps(subject: LintSubject, e: std.meta.Expr, mut scratch: Vec<u32>, mut out: Vec<FtSleepSite>) {
     let en = subject.def.exprs.len()
     if e.id >= en || e.id > std.u32.MAX.to_u64() { return }
@@ -135,8 +471,10 @@ priv fn ft_collect_sleeps(subject: LintSubject, e: std.meta.Expr, mut scratch: V
         }
     }
     let has_open_sleeps = open_sleeps.len() != 0u64
+    let is_checked = subject.checked is .Some(_)
     let base = scratch.len()
     let seen = Vec.filled<u8>(en, 0u8)
+    let pending = SleepPending { sites: [], verdicts: [], wanted: Map.new() }
     let stack: Vec<FtSleepFrame> = []
     stack.push(FtSleepFrame { expr_id: e.id.to_u32(), active_mask: 0u8 })
     loop {
@@ -180,27 +518,33 @@ priv fn ft_collect_sleeps(subject: LintSubject, e: std.meta.Expr, mut scratch: V
             }
             std.meta.ExprNode.Call { callee, has_member, member, args, .. } => {
                 let open_sleep = has_open_sleeps && open_sleeps.contains(frame.expr_id)
-                let kind_opt: Option<FtSleepKind> = if open_sleep {
+                let hit: Option<(std.meta.Def, FtSleepCallForm)> = if open_sleep {
                     if args.len() != 0u64
                         && args[0].value.id < en
-                        && subject.def.exprs[args[0].value.id] is .Def { target } {
-                        FtSleepKind.from_ref(subject, target, .Member)
+                        && subject.def.exprs[args[0].value.id] is .Def { target }
+                    {
+                        .Some((target, .Member))
                     } else {
                         .None
                     }
+                } else if has_member {
+                    if leaf_eq(member, "sleep") { .Some((callee, .Member)) } else { .None }
                 } else {
-                    FtSleepKind.from_call(subject, callee, has_member, member)
+                    .Some((callee, .Direct))
                 }
-                if kind_opt is .Some(kind) {
-                    let exempt = match kind {
-                        .Clock => (frame.active_mask & FT_NOSLEEP_CLOCK) != 0u8
-                        .Tasks => (frame.active_mask & FT_NOSLEEP_DET_TASKS) != 0u8
-                        .RawOs => false
+                if hit is .Some((target, form))
+                    && FtSleepKind.from_ref(subject, target, form) is .Some(kind)
+                {
+                    let target_bit = kind.target_bit()
+                    let mode = if target_bit == 0u8 {
+                        SleepCheck.NotExempt
+                    } else if is_checked {
+                        checked_sleep_mode(subject, target, form, target_bit)
+                    } else {
+                        SleepCheck.Fallback
                     }
-                    if !exempt && (seen[cur] & FT_SLEEP_REPORTED) == 0u8 {
-                        seen[cur] = seen[cur] | FT_SLEEP_REPORTED
-                        out.push(FtSleepSite { expr_id: frame.expr_id, kind })
-                    }
+                    let site = FtSleepSite { expr_id: frame.expr_id, kind }
+                    pending.record(site, mode, frame.active_mask, mut seen)
                 }
             }
             _ => ()
@@ -213,6 +557,14 @@ priv fn ft_collect_sleeps(subject: LintSubject, e: std.meta.Expr, mut scratch: V
         }
     }
     scratch.truncate(base)
+    if subject.checked is .Some(checked) {
+        pending.resolve(subject.env, checked)
+    }
+    for i in 0..pending.sites.len() {
+        if !(pending.verdicts[i] is .Exempt) {
+            out.push(pending.sites[i])
+        }
+    }
 }
 
 /// Whether dotted path `name` equals `pair` or ends with `.` followed by `pair`, zero allocation.
@@ -255,6 +607,18 @@ priv fn ft_name_overrides_mask(name: str) -> u8 {
     }
 }
 
+/// Sleep-exemption bit governed by canonical service `name`, or `0` for any other service.
+@inline
+priv fn service_nosleep_mask(name: str) -> u8 {
+    if name == "std.tasks.Tasks" {
+        FT_NOSLEEP_DET_TASKS
+    } else if name == "std.sys.Clock" {
+        FT_NOSLEEP_CLOCK
+    } else {
+        0u8
+    }
+}
+
 /// Which sleep-exemption bits a forwarding wrapper layer preserves from the outer scope.
 @inline
 priv fn preserves_nosleep_mask(name: str) -> u8 {
@@ -282,28 +646,24 @@ priv fn ft_env_row_provide_delta(env: blood.Sigs, row: u64, depth: u32) -> FtPro
                 if blood.row_from(env, row_u, svc_path) is Option.Some(svc_row) {
                     let sru = svc_row.to_u64()
                     if sru < env.names.len() {
-                        let sname = env.names[sru]
-                        if sname == "std.tasks.Tasks" { clear_mask = clear_mask | FT_NOSLEEP_DET_TASKS }
-                        else if sname == "std.sys.Clock"
-                            && (keep_mask & FT_NOSLEEP_CLOCK) == 0u8 {
-                            clear_mask = clear_mask | FT_NOSLEEP_CLOCK
-                        }
+                        let bit = service_nosleep_mask(env.names[sru])
+                        clear_mask = clear_mask | (bit & (~keep_mask))
                     }
                 }
             }
             FtProvideDelta { set_mask, clear_mask, keep_mask }
         }
         blood.SigNode.Bundle => {
+            let acc = FtProvideDelta { set_mask, clear_mask }
             if row < env.edges.len() {
                 for edge in env.edges[row] {
                     if edge is Option.Some(child) {
                         let d = ft_env_row_provide_delta(env, child.to_u64(), depth + 1u32)
-                        set_mask = set_mask | d.set_mask
-                        clear_mask = clear_mask | d.clear_mask
+                        acc = acc.merge(d)
                     }
                 }
             }
-            FtProvideDelta { set_mask, clear_mask }
+            acc
         }
         _ => FtProvideDelta { set_mask, clear_mask }
     }
@@ -330,36 +690,74 @@ priv fn ft_slot_provide_delta(subject: LintSubject, slot: std.meta.Def) -> FtPro
 
 /// Sleep-exemption scope delta granted by `services` in a `Provide` node.
 priv fn ft_nosleep_slots_delta(subject: LintSubject, slots: Vec<std.meta.Def>) -> FtProvideDelta {
-    let set_mask: u8 = 0u8
-    let clear_mask: u8 = 0u8
+    let acc = FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
     for slot: std.meta.Def in slots {
-        let d = ft_slot_provide_delta(subject, slot)
-        set_mask = set_mask | d.set_mask
-        clear_mask = clear_mask | d.clear_mask
+        acc = acc.merge(ft_slot_provide_delta(subject, slot))
     }
-    FtProvideDelta { set_mask, clear_mask }
+    acc
+}
+
+/// Sleep-exemption bit exposed by a `ProvideItem.Service` pin target, or `.None` when `service`
+/// cannot be resolved to a non-empty canonical name (including `#` pinned-hash placeholders).
+priv fn pinned_service_mask(subject: LintSubject, service: std.meta.Def) -> Option<u8> {
+    match ft_locate_slot_name(subject, service) {
+        FtSlotName.Env { row } => {
+            if subject.env.names[row] == "" { .None }
+            else { .Some(service_nosleep_mask(subject.env.names[row])) }
+        }
+        FtSlotName.Pres { idx } => match subject.presentation {
+            Option.Some(pres) => {
+                if pres.slots[idx] == "" || str_starts_with_at(pres.slots[idx], 0u64, "#") {
+                    .None
+                } else {
+                    .Some(service_nosleep_mask(pres.slots[idx]))
+                }
+            }
+            Option.None => .None
+        }
+        FtSlotName.None => .None
+    }
+}
+
+/// Sleep-exemption delta of a pinned `service = layer` entry: only the selected service is
+/// exposed, so a multi-service layer cannot set, clear, or preserve another service's bit.
+/// An unresolved `service` fails closed by granting nothing and clearing active exemptions.
+priv fn pinned_provide_delta(
+    subject: LintSubject,
+    service: std.meta.Def,
+    layer: std.meta.Expr,
+) -> FtProvideDelta {
+    let .Some(mask) = pinned_service_mask(subject, service) else {
+        return FtProvideDelta {
+            set_mask: 0u8,
+            clear_mask: FT_NOSLEEP_CLOCK | FT_NOSLEEP_DET_TASKS,
+        }
+    }
+    if mask == 0u8 {
+        return FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
+    }
+    let ld = ft_def_provide_delta(subject, layer)
+    let keep = ld.keep_mask & mask
+    FtProvideDelta {
+        set_mask: ld.set_mask & mask,
+        clear_mask: (mask & (~keep)) | (ld.clear_mask & mask),
+        keep_mask: keep,
+    }
 }
 
 /// Sleep-exemption scope delta granted by a `ProvideItems` list.
 priv fn ft_items_nosleep_delta(subject: LintSubject, items: Vec<std.meta.ProvideItem>) -> FtProvideDelta {
-    let set_mask: u8 = 0u8
-    let clear_mask: u8 = 0u8
+    let acc = FtProvideDelta { set_mask: 0u8, clear_mask: 0u8 }
     for item: std.meta.ProvideItem in items {
         let d = match item {
             std.meta.ProvideItem.Wiring { item: arg } => ft_def_provide_delta(subject, arg.value)
             std.meta.ProvideItem.Service { service, layer } => {
-                let sd = ft_slot_provide_delta(subject, service)
-                let ld = ft_def_provide_delta(subject, layer)
-                FtProvideDelta {
-                    set_mask: sd.set_mask | ld.set_mask,
-                    clear_mask: (sd.clear_mask & (~ld.keep_mask)) | ld.clear_mask,
-                }
+                pinned_provide_delta(subject, service, layer)
             }
         }
-        set_mask = set_mask | d.set_mask
-        clear_mask = clear_mask | d.clear_mask
+        acc = acc.merge(d)
     }
-    FtProvideDelta { set_mask, clear_mask }
+    acc
 }
 
 /// Sleep-exemption scope delta of a provider expression (bare layer reference or direct call).
