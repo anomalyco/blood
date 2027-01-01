@@ -68,6 +68,9 @@ let obj = client.get("example-bucket", "notes/hello.txt")?
   `bytes <lo>-<hi>/<total|*>` headers into `ContentRange { lo, hi, total }`.
   `MultipartUpload.plan_parts` and `Client.complete_or_abort_multipart` expose the shared
   multipart preflight and completion/abort policy used by `put_multipart`.
+- **Redirects:** Provide a single-hop `http.Client` and do not stack `http.Client.Redirects` beneath
+  `s3.Client`. SigV4 signatures bind the original host, path, and query, so redirected requests
+  must be re-signed rather than replayed.
 - **Secrets:** `Config` redacts secrets via `std.Redacted`. Client-constructed `Error.message`
   values use only trusted local descriptions (never raw server `<Message>` text, request URLs,
   presigned query strings, credentials, session tokens, or signatures). Server-supplied `code` and
