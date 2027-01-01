@@ -1,0 +1,548 @@
+/// Pure Blood canvas drift-lift collection and occlusion/clip eligibility. Runs only for
+/// eligible windowed macOS frames and emits canonical `ui.DriftLift` entries for WindowHost.
+namespace ui.engine
+
+priv const DRIFT_LIFT_MAX: u64 = ui.DRIFT_LIFT_MAX
+priv const DRIFT_LIFT_KIND_SPIN: u32 = ui.DRIFT_LIFT_SPIN
+priv const DRIFT_LIFT_KIND_BREATHE: u32 = ui.DRIFT_LIFT_BREATHE
+/// Conservative mask of the three-pass 9-tap frost blur (half-point texels, spacings 1.5/3.2/6.0),
+/// linear filtering, bent sampling, and 1 pt vertex pad, in logical points.
+priv const DRIFT_FROST_HALO_PT: f32 = 97.0
+
+@derive(Copy)
+priv struct DriftBox {
+    priv x0: f32
+    priv y0: f32
+    priv x1: f32
+    priv y1: f32
+}
+
+/// One emitted drifting stroke under consideration, captured directly in `push_shifted_strokes`.
+priv struct DriftCand {
+    priv rest: ui.engine.StrokeInst
+    priv key: u64
+    priv period_ns: u64
+    priv stroke_ix: u32
+    priv kind: u32
+    priv rad_per_s: f32
+    priv low: f32
+    priv band: u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_stroke_band(s: ui.engine.StrokeInst) -> u32 {
+    (std.simd.u32x4.to_array(s.meta)[2u64] >> ui.engine.STROKE_BAND_SHIFT) & 255u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_quad_band(q: ui.engine.QuadInst) -> u32 {
+    (q.flags >> ui.engine.QUAD_DRAW_BAND_SHIFT) & 255u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_run_band(tr: ui.engine.TextRun) -> u32 {
+    if (tr.align & (ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX)) != (ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX) {
+        return 0u32
+    }
+    std.simd.f32x4.to_array(tr.clip)[1u64].to_bits() & 255u32
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_icon_band(ic: ui.engine.IconRun) -> u32 {
+    (ic.weight.to_u32() & ui.engine.ICON_BAND_HI_MASK.to_u32())
+        | ((ic.kind.to_u32() & ui.engine.ICON_BAND_LO_MASK.to_u32()) >> ui.engine.ICON_BAND_LO_SHIFT.to_u32())
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_rect_at(a: [f32; 4]) -> ui.Rect {
+    ui.Rect { x: a[0u64], y: a[1u64], w: a[2u64], h: a[3u64] }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_clip_rect(cr: ui.engine.ClipRect) -> ui.Rect {
+    drift_rect_at(std.simd.f32x4.to_array(cr.rect))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_clip_vec(v: simd<f32, 4>) -> ui.Rect {
+    drift_rect_at(std.simd.f32x4.to_array(v))
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_rect_is_no_clip(r: ui.Rect) -> bool {
+    r.x == 0.0 && r.y == 0.0 && r.w == 0.0 && r.h == 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_stroke_finite(s: ui.engine.StrokeInst) -> bool {
+    let c = std.simd.f32x4.to_array(s.ctrl)
+    let e = std.simd.f32x4.to_array(s.end_w)
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(c[i]) || !std.f32.is_finite(e[i]) { return false }
+    }
+    let a = std.simd.f16x4.to_array(s.arc)
+    let k = std.simd.f16x4.to_array(s.ink)
+    for i in 0u64..4u64 {
+        if !std.f32.is_finite(a[i].to_f32()) || !std.f32.is_finite(k[i].to_f32()) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_cand_bounds(c: DriftCand) -> Option<DriftBox> {
+    if !drift_stroke_finite(c.rest) { return .None }
+    let (x0, y0, x1, y1) = ui.canvas.stroke_bounds(c.rest, 0.0, 0.0)
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(y0) || !std.f32.is_finite(x1) || !std.f32.is_finite(y1)
+        || !(x1 > x0) || !(y1 > y0) {
+        return .None
+    }
+    .Some(DriftBox { x0, y0, x1, y1 })
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn drift_box_overlap(a: DriftBox, b: DriftBox) -> bool {
+    a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_box_from_rect(x: f32, y: f32, w: f32, h: f32) -> Option<DriftBox> {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h)
+        || !(w > 0.0) || !(h > 0.0) {
+        return .None
+    }
+    let x1 = x + w
+    let y1 = y + h
+    if !std.f32.is_finite(x1) || !std.f32.is_finite(y1) || !(x1 > x) || !(y1 > y) { return .None }
+    .Some(DriftBox { x0: x, y0: y, x1, y1 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_box_expand(b: DriftBox, pad: f32) -> Option<DriftBox> {
+    if !std.f32.is_finite(pad) { return .None }
+    let x0 = b.x0 - pad
+    let y0 = b.y0 - pad
+    let x1 = b.x1 + pad
+    let y1 = b.y1 + pad
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(y0) || !std.f32.is_finite(x1) || !std.f32.is_finite(y1)
+        || !(x1 > x0) || !(y1 > y0) {
+        return .None
+    }
+    .Some(DriftBox { x0, y0, x1, y1 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_box_clip_box(b: DriftBox, clip: ui.Rect) -> Option<DriftBox> {
+    if drift_rect_is_no_clip(clip) { return .Some(b) }
+    if !std.f32.is_finite(clip.x) || !std.f32.is_finite(clip.y) || !std.f32.is_finite(clip.w) || !std.f32.is_finite(clip.h)
+        || !(clip.w > 0.0) || !(clip.h > 0.0) {
+        return .None
+    }
+    let cx1 = clip.x + clip.w
+    let cy1 = clip.y + clip.h
+    if !std.f32.is_finite(cx1) || !std.f32.is_finite(cy1) { return .None }
+    let x0 = std.num.max<f32>(b.x0, clip.x)
+    let y0 = std.num.max<f32>(b.y0, clip.y)
+    let x1 = std.num.min<f32>(b.x1, cx1)
+    let y1 = std.num.min<f32>(b.y1, cy1)
+    if !(x1 > x0) || !(y1 > y0) { return .None }
+    .Some(DriftBox { x0, y0, x1, y1 })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_clip_allows_swept(cr: ui.engine.ClipRect, b: DriftBox) -> bool {
+    let rect = std.simd.f32x4.to_array(cr.rect)
+    let cx = rect[0u64].to_f64()
+    let cy = rect[1u64].to_f64()
+    let cw = rect[2u64].to_f64()
+    let ch = rect[3u64].to_f64()
+    if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cw) || !std.f64.is_finite(ch)
+        || !(cw > 0.0) || !(ch > 0.0) || !(cw < 1.0e9) || !(ch < 1.0e9) {
+        return false
+    }
+    let ra = std.simd.f32x4.to_array(cr.radii)
+    for i in 0u64..4u64 {
+        let raw = ra[i]
+        if !std.f32.is_finite(raw) || raw >= 1.0e9 {
+            return false
+        }
+    }
+    let m: f64 = 1.0
+    let rx1 = cx + cw
+    let ry1 = cy + ch
+    let x0 = b.x0.to_f64()
+    let y0 = b.y0.to_f64()
+    let x1 = b.x1.to_f64()
+    let y1 = b.y1.to_f64()
+    if x0 < cx + m || y0 < cy + m || x1 > rx1 - m || y1 > ry1 - m {
+        return false
+    }
+    let tl = if ra[0u64] > 0.01f32 { ra[0u64].to_f64() } else { 0.0 }
+    let tr = if ra[1u64] > 0.01f32 { ra[1u64].to_f64() } else { 0.0 }
+    let br = if ra[2u64] > 0.01f32 { ra[2u64].to_f64() } else { 0.0 }
+    let bl = if ra[3u64] > 0.01f32 { ra[3u64].to_f64() } else { 0.0 }
+    if tl > 0.0 && x0 < cx + tl + m && y0 < cy + tl + m { return false }
+    if tr > 0.0 && x1 > rx1 - tr - m && y0 < cy + tr + m { return false }
+    if br > 0.0 && x1 > rx1 - br - m && y1 > ry1 - br - m { return false }
+    if bl > 0.0 && x0 < cx + bl + m && y1 > ry1 - bl - m { return false }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_clip_box_from_slot(fb: ui.engine.FrameBuffers, slot: u32) -> Option<ui.Rect> {
+    let ix = slot.to_u64()
+    if ix >= fb.clips.len() { return .None }
+    .Some(drift_clip_rect(fb.clips[ix]))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_text_bounds(tr: ui.engine.TextRun, clip: ui.Rect) -> Option<DriftBox> {
+    if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.rgba[3] == 0u8 { return .None }
+    let rc = std.simd.f32x4.to_array(tr.rect)
+    let sh = std.simd.f32x2.to_array(tr.shift)
+    if !std.f32.is_finite(rc[0u64]) || !std.f32.is_finite(rc[1u64])
+        || !std.f32.is_finite(rc[2u64]) || !std.f32.is_finite(rc[3u64])
+        || !std.f32.is_finite(sh[0u64]) || !std.f32.is_finite(sh[1u64])
+        || !(rc[2u64] >= 0.0) || !(rc[3u64] >= 0.0) {
+        return .None
+    }
+    let banded = (tr.align & (ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX))
+        == (ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX)
+    let lanes = std.simd.f32x4.to_array(tr.clip)
+    let zoom_x = if banded && std.f32.is_finite(lanes[2u64]) && lanes[2u64] > 0.0 { lanes[2u64] } else { 1.0 }
+    let zoom_y = if banded && std.f32.is_finite(lanes[3u64]) && lanes[3u64] > 0.0 { lanes[3u64] } else { zoom_x }
+    let size_pt = tr.size_pt()
+    // Tight TextRun bounds: actual rect + shift with only a small AA/overhang pad.
+    // Compact/zero-height runs (button text, trim-cap) paint their em box centered on the
+    // rect, so grow them vertically to one em; the host verifies exact shaped glyph ink.
+    let pad = 2.0 * std.num.max<f32>(zoom_x, zoom_y)
+    let rx = rc[0u64] + sh[0u64]
+    let ry = rc[1u64] + sh[1u64]
+    let rw = rc[2u64]
+    let rh = rc[3u64]
+    let em_h = size_pt * zoom_y
+    let y0 = ry - pad
+    let y1 = ry + rh + pad
+    if rh < size_pt * zoom_y {
+        let mid = ry + rh * 0.5
+        y0 = std.num.min<f32>(y0, mid - em_h * 0.5 - pad)
+        y1 = std.num.max<f32>(y1, mid + em_h * 0.5 + pad)
+    }
+    let bx = drift_box_from_rect(rx - pad, y0, rw + pad * 2.0, y1 - y0)
+    let Some(b) = bx else { return .None }
+    drift_box_clip_box(b, clip)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_run_clip(fb: ui.engine.FrameBuffers, tr: ui.engine.TextRun) -> Option<ui.Rect> {
+    if (tr.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+        let slot = std.simd.f32x4.to_array(tr.clip)[0u64].to_bits()
+        if slot == ui.engine.NO_CLIP { return .Some(ui.Rect.zero()) }
+        return drift_clip_box_from_slot(fb, slot)
+    }
+    .Some(drift_clip_vec(tr.clip))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_icon_clip(fb: ui.engine.FrameBuffers, ic: ui.engine.IconRun) -> Option<ui.Rect> {
+    if (ic.kind & ui.engine.ICON_CLIP_INDEX) != 0u8 {
+        let slot = std.simd.f32x4.to_array(ic.clip)[0u64].to_bits()
+        if slot == ui.engine.NO_CLIP { return .Some(ui.Rect.zero()) }
+        if slot.to_u64() < fb.clips.len() { return .Some(drift_clip_rect(fb.clips[slot.to_u64()])) }
+        return .Some(ui.Rect.zero())
+    }
+    .Some(drift_clip_vec(ic.clip))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_occluded(fb: ui.engine.FrameBuffers, cand: DriftCand, box: DriftBox) -> bool {
+    let cand_band = cand.band
+    let cand_stroke_ix = cand.stroke_ix
+    // Quads (rank 0) plus backdrop-reading frost/glass/vibrancy/material blockers regardless of order.
+    for q in fb.quads {
+        let flags = q.flags
+        let has_clip_idx = (flags & ui.engine.QUAD_CLIP_INDEX) != 0u32
+        let clip = drift_clip_vec(q.clip)
+        if has_clip_idx {
+            let slot_ix = flags >> 16u32
+            if slot_ix.to_u64() >= fb.clips.len() { continue }
+            clip = drift_clip_rect(fb.clips[slot_ix.to_u64()])
+        }
+        let kind = q.kind
+        let frost = (flags & ui.engine.QUAD_FROST) != 0u32
+        let backdrop = frost || kind == ui.engine.QUAD_VIBRANCY || kind == ui.engine.QUAD_GLASS
+            || kind == ui.engine.QUAD_GLASS_PILL || kind >= ui.engine.QUAD_MATERIAL_BASE
+        let ov = (flags & ui.engine.QUAD_OVERLAY) != 0u32
+        let band = drift_quad_band(q)
+        if !backdrop && !ov && band <= cand_band { continue }
+        let qr = std.simd.f32x4.to_array(q.rect)
+        let sh = std.simd.f16x4.to_array(q.shadow)
+        let blur = sh[0u64].to_f32()
+        let sdy = sh[1u64].to_f32()
+        let salpha = sh[3u64].to_f32()
+        let pad: f32 = if kind == 0u32 && std.f32.is_finite(blur) && blur > 0.01
+            && std.f32.is_finite(salpha) && salpha > 0.001 {
+            if std.f32.is_finite(sdy) { blur * 2.4 + sdy.abs() + 2.0 } else { 1.0e6 }
+        } else { 1.5 }
+        let Some(b0) = drift_box_from_rect(qr[0u64] - pad, qr[1u64] - pad, qr[2u64] + pad * 2.0, qr[3u64] + pad * 2.0) else { continue }
+        let Some(b1) = drift_box_clip_box(b0, clip) else { continue }
+        b0 = b1
+        if backdrop {
+            let Some(b2) = drift_box_expand(b0, DRIFT_FROST_HALO_PT) else { continue }
+            b0 = b2
+            if drift_box_overlap(box, b0) { return true }
+            continue
+        }
+        if drift_box_overlap(box, b0) { return true }
+    }
+    // Triangles (rank 1).
+    for t in fb.tris {
+        let meta = std.simd.u32x4.to_array(t.meta)
+        let cix = meta[0u64]
+        if cix != ui.engine.NO_CLIP && cix.to_u64() >= fb.clips.len() { continue }
+        let ov = (meta[1u64] & ui.engine.QUAD_OVERLAY) != 0u32
+        let band = (meta[1u64] >> ui.engine.TRI_BAND_SHIFT) & 255u32
+        if !ov && band <= cand_band { continue }
+        let a = std.simd.f32x2.to_array(t.a)
+        let b = std.simd.f32x2.to_array(t.b)
+        let c = std.simd.f32x2.to_array(t.c)
+        let x0 = std.num.min<f32>(a[0u64], std.num.min<f32>(b[0u64], c[0u64]))
+        let y0 = std.num.min<f32>(a[1u64], std.num.min<f32>(b[1u64], c[1u64]))
+        let x1 = std.num.max<f32>(a[0u64], std.num.max<f32>(b[0u64], c[0u64]))
+        let y1 = std.num.max<f32>(a[1u64], std.num.max<f32>(b[1u64], c[1u64]))
+        let Some(bx) = drift_box_from_rect(x0, y0, x1 - x0, y1 - y0) else { continue }
+        let bb = bx
+        if cix != ui.engine.NO_CLIP {
+            let Some(bc) = drift_box_clip_box(bb, drift_clip_rect(fb.clips[cix.to_u64()])) else { continue }
+            bb = bc
+        }
+        if drift_box_overlap(box, bb) { return true }
+    }
+    // Images (rank 2).
+    for im in fb.images {
+        let flags = im.flags
+        let has_clip_idx = (flags & ui.engine.IMAGE_CLIP_INDEX) != 0u32
+        if has_clip_idx && (flags >> 16u32).to_u64() >= fb.clips.len() { continue }
+        let ov = (flags & ui.engine.QUAD_OVERLAY) != 0u32
+        let band = (flags >> ui.engine.IMAGE_DRAW_BAND_SHIFT) & 255u32
+        if !ov && band <= cand_band { continue }
+        let ir = std.simd.f32x4.to_array(im.rect)
+        let Some(bx) = drift_box_from_rect(ir[0u64], ir[1u64], ir[2u64], ir[3u64]) else { continue }
+        let clip = if has_clip_idx { drift_clip_rect(fb.clips[(flags >> 16u32).to_u64()]) } else { drift_clip_vec(im.clip) }
+        let Some(bb) = drift_box_clip_box(bx, clip) else { continue }
+        if drift_box_overlap(box, bb) { return true }
+    }
+    // Strokes (rank 3): same-band raw order; earlier base strokes allowed, later/overlay blocked.
+    for i in 0u64..fb.strokes.len() {
+        if i.to_u32() == cand_stroke_ix { continue }
+        let s = fb.strokes[i]
+        let cix = std.simd.u32x4.to_array(s.meta)[0u64]
+        if cix != ui.engine.NO_CLIP && cix.to_u64() >= fb.clips.len() { continue }
+        let ov = ui.canvas.stroke_is_overlay(s)
+        let band = drift_stroke_band(s)
+        if !ov {
+            if band < cand_band { continue }
+            if band == cand_band && i.to_u32() < cand_stroke_ix { continue }
+        }
+        if !drift_stroke_finite(s) { continue }
+        let (sx0, sy0, sx1, sy1) = ui.canvas.stroke_bounds(s, 0.0, 0.0)
+        let Some(bx) = drift_box_from_rect(sx0, sy0, sx1 - sx0, sy1 - sy0) else { continue }
+        let bb = bx
+        if cix != ui.engine.NO_CLIP {
+            let Some(bc) = drift_box_clip_box(bb, drift_clip_rect(fb.clips[cix.to_u64()])) else { continue }
+            bb = bc
+        }
+        if drift_box_overlap(box, bb) { return true }
+    }
+    // Icons (rank 4): same-band and later bands are drawn after strokes.
+    for ic in fb.icons {
+        let base_kind = ic.kind & ui.engine.ICON_KIND_MASK
+        if base_kind == ui.engine.ICON_PREWARM || ic.byte_len == 0u32 { continue }
+        let ov = (ic.kind & ui.engine.ICON_OVERLAY) != 0u8
+        let band = drift_icon_band(ic)
+        if !ov && band < cand_band { continue }
+        let ir = std.simd.f32x4.to_array(ic.rect)
+        let Some(bx) = drift_box_from_rect(ir[0u64], ir[1u64], ir[2u64], ir[3u64]) else { continue }
+        let Some(clip) = drift_icon_clip(fb, ic) else { continue }
+        let Some(bb) = drift_box_clip_box(bx, clip) else { continue }
+        if drift_box_overlap(box, bb) { return true }
+    }
+    // Text runs (rank 5): same-band and later bands are drawn after strokes.
+    for tr in fb.runs {
+        if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.rgba[3] == 0u8 { continue }
+        let ov = (tr.align & ui.engine.RUN_OVERLAY) != 0u8
+        let band = drift_run_band(tr)
+        let faded = std.f32.is_finite(tr.fade_y) && tr.fade_y > 0.0
+        if !ov && !faded && band < cand_band { continue }
+        let Some(clip) = drift_run_clip(fb, tr) else { continue }
+        let Some(bb) = drift_text_bounds(tr, clip) else { continue }
+        if drift_box_overlap(box, bb) { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn drift_cand_valid(fb: ui.engine.FrameBuffers, c: DriftCand) -> bool {
+    if c.key == 0u64 || c.stroke_ix.to_u64() >= fb.strokes.len() { return false }
+    let actual = fb.strokes[c.stroke_ix.to_u64()]
+    if ui.canvas.stroke_is_overlay(actual) { return false }
+    if c.kind == DRIFT_LIFT_KIND_SPIN {
+        let meta = std.simd.u32x4.to_array(c.rest.meta)
+        if meta[3u64] != ui.engine.STROKE_ARC { return false }
+        if !std.f32.is_finite(c.rad_per_s) || !(c.rad_per_s.abs() > 1.0e-9) { return false }
+    } else if c.kind == DRIFT_LIFT_KIND_BREATHE {
+        if c.period_ns == 0u64 || !std.f32.is_finite(c.low) || c.low < 0.0 || c.low > 1.0 { return false }
+    } else { return false }
+    let Some(box) = drift_cand_bounds(c) else { return false }
+    let cix = std.simd.u32x4.to_array(actual.meta)[0u64]
+    if cix != ui.engine.NO_CLIP {
+        if cix.to_u64() >= fb.clips.len() { return false }
+        let cr = fb.clips[cix.to_u64()]
+        let r = std.simd.f32x4.to_array(cr.rect)
+        let unclipped = r[0u64] == 0.0 && r[1u64] == 0.0 && r[2u64] == 0.0 && r[3u64] == 0.0
+        if !unclipped && !drift_clip_allows_swept(cr, box) { return false }
+    }
+    !drift_occluded(fb, c, box)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_drift_lifts(mut fb: ui.engine.FrameBuffers) {
+    fb.drift_lifts.clear()
+    let n = fb.drift_candidates.len()
+    if n == 0u64 { return }
+    let valid: [bool; 8] = [false; 8]
+    for i in 0u64..n {
+        if i >= DRIFT_LIFT_MAX { break }
+        valid[i] = drift_cand_valid(fb, fb.drift_candidates[i])
+    }
+    for i in 0u64..n {
+        if i >= DRIFT_LIFT_MAX || !valid[i] { continue }
+        let ci = fb.drift_candidates[i]
+        let Some(bi) = drift_cand_bounds(ci) else { continue }
+        for j in (i + 1u64)..n {
+            if j >= DRIFT_LIFT_MAX || !valid[j] { continue }
+            let cj = fb.drift_candidates[j]
+            if ci.key == cj.key || ci.stroke_ix == cj.stroke_ix {
+                valid[i] = false
+                valid[j] = false
+                break
+            }
+            let Some(bj) = drift_cand_bounds(cj) else { continue }
+            if drift_box_overlap(bi, bj) {
+                valid[i] = false
+                valid[j] = false
+                break
+            }
+        }
+    }
+    for i in 0u64..n {
+        if i >= DRIFT_LIFT_MAX || !valid[i] { continue }
+        let c = fb.drift_candidates[i]
+        let Some(b) = drift_cand_bounds(c) else { continue }
+        fb.drift_lifts.push(ui.DriftLift {
+            rest: c.rest
+            key: c.key
+            period_ns: c.period_ns
+            stroke_ix: c.stroke_ix
+            kind: c.kind
+            rad_per_s: c.rad_per_s
+            low: c.low
+            x0: b.x0
+            y0: b.y0
+            x1: b.x1
+            y1: b.y1
+        })
+    }
+}
+
+/// Records one emitted live stroke for lift eligibility. Only called from the encoder when the
+/// window enabled collection; increments the drifting total for every visible drifting stroke.
+@budget(max_heap_allocs: 0)
+priv fn drift_note_emitted(
+    decl: ui.engine.Decl,
+    shown: ui.engine.Shown,
+    rec: ui.canvas.Rec,
+    live_ix: u64,
+    base_ix: u32,
+    placed: ui.engine.StrokeInst,
+    mut fb: ui.engine.FrameBuffers,
+) {
+    if !fb.drift_collect || !std.os.macos() || !shown.lift_full { return }
+    if live_ix >= shown.live_decl.len() { return }
+    let orig = shown.live_decl[live_ix].to_u64()
+    if orig >= decl.strokes.len() || orig >= decl.drift.len() { return }
+    let dr = decl.drift[orig]
+    if dr is ui.canvas.Drift.Still { return }
+    fb.drift_total += 1u64
+    let is_base_stroke = !ui.canvas.stroke_is_overlay(placed)
+    if !is_base_stroke { return }
+    let node = rec.node.to_u64()
+    if node >= decl.end.len() || node >= shown.presented.len() || node >= shown.style.len()
+        || node >= shown.alpha.len() {
+        return
+    }
+    if decl.end[node].to_u64() != node + 1u64 { return }
+    let node_ov = shown.style[node].overlay
+    let alpha = ui.clamp01(shown.alpha[node])
+    if !std.f32.is_finite(alpha) || alpha < 0.999 { return }
+    if node_ov || rec.overlay || ui.canvas.stroke_is_overlay(placed) { return }
+    let scale = shown.scale_at(node)
+    let scale_y = shown.scale_y_at(node)
+    if !std.f32.is_finite(scale) || !std.f32.is_finite(scale_y) || !(scale > 0.0) || scale != scale_y { return }
+    let authored = decl.strokes[orig]
+    let kind: u32 = 0u32
+    let period_ns: u64 = 0u64
+    let rad: f32 = 0.0
+    let low: f32 = 0.0
+    let eligible = false
+    match dr {
+        ui.canvas.Drift.Spin { rad_per_s } => {
+            let speed = rad_per_s.abs()
+            let authored_kind = std.simd.u32x4.to_array(authored.meta)[3u64]
+            if authored_kind == ui.engine.STROKE_ARC && std.f32.is_finite(rad_per_s)
+                && std.f32.is_finite(speed) && speed > 1.0e-9 {
+                kind = DRIFT_LIFT_KIND_SPIN
+                rad = rad_per_s
+                eligible = true
+            }
+        }
+        ui.canvas.Drift.Breathe { period_ns: p, low: l } => {
+            if p > 0u64 && std.f32.is_finite(l) {
+                kind = DRIFT_LIFT_KIND_BREATHE
+                period_ns = p
+                low = ui.clamp01(l)
+                eligible = true
+            }
+        }
+        _ => {}
+    }
+    if !eligible || fb.drift_candidates.len() >= DRIFT_LIFT_MAX { return }
+    let at = shown.presented[node]
+    let rest_scaled = if scale != 1.0 || scale_y != 1.0 { scale_stroke(authored, scale, scale_y) } else { authored }
+    let rest_styled = ui.canvas.styled(rest_scaled, ui.engine.NO_CLIP, alpha, false)
+    let rest = ui.canvas.shifted(rest_styled, at.x, at.y)
+    let m = std.simd.u32x4.to_array(rest.meta)
+    let rest_clean = ui.engine.StrokeInst {
+        meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, m[1u64], m[2u64] & 17u32, m[3u64]])
+        ..rest
+    }
+    let key = (node << 32u64) | orig
+    fb.drift_candidates.push(DriftCand {
+        rest: rest_clean
+        key
+        period_ns
+        stroke_ix: base_ix
+        kind
+        rad_per_s: rad
+        low
+        band: drift_stroke_band(placed)
+    })
+}

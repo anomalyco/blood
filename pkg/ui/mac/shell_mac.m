@@ -169,6 +169,12 @@ typedef struct MacShell {
     GlassKnobs         glass;
     UiMetal         *metal;
     bool               metal_trace;
+    // Canonical WindowHost drift-lift plan staged for the next onscreen present.
+    DriftLift          drift_staged[UI_DRIFT_LIFT_MAX];
+    uint32_t           drift_staged_count;
+    uint64_t           drift_staged_total;
+    uint64_t           drift_staged_flags;
+    bool               drift_staged_valid;
     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
     id                 display_link;
     bool               link_running;
@@ -784,8 +790,7 @@ static void sync_metal_view_layer(const MacShell *s, NSView *view) {
 static void sync_metal_scale(MacShell *s) {
     if (!s || !s->metal) return;
     float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
-    float eff_scale = s->scale * ui_sc;
-    ui_metal_resize(s->metal, s->w_pt, s->h_pt, eff_scale);
+    ui_metal_resize_scaled(s->metal, s->w_pt, s->h_pt, s->scale, ui_sc);
     sync_metal_view_layer(s, s->metal_view);
     sync_metal_view_layer(s, s->overlay_metal_view);
 }
@@ -3671,7 +3676,7 @@ static uint64_t poll_headless_shell(
                 cur->w_pt = (uint32_t)lroundf(rw);
                 cur->h_pt = (uint32_t)lroundf(rh);
                 float ui_sc = cur->ui_scale > 0.0f ? cur->ui_scale : 1.0f;
-                if (cur->metal) ui_metal_resize(cur->metal, cur->w_pt, cur->h_pt, cur->scale * ui_sc);
+                if (cur->metal) ui_metal_resize_scaled(cur->metal, cur->w_pt, cur->h_pt, cur->scale, ui_sc);
                 ev.a = (int32_t)lroundf(rw * 16.0f);
                 ev.b = (int32_t)lroundf(rh * 16.0f);
             }
@@ -4329,84 +4334,62 @@ static _Thread_local bool tl_test_last_present_sync_tx = false;
 static _Thread_local uint32_t tl_test_present_seq = 0u;
 #endif
 
-// Internal present-flag bit: the trailing clip slots carry an encoded drift-lift plan trailer
-// (see pkg/ui/window/drift_lift.blood). Only macOS windowed presents set it.
-#define UI_SHELL_DRIFT_PLAN_FLAG       0x20uLL
-#define UI_SHELL_DRIFT_RESULT_BIT      0x8000000000000000uLL
-#define UI_SHELL_DRIFT_PLAN_MAGIC      0x55444C50u
-#define UI_SHELL_DRIFT_PLAN_VERSION    1u
-#define UI_SHELL_DRIFT_CLIPS_PER_LIFT  4u
-
-static uint32_t shell_f32_bits(float v) {
-    uint32_t u = 0u;
-    memcpy(&u, &v, sizeof(u));
-    return u;
-}
-
-// Decodes the plan appended after the frame's real clips and strips it from *clip_count_io.
-// Returns false (leaving *clip_count_io untouched) on any malformed trailer.
-static bool shell_parse_drift_plan(
-    const ClipRect *clips,
-    uint32_t *clip_count_io,
-    UiDriftLift *out,
-    uint32_t *out_count,
-    uint64_t *out_total,
-    uint64_t *out_flags
-) {
-    if (!clips || !clip_count_io || !out || !out_count || !out_total || !out_flags) return false;
-    uint32_t cn = *clip_count_io;
-    if (cn == 0u) return false;
-    const ClipRect *h = &clips[cn - 1u];
-    uint32_t magic = shell_f32_bits(h->rect[0]);
-    uint32_t version = shell_f32_bits(h->rect[1]);
-    uint32_t n = shell_f32_bits(h->rect[2]);
-    uint32_t total_lo = shell_f32_bits(h->rect[3]);
-    uint32_t total_hi = shell_f32_bits(h->radii[0]);
-    uint32_t flags_lo = shell_f32_bits(h->radii[1]);
-    if (magic != UI_SHELL_DRIFT_PLAN_MAGIC || version != UI_SHELL_DRIFT_PLAN_VERSION) return false;
-    if (n > UI_DRIFT_LIFT_MAX) return false;
-    uint64_t need = (uint64_t)n * (uint64_t)UI_SHELL_DRIFT_CLIPS_PER_LIFT + 1uLL;
-    if ((uint64_t)cn < need) return false;
-    uint32_t base = cn - (uint32_t)need;
-    for (uint32_t i = 0u; i < n; i++) {
-        const ClipRect *c0 = &clips[base + i * UI_SHELL_DRIFT_CLIPS_PER_LIFT + 0u];
-        const ClipRect *c1 = &clips[base + i * UI_SHELL_DRIFT_CLIPS_PER_LIFT + 1u];
-        const ClipRect *c2 = &clips[base + i * UI_SHELL_DRIFT_CLIPS_PER_LIFT + 2u];
-        const ClipRect *c3 = &clips[base + i * UI_SHELL_DRIFT_CLIPS_PER_LIFT + 3u];
-        UiDriftLift *e = &out[i];
-        memset(e, 0, sizeof(*e));
-        for (uint32_t lane = 0u; lane < 4u; lane++) {
-            e->rest.ctrl[lane] = c0->rect[lane];
-            e->rest.end_w[lane] = c0->radii[lane];
-            e->rest.arc[lane] = (_Float16)c1->rect[lane];
-            e->rest.ink[lane] = (_Float16)c1->radii[lane];
-            e->rest.meta[lane] = shell_f32_bits(c2->rect[lane]);
-        }
-        e->key = (uint64_t)shell_f32_bits(c2->radii[0]) | ((uint64_t)shell_f32_bits(c2->radii[1]) << 32);
-        e->period_ns = (uint64_t)shell_f32_bits(c2->radii[2]) | ((uint64_t)shell_f32_bits(c2->radii[3]) << 32);
-        e->stroke_ix = shell_f32_bits(c3->rect[0]);
-        e->kind = shell_f32_bits(c3->rect[1]);
-        uint32_t rad_bits = shell_f32_bits(c3->rect[2]);
-        uint32_t low_bits = shell_f32_bits(c3->rect[3]);
-        memcpy(&e->rad_per_s, &rad_bits, sizeof(rad_bits));
-        memcpy(&e->low, &low_bits, sizeof(low_bits));
+static bool shell_drift_entry_valid(const DriftLift *e) {
+    if (!e || e->key == 0uLL) return false;
+    if (!isfinite(e->x0) || !isfinite(e->y0) || !isfinite(e->x1) || !isfinite(e->y1) ||
+        !(e->x1 > e->x0) || !(e->y1 > e->y0)) return false;
+    if (e->kind == UI_DRIFT_LIFT_SPIN) {
+        return isfinite(e->rad_per_s) && fabsf(e->rad_per_s) > 1.0e-9f && e->rest.meta[3] == 2u;
     }
-    *out_count = n;
-    *out_total = (uint64_t)total_lo | ((uint64_t)total_hi << 32);
-    *out_flags = (uint64_t)flags_lo;
-    *clip_count_io = base;
-    return true;
+    if (e->kind == UI_DRIFT_LIFT_BREATHE) {
+        return e->period_ns > 0uLL && isfinite(e->low) && e->low >= 0.0f && e->low <= 1.0f;
+    }
+    return false;
 }
 
-#ifdef UI_METAL_TEST
-bool ui_shell_test_parse_drift_plan(
-    const ClipRect *clips, uint32_t *clip_count_io, UiDriftLift *out,
-    uint32_t *out_count, uint64_t *out_total, uint64_t *out_flags
+static void shell_clear_staged_drift(MacShell *s) {
+    if (!s) return;
+    s->drift_staged_valid = false;
+    s->drift_staged_count = 0u;
+    s->drift_staged_total = 0uLL;
+    s->drift_staged_flags = 0uLL;
+}
+
+uint64_t blood_ui_set_drift_lifts(
+    uint64_t host,
+    const DriftLift *lifts_ptr, uint64_t lifts_len,
+    uint64_t drift_total, uint64_t flags
 ) {
-    return shell_parse_drift_plan(clips, clip_count_io, out, out_count, out_total, out_flags);
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || s->headless) return 0uLL;
+    if (![NSThread isMainThread]) return 0uLL;
+    bool ok = lifts_len <= (uint64_t)UI_DRIFT_LIFT_MAX &&
+              (lifts_len == 0uLL || lifts_ptr != NULL) &&
+              (flags & ~(uint64_t)(UI_DRIFT_LIFT_ALLOW_DRIVE | UI_DRIFT_LIFT_NON_DRIFT_LIVE)) == 0uLL;
+    if (ok) {
+        for (uint64_t i = 0uLL; i < lifts_len; i++) {
+            if (!shell_drift_entry_valid(&lifts_ptr[i])) { ok = false; break; }
+        }
+    }
+    if (!ok) {
+        shell_clear_staged_drift(s);
+        return 0uLL;
+    }
+    s->drift_staged_valid = true;
+    s->drift_staged_count = (uint32_t)lifts_len;
+    s->drift_staged_total = drift_total;
+    s->drift_staged_flags = flags;
+    if (lifts_len > 0uLL) {
+        memcpy(s->drift_staged, lifts_ptr, (size_t)lifts_len * sizeof(DriftLift));
+    }
+    return 1uLL;
 }
-#endif
 
+uint64_t blood_ui_drift_all_lifted(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s || !s->metal || s->headless) return 0uLL;
+    return ui_metal_drift_all_lifted(s->metal) ? 1uLL : 0uLL;
+}
 // Every slice is lent for this call only: ui_metal_render_frame copies them, and keeps no pointer.
 uint64_t blood_ui_present_frame(
     uint64_t host,
@@ -4437,26 +4420,17 @@ uint64_t blood_ui_present_frame(
     uint32_t sn = (uint32_t)(stroke_count < UINT32_MAX ? stroke_count : UINT32_MAX);
     uint32_t img_n = (uint32_t)(image_count < UINT32_MAX ? image_count : UINT32_MAX);
     uint32_t clip_n = (uint32_t)(clip_count < UINT32_MAX ? clip_count : UINT32_MAX);
-    bool has_drift_plan = (flags & UI_SHELL_DRIFT_PLAN_FLAG) != 0uLL;
-    bool drift_plan_ready = false;
     bool onscreen_window = !offscreen_only && !s->headless;
-    UiDriftLift drift_lifts[UI_DRIFT_LIFT_MAX];
-    uint32_t drift_lift_n = 0u;
-    uint64_t drift_total = 0uLL;
-    uint64_t drift_flags = 0uLL;
-    if (has_drift_plan) {
-        drift_plan_ready = shell_parse_drift_plan(
-            clips, &clip_n, drift_lifts, &drift_lift_n, &drift_total, &drift_flags
-        );
-    }
     // Never touch the staged plan or live onscreen layer state for offscreen/headless presents:
     // screenshot/offscreen replay must leave lifted layers and all-lifted display-link state intact.
     if (onscreen_window) {
-        if (drift_plan_ready) {
-            ui_metal_set_drift_plan(s->metal, drift_lifts, (uint64_t)drift_lift_n, drift_total, drift_flags);
+        if (s->drift_staged_valid) {
+            ui_metal_set_drift_lifts(s->metal, s->drift_staged, (uint64_t)s->drift_staged_count,
+                s->drift_staged_total, s->drift_staged_flags);
         } else {
-            ui_metal_set_drift_plan(s->metal, NULL, 0uLL, 0uLL, 0uLL);
+            ui_metal_set_drift_lifts(s->metal, NULL, 0uLL, 0uLL, 0uLL);
         }
+        shell_clear_staged_drift(s);
     }
     float side_w = (float)sidebar_w_milli / 256.0f;
     if (side_w != s->side_w && on_main) {
@@ -4531,8 +4505,6 @@ uint64_t blood_ui_present_frame(
         bool effective_active = ui_metal_drift_effective_active(s->metal, any_active);
         set_display_link_active(s, effective_active);
     }
-    bool drift_lifted_all = onscreen_window && drift_plan_ready && ui_metal_drift_all_lifted(s->metal);
-
     uint64_t sync_flush_ns = 0uLL;
     bool sync_flushed = false;
     if (!offscreen_only && !s->headless && on_main) {
@@ -4571,7 +4543,7 @@ uint64_t blood_ui_present_frame(
         if (kind_bits == 6uLL) s->rebuild_n++;
         if (s->metal_n < BENCH_MAX) s->metal_us[s->metal_n++] = mus;
     }
-    return mus | (drift_lifted_all ? UI_SHELL_DRIFT_RESULT_BIT : 0uLL);
+    return mus;
 }
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
@@ -5049,7 +5021,7 @@ uint64_t blood_ui_set_min_size(uint64_t host, float min_w_pt, float min_h_pt) {
             if (min_w_u > s->w_pt) s->w_pt = min_w_u;
             if (min_h_u > s->h_pt) s->h_pt = min_h_u;
             float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
-            if (s->metal) ui_metal_resize(s->metal, s->w_pt, s->h_pt, s->scale * ui_sc);
+            if (s->metal) ui_metal_resize_scaled(s->metal, s->w_pt, s->h_pt, s->scale, ui_sc);
             shell_record_ev_size(s, (int32_t)(s->w_pt * 16u), (int32_t)(s->h_pt * 16u));
         }
         return 1u;
@@ -5228,7 +5200,7 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     if (s->a11y) ui_mac_a11y_set_ui_scale(s->a11y, next_ui);
     pthread_mutex_unlock(&s->a11y_mu);
     if (s->headless) {
-        if (s->metal) ui_metal_resize(s->metal, s->w_pt, s->h_pt, s->scale * s->ui_scale);
+        if (s->metal) ui_metal_resize_scaled(s->metal, s->w_pt, s->h_pt, s->scale, s->ui_scale);
         return 1u;
     }
     if (!s->window) return 1u;
@@ -5325,7 +5297,7 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
         s->shadow_dirty = true;
     }
     if (s->headless) {
-        if (s->metal) ui_metal_resize(s->metal, s->w_pt, s->h_pt, s->scale * ui_sc);
+        if (s->metal) ui_metal_resize_scaled(s->metal, s->w_pt, s->h_pt, s->scale, ui_sc);
         return;
     }
     if (!s->window) return;

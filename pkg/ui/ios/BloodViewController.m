@@ -522,6 +522,12 @@ uint64_t blood_ui_image_release(uint64_t host, uint64_t image) {
 
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h; return 0; }
 
+uint64_t blood_ui_set_drift_lifts(uint64_t h, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags) {
+    (void)h; (void)lifts; (void)lift_count; (void)drift_total; (void)flags;
+    return 0;
+}
+uint64_t blood_ui_drift_all_lifted(uint64_t h) { (void)h; return 0; }
+
 uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, const TriInst *tri, uint64_t nt,
     const IconRun *icons, uint64_t ni, const TextRun *runs, uint64_t nr, const uint8_t *bytes, uint64_t nb,
     const StrokeInst *lines, uint64_t nl, const ImageInst *images, uint64_t nm, const ClipRect *clips, uint64_t nc,

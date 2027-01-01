@@ -1,15 +1,16 @@
 // macOS-specific C interface on top of the shared WindowHost ABI (../ui_host_abi.h):
 // MacUnsafeHost native texture binding, optional Metal post-pass hook, a11y_mac.m, and metal_mac.m.
 #pragma once
+#include <TargetConditionals.h>
 #include "../ui_host_abi.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Capability mask returned by macOS blood_ui_capabilities() (all 16 active UI_CAP_* bits:
-// 0..=14 and 18; bits 15..=17 remain reserved in pkg/ui/window/caps.blood).
-#define UI_CAP_MAC_ALL           0x47FFFuLL
+// Capability mask returned by macOS blood_ui_capabilities() (all 17 active UI_CAP_* bits:
+// 0..=14, 18, and 19; bits 15..=17 remain reserved in pkg/ui/window/caps.blood).
+#define UI_CAP_MAC_ALL           0xC7FFFuLL
 
 // blood_mac_set_external_texture's flags: the texels are premultiplied already; an IOSurface or
 // CVPixelBuffer holds linear values rather than sRGB-encoded ones.
@@ -75,34 +76,25 @@ void       ui_mac_a11y_detach(UiMacA11y *a);
 void       ui_mac_a11y_destroy(UiMacA11y *a);
 
 typedef struct UiMetal UiMetal;
-// Canvas drift lifting for windowed macOS rendering (metal_mac.m <- shell_mac.m):
-// one plan entry per eligible canvas stroke. The shell stages the plan before
-// blood_ui_present_frame; the Metal renderer validates frame occlusion/clipping and drives a
-// child CALayer with Core Animation. 96 bytes, 16-aligned, no implicit padding.
-#define UI_DRIFT_LIFT_SPIN           0u
-#define UI_DRIFT_LIFT_BREATHE        1u
-#define UI_DRIFT_LIFT_ALLOW_DRIVE    (1u << 0)
-#define UI_DRIFT_LIFT_NON_DRIFT_LIVE (1u << 1)
-#define UI_DRIFT_LIFT_MAX            32u
-#define UI_DRIFT_LIFT_MAX_PX         512u
-typedef struct UiDriftLift {
-    StrokeInst rest;
-    uint64_t key;
-    uint64_t period_ns;
-    uint32_t stroke_ix;
-    uint32_t kind;
-    float rad_per_s;
-    float low;
-} UiDriftLift;
-_Static_assert(sizeof(UiDriftLift) == 96, "UiDriftLift: size");
-_Static_assert(_Alignof(UiDriftLift) == 16, "UiDriftLift: align");
-void     ui_metal_set_drift_plan(UiMetal *m, const UiDriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags);
+#if TARGET_OS_OSX
+// Canvas drift lifting for windowed macOS rendering (metal_mac.m <- shell_mac.m): validated
+// DriftLift entries come from the canonical WindowHost ABI; the Metal renderer stages them,
+// drives child CALayers, and skips lifted strokes in the onscreen pass.
+void     ui_metal_set_drift_lifts(UiMetal *m, const DriftLift *lifts, uint64_t lift_count, uint64_t drift_total, uint64_t flags);
 bool     ui_metal_drift_all_lifted(UiMetal *m);
 bool     ui_metal_drift_effective_active(UiMetal *m, bool any_active);
+#ifdef UI_METAL_TEST
+uint64_t ui_metal_test_drift_rasters(UiMetal *m);
+uint64_t ui_metal_test_drift_transactions(UiMetal *m);
+uint32_t ui_metal_test_drift_layers(UiMetal *m);
+void     ui_metal_test_force_drop(UiMetal *m, bool force);
+#endif
+#endif
 
 // Metal renderer internal C interface (metal_mac.m -> shell_mac.m).
 UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32_t height_pt, float scale, bool headless);
 void     ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float scale);
+void     ui_metal_resize_scaled(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float backing_scale, float ui_scale);
 uint64_t ui_metal_render(
     UiMetal *m,
     const QuadInst *quads, uint32_t quad_count,
