@@ -69,8 +69,8 @@ test "singleflight coalesces" {
 
 ## Protocol helpers
 
-- HTTP (`pkg/http`): `http.Client.Retry(move config: RetryConfig)` and
-  `http.execute_with_retry(req, move config)`.
+- HTTP (`pkg/http/client`): `http.client.Retry(move config: RetryConfig)` and
+  `http.client.execute_with_retry(req, move config)`.
 - SQL (`pkg/sql`): `is_retryable`, `tx_retry`, `tx_retry_with`, `tx_retry_write`.
 - gRPC (`pkg/grpc`): `Deadline`, `CallOptions.with_timeout_ms`, `with_deadline_unix_ns`.
 - Cache (`pkg/cache`): `Loading<K, V, E>` with `Loading.Config.retry_ns` and `run_refresher`.

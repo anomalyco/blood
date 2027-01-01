@@ -117,6 +117,7 @@ pub fn validate_claims(claims: Claims, validation: Validation) fails { Error }
 
 // Pure, bounded JWKS (RFC 7517; asymmetric public signing keys only)
 pub fn Jwks.parse(json: [u8], options: Jwks.Options = Jwks.Options {}) -> Jwks fails { Jwks.Error }
+pub fn Jwks.peek_header(token: str, validation: Validation) -> UnverifiedHeader fails { Error }
 pub fn Jwks.len(jwks: Jwks) -> u64
 pub fn Jwks.is_empty(jwks: Jwks) -> bool
 pub fn Jwks.verify(jwks: Jwks, token: str, validation: Validation) -> Token needs { crypto.Crypto } fails { Error }
