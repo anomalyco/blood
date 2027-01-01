@@ -1,0 +1,344 @@
+/// Persistence service boundary for settings and its deterministic in-memory layer.
+/// Covers [[Store]], [[Store.Error]], [[Store.TestControl]], and [[Store.Memory]].
+namespace settings
+
+priv const DEBOUNCE_NS: u64 = 150_000_000u64
+
+/// Error raised by [[Store]] operations.
+@derive(Eq, Show)
+pub enum Store.Error {
+    /// A requested change failed schema lookup or value validation.
+    Invalid(Error)
+    /// The backing TOML file has a syntax error; writes are refused until it is fixed.
+    FileBroken { line: u64, column: u64, message: str }
+    /// The backing file changed or `base_revision` was stale; `latest` holds the reloaded state.
+    Conflict { latest: Snapshot }
+    /// An underlying storage read or write failed.
+    Io { message: str }
+}
+
+/// Persistence boundary for settings.
+///
+/// No default layer is registered: callers provide [[Store.Memory]] or a file-backed layer.
+pub service Store {
+    /// Returns the backing file path, or `.None` when unbacked or unset.
+    fn path() -> Option<str>
+    /// Loads the current snapshot. A missing backing file returns [[Snapshot.empty]]
+    /// (`revision() == 0`) without creating a file. Syntax errors return a snapshot with
+    /// [[Snapshot.Status.ParseError]] and last-good values; fails only on [[Store.Error.Io]].
+    fn load(schema: Schema) -> Snapshot fails { Store.Error }
+    /// Applies a single [[Change]] against `base_revision` with compare-and-swap checking.
+    fn apply(
+        schema: Schema,
+        base_revision: u64,
+        move change: Change,
+    ) -> Snapshot fails { Store.Error }
+    /// Applies all changes atomically as one write with self-write suppression. An empty batch
+    /// checks `base_revision` without creating a missing file or bumping the revision.
+    fn apply_batch(
+        schema: Schema,
+        base_revision: u64,
+        move changes: Vec<Change>,
+    ) -> Snapshot fails { Store.Error }
+    /// Returns a non-owning readiness handle for event-loop integration, or `.None` when
+    /// unbacked. Callers must never close this handle directly.
+    fn watch_fd() -> Option<u64>
+    /// Polls for debounced external changes (150 ms) with self-write suppression.
+    fn poll(schema: Schema, now: std.time.Instant) -> Option<Snapshot>
+}
+
+/// Test inspection and fault-injection hook provided alongside [[Store.Memory]].
+pub service Store.TestControl {
+    /// Sets or clears the reported backing file path.
+    fn set_path(path: Option<str>)
+    /// Simulates an external write of `source` arriving at `at`.
+    fn write_external(source: str, at: std.time.Instant)
+    /// Simulates an external deletion of the backing file arriving at `at`.
+    fn remove_file(at: std.time.Instant)
+    /// Injects (or clears) a one-shot [[Store.Error.Io]] for the next `load` or `apply` call.
+    fn set_next_io_error(message: Option<str>)
+    /// Returns the current raw backing source, or `.None` when the file is absent.
+    fn source() -> Option<str>
+    /// Returns the number of committed writes performed by `apply` and `apply_batch`.
+    fn write_count() -> u64
+}
+
+priv struct MemoryState {
+    path: Option<str>
+    source: Option<str>
+    current: Option<Snapshot>
+    current_exists: bool
+    last_self_hash: Option<[u8; 32]>
+    pending_at: Option<std.time.Instant>
+    next_io_error: Option<str>
+    write_count: u64
+}
+
+priv fn memory_state_new() -> MemoryState {
+    MemoryState {
+        path: .None,
+        source: .None,
+        current: .None,
+        current_exists: false,
+        last_self_hash: .None,
+        pending_at: .None,
+        next_io_error: .None,
+        write_count: 0u64,
+    }
+}
+
+priv fn display_path(state: MemoryState) -> str {
+    if state.path is .Some(p) { p.clone() } else { "config.toml" }
+}
+
+priv fn take_io_error(mut state: MemoryState) -> Option<str> {
+    let err = state.next_io_error.clone()
+    state.next_io_error = .None
+    err
+}
+
+priv fn reload_from_source(mut state: MemoryState, schema: Schema) -> Snapshot {
+    state.pending_at = .None
+    if state.source is .Some(text) {
+        let snap = Snapshot.from_toml(schema, display_path(state), text, state.current.clone())
+        state.current = .Some(snap.clone())
+        state.current_exists = true
+        snap
+    } else {
+        let snap = Snapshot.empty(schema)
+        state.current = .Some(snap.clone())
+        state.current_exists = false
+        snap
+    }
+}
+
+priv fn memory_load(mut state: MemoryState, schema: Schema) -> Result<Snapshot, Store.Error> {
+    if take_io_error(mut state) is .Some(message) {
+        return .Err(.Io { message })
+    }
+    state.pending_at = .None
+    if state.source is .Some(text) {
+        let hash = std.hash.blake3(text)
+        if state.current is .Some(cur) && state.current_exists && cur.content_hash() == hash {
+            return .Ok(cur.clone())
+        }
+        return .Ok(reload_from_source(mut state, schema))
+    }
+    let snap = Snapshot.empty(schema)
+    state.current = .Some(snap.clone())
+    state.current_exists = false
+    .Ok(snap)
+}
+
+priv fn memory_apply_batch(
+    mut state: MemoryState,
+    schema: Schema,
+    base_revision: u64,
+    changes: [Change],
+) -> Result<Snapshot, Store.Error> {
+    if take_io_error(mut state) is .Some(message) {
+        return .Err(.Io { message })
+    }
+
+    let disk_exists = state.source is .Some(_)
+    let disk_hash = if state.source is .Some(text) {
+        std.hash.blake3(text)
+    } else {
+        std.hash.blake3(b"")
+    }
+
+    let cur = if state.current is .Some(existing) {
+        if disk_exists != state.current_exists
+            || (disk_exists && disk_hash != existing.content_hash())
+        {
+            let latest = reload_from_source(mut state, schema)
+            return .Err(.Conflict { latest })
+        }
+        if base_revision != existing.revision() {
+            return .Err(.Conflict { latest: existing.clone() })
+        }
+        existing.clone()
+    } else if disk_exists {
+        let latest = reload_from_source(mut state, schema)
+        if base_revision != latest.revision() {
+            return .Err(.Conflict { latest })
+        }
+        latest
+    } else {
+        let empty = Snapshot.empty(schema)
+        if base_revision != 0u64 {
+            return .Err(.Conflict { latest: empty })
+        }
+        empty
+    }
+
+    if changes.len() == 0u64 {
+        return .Ok(cur)
+    }
+
+    if cur.status() is .ParseError { line, column, message, .. } {
+        return .Err(.FileBroken { line, column, message: message.clone() })
+    }
+
+    let base_src: str = if state.source is .Some(text) { text.clone() } else { "" }
+    let next_src = apply_toml_batch(schema, base_src, changes) catch {
+        Error.NotFound { path } => return .Err(.Invalid(.NotFound { path })),
+        Error.TypeMismatch { path } => return .Err(.Invalid(.TypeMismatch { path })),
+        Error.InvalidValue { path, message } => {
+            return .Err(.Invalid(.InvalidValue { path, message }))
+        },
+        toml.EditError.Parse { error } => {
+            return .Err(.FileBroken { line: error.line, column: error.col, message: error.msg })
+        },
+        toml.EditError.NotFound { path } => return .Err(.Invalid(.NotFound { path })),
+        toml.EditError.Conflict { path, msg } => {
+            return .Err(.Invalid(.InvalidValue { path, message: msg }))
+        },
+    }
+
+    let next_snap = Snapshot.from_toml(schema, display_path(state), next_src, .Some(cur))
+    state.source = .Some(next_src)
+    state.last_self_hash = .Some(next_snap.content_hash())
+    state.current = .Some(next_snap.clone())
+    state.current_exists = true
+    state.pending_at = .None
+    state.write_count += 1u64
+    .Ok(next_snap)
+}
+
+priv fn memory_poll(
+    mut state: MemoryState,
+    schema: Schema,
+    now: std.time.Instant,
+) -> Option<Snapshot> {
+    let .Some(at) = state.pending_at else { return .None }
+    if now.ns < at.ns || now.ns - at.ns < DEBOUNCE_NS { return .None }
+    state.pending_at = .None
+
+    if state.source is .Some(text) {
+        let hash = std.hash.blake3(text)
+        if state.last_self_hash is .Some(self_hash)
+            && self_hash == hash
+            && state.current_exists
+        {
+            state.last_self_hash = .None
+            return .None
+        }
+        if state.current is .Some(cur) && state.current_exists && cur.content_hash() == hash {
+            return .None
+        }
+        state.last_self_hash = .None
+        return .Some(reload_from_source(mut state, schema))
+    }
+
+    if !state.current_exists { return .None }
+    state.last_self_hash = .None
+    .Some(reload_from_source(mut state, schema))
+}
+
+priv fn release_memory_state(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>) {
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Pure, deterministic in-memory [[Store]] starting absent (`revision() == 0`).
+pub layer Store.Memory: Store, Store.TestControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex<MemoryState>(memory_state_new())
+    defer release_memory_state(move state)
+
+    fn path() -> Option<str> {
+        std.sync.Shared.with_mutex<MemoryState, Option<str>>(state, { mut st =>
+            st.path.clone()
+        })
+    }
+
+    fn load(schema: Schema) -> Snapshot fails { Store.Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<Snapshot, Store.Error>>(
+            state,
+            { mut st => memory_load(mut st, schema) },
+        )
+        match res {
+            .Ok(snap) => snap,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn apply(
+        schema: Schema,
+        base_revision: u64,
+        move change: Change,
+    ) -> Snapshot fails { Store.Error } {
+        let batch: Vec<Change> = [change]
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<Snapshot, Store.Error>>(
+            state,
+            { mut st => memory_apply_batch(mut st, schema, base_revision, batch.view_of()) },
+        )
+        match res {
+            .Ok(snap) => snap,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn apply_batch(
+        schema: Schema,
+        base_revision: u64,
+        move changes: Vec<Change>,
+    ) -> Snapshot fails { Store.Error } {
+        let res = std.sync.Shared.with_mutex<MemoryState, Result<Snapshot, Store.Error>>(
+            state,
+            { mut st => memory_apply_batch(mut st, schema, base_revision, changes.view_of()) },
+        )
+        match res {
+            .Ok(snap) => snap,
+            .Err(err) => fail err,
+        }
+    }
+
+    fn watch_fd() -> Option<u64> {
+        .None
+    }
+
+    fn poll(schema: Schema, now: std.time.Instant) -> Option<Snapshot> {
+        std.sync.Shared.with_mutex<MemoryState, Option<Snapshot>>(state, { mut st =>
+            memory_poll(mut st, schema, now)
+        })
+    }
+
+    fn set_path(path: Option<str>) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, { mut st =>
+            st.path = path.clone()
+        })
+    }
+
+    fn write_external(source: str, at: std.time.Instant) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, { mut st =>
+            st.source = .Some(source.clone())
+            st.pending_at = .Some(at)
+        })
+    }
+
+    fn remove_file(at: std.time.Instant) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, { mut st =>
+            st.source = .None
+            st.pending_at = .Some(at)
+        })
+    }
+
+    fn set_next_io_error(message: Option<str>) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, { mut st =>
+            st.next_io_error = message.clone()
+        })
+    }
+
+    fn source() -> Option<str> {
+        std.sync.Shared.with_mutex<MemoryState, Option<str>>(state, { mut st =>
+            st.source.clone()
+        })
+    }
+
+    fn write_count() -> u64 {
+        std.sync.Shared.with_mutex<MemoryState, u64>(state, { mut st =>
+            st.write_count
+        })
+    }
+}
