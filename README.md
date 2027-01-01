@@ -199,7 +199,7 @@ layer Users.Live: Users {
 }
 
 test "get a user" {
-    provide { Users.Live, Users.Http.App, http.Call.Loopback } {
+    provide { Users.Live, http.Loopback.Memory, Users.Http.Loopback } {
         assert Users.Http.Client { base: "http://local" }.get(42)?.name == "Ada"
     }
 }
