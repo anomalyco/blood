@@ -82,6 +82,61 @@ let raw2: xz.LzmaStreamDecoder = xz.LzmaStreamDecoder.lzma2_raw(xz.Lzma2Options 
 
 Not supported: XZ streams larger than the caller's limits.
 
+## Inspection and block decode
+
+```blood
+let info: xz.FileInfo = xz.inspect(input)?
+let limited: xz.FileInfo = xz.inspect(input, .Some(8_388_608u64))?
+let detail: xz.BlockDetail = xz.inspect_block(input, info.blocks[0u64])?
+let block_bytes: Vec<u8> = xz.decode_block(input, info.blocks[0u64])?
+```
+
+`inspect(input: [u8], max_memusage: Option<u64> = .None) -> FileInfo fails { InspectError }` parses
+whole-file metadata from stream headers, indexes, and footers only: stream and block offsets/sizes,
+stream padding, and a bitmask of observed check IDs. `FileInfo.streams` and `FileInfo.blocks`
+carry 1-based stream/block numbers and raw 4-bit check IDs (`0..=15`, usable with
+`Check.name_for_id` / `Check.size_for_id`); totals use `streams.len()` / `blocks.len()`. It validates
+stream-header/footer/index CRCs, stream flags, index records, padding, and stream boundaries, but
+does not parse block headers or decode payload bytes and does not verify payload checks (like
+`xz --list`).
+
+`max_memusage` caps native liblzma `lzma_index_memusage` accounting while scanning indexes backwards
+(`.None`, the default, disables the check). Before each stream's index records are materialized
+it checks the suffix streams already scanned plus the current stream, so `MemoryLimit(required)`
+reports the required bytes at the failing backward-scan step and covers backward-scan peaks.
+The record count is bounded by the index byte length and checked against `max_memusage` before any
+records are materialized, so a small archive claiming a huge record count is rejected without a
+large allocation. This limit is **index accounting and record materialization only, not an RSS
+bound**: caller input storage, returned vectors, and total process memory are not limited by it.
+`InspectError` has `EmptyFile`, `TooSmall`, `InvalidFormat`, `Corrupt`, `UnsupportedOptions`, and
+`MemoryLimit(required)`.
+
+`inspect_block(input: [u8], block: BlockInfo) -> BlockDetail fails { InspectError }` parses one
+block's header and check field metadata; `block` is expected to come from `inspect`, while bounds
+are still validated against `input`. It validates header CRC and reports header size, `has_compressed_size` /
+`has_uncompressed_size`, compressed size, decoded filters (`FilterInfo.Lzma2 { dict_size }`,
+`FilterInfo.Delta { distance }`, or `FilterInfo.Bcj { kind, start_offset }`), liblzma
+filter-chain spelling, payload check value hex (`check_value: Option<str>`, `.None` when there
+is no check; all 4-byte and 8-byte checks are little-endian integers printed as fixed-width
+lowercase hex, while 16-, 32-, and 64-byte checks use stream byte order), minimum XZ Utils version,
+and
+`memusage: Option<u64>` (decoder memory accounting, `.None` when the chain shape is invalid).
+Like `xz --list`, metadata inspection accepts block chains that would be refused by decoding
+(for example a misaligned BCJ start) and reports their metadata.
+
+`decode_block(input: [u8], block: BlockInfo, options: Options = Options {}) -> Vec<u8> fails { Error }`
+decodes one independently addressable block described by `block` (expected from `inspect`) from
+complete archive bytes; bounds are still validated against `input`. It validates the block header
+CRC/flags with the shared strict parser, filter chain, declared/index sizes, block padding, reverse
+transforms, payload check, dictionary and `max_memusage` caps, `max_out`, and exact uncompressed
+size, without decoding other blocks or reading the stream index/footer. `options.max_blocks` and
+`options.single_stream` are ignored because this decodes exactly one block; `max_out`, `max_dict`,
+`max_memusage`, and `check_policy` apply. `options.check_policy` follows the stream decoder:
+`.Verify` fails `UnsupportedCheck`, `.AllowUnsupported` decodes unsupported checks unverified, and
+`.Ignore` skips payload check verification. Refusals use named `Error` variants.
+
+Tests: `pkg/xz/inspect_tests.blood` covers `--list`-style metadata inspection, block header/filter/check detail, backward index-memory peaks, and bounded record materialization; `pkg/xz/xz_tests.blood` covers `decode_block` and `CheckPolicy` payload handling.
+
 ## Encoder
 
 ```blood
