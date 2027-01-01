@@ -4,8 +4,8 @@
 #
 #   tools/smoke-linux-compiler-release.sh [--compile-run] <archive> [expected-version]
 #
-# The archive must unpack flat: blood, blood-dev, std-store/, LICENSE, README.md,
-# THIRD-PARTY-NOTICES.md, UNICODE-LICENSE.txt. Both packaged binaries run with a clean environment (no BLOOD_STD_STORE
+# The archive must unpack flat: blood, blood-dev (plus bb and bld on linux-x86_64), std-store/, LICENSE, README.md,
+# THIRD-PARTY-NOTICES.md, UNICODE-LICENSE.txt. Packaged binaries run with a clean environment (no BLOOD_STD_STORE
 # override), print their --version line (and blood-dev also runs --help), and the script fails
 # closed when the layout, exit status or version is wrong.
 # --compile-run also requires Clang 16+ (18+ on arm64) and ld.lld on PATH, tests and builds a hello
@@ -44,8 +44,17 @@ want=${2:-}
 [ -f "$archive" ] || die "no such archive: $archive"
 archive=$(CDPATH='' cd "$(dirname "$archive")" && pwd)/$(basename "$archive") || die "cannot resolve archive path"
 
+base=$(basename "$archive")
+has_companions=0
+infer_companions=0
+case $base in
+    blood-dev-* | *-baseline*) has_companions=0 ;;
+    blood-*-linux-x86_64.tar.gz) has_companions=1 ;;
+    *-linux-*.tar.gz) has_companions=0 ;;
+    *) infer_companions=1 ;;
+esac
+
 if [ -z "$want" ]; then
-    base=$(basename "$archive")
     case $base in
         blood-*-linux-x86_64.tar.gz)
             want=${base#blood-}
@@ -104,6 +113,19 @@ tar -xzf "$archive" -C "$work" || die "cannot extract $archive"
 [ -x "$work/blood" ] || die "packaged blood is not executable"
 [ -f "$work/blood-dev" ] || die "archive has no blood-dev at its root"
 [ -x "$work/blood-dev" ] || die "packaged blood-dev is not executable"
+if [ "$infer_companions" = 1 ]; then
+    elf_machine=$(od -An -tx1 -j 18 -N 2 "$work/blood") || die "cannot read ELF header of packaged blood"
+    elf_machine=$(printf '%s' "$elf_machine" | tr -d '[:space:]')
+    if [ "$elf_machine" = "3e00" ]; then
+        has_companions=1
+    fi
+fi
+if [ "$has_companions" = 1 ]; then
+    for comp in bb bld; do
+        [ -f "$work/$comp" ] && [ ! -L "$work/$comp" ] || die "archive has no regular $comp at its root"
+        [ -x "$work/$comp" ] || die "packaged $comp is not executable"
+    done
+fi
 [ -s "$work/std-store/sysroot.k2" ] || die "archive has no K2 sysroot manifest"
 for doc in LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
     [ -f "$work/$doc" ] || die "archive has no $doc at its root"
@@ -152,10 +174,39 @@ set -e
     die "packaged blood-dev --help exited $bdev_help_rc"
 }
 
-printf 'smoke: archive %s sha256 %s\n' "$(basename "$archive")" "$sha"
+bb_first=
+bld_first=
+if [ "$has_companions" = 1 ]; then
+    for comp in bb bld; do
+        set +e
+        comp_out=$(cd "$work" && env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" "./$comp" --version 2>&1)
+        comp_rc=$?
+        set -e
+        [ "$comp_rc" -eq 0 ] || {
+            printf '%s\n' "$comp_out" >&2
+            die "packaged $comp --version exited $comp_rc"
+        }
+        comp_first=$(printf '%s\n' "$comp_out" | head -n 1)
+        case $comp_first in
+            "$comp "*) ;;
+            *) die "packaged $comp --version printed '$comp_first', expected $comp ..." ;;
+        esac
+        if [ "$comp" = bb ]; then
+            bb_first=$comp_first
+        else
+            bld_first=$comp_first
+        fi
+    done
+fi
+
+printf 'smoke: archive %s sha256 %s\n' "$base" "$sha"
 printf 'smoke: runtime %s\n' "$libc"
 printf 'smoke: packaged blood --version: %s\n' "$first"
 printf 'smoke: packaged blood-dev --version: %s\n' "$bdev_first"
+if [ "$has_companions" = 1 ]; then
+    printf 'smoke: packaged bb --version: %s\n' "$bb_first"
+    printf 'smoke: packaged bld --version: %s\n' "$bld_first"
+fi
 
 sh "$(dirname "$0")/check-packaged-std.sh" "$work/blood" || die "packaged standard-library proof rejected"
 
@@ -208,4 +259,15 @@ if [ "$compile_run" = 1 ]; then
     [ "$hello_out" = "hello from hello" ] || die "hello printed '$hello_out', expected 'hello from hello'"
     printf 'smoke: native toolchain %s; %s\n' "$clang_version" "$lld_version"
     printf 'smoke: native run hello -> %s\n' "$hello_out"
+    if [ "$has_companions" = 1 ]; then
+        if ! (cd "$work/project/hello" && env -i PATH="$path" HOME="$work/home" TMPDIR="$work/tmp" BLOOD_RELEASE_CC=bb BLOOD_LD=bld "$work/blood" build hello.main -o hello-bb) >> "$native_log" 2>&1; then
+            cat "$native_log" >&2
+            die "packaged blood build hello.main with bb and bld failed"
+        fi
+        [ -x "$work/project/hello/hello-bb" ] || die "packaged blood did not write an executable hello-bb"
+        hello_bb_out=$(cd "$work/project/hello" && env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" ./hello-bb) ||
+            die "the built hello-bb program failed"
+        [ "$hello_bb_out" = "hello from hello" ] || die "hello-bb printed '$hello_bb_out', expected 'hello from hello'"
+        printf 'smoke: native run hello-bb (bb+bld) -> %s\n' "$hello_bb_out"
+    fi
 fi

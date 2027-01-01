@@ -61,14 +61,17 @@ CURL_ARGS
   chmod +x "$1"
 }
 
-# Build valid payload tarball (0.0.99 with blood-dev)
+# Build valid payload tarball (0.0.99 with blood-dev and initially non-executable bb/bld)
 mkdir -p "$tmp/p99/std-store"
 printf '#!/bin/sh\necho "blood 0.0.99"\n' > "$tmp/p99/blood"
 printf '#!/bin/sh\necho "blood-dev 0.0.99"\n' > "$tmp/p99/blood-dev"
+printf '#!/bin/sh\necho "bb 0.0.99"\n' > "$tmp/p99/bb"
+printf '#!/bin/sh\necho "bld 0.0.99"\n' > "$tmp/p99/bld"
 printf 'k2\n' > "$tmp/p99/std-store/sysroot.k2"
 chmod +x "$tmp/p99/blood" "$tmp/p99/blood-dev"
+chmod 0644 "$tmp/p99/bb" "$tmp/p99/bld"
 arch99="$tmp/blood-0.0.99-$host.tar.gz"
-tar -czf "$arch99" -C "$tmp/p99" blood blood-dev std-store
+tar -czf "$arch99" -C "$tmp/p99" blood blood-dev bb bld std-store
 sha99=$(sha_of "$arch99")
 
 # Build second payload tarball (0.0.100 without blood-dev)
@@ -107,6 +110,10 @@ out=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.99 --archive "$arch99" --c
 [ "$(readlink "$fake_home/.blood/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: bad default link" >&2; exit 1; }
 [ "$(readlink "$fake_home/.blood/bin/blood")" = "../default/blood" ] || { echo "FAIL: bad bin/blood link" >&2; exit 1; }
 [ "$(readlink "$fake_home/.blood/bin/blood-dev")" = "../default/blood-dev" ] || { echo "FAIL: bad bin/blood-dev link" >&2; exit 1; }
+for comp in bb bld; do
+  [ -f "$fake_home/.blood/toolchains/v0.0.99/$comp" ] && [ ! -L "$fake_home/.blood/toolchains/v0.0.99/$comp" ] && [ -x "$fake_home/.blood/toolchains/v0.0.99/$comp" ] || { echo "FAIL: missing executable $comp in v0.0.99" >&2; exit 1; }
+  [ ! -e "$fake_home/.blood/bin/$comp" ] && [ ! -L "$fake_home/.blood/bin/$comp" ] || { echo "FAIL: unexpected bin/$comp shim" >&2; exit 1; }
+done
 [ -f "$fake_home/.local/bin/blood" ] && [ ! -L "$fake_home/.local/bin/blood" ] || { echo "FAIL: overwrote existing blood binary" >&2; exit 1; }
 grep -q "GUARD" "$fake_home/.local/bin/blood" || { echo "FAIL: modified existing blood binary content" >&2; exit 1; }
 printf '%s\n' "$out" | grep -q "already exists and may shadow" || { echo "FAIL: missing existing blood binary notice" >&2; exit 1; }
@@ -122,6 +129,10 @@ HOME="$fake_home" sh "$INSTALLER" --version 0.0.100 --archive "$arch100" --check
 [ "$(readlink "$fake_home/.blood/default")" = "toolchains/v0.0.100" ] || { echo "FAIL: default did not switch to 0.0.100" >&2; exit 1; }
 [ ! -e "$fake_home/.blood/toolchains/v0.0.99/link" ] && [ ! -L "$fake_home/.blood/toolchains/v0.0.99/link" ] || { echo "FAIL: stray link in v0.0.99 after upgrade" >&2; exit 1; }
 [ ! -e "$fake_home/.blood/bin/blood-dev" ] && [ ! -L "$fake_home/.blood/bin/blood-dev" ] || { echo "FAIL: stale blood-dev shim remained" >&2; exit 1; }
+for comp in bb bld; do
+  [ ! -e "$fake_home/.blood/toolchains/v0.0.100/$comp" ] && [ ! -L "$fake_home/.blood/toolchains/v0.0.100/$comp" ] || { echo "FAIL: unexpected $comp in v0.0.100" >&2; exit 1; }
+  [ ! -e "$fake_home/.blood/bin/$comp" ] && [ ! -L "$fake_home/.blood/bin/$comp" ] || { echo "FAIL: unexpected bin/$comp shim after upgrade" >&2; exit 1; }
+done
 
 # 6. --no-default installs without touching default
 HOME="$fake_home" sh "$INSTALLER" --version 0.0.99 --root "$tmp/custom" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" --no-default >/dev/null

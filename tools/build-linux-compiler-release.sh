@@ -17,13 +17,15 @@
 #   - build the sealed std-store with the new compiler (blood build --std-store);
 #   - build Release bdev.main (blood-dev) with the new compiler in a minimal workspace and separate
 #     store using the same AlmaLinux 8 sysroot wrapper, and strip it;
-#   - package the flat layout blood + blood-dev + std-store/ (0755 dirs, 0444/0555 files) + share/ (0755 dirs, 0644 files) +
+#   - on native linux-x86_64 only, build Release bb.main (bb) and bld.main (bld) in a minimal
+#     workspace and separate store using the same AlmaLinux 8 sysroot wrapper, and strip them;
+#   - package the flat layout blood + blood-dev (+ bb + bld on linux-x86_64) + std-store/ (0755 dirs, 0444/0555 files) + share/ (0755 dirs, 0644 files) +
 #     LICENSE + README.md + THIRD-PARTY-NOTICES.md + UNICODE-LICENSE.txt into blood-<version>-<target>.tar.gz (sorted members, 0/0 owners,
 #     pax timestamps, gzip -n);
 #   - gate the archive with blood-dev release-check --strict --max-glibc 2.27 (plus --aarch64-sysroot on linux-arm64), the single
 #     source for the numeric GLIBC ceiling, DT_RELR/GLIBC_ABI_DT_RELR rejection and fail-closed
-#     dynamic-ELF version checks on both blood and blood-dev;
-#   - write SHA256SUMS.txt and smoke-run the extracted blood and blood-dev.
+#     dynamic-ELF version checks on every shipped executable (blood, blood-dev, and on linux-x86_64 bb and bld);
+#   - write SHA256SUMS.txt and smoke-run the extracted executables.
 #
 # Environment:
 #   BLOOD_CLANG        clang to use (default: clang); needs ld.bfd for native non-LTO (or ld.lld for ThinLTO or linux-arm64 cross builds).
@@ -404,6 +406,11 @@ done
 for f in tools/bootstrap-members.txt tools/stage-bootstrap-ws.sh tools/release-tarball-lib.sh; do
     [ -f "$root/$f" ] || die "missing $f"
 done
+if [ "$target" = linux-x86_64 ]; then
+    for f in tools/bb/package.blood tools/bld/package.blood; do
+        [ -f "$root/$f" ] || die "missing $f"
+    done
+fi
 rt_prog=build-linux-compiler-release
 . "$root/tools/release-tarball-lib.sh"
 
@@ -770,7 +777,7 @@ if [ "$use_lld" = 1 ]; then
     ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
 fi
 
-unset BLOOD_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU BLOOD_STD_STORE BLOOD_OBJ_CACHE BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS 2>/dev/null || true
+unset BLOOD_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_BB BLOOD_LD BLOOD_CPU BLOOD_STD_STORE BLOOD_OBJ_CACHE BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS 2>/dev/null || true
 unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
 unset BLOOD_HOST_BLOOD BLOOD_HOST_BDEV BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
 unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
@@ -1259,6 +1266,39 @@ case $bdev_first in
 esac
 printf '  blood-dev  %s\n' "$bdev_first"
 
+if [ "$target" = linux-x86_64 ] && [ "$cross" = 0 ]; then
+    comp_src=$work/comp-src
+    mkdir -p "$comp_src/tools" || die "cannot create companion staging workspace"
+    cp -R "$root/std" "$comp_src/std" || die "cannot stage std for companions"
+    cp -R "$root/backend" "$comp_src/backend" || die "cannot stage backend for companions"
+    cp -R "$root/linker" "$comp_src/linker" || die "cannot stage linker for companions"
+    cp -R "$root/tools/bb" "$comp_src/tools/bb" || die "cannot stage tools/bb"
+    cp -R "$root/tools/bld" "$comp_src/tools/bld" || die "cannot stage tools/bld"
+    rm -f "$comp_src/tools/bb/workspace.blood" "$comp_src/tools/bld/workspace.blood"
+    printf 'Workspace { members: ["std", "backend/*", "linker/*", "tools/bb", "tools/bld"] }\n' > "$comp_src/workspace.blood"
+    for comp in bb bld; do
+        phase "$comp" "new compiler builds Release $comp.main"
+        if ! (cd "$comp_src" && run_target "$stage/blood" --db "$work/comp-db" build "$comp.main" -o "$work/bin/$comp") > "$work/logs/$comp-build.log" 2>&1; then
+            tail -n 40 "$work/logs/$comp-build.log" >&2
+            die "$comp build failed (log: $work/logs/$comp-build.log)"
+        fi
+        cp "$work/bin/$comp" "$stage/$comp" || die "cannot stage $comp"
+        chmod 0755 "$stage/$comp"
+        if ! "$strip_cmd" --strip-all "$stage/$comp" > "$work/logs/strip-$comp.log" 2>&1; then
+            cat "$work/logs/strip-$comp.log" >&2
+            die "strip failed on the built $comp"
+        fi
+        comp_version=$(run_target_clean "$stage/$comp" --version 2>&1) ||
+            die "stripped $comp --version failed"
+        comp_first=$(printf '%s\n' "$comp_version" | head -n 1)
+        case $comp_first in
+            "$comp "*) ;;
+            *) die "stripped $comp --version printed '$comp_first', expected $comp ..." ;;
+        esac
+        printf '  %-10s %s\n' "$comp" "$comp_first"
+    done
+fi
+
 [ -f "$root/THIRD-PARTY-NOTICES.md" ] && [ ! -L "$root/THIRD-PARTY-NOTICES.md" ] || die "missing THIRD-PARTY-NOTICES.md"
 cp "$root/LICENSE" "$root/UNICODE-LICENSE.txt" "$root/THIRD-PARTY-NOTICES.md" "$stage/" || die "cannot stage release docs"
 chmod 0644 "$stage/LICENSE" "$stage/UNICODE-LICENSE.txt" "$stage/THIRD-PARTY-NOTICES.md"
@@ -1317,9 +1357,14 @@ archive_tmp=$work/$archive_name
 phase package "tar + gzip $archive_name"
 find "$stage" -exec touch -h -d "@$epoch" {} + ||
     die "cannot normalize archive timestamps"
+set -- blood blood-dev
+if [ "$target" = linux-x86_64 ] && [ "$cross" = 0 ]; then
+    set -- "$@" bb bld
+fi
+set -- "$@" std-store share LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt
 tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner --format=posix \
     --pax-option='exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime' \
-    -cf "$work/archive.tar" blood blood-dev std-store share LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt ||
+    -cf "$work/archive.tar" "$@" ||
     die "cannot create the release tar"
 gzip -n -9 -c "$work/archive.tar" > "$archive_tmp" || die "gzip failed on the release tar"
 rm -f "$work/archive.tar"

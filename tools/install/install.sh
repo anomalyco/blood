@@ -5,7 +5,9 @@
 #   default -> toolchains/v<ver>
 #   bin/blood -> ../default/blood
 #   bin/blood-dev -> ../default/blood-dev   (when present in the archive)
-#   toolchains/v<ver>/{blood, blood-dev, std-store/, ...}
+#   toolchains/v<ver>/{blood, blood-dev, [bb, bld,] std-store/, ...}
+#     (optional bb, bld are not symlinked into bin/ to avoid colliding with
+#     unrelated bb binaries on PATH)
 #
 # Features:
 #   - Verifies SHA-256 against SHA256SUMS.txt fail-closed before extracting any bytes.
@@ -614,6 +616,11 @@ main() {
     if [ -f "$stage_payload/blood-dev" ] && [ ! -L "$stage_payload/blood-dev" ]; then
       chmod +x "$stage_payload/blood-dev"
     fi
+    for comp in bb bld; do
+      if [ -f "$stage_payload/$comp" ] && [ ! -L "$stage_payload/$comp" ]; then
+        chmod +x "$stage_payload/$comp"
+      fi
+    done
     is_install_complete "$stage_payload" || die "$archive_name did not unpack a complete toolchain (blood + std-store/sysroot.k2)"
     stage_abs=$(CDPATH='' cd -P -- "$stage_payload" && pwd -P) || die "cannot resolve staging directory: $stage_payload"
     smoke_cwd=$(CDPATH='' cd -P -- "$work_tmp" && pwd -P) || die "cannot resolve temporary directory: $work_tmp"
