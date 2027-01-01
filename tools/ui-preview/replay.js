@@ -36,6 +36,7 @@ for (const reduced of [false, true]) {
   const step = (...args) => ui.step(time += 1000/120, ...args)
   const first = step()
   assert.equal(first.abi, ABI_VERSION)
+  assert.equal(first.unchanged, false)
   const [a,b,c] = first.controls
   assert.equal(a.role, ROLE.switch)
   assert.equal(a.flags & A11Y_FLAG.checked, A11Y_FLAG.checked)
@@ -105,8 +106,17 @@ for (const reduced of [false, true]) {
   }
   assert.deepEqual(frame.wakeup, { kind: 'idle' })
   assert.equal(find(frame).rect[1], b.rect[1])
+  const idleTick = step()
+  assert.equal(idleTick.unchanged, true)
+  assert.equal(idleTick.count, frame.count)
+  assert.equal(idleTick.runs.length, frame.runs.length)
+  assert.equal(idleTick.controls.length, frame.controls.length)
+  const idleScroll = step(EV.scroll, 0, 0, -160)
+  assert.equal(idleScroll.unchanged, true)
   assert.equal(find(action(a.id & 0xffffffffn)).flags & 1, 0)
-  assert.equal(find(action(a.id)).flags & 1, 1)
+  const toggled = action(a.id)
+  assert.equal(toggled.unchanged, false)
+  assert.equal(find(toggled).flags & 1, 1)
   // Reversal during motion, resizing, then dropping a click outside.
   action(a.id)
   frame = step(EV.resize, 0, 500*16, 134*16)
