@@ -215,3 +215,182 @@ priv fn lint_cfg_call_recv_read(checked: blood.Checked) -> Map<u32, bool> {
     each_checked_cfg(checked, { g => collect_graph_call_recv_read(g, 0, mut out) })
     out
 }
+
+/// AST expression-site shape used by `lint_cfg_visit_expr_result_tys` to select the matching
+/// lowered CFG op at each wanted span without exposing raw CFG ops to individual rule files.
+@derive(Copy, Eq)
+priv enum CfgExprSite { Call, CallClosure, Make, Unwrap, Place, Const }
+
+@derive(Copy, Eq)
+priv enum ExprSiteRank { Fallback, Primary }
+
+/// Resolve `ty` to its `env` signature row when it is a `TyNode.Named` in bounds of `env`.
+priv fn lint_cfg_named_row(env: blood.Sigs, types: blood.Types, ty: blood.TyId) -> Option<u64> {
+    let idx = blood.Ordinal.index(ty)
+    if idx >= types.nodes.len() { return .None }
+    let blood.TyNode.Named { slot, .. } = types.nodes[idx] else { return .None }
+    let .Some(row) = blood.row_at(env, slot) else { return .None }
+    let r = row.to_u64()
+    if r < env.sig_count() { .Some(r) } else { .None }
+}
+
+priv fn cfg_facts_ty_is_std_option(env: blood.Sigs, types: blood.Types, ty: blood.TyId) -> bool {
+    let .Some(r) = lint_cfg_named_row(env, types, ty) else { return false }
+    if env.sig_view(r).node is blood.SigNode.Enum { origin, .. }
+        && origin == blood.STD_OPTION_ORIGIN
+    {
+        return true
+    }
+    r < env.names.len() && env.names[r] == "std.Option"
+}
+
+priv fn cfg_facts_use_is_copy(g: blood.cfg.Cfg, site: blood.cfg.UseId) -> bool {
+    let idx = blood.Ordinal.index(site)
+    idx < g.uses.rows.len() && g.uses.rows[idx].how is blood.cfg.Use.Copy
+}
+
+priv fn cfg_facts_is_fork_intrinsic(row: blood.intrinsics.IntrinsicId) -> bool {
+    row is .ForkOpen | .ForkSeal | .ForkReadToken | .ForkPublish | .ForkDropBox
+}
+
+priv fn cfg_facts_make_ty(
+    env: blood.Sigs,
+    g: blood.cfg.Cfg,
+    dst: blood.cfg.TempId,
+) -> Option<blood.TyId> {
+    let .Some(ty) = perf_temp_ty(g, dst) else { return .None }
+    // Skip `std.Option` wrappers emitted for concurrency arms and callback-failure recovery.
+    if cfg_facts_ty_is_std_option(env, g.types, ty) { .None } else { .Some(ty) }
+}
+
+/// Extracts `op`'s result type when it matches `site`'s lowering. For `Call`, `Op.Call` outranks
+/// fallback ops (`.clone()`/`.to_owned()` `Use.Copy` reads, variant `Op.Make`, and `@intrinsic`
+/// ops) so callback-failure recovery and default-argument ops sharing `sp` cannot shadow the call,
+/// whether `sealed` is sealed or an unsealed draft.
+priv fn cfg_facts_expr_op_match(
+    env: blood.Sigs,
+    sealed: blood.Def,
+    g: blood.cfg.Cfg,
+    sp: u32,
+    site: CfgExprSite,
+    op: blood.cfg.Op,
+) -> Option<(ExprSiteRank, blood.TyId)> {
+    match site {
+        .Call => {
+            if op is .Call { dst, .. } {
+                if upr_is_synthetic_tasks_call(env, sealed, sp, op) { return .None }
+                let .Some(ty) = perf_temp_ty(g, dst) else { return .None }
+                return .Some((.Primary, ty))
+            }
+            if op is .Read { dst, site: use_id } && cfg_facts_use_is_copy(g, use_id) {
+                let .Some(ty) = perf_temp_ty(g, dst) else { return .None }
+                return .Some((.Fallback, ty))
+            }
+            if op is .Make { dst, .. } {
+                let .Some(ty) = cfg_facts_make_ty(env, g, dst) else { return .None }
+                return .Some((.Fallback, ty))
+            }
+            if op is .Intrinsic { dst, row, .. } && !cfg_facts_is_fork_intrinsic(row) {
+                let .Some(ty) = perf_temp_ty(g, dst) else { return .None }
+                return .Some((.Fallback, ty))
+            }
+            .None
+        }
+        .CallClosure => {
+            let .Call { dst, callee: .Local, .. } = op else { return .None }
+            let .Some(ty) = perf_temp_ty(g, dst) else { return .None }
+            .Some((.Primary, ty))
+        }
+        .Make => {
+            let .Make { dst, .. } = op else { return .None }
+            let .Some(ty) = cfg_facts_make_ty(env, g, dst) else { return .None }
+            .Some((.Primary, ty))
+        }
+        .Unwrap => {
+            // Shaped `?` and `Option` `??` bind the unwrapped payload with `Op.Bind` at the
+            // operator span (after any `Err` bind); fallible `f()?` and `f() ?? d` emit none.
+            let .Bind { local, .. } = op else { return .None }
+            let li = blood.Ordinal.index(local)
+            if li < g.locals.rows.len() { .Some((.Primary, g.locals.rows[li].ty)) } else { .None }
+        }
+        .Place => {
+            if op is .Read { dst, .. } {
+                let .Some(ty) = perf_temp_ty(g, dst) else { return .None }
+                return .Some((.Primary, ty))
+            }
+            if op is .Intrinsic { dst, row, .. } && !cfg_facts_is_fork_intrinsic(row) {
+                let .Some(ty) = perf_temp_ty(g, dst) else { return .None }
+                return .Some((.Primary, ty))
+            }
+            if op is .Make { dst, .. } {
+                let .Some(ty) = cfg_facts_make_ty(env, g, dst) else { return .None }
+                return .Some((.Fallback, ty))
+            }
+            .None
+        }
+        .Const => {
+            let .Pure { dst, scalar: .Const, .. } = op else { return .None }
+            let .Some(ty) = perf_temp_ty(g, dst) else { return .None }
+            .Some((.Primary, ty))
+        }
+    }
+}
+
+priv fn cfg_facts_visit_expr_result_tys(
+    env: blood.Sigs,
+    sealed: blood.Def,
+    g: blood.cfg.Cfg,
+    wanted: Map<u32, CfgExprSite>,
+    depth: u64,
+    mut ranks: Map<u32, ExprSiteRank>,
+    visit: (blood.Types, u32, blood.TyId) -> (),
+) {
+    if depth >= MAX_LINT_DEPTH { return }
+    for ci in 0..g.closures.rows.len() {
+        cfg_facts_visit_expr_result_tys(
+            env, sealed, g.closures.rows[ci].body, wanted, depth + 1, mut ranks, visit,
+        )
+    }
+    let oi = std.num.min(g.ops.rows.len(), g.spans.rows.len())
+    while oi > 0 {
+        oi -= 1
+        let .Some(sp) = g.spans.rows[oi] else { continue }
+        let .Some(site) = wanted.get_cloned(sp) else { continue }
+        let had_fallback = if ranks.get_view(sp) is .Some(prev) {
+            if prev is .Primary { continue }
+            true
+        } else {
+            false
+        }
+        let .Some((rank, ty)) = cfg_facts_expr_op_match(env, sealed, g, sp, site, g.ops.rows[oi])
+            else { continue }
+        if had_fallback && rank is .Fallback { continue }
+        ranks.insert(sp, rank)
+        visit(g.types, sp, ty)
+    }
+}
+
+/// Visit the resolved result type for each expression span keyed in `wanted` across `checked`
+/// (`cfg`, `ops`, `step_cfg` via `each_checked_cfg`) and nested closures below `MAX_LINT_DEPTH`.
+/// Scans closures before their enclosing graph so task-arm bodies outrank outer concurrency
+/// wrapper ops sharing the arm span, and walks `min(ops, spans)` rows backwards so the
+/// last-emitted op at a shared span wins within each rank. Skips synthetic `std.tasks.Tasks`
+/// wrapper calls (`upr_is_synthetic_tasks_call`), fork intrinsics, and `std.Option` `Op.Make`
+/// wrappers (so callers that need `std.Option` constructors must not rely on this helper).
+///
+/// Each CFG owns its own `Types` arena, so `visit` receives `(g.types, span, ty)` inline without
+/// cloning `Types`. When a fallback op is seen before a primary op at the same span, `visit` is
+/// invoked again with the primary type so callers should overwrite their entry for `span`. Returns
+/// immediately without allocating when `wanted` is empty.
+priv fn lint_cfg_visit_expr_result_tys(
+    env: blood.Sigs,
+    checked: blood.Checked,
+    wanted: Map<u32, CfgExprSite>,
+    visit: (blood.Types, u32, blood.TyId) -> (),
+) {
+    if wanted.is_empty() { return }
+    let ranks: Map<u32, ExprSiteRank> = Map.new()
+    each_checked_cfg(checked, { g =>
+        cfg_facts_visit_expr_result_tys(env, checked.def, g, wanted, 0, mut ranks, visit)
+    })
+}

@@ -14,6 +14,7 @@ Blood's packages. `blood pkg add csv` fetches the matching release; `blood map '
 - `epub` (early): EPUB container reading and writing
 - `gguf` (early): GGUF model headers, metadata and tensor tables
 - `html` (early): entities and escaping
+- `jsonschema`, `jsonschema.gen` (early): JSON Schema Draft 2020-12 validation and codegen
 - `md`: Markdown and GFM to HTML or terminal text
 - `mermaid`: Mermaid diagrams, laid out and exported as SVG
 - `msgpack` (early): MessagePack encoding and decoding
@@ -54,7 +55,9 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `jwt` (early): signs and verifies JSON Web Tokens
 - `mcp`, `mcp.client`, `mcp.events`, `mcp.http`, `mcp.oauth`, `mcp.process`, `mcp.skills`, `mcp.stdio`, `mcp.tasks`, `mcp.testing` (early): MCP server, client and extensions
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
+- `s3` (early): S3-compatible object storage client
 - `s3.sigv4` (early): AWS SigV4 request signing
+- `s3.transfer` (early): concurrent streaming S3 file transfers
 - `tls`, `tls.io`: TLS 1.3 service and certificate checks; only `tls.io` uses sockets
 - `tls.awslc` (early): AWS-LC `tls.Tls`
 
@@ -64,6 +67,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `diff`: diffs, patches and three-way merges
 - `fuzzy`: scored fuzzy matching for pickers
 - `grammar`: constrains model output to a JSON Schema, regex or EBNF grammar
+- `humanize` (early): compact English dates, relative times, numbers and percentages
 - `regex`: regular expressions
 - `syntax`: a fast lexer for highlighting ten languages
 - `text.font` (early): TrueType/OpenType parser
@@ -100,9 +104,10 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 
 - `ui`: native windows on macOS, Linux and Windows, plus iOS, Android and the web
 - `ui.app`: runs a desktop `ui` app
-- `ui.desktop`: file dialogs, links, dock badges and notifications on macOS; dialogs and links on Windows
+- `ui.desktop`: file dialogs, links, file reveal and clipboard files/PNG on macOS and Windows; dock badges, notifications and Keychain credentials on macOS (stub on Linux)
 - `ui.terminal`: a terminal pane for `ui`
-- `ui.android`, `ui.web`: the Android and browser hosts
+- `ui.android`: the Android host
+- `ui.web`: the browser host
 - `tui`: full-screen and inline terminal apps
 - `terminal`: terminal screens, input decoding and drawing, under `tui`
 - `vt`: a terminal emulator without a window

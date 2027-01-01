@@ -798,13 +798,18 @@ test "incremental WAL refresh invalidates cached main page after unchanged-token
         assert connection_int(mut r1, "SELECT v FROM t WHERE k = 1")? == 20
         assert r1.session.pager.snap.main_epoch == main0
 
-        // 3. Pin the end frame on r2 and backfill `t`'s frame into main without growing main.
+        // 3. Pin `t`'s frame on r2, append one later `u` frame so PASSIVE stops
+        // with nBackfill < mxFrame (keeping r1 on a positive slot rather than
+        // bypassing onto slot 0), and backfill `t`'s frame into main.
         let _ = r2.exec("BEGIN")?
         assert connection_int(mut r2, "SELECT v FROM u WHERE k = 1")? == 2
+        let _ = w.exec("UPDATE u SET v = 21 WHERE k = 1")?
+        assert connection_int(mut r1, "SELECT v FROM u WHERE k = 1")? == 21
+        assert r1.session.pager.snap.main_epoch == main0
         let _ = w.exec("PRAGMA wal_checkpoint(PASSIVE)")?
 
         // 4. Unchanged-token statement on r1 refreshes p.lease.guard.backfill without reloading.
-        assert connection_int(mut r1, "SELECT v FROM u WHERE k = 1")? == 2
+        assert connection_int(mut r1, "SELECT v FROM u WHERE k = 1")? == 21
         assert r1.session.pager.snap.main_epoch == main0
 
         // 5. Non-growing commit to `u` stays in the same generation; r1 must read v = 20, not stale 10.
@@ -845,5 +850,181 @@ test "full-admission writer re-verifies prior WAL prefix on append and checkpoin
         assert w_ref.session.pager.phase is .Poisoned
         assert (try w_ckpt.exec("PRAGMA wal_checkpoint(PASSIVE)")) is .Err(.Busy)
         assert w_ckpt.session.pager.phase is .Poisoned
+    }
+}
+
+test "wal reader pins slot 0 when fully backfilled and does not block FULL, RESTART, or TRUNCATE" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        let w = Database.open("/slot0.db", mode: .Write { scratch: .Some("/") })?
+        defer Database.close(move w)
+        let seed = "PRAGMA page_size=512; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(k INTEGER PRIMARY KEY, b BLOB); BEGIN;"
+        for i in 0..40u64 { seed.push(" INSERT INTO t VALUES(${i}, zeroblob(180));") }
+        seed.push(" COMMIT")
+        let _ = w.exec(seed)?
+
+        // Before checkpoint (backfill < end), a reader takes a positive slot.
+        let r = Database.open("/slot0.db")?
+        defer Database.close(move r)
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 40
+        let .Live(pre_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert pre_pin.slot is .Positive
+        assert pre_pin.published.end > 0
+        assert pre_pin.backfill < pre_pin.published.end
+
+        // A complete PASSIVE checkpoint sets nBackfill == mxFrame without resetting mxFrame.
+        let _ = w.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+
+        // A SharedWriter keeps a positive slot (RequireWal) so its WalState stays populated.
+        let w2 = Database.open("/slot0.db", mode: .Write { scratch: .Some("/") })?
+        defer Database.close(move w2)
+        let .Live(w2_pin) = w2.session.pager.lease.guard else { fail Error.Busy }
+        assert w2_pin.slot is .Positive
+        assert w2_pin.backfill == w2_pin.published.end
+        assert connection_int(mut w2, "SELECT count(*) FROM t")? == 40
+
+        // Refreshing the existing reader on the same published header transitions from
+        // .Positive to .Zero and drops its WAL frame map so it reads main only.
+        let _ = r.exec("BEGIN")?
+        let .Live(r_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert r_pin.slot is .Zero
+        assert r_pin.published == pre_pin.published
+        assert r_pin.backfill == r_pin.published.end
+        let .Wal(r_log) = r.session.pager.snap.base else { fail Error.Corrupt }
+        assert r_log.committed.frames == 0
+
+        // A freshly opened reader also pins slot 0 and bypasses the WAL.
+        let r_fresh = Database.open("/slot0.db")?
+        defer Database.close(move r_fresh)
+        let _ = r_fresh.exec("BEGIN")?
+        let .Live(rf_pin) = r_fresh.session.pager.lease.guard else { fail Error.Busy }
+        assert rf_pin.slot is .Zero
+        assert rf_pin.published.end == pre_pin.published.end
+
+        // FULL, RESTART, and TRUNCATE do not wait on slot-0 readers once fully backfilled.
+        let _ = w.exec("PRAGMA wal_checkpoint(FULL)")?
+        let _ = w.exec("PRAGMA wal_checkpoint(RESTART)")?
+        let _ = w.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert std.sys.Fs.read("/slot0.db-wal")?.len() == 0
+
+        // Both slot-0 readers still scan all uncached pages cleanly from main after TRUNCATE.
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 40
+        assert connection_int(mut r_fresh, "SELECT sum(k) FROM t")? == 780
+
+        // New commits still cannot be backfilled into main while slot 0 is held.
+        let _ = w.exec("INSERT INTO t VALUES(99, zeroblob(180))")?
+        assert (try w.exec("PRAGMA wal_checkpoint(FULL)")) is .Err(.Busy)
+        assert (try w.exec("PRAGMA wal_checkpoint(TRUNCATE)")) is .Err(.Busy)
+        let p_res = w.query("PRAGMA wal_checkpoint(PASSIVE)")?
+        assert p_res.cell(0, 2) is .Some(.Int(0))
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 40
+
+        // Releasing both readers lets the next read observe row 99 on a positive slot.
+        let _ = r.exec("COMMIT")?
+        let _ = r_fresh.exec("COMMIT")?
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 41
+        let .Live(post_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert post_pin.slot is .Positive
+
+        // Direct TRUNCATE on a non-empty backfilled WAL (frames > 0, no prior RESTART)
+        // also succeeds while a reader holds slot 0, and repeated reads keep slot 0 warm.
+        let _ = w.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 41
+        let snap_before = r.session.pager.snap.id
+        let _ = r.exec("BEGIN")?
+        assert r.session.pager.snap.id == snap_before
+        let .Live(re_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert re_pin.slot is .Zero
+        assert re_pin.published.end > 0
+        let _ = w.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert std.sys.Fs.read("/slot0.db-wal")?.len() == 0
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 41
+        let _ = r.exec("COMMIT")?
+
+        // Whole-page trailing padding on main (as from SQLITE_FCNTL_CHUNK_SIZE)
+        // must still open and refresh on slot 0 with extent pinned to nPage,
+        // while a main file shorter than nPage fails Busy.
+        let _ = w.exec("INSERT INTO t VALUES(100, zeroblob(180))")?
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 42
+        let _ = w.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+        let .Live(pad_src) = w.session.pager.lease.guard else { fail Error.Busy }
+        let want_pages = pad_src.published.pages
+        let orig_len = want_pages.to_u64() * 512
+        {
+            let mfd = std.sys.Fs.open("/slot0.db", .ReadWrite)?
+            defer std.sys.close_quiet(move mfd)
+            let pad = Vec.filled(4 * 512, 0u8)
+            guard_write_exact(mfd, orig_len, pad.view_of())?
+        }
+        assert connection_int(mut r, "SELECT count(*) FROM t")? == 42
+        assert !(r.session.pager.phase is .Poisoned)
+        let .Live(r_pad_pin) = r.session.pager.lease.guard else { fail Error.Busy }
+        assert r_pad_pin.slot is .Zero
+        assert r.session.pager.snap.head.extent == .Stored(want_pages)
+        {
+            let r_pad = Database.open("/slot0.db")?
+            defer Database.close(move r_pad)
+            let .Live(rp_pin) = r_pad.session.pager.lease.guard else { fail Error.Busy }
+            assert rp_pin.slot is .Zero
+            assert r_pad.session.pager.snap.head.extent == .Stored(want_pages)
+            assert connection_int(mut r_pad, "SELECT count(*) FROM t")? == 42
+        }
+        // Zero header page_count also keeps extent pinned to published nPage, not padded EOF.
+        {
+            let mfd = std.sys.Fs.open("/slot0.db", .ReadWrite)?
+            defer std.sys.close_quiet(move mfd)
+            guard_write_exact(mfd, 28, [0u8, 0u8, 0u8, 0u8])?
+        }
+        {
+            let r_zero_hdr = Database.open("/slot0.db")?
+            defer Database.close(move r_zero_hdr)
+            assert r_zero_hdr.session.pager.snap.head.extent == .Stored(want_pages)
+            assert connection_int(mut r_zero_hdr, "SELECT count(*) FROM t")? == 42
+        }
+        ww_resize_main(w.session.pager, orig_len - 512)?
+        match move (try Database.open("/slot0.db")) {
+            .Err(.Busy) => (),
+            .Err(e) => fail e,
+            .Ok(bad) => { Database.close(move bad); fail Error.Corrupt },
+        }
+    }
+}
+
+test "wal pin_live falls back to positive slot when slot 0 is busy on a backfilled WAL" {
+    provide { std.sys.MemFs } {
+        let b = published_three()
+        b.put_u32_le(GUARD_SHM_BACKFILL, 3)
+        b.put_u32_le(GUARD_SHM_ATTEMPTED, 3)
+        std.sys.Fs.write("/bf-shm", test_bytes(b.view_of()))?
+
+        let fd = std.sys.Fs.open("/bf-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        let peer = std.sys.Fs.open("/bf-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move peer)
+
+        // Read-only rights can still pin slot 0 when fully backfilled without writing a mark.
+        let p0 = pin_live(fd, .ReadOnly, .None, .AllowBypass)?
+        assert p0.slot is .Zero
+        assert p0.published.end == 3
+        assert p0.backfill == 3
+        std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK, len: 1 })?
+
+        // RequireWal stays on a positive slot even when nBackfill == mxFrame.
+        let pw = pin_live(fd, .ReadWrite, .None, .RequireWal)?
+        assert pw.slot == .Positive(1, 3)
+        std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+
+        // When slot 0 is exclusively held, AllowBypass falls through to a positive slot.
+        assert guard_try_lock(peer, .RangeExclusive { start: GUARD_WAL_READ_LOCK, len: 1 })?
+        let pf = pin_live(fd, .ReadWrite, .None, .AllowBypass)?
+        assert pf.slot == .Positive(1, 3)
+        std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+        std.sys.Fs.lock(peer, .RangeUnlock { start: GUARD_WAL_READ_LOCK, len: 1 })?
+
+        // Partial backfill (2 < 3) must never bypass onto slot 0.
+        guard_write_u32(peer, GUARD_SHM_BACKFILL, 2)?
+        let pp = pin_live(fd, .ReadWrite, .None, .AllowBypass)?
+        assert pp.slot == .Positive(1, 3)
+        std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
     }
 }

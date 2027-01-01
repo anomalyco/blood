@@ -174,6 +174,22 @@ priv const PAGER_FD_KEY: std.hot.BoxKey<PagerFd> = std.hot.box_key<PagerFd>()
 priv struct FileRef {
     priv id: std.sys.FileId, priv slot: u64,
 }
+/// Durability barriers owed before this connection's next durable WAL commit,
+/// checkpoint, or uncontended close; kept on `Files` (inside existing trailing
+/// padding) so snapshot refreshes cannot drop them. Covers both barriers this
+/// lease skipped under `SyncPolicy.Off` and live-pinned joins of a new WAL
+/// generation whose prior reset may have run under `SyncPolicy.Off`.
+/// Parent-directory durability for the attached `-wal` is tracked positively
+/// by `Files.wal_dir_synced`.
+priv const OFF_SYNC_MAIN: u8 = 1
+priv const OFF_SYNC_WAL: u8 = 2
+/// Set alongside `OFF_SYNC_MAIN` only after `ww_cut(..., 0)` succeeds or when
+/// adopting an existing 0-byte `-wal` under `SyncPolicy.Off`, so repayment
+/// drains `main` before making the 0-byte truncation or a subsequent generation
+/// durable. Never set by rollback-mode `install_dirty` or a live-pin join,
+/// because retained `-wal` frames must still drain before `main`.
+priv const OFF_SYNC_MAIN_FIRST: u8 = 4
+
 priv struct Files {
     priv path: str,
     // The sidecar names, spelled once per lease: a watched check allocates nothing.
@@ -191,6 +207,11 @@ priv struct Files {
     priv made_shm: bool = false,
     // This lease rebuilt the index from the log, so its pin races no writer.
     priv recovered: bool = false,
+    // True once this lease durably drained the parent directory and verified
+    // names for the currently attached `wal` descriptor.
+    priv wal_dir_synced: bool = false,
+    // Bitmask of OFF_SYNC_* barriers owed before the next durable WAL step.
+    priv off_sync: u8 = 0,
 }
 @derive(Copy, Eq)
 priv enum ReadSlot { Zero, Positive(u32, u32) }
@@ -295,6 +316,10 @@ pub struct Pager {
     /// Connection-local `PRAGMA trusted_schema` flag (SQLite default `true`).
     /// Enforced for non-INNOCUOUS `bm25()` in views, triggers, and `CHECK` constraints.
     priv trusted_schema: bool = true,
+    /// Suppresses interrupt checks during rollback, statement cleanup, and close.
+    priv interrupt_paused: bool = false,
+    /// Wrapping counter amortizing `std.hot` interrupt-slot polls across loop ticks.
+    priv interrupt_ticks: u32 = 0,
     /// SipHash key inherited from the owning `Session` (or all-zero for bare pagers).
     priv hash_key: std.crypto.SipKey,
     /// Optional primary ABI status override recorded right before failing (e.g. READONLY = -8).
@@ -325,6 +350,8 @@ pub struct Pager {
     priv shm_needs_sole_owner: Option<std.sys.FileId> = .None,
     /// Committed page and last-leaf landings, valid for one origin key.
     priv memo: SeekMemo = SeekMemo {},
+    /// `std.hot` slot holding a `Shared<Atomic<u32>>` copy of `Database.interrupt`, or 0.
+    priv interrupt_slot: u64 = 0,
     pub requests: u64,
     pub bytes_read: u64,
 }
@@ -982,7 +1009,20 @@ priv fn install_log(mut p: Pager, bytes: u64, pin: Option<LivePin>) needs { std.
     if n == 0 || n == 0xffff_ffff || log.generation is .None { fail Error.Corrupt }
     if rollback { fail Error.Truncated }
     let fallback = p.snap.head
+    let gen_opt = log.generation
     install_wal_head(mut p, log, fallback, 0)?
+    // A live-pinned writer receives handoff = .Adopted so adopt never trims a
+    // concurrent writer's tail during PASSIVE checkpoint. When joining a new
+    // generation (or opening a live WAL with no prior token), a peer may have
+    // reset the prior generation under synchronous=OFF without draining main;
+    // p.wal_token still holds the prior token until the caller finishes.
+    if pin is .Some(_) && writer_access(p.lease.access) && gen_opt is .Some(gen) {
+        let same_gen = match p.wal_token {
+            .Some(tok) => tok.end != 0 && tok.salt1 == gen.header.salt1 && tok.salt2 == gen.header.salt2,
+            .None => false,
+        }
+        if !same_gen { p.files.off_sync = p.files.off_sync | OFF_SYNC_MAIN }
+    }
 }
 
 @derive(Copy, Eq)
@@ -1069,6 +1109,7 @@ priv fn discard_stale_sidecars(mut p: Pager, wal_bytes: u64) needs { std.sys.Fs 
         let removed = false
         if drop_wal && remove_stale_sidecar(p.files.path, main, p.files.wal_name, p.files.wal, .Required)? {
             close_slot(mut p.files.wal)
+            p.files.wal_dir_synced = false
             removed = true
         }
         if drop_journal && remove_stale_sidecar(p.files.path, main, p.files.journal_name, p.files.journal, .BestEffort)? {
@@ -1092,18 +1133,27 @@ priv fn discard_stale_sidecars(mut p: Pager, wal_bytes: u64) needs { std.sys.Fs 
 /// The main lock and any WAL mark precede both length samples. A virtual
 /// root is selected only by absence or a genuine zero-length main.
 priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
+    if p.files.wal is .None { p.files.wal_dir_synced = false }
     p.snap.main_bytes = slot_len(p.files.main)?
     let bytes = p.snap.main_bytes
     let wal_bytes = slot_len(p.files.wal)?
     let pin: Option<LivePin> = .None
     let header_only = false
+    let wal_bypassed = false
     if p.lease.guard is .Live(live) {
         if bytes == 0 { fail Error.Busy }
         if live.published.end == 0 {
             // A WAL header (even followed by an uncommitted tail) still carries
             // the generation sequence and salts the next commit must continue
-            // from.
-            if wal_bytes >= WAL_HEADER_LEN { header_only = true }
+            // from. Readers on slot 0 ignore the WAL completely.
+            if !(p.lease.access is .Reader) && wal_bytes >= WAL_HEADER_LEN { header_only = true }
+            wal_bytes = 0
+        } else if live.slot is .Zero {
+            // Slot 0 on a non-empty WAL only guards main for a reader bypassing
+            // a fully backfilled log; RESTART/TRUNCATE may rewrite or truncate
+            // the WAL without holding slot 0, so never read the WAL here.
+            if !(p.lease.access is .Reader) || live.backfill != live.published.end { fail Error.Busy }
+            wal_bypassed = true
             wal_bytes = 0
         } else {
             if wal_bytes < WAL_HEADER_LEN { fail Error.Busy }
@@ -1115,7 +1165,7 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
         return
     }
     if scan_hot(mut p)? is .Some(r) {
-        if wal_bytes != 0 || pin is .Some { fail Error.Busy }
+        if wal_bytes != 0 || pin is .Some || wal_bypassed { fail Error.Busy }
         if r.original == 0 { return }
         p.snap.base = .Recovered(r)
         let at = undo_offset(mut p, PageId { raw: 1 })?
@@ -1139,7 +1189,16 @@ priv fn open_base(mut p: Pager) needs { std.sys.Fs } fails { Error } {
     if p.lease.guard is .Live(live) {
         let pubhead = live.published
         if !(journal_mode(h) is .Wal) || (pubhead.size != 0 && pubhead.size != g.size) ||
-            (pubhead.end == 0 && pubhead.pages != 0 && pubhead.pages.to_u64() != bytes / g.size) { fail Error.Busy }
+            (pubhead.end == 0 && pubhead.pages != 0 && pubhead.pages.to_u64() != bytes / g.size) ||
+            (wal_bypassed && (pubhead.pages == 0 || pubhead.pages == GUARD_MARK_UNUSED ||
+                bytes / g.size < pubhead.pages.to_u64() ||
+                (h.page_count != 0 && h.page_count != pubhead.pages.to_u64()))) {
+            fail Error.Busy
+        }
+        // Main may carry whole-page trailing padding (e.g. SQLITE_FCNTL_CHUNK_SIZE);
+        // pin the logical extent to the published count so a zero header count
+        // cannot expose padding pages.
+        if wal_bypassed { p.snap.head.extent = .Stored(pubhead.pages) }
     }
     if header_only { install_log(mut p, WAL_HEADER_LEN, .None)? }
     if wal_bytes >= WAL_HEADER_LEN {

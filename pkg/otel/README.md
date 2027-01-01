@@ -38,7 +38,13 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
     `-0` and quoted leading zeros like `"01"` are rejected).
 - **OTLP/Protobuf metrics and logs (`metrics_proto.blood`, `logs_proto.blood`)**:
   - `encode_export_metrics_request` supports gauges, sums and explicit-bounds histograms, failing with `Error.Encode` on invalid input. `Metric.name` must be non-empty, and `Sum` and `Histogram` require `.Delta` or `.Cumulative` `aggregation_temporality` (the default `.Unspecified` is rejected). Points require a non-zero `time_unix_nano`; `start_time_unix_nano` is optional. A scalar value may be omitted only with `DATA_POINT_FLAG_NO_RECORDED_VALUE` (flags bit 0).
-  - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing, with one more bucket than bounds and a bucket total equal to `count` without `u64` overflow. A zero count allows only an absent or zero sum (rejecting NaN), and optional `min`/`max` must not be NaN and must satisfy `min <= max` when both are set. `HistogramDataPoint.from_cumulative` converts finite bounds, non-decreasing cumulative counts, and total `count` into a validated point with per-interval `bucket_counts` plus the trailing overflow bucket.
+  - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing,
+    with one more bucket than bounds and a bucket total equal to `count` without `u64` overflow.
+    Optional `sum` must not be NaN for any `count`, and a zero count allows only an absent or zero
+    sum. Optional `min`/`max` must not be NaN and must satisfy `min <= max` when both are set.
+    `HistogramDataPoint.from_cumulative` converts finite bounds, non-decreasing cumulative counts,
+    and total `count` into a validated point with per-interval `bucket_counts` plus the trailing
+    overflow bucket.
   - `encode_export_logs_request` accepts `LogRecord` bodies drawn from `AttrValue`, and `SeverityNumber.from_level` maps `std.log.Level` to its base OTLP severity. Records carry eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId`. A span ID is encoded only with a trace ID.
   - `decode_export_metrics_response` and `decode_export_logs_response` share the trace decoder for merging repeated `partial_success` messages.
 

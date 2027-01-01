@@ -156,8 +156,8 @@ sampled crashed disk dumps via `--dump-dir`):
   (22 `sometimes` sites), and `std.tape.ShrinkCursor`. Covers `INSERT`,
   `INSERT OR REPLACE`, `UPDATE`, `DELETE` (including 4.5 KiB overflow payloads),
   `BEGIN`/`COMMIT`/`ROLLBACK`, nested `SAVEPOINT`/`ROLLBACK TO`/`RELEASE`,
-  `PRAGMA journal_mode` (`DELETE`/`WAL`), `PRAGMA synchronous` (`FULL`, plus
-  `NORMAL` in `WAL` mode), `PRAGMA fullfsync`, `PRAGMA cache_size` (down to 10
+  `PRAGMA journal_mode` (`DELETE`/`WAL`), `PRAGMA synchronous` (`EXTRA` in
+  `DELETE` mode; `FULL` and `NORMAL` in `WAL` mode), `PRAGMA fullfsync`, `PRAGMA cache_size` (down to 10
   pages; `spill_cache` tracks `PRAGMA page_count >= 12` as a proxy), `PRAGMA wal_checkpoint`
   (`PASSIVE`/`FULL`/`RESTART`/`TRUNCATE`), `VACUUM MAIN`, clean reopen,
   injected `EIO`/`ENOSPC`/`EINTR`/short-write faults, mid-operation `SimOp.Cut`
