@@ -749,11 +749,12 @@ static bool make_resources(UiGpu *g) {
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
-// Every window shares one instance, released with the last of them: NVIDIA's Vulkan driver (620.73.04)
-// calls a null pointer when a window presents after another window's instance is gone.
+// All windows share one instance: some Vulkan drivers crash on present if another
+// window's instance has gone away. Window-only sessions release it on last close.
 static pthread_mutex_t g_instance_mu = PTHREAD_MUTEX_INITIALIZER;
 static WGPUInstance    g_instance;
 static uint32_t        g_instance_refs;
+static bool            g_headless_ref;
 
 static WGPUInstance acquire_instance(void) {
     pthread_mutex_lock(&g_instance_mu);
@@ -774,6 +775,20 @@ static void release_instance(void) {
         g_instance = NULL;
     }
     pthread_mutex_unlock(&g_instance_mu);
+}
+
+// Repeatedly unloading and reloading Vulkan drivers between captures can exhaust
+// static TLS and change which adapters are available. After headless setup succeeds,
+// hold one extra reference until normal exit. The caller still owns its window ref.
+static bool retain_headless_instance(void) {
+    pthread_mutex_lock(&g_instance_mu);
+    if (!g_headless_ref && atexit(release_instance) == 0) {
+        g_instance_refs++;
+        g_headless_ref = true;
+    }
+    bool retained = g_headless_ref;
+    pthread_mutex_unlock(&g_instance_mu);
+    return retained;
 }
 
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -902,6 +917,11 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     // selected the compositing mode. Headless readback needs its target now.
     if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || (g->headless && !configure_targets(g))) {
         fprintf(stderr, "ui wgpu: could not build the renderer\n");
+        ui_gpu_destroy(g);
+        return NULL;
+    }
+    if (g->headless && !retain_headless_instance()) {
+        fprintf(stderr, "ui wgpu: could not register headless instance cleanup\n");
         ui_gpu_destroy(g);
         return NULL;
     }

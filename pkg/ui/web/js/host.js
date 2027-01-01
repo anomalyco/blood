@@ -1,5 +1,6 @@
 import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
 import { bindEditor } from './editor.js'
+import { bindVisualViewport } from './viewport.js'
 import { openWindow } from './window.js'
 import { load, renderer } from './render.js'
 
@@ -55,6 +56,9 @@ const HOST_STYLE_CSS = `@layer blood-ui-host {
   :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
   :is(#access, #access-overlay) button:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: -5px; border-radius: 12px; }
   :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
+  @media (pointer: coarse) {
+    :is(#access, #access-overlay) input { font-size: 16px; }
+  }
   :is(#access, #access-overlay):not(.blood-focus) input:focus-visible,
   :is(#access, #access-overlay).no-shapes input:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: 2px; }
   @media (forced-colors: none) {
@@ -961,11 +965,11 @@ export async function start(opts = {}) {
   const bytes = wasmRes.value
   const [kind, draw] = renRes.value
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
-  let scale = 1, serial = 0, sendSeq = 0, raf = 0, timer = 0, pointer = null, pointerCaptured = false
+  let scale = 1, serial = 0, sendSeq = 0, raf = 0, rafGen = 0, rafStep = false, timer = 0, pointer = null, pointerCaptured = false
   let detachWindowPointer = null, observer = null, sync = null, tornDown = false
   let lastInputWasPointer = false, bloodPointerMode = false
   let blurredSinceInput = false, syncKeyModeOnFocus = false
-  let lastFrame = null, lastStepNow = 0
+  let lastFrame = null, lastStepNow = 0, needsPaint = true, lastPaintedPointerFocus = false
   let showShapes = el('back-toggle')?.checked !== false, showLabels = el('labels-toggle')?.checked !== false, lastInterleaved = false
   function applyShapesVis() {
     const vis = showShapes ? 'visible' : 'hidden'
@@ -1005,13 +1009,51 @@ export async function start(opts = {}) {
   }
   runtimeReady = true
 
-  function clearSchedule() {
+  function clearRaf() {
     if (raf) { cancelAnimationFrame(raf); raf = 0 }
+    rafGen++
+    rafStep = false
+  }
+
+  function clearSchedule() {
+    clearRaf()
     if (timer) { clearTimeout(timer); timer = 0 }
   }
 
+  function paintDirty(frame) {
+    // render.js suppresses the focus-ring quad from frame.pointerFocus, so repaint on modality flips.
+    return needsPaint || !!frame.pointerFocus !== lastPaintedPointerFocus
+  }
+
   function paint(frame) {
+    if (raf && !rafStep) clearRaf()
     lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels })
+    lastPaintedPointerFocus = !!frame.pointerFocus
+    needsPaint = false
+  }
+
+  function flushPaint() {
+    if (tornDown || ui.dead || !lastFrame || !(width > 0 && height > 0)) return
+    if (!paintDirty(lastFrame)) return
+    try {
+      paint(lastFrame)
+    } catch (err) {
+      failRuntime(err)
+    }
+  }
+
+  function ensureRaf(step) {
+    rafStep = step
+    if (raf) return
+    const gen = ++rafGen
+    raf = requestAnimationFrame(() => {
+      if (gen !== rafGen) return
+      const runStep = rafStep
+      raf = 0
+      rafStep = false
+      if (runStep) send(0, 0, 0, 0, performance.now(), false, true)
+      else flushPaint()
+    })
   }
 
   function releasePointer() {
@@ -1038,6 +1080,7 @@ export async function start(opts = {}) {
     tornDown = true
     lastFrame = null
     lastInterleaved = false
+    needsPaint = true
     releasePointer()
     observer?.disconnect()
     clearSchedule()
@@ -1053,16 +1096,18 @@ export async function start(opts = {}) {
   function failRuntime(err, forceTeardown = false) {
     lastFrame = null
     lastInterleaved = false
+    needsPaint = true
     if (forceTeardown || ui?.dead) teardown()
     else clearSchedule()
     fail(err)
   }
 
-  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now()) {
+  function send(type = 0, mods = 0, a = 0, b = 0, now = performance.now(), deferCommit = false, paintNow = false) {
     const syncFocusKeyMode = syncKeyModeOnFocus
     syncKeyModeOnFocus = false
     if (tornDown || ui.dead) return null
     const mySeq = ++sendSeq
+    const prevInterleaved = lastInterleaved
     let frame
     lastFrame = null
     lastInterleaved = false
@@ -1082,6 +1127,7 @@ export async function start(opts = {}) {
         bloodPointerMode = false
         frame = ui.step(now, ev.key, 0, 0, 0)
         preQuit = !!frame.quit
+        if (!preQuit && !frame.unchanged) needsPaint = true
       }
       lastStepNow = now
       if (!preQuit) frame = ui.step(now, type, mods, a, b)
@@ -1091,9 +1137,20 @@ export async function start(opts = {}) {
         teardown()
         return null
       }
+      if (!frame.unchanged) needsPaint = true
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
-      paint(frame)
+      if (deferCommit) {
+        lastInterleaved = prevInterleaved
+        return frame
+      }
+      // Paint synchronously on first mount (fatal startup error path), resize (canvas bitmap was
+      // just cleared; ResizeObserver runs after rAF), inside the rAF tick, or without rAF. Other
+      // events keep DOM/focus sync synchronous and coalesce canvas paints to one rAF.
+      const syncPaint = paintNow || serial === 0 || type === ev.resize
+        || typeof requestAnimationFrame !== 'function'
+      if (syncPaint && paintDirty(frame)) paint(frame)
+      else lastInterleaved = prevInterleaved
       sync(frame, type === ev.down)
     } catch (err) {
       failRuntime(err, serial === 0)
@@ -1104,12 +1161,18 @@ export async function start(opts = {}) {
     const state = frame.wakeup.kind === 'now' ? 'moving' : frame.wakeup.kind === 'at' ? 'waiting' : 'at rest'
     setText('counter', `${++serial} · ${state}`)
     setText('stats', `${frame.count} shapes · ${frame.runs.length} labels · ${frame.controls.length} HTML controls`)
-    clearSchedule()
+    if (timer) { clearTimeout(timer); timer = 0 }
     if (frame.wakeup.kind === 'now') {
-      raf = requestAnimationFrame(() => { raf = 0; send() })
-    } else if (frame.wakeup.kind === 'at') {
-      const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
-      timer = setTimeout(() => { timer = 0; send() }, waitMs)
+      // Reuse any pending rAF so repeated or alternating inputs cannot starve painting;
+      // the animation-frame step paints the latest frame, flushing any pending dirty state.
+      ensureRaf(true)
+    } else {
+      if (frame.wakeup.kind === 'at') {
+        const waitMs = clampTimeoutMs(frame.wakeup.deadline - performance.now())
+        timer = setTimeout(() => { timer = 0; send() }, waitMs)
+      }
+      if (paintDirty(frame) && width > 0 && height > 0) ensureRaf(false)
+      else clearRaf()
     }
     return frame
   }
@@ -1127,12 +1190,16 @@ export async function start(opts = {}) {
   // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
   function dispatchScroll(movePt, sx, sy) {
     const now = movePt ? performance.now() : lastStepNow
-    if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now)) return false
+    if (movePt && !send(ev.move, 0, movePt[0], movePt[1], now, true)) return false
     if (tornDown || ui.dead) return false
     const before = !captureScroll && lastFrame ? frameDigest(lastFrame) : null
+    const scrollSeq = sendSeq + 1
     const after = send(ev.scroll, 0, sx, sy, now)
     if (!after) return false
-    return captureScroll || (before !== null && frameDigest(after) !== before)
+    if (captureScroll) return true
+    // A reentrant send() inside sync() returns the nested frame, not the scroll step's own frame.
+    if (sendSeq === scrollSeq && after.unchanged) return false
+    return before !== null && frameDigest(after) !== before
   }
 
   function resize() {
@@ -1149,6 +1216,8 @@ export async function start(opts = {}) {
       canvas.width = Math.round(width * scale)
       canvas.height = Math.round(height * scale)
     }
+    // Resizing a canvas clears its backing store even on DPR-only changes with unchanged logical size.
+    needsPaint = true
     send(ev.resize, 0, Math.round(width * 16), Math.round(height * 16))
   }
 
@@ -1205,10 +1274,12 @@ export async function start(opts = {}) {
     }
     sync = semantics(access, accessOverlay, send, (id, op, anchor, caret, text, basis) => {
       if (tornDown || ui.dead) return false
+      const prevInterleaved = lastInterleaved
       lastFrame = null
       lastInterleaved = false
       try {
         const ok = ui.edit(performance.now(), id, op, anchor, caret, text, basis)
+        lastInterleaved = prevInterleaved
         send()
         return ok
       } catch (err) {
@@ -1367,6 +1438,20 @@ export async function start(opts = {}) {
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)
+    bindVisualViewport(surface, {
+      listen, cleanups, isActive: () => !tornDown && !ui.dead,
+      inSurface, isEditable: isEditableTarget, onResize: resize,
+    })
+    // Canvas 2D context restoration clears the backing bitmap without firing resize.
+    const onContextRestored = () => {
+      if (tornDown || ui.dead) return
+      needsPaint = true
+      if (!lastFrame || !(width > 0 && height > 0)) return
+      try { paint(lastFrame) } catch (err) { failRuntime(err) }
+    }
+    for (const canvas of surface.querySelectorAll('canvas')) {
+      listen(canvas, 'contextrestored', onContextRestored)
+    }
     listen(window, 'pagehide', e => {
       if (e.persisted) return
       teardown()
