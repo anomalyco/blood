@@ -1423,9 +1423,50 @@ static bool test_live_key_parity(void) {
     return ok;
 }
 
+// Opens two hidden standard siblings (A and B), posts WM_SIZE to B, and dispatches it via
+// poll_live(A) so the live callback closes B (deferring DestroyWindow until B's wndproc borrow
+// exits while A stays alive). Always closes both siblings before returning.
+static bool run_sibling_close_cycle(void) {
+    static const uint8_t sib_a_title[] = "Blood Sibling A";
+    static const uint8_t sib_b_title[] = "Blood Sibling B";
+    uint64_t sib_a = blood_ui_open(
+        320uLL, 200uLL, sib_a_title, sizeof(sib_a_title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    uint64_t sib_b = blood_ui_open(
+        320uLL, 200uLL, sib_b_title, sizeof(sib_b_title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    bool ok = false;
+    HWND sib_b_hw = sib_b != 0uLL ? (HWND)ui_win_hwnd_for_host(sib_b) : NULL;
+    if (sib_a != 0uLL && sib_b != 0uLL && sib_b_hw != NULL) {
+        (void)PostMessageW(sib_b_hw, WM_SIZE, (WPARAM)SIZE_RESTORED, MAKELPARAM(400, 300));
+        WmSizeProbe sp = { 0 };
+        sp.reentry_ok = true;
+        sp.close_target = true;
+        sp.send_second_wm_close = true;
+        sp.watched_hwnd = sib_b_hw;
+        HostEvent sib_evs[4];
+        uint64_t sib_rem = blood_ui_poll_live(
+            sib_a, 0uLL, sib_evs, 4uLL, live_cb_wm_size, (uint64_t)(uintptr_t)&sp
+        );
+        bool b_gone = !IsWindow(sib_b_hw)
+                   && (ui_win_hwnd_for_host(sib_b) == NULL)
+                   && (blood_ui_post_event(sib_b, 1uLL, 0uLL, 0, 0) == 0uLL);
+        bool a_alive = (ui_win_hwnd_for_host(sib_a) != NULL);
+        ok = (sp.calls == 1uLL && sp.target == sib_b && sp.toggle_blocked
+           && sp.reentry_ok && sp.second_close_consumed
+           && sp.closed_still_window && sib_rem == 0uLL && b_gone && a_alive);
+    }
+    if (sib_b != 0uLL) (void)blood_ui_close(sib_b);
+    if (sib_a != 0uLL) (void)blood_ui_close(sib_a);
+    return ok;
+}
+
 static bool test_live_hidden_win32_dcomp_and_leaks(void) {
     static const uint8_t title[] = "Blood Hidden DComp";
-    // Warm up one window cycle so one-time OS loader/DXGI/DComp/DWM handles settle.
+    // Warm up one window cycle (including an offscreen frame and a 3-window sibling-close cycle)
+    // so one-time OS loader/DXGI/DComp/DWM/ETW handles settle before sampling h_before.
     uint64_t warm = blood_ui_open(256uLL, 160uLL, title, sizeof(title) - 1u, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
     if (warm == 0uLL) {
         fprintf(stderr, "smoke_shell_win[win32_dcomp]: warm blood_ui_open failed\n");
@@ -1438,7 +1479,17 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
         (void)blood_ui_set_glass(warm, &warm_gk, 1uLL);
         (void)blood_ui_set_glass(warm, &warm_off, 1uLL);
     }
+    QuadInst warm_q = make_quad(0.0f, 0.0f, 256.0f, 160.0f, 30u, 190u, 70u);
+    (void)blood_ui_present_frame(
+        warm, &warm_q, 1uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, NULL, 0uLL,
+        NULL, 0uLL, NULL, 0uLL, NULL, 0uLL, UI_PRESENT_OFFSCREEN | 2uLL, 0uLL
+    );
+    bool warm_sib_ok = run_sibling_close_cycle();
     (void)blood_ui_close(warm);
+    if (!warm_sib_ok) {
+        fprintf(stderr, "smoke_shell_win[win32_dcomp]: warm sibling close failed\n");
+        return false;
+    }
 
     DWORD h_before = 0u, h_after = 0u;
     (void)GetProcessHandleCount(GetCurrentProcess(), &h_before);
@@ -1569,41 +1620,7 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
 
     // Sibling B's posted WM_SIZE dispatches during poll_live(A); the live callback closes B,
     // deferring DestroyWindow until B's wndproc borrow exits while A stays alive.
-    bool sibling_close_ok = false;
-    {
-        static const uint8_t sib_a_title[] = "Blood Sibling A";
-        static const uint8_t sib_b_title[] = "Blood Sibling B";
-        uint64_t sib_a = blood_ui_open(
-            320uLL, 200uLL, sib_a_title, sizeof(sib_a_title) - 1u,
-            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
-        );
-        uint64_t sib_b = blood_ui_open(
-            320uLL, 200uLL, sib_b_title, sizeof(sib_b_title) - 1u,
-            UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
-        );
-        HWND sib_b_hw = sib_b != 0uLL ? (HWND)ui_win_hwnd_for_host(sib_b) : NULL;
-        if (sib_a != 0uLL && sib_b != 0uLL && sib_b_hw != NULL) {
-            (void)PostMessageW(sib_b_hw, WM_SIZE, (WPARAM)SIZE_RESTORED, MAKELPARAM(400, 300));
-            WmSizeProbe sp = { 0 };
-            sp.reentry_ok = true;
-            sp.close_target = true;
-            sp.send_second_wm_close = true;
-            sp.watched_hwnd = sib_b_hw;
-            HostEvent sib_evs[4];
-            uint64_t sib_rem = blood_ui_poll_live(
-                sib_a, 0uLL, sib_evs, 4uLL, live_cb_wm_size, (uint64_t)(uintptr_t)&sp
-            );
-            bool b_gone = !IsWindow(sib_b_hw)
-                       && (ui_win_hwnd_for_host(sib_b) == NULL)
-                       && (blood_ui_post_event(sib_b, 1uLL, 0uLL, 0, 0) == 0uLL);
-            bool a_alive = (ui_win_hwnd_for_host(sib_a) != NULL);
-            sibling_close_ok = (sp.calls == 1uLL && sp.target == sib_b && sp.toggle_blocked
-                             && sp.reentry_ok && sp.second_close_consumed
-                             && sp.closed_still_window && sib_rem == 0uLL && b_gone && a_alive);
-        }
-        if (sib_b != 0uLL) (void)blood_ui_close(sib_b);
-        if (sib_a != 0uLL) (void)blood_ui_close(sib_a);
-    }
+    bool sibling_close_ok = run_sibling_close_cycle();
 
     // Posted VK_F11 toggles fullscreen via the borrowing ABI entry; its synchronous WM_SIZE
     // runs the live callback which closes the shell mid-transition without crash or UAF.

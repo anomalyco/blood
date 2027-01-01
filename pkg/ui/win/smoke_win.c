@@ -30,6 +30,18 @@
 #include "ui_win.h"
 #include "dwrite_c.h"
 
+// Probe via d3d12_win.c's own adapter selection (BLOOD_UI_FORCE_WARP,
+// DXGI_ADAPTER_FLAG_SOFTWARE, and the 0x1414:0x008c Basic Render Driver skip)
+// so --both skips a duplicate WARP pass on GPU-less hosts.
+static bool has_hw_adapter(void) {
+    UiWinSurface surf = { .kind = UI_WIN_SURFACE_HEADLESS, .hwnd = NULL, .prefer_warp = false };
+    UiGpu *probe = ui_gpu_create(&surf, 32u, 32u, 1.0f);
+    if (!probe) return true; // Let the HW pass run and report creation failure.
+    bool is_hw = !ui_gpu_is_warp(probe);
+    ui_gpu_destroy(probe);
+    return is_hw;
+}
+
 static QuadInst make_quad(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, float rad) {
     QuadInst q;
     memset(&q, 0, sizeof(q));
@@ -2988,8 +3000,13 @@ int main(int argc, char **argv) {
     if (enable_debug) {
         (void)SetEnvironmentVariableA("BLOOD_UI_D3D12_DEBUG", "1");
     }
+    (void)setvbuf(stdout, NULL, _IONBF, 0u);
 
     (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (run_warp && run_hw && !has_hw_adapter()) {
+        run_hw = false;
+        printf("smoke_win[hw]: skipped (no hardware adapter)\n");
+    }
     bool all_ok = true;
     if (run_warp) {
         all_ok = test_odd_width_257x193(true) && all_ok;
