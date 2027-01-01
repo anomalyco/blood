@@ -2,7 +2,9 @@
 // - EV_QUIT latches in quit_pending without evicting any queued event.
 // - EV_UP, UI_EV_KEY_UP, and UI_EV_COMMIT make room when saturated by evicting the oldest
 //   lowest-rank non-protected event: Rank 1 ephemeral, Rank 2 ordinary discrete, Rank 3 other
-//   stateful, preserving exact FIFO order of survivors.
+//   stateful, Rank 4 terminal-phase EV_SCROLL (ENDED/CANCELLED in gesture or momentum phase, still
+//   yielding to Rank 0 so UI_EV_COMMIT never loses a slot), preserving exact FIFO order of
+//   survivors.
 // - Protected (Rank 0): EV_UP, UI_EV_KEY_UP, UI_EV_COMMIT, EV_QUIT, EV_RESIZE,
 //   UI_EV_PREEDIT with mods == 0 (a clear boundary paired with UI_EV_COMMIT), and every
 //   unknown/custom event kind (fail-closed: never evicted, including one-shot FD watch wakes
@@ -43,8 +45,18 @@ static inline bool ui_inbox_is_never_drop(uint32_t kind) {
     }
 }
 
+// Returns true when an EV_SCROLL event carries a terminal gesture or momentum phase
+// (ENDED or CANCELLED), closing an active scroll or overscroll gesture.
+static inline bool ui_inbox_is_terminal_scroll(uint32_t mods) {
+    uint32_t phase = (mods & UI_WHEEL_PHASE_MASK) >> UI_WHEEL_PHASE_SHIFT;
+    uint32_t momentum = (mods & UI_WHEEL_MOMENTUM_MASK) >> UI_WHEEL_MOMENTUM_SHIFT;
+    return phase == UI_WHEEL_PHASE_ENDED || phase == UI_WHEEL_PHASE_CANCELLED
+        || momentum == UI_WHEEL_PHASE_ENDED || momentum == UI_WHEEL_PHASE_CANCELLED;
+}
+
 // Eviction rank: 0 = protected (never evicted, fail-closed for unknown/custom kinds including
-// one-shot FD watch wakes), 1 = ephemeral, 2 = ordinary discrete, 3 = stateful.
+// one-shot FD watch wakes), 1 = ephemeral, 2 = ordinary discrete, 3 = stateful,
+// 4 = terminal-phase EV_SCROLL (ENDED/CANCELLED).
 static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {
     switch (ev.kind) {
         case UI_INBOX_EV_UP:
@@ -60,8 +72,9 @@ static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {
             return ev.mods == 0u ? 0u : 1u;
         case UI_INBOX_EV_TICK:
         case UI_INBOX_EV_MOVE:
-        case UI_INBOX_EV_SCROLL:
             return 1u;
+        case UI_INBOX_EV_SCROLL:
+            return ui_inbox_is_terminal_scroll(ev.mods) ? 4u : 1u;
         case UI_INBOX_EV_KEY:
         case UI_INBOX_EV_TEXT:
         case UI_INBOX_EV_DOWN:
@@ -79,7 +92,7 @@ static inline uint32_t ui_inbox_evict_rank(HostEvent ev) {
 }
 
 // Evicts one slot from a saturated ring [head, *tail_io): the oldest event with the lowest
-// non-zero rank (rank 1 wins immediately, else first rank 2, else first rank 3), then shifts
+// non-zero rank (rank 1 wins immediately, else first rank 2, 3, or 4), then shifts
 // the remaining entries left by one modulo cap to preserve exact FIFO order.
 static inline bool ui_inbox_evict_one(HostEvent *ring, uint32_t cap, uint32_t head, uint32_t *tail_io) {
     if (!ring || !tail_io || cap < 2u || head >= cap || *tail_io >= cap || head == *tail_io) return false;
