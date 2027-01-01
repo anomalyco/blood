@@ -7,7 +7,10 @@
 #endif
 #import "../mac/ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
+#include <malloc/malloc.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 // HostEvent on the wire: points in sixteenths, time in monotonic ns.
@@ -53,10 +56,11 @@ static const double kScrollMaxVelocity = 8000.0;
 @property(nonatomic) BOOL pendingResize, flushingResize, deferResizeFlush;
 @property(nonatomic) BloodIosLayoutMode layoutMode;
 @property(nonatomic) BOOL hasSentEnv, pendingEnv, hasSentInsets, pendingInsets;
-@property(nonatomic) BOOL flushingMeta;
+@property(nonatomic) BOOL flushingMeta, hasDeferredPosts;
 @property(nonatomic) uint32_t lastEnvFlags;
 @property(nonatomic) int32_t lastEnvScaleMilli;
 @property(nonatomic) UIView *keyboardProbe;
+@property(nonatomic) uint64_t postGen;
 @property(nonatomic) BloodIosCallbacks callbacks;
 @property(nonatomic) uint32_t pendingScrollEndMods;
 @property(nonatomic) CGSize size, pendingSize;
@@ -188,6 +192,286 @@ static int32_t lastTrapCode(const BloodIosCallbacks *cb) {
 static const char *lastTrapMsg(const BloodIosCallbacks *cb) {
     const char *msg = cb->last_trap_msg ? cb->last_trap_msg() : NULL;
     return msg ? msg : "";
+}
+
+// --- Thread-safe bounded async event queue (blood_ui_post_event) ---
+// Background threads only touch gPostSlots under gPostLock; they never retain
+// or release a BloodSurface, so UIView dealloc always stays on the main thread.
+// Handles must be unique across all simultaneously live surfaces; duplicate live
+// registrations leave the live slot and its close callback alone. Generations
+// reject stale queued events and already-scheduled drains across handle reuse,
+// but blood_ui_post_event accepts only a numeric handle and cannot reject a late
+// producer that posts after the handle has been reused.
+enum {
+    kPostMaxSurfaces = 64,
+    kPostQueueCap = 256,
+};
+
+typedef struct {
+    uint32_t kind;
+    uint32_t mods;
+    int32_t a;
+    int32_t b;
+} BloodPostedEvent;
+
+typedef struct {
+    uint64_t handle;
+    uint64_t generation;
+    bool (*closeHandle)(uint64_t);
+    bool drainScheduled;
+    bool wakePending;
+    uint32_t head;
+    uint32_t count;
+    BloodPostedEvent *queue;
+} BloodPostSlot;
+
+static pthread_mutex_t gPostLock = PTHREAD_MUTEX_INITIALIZER;
+static BloodPostSlot gPostSlots[kPostMaxSurfaces];
+static uint64_t gPostNextGen = 0;
+
+// Main-thread-only map keyed by monotonic generation (never by reusable handle).
+static NSMapTable<NSNumber *, BloodSurface *> *registeredSurfaces(void) {
+    static NSMapTable<NSNumber *, BloodSurface *> *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = [NSMapTable strongToWeakObjectsMapTable];
+    });
+    return table;
+}
+
+static bool isBareWake(uint32_t kind, uint32_t mods, int32_t a, int32_t b) {
+    return kind == BLOOD_IOS_EV_WAKE && mods == 0 && a == 0 && b == 0;
+}
+
+typedef enum {
+    kPostRegOk = 0,
+    kPostRegDuplicate,
+    kPostRegShared,
+    kPostRegFull,
+    kPostRegFailed,
+} BloodPostRegStatus;
+
+static uint64_t registerPostSurface(uint64_t handle, BloodSurface *s,
+                                    BloodPostRegStatus *statusOut) {
+    if (!handle || !s || !NSThread.isMainThread) {
+        if (statusOut) *statusOut = kPostRegFailed;
+        return 0;
+    }
+    bool (*closeHandle)(uint64_t) = s.callbacks.close;
+    BloodPostedEvent *buf = calloc(kPostQueueCap, sizeof(BloodPostedEvent));
+    // Check for a shared handle even if allocation failed: it must not be closed.
+    BloodPostRegStatus status = buf ? kPostRegFull : kPostRegFailed;
+    uint64_t gen = 0;
+    pthread_mutex_lock(&gPostLock);
+    size_t target = kPostMaxSurfaces;
+    for (size_t i = 0; i < kPostMaxSurfaces; i++) {
+        if (gPostSlots[i].handle == handle) {
+            status = gPostSlots[i].closeHandle == closeHandle ? kPostRegShared : kPostRegDuplicate;
+            target = kPostMaxSurfaces;
+            break;
+        }
+        if (target == kPostMaxSurfaces && gPostSlots[i].handle == 0) target = i;
+    }
+    if (buf && target < kPostMaxSurfaces) {
+        do { gPostNextGen++; } while (gPostNextGen == 0);
+        gen = gPostNextGen;
+        gPostSlots[target] = (BloodPostSlot){
+            .handle = handle,
+            .generation = gen,
+            .closeHandle = closeHandle,
+            .queue = buf,
+        };
+        buf = NULL;
+        status = kPostRegOk;
+    }
+    pthread_mutex_unlock(&gPostLock);
+    free(buf);
+    if (gen) [registeredSurfaces() setObject:s forKey:@(gen)];
+    if (statusOut) *statusOut = status;
+    return gen;
+}
+
+static void unregisterPostSurface(uint64_t handle, uint64_t gen) {
+    if (!gen) return;
+    BloodPostedEvent *oldBuf = NULL;
+    pthread_mutex_lock(&gPostLock);
+    for (size_t i = 0; i < kPostMaxSurfaces; i++) {
+        if (gPostSlots[i].generation == gen && gPostSlots[i].handle == handle) {
+            oldBuf = gPostSlots[i].queue;
+            memset(&gPostSlots[i], 0, sizeof gPostSlots[i]);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&gPostLock);
+    free(oldBuf);
+    if (NSThread.isMainThread) {
+        [registeredSurfaces() removeObjectForKey:@(gen)];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [registeredSurfaces() removeObjectForKey:@(gen)];
+        });
+    }
+}
+
+// A trap can occur in any callback, including a resize nested inside a posted event.
+// Leave a running or enqueued drain scheduled: it owns the next empty-queue check.
+static void discardPostedEvents(uint64_t gen) {
+    if (!gen) return;
+    pthread_mutex_lock(&gPostLock);
+    for (size_t i = 0; i < kPostMaxSurfaces; i++) {
+        BloodPostSlot *slot = &gPostSlots[i];
+        if (slot->generation != gen) continue;
+        slot->head = slot->count = 0;
+        slot->wakePending = false;
+        break;
+    }
+    pthread_mutex_unlock(&gPostLock);
+}
+
+static bool hasSurfaceSize(CGSize size) {
+    return size.width > 0 && size.height > 0;
+}
+
+static bool canDrainPosts(BloodSurface *s) {
+    // resume: clears size until layout updates the existing renderer.
+    return !s.suspended && !s.inFlight && s.renderer && s.window && s.handle &&
+           hasSurfaceSize(s.size) && !s.pendingResize && !s.flushingResize && !s.flushingMeta &&
+           !s.pendingEnv && !s.pendingInsets;
+}
+
+static void drainPostedEvents(size_t idx, uint64_t gen) {
+    if (idx >= kPostMaxSurfaces || !gen) return;
+    BloodSurface *s = [registeredSurfaces() objectForKey:@(gen)];
+    if (!s || s.postGen != gen || !s.handle) {
+        pthread_mutex_lock(&gPostLock);
+        if (gPostSlots[idx].generation == gen) {
+            gPostSlots[idx].drainScheduled = false;
+            gPostSlots[idx].wakePending = false;
+            gPostSlots[idx].head = 0;
+            gPostSlots[idx].count = 0;
+        }
+        pthread_mutex_unlock(&gPostLock);
+        return;
+    }
+    // Snapshot the queued count once so events posted during delivery wait for
+    // the next main-queue turn instead of keeping this drain running up to cap.
+    uint32_t budget = 0;
+    pthread_mutex_lock(&gPostLock);
+    if (gPostSlots[idx].generation == gen && gPostSlots[idx].queue) {
+        budget = gPostSlots[idx].count;
+    }
+    if (budget == 0) {
+        if (gPostSlots[idx].generation == gen) gPostSlots[idx].drainScheduled = false;
+        pthread_mutex_unlock(&gPostLock);
+        return;
+    }
+    pthread_mutex_unlock(&gPostLock);
+    for (uint32_t delivered = 0; delivered < budget; delivered++) {
+        bool ready = canDrainPosts(s);
+        BloodPostedEvent ev = { 0 };
+        pthread_mutex_lock(&gPostLock);
+        BloodPostSlot *slot = &gPostSlots[idx];
+        if (slot->generation != gen || !slot->queue || slot->count == 0) {
+            if (slot->generation == gen) slot->drainScheduled = false;
+            pthread_mutex_unlock(&gPostLock);
+            return;
+        }
+        if (!ready) {
+            slot->drainScheduled = false;
+            pthread_mutex_unlock(&gPostLock);
+            s.hasDeferredPosts = YES;
+            return;
+        }
+        ev = slot->queue[slot->head];
+        slot->head = (slot->head + 1u) % kPostQueueCap;
+        slot->count--;
+        if (isBareWake(ev.kind, ev.mods, ev.a, ev.b)) slot->wakePending = false;
+        pthread_mutex_unlock(&gPostLock);
+
+        [s send:ev.kind mods:ev.mods a:ev.a b:ev.b text:nil];
+    }
+    bool more = false;
+    pthread_mutex_lock(&gPostLock);
+    if (gPostSlots[idx].generation == gen) {
+        if (gPostSlots[idx].count > 0 && gPostSlots[idx].queue) {
+            more = true;
+        } else {
+            gPostSlots[idx].drainScheduled = false;
+        }
+    }
+    pthread_mutex_unlock(&gPostLock);
+    if (more) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            drainPostedEvents(idx, gen);
+        });
+    }
+}
+
+static void schedulePostedDrainIfNeeded(uint64_t gen) {
+    if (!gen) return;
+    bool needDispatch = false;
+    size_t idx = 0;
+    pthread_mutex_lock(&gPostLock);
+    for (size_t i = 0; i < kPostMaxSurfaces; i++) {
+        if (gPostSlots[i].generation == gen) {
+            if (gPostSlots[i].count > 0 && !gPostSlots[i].drainScheduled) {
+                gPostSlots[i].drainScheduled = true;
+                needDispatch = true;
+                idx = i;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&gPostLock);
+    if (needDispatch) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            drainPostedEvents(idx, gen);
+        });
+    }
+}
+
+uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
+    if (!host || !kind || kind > UINT32_MAX || mods > UINT32_MAX ||
+        a < INT32_MIN || a > INT32_MAX || b < INT32_MIN || b > INT32_MAX) {
+        return 0;
+    }
+    uint32_t k = (uint32_t)kind;
+    uint32_t m = (uint32_t)mods;
+    int32_t ia = (int32_t)a;
+    int32_t ib = (int32_t)b;
+    bool bareWake = isBareWake(k, m, ia, ib);
+    bool accepted = false;
+    bool needDispatch = false;
+    size_t idx = 0;
+    uint64_t gen = 0;
+    pthread_mutex_lock(&gPostLock);
+    for (size_t i = 0; i < kPostMaxSurfaces; i++) {
+        BloodPostSlot *slot = &gPostSlots[i];
+        if (slot->handle != host || !slot->queue) continue;
+        if (bareWake && slot->wakePending) {
+            accepted = true;
+        } else if (slot->count < kPostQueueCap) {
+            uint32_t pos = (slot->head + slot->count) % kPostQueueCap;
+            slot->queue[pos] = (BloodPostedEvent){ .kind = k, .mods = m, .a = ia, .b = ib };
+            slot->count++;
+            if (bareWake) slot->wakePending = true;
+            accepted = true;
+        }
+        if (accepted && !slot->drainScheduled) {
+            slot->drainScheduled = true;
+            needDispatch = true;
+            idx = i;
+            gen = slot->generation;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&gPostLock);
+    if (needDispatch) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            drainPostedEvents(idx, gen);
+        });
+    }
+    return accepted ? 1u : 0u;
 }
 
 float blood_ui_measure_text(uint64_t h, const uint8_t *p, uint64_t n, float pt, uint64_t weight,
@@ -448,6 +732,10 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     [nc addObserver:self selector:@selector(edited:) name:UITextFieldTextDidChangeNotification object:_input];
     [nc addObserver:self selector:@selector(suspend:) name:UIApplicationWillResignActiveNotification object:nil];
     [nc addObserver:self selector:@selector(resume:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(suspend:)
+               name:NSExtensionHostWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(resume:)
+               name:NSExtensionHostDidBecomeActiveNotification object:nil];
     [nc addObserver:self selector:@selector(envDidChange:)
                name:UIAccessibilityReduceMotionStatusDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(envDidChange:)
@@ -519,6 +807,10 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [self clearActiveTextInputResponder];
+    if (_postGen) {
+        unregisterPostSurface(_handle, _postGen);
+        _postGen = 0;
+    }
     if (_handle) {
         uint64_t h = _handle;
         _handle = 0;
@@ -573,12 +865,18 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     };
 }
 
+- (void)resumeDeferredPosts {
+    if (!_hasDeferredPosts || !canDrainPosts(self)) return;
+    _hasDeferredPosts = NO;
+    schedulePostedDrainIfNeeded(_postGen);
+}
+
 - (void)flushPendingEnvAndInsets {
     if (_flushingMeta || _inFlight || _suspended || _flushingResize || _deferResizeFlush ||
-        !_renderer || !_handle || !self.window) return;
+        !_renderer || !_handle || !self.window || !hasSurfaceSize(_size)) return;
     _flushingMeta = YES;
     for (int pass = 0; pass < 8 && (_pendingEnv || _pendingInsets); pass++) {
-        if (_suspended || !_renderer || !_handle || !self.window) break;
+        if (_suspended || !_renderer || !_handle || !self.window || !hasSurfaceSize(_size)) break;
         if (_pendingEnv) {
             _pendingEnv = NO;
             BloodEnvSnapshot env = [self currentEnv];
@@ -612,6 +910,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         }
     }
     _flushingMeta = NO;
+    [self resumeDeferredPosts];
     [self updateLinkPaused];
 }
 
@@ -680,9 +979,10 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 
 - (void)updateLinkPaused {
     BOOL canDispatch = _callbacks.event && (_handle || _callbacks.open);
-    BOOL pendingMeta = (_pendingEnv || _pendingInsets) && _renderer && _handle && self.window;
-    _link.paused = _suspended || !canDispatch ||
-        (!_retry && !_pendingResize && !pendingMeta && !_flingActive && !_wantsFrame);
+    BOOL ready = _renderer && _handle && self.window && hasSurfaceSize(_size);
+    BOOL pendingWork = ready && (_pendingEnv || _pendingInsets || _retry ||
+                                 _flingActive || _wantsFrame);
+    _link.paused = _suspended || !canDispatch || (!_pendingResize && !pendingWork);
 }
 
 // Returns NO when a pending terminal Scroll could not be sent (suspended or send: returned NO).
@@ -721,11 +1021,12 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 
 - (void)resume:(NSNotification *)notification {
     (void)notification;
+    _size = CGSizeZero;
     _suspended = NO;
     [self updateLinkFrameRate];
-    _size = CGSizeZero;
     _pendingEnv = YES;
     if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
+    [self updateLinkPaused];
     [self setNeedsLayout];
 }
 
@@ -741,25 +1042,50 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         [self updateLinkPaused];
         return;
     }
+    BOOL wasFlushing = _flushingResize;
+    _flushingResize = YES;
     if (!_handle) {
         NSData *data = _snapshotURL ? [NSData dataWithContentsOfURL:_snapshotURL] : nil;
         uint64_t opened = _callbacks.open((const uint8_t *)data.bytes, (size_t)data.length);
         if (!opened) {
             NSLog(@"Cannot open Blood snapshot: %s", lastTrapMsg(&_callbacks));
+            _pendingResize = NO;
+            _flushingResize = wasFlushing;
+            [self updateLinkPaused];
+            return;
+        }
+        BloodPostRegStatus reg = kPostRegFailed;
+        uint64_t gen = registerPostSurface(opened, self, &reg);
+        if (!gen) {
+            if (reg == kPostRegDuplicate || reg == kPostRegShared) {
+                NSLog(@"Cannot register Blood surface handle %llu: already live",
+                      (unsigned long long)opened);
+            } else {
+                NSLog(@"Cannot register Blood surface handle %llu: event queue unavailable",
+                      (unsigned long long)opened);
+            }
+            if (reg != kPostRegShared && _callbacks.close) _callbacks.close(opened);
+            _pendingResize = NO;
+            _flushingResize = wasFlushing;
             [self updateLinkPaused];
             return;
         }
         _handle = opened;
+        _postGen = gen;
         _pendingEnv = YES;
         if (_layoutMode == BloodIosLayoutModeEdgeToEdge) _pendingInsets = YES;
     }
-    BOOL wasFlushing = _flushingResize;
-    _flushingResize = YES;
     BOOL changed = !CGSizeEqualToSize(_size, size) || _scale != scale;
     // Release a scroll or fling interrupted by suspend before resizing or delivering Resize.
     if (_pendingScrollEndMods) {
         BOOL ok = [self flushPendingScrollEnd];
         if (!ok || _suspended || !self.window) {
+            // A trap drops the terminal Scroll before resume restores the viewport.
+            // While flushing, capture the latest bounds for the next display tick.
+            if (!ok && !_pendingScrollEndMods && !_suspended && self.window) {
+                [self resizeToBounds];
+                if (_pendingResize) _pendingEnv = YES;
+            }
             _flushingResize = wasFlushing;
             [self updateLinkPaused];
             return;
@@ -809,6 +1135,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         } else {
             [self updateLinkPaused];
         }
+        [self resumeDeferredPosts];
         return;
     }
     if (!_renderer) {
@@ -817,6 +1144,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         if (!_renderer) {
             NSLog(@"Cannot initialize Metal");
             _flushingResize = wasFlushing;
+            [self updateLinkPaused];
             return;
         }
     } else {
@@ -838,19 +1166,23 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if (!wasFlushing) {
         if (!_suspended && !lastTrapCode(&_callbacks) && (_pendingEnv || _pendingInsets)) {
             [self flushPendingEnvAndInsets];
-        } else {
-            [self updateLinkPaused];
         }
+        [self updateLinkPaused];
+        [self resumeDeferredPosts];
     }
 }
 
 - (void)flushPendingResize {
-    if (!_pendingResize || _inFlight || _suspended || _deferResizeFlush) return;
+    if (!_pendingResize || _inFlight || _suspended || _flushingResize || _deferResizeFlush) return;
     [self applyResize:_pendingSize scale:_pendingScale];
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self resizeToBounds];
+}
+
+- (void)resizeToBounds {
     CGSize size = CGSizeMake(floor(self.bounds.size.width), floor(self.bounds.size.height));
     CGFloat scale = self.window.screen.scale;
     if (_suspended || !self.window || !validSurfaceGeometry(size, scale)) return;
@@ -868,6 +1200,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
             _pendingInsets = YES;
             [self flushPendingEnvAndInsets];
         }
+        [self resumeDeferredPosts];
         return;
     }
     [self applyResize:size scale:scale];
@@ -944,15 +1277,23 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     }
     if (_pendingResize) {
         [self flushPendingResize];
+        [self updateLinkPaused];
+        return;
+    }
+    if (_suspended || !_renderer || !_handle || !self.window || !hasSurfaceSize(_size)) {
+        [self updateLinkPaused];
         return;
     }
     if (_pendingEnv || _pendingInsets) {
         [self flushPendingEnvAndInsets];
+        if (_pendingEnv || _pendingInsets) [self updateLinkPaused];
         return;
     }
     if (_retry) {
         uint32_t mods = _finger ? ResizeKeepTouch : 0;
-        [self send:Resize mods:mods a:fixed(_size.width) b:fixed(_size.height) text:nil];
+        if (![self send:Resize mods:mods a:fixed(_size.width) b:fixed(_size.height) text:nil]) {
+            [self updateLinkPaused];
+        }
         return;
     }
     if (_flingActive) {
@@ -965,7 +1306,9 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         [self stepFlingAt:now];
         return;
     }
-    [self send:Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil];
+    if (![self send:Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil]) {
+        [self updateLinkPaused];
+    }
 }
 
 - (NSRange)selection {
@@ -1087,6 +1430,8 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     if ([active objectForKey:key] == self) [active removeObjectForKey:key];
     _inFlight = NO;
     if (lastTrapCode(&_callbacks)) {
+        _hasDeferredPosts = NO;
+        discardPostedEvents(_postGen);
         NSLog(@"Blood frame failed: %s", lastTrapMsg(&_callbacks));
         [self clearActiveTextInputResponder];
         [self clearFling];
@@ -1130,6 +1475,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         !_deferResizeFlush && !_flushingMeta) {
         [self flushPendingEnvAndInsets];
     }
+    [self resumeDeferredPosts];
     return YES;
 }
 
@@ -1432,5 +1778,11 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
         break;
     }
     }
+}
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    // Omit blood_thread_leave(): an unrelated Blood @export may be active on
+    // the main thread if native code reentered UIKit.
+    (void)malloc_zone_pressure_relief(NULL, 0);
 }
 @end
