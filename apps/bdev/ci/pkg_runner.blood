@@ -93,6 +93,7 @@ pub struct CiPkgReceipt {
     priv picked: u64,
     priv executed: Option<u64>,
     priv cached: u64,
+    priv cache_complete: bool,
     priv slowest: Vec<CiPkgSlowTest>,
     priv choice_cache: Vec<CiChoiceCache>,
 }
@@ -447,7 +448,8 @@ priv fn ci_pkg_obs_said(detail: str, err: str, out: str, stop: str) -> str {
 /// rejected). `WarmExec` applies `StrictExec` and additionally rejects duplicate keys on the root
 /// and `choices[]` objects, requires `picked`, `refused`, `executed`, and per-choice `tier` (str)
 /// and `cached` (bool), checks `cached` header consistency when present, and populates
-/// `CiPkgReceipt.executed` and `CiPkgReceipt.choice_cache`.
+/// `CiPkgReceipt.executed` and `CiPkgReceipt.choice_cache`. All non-`List` modes also optionally
+/// decode `executed`, `cached`, and `slowest` (failing closed when malformed).
 @derive(std.Eq, std.Show, Copy)
 priv enum TestReceiptMode {
     List,
@@ -936,6 +938,7 @@ priv fn parse_test_receipt(json_text: str, mode: TestReceiptMode) -> Result<CiPk
         picked: decl_picked ?? 0u64,
         executed: decl_executed,
         cached: decl_cached ?? 0u64,
+        cache_complete: decl_picked is .Some(_) && decl_executed is .Some(_) && decl_cached is .Some(_),
         slowest,
         choice_cache,
     })
@@ -1222,6 +1225,7 @@ priv fn ci_pkg_merge_receipt(
         dst.executed = .Some((dst.executed ?? 0u64) + se)
     }
     dst.cached += src.cached
+    if !src.cache_complete { dst.cache_complete = false }
     for s in src.slowest { dst.slowest.push(s.clone()) }
 }
 
@@ -1243,6 +1247,7 @@ priv fn ci_pkg_empty_receipt() -> CiPkgReceipt {
         picked: 0u64,
         executed: .None,
         cached: 0u64,
+        cache_complete: true,
         slowest: [],
         choice_cache: [],
     }
@@ -1632,30 +1637,53 @@ priv fn ci_pkg_cleanup_head_tmp(head_tmp: Option<str>) needs { std.sys.Fs, std.s
 /// `ci_pkg_normalize_members`). Choices with an omitted `path` (`""`), names
 /// absent from `listed_choices`, and display names shared with any non-`compiler/` choice are
 /// retained (fail-safe). Returns `(kept, excluded_count)`.
+/// Result of [[ci_pkg_exclude_compiler_choices]]: kept test names in input order, their paired
+/// `(group_key, name)` entries (where `group_key` is the smallest non-empty normalized
+/// non-`compiler/` source path, or `name` when none was listed), and the excluded count.
+@derive(std.Eq, std.Show)
+priv struct CiPkgFiltered {
+    priv names: Vec<str>,
+    priv keyed: Vec<(str, str)>,
+    priv excluded: u64,
+}
+
 priv fn ci_pkg_exclude_compiler_choices(
     listed_names: [str],
     listed_choices: [CiListedChoice],
-) -> (Vec<str>, u64) {
+) -> CiPkgFiltered {
     let has_compiler: std.BTreeSet<str> = std.BTreeSet.new()
     let has_non_compiler: std.BTreeSet<str> = std.BTreeSet.new()
+    let min_path: std.BTreeMap<str, str> = std.BTreeMap.new()
     for ch in listed_choices {
         let norm: str = ci_select_norm_rel_path(ch.path)
         if norm.starts_with("compiler/") {
             let _ = has_compiler.insert(ch.name.clone())
         } else {
             let _ = has_non_compiler.insert(ch.name.clone())
+            if !norm.is_empty() {
+                let replace: bool = match min_path.get_cloned(ch.name) {
+                    .Some(prev) => std.text.cmp(norm, prev) is .Less,
+                    .None => true,
+                }
+                if replace {
+                    min_path.insert(ch.name.clone(), move norm)
+                }
+            }
         }
     }
-    let kept: Vec<str> = Vec.with_capacity(listed_names.len())
+    let names: Vec<str> = Vec.with_capacity(listed_names.len())
+    let keyed: Vec<(str, str)> = Vec.with_capacity(listed_names.len())
     let excluded: u64 = 0u64
     for name in listed_names {
         if has_compiler.contains(name) && !has_non_compiler.contains(name) {
             excluded += 1u64
         } else {
-            kept.push(name.clone())
+            let key: str = min_path.get_cloned(name) ?? name.clone()
+            names.push(name.clone())
+            keyed.push((move key, name.clone()))
         }
     }
-    (kept, excluded)
+    CiPkgFiltered { names, keyed, excluded }
 }
 
 priv fn ci_pkg_has_fail_row(rows: [CiPkgRow]) -> bool {
@@ -1717,51 +1745,30 @@ priv fn ci_pkg_parse_shard(raw: str) -> Result<CiPkgShard, str> {
     .Ok(CiPkgShard { index, total })
 }
 
-/// Deterministically partitions `names` across `shard.total` shards using longest-group-first
-/// balancing grouped by each test's smallest normalized non-`compiler/` source path from
-/// `listed_choices` (falling back to the test name when omitted). Keeps tests from the same file
-/// together for intra-shard compile reuse while splitting large packages evenly.
+/// Ordered `(load, index)` entry for `O(groups log shards)` longest-group-first assignment.
+@derive(Copy, std.Eq, std.Ord)
+priv struct CiPkgShardLoad {
+    priv load: u64,
+    priv index: u64,
+}
+
+/// Deterministically partitions `(group_key, name)` entries from [[ci_pkg_exclude_compiler_choices]]
+/// across `shard.total` shards using longest-group-first balancing, keeping tests from the same
+/// file together for intra-shard compile reuse while splitting large packages evenly.
 priv fn ci_pkg_shard_names(
-    names: [str],
-    listed_choices: [CiListedChoice],
+    keyed_in: [(str, str)],
     shard: CiPkgShard,
 ) -> Vec<str> {
-    if shard.total == 0u64 || shard.index >= shard.total || names.is_empty() {
+    if shard.total == 0u64 || shard.index >= shard.total || keyed_in.is_empty() {
         return []
     }
     if shard.total == 1u64 {
-        let out: Vec<str> = Vec.with_capacity(names.len())
-        for n in names { out.push(n.clone()) }
+        let out: Vec<str> = Vec.with_capacity(keyed_in.len())
+        for kv in keyed_in { out.push(kv.1.clone()) }
         return out
     }
-    let choice_paths: Vec<(str, str)> = []
-    for ch in listed_choices {
-        let norm: str = ci_select_norm_rel_path(ch.path)
-        if !norm.is_empty() && !norm.starts_with("compiler/") {
-            choice_paths.push((ch.name.clone(), move norm))
-        }
-    }
-    choice_paths.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
-        let c: std.Ordering = std.text.cmp(a.0, b.0)
-        if c is .Equal { std.text.cmp(a.1, b.1) } else { c }
-    })
-    let sorted_names: Vec<str> = Vec.with_capacity(names.len())
-    for n in names { sorted_names.push(n.clone()) }
-    sorted_names.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(a, b) })
-
-    let keyed: Vec<(str, str)> = Vec.with_capacity(sorted_names.len())
-    let ci: u64 = 0u64
-    for name in sorted_names {
-        while ci < choice_paths.len() && std.text.cmp(choice_paths[ci].0, name) is .Less {
-            ci += 1u64
-        }
-        let key: str = if ci < choice_paths.len() && choice_paths[ci].0 == name {
-            choice_paths[ci].1.clone()
-        } else {
-            name.clone()
-        }
-        keyed.push((move key, name.clone()))
-    }
+    let keyed: Vec<(str, str)> = Vec.with_capacity(keyed_in.len())
+    for kv in keyed_in { keyed.push((kv.0.clone(), kv.1.clone())) }
     keyed.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
         let c: std.Ordering = std.text.cmp(a.0, b.0)
         if c is .Equal { std.text.cmp(a.1, b.1) } else { c }
@@ -1784,22 +1791,25 @@ priv fn ci_pkg_shard_names(
         std.text.cmp(a.2, b.2)
     })
 
-    // Each group has len >= 1, so when groups.len() <= shard.total every group lands on its own
-    // index and higher shards stay empty; capping `active` avoids allocating `shard.total` slots.
-    let active: u64 = if shard.total < groups.len() { shard.total } else { groups.len() }
-    if shard.index >= active {
-        return []
+    // Each group has len >= 1, so when groups.len() <= shard.total group `i` always lands on shard
+    // `i` and higher shards stay empty without allocating `shard.total` slots.
+    if groups.len() <= shard.total {
+        if shard.index >= groups.len() { return [] }
+        let g: (u64, u64, str) = groups[shard.index].clone()
+        let out: Vec<str> = Vec.with_capacity(g.1)
+        for k in g.0..(g.0 + g.1) { out.push(keyed[k].1.clone()) }
+        return out
     }
-    let loads: Vec<u64> = Vec.with_capacity(active)
-    for _ in 0u64..active { loads.push(0u64) }
+
+    let loads: std.BTreeSet<CiPkgShardLoad> = std.BTreeSet.new()
+    for s in 0u64..shard.total {
+        let _ = loads.insert(CiPkgShardLoad { load: 0u64, index: s })
+    }
     let out: Vec<str> = []
     for g in groups {
-        let best: u64 = 0u64
-        for s in 1u64..active {
-            if loads[s] < loads[best] { best = s }
-        }
-        loads[best] += g.1
-        if best == shard.index {
+        let .Some(top) = loads.pop_first() else { break }
+        let _ = loads.insert(CiPkgShardLoad { load: top.load + g.1, index: top.index })
+        if top.index == shard.index {
             for k in g.0..(g.0 + g.1) {
                 out.push(keyed[k].1.clone())
             }
@@ -1832,7 +1842,7 @@ priv fn ci_pkg_format_slowest(rows: [CiPkgSlowTest], limit: u64) -> str {
         if label.len() < width {
             for _ in label.len()..width { out.push(" ") }
         }
-        out.push("${label} ms  ${sorted[i].name}\n")
+        out.push("${label} ms  ${ci_pkg_escape_grouped(sorted[i].name)}\n")
     }
     out
 }
@@ -1922,21 +1932,15 @@ pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.
             i += 1u64
         } else if tok == "--max" {
             if i + 1u64 >= args.len { std.sys.Stdio.eprintln("blood-dev ci pkg-tests: --max requires a value"); return 2u8 }
-            match ci_parse_u64(args[i + 1u64]) {
-                .Ok(n) => {
-                    if n == 0u64 { std.sys.Stdio.eprintln("blood-dev ci pkg-tests: --max must be positive"); return 2u8 }
-                    max_tests = .Some(n)
-                },
-                .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci pkg-tests: --max: ${e}"); return 2u8 },
+            match ci_pkg_parse_pos_u64("--max", args[i + 1u64]) {
+                .Ok(n) => { max_tests = .Some(n) },
+                .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci pkg-tests: ${e}"); return 2u8 },
             }
             i += 2u64
         } else if ci_split_flag_eq(tok, "--max") is .Some(v) {
-            match ci_parse_u64(v) {
-                .Ok(n) => {
-                    if n == 0u64 { std.sys.Stdio.eprintln("blood-dev ci pkg-tests: --max must be positive"); return 2u8 }
-                    max_tests = .Some(n)
-                },
-                .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci pkg-tests: --max: ${e}"); return 2u8 },
+            match ci_pkg_parse_pos_u64("--max", v) {
+                .Ok(n) => { max_tests = .Some(n) },
+                .Err(e) => { std.sys.Stdio.eprintln("blood-dev ci pkg-tests: ${e}"); return 2u8 },
             }
             i += 1u64
         } else if tok == "--shard" {
@@ -2205,10 +2209,13 @@ pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     }
     // Filter compiler/ reaching picks after the zero-test gate so a bootstrap-package edit tested
     // only by compiler/ does not falsely fail as zero-test, and before --max and execution.
-    let (names, excluded_compiler): (Vec<str>, u64) = ci_pkg_exclude_compiler_choices(
+    let filtered: CiPkgFiltered = ci_pkg_exclude_compiler_choices(
         listed.listed_names.view_of(),
         listed.listed_choices.view_of(),
     )
+    let names: Vec<str> = filtered.names
+    let keyed_names: Vec<(str, str)> = filtered.keyed
+    let excluded_compiler: u64 = filtered.excluded
     if excluded_compiler > 0u64 {
         std.sys.Stdio.eprintln("blood-dev ci pkg-tests: excluded ${excluded_compiler} compiler/ reaching test(s) (owned by compiler-tests)")
     }
@@ -2243,7 +2250,7 @@ pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.
 
     let run_names: Vec<str> = match shard_opt {
         .Some(sh) => {
-            let part: Vec<str> = ci_pkg_shard_names(names.view_of(), listed.listed_choices.view_of(), sh)
+            let part: Vec<str> = ci_pkg_shard_names(keyed_names.view_of(), sh)
             if sh.total > 1u64 {
                 std.sys.Stdio.eprintln("blood-dev ci pkg-tests: shard ${sh.index}/${sh.total}: running ${part.len()} of ${names.len()} test(s)")
             }
@@ -2337,7 +2344,7 @@ pub fn run_ci_pkg_tests(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.
     let run_skipped: u64 = if strict { run_rec.skipped - run_rec.refusal_skipped } else { run_rec.skipped }
     let skipped: u64 = run_skipped + extra_skipped
     let total: u64 = passed + new_failed + skipped + failing_before
-    if run_rec.executed is .Some(exec_n) {
+    if run_rec.cache_complete && run_rec.executed is .Some(exec_n) {
         let shard_tag: str = match shard_opt {
             .Some(sh) => if sh.total > 1u64 { " shard=${sh.index}/${sh.total}" } else { "" },
             .None => "",
