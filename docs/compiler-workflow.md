@@ -76,7 +76,7 @@ blood load --stage-only .
 | `--opt` | Optimization level |
 | `--lto`, `--pgo` | Tune release; merge `.profraw` with matching host `llvm-profdata` (not shipped) |
 | `--asan`, `--tsan`, `--ubsan` | One at a time; `--ubsan` covers only C/ObjC (Blood checks its own math and bounds) |
-| `--symbols` | Keep symbols; ELF/Mach-O add lines, args, locals and struct fields, ELF adds a build ID, macOS writes `OUT.dSYM` for Apple binaries/dylibs if `dsymutil` works |
+| `--symbols[=lines\|full]` | Keep symbols; ELF/Mach-O add DWARF (`full`, default: lines, args, locals, struct fields; `lines`: lines and inlines only), ELF build ID, macOS `OUT.dSYM` for Apple binaries/dylibs if `dsymutil` works |
 | `--trap` | `blame` (default, exit 101), `brief` (release, no blame/symbols), `abort` (release exe, immediate trap, allows `--symbols`) |
 | `--emit cdylib`, `--emit staticlib` | C library. `--emit-header PATH` writes its header; non-`blood` `--rt-prefix NAME` (native-only) renames hooks, hides `staticlib` internals |
 | `--emit dylib` | An image to hot-reload. `--state-type TYPE` records the layout of the state it keeps |
