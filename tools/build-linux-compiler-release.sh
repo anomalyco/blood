@@ -57,10 +57,53 @@
 #
 # Zero Python. POSIX sh.
 set -eu
+unset IFS
 LC_ALL=C
 TZ=UTC
 export LC_ALL TZ
 umask 022
+
+# Check that the process environment holds only host essentials, shell-managed keys, and the
+# documented inputs above. Checking AWKPATH/AWKLIBPATH in sh before invoking awk distinguishes
+# caller-supplied values from gawk's own synthetic ENVIRON entries.
+release_input_vars='BLOOD_CLANG BLOOD_RELEASE_LTO BLOOD_RELEASE_PGO BLOOD_RELEASE_PROFDATA BLOOD_RELEASE_PROFDATA_OUT BLOOD_JOBS BLOOD_PGO_TRAIN_JOBS BLOOD_KEEP_WORK BLOOD_PREV_SIGS_DIR BLOOD_REQUIRE_UPGRADE BLOOD_META_OUT BLOOD_AARCH64_RUN_SYSROOT BLOOD_HOST_BLOOD'
+
+release_env_is_clean() {
+    [ -z "${AWKPATH+x}${AWKLIBPATH+x}" ] || return 1
+    awk -v inputs="$release_input_vars" 'BEGIN {
+        n = split("PATH LC_ALL TZ TMPDIR SOURCE_DATE_EPOCH PWD SHLVL _ AWKPATH AWKLIBPATH _BLOOD_RELEASE_REEXEC " inputs, a, " ")
+        for (i = 1; i <= n; i++) ok[a[i]] = 1
+        for (k in ENVIRON) if (!(k in ok)) exit 1
+    }'
+}
+
+# Re-exec once under `env -i` so no ambient uppercase, lowercase, mixed-case, or non-identifier
+# variable reaches any version probe, clang compilation, or compiler build.
+reexec_clean_env() {
+    if ! release_env_is_clean; then
+        if [ "${_BLOOD_RELEASE_REEXEC:-}" = 1 ]; then
+            printf 'build-linux-compiler-release: unexpected environment variable remained after env -i\n' >&2
+            exit 2
+        fi
+        set -- /bin/sh -- "$0" "$@"
+        # shellcheck disable=SC2086
+        for _v in TMPDIR SOURCE_DATE_EPOCH $release_input_vars; do
+            if eval "[ -n \"\${${_v}+x}\" ]"; then
+                _val=
+                eval "_val=\$${_v}"
+                set -- "${_v}=${_val}" "$@"
+            fi
+        done
+        exec env -i \
+            _BLOOD_RELEASE_REEXEC=1 \
+            PATH="${PATH:-/usr/bin:/bin}" \
+            LC_ALL=C \
+            TZ=UTC \
+            "$@"
+    fi
+    unset _BLOOD_RELEASE_REEXEC
+}
+reexec_clean_env "$@"
 
 usage() {
     awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
@@ -435,7 +478,7 @@ case $seed in
     /*) ;;
     *) seed=$(CDPATH='' cd "$(dirname "$seed")" && pwd)/$(basename "$seed") || die "cannot resolve seed path" ;;
 esac
-seed_version=$("$seed" --version 2>&1 | head -n 1) ||
+seed_version=$(BLOOD_TOOLCHAIN=local "$seed" --version 2>&1 | head -n 1) ||
     die "the seed compiler cannot run on this host"
 case $seed_version in
     'blood '*) ;;
@@ -508,7 +551,7 @@ if [ "$cross" = 1 ]; then
             /*) ;;
             *) host_blood=$(CDPATH='' cd "$(dirname "$host_blood")" && pwd)/$(basename "$host_blood") || die "cannot resolve BLOOD_HOST_BLOOD" ;;
         esac
-        hb_raw=$("$host_blood" --version 2>&1) || die "BLOOD_HOST_BLOOD --version failed"
+        hb_raw=$(BLOOD_TOOLCHAIN=local "$host_blood" --version 2>&1) || die "BLOOD_HOST_BLOOD --version failed"
         hb_ver=$(printf '%s\n' "$hb_raw" | head -n 1)
         case $hb_ver in
             "blood $version "* | "blood $version") ;;
@@ -608,6 +651,15 @@ if [ "$tmpbase" = / ]; then work_target=/blood-compiler-release; else work_targe
 mkdir -m 0700 -- "$work_target" || die "cannot create $work_target (another build, or a kept work directory from BLOOD_KEEP_WORK=1 or a prior failure?)"
 work=$work_target
 mkdir -p "$work/bin" "$work/cc" "$work/logs" "$work/logs/cc-flags" "$work/home" "$work/tmp" || die "cannot populate work directory"
+
+# Every documented input is now captured in lowercase shell variables; drop the forwarded input
+# exports and pin HOME/TMPDIR before staging or running the first clang compilation.
+clear_release_input_env() {
+    # shellcheck disable=SC2086
+    unset $release_input_vars
+}
+clear_release_input_env
+export HOME="$work/home" TMPDIR="$work/tmp"
 
 # Stage only the compiler bootstrap closure so unrelated pkg/* or apps/* changes cannot break
 # the pinned seed build. blood-dev and release docs are copied from $root below.
@@ -753,11 +805,6 @@ if [ "$use_lld" = 1 ]; then
     ln -s "$lld" "$work/cc/ld.lld" || die "cannot symlink $work/cc/ld.lld"
 fi
 
-unset BLOOD_QUERY_V2 BLOOD_DB BLOOD_LTO BLOOD_NO_LTO BLOOD_RELEASE_CC BLOOD_CPU BLOOD_STD_STORE BLOOD_OBJ_CACHE BLOOD_CC BLOOD_DEV_CC BLOOD_JOBS 2>/dev/null || true
-unset BLOOD_PGO_GENERATE BLOOD_PGO_USE BLOOD_PGO_TRAIN_JOBS BLOOD_THREADS BLOOD_DIRECT_LD BLOOD_NO_RELR LLVM_PROFILE_FILE 2>/dev/null || true
-unset BLOOD_HOST_BLOOD BLOOD_AARCH64_RUN_SYSROOT 2>/dev/null || true
-unset BLOOD_VERIFY BLOOD_STD_SNAPSHOT BLOOD_LLVM_BIN BLOOD_LIBLLVM BLOOD_LLVM_DLL XDG_CACHE_HOME XDG_STATE_HOME 2>/dev/null || true
-export HOME="$work/home" TMPDIR="$work/tmp"
 export BLOOD_CALLS=off BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0
 export BLOOD_CC="$wrapper" BLOOD_JOBS="$jobs"
 # Disable direct ld.lld dispatch so a wrapper named 'clang' is never bypassed on non-LTO links (e.g. blood-dev).
