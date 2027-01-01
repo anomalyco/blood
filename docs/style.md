@@ -92,7 +92,7 @@ One-service pkgs keep the exact noun (`tls.Tls`, `gpu.Gpu`, `blas.Blas`, `sql.sq
 
 - **Tag casing:** `UpperCamel` for the derived trait (`@std.Json`, `@sql.Table`, `@cli.Command`, `@http.Api`, `@mcp.Api`) and format-only derives with no separate part (`@std.Name`, `@http.Query`). Lowercase `snake_case` for verb, member, and param tags (`@http.get`, `@http.header`, `@mcp.tool`, `@sql.column`, `@cli.arg`, `@config.key`).
 - **Shared keys:** `name:` (first positional when unambiguous: `@sql.Table("users")`), `case:`/`field_case:` (`.CamelCase`, replacing `rename_all*`), `description:` (defaults to `///`, replacing `help`/`about`/`summary`), `alias:`, `skip`, bare bools, bare `@std.Default` on enum variants; keep `short:`/`long:` and `env:`.
-- **Schemas and stacking:** schema structs are `{Trait}.Attrs` (replacing `<Trait>Attrs`/`std.json.Attrs`). Nest protocol derives under `{T}.{Protocol}.*` with emitted `struct {T}.{Protocol} {}` preserving `priv` (`Todos.Http.{App,Client,Routes,Route,Url,handle,contract}`, `Todos.Mcp.*`).
+- **Schemas and stacking:** schema structs are `{Trait}.Attrs` (replacing `<Trait>Attrs`/`std.json.Attrs`). Nest protocol derives under `{T}.{Protocol}.*` with emitted `struct {T}.{Protocol} {}` preserving `priv` (`Todos.Http.{Client,Routes,Route,Url,handle,contract}`, `Todos.Mcp.*`).
 
 ## 4. Operation vocabulary
 

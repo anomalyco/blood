@@ -137,11 +137,11 @@ layer Notes.Memory: Notes {
 }
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    let router = Notes.Http.router()?
+    let api = Notes.Http.router()?
     provide { std.sys.Host, Notes.Memory } {
         std.sys.Stdio.eprintln("http://localhost:8080/notes")
-        http.server.serve(8080, router, { mut req =>
-            Notes.Http.answer(router, mut req) ?? http.Response.status(404)
+        http.server.serve(8080, api.router(), { mut req =>
+            Notes.Http.answer(api, mut req) ?? http.Response.status(404)
         })?
     }
 }
@@ -164,7 +164,7 @@ To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for t
 
 ```blood
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    let router = Notes.Http.router()?
+    let api = Notes.Http.router()?
     provide { std.sys.Host, Notes.Memory } {
         let listener = http.server.listen(8080)?
         defer { std.sys.Net.close(move listener) ?? () }
@@ -173,10 +173,10 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
         http.server.serve_on_signals(
             listener,
             signals,
-            router,
+            api.router(),
             http.server.ServeOptions {},
             { _ => .Continue },
-            { mut req => Notes.Http.answer(router, mut req) ?? http.Response.status(404) },
+            { mut req => Notes.Http.answer(api, mut req) ?? http.Response.status(404) },
         )?
     }
 }
