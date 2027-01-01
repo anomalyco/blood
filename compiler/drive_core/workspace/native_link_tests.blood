@@ -559,3 +559,246 @@ test "FFI symbol gate checks local workspace deps reached without allow_ffi" {
         assert ffi_spec.libs == ["deplib"] && ffi_spec.native_callbacks == ["dep_cb"]
     }
 }
+
+priv fn sym_test_digests(entries: [(str, str)]) -> Map<str, blood_core.ContentDigest> {
+    let out = Map.with_capacity<str, blood_core.ContentDigest>(entries.len())
+    for (path, src) in entries {
+        out.insert(path.clone(), pkg_source_content_digest(src))
+    }
+    out
+}
+
+priv fn sym_test_resolve(
+    mut d: Disk,
+    root: str,
+    entry: str,
+    cache: Option<(str, blood.Hash)>,
+    move digests: Map<str, blood_core.ContentDigest>,
+) -> LinkSpec needs { std.os.Libc } fails { WorkspaceFault } {
+    let r = PkgNativeResolver.new(root, cache)
+    r.set_source_digests(move digests)
+    r.resolve(mut d, entry, "linux-x64", false)?
+}
+
+test "packed FFI symbol table writes one file, skips warm reads, and checks manifests live" {
+    provide { std.os.Libc } {
+        let d = mem_files()
+        let plain_a = "namespace app\npub fn main() -> u8 { 0 }\n"
+        let plain_b = "namespace dep\npub fn helper() -> u32 { 1 }\n"
+        let marked_empty = "namespace dep\n// extern mention only\npub fn two() -> u32 { 2 }\n"
+        let exported = "namespace app\n@c_fn(\"app_cb\") priv fn cb() -> u32 { 3 }\n"
+        let decoy = "namespace dep\n@export(\"decoy_sym\") pub fn bad() -> u32 { 9 }\n"
+        pkg_test_put(mut d, "ws/workspace.blood", "Workspace { members: [\"app\", \"dep\"] }\n")?
+        pkg_test_put(mut d, "ws/app/package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"app_cb\"] }, deps: [Dep { name: \"dep\" }] }\n")?
+        pkg_test_put(mut d, "ws/dep/package.blood", "Package { name: \"dep\" }\n")?
+        pkg_test_put(mut d, "ws/app/main.blood", plain_a)?
+        pkg_test_put(mut d, "ws/app/cb.blood", exported)?
+        pkg_test_put(mut d, "ws/dep/b.blood", plain_b)?
+        pkg_test_put(mut d, "ws/dep/c.blood", marked_empty)?
+
+        let img1 = pkg_stage_digest("packed-table-img-1")
+        let img2 = pkg_stage_digest("packed-table-img-2")
+        let cache1 = pkg_symbols_cache("store", img1, false)
+        let cache2 = pkg_symbols_cache("store", img2, false)
+        let base_entries: Vec<(str, str)> = [
+            ("app/main.blood", plain_a.clone()),
+            ("app/cb.blood", exported.clone()),
+            ("dep/b.blood", plain_b.clone()),
+            ("dep/c.blood", marked_empty.clone()),
+        ]
+
+        // Cold resolve writes exactly one packed file (`table.v1`), never one file per source.
+        let s1 = sym_test_resolve(mut d, "ws", "app/main.blood", cache1, sym_test_digests(base_entries.view_of()))?
+        assert s1.native_callbacks.len() == 0
+        let (names, _) = disk_list(mut d, "store/ffi-symbols")
+        assert names == [PKG_SYMBOL_TABLE_FILE]
+        let table_path = "store/ffi-symbols/$PKG_SYMBOL_TABLE_FILE"
+        let table_bytes = disk_read(mut d, table_path)?
+        let wire = blood.codec.unpack_bytes<PkgSymbolTableWire>(table_bytes.view_of())?
+        assert wire.version == PKG_SYMBOL_TABLE_VERSION && wire.image.eq(img1)
+        assert wire.empty.len() == 3 && wire.marked.len() == 1
+        assert wire.marked[0].names == ["app_cb"] && wire.marked[0].exports == ["app_cb"]
+
+        // Warm hit does not re-read `dep/b.blood` while its captured digest matches, and keeps
+        // `exports` available when the manifest later enables native code (first gated with `.Skip`).
+        pkg_test_put(mut d, "ws/dep/b.blood", decoy)?
+        pkg_test_put(mut d, "ws/app/shim.c", "void shim(void) {}\n")?
+        pkg_test_put(mut d, "ws/app/package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"app_cb\"], links: [Link { target: \"linux\", c_sources: [\"shim.c\"] }] }, deps: [Dep { name: \"dep\" }] }\n")?
+        let s2 = sym_test_resolve(mut d, "ws", "app/main.blood", cache1, sym_test_digests(base_entries.view_of()))?
+        assert s2.native_callbacks == ["app_cb"]
+
+        // Admission verdict is never cached: tightening `ffi.symbols` refuses immediately on a hit.
+        pkg_test_put(mut d, "ws/app/package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [] }, deps: [Dep { name: \"dep\" }] }\n")?
+        let r_tight = PkgNativeResolver.new("ws", cache1)
+        r_tight.set_source_digests(sym_test_digests(base_entries.view_of()))
+        assert resolve_refused_with(mut r_tight, mut d, "app/main.blood", "linux-x64", false, "app_cb")
+
+        // Restore manifest; verify new compiler image, `verify = true`, zero image, and empty dir
+        // all bypass the cached entry and observe `decoy` on disk.
+        pkg_test_put(mut d, "ws/app/package.blood", "Package { name: \"app\", ffi: Ffi { symbols: [\"app_cb\"] }, deps: [Dep { name: \"dep\" }] }\n")?
+        for c in [
+            cache2,
+            pkg_symbols_cache("store", img1, true),
+            Option<(str, blood.Hash)>.Some(("store/ffi-symbols", blood.zero_hash())),
+            Option<(str, blood.Hash)>.Some(("", img1)),
+        ] {
+            let r_miss = PkgNativeResolver.new("ws", c)
+            r_miss.set_source_digests(sym_test_digests(base_entries.view_of()))
+            assert resolve_refused_with(mut r_miss, mut d, "app/main.blood", "linux-x64", false, "decoy_sym")
+        }
+
+        // Updated digest for `dep/b.blood` misses and catches `decoy_sym`.
+        let updated: Vec<(str, str)> = [
+            ("app/main.blood", plain_a.clone()),
+            ("app/cb.blood", exported.clone()),
+            ("dep/b.blood", decoy.clone()),
+            ("dep/c.blood", marked_empty.clone()),
+        ]
+        let r_upd = PkgNativeResolver.new("ws", cache1)
+        r_upd.set_source_digests(sym_test_digests(updated.view_of()))
+        assert resolve_refused_with(mut r_upd, mut d, "app/main.blood", "linux-x64", false, "decoy_sym")
+
+        // Untracked/new file absent from `source_digests` falls back to `pkg_file_text`.
+        pkg_test_put(mut d, "ws/dep/b.blood", plain_b)?
+        pkg_test_put(mut d, "ws/dep/new_file.blood", decoy)?
+        let r_new = PkgNativeResolver.new("ws", cache1)
+        r_new.set_source_digests(sym_test_digests(base_entries.view_of()))
+        assert resolve_refused_with(mut r_new, mut d, "app/main.blood", "linux-x64", false, "decoy_sym")
+    }
+}
+
+test "packed FFI symbol table guards external trees, subdir roots, concurrent edits, and corruption" {
+    provide { std.os.Libc } {
+        let d = mem_files()
+        let plain = "namespace app\npub fn main() -> u8 { 0 }\n"
+        let decoy = "namespace app\n@export(\"decoy_sym\") pub fn bad() -> u32 { 1 }\n"
+        let img = pkg_stage_digest("packed-table-guard")
+        let cache = pkg_symbols_cache("store", img, false)
+        pkg_test_put(mut d, "ws/workspace.blood", "Workspace { members: [\"app\"] }\n")?
+        pkg_test_put(mut d, "ws/app/package.blood", "Package { name: \"app\" }\n")?
+        pkg_test_put(mut d, "ws/app/main.blood", plain)?
+        let entries: Vec<(str, str)> = [("app/main.blood", plain.clone())]
+        let _ = sym_test_resolve(mut d, "ws", "app/main.blood", cache, sym_test_digests(entries.view_of()))?
+        let table_path = "store/ffi-symbols/$PKG_SYMBOL_TABLE_FILE"
+
+        // Subdir `root` (`ws/app` resolving up to `ws`) drops attached digests and reads disk.
+        pkg_test_put(mut d, "ws/app/main.blood", decoy)?
+        let r_sub = PkgNativeResolver.new("ws/app", cache)
+        r_sub.set_source_digests(sym_test_digests(entries.view_of()))
+        assert resolve_refused_with(mut r_sub, mut d, "app/main.blood", "linux-x64", false, "decoy_sym")
+
+        // `.ExternalTree` never consults the packed checkout table.
+        let ext_tbl = pkg_symbol_table_new()
+        pkg_symbol_table_set_digests(mut ext_tbl, sym_test_digests(entries.view_of()))
+        let (ext_names, ext_exports) = pkg_gate_file_symbols(
+            mut d, cache, "ws", "app/main.blood", .ExternalTree, .None, true, mut ext_tbl,
+        )?
+        assert ext_names == ["decoy_sym"] && ext_exports == ["decoy_sym"]
+
+        // External package paths (`.blood/pkgs/...`) never consult the packed checkout table.
+        let ext_rel = ".blood/pkgs/0000000000000000000000000000000000000000000000000000000000000001/lib.blood"
+        pkg_test_put(mut d, "ws/$ext_rel", decoy)?
+        let ext_path_tbl = pkg_symbol_table_new()
+        pkg_symbol_table_set_digests(mut ext_path_tbl, sym_test_digests([(ext_rel.clone(), plain.clone())]))
+        let (ep_names, _) = pkg_gate_file_symbols(
+            mut d, cache, "ws", ext_rel, .Checkout, .None, false, mut ext_path_tbl,
+        )?
+        assert ep_names == ["decoy_sym"]
+
+        // Corrupt, wrong-version, unsorted, and overlapping `table.v1` payloads are clean misses.
+        let d_plain = pkg_source_content_digest(plain)
+        let d_other = pkg_source_content_digest("namespace app\npub fn other() -> u8 { 2 }\n")
+        let (d_lo, d_hi) = if d_plain < d_other { (d_plain, d_other) } else { (d_other, d_plain) }
+        let bad_payloads: Vec<Vec<u8>> = [
+            [],
+            [0xffu8, 0x00u8, 0x01u8],
+            blood.codec.pack(PkgSymbolTableWire { version: 99u32, image: img, empty: [d_plain], marked: [] }),
+            blood.codec.pack(PkgSymbolTableWire { version: PKG_SYMBOL_TABLE_VERSION, image: img, empty: [d_hi, d_lo], marked: [] }),
+            blood.codec.pack(PkgSymbolTableWire { version: PKG_SYMBOL_TABLE_VERSION, image: img, empty: [d_plain, d_plain], marked: [] }),
+            blood.codec.pack(PkgSymbolTableWire {
+                version: PKG_SYMBOL_TABLE_VERSION, image: img, empty: [d_plain],
+                marked: [PkgSymbolRow { digest: d_plain, names: ["x"], exports: [] }],
+            }),
+            blood.codec.pack(PkgSymbolTableWire {
+                version: PKG_SYMBOL_TABLE_VERSION, image: img, empty: [],
+                marked: [PkgSymbolRow { digest: d_plain, names: [], exports: [] }],
+            }),
+        ]
+        for payload in bad_payloads {
+            disk_replace(mut d, table_path, payload)?
+            let r_bad = PkgNativeResolver.new("ws", cache)
+            r_bad.set_source_digests(sym_test_digests(entries.view_of()))
+            assert resolve_refused_with(mut r_bad, mut d, "app/main.blood", "linux-x64", false, "decoy_sym")
+        }
+
+        // A miss whose on-disk bytes moved since capture records under the actual bytes' digest,
+        // never under the stale captured digest.
+        let d2 = mem_files()
+        let actual_src = "namespace app\npub fn main() -> u8 { 7 }\n"
+        let stale_src = "namespace app\npub fn main() -> u8 { 8 }\n"
+        pkg_test_put(mut d2, "ws/package.blood", "Package { name: \"app\" }\n")?
+        pkg_test_put(mut d2, "ws/main.blood", actual_src)?
+        let _ = sym_test_resolve(mut d2, "ws", "main.blood", cache, sym_test_digests([("main.blood", stale_src)]))?
+        let w2 = blood.codec.unpack_bytes<PkgSymbolTableWire>(disk_read(mut d2, table_path)?.view_of())?
+        assert w2.empty == [pkg_source_content_digest(actual_src)]
+
+        // Parse failures on marker-bearing files are never written to `table.v1`.
+        let d3 = mem_files()
+        let broken = "namespace app\n// extern\nfn broken() -> u64 { match 1u64 { 1 => } }\n"
+        pkg_test_put(mut d3, "ws/package.blood", "Package { name: \"app\" }\n")?
+        pkg_test_put(mut d3, "ws/main.blood", broken)?
+        let r_brk = PkgNativeResolver.new("ws", cache)
+        r_brk.set_source_digests(sym_test_digests([("main.blood", broken)]))
+        assert resolve_refused_with(mut r_brk, mut d3, "main.blood", "linux-x64", false, "parser refuses")
+        assert !d3.mem_contains(table_path)
+
+        // Pruning keeps live digests, caps total entries (preferring `marked`), and stays sorted.
+        let d1 = blood_core.ContentDigest { a: 1, b: 0, c: 0, d: 0 }
+        let d2k = blood_core.ContentDigest { a: 2, b: 0, c: 0, d: 0 }
+        let d3k = blood_core.ContentDigest { a: 3, b: 0, c: 0, d: 0 }
+        let d4k = blood_core.ContentDigest { a: 4, b: 0, c: 0, d: 0 }
+        let live = Map.new<str, blood_core.ContentDigest>()
+        live.insert("a.blood", d1)
+        live.insert("b.blood", d3k)
+        live.insert("c.blood", d4k)
+        let (pe, pm) = pkg_symbol_table_prune([d1, d2k, d3k], [d4k], .Some(live), 2)
+        assert pm == [d4k] && pe == [d1]
+
+        // Zero-image cache does not write `table.v1` even on a clean resolve.
+        let d4 = mem_files()
+        pkg_test_put(mut d4, "ws/package.blood", "Package { name: \"app\" }\n")?
+        pkg_test_put(mut d4, "ws/main.blood", plain)?
+        let _ = sym_test_resolve(mut d4, "ws", "main.blood", .Some(("store/ffi-symbols", blood.zero_hash())), sym_test_digests([("main.blood", plain.clone())]))?
+        assert !d4.mem_contains(table_path)
+
+        // `pkg_symbol_table_owns_file` matches `pkg_home_of` across root, disjoint, nested,
+        // duplicate, `./`-prefixed, and escaping paths.
+        let found: Vec<PkgFound> = [
+            PkgFound { dir: ".", manifest: PackageManifest { name: "p0", src: "." } },
+            PkgFound { dir: "a", manifest: PackageManifest { name: "p1", src: "src" } },
+            PkgFound { dir: "a/src/sub", manifest: PackageManifest { name: "p2", src: "." } },
+            PkgFound { dir: "a", manifest: PackageManifest { name: "p3", src: "src" } },
+            PkgFound { dir: "b", manifest: PackageManifest { name: "p4", src: "src" } },
+        ]
+        let own_tbl = pkg_symbol_table_new()
+        let probes: Vec<str> = [
+            "top.blood",
+            "a/src/x.blood",
+            "./a/src/x.blood",
+            "a/src",
+            "a/src2/x.blood",
+            "a/src/sub/y.blood",
+            "b/src/z.blood",
+            "./../a/src/x.blood",
+            "/a/src/x.blood",
+            "a/src/../x.blood",
+            "C:a/src/x.blood",
+        ]
+        for p in probes {
+            let want = pkg_home_of(found, p)
+            for idx in 0..found.len() {
+                assert pkg_symbol_table_owns_file(mut own_tbl, found, idx, p) == (want == .Some(idx))
+            }
+        }
+    }
+}
