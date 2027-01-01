@@ -1,6 +1,6 @@
 # Public Interface Contract
 
-Locked for `linker.driver.RECIPE = "16"` and `linker.incr.STATE_VERSION = 14` (Blood `0.0.29`). Bump `linker.driver.RECIPE` whenever emitted binary layout, relocation semantics, or default policy changes so embedder build caches invalidate cleanly.
+Locked for `linker.driver.RECIPE = "16"` and `linker.incr.STATE_VERSION = 14` (Blood `0.0.30`). Bump `linker.driver.RECIPE` whenever emitted binary layout, relocation semantics, or default policy changes so embedder build caches invalidate cleanly.
 
 ## 1. Package DAG and Capabilities
 
