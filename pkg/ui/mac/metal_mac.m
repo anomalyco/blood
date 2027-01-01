@@ -296,6 +296,79 @@ static inline uint32_t ui_max32(uint32_t a, uint32_t b) {
     return a > b ? a : b;
 }
 
+// Retained glyph-instance slabs: shaped GlyphInst rows stay in a persistent shared MTLBuffer
+// arena and are drawn with glyph_vs's whole-device-pixel dy uniform instead of re-shaping or
+// rewriting the ring buffer on an exact integer-pixel scroll.
+#define RET_ARENA_GLYPHS 16384u
+#define RET_ARENA_COUNT  4u
+#define RET_MAP_CAP      4096u
+#define RET_MAP_LIMIT    3072u
+#define RET_MAX_RUNS     2048u
+#define RET_MAX_SPANS    256u
+
+typedef struct {
+    uint8_t  buffer_kind; // 0 = ring slot glyphs, 1 = retained arena
+    uint8_t  arena_ix;
+    uint8_t  band;
+    uint8_t  pad0;
+    uint32_t start;
+    uint32_t count;
+    float    dy_px;
+} RetGlyphSpan;
+
+typedef struct {
+    uint64_t h1, h2;
+    uint32_t off;
+    uint32_t count;
+    float    snap_base;
+    float    off_pt;
+    float    rect_y0;
+    float    rect_x, rect_w, rect_h;
+    int32_t  bias_px;
+    uint16_t size_milli;
+    uint16_t raw_clip_ix;
+    uint8_t  face;
+    uint8_t  align;
+    uint8_t  pad0, pad1;
+} RetGlyphEntry;
+
+typedef struct {
+    RetGlyphEntry e;
+    uint64_t      gen;
+} RetMapSlot;
+
+typedef struct {
+    id<MTLBuffer> buffer;
+    GlyphInst    *items;
+    uint16_t     *tex;
+    uint32_t      cap;
+    uint32_t      used;
+} RetGlyphArena;
+
+typedef struct {
+    uint64_t h1, h2;
+    float    off_pt;
+    float    snap_y;
+} RetGlyphMeta;
+
+typedef struct {
+    uint64_t h1, h2;
+    float    off_pt;
+    float    snap_new;
+    uint32_t reused_off;
+    uint32_t reused_count;
+    float    reused_dy;
+    int32_t  fresh_idx;
+    int32_t  run_delta;
+    uint16_t raw_clip_ix;
+    uint8_t  eligible;
+    uint8_t  reused;
+    uint8_t  has_meta;
+    uint8_t  delta_valid;
+    uint8_t  meta_unique;
+    uint8_t  pad0;
+} RetRunPlan;
+
 typedef struct {
     bool            valid;
     uint32_t        ri;
@@ -325,6 +398,8 @@ typedef struct {
     FrostUniforms   frost[MAX_FROSTED];
     uint32_t        frost_quad[MAX_FROSTED];
     FrameUniforms   uniforms;
+    uint32_t        ret_span_n;
+    RetGlyphSpan    ret_spans[RET_MAX_SPANS];
 } UiLastFrame;
 
 typedef enum {
@@ -696,7 +771,180 @@ struct UiMetal {
     uint8_t                    icon_raster_buf[128 * 128 * 4];
     mach_timebase_info_data_t  tb;
     UiMetalTrace               trace;
+    // Retained glyph-instance slab arena state.
+    RetGlyphArena              ret_arenas[RET_ARENA_COUNT];
+    RetMapSlot                *ret_map;
+    RetGlyphMeta              *ret_prev_meta;
+    RetGlyphMeta              *ret_cur_meta;
+    RetRunPlan                *ret_plan;
+    TextRun                   *ret_filter_runs;
+    uint32_t                  *ret_frun_counts;
+    float                     *ret_frun_off;
+    uint8_t                   *ret_frun_ysafe;
+    uint32_t                   ret_prev_meta_n;
+    uint32_t                   ret_active_arena;
+    uint32_t                   ret_map_count;
+    uint64_t                   ret_map_gen;
+    uint64_t                   ret_atlas_epoch;
+    uint64_t                   ret_cache_epoch;
+    uint64_t                   ret_clip_sig;
+    float                      ret_scale;
+    float                      ret_bias_px;
+    bool                       ret_have_clip_sig;
+    bool                       ret_allocated;
+    uint64_t                   ret_reuses;
 };
+
+// ---- Retained glyph-instance slab cache -------------------------------------------------
+
+static inline void ret_note_epoch(UiMetal *m) {
+    if (m) m->ret_atlas_epoch++;
+}
+
+static void ret_clear_cache(UiMetal *m) {
+    if (!m || !m->ret_map) return;
+    m->ret_map_gen++;
+    if (m->ret_map_gen == 0uLL) {
+        memset(m->ret_map, 0, (size_t)RET_MAP_CAP * sizeof(RetMapSlot));
+        m->ret_map_gen = 1uLL;
+    }
+    m->ret_map_count = 0u;
+    m->ret_bias_px = 0.0f;
+    m->ret_prev_meta_n = 0u;
+}
+
+static bool ret_alloc(UiMetal *m) {
+    if (m->ret_allocated) {
+        return m->ret_map && m->ret_prev_meta && m->ret_cur_meta && m->ret_plan
+            && m->ret_filter_runs && m->ret_frun_counts && m->ret_frun_off && m->ret_frun_ysafe;
+    }
+    m->ret_allocated = true;
+    m->ret_map = (RetMapSlot *)calloc((size_t)RET_MAP_CAP, sizeof(RetMapSlot));
+    m->ret_prev_meta = (RetGlyphMeta *)calloc((size_t)RET_MAX_RUNS, sizeof(RetGlyphMeta));
+    m->ret_cur_meta = (RetGlyphMeta *)calloc((size_t)RET_MAX_RUNS, sizeof(RetGlyphMeta));
+    m->ret_plan = (RetRunPlan *)calloc((size_t)RET_MAX_RUNS, sizeof(RetRunPlan));
+    m->ret_filter_runs = (TextRun *)calloc((size_t)RET_MAX_RUNS, sizeof(TextRun));
+    m->ret_frun_counts = (uint32_t *)calloc((size_t)RET_MAX_RUNS, sizeof(uint32_t));
+    m->ret_frun_off = (float *)calloc((size_t)RET_MAX_RUNS, sizeof(float));
+    m->ret_frun_ysafe = (uint8_t *)calloc((size_t)RET_MAX_RUNS, sizeof(uint8_t));
+    m->ret_map_gen = 1uLL;
+    m->ret_active_arena = 0u;
+    m->ret_bias_px = 0.0f;
+    m->ret_atlas_epoch = 1uLL;
+    m->ret_cache_epoch = 0uLL;
+    m->ret_have_clip_sig = false;
+    return m->ret_map && m->ret_prev_meta && m->ret_cur_meta && m->ret_plan
+        && m->ret_filter_runs && m->ret_frun_counts && m->ret_frun_off && m->ret_frun_ysafe;
+}
+
+static inline uint64_t ret_slot_hash(uint64_t h1, uint64_t h2, float snap_base) {
+    uint32_t sb = 0u;
+    memcpy(&sb, &snap_base, sizeof(sb));
+    uint64_t x = h1 ^ (h2 * 0x9E3779B97F4A7C15uLL) ^ ((uint64_t)sb * 0xBF58476D1CE4E5B9uLL);
+    x ^= x >> 33u; x *= 0xff51afd7ed558ccduLL;
+    x ^= x >> 33u; x *= 0xc4ceb9fe1a85ec53uLL;
+    x ^= x >> 33u;
+    return x;
+}
+
+static RetGlyphEntry *ret_map_find(UiMetal *m, uint64_t h1, uint64_t h2, float snap_base) {
+    if (!m->ret_map || m->ret_map_count == 0u) return NULL;
+    uint64_t gen = m->ret_map_gen;
+    uint32_t mask = RET_MAP_CAP - 1u;
+    uint32_t idx = (uint32_t)(ret_slot_hash(h1, h2, snap_base) & mask);
+    for (uint32_t probe = 0u; probe < RET_MAP_CAP; probe++) {
+        RetMapSlot *slot = &m->ret_map[(idx + probe) & mask];
+        if (slot->gen != gen) return NULL;
+        if (slot->e.h1 == h1 && slot->e.h2 == h2 && slot->e.snap_base == snap_base) return &slot->e;
+    }
+    return NULL;
+}
+
+static RetGlyphEntry *ret_map_insert(UiMetal *m, RetGlyphEntry e) {
+    if (!m->ret_map || m->ret_map_count >= RET_MAP_LIMIT) return NULL;
+    uint64_t gen = m->ret_map_gen;
+    uint32_t mask = RET_MAP_CAP - 1u;
+    uint32_t idx = (uint32_t)(ret_slot_hash(e.h1, e.h2, e.snap_base) & mask);
+    for (uint32_t probe = 0u; probe < RET_MAP_CAP; probe++) {
+        RetMapSlot *slot = &m->ret_map[(idx + probe) & mask];
+        if (slot->gen != gen) {
+            slot->e = e;
+            slot->gen = gen;
+            m->ret_map_count++;
+            return &slot->e;
+        }
+        if (slot->e.h1 == e.h1 && slot->e.h2 == e.h2 && slot->e.snap_base == e.snap_base) {
+            return &slot->e;
+        }
+    }
+    return NULL;
+}
+
+static bool ret_arena_alloc(UiMetal *m, uint32_t ix) {
+    if (ix >= RET_ARENA_COUNT) return false;
+    RetGlyphArena *a = &m->ret_arenas[ix];
+    if (a->buffer && a->items && a->tex) return true;
+    id<MTLBuffer> buf = [m->device newBufferWithLength:(NSUInteger)RET_ARENA_GLYPHS * sizeof(GlyphInst)
+                                               options:MTLResourceStorageModeShared];
+    if (!buf || !buf.contents) return false;
+    if (!a->tex) {
+        uint16_t *tex = (uint16_t *)malloc((size_t)RET_ARENA_GLYPHS * sizeof(uint16_t));
+        if (!tex) return false;
+        a->tex = tex;
+    }
+    a->buffer = buf;
+    a->items = (GlyphInst *)buf.contents;
+    a->cap = RET_ARENA_GLYPHS;
+    a->used = 0u;
+    return true;
+}
+
+// Rotate to a fresh arena buffer so no in-flight frame's retained spans can ever be overwritten:
+// the previous MTLBuffer stays alive through the command buffer that references it.
+static bool ret_arena_rotate(UiMetal *m) {
+    uint32_t next = (m->ret_active_arena + 1u) % RET_ARENA_COUNT;
+    id<MTLBuffer> buf = [m->device newBufferWithLength:(NSUInteger)RET_ARENA_GLYPHS * sizeof(GlyphInst)
+                                               options:MTLResourceStorageModeShared];
+    if (!buf || !buf.contents) return false;
+    RetGlyphArena *a = &m->ret_arenas[next];
+    if (!a->tex) {
+        uint16_t *tex = (uint16_t *)malloc((size_t)RET_ARENA_GLYPHS * sizeof(uint16_t));
+        if (!tex) return false;
+        a->tex = tex;
+    }
+    a->buffer = buf;
+    a->items = (GlyphInst *)buf.contents;
+    a->cap = RET_ARENA_GLYPHS;
+    a->used = 0u;
+    m->ret_active_arena = next;
+    // A pending screenshot replay of last_frame may still name the replaced arena buffer.
+    m->last_frame.valid = false;
+    ret_clear_cache(m);
+    return true;
+}
+
+static void ret_prepare_arena(UiMetal *m) {
+    uint32_t active = m->ret_active_arena;
+    RetGlyphArena *cur = &m->ret_arenas[active];
+    if (!cur->buffer) {
+        (void)ret_arena_alloc(m, active);
+        return;
+    }
+    if (cur->used + 1024u < cur->cap && m->ret_map_count < RET_MAP_LIMIT) return;
+    (void)ret_arena_rotate(m);
+}
+
+static uint64_t ret_clip_hash(const ClipRect *clips, uint32_t fb_cn) {
+    uint64_t h = 14695981039346656037uLL ^ (uint64_t)fb_cn;
+    if (!clips || fb_cn == 0u) return h;
+    const uint8_t *p = (const uint8_t *)clips;
+    size_t n = (size_t)fb_cn * sizeof(ClipRect);
+    for (size_t i = 0u; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211uLL;
+    }
+    return h;
+}
 
 static inline uint64_t now_ns(const UiMetal *m) {
 #ifdef UI_METAL_TEST
@@ -1174,6 +1422,7 @@ static void evict_cached_fonts_locked(UiMetal *m, uint8_t face) {
 // Clears shaped frame/width caches and schedules a glyph-atlas/label/cp_glyph reset next frame.
 // Caller must not hold font_mu.
 static void invalidate_face_caches(UiMetal *m) {
+    ret_note_epoch(m);
     txb_frame_cache_clear(m);
     os_unfair_lock_lock(&m->width_mu);
     memset(m->width_cache, 0, sizeof(m->width_cache));
@@ -2226,16 +2475,18 @@ static bool grow_glyphs(UiMetal *m, InstanceBuffer *b) {
 
 // Preserve painter order across monochrome/color, small/large glyphs and overlays; only adjacent
 // matching texture selectors coalesce. Per-ring selectors survive screenshot replays too.
-static void draw_glyphs(
+static void draw_glyphs_tex(
     UiMetal *m,
     id<MTLRenderPipelineState> glyph_pso,
     id<MTLRenderPipelineState> color_glyph_pso,
     id<MTLRenderCommandEncoder> enc,
-    uint32_t ri,
+    id<MTLBuffer> buf,
+    const uint16_t *textures,
     uint32_t start,
     uint32_t count
 ) {
-    const uint16_t *textures = glyph_textures(&m->slots[ri].glyphs);
+    if (!buf || !textures || count == 0u) return;
+    [enc setVertexBuffer:buf offset:0 atIndex:0];
     uint32_t end = start + count;
     id<MTLRenderPipelineState> bound_pso = nil;
     while (start < end) {
@@ -2255,6 +2506,19 @@ static void draw_glyphs(
         }
         start = next;
     }
+}
+
+static void draw_glyphs(
+    UiMetal *m,
+    id<MTLRenderPipelineState> glyph_pso,
+    id<MTLRenderPipelineState> color_glyph_pso,
+    id<MTLRenderCommandEncoder> enc,
+    uint32_t ri,
+    uint32_t start,
+    uint32_t count
+) {
+    draw_glyphs_tex(m, glyph_pso, color_glyph_pso, enc, m->slots[ri].glyphs.buffer,
+                    glyph_textures(&m->slots[ri].glyphs), start, count);
 }
 
 // Detaches the armed wake timer and bumps its generation; caller must hold icon_mu
@@ -2349,6 +2613,7 @@ static bool atlas_wake_schedule(UiMetal *m, uint64_t delay_ns) {
 #ifdef UI_METAL_TEST
 uint64_t ui_metal_test_device_id(UiMetal *m) { return m->device.registryID; }
 uint64_t ui_metal_test_instance_grows(UiMetal *m) { return m->instance_grows; }
+uint64_t ui_metal_test_retained_reuses(UiMetal *m) { return m ? m->ret_reuses : 0uLL; }
 bool ui_metal_test_used_metallib(UiMetal *m) { return m->used_metallib; }
 uint32_t ui_metal_test_pipeline_count(UiMetal *m) {
     uint32_t count = 0;
@@ -2928,6 +3193,7 @@ static bool install_grown_atlas(UiMetal *m, id<MTLTexture> __strong *tex,
     atomic_store(&m->offscreen_fresh, false);
     *tex = next;
     *size_io = new_size;
+    ret_note_epoch(m);
     return true;
 }
 
@@ -3908,7 +4174,8 @@ static bool emit_ct_line_glyphs(
     const _Float16 col[4],
     uint32_t clip_ix,
     InstanceBuffer *out_glyphs,
-    uint32_t *out_count
+    uint32_t *out_count,
+    bool *io_y_uniform
 ) {
     CFArrayRef runs = CTLineGetGlyphRuns(line);
     CFIndex nruns = runs ? CFArrayGetCount(runs) : 0;
@@ -3942,6 +4209,7 @@ static bool emit_ct_line_glyphs(
                 CTRunGetGlyphs(run, range, gbuf);
                 CTRunGetPositions(run, range, pbuf);
             }
+            if (pbuf[j].y != 0.0f && io_y_uniform) *io_y_uniform = false;
             float gx_px = (origin_x_pt + (float)pbuf[j].x) * sc;
             float gy_px = (baseline_y_pt - (float)pbuf[j].y) * sc;
             if (!emit_glyph_inst(m, rf, font_id, single_bin, run_is_color, gbuf[j], gx_px, gy_px,
@@ -4083,8 +4351,8 @@ static inline uint32_t clip_rect_hash(const ClipRect *c) {
     return (uint32_t)(h ^ (h >> 32));
 }
 
-static inline bool glyphs_inside_clip(const GlyphInst *gs, uint32_t n, float sc, const ClipRect *cr) {
-    if (!(sc >= 1e-4f) || !isfinite(sc)) return false;
+static inline bool glyphs_inside_clip_at(const GlyphInst *gs, uint32_t n, float sc, const ClipRect *cr, float dy_px) {
+    if (!(sc >= 1e-4f) || !isfinite(sc) || !isfinite(dy_px)) return false;
     float x0 = cr->rect[0], y0 = cr->rect[1], w = cr->rect[2], h = cr->rect[3];
     if (!(w > 0.0f && h > 0.0f && w < 1e9f && h < 1e9f)) return false;
     float x1 = x0 + w, y1 = y0 + h;
@@ -4101,7 +4369,7 @@ static inline bool glyphs_inside_clip(const GlyphInst *gs, uint32_t n, float sc,
     double bx1 = ((double)x1 - (double)aa) * dsc;
     double by1 = ((double)y1 - (double)aa) * dsc;
     for (uint32_t i = 0; i < n; i++) {
-        float gx = gs[i].pos[0], gy = gs[i].pos[1];
+        float gx = gs[i].pos[0], gy = gs[i].pos[1] + dy_px;
         if (!isfinite(gx) || !isfinite(gy)) return false;
         float px0 = floorf(gx), py0 = floorf(gy);
         float grow_x = ceilf(gx - px0), grow_y = ceilf(gy - py0);
@@ -4118,6 +4386,10 @@ static inline bool glyphs_inside_clip(const GlyphInst *gs, uint32_t n, float sc,
         }
     }
     return true;
+}
+
+static inline bool glyphs_inside_clip(const GlyphInst *gs, uint32_t n, float sc, const ClipRect *cr) {
+    return glyphs_inside_clip_at(gs, n, sc, cr, 0.0f);
 }
 
 // Returns a slot in 0..MAX_CLIPS-1 matching `want` (reusing `ref_ix` or a deduplicated frame slot),
@@ -4186,7 +4458,8 @@ static bool shape_runs_to_glyphs(
     bool want_overlay,
     int32_t want_band,
     InstanceBuffer *out_glyphs, uint32_t *out_glyph_count,
-    ClipRect *out_clips, uint32_t *out_clip_count, uint32_t fb_cn
+    ClipRect *out_clips, uint32_t *out_clip_count, uint32_t fb_cn,
+    uint32_t *out_run_counts, float *out_run_off_y, uint8_t *out_run_ysafe
 ) {
     uint16_t cur_size = 0u;
     uint8_t cur_face = 0u;
@@ -4199,6 +4472,10 @@ static bool shape_runs_to_glyphs(
     bool cur_has_color = false;
     float cur_asc = 0.0f, cur_desc = 0.0f, cur_lead = 0.0f, cur_cap = 0.0f;
     for (uint32_t i = 0; i < run_count; i++) {
+        uint32_t _run_g0 = *out_glyph_count;
+        if (out_run_counts) out_run_counts[i] = 0u;
+        if (out_run_off_y) out_run_off_y[i] = NAN;
+        if (out_run_ysafe) out_run_ysafe[i] = 1u;
         const TextRun *tr = &runs[i];
         bool is_ov = (tr->align & 0x80u) != 0;
         if (is_ov != want_overlay) continue;
@@ -4531,7 +4808,9 @@ static bool shape_runs_to_glyphs(
                         if (al == 1u || al == 2u) {
                             bx = tr->rect[0] + (float)CTLineGetPenOffsetForFlush(ln, al == 1u ? 0.5 : 1.0, (double)tr->rect[2]);
                         }
-                        ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
+                        bool y_uniform = true;
+                        ok = emit_ct_line_glyphs(m, ln, tr->size_milli, tr->face, bx, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count, &y_uniform);
+                        if (!y_uniform && out_run_ysafe) out_run_ysafe[i] = 0u;
                         if (!ok) break;
                     }
                 }
@@ -4544,6 +4823,11 @@ static bool shape_runs_to_glyphs(
             line_tr.rect[1] = sl_y;
             line_tr.rect[3] = sl_h;
             const TextRun *sl = &line_tr;
+            if (out_run_off_y) {
+                out_run_off_y[i] = (trim_cap && cur_cap > 0.0f)
+                    ? (sl->rect[3] + cur_cap) * 0.5f
+                    : (sl->rect[3] + cur_asc - cur_desc) * 0.5f;
+            }
             if (cur_has_features || !try_emit_fast_single_line(m, sl, text_bytes + sl->byte_off, sl->byte_len,
                                                   trim_cap, self_clipped_scroll, font, cur_font_id,
                                                   cur_system_mono, cur_is_mono, cur_has_color,
@@ -4570,7 +4854,9 @@ static bool shape_runs_to_glyphs(
                             ox = sl->rect[0] + (float)((sl->rect[2] - gb.size.width) * 0.5 - gb.origin.x);
                         }
                     }
-                    ok = emit_ct_line_glyphs(m, draw_line, sl->size_milli, sl->face, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count);
+                    bool y_uniform = true;
+                    ok = emit_ct_line_glyphs(m, draw_line, sl->size_milli, sl->face, ox, by, shift_px, loose, col, clip_ix, out_glyphs, out_glyph_count, &y_uniform);
+                    if (!y_uniform && out_run_ysafe) out_run_ysafe[i] = 0u;
                     if (draw_line != line) CFRelease(draw_line);
                     CFRelease(line);
                 }
@@ -4611,9 +4897,500 @@ static bool shape_runs_to_glyphs(
             uint32_t final_clip = base_slot | feather_bits | (pol << 30);
             for (uint32_t gi = g_start; gi < g_end; gi++) g_items[gi].clip_ix = final_clip;
         }
+        if (out_run_counts) out_run_counts[i] = *out_glyph_count - _run_g0;
     }
     if (cur_font) CFRelease(cur_font);
     return true;
+}
+
+static inline bool ret_f32_bits_eq(float a, float b) {
+    uint32_t x = 0u, y = 0u;
+    memcpy(&x, &a, sizeof(x));
+    memcpy(&y, &b, sizeof(y));
+    return x == y;
+}
+
+static inline uint64_t ret_mix(uint64_t h, uint64_t v) {
+    h ^= v;
+    h *= 0x100000001b3uLL;
+    return h;
+}
+
+static inline bool ret_clip_rect_ok(const ClipRect *c) {
+    if (!c) return false;
+    if (!isfinite(c->rect[0]) || !isfinite(c->rect[1]) || !isfinite(c->rect[2]) || !isfinite(c->rect[3])) return false;
+    if (!(c->rect[2] > 0.0f && c->rect[3] > 0.0f && c->rect[2] < 1e9f && c->rect[3] < 1e9f)) return false;
+    for (int k = 0; k < 4; k++) {
+        float r = c->radii[k];
+        if (!isfinite(r) || fabsf(r) > 0.01f) return false;
+    }
+    return true;
+}
+
+static bool ret_run_clip_info(const TextRun *tr, const ClipRect *clips, uint32_t fb_cn,
+                               ClipRect *out_ref, bool *out_has_clip, uint16_t *out_raw_key,
+                               float out_cv[4]) {
+    bool indexed = (tr->align & UI_RUN_CLIP_INDEX) != 0u;
+    bool banded = indexed && (tr->align & UI_RUN_BANDED) != 0u;
+    if (indexed) {
+        uint32_t raw_ix = 0u;
+        memcpy(&raw_ix, &tr->clip, sizeof(raw_ix));
+        if (raw_ix == UI_NO_CLIP) {
+            if (!banded) return false;
+            ClipRect zero = { .rect = { 0.0f, 0.0f, 0.0f, 0.0f }, .radii = { 0.0f, 0.0f, 0.0f, 0.0f } };
+            for (int k = 0; k < 4; k++) out_cv[k] = 0.0f;
+            if (out_ref) *out_ref = zero;
+            if (out_has_clip) *out_has_clip = false;
+            if (out_raw_key) *out_raw_key = 0xFFFFu;
+            return true;
+        }
+        if (!clips || raw_ix >= fb_cn || raw_ix >= MAX_CLIPS) return false;
+        ClipRect cr = clips[raw_ix];
+        bool any = (cr.rect[0] != 0.0f || cr.rect[1] != 0.0f || cr.rect[2] != 0.0f || cr.rect[3] != 0.0f);
+        if (any && !ret_clip_rect_ok(&cr)) return false;
+        if (!any && (cr.radii[0] != 0.0f || cr.radii[1] != 0.0f || cr.radii[2] != 0.0f || cr.radii[3] != 0.0f)) return false;
+        for (int k = 0; k < 4; k++) out_cv[k] = any ? cr.rect[k] : 0.0f;
+        if (out_ref) *out_ref = cr;
+        if (out_has_clip) *out_has_clip = any;
+        if (out_raw_key) *out_raw_key = (uint16_t)raw_ix;
+        return true;
+    }
+    float c[4] = { tr->clip[0], tr->clip[1], tr->clip[2], tr->clip[3] };
+    bool any = (c[0] != 0.0f || c[1] != 0.0f || c[2] != 0.0f || c[3] != 0.0f);
+    if (any) {
+        for (int k = 0; k < 4; k++) if (!isfinite(c[k])) return false;
+        if (!(c[2] > 0.0f && c[3] > 0.0f && c[2] < 1e9f && c[3] < 1e9f)) return false;
+    }
+    ClipRect ref = {
+        .rect = { any ? c[0] : 0.0f, any ? c[1] : 0.0f, any ? c[2] : 0.0f, any ? c[3] : 0.0f },
+        .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
+    };
+    for (int k = 0; k < 4; k++) out_cv[k] = ref.rect[k];
+    if (out_ref) *out_ref = ref;
+    if (out_has_clip) *out_has_clip = any;
+    if (out_raw_key) *out_raw_key = any ? 0xFFFEu : 0xFFFFu;
+    return true;
+}
+
+static bool ret_key_for_run(const TextRun *tr, const uint8_t *text_bytes, uint64_t text_len,
+                            const ClipRect *clips, uint32_t fb_cn,
+                            uint64_t *out_h1, uint64_t *out_h2, uint16_t *out_raw_ix) {
+    if (!tr || !text_bytes || out_h1 == NULL || out_h2 == NULL || out_raw_ix == NULL) return false;
+    if (tr->size_milli == 0u || tr->byte_len == 0u || tr->rgba[3] == 0u) return false;
+    if ((tr->align & 0x80u) != 0u) return false;
+    bool banded = (tr->align & UI_RUN_BANDED) != 0u;
+    bool indexed = (tr->align & UI_RUN_CLIP_INDEX) != 0u;
+    if (banded && !indexed) return false;
+    uint32_t lane1 = 0u;
+    if (indexed) {
+        memcpy(&lane1, ((const uint8_t *)&tr->clip) + sizeof(uint32_t), sizeof(lane1));
+        if (banded && (lane1 & 0x80000000u) != 0u) return false;
+        uint32_t sx_bits = 0u, sy_bits = 0u;
+        memcpy(&sx_bits, ((const uint8_t *)&tr->clip) + 2u * sizeof(uint32_t), sizeof(sx_bits));
+        memcpy(&sy_bits, ((const uint8_t *)&tr->clip) + 3u * sizeof(uint32_t), sizeof(sy_bits));
+        if (!(sx_bits == 0u || sx_bits == 0x3f800000u)) return false;
+        if (!(sy_bits == 0u || sy_bits == 0x3f800000u)) return false;
+    }
+    if (!isfinite(tr->rect[0]) || !isfinite(tr->rect[1]) || !isfinite(tr->rect[2]) || !isfinite(tr->rect[3])) return false;
+    if (!(tr->rect[2] > 1.0f) || !(tr->rect[3] > 1.0f)) return false;
+    if (tr->shift[0] != 0.0f || tr->shift[1] != 0.0f || tr->loose != 0.0f || tr->fade_y != 0.0f) return false;
+    if ((uint64_t)tr->byte_off + (uint64_t)tr->byte_len > text_len) return false;
+    ClipRect ref;
+    bool has_clip = false;
+    uint16_t raw_key = 0u;
+    float cv[4];
+    if (!ret_run_clip_info(tr, clips, fb_cn, &ref, &has_clip, &raw_key, cv)) return false;
+    (void)has_clip;
+    bool trim_cap = (tr->align & UI_RUN_TRIM_CAP) != 0u;
+    float size_pt = (float)tr->size_milli / 64.0f;
+    if (!trim_cap && tr->rect[3] > size_pt * 2.2f) return false;
+    uint64_t text_h = 14695981039346656037uLL;
+    for (uint32_t i = 0u; i < tr->byte_len; i++) {
+        uint8_t ch = text_bytes[tr->byte_off + i];
+        if (ch == '\n' || ch == '\r') return false;
+        text_h ^= (uint64_t)ch;
+        text_h *= 1099511628211uLL;
+    }
+    float rv[4];
+    memcpy(rv, &tr->rect, sizeof(rv));
+    uint32_t bits[8];
+    memcpy(&bits[0], &rv[0], sizeof(uint32_t));
+    memcpy(&bits[1], &rv[2], sizeof(uint32_t));
+    memcpy(&bits[2], &rv[3], sizeof(uint32_t));
+    memcpy(&bits[3], &cv[0], sizeof(uint32_t));
+    memcpy(&bits[4], &cv[1], sizeof(uint32_t));
+    memcpy(&bits[5], &cv[2], sizeof(uint32_t));
+    memcpy(&bits[6], &cv[3], sizeof(uint32_t));
+    uint32_t rgb = (uint32_t)tr->rgba[0] | ((uint32_t)tr->rgba[1] << 8u)
+        | ((uint32_t)tr->rgba[2] << 16u) | ((uint32_t)tr->rgba[3] << 24u);
+    bits[7] = rgb;
+    uint64_t h1 = text_h;
+    for (int k = 0; k < 8; k++) h1 = ret_mix(h1, (uint64_t)bits[k]);
+    h1 = ret_mix(h1, (uint64_t)tr->byte_len);
+    h1 = ret_mix(h1, (uint64_t)tr->size_milli);
+    h1 = ret_mix(h1, (uint64_t)tr->face);
+    h1 = ret_mix(h1, (uint64_t)tr->align);
+    h1 = ret_mix(h1, (uint64_t)raw_key);
+    if (indexed) h1 = ret_mix(h1, (uint64_t)lane1);
+    uint64_t h2 = h1 ^ 0x517cc1b727220a95uLL;
+    h2 ^= h2 >> 29u; h2 *= 0x94d049bb133111ebuLL; h2 ^= h2 >> 31u;
+    h2 = ret_mix(h2, text_h ^ (uint64_t)tr->size_milli);
+    *out_h1 = h1;
+    *out_h2 = h2;
+    *out_raw_ix = raw_key;
+    return true;
+}
+
+static uint32_t ret_meta_find(const RetGlyphMeta *meta, uint32_t n, uint64_t h1, uint64_t h2,
+                               float *out_off_pt, float *out_snap_y) {
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (meta[i].h1 == h1 && meta[i].h2 == h2) {
+            if (count == 0u) {
+                if (out_off_pt) *out_off_pt = meta[i].off_pt;
+                if (out_snap_y) *out_snap_y = meta[i].snap_y;
+            }
+            if (count < 2u) count++;
+        }
+    }
+    return count;
+}
+
+static bool ret_run_reusable(UiMetal *m, const RetGlyphEntry *e, const TextRun *tr,
+                             const ClipRect *clips, uint32_t fb_cn, float bias_new, float off_pt) {
+    if (!e || !tr || !clips) return false;
+    RetGlyphArena *arena = &m->ret_arenas[m->ret_active_arena];
+    if (!arena->items || !arena->tex || e->count == 0u || e->off > arena->used
+        || e->count > arena->used - e->off || e->off + e->count > arena->cap) return false;
+    if (e->size_milli != tr->size_milli || e->face != tr->face
+        || e->align != tr->align) return false;
+    if (!ret_f32_bits_eq(e->rect_x, tr->rect[0]) || !ret_f32_bits_eq(e->rect_w, tr->rect[2])
+        || !ret_f32_bits_eq(e->rect_h, tr->rect[3]) || !ret_f32_bits_eq(e->off_pt, off_pt)) return false;
+    if (!isfinite(bias_new) || bias_new != (float)(int32_t)bias_new || fabsf(bias_new) > 8388607.0f) return false;
+    float sc = m->scale;
+    if (!(sc >= 1e-4f) || !isfinite(sc)) return false;
+    float dy_pt = tr->rect[1] - e->rect_y0;
+    float dpx = dy_pt * sc;
+    float exp = bias_new - (float)e->bias_px;
+    if (!isfinite(dpx) || !isfinite(exp) || dpx != exp || dpx != roundf(dpx)) return false;
+    if (exp != (float)(int32_t)exp) return false;
+    float gy = (tr->rect[1] + e->off_pt) * sc;
+    if (!isfinite(gy)) return false;
+    float snap = roundf(gy);
+    float want_snap = e->snap_base + bias_new;
+    if (!isfinite(want_snap) || snap != want_snap) return false;
+    ClipRect ref;
+    bool has_clip = false;
+    uint16_t raw_key = 0u;
+    float cv[4];
+    if (!ret_run_clip_info(tr, clips, fb_cn, &ref, &has_clip, &raw_key, cv)) return false;
+    if (raw_key != e->raw_clip_ix) return false;
+    ClipRect run_box = {
+        .rect = { tr->rect[0], tr->rect[1], tr->rect[2], tr->rect[3] },
+        .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
+    };
+    const GlyphInst *gs = arena->items + e->off;
+    if (has_clip && !glyphs_inside_clip_at(gs, e->count, sc, &ref, bias_new)) return false;
+    if (!glyphs_inside_clip_at(gs, e->count, sc, &run_box, bias_new)) return false;
+    return true;
+}
+
+// Returns 1 when out_spans describes this frame's base-layer glyph draws (fresh runs were shaped
+// into out_glyphs, reused runs reference the retained arena), 0 when retention is not used and
+// the caller must shape every run normally, or -1 on glyph-buffer allocation failure.
+static int ret_try_shape(UiMetal *m,
+                         const TextRun *runs, uint32_t run_count,
+                         const uint8_t *text_bytes, uint64_t text_len,
+                         const ClipRect *clips, uint32_t fb_cn,
+                         InstanceBuffer *out_glyphs, uint32_t *out_glyph_count,
+                         ClipRect *out_clips, uint32_t *out_clip_count,
+                         RetGlyphSpan *out_spans, uint32_t *out_span_n) {
+    if (!runs || !text_bytes || !clips || run_count == 0u || run_count > RET_MAX_RUNS) return 0;
+    if (!ret_alloc(m)) return 0;
+    uint64_t clip_sig = ret_clip_hash(clips, fb_cn);
+    bool clear = false;
+    if (!m->ret_have_clip_sig || m->ret_clip_sig != clip_sig || !ret_f32_bits_eq(m->ret_scale, m->scale)) clear = true;
+    if (m->ret_cache_epoch != m->ret_atlas_epoch) clear = true;
+    if (clear) {
+        ret_clear_cache(m);
+        m->ret_clip_sig = clip_sig;
+        m->ret_have_clip_sig = true;
+        m->ret_scale = m->scale;
+        m->ret_cache_epoch = m->ret_atlas_epoch;
+    }
+    ret_prepare_arena(m);
+    uint64_t epoch_start = m->ret_atlas_epoch;
+    uint32_t gn_before = *out_glyph_count;
+    uint32_t cn_before = *out_clip_count;
+    uint64_t dropped_before = m->frame_dropped_glyphs;
+    bool saw_color_before = m->frame_saw_color_glyph;
+    bool have_delta = false;
+    int32_t delta_px = 0;
+    int32_t cand_delta[8], all_delta[8];
+    uint32_t cand_count[8], all_count[8];
+    uint32_t cand_n = 0u, all_n = 0u;
+    for (uint32_t i = 0u; i < run_count; i++) {
+        RetRunPlan *p = &m->ret_plan[i];
+        p->eligible = 0u; p->reused = 0u; p->has_meta = 0u; p->fresh_idx = -1;
+        p->run_delta = 0; p->delta_valid = 0u; p->meta_unique = 0u; p->pad0 = 0u;
+        p->off_pt = 0.0f; p->snap_new = 0.0f; p->reused_off = 0u; p->reused_count = 0u;
+        p->reused_dy = 0.0f; p->raw_clip_ix = 0u;
+        uint64_t h1 = 0u, h2 = 0u;
+        uint16_t raw_ix = 0u;
+        if (!ret_key_for_run(&runs[i], text_bytes, text_len, clips, fb_cn, &h1, &h2, &raw_ix)) continue;
+        p->eligible = 1u;
+        p->h1 = h1; p->h2 = h2; p->raw_clip_ix = raw_ix;
+        float off_pt = 0.0f, snap_prev = 0.0f;
+        uint32_t mc = ret_meta_find(m->ret_prev_meta, m->ret_prev_meta_n, h1, h2, &off_pt, &snap_prev);
+        if (mc > 0u) {
+            float gy = (runs[i].rect[1] + off_pt) * m->scale;
+            if (isfinite(gy)) {
+                p->off_pt = off_pt;
+                p->snap_new = roundf(gy);
+                p->has_meta = 1u;
+                p->meta_unique = mc == 1u ? 1u : 0u;
+                float d = p->snap_new - snap_prev;
+                int32_t dp = (int32_t)lrintf(d);
+                if (isfinite(d) && d == (float)dp && dp > -1048576 && dp < 1048576) {
+                    p->run_delta = dp;
+                    p->delta_valid = 1u;
+                    uint32_t k = 0u;
+                    for (; k < all_n; k++) if (all_delta[k] == dp) break;
+                    if (k == all_n && all_n < 8u) { all_delta[all_n] = dp; all_count[all_n] = 0u; all_n++; }
+                    if (k < all_n) all_count[k]++;
+                    if (p->meta_unique) {
+                        k = 0u;
+                        for (; k < cand_n; k++) if (cand_delta[k] == dp) break;
+                        if (k == cand_n && cand_n < 8u) { cand_delta[cand_n] = dp; cand_count[cand_n] = 0u; cand_n++; }
+                        if (k < cand_n) cand_count[k]++;
+                    }
+                }
+            }
+        }
+    }
+    {
+        uint32_t best_k = 0u;
+        bool have_best = false;
+        uint32_t n = cand_n > 0u ? cand_n : all_n;
+        const int32_t *ds = cand_n > 0u ? cand_delta : all_delta;
+        const uint32_t *cs = cand_n > 0u ? cand_count : all_count;
+        for (uint32_t k = 0u; k < n; k++) {
+            if (!have_best || cs[k] > cs[best_k]
+                || (cs[k] == cs[best_k] && ds[best_k] == 0 && ds[k] != 0)) {
+                best_k = k;
+                have_best = true;
+            }
+        }
+        if (have_best) { delta_px = ds[best_k]; have_delta = true; }
+    }
+    float bias_new = m->ret_bias_px + (float)delta_px;
+    if (!isfinite(bias_new) || bias_new != (float)(int32_t)bias_new || fabsf(bias_new) > 8388607.0f) {
+        ret_clear_cache(m);
+        return 0;
+    }
+    uint32_t reused_n = 0u;
+    if (have_delta) {
+        for (uint32_t i = 0u; i < run_count; i++) {
+            RetRunPlan *p = &m->ret_plan[i];
+            if (!p->eligible || !p->has_meta) continue;
+            float snap_base = p->snap_new - bias_new;
+            if (!isfinite(snap_base)) continue;
+            RetGlyphEntry *e = ret_map_find(m, p->h1, p->h2, snap_base);
+            if (!e) continue;
+            if (!ret_run_reusable(m, e, &runs[i], clips, fb_cn, bias_new, p->off_pt)) continue;
+            p->reused = 1u;
+            p->reused_off = e->off;
+            p->reused_count = e->count;
+            p->reused_dy = bias_new;
+            p->fresh_idx = -1;
+            reused_n++;
+        }
+    }
+    uint32_t fresh_n = 0u;
+    for (uint32_t i = 0u; i < run_count; i++) {
+        RetRunPlan *p = &m->ret_plan[i];
+        if (p->reused) {
+            p->fresh_idx = -1;
+        } else {
+            p->fresh_idx = (int32_t)fresh_n;
+            m->ret_filter_runs[fresh_n] = runs[i];
+            fresh_n++;
+        }
+    }
+    if (fresh_n > 0u) {
+        if (!shape_runs_to_glyphs(m, m->ret_filter_runs, fresh_n, text_bytes, text_len, false, -1,
+                                  out_glyphs, out_glyph_count, out_clips, out_clip_count, fb_cn,
+                                  m->ret_frun_counts, m->ret_frun_off, m->ret_frun_ysafe)) {
+            return -1;
+        }
+    }
+    if (m->ret_atlas_epoch != epoch_start) {
+        *out_glyph_count = gn_before;
+        *out_clip_count = cn_before;
+        m->frame_dropped_glyphs = dropped_before;
+        m->frame_saw_color_glyph = saw_color_before;
+        ret_clear_cache(m);
+        return 0;
+    }
+    uint32_t span_n = 0u;
+    uint32_t fresh_cursor = 0u;
+    bool span_overflow = false;
+    for (uint32_t i = 0u; i < run_count; i++) {
+        RetRunPlan *p = &m->ret_plan[i];
+        uint8_t kind = 0u;
+        uint8_t aix = 0u;
+        uint32_t start = 0u;
+        uint32_t cnt = 0u;
+        float dy = 0.0f;
+        uint8_t band = (uint8_t)ui_run_band(&runs[i]);
+        if (p->reused) {
+            kind = 1u; aix = (uint8_t)m->ret_active_arena;
+            start = p->reused_off; cnt = p->reused_count; dy = p->reused_dy;
+        } else if (p->fresh_idx >= 0) {
+            cnt = m->ret_frun_counts[(uint32_t)p->fresh_idx];
+            start = gn_before + fresh_cursor;
+            fresh_cursor += cnt;
+            kind = 0u; dy = 0.0f;
+        } else { continue; }
+        if (cnt == 0u) continue;
+        if (span_n > 0u && out_spans[span_n - 1u].buffer_kind == kind
+            && out_spans[span_n - 1u].band == band
+            && (kind == 0u || out_spans[span_n - 1u].arena_ix == aix)
+            && out_spans[span_n - 1u].dy_px == dy
+            && out_spans[span_n - 1u].start + out_spans[span_n - 1u].count == start) {
+            out_spans[span_n - 1u].count += cnt;
+        } else if (span_n < RET_MAX_SPANS) {
+            out_spans[span_n].buffer_kind = kind;
+            out_spans[span_n].arena_ix = aix;
+            out_spans[span_n].band = band;
+            out_spans[span_n].pad0 = 0u;
+            out_spans[span_n].start = start;
+            out_spans[span_n].count = cnt;
+            out_spans[span_n].dy_px = dy;
+            span_n++;
+        } else { span_overflow = true; break; }
+    }
+    if (span_overflow) {
+        *out_glyph_count = gn_before;
+        *out_clip_count = cn_before;
+        m->frame_dropped_glyphs = dropped_before;
+        m->frame_saw_color_glyph = saw_color_before;
+        return 0;
+    }
+    // Cache fresh eligible runs for future frames.
+    if (fresh_n > 0u && ret_arena_alloc(m, m->ret_active_arena)) {
+        RetGlyphArena *arena = &m->ret_arenas[m->ret_active_arena];
+        const uint16_t *ring_tex = glyph_textures(out_glyphs);
+        const GlyphInst *ring_gs = (const GlyphInst *)out_glyphs->items;
+        uint32_t fcursor = 0u;
+        for (uint32_t i = 0u; i < run_count; i++) {
+            RetRunPlan *p = &m->ret_plan[i];
+            if (p->reused || p->fresh_idx < 0) continue;
+            uint32_t cnt = m->ret_frun_counts[(uint32_t)p->fresh_idx];
+            uint32_t start = gn_before + fcursor;
+            fcursor += cnt;
+            if (!p->eligible || cnt == 0u || cnt > 256u || !ring_gs || !ring_tex) continue;
+            if (p->has_meta && p->meta_unique && (!p->delta_valid || p->run_delta != delta_px)) continue;
+            if (m->ret_frun_ysafe[(uint32_t)p->fresh_idx] == 0u) continue;
+            float off_y = m->ret_frun_off[(uint32_t)p->fresh_idx];
+            if (!isfinite(off_y)) continue;
+            if ((uint64_t)start + cnt > (uint64_t)out_glyphs->capacity) continue;
+            const TextRun *tr = &runs[i];
+            ClipRect ref;
+            bool has_clip = false;
+            uint16_t raw_key = 0u;
+            float cv[4];
+            if (!ret_run_clip_info(tr, clips, fb_cn, &ref, &has_clip, &raw_key, cv)) continue;
+            if (raw_key != p->raw_clip_ix) continue;
+            ClipRect run_box = {
+                .rect = { tr->rect[0], tr->rect[1], tr->rect[2], tr->rect[3] },
+                .radii = { 0.0f, 0.0f, 0.0f, 0.0f },
+            };
+            bool tex_ok = true;
+            for (uint32_t k = 0u; k < cnt; k++) {
+                uint16_t t = ring_tex[start + k];
+                if ((t & (uint16_t)~GLYPH_COLOR_BIT) != 0u) { tex_ok = false; break; }
+            }
+            if (!tex_ok) continue;
+            const GlyphInst *gs = ring_gs + start;
+            if (has_clip && !glyphs_inside_clip_at(gs, cnt, m->scale, &ref, 0.0f)) continue;
+            if (!glyphs_inside_clip_at(gs, cnt, m->scale, &run_box, 0.0f)) continue;
+            float gy = (tr->rect[1] + off_y) * m->scale;
+            if (!isfinite(gy)) continue;
+            float snap = roundf(gy);
+            float snap_base = snap - bias_new;
+            if (!isfinite(snap_base) || snap_base + bias_new != snap || fabsf(snap_base) > 8388607.0f) continue;
+            if (ret_map_find(m, p->h1, p->h2, snap_base) != NULL) continue;
+            if (arena->used + cnt > arena->cap) continue;
+            uint32_t pol = (tr->align & UI_RUN_ON_LIGHT) ? 1u : ((tr->align & UI_RUN_ON_DARK) ? 2u : 0u);
+            uint32_t off = arena->used;
+            bool y_ok = true;
+            for (uint32_t k = 0u; k < cnt; k++) {
+                float sy = gs[k].pos[1] - bias_new;
+                if (!isfinite(sy) || fabsf(sy) > 8388607.0f) { y_ok = false; break; }
+            }
+            if (!y_ok) continue;
+            for (uint32_t k = 0u; k < cnt; k++) {
+                GlyphInst gi = gs[k];
+                gi.pos[1] = gi.pos[1] - bias_new;
+                gi.clip_ix = UI_GLYPH_CLIP_NONE | (pol << 30);
+                arena->items[off + k] = gi;
+                arena->tex[off + k] = ring_tex[start + k];
+            }
+            RetGlyphEntry e;
+            memset(&e, 0, sizeof(e));
+            e.h1 = p->h1; e.h2 = p->h2;
+            e.off = off; e.count = cnt;
+            e.snap_base = snap_base;
+            e.off_pt = off_y;
+            e.rect_y0 = tr->rect[1];
+            e.rect_x = tr->rect[0]; e.rect_w = tr->rect[2]; e.rect_h = tr->rect[3];
+            e.bias_px = (int32_t)bias_new;
+            e.size_milli = tr->size_milli;
+            e.raw_clip_ix = p->raw_clip_ix;
+            e.face = tr->face;
+            e.align = tr->align;
+            if (ret_map_insert(m, e) != NULL) arena->used += cnt;
+        }
+    }
+    // Record this frame's eligible-run metadata for next frame's shift estimate.
+    uint32_t meta_n = 0u;
+    for (uint32_t i = 0u; i < run_count; i++) {
+        RetRunPlan *p = &m->ret_plan[i];
+        if (p->reused) {
+            if (meta_n < RET_MAX_RUNS) {
+                m->ret_cur_meta[meta_n].h1 = p->h1;
+                m->ret_cur_meta[meta_n].h2 = p->h2;
+                m->ret_cur_meta[meta_n].off_pt = p->off_pt;
+                m->ret_cur_meta[meta_n].snap_y = p->snap_new;
+                meta_n++;
+            }
+        } else if (p->eligible && p->fresh_idx >= 0 && !p->reused) {
+            uint32_t cnt = m->ret_frun_counts[(uint32_t)p->fresh_idx];
+            if (cnt == 0u) continue;
+            float off_y = m->ret_frun_off[(uint32_t)p->fresh_idx];
+            if (!isfinite(off_y)) continue;
+            float gy = (runs[i].rect[1] + off_y) * m->scale;
+            if (!isfinite(gy)) continue;
+            if (meta_n < RET_MAX_RUNS) {
+                m->ret_cur_meta[meta_n].h1 = p->h1;
+                m->ret_cur_meta[meta_n].h2 = p->h2;
+                m->ret_cur_meta[meta_n].off_pt = off_y;
+                m->ret_cur_meta[meta_n].snap_y = roundf(gy);
+                meta_n++;
+            }
+        }
+    }
+    m->ret_bias_px = bias_new;
+    {
+        RetGlyphMeta *tmp = m->ret_prev_meta;
+        m->ret_prev_meta = m->ret_cur_meta;
+        m->ret_cur_meta = tmp;
+        m->ret_prev_meta_n = meta_n;
+    }
+    m->ret_reuses += (uint64_t)reused_n;
+    *out_span_n = span_n;
+    return 1;
 }
 
 static uint64_t fnv1a_icon_key(uint8_t kind, uint8_t weight, uint16_t size_milli, uint16_t pw, uint16_t ph, const uint8_t *bytes, uint32_t len) {
@@ -6208,6 +6985,7 @@ void ui_metal_resize(UiMetal *m, uint32_t width_pt, uint32_t height_pt, float sc
     m->blur_w = 0u;
     m->blur_h = 0u;
     m->blur_idle_frames = 0u;
+    ret_note_epoch(m);
     if (!m->headless) {
         if (m->layer) {
             m->layer.contentsScale = m->scale;
@@ -6322,6 +7100,8 @@ static void draw_icons_range(
     [enc setRenderPipelineState:icon_pso];
     [enc setVertexBuffer:m->slots[ri].icons.buffer offset:0 atIndex:0];
     [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+    float dy = 0.0f;
+    [enc setVertexBytes:&dy length:sizeof(dy) atIndex:5];
     [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
     [enc setFragmentTexture:m->icon_atlas_tex atIndex:0];
     [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
@@ -6341,9 +7121,50 @@ static void draw_glyphs_range(
     if (count == 0u || (!m->atlas_tex && !m->color_atlas_tex && m->large_glyph_count == 0u)) return;
     [enc setVertexBuffer:m->slots[ri].glyphs.buffer offset:0 atIndex:0];
     [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+    float dy = 0.0f;
+    [enc setVertexBytes:&dy length:sizeof(dy) atIndex:5];
     [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
     [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
     draw_glyphs(m, glyph_pso, color_glyph_pso, enc, ri, start, count);
+}
+
+static void draw_glyph_spans(
+    UiMetal *m,
+    id<MTLRenderPipelineState> glyph_pso,
+    id<MTLRenderPipelineState> color_glyph_pso,
+    id<MTLRenderCommandEncoder> enc,
+    uint32_t ri,
+    const RetGlyphSpan *spans,
+    uint32_t span_n,
+    uint32_t band,
+    const FrameUniforms *u
+) {
+    if (span_n == 0u || (!m->atlas_tex && !m->color_atlas_tex && m->large_glyph_count == 0u)) return;
+    for (uint32_t s = 0u; s < span_n; s++) {
+        const RetGlyphSpan *sp = &spans[s];
+        if (sp->count == 0u || (uint32_t)sp->band != band) continue;
+        id<MTLBuffer> buf = nil;
+        const uint16_t *textures = NULL;
+        if (sp->buffer_kind == 1u) {
+            if (sp->arena_ix >= RET_ARENA_COUNT) continue;
+            RetGlyphArena *arena = &m->ret_arenas[sp->arena_ix];
+            if (!arena->buffer || !arena->tex || sp->start > arena->cap || sp->count > arena->cap - sp->start) continue;
+            buf = arena->buffer;
+            textures = arena->tex;
+        } else {
+            InstanceSlot *slot = &m->slots[ri];
+            if (!slot->glyphs.buffer || sp->start > slot->glyphs.capacity || sp->count > slot->glyphs.capacity - sp->start) continue;
+            buf = slot->glyphs.buffer;
+            textures = glyph_textures(&slot->glyphs);
+        }
+        [enc setVertexBuffer:buf offset:0 atIndex:0];
+        [enc setVertexBytes:u length:sizeof(*u) atIndex:1];
+        float dy = sp->dy_px;
+        [enc setVertexBytes:&dy length:sizeof(dy) atIndex:5];
+        [enc setFragmentBytes:u length:sizeof(*u) atIndex:1];
+        [enc setFragmentBuffer:m->slots[ri].clips.buffer offset:0 atIndex:2];
+        draw_glyphs_tex(m, glyph_pso, color_glyph_pso, enc, buf, textures, sp->start, sp->count);
+    }
 }
 
 static void draw_layer(
@@ -6361,7 +7182,9 @@ static void draw_layer(
     uint32_t g_start, uint32_t g_count,
     uint32_t max_band,
     const uint32_t band_mask[UI_BAND_MASK_WORDS],
-    const UiLayerBands *bands
+    const UiLayerBands *bands,
+    const RetGlyphSpan *ret_spans,
+    uint32_t ret_span_n
 ) {
     const InstanceSlot *slot = &m->slots[ri];
     const QuadInst *qdst = slot->quads.items;
@@ -6374,7 +7197,11 @@ static void draw_layer(
         draw_images(m, psos->state[PIPE_IMAGE], enc, slot->images.buffer, idst, i_start, i_count, slot->clips.buffer, u);
         draw_strokes(m, psos->state[PIPE_STROKE], enc, ri, s_start, s_count, u);
         draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, ic_start, ic_count, u);
-        draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, g_start, g_count, u);
+        if (ret_span_n > 0u) {
+            draw_glyph_spans(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, ret_spans, ret_span_n, 0u, u);
+        } else {
+            draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, g_start, g_count, u);
+        }
         return;
     }
     uint32_t qi = q_start, qe = q_start + q_count;
@@ -6413,7 +7240,9 @@ static void draw_layer(
         if (bands->icons.count[b] > 0u) {
             draw_icons_range(m, psos->state[PIPE_ICON], enc, ri, bands->icons.start[b], bands->icons.count[b], u);
         }
-        if (bands->glyphs.count[b] > 0u) {
+        if (ret_span_n > 0u) {
+            draw_glyph_spans(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, ret_spans, ret_span_n, b, u);
+        } else if (bands->glyphs.count[b] > 0u) {
             draw_glyphs_range(m, psos->state[PIPE_GLYPH], psos->state[PIPE_GLYPH_COLOR], enc, ri, bands->glyphs.start[b], bands->glyphs.count[b], u);
         }
     }
@@ -6476,7 +7305,8 @@ static bool encode_frame_passes(
         0u, f->base_s_count,
         0u, f->base_ic_count,
         0u, f->base_g_count,
-        f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands
+        f->base_max_band, f->base_band_mask, &m->slots[ri].base_bands,
+        f->ret_spans, f->ret_span_n
     );
     if (frost && ensure_blur_textures(m)) {
         // Close the base pass, blur it at half-point resolution (three spacings, both directions),
@@ -6533,7 +7363,8 @@ static bool encode_frame_passes(
             f->ov_s_start, f->ov_s_count,
             f->ov_ic_start, f->ov_ic_count,
             f->ov_g_start, f->ov_g_count,
-            f->ov_max_band, f->ov_band_mask, &m->slots[ri].ov_bands
+            f->ov_max_band, f->ov_band_mask, &m->slots[ri].ov_bands,
+            NULL, 0u
         );
     }
     [enc endEncoding];
@@ -6836,6 +7667,7 @@ static void reset_glyph_atlas_idle(UiMetal *m, uint32_t atlas_reasons, bool use_
     m->large_glyph_bytes = 0;
     m->glyph_limit_reported = false;
     m->last_frame.valid = false;
+    ret_note_epoch(m);
     atomic_store(&m->offscreen_fresh, false);
 }
 
@@ -6861,6 +7693,7 @@ static void reset_icon_atlas_idle(UiMetal *m) {
         pthread_mutex_unlock(&m->icon_mu);
     }
     m->last_frame.valid = false;
+    ret_note_epoch(m);
     atomic_store(&m->offscreen_fresh, false);
 }
 
@@ -7255,24 +8088,49 @@ uint64_t ui_metal_render_frame(
         bool retried_atlas = false;
         uint32_t base_g_count = 0u, ov_g_start = 0u, ov_g_count = 0u;
         uint64_t base_dropped_glyphs = 0u;
+        bool ov_g_any = false;
+        for (uint32_t w = 0u; w < UI_BAND_MASK_WORDS; w++) { if (ov_g_mask[w] != 0u) ov_g_any = true; }
+        RetGlyphSpan ret_spans_local[RET_MAX_SPANS];
+        uint32_t ret_span_n_local = 0u;
     shape_glyphs:;
-        if (base_max_band == 0u) {
-            if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
-                                                          &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
+        ret_span_n_local = 0u;
+        bool ret_spans_used = false;
+        bool skip_base_shape = false;
+        if (runs && run_count && !tracing && !ov_g_any && ov_max_band == 0u && !m->trace.enabled) {
+            int rr = ret_try_shape(m, runs, run_count, text_bytes, text_len, clips, fb_cn,
+                                   &slot->glyphs, &gn, cdst, &cn,
+                                   ret_spans_local, &ret_span_n_local);
+            if (rr < 0) {
                 if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
                 return drop_frame(m);
             }
-        } else {
-            for (uint32_t b = ui_band_mask_next(base_band_mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(base_band_mask, b + 1u)) {
-                uint32_t s = gn;
-                if (ui_band_mask_has(base_g_mask, b) &&
-                    !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, (int32_t)b,
-                                          &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
+            if (rr == 1) {
+                ret_spans_used = true;
+                skip_base_shape = true;
+            } else {
+                ret_span_n_local = 0u;
+            }
+        }
+        if (!skip_base_shape) {
+            if (base_max_band == 0u) {
+                if (runs && run_count &&
+                    !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
+                                          &slot->glyphs, &gn, cdst, &cn, fb_cn, NULL, NULL, NULL)) {
                     if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
                     return drop_frame(m);
                 }
-                slot->base_bands.glyphs.start[b] = s;
-                slot->base_bands.glyphs.count[b] = gn - s;
+            } else {
+                for (uint32_t b = ui_band_mask_next(base_band_mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(base_band_mask, b + 1u)) {
+                    uint32_t s = gn;
+                    if (ui_band_mask_has(base_g_mask, b) &&
+                        !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, (int32_t)b,
+                                              &slot->glyphs, &gn, cdst, &cn, fb_cn, NULL, NULL, NULL)) {
+                        if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
+                        return drop_frame(m);
+                    }
+                    slot->base_bands.glyphs.start[b] = s;
+                    slot->base_bands.glyphs.count[b] = gn - s;
+                }
             }
         }
         base_g_count = gn;
@@ -7280,7 +8138,7 @@ uint64_t ui_metal_render_frame(
         base_dropped_glyphs = m->frame_dropped_glyphs;
         if (ov_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, -1,
-                                                          &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
+                                                          &slot->glyphs, &gn, cdst, &cn, fb_cn, NULL, NULL, NULL)) {
                 if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
                 return drop_frame(m);
             }
@@ -7289,7 +8147,7 @@ uint64_t ui_metal_render_frame(
                 uint32_t s = gn;
                 if (ui_band_mask_has(ov_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, (int32_t)b,
-                                          &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
+                                          &slot->glyphs, &gn, cdst, &cn, fb_cn, NULL, NULL, NULL)) {
                     if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
                     return drop_frame(m);
                 }
@@ -7484,6 +8342,21 @@ uint64_t ui_metal_render_frame(
                 }
             }
         }
+        if (ret_spans_used) {
+            for (uint32_t s = 0u; s < ret_span_n_local; s++) {
+                const RetGlyphSpan *sp = &ret_spans_local[s];
+                if (sp->buffer_kind != 1u || sp->arena_ix >= RET_ARENA_COUNT) continue;
+                const RetGlyphArena *arena = &m->ret_arenas[sp->arena_ix];
+                if (!arena->tex) continue;
+                for (uint32_t j = 0u; j < sp->count; j++) {
+                    uint16_t t = arena->tex[sp->start + j];
+                    if ((t & GLYPH_COLOR_BIT) != 0u) has_color_glyphs = true;
+                    else has_mono_glyphs = true;
+                    if (has_mono_glyphs && has_color_glyphs) break;
+                }
+                if (has_mono_glyphs && has_color_glyphs) break;
+            }
+        }
         UiLastFrame lf = {
             .valid = true,
             .ri = ri,
@@ -7509,7 +8382,9 @@ uint64_t ui_metal_render_frame(
             .has_color_glyphs = has_color_glyphs,
             .frost_n = frost_n,
             .uniforms = u,
+            .ret_span_n = ret_spans_used ? ret_span_n_local : 0u,
         };
+        if (lf.ret_span_n > 0u) memcpy(lf.ret_spans, ret_spans_local, (size_t)lf.ret_span_n * sizeof(RetGlyphSpan));
         if (base_max_band > 0u) memcpy(lf.base_band_mask, base_band_mask, sizeof(lf.base_band_mask));
         if (ov_max_band > 0u) memcpy(lf.ov_band_mask, ov_band_mask, sizeof(lf.ov_band_mask));
         if (frost_n > 0) {
@@ -8038,5 +8913,27 @@ void ui_metal_destroy(UiMetal *m) {
         m->icon_stage[i] = nil;
         m->glyph_stage[i] = nil;
     }
+    for (uint32_t i = 0u; i < RET_ARENA_COUNT; i++) {
+        m->ret_arenas[i].buffer = nil;
+        free(m->ret_arenas[i].tex);
+        m->ret_arenas[i].tex = NULL;
+        m->ret_arenas[i].items = NULL;
+    }
+    free(m->ret_map);
+    free(m->ret_prev_meta);
+    free(m->ret_cur_meta);
+    free(m->ret_plan);
+    free(m->ret_filter_runs);
+    free(m->ret_frun_counts);
+    free(m->ret_frun_off);
+    free(m->ret_frun_ysafe);
+    m->ret_map = NULL;
+    m->ret_prev_meta = NULL;
+    m->ret_cur_meta = NULL;
+    m->ret_plan = NULL;
+    m->ret_filter_runs = NULL;
+    m->ret_frun_counts = NULL;
+    m->ret_frun_off = NULL;
+    m->ret_frun_ysafe = NULL;
     free(m);
 }
