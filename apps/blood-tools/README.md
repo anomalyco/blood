@@ -20,9 +20,8 @@ the Blood drop-in automatically with zero system-prompt instructions.
 ## Quick start
 
 Install `blood-tools` with Homebrew (`brew install anomalyco/tap/blood-tools`, whose formula
-currently declares dependencies on `bawk`, `bdu`, `bfd`, `bgrep`, and `bjq`; install the remaining
-Blood binaries separately as they are released, or their shims fall back with `reason=missing` and
-exit `127` if upstream is also absent), the AUR (`yay -S blood-tools-bin` plus the tools' `-bin`
+declares dependencies on all 12 shimmed Blood binaries; if any Blood binary is absent on `PATH`,
+its shim falls back with `reason=missing` and exits `127` if upstream is also absent), the AUR (`yay -S blood-tools-bin` plus the tools' `-bin`
 packages), or an archive from
 [Anomaly Releases](https://anoma.ly/release/blood-tools/cli/stable.json), then install the default
 drop-in shims (`rg`, `fd`, `jq`, `sort`, `wc`, `bat`) and configure your shell startup
