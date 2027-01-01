@@ -48,6 +48,8 @@ priv struct FakeConfig {
     priv fail_read_error: Option<http.RequestError> = .None
     priv fail_range_503_once: str = ""
     priv fail_range_412: str = ""
+    priv rotate_etag_after_first: Option<str> = .None
+    priv advertised_total: Option<u64> = .None
     priv chunk_cap: u64 = 32_768
 }
 
@@ -142,7 +144,13 @@ priv fn fake_body_text(body: http.ClientBody) -> str {
 priv fn fake_handle_get(mut st: FakeState, req: http.ClientRequest) -> http.OpenedResponse {
     let range_hdr = req.headers.get("range")
     let if_match = req.headers.get("if-match")
-    st.gets.push(RecordedGet { range: range_hdr.clone(), if_match })
+    let is_followup = !st.gets.is_empty()
+    st.gets.push(RecordedGet { range: range_hdr.clone(), if_match: if_match.clone() })
+    if is_followup && st.config.rotate_etag_after_first is .Some(next_etag) {
+        if if_match is .Some(cond) && cond != "*" && cond != next_etag {
+            return fake_mint_response(mut st, 412, http.ClientHeaders.new(), std.bytes.of_str("<Error><Code>PreconditionFailed</Code></Error>"))
+        }
+    }
     if range_hdr is .Some(raw) && !st.config.ignore_range {
         if !st.config.fail_range_503_once.is_empty() && raw == st.config.fail_range_503_once && st.range_503_hits == 0 {
             st.range_503_hits += 1
@@ -163,8 +171,9 @@ priv fn fake_handle_get(mut st: FakeState, req: http.ClientRequest) -> http.Open
         }
         let end = std.num.min<u64>(hi, total - 1)
         let slice = st.config.object[lo..end + 1].to_vec()
+        let report_total = st.config.advertised_total ?? total
         let hdrs = fake_headers([
-            ("content-range", "bytes ${lo}-${end}/${total}"),
+            ("content-range", "bytes ${lo}-${end}/${report_total}"),
             ("content-type", "application/octet-stream"),
             ("x-amz-meta-Tag", "demo"),
         ])
@@ -460,7 +469,7 @@ priv fn test_client() -> s3.Client fails { s3.Error } {
 priv fn patterned_bytes(len: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(len)
     for i in 0..len {
-        out.push(((i * 31 + 17) & 0xff).to_u8())
+        out.push(((i * 31 + (i >> 8) * 13 + (i >> 16) * 7 + 17) & 0xff).to_u8())
     }
     out
 }
@@ -640,6 +649,14 @@ test "put_file aborts multipart on fatal error, rejects invalid options, and for
         std.tasks.PoolTasks,
     } {
         std.sys.Fs.write("/mp.bin", data)?
+        // Invalid IfMatch("") is rejected by shared preflight before any HTTP request.
+        expect_put_s3_error(client, "/mp.bin", UploadOptions {
+            part_bytes,
+            concurrency: 2,
+            put: s3.PutOptions { precondition: .IfMatch(""), payload_mode: .Unsigned },
+        }, .InvalidConfig)
+        assert FakeControl.snapshot().request_count == 0
+
         let _ = put_file(client, "mybucket", "k", "/mp.bin", UploadOptions {
             part_bytes,
             concurrency: 2,
@@ -891,5 +908,73 @@ test "get_to_file falls back without ETag and preserves existing file on 412 fai
         let entries = std.sys.Fs.list("/keep")?
         assert entries.len() == 1 && entries[0].name == "dest.bin"
         assert FakeControl.snapshot().open_bodies == 0
+    }
+
+    // Malformed ETag ("*" / bare token) falls back to unranged GET instead of pinning.
+    let data2 = patterned_bytes(131_072)
+    provide {
+        FakeHttp(FakeConfig { object: data2.clone(), etag: .Some("*") }),
+        crypto.Unaudited,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs(),
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Fs.make_dir_all("/badetag")?
+        let _ = get_to_file(client, "mybucket", "obj", "/badetag/out.bin", DownloadOptions {
+            part_bytes: 65_536,
+            concurrency: 2,
+        })?
+        let snap = FakeControl.snapshot()
+        assert snap.gets.len() == 2 && snap.gets[1].range is .None
+        assert snap.open_bodies == 0
+    }
+
+    // Wildcard caller If-Match: * stays on request 0; follow-up pins to exact response ETag.
+    provide {
+        FakeHttp(FakeConfig {
+            object: data2.clone(),
+            etag: .Some("\"v1\""),
+            rotate_etag_after_first: .Some("\"v2\""),
+        }),
+        crypto.Unaudited,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs(),
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Fs.make_dir_all("/rot")?
+        expect_get_s3_error(client, "/rot/out.bin", DownloadOptions {
+            part_bytes: 65_536,
+            concurrency: 2,
+            get: s3.GetOptions { if_match: .Some("*") },
+        }, .PreconditionFailed)
+        let snap = FakeControl.snapshot()
+        assert snap.gets.len() == 2
+        assert snap.gets[0].if_match == .Some("*")
+        assert snap.gets[1].if_match == .Some("\"v1\"")
+        assert std.sys.Fs.list("/rot")?.is_empty()
+        assert snap.open_bodies == 0
+    }
+
+    // Huge advertised Content-Range total stays bounded to concurrency workers (no O(parts) alloc).
+    provide {
+        FakeHttp(FakeConfig {
+            object: patterned_bytes(65_536),
+            etag: .Some("\"huge\""),
+            advertised_total: .Some(std.u64.MAX),
+        }),
+        crypto.Unaudited,
+        std.sys.Clock.Fixed,
+        std.sys.MemFs(),
+        std.tasks.PoolTasks,
+    } {
+        std.sys.Fs.make_dir_all("/huge")?
+        expect_get_s3_error(client, "/huge/out.bin", DownloadOptions {
+            part_bytes: 65_536,
+            concurrency: 4,
+        }, .InvalidRange)
+        let snap = FakeControl.snapshot()
+        assert snap.gets.len() >= 2 && snap.gets.len() <= 5
+        assert std.sys.Fs.list("/huge")?.is_empty()
+        assert snap.open_bodies == 0
     }
 }

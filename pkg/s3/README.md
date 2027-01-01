@@ -66,6 +66,8 @@ let obj = client.get("example-bucket", "notes/hello.txt")?
 - **Streaming helpers:** `ObjectMeta.from_headers` extracts metadata and `x-amz-meta-*` entries
   from `get_stream` response headers, and `ContentRange.parse` parses satisfied HTTP `206`
   `bytes <lo>-<hi>/<total|*>` headers into `ContentRange { lo, hi, total }`.
+  `MultipartUpload.plan_parts` and `Client.complete_or_abort_multipart` expose the shared
+  multipart preflight and completion/abort policy used by `put_multipart`.
 - **Secrets:** `Config` redacts secrets via `std.Redacted`. Client-constructed `Error.message`
   values use only trusted local descriptions (never raw server `<Message>` text, request URLs,
   presigned query strings, credentials, session tokens, or signatures). Server-supplied `code` and

@@ -7,9 +7,7 @@
 /// descriptor, and atomically renames it over the destination path.
 namespace s3.transfer
 
-priv const MIN_UPLOAD_PART_BYTES: u64 = 5_242_880
 priv const MIN_DOWNLOAD_PART_BYTES: u64 = 65_536
-priv const MAX_PARTS: u64 = 10_000
 priv const MIN_CONCURRENCY: u32 = 1
 priv const MAX_CONCURRENCY: u32 = 64
 priv const MIN_CHUNK_BYTES: u64 = 4_096
@@ -73,7 +71,7 @@ priv enum FirstRangeOutcome {
 /// Files strictly smaller than `options.part_bytes` (including 0-byte files) use a single
 /// streaming `PUT`. Larger files use a concurrent multipart upload of at most `10_000` parts,
 /// forwarding `options.put.precondition` to `complete_multipart` and best-effort aborting the
-/// upload on failure.
+/// upload on part failure or any completion failure other than `NoSuchUpload`.
 pub fn put_file(
     client: s3.Client,
     bucket: str,
@@ -94,10 +92,7 @@ pub fn put_file(
     if size < options.part_bytes {
         return unwrap_transfer(put_single_with_retry(client, bucket, key, fd, path, size, options))?
     }
-    let part_count = 1 + (size - 1) / options.part_bytes
-    if part_count > MAX_PARTS {
-        fail make_s3_error(.InvalidPart, "multipart upload requires ${part_count} parts (max ${MAX_PARTS})")
-    }
+    let part_count = s3.MultipartUpload.plan_parts(size, options.part_bytes)?.to_u64()
     let upload = client.create_multipart(bucket, key, options.put)?
     let part_bytes = options.part_bytes
     let chunk_bytes = options.chunk_bytes
@@ -116,24 +111,16 @@ pub fn put_file(
             return fail_transfer(err)?
         },
     }
-    let abort_upload = upload.clone()
-    match try client.complete_multipart(move upload, parts.view_of(), options.put.precondition) {
-        .Ok(result) => result,
-        .Err(err) => {
-            if err.code != .Some("NoSuchUpload") {
-                client.abort_multipart(move abort_upload) ?? ()
-            }
-            fail err
-        },
-    }
+    client.complete_or_abort_multipart(move upload, parts.view_of(), options.put.precondition)?
 }
 
 /// Downloads `bucket`/`key` into `path` atomically via an exclusive sibling temporary file.
 ///
 /// When `options.concurrency > 1`, the first request fetches `bytes=0-(part_bytes-1)` so small
 /// objects finish in one round trip; remaining ranges run concurrently pinned with `If-Match` to
-/// the response's strong `ETag` (or the caller's `options.get.if_match`). Responses with HTTP
-/// `416`, an unknown `Content-Range` total (`*`), or a missing/weak `ETag` fall back once to an
+/// the first response's validated strong `ETag` ([[http.is_strong_etag]]; caller
+/// `options.get.if_match` is sent on the initial request). Responses with HTTP `416`, an unknown
+/// `Content-Range` total (`*`), or a missing, weak, or malformed `ETag` fall back once to an
 /// unranged `GET`. On any failure, the temporary file is removed and any existing `path` is left
 /// untouched.
 pub fn get_to_file(
@@ -192,9 +179,7 @@ priv fn validate_common_options(concurrency: u32, chunk_bytes: u64, max_attempts
 }
 
 priv fn validate_upload_options(options: UploadOptions) fails { s3.Error } {
-    if options.part_bytes < MIN_UPLOAD_PART_BYTES {
-        fail make_s3_error(.InvalidPart, "part_bytes must be at least ${MIN_UPLOAD_PART_BYTES}")
-    }
+    let _ = s3.MultipartUpload.plan_parts(0, options.part_bytes)?
     validate_common_options(options.concurrency, options.chunk_bytes, options.max_attempts)?
 }
 
@@ -481,11 +466,28 @@ priv fn download_into_fd(
             let chunk_bytes = options.chunk_bytes
             let max_attempts = options.max_attempts
             let version_id = options.get.version_id.clone()
-            let done = std.tasks.all_n<(), TransferError>(rem_parts, options.concurrency.to_u64()) { idx =>
-                let lo = next_offset + idx * part_bytes
-                let span = std.num.min<u64>(part_bytes, total - lo)
-                let hi = lo + span - 1
-                download_range_with_retry(client, bucket, key, fd, path, lo, hi, pin_etag, version_id, chunk_bytes, max_attempts)
+            let workers = std.num.min<u64>(rem_parts, options.concurrency.to_u64())
+            let done = std.tasks.all_n<(), TransferError>(workers, workers) { worker =>
+                let idx = worker
+                let outcome: Result<(), TransferError> = .Ok(())
+                while idx < rem_parts {
+                    if std.tasks.scope_cancelled() {
+                        outcome = .Err(cancelled_error())
+                        break
+                    }
+                    let lo = next_offset + idx * part_bytes
+                    let span = std.num.min<u64>(part_bytes, total - lo)
+                    let hi = lo + (span - 1)
+                    match download_range_with_retry(client, bucket, key, fd, path, lo, hi, pin_etag, version_id, chunk_bytes, max_attempts) {
+                        .Ok(()) => (),
+                        .Err(err) => {
+                            outcome = .Err(err)
+                            break
+                        },
+                    }
+                    idx += workers
+                }
+                outcome
             }
             match done {
                 .Ok(_) => .Ok(s3.ObjectMeta {
@@ -652,13 +654,10 @@ priv fn download_first_range_once(
         let .Some(etag) = headers.get("etag") else {
             return .Ok(.FallbackUnranged)
         }
-        if !is_strong_etag(etag) {
+        if !http.is_strong_etag(etag) {
             return .Ok(.FallbackUnranged)
         }
-        let pin_etag = match options.get.if_match {
-            .Some(caller_etag) => caller_etag.clone(),
-            .None => etag,
-        }
+        let pin_etag = etag
         match stream_body_to_fd(mut body, fd, path, 0, .Some(part_len), options.chunk_bytes) {
             .Ok(_) => (),
             .Err(err) => return .Err(err),
@@ -805,10 +804,6 @@ priv fn write_all_at(
         }
         written += n
     }
-}
-
-priv fn is_strong_etag(etag: str) -> bool {
-    !etag.is_empty() && !etag.starts_with("W/")
 }
 
 priv fn extract_meta(headers: http.ClientHeaders, content_length: u64) -> Result<s3.ObjectMeta, TransferError> {

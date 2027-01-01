@@ -38,9 +38,10 @@ let meta = s3.transfer.get_to_file(client, "example-bucket", "data/archive.bin",
   `path` is left untouched.
 - **Range pinning:** When `concurrency > 1`, the first request asks for `bytes=0-(part_bytes-1)`.
   HTTP `200` and single-part `206` responses finish in one round trip. Multi-part `206` responses
-  pin follow-up ranges with `If-Match` to the response's strong `ETag` (or the caller's
-  `options.get.if_match`) and verify exact byte counts. HTTP `416`, unknown totals (`*`), and
-  missing or weak (`W/`) `ETag` values fall back once to an unranged `GET`.
+  keep `options.get.if_match` on the initial request, pin follow-up ranges with `If-Match` to the
+  first response's validated RFC 9110 strong `ETag` (`http.is_strong_etag`), and verify exact byte
+  counts. HTTP `416`, unknown totals (`*`), and missing, weak (`W/`), or malformed `ETag` values
+  fall back once to an unranged `GET`.
 - **Retries:** Only `s3.Error` failures where `err.retryable` is `true` (`RateLimited`,
   `Service` with a retryable HTTP status per `http.is_retryable_status` or embedded `InternalError` / `ServiceUnavailable`, and retryable
   `Transport` failures per `http.ClientError.is_retryable()`) are retried up to `max_attempts` using
