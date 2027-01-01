@@ -65,7 +65,7 @@ blood build --dev bterm.main -o /tmp/bterm
 | `transport.blood` | `dm_` / `bt_` | Local PTY / remote WebSocket transport lifecycle, `OSC 7` CWD decoding, and shell-integration setup |
 | `chrome.blood` | `bt_` / `ch_` | Pure declarative window chrome, tab bar, split view, command palette, settings modal, toasts, and confirm dialog |
 | `inspector.blood` | `bt_insp_` | Pure Terminal Inspector snapshot model and overlay drawer (pending wiring into `main.blood`) |
-| `worker.blood` | `dm_` / `bt_` | Single-pane threaded PTY worker (`dm_local_worker`) and multiplexed multi-pane PTY worker (`bt_mux_worker_main`) |
+| `worker.blood` | `dm_` / `bt_` | Multiplexed multi-pane PTY worker (`bt_mux_worker_main`), single-pane loop state, and poller watch sync |
 | `main.blood` | `dm_` / `bt_` | `bterm.main` entry point, multi-window/tab/split app host (`bt_run_app`), and single-pane host (`dm_run_single`) |
 
 ## Notes & limitations

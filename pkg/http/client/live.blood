@@ -415,6 +415,7 @@ priv struct ClientFetchState {
     priv slots: Vec<ClientFetchBodySlot>,
     priv free_list: Vec<u32>,
     priv open_count: u64,
+    priv uploads: BufferedUploadTable,
 }
 
 priv fn client_fetch_state_new() -> ClientFetchState {
@@ -424,6 +425,7 @@ priv fn client_fetch_state_new() -> ClientFetchState {
         slots: [],
         free_list: [],
         open_count: 0u64,
+        uploads: buffered_upload_table_new(.Some(CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES)),
     }
 }
 
@@ -476,7 +478,8 @@ priv fn client_fetch_state_shutdown(move store: std.sync.Mutex<ClientFetchState>
 }
 
 priv fn client_fetch_state_drop(move st: ClientFetchState) {
-    let ClientFetchState { roots, .. } = st
+    let ClientFetchState { roots, uploads, .. } = st
+    buffered_upload_table_wipe(mut uploads)
     if move roots is .Some(shared) { std.sync.Shared.release<tls.TrustStore>(move shared) }
 }
 
@@ -745,6 +748,93 @@ priv fn client_fetch_read_handle(
     client_fetch_read(store, cap.id(), slot, gen, max_bytes)?
 }
 
+priv fn client_fetch_open_upload(
+    store: std.sync.Mutex<ClientFetchState>,
+    cfg: ClientFetchConfig,
+    req: ClientRequest,
+    content_length: Option<u64>,
+) -> UploadHandle fails { ClientError } {
+    client_fetch_check_cancel(req.method, req.url)?
+    client_validate_upload_request(req)?
+    let parsed: Url = client_fetch_parse_url(req.method, req.url)?
+    if parsed.scheme is Scheme.Http && !cfg.allow_http {
+        fail ClientError.Request { method: req.method, url: req.url.clone(), kind: RequestError.Insecure }
+    }
+    let headers: str = client_fetch_headers_str(req)?
+    std.text.zeroize(mut headers)
+    let outcome: Result<(BodyMintCap, u32, u32), ClientError> =
+        std.sync.Mutex.with<ClientFetchState, Result<(BodyMintCap, u32, u32), ClientError>>(store, { mut st =>
+            match buffered_upload_open(mut st.uploads, req, content_length) {
+                .Ok((slot, gen)) => .Ok((st.cap, slot, gen)),
+                .Err(err) => .Err(move err),
+            }
+        })
+    match move outcome {
+        .Ok((cap, slot, gen)) => UploadHandle.mint(cap, slot, gen),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn client_fetch_write_body(
+    store: std.sync.Mutex<ClientFetchState>,
+    handle: UploadHandle,
+    chunk: [u8],
+) fails { ClientError } {
+    let cap: BodyMintCap = client_fetch_cap(store)
+    let .Some((slot, gen)) = UploadHandle.parts(cap, handle) else {
+        client_fetch_check_cancel(Method.Get, "")?
+        fail invalid_upload_handle_error(Method.Get, "", "upload handle belongs to a different http.Client provider")
+    }
+    let cancelled: bool = std.tasks.scope_cancelled()
+    let err_opt: Option<ClientError> =
+        std.sync.Mutex.with<ClientFetchState, Option<ClientError>>(store, { mut st =>
+            if cancelled {
+                .Some(buffered_upload_cancel(mut st.uploads, slot, gen))
+            } else {
+                buffered_upload_write(mut st.uploads, slot, gen, chunk)
+            }
+        })
+    if move err_opt is .Some(err) { fail err }
+}
+
+priv fn client_fetch_finish_body(
+    store: std.sync.Mutex<ClientFetchState>,
+    cfg: ClientFetchConfig,
+    move handle: UploadHandle,
+) -> OpenedResponse
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { ClientError } {
+    let cap: BodyMintCap = client_fetch_cap(store)
+    let .Some((slot, gen)) = UploadHandle.into_parts(cap, move handle) else {
+        fail invalid_upload_handle_error(Method.Get, "", "upload handle belongs to a different http.Client provider")
+    }
+    let req_res: Result<ClientRequest, ClientError> =
+        std.sync.Mutex.with<ClientFetchState, Result<ClientRequest, ClientError>>(store, { mut st =>
+            buffered_upload_finish(mut st.uploads, slot, gen)
+        })
+    let req: ClientRequest = match move req_res {
+        .Ok(r) => move r,
+        .Err(err) => fail err,
+    }
+    defer client_request_zeroize(mut req)
+    client_fetch_open(store, cfg, req)?
+}
+
+priv fn client_fetch_abort_body(
+    store: std.sync.Mutex<ClientFetchState>,
+    move handle: UploadHandle,
+) fails { ClientError } {
+    let cap: BodyMintCap = client_fetch_cap(store)
+    let .Some((slot, gen)) = UploadHandle.into_parts(cap, move handle) else {
+        fail invalid_upload_handle_error(Method.Get, "", "upload handle belongs to a different http.Client provider")
+    }
+    let err_opt: Option<ClientError> =
+        std.sync.Mutex.with<ClientFetchState, Option<ClientError>>(store, { mut st =>
+            buffered_upload_abort(mut st.uploads, slot, gen)
+        })
+    if move err_opt is .Some(err) { fail err }
+}
+
 priv fn client_fetch_execute_one(
     store: std.sync.Mutex<ClientFetchState>,
     cfg: ClientFetchConfig,
@@ -798,7 +888,14 @@ priv fn client_fetch_execute_all(
 /// Each `open` runs on a fresh connection (no pooling or keep-alive reuse) and buffers the entire
 /// response body (up to `req.max_response_bytes`) before returning `OpenedResponse`, so
 /// `read_body` slices from memory; use [[http.Client.Live]], [[Client.Reactor]], or [[HttpStream]]
-/// for incremental streaming (such as SSE). Automatic redirects are disabled (`max_redirects: 0`).
+/// for incremental streaming (such as SSE). Likewise, `open_upload` / `write_body` buffer up to
+/// [[CLIENT_DEFAULT_BATCH_MAX_TOTAL_BYTES]] (256 MiB) per upload in memory (enforcing exact
+/// `content_length` and wiping/releasing on `abort_body`, cancellation, or error) and send it on
+/// `finish_body`: `.None` uploads are sent with `Content-Length` (not chunked), `.Some(0)` follows
+/// `ClientFetch`'s by-method `Content-Length: 0` rule (omitted outside `POST`/`PUT`/`PATCH`), and
+/// non-empty uploads without `Content-Type` follow `ClientBody.Bytes`'s default. Use
+/// [[http.Client.Live]] or [[Client.Reactor]] for true streaming uploads and
+/// `Transfer-Encoding: chunked`. Automatic redirects are disabled (`max_redirects: 0`).
 /// `ClientTimeout` is enforced per phase:
 /// `connect_ms` covers DNS, dial, and TLS handshake; `headers_ms` covers request send and the
 /// response head; `idle_ms` covers each body read; each is capped by `total_ms`. When both the
@@ -817,6 +914,18 @@ pub layer ClientFetch(config: ClientFetchConfig): Client, ClientFetchCtrl needs 
     fn close_body(move handle: BodyHandle) fails { ClientError } {
         let cap: BodyMintCap = client_fetch_cap(store)
         client_fetch_close(store, cap, move handle)?
+    }
+    fn open_upload(req: ClientRequest, content_length: Option<u64>) -> UploadHandle fails { ClientError } {
+        client_fetch_open_upload(store, config, req, content_length)?
+    }
+    fn write_body(mut handle: UploadHandle, chunk: [u8]) fails { ClientError } {
+        client_fetch_write_body(store, handle, chunk)?
+    }
+    fn finish_body(move handle: UploadHandle) -> OpenedResponse fails { ClientError } {
+        client_fetch_finish_body(store, config, move handle)?
+    }
+    fn abort_body(move handle: UploadHandle) fails { ClientError } {
+        client_fetch_abort_body(store, move handle)?
     }
     fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
         let _ = max_in_flight
@@ -853,13 +962,25 @@ pub layer http.Client.Live: Client needs { std.sys.Net, std.sys.Clock, std.sys.P
     fn close_body(move handle: BodyHandle) fails { ClientError } {
         reactor_close_body(hub, config, move handle)?
     }
+    fn open_upload(req: ClientRequest, content_length: Option<u64>) -> UploadHandle fails { ClientError } {
+        reactor_open_upload(hub, config, req, content_length)?
+    }
+    fn write_body(mut handle: UploadHandle, chunk: [u8]) fails { ClientError } {
+        reactor_write_body(hub, config, mut handle, chunk)?
+    }
+    fn finish_body(move handle: UploadHandle) -> OpenedResponse fails { ClientError } {
+        reactor_finish_body(hub, config, move handle)?
+    }
+    fn abort_body(move handle: UploadHandle) fails { ClientError } {
+        reactor_abort_body(hub, config, move handle)?
+    }
     fn execute_all(reqs: [ClientRequest], max_in_flight: u64) -> Vec<Result<ClientResponse, ClientError>> {
         reactor_execute_all(hub, config, reqs, max_in_flight)
     }
 }
 
 /// Standalone program-root bundle supplying [[http.Client.Live]] together with `std.sys.Host`,
-/// `std.tasks.PoolTasks`, and uncached [[http.DnsLookup]] (fail-closed defaults).
+/// `std.tasks.Tasks.Live`, and uncached [[http.DnsLookup]] (fail-closed defaults).
 ///
 /// Callers must also provide a `tls.Tls` layer, since `tls.Tls` has no default layer. Because this
 /// bundle includes `std.sys.Host`, it may only be provided at a program root (`main`) or a `test`.
@@ -867,4 +988,4 @@ pub layer http.Client.Live: Client needs { std.sys.Net, std.sys.Clock, std.sys.P
 /// layers (or mock them with `SimNet`) should use [[http.Client.Live]] directly. For cached DNS
 /// resolution, provide [[http.HostLookup.Cached]] to the right of [[http.DnsLookup]] alongside
 /// [[http.Client.Live]] or [[http.Client.Reactor]].
-pub bundle http.Client.Host = { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Live }
+pub bundle http.Client.Host = { std.sys.Host, std.tasks.Tasks.Live, http.DnsLookup, http.Client.Live }

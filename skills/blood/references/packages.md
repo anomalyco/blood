@@ -43,6 +43,8 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `epub` (early) | EPUB container reading and writing | pure |
 | `gguf` (early) | GGUF model headers, metadata and tensor tables | pure |
 | `html` (early) | entities and escaping | pure |
+| `jsonschema` (early) | JSON Schema Draft 2020-12 validation and codegen | pure |
+| `jsonschema.gen` (early) | JSON Schema Draft 2020-12 validation and codegen | pure |
 | `md` | Markdown and GFM to HTML or terminal text | pure |
 | `mermaid` | Mermaid diagrams, laid out and exported as SVG | pure |
 | `msgpack` (early) | MessagePack encoding and decoding | pure |
@@ -100,7 +102,9 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `mcp.tasks` (early) | MCP server, client and extensions | pure |
 | `mcp.testing` (early) | MCP server, client and extensions | pure |
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
+| `s3` (early) | S3-compatible object storage client | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `s3.sigv4` (early) | AWS SigV4 request signing | pure |
+| `s3.transfer` (early) | concurrent streaming S3 file transfers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
 | `tls` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs` |
 | `tls.io` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs`, `Net` |
 | `tls.awslc` (early) | AWS-LC `tls.Tls` | `Fs`, `Random`, `ffi` |
@@ -113,6 +117,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `diff` | diffs, patches and three-way merges | `ffi` |
 | `fuzzy` | scored fuzzy matching for pickers | pure |
 | `grammar` | constrains model output to a JSON Schema, regex or EBNF grammar | `ffi` |
+| `humanize` (early) | compact English dates, relative times, numbers and percentages | pure |
 | `regex` | regular expressions | pure |
 | `syntax` | a fast lexer for highlighting ten languages | pure |
 | `text.font` (early) | TrueType/OpenType parser | pure |
@@ -156,10 +161,10 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 |---|---|---|
 | `ui` | native windows on macOS, Linux and Windows, plus iOS, Android and the web | `ffi` |
 | `ui.app` | runs a desktop `ui` app | `ffi` (via dep) |
-| `ui.desktop` | file dialogs, links, dock badges and notifications on macOS; dialogs and links on Windows | `ffi` |
+| `ui.desktop` | file dialogs, links, file reveal and clipboard files/PNG on macOS and Windows; dock badges, notifications and Keychain credentials on macOS (stub on Linux) | `ffi` |
 | `ui.terminal` | a terminal pane for `ui` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` |
-| `ui.android` | the Android and browser hosts | `ffi` (via dep) |
-| `ui.web` | the Android and browser hosts | pure |
+| `ui.android` | the Android host | `ffi` (via dep) |
+| `ui.web` | the browser host | pure |
 | `tui` | full-screen and inline terminal apps | `Env`, `ffi` |
 | `terminal` | terminal screens, input decoding and drawing, under `tui` | `Env`, `ffi` |
 | `vt` | a terminal emulator without a window | pure |

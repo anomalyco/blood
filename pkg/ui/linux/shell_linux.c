@@ -632,6 +632,7 @@ UI_LINUX_INTERNAL bool ui_linux_ime_queue_commit_locked(LinuxShell *s, const uin
 
 UI_LINUX_INTERNAL void ui_linux_ti_clear_pending_locked(LinuxShell *s) {
     s->ti_pending_preedit = false;
+    s->ti_preedit_failed = false;
     s->ti_preedit_pend_begin = 0;
     s->ti_preedit_pend_end = 0;
     ui_ime_buf_clear(&s->ti_preedit_pend);
@@ -2302,7 +2303,8 @@ uint64_t blood_ui_capabilities(void) {
     caps |= UI_CAP_A11Y;
 #endif
 #if UI_LINUX_HAS_TEXT_INPUT
-    caps |= UI_CAP_IME;
+    // Only the Wayland backend wires text-input-unstable-v3; X11 and headless have no IME.
+    if (wl && *wl) caps |= UI_CAP_IME;
 #endif
     return caps;
 #endif
@@ -2412,15 +2414,19 @@ uint64_t blood_ui_adopt(uint64_t host) {
     pthread_mutex_unlock(&g_linux_a11y_mu);
     if (old_a11y) ui_linux_a11y_destroy(old_a11y);
 #endif
+    bool ime_ok = true;
 #if UI_LINUX_HAS_TEXT_INPUT
-    if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
+    if (s->kind == UI_SURFACE_WAYLAND) {
+        (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
+        ime_ok = !atomic_load_explicit(&s->dead, memory_order_acquire);
+    }
 #endif
     bool cursor_ok = true;
     if (s->kind == UI_SURFACE_XCB) cursor_ok = x11_set_cursor(s, UI_CURSOR_DEFAULT) != 0uLL;
     if (!cursor_ok) shell_die(s);
     reset_fd_watches(host);
     signal_wake(s);
-    return cursor_ok ? host : 0uLL;
+    return (ime_ok && cursor_ok) ? host : 0uLL;
 }
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) { return blood_linux_set_visible(host, visible); }
 
@@ -2657,6 +2663,12 @@ uint64_t blood_ui_set_ui_scale(uint64_t host, uint64_t scale_milli) {
     s->ui_scale = next_ui;
     sync_wayland_min_size(s);
     bool resized = sync_wayland_ui_scale(s);
+#if UI_LINUX_HAS_TEXT_INPUT
+    if (s->kind == UI_SURFACE_WAYLAND && s->ti_cursor.active != 0u) {
+        (void)wayland_sync_ime_cursor(s, s->ti_cursor);
+        if (atomic_load_explicit(&s->dead, memory_order_acquire)) return 0u;
+    }
+#endif
     sync_x11_min_size(s);
     configure_x11_window_size(s);
     if (!resized) resize_gpu_for_shell(s);

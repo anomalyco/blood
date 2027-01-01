@@ -43,7 +43,11 @@ let signed = provide { crypto.Unaudited } {
   values reject ASCII control bytes forbidden by RFC 9110 §5.5 (`< 0x20` except HTAB, and `0x7F`),
   are trimmed, collapse internal SP/HTAB runs to a single SP, and merge duplicates with `,` in
   input order. `sign` supplies `x-amz-date`, `x-amz-content-sha256`, and optional
-  `x-amz-security-token`, rejecting caller-supplied copies of those headers or `authorization`.
+  `x-amz-security-token`, rejecting caller-supplied copies of those headers or `authorization`,
+  and returns the exact `wire_path` and `canonical_query` it signed on `SignedHeaders`.
+  `Endpoint.parse`, `Credentials.validate`, `Scope.validate`, `validate_path`, and
+  `validate_query_part` expose the same normalization and validation rules for callers that check
+  configuration or request targets up front.
 - **Presigned URLs:** `endpoint` must be `http://` or `https://` plus `host[:port]` (optional
   single trailing `'/'`, no userinfo, path, query, or fragment). Both `endpoint` and `host` are
   ASCII-lowercased with the scheme's default port (`:443` for `https`, `:80` for `http`) stripped,
@@ -56,7 +60,8 @@ let signed = provide { crypto.Unaudited } {
 - **Timestamps:** UTC timestamps are truncated to whole seconds; timestamps before
   `1970-01-01T00:00:00Z` fail with `Error.Kind.InvalidTimestamp`.
 - **Secrets:** `Credentials` and `SignedHeaders` redact secrets, tokens, and `authorization` in
-  `std.Show`. `Error` messages never echo secrets, tokens, or signatures. Intermediate signing keys,
+  `std.Show`, and `SignedHeaders` omits `wire_path` and `canonical_query` so query parameters and
+  object keys do not leak into logs. `Error` messages never echo secrets, tokens, or signatures. Intermediate signing keys,
   the signature buffer, and the pre-sized canonical request and string to sign are wiped via
   `std.crypto.Wipe.wipe_in_place`. Note that `std.Redacted<str>` does not zeroize on drop, and
   `presign_url` holds the percent-encoded `X-Amz-Security-Token` in `str`.

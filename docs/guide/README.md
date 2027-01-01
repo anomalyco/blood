@@ -11,12 +11,13 @@ Offline reference cards in `share/guide/` (`share/blood/guide/` on Windows); wor
 | [`effects`](effects.md) | needs/fails/provide, callbacks/traits, try/catch, ?/??, defer/errdefer, diagnostic codes |
 | [`bytes`](bytes.md) | Bytes, [u8], str vs `Vec<u8>`, what copies vs borrows, UTF-8, Reader, bind.Pack |
 | [`packages`](packages.md) | package.blood, workspace.blood, blood pkg, blood toolchain, and finding Blood's own packages |
-| [`concurrency`](concurrency.md) | Tasks, PoolTasks, scoped parallelism, channels, Mutex, atomics, cancellation |
+| [`concurrency`](concurrency.md) | Tasks, Tasks.Live, scoped parallelism, channels, Mutex, atomics, cancellation |
 | [`resilience`](resilience.md) | pkg/schedule retries and budgets, pkg/ratelimit, pkg/pool, Semaphore, SingleFlight, timeouts |
 | [`http`](http.md) | pkg/http Client, layers, App, Router, @derive(http.Api), SSE, WebSocket, H2/H3, TestServer |
 | [`telemetry`](telemetry.md) | std.Log, spans, pkg/log layers, pkg/metrics, pkg/otel, otel.http, otel.grpc |
 | [`testing`](testing.md) | test blocks, assert, dbg(), TempDir, MemFs, blood test flags, --seeds, pkg/verify |
-| [`ui`](ui.md) | pkg/ui native GUI, pkg/tui terminal UI, pkg/terminal (App, Style, tokens) |
+| [`ui`](ui.md) | pkg/ui GUI, ui.app, ui.kit widgets, iOS/Android/web hosts, layout lints, tokens |
+| [`tui`](tui.md) | pkg/tui cell UI, tui.kit widgets, TestApp, VList, pkg/terminal |
 | [`perf`](perf.md) | blood profile, blood bench, @budget, @overflow, SIMD, hidden clones, files and sockets |
 | [`ffi`](ffi.md) | Declaring C code, extern service, @export, abi.C, library builds, WebAssembly |
 | [`style`](style.md) | Everyday Prefer/Avoid idioms, package/file layout, visibility, fluent config, build DSLs |
