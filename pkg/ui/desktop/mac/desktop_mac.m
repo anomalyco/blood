@@ -1,4 +1,4 @@
-/* macOS desktop integration for `pkg/ui_desktop` (ARC only):
+/* macOS desktop integration for `pkg/ui/desktop` (ARC only):
  * - Modal NSOpenPanel / NSSavePanel
  * - NSApp.dockTile.badgeLabel
  * - NSWorkspace openURL: with strict https/http/mailto scheme validation
@@ -22,7 +22,7 @@
 #import <string.h>
 
 #if !__has_feature(objc_arc)
-#error "pkg/ui_desktop/mac/desktop_mac.m must be compiled with -fobjc-arc"
+#error "pkg/ui/desktop/mac/desktop_mac.m must be compiled with -fobjc-arc"
 #endif
 
 #ifdef BLOOD_UI_DESKTOP_TESTING

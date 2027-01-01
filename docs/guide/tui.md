@@ -1,6 +1,6 @@
 # Terminal UI
 
-`pkg/tui` builds whole-cell integer retained-frame terminal UIs (`tui`, `tui.kit`, internal `tui.engine`) over slab-free `pkg/terminal`. Zero C sources, no `pkg/ui` dep; shares `ui.tokens`, `ui.doc` (plus `pkg/fuzzy`). Native/web UIs: `blood guide ui`.
+`pkg/tui` builds whole-cell integer retained-frame terminal UIs (`tui`, `tui.kit`) over slab-free `pkg/terminal`. Zero C sources, no `pkg/ui` dep; shares `ui.tokens`, `ui.doc` (plus `pkg/fuzzy`). Native/web UIs: `blood guide ui`.
 
 ## Builders, leaves, and cell layout
 
@@ -25,7 +25,7 @@ fn on(mut s: Counter, move msg: Msg) -> tui.Action {
 }
 ```
 
-`tui.Runtime.new<Msg>(cols, rows, mode, caps, config)` (`RunConfig`: `alt_screen`, `inline_rows`, `mouse`, `kitty`, `tick_ms`, `title`). Loop: `tui.run(mut rt, mut state, config, wch, rx_ch, { mut s, mut v => draw(s, mut v) }, on, on_event)` (`draw` takes `mut S, mut View<Msg>`; `Action`: `.None`/`.Redraw`/`.Quit`). Custom: `rt.poll_host`, `step_bytes`, `route_event` (`msg_at`), `keys.wait_deadline`, `render(now_ns, draw)` + `flush(mut h)`. Commands: `KeyChord`, `chord`, `matches_chord`, `CommandSpec`, `fuzzy_score`, `filter_commands`.
+`tui.Runtime.new<Msg>(cols, rows, mode, caps, config)` (`RunConfig`: `alt_screen`, `inline_rows`, `mouse`, `kitty`, `tick_ms`, `title`). Loop: `tui.run(mut rt, mut state, config, wch, rx_ch, { mut s, mut v => draw(s, mut v) }, on, on_event)` (`draw` takes `mut S, mut View<Msg>`; `Action`: `.None`/`.Redraw`/`.Quit`). Custom: `rt.poll_host` (clamps to `keys.wait_deadline`), `step_bytes`, `route_event` (`msg_at`), `render(now_ns, draw)` + `flush(mut h)`. Commands: `ui.tokens.KeyChord`, `chord`, `matches_chord`, `CommandSpec`, `fuzzy_score`, `filter_commands`.
 
 ## `tui.kit` (4 files, `namespace tui.kit`)
 
@@ -44,7 +44,7 @@ fn on(mut s: Counter, move msg: Msg) -> tui.Action {
 
 ## Tests and `pkg/terminal`
 
-- `TestApp.new`/`new_mono`, `draw`, `press`, `click`, `feed_bytes`, `text`, `tui.golden_diff`; `lint_layout`, `audit_frame`, `audit_focus` (off render path).
+- `TestApp.new`/`new_mono`, `draw`, `press`, `click`, `feed_bytes`, `text`, `tui.golden_diff`; `rt.lint_layout`, `rt.audit_frame`, `audit_focus` (off render path).
 - `terminal.Screen.new(look, cols, rows)`; `u.keys_from_start()` before each read; drain `u.read_event(input)` until `Event.None`; `u.wait_deadline(app_deadline)`. `u.present(rev)` fills `u.out` (returns bytes, `0` if unchanged); pass to `h.show(mut u, bytes)` every turn. `terminal.has_term_hazard(s)`, `terminal.sanitize(s)`.
 
 See also: `pkg/tui/README.md`, `pkg/tui/INTERFACE.md`, `blood guide ui`

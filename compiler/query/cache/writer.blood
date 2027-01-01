@@ -150,6 +150,8 @@ struct Writer {
     priv lent: u64 = 0
     priv next: u64 = 1
     priv queue: Vec<PendingBlock> = []
+    /// Sum of `pending_block_bytes` currently queued in `queue` (saturating).
+    priv queue_bytes: u64 = 0
     // One `SlicePrep` per pool slice, kept across every `flush_pending` of the install.
     priv prep_workers: Vec<SlicePrep> = []
     priv bands: Vec<Vec<u8>> = Vec.filled(BANDS, [])
@@ -157,6 +159,8 @@ struct Writer {
     // `write_run` packs across the pool, and `replay_held` enqueues both in their serial order.
     priv hold: bool = false
     priv held: Vec<HeldBlock> = []
+    /// Owned `raw` bytes currently staged in `held` (excludes unmaterialized lent `pieces`).
+    priv held_bytes: u64 = 0
     priv prefix_mask: Option<Span> = .None
 }
 
@@ -234,6 +238,16 @@ priv const COMPRESS_PARALLEL_MIN: u64 = 8
 /// Bound one flush: the pending queue holds at most this many blocks (and their bytes) at a time,
 /// enough that a 32-thread pool compresses 16 blocks per thread on one scratch.
 priv const FLUSH_BLOCKS: u64 = 512
+/// Soft uncompressed-byte cap for one `Writer` flush (and owned `held` bytes per `PAGE_BATCH`).
+/// Matches `FLUSH_BLOCKS` full `ANSWER_BLOCK`s (32 MiB) so ordinary blocks keep their batch size
+/// while wide blocks (`> 64 KiB`) cannot spike `queue` or `prep_workers` slabs.
+priv const FLUSH_BYTES: u64 = FLUSH_BLOCKS * ANSWER_BLOCK
+
+/// Uncompressed bytes `flush_pending` will materialize and frame for `part`.
+@inline
+priv fn pending_block_bytes(part: PendingBlock) -> u64 {
+    if part.pieces.len() != 0 { part.size } else { part.raw.len() }
+}
 /// Summary and link blocks are tiny, so they take a smaller cap than a typed core block.
 priv const SUMMARY_BLOCK_MAX: u64 = 8192
 
@@ -458,7 +472,7 @@ priv fn prepare_queue_into(
     queue: [PendingBlock], lent: u64, mut workers: Vec<SlicePrep>, codec: MemoCodec,
 ) -> u64 {
     let slices: Vec<WorkSlice> = if queue.len() < COMPRESS_PARALLEL_MIN { [WorkSlice { lo: 0, hi: queue.len() }] }
-        else { provide { std.tasks.Tasks = std.tasks.PoolTasks } { work_slices(queue.len(), std.tasks.Tasks.width()) } }
+        else { provide { std.tasks.Tasks = std.tasks.Tasks.Live } { work_slices(queue.len(), std.tasks.Tasks.width()) } }
     let active = slices.len()
     if workers.len() < active { workers.reserve(active - workers.len()) }
     while workers.len() < active { workers.push(SlicePrep.new()) }
@@ -468,7 +482,7 @@ priv fn prepare_queue_into(
     }
     let cuts: [WorkSlice] = slices.view_of()
     let all: [SlicePrep] = workers.view_of_mut()
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<SlicePrep>(mut all[0..active], 1, |ci: u64, mut part: [SlicePrep]| -> () {
             prepare_slice_into(queue, cuts[ci], lent, codec, mut part[0])
         })
@@ -487,7 +501,7 @@ priv fn flush_write_all(fd: std.os.Fd, off: u64, data: [u8]) needs { std.sys.Fs 
 }
 
 priv fn flush_pending(fd: std.os.Fd, mut w: Writer) needs { std.sys.Fs } fails { CacheFault } {
-    if w.queue.len() == 0 { return }
+    if w.queue.len() == 0 { w.queue_bytes = 0; return }
     let active = prepare_queue_into(w.queue.view_of(), w.lent, mut w.prep_workers, w.codec)
     // Validate every block before touching the file; `w.end` moves only after every payload lands.
     let base_at = w.end
@@ -553,6 +567,7 @@ priv fn flush_pending(fd: std.os.Fd, mut w: Writer) needs { std.sys.Fs } fails {
         }
     }
     w.queue.clear()
+    w.queue_bytes = 0
 }
 
 /// Record `answers` past `mark` as the open block's next inline piece.
@@ -583,6 +598,7 @@ priv fn finish_block(
         part.pieces = []
     }
     if w.hold {
+        w.held_bytes = std.u64.saturating_add(w.held_bytes, part.raw.len())
         w.held.push(HeldBlock.Answer { part, key })
         return
     }
@@ -731,7 +747,7 @@ priv fn pack_pages(
     rows: [Row], jobs: [PageJob], remap: ReadRemap, parallel_min: u64,
 ) -> PackedSlice {
     if jobs.len() < parallel_min { return pack_page_slice(rows, jobs, remap, WorkSlice { lo: 0, hi: jobs.len() }) }
-    let parts: Vec<PackedSlice> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let parts: Vec<PackedSlice> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
         std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> PackedSlice { pack_page_slice(rows, jobs, remap, s) })
     }
@@ -762,6 +778,7 @@ priv fn replay_held(
     if packed.len() != jobs.len() { fail CacheFault.Invariant }
     let held = move w.held
     w.held = []
+    w.held_bytes = 0
     let pages = packed
     pages.reverse()
     let next: u64 = 0
@@ -1071,10 +1088,11 @@ priv fn write_run(
     // page-at-a-time writer would.
     let lo: u64 = 0
     while lo < pages.len() {
-        let hi = std.num.min<u64>(lo + PAGE_BATCH, pages.len())
-        let jobs: Vec<PageJob> = Vec.with_capacity(hi - lo)
+        let max_hi = std.num.min<u64>(lo + PAGE_BATCH, pages.len())
+        let jobs: Vec<PageJob> = Vec.with_capacity(max_hi - lo)
         w.hold = true
-        for p in lo..hi {
+        let p = lo
+        while p < max_hi {
             let number = pages[p]
             let at: Vec<u64> = []
             for row_idx in page_offs[p]..page_offs[p + 1] {
@@ -1086,9 +1104,12 @@ priv fn write_run(
                 }
                 at.push(row)
             }
-            if at.len() == 0 && w.run.previous is .None { continue }
-            w.held.push(HeldBlock.Page(jobs.len()))
-            jobs.push(PageJob { number, at })
+            if at.len() != 0 || w.run.previous is .Some(_) {
+                w.held.push(HeldBlock.Page(jobs.len()))
+                jobs.push(PageJob { number, at })
+            }
+            p += 1
+            if w.held_bytes >= FLUSH_BYTES { break }
         }
         w.hold = false
         let packed = pack_pages(cache.rows.view_of(), jobs.view_of(), remap, PAGE_PARALLEL_MIN)
@@ -1096,7 +1117,7 @@ priv fn write_run(
         for rm in move new_reads { w.reads.push(rm) }
         for rs in move new_resort { w.resort.push(rs) }
         replay_held(fd, mut w, jobs.view_of(), move packed_pages)?
-        lo = hi
+        lo = p
     }
     finish_block(fd, mut w, .None)?
     flush_pending(fd, mut w)?
@@ -1129,6 +1150,7 @@ priv fn write_run(
     } else {
         memo_maps_close(mut cache.maps)
     }
+    cache.packs_pinned = false
     std.sys.Fs.truncate(fd, w.end - w.origin) ?? fail CacheFault.Storage
     root
 }

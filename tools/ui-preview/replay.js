@@ -11,6 +11,7 @@ await import('../../pkg/ui/web/js/window_render_test.js')
 await import('../../pkg/ui/web/js/window_trap_test.js')
 await import('../../pkg/ui/web/js/mobile_viewport_test.js')
 await import('../../pkg/ui/web/js/touch_scroll_test.js')
+await import('../../pkg/ui/web/js/embed_test.js')
 
 const bytes = await readFile(`${process.argv[2] ?? 'target/ui-preview'}/surface.wasm`)
 const previewModule = new WebAssembly.Module(bytes)
@@ -33,7 +34,7 @@ assert.ok(!WebAssembly.Module.exports(previewModule).some(e => e.name === "blood
 }
 
 for (const reduced of [false, true]) {
-  const ui = await openWindow(bytes, 416, 134, reduced)
+  const ui = await openWindow(reduced ? previewModule : bytes, 416, 134, reduced)
   let time = 0
   const step = (...args) => ui.step(time += 1000/120, ...args)
   const first = step()

@@ -555,6 +555,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         ready = false;
         stopFrames();
+        pendingKeys.clear();
         target = null;
         voted = 0;
         votedCompatibility = Surface.FRAME_RATE_COMPATIBILITY_DEFAULT;
@@ -653,9 +654,9 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             pendingImeUpper = null;
         }
         imeAnimations = 0;
+        editor.resetSession();
         cancelImeStep();
         resetEdges();
-        editor.commitImeMove(false);
         animations = 0;
         rateHintKind = RATE_AUTO;
         rateHintFixedHz = 0f;
@@ -674,6 +675,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         updateBack();
         if (shown) requestFrame();
         else {
+            pendingKeys.clear();
             releaseImeFollow(false);
             stopFrames();
         }
@@ -685,6 +687,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             reduced = !android.animation.ValueAnimator.areAnimatorsEnabled();
             applyIcons();
         } else {
+            pendingKeys.clear();
             cancelImeFollow();
             stopTouch();
         }
@@ -1196,8 +1199,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     // Tab changes Blood's focus on the render thread. Hold subsequent keys until
     // a frame that includes the Tab installs the new Editable on this thread.
+    static final int MAX_PENDING_KEYS = 256;
     private final ArrayDeque<KeyEvent> pendingKeys = new ArrayDeque<>();
     private boolean changingFocus;
+    private long focusNavSeq;
     private long lastNavigationKey;
 
     void tab(boolean reverse) {
@@ -1205,9 +1210,32 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
     }
 
     private void navigate(int mods, long time) {
+        if (worker == null) return;
         changingFocus = true;
+        focusNavSeq++;
         send(7, mods, 9, KeyEvent.KEYCODE_TAB, time, null);
         requestFrame();
+    }
+
+    long currentFocusNavSeq() {
+        return changingFocus ? focusNavSeq : 0L;
+    }
+
+    boolean applyEditorSync(byte[] state, android.graphics.Typeface font,
+            android.graphics.Typeface mediumFont, boolean frameImeMoving, long frameFocusSeq) {
+        boolean editorDeferred = editor.sync(state, density, font, mediumFont);
+        if (frameImeMoving) editor.commitImeMove(true);
+        else if (imeAnimations == 0 && !imeStepActive) editor.commitImeMove(false);
+        if (changingFocus && frameFocusSeq == focusNavSeq && !editorDeferred) resumeKeys();
+        return editorDeferred;
+    }
+
+    // Drop queued post-Tab keys instead of replaying them into the prior field
+    // when a deferred present finishes with no immediate retry frame pending.
+    private void cancelDeferredFocus(long frameFocusSeq) {
+        if (!changingFocus || frameFocusSeq != focusNavSeq) return;
+        pendingKeys.clear();
+        changingFocus = false;
     }
 
     private void resumeKeys() {
@@ -1297,7 +1325,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             return true;
         }
         if (changingFocus) {
-            pendingKeys.addLast(new KeyEvent(e));
+            if (pendingKeys.size() < MAX_PENDING_KEYS) pendingKeys.addLast(new KeyEvent(e));
             return true;
         }
         int code = e.getKeyCode();
@@ -2175,13 +2203,21 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
+    boolean canScheduleFrame() {
+        return visible && ready && worker != null;
+    }
+
+    boolean isFramePending() {
+        return pending;
+    }
+
     private void scheduleWake(long wakeNs, long sampledAtNs) {
         if (wakeNs == WAKE_UNREPORTED) return;
         if (wakeNs == WAKE_NONE) {
             cancelWake();
             return;
         }
-        if (!visible || !ready || worker == null) return;
+        if (!canScheduleFrame()) return;
         if (wakeNs <= 0L) {
             requestFrame();
             return;
@@ -2365,22 +2401,28 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         }
     }
 
-    private void drawFrame(long rawNs) {
-        final long ns = Math.max(lastFrameNs, rawNs);
-        lastFrameNs = ns;
-        flushMove();
+    long beginInFlightFrame() {
         pending = false;
         pendingVsyncNs = 0L;
         inFlight = true;
         final long frameId = ++nextFrameId;
         inFlightId = frameId;
         inFlightStartNs = System.nanoTime();
+        return frameId;
+    }
+
+    private void drawFrame(long rawNs) {
+        final long ns = Math.max(lastFrameNs, rawNs);
+        lastFrameNs = ns;
+        flushMove();
+        final long frameId = beginInFlightFrame();
         final CountDownLatch presented = new CountDownLatch(1);
         final int[] seenSeq = new int[] { -1 };
         inFlightDone = presented;
         inFlightInsetsSeq = seenSeq;
         advanceImeStep(ns);
-        boolean afterTab = changingFocus;
+        final long frameFocusSeq = currentFocusNavSeq();
+        boolean afterTab = frameFocusSeq != 0L;
         final boolean frameImeMoving = imeAnimations > 0 || imeStepActive;
         inFlightImeMoving = frameImeMoving;
         final long intervalNs = frameIntervalNs();
@@ -2443,6 +2485,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             main.post(() -> {
                 if (worker != owner) return;
                 boolean currentSurface = visible && ready && surfaceLive == live;
+                boolean editorDeferred = false;
                 if (currentSurface) {
                     applyRateHint(rateHint);
                     flinging = moving;
@@ -2450,41 +2493,47 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                     sceneAnimating = (flags & FRAME) != 0;
                     animating = pending || sceneAnimating;
                     updateRate();
-                    editor.sync(state, density, font, mediumFont);
-                    if (frameImeMoving) editor.commitImeMove(true);
-                    else if (imeAnimations == 0 && !imeStepActive) editor.commitImeMove(false);
-                    if (afterTab) resumeKeys();
+                    editorDeferred = applyEditorSync(
+                            state, font, mediumFont, frameImeMoving, frameFocusSeq);
                 }
-                if (inFlightId == frameId) {
-                    inFlight = false;
-                    inFlightDone = null;
-                    inFlightInsetsSeq = null;
-                    inFlightImeMoving = false;
-                    long missedNs = pendingVsyncNs;
-                    pendingVsyncNs = 0L;
-                    boolean wantsMore = pending || (flags & FRAME) != 0 || moving || imeStepActive || wakeNs == 0L;
-                    if (wantsMore) {
-                        if (currentSurface && missedNs != 0L && !imeAnimating && imeAnimations == 0 && deferredNs == 0) {
-                            cancelWake();
-                            boolean keepArmed = flinging || animating || imeStepActive;
-                            drawFrame(missedNs);
-                            if (keepArmed) armVsync();
-                        } else {
-                            requestFrame();
-                        }
-                    } else {
-                        if (scheduled) {
-                            removeVsync();
-                            scheduled = false;
-                        }
-                        if (currentSurface) {
-                            scheduleWake(wakeNs, wakeSampleNs);
-                        }
-                    }
-                }
+                finishFrame(currentSurface, frameId, flags, moving, wakeNs, wakeSampleNs,
+                        editorDeferred, frameFocusSeq);
                 if (currentSurface && tree != null) reader.update(tree, density);
             });
         });
+    }
+
+    void finishFrame(boolean currentSurface, long frameId, int flags, boolean moving,
+            long wakeNs, long wakeSampleNs, boolean editorDeferred, long frameFocusSeq) {
+        if (inFlightId != frameId) return;
+        inFlight = false;
+        inFlightDone = null;
+        inFlightInsetsSeq = null;
+        inFlightImeMoving = false;
+        long missedNs = pendingVsyncNs;
+        pendingVsyncNs = 0L;
+        boolean wantsMore = pending || (flags & FRAME) != 0 || moving || imeStepActive
+                || wakeNs == 0L;
+        if (wantsMore) {
+            if (currentSurface && missedNs != 0L && !imeAnimating && imeAnimations == 0
+                    && deferredNs == 0) {
+                cancelWake();
+                boolean keepArmed = flinging || animating || imeStepActive;
+                drawFrame(missedNs);
+                if (keepArmed) armVsync();
+            } else {
+                requestFrame();
+            }
+        } else {
+            if (scheduled) {
+                removeVsync();
+                scheduled = false;
+            }
+            if (currentSurface) {
+                scheduleWake(wakeNs, wakeSampleNs);
+                if (editorDeferred && !pending) cancelDeferredFocus(frameFocusSeq);
+            }
+        }
     }
 
     private VelocityTracker velocity;

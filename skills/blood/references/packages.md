@@ -86,11 +86,16 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | Package | Purpose | Authority |
 |---|---|---|
 | `grpc` | gRPC clients and servers | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
-| `http` | HTTP/1.1 and HTTP/2 clients/servers, routing, OpenAPI, SSE and WebSockets | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
-| `http.h3` (early) | HTTP/3 over `quic` | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler`, `ffi` (via dep) |
-| `http.tls` | HTTPS for `http` clients (needs `tls.Tls`) | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `http` | pure HTTP/1.1 and HTTP/2 contract, codecs, routing, OpenAPI, SSE and WebSockets | pure |
+| `http.client` | live HTTP/1.1 and HTTP/2 clients, reactor, DNS, cookies, retry and WebSocket client | `Clock`, `Fs`, `Net`, `Random`, `Scheduler` |
+| `http.files` | static file serving, conditional requests and byte ranges | `Fs` |
+| `http.h3` (early) | HTTP/3 over `quic` | `Clock`, `Fs`, `Net`, `Random`, `ffi` (via dep) |
+| `http.server` | live HTTP/1.1 server, poll and `io_uring` reactors, listeners and worker lanes | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `http.tls` | HTTPS for `http.client` (needs `tls.Tls`) | `Clock`, `Fs`, `Net`, `Random`, `Scheduler` |
+| `ipc` (early) | local IPC framing, auth tokens, discovery and MCP verb bridge | pure |
 | `jsonrpc` (early) | JSON-RPC 2.0 messages, clients and servers | pure |
 | `jwt` (early) | signs and verifies JSON Web Tokens | pure |
+| `jwt.http` (early) | cached HTTP JWKS fetcher and key rotation over `http.Client` | `Clock` |
 | `mcp` (early) | MCP server, client and extensions | pure |
 | `mcp.client` (early) | MCP server, client and extensions | pure |
 | `mcp.events` (early) | MCP server, client and extensions | pure |
@@ -102,8 +107,9 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `mcp.tasks` (early) | MCP server, client and extensions | pure |
 | `mcp.testing` (early) | MCP server, client and extensions | pure |
 | `quic` (early) | QUIC through ngtcp2 and OpenSSL | `Clock`, `Fs`, `Net`, `ffi` |
-| `s3` (early) | S3-compatible object storage client | `Clock`, `Fs`, `Net`, `Process`, `Random`, `Scheduler` |
+| `s3` (early) | S3-compatible object storage client | `Clock` |
 | `s3.sigv4` (early) | AWS SigV4 request signing | pure |
+| `s3.transfer` (early) | concurrent streaming S3 file transfers | `Clock`, `Fs`, `Scheduler` |
 | `tls` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs` |
 | `tls.io` | TLS 1.3 service and certificate checks; only `tls.io` uses sockets | `Fs`, `Net` |
 | `tls.awslc` (early) | AWS-LC `tls.Tls` | `Fs`, `Random`, `ffi` |
