@@ -1,9 +1,10 @@
 # abi
 
-`@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` layout calculation and prototype/header generation for C11, Metal, WGSL, and HLSL. Pure Blood (`caps: []`, no C sources).
+`@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` layout calculation and prototype/header generation for C11, Metal, WGSL, and HLSL, plus the `Api` snapshot schema. Pure Blood (`caps: []`, no C sources).
 
 ## Files
 
+- `api.blood`: `Api` snapshot schema, `IntRepr`, JSON codec, validation, and role classification
 - `bridge_derive.blood`, `crossing.blood` — derive expansion and ABI crossing checks
 - `c/rules.blood` (`namespace abi.c`): shared C11 scalar spellings and `@repr(transparent)` struct-wrapping rules
 - `c/syntax.blood` (`namespace abi.c`): shared C/C++ lexical, identifier, guard, declarator, and prelude helpers

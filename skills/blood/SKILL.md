@@ -155,15 +155,15 @@ No stutter (`csv.parse`), `Owner.Companion`, `Error`/`Options`/`Config`, `as_`/`
 
 `blood --help`/`--help-all`/`VERB -h`. `check`/`test` (no `--update`)/`build` never edit files. Non-test files run sibling `*_tests.blood` + 1-hop callers (widens if none match and none refused). Bare name picking `>500` tests, or widening by `>500`, needs `--all-reaching` (`BLOOD_TEST_ALL_REACHING=1`); outside `--list`, cache hits can lift it.
 
-| Question | Command (`blood [--db DIR] [--store-branch NAME] ...`) |
+| Question | Command (`blood [flags] ...`) |
 |---|---|
-| Start, learn, inspect | `new [PATH] [--name PKG] [--lib \| --workspace]` / `guide [topic\|list]` / `show [--sig \| --docs \| --callers \| --expanded] SYM...` |
+| Start, learn, inspect | `new [PATH] [--name PKG] [--lib\|--workspace]` / `guide [topic\|list]` / `show [--sig\|--docs\|--callers\|--expanded] SYM...` |
 | Bind checkout | `load DIR` |
 | Check, lint, migrate | `check [PATH\|SYM...]` / `lint [--fix [--dry-run]] [--dead [--entry NAME]...] [NAME\|FILE...]` / `rewrite (--to VER [--from VER]\|--pass NAME\|RULES.blood) [--apply]` |
-| Signatures, structure | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` |
-| Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev \| --release] [--guard[=underflow]] [--seed N \| --seeds N\|START:COUNT \| --fuzz N\|Ns \| --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
-| Build, measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev \| --release] [--symbols] [--target TRIPLE] [ENTRY \| FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
-| Packages, cache, toolchains | `pkg add\|remove\|update\|lock\|fetch\|why\|info\|search` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `lsp` |
+| Signatures, API | `map [PATH\|GLOB...] [--sig] [--docs] [--all] [--deps] [--outline] [--kind fn\|type\|trait\|impl\|test]` / `api show ROOT... [--target T]...` |
+| Tests | `test [TARGET...] [-k TEXT] [--all-reaching] [--list] [--dev\|--release] [--guard[=underflow]] [--seed N\|--seeds N\|START:COUNT\|--fuzz N\|Ns\|--replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm\|native] [--trace] [--timeout SEC\|TEST=SEC]... [--show-output] [--update] [--slowest N]` |
+| Build, measure | `build [ENTRY] [-o OUT] [--dev] [--emit exe\|dylib\|cdylib\|staticlib\|ir] [--target TRIPLE]` / `build --std-store DIR` / `run [--dev\|--release] [--symbols] [--target TRIPLE] [ENTRY\|FILE.blood] [-- ARGS...]` / `bench [-k SUBSTR] [--compare REF]` / `profile ENTRY [--alloc] [--heap-live] [--compare TAG\|PATH]` |
+| Packages, cache, tools | `pkg add\|remove\|update\|lock\|fetch\|why\|info\|search` / `cache prune [--max-gb N] [--dry-run]` / `toolchain install <ver>\|list\|default <ver>\|use <ver>` / `update [--check] [--offline]` / `lsp` |
 
 Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-color`, `--format=tty|compact|json`, `--frozen` (locked/offline), `--read-only-store`, `--self-profile[-json]`, `--self-profile-trace`, `--all-errors`.
 

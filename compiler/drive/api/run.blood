@@ -1,0 +1,342 @@
+/// Read-only query driver for `blood api show ROOT... [--target TRIPLE]...`.
+/// Prepares the checkout without advancing the accepted head, checks selected public roots
+/// through `.Access` (plus `.Bake` for public constants) with zero LLVM work, and extracts an
+/// `abi.Api` snapshot.
+namespace blood.drive
+
+/// Reject non-UTF-8 raw OS arguments for `blood api` before lossy `std.os.args()` can fold a byte
+/// such as `0xFF` onto a distinct filename containing `U+FFFD`. Store paths (`V2Decl.path`) are
+/// UTF-8 `str`, so an unrepresentable operand must exit 2 instead of matching its replacement.
+priv fn cli_invalid_api_args(
+    fast_args: Vec<str>,
+    raw_args: [std.bytes.Bytes],
+    default_fmt: blood.diag.RenderFormat,
+) -> Option<(str, bool)> {
+    if scan_verb(fast_args) != "api" { return .None }
+    if validate_raw_args(raw_args) is .Err(msg) {
+        let fmt = scan_format_choice(fast_args, default_fmt)
+        let rendered = cli_usage_refusal(msg, fmt)
+        return .Some((rendered.text.clone(), fmt is .Json))
+    }
+    .None
+}
+
+/// Called from `cli.blood:main` before `toolchain_maybe_dispatch`.
+priv fn cli_invalid_api_args_from_env(fast_args: Vec<str>) -> Option<(str, bool)>
+    needs { std.sys.Env, std.os.Libc }
+{
+    if scan_verb(fast_args) != "api" { return .None }
+    let raw = std.os.args_bytes()
+    cli_invalid_api_args(fast_args, raw.view_of(), cli_default_format())
+}
+
+/// Dispatch `blood api` through the read-only query driver.
+priv fn dispatch_api(
+    inv: CliInvocation,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs { std.os.Libc } {
+    let .Api { roots, targets } = inv.cmd else {
+        return cli_usage_refusal("expected `blood api` command", inv.format)
+    }
+    if roots.is_empty() {
+        return cli_usage_refusal("`blood api` requires at least one ROOT", inv.format)
+    }
+    if api_parse_targets(targets.view_of()) is .Err(why) {
+        return cli_usage_refusal(why, inv.format)
+    }
+    let disk = blood.drive_core.system_disk()
+    try {
+        let (run_inv, lib, root) = match qv2_prepare_dispatch(mut disk, inv, identity.image, mut prof)? {
+            .Ok(value) => value
+            .Err(error) => return cli_usage_refusal(error, inv.format)
+        }
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            exec_api(run_inv, root, mut lib, identity, mut prof)
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, .. } => qv2_b2b_host_fault("$dir: backing refused", inv.format)
+        blood.drive_core.IoFailed { path, code } => qv2_b2b_host_fault(blood.drive_core.io_code_text(path, code), inv.format)
+    }
+}
+
+
+priv fn api_is_internal_ns(ns: str) -> bool {
+    ns == "internal" || ns.starts_with("internal.") || ns.ends_with(".internal") || ns.contains(".internal.")
+}
+
+priv fn api_is_internal_path(path: str) -> bool {
+    path.starts_with("internal/") || path.contains("/internal/")
+}
+
+priv fn api_arg_names_internal(key: str) -> bool {
+    api_is_internal_ns(key) || api_is_internal_path(key) || key.ends_with("/internal")
+}
+
+priv fn api_dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(st) && st.kind is .Dir
+}
+
+/// If `key` is a directory root containing its own `package.blood`, return that package's name so
+/// nested packages (such as `pkg/http/tls/` inside `pkg/http/`) stay fenced out.
+priv fn api_dir_pkg_fence(
+    root: str,
+    key: str,
+    decls: [V2Decl],
+    params: Map<blood_core.InputKey, Vec<u8>>,
+) -> Option<str> needs { std.sys.Fs } {
+    let is_dir = key == "." || key.ends_with("/")
+    if !is_dir { return .None }
+    let prefix = if key == "." { "" } else { key.clone() }
+    let manifest_rel = if prefix == "" { "package.blood" } else { "${prefix}package.blood" }
+    if !qv2_fs_is_regular_file(cli_disk_for_rel(root, manifest_rel)) {
+        return .None
+    }
+    let want_root = if prefix == "" { "" } else { prefix[0..prefix.len() - 1].clone() }
+    let seen_pkgs = std.BTreeSet.new<str>()
+    for d in decls {
+        if d.name.pkg == "" || !seen_pkgs.insert(d.name.pkg.clone()) { continue }
+        if params.get_view(blood.query.pkg_meta_key(d.name.pkg)) is .Some(raw) {
+            if (try blood_core.unpacked<blood.PkgMeta>(raw.view_of())).ok() is .Some(meta) {
+                let mr = qv2_rel_key(root, meta.root)
+                let norm_mr = if mr == "." { "" } else if mr.ends_with("/") { mr[0..mr.len() - 1].clone() } else { mr }
+                if norm_mr == want_root { return .Some(d.name.pkg.clone()) }
+            }
+        }
+    }
+    // Fallback: a declaration sitting directly in `prefix` with no nested directory separator.
+    for d in decls {
+        if d.name.pkg == "" { continue }
+        if prefix == "" {
+            if !d.path.contains("/") { return .Some(d.name.pkg.clone()) }
+        } else if d.path.starts_with(prefix) {
+            let rest = d.path[prefix.len()..d.path.len()]
+            if !rest.contains("/") { return .Some(d.name.pkg.clone()) }
+        }
+    }
+    .None
+}
+
+priv struct ApiSelection {
+    priv roots: Vec<blood_core.DefId>
+    priv consts: Vec<blood_core.DefId>
+}
+
+priv fn api_is_type_def(def: blood.Def) -> bool {
+    def.kind is .Struct | .Enum | .Refined
+}
+
+priv fn api_select_roots(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    raw_roots: [str],
+    mut pin: blood.query.PinnedCheckout,
+    decls: [V2Decl],
+    id_by_name: Map<blood_core.DefName, blood_core.DefId>,
+    params: Map<blood_core.InputKey, Vec<u8>>,
+) -> Result<ApiSelection, str> needs { std.os.Libc, std.sys.Fs } {
+    let launch_dir = cli_build_launch_dir(mut disk, root)
+    let norm_roots: Vec<str> = Vec.with_capacity(raw_roots.len())
+    for arg in raw_roots {
+        let norm = match qv2_normalize_check_arg(mut disk, root, launch_dir, arg) {
+            .Ok(value) => value
+            .Err(error) => return .Err(error)
+        }
+        norm_roots.push(qv2_target_for_disk(disk, root, norm))
+    }
+    let disk_files = qv2_existing_blood_files(disk, root, norm_roots)
+    let wanted = qv2_prepare_wanted(decls, norm_roots, .All, disk_files)
+    let fences: Vec<Option<str>> = [api_dir_pkg_fence(root, w.key, decls, params) for w in wanted]
+    let matched_any = Vec.filled<bool>(wanted.len(), false)
+    let candidate_ids = Set.new<blood_core.DefId>()
+    let candidates: Vec<u64> = []
+    let type_symbol_prefixes: Vec<(str, str, bool)> = []
+
+    for di in 0..decls.len() {
+        let d = decls[di]
+        let hit = false
+        let allow_internal = false
+        let exact_symbol = false
+        for wi in 0..wanted.len() {
+            let w = wanted[wi]
+            if !qv2_wanted_arg_matches(d, w) { continue }
+            if fences[wi] is .Some(pkg) && d.name.pkg != pkg { continue }
+            matched_any[wi] = true
+            hit = true
+            if api_arg_names_internal(w.key) { allow_internal = true }
+            if (w.kind is .Any | .SymbolOnly) && qv2_declared_eq(d.name.ns, d.name.label, w.key) {
+                exact_symbol = true
+            }
+        }
+        if !hit { continue }
+        if d.is_test || blood.drive_core.is_test_file_path(d.path) { continue }
+        if !allow_internal && (api_is_internal_ns(d.name.ns) || api_is_internal_path(d.path)) { continue }
+        let .Some(id) = id_by_name.get_cloned(d.name) else { continue }
+        if candidate_ids.insert(id) {
+            candidates.push(di)
+        }
+        if exact_symbol {
+            if pin.member(id) is .Some(member) {
+                if (try blood.ingest.hydrate_slot_def(member.form, member.targets)).ok() is .Some(def) {
+                    if api_is_type_def(def) {
+                        type_symbol_prefixes.push((d.name.ns.clone(), "${d.name.label}.", allow_internal))
+                    }
+                }
+            }
+        }
+    }
+
+    // Refuse operands that matched nothing and are not existing files/directories.
+    for wi in 0..wanted.len() {
+        if matched_any[wi] { continue }
+        let key = wanted[wi].key
+        let is_existing_file = disk_files.contains(key)
+        let is_existing_dir = (key == "." || key.ends_with("/")) && api_dir_exists(cli_disk_for_rel(root, if key == "." { "" } else { key.clone() }))
+        if !is_existing_file && !is_existing_dir {
+            return .Err("no declarations match '${raw_roots[wi]}'")
+        }
+    }
+
+    // Include `pub` `ns.T.*` companions and methods for an explicit `Type` symbol root `ns.T`.
+    if !type_symbol_prefixes.is_empty() {
+        for di in 0..decls.len() {
+            let d = decls[di]
+            if d.is_test || blood.drive_core.is_test_file_path(d.path) { continue }
+            let is_internal = api_is_internal_ns(d.name.ns) || api_is_internal_path(d.path)
+            let is_comp = for pair in type_symbol_prefixes {
+                if d.name.ns == pair.0 && d.name.label.starts_with(pair.1) && (!is_internal || pair.2) { break true }
+            } else { false }
+            if !is_comp { continue }
+            let .Some(id) = id_by_name.get_cloned(d.name) else { continue }
+            if candidate_ids.insert(id) {
+                candidates.push(di)
+            }
+        }
+    }
+
+    // Sort candidates deterministically by (pkg, ns, label, id) and drop `priv` definitions.
+    candidates.sort_by { a, b =>
+        let da = decls[a]
+        let db = decls[b]
+        let c1 = std.text.cmp(da.name.pkg, db.name.pkg)
+        if !(c1 is .Equal) { return c1 }
+        let c2 = std.text.cmp(da.name.ns, db.name.ns)
+        if !(c2 is .Equal) { return c2 }
+        let c3 = std.text.cmp(da.name.label, db.name.label)
+        if !(c3 is .Equal) { return c3 }
+        std.Ord.cmp(id_by_name.get_cloned(da.name) ?? blood.query.as_id(da.lineage), id_by_name.get_cloned(db.name) ?? blood.query.as_id(db.lineage))
+    }
+
+    let roots: Vec<blood_core.DefId> = []
+    let consts: Vec<blood_core.DefId> = []
+    for di in candidates {
+        let .Some(id) = id_by_name.get_cloned(decls[di].name) else { continue }
+        let .Some(member) = pin.member(id) else { continue }
+        if member.visibility is .Private { continue }
+        roots.push(id)
+        if (try blood.ingest.hydrate_slot_def(member.form, member.targets)).ok() is .Some(def) {
+            if def.kind is .Const {
+                consts.push(id)
+            }
+        }
+    }
+    .Ok(ApiSelection { roots, consts })
+}
+
+priv fn api_render_check_failure(
+    mut cs: blood.query.QuerySession,
+    sites: ImportSites,
+    request: blood.query.QueryRequest,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered needs { std.sys.Fs } {
+    let contexts = query_issue_contexts(mut cs, sites)
+    if fmt is .Json {
+        return qv2_json_with_output(mut cs, 0u64, request, contexts, [])
+    }
+    qv2_render_verdict(cs.result.issues.view_of(), fmt, "api", contexts)
+}
+
+priv fn exec_api(
+    inv: CliInvocation,
+    root: str,
+    mut lib: QueryStd,
+    identity: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> blood.diag.Rendered needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let fmt = inv.format
+    let .Api { roots, targets } = inv.cmd else {
+        return cli_usage_refusal("expected `blood api` command", fmt)
+    }
+    if roots.is_empty() {
+        return cli_usage_refusal("`blood api` requires at least one ROOT", fmt)
+    }
+    let parsed_targets = match api_parse_targets(targets.view_of()) {
+        .Ok(value) => value
+        .Err(why) => return cli_usage_refusal(why, fmt)
+    }
+
+    let prep_span = blood.drive_core.start_span(mut prof, .Prepare)
+    let prep = match qv2_prepare(inv, root, mut lib, identity) {
+        .Ok(value) => value
+        .Err(rendered) => {
+            let _ = blood.drive_core.finish_span(mut prof, prep_span)
+            return rendered
+        }
+    }
+    let entries = try { prep.pin.entries()? } catch {
+        fault => {
+            let _ = blood.drive_core.finish_span(mut prof, prep_span)
+            return qv2_b2b_qfault(fault, fmt)
+        }
+    }
+    let id_by_name = Map.with_capacity<blood_core.DefName, blood_core.DefId>(entries.len())
+    for e in entries { id_by_name.insert(e.name.clone(), e.id) }
+    let disk = blood.drive_core.system_disk()
+    let sel = match api_select_roots(mut disk, root, roots.view_of(), mut prep.pin, prep.decls.view_of(), id_by_name, prep.request.parameters) {
+        .Ok(value) => value
+        .Err(why) => {
+            let _ = blood.drive_core.finish_span(mut prof, prep_span)
+            return cli_usage_refusal(why, fmt)
+        }
+    }
+    let _ = blood.drive_core.finish_span(mut prof, prep_span)
+
+    let products: Vec<blood_core.Product> = Vec.with_capacity(sel.roots.len() + sel.consts.len())
+    for id in sel.roots {
+        products.push(blood.query.member_product(id, .Access))
+    }
+    for id in sel.consts {
+        products.push(blood.query.member_product(id, .Bake))
+    }
+
+    let request = prep.request.clone()
+    request.index = .Selection
+    request.scope = .Roots(products)
+
+    let check_span = blood.drive_core.start_span(mut prof, .Check)
+    let cs = try { prep.pin.inspect(request)? } catch {
+        fault => {
+            let _ = blood.drive_core.finish_span(mut prof, check_span)
+            return qv2_b2b_qfault(fault, fmt)
+        }
+    }
+    defer cs.close()
+    let _ = blood.drive_core.finish_span(mut prof, check_span)
+
+    if !cs.is_clean() {
+        return api_render_check_failure(mut cs, prep.sites, request, fmt)
+    }
+
+    let snapshot = try {
+        api_extract(mut cs, prep.pin, request, prep.decls.view_of(), id_by_name, root, sel.roots.view_of(), parsed_targets.view_of())?
+    } catch {
+        HostRefusal { text } => return qv2_b2b_host_fault(text, fmt)
+        fault => return qv2_b2b_qfault(fault, fmt)
+    }
+
+    if (try snapshot.validate()) is .Err(err) {
+        return cli_usage_refusal("internal snapshot validation failed: ${std.text.show(err)}", fmt)
+    }
+
+    api_render_snapshot(snapshot, fmt)
+}
