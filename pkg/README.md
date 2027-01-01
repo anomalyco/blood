@@ -110,6 +110,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `ui`: native windows on macOS, Linux and Windows, plus iOS, Android and the web
 - `ui.app`: runs a desktop `ui` app
 - `ui.desktop`: file dialogs, links, file reveal and clipboard files/PNG on macOS and Windows; dock badges, notifications and Keychain credentials on macOS (stub on Linux)
+- `ui.hot` (early): pure hot-reload holds, signing metadata, state-ABI v4 and transition classifier
 - `ui.terminal`: a terminal pane for `ui`
 - `ui.android`: the Android host
 - `ui.web`: the browser host

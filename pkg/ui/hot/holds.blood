@@ -1,0 +1,346 @@
+/// Unified busy-hold registry (`Holds`, `BusyLease`, `IdleGate`) shared by hot-reload and updater
+/// swaps.
+namespace ui.hot
+
+/// User-idle preconditions checked before swapping an image or retiring an old state box.
+@derive(Copy, Eq, Show)
+pub struct IdleGate {
+    /// Minimum quiet duration since the last user input, or `.None` to require no idle delay.
+    pub min_user_idle: Option<std.time.Duration> = .Some(std.time.Duration { ns: 5_000_000_000 }),
+    /// Defer swaps while a pointer drag is active.
+    pub require_no_active_drag: bool = true,
+    /// Defer swaps while a modal dialog or sheet is open.
+    pub require_no_modal: bool = true,
+}
+
+/// Declarative, owner-keyed hold entry passed to `Holds.set_holds`.
+@derive(Eq, Show)
+pub struct Hold {
+    /// Caller-chosen identifier (unique per owner; used by `Holds.clear_hold`).
+    pub id: str,
+    /// Human-readable explanation shown while a swap waits.
+    pub reason: str,
+}
+
+/// Origin of an `ActiveHold`.
+@derive(Copy, Eq, Show)
+pub enum Hold.Kind {
+    /// Acquired via `Holds.hold` / `with_hold` and backed by a linear `BusyLease`.
+    Scoped,
+    /// Declared via `Holds.set_holds` for an event-loop-driven owner.
+    Keyed,
+}
+
+/// Snapshot of one active hold blocking a swap.
+@derive(Eq, Show)
+pub struct ActiveHold {
+    /// Hold identifier (`"lease:<u64>"` for `.Scoped` leases).
+    pub id: str,
+    /// Owner passed to `Holds.set_holds`, or `""` for `.Scoped` leases.
+    pub owner: str,
+    /// Human-readable reason.
+    pub reason: str,
+    /// Whether the hold is scoped or owner-keyed.
+    pub kind: Hold.Kind,
+    /// Monotonic instant when the hold became active.
+    pub since: std.time.Instant,
+}
+
+/// Linear token representing one scoped hold created by `Holds.hold` or `Holds.Registry.hold`.
+///
+/// Must be consumed by `Holds.release` (or `Holds.Registry.release`) on the issuing registry or
+/// `Holds.Memory` scope; passing a lease to a different registry traps. If the hold was already
+/// removed by `clear_hold`, releasing the lease on its issuing registry is an idempotent no-op.
+pub linear struct BusyLease {
+    priv issuer: u64,
+    priv id: std.NonZeroU64,
+}
+
+/// Process-wide or scoped busy-hold service (shareable across worker threads and `shareable`
+/// layers). Intentionally has no default layer so callers must explicitly provide a live host layer
+/// or `Holds.Memory`.
+pub shareable service Holds {
+    /// Acquires a scoped hold that appears in `holds()` as `"lease:<u64>"`.
+    fn hold(reason: str) -> BusyLease
+    /// Releases a scoped hold issued by this provider. Idempotent if `clear_hold` already removed
+    /// it; traps if `lease` came from a different `Holds.Registry` or `Holds.Memory` scope.
+    fn release(move lease: BusyLease)
+    /// Declaratively replaces all `.Keyed` holds belonging to `owner`.
+    fn set_holds(owner: str, holds: [Hold])
+    /// Returns a snapshot of all active holds in insertion order.
+    fn holds() -> Vec<ActiveHold>
+    /// Removes every active hold matching `id` (scoped or keyed). Returns `true` if any matched.
+    fn clear_hold(id: str) -> bool
+}
+
+/// Deterministic simulation clock control paired with `Holds.Memory` for tests and downstream
+/// in-memory harnesses.
+pub shareable service Holds.TestControl {
+    /// Sets the monotonic instant recorded by subsequent `hold` and `set_holds` calls.
+    fn set_now(now: std.time.Instant)
+}
+
+priv struct RegistryEntry {
+    /// Non-zero for `.Scoped` leases; `0` for `.Keyed` holds so `release` never removes a keyed
+    /// hold whose caller-supplied `id` happens to look like `"lease:<u64>"`.
+    lease_id: u64,
+    active: ActiveHold,
+}
+
+/// Mints a non-zero per-registry issuer token so leases cannot cross registries.
+priv fn next_registry_issuer() -> u64 {
+    loop () {
+        let id: u64 = std.sync.next_unique_id()
+        if id != 0u64 { break id }
+        continue()
+    }
+}
+
+/// Traps when a `move`-consumed `BusyLease` belongs to a different `Holds.Registry` than the
+/// caller's (prevents cancelling another registry's hold or silently leaking the owning hold).
+/// Always call outside any mutex.
+priv fn require_owner(ok: bool) requires ok {}
+
+/// Pure, single-owner hold table backing `Holds.Memory` and external `Holds` host layers.
+///
+/// Owns `BusyLease` construction and consumption so `BusyLease`'s issuer token and identifier stay
+/// private. Structurally non-`Clone` (via `std.sync.Atomic<u64>`, while staying affine and
+/// `Portable + Shareable`) so a registry's issuer token and lease IDs cannot be duplicated.
+pub struct Holds.Registry {
+    priv issuer: std.sync.Atomic<u64>,
+    priv next_id: u64,
+    priv wrapped: bool,
+    priv entries: Vec<RegistryEntry>,
+}
+
+priv fn registry_issuer(r: Holds.Registry) -> u64 {
+    std.sync.Atomic.load(r.issuer, std.sync.Ordering.Relaxed)
+}
+
+/// Creates an empty `Holds.Registry` with a unique non-zero issuer token.
+pub fn Holds.Registry.new() -> Holds.Registry {
+    Holds.Registry {
+        issuer: std.sync.Atomic.new<u64>(next_registry_issuer()),
+        next_id: 1u64,
+        wrapped: false,
+        entries: [],
+    }
+}
+
+priv fn has_lease_id(entries: Vec<RegistryEntry>, id: u64) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].lease_id == id { return true }
+    }
+    false
+}
+
+priv fn alloc_lease_id(mut r: Holds.Registry) -> std.NonZeroU64 {
+    loop (cand: u64 = r.next_id) {
+        let cur: u64 = if cand == 0u64 { 1u64 } else { cand }
+        let wraps: bool = cur == std.u64.MAX
+        let nxt: u64 = if wraps { 1u64 } else { cur + 1u64 }
+        if !r.wrapped || !has_lease_id(r.entries, cur) {
+            if std.NonZeroU64.new(cur) is .Some(nz) {
+                if wraps { r.wrapped = true }
+                r.next_id = nxt
+                break nz
+            }
+        }
+        if wraps { r.wrapped = true }
+        continue(nxt)
+    }
+}
+
+/// Records a new `.Scoped` hold at `now` and returns its linear `BusyLease`.
+pub fn Holds.Registry.hold(
+    mut r: Holds.Registry,
+    reason: str,
+    now: std.time.Instant,
+) -> BusyLease {
+    let nz: std.NonZeroU64 = alloc_lease_id(mut r)
+    let raw: u64 = nz
+    r.entries.push(RegistryEntry {
+        lease_id: raw,
+        active: ActiveHold {
+            id: "lease:${raw}",
+            owner: "",
+            reason: reason.clone(),
+            kind: .Scoped,
+            since: now,
+        },
+    })
+    BusyLease { issuer: registry_issuer(r), id: nz }
+}
+
+/// Removes `raw` when `issuer` matches `r.issuer`. Returns `false` without modifying `r` when
+/// `issuer` belongs to a different registry.
+priv fn release_if_owner(mut r: Holds.Registry, issuer: u64, raw: u64) -> bool {
+    if issuer != registry_issuer(r) { return false }
+    let hit: Option<u64> = .None
+    for i in 0u64..r.entries.len() {
+        if r.entries[i].lease_id == raw {
+            hit = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = hit else { return true }
+    let kept: Vec<RegistryEntry> = Vec.with_capacity<RegistryEntry>(r.entries.len() - 1u64)
+    for i in 0u64..r.entries.len() {
+        if i != pos {
+            kept.push(r.entries[i].clone())
+        }
+    }
+    r.entries = move kept
+    true
+}
+
+/// Consumes `lease` and removes its `.Scoped` entry if still present.
+///
+/// Traps if `lease` was issued by a different `Holds.Registry`.
+pub fn Holds.Registry.release(mut r: Holds.Registry, move lease: BusyLease) {
+    let BusyLease { issuer, id } = move lease
+    let raw: u64 = id
+    let ok: bool = release_if_owner(mut r, issuer, raw)
+    require_owner(ok)
+}
+
+/// Declaratively replaces all `.Keyed` holds owned by `owner`.
+///
+/// `.Scoped` leases and other owners' holds are untouched. An `id` already active for `owner`
+/// keeps its original insertion position and `since` instant; newly added `id`s are appended in
+/// first-seen order at `now`; duplicate `id`s within `holds` collapse to the last entry's `reason`.
+pub fn Holds.Registry.set_holds(
+    mut r: Holds.Registry,
+    owner: str,
+    holds: [Hold],
+    now: std.time.Instant,
+) {
+    let last_idx: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let first_order: Vec<u64> = Vec.with_capacity<u64>(holds.len)
+    for i in 0u64..holds.len {
+        if last_idx.replace(holds[i].id.clone(), i) is .None {
+            first_order.push(i)
+        }
+    }
+    let kept: Vec<RegistryEntry> = Vec.with_capacity<RegistryEntry>(r.entries.len() + first_order.len())
+    for i in 0u64..r.entries.len() {
+        if r.entries[i].lease_id != 0u64 || r.entries[i].active.owner != owner {
+            kept.push(r.entries[i].clone())
+        } else if last_idx.remove(r.entries[i].active.id) is .Some(hi) {
+            kept.push(RegistryEntry {
+                lease_id: 0u64,
+                active: ActiveHold {
+                    id: holds[hi].id.clone(),
+                    owner: owner.clone(),
+                    reason: holds[hi].reason.clone(),
+                    kind: .Keyed,
+                    since: r.entries[i].active.since,
+                },
+            })
+        }
+    }
+    for k in 0u64..first_order.len() {
+        let fi: u64 = first_order[k]
+        if last_idx.remove(holds[fi].id) is .Some(hi) {
+            kept.push(RegistryEntry {
+                lease_id: 0u64,
+                active: ActiveHold {
+                    id: holds[hi].id.clone(),
+                    owner: owner.clone(),
+                    reason: holds[hi].reason.clone(),
+                    kind: .Keyed,
+                    since: now,
+                },
+            })
+        }
+    }
+    r.entries = move kept
+}
+
+/// Returns a snapshot of all active holds in insertion order.
+pub fn Holds.Registry.holds(r: Holds.Registry) -> Vec<ActiveHold> {
+    let out: Vec<ActiveHold> = Vec.with_capacity<ActiveHold>(r.entries.len())
+    for i in 0u64..r.entries.len() {
+        out.push(r.entries[i].active.clone())
+    }
+    out
+}
+
+/// Removes every active hold whose `id` equals `id` (scoped or keyed).
+/// Returns `true` if at least one hold was removed.
+pub fn Holds.Registry.clear_hold(mut r: Holds.Registry, id: str) -> bool {
+    let first_hit: Option<u64> = .None
+    for i in 0u64..r.entries.len() {
+        if r.entries[i].active.id == id {
+            first_hit = .Some(i)
+            break
+        }
+    }
+    let .Some(start) = first_hit else { return false }
+    let kept: Vec<RegistryEntry> = Vec.with_capacity<RegistryEntry>(r.entries.len() - 1u64)
+    for i in 0u64..start {
+        kept.push(r.entries[i].clone())
+    }
+    for i in (start + 1u64)..r.entries.len() {
+        if r.entries[i].active.id != id {
+            kept.push(r.entries[i].clone())
+        }
+    }
+    r.entries = move kept
+    true
+}
+
+priv struct MemoryHoldsState {
+    now: std.time.Instant,
+    reg: Holds.Registry,
+}
+
+priv fn empty_holds_state() -> MemoryHoldsState {
+    MemoryHoldsState { now: std.time.Instant { ns: 0u64 }, reg: Holds.Registry.new() }
+}
+
+/// Deterministic, isolated in-memory `Holds` layer for tests and simulations.
+pub layer Holds.Memory: Holds, Holds.TestControl {
+    let state: Shared<Mutex<MemoryHoldsState>> = Shared.new_mutex(empty_holds_state())
+
+    fn set_now(now: std.time.Instant) {
+        state.with_mutex { mut st => st.now = now }
+    }
+
+    fn hold(reason: str) -> BusyLease {
+        state.with_mutex { mut st =>
+            let now: std.time.Instant = st.now
+            st.reg.hold(reason, now)
+        }
+    }
+
+    fn release(move lease: BusyLease) {
+        let BusyLease { issuer, id } = move lease
+        let raw: u64 = id
+        let ok: bool = state.with_mutex { mut st => release_if_owner(mut st.reg, issuer, raw) }
+        require_owner(ok)
+    }
+
+    fn set_holds(owner: str, holds: [Hold]) {
+        state.with_mutex { mut st =>
+            let now: std.time.Instant = st.now
+            st.reg.set_holds(owner, holds, now)
+        }
+    }
+
+    fn holds() -> Vec<ActiveHold> {
+        state.with_mutex { mut st => st.reg.holds() }
+    }
+
+    fn clear_hold(id: str) -> bool {
+        state.with_mutex { mut st => st.reg.clear_hold(id) }
+    }
+}
+
+/// Runs `body` while holding a scoped `BusyLease`, releasing it on normal return or failure.
+@inline
+pub fn with_hold<R>(reason: str, body: || -> R fails E) -> R needs { Holds } fails E {
+    let lease: BusyLease = Holds.hold(reason)
+    defer Holds.release(move lease)
+    body()?
+}
