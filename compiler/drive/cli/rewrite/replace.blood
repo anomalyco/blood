@@ -871,6 +871,18 @@ priv fn record_replace_summary(migration_path: str, move summary: ReplaceSummary
     rp.replace_hold.stub_check_failed = rp.replace_hold.stub_check_failed || stub_check_failed
 }
 
+/// Whether `.Replace` left any per-site or per-definition match unfinished that a later segment's
+/// `.Rename` or `.Replace` could overwrite, hiding the missed migration on retry.
+priv fn replace_has_incomplete_sites(hold: ReplaceHold) -> bool {
+    let ReplaceHold {
+        unbound: _, stub_conflicts: _, deferred, skipped, unmapped, comment_skipped,
+        unchecked_defs, reshape_failed, unbuilt_defs, skipped_sites,
+        stage_rejected: _, stub_check_failed: _,
+    } = hold
+    deferred > 0 || skipped > 0 || unmapped > 0 || comment_skipped > 0
+        || unchecked_defs > 0 || reshape_failed > 0 || unbuilt_defs > 0 || skipped_sites > 0
+}
+
 /// Reason to hold `toolchain:` after `.Replace` under `blood rewrite --to`, if any rule,
 /// definition, or candidate match remained incomplete.
 priv fn replace_pin_hold_reason(rp: RewritePlan) -> Option<str> {
@@ -929,7 +941,7 @@ priv fn flush_replace_blocked(
                 .Ready { snap } => snap.text
                 _ => ""
             }
-            push_file_notes_json(mut rp.notes, rel, base_text, pf.notes.view_of(), fmt)
+            push_planned_file_notes(mut rp.notes, rel, base_text, pf, fmt)
         }
     }
     blocked.sort(); blocked.dedup()
@@ -1766,9 +1778,36 @@ priv fn plan_replace_with_read(
 priv enum DigestMode { Seed, Verify }
 
 /// Which already-planned rewrite edits `apply_planned_file_edits` and `build_planned_overrides`
-/// splice into memory.
+/// splice into memory (always starting with `PlannedFile.prior_passes` from earlier segments).
 @derive(Copy, Eq)
-priv enum PlannedStage { PostRename, PostBytesToVec, PostReplace, PostPropagateNeeds, All }
+priv enum PlannedStage {
+    PreRename
+    PostRename
+    PostBytesToVec
+    PostReplace
+    PostPropagateNeeds
+    All
+}
+
+priv fn verify_local_digests(
+    expected: std.BTreeMap<str, blood_core.ContentDigest>,
+    observed: std.BTreeMap<str, blood_core.ContentDigest>,
+    fmt: blood.diag.RenderFormat,
+) -> Result<(), blood.diag.Rendered> {
+    if observed.len() != expected.len() {
+        return .Err(rewrite_error(
+            "stale_file", "workspace files changed during rewrite; re-run `blood rewrite`", fmt, 1,
+        ))
+    }
+    for (rel, dig) in observed.entries_cloned() {
+        if expected.get_cloned(rel) != .Some(dig) {
+            return .Err(rewrite_error(
+                "stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1,
+            ))
+        }
+    }
+    .Ok(())
+}
 
 /// Reconcile pre-override captured local file digests against `rp.digests` (`.Verify`), or populate
 /// `rp.digests` (`.Seed`). Returns each local file's batch name.
@@ -1787,15 +1826,8 @@ priv fn reconcile_rewrite_digests(
         local_observed.insert(mf.path.clone(), dig)
     }
     match mode {
-        .Verify => {
-            if local_observed.len() != rp.digests.len() {
-                return .Err(rewrite_error("stale_file", "workspace files changed during rewrite; re-run `blood rewrite`", fmt, 1))
-            }
-            for (rel, dig) in local_observed.entries_cloned() {
-                if rp.digests.get_cloned(rel) != .Some(dig) {
-                    return .Err(rewrite_error("stale_file", "`$rel` changed during rewrite; re-run `blood rewrite`", fmt, 1))
-                }
-            }
+        .Verify => if verify_local_digests(rp.digests, local_observed, fmt) is .Err(err) {
+            return .Err(err)
         }
         .Seed => { rp.digests = move local_observed }
     }
@@ -1803,14 +1835,15 @@ priv fn reconcile_rewrite_digests(
 }
 
 /// Canonical application order for `PlannedFile` edit layers; shared by presence checks, splicing,
-/// and reverse-order offset unshifting.
-priv const PLANNED_STAGES: [PlannedStage; 5] = [
-    .PostRename, .PostBytesToVec, .PostReplace, .PostPropagateNeeds, .All,
+/// reverse-order offset unshifting, and segment folding.
+priv const PLANNED_STAGES: [PlannedStage; 6] = [
+    .PreRename, .PostRename, .PostBytesToVec, .PostReplace, .PostPropagateNeeds, .All,
 ]
 
 priv fn planned_file_has_edits_at(pf: PlannedFile, stage: PlannedStage) -> bool {
     for phase in PLANNED_STAGES {
         let non_empty = match phase {
+            .PreRename => pf.prior_passes.any(|pe| pe.len() > 0)
             .PostRename => pf.edits.len() > 0
             .PostBytesToVec => pf.bytes_to_vec_edits.len() > 0
             .PostReplace => pf.replace_passes.any(|pe| pe.len() > 0)
@@ -1835,6 +1868,7 @@ priv fn collect_planned_layers(
     let out: Vec<Vec<blood.rewrite.SpanEdit>> = []
     for phase in PLANNED_STAGES {
         match phase {
+            .PreRename => for pe in pf.prior_passes { push_non_empty_layer(mut out, pe.view_of()) }
             .PostRename => push_non_empty_layer(mut out, pf.edits.view_of())
             .PostBytesToVec => push_non_empty_layer(mut out, pf.bytes_to_vec_edits.view_of())
             .PostReplace =>
@@ -1891,8 +1925,58 @@ priv fn unshift_offsets_rev(layers_rev: [Vec<blood.rewrite.SpanEdit>], mut offse
     }
 }
 
-/// Splice already-planned edits up to `stage` into in-memory `Qv2Override`s while verifying each
-/// file's pinned digest.
+priv fn fold_active_planned_layers(mut pf: PlannedFile) {
+    for phase in PLANNED_STAGES {
+        let taken: Vec<blood.rewrite.SpanEdit> = match phase {
+            .PreRename => continue
+            .PostRename => std.mem.take(mut pf.edits)
+            .PostBytesToVec => std.mem.take(mut pf.bytes_to_vec_edits)
+            .PostReplace => {
+                let rep_passes = std.mem.take(mut pf.replace_passes)
+                for pe in move rep_passes {
+                    if pe.len() > 0 { pf.prior_passes.push(move pe) }
+                }
+                continue
+            }
+            .PostPropagateNeeds => std.mem.take(mut pf.propagate_needs_edits)
+            .All => std.mem.take(mut pf.leading_dot_edits)
+        }
+        if taken.len() > 0 { pf.prior_passes.push(move taken) }
+    }
+}
+
+/// Flush the active segment's `PlannedFile.notes` (unshifted to on-disk `line:col`) into `rp.notes`
+/// and fold its active edit layers into `prior_passes` in phase order before the next segment.
+priv fn finish_rewrite_segment(
+    mut disk: blood.drive_core.Disk, root: str, max_bytes: u64,
+    fmt: blood.diag.RenderFormat, mut rp: RewritePlan,
+) -> Result<(), blood.diag.Rendered> needs { std.os.Libc } {
+    if rp.files.is_empty() { return .Ok(()) }
+    provide { std.sys.SystemFs } {
+        let paths = rp.files.keys_cloned()
+        for rel in move paths {
+            let .Some(pf) = rp.files.remove(rel) else { continue }
+            if pf.notes.len() > 0 {
+                let disk_text = match read_replace_text(
+                    mut disk, root, rel, max_bytes, rp.digests.get_cloned(rel), fmt,
+                ) {
+                    .Ok(t) => t
+                    .Err(err) => return .Err(err)
+                }
+                push_planned_file_notes(mut rp.notes, rel, disk_text, pf, fmt)
+                pf.notes = []
+            }
+            fold_active_planned_layers(mut pf)
+            if !planned_file_is_empty(pf) {
+                rp.files.insert(move rel, move pf)
+            }
+        }
+        .Ok(())
+    }
+}
+
+/// Splice already-planned edits up to `stage` (including earlier segments' `prior_passes`) into
+/// in-memory `Qv2Override`s while verifying each file's pinned on-disk digest.
 priv fn build_planned_overrides(
     mut disk: blood.drive_core.Disk, root: str, max_bytes: u64, fmt: blood.diag.RenderFormat,
     rp: RewritePlan, stage: PlannedStage,
