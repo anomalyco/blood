@@ -1487,7 +1487,8 @@ priv fn host_multi_threaded() -> bool {
 /// cache without `BLOOD_RT_NOCACHE=1`. Asked by symbol because the pinned seed compiles this file
 /// too, and before `ROOT_SAN_ONCE` is claimed, so no thread parks on the latch while `dlsym` waits for
 /// the loader's lock. A plain build misses, so the miss is cleared from `dlerror` before host code
-/// can mistake it for its own. Linux and Darwin only.
+/// can mistake it for its own. Skipped once the latch is published so a later thread never clears
+/// a pending host `dlerror`. Linux and Darwin only.
 @cold
 @overflow(trap)
 priv fn asan_nocache_flag() -> u64 {
@@ -1512,24 +1513,55 @@ priv fn rt_sanitize_tls_flags(cur: u64, san: u64, prof_bit: u64) -> u64 {
 }
 
 /// Publishes the Apple-app `ROOT_SAN_ONCE` word once via CAS and returns its `SAN_LATCH_MASK` bits
-/// for `TLS_FLAGS` plus whether this call won the `0 -> want` CAS. Callers resolve `asan` first so
-/// `dlsym` runs before touching `latch`.
+/// for `TLS_FLAGS` plus whether this call won the `0 -> want` CAS. Callers Acquire-load `latch`
+/// first; an unpublished latch probes ASan before this CAS so `dlsym` never holds the latch.
 @cold
 @overflow(trap)
 priv fn rt_sanitize_publish_apple_app(latch: u64, asan: u64) -> (u64, bool) {
     let asan_bits = asan & (CACHE_NOCACHE_ON | SAN_LATCH_ASAN.to_u64())
     let want = CACHE_SAN_INIT.to_u32() | SAN_LATCH_MT | asan_bits.to_u32()
-    let cur = std.rt.atomic_load_at<u32>(latch, .Acquire)
-    if cur == 0 {
-        let (prev, won) = std.rt.atomic_cas_at<u32>(latch, 0, want, .AcqRel, .Acquire)
-        if won {
-            (want.to_u64() & SAN_LATCH_MASK, true)
-        } else {
-            (prev.to_u64() & SAN_LATCH_MASK, false)
-        }
+    let (prev, won) = std.rt.atomic_cas_at<u32>(latch, 0, want, .AcqRel, .Acquire)
+    let bits: u32 = if won { want } else { prev }
+    (bits.to_u64() & SAN_LATCH_MASK, won)
+}
+
+/// Apple-app startup latch: Acquire-loads `latch` first so a published word skips the ASan probe
+/// (`dlsym` would clear a pending host `dlerror`), `ROOT_POOL_LIMIT`, and lockdep. Otherwise
+/// probes ASan before the CAS, stores `BLOOD_THREADS` on an idle single-threaded host (alloc-free,
+/// lock-free, `dlsym`-free) and `0` on an idle multi-threaded host (skipping `KERN_PROCARGS2`),
+/// leaves `ROOT_POOL_LIMIT` untouched on a worker or active pool, publishes `ROOT_SAN_ONCE`, sets
+/// `TLS_FLAGS`, and runs the one-shot single-threaded lockdep env capture.
+@cold
+@overflow(trap)
+priv fn rt_sanitize_init_apple_app(latch: u64, cur: u64) -> u64 {
+    let seen: u32 = std.rt.atomic_load_at<u32>(latch, std.sync.Ordering.Acquire)
+    let lock_env: u64 = 0u64
+    let lock_want: bool = false
+    let san: u64 = if seen != 0u32 {
+        seen.to_u64() & SAN_LATCH_MASK
     } else {
-        (cur.to_u64() & SAN_LATCH_MASK, false)
+        let asan: u64 = asan_nocache_flag()
+        let idle: bool = (cur & MANAGED_WORKER_BITS) == 0u64 && pool_state() == POOL_IDLE
+        let single: bool = idle && !host_multi_threaded()
+        let env: u64 = if single {
+            rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure())
+        } else { 0u64 }
+        if idle {
+            let limit: u64 = if single { pool_env_limit(env) } else { 0u64 }
+            std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), limit, std.sync.Ordering.Release)
+        }
+        let (published, won) = rt_sanitize_publish_apple_app(latch, asan)
+        if won && single {
+            lock_env = env
+            lock_want = true
+        }
+        published
     }
+    let flags: u64 = rt_sanitize_tls_flags(cur, san, 0)
+    let attach: bool = (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) == 0u64
+    if attach { tls_set_flags_attach(flags) } else { tls_set(TLS_FLAGS, flags) }
+    if lock_want { let _ = lockdep_capture_env(lock_env) }
+    tls_get(TLS_FLAGS)
 }
 
 @cold
@@ -1538,29 +1570,7 @@ priv fn rt_sanitize_init() -> u64 {
     if std.os.target_os() == 3u8 { return CACHE_SAN_INIT }
     let cur: u64 = tls_get(TLS_FLAGS);
     let latch: u64 = root_at(ROOT_SAN_ONCE);
-    if is_apple_app() {
-        // Apple app archives skip env knobs, profiler, and lockdep while keeping ASan detection.
-        // Probe ASan before touching ROOT_SAN_ONCE, and latch SAN_LATCH_MT so foreign-slab frees
-        // stay slow-pathed across host threads.
-        let asan = asan_nocache_flag()
-        let (san, won) = rt_sanitize_publish_apple_app(latch, asan)
-        let flags = rt_sanitize_tls_flags(cur, san, 0)
-        if (san & (CACHE_NOCACHE_ON | CACHE_GUARD_ON)) == 0 {
-            tls_set_flags_attach(flags)
-        } else {
-            tls_set(TLS_FLAGS, flags)
-        }
-        // Still call lockdep_capture_env once on a single-threaded host so BLOOD_RT_LOCKDEP's
-        // stderr notice fires; CACHE_GUARD_ON, profiler, and other knobs stay skipped.
-        if won
-            && (cur & MANAGED_WORKER_BITS) == 0u64
-            && pool_state() == POOL_IDLE
-            && !host_multi_threaded() {
-            let env = rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure())
-            let _ = lockdep_capture_env(env)
-        }
-        return tls_get(TLS_FLAGS)
-    }
+    if is_apple_app() { return rt_sanitize_init_apple_app(latch, cur) }
     let reg_prof_exit: bool = false;
     let init_prof_retain = false
     let prof_sample_word: u64 = 0

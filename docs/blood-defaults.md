@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Blood's cryptography (`std.crypto` and BLAKE3 in `std.hash`) and TLS are early pre-alpha and unaudited. Do not use them in production.** Their APIs will change.
 
-What Blood picks by default, what each choice costs, and how to change it.
+What Blood picks, its cost, and how to change it.
 
 | Area | Default | What it costs | Change it |
 |---|---|---|---|
@@ -26,7 +26,7 @@ every lookup scan the map.
 uses SipHash-1-3 with a random key (`needs { std.sys.Random }`). In `caps: []` code, prefer
 `std.BTreeMap`/`std.BTreeSet` over a fixed-key `with_key(key)` (tests and compile-time code only).
 
-`pkg/http` never puts request headers in a map. It scans them in order and limits the count: 32
+`pkg/http` never maps request headers. It scans them and limits the count: 32
 for HTTP/1.1, unless you raise `Config.max_headers`.
 
 ## Memory
@@ -40,9 +40,9 @@ Each thread reuses small freed blocks:
 - **32- and 64-byte blocks** come from 16 KiB slabs. After a burst, an ordinary thread keeps up to a
   quarter of its peak, within 4 to 64 MiB. A pool worker keeps 512 KiB between batches and 128 KiB when
   idle.
-- **Larger blocks** go straight to the system allocator; a thread returns all when it exits.
+- **Larger blocks** go to the system allocator; a thread returns all when it exits.
 
-Three switches find memory bugs (keep the `BLOOD_RT_` prefix):
+Three switches find memory bugs (`BLOOD_RT_` prefix):
 
 | Set | Effect |
 |---|---|
@@ -50,7 +50,8 @@ Three switches find memory bugs (keep the `BLOOD_RT_` prefix):
 | `BLOOD_RT_NOCACHE=1` | System allocator (`leaks`/Instruments; `--asan` implies it on Linux/macOS); 64-bit Linux KDF scratch >=128 KiB may still use `mmap` |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
-Apple apps (incl. simulators, Mac Catalyst) skip these switches; ASan detection stays on.
+Apple apps (incl. simulators, Mac Catalyst) skip these switches; ASan detection stays on,
+and `BLOOD_THREADS` is read only on single-threaded startup.
 
 ## CPU
 
@@ -99,7 +100,7 @@ values below 14.4 or unreadable ones keep the default. Builds for iOS and other 
   Native `max_steps` skips `std` runtime, sync and task internals (not callbacks); the VM counts
   them.
 
-Budgets can block inlining; wrap a small private `fn` instead.
+Budgets can block inlining; use a small private `fn`.
 
 ## What a package may do
 
