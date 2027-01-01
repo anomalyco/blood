@@ -10,6 +10,7 @@
 #include <malloc/malloc.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,6 +22,7 @@ enum { Select = 256 };
 enum { ResizeKeepTouch = 1u << 24 };
 // Bit 3 (8) is reserved for host key-handled replies.
 enum { WantsFrame = 1, WantsKeyboard = 2, Snapshot = 4, Dragging = 16 };
+enum { kLifeSuspend = 1u, kLifeResume = 2u, kLifeLastSuspend = 4u };
 
 // Matches UIScrollViewDecelerationRateNormal (0.998 per ms).
 static const double kScrollDecelPerMs = 0.998;
@@ -711,6 +713,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
 }
 
 @implementation BloodSurface {
+    _Atomic uint32_t _pendingLifecycle;
     BloodInsetsSnapshot _lastInsets;
 }
 + (Class)layerClass { return CAMetalLayer.class; }
@@ -999,8 +1002,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     return YES;
 }
 
-- (void)suspend:(NSNotification *)notification {
-    (void)notification;
+- (void)applySuspend {
     if (_dragging) {
         _pendingScrollEndMods = scrollMods(UI_WHEEL_PHASE_CANCELLED, UI_WHEEL_PHASE_NONE);
     } else if (_flingActive && _flingStarted) {
@@ -1019,8 +1021,7 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     _link.paused = YES;
 }
 
-- (void)resume:(NSNotification *)notification {
-    (void)notification;
+- (void)applyResume {
     _size = CGSizeZero;
     _suspended = NO;
     [self updateLinkFrameRate];
@@ -1029,6 +1030,37 @@ static void encodeInsetsLE(BloodInsetsSnapshot ins, uint8_t out[BLOOD_IOS_VIEWPO
     [self updateLinkPaused];
     [self setNeedsLayout];
 }
+
+- (void)drainLifecycle {
+    for (;;) {
+        uint32_t p = atomic_exchange_explicit(&_pendingLifecycle, 0u, memory_order_acq_rel);
+        if (!p) return;
+        if (p & kLifeLastSuspend) {
+            if (p & kLifeResume) [self applyResume];
+            [self applySuspend];
+        } else {
+            if (p & kLifeSuspend) [self applySuspend];
+            [self applyResume];
+        }
+    }
+}
+
+- (void)enqueueLifecycle:(BOOL)suspend {
+    uint32_t cur = atomic_load_explicit(&_pendingLifecycle, memory_order_relaxed);
+    uint32_t bit = suspend ? (kLifeSuspend | kLifeLastSuspend) : kLifeResume;
+    while (!atomic_compare_exchange_weak_explicit(
+               &_pendingLifecycle, &cur, (cur & (kLifeSuspend | kLifeResume)) | bit,
+               memory_order_acq_rel, memory_order_relaxed)) {}
+    if (NSThread.isMainThread) {
+        [self drainLifecycle];
+    } else if (!cur) {
+        __weak BloodSurface *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf drainLifecycle]; });
+    }
+}
+
+- (void)suspend:(NSNotification *)n { (void)n; [self enqueueLifecycle:YES]; }
+- (void)resume:(NSNotification *)n { (void)n; [self enqueueLifecycle:NO]; }
 
 - (void)applyResize:(CGSize)size scale:(CGFloat)scale {
     _pendingResize = NO;
