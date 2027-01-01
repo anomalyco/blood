@@ -76,7 +76,7 @@ blood load --stage-only .
 | `--opt` | Optimization level |
 | `--lto`, `--pgo` | Tune release; merge `.profraw` with matching host `llvm-profdata` (not shipped) |
 | `--asan`, `--tsan`, `--ubsan` | One at a time; `--ubsan` covers only C/ObjC (Blood checks its own math and bounds) |
-| `--symbols[=lines\|full]` | Keep symbols; ELF/Mach-O add DWARF (`full`, default: lines, args, locals, struct fields; `lines`: lines and inlines only), ELF build ID, macOS `OUT.dSYM` for Apple binaries/dylibs if `dsymutil` works |
+| `--symbols[=lines\|full]` | Keep symbols; ELF/Mach-O/wasm32 add DWARF (`full`, default: lines, args, locals, struct fields; `lines`: lines and inlines only), ELF build ID, macOS `OUT.dSYM` for Apple binaries/dylibs if `dsymutil` works |
 | `--trap` | `blame` (default; exe exit 101), `brief` (release, no blame/symbols), `abort` (release exe/native cdylib/staticlib, trap, allows `--symbols`) |
 | `--frame-pointer` | Release-only, no `wasm32`/`--emit ir`: `non-leaf` (default), `all`, or `none` (no Apple ARM64; skips POSIX FP-chain walks). `--asan`/`--tsan` require `all` |
 | `--tune-cpu CPU` | Release-only, no `native`/`wasm32`/`--emit ir`: schedule for `CPU` (`-mtune=CPU` and IR `tune-cpu`) |
