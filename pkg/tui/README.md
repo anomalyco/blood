@@ -92,7 +92,7 @@ test "the button adds one" {
 - `view.blood`, `leaves.blood` - declarative `View<Msg>` builder with `defer`-scoped trailing-brace containers (transparent unkeyed `box`, `row`, `col`, explicit `box_keyed`, `row_keyed`, `col_keyed`, `scroll`, `overlay`, and `keyed` with `K: std.Hash` keys, plus `rich` and `with_theme`), flat labeled options with full domain field names (`width`, `height`, `foreground`, `background`, `padding`, `border_color`), linear `Group`/`IdScope`, `RichGroup`, and `()`-returning leaves (including `canvas` and `input_box`; read `v.last_id()` when needed)
 - `canvas.blood` - `Canvas`, `PaintLayer`, and `PaintPass` (`rect`, `inner_rect`) for custom canvas and base-layer painting
 - `runtime.blood` — headless and hosted `Runtime<Msg>`, getters/setters, and retained-frame query helpers
-- `commands.blood` — `KeyChord` matching and command-palette fuzzy filtering
+- `commands.blood` — `ui.tokens.KeyChord` matching and command-palette fuzzy filtering
 - `input.blood` — `ui.doc`-backed `TextInputState`, `TextInputOptions`, `text_input`, and `text_input_themed`
 - `vlist.blood` — Fenwick-tree virtualized variable-height list (`VList`, `Seek`, `VisibleRange`)
 - `harness.blood` — headless test driver (`TestApp<Msg>`) and layout/frame/focus audits

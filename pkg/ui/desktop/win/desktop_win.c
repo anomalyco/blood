@@ -1,4 +1,4 @@
-// Native Windows desktop integration for `pkg/ui_desktop` (pure C23 Win32/COM):
+// Native Windows desktop integration for `pkg/ui/desktop` (pure C23 Win32/COM):
 // - Modal IFileOpenDialog / IFileSaveDialog (with COBJMACROS)
 // - Scheme-validated external URL opening via ShellExecuteW
 // - Clipboard CF_HDROP (DROPFILES) and PNG read/write

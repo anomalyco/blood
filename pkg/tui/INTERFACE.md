@@ -29,10 +29,10 @@ Run `blood map pkg/tui` for the full symbol map and `blood show <symbol>` for a 
 - `color.blood` - `to_term_style` over `ui.tokens.PackedColor` (hierarchical node identity is `ui.tokens.Id`, with `Option<ui.tokens.Id>` for absence).
 - `style.blood`, `theme.blood` — typed sizing (`Sizing`, `Align`, `Justify`, `Anchor`, `Axis`, `Border`, `Insets`), `Style`/`Box`/`Scroll`/`Overlay`, leaf `*Options`, `InkPen`, and pre-resolved non-`Copy` `Theme`.
 - `view.blood` - `View<Msg>` builder; linear `Group`/`RichGroup`/`IdScope`; transparent unkeyed `box`/`row`/`col` and explicit `box_keyed`/`row_keyed`/`col_keyed`, `scroll`, `overlay`, `rich`, `push_key`/`pop_scope`, `keyed` (all keyed builders accept `K: std.Hash`), `with_theme`, plus matching `open_*`/`open_*_keyed` and `end`/`end_rich` closers.
-- `leaves.blood` — `()`-returning leaves with trailing defaulted options: `text`, `text_with_suffix`, `text_untrusted`, `span`, `span_untrusted`, `link_span`, `spacer`, `divider`, `button`, `badge`, `progress`, `canvas`, `input_box`, `input_span`; handlers `on_click`, `on_hover`, `on_backdrop_click`.
+- `leaves.blood` - `()`-returning leaves with trailing defaulted options: `text`, `text_with_suffix`, `text_untrusted`, `span`, `span_untrusted`, `link_span`, `link_span_untrusted`, `spacer`, `divider`, `button`, `badge`, `progress`, `canvas`, `input_box`, `input_span`; handlers `on_click`, `on_hover`, `on_backdrop_click`.
 - `canvas.blood` - custom canvas painting types (`Canvas`, `PaintLayer`, `PaintPass` with
   `rect` and `inner_rect`).
-- `commands.blood` — `KeyChord`, `CommandSpec`, chord matching and fuzzy command filtering.
+- `commands.blood` — `CommandSpec`, `ui.tokens.KeyChord` matching (`chord`, `matches_chord`), and fuzzy command filtering.
 - `vlist.blood` — `VList` (exact `i64`-row Fenwick tree), `Seek`, `VisibleRange`.
 - `runtime.blood`, `engine/{host,settle}.blood` (both declare `namespace tui`) — `Action`, `Hit`, `RunConfig`, `Runtime<Msg>` (incl. `hit_at`, `click_in`), `open_host`, and `run` (host I/O, flush state machine, rx decode, resize/ground probes, focus/hover settlement, render loop, canvas layering, event routing, and retained-frame queries).
 - `input.blood` — `KeyEvent`, `InputAction`, `EditKind`, `InputEdit`, `TextInputState` over `ui.doc.Document`, `TextInputOptions`, `text_input`, `text_input_themed`.
