@@ -1461,7 +1461,7 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
       assert.equal(sA.length, pA)
       assert.equal(sB.slice(pB).some(s => s.kind === EV.down), true)
       emitEvent(rB, 'pointerup', { pointerId: 3, clientX: 5, clientY: 5, target: rB })
-      // Descendant of reparented rB resolves to rB (not outer rA) for pointer and keydown.
+      // Descendant of reparented rB resolves to rB (not outer rA) for keydown.
       const innerB = env.makeEl('div')
       rB.appendChild(innerB)
       const dA = sA.length, dB = sB.length
@@ -1522,36 +1522,82 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
       emitEvent(roots[0], 'pointerdown', { pointerId: 9, button: 0, isPrimary: true, clientX: 4, clientY: 4, target: leaf0, preventDefault() {} })
       emitEvent(roots[0], 'pointerup', { pointerId: 9, clientX: 4, clientY: 4, target: leaf0 })
       assert.equal(containsCalls, 0)
-      // Non-Node objects are ignored, and <form> controls shadowing parentNode/contains cannot
-      // cycle or bypass Node.prototype traversal when global Node is defined.
+      // Non-Node objects are ignored, and <form> controls shadowing parentNode/contains/nodeType/
+      // ownerDocument cannot cycle or bypass Node.prototype accessors when global Node is defined.
+      // Use a shared WeakMap to model WebIDL's cross-realm [[Node]] internal-slot brand check.
       const prevNode = Object.getOwnPropertyDescriptor(globalThis, 'Node')
       try {
-        function FakeNode(parent = null) { this._parent = parent }
-        Object.defineProperty(FakeNode.prototype, 'parentNode', {
-          get() { return this._parent },
-        })
-        FakeNode.prototype.contains = function contains(other) {
-          for (let c = other; c; c = c instanceof FakeNode ? c._parent : null) {
-            if (c === this) return true
-          }
-          return false
+        const nodeSlots = new WeakMap()
+        const brand = (node, parent = null, nodeType = 1, ownerDocument = env.doc) => {
+          nodeSlots.set(node, { parent, nodeType, ownerDocument })
+          return node
         }
+        const slotOf = node => {
+          if (!node || typeof node !== 'object' || !nodeSlots.has(node)) {
+            throw new TypeError('Illegal invocation')
+          }
+          return nodeSlots.get(node)
+        }
+        function FakeNode(parent = null, nodeType = 1, ownerDocument = env.doc) {
+          brand(this, parent, nodeType, ownerDocument)
+        }
+        // Distinct constructor/prototype representing a same-origin iframe realm's Node.
+        function IframeNode(parent = null, nodeType = 1, ownerDocument = env.doc) {
+          brand(this, parent, nodeType, ownerDocument)
+        }
+        const defineNodeProto = proto => {
+          Object.defineProperty(proto, 'parentNode', { get() { return slotOf(this).parent } })
+          Object.defineProperty(proto, 'nodeType', { get() { return slotOf(this).nodeType } })
+          Object.defineProperty(proto, 'ownerDocument', { get() { return slotOf(this).ownerDocument } })
+          proto.contains = function contains(other) {
+            slotOf(this)
+            if (other === null || other === undefined) return false
+            slotOf(other)
+            for (let c = other; c; c = nodeSlots.get(c)?.parent ?? null) {
+              if (c === this) return true
+            }
+            return false
+          }
+        }
+        defineNodeProto(FakeNode.prototype)
+        defineNodeProto(IframeNode.prototype)
+        brand(env.body, null, 1, env.doc)
+        for (const r of roots) brand(r, env.body, 1, env.doc)
+
+        // A throwing descriptor lookup on Node.prototype must not poison the cached constructor.
+        let throwProto = true
+        function FlakyNode() {}
+        Object.defineProperty(FlakyNode.prototype, 'contains', {
+          configurable: true,
+          get() { if (throwProto) throw new Error('boom'); return FakeNode.prototype.contains },
+        })
+        Object.defineProperty(FlakyNode.prototype, 'parentNode', Object.getOwnPropertyDescriptor(FakeNode.prototype, 'parentNode'))
+        Object.defineProperty(FlakyNode.prototype, 'nodeType', Object.getOwnPropertyDescriptor(FakeNode.prototype, 'nodeType'))
+        Object.defineProperty(FlakyNode.prototype, 'ownerDocument', Object.getOwnPropertyDescriptor(FakeNode.prototype, 'ownerDocument'))
+        Object.defineProperty(globalThis, 'Node', { value: FlakyNode, configurable: true, writable: true })
+        await assert.rejects(() => mount(roots[0], { wasm: '/flaky.wasm' }), /boom/)
+        throwProto = false
+        await assert.rejects(() => mount(roots[0], { wasm: '/flaky.wasm' }), /already has an active host/)
+
         Object.defineProperty(globalThis, 'Node', { value: FakeNode, configurable: true, writable: true })
         let readParent = false
-        const spoof = { get parentNode() { readParent = true; return roots[0] } }
+        const spoof = { nodeType: 1, get parentNode() { readParent = true; return roots[0] } }
         env.doc.activeElement = null
         const k4 = mkKey('Escape', spoof)
         emitEvent(env.win, 'keydown', k4)
         assert.equal(k4.prevented, false)
         assert.equal(readParent, false)
+        await assert.rejects(() => mount(spoof, { wasm: '/spoof.wasm' }), TypeError)
 
-        // Unrelated <form><input name="parentNode"><input name="contains"></form>.
+        // Unrelated <form> shadowing parentNode, contains, nodeType, and ownerDocument.
         let shadowReads = 0
         const form = new FakeNode(env.body)
         const formInput = new FakeNode(form)
         formInput.tagName = 'INPUT'
         Object.defineProperty(form, 'parentNode', { get() { if (++shadowReads > 3) throw new Error('shadow parentNode loop'); return formInput } })
         Object.defineProperty(form, 'contains', { get() { shadowReads++; return formInput } })
+        Object.defineProperty(form, 'nodeType', { get() { shadowReads++; return formInput } })
+        Object.defineProperty(form, 'ownerDocument', { get() { shadowReads++; return formInput } })
         env.doc.activeElement = formInput
         const k5 = mkKey('a', formInput)
         emitEvent(env.win, 'keydown', k5)
@@ -1565,9 +1611,9 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
           n => n.classList.contains('blood-ui-access') || n.classList.contains('blood-ui-access-overlay'),
         )
         const savedAccessContains = accessDivs.map(n => n.contains)
-        for (const n of accessDivs) n.contains = FakeNode.prototype.contains
+        for (const n of accessDivs) { brand(n, roots[0]); n.contains = FakeNode.prototype.contains }
         try {
-          form._parent = roots[0]
+          nodeSlots.get(form).parent = roots[0]
           formInput.tagName = 'DIV'
           const k6 = mkKey('Escape', formInput)
           emitEvent(env.win, 'keydown', k6)
@@ -1577,23 +1623,55 @@ function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
           accessDivs.forEach((n, i) => { n.contains = savedAccessContains[i] })
         }
 
-        // Mounting a <form> whose own contains/parentNode are shadowed still rejects nesting.
+        // Mounting a <form> whose own contains/parentNode/nodeType/ownerDocument are shadowed
+        // still checks nesting via Node.prototype getters without touching shadowed properties.
         env.doc.activeElement = null
-        form.nodeType = 1
-        form.ownerDocument = env.doc
         await assert.rejects(() => mount(form, { wasm: '/nested-form.wasm' }), /nested/)
         const childRoot = env.makeRoot(60, 40)
         Object.setPrototypeOf(childRoot, FakeNode.prototype)
-        childRoot._parent = form
-        form._parent = env.body
+        brand(childRoot, form, 1, env.doc)
+        nodeSlots.get(form).parent = env.body
         const hFake = await mount(childRoot, { wasm: mod, backend: 'canvas2d' })
         await assert.rejects(() => mount(form, { wasm: '/ancestor-form.wasm' }), /nested/)
         hFake.destroy()
         assert.equal(shadowReads, 0)
+
+        // Adopted same-origin iframe subtree (outer > mid, retaining IframeNode.prototype)
+        // wrapping a main-document inner element rejects nesting in both directions and routes
+        // keydown through the intervening foreign node.
+        const outer = env.makeRoot(80, 60)
+        Object.setPrototypeOf(outer, IframeNode.prototype)
+        brand(outer, env.body, 1, env.doc)
+        const mid = new IframeNode(outer, 1, env.doc)
+        const inner = env.makeRoot(40, 30)
+        Object.setPrototypeOf(inner, FakeNode.prototype)
+        brand(inner, mid, 1, env.doc)
+        assert.equal(outer instanceof FakeNode, false)
+        assert.equal(mid instanceof FakeNode, false)
+        const hInner = await mount(inner, { wasm: mod, backend: 'canvas2d' })
+        await assert.rejects(() => mount(outer, { wasm: '/adopted-outer.wasm' }), /nested/)
+        await assert.rejects(() => mount(mid, { wasm: '/adopted-mid.wasm' }), /nested/)
+        hInner.destroy()
+        const hOuter = await mount(outer, { wasm: mod, backend: 'canvas2d' })
+        await assert.rejects(() => mount(inner, { wasm: '/adopted-inner.wasm' }), /nested/)
+        await assert.rejects(() => mount(mid, { wasm: '/adopted-mid2.wasm' }), /nested/)
+        env.doc.activeElement = inner
+        const kAdopted = mkKey('Escape', inner)
+        emitEvent(env.win, 'keydown', kAdopted)
+        assert.equal(kAdopted.prevented, true)
+        env.doc.activeElement = null
+        hOuter.destroy()
       } finally {
         if (prevNode) Object.defineProperty(globalThis, 'Node', prevNode)
         else delete globalThis.Node
       }
+      // Removing globalThis.Node clears cached accessors so plain mock DOM traversal resumes.
+      const postChild = env.makeEl('div')
+      roots[0].appendChild(postChild)
+      env.doc.activeElement = postChild
+      const kPost = mkKey('Escape', postChild)
+      emitEvent(env.win, 'keydown', kPost)
+      assert.equal(kPost.prevented, true)
       for (const h of handles) h.destroy()
     }
     {
