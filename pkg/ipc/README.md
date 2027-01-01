@@ -49,10 +49,11 @@ Every frame begins with a fixed 12-byte header (`HEADER_BYTES`):
   `ui.<rest>` to `.Ui`, and `app.<rest>` to `.App`. Verb names are `1..=128` bytes of
   `[a-z0-9_.-]` with no leading, trailing, or consecutive `.` (and `app.<rest>` forbids a `ui.`,
   `app.`, or `ipc.` prefix).
-- `VerbSpec.validate` checks the bare name and compiles `params_schema_json` (default
-  `{"type":"object"}`) as a JSON Schema object via `jsonschema.Schema.compile`.
-- `VerbSpec.to_mcp_tool` and `mcp_tools` project verbs to `mcp.Tool` named `app.<name>` using
-  `mcp.Schema.parse` with no rewriting (requires top-level `"type": "object"`; an explicit `"{}"`
-  passes `VerbSpec.validate` and fails `to_mcp_tool` with `Error.InvalidVerb`). Pass schemas
-  without duplicate object keys. `mcp_tools` returns `[]` unless `DomainPolicy` is
-  `.Enabled { allow_mcp: true, .. }`, and rejects duplicate verb names.
+- `VerbSpec.validate` checks the bare name, rejects duplicate JSON object keys with
+  `Error.InvalidVerb` (via `std.json.Value.has_duplicate_keys`), and compiles `params_schema_json`
+  (default `{"type":"object"}`) as a JSON Schema object via `jsonschema.Schema.compile`.
+- `VerbSpec.to_mcp_tool` and `mcp_tools` parse and validate `params_schema_json` once, then
+  project that same `std.json.Value` to `mcp.Tool` (`app.<name>`) via `mcp.Schema.from_value` with
+  no rewriting (requires top-level `"type": "object"`; an explicit `"{}"` passes
+  `VerbSpec.validate` and fails `to_mcp_tool` with `Error.InvalidVerb`). `mcp_tools` returns `[]`
+  unless `DomainPolicy` is `.Enabled { allow_mcp: true, .. }`, and rejects duplicate verb names.
