@@ -36,6 +36,7 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | Package | Purpose | Authority |
 |---|---|---|
 | `arrow` (early) | Apache Arrow arrays, record batches, compute kernels and IPC files | pure |
+| `asn1` (early) | ASN.1 DER/BER, RFC 7468 PEM, SPKI/PKCS#8 and PBES2 | pure |
 | `bibtex` (early) | BibTeX database reader | pure |
 | `cbor` (early) | CBOR encoding and decoding | pure |
 | `config` | settings from `.env` (dotenv) and TOML, secrets kept out of errors | `Env`, `Fs` |
