@@ -6,13 +6,17 @@ Repository verification scripts, conformance harnesses, fuzzers, release helpers
 
 | Directory | Purpose |
 | --- | --- |
+| [`bb/`](bb/) | Opt-in standalone companion backend CLI (`bb.main`) |
+| [`bbtool/`](bbtool/) | Standalone backend testing, fuzzing, and benchmarking CLI (`bbtool.main`) |
 | [`bconform/`](bconform/) | Conformance harness (`bconform.main`) for checking built CLI binaries |
 | [`binsec/`](binsec/) | BINSEC/Rel binary-level constant-time verification (`-sse -checkct`) |
+| [`bld/`](bld/) | Opt-in standalone companion linker CLI (`bld.main`) |
 | [`blood-swift/`](blood-swift/) | Generates Swift 6 SwiftPM packages from a Blood package's C ABI |
 | [`bsqlite-trust/`](bsqlite-trust/) | Coverage-guided libFuzzer + ASan harnesses for `pkg/bsqlite` |
 | [`ctgrind/`](ctgrind/) | Dynamic constant-time verification (Valgrind Memcheck) driver |
 | [`diff-fuzz/`](diff-fuzz/) | Deterministic cross-backend and incremental-vs-fresh differential fuzzer |
 | [`install/`](install/) | POSIX and Windows installer, uninstaller, and Windows packaging scripts |
+| [`ldoracle/`](ldoracle/) | Opt-in differential linker oracle test suite (staged workspace; see [`ldoracle/README.md`](ldoracle/README.md)) |
 | [`mcp-conformance/`](mcp-conformance/) | MCP server and client harness for `@modelcontextprotocol/conformance` |
 | [`mutants/`](mutants/) | Standalone curated semantic mutation-testing catalog and runner (`mutants.main`) |
 | [`own-shadow/`](own-shadow/) | Standalone differential checker for `blood --json check` verdicts and answers (`own_shadow.main`) |
