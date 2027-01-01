@@ -42,7 +42,9 @@ let meta = s3.transfer.get_to_file(client, "example-bucket", "data/archive.bin",
   first response's validated RFC 9110 strong `ETag` (`http.is_strong_etag`), and verify exact byte
   counts. HTTP `416`, unknown totals (`*`), and missing, weak (`W/`), or malformed `ETag` values
   fall back once to an unranged `GET`.
-- **Retries:** Only `s3.Error` failures where `err.retryable` is `true` (`RateLimited`,
+- **Retries:** Applies to single `PUT`s, multipart part uploads, and download requests
+  (`create_multipart` and `complete_or_abort_multipart` are each attempted once). Only `s3.Error`
+  failures where `err.retryable` is `true` (`RateLimited`,
   `Service` with a retryable HTTP status per `http.is_retryable_status` or embedded `InternalError` / `ServiceUnavailable`, and retryable
   `Transport` failures per `http.ClientError.is_retryable()`) are retried up to `max_attempts` using
   capped exponential backoff (`http.retry_delay_ms`) and `std.sys.Clock.sleep`, stopping when the
