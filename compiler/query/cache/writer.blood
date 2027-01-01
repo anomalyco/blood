@@ -1,6 +1,6 @@
 namespace blood.query;
 
-// Memo pack writer: deferred answer blocks, parallel zstd framing, page packing, and write_run.
+// Memo pack writer: deferred answer blocks, parallel zstd/LZ4 framing, page packing, and write_run.
 priv const RUN_LIMIT: u64 = 128
 priv const ANSWER_BLOCK: u64 = 65536
 
@@ -110,6 +110,7 @@ priv enum AnchorMode { Record, Splice { limit: u64 } }
 struct Writer {
     priv selection: bool
     priv kind: Install
+    priv codec: MemoCodec = .Lz4
     priv slot: PackSlot
     priv tail: Option<PackSlot> = .None
     priv dir: str
@@ -149,6 +150,8 @@ struct Writer {
     priv lent: u64 = 0
     priv next: u64 = 1
     priv queue: Vec<PendingBlock> = []
+    /// Sum of `pending_block_bytes` currently queued in `queue` (saturating).
+    priv queue_bytes: u64 = 0
     // One `SlicePrep` per pool slice, kept across every `flush_pending` of the install.
     priv prep_workers: Vec<SlicePrep> = []
     priv bands: Vec<Vec<u8>> = Vec.filled(BANDS, [])
@@ -156,6 +159,8 @@ struct Writer {
     // `write_run` packs across the pool, and `replay_held` enqueues both in their serial order.
     priv hold: bool = false
     priv held: Vec<HeldBlock> = []
+    /// Owned `raw` bytes currently staged in `held` (excludes unmaterialized lent `pieces`).
+    priv held_bytes: u64 = 0
     priv prefix_mask: Option<Span> = .None
 }
 
@@ -233,6 +238,16 @@ priv const COMPRESS_PARALLEL_MIN: u64 = 8
 /// Bound one flush: the pending queue holds at most this many blocks (and their bytes) at a time,
 /// enough that a 32-thread pool compresses 16 blocks per thread on one scratch.
 priv const FLUSH_BLOCKS: u64 = 512
+/// Soft uncompressed-byte cap for one `Writer` flush (and owned `held` bytes per `PAGE_BATCH`).
+/// Matches `FLUSH_BLOCKS` full `ANSWER_BLOCK`s (32 MiB) so ordinary blocks keep their batch size
+/// while wide blocks (`> 64 KiB`) cannot spike `queue` or `prep_workers` slabs.
+priv const FLUSH_BYTES: u64 = FLUSH_BLOCKS * ANSWER_BLOCK
+
+/// Uncompressed bytes `flush_pending` will materialize and frame for `part`.
+@inline
+priv fn pending_block_bytes(part: PendingBlock) -> u64 {
+    if part.pieces.len() != 0 { part.size } else { part.raw.len() }
+}
 /// Summary and link blocks are tiny, so they take a smaller cap than a typed core block.
 priv const SUMMARY_BLOCK_MAX: u64 = 8192
 
@@ -266,26 +281,76 @@ priv fn query_zstd_options(plain_len: u64) -> std.compress.zstd.EncodeOptions {
     }
 }
 
-/// `raw` as one unchecksummed zstd frame (outer BLAKE3 covers the stored span), or empty when it
-/// is too small or does not shrink. `scratch` is reused across calls via [[frame_into]].
-priv fn compress_bytes(raw: [u8], mut scratch: std.compress.zstd.CompressScratch) -> Vec<u8> {
-    if raw.len() <= COMPRESS_MIN { return [] }
-    let cap = raw.len() + (raw.len() >> 7u64) + 64u64
-    let bytes: Vec<u8> = Vec.with_capacity(cap)
-    if frame_into(raw, mut scratch, mut bytes) != 0 { return move bytes }
-    []
+
+/// On-disk codec for compressed `memo.pack` spans (`plain != 0`). `Zstd` emits a bare RFC 8878
+/// frame (kept for shipped `std-store` proofs); `Lz4` writes `b"LZ4!"` followed by a raw LZ4 block
+/// (used for local workspace caches). A per-block prefix lets `copy_live_blocks_verbatim` and
+/// `std`-prefixed workspaces mix both codecs without changing `Span`.
+@derive(Copy, Eq)
+priv enum MemoCodec { Zstd, Lz4 }
+
+/// Length of the `b"LZ4!"` prefix distinguishing LZ4 `memo.pack` spans from RFC 8878 zstd frames
+/// (`0x28 0xb5 0x2f 0xfd`) and skippable frames (`0x50..=0x5f 0x2a 0x4d 0x18`).
+priv const MEMO_LZ4_MAGIC_LEN: u64 = 4
+
+/// Whether `raw` begins with the 4-byte `b"LZ4!"` `memo.pack` block prefix.
+priv fn memo_has_lz4_magic(raw: [u8]) -> bool {
+    raw.len() >= MEMO_LZ4_MAGIC_LEN
+        && raw[0] == 0x4cu8 && raw[1] == 0x5au8 && raw[2] == 0x34u8 && raw[3] == 0x21u8
+}
+
+/// Reusable compression tables for `memo.pack` writers. Both inner constructors are zero-alloc,
+/// so only the active `MemoCodec` allocates on first use.
+priv struct MemoScratch {
+    priv zstd: std.compress.zstd.CompressScratch
+    priv lz4: lz4.CompressScratch
+}
+
+priv fn memo_scratch_new() -> MemoScratch {
+    MemoScratch {
+        zstd: std.compress.zstd.CompressScratch.new(),
+        lz4: lz4.CompressScratch.new(),
+    }
+}
+
+/// `raw` appended to `slab` under `codec`, returning the stored byte length, or 0 with `slab`
+/// unchanged when `raw` is at most `COMPRESS_MIN`, fails to encode, or does not shrink.
+priv fn memo_frame_into(
+    raw: [u8], codec: MemoCodec, mut scratch: MemoScratch, mut slab: Vec<u8>,
+) -> u64 {
+    match codec {
+        .Zstd => frame_into(raw, mut scratch.zstd, mut slab)
+        .Lz4 => {
+            if raw.len() <= COMPRESS_MIN { return 0 }
+            let off = slab.len()
+            slab.push_bytes(b"LZ4!")
+            let .Ok(wrote) = try lz4.compress_block_into(raw, mut scratch.lz4, mut slab) else {
+                slab.truncate(off)
+                return 0
+            }
+            if wrote < raw.len() - MEMO_LZ4_MAGIC_LEN { return MEMO_LZ4_MAGIC_LEN + wrote }
+            slab.truncate(off)
+            0
+        }
+    }
 }
 
 priv fn append_maybe_compressed(
     fd: std.os.Fd, mut end: u64, origin: u64, raw: [u8],
-    mut scratch: std.compress.zstd.CompressScratch,
+    codec: MemoCodec, mut scratch: MemoScratch,
 ) -> Span needs { std.sys.Fs } fails { CacheFault } {
-    let compressed = compress_bytes(raw, mut scratch)
-    if compressed.len() == 0 { append_raw(fd, mut end, origin, raw, 0)? }
-    else { append_raw(fd, mut end, origin, compressed.view_of(), raw.len)? }
+    if raw.len() <= COMPRESS_MIN { return append_raw(fd, mut end, origin, raw, 0)? }
+    let cap = raw.len() + (raw.len() >> 7u64) + 64u64
+    let bytes: Vec<u8> = Vec.with_capacity(cap)
+    if memo_frame_into(raw, codec, mut scratch, mut bytes) == 0 {
+        append_raw(fd, mut end, origin, raw, 0)?
+    } else {
+        append_raw(fd, mut end, origin, bytes.view_of(), raw.len())?
+    }
 }
 
-/// A queued block after the pure work, as `len` stored bytes: a zstd frame of `plain` bytes, or
+/// A queued block after the pure work, as `len` stored bytes: a compressed frame of `plain` bytes,
+/// or
 /// the raw block when `plain` is 0. `in_slab` places them at `off` in its worker's `slab`, else
 /// they are the queued block's own `raw`. `ok` is false when a deferred block's pieces did not
 /// pack to the length `write_answers_with` placed.
@@ -302,18 +367,18 @@ priv struct PreparedMeta {
 /// One pool slice's reusable state: the compression tables, the buffer deferred blocks pack into,
 /// and the `slab` holding the slice's stored bytes back to back, with one `meta` per block.
 priv struct SlicePrep {
-    priv scratch: std.compress.zstd.CompressScratch
+    priv scratch: MemoScratch
     priv buf: Vec<u8>
     priv slab: Vec<u8>
     priv meta: Vec<PreparedMeta>
 }
 
 priv fn SlicePrep.new() -> SlicePrep {
-    SlicePrep { scratch: std.compress.zstd.CompressScratch.new(), buf: [], slab: [], meta: [] }
+    SlicePrep { scratch: memo_scratch_new(), buf: [], slab: [], meta: [] }
 }
 
 /// `raw` appended to `slab` as one zstd frame, returning the frame's length, or 0 with `slab`
-/// unchanged when `raw` is too small or does not shrink (the rule `compress_bytes` keeps).
+/// unchanged when `raw` is too small (`<= COMPRESS_MIN`) or does not shrink.
 priv fn frame_into(raw: [u8], mut scratch: std.compress.zstd.CompressScratch, mut slab: Vec<u8>) -> u64 {
     if raw.len <= COMPRESS_MIN { return 0 }
     let off = slab.len()
@@ -327,17 +392,20 @@ priv fn frame_into(raw: [u8], mut scratch: std.compress.zstd.CompressScratch, mu
 
 /// Prepare `part`, appending any bytes it stores beyond its own `raw` to `slab`. `buf` is the
 /// scratch a deferred block packs into.
-priv fn prepare_block_into(part: PendingBlock, computed: Map<blood_core.Product, Vec<blood_core.Output>>, mut scratch: std.compress.zstd.CompressScratch, mut buf: Vec<u8>, mut slab: Vec<u8>) -> PreparedMeta {
+priv fn prepare_block_into(
+    part: PendingBlock, computed: Map<blood_core.Product, Vec<blood_core.Output>>,
+    codec: MemoCodec, mut scratch: MemoScratch, mut buf: Vec<u8>, mut slab: Vec<u8>,
+) -> PreparedMeta {
     let off = slab.len()
     if part.pieces.len() == 0 {
         let raw = part.raw.view_of()
-        let len = frame_into(raw, mut scratch, mut slab)
+        let len = memo_frame_into(raw, codec, mut scratch, mut slab)
         if len == 0 { return PreparedMeta { off, len: raw.len, plain: 0, digest: block_digest(raw), in_slab: false, ok: true } }
         return PreparedMeta { off, len, plain: raw.len, digest: block_digest(slab.view_of()[off..off + len]), in_slab: true, ok: true }
     }
     let ok = materialize_block(computed, part, mut buf)
     let raw = buf.view_of()
-    let len = frame_into(raw, mut scratch, mut slab)
+    let len = memo_frame_into(raw, codec, mut scratch, mut slab)
     if len != 0 { return PreparedMeta { off, len, plain: raw.len, digest: block_digest(slab.view_of()[off..off + len]), in_slab: true, ok } }
     slab.push_bytes(raw)
     PreparedMeta { off, len: raw.len, plain: 0, digest: block_digest(raw), in_slab: true, ok }
@@ -356,9 +424,15 @@ priv fn work_slices(n: u64, width: u64) -> Vec<WorkSlice> {
 }
 
 /// Prepare `queue[slice]` in order into `worker`, reading `computed`.
-priv fn prepare_slice_with(queue: [PendingBlock], slice: WorkSlice, computed: Map<blood_core.Product, Vec<blood_core.Output>>, mut worker: SlicePrep) {
+priv fn prepare_slice_with(
+    queue: [PendingBlock], slice: WorkSlice,
+    computed: Map<blood_core.Product, Vec<blood_core.Output>>,
+    codec: MemoCodec, mut worker: SlicePrep,
+) {
     for i in slice.lo..slice.hi {
-        let m = prepare_block_into(queue[i], computed, mut worker.scratch, mut worker.buf, mut worker.slab)
+        let m = prepare_block_into(
+            queue[i], computed, codec, mut worker.scratch, mut worker.buf, mut worker.slab,
+        )
         worker.meta.push(m)
     }
 }
@@ -366,18 +440,20 @@ priv fn prepare_slice_with(queue: [PendingBlock], slice: WorkSlice, computed: Ma
 /// Prepare `queue[slice]` into `worker` (its `slab` and `meta` cleared first, its tables and
 /// buffers kept), reading the rows `lent` names (none when `lent` is 0). The handle is held
 /// across the join by `write_run_lent`, so this borrow takes no reference.
-priv fn prepare_slice_into(queue: [PendingBlock], slice: WorkSlice, lent: u64, mut worker: SlicePrep) {
+priv fn prepare_slice_into(
+    queue: [PendingBlock], slice: WorkSlice, lent: u64, codec: MemoCodec, mut worker: SlicePrep,
+) {
     worker.slab.clear()
     worker.meta.clear()
     worker.meta.reserve(slice.hi - slice.lo)
     if lent == 0 {
         let none = Map.new<blood_core.Product, Vec<blood_core.Output>>()
-        prepare_slice_with(queue, slice, none, mut worker)
+        prepare_slice_with(queue, slice, none, codec, mut worker)
         return
     }
     let held = std.mem.replace(mut worker, SlicePrep.new())
     std.rt.shared_with_at<LentRows, ()>(lent, |rows: LentRows| {
-        prepare_slice_with(queue, slice, rows.computed, mut held)
+        prepare_slice_with(queue, slice, rows.computed, codec, mut held)
     })
     worker = move held
 }
@@ -392,21 +468,23 @@ priv fn join_slices<T>(move parts: Vec<Vec<T>>, n: u64) -> Vec<T> {
 /// Every queued block prepared into `workers`, one contiguous slice per worker in queue order:
 /// across the pool once the flush is large enough to fork, on this thread otherwise. Returns how
 /// many leading `workers` hold this flush; `workers` grows to that count and is reused after.
-priv fn prepare_queue_into(queue: [PendingBlock], lent: u64, mut workers: Vec<SlicePrep>) -> u64 {
+priv fn prepare_queue_into(
+    queue: [PendingBlock], lent: u64, mut workers: Vec<SlicePrep>, codec: MemoCodec,
+) -> u64 {
     let slices: Vec<WorkSlice> = if queue.len() < COMPRESS_PARALLEL_MIN { [WorkSlice { lo: 0, hi: queue.len() }] }
-        else { provide { std.tasks.Tasks = std.tasks.PoolTasks } { work_slices(queue.len(), std.tasks.Tasks.width()) } }
+        else { provide { std.tasks.Tasks = std.tasks.Tasks.Live } { work_slices(queue.len(), std.tasks.Tasks.width()) } }
     let active = slices.len()
     if workers.len() < active { workers.reserve(active - workers.len()) }
     while workers.len() < active { workers.push(SlicePrep.new()) }
     if active == 1 {
-        prepare_slice_into(queue, slices[0], lent, mut workers[0])
+        prepare_slice_into(queue, slices[0], lent, codec, mut workers[0])
         return 1
     }
     let cuts: [WorkSlice] = slices.view_of()
     let all: [SlicePrep] = workers.view_of_mut()
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         std.tasks.par_for_chunks_mut<SlicePrep>(mut all[0..active], 1, |ci: u64, mut part: [SlicePrep]| -> () {
-            prepare_slice_into(queue, cuts[ci], lent, mut part[0])
+            prepare_slice_into(queue, cuts[ci], lent, codec, mut part[0])
         })
     }
     active
@@ -423,8 +501,8 @@ priv fn flush_write_all(fd: std.os.Fd, off: u64, data: [u8]) needs { std.sys.Fs 
 }
 
 priv fn flush_pending(fd: std.os.Fd, mut w: Writer) needs { std.sys.Fs } fails { CacheFault } {
-    if w.queue.len() == 0 { return }
-    let active = prepare_queue_into(w.queue.view_of(), w.lent, mut w.prep_workers)
+    if w.queue.len() == 0 { w.queue_bytes = 0; return }
+    let active = prepare_queue_into(w.queue.view_of(), w.lent, mut w.prep_workers, w.codec)
     // Validate every block before touching the file; `w.end` moves only after every payload lands.
     let base_at = w.end
     if base_at < w.origin { fail CacheFault.Exhausted }
@@ -489,6 +567,7 @@ priv fn flush_pending(fd: std.os.Fd, mut w: Writer) needs { std.sys.Fs } fails {
         }
     }
     w.queue.clear()
+    w.queue_bytes = 0
 }
 
 /// Record `answers` past `mark` as the open block's next inline piece.
@@ -519,6 +598,7 @@ priv fn finish_block(
         part.pieces = []
     }
     if w.hold {
+        w.held_bytes = std.u64.saturating_add(w.held_bytes, part.raw.len())
         w.held.push(HeldBlock.Answer { part, key })
         return
     }
@@ -667,7 +747,7 @@ priv fn pack_pages(
     rows: [Row], jobs: [PageJob], remap: ReadRemap, parallel_min: u64,
 ) -> PackedSlice {
     if jobs.len() < parallel_min { return pack_page_slice(rows, jobs, remap, WorkSlice { lo: 0, hi: jobs.len() }) }
-    let parts: Vec<PackedSlice> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let parts: Vec<PackedSlice> = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
         let slices = work_slices(jobs.len(), std.tasks.Tasks.width())
         std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> PackedSlice { pack_page_slice(rows, jobs, remap, s) })
     }
@@ -698,6 +778,7 @@ priv fn replay_held(
     if packed.len() != jobs.len() { fail CacheFault.Invariant }
     let held = move w.held
     w.held = []
+    w.held_bytes = 0
     let pages = packed
     pages.reverse()
     let next: u64 = 0
@@ -1007,10 +1088,11 @@ priv fn write_run(
     // page-at-a-time writer would.
     let lo: u64 = 0
     while lo < pages.len() {
-        let hi = std.num.min<u64>(lo + PAGE_BATCH, pages.len())
-        let jobs: Vec<PageJob> = Vec.with_capacity(hi - lo)
+        let max_hi = std.num.min<u64>(lo + PAGE_BATCH, pages.len())
+        let jobs: Vec<PageJob> = Vec.with_capacity(max_hi - lo)
         w.hold = true
-        for p in lo..hi {
+        let p = lo
+        while p < max_hi {
             let number = pages[p]
             let at: Vec<u64> = []
             for row_idx in page_offs[p]..page_offs[p + 1] {
@@ -1022,9 +1104,12 @@ priv fn write_run(
                 }
                 at.push(row)
             }
-            if at.len() == 0 && w.run.previous is .None { continue }
-            w.held.push(HeldBlock.Page(jobs.len()))
-            jobs.push(PageJob { number, at })
+            if at.len() != 0 || w.run.previous is .Some(_) {
+                w.held.push(HeldBlock.Page(jobs.len()))
+                jobs.push(PageJob { number, at })
+            }
+            p += 1
+            if w.held_bytes >= FLUSH_BYTES { break }
         }
         w.hold = false
         let packed = pack_pages(cache.rows.view_of(), jobs.view_of(), remap, PAGE_PARALLEL_MIN)
@@ -1032,21 +1117,30 @@ priv fn write_run(
         for rm in move new_reads { w.reads.push(rm) }
         for rs in move new_resort { w.resort.push(rs) }
         replay_held(fd, mut w, jobs.view_of(), move packed_pages)?
-        lo = hi
+        lo = p
     }
     finish_block(fd, mut w, .None)?
     flush_pending(fd, mut w)?
     // One scratch for the bands and the root: tiny frames, so the first flush worker's tables
     // serve them all. The flush workers' buffers are released before the tail is written.
-    let zs = std.compress.zstd.CompressScratch.new()
-    if w.prep_workers.len() != 0 { zs = std.mem.replace(mut w.prep_workers[0].scratch, std.compress.zstd.CompressScratch.new()) }
+    let ms = memo_scratch_new()
+    if w.prep_workers.len() != 0 {
+        ms = std.mem.replace(mut w.prep_workers[0].scratch, memo_scratch_new())
+    }
     w.prep_workers = []
     for band in w.bands {
-        if band.len() != 0 { w.run.bands.push(append_maybe_compressed(fd, mut w.end, w.origin, band.view_of(), mut zs)?) }
+        if band.len() != 0 {
+            let span = append_maybe_compressed(
+                fd, mut w.end, w.origin, band.view_of(), w.codec, mut ms,
+            )?
+            w.run.bands.push(span)
+        }
     }
-    w.prefix_mask = write_prefix_mask(fd, mut w, mut cache, mut zs)?
+    w.prefix_mask = write_prefix_mask(fd, mut w, mut cache, mut ms)?
     let root_raw = pack_run(w.run)
-    let root = append_maybe_compressed(fd, mut w.end, w.origin, root_raw.view_of(), mut zs)?
+    let root = append_maybe_compressed(
+        fd, mut w.end, w.origin, root_raw.view_of(), w.codec, mut ms,
+    )?
     // Release writable memo mappings before truncating (required on Windows for
     // `ERROR_USER_MAPPED_FILE` and prevents reads past the shrunk tail on POSIX).
     // A non-base prefixed install writes only its tail, so keep the shared read-only base mapped.

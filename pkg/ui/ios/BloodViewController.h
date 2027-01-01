@@ -13,6 +13,21 @@ typedef NS_ENUM(NSInteger, BloodIosLayoutMode) {
 /// archive (or pass BloodIosCallbacks), this adapter, and mac/metal_mac.m.
 /// Main thread only.
 ///
+/// Handle contract: `open` must return a non-zero handle unique across all
+/// simultaneously live BloodViewController surfaces in the process, including
+/// across distinct BloodIosCallbacks tables. If registration fails, the surface
+/// stays unopened. The controller calls `close` if provided, except when a live
+/// owner has the same handle and `close` callback. Distinct close callbacks must
+/// release only their own resources. Before reusing a handle, finish teardown
+/// and stop all background callers targeting the old handle. Generations discard
+/// queued events and pending drains across reuse, not late posts to a reused handle.
+///
+/// Async event queue limits: at most 64 BloodViewController surfaces may be
+/// registered at once in the process, and each surface queues up to 256 posted
+/// events (bare `BLOOD_IOS_EV_WAKE` posts coalesce). Registration fails once all
+/// 64 slots are live, and `blood_ui_post_event` returns 0 when a full queue
+/// cannot accept an event.
+///
 /// Edge-to-edge insets (`BLOOD_IOS_EV_INSETS`): in
 /// `BloodIosLayoutModeEdgeToEdge`, the surface fills the controller's view and
 /// reports `left`, `top`, `right`, `bottom`, and `keyboard_height` in points.

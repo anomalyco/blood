@@ -1,7 +1,9 @@
-import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
+import { EV, WHEEL_PHASE, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
 import { bindEditor } from './editor.js'
-import { openWindow } from './window.js'
-import { load, renderer } from './render.js'
+import { bindVisualViewport } from './viewport.js'
+import { createTouchScroller } from './touch.js'
+import { isWasmSource, openWindow } from './window.js'
+import { isUrlObject, load, normalizeRendererOptions, renderer } from './render.js'
 
 // Browsers wrap `setTimeout` delays past signed 32-bit int max to 1 ms.
 export const MAX_TIMEOUT_MS = 2_147_483_647
@@ -49,12 +51,15 @@ export function ensureOverlayCanvases(surface, access) {
 
 const HOST_STYLE_ID = 'blood-ui-host-style'
 const HOST_STYLE_CSS = `@layer blood-ui-host {
-  #surface { position: relative; }
+  #surface { position: relative; touch-action: pan-y pinch-zoom; }
   #surface > :is(canvas, #access, #access-overlay),
   :is(#access, #access-overlay) button { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
   :is(#access, #access-overlay) button { margin: 0; background: none; border: 0; padding: 0; color: transparent; border-radius: 6px; }
   :is(#access, #access-overlay) button:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: -5px; border-radius: 12px; }
   :is(#access, #access-overlay) input { position: absolute; top: 0; left: 0; margin: 0; pointer-events: auto; user-select: text; touch-action: auto; background: transparent; border: 0; padding: 0 10px; font: 13px system-ui; color: #efeff1; caret-color: #b9d5ff; border-radius: 6px; min-width: 0; box-sizing: border-box; outline: none; }
+  @media (pointer: coarse) {
+    :is(#access, #access-overlay) input { font-size: 16px; }
+  }
   :is(#access, #access-overlay):not(.blood-focus) input:focus-visible,
   :is(#access, #access-overlay).no-shapes input:focus-visible { outline: 1.5px solid #dee2e7; outline-offset: 2px; }
   @media (forced-colors: none) {
@@ -116,39 +121,71 @@ function applySrOnlyStyle(el) {
   el.style.pointerEvents = 'none'
 }
 
-// Pre-mounts polite/assertive live regions as siblings before `surface` (outside `#access` and
-// `#access-overlay`) so modal `inert` masking never silences announcements and `surface.children`
-// ordering stays unchanged.
+const liveRegionState = new WeakMap()
+
+// Pre-mounts polite/assertive live regions in a stable container of `surface.ownerDocument`
+// (`doc.body`, else `doc.documentElement`, else `surface.parentNode`), outside `#access`,
+// `#access-overlay`, and removable per-surface wrappers so modal `inert` masking or removing one
+// surface's wrapper never silences remaining surfaces and `surface.children` stays unchanged.
+// Refcounted per owning document like `ensureHostStyle`, sparing host-owned nodes.
 export function ensureLiveRegions(surface) {
   const parent = surface?.parentNode
-  if (typeof document === 'undefined' || !parent) {
-    return { polite: null, assertive: null, createdIds: [] }
+  const doc = surface?.ownerDocument ?? (typeof document !== 'undefined' ? document : null)
+  if (!doc || !parent) {
+    return { polite: null, assertive: null, release: () => {} }
   }
-  const createdIds = []
+  const usable = node => !!node && node !== surface && !surface.contains?.(node)
+  const container = usable(doc.body) ? doc.body : usable(doc.documentElement) ? doc.documentElement : parent
+  const anchor = container === parent ? surface : (container.firstChild ?? null)
+  let state = liveRegionState.get(doc)
+  if (!state) {
+    state = { refs: 0, owned: new Map() }
+    liveRegionState.set(doc, state)
+  }
+  const created = []
   const mount = (id, politeness) => {
-    let node = document.getElementById(id)
-    let created = false
+    let node = doc.getElementById(id)
+    let isNew = false
     if (!node) {
-      node = document.createElement('div')
+      node = doc.createElement('div')
       node.id = id
       applySrOnlyStyle(node)
-      createdIds.push(id)
-      created = true
+      created.push([id, node])
+      isNew = true
+    } else if (state.owned.has(id) && state.owned.get(id) !== node) {
+      state.owned.delete(id)
     }
     if (node.classList && !node.classList.contains('blood-ui-sr-only')) node.classList.add('blood-ui-sr-only')
     if (node.getAttribute?.('aria-live') == null) node.setAttribute?.('aria-live', politeness)
     if (node.getAttribute?.('aria-atomic') == null) node.setAttribute?.('aria-atomic', 'true')
-    if ((created || !node.parentNode) && node.parentNode !== parent) parent.insertBefore(node, surface)
+    if ((isNew || !node.parentNode) && node.parentNode !== container) container.insertBefore(node, anchor)
     return node
   }
+  let polite, assertive
   try {
-    const polite = mount('blood-ui-live-polite', 'polite')
-    const assertive = mount('blood-ui-live-assertive', 'assertive')
-    return { polite, assertive, createdIds }
+    polite = mount('blood-ui-live-polite', 'polite')
+    assertive = mount('blood-ui-live-assertive', 'assertive')
   } catch (err) {
-    for (const id of createdIds) document.getElementById(id)?.remove()
+    for (const [, node] of created) node.remove?.()
+    if (state.refs === 0) liveRegionState.delete(doc)
     throw err
   }
+  for (const [id, node] of created) state.owned.set(id, node)
+  state.refs++
+  let released = false
+  const release = () => {
+    if (released) return
+    released = true
+    state.refs = Math.max(0, state.refs - 1)
+    if (state.refs === 0) {
+      for (const node of state.owned.values()) {
+        if (node.isConnected !== false) node.remove()
+      }
+      state.owned.clear()
+      liveRegionState.delete(doc)
+    }
+  }
+  return { polite, assertive, release }
 }
 
 // Clears synchronously and writes on a 0 ms timer (not requestAnimationFrame, which suspends in
@@ -916,6 +953,20 @@ export async function start(opts = {}) {
   }
   const captureScroll = opts?.captureScroll !== undefined
     ? !!opts.captureScroll : surface.dataset.captureScroll === 'true'
+  const wheel = opts?.wheel !== undefined ? opts.wheel : (surface.dataset.wheel || 'auto')
+  if (wheel !== 'auto' && wheel !== 'focused' && wheel !== 'none') {
+    throw RangeError(`Invalid wheel mode: ${wheel}`)
+  }
+  const openFn = opts?.open
+  if (openFn !== undefined && typeof openFn !== 'function') {
+    throw TypeError('start opts.open must be a function')
+  }
+  const wasmOpt = opts?.wasm !== undefined ? opts.wasm : 'surface.wasm'
+  const isWasmUrl = typeof wasmOpt === 'string' || isUrlObject(wasmOpt)
+  if (!isWasmUrl && !isWasmSource(wasmOpt)) {
+    throw TypeError('start opts.wasm must be a URL, string, BufferSource, or WebAssembly.Module')
+  }
+  const rendererOpts = normalizeRendererOptions(opts)
   const fixedHeight = surface.dataset.height && surface.dataset.height !== 'auto'
     ? posFinite(Number(surface.dataset.height)) : 0
   if (fixedHeight > 0) surface.style.height = `${fixedHeight}px`
@@ -923,18 +974,18 @@ export async function start(opts = {}) {
   const { overlayBack, overlayLabels, accessOverlay, createdIds: createdOverlayIds } = ensureOverlayCanvases(surface, access)
   const overlayInk = overlayLabels.getContext('2d')
   let releaseHostStyle = () => {}
-  let createdLiveIds = []
+  let releaseLiveRegions = () => {}
   let announcer = createAnnouncer(null, null)
   const removeCreatedOverlays = () => {
     announcer.destroy()
     for (const id of createdOverlayIds) el(id)?.remove()
-    for (const id of createdLiveIds) el(id)?.remove()
+    releaseLiveRegions()
     releaseHostStyle()
   }
   try {
     releaseHostStyle = ensureHostStyle()
     const live = ensureLiveRegions(surface)
-    createdLiveIds = live.createdIds
+    releaseLiveRegions = live.release
     announcer = createAnnouncer(live.polite, live.assertive)
   } catch (err) {
     removeCreatedOverlays()
@@ -951,14 +1002,14 @@ export async function start(opts = {}) {
     failRuntime(err, true)
   }
   const [wasmRes, renRes] = await Promise.allSettled([
-    load('surface.wasm').then(r => r.arrayBuffer()),
-    renderer(back, onDeviceLost, overlayBack),
+    isWasmUrl ? Promise.resolve().then(() => load(wasmOpt)).then(r => r.arrayBuffer()) : Promise.resolve(wasmOpt),
+    renderer(back, onDeviceLost, overlayBack, rendererOpts),
   ])
   let destroyRenderer = renRes.status === 'fulfilled' ? renRes.value[2] : () => {}
   if (wasmRes.status === 'rejected') { destroyRenderer(); removeCreatedOverlays(); throw wasmRes.reason }
   if (renRes.status === 'rejected') { removeCreatedOverlays(); throw renRes.reason }
   if (startupLoss) { destroyRenderer(); removeCreatedOverlays(); throw startupLoss }
-  const bytes = wasmRes.value
+  const wasmSource = wasmRes.value
   const [kind, draw] = renRes.value
   let width = 0, height = fixedHeight || posFinite(surface.clientHeight) || 134
   let scale = 1, serial = 0, sendSeq = 0, raf = 0, rafGen = 0, rafStep = false, timer = 0, pointer = null, pointerCaptured = false
@@ -991,7 +1042,13 @@ export async function start(opts = {}) {
   }
   let ui
   try {
-    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches)
+    ui = await openWindow(
+      wasmSource,
+      posFinite(surface.clientWidth),
+      height,
+      matchMedia('(prefers-reduced-motion: reduce)').matches,
+      openFn ? { open: openFn } : undefined,
+    )
   } catch (err) {
     destroyRenderer()
     removeCreatedOverlays()
@@ -1123,7 +1180,7 @@ export async function start(opts = {}) {
         bloodPointerMode = false
         frame = ui.step(now, ev.key, 0, 0, 0)
         preQuit = !!frame.quit
-        if (!preQuit && !frame.unchanged) needsPaint = true
+        if (!preQuit && !frame.planesReused) needsPaint = true
       }
       lastStepNow = now
       if (!preQuit) frame = ui.step(now, type, mods, a, b)
@@ -1133,7 +1190,7 @@ export async function start(opts = {}) {
         teardown()
         return null
       }
-      if (!frame.unchanged) needsPaint = true
+      if (!frame.planesReused) needsPaint = true
       lastFrame = frame
       frame.pointerFocus = lastInputWasPointer
       if (deferCommit) {
@@ -1227,10 +1284,10 @@ export async function start(opts = {}) {
     return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null
   }
 
-  function point(type, e) {
+  function point(type, e, now) {
     const pt = readPoint(e)
     if (!pt) return false
-    send(type, 0, pt[0], pt[1])
+    send(type, 0, pt[0], pt[1], now)
     return true
   }
 
@@ -1248,6 +1305,15 @@ export async function start(opts = {}) {
     if (!hasTabIndex && typeof surface.setAttribute === 'function') {
       surface.setAttribute('tabindex', '-1')
       cleanups.push(() => surface.removeAttribute?.('tabindex'))
+    }
+    if (captureScroll && surface.style) {
+      const hadTouchAction = Object.prototype.hasOwnProperty.call(surface.style, 'touchAction')
+      const prevTouchAction = surface.style.touchAction
+      surface.style.touchAction = 'pinch-zoom'
+      cleanups.push(() => {
+        if (hadTouchAction || prevTouchAction !== undefined) surface.style.touchAction = prevTouchAction
+        else delete surface.style.touchAction
+      })
     }
     addAttrOnce(back, 'aria-hidden', 'true')
     addAttrOnce(labelsEl, 'aria-hidden', 'true')
@@ -1285,14 +1351,28 @@ export async function start(opts = {}) {
     }, () => lastInputWasPointer, resolveFocusMode)
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
+    const touch = createTouchScroller({
+      isActive: () => !tornDown && !ui.dead,
+      isCaptured: () => !!lastFrame?.pointerCapture,
+      isReducedMotion: () => typeof matchMedia === 'function' && !!matchMedia('(prefers-reduced-motion: reduce)').matches,
+      isEditable: isEditableTarget,
+      onMove: (x, y) => { send(ev.move, 0, x, y) },
+      onUp: (x, y) => { send(ev.up, 0, x, y) },
+      onCancel: () => { send(ev.cancel) },
+      onScroll: (mods, sx, sy, now) => !!send(ev.scroll, mods, sx, sy, now),
+      onLeave: () => { send(ev.move, 0, -16, -16) },
+    })
+    cleanups.push(() => touch.reset())
     const onPointerUp = e => {
       if (pointer === null || pointer !== e.pointerId) return
       releasePointer()
+      if (touch.end(e, readPoint(e))) return
       if (!point(ev.up, e)) send(ev.cancel)
     }
     const onPointerCancel = e => {
       if (pointer === null || e.pointerId !== pointer) return
       releasePointer()
+      if (touch.isTracking(e.pointerId)) { touch.cancel(); return }
       send(ev.cancel)
     }
     // Clear post-blur and pending-Tab state on any pointerdown (including outside #surface)
@@ -1309,11 +1389,23 @@ export async function start(opts = {}) {
       sync?.noteTab(false)
       access.classList.add('pointer-focus')
       accessOverlay.classList.add('pointer-focus')
-      if (pointer !== null || e.button !== 0 || !e.isPrimary) return
-      if (isInputElement(e.target)) {
-        if (point(ev.down, e)) send(ev.cancel)
+      // Share one timestamp between momentum CANCELLED and EV_DOWN so Scene's
+      // stop-tap latch (is_fling_cancel_down) matches time_ns exactly.
+      const now = performance.now()
+      const isPrimaryLeft = pointer === null && e.button === 0 && e.isPrimary
+      const stopPhase = isPrimaryLeft ? WHEEL_PHASE.cancelled : WHEEL_PHASE.ended
+      touch.stopFling(stopPhase, now)
+      if (tornDown || ui.dead) return
+      if (e.pointerType === 'touch' && (!e.isPrimary || (pointer !== null && e.pointerId !== pointer))) {
+        if (touch.isTracking()) { releasePointer(); touch.cancel() }
         return
       }
+      if (!isPrimaryLeft) return
+      if (isInputElement(e.target)) {
+        if (point(ev.down, e, now)) send(ev.cancel)
+        return
+      }
+      if (e.pointerType === 'touch' && isEditableTarget(e.target)) return
       e.preventDefault()
       const pt = readPoint(e)
       if (!pt) return
@@ -1335,7 +1427,10 @@ export async function start(opts = {}) {
           window.removeEventListener('pointercancel', onPointerCancel, capture)
         }
       }
-      const frame = send(ev.down, 0, pt[0], pt[1])
+      const frame = send(ev.down, 0, pt[0], pt[1], now)
+      if (frame && !tornDown && !ui.dead && pointer === e.pointerId) {
+        touch.begin(e, pt, !!frame.pointerCapture)
+      }
       if (frame && !tornDown && !access.contains(e.target) && !accessOverlay.contains(e.target)
           && (!frame.focus || (!access.contains(document.activeElement) && !accessOverlay.contains(document.activeElement)))
           && document.activeElement !== surface) {
@@ -1343,30 +1438,52 @@ export async function start(opts = {}) {
       }
     })
     listen(surface, 'pointermove', e => {
+      if (e.pointerType === 'touch') {
+        if (pointer !== null && e.pointerId === pointer) touch.move(e, readPoint(e))
+        return
+      }
       if (isInputElement(e.target)) return
-      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) point(ev.move, e)
+      if (e.isPrimary && (pointer === null || e.pointerId === pointer)) {
+        // Phased momentum still hit-tests Scene's pointer_x/pointer_y; end any
+        // active touch fling before a mouse/pen move overwrites that anchor.
+        touch.stopFling(WHEEL_PHASE.ended)
+        if (tornDown || ui.dead) return
+        point(ev.move, e)
+      }
     })
     listen(surface, 'pointerup', onPointerUp)
-    listen(surface, 'pointerleave', () => { if (pointer === null) send(ev.move, 0, -16, -16) })
+    // Touch hover clearing is owned by touch.js so synthetic post-up pointerleave
+    // cannot overwrite Scene's pointer_x/pointer_y to (-1, -1) during a fling.
+    listen(surface, 'pointerleave', e => {
+      if (pointer !== null || e?.pointerType === 'touch') return
+      touch.stopFling(WHEEL_PHASE.ended)
+      if (!tornDown && !ui.dead) send(ev.move, 0, -16, -16)
+    })
     listen(surface, 'lostpointercapture', onPointerCancel)
     listen(surface, 'pointercancel', onPointerCancel)
-    listen(surface, 'wheel', e => {
-      if (tornDown || ui.dead || e.defaultPrevented || e.ctrlKey || e.metaKey) return
-      if (!Number.isFinite(e.deltaX) || !Number.isFinite(e.deltaY)) return
-      const mult = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? (height || 600) : 1
-      // EV_SCROLL uses content-motion sign (+a content right, +b content down); DOM wheel is viewport-offset.
-      const dx = -e.deltaX * mult
-      const dy = -e.deltaY * mult
-      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return
-      const sx = clampI32(dx * 16)
-      const sy = clampI32(dy * 16)
-      if ((dx === 0 && dy === 0) || (sx === 0 && sy === 0)) return
-      if (dispatchScroll(readPoint(e), sx, sy)) e.preventDefault()
-    }, { passive: false })
+    const inSurface = node => !!node && (surface.contains(node) || access.contains(node) || accessOverlay.contains(node))
+    if (wheel !== 'none') {
+      listen(surface, 'wheel', e => {
+        if (tornDown || ui.dead) return
+        if (wheel === 'focused' && !inSurface(document.activeElement)) return
+        touch.stopFling(WHEEL_PHASE.ended)
+        if (tornDown || ui.dead) return
+        if (e.defaultPrevented || e.ctrlKey || e.metaKey) return
+        if (!Number.isFinite(e.deltaX) || !Number.isFinite(e.deltaY)) return
+        const mult = e.deltaMode === 1 ? 24 : e.deltaMode === 2 ? (height || 600) : 1
+        // EV_SCROLL uses content-motion sign (+a content right, +b content down); DOM wheel is viewport-offset.
+        const dx = -e.deltaX * mult
+        const dy = -e.deltaY * mult
+        if (!Number.isFinite(dx) || !Number.isFinite(dy)) return
+        const sx = clampI32(dx * 16)
+        const sy = clampI32(dy * 16)
+        if ((dx === 0 && dy === 0) || (sx === 0 && sy === 0)) return
+        if (dispatchScroll(readPoint(e), sx, sy)) e.preventDefault()
+      }, { passive: false })
+    }
     const isRootTarget = node => !node || node === window || node === document
       || (document.body != null && node === document.body)
       || (document.documentElement != null && node === document.documentElement)
-    const inSurface = node => !!node && (surface.contains(node) || access.contains(node) || accessOverlay.contains(node))
     listen(window, 'keydown', e => {
       if (tornDown || ui.dead) return
       const noMod = !e.metaKey && !e.ctrlKey && !e.altKey
@@ -1427,6 +1544,7 @@ export async function start(opts = {}) {
     })
     listen(window, 'blur', () => {
       sync?.noteTab(false)
+      touch.blur()
       releasePointer()
       send(ev.cancel)
       blurredSinceInput = true
@@ -1434,6 +1552,10 @@ export async function start(opts = {}) {
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)
+    bindVisualViewport(surface, {
+      listen, cleanups, isActive: () => !tornDown && !ui.dead,
+      inSurface, isEditable: isEditableTarget, onResize: resize,
+    })
     // Canvas 2D context restoration clears the backing bitmap without firing resize.
     const onContextRestored = () => {
       if (tornDown || ui.dead) return

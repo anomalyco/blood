@@ -88,7 +88,8 @@ layer in `provide { ... }`:
 - `Server.handle_http` enforces `max_headers` (`431`), `max_message_bytes` (`413`), and UTF-8 header
   decoding (`400`), supplies `std.sys.Clock.now()`, and calls `mint_session_id()` (128 bits from
   `std.sys.Random`, 32 lowercase hex chars) only when a legacy `initialize` arrives.
-- Synchronous `http.App` handlers call `Server.finish_http_response` (returning
+- Synchronous handlers (for example `http.Routes.Compiled.dispatch` or a plain
+  `http.Router`) call `Server.finish_http_response` (returning
   `application/json` via `take_json_reply` with `2026-07-28` error-status mapping when no call
   notifications were emitted, or `200 text/event-stream` via `take_stream_frames` otherwise).
   Streaming `http.Exchange` handlers

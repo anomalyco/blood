@@ -2202,6 +2202,13 @@ static bool vk_reset_acquire_fence(BloodAndroidRenderer *r, BloodVkFrame *f) {
     return true;
 }
 
+static void vk_clear_in_flight_fence(BloodAndroidRenderer *r, VkFence fence) {
+    if (fence == VK_NULL_HANDLE || r->images_in_flight == NULL) return;
+    for (uint32_t i = 0u; i < r->image_count; i++) {
+        if (r->images_in_flight[i] == fence) r->images_in_flight[i] = VK_NULL_HANDLE;
+    }
+}
+
 static bool vk_recover_sync(BloodAndroidRenderer *r, BloodVkFrame *f, bool reset_fence) {
     bool waited_acq = false;
     if (f->acquire_fence_pending && f->acquire_fence != VK_NULL_HANDLE) {
@@ -2230,11 +2237,7 @@ static bool vk_recover_sync(BloodAndroidRenderer *r, BloodVkFrame *f, bool reset
     }
     if (reset_fence) {
         VkFence old = f->in_flight;
-        if (r->images_in_flight != NULL) {
-            for (uint32_t i = 0u; i < r->image_count; i++) {
-                if (r->images_in_flight[i] == old) r->images_in_flight[i] = VK_NULL_HANDLE;
-            }
-        }
+        vk_clear_in_flight_fence(r, old);
         if (old != VK_NULL_HANDLE) {
             r->vk.DestroyFence(r->device, old, NULL);
             f->in_flight = VK_NULL_HANDLE;
@@ -2630,6 +2633,7 @@ static uint64_t blood_vk_present(
     VkResult rc = r->vk.WaitForFences(r->device, 1u, &f->in_flight, VK_TRUE, UINT64_MAX);
     vk_add_wait_ns(r, w0);
     if (rc != VK_SUCCESS) { vk_note_err(r, rc); goto drop; }
+    vk_clear_in_flight_fence(r, f->in_flight);
     if ((r->surface_lost || r->surface == VK_NULL_HANDLE || r->swapchain == VK_NULL_HANDLE || r->swapchain_dirty) &&
         !vk_recreate_swapchain(r)) goto drop;
 
@@ -2698,8 +2702,9 @@ static uint64_t blood_vk_present(
     }
     bool suboptimal = (acq == VK_SUBOPTIMAL_KHR);
     if (r->images_in_flight[img_idx] != VK_NULL_HANDLE && r->images_in_flight[img_idx] != f->in_flight) {
+        VkFence pending = r->images_in_flight[img_idx];
         w0 = vk_now_ns();
-        rc = r->vk.WaitForFences(r->device, 1u, &r->images_in_flight[img_idx], VK_TRUE, UINT64_MAX);
+        rc = r->vk.WaitForFences(r->device, 1u, &pending, VK_TRUE, UINT64_MAX);
         vk_add_wait_ns(r, w0);
         if (rc != VK_SUCCESS) {
             vk_note_err(r, rc);
@@ -2707,8 +2712,8 @@ static uint64_t blood_vk_present(
             if (!r->device_lost) r->swapchain_dirty = true;
             goto drop;
         }
+        vk_clear_in_flight_fence(r, pending);
     }
-    r->images_in_flight[img_idx] = f->in_flight;
 
     if (!vk_record_frame(r, f, r->frame_index, img_idx, &draws, &tprep)) {
         (void)vk_recover_sync(r, f, false);
@@ -2736,6 +2741,7 @@ static uint64_t blood_vk_present(
         if (!r->device_lost) r->swapchain_dirty = true;
         goto drop;
     }
+    r->images_in_flight[img_idx] = f->in_flight;
     for (uint32_t i = 0u; i < VK_MAX_CARDS; i++) {
         r->card.slots[i].content = r->card.slots[i].pending;
     }

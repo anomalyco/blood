@@ -104,18 +104,43 @@ priv fn open_regular_rw_create(path: str) -> std.os.Fd
     open_regular(path, .ReadWriteCreateNoFollow)?
 }
 
-pub fn disk_anchor(dir: str) -> Anchor needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+priv const MAX_HEAD_BYTES: u64 = 1024
+
+priv fn read_head_raw(dir: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { DiskFault, std.sys.IoError }
+{
     let path = "$dir/HEAD"
     let fd = open_regular_read(path)?
     defer std.sys.close_quiet(move fd)
     try {
         let size = std.sys.Fs.size(fd)?
-        if size > 1024 { fail DiskFault.Corrupt }
-        read_head(read_range(fd, 0, size)?)?
+        if size > MAX_HEAD_BYTES { fail DiskFault.Corrupt }
+        read_range(fd, 0, size)?
     } catch {
         std.sys.IoError { kind, path: ep } => fail std.sys.io(kind, ep).with_path(path)
         _ => ?
     }
+}
+
+pub fn disk_anchor(dir: str) -> Anchor needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let raw = read_head_raw(dir)?
+    read_head(raw.view_of())?
+}
+
+/// Return the `fence.scope` of `dir`'s `HEAD` when `dir` is a real directory (not a
+/// symlink) whose `HEAD` is a regular file holding a digest-verified, valid anchor
+/// from an earlier store format. Returns `.None` for current-format heads, corrupt
+/// or oversized files, symlinks, missing paths, and any I/O error.
+pub fn prior_format_head_scope(dir: str) -> Option<blood_core.ContentDigest>
+    needs { std.sys.Fs }
+{
+    let flavor = std.path.host_flavor()
+    let (parent, leaf) = store_place(flavor, dir) ?? return .None
+    let root = std.path.join_in(flavor, parent, leaf)
+    let .Ok(st) = try std.sys.Fs.lstat(root) else { return .None }
+    if !(st.kind is .Dir) { return .None }
+    let raw = read_head_raw(root) ?? return .None
+    prior_head_scope(raw.view_of())
 }
 
 priv fn sync_directory(dir: str, mut cuts: Cuts)
@@ -452,11 +477,15 @@ priv struct InstallTarget {
 }
 
 /// Outcome of genesis backing-pack pinning before streaming a publication.
-priv struct GenesisBacking {
-    priv skip: u64 = 0
-    priv mounted: bool = false
-    priv pin_kind: GenesisPin = .Unchanged
-    priv pinned_raw: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = .None
+priv enum GenesisBacking {
+    /// Not advancing from `log_gen == 0`; any existing backing state stays unchanged.
+    Unchanged
+    /// Advancing from `log_gen == 0` with no backing pack; leftovers were discarded and synced.
+    Empty
+    /// Mounted `std_prefix` pinned as `.SharedSeal` or `.Private`.
+    Mounted(GenesisPin)
+    /// Staged prefix `0..skip` (`skip != 0`) pinned into a new private backing pack.
+    Pinned { skip: u64, bytes: Vec<u8>, ranges: Map<blood_core.ContentDigest, (u64, u64)> }
 }
 
 /// The permanent lock inode is never renamed. Re-check the *whole* fence,
@@ -495,7 +524,6 @@ priv fn prepare_genesis_backing(
     std_backing_dir: Option<str>,
     mut cuts: Cuts,
 ) -> GenesisBacking needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let out = GenesisBacking { pin_kind: .Private }
     // Settle any prior unsynced HEAD rename (e.g. a crashed or interrupted
     // `Session.reset_stale_backing` before its trailing directory sync)
     // before unlinking or replacing a leftover `$dir/backing` or `$dir/backing.seal`.
@@ -507,19 +535,18 @@ priv fn prepare_genesis_backing(
     // keeps the full local WAL. A pack this store cannot verify is damage:
     // it fails the publish closed.
     if store.pages.std_prefix is .Some(g) {
-        out.pin_kind = pin_genesis(dir, g, store.pages.std_raw, cuts.mode, std_backing_dir)?
-        out.mounted = true
-    } else if target.seal is .Some(key) && target.prefix != 0 {
+        return .Mounted(pin_genesis(dir, g, store.pages.std_raw, cuts.mode, std_backing_dir)?)
+    }
+    if target.seal is .Some(key) && target.prefix != 0 {
         if move (pin_backing_bytes(share, dir, store.pages, target.prefix, key)?) is .Some(bytes) {
             let ranges = backing_ranges(bytes.view_of())?
-            out.pinned_raw = .Some((move bytes, move ranges))
-            out.skip = target.prefix
+            return .Pinned { skip: target.prefix, bytes: move bytes, ranges: move ranges }
         }
     }
     // Nothing at genesis owns a pack: a failed or crashed pin must not
     // leave one for a later audit to mount.
-    if !out.mounted && out.skip == 0 { discard_backing_synced(dir, mut cuts)? }
-    out
+    discard_backing_synced(dir, mut cuts)?
+    .Empty
 }
 
 priv fn install_with(
@@ -552,7 +579,7 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
         if prior is .Some(old) && old.log_gen > 0 {
             detach_shared_backing(dir, mut detached)?
         }
-        GenesisBacking {}
+        GenesisBacking.Unchanged
     }
     let entries: Vec<HeadEntry> = if !(target.head is .Default) {
         let .Some(old) = prior else { fail DiskFault.Corrupt }
@@ -565,10 +592,10 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
         prior, store, target.head, target.expected_head, mut entries, .Superseded,
     )?
     let excluded: Vec<blood_core.ContentDigest> = []
-    let addresses = if !backing.mounted && backing.skip == 0 {
-        ordered_addresses(store.pages.staged())
-    } else {
-        overlay_addresses(store, backing.skip, backing.pin_kind, mut excluded)?
+    let addresses = match backing {
+        .Unchanged | .Empty => ordered_addresses(store.pages.staged())
+        .Mounted(kind) => overlay_addresses(store, 0u64, kind, mut excluded)?
+        .Pinned { skip, .. } => overlay_addresses(store, skip, .Private, mut excluded)?
     }
     let batch = stream_publication(
         part_path(dir, layout(prior), "objects"), store, prior, target.history_len,
@@ -581,12 +608,16 @@ needs { std.sys.Fs, std.sys.Process } fails { DiskFault, std.sys.IoError } {
     if prior is .Some(_) { sweep_checkpoint_temps(dir) }
     let anchor = batch.next
     let frame = move batch.frame
-    let pin_kind = backing.pin_kind
-    let pinned = match move backing.pinned_raw {
-        .Some((bytes, ranges)) => Option<PinnedBacking>.Some(
-            PinnedBacking { bytes: move bytes, ranges: move ranges, excluded: move excluded },
+    let (pinned, pin_kind) = match move backing {
+        .Unchanged => (Option<PinnedBacking>.None, GenesisPin.Unchanged)
+        .Empty => (Option<PinnedBacking>.None, GenesisPin.Private)
+        .Mounted(kind) => (Option<PinnedBacking>.None, kind)
+        .Pinned { bytes, ranges, .. } => (
+            Option<PinnedBacking>.Some(
+                PinnedBacking { bytes: move bytes, ranges: move ranges, excluded: move excluded },
+            ),
+            GenesisPin.Private,
         )
-        .None => Option<PinnedBacking>.None
     }
     (anchor, frame, pinned, pin_kind)
 }
@@ -622,25 +653,21 @@ priv fn parse_canonical_u64(bytes: [u8]) -> Option<u64> {
     if at != bytes.len { .None } else { .Some(val) }
 }
 
-/// Whether `name` matches the exact [[std.os.temp_name]] sibling grammar produced for a
-/// checkpoint incarnation part: `.(objects|journal).<inc>.blood-tmp-<pid>-<n>` with canonical
-/// `inc` in `1..=u32.MAX`, `pid` in `i32`, and `n` in `u64`. Never matches `.HEAD.blood-tmp-*`,
-/// `.backing.blood-tmp-*`, `.owner.info.blood-tmp-*`, or live `objects.<inc>`/`journal.<inc>`.
-priv fn is_checkpoint_temp_name(name: str) -> bool {
-    if !name.starts_with(".objects.") && !name.starts_with(".journal.") { return false }
-    let raw = std.bytes.of_str(name)
-    let bytes = raw.view_of()
-    let inc_start: u64 = 9u64
-    let inc_end: u64 = inc_start
-    while inc_end < bytes.len && bytes[inc_end] != 46u8 { inc_end += 1u64 }
-    let .Some(inc) = parse_canonical_u64(bytes[inc_start..inc_end]) else { return false }
-    if inc < 1u64 || inc > std.u32.MAX.to_u64() { return false }
+/// Whether `bytes` is a canonical checkpoint incarnation number in `1..=u32.MAX`.
+priv fn is_checkpoint_incarnation(bytes: [u8]) -> bool {
+    let .Some(inc) = parse_canonical_u64(bytes) else { return false }
+    inc >= 1u64 && inc <= std.u32.MAX.to_u64()
+}
+
+/// Whether `bytes` matches the exact `.blood-tmp-<pid>-<n>` suffix from [[std.os.temp_name]]
+/// with canonical `pid` in `i32` and `n` in `u64`.
+priv fn is_blood_tmp_tail(bytes: [u8]) -> bool {
     let tag = b".blood-tmp-"
-    if bytes.len - inc_end <= tag.len { return false }
+    if bytes.len <= tag.len { return false }
     for i in 0..tag.len {
-        if bytes[inc_end + i] != tag[i] { return false }
+        if bytes[i] != tag[i] { return false }
     }
-    let rest = bytes[inc_end + tag.len..bytes.len]
+    let rest = bytes[tag.len..bytes.len]
     let neg = rest[0u64] == 45u8
     let pid_start: u64 = if neg { 1u64 } else { 0u64 }
     let dash: u64 = pid_start
@@ -653,6 +680,21 @@ priv fn is_checkpoint_temp_name(name: str) -> bool {
         return false
     }
     parse_canonical_u64(rest[dash + 1u64..rest.len]) is .Some(_)
+}
+
+/// Whether `name` matches the exact [[std.os.temp_name]] sibling grammar produced for a
+/// checkpoint incarnation part: `.(objects|journal).<inc>.blood-tmp-<pid>-<n>` with canonical
+/// `inc` in `1..=u32.MAX`, `pid` in `i32`, and `n` in `u64`. Never matches `.HEAD.blood-tmp-*`,
+/// `.backing.blood-tmp-*`, `.owner.info.blood-tmp-*`, or live `objects.<inc>`/`journal.<inc>`.
+priv fn is_checkpoint_temp_name(name: str) -> bool {
+    if !name.starts_with(".objects.") && !name.starts_with(".journal.") { return false }
+    let raw = std.bytes.of_str(name)
+    let bytes = raw.view_of()
+    let inc_start: u64 = 9u64
+    let inc_end: u64 = inc_start
+    while inc_end < bytes.len && bytes[inc_end] != 46u8 { inc_end += 1u64 }
+    is_checkpoint_incarnation(bytes[inc_start..inc_end])
+        && is_blood_tmp_tail(bytes[inc_end..bytes.len])
 }
 
 /// Best-effort removal of orphaned or superseded checkpoint staging temps in `dir`.
