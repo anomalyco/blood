@@ -409,3 +409,483 @@ test "admit_image_buffered buffers lazy std prefix and verifies slot blob_id on 
         }
     }
 }
+
+@derive(Copy)
+priv struct BatchIoCounts {
+    priv reads: u64 = 0u64
+    priv bytes: u64 = 0u64
+    priv stats: u64 = 0u64
+    priv drift_on_stat: u64 = 0u64
+}
+
+priv layer BatchIoSpyFs(
+    counts: std.sync.Shared<std.sync.Mutex<BatchIoCounts>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn read_at(
+        fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes,
+    ) -> u64 fails { std.sys.IoError } {
+        let got = std.sys.Fs.read_at(fd, at, len, mut into)?
+        std.sync.Shared.with_mutex<BatchIoCounts, ()>(counts, { mut c =>
+            c.reads += 1u64
+            c.bytes += got
+        })
+        got
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        let drift = std.sync.Shared.with_mutex<BatchIoCounts, bool>(counts, { mut c =>
+            c.stats += 1u64
+            c.drift_on_stat != 0u64 && c.stats == c.drift_on_stat
+        })
+        if drift { st.inode += 1u64 }
+        st
+    }
+    ..
+}
+
+priv fn reset_batch_spy(
+    counts: std.sync.Shared<std.sync.Mutex<BatchIoCounts>>, drift_on_stat: u64,
+) {
+    std.sync.Shared.with_mutex<BatchIoCounts, ()>(counts, { mut c =>
+        c = BatchIoCounts { drift_on_stat }
+    })
+}
+
+priv fn read_batch_spy(
+    counts: std.sync.Shared<std.sync.Mutex<BatchIoCounts>>,
+) -> BatchIoCounts {
+    std.sync.Shared.with_mutex<BatchIoCounts, BatchIoCounts>(counts, { mut c => c })
+}
+
+priv fn batch_admit_corrupt(
+    mut s: Session, mut bfd: Option<std.os.Fd>, missing: [blood_core.ContentDigest],
+) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    try {
+        admit_std_backing_batch(mut s, mut bfd, missing)?
+        false
+    } catch {
+        DiskFault.Corrupt => true
+        err => fail err
+    }
+}
+
+test "sealed std backing coalesces single-frame and batched reads and fails closed" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/bb-seed", 11, "other", mut cuts)?
+        let seed = recover_tip("/bb-seed")?
+        let edits: Vec<blood_core.EditOp> = []
+        let shared: Set<blood_core.DraftId> = []
+        let small_n = 28u64
+        for i in 0u64..small_n {
+            let body = Vec.filled(64u64, (i + 1u64).to_u8())
+            edits.push(k2_create(i.to_u32(), "small_${i}", move body, []))
+            let _ = shared.insert(blood_core.DraftId { index: i.to_u32() })
+        }
+        // Duplicate form body, empty form, 3 frames above STD_FRAME_READAHEAD, and 2 >32 KiB
+        // fillers so batching exercises dedup, empty, overflow, and isolated gap-split slots.
+        let extras: Vec<(str, Vec<u8>)> = [
+            ("dup_small", Vec.filled(64u64, 1u8)),
+            ("empty_form", Vec.new<u8>()),
+            ("large_0", Vec.filled(STD_FRAME_READAHEAD + 512u64, 0x61u8)),
+            ("large_1", Vec.filled(STD_FRAME_READAHEAD + 512u64, 0x62u8)),
+            ("large_2", Vec.filled(STD_FRAME_READAHEAD + 512u64, 0x63u8)),
+            ("filler_0", Vec.filled(STD_BATCH_GAP_MAX + 8192u64, 0x71u8)),
+            ("filler_1", Vec.filled(STD_BATCH_GAP_MAX + 8192u64, 0x72u8)),
+        ]
+        for k in 0u64..extras.len() {
+            let idx = (small_n + k).to_u32()
+            edits.push(k2_create(idx, extras[k].0.clone(), extras[k].1.clone(), []))
+            let _ = shared.insert(blood_core.DraftId { index: idx })
+        }
+        let .Ok(base) = seed.prepare_layers(edits, shared, 29)? else { fail damaged() }
+        let key = blood_core.digest("test.seal", b"batch-v1")
+        std.sys.Fs.make_dir_all("/bb-cache")?
+        seed.save_genesis("/bb-cache", key, 29, base.id().root)?
+
+        let small_blobs: Vec<blood_core.ContentDigest> = []
+        for i in 0u64..small_n {
+            let id = blood_core.DefId { hi: 29, lo: i + 1u64 }
+            let def = seed.store.pages.definition(base, id)? ?? fail damaged()
+            small_blobs.push(def.content.blob)
+        }
+        let empty_id = blood_core.DefId { hi: 29, lo: small_n + 2u64 }
+        let empty_def = seed.store.pages.definition(base, empty_id)? ?? fail damaged()
+        let empty_blob = empty_def.content.blob
+        let large_blobs: Vec<blood_core.ContentDigest> = []
+        for k in 0u64..3u64 {
+            let id = blood_core.DefId { hi: 29, lo: small_n + 3u64 + k }
+            let def = seed.store.pages.definition(base, id)? ?? fail damaged()
+            large_blobs.push(def.content.blob)
+        }
+
+        // Publish an app pinned via digest-only backing.seal.
+        let bk = StdBacking.new(.Some("/bb-cache"))
+        initialize("/bb-app", 7, "main", mut cuts)?
+        let app = recover_tip("/bb-app", bk)?
+        let .Ok(_) = app.prepare_genesis(
+            StdGenesis.open_lazy("/bb-cache", key, 29)?,
+            [k2_create(0, "main", [9u8], [])],
+        )? else { fail damaged() }
+        app.publish(mut cuts)?
+        assert std.sys.Fs.exists("/bb-app/backing.seal")?
+
+        let spy = std.sync.Shared.new_mutex(BatchIoCounts {})
+        defer std.sync.Shared.release_mutex(move spy)
+
+        // 1. Single-frame readahead: small and empty take 1 read_at; >4088 B takes 2 read_at.
+        let s1 = recover_tip("/bb-app", bk)?
+        let bfd1: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd1)
+        s1.load_backing_page(mut bfd1, small_blobs[0])?
+        reset_batch_spy(spy, 0u64)
+        provide { BatchIoSpyFs(spy) } { s1.load_backing_page(mut bfd1, small_blobs[1])? }
+        let c_small = read_batch_spy(spy)
+        assert c_small.reads == 1u64 && c_small.stats == 2u64
+        reset_batch_spy(spy, 0u64)
+        provide { BatchIoSpyFs(spy) } { s1.load_backing_page(mut bfd1, empty_blob)? }
+        let c_empty = read_batch_spy(spy)
+        assert c_empty.reads == 1u64 && c_empty.stats == 2u64
+        reset_batch_spy(spy, 0u64)
+        provide { BatchIoSpyFs(spy) } { s1.load_backing_page(mut bfd1, large_blobs[0])? }
+        let c_large = read_batch_spy(spy)
+        assert c_large.reads == 2u64 && c_large.stats == 2u64
+        assert s1.store.pages.bytes(large_blobs[0])? == seed.store.pages.bytes(large_blobs[0])?
+        std.sys.Fs.write("/bb-zero-frame", Vec.filled(BACKING_PACK_FIRST_PAYLOAD, 0u8))?
+        let zfd = std.sys.Fs.open("/bb-zero-frame", .Read)?
+        defer std.sys.close_quiet(move zfd)
+        let zlen = read_std_prefix_frame_raw(zfd, BACKING_PACK_HEADER, BACKING_PACK_FIRST_PAYLOAD)?
+        assert zlen.len() == 0u64
+
+        // 2. Coalesced overflow pair: a large frame trailing a nearby small frame in one run.
+        let .Some(g1) = s1.std_backing_index else { fail damaged() }
+        let pair: Option<(blood_core.ContentDigest, blood_core.ContentDigest)> = .None
+        for lb in large_blobs.view_of() {
+            let .Some((lat, _)) = std_index_slot(g1, g1.stamp.len, lb)? else { fail damaged() }
+            for sb in small_blobs.view_of() {
+                let .Some((sat, _)) = std_index_slot(g1, g1.stamp.len, sb)? else { fail damaged() }
+                if sat < lat && lat - sat <= STD_BATCH_GAP_MAX {
+                    pair = .Some((sb, lb))
+                    break
+                }
+            }
+            if pair is .Some(_) { break }
+        }
+        let (pred_h, over_h) = pair ?? fail damaged()
+        let s_ov = recover_tip("/bb-app", bk)?
+        let bfd_ov: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd_ov)
+        let warm_h = if small_blobs[0] != pred_h { small_blobs[0] } else { small_blobs[1] }
+        s_ov.load_backing_page(mut bfd_ov, warm_h)?
+        reset_batch_spy(spy, 0u64)
+        provide { BatchIoSpyFs(spy) } {
+            admit_std_backing_batch(mut s_ov, mut bfd_ov, [pred_h, over_h])?
+        }
+        let c_ov = read_batch_spy(spy)
+        assert c_ov.stats == 2u64 && c_ov.reads == 2u64
+        assert s_ov.store.pages.bytes(over_h)? == seed.store.pages.bytes(over_h)?
+
+        // 3. Full batch: 1 pre + 1 post stat_fd, coalesced reads, exact bytes, backing_admitted.
+        let batch: Vec<blood_core.ContentDigest> = []
+        for i in 1u64..small_n { batch.push(small_blobs[i]) }
+        batch.push(empty_blob)
+        for lb in large_blobs.view_of() { batch.push(lb) }
+        batch.sort_unstable_by { a, b => digest_order(a, b) }
+        let s2 = recover_tip("/bb-app", bk)?
+        let bfd2: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd2)
+        s2.load_backing_page(mut bfd2, small_blobs[0])?
+        let objs_before = s2.reads.objects
+        reset_batch_spy(spy, 0u64)
+        provide { BatchIoSpyFs(spy) } {
+            admit_std_backing_batch(mut s2, mut bfd2, batch.view_of())?
+        }
+        let c_batch = read_batch_spy(spy)
+        assert c_batch.stats == 2u64 && c_batch.reads < batch.len() / 2u64
+        assert s2.reads.objects == objs_before
+        for h in batch.view_of() {
+            assert s2.store.pages.backing_admitted.contains(h)
+            assert s2.store.pages.bytes(h)? == seed.store.pages.bytes(h)?
+        }
+
+        // 4. End-to-end admit_image batches sealed misses;
+        //    missing std_backing_dir still reports Unavailable through load_backing_or_fail.
+        let s_img = recover_tip("/bb-app", bk)?
+        reset_batch_spy(spy, 0u64)
+        let img_ok = provide { BatchIoSpyFs(spy) } { s_img.admit_image() }
+        let c_img = read_batch_spy(spy)
+        assert img_ok && c_img.stats < small_n
+        for h in batch.view_of() {
+            assert s_img.store.pages.backing_admitted.contains(h)
+        }
+        let s_unavail = recover_tip("/bb-app")?
+        let unavail = try {
+            let _ = s_unavail.admit_catalog()?
+            false
+        } catch {
+            DiskFault.Unavailable => true
+            err => fail err
+        }
+        assert unavail
+
+        // 5. Post-read stat_fd drift and absent digest both fail closed without mutating pages.
+        let s_drift = recover_tip("/bb-app", bk)?
+        let bfd_d: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd_d)
+        s_drift.load_backing_page(mut bfd_d, small_blobs[0])?
+        reset_batch_spy(spy, 2u64)
+        let drifted = provide { BatchIoSpyFs(spy) } {
+            batch_admit_corrupt(mut s_drift, mut bfd_d, batch.view_of())?
+        }
+        assert drifted
+        for h in batch.view_of() {
+            assert !s_drift.store.pages.objects.contains(h)
+            assert !s_drift.store.pages.backing_admitted.contains(h)
+        }
+        let with_absent = [small_blobs[1], blood_core.digest("test.missing", b"nope")]
+        assert batch_admit_corrupt(mut s_drift, mut bfd_d, with_absent)?
+        assert !s_drift.store.pages.objects.contains(small_blobs[1])
+
+        // 6. Redirected slot in a later overflow job fails closed for the entire backing chunk
+        //    (leaving the valid earlier job's pred_h unadmitted) and for admit_image.
+        let orig_meta = std.sys.Fs.read("/bb-cache/genesis.k2")?
+        let d_bad = decode_std_directory(orig_meta, key, 29)?
+        let bad_target = if small_blobs[small_n - 1u64] != pred_h {
+            small_blobs[small_n - 1u64]
+        } else { small_blobs[small_n - 2u64] }
+        let bad_src = over_h
+        let tc_opt: Option<u64> = .None
+        let sc_opt: Option<u64> = .None
+        for slot in 0..d_bad.slots.len() / STD_SLOT_BYTES {
+            let base_at = slot * STD_SLOT_BYTES
+            let at = base_at + STD_SLOT_CELL_OFFSET
+            if std.bytes.load_u64_le(d_bad.slots.view_of(), at) == 0u64 { continue }
+            let sh = blood_core.ContentDigest.load_le(d_bad.slots.view_of(), base_at)
+            if sh == .Some(bad_target) { tc_opt = .Some(at) }
+            if sh == .Some(bad_src) { sc_opt = .Some(at) }
+        }
+        let (tc, sc) = (tc_opt ?? fail damaged(), sc_opt ?? fail damaged())
+        let src_cell = std.bytes.load_u64_le(d_bad.slots.view_of(), sc)
+        std.bytes.store_u64_le(mut d_bad.slots.items, tc, src_cell)
+        std.sys.Fs.write(
+            "/bb-cache/genesis.k2", envelope(STD_DIRECTORY_DOMAIN, blood_core.packed(d_bad)),
+        )?
+        let s_bad = recover_tip("/bb-app", bk)?
+        let bfd_b: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd_b)
+        s_bad.load_backing_page(mut bfd_b, warm_h)?
+        reset_batch_spy(spy, 0u64)
+        let pair_corrupt = provide { BatchIoSpyFs(spy) } {
+            batch_admit_corrupt(mut s_bad, mut bfd_b, [pred_h, bad_target])?
+        }
+        let c_bad = read_batch_spy(spy)
+        assert pair_corrupt && c_bad.stats == 2u64 && c_bad.reads == 2u64
+        assert !s_bad.store.pages.objects.contains(pred_h)
+        assert !s_bad.store.pages.backing_admitted.contains(pred_h)
+        assert !s_bad.store.pages.objects.contains(bad_target)
+        assert batch_admit_corrupt(mut s_bad, mut bfd_b, batch.view_of())?
+        for h in batch.view_of() {
+            if h == warm_h { continue }
+            assert !s_bad.store.pages.objects.contains(h)
+            assert !s_bad.store.pages.backing_admitted.contains(h)
+        }
+        let s_bad_img = recover_tip("/bb-app", bk)?
+        assert !s_bad_img.admit_image()
+    }
+}
+
+test "admit_delta_between batches sealed std backing reads per BFS level and fails closed" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/diff-seed", 11, "other", mut cuts)?
+        let seed = recover_tip("/diff-seed")?
+        let std_edits: Vec<blood_core.EditOp> = []
+        let shared: Set<blood_core.DraftId> = []
+        let std_count = 128u64
+        for i in 0u64..std_count {
+            let body = Vec.filled(32u64, ((i % 251u64) + 1u64).to_u8())
+            std_edits.push(k2_create(i.to_u32(), "std_item_${i}", move body, []))
+            let _ = shared.insert(blood_core.DraftId { index: i.to_u32() })
+        }
+        let .Ok(base) = seed.prepare_layers(std_edits, shared, 29)? else { fail damaged() }
+        let key = blood_core.digest("test.seal", b"diff-batch-v1")
+        std.sys.Fs.make_dir_all("/diff-cache")?
+        seed.save_genesis("/diff-cache", key, 29, base.id().root)?
+
+        let backing = StdBacking.new(.Some("/diff-cache"))
+        initialize("/diff-app", 7, "main", mut cuts)?
+        let app = recover_tip("/diff-app", backing)?
+        let app_edits: Vec<blood_core.EditOp> = []
+        let app_count = 48u64
+        for i in 0u64..app_count {
+            let body = Vec.filled(24u64, ((i % 251u64) + 1u64).to_u8())
+            app_edits.push(k2_create(i.to_u32(), "app_item_${i}", move body, []))
+        }
+        let .Ok(_) = app.prepare_genesis(
+            StdGenesis.open_lazy("/diff-cache", key, 29)?,
+            app_edits,
+        )? else { fail damaged() }
+        app.publish(mut cuts)?
+
+        let spy = std.sync.Shared.new_mutex(BatchIoCounts {})
+        defer std.sync.Shared.release_mutex(move spy)
+
+        // One admit_batch for [base.indexes, tip.indexes] plus at most TREE_DEPTH + 1 shared
+        // BFS levels across all five trees (each fits in one flush chunk in this fixture): at
+        // most 2 stat_fd calls per batch instead of 2 per admitted backing page.
+        let reopened = recover_tip("/diff-app", backing)?
+        let fd = read_part(reopened.dir, reopened.anchor.format, "objects")?
+        defer std.sys.close_quiet(move fd)
+        let bfd: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd)
+        assert resolve_backing_route(mut reopened, mut bfd)? is .Sealed
+        reset_batch_spy(spy, 0u64)
+        let delta = provide { BatchIoSpyFs(spy) } {
+            reopened.admit_delta_between(fd, mut bfd, base)?
+        }
+        let counts = read_batch_spy(spy)
+        let admitted = reopened.store.pages.backing_admitted.len()
+        assert delta.events.len() == app_count
+        assert admitted >= 16u64
+        assert counts.stats <= (TREE_DEPTH + 2u64) * 2u64
+        assert counts.stats < admitted
+        let nodes_after = reopened.reads().delta_nodes
+        assert nodes_after >= admitted
+
+        // Equal-endpoint diff is a no-op with zero extra I/O and unchanged delta_nodes.
+        let tip = reopened.current()
+        reset_batch_spy(spy, 0u64)
+        let empty = provide { BatchIoSpyFs(spy) } {
+            reopened.admit_delta_between(fd, mut bfd, tip)?
+        }
+        let empty_counts = read_batch_spy(spy)
+        assert empty.events.len() == 0u64 && empty.touched.len() == 0u64
+        assert empty_counts.reads == 0u64 && empty_counts.stats == 0u64
+        assert reopened.reads().delta_nodes == nodes_after
+
+        // End-to-end backing_genesis_delta matches the exact Changes produced above.
+        let via_genesis = recover_tip("/diff-app", backing)?
+        let .Some((got_base, got_delta)) =
+            via_genesis.backing_genesis_delta(key, 29, "/diff-cache", base.id())
+        else { fail damaged() }
+        assert got_base.id() == base.id()
+        assert got_delta.events == delta.events && got_delta.touched == delta.touched
+
+        // Stamp drift during a batched BFS level fails closed with DiskFault.Corrupt.
+        let drifted_session = recover_tip("/diff-app", backing)?
+        let dfd = read_part(drifted_session.dir, drifted_session.anchor.format, "objects")?
+        defer std.sys.close_quiet(move dfd)
+        let dbfd: Option<std.os.Fd> = .None
+        defer close_backing_fd(move dbfd)
+        assert resolve_backing_route(mut drifted_session, mut dbfd)? is .Sealed
+        reset_batch_spy(spy, 4u64)
+        let drifted = provide { BatchIoSpyFs(spy) } {
+            try {
+                let _ = drifted_session.admit_delta_between(dfd, mut dbfd, base)?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                err => fail err
+            }
+        }
+        assert drifted
+    }
+}
+
+test "admit_batch skips whole-block read when dense wants share a block with a large payload" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Process.Test } {
+        let cuts = Cuts {}
+        initialize("/big-blk", 23, "main", mut cuts)?
+        let writer = recover_tip("/big-blk")?
+        let small_count = 60u64
+        let filler_len = ADMIT_WHOLE_BLOCK_DENSE_BYTES * 2u64
+        let ops: Vec<blood_core.EditOp> = []
+        for i in 0u64..small_count {
+            let body = Vec.filled(64u64, ((i % 251u64) + 1u64).to_u8())
+            ops.push(k2_create(i.to_u32(), "tiny_${i}", move body, []))
+        }
+        ops.push(k2_create(small_count.to_u32(), "huge_a", Vec.filled(filler_len, 0x41u8), []))
+        let huge_b_idx = (small_count + 1u64).to_u32()
+        ops.push(k2_create(huge_b_idx, "huge_b", Vec.filled(filler_len, 0x42u8), []))
+        let .Ok(snap) = writer.prepare(writer.current(), move ops)? else { fail damaged() }
+        writer.publish(mut cuts)?
+        let seg_idx = writer.durable.frames.len() - 1u64
+        // Publish a second tiny commit so recover_tip loads the newer frame's roots and leaves
+        // the oversized block's locator index in seg_idx genuinely uncached.
+        let tip_ops: Vec<blood_core.EditOp> = [k2_create(0u32, "tip_marker", [1u8], [])]
+        let .Ok(_) = writer.prepare(writer.current(), move tip_ops)? else { fail damaged() }
+        writer.publish(mut cuts)?
+
+        let huge_a = (writer.store.pages.definition(
+            snap, blood_core.DefId { hi: 23u64, lo: small_count + 1u64 },
+        )? ?? fail damaged()).content.blob
+        let huge_b = (writer.store.pages.definition(
+            snap, blood_core.DefId { hi: 23u64, lo: small_count + 2u64 },
+        )? ?? fail damaged()).content.blob
+
+        // Locate an oversized (> ADMIT_WHOLE_BLOCK_DENSE_BYTES) block holding >= 32 small rows
+        // via a separate probe session so `reader` stays completely cold.
+        let probe = recover_tip("/big-blk")?
+        let pfd = read_part(probe.dir, probe.anchor.format, "objects")?
+        defer std.sys.close_quiet(move pfd)
+        assert probe.durable.frames.len() == seg_idx + 2u64
+        let n_blocks = probe.durable.frames[seg_idx].directory.len()
+        let prev_end = probe.durable.frames[seg_idx].start
+        let target_wants: Vec<blood_core.ContentDigest> = []
+        let target_index = blood_core.ContentDigest.zero()
+        for bi in 0u64..n_blocks {
+            let blk = probe.durable.frames[seg_idx].directory[bi]
+            let total = (blk.index.at - prev_end) + blk.index.len
+            if total > ADMIT_WHOLE_BLOCK_DENSE_BYTES && target_wants.len() < 32u64 {
+                admit_load_block_index(mut probe, pfd, blk, prev_end, .None)?
+                if probe.durable.blocks.get_view(blk.index.address) is .Some(rows) {
+                    let small_in_blk: Vec<blood_core.ContentDigest> = []
+                    for row in rows.view_of() {
+                        if row.len <= 1024u64 && row.address != huge_a && row.address != huge_b {
+                            small_in_blk.push(row.address)
+                        }
+                    }
+                    if small_in_blk.len() >= 32u64 {
+                        target_wants = move small_in_blk
+                        target_index = blk.index.address
+                    }
+                }
+            }
+            prev_end = blk.index.at + blk.index.len
+        }
+        assert target_wants.len() >= 32u64
+
+        let spy = std.sync.Shared.new_mutex(BatchIoCounts {})
+        defer std.sync.Shared.release_mutex(move spy)
+        let reader = recover_tip("/big-blk")?
+        assert !reader.durable.blocks.contains(target_index)
+        target_wants.sort_unstable_by { a, b => digest_order(a, b) }
+        let fd = read_part(reader.dir, reader.anchor.format, "objects")?
+        defer std.sys.close_quiet(move fd)
+        let n_wants = target_wants.len()
+        let st = AdmitBatchState { done: Vec.filled(n_wants, false), rem: n_wants, width: 4u64 }
+        let before_bytes = reader.reads.bytes
+        provide { BatchIoSpyFs(spy) } {
+            admit_batch_segment(mut reader, fd, seg_idx, target_wants.view_of(), mut st)?
+            flush_admit_jobs(mut reader, mut st)?
+        }
+        assert st.rem == 0u64 && reader.durable.blocks.contains(target_index)
+        let io = read_batch_spy(spy)
+        assert io.bytes < filler_len && io.bytes <= ADMIT_WHOLE_BLOCK_DENSE_BYTES
+        assert reader.reads.bytes - before_bytes < filler_len
+        for h in target_wants.view_of() { assert reader.store.pages.has(h) }
+        assert !reader.store.pages.has(huge_a) && !reader.store.pages.has(huge_b)
+
+        // End-to-end admit_delta from genesis also skips the unrelated 512 KiB form blobs.
+        let delta_reader = recover_tip("/big-blk")?
+        assert !delta_reader.durable.blocks.contains(target_index)
+        reset_batch_spy(spy, 0u64)
+        provide { BatchIoSpyFs(spy) } {
+            delta_reader.admit_delta(genesis().id())?
+        }
+        let delta_io = read_batch_spy(spy)
+        assert delta_io.bytes < filler_len
+        assert !delta_reader.store.pages.has(huge_a) && !delta_reader.store.pages.has(huge_b)
+    }
+}

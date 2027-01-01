@@ -1,11 +1,12 @@
 // Regression tests for shared-module `openWindow`, refcounted `ensureLiveRegions`,
-// and `start()` embedding options (`wasm`, `open`, `wheel`).
+// `start()` embedding options (`wasm`, `open`, `wheel`), and `renderer()` options (`backend`, `wgslUrl`, `device`).
 // Run directly with `bun pkg/ui/web/js/embed_test.js` (also imported by `replay.js`).
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
 import { EV } from './abi.js'
 import { isWasmSource, openWindow } from './window.js'
 import { ensureLiveRegions, start } from './host.js'
+import { isUrlObject, normalizeRendererOptions, renderer } from './render.js'
 import { emitEvent, makeFakeWasm, makeMockDom } from './test_fixtures.js'
 
 const EMPTY_WASM = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
@@ -18,8 +19,8 @@ const foreignModule = bytes => vm.runInNewContext(`new WebAssembly.Module(new Ui
 const foreignBuffer = () => vm.runInNewContext('new ArrayBuffer(8)')
 const foreignView = () => vm.runInNewContext('new Uint8Array(8)')
 
-function makeDoc() {
-  const { doc, root, makeEl } = makeMockDom()
+function makeDoc(opts) {
+  const { doc, root, makeEl } = makeMockDom(opts)
   const head = makeEl('head')
   const body = makeEl('body')
   root.appendChild(head)
@@ -200,6 +201,37 @@ function makeDemoWasm(overrides = {}) {
   }
 }
 
+function mountSurface(dataset = {}, docOpts) {
+  const { doc, body, makeEl } = makeDoc(docOpts)
+  const surface = makeEl('div', 'surface')
+  surface.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 120 })
+  Object.assign(surface.dataset, dataset)
+  const access = makeEl('div', 'access')
+  const btn = makeEl('button')
+  access.appendChild(btn)
+  surface.appendChild(makeEl('canvas', 'back'))
+  surface.appendChild(makeEl('canvas', 'labels'))
+  surface.appendChild(access)
+  body.appendChild(surface)
+  return { doc, body, makeEl, surface, btn }
+}
+
+function installHostEnv(setG, dataset = {}, { docOpts, instantiate } = {}) {
+  const env = mountSurface(dataset, docOpts)
+  const demo = makeDemoWasm()
+  setG('document', env.doc)
+  setG('window', env.makeEl('window'))
+  setG('devicePixelRatio', 1)
+  setG('matchMedia', () => ({ matches: false }))
+  setG('requestAnimationFrame', () => 1)
+  setG('cancelAnimationFrame', () => {})
+  setG('ResizeObserver', class { observe() {} disconnect() {} })
+  WebAssembly.instantiate = instantiate
+    ? src => instantiate(src, demo)
+    : async () => ({ exports: demo.fake.exports })
+  return { ...env, ...demo }
+}
+
 // 3. start() validates options before mutating DOM, forwards wasm (incl. foreign-realm Module,
 //    foreign-realm ArrayBuffer, and URL string) and open, and honors wheel modes & data-wheel.
 {
@@ -211,45 +243,23 @@ function makeDemoWasm(overrides = {}) {
   const origInst = WebAssembly.instantiate
   const setG = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true })
 
-  function mountSurface(dataset = {}) {
-    const { doc, body, makeEl } = makeDoc()
-    const surface = makeEl('div', 'surface')
-    surface.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 120 })
-    Object.assign(surface.dataset, dataset)
-    const access = makeEl('div', 'access')
-    const btn = makeEl('button')
-    access.appendChild(btn)
-    surface.appendChild(makeEl('canvas', 'back'))
-    surface.appendChild(makeEl('canvas', 'labels'))
-    surface.appendChild(access)
-    body.appendChild(surface)
-    return { doc, body, makeEl, surface, btn }
-  }
-
   async function withHost(dataset, opts, fn) {
-    const env = mountSurface(dataset)
     const fetches = []
-    const demo = makeDemoWasm()
-    setG('document', env.doc)
-    setG('window', env.makeEl('window'))
+    const env = installHostEnv(setG, dataset, {
+      instantiate: async (src, demo) => (
+        src === mod || src === fMod
+          ? { exports: demo.fake.exports }
+          : { module: mod, instance: { exports: demo.fake.exports } }
+      ),
+    })
     setG('navigator', {})
-    setG('devicePixelRatio', 1)
-    setG('matchMedia', () => ({ matches: false }))
-    setG('requestAnimationFrame', () => 1)
-    setG('cancelAnimationFrame', () => {})
-    setG('ResizeObserver', class { observe() {} disconnect() {} })
     setG('fetch', async url => {
       fetches.push(String(url))
       return { ok: true, arrayBuffer: async () => EMPTY_WASM.buffer.slice(0) }
     })
-    WebAssembly.instantiate = async src => (
-      src === mod || src === fMod
-        ? { exports: demo.fake.exports }
-        : { module: mod, instance: { exports: demo.fake.exports } }
-    )
     const stop = await start(opts)
     try {
-      await fn({ ...env, fetches, ...demo })
+      await fn({ ...env, fetches })
     } finally {
       stop()
     }
@@ -316,4 +326,352 @@ function makeDemoWasm(overrides = {}) {
   }
 }
 
-console.log('embed_test: ok (3 groups)')
+// 4. renderer() and start() validate and honor `backend`, `wgslUrl`, and borrowed `device`.
+{
+  const keys = ['document', 'window', 'navigator', 'fetch', 'GPUBufferUsage', 'matchMedia', 'requestAnimationFrame', 'cancelAnimationFrame', 'ResizeObserver', 'devicePixelRatio']
+  const saved = Object.fromEntries(keys.map(k => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
+  const origWarn = console.warn
+  const origInst = WebAssembly.instantiate
+  const setG = (k, v) => Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true })
+
+  function makeMockDevice({ failBindGroup = false } = {}) {
+    const state = {
+      destroyed: 0, buffersCreated: 0, buffersDestroyed: 0,
+      lostThenCalls: 0, lostReactions: [], resolveLost: null,
+    }
+    const lostPromise = new Promise(r => { state.resolveLost = r })
+    const device = {
+      createShaderModule() { return {} },
+      async createRenderPipelineAsync() { return { getBindGroupLayout() { return {} } } },
+      createBuffer() {
+        state.buffersCreated++
+        let freed = false
+        return { destroy() { if (!freed) { freed = true; state.buffersDestroyed++ } } }
+      },
+      createBindGroup() {
+        if (failBindGroup) throw Error('bind group failed')
+        return {}
+      },
+      queue: { writeBuffer() {}, submit() {} },
+      destroy() { state.destroyed++ },
+      lost: {
+        then(onFulfilled, onRejected) {
+          state.lostThenCalls++
+          const p = lostPromise.then(onFulfilled, onRejected)
+          state.lostReactions.push(p)
+          return p
+        },
+      },
+    }
+    return { device, state }
+  }
+
+  function makeCanvas({ webgpu = true, onUnconfigure = () => {}, onConfigure = () => {} } = {}) {
+    const ctx2d = { setTransform() {}, clearRect() {}, save() {}, restore() {} }
+    const node = {
+      width: 100,
+      height: 100,
+      cloneNode() { return makeCanvas({ webgpu: false }) },
+      replaceWith() {},
+      getContext(kind) {
+        if (kind === '2d') return ctx2d
+        if (kind === 'webgpu' && webgpu) {
+          return {
+            configure() { onConfigure() },
+            unconfigure() { onUnconfigure() },
+            getCurrentTexture() { return { createView() { return {} } } },
+          }
+        }
+        return null
+      },
+    }
+    return node
+  }
+
+  const flushMicrotasks = async () => { await Promise.resolve(); await Promise.resolve() }
+
+  try {
+    setG('GPUBufferUsage', { UNIFORM: 1, STORAGE: 2, COPY_DST: 4 })
+    let adapterCalls = 0
+    let fetches = []
+    let warns = []
+    let owned = null
+    console.warn = (...args) => { warns.push(args.join(' ')) }
+    setG('fetch', async url => {
+      fetches.push(String(url))
+      return { ok: true, async text() { return '' }, async arrayBuffer() { return EMPTY_WASM.buffer.slice(0) } }
+    })
+    const installGpu = () => setG('navigator', {
+      gpu: {
+        async requestAdapter() {
+          adapterCalls++
+          return { async requestDevice() { owned = makeMockDevice(); return owned.device } }
+        },
+        getPreferredCanvasFormat() { return 'bgra8unorm' },
+      },
+    })
+    const reset = () => { adapterCalls = 0; fetches = []; warns = []; owned = null; installGpu() }
+
+    // 4a. Validation rejects before entering WebGPU fallback try.
+    reset()
+    assert.equal(isUrlObject(new URL('https://example.test/ui.wgsl')), true)
+    assert.equal(isUrlObject({ href: 'https://example.test/ui.wgsl' }), false)
+    assert.deepEqual(normalizeRendererOptions(), { backend: 'auto', wgslUrl: undefined, device: undefined })
+    for (const bad of ['webgpu', '', null, 123, Symbol('b')]) {
+      await assert.rejects(() => renderer(makeCanvas(), () => {}, null, { backend: bad }), RangeError)
+    }
+    for (const bad of [null, 123, { href: 'https://example.test/a.wgsl' }]) {
+      await assert.rejects(() => renderer(makeCanvas(), () => {}, null, { wgslUrl: bad }), TypeError)
+    }
+    for (const bad of [null, 'gpu', 42, () => {}]) {
+      await assert.rejects(() => renderer(makeCanvas(), () => {}, null, { device: bad }), TypeError)
+    }
+    assert.equal(adapterCalls, 0)
+    assert.equal(fetches.length, 0)
+    assert.equal(warns.length, 0)
+
+    // 4b. backend: 'canvas2d' skips WebGPU, wgslUrl fetch, and warnings, and ignores device.
+    reset()
+    const ignored = makeMockDevice()
+    const [k2d, _d2d, stop2d] = await renderer(
+      makeCanvas(), () => assert.fail('unexpected fail'), makeCanvas(),
+      { backend: 'canvas2d', wgslUrl: 'https://example.test/hashed.wgsl', device: ignored.device },
+    )
+    assert.equal(k2d, 'Canvas 2D')
+    stop2d()
+    assert.equal(adapterCalls, 0)
+    assert.equal(fetches.length, 0)
+    assert.equal(warns.length, 0)
+    assert.equal(ignored.state.buffersCreated, 0)
+    assert.equal(ignored.state.destroyed, 0)
+
+    // 4c. wgslUrl accepts string and URL, and defaults to sibling ui.wgsl.
+    reset()
+    const [, , stopStr] = await renderer(makeCanvas(), () => {}, null, { wgslUrl: '/assets/ui-abc.wgsl' })
+    stopStr()
+    assert.deepEqual(fetches, ['/assets/ui-abc.wgsl'])
+    assert.equal(owned.state.destroyed, 1)
+
+    reset()
+    const urlObj = new URL('https://example.test/assets/ui-def.wgsl')
+    const [, , stopUrl] = await renderer(makeCanvas(), () => {}, null, { wgslUrl: urlObj })
+    stopUrl()
+    assert.deepEqual(fetches, [urlObj.href])
+
+    reset()
+    const [, , stopDef] = await renderer(makeCanvas(), () => {}, null)
+    stopDef()
+    assert.equal(fetches.length, 1)
+    assert.ok(fetches[0].endsWith('/ui.wgsl'))
+
+    // 4d. Borrowed device is shared without requestAdapter, attaches one pending `lost.then`
+    //     reaction across repeated mount/stop cycles, and is never destroyed on teardown.
+    reset()
+    const shared = makeMockDevice()
+    let staleFails = 0
+    for (let i = 0; i < 5; i++) {
+      const [k, , stop] = await renderer(makeCanvas(), () => { staleFails++ }, null, { device: shared.device })
+      assert.equal(k, 'WebGPU')
+      stop()
+    }
+    assert.equal(shared.state.lostThenCalls, 1)
+    assert.equal(shared.state.buffersCreated, 20)
+    assert.equal(shared.state.buffersDestroyed, 20)
+    let unconf1 = 0, unconf2 = 0, fail1 = 0, fail2 = 0, fail3 = 0
+    let stop3 = () => {}
+    const [ks1, , stop1] = await renderer(
+      makeCanvas({ onUnconfigure: () => unconf1++ }), () => { fail1++ },
+      makeCanvas({ onUnconfigure: () => unconf1++ }), { device: shared.device },
+    )
+    const [ks2, , stop2] = await renderer(
+      makeCanvas({ onUnconfigure: () => unconf2++ }), () => { fail2++; stop3() },
+      makeCanvas({ onUnconfigure: () => unconf2++ }), { device: shared.device },
+    )
+    const [, , s3] = await renderer(makeCanvas(), () => { fail3++ }, null, { device: shared.device })
+    stop3 = s3
+    assert.equal(ks1, 'WebGPU')
+    assert.equal(ks2, 'WebGPU')
+    assert.equal(adapterCalls, 0)
+    assert.equal(shared.state.lostThenCalls, 1)
+    assert.equal(shared.state.buffersCreated, 32)
+    stop1()
+    stop1()
+    assert.equal(unconf1, 2)
+    assert.equal(unconf2, 0)
+    assert.equal(shared.state.buffersDestroyed, 24)
+    assert.equal(shared.state.destroyed, 0)
+    shared.state.resolveLost({ reason: 'unknown' })
+    await flushMicrotasks()
+    assert.equal(staleFails, 0)
+    assert.equal(fail1, 0)
+    assert.equal(fail2, 1)
+    assert.equal(fail3, 0)
+    stop2()
+    assert.equal(unconf2, 2)
+    assert.equal(shared.state.buffersDestroyed, 32)
+    assert.equal(shared.state.destroyed, 0)
+
+    // Mounting on an already-lost shared device still notifies the new subscriber;
+    // a throwing subscriber does not suppress later active subscribers.
+    let failAfter = 0
+    const [, , stopAfter] = await renderer(makeCanvas(), () => { failAfter++ }, null, { device: shared.device })
+    await flushMicrotasks()
+    assert.equal(shared.state.lostThenCalls, 2)
+    assert.equal(failAfter, 1)
+    stopAfter()
+
+    const errDev = makeMockDevice()
+    let failB = 0
+    const [, , stopA] = await renderer(makeCanvas(), () => { throw Error('sub A boom') }, null, { device: errDev.device })
+    const [, , stopB] = await renderer(makeCanvas(), () => { failB++ }, null, { device: errDev.device })
+    assert.equal(errDev.state.lostThenCalls, 1)
+    const reaction = assert.rejects(errDev.state.lostReactions[0], /sub A boom/)
+    errDev.state.resolveLost({ reason: 'unknown' })
+    await reaction
+    assert.equal(failB, 1)
+    stopA()
+    stopB()
+
+    // When `globalThis.gc` is exposed (`node --expose-gc`), verify stopped
+    // renderers' `fail` closures (including the first subscriber) are
+    // collectable while the shared device's `lost` promise stays pending.
+    if (typeof globalThis.gc === 'function') {
+      class LostPayload {}
+      const gcDev = makeMockDevice()
+      const refs = []
+      const mountAndStop = async () => {
+        const payload = new LostPayload()
+        refs.push(new WeakRef(payload))
+        const [, , stop] = await renderer(makeCanvas(), () => payload, null, { device: gcDev.device })
+        stop()
+      }
+      for (let i = 0; i < 5; i++) await mountAndStop()
+      assert.equal(gcDev.state.lostThenCalls, 1)
+      for (let i = 0; i < 3; i++) {
+        await new Promise(r => setTimeout(r, 0))
+        globalThis.gc()
+      }
+      assert.deepEqual(refs.map(r => r.deref()), [undefined, undefined, undefined, undefined, undefined])
+    }
+
+    // 4e. Missing navigator.gpu falls back to Canvas 2D without fetching or destroying device.
+    reset()
+    setG('navigator', {})
+    const noGpuDev = makeMockDevice()
+    const [kNoGpu, , stopNoGpu] = await renderer(makeCanvas(), () => {}, null, { device: noGpuDev.device })
+    assert.equal(kNoGpu, 'Canvas 2D')
+    stopNoGpu()
+    assert.equal(fetches.length, 0)
+    assert.equal(noGpuDev.state.destroyed, 0)
+
+    // 4f. Overlay context failure cleans up configured back context & buffers; destroys device iff owned.
+    reset()
+    const fbDev = makeMockDevice()
+    let fbUnconf = 0, fbFail = 0
+    const [kFb] = await renderer(
+      makeCanvas({ onUnconfigure: () => fbUnconf++ }), () => { fbFail++ },
+      makeCanvas({ webgpu: false }), { device: fbDev.device },
+    )
+    assert.equal(kFb, 'Canvas 2D')
+    assert.equal(fbUnconf, 1)
+    assert.equal(fbDev.state.buffersCreated, 4)
+    assert.equal(fbDev.state.buffersDestroyed, 4)
+    assert.equal(fbDev.state.destroyed, 0)
+    assert.equal(fbDev.state.lostThenCalls, 0)
+    assert.equal(warns.length, 1)
+    fbDev.state.resolveLost({ reason: 'unknown' })
+    await flushMicrotasks()
+    assert.equal(fbFail, 0)
+
+    reset()
+    let ownedUnconf = 0
+    const [kOwnedFb] = await renderer(
+      makeCanvas({ onUnconfigure: () => ownedUnconf++ }), () => {},
+      makeCanvas({ webgpu: false }),
+    )
+    assert.equal(kOwnedFb, 'Canvas 2D')
+    assert.equal(ownedUnconf, 1)
+    assert.equal(owned.state.buffersDestroyed, 4)
+    assert.equal(owned.state.destroyed, 1)
+
+    // 4g. Partial shapePass failure destroys already-allocated buffers without destroying borrowed device.
+    reset()
+    const partDev = makeMockDevice({ failBindGroup: true })
+    const [kPart] = await renderer(makeCanvas(), () => {}, null, { device: partDev.device })
+    assert.equal(kPart, 'Canvas 2D')
+    assert.equal(partDev.state.buffersCreated, 4)
+    assert.equal(partDev.state.buffersDestroyed, 4)
+    assert.equal(partDev.state.destroyed, 0)
+
+    // 4h. start() validates before DOM mutation/fetch and forwards backend, wgslUrl, and device.
+    const mod = new WebAssembly.Module(EMPTY_WASM)
+    const gpuCtx2d = { setTransform() {}, clearRect() {}, save() {}, restore() {}, fillRect() {}, beginPath() {}, rect() {}, clip() {}, fillText() {} }
+    const gpuDocOpts = {
+      getContext(kind) {
+        if (kind === '2d') return gpuCtx2d
+        if (kind === 'webgpu') {
+          return {
+            configure() {},
+            unconfigure() {},
+            getCurrentTexture() { return { createView() { return {} } } },
+          }
+        }
+        return null
+      },
+    }
+    const mountGpuHost = (dataset = {}) => installHostEnv(setG, dataset, { docOpts: gpuDocOpts })
+
+    reset()
+    const badEnv = mountGpuHost({ height: '240' })
+    await assert.rejects(() => start({ wasm: '/app.wasm', backend: 'webgpu' }), RangeError)
+    await assert.rejects(() => start({ wasm: '/app.wasm', wgslUrl: 99 }), TypeError)
+    await assert.rejects(() => start({ wasm: '/app.wasm', device: null }), TypeError)
+    assert.equal(badEnv.surface.style.height, undefined)
+    assert.equal(badEnv.doc.getElementById('overlay'), null)
+    assert.equal(fetches.length, 0)
+    assert.equal(adapterCalls, 0)
+
+    reset()
+    mountGpuHost()
+    const hostDev = makeMockDevice()
+    const stopHost2d = await start({ wasm: mod, backend: 'canvas2d', wgslUrl: '/assets/x.wgsl', device: hostDev.device })
+    stopHost2d()
+    assert.equal(adapterCalls, 0)
+    assert.equal(fetches.length, 0)
+    assert.equal(hostDev.state.buffersCreated, 0)
+    assert.equal(hostDev.state.destroyed, 0)
+
+    reset()
+    mountGpuHost()
+    const stopHostGpu = await start({ wasm: mod, wgslUrl: '/assets/ui-host.wgsl', device: hostDev.device })
+    assert.equal(adapterCalls, 0)
+    assert.deepEqual(fetches, ['/assets/ui-host.wgsl'])
+    assert.equal(hostDev.state.buffersCreated, 4)
+    stopHostGpu()
+    assert.equal(hostDev.state.buffersDestroyed, 4)
+    assert.equal(hostDev.state.destroyed, 0)
+
+    // Wasm fetch failure during start() still preserves a borrowed device and frees its buffers.
+    reset()
+    mountGpuHost()
+    const failWasmDev = makeMockDevice()
+    setG('fetch', async url => {
+      const s = String(url)
+      fetches.push(s)
+      if (s.endsWith('.wasm')) return { ok: false, status: 500 }
+      return { ok: true, async text() { return '' } }
+    })
+    await assert.rejects(() => start({ wasm: '/missing.wasm', wgslUrl: '/assets/ui-host.wgsl', device: failWasmDev.device }), /HTTP 500/)
+    assert.equal(failWasmDev.state.buffersDestroyed, 4)
+    assert.equal(failWasmDev.state.destroyed, 0)
+  } finally {
+    console.warn = origWarn
+    WebAssembly.instantiate = origInst
+    for (const k of keys) {
+      if (saved[k]) Object.defineProperty(globalThis, k, saved[k])
+      else delete globalThis[k]
+    }
+  }
+}
+
+console.log('embed_test: ok (4 groups)')
